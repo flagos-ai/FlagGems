@@ -3881,6 +3881,26 @@ quantized_max_pool1d:
     num_warps: 8
     num_stages: 2
 
+_clamp_backward:
+  - META:
+      BLOCK: 512
+    num_warps: 2
+  - META:
+      BLOCK: 1024
+    num_warps: 4
+  - META:
+      BLOCK: 2048
+    num_warps: 4
+  - META:
+      BLOCK: 2048
+    num_warps: 8
+  - META:
+      BLOCK: 4096
+    num_warps: 8
+  - META:
+      BLOCK: 8192
+    num_warps: 8
+
 quantized_max_pool3d:
   - META:
       BLOCK_H: 16

@@ -713,6 +713,7 @@ from flag_gems.ops.clamp import (
     clamp_tensor,
     clamp_tensor_,
 )
+from flag_gems.ops.clamp_backward import clamp_backward
 from flag_gems.ops.clamp_max import clamp_max, clamp_max_  # noqa: F401
 from flag_gems.ops.clamp_max_backward import clamp_max_backward
 from flag_gems.ops.clamp_min_backward import clamp_min_backward
@@ -2511,6 +2512,7 @@ __all__ = [
     "chunk_backward",
     "clamp",
     "clamp_",
+    "clamp_backward",
     "clamp_max",
     "clamp_max_",
     "clamp_max_backward",
