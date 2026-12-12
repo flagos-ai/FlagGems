@@ -1068,8 +1068,8 @@ from .square import square, square_out
 from .square_ import square_
 from .squeeze_copy import squeeze_copy  # noqa: F401
 from .sspaddmm import sspaddmm, sspaddmm_out  # noqa: F401
-from .stage_deepseek_v4_mega_moe_inputs import stage_deepseek_v4_mega_moe_inputs
 from .stack import stack
+from .stage_deepseek_v4_mega_moe_inputs import stage_deepseek_v4_mega_moe_inputs
 from .std import std
 from .std_mean import std_mean_correction  # noqa: F401
 from .sub import sub, sub_, subtract, subtract_
@@ -2271,8 +2271,8 @@ __all__ = [
     "square_",
     "square_out",
     "squeeze_copy",
-    "stage_deepseek_v4_mega_moe_inputs",
     "stack",
+    "stage_deepseek_v4_mega_moe_inputs",
     "std",
     "std_mean_correction",
     "sub",
