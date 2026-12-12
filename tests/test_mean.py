@@ -205,7 +205,9 @@ def test_reduction_mean_explicit_dtype(dim):
     x = torch.full((2, 2), 2**30, dtype=torch.int32, device=flag_gems.device)
     expected = torch.mean(x.cpu(), dim=dim, keepdim=True, dtype=torch.float64)
     actual = flag_gems.mean_dim(x, dim=dim, keepdim=True, dtype=torch.float64)
-    utils.gems_assert_equal(actual.cpu(), expected)
+    utils.gems_assert_close(
+        actual.cpu(), expected, torch.float64, torch_tolerances=(0.0, 0.0)
+    )
 
 
 @pytest.mark.mean_dim
