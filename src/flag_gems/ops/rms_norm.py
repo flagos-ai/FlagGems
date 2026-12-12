@@ -311,15 +311,32 @@ def rms_norm_forward(x, normalized_shape, weight, eps=1e-5):
     M = math.prod(x.shape[:dim])
     N = math.prod(normalized_shape)
 
-    x = x.contiguous()
+    # The single-row kernel already accepts an input pitch. Keep a 2-D
+    # column-contiguous view in place when its offsets fit the kernel's
+    # current 32-bit indexing.
+    if (
+        dim == 1
+        and x.ndim == 2
+        and x.shape[1] == N
+        and N <= 4096
+        and x.stride(1) == 1
+        and x.stride(0) >= N
+        and (M - 1) * x.stride(0) + N <= 2**31
+    ):
+        input_row_stride = x.stride(0)
+    else:
+        x = x.contiguous()
+        input_row_stride = N
     weight = weight.contiguous()
-    y = torch.empty_like(x)
+    y = torch.empty_like(x, memory_format=torch.contiguous_format)
     inv_rms = torch.empty((M,), device=x.device, dtype=torch.float32)
 
     with torch_device_fn.device(x.device):
         if N <= 4096:
             BLOCK_SIZE = triton.next_power_of_2(N)
-            rms_norm_kernel[M,](y, inv_rms, x, weight, N, 1, N, 1, N, eps, BLOCK_SIZE)
+            rms_norm_kernel[M,](
+                y, inv_rms, x, weight, N, 1, input_row_stride, 1, N, eps, BLOCK_SIZE
+            )
         else:
             rms_norm_loop_kernel[M,](y, inv_rms, x, weight, N, eps)
 
