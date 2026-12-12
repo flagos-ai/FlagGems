@@ -225,6 +225,7 @@ def _fused_matrix_grad(A, B, grad, need_a, need_b):
     two-launch formulation measured ~2x slower end-to-end.
     """
     import triton as _triton
+
     from flag_gems.ops.bmm import _bind_matrix_launch, _matrix_gradients_kernel
 
     ga = None
