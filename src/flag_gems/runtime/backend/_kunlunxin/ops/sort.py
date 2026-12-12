@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.sort import index_autograd
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.tensor_wrapper import StridedBuffer
@@ -437,24 +438,19 @@ def sort_kernel(
 
 def sort(inp, dim=-1, descending=False):
     logger.debug("GEMS_KUNLUNXIN SORT")
-    _check_dim(dim, inp.ndim)
-    if inp.ndim == 0:
-        return inp.clone(), torch.zeros_like(inp, dtype=torch.int64)
-    sort_elem_cnt = inp.shape[dim]
-    if sort_elem_cnt == 0 or inp.numel() == 0:
-        return inp, torch.empty_like(inp, dtype=torch.int64)
-    if sort_elem_cnt == 1:
-        indices = torch.empty_like(inp, dtype=torch.int64)
-        with torch_device_fn.device(inp.device):
-            init_indices_kernel[(triton.cdiv(inp.numel(), 256),)](
-                indices, inp.numel(), 1, BLOCK_SIZE=256
-            )
-        return inp, indices
-
     return sort_stable(inp, stable=True, dim=dim, descending=descending)
 
 
 def sort_stable(inp, *, stable, dim=-1, descending=False):
+    return index_autograd(
+        "sort",
+        _sort_stable_forward,
+        [inp],
+        {"stable": bool(stable), "dim": dim, "descending": descending},
+    )
+
+
+def _sort_stable_forward(inp, *, stable, dim=-1, descending=False):
     logger.debug("GEMS_KUNLUNXIN SORT_STABLE")
     # We only implement stable radix sort here
     _ = stable
