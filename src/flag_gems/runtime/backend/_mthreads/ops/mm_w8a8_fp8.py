@@ -1401,11 +1401,66 @@ def _finish_split_k(partial, out, bias, sr, split, epilogue):
     return out
 
 
+_wide_tme_kernel = libentry()(mm_w8a8_fp8_kernel.fn.fn)
+
+
+@libentry()
+@triton.jit
+def _pack_fp8_k(
+    A,
+    BT,
+    PACKED,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    KP: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # Keep N in the launch cache key since it determines the number of rows.
+    tl.static_assert(M > 0 and N > 0)
+    pid = tl.program_id(0)
+    row = pid // tl.cdiv(KP, BLOCK)
+    col = (pid % tl.cdiv(KP, BLOCK)) * BLOCK + tl.arange(0, BLOCK)
+    if row < M:
+        data = tl.load(A + row * K + col, col < K, 0.0)
+    else:
+        data = tl.load(BT + (row - M) * K + col, col < K, 0.0)
+    tl.store(PACKED + row * KP + col, data, col < KP)
+
+
 def _launch(a, b, out, sa, sb, sa_stride, sb_stride, bias, sr, sr_stride):
     m, k = a.shape
     n = b.shape[1]
+    # Unaligned pitches around the split-K threshold serialize masked loads.
+    # Bound the copy to small dense grids and at most one extra K tile.
+    if (
+        k % 16
+        and 1792 < k < 2304
+        and 32 <= m <= 128
+        and 64 <= n <= 512
+        and a.dtype == b.dtype == torch.float8_e4m3fn
+        and a.stride() == (k, 1)
+        and b.stride() == (1, k)
+        and sa_stride == sb_stride == 0
+        and bias is None
+        and sr is None
+        and out.dtype == torch.bfloat16
+        and out.is_contiguous()
+    ):
+        kp = triton.cdiv(k, 256) * 256
+        packed = torch.empty((m + n, kp), dtype=a.dtype, device=a.device)
+        block = 1024
+        _launch_prepared(
+            _pack_fp8_k,
+            ((m + n) * triton.cdiv(kp, block),),
+            (a, b, packed, m, n, k, kp, block),
+            dict(num_warps=4),
+            tensors=3,
+        )
+        a, b, k = packed[:m], packed[m:].T, kp
+
     # Avoid observed repeated-Graph faults in these short-WS families only.
-    prefer_masked_dot = (
+    avoid_short_ws = (
         (
             (1 <= m <= 128 and n >= 32768 and k == 2048)
             or (1 <= m < 128 and n >= 8192 and k == 7168)
@@ -1421,6 +1476,10 @@ def _launch(a, b, out, sa, sb, sa_stride, sb_stride, bias, sr, sr_stride):
         and out.dtype == torch.bfloat16
         and out.is_contiguous()
     )
+    # A single M tile avoids reloading wide weights for each 32-row squad.
+    # Use the ordinary descriptor kernel without a warp-specialized pipe.
+    wide_tme = avoid_short_ws and m >= 96 and k in (2048, 7168) and n >= 8192
+    prefer_masked_dot = avoid_short_ws and not wide_tme
     is_transposed_ws = (
         (m <= 8 and n >= 1024 and k >= 1024 and not (n == 1024 and k == 2048))
         or (m <= 32 and n >= 32768 and k == 2048)
@@ -1761,7 +1820,7 @@ def _launch(a, b, out, sa, sb, sa_stride, sb_stride, bias, sr, sr_stride):
         is_transposed_ws = family_config[-1]
     if (
         _HAS_WS
-        and not prefer_masked_dot
+        and not avoid_short_ws
         and (
             is_transposed_ws
             or is_short_ws
@@ -2100,6 +2159,7 @@ def _launch(a, b, out, sa, sb, sa_stride, sb_stride, bias, sr, sr_stride):
     if (
         _HAS_WS
         and descriptor
+        and not wide_tme
         and split == 1
         and min(m, n, k) >= 64
         and (k < 2048 or (n >= 256 and (m >= 128 or (m >= 64 and k == 4096))))
@@ -2197,7 +2257,21 @@ def _launch(a, b, out, sa, sb, sa_stride, sb_stride, bias, sr, sr_stride):
         return (min(num_sms, tiles) if meta["PERSISTENT"] else tiles, split)
 
     kernel = mm_w8a8_fp8_kernel
-    if k == 0:
+    if wide_tme:
+        # Keep descriptor loops single-stage on MP31, including M/N tails.
+        kernel = _wide_tme_kernel
+        aa.block_shape = [128, 128]
+        bb.block_shape = [128, 128]
+        compiler_options.update(
+            BLOCK_M=128,
+            BLOCK_N=128,
+            BLOCK_K=128,
+            GROUP_M=1,
+            PERSISTENT=False,
+            num_warps=4,
+            num_stages=1,
+        )
+    elif k == 0:
         # There is only an epilogue to execute. Bypass the autotuner, whose
         # automatic block adjustment would otherwise shrink BLOCK_K to zero.
         kernel = kernel.fn.fn
@@ -2230,7 +2304,10 @@ def _launch(a, b, out, sa, sb, sa_stride, sb_stride, bias, sr, sr_stride):
         **epilogue,
         **compiler_options,
     )
-    if k == 0:
+    if wide_tme:
+        # Both descriptor block shapes are fixed above, including on cache hits.
+        _launch_prepared(kernel, grid(compiler_options), args, options)
+    elif k == 0:
         kernel[grid](*args, **options)
     else:
         _launch_prepared(kernel, grid, args, options, tuned=True, descriptor=descriptor)

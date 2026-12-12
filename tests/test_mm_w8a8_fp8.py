@@ -278,13 +278,33 @@ def test_mm_w8a8_fp8_mthreads_dense_reuse(N):
 @pytest.mark.skipif(not scaled_mm_backend_available(), reason="FP8 scaled MM backend")
 @pytest.mark.parametrize("M,N,K", [(32, 64, 128), (256, 256, 8192)])
 def test_mm_w8a8_fp8_graph_updates(M, N, K):
+    _check_graph_updates(M, N, K, rowwise=True)
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(not mthreads_w8a8_fp8_available(), reason="MThreads FP8 backend")
+@pytest.mark.parametrize(
+    "M,N,K",
+    [
+        (64, 256, 2047),
+        (64, 384, 2047),
+        (65, 257, 2049),
+        (100, 16160, 7168),
+        (97, 32768, 2048),
+    ],
+)
+def test_mm_w8a8_fp8_mthreads_scalar_graph_updates(M, N, K):
+    _check_graph_updates(M, N, K, rowwise=False)
+
+
+def _check_graph_updates(M, N, K, rowwise):
     if flag_gems.vendor_name == "enflame":
         pytest.skip(
             "enflame exposes no torch.musa/CUDA-graph stream backend for this test"
         )
     a = torch.randn((M, K), device=flag_gems.device).to(torch.float8_e4m3fn)
     b = torch.randn((N, K), device=flag_gems.device).to(a.dtype).T
-    sa, sb = _external_scales(a, b, rowwise=True)
+    sa, sb = _external_scales(a, b, rowwise=rowwise)
     out = torch.empty((M, N), device=a.device, dtype=torch.bfloat16)
     backend = torch.cuda if flag_gems.device == "cuda" else torch.musa
     graph_cls = backend.CUDAGraph if flag_gems.device == "cuda" else backend.MUSAGraph
