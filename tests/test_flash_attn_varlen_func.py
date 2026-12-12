@@ -559,3 +559,94 @@ def test_flash_attn_varlen_func_swap_qg(
         torch.testing.assert_close(
             output, ref_output, atol=2e-2, rtol=1e-2
         ), f"{torch.max(torch.abs(output - ref_output))}"
+
+
+@pytest.mark.flash_attn_varlen_func
+@pytest.mark.flash_attn_varlen_opt_func
+@pytest.mark.skipif(vendor_name == "kunlunxin", reason="Issue #2815: Not supported")
+@pytest.mark.skipif(vendor_name == "hygon", reason="Issue #2816: Not working")
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+)
+@pytest.mark.parametrize("dtype", NONCONTIG_DTYPES)
+@pytest.mark.parametrize("optimize_init", NONCONTIG_OPTIMIZE_INIT)
+@torch.inference_mode()
+def test_flash_attn_varlen_func_unpaged_mismatched_kv_strides(
+    dtype: torch.dtype,
+    optimize_init: bool,
+    caplog,
+) -> None:
+    with torch.device(flag_gems.device):
+        utils.init_seed(20261127)
+        seq_lens = [(17, 33), (65, 129), (9, 9)]
+        q_lens = [s[0] for s in seq_lens]
+        k_lens = [s[1] for s in seq_lens]
+        num_q_heads, num_kv_heads, head_size = 8, 2, 128
+        total_q, total_k = sum(q_lens), sum(k_lens)
+        scale = head_size**-0.5
+
+        q = torch.randn(total_q, num_q_heads, head_size, dtype=dtype, device=device)
+        k = torch.randn(total_k, num_kv_heads, head_size, dtype=dtype, device=device)
+        kv_hidden = num_kv_heads * head_size
+        fused_kv = torch.randn(total_k, 3 * kv_hidden, dtype=dtype, device=device)
+        v = fused_kv[:, 2 * kv_hidden :].reshape(total_k, num_kv_heads, head_size)
+        assert k.stride(0) != v.stride(0)
+
+        cu_seqlens_q = torch.tensor(
+            [0] + q_lens, dtype=torch.int32, device=device
+        ).cumsum(dim=0, dtype=torch.int32)
+        cu_seqlens_k = torch.tensor(
+            [0] + k_lens, dtype=torch.int32, device=device
+        ).cumsum(dim=0, dtype=torch.int32)
+
+        op = (
+            flag_gems.flash_attn_varlen_opt_func
+            if optimize_init
+            else flag_gems.flash_attn_varlen_func
+        )
+        with caplog.at_level("DEBUG", logger=utils.gems_log_logger(op)):
+            out = op(
+                q=q,
+                k=k,
+                v=v,
+                cu_seqlens_q=cu_seqlens_q,
+                cu_seqlens_k=cu_seqlens_k,
+                max_seqlen_q=max(q_lens),
+                max_seqlen_k=max(k_lens),
+                softmax_scale=scale,
+                causal=True,
+                fa_version=2,
+            )
+
+        assert f"{utils.gems_log_prefix(op)} {op.__name__.upper()}" in caplog.text
+
+        ref_chunks = []
+        q_off, k_off = 0, 0
+        group = num_q_heads // num_kv_heads
+        for ql, kl in seq_lens:
+            qi = q[q_off : q_off + ql].float().transpose(0, 1)
+            ki = (
+                k[k_off : k_off + kl]
+                .float()
+                .transpose(0, 1)
+                .repeat_interleave(group, dim=0)
+            )
+            vi = (
+                v[k_off : k_off + kl]
+                .float()
+                .transpose(0, 1)
+                .repeat_interleave(group, dim=0)
+            )
+            scores = (qi @ ki.transpose(-1, -2)) * scale
+            mask = torch.ones(ql, kl, device=device, dtype=torch.bool).triu(
+                diagonal=kl - ql + 1
+            )
+            scores = scores.masked_fill(mask, float("-inf"))
+            ref_i = (torch.softmax(scores, dim=-1) @ vi).transpose(0, 1).to(dtype)
+            ref_chunks.append(ref_i)
+            q_off += ql
+            k_off += kl
+        ref_out = torch.cat(ref_chunks, dim=0)
+
+        tol = 2e-2 if dtype == torch.bfloat16 else 1e-2
+        torch.testing.assert_close(out, ref_out, atol=tol, rtol=tol)

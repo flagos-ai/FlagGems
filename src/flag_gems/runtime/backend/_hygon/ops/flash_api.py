@@ -811,14 +811,16 @@ def mha_fwd(
                         "out_split_stride": out_splits.stride(0),
                         "lse_split_stride": lse_splits.stride(0),
                         "out_b_stride": out.stride(0),
-                        "out_s_stride": head_size,
-                        "out_h_stride": out.stride(-1),
+                        "out_s_stride": out.stride(-3),
+                        "out_h_stride": out.stride(-2),
                         "out_splits_ptr": out_splits,
                         "lse_splits_ptr": lse_splits,
                         "n_splits": n_splits,
                         "BLOCK_M": BLOCK_M,
                         "BLOCK_K": BLOCK_K,
                         "q_total": B * H * Q,
+                        "num_heads": H,
+                        "seqlen_q": Q,
                         "MAX_N_SPLITS": triton.next_power_of_2(n_splits),
                     }
                     combine_kernel(**combine_args)
