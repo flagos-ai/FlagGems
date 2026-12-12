@@ -66,39 +66,39 @@ def _mean_word_lt(a, b):
 
 
 @triton.jit
-def _mean_words_lt(a, b):
-    return _mean_word_lt(a[0], b[0]) | (
-        (a[0] == b[0])
-        & (_mean_word_lt(a[1], b[1]) | ((a[1] == b[1]) & _mean_word_lt(a[2], b[2])))
+def _mean_words_lt(a_hi, a_mid, a_lo, b_hi, b_mid, b_lo):
+    return _mean_word_lt(a_hi, b_hi) | (
+        (a_hi == b_hi)
+        & (_mean_word_lt(a_mid, b_mid) | ((a_mid == b_mid) & _mean_word_lt(a_lo, b_lo)))
     )
 
 
 @triton.jit
-def _mean_select_words(mask, a, b):
+def _mean_select_words(mask, a_hi, a_mid, a_lo, b_hi, b_mid, b_lo):
     return (
-        tl.where(mask, a[0], b[0]),
-        tl.where(mask, a[1], b[1]),
-        tl.where(mask, a[2], b[2]),
+        tl.where(mask, a_hi, b_hi),
+        tl.where(mask, a_mid, b_mid),
+        tl.where(mask, a_lo, b_lo),
     )
 
 
 @triton.jit
-def _mean_shift_words(a):
+def _mean_shift_words(high, middle, low):
     return (
-        (a[0] << 1) | (a[1] >> 31),
-        (a[1] << 1) | (a[2] >> 31),
-        a[2] << 1,
+        (high << 1) | (middle >> 31),
+        (middle << 1) | (low >> 31),
+        low << 1,
     )
 
 
 @triton.jit
-def _mean_sub_words(a, b):
-    borrow_lo = _mean_word_lt(a[2], b[2])
-    borrow_mid = _mean_word_lt(a[1], b[1]) | ((a[1] == b[1]) & borrow_lo)
+def _mean_sub_words(a_hi, a_mid, a_lo, b_hi, b_mid, b_lo):
+    borrow_lo = _mean_word_lt(a_lo, b_lo)
+    borrow_mid = _mean_word_lt(a_mid, b_mid) | ((a_mid == b_mid) & borrow_lo)
     return (
-        a[0] - b[0] - borrow_mid.to(tl.uint32),
-        a[1] - b[1] - borrow_lo.to(tl.uint32),
-        a[2] - b[2],
+        a_hi - b_hi - borrow_mid.to(tl.uint32),
+        a_mid - b_mid - borrow_lo.to(tl.uint32),
+        a_lo - b_lo,
     )
 
 
@@ -110,13 +110,13 @@ def _mean_add_word(a, b):
 
 
 @triton.jit
-def _mean_add_partial(total, high, low):
+def _mean_add_partial(total_hi, total_mid, total_lo, high, low):
     # Extend the signed 64-bit partial to 96 bits before adding.
     part_sign = tl.where(high.to(tl.int32) < 0, 0xFFFFFFFF, 0).to(tl.uint32)
-    low, carry = _mean_add_word(total[2], low)
-    middle, carry_out = _mean_add_word(total[1], high)
+    low, carry = _mean_add_word(total_lo, low)
+    middle, carry_out = _mean_add_word(total_mid, high)
     middle, carry_in = _mean_add_word(middle, carry)
-    return total[0] + part_sign + carry_out + carry_in, middle, low
+    return total_hi + part_sign + carry_out + carry_in, middle, low
 
 
 @triton.jit
@@ -131,37 +131,50 @@ def _mean_chunk_words(values, AXIS: tl.constexpr):
 
 @triton.jit
 def _mean_integer_ratio_words(
-    total, divisor, BLOCK_M: tl.constexpr, STEPS: tl.constexpr
+    total_hi,
+    total_mid,
+    total_lo,
+    divisor_hi,
+    divisor_mid,
+    divisor_lo,
+    BLOCK_M: tl.constexpr,
+    STEPS: tl.constexpr,
 ):
+    # Ascend's FlagTree frontend treats tuple call arguments as constexpr.
+    # Keep word tuples local and pass each word as a tensor argument.
+    total = (total_hi, total_mid, total_lo)
+    divisor = (divisor_hi, divisor_mid, divisor_lo)
     # The divisor is count * 2**31, supplied as three words. The input
     # count is at most 2**63-1, so both the signed sum and doubled remainder fit.
     zero = tl.full((BLOCK_M,), 0, tl.uint32)
     negative = total[0].to(tl.int32) < 0
     remainder = _mean_select_words(
-        negative, _mean_sub_words((zero, zero, zero), total), total
+        negative, *_mean_sub_words(zero, zero, zero, *total), *total
     )
     nonzero = (remainder[0] != 0) | (remainder[1] != 0) | (remainder[2] != 0)
     exponent = tl.full((BLOCK_M,), 31, tl.int32)
     for _ in range(STEPS):
-        shift = nonzero & _mean_words_lt(remainder, divisor)
-        remainder = _mean_select_words(shift, _mean_shift_words(remainder), remainder)
+        shift = nonzero & _mean_words_lt(*remainder, *divisor)
+        remainder = _mean_select_words(
+            shift, *_mean_shift_words(*remainder), *remainder
+        )
         exponent -= shift.to(tl.int32)
 
     remainder = _mean_sub_words(
-        _mean_select_words(nonzero, remainder, divisor), divisor
+        *_mean_select_words(nonzero, *remainder, *divisor), *divisor
     )
     fraction_hi, fraction_lo = zero, zero
     for _ in range(52):
-        remainder = _mean_shift_words(remainder)
-        bit = ~_mean_words_lt(remainder, divisor)
+        remainder = _mean_shift_words(*remainder)
+        bit = ~_mean_words_lt(*remainder, *divisor)
         remainder = _mean_select_words(
-            bit, _mean_sub_words(remainder, divisor), remainder
+            bit, *_mean_sub_words(*remainder, *divisor), *remainder
         )
         fraction_hi = (fraction_hi << 1) | (fraction_lo >> 31)
         fraction_lo = (fraction_lo << 1) | bit.to(tl.uint32)
 
-    twice_remainder = _mean_shift_words(remainder)
-    above_half = _mean_words_lt(divisor, twice_remainder)
+    twice_remainder = _mean_shift_words(*remainder)
+    above_half = _mean_words_lt(*divisor, *twice_remainder)
     tie = (
         (twice_remainder[0] == divisor[0])
         & (twice_remainder[1] == divisor[1])
@@ -237,7 +250,7 @@ def _mean_integer_fp64_kernel(
                     part_hi = tl.load(
                         partials + plane + offsets, mask=valid, other=0
                     ).to(tl.uint32)
-                    total = _mean_add_partial(total, part_hi, part_lo)
+                    total = _mean_add_partial(*total, part_hi, part_lo)
             else:
                 cols = tl.arange(0, BLOCK_N)[None, :]
                 offsets = tl.where(valid, rows, 0)[:, None] * count + tl.where(
@@ -247,8 +260,8 @@ def _mean_integer_fp64_kernel(
                     inp + offsets, mask=valid[:, None] & (cols < count), other=0
                 ).to(tl.int32)
                 part_hi, part_lo = _mean_chunk_words(values, 1)
-                total = _mean_add_partial(total, part_hi, part_lo)
-            lo, hi = _mean_integer_ratio_words(total, divisor, BLOCK_M, STEPS)
+                total = _mean_add_partial(*total, part_hi, part_lo)
+            lo, hi = _mean_integer_ratio_words(*total, *divisor, BLOCK_M, STEPS)
 
         offsets = start * 2 + tl.arange(0, BLOCK_M * 2)
         tl.store(out_words + offsets, tl.interleave(lo, hi), mask=(offsets >> 1) < m)
