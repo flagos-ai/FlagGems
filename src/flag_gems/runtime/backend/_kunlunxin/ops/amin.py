@@ -1633,7 +1633,8 @@ def amin_(inp, dim=None, keepdim=False):
         ndim = inp.dim()
         norm = sorted((d % ndim) for d in dim)
         if (
-            len(norm) == 1
+            _HAS_RAW
+            and len(norm) == 1
             and norm[0] == ndim - 1
             and inp.dtype in _RAW_ROWFILL
             and inp.is_contiguous()
@@ -1654,7 +1655,8 @@ def amin_(inp, dim=None, keepdim=False):
         # inner<=64 (kernel LM/accumulator budget); large mid loses the
         # single-cluster occupancy race and stays on the reduce+copy split.
         if (
-            len(norm) == 1
+            _HAS_RAW
+            and len(norm) == 1
             and 0 < norm[0] < ndim - 1
             and inp.dtype in _RAW_MIDFILL
             and inp.is_contiguous()
