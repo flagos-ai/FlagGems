@@ -247,7 +247,7 @@ _META_CACHE = {}
 def _build_plan(in_shape, pad_list):
     ndim = len(in_shape)
     pad_pairs = len(pad_list) // 2
-    if pad_pairs == 0:
+    if pad_pairs == 0 or not any(pad_list):
         return ("clone",)
     out_shape = list(in_shape)
     valid_start = [0] * ndim
@@ -390,16 +390,17 @@ def _constant_pad_nd_impl(inp, pad_list, value=0):
 class _ConstantPadNdFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, inp, pad_list, value):
-        ctx.pad_list = list(pad_list)
-        ctx.save_for_backward(inp)
+        # Stash the input and pad directly: SavedVariable unpack runs on the
+        # autograd engine worker thread, where every extra step adds latency.
+        ctx.inp = inp
+        ctx.pad_list = pad_list
         return _constant_pad_nd_impl(inp, pad_list, value)
 
     @staticmethod
     def backward(ctx, grad_output):
-        (inp,) = ctx.saved_tensors
         from .constant_pad_nd_backward import constant_pad_nd_backward
 
-        return constant_pad_nd_backward(grad_output, inp, ctx.pad_list), None, None
+        return constant_pad_nd_backward(grad_output, ctx.inp, ctx.pad_list), None, None
 
 
 def constant_pad_nd(inp, pad_list, value=0):

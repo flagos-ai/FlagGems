@@ -22,7 +22,7 @@ from ._native_batch_norm_legit_functional import _native_batch_norm_legit_functi
 from .acos_ import acos_
 from .adaptive_avg_pool2d_backward import _adaptive_avg_pool2d_backward
 from .adaptive_max_pool2d_backward import adaptive_max_pool2d_backward
-from .adaptive_max_pool3d_backward import run
+from .adaptive_max_pool3d_backward import run as adaptive_max_pool3d_backward
 from .addmm import addmm, addmm_out
 from .addmm_ import addmm_
 from .arccos_ import arccos_
@@ -183,6 +183,7 @@ __all__ = [
     "_unsafe_masked_index_put_accumulate",
     "acos_",
     "adaptive_max_pool2d_backward",
+    "adaptive_max_pool3d_backward",
     "addmm",
     "addmm_",
     "addmm_out",
