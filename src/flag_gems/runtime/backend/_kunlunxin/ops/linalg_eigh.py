@@ -43,6 +43,7 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 
+from .bmm import bmm
 from .eye import eye
 
 logger = logging.getLogger(__name__)
@@ -520,6 +521,43 @@ def _eigh_forward(A, UPLO, compute_v):
     return eigenvalues, V.reshape(*batch_shape, n, n).to(out_dtype)
 
 
+@triton.jit
+def _build_eigh_gradient_middle(projected, eigvals, grad_w, middle, n, size,
+                                HAS_V: tl.constexpr, HAS_W: tl.constexpr, BLOCK: tl.constexpr):
+    off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = off < size
+    col = off % n
+    row = (off // n) % n
+    batch = off // (n * n)
+    value = tl.full((BLOCK,), 0, dtype=middle.dtype.element_ty)
+    if HAS_V:
+        a = tl.load(projected + off, mask=valid, other=0)
+        b = tl.load(projected + batch * n * n + col * n + row, mask=valid, other=0)
+        wr = tl.load(eigvals + batch * n + row, mask=valid, other=0)
+        wc = tl.load(eigvals + batch * n + col, mask=valid, other=0)
+        value = tl.where(row != col, 0.5 * (a - b) / (wc - wr), 0)
+    if HAS_W:
+        dw = tl.load(grad_w + batch * n + row, mask=valid, other=0)
+        value = tl.where(row == col, dw, value)
+    tl.store(middle + off, value, mask=valid)
+
+
+def _eigh_device_gradient(grad_w, grad_v, w, v):
+    n = v.shape[-1]
+    if v.numel() == 0:
+        return torch.empty_like(v)
+    vectors = v.reshape(-1, n, n)
+    transposed = vectors.transpose(1, 2).contiguous()
+    projected = bmm(transposed, grad_v.reshape_as(vectors).contiguous()) if grad_v is not None else vectors
+    middle = torch.empty(vectors.shape, dtype=v.dtype, device=v.device)
+    count = middle.numel()
+    _build_eigh_gradient_middle[(triton.cdiv(count, 256),)](
+        projected, w.contiguous(), grad_w.contiguous() if grad_w is not None else w,
+        middle, n, count, grad_v is not None, grad_w is not None, BLOCK=256,
+    )
+    return bmm(bmm(vectors.contiguous(), middle), transposed).reshape_as(v)
+
+
 class _EighBackward(torch.autograd.Function):
     """Autograd wrapper keeping the forward on this backend's kernels.
 
@@ -547,10 +585,7 @@ class _EighBackward(torch.autograd.Function):
             grad_v = None
         if grad_w is None and grad_v is None:
             return None, None, None
-        from flag_gems.ops.linalg_eigh import _eigh_backward_launch
-
-        # The XPU compiler exceeds its event limit for the full fused backward.
-        grad_a = _eigh_backward_launch(grad_w, grad_v, w, v, allow_fused=False)
+        grad_a = _eigh_device_gradient(grad_w, grad_v, w, v)
         return grad_a, None, None
 
 
