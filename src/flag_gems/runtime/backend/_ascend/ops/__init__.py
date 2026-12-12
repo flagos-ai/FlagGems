@@ -376,6 +376,7 @@ from .matmul_bias_activation import matmul_bias_activation
 from .matmul_int8 import matmul_int8
 from .matmuladd import matmuladd
 from .max import max, max_dim
+from .max_pool3d_with_indices_backward import max_pool3d_with_indices_backward
 from .mean import mean, mean_dim
 from .min import min, min_dim
 from .mish import mish
@@ -940,6 +941,7 @@ __all__ = [
     "matmuladd",
     "max",
     "max_dim",
+    "max_pool3d_with_indices_backward",
     "mean",
     "mean_dim",
     "mha_fwd",
