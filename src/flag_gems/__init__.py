@@ -2024,7 +2024,12 @@ _FULL_CONFIG = (
     ("linalg_solve_ex", linalg_solve_ex),
     ("linalg_solve_triangular", linalg_solve_triangular),
     ("linalg_solve_triangular.out", linalg_solve_triangular_out),
-    ("linalg_svd", linalg_svd),
+    (
+        "linalg_svd",
+        linalg_svd,
+        None,
+        ("Autograd" + backend_info.dispatch_key,) if vendor_name == "ascend" else (),
+    ),
     ("linalg_svdvals", linalg_svdvals),
     ("linalg_tensorinv", linalg_tensorinv),
     ("linalg_tensorinv.out", linalg_tensorinv_out),
