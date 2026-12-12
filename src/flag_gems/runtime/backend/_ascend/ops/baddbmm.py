@@ -17,26 +17,91 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import triton.language.extra.cann.extension as extension
 
 from flag_gems import runtime
 from flag_gems.ops.mul import mul
 from flag_gems.runtime import torch_device_fn
 from flag_gems.runtime.backend._ascend import heuristics_config_utils as _hcu
-from flag_gems.utils import libentry, libtuner
+from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as tle
 
-from .bmm import bmm
+from .bmm import (
+    _launch_narrow_gemv,
+    _launch_narrow_pack,
+    _launch_nt_gemm,
+    _launch_tiled_gemm,
+    _select_rectangular_tile,
+    _use_narrow_gemv,
+    _use_narrow_pack,
+    _use_nt_gemm,
+    bmm,
+)
 
 logger = logging.getLogger(__name__)
 
 
+_BADDBMM_CONFIGS = runtime.get_tuned_config("baddbmm")
+
+
+def _prune_baddbmm_configs(configs, named_args, **kwargs):
+    args = {**named_args, **kwargs}
+    A = args["A"]
+    M, N, K = args["M"], args["N"], args["K"]
+    if (
+        A.dtype != torch.bfloat16
+        or A.shape[0] != 1
+        or not args["BIAS_IS_VECTOR"]
+        or M < 256
+        or K < 256
+    ):
+        return configs
+
+    target = None
+    if N >= 4096:
+        target = (128, 256, 256)
+    elif N >= 1024 and K >= 4096:
+        target = (256, 128, 256)
+    if target is None:
+        return configs
+
+    selected = [
+        config
+        for config in configs
+        if (
+            config.kwargs["TILE_M"],
+            config.kwargs["TILE_N"],
+            config.kwargs["TILE_K"],
+        )
+        == target
+    ]
+    return selected or configs
+
+
+def _broadcast_strides(tensor, shape):
+    """Return strides for a broadcast view without materializing the output."""
+    if tensor.ndim > len(shape):
+        raise RuntimeError("bias cannot be broadcast to the baddbmm output shape")
+    padded_shape = (1,) * (len(shape) - tensor.ndim) + tuple(tensor.shape)
+    padded_strides = (0,) * (len(shape) - tensor.ndim) + tensor.stride()
+    strides = []
+    for source_size, source_stride, target_size in zip(
+        padded_shape, padded_strides, shape
+    ):
+        if source_size == target_size:
+            strides.append(source_stride)
+        elif source_size == 1:
+            strides.append(0)
+        else:
+            raise RuntimeError("bias cannot be broadcast to the baddbmm output shape")
+    return tuple(strides)
+
+
 @libentry()
-@libtuner(
-    configs=runtime.get_tuned_config("baddbmm"),
-    key=["M", "N", "K"],
-    strategy=["align32", "align32", "align32"],
-    warmup=5,
-    rep=10,
+@triton.autotune(
+    configs=_BADDBMM_CONFIGS,
+    key=["M", "N", "K", "DOT_PAD_ONLY_K", "BIAS_IS_VECTOR"],
+    prune_configs_by={"early_config_prune": _prune_baddbmm_configs},
 )
 @triton.heuristics(_hcu.HEURISTICS_CONFIGS["baddbmm"])
 @triton.jit(do_not_specialize=["alpha", "beta"])
@@ -54,6 +119,8 @@ def baddbmm_kernel(
     TILE_N: tl.constexpr,
     TILE_K: tl.constexpr,
     GROUP_M: tl.constexpr,
+    DOT_PAD_ONLY_K: tl.constexpr,
+    BIAS_IS_VECTOR: tl.constexpr,
     DIVISIBLE_M: tl.constexpr,
     DIVISIBLE_N: tl.constexpr,
     DIVISIBLE_K: tl.constexpr,
@@ -123,12 +190,13 @@ def baddbmm_kernel(
                 mask_b = mask_k[:, None] & mask_n[None, :]
         a = tl.load(a_ptrs, mask=mask_a)
         b = tl.load(b_ptrs, mask=mask_b)
+        if DOT_PAD_ONLY_K:
+            extension.compile_hint(a, "dot_pad_only_k")
+            extension.compile_hint(b, "dot_pad_only_k")
         accumulator += tl.dot(a, b, allow_tf32=False)
         offs_k += TILE_K
         a_ptrs += TILE_K
         b_ptrs += TILE_K * N
-
-    bias_ptrs = bias + offs_m[:, None] * bias_M_stride + offs_n[None, :] * bias_N_stride
 
     if DIVISIBLE_M and DIVISIBLE_N:
         mask_c = None
@@ -139,31 +207,101 @@ def baddbmm_kernel(
         if not DIVISIBLE_N:
             mask_c &= offs_n[None, :] < N
 
-    bi = tl.load(bias_ptrs, mask=mask_c)
+    if BIAS_IS_VECTOR:
+        bias_ptrs = bias + offs_n * bias_N_stride
+        if DIVISIBLE_N:
+            bi = tl.load(bias_ptrs)[None, :]
+        else:
+            bi = tl.load(bias_ptrs, mask=offs_n < N, other=0.0)[None, :]
+    else:
+        bias_ptrs = (
+            bias + offs_m[:, None] * bias_M_stride + offs_n[None, :] * bias_N_stride
+        )
+        bi = tl.load(bias_ptrs, mask=mask_c)
     out = accumulator * alpha + bi * beta
     o = out.to(bi.dtype)
     tl.store(o_ptrs, o, mask=mask_c)
+
+
+def _dense_forward_tile(a, b):
+    tile = _select_rectangular_tile(a, b, rectangular_nn=False)
+    batch, m, k = a.shape
+    n = b.shape[-1]
+    if (
+        tile is not None
+        or a.dtype != b.dtype
+        or a.dtype not in (torch.float16, torch.bfloat16)
+        or not b.is_contiguous()
+        or b.shape != (batch, k, n)
+        or batch < 8
+        or not (256 <= n <= 512 and n % 256 == 0)
+        or not (2048 <= k <= 4096 and k % 256 == 0)
+    ):
+        return tile
+    # Larger batches supply enough tiles to use a wide RHS load.
+    if 32 <= m <= 64 and m % 32 == 0:
+        return 32, 256, 256, 1, True
+    if 256 <= m <= 1024 and m % 128 == 0:
+        return 128, 256, 256, 1, True
+    return None
 
 
 class BaddbmmFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, bias, A, B, beta, alpha):
         logger.debug("GEMS_ASCEND BADDBMM_FORWARD")
+        assert A.ndim == 3 and B.ndim == 3, "Both the tensors must be 3-D"
+        assert A.shape[0] == B.shape[0], "Batch dim mismatch"
+        assert A.shape[2] == B.shape[1], "K dim mismatch"
+        batch, M, K = A.shape
+        _, _, N = B.shape
+        bias_batch_stride, bias_M_stride, bias_N_stride = _broadcast_strides(
+            bias, (batch, M, N)
+        )
+        out = torch.empty((batch, M, N), dtype=A.dtype, device=A.device)
+        if batch == 0 or M == 0 or N == 0 or K == 0:
+            ctx.save_for_backward(A, B, bias)
+            ctx.alpha = alpha
+            ctx.beta = beta
+            if batch == 0 or M == 0 or N == 0:
+                return out
+            if beta == 0:
+                return out.zero_()
+            expanded = bias.broadcast_to((batch, M, N))
+            return out.copy_(expanded if beta == 1 else mul(expanded, beta))
+        A = A.contiguous()
+        dense_bias = (
+            alpha == beta == 1
+            and bias.shape == (batch, M, N)
+            and bias.dtype == A.dtype
+            and bias.is_contiguous()
+        )
+        nt_gemm = dense_bias and _use_nt_gemm(A, B)
+        tile = _dense_forward_tile(A, B) if dense_bias and not nt_gemm else None
+        if not nt_gemm and tile is None:
+            B = B.contiguous()
 
         ctx.save_for_backward(A, B, bias)
         ctx.alpha = alpha
         ctx.beta = beta
+        if nt_gemm:
+            return _launch_nt_gemm(A, B, out, bias)
+        if tile is not None:
+            return _launch_tiled_gemm(A, B, out, tile, bias)
+        if dense_bias and _use_narrow_gemv(A, B):
+            return _launch_narrow_gemv(A, B, out, bias)
+        if dense_bias and _use_narrow_pack(A, B):
+            return _launch_narrow_pack(A, B, out, bias)
 
-        batch, M, K = A.shape
-        _, _, N = B.shape
-        A = A.contiguous()
-        B = B.contiguous()
-        out = torch.empty((batch, M, N), dtype=A.dtype, device=A.device)
-
-        bbias = torch.broadcast_to(bias, (batch, M, N)).contiguous()
-        bias_batch_stride = bbias.stride(0)
-        bias_M_stride = bbias.stride(1)
-        bias_N_stride = bbias.stride(-1)
+        bias_is_vector = bias.ndim == 1 and bias.shape[0] == N
+        dot_pad_only_k = (
+            A.dtype == torch.bfloat16
+            and batch == 1
+            and M >= 256
+            and N >= 128
+            and N % 16 == 0
+            and K >= 128
+        )
 
         grid = lambda meta: (
             triton.cdiv(meta["M"], meta["TILE_M"]),
@@ -175,7 +313,7 @@ class BaddbmmFunction(torch.autograd.Function):
                 A,
                 B,
                 out,
-                bbias,
+                bias,
                 alpha,
                 beta,
                 M,
@@ -184,6 +322,8 @@ class BaddbmmFunction(torch.autograd.Function):
                 bias_batch_stride=bias_batch_stride,
                 bias_M_stride=bias_M_stride,
                 bias_N_stride=bias_N_stride,
+                DOT_PAD_ONLY_K=dot_pad_only_k,
+                BIAS_IS_VECTOR=bias_is_vector,
             )
         return out
 
@@ -249,7 +389,7 @@ def baddbmm(bias, A, B, beta=1.0, alpha=1.0):
     return BaddbmmFunction.apply(
         bias.contiguous(),
         A.contiguous(),
-        B.contiguous(),
+        B,
         beta,
         alpha,
     )

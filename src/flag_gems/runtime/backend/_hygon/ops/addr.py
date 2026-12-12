@@ -112,9 +112,18 @@ def addr_strided_kernel(
 
 
 def addr(input, vec1, vec2, *, beta=1, alpha=1):
-    logger.debug("GEMS ADDR")
+    logger.debug("GEMS_HYGON ADDR")
     if vec1.dim() != 1 or vec2.dim() != 1:
         raise ValueError("addr: expected 1-D vectors")
+
+    # ATen types alpha/beta as Scalar: a 0-dim tensor argument must behave as a
+    # python number. Passing the tensor straight through makes Triton treat the
+    # kernel argument as a pointer and fail with "invalid operands of type
+    # pointer<fp16> and float32".
+    if torch.is_tensor(beta) and beta.numel() == 1:
+        beta = beta.item()
+    if torch.is_tensor(alpha) and alpha.numel() == 1:
+        alpha = alpha.item()
 
     M = vec1.shape[0]
     N = vec2.shape[0]

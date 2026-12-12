@@ -27,6 +27,7 @@ import torch
 import triton
 import triton.language as tl
 import triton.language.extra.xpu.libdevice as xpu
+from _kunlunxin.utils.bf16_fast_store import bf16_fast_store
 
 logger = logging.getLogger(__name__)
 
@@ -214,6 +215,14 @@ def _erfinv_kernel(
 
 
 def _launch_erfinv(x: torch.Tensor, out: torch.Tensor):
+    # bf16 outputs take the fast f32->bf16 store lowering for this launch only;
+    # see _kunlunxin.utils.bf16_fast_store for why it is scoped rather than set
+    # globally, and for the one-ULP tie-bias difference from the default path.
+    with bf16_fast_store(out.dtype):
+        return _launch_erfinv_impl(x, out)
+
+
+def _launch_erfinv_impl(x: torch.Tensor, out: torch.Tensor):
     n_elements = x.numel()
     if n_elements == 0:
         return
@@ -241,6 +250,8 @@ def _launch_erfinv(x: torch.Tensor, out: torch.Tensor):
 
 def erfinv(x: torch.Tensor):
     """Inverse error function (aten::erfinv)."""
+    logger.debug("GEMS_KUNLUNXIN ERFCINV")
+
     x_in = x if x.is_contiguous() else x.contiguous()
     out = torch.empty_like(x_in)
     _launch_erfinv(x_in, out)
@@ -256,6 +267,8 @@ def erfinv_(x: torch.Tensor):
     Non-contiguous inputs are evaluated through a contiguous scratch and
     written back in the original layout via the native strided copy engine.
     """
+    logger.debug("GEMS_KUNLUNXIN ERFCINV_")
+
     if x.is_contiguous():
         _launch_erfinv(x, x)
     else:

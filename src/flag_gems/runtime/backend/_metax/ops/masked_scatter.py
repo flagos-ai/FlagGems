@@ -157,6 +157,12 @@ def _get_max_warps(device):
 
 
 def masked_scatter_impl(inp, mask, source, N):
+    # An empty input has nothing to scatter. Return before choosing a block
+    # size: ``triton.next_power_of_2(0)`` is 0, and ``tl.arange(0, 0)`` is
+    # rejected at compile time.
+    if N == 0:
+        return inp
+
     max_warps = _get_max_warps(inp.device)
 
     if N <= 4096:
@@ -219,7 +225,7 @@ def masked_scatter_impl(inp, mask, source, N):
 
 
 def masked_scatter(inp, mask, source):
-    logger.debug("GEMS_METAX MASKED SCATTER")
+    logger.debug("GEMS_METAX MASKED_SCATTER")
 
     assert broadcastable(
         inp.shape, mask.shape
@@ -243,7 +249,7 @@ def masked_scatter(inp, mask, source):
 
 
 def masked_scatter_(inp, mask, source):
-    logger.debug("GEMS_METAX MASKED SCATTER_")
+    logger.debug("GEMS_METAX MASKED_SCATTER_")
 
     assert broadcastable(inp.shape, mask.shape)
     _, mask = torch.broadcast_tensors(inp, mask)

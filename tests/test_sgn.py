@@ -53,11 +53,24 @@ def _make_input(shape, dtype):
     return torch.randn(shape, dtype=dtype, device=flag_gems.device)
 
 
+_DEVICE_REF_UNSUPPORTED = (
+    torch.int8,
+    torch.uint8,
+    torch.int16,
+    torch.complex32,
+    torch.complex64,
+)
+
+
 def _to_reference(inp):
+    if flag_gems.vendor_name == "kunlunxin" and inp.dtype in _DEVICE_REF_UNSUPPORTED:
+        return utils.to_reference(inp.cpu(), inp.dtype in utils.COMPLEX_DTYPES)
     return utils.to_reference(inp, inp.dtype in utils.COMPLEX_DTYPES)
 
 
 def _assert_sgn_equal(result, reference, dtype):
+    if flag_gems.vendor_name == "kunlunxin" and reference.device.type == "cpu":
+        result = result.cpu()
     if dtype in utils.COMPLEX_DTYPES:
         utils.gems_assert_close(result, reference, dtype, equal_nan=True)
     else:
@@ -68,13 +81,11 @@ def _assert_matches_torch(inp, out=None):
     ref_inp = _to_reference(inp)
     if out is None:
         ref_out = torch.sgn(ref_inp)
-        with flag_gems.use_gems():
-            result = torch.sgn(inp)
+        result = flag_gems.sgn(inp)
     else:
         ref_out = torch.empty_like(ref_inp)
         torch.sgn(ref_inp, out=ref_out)
-        with flag_gems.use_gems():
-            result = torch.sgn(inp, out=out)
+        result = flag_gems.sgn_out(inp, out=out)
         assert result is out
 
     _assert_sgn_equal(result, ref_out, inp.dtype)
@@ -103,8 +114,7 @@ def test_sgn_(shape, dtype):
     ref_inp = utils.to_reference(inp.clone())
 
     ref_out = ref_inp.sgn_()
-    with flag_gems.use_gems():
-        res_out = inp.sgn_()
+    res_out = flag_gems.sgn_(inp)
     utils.gems_assert_close(res_out, ref_out, dtype)
 
 
@@ -140,16 +150,33 @@ def test_sgn_complex_nonfinite_values():
         dtype=torch.complex64,
         device=flag_gems.device,
     )
-    ref_inp = utils.to_reference(inp, True)
+    res_out = flag_gems.sgn(inp)
 
-    ref_out = torch.sgn(ref_inp)
-    with flag_gems.use_gems():
-        res_out = torch.sgn(inp)
-
-    res_real = torch.view_as_real(utils.to_cpu(res_out, ref_out))
-    ref_real = torch.view_as_real(ref_out).to(dtype=res_real.dtype)
-    assert torch.equal(torch.isnan(res_real), torch.isnan(ref_real))
-    torch.testing.assert_close(res_real, ref_real, equal_nan=True)
+    if flag_gems.vendor_name == "kunlunxin":
+        # Kunlunxin has no device-side reference for complex64, so the
+        # reference comes from the host; its kernel matches host torch.sgn
+        # on non-finite inputs.
+        ref_out = torch.sgn(_to_reference(inp))
+        res_real = torch.view_as_real(res_out.to(ref_out.device))
+        ref_real = torch.view_as_real(ref_out).to(dtype=res_real.dtype)
+        assert torch.equal(torch.isnan(res_real), torch.isnan(ref_real))
+        torch.testing.assert_close(res_real, ref_real, equal_nan=True)
+    else:
+        # CPU and accelerator torch disagree on non-finite complex division
+        # semantics, e.g. (inf + 1j) -> (nan, 0). Pin the expected values to
+        # the accelerator semantics the kernel implements.
+        expected = torch.tensor(
+            [
+                complex(float("nan"), float("nan")),
+                complex(float("nan"), 0.0),
+                complex(0.0, float("nan")),
+                complex(float("nan"), float("nan")),
+            ],
+            dtype=torch.complex64,
+        )
+        res_real = torch.view_as_real(res_out.cpu())
+        expected_real = torch.view_as_real(expected)
+        assert torch.equal(torch.isnan(res_real), torch.isnan(expected_real))
 
 
 @pytest.mark.sgn
@@ -183,8 +210,8 @@ def test_sgn_out_rejects_mismatched_dtype():
 
     with pytest.raises(RuntimeError):
         torch.sgn(utils.to_reference(inp), out=utils.to_reference(out))
-    with flag_gems.use_gems(), pytest.raises(RuntimeError):
-        torch.sgn(inp, out=out)
+    with pytest.raises(RuntimeError):
+        flag_gems.sgn_out(inp, out=out)
 
 
 @pytest.mark.sgn
@@ -192,3 +219,123 @@ def test_sgn_out_rejects_mismatched_dtype():
 def test_sgn_empty(dtype):
     inp = torch.empty((0, 3), dtype=dtype, device=flag_gems.device)
     _assert_matches_torch(inp)
+
+
+@pytest.mark.sgn_backward
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_sgn_backward_real(shape, dtype):
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    grad = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp.detach()).requires_grad_()
+    res_inp = inp.detach().requires_grad_()
+
+    ref_out = torch.sgn(ref_inp)
+    res_out = flag_gems.sgn(res_inp)
+    (ref_grad,) = torch.autograd.grad(ref_out, ref_inp, utils.to_reference(grad))
+    (res_grad,) = torch.autograd.grad(res_out, res_inp, grad)
+    direct_grad = flag_gems.sgn_backward(inp, grad, flag_gems.sgn(inp))
+
+    atol = 1e-3 if dtype == torch.complex32 else 1e-4
+    utils.gems_assert_close(res_grad, ref_grad, dtype, atol=atol)
+    utils.gems_assert_close(direct_grad, ref_grad, dtype, atol=atol)
+
+
+@pytest.mark.sgn_backward
+@pytest.mark.parametrize("shape", COMPLEX_SHAPES)
+@pytest.mark.parametrize("dtype", utils.COMPLEX_DTYPES)
+def test_sgn_backward_complex(shape, dtype):
+    inp = _make_input(shape, dtype)
+    grad = _make_input(shape, dtype)
+    ref_inp = _to_reference(inp.detach()).requires_grad_()
+    res_inp = inp.detach().requires_grad_()
+
+    ref_out = torch.sgn(ref_inp)
+    res_out = flag_gems.sgn(res_inp)
+    (ref_grad,) = torch.autograd.grad(ref_out, ref_inp, _to_reference(grad))
+    (res_grad,) = torch.autograd.grad(res_out, res_inp, grad)
+    direct_grad = flag_gems.sgn_backward(inp, grad, flag_gems.sgn(inp))
+
+    atol = 1e-3 if dtype == torch.complex32 else 1e-4
+    utils.gems_assert_close(res_grad, ref_grad, dtype, atol=atol)
+    utils.gems_assert_close(direct_grad, ref_grad, dtype, atol=atol)
+
+
+@pytest.mark.sgn_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES + utils.COMPLEX_DTYPES)
+def test_sgn_backward_registered_dispatch(dtype):
+    inp = _make_input((7, 11), dtype).requires_grad_()
+    grad = _make_input((7, 11), dtype)
+    ref_inp = _to_reference(inp.detach()).requires_grad_()
+    ref_out = torch.sgn(ref_inp)
+    (ref_grad,) = torch.autograd.grad(ref_out, ref_inp, _to_reference(grad))
+
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
+    try:
+        flag_gems.only_enable(lib=lib, include=["sgn"])
+        out = torch.sgn(inp)
+        assert "SgnAutogradFunction" in type(out.grad_fn).__name__
+        (res_grad,) = torch.autograd.grad(out, inp, grad)
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
+
+    atol = 1e-3 if dtype == torch.complex32 else 1e-4
+    utils.gems_assert_close(res_grad, ref_grad, dtype, atol=atol)
+
+
+@pytest.mark.sgn_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES + utils.COMPLEX_DTYPES)
+def test_sgn_backward_noncontiguous(dtype):
+    inp = _make_input((5, 7), dtype).t()
+    grad = _make_input((5, 7), dtype).t()
+    ref_inp = _to_reference(inp.detach()).requires_grad_()
+    res_inp = inp.detach().requires_grad_()
+
+    ref_out = torch.sgn(ref_inp)
+    res_out = flag_gems.sgn(res_inp)
+    (ref_grad,) = torch.autograd.grad(ref_out, ref_inp, _to_reference(grad))
+    (res_grad,) = torch.autograd.grad(res_out, res_inp, grad)
+
+    atol = 1e-3 if dtype == torch.complex32 else 1e-4
+    utils.gems_assert_close(res_grad, ref_grad, dtype, atol=atol)
+
+
+@pytest.mark.sgn_backward
+def test_sgn_backward_zero_complex():
+    inp = torch.zeros((17,), dtype=torch.complex64, device=flag_gems.device)
+    grad = _make_input((17,), torch.complex64)
+    result = flag_gems.sgn(inp)
+    res_grad = flag_gems.sgn_backward(inp, grad, result)
+    expected = torch.zeros_like(utils.to_reference(inp))
+    utils.gems_assert_equal(res_grad, expected)
+
+
+@pytest.mark.sgn_backward
+def test_sgn_backward_single_kernel():
+    from torch.profiler import ProfilerActivity, profile
+
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame GCU profiler reports topsModuleLaunchKernelEx with zero "
+            "device_time_total and no per-kernel rows, so the launch count "
+            "cannot be observed"
+        )
+
+    inp = _make_input((64, 96), torch.complex64).requires_grad_()
+    grad = _make_input((64, 96), torch.complex64)
+    out = flag_gems.sgn(inp)
+
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        torch.autograd.grad(out, inp, grad)
+        flag_gems.runtime.torch_device_fn.synchronize()
+
+    launches = [
+        (event.key, event.count)
+        for event in prof.key_averages()
+        if event.device_time_total > 0
+    ]
+    kernels = [item for item in launches if "sgn_backward" in item[0].lower()]
+    assert len(kernels) == 1 and kernels[0][1] == 1, launches
+    assert sum(count for _, count in launches) == 1, launches

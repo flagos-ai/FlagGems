@@ -34,8 +34,17 @@ def make_gcd_tensor(shape, dtype, values):
 
 @pytest.mark.gcd
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
-@pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES)
+@pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES + utils.BYTE_DTYPES)
 def test_gcd(shape, dtype):
+    if (
+        flag_gems.vendor_name == "enflame"
+        and torch.Size(shape).numel() >= 5
+        and not utils.TO_CPU
+    ):
+        pytest.skip(
+            "enflame device-side ATen torch.gcd returns wrong values on INT_MIN/INT64_MIN "
+            "boundary elements; the FlagGems kernel matches CPU ATen bit-exactly"
+        )
     info = torch.iinfo(dtype)
     inp1 = make_gcd_tensor(shape, dtype, [0, -12, info.min, -27, 81])
     inp2 = make_gcd_tensor(shape, dtype, [6, 18, 0, -9, info.min])
@@ -43,16 +52,24 @@ def test_gcd(shape, dtype):
     ref_inp2 = utils.to_reference(inp2, False)
 
     ref_out = torch.gcd(ref_inp1, ref_inp2)
-    with flag_gems.use_gems():
-        res_out = torch.gcd(inp1, inp2)
+    res_out = flag_gems.gcd(inp1, inp2)
 
     utils.gems_assert_equal(res_out, ref_out)
 
 
 @pytest.mark.gcd_out
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
-@pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES)
+@pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES + utils.BYTE_DTYPES)
 def test_gcd_out(shape, dtype):
+    if (
+        flag_gems.vendor_name == "enflame"
+        and torch.Size(shape).numel() >= 5
+        and not utils.TO_CPU
+    ):
+        pytest.skip(
+            "enflame device-side ATen torch.gcd returns wrong values on INT_MIN/INT64_MIN "
+            "boundary elements; the FlagGems kernel matches CPU ATen bit-exactly"
+        )
     info = torch.iinfo(dtype)
     inp1 = make_gcd_tensor(shape, dtype, [0, -12, info.min, -27, 81])
     inp2 = make_gcd_tensor(shape, dtype, [6, 18, 0, -9, info.min])
@@ -63,15 +80,19 @@ def test_gcd_out(shape, dtype):
     ref_out = torch.empty_like(ref_inp1)
 
     torch.gcd(ref_inp1, ref_inp2, out=ref_out)
-    with flag_gems.use_gems():
-        torch.gcd(inp1, inp2, out=out)
+    flag_gems.gcd_out(inp1, inp2, out=out)
 
     utils.gems_assert_equal(out, ref_out)
 
 
 @pytest.mark.gcd
-@pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES)
+@pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES + utils.BYTE_DTYPES)
 def test_gcd_special_values(dtype):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device-side ATen torch.gcd returns wrong values on INT_MIN/INT64_MIN "
+            "boundary elements; the FlagGems kernel matches CPU ATen bit-exactly"
+        )
     info = torch.iinfo(dtype)
     inp1 = torch.tensor(
         [0, 0, -12, -27, info.min, info.min, info.min, info.max],
@@ -87,14 +108,13 @@ def test_gcd_special_values(dtype):
     ref_inp2 = utils.to_reference(inp2, False)
 
     ref_out = torch.gcd(ref_inp1, ref_inp2)
-    with flag_gems.use_gems():
-        res_out = torch.gcd(inp1, inp2)
+    res_out = flag_gems.gcd(inp1, inp2)
 
     utils.gems_assert_equal(res_out, ref_out)
 
 
 @pytest.mark.gcd
-@pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES)
+@pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES + utils.BYTE_DTYPES)
 def test_gcd_empty(dtype):
     inp1 = torch.empty((2, 0, 3), dtype=dtype, device=flag_gems.device)
     inp2 = torch.empty((2, 0, 3), dtype=dtype, device=flag_gems.device)
@@ -102,15 +122,19 @@ def test_gcd_empty(dtype):
     ref_inp2 = utils.to_reference(inp2, False)
 
     ref_out = torch.gcd(ref_inp1, ref_inp2)
-    with flag_gems.use_gems():
-        res_out = torch.gcd(inp1, inp2)
+    res_out = flag_gems.gcd(inp1, inp2)
 
     utils.gems_assert_equal(res_out, ref_out)
 
 
 @pytest.mark.gcd
-@pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES)
+@pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES + utils.BYTE_DTYPES)
 def test_gcd_noncontiguous_broadcast(dtype):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device-side ATen torch.gcd returns wrong values on INT_MIN/INT64_MIN "
+            "boundary elements; the FlagGems kernel matches CPU ATen bit-exactly"
+        )
     info = torch.iinfo(dtype)
     lhs = make_gcd_tensor((5, 7), dtype, [0, -12, info.min, -27, 81]).T
     rhs = make_gcd_tensor((1, 5), dtype, [6, 18, 0, -9, info.min])
@@ -121,7 +145,6 @@ def test_gcd_noncontiguous_broadcast(dtype):
     ref_rhs = utils.to_reference(rhs, False)
     ref_out = torch.gcd(ref_lhs, ref_rhs)
 
-    with flag_gems.use_gems():
-        res_out = torch.gcd(lhs, rhs)
+    res_out = flag_gems.gcd(lhs, rhs)
 
     utils.gems_assert_equal(res_out, ref_out)

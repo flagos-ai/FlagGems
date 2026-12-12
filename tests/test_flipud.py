@@ -32,8 +32,7 @@ def test_accuracy_flipud(shape, dtype):
     original = utils.to_reference(inp.clone(), False)
 
     expected = torch.flipud(ref_inp)
-    with flag_gems.use_gems():
-        result = torch.flipud(inp)
+    result = flag_gems.flipud(inp)
 
     utils.gems_assert_equal(result, expected)
     utils.gems_assert_equal(inp, original)
@@ -52,22 +51,49 @@ def test_accuracy_flipud_non_float(dtype, high):
     inp = torch.randint(0, high, (7, 11), dtype=dtype, device=flag_gems.device)
     expected = torch.flipud(utils.to_reference(inp, False))
 
-    with flag_gems.use_gems():
-        result = torch.flipud(inp)
+    result = flag_gems.flipud(inp)
 
     utils.gems_assert_equal(result, expected)
+
+
+def _make_flipud_low_precision_input(shape, dtype):
+    # randn only supports float dtypes, so build in fp32 and cast down.
+    x = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    return x.to(dtype)
 
 
 @pytest.mark.flipud
+@pytest.mark.parametrize("shape", [(2, 3), (32, 64), (4, 3, 5)])
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES + utils.FP8_DTYPES)
+def test_accuracy_flipud_low_precision(shape, dtype):
+    inp = _make_flipud_low_precision_input(shape, dtype)
+    # CPU flip is not implemented for fp8; flipping only reorders elements, so
+    # the reference computed after an upcast is exactly equivalent.
+    ref_dtype = torch.float32 if dtype in utils.FP8_DTYPES else dtype
+    expected = torch.flipud(utils.to_reference(inp, False).to(ref_dtype))
+
+    result = flag_gems.flipud(inp)
+
+    utils.gems_assert_equal(result.to(ref_dtype), expected)
+    assert result.shape == inp.shape
+
+
+@pytest.mark.flipud
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "kunlunxin",
+    reason="complex tensors are not supported on Kunlunxin XPU",
+)
 @pytest.mark.parametrize("dtype", utils.COMPLEX_DTYPES)
 def test_accuracy_flipud_complex(dtype):
     inp = torch.randn((3, 5), dtype=dtype, device=flag_gems.device).T
-    expected = torch.flipud(utils.to_reference(inp, False))
+    # CPU flip is not implemented for complex32; flip only reorders elements, so
+    # the reference computed after an upcast is exactly equivalent.
+    ref_dtype = torch.complex64 if dtype == torch.complex32 else dtype
+    expected = torch.flipud(utils.to_reference(inp, False).to(ref_dtype))
 
-    with flag_gems.use_gems():
-        result = torch.flipud(inp)
+    result = flag_gems.flipud(inp)
 
-    utils.gems_assert_equal(result, expected)
+    utils.gems_assert_equal(result.to(ref_dtype), expected)
     assert result.stride() == expected.stride()
 
 
@@ -79,8 +105,7 @@ def test_accuracy_flipud_autograd():
     ref_weight = utils.to_reference(weight, False)
 
     (torch.flipud(ref_inp) * ref_weight).sum().backward()
-    with flag_gems.use_gems():
-        (torch.flipud(inp) * weight).sum().backward()
+    (flag_gems.flipud(inp) * weight).sum().backward()
 
     utils.gems_assert_equal(inp.grad, ref_inp.grad)
 
@@ -109,12 +134,13 @@ def _make_channels_last(dtype):
 )
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_accuracy_flipud_noncontiguous(make_input, dtype):
+    if make_input is _make_channels_last and flag_gems.vendor_name == "ascend":
+        pytest.skip("channels_last memory format is not supported on NPU")
     inp = make_input(dtype)
     ref_inp = utils.to_reference(inp, False)
     expected = torch.flipud(ref_inp)
 
-    with flag_gems.use_gems():
-        result = torch.flipud(inp)
+    result = flag_gems.flipud(inp)
 
     utils.gems_assert_equal(result, expected)
     assert result.stride() == expected.stride()
@@ -123,8 +149,5 @@ def test_accuracy_flipud_noncontiguous(make_input, dtype):
 @pytest.mark.flipud
 def test_flipud_rejects_zero_dimensional_input():
     inp = torch.empty((), device=flag_gems.device)
-    with (
-        flag_gems.use_gems(),
-        pytest.raises(RuntimeError, match="Input must be >= 1-d"),
-    ):
+    with pytest.raises(RuntimeError, match="Input must be >= 1-d"):
         torch.flipud(inp)

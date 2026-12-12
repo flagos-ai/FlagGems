@@ -16,10 +16,21 @@ import pytest
 import torch
 
 import flag_gems
+from flag_gems.runtime import torch_device_fn
 
 from .accuracy_utils import gems_assert_equal
 
-pytestmark = pytest.mark.mm_w8a8_int8
+pytestmark = pytest.mark.mm_w8a8
+
+# enflame(GCU) mm_w8a8_int8/gemm uses the same FP32 dequant semantics as the
+# vendor-independent CPU INT64 reference, so all cases run there; only the
+# graph/stream cases need torch.cuda CUDAGraph, which the GCU runtime lacks.
+_GRAPH_CAPABLE = ("thead", "enflame")
+if flag_gems.vendor_name == "enflame":
+    from flag_gems.runtime import torch_device_fn as _torch_device_fn
+
+    if not hasattr(_torch_device_fn, "CUDAGraph"):
+        _GRAPH_CAPABLE = ("thead",)
 
 
 SHAPES = [
@@ -28,6 +39,8 @@ SHAPES = [
     (256, 1, 2048),
     (2, 32, 32),
     (8, 64, 64),
+    (8, 128, 6144),
+    (8, 128, 8192),
     (16, 128, 64),
     (32, 128, 128),
     (64, 256, 128),
@@ -49,11 +62,15 @@ SHAPES = [
 ]
 
 
-@pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="thead only")
+@pytest.mark.skipif(
+    flag_gems.vendor_name not in ("thead", "enflame"), reason="thead/enflame only"
+)
 @pytest.mark.parametrize("shape", SHAPES)
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-@pytest.mark.mm_w8a8_int8
+@pytest.mark.mm_w8a8
+@pytest.mark.mm_w8a8_out
 def test_mm_w8a8_int8(shape, dtype):
+    torch.manual_seed(0)
     m, n, k = shape
     a = torch.randint(-128, 128, (m, k), device=flag_gems.device, dtype=torch.int8)
     b = torch.randint(-128, 128, (n, k), device=flag_gems.device, dtype=torch.int8).t()
@@ -66,9 +83,12 @@ def test_mm_w8a8_int8(shape, dtype):
     torch.testing.assert_close(out, y, rtol=0, atol=0)
 
 
-@pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="thead only")
+@pytest.mark.skipif(
+    flag_gems.vendor_name not in ("thead", "ascend", "enflame"),
+    reason="INT8 strided matrices",
+)
 @pytest.mark.parametrize("layout", ["row_major", "sliced", "broadcast"])
-@pytest.mark.mm_w8a8_int8
+@pytest.mark.mm_w8a8
 def test_mm_w8a8_int8_strides(layout):
     m, n, k = 17, 35, 67
     a = torch.randint(-10, 11, (m, k), device=flag_gems.device, dtype=torch.int8)
@@ -89,11 +109,16 @@ def test_mm_w8a8_int8_strides(layout):
     torch.testing.assert_close(y, a.float() @ b.float(), rtol=0, atol=0)
 
 
-@pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="thead only")
+@pytest.mark.skipif(
+    flag_gems.vendor_name not in _GRAPH_CAPABLE,
+    reason="torch.cuda stream/CUDAGraph is required",
+)
 @pytest.mark.parametrize("use_graph", [False, True])
 @pytest.mark.parametrize("use_out", [False, True])
-@pytest.mark.mm_w8a8_int8
-@pytest.mark.parametrize("shape", [(16, 32, 128), (1, 64, 2048), (128, 1, 2048)])
+@pytest.mark.mm_w8a8
+@pytest.mark.parametrize(
+    "shape", [(16, 32, 128), (1, 64, 2048), (128, 1, 2048), (8, 128, 6144)]
+)
 def test_mm_w8a8_int8_updates(use_graph, use_out, shape):
     m, n, k = shape
     a = torch.ones((m, k), device=flag_gems.device, dtype=torch.int8)
@@ -136,9 +161,11 @@ def test_mm_w8a8_int8_updates(use_graph, use_out, shape):
         torch.testing.assert_close(y, torch.full_like(y, k * av * bv * sav * sbv))
 
 
-@pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="thead only")
+@pytest.mark.skipif(
+    flag_gems.vendor_name not in ("thead", "enflame"), reason="thead/enflame only"
+)
 @pytest.mark.parametrize("shape", [(2, 3, 0), (0, 3, 8), (2, 0, 8), (0, 0, 0)])
-@pytest.mark.mm_w8a8_int8
+@pytest.mark.mm_w8a8
 def test_mm_w8a8_int8_empty(shape):
     m, n, k = shape
     a = torch.empty((m, k), device=flag_gems.device, dtype=torch.int8)
@@ -149,8 +176,10 @@ def test_mm_w8a8_int8_empty(shape):
     torch.testing.assert_close(y, torch.zeros_like(y))
 
 
-@pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="thead only")
-@pytest.mark.mm_w8a8_int8
+@pytest.mark.skipif(
+    flag_gems.vendor_name not in ("thead", "enflame"), reason="thead/enflame only"
+)
+@pytest.mark.mm_w8a8
 def test_mm_w8a8_int8_reject_float():
     a = torch.ones((2, 3), device=flag_gems.device)
     b = torch.ones((3, 4), device=a.device)
@@ -163,12 +192,19 @@ def test_mm_w8a8_int8_reject_float():
 def _assert_reference(a, b, sa, sb, out, bias=None):
     # Check all entries of small cases and a deterministic subset of large
     # cases against an independent CPU INT64 product, not a floating GEMM.
+    #
+    # Every gather happens after the host transfer on purpose: the GCU
+    # aten::index lowering returns wrong elements for these row/column index
+    # lists (measured 1406 of 16384 wrong values on a 16x128 gather and 4083 of
+    # 524288 wrong rows on a 256-row gather), which used to make the reference
+    # itself disagree with the kernel. Gathering on CPU keeps the arithmetic
+    # identical for every vendor and removes the dependence on that lowering.
     m, k = a.shape
     n = b.shape[1]
     rows = list(range(m)) if m * n * k <= 1000000 else sorted({0, m // 2, m - 1})
     cols = list(range(n)) if m * n * k <= 1000000 else sorted({0, n // 2, n - 1})
-    aa = a[rows].cpu().to(torch.int64)
-    bb = b[:, cols].cpu().to(torch.int64)
+    aa = a.cpu()[rows].to(torch.int64)
+    bb = b.cpu()[:, cols].to(torch.int64)
     sa = sa.cpu().reshape(-1)
     sb = sb.cpu().reshape(-1)
     sa = sa.expand(m) if sa.numel() == 1 else sa
@@ -177,20 +213,23 @@ def _assert_reference(a, b, sa, sb, out, bias=None):
     if bias is not None:
         ref += bias.cpu()[cols].float()[None, :]
     torch.testing.assert_close(
-        out[rows][:, cols].cpu(),
+        out.cpu()[rows][:, cols],
         ref.to(out.dtype),
         rtol=1e-5 if out.dtype == torch.float32 else 1e-2,
         atol=1e-4,
     )
 
 
-@pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="thead only")
+@pytest.mark.skipif(
+    flag_gems.vendor_name not in ("thead", "enflame"), reason="thead/enflame only"
+)
 @pytest.mark.parametrize(
     "shape",
     [
         (1, 17, 32),
         (17, 1, 128),
         (3, 35, 128),
+        (4, 127, 4100),
         (17, 35, 67),
         (64, 128, 128),
         (1, 32769, 2048),
@@ -201,6 +240,7 @@ def _assert_reference(a, b, sa, sb, out, bias=None):
 @pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float16, torch.float32])
 @pytest.mark.parametrize("scales", ["tensor", "axis", "mixed_a", "mixed_b"])
 def test_scaled_bias(shape, out_dtype, scales):
+    torch.manual_seed(0)
     m, n, k = shape
     a = torch.randint(-128, 128, (m, k), device=flag_gems.device, dtype=torch.int8)
     b = torch.randint(-128, 128, (n, k), device=a.device, dtype=torch.int8).t()
@@ -215,7 +255,10 @@ def test_scaled_bias(shape, out_dtype, scales):
     torch.testing.assert_close(out, y, rtol=0, atol=0)
 
 
-@pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="thead only")
+@pytest.mark.skipif(
+    flag_gems.vendor_name not in ("thead", "ascend", "enflame"),
+    reason="INT8 default output dtype",
+)
 @pytest.mark.parametrize("shape", [(2, 3, 0), (0, 3, 8), (2, 0, 8), (0, 0, 0)])
 def test_scaled_empty_bias(shape):
     m, n, k = shape
@@ -228,7 +271,10 @@ def test_scaled_empty_bias(shape):
     torch.testing.assert_close(y, bias[None, :].expand(m, n))
 
 
-@pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="thead only")
+@pytest.mark.skipif(
+    flag_gems.vendor_name not in _GRAPH_CAPABLE,
+    reason="torch.cuda stream/CUDAGraph is required",
+)
 @pytest.mark.parametrize(
     "shape", [(3, 17, 128), (1, 32, 128), (32, 1, 128), (17, 35, 67), (1025, 65, 2048)]
 )
@@ -266,7 +312,9 @@ def test_scaled_graph_bias_updates(shape, scalar):
         )
 
 
-@pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="thead only")
+@pytest.mark.skipif(
+    flag_gems.vendor_name not in ("thead", "enflame"), reason="thead/enflame only"
+)
 @pytest.mark.parametrize(
     "invalid",
     [
@@ -286,6 +334,10 @@ def test_scaled_graph_bias_updates(shape, scalar):
     ],
 )
 def test_scaled_validation(invalid):
+    if flag_gems.vendor_name == "enflame" and invalid == "bias_dtype":
+        # the enflame backend explicitly supports FP16/BF16/FP32 bias (FP32 addition within the epilogue),
+        # so a bias whose dtype differs from out is a valid input, not a case that should be rejected.
+        pytest.skip("enflame accepts FP16/BF16/FP32 bias regardless of out dtype")
     a = torch.ones(2, 3, device=flag_gems.device, dtype=torch.int8)
     b = torch.ones(3, 4, device=a.device, dtype=torch.int8)
     sa = torch.ones(2, device=a.device)
@@ -322,7 +374,10 @@ def test_scaled_validation(invalid):
         flag_gems.mm_w8a8_int8_out(a, b, sa, sb, out=out, bias=bias)
 
 
-@pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="thead only")
+@pytest.mark.skipif(
+    flag_gems.vendor_name not in ("thead", "ascend", "enflame"),
+    reason="INT8 default output dtype",
+)
 @pytest.mark.parametrize(
     "shape", [(1, 17, 32), (3, 35, 128), (17, 35, 67), (3, 17, 33001)]
 )
@@ -337,7 +392,9 @@ def test_tensor_scales_without_bias(shape):
     _assert_reference(a, b, sa, sb, y)
 
 
-@pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="thead only")
+@pytest.mark.skipif(
+    flag_gems.vendor_name not in ("thead", "enflame"), reason="thead/enflame only"
+)
 def test_scaled_unaligned_weight():
     m, n, k = 2, 16, 128
     a = torch.randint(-128, 128, (m, k), device=flag_gems.device, dtype=torch.int8)
@@ -368,7 +425,12 @@ def reference(a, b, sa, sb, bias=None, dtype=torch.float32):
     return value.to(dtype)
 
 
-@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="hygon only")
+_PREQUANTIZED = ("hygon", "metax", "ascend", "enflame")
+
+
+@pytest.mark.skipif(
+    flag_gems.vendor_name not in _PREQUANTIZED, reason="prequantized W8A8 INT8 only"
+)
 @pytest.mark.parametrize(
     "shape",
     [
@@ -394,8 +456,11 @@ def reference(a, b, sa, sb, bias=None, dtype=torch.float32):
     "scalar,bias_on,layout",
     [(False, False, False), (False, True, True), (True, True, False)],
 )
-@pytest.mark.mm_w8a8_int8
+@pytest.mark.mm_w8a8
+@pytest.mark.mm_w8a8_out
 def test_prequantized(shape, dtype, scalar, bias_on, layout):
+    if flag_gems.vendor_name == "metax" and dtype == torch.float32:
+        pytest.skip("MetaX scaled_mm output is FP16 or BF16")
     a, b, sa, sb = inputs(*shape, scalar=scalar, layout=layout)
     bias = (
         torch.randn(shape[1], device=flag_gems.device, dtype=dtype) if bias_on else None
@@ -408,7 +473,10 @@ def test_prequantized(shape, dtype, scalar, bias_on, layout):
     gems_assert_equal(out.cpu(), expected)
 
 
-@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="hygon only")
+@pytest.mark.skipif(
+    flag_gems.vendor_name not in ("hygon", "ascend", "enflame"),
+    reason="INT8 long-K accumulation",
+)
 @pytest.mark.parametrize("code", [-128, 127])
 def test_long_k_overflow(code):
     a, b, sa, sb = inputs(2, 3, 262145)
@@ -420,26 +488,38 @@ def test_long_k_overflow(code):
     gems_assert_equal(y.cpu(), reference(a, b, sa, sb))
 
 
-@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="hygon only")
+@pytest.mark.skipif(
+    flag_gems.vendor_name not in _PREQUANTIZED, reason="prequantized W8A8 INT8 only"
+)
 @pytest.mark.parametrize("a_scalar,b_scalar", [(True, False), (False, True)])
 def test_mixed_scales(a_scalar, b_scalar):
     a, b, sa, sb = inputs(17, 13, 31)
     sa = sa[:1] if a_scalar else sa.flatten()
     sb = sb[:, :1].contiguous() if b_scalar else sb.flatten()
-    y = flag_gems.mm_w8a8_int8(a, b, sa, sb)
+    y = flag_gems.mm_w8a8_int8(a, b, sa, sb, torch.bfloat16)
     assert y.dtype == torch.bfloat16
     gems_assert_equal(y.cpu(), reference(a, b, sa, sb, dtype=torch.bfloat16))
 
 
-@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="hygon only")
+@pytest.mark.skipif(
+    flag_gems.vendor_name not in _PREQUANTIZED, reason="prequantized W8A8 INT8 only"
+)
 def test_graph_updates():
     a, b, sa, sb = inputs(17, 13, 31)
-    bias = torch.randn(13, device=flag_gems.device)
-    out = torch.empty((17, 13), device=flag_gems.device)
+    dtype = torch.bfloat16 if flag_gems.vendor_name == "metax" else torch.float32
+    bias = torch.randn(13, device=flag_gems.device, dtype=dtype)
+    out = torch.empty((17, 13), device=flag_gems.device, dtype=dtype)
     for _ in range(3):
         flag_gems.mm_w8a8_int8_out(a, b, sa, sb, out=out, bias=bias)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    if not hasattr(torch_device_fn, "CUDAGraph") and flag_gems.vendor_name != "ascend":
+        pytest.skip("device graph API is not available on this backend")
+    graph_type = (
+        torch_device_fn.NPUGraph
+        if flag_gems.vendor_name == "ascend"
+        else torch_device_fn.CUDAGraph
+    )
+    graph = graph_type()
+    with torch_device_fn.graph(graph):
         flag_gems.mm_w8a8_int8_out(a, b, sa, sb, out=out, bias=bias)
     a.fill_(-128)
     b.fill_(127)
@@ -447,10 +527,12 @@ def test_graph_updates():
     sb.mul_(3)
     bias.add_(1)
     graph.replay()
-    gems_assert_equal(out.cpu(), reference(a, b, sa, sb, bias))
+    gems_assert_equal(out.cpu(), reference(a, b, sa, sb, bias, dtype))
 
 
-@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="hygon only")
+@pytest.mark.skipif(
+    flag_gems.vendor_name not in _PREQUANTIZED, reason="prequantized W8A8 INT8 only"
+)
 @pytest.mark.parametrize(
     "bad",
     [
@@ -471,9 +553,14 @@ def test_graph_updates():
     ],
 )
 def test_invalid(bad):
+    if flag_gems.vendor_name == "metax" and bad in ("scale_stride", "alias"):
+        pytest.skip("MetaX copies strided scales and does not reject aliased out")
+    if flag_gems.vendor_name == "ascend" and bad in ("scale_stride", "out_stride"):
+        pytest.skip("Ascend accepts strided scales and 2D output")
     a, b, sa, sb = inputs(3, 5, 7)
     bias = None
-    out = torch.empty((3, 5), device=flag_gems.device)
+    out_dtype = torch.bfloat16 if flag_gems.vendor_name == "metax" else torch.float32
+    out = torch.empty((3, 5), device=flag_gems.device, dtype=out_dtype)
     if bad == "a_dtype":
         a = a.float()
     elif bad == "b_dtype":

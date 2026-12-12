@@ -71,18 +71,19 @@ def test_native_batch_norm(shape, dtype, affine, caplog):
         1e-5,
     )
 
-    with caplog.at_level("DEBUG", logger="flag_gems.ops.native_batch_norm"):
-        with flag_gems.use_gems():
-            result = torch.ops.aten.native_batch_norm.default(
-                inp,
-                weight,
-                bias,
-                running_mean,
-                running_var,
-                True,
-                0.1,
-                1e-5,
-            )
+    with caplog.at_level(
+        "DEBUG", logger=utils.gems_log_logger(flag_gems.native_batch_norm)
+    ):
+        result = flag_gems.native_batch_norm(
+            inp,
+            weight,
+            bias,
+            running_mean,
+            running_var,
+            True,
+            0.1,
+            1e-5,
+        )
 
     assert (
         f"{utils.gems_log_prefix(flag_gems.native_batch_norm)} NATIVE_BATCH_NORM"
@@ -134,15 +135,16 @@ def test_batch_norm(shape, dtype, affine):
         eps=eps,
     )
 
-    with flag_gems.use_gems():
-        res_out = torch.nn.functional.batch_norm(
-            inp,
-            running_mean,
-            running_var,
-            weight=weight,
-            bias=bias,
-            eps=eps,
-        )
+    res_out = flag_gems.native_batch_norm(
+        inp,
+        weight,
+        bias,
+        running_mean,
+        running_var,
+        False,
+        0.1,
+        eps,
+    )[0]
 
     utils.gems_assert_close(res_out, ref_out, dtype)
     utils.gems_assert_close(running_mean, ref_running_mean, dtype)
@@ -150,6 +152,7 @@ def test_batch_norm(shape, dtype, affine):
 
 
 @pytest.mark.batch_norm_backward
+@pytest.mark.native_batch_norm_backward
 @pytest.mark.parametrize("shape", SHAPES)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 @pytest.mark.parametrize("affine", [True, False])
@@ -196,23 +199,22 @@ def test_batch_norm_backward(shape, dtype, affine):
         eps,
         output_mask,
     )
-    with flag_gems.use_gems():
-        (
-            res_in_grad,
-            res_weight_grad,
-            res_bias_grad,
-        ) = torch.ops.aten.native_batch_norm_backward(
-            res_grad,
-            res_inp,
-            res_weight,
-            res_running_mean,
-            res_running_var,
-            res_save_mean,
-            res_save_invstd,
-            train,
-            eps,
-            output_mask,
-        )
+    (
+        res_in_grad,
+        res_weight_grad,
+        res_bias_grad,
+    ) = flag_gems.batch_norm_backward(
+        res_grad,
+        res_inp,
+        res_weight,
+        res_running_mean,
+        res_running_var,
+        res_save_mean,
+        res_save_invstd,
+        train,
+        eps,
+        output_mask,
+    )
 
     reduce_dim = math.prod(shape) // C
     utils.gems_assert_close(res_in_grad, ref_in_grad, dtype, reduce_dim=reduce_dim)
@@ -222,4 +224,87 @@ def test_batch_norm_backward(shape, dtype, affine):
         )
         utils.gems_assert_close(
             res_bias_grad, ref_bias_grad, dtype, reduce_dim=reduce_dim
+        )
+
+
+@pytest.mark.native_batch_norm
+@pytest.mark.parametrize("shape", [(4, 3, 8, 8), (2, 4, 16)])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("affine", [True, False])
+def test_native_batch_norm_no_running_stats(shape, dtype, affine):
+    channel_count = shape[1]
+
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    original = utils.to_reference(inp).clone()
+
+    weight = (
+        torch.randn(channel_count, dtype=dtype, device=flag_gems.device)
+        if affine
+        else None
+    )
+    bias = torch.randn_like(weight) if affine else None
+
+    ref_result = torch.ops.aten.native_batch_norm.default(
+        utils.to_reference(inp, True),
+        utils.to_reference(weight, True),
+        utils.to_reference(bias, True),
+        None,
+        None,
+        True,
+        0.1,
+        1e-5,
+    )
+
+    result = flag_gems.native_batch_norm(
+        inp,
+        weight,
+        bias,
+        None,
+        None,
+        True,
+        0.1,
+        1e-5,
+    )
+
+    for actual, expected in zip(result, ref_result):
+        utils.gems_assert_close(actual, expected, dtype)
+
+    utils.gems_assert_equal(inp, original)
+
+
+@pytest.mark.native_batch_norm
+@pytest.mark.parametrize("missing", ["mean", "var"])
+def test_native_batch_norm_mismatched_running_stats(missing):
+    channel_count = 3
+    inp = torch.randn(
+        (4, channel_count, 8, 8),
+        dtype=torch.float32,
+        device=flag_gems.device,
+    )
+
+    running_mean = torch.zeros(
+        channel_count, dtype=torch.float32, device=flag_gems.device
+    )
+    running_var = torch.ones(
+        channel_count, dtype=torch.float32, device=flag_gems.device
+    )
+
+    if missing == "mean":
+        running_mean = None
+    else:
+        running_var = None
+
+    with pytest.raises(
+        ValueError,
+        match="running_mean and running_var must either both be None or neither be None",
+    ):
+        flag_gems.native_batch_norm(
+            inp,
+            None,
+            None,
+            running_mean,
+            running_var,
+            True,
+            0.1,
+            1e-5,
         )

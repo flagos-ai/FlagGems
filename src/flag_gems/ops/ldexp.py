@@ -56,7 +56,18 @@ def ldexp_func(x, y):
     if y.dtype.is_int() and x.dtype.is_floating():
         exponent = tl.maximum(tl.minimum(y, 2147483647), -2147483648).to(tl.int32)
         return _ldexp(x.to(tl.float32), exponent)
-    return x.to(tl.float32) * tl.exp2(y.to(tl.float32))
+    xf = x.to(tl.float32)
+    p = tl.exp2(y.to(tl.float32))
+    prod = xf * p
+    # IEEE: a zero product (underflow or a zero operand) carries the XOR of the
+    # operand signs. Some backends fold `x * 0.0` to +0.0 under fast-math
+    # noSignedZeros and exp2(-inf) is +0, which dropped the sign of -0.0 and of
+    # negative underflows on Hygon. Rebuild the signed zero from the operand
+    # sign bits; NaNs and infinities never satisfy `prod == 0`.
+    zero = prod == 0.0
+    sign_xor = (xf.to(tl.int32, bitcast=True) ^ p.to(tl.int32, bitcast=True)) < 0
+    neg_zero = tl.full((), -2147483648, tl.int32).to(tl.float32, bitcast=True)
+    return tl.where(zero, tl.where(sign_xor, neg_zero, 0.0), prod)
 
 
 @pointwise_dynamic(is_tensor=[True, True], promotion_methods=[(0, 1, "INT_TO_FLOAT")])
@@ -282,8 +293,42 @@ def _ldexp_impl(self, other, out=None):
     return _copy_result(out, result)
 
 
+def ldexp_backward(grad_output, self, other):
+    """Backward of ``ldexp``.
+
+    ``d/dx ldexp(x, y) = 2^y`` and, for a floating-point exponent,
+    ``d/dy ldexp(x, y) = x * 2^y * ln(2)``. Integer exponents are not
+    differentiable and return ``None``. Complex ``self`` only supports the
+    ``self`` gradient here.
+    """
+    logger.debug("GEMS LDEXP_BACKWARD")
+    scale = _ldexp_impl(torch.ones_like(self), other)
+    grad_self = grad_output * scale
+    if other.is_floating_point() and not self.is_complex():
+        ln2 = 0.6931471805599453
+        grad_other = grad_output * self * scale * ln2
+        return grad_self, grad_other
+    return grad_self, None
+
+
+class LdexpFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, self, other):
+        ctx.save_for_backward(self, other)
+        return _ldexp_forward(self, other)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        self, other = ctx.saved_tensors
+        return ldexp_backward(grad_output, self, other)
+
+
 def ldexp(self, other):
     logger.debug("GEMS LDEXP")
+    return LdexpFunction.apply(self, other)
+
+
+def _ldexp_forward(self, other):
     return _ldexp_impl(self, other)
 
 

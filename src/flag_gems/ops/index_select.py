@@ -53,13 +53,17 @@ def index_select_kernel(
 
 
 def index_select(inp, dim, index):
-    logger.debug("GEMS INDEX SELECT")
+    logger.debug("GEMS INDEX_SELECT")
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
     assert index.ndim <= 1, "Index should have dimension 1 or 0"
 
     if index.ndim == 0:
         index = index.unsqueeze(0)
     dim = dim % inp.ndim
+    # The kernel reads the index tensor with flat offsets, so a strided view
+    # (e.g. a sliced index) has to be materialised first; otherwise it selects
+    # the wrong rows instead of following index.stride(0).
+    index = index.contiguous()
     inp_shape = list(inp.shape)
     index_len = index.numel()
 

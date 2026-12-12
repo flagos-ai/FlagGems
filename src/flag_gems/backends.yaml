@@ -36,6 +36,12 @@
 # "triton:" — vendor-specific Triton packages for this backend
 # "flagtree:" — FlagTree package for this backend (preferred)
 #
+# "extra_index:" — additional PyPI index URL searched (after pypi_base and
+#   mirror) when installing this backend's deps and compiler package.
+#   TEMPORARY escape hatch only: all packages should normally be published
+#   to pypi_base (FlagOS). Use this only while a vendor's packages are not
+#   yet available there, and remove it once FlagOS catches up.
+#
 # "env:" — environment variables to export (key: value pairs).
 #   Written into .venv/bin/activate by setup.sh so that
 #   `source .venv/bin/activate` sets up the full environment.
@@ -64,14 +70,17 @@ backends:
     python: "3.12"
     cmake_backend: CUDA
     triton: triton==3.6.0
-    flagtree: flagtree==0.6.1
+    flagtree: flagtree==0.7.0
     env:
       PATH: /usr/local/cuda/bin:$PATH
       LD_LIBRARY_PATH: /usr/local/cuda/lib64:$LD_LIBRARY_PATH
+      USE_FLAGCX: "OFF"
     deps:
-      - torch==2.11.0+cu130
+      - flagcx==0.14.1+cuda13.3
+      - numpy==1.26.4
+      - torch==2.13.0+cu130
       - torchaudio==2.11.0+cu130
-      - torchvision==0.26.0+cu130
+      - torchvision==0.28.0+cu130
 
   ascend-cann850:
     python: "3.11"
@@ -93,12 +102,17 @@ backends:
     triton: triton==3.5.0
     triton_post_install:
       - triton_ascend==3.2.1
-    flagtree: flagtree==0.6.1+ascend3.5
+    flagtree: flagtree==0.7.1a1+ascend3.5
     env_source:
       - /usr/local/Ascend/cann/set_env.sh
     deps:
+      - cann-shmem==1.6.0
+      - flagcx==0.14.1+cann9.0.0
+      - numpy==1.26.4
       - torch==2.10.0+cpu
       - torch-npu==2.10.0
+      - torchaudio==2.10.0+cpu
+      - torchvision==0.25.0+cpu
       - decorator==5.2.1
       - attrs==25.3.0
       - psutil==7.0.0
@@ -165,7 +179,7 @@ backends:
     python: "3.12"
     cmake_backend: GCU
     triton: triton==3.6.0
-    flagtree: flagtree==0.6.1+enflame3.6
+    flagtree: flagtree==0.7.1+enflame3.6
     triton_post_install:
       - triton-gcu==3.6.0+1.0.20260722
     # This version of flagtree doesn't work yet
@@ -188,10 +202,25 @@ backends:
       - tops-extension==3.6.20260529+torch.2.11.0
       - topstx==1.10.6
 
-  hygon:
+  evas-epoch100:
+    python: "3.10"
+    flagtree: flagtree==0.7.0+evas3.6
+    env:
+      FLAGTREE_BACKEND: evas
+      GEMS_VENDOR: evas
+      GLIBC_TUNABLES: glibc.rtld.optional_static_tls=262144
+    deps:
+      - numpy==1.26.4
+      - torch==2.11.0+cpu
+      - torch_lpu==2.11.0+tag.cxx11.abi
+
+  hygon-dtk2604:
     python: "3.10"
     triton: triton==3.5.1+das.opt1.dtk2604.torch290
-    flagtree: flagtree==0.6.1+hcu3.6
+    # Match the flagos-runtime-hygon-dtk26.04:2.2.0 image, which preinstalls
+    # flagtree 0.7.0+hcu3.6; the reconcile step then skips it instead of
+    # reinstalling the older 0.6.1 over the network.
+    flagtree: flagtree==0.7.0+hcu3.6
     env_source:
       - /opt/dtk-26.04/env.sh
     env:
@@ -200,11 +229,14 @@ backends:
       - torch==2.9.0+das.opt1.dtk2604
       - flash_attn==2.8.3+das.opt1.dtk2604.torch290
 
-  iluvatar:
+  iluvatar-corex450:
     python: "3.12"
     cmake_backend: IX
     triton: triton==3.2.0+corex.4.5.0.20260804
-    flagtree: flagtree==0.6.1+iluvatar3.6
+    # Match the flagos-runtime-iluvatar-corex4.5.0:2.2.0 image, which preinstalls
+    # flagtree 0.7.0+iluvatar3.6; the reconcile step then skips it instead of
+    # reinstalling the older 0.6.1 over the network.
+    flagtree: flagtree==0.7.0+iluvatar3.6
     env:
       COREX_ROOT: /usr/local/corex
       PATH: $COREX_ROOT/bin:$PATH
@@ -216,10 +248,10 @@ backends:
       - torchvision==0.25.0+corex.4.5.0.20260804
       - numpy<2
 
-  kunlunxin:
-    python: "3.10"
-    triton: triton==3.6.0+gitcd2d6c1b
-    flagtree: flagtree==0.6.1+xpu3.6
+  kunlunxin-xre5371:
+    python: "3.12"
+    triton: triton==3.0.0+f69a5406
+    flagtree: flagtree==0.7.1+xpu3.6
     env:
       PATH: /usr/local/xpu/bin:$PATH
       XPU_EVENT_KL3_ENABLE: "1"
@@ -228,23 +260,27 @@ backends:
       - apex==0.1
       - benchflow==1.0.0
       - colorama==0.4.6
-      - flash_attn==2.4.2+7e2dd4d
+      - flagcx==0.14.1+xre5.37.1
+      - flash_attn==2.4.2+2b2086c
       - hydrax==0.1.0
       - hyperparameter==0.5.6
+      - numpy==1.26.4
+      - proteus==0.1.0
       - psutil==6.1.0
       - regex==2026.4.4
       - torch==2.9.0+cu129
       - torchaudio==2.9.0+cu129
       - torchvision==0.24.0+cu129
       - torch_plugin==0.1.0
-      - torch_xray==2.0.4
-      - xformers==0.0.29+1e7a8ec.d20260114
+      - torch_xray==2.0.7
+      - xflashinfer_ops==0.2.669+463a571c
+      - xformers==0.0.29+f02edb4.d20260401
       - xmlir==1.0.0.1
 
   metax-maca3810:
     python: "3.12"
     triton: triton==3.6.0+metax3.8.1.0
-    flagtree: flagtree==0.7.0rc3+metax3.6
+    flagtree: flagtree==0.7.0+metax3.6
     env:
       MACA_PATH: /opt/maca
       PATH: /opt/maca/mxgpu_llvm/bin:/opt/maca/bin:${PATH}
@@ -260,6 +296,21 @@ backends:
       - torchcodec==0.6.0+metax3.8.1.0
       - torchaudio==2.4.1+metax3.8.1.0
       - torchvision==0.25.0+metax3.8.1.0
+
+  metax-maca3720:
+    python: "3.12"
+    triton: triton==3.0.0+metax3.7.2.0
+    flagtree: flagtree==3.1.0+metax3.7.2.0
+    env:
+      MACA_PATH: /opt/maca
+      PATH: /opt/maca/mxgpu_llvm/bin:/opt/maca/bin:${PATH}
+      LD_LIBRARY_PATH: /opt/maca/lib:/opt/maca/mxgpu_llvm/lib:$LD_LIBRARY_PATH
+    deps:
+      - torch==2.8.0+metax3.7.2.0
+      - torchaudio==2.4.1+metax3.7.2.0
+      - torchvision==0.15.1+metax3.7.2.0
+      - flash_attn==2.6.3+metax3.7.2.0torch2.8
+      - numpy==2.3.5
 
   mthreads-musa436:
     python: "3.10"
@@ -279,7 +330,7 @@ backends:
     python: "3.10"
     cmake_backend: MUSA
     triton: triton==3.6.0
-    flagtree: flagtree==0.6.0+mthreads3.6
+    flagtree: flagtree==0.7.0+mthreads3.6
     env:
       MUSA_HOME: /usr/local/musa
       PATH: $MUSA_HOME/bin:$PATH
@@ -288,14 +339,15 @@ backends:
       - torch==2.9.1+musa5.2.0
       - torch_musa==2.9.1
       - mkl==2024.0.0
+      - torchada==0.1.54
 
-  spacemit:
+  spacemit-xxx:
     python: "3.12"
     triton: triton==3.6.0+spacemit.a5
     deps:
       - torch==2.8.0+spacemit.0
 
-  sunrise:
+  sunrise-tangrt120:
     python: "3.10"
     triton: triton==3.6.0.1+git0a5cfb35
     # flagtree==0.6.0+sunrise3.6 — requires GLIBC_2.39, unavailable on current runner
@@ -307,23 +359,27 @@ backends:
       - torchvision==0.26.0+cpu
       - torch-ptpu==0.2.3+torch2.11
 
-  thead:
+  thead-ppu210:
     python: "3.12"
-    triton: triton==3.5.0+ppu2.0.0.oe
+    triton: triton==3.5.0+v0.2.0.ppu2.1.1
+    flagtree: flagtree==0.7.1+ppu3.6
     env_source:
       - /usr/local/PPU_SDK/envsetup.sh
     deps:
-      - torch==2.9.0+ppu2.0.0.oe
+      - numpy==1.26.4
+      - torch==2.10.0+v0.1.0.ppu2.1.1
+      - torchaudio==2.10.0+v0.1.0.ppu2.1.1
+      - torchvision==0.25.0+v0.1.0.ppu2.1.1
 
-  tsingmicro:
-    python: "3.10"
-    triton: triton==3.3.0+gitfe2a28fa
-    flagtree: flagtree==0.5.0.post20260612+git705a4064
+  tsingmicro-tsm563:
+    python: "3.12"
+    triton: triton==3.7.1
+    flagtree: flagtree==0.7.0+tsingmicro3.6
     env:
       KUIPER_PATH: /usr/local/kuiper
       TX8_DEPS_ROOT: /usr/local/tx8_deps
-      PATH: /usr/local/kuiper/bin:${PATH}
       LLVM_SYSPATH: /usr/local/llvm
+      PATH: /usr/local/kuiper/bin:${PATH}
       LLVM_BINARY_DIR: ${LLVM_SYSPATH}/bin
       PYTHONPATH: ${LLVM_SYSPATH}/python_packages/mlir_core
       LD_LIBRARY_PATH: /usr/local/kuiper/lib:/usr/local/kuiper/tsm8-profiler/lib:${TX8_DEPS_ROOT}/lib:${LD_LIBRARY_PATH}
@@ -331,8 +387,10 @@ backends:
       TORCH_COMPILE_DISABLE: "1"
 
     deps:
-      - torch==2.7.0+cpu
-      - torchvision==0.22.0+cpu
-      - torchaudio==2.7.0+cpu
-      - torch_txda==0.1.0+20260615.37ba6bbd
-      - txops==0.1.0+20260508.60287151
+      - numpy==1.26.4
+      - torch==2.13.0+cpu
+      - torchvision==0.28.0+cpu
+      - torchaudio==2.11.0+cpu
+      - torch_txda==0.1.0+20261109.4367a021
+      - txops==0.1.0+20261109.e94d9509
+      - flagcx==0.14.1+tsm5.6.3
