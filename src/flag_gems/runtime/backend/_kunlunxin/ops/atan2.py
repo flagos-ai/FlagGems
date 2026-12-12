@@ -231,8 +231,8 @@ def _round_to_dtype(v, dt: tl.constexpr):
 
 
 @triton.jit
-def _row_sum_kernel(X, O, M, R, BM: tl.constexpr, BN: tl.constexpr):
-    """`O[m] = sum(X[m, :])` for a contiguous [M, R] input, fp32 accumulate."""
+def _row_sum_kernel(X, out_ptr, M, R, BM: tl.constexpr, BN: tl.constexpr):
+    """`out_ptr[m] = sum(X[m, :])` for a contiguous [M, R] input, fp32 accumulate."""
     pid = tl.program_id(0)
     rows = pid * BM + tl.arange(0, BM)[:, None]
     cols = tl.arange(0, BN)[None, :]
@@ -240,8 +240,8 @@ def _row_sum_kernel(X, O, M, R, BM: tl.constexpr, BN: tl.constexpr):
     value = tl.load(X + rows * R + cols, mask=mask, other=0.0).to(tl.float32)
     total = tl.sum(value, axis=1)
     out_rows = pid * BM + tl.arange(0, BM)
-    out_dtype: tl.constexpr = O.dtype.element_ty
-    tl.store(O + out_rows, _round_to_dtype(total, out_dtype), out_rows < M)
+    out_dtype: tl.constexpr = out_ptr.dtype.element_ty
+    tl.store(out_ptr + out_rows, _round_to_dtype(total, out_dtype), out_rows < M)
 
 
 @triton.jit
