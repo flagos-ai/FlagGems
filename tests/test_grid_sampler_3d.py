@@ -1,3 +1,5 @@
+import platform
+
 import pytest
 import torch
 
@@ -165,3 +167,67 @@ def test_grid_sampler_3d_explicit_autograd_rejection():
     assert not actual.requires_grad
     with pytest.raises(RuntimeError, match="does not require grad"):
         torch.autograd.grad(actual.sum(), (inp, grid))
+
+
+@pytest.mark.grid_sampler_3d
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend backend coverage")
+@pytest.mark.parametrize("interpolation_mode", [0, 1])
+@pytest.mark.parametrize("padding_mode", [0, 1, 2])
+@pytest.mark.parametrize("align_corners", [False, True])
+def test_grid_sampler_3d_ascend_strides_and_boundary(
+    interpolation_mode, padding_mode, align_corners, caplog
+):
+    # A singleton axis, a strided volume, and a strided grid exercise address
+    # calculation and the coordinate rules independently of the staged path.
+    volume = torch.arange(1, 41, dtype=torch.float32).reshape(1, 2, 1, 4, 5)
+    # CPU ATen converts NaN coordinate indices differently on non-ARM hosts.
+    nan_coord = float("nan") if platform.machine() in {"aarch64", "arm64"} else 0.0
+    coords = torch.tensor(
+        [
+            [-1.0, -1.0, 1.0],
+            [1.0, 1.0, -1.0],
+            [0.0, 0.0, 0.0],
+            [-3.5, 2.75, 0.25],
+            [nan_coord, 0.0, 0.0],
+            [float("inf"), 0.0, 0.0],
+            [-float("inf"), 0.0, 0.0],
+            [1.0e10, -1.0e10, 0.0],
+        ],
+        dtype=torch.float32,
+    ).reshape(1, 2, 2, 2, 3)
+    inp = volume.to(flag_gems.device).transpose(-1, -2)
+    grid = coords.to(flag_gems.device).transpose(1, 2)
+    params = (interpolation_mode, padding_mode, align_corners)
+    ref = torch.ops.aten.grid_sampler_3d(
+        volume.transpose(-1, -2).double(), coords.transpose(1, 2).double(), *params
+    )
+    with caplog.at_level(
+        "DEBUG", logger=utils.gems_log_logger(flag_gems.grid_sampler_3d)
+    ):
+        result = flag_gems.grid_sampler_3d(inp, grid, *params)
+    assert (
+        f"{utils.gems_log_prefix(flag_gems.grid_sampler_3d)} GRID_SAMPLER_3D"
+        in caplog.text
+    )
+    assert result.is_contiguous()
+    utils.gems_assert_close(result, ref, torch.float32, equal_nan=True, atol=1e-5)
+
+
+@pytest.mark.grid_sampler_3d
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend backend coverage")
+@pytest.mark.parametrize(
+    "shape, output_size",
+    [
+        ((0, 2, 3, 4, 5), (2, 1, 3)),
+        ((1, 0, 3, 4, 5), (2, 1, 3)),
+        ((1, 2, 3, 4, 5), (2, 0, 3)),
+    ],
+)
+def test_grid_sampler_3d_ascend_empty_output(shape, output_size):
+    n, c, _, _, _ = shape
+    inp = torch.empty(shape, device=flag_gems.device)
+    grid = torch.empty((n, *output_size, 3), device=flag_gems.device)
+    result = flag_gems.grid_sampler_3d(inp, grid)
+    assert result.shape == (n, c, *output_size)
+    assert result.dtype == inp.dtype
+    assert result.device == inp.device
