@@ -574,11 +574,11 @@ def test_index_put_checked_broadcast(kind, accumulate):
     x = inp.to(flag_gems.device)
     v = values.to(flag_gems.device)
     result = flag_gems.index_put(x, device_indices, v, accumulate)
-    torch.testing.assert_close(result.cpu(), expected)
-    torch.testing.assert_close(x.cpu(), inp)
+    utils.gems_assert_close(result, expected, expected.dtype, atol=0)
+    utils.gems_assert_close(x, inp, inp.dtype, atol=0)
     result = flag_gems._index_put_impl_(x, device_indices, v, accumulate, False)
     assert result is x
-    torch.testing.assert_close(x.cpu(), expected)
+    utils.gems_assert_close(x, expected, expected.dtype, atol=0)
 
 
 @pytest.mark.index_put_

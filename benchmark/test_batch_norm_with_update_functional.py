@@ -92,9 +92,7 @@ def test__batch_norm_with_update_functional():
         torch_op=torch.ops.aten._batch_norm_with_update_functional,
         dtypes=consts.FLOAT_DTYPES,
     )
-    from flag_gems.ops._batch_norm_with_update_functional import (
-        _batch_norm_with_update_functional as gems_bn,
-    )
+    import flag_gems
 
-    bench.set_gems(gems_bn)
+    bench.set_gems(flag_gems._batch_norm_with_update_functional)
     bench.run()

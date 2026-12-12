@@ -278,6 +278,7 @@ def test_linalg_eigh_jacobi(shape, dtype):
 @pytest.mark.parametrize(
     "dtype", [torch.complex64, pytest.param(torch.complex128, marks=_SKIP_FP64)]
 )
+@utils._SKIP_COMPLEX
 def test_linalg_eigh_complex(shape, dtype):
     """Complex inputs: real embedding then the real Jacobi path."""
     inp = make_symmetric_matrix(shape, dtype, flag_gems.device)
@@ -402,6 +403,7 @@ def test_linalg_eigh_2x2_low_precision(shape, dtype):
 @pytest.mark.parametrize(
     "dtype", [torch.complex64, pytest.param(torch.complex128, marks=_SKIP_FP64)]
 )
+@utils._SKIP_COMPLEX
 def test_linalg_eigh_trivial_complex(shape, dtype):
     """Complex n < 2 (0x0 / 1x1): diagonal/identity on device."""
     inp = make_symmetric_matrix(shape, dtype, flag_gems.device)
@@ -425,6 +427,7 @@ def test_linalg_eigh_trivial_complex(shape, dtype):
 @pytest.mark.parametrize(
     "dtype", [torch.complex64, pytest.param(torch.complex128, marks=_SKIP_FP64)]
 )
+@utils._SKIP_COMPLEX
 def test_linalg_eigh_batch_complex(shape, dtype):
     """Batched complex n > 2: real embedding then the real Jacobi path."""
     inp = make_symmetric_matrix(shape, dtype, flag_gems.device)
@@ -469,6 +472,7 @@ def test_linalg_eigh_uplo_upper(shape, dtype):
 @pytest.mark.parametrize(
     "dtype", [torch.complex64, pytest.param(torch.complex128, marks=_SKIP_FP64)]
 )
+@utils._SKIP_COMPLEX
 def test_linalg_eigh_uplo_upper_complex(shape, dtype):
     """UPLO="U" on the complex path."""
     inp = make_symmetric_matrix(shape, dtype, flag_gems.device, symmetric_only=False)
@@ -520,6 +524,7 @@ def test_linalg_eigh_jacobi_global(shape, dtype):
     ids=[f"complex_global_n{s[0]}" for s in EIG_COMPLEX_GLOBAL_SHAPES],
 )
 @pytest.mark.parametrize("dtype", [torch.complex64])
+@utils._SKIP_COMPLEX
 def test_linalg_eigh_complex_global(shape, dtype):
     """Complex n >= 48: real embedding (2n >= 96) hits the global Jacobi path."""
     inp = make_symmetric_matrix(shape, dtype, flag_gems.device)
@@ -684,6 +689,7 @@ def test_underlying_linalg_eigh_no_vectors_global(shape, dtype):
     ids=[f"ueigh_no_v_complex_global_n{s[0]}" for s in EIG_COMPLEX_GLOBAL_SHAPES],
 )
 @pytest.mark.parametrize("dtype", [torch.complex64])
+@utils._SKIP_COMPLEX
 def test_underlying_linalg_eigh_no_vectors_complex_global(shape, dtype):
     """compute_v=False on the complex global path (complex64, 2n > 128).
 
@@ -1108,6 +1114,7 @@ def test_linalg_eigh_backward_requires_grad_mode(dtype):
 
 
 @pytest.mark.linalg_eigh_backward
+@utils._SKIP_COMPLEX
 def test_linalg_eigh_backward_complex_not_implemented():
     """The complex eigenvector gradient is phase-ambiguous; both sides refuse."""
     inp = _make_eigh_input((4, 4), torch.complex64)
