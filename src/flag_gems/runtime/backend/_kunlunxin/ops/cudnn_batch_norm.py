@@ -77,7 +77,7 @@ def _cudnn_batch_norm_forward(
     eager_running_mean = None if training else running_mean_flat
     eager_running_var = None if training else running_var_flat
     out, save_mean, save_invstd = native_batch_norm(
-        centered,
+        centered.to(weight_flat.dtype),
         weight_flat,
         bias_flat,
         eager_running_mean,
@@ -86,7 +86,7 @@ def _cudnn_batch_norm_forward(
         exponential_average_factor,
         epsilon,
     )
-    out = _match_input_stride(out, input)
+    out = _match_input_stride(out.to(input.dtype), input)
 
     if training:
         save_mean = save_mean.reshape(-1)
@@ -146,8 +146,8 @@ def cudnn_batch_norm(
     """Gems entry point for ``aten::cudnn_batch_norm``.
 
     The vendor torch (2.9.0+cu129 + torch_xmlir SYMBOL_REWRITE XPU shim) ships
-    no cuDNN-family ATen kernel, so the statistics come from the vendor's own
-    ``aten::native_batch_norm`` XPU kernel.  The wrapper adapts its results to
+    no cuDNN-family ATen kernel, so the statistics come from the Kunlunxin
+    native_batch_norm Triton implementation.  The wrapper adapts its results to
     the cuDNN contract:
 
     * ``cudnn_batch_norm``'s third saved output is cuDNN's *inverse standard
