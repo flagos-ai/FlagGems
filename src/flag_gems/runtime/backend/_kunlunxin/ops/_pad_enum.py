@@ -65,7 +65,13 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.contiguous import contiguous
 from flag_gems.runtime import torch_device_fn
+
+try:
+    from ..utils.tle_copy import tle_copy as _tle_copy
+except Exception:  # pragma: no cover - copy engine unavailable
+    _tle_copy = None
 
 logger = logging.getLogger(__name__)
 
@@ -361,7 +367,7 @@ _MODE_CIRCULAR = 2
 _MODE_CONSTANT = 3
 
 # Fill pass tile and copy pass tile bounds (fixed & bounded -> stable codegen).
-_FILL_BLOCK = 8192
+_FILL_BLOCK = 16384
 _COPY_BLOCK_MIN = 256
 _COPY_BLOCK_MAX = 8192
 # The constant fast path pays ~150ns per copied row (one DMA chunk pair) plus
@@ -447,6 +453,36 @@ def _pad_enum_fill_kernel(out_ptr, value, n, BLOCK: tl.constexpr):
 
 
 @triton.jit
+def _pad_enum_fill32_kernel(out_ptr, bits, n, BLOCK: tl.constexpr):
+    """Fill a 16-bit output through an int32 view.
+
+    fp16/bf16 pads are filled by writing the repeated bit pattern
+    (``h | h << 16``) as one int32 word per two elements, so every 16-bit lane
+    carries ``value``.
+    """
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    val = tl.full((BLOCK,), bits, dtype=tl.int32)
+    tl.store(out_ptr + offs, val, mask=offs < n)
+
+
+def _fill_output(out, value, numel_out):
+    """Fill ``out`` with ``value`` at the widest store the dtype allows."""
+    dt = out.dtype
+    if dt in (torch.float16, torch.bfloat16) and numel_out % 2 == 0:
+        words = numel_out // 2
+        bits = _pad_value_bits(value, dt)
+        grid = (triton.cdiv(words, _FILL_BLOCK),)
+        # 1-D view keeps the int32 reinterpret valid even when the last dim is odd.
+        _pad_enum_fill32_kernel[grid](
+            out.view(-1).view(torch.int32), bits, words, BLOCK=_FILL_BLOCK
+        )
+    else:
+        grid_f = (triton.cdiv(numel_out, _FILL_BLOCK),)
+        _pad_enum_fill_kernel[grid_f](out, value, numel_out, BLOCK=_FILL_BLOCK)
+
+
+@triton.jit
 def _pad_enum_copy_kernel(
     x_ptr,
     out_ptr,
@@ -524,14 +560,27 @@ def _launch_const(inp, out, v, in_shape, out_shape, pad_left, ndim):
     numel_out = out.numel()
     in_last = in_shape[-1]
 
-    grid_f = (triton.cdiv(numel_out, _FILL_BLOCK),)
-    _pad_enum_fill_kernel[grid_f](out, v, numel_out, BLOCK=_FILL_BLOCK)
+    _fill_output(out, v, numel_out)
 
     n_in_rows = 1
     for d in range(ndim - 1):
         n_in_rows *= in_shape[d]
     if n_in_rows == 0 or in_last == 0:
         return
+
+    # Preferred: move the interior with the in-tree copy helper.  Falls back to
+    # the per-row kernel whenever the copy engine cannot express the layout.
+    if _tle_copy is not None:
+        try:
+            interior = out[
+                tuple(
+                    slice(pad_left[d], pad_left[d] + in_shape[d]) for d in range(ndim)
+                )
+            ]
+            if _tle_copy(inp, interior):
+                return
+        except Exception:  # pragma: no cover - keep the per-row fallback
+            pass
 
     if ndim == 1:
         in_shape_rev = (1,)
@@ -640,7 +689,7 @@ def _pad_enum(self, pad, mode, value=None):
     k = len(pad) // 2
     assert k <= ndim, "Padding length too large"
 
-    inp = self.contiguous()
+    inp = contiguous(self)
     in_shape = list(inp.shape)
     out_shape = list(in_shape)
     pad_left = [0] * ndim
