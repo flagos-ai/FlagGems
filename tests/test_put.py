@@ -444,7 +444,11 @@ def test_put_does_not_mutate_self(dtype, accumulate):
         snapshot = inp.clone()
         index, source = gen_index_and_source(inp, dtype, flag_gems.device, accumulate)
         flag_gems.put(inp, index, source, accumulate=accumulate)
-        assert torch.equal(inp, snapshot)
+        if flag_gems.vendor_name == "kunlunxin" and inp.is_complex():
+            # Native KLX equal supports the real and imaginary components.
+            assert torch.equal(torch.view_as_real(inp), torch.view_as_real(snapshot))
+        else:
+            assert torch.equal(inp, snapshot)
 
 
 @pytest.mark.put
