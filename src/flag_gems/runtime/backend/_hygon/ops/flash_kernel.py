@@ -399,7 +399,6 @@ def flash_fwd_kernel(
     bh = tl.program_id(1)
     hid = bh % h
     bid = bh // h
-    num_m_blocks = tl.cdiv(seqlen_q, BLOCK_M)
 
     # We draw a minimum covering frame on the attention map that this CTA is assigned to process.
     # The frame edges are rounded to multiples of BLOCK_M and BLOCK_N for rows and columns respectively.
@@ -413,10 +412,11 @@ def flash_fwd_kernel(
 
     col_max = seqlen_k
     if is_causal or is_local:
-        col_max += (m_block - num_m_blocks + 1) * BLOCK_M
+        # Padding the last query tile would shift the causal boundary left.
+        col_max += (m_block + 1) * BLOCK_M - seqlen_q
         if is_local:
             col_max += window_size_right
-        col_max = min(seqlen_k, col_max)
+        col_max = max(0, min(seqlen_k, col_max))
 
     if not IS_EVEN_MN:
         # round right
