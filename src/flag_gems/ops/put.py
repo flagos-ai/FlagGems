@@ -91,20 +91,6 @@ _HAS_DEVICE_TRAP = tl.constexpr(_VENDOR_NAME != "kunlunxin")
 # uses the unmasked, idempotent-store kernels below instead of masked stores.
 _NO_MASKED_STORE = tl.constexpr(_VENDOR_NAME == "kunlunxin")
 
-# Keyset for ``Tensor.redispatch``: dispatches to the composite ATen kernel
-# rather than the vendor override that ``flag_gems.use_gems`` installs.
-_FALLBACK_KEYSET = torch._C.DispatchKeySet(
-    torch._C.DispatchKey.CompositeExplicitAutograd
-)
-
-
-def _NATIVE_INDEX_ADD_(out, dim, index, src):
-    """Native 1-D ``aten::index_add_``, bypassing the FlagGems override."""
-    return torch.ops.aten.index_add_.default.redispatch(
-        _FALLBACK_KEYSET, out, dim, index, src
-    )
-
-
 @triton.jit
 def _trap_if(cond):
     """Trap the device unconditionally when ``cond`` is true.
@@ -452,12 +438,9 @@ def _flat_copy(dst, src):
         return dst
     if _is_dense(dst) and _is_dense(src) and dst.stride() == src.stride():
         if _VENDOR_NAME == "kunlunxin":
-            # The vendor strided-copy engine is measured at ~2 TB/s for a 16M
-            # element bf16 tensor; a Triton elementwise copy reaches ~0.6 TB/s
-            # and the clamped-tail form collapses to ~2 GB/s on XPU. ``_copy_from``
-            # is not in the gems override table, so it always reaches the engine.
-            torch.ops.aten._copy_from(src, dst, False)
-            return dst
+            from flag_gems.runtime.backend._kunlunxin.ops.copy import copy_
+
+            return copy_(dst, src)
         # Triton has no complex dtype; copying the interleaved real views moves the
         # same bytes because both views are dense with matching strides.
         flat_dst, flat_src = dst, src
@@ -498,18 +481,9 @@ def put_wrap_index_kernel(dst_ptr, src_ptr, numel, N, BLOCK_SIZE: tl.constexpr):
 
 
 def _klx_accumulate(meta, data, index, source, elems_per_slot):
-    """Accumulate ``source`` into ``data`` through the native scatter-add.
+    """Wrap flat indices, then use the KLX duplicate-safe indexed reduction."""
+    from flag_gems.runtime.backend._kunlunxin.ops.index_add import index_add_
 
-    The XPU backend's vectorised ``tl.atomic_add`` is not usable for a scatter
-    (measured: the simplest ``atomic_add(out + arange, 1.0)`` over 1024 distinct
-    slots yields 1 in slot 0, 2 in the rest, and values up to ~50, i.e. lanes are
-    double-counted with an off-by-one mapping). The vendor's elementwise
-    ``index_add_`` handles duplicates correctly, but its sort/segment path costs
-    hundreds of milliseconds at 1M indices. The native 1-D scatter-add kernel is
-    both correct and fast on this backend, so dispatch to it directly; the
-    CompositeExplicitAutograd keyset bypasses the FlagGems override that
-    ``use_gems`` installs for ``aten::index_add_``.
-    """
     # `index_add_` rejects negative entries, while `put` wraps them by numel.
     # Normalising unconditionally avoids a host round trip to detect them.
     numel = meta.numel()
@@ -532,18 +506,18 @@ def _klx_accumulate(meta, data, index, source, elems_per_slot):
             cur = data[..., part]
             add = source[..., part].contiguous().reshape(-1)
             buf = cur.contiguous().reshape(-1)
-            _NATIVE_INDEX_ADD_(buf, 0, index, add)
+            index_add_(buf, 0, index, add)
             cur.copy_(buf.reshape(cur.shape))
         return
 
     if data.is_contiguous():
-        _NATIVE_INDEX_ADD_(data.reshape(-1), 0, index, source)
+        index_add_(data.reshape(-1), 0, index, source)
         return
 
     # Row-major gather, accumulate, scatter back through the real strides. The
     # native kernel takes a 1-D destination.
     flat = data.contiguous().reshape(-1)
-    _NATIVE_INDEX_ADD_(flat, 0, index, source)
+    index_add_(flat, 0, index, source)
     data.copy_(flat.reshape(data.shape))
 
 
