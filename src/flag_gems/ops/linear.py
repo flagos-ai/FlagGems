@@ -297,26 +297,29 @@ def _transpose_weight(weight):
     return out
 
 
-def _prepare_linear_bias(bias, input, N):
-    if bias is None:
-        return None
-    # A scalar/length-one bias becomes a zero-stride vector and needs no copy.
+def _linear_bias_shape(bias, input, N):
+    """Broadcast target selected by native linear for this input and bias."""
     if bias.ndim <= 1:
-        return bias.expand((N,))
-    output_shape = (*input.shape[:-1], N)
+        return (N,)
     if _LINEAR_BIAS_FUSION_V2:
         flat_bias = bias.is_contiguous() and sum(size != 1 for size in bias.shape) == 1
         flatten = flat_bias and (input.is_contiguous() or _LINEAR_FORCE_FLATTEN)
     else:
         flatten = input.ndim == 3 and (input.is_contiguous() or _LINEAR_FORCE_FLATTEN)
     if flatten:
-        output_shape = (math.prod(input.shape[:-1]), N)
+        return (math.prod(input.shape[:-1]), N)
+    return (*input.shape[:-1], N)
+
+
+def _prepare_linear_bias(bias, input, N):
+    if bias is None:
+        return None
     # Validate broadcast metadata before any kernel or output write. Keep row
     # strides when flattening is already representable as a two-dimensional view.
-    expanded = bias.expand(output_shape)
+    expanded = bias.expand(_linear_bias_shape(bias, input, N))
     if expanded.ndim <= 2:
         return expanded
-    return contiguous_cast(expanded).view(math.prod(output_shape[:-1]), N)
+    return contiguous_cast(expanded).view(math.prod(expanded.shape[:-1]), N)
 
 
 def _bias_stride(bias):

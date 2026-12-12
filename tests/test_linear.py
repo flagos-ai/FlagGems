@@ -447,3 +447,48 @@ def test_review_linear_mthreads_bias_guard_before_copy(monkeypatch):
     monkeypatch.setattr(vendor, "contiguous_cast", no_copy)
     with pytest.raises(RuntimeError):
         vendor.linear(x, weight, bias)
+
+
+@pytest.mark.linear
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend bias dispatch")
+@pytest.mark.parametrize(
+    "shape, n, bias_shape, transpose",
+    [
+        ((3,), 4, (), False),
+        ((2, 3), 4, (2, 1), False),
+        ((2, 2, 3), 4, None, False),
+        ((2, 2, 3), 4, (1, 4), True),
+        ((0, 2, 3), 4, (1, 4), False),
+        ((2, 2, 3), 0, (1, 1), False),
+    ],
+)
+def test_review_linear_ascend_legal_bias_dispatch(shape, n, bias_shape, transpose):
+    if bias_shape is None:
+        version = tuple(map(int, torch.__version__.split(".")[:2]))
+        bias_shape = (2, 2, 4) if version >= (2, 10) else (4, 4)
+    host = (torch.arange(math.prod(shape), dtype=torch.float32) % 5).reshape(shape)
+    source = host.transpose(0, 1) if transpose else host
+    cpu_weight = (torch.arange(n * shape[-1], dtype=torch.float32) % 3).reshape(
+        n, shape[-1]
+    )
+    cpu_bias = torch.arange(math.prod(bias_shape), dtype=torch.float32).reshape(
+        bias_shape
+    )
+    expected = torch.ops.aten.linear.default(source, cpu_weight, cpu_bias)
+
+    x = host.to(flag_gems.device)
+    if transpose:
+        x = x.transpose(0, 1)
+    weight = cpu_weight.to(flag_gems.device)
+    backing = torch.full(
+        (*bias_shape, 2), -17, dtype=cpu_bias.dtype, device=flag_gems.device
+    )
+    bias = backing[..., 1]
+    bias.copy_(cpu_bias)
+    with _registered_dispatch("linear"):
+        assert "linear" in flag_gems.all_registered_keys()
+        actual = torch.ops.aten.linear.default(x, weight, bias)
+
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    torch.testing.assert_close(bias.cpu(), cpu_bias, rtol=0, atol=0)
+    assert torch.all(backing[..., 0].cpu() == -17)
