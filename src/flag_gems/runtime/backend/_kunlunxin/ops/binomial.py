@@ -141,9 +141,7 @@ def binomial_kernel(
         tl.load(count_ptr + offs, mask=mask, other=0.0).to(tl.float32), 0.0
     )
     prob = tl.minimum(
-        tl.maximum(
-            tl.load(prob_ptr + offs, mask=mask, other=0.0).to(tl.float32), 0.0
-        ),
+        tl.maximum(tl.load(prob_ptr + offs, mask=mask, other=0.0).to(tl.float32), 0.0),
         1.0,
     )
     # Sample in the "effective" space with pe = min(p, 1 - p) to keep the mean

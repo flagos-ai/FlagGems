@@ -353,10 +353,10 @@ from .batch_norm_no_update import batch_norm_no_update
 from .batch_norm_update_stats import batch_norm_update_stats
 from .bernoulli import bernoulli
 from .bernoulli_ import bernoulli_
-from .binomial import binomial, binomial_out
 from .binary_cross_entropy import binary_cross_entropy, binary_cross_entropy_out
 from .binary_cross_entropy_backward import binary_cross_entropy_backward
 from .binary_cross_entropy_with_logits import binary_cross_entropy_with_logits
+from .binomial import binomial, binomial_out
 from .bitwise_and import (
     bitwise_and_scalar,
     bitwise_and_scalar_,

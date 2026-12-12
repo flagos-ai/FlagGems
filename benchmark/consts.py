@@ -504,10 +504,7 @@ def lookup_base_record_ex(base_data, op_name, dtype, shape_detail, variant=None)
         # behaviour.
         if flag_gems.vendor_name == "kunlunxin":
             signature_key = str(
-                [
-                    list(shape)
-                    for shape in _all_tensor_shapes_from_record(shape_detail)
-                ]
+                [list(shape) for shape in _all_tensor_shapes_from_record(shape_detail)]
             )
             per_dtype = shapes.get(signature_key)
             if per_dtype:
