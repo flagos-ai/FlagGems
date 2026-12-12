@@ -23,26 +23,15 @@ on the same pointer (that mix fails to legalize in ConvertTritonIRToLinalgIR).
 """
 
 import torch
-import torch_npu  # noqa: F401  (must precede triton import in this environment)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
 
+from ..utils import get_vector_core_count
+
 _BLOCK = 8192
 _GRID_MULT = 8
 _CORE_CAP = 65535
-
-_VCACHE = {}
-
-
-def _num_vectorcore(dev_index):
-    v = _VCACHE.get(dev_index)
-    if v is None:
-        from triton.runtime import driver
-
-        v = int(driver.active.utils.get_device_properties(dev_index)["num_vectorcore"])
-        _VCACHE[dev_index] = v
-    return v
 
 
 @triton.jit
@@ -128,10 +117,7 @@ def rsub_scalar(A, B, alpha=1):
     other = float(B)
     alf = float(alpha)
 
-    idx = x.device.index
-    if idx is None:
-        idx = torch.npu.current_device()
-    cap = min(_GRID_MULT * _num_vectorcore(idx), _CORE_CAP)
+    cap = min(_GRID_MULT * get_vector_core_count(x.device, default=1), _CORE_CAP)
 
     block = _BLOCK
     if n < _BLOCK:
