@@ -37,7 +37,6 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
@@ -90,60 +89,64 @@ def _constant_pad_nd_backward_kernel(
     n7,
     RANK: tl.constexpr,
     BLOCK: tl.constexpr,
+    WIDE: tl.constexpr,
 ):
     idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     keep = idx < n_elem
     rem = idx
-    off = tl.zeros([BLOCK], dtype=tl.int64)
+    off = tl.zeros([BLOCK], dtype=tl.int64 if WIDE else tl.int32)
     ok = keep
     if RANK > 0:
         i = rem % n0
         rem = rem // n0
         j = i + o0
         ok = ok & (j >= 0) & (j < e0)
-        off += j.to(tl.int64) * r0
+        off += j.to(tl.int64 if WIDE else tl.int32) * r0
     if RANK > 1:
         i = rem % n1
         rem = rem // n1
         j = i + o1
         ok = ok & (j >= 0) & (j < e1)
-        off += j.to(tl.int64) * r1
+        off += j.to(tl.int64 if WIDE else tl.int32) * r1
     if RANK > 2:
         i = rem % n2
         rem = rem // n2
         j = i + o2
         ok = ok & (j >= 0) & (j < e2)
-        off += j.to(tl.int64) * r2
+        off += j.to(tl.int64 if WIDE else tl.int32) * r2
     if RANK > 3:
         i = rem % n3
         rem = rem // n3
         j = i + o3
         ok = ok & (j >= 0) & (j < e3)
-        off += j.to(tl.int64) * r3
+        off += j.to(tl.int64 if WIDE else tl.int32) * r3
     if RANK > 4:
         i = rem % n4
         rem = rem // n4
         j = i + o4
         ok = ok & (j >= 0) & (j < e4)
-        off += j.to(tl.int64) * r4
+        off += j.to(tl.int64 if WIDE else tl.int32) * r4
     if RANK > 5:
         i = rem % n5
         rem = rem // n5
         j = i + o5
         ok = ok & (j >= 0) & (j < e5)
-        off += j.to(tl.int64) * r5
+        off += j.to(tl.int64 if WIDE else tl.int32) * r5
     if RANK > 6:
         i = rem % n6
         rem = rem // n6
         j = i + o6
         ok = ok & (j >= 0) & (j < e6)
-        off += j.to(tl.int64) * r6
+        off += j.to(tl.int64 if WIDE else tl.int32) * r6
     if RANK > 7:
         i = rem % n7
         j = i + o7
         ok = ok & (j >= 0) & (j < e7)
-        off += j.to(tl.int64) * r7
+        off += j.to(tl.int64 if WIDE else tl.int32) * r7
 
+    # Invalid lanes can carry out-of-range or negative offsets; clamp them to 0
+    # so the masked gather stays on the fast in-bounds path (value is discarded).
+    off = tl.where(ok, off, 0)
     val = tl.load(src_ptr + off, mask=ok, other=0)
     tl.store(out_ptr + idx, val, mask=keep)
 
@@ -184,6 +187,10 @@ def _build_bwd_plan(self_shape, gout_shape, gout_stride, pad):
     numel = 1
     for d in oshape:
         numel *= d
+    off_bound = 0
+    for i in range(nrank):
+        off_bound += es[i] * abs(rs[i])
+    wide = 1 if off_bound >= 2**31 else 0
     # Large gathers need wider blocks so each CTA amortizes the bounds/offset
     # decoding over more lanes; small ones favor a narrow block (launch-bound).
     if numel <= 65536:
@@ -191,7 +198,7 @@ def _build_bwd_plan(self_shape, gout_shape, gout_stride, pad):
     else:
         block, num_warps = 4096, 4
     grid = ((numel + block - 1) // block,)
-    return ("kernel", rs, os_, es, ns, nrank, block, num_warps, grid, numel)
+    return ("kernel", rs, os_, es, ns, nrank, block, num_warps, grid, numel, wide)
 
 
 def constant_pad_nd_backward(grad_output, self, pad, value=0):
@@ -227,46 +234,46 @@ def constant_pad_nd_backward(grad_output, self, pad, value=0):
             return sliced
         return sliced.clone()
     out = torch.empty(self_shape, dtype=self.dtype, device=self.device)
-    _, rs, os_, es, ns, nrank, block, num_warps, grid, numel = plan
-    with torch_device_fn.device(self.device):
-        _constant_pad_nd_backward_kernel[grid](
-            out,
-            grad_output,
-            numel,
-            rs[0],
-            rs[1],
-            rs[2],
-            rs[3],
-            rs[4],
-            rs[5],
-            rs[6],
-            rs[7],
-            os_[0],
-            os_[1],
-            os_[2],
-            os_[3],
-            os_[4],
-            os_[5],
-            os_[6],
-            os_[7],
-            es[0],
-            es[1],
-            es[2],
-            es[3],
-            es[4],
-            es[5],
-            es[6],
-            es[7],
-            ns[0],
-            ns[1],
-            ns[2],
-            ns[3],
-            ns[4],
-            ns[5],
-            ns[6],
-            ns[7],
-            RANK=nrank,
-            BLOCK=block,
-            num_warps=num_warps,
-        )
+    _, rs, os_, es, ns, nrank, block, num_warps, grid, numel, wide = plan
+    _constant_pad_nd_backward_kernel[grid](
+        out,
+        grad_output,
+        numel,
+        rs[0],
+        rs[1],
+        rs[2],
+        rs[3],
+        rs[4],
+        rs[5],
+        rs[6],
+        rs[7],
+        os_[0],
+        os_[1],
+        os_[2],
+        os_[3],
+        os_[4],
+        os_[5],
+        os_[6],
+        os_[7],
+        es[0],
+        es[1],
+        es[2],
+        es[3],
+        es[4],
+        es[5],
+        es[6],
+        es[7],
+        ns[0],
+        ns[1],
+        ns[2],
+        ns[3],
+        ns[4],
+        ns[5],
+        ns[6],
+        ns[7],
+        RANK=nrank,
+        BLOCK=block,
+        WIDE=wide,
+        num_warps=num_warps,
+    )
     return out

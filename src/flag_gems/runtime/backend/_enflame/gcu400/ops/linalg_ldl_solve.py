@@ -55,7 +55,12 @@ def _row_at(w, index):
     # Row `index` of the register tile w as a 1D vector. GCU400 marks tt.gather
     # illegal, so use a one-hot weighted reduction (tl.gather semantics).
     row_indices = tl.arange(0, w.shape[0])
-    return tl.sum(tl.where(row_indices[:, None] == index, w, 0.0), 0)
+    row = tl.sum(tl.where(row_indices[:, None] == index, w, 0.0), 0)
+    # The 128-wide all-warp reduction scratch needs a fence before the next
+    # reduction reuses it; narrower tiles reduce warp-locally and skip it.
+    if w.shape[0] >= 128:
+        tl.debug_barrier()
+    return row
 
 
 @triton.jit
@@ -83,6 +88,7 @@ def linalg_ldl_solve_real_kernel(
     LD,
     pivots,
     X,
+    Bin,
     n,
     nrhs,
     ld_batch_stride,
@@ -99,8 +105,7 @@ def linalg_ldl_solve_real_kernel(
     # Register-resident Bunch-Kaufman solve: the whole [BLOCK_N, BLOCK_NRH]
     # block of X stays in registers for both substitution sweeps, so every
     # serial step is an intra-warp one-hot row extraction plus a rank-1 tile
-    # update instead of a global-memory row round trip. num_warps=1 keeps all
-    # cross-lane reductions warp-local (linalg_lu_solve gather precedent).
+    # update instead of a global-memory row round trip.
     batch_idx = tl.program_id(0)
     block_idx = tl.program_id(1)
     cols = block_idx * BLOCK_NRH + tl.arange(0, BLOCK_NRH)
@@ -111,9 +116,10 @@ def linalg_ldl_solve_real_kernel(
     ld_base = LD + batch_idx * ld_batch_stride
     piv_base = pivots + batch_idx * piv_batch_stride
     x_base = X + batch_idx * x_batch_stride
+    bin_base = Bin + batch_idx * x_batch_stride
 
     w = tl.load(
-        x_base + rows[:, None] * x_row_stride + cols[None, :] * x_col_stride,
+        bin_base + rows[:, None] * x_row_stride + cols[None, :] * x_col_stride,
         mask=row_mask[:, None] & col_mask[None, :],
         other=0.0,
     )
@@ -124,11 +130,13 @@ def linalg_ldl_solve_real_kernel(
         if ip > 0:
             kp = ip - 1
             row_k = _row_at(w, k)
-            row_kp = _row_at(w, kp)
             if kp != k:
+                row_kp = _row_at(w, kp)
                 w = tl.where(rows[:, None] == k, row_kp[None, :], w)
                 w = tl.where(rows[:, None] == kp, row_k[None, :], w)
-            xk = row_kp
+                xk = row_kp
+            else:
+                xk = row_k
             l_col = tl.load(
                 ld_base + rows * ld_row_stride + k * ld_col_stride,
                 mask=(rows > k) & row_mask,
@@ -405,6 +413,7 @@ def linalg_ldl_solve_complex_kernel(
     LD,
     pivots,
     X,
+    Bin,
     n,
     nrhs,
     ld_batch_stride,
@@ -432,11 +441,13 @@ def linalg_ldl_solve_complex_kernel(
     ld_base = LD + batch_idx * ld_batch_stride
     piv_base = pivots + batch_idx * piv_batch_stride
     x_base = X + batch_idx * x_batch_stride
+    bin_base = Bin + batch_idx * x_batch_stride
     x_ptrs = x_base + rows[:, None] * x_row_stride + cols[None, :] * x_col_stride
+    b_ptrs = bin_base + rows[:, None] * x_row_stride + cols[None, :] * x_col_stride
     tile_mask = row_mask[:, None] & col_mask[None, :]
 
-    w_r = tl.load(x_ptrs, mask=tile_mask, other=0.0)
-    w_i = tl.load(x_ptrs + 1, mask=tile_mask, other=0.0)
+    w_r = tl.load(b_ptrs, mask=tile_mask, other=0.0)
+    w_i = tl.load(b_ptrs + 1, mask=tile_mask, other=0.0)
 
     k = 0
     while k < n:
@@ -445,15 +456,18 @@ def linalg_ldl_solve_complex_kernel(
             kp = ip - 1
             row_k_r = _row_at(w_r, k)
             row_k_i = _row_at(w_i, k)
-            row_kp_r = _row_at(w_r, kp)
-            row_kp_i = _row_at(w_i, kp)
             if kp != k:
+                row_kp_r = _row_at(w_r, kp)
+                row_kp_i = _row_at(w_i, kp)
                 w_r = tl.where(rows[:, None] == k, row_kp_r[None, :], w_r)
                 w_i = tl.where(rows[:, None] == k, row_kp_i[None, :], w_i)
                 w_r = tl.where(rows[:, None] == kp, row_k_r[None, :], w_r)
                 w_i = tl.where(rows[:, None] == kp, row_k_i[None, :], w_i)
-            xk_r = row_kp_r
-            xk_i = row_kp_i
+                xk_r = row_kp_r
+                xk_i = row_kp_i
+            else:
+                xk_r = row_k_r
+                xk_i = row_k_i
             sub_mask = (rows > k) & row_mask
             l_r = tl.load(
                 ld_base + rows * ld_row_stride + k * ld_col_stride,
@@ -924,21 +938,13 @@ def linalg_ldl_solve_complex_kernel_global(
 
 
 def _real_rhs_cap(n):
-    # Narrower RHS blocks expose more grid programs to fill the SPs while the
-    # serial k-loop is the critical path; wider tiles only add reduction width.
-    if n >= 128:
-        return 4
-    if n >= 64:
-        return 8
-    return LDL_SOLVE_RHS_BLOCK
+    # Brh=4 keeps the serial k-loop's whole-tile row reductions cheap and still
+    # exposes enough RHS column blocks to fill the SMs.
+    return 4
 
 
 def _complex_rhs_cap(n):
-    if n >= 128:
-        return 4
-    if n >= 64:
-        return 8
-    return LDL_SOLVE_RHS_BLOCK
+    return 4
 
 
 def _validate_inputs(LD, pivots, B):
@@ -996,15 +1002,17 @@ def linalg_ldl_solve(LD, pivots, B, *, hermitian=False):
         if LD.dtype in REAL_DTYPES:
             LD_work = LD.reshape(batch, n, n).contiguous()
             piv_work = pivots.reshape(batch, n).contiguous()
-            X = B.reshape(batch, n, nrhs).clone()
+            B_work = B.reshape(batch, n, nrhs).contiguous()
             if n <= LDL_SOLVE_REG_MAX_N:
                 block_n = max(triton.next_power_of_2(n), 2)
                 block_rhs = max(min(triton.next_power_of_2(nrhs), _real_rhs_cap(n)), 1)
                 grid = (batch, triton.cdiv(nrhs, block_rhs))
+                X = torch.empty_like(B_work)
                 linalg_ldl_solve_real_kernel[grid](
                     LD_work,
                     piv_work,
                     X,
+                    B_work,
                     n,
                     nrhs,
                     LD_work.stride(0),
@@ -1017,10 +1025,11 @@ def linalg_ldl_solve(LD, pivots, B, *, hermitian=False):
                     X.stride(2),
                     BLOCK_N=block_n,
                     BLOCK_NRH=block_rhs,
-                    num_warps=1,
+                    num_warps=4,
                     num_stages=2,
                 )
             else:
+                X = B_work.clone()
                 grid = (batch, triton.cdiv(nrhs, LDL_SOLVE_RHS_BLOCK))
                 linalg_ldl_solve_real_kernel_global[grid](
                     LD_work,
@@ -1043,17 +1052,20 @@ def linalg_ldl_solve(LD, pivots, B, *, hermitian=False):
 
         LD_work = torch.view_as_real(LD.reshape(batch, n, n).contiguous())
         piv_work = pivots.reshape(batch, n).contiguous()
-        X = B.reshape(batch, n, nrhs).clone()
-        X_work = torch.view_as_real(X)
+        B_work = B.reshape(batch, n, nrhs).contiguous()
         if n <= LDL_SOLVE_REG_MAX_N:
             block_n = max(triton.next_power_of_2(n), 2)
             rhs_cap = _complex_rhs_cap(n)
             block_rhs = max(min(triton.next_power_of_2(nrhs), rhs_cap), 1)
             grid = (batch, triton.cdiv(nrhs, block_rhs))
+            X = torch.empty_like(B_work)
+            X_work = torch.view_as_real(X)
+            B_work_v = torch.view_as_real(B_work)
             linalg_ldl_solve_complex_kernel[grid](
                 LD_work,
                 piv_work,
                 X_work,
+                B_work_v,
                 n,
                 nrhs,
                 LD_work.stride(0),
@@ -1067,10 +1079,12 @@ def linalg_ldl_solve(LD, pivots, B, *, hermitian=False):
                 HERM=hermitian,
                 BLOCK_N=block_n,
                 BLOCK_NRH=block_rhs,
-                num_warps=1,
+                num_warps=4,
                 num_stages=2,
             )
         else:
+            X = B_work.clone()
+            X_work = torch.view_as_real(X)
             grid = (batch, triton.cdiv(nrhs, LDL_SOLVE_RHS_BLOCK))
             linalg_ldl_solve_complex_kernel_global[grid](
                 LD_work,
