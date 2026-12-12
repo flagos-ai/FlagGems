@@ -47,6 +47,15 @@ class CudnnBatchNormBenchmark(base.GenericBenchmark):
         self.shapes = list(self.DEFAULT_SHAPES)
         self.shape_desc = "N, C, spatial dimensions"
 
+    def record_shapes(self, *args, **kwargs):
+        details = super().record_shapes(*args, **kwargs)
+        if flag_gems.vendor_name != "kunlunxin" or self.op_name != "cudnn_batch_norm":
+            return details
+        from baseline.cudnn_batch_norm import key_shape
+
+        binding = {"shape": args[0].shape, "training": args[5]}
+        return {"baseline_key": key_shape(binding), "inputs": details}
+
 
 def _inputs(shape, dtype, device, out=False):
     param_dtype = torch.float32 if dtype == torch.float16 else dtype
