@@ -21,6 +21,10 @@ import yaml
 import flag_gems
 
 from . import consts
+from .mm_w8a8_fp8_utils import (
+    prepare_cuda_scaled_mm_inputs,
+    record_cuda_scaled_mm_geometry,
+)
 from .test_blas_perf_parallel import ParallelBlasBenchmark
 
 _MM_W8A8_FP8_OUT_CACHE = {}
@@ -63,33 +67,6 @@ def mm_w8a8_fp8_input_fn(b, m, n, k, cur_dtype, device, b_column_major):
         device=device,
     )
     yield a.to(cur_dtype), weight.to(cur_dtype), scale_a, scale_b
-
-
-def native_fp8_geometry(a, b):
-    m, k = a.shape
-    n = b.shape[1]
-    return (m, n, k), (m, n + (-n % 16), k + (-k % 16))
-
-
-def record_cuda_scaled_mm_geometry(metric, inputs):
-    logical, native = native_fp8_geometry(*inputs[:2])
-    if native != logical:
-        metric.case_metadata = dict(
-            metric.case_metadata or {}, native_padded_mnk=native
-        )
-    return metric
-
-
-def prepare_cuda_scaled_mm_inputs(a, b, scale_a, scale_b):
-    """Zero-pad the native FP8 GEMM outside timing. The candidate uses the logical shape."""
-    (_, n, k), (_, native_n, native_k) = native_fp8_geometry(a, b)
-    pad_k, pad_n = native_k - k, native_n - n
-    if not (pad_k or pad_n):
-        return a, b, scale_a, scale_b
-    if pad_k:
-        a = torch.nn.functional.pad(a, (0, pad_k))
-    b = torch.nn.functional.pad(b.T.contiguous(), (0, pad_k, 0, pad_n)).T
-    return a, b, scale_a, scale_b
 
 
 class MmW8A8Fp8Benchmark(ParallelBlasBenchmark):
