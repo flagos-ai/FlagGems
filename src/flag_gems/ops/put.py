@@ -91,6 +91,7 @@ _HAS_DEVICE_TRAP = tl.constexpr(_VENDOR_NAME != "kunlunxin")
 # uses the unmasked, idempotent-store kernels below instead of masked stores.
 _NO_MASKED_STORE = tl.constexpr(_VENDOR_NAME == "kunlunxin")
 
+
 @triton.jit
 def _trap_if(cond):
     """Trap the device unconditionally when ``cond`` is true.

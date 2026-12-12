@@ -136,10 +136,10 @@ def index_add_seg_kernel(
         m_s = (cc < l_s) & ok_s
         # XPU masked loads may ignore `other=0` for runtime masks; read within
         # the padded buffers, then zero the out-of-segment lanes explicitly.
-        cols = tl.load(perm_ptr + c0_t + cc)  # padded, always in-bounds
+        cols = tl.load(perm_ptr + tl.where(m_s, c0_t + cc, 0))
         col_clamped = tl.minimum(tl.where(m_s, cols, 0), N - 1)
         vals = tl.load(src_ptr + r.to(tl.int64) * N + col_clamped)
-        vals = tl.where(m_s, vals, 0.0)
+        vals = tl.where(m_s, vals, 0)
         seg_sum = tl.sum(vals, axis=0)
         dst = r.to(tl.int64) * out_len + j_s
         cur = tl.load(out_ptr + dst, mask=ok_s, other=0.0)
@@ -175,13 +175,16 @@ def index_add_seg_loop_kernel(
         c0_t = tl.load(head_ptr + gs)
         l_s = tl.load(len_ptr + gs)
         j_s = tl.load(v_ptr + c0_t)
-        acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
+        if src_ptr.dtype.element_ty.is_floating():
+            acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
+        else:
+            acc = tl.zeros((BLOCK_C,), dtype=tl.int64)
         for k in range(0, l_s, BLOCK_C):
             m_s = ((k + cc) < l_s) & ok_s
-            cols = tl.load(perm_ptr + c0_t + k + cc)  # padded, in-bounds
+            cols = tl.load(perm_ptr + tl.where(m_s, c0_t + k + cc, 0))
             col_clamped = tl.minimum(tl.where(m_s, cols, 0), N - 1)
             vals = tl.load(src_ptr + r.to(tl.int64) * N + col_clamped)
-            vals = tl.where(m_s, vals, 0.0)
+            vals = tl.where(m_s, vals, 0)
             acc += vals
         seg_sum = tl.sum(acc, axis=0)
         dst = r.to(tl.int64) * out_len + j_s
