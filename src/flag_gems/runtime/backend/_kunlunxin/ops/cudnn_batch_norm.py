@@ -1,6 +1,8 @@
 import logging
 
 import torch
+import triton
+import triton.language as tl
 
 from flag_gems.ops.cudnn_batch_norm import _cudnn_batch_norm_impl, _validate
 
@@ -50,6 +52,52 @@ def _channel_anchor(input):
     return where_self(isfinite(anchor), anchor, torch.zeros_like(anchor))
 
 
+@triton.jit
+def _single_row_train(
+    X,
+    W,
+    B,
+    Y,
+    Mean,
+    Inv,
+    RM,
+    RV,
+    N: tl.constexpr,
+    BLOCK: tl.constexpr,
+    EPS,
+    FACTOR,
+    SW,
+    SB,
+    SM,
+    SV,
+    UPDATE_MEAN: tl.constexpr,
+    UPDATE_VAR: tl.constexpr,
+):
+    channel = tl.program_id(0)
+    col = tl.arange(0, BLOCK)
+    valid = col < N
+    idx = channel * N + col
+    x = tl.load(X + idx, valid, other=0).to(tl.float32)
+    first = tl.load(X + channel * N).to(tl.float32)
+    anchor = tl.where(tl.abs(first) < float("inf"), first, 0.0)
+    shifted_mean = tl.sum(tl.where(valid, x - anchor, 0.0), axis=0) / N
+    centered = (x - anchor) - shifted_mean
+    var = tl.sum(tl.where(valid, centered * centered, 0.0), axis=0) / N
+    inv = tl.rsqrt(var + EPS)
+    mean = anchor + shifted_mean
+    weight = tl.load(W + channel * SW)
+    bias = tl.load(B + channel * SB)
+    tl.store(Y + idx, centered * inv * weight + bias, valid)
+    tl.store(Mean + channel, mean)
+    tl.store(Inv + channel, inv)
+    if UPDATE_MEAN:
+        old = tl.load(RM + channel * SM)
+        tl.store(RM + channel * SM, (1.0 - FACTOR) * old + FACTOR * mean)
+    if UPDATE_VAR:
+        old = tl.load(RV + channel * SV)
+        tl.store(RV + channel * SV, (1.0 - FACTOR) * old + FACTOR * var * (N / (N - 1)))
+
+
 def _cudnn_batch_norm_forward(
     input,
     weight,
@@ -65,6 +113,45 @@ def _cudnn_batch_norm_forward(
     bias_flat = bias.reshape(-1)
     running_mean_flat = None if running_mean is None else running_mean.reshape(-1)
     running_var_flat = None if running_var is None else running_var.reshape(-1)
+
+    spatial = input.numel() // max(1, channels)
+    if (
+        training
+        and input.shape[0] == 1
+        and channels
+        and input.is_contiguous()
+        and input.dtype == torch.float32
+        and 1 < spatial <= 4096
+    ):
+        out = torch.empty_like(input)
+        mean = torch.empty(channels, device=input.device, dtype=weight.dtype)
+        inv = torch.empty_like(mean)
+        _single_row_train[(channels,)](
+            input,
+            weight_flat,
+            bias_flat,
+            out,
+            mean,
+            inv,
+            mean if running_mean_flat is None else running_mean_flat,
+            inv if running_var_flat is None else running_var_flat,
+            spatial,
+            triton.next_power_of_2(spatial),
+            epsilon,
+            exponential_average_factor,
+            weight_flat.stride(0),
+            bias_flat.stride(0),
+            0 if running_mean_flat is None else running_mean_flat.stride(0),
+            0 if running_var_flat is None else running_var_flat.stride(0),
+            running_mean_flat is not None,
+            running_var_flat is not None,
+        )
+        return (
+            _match_input_stride(out, input),
+            mean,
+            inv,
+            torch.empty(0, device=input.device, dtype=torch.uint8),
+        )
 
     anchor = None
     centered = input
@@ -135,7 +222,9 @@ def _cudnn_batch_norm_forward(
     return out, save_mean, save_invstd, reserve
 
 
-def _forward_into(input, weight, bias, mean, var, training, factor, eps, out, saved_mean, saved_inv):
+def _forward_into(
+    input, weight, bias, mean, var, training, factor, eps, out, saved_mean, saved_inv
+):
     y, m, inv, _ = _cudnn_batch_norm_forward(
         input, weight, bias, mean, var, training, factor, eps
     )
@@ -183,17 +272,18 @@ def cudnn_batch_norm(
     exponential_average_factor = float(exponential_average_factor)
     _validate(input, weight, bias, running_mean, running_var, training, epsilon)
 
-    if training and input.shape[0] == 1 and input.numel() > input.shape[1]:
-        # For a single sample, reduce over the spatial axis with the generic
-        # Triton path; the KLX native_batch_norm tile can corrupt these rows.
-        return _cudnn_batch_norm_impl(
-            input, weight, bias, running_mean, running_var, training,
-            exponential_average_factor, epsilon, backward_fn=cudnn_batch_norm_backward,
-        )
     if torch.is_grad_enabled() and any(t.requires_grad for t in (input, weight, bias)):
         return _cudnn_batch_norm_impl(
-            input, weight, bias, running_mean, running_var, training,
-            exponential_average_factor, epsilon, _forward_into, cudnn_batch_norm_backward,
+            input,
+            weight,
+            bias,
+            running_mean,
+            running_var,
+            training,
+            exponential_average_factor,
+            epsilon,
+            _forward_into,
+            cudnn_batch_norm_backward,
         )
     return _cudnn_batch_norm_forward(
         input,
