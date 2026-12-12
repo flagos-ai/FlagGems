@@ -98,6 +98,15 @@ ascend-cann900 = [
     "flagtree==0.7.1a1+ascend3.5",
 ]
 
+ascend-flagos = [
+    "numpy==1.26.4",
+    "torch==2.10.0+cpu",
+    "decorator==5.2.1",
+    "attrs==25.3.0",
+    "psutil==7.0.0",
+    "flagtree==0.7.1a1+ascend3.5",
+]
+
 biren-br2xx = [
     "torch==2.12.0+cpu",
     "torch-supa==1.0.0.21200+br2xx",
