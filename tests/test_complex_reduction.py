@@ -78,7 +78,9 @@ def test_complex_registered_reduction(name, dim, dtype, flag, monkeypatch):
     with utils.scoped_reduction_registration(entry):
         actual = getattr(torch, name)(x, **kwargs)
     assert hits == [True]
-    torch.testing.assert_close(actual.cpu(), expected)
+    utils.gems_assert_close(
+        actual.cpu(), expected, expected.dtype, torch_tolerances=(None, None)
+    )
 
 
 @pytest.mark.parametrize("name", ["sum", "mean", "prod"])
@@ -141,8 +143,11 @@ def test_complex128_reduction_low_precision_rounding(
     if dim is not None:
         kwargs["dim"] = dim
     expected = getattr(torch, name)(source, **kwargs)
-    torch.testing.assert_close(
-        expected, torch.full_like(expected, sign), rtol=0, atol=0
+    utils.gems_assert_close(
+        expected,
+        torch.full_like(expected, sign),
+        expected.dtype,
+        torch_tolerances=(0, 0),
     )
     x = source.to(flag_gems.device)
     entry = name if dim is None else name + "_dim"
@@ -158,7 +163,9 @@ def test_complex128_reduction_low_precision_rounding(
     with utils.scoped_reduction_registration(entry):
         actual = getattr(torch, name)(x, **kwargs)
     assert hits == [True]
-    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    utils.gems_assert_close(
+        actual.cpu(), expected, expected.dtype, torch_tolerances=(0, 0)
+    )
 
 
 @pytest.mark.parametrize("dtype", [torch.bool, torch.int16, torch.uint8])
@@ -182,7 +189,13 @@ def test_complex_reduction_scalar_and_empty(name, shape, dim, keepdim):
     x = source.to(flag_gems.device)
     with utils.scoped_reduction_registration(name + "_dim"):
         actual = getattr(torch, name)(x, dim=dim, keepdim=keepdim)
-    torch.testing.assert_close(actual.cpu(), expected, equal_nan=True)
+    utils.gems_assert_close(
+        actual.cpu(),
+        expected,
+        expected.dtype,
+        equal_nan=True,
+        torch_tolerances=(None, None),
+    )
 
 
 @pytest.mark.parametrize("name", ["sum", "mean"])
@@ -194,7 +207,9 @@ def test_complex_reduction_multiple_dims(name, keepdim):
     x = source.permute(1, 2, 0).to(flag_gems.device).permute(2, 0, 1)
     with utils.scoped_reduction_registration(name + "_dim"):
         actual = getattr(torch, name)(x, dim=(2, 0), keepdim=keepdim)
-    torch.testing.assert_close(actual.cpu(), expected)
+    utils.gems_assert_close(
+        actual.cpu(), expected, expected.dtype, torch_tolerances=(None, None)
+    )
 
 
 @pytest.mark.parametrize("flag", ["normal", "conj", "neg", "both"])
@@ -216,9 +231,21 @@ def test_complex_sum_public_out_flags_and_stride(flag, dim):
             else torch.ops.aten.sum.IntList_out(x, dim, False, out=out)
         )
     assert result is out
-    torch.testing.assert_close(out.cpu(), expected)
-    torch.testing.assert_close(backing[..., 0].cpu(), torch.full(shape, -17 + 3j))
-    torch.testing.assert_close(backing[..., 2].cpu(), torch.full(shape, -17 + 3j))
+    utils.gems_assert_close(
+        out.cpu(), expected, expected.dtype, torch_tolerances=(None, None)
+    )
+    utils.gems_assert_close(
+        backing[..., 0].cpu(),
+        torch.full(shape, -17 + 3j),
+        backing.dtype,
+        torch_tolerances=(None, None),
+    )
+    utils.gems_assert_close(
+        backing[..., 2].cpu(),
+        torch.full(shape, -17 + 3j),
+        backing.dtype,
+        torch_tolerances=(None, None),
+    )
 
 
 def test_complex_sum_out_resize_and_input_alias():
@@ -228,11 +255,15 @@ def test_complex_sum_out_resize_and_input_alias():
     out = x[:, 0]
     with utils.scoped_reduction_registration("sum_dim_out"):
         assert torch.ops.aten.sum.IntList_out(x, [1], False, out=out) is out
-    torch.testing.assert_close(out.cpu(), expected)
+    utils.gems_assert_close(
+        out.cpu(), expected, expected.dtype, torch_tolerances=(None, None)
+    )
     out = torch.empty(0, dtype=torch.complex64, device=flag_gems.device)
     with utils.scoped_reduction_registration("sum_out"):
         assert torch.ops.aten.sum.out(source.to(flag_gems.device), out=out) is out
-    torch.testing.assert_close(out.cpu(), torch.sum(source))
+    utils.gems_assert_close(
+        out.cpu(), torch.sum(source), source.dtype, torch_tolerances=(None, None)
+    )
 
 
 def test_complex_sum_empty_zero_stride_out():
@@ -243,7 +274,9 @@ def test_complex_sum_empty_zero_stride_out():
     out = torch.empty(0, dtype=source.dtype, device=x.device).as_strided((0, 3), (0, 0))
     with utils.scoped_reduction_registration("sum_dim_out"):
         assert torch.ops.aten.sum.IntList_out(x, [1], False, out=out) is out
-    torch.testing.assert_close(out.cpu(), cpu_out)
+    utils.gems_assert_close(
+        out.cpu(), cpu_out, cpu_out.dtype, torch_tolerances=(None, None)
+    )
 
 
 @pytest.mark.parametrize("dim", [None, [1]])
@@ -263,11 +296,15 @@ def test_real_input_complex_sum_out_infers_dtype(dim):
         if dim is None:
             with pytest.raises(RuntimeError):
                 torch.ops.aten.sum.out(x, out=out)
-            torch.testing.assert_close(out.cpu(), cpu_out)
+            utils.gems_assert_close(
+                out.cpu(), cpu_out, cpu_out.dtype, torch_tolerances=(None, None)
+            )
             return
         actual = torch.ops.aten.sum.IntList_out(x, dim, False, out=out)
     assert actual is out
-    torch.testing.assert_close(out.cpu(), cpu_out)
+    utils.gems_assert_close(
+        out.cpu(), cpu_out, cpu_out.dtype, torch_tolerances=(None, None)
+    )
 
 
 @pytest.mark.parametrize("name", ["sum", "mean", "prod"])
@@ -278,7 +315,9 @@ def test_complex_reduction_multiple_partial_stages(name, size):
     expected = getattr(torch, name)(source)
     with utils.scoped_reduction_registration(name):
         actual = getattr(torch, name)(source.to(flag_gems.device))
-    torch.testing.assert_close(actual.cpu(), expected)
+    utils.gems_assert_close(
+        actual.cpu(), expected, expected.dtype, torch_tolerances=(None, None)
+    )
 
 
 @pytest.mark.parametrize("name", ["sum", "mean", "prod"])
@@ -351,6 +390,12 @@ def test_complex_reduction_legal_graph_replay():
         x.copy_(source.to(flag_gems.device))
         graph.replay()
     torch_device_fn.synchronize()
-    torch.testing.assert_close(out.cpu(), torch.sum(source, dim=1))
-    torch.testing.assert_close(mean.cpu(), torch.mean(source))
-    torch.testing.assert_close(product.cpu(), torch.prod(source))
+    utils.gems_assert_close(
+        out.cpu(), torch.sum(source, dim=1), source.dtype, torch_tolerances=(None, None)
+    )
+    utils.gems_assert_close(
+        mean.cpu(), torch.mean(source), source.dtype, torch_tolerances=(None, None)
+    )
+    utils.gems_assert_close(
+        product.cpu(), torch.prod(source), source.dtype, torch_tolerances=(None, None)
+    )
