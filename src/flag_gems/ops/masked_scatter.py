@@ -200,6 +200,17 @@ def masked_scatter_impl(inp, mask, source, N):
     return inp
 
 
+def _validate_empty_masked_scatter(inp, mask, source):
+    if mask.device != inp.device or source.device != inp.device:
+        raise RuntimeError("masked_scatter expects all tensors on the same device")
+    if source.dtype != inp.dtype:
+        raise RuntimeError(
+            "masked_scatter expects input and source to have the same dtypes"
+        )
+    if mask.dtype != torch.bool:
+        raise RuntimeError("masked_scatter only supports boolean masks")
+
+
 def masked_scatter(inp, mask, source):
     logger.debug("GEMS MASKED_SCATTER")
 
@@ -208,6 +219,9 @@ def masked_scatter(inp, mask, source):
     ), "The shapes of the `mask` and the `input` tensor must be broadcastable"
 
     _, mask = torch.broadcast_tensors(inp, mask)
+    if mask.numel() == 0:
+        _validate_empty_masked_scatter(inp, mask, source)
+        return inp.expand(mask.shape).clone(memory_format=torch.contiguous_format)
 
     out = inp.clone()
     if not out.is_contiguous():
@@ -229,6 +243,13 @@ def masked_scatter_(inp, mask, source):
 
     assert broadcastable(inp.shape, mask.shape)
     _, mask = torch.broadcast_tensors(inp, mask)
+    if mask.numel() == 0:
+        _validate_empty_masked_scatter(inp, mask, source)
+        if mask.shape != inp.shape:
+            raise RuntimeError(
+                "masked_scatter_ cannot change the input shape by broadcasting"
+            )
+        return inp
 
     if not inp.is_contiguous():
         raise RuntimeError(
