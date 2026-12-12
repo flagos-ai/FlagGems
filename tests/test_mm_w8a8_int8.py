@@ -601,6 +601,66 @@ def test_invalid(bad):
         flag_gems.mm_w8a8_int8_out(a, b, sa, sb, out=out, bias=bias)
 
 
+@pytest.mark.scaled_mm
+@pytest.mark.scaled_mm_out
+@pytest.mark.skipif(
+    flag_gems.vendor_name not in _GENERIC_INT8, reason="generic INT8 path"
+)
+@pytest.mark.parametrize("channel_first", [True, False])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_scaled_mm_int8(channel_first, dtype, caplog):
+    a, b, sa, sb = inputs(32, 128, 256)
+    b = b.contiguous()
+    expected = reference(a, b, sa, sb, dtype=dtype)
+    if channel_first:
+        sb = sb.t()
+    with (
+        caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.scaled_mm)),
+        caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.mm_w8a8_int8)),
+    ):
+        actual = flag_gems.scaled_mm(a, b, sa, sb, out_dtype=dtype)
+    assert f"{utils.gems_log_prefix(flag_gems.scaled_mm)} SCALED_MM" in caplog.text
+    assert (
+        f"{utils.gems_log_prefix(flag_gems.mm_w8a8_int8)} MM_W8A8_INT8" in caplog.text
+    )
+    gems_assert_equal(actual.cpu(), expected)
+    bias = torch.randn(128, device=a.device, dtype=dtype)
+    out = torch.empty_like(actual)
+    caplog.clear()
+    with (
+        caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.scaled_mm_out)),
+        caplog.at_level(
+            "DEBUG", logger=utils.gems_log_logger(flag_gems.mm_w8a8_int8_out)
+        ),
+    ):
+        assert flag_gems.scaled_mm_out(a, b, sa, sb, bias=bias, out=out) is out
+    assert (
+        f"{utils.gems_log_prefix(flag_gems.scaled_mm_out)} SCALED_MM_OUT" in caplog.text
+    )
+    assert (
+        f"{utils.gems_log_prefix(flag_gems.mm_w8a8_int8_out)} MM_W8A8_INT8_OUT"
+        in caplog.text
+    )
+    gems_assert_equal(out.cpu(), reference(a, b, sa, sb, bias, dtype))
+
+
+@pytest.mark.scaled_mm
+@pytest.mark.scaled_mm_out
+@pytest.mark.skipif(
+    flag_gems.vendor_name not in _GENERIC_INT8, reason="generic INT8 path"
+)
+def test_scaled_mm_int8_validation():
+    a, b, sa, sb = inputs(3, 5, 7)
+    out = torch.empty((3, 5), device=a.device, dtype=torch.float32)
+    assert flag_gems.scaled_mm(a, b, sa, sb).dtype == torch.bfloat16
+    with pytest.raises(RuntimeError, match="matrix type"):
+        flag_gems.scaled_mm_out(a, b, sa, sb, out=out, out_dtype=torch.float16)
+    with pytest.raises(RuntimeError, match="float scalar"):
+        flag_gems.scaled_mm(a, b, sa, sb, scale_result=sa)
+    with pytest.raises(RuntimeError):
+        flag_gems.scaled_mm(a, b.half(), sa, sb)
+
+
 @pytest.mark.skipif(
     flag_gems.vendor_name not in _GENERIC_INT8, reason="generic INT8 path"
 )
