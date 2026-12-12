@@ -966,6 +966,7 @@ from flag_gems.ops.foreach_maximum_backward import (
     ForeachMaximumFunction,
     foreach_maximum_backward,
 )
+from flag_gems.ops.foreach_minimum_backward import foreach_minimum_backward
 from flag_gems.ops.foreach_norm_backward import foreach_norm_backward
 from flag_gems.ops.fp8_matmul import fp8_matmul
 from flag_gems.ops.frac_ import frac, frac_
@@ -2748,6 +2749,7 @@ __all__ = [
     "fmod_tensor",
     "fmod_tensor_",
     "foreach_maximum_backward",
+    "foreach_minimum_backward",
     "foreach_norm_backward",
     "ForeachMaximumFunction",
     "fp8_matmul",
