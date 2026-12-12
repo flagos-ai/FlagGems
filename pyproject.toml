@@ -147,6 +147,13 @@ enflame-tops1910 = [
     "flagtree==0.6.0+enflame3.6",
 ]
 
+evas-epoch100 = [
+    "numpy==1.26.4",
+    "torch==2.11.0+cpu",
+    "torch_lpu==2.11.0+tag.cxx11.abi",
+    "flagtree==0.7.0+evas3.6",
+]
+
 hygon-dtk2604 = [
     "torch==2.9.0+das.opt1.dtk2604",
     "flash_attn==2.8.3+das.opt1.dtk2604.torch290",
@@ -294,6 +301,8 @@ hygon = [
 ]
 
 metax = [
+    # ContinuousGroupedGEMM reference for the C550 OPTest image (MACA 3.8, torch 2.10).
+    "mctlassEx==0.1.1+metax3.8.1.0torch2.10; python_version == '3.12' and sys_platform == 'linux' and platform_machine == 'x86_64'",
     "scikit-learn>=1.4,<2.0",
     "xgboost==3.2.0; python_version < '3.12'",
     "xgboost==3.3.0; python_version >= '3.12'",
@@ -389,8 +398,14 @@ index-strategy = "unsafe-best-match"
 [tool.uv.sources]
 lmslim = { index = "hygon-dtk2610", extra = "hygon" }
 lightop = { index = "hygon-dtk2610", extra = "hygon" }
+mctlassex = { index = "metax", extra = "metax" }
 
 [[tool.uv.index]]
 name = "hygon-dtk2610"
 url = "https://pypi.sourcefind.cn/nightly/dtk2610/+simple/"
+explicit = true
+
+[[tool.uv.index]]
+name = "metax"
+url = "https://repos.metax-tech.com/r/maca-pypi/simple/"
 explicit = true

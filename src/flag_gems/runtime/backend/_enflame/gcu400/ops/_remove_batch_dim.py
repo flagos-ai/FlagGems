@@ -71,5 +71,4 @@ def _remove_batch_dim(
     micro-savings only show up in direct-call / dispatcher latency.
     """
     sz = self.shape
-    shape = sz[:out_dim] + (batch_size,) + sz[out_dim:]
-    return _TENSOR_EXPAND(self, shape)
+    return _TENSOR_EXPAND(self, (*sz[:out_dim], batch_size, *sz[out_dim:]))

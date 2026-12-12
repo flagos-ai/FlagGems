@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.addr import addr_backward
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
@@ -118,19 +119,7 @@ def _pick_flat_block(N):
     return None
 
 
-def addr(input, vec1, vec2, *, beta=1, alpha=1):
-    logger.debug("GEMS_ENFLAME ADDR")
-    if vec1.dim() != 1 or vec2.dim() != 1:
-        raise ValueError("addr: expected 1-D vectors")
-
-    # ATen types alpha/beta as Scalar: a 0-dim tensor argument must behave as a
-    # python number. Passing the tensor straight through also trips a Triton
-    # 3.5 compile error (fp16 pointer vs fp32 scalar operand).
-    if torch.is_tensor(beta) and beta.numel() == 1:
-        beta = beta.item()
-    if torch.is_tensor(alpha) and alpha.numel() == 1:
-        alpha = alpha.item()
-
+def _addr_impl(input, vec1, vec2, beta, alpha):
     M = vec1.shape[0]
     N = vec2.shape[0]
     output_shape = (M, N)
@@ -202,3 +191,42 @@ def addr(input, vec1, vec2, *, beta=1, alpha=1):
             num_warps=1,
         )
     return out
+
+
+class AddrFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, input, vec1, vec2, beta, alpha):
+        ctx.save_for_backward(vec1, vec2)
+        ctx.beta = beta
+        ctx.alpha = alpha
+        return _addr_impl(input, vec1, vec2, beta, alpha)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        vec1, vec2 = ctx.saved_tensors
+        # Dense grad keeps empty_like on the contiguous store path; the GCU 2D
+        # masked store drops the highest-offset lane for transposed layouts.
+        grad_input, grad_vec1, grad_vec2 = addr_backward(
+            grad_output.contiguous(), vec1, vec2, beta=ctx.beta, alpha=ctx.alpha
+        )
+        return grad_input, grad_vec1, grad_vec2, None, None
+
+
+def addr(input, vec1, vec2, *, beta=1, alpha=1):
+    logger.debug("GEMS_ENFLAME ADDR")
+    if vec1.dim() != 1 or vec2.dim() != 1:
+        raise ValueError("addr: expected 1-D vectors")
+
+    # ATen types alpha/beta as Scalar: a 0-dim tensor argument must behave as a
+    # python number. Passing the tensor straight through also trips a Triton
+    # 3.5 compile error (fp16 pointer vs fp32 scalar operand).
+    if torch.is_tensor(beta) and beta.numel() == 1:
+        beta = beta.item()
+    if torch.is_tensor(alpha) and alpha.numel() == 1:
+        alpha = alpha.item()
+
+    if torch.is_grad_enabled() and (
+        input.requires_grad or vec1.requires_grad or vec2.requires_grad
+    ):
+        return AddrFunction.apply(input, vec1, vec2, beta, alpha)
+    return _addr_impl(input, vec1, vec2, beta, alpha)

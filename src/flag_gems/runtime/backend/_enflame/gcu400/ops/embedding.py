@@ -103,10 +103,8 @@ def _embedding_tile(N, element_size, M):
     """
     if N <= 256:
         rows, block_n, warps = 16, triton.next_power_of_2(N), 1
-    elif element_size <= 2:
-        rows, block_n, warps = 64, 1024, 4
     else:
-        rows, block_n, warps = 32, 512, 4
+        rows, block_n, warps = 32, 1024, 4
     block_n = min(block_n, _EMBEDDING_BLOCK_MAX)
     rows = max(1, min(rows, M))
     return rows, block_n, warps
@@ -164,18 +162,28 @@ def embedding(weight, indices, padding_idx=-1, scale_grad_by_freq=False, sparse=
         gather_index = gather_index.to(torch.int32)
         index_is_i64 = False
 
-    rows, block_n, num_warps = _embedding_tile(N, weight.element_size(), M)
+    # 16-bit rows go through a 4-byte int32 word view; the 2-byte lane path is much slower here.
+    if weight.dtype in (torch.float16, torch.bfloat16) and N >= 1024 and N % 2 == 0:
+        copy_weight = weight.view(torch.int32)
+        copy_output = output.view(torch.int32)
+        n_copy = N // 2
+    else:
+        copy_weight = weight
+        copy_output = output
+        n_copy = N
+
+    rows, block_n, num_warps = _embedding_tile(n_copy, copy_weight.element_size(), M)
     # The mask-free path is only exact when the tile divides the problem; the
     # wide tier keeps BLOCK_N below N, so an exact column split is required too.
-    full_tile = (M % rows == 0) and (N % block_n == 0)
+    full_tile = (M % rows == 0) and (n_copy % block_n == 0)
     grid = (triton.cdiv(M, rows),)
     with torch_device_fn.device(weight.device):
         _embedding_gather_kernel[grid](
-            output,
+            copy_output,
             gather_index,
-            weight,
+            copy_weight,
             M,
-            N,
+            n_copy,
             rows,
             block_n,
             index_is_i64,
@@ -454,7 +462,7 @@ def _embedding_backward_deterministic(
     perm = torch.empty((V * cap,), device=device, dtype=torch.int32)
 
     block_m = min(triton.next_power_of_2(M), 64)
-    block_n = min(triton.next_power_of_2(N), 1024)
+    block_n = min(triton.next_power_of_2(N), _EMBEDDING_BLOCK_MAX)
     with torch_device_fn.device(device):
         _embedding_backward_scatter_kernel[
             (min(_SCATTER_GRID, triton.cdiv(M, block_m)),)
@@ -477,7 +485,7 @@ def _embedding_backward_deterministic(
             V,
             N,
             block_n,
-            4,
+            2,
             pad,
             scale_grad_by_freq,
             _OUT_TL_DTYPE[dtype],
