@@ -14,7 +14,7 @@
 #
 """linalg_householder_product - single-pass reflector sweep in Triton.
 
-Q = H(0) H(1) ... H(k-1) E, where E is the m-by-k identity embedding and
+Q = H(0) H(1) ... H(k-1) E, where E is the m-by-n identity embedding and
 H(i) = I - tau[i] * v[i] v[i]^T.  One program owns (batch element, block of
 BLOCK_N output columns); the tile stays in registers for the whole descending
 reflector sweep, so each output element is written to global memory exactly
@@ -64,7 +64,7 @@ def _householder_product_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    """Q = H(0) H(1) ... H(k-1) E, E = m-by-k identity embedding.
+    """Q = H(0) H(1) ... H(k-1) E, E = m-by-n identity embedding.
 
     One program owns (batch element, block of BLOCK_N output columns).  The
     tile lives in registers for the whole descending reflector sweep, so every
@@ -125,10 +125,14 @@ def run(A, tau):
     n = A.shape[-1]
     k = tau.shape[-1]
 
-    out32 = torch.empty(A.shape, dtype=torch.float32, device=A.device)
-    if A.numel() == 0 or n == 0 or m == 0 or k == 0:
-        return out32 if A.dtype == torch.float32 else out32.to(A.dtype)
+    if A.numel() == 0:
+        return torch.empty(A.shape, dtype=A.dtype, device=A.device)
+    if k == 0:
+        # The empty product leaves the first n columns of the identity.
+        identity = torch.eye(m, n, dtype=A.dtype, device=A.device)
+        return identity.expand(A.shape).clone()
 
+    out32 = torch.empty(A.shape, dtype=torch.float32, device=A.device)
     # GCU kernels have no 64-bit data-type support; the fp64 contract is served
     # by fp32 arithmetic (tolerance is atol=1e-4) with fp64 storage.
     A_w = A if A.dtype == torch.float32 else A.float()
