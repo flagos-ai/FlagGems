@@ -79,7 +79,7 @@ def _choose_frobenius_block_shape(n_rows, n_cols):
 # folds them with a column sum. Avoids the multi-megabyte permute+copy that
 # `dim_compress` would otherwise pay before the generic kernel can run.
 _FROBENIUS_MID_BLOCK_N = 512
-_FROBENIUS_MID_BLOCK_R = 64
+_FROBENIUS_MID_BLOCK_R = 128
 # Below this innermost run width (in bytes) the strided walk cannot keep the DMA
 # engine busy and the permute+copy path is faster.
 _FROBENIUS_MIN_INNER_BYTES = 512
@@ -174,7 +174,10 @@ def frobenius_norm(x, dim, keepdim=False):
             with torch_device_fn.device(x.device):
                 out = torch.empty(reduced_shape, dtype=dtype, device=x.device)
                 block_n = min(_FROBENIUS_MID_BLOCK_N, triton.next_power_of_2(inner))
-                block_r = min(red, _FROBENIUS_MID_BLOCK_R)
+                # 16-bit rows get the wider tile; fp32 keeps 64-row tiles so the
+                # [BLOCK_R, BLOCK_N] fp32 block stays inside the DSM budget.
+                mid_cap = _FROBENIUS_MID_BLOCK_R if x.element_size() <= 2 else 64
+                block_r = 1 << (min(red, mid_cap).bit_length() - 1)
                 grid = (outer, triton.cdiv(inner, block_n))
                 frobenius_norm_mid_kernel[grid](
                     x,

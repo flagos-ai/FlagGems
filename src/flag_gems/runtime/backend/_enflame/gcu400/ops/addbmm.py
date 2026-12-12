@@ -46,6 +46,9 @@ def _prune_addbmm_configs(configs, named_args, **kwargs):
     configs=runtime.get_tuned_config("addbmm"),
     prune_configs_by={"early_config_prune": _prune_addbmm_configs},
     key=["M", "N", "K"],
+    # The in-place caller passes bias_ptr and out_ptr aliasing the same buffer,
+    # so autotune trial runs must restore bias_ptr between iterations.
+    restore_value=["bias_ptr"],
 )
 @triton.jit(do_not_specialize=["alpha", "beta"])
 def addbmm_kernel(

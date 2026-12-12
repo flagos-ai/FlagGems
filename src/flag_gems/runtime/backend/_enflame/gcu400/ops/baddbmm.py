@@ -27,6 +27,7 @@ from .bmm import (
     _MIN_PROGRAMS_PER_TILE,
     _SAFE_FALLBACK_CONFIG,
     _clamp_tile,
+    _fit_num_stages,
     _select_gemm_config,
 )
 from .mul import mul
@@ -60,7 +61,7 @@ _BADDBMM_16BIT_LADDER = (
     (256, 128, 256, 2),
     (128, 256, 512, 2),
     (128, 128, 256, 2),
-    (64, 64, 32, 4),
+    (64, 64, 512, 4),
 )
 
 
@@ -108,6 +109,18 @@ def _select_baddbmm_config(Batch, M, N, K, dtype):
             return cand_m, cand_n, cand_k, cand_warps, num_stages, even
     config = _select_gemm_config(Batch, M, N, K, dtype)
     block_m, block_n, block_k, num_warps, num_stages, even = config
+    # Tall-K shapes with a tiny program count otherwise loop hundreds of latency-bound K
+    # iterations; deepen BLOCK_K to 512 (symmetric tile only: asymmetric BLOCK_K in [128,512) miscompiles).
+    programs = Batch * triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
+    if block_k < 512 and K > 512 and programs < 48 and block_m == block_n:
+        deep_k = _clamp_tile(K, 512, floor=16)
+        block_k = deep_k
+        if dtype in (torch.float16, torch.bfloat16):
+            num_stages = _baddbmm_stages(block_m, block_n, block_k)
+        else:
+            num_stages = _fit_num_stages(block_m, block_n, block_k, 4, num_stages)
+        even = M % block_m == 0 and N % block_n == 0 and K % block_k == 0
+        config = (block_m, block_n, block_k, num_warps, num_stages, even)
     if dtype not in (torch.float16, torch.bfloat16) or _tile_fits(
         block_m, block_n, block_k
     ):
@@ -199,6 +212,7 @@ def baddbmm_kernel(
             a = tl.load(a_bp)
             b = tl.load(b_bp)
             acc = tl.dot(a, b, acc, out_dtype=dot_out_dtype, allow_tf32=False)
+            tl.debug_barrier()
             a_bp = tl.advance(a_bp, (0, BLOCK_K))
             b_bp = tl.advance(b_bp, (BLOCK_K, 0))
     else:
@@ -206,6 +220,7 @@ def baddbmm_kernel(
             a = tl.load(a_bp, boundary_check=(0, 1), padding_option="zero")
             b = tl.load(b_bp, boundary_check=(0, 1), padding_option="zero")
             acc = tl.dot(a, b, acc, out_dtype=dot_out_dtype, allow_tf32=False)
+            tl.debug_barrier()
             a_bp = tl.advance(a_bp, (0, BLOCK_K))
             b_bp = tl.advance(b_bp, (BLOCK_K, 0))
 
@@ -354,7 +369,7 @@ def _launch_baddbmm(A, B, bias, out, Batch, M, N, K, alpha, beta):
             BLOCK_M=bm,
             BLOCK_N=bn,
             BLOCK_K=bk,
-            GROUP_M=4,
+            GROUP_M=8,
             EVEN=ev,
             HAS_BIAS=True,
             num_warps=warps,
@@ -564,6 +579,12 @@ def baddbmm_out(bias, A, B, *, beta=1.0, alpha=1.0, out):
     assert (
         out.shape == (batch, M, N) and out.dtype == A.dtype
     ), "Incompatible output shape or dtype for baddbmm.out"
+    # Non-row-major out needs contiguous staging: the masked GCU store only writes each tile's first row.
+    if out.numel() != 0 and out.stride(-1) != 1:
+        staged = torch.empty(out.shape, dtype=out.dtype, device=out.device)
+        _launch_baddbmm(A, B, bias, staged, batch, M, N, K, alpha, beta)
+        out.copy_(staged)
+        return out
     _launch_baddbmm(A, B, bias, out, batch, M, N, K, alpha, beta)
     return out
 

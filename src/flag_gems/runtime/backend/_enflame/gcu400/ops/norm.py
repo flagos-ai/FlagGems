@@ -17,6 +17,12 @@ import logging
 import math
 
 import torch
+import triton
+import triton.language as tl
+
+from flag_gems.ops.norm import linear_offset, reduction_plan
+from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import tl_extra_shim
 
 from .vector_norm import vector_norm as _vector_norm
 
@@ -35,19 +41,177 @@ def _validate(x, p):
         raise ValueError("norm: p must not be NaN")
 
 
+def _norm_dims(x, dim):
+    if dim is None:
+        return None
+    if isinstance(dim, (list, tuple)):
+        return [d % x.ndim for d in dim]
+    return [dim % x.ndim]
+
+
+# grid.x is capped at 65535 on GCU, so the flat launch folds back into a
+# grid-stride loop to stay legal for large tensors.
+_MAX_GRID_X = 65535
+_GRAD_BLOCK = 256
+
+
+@triton.jit
+def _norm_gradient(
+    X,
+    G,
+    Y,
+    O,
+    COUNT: tl.constexpr,
+    SHAPE: tl.constexpr,
+    XS: tl.constexpr,
+    GS: tl.constexpr,
+    OUTER: tl.constexpr,
+    P: tl.constexpr,
+    TIES,
+    B: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_progs = tl.num_programs(0)
+    for tile in tl.range(pid, tl.cdiv(COUNT, B), num_progs):
+        i = tile * B + tl.arange(0, B)
+        remaining = i
+        xo = tl.full((B,), 0, tl.int64)
+        go = tl.full((B,), 0, tl.int64)
+        row = tl.full((B,), 0, tl.int64)
+        scale = 1
+        for d in tl.static_range(len(SHAPE) - 1, -1, -1):
+            coordinate = remaining % SHAPE[d]
+            remaining //= SHAPE[d]
+            xo += coordinate * XS[d]
+            go += coordinate * GS[d]
+            if OUTER[d]:
+                row += coordinate * scale
+                scale *= SHAPE[d]
+        dtype: tl.constexpr = X.dtype.element_ty
+        x = tl.load(X + xo, i < COUNT, other=0).to(tl.float32)
+        g = tl.load(G + go, i < COUNT, other=0).to(tl.float32)
+        y = tl.load(Y + row, i < COUNT, other=0).to(tl.float32)
+        sign = tl.where(x > 0, 1.0, tl.where(x < 0, -1.0, 0.0))
+        if P == 0:
+            result = tl.full((B,), 0, tl.float32)
+        elif P == 1:
+            result = g * sign
+        elif P == float("inf") or P == -float("inf"):
+            ties = tl.load(TIES + row, i < COUNT, other=1)
+            result = tl.where(tl.abs(x) == y, sign * g / ties, 0)
+        elif P == 2:
+            ratio = (x / y).to(dtype).to(tl.float32)
+            result = g * tl.where(y == 0, 0, ratio)
+        elif P < 1:
+            power = tl_extra_shim.pow(tl.abs(x), P - 1.0).to(dtype).to(tl.float32)
+            power = tl.where(x == 0, 0, power)
+            first = (sign * power).to(dtype).to(tl.float32)
+            second = (first * g).to(dtype).to(tl.float32)
+            norm_power = tl_extra_shim.pow(y, 1.0 - P).to(dtype).to(tl.float32)
+            result = second * norm_power
+        else:
+            if P < 2:
+                power = tl_extra_shim.pow(tl.abs(x), P - 1.0).to(dtype).to(tl.float32)
+                numerator = (sign * power).to(dtype).to(tl.float32)
+            else:
+                power = tl_extra_shim.pow(tl.abs(x), P - 2.0).to(dtype).to(tl.float32)
+                numerator = (x * power).to(dtype).to(tl.float32)
+            denom = tl_extra_shim.pow(y, P - 1.0).to(dtype).to(tl.float32)
+            factor = (g / denom).to(dtype).to(tl.float32)
+            result = numerator * tl.where(y == 0, 0, factor)
+        tl.store(O + i, result, i < COUNT)
+
+
+@triton.jit
+def _count_ties(
+    X,
+    Y,
+    T,
+    N: tl.constexpr,
+    OSH: tl.constexpr,
+    OSTR: tl.constexpr,
+    RSH: tl.constexpr,
+    RSTR: tl.constexpr,
+    B: tl.constexpr,
+):
+    row = tl.program_id(0)
+    value = tl.load(Y + row).to(tl.float32)
+    count = tl.full((), 0, tl.int32)
+    for start in range(tl.cdiv(N, B)):
+        col = start * B + tl.arange(0, B)
+        off = linear_offset(row, OSH, OSTR) + linear_offset(col, RSH, RSTR)
+        x = tl.load(X + off, col < N, other=0).to(tl.float32)
+        count += tl.sum(((col < N) & (tl.abs(x) == value)).to(tl.int32), 0)
+    tl.store(T + row, count)
+
+
+def _reduction_gradient(x, g, y, dim, keepdim, *, p=2):
+    dims, outer, osh, rsh, ostr, rstr = reduction_plan(x, dim)
+    if not keepdim:
+        for d in sorted(dims):
+            g = g.unsqueeze(d)
+    g = g.expand(x.shape)
+    out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+    if x.numel():
+        with torch_device_fn.device(x.device):
+            ties = y
+            if math.isinf(p):
+                ties = torch.empty(
+                    (math.prod(osh),), dtype=torch.int32, device=x.device
+                )
+                _count_ties[(math.prod(osh),)](
+                    x, y, ties, math.prod(rsh), osh, ostr, rsh, rstr, 1024
+                )
+            grid = (min(triton.cdiv(x.numel(), _GRAD_BLOCK), _MAX_GRID_X),)
+            _norm_gradient[grid](
+                x,
+                g,
+                y,
+                out,
+                x.numel(),
+                tuple(x.shape),
+                tuple(x.stride()),
+                tuple(g.stride()),
+                tuple(i in outer for i in range(x.ndim)),
+                p,
+                ties,
+                _GRAD_BLOCK,
+                enable_fp_fusion=False,
+            )
+    return out
+
+
+class _NormFunction(torch.autograd.Function):
+
+    @staticmethod
+    def forward(ctx, x, p=2, dim=None, keepdim=False):
+        y = _vector_norm(x, ord=p, dim=_norm_dims(x, dim), keepdim=keepdim)
+        ctx.save_for_backward(x, y)
+        ctx.p, ctx.dim, ctx.keepdim = p, dim, keepdim
+        return y
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        x, y = ctx.saved_tensors
+        if ctx.p == 0:
+            return (None, None, None, None)
+        return (
+            _reduction_gradient(x, grad_out, y, ctx.dim, ctx.keepdim, p=float(ctx.p)),
+            None,
+            None,
+            None,
+        )
+
+
 def norm(x, p=2, dim=None, keepdim=False):
     logger.debug("GEMS_ENFLAME NORM_SCALAR_OPT_DIM")
     _validate(x, p)
     # p defaults to 2 in torch.norm; dim=None means a global reduction (corresponding to the dim=None global path of
     # linalg_vector_norm).
     ord_value = 2 if p is None else p
-    if dim is None:
-        dims = None
-    elif isinstance(dim, (list, tuple)):
-        dims = [d % x.ndim for d in dim]
-    else:
-        dims = [dim % x.ndim]
-    return _vector_norm(x, ord=ord_value, dim=dims, keepdim=keepdim)
+    if x.requires_grad:
+        return _NormFunction.apply(x, ord_value, dim, keepdim)
+    return _vector_norm(x, ord=ord_value, dim=_norm_dims(x, dim), keepdim=keepdim)
 
 
 def norm_scalaropt_dim(x, p, dim, keepdim=False):
