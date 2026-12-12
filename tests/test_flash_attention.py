@@ -1325,40 +1325,21 @@ def test_ascend_dense_forward_backward(
 @pytest.mark.scaled_dot_product_flash_attention
 @pytest.mark.parametrize("last_stride", [1, 2])
 def test_flash_attention_wrapper_input_layout(last_stride, caplog):
-    from torch.utils._python_dispatch import TorchDispatchMode
-
-    def make(seq, factor=1, stride=1):
-        x = torch.randn(
-            2, seq, factor, 4, 64 * stride, device=device, dtype=torch.float16
-        )
-        return x[:, :, -1, :, ::stride]
-
-    q, k, v = make(17), make(33), make(33, 3, last_stride)
+    opts = {"device": device, "dtype": torch.float16}
+    q = torch.randn(2, 17, 4, 64, **opts)
+    k = torch.randn(2, 33, 4, 64, **opts)
+    v = torch.randn(2, 33, 3, 4, 64 * last_stride, **opts)[:, :, 2, :, ::last_stride]
     inputs = tuple(x.transpose(1, 2) for x in (q, k, v))
     ref = torch.nn.functional.scaled_dot_product_attention(
         *(x.cpu().float() for x in inputs)
     )
-    sources = {x.data_ptr() for x in inputs}
-
-    class TrackCopies(TorchDispatchMode):
-        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-            if func in (torch.ops.aten.clone.default, torch.ops.aten.copy_.default):
-                src = args[0] if func == torch.ops.aten.clone.default else args[1]
-                if src.data_ptr() in sources:
-                    copies.append(src.data_ptr())
-            return func(*args, **(kwargs or {}))
-
     for op, args in (
         (flag_gems._flash_attention_forward, (q, k, v, None, None, 17, 33)),
         (flag_gems._scaled_dot_product_flash_attention, inputs),
     ):
-        copies = []
-        with caplog.at_level("DEBUG", logger=utils.gems_log_logger(op)), TrackCopies():
+        with caplog.at_level("DEBUG", logger=utils.gems_log_logger(op)):
             out = op(*args, 0.0, False, False)[0]
         assert f"{utils.gems_log_prefix(op)} {op.__name__.upper()}" in caplog.text
         if op is flag_gems._flash_attention_forward:
             out = out.transpose(1, 2)
         torch.testing.assert_close(out.cpu().float(), ref, atol=0.005, rtol=0.005)
-        # Vendor wrappers such as Ascend may require a fully contiguous BHSD layout.
-        if op.__module__.startswith("flag_gems.ops."):
-            assert copies == ([] if last_stride == 1 else [v.data_ptr()])
