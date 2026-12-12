@@ -858,33 +858,21 @@ def _amin_flat(inp, out, device):
             )
             return
         if numel < _FLAT_CHUNK_MAX_NUMEL:
-            nfull = numel // _FLAT_CHUNK
-            tail = numel - nfull * _FLAT_CHUNK
-            nb = nfull + (1 if tail else 0)
-            mid = torch.empty((nb,), dtype=inp.dtype, device=device)
-            if nfull:
-                amin_flat_chunk_kernel[(nfull, 1, 1)](
-                    inp, mid, _FLAT_CHUNK, buffer_size_limit=2048
+            # Mask the last block in-place. Staging the remainder in a
+            # zero-padded buffer changes the minimum for positive-only inputs.
+            block = _FULL_REDUCTION_BLOCK_SIZE
+            blocks = triton.cdiv(numel, block)
+            mid = torch.empty((blocks,), dtype=inp.dtype, device=device)
+            full = numel // block
+            if full:
+                amin_flat_chunk_kernel[(full,)](inp, mid, block, buffer_size_limit=2048)
+            if full < blocks:
+                amin_flat_tail_kernel[(1,)](
+                    inp, mid[full:], full * block, numel - full * block, block
                 )
-            if tail:
-                if tail <= 8192:
-                    amin_flat_tail_kernel[(1, 1, 1)](
-                        inp,
-                        mid[nfull : nfull + 1],
-                        nfull * _FLAT_CHUNK,
-                        tail,
-                        triton.next_power_of_2(tail),
-                    )
-                else:
-                    TL = triton.next_power_of_2(tail)
-                    staged = torch.zeros((TL,), dtype=inp.dtype, device=device)
-                    src_tail = inp[nfull * _FLAT_CHUNK :]
-                    if not tle_copy(src_tail, staged[:tail]):
-                        torch.ops.aten._copy_from(src_tail, staged[:tail], False)
-                    amin_flat_chunk_kernel[(1, 1, 1)](
-                        staged, mid[nfull : nfull + 1], TL, buffer_size_limit=2048
-                    )
-            amin_flat_merge_kernel[(1, 1, 1)](mid, out, nb, triton.next_power_of_2(nb))
+            amin_flat_merge_kernel[(1,)](
+                mid, out, blocks, max(64, triton.next_power_of_2(blocks))
+            )
         else:
             rows = numel // _FLAT_ROW_WIDTH
             res = numel - rows * _FLAT_ROW_WIDTH
@@ -914,7 +902,9 @@ def _amin_flat(inp, out, device):
                 )
             else:
                 g = (nb + 8191) // 8192
-                padded = torch.zeros((g * 8192,), dtype=inp.dtype, device=device)
+                padded = torch.full(
+                    (g * 8192,), float("inf"), dtype=inp.dtype, device=device
+                )
                 if not tle_copy(mid, padded[:nb]):
                     torch.ops.aten._copy_from(mid, padded[:nb], False)
                 gsum = torch.empty((g,), dtype=inp.dtype, device=device)
