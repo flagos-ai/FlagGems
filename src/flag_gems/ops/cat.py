@@ -172,6 +172,38 @@ def cat_copy_func_kernel_4(
     tl.store(out_ptr + out_idx, data, mask=mask)
 
 
+def _can_copy_disjoint_ascend_cat_view(dst, src):
+    # The general overlap guard preserves ATen's TooHard classification for
+    # strided views. Require an independent proof before bypassing redispatch.
+    n = dst.numel()
+    # Ascend's 4096-element copy tiles compute ceildiv as n + 4095 before
+    # division. Keep this new path within the signed int32 launch arithmetic.
+    if n == 0 or n > 2**31 - 4096:
+        return False
+    if (
+        dst.layout != torch.strided
+        or src.layout != torch.strided
+        or dst.ndim != 1
+        or dst.shape != src.shape
+        or dst.dtype != src.dtype
+        or dst.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or dst.device != src.device
+        or dst._is_zerotensor()
+        or src._is_zerotensor()
+        or dst.is_neg()
+        or src.is_neg()
+        or not torch._C._is_alias_of(dst, src)
+    ):
+        return False
+    step = dst.stride(0)
+    if step <= 0 or src.stride(0) != step:
+        return False
+    delta = dst.storage_offset() - src.storage_offset()
+    # Equal-size, equal-stride address sets intersect exactly when the hulls
+    # intersect and both starting offsets lie in the same residue class.
+    return abs(delta) > (n - 1) * step or delta % step != 0
+
+
 def _cat_run_kernel(
     A: List[torch.Tensor],
     dim: int,
@@ -179,6 +211,17 @@ def _cat_run_kernel(
     out: torch.Tensor,
 ):
     if out.numel() == 0:
+        return
+    if (
+        out.device.type == "npu"
+        and len(A) == 1
+        and _can_copy_disjoint_ascend_cat_view(out, A[0])
+    ):
+        from flag_gems.runtime.backend._ascend.ops.copy import _copy_lazy
+
+        # This existing strided copy kernel has separate source and destination
+        # strides and writes directly into the caller's checked storage.
+        _copy_lazy(out, A[0])
         return
     # The Ascend compiler cannot select between distinct input pointers.
     if (
