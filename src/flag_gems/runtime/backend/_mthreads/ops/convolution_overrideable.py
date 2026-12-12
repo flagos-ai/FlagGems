@@ -200,14 +200,12 @@ def _conv2d_kernel(
                         other=0.0,
                     )
                 if IEEE:
-                    # The evaluation reference is aten::convolution with the
-                    # vendor BLAS' reduced-precision FP32 mode enabled (the
-                    # pytest only disables torch.backends.cudnn.allow_tf32,
-                    # which is inert on this backend), so an exact IEEE dot is
-                    # farther from the oracle than the tolerance allows.  TF32
-                    # matches the reference rounding while using tensor cores.
-                    acc = tl.dot(a_tile, b_tile, acc, input_precision="tf32")
+                    # fp32: an exact IEEE dot matches the fp64 CPU reference
+                    # and the vendor op once the tests pin mudnn.allow_tf32
+                    # off. Mimicking the vendor TF32 rounding failed both lanes.
+                    acc = tl.dot(a_tile, b_tile, acc, input_precision="ieee")
                 else:
+                    # fp16/bf16: input_precision is inert for these operands.
                     acc = tl.dot(a_tile, b_tile, acc)
 
     if HAS_BIAS:
@@ -352,7 +350,7 @@ def _conv3d_kernel(
                         other=0.0,
                     )
                     if IEEE:
-                        acc = tl.dot(a_tile, b_tile, acc, input_precision="tf32")
+                        acc = tl.dot(a_tile, b_tile, acc, input_precision="ieee")
                     else:
                         acc = tl.dot(a_tile, b_tile, acc)
 
