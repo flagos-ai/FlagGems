@@ -33,6 +33,7 @@ logger = logging.getLogger(__name__)
 # the hardcoded literal "cuda" wrongly excluded backends whose device type is
 # not "cuda" (e.g. mthreads reports "musa") from the shared Triton path.
 _DEVICE_NAME = runtime_device.name
+_MTHREADS_FP8_SATURATING_STORE = tl.constexpr(runtime_device.vendor_name == "mthreads")
 
 # Some integrations expose the accelerator as a *renamed* PrivateUse1 device
 # (e.g. Torch-FL reports "flagos"). There ``device.type`` differs from the
@@ -108,6 +109,28 @@ def _widen_fp8(x, dtype):
     else:
         res = x.to(x.dtype)
     return res
+
+
+@triton.jit
+def _store_mul_result(ptr, value, mask=None):
+    element_type: tl.constexpr = ptr.dtype.element_ty
+    if _MTHREADS_FP8_SATURATING_STORE & (
+        (element_type == tl.float8e4nv) | (element_type == tl.float8e5)
+    ):
+        bits = value.to(tl.uint32, bitcast=True)
+        magnitude = bits & 0x7FFFFFFF
+        sign = ((bits >> 24) & 0x80).to(tl.uint8)
+        rounded = value.to(element_type).to(tl.uint8, bitcast=True)
+        if element_type == tl.float8e4nv:
+            # Finite-only E4M3: 464 ties to 448, larger magnitudes encode NaN.
+            encoded = tl.where(magnitude > 0x43E80000, sign | 0x7F, rounded)
+        else:
+            # IEEE E5M2: 61440 ties to infinity. NaNs have nonzero mantissas.
+            overflow = tl.where(magnitude > 0x7F800000, sign | 0x7F, sign | 0x7C)
+            encoded = tl.where(magnitude >= 0x47700000, overflow, rounded)
+        tl.store(ptr.to(tl.pointer_type(tl.uint8)), encoded.to(tl.uint8), mask=mask)
+    else:
+        tl.store(ptr, value, mask=mask)
 
 
 def _contiguous_configs():
@@ -202,7 +225,7 @@ def mul_kernel(
     x = _widen_fp8(x, x_ptr.dtype.element_ty)
     y = _widen_fp8(y, x_ptr.dtype.element_ty)
     out = x & y if IS_BOOL else x * y
-    tl.store(output_ptr + offsets, out, mask=mask)
+    _store_mul_result(output_ptr + offsets, out, mask=mask)
 
 
 @libentry()
@@ -245,7 +268,7 @@ def mul_scalar_kernel(
     # matches the aten reference bit-for-bit. fp8 is the exception: Triton has
     # no fp8 register arithmetic, so _widen_fp8 computes it in float32.
     out = x & scalar if IS_BOOL else x * scalar
-    tl.store(output_ptr + offsets, out, mask=mask)
+    _store_mul_result(output_ptr + offsets, out, mask=mask)
 
 
 @libentry()
@@ -298,7 +321,7 @@ def mul_broadcast_2d_kernel(
     a = _widen_fp8(a, a_ptr.dtype.element_ty)
     b = _widen_fp8(b, a_ptr.dtype.element_ty)
     out = a & b if IS_BOOL else a * b
-    tl.store(out_ptr + row * out_s0 + col * out_s1, out, mask=mask)
+    _store_mul_result(out_ptr + row * out_s0 + col * out_s1, out, mask=mask)
 
 
 @libentry()
@@ -345,7 +368,7 @@ def mul_generic_nd_kernel(
     a = _widen_fp8(a, a_ptr.dtype.element_ty)
     b = _widen_fp8(b, a_ptr.dtype.element_ty)
     out = a & b if IS_BOOL else a * b
-    tl.store(out_ptr + out_offsets, out, mask=mask)
+    _store_mul_result(out_ptr + out_offsets, out, mask=mask)
 
 
 @libentry()
@@ -393,7 +416,7 @@ def mul_generic_nd_runtime_meta_kernel(
     a = _widen_fp8(a, a_ptr.dtype.element_ty)
     b = _widen_fp8(b, a_ptr.dtype.element_ty)
     out = a & b if IS_BOOL else a * b
-    tl.store(out_ptr + out_offsets, out, mask=mask)
+    _store_mul_result(out_ptr + out_offsets, out, mask=mask)
 
 
 @libentry()

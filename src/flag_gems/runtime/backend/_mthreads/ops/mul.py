@@ -44,6 +44,8 @@ from flag_gems.ops.mul import (
     _mul_launch_for_output,
     _next_power_of_2,
     _prune_contiguous_configs,
+    _store_mul_result,
+    _widen_fp8,
 )
 from flag_gems.ops.mul import mul_broadcast_2d_kernel as _runtime_broadcast_2d_kernel
 from flag_gems.ops.mul import mul_kernel
@@ -93,8 +95,10 @@ def mul_contiguous_kernel(
         mask = offsets < n_elements
         x = tl.load(x_ptr + offsets, mask=mask)
         y = tl.load(y_ptr + offsets, mask=mask)
+        x = _widen_fp8(x, x_ptr.dtype.element_ty)
+        y = _widen_fp8(y, y_ptr.dtype.element_ty)
         out = x & y if IS_BOOL else x * y
-        tl.store(output_ptr + offsets, out, mask=mask)
+        _store_mul_result(output_ptr + offsets, out, mask=mask)
 
 
 def _launch_contiguous_tensor_tensor(a_t, b_t, output, dtype):
@@ -431,13 +435,15 @@ def mul_scalar_kernel(
     # grids, so only the final partial tile requires a mask.
     if EVEN_SIZE:
         x = tl.load(x_ptr + offsets)
+        x = _widen_fp8(x, x_ptr.dtype.element_ty)
         value = x & scalar if IS_BOOL else x * scalar
-        tl.store(output_ptr + offsets, value)
+        _store_mul_result(output_ptr + offsets, value)
     else:
         mask = offsets < n_elements
         x = tl.load(x_ptr + offsets, mask=mask)
+        x = _widen_fp8(x, x_ptr.dtype.element_ty)
         value = x & scalar if IS_BOOL else x * scalar
-        tl.store(output_ptr + offsets, value, mask=mask)
+        _store_mul_result(output_ptr + offsets, value, mask=mask)
 
 
 @libentry()

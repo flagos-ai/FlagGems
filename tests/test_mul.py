@@ -73,6 +73,49 @@ def test_mul_fp8(shape, dtype):
 
 
 @pytest.mark.mul
+@pytest.mark.mul_
+@pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
+@pytest.mark.parametrize("layout", ["contiguous", "2d_transpose", "nd_permute"])
+def test_mul_mthreads_fp8_overflow(dtype, layout):
+    if flag_gems.vendor_name != "mthreads":
+        pytest.skip("Mthreads FP32-to-FP8 saturation regression")
+    high = torch.finfo(dtype).max
+    a = torch.tensor([high, -high, float("nan"), -0.0, 0.0, 1.0, -1.0, 2.0])
+    b = torch.tensor([2.0, 2.0, 0.5, 2.0, -2.0, -0.0, -1.0, 2.0])
+
+    def arrange(values):
+        values = values.repeat(4).to(dtype)
+        if layout == "2d_transpose":
+            return values.reshape(8, 4).t()
+        if layout == "nd_permute":
+            return values.reshape(2, 4, 4).permute(2, 0, 1)
+        return values
+
+    a, b = arrange(a), arrange(b)
+    expected = (a.float() * b.float()).to(dtype).contiguous()
+    x, y = a.to(flag_gems.device), b.to(flag_gems.device)
+
+    def assert_result(actual):
+        actual = actual.cpu().contiguous()
+        nan = torch.isnan(expected.float())
+        utils.gems_assert_equal(torch.isnan(actual.float()), nan)
+        utils.gems_assert_equal(
+            actual.view(torch.uint8)[~nan], expected.view(torch.uint8)[~nan]
+        )
+
+    assert_result(flag_gems.mul(x, y))
+    aliased = x.clone()
+    assert flag_gems.mul_(aliased, y) is aliased
+    assert_result(aliased)
+    if layout == "contiguous":
+        aliased = x.clone()
+        with flag_gems.use_gems(include=["mul_"]):
+            actual = torch.ops.aten.mul_.Tensor(aliased, y)
+        assert actual is aliased
+        assert_result(actual)
+
+
+@pytest.mark.mul
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("scalar", utils.SCALARS)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
