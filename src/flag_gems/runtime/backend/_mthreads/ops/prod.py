@@ -21,8 +21,16 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import dim_compress, libentry
+from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.complex_reduction import complex_reduction
+from flag_gems.utils.reduction_helpers import (
+    accumulation_dtype,
+    contiguous_cast,
+    fill_scalar_,
+    normalize_dims,
+    reduction_dtype,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -89,13 +97,15 @@ def prod_kernel_mid(
     BLOCK_SIZE: tl.constexpr,
 ):
     dtype = inp.type.element_ty
-    acc_dtype = tl.float32
+    acc_dtype: tl.constexpr = (
+        tl.float32 if dtype == tl.float16 or dtype == tl.bfloat16 else dtype
+    )
     pid = ext.program_id(0)
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     inp_ptrs = inp + offset
     mask = offset < M
     inp_val = tl.load(inp_ptrs, mask=mask, other=1.0).to(acc_dtype)
-    mid_value = tl.reduce(inp_val, axis=0, combine_fn=reduce_mul).to(dtype)
+    mid_value = tl.reduce(inp_val, axis=0, combine_fn=reduce_mul)
     mid_ptr = mid + pid
     tl.store(mid_ptr, mid_value)
 
@@ -104,12 +114,14 @@ def prod_kernel_mid(
 @triton.jit
 def prod_kernel_result(mid, out, mid_size, BLOCK_MID: tl.constexpr):
     dtype = mid.type.element_ty
-    acc_dtype = tl.float32
+    acc_dtype: tl.constexpr = (
+        tl.float32 if dtype == tl.float16 or dtype == tl.bfloat16 else dtype
+    )
     offset = tl.arange(0, BLOCK_MID)
     mid_ptrs = mid + offset
     mask = offset < mid_size
     mid_val = tl.load(mid_ptrs, mask=mask, other=1.0).to(acc_dtype)
-    prod_val = tl.reduce(mid_val, axis=0, combine_fn=reduce_mul).to(dtype)
+    prod_val = tl.reduce(mid_val, axis=0, combine_fn=reduce_mul)
     tl.store(out, prod_val)
 
 
@@ -127,8 +139,18 @@ def prod_kernel_dim_64(
     row_mask = rows < M
     base_ptr = inp + rows * STRIDE_OUTER
     cols = tl.arange(0, 64)
-    vals = tl.load(base_ptr[:, None] + cols[None, :], cache_modifier=".cg")
-    prod_vals = tl.reduce(vals.to(tl.float32), axis=1, combine_fn=reduce_mul)
+    vals = tl.load(
+        base_ptr[:, None] + cols[None, :],
+        mask=row_mask[:, None],
+        other=1,
+        cache_modifier=".cg",
+    )
+    cdtype: tl.constexpr = (
+        tl.float32
+        if inp.type.element_ty == tl.float16 or inp.type.element_ty == tl.bfloat16
+        else inp.type.element_ty
+    )
+    prod_vals = tl.reduce(vals.to(cdtype), axis=1, combine_fn=reduce_mul)
     tl.store(out + rows, prod_vals.to(inp.type.element_ty), mask=row_mask)
 
 
@@ -155,7 +177,12 @@ def prod_kernel_dim_contig(
         other=1.0,
         cache_modifier=".cg",
     )
-    prod_vals = tl.reduce(vals.to(tl.float32), axis=1, combine_fn=reduce_mul)
+    cdtype: tl.constexpr = (
+        tl.float32
+        if inp.type.element_ty == tl.float16 or inp.type.element_ty == tl.bfloat16
+        else inp.type.element_ty
+    )
+    prod_vals = tl.reduce(vals.to(cdtype), axis=1, combine_fn=reduce_mul)
     tl.store(out + rows, prod_vals.to(inp.type.element_ty), mask=row_mask)
 
 
@@ -172,7 +199,9 @@ def prod_kernel_dim_dense(
     BLOCK_N: tl.constexpr,
 ):
     dtype = inp.type.element_ty
-    acc_dtype = tl.float32
+    acc_dtype: tl.constexpr = (
+        tl.float32 if dtype == tl.float16 or dtype == tl.bfloat16 else dtype
+    )
     pid = ext.program_id(0)
     rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)
     outer_idx = rows // INNER
@@ -212,7 +241,9 @@ def prod_kernel_dim(
     BLOCK_N: tl.constexpr,
 ):
     dtype = inp.type.element_ty
-    acc_dtype = tl.float32
+    acc_dtype: tl.constexpr = (
+        tl.float32 if dtype == tl.float16 or dtype == tl.bfloat16 else dtype
+    )
     pid = ext.program_id(0)
     rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)
     rows = rows.to(tl.int64)
@@ -242,19 +273,25 @@ def prod_kernel_dim(
 
 
 def prod(inp, *, dtype=None):
+    if inp.requires_grad and inp.is_floating_point():
+        from flag_gems.ops.prod import _ProdFunction
+
+        return _ProdFunction.apply(inp, None, False, dtype)
     logger.debug("GEMS_MTHREADS PROD")
-    if dtype is None:
-        dtype = inp.dtype
-    if not inp.is_contiguous():
-        inp = inp.contiguous()
+    if inp.is_complex() or (dtype is not None and dtype.is_complex):
+        return complex_reduction(inp, None, False, dtype=dtype, operation="prod")
+    dtype = reduction_dtype(inp, dtype)
+    inp = contiguous_cast(inp, dtype)
 
     M = inp.numel()
+    if M == 0:
+        return fill_scalar_(torch.empty((), dtype=dtype, device=inp.device), 1)
     block_size = triton.next_power_of_2(math.ceil(math.sqrt(M)))
     block_size = min(block_size * 2, 4096, triton.next_power_of_2(M))
     mid_size = triton.cdiv(M, block_size)
     block_mid = triton.next_power_of_2(mid_size)
 
-    mid = torch.empty((mid_size,), dtype=dtype, device=inp.device)
+    mid = torch.empty((mid_size,), dtype=accumulation_dtype(dtype), device=inp.device)
     out = torch.empty([], dtype=dtype, device=inp.device)
 
     with torch_device_fn.device(inp.device):
@@ -264,22 +301,31 @@ def prod(inp, *, dtype=None):
 
 
 def prod_dim(inp, dim=None, keepdim=False, *, dtype=None):
-    logger.debug("GEMS_MTHREADS PROD_DIM")
-    assert dim is not None, "dim must be specified"
-    assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
-    dim = dim % inp.ndim
+    if inp.requires_grad and inp.is_floating_point():
+        from flag_gems.ops.prod import _ProdFunction
 
-    if dtype is None:
-        dtype = inp.dtype
-    if not inp.is_contiguous():
-        inp = dim_compress(inp, dim)
-        dim = inp.ndim - 1
+        return _ProdFunction.apply(inp, dim, keepdim, dtype)
+    logger.debug("GEMS_MTHREADS PROD_DIM")
+    dims = normalize_dims(inp, dim)
+    if inp.ndim == 0 or dim is None:
+        return prod(inp, dtype=dtype)
+    if len(dims) != 1:
+        raise RuntimeError("prod.dim expects one dimension")
+    dim = dims[0]
+    if inp.is_complex() or (dtype is not None and dtype.is_complex):
+        return complex_reduction(inp, dim, keepdim, dtype=dtype, operation="prod")
+    dtype = reduction_dtype(inp, dtype)
+    inp = contiguous_cast(inp, dtype)
 
     shape = list(inp.shape)
     dim, n, inner, outer = _flatten_dim(shape, dim)
     m = outer * inner
 
     out_flat = torch.empty((m,), dtype=dtype, device=inp.device)
+    if m == 0 or n == 0:
+        if n == 0:
+            fill_scalar_(out_flat, 1)
+        return _reshape_output(out_flat, shape, dim, keepdim)
 
     stride = inp.stride()
     stride_reduce = stride[dim]
