@@ -18,10 +18,32 @@ from flag_gems.ops.mul import (
     _mul_contiguous_tile,
     _mul_launch_for_output,
     _prune_contiguous_configs,
+    _widen_fp8,
     mul_kernel,
 )
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
+
+
+@triton.jit
+def _mul_fp8_with_signed_zero(a, b):
+    tl.static_assert((a.dtype == tl.float32) & (b.dtype == tl.float32))
+    product = a * b
+    # The MetaX masked 2D FP8 path can lose -0 in its f32 multiply.
+    # Preserve the sign of exact zero without changing finite underflow,
+    # infinities, or NaNs.
+    a_bits = a.to(tl.uint32, bitcast=True)
+    b_bits = b.to(tl.uint32, bitcast=True)
+    product_bits = product.to(tl.uint32, bitcast=True)
+    a_abs = a_bits & 0x7FFFFFFF
+    b_abs = b_bits & 0x7FFFFFFF
+    zero_input = (a_abs == 0) | (b_abs == 0)
+    finite = (a_abs | b_abs) < 0x7F800000
+    zero_product = (product_bits & 0x7FFFFFFF) == 0
+    sign = (a_bits ^ b_bits) & 0x80000000
+    return tl.where(zero_input & finite & zero_product, sign, product_bits).to(
+        tl.float32, bitcast=True
+    )
 
 
 @libentry()
@@ -65,7 +87,14 @@ def mul_contiguous_kernel(
         mask = offsets < n_elements
         x = tl.load(x_ptr + offsets, mask=mask)
         y = tl.load(y_ptr + offsets, mask=mask)
-        out = x & y if IS_BOOL else x * y
+        x = _widen_fp8(x, x_ptr.dtype.element_ty)
+        y = _widen_fp8(y, y_ptr.dtype.element_ty)
+        if IS_BOOL:
+            out = x & y
+        elif dtype == "float8_e4m3fn" or dtype == "float8_e5m2":
+            out = _mul_fp8_with_signed_zero(x, y)
+        else:
+            out = x * y
         tl.store(output_ptr + offsets, out, mask=mask)
 
 
@@ -80,16 +109,13 @@ def _launch_contiguous_tensor_tensor(a_t, b_t, output, dtype):
             and not torch._C._is_alias_of(output, a_t)
             and not torch._C._is_alias_of(output, b_t)
         ):
-            mul_contiguous_kernel[grid](
-                a_t,
-                b_t,
-                output,
-                n_elements,
-                dtype=_dtype_name(dtype),
-                IS_BOOL=dtype is torch.bool,
-            )
-            return output
-        kernel, launch = _mul_launch_for_output(mul_kernel, output, a_t, b_t)
+            kernel, launch = mul_contiguous_kernel, {}
+        else:
+            kernel, launch = _mul_launch_for_output(mul_kernel, output, a_t, b_t)
+        if not launch and dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+            # Expanded settings can exceed the C550 FP8 private-memory budget.
+            kernel = kernel.fn.fn
+            launch = dict(BLOCK_SIZE=1024, num_warps=4, num_stages=3)
         kernel[grid](
             a_t,
             b_t,
@@ -318,6 +344,7 @@ def mul_scalar_kernel(
     SINGLE_BLOCK: tl.constexpr,
     PACKED: tl.constexpr,
 ):
+    IS_FP8: tl.constexpr = dtype == "float8_e4m3fn" or dtype == "float8_e5m2"
     if PACKED:
         offsets = (
             tl.program_id(0).to(tl.int64) * BLOCK_SIZE
@@ -332,12 +359,20 @@ def mul_scalar_kernel(
     # grids, so only the final partial tile requires a mask.
     if EVEN_SIZE:
         x = tl.load(x_ptr + offsets)
-        value = x & scalar if IS_BOOL else x * scalar
+        x = _widen_fp8(x, x_ptr.dtype.element_ty)
+        if IS_FP8:
+            value = _mul_fp8_with_signed_zero(x, tl.cast(scalar, tl.float32))
+        else:
+            value = x & scalar if IS_BOOL else x * scalar
         tl.store(output_ptr + offsets, value)
     else:
         mask = offsets < n_elements
         x = tl.load(x_ptr + offsets, mask=mask)
-        value = x & scalar if IS_BOOL else x * scalar
+        x = _widen_fp8(x, x_ptr.dtype.element_ty)
+        if IS_FP8:
+            value = _mul_fp8_with_signed_zero(x, tl.cast(scalar, tl.float32))
+        else:
+            value = x & scalar if IS_BOOL else x * scalar
         tl.store(output_ptr + offsets, value, mask=mask)
 
 
@@ -414,7 +449,14 @@ def mul_broadcast_2d_kernel(
     col = offsets - row * n_cols
     a = tl.load(a_ptr + row * a_s0 + col * a_s1, mask=mask)
     b = tl.load(b_ptr + row * b_s0 + col * b_s1, mask=mask)
-    out = a & b if IS_BOOL else a * b
+    a = _widen_fp8(a, a_ptr.dtype.element_ty)
+    b = _widen_fp8(b, b_ptr.dtype.element_ty)
+    if IS_BOOL:
+        out = a & b
+    elif dtype == "float8_e4m3fn" or dtype == "float8_e5m2":
+        out = _mul_fp8_with_signed_zero(a, b)
+    else:
+        out = a * b
     tl.store(out_ptr + row * out_s0 + col * out_s1, out, mask=mask)
 
 
@@ -426,7 +468,9 @@ def _launch_scalar(tensor, scalar, output, dtype):
     with torch_device_fn.device(output.device):
         kernel = mul_scalar_kernel
         launch = {}
-        if any(torch._C._is_alias_of(output, x) for x in (tensor,)):
+        if dtype in (torch.float8_e4m3fn, torch.float8_e5m2) or any(
+            torch._C._is_alias_of(output, x) for x in (tensor,)
+        ):
             kernel = kernel.fn.fn
             launch = dict(BLOCK_SIZE=1024, num_warps=4, num_stages=3)
         kernel[grid](
@@ -476,7 +520,11 @@ def _launch_2d_broadcast(
     with torch_device_fn.device(output.device):
         kernel = mul_broadcast_2d_kernel
         launch = {}
-        if any(torch._C._is_alias_of(output, x) for x in (a_t, b_t)):
+        # FP8 expansion can propose tiles beyond the C550 private-memory
+        # budget. Reuse the bounded alias geometry for this 2D FP8 path.
+        if dtype in (torch.float8_e4m3fn, torch.float8_e5m2) or any(
+            torch._C._is_alias_of(output, x) for x in (a_t, b_t)
+        ):
             kernel = kernel.fn.fn
             launch = dict(BLOCK_SIZE=1024, num_warps=4, num_stages=3)
         kernel[grid](

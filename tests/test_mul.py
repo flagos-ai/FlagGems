@@ -762,6 +762,116 @@ def test_mul_hopper_broadcast_survives_monkeypatched_next_power_of_2(
 
 
 @pytest.mark.mul
+@pytest.mark.mul_
+@pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX FP8 2D kernel")
+@pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
+def test_mul_metax_fp8_broadcast_signed_zero(dtype, monkeypatch):
+    backend = importlib.import_module(flag_gems.mul_.__module__)
+    launch_2d = backend._REAL_LAUNCHERS[2]
+    seen = []
+
+    def tracked(*args, **kwargs):
+        seen.append(True)
+        return launch_2d(*args, **kwargs)
+
+    monkeypatch.setattr(
+        backend, "_REAL_LAUNCHERS", (*backend._REAL_LAUNCHERS[:2], tracked)
+    )
+    f8p1 = 0x38 if dtype is torch.float8_e4m3fn else 0x3C
+    special = 0x7F if dtype is torch.float8_e4m3fn else 0x7C
+    left_codes = torch.tensor(
+        [0x00, 0x80, f8p1, f8p1 | 0x80, 0x01, 0x81, special, 0x7F],
+        dtype=torch.uint8,
+    )
+    right_codes = torch.tensor(
+        [f8p1 | 0x80, f8p1, 0x80, 0x00, 0x81, 0x01, 0x00, 0x80],
+        dtype=torch.uint8,
+    )
+    rows, cols = 7, 17
+    left_cpu = torch.full((rows, cols * 2), f8p1, dtype=torch.uint8)
+    left_cpu[:, ::2] = left_codes[
+        (torch.arange(rows)[:, None] + torch.arange(cols)) % 8
+    ]
+    right_cpu = right_codes[torch.arange(cols) % 8].view(1, cols).view(dtype)
+    lhs32, rhs32 = left_cpu[:, ::2].view(dtype).float(), right_cpu.float()
+    expected = (lhs32 * rhs32).to(dtype)
+
+    def compare(actual):
+        got = actual.cpu()
+        wanted_nan = expected.float().isnan()
+        torch.testing.assert_close(got.float().isnan(), wanted_nan, rtol=0, atol=0)
+        # Equality of converted floats cannot distinguish +0 from -0.
+        utils.gems_assert_equal(
+            got.view(torch.uint8)[~wanted_nan], expected.view(torch.uint8)[~wanted_nan]
+        )
+
+    assert (expected.view(torch.uint8) == 0x80).any()
+    left = left_cpu.view(dtype).to(flag_gems.device)
+    right = right_cpu.to(flag_gems.device)
+    view = left[:, ::2]
+    compare(flag_gems.mul(view, right))
+    compare(flag_gems.mul(right, view))
+    out = torch.full_like(left_cpu, f8p1).view(dtype).to(flag_gems.device)
+    out_view = out[:, ::2]
+    assert flag_gems.mul(view, right, out=out_view) is out_view
+    compare(out_view)
+    assert flag_gems.mul_(view, right) is view
+    compare(view)
+    utils.gems_assert_equal(left.cpu().view(torch.uint8)[:, 1::2], left_cpu[:, 1::2])
+    utils.gems_assert_equal(out.cpu().view(torch.uint8)[:, 1::2], left_cpu[:, 1::2])
+    assert len(seen) == 4
+
+
+@pytest.mark.mul
+@pytest.mark.mul_
+@pytest.mark.skipif(flag_gems.vendor_name != "metax", reason="MetaX FP8 scalar kernel")
+@pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
+@pytest.mark.parametrize("n", [1024, 1025])
+def test_mul_metax_fp8_scalar_signed_zero(dtype, n, monkeypatch):
+    backend = importlib.import_module(flag_gems.mul_.__module__)
+    scalar_launcher = backend._REAL_LAUNCHERS[1]
+    alias_calls = []
+
+    def tracked(tensor, scalar, output, result_dtype):
+        alias_calls.append(torch._C._is_alias_of(output, tensor))
+        return scalar_launcher(tensor, scalar, output, result_dtype)
+
+    contiguous, _, broadcast = backend._REAL_LAUNCHERS
+    monkeypatch.setattr(backend, "_REAL_LAUNCHERS", (contiguous, tracked, broadcast))
+    pattern = torch.tensor([0.0, -0.0, 0.5, -1.0, float("nan")], dtype=torch.float32)
+    physical = ((n + 1023) // 1024) * 1024 + 1
+    source = torch.full((physical,), 1.0, dtype=torch.float32)
+    source[:n] = pattern[torch.arange(n) % pattern.numel()]
+    source = source.to(dtype)
+
+    for factor in (-1.5, 1):
+        expected = (source[:n].float() * factor).to(dtype)
+        nan = expected.float().isnan()
+        bits = expected.view(torch.uint8)
+        assert int(bits[0 if factor < 0 else 1]) == 0x80
+
+        def compare(actual):
+            actual = actual.cpu()
+            utils.gems_assert_equal(actual.float().isnan(), nan)
+            utils.gems_assert_equal(actual.view(torch.uint8)[~nan], bits[~nan])
+
+        backing = source.to(flag_gems.device).clone()
+        view = backing[:n]
+        compare(flag_gems.mul(view, factor))
+        compare(flag_gems.mul(factor, view))
+        utils.gems_assert_equal(
+            backing.cpu().view(torch.uint8), source.view(torch.uint8)
+        )
+        assert flag_gems.mul_(view, factor) is view
+        compare(view)
+        utils.gems_assert_equal(
+            backing.cpu().view(torch.uint8)[n:], source.view(torch.uint8)[n:]
+        )
+
+    assert alias_calls == [False, False, True] * 2
+
+
+@pytest.mark.mul
 @pytest.mark.skipif(
     flag_gems.vendor_name not in {"hygon", "mthreads"},
     reason="Covers the Hygon and Mthreads outer-broadcast kernels",
