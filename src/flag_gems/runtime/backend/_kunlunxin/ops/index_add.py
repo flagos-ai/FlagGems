@@ -262,6 +262,24 @@ def index_seg_flags_kernel(v_ptr, flags_ptr, N, BLOCK: tl.constexpr):
     tl.store(flags_ptr + offs, is_head.to(tl.int64), mask=mask)
 
 
+@triton.jit
+def _segment_max_kernel(X, RESULT, N: tl.constexpr, BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    val = tl.load(X + i, mask=i < N, other=0)
+    tl.store(RESULT + tl.program_id(0), tl.max(val, axis=0))
+
+
+def _max_segment_length(lengths):
+    # The KLX max override copies a scalar out of a padded row. Avoid the
+    # strided scalar-copy path when index_add runs inside a dispatch context.
+    while lengths.numel() > 1:
+        blocks = triton.cdiv(lengths.numel(), 256)
+        reduced = torch.empty((blocks,), device=lengths.device, dtype=lengths.dtype)
+        _segment_max_kernel[(blocks,)](lengths, reduced, lengths.numel(), 256)
+        lengths = reduced
+    return int(lengths.item())
+
+
 def _index_add_segments(index, block_s, block_c):
     """Deterministic duplicate classification of an index tensor.
 
@@ -291,7 +309,7 @@ def _index_add_segments(index, block_s, block_c):
     head_pad[:U] = heads
     len_pad = torch.zeros((u_pad,), dtype=torch.int32, device=index.device)
     len_pad[:U] = lens
-    return v_pad, perm_pad, head_pad, len_pad, U, int(lens.max().item())
+    return v_pad, perm_pad, head_pad, len_pad, U, _max_segment_length(lens)
 
 
 def index_add(inp, dim, index, src, alpha=1):

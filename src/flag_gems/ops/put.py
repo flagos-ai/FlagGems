@@ -483,39 +483,10 @@ def put_wrap_index_kernel(dst_ptr, src_ptr, numel, N, BLOCK_SIZE: tl.constexpr):
         tl.store(dst_ptr + safe, tl.where(value < 0, value + numel, value))
 
 
-@triton.jit
-def _put_sorted_add_kernel(OUT, KEYS, PERM, SRC, N):
-    # Disjoint runs may be accumulated independently without double-counting.
-    start = tl.program_id(0)
-    key = tl.load(KEYS + start)
-    prev = tl.load(KEYS + tl.maximum(start - 1, 0))
-    if (start == 0) | (prev != key):
-        if OUT.dtype.element_ty == tl.float64:
-            acc = tl.full((), 0, tl.float64)
-        elif OUT.dtype.element_ty.is_floating():
-            acc = tl.full((), 0, tl.float32)
-        else:
-            acc = tl.full((), 0, tl.int64)
-        pos = start
-        while (pos < N) & (tl.load(KEYS + tl.minimum(pos, N - 1)) == key):
-            source_idx = tl.load(PERM + pos)
-            acc += tl.load(SRC + source_idx).to(acc.dtype)
-            pos += 1
-        tl.store(OUT + key, tl.load(OUT + key) + acc)
-
-
-def _put_sorted_add(out, index, src):
-    from flag_gems.runtime.backend._kunlunxin.ops.index_add import _index_add_sort
-
-    keys, perm = _index_add_sort(index)
-    if keys[0].item() < 0 or keys[-1].item() >= out.numel():
-        raise IndexError("put_(): index out of range")
-    n = keys.numel()
-    _put_sorted_add_kernel[(n,)](out, keys, perm, src, n, num_warps=1)
-
-
 def _klx_accumulate(meta, data, index, source, elems_per_slot):
     """Wrap flat indices, then use the KLX duplicate-safe indexed reduction."""
+    from flag_gems.runtime.backend._kunlunxin.ops.index_add import index_add_
+
     # `index_add_` rejects negative entries, while `put` wraps them by numel.
     # Normalising unconditionally avoids a host round trip to detect them.
     numel = meta.numel()
@@ -538,18 +509,18 @@ def _klx_accumulate(meta, data, index, source, elems_per_slot):
             cur = data[..., part]
             add = source[..., part].contiguous().reshape(-1)
             buf = cur.contiguous().reshape(-1)
-            _put_sorted_add(buf, index, add)
+            index_add_(buf, 0, index, add)
             cur.copy_(buf.reshape(cur.shape))
         return
 
     if data.is_contiguous():
-        _put_sorted_add(data.reshape(-1), index, source)
+        index_add_(data.reshape(-1), 0, index, source)
         return
 
     # Row-major gather, accumulate, scatter back through the real strides. The
     # native kernel takes a 1-D destination.
     flat = data.contiguous().reshape(-1)
-    _put_sorted_add(flat, index, source)
+    index_add_(flat, 0, index, source)
     data.copy_(flat.reshape(data.shape))
 
 
