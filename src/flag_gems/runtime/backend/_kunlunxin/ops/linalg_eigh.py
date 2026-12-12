@@ -43,6 +43,8 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 
+from .eye import eye
+
 logger = logging.getLogger(__name__)
 
 
@@ -393,8 +395,8 @@ def _trivial_eigh(A, compute_v):
         eigenvalues = diag.clone().to(out_dtype)
     if not compute_v:
         return eigenvalues, torch.empty((0,), dtype=out_dtype, device=A.device)
-    eye = torch.eye(n, dtype=torch.float32, device=A.device)
-    eigenvectors = eye.expand(*batch_shape, n, n).contiguous().to(out_dtype)
+    identity = eye(n, dtype=torch.float32, device=A.device)
+    eigenvectors = identity.expand(*batch_shape, n, n).contiguous().to(out_dtype)
     return eigenvalues, eigenvectors
 
 
