@@ -48,9 +48,8 @@ def test_mean(shape, dtype):
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_mean_empty(shape, dtype):
     inp = torch.empty(shape, dtype=dtype, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp, True)
-
-    ref_out = torch.mean(ref_inp)
+    # Use CPU ATen for the empty reduction contract.
+    ref_out = torch.mean(inp.cpu())
     with flag_gems.use_gems():
         res_out = torch.mean(inp)
 
@@ -62,9 +61,7 @@ def test_mean_empty(shape, dtype):
 @pytest.mark.mean
 def test_mean_empty_explicit_dtype():
     inp = torch.empty((0,), dtype=torch.float16, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp, True)
-
-    ref_out = torch.mean(ref_inp, dtype=torch.float32)
+    ref_out = torch.mean(inp.cpu(), dtype=torch.float32)
     with flag_gems.use_gems():
         res_out = torch.mean(inp, dtype=torch.float32)
 
@@ -128,9 +125,7 @@ MEAN_EMPTY_DIM_CASES = [
 )
 def test_mean_dim_empty(shape, dim, keepdim, dtype):
     inp = torch.empty(shape, dtype=dtype, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp, True)
-
-    ref_out = torch.mean(ref_inp, dim, keepdim)
+    ref_out = torch.mean(inp.cpu(), dim, keepdim)
     with flag_gems.use_gems():
         res_out = torch.mean(inp, dim, keepdim)
 
@@ -145,9 +140,7 @@ def test_mean_dim_empty(shape, dim, keepdim, dtype):
 )
 def test_mean_dim_empty_explicit_dtype():
     inp = torch.empty((2, 0), dtype=torch.float16, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp, True)
-
-    ref_out = torch.mean(ref_inp, dim=1, dtype=torch.float32)
+    ref_out = torch.mean(inp.cpu(), dim=1, dtype=torch.float32)
     with flag_gems.use_gems():
         res_out = torch.mean(inp, dim=1, dtype=torch.float32)
 
