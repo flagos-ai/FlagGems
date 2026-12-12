@@ -34,6 +34,9 @@ Native behaviour measured on the CUDA/NVIDIA backend (torch 2.8):
   * an empty self still supplies its dtype/device defaults.
 """
 
+import importlib
+import types
+
 import pytest
 import torch
 
@@ -316,3 +319,58 @@ def test_new_zeros_rejects_non_sequence_size():
     src = torch.empty((2,), dtype=torch.float32, device=gems_device)
     with pytest.raises((RuntimeError, TypeError, ValueError)):
         flag_gems.new_zeros(src, 3.14)
+
+
+def test_fill_any_uses_active_privateuse1_device(monkeypatch):
+    module = importlib.import_module("flag_gems.ops.new_zeros")
+    module = importlib.reload(module)
+    monkeypatch.setattr(module, "runtime_device", types.SimpleNamespace(name="npu"))
+
+    tensor = types.SimpleNamespace(
+        device=types.SimpleNamespace(type="npu"),
+        numel=lambda: 4,
+        is_pinned=lambda: False,
+    )
+    filled = []
+    monkeypatch.setattr(module, "_fill_device", filled.append)
+    monkeypatch.setattr(
+        module.torch,
+        "empty",
+        lambda *args, **kwargs: pytest.fail("accelerator tensor must fill in place"),
+    )
+
+    module._fill_any(tensor)
+
+    assert filled == [tensor]
+
+
+def test_fill_any_stages_pageable_host_output_on_active_device(monkeypatch):
+    module = importlib.import_module("flag_gems.ops.new_zeros")
+    module = importlib.reload(module)
+    monkeypatch.setattr(module, "runtime_device", types.SimpleNamespace(name="npu"))
+
+    copied = []
+    host = types.SimpleNamespace(
+        shape=(2, 3),
+        dtype=torch.float32,
+        device=types.SimpleNamespace(type="cpu"),
+        numel=lambda: 6,
+        is_pinned=lambda: False,
+        copy_=copied.append,
+    )
+    scratch = object()
+    allocations = []
+
+    def fake_empty(shape, *, dtype, device):
+        allocations.append((shape, dtype, device))
+        return scratch
+
+    filled = []
+    monkeypatch.setattr(module.torch, "empty", fake_empty)
+    monkeypatch.setattr(module, "_fill_device", filled.append)
+
+    module._fill_any(host)
+
+    assert allocations == [((2, 3), torch.float32, "npu")]
+    assert filled == [scratch]
+    assert copied == [scratch]

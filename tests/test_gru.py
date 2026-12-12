@@ -47,6 +47,15 @@ else:
     torch.backends.cudnn.allow_tf32 = False
     torch.backends.cuda.matmul.allow_tf32 = False
 
+
+def _reference(tensor):
+    return (
+        tensor.cpu()
+        if flag_gems.vendor_name == "ascend"
+        else utils.to_reference(tensor)
+    )
+
+
 _GRU_INPUT_SHAPES = [
     (6, 7, 10, 6, 2),
     (1, 7, 10, 6, 2),
@@ -106,9 +115,9 @@ def test_gru(
     h0 = torch.randn(state_shape, device=flag_gems.device, dtype=dtype)
     params = tuple(gru._flat_weights)
 
-    ref_input = utils.to_reference(input)
-    ref_h0 = utils.to_reference(h0)
-    ref_params = tuple(utils.to_reference(param) for param in params)
+    ref_input = _reference(input)
+    ref_h0 = _reference(h0)
+    ref_params = tuple(_reference(param) for param in params)
     ref_out, ref_hn = torch.gru(
         ref_input,
         ref_h0,
@@ -207,10 +216,10 @@ def test_gru_data(
     data = packed.data
     batch_sizes = packed.batch_sizes
 
-    ref_data = utils.to_reference(data)
-    ref_batch_sizes = utils.to_reference(batch_sizes)
-    ref_h0 = utils.to_reference(h0)
-    ref_params = tuple(utils.to_reference(param) for param in params)
+    ref_data = _reference(data)
+    ref_batch_sizes = _reference(batch_sizes)
+    ref_h0 = _reference(h0)
+    ref_params = tuple(_reference(param) for param in params)
     ref_out, ref_hn = torch.ops.aten.gru.data(
         ref_data,
         ref_batch_sizes,
