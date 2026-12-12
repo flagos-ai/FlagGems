@@ -46,6 +46,15 @@ def test_repeat(shape, sizes, dtype):
     utils.gems_assert_close(res_out, ref_out, dtype)
 
 
+@pytest.mark.repeat
+def test_scalar_repeat_has_fresh_storage():
+    x = torch.tensor(7.0, device=flag_gems.device)
+    out = flag_gems.repeat(x, ())
+    assert out.shape == ()
+    assert out.data_ptr() != x.data_ptr()
+    utils.gems_assert_equal(out, torch.tensor(7.0))
+
+
 @pytest.mark.repeat_backward
 @pytest.mark.parametrize(
     "shape,repeats",
@@ -162,3 +171,28 @@ def test_repeat_backward_single_kernel():
     backward = [item for item in launches if "repeat_backward" in item[0].lower()]
     assert len(backward) == 1 and backward[0][1] == 1, launches
     assert sum(count for _, count in launches) == 1, launches
+
+
+@pytest.mark.repeat_backward
+def test_scalar_repeat_retains_backward_and_fresh_storage():
+    x = torch.tensor(7.0, device=flag_gems.device, requires_grad=True)
+    out = flag_gems.repeat(x, ())
+    assert out.shape == () and out.data_ptr() != x.data_ptr()
+    (grad,) = torch.autograd.grad(out, x, torch.tensor(2.0, device=x.device))
+    utils.gems_assert_equal(grad, torch.tensor(2.0))
+
+
+@pytest.mark.repeat
+@pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="THead Python entry")
+def test_thead_scalar_repeat_integer_count():
+    import inspect
+
+    # FlagGems already imports the vendor under its dispatcher alias.
+    # Re-importing the fully qualified package re-runs its ATen registrations.
+    thead_repeat = flag_gems.repeat
+    source = inspect.getsourcefile(thead_repeat)
+    assert source is not None and source.endswith("/_thead/ops/repeat.py")
+
+    x = torch.tensor(7.0, device=flag_gems.device)
+    result = thead_repeat(x, 2)
+    utils.gems_assert_equal(result, torch.full((2,), 7.0))

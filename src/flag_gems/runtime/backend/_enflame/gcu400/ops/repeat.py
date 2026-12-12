@@ -1000,6 +1000,10 @@ class RepeatAutogradFunction(torch.autograd.Function):
 
 
 def repeat(inp: torch.Tensor, sizes) -> torch.Tensor:
+    if inp.ndim == 0 and len(sizes) == 0:
+        from flag_gems.ops.repeat import repeat as common_repeat
+
+        return common_repeat(inp, sizes)
     logger.debug("GEMS_ENFLAME REPEAT")
 
     if torch.is_grad_enabled() and inp.requires_grad:
