@@ -983,6 +983,9 @@ from flag_gems.ops.fused_dropout_backward import fused_dropout_backward
 from flag_gems.ops.fused_moving_avg_obs_fake_quant import (
     fused_moving_avg_obs_fake_quant,
 )
+from flag_gems.ops.fused_moving_avg_obs_fq_helper_backward import (
+    fused_moving_avg_obs_fq_helper_backward,
+)
 from flag_gems.ops.fw_primal_copy import _fw_primal_copy, _fw_primal_copy_out
 from flag_gems.ops.gather import gather, gather_backward
 from flag_gems.ops.gather_block_quantized import gather_block_quantized
@@ -2763,6 +2766,7 @@ __all__ = [
     "full_like",
     "fused_dropout_backward",
     "fused_moving_avg_obs_fake_quant",
+    "fused_moving_avg_obs_fq_helper_backward",
     "gather",
     "gather_backward",
     "gather_block_quantized",
