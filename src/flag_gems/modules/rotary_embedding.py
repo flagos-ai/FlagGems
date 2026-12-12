@@ -33,7 +33,7 @@ __all__ = [
 ]
 
 
-def gems_rope_forward(
+def _gems_rope_forward_impl(
     query: torch.Tensor,
     key: torch.Tensor,
     cos: torch.Tensor,
@@ -41,11 +41,7 @@ def gems_rope_forward(
     position_ids: Optional[torch.IntTensor] = None,
     rotary_interleaved: bool = False,
     inplace: bool = False,
-) -> Union[torch.Tensor, torch.Tensor]:
-    # NOTE: Dynamo cannot trace logging.Logger methods
-    # (torch._dynamo.exc.Unsupported "logging.Logger method not supported
-    # for non-export cases"), so this entry point must not log.
-    # Debug-only removal; numerics/control flow unchanged.
+) -> Tuple[torch.Tensor, torch.Tensor]:
     if use_c_extension:
         if inplace:
             torch.ops.flag_gems.rotary_embedding_inplace(
@@ -61,6 +57,76 @@ def gems_rope_forward(
         return flag_gems.apply_rotary_pos_emb(
             query, key, cos, sin, position_ids, rotary_interleaved, inplace
         )
+
+
+class _GemsRopeFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        position_ids: Optional[torch.IntTensor] = None,
+        rotary_interleaved: bool = False,
+        inplace: bool = False,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        ctx.rotary_interleaved = rotary_interleaved
+        ctx.save_for_backward(cos, sin, position_ids)
+        q_out, k_out = _gems_rope_forward_impl(
+            query, key, cos, sin, position_ids, rotary_interleaved, inplace
+        )
+        if inplace:
+            ctx.mark_dirty(query, key)
+        return q_out, k_out
+
+    @staticmethod
+    def backward(ctx, grad_query: Optional[torch.Tensor], grad_key: Optional[torch.Tensor]):
+        if grad_query is None and grad_key is None:
+            return None, None, None, None, None, None, None
+        cos, sin, position_ids = ctx.saved_tensors
+        dq_in = grad_query.contiguous() if grad_query is not None else grad_key.contiguous()
+        dk_in = grad_key.contiguous() if grad_key is not None else dq_in
+        dq, dk = _gems_rope_forward_impl(
+            dq_in,
+            dk_in,
+            cos,
+            -sin,
+            position_ids,
+            ctx.rotary_interleaved,
+            inplace=False,
+        )
+        return (
+            dq if grad_query is not None else None,
+            dk if grad_key is not None else None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+def gems_rope_forward(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    position_ids: Optional[torch.IntTensor] = None,
+    rotary_interleaved: bool = False,
+    inplace: bool = False,
+) -> Union[torch.Tensor, torch.Tensor]:
+    # NOTE: Dynamo cannot trace logging.Logger methods
+    # (torch._dynamo.exc.Unsupported "logging.Logger method not supported
+    # for non-export cases"), so this entry point must not log.
+    # Debug-only removal; numerics/control flow unchanged.
+    if torch.is_grad_enabled() and (query.requires_grad or key.requires_grad):
+        return _GemsRopeFunction.apply(
+            query, key, cos, sin, position_ids, rotary_interleaved, inplace
+        )
+    return _gems_rope_forward_impl(
+        query, key, cos, sin, position_ids, rotary_interleaved, inplace
+    )
 
 
 class GemsRope(nn.Module):

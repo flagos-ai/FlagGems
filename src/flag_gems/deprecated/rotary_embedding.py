@@ -138,6 +138,8 @@ def apply_rotary_pos_emb_inplace_kernel(
     PADDED_HEAD_DIM: tl.constexpr,
     ROTARY_INTERLEAVED: tl.constexpr,
     MAX_POSITION_EMBEDDINGS: tl.constexpr,
+    BLOCK_Q_HEADS: tl.constexpr,
+    BLOCK_K_HEADS: tl.constexpr,
 ):
     s_id = tl.program_id(0).to(tl.int64)
 
@@ -152,24 +154,14 @@ def apply_rotary_pos_emb_inplace_kernel(
     # note: set TRITON_DEBUG=1 to enable this check
     tl.device_assert(pos_id < MAX_POSITION_EMBEDDINGS, "position id out of bound")
 
-    # Each lane owns both values of a rotary pair. Process several heads at
-    # once so the shorter pair dimension still provides enough parallel work.
-    # Bound the tile size for wide heads to avoid excessive register pressure.
-    max_block_heads: tl.constexpr = min(8, max(1, 1024 // PADDED_HEAD_DIM))
-    block_q_heads: tl.constexpr = min(
-        triton.next_power_of_2(NUM_Q_HEADS), max_block_heads
-    )
-    block_k_heads: tl.constexpr = min(
-        triton.next_power_of_2(NUM_K_HEADS), max_block_heads
-    )
     pair = tl.arange(0, PADDED_HEAD_DIM // 2)
     pair_mask = pair < HEAD_DIM // 2
     cos = tl.load(cos_ptr + pair, mask=pair_mask, other=0.0).to(tl.float32)
     sin = tl.load(sin_ptr + pair, mask=pair_mask, other=0.0).to(tl.float32)
 
     q_ptr += s_id * q_stride_s
-    for off_h in range(0, NUM_Q_HEADS, block_q_heads):
-        heads = off_h + tl.arange(0, block_q_heads)
+    for off_h in range(0, NUM_Q_HEADS, BLOCK_Q_HEADS):
+        heads = off_h + tl.arange(0, BLOCK_Q_HEADS)
         head_offsets = heads[:, None] * q_stride_h
         if ROTARY_INTERLEAVED and max(NUM_Q_HEADS, NUM_K_HEADS) > 1:
             # Read and write adjacent pairs together to keep accesses contiguous.
@@ -177,7 +169,7 @@ def apply_rotary_pos_emb_inplace_kernel(
             offsets = head_offsets + cols[None, :] * q_stride_d
             mask = (heads[:, None] < NUM_Q_HEADS) & (cols[None, :] < HEAD_DIM)
             values = tl.load(q_ptr + offsets, mask=mask, other=0.0)
-            q0, q1 = tl.split(values.reshape((block_q_heads, PADDED_HEAD_DIM // 2, 2)))
+            q0, q1 = tl.split(values.reshape((BLOCK_Q_HEADS, PADDED_HEAD_DIM // 2, 2)))
             y0 = q0 * cos[None, :] - q1 * sin[None, :]
             y1 = q1 * cos[None, :] + q0 * sin[None, :]
             output = tl.interleave(y0, y1)
@@ -199,15 +191,15 @@ def apply_rotary_pos_emb_inplace_kernel(
             tl.store(q_ptr + offsets + pair_delta, y1, mask=mask)
 
     k_ptr += s_id * k_stride_s
-    for off_h in range(0, NUM_K_HEADS, block_k_heads):
-        heads = off_h + tl.arange(0, block_k_heads)
+    for off_h in range(0, NUM_K_HEADS, BLOCK_K_HEADS):
+        heads = off_h + tl.arange(0, BLOCK_K_HEADS)
         head_offsets = heads[:, None] * k_stride_h
         if ROTARY_INTERLEAVED and max(NUM_Q_HEADS, NUM_K_HEADS) > 1:
             cols = tl.arange(0, PADDED_HEAD_DIM)
             offsets = head_offsets + cols[None, :] * k_stride_d
             mask = (heads[:, None] < NUM_K_HEADS) & (cols[None, :] < HEAD_DIM)
             values = tl.load(k_ptr + offsets, mask=mask, other=0.0)
-            k0, k1 = tl.split(values.reshape((block_k_heads, PADDED_HEAD_DIM // 2, 2)))
+            k0, k1 = tl.split(values.reshape((BLOCK_K_HEADS, PADDED_HEAD_DIM // 2, 2)))
             y0 = k0 * cos[None, :] - k1 * sin[None, :]
             y1 = k1 * cos[None, :] + k0 * sin[None, :]
             output = tl.interleave(y0, y1)
@@ -294,6 +286,9 @@ def apply_rotary_pos_emb(
     padded_head_dim = max(triton.next_power_of_2(head_dim), 16)
 
     if inplace:
+        max_block_heads = min(8, max(1, 1024 // padded_head_dim))
+        block_q_heads = min(triton.next_power_of_2(q.shape[-2]), max_block_heads)
+        block_k_heads = min(triton.next_power_of_2(k.shape[-2]), max_block_heads)
         grid = (n_tokens,)
         with torch_device_fn.device(q.device):
             apply_rotary_pos_emb_inplace_kernel[grid](
@@ -318,6 +313,8 @@ def apply_rotary_pos_emb(
                 padded_head_dim,
                 rotary_interleaved,
                 MAX_POSITION_EMBEDDINGS=cos.shape[0],
+                BLOCK_Q_HEADS=block_q_heads,
+                BLOCK_K_HEADS=block_k_heads,
             )
         return q.view(q_shape), k.view(k_shape)
     # If not inplace, we need to create new tensors for q_embed and k_embed
