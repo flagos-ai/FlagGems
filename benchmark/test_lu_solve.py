@@ -17,8 +17,6 @@
 import pytest
 import torch
 
-import flag_gems
-
 from . import base
 
 # (n, nrhs) pairs: n is the order of the LU-factored matrix and nrhs the number
@@ -83,17 +81,10 @@ def test_lu_solve():
 
 @pytest.mark.lu_solve_out
 def test_lu_solve_out():
-    # On kunlunxin the entry re-dispatches to the vendor lu_solve kernel, which
-    # stages its result in a host tensor through aten::_copy_from_and_resize;
-    # inside use_gems() that private op is intercepted by FlagGems' Triton
-    # copy_ and the host->device transfer is rejected.  Time the candidate
-    # outside the use_gems() context instead (as the accuracy tests call it).
-    gems_op = flag_gems.lu_solve_out if base.vendor_name == "kunlunxin" else None
     bench = LuSolveOutBenchmark(
         op_name="lu_solve_out",
         torch_op=torch.ops.aten.lu_solve.out,
         # LU solve is LAPACK-backed in ATen: float16/bfloat16 are not supported.
         dtypes=[torch.float32, torch.float64],
-        gems_op=gems_op,
     )
     bench.run()
