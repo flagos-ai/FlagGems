@@ -25,7 +25,8 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
 @triton.jit
 def relu_forward(x):
-    return tl.where(x > 0, x, 0)
+    # NaNs must take the branch that returns the input.
+    return tl.where(x <= 0, 0, x)
 
 
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
