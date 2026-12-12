@@ -37,6 +37,7 @@ from flag_gems.patches import *  # noqa: F403
 from flag_gems.patches import patch_empty_vllm  # noqa: F401
 from flag_gems.runtime import flagtune
 from flag_gems.runtime.backend import SpecOpRegistrar
+from flag_gems.runtime.is_same_size_compile import _scope_is_same_size_rule
 from flag_gems.runtime.op_registrar import GeneralOpRegistrar
 
 try:
@@ -3000,6 +3001,10 @@ class use_gems:
     """
     The 'include' parameter has higher priority than 'exclude'.
     When 'include' is not None, use_gems will not process 'exclude'.
+
+    ATen registration and the is_same_size Dynamo handler are process-wide.
+    Do not overlap use_gems scopes in different threads. Same-thread nesting
+    can temporarily exclude is_same_size and restores the outer trace rule.
     """
 
     def __init__(self, exclude=None, include=None, record=False, once=False, path=None):
@@ -3030,9 +3035,18 @@ class use_gems:
                 once=self.once,
                 path=self.path,
             )
+        registrar = current_work_registrar
+        enabled = (
+            registrar is not None
+            and registrar.lib is self.lib
+            and "is_same_size" in registrar.get_all_keys()
+        )
+        self._is_same_size_scope = _scope_is_same_size_rule(enabled)
+        self._is_same_size_scope.__enter__()
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         global current_work_registrar
+        self._is_same_size_scope.__exit__(exc_type, exc_val, exc_tb)
         if torch.__version__ >= "2.5":
             self.lib._destroy()
         del self.lib
