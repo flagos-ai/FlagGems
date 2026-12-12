@@ -16,6 +16,8 @@ import pytest
 import torch
 from _pytest.mark.structures import Mark, MarkDecorator
 
+import flag_gems
+
 from . import base, consts
 
 # ``_batch_norm_with_update_functional`` starts with an underscore, and ``pytest.mark``
@@ -36,8 +38,6 @@ try:
         ),
     )
 except TypeError as mark_api_error:
-    import flag_gems
-
     if flag_gems.vendor_name == "enflame":
         pytest.skip(
             "enflame GCU: pytest rejects Mark(..., _ispytest=True) in this "

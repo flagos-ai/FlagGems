@@ -93,6 +93,29 @@ def _fad_apply_kernel(
     tl.store(output_ptr + offsets, output, mask=active)
 
 
+@triton.jit
+def _fad_zero_p_one_kernel(
+    input_ptr,
+    output_ptr,
+    n_elements,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """``input * 0`` with IEEE signed zeros (p == 1.0 path).
+
+    XPU ``fmul`` flushes the sign of a zero result, so ``-0.0 * 0`` comes back
+    as ``+0.0``.  Keep the multiply (it turns +-inf into NaN) and re-attach the
+    input sign bit to the zero result.
+    """
+    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    active = offsets < n_elements
+    value = tl.load(input_ptr + offsets, mask=active)
+    wide = value.to(tl.float32)
+    prod = wide * 0.0
+    sign = wide.to(tl.int32, bitcast=True) & -2147483648
+    zero = (prod.to(tl.int32, bitcast=True) | sign).to(tl.float32, bitcast=True)
+    tl.store(output_ptr + offsets, zero.to(value.dtype), mask=active)
+
+
 def feature_alpha_dropout(input, p=0.5, train=True):
     logger.debug("GEMS_KUNLUNXIN FEATURE_ALPHA_DROPOUT")
 
@@ -103,7 +126,22 @@ def feature_alpha_dropout(input, p=0.5, train=True):
     if p == 0.0 or not train or input.numel() == 0:
         return input
     if p == 1.0:
-        return input * 0
+        zero_input = input if input.is_contiguous() else input.contiguous()
+        output = torch.empty_like(zero_input)
+        n_elements = zero_input.numel()
+        block_size = 4096
+        with torch_device_fn.device(input.device):
+            _fad_zero_p_one_kernel[(triton.cdiv(n_elements, block_size),)](
+                zero_input,
+                output,
+                n_elements,
+                BLOCK_SIZE=block_size,
+            )
+        if input.is_contiguous():
+            return output
+        result = torch.empty_like(input)
+        result.copy_(output)
+        return result
     if input.ndim < 2:
         raise RuntimeError(
             "Feature dropout requires at least 2 dimensions in the input"
