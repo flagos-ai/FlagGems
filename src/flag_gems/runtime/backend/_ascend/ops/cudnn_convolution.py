@@ -1507,7 +1507,23 @@ def _slack(out_c_stride, block_oc, block_w):
 
 
 @libentry()
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "OC",
+        "OH",
+        "OW",
+        "in_n_stride",
+        "in_c_stride",
+        "in_h_stride",
+        "in_r_stride",
+        "in_w_stride",
+        "w_c_stride",
+        "out_n_stride",
+        "out_c_stride",
+        "out_h_stride",
+        "out_w_stride",
+    ]
+)
 def _direct_conv2d_kernel(
     input_ptr,
     weight_ptr,
@@ -1694,7 +1710,19 @@ def _direct_conv2d_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "in_n_stride",
+        "in_c_stride",
+        "out_n_stride",
+        "out_plane",
+        "tot_p",
+        "C_IN",
+        "OC",
+        "RSTRIDE",
+        "WQ",
+    ]
+)
 def _flat_conv2d_kernel(
     input_ptr,
     weight_ptr,
@@ -1711,8 +1739,8 @@ def _flat_conv2d_kernel(
     DH: tl.constexpr,
     DW: tl.constexpr,
     SW: tl.constexpr,
-    RSTRIDE: tl.constexpr,
-    WQ: tl.constexpr,
+    RSTRIDE,
+    WQ,
     GROUPS: tl.constexpr,
     BLOCK_OC: tl.constexpr,
     BLOCK_C: tl.constexpr,
@@ -1808,13 +1836,13 @@ def _flat_conv2d_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["OW", "ROWS", "WP"])
 def _compact_plane_kernel(
     src_ptr,
     dst_ptr,
     OW,
     ROWS,
-    WP: tl.constexpr,
+    WP,
     BLOCK_W: tl.constexpr,
     BLOCK_R: tl.constexpr,
 ):
@@ -2568,7 +2596,117 @@ def _flat_plane_geometry(h, w, sh, sw, ph, pw):
     return sh * rstride, rstride, wq, hp
 
 
-def _flat_conv2d(input, weight, padding, stride, dilation, groups, arith):
+@libentry()
+@triton.jit
+def _pad_small_symmetric_2d_kernel(
+    X,
+    Y,
+    H: tl.constexpr,
+    W: tl.constexpr,
+    BR: tl.constexpr,
+    BC: tl.constexpr,
+):
+    # One program owns each set of complete padded rows, including both edges.
+    plane = tl.program_id(1)
+    row = tl.program_id(0) * BR + tl.arange(0, BR)
+    col = tl.arange(0, BC)[None, :]
+    hp: tl.constexpr = H + 2
+    wp: tl.constexpr = W + 2
+    x = X + ((plane * H + row - 1) * W)[:, None] + col
+    y = Y + ((plane * hp + row) * wp)[:, None]
+    interior = (row > 0) & (row <= H)
+    val = tl.load(x, interior[:, None] & (col < W), other=0)
+    tl.store(y + 1 + col, val, (row < hp)[:, None] & (col < W))
+    tl.store(y, 0, (row < hp)[:, None])
+    tl.store(y + W + 1, 0, (row < hp)[:, None])
+
+
+def _pad_small_symmetric_2d(input, tail):
+    n, c, h, w = input.shape
+    # Using stride-one row copies avoids the AI_CPU ViewCopy on short NCHW rows.
+    rows = 16
+    numel = n * c * (h + 2) * (w + 2)
+    halo = torch.empty(numel + tail, device=input.device, dtype=input.dtype)
+    _pad_small_symmetric_2d_kernel[(triton.cdiv(h + 2, rows), n * c)](
+        input,
+        halo,
+        h,
+        w,
+        rows,
+        triton.next_power_of_2(w),
+        num_warps=_NUM_WARPS,
+    )
+    return halo
+
+
+@triton.jit(do_not_specialize=["H", "W"])
+def _copy_small_halo_rows(
+    x, halo, H, W, PITCH: tl.constexpr, ROWS: tl.constexpr, COLS: tl.constexpr
+):
+    plane = tl.program_id(1)
+    row = tl.program_id(0) * ROWS
+    source = tl.make_block_ptr(
+        x + plane * H * W, (H, W), (W, 1), (row, 0), (ROWS, COLS), (1, 0)
+    )
+    dest = tl.make_block_ptr(
+        halo + plane * (H + 2) * PITCH + PITCH + 1,
+        (H, W),
+        (PITCH, 1),
+        (row, 0),
+        (ROWS, COLS),
+        (1, 0),
+    )
+    tile = tl.load(source, boundary_check=(0, 1), padding_option="zero")
+    tl.store(dest, tile, boundary_check=(0, 1))
+
+
+def _prepare_aligned_small_halo(input, weight, pitch, guard):
+    n, c, h, w = input.shape
+    oc, _, kh, kw = weight.shape
+    taps = kh * kw
+    size = n * c * (h + 2) * pitch + guard
+    halo = torch.empty(size, device=input.device, dtype=input.dtype)
+    packed = torch.empty((taps, c, oc), device=input.device, dtype=input.dtype)
+    zero_tile = _memset_block(size, input.element_size())
+    block_ct, block_oc = _prep_blocks(c * taps, oc)
+    weight_grid = triton.cdiv(oc, block_oc)
+    zero_grid = triton.cdiv(size, zero_tile)
+    # Fuse zero fill with the independent weight permutation. The input copy can
+    # then use a positive-offset rectangular view with an aligned row pitch.
+    _memset_prep_kernel[(zero_grid + weight_grid * triton.cdiv(c * taps, block_ct),)](
+        halo,
+        size,
+        weight,
+        packed,
+        N_MEMSET=zero_grid,
+        GRID1=weight_grid,
+        S_OC=c * taps,
+        C=c,
+        OC=oc,
+        T=taps,
+        OUT_FP32=input.dtype == torch.float32,
+        BLOCK=zero_tile,
+        BLOCK_OC=block_oc,
+        BLOCK_CT=block_ct,
+        num_warps=_NUM_WARPS,
+    )
+    rows = 32
+    _copy_small_halo_rows[(triton.cdiv(h, rows), n * c)](
+        input,
+        halo,
+        h,
+        w,
+        pitch,
+        rows,
+        triton.next_power_of_2(w),
+        num_warps=_NUM_WARPS,
+    )
+    return halo, packed
+
+
+def _flat_conv2d(
+    input, weight, padding, stride, dilation, groups, arith, *, small_halo=False
+):
     N, C, H, W = input.shape
     OC, weight_c, KH, KW = weight.shape
     PH, PW = padding
@@ -2580,12 +2718,19 @@ def _flat_conv2d(input, weight, padding, stride, dilation, groups, arith):
     OH = _output_size(H, KH, SH, PH, DH)
     OW = _output_size(W, KW, SW, PW, DW)
     wp, rstride, wq, Hp = _flat_plane_geometry(H, W, SH, SW, PH, PW)
+    aligned_pitch = triton.cdiv(wp, 32) * 32
+    aligned_halo = small_halo and 0 < aligned_pitch - wp <= 8
+    if aligned_halo:
+        wp = rstride = wq = aligned_pitch
     c_stride = Hp * rstride
     tot_p = OH * wp
 
     block_oc, block_m = _pick_flat_blocks(
         OC // groups, tot_p, itemsize=input.element_size()
     )
+    if small_halo:
+        # Several spatial blocks per image expose parallel work for short planes.
+        block_m = min(block_m, 256)
     block_c = min(_BLOCK_C_MAX, triton.next_power_of_2(weight_c))
     if KH * KW > _DOT_TAPS_MAX:
         # A runtime tap loop will not lower an x tile past _FLAT_TAP_LOOP_XTILE_MAX, and
@@ -2612,7 +2757,13 @@ def _flat_conv2d(input, weight, padding, stride, dilation, groups, arith):
         + ((KW - 1) * DW) // SW
         + 1
     )
-    if SW == 1:
+    wt = None
+    if aligned_halo:
+        guard = n_p * block_m - tot_p + (KH - 1) * wp + KW + block_m
+        src, wt = _prepare_aligned_small_halo(input, weight, wp, guard)
+    elif small_halo:
+        src = _pad_small_symmetric_2d(input, tail)
+    elif SW == 1:
         src = _pad_input_flat(input.to(arith), padding, tail)
     else:
         src = _pad_input_flat_split(input.to(arith), padding, SW, tail)
@@ -2624,7 +2775,8 @@ def _flat_conv2d(input, weight, padding, stride, dilation, groups, arith):
         device=input.device,
         dtype=input.dtype,
     )
-    wt = _prep_weight(weight, arith)
+    if wt is None:
+        wt = _prep_weight(weight, arith)
     grid = (n_p, triton.cdiv(OC // groups, block_oc), N * groups)
     _flat_conv2d_kernel[grid](
         src,
