@@ -24,7 +24,6 @@ from flag_gems.utils.random_utils import (
     philox_backend_seed_offset,
     uint_to_uniform_float,
 )
-from flag_gems.utils.shape_utils import volume
 
 logger = logging.getLogger(__name__)
 device_ = device
@@ -72,12 +71,18 @@ def rand(size, *, dtype=None, layout=None, device=None, pin_memory=None):
         device = torch.device(device_.name)
 
     out = torch.empty(size, device=device, dtype=dtype)
-    N = volume(size)
+    # The kernel writes real values. Use the same storage for both components.
+    values = (
+        torch.view_as_real(out) if dtype in (torch.complex64, torch.complex128) else out
+    )
+    N = values.numel()
+    if N == 0:
+        return out
     grid_fn = lambda meta: (triton.cdiv(N, meta["BLOCK"] * UNROLL),)
     # (TODO) Using Triton autotuner makes kernel parameters opaque to the caller,
     # hence we cannot obtain the per thread offset as in Pytorch.
     increment = triton.cdiv(N, UNROLL)
     philox_seed, philox_offset = philox_backend_seed_offset(increment)
     with torch_device_fn.device(device):
-        rand_kernel[grid_fn](out, N, philox_seed, philox_offset)
+        rand_kernel[grid_fn](values, N, philox_seed, philox_offset)
     return out
