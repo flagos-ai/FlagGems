@@ -118,12 +118,19 @@ def quantize_per_channel_kernel(
         zero_point_i64 = tl.load(zero_points_ptr + axis_coord, mask=mask, other=0)
 
         # Both the CPU and the CUDA kernel round the scaled value *first* and
-        # then add the zero-point (quantize_val's
-        # ``zero_point + nearbyint(value * inv_scale)``), so the addition sits
-        # outside ``nearbyint`` here.
+        # then add the zero-point (``zero_point + nearbyint(value * inv_scale)``),
+        # so the addition sits outside ``nearbyint`` here.
+        #
+        # The native reference precomputes ``inv_scale = 1.0f / scale`` in
+        # float32 and *multiplies*. Dividing instead rounds the quotient
+        # differently at a .5 tie (measured: 12.6253748 / 0.0905044824 is
+        # 139.49999 in double, 139.5 after an fp32 division, and 139.49998
+        # after the fp32 reciprocal multiply that the reference performs;
+        # only the last reproduces the reference payload).
+        inv_scale = tl.math.div_rn(1.0, scale.to(tl.float32))
         q = tl_extra_shim.nearbyint(
-            x_val.to(tl.float64) / scale.to(tl.float64)
-        ) + zero_point_i64.to(tl.float64)
+            x_val.to(tl.float32) * inv_scale
+        ) + zero_point_i64.to(tl.float32)
 
     # nearbyint implements round-half-to-even (PyTorch's default rounding mode).
     q = tl.clamp(q, q_min, q_max)
