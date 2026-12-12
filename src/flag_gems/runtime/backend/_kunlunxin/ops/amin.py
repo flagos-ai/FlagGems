@@ -13,6 +13,8 @@ from flag_gems.utils.limits import get_dtype_max
 from ..utils.block_size_utils import get_block_size_1d
 from ..utils.tle_copy import tle_copy
 
+from .copy import copy_
+
 logger = logging.getLogger(__name__)
 
 # tle.gpu (cluster path) coalesced-DMA row-reduce for the small-N row-reduce
@@ -1194,7 +1196,7 @@ def _amin_backward_mid_launch(inp, out, grad_out, grad_in, outer, mid, inner, ax
     view = inp.permute(order)
     src = torch.empty(list(view.shape), dtype=inp.dtype, device=inp.device)
     if not tle_copy(view, src):
-        torch.ops.aten._copy_from(view, src, False)
+        copy_(src, view)
     rows = outer * inner
     src = src.reshape(rows, mid)
     scale = torch.empty((rows,), dtype=torch.float32, device=inp.device)
