@@ -53,7 +53,8 @@ import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 from _kunlunxin.utils.pointwise_dynamic import pointwise_dynamic
 
-from flag_gems.ops._neg_view_copy import _SUPPORTED, _negate as _generic_negate
+from flag_gems.ops._neg_view_copy import _SUPPORTED
+from flag_gems.ops._neg_view_copy import _negate as _generic_negate
 
 logger = logging.getLogger(__name__)
 
