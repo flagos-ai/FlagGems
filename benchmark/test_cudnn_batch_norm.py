@@ -78,6 +78,10 @@ def _out_inputs(shape, dtype, device):
 
 
 @pytest.mark.cudnn_batch_norm
+@pytest.mark.skip_native(
+    vendors="kunlunxin",
+    reason="The P800 wheel has no native cuDNN batch norm. The ATen entry is a FlagGems compatibility implementation.",
+)
 def test_cudnn_batch_norm():
     bench = CudnnBatchNormBenchmark(
         input_fn=_inputs,
