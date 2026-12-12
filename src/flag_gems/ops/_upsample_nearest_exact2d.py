@@ -6,6 +6,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as runtime_device
+
 logger = logging.getLogger(__name__)
 
 
@@ -118,14 +120,18 @@ def _launch_upsample_nearest_exact2d_kernel(input, out, output_size=None, scale=
         raise ValueError(
             f"_upsample_nearest_exact2d expects a 4D tensor (N, C, H, W); got shape {tuple(input.shape)}"
         )
-    if not input.is_cuda or not out.is_cuda:
-        # Fallback to the native operator on CPU or non-CUDA devices
+    if (
+        input.device.type != runtime_device.name
+        or out.device.type != runtime_device.name
+    ):
+        # Fallback to the native operator on CPU or non-accelerator devices.
+        # aten's scales are Optional[float], not a one-element list.
         oh, ow = out.shape[-2:]
         return torch.ops.aten._upsample_nearest_exact2d(
             input,
             [oh, ow],
-            [scale[0]] if scale is not None else None,
-            [scale[1]] if scale is not None else None,
+            scale[0] if scale is not None else None,
+            scale[1] if scale is not None else None,
         )
 
     N, C, IH, IW = input.shape
