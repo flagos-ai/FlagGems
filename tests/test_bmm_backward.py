@@ -24,7 +24,8 @@ from . import accuracy_utils as utils
 
 # The CPU-reference graph is a Kunlunxin-only adjustment: other platforms keep
 # master's on-device reference path even when they run with --ref cpu.
-KLX_CPU_REF = utils.TO_CPU and flag_gems.vendor_name == "kunlunxin"
+# KLX xBLAS rejects part of the strided and empty-input reference matrix.
+KLX_CPU_REF = flag_gems.vendor_name == "kunlunxin"
 
 
 def _copy_preserving_stride(t, device):
