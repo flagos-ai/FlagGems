@@ -67,7 +67,7 @@ def test_argmin_tail_masks(m, n, keepdim):
     x.copy_(torch.arange(n, 0, -1, device=flag_gems.device).expand(m, n))
     reference = torch.argmin(x.cpu(), dim=1, keepdim=keepdim)
     result = flag_gems.argmin(x, dim=1, keepdim=keepdim)
-    torch.testing.assert_close(result.cpu(), reference, rtol=0, atol=0)
+    utils.gems_assert_close(result, reference, torch.int64, atol=0)
 
 
 @pytest.mark.argmin
@@ -81,7 +81,7 @@ def test_argmin_nan_across_tiles(n):
     x[2].fill_(float("inf"))
     reference = torch.argmin(x, dim=-1)
     result = flag_gems.argmin(x.to(flag_gems.device), dim=-1)
-    torch.testing.assert_close(result.cpu(), reference, rtol=0, atol=0)
+    utils.gems_assert_close(result, reference, torch.int64, atol=0)
 
 
 @pytest.mark.argmin
@@ -96,7 +96,7 @@ def test_argmin_noncontiguous(dim, keepdim):
     )
     reference = torch.argmin(x.cpu(), dim=dim, keepdim=keepdim)
     result = flag_gems.argmin(x, dim=dim, keepdim=keepdim)
-    torch.testing.assert_close(result.cpu(), reference, rtol=0, atol=0)
+    utils.gems_assert_close(result, reference, torch.int64, atol=0)
 
 
 @pytest.mark.argmin
@@ -106,7 +106,7 @@ def test_argmin_scalar_empty_outer(shape, dim):
     x = torch.ones(shape, device=flag_gems.device)
     reference = torch.argmin(x.cpu(), dim=dim)
     result = flag_gems.argmin(x, dim=dim)
-    torch.testing.assert_close(result.cpu(), reference, rtol=0, atol=0)
+    utils.gems_assert_close(result, reference, torch.int64, atol=0)
 
 
 @pytest.mark.argmin
@@ -123,7 +123,7 @@ def test_argmin_int64_nonlast():
     x = (torch.arange(8 * 64 * 32, dtype=torch.int64) + 2**40).reshape(8, 64, 32)
     reference = torch.argmin(x, dim=1)
     result = flag_gems.argmin(x.to(flag_gems.device), dim=1)
-    torch.testing.assert_close(result.cpu(), reference, rtol=0, atol=0)
+    utils.gems_assert_close(result, reference, torch.int64, atol=0)
 
 
 @pytest.mark.argmin
@@ -135,7 +135,7 @@ def test_argmin_flat_nan_precedes_neg_inf(dtype):
     data[1031] = float("nan")
     data[4097] = float("nan")
     result = flag_gems.argmin(data.to(flag_gems.device))
-    torch.testing.assert_close(result.cpu(), torch.argmin(data), rtol=0, atol=0)
+    utils.gems_assert_close(result, torch.argmin(data), torch.int64, atol=0)
 
 
 @pytest.mark.argmin
@@ -146,4 +146,4 @@ def test_argmin_fp16_nonlast_dimension(shape):
     values = ((values % 31) - 15).to(torch.float16)
     expected = torch.argmin(values, dim=1, keepdim=True)
     actual = flag_gems.argmin(values.to(flag_gems.device), dim=1, keepdim=True)
-    torch.testing.assert_close(actual.cpu(), expected)
+    utils.gems_assert_close(actual, expected, torch.int64, atol=0)
