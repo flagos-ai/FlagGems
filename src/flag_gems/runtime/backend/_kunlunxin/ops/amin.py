@@ -12,7 +12,6 @@ from flag_gems.utils.limits import get_dtype_max
 
 from ..utils.block_size_utils import get_block_size_1d
 from ..utils.tle_copy import tle_copy
-
 from .copy import copy_
 
 logger = logging.getLogger(__name__)
