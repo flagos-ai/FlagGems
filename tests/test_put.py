@@ -285,8 +285,9 @@ def test_put_index_out_of_range(numel, bad_offset, negative, accumulate):
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_put_non_contiguous(shape, dtype):
     # A transposed (non-contiguous) tensor exercises the multi-dim offset path.
-    inp = gen_input(shape, dtype, flag_gems.device).transpose(0, 1)
-    ref_inp = utils.to_reference(inp)
+    base = gen_input(shape, dtype, flag_gems.device)
+    inp = base.transpose(0, 1)
+    ref_inp = utils.to_reference(base).transpose(0, 1)
 
     index, source = gen_index_and_source(inp, dtype, flag_gems.device, accumulate=False)
     ref_index = utils.to_reference(index)
@@ -313,8 +314,9 @@ def test_put_non_contiguous_high_rank(shape, perm, accumulate):
     # `put` places no limit on rank, so a permuted 6-D or 7-D `self` must work
     # rather than trip a rank assertion.
     dtype = torch.float32
-    inp = gen_input(shape, dtype, flag_gems.device).permute(perm)
-    ref_inp = utils.to_reference(inp)
+    base = gen_input(shape, dtype, flag_gems.device)
+    inp = base.permute(perm)
+    ref_inp = utils.to_reference(base).permute(perm)
 
     index, source = gen_index_and_source(inp, dtype, flag_gems.device, accumulate)
     ref_index = utils.to_reference(index)
