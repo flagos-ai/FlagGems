@@ -394,9 +394,7 @@ def _svd_backward(grad_U, grad_S, grad_Vh, U, S, Vh):
 
     src = None
     if need_pad:
-        up, gup, vhp, gvhp, sp, gsp = _svd_input_workspace(
-            S.device, batch, mp, np, kp
-        )
+        up, gup, vhp, gvhp, sp, gsp = _svd_input_workspace(S.device, batch, mp, np, kp)
         src = (
             u_c.contiguous(),
             gu_c.contiguous(),
@@ -429,7 +427,7 @@ def _svd_backward(grad_U, grad_S, grad_Vh, U, S, Vh):
         z = z.reshape(n_batch, kp, np)
         ga = ga.reshape(n_batch, mp, np)
         if need_pad:
-            src = tuple(t.reshape(n_batch, *t.shape[len(batch):]) for t in src)
+            src = tuple(t.reshape(n_batch, *t.shape[len(batch) :]) for t in src)
 
     prec = "ieee"
     grid_out = (triton.cdiv(mp, bm), triton.cdiv(np, bn))
@@ -446,12 +444,8 @@ def _svd_backward(grad_U, grad_S, grad_Vh, U, S, Vh):
                 gvh_i = gvhp[bi] if batch else gvhp
                 s_i = sp[bi] if batch else sp
                 gs_i = gsp[bi] if batch else gsp
-                _svd_bwd_copy2_kernel[(1,)](
-                    uc, guc, u_i, gu_i, m, k, MP=mp, NP=kp
-                )
-                _svd_bwd_copy2_kernel[(1,)](
-                    vhc, gvhc, vh_i, gvh_i, k, n, MP=kp, NP=np
-                )
+                _svd_bwd_copy2_kernel[(1,)](uc, guc, u_i, gu_i, m, k, MP=mp, NP=kp)
+                _svd_bwd_copy2_kernel[(1,)](vhc, gvhc, vh_i, gvh_i, k, n, MP=kp, NP=np)
                 _svd_bwd_copy_s_kernel[(1,)](s_c, gs_c, s_i, gs_i, k, KP=kp)
             else:
                 u_i = up[bi] if batch else up
@@ -469,19 +463,45 @@ def _svd_backward(grad_U, grad_S, grad_Vh, U, S, Vh):
             z_o = z[bi] if batch else z
             ga_o = ga[bi] if batch else ga
             _svd_bwd_gram_a_kernel[(1,)](
-                u_i, gu_i, vh_i, gvh_i, gu_o, gv_o,
-                MP=mp, NP=np, KP=kp, PREC=prec,
+                u_i,
+                gu_i,
+                vh_i,
+                gvh_i,
+                gu_o,
+                gv_o,
+                MP=mp,
+                NP=np,
+                KP=kp,
+                PREC=prec,
             )
             _svd_bwd_gram_b_kernel[(1,)](
-                u_i, gu_i, vh_i, gvh_i, gut_o, gvt_o,
-                MP=mp, NP=np, KP=kp, PREC=prec,
+                u_i,
+                gu_i,
+                vh_i,
+                gvh_i,
+                gut_o,
+                gvt_o,
+                MP=mp,
+                NP=np,
+                KP=kp,
+                PREC=prec,
             )
             _svd_bwd_coeff_kernel[(1,)](gu_o, gut_o, gv_o, gvt_o, s_i, gs_i, c_o, KP=kp)
             _svd_bwd_scale_kernel[(1,)](gvh_i, s_i, d_o, KP=kp, NP=np)
             _svd_bwd_z_kernel[(1,)](c_o, vh_i, d_o, z_o, KP=kp, NP=np, PREC=prec)
             _svd_bwd_out_kernel[grid_out](
-                u_i, vh_i, gu_i, z_o, s_i, ga_o,
-                MP=mp, NP=np, KP=kp, BM=bm, BN=bn, PREC=prec,
+                u_i,
+                vh_i,
+                gu_i,
+                z_o,
+                s_i,
+                ga_o,
+                MP=mp,
+                NP=np,
+                KP=kp,
+                BM=bm,
+                BN=bn,
+                PREC=prec,
             )
 
     if batch:
