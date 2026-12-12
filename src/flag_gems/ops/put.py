@@ -590,7 +590,17 @@ def _put_scatter(out, index, source, accumulate):
             '"put_cuda" not implemented for ' f"'{_scalar_type_name(torch.complex32)}'"
         )
 
-    if out.is_complex():
+    if _VENDOR_NAME == "kunlunxin" and out.dtype == torch.complex64 and not accumulate:
+        # Scatter each complex number as one complete 64-bit element.
+        _launch_scatter(
+            out,
+            torch.view_as_real(out).view(torch.int64),
+            index,
+            torch.view_as_real(source).view(torch.int64),
+            False,
+            elems_per_slot=1,
+        )
+    elif out.is_complex():
         # Triton has no complex dtype; scatter the interleaved real views. The
         # complex tensor still supplies shape/stride (see `put_scatter_kernel`).
         _launch_scatter(
