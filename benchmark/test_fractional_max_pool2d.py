@@ -1,5 +1,3 @@
-from typing import Generator
-
 import pytest
 import torch
 
@@ -9,26 +7,42 @@ from . import base, consts, utils
 
 
 class FractionalMaxPool2dBenchmark(base.GenericBenchmark):
-    def get_input_iter(self, dtype) -> Generator:
-        for shape in self.shapes:
-            yield from self.input_fn(shape, dtype, self.device)
+    def set_more_shapes(self):
+        # The generic additions are not NCHW pooling inputs.
+        return []
 
 
-def fractional_max_pool2d_input_fn(shape, dtype, device):
-    inp = utils.generate_tensor_input(shape, dtype, device)
-    yield inp, {"kernel_size": 2, "output_size": (shape[2] // 2, shape[3] // 2)}
+def fractional_max_pool2d_cases(shape, dtype):
+    output_divisors = [2]
     if base.Config.bench_level == consts.BenchLevel.COMPREHENSIVE:
         if shape[-2] > 5 and shape[-1] > 5:
-            yield inp, {
-                "kernel_size": 2,
-                "output_size": (shape[2] // 4, shape[3] // 4),
-            }
+            output_divisors.append(4)
+    for divisor in output_divisors:
+        output_size = (shape[-2] // divisor, shape[-1] // divisor)
+        yield base.BenchmarkCasePlan(
+            shape={"input": shape},
+            params={"kernel_size": [2, 2], "output_size": output_size},
+            builder_args=(shape, output_size),
+        )
+
+
+def fractional_max_pool2d_build_inputs(plan, dtype, device):
+    shape, output_size = plan.builder_args
+    inp = utils.generate_tensor_input(shape, dtype, device)
+    samples = torch.rand((*shape[:2], 2), dtype=dtype, device=device)
+    return inp, {
+        "kernel_size": (2, 2),
+        "output_size": output_size,
+        "return_indices": True,
+        "_random_samples": samples,
+    }
 
 
 @pytest.mark.fractional_max_pool2d
 def test_fractional_max_pool2d():
     bench = FractionalMaxPool2dBenchmark(
-        input_fn=fractional_max_pool2d_input_fn,
+        case_fn=fractional_max_pool2d_cases,
+        build_inputs_fn=fractional_max_pool2d_build_inputs,
         op_name="fractional_max_pool2d",
         torch_op=torch.nn.functional.fractional_max_pool2d,
         dtypes=consts.FLOAT_DTYPES,
