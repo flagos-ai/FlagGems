@@ -30,6 +30,7 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.runtime.backend._ascend.utils import CORE_NUM
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.libentry import LibEntry
+from flag_gems.utils.reduction_helpers import fill_scalar_
 
 from .mm import _blockified
 
@@ -129,7 +130,45 @@ def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
     logger.debug("GEMS_ASCEND LAYERNORM_FORWARD")
 
     N = math.prod(normalized_shape)
-    M = input.numel() // N
+    numel = input.numel()
+    if N == 0 or numel == 0:
+        normalized_shape = tuple(normalized_shape)
+        if (
+            not normalized_shape
+            or tuple(input.shape[-len(normalized_shape) :]) != normalized_shape
+        ):
+            raise RuntimeError(
+                "normalized_shape must match a nonempty suffix of input.shape"
+            )
+        if not input.dtype.is_floating_point:
+            raise RuntimeError("layer_norm requires a floating point input")
+        affine = tuple(param for param in (weight, bias) if param is not None)
+        stats_dtype = affine[0].dtype if affine else input.dtype
+        if any(
+            tuple(param.shape) != normalized_shape
+            or param.device != input.device
+            or param.dtype != stats_dtype
+            for param in affine
+        ):
+            raise RuntimeError(
+                "layer_norm affine parameters must match shape, device, and dtype"
+            )
+        if stats_dtype != input.dtype and not (
+            input.dtype in (torch.float16, torch.bfloat16)
+            and stats_dtype == torch.float32
+        ):
+            raise RuntimeError(
+                "layer_norm affine dtype must match the input or its accumulation dtype"
+            )
+        M = math.prod(input.shape[: -len(normalized_shape)])
+        y = torch.empty_like(input, memory_format=torch.contiguous_format)
+        mean = torch.empty(M, dtype=stats_dtype, device=input.device)
+        rstd = torch.empty_like(mean)
+        if M and N == 0:
+            fill_scalar_(mean, 0)
+            fill_scalar_(rstd, float("nan"))
+        return y, mean, rstd
+    M = numel // N
 
     is_fixed_stream = N == 16384 and input.dtype in (
         torch.float16,
