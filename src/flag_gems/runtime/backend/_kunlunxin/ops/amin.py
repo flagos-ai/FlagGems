@@ -1436,7 +1436,9 @@ def _amin_integer(inp, dim, keepdim):
     if not width:
         raise IndexError("amin(): reduction dimension must have non-zero size")
     rows = inp.numel() // width
-    result_shape = [1 if d in dims else inp.size(d) for d in range(inp.ndim)] if keepdim else shape
+    result_shape = (
+        [1 if d in dims else inp.size(d) for d in range(inp.ndim)] if keepdim else shape
+    )
     if not rows:
         return inp.new_empty(result_shape)
     values = inp.permute(*batch, *dims).contiguous()
@@ -1445,7 +1447,9 @@ def _amin_integer(inp, dim, keepdim):
             block = min(1024, triton.next_power_of_2(width))
             partials = triton.cdiv(width, block)
             result = inp.new_empty((rows, partials))
-            _amin_integer_tile[(rows * partials,)](values, result, width, partials, block)
+            _amin_integer_tile[(rows * partials,)](
+                values, result, width, partials, block
+            )
             if partials == 1:
                 return result.reshape(result_shape)
             values, width = result, partials
