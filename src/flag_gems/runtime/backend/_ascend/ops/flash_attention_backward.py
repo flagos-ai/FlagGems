@@ -811,6 +811,18 @@ def flash_attention_backward(
         and dropout_p == 0.0
     ):
         kernels = (_ascend_compensated_flash_bwd_dq, _ascend_compensated_flash_bwd_dkv)
+    # Packed forward saves [heads, tokens]. Some backward callers materialize
+    # a token-major copy. Only adapt that unambiguous, contiguous FP32 layout.
+    # A square LSE always follows the canonical head-major contract.
+    if (
+        query.ndim == 3
+        and query.shape[0] != query.shape[1]
+        and logsumexp.dtype == torch.float32
+        and logsumexp.shape == query.shape[:2]
+        and logsumexp.is_contiguous()
+    ):
+        logger.debug("Ascend packed backward: view token-major LSE as [heads, tokens]")
+        logsumexp = logsumexp.transpose(0, 1)
     return _aten_flash_backward(
         grad_out,
         query,

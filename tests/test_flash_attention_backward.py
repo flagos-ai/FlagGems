@@ -70,6 +70,17 @@ def _attention_mask(sq, sk, causal, top_left_causal, left, right):
     return valid
 
 
+def _corex_uses_log2(dim):
+    # The Torch 2.7.1 build used -ln for a subset of head dimensions.
+    return not torch.__version__.startswith("2.7.") or dim not in (
+        32,
+        96,
+        160,
+        192,
+        256,
+    )
+
+
 def _flash_bwd_cpu_oracle(
     q,
     k,
@@ -143,7 +154,7 @@ def _flash_bwd_cpu_oracle(
                     continue
                 saved_output = output.to(q.dtype).double()
                 saved_row_lse = row_lse.float().double()
-                if corex_state and q.shape[-1] not in (32, 96, 160, 192, 256):
+                if corex_state and _corex_uses_log2(q.shape[-1]):
                     saved_row_lse = (
                         row_lse.float() * math.log2(math.e)
                     ).double() / math.log2(math.e)
@@ -188,7 +199,7 @@ def _flash_bwd_lse_for_backend(lse, q_lengths, device, dim):
     """Place oracle LSE in the observed backend saved-state format."""
     if flag_gems.vendor_name == "iluvatar":
         lse = -lse
-        if dim not in (32, 96, 160, 192, 256):
+        if _corex_uses_log2(dim):
             lse = lse * math.log2(math.e)
     if flag_gems.vendor_name not in ("mthreads", "iluvatar"):
         return _flash_bwd_to_device(lse, device)
@@ -459,7 +470,7 @@ def _math_state(case, q, k, v, bias):
         _offsets(case.q_lengths, q.device) if case.packed else None,
         _offsets(case.k_lengths, q.device) if case.packed else None,
         (
-            (-1.0 if case.dim in (32, 96, 160, 192, 256) else -math.log(2))
+            (-math.log(2) if _corex_uses_log2(case.dim) else -1.0)
             if case.op == _FLASH and flag_gems.vendor_name == "iluvatar"
             else 1.0
         ),
@@ -804,6 +815,18 @@ def _probe_shape(case):
 def _case_route(case):
     representative = _probe_shape(case)
     route = _probe(representative)
+    if (
+        case.op == _SDP_EFFICIENT
+        and flag_gems.vendor_name == "iluvatar"
+        and route.backward
+        and not case.mask[2]
+        and not case.dropout
+    ):
+        # Zero Q/K gradients alone cannot validate the saved LSE convention.
+        # Check probabilities via dV without changing the actual test mask.
+        control = _probe(representative._replace(mask=(True, True, True, False)))
+        if not control.backward:
+            return route._replace(backward=False, reason=control.reason)
     # The existing flash SDPA fixtures can also consume a low-level flash
     # forward. Some builds only register that entry (e.g. torch_musa).
     if case.op == _SDP_FLASH and not route.forward and _registered(_FORWARD[_FLASH]):
@@ -1024,6 +1047,65 @@ _FLASH_BWD_ORACLE_CASES = [
         "dense-q65-k63-gqa-right0-tail-d64", (65,), (63,), 8, 2, 64, left=-1, right=0
     ),
 ]
+
+
+@pytest.mark.flash_attention_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "iluvatar", reason="IX saved-state formats"
+)
+@pytest.mark.parametrize("dropout_p", [0.0, 0.25], ids=["no_dropout", "dropout"])
+def test_flash_attention_backward_iluvatar_gems_forward(dropout_p):
+    dtype = torch.float16
+    batch, seq, heads, dim = 2, 64, 2, 64
+    generator = torch.Generator().manual_seed(1701)
+    q, k, v, grad_out = (
+        (torch.randn(batch, seq, heads, dim, generator=generator) * 0.5)
+        .to(dtype)
+        .to(flag_gems.device)
+        for _ in range(4)
+    )
+    if dropout_p:
+        # With V = I, each output coordinate is the probability of one key
+        # after dropout. This exposes the actual forward mask without debug mode.
+        v = torch.eye(seq, dtype=dtype).view(1, seq, 1, dim).expand_as(v).to(q.device)
+    with torch.random.fork_rng(
+        devices=[torch_device_fn.current_device()], device_type=q.device.type
+    ):
+        set_philox_state(12345, 64, torch_device_fn.current_device())
+        out, lse, rng, unused, _ = flag_gems._flash_attention_forward(
+            q, k, v, None, None, seq, seq, dropout_p, False, False
+        )
+        got = flag_gems.flash_attention_backward(
+            grad_out,
+            q,
+            k,
+            v,
+            out,
+            lse,
+            None,
+            None,
+            seq,
+            seq,
+            dropout_p,
+            False,
+            rng,
+            unused,
+        )
+
+    q_ref, k_ref, v_ref = (
+        t.cpu().double().transpose(1, 2).requires_grad_() for t in (q, k, v)
+    )
+    probs = ((q_ref @ k_ref.transpose(-1, -2)) * dim**-0.5).softmax(-1)
+    if dropout_p:
+        keep = out.cpu().transpose(1, 2) != 0
+        assert keep.any() and (~keep).any()
+        probs = probs * keep / (1.0 - dropout_p)
+    expected = torch.autograd.grad(
+        (probs @ v_ref).transpose(1, 2), (q_ref, k_ref, v_ref), grad_out.cpu().double()
+    )
+    _assert_flash_gradients(
+        got, [g.transpose(1, 2) for g in expected], (q, k, v), dtype
+    )
 
 
 @_plan_references(_FLASH)

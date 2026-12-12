@@ -2603,7 +2603,7 @@ def scaled_dot_product_efficient_attention_backward(
         attn_bias=attn_bias,
         bias_requires_grad=bias_req_grad,
         compensate_dv=need_dv
-        and device.vendor_name in ("mthreads", "metax", "hygon", "ascend"),
+        and device.vendor_name in ("mthreads", "metax", "hygon", "ascend", "iluvatar"),
     )
 
     dQ_bhsd = dQ_bshd.permute(0, 2, 1, 3).contiguous()
