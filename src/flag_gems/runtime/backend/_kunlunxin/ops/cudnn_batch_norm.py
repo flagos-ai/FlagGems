@@ -183,6 +183,13 @@ def cudnn_batch_norm(
     exponential_average_factor = float(exponential_average_factor)
     _validate(input, weight, bias, running_mean, running_var, training, epsilon)
 
+    if training and input.shape[0] == 1 and input.numel() > input.shape[1]:
+        # For a single sample, reduce over the spatial axis with the generic
+        # Triton path; the KLX native_batch_norm tile can corrupt these rows.
+        return _cudnn_batch_norm_impl(
+            input, weight, bias, running_mean, running_var, training,
+            exponential_average_factor, epsilon, backward_fn=cudnn_batch_norm_backward,
+        )
     if torch.is_grad_enabled() and any(t.requires_grad for t in (input, weight, bias)):
         return _cudnn_batch_norm_impl(
             input, weight, bias, running_mean, running_var, training,
