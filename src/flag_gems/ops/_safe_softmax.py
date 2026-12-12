@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 import flag_gems
+from flag_gems.ops.safe_softmax_backward import safe_softmax_backward
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +50,7 @@ def _safe_softmax_kernel(
     tl.store(output_ptr + row_offset + cols, softmax, mask=mask)
 
 
-def _safe_softmax(x: torch.Tensor, dim: int = -1, dtype: torch.dtype = None):
+def _safe_softmax_impl(x: torch.Tensor, dim: int = -1, dtype: torch.dtype = None):
     logger.debug("GEMS _SAFE_SOFTMAX")
     assert (
         x.device.type == flag_gems.device
@@ -97,3 +98,37 @@ def _safe_softmax(x: torch.Tensor, dim: int = -1, dtype: torch.dtype = None):
         out = out.permute(inv_perm)
 
     return out
+
+
+class _SafeSoftmaxFunction(torch.autograd.Function):
+    """Autograd bridge so the FlagGems backward is reachable from the forward.
+
+    ``aten::_safe_softmax`` exposes no standalone ``_safe_softmax_backward``
+    schema: ATen's own autograd formula routes through the generic
+    ``_softmax_backward_data`` node, which cannot reach this kernel from the
+    dispatcher.  Routing the forward through the Function makes the Triton
+    row-reduction backward the gradient actually executed whenever the
+    FlagGems ``_safe_softmax`` is used in a training graph.
+    """
+
+    @staticmethod
+    def forward(ctx, x, dim, dtype=None):
+        out = _safe_softmax_impl(x, dim, dtype)
+        ctx.dim = dim
+        ctx.output_dtype = out.dtype
+        # Stash the forward output for the backward; it is a saved tensor, so
+        # autograd keeps it alive without holding the whole graph.
+        ctx.save_for_backward(out)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (out,) = ctx.saved_tensors
+        if not ctx.needs_input_grad[0]:
+            return None, None, None
+        grad_input = safe_softmax_backward(grad_output, out, ctx.dim, ctx.output_dtype)
+        return grad_input, None, None
+
+
+def _safe_softmax(x: torch.Tensor, dim: int = -1, dtype: torch.dtype = None):
+    return _SafeSoftmaxFunction.apply(x, dim, dtype)
