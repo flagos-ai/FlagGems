@@ -484,26 +484,23 @@ def put_wrap_index_kernel(dst_ptr, src_ptr, numel, N, BLOCK_SIZE: tl.constexpr):
 
 
 @triton.jit
-def _put_sorted_add_kernel(OUT, KEYS, PERM, SRC, N, BLOCK: tl.constexpr):
+def _put_sorted_add_kernel(OUT, KEYS, PERM, SRC, N):
     # Disjoint runs may be accumulated independently without double-counting.
     start = tl.program_id(0)
     key = tl.load(KEYS + start)
     prev = tl.load(KEYS + tl.maximum(start - 1, 0))
     if (start == 0) | (prev != key):
-        end = start + 1
-        while (end < N) & (tl.load(KEYS + tl.minimum(end, N - 1)) == key):
-            end += 1
         if OUT.dtype.element_ty == tl.float64:
             acc = tl.full((), 0, tl.float64)
         elif OUT.dtype.element_ty.is_floating():
             acc = tl.full((), 0, tl.float32)
         else:
             acc = tl.full((), 0, tl.int64)
-        for base in range(start, end, BLOCK):
-            offset = base + tl.arange(0, BLOCK)
-            p = tl.load(PERM + tl.minimum(offset, end - 1))
-            value = tl.load(SRC + p).to(acc.dtype)
-            acc += tl.sum(tl.where(offset < end, value, 0), axis=0)
+        pos = start
+        while (pos < N) & (tl.load(KEYS + tl.minimum(pos, N - 1)) == key):
+            source_idx = tl.load(PERM + pos)
+            acc += tl.load(SRC + source_idx).to(acc.dtype)
+            pos += 1
         tl.store(OUT + key, tl.load(OUT + key) + acc)
 
 
@@ -514,7 +511,7 @@ def _put_sorted_add(out, index, src):
     if keys[0].item() < 0 or keys[-1].item() >= out.numel():
         raise IndexError("put_(): index out of range")
     n = keys.numel()
-    _put_sorted_add_kernel[(n,)](out, keys, perm, src, n, BLOCK=64, num_warps=1)
+    _put_sorted_add_kernel[(n,)](out, keys, perm, src, n, num_warps=1)
 
 
 def _klx_accumulate(meta, data, index, source, elems_per_slot):
