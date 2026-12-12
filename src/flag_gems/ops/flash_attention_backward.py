@@ -2408,10 +2408,7 @@ def scaled_dot_product_flash_attention_backward(
     is_dropout = dropout_p > 0.0
     rng_tuple = _parse_philox(philox_seed, philox_offset) if is_dropout else None
     use_varlen = _is_varlen(cum_seq_q, cum_seq_k)
-    # The opaque ATen entry and the flash backward kernels share the
-    # (B, S, H, D) layout; tensors pass straight through. The log-sum-exp
-    # arrives from the ATen forward in (B, H, S) already, so no transpose is
-    # needed either — only a varlen caller's cumulative-sequence path differs.
+    # Dense inputs are BSHD, logsumexp is BHS.
     if use_varlen:
         return flash_attn_backward(
             grad_out,
