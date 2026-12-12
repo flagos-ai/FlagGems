@@ -32,8 +32,11 @@ This version keeps the operator semantics identical and only retunes the tile:
 * ``BLOCK_M``/``BLOCK_N`` shrink with the smaller matrix side so skinny problems
   do not pad most of the tile away (``M=15``/``N=160``: 16x16 is 1.2x faster than
   128x128 here, and the 1x1x32 case would otherwise need 190us).
-* ``num_warps=2`` / ``num_stages=1`` wins at every measured size (GCU400 mm
-  evidence agrees: the 2-warp entries are the DSM-safe winners).
+* ``num_warps=2`` throughout. The large (>=1024x1024) GEMMs take a 128x256
+  tile with two pipeline stages, which lifts ``tl.dot`` throughput above the
+  128x128 single-stage tile; the smaller shapes keep the 128x128 single-stage
+  tile, which stays ahead there (GCU400 mm evidence agrees on the 2-warp
+  choice).
 
 Measured with do_bench (median, warmup 25 / rep 100) against ``torch.mm + add +
 relu`` and against the common 128x128x32 tile, fp16 / fp32:
@@ -63,9 +66,8 @@ from flag_gems.utils import broadcastable_to, libentry
 logger = logging.getLogger(__name__)
 
 
-@libentry()
 @triton.jit
-def matmul_bias_activation_kernel(
+def _matmul_bias_activation_tile(
     a_ptr,
     b_ptr,
     bias_ptr,
@@ -80,13 +82,13 @@ def matmul_bias_activation_kernel(
     stride_bias,
     stride_cm,
     stride_cn,
+    pid_m,
+    pid_n,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
 ):
-    pid_m = tl.program_id(0)
-    pid_n = tl.program_id(1)
-
+    """One BLOCK_SIZE_M x BLOCK_SIZE_N output tile of the fused GEMM."""
     offs_am = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
     offs_bn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
     offs_k = tl.arange(0, BLOCK_SIZE_K)
@@ -122,8 +124,92 @@ def matmul_bias_activation_kernel(
     tl.store(c_ptrs, accumulator.to(bias.dtype), mask=c_mask)
 
 
+@libentry()
+@triton.jit
+def matmul_bias_activation_kernel(
+    a_ptr,
+    b_ptr,
+    bias_ptr,
+    c_ptr,
+    M,
+    N,
+    K,
+    stride_am,
+    stride_ak,
+    stride_bk,
+    stride_bn,
+    stride_bias,
+    stride_cm,
+    stride_cn,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    FLAT: tl.constexpr,
+):
+    # Default two-axis launch: tile (program_id(0), program_id(1)).
+    #
+    # FLAT covers the shapes the two-axis grid cannot express. The backend caps
+    # grid.y (and grid.z) at 255, so the launch dies with "OutOfResources:
+    # grid.y" as soon as ceil(N / BLOCK_SIZE_N) exceeds 255 -- e.g. M=1, N=4096
+    # picks the 16-wide tile and asks for 256 programs on y. In that case the
+    # tile list is flattened onto grid.x, with a stride loop for the tile counts
+    # that also exceed the 65535 cap of grid.x.
+    if FLAT:
+        num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
+        num_tiles = tl.cdiv(M, BLOCK_SIZE_M) * num_pid_n
+        for tile_id in tl.range(tl.program_id(0), num_tiles, tl.num_programs(0)):
+            _matmul_bias_activation_tile(
+                a_ptr,
+                b_ptr,
+                bias_ptr,
+                c_ptr,
+                M,
+                N,
+                K,
+                stride_am,
+                stride_ak,
+                stride_bk,
+                stride_bn,
+                stride_bias,
+                stride_cm,
+                stride_cn,
+                tile_id // num_pid_n,
+                tile_id % num_pid_n,
+                BLOCK_SIZE_M,
+                BLOCK_SIZE_N,
+                BLOCK_SIZE_K,
+            )
+    else:
+        _matmul_bias_activation_tile(
+            a_ptr,
+            b_ptr,
+            bias_ptr,
+            c_ptr,
+            M,
+            N,
+            K,
+            stride_am,
+            stride_ak,
+            stride_bk,
+            stride_bn,
+            stride_bias,
+            stride_cm,
+            stride_cn,
+            tl.program_id(0),
+            tl.program_id(1),
+            BLOCK_SIZE_M,
+            BLOCK_SIZE_N,
+            BLOCK_SIZE_K,
+        )
+
+
 # Widest K tile whose operands fit the GCU400 DSM budget next to a 128x128 tile.
 _BLOCK_K_CAP = {torch.float16: 512, torch.bfloat16: 512, torch.float32: 256}
+
+# Launch limits of this backend (CU_DEVICE_MAX_GRID_SIZE / hardware cap on the
+# non-leading axes); the tile grid is flattened whenever it would exceed them.
+_GRID_X_LIMIT = 65535
+_GRID_YZ_LIMIT = 255
 
 
 def _config(M, N, K, dtype):
@@ -131,8 +217,15 @@ def _config(M, N, K, dtype):
 
     Tiers come from the do_bench sweep in the module docstring: a K tile capped
     by the dtype budget and clamped to the reduction length, square M/N tiles
-    that shrink with the smaller matrix side, always 2 warps and a single stage.
+    that shrink with the smaller matrix side, always 2 warps; the large GEMMs
+    additionally pipeline two stages.
     """
+    # Large GEMMs: a 128x256 tile with a two-stage pipeline reaches a higher
+    # tl.dot throughput than the 128x128 single-stage tile used below.
+    if M >= 1024 and N >= 1024:
+        if dtype == torch.float32:
+            return 128, 256, 128, 2, 2
+        return 128, 256, 512, 2, 2
     block_k_cap = _BLOCK_K_CAP.get(dtype, 512)
     block_size_k = min(block_k_cap, max(32, triton.next_power_of_2(max(int(K), 1))))
     small_side = min(M, N)
@@ -179,7 +272,17 @@ def matmul_bias_activation(input, weight, bias):
     block_size_m, block_size_n, block_size_k, num_warps, num_stages = _config(
         M, N, K, input.dtype
     )
-    grid = (triton.cdiv(M, block_size_m), triton.cdiv(N, block_size_n))
+    grid_m = triton.cdiv(M, block_size_m)
+    grid_n = triton.cdiv(N, block_size_n)
+    # Keep the two-axis launch (and its measured latency) whenever the hardware
+    # limits allow it; only the overflowing shapes take the flattened path.
+    if grid_m <= _GRID_X_LIMIT and grid_n <= _GRID_YZ_LIMIT:
+        grid = (grid_m, grid_n)
+        flat = False
+    else:
+        num_tiles = grid_m * grid_n
+        grid = (min(num_tiles, _GRID_X_LIMIT),)
+        flat = True
     matmul_bias_activation_kernel[grid](
         input,
         weight,
@@ -198,6 +301,7 @@ def matmul_bias_activation(input, weight, bias):
         BLOCK_SIZE_M=block_size_m,
         BLOCK_SIZE_N=block_size_n,
         BLOCK_SIZE_K=block_size_k,
+        FLAT=flat,
         num_warps=num_warps,
         num_stages=num_stages,
     )

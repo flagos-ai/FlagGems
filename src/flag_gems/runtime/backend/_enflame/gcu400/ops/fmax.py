@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.sum import sum_dim
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
@@ -48,6 +49,37 @@ def fmax_kernel(
         y = tl.load(y_ptr + offsets, mask=mask)
         out = tl.maximum(x, y)
         tl.store(out_ptr + offsets, out, mask=mask)
+
+
+@libentry()
+@triton.jit
+def fmax_backward_kernel(
+    x_ptr,
+    y_ptr,
+    grad_ptr,
+    dx_ptr,
+    dy_ptr,
+    n_elements,
+    BLOCK_SIZE: tl.constexpr,
+    GRID_SIZE: tl.constexpr,
+    NUM_STAGES: tl.constexpr,
+):
+    # Same tiling as the forward kernel so the backward keeps the GCU400
+    # bandwidth tuning (48 CTAs, persistent tile loop).
+    pid = tl.program_id(axis=0)
+    num_tile = (n_elements + BLOCK_SIZE - 1) // BLOCK_SIZE
+    for tile_id in tl.range(pid, num_tile, GRID_SIZE, num_stages=NUM_STAGES):
+        offsets = tile_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < n_elements
+        x = tl.load(x_ptr + offsets, mask=mask, other=0)
+        y = tl.load(y_ptr + offsets, mask=mask, other=0)
+        grad = tl.load(grad_ptr + offsets, mask=mask, other=0)
+        # ATen fmax backward: ties (including a NaN pair) go to ``x``, a single
+        # NaN side receives nothing.
+        choose_x = (x >= y) | (y != y)
+        choose_x = (choose_x & (x == x)) | ((x != x) & (y != y))
+        tl.store(dx_ptr + offsets, tl.where(choose_x, grad, 0), mask=mask)
+        tl.store(dy_ptr + offsets, tl.where(choose_x, 0, grad), mask=mask)
 
 
 def _to_tensor(x, device=None, dtype=None):
@@ -119,8 +151,77 @@ def _launch(a_c, b_c, out_c):
         )
 
 
-def fmax(a, b):
-    logger.debug("GEMS_ENFLAME FMAX")
+def _launch_backward(x_c, y_c, grad_c, dx_c, dy_c):
+    n_elements = x_c.numel()
+    if n_elements == 0:
+        return
+    # Same tuning shape as _launch: three input streams instead of two, so the
+    # 16-bit block stays at 65536 and fp32 at 32768.
+    if n_elements <= 4096:
+        block_size = max(512, triton.next_power_of_2(n_elements // 2))
+        num_stages = 1
+    else:
+        block_size = 65536 if x_c.element_size() <= 2 else 32768
+        if n_elements < block_size:
+            block_size = max(1024, triton.next_power_of_2(n_elements))
+        num_stages = 4
+    num_tile = triton.cdiv(n_elements, block_size)
+    grid = (min(_GRID_SIZE, num_tile), 1, 1)
+    with torch_device_fn.device(x_c.device.index):
+        fmax_backward_kernel[grid](
+            x_c,
+            y_c,
+            grad_c,
+            dx_c,
+            dy_c,
+            n_elements,
+            BLOCK_SIZE=block_size,
+            GRID_SIZE=min(_GRID_SIZE, num_tile),
+            NUM_STAGES=num_stages,
+            num_warps=2,
+        )
+
+
+def _sum_to_shape(grad, shape):
+    if grad.shape == shape:
+        return grad
+    if grad.numel() == 0:
+        # A size-0 broadcast may have come from a size-1 input; its gradient
+        # needs zeros, not an uninitialised reduction output.
+        return torch.zeros(shape, dtype=grad.dtype, device=grad.device)
+    padded_shape = (1,) * (grad.ndim - len(shape)) + tuple(shape)
+    dims = tuple(
+        i
+        for i, (size, target) in enumerate(zip(grad.shape, padded_shape))
+        if target == 1 and size != 1
+    )
+    if dims:
+        grad = sum_dim(grad, dim=dims, keepdim=True)
+    return grad.reshape(shape)
+
+
+class FmaxFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, a, b):
+        out, a_c, b_c = _fmax_forward(a, b)
+        ctx.save_for_backward(a_c, b_c)
+        ctx.a_shape = a.shape
+        ctx.b_shape = b.shape
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        x, y = ctx.saved_tensors
+        grad = grad_output.contiguous()
+        if grad.dtype != x.dtype:
+            grad = grad.to(x.dtype)
+        dx = torch.empty_like(x)
+        dy = torch.empty_like(y)
+        _launch_backward(x, y, grad, dx, dy)
+        return _sum_to_shape(dx, ctx.a_shape), _sum_to_shape(dy, ctx.b_shape)
+
+
+def _fmax_forward(a, b):
     a_c, b_c, out_dtype, compute_dtype = _prepare_inputs(a, b, out=None)
     out_shape = a_c.shape
     if compute_dtype == out_dtype:
@@ -132,7 +233,19 @@ def fmax(a, b):
     _launch(a_c, b_c, out_c)
     if out_c.dtype != out.dtype:
         out.copy_(out_c.to(out_dtype))
-    return out
+    return out, a_c, b_c
+
+
+def fmax(a, b):
+    logger.debug("GEMS_ENFLAME FMAX")
+    if (
+        torch.is_grad_enabled()
+        and isinstance(a, torch.Tensor)
+        and isinstance(b, torch.Tensor)
+        and (a.requires_grad or b.requires_grad)
+    ):
+        return FmaxFunction.apply(a, b)
+    return _fmax_forward(a, b)[0]
 
 
 def fmax_out(a, b, out):

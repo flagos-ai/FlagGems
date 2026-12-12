@@ -30,15 +30,14 @@ logger = logging.getLogger(__name__)
 _GCU_NUM_SPC = 48
 # Widest BLOCK: 64B/lane at num_warps=4 (256 lanes) for 1-byte dtypes and
 # 64-128B/lane for wider ones, measured on GCU400.
-_GCU_BLOCK_1B = 16384
+_GCU_BLOCK_1B = 32768
 _GCU_BLOCK_WIDE = 8192
+_GCU_BLOCK_2B_LARGE = 16384
+_GCU_BLOCK_2B_LARGE_MIN = 65536
 # Below this element count the whole tensor fits in one narrow block, and a
-# 8192-wide BLOCK would leave most lanes masked off. Measured on GCU400 with
+# 32768-wide BLOCK would leave most lanes masked off. Measured on GCU400 with
 # n=1024: BLOCK=1024 gives 3.07us vs 3.62us for the wide default (the masked
 # lanes and their offset/compare arithmetic are pure overhead there).
-# 1-byte dtypes are excluded: their load/store does not vectorize as well, and
-# BLOCK=1024 measured *slower* there (4.89us vs 3.64us at n=1024, 6.86us vs
-# 4.04us at n=65536), so they keep the wide block.
 _GCU_SNUG_LIMIT = 2048
 # Largest n that keeps tl.cdiv's internal (n + BLOCK - 1) inside int32 for
 # every BLOCK in use (max 16384 = 2**14), so the fast kernel can rely on the
@@ -47,11 +46,13 @@ _FLAT_I32_MAX = 2**31 - 2**15
 
 
 def _flat_block_size(n: int, itemsize: int) -> int:
-    if itemsize == 1:
-        return _GCU_BLOCK_1B
     if n <= _GCU_SNUG_LIMIT:
         # Use a BLOCK sized to fit the data for small tensors, avoiding all lanes being masked out under a wide BLOCK.
         return max(256, triton.next_power_of_2(n))
+    if itemsize == 1:
+        return _GCU_BLOCK_1B
+    if itemsize == 2 and n > _GCU_BLOCK_2B_LARGE_MIN:
+        return _GCU_BLOCK_2B_LARGE
     return _GCU_BLOCK_WIDE
 
 
@@ -104,15 +105,37 @@ def _detach_copy_flat(
     NUM_SPC: tl.constexpr,
     NEGATE_REAL: tl.constexpr,
     NEGATE_IMAG: tl.constexpr,
+    ALIGNED: tl.constexpr,
+    SINGLE_WAVE: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    num_blocks = tl.cdiv(n_elements, BLOCK_SIZE)
-    for block_id in tl.range(pid, num_blocks, NUM_SPC):
-        offsets = block_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-        mask = offsets < n_elements
-        val = tl.load(x_ptr + offsets, mask=mask, cache_modifier=".cg")
-        val = _apply_lane_negation(val, offsets, NEGATE_REAL, NEGATE_IMAG)
-        tl.store(out_ptr + offsets, val, mask=mask, cache_modifier=".cg")
+    if SINGLE_WAVE:
+        # One program per block: the grid-stride loop and its runtime block
+        # count arithmetic are pure overhead when a single wave suffices.
+        offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        if ALIGNED:
+            val = tl.load(x_ptr + offsets, cache_modifier=".cg")
+            val = _apply_lane_negation(val, offsets, NEGATE_REAL, NEGATE_IMAG)
+            tl.store(out_ptr + offsets, val, cache_modifier=".cg")
+        else:
+            mask = offsets < n_elements
+            val = tl.load(x_ptr + offsets, mask=mask, cache_modifier=".cg")
+            val = _apply_lane_negation(val, offsets, NEGATE_REAL, NEGATE_IMAG)
+            tl.store(out_ptr + offsets, val, mask=mask, cache_modifier=".cg")
+    else:
+        num_blocks = tl.cdiv(n_elements, BLOCK_SIZE)
+        for block_id in tl.range(pid, num_blocks, NUM_SPC):
+            offsets = block_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            if ALIGNED:
+                # n_elements is a multiple of BLOCK_SIZE, so blocks are full and the mask compare is dropped.
+                val = tl.load(x_ptr + offsets, cache_modifier=".cg")
+                val = _apply_lane_negation(val, offsets, NEGATE_REAL, NEGATE_IMAG)
+                tl.store(out_ptr + offsets, val, cache_modifier=".cg")
+            else:
+                mask = offsets < n_elements
+                val = tl.load(x_ptr + offsets, mask=mask, cache_modifier=".cg")
+                val = _apply_lane_negation(val, offsets, NEGATE_REAL, NEGATE_IMAG)
+                tl.store(out_ptr + offsets, val, mask=mask, cache_modifier=".cg")
 
 
 @libentry()
@@ -125,6 +148,8 @@ def _detach_copy_flat_i64(
     NUM_SPC: tl.constexpr,
     NEGATE_REAL: tl.constexpr,
     NEGATE_IMAG: tl.constexpr,
+    ALIGNED: tl.constexpr,
+    SINGLE_WAVE: tl.constexpr,
 ):
     # Same walk, but the block count is derived in i64: n_elements may sit
     # within int32 range yet close enough to INT32_MAX that cdiv's
@@ -133,6 +158,11 @@ def _detach_copy_flat_i64(
     num_blocks = tl.cdiv(n_elements.to(tl.int64), BLOCK_SIZE)
     for block_id in tl.range(pid, num_blocks, NUM_SPC):
         offsets = block_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        if ALIGNED:
+            val = tl.load(x_ptr + offsets, cache_modifier=".cg")
+            val = _apply_lane_negation(val, offsets, NEGATE_REAL, NEGATE_IMAG)
+            tl.store(out_ptr + offsets, val, cache_modifier=".cg")
+            continue
         mask = offsets < n_elements
         val = tl.load(x_ptr + offsets, mask=mask, cache_modifier=".cg")
         val = _apply_lane_negation(val, offsets, NEGATE_REAL, NEGATE_IMAG)
@@ -165,7 +195,8 @@ def _detach_copy_strided(
         idx = idx // d
         in_off += c * s
     val = tl.load(x_ptr + in_off, mask=mask)
-    # Output offsets are linear, so their parity still identifies the lane.
+    # Output offsets are linear, so their word position still identifies the
+    # lane.
     val = _apply_lane_negation(val, offsets, NEGATE_REAL, NEGATE_IMAG)
     tl.store(out_ptr + offsets, val, mask=mask)
 
@@ -186,10 +217,12 @@ def detach_copy(self: torch.Tensor) -> torch.Tensor:
 
     Complex inputs stay on the device path: complex64 is reinterpreted as its
     interleaved (real, imag) fp32 words, copied by the same kernels, and
-    reassembled with ``torch.view_as_complex`` (Triton has no complex dtype
-    mapping, so the kernels themselves stay real-valued). Lazy
-    conjugate/negative bits fold into the kernels as lane-negation flags; the
-    other complex dtypes go through ``torch.view_as_real``.
+    reassembled by rebinding the freshly allocated complex output's storage
+    (Triton has no complex dtype mapping, so the kernels themselves stay
+    real-valued). Lazy conjugate/negative bits fold into the kernels as
+    lane-negation flags. Other complex dtypes are rejected with
+    ``NotImplementedError``: this device keeps a complex128 as complex64 words
+    behind a 16-byte itemsize, so it cannot be reinterpreted consistently.
     """
     logger.debug("GEMS_ENFLAME DETACH_COPY")
     # Lazy conjugate/negative bits must be materialized before the kernels read
@@ -203,42 +236,48 @@ def detach_copy(self: torch.Tensor) -> torch.Tensor:
     if is_complex:
         is_neg_bit = bool(getattr(self, "is_neg", lambda: False)())
         conj_bit = bool(self.is_conj())
-        if self.dtype == torch.complex64:
-            # For logical value conj_A(neg_N(storage)) the real word is negated
-            # iff N and the imaginary word iff N xor A.
-            negate_real = is_neg_bit
-            negate_imag = is_neg_bit != conj_bit
-            self = _interleaved_words(self)
-        else:
-            # Other complex dtypes keep the aten path (unsupported on the
-            # fp64-less devices this backend targets).
-            if conj_bit:
-                self = self.resolve_conj()
-            if is_neg_bit:
-                self = self.resolve_neg()
-            self = torch.view_as_real(self)
+        if self.dtype != torch.complex64:
+            # complex128 (and complex32) have no datapath here: the device
+            # stores a complex128 as complex64 words while its declared itemsize
+            # stays 16 bytes, so no element-wise reinterpretation can read it
+            # consistently, and a float64 Triton kernel aborts in the compiler.
+            raise NotImplementedError(
+                f"detach_copy does not support {self.dtype} on this device"
+            )
+        # For logical value conj_A(neg_N(storage)) the real word is negated
+        # iff N and the imaginary word iff N xor A.
+        negate_real = is_neg_bit
+        negate_imag = is_neg_bit != conj_bit
+        # Fresh contiguous storage, exactly like native detach_copy.
+        # ``empty_like`` would preserve a non-contiguous input's strides, which
+        # both the kernels' linear stores and the native layout contract rule
+        # out.
+        result = torch.empty(self.shape, dtype=self.dtype, device=self.device)
+        self = _interleaved_words(self)
+        out = _interleaved_words(result)
     else:
         is_neg = getattr(self, "is_neg", None)
         if is_neg is not None and is_neg():
             self = self.resolve_neg()
+        result = torch.empty(self.shape, dtype=self.dtype, device=self.device)
+        out = result
     n = self.numel()
-    # Fresh contiguous storage, exactly like native detach_copy. ``empty_like``
-    # would preserve a non-contiguous input's strides, which both the kernels'
-    # linear stores and the native layout contract rule out.
-    out = torch.empty(self.shape, dtype=self.dtype, device=self.device)
     if n == 0:
         # No elements to read: the freshly allocated (dense) output is already
         # the required result, and a grid of (0,) must not be launched.
-        return torch.view_as_complex(out) if is_complex else out
+        return result
     if self.is_contiguous():
-        # Memory-op latency is amortized once each lane covers >=64B, i.e.
-        # BLOCK 8192 for itemsize >= 2 and 16384 for 1-byte dtypes; small
+        # Memory-op latency is amortized once each lane covers >=64B; small
         # tensors instead take a block snug to their size so the wide block's
         # masked-off lanes stop costing offset arithmetic. The grid is one full
         # wave at most; larger tensors loop grid-stride.
         block = _flat_block_size(n, self.dtype.itemsize)
-        grid = (min((n + block - 1) // block, _GCU_NUM_SPC),)
-        kernel = _detach_copy_flat if n <= _FLAT_I32_MAX else _detach_copy_flat_i64
+        n_blocks = (n + block - 1) // block
+        aligned = (n % block) == 0
+        i32 = n <= _FLAT_I32_MAX
+        single_wave = i32 and n_blocks <= _GCU_NUM_SPC
+        grid = (n_blocks if single_wave else min(n_blocks, _GCU_NUM_SPC),)
+        kernel = _detach_copy_flat if i32 else _detach_copy_flat_i64
         with torch_device_fn.device(self.device):
             kernel[grid](
                 self,
@@ -248,6 +287,8 @@ def detach_copy(self: torch.Tensor) -> torch.Tensor:
                 NUM_SPC=_GCU_NUM_SPC,
                 NEGATE_REAL=negate_real,
                 NEGATE_IMAG=negate_imag,
+                ALIGNED=aligned,
+                SINGLE_WAVE=single_wave,
                 num_warps=4,
             )
     else:
@@ -280,4 +321,4 @@ def detach_copy(self: torch.Tensor) -> torch.Tensor:
                 NEGATE_IMAG=negate_imag,
                 num_warps=4,
             )
-    return torch.view_as_complex(out) if is_complex else out
+    return result

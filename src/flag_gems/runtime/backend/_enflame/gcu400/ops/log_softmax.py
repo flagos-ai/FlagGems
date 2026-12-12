@@ -24,6 +24,9 @@ from flag_gems.utils import libentry, libtuner
 
 logger = logging.getLogger(__name__)
 
+# Hardware limit of the second (K) launch-grid axis on this backend.
+_K_GRID_LIMIT = 255
+
 
 def keep(conf):
     BLOCK_M = conf.kwargs["BLOCK_M"]
@@ -213,6 +216,57 @@ def log_softmax_backward_n1_kernel(
     tl.store(in_grad_ptr + offsets, in_grad, mask=mask)
 
 
+@libentry()
+@triton.jit
+def log_softmax_backward_persistent_k_kernel(
+    out_ptr,
+    out_grad_ptr,
+    in_grad_ptr,
+    M,
+    N,
+    K,
+    K_GRID: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Persistent-K variant of the two-pass backward for large non-inner K.
+
+    ``log_softmax_backward_kernel`` maps one program to (row tile, one k plane),
+    so its launch grid is ``(cdiv(M, BLOCK_M), K)``; the second axis exceeds the
+    255 hardware limit of this backend as soon as the trailing size K is larger
+    than that, and the launch fails with ``grid.y`` OutOfResources.  Here the K
+    axis is folded into a loop, so the grid stays ``(cdiv(M, BLOCK_M), K_GRID)``
+    while every program still walks a set of k planes with the same two-pass
+    algorithm (row sum of grad_output, then the element-wise update).
+    """
+    pid_m = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    m_offset = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    m_ok = m_offset[:, None] < M
+
+    for k in range(pid_k, K, K_GRID):
+        scale = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        for start_n in range(0, N, BLOCK_N):
+            n_offset = start_n + tl.arange(0, BLOCK_N)
+            offsets = m_offset[:, None] * N * K + n_offset[None, :] * K + k
+            mask = m_ok & (n_offset[None, :] < N)
+            out_grad = tl.load(out_grad_ptr + offsets, mask=mask, other=0.0).to(
+                tl.float32
+            )
+            scale += tl.sum(out_grad, 1)
+
+        for start_n in range(0, N, BLOCK_N):
+            n_offset = start_n + tl.arange(0, BLOCK_N)
+            offsets = m_offset[:, None] * N * K + n_offset[None, :] * K + k
+            mask = m_ok & (n_offset[None, :] < N)
+            out = tl.load(out_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+            out_grad = tl.load(out_grad_ptr + offsets, mask=mask, other=0.0).to(
+                tl.float32
+            )
+            in_grad = out_grad - tl.exp(out) * scale[:, None]
+            tl.store(in_grad_ptr + offsets, in_grad, mask=mask)
+
+
 def log_softmax_out(self, dim, half_to_float=False, *, out):
     """Reuses the gcu400 online-softmax kernel to write out directly when K=1; K>1 keeps non_inner.
 
@@ -343,15 +397,16 @@ def select_fused_launch(N):
 
 def select_twopass_launch(N, dtype):
     """Picks the two-pass kernel row/column tile and warp count from reduction width and dtype."""
+    block_n = triton.next_power_of_2(N)
     if dtype == torch.float32:
-        return 8, min(triton.next_power_of_2(N), 8192), 4
-    # A 16-row column tile of fp16/bf16 reaches 131072 elements at N > 8192 and the
-    # compiler spills straight into 320KB of local memory (localTotalSize=327680),
-    # measuring 0.684x at N=65536. Capping the column tile at 4096 and raising
-    # num_warps to 8 gives 0.751x; N <= 8192 keeps the original setting so the
-    # already validated small widths are unaffected.
-    cap = 4096 if N > 8192 else 8192
-    return 16, min(triton.next_power_of_2(N), cap), 8
+        return 8, min(block_n, 4096), 8
+    # 16-bit rows up to 4096 wide: a tall row tile keeps the program count near the
+    # 48-SIP topology with no register spill.
+    if N <= 4096:
+        return 128, min(block_n, 512), 8
+    # A 16-row tile wider than 8192 elements spills to local memory; an 8-row tile
+    # with an 8192-wide column and num_warps=2 stays resident.
+    return 8, min(block_n, 8192), 2
 
 
 def select_forward_fused_launch(N, dtype):
@@ -426,11 +481,10 @@ def log_softmax_backward_out(grad_output, output, dim, input_dtype, *, out):
             )
         return _copy_back_if_needed(out, kernel_out)
 
-    # Single-pass fused path for rows that fit one tile (N <= 4096).
-    # Saves one full grad_output read: 4 global accesses -> 3.
-    # Tile size is chosen per N: small rows want more rows per program and
-    # fewer warps, wide rows want fewer rows to keep the tile in registers.
-    if K == 1 and N <= 4096:
+    # Single-pass fused path for rows that fit one tile: saves one full grad_output
+    # read (4 global accesses -> 3). For 16-bit rows wider than 1024 the register tile
+    # spills, so those go to the two-pass kernel instead; fp32 keeps the fused tile.
+    if K == 1 and N <= 4096 and (N <= 1024 or output.dtype == torch.float32):
         block_m, num_warps, block_n = select_fused_launch(N)
         grid = (triton.cdiv(M, block_m), K)
         with torch_device_fn.device(out.device):
@@ -441,6 +495,28 @@ def log_softmax_backward_out(grad_output, output, dim, input_dtype, *, out):
                 M,
                 N,
                 K,
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+                num_warps=num_warps,
+            )
+        return _copy_back_if_needed(out, kernel_out)
+
+    # The two-pass launch maps the K axis onto grid.y, whose hardware limit on
+    # this backend is 255: a non-inner reduction with a trailing size above that
+    # (e.g. (2, 3, 1024) reduced on dim=1) fails to launch, so the K axis is
+    # folded into the kernel loop instead.
+    if K > _K_GRID_LIMIT:
+        block_m, block_n, num_warps = select_twopass_launch(N, output.dtype)
+        grid = (triton.cdiv(M, block_m), _K_GRID_LIMIT)
+        with torch_device_fn.device(out.device):
+            log_softmax_backward_persistent_k_kernel[grid](
+                output,
+                grad_output,
+                kernel_out,
+                M,
+                N,
+                K,
+                K_GRID=_K_GRID_LIMIT,
                 BLOCK_M=block_m,
                 BLOCK_N=block_n,
                 num_warps=num_warps,
