@@ -502,7 +502,9 @@ def _put_sorted_add_kernel(
         hi = tl.where(left, hi, mid)
     length = tl.where(leader, last - lo + 1, 0)
     max_len = tl.max(length, axis=0)
-    if OUT.dtype.element_ty.is_floating():
+    if OUT.dtype.element_ty == tl.float64:
+        total = tl.full((ROWS,), 0, tl.float64)
+    elif OUT.dtype.element_ty.is_floating():
         total = tl.full((ROWS,), 0, tl.float32)
     else:
         total = tl.full((ROWS,), 0, tl.int64)
@@ -511,7 +513,7 @@ def _put_sorted_add_kernel(
         take = lane[None, :] < length[:, None]
         j = tl.where(take, lo[:, None] + lane[None, :], 0)
         src_idx = tl.load(PERM + j)
-        value = tl.load(SRC + src_idx).to(total.dtype.element_ty)
+        value = tl.load(SRC + src_idx).to(total.dtype)
         total += tl.sum(tl.where(take, value, 0), axis=1)
     dst = tl.where(leader, OUT + key, SINK)
     current = tl.load(dst)
