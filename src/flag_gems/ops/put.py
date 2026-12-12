@@ -484,40 +484,27 @@ def put_wrap_index_kernel(dst_ptr, src_ptr, numel, N, BLOCK_SIZE: tl.constexpr):
 
 
 @triton.jit
-def _put_sorted_add_kernel(
-    OUT, KEYS, PERM, SRC, SINK, N, STEPS: tl.constexpr, ROWS: tl.constexpr, TILE: tl.constexpr
-):
-    # One writer per distinct key, including runs spanning several programs.
-    pos = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
-    last = tl.minimum(pos, N - 1)
-    key = tl.load(KEYS + last)
-    after = tl.load(KEYS + tl.minimum(last + 1, N - 1))
-    leader = (pos < N) & ((pos == N - 1) | (key != after))
-    lo = tl.zeros((ROWS,), dtype=tl.int32)
-    hi = last.to(tl.int32)
-    for _ in tl.static_range(STEPS):
-        mid = (lo + hi) >> 1
-        left = tl.load(KEYS + mid) < key
-        lo = tl.where(left, mid + 1, lo)
-        hi = tl.where(left, hi, mid)
-    length = tl.where(leader, last - lo + 1, 0)
-    max_len = tl.max(length, axis=0)
-    if OUT.dtype.element_ty == tl.float64:
-        total = tl.full((ROWS,), 0, tl.float64)
-    elif OUT.dtype.element_ty.is_floating():
-        total = tl.full((ROWS,), 0, tl.float32)
-    else:
-        total = tl.full((ROWS,), 0, tl.int64)
-    for k in range(0, max_len, TILE):
-        lane = k + tl.arange(0, TILE)
-        take = lane[None, :] < length[:, None]
-        j = tl.where(take, lo[:, None] + lane[None, :], 0)
-        src_idx = tl.load(PERM + j)
-        value = tl.load(SRC + src_idx).to(total.dtype)
-        total += tl.sum(tl.where(take, value, 0), axis=1)
-    dst = tl.where(leader, OUT + key, SINK)
-    current = tl.load(dst)
-    tl.store(dst, tl.where(leader, current + total, 0))
+def _put_sorted_add_kernel(OUT, KEYS, PERM, SRC, N, BLOCK: tl.constexpr):
+    # Disjoint runs may be accumulated independently without double-counting.
+    start = tl.program_id(0)
+    key = tl.load(KEYS + start)
+    prev = tl.load(KEYS + tl.maximum(start - 1, 0))
+    if (start == 0) | (prev != key):
+        end = start + 1
+        while (end < N) & (tl.load(KEYS + tl.minimum(end, N - 1)) == key):
+            end += 1
+        if OUT.dtype.element_ty == tl.float64:
+            acc = tl.full((), 0, tl.float64)
+        elif OUT.dtype.element_ty.is_floating():
+            acc = tl.full((), 0, tl.float32)
+        else:
+            acc = tl.full((), 0, tl.int64)
+        for base in range(start, end, BLOCK):
+            offset = base + tl.arange(0, BLOCK)
+            p = tl.load(PERM + tl.minimum(offset, end - 1))
+            value = tl.load(SRC + p).to(acc.dtype)
+            acc += tl.sum(tl.where(offset < end, value, 0), axis=0)
+        tl.store(OUT + key, tl.load(OUT + key) + acc)
 
 
 def _put_sorted_add(out, index, src):
@@ -527,10 +514,7 @@ def _put_sorted_add(out, index, src):
     if keys[0].item() < 0 or keys[-1].item() >= out.numel():
         raise IndexError("put_(): index out of range")
     n = keys.numel()
-    scratch = torch.zeros((), device=out.device, dtype=out.dtype)
-    _put_sorted_add_kernel[(triton.cdiv(n, 32),)](
-        out, keys, perm, src, scratch, n, n.bit_length(), 32, 16, num_warps=4
-    )
+    _put_sorted_add_kernel[(n,)](out, keys, perm, src, n, BLOCK=64, num_warps=1)
 
 
 def _klx_accumulate(meta, data, index, source, elems_per_slot):
