@@ -586,8 +586,10 @@ def _put_scatter(out, index, source, accumulate):
         # Triton path cannot represent complex32 either. Reject it explicitly so
         # the failure matches ATen instead of silently routing through the FP16
         # real-view path.
+        # KLX's native dispatcher uses the CPU implementation for this dtype.
+        name = "take_put_cpu" if _VENDOR_NAME == "kunlunxin" else "put_cuda"
         raise NotImplementedError(
-            '"put_cuda" not implemented for ' f"'{_scalar_type_name(torch.complex32)}'"
+            f'"{name}" not implemented for ' f"'{_scalar_type_name(torch.complex32)}'"
         )
 
     if _VENDOR_NAME == "kunlunxin" and out.dtype == torch.complex64 and not accumulate:

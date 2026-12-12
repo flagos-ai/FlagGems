@@ -641,14 +641,23 @@ def test_put_complex32_rejected():
     # Native CUDA `put` has no ComplexHalf kernel. `complex32` used to be routed
     # through the FP16 real-view path, silently producing a result where ATen
     # raises; the two must agree on the exception type and message.
-    inp = torch.zeros(4, dtype=torch.complex32, device=flag_gems.device)
+    if flag_gems.vendor_name == "kunlunxin":
+        # Seed the components in FP16 because KLX zero_ cannot fill complex32.
+        inp = torch.view_as_complex(
+            torch.zeros((4, 2), dtype=torch.float16, device=flag_gems.device)
+        )
+        source = torch.view_as_complex(
+            torch.ones((1, 2), dtype=torch.float16, device=flag_gems.device)
+        )
+    else:
+        inp = torch.zeros(4, dtype=torch.complex32, device=flag_gems.device)
+        source = torch.ones(1, dtype=torch.complex32, device=flag_gems.device)
     index = torch.tensor([0], dtype=torch.int64, device=flag_gems.device)
-    source = torch.ones(1, dtype=torch.complex32, device=flag_gems.device)
 
     # Compare against the native call on the same device so the message and the
     # exception type are checked against the CUDA kernel, not the CPU fallback.
     with pytest.raises(NotImplementedError) as ref_err:
-        torch.put(inp.clone(), index, source)
+        torch.put(inp, index, source)
     with pytest.raises(NotImplementedError) as res_err:
         flag_gems.put(inp, index, source)
 
