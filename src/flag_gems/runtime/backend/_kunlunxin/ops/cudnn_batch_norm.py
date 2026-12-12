@@ -4,6 +4,10 @@ import torch
 
 from flag_gems.ops.cudnn_batch_norm import _validate
 
+from .isfinite import isfinite
+from .native_batch_norm import native_batch_norm
+from .where import where_self
+
 logger = logging.getLogger(__name__)
 
 
@@ -41,7 +45,7 @@ def _channel_anchor(input):
     """
     index = (0, slice(None)) + (0,) * (input.ndim - 2)
     anchor = input[index]
-    return torch.where(torch.isfinite(anchor), anchor, torch.zeros_like(anchor))
+    return where_self(isfinite(anchor), anchor, torch.zeros_like(anchor))
 
 
 def _cudnn_batch_norm_forward(
@@ -72,7 +76,7 @@ def _cudnn_batch_norm_forward(
     # autograd node may still reference).
     eager_running_mean = None if training else running_mean_flat
     eager_running_var = None if training else running_var_flat
-    out, save_mean, save_invstd = torch.ops.aten.native_batch_norm(
+    out, save_mean, save_invstd = native_batch_norm(
         centered,
         weight_flat,
         bias_flat,
@@ -93,7 +97,7 @@ def _cudnn_batch_norm_forward(
         # propagates them.  A non-finite channel mean therefore signals that
         # the true statistics are non-finite: force that channel's inverse
         # std and output to NaN (device-side, no host synchronisation).
-        bad_channel = ~torch.isfinite(save_mean)
+        bad_channel = ~isfinite(save_mean)
         save_invstd = save_invstd.masked_fill(bad_channel, float("nan"))
         out = out.masked_fill(
             bad_channel.reshape((1, channels) + (1,) * (input.ndim - 2)),
