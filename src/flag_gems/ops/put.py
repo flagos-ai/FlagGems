@@ -660,11 +660,33 @@ def _validate_put_args(out, index, source):
         )
 
 
+@triton.jit
+def _put_bounds_kernel(INDEX, INVALID, N, NUMEL, BLOCK: tl.constexpr):
+    off = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    valid = off < N
+    pos = tl.load(INDEX + off, mask=valid, other=0)
+    if tl.max((valid & ((pos < -NUMEL) | (pos >= NUMEL))).to(tl.int32), axis=0):
+        tl.store(INVALID, 1)
+
+
+def _check_klx_put_bounds(tensor, index):
+    # KLX native put reports a synchronous IndexError. A device-side Triton
+    # assert is a no-op on this compiler. Transfer only the validation flag.
+    if _VENDOR_NAME != "kunlunxin" or not tensor.numel() or not index.numel():
+        return
+    flat = index.contiguous().reshape(-1)
+    invalid = torch.zeros((), dtype=torch.int32, device=tensor.device)
+    _put_bounds_kernel[(triton.cdiv(flat.numel(), 1024),)](
+        flat, invalid, flat.numel(), tensor.numel(), BLOCK=1024
+    )
+    if invalid.item():
+        raise IndexError("put: index out of range")
+
+
 def put_impl(out, index, source, accumulate):
     # Validated up front so the GEMS path raises the same errors (and the same
     # exception types) as native instead of silently casting or racing on bad
     # inputs.
-    _validate_put_args(out, index, source)
 
     # `index` and `source` are read in row-major flatten order, so flatten them to
     # 1-D contiguous buffers (copying only when they are not already) and the
@@ -697,6 +719,8 @@ def _check_same_device(self, index, source, out=None):
 def put(self, index, source, accumulate=False):
     logger.debug("GEMS PUT")
     _check_same_device(self, index, source)
+    _validate_put_args(self, index, source)
+    _check_klx_put_bounds(self, index)
 
     # `empty_like` mirrors `self`'s layout when `self` is dense and falls back to
     # row-major otherwise, which is exactly what ATen's `put` returns in each case.
@@ -730,6 +754,8 @@ def put_out(self, index, source, accumulate=False, *, out=None):
     assert (
         has_internal_overlapping(out) != MemOverlap.Yes
     ), "Unsupported operation: trying to inplace write to an internally overlapping tensor."
+
+    _check_klx_put_bounds(self, index)
 
     # `out` must match `self`; copy self into out first if they are different.
     if out is not self:

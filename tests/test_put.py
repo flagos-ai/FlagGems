@@ -232,6 +232,15 @@ def test_put_index_out_of_range(numel, bad_offset, negative, accumulate):
     if flag_gems.vendor_name in {"mthreads", "metax", "iluvatar"}:
         pytest.skip("native put has no target-device trap for invalid indices")
     bad = -numel - 1 - bad_offset if negative else numel + bad_offset
+    if flag_gems.vendor_name == "kunlunxin":
+        # Native KLX raises IndexError on the call itself, before synchronize().
+        inp = torch.randn(numel, dtype=torch.float32, device=flag_gems.device)
+        index = torch.tensor([0, bad], dtype=torch.int64, device=inp.device)
+        source = torch.randn(2, dtype=inp.dtype, device=inp.device)
+        for op in (torch.put, flag_gems.put):
+            with pytest.raises(IndexError, match="out of range"):
+                op(inp, index, source, accumulate=accumulate)
+        return
     code = textwrap.dedent(f"""
         import torch
         import flag_gems
