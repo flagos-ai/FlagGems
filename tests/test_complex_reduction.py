@@ -116,7 +116,9 @@ def test_complex_reduction_cast_before_reduce(name, source_dtype, dtype):
     entry = name + "_dim"
     with utils.scoped_reduction_registration(entry):
         actual = getattr(torch, name)(x, dim=1, dtype=dtype)
-    torch.testing.assert_close(actual.cpu(), expected)
+    utils.gems_assert_close(
+        actual.cpu(), expected, expected.dtype, torch_tolerances=(None, None)
+    )
 
 
 @pytest.mark.parametrize("name", ["sum", "mean", "prod"])
