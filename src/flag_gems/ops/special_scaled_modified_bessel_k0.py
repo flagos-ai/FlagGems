@@ -46,6 +46,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as runtime_device
+
 logger = logging.getLogger(__name__)
 
 try:  # Triton >= 3.0 canonical path
@@ -155,7 +157,10 @@ def _bessel_k0e(w):
     rs = _ld.rsqrt(w)
     z = 4.0 * (rs * rs) - 1.0
     large = _poly(z, _CB, 9) * rs
-    return tl.where(w > 2.0, large, small)
+    result = tl.where(w > 2.0, large, small)
+    # K0e(+inf) = 0, but MUSA's libdevice rsqrt(+inf) returns NaN instead of
+    # 0, so pin the infinite endpoint instead of relying on the large branch.
+    return tl.where(w == float("inf"), 0.0, result)
 
 
 @triton.jit
@@ -478,8 +483,11 @@ def special_scaled_modified_bessel_k0(x, *, out=None):
     logger.debug("GEMS SPECIAL_SCALED_MODIFIED_BESSEL_K0")
     if not isinstance(x, torch.Tensor):
         raise TypeError("special_scaled_modified_bessel_k0: x must be a Tensor")
-    if x.device.type != "cuda":
-        raise RuntimeError("special_scaled_modified_bessel_k0 requires a CUDA tensor")
+    if x.device.type != runtime_device.name:
+        raise RuntimeError(
+            "special_scaled_modified_bessel_k0 requires a tensor on the active "
+            "accelerator backend"
+        )
     if x.dtype not in _SUPPORTED_INPUT_DTYPES:
         # Unsupported half / bfloat16 / float8 / complex inputs are rejected
         # with the same message the native kernel raises.
