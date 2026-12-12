@@ -45,6 +45,8 @@ from flag_gems.ops.chain_matmul import _schedule
 from flag_gems.runtime import torch_device_fn
 from flag_gems.runtime.backend._kunlunxin.ops.mm import mm, mm_kernel, mm_out
 
+from .copy import copy_
+
 logger = logging.getLogger(__name__)
 
 # Square-node tile overrides: (BLOCK_M, BLOCK_N, BLOCK_K, num_warps,
@@ -124,7 +126,7 @@ def _node(a, b, out):
 
 def _copy_into(src, out):
     # Native strided copy engine (not overridden by gems), like mm_out uses.
-    torch.ops.aten._copy_from(src, out, False)
+    copy_(out, src)
     return out
 
 
