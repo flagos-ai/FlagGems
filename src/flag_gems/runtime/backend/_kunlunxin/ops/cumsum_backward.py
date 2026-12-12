@@ -82,12 +82,20 @@ _PAD_G = 128
 _TRIL_CACHE = {}
 
 
+@triton.jit
+def _fill_lower_triangle(out_ptr, width: tl.constexpr, BLOCK: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    values = offsets // width >= offsets % width
+    tl.store(out_ptr + offsets, values, mask=offsets < width * width)
+
+
 def _tril_ones(g, device, dtype):
     """Ones on and below the diagonal, cached per (width, device, dtype)."""
     key = (g, device, dtype)
     u = _TRIL_CACHE.get(key)
     if u is None:
-        u = torch.tril(torch.ones(g, g, dtype=dtype, device=device))
+        u = torch.empty((g, g), dtype=dtype, device=device)
+        _fill_lower_triangle[(triton.cdiv(g * g, 256),)](u, g, BLOCK=256)
         _TRIL_CACHE[key] = u
     return u
 
