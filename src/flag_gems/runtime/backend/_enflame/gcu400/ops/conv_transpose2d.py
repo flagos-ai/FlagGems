@@ -521,59 +521,123 @@ def _conv_transpose2d_tiled_dot_transposed(
         (n < batch_size) & (compact_h < height_limit) & (compact_w < width_limit)
     )
 
-    for kh in tl.static_range(0, weight_height):
-        if kh % stride_height == height_residue:
+    if weight_height * weight_width >= 17:
+        # Step taps by stride from the residue offset; tail taps are masked.
+        for khk in tl.static_range(
+            0, (weight_height + stride_height - 1) // stride_height
+        ):
+            kh = height_residue + khk * stride_height
             ih_offset = (residue_h + padding_height - kh) // stride_height
             valid_h = (
                 base_valid
+                & (kh < weight_height)
                 & (compact_h >= -ih_offset)
                 & (compact_h < input_height - ih_offset)
             )
             ih = compact_h + ih_offset
-            for kw in tl.static_range(0, weight_width):
-                if kw % stride_width == width_residue:
-                    iw_offset = (residue_w + padding_width - kw) // stride_width
-                    valid = (
-                        valid_h
-                        & (compact_w >= -iw_offset)
-                        & (compact_w < input_width - iw_offset)
+            for kwk in tl.static_range(
+                0, (weight_width + stride_width - 1) // stride_width
+            ):
+                kw = width_residue + kwk * stride_width
+                iw_offset = (residue_w + padding_width - kw) // stride_width
+                valid = (
+                    valid_h
+                    & (kw < weight_width)
+                    & (compact_w >= -iw_offset)
+                    & (compact_w < input_width - iw_offset)
+                )
+                iw = compact_w + iw_offset
+                for ci_base in range(ci_blocks):
+                    ci = ci_base * BLOCK_CI + tl.arange(0, BLOCK_CI)
+                    input_offsets = (
+                        (n[None, :] * input_channels + ci[:, None]) * input_height
+                        + ih[None, :]
+                    ) * input_width + iw[None, :]
+                    weight_offsets = (
+                        (ci[None, :] * output_channels + co[:, None]) * weight_height
+                        + kh
+                    ) * weight_width + kw
+                    input_mask = valid[None, :] & (ci[:, None] < input_channels)
+                    weight_mask = (ci[None, :] < input_channels) & valid_co[:, None]
+                    input_block = tl.load(
+                        input_pointer + input_offsets,
+                        mask=input_mask,
+                        other=0.0,
                     )
-                    iw = compact_w + iw_offset
-                    for ci_base in range(ci_blocks):
-                        ci = ci_base * BLOCK_CI + tl.arange(0, BLOCK_CI)
-                        input_offsets = (
-                            (n[None, :] * input_channels + ci[:, None]) * input_height
-                            + ih[None, :]
-                        ) * input_width + iw[None, :]
-                        weight_offsets = (
-                            (ci[None, :] * output_channels + co[:, None])
-                            * weight_height
-                            + kh
-                        ) * weight_width + kw
-                        input_mask = valid[None, :] & (ci[:, None] < input_channels)
-                        weight_mask = (ci[None, :] < input_channels) & valid_co[:, None]
-                        input_block = tl.load(
-                            input_pointer + input_offsets,
-                            mask=input_mask,
-                            other=0.0,
+                    weight_block = tl.load(
+                        weight_pointer + weight_offsets,
+                        mask=weight_mask,
+                        other=0.0,
+                    )
+                    if upcast_fp32:
+                        acc += tl.dot(
+                            weight_block.to(tl.float32),
+                            input_block.to(tl.float32),
+                            input_precision=_DOT_PRECISION,
                         )
-                        weight_block = tl.load(
-                            weight_pointer + weight_offsets,
-                            mask=weight_mask,
-                            other=0.0,
+                    else:
+                        acc += tl.dot(
+                            weight_block,
+                            input_block,
+                            input_precision=_DOT_PRECISION,
                         )
-                        if upcast_fp32:
-                            acc += tl.dot(
-                                weight_block.to(tl.float32),
-                                input_block.to(tl.float32),
-                                input_precision=_DOT_PRECISION,
+    else:
+        for kh in tl.static_range(0, weight_height):
+            if kh % stride_height == height_residue:
+                ih_offset = (residue_h + padding_height - kh) // stride_height
+                valid_h = (
+                    base_valid
+                    & (compact_h >= -ih_offset)
+                    & (compact_h < input_height - ih_offset)
+                )
+                ih = compact_h + ih_offset
+                for kw in tl.static_range(0, weight_width):
+                    if kw % stride_width == width_residue:
+                        iw_offset = (residue_w + padding_width - kw) // stride_width
+                        valid = (
+                            valid_h
+                            & (compact_w >= -iw_offset)
+                            & (compact_w < input_width - iw_offset)
+                        )
+                        iw = compact_w + iw_offset
+                        for ci_base in range(ci_blocks):
+                            ci = ci_base * BLOCK_CI + tl.arange(0, BLOCK_CI)
+                            input_offsets = (
+                                (n[None, :] * input_channels + ci[:, None])
+                                * input_height
+                                + ih[None, :]
+                            ) * input_width + iw[None, :]
+                            weight_offsets = (
+                                (ci[None, :] * output_channels + co[:, None])
+                                * weight_height
+                                + kh
+                            ) * weight_width + kw
+                            input_mask = valid[None, :] & (ci[:, None] < input_channels)
+                            weight_mask = (ci[None, :] < input_channels) & valid_co[
+                                :, None
+                            ]
+                            input_block = tl.load(
+                                input_pointer + input_offsets,
+                                mask=input_mask,
+                                other=0.0,
                             )
-                        else:
-                            acc += tl.dot(
-                                weight_block,
-                                input_block,
-                                input_precision=_DOT_PRECISION,
+                            weight_block = tl.load(
+                                weight_pointer + weight_offsets,
+                                mask=weight_mask,
+                                other=0.0,
                             )
+                            if upcast_fp32:
+                                acc += tl.dot(
+                                    weight_block.to(tl.float32),
+                                    input_block.to(tl.float32),
+                                    input_precision=_DOT_PRECISION,
+                                )
+                            else:
+                                acc += tl.dot(
+                                    weight_block,
+                                    input_block,
+                                    input_precision=_DOT_PRECISION,
+                                )
 
     oh = compact_h * stride_height + residue_h
     ow = compact_w * stride_width + residue_w
@@ -1549,10 +1613,16 @@ def _select_conv_transpose2d_transposed_schedule(
     widening it only costs DSM.  BLOCK_CO follows the output channel count
     (measured: CO=64 wants BLOCK_CO=64, CO=32 wants BLOCK_CO=32).
     """
-    block_nhw, block_ci, num_warps = 128, 32, 8
-    output_channels_pow2 = _next_pow2(output_channels)
-    block_co = 64 if output_channels_pow2 >= 64 else 32
-    block_co = min(block_co, output_channels_pow2)
+    if weight_height * weight_width >= 17:
+        # 512 keeps the branchless 9-tap staging under the 917504B DSM budget.
+        return 512, 16, 16, 4
+    block_ci, num_warps = 32, 8
+    if input_dtype is torch.float32:
+        block_nhw = 128
+        block_co = 64 if _next_pow2(output_channels) >= 64 else 32
+    else:
+        block_nhw = 512
+        block_co = min(32, _next_pow2(output_channels))
     return block_nhw, block_ci, block_co, num_warps
 
 
@@ -1612,7 +1682,13 @@ def _conv_transpose2d_direct(
     # the machine: on tiny outputs (1x32x32x32, 32K elements) it measures 1.25x
     # slower on fp16 and 1.8x slower on fp32 than the narrow non-transposed
     # schedule, which puts 32 CTAs on the same work.
-    use_transposed_dot = weight_height * weight_width <= 9 and output.numel() >= 65536
+    use_transposed_dot = (
+        weight_height * weight_width <= 9
+        or (
+            weight_height * weight_width >= 17
+            and input.dtype in _TRITON_DIRECT_LOWP_DTYPES
+        )
+    ) and output.numel() >= 65536
     if use_transposed_dot:
         (
             block_nhw,

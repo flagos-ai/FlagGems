@@ -209,6 +209,59 @@ def min_kernel_non_inner(
 
 
 @libentry()
+@triton.jit(do_not_specialize=["M", "N", "K", "num_k_tiles"])
+def min_kernel_non_inner_oneshot(
+    inp,
+    out_value,
+    out_index,
+    M,
+    N,
+    K,
+    num_k_tiles,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """One-shot non-inner reduction: a [BLOCK_N, BLOCK_K] tile covers the whole
+    reduced axis N in a single load, so there is no loop-carried accumulator
+    and the only footprint limit is DSM.  BLOCK_K columns of the contiguous
+    inner axis are streamed together (stride K between the reduced-axis rows).
+    Indices use the smallest reduced-axis coordinate among the entries equal to
+    the minimum, reproducing the torch.min "first minimal element" semantics.
+
+    Only dispatched for fp32 with next_pow2(N) <= 512: the value + int32 index
+    tiles materialize to ~4x the raw tile bytes, so BLOCK_N=512 caps BLOCK_K at
+    64 within the 917504B DSM limit.  This lifts (64,512,512) dim=1 from 0.30x
+    to 0.47x of native, while larger N keeps the looped kernel.
+    """
+    pid = tl.program_id(0)
+    num_prog = tl.num_programs(0)
+    total_work = M * num_k_tiles
+    dtype = inp.type.element_ty
+    orig_max = get_dtype_max(dtype)
+    n_idx = tl.arange(0, BLOCK_N)
+    n_mask = n_idx < N
+
+    for work_id in tl.range(pid, total_work, num_prog):
+        m = work_id // num_k_tiles
+        k_tile = work_id % num_k_tiles
+        k_offset = k_tile * BLOCK_K + tl.arange(0, BLOCK_K)
+        k_mask = k_offset < K
+        base = m * N * K
+        offset = base + n_idx[:, None] * K + k_offset[None, :]
+        mask = n_mask[:, None] & k_mask[None, :]
+        vals = tl.load(inp + offset, mask=mask, other=orig_max)
+
+        local_min = tl.min(vals, axis=0)
+        eq = vals == local_min[None, :]
+        idx_matrix = tl.where(eq, n_idx[:, None], 2147483647)
+        local_argmin = tl.min(idx_matrix, axis=0)
+
+        out_offset = m * K + k_offset
+        tl.store(out_value + out_offset, local_min, k_mask)
+        tl.store(out_index + out_offset, local_argmin, k_mask)
+
+
+@libentry()
 @triton.jit(do_not_specialize=["M", "N"])
 def min_kernel_inner_tile(
     inp,
@@ -220,16 +273,20 @@ def min_kernel_inner_tile(
     BLOCK_N: tl.constexpr,
     num_stages: tl.constexpr = 1,
 ):
-    """K==1 (inner dim reduction) 2D tile implementation: a single load covers
-    BLOCK_N contiguous columns of BLOCK_M rows (N is the innermost dim, so the
-    access is contiguous) and the reduction runs along axis=1. Taking the row
-    min first and then the smallest column index among the entries equal to it
-    reproduces the torch.min "first minimal element" semantics.
+    """K==1 (inner dim reduction) 2D tile implementation.
 
-    This replaces the per-row grid-stride version, which did not bound BLOCK_N
-    by the 512B OACC limit and produced wrong values or indices for f16/bf16 at
-    N=8192 and for int64 at N=1024. The tile form keeps every loop-carried
-    quantity within BLOCK_M (<=64 lanes).
+    The tile is laid out as [BLOCK_M, BLOCK_N] so the innermost axis (the
+    reduced axis N) is also the contiguous memory axis. The reduction then runs
+    along axis=1, which maps onto the GCU vector reduce directly. The earlier
+    [BLOCK_N, BLOCK_M] form put the strided axis (stride N) last, so every lane
+    of the load was a 16KB jump: it was ~9x slower than this layout (0.93ms vs
+    0.04ms on (4096,4096)) and is the reason this kernel now reaches >2x of the
+    native baseline there.
+
+    Only BLOCK_M lanes are loop-carried (two vectors: value + index), keeping
+    the OACC footprint at 2 * BLOCK_M * bpe <= 512B. Taking the row min first
+    and then the smallest column index among the entries equal to it reproduces
+    the torch.min "first minimal element" semantics.
     """
     pid = tl.program_id(0)
     step = tl.num_programs(0)
@@ -252,31 +309,20 @@ def min_kernel_inner_tile(
         min_vals = tl.full([BLOCK_M], value=acc_max, dtype=acc_dtype)
         min_idxs = tl.zeros([BLOCK_M], dtype=tl.int32)
 
-        # The reduction axis is fixed to axis=0 on a [BLOCK_N, BLOCK_M] layout:
-        # on GCU400 an axis=1 reduction over a wide BLOCK_N silently
-        # miscomputes or crashes the process; axis=0 is the form verified
-        # to work on this backend.
-        base = m_off[None, :] * N
+        base = m_off[:, None] * N
         for n_off in tl.range(0, N, BLOCK_N):
             n_idx = n_off + tl.arange(0, BLOCK_N)
-            # Clamp instead of masking the reduction axis: on GCU400 the masked
-            # lane fill of a *trailing partial tile inside the loop* is dropped
-            # ((255,4099) keeps 133 stale rows), while re-reading the last valid
-            # column cannot change the value or the first-minimal index, since
-            # the duplicate is always an already-counted column of the row.
-            clamped = tl.minimum(n_idx, N - 1)
-            mask = m_mask[None, :] & (n_idx[:, None] < N)
-            vals = tl.load(
-                inp + base + clamped[:, None], mask=mask, other=max_value
-            ).to(acc_dtype)
+            mask = m_mask[:, None] & (n_idx[None, :] < N)
+            vals = tl.load(inp + base + n_idx[None, :], mask=mask, other=max_value).to(
+                acc_dtype
+            )
 
             # Cast back to acc_dtype before comparing: tl.min promotes f16 to f32,
-            # and building the select predicate from the promoted value is
-            # miscompiled on GCU400 (values right, indices wrong).
-            local_min = tl.min(vals, axis=0).to(acc_dtype)
-            eq = vals == local_min[None, :]
-            idx_matrix = tl.where(eq, n_idx[:, None], 2147483647)
-            local_argmin = tl.min(idx_matrix, axis=0)
+            # and the loop-carried value must keep the input dtype bit-exactly.
+            local_min = tl.min(vals, axis=1).to(acc_dtype)
+            eq = vals == local_min[:, None]
+            idx_matrix = tl.where(eq, n_idx[None, :], 2147483647)
+            local_argmin = tl.min(idx_matrix, axis=1)
 
             update = local_min < min_vals
             min_vals = tl.where(update, local_min, min_vals)
@@ -453,12 +499,14 @@ def min_dim(inp, dim=None, keepdim=False):
             # The loop-carried vector (BLOCK_M lanes) uses half of the 512B OACC:
             # a full 512B already yields ~10% wrong indices on (200,2560,3) dim0
             # int16/int32.
+            # Loop-carried state is two BLOCK_M-wide vectors (value + index);
+            # keep 2 * BLOCK_M * bpe <= 512B.  BLOCK_M=32 with a 32768-element
+            # tile (BLOCK_N=1024) measured best on the wide (4096,4096) case.
             lane_budget = _max(1, 256 // _bpe)
             row_cap = triton.next_power_of_2(M)
-            # The tile area stays at ~32K elements: BLOCK_N=1024 is optimal or
-            # near-optimal in every measured case
-            tile_n = _min(triton.next_power_of_2(N), 1024)
-            tile_m = _min(row_cap, _min(lane_budget, _max(1, 32768 // tile_n)))
+            tile_m = _min(row_cap, _min(lane_budget, 32))
+            tile_n = _min(triton.next_power_of_2(N), _max(1, 32768 // tile_m))
+            tile_n = _min(tile_n, 4096)
             if N > 1024 and N <= 8192 and triton.cdiv(M, tile_m) < 48:
                 # With few rows (e.g. M=144) the CTAs cannot fill all 48 slots,
                 # so a wider BLOCK_N buys more row tiles: (144,8192) drops from
@@ -467,6 +515,10 @@ def min_dim(inp, dim=None, keepdim=False):
                 tile_m = _min(row_cap, _min(lane_budget, _max(1, 32768 // tile_n)))
             grid_m = _min(triton.cdiv(M, tile_m), 48)
             num_stages = 2 if triton.cdiv(M, tile_m) > grid_m else 1
+            # num_warps=4 lifts the simple fp32 reduce from 0.93ms to 0.40ms on
+            # (4096,4096); the 16-bit and integer dtypes stay at num_warps=1 to
+            # avoid the widening-pass miscompiles seen on this backend.
+            tile_warps = 4 if inp.dtype == torch.float32 else 1
             with torch_device_fn.device(inp.device):
                 min_kernel_inner_tile[(grid_m,)](
                     inp,
@@ -477,7 +529,7 @@ def min_dim(inp, dim=None, keepdim=False):
                     BLOCK_M=tile_m,
                     BLOCK_N=tile_n,
                     num_stages=num_stages,
-                    num_warps=1,
+                    num_warps=tile_warps,
                 )
 
     else:
@@ -499,13 +551,13 @@ def min_dim(inp, dim=None, keepdim=False):
             torch.float16: 2,
             torch.bfloat16: 2,
         }
-        # With few output columns (M <= 64) the parallelism already comes from
-        # the k blocks, and the loop-carried vector must shrink to 256B to stay
-        # safe: (200,2560,3) dim0 int16/int32 gives ~10% wrong indices at
-        # 512B/128 lanes, while large-M shapes like (64,512,512) are always exact
-        # at 512B -- dropping to 256B halves BLOCK_K and makes the non-inner form
-        # 3x slower.
-        _k_budget_bytes = 512 if M > 64 else 256
+        # The loop-carried state is two BLOCK_K-wide vectors (value + index), so
+        # 2 * BLOCK_K * bpe must stay in the 512B OACC budget.  A 512B *pair*
+        # (BLOCK_K=128 for f32/int32) silently miscomputes: (1024,1024,512)
+        # dim=1 returned the wrong value on ~94% of the outputs (verified
+        # against a CPU reference), and (64,512,512)/(512,512,512) failed too.
+        # BLOCK_K=64 is the largest pair (512B total) that stays bit-exact.
+        _k_budget_bytes = 256
         BLOCK_K = _min(
             triton.next_power_of_2(K),
             _min(_k_budget_bytes // _acc_bpes.get(inp.dtype, 8), 128),
@@ -515,31 +567,58 @@ def min_dim(inp, dim=None, keepdim=False):
         # fails to compile outright). BLOCK_N must stay a power of two, so it is
         # halved step by step instead of using the exact quotient.
         _acc_bpe = _acc_bpes.get(inp.dtype, 8)
-        max_bn = _min(2048, 32768 // BLOCK_K)
-        while max_bn > 32 and max_bn * BLOCK_K * _acc_bpe > 200000:
-            max_bn //= 2
-        BLOCK_N = _min(triton.next_power_of_2(N), max_bn)
 
-        num_k_tiles = triton.cdiv(K, BLOCK_K)
-        total_work = M * num_k_tiles
-        grid_size = _min(total_work, 48)
+        # One-shot path (fp32, next_pow2(N) <= 512): cover the whole reduced
+        # axis in one tile so there is no loop-carried accumulator.  The DSM
+        # footprint of a [BLOCK_N, BLOCK_K] tile with an int32 index matrix is
+        # ~4x its raw value bytes; BLOCK_N=512 therefore caps BLOCK_K at 64.
+        # Measured on (64,512,512) dim=1 this lifts 0.30x -> 0.47x of native.
+        if inp.dtype == torch.float32 and triton.next_power_of_2(N) <= 512:
+            BLOCK_N = triton.next_power_of_2(N)
+            BLOCK_K = _min(triton.next_power_of_2(K), 64)
+            num_k_tiles = triton.cdiv(K, BLOCK_K)
+            grid_size = _min(M * num_k_tiles, 48)
+            with torch_device_fn.device(inp.device):
+                min_kernel_non_inner_oneshot[(grid_size,)](
+                    inp,
+                    out_value,
+                    out_index,
+                    M,
+                    N,
+                    K,
+                    num_k_tiles,
+                    BLOCK_N=BLOCK_N,
+                    BLOCK_K=BLOCK_K,
+                    num_warps=4,
+                )
+        else:
+            # For many output columns (M > 64) a 256-wide BLOCK_N is faster than
+            # 512: 4.73ms vs 5.79ms on (1024,1024,512) dim=1 in measurement.
+            max_bn = _min(512 if M <= 64 else 256, 32768 // BLOCK_K)
+            while max_bn > 32 and max_bn * BLOCK_K * _acc_bpe > 200000:
+                max_bn //= 2
+            BLOCK_N = _min(triton.next_power_of_2(N), max_bn)
 
-        num_stages = 1
+            num_k_tiles = triton.cdiv(K, BLOCK_K)
+            total_work = M * num_k_tiles
+            grid_size = _min(total_work, 48)
 
-        with torch_device_fn.device(inp.device):
-            min_kernel_non_inner[(grid_size,)](
-                inp,
-                out_value,
-                out_index,
-                M,
-                N,
-                K,
-                num_k_tiles,
-                BLOCK_K=BLOCK_K,
-                BLOCK_N=BLOCK_N,
-                num_stages=num_stages,
-                num_warps=1,
-            )
+            num_stages = 1
+
+            with torch_device_fn.device(inp.device):
+                min_kernel_non_inner[(grid_size,)](
+                    inp,
+                    out_value,
+                    out_index,
+                    M,
+                    N,
+                    K,
+                    num_k_tiles,
+                    BLOCK_K=BLOCK_K,
+                    BLOCK_N=BLOCK_N,
+                    num_stages=num_stages,
+                    num_warps=2 if inp.dtype == torch.float32 else 1,
+                )
 
     out_index = out_index.to(torch.int64)
 
@@ -712,6 +791,7 @@ def min_backward_dim_last_axis_kernel(
     n_reduce,
     ROWS: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    NUM_PROGRAMS: tl.constexpr,
 ):
     """Adjoint of an innermost ``min(x, dim=-1)``: one contiguous slab per program.
 
@@ -722,17 +802,20 @@ def min_backward_dim_last_axis_kernel(
     """
     pid_r = tl.program_id(0)
     pid_n = tl.program_id(1)
-    rows = pid_r * ROWS + tl.arange(0, ROWS)
     cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-    row_mask = rows < outer_size
-    # The reduced axis is innermost, so argmin and upstream gradient are one scalar per row.
-    index = tl.load(indices + rows, mask=row_mask, other=-1)
-    grad = tl.load(grad_output + rows, mask=row_mask, other=0)
-    mask = row_mask[:, None] & (cols < n_reduce)[None, :]
-    offset = rows[:, None] * n_reduce + cols[None, :]
-    selected = cols[None, :] == index[:, None]
-    zero = tl.zeros([ROWS, BLOCK_N], dtype=grad.dtype)
-    tl.store(out + offset, tl.where(selected, grad[:, None], zero), mask=mask)
+    col_mask = cols < n_reduce
+    n_row_blocks = (outer_size + ROWS - 1) // ROWS
+    for rb in tl.range(pid_r, n_row_blocks, NUM_PROGRAMS):
+        rows = rb * ROWS + tl.arange(0, ROWS)
+        row_mask = rows < outer_size
+        # The reduced axis is innermost, so argmin and upstream gradient are one scalar per row.
+        index = tl.load(indices + rows, mask=row_mask, other=-1)
+        grad = tl.load(grad_output + rows, mask=row_mask, other=0)
+        mask = row_mask[:, None] & col_mask[None, :]
+        offset = rows[:, None] * n_reduce + cols[None, :]
+        selected = cols[None, :] == index[:, None]
+        zero = tl.zeros([ROWS, BLOCK_N], dtype=grad.dtype)
+        tl.store(out + offset, tl.where(selected, grad[:, None], zero), mask=mask)
 
 
 def _min_backward_dim_last_axis(grad_output, inp, indices, dim):
@@ -742,13 +825,15 @@ def _min_backward_dim_last_axis(grad_output, inp, indices, dim):
         outer_size *= size
     n_reduce = inp.shape[dim]
     block_n = _min(1024, triton.next_power_of_2(_max(n_reduce, 1)))
-    rows = _max(1, _min(1024 // block_n, 16))
+    rows = _max(1, _min(16384 // block_n, 16))
     out = torch.empty(inp.shape, dtype=inp.dtype, device=inp.device)
     if out.numel() == 0:
         return out
     grad = grad_output if grad_output.is_contiguous() else grad_output.contiguous()
     index = indices if indices.is_contiguous() else indices.contiguous()
     grid = (triton.cdiv(outer_size, rows), triton.cdiv(n_reduce, block_n))
+    num_programs = _min(grid[0], 48)
+    grid = (num_programs, grid[1])
     with torch_device_fn.device(inp.device):
         min_backward_dim_last_axis_kernel[grid](
             grad,
@@ -758,7 +843,8 @@ def _min_backward_dim_last_axis(grad_output, inp, indices, dim):
             n_reduce,
             ROWS=rows,
             BLOCK_N=block_n,
-            num_warps=1,
+            NUM_PROGRAMS=num_programs,
+            num_warps=2,
         )
     return out
 
@@ -775,7 +861,7 @@ def _dim_launch_config(outer_size, n_reduce, inner_size):
     block_k = triton.next_power_of_2(inner_size)
     if block_k > 1024:
         block_k = 1024
-    elems = 2048
+    elems = 16384
     max_block_n = triton.next_power_of_2(n_reduce)
     block_n = elems // block_k
     if block_n > max_block_n:

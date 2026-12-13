@@ -270,33 +270,48 @@ def _attn_nomax_step(
     stride_k_headsize,
     stride_v_seqlen,
     stride_v_headsize,
+    KV_CTX,
     BLOCK_N: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
     MASKED: tl.constexpr,
     DEFER_SUM: tl.constexpr,
     PV_F32: tl.constexpr,
 ):
     offs_n = tl.arange(0, BLOCK_N)
     pos = start_n + offs_n
-    key = tl.load(
-        k_base + offs_d[:, None] * stride_k_headsize + pos[None, :] * stride_k_seqlen
+    k_bp = tl.make_block_ptr(
+        base=k_base,
+        shape=(KV_CTX, HEAD_DIM),
+        strides=(stride_k_seqlen, stride_k_headsize),
+        offsets=(start_n, 0),
+        block_shape=(BLOCK_N, HEAD_DIM),
+        order=(1, 0),
+    )
+    key = tl.trans(tl.load(k_bp))
+    value = tl.load(
+        tl.make_block_ptr(
+            base=v_base,
+            shape=(KV_CTX, HEAD_DIM),
+            strides=(stride_v_seqlen, stride_v_headsize),
+            offsets=(start_n, 0),
+            block_shape=(BLOCK_N, HEAD_DIM),
+            order=(1, 0),
+        )
     )
     qk = tl.dot(query, key, allow_tf32=False)
     # Scale the fp32 logits (as ATen's math backend does).  Folding the scale
     # into Q instead rounds Q in the input dtype (bf16/fp16), which was enough
     # error to flip the final bf16/fp16 rounding on a few elements per tile.
-    qk = qk * (sm_scale * 1.44269504)
+    qk = qk * sm_scale
     if MASKED:
-        # exp2(-inf) == 0, so the causal mask needs no later fixup and the
+        # exp(-inf) == 0, so the causal mask needs no later fixup and the
         # deferred row sum stays exact.
         qk = tl.where(offs_m[:, None] >= pos[None, :], qk, -float("inf"))
-    p = tl.math.exp2(qk)
+    p = tl.exp(qk)
     if DEFER_SUM:
         p_sum = p_sum + p
     else:
         l_i += tl.sum(p, 1)
-    value = tl.load(
-        v_base + pos[:, None] * stride_v_seqlen + offs_d[None, :] * stride_v_headsize
-    )
     if PV_F32:
         # HEAD_DIM < 128 (dispatched: 64).  The 16-bit tl.dot whose N axis is
         # only 64 wide compiles to ~13.7 TFLOPS on GCU400 while the same-shape
@@ -358,6 +373,7 @@ def _attn_nomax_rowblock(
     CAUSAL: tl.constexpr,
     LSE_BASE_E: tl.constexpr,
     PV_F32: tl.constexpr,
+    Q_GT_KV: tl.constexpr,
 ):
     offs_m = start_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_d = tl.arange(0, HEAD_DIM)
@@ -392,7 +408,7 @@ def _attn_nomax_rowblock(
         # the band tile must be skipped: these loads are unmasked, so a band at
         # off_end >= KV_CTX would read past the KV extent and corrupt the block.
         off_end = start_m * BLOCK_M
-        if off_end >= KV_CTX:
+        if Q_GT_KV and off_end >= KV_CTX:
             for start_n in tl.range(0, KV_CTX, BLOCK_N):
                 acc, p_sum, l_i = _attn_nomax_step(
                     acc,
@@ -409,12 +425,38 @@ def _attn_nomax_rowblock(
                     stride_k_headsize,
                     stride_v_seqlen,
                     stride_v_headsize,
+                    KV_CTX,
                     BLOCK_N,
+                    HEAD_DIM,
                     MASKED=False,
                     DEFER_SUM=DEFER_SUM,
                     PV_F32=PV_F32,
                 )
         else:
+            # The band step cannot be pipelined with the row stream, so it runs
+            # first and leaves the off-band loop as the pipeline tail.
+            acc, p_sum, l_i = _attn_nomax_step(
+                acc,
+                p_sum,
+                l_i,
+                query,
+                k_base,
+                v_base,
+                offs_m,
+                offs_d,
+                off_end,
+                sm_scale,
+                stride_k_seqlen,
+                stride_k_headsize,
+                stride_v_seqlen,
+                stride_v_headsize,
+                KV_CTX,
+                BLOCK_N,
+                HEAD_DIM,
+                MASKED=True,
+                DEFER_SUM=DEFER_SUM,
+                PV_F32=PV_F32,
+            )
             # The `start_m > 0` guard matters: for row block 0 the off-band
             # range is empty, and a 0-trip version of the loop miscompiles on
             # GCU400 (sporadic NaN/garbage in the first block's accumulator).
@@ -435,31 +477,13 @@ def _attn_nomax_rowblock(
                         stride_k_headsize,
                         stride_v_seqlen,
                         stride_v_headsize,
+                        KV_CTX,
                         BLOCK_N,
+                        HEAD_DIM,
                         MASKED=False,
                         DEFER_SUM=DEFER_SUM,
                         PV_F32=PV_F32,
                     )
-            acc, p_sum, l_i = _attn_nomax_step(
-                acc,
-                p_sum,
-                l_i,
-                query,
-                k_base,
-                v_base,
-                offs_m,
-                offs_d,
-                off_end,
-                sm_scale,
-                stride_k_seqlen,
-                stride_k_headsize,
-                stride_v_seqlen,
-                stride_v_headsize,
-                BLOCK_N,
-                MASKED=True,
-                DEFER_SUM=DEFER_SUM,
-                PV_F32=PV_F32,
-            )
     else:
         for start_n in tl.range(0, KV_CTX, BLOCK_N):
             acc, p_sum, l_i = _attn_nomax_step(
@@ -477,7 +501,9 @@ def _attn_nomax_rowblock(
                 stride_k_headsize,
                 stride_v_seqlen,
                 stride_v_headsize,
+                KV_CTX,
                 BLOCK_N,
+                HEAD_DIM,
                 MASKED=False,
                 DEFER_SUM=DEFER_SUM,
                 PV_F32=PV_F32,
@@ -535,6 +561,7 @@ def _attn_fwd_nomax(
     CAUSAL: tl.constexpr,
     LSE_BASE_E: tl.constexpr,
     PV_F32: tl.constexpr,
+    Q_GT_KV: tl.constexpr,
 ):
     # Fast path for the mask-free, evenly divisible case (causal or not).
     #
@@ -552,8 +579,15 @@ def _attn_fwd_nomax(
     # (num_m, batch*heads) grid uses, so the program order is unchanged.
     num_m = tl.cdiv(Q_CTX, BLOCK_M)
     pid = tl.program_id(0)
-    start_m = pid % num_m
-    off_hz = pid // num_m
+    if CAUSAL:
+        # A row block's KV loop length grows with start_m; dispatching the
+        # heaviest blocks first keeps each 24-program wave's work equal.
+        num_hz = tl.num_programs(0) // num_m
+        start_m = num_m - 1 - (pid // num_hz)
+        off_hz = pid % num_hz
+    else:
+        start_m = pid % num_m
+        off_hz = pid // num_m
     batch_id = off_hz // q_head_num
     head_id = off_hz % q_head_num
 
@@ -596,6 +630,7 @@ def _attn_fwd_nomax(
         CAUSAL=CAUSAL,
         LSE_BASE_E=LSE_BASE_E,
         PV_F32=PV_F32,
+        Q_GT_KV=Q_GT_KV,
     )
 
 
@@ -1556,9 +1591,9 @@ def scaled_dot_product_attention_forward(
             # dropping it restores 48-way and the per-step row-sum tree is
             # amortized over half the KV steps (35.9ms vs 65.9ms at
             # B4 H32 S8192 D128 bf16 causal).
-            defer_sum = not (
-                causal_fast and HEAD_DIM_K == 128 and value.dtype == torch.bfloat16
-            )
+            # Causal HEAD_DIM=128 fp16 prefers two warps and the per-step row
+            # sum; bf16 keeps the deferred accumulator for its DSM budget.
+            defer_sum = True
             # The fp32 upcast PV dot is required for fp16/fp32 inputs at
             # HEAD_DIM 64: the fp32 softmax row is rounded down to fp16 there.
             # bf16 inputs are exempt because bf16 values are exactly
@@ -1567,6 +1602,12 @@ def scaled_dot_product_attention_forward(
             # causal S128 D64 25.8us vs 28.4us; fp16 B4 H32 S2048 D64
             # 4978us vs 7755us).
             pv_f32 = HEAD_DIM_K != 128 and value.dtype != torch.bfloat16
+            # HEAD_DIM 128 bf16 needs a hi+lo two-dot PV split for accuracy;
+            # a one-off fp16 copy of V lets the kernel use the cheaper fp16 dot.
+            if value.dtype == torch.bfloat16 and HEAD_DIM_ACTUAL == 128:
+                from flag_gems.ops.to import to_copy as _gems_to_copy
+
+                value = _gems_to_copy(value, dtype=torch.float16)
             M = torch.empty(
                 (query.shape[0], query.shape[1], query.shape[2]),
                 device=query.device,
@@ -1606,6 +1647,7 @@ def scaled_dot_product_attention_forward(
                 CAUSAL=causal_fast,
                 LSE_BASE_E=lse_base_e,
                 PV_F32=pv_f32,
+                Q_GT_KV=q_ctx > kv_ctx,
                 num_warps=num_warps,
                 num_stages=2,
             )
@@ -2063,6 +2105,12 @@ def flash_attention_forward(
             q_bh = query.transpose(1, 2)
             k_bh = key.transpose(1, 2)
             v_bh = value.transpose(1, 2)
+            # HEAD_DIM 128 bf16 needs a hi+lo two-dot PV split for accuracy;
+            # a one-off fp16 copy of V lets the kernel use the cheaper fp16 dot.
+            if value.dtype == torch.bfloat16 and HEAD_DIM_K == 128:
+                from flag_gems.ops.to import to_copy as _gems_to_copy
+
+                v_bh = _gems_to_copy(value, dtype=torch.float16).transpose(1, 2)
             o_bh = torch.empty_like(q_bh)
             lse = torch.empty(
                 (batch, num_heads, seq_len),
@@ -2112,6 +2160,7 @@ def flash_attention_forward(
                 CAUSAL=is_causal,
                 LSE_BASE_E=True,
                 PV_F32=pv_f32,
+                Q_GT_KV=False,
                 num_warps=num_warps,
                 num_stages=2,
             )

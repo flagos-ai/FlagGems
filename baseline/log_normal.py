@@ -12,21 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""NVIDIA native baseline for `log_normal`.
+"""NVIDIA baseline for log_normal (torch native).
 
-Mirrors benchmark/test_log_normal.py (base.GenericBenchmark):
-    op_name  = "log_normal"
-    torch_op = torch.ops.aten.log_normal
-    dtypes   = consts.FLOAT_DTYPES
-    input_fn = base.unary_input_fn
-    shapes   = yaml:Benchmark (benchmark/core_shapes.yaml)
-
-The `npu_log_normal` composition in that file is selected only when
-flag_gems.device == "npu"; on NVIDIA the benchmark uses the ATen operator,
-which is what this baseline resolves.
-
-This is the functional overload: it returns a new tensor and leaves the input
-alone; mean and std keep their ATen defaults (1.0 and 2.0).
+Self-contained module; depends only on torch. ``native()`` returns
+``torch.ops.aten.log_normal``; the composed ``normal_`` / ``mul_`` / ``add_`` /
+``exp_`` reference that ``benchmark/test_log_normal.py`` substitutes on NPU is
+not needed here, since baselines are collected on NVIDIA. Shapes
+(``benchmark/core_shapes.yaml::Benchmark``),
+dtypes and the default ``mean=1.0`` / ``std=2.0`` are copied from
+``benchmark/test_log_normal.py``.
 """
 
 import torch
@@ -34,85 +28,50 @@ import torch
 OP_NAME = "log_normal"
 DTYPES = [torch.float16, torch.float32, torch.bfloat16]
 IS_INPLACE = False
-NATIVE_UNAVAILABLE_REASON = (
-    "torch.ops.aten.log_normal is unavailable on this torch build"
-)
 
-# yaml:Benchmark -- the shared default shape list
-_SHAPES = [
+
+# benchmark/core_shapes.yaml::Benchmark, plus the shapes
+# GenericBenchmark.set_more_shapes adds at --level comprehensive
+_CASES = [
     (1073741824,),
     (64, 64),
     (4096, 4096),
     (64, 512, 512),
     (1024, 1024, 1024),
+    (268435456,),
+    (10000, 1),
+    (10000, 256),
+    (10000, 65536),
+    (100, 1, 100),
+    (100, 256, 100),
+    (100, 65536, 100),
 ]
-
-_FLOAT_DTYPES = (torch.float16, torch.float32, torch.bfloat16)
-_INT_DTYPES = (torch.int16, torch.int32)
-_BOOL_DTYPES = (torch.bool,)
-_COMPLEX_DTYPES = (torch.complex64,)
-
-
-def _generate_tensor_input(shape, dtype, device):
-    """benchmark/utils.py::generate_tensor_input, verbatim semantics."""
-    if dtype in _FLOAT_DTYPES:
-        return torch.randn(shape, dtype=dtype, device=device)
-    if dtype in _INT_DTYPES:
-        return torch.randint(
-            torch.iinfo(dtype).min,
-            torch.iinfo(dtype).max,
-            shape,
-            dtype=dtype,
-            device="cpu",
-        ).to(device)
-    if dtype in _BOOL_DTYPES:
-        return torch.randint(0, 2, size=shape, dtype=dtype, device="cpu").to(device)
-    if dtype in _COMPLEX_DTYPES:
-        return torch.randn(shape, dtype=dtype, device=device)
-    raise TypeError(f"unsupported dtype: {dtype}")
-
-
-def _resolve(path):
-    """Walk a dotted attribute path from the torch root; None when absent.
-
-    torch.ops.aten.<name>.<overload> raises for an operator this build does not
-    carry, so the lookup is guarded.
-    """
-    obj = torch
-    try:
-        for part in path.split(".")[1:]:
-            obj = getattr(obj, part)
-    except (AttributeError, RuntimeError):
-        return None
-    return obj
 
 
 def native():
-    op = _resolve("torch.ops.aten.log_normal")
-    return op if callable(op) else None
+    return torch.ops.aten.log_normal
 
 
 def grid():
-    return [{"shape": list(s)} for s in _SHAPES]
+    return [{"shape": case} for case in _CASES]
 
 
 def build_inputs(binding, dtype, device):
-    inp = _generate_tensor_input(tuple(binding["shape"]), dtype, device)
-    return (inp,), {}
+    x = torch.randn(binding["shape"], dtype=dtype, device=device)
+    return (x,), {}
 
 
 def key_shape(binding):
-    return list(binding["shape"])
+    return "x".join(str(dim) for dim in binding["shape"])
 
 
 def config(binding, dtype):
+    # log_normal keeps the case shape and dtype; mean/std are the fixed defaults.
     shape = list(binding["shape"])
-    dt = str(dtype)
     return {
         "inputs": {
-            "args": [{"shape": shape, "dtype": dt}],
-            "kwargs": {},
+            "x": {"shape": shape, "dtype": str(dtype)},
         },
-        "outputs": {"out": {"shape": shape, "dtype": dt}},
-        "dims": {"shape": shape},
+        "outputs": {"out": {"shape": shape, "dtype": str(dtype)}},
+        "dims": {"mean": 1.0, "std": 2.0},
     }

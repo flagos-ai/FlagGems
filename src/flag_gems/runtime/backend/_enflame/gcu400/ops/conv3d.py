@@ -257,6 +257,9 @@ def conv3d_forward_kernel(
                 mask=c_mask,
                 other=0.0,
             )
+            # GCU materializes derived cast operands in shared memory; without a
+            # barrier the broadcast reads can observe stale warp-tile rows.
+            tl.debug_barrier()
             accum += (
                 weight_block.to(tl.float32)[:, None]
                 * input_block.to(tl.float32)[None, :]
