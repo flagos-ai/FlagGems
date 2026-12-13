@@ -30,6 +30,7 @@ from .wide_arithmetic import (
     _word_config,
     _words,
     has_int64_tensor,
+    scalar_device_tensor,
 )
 
 logger = logging.getLogger(__name__)
@@ -147,11 +148,12 @@ def _compare(a, b, operation, fallback):
                 value.device.type == "cpu" and value.ndim == 0
             ):
                 raise RuntimeError("Expected all tensors to be on the same device")
-            return value.to(
-                device=device, dtype=value.dtype if floating else torch.int64
-            )
-        return torch.tensor(
-            value, dtype=torch.float32 if floating else torch.int64, device=device
+            target_dtype = value.dtype if floating else torch.int64
+            if value.device.type == "cpu" and value.ndim == 0:
+                return scalar_device_tensor(value, target_dtype, device)
+            return value.to(device=device, dtype=target_dtype)
+        return scalar_device_tensor(
+            value, torch.float32 if floating else torch.int64, device
         )
 
     a, b = operand(a), operand(b)

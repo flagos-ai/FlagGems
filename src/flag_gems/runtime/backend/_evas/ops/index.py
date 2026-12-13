@@ -13,6 +13,7 @@ from flag_gems.utils.code_utils import write_atomic
 
 from ..utils.advanced_indices import checked_advanced_indices
 from .gather import _word_buffer
+from .index_select import launch_contiguous_index_select
 from .nonzero import nonzero
 
 logger = logging.getLogger(__name__)
@@ -166,6 +167,12 @@ def index(inp, indices):
     )
     out = torch.empty(shape, dtype=inp.dtype, device=inp.device)
     if out.numel():
+        if (
+            len(tensors) == 1
+            and tensors[0].ndim == 1
+            and launch_contiguous_index_select(inp, positions[0], tensors[0], out)
+        ):
+            return out
         products = tuple(math.prod(shape[axis + 1 :]) for axis in range(len(shape)))
         words = max(inp.element_size() // 4, 1)
         # Normalized coordinates are nonnegative and within their input axes.

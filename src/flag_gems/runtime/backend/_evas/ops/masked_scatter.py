@@ -12,6 +12,7 @@ import triton.language as tl
 
 from flag_gems.utils import broadcastable, libentry
 
+from ..utils.indices import _is_stream_capturing
 from .cumsum import cumsum
 from .gather import _word_buffer
 
@@ -22,7 +23,13 @@ __all__ = ["masked_scatter", "masked_scatter_"]
 @libentry()
 @triton.jit
 def _masked_scatter_prefix_copy(
-    inp_ptr, source_ptr, prefix_ptr, N, WORDS: tl.constexpr, BLOCK: tl.constexpr
+    inp_ptr,
+    source_ptr,
+    prefix_ptr,
+    N,
+    source_numel,
+    WORDS: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     valid = offsets < N
@@ -30,7 +37,7 @@ def _masked_scatter_prefix_copy(
     current = tl.load(prefix_ptr + safe, mask=valid, other=0)
     previous = tl.load(prefix_ptr + tl.maximum(safe - 1, 0), mask=valid, other=0)
     previous = tl.where(safe > 0, previous, 0)
-    selected = valid & (current > previous)
+    selected = valid & (current > previous) & (current <= source_numel)
     source_index = tl.where(selected, current - 1, 0).to(tl.int64)
     destination = safe.to(tl.int64)
     for word in tl.static_range(WORDS):
@@ -60,6 +67,24 @@ def masked_scatter_impl(inp, mask, source, N):
             "EVAS masked_scatter supports fewer than 2**31 elements"
         )
     prefix = cumsum(mask.reshape(-1), dim=0, dtype=torch.int32)
+    source_limit = min(source.numel(), 2**31 - 1)
+    if _is_stream_capturing(inp.device):
+        # Avoid D2H sync during graph capture; the kernel masks out any lane
+        # whose prefix index exceeds source_limit.
+        if source_limit > 0:
+            words = max(inp.element_size() // 4, 1)
+            _masked_scatter_prefix_copy[(triton.cdiv(N, 1024),)](
+                _word_buffer(inp, words),
+                _word_buffer(source, words),
+                prefix,
+                N,
+                source_limit,
+                WORDS=words,
+                BLOCK=1024,
+                num_warps=1,
+                num_stages=1,
+            )
+        return inp
     # Same scalar metadata read used by the existing EVAS nonzero helper.
     count = int(prefix[N - 1].item())
     if source.numel() < count:
@@ -71,6 +96,7 @@ def masked_scatter_impl(inp, mask, source, N):
             _word_buffer(source, words),
             prefix,
             N,
+            source_limit,
             WORDS=words,
             BLOCK=1024,
             num_warps=1,

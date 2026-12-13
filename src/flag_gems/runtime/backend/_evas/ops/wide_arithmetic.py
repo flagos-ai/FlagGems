@@ -15,10 +15,26 @@ from flag_gems.utils.shape_utils import (
 )
 from flag_gems.utils.tensor_wrapper import StridedBuffer
 
-from ..utils.int64 import fp32_from_words, scaled_add_words
+from ..utils.int64 import fp32_from_words, mul_words, scaled_add_words
 from ..utils.pointwise_dynamic import _coalesce
+from .fill import _fill_int64_inplace
+from .fill import fill_scalar_ as _fill_scalar_inplace
 
 _word_config = replace(get_codegen_config(), max_tile_size=1024, prefer_1d_tile=True)
+
+
+def scalar_device_tensor(
+    value, dtype: torch.dtype, device: torch.device
+) -> torch.Tensor:
+    """Materialize a 0-D scalar tensor on device without H2D copy."""
+    if isinstance(value, torch.Tensor):
+        value = value.item()
+    out = torch.empty((1,), dtype=dtype, device=device)
+    if dtype == torch.int64 and device.type == "lpu":
+        _fill_int64_inplace(out, value)
+    else:
+        _fill_scalar_inplace(out, value)
+    return out.reshape(())
 
 
 def has_int64_tensor(a, b):
@@ -88,6 +104,44 @@ def _floating_binary(
     if subtract:
         return a - b * alpha
     return a + b * alpha
+
+
+@pointwise_dynamic(
+    is_tensor=[True, True, True, True],
+    promotion_methods=[(0, "DEFAULT"), (0, "DEFAULT")],
+    config=_word_config,
+)
+@triton.jit
+def _integer_mul(a0, a1, b0, b1):
+    return mul_words(a0, a1, b0, b1)
+
+
+@pointwise_dynamic(
+    is_tensor=[True, True, True, True, False, False, False],
+    promotion_methods=[(0, "DEFAULT")],
+    config=_word_config,
+)
+@triton.jit
+def _floating_mul(
+    a0,
+    a1,
+    b0,
+    b1,
+    a_is_int64: tl.constexpr,
+    b_is_int64: tl.constexpr,
+    common_dtype: tl.constexpr,
+):
+    if a_is_int64:
+        a = fp32_from_words(a0, a1)
+    else:
+        a = a0.to(tl.float32)
+    if b_is_int64:
+        b = fp32_from_words(b0, b1)
+    else:
+        b = b0.to(tl.float32)
+    a = a.to(common_dtype).to(tl.float32)
+    b = b.to(common_dtype).to(tl.float32)
+    return a * b
 
 
 @pointwise_dynamic(
@@ -219,9 +273,11 @@ def binary(a, b, *, alpha, subtract, out=None):
     def operand(value):
         if isinstance(value, torch.Tensor):
             dtype = value.dtype if floating else torch.int64
+            if value.device.type == "cpu" and value.ndim == 0:
+                return scalar_device_tensor(value, dtype, device)
             return value.to(device=device, dtype=dtype)
-        return torch.tensor(
-            value, dtype=torch.float32 if floating else torch.int64, device=device
+        return scalar_device_tensor(
+            value, torch.float32 if floating else torch.int64, device
         )
 
     a, b = operand(a), operand(b)
@@ -267,6 +323,79 @@ def binary(a, b, *, alpha, subtract, out=None):
             _integer_binary,
             inputs,
             (alpha & 0xFFFFFFFF, (alpha >> 32) & 0xFFFFFFFF, subtract),
+            list(_words(result, shape)),
+            shape,
+        )
+    if out is not None and not direct_out:
+        out.copy_(result.to(out.dtype))
+        return out
+    return result
+
+
+def mul_binary(a, b, *, out=None):
+    result_dtype = torch.result_type(a, b)
+    if result_dtype.is_complex or result_dtype == torch.float64:
+        return NotImplemented
+    tensors = [x for x in (a, b) if isinstance(x, torch.Tensor)]
+    device = next((x.device for x in tensors if x.device.type == "lpu"), None)
+    if device is None:
+        return NotImplemented
+    for tensor in tensors:
+        if tensor.device != device and not (
+            tensor.device.type == "cpu" and tensor.ndim == 0
+        ):
+            raise RuntimeError("Expected all tensors to be on the same device")
+    if out is not None and not torch.can_cast(result_dtype, out.dtype):
+        raise RuntimeError(
+            f"result type {result_dtype} can't be cast to the desired output type {out.dtype}"
+        )
+    floating = result_dtype.is_floating_point
+
+    def operand(value):
+        if isinstance(value, torch.Tensor):
+            dtype = value.dtype if floating else torch.int64
+            if value.device.type == "cpu" and value.ndim == 0:
+                return scalar_device_tensor(value, dtype, device)
+            return value.to(device=device, dtype=dtype)
+        return scalar_device_tensor(
+            value, torch.float32 if floating else torch.int64, device
+        )
+
+    a, b = operand(a), operand(b)
+    shape = torch.broadcast_shapes(a.shape, b.shape)
+    if out is not None:
+        _validate_out(out, shape, result_dtype, device)
+    a = _expand_contiguous(a, shape)
+    b = _expand_contiguous(b, shape)
+    direct_out = (
+        out is not None
+        and out.is_contiguous()
+        and (floating or out.dtype == torch.int64)
+    )
+    result = (
+        out if direct_out else torch.empty(shape, dtype=result_dtype, device=device)
+    )
+    if result.numel() == 0:
+        return out if out is not None else result
+    inputs = [*_words(a, shape), *_words(b, shape)]
+    if floating:
+        common_dtype = {
+            torch.float16: tl.float16,
+            torch.bfloat16: tl.bfloat16,
+            torch.float32: tl.float32,
+        }[result_dtype]
+        _launch(
+            _floating_mul,
+            inputs,
+            (a.dtype == torch.int64, b.dtype == torch.int64, common_dtype),
+            [_buffer(result, shape)],
+            shape,
+        )
+    else:
+        _launch(
+            _integer_mul,
+            inputs,
+            (),
             list(_words(result, shape)),
             shape,
         )

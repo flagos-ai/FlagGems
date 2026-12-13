@@ -10,7 +10,12 @@ from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.libentry import libentry
 
 from ..utils.int64 import compare_words
+from .concatenation import cat as _cat
+from .cumsum import cumsum as _cumsum
 from .median import _words
+from .nonzero import nonzero as _nonzero
+from .sort import sort as _sort
+from .sort import sort_stable as _sort_stable
 
 logger = logging.getLogger(__name__)
 _UNIQUE_DIM_COMPARE_BLOCK_SIZE = 1024
@@ -116,6 +121,32 @@ def _unique_dim_group_id_kernel(
     tl.store(group_id_ptr + offsets, group_id, mask=mask)
     last = tl.sum(tl.where(offsets == num_rows - 1, group_id, 0), axis=0)
     tl.store(last_group_id_ptr, last)
+
+
+@libentry()
+@triton.jit
+def _unique_dim_adjacent_diff_kernel(
+    keys_ptr: tl.tensor,
+    diff_ptr: tl.tensor,
+    num_pairs: int,
+    BLOCK_SIZE: tl.constexpr,
+    WIDE: tl.constexpr,
+):
+    pid = ext.program_id(0)
+    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < num_pairs
+    next_offsets = offsets + 1
+    if WIDE:
+        prev = tl.load(keys_ptr + 2 * offsets, mask=mask, other=0)
+        prev_high = tl.load(keys_ptr + 2 * offsets + 1, mask=mask, other=0)
+        cur = tl.load(keys_ptr + 2 * next_offsets, mask=mask, other=0)
+        cur_high = tl.load(keys_ptr + 2 * next_offsets + 1, mask=mask, other=0)
+        diff = ((cur != prev) | (cur_high != prev_high)).to(tl.int32)
+    else:
+        prev = tl.load(keys_ptr + offsets, mask=mask, other=0)
+        cur = tl.load(keys_ptr + next_offsets, mask=mask, other=0)
+        diff = (cur != prev).to(tl.int32)
+    tl.store(diff_ptr + offsets, diff, mask=mask)
 
 
 @libentry()
@@ -522,7 +553,9 @@ def _argsort_keys(keys: torch.Tensor):
                 num_warps=_triton_num_warps(block_size),
             )
         return (perm, sorted_keys)
-    sorted_keys, perm = torch.sort(keys)  # allow-torch-compute: dispatched via FlagGems
+    # Call the EVAS sort implementation directly so direct flag_gems.unique_dim
+    # calls outside use_gems() do not hit native torch_lpu int64 sort limits.
+    sorted_keys, perm = _sort(keys, dim=-1)
     perm = perm.to(torch.int32)
     return (perm, sorted_keys)
 
@@ -564,14 +597,27 @@ def _group_id_from_sorted(sorted_keys: torch.Tensor):
                 num_warps=_triton_num_warps(block_size),
             )
         return (group_id, int(last_group_id.item()))
-    diff = (sorted_keys[1:] - sorted_keys[:-1] != 0).to(torch.int32)
-    group_id = torch.cat(  # allow-torch-compute: dispatched via FlagGems
+    num_pairs = num_rows - 1
+    diff = torch.empty(num_pairs, dtype=torch.int32, device=device)
+    wide = sorted_keys.dtype == torch.int64
+    keys_contig = sorted_keys.contiguous()
+    grid = (triton.cdiv(num_pairs, _UNIQUE_DIM_GATHER_BLOCK_SIZE), 1, 1)
+    with torch_device_fn.device(device.index):
+        _unique_dim_adjacent_diff_kernel[grid](
+            _words(keys_contig) if wide else keys_contig,
+            diff,
+            num_pairs,
+            BLOCK_SIZE=_UNIQUE_DIM_GATHER_BLOCK_SIZE,
+            WIDE=wide,
+            num_warps=1,
+            num_stages=1,
+        )
+    group_id = _cat(
         [
             torch.zeros(1, dtype=torch.int32, device=device),
-            torch.cumsum(  # allow-torch-compute: dispatched via FlagGems
-                diff, dim=0, dtype=torch.int32
-            ),
-        ]
+            _cumsum(diff, dim=0, dtype=torch.int32),
+        ],
+        dim=0,
     )
     return (group_id, int(group_id[-1].item()))
 
@@ -634,9 +680,7 @@ def _lex_argsort_rows_cascade(flat: torch.Tensor) -> torch.Tensor:
     flat_t = flat.t().contiguous()
     for col in range(num_cols - 1, -1, -1):
         keys = _triton_gather_1d(flat_t[col], indices)
-        _, perm = torch.sort(  # allow-torch-compute: dispatched via FlagGems
-            keys, stable=True
-        )
+        _, perm = _sort_stable(keys, stable=True, dim=-1)
         perm = perm.to(torch.int32)
         indices = _triton_gather_1d(indices, perm)
     return indices
@@ -804,9 +848,7 @@ def _unique_dim_inverse(
     )
     if num_rows == 0:
         return inverse_indices
-    cumsum_first = torch.cumsum(  # allow-torch-compute: dispatched via FlagGems
-        is_first.to(torch.int32), dim=0, dtype=torch.int32
-    )
+    cumsum_first = _cumsum(is_first.to(torch.int32), dim=0, dtype=torch.int32)
     inverse_in_sorted = cumsum_first - 1
     grid = (triton.cdiv(num_rows, _UNIQUE_DIM_GATHER_BLOCK_SIZE), 1, 1)
     with torch_device_fn.device(sorted_indices.device.index):
@@ -826,7 +868,9 @@ def _unique_dim_unique_indices(
     sorted_indices: torch.Tensor, is_first: torch.Tensor
 ) -> torch.Tensor:
     """Original-space indices of the first row in each sorted group."""
-    nz = torch.nonzero(is_first, as_tuple=False)  # allow-torch-compute
+    # Call EVAS nonzero directly so direct flag_gems.unique_dim calls outside
+    # use_gems() avoid native torch_lpu nonzero's corrupted double-die shards.
+    nz = _nonzero(is_first, as_tuple=False)
     first_positions = nz.to(torch.int32).flatten()
     return _triton_gather_1d(sorted_indices, first_positions)
 
@@ -840,7 +884,9 @@ def _unique_dim_unique_indices_and_inverse(
 
 
 def _unique_dim_counts(is_first: torch.Tensor, num_rows: int) -> torch.Tensor:
-    nz = torch.nonzero(is_first, as_tuple=False)  # allow-torch-compute
+    # Call EVAS nonzero directly so direct flag_gems.unique_dim calls outside
+    # use_gems() avoid native torch_lpu nonzero's corrupted double-die shards.
+    nz = _nonzero(is_first, as_tuple=False)
     first_positions = nz.to(torch.int32).flatten()
     num_unique = first_positions.numel()
     counts = torch.empty(num_unique, dtype=torch.int32, device=is_first.device)

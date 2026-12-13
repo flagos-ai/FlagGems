@@ -1393,266 +1393,267 @@ def _flash_varlen_fwd_body(
     k_ptr_base = k_ptr + k_row_offset
     v_ptr_base = v_ptr + k_row_offset
 
-    gQ = tl.make_block_ptr(
-        base=q_ptr + q_offset + q_row_offset,
-        shape=(q_len, d),
-        strides=(q_row_stride, 1),
-        offsets=(0, 0),
-        block_shape=(BLOCK_M, BLOCK_K),
-        order=(1, 0),
-    )
-    bQ = tl.load(
-        gQ.advance([m_block * BLOCK_M, 0]),
-        boundary_check=(0, 1),
-        padding_option="zero",
-    )
+    if valid_m_block:
+        gQ = tl.make_block_ptr(
+            base=q_ptr + q_offset + q_row_offset,
+            shape=(q_len, d),
+            strides=(q_row_stride, 1),
+            offsets=(0, 0),
+            block_shape=(BLOCK_M, BLOCK_K),
+            order=(1, 0),
+        )
+        bQ = tl.load(
+            gQ.advance([m_block * BLOCK_M, 0]),
+            boundary_check=(0, 1),
+            padding_option="zero",
+        )
 
-    acc_ = tl.zeros((BLOCK_M, BLOCK_K), dtype=tl.float32)
-    rowmax_ = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
-    rowsum_ = tl.zeros([BLOCK_M], dtype=tl.float32)
+        acc_ = tl.zeros((BLOCK_M, BLOCK_K), dtype=tl.float32)
+        rowmax_ = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
+        rowsum_ = tl.zeros([BLOCK_M], dtype=tl.float32)
 
-    if is_alibi:
-        alibi_offset = bid * alibi_slopes_batch_stride + hid
-        alibi_slope = tl.load(alibi_slopes_ptr + alibi_offset)
-        alibi_slope /= scale_softmax
-    else:
-        alibi_slope = 0.0
-
-    if not is_causal and not is_local:
-        n_masking_steps = 1
-    elif is_even_mn:
-        n_masking_steps = tl.cdiv(BLOCK_M, BLOCK_N)
-    else:
-        n_masking_steps = tl.cdiv(BLOCK_M, BLOCK_N) + 1
-
-    n_masking_steps = min(n_block_max - n_block_min, n_masking_steps)
-    single_k_tile = (n_block_max - n_block_min) == 1
-
-    row_idx = m_block * BLOCK_M + tl.arange(0, BLOCK_M)
-    n_block = n_block_max - 1
-    for step in tl.range(0, n_masking_steps):
-        col_idx = n_block * BLOCK_N + tl.arange(0, BLOCK_N)
-        if is_paged:
-            bK, bV = load_from_kvcache(
-                col_idx,
-                k_len,
-                page_table_ptr,
-                k_ptr_base,
-                v_ptr_base,
-                block_size,
-                d,
-                k_row_stride,
-                BLOCK_K=BLOCK_K,
-                k_page_stride=k_page_stride,
-                num_pages=bk,
-                boundary_check=True,
-            )
+        if is_alibi:
+            alibi_offset = bid * alibi_slopes_batch_stride + hid
+            alibi_slope = tl.load(alibi_slopes_ptr + alibi_offset)
+            alibi_slope /= scale_softmax
         else:
-            d_idx = tl.arange(0, BLOCK_K)
-            col_mask = (col_idx >= 0) & (col_idx < k_len)
-            d_mask = d_idx < d
-            k_offs = k_offset + col_idx[None, :] * k_row_stride + d_idx[:, None]
-            v_offs = v_offset + col_idx[:, None] * v_row_stride + d_idx[None, :]
-            bK = tl.load(
-                k_ptr_base + k_offs,
-                mask=col_mask[None, :] & d_mask[:, None],
-                other=0.0,
-            )
-            bV = tl.load(
-                v_ptr_base + v_offs,
-                mask=col_mask[:, None] & d_mask[None, :],
-                other=0.0,
-            )
-        S = tl.dot(bQ, bK, out_dtype=tl.float32)
-        S = apply_softcap(S, softcap, is_softcap)
-        S = apply_alibi(
-            S,
-            col_idx,
-            row_idx,
-            q_len,
-            k_len,
-            is_causal=is_causal,
-            is_alibi=is_alibi,
-            alibi_slope=alibi_slope,
-        )
-        S = apply_mask(
-            S,
-            col_idx,
-            row_idx,
-            q_len,
-            k_len,
-            window_size_left,
-            window_size_right,
-            is_even_mn=is_even_mn,
-            is_causal=is_causal,
-            is_local=is_local,
-        )
+            alibi_slope = 0.0
 
-        acc_, P, rowmax_, rowsum_ = softmax_rescale(
-            acc_,
-            S,
-            rowmax_,
-            rowsum_,
-            softmax_scale_log2e=scale_softmax_log2,
-            is_border=True,
-        )
-        if is_softcap:
-            block_inv_sum = tl.where(
-                (rowsum_ == 0) | (rowsum_ != rowsum_), 1.0, 1.0 / rowsum_
-            )
-            P = tl.where(single_k_tile, P * block_inv_sum[:, None], P)
-        P = P.to(v_ptr.type.element_ty)
-
-        if is_dropout:
-            P = apply_dropout(
-                P,
-                n_block * BLOCK_N,
-                m_block * BLOCK_M,
-                k_len,
-                bid,
-                hid,
-                philox_seed,
-                philox_offset,
-                p_dropout_in_uint8_t,
-                is_dropout,
-                encode_dropout_in_sign_bit=False,
-                NUM_HEADS=h,
-                BLOCK_M=BLOCK_M,
-                BLOCK_N=BLOCK_N,
-            )
-
-        acc_ = tl.dot(P, bV, acc_)
-        n_block -= 1
-
-    for n_block in tl.range(
-        n_block_max - n_masking_steps - 1, n_block_min - 1, step=-1
-    ):
-        col_idx = n_block * BLOCK_N + tl.arange(0, BLOCK_N)
-        if is_paged:
-            bK, bV = load_from_kvcache(
-                col_idx,
-                k_len,
-                page_table_ptr,
-                k_ptr_base,
-                v_ptr_base,
-                block_size,
-                d,
-                k_row_stride,
-                BLOCK_K=BLOCK_K,
-                k_page_stride=k_page_stride,
-                num_pages=bk,
-            )
+        if not is_causal and not is_local:
+            n_masking_steps = 1
+        elif is_even_mn:
+            n_masking_steps = tl.cdiv(BLOCK_M, BLOCK_N)
         else:
-            d_idx = tl.arange(0, BLOCK_K)
-            col_mask = (col_idx >= 0) & (col_idx < k_len)
-            d_mask = d_idx < d
-            k_offs = k_offset + col_idx[None, :] * k_row_stride + d_idx[:, None]
-            v_offs = v_offset + col_idx[:, None] * v_row_stride + d_idx[None, :]
-            bK = tl.load(
-                k_ptr_base + k_offs,
-                mask=col_mask[None, :] & d_mask[:, None],
-                other=0.0,
-            )
-            bV = tl.load(
-                v_ptr_base + v_offs,
-                mask=col_mask[:, None] & d_mask[None, :],
-                other=0.0,
-            )
-        S = tl.dot(bQ, bK, out_dtype=tl.float32)
-        S = apply_softcap(S, softcap, is_softcap)
-        S = apply_alibi(
-            S,
-            col_idx,
-            row_idx,
-            q_len,
-            k_len,
-            is_causal=is_causal,
-            is_alibi=is_alibi,
-            alibi_slope=alibi_slope,
-        )
-        S = apply_mask(
-            S,
-            col_idx,
-            row_idx,
-            q_len,
-            k_len,
-            window_size_left,
-            window_size_right,
-            is_even_mn=True,
-            is_causal=False,
-            is_local=is_local,
-        )
+            n_masking_steps = tl.cdiv(BLOCK_M, BLOCK_N) + 1
 
-        acc_, P, rowmax_, rowsum_ = softmax_rescale(
-            acc_,
-            S,
-            rowmax_,
-            rowsum_,
-            softmax_scale_log2e=scale_softmax_log2,
-            is_border=is_local,
-        )
-        if is_softcap:
-            block_inv_sum = tl.where(
-                (rowsum_ == 0) | (rowsum_ != rowsum_), 1.0, 1.0 / rowsum_
-            )
-            P = tl.where(single_k_tile, P * block_inv_sum[:, None], P)
-        P = P.to(v_ptr.type.element_ty)
+        n_masking_steps = min(n_block_max - n_block_min, n_masking_steps)
+        single_k_tile = (n_block_max - n_block_min) == 1
 
-        if is_dropout:
-            P = apply_dropout(
-                P,
-                m_block * BLOCK_M,
-                n_block * BLOCK_N,
+        row_idx = m_block * BLOCK_M + tl.arange(0, BLOCK_M)
+        n_block = n_block_max - 1
+        for step in tl.range(0, n_masking_steps):
+            col_idx = n_block * BLOCK_N + tl.arange(0, BLOCK_N)
+            if is_paged:
+                bK, bV = load_from_kvcache(
+                    col_idx,
+                    k_len,
+                    page_table_ptr,
+                    k_ptr_base,
+                    v_ptr_base,
+                    block_size,
+                    d,
+                    k_row_stride,
+                    BLOCK_K=BLOCK_K,
+                    k_page_stride=k_page_stride,
+                    num_pages=bk,
+                    boundary_check=True,
+                )
+            else:
+                d_idx = tl.arange(0, BLOCK_K)
+                col_mask = (col_idx >= 0) & (col_idx < k_len)
+                d_mask = d_idx < d
+                k_offs = k_offset + col_idx[None, :] * k_row_stride + d_idx[:, None]
+                v_offs = v_offset + col_idx[:, None] * v_row_stride + d_idx[None, :]
+                bK = tl.load(
+                    k_ptr_base + k_offs,
+                    mask=col_mask[None, :] & d_mask[:, None],
+                    other=0.0,
+                )
+                bV = tl.load(
+                    v_ptr_base + v_offs,
+                    mask=col_mask[:, None] & d_mask[None, :],
+                    other=0.0,
+                )
+            S = tl.dot(bQ, bK, out_dtype=tl.float32)
+            S = apply_softcap(S, softcap, is_softcap)
+            S = apply_alibi(
+                S,
+                col_idx,
+                row_idx,
+                q_len,
                 k_len,
-                bid,
-                hid,
-                philox_seed,
-                philox_offset,
-                p_dropout_in_uint8_t,
-                is_dropout,
-                encode_dropout_in_sign_bit=False,
-                NUM_HEADS=h,
-                BLOCK_M=BLOCK_M,
-                BLOCK_N=BLOCK_N,
+                is_causal=is_causal,
+                is_alibi=is_alibi,
+                alibi_slope=alibi_slope,
             )
-        acc_ = tl.dot(P, bV, acc_)
+            S = apply_mask(
+                S,
+                col_idx,
+                row_idx,
+                q_len,
+                k_len,
+                window_size_left,
+                window_size_right,
+                is_even_mn=is_even_mn,
+                is_causal=is_causal,
+                is_local=is_local,
+            )
 
-    # LSE
-    lse = tl.where(
-        rowsum_ == 0 | (rowsum_ != rowsum_),
-        float("inf"),
-        rowmax_ * scale_softmax + tl.log(rowsum_),
-    )
-    inv_sum = tl.where(rowsum_ == 0 | (rowsum_ != rowsum_), 1.0, 1.0 / rowsum_)
-    if is_softcap:
-        inv_sum = tl.where(single_k_tile, 1.0, inv_sum)
+            acc_, P, rowmax_, rowsum_ = softmax_rescale(
+                acc_,
+                S,
+                rowmax_,
+                rowsum_,
+                softmax_scale_log2e=scale_softmax_log2,
+                is_border=True,
+            )
+            if is_softcap:
+                block_inv_sum = tl.where(
+                    (rowsum_ == 0) | (rowsum_ != rowsum_), 1.0, 1.0 / rowsum_
+                )
+                P = tl.where(single_k_tile, P * block_inv_sum[:, None], P)
+            P = P.to(v_ptr.type.element_ty)
 
-    acc_ *= inv_sum[:, None]
+            if is_dropout:
+                P = apply_dropout(
+                    P,
+                    n_block * BLOCK_N,
+                    m_block * BLOCK_M,
+                    k_len,
+                    bid,
+                    hid,
+                    philox_seed,
+                    philox_offset,
+                    p_dropout_in_uint8_t,
+                    is_dropout,
+                    encode_dropout_in_sign_bit=False,
+                    NUM_HEADS=h,
+                    BLOCK_M=BLOCK_M,
+                    BLOCK_N=BLOCK_N,
+                )
 
-    out = acc_.to(o_ptr.type.element_ty)  # noqa
+            acc_ = tl.dot(P, bV, acc_)
+            n_block -= 1
 
-    # Write back output
-    o_row_offset = local_hid * o_head_stride
+        for n_block in tl.range(
+            n_block_max - n_masking_steps - 1, n_block_min - 1, step=-1
+        ):
+            col_idx = n_block * BLOCK_N + tl.arange(0, BLOCK_N)
+            if is_paged:
+                bK, bV = load_from_kvcache(
+                    col_idx,
+                    k_len,
+                    page_table_ptr,
+                    k_ptr_base,
+                    v_ptr_base,
+                    block_size,
+                    d,
+                    k_row_stride,
+                    BLOCK_K=BLOCK_K,
+                    k_page_stride=k_page_stride,
+                    num_pages=bk,
+                )
+            else:
+                d_idx = tl.arange(0, BLOCK_K)
+                col_mask = (col_idx >= 0) & (col_idx < k_len)
+                d_mask = d_idx < d
+                k_offs = k_offset + col_idx[None, :] * k_row_stride + d_idx[:, None]
+                v_offs = v_offset + col_idx[:, None] * v_row_stride + d_idx[None, :]
+                bK = tl.load(
+                    k_ptr_base + k_offs,
+                    mask=col_mask[None, :] & d_mask[:, None],
+                    other=0.0,
+                )
+                bV = tl.load(
+                    v_ptr_base + v_offs,
+                    mask=col_mask[:, None] & d_mask[None, :],
+                    other=0.0,
+                )
+            S = tl.dot(bQ, bK, out_dtype=tl.float32)
+            S = apply_softcap(S, softcap, is_softcap)
+            S = apply_alibi(
+                S,
+                col_idx,
+                row_idx,
+                q_len,
+                k_len,
+                is_causal=is_causal,
+                is_alibi=is_alibi,
+                alibi_slope=alibi_slope,
+            )
+            S = apply_mask(
+                S,
+                col_idx,
+                row_idx,
+                q_len,
+                k_len,
+                window_size_left,
+                window_size_right,
+                is_even_mn=True,
+                is_causal=False,
+                is_local=is_local,
+            )
 
-    gO = tl.make_block_ptr(
-        base=o_ptr + o_offset + o_row_offset,
-        shape=(q_len, d),
-        strides=(o_row_stride, 1),
-        offsets=(0, 0),
-        block_shape=(BLOCK_M, BLOCK_K),
-        order=(1, 0),
-    )
-    tl.store(gO.advance([m_block * BLOCK_M, 0]), out, boundary_check=(0, 1))
+            acc_, P, rowmax_, rowsum_ = softmax_rescale(
+                acc_,
+                S,
+                rowmax_,
+                rowsum_,
+                softmax_scale_log2e=scale_softmax_log2,
+                is_border=is_local,
+            )
+            if is_softcap:
+                block_inv_sum = tl.where(
+                    (rowsum_ == 0) | (rowsum_ != rowsum_), 1.0, 1.0 / rowsum_
+                )
+                P = tl.where(single_k_tile, P * block_inv_sum[:, None], P)
+            P = P.to(v_ptr.type.element_ty)
 
-    # Write back lse
-    # lse shape: [h, total_q]
-    softmax_lse_ptr += local_hid * total_q
-    lse_row_offset = lse_offset + m_block * BLOCK_M + tl.arange(0, BLOCK_M)
-    tl.store(
-        softmax_lse_ptr + lse_row_offset,
-        lse,
-        mask=lse_row_offset < (lse_offset + q_len),
-    )
+            if is_dropout:
+                P = apply_dropout(
+                    P,
+                    m_block * BLOCK_M,
+                    n_block * BLOCK_N,
+                    k_len,
+                    bid,
+                    hid,
+                    philox_seed,
+                    philox_offset,
+                    p_dropout_in_uint8_t,
+                    is_dropout,
+                    encode_dropout_in_sign_bit=False,
+                    NUM_HEADS=h,
+                    BLOCK_M=BLOCK_M,
+                    BLOCK_N=BLOCK_N,
+                )
+            acc_ = tl.dot(P, bV, acc_)
+
+        # LSE
+        lse = tl.where(
+            rowsum_ == 0 | (rowsum_ != rowsum_),
+            float("inf"),
+            rowmax_ * scale_softmax + tl.log(rowsum_),
+        )
+        inv_sum = tl.where(rowsum_ == 0 | (rowsum_ != rowsum_), 1.0, 1.0 / rowsum_)
+        if is_softcap:
+            inv_sum = tl.where(single_k_tile, 1.0, inv_sum)
+
+        acc_ *= inv_sum[:, None]
+
+        out = acc_.to(o_ptr.type.element_ty)  # noqa
+
+        # Write back output
+        o_row_offset = local_hid * o_head_stride
+
+        gO = tl.make_block_ptr(
+            base=o_ptr + o_offset + o_row_offset,
+            shape=(q_len, d),
+            strides=(o_row_stride, 1),
+            offsets=(0, 0),
+            block_shape=(BLOCK_M, BLOCK_K),
+            order=(1, 0),
+        )
+        tl.store(gO.advance([m_block * BLOCK_M, 0]), out, boundary_check=(0, 1))
+
+        # Write back lse
+        # lse shape: [h, total_q]
+        softmax_lse_ptr += local_hid * total_q
+        lse_row_offset = lse_offset + m_block * BLOCK_M + tl.arange(0, BLOCK_M)
+        tl.store(
+            softmax_lse_ptr + lse_row_offset,
+            lse,
+            mask=lse_row_offset < (lse_offset + q_len),
+        )
 
 
 @libentry()
