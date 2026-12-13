@@ -20,8 +20,12 @@ import flag_gems
 
 from . import base, consts
 
-# 被测 shape：覆盖小/中/大尺寸以跨越启动开销与带宽瓶颈。
+# Small to large, so the launch-bound and bandwidth-bound regimes are covered.
 SHAPES = [(1024,), (65536,), (1048576,), (16777216,)]
+
+# Complex rows: the native baseline conjugates its first operand, so this is the
+# only row set where the conjugation is exercised on the hot path.
+COMPLEX_SHAPES = [(1024,), (1048576,)]
 
 
 def case_fn(shape, dtype):
@@ -38,13 +42,44 @@ def build_inputs_fn(plan, dtype, device):
 
 
 def torch_op(grad, self_t, other):
+    """Native real-formula baseline (``vdot`` of reals does not conjugate)."""
     return grad * other, grad * self_t
+
+
+def complex_build_inputs_fn(plan, dtype, device):
+    (shape,) = plan.builder_args
+    real_dtype = torch.float64 if dtype is torch.complex128 else torch.float32
+    self_t = torch.view_as_complex(
+        torch.randn(shape[0], 2, dtype=real_dtype, device=device)
+    )
+    other = torch.view_as_complex(
+        torch.randn(shape[0], 2, dtype=real_dtype, device=device)
+    )
+    # A non-real upstream gradient: with a real one the conjugation would be
+    # invisible and the benchmark would not exercise the complex branch at all.
+    grad = torch.tensor(0.7 + 1.3j, dtype=dtype, device=device)
+    return grad, self_t, other
+
+
+def complex_torch_op(grad, self_t, other):
+    """Native ATen ``VdotBackward`` through real autograd (non-real grad)."""
+    ref_self = self_t.detach().requires_grad_(True)
+    ref_other = other.detach().requires_grad_(True)
+    return torch.autograd.grad(
+        torch.vdot(ref_self, ref_other), (ref_self, ref_other), grad
+    )
 
 
 class VdotBackwardBenchmark(base.GenericBenchmark):
     def set_shapes(self, shape_file_path=None):
         self.shapes = SHAPES
         self.shape_desc = "input shape"
+
+
+class VdotBackwardComplexBenchmark(base.GenericBenchmark):
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = COMPLEX_SHAPES
+        self.shape_desc = "complex input length"
 
 
 @pytest.mark.vdot_backward
@@ -56,5 +91,18 @@ def test_vdot_backward():
         torch_op=torch_op,
         gems_op=flag_gems.vdot_backward,
         dtypes=consts.FLOAT_DTYPES,
+    )
+    bench.run()
+
+
+@pytest.mark.vdot_backward
+def test_vdot_backward_complex():
+    bench = VdotBackwardComplexBenchmark(
+        case_fn=case_fn,
+        build_inputs_fn=complex_build_inputs_fn,
+        op_name="vdot_backward",
+        torch_op=complex_torch_op,
+        gems_op=flag_gems.vdot_backward,
+        dtypes=[torch.complex64],
     )
     bench.run()
