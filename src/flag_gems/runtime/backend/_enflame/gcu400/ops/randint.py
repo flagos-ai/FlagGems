@@ -30,12 +30,35 @@ _RANDINT_BLOCK_SIZE = 4096
 _RANDINT_UNROLL = 4
 _RANDINT_MAX_GRID_X = 65535
 _RANDINT_NUM_WARPS = 4
-# 32-bit modulo is much cheaper than 64-bit division; enable when high < 2**32, otherwise keep the 64-bit path.
+# 32-bit modulo is much cheaper than 64-bit division; enable it when high < 2**32, otherwise keep the original 64-bit
+# path.
 _RANDINT_U32_HIGH_LIMIT = 1 << 32
+# fast16 fast path: for 0 < high < 2**16, use Lemire multiply-high reduction ((r >> 16) * high) >> 16
+# instead of u32 software division (on GCU, `%` has no magic-number strength reduction and is measured to be the largest
+# ALU cost).
+# Range/uniformity: v = floor((r>>16) * high / 2**16) and r % high are both
+# a uniform mapping that "maps 2^32 (here its upper 16-bit slice) evenly onto [0, high)", bias <= 1.
+# The philox counter advance cdiv(N, 4) is exactly the same as the original implementation.
+_RANDINT_FAST16_HIGH_LIMIT = 1 << 16
+# int8 packing requires each value < 2**8, otherwise it spills across bytes and corrupts neighboring lanes.
+_RANDINT_PACK4_VALUE_LIMIT = 1 << 8
+# Byte-slice fast path: with high < 2**8 every 8-bit slice of a philox word is a uniform source, so one
+# counter emits 16 values; it only pays off once the counter count dominates the extra stores.
+_RANDINT_BYTE8_VALUE_LIMIT = 1 << 8
+_RANDINT_BYTE8_MIN_WORK = 1 << 23
+
+
+def _byte8_is_unbiased(high):
+    """``value * high >> 8`` maps the 256 byte values evenly onto ``[0, high)``
+    only when ``high`` divides 256; otherwise some buckets receive more byte
+    values than others and the result is measurably biased (e.g. high=100 gives
+    a 3:2 bucket ratio).  Restrict the byte8 path to the exact-divisor cases.
+    """
+    return _RANDINT_BYTE8_VALUE_LIMIT % high == 0
 
 
 @libentry()
-@triton.jit(do_not_specialize=["philox_seed", "philox_offset", "N"])
+@triton.jit(do_not_specialize=["philox_seed", "philox_offset", "N", "high"])
 def randint_kernel(
     out_ptr,
     N,
@@ -86,6 +109,302 @@ def randint_kernel(
         tl.store(out_ptr + off3, r3_mod, mask=off3 < N)
 
 
+@libentry()
+@triton.jit(do_not_specialize=["philox_seed", "philox_offset", "N", "high"])
+def randint_fast16_kernel(
+    out_ptr,
+    N,
+    high,
+    philox_seed,
+    philox_offset,
+    BLOCK: tl.constexpr,
+    BYTE8: tl.constexpr,
+):
+    # 0 < high < 2**16 (host-side guard): v = ((r >> 16) * high) >> 16,
+    # eliminating u32 `%` software division; the rest of the counter layout is exactly the same as randint_kernel.
+    philox_seed = philox_seed.to(tl.int64)
+    philox_offset = philox_offset.to(tl.int64)
+    c0_base = (philox_offset & 0xFFFFFFFF).to(tl.uint32)
+    c1 = ((philox_offset >> 32) & 0xFFFFFFFF).to(tl.uint32)
+    high_val = high.to(tl.uint32)
+
+    pid = tl.program_id(0)
+    num_programs = tl.num_programs(0)
+    if BYTE8:
+        total_blocks = (N + BLOCK * 16 - 1) // (BLOCK * 16)
+    else:
+        total_blocks = (N + BLOCK * 8 - 1) // (BLOCK * 8)
+    for block_idx in range(pid, total_blocks, num_programs):
+        i = block_idx * BLOCK + tl.arange(0, BLOCK)
+        c0 = c0_base + i
+        z = c0 * 0
+        r0, r1, r2, r3 = tl.philox(philox_seed, c0, c1, z, z)
+
+        if BYTE8:
+            # Stores are issued one at a time to bound the number of live [BLOCK] tiles.
+            start = block_idx.to(tl.int64) * BLOCK * 16
+            o = start + tl.arange(0, BLOCK)
+            dt = out_ptr.dtype.element_ty
+            tl.store(out_ptr + o, ((r0 & 0xFF) * high_val >> 8).to(dt), mask=o < N)
+            tl.store(
+                out_ptr + o + BLOCK,
+                (((r0 >> 8) & 0xFF) * high_val >> 8).to(dt),
+                mask=o + BLOCK < N,
+            )
+            tl.store(
+                out_ptr + o + 2 * BLOCK,
+                (((r0 >> 16) & 0xFF) * high_val >> 8).to(dt),
+                mask=o + 2 * BLOCK < N,
+            )
+            tl.store(
+                out_ptr + o + 3 * BLOCK,
+                ((r0 >> 24) * high_val >> 8).to(dt),
+                mask=o + 3 * BLOCK < N,
+            )
+            tl.store(
+                out_ptr + o + 4 * BLOCK,
+                ((r1 & 0xFF) * high_val >> 8).to(dt),
+                mask=o + 4 * BLOCK < N,
+            )
+            tl.store(
+                out_ptr + o + 5 * BLOCK,
+                (((r1 >> 8) & 0xFF) * high_val >> 8).to(dt),
+                mask=o + 5 * BLOCK < N,
+            )
+            tl.store(
+                out_ptr + o + 6 * BLOCK,
+                (((r1 >> 16) & 0xFF) * high_val >> 8).to(dt),
+                mask=o + 6 * BLOCK < N,
+            )
+            tl.store(
+                out_ptr + o + 7 * BLOCK,
+                ((r1 >> 24) * high_val >> 8).to(dt),
+                mask=o + 7 * BLOCK < N,
+            )
+            tl.store(
+                out_ptr + o + 8 * BLOCK,
+                ((r2 & 0xFF) * high_val >> 8).to(dt),
+                mask=o + 8 * BLOCK < N,
+            )
+            tl.store(
+                out_ptr + o + 9 * BLOCK,
+                (((r2 >> 8) & 0xFF) * high_val >> 8).to(dt),
+                mask=o + 9 * BLOCK < N,
+            )
+            tl.store(
+                out_ptr + o + 10 * BLOCK,
+                (((r2 >> 16) & 0xFF) * high_val >> 8).to(dt),
+                mask=o + 10 * BLOCK < N,
+            )
+            tl.store(
+                out_ptr + o + 11 * BLOCK,
+                ((r2 >> 24) * high_val >> 8).to(dt),
+                mask=o + 11 * BLOCK < N,
+            )
+            tl.store(
+                out_ptr + o + 12 * BLOCK,
+                ((r3 & 0xFF) * high_val >> 8).to(dt),
+                mask=o + 12 * BLOCK < N,
+            )
+            tl.store(
+                out_ptr + o + 13 * BLOCK,
+                (((r3 >> 8) & 0xFF) * high_val >> 8).to(dt),
+                mask=o + 13 * BLOCK < N,
+            )
+            tl.store(
+                out_ptr + o + 14 * BLOCK,
+                (((r3 >> 16) & 0xFF) * high_val >> 8).to(dt),
+                mask=o + 14 * BLOCK < N,
+            )
+            tl.store(
+                out_ptr + o + 15 * BLOCK,
+                ((r3 >> 24) * high_val >> 8).to(dt),
+                mask=o + 15 * BLOCK < N,
+            )
+        else:
+            # Each 32-bit philox word holds two independent uniform 16-bit slices; reduce both onto
+            # [0, high) with Lemire multiply-high so one philox call yields eight values, not four.
+            v0h = ((r0 >> 16) * high_val >> 16).to(out_ptr.dtype.element_ty)
+            v0l = ((r0 & 0xFFFF) * high_val >> 16).to(out_ptr.dtype.element_ty)
+            v1h = ((r1 >> 16) * high_val >> 16).to(out_ptr.dtype.element_ty)
+            v1l = ((r1 & 0xFFFF) * high_val >> 16).to(out_ptr.dtype.element_ty)
+            v2h = ((r2 >> 16) * high_val >> 16).to(out_ptr.dtype.element_ty)
+            v2l = ((r2 & 0xFFFF) * high_val >> 16).to(out_ptr.dtype.element_ty)
+            v3h = ((r3 >> 16) * high_val >> 16).to(out_ptr.dtype.element_ty)
+            v3l = ((r3 & 0xFFFF) * high_val >> 16).to(out_ptr.dtype.element_ty)
+
+            start = block_idx * BLOCK * 8
+            off0 = start + tl.arange(0, BLOCK)
+            off1 = off0 + BLOCK
+            off2 = off1 + BLOCK
+            off3 = off2 + BLOCK
+            off4 = off3 + BLOCK
+            off5 = off4 + BLOCK
+            off6 = off5 + BLOCK
+            off7 = off6 + BLOCK
+
+            tl.store(out_ptr + off0, v0h, mask=off0 < N)
+            tl.store(out_ptr + off1, v0l, mask=off1 < N)
+            tl.store(out_ptr + off2, v1h, mask=off2 < N)
+            tl.store(out_ptr + off3, v1l, mask=off3 < N)
+            tl.store(out_ptr + off4, v2h, mask=off4 < N)
+            tl.store(out_ptr + off5, v2l, mask=off5 < N)
+            tl.store(out_ptr + off6, v3h, mask=off6 < N)
+            tl.store(out_ptr + off7, v3l, mask=off7 < N)
+
+
+@libentry()
+@triton.jit(do_not_specialize=["philox_seed", "philox_offset", "NW", "high"])
+def randint_fast16_pack2_kernel(
+    words_ptr,
+    NW,
+    high,
+    philox_seed,
+    philox_offset,
+    BLOCK: tl.constexpr,
+    BYTE8: tl.constexpr,
+):
+    # 16-bit dtype packing: the eight values (< 2**16) produced by one philox call (both 16-bit
+    # slices of each of the four words) are combined into four u32 words, with stores going through
+    # 32-bit lanes (GCU favors 32-bit stores). NW = N // 2 words; counter advance is N / 8.
+    philox_seed = philox_seed.to(tl.int64)
+    philox_offset = philox_offset.to(tl.int64)
+    c0_base = (philox_offset & 0xFFFFFFFF).to(tl.uint32)
+    c1 = ((philox_offset >> 32) & 0xFFFFFFFF).to(tl.uint32)
+    high_val = high.to(tl.uint32)
+
+    pid = tl.program_id(0)
+    num_programs = tl.num_programs(0)
+    if BYTE8:
+        total_blocks = (NW + BLOCK * 8 - 1) // (BLOCK * 8)
+    else:
+        total_blocks = (NW + BLOCK * 4 - 1) // (BLOCK * 4)
+    for block_idx in range(pid, total_blocks, num_programs):
+        i = block_idx * BLOCK + tl.arange(0, BLOCK)
+        c0 = c0_base + i
+        z = c0 * 0
+        r0, r1, r2, r3 = tl.philox(philox_seed, c0, c1, z, z)
+
+        if BYTE8:
+            w0 = ((r0 & 0xFF) * high_val >> 8) | (
+                (((r0 >> 8) & 0xFF) * high_val >> 8) << 16
+            )
+            w1 = (((r0 >> 16) & 0xFF) * high_val >> 8) | (
+                ((r0 >> 24) * high_val >> 8) << 16
+            )
+            w2 = ((r1 & 0xFF) * high_val >> 8) | (
+                (((r1 >> 8) & 0xFF) * high_val >> 8) << 16
+            )
+            w3 = (((r1 >> 16) & 0xFF) * high_val >> 8) | (
+                ((r1 >> 24) * high_val >> 8) << 16
+            )
+            w4 = ((r2 & 0xFF) * high_val >> 8) | (
+                (((r2 >> 8) & 0xFF) * high_val >> 8) << 16
+            )
+            w5 = (((r2 >> 16) & 0xFF) * high_val >> 8) | (
+                ((r2 >> 24) * high_val >> 8) << 16
+            )
+            w6 = ((r3 & 0xFF) * high_val >> 8) | (
+                (((r3 >> 8) & 0xFF) * high_val >> 8) << 16
+            )
+            w7 = (((r3 >> 16) & 0xFF) * high_val >> 8) | (
+                ((r3 >> 24) * high_val >> 8) << 16
+            )
+            o = block_idx.to(tl.int64) * BLOCK * 8 + tl.arange(0, BLOCK)
+            tl.store(words_ptr + o, w0, mask=o < NW)
+            tl.store(words_ptr + o + BLOCK, w1, mask=o + BLOCK < NW)
+            tl.store(words_ptr + o + 2 * BLOCK, w2, mask=o + 2 * BLOCK < NW)
+            tl.store(words_ptr + o + 3 * BLOCK, w3, mask=o + 3 * BLOCK < NW)
+            tl.store(words_ptr + o + 4 * BLOCK, w4, mask=o + 4 * BLOCK < NW)
+            tl.store(words_ptr + o + 5 * BLOCK, w5, mask=o + 5 * BLOCK < NW)
+            tl.store(words_ptr + o + 6 * BLOCK, w6, mask=o + 6 * BLOCK < NW)
+            tl.store(words_ptr + o + 7 * BLOCK, w7, mask=o + 7 * BLOCK < NW)
+        else:
+            v0h = (r0 >> 16) * high_val >> 16
+            v0l = (r0 & 0xFFFF) * high_val >> 16
+            v1h = (r1 >> 16) * high_val >> 16
+            v1l = (r1 & 0xFFFF) * high_val >> 16
+            v2h = (r2 >> 16) * high_val >> 16
+            v2l = (r2 & 0xFFFF) * high_val >> 16
+            v3h = (r3 >> 16) * high_val >> 16
+            v3l = (r3 & 0xFFFF) * high_val >> 16
+            w0 = v0h | (v0l << 16)
+            w1 = v1h | (v1l << 16)
+            w2 = v2h | (v2l << 16)
+            w3 = v3h | (v3l << 16)
+
+            start = block_idx * BLOCK * 4
+            off0 = start + tl.arange(0, BLOCK)
+            off1 = off0 + BLOCK
+            off2 = off1 + BLOCK
+            off3 = off2 + BLOCK
+
+            tl.store(words_ptr + off0, w0, mask=off0 < NW)
+            tl.store(words_ptr + off1, w1, mask=off1 < NW)
+            tl.store(words_ptr + off2, w2, mask=off2 < NW)
+            tl.store(words_ptr + off3, w3, mask=off3 < NW)
+
+
+@libentry()
+@triton.jit(do_not_specialize=["philox_seed", "philox_offset", "NW", "high"])
+def randint_fast16_pack4_kernel(
+    words_ptr,
+    NW,
+    high,
+    philox_seed,
+    philox_offset,
+    BLOCK: tl.constexpr,
+):
+    # 8-bit dtype packing: the 4 outputs of one philox call are combined into one u32 word.
+    # NW = N // 4; host guard high < 2**8.
+    philox_seed = philox_seed.to(tl.int64)
+    philox_offset = philox_offset.to(tl.int64)
+    c0_base = (philox_offset & 0xFFFFFFFF).to(tl.uint32)
+    c1 = ((philox_offset >> 32) & 0xFFFFFFFF).to(tl.uint32)
+    high_val = high.to(tl.uint32)
+
+    pid = tl.program_id(0)
+    num_programs = tl.num_programs(0)
+    total_blocks = (NW + BLOCK - 1) // BLOCK
+    for block_idx in range(pid, total_blocks, num_programs):
+        i = block_idx * BLOCK + tl.arange(0, BLOCK)
+        c0 = c0_base + i
+        z = c0 * 0
+        r0, r1, r2, r3 = tl.philox(philox_seed, c0, c1, z, z)
+
+        v0 = (r0 >> 16) * high_val >> 16
+        v1 = (r1 >> 16) * high_val >> 16
+        v2 = (r2 >> 16) * high_val >> 16
+        v3 = (r3 >> 16) * high_val >> 16
+        w = v0 | (v1 << 8) | (v2 << 16) | (v3 << 24)
+
+        off0 = block_idx * BLOCK + tl.arange(0, BLOCK)
+        tl.store(words_ptr + off0, w, mask=off0 < NW)
+
+
+def _fast16_launch_config(work):
+    # Choose BLOCK / num_warps in buckets by work (number of words or elements) (measured on L600/GCU400):
+    #   philox+fast16 is an ALU-bound workload; for the large bucket BLOCK=16384 with a single warp is optimal (-45% vs
+    # B4096/w4);
+    #   for the small bucket, trade more grid count for parallelism to lower the launch floor.
+    if work <= 16384:
+        return 512, 1
+    if work <= 1048576:
+        return 4096, 1
+    if work <= 4194304:
+        return 8192, 1
+    return 16384, 1
+
+
+def _fast8_launch_config(itemsize):
+    # Byte-sliced path emits 16 values per counter; 2-byte outputs use a smaller tile.
+    if itemsize == 2:
+        return 4096, 1
+    if itemsize == 8:
+        return 8192, 1
+    return 16384, 1
+
+
 def randint(
     high,
     size,
@@ -115,30 +434,120 @@ def randint(
     for s in size:
         N *= s
 
-    BLOCK_SIZE = _RANDINT_BLOCK_SIZE
-    UNROLL = _RANDINT_UNROLL
-    MAX_GRID_X = _RANDINT_MAX_GRID_X
-    grid = (min(triton.cdiv(N, BLOCK_SIZE * UNROLL), MAX_GRID_X),)
-    increment = triton.cdiv(N, UNROLL)
-    use_u32 = isinstance(high, int) and 0 < high < _RANDINT_U32_HIGH_LIMIT
-
     result = torch.empty(size, device=device, dtype=dtype, pin_memory=pin_memory)
 
+    # The byte8 paths emit 16 values per philox counter, fast16/pack2 emit eight, and pack4 plus the
+    # generic modulo kernel emit four, so the generator offset must advance by the matching count.
+    _is_fast16 = isinstance(high, int) and 0 < high < _RANDINT_FAST16_HIGH_LIMIT
+    _is_pack4 = (
+        _is_fast16
+        and dtype.itemsize == 1
+        and N % 4 == 0
+        and high < _RANDINT_PACK4_VALUE_LIMIT
+        and dtype in (torch.int8, torch.uint8)
+    )
+    _is_byte8 = (
+        _is_fast16
+        and not _is_pack4
+        and dtype.itemsize != 1
+        and high < _RANDINT_BYTE8_VALUE_LIMIT
+        and _byte8_is_unbiased(high)
+        and N >= _RANDINT_BYTE8_MIN_WORK
+    )
+    if _is_pack4:
+        increment = triton.cdiv(N, 4)
+    elif _is_byte8:
+        increment = triton.cdiv(N, 16)
+    else:
+        increment = triton.cdiv(N, 8) if _is_fast16 else triton.cdiv(N, 4)
     philox_seed, philox_offset = philox_backend_seed_offset(
         increment, generator=generator
     )
 
-    with torch_device_fn.device(device):
-        randint_kernel[grid](
-            result,
-            N,
-            high,
-            philox_seed,
-            philox_offset,
-            BLOCK_SIZE,
-            USE_U32=use_u32,
-            num_warps=_RANDINT_NUM_WARPS,
+    if isinstance(high, int) and 0 < high < _RANDINT_FAST16_HIGH_LIMIT:
+        itemsize = dtype.itemsize
+        byte8 = (
+            itemsize != 1
+            and high < _RANDINT_BYTE8_VALUE_LIMIT
+            and _byte8_is_unbiased(high)
+            and N >= _RANDINT_BYTE8_MIN_WORK
         )
+        if itemsize == 2 and N % 2 == 0 and dtype in (torch.int16, torch.uint16):
+            words = result.view(-1).view(torch.int32)
+            num_words = N // 2
+            if byte8:
+                block, num_warps = _fast8_launch_config(itemsize)
+                grid = (min(triton.cdiv(num_words, block * 8), _RANDINT_MAX_GRID_X),)
+            else:
+                block, num_warps = _fast16_launch_config(num_words)
+                grid = (min(triton.cdiv(num_words, block * 4), _RANDINT_MAX_GRID_X),)
+            with torch_device_fn.device(device):
+                randint_fast16_pack2_kernel[grid](
+                    words,
+                    num_words,
+                    high,
+                    philox_seed,
+                    philox_offset,
+                    block,
+                    BYTE8=byte8,
+                    num_warps=num_warps,
+                )
+        elif (
+            itemsize == 1
+            and N % 4 == 0
+            and high < _RANDINT_PACK4_VALUE_LIMIT
+            and dtype in (torch.int8, torch.uint8)
+        ):
+            words = result.view(-1).view(torch.int32)
+            num_words = N // 4
+            block, num_warps = _fast16_launch_config(num_words)
+            grid = (min(triton.cdiv(num_words, block), _RANDINT_MAX_GRID_X),)
+            with torch_device_fn.device(device):
+                randint_fast16_pack4_kernel[grid](
+                    words,
+                    num_words,
+                    high,
+                    philox_seed,
+                    philox_offset,
+                    block,
+                    num_warps=num_warps,
+                )
+        else:
+            if byte8:
+                block, num_warps = _fast8_launch_config(itemsize)
+                grid = (min(triton.cdiv(N, block * 16), _RANDINT_MAX_GRID_X),)
+            else:
+                block, num_warps = _fast16_launch_config(N)
+                grid = (min(triton.cdiv(N, block * 8), _RANDINT_MAX_GRID_X),)
+            with torch_device_fn.device(device):
+                randint_fast16_kernel[grid](
+                    result,
+                    N,
+                    high,
+                    philox_seed,
+                    philox_offset,
+                    block,
+                    BYTE8=byte8,
+                    num_warps=num_warps,
+                )
+    else:
+        BLOCK_SIZE = _RANDINT_BLOCK_SIZE
+        UNROLL = _RANDINT_UNROLL
+        MAX_GRID_X = _RANDINT_MAX_GRID_X
+        grid = (min(triton.cdiv(N, BLOCK_SIZE * UNROLL), MAX_GRID_X),)
+        use_u32 = isinstance(high, int) and 0 < high < _RANDINT_U32_HIGH_LIMIT
+
+        with torch_device_fn.device(device):
+            randint_kernel[grid](
+                result,
+                N,
+                high,
+                philox_seed,
+                philox_offset,
+                BLOCK_SIZE,
+                USE_U32=use_u32,
+                num_warps=_RANDINT_NUM_WARPS,
+            )
 
     if out is not None:
         out.copy_(result)

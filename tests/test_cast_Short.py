@@ -17,6 +17,21 @@ import torch
 
 import flag_gems
 
+from .accuracy_utils import _SKIP_FP64
+
+# On enflame the device-side aten reference leg aborts the whole process on
+# complex input (gcu_utils.cpp Check failed), in both `--ref=cpu` and
+# device-reference mode: the reference tensor itself is always produced by aten
+# on the device, so the complex dtype cases cannot use it there.
+# On Ascend, torch.randn(..., dtype=complex64, device=npu) raises because
+# aclnnInplaceNormal does not support DT_COMPLEX64.
+# On Kunlunxin the device aten reference `aten::_cast_Short` is not implemented
+# for complex input (raises NOT IMPLEMENTED at copy_kernel.cpp), so the complex
+# dtype cases cannot be validated against the device reference either.
+_DEVICE_ATEN_COMPLEX_ABORTS = ("enflame", "ascend")
+_DEVICE_ATEN_COMPLEX_UNSUPPORTED = _DEVICE_ATEN_COMPLEX_ABORTS + ("kunlunxin",)
+
+
 DTYPES = [
     torch.bool,
     torch.uint8,
@@ -27,9 +42,9 @@ DTYPES = [
     torch.float16,
     torch.bfloat16,
     torch.float32,
-    torch.float64,
+    pytest.param(torch.float64, marks=_SKIP_FP64),
     torch.complex64,
-    torch.complex128,
+    pytest.param(torch.complex128, marks=_SKIP_FP64),
 ]
 
 
@@ -62,6 +77,8 @@ def assert_cast(x, non_blocking=False):
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("non_blocking", [False, True])
 def test_cast_Short(shape, dtype, non_blocking):
+    if dtype.is_complex and flag_gems.vendor_name in _DEVICE_ATEN_COMPLEX_UNSUPPORTED:
+        pytest.skip("device aten _cast_Short does not support complex input")
     assert_cast(make_input(shape, dtype), non_blocking)
 
 
@@ -71,6 +88,10 @@ def test_cast_Short(shape, dtype, non_blocking):
     "layout", ["transpose", "slice", "expand", "channels_last", "permuted_slice"]
 )
 def test_cast_Short_strided(dtype, layout):
+    if dtype.is_complex and flag_gems.vendor_name in _DEVICE_ATEN_COMPLEX_UNSUPPORTED:
+        pytest.skip("device aten _cast_Short does not support complex input")
+    if layout == "channels_last" and flag_gems.vendor_name == "ascend":
+        pytest.skip("NPU contiguous operator only supports contiguous memory format")
     x = make_input((4, 5, 6, 7), dtype)
     if layout == "transpose":
         x = x.transpose(0, 3)
@@ -95,6 +116,17 @@ def test_cast_Short_complex_real_component(dtype, conjugated):
     x = torch.complex(real, imag).to(dtype)
     if conjugated:
         x = x.conj()
+    if flag_gems.vendor_name == "kunlunxin":
+        # The vendor reference is not implemented for complex input; skip
+        # rather than substituting a CPU reference for an XPU kernel check.
+        pytest.skip("vendor aten _cast_Short does not support complex input")
+    if flag_gems.vendor_name in _DEVICE_ATEN_COMPLEX_ABORTS:
+        # The device aten reference leg aborts on complex input, so take the
+        # truncation of the real part on CPU as the reference instead.
+        expected = real.cpu().to(torch.int16)
+        actual = flag_gems.cast_Short(x)
+        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+        return
     actual, expected = assert_cast(x)
     torch.testing.assert_close(actual, real.to(torch.int16), rtol=0, atol=0)
     torch.testing.assert_close(expected, real.to(torch.int16), rtol=0, atol=0)

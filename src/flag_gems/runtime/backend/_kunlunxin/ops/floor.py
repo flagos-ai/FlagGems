@@ -1,10 +1,17 @@
 import logging
 
+import torch
 import triton
 import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
+
+# Triton zero-fill backward for floor. floor is locally constant, so the
+# autograd backward is zeros_like(grad_output); the frozen KernelGen candidate
+# supplies a device kernel for it instead of a framework fill.
+from ._floor_backward_candidate import _MODE_ZERO
+from ._floor_backward_candidate import _dispatch as _zero_dispatch
 
 logger = logging.getLogger(__name__)
 
@@ -37,8 +44,22 @@ def _floor_impl(A, out=None):
     return out
 
 
+class _FloorFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, A):
+        return _floor_impl(A)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        z = torch.empty_like(grad_output)
+        _zero_dispatch(z, z, _MODE_ZERO)
+        return z
+
+
 def floor(A):
     logger.debug("GEMS_KUNLUNXIN FLOOR")
+    if torch.is_grad_enabled() and A.requires_grad:
+        return _FloorFunction.apply(A)
     return _floor_impl(A)
 
 

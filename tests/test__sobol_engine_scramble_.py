@@ -23,9 +23,15 @@ def test_sobol_engine_scramble_(dimension):
     sobolstate = torch.randint(
         0, 2, (dimension, MAXBIT), dtype=torch.long, device=flag_gems.device
     )
-    ltm = torch.randint(
+    ltm_source = torch.randint(
         0, 2, (dimension, MAXBIT, MAXBIT), dtype=torch.long, device=flag_gems.device
-    ).tril()
+    )
+    if flag_gems.vendor_name == "enflame":
+        # aten int64 tril aborts the GCU process (TOPSATEN_STATUS_NOT_SUPPORT),
+        # so the lower-triangular mask is built on CPU and copied to the device.
+        ltm = torch.tril(ltm_source.cpu()).to(flag_gems.device)
+    else:
+        ltm = ltm_source.tril()
 
     # The reference (aten) implementation has no CUDA kernel, so run it on CPU.
     # to_reference() would upcast the integer state to float64, which aten's
