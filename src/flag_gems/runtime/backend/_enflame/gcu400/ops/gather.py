@@ -58,6 +58,14 @@ GB_BLOCK_N_CAP = 1024
 GB_GRID_PER_SIP = 2
 GB_WARPS = 8
 
+# The non-atomic one-hot compare-reduce is quadratic in out_width; cap both the width and
+# the total MAC count so it is only used where it beats the global-atomic scatter.
+GB_ONEHOT_MAX_OUT_WIDTH = 1024
+GB_ONEHOT_MAX_MACS = 1 << 32
+GB_OH_BLOCK_N_CAP = 64
+GB_OH_BLOCK_J_CAP = 1024
+GB_OH_WARPS = 4
+
 
 @libentry()
 @triton.jit(
@@ -408,11 +416,49 @@ def _gather_backward_2d(grad, index, out, dim):
         )
 
 
+def _gather_backward_onehot_eligible(self, grad, index, ndim_dim):
+    """Whether the trailing-dim scatter-add can use the non-atomic one-hot path."""
+    if ndim_dim != self.ndim - 1:
+        return False
+    if index.shape != grad.shape or index.shape[:-1] != self.shape[:-1]:
+        return False
+    if not (index.is_contiguous() and grad.is_contiguous()):
+        return False
+    width = index.shape[-1]
+    out_width = self.shape[-1]
+    if width == 0 or out_width == 0:
+        return False
+    rows = index.numel() // width
+    return (
+        out_width <= GB_ONEHOT_MAX_OUT_WIDTH
+        and rows * out_width * width <= GB_ONEHOT_MAX_MACS
+    )
+
+
 def gather_backward(grad, self, dim, index, sparse_grad):
     logger.debug("GEMS_ENFLAME GATHER_BACKWARD")
+    ndim_dim = dim if dim >= 0 else dim + self.ndim
+
+    if _gather_backward_onehot_eligible(self, grad, index, ndim_dim):
+        from .scatter_add_ import scatter_add_onehot
+
+        width = index.shape[-1]
+        out_width = self.shape[-1]
+        out = grad.new_empty(self.shape)
+        scatter_add_onehot(
+            out,
+            index,
+            grad,
+            out,
+            block_n=min(triton.next_power_of_2(out_width), GB_OH_BLOCK_N_CAP),
+            block_j=min(triton.next_power_of_2(width), GB_OH_BLOCK_J_CAP),
+            num_warps=GB_OH_WARPS,
+            has_base=False,
+        )
+        return out
+
     result = grad.new_zeros(self.shape)
     if index.ndim == 2:
-        ndim_dim = dim if dim >= 0 else dim + 2
         if ndim_dim in (0, 1):
             _gather_backward_2d(grad, index, result, ndim_dim)
             return result

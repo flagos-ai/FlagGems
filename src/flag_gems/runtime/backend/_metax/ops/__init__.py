@@ -172,7 +172,6 @@ from .lcm import lcm
 from .lcm_ import lcm_
 from .ldexp_ import ldexp_
 from .lgamma_ import lgamma, lgamma_
-from .lift_fresh import lift_fresh
 from .linalg_cholesky import linalg_cholesky
 from .linalg_inv_ex import linalg_inv_ex
 from .linalg_ldl_factor import ldl_factor
@@ -246,6 +245,10 @@ from .rnn_tanh import rnn_tanh
 from .router_gemm import router_gemm
 from .rsqrt import rsqrt, rsqrt_
 from .scalar_tensor import scalar_tensor
+from .scaled_dot_product_attention_forward import (
+    scaled_dot_product_attention,
+    scaled_dot_product_attention_forward,
+)
 from .scaled_dot_product_attention_math_for_mps import (
     _scaled_dot_product_attention_math_for_mps,
 )
@@ -486,7 +489,6 @@ __all__ = [
     "ldl_factor_ex",
     "lgamma",
     "lgamma_",
-    "lift_fresh",
     "linalg_cholesky",
     "linalg_inv_ex",
     "linalg_lstsq",
@@ -565,6 +567,8 @@ __all__ = [
     "rsqrt",
     "rsqrt_",
     "scalar_tensor",
+    "scaled_dot_product_attention",
+    "scaled_dot_product_attention_forward",
     "segment_reduce",
     "segment_reduce_out",
     "sigmoid",

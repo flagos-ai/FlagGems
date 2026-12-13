@@ -404,9 +404,6 @@ def conv2d_implicit_gemm_kernel_taps(
     IN0,
     IN1,
     IN2,
-    KVOL,
-    K12,
-    K2,
     S0,
     S1,
     S2,
@@ -431,6 +428,10 @@ def conv2d_implicit_gemm_kernel_taps(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    FULL_K: tl.constexpr,
+    KVOL: tl.constexpr,
+    K12: tl.constexpr,
+    K2: tl.constexpr,
 ):
     """Implicit-GEMM conv2d that reduces one kernel tap at a time.
 
@@ -485,7 +486,6 @@ def conv2d_implicit_gemm_kernel_taps(
         v1 = (i1 >= 0) & (i1 < IN1)
         i2 = o2 * S2 - P2 + kc * DL2
         v2 = (i2 >= 0) & (i2 < IN2)
-
         ok_m = mask_m & v0 & v1 & v2
         base_m = (
             bidx * x_ns
@@ -498,19 +498,30 @@ def conv2d_implicit_gemm_kernel_taps(
 
         for cstart in range(0, C_in_pg, BLOCK_K):
             ci = cstart + ko
-            cmask = ci < C_in_pg
-            ci_c = tl.where(cmask, ci, 0)
-
-            at = tl.load(
-                x_ptr + base_m[None, :] + (pid_g * C_in_pg + ci_c)[:, None] * x_cs,
-                mask=cmask[:, None] & ok_m[None, :],
-                other=0.0,
-            )
-            bt = tl.load(
-                w2_ptr + w_tap[:, None] + ci_c[None, :],
-                mask=mask_n[:, None] & cmask[None, :],
-                other=0.0,
-            )
+            if FULL_K:
+                at = tl.load(
+                    x_ptr + base_m[None, :] + (pid_g * C_in_pg + ci)[:, None] * x_cs,
+                    mask=ok_m[None, :],
+                    other=0.0,
+                )
+                bt = tl.load(
+                    w2_ptr + w_tap[:, None] + ci[None, :],
+                    mask=mask_n[:, None],
+                    other=0.0,
+                )
+            else:
+                cmask = ci < C_in_pg
+                ci_c = tl.where(cmask, ci, 0)
+                at = tl.load(
+                    x_ptr + base_m[None, :] + (pid_g * C_in_pg + ci_c)[:, None] * x_cs,
+                    mask=cmask[:, None] & ok_m[None, :],
+                    other=0.0,
+                )
+                bt = tl.load(
+                    w2_ptr + w_tap[:, None] + ci_c[None, :],
+                    mask=mask_n[:, None] & cmask[None, :],
+                    other=0.0,
+                )
 
             if F32:
                 acc = tl.dot(bt, at, acc, input_precision="ieee")
@@ -552,10 +563,14 @@ _COMPUTE_BOUND_MACS = 1 << 20
 # Wide A-tile policy (see _select_tiles): a 512-row tile is worth it from 4K
 # output rows up, and only while the K strip stays at most 64 wide.
 _WIDE_BLOCK_M = 512
+_WIDE_BLOCK_M_5X5 = 1024
 # Tile used when the B side is 64 wide and the K strip is at most 32.
-_MID_BLOCK_M = 256
+_MID_BLOCK_M = 512
 _WIDE_BLOCK_M_MIN_M = 4096
 _WIDE_BLOCK_K_MAX = 64
+# Problems below this many output rows cannot amortise the widest A tile.
+_SMALL_TILE_M = 32768
+_SMALL_BLOCK_M = 128
 
 
 def _select_tiles(M, C_out_pg, C_in_pg, KDIM, is_ieee_fp32):
@@ -597,21 +612,41 @@ def _select_tiles(M, C_out_pg, C_in_pg, KDIM, is_ieee_fp32):
         return 32, 16, 32, 1
     block_k = _next_pow2(C_in_pg, 8, 128)
     wide_tile = M >= _WIDE_BLOCK_M_MIN_M and block_k <= _WIDE_BLOCK_K_MAX
+    wide_bm = _WIDE_BLOCK_M_5X5 if KDIM // C_in_pg > 9 else _WIDE_BLOCK_M
     if is_ieee_fp32:
+        bn = _next_pow2(C_out_pg, 16, 64)
         if KDIM <= 64:
             return 128, 64, 32, 1
         if wide_tile:
-            return _WIDE_BLOCK_M, 32, 32, 1
-        return 64, 32, 32, 1
-    block_n = _next_pow2(C_out_pg, 32, 128)
+            if M < _SMALL_TILE_M and bn >= 32:
+                return 128, bn, 32, 1
+            if KDIM // C_in_pg > 16:
+                return 256, bn, 32, 1
+            return _WIDE_BLOCK_M, bn, 32, 1
+        return 64, bn, 32, 1
+    block_n = _next_pow2(C_out_pg, 16 if block_k >= 16 else 32, 128)
     if wide_tile and block_n <= 32:
-        return _WIDE_BLOCK_M, block_n, 32, 1
-    # A 64-wide B tile halves the MMA width, so the A tile has to shrink as
-    # well: 256 rows is the measured optimum there ((64,32,210,210)x5x5 s2:
-    # 20.91 ms vs 31.47 ms at BM=128 and 25.01 ms at BM=512).
+        # Narrow-B small problems pay more for the wide A tile than they save.
+        if M < _SMALL_TILE_M and block_n >= 32:
+            return _SMALL_BLOCK_M, block_n, 32, 1
+        return wide_bm, block_n, 32, 1
     if M >= _WIDE_BLOCK_M_MIN_M and block_n <= 64 and block_k <= 32:
         return _MID_BLOCK_M, block_n, 32, 1
     return 128, block_n, 32, 1
+
+
+def _use_row_block_conv_forward(
+    in_n, in_c_pg, out_c_pg, out_height, out_width, stride_w, dilation_w
+):
+    """Pick the row-block transposed-GEMM forward only where its output-width
+    axis stays affine (width stride/dilation 1) and the channel tiles are wide
+    enough to fold several image rows per dot; elsewhere the flat per-tap
+    kernel is faster."""
+    if stride_w != 1 or dilation_w != 1:
+        return False
+    if in_c_pg < 32 or out_c_pg < 16 or out_width < 16:
+        return False
+    return in_n * out_height * out_width >= 8192
 
 
 def _launch_conv2d_implicit_gemm(
@@ -664,9 +699,6 @@ def _launch_conv2d_implicit_gemm(
         int(x.shape[2]),
         int(x.shape[3]),
         1,
-        kvol,
-        int(w.shape[3]),
-        1,
         stride[0],
         stride[1],
         1,
@@ -691,6 +723,10 @@ def _launch_conv2d_implicit_gemm(
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         BLOCK_K=block_k,
+        FULL_K=(c_in_pg % block_k == 0 and block_k >= 16),
+        KVOL=kvol,
+        K12=int(w.shape[3]),
+        K2=1,
         num_warps=num_warps,
     )
     return out
@@ -741,17 +777,38 @@ class Conv2d(torch.autograd.Function):
         # _launch_conv2d_implicit_gemm). The K<16 channel-padding dance of the
         # per-tap kernel is not needed here: BLOCK_K stays 32 and masked K
         # lanes contribute zeros to the dot.
-        output = _launch_conv2d_implicit_gemm(
-            input,
-            weight,
-            bias,
-            (stride_height, stride_width),
-            (padding_height, padding_width),
-            (dilation_height, dilation_width),
-            groups,
+        if _use_row_block_conv_forward(
+            in_n,
+            int(input.shape[1]) // groups,
+            out_c // groups,
             out_height,
             out_width,
-        )
+            stride_width,
+            dilation_width,
+        ):
+            from .convolution_overrideable import _conv2d_forward
+
+            output = _conv2d_forward(
+                input,
+                weight,
+                bias,
+                (stride_height, stride_width),
+                (padding_height, padding_width),
+                (dilation_height, dilation_width),
+                groups,
+            )
+        else:
+            output = _launch_conv2d_implicit_gemm(
+                input,
+                weight,
+                bias,
+                (stride_height, stride_width),
+                (padding_height, padding_width),
+                (dilation_height, dilation_width),
+                groups,
+                out_height,
+                out_width,
+            )
 
         # Save ORIGINAL tensors for backward
         ctx.save_for_backward(weight, input, bias)

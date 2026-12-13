@@ -50,7 +50,33 @@ def as_strided_scatter_backward_kernel(
     STORAGE_OFFSET: tl.constexpr,
     HAS_SOURCE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    MODE: tl.constexpr,
+    READ_COLS,
+    ROW_STRIDE,
+    COL_STRIDE,
+    NUM_CT,
+    COL_BLOCK: tl.constexpr,
 ):
+    if MODE == 1:
+        offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        self_mask = offsets < self_numel
+        value = tl.load(grad_output + offsets, mask=self_mask)
+        tl.store(grad_self + offsets, value, mask=self_mask)
+        src_mask = offsets < src_numel
+        tl.store(grad_src + offsets, value, mask=src_mask)
+        return
+    if MODE == 2:
+        pid = tl.program_id(0)
+        row = pid // NUM_CT
+        tile = pid - row * NUM_CT
+        col = tile * COL_BLOCK + tl.arange(0, COL_BLOCK)
+        col_mask = col < READ_COLS
+        target = STORAGE_OFFSET + row * ROW_STRIDE + col * COL_STRIDE
+        value = tl.load(grad_output + target, mask=col_mask)
+        tl.store(grad_src + row * READ_COLS + col, value, mask=col_mask)
+        tl.store(grad_self + target, value, mask=col_mask)
+        return
+
     logical = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
 
     self_mask = logical < self_numel
@@ -149,12 +175,11 @@ def as_strided_scatter_backward(
         if target_offset < 0 or final_offset >= grad_output.numel():
             raise RuntimeError("as_strided_scatter_backward view is out of bounds")
 
-    grad_self = torch.empty(self.shape, dtype=self.dtype, device=self.device)
     grad_src = torch.empty(src.shape, dtype=src.dtype, device=src.device)
     self_numel = self.numel()
     src_numel = src.numel()
-    launch_numel = max(self_numel, src_numel)
-    if launch_numel == 0:
+    if not has_source:
+        grad_self = torch.zeros(self.shape, dtype=self.dtype, device=self.device)
         return grad_self, grad_src
 
     decode_dimensions = sorted(
@@ -167,9 +192,53 @@ def as_strided_scatter_backward(
     )
     decode_stride = tuple(item[0] for item in decode_dimensions)
     decode_size = tuple(item[1] for item in decode_dimensions)
-    # 256 elements balance launch overhead and occupancy for both output paths.
-    block_size = 256
-    grid = (triton.cdiv(launch_numel, block_size),)
+
+    launch_numel = max(self_numel, src_numel)
+    grad_contig = grad_output.is_contiguous()
+    covers_storage = (
+        grad_contig
+        and target_offset == 0
+        and expected_numel == self_numel
+        and _view_covers_storage(size, stride)
+    )
+    rank = len(size)
+    if covers_storage:
+        grad_self = torch.empty(self.shape, dtype=self.dtype, device=self.device)
+        block_size = 1024
+        grid = (triton.cdiv(self_numel, block_size),)
+        launch = dict(
+            MODE=1, READ_COLS=0, ROW_STRIDE=0, COL_STRIDE=0, NUM_CT=1, COL_BLOCK=1
+        )
+    elif grad_contig and rank <= 2 and self_numel < (1 << 31) and src_numel >= 16384:
+        if rank == 2:
+            rows_, cols_ = size
+            row_strides_, col_strides_ = stride
+        elif rank == 1:
+            rows_, cols_ = 1, size[0]
+            row_strides_, col_strides_ = 0, stride[0]
+        else:
+            rows_, cols_ = 1, 1
+            row_strides_, col_strides_ = 0, 1
+        col_block = min(2048, max(1, triton.next_power_of_2(cols_)))
+        num_ct = triton.cdiv(cols_, col_block)
+        grid = (rows_ * num_ct,)
+        grad_self = torch.zeros(self.shape, dtype=self.dtype, device=self.device)
+        launch = dict(
+            MODE=2,
+            READ_COLS=cols_,
+            ROW_STRIDE=row_strides_,
+            COL_STRIDE=col_strides_,
+            NUM_CT=num_ct,
+            COL_BLOCK=col_block,
+        )
+    else:
+        grad_self = torch.empty(self.shape, dtype=self.dtype, device=self.device)
+        block_size = 256
+        grid = (triton.cdiv(launch_numel, block_size),)
+        launch = dict(
+            MODE=0, READ_COLS=0, ROW_STRIDE=0, COL_STRIDE=0, NUM_CT=1, COL_BLOCK=1
+        )
+
     with torch_device_fn.device(self.device):
         as_strided_scatter_backward_kernel[grid](
             grad_output,
@@ -185,7 +254,19 @@ def as_strided_scatter_backward(
             DECODE_STRIDE=decode_stride,
             STORAGE_OFFSET=target_offset,
             HAS_SOURCE=has_source,
-            BLOCK_SIZE=block_size,
-            num_warps=4,
+            BLOCK_SIZE=1024 if launch["MODE"] == 1 else 256,
+            num_warps=(
+                4 if launch["MODE"] != 2 else max(1, min(4, launch["COL_BLOCK"] // 128))
+            ),
+            **{k: v for k, v in launch.items() if k not in ("BLOCK_SIZE", "num_warps")},
         )
     return grad_self, grad_src
+
+
+def _view_covers_storage(size, stride):
+    span = 1
+    for dim in range(len(size) - 1, -1, -1):
+        if size[dim] > 1 and stride[dim] != span:
+            return False
+        span *= size[dim]
+    return True

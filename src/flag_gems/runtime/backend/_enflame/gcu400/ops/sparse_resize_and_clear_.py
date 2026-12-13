@@ -15,11 +15,10 @@
 
 The shared implementation is already a pure metadata/storage swap (no Triton
 kernel involved: the operator never touches elements), so the only lever left
-is host dispatch cost.  The benchmark harness times the whole call, and on this
-backend each ``torch.empty`` costs ~7.8us of dispatcher time while
-``Tensor.new_empty`` -- same allocator, but no dtype/device re-validation from
-Python -- costs ~5.4us.  Both buffers are therefore created through the source
-tensors' own ``new_empty``.
+is host dispatch cost.  The benchmark harness times the whole call, so the two
+fresh empty buffers are allocated by the size-only ``aten::sparse_coo_tensor``
+overload, invoked directly rather than through the ``torch.sparse_coo_tensor``
+Python entry point: one dispatcher call, no per-call argument re-validation.
 
 Semantics are unchanged: a non-empty tensor gets *fresh* empty index/value
 buffers (aliases taken before the call keep the old entries), an already-empty
@@ -33,9 +32,9 @@ import torch
 
 logger = logging.getLogger(__name__)
 
-# Hoisted callables: the whole operator is dispatcher-bound, so the two module
+# Hoisted callables: the whole operator is dispatcher-bound, so the module
 # attribute lookups per call are part of the measured cost.
-_sparse_coo_tensor = torch.sparse_coo_tensor
+_aten_sparse_coo_tensor_size = torch.ops.aten.sparse_coo_tensor.size
 _is_grad_enabled = torch.is_grad_enabled
 
 
@@ -55,7 +54,6 @@ def sparse_resize_and_clear_(
             "a leaf Variable that requires grad is being used in an in-place operation"
         )
 
-    size = tuple(size)
     if len(size) != sparse_dim + dense_dim:
         raise RuntimeError(
             f"number of dimensions must be sparse_dim ({sparse_dim}) + "
@@ -73,7 +71,7 @@ def sparse_resize_and_clear_(
     # this tensor object.  The size-only constructor allocates both empty
     # buffers inside a single dispatcher call, which is measurably cheaper than
     # building the two zero-length buffers from Python first.
-    self.data = _sparse_coo_tensor(size=size, dtype=self.dtype, device=self.device)
+    self.data = _aten_sparse_coo_tensor_size(size, dtype=self.dtype, device=self.device)
     if dense_dim:
         # The size-only constructor always splits size into sparse_dim == len
         # and dense_dim == 0, so a hybrid layout needs the split restored.  The
