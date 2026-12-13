@@ -353,6 +353,7 @@ def test_mul_contiguous_alias_expanded(tmp_path):
         import importlib
         import sys
         from pathlib import Path
+        from unittest.mock import Mock, patch
 
         import torch
 
@@ -366,22 +367,20 @@ def test_mul_contiguous_alias_expanded(tmp_path):
         backend = importlib.import_module(entry.__module__)
         assert Path(backend.__file__).as_posix().endswith(sys.argv[1])
 
+        launchers = backend._REAL_LAUNCHERS
         launch = backend._launch_contiguous_tensor_tensor
-        called = []
-        def profile(frame, event, arg):
-            if event == "call" and frame.f_code is launch.__code__:
-                called.append(frame.f_code)
+        assert launchers[0] is launch
+        observed_launch = Mock(wraps=launch)
 
         expected = torch.arange(1, 258, dtype=torch.float32, device="cpu") * 2
         x = torch.arange(1, 258, dtype=torch.float32, device=flag_gems.device)
         y = torch.full_like(x, 2)
-        sys.setprofile(profile)
-        try:
+        # The backend dispatches through the bound tuple. Observe its
+        # contiguous entry without replacing the launcher's behavior.
+        with patch.object(backend, "_REAL_LAUNCHERS", (observed_launch, *launchers[1:])):
             out = entry(x, y, out=x) if hopper else entry(x, y)
-        finally:
-            sys.setprofile(None)
 
-        assert called == [launch.__code__]
+        observed_launch.assert_called_once()
         assert out is x
         torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
         torch.testing.assert_close(y.cpu(), torch.full_like(expected, 2), rtol=0, atol=0)
