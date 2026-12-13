@@ -128,8 +128,31 @@ def _flat_path_ok(A):
     )
 
 
+class RsqrtAutogradFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, A):
+        if _flat_path_ok(A):
+            out = torch.empty_like(A)
+            _launch_rsqrt(A, out, False)
+        else:
+            from flag_gems.ops.rsqrt import rsqrt_func as _generic_rsqrt
+
+            out = _generic_rsqrt(A)
+        ctx.save_for_backward(out)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (result,) = ctx.saved_tensors
+        from flag_gems.ops.rsqrt import rsqrt_backward as _generic_backward
+
+        return _generic_backward(grad_output, result)
+
+
 def rsqrt(A):
     logger.debug("GEMS_ENFLAME RSQRT")
+    if torch.is_grad_enabled() and A.requires_grad:
+        return RsqrtAutogradFunction.apply(A)
     if not _flat_path_ok(A):
         from flag_gems.ops.rsqrt import rsqrt as _public
 

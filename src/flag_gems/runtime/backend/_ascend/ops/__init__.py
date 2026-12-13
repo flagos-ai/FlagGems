@@ -75,6 +75,7 @@ from .attention import (
     scaled_dot_product_attention_backward,
     scaled_dot_product_attention_forward,
 )
+from .avg_pool3d_backward import avg_pool3d_backward
 from .baddbmm import baddbmm
 from .batch_norm_backward_elemt import batch_norm_backward_elemt
 from .beam_search_score_ import beam_search_score_
@@ -108,6 +109,7 @@ from .col2im import col2im
 from .column_stack_out import column_stack_out
 from .concat import concat
 from .concatenate import concatenate
+from .conv2d import conv2d
 from .conv_tbc import conv_tbc, conv_tbc_out
 from .convolution_backward import convolution_backward, convolution_backward_out
 from .copy import copy, copy_
@@ -434,6 +436,7 @@ from .rad2deg_ import rad2deg_
 from .randint_like import randint_like
 from .randperm import randperm
 from .reflection_pad1d_out import reflection_pad1d_out
+from .reflection_pad3d import reflection_pad3d, reflection_pad3d_out
 from .relu6_ import relu6_
 from .renorm import renorm
 from .renorm_ import renorm_
@@ -613,6 +616,7 @@ __all__ = [
     "asin",
     "asin_",
     "atan2_",
+    "avg_pool3d_backward",
     "baddbmm",
     "batch_norm_backward_elemt",
     "beam_search_score_",
@@ -645,6 +649,7 @@ __all__ = [
     "column_stack_out",
     "concat",
     "concatenate",
+    "conv2d",
     "conv_tbc",
     "conv_tbc_out",
     "convolution_backward",
@@ -1009,6 +1014,8 @@ __all__ = [
     "randint_like",
     "randperm",
     "reflection_pad1d_out",
+    "reflection_pad3d",
+    "reflection_pad3d_out",
     "relu6_",
     "renorm",
     "renorm_",

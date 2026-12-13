@@ -25,7 +25,7 @@ import flag_gems
 from . import accuracy_utils as utils
 
 # FlagGems provides its own Triton transpose-convolution kernel, so this test
-# exercises that kernel directly (flag_gems.ops.cudnn_convolution_transpose) and
+# exercises that kernel directly (flag_gems.cudnn_convolution_transpose) and
 # compares it against the generic torch conv_transpose2d reference. It must not
 # call the cuDNN-only aten entry point torch.cudnn_convolution_transpose, which
 # is unavailable on backends built without cuDNN (e.g. ROCm, which uses MIOpen).
@@ -79,7 +79,7 @@ def test_cudnn_convolution_transpose(
         dilation=(dilation, dilation),
     ).to(dtype)
 
-    res_out = flag_gems.ops.cudnn_convolution_transpose(
+    res_out = flag_gems.cudnn_convolution_transpose(
         inp,
         weight,
         padding=(padding, padding),
@@ -92,4 +92,50 @@ def test_cudnn_convolution_transpose(
         allow_tf32=False,
     )
 
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+# The output_padding rows are only zero when padding == 0: with padding > 0
+# the first padding rows of the strip are reached by taps and must carry
+# values.  The overlay used to zero-fill the strip whenever
+# padding < output_padding, which corrupted those rows.
+@pytest.mark.cudnn_convolution_transpose
+@pytest.mark.parametrize(
+    "shape, kernel, stride, padding, output_padding, dtype",
+    [
+        ((1, 1, 2, 2), (1, 1, 3, 3), 3, 1, 2, torch.float32),
+        ((2, 2, 3, 3), (2, 2, 3, 3), 3, 2, 1, torch.float32),
+        ((1, 1, 2, 2), (1, 1, 3, 3), 3, 1, 2, torch.float16),
+        ((1, 2, 5, 5), (2, 2, 3, 3), 2, 0, 1, torch.float32),
+    ],
+)
+def test_cudnn_convolution_transpose_padding_lt_output_padding(
+    shape, kernel, stride, padding, output_padding, dtype
+):
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device, requires_grad=False)
+    weight = torch.randn(
+        kernel, dtype=dtype, device=flag_gems.device, requires_grad=False
+    )
+    ref_out = F.conv_transpose2d(
+        utils.to_reference(inp, True),
+        utils.to_reference(weight, True),
+        bias=None,
+        stride=(stride, stride),
+        padding=(padding, padding),
+        output_padding=(output_padding, output_padding),
+        groups=1,
+        dilation=(1, 1),
+    ).to(dtype)
+    res_out = flag_gems.cudnn_convolution_transpose(
+        inp,
+        weight,
+        padding=(padding, padding),
+        output_padding=(output_padding, output_padding),
+        stride=(stride, stride),
+        dilation=(1, 1),
+        groups=1,
+        benchmark=False,
+        deterministic=False,
+        allow_tf32=False,
+    )
     utils.gems_assert_close(res_out, ref_out, dtype)
