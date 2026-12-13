@@ -24904,7 +24904,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: '5.5.0'
+  - alpha: '5.6.0'
 - id: zero_out
   description: Fills tensor with zeros but assign the output to the `out` tensor.
   for:
