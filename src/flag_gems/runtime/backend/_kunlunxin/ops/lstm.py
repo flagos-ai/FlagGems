@@ -38,6 +38,8 @@ from flag_gems.ops.dropout import dropout as _dropout
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
+from .contiguous import contiguous as _contiguous
+
 logger = logging.getLogger(__name__)
 
 __all__ = ["lstm"]
@@ -497,8 +499,8 @@ def lstm(
         raise RuntimeError("Expected sequence length to be larger than 0 in RNN")
 
     hx0, cx0 = hx
-    hx0 = hx0.contiguous()
-    cx0 = cx0.contiguous()
+    hx0 = _contiguous(hx0)
+    cx0 = _contiguous(cx0)
     hidden_size = hx0.shape[2]
     num_directions = 2 if bidirectional else 1
     final_h = torch.empty(
