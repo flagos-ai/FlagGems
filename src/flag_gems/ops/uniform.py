@@ -118,7 +118,7 @@ def uniform_kernel(
 UNROLL = 4
 
 
-def uniform_(self, from_=0.0, to=1.0, *, generator=None):
+def _uniform_impl(self, from_=0.0, to=1.0, *, generator=None):
     logger.debug("GEMS UNIFORM")
     N = volume(self.shape)
     grid_fn = lambda meta: (triton.cdiv(N, meta["BLOCK"] * UNROLL),)
@@ -130,6 +130,52 @@ def uniform_(self, from_=0.0, to=1.0, *, generator=None):
     with torch_device_fn.device(self.device):
         uniform_kernel[grid_fn](self, N, philox_seed, philox_offset, from_, to)
     return self
+
+
+class _UniformInplace(torch.autograd.Function):
+    """Autograd bridge for ``uniform_``.
+
+    ``_FULL_CONFIG`` overrides the device key of ``aten::uniform_`` but leaves
+    the Autograd key to ATen's ``UniformBackward0``.  Without a bridge of our
+    own the Triton ``uniform_backward`` kernel would never run, so the
+    differentiable path is routed through this Function, whose ``backward``
+    calls ``flag_gems.ops.uniform_backward``.
+
+    The RNG behaviour is unchanged: the forward still draws
+    ``numel`` philox counters from the generator (or the given ``generator``),
+    so the sampled values -- and the generator's resulting state -- match a
+    native ``uniform_`` call exactly.
+    """
+
+    @staticmethod
+    def forward(ctx, self, from_, to, generator):
+        # ``mark_dirty`` is required: without it PyTorch does not treat the
+        # call as an in-place view op and the "leaf Variable ... used in an
+        # in-place operation" guard is skipped.  It also bumps the version
+        # counter, so the no-bridge path below does not need to.
+        ctx.mark_dirty(self)
+        # Toggling grad off keeps the launch itself from being recorded again;
+        # the Triton kernel allocates nothing and does not recurse into
+        # ``uniform_``.
+        with torch.no_grad():
+            _uniform_impl(self, from_, to, generator=generator)
+        return self
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        from flag_gems.ops.uniform_backward import uniform_backward
+
+        return uniform_backward(grad_output), None, None, None
+
+
+def uniform_(self, from_=0.0, to=1.0, *, generator=None):
+    logger.debug("GEMS UNIFORM")
+    if torch.is_grad_enabled() and self.requires_grad:
+        return _UniformInplace.apply(self, from_, to, generator)
+    # ADInplaceOrView already bumps the version counter for the aten::uniform_
+    # in-place schema, the same as for ``fill_``; bumping it here as well would
+    # advance it twice and diverge from native PyTorch.
+    return _uniform_impl(self, from_, to, generator=generator)
 
 
 def uniform(self, from_=0.0, to=1.0, *, generator=None):

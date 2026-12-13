@@ -2828,7 +2828,18 @@ _FULL_CONFIG = (
     ("unfold_backward", unfold_backward),
     ("unfold_copy", unfold_copy),
     ("uniform", uniform),
-    ("uniform_", uniform_),
+    # Autograd fallthrough: the _UniformInplace wrapper in
+    # ``flag_gems.ops.uniform`` owns the differentiable path and calls
+    # ``flag_gems.uniform_backward``. There is deliberately no
+    # "uniform_backward" entry: ATen has no ``aten::uniform_backward`` schema,
+    # so the backward kernel is reached only through
+    # _UniformInplace.backward.
+    (
+        "uniform_",
+        uniform_,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("unique_consecutive", unique_consecutive),
     ("unique_dim", unique_dim),
     ("unique_dim_consecutive", unique_dim_consecutive),

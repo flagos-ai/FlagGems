@@ -24241,19 +24241,21 @@ ops:
   - Distribution
   stages:
   - stable: '2.1'
-- id: uniform_backward_
-  description: |
-    The backward computation of `uniform_()`.
-    Resampling severs the graph, so the gradient is identically zero.
+- id: uniform_backward
+  description: The backward computation of `uniform_()`, exercised through the autograd
+    of the forward operator. ATen has no `uniform_backward` schema, so this is reached
+    via `_UniformInplace.backward` in `flag_gems.ops.uniform` rather than a standalone
+    dispatch entry. Resampling severs the graph, so the gradient it returns is identically
+    zero.
   for:
-  - uniform_backward_
+  - uniform_
   labels:
   - aten
   - KernelGen
   kind:
   - Math
   stages:
-  - alpha: '5.5.0'
+  - alpha: '5.6.0'
 - id: unique2
   description: Returns the unique elements of the input tensor. This is an internal
     PyTorch function.

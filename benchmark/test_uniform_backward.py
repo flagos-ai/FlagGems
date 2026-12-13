@@ -20,7 +20,8 @@ import flag_gems
 
 from . import base, consts
 
-# 被测 shape：覆盖小/中/大尺寸以跨越启动开销与带宽瓶颈。
+# Shapes cover small/medium/large sizes so each case crosses both the
+# launch-overhead and the bandwidth-bound regime.
 SHAPES = [(1024,), (1024, 1024), (4096, 4096)]
 
 
@@ -46,14 +47,14 @@ class UniformBackwardBenchmark(base.GenericBenchmark):
         self.shape_desc = "input shape"
 
 
-@pytest.mark.uniform_backward_
-def test_uniform_backward_():
+@pytest.mark.uniform_backward
+def test_uniform_backward():
     bench = UniformBackwardBenchmark(
         case_fn=case_fn,
         build_inputs_fn=build_inputs_fn,
-        op_name="uniform_backward_",
+        op_name="uniform_backward",
         torch_op=torch_op,
-        gems_op=flag_gems.uniform_backward_,
+        gems_op=flag_gems.uniform_backward,
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()
