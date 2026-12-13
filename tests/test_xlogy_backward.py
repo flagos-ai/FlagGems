@@ -39,7 +39,8 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
-# 被测 shape：覆盖小/中/大尺寸以跨越启动开销与带宽瓶颈。
+# Broad shapes, small to large, so both the launch-bound and bandwidth-bound
+# regimes are covered.
 SHAPES = [(1,), (17,), (4, 7), (33, 17), (8, 3, 5)]
 
 # (self_shape, other_shape): the upstream gradient takes the broadcast shape.
