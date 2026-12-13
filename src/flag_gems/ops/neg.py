@@ -37,24 +37,25 @@ def _offset(index, shape: tl.constexpr, strides: tl.constexpr):
 def _negative_value(x):
     # Arithmetic 0-x may lose the sign of +0. Flip finite/inf sign bits
     # explicitly; keep the native, dtype-dependent arithmetic NaN behavior.
-    if x.dtype == tl.float64:
-        integer_type = tl.uint64
-        width = 64
-    elif x.dtype == tl.float32:
-        integer_type = tl.uint32
-        width = 32
-    elif x.dtype == tl.float16 or x.dtype == tl.bfloat16:
-        integer_type = tl.uint16
-        width = 16
+    if (
+        x.dtype == tl.float64
+        or x.dtype == tl.float32
+        or x.dtype == tl.float16
+        or x.dtype == tl.bfloat16
+    ):
+        width: tl.constexpr = x.dtype.primitive_bitwidth
+        integer_type: tl.constexpr = (
+            tl.uint64 if width == 64 else tl.uint32 if width == 32 else tl.uint16
+        )
+        sign = tl.full((), 1, integer_type) << (width - 1)
+        flipped = (
+            (x.to(integer_type, bitcast=True) ^ sign)
+            .to(integer_type)
+            .to(x.dtype, bitcast=True)
+        )
+        return tl.where(x == x, flipped, -x)
     else:
         return -x
-    sign = tl.full((), 1, integer_type) << (width - 1)
-    flipped = (
-        (x.to(integer_type, bitcast=True) ^ sign)
-        .to(integer_type)
-        .to(x.dtype, bitcast=True)
-    )
-    return tl.where(x == x, flipped, -x)
 
 
 @triton.jit
@@ -149,6 +150,13 @@ def neg(A):
     logger.debug("GEMS NEG")
     if torch.is_grad_enabled() and A.requires_grad:
         return NegFunction.apply(A)
+    from torch._subclasses.fake_tensor import is_fake
+
+    if is_fake(A):
+        from torch._refs import neg as reference_neg
+
+        with torch._C._AutoDispatchBelowAutograd():
+            return reference_neg(A)
     return neg_func(A)
 
 
@@ -160,11 +168,21 @@ def neg_(A):
 class NegFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, A):
+        from torch._subclasses.fake_tensor import is_fake
+
+        if is_fake(A):
+            from torch._refs import neg as reference_neg
+
+            ctx.backward_plan = None
+            with torch._C._AutoDispatchBelowAutograd():
+                return reference_neg(A)
         ctx.backward_plan = _make_negative_backward(A)
         return neg_func(A)
 
     @staticmethod
     def backward(ctx, grad_output):
+        if ctx.backward_plan is None:
+            return neg(grad_output)
         if torch.is_grad_enabled() and grad_output.requires_grad:
             return NegFunction.apply(grad_output)
         return ctx.backward_plan(grad_output)
