@@ -16,6 +16,7 @@
 
 import logging
 
+from flag_gems.ops.baddbmm import baddbmm_out as _generic_baddbmm_out
 from flag_gems.ops.baddbmm_ import baddbmm_ as _generic_baddbmm_
 
 from .baddbmm import _can_use_ppu_baddbmm, baddbmm
@@ -40,7 +41,10 @@ def baddbmm_(self, A, B, *, beta=1.0, alpha=1.0):
             return self.copy_(baddbmm(self, A, B, beta=beta, alpha=alpha))
         # Candidate measurements may write self more than once before launch.
         bias = self if beta == 0 else self.clone()
-        return _dispatch_ppu_bmm(A, B, self, bias=bias, alpha=alpha, beta=beta)
+        routed = _dispatch_ppu_bmm(A, B, self, bias=bias, alpha=alpha, beta=beta)
+        if routed is not None:
+            return routed
+        return _generic_baddbmm_out(bias, A, B, beta=beta, alpha=alpha, out=self)
     return _generic_baddbmm_(self, A, B, beta=beta, alpha=alpha)
 
 

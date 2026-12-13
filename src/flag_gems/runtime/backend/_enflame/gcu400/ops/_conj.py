@@ -33,13 +33,13 @@ def _conj(input: torch.Tensor) -> torch.Tensor:
     if not input.is_complex():
         raise RuntimeError("_conj only supports complex tensors")
 
-    # Calling ``input.conj()`` directly re-enters this function (FlagGems registers ``aten::conj`` /
+    # Calling ``torch.conj(input)`` directly re-enters this function (FlagGems registers ``aten::conj`` /
     # ``aten::_conj`` on the same dispatch key), so temporarily exclude PrivateUse1 first,
     # letting the call fall through to the native composite implementation, which returns a view with the conjugate bit
     # set.
     # This switch is thread-local and must be set/restored in pairs.
     torch._C._dispatch_tls_set_dispatch_key_excluded(_PRIVATE_USE1, True)
     try:
-        return torch.ops.aten.conj(input)
+        return torch.conj(input)
     finally:
         torch._C._dispatch_tls_set_dispatch_key_excluded(_PRIVATE_USE1, False)

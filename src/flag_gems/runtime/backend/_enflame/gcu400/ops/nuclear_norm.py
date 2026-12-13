@@ -31,14 +31,13 @@ _K_TRIDIAG_MAX = 128
 _ROWS_FUSED_MAX = 8192
 _K_BLOCK_MAX = 1024
 _BLOCK_NB = 32
-_BLOCK_BC = 128
+_BLOCK_BC = 256
 _GRAM_BM = 64
 _GRAM_BK = 64
 _GRAM_MAX_ITERS = 64
 _WHOLE_MAX_SWEEPS = 12
-_BLOCK_SWEEPS = 8
-_BLOCK_INNER = 1
-_ROW_CHUNK = 64
+_BLOCK_SWEEPS = 1
+_BLOCK_INNER = 64
 
 
 @triton.jit
@@ -397,6 +396,7 @@ def _block_eig_kernel(
     P,
     P_REAL,
     step,
+    r_base,
     NB: tl.constexpr,
     SN: tl.constexpr,
     INNER: tl.constexpr,
@@ -440,33 +440,27 @@ def _block_eig_kernel(
 
     m_s = SN - 1
     inv2_s = (m_s + 1) // 2
-    inner = 0
-    active = tl.full((), 1, tl.int32)
     sz = SN * SN
     par = 0
     wpar = 0
-    while active == 1:
-        for r in range(m_s):
-            _mix_quad_pass(
-                s_base + par * sz, s_base + (1 - par) * sz, SN, r, m_s, inv2_s, SN, SN
-            )
-            _mix_w2_pass(
-                w_base + wpar * sz,
-                w_base + (1 - wpar) * sz,
-                s_base + par * sz,
-                SN,
-                r,
-                m_s,
-                inv2_s,
-                SN,
-                SN,
-            )
-            par = 1 - par
-            wpar = 1 - wpar
-        inner += 1
-        off2, diag2 = _offdiag_energy(s_base + par * sz, SN, SN, SN)
-        tol2 = 1.0e-14 * diag2 + 1.0e-30
-        active = tl.where((off2 > tol2) & (inner < INNER), 1, 0)
+    for it in tl.static_range(INNER):
+        r = (r_base + it) % m_s
+        _mix_quad_pass(
+            s_base + par * sz, s_base + (1 - par) * sz, SN, r, m_s, inv2_s, SN, SN
+        )
+        _mix_w2_pass(
+            w_base + wpar * sz,
+            w_base + (1 - wpar) * sz,
+            s_base + par * sz,
+            SN,
+            r,
+            m_s,
+            inv2_s,
+            SN,
+            SN,
+        )
+        par = 1 - par
+        wpar = 1 - wpar
 
     w = tl.load(w_base + wpar * sz + idx[:, None] * SN + idx[None, :])
     tl.store(w_base + idx[:, None] * SN + idx[None, :], w)
@@ -858,7 +852,8 @@ def _nuclear_block_path(a, batch, m, n, k, rows, out):
                 BLOCK=1024,
                 num_warps=4,
             )
-        for _ in range(_BLOCK_SWEEPS):
+        for sweep in range(_BLOCK_SWEEPS):
+            r_base = (sweep * _BLOCK_INNER) % (sn - 1)
             for step in range(p - 1):
                 _block_eig_kernel[(batch, p)](
                     g,
@@ -871,6 +866,7 @@ def _nuclear_block_path(a, batch, m, n, k, rows, out):
                     p,
                     p_real,
                     step,
+                    r_base,
                     NB=_BLOCK_NB,
                     SN=sn,
                     INNER=_BLOCK_INNER,

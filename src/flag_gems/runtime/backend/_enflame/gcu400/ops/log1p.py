@@ -75,6 +75,23 @@ def _config(n_elements, dtype):
     return BS, min(G, num_tile), nw, ST
 
 
+def _backward_config(n_elements, dtype):
+    """Launch tiers for the memory/divide-bound ``grad / (1 + x)`` kernel.
+
+    Separate from the forward ``_config``: without the ``tl.log`` extern the
+    backward stream needs a narrow block on a full grid to keep all CTAs busy.
+    """
+    if n_elements <= 4096:
+        BS = max(512, triton.next_power_of_2(n_elements // 2))
+        return BS, min(_GRID_SIZE, triton.cdiv(n_elements, BS)), 2, 1
+    if n_elements < (1 << 20):
+        BS = triton.next_power_of_2(triton.cdiv(n_elements, _GRID_SIZE))
+        BS = max(512, min(BS, 32768))
+    else:
+        BS = 32768
+    return BS, min(_GRID_SIZE, triton.cdiv(n_elements, BS)), 2, 1
+
+
 def _launch(x_contig: torch.Tensor, out_contig: torch.Tensor):
     n_elements = out_contig.numel()
     if n_elements == 0:
@@ -192,7 +209,7 @@ def log1p_backward(grad_output: torch.Tensor, x: torch.Tensor):
     if n_elements == 0:
         return out
 
-    BS, G, nw, ST = _config(n_elements, out.dtype)
+    BS, G, nw, ST = _backward_config(n_elements, out.dtype)
     with torch_device_fn.device(out.device.index):
         log1p_backward_kernel[(G, 1, 1)](
             grad_contig.view(-1),

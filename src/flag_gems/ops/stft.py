@@ -33,6 +33,12 @@ logger = logging.getLogger(__name__)
 
 _FRAME_BYTES = 32 * 1024 * 1024
 _WARNED = set()
+_NV_FLAGTREE_FFT = tl.constexpr(
+    device.vendor_name == "nvidia"
+    and os.path.isfile(
+        os.path.join(os.path.dirname(triton.__file__), "FLAGTREE_BACKEND")
+    )
+)
 _NV_TWIDDLE_LIMIT = 32
 _NV_TWIDDLE_CACHE = OrderedDict()
 _NV_TWIDDLE_LOCK = threading.RLock()
@@ -130,6 +136,22 @@ def _nv_twiddle(n, fp64, input_device):
 
 @triton.jit
 def _nv_butterfly(r, i, TW, N: tl.constexpr, HALF: tl.constexpr):
+    # FlagTree spills the split/join layout at successive radix-2 stages.
+    # Exchange the weighted upper lane and its lower partner in a flat tile.
+    if _NV_FLAGTREE_FFT:
+        lane = tl.arange(0, N)
+        partner = lane ^ HALF
+        upper = (lane & HALF) != 0
+        j = (lane & (HALF - 1)) * (N // (2 * HALF))
+        c = tl.load(TW + 2 * j)
+        s = tl.load(TW + 2 * j + 1)
+        tr, ti = r * c - i * s, r * s + i * c
+        r, i = tl.where(upper, tr, r), tl.where(upper, ti, i)
+        other_r = tl.gather(r, partner, 0)
+        other_i = tl.gather(i, partner, 0)
+        return tl.where(upper, other_r - r, r + other_r), tl.where(
+            upper, other_i - i, i + other_i
+        )
     ur, vr = tl.split(tl.permute(tl.reshape(r, (N // (2 * HALF), 2, HALF)), (0, 2, 1)))
     ui, vi = tl.split(tl.permute(tl.reshape(i, (N // (2 * HALF), 2, HALF)), (0, 2, 1)))
     j = tl.arange(0, HALF)[None, :]

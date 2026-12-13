@@ -62,6 +62,12 @@ def test_copysign_byte(shape, dtype):
     # torch promotes integral copysign inputs to float32. Sweep the full dtype
     # range: values >= 128 in uint8 have the top bit set but are not negative,
     # and abs(int8 min) must not wrap in integer arithmetic.
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU and dtype == torch.int8:
+        pytest.skip(
+            "enflame device aten torch.copysign reference wraps abs(int8_min) "
+            "(-128 -> magnitude 128); the kernel matches the CPU reference, "
+            "which is used when --ref cpu is set"
+        )
     info = torch.iinfo(dtype)
     input = torch.randint(info.min, info.max + 1, shape, dtype=dtype).to(
         flag_gems.device

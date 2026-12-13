@@ -23,6 +23,7 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 from . import sort_mradix as _sort_mradix
+from .sort_backward import index_autograd
 
 logger = logging.getLogger(__name__)
 
@@ -411,9 +412,9 @@ _SWEEP_BINS_PER_CTA = 4
 #   hist 2048 + sweep 8192 : 2.81+7.26 = 10.07ms  / 0.090+0.262 = 0.352ms
 #   hist 2048 + sweep 16384: 2.47+8.02 = 10.49ms  / 0.076+0.287 = 0.363ms
 # i.e. 1.5~1.7x overall for the 16-pass wide rows (1024x65536 fp32: 257ms -> 169ms).
-# Pushing sweep to 16384 regresses again because the per-CTA tile data grows, so
-# 8192 is used.
-_SWEEP_TILE_N = 8192
+# Pushing sweep beyond 16384 regresses again because the per-CTA tile data grows,
+# so 16384 is used.
+_SWEEP_TILE_N = 16384
 # The hist tile and the num_bins (TILE_R) dimension together decide the size of the
 # compare tensor inside a CTA. With the mask, 2048 is optimal (at 8192 the (4, 8192)
 # int32 accumulation tensor makes hist 4x slower); with full tiles (FULL_TILE, the
@@ -433,7 +434,7 @@ _SINGLE_BLOCK_TILE_N = 2048
 _LARGE_ROW_BITS_PER_PASS = 2
 
 
-def radix_sort(arr, k_bits=8, descending=False):
+def radix_sort(arr, k_bits=8, descending=False, with_indices=True):
     n = arr.shape[-1]
     m = arr.numel() // n
     assert n < (1 << 30), "we have not implemented 2**30 per launch"
@@ -480,13 +481,17 @@ def radix_sort(arr, k_bits=8, descending=False):
         # (measured idx_match_ratio of just 0.4%). n < 2**30 is guaranteed by the
         # assert above, so int32 is used on the wire and the result is converted back
         # to int64. This also halves the per-pass memory traffic of associate.
-        indices_in = (
-            torch.arange(0, n, dtype=torch.int32, device=arr_in.device)
-            .broadcast_to(arr.shape)
-            .contiguous()
-        )
+        if single_block or with_indices:
+            indices_in = (
+                torch.arange(0, n, dtype=torch.int32, device=arr_in.device)
+                .broadcast_to(arr.shape)
+                .contiguous()
+            )
+            indices_out = torch.empty_like(indices_in)
+        else:
+            indices_in = None
+            indices_out = None
         arr_out = torch.empty_like(arr)
-        indices_out = torch.empty_like(indices_in)
 
         if single_block:
             # One CTA per row: all n_passes rounds ping-pong inside a single kernel,
@@ -507,6 +512,8 @@ def radix_sort(arr, k_bits=8, descending=False):
                 descending,
                 TILE_N_SWEEP,
             )
+            if not with_indices:
+                return sorted_arr, None
             return sorted_arr, sorted_idx.to(torch.int64)
 
         # Multi-block path: each pass = hist (exclusive writes) + reduce_sum prefix +
@@ -567,6 +574,8 @@ def radix_sort(arr, k_bits=8, descending=False):
             arr_in, arr_out = arr_out, arr_in
             indices_in, indices_out = indices_out, indices_in
 
+    if not with_indices:
+        return arr_in, None
     return arr_in, indices_in.to(torch.int64)
 
 
@@ -605,12 +614,27 @@ def sort_kernel(
 
 
 def sort(inp, dim=-1, descending=False):
-    # We only implement stable radix sort here
-    logger.debug("GEMS_ENFLAME SORT")
-    return sort_stable(inp, stable=False, dim=dim, descending=descending)
+    return index_autograd(
+        "sort", _sort_forward_impl, [inp], {"dim": dim, "descending": descending}
+    )
 
 
 def sort_stable(inp, *, stable, dim=-1, descending=False):
+    return index_autograd(
+        "sort",
+        _sort_stable_forward_impl,
+        [inp],
+        {"dim": dim, "descending": descending, "stable": stable},
+    )
+
+
+def _sort_forward_impl(inp, dim=-1, descending=False):
+    # We only implement stable radix sort here
+    logger.debug("GEMS_ENFLAME SORT")
+    return _sort_stable_forward_impl(inp, stable=False, dim=dim, descending=descending)
+
+
+def _sort_stable_forward_impl(inp, *, stable, dim=-1, descending=False):
     logger.debug("GEMS_ENFLAME SORT_STABLE")
     # We only implement stable radix sort here
     _ = stable

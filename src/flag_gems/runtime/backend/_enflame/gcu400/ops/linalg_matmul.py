@@ -338,10 +338,13 @@ def _linalg_bmm_persistent(a, b):
     # bmm risks a 64x64 retry grid beyond the launch limit on the model shapes;
     # correctness first, so those problems come here even in fp32.
     grid_risk = _bmm_grid_risk(batch, M, N)
-    # fp32 otherwise keeps bmm's tier table: the 4-byte tiles fit only two
-    # 128-deep stages in DSM, and the block_ptr path measured 1.8x slower than
-    # bmm there ((2,4096,4096,4096) fp32: 8.25 ms vs 4.68 ms, 2026-11-21).
-    if a.element_size() > 2 and not grid_risk:
+    # fp32 tl.dot computes wrong values with num_warps=4 on this backend, so the
+    # fp32 small band (bmm's four-warp tier) runs here with two warps instead.
+    fp32_small = (
+        a.element_size() > 2 and K >= 128 and M <= 512 and N <= 512 and K <= 512
+    )
+    # Large fp32 keeps bmm's faster two-warp tier; only the small band is rerouted.
+    if a.element_size() > 2 and not (grid_risk or fp32_small):
         return None
     if not (_block_ptr_ok(a, 2) and _block_ptr_ok(b, 2)):
         return None
@@ -375,7 +378,7 @@ def _linalg_bmm_persistent(a, b):
         BLOCK_N=block_n,
         BLOCK_K=block_k,
         EVEN=even,
-        num_warps=4,
+        num_warps=2 if a.element_size() > 2 else 4,
         num_stages=num_stages,
     )
     return out

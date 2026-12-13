@@ -219,14 +219,8 @@ def _handle_locally(input: torch.Tensor) -> bool:
     return input.dtype in _COMPLEX_WORD_DTYPES and (input.numel() * 2 < _I32_SAFE_WORDS)
 
 
-def conj_physical(input: torch.Tensor) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME CONJ_PHYSICAL")
-    if not input.is_complex():
-        # Public-op contract: conjugation is the identity for a real input
-        # and the public op may hand the tensor straight back (the generic
-        # implementation and ATen's frontend wrapper both do).
-        return input
-
+def _conj_physical_impl(input: torch.Tensor) -> torch.Tensor:
+    """Conjugate the logical value of a complex input into a fresh buffer."""
     if not _handle_locally(input):
         return _GENERIC_CONJ_PHYSICAL(input)
 
@@ -237,6 +231,50 @@ def conj_physical(input: torch.Tensor) -> torch.Tensor:
     output = torch.empty_like(src)
     _conj_into(src, output, negate_real, negate_imag)
     return output
+
+
+def conj_physical_backward_(
+    grad_output: torch.Tensor, self: torch.Tensor
+) -> torch.Tensor:
+    """VJP of ``conj_physical``: conj(grad_output); ``self`` is unused.
+
+    ``conj_physical`` is its own derivative, so the backward is another
+    physical conjugation of the incoming gradient (an expanded or transposed
+    gradient is materialized by ``_conj_physical_impl``).
+    """
+    logger.debug("GEMS_ENFLAME CONJ_PHYSICAL_BACKWARD_")
+    if not grad_output.is_complex():
+        # Real dtypes are unchanged; copy rather than alias the incoming grad.
+        out = torch.empty_like(grad_output, memory_format=torch.contiguous_format)
+        if out.numel() != 0:
+            _flaggems_copy_(out, grad_output)
+        return out
+    return _conj_physical_impl(grad_output)
+
+
+class ConjPhysicalFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, input):
+        ctx.save_for_backward(input)
+        return _conj_physical_impl(input)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (input,) = ctx.saved_tensors
+        return conj_physical_backward_(grad_output, input)
+
+
+def conj_physical(input: torch.Tensor) -> torch.Tensor:
+    logger.debug("GEMS_ENFLAME CONJ_PHYSICAL")
+    if not input.is_complex():
+        # Public-op contract: conjugation is the identity for a real input
+        # and the public op may hand the tensor straight back (the generic
+        # implementation and ATen's frontend wrapper both do).
+        return input
+
+    if torch.is_grad_enabled() and input.requires_grad:
+        return ConjPhysicalFunction.apply(input)
+    return _conj_physical_impl(input)
 
 
 # ---------------------------------------------------------------------------
