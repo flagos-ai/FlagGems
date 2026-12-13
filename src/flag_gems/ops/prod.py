@@ -20,11 +20,10 @@ from functools import reduce as _reduce
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra.cuda import libdevice
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import libentry, libtuner
+from flag_gems.utils import libentry, libtuner, tl_extra_shim
 from flag_gems.utils import triton_lang_extension as ext
 
 
@@ -90,7 +89,7 @@ def _partials(
         elif P == 1:
             v = tl.sum(tl.where(col < N, a, 0), 0)
         else:
-            v = tl.sum(tl.where(col < N, libdevice.pow(a, P), 0), 0)
+            v = tl.sum(tl.where(col < N, tl_extra_shim.pow(a, P), 0), 0)
     tl.store(V + row * CHUNKS + chunk, v)
 
 
@@ -126,7 +125,7 @@ def _finish(
         a = tl.load(V + row * CHUNKS + i, i < CHUNKS, other=0)
         value = tl.sum(a, 0)
         if P != 0 and P != 1:
-            value = libdevice.pow(value, 1.0 / P)
+            value = tl_extra_shim.pow(value, 1.0 / P)
     tl.store(Y + row, value)
 
 
