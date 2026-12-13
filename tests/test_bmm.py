@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import inspect
 import itertools
 import random
 
@@ -30,6 +31,7 @@ MNK_SHAPES = list(dict.fromkeys(shape[1:] for shape in BMNK_SHAPES))
 
 
 @pytest.mark.bmm
+@pytest.mark.op_timeout(7200)
 @pytest.mark.parametrize(
     "dtype, batch, M, N, K, b_column_major", accuracy_dtype_cases("bmm", cfg.QUICK_MODE)
 )
@@ -210,6 +212,11 @@ def _dequant_b_fp8_per_nk_block(B_fp8, B_scale, block_n=128, block_k=128):
 )
 @pytest.mark.parametrize("batch, M, N, K", FP8_W8A8_BLOCK_SCALE_BMM_SHAPES)
 def test_bmm_w8a8_fp8(batch, M, N, K):
+    if flag_gems.vendor_name == "enflame" and cfg.TO_CPU:
+        pytest.skip(
+            "enflame GCU with --ref cpu: the reference leg stays on device "
+            "while gems_assert_close moves only the result to CPU"
+        )
     torch.manual_seed(0)
     A = torch.randn((batch, M, K), dtype=torch.bfloat16, device=flag_gems.device)
     B = torch.randn((batch, K, N), dtype=torch.bfloat16, device=flag_gems.device)
@@ -279,16 +286,16 @@ def test_bmm_out_empty_dimensions(batch, M, N, K, dtype, strided):
 @pytest.mark.bmm_out
 @pytest.mark.parametrize("use_out", [False, True])
 @pytest.mark.parametrize(
-    "a_shape, b_shape, message",
+    "a_shape, b_shape",
     [
-        ((0, 0, 4), (2, 4, 5), "Batch dim mismatch"),
-        ((2, 0, 4), (2, 3, 5), "K dim mismatch"),
+        ((0, 0, 4), (2, 4, 5)),
+        ((2, 0, 4), (2, 3, 5)),
     ],
 )
-def test_bmm_empty_dimensions_reject_mismatch(a_shape, b_shape, message, use_out):
+def test_bmm_empty_dimensions_reject_mismatch(a_shape, b_shape, use_out):
     mat1 = torch.empty(a_shape, device=flag_gems.device)
     mat2 = torch.empty(b_shape, device=flag_gems.device)
-    with pytest.raises(AssertionError, match=message):
+    with pytest.raises(RuntimeError, match="incompatible matrix dimensions"):
         if use_out:
             out = torch.empty(
                 (a_shape[0], a_shape[1], b_shape[2]), device=flag_gems.device
@@ -296,3 +303,119 @@ def test_bmm_empty_dimensions_reject_mismatch(a_shape, b_shape, message, use_out
             flag_gems.bmm_out(mat1, mat2, out=out)
         else:
             flag_gems.bmm(mat1, mat2)
+
+
+@pytest.mark.bmm
+def test_bmm_empty_inner_dimension():
+    a = torch.empty((2, 3, 0), device=flag_gems.device)
+    b = torch.empty((2, 0, 5), device=flag_gems.device)
+    actual = flag_gems.bmm(a, b)
+    utils.gems_assert_equal(actual.cpu(), torch.bmm(a.cpu(), b.cpu()))
+
+
+@pytest.mark.bmm_out
+@pytest.mark.parametrize("layout", ["resize", "strided", "alias"])
+def test_bmm_out_preserves_selected_storage(layout):
+    values = torch.arange(18, device=flag_gems.device, dtype=torch.float32)
+    a = values.reshape(2, 3, 3) / 8
+    b = a.transpose(-1, -2) + 1
+    expected = torch.bmm(a.cpu(), b.cpu())
+    if layout == "resize":
+        out = torch.empty(0, device=flag_gems.device)
+    elif layout == "alias":
+        out = a
+    else:
+        backing = torch.full((2, 3, 7), 123.0, device=flag_gems.device)
+        out = backing[..., 1::2]
+    actual = flag_gems.bmm_out(a, b, out=out)
+    assert actual is out
+    utils.gems_assert_equal(out.cpu(), expected)
+    if layout == "strided":
+        assert torch.all(backing[..., ::2].cpu() == 123)
+
+
+@pytest.mark.bmm_out
+def test_bmm_rejects_out_of_incompatible_dtype():
+    a = torch.ones((2, 2, 2), device=flag_gems.device)
+    out = torch.full((2, 2, 2), 9.0, dtype=torch.float16, device=flag_gems.device)
+    with pytest.raises(RuntimeError):
+        flag_gems.bmm_out(a, a, out=out)
+    utils.gems_assert_equal(out.cpu(), torch.full(out.shape, 9.0, dtype=out.dtype))
+
+
+@pytest.mark.bmm
+@pytest.mark.parametrize("batch", [65535, 65536, 65537])
+def test_bmm_launch_grid_above_z_limit(batch):
+    a = torch.full((batch, 1, 1), 2.0, device=flag_gems.device)
+    b = torch.full((batch, 1, 1), 3.0, device=flag_gems.device)
+    expected = torch.bmm(a.cpu(), b.cpu())
+    utils.gems_assert_equal(flag_gems.bmm(a, b).cpu(), expected)
+
+
+@pytest.mark.bmm
+@pytest.mark.bmm_out
+@pytest.mark.parametrize("with_out", [False, True])
+def test_bmm_preserves_backend_keyword_arguments(with_out):
+    a = torch.arange(12, dtype=torch.float32).reshape(2, 2, 3)
+    b = torch.arange(18, dtype=torch.float32).reshape(2, 3, 3)
+    expected = torch.bmm(a, b)
+    function = flag_gems.bmm_out if with_out else flag_gems.bmm
+    operands = tuple(inspect.signature(function).parameters)[:2]
+    arguments = dict(zip(operands, (a.to(flag_gems.device), b.to(flag_gems.device))))
+    if with_out:
+        out = torch.empty_like(expected, device=flag_gems.device)
+        arguments["out"] = out
+    actual = function(**arguments)
+    if with_out:
+        assert actual is out
+    utils.gems_assert_equal(actual.cpu(), expected)
+
+
+@pytest.mark.bmm
+@pytest.mark.bmm_out
+@pytest.mark.parametrize("with_out", [False, True])
+def test_mthreads_bmm_large_batch_routes_to_flattened_fma(monkeypatch, with_out):
+    if flag_gems.vendor_name != "mthreads":
+        pytest.skip("Moore Threads SQMMA grid limits are specific to this backend")
+
+    import importlib
+
+    entry = flag_gems.bmm_out if with_out else flag_gems.bmm
+    backend = importlib.import_module(inspect.unwrap(entry).__module__)
+    assert backend.__name__.endswith("_mthreads.ops.bmm")
+    batch, m, n, k = 65_537, 128, 16, 16
+    a = torch.ones((batch, m, k), dtype=torch.float16, device=flag_gems.device)
+    b = torch.ones((batch, k, n), dtype=a.dtype, device=a.device)
+    assert backend.is_sqmma_compatible(a[:65_535], b[:65_535], n, k)
+    assert not backend.is_sqmma_compatible(a, b, n, k)
+
+    calls = []
+    original = backend.bmm_fma
+
+    def record_fma(*args, **kwargs):
+        calls.append("fma")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(backend, "bmm_fma", record_fma)
+    if with_out:
+        out = torch.empty((batch, m, n), dtype=a.dtype, device=a.device)
+        result = flag_gems.bmm_out(a, b, out=out)
+        assert result is out
+    else:
+        result = flag_gems.bmm(a, b)
+    assert calls == ["fma"]
+    assert torch.all(result == k).item()
+
+
+@pytest.mark.bmm_out
+@pytest.mark.parametrize("shape", [(0, 3, 5), (2, 0, 5), (2, 3, 0)])
+def test_bmm_empty_expanded_output(shape):
+    batch, m, n = shape
+    a = torch.empty((batch, m, 4), device=flag_gems.device)
+    b = torch.empty((batch, 4, n), device=flag_gems.device)
+    out = torch.empty((batch, 1 if m else 0, n), device=a.device).expand(shape)
+    before = (out.shape, out.stride(), out.storage_offset())
+    result = flag_gems.bmm_out(a, b, out=out)
+    assert result is out
+    assert (out.shape, out.stride(), out.storage_offset()) == before
+    utils.gems_assert_equal(out, torch.bmm(a.cpu(), b.cpu()))

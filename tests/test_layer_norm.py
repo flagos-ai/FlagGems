@@ -155,7 +155,7 @@ def test_native_layer_norm(shape, normalized_shape, dtype, affine, caplog):
     assert len(result) == len(ref_result) == 3
     stats_dtype = (
         torch.float32
-        if flag_gems.vendor_name in ("hygon", "metax", "nvidia", "thead")
+        if flag_gems.vendor_name in ("hygon", "metax", "mthreads", "nvidia", "thead")
         else dtype
     )
     for index, (actual, expected, expected_dtype) in enumerate(
@@ -164,6 +164,31 @@ def test_native_layer_norm(shape, normalized_shape, dtype, affine, caplog):
         if flag_gems.vendor_name in ("metax", "nvidia", "thead") and index > 0:
             assert actual.dtype == torch.float32
         utils.gems_assert_close(actual, expected, expected_dtype)
+
+
+@pytest.mark.native_layer_norm
+@pytest.mark.parametrize(
+    "shape,dtype",
+    [
+        ((2, 4096), torch.float32),
+        ((2, 65537), torch.float32),
+        ((2, 524289), torch.float32),
+        ((4096, 1024), torch.bfloat16),
+    ],
+)
+def test_native_layer_norm_mthreads_outlier_mean(shape, dtype):
+    if flag_gems.vendor_name != "mthreads":
+        pytest.skip("MThreads forward paths only")
+
+    inp = torch.full(shape, 3, dtype=dtype, device=flag_gems.device)
+    inp[:, 0] = 1e8
+    normalized_shape = shape[1:]
+
+    _, ref_mean, _ = torch.ops.aten.native_layer_norm.default(
+        utils.to_reference(inp, True), normalized_shape, None, None, 1e-5
+    )
+    _, mean, _ = flag_gems.native_layer_norm(inp, normalized_shape)
+    utils.gems_assert_close(mean, ref_mean, torch.float32)
 
 
 @pytest.mark.layer_norm_backward
@@ -269,7 +294,7 @@ def test_native_layer_norm_statistics(shape, dtype):
     reduce_dim = math.prod(normalized_shape)
     stats_dtype = (
         torch.float32
-        if flag_gems.vendor_name in ("hygon", "metax", "nvidia", "thead")
+        if flag_gems.vendor_name in ("hygon", "metax", "mthreads", "nvidia", "thead")
         else dtype
     )
     utils.gems_assert_close(res_out, ref_out, dtype)
@@ -529,12 +554,14 @@ def test_layer_norm_backward_from_forward(shape, normalized_shape, dtype, wb_non
     M = res_inp.numel() // N
     utils.gems_assert_close(res_out, ref_out, dtype)
 
-    if flag_gems.vendor_name in ("enflame", "nvidia"):
-        # CPU low-precision backward under-accumulates the weight/bias reduction;
-        # recompute an fp64 reference from the kernel's own forward statistics.
-        # nvidia hits the same problem under --ref cpu: torch's CPU bf16 path is
-        # ~1% off over M=8192, and with an in-dtype reference that error would be
-        # attributed to the backward kernel instead of the reference.
+    if flag_gems.vendor_name in ("enflame", "nvidia") or (
+        flag_gems.vendor_name == "mthreads"
+        and cfg.TO_CPU
+        and not wb_none
+        and dtype in (torch.float16, torch.bfloat16)
+    ):
+        # The low-precision CPU affine reductions can be inaccurate over many
+        # rows. Reuse the saved forward statistics and upcast the backward reference.
         ref_in_grad, ref_weight_grad, ref_bias_grad = (
             torch.ops.aten.native_layer_norm_backward(
                 utils.to_reference(res_grad, True),

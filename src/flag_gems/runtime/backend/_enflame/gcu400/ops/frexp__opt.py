@@ -54,6 +54,7 @@ import triton.language as tl
 from flag_gems.runtime import device
 
 from .frexp import _frexp_func
+from .frexp_backward import frexp_backward
 
 logger = logging.getLogger(__name__)
 device = device.name
@@ -140,15 +141,7 @@ def _frexp_strided_kernel(X, M, E, N, BLOCK: tl.constexpr):
         tl.store(E + off, e, mask=mask)
 
 
-def frexp(A):
-    logger.debug("GEMS_ENFLAME FREXP")
-    if not A.is_floating_point():
-        raise RuntimeError(
-            f"frexp(): expected a floating-point tensor, but got {A.dtype}"
-        )
-    if A.dtype == torch.float64:
-        raise RuntimeError("FlagGems frexp currently does not support float64")
-
+def _frexp_forward(A):
     mantissa = torch.empty_like(A)
     exponent = torch.empty_like(A, dtype=torch.int32)
     n = A.numel()
@@ -200,3 +193,33 @@ def frexp(A):
             )
             return mantissa, exponent
     return _frexp_func(A, out0=mantissa, out1=exponent)
+
+
+class FrexpFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, A):
+        mantissa, exponent = _frexp_forward(A)
+        ctx.save_for_backward(exponent)
+        ctx.mark_non_differentiable(exponent)
+        return mantissa, exponent
+
+    @staticmethod
+    def backward(ctx, grad_mantissa, grad_exponent):
+        (exponent,) = ctx.saved_tensors
+        if grad_mantissa is None:
+            return None
+        return frexp_backward(grad_mantissa, exponent)
+
+
+def frexp(A):
+    logger.debug("GEMS_ENFLAME FREXP")
+    if not A.is_floating_point():
+        raise RuntimeError(
+            f"frexp(): expected a floating-point tensor, but got {A.dtype}"
+        )
+    if A.dtype == torch.float64:
+        raise RuntimeError("FlagGems frexp currently does not support float64")
+
+    if torch.is_grad_enabled() and A.requires_grad:
+        return FrexpFunction.apply(A)
+    return _frexp_forward(A)
