@@ -527,3 +527,19 @@ def test_tril_inplace_invalid_rank():
         RuntimeError, match="tril: input tensor must have at least 2 dimensions"
     ):
         flag_gems.tril_(inp)
+
+
+@pytest.mark.tril
+@pytest.mark.parametrize("shape", [(65535, 2, 2), (65536, 33, 2), (256, 256, 2, 3)])
+@pytest.mark.parametrize("strided", [False, True])
+def test_tril_large_batch(shape, strided):
+    inp = _make_tril_input(shape, torch.float32)
+    if strided:
+        inp = inp.transpose(-2, -1)
+    ref = torch.tril(utils.to_reference(inp))
+    utils.gems_assert_equal(flag_gems.tril(inp), ref)
+
+    out = torch.empty_like(inp)
+    assert flag_gems.tril_out(inp, out=out) is out
+    utils.gems_assert_equal(out, ref)
+    _assert_tril_inplace_matches_reference(inp, 0)

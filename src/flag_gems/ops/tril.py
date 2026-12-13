@@ -114,8 +114,11 @@ def _tril_flat_kernel(
     M: tl.constexpr,
     N: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    USE_INT64: tl.constexpr,
 ):
     pid = tl.program_id(0)
+    if USE_INT64:
+        pid = pid.to(tl.int64)
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < total
 
@@ -398,6 +401,8 @@ def _can_use_strided_out_kernel(input: torch.Tensor, out: torch.Tensor):
     return True
 
 
+# CUDA limits grid.y and grid.z to 65535 blocks.
+_MAX_GRID_YZ = 65535
 _WIDE_EXACT_ROW_MIN_N = 2048
 _WIDE_EXACT_ROW_MAX_N = 8192
 _WIDE_EXACT_ROW_MIN_ROWS = 256
@@ -482,6 +487,7 @@ def _launch_flat(
             M,
             N,
             BLOCK_SIZE=block_size,
+            USE_INT64=total > 2**31 - 1,
             num_warps=num_warps,
             num_stages=num_stages,
         )
@@ -630,7 +636,7 @@ def _launch_tril_inplace_strided(
     for size in batch_shape:
         batch *= size
 
-    if len(batch_shape) > 6:
+    if len(batch_shape) > 6 or batch > _MAX_GRID_YZ:
         tmp = _empty_contiguous_like(input)
         _launch_tril(input, tmp, diagonal)
         input.copy_(tmp)
@@ -740,6 +746,8 @@ def _launch_tril(input: torch.Tensor, out: torch.Tensor, diagonal: int):
 
     input_to_use = input if input.is_contiguous() else input.contiguous()
     batch = input_to_use.numel() // (M * N)
+    if batch > _MAX_GRID_YZ:
+        return _launch_flat(input_to_use, out, diagonal)
     if _use_wide_exact_row(M, N, batch):
         return _launch_exact_row(
             input_to_use,
@@ -858,6 +866,8 @@ def tril_(input: torch.Tensor, diagonal: int = 0):
         return _zero_out(input)
 
     if input.is_contiguous():
+        if input.numel() // (M * N) > _MAX_GRID_YZ:
+            return _launch_flat(input, input, diagonal)
         return _launch_tril_inplace_contiguous(input, diagonal)
 
     return _launch_tril_inplace_strided(input, diagonal)
@@ -893,8 +903,8 @@ def tril_out(input: torch.Tensor, diagonal: int = 0, *, out: torch.Tensor = None
         out.copy_(input)
         return out
 
-    if _can_use_strided_out_kernel(input, out):
-        batch = input.numel() // (M * N)
+    batch = input.numel() // (M * N)
+    if batch <= _MAX_GRID_YZ and _can_use_strided_out_kernel(input, out):
         if M <= 64 and N <= 64:
             return _launch_tril_strided_out(
                 input,
