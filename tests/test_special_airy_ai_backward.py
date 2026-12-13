@@ -81,7 +81,10 @@ def test_special_airy_ai_backward_non_contiguous(dtype):
     ref_grad = utils.to_reference(out_grad, True)
 
     ref_in_grad, _ = torch.autograd.grad(
-        ref_out2, (ref_inp, ref_weights), ref_grad, allow_unused=True,
+        ref_out2,
+        (ref_inp, ref_weights),
+        ref_grad,
+        allow_unused=True,
         materialize_grads=True,
     )
     res_in_grad, _ = torch.autograd.grad(
