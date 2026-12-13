@@ -49,16 +49,19 @@ _SPARSE_COO = torch.sparse_coo
 
 def _empty_coo(sparse_dim, dense_dim, size, dtype, device, pin_memory):
     """Allocate an empty COO descriptor with the requested extents."""
-    size = list(size)
-    # An empty payload still has to carry the dense trailing extents, so the
-    # stored shape is (0, *size[sparse_dim:]).
+    # The payload is always zero elements; only the trailing dense extents
+    # shape the values tensor, so size is sliced without copying.
     dense_shape = size[sparse_dim:]
-    indices = torch.empty(
-        (sparse_dim, 0), dtype=torch.int64, device=device, pin_memory=pin_memory
-    )
-    values = torch.empty(
-        (0, *dense_shape), dtype=dtype, device=device, pin_memory=pin_memory
-    )
+    if pin_memory:
+        indices = torch.empty(
+            (sparse_dim, 0), dtype=torch.int64, device=device, pin_memory=True
+        )
+        values = torch.empty(
+            (0, *dense_shape), dtype=dtype, device=device, pin_memory=True
+        )
+    else:
+        indices = torch.empty((sparse_dim, 0), dtype=torch.int64, device=device)
+        values = torch.empty((0, *dense_shape), dtype=dtype, device=device)
     return _UNSAFE(indices, values, size)
 
 
@@ -73,7 +76,8 @@ def sparse_coo_tensor_with_dims(
     pin_memory=False,
 ):
     """Create an empty sparse COO tensor of the requested descriptor."""
-    logger.debug("GEMS_ENFLAMESPARSE_COO_TENSOR_WITH_DIMS")
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug("GEMS_ENFLAME SPARSE_COO_TENSOR_WITH_DIMS")
     if layout is not None and layout is not _SPARSE_COO:
         raise RuntimeError(
             "_sparse_coo_tensor_with_dims expected sparse_coo layout but got "
@@ -89,7 +93,8 @@ def sparse_coo_tensor_with_dims(
 
 def sparse_coo_tensor_with_dims_out(sparse_dim, dense_dim, size, *, out):
     """Out form: rewrite ``out`` in place and return it."""
-    logger.debug("GEMS_ENFLAMESPARSE_COO_TENSOR_WITH_DIMS OUT")
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug("GEMS_ENFLAME SPARSE_COO_TENSOR_WITH_DIMS OUT")
     built = _empty_coo(sparse_dim, dense_dim, size, out.dtype, out.device, False)
     # ``resize_`` is not implemented for the SparseCUDA key in this build, so
     # the descriptor is rewritten through a sparse copy instead.

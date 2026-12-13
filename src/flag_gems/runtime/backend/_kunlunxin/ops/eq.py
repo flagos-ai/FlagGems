@@ -90,7 +90,15 @@ config_ = CodeGenConfig(
 )
 @triton.jit
 def eq_func(x, y):
-    return x.to(tl.float32) == y.to(tl.float32)
+    # Keep integer operands in an integer type: fp32 cannot represent int32/
+    # int64 values above 2**24, so distinct ids would compare equal.  fp64, when
+    # present, must stay fp64 for the same reason.
+    if x.dtype.is_fp64() or y.dtype.is_fp64():
+        return x.to(tl.float64) == y.to(tl.float64)
+    elif x.dtype.is_floating() or y.dtype.is_floating():
+        return x.to(tl.float32) == y.to(tl.float32)
+    else:
+        return x.to(tl.int64) == y.to(tl.int64)
 
 
 def eq(A, B):
@@ -128,7 +136,14 @@ config_scalar_bigtile_ = CodeGenConfig(
 )
 @triton.jit
 def eq_func_scalar(x, y):
-    return x.to(tl.float32) == y
+    # A floating-point scalar promotes the comparison to floating point; an
+    # integer scalar keeps integer semantics so large integer values (> 2**24)
+    # stay exact.  fp32 truncation would collapse 2**24 and 2**24 + 1.
+    if y.dtype.is_floating() or x.dtype.is_floating():
+        if x.dtype.is_fp64() or y.dtype.is_fp64():
+            return x.to(tl.float64) == y.to(tl.float64)
+        return x.to(tl.float32) == y.to(tl.float32)
+    return x.to(tl.int64) == y.to(tl.int64)
 
 
 # ---------------------------------------------------------------------------

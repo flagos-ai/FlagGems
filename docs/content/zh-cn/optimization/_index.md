@@ -26,6 +26,7 @@ bookCollapseSection: true
 
 - **[华为昇腾（Ascend NPU）优化](ascend/)**：AI Core 的 Cube/Vector 计算与存储路径、片上存储（L0/L1/UB）对齐与预算规划、Triton-Ascend 编译参数及常见性能瓶颈调优。
 - **[海光（Hygon DCU）优化](hygon/)**：DCU/HIP 存储层级、Wavefront 驻留上限、DUMMA 矩阵指令形状与分组调度优化。
+- **[MetaX GPU 优化](metax/)**：MACA Warp 宽度约束（64 Lane Warp、512 线程块上限）、GEMM 流水线模式、`num_warps` 启发式规则、量化格式支持（FP8/FP4/E5M6）及 MoE 路由模式。
 
 > [!TIP]
 > 文档中所推荐的分块配置与参数组合均为典型工况下的经验参考值。在正式合入或投产前，请务必在目标物理设备及当前编译器版本上验证数值一致性与实际端到端耗时。

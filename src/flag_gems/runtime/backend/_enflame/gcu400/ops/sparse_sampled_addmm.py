@@ -25,9 +25,11 @@ _SAMPLED_ADDMM_DTYPES = {
 
 def _broadcast_sparse_csr(input, shape):
     if input.shape == shape:
+        # torch_gcu's sparse CSR front end leaks freshly allocated index buffers
+        # (~nnz * 8 bytes) per call; indices are read-only, so share them.
         return torch.sparse_csr_tensor(
-            input.crow_indices().clone(),
-            input.col_indices().clone(),
+            input.crow_indices(),
+            input.col_indices(),
             input.values().clone(),
             size=input.shape,
             dtype=input.dtype,
@@ -115,11 +117,11 @@ _MAX_ACC_ELEMS = 32768
 # batches measured 2.3x slower than the per-batch sequence (100.6ms vs 41.0ms).
 _SLOT_MAP_BUDGET_BYTES = 128 << 20
 
-# Budget for the dense scratch buffer of the two-stage epilogue.  Below it, storing
-# the tile densely and folding it onto the values in value order is clearly cheaper
-# than one dependent random access per nonzero; above it the dense buffer would
-# rival the operator's own footprint, so the slot-map epilogue stays in charge.
-_DENSE_EPI_BUDGET_BYTES = 384 << 20
+# Budget for the dense scratch buffer of the two-stage epilogue.  The dense path
+# (coalesced tile store, then a value-order fold) is cheaper than the per-nonzero
+# scatter at every benchmarked shape; it is bounded only by device memory, and the
+# largest case (16 x 4096^3, fp32 scratch) needs 1 GiB of the 144 GiB board.
+_DENSE_EPI_BUDGET_BYTES = 2 << 30
 
 
 @libentry()
@@ -591,7 +593,13 @@ def _sparse_sampled_addmm_impl(input, mat1, mat2, *, beta=1.0, alpha=1.0, out=No
     dense_epi = B * M * N * dense_dtype.itemsize <= _DENSE_EPI_BUDGET_BYTES
     # One launch for the whole batch needs a batch-wide addressable scratch, so it is
     # only possible while the per-batch overhead it saves is worth the footprint.
-    batch_grouped = B > 1 and B * M * N * 4 <= _SLOT_MAP_BUDGET_BYTES
+    # The dense scratch is allocated whole-batch, so with the dense epilogue a single
+    # launch can address every batch; the slot map instead only pays for a grouped
+    # launch while a ``B x M x N`` int32 map fits its own budget.
+    if dense_epi:
+        batch_grouped = B > 1
+    else:
+        batch_grouped = B > 1 and B * M * N * 4 <= _SLOT_MAP_BUDGET_BYTES
     num_batches = B if batch_grouped else 1
     dense_buf = None
     idx_map = None
@@ -604,7 +612,14 @@ def _sparse_sampled_addmm_impl(input, mat1, mat2, *, beta=1.0, alpha=1.0, out=No
 
     grid_fill = (min(M * num_batches, _MAX_GRID_1D),)
     grid_dot = (min(tiles_per_batch * num_batches, _MAX_GRID_1D),)
-    grid_gather = (min(B * M, _MAX_GRID_1D),)
+    # Rows carry only ~nnz/row values, so one program per row launches thousands
+    # of tiny programs; cap the grid and let each program own several rows.
+    grid_gather = (min(B * M, 192),)
+    # The fold walks one CSR row's nonzero run per inner iteration.  Size the row
+    # block just above the average run so a typical row fills it in one pass
+    # instead of leaving most lanes masked, clamped to the kernel's range.
+    avg_run = (nnz_per_batch / M) if M else 1.0
+    gather_block = 1 << max(7, min(10, math.ceil(math.log2(max(1.0, avg_run * 1.25)))))
 
     logger.debug(
         "GEMS SPARSE_SAMPLED_ADDMM, [shape info]: batch=%s, M=%s, N=%s, K=%s, "
@@ -753,7 +768,7 @@ def _sparse_sampled_addmm_impl(input, mat1, mat2, *, beta=1.0, alpha=1.0, out=No
                 crow_2d.stride(0),
                 col_2d.stride(0),
                 nnz_per_batch,
-                BLOCK=256,
+                BLOCK=gather_block,
             )
         elif batch_grouped:
             _build_slot_map(0)
