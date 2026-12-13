@@ -19,10 +19,6 @@ weight: 60
  limitations under the License.
  -->
 
-
-<!--
-# Integration with Popular Frameworks
--->
 # 主流深度学习框架集成
 
 为了便于开发者在真实生产环境中无缝使用 *FlagGems*，本章提供了与业界主流深度学习训练和推理框架的集成示例。这些集成仅需极少量的代码适配，即可完整保留原始工作流结构。

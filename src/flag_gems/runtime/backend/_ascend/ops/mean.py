@@ -20,11 +20,14 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.mean import _mean_dtype
 from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime.backend._ascend.utils import CORE_NUM
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as ext
 
 logger = logging.getLogger(__name__)
+_MAX_REDUCTION_BLOCK = 2048
 
 
 @libentry()
@@ -35,31 +38,41 @@ def mean_kernel_1(
     M,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid = tl.program_id(0)
-    off = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = off < M
-    inp_val = tl.load(inp + off, mask=mask, other=0.0).to(tl.float32)
-    partial_sum = tl.sum(inp_val, axis=0)
-    tl.store(mid + pid, partial_sum)
+    for pid in range(ext.program_id(0), tl.cdiv(M, BLOCK_SIZE), ext.num_programs(0)):
+        offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        values = tl.load(inp + offsets, offsets < M, other=0.0).to(tl.float32)
+        tl.store(mid + pid, tl.sum(values, axis=0))
+
+
+@libentry()
+@triton.jit
+def mean_kernel_2(mid, out, M, MID_SIZE, BLOCK_SIZE: tl.constexpr):
+    offsets = tl.arange(0, BLOCK_SIZE)
+    partials = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
+    for start in range(0, MID_SIZE, BLOCK_SIZE):
+        indices = start + offsets
+        partials += tl.load(mid + indices, indices < MID_SIZE, other=0.0)
+    tl.store(out, tl.sum(partials, axis=0) / M)
 
 
 def mean(inp, *, dtype=None):
     logger.debug("GEMS_ASCEND MEAN")
     M = inp.numel()
-    if dtype is None:
-        dtype = inp.dtype
+    dtype = _mean_dtype(inp, dtype)
     if M == 0:
         return torch.full([], float("nan"), dtype=dtype, device=inp.device)
     block_size = triton.next_power_of_2(math.ceil(math.sqrt(M)))
-    block_size = min(block_size, 2048)
-    out = torch.zeros([], dtype=torch.float32, device=inp.device)
+    block_size = min(block_size, _MAX_REDUCTION_BLOCK)
+    inp = inp.contiguous()
+    out = torch.empty([], dtype=dtype, device=inp.device)
     num_ctas = triton.cdiv(M, block_size)
-    mid = torch.zeros([num_ctas], dtype=torch.float32, device=inp.device)
+    mid = torch.empty([num_ctas], dtype=torch.float32, device=inp.device)
+    mid_block = min(triton.next_power_of_2(num_ctas), _MAX_REDUCTION_BLOCK)
 
     with torch_device_fn.device(inp.device):
-        mean_kernel_1[(num_ctas, 1, 1)](inp, mid, M, block_size)
-        out = mid.sum() / M
-    return out.to(dtype)
+        mean_kernel_1[(min(num_ctas, CORE_NUM),)](inp, mid, M, block_size)
+        mean_kernel_2[(1,)](mid, out, M, num_ctas, mid_block)
+    return out
 
 
 @libentry()
@@ -69,55 +82,51 @@ def mean(inp, *, dtype=None):
 )
 @triton.jit
 def mean_dim_kernel(X, Mean, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
-    # Map the program id to the row of X it should compute.
-    pid = ext.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
-    X = X + pid * N
-    Mean = Mean + pid
-    row_mask = pid < M
-
-    # Compute mean
-    _mean = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
-    for off in range(0, N, BLOCK_N):
-        cols = off + tl.arange(0, BLOCK_N)[None, :]
-        col_mask = cols < N
-        mask = row_mask and col_mask
-
-        a = tl.load(X + cols, mask, other=0.0).to(tl.float32)
-        _mean += a
-    mean = tl.sum(_mean, axis=1) / N
-    mean = mean[:, None]
-    tl.store(Mean, mean, row_mask)
+    for tile in range(ext.program_id(0), tl.cdiv(M, BLOCK_M), ext.num_programs(0)):
+        rows = tile * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
+        row_mask = rows < M
+        acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+        for off in range(0, N, BLOCK_N):
+            cols = off + tl.arange(0, BLOCK_N)[None, :]
+            values = tl.load(X + rows * N + cols, row_mask & (cols < N), other=0.0)
+            acc += values.to(tl.float32)
+        result = tl.sum(acc, axis=1) / N
+        tl.store(Mean + rows, result[:, None], row_mask)
 
 
-def mean_dim(x, dim, keepdim=False, *, dtype=None):
+def mean_dim(x, dim=None, keepdim=False, *, dtype=None):
     logger.debug("GEMS_ASCEND MEAN_DIM")
 
-    if dtype is None:
-        dtype = x.dtype
-    if dim is None:
+    dtype = _mean_dtype(x, dtype)
+    if dim is None or dim == [] or dim == ():
         out = mean(x, dtype=dtype)
-        if not keepdim:
-            out = out.reshape([1] * x.ndim)
-        return out
+        return out.reshape([1] * x.ndim) if keepdim else out
 
-    shape = list(x.shape)
-    dim = [d % x.ndim for d in dim]
-    x = dim_compress(x, dim)
-    N = 1
-    for i in dim:
-        N *= shape[i]
-        shape[i] = 1
-    M = x.numel() // N
+    dims = [dim] if isinstance(dim, int) else list(dim)
+    ndim = max(x.ndim, 1)
+    if any(not -ndim <= axis < ndim for axis in dims):
+        raise IndexError(f"mean: dimension out of range for tensor of rank {x.ndim}")
+    dims = [axis % ndim for axis in dims]
+    if len(set(dims)) != len(dims):
+        raise RuntimeError("mean: a dimension appears multiple times")
+    if x.ndim == 0:
+        return mean(x, dtype=dtype)
+
+    N = math.prod(x.shape[axis] for axis in dims)
+    shape = [
+        1 if axis in dims else size
+        for axis, size in enumerate(x.shape)
+        if keepdim or axis not in dims
+    ]
+    M = math.prod(shape)
     if N == 0:
-        out = torch.full(shape, float("nan"), dtype=dtype, device=x.device)
-        if not keepdim:
-            out = out.squeeze(dim)
-        return out
+        return torch.full(shape, float("nan"), dtype=dtype, device=x.device)
     out = torch.empty(shape, dtype=dtype, device=x.device)
-    grid = lambda META: (triton.cdiv(M, META["BLOCK_M"]),)
+    if M == 0:
+        return out
+    x = dim_compress(x, dims)
+    grid = lambda meta: (min(triton.cdiv(M, meta["BLOCK_M"]), CORE_NUM),)
 
     with torch_device_fn.device(x.device):
         mean_dim_kernel[grid](x, out, M, N)
-    if not keepdim:
-        out = out.squeeze(dim)
     return out
