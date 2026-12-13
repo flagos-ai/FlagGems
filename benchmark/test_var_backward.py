@@ -84,7 +84,8 @@ def test_var_backward():
         op_name="var_backward",
         torch_op=torch_op,
         gems_op=flag_gems.var_backward,
-        # var/var_mean 的 CUDA 参考实现只支持 fp32/fp64，故此处只测 fp32。
+        # var/var_mean's CUDA reference only supports fp32/fp64, so only those
+        # dtypes are benchmarked here.
         dtypes=[torch.float32]
         + ([torch.float64] if flag_gems.runtime.device.support_fp64 else []),
     )

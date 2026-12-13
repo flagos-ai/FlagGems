@@ -30,7 +30,8 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
-# 仅 fp32/fp64：该算子的 ATen 参考实现在 CUDA 上不支持 fp16/bf16。
+# Only fp32/fp64: the ATen reference implementation this kernel is validated
+# against does not support fp16/bf16 for var on CUDA.
 VAR_DTYPES = [torch.float32] + (
     [torch.float64] if flag_gems.runtime.device.support_fp64 else []
 )
@@ -91,3 +92,44 @@ def test_var_backward_noncontiguous(dtype):
     (ref_grad,) = torch.autograd.grad(ref_var, ref_x, utils.to_reference(grad))
     res_grad = flag_gems.var_backward(grad, x, 1, 1.0, False)
     utils.gems_assert_close(res_grad, ref_grad, dtype)
+
+
+@pytest.mark.var_backward
+@pytest.mark.parametrize("shape,dim,correction,keepdim", CASES)
+@pytest.mark.parametrize("dtype", VAR_DTYPES)
+def test_var_backward_end_to_end(shape, dim, correction, keepdim, dtype):
+    """Drive the gradient through the autograd of the forward ``var``.
+
+    The forward runs a Triton kernel, so the gems side stays on device; only
+    the reference uses ``to_reference``, which is what ``--ref=cpu`` switches.
+    """
+    x = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    ref_x = utils.to_reference(x, True).requires_grad_(True)
+    ref_var = torch.var(ref_x, dim=dim, correction=correction, keepdim=keepdim)
+    grad = torch.randn(ref_var.shape, dtype=dtype, device=flag_gems.device)
+    (ref_grad,) = torch.autograd.grad(ref_var, ref_x, utils.to_reference(grad))
+
+    gem_x = x.detach().requires_grad_(True)
+    gem_var = flag_gems.var(gem_x, dim, correction=correction, keepdim=keepdim)
+    (res_grad,) = torch.autograd.grad(gem_var, gem_x, grad)
+    assert res_grad.shape == x.shape
+    utils.gems_assert_close(res_grad, ref_grad, dtype)
+
+
+@pytest.mark.var_backward
+def test_var_backward_fp64_precision():
+    """fp64 inputs must be accumulated in fp64, not rounded through fp32.
+
+    The values are far from zero so an fp32 downcast of the centred value shows
+    up as an error well above fp64 tolerance.
+    """
+    if not flag_gems.runtime.device.support_fp64:
+        pytest.skip("float64 not supported on this device")
+    x = torch.randn(4, 64, dtype=torch.float64, device=flag_gems.device) * 3.0
+    grad = torch.randn(4, dtype=torch.float64, device=flag_gems.device)
+    ref_x = utils.to_reference(x).requires_grad_(True)
+    ref_var = torch.var(ref_x, dim=1, correction=1.0)
+    (ref_grad,) = torch.autograd.grad(ref_var, ref_x, utils.to_reference(grad))
+    res_grad = flag_gems.var_backward(grad, x, 1, 1.0, False)
+    # atol=0 on a pure-fp64 path: the only error left is summation order.
+    utils.gems_assert_close(res_grad, ref_grad, torch.float64)

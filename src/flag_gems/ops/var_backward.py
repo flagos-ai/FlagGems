@@ -33,8 +33,6 @@ import triton.language as tl
 
 logger = logging.getLogger(__name__)
 
-logger = logging.getLogger(__name__)
-
 # Reduction runs up to this length stay in flight inside one program body.
 _FUSED_MAX_R = 8192
 
@@ -83,6 +81,7 @@ def _vb_row_body(
     POW2: tl.constexpr,
     EXACT: tl.constexpr,
     ROWS: tl.constexpr,
+    ACC64: tl.constexpr,
 ):
     """``ROWS`` output elements per program; each reduction row stays in lanes."""
     pid = tl.program_id(0)
@@ -101,10 +100,17 @@ def _vb_row_body(
             v = tl.load(x_ptr + base + lo64 * sR)
         else:
             v = tl.load(x_ptr + base + lo64 * sR, mask=loos < R, other=0.0)
-        gf = tl.load(g_ptr + o64 * gO + i64 * gI).to(tl.float32)
-        vf = v.to(tl.float32)
-        mean = tl.sum(vf) / R
-        c = gf * fhi + gf * flo
+        gf = tl.load(g_ptr + o64 * gO + i64 * gI)
+        if ACC64:
+            # fp64 inputs are accumulated and combined in fp64 so the gradient
+            # keeps native precision instead of being rounded through fp32.
+            vf = v.to(tl.float64)
+            mean = tl.sum(vf) / R
+            c = gf.to(tl.float64) * fhi + gf.to(tl.float64) * flo
+        else:
+            vf = v.to(tl.float32)
+            mean = tl.sum(vf) / R
+            c = gf.to(tl.float32) * fhi + gf.to(tl.float32) * flo
         res = ((vf - mean) * c).to(o_ptr.dtype.element_ty)
         optr = o64 * (INNER * R) + i64
         if POW2:
@@ -125,10 +131,15 @@ def _vb_row_body(
         else:
             rmask = pmask[:, None] & (loos[None, :] < R)
             v = tl.load(x_ptr + rptr, mask=rmask, other=0.0)
-        gf = tl.load(g_ptr + o64 * gO + i64 * gI, mask=pmask, other=0.0).to(tl.float32)
-        vf = v.to(tl.float32)
-        mean = tl.sum(vf, axis=1) / R
-        c = gf * fhi + gf * flo
+        gf = tl.load(g_ptr + o64 * gO + i64 * gI, mask=pmask, other=0.0)
+        if ACC64:
+            vf = v.to(tl.float64)
+            mean = tl.sum(vf, axis=1) / R
+            c = gf.to(tl.float64) * fhi + gf.to(tl.float64) * flo
+        else:
+            vf = v.to(tl.float32)
+            mean = tl.sum(vf, axis=1) / R
+            c = gf.to(tl.float32) * fhi + gf.to(tl.float32) * flo
         res = ((vf - mean[:, None]) * c[:, None]).to(o_ptr.dtype.element_ty)
         optr = (o64 * (INNER * R) + i64)[:, None] + lo64[None, :] * INNER
         if EXACT and POW2:
@@ -158,6 +169,7 @@ def _vb_row_narrow(
     POW2: tl.constexpr,
     EXACT: tl.constexpr,
     ROWS: tl.constexpr,
+    ACC64: tl.constexpr,
 ):
     _vb_row_body(
         x_ptr,
@@ -177,6 +189,7 @@ def _vb_row_narrow(
         POW2,
         EXACT,
         ROWS,
+        ACC64,
     )
 
 
@@ -201,6 +214,7 @@ def _vb_row_wide(
     POW2: tl.constexpr,
     EXACT: tl.constexpr,
     ROWS: tl.constexpr,
+    ACC64: tl.constexpr,
 ):
     _vb_row_body(
         x_ptr,
@@ -220,12 +234,26 @@ def _vb_row_wide(
         POW2,
         EXACT,
         ROWS,
+        ACC64,
     )
 
 
 @triton.jit
 def _vb_row_loop(
-    x_ptr, g_ptr, o_ptr, sR, sO, sI, gO, gI, fhi, flo, R, INNER, BLOCK: tl.constexpr
+    x_ptr,
+    g_ptr,
+    o_ptr,
+    sR,
+    sO,
+    sI,
+    gO,
+    gI,
+    fhi,
+    flo,
+    R,
+    INNER,
+    ACC64: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
     """Same contract for reduction rows beyond the register budget."""
     pid = tl.program_id(0)
@@ -238,27 +266,32 @@ def _vb_row_loop(
     obase = o64 * (INNER * R) + i64
     offs = tl.arange(0, BLOCK)
     loos = offs.to(tl.int64)
-    acc = tl.zeros([BLOCK], dtype=tl.float32)
-    for start in range(0, R, BLOCK):
-        idx = start + offs
-        acc += tl.load(
-            x_ptr + base + (start.to(tl.int64) + loos) * sR,
-            mask=idx < R,
-            other=0.0,
-        ).to(tl.float32)
-    gf = tl.load(g_ptr + goff).to(tl.float32)
-    mean = tl.sum(acc) / R
-    c = gf * fhi + gf * flo
+    acc = tl.zeros([BLOCK], dtype=tl.float64 if ACC64 else tl.float32)
     for start in range(0, R, BLOCK):
         idx = start + offs
         v = tl.load(
             x_ptr + base + (start.to(tl.int64) + loos) * sR,
             mask=idx < R,
             other=0.0,
-        ).to(tl.float32)
+        )
+        acc += v.to(tl.float64) if ACC64 else v.to(tl.float32)
+    gf = tl.load(g_ptr + goff)
+    mean = tl.sum(acc) / R
+    if ACC64:
+        c = gf.to(tl.float64) * fhi + gf.to(tl.float64) * flo
+    else:
+        c = gf.to(tl.float32) * fhi + gf.to(tl.float32) * flo
+    for start in range(0, R, BLOCK):
+        idx = start + offs
+        v = tl.load(
+            x_ptr + base + (start.to(tl.int64) + loos) * sR,
+            mask=idx < R,
+            other=0.0,
+        )
+        vf = v.to(tl.float64) if ACC64 else v.to(tl.float32)
         tl.store(
             o_ptr + obase + (start.to(tl.int64) + loos) * INNER,
-            ((v - mean) * c).to(o_ptr.dtype.element_ty),
+            ((vf - mean) * c).to(o_ptr.dtype.element_ty),
             mask=idx < R,
         )
 
@@ -299,6 +332,7 @@ def _vb_generic(
     r3n,
     r3x,
     r3o,
+    ACC64: tl.constexpr,
 ):
     """General layout fallback: one program per output element.
 
@@ -332,9 +366,9 @@ def _vb_generic(
     bo += idx * k3o
     bg += idx * k3g
 
-    # The accumulator type comes from the data (fp32), not a Python literal,
-    # so it stays consistent with the loads for every input dtype.
-    acc = tl.zeros([1], dtype=tl.float32)
+    # fp64 inputs accumulate in fp64; everything else in fp32 to match the
+    # reference opmath.
+    acc = tl.zeros([1], dtype=tl.float64 if ACC64 else tl.float32)
     for a0 in range(0, r0n):
         p0 = bx + a0 * r0x
         for a1 in range(0, r1n):
@@ -342,10 +376,14 @@ def _vb_generic(
             for a2 in range(0, r2n):
                 p2 = p1 + a2 * r2x
                 for a3 in range(0, r3n):
-                    acc += tl.load(x_ptr + (p2 + a3 * r3x)).to(tl.float32)
+                    v = tl.load(x_ptr + (p2 + a3 * r3x))
+                    acc += v.to(tl.float64) if ACC64 else v.to(tl.float32)
     mean = tl.sum(acc) / nf
-    gf = tl.load(g_ptr + bg).to(tl.float32)
-    c = gf * fhi + gf * flo
+    gf = tl.load(g_ptr + bg)
+    if ACC64:
+        c = gf.to(tl.float64) * fhi + gf.to(tl.float64) * flo
+    else:
+        c = gf.to(tl.float32) * fhi + gf.to(tl.float32) * flo
     for a0 in range(0, r0n):
         p0x = bx + a0 * r0x
         p0o = bo + a0 * r0o
@@ -356,12 +394,11 @@ def _vb_generic(
                 p2x = p1x + a2 * r2x
                 p2o = p1o + a2 * r2o
                 for a3 in range(0, r3n):
+                    v = tl.load(x_ptr + (p2x + a3 * r3x))
+                    vf = v.to(tl.float64) if ACC64 else v.to(tl.float32)
                     tl.store(
                         o_ptr + (p2o + a3 * r3o),
-                        (
-                            (tl.load(x_ptr + (p2x + a3 * r3x)).to(tl.float32) - mean)
-                            * c
-                        ).to(o_ptr.dtype.element_ty),
+                        ((vf - mean) * c).to(o_ptr.dtype.element_ty),
                     )
 
 
@@ -511,7 +548,6 @@ def var_backward(
     keepdim: bool = False,
 ) -> torch.Tensor:
     logger.debug("GEMS VAR_BACKWARD")
-    logger.debug("GEMS VAR_BACKWARD")
     x = self
     g = grad_output
     shape = tuple(x.shape)
@@ -542,6 +578,9 @@ def var_backward(
     denom = N - correction
     fac = 2.0 / denom if denom != 0 else float("inf")
     fhi, flo = _split_fac(fac)
+    # fp64 inputs need fp64 accumulation to keep native precision; every other
+    # dtype matches the reference opmath by accumulating in fp32.
+    acc64 = x.dtype == torch.float64
 
     dims = [d for d in range(ndim) if shape[d] != 1]
     if not dims:
@@ -579,6 +618,7 @@ def var_backward(
                 BLOCK=block,
                 POW2=(block == R),
                 EXACT=(npos % 8 == 0),
+                ACC64=acc64,
             )
         else:
             _vb_row_loop[(npos,)](
@@ -594,7 +634,9 @@ def var_backward(
                 flo,
                 R,
                 INNER,
-                # 块大小：按设备 L2/带宽实测选定，兼顾启动开销与吞吐。
+                # Block size chosen from measured L2 bandwidth: 1024 keeps the
+                # launch overhead low while still filling the memory pipeline.
+                ACC64=acc64,
                 BLOCK=1024,
                 num_warps=8,
             )
@@ -646,6 +688,7 @@ def var_backward(
         rp[3][0],
         rp[3][1],
         rp[3][2],
+        ACC64=acc64,
         num_warps=1,
     )
     return out

@@ -2864,9 +2864,28 @@ _FULL_CONFIG = (
     ("values_copy", values_copy, None, (AUTOGRAD_DISPATCH_KEY,)),
     ("values_copy.out", values_copy_out, None, (AUTOGRAD_DISPATCH_KEY,)),
     ("vander", vander),
-    ("var", var),
-    ("var.correction", var_correction),
-    ("var.dim", var_dim),
+    # Autograd fallthrough: the VarFunction wrapper owns the differentiable
+    # path and calls ``flag_gems.var_backward``. Without it the device-key
+    # override drops ATen's autograd and the backward falls back to the native
+    # kernel instead of ours.
+    (
+        "var",
+        var,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
+    (
+        "var.correction",
+        var_correction,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
+    (
+        "var.dim",
+        var_dim,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("var_mean.correction", var_mean),
     ("vdot", vdot),
     ("view_as_complex_copy", view_as_complex_copy),
