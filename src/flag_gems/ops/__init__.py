@@ -1862,7 +1862,7 @@ from flag_gems.ops.xlogy import (
 )
 from flag_gems.ops.xlogy_ import xlogy_, xlogy_tensor_scalar_
 from flag_gems.ops.zero import zero, zero_out
-from flag_gems.ops.zero_backward_ import zero_backward_
+from flag_gems.ops.zero_backward import zero_backward
 from flag_gems.ops.zeros import zero_, zeros
 from flag_gems.ops.zeros_like import zeros_like
 
@@ -3674,7 +3674,7 @@ __all__ = [
     "xor_scalar_tensor",
     "zero",
     "zero_",
-    "zero_backward_",
+    "zero_backward",
     "zero_out",
     "zeros",
     "zeros_like",

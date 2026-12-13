@@ -20,7 +20,8 @@ import flag_gems
 
 from . import base, consts
 
-# 被测 shape：覆盖小/中/大尺寸以跨越启动开销与带宽瓶颈。
+# Small/medium/large shapes so the cases cross both the launch-latency and the
+# bandwidth-bound regimes.
 SHAPES = [(1024,), (1024, 1024), (4096, 4096)]
 
 
@@ -46,14 +47,14 @@ class ZeroBackwardBenchmark(base.GenericBenchmark):
         self.shape_desc = "input shape"
 
 
-@pytest.mark.zero_backward_
-def test_zero_backward_():
+@pytest.mark.zero_backward
+def test_zero_backward():
     bench = ZeroBackwardBenchmark(
         case_fn=case_fn,
         build_inputs_fn=build_inputs_fn,
-        op_name="zero_backward_",
+        op_name="zero_backward",
         torch_op=torch_op,
-        gems_op=flag_gems.zero_backward_,
+        gems_op=flag_gems.zero_backward,
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()

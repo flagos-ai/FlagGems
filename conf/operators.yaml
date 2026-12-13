@@ -24890,12 +24890,14 @@ ops:
   - Tensor
   stages:
   - stable: '5.0'
-- id: zero_backward_
-  description: |
-    The backward computation of `zero_()`.
-    The result does not depend on the input, so the gradient is identically zero.
+- id: zero_backward
+  description: The backward computation of `zero_()`, exercised through the autograd
+    of the forward operator. ATen has no `zero_backward` schema, so this is reached
+    via `ZeroFunction.backward` in `flag_gems.ops.zeros` rather than a standalone
+    dispatch entry. The forward discards the input, so the gradient it returns is
+    identically zero.
   for:
-  - zero_backward_
+  - zero_
   labels:
   - aten
   - KernelGen

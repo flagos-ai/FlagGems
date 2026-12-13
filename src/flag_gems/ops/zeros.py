@@ -54,8 +54,37 @@ def zeros(size, *, dtype=None, layout=None, device=None, pin_memory=None):
     return out
 
 
-def zero_(x: torch.Tensor) -> torch.Tensor:
-    logger.debug("GEMS ZERO_")
+class ZeroFunction(torch.autograd.Function):
+    """Autograd bridge for ``zero_``.
+
+    ``_FULL_CONFIG`` overrides the device key of ``aten::zero_`` but leaves the
+    Autograd key to ATen's ``ZeroBackward0``. Without a bridge of our own the
+    Triton ``zero_backward`` kernel would never run, so the differentiable path
+    is routed through this Function, whose ``backward`` calls
+    ``flag_gems.ops.zero_backward``.
+    """
+
+    @staticmethod
+    def forward(ctx, self):
+        # ``mark_dirty`` is required: without it PyTorch does not treat the
+        # call as an in-place view op and the "leaf Variable ... used in an
+        # in-place operation" guard is skipped. It also bumps the version
+        # counter, so the no-bridge path below does not need to.
+        ctx.mark_dirty(self)
+        # Toggling grad off keeps the launch itself from being recorded again;
+        # the Triton kernel allocates nothing and does not recurse into zero_.
+        with torch.no_grad():
+            _zero_impl(self)
+        return self
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        from flag_gems.ops.zero_backward import zero_backward
+
+        return zero_backward(grad_output)
+
+
+def _zero_impl(x: torch.Tensor) -> torch.Tensor:
     if not x.is_contiguous():
         # fill imports sum, which imports zero_; defer this dependency until
         # package initialization has finished.
@@ -80,4 +109,15 @@ def zero_(x: torch.Tensor) -> torch.Tensor:
     grid_fn = lambda meta: (triton.cdiv(N, meta["BLOCK_SIZE"]),)
     with torch_device_fn.device(x.device):
         zeros_kernel[grid_fn](x, N, BLOCK_SIZE=1024)
+    return x
+
+
+def zero_(x: torch.Tensor) -> torch.Tensor:
+    logger.debug("GEMS ZERO_")
+    if torch.is_grad_enabled() and x.requires_grad:
+        return ZeroFunction.apply(x)
+    # ADInplaceOrView already bumps the version counter for the aten::zero_
+    # in-place schema, the same as for ``fill_``; bumping it here as well would
+    # advance it twice and diverge from native PyTorch.
+    _zero_impl(x)
     return x
