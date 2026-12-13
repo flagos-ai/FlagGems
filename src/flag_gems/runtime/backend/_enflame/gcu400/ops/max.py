@@ -44,7 +44,13 @@ def max_kernel_1_simple(
     mask = offset < M
     min_value = get_dtype_min(inp.type.element_ty)
     inp_val = tl.load(inp + offset, mask=mask, other=min_value)
-    tl.store(mid + pid, tl.max(inp_val))
+    max_val = tl.max(inp_val)
+    if tl.constexpr(inp_val.dtype.is_floating()):
+        # tl.max drops NaN; torch.max propagates it, so detect and overwrite.
+        max_val = tl.where(
+            tl.max((inp_val != inp_val).to(tl.int32)) > 0, float("nan"), max_val
+        )
+    tl.store(mid + pid, max_val)
 
 
 @libentry()
@@ -62,16 +68,21 @@ def max_kernel_1_grid(
     min_val = get_dtype_min(dtype)
 
     acc = tl.full([BLOCK_SIZE], value=min_val, dtype=dtype)
+    nan_seen = tl.zeros([BLOCK_SIZE], dtype=tl.int32)
 
     block_id = pid
     while block_id * BLOCK_SIZE < M:
         offset = block_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = offset < M
         vals = tl.load(inp + offset, mask=mask, other=min_val)
+        nan_seen = nan_seen | (vals != vals).to(tl.int32)
         acc = tl.where(vals > acc, vals, acc)
         block_id += num_progs
 
-    tl.store(mid + pid, tl.max(acc))
+    max_val = tl.max(acc)
+    if tl.constexpr(dtype.is_floating()):
+        max_val = tl.where(tl.max(nan_seen) > 0, float("nan"), max_val)
+    tl.store(mid + pid, max_val)
 
 
 @libentry()
@@ -83,6 +94,10 @@ def max_kernel_2(mid, out, mid_size, BLOCK_MID: tl.constexpr):
     min_value = get_dtype_min(mid.type.element_ty)
     mid_val = tl.load(mid_ptrs, mask=mask, other=min_value)
     max_val = tl.max(mid_val)
+    if tl.constexpr(mid_val.dtype.is_floating()):
+        max_val = tl.where(
+            tl.max((mid_val != mid_val).to(tl.int32)) > 0, float("nan"), max_val
+        )
     tl.store(out, max_val)
 
 

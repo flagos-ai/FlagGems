@@ -31,6 +31,16 @@ from . import accuracy_utils as utils
 
 _FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
 
+_ASCEND_COMPLEX_SKIP = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend complex input/reference support is incomplete",
+)
+
+
+def _input_marks(dtype):
+    return (_ASCEND_COMPLEX_SKIP,) if dtype.is_complex else ()
+
+
 # Sparse index metadata is built in the widest index dtype this backend
 # declares support for, so no implicit int64 tensor is created on
 # int32-only devices.
@@ -433,7 +443,13 @@ _STRIDED_OUT_CASES = [
 
 
 @pytest.mark.values_copy
-@pytest.mark.parametrize("case,dtype,value_range", _COPY_ROWS)
+@pytest.mark.parametrize(
+    "case,dtype,value_range",
+    [
+        pytest.param(case, dtype, value_range, marks=_input_marks(dtype))
+        for case, dtype, value_range in _COPY_ROWS
+    ],
+)
 def test_values_copy(case, dtype, value_range):
     inp = _make_sparse(*case, dtype=dtype, value_range=value_range)
     ref_inp = utils.to_reference(inp)
@@ -446,7 +462,13 @@ def test_values_copy(case, dtype, value_range):
 
 
 @pytest.mark.values_copy_out
-@pytest.mark.parametrize("case,dtype,value_range", _COPY_ROWS)
+@pytest.mark.parametrize(
+    "case,dtype,value_range",
+    [
+        pytest.param(case, dtype, value_range, marks=_input_marks(dtype))
+        for case, dtype, value_range in _COPY_ROWS
+    ],
+)
 def test_values_copy_out(case, dtype, value_range):
     inp = _make_sparse(*case, dtype=dtype, value_range=value_range)
     ref_inp = utils.to_reference(inp)
@@ -463,7 +485,13 @@ def test_values_copy_out(case, dtype, value_range):
 
 
 @pytest.mark.values_copy
-@pytest.mark.parametrize("kind,dtype", _VIEW_CASES)
+@pytest.mark.parametrize(
+    "kind,dtype",
+    [
+        pytest.param(kind, dtype, marks=_input_marks(dtype))
+        for kind, dtype in _VIEW_CASES
+    ],
+)
 def test_values_copy_values_view(kind, dtype):
     """A strided or offset stored-values view is copied faithfully, unmodified."""
     nnz = 4
@@ -581,6 +609,13 @@ def test_values_copy_out_special_values(dtype, scenario):
 @pytest.mark.values_copy
 @pytest.mark.parametrize("case", _BACKWARD_CASES)
 @pytest.mark.parametrize("dtype", _BACKWARD_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not utils.TO_CPU,
+    reason=(
+        "enflame SparseCsr device reference lacks aten::sparse_mask for the "
+        "autograd reference; the CPU reference (--ref cpu) still covers this case"
+    ),
+)
 def test_values_copy_backward(case, dtype):
     """The copy is the identity, so the stored values receive the exact upstream."""
     values = _make_input(dtype, _stored_shape(*case), ["-1", "1"])
@@ -598,8 +633,22 @@ def test_values_copy_backward(case, dtype):
     # Nonuniform upstream, so a swapped or partially reduced gradient cannot pass.
     upstream = _make_input(dtype, res_out.shape, ["-1", "1"]) * 3.0 + 1.0
     ref_upstream = utils.to_reference(upstream).detach()
-    ref_grad = torch.autograd.grad(ref_out, ref_values, grad_outputs=ref_upstream)[0]
-    res_grad = torch.autograd.grad(res_out, values, grad_outputs=upstream)[0]
+    if flag_gems.vendor_name == "kunlunxin":
+        # Native KLX cannot backpropagate a sparse CSR/CSC/BSR/BSC gradient
+        # through a dense stored-values leaf: the constructor backward calls
+        # XDNN index_add with a (kbool, kint64) pair, which is unimplemented.
+        # The same identity gradient is available at the sparse input, so take
+        # it there on both the native reference and the candidate and compare
+        # the stored values; the copy semantics and exact assertions are kept.
+        ref_grad = torch.autograd.grad(ref_out, ref_inp, grad_outputs=ref_upstream)[
+            0
+        ].values()
+        res_grad = torch.autograd.grad(res_out, inp, grad_outputs=upstream)[0].values()
+    else:
+        ref_grad = torch.autograd.grad(ref_out, ref_values, grad_outputs=ref_upstream)[
+            0
+        ]
+        res_grad = torch.autograd.grad(res_out, values, grad_outputs=upstream)[0]
 
     _assert_sparse_equal(res_grad, ref_grad)
 

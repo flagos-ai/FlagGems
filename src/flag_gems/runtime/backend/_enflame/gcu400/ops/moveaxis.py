@@ -19,6 +19,8 @@ import torch
 
 logger = logging.getLogger(__name__)
 
+_AS_STRIDED = torch.as_strided
+
 
 def _dim_out_of_range(dim, ndim):
     """Raise the exact ``aten`` ``IndexError`` for an out-of-range axis."""
@@ -141,16 +143,22 @@ def moveaxis(self: torch.Tensor, source, destination) -> torch.Tensor:
     else:
         return _moveaxis_view(self, source, destination)
 
-    ndim = self.dim()
+    shape = self.shape
+    strides = self.stride()
+    ndim = len(shape)
     if ndim:
-        if not -ndim <= source < ndim:
-            _dim_out_of_range(source, ndim)
-        if not -ndim <= destination < ndim:
-            _dim_out_of_range(destination, ndim)
         if source < 0:
+            if source < -ndim:
+                _dim_out_of_range(source, ndim)
             source += ndim
+        elif source >= ndim:
+            _dim_out_of_range(source, ndim)
         if destination < 0:
+            if destination < -ndim:
+                _dim_out_of_range(destination, ndim)
             destination += ndim
+        elif destination >= ndim:
+            _dim_out_of_range(destination, ndim)
     else:
         # 0-d tensor: only 0 and -1 are in range, and both map to axis 0,
         # so every valid combination is an identity move.
@@ -160,15 +168,17 @@ def moveaxis(self: torch.Tensor, source, destination) -> torch.Tensor:
             _dim_out_of_range(destination, ndim)
         source = destination = 0
 
-    shape = self.shape
-    strides = self.stride()
     if source == destination:
         # Identity move: aten still hands back a fresh view object over the
         # same storage.
-        return torch.as_strided(self, shape, strides)
+        return _AS_STRIDED(self, shape, strides)
 
     out_shape = list(shape)
     out_strides = list(strides)
-    out_shape.insert(destination, out_shape.pop(source))
-    out_strides.insert(destination, out_strides.pop(source))
-    return torch.as_strided(self, out_shape, out_strides)
+    if destination == ndim - 1:
+        out_shape.append(out_shape.pop(source))
+        out_strides.append(out_strides.pop(source))
+    else:
+        out_shape.insert(destination, out_shape.pop(source))
+        out_strides.insert(destination, out_strides.pop(source))
+    return _AS_STRIDED(self, out_shape, out_strides)

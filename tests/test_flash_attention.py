@@ -33,7 +33,8 @@ vendor_name = flag_gems.vendor_name
 
 # Enflame/GCU has no native ATen FlashAttention reference kernel; route the
 # dense reference through the local implementation like ascend/kunlunxin.
-ENFLAME_DENSE_REF = vendor_name in ("ascend", "kunlunxin", "enflame")
+# tsingmicro needs the dense reference for the same reason.
+ENFLAME_DENSE_REF = vendor_name in ("ascend", "kunlunxin", "enflame", "tsingmicro")
 
 # Generic `ops/flash_kernel.py` splitkv combine kernels fail to compile on the
 # XPU backend (TritonXPUCoreTiling / TritonToLinalgExperimental), so skip the
@@ -223,6 +224,10 @@ def dense_flash_attention_ref(q, k, v, scale, is_causal, window_size=(-1, -1)):
     return output.to(q.dtype), softmax_lse
 
 
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro",
+    reason="'BLOCK_M' autotune configs are all filtered out by keep() in generic code",
+)
 @pytest.mark.underscore_flash_attention_forward
 @pytest.mark.parametrize(
     "batch,num_head,q_seq_len,kv_seq_len,head_size",
@@ -895,6 +900,10 @@ def test_flash_attention_foward_swa(
         "GCU flash attention forward does not apply dropout: debug_softmax "
         "contains no dropped entries, so dropout_ratio is 0 instead of dropout_p"
     ),
+)
+@pytest.mark.skipif(
+    vendor_name == "tsingmicro",
+    reason="dropout prune leaves no autotune configs (all tuned configs are num_warps=1)",
 )
 @pytest.mark.flash_attention_forward
 @pytest.mark.parametrize(

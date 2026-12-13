@@ -342,6 +342,10 @@ def greater_equal_scalar_(A, B):
     pointwise path.
     """
     logger.debug("GEMS_ENFLAME GREATER_EQUAL_SCALAR_")
+    # The generic Triton store path cannot cast the bool result back to a float8
+    # element type, so keep the native not-implemented contract for fp8 inputs.
+    if A.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+        raise NotImplementedError("greater_equal_ is not implemented for fp8 inputs")
     if isinstance(B, (int, float)) and not isinstance(B, bool) and A.is_contiguous():
         dtype = A.dtype
         supported = dtype in _FLOAT_DTYPES or dtype in _INT_DTYPES

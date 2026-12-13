@@ -59,7 +59,6 @@ from .linalg_qr import (
     _MCTA_NC_MAX,
     _MCTA_RM,
     _MCTA_RM_FP64,
-    _PANEL_IB,
     _launch_geqrt_mcta,
     _launch_larft,
 )
@@ -73,6 +72,8 @@ _SMALL_ELEMS_BYTES = 65536
 # The chain kernel's trailing update reduces along the row axis; keep the
 # column tile at the width linalg_qr's fused kernel was calibrated for.
 _SMALL_MAX_N = 128
+# Narrower panel keeps the single-CTA [IBN, next_pow2(M)] tile DSM-safe.
+_GEQRF_PANEL_IB = 16
 # Copy / pack tile (rows x cols) for the large-path helper kernels.
 _TILE = 64
 # gcu400 grid.x hardware cap (P19): 1-D helper grids are clamped to this and
@@ -90,17 +91,17 @@ _MAX_GRID_X = 65535
 # case.
 _SRAM_MAX_M_FP32 = 2048
 _SRAM_MAX_M_FP64 = 1024
-# num_warps for the transposed-tile panel kernel (swept 1/2/4 on gcu400:
-# no measurable difference -- the reflector chain is latency-bound).
-_PANEL_WARPS = 4
-# Trailing-update (larfb) tile: row chunk RM and column tiles TN for the
-# two GEMM loops and the transposed-tile triangular solve (swept on gcu400;
-# RM=256 best everywhere, TN splits by panel height).
-_LARFB_RM = 256
-_LARFB_TN_SMALL = 16
+_PANEL_WARPS = 1
+# Trailing-update (larfb) row-chunk and column-tile sizes; the TN/RM split
+# keys on the trailing width P so narrow P keeps the column grid filled.
+_LARFB_RM = 512
+_LARFB_RM_WIDE = 512
+_LARFB_RM_SPLIT = 256
+_LARFB_TN_SMALL = 8
 _LARFB_TN_LARGE = 32
-_LARFB_TN_SPLIT = 512
-_LARFB_WARPS = 4
+_LARFB_TN_SPLIT = 256
+_LARFB_WARPS = 1
+_LARFT_WARPS = 1
 
 
 @libentry()
@@ -275,24 +276,25 @@ def _geqrf_panel_kernel(
         T = T - vj[None, :] * w[:, None]
 
     tl.store(TAUb + (kk + cn) * sTauN, tau_arr, mask=cmask)
-    # explicit Householder vectors rebuilt from the packed tile, flushed with
-    # ONE row-major store (tails below the diagonal, unit on it)
-    Vexp = tl.where(
-        rm[None, :] > cn[:, None],
-        T,
-        tl.where(rm[None, :] == cn[:, None], one, zero),
-    )
-    tl.store(
-        Vb + rows_g[:, None] * sVm + cols_g[None, :] * sVn,
-        tl.trans(Vexp),
-        mask=rmask[:, None] & cmask[None, :],
-    )
     # store back in row-major orientation with an explicit transpose: small
     # transposed-orientation 2D stores have a documented silent-miscompile
     # window on gcu400 (see orgqr), the row-major store avoids it
+    Tt = tl.trans(T)
     tl.store(
         Wb + rows_g[:, None] * sWm + cols_g[None, :] * sWn,
-        tl.trans(T),
+        Tt,
+        mask=rmask[:, None] & cmask[None, :],
+    )
+    # explicit Householder vectors rebuilt from the packed tile, flushed with
+    # ONE row-major store (tails below the diagonal, unit on it)
+    Vexp = tl.where(
+        rm[:, None] > cn[None, :],
+        Tt,
+        tl.where(rm[:, None] == cn[None, :], one, zero),
+    )
+    tl.store(
+        Vb + rows_g[:, None] * sVm + cols_g[None, :] * sVn,
+        Vexp,
         mask=rmask[:, None] & cmask[None, :],
     )
 
@@ -537,10 +539,8 @@ def _launch_trailing(V, Tp, C, m_rows, p, ib, B):
     sTb, sTm, sTn = Tp.stride()
     sCb, sCm, sCn = C.stride()
     ibn = max(16, triton.next_power_of_2(ib))
-    # swept on gcu400: RM=256 wins at every panel height; TN=32 halves the
-    # trailing GEMM time on tall panels while TN=16 is marginally better on
-    # short ones
-    tn = _LARFB_TN_LARGE if m_rows > _LARFB_TN_SPLIT else _LARFB_TN_SMALL
+    tn = _LARFB_TN_LARGE if p > _LARFB_TN_SPLIT else _LARFB_TN_SMALL
+    rm = _LARFB_RM_WIDE if p > _LARFB_RM_SPLIT else _LARFB_RM
     # gcu400 caps grid.y at 255 (P19): widen the column tile until the grid
     # fits instead of launching an invalid grid
     if (p + tn - 1) // tn > 255:
@@ -562,7 +562,7 @@ def _launch_trailing(V, Tp, C, m_rows, p, ib, B):
         sCb,
         sCm,
         sCn,
-        RM=_LARFB_RM,
+        RM=rm,
         IBN=ibn,
         TN=tn,
         num_warps=_LARFB_WARPS,
@@ -611,7 +611,7 @@ def geqrf(A):
     if n <= _SMALL_MAX_N and B <= _MAX_GRID_X and BM * BN <= small_elems:
         # ---- small path: single-launch packed QR ---------------------------
         a = torch.empty((B, m, n), dtype=A.dtype, device=A.device)
-        nw = 8 if BM * BN >= 8192 else (4 if BM * BN >= 2048 else 2)
+        nw = 1 if BM * BN <= 4096 else (8 if BM * BN >= 8192 else 4)
         _geqrf_fused_kernel[(B,)](
             A,
             a,
@@ -658,7 +658,7 @@ def geqrf(A):
     # geqrf's own panel loop over the shared linalg_qr kernels: SRAM-resident
     # single-CTA panels up to the (wider) cap above, multi-CTA spin-barrier
     # panels beyond it, then larft + larfb per panel for the trailing update.
-    ib = _PANEL_IB
+    ib = _GEQRF_PANEL_IB
     P = (k + ib - 1) // ib
     sram_max_m = _SRAM_MAX_M_FP32 if A.element_size() == 4 else _SRAM_MAX_M_FP64
     needs_mcta = any(
@@ -704,7 +704,9 @@ def geqrf(A):
             Vp = V[:, kk:m, kk : kk + ib_active]
             taup = tau[:, kk : kk + ib_active]
             Tp = Tbuf[:, kk : kk + ib_active, kk : kk + ib_active]
-            _launch_larft(Vp, taup, Tp, m, kk, ib_active, B)
+            _launch_larft(
+                Vp, taup, Tp, m, kk, ib_active, B, num_warps=_LARFT_WARPS, rm=512
+            )
             C = a[:, kk:m, kk + ib_active : n]
             _launch_trailing(Vp, Tp, C, m - kk, n - (kk + ib_active), ib_active, B)
 
