@@ -185,7 +185,9 @@ def test_mthreads_cumsum_dense_transpose_output_layout(rows, columns):
 
 @pytest.mark.cumsum
 @pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="MUSA scan fast path")
-@pytest.mark.parametrize("shape,dim", [((16, 257), 1), ((2, 16385), -1), ((4097, 3), 0)])
+@pytest.mark.parametrize(
+    "shape,dim", [((16, 257), 1), ((2, 16385), -1), ((4097, 3), 0)]
+)
 def test_mthreads_cumsum_int32_widened_loads(shape, dim):
     host = torch.full(shape, 2**30, dtype=torch.int32)
     x = host.to(flag_gems.device)

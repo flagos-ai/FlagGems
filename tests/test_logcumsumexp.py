@@ -22,6 +22,7 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+
 def _reference(inp, upcast=True):
     """``utils.to_reference`` input for the same-interface reference.
 
