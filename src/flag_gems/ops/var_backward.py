@@ -25,11 +25,14 @@ function below is not a dispatcher entry. It is reached through the autograd
 """
 
 import logging
+import math
 import struct
 
 import torch
 import triton
 import triton.language as tl
+
+from flag_gems.utils import dim_compress
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +63,51 @@ def _vb_zero(o_ptr, n, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     tl.store(o_ptr + offs, 0.0, mask=offs < n)
+
+
+@triton.jit
+def _vb_fill(o_ptr, value, n, BLOCK: tl.constexpr):
+    """Fill with a host scalar (0 or nan for the degenerate full reductions)."""
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    tl.store(o_ptr + offs, value, mask=offs < n)
+
+
+@triton.jit
+def _vb_dof_zero(x_ptr, g_ptr, o_ptr, N, BLOCK: tl.constexpr):
+    """Explicit ``dim`` with ``dof == 0``, one reduced group per program.
+
+    ``2 * grad * (x - mean) / 0`` is ``nan`` where the numerator is exactly 0 and
+    ``+-inf`` elsewhere, but reproducing that by dividing needs a mean that is
+    bit-identical to ATen's, and a different summation order leaves a rounding
+    residue on the element that should be exactly the mean. ATen decides the
+    branch from the sign of ``x - mean`` instead, so this writes ``nan`` for the
+    element closest to the mean (the one that *is* the mean up to rounding) and
+    ``sign(x - mean) * inf * grad`` for the rest. ``0 * grad`` propagates a NaN
+    or inf upstream gradient, matching ATen.
+    """
+    pid = tl.program_id(0)
+    offs = tl.arange(0, BLOCK)
+    base = pid.to(tl.int64) * N
+
+    acc = tl.zeros([BLOCK], dtype=tl.float32)
+    for k0 in range(0, N, BLOCK):
+        idx = k0 + offs
+        acc += tl.load(x_ptr + base + idx, mask=idx < N, other=0.0).to(tl.float32)
+    mean = tl.sum(acc, 0) / N
+
+    v = tl.load(x_ptr + base + offs, mask=offs < N, other=0.0).to(tl.float32)
+    g = tl.load(g_ptr + pid)
+    d = v - mean
+    # The element whose residual is smallest is the one ATen's mean equals.
+    nearest = tl.min(tl.where(offs < N, tl.abs(d), float("inf")), 0)
+    sign = tl.where(d < 0, -float("inf"), float("inf"))
+    num = tl.where(tl.abs(d) == nearest, float("nan"), sign)
+    tl.store(
+        o_ptr + base + offs,
+        (num * g.to(tl.float32)).to(o_ptr.dtype.element_ty),
+        mask=offs < N,
+    )
 
 
 @triton.jit
@@ -453,12 +501,61 @@ def _split_fac(fac):
     ``hi`` is the fp32-rounded value and ``lo`` the residual; kernels form
     ``gv * hi + gv * lo`` so fp32 arithmetic sees the exact fp32 product while
     fp64 arithmetic keeps full precision, with no host-side tensor allocation.
+    A non-finite factor has no residual to carry and ``inf - inf`` would be a
+    NaN that floods the kernel, so it collapses to a single term.
     """
+    if not math.isfinite(fac):
+        return fac, 0.0
     try:
         hi = struct.unpack("f", struct.pack("f", fac))[0]
     except (OverflowError, ValueError):
         return fac, 0.0
     return hi, fac - hi
+
+
+def _fill_dof_zero(out, x, g, shape, red, N):
+    """Explicit-``dim`` ``dof == 0`` fill (see ``_vb_dof_zero``).
+
+    The kernel walks each reduced group as one contiguous run, so the input is
+    materialised with ``dim_compress`` (reduced axes last, in ``red`` order) and
+    written back into ``out`` -- which is freshly allocated and dense, so a
+    ``dim_compress``ed order matches its own layout.
+    """
+    ndim = len(shape)
+    npos = out.numel() // N if N else 0
+    if npos == 0:
+        return
+    red = sorted(red)
+    x_c = dim_compress(x, red)
+    # ``out`` must be walked in the same compressed order for the flat store to
+    # land correctly; reorder it the same way, run the kernel, then undo.
+    perm = [d for d in range(ndim) if d not in set(red)] + red
+    out_v = out.permute(perm)
+    _vb_dof_zero[(npos,)](
+        x_c,
+        g.reshape(-1),
+        out_v,
+        N,
+        BLOCK=min(1024, triton.next_power_of_2(N)),
+        num_warps=4,
+    )
+
+
+def _fill_extent_one(out, x, g, denom):
+    """Reduction extent 1: the centred term is exactly 0 (see ``_vb_zero``)."""
+    npos = out.numel()
+    if npos == 0:
+        return
+    if denom > 0:
+        _vb_zero[(triton.cdiv(npos, 1024),)](
+            out.reshape(-1), npos, BLOCK=1024, num_warps=4
+        )
+        return
+    # ``2 * 0 / denom`` with a negative denominator is ``-0``; only its sign
+    # differs from 0, so fill via the same kernel and let IEEE keep it.
+    _vb_fill[(triton.cdiv(npos, 1024),)](
+        out.reshape(-1), math.copysign(0.0, denom), npos, BLOCK=1024, num_warps=4
+    )
 
 
 def _zero_out(out):
@@ -637,6 +734,13 @@ def var_backward(
     if x.numel() == 0:
         return out
     if ndim == 0:
+        # A 0-d tensor is a full reduction of one element, and ATen's guard uses
+        # ``dof = numel - correction``: ``nan`` unless ``correction < 1``, where
+        # the true gradient (x is its own mean) is 0.
+        if dim is None:
+            value = float("nan") if (1.0 - correction) <= 0 else 0.0
+            _vb_fill[(1,)](out.reshape(-1), value, 1, BLOCK=1, num_warps=1)
+            return out
         _zero_out(out)
         return out
 
@@ -660,12 +764,32 @@ def var_backward(
         # ATen's full-reduction path (``dim`` unspecified) guards
         # ``dof = numel - correction <= 0`` explicitly:
         #   grad * where(x == mean, nan, inf)
-        # An explicit ``dim`` takes the general formula below and needs no
-        # special case, so only this branch is filled directly (the exact
-        # hi/lo factor split cannot carry inf/nan).
+        # The guard uses ``numel``, not the reduction extent, and runs before the
+        # extent is known: a single-element full reduction is ``nan`` even when
+        # ``correction < 1``, where the true gradient would be 0. An explicit
+        # ``dim`` takes the general formula below and needs no special case, so
+        # only this branch is filled directly.
+        if x.numel() == 1:
+            value = float("nan") if (1.0 - correction) <= 0 else 0.0
+            _vb_fill[(1,)](out.reshape(-1), value, 1, BLOCK=1, num_warps=1)
+            return out
         _fill_full_degenerate(out, x, g)
         return out
-    fac = 2.0 / denom if denom != 0 else float("inf")
+
+    if denom == 0:
+        # Explicit ``dim`` with ``dof == 0``: ``2 / 0`` is an infinity the hi/lo
+        # factor split cannot carry (``inf - inf`` is NaN), so fill the
+        # ``nan``/``+-inf`` pattern directly.
+        _fill_dof_zero(out, x, g, shape, red, N)
+        return out
+    if N == 1:
+        # A reduction of extent 1 puts every element at the mean, so the centred
+        # term is exactly 0: the result is ``0`` for a positive ``dof`` and
+        # ``-0`` for a negative one (``2 * 0 / denom`` with the sign of denom).
+        _fill_extent_one(out, x, g, denom)
+        return out
+
+    fac = 2.0 / denom
     fhi, flo = _split_fac(fac)
     # fp64 inputs need fp64 accumulation to keep native precision; every other
     # dtype matches the reference opmath by accumulating in fp32.

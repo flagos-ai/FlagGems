@@ -73,6 +73,13 @@ SpecOpRegistrar(registry=globals(), vendor=vendor_name).apply()
 registrar = GeneralOpRegistrar
 current_work_registrar = None
 AUTOGRAD_DISPATCH_KEY = torch._C.DispatchKey.Autograd.name
+# The backend-specific Autograd key (AutogradCUDA on NVIDIA, AutogradNPU on
+# Ascend, ...). A *generic* `Autograd` kernel is a catch-all that every backend
+# hits, so a fallthrough registered there also replaces AutogradCPU's formula
+# and CPU tensors silently lose their autograd node (`torch.sin(cpu_leaf)`
+# would return `grad_fn is None`). Ops that only override one backend's device
+# key must register their Autograd fallthrough on this key instead.
+AUTOGRAD_BACKEND_DISPATCH_KEY = "Autograd" + backend_info.dispatch_key
 CONJUGATE_DISPATCH_KEY = torch._C.DispatchKey.Conjugate.name
 QUANTIZED_CUDA_DISPATCH_KEY = torch._C.DispatchKey.QuantizedCUDA.name
 SPARSE_CSR_DISPATCH_KEY = "SparseCsr" + backend_info.dispatch_key
@@ -2867,24 +2874,26 @@ _FULL_CONFIG = (
     # Autograd fallthrough: the VarFunction wrapper owns the differentiable
     # path and calls ``flag_gems.var_backward``. Without it the device-key
     # override drops ATen's autograd and the backward falls back to the native
-    # kernel instead of ours.
+    # kernel instead of ours. Registered on the backend-specific Autograd key:
+    # the bare ``Autograd`` key is a catch-all that also replaces AutogradCPU,
+    # which would strip ``grad_fn`` from CPU tensors.
     (
         "var",
-        var,
+        var_default,
         None,
-        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     (
         "var.correction",
         var_correction,
         None,
-        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     (
         "var.dim",
         var_dim,
         None,
-        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("var_mean.correction", var_mean),
     ("vdot", vdot),

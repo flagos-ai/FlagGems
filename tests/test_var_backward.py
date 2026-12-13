@@ -150,21 +150,33 @@ def test_var_backward_overloads_reach_bridge(dtype):
 def test_var_backward_fp64_precision():
     """fp64 inputs must be accumulated in fp64, not rounded through fp32.
 
-    The values are far from zero so an fp32 downcast of the centred value shows
-    up as an error well above fp64 tolerance.
+    ``1e8 + arange(4)`` is the sharpest form of the check: the centred values
+    are ``[-1.5, -0.5, 0.5, 1.5]``, but the *input* magnitudes are so large that
+    an fp32 downcast makes every difference collapse to zero. The gradient is
+    therefore exactly ``[-0.75, -0.25, 0.25, 0.75]`` only for a real fp64 path,
+    and the default ``atol=1e-4`` would happily accept ``all zeros`` -- so this
+    compares against the closed form with ``atol=0`` (bitwise for the exact
+    half-integers involved) rather than trusting a tolerance.
     """
     if not flag_gems.runtime.device.support_fp64:
         pytest.skip("float64 not supported on this device")
-    x = torch.randn(4, 64, dtype=torch.float64, device=flag_gems.device) * 3.0
-    grad = torch.randn(4, dtype=torch.float64, device=flag_gems.device)
-    ref_x = utils.to_reference(x).requires_grad_(True)
-    ref_var = torch.var(ref_x, dim=1, correction=1.0)
-    (ref_grad,) = torch.autograd.grad(ref_var, ref_x, utils.to_reference(grad))
-    res_grad = flag_gems.var_backward(grad, x, 1, 1.0, False)
-    # A real fp64 path is within summation-order rounding of the reference; an
-    # fp32 downcast of the centred value is ~1e-7, so a tight atol catches the
-    # regression the default 1e-4 would hide.
-    utils.gems_assert_close(res_grad, ref_grad, torch.float64, atol=1e-12)
+    x = 1e8 + torch.arange(4, dtype=torch.float64, device=flag_gems.device)
+    grad = torch.ones((), dtype=torch.float64, device=flag_gems.device)
+    res_grad = flag_gems.var_backward(grad, x, None, 0.0, False)
+    expected = torch.tensor(
+        [-0.75, -0.25, 0.25, 0.75], dtype=torch.float64, device=flag_gems.device
+    )
+    utils.gems_assert_close(
+        res_grad, utils.to_reference(expected), torch.float64, atol=0
+    )
+    # The same computation with the input rounded through fp32 -- the shape of a
+    # downcast regression -- is all zeros and must fail this comparison.
+    downcast = 2.0 * (x.float().double() - x.float().double().mean()) / 4.0
+    assert torch.equal(downcast, torch.zeros_like(downcast))
+    with pytest.raises(AssertionError):
+        utils.gems_assert_close(
+            downcast, utils.to_reference(expected), torch.float64, atol=0
+        )
 
 
 @pytest.mark.var_backward
@@ -172,14 +184,17 @@ def test_var_backward_fp64_precision():
 def test_var_backward_transposed_input(dtype):
     """Transposed inputs collapse to a non-nested-contiguous layout.
 
-    Three shapes cover the reported regressions: a partial reduce on a
-    transposed 3-D tensor, a full reduce on a transposed 2-D tensor, and a
-    contiguous input paired with a non-contiguous upstream gradient.
+    The first case is the reported one: a ``(2, 3, 4)`` tensor transposed to
+    ``(3, 2, 4)`` keeps both axes, so the gradient shape is ``(3, 2)`` and the
+    two kept axes are not mergeable from the input strides alone -- the plan has
+    to weigh input, output and upstream-gradient strides together.
     """
     cases = [
         (torch.randn(2, 3, 4, device=flag_gems.device).transpose(0, 1), 2, False),
-        (torch.randn(4, 5, device=flag_gems.device).t(), None, False),
         (torch.randn(2, 3, 4, device=flag_gems.device).transpose(0, 1), 2, True),
+        (torch.randn(4, 5, device=flag_gems.device).t(), None, False),
+        (torch.randn(2, 3, 4, device=flag_gems.device).transpose(1, 2), [0], False),
+        (torch.randn(2, 3, 4, device=flag_gems.device).permute(0, 2, 1), [1], False),
     ]
     for base, dim, keepdim in cases:
         x = base.to(dtype)
@@ -189,28 +204,62 @@ def test_var_backward_transposed_input(dtype):
         (ref_grad,) = torch.autograd.grad(ref_var, ref_x, utils.to_reference(grad))
         res_grad = flag_gems.var_backward(grad, x, dim, 1.0, keepdim)
         assert res_grad.shape == x.shape
+        assert res_grad.device == x.device and res_grad.dtype == dtype
         utils.gems_assert_close(res_grad, ref_grad, dtype)
 
 
 @pytest.mark.var_backward
 @pytest.mark.parametrize("dtype", VAR_DTYPES)
-def test_var_backward_noncontiguous_grad_3d(dtype):
+def test_var_backward_noncontiguous_grad(dtype):
     """Contiguous input, non-contiguous (transposed) upstream gradient."""
-    x = torch.randn(4, 3, 5, dtype=dtype, device=flag_gems.device)
-    grad = torch.randn(3, 4, dtype=dtype, device=flag_gems.device).t()
-    assert not grad.is_contiguous()
-    ref_x = utils.to_reference(x, True).requires_grad_(True)
-    ref_var = torch.var(ref_x, dim=2, correction=1.0)
-    (ref_grad,) = torch.autograd.grad(ref_var, ref_x, utils.to_reference(grad))
-    res_grad = flag_gems.var_backward(grad, x, 2, 1.0, False)
-    assert res_grad.shape == x.shape
-    utils.gems_assert_close(res_grad, ref_grad, dtype)
+    cases = [
+        (
+            torch.randn(4, 3, 5, dtype=dtype, device=flag_gems.device),
+            2,
+            torch.randn(3, 4, dtype=dtype, device=flag_gems.device).t(),
+        ),
+        (
+            torch.randn(2, 3, 4, dtype=dtype, device=flag_gems.device),
+            [1],
+            torch.randn(4, 2, dtype=dtype, device=flag_gems.device).t(),
+        ),
+        (
+            torch.randn(2, 3, 4, dtype=dtype, device=flag_gems.device),
+            1,
+            torch.randn(4, 2, dtype=dtype, device=flag_gems.device).t(),
+        ),
+    ]
+    for x, dim, grad in cases:
+        assert not grad.is_contiguous()
+        ref_x = utils.to_reference(x, True).requires_grad_(True)
+        ref_var = torch.var(ref_x, dim=dim, correction=1.0)
+        (ref_grad,) = torch.autograd.grad(ref_var, ref_x, utils.to_reference(grad))
+        res_grad = flag_gems.var_backward(grad, x, dim, 1.0, False)
+        assert res_grad.shape == x.shape
+        utils.gems_assert_close(res_grad, ref_grad, dtype)
+
+
+@pytest.mark.var_backward
+@pytest.mark.parametrize("dtype", VAR_DTYPES)
+def test_var_backward_multiple_noncontiguous_groups(dtype):
+    """A transposed tensor whose kept *and* reduced axes both split into groups."""
+    device = flag_gems.device
+    x = torch.randn(2, 3, 2, 4, device=device).transpose(1, 2).to(dtype)
+    assert not x.is_contiguous()
+    for dim in (2, 3, [1, 3], [0, 2]):
+        ref_x = utils.to_reference(x, True).requires_grad_(True)
+        ref_var = torch.var(ref_x, dim=dim, correction=1.0)
+        grad = torch.randn(ref_var.shape, dtype=dtype, device=device)
+        (ref_grad,) = torch.autograd.grad(ref_var, ref_x, utils.to_reference(grad))
+        res_grad = flag_gems.var_backward(grad, x, dim, 1.0, False)
+        assert res_grad.shape == x.shape
+        utils.gems_assert_close(res_grad, ref_grad, dtype)
 
 
 @pytest.mark.var_backward
 @pytest.mark.parametrize("dtype", VAR_DTYPES)
 def test_var_backward_degenerate_correction(dtype):
-    """N - correction <= 0 must follow ATen's inf/nan semantics.
+    """``N - correction <= 0`` must follow ATen's inf/nan semantics.
 
     A full reduction fills ``grad * where(x == mean, nan, inf)``; an explicit
     ``dim`` takes the general ``(2 / denom) * grad * (x - mean)`` formula, which
@@ -236,3 +285,134 @@ def test_var_backward_degenerate_correction(dtype):
     (ref_grad,) = torch.autograd.grad(ref_var, ref_x, utils.to_reference(grad))
     res2 = flag_gems.var_backward(grad, x2, 1, 5.0, False)
     utils.gems_assert_close(res2, ref_grad, dtype)
+
+
+@pytest.mark.var_backward
+@pytest.mark.parametrize("dtype", VAR_DTYPES)
+def test_var_backward_degrees_of_freedom_boundary(dtype):
+    """Cover ``dof = N - correction`` around zero, full vs explicit ``dim``.
+
+    The cases below are the ones the zero-gradient fast path used to swallow:
+    a single element with the default correction has a NaN gradient, a scalar
+    goes through ATen's ``numel - correction`` guard (so ``correction=0`` is
+    *also* NaN, even though the mathematical limit is 0), and an explicit ``dim``
+    with ``dof == 0`` is NaN/inf rather than zero.
+    """
+    device = flag_gems.device
+
+    def check(x, dim, correction, grad):
+        ref_x = utils.to_reference(x, True).requires_grad_(True)
+        ref_var = torch.var(ref_x, dim=dim, correction=correction)
+        (ref_grad,) = torch.autograd.grad(ref_var, ref_x, utils.to_reference(grad))
+        res = flag_gems.var_backward(grad, x, dim, correction, False)
+        assert res.shape == x.shape
+        res_c, ref_c = utils.to_cpu(res, ref_grad), ref_grad
+        assert torch.equal(torch.isnan(res_c), torch.isnan(ref_c))
+        assert torch.equal(torch.isinf(res_c), torch.isinf(ref_c))
+        fin = torch.isfinite(ref_c)
+        utils.gems_assert_close(res_c[fin], ref_c[fin], dtype)
+
+    unit = torch.ones((), dtype=dtype, device=device)
+    # Single element, default correction: NaN (was returned as zero before).
+    check(torch.tensor([3.0], dtype=dtype, device=device), [0], 1.0, unit)
+    # Same element through a full reduction.
+    check(torch.tensor([3.0], dtype=dtype, device=device), None, 1.0, unit)
+    # correction=0 on a single element is finite.
+    check(torch.tensor([3.0], dtype=dtype, device=device), [0], 0.0, unit)
+
+    # 0-d tensor: ATen's guard is numel - correction, so correction=0 is NaN.
+    check(torch.tensor(3.0, dtype=dtype, device=device), None, 0.0, unit)
+    check(torch.tensor(3.0, dtype=dtype, device=device), None, 1.0, unit)
+
+    # N == correction and N < correction, full reduction and explicit dim.
+    x1 = torch.arange(1.0, 4.0, dtype=dtype, device=device)
+    for correction in (3.0, 4.0, 5.0):
+        check(x1, [0], correction, unit)
+        check(x1, None, correction, unit)
+    x2 = torch.arange(1.0, 7.0, dtype=dtype, device=device).reshape(2, 3)
+    for correction in (3.0, 4.0):
+        check(x2, [1], correction, torch.ones(2, dtype=dtype, device=device))
+
+    # Extent-1 reductions keep x == mean, so only the 0 numerator survives.
+    x3 = torch.randn(2, 1, dtype=dtype, device=device)
+    for correction in (0.0, 1.0, 2.0, 3.0):
+        check(x3, [1], correction, torch.ones(2, dtype=dtype, device=device))
+
+
+@pytest.mark.var_backward
+@pytest.mark.parametrize("dtype", VAR_DTYPES)
+def test_var_backward_aten_overloads(dtype):
+    """The real ATen overloads must forward, differentiate, and use our backward.
+
+    ``var.default``'s second positional argument is ``unbiased``, not ``dim``:
+    the overload always reduces every dimension. ``var.dim`` accepts positional
+    ``unbiased, keepdim``. Both are checked through ``torch.ops.aten``, on the
+    isolated FlagGems registration, with the gradient driven through
+    ``VarFunction``.
+    """
+    flag_gems.only_enable(include=["var_default", "var_dim", "var_correction"])
+    device = flag_gems.device
+    x = torch.randn(4, 7, dtype=dtype, device=device)
+
+    # var.default: full reduction, unbiased selects correction 1 / 0.
+    for unbiased, correction in ((True, 1.0), (False, 0.0)):
+        res = torch.ops.aten.var.default(x, unbiased)
+        ref = torch.var(x.double(), correction=correction).to(dtype)
+        assert res.shape == ()
+        utils.gems_assert_close(res, utils.to_reference(ref).to(dtype), dtype)
+
+    # var.dim: positional dim, unbiased, keepdim.
+    for dim, unbiased, keepdim in (
+        ([1], True, True),
+        ([1], False, False),
+        (1, False, True),
+    ):
+        res = torch.ops.aten.var.dim(x, dim, unbiased, keepdim)
+        correction = 1.0 if unbiased else 0.0
+        ref = torch.var(x.double(), dim=dim, correction=correction, keepdim=keepdim)
+        assert res.shape == ref.shape
+        utils.gems_assert_close(res, utils.to_reference(ref).to(dtype), dtype)
+
+    # var.correction: fractional correction.
+    res = torch.ops.aten.var.correction(x, [1], correction=0.5)
+    ref = torch.var(x.double(), dim=[1], correction=0.5)
+    assert res.shape == (4,)
+    utils.gems_assert_close(res, utils.to_reference(ref).to(dtype), dtype)
+
+    # The backward of each overload must run through VarFunction.
+    for call, grad in (
+        (
+            lambda t: torch.ops.aten.var.default(t, False),
+            torch.randn((), dtype=dtype, device=device),
+        ),
+        (
+            lambda t: torch.ops.aten.var.dim(t, [1], False, True),
+            torch.randn(4, 1, dtype=dtype, device=device),
+        ),
+        (
+            lambda t: torch.ops.aten.var.correction(t, [1], correction=0.5),
+            torch.randn(4, dtype=dtype, device=device),
+        ),
+    ):
+        leaf = x.detach().requires_grad_(True)
+        out = call(leaf)
+        assert type(out.grad_fn).__name__ == "VarFunctionBackward"
+        (got,) = torch.autograd.grad(out, leaf, grad)
+        assert got.shape == x.shape
+        assert got.dtype == dtype and got.device == x.device
+        assert torch.isfinite(got).all()
+
+
+@pytest.mark.var_backward
+def test_var_backward_keeps_cpu_autograd():
+    """The Autograd fallthrough must only touch the backend's own dispatch key.
+
+    A generic ``Autograd`` registration is a catch-all that also replaces
+    ``AutogradCPU``, which leaves CPU leaves with ``grad_fn is None``.
+    """
+    flag_gems.only_enable(include=["var_default", "var_dim", "var_correction"])
+    cpu_x = torch.randn(4, 7, requires_grad=True)
+    cpu_var = torch.ops.aten.var.correction(cpu_x, [1], correction=1.0)
+    assert type(cpu_var.grad_fn).__name__ == "VarBackward0"
+    (got,) = torch.autograd.grad(cpu_var, cpu_x, torch.ones(4))
+    assert got.shape == cpu_x.shape
