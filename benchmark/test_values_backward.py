@@ -20,7 +20,8 @@ import flag_gems
 
 from . import base, consts
 
-# 被测 shape：覆盖小/中/大尺寸以跨越启动开销与带宽瓶颈。
+# Shapes cover small/medium/large sizes so each case crosses both the
+# launch-overhead and the bandwidth-bound regime.
 SHAPES = [(1024,), (65536,), (1048576,), (4194304,)]
 
 
@@ -31,12 +32,23 @@ def case_fn(shape, dtype):
 
 def build_inputs_fn(plan, dtype, device):
     (shape,) = plan.builder_args
-    values = torch.randn(shape, dtype=dtype, device=device)
+    nnz = shape[0]
+    # ``values_backward`` takes the dense upstream gradient and the sparse COO
+    # input whose ``indices()`` the result reuses. Both cases measure one
+    # ``nnz``-element strided copy; the baseline is a plain clone.
     grad = torch.randn(shape, dtype=dtype, device=device)
-    return grad, values
+    indices = torch.arange(nnz, device=device).unsqueeze(0)
+    sparse = torch.sparse_coo_tensor(
+        indices,
+        torch.randn(shape, dtype=dtype, device=device),
+        (nnz,),
+        device=device,
+    ).coalesce()
+    return grad, sparse
 
 
-def torch_op(grad, values):
+def torch_op(grad, sparse):
+    del sparse
     return grad.clone()
 
 

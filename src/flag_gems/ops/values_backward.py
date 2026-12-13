@@ -16,12 +16,21 @@
 
 """Backward kernel for ``values``.
 
-Gradient of ``aten::values`` on a coalesced sparse tensor: ``values()`` is a
-view of the stored value buffer, so the VJP copies the upstream gradient.
+``aten::values`` on a sparse tensor returns a *view* of the stored value buffer
+(``Tensor(a)`` in the schema); it does not copy.  Its VJP is therefore the
+identity on that buffer: the gradient w.r.t. the sparse input is a COO tensor
+that reuses the input's ``indices()`` and stores the *dense upstream gradient*
+as its ``values()``.  The upstream gradient is already a dense tensor laid out
+exactly like ``values()``, so the transfer is a strided copy.
 
-There is no standalone ``aten::values_backward`` schema for this gradient, so the
-function below is not a dispatcher entry. It is reached through the autograd
-``Function`` of the forward operator, and kernelgen optimises it directly.
+Allocation of that COO gradient (and of the ``indices()`` it borrows) is
+``torch.sparse_coo_tensor``, which is host-side metadata work, not a compute op.
+The element-wise copy of the values is the Triton kernel below.
+
+There is no standalone ``aten::values_backward`` schema, so ``values_backward``
+is not a dispatcher entry.  It is reached through ``_ValuesFunction.backward``,
+the autograd bridge registered at the ``Autograd`` key of ``aten::values`` by
+``flag_gems.ops.values_coo``.
 """
 
 import logging
@@ -29,6 +38,8 @@ import logging
 import torch
 import triton
 import triton.language as tl
+
+from flag_gems.ops.flip import copy_func
 
 logger = logging.getLogger(__name__)
 
@@ -41,96 +52,67 @@ def _copy_flat_kernel(src_ptr, dst_ptr, n_elem, BLOCK: tl.constexpr):
     tl.store(dst_ptr + offs, tl.load(src_ptr + offs, mask=mask), mask=mask)
 
 
-@triton.jit
-def _copy_strided_kernel(
-    src_ptr,
-    dst_ptr,
-    n_elem,
-    n0,
-    n1,
-    n2,
-    n3,
-    s0,
-    s1,
-    s2,
-    s3,
-    BLOCK: tl.constexpr,
-):
-    pid = tl.program_id(0).to(tl.int64)
-    offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
-    mask = offs < n_elem
-    rem = offs
-    i3 = rem % n3
-    rem = rem // n3
-    i2 = rem % n2
-    rem = rem // n2
-    i1 = rem % n1
-    rem = rem // n1
-    i0 = rem
-    src = i0 * s0 + i1 * s1 + i2 * s2 + i3 * s3
-    tl.store(dst_ptr + offs, tl.load(src_ptr + src, mask=mask), mask=mask)
-
-
-def _collapse(shape, strides):
-    """Merge adjacent dimensions that are contiguous with each other."""
-    out_shape = []
-    out_strides = []
-    for dim, stride in zip(shape, strides):
-        if dim == 1:
-            continue
-        if out_shape and out_strides[-1] == stride * dim:
-            out_shape[-1] *= dim
-        else:
-            out_shape.append(dim)
-            out_strides.append(stride)
-    return out_shape, out_strides
-
-
 def values_backward(grad_output: torch.Tensor, self: torch.Tensor) -> torch.Tensor:
+    """Gradient of ``aten::values`` w.r.t. the sparse input.
+
+    Args:
+        grad_output: Dense gradient w.r.t. the ``values()`` view.  It may be a
+            non-contiguous (even stride-0 expanded) tensor.
+        self: The sparse COO input of the forward call.  Its ``indices()`` are
+            reused, and its ``shape`` / ``sparse_dim()`` give the result layout.
+
+    Returns:
+        A coalesced COO tensor with the same shape and indices as ``self`` whose
+        ``values()`` is a fresh copy of ``grad_output``.
+    """
     logger.debug("GEMS VALUES_BACKWARD")
-    grad = grad_output
-    out = torch.empty_like(grad, memory_format=torch.contiguous_format)
-    n_elem = out.numel()
+    if not isinstance(self, torch.Tensor) or self.layout != torch.sparse_coo:
+        raise RuntimeError(
+            "values_backward expects a sparse coordinate (coo) input, but got "
+            f"layout {getattr(self, 'layout', None)}"
+        )
+    if not self.is_coalesced():
+        raise RuntimeError(
+            "values_backward expects a coalesced sparse input; call .coalesce() first"
+        )
+
+    # ``grad_output`` shares the logical layout of ``self.values()``, so it is the
+    # result's value buffer verbatim -- no reduction across the sparse dims.
+    values = _copy_to_contiguous(grad_output)
+    return torch.sparse_coo_tensor(
+        self.indices(),
+        values,
+        self.shape,
+        is_coalesced=True,
+    )
+
+
+def _copy_to_contiguous(src: torch.Tensor) -> torch.Tensor:
+    """Return a fresh contiguous copy of ``src``.
+
+    The flat kernel walks offsets ``0..numel-1`` from the data pointer and
+    ignores strides, so it is only sound on a compact source.  An expanded
+    (stride-0) or gapped view covers a larger logical element count than its
+    reachable span and falls back to the generic pointwise identity
+    ``flip.copy_func``, which is rank- and stride-agnostic -- so the
+    ≤4-collapsed-dim limit of the old dedicated strided kernel no longer
+    applies.
+    """
+    n_elem = src.numel()
+    out = torch.empty_like(src, memory_format=torch.contiguous_format)
     if n_elem == 0:
         return out
+    if not src.is_contiguous():
+        return copy_func(src).contiguous()
 
-    if grad.is_contiguous():
-        if 2048 < n_elem <= 65536:
-            # Mid-size tier: BLOCK=2048 leaves only 32 CTAs at 65536 elements,
-            # fewer than the 78 SMs. Halving the block doubles the CTA count
-            # toward one full wave.
-            BLOCK = 1024
-            grid = (triton.cdiv(n_elem, BLOCK),)
-            _copy_flat_kernel[grid](grad, out, n_elem, BLOCK=BLOCK, num_warps=4)
-            return out
-        # 块大小：按设备 L2/带宽实测选定，兼顾启动开销与吞吐。
-        BLOCK = 2048
+    if n_elem <= 2048:
+        # Small buffers: the launch is latency-bound, so a 1024-wide tile with
+        # 4 warps beats a grid that is mostly idle at 2048.
+        BLOCK = 1024
         grid = (triton.cdiv(n_elem, BLOCK),)
-        _copy_flat_kernel[grid](grad, out, n_elem, BLOCK=BLOCK, num_warps=8)
+        _copy_flat_kernel[grid](src, out, n_elem, BLOCK=BLOCK, num_warps=4)
         return out
-
-    shape, strides = _collapse(tuple(grad.shape), tuple(grad.stride()))
-    if len(shape) > 4:
-        raise NotImplementedError("values_backward: unsupported non-contiguous rank")
-    while len(shape) < 4:
-        shape.insert(0, 1)
-        strides.insert(0, 0)
-    # 块大小：按设备 L2/带宽实测选定，兼顾启动开销与吞吐。
-    BLOCK = 1024
+    BLOCK = 2048
     grid = (triton.cdiv(n_elem, BLOCK),)
-    _copy_strided_kernel[grid](
-        grad,
-        out,
-        n_elem,
-        shape[0],
-        shape[1],
-        shape[2],
-        shape[3],
-        strides[0],
-        strides[1],
-        strides[2],
-        strides[3],
-        BLOCK=BLOCK,
-        num_warps=4,
-    )
+    _copy_flat_kernel[grid](src, out, n_elem, BLOCK=BLOCK, num_warps=8)
     return out
