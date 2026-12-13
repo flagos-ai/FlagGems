@@ -30,6 +30,7 @@ from .fused_moe import (
 from .gelu_and_mul import gelu_and_mul
 from .matmuladd import matmuladd
 from .outer import outer
+from .per_token_group_quant_fp8 import SUPPORTED_FP8_DTYPE, per_token_group_quant_fp8
 from .rwkv_mm_sparsity import rwkv_mm_sparsity
 from .silu_and_mul import silu_and_mul, silu_and_mul_out
 from .skip_layernorm import skip_layer_norm
@@ -37,6 +38,8 @@ from .top_k_per_row_decode import top_k_per_row_decode
 from .weight_norm import weight_norm
 
 __all__ = [
+    "SUPPORTED_FP8_DTYPE",
+    "per_token_group_quant_fp8",
     "cross_entropy_loss",
     "dispatch_fused_moe_kernel",
     "flash_mla",

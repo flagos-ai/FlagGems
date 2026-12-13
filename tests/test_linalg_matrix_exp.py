@@ -144,11 +144,31 @@ def test_linalg_matrix_exp_large_norm(shape, dtype, scale):
 
 
 @pytest.mark.linalg_matrix_exp
-@pytest.mark.parametrize("shape", [(4, 4), (16, 16), (2, 3, 3)])
+@pytest.mark.parametrize("shape", [(4, 4), (16, 16), (2, 3, 3), (256, 256)])
 @pytest.mark.parametrize("dtype", MATRIX_EXP_DTYPES)
 def test_linalg_matrix_exp_tiny_norm(shape, dtype):
     n = shape[-1]
     A = _scaled_randn(shape, dtype) * 1e-8
+
+    ref_A = utils.to_reference(A)
+    ref_out = _ref_matrix_exp(ref_A)
+
+    res_out = flag_gems.linalg_matrix_exp(A)
+
+    utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=n)
+
+
+@pytest.mark.linalg_matrix_exp
+@pytest.mark.parametrize("dtype", MATRIX_EXP_DTYPES)
+def test_linalg_matrix_exp_multitile_a6(dtype):
+    # n=256 selects the multi-tile kernel.  A Frobenius norm of 6 gives one
+    # squaring (scale=0.5) and the single large diagonal entry 6 makes the A^6
+    # term of the T18 polynomial large enough to expose a scale**9 instead of
+    # scale**6 weighting, while exp(6)~403 keeps the relative tolerance tight.
+    n = 256
+    diag = torch.zeros(n, dtype=dtype, device=flag_gems.device)
+    diag[0] = 6.0
+    A = torch.diag(diag)
 
     ref_A = utils.to_reference(A)
     ref_out = _ref_matrix_exp(ref_A)
@@ -206,7 +226,9 @@ def test_linalg_matrix_exp_diagonal(shape, dtype):
 
 
 @pytest.mark.linalg_matrix_exp
-@pytest.mark.parametrize("shape", [(4, 4), (2, 3, 3), (16, 16)])
+@pytest.mark.parametrize(
+    "shape", [(4, 4), (2, 3, 3), (16, 16), (256, 256), (2, 256, 256)]
+)
 @pytest.mark.parametrize("dtype", MATRIX_EXP_DTYPES)
 def test_linalg_matrix_exp_zero(shape, dtype):
     A = torch.zeros(shape, dtype=dtype, device=flag_gems.device)

@@ -92,6 +92,19 @@ def test_max(shape, dtype):
 
 
 @pytest.mark.max
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_max_propagates_nan(dtype):
+    inp = torch.zeros(4097, dtype=dtype, device=flag_gems.device)
+    inp[1] = float("nan")
+    ref_inp = utils.to_reference(inp)
+
+    ref_out = torch.max(ref_inp)
+    res_out = flag_gems.max(inp)
+
+    utils.gems_assert_equal(res_out, ref_out, equal_nan=True)
+
+
+@pytest.mark.max
 @pytest.mark.parametrize("shape", utils.REDUCTION_SHAPES)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_max_all_neg_inf(shape, dtype):

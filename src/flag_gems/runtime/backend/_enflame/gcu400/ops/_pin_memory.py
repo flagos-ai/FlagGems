@@ -32,21 +32,21 @@ _empty_strided = (
 
 def _pin_memory(self: torch.Tensor, device=None) -> torch.Tensor:
     """Return a pinned-memory copy of a strided CPU tensor."""
-    logger.debug("GEMS_ENFLAME _PIN_MEMORY")
     if not self.is_cpu:
         raise RuntimeError("cannot pin a tensor that is not on the CPU")
     if device is not None:
         device_type = torch.device(device).type
         if device_type not in ("cuda", "gcu"):
             raise RuntimeError(f"{device_type.upper()} is not an accelerator")
-    if self.layout != torch.strided:
-        raise RuntimeError("_pin_memory currently supports strided tensors only")
-
     # Contiguous inputs (the hot path) take the cheaper empty_like factory;
     # strided inputs keep exact stride preservation like the native kernel.
     if self.is_contiguous():
-        result = _empty_like(self, pin_memory=True)
+        result = _empty_like(
+            self, pin_memory=True, memory_format=torch.contiguous_format
+        )
     else:
+        if self.layout != torch.strided:
+            raise RuntimeError("_pin_memory currently supports strided tensors only")
         result = _empty_strided(
             self.size(),
             self.stride(),
