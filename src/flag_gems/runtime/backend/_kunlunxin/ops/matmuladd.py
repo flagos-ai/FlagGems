@@ -22,8 +22,6 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import broadcastable_to, libentry
 from flag_gems.utils import triton_lang_extension as ext
 
-from .addmm import _addmm_contiguous_2d
-
 logger = logging.getLogger(__name__)
 
 # dtype codes handed to the kernel (plain int runtime args, so _tile_config
@@ -70,9 +68,53 @@ def _lacks_unit_inner_stride(x):
     tile is still loaded at full width, so a size-1 axis with an inner stride
     of 2 reads past the operand.
     """
-    if x.dim() != 2:
-        return False
     return x.stride(1) != 1
+
+
+@libentry()
+@triton.jit
+def _matmuladd_gather_2d(
+    src,
+    dst,
+    rows,
+    cols,
+    src_stride0,
+    src_stride1,
+    BLOCK: tl.constexpr,
+):
+    """Gather a logical rank-2 view into contiguous storage."""
+    pid = ext.program_id(axis=0)
+    offsets = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    count = tl.cast(rows, tl.int64) * cols
+    mask = offsets < count
+    row = offsets // cols
+    col = offsets - row * cols
+    values = tl.load(
+        src + row * src_stride0 + col * src_stride1,
+        mask=mask,
+        other=0,
+    )
+    tl.store(dst + offsets, values, mask=mask)
+
+
+def _materialise_contiguous_2d(x):
+    """Return a contiguous copy of a rank-2 tensor."""
+    rows, cols = x.shape
+    out = torch.empty((rows, cols), dtype=x.dtype, device=x.device)
+    if rows and cols:
+        block = 1024
+        grid = (triton.cdiv(rows * cols, block),)
+        with torch_device_fn.device(x.device):
+            _matmuladd_gather_2d[grid](
+                x,
+                out,
+                rows,
+                cols,
+                x.stride(0),
+                x.stride(1),
+                BLOCK=block,
+            )
+    return out
 
 
 @libentry()
@@ -202,7 +244,7 @@ def matmuladd(input, other, bias):
 
     input = input.contiguous()
     if _lacks_unit_inner_stride(other):
-        other = _addmm_contiguous_2d(other)
+        other = _materialise_contiguous_2d(other)
     out = torch.empty((M, N), device=input.device, dtype=input.dtype)
     bias = bias.broadcast_to((M, N)).contiguous()
 
