@@ -27,8 +27,116 @@ from flag_gems.ops.flash_attention_backward import (
     _aten_flash_bwd_dq,
     _aten_flash_dropout,
 )
+from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
+
+
+@triton.jit
+def _ascend_flash_bwd_dense_probability(q, k, lse, m, n, s, scale, wl, wr):
+    scores = tl.dot(q, tl.trans(k))
+    distance = m[:, None] - n[None, :]
+    valid = (m[:, None] < s) & (n[None, :] < s)
+    valid &= ((wl < 0) | (distance <= wl)) & ((wr < 0) | (distance >= -wr))
+    valid &= (lse[:, None] != float("inf")) & (lse[:, None] != -float("inf"))
+    return tl.where(valid, tl.exp(scores * scale - lse[:, None]), 0.0)
+
+
+@triton.jit(do_not_specialize=["s", "heads", "wl", "wr", "scale"])
+def _ascend_flash_bwd_dense_dq(
+    Q,
+    K,
+    V,
+    O,
+    DO,
+    LSE,
+    DELTA,
+    DQ,
+    s,
+    heads,
+    wl,
+    wr,
+    scale,
+    D: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+):
+    block = tl.program_id(0)
+    bh = tl.program_id(1).to(tl.int64)
+    base = ((bh // heads) * s * heads + bh % heads) * D
+    m = block * BM + tl.arange(0, BM)
+    n = tl.arange(0, BN)
+    d = tl.arange(0, D)
+    qi = base + m[:, None] * heads * D + d[None, :]
+    q = tl.load(Q + qi, m[:, None] < s, 0)
+    do = tl.load(DO + qi, m[:, None] < s, 0)
+    o = tl.load(O + qi, m[:, None] < s, 0).to(tl.float32)
+    delta = tl.sum(o * do.to(tl.float32), 1)
+    tl.store(DELTA + bh * s + m, delta, m < s)
+    lse = tl.load(LSE + bh * s + m, m < s, float("inf"))
+    dq = tl.full((BM, D), 0, tl.float32)
+    lo = tl.where(wl < 0, 0, tl.maximum(0, block * BM - wl))
+    hi = tl.where(wr < 0, s, tl.minimum(s, (block + 1) * BM + wr))
+    for tile in range(lo // BN, tl.cdiv(hi, BN)):
+        kn = tile * BN + n
+        ki = base + kn[:, None] * heads * D + d[None, :]
+        k = tl.load(K + ki, kn[:, None] < s, 0)
+        v = tl.load(V + ki, kn[:, None] < s, 0)
+        p = _ascend_flash_bwd_dense_probability(q, k, lse, m, kn, s, scale, wl, wr)
+        dp = tl.dot(do, tl.trans(v))
+        valid = (m[:, None] < s) & (kn[None, :] < s)
+        ds = tl.where(valid, p * (tl.where(valid, dp, 0.0) - delta[:, None]), 0.0)
+        dq += tl.dot(ds, k.to(tl.float32), input_precision="ieee")
+    tl.store(DQ + qi, dq * scale, m[:, None] < s)
+
+
+@triton.jit(do_not_specialize=["s", "heads", "wl", "wr", "scale"])
+def _ascend_flash_bwd_dense_dkv(
+    Q,
+    K,
+    V,
+    DO,
+    LSE,
+    DELTA,
+    DK,
+    DV,
+    s,
+    heads,
+    wl,
+    wr,
+    scale,
+    D: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+):
+    block = tl.program_id(0)
+    bh = tl.program_id(1).to(tl.int64)
+    base = ((bh // heads) * s * heads + bh % heads) * D
+    m = tl.arange(0, BM)
+    n = block * BN + tl.arange(0, BN)
+    d = tl.arange(0, D)
+    ki = base + n[:, None] * heads * D + d[None, :]
+    k = tl.load(K + ki, n[:, None] < s, 0)
+    v = tl.load(V + ki, n[:, None] < s, 0)
+    dk = tl.full((BN, D), 0, tl.float32)
+    dv = tl.full((BN, D), 0, tl.float32)
+    lo = tl.where(wr < 0, 0, tl.maximum(0, block * BN - wr))
+    hi = tl.where(wl < 0, s, tl.minimum(s, (block + 1) * BN + wl))
+    for tile in range(lo // BM, tl.cdiv(hi, BM)):
+        qm = tile * BM + m
+        qi = base + qm[:, None] * heads * D + d[None, :]
+        q = tl.load(Q + qi, qm[:, None] < s, 0)
+        do = tl.load(DO + qi, qm[:, None] < s, 0)
+        delta = tl.load(DELTA + bh * s + qm, qm < s, 0.0)
+        lse = tl.load(LSE + bh * s + qm, qm < s, float("inf"))
+        p = _ascend_flash_bwd_dense_probability(q, k, lse, qm, n, s, scale, wl, wr)
+        dp = tl.dot(do, tl.trans(v))
+        valid = (qm[:, None] < s) & (n[None, :] < s)
+        ds = tl.where(valid, p * (tl.where(valid, dp, 0.0) - delta[:, None]), 0.0)
+        dk += tl.dot(tl.trans(ds), q.to(tl.float32), input_precision="ieee")
+        dv += tl.dot(tl.trans(p), do.to(tl.float32), input_precision="ieee")
+    tl.store(DK + ki, dk * scale, n[:, None] < s)
+    tl.store(DV + ki, dv, n[:, None] < s)
 
 
 @triton.jit
@@ -435,6 +543,99 @@ def _ascend_compensated_flash_bwd_dkv(
     tl.store(DV + ki, tl.where(sq > 0, dv, 0.0), km)
 
 
+@triton.jit
+def _ascend_flash_bwd_short(
+    Q,
+    K,
+    V,
+    O,
+    DO,
+    LSE,
+    DQ,
+    DK,
+    DV,
+    sq,
+    sk,
+    hq,
+    hk,
+    dim,
+    wl,
+    wr,
+    scale,
+    BD: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    # Small dense sequences fit in vector memory. Share this kernel across
+    # head dimensions and windows instead of compiling a pair of Cube kernels.
+    job = tl.program_id(0)
+    batch = tl.program_id(1).to(tl.int64)
+    cols = tl.arange(0, BD)
+    rows = tl.arange(0, ROWS)
+    if job < sq * hq:
+        m = job // hq
+        head = job % hq
+        kv_head = head // (hq // hk)
+        qi = ((batch * sq + m) * hq + head) * dim + cols
+        q = tl.load(Q + qi, cols < dim, 0).to(tl.float32)
+        o = tl.load(O + qi, cols < dim, 0).to(tl.float32)
+        do = tl.load(DO + qi, cols < dim, 0).to(tl.float32)
+        lse = tl.load(LSE + (batch * hq + head) * sq + m)
+        delta = tl.sum(o * do, 0)
+        dq = tl.full((BD,), 0, tl.float32)
+        for start in range(0, sk, ROWS):
+            n = start + rows
+            ki = ((batch * sk + n[:, None]) * hk + kv_head) * dim + cols[None, :]
+            valid = (n[:, None] < sk) & (cols[None, :] < dim)
+            k = tl.load(K + ki, valid, 0).to(tl.float32)
+            v = tl.load(V + ki, valid, 0).to(tl.float32)
+            offset = m + sk - sq - n
+            keep = (n < sk) & ((wl < 0) | (offset <= wl)) & ((wr < 0) | (offset >= -wr))
+            p = tl.where(
+                keep & (tl.abs(lse) != float("inf")),
+                tl.exp(tl.sum(k * q[None, :], 1) * scale - lse),
+                0.0,
+            )
+            ds = p * (tl.sum(v * do[None, :], 1) - delta)
+            dq += tl.sum(ds[:, None] * k, 0)
+        tl.store(DQ + qi, dq * scale, cols < dim)
+    else:
+        kv_job = job - sq * hq
+        n = kv_job // hk
+        kv_head = kv_job % hk
+        ki = ((batch * sk + n) * hk + kv_head) * dim + cols
+        k = tl.load(K + ki, cols < dim, 0).to(tl.float32)
+        v = tl.load(V + ki, cols < dim, 0).to(tl.float32)
+        dk = tl.full((BD,), 0, tl.float32)
+        dv = tl.full((BD,), 0, tl.float32)
+        for group in range(hq // hk):
+            head = kv_head * (hq // hk) + group
+            for start in range(0, sq, ROWS):
+                m = start + rows
+                qi = ((batch * sq + m[:, None]) * hq + head) * dim + cols[None, :]
+                valid = (m[:, None] < sq) & (cols[None, :] < dim)
+                q = tl.load(Q + qi, valid, 0).to(tl.float32)
+                o = tl.load(O + qi, valid, 0).to(tl.float32)
+                do = tl.load(DO + qi, valid, 0).to(tl.float32)
+                lse = tl.load(LSE + (batch * hq + head) * sq + m, m < sq, float("inf"))
+                delta = tl.sum(o * do, 1)
+                offset = m + sk - sq - n
+                keep = (
+                    (m < sq)
+                    & ((wl < 0) | (offset <= wl))
+                    & ((wr < 0) | (offset >= -wr))
+                )
+                p = tl.where(
+                    keep & (tl.abs(lse) != float("inf")),
+                    tl.exp(tl.sum(q * k[None, :], 1) * scale - lse),
+                    0.0,
+                )
+                ds = p * (tl.sum(do * v[None, :], 1) - delta)
+                dk += tl.sum(ds[:, None] * q, 0)
+                dv += tl.sum(p[:, None] * do, 0)
+        tl.store(DK + ki, dk * scale, cols < dim)
+        tl.store(DV + ki, dv, cols < dim)
+
+
 def flash_attention_backward(
     grad_out,
     query,
@@ -456,6 +657,132 @@ def flash_attention_backward(
     window_size_right=None,
 ):
     logger.debug("GEMS ASCEND FLASH_ATTENTION_BACKWARD")
+    dense_inputs = (
+        triton.__version__ == "3.5.1"
+        and query.ndim == key.ndim == 4
+        and dropout_p == 0.0
+        and cum_seq_q is None
+        and cum_seq_k is None
+        and max_q >= 0
+        and max_k >= 0
+        and query.shape == out.shape == grad_out.shape
+        and key.shape == value.shape
+        and query.shape[0] == key.shape[0] > 0
+        and query.shape[-1] == key.shape[-1]
+        and query.shape[2] >= key.shape[2] > 0
+        and query.shape[2] % key.shape[2] == 0
+        and query.dtype in (torch.float16, torch.bfloat16)
+        and all(t.dtype == query.dtype for t in (key, value, out, grad_out))
+        and logsumexp.dtype == torch.float32
+        and logsumexp.shape == (query.shape[0], query.shape[2], query.shape[1])
+        and all(
+            t.device == query.device and t.is_contiguous()
+            for t in (query, key, value, out, grad_out, logsumexp)
+        )
+    )
+    if (
+        dense_inputs
+        and 0 < query.shape[1] <= 64
+        and 0 < key.shape[1] <= 64
+        and 0 < query.shape[-1] <= 256
+        and query.shape[-1] % 8 == 0
+        and query.shape[1] * query.shape[2] + key.shape[1] * key.shape[2] < 2**31
+        and query.shape[0] <= 65535
+        # Keep the compensated D256 FP16 probability reconstruction below.
+        and (query.dtype != torch.float16 or query.shape[-1] != 256)
+    ):
+        batch, sq, hq, dim = query.shape
+        _, sk, hk, _ = key.shape
+        wl = (
+            -1
+            if window_size_left is None or window_size_left >= sk
+            else window_size_left
+        )
+        wr = 0 if is_causal else window_size_right
+        wr = -1 if wr is None or wr >= sk else wr
+        dq, dk, dv = (torch.empty_like(t) for t in (query, key, value))
+        with torch_device_fn.device(query.device):
+            _ascend_flash_bwd_short[(sq * hq + sk * hk, batch)](
+                query,
+                key,
+                value,
+                out,
+                grad_out,
+                logsumexp,
+                dq,
+                dk,
+                dv,
+                sq,
+                sk,
+                hq,
+                hk,
+                dim,
+                wl,
+                wr,
+                dim**-0.5 if scale is None else scale,
+                BD=256,
+                ROWS=8,
+            )
+        return dq, dk, dv
+    # Runtime sequence/head metadata shares compiled kernels across dense causal MHA.
+    # Bound every relative int32 offset and the flattened batch/head launch axis.
+    if (
+        dense_inputs
+        and query.shape == key.shape
+        and 512 <= query.shape[1] <= 8192
+        and query.shape[-1] == 128
+        and max_q == max_k == query.shape[1]
+        and query.numel() < 2**31
+        and query.shape[0] * query.shape[2] <= 65535
+        and is_causal
+        and window_size_left is None
+    ):
+        batch, seq, heads, dim = query.shape
+        dq, dk, dv = (torch.empty_like(t) for t in (query, key, value))
+        delta = torch.empty(
+            (batch, heads, seq), device=query.device, dtype=torch.float32
+        )
+        block = 64
+        grid = (triton.cdiv(seq, block), batch * heads)
+        sm_scale = dim**-0.5 if scale is None else scale
+        with torch_device_fn.device(query.device):
+            _ascend_flash_bwd_dense_dq[grid](
+                query,
+                key,
+                value,
+                out,
+                grad_out,
+                logsumexp,
+                delta,
+                dq,
+                seq,
+                heads,
+                -1,
+                0,
+                sm_scale,
+                D=dim,
+                BM=block,
+                BN=block,
+            )
+            _ascend_flash_bwd_dense_dkv[grid](
+                query,
+                key,
+                value,
+                grad_out,
+                logsumexp,
+                delta,
+                dk,
+                dv,
+                seq,
+                heads,
+                -1,
+                0,
+                sm_scale,
+                D=dim,
+                BM=block,
+                BN=block,
+            )
+        return dq, dk, dv
     kernels = None
     tile = None
     # The larger tile is validated on the modern CANN compiler for dense MHA.

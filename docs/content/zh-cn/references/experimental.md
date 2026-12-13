@@ -19,36 +19,18 @@ weight: 20
  limitations under the License.
  -->
 
-
-<!--
-# FlagGems Experimental Operators
-
-This document lists all experimental operators in FlagGems that have achieved
-an average speedup of 0.8x or higher compared to PyTorch implementations.
--->
 # FlagGems 实验性算子
 
 本节列举 *FlagGems* 中的实验性算子。这些算子与 PyTorch 的原生实现相比，
 能够达到平均 0.8 倍或更高的性能。
 
-<!--
-## Performance Overview
-
-- **Total Operators**: 139
-- **Average Speedup Range**: 0.81x - 7.23x
-- **Test Environment**: Hopper GPU
-- **Filtering Criteria**: Average speedup ≥ 0.8x
--->
 ## 性能数据概览
 
-- **算子总数**：139
+- **算子总数**：138
 - **平均加速比范围**：0.81x - 7.23x
 - **测试环境**：Hopper GPU
 - **过滤条件**：平均加速比 ≥ 0.8x
 
-<!--
-## Operators by Performance
--->
 ## 按性能排列的算子列表
 
 | 序号| 算子                          | 平均加速比    | 分类       |
@@ -192,14 +174,7 @@ an average speedup of 0.8x or higher compared to PyTorch implementations.
 | 137 | `_log_softmax_backward_data`  | **0.82x** ⚡  | Internal   |
 | 138 | `log10_`                      | **0.81x** ⚡  | Math       |
 | 139 | `rmsnorm`                     | **special** ⚡ | Normalization |
-<!--
-**Legend**:
 
-- 🏆 **Outstanding**: Speedup ≥ 2.0x
-- ✅ **Excellent**: Speedup ≥ 1.5x
-- 📈 **Good**: Speedup ≥ 1.0x
-- ⚡ **Decent**: Speedup ≥ 0.8x
--->
 **图例**：
 
 - 🏆 **卓越**：加速比 ≥ 2.0x
@@ -207,9 +182,6 @@ an average speedup of 0.8x or higher compared to PyTorch implementations.
 - 📈 **良好**：加速比 ≥ 1.0x
 - ⚡ **合格**：加速比 ≥ 0.8x
 
-<!--
-## Categories
--->
 ## 算子分类说明
 
 - **Activation**: 激活函数 (ReLU, GELU, Sigmoid, etc.)
@@ -225,14 +197,6 @@ an average speedup of 0.8x or higher compared to PyTorch implementations.
 - **Shape**: 形状操控操作
 - **Vision**: 计算机视觉操作
 
-<!--
-## Notes
-
-- All operators have passed accuracy tests
-- Performance measured on Hopper GPU with various input shapes
-- Speedup calculated as: `PyTorch_time / FlagGems_time`
-- Higher values indicate better performance
--->
 ## 说明
 
 - 所有算子均通过正确性测试

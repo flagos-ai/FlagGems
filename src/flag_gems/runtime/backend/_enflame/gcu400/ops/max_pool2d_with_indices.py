@@ -29,6 +29,12 @@ FORWARD_BLOCK_SIZE = 1024
 FORWARD_NUM_WARPS = 4
 FORWARD_GRID_PROGRAMS = 0
 
+# Backward uses a fixed program count with an in-kernel stride loop over tiles.
+BACKWARD_MIN_BLOCK = 8
+BACKWARD_MAX_BLOCK = 32
+BACKWARD_NUM_WARPS = 2
+BACKWARD_GRID_PROGRAMS = 48
+
 
 def max_pool2d_output_size(
     in_size: int,
@@ -121,20 +127,6 @@ def max_pool2d_forward_flat_kernel(
 
 
 @libentry()
-@triton.autotune(
-    configs=[
-        triton.Config({"BLOCK_IN_H": 8, "BLOCK_IN_W": 8}, num_warps=2),
-        triton.Config({"BLOCK_IN_H": 8, "BLOCK_IN_W": 16}, num_warps=2),
-        triton.Config({"BLOCK_IN_H": 16, "BLOCK_IN_W": 8}, num_warps=2),
-        triton.Config({"BLOCK_IN_H": 16, "BLOCK_IN_W": 16}, num_warps=4),
-        triton.Config({"BLOCK_IN_H": 32, "BLOCK_IN_W": 8}, num_warps=4),
-        triton.Config({"BLOCK_IN_H": 8, "BLOCK_IN_W": 32}, num_warps=4),
-        triton.Config({"BLOCK_IN_H": 32, "BLOCK_IN_W": 32}, num_warps=8),
-        triton.Config({"BLOCK_IN_H": 16, "BLOCK_IN_W": 64}, num_warps=8),
-        triton.Config({"BLOCK_IN_H": 64, "BLOCK_IN_W": 16}, num_warps=8),
-    ],
-    key=["in_h", "in_w", "kernel_h", "kernel_w", "stride_h", "stride_w"],
-)
 @triton.jit
 def max_pool2d_backward_kernel(
     grad_output_ptr,
@@ -162,66 +154,87 @@ def max_pool2d_backward_kernel(
     # Tiling parameters
     BLOCK_IN_H: tl.constexpr,
     BLOCK_IN_W: tl.constexpr,
+    NUM_PROGRAMS: tl.constexpr,
 ):
-    # Flattened (nc, spatial-block) tile space split across a 2D grid so that
-    # neither grid dim exceeds the 65535 limit (e.g. N*C = 128*512 = 65536
-    # alone overflows grid.x). Must match the host grid() below.
+    # Per-CTA setup dominates here, so cap the program count and stride-walk the tiles.
     num_w_blocks = tl.cdiv(in_w, BLOCK_IN_W)
     num_h_blocks = tl.cdiv(in_h, BLOCK_IN_H)
     num_spatial = num_h_blocks * num_w_blocks
     total_blocks = num_nc * num_spatial
-    grid_x = tl.minimum(65535, total_blocks)
-    linear_pid = tl.program_id(0) + tl.program_id(1) * grid_x
-    if linear_pid >= total_blocks:
-        return
 
-    nc_idx = linear_pid // num_spatial
-    pid_hw = linear_pid % num_spatial
-    h_block_idx = pid_hw // num_w_blocks
-    w_block_idx = pid_hw % num_w_blocks
+    # For unit dilation the padded coordinate fixes which window offsets can map
+    # to a valid output coordinate (kh == p_h mod stride_h), so only those offsets
+    # need gathering; this drops the window loop from kernel_h*kernel_w to
+    # ceil(kernel_h/stride_h)*ceil(kernel_w/stride_w) for strided pooling.
+    if dilation_h == 1:
+        J_H: tl.constexpr = (kernel_h - 1) // stride_h + 1
+    else:
+        J_H: tl.constexpr = kernel_h
+    if dilation_w == 1:
+        J_W: tl.constexpr = (kernel_w - 1) // stride_w + 1
+    else:
+        J_W: tl.constexpr = kernel_w
 
-    h_in_offsets = h_block_idx * BLOCK_IN_H + tl.arange(0, BLOCK_IN_H)
-    w_in_offsets = w_block_idx * BLOCK_IN_W + tl.arange(0, BLOCK_IN_W)
+    for linear_pid in tl.range(tl.program_id(0), total_blocks, NUM_PROGRAMS):
+        nc_idx = linear_pid // num_spatial
+        pid_hw = linear_pid % num_spatial
+        h_block_idx = pid_hw // num_w_blocks
+        w_block_idx = pid_hw % num_w_blocks
 
-    current_input_flat_idx = h_in_offsets[:, None] * in_w + w_in_offsets[None, :]
-    grad_acc = tl.zeros((BLOCK_IN_H, BLOCK_IN_W), dtype=tl.float32)
+        h_in_offsets = h_block_idx * BLOCK_IN_H + tl.arange(0, BLOCK_IN_H)
+        w_in_offsets = w_block_idx * BLOCK_IN_W + tl.arange(0, BLOCK_IN_W)
 
-    indices_base_ptr = indices_ptr + nc_idx * out_stride_nc
-    grad_output_base_ptr = grad_output_ptr + nc_idx * out_stride_nc
+        current_input_flat_idx = h_in_offsets[:, None] * in_w + w_in_offsets[None, :]
+        grad_acc = tl.zeros((BLOCK_IN_H, BLOCK_IN_W), dtype=tl.float32)
 
-    for kh in tl.static_range(0, kernel_h):
-        for kw in tl.static_range(0, kernel_w):
-            numerator_h = h_in_offsets[:, None] + padding_h - kh * dilation_h
-            numerator_w = w_in_offsets[None, :] + padding_w - kw * dilation_w
+        indices_base_ptr = indices_ptr + nc_idx * out_stride_nc
+        grad_output_base_ptr = grad_output_ptr + nc_idx * out_stride_nc
 
-            valid_map_mask = (numerator_h % stride_h == 0) & (
-                numerator_w % stride_w == 0
-            )
+        p_h = h_in_offsets[:, None] + padding_h
+        p_w = w_in_offsets[None, :] + padding_w
+
+        for jh in tl.static_range(0, J_H):
+            if dilation_h == 1:
+                kh = (p_h % stride_h) + jh * stride_h
+                numerator_h = p_h - kh
+                valid_h = kh < kernel_h
+            else:
+                numerator_h = p_h - jh * dilation_h
+                valid_h = numerator_h % stride_h == 0
             h_out = numerator_h // stride_h
-            w_out = numerator_w // stride_w
-            out_bounds_mask = (
-                (h_out >= 0) & (h_out < out_h) & (w_out >= 0) & (w_out < out_w)
-            )
-            load_mask = valid_map_mask & out_bounds_mask
+            for jw in tl.static_range(0, J_W):
+                if dilation_w == 1:
+                    kw = (p_w % stride_w) + jw * stride_w
+                    numerator_w = p_w - kw
+                    valid_w = kw < kernel_w
+                else:
+                    numerator_w = p_w - jw * dilation_w
+                    valid_w = numerator_w % stride_w == 0
+                w_out = numerator_w // stride_w
 
-            safe_h_out = tl.where(load_mask, h_out, 0)
-            safe_w_out = tl.where(load_mask, w_out, 0)
-            out_offsets = safe_h_out * out_stride_h + safe_w_out
+                out_bounds_mask = (
+                    (h_out >= 0) & (h_out < out_h) & (w_out >= 0) & (w_out < out_w)
+                )
+                load_mask = valid_h & valid_w & out_bounds_mask
 
-            indices_block = tl.load(
-                indices_base_ptr + out_offsets, mask=load_mask, other=-1
-            )
-            match_mask = indices_block == current_input_flat_idx
+                safe_h_out = tl.where(load_mask, h_out, 0)
+                safe_w_out = tl.where(load_mask, w_out, 0)
+                out_offsets = safe_h_out * out_stride_h + safe_w_out
 
-            grad_block = tl.load(
-                grad_output_base_ptr + out_offsets, mask=match_mask, other=0.0
-            )
-            grad_acc += grad_block
+                indices_block = tl.load(
+                    indices_base_ptr + out_offsets, mask=load_mask, other=-1
+                )
+                match_mask = indices_block == current_input_flat_idx
 
-    grad_input_base_ptr = grad_input_ptr + nc_idx * in_h * in_w
-    grad_input_offsets = h_in_offsets[:, None] * in_w + w_in_offsets[None, :]
-    store_mask = (h_in_offsets[:, None] < in_h) & (w_in_offsets[None, :] < in_w)
-    tl.store(grad_input_base_ptr + grad_input_offsets, grad_acc, mask=store_mask)
+                grad_block = tl.load(
+                    grad_output_base_ptr + out_offsets, mask=match_mask, other=0.0
+                )
+                grad_acc += grad_block
+
+        grad_input_base_ptr = grad_input_ptr + nc_idx * in_h * in_w
+        grad_input_offsets = h_in_offsets[:, None] * in_w + w_in_offsets[None, :]
+        store_mask = (h_in_offsets[:, None] < in_h) & (w_in_offsets[None, :] < in_w)
+        tl.store(grad_input_base_ptr + grad_input_offsets, grad_acc, mask=store_mask)
 
 
 def _parse_pool_params(kernel_size, stride, padding, dilation):
@@ -384,20 +397,24 @@ def max_pool2d_backward(
     if grad_input.numel() == 0:
         return grad_input
 
-    def grid(meta):
-        num_h_blocks = triton.cdiv(in_h, meta["BLOCK_IN_H"])
-        num_w_blocks = triton.cdiv(in_w, meta["BLOCK_IN_W"])
-        num_spatial = num_h_blocks * num_w_blocks
-        total = in_n * in_c * num_spatial
-        grid_x = min(65535, total)
-        grid_y = triton.cdiv(total, grid_x)
-        return (grid_x, grid_y)
-
     out_stride_nc = out_h * out_w
     out_stride_h = out_w
     out_stride_w = 1
 
-    max_pool2d_backward_kernel[grid](
+    # Size the tile from the plane so small planes do not waste most lanes.
+    block_in_h = min(
+        BACKWARD_MAX_BLOCK, max(BACKWARD_MIN_BLOCK, triton.next_power_of_2(in_h))
+    )
+    block_in_w = min(
+        BACKWARD_MAX_BLOCK, max(BACKWARD_MIN_BLOCK, triton.next_power_of_2(in_w))
+    )
+
+    total_blocks = (
+        in_n * in_c * triton.cdiv(in_h, block_in_h) * triton.cdiv(in_w, block_in_w)
+    )
+    num_programs = min(BACKWARD_GRID_PROGRAMS, total_blocks)
+
+    max_pool2d_backward_kernel[(num_programs,)](
         grad_output,
         indices,
         grad_input,
@@ -417,6 +434,10 @@ def max_pool2d_backward(
         padding_w,
         dilation_h,
         dilation_w,
+        BLOCK_IN_H=block_in_h,
+        BLOCK_IN_W=block_in_w,
+        NUM_PROGRAMS=num_programs,
+        num_warps=BACKWARD_NUM_WARPS,
     )
 
     return grad_input

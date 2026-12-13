@@ -35,7 +35,7 @@ from . import accuracy_utils as utils
 
 
 def _reference_input(tensor, upcast=False):
-    if flag_gems.vendor_name == "mthreads" and tensor is not None:
+    if flag_gems.vendor_name in ("ascend", "mthreads") and tensor is not None:
         return tensor.to(device="cpu", dtype=torch.float64 if upcast else tensor.dtype)
     return utils.to_reference(tensor, upcast)
 
@@ -392,8 +392,8 @@ def test_slow_conv_dilated2d_strided_input(dtype):
 @pytest.mark.parametrize("dtype", utils.ALL_FLOAT_DTYPES)
 def test_slow_conv_dilated2d_channels_last(dtype):
     """Channels-last input keeps its NHWC strides and is still correct."""
-    inp = torch.randn((2, 3, 8, 8), dtype=dtype, device=flag_gems.device).to(
-        memory_format=torch.channels_last
+    inp = torch.randn((2, 8, 8, 3), dtype=dtype, device=flag_gems.device).permute(
+        0, 3, 1, 2
     )
     weight = torch.randn((4, 3, 3, 3), dtype=dtype, device=flag_gems.device)
     assert inp.is_contiguous(memory_format=torch.channels_last)
@@ -411,6 +411,7 @@ def test_slow_conv_dilated2d_channels_last(dtype):
 
 
 @pytest.mark.slow_conv_dilated2d
+@pytest.mark.slow_conv_dilated2d_out
 @pytest.mark.parametrize("dtype", utils.ALL_FLOAT_DTYPES)
 def test_slow_conv_dilated2d_empty(dtype):
     """Empty batch and empty output-channel sets produce empty results.
@@ -424,6 +425,14 @@ def test_slow_conv_dilated2d_empty(dtype):
     res_out = flag_gems.slow_conv_dilated2d(inp, weight, [3, 3], None, [1, 1], [1, 1])
     assert res_out.shape == (0, 4, 8, 8)
     assert res_out.numel() == 0
+    out = torch.empty((1,), dtype=dtype, device=inp.device)
+    assert (
+        flag_gems.ops.slow_conv_dilated2d_out(
+            inp, weight, [3, 3], None, [1, 1], [1, 1], out=out
+        )
+        is out
+    )
+    assert out.shape == res_out.shape
 
     inp = torch.randn((2, 3, 8, 8), dtype=dtype, device=flag_gems.device)
     weight = torch.randn((0, 3, 3, 3), dtype=dtype, device=flag_gems.device)

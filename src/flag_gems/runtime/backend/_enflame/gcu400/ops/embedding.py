@@ -103,10 +103,8 @@ def _embedding_tile(N, element_size, M):
     """
     if N <= 256:
         rows, block_n, warps = 16, triton.next_power_of_2(N), 1
-    elif element_size <= 2:
-        rows, block_n, warps = 64, 1024, 4
     else:
-        rows, block_n, warps = 32, 512, 4
+        rows, block_n, warps = 32, 1024, 4
     block_n = min(block_n, _EMBEDDING_BLOCK_MAX)
     rows = max(1, min(rows, M))
     return rows, block_n, warps
@@ -164,18 +162,28 @@ def embedding(weight, indices, padding_idx=-1, scale_grad_by_freq=False, sparse=
         gather_index = gather_index.to(torch.int32)
         index_is_i64 = False
 
-    rows, block_n, num_warps = _embedding_tile(N, weight.element_size(), M)
+    # 16-bit rows go through a 4-byte int32 word view; the 2-byte lane path is much slower here.
+    if weight.dtype in (torch.float16, torch.bfloat16) and N >= 1024 and N % 2 == 0:
+        copy_weight = weight.view(torch.int32)
+        copy_output = output.view(torch.int32)
+        n_copy = N // 2
+    else:
+        copy_weight = weight
+        copy_output = output
+        n_copy = N
+
+    rows, block_n, num_warps = _embedding_tile(n_copy, copy_weight.element_size(), M)
     # The mask-free path is only exact when the tile divides the problem; the
     # wide tier keeps BLOCK_N below N, so an exact column split is required too.
-    full_tile = (M % rows == 0) and (N % block_n == 0)
+    full_tile = (M % rows == 0) and (n_copy % block_n == 0)
     grid = (triton.cdiv(M, rows),)
     with torch_device_fn.device(weight.device):
         _embedding_gather_kernel[grid](
-            output,
+            copy_output,
             gather_index,
-            weight,
+            copy_weight,
             M,
-            N,
+            n_copy,
             rows,
             block_n,
             index_is_i64,
@@ -209,31 +217,48 @@ def _embedding_backward_atomic_kernel(
     ROWS: tl.constexpr,
     BLOCK_N: tl.constexpr,
     PADDING_IDX: tl.constexpr,
+    FULL_TILE: tl.constexpr,
 ):
     """Fallback path: atomically accumulate each sample's grad rows into the
     target rows.
 
     The indices must likewise be normalized to int32 on the host (device-side
     int64 reads are unreliable) and keep a ``[ROWS]`` vector index with 2D
-    pointer arithmetic.
+    pointer arithmetic. FULL_TILE means the tile divides both M and N and no
+    padding row is skipped, so the bounds/padding masks are dropped entirely.
     """
     num_blocks = tl.cdiv(M, ROWS)
     grid_stride = tl.num_programs(0)
     for block in range(tl.program_id(0), num_blocks, grid_stride):
         rows = block * ROWS + tl.arange(0, ROWS)
-        row_mask = rows < M
-        dst_rows = tl.load(index_ptr + rows, mask=row_mask, other=0)
-        for col_start in range(0, N, BLOCK_N):
-            cols = col_start + tl.arange(0, BLOCK_N)
-            mask = row_mask[:, None] & (cols[None, :] < N)
-            if PADDING_IDX >= 0:
-                mask = mask & (dst_rows[:, None] != PADDING_IDX)
-            value = tl.load(
-                grad_out_ptr + rows[:, None] * N + cols[None, :], mask=mask, other=0.0
-            )
-            tl.atomic_add(
-                grad_in_ptr + dst_rows[:, None] * N + cols[None, :], value, mask=mask
-            )
+        if FULL_TILE:
+            dst_rows = tl.load(index_ptr + rows)
+            for col_start in tl.static_range(0, N, BLOCK_N):
+                cols = col_start + tl.arange(0, BLOCK_N)
+                value = tl.load(grad_out_ptr + rows[:, None] * N + cols[None, :]).to(
+                    tl.float32
+                )
+                tl.atomic_add(
+                    grad_in_ptr + dst_rows[:, None] * N + cols[None, :], value
+                )
+        else:
+            row_mask = rows < M
+            dst_rows = tl.load(index_ptr + rows, mask=row_mask, other=0)
+            for col_start in range(0, N, BLOCK_N):
+                cols = col_start + tl.arange(0, BLOCK_N)
+                mask = row_mask[:, None] & (cols[None, :] < N)
+                if PADDING_IDX >= 0:
+                    mask = mask & (dst_rows[:, None] != PADDING_IDX)
+                value = tl.load(
+                    grad_out_ptr + rows[:, None] * N + cols[None, :],
+                    mask=mask,
+                    other=0.0,
+                ).to(tl.float32)
+                tl.atomic_add(
+                    grad_in_ptr + dst_rows[:, None] * N + cols[None, :],
+                    value,
+                    mask=mask,
+                )
 
 
 @triton.jit
@@ -279,8 +304,6 @@ def _embedding_backward_atomic(
         (num_weights, N), device=grad_outputs.device, dtype=acc_dtype
     )
     grad_out = grad_outputs.reshape(M, N)
-    if acc_dtype != dtype:
-        grad_out = grad_out.to(acc_dtype)
 
     gather_index = indices.reshape(-1)
     if gather_index.dtype != torch.int32:
@@ -290,6 +313,11 @@ def _embedding_backward_atomic(
     row_blocks = triton.cdiv(M, _EMBEDDING_BACKWARD_ROWS)
     grid = (min(row_blocks, _EMBEDDING_MAX_GRID_X),)
     normalized_padding_idx = -1 if padding_idx is None else int(padding_idx)
+    full_tile = (
+        M % _EMBEDDING_BACKWARD_ROWS == 0
+        and N % block_n == 0
+        and normalized_padding_idx < 0
+    )
 
     with torch_device_fn.device(grad_outputs.device):
         _embedding_backward_atomic_kernel[grid](
@@ -301,6 +329,7 @@ def _embedding_backward_atomic(
             _EMBEDDING_BACKWARD_ROWS,
             block_n,
             normalized_padding_idx,
+            full_tile,
         )
         if scale_grad_by_freq:
             freq = torch.zeros(
@@ -328,6 +357,143 @@ def _embedding_backward_atomic(
     return grad_inputs.to(dtype) if acc_dtype != dtype else grad_inputs
 
 
+# Per-destination-row bucket layout is [V, M]: M is the worst-case bucket size,
+# which avoids a cross-program prefix sum.
+_OUT_TL_DTYPE = {
+    torch.float16: tl.float16,
+    torch.float32: tl.float32,
+    torch.bfloat16: tl.bfloat16,
+}
+
+
+@triton.jit
+def _embedding_backward_scatter_kernel(
+    index_ptr,
+    cursor_ptr,
+    perm_ptr,
+    CAP,
+    M,
+    PADDING_IDX: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+):
+    """Append each source row id to its destination row's bucket."""
+    pid = tl.program_id(0)
+    n_prog = tl.num_programs(0)
+    for s0 in tl.range(pid * BLOCK_M, M, n_prog * BLOCK_M):
+        s = s0 + tl.arange(0, BLOCK_M)
+        s_mask = s < M
+        idx = tl.load(index_ptr + s, mask=s_mask, other=PADDING_IDX)
+        hit = s_mask & (idx != PADDING_IDX)
+        slot = tl.atomic_add(cursor_ptr + idx, 1, mask=hit)
+        tl.store(perm_ptr + idx * CAP + slot, s, mask=hit)
+
+
+@triton.jit
+def _embedding_backward_reduce_kernel(
+    grad_out_ptr,
+    grad_in_ptr,
+    perm_ptr,
+    cursor_ptr,
+    CAP,
+    V,
+    N: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    ROWS: tl.constexpr,
+    PADDING_IDX: tl.constexpr,
+    SCALE: tl.constexpr,
+    OUT_DTYPE: tl.constexpr,
+):
+    """Sum one destination row's bucket and always write the row (zeros if empty)."""
+    pid = tl.program_id(0)
+    n_prog = tl.num_programs(0)
+    cols_base = tl.arange(0, BLOCK_N)
+    for r in tl.range(pid, V, n_prog):
+        cnt = tl.load(cursor_ptr + r)
+        cnt = tl.minimum(tl.maximum(cnt, 0), CAP)
+        base = perm_ptr + r * CAP
+        for col_start in range(0, N, BLOCK_N):
+            cols = col_start + cols_base
+            c_mask = cols < N
+            acc = tl.zeros([BLOCK_N], tl.float32)
+            for j0 in range(0, cnt, ROWS):
+                j = j0 + tl.arange(0, ROWS)
+                j_mask = j < cnt
+                src = tl.load(base + j, mask=j_mask, other=0)
+                value = tl.load(
+                    grad_out_ptr + src[:, None] * N + cols[None, :],
+                    mask=j_mask[:, None] & c_mask[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                acc += tl.sum(value, axis=0)
+            if SCALE:
+                acc = acc / tl.maximum(cnt, 1).to(tl.float32)
+            tl.store(
+                grad_in_ptr + r * N + cols,
+                acc.to(OUT_DTYPE),
+                mask=c_mask,
+            )
+
+
+# Fall back to the atomic path above the launcher / bucket-buffer limits.
+_DET_MAX_V = 32768
+_DET_MAX_M = 262144
+_DET_MAX_PERM = 16 * 1024 * 1024
+_REDUCE_GRID = 48
+_SCATTER_GRID = 48
+
+
+def _embedding_backward_deterministic(
+    grad_outputs, indices, num_weights, padding_idx, scale_grad_by_freq
+):
+    M = indices.numel()
+    N = grad_outputs.shape[-1]
+    dtype = grad_outputs.dtype
+    device = grad_outputs.device
+    grad_out = grad_outputs.reshape(M, N)
+    idx = indices.reshape(-1)
+    if idx.dtype != torch.int32:
+        idx = idx.to(torch.int32)
+    pad = -1 if padding_idx is None else int(padding_idx)
+    V = num_weights
+    cap = M
+
+    grad_in = torch.empty((V, N), device=device, dtype=dtype)
+    cursor = torch.zeros((V,), device=device, dtype=torch.int32)
+    perm = torch.empty((V * cap,), device=device, dtype=torch.int32)
+
+    block_m = min(triton.next_power_of_2(M), 64)
+    block_n = min(triton.next_power_of_2(N), _EMBEDDING_BLOCK_MAX)
+    with torch_device_fn.device(device):
+        _embedding_backward_scatter_kernel[
+            (min(_SCATTER_GRID, triton.cdiv(M, block_m)),)
+        ](
+            idx,
+            cursor,
+            perm,
+            cap,
+            M,
+            pad,
+            block_m,
+            num_warps=4,
+        )
+        _embedding_backward_reduce_kernel[(min(_REDUCE_GRID, V),)](
+            grad_out,
+            grad_in,
+            perm,
+            cursor,
+            cap,
+            V,
+            N,
+            block_n,
+            2,
+            pad,
+            scale_grad_by_freq,
+            _OUT_TL_DTYPE[dtype],
+            num_warps=4,
+        )
+    return grad_in
+
+
 def embedding_backward(
     grad_outputs,
     indices,
@@ -336,20 +502,29 @@ def embedding_backward(
     scale_grad_by_freq=False,
     sparse=False,
 ):
-    """Embedding backward: accumulate grad rows back into the rows of
-    grad_inputs.
+    """Embedding backward: accumulate grad rows back into the rows of grad_inputs.
 
-    The whole computation runs in the Triton atomic-accumulate kernel below;
-    forwarding to ``aten::embedding_backward`` is not used because the target
-    operator must be computed by the Triton implementation. The atomic path is
-    bit-exact against the CPU reference for fp32/fp16/bf16 and every
-    padding_idx / scale_grad_by_freq combination.
+    Runs in the Triton kernels only (no aten forwarding). The default path
+    buckets the source rows per destination row and sums each bucket without
+    atomics; the atomic path is used only above the bucket / launch limits.
     """
     logger.debug("GEMS_ENFLAME EMBEDDING_BACKWARD")
     assert not sparse, "Currently do not support sparse format"
 
     grad_outputs = grad_outputs.contiguous()
     indices = indices.contiguous()
+    M = indices.numel()
+    V = num_weights
+    if (
+        M > 0
+        and grad_outputs.shape[-1] > 0
+        and 0 < V <= _DET_MAX_V
+        and M <= _DET_MAX_M
+        and V * M <= _DET_MAX_PERM
+    ):
+        return _embedding_backward_deterministic(
+            grad_outputs, indices, num_weights, padding_idx, scale_grad_by_freq
+        )
     return _embedding_backward_atomic(
         grad_outputs, indices, num_weights, padding_idx, scale_grad_by_freq
     )

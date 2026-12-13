@@ -180,8 +180,38 @@ def _flat_path_ok(t):
     )
 
 
+class CeilFunction(torch.autograd.Function):
+    """Autograd wrapper for ceil (its backward is all zeros).
+
+    The tuned flat kernel runs in forward with grad disabled; the autograd node
+    is created here so ``flag_gems.ceil`` keeps a graph (the shared common rule
+    is reached the same way through ``ZeroAutograd``). Non-flat inputs keep the
+    public pointwise fallback inside the node.
+    """
+
+    @staticmethod
+    def forward(ctx, A):
+        ctx.save_for_backward(A)
+        if _flat_path_ok(A):
+            out = torch.empty_like(A)
+            _launch_ceil(A, out)
+            return out
+        from flag_gems.ops.ceil import ceil_func as _public
+
+        return _public(A)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        from .ceil_backward import ceil_backward
+
+        (A,) = ctx.saved_tensors
+        return ceil_backward(grad_output, A)
+
+
 def ceil(A):
     logger.debug("GEMS_ENFLAME CEIL")
+    if torch.is_grad_enabled() and A.requires_grad:
+        return CeilFunction.apply(A)
     if not _flat_path_ok(A):
         from flag_gems.ops.ceil import ceil_func as _public
 

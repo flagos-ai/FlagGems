@@ -61,15 +61,16 @@ logger = logging.getLogger(__name__)
 #   16.7M fp32   best  66.9 us  (B32768/G24/W2)
 # so a single B32768/G24/W2 point is within noise of every per-shape optimum,
 # and 24 programs (not 48) is what the DRAM mix wants.
-_STREAM_BLOCK = 32768
-_STREAM_GRID = 24
-_STREAM_WARPS = 2
+_STREAM_BLOCK = 65536
+_STREAM_GRID = 48
+_STREAM_WARPS = 4
 # Below this many words the copy is launch+ramp bound and a smaller tile wins
 # by spreading the work over more programs (measured only to be no worse:
 # the core shapes do not sample this band, so it keeps the previous 8 KiB
 # tile rather than extrapolating the streaming point downward).
 _MID_BLOCK = 8192
 _MID_MAX_WORDS = 1 << 16
+_MID_WARPS = 2
 # Single-CTA exact-tile band: tiny copies sit on the ~2.4us launch floor, so
 # one program covering the whole tensor (ones_like precedent) avoids the
 # grid-stride loop and idle lanes.
@@ -291,7 +292,7 @@ def _launch_flat_copy(dst: torch.Tensor, src: torch.Tensor, numel: int):
         warps = _TINY_WARPS
     elif n_words <= _MID_MAX_WORDS:
         block = _MID_BLOCK
-        warps = _STREAM_WARPS
+        warps = _MID_WARPS
     else:
         block = _STREAM_BLOCK
         warps = _STREAM_WARPS
