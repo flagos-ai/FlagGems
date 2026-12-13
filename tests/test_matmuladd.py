@@ -66,3 +66,40 @@ def test_matmuladd(M, N, K, dtype):
     res_out_2d = flag_gems.matmuladd(mat1, mat2, bias_2d)
 
     utils.gems_assert_close(res_out_2d, ref_out_2d, dtype, reduce_dim=K)
+
+
+STRIDED_OTHER_KINDS = ["transposed", "step2", "unit_axis"]
+
+
+def make_strided_other(kind, K, N, dtype):
+    if kind == "transposed":
+        return torch.randn((N, K), dtype=dtype, device=flag_gems.device).t()
+    if kind == "step2":
+        return torch.randn((K, 2 * N), dtype=dtype, device=flag_gems.device)[:, ::2]
+    return torch.randn((K, 2), dtype=dtype, device=flag_gems.device)[:, ::2]
+
+
+@pytest.mark.matmuladd
+@pytest.mark.parametrize("kind", STRIDED_OTHER_KINDS)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_matmuladd_strided_other(kind, dtype):
+    if flag_gems.vendor_name == "tsingmicro" and dtype == torch.float32:
+        pytest.skip(
+            "Issue #3794: Skipping fp32 matmuladd test on TsingMicro because "
+            "TX81 does not support fp32 dot."
+        )
+
+    M, K = 64, 64
+    N = 1 if kind == "unit_axis" else 64
+    mat1 = torch.randn((M, K), dtype=dtype, device=flag_gems.device)
+    mat2 = make_strided_other(kind, K, N, dtype)
+    bias = torch.randn((N,), dtype=dtype, device=flag_gems.device)
+
+    ref_mat1 = utils.to_reference(mat1, True)
+    ref_mat2 = utils.to_reference(mat2, True)
+    ref_bias = utils.to_reference(bias, True)
+
+    ref_out = torch.matmul(ref_mat1, ref_mat2) + ref_bias
+    res_out = flag_gems.matmuladd(mat1, mat2, bias)
+
+    utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=K)
