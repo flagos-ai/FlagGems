@@ -30,6 +30,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .mul import mul_
+
 logger = logging.getLogger(__name__)
 
 _INT32_MAX = 2**31 - 1
@@ -482,6 +484,10 @@ def _make_plan(a, other):
 
 def _dispatch(a, other):
     """Launch the Triton kernel for ``a *= other`` (no autograd recording)."""
+    if a.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+        # Reuse the FP32 intermediate and alias-safe launch from mul_.
+        mul_(a, other)
+        return
     if isinstance(other, torch.Tensor):
         key = (
             0,
