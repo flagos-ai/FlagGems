@@ -17,11 +17,12 @@ import importlib
 from ..utils.pointwise_dynamic import ModuleGenerator
 from ._ctc_loss import _ctc_loss
 from ._dyn_quant_matmul_4bit import _dyn_quant_matmul_4bit
+from ._fused_adamw_ import _fused_adamw_, _fused_adamw__tensor_lr
 from ._native_batch_norm_legit_functional import _native_batch_norm_legit_functional
 from .acos_ import acos_
 from .adaptive_avg_pool2d_backward import _adaptive_avg_pool2d_backward
 from .adaptive_max_pool2d_backward import adaptive_max_pool2d_backward
-from .adaptive_max_pool3d_backward import run
+from .adaptive_max_pool3d_backward import run as adaptive_max_pool3d_backward
 from .addmm import addmm, addmm_out
 from .addmm_ import addmm_
 from .arccos_ import arccos_
@@ -74,8 +75,6 @@ from .int_repr import int_repr
 from .isreal import isreal
 from .kthvalue import kthvalue
 from .less_equal import less_equal
-from .lift_fresh import lift_fresh
-from .lift_out import lift_out
 from .linalg_cholesky import linalg_cholesky
 from .linalg_det import linalg_det
 from .linalg_householder_product import run as linalg_householder_product
@@ -177,11 +176,14 @@ __all__ = [
     "_embedding_bag",
     "_embedding_bag_backward",
     "_embedding_bag_forward_only",
+    "_fused_adamw_",
+    "_fused_adamw__tensor_lr",
     "_native_batch_norm_legit_functional",
     "_thnn_fused_lstm_cell_backward_impl",
     "_unsafe_masked_index_put_accumulate",
     "acos_",
     "adaptive_max_pool2d_backward",
+    "adaptive_max_pool3d_backward",
     "addmm",
     "addmm_",
     "addmm_out",
@@ -232,8 +234,6 @@ __all__ = [
     "kthvalue",
     "ldl_factor_ex",
     "less_equal",
-    "lift_fresh",
-    "lift_out",
     "linalg_cholesky",
     "linalg_det",
     "linalg_householder_product",

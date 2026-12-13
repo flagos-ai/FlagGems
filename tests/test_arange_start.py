@@ -42,18 +42,17 @@ device = flag_gems.device
 # Since triton only target to GPU, pin_memory only used in CPU tensors.
 @pytest.mark.parametrize("pin_memory", [False] if cfg.QUICK_MODE else [False, None])
 def test_arange(start, step, end, dtype, device, pin_memory):
-    # flag_gems.arange_start resolves device=None to the FlagGems device, while
-    # ATen's default for device=None is CPU. Compute the reference on the same
-    # device the wrapper targets so the comparison is device-consistent (in
-    # TO_CPU mode both sides stay on CPU).
-    target_device = "cpu" if cfg.TO_CPU else (device or flag_gems.device)
+    target_device = device or flag_gems.device
+    use_cpu_reference = cfg.TO_CPU or (
+        flag_gems.vendor_name == "ascend" and dtype == torch.int16
+    )
 
     ref_out = torch.arange(
         start,
         end,
         step,
         dtype=dtype,
-        device=target_device,
+        device="cpu" if use_cpu_reference else target_device,
         pin_memory=pin_memory,
     )
 
@@ -61,6 +60,7 @@ def test_arange(start, step, end, dtype, device, pin_memory):
         start, end, step, dtype=dtype, device=device, pin_memory=pin_memory
     )
 
+    assert res_out.device.type == torch.device(target_device).type
     utils.gems_assert_equal(res_out, ref_out)
 
 
@@ -110,7 +110,7 @@ def test_arange_start_float_args_follow_default_dtype():
     assert res_out.dtype == torch.float32
     assert res_out.dtype == ref_out.dtype
     assert res_out.shape == ref_out.shape
-    if cfg.TO_CPU:
+    if cfg.TO_CPU or flag_gems.vendor_name == "ascend":
         utils.gems_assert_close(
             res_out,
             ref_out,

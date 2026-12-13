@@ -35,7 +35,8 @@ logger = logging.getLogger(__name__)
 # (3.2 TB/s write roofline). Design points validated by probes:
 #   * grid capped at 48 CTAs, each CTA loops over BLOCK-element tiles;
 #     BLOCK ladder: size <= 8192 -> single-CTA next_pow2 (>=256);
-#     size <= 2^23 -> 16384; else 65536. num_warps=2 for every flat config
+#     size <= 2^23 -> 16384; size <= 2^25 -> 32768 (16-bit float) /
+#     16384 (fp32); else 65536. num_warps=2 for every flat config
 #     (LibEntry's dispatch key omits num_warps, so BLOCK->nw must stay 1:1).
 #   * EVEN constexpr arm elides the store mask only when size % BLOCK == 0;
 #     otherwise the loop body stays uniformly masked. A "full tiles unmasked +
@@ -184,12 +185,17 @@ def _flat_grid(size, block):
     return grid
 
 
-def _flat_block(size):
+def _flat_block(size, dtype):
     if size <= 8192:
         block = 1 << (size - 1).bit_length() if size > 1 else 1
         return 256 if block < 256 else block
     if size <= (1 << 23):
         return 16384
+    if size <= (1 << 25):
+        if dtype in (torch.float16, torch.bfloat16):
+            return 32768
+        if dtype == torch.float32:
+            return 16384
     return 65536
 
 
@@ -197,7 +203,7 @@ def _launch_range(result, start, step, size, device, dtype):
     """Fill the pre-allocated ``result`` with ``start + i * step`` values."""
     unit_step = step == 1
     if size <= _FLAT_MAX_NUMEL:
-        block = _flat_block(size)
+        block = _flat_block(size, dtype)
         grid = _flat_grid(size, block)
         even = size % block == 0
         if dtype == torch.int64:

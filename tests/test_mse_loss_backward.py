@@ -54,6 +54,12 @@ def test_mse_loss_backward(shape, dtype, reduction):
 @pytest.mark.parametrize("shape", [(4,), (2, 3), (1025,)])
 @pytest.mark.parametrize("implementation", ["generic", "public"])
 def test_mse_loss_backward_scalar_grad(shape, dtype, reduction, implementation):
+    if flag_gems.vendor_name == "enflame" and reduction == 0:
+        pytest.skip(
+            "aten::mse_loss_backward aborts (SIGABRT) on the GCU device "
+            "reference for reduction=0 with a 0-dim scalar grad_output; "
+            "the FlagGems kernel passes these cases under --ref cpu"
+        )
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     target = torch.randn_like(inp)
     # A scalar view with known adjacent values exposes incorrect offset loads
