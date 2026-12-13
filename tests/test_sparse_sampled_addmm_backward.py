@@ -44,8 +44,10 @@ def test_sparse_sampled_addmm_backward(beta, alpha, dtype):
     mat2 = torch.randn(size, dtype=dtype, device=flag_gems.device).requires_grad_()
 
     ref_s = _make_csr(
-        size, utils.to_reference(torch.zeros((), dtype=dtype), True).dtype,
-        flag_gems.device, True,
+        size,
+        utils.to_reference(torch.zeros((), dtype=dtype), True).dtype,
+        flag_gems.device,
+        True,
     )
     ref_mat1 = utils.to_reference(mat1, True)
     ref_mat2 = utils.to_reference(mat2, True)
