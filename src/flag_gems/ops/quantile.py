@@ -152,6 +152,15 @@ def quantile_bitonic_kernel(
 def quantile(
     inp, q, dim=None, keepdim=False, interpolation="linear", out=None
 ) -> Tensor:
+    """Compute quantiles for probabilities in [0, 1].
+
+    Python scalar probabilities are checked before launch. The generic
+    accelerator forward does not read tensor q back to the host; ATen checks
+    tensor q values on CPU only. Both generic kernels keep gathers bounded.
+    If device assertions are disabled, the generic forward writes NaN for an
+    unsupported q lane. This is a safety measure, not an out-of-domain
+    result guarantee across backends or for gradients.
+    """
     if (
         out is None
         and inp.device.type in ("cuda", "musa")
