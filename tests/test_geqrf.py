@@ -241,8 +241,11 @@ def test_geqrf_backward_non_contiguous(batched):
 
     res_a, res_tau = flag_gems.geqrf(A_nc)
     ref_a, ref_tau = flag_gems.geqrf(A_c)
-    utils.gems_assert_close(res_a, ref_a, torch.float64)
-    utils.gems_assert_close(res_tau, ref_tau, torch.float64)
+    # to_reference() relocates the reference operands to CPU in --ref cpu mode;
+    # gems_assert_close only moves the candidate side, so the ref side of this
+    # gems-vs-gems comparison must be moved explicitly.
+    utils.gems_assert_close(res_a, utils.to_reference(ref_a), torch.float64)
+    utils.gems_assert_close(res_tau, utils.to_reference(ref_tau), torch.float64)
 
     out_grad_a = torch.randn_like(res_a)
     out_grad_tau = torch.randn_like(res_tau)
@@ -252,7 +255,7 @@ def test_geqrf_backward_non_contiguous(batched):
     (c_grad,) = torch.autograd.grad(
         (ref_a, ref_tau), (A_c,), (out_grad_a, out_grad_tau)
     )
-    utils.gems_assert_close(nc_grad, c_grad, torch.float64)
+    utils.gems_assert_close(nc_grad, utils.to_reference(c_grad), torch.float64)
 
 
 @pytest.mark.geqrf_backward
