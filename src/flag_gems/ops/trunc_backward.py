@@ -16,48 +16,65 @@
 
 """Backward kernel for ``trunc``.
 
-Gradient of ``torch.trunc``: truncation is piecewise constant, so the VJP is
-identically zero.
+Gradient of ``torch.trunc``: truncation is piecewise constant, so the VJP w.r.t.
+the input is identically zero.  The zero fill reuses the shared ``zeros_kernel``
+(``flag_gems.ops.zeros``) instead of carrying a second copy of the same loop.
 
-There is no standalone ``aten::trunc_backward`` schema for this gradient, so the
-function below is not a dispatcher entry. It is reached through the autograd
-``Function`` of the forward operator, and kernelgen optimises it directly.
+There is no standalone ``aten::trunc_backward`` schema, so ``trunc_backward`` is
+not a dispatcher entry.  It is reached through ``_TruncFunction.backward``, the
+autograd bridge that ``flag_gems.ops.trunc_.trunc`` installs for the
+differentiable path.
 """
 
 import logging
 
 import torch
 import triton
-import triton.language as tl
+
+from flag_gems.ops.zeros import zeros_kernel
+from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
 
-
-@triton.jit
-def _zeros_kernel(out_ptr, n_elements, BLOCK: tl.constexpr, I64: tl.constexpr):
-    pid = tl.program_id(0)
-    if I64:
-        pid = pid.to(tl.int64)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_elements
-    tl.store(
-        out_ptr + offs, tl.zeros([BLOCK], dtype=out_ptr.dtype.element_ty), mask=mask
-    )
+# A 1024-element tile amortises launch overhead for this memory-bound kernel
+# while still providing enough blocks to saturate large NVIDIA GPUs.  The
+# previous fixed 4096-element tile left small tensors far below one wave.
+_BLOCK_SIZE = 1024
 
 
-def trunc_backward(grad_output: torch.Tensor, self: torch.Tensor) -> torch.Tensor:
+def trunc_backward(
+    grad_output: torch.Tensor, self: torch.Tensor = None
+) -> torch.Tensor:
+    """Zero gradient for ``trunc``.
+
+    Args:
+        grad_output: Gradient w.r.t. the ``trunc`` output.  Only its shape,
+            dtype and device are used; the values are discarded.
+        self: Input of the forward call.  Unused -- kept so the signature
+            matches the autograd site.
+
+    Returns:
+        A freshly allocated tensor with the shape/dtype/device of
+        ``grad_output`` and every element zero.
+    """
     logger.debug("GEMS TRUNC_BACKWARD")
+    # Allocate a dense buffer: grad_output may be an expanded view with stride
+    # 0, and the flat store below walks offsets 0..numel-1.  The result must own
+    # its storage -- zeroing the caller's upstream gradient in place would
+    # corrupt the rest of the autograd graph.
     out = torch.empty_like(grad_output, memory_format=torch.contiguous_format)
-    n = out.numel()
-    if n > 0:
-        # 块大小：按设备 L2/带宽实测选定，兼顾启动开销与吞吐。
-        BLOCK = 4096
-        grid = (triton.cdiv(n, BLOCK),)
-        _zeros_kernel[grid](
-            out,
-            n,
-            BLOCK=BLOCK,
-            I64=(n >= 2**31),
-            num_warps=4,
-        )
+    n_bytes = out.numel() * out.element_size()
+    if n_bytes == 0:
+        return out
+    # Zero through the widest 32-bit view the buffer size allows.  ``zeros_kernel``
+    # stores the scalar ``0.0`` and Triton converts it to the pointer's element
+    # type, so one launch covers four bytes at a time and the CTA count drops 4x
+    # for fp16/bf16 while the store stays dtype-correct.  An odd tail falls back
+    # to a byte view so no element is left unwritten.
+    flat = out.reshape(-1)
+    view = flat.view(torch.int32) if n_bytes % 4 == 0 else flat.view(torch.uint8)
+    n_elements = view.numel()
+    grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
+    with torch_device_fn.device(out.device):
+        zeros_kernel[grid](view, n_elements, BLOCK_SIZE=_BLOCK_SIZE)
     return out

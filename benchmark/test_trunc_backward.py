@@ -20,7 +20,8 @@ import flag_gems
 
 from . import base, consts
 
-# 被测 shape：覆盖小/中/大尺寸以跨越启动开销与带宽瓶颈。
+# Shapes cover small/medium/large sizes so each case crosses both the
+# launch-overhead and the bandwidth-bound regime.
 SHAPES = [(1024,), (1024, 1024), (4096, 4096)]
 
 
