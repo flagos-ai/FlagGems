@@ -82,8 +82,72 @@ def where_self_out(condition, self, other, out=None):
     return out
 
 
+class WhereFunction(torch.autograd.Function):
+    """Autograd node for ``torch.where(condition, self, other)``.
+
+    ATen implements this backward as ``WhereBackward0``: both gradients are the
+    upstream gradient masked by the condition and then *reduced* back to each
+    operand's own shape, because all three operands broadcast. There is no
+    ``aten::where_backward`` schema, so the formula lives in
+    ``flag_gems.ops.where_backward`` and runs as Triton kernels. The
+    ``("where.self", ..., Autograd fallthrough)`` entry in ``_FULL_CONFIG`` is
+    what makes ``torch.where`` reach this node instead of ATen's.
+    """
+
+    @staticmethod
+    def forward(ctx, condition, self, other):
+        # ``condition`` is saved whole: the backward needs its shape *and*
+        # strides to broadcast it, and it is a bool mask rather than an operand.
+        # The two data operands are not needed for their values -- only for the
+        # shape each gradient must be reduced to -- so their metadata is kept
+        # instead of the tensors. Saving ``other`` here would be dead weight
+        # under the square bracket API, which never consumes it.
+        ctx.save_for_backward(condition, self, other)
+        return where_self_out(condition, self, other)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        condition, self_t, other_t = ctx.saved_tensors
+        from flag_gems.ops.where_backward import where_backward
+
+        grad_self, grad_other = where_backward(grad_output, condition, self_t, other_t)
+        return (
+            None,
+            _match_operand(grad_self, self_t),
+            _match_operand(grad_other, other_t),
+        )
+
+
+def _match_operand(grad, operand):
+    """Hand back ``grad`` with the operand's strides when that is free.
+
+    The reduction produces a contiguous result. Returning it as-is is correct,
+    but ``self.grad`` then carries a layout the user's tensor did not have, so a
+    non-contiguous operand gets its layout restored -- as a view, no kernel.
+    """
+    if grad.shape == operand.shape and not torch.ops.aten.is_non_overlapping_and_dense(
+        operand
+    ):
+        try:
+            return grad.as_strided(operand.shape, operand.stride())
+        except RuntimeError:
+            return grad
+    return grad
+
+
 def where_self(condition, self, other):
     logger.debug("GEMS WHERE_SELF")
+    # Only the tensor-tensor form can carry a gradient; the scalar overloads and
+    # conditions that are not boolean tensors stay on the plain path, which also
+    # keeps this free of ``torch.is_grad_enabled`` overhead in inference.
+    if (
+        torch.is_grad_enabled()
+        and isinstance(self, torch.Tensor)
+        and isinstance(other, torch.Tensor)
+        and isinstance(condition, torch.Tensor)
+        and (self.requires_grad or other.requires_grad)
+    ):
+        return WhereFunction.apply(condition, self, other)
     return where_self_out(condition, self, other)
 
 

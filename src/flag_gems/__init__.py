@@ -2873,9 +2873,16 @@ _FULL_CONFIG = (
     ("view_as_real_copy", view_as_real_copy),
     ("view_copy", view_copy),
     ("vstack", vstack),
-    ("where.self", where_self),
+    # Autograd fallthrough so the WhereFunction wrapper owns the differentiable
+    # path: the device-key override would otherwise drop ATen's where backward,
+    # and there is no aten::where_backward schema to register a kernel under.
+    (
+        "where.self",
+        where_self,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("where.self_out", where_self_out),
-    ("where_backward", where_backward),
     ("xlogy.OutScalar_Other", xlogy_tensor_scalar_out),
     ("xlogy.OutScalar_Self", xlogy_scalar_tensor_out),
     ("xlogy.OutTensor", xlogy_out),

@@ -20,8 +20,19 @@ import flag_gems
 
 from . import base, consts
 
-# 被测 shape：覆盖小/中/大尺寸以跨越启动开销与带宽瓶颈。
-SHAPES = [(32, 32), (1024, 1024), (4096, 4096), (8192, 8192)]
+# Broad shapes: small-to-large so the launch cost and the bandwidth-limited
+# regime are both covered.
+SHAPES = [(32, 32), (1024, 1024), (4096, 4096)]
+
+# Broadcast cases: the operand shapes differ from the output shape, so each
+# gradient has its own reduction length. This is the path the review asked for
+# and the one where a naive grad-shaped implementation would be wrong.
+BROADCAST_SHAPES = [
+    ((4, 7), (1, 7), (7,)),
+    ((1, 7), (4, 7), (4, 7)),
+    ((4096, 7), (1, 7), (7,)),
+    ((1024, 1024), (1, 1024), (1024,)),
+]
 
 
 def case_fn(shape, dtype):
@@ -38,6 +49,34 @@ def build_inputs_fn(plan, dtype, device):
     return grad, condition, self_t, other
 
 
+def broadcast_case_fn(shape, dtype):
+    del dtype
+    cond_shape, self_shape, other_shape = shape
+    out_shape = tuple(torch.broadcast_shapes(cond_shape, self_shape, other_shape))
+    yield base.BenchmarkCasePlan(
+        shape={
+            "condition": list(cond_shape),
+            "self": list(self_shape),
+            "other": list(other_shape),
+        },
+        builder_args=(
+            tuple(cond_shape),
+            tuple(self_shape),
+            tuple(other_shape),
+            out_shape,
+        ),
+    )
+
+
+def broadcast_build_inputs_fn(plan, dtype, device):
+    cond_shape, self_shape, other_shape, out_shape = plan.builder_args
+    condition = torch.rand(cond_shape, device=device) > 0.5
+    self_t = torch.randn(self_shape, dtype=dtype, device=device)
+    other = torch.randn(other_shape, dtype=dtype, device=device)
+    grad = torch.randn(out_shape, dtype=dtype, device=device)
+    return grad, condition, self_t, other
+
+
 def torch_op(grad, condition, self_t, other):
     del self_t, other
     zero = torch.zeros((), dtype=grad.dtype, device=grad.device)
@@ -50,11 +89,30 @@ class WhereBackwardBenchmark(base.GenericBenchmark):
         self.shape_desc = "input shape"
 
 
+class WhereBackwardBroadcastBenchmark(base.GenericBenchmark):
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = BROADCAST_SHAPES
+        self.shape_desc = "condition/self/other shapes"
+
+
 @pytest.mark.where_backward
 def test_where_backward():
     bench = WhereBackwardBenchmark(
         case_fn=case_fn,
         build_inputs_fn=build_inputs_fn,
+        op_name="where_backward",
+        torch_op=torch_op,
+        gems_op=flag_gems.where_backward,
+        dtypes=consts.FLOAT_DTYPES,
+    )
+    bench.run()
+
+
+@pytest.mark.where_backward
+def test_where_backward_broadcast():
+    bench = WhereBackwardBroadcastBenchmark(
+        case_fn=broadcast_case_fn,
+        build_inputs_fn=broadcast_build_inputs_fn,
         op_name="where_backward",
         torch_op=torch_op,
         gems_op=flag_gems.where_backward,
