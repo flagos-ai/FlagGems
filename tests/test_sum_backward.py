@@ -33,9 +33,7 @@ def test_sum_backward(shape, dtype):
     res_out = flag_gems.sum(inp)
     # Two-stage bf16 sum rounds each partial to bf16; use the same
     # numel-scaled tolerance as master's test_sum.
-    utils.gems_assert_close(
-        res_out, ref_out, dtype, reduce_dim=inp.numel()
-    )
+    utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=inp.numel())
 
     out_grad = torch.randn_like(res_out)
     ref_grad = utils.to_reference(out_grad, True)
