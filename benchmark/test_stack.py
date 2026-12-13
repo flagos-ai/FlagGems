@@ -113,7 +113,17 @@ def test__stack():
 
 
 def stack_backward_input_fn(shape, dtype, device):
-    yield [torch.randn(shape, dtype=dtype, device=device) for _ in range(3)], 0
+    # unpack_to_args_kwargs() only toggles requires_grad on top-level tensor
+    # arguments; tensors nested inside the list stay leaf-less, leaving the
+    # autograd.grad() timing below with an empty inputs list. Yield the three
+    # tensors as flat positional args with requires_grad set here; the ops
+    # below reassemble them.
+    yield (
+        torch.randn(shape, dtype=dtype, device=device).requires_grad_(),
+        torch.randn(shape, dtype=dtype, device=device).requires_grad_(),
+        torch.randn(shape, dtype=dtype, device=device).requires_grad_(),
+        0,
+    )
 
 
 @pytest.mark.stack_backward
@@ -121,8 +131,8 @@ def test_stack_backward():
     bench = base.GenericBenchmark(
         input_fn=stack_backward_input_fn,
         op_name="stack_backward",
-        torch_op=torch.stack,
-        gems_op=flag_gems.stack,
+        torch_op=lambda t1, t2, t3, dim: torch.stack((t1, t2, t3), dim),
+        gems_op=lambda t1, t2, t3, dim: flag_gems.stack((t1, t2, t3), dim),
         dtypes=consts.FLOAT_DTYPES,
         is_backward=True,
     )
