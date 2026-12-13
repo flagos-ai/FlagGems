@@ -30,10 +30,15 @@ from .mm import _to_tl_type, get_higher_dtype
 logger = logging.getLogger(__name__)
 
 
+def _align32_capped(key):
+    return 0 if key <= 0 else min(((key + 31) // 32) * 32, 4096)
+
+
 @libentry()
 @libtuner(
     configs=runtime.get_tuned_config("mm"),
     key=["M", "N", "K"],
+    strategy=[_align32_capped, "align32", "align32"],
     prune_configs_by={
         "early_config_prune": early_config_prune,
         "perf_model": estimate_matmul_time,
@@ -41,6 +46,7 @@ logger = logging.getLogger(__name__)
     },
     warmup=5,
     rep=10,
+    disable_aabs=True,
 )
 @triton.heuristics(
     {

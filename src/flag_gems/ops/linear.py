@@ -25,6 +25,10 @@ from flag_gems.utils import libentry, libtuner
 logger = logging.getLogger(__name__)
 
 
+def _align32_capped(key):
+    return 0 if key <= 0 else min(((key + 31) // 32) * 32, 4096)
+
+
 _GEMV_MAX_M = 5
 
 _GEMV_BLOCK_N = 64
@@ -41,7 +45,7 @@ _TRANSPOSE_MIN_SCORE = 1.5e11
 @libtuner(
     configs=runtime.get_tuned_config("linear"),
     key=["M", "N", "K"],
-    strategy=["align32", "align32", "align32"],
+    strategy=[_align32_capped, "align32", "align32"],
     warmup=5,
     rep=10,
 )

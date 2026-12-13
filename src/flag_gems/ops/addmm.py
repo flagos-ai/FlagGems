@@ -26,6 +26,10 @@ from flag_gems.utils import triton_lang_extension as ext
 logger = logging.getLogger(__name__)
 
 
+def _align32_capped(key):
+    return 0 if key <= 0 else min(((key + 31) // 32) * 32, 4096)
+
+
 @triton.jit
 def _accumulate_dot(
     accumulator,
@@ -43,7 +47,7 @@ def _accumulate_dot(
 @libtuner(
     configs=runtime.get_tuned_config("addmm"),
     key=["M", "N", "K", "stride_am", "stride_bk"],
-    strategy=["align32", "align32", "align32", "align32", "align32"],
+    strategy=[_align32_capped, "align32", "align32", "align32", "align32"],
     warmup=5,
     rep=10,
     flagtune_op_name="addmm",

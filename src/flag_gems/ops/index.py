@@ -18,8 +18,11 @@ import os
 from typing import Any, Callable, List, Mapping, Tuple
 
 import torch
+import triton
+import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
 
@@ -725,8 +728,64 @@ def _run_linearized_adjacent_index(inp, indices):
     return out.contiguous()
 
 
+@triton.jit(do_not_specialize=["num_src_rows", "src_stride_0", "idx_stride_0"])
+def _fast_2d_row_gather_kernel(
+    SRC_PTR,
+    IDX_PTR,
+    OUT_PTR,
+    num_src_rows,
+    src_stride_0,
+    idx_stride_0,
+    COLS: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    idx = tl.load(IDX_PTR + row * idx_stride_0).to(tl.int64)
+    idx = tl.where(idx < 0, idx + num_src_rows, idx)
+    valid = (idx >= 0) & (idx < num_src_rows)
+    src_row = SRC_PTR + idx * src_stride_0
+    out_row = OUT_PTR + row * COLS
+    for c0 in range(0, COLS, BLOCK_C):
+        cols = c0 + tl.arange(0, BLOCK_C)
+        mask = valid & (cols < COLS)
+        val = tl.load(src_row + cols, mask=mask)
+        tl.store(out_row + cols, val, mask=mask)
+
+
 def index(inp, indices):
     logger.debug("GEMS INDEX")
+    if (
+        inp.ndim == 2
+        and (len(indices) == 1 or (len(indices) == 2 and indices[1] is None))
+        and isinstance(indices[0], torch.Tensor)
+        and indices[0].ndim == 1
+        and indices[0].dtype in (torch.int32, torch.int64)
+        and inp.stride(1) == 1
+    ):
+        idx = indices[0]
+        if idx.device != inp.device:
+            idx = idx.to(inp.device)
+        m_out = idx.shape[0]
+        cols = inp.shape[1]
+        out = torch.empty((m_out, cols), dtype=inp.dtype, device=inp.device)
+        if m_out == 0 or cols == 0 or inp.shape[0] == 0:
+            return out
+        block_c = min(2048, max(64, triton.next_power_of_2(cols)))
+        num_warps = 4 if block_c <= 1024 else 8
+        with torch_device_fn.device(inp.device):
+            _fast_2d_row_gather_kernel[(m_out,)](
+                inp,
+                idx,
+                out,
+                inp.shape[0],
+                inp.stride(0),
+                idx.stride(0),
+                COLS=cols,
+                BLOCK_C=block_c,
+                num_warps=num_warps,
+                num_stages=1,
+            )
+        return out
     original_indices = list(indices)  # Save original indices for later checks
     indices = list(indices)
 
