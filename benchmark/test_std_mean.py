@@ -382,9 +382,7 @@ def test_std_mean_backward():
     bench = base.UnaryReductionBenchmark(
         op_name="std_mean_backward",
         torch_op=lambda inp, dim=None: torch.std_mean(inp, dim=dim, keepdim=False)[0],
-        gems_op=lambda inp, dim=None: flag_gems.std_mean(inp, dim=dim, keepdim=False)[
-            0
-        ],
+        gems_op=lambda inp, dim=None: flag_gems.std_mean(inp)[0],
         dtypes=consts.FLOAT_DTYPES,
         is_backward=True,
     )
