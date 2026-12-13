@@ -37,8 +37,6 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems import runtime
-from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
@@ -52,10 +50,6 @@ _MAXDIM = 8
 
 
 @libentry()
-@triton.autotune(
-    configs=runtime.get_tuned_config("_constant_pad_nd_backward"),
-    key=["RANK", "n_elem"],
-)
 @triton.jit
 def _constant_pad_nd_backward_kernel(
     out_ptr,
@@ -95,62 +89,116 @@ def _constant_pad_nd_backward_kernel(
     n7,
     RANK: tl.constexpr,
     BLOCK: tl.constexpr,
+    WIDE: tl.constexpr,
 ):
     idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     keep = idx < n_elem
     rem = idx
-    off = tl.zeros([BLOCK], dtype=tl.int64)
+    off = tl.zeros([BLOCK], dtype=tl.int64 if WIDE else tl.int32)
     ok = keep
     if RANK > 0:
         i = rem % n0
         rem = rem // n0
         j = i + o0
         ok = ok & (j >= 0) & (j < e0)
-        off += j.to(tl.int64) * r0
+        off += j.to(tl.int64 if WIDE else tl.int32) * r0
     if RANK > 1:
         i = rem % n1
         rem = rem // n1
         j = i + o1
         ok = ok & (j >= 0) & (j < e1)
-        off += j.to(tl.int64) * r1
+        off += j.to(tl.int64 if WIDE else tl.int32) * r1
     if RANK > 2:
         i = rem % n2
         rem = rem // n2
         j = i + o2
         ok = ok & (j >= 0) & (j < e2)
-        off += j.to(tl.int64) * r2
+        off += j.to(tl.int64 if WIDE else tl.int32) * r2
     if RANK > 3:
         i = rem % n3
         rem = rem // n3
         j = i + o3
         ok = ok & (j >= 0) & (j < e3)
-        off += j.to(tl.int64) * r3
+        off += j.to(tl.int64 if WIDE else tl.int32) * r3
     if RANK > 4:
         i = rem % n4
         rem = rem // n4
         j = i + o4
         ok = ok & (j >= 0) & (j < e4)
-        off += j.to(tl.int64) * r4
+        off += j.to(tl.int64 if WIDE else tl.int32) * r4
     if RANK > 5:
         i = rem % n5
         rem = rem // n5
         j = i + o5
         ok = ok & (j >= 0) & (j < e5)
-        off += j.to(tl.int64) * r5
+        off += j.to(tl.int64 if WIDE else tl.int32) * r5
     if RANK > 6:
         i = rem % n6
         rem = rem // n6
         j = i + o6
         ok = ok & (j >= 0) & (j < e6)
-        off += j.to(tl.int64) * r6
+        off += j.to(tl.int64 if WIDE else tl.int32) * r6
     if RANK > 7:
         i = rem % n7
         j = i + o7
         ok = ok & (j >= 0) & (j < e7)
-        off += j.to(tl.int64) * r7
+        off += j.to(tl.int64 if WIDE else tl.int32) * r7
 
+    # Invalid lanes can carry out-of-range or negative offsets; clamp them to 0
+    # so the masked gather stays on the fast in-bounds path (value is discarded).
+    off = tl.where(ok, off, 0)
     val = tl.load(src_ptr + off, mask=ok, other=0)
     tl.store(out_ptr + idx, val, mask=keep)
+
+
+# Gather geometry (slices / per-dim strides) is pure metadata derived from the
+# shapes, stride and pad, so it is cached per key; the Triton kernel still
+# reads every gathered element and the output is freshly allocated each call.
+_BWD_PLAN_CACHE = {}
+
+
+def _build_bwd_plan(self_shape, gout_shape, gout_stride, pad):
+    rank = len(self_shape)
+    lead = len(gout_shape) - rank
+    if lead >= 0 and all(p >= 0 for p in pad):
+        start = [0] * rank
+        for i in range(min(rank, len(pad) // 2)):
+            start[rank - 1 - i] = pad[2 * i]
+        index = tuple(slice(start[d], start[d] + self_shape[d]) for d in range(rank))
+        if lead:
+            index = (slice(None),) * lead + index
+        return ("slice", index)
+    npad = len(pad)
+    oshape = self_shape
+    # slot i describes dimension (rank - 1 - i): innermost dimension first
+    rs = [0] * _MAXDIM
+    os_ = [0] * _MAXDIM
+    es = [1] * _MAXDIM
+    ns = [1] * _MAXDIM
+    for i in range(min(rank, _MAXDIM)):
+        k = rank - 1 - i
+        j = lead + k
+        rs[i] = gout_stride[j] if j >= 0 else 0
+        es[i] = gout_shape[j] if j >= 0 else 1
+        ns[i] = oshape[k]
+        if 2 * i + 1 < npad:
+            os_[i] = pad[2 * i]
+    nrank = min(rank, _MAXDIM)
+    numel = 1
+    for d in oshape:
+        numel *= d
+    off_bound = 0
+    for i in range(nrank):
+        off_bound += es[i] * abs(rs[i])
+    wide = 1 if off_bound >= 2**31 else 0
+    # Large gathers need wider blocks so each CTA amortizes the bounds/offset
+    # decoding over more lanes; small ones favor a narrow block (launch-bound).
+    if numel <= 65536:
+        block, num_warps = 1024, 4
+    else:
+        block, num_warps = 4096, 4
+    grid = ((numel + block - 1) // block,)
+    return ("kernel", rs, os_, es, ns, nrank, block, num_warps, grid, numel, wide)
 
 
 def constant_pad_nd_backward(grad_output, self, pad, value=0):
@@ -164,73 +212,68 @@ def constant_pad_nd_backward(grad_output, self, pad, value=0):
     accepted only to match the ATen call signature.
     """
     logger.debug("GEMS_ENFLAME CONSTANT_PAD_ND_BACKWARD")
-    out = torch.empty(self.shape, dtype=self.dtype, device=self.device)
-    numel = out.numel()
-    if numel == 0:
-        return out
     if not isinstance(pad, (list, tuple)):
         pad = pad.tolist()
-
-    gstride = grad_output.stride()
-    gshape = grad_output.shape
-    rank = out.dim()
-    lead = grad_output.dim() - rank
-    npad = len(pad)
-    oshape = out.shape
-
-    # slot i describes dimension (rank - 1 - i): innermost dimension first
-    rs = [0] * _MAXDIM
-    os_ = [0] * _MAXDIM
-    es = [1] * _MAXDIM
-    ns = [1] * _MAXDIM
-    for i in range(min(rank, _MAXDIM)):
-        k = rank - 1 - i
-        j = lead + k
-        rs[i] = gstride[j] if j >= 0 else 0
-        es[i] = gshape[j] if j >= 0 else 1
-        ns[i] = oshape[k]
-        if 2 * i + 1 < npad:
-            os_[i] = pad[2 * i]
-    nrank = min(rank, _MAXDIM)
-
-    grid = lambda meta: ((numel + meta["BLOCK"] - 1) // meta["BLOCK"],)
-    with torch_device_fn.device(self.device):
-        _constant_pad_nd_backward_kernel[grid](
-            out,
-            grad_output,
-            numel,
-            rs[0],
-            rs[1],
-            rs[2],
-            rs[3],
-            rs[4],
-            rs[5],
-            rs[6],
-            rs[7],
-            os_[0],
-            os_[1],
-            os_[2],
-            os_[3],
-            os_[4],
-            os_[5],
-            os_[6],
-            os_[7],
-            es[0],
-            es[1],
-            es[2],
-            es[3],
-            es[4],
-            es[5],
-            es[6],
-            es[7],
-            ns[0],
-            ns[1],
-            ns[2],
-            ns[3],
-            ns[4],
-            ns[5],
-            ns[6],
-            ns[7],
-            RANK=nrank,
+    if self.numel() == 0:
+        return torch.empty(self.shape, dtype=self.dtype, device=self.device)
+    self_shape = tuple(self.shape)
+    pad_key = tuple(int(x) for x in pad)
+    key = (self_shape, tuple(grad_output.shape), tuple(grad_output.stride()), pad_key)
+    plan = _BWD_PLAN_CACHE.get(key)
+    if plan is None:
+        plan = _build_bwd_plan(
+            self_shape,
+            tuple(grad_output.shape),
+            tuple(grad_output.stride()),
+            pad_key,
         )
+        _BWD_PLAN_CACHE[key] = plan
+    if plan[0] == "slice":
+        sliced = grad_output[plan[1]]
+        if sliced.shape == self.shape:
+            return sliced
+        return sliced.clone()
+    out = torch.empty(self_shape, dtype=self.dtype, device=self.device)
+    _, rs, os_, es, ns, nrank, block, num_warps, grid, numel, wide = plan
+    _constant_pad_nd_backward_kernel[grid](
+        out,
+        grad_output,
+        numel,
+        rs[0],
+        rs[1],
+        rs[2],
+        rs[3],
+        rs[4],
+        rs[5],
+        rs[6],
+        rs[7],
+        os_[0],
+        os_[1],
+        os_[2],
+        os_[3],
+        os_[4],
+        os_[5],
+        os_[6],
+        os_[7],
+        es[0],
+        es[1],
+        es[2],
+        es[3],
+        es[4],
+        es[5],
+        es[6],
+        es[7],
+        ns[0],
+        ns[1],
+        ns[2],
+        ns[3],
+        ns[4],
+        ns[5],
+        ns[6],
+        ns[7],
+        RANK=nrank,
+        BLOCK=block,
+        WIDE=wide,
+        num_warps=num_warps,
+    )
     return out

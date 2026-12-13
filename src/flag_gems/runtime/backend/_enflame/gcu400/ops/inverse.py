@@ -31,6 +31,9 @@ logger = logging.getLogger(__name__)
 # vendor (cuSOLVER) `aten::inverse.out`.
 _INVERSE_KERNEL_MAX_N = {torch.float32: 64, torch.float64: 32}
 
+# gcu400 has 48 SPs; capping the tiny-matrix grid here lets a program walk several matrices.
+_INVERSE_GRID = 48
+
 
 @libentry()
 @triton.jit
@@ -38,95 +41,89 @@ def _inverse_kernel(
     A_ptr,
     Out_ptr,
     n,
+    batch,
+    stride,
     BLOCK: tl.constexpr,
     USE_GATHER: tl.constexpr = True,
 ):
-    """Invert one matrix per program via pivoted Gauss-Jordan elimination.
+    """Invert one matrix per loop iteration via pivoted Gauss-Jordan elimination.
 
-    The working matrix ``W`` and the inverse accumulator ``X`` are both held in
-    registers and receive every row swap, so partial pivoting is tracked exactly
-    (the augmented ``[A | I]`` scheme with both blocks kept on chip). Rows and
-    columns are extracted either with ``tl.gather`` or with a masked block-wide
-    reduction, see ``USE_GATHER``; column ``k`` is pinned to ``e_k`` after each
-    elimination step to stop rounding error from accumulating in the
-    already-eliminated column.
+    Each program walks ``stride``-spaced matrices of the batch, so a long batch
+    of small matrices stays spread over the SPs while the tile-index vectors are
+    built once per program instead of once per matrix.
 
-    ``USE_GATHER`` picks the row/column extraction primitive. ``tl.gather`` only
-    lowers for a single warp on gcu400, while the masked reduction scales to
-    ``num_warps > 1`` and is the cheaper of the two for BLOCK <= 32; for
-    BLOCK = 64 the 64-deep reduction tree costs more than the (single-warp)
-    gather, so the gather path stays the default there.
+    The augmented ``[A | I]`` tile is held in registers and receives every row
+    swap, so partial pivoting is tracked exactly while the right half ends as
+    the inverse. Rows and columns are extracted either with ``tl.gather`` or
+    with a masked block-wide reduction, see ``USE_GATHER``.
     """
     pid = tl.program_id(0)
-    base = pid * n * n
     rows = tl.arange(0, BLOCK)
-    cols = tl.arange(0, BLOCK)
-    idx2d = rows[:, None] * n + cols[None, :]
-    mask = (rows[:, None] < n) & (cols[None, :] < n)
+    cols2 = tl.arange(0, 2 * BLOCK)
+    col_in = cols2 % BLOCK
+    is_left = cols2 < BLOCK
+
     r2 = rows[:, None]
-    c2 = cols[None, :]
-    diag2d = r2 == c2
-
-    # Row-index vectors for tl.gather: ``row_at`` selects one row of a block
-    # (axis 0), ``col_at`` one column (axis 1).
-    row_at = tl.full((1, BLOCK), 0, tl.int32)
-    col_at = tl.full((BLOCK, 1), 0, tl.int32)
-
+    c2in = col_in[None, :]
+    c2full = cols2[None, :]
     # Non-power-of-two sizes are padded to BLOCK with the identity, making the
     # padded system block diagonal; the leading n x n block is then the inverse.
-    W = tl.load(A_ptr + base + idx2d, mask=mask, other=0.0)
-    W = tl.where(mask, W, tl.where(diag2d, 1.0, 0.0))
-    X = tl.where(diag2d, 1.0, 0.0).to(A_ptr.dtype.element_ty)
+    mat_mask = (r2 < n) & (c2in < n)
+    load_mask = mat_mask & is_left[None, :]
+    diag2 = r2 == c2in
+    eye = tl.where(diag2, 1.0, 0.0)
 
-    for k in range(n):
-        is_k = r2 == k
-        is_c = c2 == k
+    # Row/column index vectors for tl.gather: one row (axis 0) / column (axis 1).
+    row_at = tl.full((1, 2 * BLOCK), 0, tl.int32)
+    col_at = tl.full((BLOCK, 1), 0, tl.int32)
 
-        # Partial pivoting: p = argmax_{i >= k} |W[i, k]|.
-        if USE_GATHER:
-            col_k = tl.sum(tl.gather(W, col_at + k, axis=1), axis=1)
-        else:
-            col_k = tl.sum(tl.where(is_c, W, 0.0), axis=1)
-        pick = tl.where(rows >= k, tl.abs(col_k), -1.0)
-        p = tl.argmax(pick, axis=0)
-        is_p = r2 == p
+    for m in range(pid, batch, stride):
+        base = m * n * n
 
-        # Swap rows k and p in both blocks (p == k is a no-op).
-        if USE_GATHER:
-            row_k_w = tl.sum(tl.gather(W, row_at + k, axis=0), axis=0)
-            row_p_w = tl.sum(tl.gather(W, row_at + p, axis=0), axis=0)
-            row_k_x = tl.sum(tl.gather(X, row_at + k, axis=0), axis=0)
-            row_p_x = tl.sum(tl.gather(X, row_at + p, axis=0), axis=0)
-        else:
-            row_k_w = tl.sum(tl.where(is_k, W, 0.0), axis=0)
-            row_p_w = tl.sum(tl.where(is_p, W, 0.0), axis=0)
-            row_k_x = tl.sum(tl.where(is_k, X, 0.0), axis=0)
-            row_p_x = tl.sum(tl.where(is_p, X, 0.0), axis=0)
-        W = tl.where(is_p, row_k_w[None, :], tl.where(is_k, row_p_w[None, :], W))
-        X = tl.where(is_p, row_k_x[None, :], tl.where(is_k, row_p_x[None, :], X))
+        # Augmented [A | I] in one BLOCK x 2*BLOCK tile so every row op acts on
+        # both halves at once and the right half ends as A^-1.
+        A_load = tl.load(A_ptr + base + r2 * n + c2in, mask=load_mask, other=0.0)
+        AUG = tl.where(is_left[None, :], tl.where(mat_mask, A_load, eye), eye)
 
-        # Normalize the pivot row by its diagonal entry.
-        pivot = tl.sum(tl.where(is_k & is_c, W, 0.0))
-        inv_pivot = 1.0 / pivot
-        W = tl.where(is_k, W * inv_pivot, W)
-        X = tl.where(is_k, X * inv_pivot, X)
+        for k in range(n):
+            is_k = r2 == k
+            is_c = c2full == k
 
-        # Eliminate column k on every other row: row_i -= W[i, k] * row_k.
-        if USE_GATHER:
-            factor = tl.sum(tl.gather(W, col_at + k, axis=1), axis=1)
-            pivot_row_w = tl.sum(tl.gather(W, row_at + k, axis=0), axis=0)
-            pivot_row_x = tl.sum(tl.gather(X, row_at + k, axis=0), axis=0)
-        else:
-            factor = tl.sum(tl.where(is_c, W, 0.0), axis=1)
-            pivot_row_w = tl.sum(tl.where(is_k, W, 0.0), axis=0)
-            pivot_row_x = tl.sum(tl.where(is_k, X, 0.0), axis=0)
-        W = tl.where(is_k, W, W - factor[:, None] * pivot_row_w[None, :])
-        X = tl.where(is_k, X, X - factor[:, None] * pivot_row_x[None, :])
+            # Partial pivoting: p = argmax_{i >= k} |AUG[i, k]|.
+            if USE_GATHER:
+                col_k = tl.sum(tl.gather(AUG, col_at + k, axis=1), axis=1)
+            else:
+                col_k = tl.sum(tl.where(is_c, AUG, 0.0), axis=1)
+            pick = tl.where(rows >= k, tl.abs(col_k), -1.0)
+            p = tl.argmax(pick, axis=0)
+            is_p = r2 == p
 
-        # Column k is exactly e_k now; pin it to keep the dead column exact.
-        W = tl.where(is_c, tl.where(is_k, 1.0, 0.0), W)
+            if USE_GATHER:
+                row_k = tl.sum(tl.gather(AUG, row_at + k, axis=0), axis=0)
+                row_p = tl.sum(tl.gather(AUG, row_at + p, axis=0), axis=0)
+            else:
+                row_k = tl.sum(tl.where(r2 == k, AUG, 0.0), axis=0)
+                row_p = tl.sum(tl.where(r2 == p, AUG, 0.0), axis=0)
 
-    tl.store(Out_ptr + base + idx2d, X, mask=mask)
+            # Swap rows k, p and normalize the new pivot row in one select. The
+            # relocated pivot row is the old row p scaled by inv_pivot.
+            pivot = tl.sum(tl.where(rows == p, col_k, 0.0))
+            inv_pivot = 1.0 / pivot
+            pivot_row = row_p * inv_pivot
+            AUG = tl.where(
+                is_k, pivot_row[None, :], tl.where(is_p, row_k[None, :], AUG)
+            )
+
+            # Eliminate column k on every other row: row_i -= AUG[i, k] * row_k.
+            # The new column k is col_k with rows k, p exchanged and row k
+            # scaled to 1, so the factor is rebuilt from col_k.
+            col_k_k = tl.sum(tl.where(rows == k, col_k, 0.0))
+            factor = tl.where(rows == k, 1.0, tl.where(rows == p, col_k_k, col_k))
+            AUG = tl.where(is_k, AUG, AUG - factor[:, None] * pivot_row[None, :])
+
+        out_col = c2full - BLOCK
+        out_mask = (out_col >= 0) & (r2 < n) & (out_col < n)
+        tl.store(Out_ptr + base + r2 * n + out_col, AUG, mask=out_mask)
 
 
 def _inverse_kernel_impl(A):
@@ -145,38 +142,27 @@ def _inverse_kernel_impl(A):
     A_work = A.reshape(batch, n, n).contiguous()
     out_work = torch.empty((batch, n, n), dtype=A.dtype, device=A.device)
 
-    block = max(triton.next_power_of_2(n), 16)
-    # gcu400: the triton-gpu -> triton-gcu lowering only implements ``tl.gather``
-    # for a single warp.  With num_warps > 1 it marks the op illegal and the
-    # compiler dies with a segfault instead of raising ("failed to legalize
-    # operation 'tt.gather' that was explicitly marked illegal").  Measured on
-    # this kernel: num_warps=1 compiles for BLOCK 16/32/64, num_warps 2/4/8
-    # all crash when ``tl.gather`` is kept in the IR.
-    #
-    # The masked-reduction extraction has no such restriction, and measured on
-    # gcu400 (fp32, 50 reps after warmup) it wins for BLOCK <= 32: BLOCK=8/16
-    # prefer num_warps=1, BLOCK=32 prefers num_warps=2 (a single warp leaves the
-    # 32x32 tile too starved to hide the reduction latency).  BLOCK=64 keeps the
-    # single-warp gather path, where the 64-deep reduction tree is the slower
-    # option.
-    # A direct-kernel sweep suggested gather was 3.2-3.3x faster for BLOCK=32, but
-    # that did not reproduce through the benchmark harness (32x32: masked 512 us vs
-    # gather 703 us; 128x32x32: 3.38 ms vs 5.06 ms), so the masked path stays.
-    if block <= 16:
+    block = max(triton.next_power_of_2(n), 8)
+    # gcu400 only lowers ``tl.gather`` for a single warp; with num_warps > 1 the
+    # compiler segfaults instead of raising, so the default path uses the masked
+    # block-wide reduction, which has no such restriction.
+    if block <= 32:
         use_gather, num_warps = False, 1
-    elif block == 32:
-        use_gather, num_warps = False, 2
     else:
-        use_gather, num_warps = True, 1
+        use_gather, num_warps = False, 2
     if A.dtype is torch.float64:
         # fp64 was profiled with the gather extraction only; keep it unchanged.
         use_gather, num_warps = True, 1
 
+    # Capping the grid only helps tiny batches; n=32/64 need one program per matrix to hide latency.
+    grid_x = min(batch, _INVERSE_GRID) if block <= 16 else batch
     with torch_device_fn.device(A.device):
-        _inverse_kernel[(batch,)](
+        _inverse_kernel[(grid_x,)](
             A_work,
             out_work,
             n,
+            batch,
+            grid_x,
             BLOCK=block,
             USE_GATHER=use_gather,
             num_warps=num_warps,
