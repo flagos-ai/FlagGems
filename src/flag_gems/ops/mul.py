@@ -33,7 +33,10 @@ logger = logging.getLogger(__name__)
 # the hardcoded literal "cuda" wrongly excluded backends whose device type is
 # not "cuda" (e.g. mthreads reports "musa") from the shared Triton path.
 _DEVICE_NAME = runtime_device.name
-_MTHREADS_FP8_SATURATING_STORE = tl.constexpr(runtime_device.vendor_name == "mthreads")
+_FP8_SATURATING_STORE = tl.constexpr(
+    runtime_device.vendor_name in ("mthreads", "thead")
+)
+_PPU_FP8_STORE = tl.constexpr(runtime_device.vendor_name == "thead")
 
 # Some integrations expose the accelerator as a *renamed* PrivateUse1 device
 # (e.g. Torch-FL reports "flagos"). There ``device.type`` differs from the
@@ -114,7 +117,7 @@ def _widen_fp8(x, dtype):
 @triton.jit
 def _store_mul_result(ptr, value, mask=None):
     element_type: tl.constexpr = ptr.dtype.element_ty
-    if _MTHREADS_FP8_SATURATING_STORE & (
+    if _FP8_SATURATING_STORE & (
         (element_type == tl.float8e4nv) | (element_type == tl.float8e5)
     ):
         bits = value.to(tl.uint32, bitcast=True)
@@ -125,6 +128,14 @@ def _store_mul_result(ptr, value, mask=None):
             # Finite-only E4M3: 464 ties to 448, larger magnitudes encode NaN.
             encoded = tl.where(magnitude > 0x43E80000, sign | 0x7F, rounded)
         else:
+            if _PPU_FP8_STORE:
+                # PPU rounds E5M2 ties away from zero. At a midpoint where
+                # the lower mantissa is even, select that neighbour instead.
+                lower = ((rounded.to(tl.int32) - 1) & 0xFF).to(tl.uint8)
+                lo = lower.to(element_type, bitcast=True).to(tl.float32)
+                hi = rounded.to(element_type, bitcast=True).to(tl.float32)
+                tie = (value == (lo + hi) * 0.5) & ((rounded & 1) != 0)
+                rounded = tl.where(tie, lower, rounded)
             # IEEE E5M2: 61440 ties to infinity. NaNs have nonzero mantissas.
             overflow = tl.where(magnitude > 0x7F800000, sign | 0x7F, sign | 0x7C)
             encoded = tl.where(magnitude >= 0x47700000, overflow, rounded)

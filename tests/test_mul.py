@@ -74,6 +74,20 @@ def test_mul_fp8(shape, dtype):
 
 @pytest.mark.mul
 @pytest.mark.mul_
+def test_mul_ppu_e5m2_rounding():
+    if flag_gems.vendor_name != "thead" or torch.float8_e5m2 not in utils.FP8_DTYPES:
+        pytest.skip("Requires PPU E5M2 support")
+    # 2.25 rounds down to 2 and 1.875 rounds up to 2 under ties-to-even.
+    a = torch.tensor([1.5, -1.5, 1.5, -1.5]).to(torch.float8_e5m2)
+    b = torch.tensor([1.5, 1.5, 1.25, 1.25]).to(a.dtype)
+    expected = (a.float() * b.float()).to(a.dtype)
+    x, y = a.to(flag_gems.device), b.to(flag_gems.device)
+    utils.gems_assert_equal(flag_gems.mul(x, y).cpu(), expected)
+    utils.gems_assert_equal(flag_gems.mul_(x, y).cpu(), expected)
+
+
+@pytest.mark.mul
+@pytest.mark.mul_
 @pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
 @pytest.mark.parametrize("layout", ["contiguous", "2d_transpose", "nd_permute"])
 def test_mul_mthreads_fp8_overflow(dtype, layout):
