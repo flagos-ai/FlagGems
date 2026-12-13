@@ -33,8 +33,12 @@ def test_sqrt_backward(shape, dtype, dispatch):
     ref_inp = inp.detach().cpu().requires_grad_()
     ref_out = torch.sqrt(ref_inp)
     if dispatch:
-        with flag_gems.use_gems(include=["sqrt"]):
+        lib = torch.library.Library("aten", "IMPL")
+        try:
+            flag_gems.only_enable(lib=lib, include=["sqrt"])
             res_out = torch.sqrt(inp)
+        finally:
+            lib._destroy()
         assert type(res_out.grad_fn).__name__ == "_SqrtBackward"
     else:
         res_out = flag_gems.sqrt(inp)
@@ -101,9 +105,13 @@ def test_sqrt_backward_saved_result_version():
 @pytest.mark.sqrt_backward
 def test_sqrt_backward_cpu_during_dispatch():
     inp = torch.tensor([1.0, 4.0, 9.0], requires_grad=True)
-    with flag_gems.use_gems(include=["sqrt"]):
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["sqrt"])
         result = torch.sqrt(inp)
         actual = torch.autograd.grad(result, inp, torch.ones_like(result))[0]
+    finally:
+        lib._destroy()
     assert type(result.grad_fn).__name__ == "SqrtBackward0"
     torch.testing.assert_close(result, torch.tensor([1.0, 2.0, 3.0]))
     torch.testing.assert_close(actual, torch.tensor([0.5, 0.25, 1 / 6]))
