@@ -38,14 +38,13 @@ _WARPS = 4
 
 @triton.jit
 def _sin_f32(x):
-    return tl.inline_asm_elementwise(
-        "sin.approx.f32 $0, $1;",
-        "=f,f",
-        [x],
-        dtype=tl.float32,
-        is_pure=True,
-        pack=1,
-    )
+    # Portable ``tl.sin`` rather than inline PTX ``sin.approx.f32``: the inline
+    # asm has a single-operand ``=f,f`` constraint that fails to compile on
+    # non-NVIDIA backends (Hygon ``gfx936``), and the hardware approximation is
+    # very inaccurate for large arguments (``x = 1e6`` returns 0.4713967 where
+    # the exact result is 0.3499935). ``tl.sin`` lowers to the vendor libm path
+    # that does the required argument reduction and matches ATen.
+    return tl.sin(x)
 
 
 @libentry()

@@ -112,3 +112,133 @@ def test_cos_backward_empty(shape, dtype):
     (dx,) = torch.autograd.grad(flag_gems.cos(x), x, grad)
     (ref_dx,) = torch.autograd.grad(torch.cos(ref_x), ref_x, utils.to_reference(grad))
     utils.gems_assert_close(dx, ref_dx, dtype)
+
+
+@pytest.mark.cos_backward
+def test_cos_backward_large_argument():
+    """``-sin(x)`` must stay accurate for large |x|.
+
+    Regression for the previous inline-PTX ``sin.approx.f32`` path, which does
+    no argument reduction and returned 0.4713967 at ``x = 1e6`` where the exact
+    value is 0.3499935. That approximation is only valid on the NVIDIA hardware
+    instruction and additionally failed to compile on Hygon ``gfx936``.
+    """
+    x = torch.tensor([1e6], dtype=torch.float32, device=flag_gems.device)
+    grad = torch.ones_like(x)
+    ref_x = utils.to_reference(x.detach().clone())
+    ref_grad = utils.to_reference(grad)
+
+    res = flag_gems.cos_backward(grad, x)
+    (ref,) = torch.autograd.grad(
+        torch.cos(ref_x.requires_grad_()), (ref_x,), (ref_grad,)
+    )
+
+    # Pin the expected value so a future approximation cannot silently reappear
+    # behind a loose tolerance.
+    torch.testing.assert_close(
+        res.cpu(), torch.tensor([0.3499935], dtype=torch.float32), rtol=1e-5, atol=1e-6
+    )
+    utils.gems_assert_close(res, ref, torch.float32)
+
+
+@pytest.mark.cos_backward
+def test_cos_backward_large_argument_noncontiguous():
+    """Same accuracy check on the non-contiguous path that uses ``_sin_f32``."""
+    base = torch.tensor([[1e6, 1e6], [1e6, 1e6]], dtype=torch.float32)
+    x = base.to(flag_gems.device).t()
+    assert not x.is_contiguous()
+    grad = torch.ones_like(x)
+    ref_x = utils.to_reference(x.detach().clone()).t()
+    ref_grad = utils.to_reference(grad)
+
+    res = flag_gems.cos_backward(grad, x)
+    (ref,) = torch.autograd.grad(
+        torch.cos(ref_x.requires_grad_()), (ref_x,), (ref_grad,)
+    )
+
+    torch.testing.assert_close(
+        res.cpu(),
+        torch.full((2, 2), 0.3499935, dtype=torch.float32),
+        rtol=1e-5,
+        atol=1e-6,
+    )
+    utils.gems_assert_close(res, ref, torch.float32)
+
+
+@pytest.mark.cos_backward
+def test_cos_backward_large_argument_autograd():
+    """End-to-end: ``torch.cos`` under the FlagGems registration, ``x = 1e6``."""
+    x = torch.tensor([1e6], dtype=torch.float32, device=flag_gems.device)
+    grad = torch.ones_like(x)
+    ref_x = utils.to_reference(x.detach().clone()).requires_grad_()
+    (ref_dx,) = torch.autograd.grad(
+        torch.cos(ref_x), (ref_x,), (utils.to_reference(grad),)
+    )
+
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["cos"])
+        inp = x.clone().requires_grad_()
+        out = torch.cos(inp)
+        assert type(out.grad_fn).__name__ == "CosFunctionBackward", type(
+            out.grad_fn
+        ).__name__
+        (dx,) = torch.autograd.grad(out, (inp,), (grad,))
+    finally:
+        lib._destroy()
+
+    torch.testing.assert_close(
+        dx.cpu(), torch.tensor([0.3499935], dtype=torch.float32), rtol=1e-5, atol=1e-6
+    )
+    utils.gems_assert_close(dx, ref_dx, torch.float32)
+
+
+@pytest.mark.cos_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_cos_backward_dispatch_uses_gems_kernel(dtype):
+    """``torch.cos`` under ``only_enable`` must run the FlagGems backward kernel.
+
+    Two pieces of evidence are required, because a matching number alone would
+    also be produced by ATen's own ``CosBackward0``: the ``grad_fn`` must be the
+    FlagGems autograd node, and the Triton kernel launch counter must advance.
+    """
+    import sys
+
+    cb = sys.modules["flag_gems.ops.cos_backward"]
+    launches = []
+
+    class _Spy:
+        # ``launch[grid](...)`` is the Triton call form; count and delegate.
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                launches.append(grid)
+                return real[grid](*args, **kwargs)
+
+            return launch
+
+    x = torch.randn((64, 48), dtype=dtype, device=flag_gems.device)
+    grad = torch.randn_like(x)
+    ref_x = utils.to_reference(x.detach().clone()).requires_grad_()
+    (ref_dx,) = torch.autograd.grad(
+        torch.cos(ref_x), (ref_x,), (utils.to_reference(grad),)
+    )
+
+    real = cb._cos_backward_flat
+    cb._cos_backward_flat = _Spy()
+    try:
+        lib = torch.library.Library("aten", "IMPL")
+        try:
+            flag_gems.only_enable(lib=lib, include=["cos"])
+            inp = x.clone().requires_grad_()
+            out = torch.cos(inp)
+            assert type(out.grad_fn).__name__ == "CosFunctionBackward", type(
+                out.grad_fn
+            ).__name__
+            (dx,) = torch.autograd.grad(out, (inp,), (grad,))
+        finally:
+            lib._destroy()
+    finally:
+        cb._cos_backward_flat = real
+
+    assert len(launches) == 1, f"expected one Triton launch, got {len(launches)}"
+    utils.gems_assert_close(dx, ref_dx, dtype)

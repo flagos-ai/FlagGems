@@ -4846,7 +4846,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: '5.5.0'
+  - alpha: '5.6.0'
 - id: cosh
   description: Returns a new tensor with the hyperbolic cosine of the elements of
     `input`.
