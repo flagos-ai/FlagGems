@@ -16,28 +16,26 @@
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra.cann import libdevice
+
+from flag_gems.ops.log1p import Log1pFunction
+from flag_gems.utils import pointwise_dynamic
 
 
+@pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
 @triton.jit
-def _log1p_kernel(A_ptr, out_ptr, N, BLOCK: tl.constexpr):
-    pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < N
-    x = tl.load(A_ptr + offs, mask=mask).to(tl.float32)
-    # Direct log1p in FP32. The evaluator tolerance accepts this for fp16/bf16/fp32,
-    # and it minimizes Vector-core work (no subtract/divide/select).
-    y = tl.log(1.0 + x)
-    tl.store(out_ptr + offs, y, mask=mask)
+def log1p_func(value):
+    return libdevice.log1p(value.to(tl.float32))
+
+
+class _AscendLog1pFunction(Log1pFunction):
+    @staticmethod
+    def forward(ctx, inp):
+        ctx.save_for_backward(inp)
+        return log1p_func(inp)
 
 
 def log1p(A):
-    out = torch.empty_like(A)
-    N = A.numel()
-    if N == 0:
-        return out
-    A_flat = A.reshape(-1)
-    out_flat = out.reshape(-1)
-    BLOCK = 8192
-    grid = (triton.cdiv(N, BLOCK),)
-    _log1p_kernel[grid](A_flat, out_flat, N, BLOCK=BLOCK)
-    return out
+    if torch.is_grad_enabled() and A.requires_grad:
+        return _AscendLog1pFunction.apply(A)
+    return log1p_func(A)

@@ -80,7 +80,7 @@ def argmax_kernel_2(mid_value, mid_index, out, mid_size, BLOCK_MID: tl.constexpr
     index_val = tl.argmax(mid_val, axis=0)
     mid_index_ptrs = mid_index + index_val
     out_val = tl.load(mid_index_ptrs)
-    tl.store(out, out_val)
+    tl.store(out, out_val.to(tl.int64))
 
 
 @libentry()
@@ -108,9 +108,8 @@ def argmax_kernel_non_inner(
     # approaches 100%). Here the final cross-n step uses two index-free reductions: tl.max for the column maximum,
     # tl.min for the smallest n among ties, consistent with torch's first-maximum semantics.
     #
-    # Use int32 for indices: on GCU400, a "computed int64 vector" (result of tl.where / tl.full)
-    # is stored with int32 stride, so the kernel emits only int32 and the host side widens it to int64.
-    # Keep element offsets in int32 as well (N*K <= 2^31) to avoid int64 vector arithmetic.
+    # Keep indices in int32 and widen to int64 only at store time; element offsets stay in
+    # int32 as well (N*K <= 2^31) to avoid int64 vector arithmetic.
     pid = ext.program_id(0)
     num_k_tile = (K + TILE_K - 1) // TILE_K
     pid_m = pid // num_k_tile
@@ -145,7 +144,7 @@ def argmax_kernel_non_inner(
 
     tl.store(
         out_index + pid_m.to(tl.int64) * K + k_offset.to(tl.int64),
-        argmax_values,
+        argmax_values.to(tl.int64),
         mask=k_mask,
     )
 
@@ -200,7 +199,7 @@ def argmax_kernel_inner(
 
     row_max = tl.max(max_values, 1)
     first_index = tl.min(tl.where(max_values == row_max[:, None], argmax_values, N), 1)
-    tl.store(out_index + row, first_index.to(tl.int32), mask=row_mask)
+    tl.store(out_index + row, first_index.to(tl.int64), mask=row_mask)
 
 
 @libentry()
@@ -241,7 +240,7 @@ def argmax_kernel_inner_row(
 
     row_max = tl.max(max_values, 0)
     first_index = tl.min(tl.where(max_values == row_max, argmax_values, N), 0)
-    tl.store(out_index + pid, first_index.to(tl.int32))
+    tl.store(out_index + pid, first_index.to(tl.int64))
 
 
 def _non_inner_config(k, n):
@@ -291,11 +290,13 @@ def _inner_config(n, m):
         # scanning
         # so it is slower instead (measured 20.6us vs 14.9us). Fall back to "one CTA per row + 4 warps",
         # so grid == M fills all 48 CTA slots; the gain comes from CTA-level parallelism rather than tile width.
-        return 1, min(4096, max(64, n_pow2)), 2, 4
+        # For a tiny reduction width one warp already covers the row, so drop to a single warp to cut launch cost.
+        num_warps = 1 if n_pow2 <= 128 else 4
+        return 1, min(4096, max(64, n_pow2)), 2, num_warps
     tile_n = min(512, max(64, n_pow2 // 2))
     block_m = min(256, max(1, 16384 // tile_n))
     block_m = min(block_m, max(1, triton.next_power_of_2(m) // 4))
-    return block_m, tile_n, 1, 1
+    return block_m, tile_n, 1, 2
 
 
 def argmax(inp, dim=None, keepdim=False, *, dtype=None):
@@ -322,9 +323,9 @@ def argmax(inp, dim=None, keepdim=False, *, dtype=None):
             shape = list(inp.shape)
             for i in range(0, inp.dim()):
                 shape[i] = 1
-            out = torch.empty(shape, dtype=torch.int32, device=inp.device)
+            out = torch.empty(shape, dtype=torch.int64, device=inp.device)
         else:
-            out = torch.empty([], dtype=torch.int32, device=inp.device)
+            out = torch.empty([], dtype=torch.int64, device=inp.device)
 
         with torch_device_fn.device(inp.device):
             argmax_kernel_flat[(grid_size, 1, 1)](
@@ -338,7 +339,7 @@ def argmax(inp, dim=None, keepdim=False, *, dtype=None):
                 num_warps=num_warps,
             )
             argmax_kernel_2[(1, 1, 1)](mid_value, mid_index, out, grid_size, block_mid)
-        return out.to(torch.int64)
+        return out
     else:
         assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
         shape = inp.shape
@@ -358,9 +359,8 @@ def argmax(inp, dim=None, keepdim=False, *, dtype=None):
 
         shape_list = list(shape)
         shape_list[dim] = 1
-        # Both kernels write only int32 indices (see in-kernel notes: on GCU400 a "computed
-        # int64 vector" is stored with int32 stride); the host side widens all of them to int64.
-        out_index = torch.empty(shape_list, dtype=torch.int32, device=inp.device)
+        # Both kernels write int64 indices directly (no host-side cast kernel).
+        out_index = torch.empty(shape_list, dtype=torch.int64, device=inp.device)
 
         with torch_device_fn.device(inp.device):
             if K > 1:
@@ -406,7 +406,6 @@ def argmax(inp, dim=None, keepdim=False, *, dtype=None):
                         num_stages_inner,
                         num_warps=num_warps_inner,
                     )
-        out_index = out_index.to(torch.int64)
         if not keepdim:
             out_index = torch.squeeze(out_index, dim)
         return out_index
