@@ -14,6 +14,7 @@
 
 import random
 import time
+from contextlib import contextmanager
 
 import pytest
 import torch
@@ -167,16 +168,39 @@ def test_operator_contract_cumsum_empty_scalar_and_chunks(shape, dim):
     )
 
 
+@contextmanager
+def _registered_cumsum(caplog, expected_calls):
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=lib, include=["cumsum"])
+        assert "cumsum" in flag_gems.all_registered_keys()
+        with caplog.at_level("DEBUG", logger="flag_gems.ops.cumsum"):
+            start = len(caplog.records)
+            yield
+        # An ATen result alone could come from the native kernel.
+        assert (
+            sum(
+                record.name == "flag_gems.ops.cumsum"
+                and record.getMessage() == "GEMS CUMSUM"
+                for record in caplog.records[start:]
+            )
+            == expected_calls
+        )
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
+
+
 @pytest.mark.cumsum
 @pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="MUSA scan fast path")
 @pytest.mark.parametrize("rows,columns", [(17, 3), (513, 48), (4096, 17), (4097, 17)])
-def test_mthreads_cumsum_dense_transpose_output_layout(rows, columns):
+def test_mthreads_cumsum_dense_transpose_output_layout(rows, columns, caplog):
     storage = (torch.arange(columns * rows + 1, dtype=torch.float32) % 31) / 16
     host = storage[1:].view(columns, rows).T
     x = storage.to(flag_gems.device)[1:].view(columns, rows).T
     assert x.stride() == host.stride()
-    with flag_gems.use_gems(include=["cumsum"]):
-        assert "cumsum" in flag_gems.all_registered_keys()
+    with _registered_cumsum(caplog, expected_calls=1):
         result = torch.ops.aten.cumsum.default(x, -2)
     ref = torch.cumsum(host, -2)
     assert result.is_contiguous() and result.stride() == ref.stride()
@@ -188,11 +212,10 @@ def test_mthreads_cumsum_dense_transpose_output_layout(rows, columns):
 @pytest.mark.parametrize(
     "shape,dim", [((16, 257), 1), ((2, 16385), -1), ((4097, 3), 0)]
 )
-def test_mthreads_cumsum_int32_widened_loads(shape, dim):
+def test_mthreads_cumsum_int32_widened_loads(shape, dim, caplog):
     host = torch.full(shape, 2**30, dtype=torch.int32)
     x = host.to(flag_gems.device)
-    with flag_gems.use_gems(include=["cumsum"]):
-        assert "cumsum" in flag_gems.all_registered_keys()
+    with _registered_cumsum(caplog, expected_calls=2):
         default = torch.ops.aten.cumsum.default(x, dim)
         explicit = torch.ops.aten.cumsum.default(x, dim, dtype=torch.int64)
     ref = torch.cumsum(host, dim, dtype=torch.int64)
