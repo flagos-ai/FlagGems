@@ -18,6 +18,7 @@ import torch
 
 from flag_gems.ops.im2col import im2col
 from flag_gems.ops.slow_conv_transpose3d import slow_conv_transpose3d
+from flag_gems.ops.stack import stack
 
 logger = logging.getLogger(__name__)
 
@@ -77,9 +78,19 @@ def slow_conv_dilated3d_backward(
     xp = torch.zeros(n, ci, d + 2 * pd, h, w, dtype=input.dtype, device=input.device)
     xp[:, :, pd : pd + d] = input
 
-    cols = torch.empty(
-        n, ci, kd, kh, kw, do, ho, wo, dtype=input.dtype, device=input.device
-    )
+    # fp16/bf16 accumulate the cross-product in fp32; wider dtypes keep their
+    # own precision.
+    if input.dtype in (torch.float16, torch.bfloat16):
+        acc_dtype = torch.float32
+    else:
+        acc_dtype = input.dtype
+    g_flat = grad_output.reshape(n, grad_output.size(1), do * ho * wo).to(acc_dtype)
+
+    # Accumulate one depth tap at a time instead of assembling a large
+    # preallocated im2col buffer. Besides using less memory, this avoids
+    # intermediate buffers whose contents depend on every strided copy having
+    # completed before the matmul reads them.
+    gw_taps = []
     for i in range(kd):
         # depth slice for tap i: positions do * sd + i * dd in the padded array
         sl = xp[:, :, i * dd : i * dd + sd * (do - 1) + 1 : sd]
@@ -91,25 +102,14 @@ def slow_conv_dilated3d_backward(
             padding=[ph, pw],
             stride=[sh, sw],
         )
-        # (n*do, ci*kh*kw, ho*wo) -> (n, ci, kh, kw, do, ho, wo)
+        # (n*do, ci*kh*kw, ho*wo) -> (n, ci*kh*kw, do*ho*wo)
         c = c.view(n, do, ci, kh, kw, ho, wo).permute(0, 2, 3, 4, 1, 5, 6)
-        cols[:, :, i] = c
+        c = c.reshape(n, ci * kh * kw, do * ho * wo).to(acc_dtype)
+        gw_taps.append(g_flat @ c.transpose(1, 2))
 
-    # fp16/bf16 accumulate the cross-product in fp32; wider dtypes keep their
-    # own precision.
-    if input.dtype in (torch.float16, torch.bfloat16):
-        acc_dtype = torch.float32
-    else:
-        acc_dtype = input.dtype
-    g_flat = grad_output.reshape(n, grad_output.size(1), do * ho * wo).to(acc_dtype)
-    cols_flat = cols.reshape(n, ci * kd * kh * kw, do * ho * wo).to(acc_dtype)
-    gw_flat = torch.zeros(
-        n, weight.size(0), ci * kd * kh * kw, dtype=acc_dtype, device=input.device
-    )
-    for b in range(n):
-        gw_flat[b] = (
-            g_flat[b].view(grad_output.size(1), do * ho * wo)
-            @ cols_flat[b].reshape(ci * kd * kh * kw, do * ho * wo).T
-        )
-    gw = gw_flat.sum(0).view(weight.shape).to(weight.dtype)
+    # stack -> (n, co, kd, ci*kh*kw), then reduce the batch and restore the
+    # (co, ci, kd, kh, kw) weight layout.
+    gw = stack(gw_taps, dim=2).sum(0)
+    gw = gw.view(weight.size(0), kd, ci, kh, kw).permute(0, 2, 1, 3, 4)
+    gw = gw.contiguous().to(weight.dtype)
     return gi, gw
