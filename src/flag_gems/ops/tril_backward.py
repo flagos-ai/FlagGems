@@ -145,8 +145,14 @@ def tril_backward(
 ) -> torch.Tensor:
     logger.debug("GEMS TRIL_BACKWARD")
     grad = grad_output
+    # The rank check has to come before the empty-tensor fast path: shapes like
+    # ``(5,)`` and ``(0,)`` have zero or too few elements for the kernel but are
+    # still invalid input, and ATen's ``tril`` rejects them with RuntimeError.
+    # ``(0, 3)`` has the required two dimensions and stays valid.
+    if grad.dim() < 2:
+        raise RuntimeError("tril: input tensor must have at least 2 dimensions")
     out = torch.empty(grad.shape, dtype=grad.dtype, device=grad.device)
-    if grad.numel() == 0 or grad.dim() < 2:
+    if grad.numel() == 0:
         return out
 
     d = grad.dim()

@@ -37,3 +37,131 @@ def test_tril_backward_noncontiguous(dtype):
     )
     res_grad = flag_gems.tril_backward(grad, x, 1)
     utils.gems_assert_close(res_grad, ref_grad, dtype)
+
+
+@pytest.mark.tril_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("diagonal", [-2, -1, 0, 1, 3])
+def test_tril_backward_empty(dtype, diagonal):
+    """Empty tensors with a valid rank keep returning an empty gradient."""
+    for shape in [(0, 3), (3, 0), (2, 0, 4)]:
+        grad = torch.empty(shape, dtype=dtype, device=flag_gems.device)
+        res_grad = flag_gems.tril_backward(grad, None, diagonal)
+        assert res_grad.shape == grad.shape
+        assert res_grad.dtype == dtype
+        assert res_grad.device == grad.device
+
+
+@pytest.mark.tril_backward
+@pytest.mark.parametrize("shape", [(5,), (0,)])
+def test_tril_backward_rejects_low_rank(shape):
+    """Too-few-dims input raises, before the empty-tensor fast path.
+
+    ``(0,)`` is the important case: its ``numel() == 0``, so a check that ran
+    after the empty shortcut would silently return an empty tensor instead of
+    matching ATen's ``tril`` contract.
+    """
+    grad = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    with pytest.raises(RuntimeError):
+        flag_gems.tril_backward(grad, None, 0)
+
+
+@pytest.mark.tril_backward
+def test_tril_backward_wired_into_autograd():
+    """``torch.tril(...).backward()`` must reach the FlagGems Triton kernel.
+
+    ``aten::tril`` has no ``tril_backward`` schema, so the only way the new
+    kernel can run for a real user call is through the autograd fallthrough
+    registration plus the ``TrilFunction`` wrapper in ``flag_gems.ops.tril``.
+    Two forms of proof are asserted: the ``grad_fn`` name (which is
+    ``TrilBackward0`` when the wiring is missing) and a launch counter on the
+    Triton kernel itself.
+    """
+    import sys
+
+    tb = sys.modules["flag_gems.ops.tril_backward"]
+    launches = []
+
+    class _Spy:
+        # Triton exposes the kernel as ``kernel[grid](...)``; count and delegate.
+        def __getitem__(self, grid):
+            def run(*args, **kwargs):
+                launches.append(grid)
+                return real[grid](*args, **kwargs)
+
+            return run
+
+    x = torch.randn((32, 48), dtype=torch.float32, device=flag_gems.device)
+    grad = torch.randn_like(x)
+    # The reference has to be taken *before* ``only_enable``: that call
+    # registers the kernel for the CPU key as well, so a CPU ``torch.tril``
+    # inside the block would no longer have an autograd formula.
+    ref_x = utils.to_reference(x.detach().clone()).requires_grad_()
+    (ref_dx,) = torch.autograd.grad(
+        torch.tril(ref_x, 1), (ref_x,), (utils.to_reference(grad),)
+    )
+
+    real = tb._tril_backward_kernel
+    tb._tril_backward_kernel = _Spy()
+    try:
+        lib = torch.library.Library("aten", "IMPL")
+        try:
+            flag_gems.only_enable(lib=lib, include=["tril"])
+            inp = x.clone().requires_grad_()
+            out = torch.tril(inp, 1)
+            assert type(out.grad_fn).__name__ == "TrilFunctionBackward", type(
+                out.grad_fn
+            ).__name__
+            (dx,) = torch.autograd.grad(out, (inp,), (grad,))
+        finally:
+            lib._destroy()
+    finally:
+        tb._tril_backward_kernel = real
+
+    assert launches, "tril_backward Triton kernel was never launched"
+    assert dx.dtype == torch.float32
+    assert dx.shape == x.shape
+    assert dx.device == x.device
+    utils.gems_assert_close(dx, ref_dx, torch.float32)
+
+
+@pytest.mark.tril_backward
+@pytest.mark.parametrize("diagonal", [-3, -1, 0, 2, 5])
+def test_tril_backward_wired_into_autograd_diagonal(diagonal):
+    """The wired backward must see the forward's ``diagonal`` argument."""
+    import sys
+
+    tb = sys.modules["flag_gems.ops.tril_backward"]
+    launches = []
+
+    class _Spy:
+        def __getitem__(self, grid):
+            def run(*args, **kwargs):
+                launches.append(grid)
+                return real[grid](*args, **kwargs)
+
+            return run
+
+    x = torch.randn((11, 13), dtype=torch.float32, device=flag_gems.device)
+    grad = torch.randn_like(x)
+    ref_x = utils.to_reference(x.detach().clone()).requires_grad_()
+    (ref_dx,) = torch.autograd.grad(
+        torch.tril(ref_x, diagonal), (ref_x,), (utils.to_reference(grad),)
+    )
+
+    real = tb._tril_backward_kernel
+    tb._tril_backward_kernel = _Spy()
+    try:
+        lib = torch.library.Library("aten", "IMPL")
+        try:
+            flag_gems.only_enable(lib=lib, include=["tril"])
+            inp = x.clone().requires_grad_()
+            out = torch.tril(inp, diagonal)
+            (dx,) = torch.autograd.grad(out, (inp,), (grad,))
+        finally:
+            lib._destroy()
+    finally:
+        tb._tril_backward_kernel = real
+
+    assert launches, "tril_backward Triton kernel was never launched"
+    utils.gems_assert_close(dx, ref_dx, torch.float32)

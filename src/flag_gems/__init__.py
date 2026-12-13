@@ -2808,7 +2808,17 @@ _FULL_CONFIG = (
     ("trapz.dx", trapz),
     ("triangular_solve", triangular_solve),
     ("triangular_solve.X", triangular_solve_out),
-    ("tril", tril),
+    # Autograd fallthrough: ``aten::tril`` has no standalone ``tril_backward``
+    # schema, so the gradient is owned by ``TrilFunction`` in
+    # ``flag_gems.ops.tril``. Without the fallthrough the Autograd key wins over
+    # the device key and ``torch.tril(...).backward()`` re-enters ATen's
+    # ``TrilBackward0`` instead of the Triton ``tril_backward`` kernel.
+    (
+        "tril",
+        tril,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("tril.out", tril_out),
     ("tril_", tril_),
     ("tril_indices", tril_indices),
