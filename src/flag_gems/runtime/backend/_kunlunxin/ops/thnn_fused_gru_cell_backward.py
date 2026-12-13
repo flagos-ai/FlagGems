@@ -763,7 +763,9 @@ def _thnn_fused_gru_cell_backward(
         # The bias fold writes the second bias through the first bias's tail,
         # so these views have to stay adjacent in the split order above.
         if not _adjacent(grad_input_gates, grad_hidden_gates):
-            raise RuntimeError("grad_input_gates and grad_hidden_gates must be adjacent")
+            raise RuntimeError(
+                "grad_input_gates and grad_hidden_gates must be adjacent"
+            )
         if not _adjacent(grad_input_bias, grad_hidden_bias):
             raise RuntimeError("grad_input_bias and grad_hidden_bias must be adjacent")
     else:
