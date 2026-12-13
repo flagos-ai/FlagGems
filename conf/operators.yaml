@@ -10163,7 +10163,7 @@ ops:
   kind:
   - LinearAlg
   stages:
-  - alpha: '5.5'
+  - alpha: '5.6'
 - id: ger
   description: 'Outer product of two 1-D tensors: out[i, j] = self[i] * vec2[j].
 
