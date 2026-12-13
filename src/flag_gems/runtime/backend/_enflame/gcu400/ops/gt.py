@@ -87,6 +87,7 @@ _LOW_N = 2**20
 _BIG_N = 2**28
 _INT32_SAFE_LIMIT = 0x7FFFFFFF
 _GS_CAP = 48
+_GS_INPLACE_CAP = 48
 _F16_GS_N = 2**22
 _F16_GS_BIG_N = 2**25
 _F32_GS_N = 2**21
@@ -204,17 +205,55 @@ def _gt_cmp_scalar_ilv_kernel(A, OUT, N, Y, BLOCK: tl.constexpr, NS: tl.constexp
         tl.store(OUT + off, r.to(OUT.dtype.element_ty))
 
 
-def _gt_cmp_run(A, B, out):
+def _gt_cmp_run(A, B, out, inplace=False):
     """Launch the tuned comparison kernel; False falls back to pointwise."""
     n = A.numel()
     if n < _SMALL_N:
+        if inplace and n > 0:
+            # A single-CTA tile avoids the pointwise staging buffer (bool
+            # scratch + copy back) and its host dispatch cost at the floor.
+            block = max(32, triton.next_power_of_2(n))
+            _launch_with_retry(
+                lambda: _gt_cmp_kernel[(1,)](
+                    A,
+                    B,
+                    out,
+                    n,
+                    BLOCK=block,
+                    EVEN_N=(n % block == 0),
+                    num_warps=4,
+                )
+            )
+            return True
         return False
     if A.dtype == torch.float32:
         if n >= _BIG_N:
             # The pointwise path is the fastest tier for fp32 at the largest
-            # shapes (L600 2^30 probe: pointwise 3.725 ms < gs48 3.794 ms,
-            # native 3.777 ms); fp16/bf16 prefer the grid-stride kernels there.
-            return False
+            # shapes with a bool output (L600 2^30 probe: pointwise 3.725 ms <
+            # gs48 3.794 ms, native 3.777 ms); fp16/bf16 prefer the
+            # grid-stride kernels there.
+            if not inplace:
+                return False
+            # In-place fp32 writes the full 4-byte result back into A, so the
+            # bool-out profile above does not apply; the 24-CTA grid-stride
+            # chunked kernel stays ahead of pointwise at the wall.
+            if n > _INT32_SAFE_LIMIT:
+                return False
+            chunk = 65536
+            _launch_with_retry(
+                lambda: _gt_cmp_gs_kernel[(_GS_INPLACE_CAP,)](
+                    A,
+                    B,
+                    out,
+                    n,
+                    CHUNK=chunk,
+                    CAP=_GS_INPLACE_CAP,
+                    EVEN_N=(n % chunk == 0),
+                    num_warps=4,
+                    num_stages=1,
+                )
+            )
+            return True
         if n >= _F32_GS_N:
             if n > _INT32_SAFE_LIMIT:
                 return False
@@ -249,7 +288,7 @@ def _gt_cmp_run(A, B, out):
                     CAP=_GS_CAP,
                     EVEN_N=(n % chunk == 0),
                     num_warps=4,
-                    num_stages=2,
+                    num_stages=1 if n >= _F16_GS_BIG_N else 2,
                 )
             )
             return True
@@ -388,10 +427,24 @@ def gt_scalar(A, B):
     return gt_func_scalar(A, B)
 
 
-def gt_tensor_(A, B):
-    logger.debug("GEMS_ENFLAME GT_TENSOR_")
-    if A.device != B.device:
-        B = B.to(A.device)
+def _gt_check_inplace_leaf(A):
+    if not A.requires_grad:
+        return
+    if A.is_leaf:
+        raise RuntimeError(
+            "a leaf Variable that requires grad is being used in an in-place operation"
+        )
+    base = A._base
+    if base is not None and base.is_leaf and base.requires_grad:
+        raise RuntimeError(
+            "a view of a leaf Variable that requires grad is being used in an in-place operation"
+        )
+
+
+def _gt_write_inplace_tensor(A, B):
+    # Strided receivers go through a contiguous staging buffer: the pointwise
+    # block-pointer write-back can miscompute lanes of a strided out0. The
+    # staging copy uses ``.data`` so it does not bump A's version counter.
     if (
         A.dtype == B.dtype
         and A.dtype in _FLOAT_DTYPES
@@ -399,14 +452,92 @@ def gt_tensor_(A, B):
         and A.is_contiguous()
         and B.is_contiguous()
     ):
-        if _gt_cmp_run(A, B, A):
-            return A
-    return gt_func(A, B, out0=A)
+        if _gt_cmp_run(A, B, A, inplace=True):
+            return
+    staging = torch.empty_like(A, memory_format=torch.contiguous_format)
+    if staging.numel() != 0:
+        gt_func(A, B, out0=staging)
+        A.data.copy_(staging)
+
+
+def _gt_write_inplace_scalar(A, B):
+    if isinstance(B, (int, float)) and A.dtype in _FLOAT_DTYPES and A.is_contiguous():
+        if _gt_scalar_launch(A, A, A.numel(), float(B), inplace=True):
+            return
+    staging = torch.empty_like(A, memory_format=torch.contiguous_format)
+    if staging.numel() != 0:
+        gt_func_scalar(A, B, out0=staging)
+        A.data.copy_(staging)
+
+
+_ZERO_GRAD_CACHE = {}
+
+
+def _zero_grad(shape, dtype, device):
+    key = (tuple(shape), dtype, device)
+    zero = _ZERO_GRAD_CACHE.get(key)
+    if zero is None:
+        zero = torch.zeros(shape, dtype=dtype, device=device)
+        _ZERO_GRAD_CACHE[key] = zero
+    return zero
+
+
+class _GtInplaceTensor(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, A, B):
+        ctx.mark_dirty(A)
+        _gt_write_inplace_tensor(A, B)
+        ctx.save_for_backward(B)
+        return A
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        (B,) = ctx.saved_tensors
+        grad_a = (
+            _zero_grad(grad_out.shape, grad_out.dtype, grad_out.device)
+            if grad_out is not None
+            else None
+        )
+        return grad_a, _zero_grad(B.shape, B.dtype, B.device)
+
+
+class _GtInplaceScalar(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, A, B):
+        ctx.mark_dirty(A)
+        _gt_write_inplace_scalar(A, B)
+        return A
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        if grad_out is not None:
+            grad_a = _zero_grad(grad_out.shape, grad_out.dtype, grad_out.device)
+        else:
+            grad_a = None
+        return grad_a, None
+
+
+def gt_tensor_(A, B):
+    logger.debug("GEMS_ENFLAME GT_TENSOR_")
+    if A.device != B.device:
+        B = B.to(A.device)
+    grad_enabled = torch.is_grad_enabled()
+    if grad_enabled:
+        _gt_check_inplace_leaf(A)
+    if grad_enabled and (A.requires_grad or B.requires_grad):
+        return _GtInplaceTensor.apply(A, B)
+    _gt_write_inplace_tensor(A, B)
+    torch.autograd.graph.increment_version(A)
+    return A
 
 
 def gt_scalar_(A, B):
     logger.debug("GEMS_ENFLAME GT_SCALAR_ ")
-    if isinstance(B, (int, float)) and A.dtype in _FLOAT_DTYPES and A.is_contiguous():
-        if _gt_scalar_launch(A, A, A.numel(), float(B), inplace=True):
-            return A
-    return gt_func_scalar(A, B, out0=A)
+    grad_enabled = torch.is_grad_enabled()
+    if grad_enabled:
+        _gt_check_inplace_leaf(A)
+    if grad_enabled and A.requires_grad:
+        return _GtInplaceScalar.apply(A, B)
+    _gt_write_inplace_scalar(A, B)
+    torch.autograd.graph.increment_version(A)
+    return A

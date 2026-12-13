@@ -36,13 +36,8 @@ def sym_size(A: torch.Tensor):
 
     Returns:
         list of integers representing the tensor shape
-
-    Note:
-        Pure metadata operator with no device-side compute, so the end-to-end cost is almost
-        entirely Python dispatch; ``logger.debug`` is therefore deliberately omitted (measured
-        ~190ns/call: 446ns -> 257ns, -42%, below the ~2.1us do_bench noise floor).
     """
-    return list(A.shape)
+    return [*A.shape]
 
 
 def sym_size_int(A: torch.Tensor, dim: int):
@@ -50,10 +45,5 @@ def sym_size_int(A: torch.Tensor, dim: int):
 
     Matches the ``aten::sym_size.int`` overload
     (``Tensor self, int dim`` -> ``SymInt``).
-
-    Note:
-    logger.debug("GEMS_ENFLAME SYM_SIZE_INT")
-        Same as ``sym_size``: no device compute, so ``logger.debug`` is dropped to cut dispatch
-        overhead. ``A.shape[dim]`` natively accepts a negative dim, no normalization needed.
     """
     return A.shape[dim]

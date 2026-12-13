@@ -142,6 +142,7 @@ def _upsample_bicubic2d_backward_axis(
     COPY: tl.constexpr,
     INDEX64: tl.constexpr,
     BLOCK: tl.constexpr,
+    CLAMP_LOAD: tl.constexpr = False,
 ):
     itype: tl.constexpr = tl.int64 if INDEX64 else tl.int32
     offset = tl.program_id(0).to(itype) * BLOCK + tl.arange(0, BLOCK)
@@ -152,14 +153,30 @@ def _upsample_bicubic2d_backward_axis(
     n = offset // (W * H * C)
     destination_offset = n * D0 + c * D1 + y * D2 + x * D3
     if COPY:
-        value = tl.load(
-            source + n * S0 + c * S1 + y * S2 + x * S3, mask=valid, other=0.0
-        )
+        if CLAMP_LOAD:
+            # Same XPU predicate-drop workaround for the streaming copy: read
+            # through a clamped index and keep the store predicate.
+            clamped = tl.minimum(offset, numel - 1)
+            cx = clamped % W
+            cy = clamped // W % H
+            cc = clamped // (W * H) % C
+            cn = clamped // (W * H * C)
+            value = tl.load(source + cn * S0 + cc * S1 + cy * S2 + cx * S3)
+        else:
+            value = tl.load(
+                source + n * S0 + c * S1 + y * S2 + x * S3, mask=valid, other=0.0
+            )
         tl.store(destination + destination_offset, value, mask=valid)
     else:
         dtype: tl.constexpr = tl.float64 if FP64 else tl.float32
         index = x if X_AXIS else y
-        start, end = _cubic_contributors(index, INPUT, OUTPUT, SCALE, ALIGN, FP64)
+        if CLAMP_LOAD:
+            # TritonXPUOffsetAnalysis rejects fp64 coordinate math on this
+            # backend, so the (deliberately widened) contributor window is
+            # derived in fp32 there; weights and accumulation keep FP64.
+            start, end = _cubic_contributors(index, INPUT, OUTPUT, SCALE, ALIGN, False)
+        else:
+            start, end = _cubic_contributors(index, INPUT, OUTPUT, SCALE, ALIGN, FP64)
         count = tl.max(tl.where(valid, end - start, 0), 0)
         acc = tl.full((BLOCK,), 0.0, dtype)
         if X_AXIS:
@@ -168,16 +185,33 @@ def _upsample_bicubic2d_backward_axis(
         else:
             source_base = n * S0 + c * S1 + x * S3
             stride: tl.constexpr = S2
+        if CLAMP_LOAD:
+            # The XPU lowering drops per-lane load predicates. Keep every
+            # address in bounds, load densely, then zero the masked lanes.
+            n_lane = tl.where(valid, n, 0)
+            c_lane = tl.where(valid, c, 0)
+            if X_AXIS:
+                y_lane = tl.where(valid, y, 0)
+                source_base = n_lane * S0 + c_lane * S1 + y_lane * S2
+            else:
+                x_lane = tl.where(valid, x, 0)
+                source_base = n_lane * S0 + c_lane * S1 + x_lane * S3
         for contributor in range(count):
             output_index = start + contributor
             weight, touched, nonfinite_nan = _cubic_axis_weight(
                 index, output_index, INPUT, SCALE, ALIGN, FP64
             )
-            value = tl.load(
-                source + source_base + output_index * stride,
-                mask=valid & (output_index < end) & touched,
-                other=0.0,
-            ).to(dtype)
+            inside = valid & (output_index < end) & touched
+            if CLAMP_LOAD:
+                load_index = tl.minimum(tl.maximum(output_index, 0), OUTPUT - 1)
+                value = tl.load(source + source_base + load_index * stride)
+                value = tl.where(inside, value, 0.0).to(dtype)
+            else:
+                value = tl.load(
+                    source + source_base + output_index * stride,
+                    mask=inside,
+                    other=0.0,
+                ).to(dtype)
             contribution = value * weight
             contribution = tl.where(
                 nonfinite_nan & (tl.abs(value) == float("inf")),
@@ -634,6 +668,16 @@ def _upsample_bicubic2d_backward_impl(
     fp64 = grad_output.dtype == torch.float64
     copy = ih == oh and iw == ow
     block = 1024 if copy and device.vendor_name == "mthreads" else 128
+    # The copy path is streaming-bound and wants wide tiles; the two axis
+    # passes gather per lane and prefer a mid-size tile (measured on P800:
+    # 8192 for the copy path and 512 for the axis passes).
+    axis_block = block
+    if device.vendor_name == "kunlunxin":
+        block = 8192
+        # Latency-bound small tiles need more CTAs; wide tiles only pay off
+        # once the grid can fill the 8 SMs many times over.
+        work = max(n * c * oh * iw, grad_input.numel())
+        axis_block = 512 if work > 16384 else 128
     # Address bounds use elements, as do Triton pointer offsets. Keep the full-width
     # path for large strided views and large coordinate/index ranges.
     address_bound = max(
@@ -761,6 +805,7 @@ def _upsample_bicubic2d_backward_impl(
                 True,
                 index64,
                 block,
+                CLAMP_LOAD=device.vendor_name == "kunlunxin",
                 enable_fp_fusion=False,
             )
         elif (
@@ -932,7 +977,8 @@ def _upsample_bicubic2d_backward_impl(
                         enable_fp_fusion=False,
                     )
         elif (
-            not fp64
+            device.vendor_name != "kunlunxin"
+            and not fp64
             and grad_input.numel() <= 16384
             and _max_contributors(ih, oh, sh, align_corners)
             * _max_contributors(iw, ow, sw, align_corners)
@@ -974,8 +1020,11 @@ def _upsample_bicubic2d_backward_impl(
                 device=grad_output.device,
                 dtype=torch.float64 if fp64 else torch.float32,
             )
+            # Kunlunxin drops per-lane load predicates, so the two axis passes
+            # clamp their addresses and mask the loaded values instead.
+            clamp_load = device.vendor_name == "kunlunxin"
             _upsample_bicubic2d_backward_axis[
-                (triton.cdiv(intermediate.numel(), block),)
+                (triton.cdiv(intermediate.numel(), axis_block),)
             ](
                 grad_output,
                 intermediate,
@@ -993,11 +1042,12 @@ def _upsample_bicubic2d_backward_impl(
                 fp64,
                 False,
                 index64,
-                block,
+                axis_block,
+                CLAMP_LOAD=clamp_load,
                 enable_fp_fusion=False,
             )
             _upsample_bicubic2d_backward_axis[
-                (triton.cdiv(grad_input.numel(), block),)
+                (triton.cdiv(grad_input.numel(), axis_block),)
             ](
                 intermediate,
                 grad_input,
@@ -1015,7 +1065,8 @@ def _upsample_bicubic2d_backward_impl(
                 fp64,
                 False,
                 index64,
-                block,
+                axis_block,
+                CLAMP_LOAD=clamp_load,
                 enable_fp_fusion=False,
             )
     return grad_input

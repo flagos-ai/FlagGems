@@ -29,26 +29,38 @@ logger = logging.getLogger(__name__)
 MIN_NORMAL_F32 = 1.17549435e-38
 # Largest value less than 1.0 to avoid log(1)=0 edge (though harmless)
 MAX_U_F32 = 0.99999994  # nextafter(1.0, 0.0) in float32
+# Largest BLOCK among the autotune configs below. A launch grid rounds N up to
+# whole programs and the masked tail lanes still draw from the philox stream, so
+# a call may consume up to one extra program's worth of counters. The generator
+# offset has to reserve at least what the kernel consumes, otherwise the next
+# call replays part of this call's random stream. See Issue #7162 / PR #8141.
+MAX_BLOCK = 2048
 
 
 @triton.jit
 def safe_fast_log(x):
-    # Construct FP32 constants matching x's dtype
-    min_normal = x * 0.0 + 1.17549435e-38
+    # Degree-5 minimax fit for ln(1+t) on [0, 1), same as the generic
+    # implementation. The previous truncated series
+    # (m1*(1 + m1*(-1/2 + m1*(1/3 - m1/4)))) diverges near m1 ~ 0.8: it gave
+    # ln(1.81) ~ 0.55 instead of 0.593, so y = -ln(u) never fell below ~0.11
+    # and the exponential lower tail was missing (P(X<=0.1) measured 0.0).
+    min_normal = (x * 0.0 + tl.full((), 1.17549435e-38, tl.float32)).to(tl.float32)
     max_u = x * 0.0 + 0.99999994
 
     x = tl.minimum(tl.maximum(x, min_normal), max_u)
 
     bits = x.to(tl.int32, bitcast=True)
     exponent = (bits >> 23) - 127
-    # mantissa = (bits & 0x7FFFFF).to(tl.float32) * (1.0 / (1 << 23)) + 1.0
-    mantissa = (bits & 0x7FFFFF).to(tl.float32) * (1.0 / 8388608) + 1.0
+    mantissa = (bits & 0x7FFFFF).to(tl.float32) * (1.0 / 8388608.0) + 1.0
 
-    m1 = mantissa - 1.0
-    log_m = m1 * (1.0 + m1 * (-0.5 + m1 * (0.3333333333 - m1 * 0.25)))
-    log_val = log_m + exponent.to(tl.float32) * 0.6931471805599453
-
-    return log_val
+    t = mantissa - 1.0
+    p = 3.0102415366e-02
+    p = p * t - 1.3011859043e-01
+    p = p * t + 2.8330324636e-01
+    p = p * t - 4.8915625549e-01
+    p = p * t + 9.9901031459e-01
+    p = p * t
+    return p + exponent.to(tl.float32) * 0.6931471805599453
 
 
 # ===== Kernel with constexpr switch =====
@@ -147,7 +159,9 @@ def exponential_(x, lambd: float = 1.0, *, generator=None):
     grid_fn = lambda meta: (triton.cdiv(N, meta["BLOCK"] * UNROLL),)
     # (TODO) Using Triton autotuner makes kernel parameters opaque to the caller,
     # hence we cannot obtain the per thread offset as in Pytorch.
-    increment = triton.cdiv(N, UNROLL)
+    # Each launched program draws BLOCK counters; reserve the rounded-up tail
+    # program too, or the next call replays part of this call's stream.
+    increment = triton.cdiv(N, UNROLL) + MAX_BLOCK
     philox_seed, philox_offset = philox_backend_seed_offset(
         increment, generator=generator
     )

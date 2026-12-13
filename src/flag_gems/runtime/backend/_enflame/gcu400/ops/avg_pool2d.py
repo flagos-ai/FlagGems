@@ -72,6 +72,8 @@ def avg_pool2d_forward_kernel(
     P: tl.constexpr,
     BLOCK_OH: tl.constexpr,
     BLOCK_OW: tl.constexpr,
+    FLAT: tl.constexpr,
+    BLOCK_FLAT: tl.constexpr,
 ):
     """Plane-batched sliding-window forward.
 
@@ -86,62 +88,86 @@ def avg_pool2d_forward_kernel(
     """
     pid = tl.program_id(0)
     num_progs = tl.num_programs(0)
-    ps_in = IH * IW
-    ps_out = OH * OW
-    rows = tl.arange(0, P * BLOCK_OH)
-    p_local = rows // BLOCK_OH
-    oh_local = rows - p_local * BLOCK_OH
-    cols = tl.arange(0, BLOCK_OW)
-    for unit in tl.range(pid, UNITS, num_progs):
-        wb = unit % OW_BLOCKS
-        rest = unit // OW_BLOCKS
-        hb = rest % OH_BLOCKS
-        pb = rest // OH_BLOCKS
+    if FLAT:
+        # Flat k3s2p1 path: one output element per lane, full grid expansion.
+        offs = tl.arange(0, BLOCK_FLAT)
+        total = NC * OH * OW
+        ntiles = (total + BLOCK_FLAT - 1) // BLOCK_FLAT
+        for tile in tl.range(pid, ntiles, num_progs):
+            idx = tile * BLOCK_FLAT + offs
+            m = idx < total
+            ow = idx % OW
+            t = idx // OW
+            oh = t % OH
+            plane = t // OH
+            acc = tl.zeros((BLOCK_FLAT,), dtype=tl.float32)
+            for kh in range(KH):
+                h = oh * SH - PH + kh
+                h_ok = (h >= 0) & (h < IH) & m
+                row_base = plane * (IH * IW) + h * IW
+                for kw in range(KW):
+                    w = ow * SW - PW + kw
+                    w_ok = (w >= 0) & (w < IW)
+                    vals = tl.load(X + row_base + w, mask=h_ok & w_ok, other=0.0)
+                    acc += vals.to(tl.float32)
+            tl.store(Y + idx, (acc * INV_DIV).to(Y.dtype.element_ty), mask=m)
+    else:
+        ps_in = IH * IW
+        ps_out = OH * OW
+        rows = tl.arange(0, P * BLOCK_OH)
+        p_local = rows // BLOCK_OH
+        oh_local = rows - p_local * BLOCK_OH
+        cols = tl.arange(0, BLOCK_OW)
+        for unit in tl.range(pid, UNITS, num_progs):
+            wb = unit % OW_BLOCKS
+            rest = unit // OW_BLOCKS
+            hb = rest % OH_BLOCKS
+            pb = rest // OH_BLOCKS
 
-        plane = pb * P + p_local
-        oh = hb * BLOCK_OH + oh_local
-        ow = wb * BLOCK_OW + cols
+            plane = pb * P + p_local
+            oh = hb * BLOCK_OH + oh_local
+            ow = wb * BLOCK_OW + cols
 
-        row_ok = plane < NC
-        oh_ok = oh < OH
-        col_ok = ow < OW
-        out_ok = row_ok & oh_ok
+            row_ok = plane < NC
+            oh_ok = oh < OH
+            col_ok = ow < OW
+            out_ok = row_ok & oh_ok
 
-        acc = tl.zeros((P * BLOCK_OH, BLOCK_OW), dtype=tl.float32)
-        for kh in range(KH):
-            h_in = oh * SH - PH + kh
-            h_ok = (h_in >= 0) & (h_in < IH) & row_ok & oh_ok
-            # Scalar tensor base plus an integer offset tile keeps the load on
-            # the vectorized path; a pointer-vector base degrades to
-            # per-lane scalar loads on GCU400.
-            row_off = plane * ps_in + h_in * IW
-            for kw in range(KW):
-                w_in = ow * SW - PW + kw
-                w_ok = (w_in >= 0) & (w_in < IW) & col_ok
-                vals = tl.load(
-                    X + row_off[:, None] + w_in[None, :],
-                    mask=h_ok[:, None] & w_ok[None, :],
-                    other=0.0,
-                )
-                acc += vals.to(tl.float32)
+            acc = tl.zeros((P * BLOCK_OH, BLOCK_OW), dtype=tl.float32)
+            for kh in range(KH):
+                h_in = oh * SH - PH + kh
+                h_ok = (h_in >= 0) & (h_in < IH) & row_ok & oh_ok
+                # Scalar tensor base plus an integer offset tile keeps the load on
+                # the vectorized path; a pointer-vector base degrades to
+                # per-lane scalar loads on GCU400.
+                row_off = plane * ps_in + h_in * IW
+                for kw in range(KW):
+                    w_in = ow * SW - PW + kw
+                    w_ok = (w_in >= 0) & (w_in < IW) & col_ok
+                    vals = tl.load(
+                        X + row_off[:, None] + w_in[None, :],
+                        mask=h_ok[:, None] & w_ok[None, :],
+                        other=0.0,
+                    )
+                    acc += vals.to(tl.float32)
 
-        if UNIFORM_DIV:
-            out_vals = acc * INV_DIV
-        else:
-            # count_include_pad=False: analytic valid-element count per window
-            # (dilation is always 1), identical to the ATen divisor.
-            h0 = oh * SH - PH
-            w0 = ow * SW - PW
-            vh = tl.maximum(0, tl.minimum(IH, h0 + KH) - tl.maximum(0, h0))
-            vw = tl.maximum(0, tl.minimum(IW, w0 + KW) - tl.maximum(0, w0))
-            divisor = (vh[:, None] * vw[None, :]).to(tl.float32)
-            out_vals = tl.where(divisor != 0, acc / divisor, 0.0)
+            if UNIFORM_DIV:
+                out_vals = acc * INV_DIV
+            else:
+                # count_include_pad=False: analytic valid-element count per window
+                # (dilation is always 1), identical to the ATen divisor.
+                h0 = oh * SH - PH
+                w0 = ow * SW - PW
+                vh = tl.maximum(0, tl.minimum(IH, h0 + KH) - tl.maximum(0, h0))
+                vw = tl.maximum(0, tl.minimum(IW, w0 + KW) - tl.maximum(0, w0))
+                divisor = (vh[:, None] * vw[None, :]).to(tl.float32)
+                out_vals = tl.where(divisor != 0, acc / divisor, 0.0)
 
-        tl.store(
-            Y + (plane * ps_out + oh * OW)[:, None] + ow[None, :],
-            out_vals.to(Y.dtype.element_ty),
-            mask=out_ok[:, None] & col_ok[None, :],
-        )
+            tl.store(
+                Y + (plane * ps_out + oh * OW)[:, None] + ow[None, :],
+                out_vals.to(Y.dtype.element_ty),
+                mask=out_ok[:, None] & col_ok[None, :],
+            )
 
 
 @libentry()
@@ -321,6 +347,47 @@ def avg_pool2d(
     if output.numel() == 0:
         return output
 
+    if (
+        kernel_h == 3
+        and kernel_w == 3
+        and stride_h == 2
+        and stride_w == 2
+        and padding_h == 1
+        and padding_w == 1
+        and count_include_pad
+        and divisor_override is None
+    ):
+        total = in_n * in_c * out_h * out_w
+        block_flat = 2048
+        nprog = min(triton.cdiv(total, block_flat), 65535)
+        avg_pool2d_forward_kernel[(nprog,)](
+            input,
+            output,
+            in_n * in_c,
+            in_h,
+            in_w,
+            out_h,
+            out_w,
+            0,
+            1,
+            1,
+            1.0 / (kernel_h * kernel_w),
+            KH=kernel_h,
+            KW=kernel_w,
+            SH=stride_h,
+            SW=stride_w,
+            PH=padding_h,
+            PW=padding_w,
+            UNIFORM_DIV=True,
+            P=1,
+            BLOCK_OH=1,
+            BLOCK_OW=1,
+            FLAT=True,
+            BLOCK_FLAT=block_flat,
+            num_warps=2,
+        )
+        return output
+
     if out_h * out_w >= POOL_FWD_BIG_PLANE_OUT:
         fwd_tile_limit = POOL_FWD_TILE_BIG
         fwd_warps = POOL_FWD_WARPS_BIG
@@ -357,6 +424,8 @@ def avg_pool2d(
         P=planes,
         BLOCK_OH=block_oh,
         BLOCK_OW=block_ow,
+        FLAT=False,
+        BLOCK_FLAT=1,
         num_warps=fwd_warps,
     )
 

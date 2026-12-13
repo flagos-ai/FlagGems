@@ -53,25 +53,15 @@ logger = logging.getLogger("flag_gems.ops.reshape_as")
 
 _current_device = getattr(torch_device_fn, "current_device", None)
 
-# Tile shape per element size, tuned on GCU400 (swept over BM x BN x num_warps
-# on 4096^2 fp16 / fp32 transposed sources). Each program moves the largest
-# tile that still fits the DSM budget (GCU needs ~4x the tile bytes, hardware
-# limit 917504 B, so 128 KB per tile is the sweet spot: 256x256 fp16, 256x128
-# fp32). Measured on the 4096^2 fp16 transpose: 128x256 @1 warp 349us vs 64x256
-# 371us vs 64x256 @4 warps 791us, against 343us for aten. The remaining entries
-# are size fallbacks used when the wide tile cannot fit the 255-entry grid.y /
-# grid.z limits.
-_TILE_CANDIDATES_BY_ELEMENT_SIZE = {
-    1: ((128, 256), (256, 128), (64, 256), (64, 64), (32, 64), (16, 64)),
-    2: ((128, 256), (256, 256), (64, 256), (64, 64), (32, 64), (16, 64)),
-    4: ((256, 128), (128, 256), (128, 128), (64, 256), (64, 64), (32, 64), (16, 64)),
-    8: ((128, 64), (64, 128), (64, 64), (32, 32), (16, 32)),
-}
-_DEFAULT_TILE_CANDIDATES = ((128, 256), (64, 256), (64, 64), (32, 64), (16, 64))
-# One warp per program measured fastest for every dtype (a second warp costs
-# ~2-25% on the transposed store, four warps ~35-230%).
-_TILE_NUM_WARPS_BY_ELEMENT_SIZE = {1: 1, 2: 1, 4: 1, 8: 1}
-_DEFAULT_TILE_NUM_WARPS = 1
+# DSM staging budget per transposed tile: GCU400 copies each tile through DSM
+# at ~4x its size against a 917504 B limit, so 256 KB is the largest that fits.
+_TILE_BYTES = 262144
+_TILE_NUM_WARPS = 1
+
+# Below this element count a transpose copy is launch bound, so a single wide
+# tile wins; at or above it the peak needs enough programs to fill the SMs.
+_PARALLEL_BYTES = 1 << 18
+_MIN_PROGRAMS = 16
 
 # Launch bounds of the GCU grid: only x is wide, y and z are 8-bit.
 _GRID_X_LIMIT = 65535
@@ -100,63 +90,49 @@ def _tile_copy_kernel(
     BM: tl.constexpr,
     BN: tl.constexpr,
     IDX64: tl.constexpr,
-    FULL_TILE: tl.constexpr,
 ):
     """Copy a batch of ``(M, N)`` tiles, transposing the two spatial axes.
 
     ``src`` is strided with ``M`` innermost (``sM_src == 1``), ``dst`` is
-    contiguous with ``N`` innermost. The tile is loaded as ``(BN, BM)`` so the
-    contiguous axis feeds the load, transposed in registers, and stored as
-    ``(BM, BN)`` so the contiguous axis feeds the store. ``IDX64`` widens the
-    offsets to int64 for tensors that do not fit int32 indexing; the int32 form
-    is ~4x faster on GCU400 (measured 0.35 ms vs 1.66 ms on the 4096^2 fp16
-    transpose), so it is the default.
+    contiguous with ``N`` innermost. Both sides are described as block
+    pointers, so the DMA engine stages the tile through DSM and each transfer
+    stays coalesced on its own contiguous axis; a register transpose between
+    them is neither needed nor emitted. ``IDX64`` widens the batch base offset
+    to int64 for tensors that do not fit int32 indexing.
 
-    Axis order is GCU specific: the batch axis is the largest grid component
-    and GCU caps ``grid.y`` / ``grid.z`` at 255 while ``grid.x`` allows 65535,
-    so the batch index must drive ``program_id(0)``. Keeping it on axis 2
-    overflows as soon as the layout folds more than 255 batches (e.g. the
-    flattened ``(4096, 8, 8)`` transposed case).
+    The batch axis drives ``program_id(0)`` because GCU caps ``grid.y`` /
+    ``grid.z`` at 255 while ``grid.x`` allows 65535, and the batch count is the
+    component that can exceed it (e.g. the flattened ``(4096, 8, 8)`` case).
     """
     pid_b = tl.program_id(0)
     pid_m = tl.program_id(1)
     pid_n = tl.program_id(2)
 
-    offs_m = pid_m * BM + tl.arange(0, BM)
-    offs_n = pid_n * BN + tl.arange(0, BN)
-
     if IDX64:
-        base_b = pid_b.to(tl.int64)
-        src_off = (
-            offs_m[None, :].to(tl.int64) * sM_src
-            + offs_n[:, None].to(tl.int64) * sN_src
-            + base_b * sB_src
-        )
-        dst_off = (
-            offs_m[:, None].to(tl.int64) * sM_dst
-            + offs_n[None, :].to(tl.int64) * sN_dst
-            + base_b * sB_dst
-        )
+        src_base = src_ptr + pid_b.to(tl.int64) * sB_src
+        dst_base = dst_ptr + pid_b.to(tl.int64) * sB_dst
     else:
-        src_off = offs_m[None, :] * sM_src + offs_n[:, None] * sN_src + pid_b * sB_src
-        dst_off = offs_m[:, None] * sM_dst + offs_n[None, :] * sN_dst + pid_b * sB_dst
+        src_base = src_ptr + pid_b * sB_src
+        dst_base = dst_ptr + pid_b * sB_dst
 
-    if FULL_TILE:
-        tile = tl.load(src_ptr + src_off)
-        tl.store(dst_ptr + dst_off, tl.trans(tile))
-    else:
-        # Both masks are built in their own orientation: masking the store with
-        # ``tl.trans(mask)`` (a register transpose of the predicate) measured
-        # 2.4x slower than the equivalent comparison written the other way
-        # round (835us vs 349us on the 4096^2 fp16 transpose).
-        m_mask = offs_m < M
-        n_mask = offs_n < N
-        tile = tl.load(src_ptr + src_off, mask=n_mask[:, None] & m_mask[None, :])
-        tl.store(
-            dst_ptr + dst_off,
-            tl.trans(tile),
-            mask=m_mask[:, None] & n_mask[None, :],
-        )
+    src_block = tl.make_block_ptr(
+        base=src_base,
+        shape=(M, N),
+        strides=(sM_src, sN_src),
+        offsets=(pid_m * BM, pid_n * BN),
+        block_shape=(BM, BN),
+        order=(0, 1),
+    )
+    dst_block = tl.make_block_ptr(
+        base=dst_base,
+        shape=(M, N),
+        strides=(sM_dst, sN_dst),
+        offsets=(pid_m * BM, pid_n * BN),
+        block_shape=(BM, BN),
+        order=(1, 0),
+    )
+    tile = tl.load(src_block, boundary_check=(0, 1), padding_option="zero")
+    tl.store(dst_block, tile, boundary_check=(0, 1))
 
 
 def _contiguous_strides(shape) -> list:
@@ -239,6 +215,45 @@ def _tile_plan(src: torch.Tensor, dst: torch.Tensor):
     )
 
 
+def _pick_tile(m: int, n: int, element_size: int, batch: int = 1):
+    """Pick a power-of-two ``(BM, BN)`` whose tile fits the DSM byte budget.
+
+    The target is the largest square-ish tile under ``_TILE_BYTES`` that each
+    axis's extent allows; oversize edges are handled by the kernel's boundary
+    check, so the caps only need the next power of two above each extent.
+
+    Below ``_PARALLEL_BYTES`` elements the copy is launch bound and a single
+    wide tile is best; above it the tile is capped so the launch still exposes
+    at least ``_MIN_PROGRAMS`` concurrent programs (a single large tile leaves
+    the SMs idle on a medium plane).
+    """
+    budget = max(1, _TILE_BYTES // element_size)
+    bm_cap = 1 << max(0, (m - 1).bit_length())
+    bn_cap = 1 << max(0, (n - 1).bit_length())
+    want_parallel = m * n * batch >= _PARALLEL_BYTES
+    best = (1, 1)
+    best_score = (0, 0)
+    best_par = None
+    best_par_score = (0, 0)
+    bm = 1
+    while bm <= bm_cap and bm <= budget:
+        bn = min(bn_cap, budget // bm)
+        bn = 1 << (bn.bit_length() - 1)
+        if bn >= 1:
+            score = (bm * bn, min(bm, bn))
+            if score > best_score:
+                best_score = score
+                best = (bm, bn)
+            programs = batch * ((m + bm - 1) // bm) * ((n + bn - 1) // bn)
+            if programs >= _MIN_PROGRAMS and score > best_par_score:
+                best_par_score = score
+                best_par = (bm, bn)
+        bm <<= 1
+    if want_parallel and best_par is not None:
+        return best_par
+    return best
+
+
 def _tile_copy(src: torch.Tensor, dst: torch.Tensor) -> bool:
     """Run the tiled transpose copy; return ``False`` when the plan misses."""
     plan = _tile_plan(src, dst)
@@ -246,29 +261,18 @@ def _tile_copy(src: torch.Tensor, dst: torch.Tensor) -> bool:
         return False
 
     m, n, batch, sM_src, sN_src, sB_src, sM_dst, sN_dst, sB_dst = plan
+    if m == 0 or n == 0:
+        return True
     if batch > _GRID_X_LIMIT:
         return False
-    element_size = src.element_size()
-    candidates = _TILE_CANDIDATES_BY_ELEMENT_SIZE.get(
-        element_size, _DEFAULT_TILE_CANDIDATES
-    )
-    num_warps = _TILE_NUM_WARPS_BY_ELEMENT_SIZE.get(
-        element_size, _DEFAULT_TILE_NUM_WARPS
-    )
-    # GCU grid limits: x <= 65535, y / z <= 255. Batch goes to x (it is the
-    # component that grows with the layout); the tile counts must fit the
-    # narrow axes, so fall back to a narrower tile before giving up.
-    tile = None
-    for candidate in candidates:
-        m_tiles = triton.cdiv(m, candidate[0])
-        n_tiles = triton.cdiv(n, candidate[1])
-        if m_tiles <= _GRID_YZ_LIMIT and n_tiles <= _GRID_YZ_LIMIT:
-            tile = candidate
-            break
-    if tile is None:
+    bm, bn = _pick_tile(m, n, src.element_size(), batch)
+    tile_m = triton.cdiv(m, bm)
+    tile_n = triton.cdiv(n, bn)
+    # The tile counts must fit the two 8-bit grid axes; a layout that needs
+    # more programs per axis is left to the indexed-copy fallback.
+    if tile_m > _GRID_YZ_LIMIT or tile_n > _GRID_YZ_LIMIT:
         return False
-    bm, bn = tile
-    grid = (batch, triton.cdiv(m, bm), triton.cdiv(n, bn))
+    grid = (batch, tile_m, tile_n)
 
     args = (
         src,
@@ -286,19 +290,16 @@ def _tile_copy(src: torch.Tensor, dst: torch.Tensor) -> bool:
     # int32 offsets are ~4x faster on GCU400; only widen when a flat index can
     # actually overflow int32.
     idx64 = max(src.numel(), dst.numel()) >= 2**31
-    full_tile = (m % bm == 0) and (n % bn == 0)
     device_index = src.device.index
     if (
         _current_device is None
         or device_index is None
         or _current_device() == device_index
     ):
-        _tile_copy_kernel[grid](*args, bm, bn, idx64, full_tile, num_warps=num_warps)
+        _tile_copy_kernel[grid](*args, bm, bn, idx64, num_warps=_TILE_NUM_WARPS)
     else:
         with torch_device_fn.device(device_index):
-            _tile_copy_kernel[grid](
-                *args, bm, bn, idx64, full_tile, num_warps=num_warps
-            )
+            _tile_copy_kernel[grid](*args, bm, bn, idx64, num_warps=_TILE_NUM_WARPS)
     return True
 
 
