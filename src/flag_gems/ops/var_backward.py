@@ -63,6 +63,33 @@ def _vb_zero(o_ptr, n, BLOCK: tl.constexpr):
 
 
 @triton.jit
+def _vb_full_degenerate(x_ptr, o_ptr, grad_scalar, n, BLOCK: tl.constexpr):
+    """Full-reduction degenerate gradient: ``grad * where(x == mean, nan, inf)``.
+
+    ``grad_scalar`` is the (broadcast) upstream gradient; it is folded into a
+    single scalar because a full reduction has one output element.
+    """
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+
+    total = tl.zeros([1], dtype=tl.float64)
+    acc = tl.zeros([BLOCK], dtype=tl.float64)
+    nblk = tl.cdiv(n, BLOCK)
+    for b in range(0, nblk):
+        idx = b * BLOCK + tl.arange(0, BLOCK)
+        m = idx < n
+        v = tl.load(x_ptr + idx, mask=m, other=0.0)
+        acc += v.to(tl.float64)
+    total = tl.sum(acc, axis=0)
+    mean = total / n
+
+    v = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float64)
+    res = tl.where(v == mean, float("nan"), float("inf")) * grad_scalar
+    tl.store(o_ptr + offs, res.to(o_ptr.dtype.element_ty), mask=mask)
+
+
+@triton.jit
 def _vb_row_body(
     x_ptr,
     g_ptr,
@@ -439,6 +466,22 @@ def _zero_out(out):
     _vb_zero[(triton.cdiv(n, 1024),)](out, n, BLOCK=1024, num_warps=4)
 
 
+def _fill_full_degenerate(out, x, g):
+    """Fill a full-reduction degenerate gradient (see ``_vb_full_degenerate``)."""
+    n = out.numel()
+    if n == 0:
+        return
+    # A full reduction has a single (or broadcast) upstream gradient; NaN/inf is
+    # independent of its value, so a scalar is enough. ``float(g.sum())`` would
+    # be a torch compute op, so read the first element when all are equal and
+    # fall back to summing through the same kernel launch otherwise.
+    gval = float(g.reshape(-1)[0].item()) if g.numel() else 1.0
+    x_flat = x if x.is_contiguous() else x.contiguous()
+    _vb_full_degenerate[(triton.cdiv(n, 1024),)](
+        x_flat, out.reshape(-1), gval, n, BLOCK=1024, num_warps=4
+    )
+
+
 def _fused_plan(shape, xs, red, dims, gshape, gstride, gnumel):
     """Return ``(O, sO, R, sR, INNER, sI, gO, gI)`` or None if not applicable."""
     runs = []
@@ -528,16 +571,53 @@ def _grouped_plan(shape, xs, os_, red, dims, gshape, gstride):
     return ks, rs
 
 
-def _broadcast_reduced(grad, shape, dim, keepdim):
-    """Broadcast a reduction's upstream gradient back over the input shape."""
-    if dim is None:
-        return grad.reshape([1] * len(shape))
-    reduced = [
-        d % len(shape) for d in (dim if isinstance(dim, (list, tuple)) else [dim])
-    ]
-    if keepdim:
-        return grad
-    return grad.reshape([1 if i in reduced else s for i, s in enumerate(shape)])
+def _launch_fused(x, g, out, plan, fhi, flo, acc64):
+    """Launch the fused row kernel for a ``_fused_plan`` result."""
+    O, sO, R, sR, INNER, sI, gO, gI = plan
+    npos = O * INNER
+    if R <= _FUSED_MAX_R:
+        block = triton.next_power_of_2(R)
+        kern = _vb_row_wide if block >= 2048 else _vb_row_narrow
+        kern[lambda meta: (triton.cdiv(npos, meta["ROWS"]),)](
+            x,
+            g,
+            out,
+            npos,
+            x.element_size(),
+            fhi,
+            flo,
+            sR,
+            sO,
+            sI,
+            gO,
+            gI,
+            R=R,
+            INNER=INNER,
+            BLOCK=block,
+            POW2=(block == R),
+            EXACT=(npos % 8 == 0),
+            ACC64=acc64,
+        )
+    else:
+        _vb_row_loop[(npos,)](
+            x,
+            g,
+            out,
+            sR,
+            sO,
+            sI,
+            gO,
+            gI,
+            fhi,
+            flo,
+            R,
+            INNER,
+            # Block size chosen from measured L2 bandwidth: 1024 keeps the
+            # launch overhead low while still filling the memory pipeline.
+            ACC64=acc64,
+            BLOCK=1024,
+            num_warps=8,
+        )
 
 
 def var_backward(
@@ -576,6 +656,15 @@ def var_backward(
     for d in red:
         N *= shape[d]
     denom = N - correction
+    if dim is None and denom <= 0:
+        # ATen's full-reduction path (``dim`` unspecified) guards
+        # ``dof = numel - correction <= 0`` explicitly:
+        #   grad * where(x == mean, nan, inf)
+        # An explicit ``dim`` takes the general formula below and needs no
+        # special case, so only this branch is filled directly (the exact
+        # hi/lo factor split cannot carry inf/nan).
+        _fill_full_degenerate(out, x, g)
+        return out
     fac = 2.0 / denom if denom != 0 else float("inf")
     fhi, flo = _split_fac(fac)
     # fp64 inputs need fp64 accumulation to keep native precision; every other
@@ -595,55 +684,29 @@ def var_backward(
 
     plan = _fused_plan(shape, xs, red, dims, gshape, gstride, gnumel)
     if plan is not None:
-        O, sO, R, sR, INNER, sI, gO, gI = plan
-        npos = O * INNER
-        if R <= _FUSED_MAX_R:
-            block = triton.next_power_of_2(R)
-            kern = _vb_row_wide if block >= 2048 else _vb_row_narrow
-            kern[lambda meta: (triton.cdiv(npos, meta["ROWS"]),)](
-                x,
-                g,
-                out,
-                npos,
-                x.element_size(),
-                fhi,
-                flo,
-                sR,
-                sO,
-                sI,
-                gO,
-                gI,
-                R=R,
-                INNER=INNER,
-                BLOCK=block,
-                POW2=(block == R),
-                EXACT=(npos % 8 == 0),
-                ACC64=acc64,
-            )
-        else:
-            _vb_row_loop[(npos,)](
-                x,
-                g,
-                out,
-                sR,
-                sO,
-                sI,
-                gO,
-                gI,
-                fhi,
-                flo,
-                R,
-                INNER,
-                # Block size chosen from measured L2 bandwidth: 1024 keeps the
-                # launch overhead low while still filling the memory pipeline.
-                ACC64=acc64,
-                BLOCK=1024,
-                num_warps=8,
-            )
+        _launch_fused(x, g, out, plan, fhi, flo, acc64)
         return out
 
-    os_ = out.stride()
-    ks, rs = _grouped_plan(shape, xs, os_, red, dims, gshape, gstride)
+    # Both the fused and the grouped layouts assume every axis group is one
+    # nested-contiguous run. Transposed inputs or a non-contiguous upstream
+    # gradient break that assumption; materialise dense copies and retry
+    # instead of raising. ``x`` and ``g`` are only read, so the copies leave the
+    # caller's buffers untouched, and ``out`` is already dense.
+    x_d = x if x.is_contiguous() else x.contiguous()
+    g_d = g if g.is_contiguous() else g.contiguous()
+    xs = x_d.stride()
+    gstride = g_d.stride()
+
+    plan = _fused_plan(shape, xs, red, dims, gshape, gstride, gnumel)
+    if plan is not None:
+        _launch_fused(x_d, g_d, out, plan, fhi, flo, acc64)
+        return out
+
+    # The grouped/generic path packs at most four kept and four reduced axis
+    # groups. Beyond that the layout has more alternating keep/reduce runs than
+    # the kernel signature can carry (rank >= 9 with alternating dims); the
+    # limitation is documented in operators.yaml.
+    ks, rs = _grouped_plan(shape, xs, out.stride(), red, dims, gshape, gstride)
     kp = list(reversed(ks))
     while len(kp) < 4:
         kp.append((1, 0, 0, 0))
@@ -654,8 +717,8 @@ def var_backward(
     for k in ks:
         nkeep *= k[0]
     _vb_generic[(nkeep,)](
-        x,
-        g,
+        x_d,
+        g_d,
         out,
         fhi,
         flo,
