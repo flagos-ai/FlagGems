@@ -20,7 +20,8 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
-# 被测 shape：覆盖小/中/大尺寸以跨越启动开销与带宽瓶颈。
+# Small, medium and large shapes, so both launch-bound and bandwidth-bound
+# regimes are covered.
 SHAPES = [(1, 1), (2, 2), (4, 7), (33, 17), (8, 1), (1, 9), (3, 5, 7)]
 
 
@@ -51,3 +52,178 @@ def test_triu_backward_noncontiguous(dtype):
     )
     res_grad = flag_gems.triu_backward(grad, x, 1)
     utils.gems_assert_close(res_grad, ref_grad, dtype)
+
+
+@pytest.mark.triu_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("diagonal", [-2, -1, 0, 1, 3])
+def test_triu_backward_empty(dtype, diagonal):
+    """Empty tensors with a valid rank return an empty gradient of the same layout."""
+    for shape in [(0, 3), (3, 0), (2, 0, 4)]:
+        grad = torch.empty(shape, dtype=dtype, device=flag_gems.device)
+        res_grad = flag_gems.triu_backward(grad, None, diagonal)
+        assert res_grad.shape == grad.shape
+        assert res_grad.dtype == dtype
+        assert res_grad.device == grad.device
+
+
+@pytest.mark.triu_backward
+@pytest.mark.parametrize("shape", [(5,), (0,)])
+def test_triu_backward_rejects_low_rank(shape):
+    """Fewer than two dimensions raises, matching ATen's ``triu`` contract."""
+    grad = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    with pytest.raises(RuntimeError):
+        flag_gems.triu_backward(grad, None, 0)
+
+
+@pytest.mark.triu_backward
+@pytest.mark.parametrize("diagonal", [-2, 0, 3])
+def test_triu_backward_high_rank_noncontiguous(diagonal):
+    """Rank 10 with 8 leading dims exceeds the kernel's 7 stride slots.
+
+    The strided kernel resolves the leading-dimension offset from exactly seven
+    ``(size, stride)`` pairs, so this shape has to be routed through the dense
+    copy fallback. The element count stays tiny (210) even though the rank is
+    high, so the test is cheap.
+    """
+    shape = (2, 1, 1, 1, 1, 1, 1, 3, 5, 7)
+    grad = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    grad = grad.transpose(-1, -2)
+    assert grad.dim() == 10
+    assert not grad.is_contiguous()
+
+    expected = torch.triu(utils.to_reference(grad.detach().clone()), diagonal)
+
+    res_grad = flag_gems.triu_backward(grad, None, diagonal)
+    assert res_grad.shape == grad.shape
+    assert res_grad.is_contiguous()
+    utils.gems_assert_equal(res_grad.cpu(), expected.cpu())
+
+
+@pytest.mark.triu_backward
+def test_triu_backward_high_rank_fallback_actually_runs():
+    """Instrument the kernel to prove the deep-rank branch took the fallback.
+
+    Without the fallback the strided kernel receives more than seven stride
+    pairs and fails with ``dynamic_func() got multiple values for argument
+    'NDIM'``. Observing the rows kernel receive a *contiguous* tensor from a
+    *non-contiguous* input demonstrates the dense-copy path executed.
+    """
+    import sys
+
+    tb = sys.modules["flag_gems.ops.triu_backward"]
+    seen = []
+
+    real = tb._triu_bwd_rows_kernel
+
+    class _Spy:
+        def __getitem__(self, grid):
+            def run(*args, **kwargs):
+                seen.append((tuple(args[0].shape), tuple(args[0].stride())))
+                return real[grid](*args, **kwargs)
+
+            return run
+
+    shape = (2, 1, 1, 1, 1, 1, 1, 3, 5, 7)
+    grad = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    grad = grad.transpose(-1, -2)
+    assert not grad.is_contiguous()
+
+    tb._triu_bwd_rows_kernel = _Spy()
+    try:
+        res_grad = flag_gems.triu_backward(grad, None, 0)
+    finally:
+        tb._triu_bwd_rows_kernel = real
+
+    assert len(seen) == 1, f"expected one fallback launch, got {len(seen)}"
+    kernel_shape, kernel_stride = seen[0]
+    assert kernel_shape == grad.shape
+    # Dense row-major strides: the fallback handed the kernel a fresh
+    # contiguous copy instead of the strided input.
+    expected_stride = []
+    acc = 1
+    for size in reversed(kernel_shape):
+        expected_stride.append(acc)
+        acc *= size
+    assert kernel_stride == tuple(reversed(expected_stride))
+    utils.gems_assert_equal(res_grad.cpu(), torch.triu(grad, 0).cpu())
+
+
+@pytest.mark.triu_backward
+def test_triu_backward_plan_uses_queried_sm_count():
+    """The launch plan must scale with the device's SM count, not a constant.
+
+    The grid heuristic is sized in waves of SMs. A hard-coded count mis-tunes
+    every device that is not that exact model, so the count now comes from
+    ``torch_device_fn.get_device_properties``. Assert the queried value flows
+    through and that a different count changes the chosen ``ROWS``.
+    """
+    import sys
+
+    tb = sys.modules["flag_gems.ops.triu_backward"]
+    real_sm = torch.cuda.get_device_properties(0).multi_processor_count
+
+    assert tb._num_sm(torch.device("cuda", 0)) == real_sm
+    # The plan has to react to the count: a small device needs more rows per
+    # program to stay a few waves wide, a huge one needs fewer.
+    tiny = tb._plan(1 << 20, 1024, 1024, 1)
+    huge = tb._plan(1 << 20, 1024, 1024, 10_000)
+    assert tiny[1] > huge[1], (tiny, huge)
+
+
+@pytest.mark.triu_backward
+@pytest.mark.parametrize("diagonal", [-3, -1, 0, 2, 5])
+def test_triu_backward_wired_into_autograd(diagonal):
+    """``torch.triu(...).backward()`` must reach the FlagGems Triton kernel.
+
+    ``aten::triu`` has no ``triu_backward`` schema, so the only way the new
+    kernel can run for a real user call is the autograd fallthrough
+    registration plus the ``TriuFunction`` wrapper in ``flag_gems.ops.triu``.
+    Asserted via the ``grad_fn`` name (``TriuBackward0`` when unwired) and a
+    launch counter on the Triton kernel.
+    """
+    import sys
+
+    tb = sys.modules["flag_gems.ops.triu_backward"]
+    launches = []
+
+    class _Spy:
+        def __getitem__(self, grid):
+            def run(*args, **kwargs):
+                launches.append(grid)
+                return real[grid](*args, **kwargs)
+
+            return run
+
+    x = torch.randn((11, 13), dtype=torch.float32, device=flag_gems.device)
+    grad = torch.randn_like(x)
+    # Take the native reference before ``only_enable``: that call also
+    # registers the CPU kernel, where a CPU ``torch.triu`` would then have no
+    # autograd formula.
+    ref_x = utils.to_reference(x.detach().clone()).requires_grad_()
+    (ref_dx,) = torch.autograd.grad(
+        torch.triu(ref_x, diagonal), (ref_x,), (utils.to_reference(grad),)
+    )
+
+    real = tb._triu_bwd_rows_kernel
+    tb._triu_bwd_rows_kernel = _Spy()
+    try:
+        lib = torch.library.Library("aten", "IMPL")
+        try:
+            flag_gems.only_enable(lib=lib, include=["triu"])
+            inp = x.clone().requires_grad_()
+            out = torch.triu(inp, diagonal)
+            assert type(out.grad_fn).__name__ == "TriuFunctionBackward", type(
+                out.grad_fn
+            ).__name__
+            (dx,) = torch.autograd.grad(out, (inp,), (grad,))
+        finally:
+            lib._destroy()
+    finally:
+        tb._triu_bwd_rows_kernel = real
+
+    assert launches, "triu_backward Triton kernel was never launched"
+    assert dx.dtype == torch.float32
+    assert dx.shape == x.shape
+    assert dx.device == x.device
+    utils.gems_assert_close(dx, ref_dx, torch.float32)

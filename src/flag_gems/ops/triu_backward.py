@@ -30,10 +30,23 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import torch_device_fn
+
 logger = logging.getLogger(__name__)
 
 
-_NUM_SM = 78
+def _num_sm(device) -> int:
+    """Streaming-multiprocessor count of ``device``, queried at run time.
+
+    The occupancy heuristic below sizes its grid in waves of SMs, so a
+    hard-coded count (previously 78) silently mis-tunes every card that is not
+    that exact model. Query the active device instead and fall back to a
+    conservative value only if the properties are unavailable.
+    """
+    try:
+        return int(torch_device_fn.get_device_properties(device).multi_processor_count)
+    except Exception:
+        return 1
 
 
 @triton.jit
@@ -160,7 +173,12 @@ def _pad7(seq, pad):
     return out
 
 
-def _plan(n_elem, n, n_rows):
+# Number of (size, stride) pairs ``_triu_bwd_strided_kernel`` can resolve: it
+# declares exactly ``SH0..SH6`` / ``ST0..ST6`` (one pair per leading dimension).
+_MAX_LEADING_DIMS = 7
+
+
+def _plan(n_elem, n, n_rows, n_sm):
     """Deterministic (BLOCK_N, ROWS, num_warps) for the contiguous path.
 
     BLOCK_N: follow the row width, capped at 2048 so the live per-program
@@ -169,7 +187,7 @@ def _plan(n_elem, n, n_rows):
     wide, capped at 8 to bound the unrolled body.
     """
     block_n = 2048 if n >= 2048 else max(16, triton.next_power_of_2(n))
-    per_wave = _NUM_SM * 8 * block_n
+    per_wave = max(1, n_sm) * 8 * block_n
     rows = 1
     while rows < 8 and rows * per_wave < n_elem:
         rows *= 2
@@ -184,54 +202,88 @@ def triu_backward(
     logger.debug("GEMS TRIU_BACKWARD")
     g = grad_output
     shape = tuple(g.shape)
+    # Match ATen's ``triu`` contract: fewer than two dimensions is invalid, and
+    # the check has to precede the empty-tensor shortcut so ``(0,)`` raises.
+    if len(shape) < 2:
+        raise RuntimeError("triu: input tensor must have at least 2 dimensions")
     n_elem = g.numel()
     out = torch.empty(shape, dtype=g.dtype, device=g.device)
     if n_elem == 0:
         return out
 
     N = shape[-1]
-    M = shape[-2] if len(shape) >= 2 else 1
+    M = shape[-2]
     diag = int(diagonal)
     R = n_elem // N
+    n_sm = _num_sm(g.device)
 
     if g.is_contiguous():
         i64 = n_elem > 2**31
-        block_n, rows, warps = _plan(n_elem, N, R)
+        block_n, rows, warps = _plan(n_elem, N, R, n_sm)
         grid = (triton.cdiv(N, block_n), triton.cdiv(R, rows))
-        _triu_bwd_rows_kernel[grid](
+        with torch_device_fn.device(g.device):
+            _triu_bwd_rows_kernel[grid](
+                g,
+                out,
+                M,
+                N,
+                diag,
+                R,
+                ROWS=rows,
+                BLOCK_N=block_n,
+                I64=i64,
+                num_warps=warps,
+                num_stages=1,
+            )
+        return out
+
+    stride = g.stride()
+    srow = stride[-2]
+    scol = stride[-1]
+    # ``_triu_bwd_strided_kernel`` resolves the leading-dimension offset from
+    # at most 7 (size, stride) pairs. Deeper tensors would need more scalar
+    # ``SH*``/``ST*`` arguments than it declares, so route them through a dense
+    # copy of the gradient and re-enter the contiguous kernel. The output is
+    # already a fresh dense allocation, so only the read side needs fixing up
+    # and the result stays correct for any rank.
+    if len(shape) - 2 > _MAX_LEADING_DIMS:
+        dense = g.contiguous()
+        i64 = n_elem > 2**31
+        block_n, rows, warps = _plan(n_elem, N, R, n_sm)
+        grid = (triton.cdiv(N, block_n), triton.cdiv(R, rows))
+        with torch_device_fn.device(g.device):
+            _triu_bwd_rows_kernel[grid](
+                dense,
+                out,
+                M,
+                N,
+                diag,
+                R,
+                ROWS=rows,
+                BLOCK_N=block_n,
+                I64=i64,
+                num_warps=warps,
+                num_stages=1,
+            )
+        return out
+
+    shp = _pad7(shape[:-2], 1)
+    std = _pad7(stride[:-2], 0)
+    block_n, _, warps = _plan(n_elem, N, R, n_sm)
+    with torch_device_fn.device(g.device):
+        _triu_bwd_strided_kernel[(R, triton.cdiv(N, block_n))](
             g,
             out,
             M,
             N,
             diag,
-            R,
-            ROWS=rows,
+            srow,
+            scol,
+            *shp,
+            *std,
+            NDIM=len(shape),
             BLOCK_N=block_n,
-            I64=i64,
             num_warps=warps,
             num_stages=1,
         )
-        return out
-
-    stride = g.stride()
-    srow = stride[-2] if len(shape) >= 2 else 0
-    scol = stride[-1]
-    shp = _pad7(shape[:-2], 1)
-    std = _pad7(stride[:-2], 0)
-    block_n, _, warps = _plan(n_elem, N, R)
-    _triu_bwd_strided_kernel[(R, triton.cdiv(N, block_n))](
-        g,
-        out,
-        M,
-        N,
-        diag,
-        srow,
-        scol,
-        *shp,
-        *std,
-        NDIM=len(shape),
-        BLOCK_N=block_n,
-        num_warps=warps,
-        num_stages=1,
-    )
     return out
