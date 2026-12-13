@@ -116,6 +116,7 @@ def test_operator_contract_std_cancellation_and_correction(values, dtype, correc
 
 @pytest.mark.std
 @pytest.mark.var_mean
+@pytest.mark.skipif(not utils.fp64_is_supported, reason="Backend has no FP64")
 @pytest.mark.parametrize("name", ["std", "var_mean"])
 @pytest.mark.parametrize("dim", [None, 0, 1, [0, 1], []])
 def test_operator_contract_variance_strided_fp64(name, dim):
@@ -157,3 +158,43 @@ def test_review_welford_empty_partial_identity(name, size, monkeypatch):
     else:
         for got, ref in zip(actual, expected):
             torch.testing.assert_close(got.cpu(), ref, rtol=0, atol=0)
+
+
+@pytest.mark.std
+@pytest.mark.parametrize(
+    "dtype,error,message",
+    [
+        (torch.bool, RuntimeError, "support floating point and complex dtypes"),
+        (torch.int32, RuntimeError, "support floating point and complex dtypes"),
+        (torch.float8_e4m3fn, RuntimeError, "Unsupported dtype"),
+        (torch.float8_e5m2, RuntimeError, "Unsupported dtype"),
+        (torch.complex64, NotImplementedError, "complex input is not supported"),
+    ],
+)
+def test_std_host_rejects_unsupported_dtype(dtype, error, message):
+    from flag_gems.ops.std import std
+
+    source = torch.empty((2, 3), dtype=dtype, device="cpu")
+    with pytest.raises(error, match=message) as caught:
+        std(source)
+    if dtype in (torch.bool, torch.int32):
+        with pytest.raises(RuntimeError) as native:
+            torch.std(source)
+        assert str(caught.value) == str(native.value)
+
+
+@pytest.mark.std
+@pytest.mark.parametrize("layout", ["inner", "outer", "multi_dim"])
+def test_std_preserves_nonfinite_variance_for_dim_correction(layout):
+    source = torch.tensor(
+        [[1.0, 2.0], [1.0, 1.0], [float("inf"), 1.0], [float("nan"), 1.0]]
+    )
+    if layout == "outer":
+        source, dim = source.T, 0
+    elif layout == "multi_dim":
+        source, dim = source.reshape((4, 1, 2)), [1, 2]
+    else:
+        dim = -1
+    ref = torch.std(source, dim=dim, correction=3)
+    got = flag_gems.std(source.to(flag_gems.device), dim=dim, correction=3)
+    utils.gems_assert_equal(got, ref, equal_nan=True)

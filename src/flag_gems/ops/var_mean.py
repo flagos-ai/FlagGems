@@ -30,22 +30,9 @@ from flag_gems.utils.reduction_helpers import (
     fill_scalar_,
     normalize_dims,
 )
+from flag_gems.utils.variance import check_variance_dtype, welford_combine
 
 logger = logging.getLogger(__name__)
-
-
-@triton.jit
-def welford_func(mean_x, count_x, M_x, mean_y, count_y, M_y):
-    count = count_x + count_y
-    divisor = tl.maximum(count, 1)
-    # Ignore empty partials before the correction term can overflow.
-    both = (count_x != 0) & (count_y != 0)
-    delta = tl.where(both, mean_y - mean_x, 0.0)
-    mean = mean_x + delta * count_y / divisor
-    m2 = M_x + M_y + delta * delta * count_x * count_y / divisor
-    mean = tl.where(count_x == 0, mean_y, mean)
-    m2 = tl.where(count_x == 0, M_y, m2)
-    return tl.where(count_y == 0, mean_x, mean), count, tl.where(count_y == 0, M_x, m2)
 
 
 @libentry()
@@ -150,7 +137,7 @@ def var_mean_kernel_2(
     average = tl.load(Average, mask, other=0.0).to(cdtype)
     count = tl.load(Count, mask, other=0)
 
-    mean, _, nvar = tl.reduce((average, count, acc), axis=0, combine_fn=welford_func)
+    mean, _, nvar = tl.reduce((average, count, acc), axis=0, combine_fn=welford_combine)
 
     var = nvar / tl.maximum(N - correction, 0.0)
     tl.store(Mean, mean)
@@ -158,9 +145,13 @@ def var_mean_kernel_2(
 
 
 def var_mean(x, dim=None, *, correction=None, keepdim=False):
+    """Compute variance and mean for FP16, BF16, FP32 or FP64.
+
+    None or empty dims reduce all; the variance divisor is
+    max(reduction size - correction, 0).
+    """
     logger.debug("GEMS VAR_MEAN")
-    if not x.dtype.is_floating_point:
-        raise RuntimeError("var_mean requires a real floating point input")
+    check_variance_dtype(x.dtype, "var_mean")
     correction = 1.0 if correction is None else float(correction)
     dims = normalize_dims(x, dim)
     shape = [1 if d in dims else size for d, size in enumerate(x.shape)]

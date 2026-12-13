@@ -66,7 +66,19 @@ def test_var_mean(shape, dim, correction, keepdim, dtype):
 
 
 @pytest.mark.var_mean
-@pytest.mark.parametrize("dtype", [torch.float16, torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        torch.float16,
+        torch.float32,
+        pytest.param(
+            torch.float64,
+            marks=pytest.mark.skipif(
+                not utils.fp64_is_supported, reason="Backend has no FP64"
+            ),
+        ),
+    ],
+)
 def test_operator_contract_var_mean_partial_precision(dtype):
     values = (
         [-16.0, 16.0] * 512 if dtype != torch.float64 else [1e10 - 1, 1e10 + 1] * 1025
@@ -92,3 +104,26 @@ def test_operator_contract_variance_empty_and_scalar(name, shape, dim):
     actual = actual if isinstance(actual, tuple) else (actual,)
     for got, ref in zip(actual, expected):
         torch.testing.assert_close(got.cpu(), ref, equal_nan=True)
+
+
+@pytest.mark.var_mean
+@pytest.mark.parametrize(
+    "dtype,error,message",
+    [
+        (torch.bool, RuntimeError, "support floating point and complex dtypes"),
+        (torch.int32, RuntimeError, "support floating point and complex dtypes"),
+        (torch.float8_e4m3fn, RuntimeError, "Unsupported dtype"),
+        (torch.float8_e5m2, RuntimeError, "Unsupported dtype"),
+        (torch.complex64, NotImplementedError, "complex input is not supported"),
+    ],
+)
+def test_var_mean_host_rejects_unsupported_dtype(dtype, error, message):
+    from flag_gems.ops.var_mean import var_mean
+
+    source = torch.empty((2, 3), dtype=dtype, device="cpu")
+    with pytest.raises(error, match=message) as caught:
+        var_mean(source)
+    if dtype in (torch.bool, torch.int32):
+        with pytest.raises(RuntimeError) as native:
+            torch.var_mean(source)
+        assert str(caught.value) == str(native.value)

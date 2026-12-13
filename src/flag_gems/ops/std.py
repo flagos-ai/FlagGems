@@ -28,27 +28,13 @@ from flag_gems.utils.reduction_helpers import (
     fill_scalar_,
     normalize_dims,
 )
+from flag_gems.utils.variance import (
+    check_variance_dtype,
+    sqrt_variance,
+    welford_combine,
+)
 
 logger = logging.getLogger(__name__)
-
-
-@triton.jit
-def welford_combine(mean_x, count_x, M_x, mean_y, count_y, M_y):
-    # Numerically stable parallel-Welford (Chan) merge: the M2 update uses the
-    # difference of means, so it does not lose precision when the data mean is
-    # far from zero.
-    count = count_x + count_y
-    _count = tl.maximum(count, 1)
-    # A masked/empty partial is the identity. Mask delta before squaring:
-    # selecting M afterwards is too late when delta**2 overflows and inf*0
-    # produces NaN for a valid, constant, large-magnitude input.
-    both = (count_x != 0) & (count_y != 0)
-    delta = tl.where(both, mean_y - mean_x, 0.0)
-    mean = mean_x + delta * count_y / _count
-    M = M_x + M_y + delta * delta * count_x * count_y / _count
-    mean = tl.where(count_x == 0, mean_y, mean)
-    M = tl.where(count_x == 0, M_y, M)
-    return tl.where(count_y == 0, mean_x, mean), count, tl.where(count_y == 0, M_x, M)
 
 
 @triton.jit
@@ -96,7 +82,7 @@ def _std_reduce_kernel(
         )
     _, _, m2 = tl.reduce((mean_acc, count_acc, m2_acc), 0, welford_combine)
     variance = m2 / tl.maximum(N - correction, 0.0)
-    tl.store(Out, tl.sqrt(variance))
+    tl.store(Out, sqrt_variance(variance))
 
 
 @triton.autotune(configs=runtime.get_tuned_config("naive_reduction"), key=["M", "N"])
@@ -147,8 +133,7 @@ def _std_fused_dim_kernel(
 
     denom = N - correction
     var = var / tl.maximum(denom, 0.0)
-    safe_var = tl.maximum(var, 0.0)
-    std_dev = tl.sqrt(safe_var)
+    std_dev = sqrt_variance(var)
 
     out_ptrs = Out + row_offsets
     tl.store(out_ptrs, std_dev.to(Out.dtype.element_ty), mask=row_mask)
@@ -205,7 +190,7 @@ def _std_dim_kernel_inner(
 
     denom = N - correction
     var = m2 / tl.maximum(denom, 0.0)
-    std_dev = tl.sqrt(tl.maximum(var, 0.0))
+    std_dev = sqrt_variance(var)
     tl.store(Out + pid_m, std_dev.to(Out.dtype.element_ty), mask=pid_m < M)
 
 
@@ -266,15 +251,18 @@ def _std_dim_kernel_non_inner(
 
     denom = N - correction
     var = m2 / tl.maximum(denom, 0.0)
-    std_dev = tl.sqrt(tl.maximum(var, 0.0))
+    std_dev = sqrt_variance(var)
     out_offsets = pid_m * K + k_offsets
     tl.store(Out + out_offsets, std_dev.to(Out.dtype.element_ty), mask=k_offsets < K)
 
 
 def std(x, dim=None, *, correction=None, keepdim=False):
+    """Compute std for FP16, BF16, FP32 or FP64. None or empty dims reduce all.
+
+    The variance divisor is max(reduction size - correction, 0).
+    """
     logger.debug("GEMS STD")
-    if not x.dtype.is_floating_point:
-        raise RuntimeError("std requires a real floating point input")
+    check_variance_dtype(x.dtype, "std")
     effective_correction = 1.0 if correction is None else float(correction)
     dims = normalize_dims(x, dim)
     shape = [1 if d in dims else size for d, size in enumerate(x.shape)]
