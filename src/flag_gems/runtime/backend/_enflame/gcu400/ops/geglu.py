@@ -127,7 +127,9 @@ def _tile_shape(half, rows_total):
     """Pick (ROWS, BLOCK, num_col_blocks) for one op call."""
     block = min(_MAX_BLOCK_COL, triton.next_power_of_2(half))
     rows_budget = min(_MAX_ROWS, max(1, _TILE_ELEMS // block))
-    rows = min(rows_budget, triton.next_power_of_2(rows_total))
+    # triton.next_power_of_2(0) is 0, and a zero ROWS would make the caller's
+    # grid computation divide by zero, so an empty row count stays at one row.
+    rows = min(rows_budget, max(1, triton.next_power_of_2(rows_total)))
     num_col_blocks = triton.cdiv(half, block)
     return rows, block, num_col_blocks
 
@@ -159,6 +161,10 @@ def geglu(input_tensor: torch.Tensor, quantizer: Optional[Any] = None) -> torch.
     inp = input_tensor.contiguous()
     num_rows = inp.numel() // (2 * half)
     out = torch.empty((num_rows, half), device=inp.device, dtype=inp.dtype)
+    if num_rows == 0:
+        # A zero-sized leading dimension leaves nothing to compute; the empty
+        # result already has the right shape and dtype.
+        return out.view(*shape[:-1], half)
 
     rows, block, num_col_blocks = _tile_shape(half, num_rows)
     num_blocks = triton.cdiv(num_rows, rows) * num_col_blocks
@@ -195,6 +201,9 @@ def dgeglu(
     num_rows = inp.numel() // (2 * half)
     grad_out = grad_output.contiguous().view(num_rows, half)
     grad_in = torch.empty_like(inp)
+    if num_rows == 0:
+        # Zero-sized leading dimension: no element receives a gradient.
+        return grad_in.view_as(input_tensor)
 
     rows, block, num_col_blocks = _tile_shape(half, num_rows)
     num_blocks = triton.cdiv(num_rows, rows) * num_col_blocks

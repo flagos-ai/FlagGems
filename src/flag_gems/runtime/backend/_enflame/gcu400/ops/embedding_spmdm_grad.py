@@ -34,9 +34,7 @@ logger = logging.getLogger(__name__)
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _SUPPORTED_INDEX_DTYPES = (torch.int32, torch.int64)
 
-# Bag positions handled per program in the table-gradient kernel. Each program
-# keeps one ``grad_output`` row in registers, so the chunk also bounds the
-# reuse window; larger chunks trade atomic concurrency for that reuse.
+# Bag positions per program; larger chunks trade atomic concurrency for reuse.
 _POSITION_CHUNK = 8
 
 
@@ -113,18 +111,11 @@ def embedding_spmdm_grad_table_kernel(
 ):
     """Accumulate the embedding-table gradient via ``tl.atomic_add``.
 
-    Each program handles one ``(bag, d_block, position chunk)`` triple: for
-    every position ``s`` inside its chunk of the bag it loads
-    ``grad_output[bag, d_block]`` once, optionally multiplies it by the
-    per-sample weight, and adds the result into
-    ``grad_embedding_table[indices[bag, s], d_block]``.
-
-    The bag positions used to be a serial loop inside one program, which left
-    the (latency-bound) atomic instructions of a whole bag on a single
-    scheduler slot: measured 12.2 ms against 0.47 ms for the aten reference on
-    (32768, 256) with 512 bags of 64 samples.  Splitting the bag over the
-    third grid axis keeps the per-program ``grad_output`` reuse while exposing
-    bag_size / POSITION_CHUNK times more concurrent atomic streams.
+    Each program handles one ``(bag, d_block, position chunk)`` triple: it
+    loads ``grad_output[bag, d_block]`` once, optionally scales it by the
+    per-sample weights, and adds it into
+    ``grad_embedding_table[indices[bag, s], d_block]`` for each position in
+    the chunk.
     """
     bag = tl.program_id(0)
     block_d = tl.program_id(1)
@@ -161,9 +152,7 @@ def embedding_spmdm_grad_table_kernel(
                 + offsets_d * stride_grad_table_dim
             )
             if EVEN_D:
-                # GCU400 atomic cost is per instruction, not per lane: dropping
-                # the per-lane mask (the range check becomes a uniform branch)
-                # measures ~5% faster on the table gradient.
+                # Uniform range check avoids a per-lane atomic mask on GCU400.
                 if valid_index:
                     tl.atomic_add(table_dst, contribution)
             else:
@@ -350,6 +339,7 @@ def embedding_spmdm_grad(
             BLOCK_D=table_block_d,
             EVEN_D=embedding_dim % table_block_d == 0,
             POSITION_CHUNK=position_chunk,
+            num_warps=4,
         )
 
     grad_embedding_table = (
@@ -367,9 +357,9 @@ def embedding_spmdm_grad(
     )
     weights_block_d = min(256, triton.next_power_of_2(embedding_dim))
     num_d_blocks = triton.cdiv(embedding_dim, weights_block_d)
-    # 4 samples per program: enough to amortize the launch while the unrolled
-    # body stays small.
-    samples_per_program = 4
+    # 32 samples per program amortizes the launch while the unrolled body stays
+    # compact enough to compile.
+    samples_per_program = 32
     with torch_device_fn.device(embedding_table.device):
         embedding_spmdm_grad_weights_kernel[
             (triton.cdiv(num_samples, samples_per_program),)
@@ -389,6 +379,7 @@ def embedding_spmdm_grad(
             NUM_D_BLOCKS=num_d_blocks,
             SAMPLES_PER_PROGRAM=samples_per_program,
             BLOCK_D=weights_block_d,
+            num_warps=1,
         )
     return grad_embedding_table, grad_per_sample_weights
 

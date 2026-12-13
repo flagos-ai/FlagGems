@@ -35,7 +35,7 @@ _INT32_SAFE_LIMIT = (1 << 31) - (1 << 17)
 
 @libentry()
 @triton.jit(do_not_specialize=["N_total"])
-def _copy_kernel(in_ptr, out_ptr, N_total, BLOCK: tl.constexpr):
+def _copy_kernel(in_ptr, out_ptr, N_total, BLOCK: tl.constexpr, EXACT: tl.constexpr):
     pid = tl.program_id(0)
     num_pids = tl.num_programs(0)
     arange = tl.arange(0, BLOCK)
@@ -43,9 +43,13 @@ def _copy_kernel(in_ptr, out_ptr, N_total, BLOCK: tl.constexpr):
     num_blocks = (N_total + BLOCK - 1) // BLOCK
     for block_id in tl.range(pid, num_blocks, num_pids):
         off = block_id * BLOCK + arange
-        mask = off < N_total
-        x = tl.load(in_ptr + off, mask=mask)
-        tl.store(out_ptr + off, x, mask=mask)
+        if EXACT:
+            x = tl.load(in_ptr + off)
+            tl.store(out_ptr + off, x)
+        else:
+            mask = off < N_total
+            x = tl.load(in_ptr + off, mask=mask)
+            tl.store(out_ptr + off, x, mask=mask)
 
 
 # GCU400 retune (2026-11-16, abs/rsqrt 1R1W family recipe, interleaved
@@ -62,9 +66,13 @@ def _choose_launch(n_total, itemsize):
     if n_total <= 524288:
         return 32768, 8
     if itemsize == 4:
-        return 65536, 8
+        if n_total <= (1 << 26):
+            return 32768, 8
+        return 65536, 4
     if n_total > (1 << 28):
-        return 131072, 2
+        return 131072, 4
+    if n_total <= (1 << 26):
+        return 16384, 4
     return 65536, 2
 
 
@@ -86,6 +94,7 @@ def _launch_copy(src, dst):
                     dst,
                     n_total,
                     BLOCK=block,
+                    EXACT=(n_total % block == 0),
                     num_warps=num_warps,
                 )
             return

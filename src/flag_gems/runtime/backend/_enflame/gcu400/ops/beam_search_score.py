@@ -215,7 +215,7 @@ def _build_plan(shape, itemsize):
     bytes_per_row = block_v * itemsize
     rpp = _TARGET_CTA_BYTES // bytes_per_row
     rpp = max(1, min(_MAX_RPP, rpp))
-    rpp = min(rpp, max(1, triton.next_power_of_2(n_rows) // 16))
+    rpp = min(rpp, max(1, triton.next_power_of_2(n_rows) // 8))
     num_ctas = triton.cdiv(n_rows, rpp)
     if num_ctas > _GRID_X_MAX:
         return None

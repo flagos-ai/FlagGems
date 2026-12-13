@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import weakref
 from functools import lru_cache, reduce
 
 import torch
@@ -222,12 +223,149 @@ def _nansum_global(inp, *, dtype=None):
     return out
 
 
-def nansum(inp, dim=None, keepdim=False, *, dtype=None):
-    logger.debug("GEMS_ENFLAME NANSUM")
+@triton.jit
+def _offset(index, shape: tl.constexpr, strides: tl.constexpr):
+    offset = tl.full(index.shape, 0, tl.int64)
+    for axis in tl.static_range(len(shape) - 1, -1, -1):
+        offset += index % shape[axis] * strides[axis]
+        index //= shape[axis]
+    return offset
+
+
+@triton.jit
+def _nansum_backward_kernel(
+    X,
+    G,
+    O,
+    N,
+    SHAPE: tl.constexpr,
+    XS: tl.constexpr,
+    GS: tl.constexpr,
+    XC: tl.constexpr,
+    SCALAR_G: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    x_offset = i if XC else _offset(i, SHAPE, XS)
+    x = tl.load(X + x_offset, i < N, other=0)
+    if SCALAR_G:
+        g = tl.load(G)
+    else:
+        g_offset = _offset(i, SHAPE, GS)
+        g = tl.load(G + g_offset, i < N, other=0)
+    converted = g.to(X.dtype.element_ty)
+    if X.dtype.element_ty == tl.float64:
+        result = converted * (x == x).to(tl.float64)
+    else:
+        result = converted.to(tl.float32) * (x == x).to(tl.float32)
+    tl.store(O + i, result, i < N)
+
+
+_NANSUM_CODE = {}
+
+
+def _execute(kernel, cache, key, grid, args):
+    launch = cache.get(key)
+    if launch is None:
+        compiled = kernel[grid,](*args, num_warps=4)
+        cache[key] = compiled[grid, 1, 1]
+    else:
+        launch(*args)
+
+
+def _make_nansum_backward(inp, dim, keepdim):
+    shape, dtype, device = (tuple(inp.shape), inp.dtype, inp.device)
+    rank, n = (len(shape), inp.numel())
+    if dim is None or (isinstance(dim, (tuple, list)) and (not dim)):
+        reduced = tuple(range(rank))
+    else:
+        dims = dim if isinstance(dim, (tuple, list)) else (dim,)
+        reduced = tuple(sorted({d % rank for d in dims})) if rank else ()
+    block, base = (1024, (device, dtype, shape, reduced, keepdim))
+    grid = (n + block - 1) // block
+    original = weakref.ref(inp)
+    original_contiguous = inp.is_contiguous()
+    common_key = (base, "scalar", inp.data_ptr() & 15)
+    scalar_launch = _NANSUM_CODE.get(common_key)
+    scalar_args = (n, shape, (), (), True, True, block)
+
+    def backward(saved, grad):
+        nonlocal scalar_launch
+        out = torch.empty(shape, dtype=dtype, device=device)
+        if not n:
+            return out
+        if (
+            original_contiguous
+            and saved is original()
+            and (grad.numel() == 1)
+            and (grad.dtype == dtype)
+        ):
+            with torch_device_fn.device(device):
+                if scalar_launch is None:
+                    compiled = _nansum_backward_kernel[grid,](
+                        saved, grad, out, *scalar_args, num_warps=4
+                    )
+                    scalar_launch = compiled[grid, 1, 1]
+                    _NANSUM_CODE[common_key] = scalar_launch
+                else:
+                    scalar_launch(saved, grad, out, *scalar_args)
+            return out
+        xc, scalar = (saved.is_contiguous(), grad.numel() == 1)
+        xs = () if xc else tuple(saved.stride())
+        if scalar:
+            gs = ()
+        elif keepdim:
+            gs = tuple(
+                (
+                    0 if axis in reduced else stride
+                    for (axis, stride) in enumerate(grad.stride())
+                )
+            )
+        else:
+            strides = iter(grad.stride())
+            gs = tuple(
+                (0 if axis in reduced else next(strides) for axis in range(rank))
+            )
+        key = (base, xs, gs, grad.dtype, saved.data_ptr() & 15, grad.data_ptr() & 15)
+        with torch_device_fn.device(device):
+            _execute(
+                _nansum_backward_kernel,
+                _NANSUM_CODE,
+                key,
+                grid,
+                (saved, grad, out, n, shape, xs, gs, xc, scalar, block),
+            )
+        return out
+
+    return backward
+
+
+def _nansum_forward(inp, dim=None, keepdim=False, *, dtype=None):
     if dim is None:
         result = _nansum_global(inp, dtype=dtype)
         return result.reshape([1] * inp.ndim) if keepdim else result
     return nansum_dim(inp, dim=dim, keepdim=keepdim, dtype=dtype)
+
+
+class NansumFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, dim, keepdim, dtype):
+        ctx.backward_plan = _make_nansum_backward(inp, dim, keepdim)
+        ctx.save_for_backward(inp)
+        return _nansum_forward(inp, dim=dim, keepdim=keepdim, dtype=dtype)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (inp,) = ctx.saved_tensors
+        grad = ctx.backward_plan(inp, grad_output)
+        return grad, None, None, None
+
+
+def nansum(inp, dim=None, keepdim=False, *, dtype=None):
+    logger.debug("GEMS_ENFLAME NANSUM")
+    if inp.is_floating_point() and inp.requires_grad:
+        return NansumFunction.apply(inp, dim, keepdim, dtype)
+    return _nansum_forward(inp, dim=dim, keepdim=keepdim, dtype=dtype)
 
 
 def nansum_out(inp, dim=None, keepdim=False, *, dtype=None, out=None):
