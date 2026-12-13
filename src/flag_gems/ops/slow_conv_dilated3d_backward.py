@@ -15,12 +15,123 @@
 import logging
 
 import torch
+import triton
+import triton.language as tl
 
-from flag_gems.ops.im2col import im2col
 from flag_gems.ops.slow_conv_transpose3d import slow_conv_transpose3d
-from flag_gems.ops.stack import stack
 
 logger = logging.getLogger(__name__)
+
+
+@triton.jit
+def _slow_conv_dilated3d_backward_weight_kernel(
+    grad_ptr,
+    input_ptr,
+    weight_grad_ptr,
+    N,
+    CO,
+    CI,
+    D,
+    H,
+    W,
+    DO,
+    HO,
+    WO,
+    SPATIAL,
+    grad_sN,
+    grad_sC,
+    grad_sD,
+    grad_sH,
+    grad_sW,
+    input_sN,
+    input_sC,
+    input_sD,
+    input_sH,
+    input_sW,
+    weight_grad_sN,
+    weight_grad_sC,
+    weight_grad_sD,
+    weight_grad_sH,
+    weight_grad_sW,
+    KD,
+    KH,
+    KW,
+    SD,
+    SH,
+    SW,
+    PD,
+    PH,
+    PW,
+    DD,
+    DH,
+    DW,
+    FP64: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    kw = pid % KW
+    tmp = pid // KW
+    kh = tmp % KH
+    tmp = tmp // KH
+    kd = tmp % KD
+    tmp = tmp // KD
+    ci = tmp % CI
+    co = tmp // CI
+
+    offsets = tl.arange(0, BLOCK)
+    if FP64:
+        acc = tl.zeros((BLOCK,), dtype=tl.float64)
+    else:
+        acc = tl.zeros((BLOCK,), dtype=tl.float32)
+
+    for n in range(N):
+        for start in range(0, SPATIAL, BLOCK):
+            sp = start + offsets
+            sp_mask = sp < SPATIAL
+            od = sp // (HO * WO)
+            rem = sp - od * (HO * WO)
+            oh = rem // WO
+            ow = rem - oh * WO
+
+            id_ = od * SD + kd * DD - PD
+            ih = oh * SH + kh * DH - PH
+            iw = ow * SW + kw * DW - PW
+            valid = (
+                sp_mask
+                & (id_ >= 0)
+                & (id_ < D)
+                & (ih >= 0)
+                & (ih < H)
+                & (iw >= 0)
+                & (iw < W)
+            )
+
+            grad_offsets = (
+                n * grad_sN + co * grad_sC + od * grad_sD + oh * grad_sH + ow * grad_sW
+            )
+            input_offsets = (
+                n * input_sN
+                + ci * input_sC
+                + id_ * input_sD
+                + ih * input_sH
+                + iw * input_sW
+            )
+            grad = tl.load(grad_ptr + grad_offsets, mask=valid, other=0.0)
+            inp = tl.load(input_ptr + input_offsets, mask=valid, other=0.0)
+            if FP64:
+                acc += grad.to(tl.float64) * inp.to(tl.float64)
+            else:
+                acc += grad.to(tl.float32) * inp.to(tl.float32)
+
+    result = tl.sum(acc, axis=0)
+    out_offsets = (
+        co * weight_grad_sN
+        + ci * weight_grad_sC
+        + kd * weight_grad_sD
+        + kh * weight_grad_sH
+        + kw * weight_grad_sW
+    )
+    tl.store(weight_grad_ptr + out_offsets, result)
 
 
 def slow_conv_dilated3d_backward(
@@ -34,11 +145,9 @@ def slow_conv_dilated3d_backward(
 ):
     """Backward of ``slow_conv_dilated3d`` (groups=1, 3-D dilated).
 
-    Composed from FlagGems primitives: the input gradient is the transposed
-    convolution of the output gradient by the weight; the weight gradient is
-    the im2col cross-product with the output gradient, where the depth taps
-    of the kernel are peeled one by one and each contributes a 2-D im2col of
-    the correspondingly offset depth slice (zero-padded along depth).
+    The input gradient uses the FlagGems transposed-convolution primitive.
+    The weight gradient is a direct reduction over the output-gradient
+    positions, avoiding large temporary im2col matrices.
     """
     logger.debug("GEMS SLOW_CONV_DILATED3D_BACKWARD")
     sh, sw, sd = stride
@@ -74,42 +183,50 @@ def slow_conv_dilated3d_backward(
         dilation=list(dilation),
     )
 
-    # zero-pad the input along depth so every depth tap index is in range
-    xp = torch.zeros(n, ci, d + 2 * pd, h, w, dtype=input.dtype, device=input.device)
-    xp[:, :, pd : pd + d] = input
-
-    # fp16/bf16 accumulate the cross-product in fp32; wider dtypes keep their
-    # own precision.
-    if input.dtype in (torch.float16, torch.bfloat16):
-        acc_dtype = torch.float32
-    else:
-        acc_dtype = input.dtype
-    g_flat = grad_output.reshape(n, grad_output.size(1), do * ho * wo).to(acc_dtype)
-
-    # Accumulate one depth tap at a time instead of assembling a large
-    # preallocated im2col buffer. Besides using less memory, this avoids
-    # intermediate buffers whose contents depend on every strided copy having
-    # completed before the matmul reads them.
-    gw_taps = []
-    for i in range(kd):
-        # depth slice for tap i: positions do * sd + i * dd in the padded array
-        sl = xp[:, :, i * dd : i * dd + sd * (do - 1) + 1 : sd]
-        sl = sl.permute(0, 2, 1, 3, 4).reshape(n * do, ci, h, w)
-        c = im2col(
-            sl,
-            [kh, kw],
-            dilation=[dh, dw],
-            padding=[ph, pw],
-            stride=[sh, sw],
-        )
-        # (n*do, ci*kh*kw, ho*wo) -> (n, ci*kh*kw, do*ho*wo)
-        c = c.view(n, do, ci, kh, kw, ho, wo).permute(0, 2, 3, 4, 1, 5, 6)
-        c = c.reshape(n, ci * kh * kw, do * ho * wo).to(acc_dtype)
-        gw_taps.append(g_flat @ c.transpose(1, 2))
-
-    # stack -> (n, co, kd, ci*kh*kw), then reduce the batch and restore the
-    # (co, ci, kd, kh, kw) weight layout.
-    gw = stack(gw_taps, dim=2).sum(0)
-    gw = gw.view(weight.size(0), kd, ci, kh, kw).permute(0, 2, 1, 3, 4)
-    gw = gw.contiguous().to(weight.dtype)
+    gw = torch.empty_like(weight)
+    grid = (weight.numel(),)
+    _slow_conv_dilated3d_backward_weight_kernel[grid](
+        grad_output,
+        input,
+        gw,
+        n,
+        weight.size(0),
+        ci,
+        d,
+        h,
+        w,
+        do,
+        ho,
+        wo,
+        do * ho * wo,
+        grad_output.stride(0),
+        grad_output.stride(1),
+        grad_output.stride(2),
+        grad_output.stride(3),
+        grad_output.stride(4),
+        input.stride(0),
+        input.stride(1),
+        input.stride(2),
+        input.stride(3),
+        input.stride(4),
+        gw.stride(0),
+        gw.stride(1),
+        gw.stride(2),
+        gw.stride(3),
+        gw.stride(4),
+        kd,
+        kh,
+        kw,
+        sd,
+        sh,
+        sw,
+        pd,
+        ph,
+        pw,
+        dd,
+        dh,
+        dw,
+        FP64=input.dtype == torch.float64,
+        BLOCK=256,
+    )
     return gi, gw
