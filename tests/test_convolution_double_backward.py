@@ -144,6 +144,15 @@ def test_convolution_double_backward(
     if not has_bias and has_ggb:
         pytest.skip("ggb requires a forward bias")
 
+    if flag_gems.vendor_name == "enflame" and any(output_padding):
+        # The GCU aten backend rejects a transposed convolution with a non-zero
+        # output_padding ("output_padding must be zero now" in topsop
+        # op_aten_conv_libra_common.h) and aborts the process instead of
+        # raising, so the plain forward used here to build the inputs cannot
+        # run.  The operator under test (_convolution_double_backward) is
+        # still covered by the zero-output_padding cases.
+        pytest.skip("conv_transpose with output_padding != 0 unsupported by GCU aten")
+
     torch.manual_seed(42)
     x = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     w = torch.randn(weight_shape, dtype=dtype, device=flag_gems.device)
@@ -212,6 +221,7 @@ def test_convolution_double_backward(
     atol = 2e-2 if dtype == torch.float16 else 1e-4
 
     names = ["grad_ggO", "grad_self", "grad_weight"]
+    assert isinstance(res, tuple) and len(res) == len(ref) == len(names)
     for r, ref_r, name in zip(res, ref, names):
         # A None grad-output input makes the corresponding dependency output
         # None on both sides (ggI=None -> grad_weight None; ggW=None -> grad_self
@@ -222,4 +232,7 @@ def test_convolution_double_backward(
             ), f"{name} should be None when its grad-output input is missing"
             continue
         assert r is not None, f"{name} should not be None"
+        assert r.device == x.device
+        assert r.dtype == dtype
+        assert r.shape == ref_r.shape
         utils.gems_assert_close(r, ref_r, dtype, atol=atol)

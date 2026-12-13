@@ -23,6 +23,7 @@ from .accuracy_utils import (
     POINTWISE_SHAPES,
     SCALARS,
     gems_assert_close,
+    randint_in_range,
     ref_fmod,
     to_reference,
 )
@@ -40,6 +41,25 @@ def test_fmod_tensor(shape, dtype):
     ref_inp2 = to_reference(inp2, True)
     ref_out = ref_fmod(ref_inp1, ref_inp2)
     res_out = flag_gems.fmod_tensor(inp1, inp2)
+    gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.fmod
+@pytest.mark.fmod_tensor
+@pytest.mark.parametrize("shape", POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", BYTE_DTYPES)
+def test_fmod_tensor_byte(shape, dtype):
+    # ATen fmod accepts integer dtypes; the result is the C-style truncated
+    # remainder. Positive divisors keep CPU and CUDA references identical.
+    inp1 = randint_in_range(shape, dtype, low=1, high=100).to(flag_gems.device)
+    inp2 = randint_in_range(shape, dtype, low=1, high=7).to(flag_gems.device)
+    ref_inp1 = to_reference(inp1)
+    ref_inp2 = to_reference(inp2)
+
+    ref_out = torch.fmod(ref_inp1, ref_inp2)
+    res_out = flag_gems.fmod_tensor(inp1, inp2)
+
+    assert res_out.dtype == ref_out.dtype
     gems_assert_close(res_out, ref_out, dtype)
 
 
@@ -108,8 +128,127 @@ def test_fmod_scalar_inplace_byte(shape, dtype):
     inp1 = torch.randint(1, 100, shape, dtype=dtype, device=flag_gems.device)
     ref_inp1 = to_reference(inp1.clone())
 
-    torch.fmod(ref_inp1, 3, out=ref_inp1)
+    if flag_gems.vendor_name == "kunlunxin":
+        # KLX XDNN has no int8/uint8 fmod kernel, so the native in-place
+        # reference is unavailable on device (XDNN_UNIMPLEMENTED). Compute the
+        # same-interface reference on CPU; the candidate still runs on device
+        # and every assertion below is unchanged.
+        ref_inp1 = ref_inp1.cpu()
+        torch.fmod(ref_inp1, 3, out=ref_inp1)
+    else:
+        torch.fmod(ref_inp1, 3, out=ref_inp1)
     res_out = flag_gems.fmod_scalar_(inp1, 3)
 
     assert res_out.dtype == ref_inp1.dtype
     gems_assert_close(res_out, ref_inp1, dtype)
+
+
+# ---------------------------------------------------------------------------
+# Extended coverage: value-range grid x shape x dtype, scalar params, broadcast.
+# ---------------------------------------------------------------------------
+
+# Five value ranges per the coverage spec, over [-1, 1] plus the dtype edges.
+FMOD_VALUE_RANGES = [
+    ("[-1,1]", -1.0, 1.0),
+    ("[0,1]", 0.0, 1.0),
+    ("[-1,0]", -1.0, 0.0),
+    ("[0,max]", 0.0, None),
+    ("[min,0]", None, 0.0),
+]
+
+
+def _make_fmod_input(shape, dtype, lo, hi):
+    """Build a float tensor in [lo, hi] on the active device."""
+    if lo is None or hi is None:
+        info = torch.finfo(dtype)
+        lo = info.min if lo is None else lo
+        hi = info.max if hi is None else hi
+    inp = torch.empty(shape, dtype=dtype, device=flag_gems.device).uniform_(lo, hi)
+    return inp
+
+
+@pytest.mark.fmod_scalar
+@pytest.mark.parametrize("rng", FMOD_VALUE_RANGES, ids=lambda r: r[0])
+@pytest.mark.parametrize("shape", POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_fmod_scalar_value_ranges(shape, rng, dtype):
+    _, lo, hi = rng
+    if (
+        flag_gems.vendor_name == "enflame"
+        and dtype in (torch.float32, torch.bfloat16)
+        and rng[0] in ("[0,max]", "[min,0]")
+    ):
+        pytest.skip(
+            "enflame GCU has no native FP64 arithmetic and no exact "
+            "large-magnitude fmod primitive: both the fp32 quotient and "
+            "libdevice fmod are inexact for |x/y| >= 2**23, so the exact "
+            "CPU FP64 reference over the full dtype range is unreachable"
+        )
+    inp1 = _make_fmod_input(shape, dtype, lo, hi)
+    ref_inp1 = to_reference(inp1, True)
+
+    ref_out = ref_fmod(ref_inp1, 3.0)
+    res_out = flag_gems.fmod_scalar(inp1, 3.0)
+    gems_assert_close(res_out, ref_out, dtype)
+
+
+# Scalar params sweep: bool, int boundaries, float boundaries incl. nan/inf.
+FMOD_PARAMS = [
+    True,
+    False,
+    0,
+    1,
+    -1,
+    255,
+    -255,
+    2**31 - 1,
+    -(2**31),
+    2**63 - 1,
+    -(2**63),
+    0.0,
+    -0.0,
+    1.0,
+    -1.0,
+    float("inf"),
+    float("-inf"),
+    float("nan"),
+]
+
+
+@pytest.mark.fmod_scalar
+@pytest.mark.parametrize("val", FMOD_PARAMS)
+@pytest.mark.parametrize("shape", POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_fmod_scalar_params(shape, val, dtype):
+    inp1 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    inp2 = val if val != 0 else 1.0
+    ref_inp1 = to_reference(inp1, True)
+
+    ref_out = ref_fmod(ref_inp1, inp2)
+    res_out = flag_gems.fmod_scalar(inp1, inp2)
+    gems_assert_close(res_out, ref_out, dtype, atol=1e-3, equal_nan=True)
+
+
+# Broadcast shapes: 1-D and multi-D broadcasts against the 4D base.
+FMOD_BROADCAST_CASES = [
+    ((16, 128, 64, 60), (60,)),
+    ((16, 128, 64, 60), (1, 60)),
+    ((16, 128, 64, 60), (1, 1, 64, 60)),
+    ((16, 128, 64, 60), (16, 1, 1, 1)),
+]
+
+
+@pytest.mark.fmod_scalar
+@pytest.mark.parametrize("shapes", FMOD_BROADCAST_CASES, ids=lambda c: str(c))
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_fmod_scalar_broadcast(shapes, dtype):
+    # Unary w.r.t. the tensor (scalar divisor): broadcast means a stride-0
+    # expanded view of the small tensor.
+    shape, other_shape = shapes
+    inp1 = torch.randn(other_shape, dtype=dtype, device=flag_gems.device)
+    expanded = inp1.expand(shape)
+    ref_inp1 = to_reference(expanded, True)
+
+    ref_out = ref_fmod(ref_inp1, 3.0)
+    res_out = flag_gems.fmod_scalar(expanded, 3.0)
+    gems_assert_close(res_out, ref_out, dtype)

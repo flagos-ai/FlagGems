@@ -16,12 +16,17 @@
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra.cann import libdevice
 from triton.runtime import driver
+
+from flag_gems.utils.shape_utils import MemOverlap, has_internal_overlapping
+
+from .acosh import acosh_value
 
 
 @triton.jit
-def _acosh_kernel(A_ptr, numel, BLOCK: tl.constexpr):
+def _acosh_kernel(
+    A_ptr, numel, BLOCK: tl.constexpr, SHAPE: tl.constexpr, STRIDES: tl.constexpr
+):
     pid = tl.program_id(0)
     nprog = tl.num_programs(0)
     # Persistent grid-stride loop: each program owns a fixed, disjoint set of
@@ -34,10 +39,16 @@ def _acosh_kernel(A_ptr, numel, BLOCK: tl.constexpr):
     while base < numel:
         offs = base + tl.arange(0, BLOCK)
         mask = offs < numel
-        x = tl.load(A_ptr + offs, mask=mask)
-        xf = x.to(tl.float32)
-        y = libdevice.acosh(xf)
-        tl.store(A_ptr + offs, y.to(x.dtype), mask=mask)
+        if len(SHAPE) > 0:
+            offsets = tl.full((BLOCK,), 0, dtype=tl.int64)
+            for axis in tl.static_range(len(SHAPE) - 1, -1, -1):
+                offsets += (offs % SHAPE[axis]).to(tl.int64) * STRIDES[axis]
+                offs //= SHAPE[axis]
+        else:
+            offsets = offs
+        x = tl.load(A_ptr + offsets, mask=mask, other=1.0)
+        y = acosh_value(x)
+        tl.store(A_ptr + offsets, y.to(x.dtype), mask=mask)
         base += step
 
 
@@ -50,20 +61,36 @@ def _num_vectorcore():
 
 
 def acosh_(A):
+    # ATen rejects in-place acosh on integer/bool inputs; mirror that check.
+    if not A.dtype.is_floating_point:
+        raise RuntimeError(
+            "result type Float can't be cast to the desired output type " f"{A.dtype}"
+        )
     numel = A.numel()
     if numel == 0:
         return A
+    contiguous = A.is_contiguous()
+    if not contiguous and has_internal_overlapping(A) == MemOverlap.Yes:
+        raise RuntimeError("acosh_: multiple elements share a memory location")
     # Adaptive tile: small tensors use a small tile to avoid over-allocating
     # registers/UB and mask overhead for a single-tile launch; large tensors
     # use a wide tile so the compiler can double-buffer MTE2/VEC/MTE3.
     ncores = _num_vectorcore()
-    if numel <= ncores * 1024:
+    if not contiguous:
+        BLOCK = 512
+    elif numel <= ncores * 1024:
         BLOCK = 1024
     else:
-        BLOCK = 16384
+        BLOCK = 4096
     ntiles = triton.cdiv(numel, BLOCK)
     # Pure Vector kernel: cap the persistent grid by available work and the
     # target's vector-core count (queried at runtime, not hard-coded).
     grid = (min(ncores, ntiles),)
-    _acosh_kernel[grid](A, numel, BLOCK=BLOCK)
+    _acosh_kernel[grid](
+        A,
+        numel,
+        BLOCK=BLOCK,
+        SHAPE=tuple(A.shape) if not contiguous else (),
+        STRIDES=A.stride() if not contiguous else (),
+    )
     return A

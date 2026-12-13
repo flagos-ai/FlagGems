@@ -279,6 +279,14 @@ def _pick_block(
 
 _PACK_DTYPES = frozenset((torch.float16, torch.bfloat16))
 
+# A packed word is split by bitcasting a 16-bit value, which the XPU lowering
+# cannot carry for bf16 (``TritonXPUDtypeConvert`` fails with "Cannot bitcast
+# data-type of size 16 to data-type of size 32").  The four-wide kernels are
+# selected from ``_PACK_MIN_ELEMS`` upward, so bf16 must also be rejected here,
+# at the selection predicate, and not only in the in-kernel ``_PACK_BF16``
+# gate that the element-indexed kernels use.
+_PACK_BF16_OK = _runtime_device.vendor_name != "kunlunxin"
+
 # Below this element count the acceptance latency is host-bound, so the guard
 # below (one Python ``reduce`` over the metadata values, ~1.2us at this list
 # size) would show up as a regression rather than being hidden behind the
@@ -325,6 +333,8 @@ def _pack_ok(
     for dt in dtypes:
         if dt not in _PACK_DTYPES:
             return False
+        if dt is torch.bfloat16 and not _PACK_BF16_OK:
+            return False
     return not (reduce(or_, values, 0) & 7)
 
 
@@ -335,7 +345,7 @@ def _pack_ok(
 
 # Four-wide 16-bit access decodes bf16 words with ``tt.bitcast``; backends
 # whose lowering cannot carry a 16-bit bitcast keep the element-indexed body.
-_PACK_BF16 = tl.constexpr(_runtime_device.vendor_name != "kunlunxin")
+_PACK_BF16 = tl.constexpr(_PACK_BF16_OK)
 
 # A by-value scalar is cast inside the kernel with ``.to(S_DT)``, which for a
 # bf16 output is ``arith.truncf ... : f64 to bf16``.  Only the CUDA backend
@@ -2019,7 +2029,51 @@ def _common_scalar(vals: Sequence[Any]) -> Optional[Any]:
     return first if count(first) == len(vals) else None
 
 
-def _meta_from_values(values: List[int], device: Any) -> torch.Tensor:
+# ---------------------------------------------------------------------------
+# CUDA graph capture lifetime
+# ---------------------------------------------------------------------------
+# A graph records a buffer's address, not a Python reference: a metadata table
+# read by a captured kernel must outlive the evictable memo, and the host
+# staging buffer of a recorded H2D must stay alive too.  While capturing, memo
+# hits are promoted into ``_CAPTURE_META``, and misses are built on the
+# capturing stream (graph private pool), kept out of the memo, and retained
+# with their staging buffer.
+_CAPTURE_META: List[torch.Tensor] = []
+_CAPTURE_META_IDS: set = set()
+_CAPTURE_HOST: List[torch.Tensor] = []
+_CAPTURE_CHECK: Any = None
+
+
+def _capture_active() -> bool:
+    """Whether the current stream is capturing, without assuming CUDA."""
+    global _CAPTURE_CHECK
+    check = _CAPTURE_CHECK
+    if check is None:
+        check = getattr(torch.cuda, "is_current_stream_capturing", None)
+        _CAPTURE_CHECK = check if check is not None else False
+        if check is None:
+            return False
+    elif check is False:
+        return False
+    try:
+        return check()
+    except Exception:
+        # A build without CUDA graph support: stop asking.
+        _CAPTURE_CHECK = False
+        return False
+
+
+def _retain_capture_meta(meta: torch.Tensor) -> None:
+    """Retain a capture-time metadata buffer for graph replay."""
+    ident = id(meta)
+    if ident not in _CAPTURE_META_IDS:
+        _CAPTURE_META_IDS.add(ident)
+        _CAPTURE_META.append(meta)
+
+
+def _meta_from_values(
+    values: List[int], device: Any, keep_host: bool = False
+) -> torch.Tensor:
     """Build an int64 device tensor holding ``values`` (one pageable H2D copy).
 
     ``array.array`` + ``frombuffer`` skips the generic sequence-to-tensor path,
@@ -2051,6 +2105,9 @@ def _meta_from_values(values: List[int], device: Any) -> torch.Tensor:
         # Skip the Python-level copy_ registration and go straight to the
         # CompositeExplicitAutograd implementation.
         _ATEN_COPY_REDISPATCH(_ATEN_COMPOSITE_KEYSET, out, host, True)
+    if keep_host:
+        # The H2D is recorded into the graph; replay reads this buffer later.
+        _CAPTURE_HOST.append(host)
     return out
 
 
@@ -2106,11 +2163,28 @@ def _device_meta(values: List[int], device: Any) -> torch.Tensor:
     if index is None:
         index = torch.cuda.current_device()
     stream = _triton_driver.active.get_current_stream(index)
+    capturing = _capture_active()
     last = _LAST_META
     if last[1] is stream and last[2] == device and last[0] == values:
-        return last[3]
+        meta = last[3]
+        if capturing:
+            _retain_capture_meta(meta)
+        return meta
     key = (device, stream, tuple(values))
     cached = _META_CACHE.get(key)
+    if capturing:
+        if cached is None:
+            # Built in the graph's private pool: keep it out of the memo and
+            # retain the H2D staging buffer.
+            meta = _meta_from_values(values, device, keep_host=True)
+            _retain_capture_meta(meta)
+            return meta
+        _retain_capture_meta(cached)
+        last[0] = values if isinstance(values, tuple) else list(values)
+        last[1] = stream
+        last[2] = device
+        last[3] = cached
+        return cached
     if cached is None:
         cached = _meta_from_values(values, device)
         if len(_META_CACHE) >= _META_CACHE_LIMIT:
@@ -3351,12 +3425,17 @@ def _ternary_upload(values: List[Any], dtype: torch.dtype, device: Any) -> torch
     ``array`` / ``struct`` + ``frombuffer`` keeps it out of the dispatcher, and
     redispatching ``aten::copy_`` at ``CompositeExplicitAutograd`` skips the
     Python registration.  The host buffer stays pageable and freshly built, so
-    the staging copy is ordered before the caller can reuse it.
+    the staging copy is ordered before the caller can reuse it; under stream
+    capture both buffers are retained instead.
     """
+    capturing = _capture_active()
     if _ATEN_COPY_REDISPATCH is None or _ATEN_COMPOSITE_KEYSET is None:
-        return torch.tensor([float(v) for v in values], dtype=dtype).to(
-            device, non_blocking=True
-        )
+        host = torch.tensor([float(v) for v in values], dtype=dtype)
+        out = host.to(device, non_blocking=True)
+        if capturing:
+            _CAPTURE_HOST.append(host)
+            _retain_capture_meta(out)
+        return out
     spec = _TERNARY_UPLOAD_TYPES.get(dtype)
     if spec is not None:
         code, host_dtype = spec
@@ -3369,9 +3448,12 @@ def _ternary_upload(values: List[Any], dtype: torch.dtype, device: Any) -> torch
     else:
         code = _TERNARY_PACK_CODES.get(dtype)
         if code is None:
-            return torch.tensor([float(v) for v in values], dtype=dtype).to(
-                device, non_blocking=True
-            )
+            host = torch.tensor([float(v) for v in values], dtype=dtype)
+            out = host.to(device, non_blocking=True)
+            if capturing:
+                _CAPTURE_HOST.append(host)
+                _retain_capture_meta(out)
+            return out
         try:
             host = torch.frombuffer(
                 struct.pack(f"<{len(values)}{code}", *values), dtype=dtype
@@ -3379,9 +3461,12 @@ def _ternary_upload(values: List[Any], dtype: torch.dtype, device: Any) -> torch
         except (struct.error, TypeError):
             # A non-real entry: keep the conversion error the generic path
             # raised rather than ``struct.error``.
-            return torch.tensor([float(v) for v in values], dtype=dtype).to(
-                device, non_blocking=True
-            )
+            host = torch.tensor([float(v) for v in values], dtype=dtype)
+            out = host.to(device, non_blocking=True)
+            if capturing:
+                _CAPTURE_HOST.append(host)
+                _retain_capture_meta(out)
+            return out
         host_dtype = dtype
     out = torch.empty(len(values), dtype=host_dtype, device=device)
     if out.device.type == "npu":
@@ -3392,6 +3477,9 @@ def _ternary_upload(values: List[Any], dtype: torch.dtype, device: Any) -> torch
         out.copy_(host, non_blocking=True)
     else:
         _ATEN_COPY_REDISPATCH(_ATEN_COMPOSITE_KEYSET, out, host, True)
+    if capturing:
+        _CAPTURE_HOST.append(host)
+        _retain_capture_meta(out)
     return out
 
 

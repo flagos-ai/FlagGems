@@ -146,6 +146,70 @@ def sgn_complex_kernel(
         tl.store(out_ri_ptr + base + 1, out_imag, mask=mask)
 
 
+@triton.jit
+def sgn_backward_kernel(
+    x_ptr,
+    grad_ptr,
+    sgn_ptr,
+    out_ptr,
+    n_elements,
+    BLOCK_SIZE: tl.constexpr,
+    IS_COMPLEX: tl.constexpr,
+    COMPUTE_IN_FP32: tl.constexpr,
+):
+    pid = tl.program_id(axis=0)
+    num_pids = tl.num_programs(axis=0)
+    arange = tl.arange(0, BLOCK_SIZE)
+    num_blocks = (n_elements + BLOCK_SIZE - 1) // BLOCK_SIZE
+    for block_id in tl.range(pid, num_blocks, num_pids):
+        offsets = block_id * BLOCK_SIZE + arange
+        mask = offsets < n_elements
+
+        if IS_COMPLEX:
+            base = offsets * 2
+            x_real = tl.load(x_ptr + base, mask=mask, other=0.0)
+            x_imag = tl.load(x_ptr + base + 1, mask=mask, other=0.0)
+            grad_real = tl.load(grad_ptr + base, mask=mask, other=0.0)
+            grad_imag = tl.load(grad_ptr + base + 1, mask=mask, other=0.0)
+
+            if COMPUTE_IN_FP32:
+                x_real = x_real.to(tl.float32)
+                x_imag = x_imag.to(tl.float32)
+                grad_real = grad_real.to(tl.float32)
+                grad_imag = grad_imag.to(tl.float32)
+
+            abs_real = tl.abs(x_real)
+            abs_imag = tl.abs(x_imag)
+            scale = tl.maximum(abs_real, abs_imag)
+            is_zero = scale == 0.0
+            safe_scale = tl.where(is_zero, 1.0, scale)
+            scaled_real = x_real / safe_scale
+            scaled_imag = x_imag / safe_scale
+            magnitude = scale * tl.sqrt(
+                scaled_real * scaled_real + scaled_imag * scaled_imag
+            )
+            safe_magnitude = tl.where(is_zero, 1.0, magnitude)
+            # Recompute sgn from x in compute dtype to match torch's full-precision derivative.
+            sgn_real = x_real / safe_magnitude
+            sgn_imag = x_imag / safe_magnitude
+            safe_denominator = tl.where(is_zero, 1.0, 2.0 * magnitude)
+
+            sgn_squared_real = sgn_real * sgn_real - sgn_imag * sgn_imag
+            sgn_squared_imag = 2.0 * sgn_real * sgn_imag
+            product_real = sgn_squared_real * grad_real + sgn_squared_imag * grad_imag
+            product_imag = sgn_squared_imag * grad_real - sgn_squared_real * grad_imag
+            out_real = tl.where(
+                is_zero, 0.0, (grad_real - product_real) / safe_denominator
+            )
+            out_imag = tl.where(
+                is_zero, 0.0, (grad_imag - product_imag) / safe_denominator
+            )
+            tl.store(out_ptr + base, out_real, mask=mask)
+            tl.store(out_ptr + base + 1, out_imag, mask=mask)
+        else:
+            tl.store(out_ptr + offsets, 0.0, mask=mask)
+
+
 def _sgn_impl(x: torch.Tensor, out: torch.Tensor):
     if x.device != out.device:
         raise RuntimeError("input and out must be on the same device")
@@ -192,100 +256,82 @@ def _sgn_impl(x: torch.Tensor, out: torch.Tensor):
     return out
 
 
+def sgn_backward(
+    x: torch.Tensor, grad_output: torch.Tensor, result: torch.Tensor
+) -> torch.Tensor:
+    """Compute the derivative used by ``aten::sgn`` in one Triton launch."""
+    logger.debug("GEMS_ENFLAME SGN_BACKWARD")
+    if x.device != grad_output.device or x.device != result.device:
+        raise RuntimeError("input, grad_output, and result must be on the same device")
+    if x.dtype != grad_output.dtype or x.dtype != result.dtype:
+        raise RuntimeError("input, grad_output, and result must have the same dtype")
+    if x.shape != grad_output.shape or x.shape != result.shape:
+        raise RuntimeError("input, grad_output, and result must have the same shape")
+
+    out = torch.empty_like(x, memory_format=torch.contiguous_format)
+    n_elements = x.numel()
+    if n_elements == 0:
+        return out
+
+    grid = lambda meta: (
+        min(triton.cdiv(n_elements, meta["BLOCK_SIZE"]), _SGN_GRID_CAP),
+    )
+    with torch_device_fn.device(x.device):
+        if x.is_complex():
+            real_dtype = {
+                torch.complex32: torch.float16,
+                torch.complex64: torch.float32,
+                torch.complex128: torch.float64,
+            }[x.dtype]
+            x_ri = x.contiguous().view(real_dtype).view(-1)
+            grad_ri = grad_output.contiguous().view(real_dtype).view(-1)
+            result_ri = result.contiguous().view(real_dtype).view(-1)
+            out_ri = out.view(real_dtype).view(-1)
+            sgn_backward_kernel[grid](
+                x_ri,
+                grad_ri,
+                result_ri,
+                out_ri,
+                n_elements,
+                BLOCK_SIZE=1024,
+                IS_COMPLEX=True,
+                COMPUTE_IN_FP32=x.dtype in (torch.complex32, torch.complex64),
+            )
+        else:
+            sgn_backward_kernel[grid](
+                x,
+                grad_output,
+                result,
+                out,
+                n_elements,
+                BLOCK_SIZE=_select_block(n_elements, x.dtype),
+                IS_COMPLEX=False,
+                COMPUTE_IN_FP32=False,
+            )
+    return out
+
+
+class SgnAutogradFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        result = _sgn_impl(x, torch.empty_like(x))
+        ctx.save_for_backward(x, result)
+        return result
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        x, result = ctx.saved_tensors
+        return sgn_backward(x, grad_output, result)
+
+
 def sgn(x: torch.Tensor):
-    logger.debug("GEMS_ENFLAME_GCU400 SGN")
+    logger.debug("GEMS_ENFLAME SGN")
+    if torch.is_grad_enabled() and x.requires_grad:
+        return SgnAutogradFunction.apply(x)
     out = torch.empty_like(x)
     return _sgn_impl(x, out)
 
 
 def sgn_out(x: torch.Tensor, *, out: torch.Tensor):
-    logger.debug("GEMS_ENFLAME_GCU400 SGN_OUT")
+    logger.debug("GEMS_ENFLAME SGN_OUT")
     return _sgn_impl(x, out)
-
-
-# ---------------------------------------------------------------------------
-# Native torch.sgn guard (torch_gcu topsaten runtime defects, P21 family)
-#
-# Probe matrix (job j20261111163337_b919f583, gcu400/L600, torch_gcu 2.11.0,
-# TORCH_GCU_ENABLE_INT64_AND_UINT64=1): native torch.sgn is broken for every
-# testable dtype on GCU --
-#   * float32/float16/bfloat16: returns the input unchanged (identity), 266/266
-#     elements wrong on a (2,19,7) randn probe;
-#   * complex64: ~65% of elements off by ~1e-7 (unnormalized-precision variant),
-#     and the overflow-safe hypot / pinned non-finite semantics of the tests are
-#     not reproduced;
-#   * uint8/int32/int64/bool: TOPSATEN_STATUS_NOT_SUPPORT CHECK abort (core
-#     dump, exit 134) -- same topsatenSign-family rejection the sign round hit;
-#   * int8: process hang (240s watchdog timeout).
-# The accuracy gate's reference leg calls torch.sgn directly on GCU tensors
-# (tests/test_sgn.py), so those calls die or compare against garbage before the
-# FlagGems candidate is judged.  Route exactly the broken dtypes through the
-# FlagGems kernel (bit-exact vs the CPU reference for every probed dtype and
-# layout); every other call passes through to the captured native callables
-# untouched (same narrow-shim family as the svd Tensor.to / complex-scalar-mul
-# and sign guards).  Benchmark note: the native baseline leg for the guarded
-# dtypes therefore measures the FlagGems kernel (there is no working native
-# implementation to compare against).
-_GUARDED_DEVICE_TYPES = ("gcu",)
-_GUARDED_DTYPES = (
-    torch.float16,
-    torch.float32,
-    torch.bfloat16,
-    torch.complex32,
-    torch.complex64,
-    torch.int8,
-    torch.int16,
-    torch.int32,
-    torch.int64,
-    torch.uint8,
-    torch.bool,
-)
-
-
-def _needs_native_sgn_guard(t):
-    return (
-        isinstance(t, torch.Tensor)
-        and t.device.type in _GUARDED_DEVICE_TYPES
-        and t.dtype in _GUARDED_DTYPES
-    )
-
-
-def _install_native_sgn_guard():
-    # The backend loader imports this file under several module names, so the
-    # module body (and this installer) runs more than once; the marker check
-    # keeps the first install authoritative and later runs a no-op.
-    native_sgn = torch.sgn
-    if getattr(native_sgn, "_flaggems_gcu_sgn_guard", False):
-        return
-    native_tensor_sgn = torch.Tensor.sgn
-    native_tensor_sgn_ = torch.Tensor.sgn_
-
-    def _sgn_guard(x, *, out=None):
-        if _needs_native_sgn_guard(x):
-            if out is None:
-                return sgn(x)
-            return sgn_out(x, out=out)
-        if out is None:
-            return native_sgn(x)
-        return native_sgn(x, out=out)
-
-    def _tensor_sgn_guard(self):
-        if _needs_native_sgn_guard(self):
-            return sgn(self)
-        return native_tensor_sgn(self)
-
-    def _tensor_sgn_guard_(self):
-        # In-place via the out-of-place kernel keeps non-contiguous and bool
-        # inputs correct without touching the aten.sgn_ fallback in sgn_.py.
-        if _needs_native_sgn_guard(self):
-            return sgn_out(self, out=self)
-        return native_tensor_sgn_(self)
-
-    for guard in (_sgn_guard, _tensor_sgn_guard, _tensor_sgn_guard_):
-        guard._flaggems_gcu_sgn_guard = True
-    torch.sgn = _sgn_guard
-    torch.Tensor.sgn = _tensor_sgn_guard
-    torch.Tensor.sgn_ = _tensor_sgn_guard_
-
-
-_install_native_sgn_guard()
