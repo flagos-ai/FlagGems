@@ -188,8 +188,4 @@ def _patch_generic_wrapper():
 _patch_generic_wrapper()
 
 
-__all__ = [
-    "take_along_dim_kernel",
-    "take_along_dim_gather_jit_function",
-    "_launch",
-]
+__all__ = ["take_along_dim_kernel"]
