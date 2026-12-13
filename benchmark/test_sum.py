@@ -65,10 +65,14 @@ def test_sum_out():
 
 @pytest.mark.sum_backward
 def test_sum_backward():
+    # The harness times a single autograd call. flag_gems.sum covers the
+    # full-reduction path whose backward this PR implements; sum_dim has no
+    # autograd routing, so ignore the positional dim the harness passes and
+    # always time the full reduction (mirrors std_mean's backward bench).
     bench = base.UnaryReductionBenchmark(
         op_name="sum_backward",
-        torch_op=torch.sum,
-        gems_op=flag_gems.sum,
+        torch_op=lambda inp, dim=None: torch.sum(inp),
+        gems_op=lambda inp, dim=None: flag_gems.sum(inp),
         dtypes=consts.FLOAT_DTYPES,
         is_backward=True,
     )
