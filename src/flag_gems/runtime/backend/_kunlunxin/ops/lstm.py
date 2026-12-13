@@ -21,8 +21,8 @@
 # overlay splits the work into two single-loop kernels that the XPU pipeline
 # accepts:
 #
-#   * ``_lstm_input_proj_kernel``  -- ``x @ W_ih^T + b_ih + b_hh`` for every
-#     timestep at once, into an fp32 scratch buffer;
+#   * ``_lstm_input_proj_kernel``  -- ``x @ W_ih^T + b_ih + b_hh`` for one
+#     bounded chunk of timesteps at a time, into an fp32 scratch buffer;
 #   * ``_lstm_recur_kernel``       -- ``h @ W_hh^T`` plus the scratch, the four
 #     gate activations and the cell/hidden update, one launch per timestep.
 #
@@ -45,6 +45,7 @@ __all__ = ["lstm"]
 _BLOCK_G_MAX = 64
 _BLOCK_H_MAX = 32
 _BLOCK_K_MAX = 32
+_PRE_CHUNK_BYTES = 16 << 20
 
 
 @libentry()
@@ -153,6 +154,7 @@ def _lstm_recur_kernel(
     c_next_ptr,
     out_ptr,
     seq_idx,
+    pre_idx,
     out_feature_offset,
     pre_stride_s,
     pre_stride_b,
@@ -178,7 +180,7 @@ def _lstm_recur_kernel(
     # The projected input gates seed the accumulators before the reduction
     # loop: the XPU backend miscompiles a load of the same index vector that
     # appears after a loop already indexed by it.
-    pre_row = pre_ptr + seq_idx * pre_stride_s + batch_idx * pre_stride_b
+    pre_row = pre_ptr + pre_idx * pre_stride_s + batch_idx * pre_stride_b
     i_acc = tl.load(pre_row + offs_h, mask=hmask, other=0.0)
     f_acc = tl.load(pre_row + HIDDEN_SIZE + offs_h, mask=hmask, other=0.0)
     g_acc = tl.load(pre_row + 2 * HIDDEN_SIZE + offs_h, mask=hmask, other=0.0)
@@ -259,6 +261,12 @@ def _ceil_power_of_2(value: int) -> int:
 
 def _block_size(value: int, maximum: int) -> int:
     return min(max(_ceil_power_of_2(value), 16), maximum)
+
+
+def _pre_chunk(seq_len: int, batch_size: int, gates: int) -> int:
+    """Timesteps per projection chunk, bounded by a fixed scratch budget."""
+    per_step = max(1, batch_size * gates * 4)
+    return max(1, min(seq_len, _PRE_CHUNK_BYTES // per_step))
 
 
 def _matrix_strides(tensor: torch.Tensor, rows: int, cols: int):
@@ -351,37 +359,12 @@ def _run_direction(
     _hx_in(cx[state_idx], c_a, batch_size, hidden_size, pad_k)
 
     gates = 4 * hidden_size
+    chunk = _pre_chunk(seq_len, batch_size, gates)
     pre = torch.empty(
-        (seq_len, batch_size, gates), device=layer_input.device, dtype=torch.float32
+        (chunk, batch_size, gates), device=layer_input.device, dtype=torch.float32
     )
     block_g = _block_size(gates, _BLOCK_G_MAX)
     block_k = _block_size(input_size, _BLOCK_K_MAX)
-    proj_grid = (
-        seq_len,
-        batch_size,
-        triton.cdiv(gates, block_g),
-    )
-    with torch_device_fn.device(layer_input.device):
-        _lstm_input_proj_kernel[proj_grid](
-            layer_input,
-            w_ih,
-            b_ih,
-            b_hh,
-            pre,
-            layer_input.stride(0),
-            layer_input.stride(1),
-            layer_input.stride(2),
-            w_ih_stride_r,
-            w_ih_stride_c,
-            b_ih_stride,
-            b_hh_stride,
-            INPUT_SIZE=input_size,
-            GATES=gates,
-            BATCH_SIZE=batch_size,
-            HAS_BIAS=has_biases,
-            BLOCK_G=block_g,
-            BLOCK_K=block_k,
-        )
 
     block_h = _block_size(hidden_size, _BLOCK_H_MAX)
     recur_grid = (
@@ -390,33 +373,61 @@ def _run_direction(
     )
     h_cur, h_other = h_a, h_b
     c_cur, c_other = c_a, c_b
+    chunk_starts = list(range(0, seq_len, chunk))
+    if reverse:
+        chunk_starts.reverse()
     with torch_device_fn.device(layer_input.device):
-        for step in range(seq_len):
-            seq_idx = seq_len - 1 - step if reverse else step
-            _lstm_recur_kernel[recur_grid](
+        for start in chunk_starts:
+            count = min(chunk, seq_len - start)
+            x_chunk = layer_input[start : start + count]
+            _lstm_input_proj_kernel[(count, batch_size, triton.cdiv(gates, block_g))](
+                x_chunk,
+                w_ih,
+                b_ih,
+                b_hh,
                 pre,
-                h_cur,
-                c_cur,
-                w_hh,
-                h_other,
-                c_other,
-                layer_output,
-                seq_idx,
-                out_feature_offset,
-                pre.stride(0),
-                pre.stride(1),
-                w_hh_stride_r,
-                w_hh_stride_c,
-                layer_output.stride(0),
-                layer_output.stride(1),
-                layer_output.stride(2),
-                HIDDEN_SIZE=hidden_size,
-                PAD_K=pad_k,
+                x_chunk.stride(0),
+                x_chunk.stride(1),
+                x_chunk.stride(2),
+                w_ih_stride_r,
+                w_ih_stride_c,
+                b_ih_stride,
+                b_hh_stride,
+                INPUT_SIZE=input_size,
                 GATES=gates,
-                BLOCK_H=block_h,
+                BATCH_SIZE=batch_size,
+                HAS_BIAS=has_biases,
+                BLOCK_G=block_g,
+                BLOCK_K=block_k,
             )
-            h_cur, h_other = h_other, h_cur
-            c_cur, c_other = c_other, c_cur
+            for step in range(count):
+                pre_idx = count - 1 - step if reverse else step
+                seq_idx = start + pre_idx
+                _lstm_recur_kernel[recur_grid](
+                    pre,
+                    h_cur,
+                    c_cur,
+                    w_hh,
+                    h_other,
+                    c_other,
+                    layer_output,
+                    seq_idx,
+                    pre_idx,
+                    out_feature_offset,
+                    pre.stride(0),
+                    pre.stride(1),
+                    w_hh_stride_r,
+                    w_hh_stride_c,
+                    layer_output.stride(0),
+                    layer_output.stride(1),
+                    layer_output.stride(2),
+                    HIDDEN_SIZE=hidden_size,
+                    PAD_K=pad_k,
+                    GATES=gates,
+                    BLOCK_H=block_h,
+                )
+                h_cur, h_other = h_other, h_cur
+                c_cur, c_other = c_other, c_cur
 
     _hx_out(h_cur, final_h[state_idx], batch_size, hidden_size, pad_k)
     _hx_out(c_cur, final_c[state_idx], batch_size, hidden_size, pad_k)
