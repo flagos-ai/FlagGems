@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.log1p import log1p_func
 from flag_gems.utils import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
@@ -65,7 +66,7 @@ class _SpecialXlog1Py(torch.autograd.Function):
         A, B = ctx.saved_tensors
         grad_A = grad_B = None
         if ctx.needs_input_grad[0]:
-            grad_A = grad_output * torch.log1p(B)
+            grad_A = grad_output * log1p_func(B)
         if ctx.needs_input_grad[1]:
             grad_B = grad_output * A / (1.0 + B)
         return grad_A, grad_B
