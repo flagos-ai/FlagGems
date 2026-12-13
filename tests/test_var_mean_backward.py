@@ -16,11 +16,13 @@
 """Accuracy tests for ``var_mean_backward``.
 
 Gradient of ``torch.var_mean``: the variance term
-``2 * (x - mean) / (N - correction)`` plus the mean term ``grad_mean / N``.
+``2 * grad_var * (x - mean) / (N - correction)`` plus the mean term
+``grad_mean / N``.
 
 ATen has no standalone schema for this gradient, so the reference is
 PyTorch autograd over the forward operator while the candidate is called
-directly through ``flag_gems.var_mean_backward``.
+either directly through ``flag_gems.var_mean_backward`` or end-to-end through
+``torch.var_mean`` after isolating the FlagGems registration.
 """
 
 import pytest
@@ -30,10 +32,14 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
-# 仅 fp32/fp64：该算子的 ATen 参考实现在 CUDA 上不支持 fp16/bf16。
 VAR_DTYPES = [torch.float32] + (
     [torch.float64] if flag_gems.runtime.device.support_fp64 else []
 )
+
+# All dtypes the backward kernel is expected to support: fp16/bf16 accumulate in
+# fp32 inside the Triton kernel, so they are valid even though the eager CUDA
+# reference for ``var`` itself only advertises fp32/fp64.
+ALL_DTYPES = VAR_DTYPES + [torch.float16, torch.bfloat16]
 
 # (shape, dim, correction, keepdim): dims are valid for the paired shape.
 CASES = [
@@ -48,28 +54,154 @@ CASES = [
 ]
 
 
+def _reference_grad(x, grad_var, grad_mean, dim, correction, keepdim):
+    """Autograd gradient of ``torch.var_mean`` in reference space.
+
+    Computed in fp64 so fp16/bf16 candidates are compared against a stable
+    reference rather than against their own rounding of the forward pass.
+    """
+    ref_x = utils.to_reference(x.detach(), True).requires_grad_(True)
+    ref_var, ref_mean = torch.var_mean(
+        ref_x, dim=dim, correction=correction, keepdim=keepdim
+    )
+    (ref_grad,) = torch.autograd.grad(
+        (ref_var, ref_mean),
+        ref_x,
+        (utils.to_reference(grad_var.detach()), utils.to_reference(grad_mean.detach())),
+    )
+    return ref_grad
+
+
+def _assert_same_inf_nan(res, expected, dtype):
+    """Compare NaN/inf positions, then the finite values.
+
+    ``utils.to_cpu`` moves the result next to the reference so this holds under
+    ``--ref cpu`` too.
+    """
+    res = utils.to_cpu(res, expected)
+    assert torch.equal(torch.isnan(res), torch.isnan(expected))
+    assert torch.equal(
+        torch.isinf(res) & (res > 0), torch.isinf(expected) & (expected > 0)
+    )
+    assert torch.equal(
+        torch.isinf(res) & (res < 0), torch.isinf(expected) & (expected < 0)
+    )
+    finite = torch.isfinite(res)
+    utils.gems_assert_close(res[finite], expected[finite], dtype)
+
+
 @pytest.mark.var_mean_backward
 @pytest.mark.parametrize("shape,dim,correction,keepdim", CASES)
 @pytest.mark.parametrize("dtype", VAR_DTYPES)
 def test_var_mean_backward(shape, dim, correction, keepdim, dtype):
     x = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    ref_x = utils.to_reference(x, True).requires_grad_(True)
     ref_var, ref_mean = torch.var_mean(
-        ref_x, dim=dim, correction=correction, keepdim=keepdim
+        utils.to_reference(x, True), dim=dim, correction=correction, keepdim=keepdim
     )
     grad_var = torch.randn(ref_var.shape, dtype=dtype, device=flag_gems.device)
     grad_mean = torch.randn(ref_mean.shape, dtype=dtype, device=flag_gems.device)
-    (ref_grad,) = torch.autograd.grad(
-        (ref_var, ref_mean),
-        ref_x,
-        (utils.to_reference(grad_var), utils.to_reference(grad_mean)),
-    )
 
     res_grad = flag_gems.var_mean_backward(
         grad_var, grad_mean, x, dim, correction, keepdim
     )
     assert res_grad.shape == x.shape
-    utils.gems_assert_close(res_grad, ref_grad, dtype)
+    assert res_grad.dtype == dtype
+    assert res_grad.device == x.device
+    utils.gems_assert_close(
+        res_grad,
+        _reference_grad(x, grad_var, grad_mean, dim, correction, keepdim),
+        dtype,
+    )
+
+
+@pytest.mark.var_mean_backward
+@pytest.mark.parametrize("dtype", ALL_DTYPES)
+def test_var_mean_backward_long_row(dtype):
+    """A row longer than the 4096-element tile must produce a full gradient.
+
+    The two halves of the row carry different distributions, so truncating the
+    reduction to the first tile changes the mean *and* leaves the second half of
+    the output unwritten; checking every element catches both. This is the case
+    the ``exact = (block == K)``-before-clamp bug failed.
+    """
+    device = flag_gems.device
+    first = torch.randn(2, 4096, device=device) * 0.1
+    second = torch.randn(2, 4096, device=device) * 10.0
+    x = torch.cat([first, second], dim=1).to(dtype)
+    grad_var = torch.ones(2, dtype=dtype, device=device)
+    grad_mean = torch.ones(2, dtype=dtype, device=device)
+
+    res_grad = flag_gems.var_mean_backward(grad_var, grad_mean, x, [1], 1.0, False)
+    assert res_grad.shape == x.shape
+    # Nothing may be left at the ``torch.empty_like`` sentinel.
+    assert not torch.isnan(res_grad).any()
+    utils.gems_assert_close(
+        res_grad, _reference_grad(x, grad_var, grad_mean, [1], 1.0, False), dtype
+    )
+
+
+@pytest.mark.var_mean_backward
+@pytest.mark.parametrize("k", [4095, 4096, 4097])
+@pytest.mark.parametrize("dtype", ALL_DTYPES)
+def test_var_mean_backward_tile_boundary(k, dtype):
+    """Reduction lengths around the tile cap exercise exact and looping paths."""
+    device = flag_gems.device
+    x = torch.randn(2, k, device=device).to(dtype)
+    grad_var = torch.randn(2, dtype=dtype, device=device)
+    grad_mean = torch.randn(2, dtype=dtype, device=device)
+
+    res_grad = flag_gems.var_mean_backward(grad_var, grad_mean, x, [1], 1.0, False)
+    assert res_grad.shape == x.shape
+    utils.gems_assert_close(
+        res_grad, _reference_grad(x, grad_var, grad_mean, [1], 1.0, False), dtype
+    )
+
+
+@pytest.mark.var_mean_backward
+@pytest.mark.parametrize("dtype", ALL_DTYPES)
+def test_var_mean_backward_grad_paths(dtype):
+    """Differentiate w.r.t. variance alone, mean alone, and both together."""
+    device = flag_gems.device
+    x = torch.randn(3, 4097, device=device).to(dtype)
+    grad_var = torch.randn(3, dtype=dtype, device=device)
+    grad_mean = torch.randn(3, dtype=dtype, device=device)
+    zero_var = torch.zeros_like(grad_var)
+    zero_mean = torch.zeros_like(grad_mean)
+
+    for gv, gm in ((grad_var, zero_mean), (zero_var, grad_mean), (grad_var, grad_mean)):
+        res_grad = flag_gems.var_mean_backward(gv, gm, x, [1], 1.0, False)
+        utils.gems_assert_close(
+            res_grad, _reference_grad(x, gv, gm, [1], 1.0, False), dtype
+        )
+
+
+@pytest.mark.var_mean_backward
+@pytest.mark.parametrize("dtype", ALL_DTYPES)
+def test_var_mean_backward_noncontiguous(dtype):
+    """A transposed input takes the general stride-driven kernel."""
+    device = flag_gems.device
+    base = torch.randn(5, 3, 4097, device=device).transpose(0, 1)
+    x = base.to(dtype)
+    assert not x.is_contiguous()
+    grad_var = torch.randn(3, 5, dtype=dtype, device=device)
+    grad_mean = torch.randn(3, 5, dtype=dtype, device=device)
+
+    res_grad = flag_gems.var_mean_backward(grad_var, grad_mean, x, [2], 1.0, False)
+    assert res_grad.shape == x.shape
+    utils.gems_assert_close(
+        res_grad, _reference_grad(x, grad_var, grad_mean, [2], 1.0, False), dtype
+    )
+
+
+@pytest.mark.var_mean_backward
+@pytest.mark.parametrize("dtype", ALL_DTYPES)
+def test_var_mean_backward_empty(dtype):
+    x = torch.empty(0, 7, dtype=dtype, device=flag_gems.device)
+    grad_var = torch.empty(0, dtype=dtype, device=flag_gems.device)
+    grad_mean = torch.empty(0, dtype=dtype, device=flag_gems.device)
+    res_grad = flag_gems.var_mean_backward(grad_var, grad_mean, x, [1], 1.0, False)
+    assert res_grad.shape == x.shape
+    assert res_grad.numel() == 0
 
 
 @pytest.mark.var_mean_backward
@@ -90,3 +222,98 @@ def test_var_mean_backward_closed_form(dtype):
         + ref_grad_mean.unsqueeze(1) / 5
     )
     utils.gems_assert_close(res_grad, expected, dtype)
+
+
+@pytest.mark.var_mean_backward
+@pytest.mark.parametrize("dtype", VAR_DTYPES)
+def test_var_mean_backward_degenerate_correction(dtype):
+    """``N - correction <= 0`` must follow ATen's inf/nan semantics.
+
+    A full reduction (``dim=None``, PyTorch's ``var_mean(Tensor, bool)``
+    overload) returns ``grad_var * where(x == mean, nan, inf)`` and drops the
+    mean term; an explicit ``dim`` keeps ``2 * grad_var * (x - mean) /
+    (N - correction)`` plus ``grad_mean / N``, which is finite again as soon as
+    the denominator is negative.
+    """
+    device = flag_gems.device
+
+    def ref(x, dim, correction, grad_var, grad_mean, keepdim=False):
+        return _reference_grad(x, grad_var, grad_mean, dim, correction, keepdim)
+
+    # Full reduction, N == correction -> +-inf where x != mean, nan where equal.
+    x = torch.tensor([1.0, 2.0, 3.0], dtype=dtype, device=device)
+    gv = torch.tensor(1.0, dtype=dtype, device=device)
+    gm = torch.tensor(1.0, dtype=dtype, device=device)
+    res = flag_gems.var_mean_backward(gv, gm, x, None, 3.0, False)
+    _assert_same_inf_nan(res, ref(x, None, 3.0, gv, gm), dtype)
+
+    # N < correction with a negative upstream gradient flips the infinity sign.
+    neg = flag_gems.var_mean_backward(-gv, gm, x, None, 5.0, False)
+    _assert_same_inf_nan(neg, ref(x, None, 5.0, -gv, gm), dtype)
+
+    # A single element with the default correction: the true gradient is nan.
+    single = torch.tensor([3.0], dtype=dtype, device=device)
+    res = flag_gems.var_mean_backward(gv, gm, single, [0], 1.0, False)
+    assert torch.isnan(res).all()
+
+    # Explicit dim: N == correction is nan/-inf/inf, N < correction is finite.
+    x2 = torch.arange(1.0, 7.0, dtype=dtype, device=device).reshape(2, 3)
+    grad = torch.ones(2, dtype=dtype, device=device)
+    zero = torch.zeros(2, dtype=dtype, device=device)
+    for correction in (3.0, 4.0):
+        res = flag_gems.var_mean_backward(grad, zero, x2, 1, correction, False)
+        _assert_same_inf_nan(res, ref(x2, 1, correction, grad, zero), dtype)
+
+
+@pytest.mark.var_mean_backward
+@pytest.mark.parametrize("dtype", VAR_DTYPES)
+def test_var_mean_backward_reaches_triton_autograd(dtype):
+    """The real ``torch.var_mean`` forward must reach our autograd bridge."""
+    flag_gems.only_enable(include=["var_mean"])
+    device = flag_gems.device
+    # Different distributions per half so a truncated reduction is visible.
+    x = torch.cat(
+        [
+            torch.randn(2, 4096, device=device) * 0.1,
+            torch.randn(2, 4096, device=device) * 10.0,
+        ],
+        dim=1,
+    ).to(dtype)
+
+    ref_x = utils.to_reference(x.detach(), True).requires_grad_(True)
+    ref_var, ref_mean = torch.var_mean(ref_x, dim=1, correction=1.0)
+    grad_var = torch.ones(ref_var.shape, dtype=dtype, device=device)
+    grad_mean = torch.ones(ref_mean.shape, dtype=dtype, device=device)
+    (ref_grad,) = torch.autograd.grad(
+        (ref_var, ref_mean),
+        ref_x,
+        (utils.to_reference(grad_var.detach()), utils.to_reference(grad_mean.detach())),
+    )
+
+    gem_x = x.detach().requires_grad_(True)
+    gem_var, gem_mean = torch.var_mean(gem_x, dim=1, correction=1.0)
+    # Proof the autograd key falls through to VarMeanFunction, not ATen's
+    # VarMeanBackward0.
+    assert type(gem_var.grad_fn).__name__ == "VarMeanFunctionBackward"
+    (res_grad,) = torch.autograd.grad((gem_var, gem_mean), gem_x, (grad_var, grad_mean))
+    assert res_grad.shape == x.shape
+    assert not (res_grad[:, 4096:] == 0).all()
+    utils.gems_assert_close(res_grad, ref_grad, dtype)
+
+
+@pytest.mark.var_mean_backward
+def test_var_mean_backward_keeps_cpu_autograd():
+    """The Autograd fallthrough must only touch the backend's own key.
+
+    Registering it on the generic ``Autograd`` key would also replace
+    ``AutogradCPU``'s formula, and a CPU leaf would come back with
+    ``grad_fn is None``. Guard against that regression.
+    """
+    flag_gems.only_enable(include=["var_mean"])
+    cpu_x = torch.randn(4, 5, requires_grad=True)
+    cpu_var, cpu_mean = torch.var_mean(cpu_x, dim=1, correction=1.0)
+    assert type(cpu_var.grad_fn).__name__ == "VarMeanBackward0"
+    (cpu_grad,) = torch.autograd.grad(
+        (cpu_var, cpu_mean), cpu_x, (torch.ones(4), torch.ones(4))
+    )
+    assert cpu_grad.shape == cpu_x.shape

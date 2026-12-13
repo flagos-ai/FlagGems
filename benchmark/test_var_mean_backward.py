@@ -24,7 +24,7 @@ from . import base
 CASES = [
     ((1024,), [0], 1.0, False),
     ((1024, 1024), [1], 1.0, False),
-    ((1024, 1024), [1], 0.0, True),
+    ((2, 8192), [1], 1.0, False),
     ((4096, 4096), [1], 1.0, False),
     ((64, 1024, 1024), [2], 1.0, True),
 ]
@@ -87,10 +87,8 @@ def test_var_mean_backward():
         op_name="var_mean_backward",
         torch_op=torch_op,
         gems_op=flag_gems.var_mean_backward,
-        # var/var_mean 的 CUDA 参考实现只支持 fp32/fp64，故此处只测 fp32。
-        # SOLVE_DTYPES 为硬编码：该算子的 ATen 参考实现只支持 fp32/fp64。
-        # VAR_DTYPES 为硬编码：该算子的 ATen 参考实现只支持 fp32/fp64。
-        # REAL_DTYPES 为硬编码：该算子的 ATen 参考实现只支持 fp32/fp64。
+        # Only fp32/fp64: the eager CUDA reference for var/var_mean does not
+        # advertise fp16/bf16, so the torch baseline cannot be built for them.
         dtypes=[torch.float32]
         + ([torch.float64] if flag_gems.runtime.device.support_fp64 else []),
     )

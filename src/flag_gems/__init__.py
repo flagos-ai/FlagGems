@@ -73,6 +73,14 @@ SpecOpRegistrar(registry=globals(), vendor=vendor_name).apply()
 registrar = GeneralOpRegistrar
 current_work_registrar = None
 AUTOGRAD_DISPATCH_KEY = torch._C.DispatchKey.Autograd.name
+# The backend-specific Autograd key (AutogradCUDA on NVIDIA, AutogradNPU on
+# Ascend, ...). Registering a *generic* `Autograd` kernel installs a
+# catch-all that is hit by every backend, so a fallthrough there also replaces
+# AutogradCPU's formula and CPU tensors silently lose their autograd node —
+# e.g. `torch.sin(cpu_leaf)` returns a tensor with `grad_fn is None`. Ops that
+# only override one backend's device key must register their Autograd
+# fallthrough on this key instead.
+AUTOGRAD_BACKEND_DISPATCH_KEY = "Autograd" + backend_info.dispatch_key
 CONJUGATE_DISPATCH_KEY = torch._C.DispatchKey.Conjugate.name
 QUANTIZED_CUDA_DISPATCH_KEY = torch._C.DispatchKey.QuantizedCUDA.name
 SPARSE_CSR_DISPATCH_KEY = "SparseCsr" + backend_info.dispatch_key
@@ -2867,7 +2875,18 @@ _FULL_CONFIG = (
     ("var", var),
     ("var.correction", var_correction),
     ("var.dim", var_dim),
-    ("var_mean.correction", var_mean),
+    # var_mean is CompositeImplicitAutograd in ATen, so a device-key override
+    # alone replaces the composite kernel and there is no Autograd kernel left
+    # to differentiate. The fallthrough hands the differentiable path to
+    # VarMeanFunction, whose backward calls flag_gems.ops.var_mean_backward
+    # (cf. the ``clone`` / ``adaptive_avg_pool3d`` entries). It is registered on
+    # the backend-specific Autograd key so CPU tensors keep ATen's own formula.
+    (
+        "var_mean.correction",
+        var_mean,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("vdot", vdot),
     ("view_as_complex_copy", view_as_complex_copy),
     ("view_as_real_copy", view_as_real_copy),
