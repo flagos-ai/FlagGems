@@ -86,8 +86,9 @@ def test_operator_contract_var_mean_partial_precision(dtype):
     x_ref = torch.tensor(values, dtype=dtype)
     expected = torch.var_mean(x_ref)
     actual = flag_gems.var_mean(x_ref.to(flag_gems.device))
+    atol = 1e-7 if dtype == torch.float64 else 1e-5
     for got, ref in zip(actual, expected):
-        utils.gems_assert_close(got.cpu(), ref, dtype, torch_tolerances=(None, None))
+        utils.gems_assert_close(got.cpu(), ref, dtype, atol=atol)
 
 
 @pytest.mark.var_mean
@@ -99,9 +100,11 @@ def test_operator_contract_var_mean_strided_fp64(dim):
     expected = torch.var_mean(x_ref, dim=dim, keepdim=True)
     actual = flag_gems.var_mean(x, dim=dim, keepdim=True)
     for got, ref in zip(actual, expected):
-        utils.gems_assert_close(
-            got.cpu(), ref, torch.float64, equal_nan=True, torch_tolerances=(1e-5, 1e-5)
-        )
+        assert got.shape == ref.shape
+        assert got.dtype == ref.dtype == torch.float64
+        # The shared close helper fixes FP64 rtol at 1e-7.
+        close = torch.isclose(got.cpu(), ref, rtol=1e-5, atol=1e-5, equal_nan=True)
+        utils.gems_assert_equal(close, torch.ones_like(close))
 
 
 @pytest.mark.var_mean
@@ -121,9 +124,15 @@ def test_var_mean_welford_empty_partial_identity(size, monkeypatch):
 
     observed.__name__ = original.__name__
     monkeypatch.setattr(flag_gems, "var_mean", observed)
-    with utils.scoped_reduction_registration("var_mean"):
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=lib, include=["var_mean"])
         assert "var_mean.correction" in flag_gems.all_registered_keys()
         actual = torch.ops.aten.var_mean.correction(x, correction=0)
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
     assert calls == [True]
     for got, ref in zip(actual, expected):
         utils.gems_assert_equal(got, ref)
@@ -138,9 +147,7 @@ def test_operator_contract_var_mean_empty_and_scalar(shape, dim):
     expected = torch.var_mean(x_ref, dim=dim, keepdim=True)
     actual = flag_gems.var_mean(x_ref.to(flag_gems.device), dim=dim, keepdim=True)
     for got, ref in zip(actual, expected):
-        utils.gems_assert_close(
-            got.cpu(), ref, x_ref.dtype, equal_nan=True, torch_tolerances=(None, None)
-        )
+        utils.gems_assert_close(got.cpu(), ref, x_ref.dtype, equal_nan=True, atol=1e-5)
 
 
 @pytest.mark.var_mean

@@ -98,9 +98,7 @@ def test_operator_contract_std_cancellation_and_correction(values, dtype, correc
     x_ref = torch.tensor(values, dtype=dtype)
     expected = torch.std(x_ref, correction=correction)
     actual = flag_gems.std(x_ref.to(flag_gems.device), correction=correction)
-    utils.gems_assert_close(
-        actual.cpu(), expected, dtype, equal_nan=True, torch_tolerances=(None, None)
-    )
+    utils.gems_assert_close(actual.cpu(), expected, dtype, equal_nan=True, atol=1e-5)
 
 
 @pytest.mark.std
@@ -111,13 +109,12 @@ def test_operator_contract_std_strided_fp64(dim):
     x = x_ref.T.to(flag_gems.device).T
     expected = torch.std(x_ref, dim=dim, keepdim=True)
     actual = flag_gems.std(x, dim=dim, keepdim=True)
-    utils.gems_assert_close(
-        actual.cpu(),
-        expected,
-        torch.float64,
-        equal_nan=True,
-        torch_tolerances=(1e-5, 1e-5),
-    )
+    assert actual.shape == expected.shape
+    assert actual.dtype == expected.dtype == torch.float64
+    # The shared close helper fixes FP64 rtol at 1e-7. Keep this case's
+    # original explicit 1e-5 relative and absolute error bound.
+    close = torch.isclose(actual.cpu(), expected, rtol=1e-5, atol=1e-5, equal_nan=True)
+    utils.gems_assert_equal(close, torch.ones_like(close))
 
 
 @pytest.mark.std
@@ -137,9 +134,15 @@ def test_std_welford_empty_partial_identity(size, monkeypatch):
 
     observed.__name__ = original.__name__
     monkeypatch.setattr(flag_gems, "std", observed)
-    with utils.scoped_reduction_registration("std"):
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=lib, include=["std"])
         assert "std.correction" in flag_gems.all_registered_keys()
         actual = torch.ops.aten.std.correction(x, correction=0)
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
     assert calls == [True]
     utils.gems_assert_equal(actual, expected)
 
@@ -157,7 +160,7 @@ def test_operator_contract_std_empty_and_scalar(shape, dim):
         expected,
         x_ref.dtype,
         equal_nan=True,
-        torch_tolerances=(None, None),
+        atol=1e-5,
     )
 
 
