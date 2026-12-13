@@ -80,6 +80,7 @@ def _index_select_generic(inp, dim, index):
 
     if index.ndim == 0:
         index = index.unsqueeze(0)
+    index = index.contiguous()
     dim = dim % inp.ndim
     inp_shape = list(inp.shape)
     index_len = index.numel()
@@ -197,6 +198,7 @@ if HAS_TENSORVIEW:
         logger.debug("GEMS_ASCEND INDEX_SELECT(TENSORVIEW)")
         if index.ndim == 0:
             index = index.unsqueeze(0)
+        index = index.contiguous()
         inp = inp.contiguous()
         num_rows = inp.shape[0]
         # Trailing dimensions collapse into one contiguous row.
