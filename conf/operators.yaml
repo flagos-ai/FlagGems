@@ -4369,9 +4369,9 @@ ops:
   stages:
   - alpha: '5.5'
 - id: conv_depthwise3d_backward
-  description: The backward computation of `conv_depthwise3d()`, computing the gradient
-    with respect to the input tensor. Exercised through the autograd of the forward
-    operator.
+  description: The backward computation of `conv_depthwise3d()`, producing the gradients
+    with respect to the input tensor, the depthwise weight and the bias. Exercised
+    through the autograd of the forward operator.
   for:
   - conv_depthwise3d
   labels:
@@ -4380,7 +4380,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - alpha: '5.5.0'
+  - alpha: '5.6.0'
 - id: conv_tbc
   description: Applies a 1D convolution over an input with time-batch-channel (T,
     B, C) layout.

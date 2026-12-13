@@ -157,19 +157,21 @@ def conv_depthwise3d_kernel(
 class ConvDepthwise3DFunction(torch.autograd.Function):
     """Autograd node for ``conv_depthwise3d``.
 
-    ``aten::conv_depthwise3d`` has no standalone backward operator, so the
-    gradient w.r.t. the input runs the Triton kernel in
-    ``conv_depthwise3d_backward``. Only the input gradient is produced: weight
-    and bias gradients are not implemented, matching the other conv backward
-    operators in this repo (``cudnn_convolution_backward``,
-    ``convolution_overrideable_backward``).
+    ``aten::conv_depthwise3d`` is a CompositeExplicitAutograd op whose autograd
+    node is ATen's ``ConvolutionBackward0``. It differentiates w.r.t. the
+    input, the weight and the bias, so this wrapper must produce all three --
+    returning ``None`` for the parameter gradients silently drops them.
+
+    The three gradients are computed by the Triton kernels in
+    ``flag_gems.ops.conv_depthwise3d_backward``.
     """
 
     @staticmethod
     def forward(ctx, input, weight, kernel_size, bias, stride, padding, dilation):
-        # The input gradient only needs the input's shape/dtype/device, never
-        # its values, but saving the tensor keeps that metadata exact.
-        ctx.save_for_backward(input, weight)
+        # The backward needs the input and the weight values (grad_weight and
+        # grad_bias are reductions over both), not just their metadata. The bias
+        # is saved only so that grad_bias can reuse its shape/dtype/device.
+        ctx.save_for_backward(input, weight, bias)
         ctx.kernel_size = kernel_size
         ctx.stride = stride
         ctx.padding = padding
@@ -180,23 +182,48 @@ class ConvDepthwise3DFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        input, weight = ctx.saved_tensors
+        input, weight, bias = ctx.saved_tensors
         from flag_gems.ops.conv_depthwise3d_backward import conv_depthwise3d_backward
 
-        grad_input = conv_depthwise3d_backward(
-            grad_output,
-            input,
-            weight,
-            ctx.kernel_size,
-            ctx.stride,
-            ctx.padding,
-            ctx.dilation,
-        )
-        return grad_input, None, None, None, None, None, None
+        # ``None`` marks "this input does not need its gradient" for the
+        # autograd engine; ATen returns None for the same slots.
+        needs_input, needs_weight = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+        needs_bias = bias is not None and ctx.needs_input_grad[3]
+        grad_input = grad_weight = grad_bias = None
+        if needs_input or needs_weight or needs_bias:
+            gi, gw, gb = conv_depthwise3d_backward(
+                grad_output,
+                input,
+                weight,
+                ctx.kernel_size,
+                ctx.stride,
+                ctx.padding,
+                ctx.dilation,
+                bias=bias if needs_bias else None,
+            )
+            if needs_input:
+                grad_input = gi
+            if needs_weight:
+                grad_weight = gw
+            if needs_bias:
+                grad_bias = gb
+        return grad_input, grad_weight, None, grad_bias, None, None, None
 
 
 def conv_depthwise3d(input, weight, kernel_size, bias, stride, padding, dilation):
-    if torch.is_grad_enabled() and input.requires_grad:
+    # Unsupported training requests must be rejected *before* the custom path
+    # is entered, otherwise the wrapper would silently return a wrong gradient.
+    if bias is not None and bias.shape != (weight.shape[0],):
+        raise RuntimeError(
+            "conv_depthwise3d: bias must have one element per output channel, "
+            f"got shape {tuple(bias.shape)} for {weight.shape[0]} channels"
+        )
+    needs_grad = (
+        input.requires_grad
+        or weight.requires_grad
+        or (bias is not None and bias.requires_grad)
+    )
+    if torch.is_grad_enabled() and needs_grad:
         return ConvDepthwise3DFunction.apply(
             input, weight, kernel_size, bias, stride, padding, dilation
         )

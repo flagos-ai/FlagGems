@@ -21,16 +21,19 @@ import flag_gems
 
 from . import base, consts
 
-# (input shape, weight shape, stride, padding, dilation). Weight is
-# (1, 1, kD, kH, kW): ATen's autograd backward for conv_depthwise3d only
-# supports in_channels == 1, so it is the only shape with a reference.
+# (input shape, weight shape, stride, padding, dilation). The weight is
+# (C, 1, kD, kH, kW); C == 1 is the only shape for which ATen's own
+# conv_depthwise3d autograd produces a reference, so the torch baseline for
+# C > 1 uses the equivalent grouped conv3d.
 CONV_DEPTHWISE3D_BACKWARD_CASES = [
     ((2, 1, 8, 8, 8), (1, 1, 2, 2, 2), (1, 1, 1), (0, 0, 0), (1, 1, 1)),
     ((2, 1, 6, 6, 6), (1, 1, 3, 3, 3), (1, 1, 1), (1, 1, 1), (1, 1, 1)),
     ((3, 1, 7, 7, 7), (1, 1, 3, 3, 3), (2, 2, 2), (1, 1, 1), (1, 1, 1)),
     ((1, 1, 5, 9, 11), (1, 1, 3, 3, 2), (1, 1, 1), (1, 1, 0), (1, 1, 1)),
-    ((2, 1, 16, 32, 32), (1, 1, 3, 3, 3), (1, 1, 1), (1, 1, 1), (1, 1, 1)),
-    ((4, 1, 8, 16, 16), (1, 1, 3, 3, 3), (2, 2, 2), (1, 1, 1), (1, 1, 1)),
+    ((2, 4, 16, 32, 32), (4, 1, 3, 3, 3), (1, 1, 1), (1, 1, 1), (1, 1, 1)),
+    ((4, 4, 8, 16, 16), (4, 1, 3, 3, 3), (2, 2, 2), (1, 1, 1), (1, 1, 1)),
+    ((4, 16, 16, 32, 32), (16, 1, 3, 3, 3), (1, 1, 1), (1, 1, 1), (1, 1, 1)),
+    ((2, 8, 32, 64, 64), (8, 1, 3, 3, 3), (2, 2, 2), (1, 1, 1), (1, 1, 1)),
 ]
 
 
@@ -55,14 +58,23 @@ def conv_depthwise3d_backward_build_inputs_fn(plan, dtype, device):
     torch.backends.cudnn.allow_tf32 = False
     inp = torch.randn(in_shape, dtype=dtype, device=device)
     weight = torch.randn(weight_shape, dtype=dtype, device=device)
+    bias = torch.randn(weight_shape[0], dtype=dtype, device=device)
     kernel = list(weight_shape[2:])
     # grad_output follows the forward output's shape; derive it from the
     # reference so the case parameters stay single-sourced.
-    out_shape = torch.ops.aten.conv_depthwise3d(
-        inp, weight, kernel, None, list(stride), list(padding), list(dilation)
+    out_shape = torch.nn.functional.conv3d(
+        inp,
+        weight,
+        bias,
+        stride=tuple(stride),
+        padding=tuple(padding),
+        dilation=tuple(dilation),
+        groups=in_shape[1],
     ).shape
     grad_output = torch.randn(out_shape, dtype=dtype, device=device)
-    # ABI: (grad_output, input, weight, kernel_size, stride, padding, dilation).
+    # ABI: (grad_output, input, weight, kernel_size, stride, padding, dilation,
+    # bias). ``unpack_to_args_kwargs`` turns the trailing dict into keyword
+    # arguments and everything else into positional ones.
     return (
         grad_output,
         inp,
@@ -71,21 +83,42 @@ def conv_depthwise3d_backward_build_inputs_fn(plan, dtype, device):
         list(stride),
         list(padding),
         list(dilation),
+        {"bias": bias},
     )
 
 
-def conv_depthwise3d_backward_torch_op(grad_output, inp, weight, kernel, *args):
-    ref_inp = inp.detach().to(torch.float64).requires_grad_(True)
-    ref_weight = weight.detach().to(torch.float64)
-    ref_out = torch.ops.aten.conv_depthwise3d(
-        ref_inp, ref_weight, kernel, None, *[list(a) for a in args]
-    )
-    # ``grad_output`` reaches the kernel in ``dtype``; the reference consumes
-    # the same values so the two sides solve identical problems.
-    (ref_in_grad,) = torch.autograd.grad(
-        ref_out, ref_inp, grad_output.to(torch.float64)
-    )
-    return ref_in_grad.to(inp.dtype)
+def conv_depthwise3d_backward_torch_op(
+    grad_output, inp, weight, kernel, *args, bias=None
+):
+    """Native baseline: ATen autograd of the depthwise forward, in the input dtype.
+
+    No fp64 upcast here -- the benchmark compares kernel latency, and an
+    upcast reference would charge the baseline for the conversion rather than
+    for the convolution backward.
+    """
+    ref_inp = inp.detach().requires_grad_(True)
+    ref_weight = weight.detach().requires_grad_(True)
+    inputs = [ref_inp, ref_weight]
+    ref_bias = None
+    if bias is not None:
+        ref_bias = bias.detach().requires_grad_(True)
+        inputs.append(ref_bias)
+    channels = inp.shape[1]
+    if channels == 1:
+        ref_out = torch.ops.aten.conv_depthwise3d(
+            ref_inp, ref_weight, kernel, ref_bias, *[list(a) for a in args]
+        )
+    else:
+        ref_out = torch.nn.functional.conv3d(
+            ref_inp,
+            ref_weight,
+            ref_bias,
+            stride=tuple(args[0]),
+            padding=tuple(args[1]),
+            dilation=tuple(args[2]),
+            groups=channels,
+        )
+    return tuple(torch.autograd.grad(ref_out, tuple(inputs), grad_output))
 
 
 class ConvDepthwise3DBackwardBenchmark(base.GenericBenchmark):

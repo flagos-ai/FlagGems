@@ -1451,7 +1451,16 @@ _FULL_CONFIG = (
     ("conv2d.padding", conv2d),
     ("conv3d", conv3d),
     ("conv3d.padding", conv3d),
-    ("conv_depthwise3d", conv_depthwise3d),
+    # Autograd fallthrough: ``ConvDepthwise3DFunction`` owns the differentiable
+    # path and produces the input, weight and bias gradients together. Without
+    # it the device-key override drops ATen's ``ConvolutionBackward0`` formula
+    # and the wrapper never runs.
+    (
+        "conv_depthwise3d",
+        conv_depthwise3d,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("conv_tbc", conv_tbc),
     ("conv_tbc.out", conv_tbc_out),
     ("conv_tbc_backward", conv_tbc_backward),
