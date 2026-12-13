@@ -54,7 +54,7 @@ def test_special_airy_ai_backward(shape, dtype):
     )
 
     # The airy_ai contributes zero gradient, so the input gradient is zero exactly.
-    utils.gems_assert_equal(res_in_grad, torch.zeros_like(inp))
+    utils.gems_assert_equal(res_in_grad, utils.to_reference(torch.zeros_like(inp)))
     utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
 
 
@@ -91,7 +91,7 @@ def test_special_airy_ai_backward_non_contiguous(dtype):
         res_out2, (inp, weights), out_grad, allow_unused=True, materialize_grads=True
     )
 
-    utils.gems_assert_equal(res_in_grad, torch.zeros_like(inp))
+    utils.gems_assert_equal(res_in_grad, utils.to_reference(torch.zeros_like(inp)))
     utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
 
 
