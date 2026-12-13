@@ -181,3 +181,353 @@ def test_add_scalar_scalar(dtype, caplog):
         utils.gems_assert_equal(res_out, ref_out)
     else:
         utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.add_backward
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("alpha", utils.SCALARS)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_add_backward(shape, alpha, dtype):
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    other = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    grad = torch.randn_like(inp)
+    ref_inp = utils.to_reference(inp.detach()).requires_grad_()
+    ref_other = utils.to_reference(other.detach()).requires_grad_()
+    ref_grad_output = utils.to_reference(grad)
+    res_inp = inp.detach().requires_grad_()
+    res_other = other.detach().requires_grad_()
+
+    ref_out = torch.add(ref_inp, ref_other, alpha=alpha)
+    res_out = flag_gems.add(res_inp, res_other, alpha=alpha)
+    ref_grads = torch.autograd.grad(ref_out, (ref_inp, ref_other), ref_grad_output)
+    res_grads = torch.autograd.grad(res_out, (res_inp, res_other), grad)
+
+    utils.gems_assert_close(res_grads[0], ref_grads[0], dtype)
+    utils.gems_assert_close(res_grads[1], ref_grads[1], dtype)
+    direct_grads = flag_gems.add_backward(grad, alpha)
+    assert direct_grads[0].data_ptr() == grad.data_ptr()
+    utils.gems_assert_close(direct_grads[0], ref_grads[0], dtype)
+    utils.gems_assert_close(direct_grads[1], ref_grads[1], dtype)
+
+
+@pytest.mark.add_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "shape,other_shape",
+    [((8, 7, 5), (5,)), ((8, 7, 5), (1, 7, 1)), ((1, 7, 5), (8, 1, 5))],
+)
+def test_add_backward_broadcast(shape, other_shape, dtype):
+    # These pairs exercise both leading-dimension and singleton broadcasting.
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    other = torch.randn(other_shape, dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp.detach()).requires_grad_()
+    ref_other = utils.to_reference(other.detach()).requires_grad_()
+    res_inp = inp.detach().requires_grad_()
+    res_other = other.detach().requires_grad_()
+    grad = torch.randn_like(res_inp + res_other)
+
+    ref_out = torch.add(ref_inp, ref_other, alpha=-0.75)
+    res_out = flag_gems.add(res_inp, res_other, alpha=-0.75)
+    ref_grads = torch.autograd.grad(
+        ref_out, (ref_inp, ref_other), utils.to_reference(grad)
+    )
+    res_grads = torch.autograd.grad(res_out, (res_inp, res_other), grad)
+
+    utils.gems_assert_close(res_grads[0], ref_grads[0], dtype)
+    utils.gems_assert_close(res_grads[1], ref_grads[1], dtype)
+
+
+@pytest.mark.add_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_add_backward_registered_dispatch(dtype):
+    inp = torch.randn((64, 64), dtype=dtype, device=flag_gems.device).requires_grad_()
+    other = torch.randn_like(inp, requires_grad=True)
+    grad = torch.randn_like(inp)
+    ref_inp = utils.to_reference(inp.detach()).requires_grad_()
+    ref_other = utils.to_reference(other.detach()).requires_grad_()
+    ref_grads = torch.autograd.grad(
+        torch.add(ref_inp, ref_other, alpha=0.5),
+        (ref_inp, ref_other),
+        utils.to_reference(grad),
+    )
+
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
+    try:
+        flag_gems.only_enable(lib=lib, include=["add"])
+        res_out = torch.add(inp, other, alpha=0.5)
+        assert "AddFunction" in type(res_out.grad_fn).__name__
+        res_grads = torch.autograd.grad(res_out, (inp, other), grad)
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
+
+    utils.gems_assert_close(res_grads[0], ref_grads[0], dtype)
+    utils.gems_assert_close(res_grads[1], ref_grads[1], dtype)
+
+
+@pytest.mark.add_backward
+@pytest.mark.parametrize("dtype", utils.COMPLEX_DTYPES)
+def test_add_backward_complex(dtype):
+    if flag_gems.vendor_name == "enflame" and dtype == torch.complex32:
+        pytest.skip(
+            "Native torch_gcu complex32 add autograd reference aborts on device"
+        )
+    inp = torch.randn((64, 64), dtype=dtype, device=flag_gems.device)
+    other = torch.randn_like(inp)
+    grad = torch.randn_like(inp)
+    ref_inp = utils.to_reference(inp.detach()).requires_grad_()
+    ref_other = utils.to_reference(other.detach()).requires_grad_()
+    res_inp = inp.detach().requires_grad_()
+    res_other = other.detach().requires_grad_()
+    # The existing complex add forward accepts real alpha values; backward still
+    # exercises interleaved complex gradients and the conjugate-alpha formula.
+    alpha = 0.5
+
+    ref_grads = torch.autograd.grad(
+        torch.add(ref_inp, ref_other, alpha=alpha),
+        (ref_inp, ref_other),
+        utils.to_reference(grad),
+    )
+    res_grads = torch.autograd.grad(
+        flag_gems.add(res_inp, res_other, alpha=alpha),
+        (res_inp, res_other),
+        grad,
+    )
+
+    utils.gems_assert_close(res_grads[0], ref_grads[0], dtype)
+    utils.gems_assert_close(res_grads[1], ref_grads[1], dtype)
+
+
+@pytest.mark.add_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("self_requires_grad", [True, False])
+def test_add_backward_single_input(dtype, self_requires_grad):
+    inp = torch.randn(
+        (64, 64),
+        dtype=dtype,
+        device=flag_gems.device,
+        requires_grad=self_requires_grad,
+    )
+    other = torch.randn_like(inp, requires_grad=not self_requires_grad)
+    grad = torch.randn_like(inp)
+    target = inp if self_requires_grad else other
+
+    res_grad = torch.autograd.grad(flag_gems.add(inp, other, alpha=0.5), target, grad)[
+        0
+    ]
+
+    ref_grad = utils.to_reference(grad)
+    expected = ref_grad if self_requires_grad else ref_grad * 0.5
+    utils.gems_assert_equal(res_grad, expected)
+
+
+@pytest.mark.add_backward
+@pytest.mark.parametrize(
+    "self_dtype,other_dtype",
+    [(torch.float16, torch.float32), (torch.float32, torch.float16)],
+)
+def test_add_backward_mixed_dtype(self_dtype, other_dtype):
+    # Mixed dtypes exercise the self-gradient cast inside the same fused kernel.
+    inp = torch.randn(
+        (64, 64), dtype=self_dtype, device=flag_gems.device, requires_grad=True
+    )
+    other = torch.randn(
+        (64, 64), dtype=other_dtype, device=flag_gems.device, requires_grad=True
+    )
+    grad = torch.randn_like(inp + other)
+    ref_inp = utils.to_reference(inp.detach()).requires_grad_()
+    ref_other = utils.to_reference(other.detach()).requires_grad_()
+
+    ref_grads = torch.autograd.grad(
+        torch.add(ref_inp, ref_other, alpha=-0.75),
+        (ref_inp, ref_other),
+        utils.to_reference(grad),
+    )
+    res_grads = torch.autograd.grad(
+        flag_gems.add(inp, other, alpha=-0.75), (inp, other), grad
+    )
+
+    utils.gems_assert_close(res_grads[0], ref_grads[0], self_dtype)
+    utils.gems_assert_close(res_grads[1], ref_grads[1], other_dtype)
+
+
+@pytest.mark.add_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_add_backward_empty(dtype):
+    inp = torch.empty((0,), dtype=dtype, device=flag_gems.device, requires_grad=True)
+    other = torch.empty_like(inp, requires_grad=True)
+    out = flag_gems.add(inp, other, alpha=0.5)
+    grads = torch.autograd.grad(out, (inp, other), torch.empty_like(out))
+
+    assert grads[0].shape == inp.shape
+    assert grads[1].shape == other.shape
+    assert grads[0].dtype == dtype
+    assert grads[1].dtype == dtype
+
+
+@pytest.mark.add_backward
+@utils._SKIP_CUDA_PROFILER_ON_NPU
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_add_backward_fused_kernel_count(dtype):
+    """Identity self-grad plus the scaled other-grad use one Triton launch."""
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip("torch.profiler reports no device_time_total for GCU kernel events")
+    from torch.profiler import ProfilerActivity, profile, supported_activities
+
+    activities = supported_activities()
+    activity = getattr(ProfilerActivity, flag_gems.device.upper(), None)
+    if activity not in activities:
+        activity = getattr(ProfilerActivity, "PrivateUse1", None)
+    if activity not in activities:
+        pytest.skip(f"Device kernel profiling is unavailable on {flag_gems.device}")
+
+    inp = torch.randn((4096,), dtype=dtype, device=flag_gems.device).requires_grad_()
+    other = torch.randn_like(inp, requires_grad=True)
+    out = flag_gems.add(inp, other, alpha=0.5)
+    grad = torch.randn_like(out)
+
+    with profile(activities=[activity]) as prof:
+        torch.autograd.grad(out, (inp, other), grad)
+        flag_gems.runtime.torch_device_fn.synchronize()
+
+    launches = [
+        (event.key, event.count)
+        for event in prof.key_averages()
+        if event.device_time_total > 0
+    ]
+    backward = [(name, count) for name, count in launches if "add_backward" in name]
+    assert len(backward) == 1 and backward[0][1] == 1, launches
+    assert sum(count for _, count in launches) == 1, launches
+
+
+@pytest.mark.add
+@pytest.mark.add_
+@pytest.mark.parametrize("alpha", [1.0, 1.5, True, 1 + 0j])
+def test_add_contract_rejects_integer_alpha_before_writes(alpha):
+    a = torch.tensor([16777217, -3], dtype=torch.int64, device=flag_gems.device)
+    b = torch.ones_like(a)
+    original = a.cpu().clone()
+    with pytest.raises(RuntimeError):
+        flag_gems.add(a, b, alpha=alpha)
+    with pytest.raises(RuntimeError):
+        flag_gems.add_(a, b, alpha=alpha)
+    utils.gems_assert_equal(a.cpu(), original)
+
+
+@pytest.mark.add
+def test_add_contract_uses_result_dtype_for_alpha():
+    a = torch.tensor([3, 5], dtype=torch.int64)
+    b = torch.tensor([1, 2], dtype=torch.float32)
+    actual = flag_gems.add(a.to(flag_gems.device), b.to(flag_gems.device), alpha=0.5)
+    expected = torch.add(a, b, alpha=0.5)
+    utils.gems_assert_equal(actual.cpu(), expected)
+    with pytest.raises(RuntimeError):
+        flag_gems.add_(a.to(flag_gems.device), b.to(flag_gems.device))
+
+
+@pytest.mark.add
+def test_add_contract_allows_only_cpu_scalars_across_devices():
+    a = torch.ones(2, device=flag_gems.device)
+    with pytest.raises(RuntimeError):
+        flag_gems.add(a, torch.ones(2))
+    value = torch.tensor(2.0)
+    actual = flag_gems.add(value, a)
+    utils.gems_assert_equal(actual.cpu(), torch.add(value, torch.ones(2)))
+
+
+@pytest.mark.add
+@pytest.mark.add_
+@pytest.mark.parametrize("shape", [(), (0,), (2,)])
+@pytest.mark.parametrize(
+    "dtype,alpha",
+    [
+        (torch.uint8, -256),
+        (torch.uint8, 256),
+        (torch.uint8, 300),
+        (torch.int8, -129),
+        (torch.int8, 128),
+        (torch.int16, -32769),
+        (torch.int16, 32768),
+        (torch.int32, 2**31),
+        (torch.int64, 2**63),
+    ],
+)
+def test_add_integral_alpha_range_before_writes(shape, dtype, alpha):
+    source = torch.ones(shape, dtype=dtype)
+    with pytest.raises(RuntimeError):
+        torch.add(source, source, alpha=alpha)
+    a = source.to(flag_gems.device)
+    b = source.to(flag_gems.device)
+    with pytest.raises(RuntimeError, match="overflow"):
+        flag_gems.add(a, b, alpha=alpha)
+    with pytest.raises(RuntimeError, match="overflow"):
+        flag_gems.add_(a, b, alpha=alpha)
+    utils.gems_assert_equal(a.cpu(), source)
+
+
+@pytest.mark.add
+@pytest.mark.add_
+@pytest.mark.parametrize(
+    "dtype,alpha",
+    [
+        (torch.uint8, -255),
+        (torch.uint8, 255),
+        (torch.int8, -128),
+        (torch.int8, 127),
+        (torch.int16, 32767),
+        (torch.int32, 2**31 - 1),
+        (torch.int64, 2**53 + 1),
+    ],
+)
+def test_add_integral_alpha_range_boundary(dtype, alpha):
+    source = torch.ones((2, 6), dtype=dtype)
+    expected = torch.add(source[:, ::2], source[:, ::2], alpha=alpha)
+    backing = source.to(flag_gems.device)
+    view = backing[:, ::2]
+    result = flag_gems.add(view, view, alpha=alpha)
+    utils.gems_assert_equal(result.cpu(), expected)
+    actual = flag_gems.add_(view, view, alpha=alpha)
+    assert actual is view
+    utils.gems_assert_equal(actual.cpu(), expected)
+    utils.gems_assert_equal(backing[:, 1::2].cpu(), source[:, 1::2])
+
+
+@pytest.mark.add
+@pytest.mark.add_
+def test_add_integral_alpha_uses_promoted_dtype_for_inplace():
+    a = torch.ones(2, dtype=torch.int8)
+    b = torch.ones(2, dtype=torch.int16)
+    expected = getattr(a.clone(), "add_")(b, alpha=300)
+    x, y = a.to(flag_gems.device), b.to(flag_gems.device)
+    actual = flag_gems.add_(x, y, alpha=300)
+    assert actual is x
+    assert actual.dtype == torch.int8
+    utils.gems_assert_equal(actual.cpu(), expected)
+
+
+@pytest.mark.add
+@pytest.mark.add_
+@pytest.mark.parametrize("shape", [(), (0,), (2,)])
+@pytest.mark.parametrize("dtype", [torch.bool, torch.float32, torch.complex64])
+@pytest.mark.parametrize("alpha", [-(2**63) - 1, 2**64])
+def test_add_integral_alpha_scalar_abi_before_dispatch(shape, dtype, alpha):
+    # CPU tensors exercise only the public entry's host guard. No kernel runs.
+    source = torch.ones(shape, dtype=dtype)
+    with pytest.raises(OverflowError):
+        torch.add(source, source, alpha=alpha)
+    with pytest.raises(OverflowError, match="ATen Scalar integer range"):
+        flag_gems.add(source, source, alpha=alpha)
+    with pytest.raises(OverflowError, match="ATen Scalar integer range"):
+        flag_gems.add_(source, source, alpha=alpha)
+    utils.gems_assert_equal(source, torch.ones_like(source))
+
+
+@pytest.mark.add_
+def test_add_inplace_cpu_scalar_destination_stays_on_cpu():
+    destination = torch.tensor(3.0)
+    other = torch.ones((), device=flag_gems.device)
+    # This is the repaired host device guard, before any kernel or write.
+    with pytest.raises(RuntimeError, match="same device"):
+        flag_gems.add_(destination, other)
+    utils.gems_assert_equal(destination, torch.tensor(3.0))

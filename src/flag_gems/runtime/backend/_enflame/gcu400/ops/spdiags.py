@@ -19,13 +19,53 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.index_select import index_select
-from flag_gems.ops.nonzero import nonzero
-from flag_gems.ops.unique import _unique2
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
+
+# grid.x hardware limit on GCU (grid.x <= 65535); a single diagonal longer
+# than BLOCK * 65535 elements would overflow it, so the block size is
+# scaled up first.
+_MAX_GRID_X = 65535
+# DSM-safe upper bound for the block size (index math is int64).
+_MAX_BLOCK = 16384
+# grid.y hardware limit on GCU (grid.y <= 255); diagonals beyond one launch
+# are processed in chunks, each carrying its host-computed output base.
+_MAX_GRID_Y = 255
+# Minimum lanes of the in-kernel offsets tile (GCU rejects tiny tiles).
+_MIN_OFF_PAD = 32
+# GCU has no 64-bit and no complex floating point support. Feeding such a
+# pointer to the Triton backend does not raise: it aborts inside the MLIR
+# lowering with a ``cast<mlir::VectorType>`` assertion and kills the whole
+# interpreter, so these dtypes are rejected on the host instead.
+_UNSUPPORTED_DTYPES = (torch.float64, torch.complex64, torch.complex128)
+
+
+def _as_int32_words(buffer):
+    """Return an int32 view aliasing an int64 tensor's storage (low/high words)."""
+    words = torch.empty((0,), dtype=torch.int32, device=buffer.device)
+    words.set_(buffer.untyped_storage(), 0, (2 * buffer.numel(),), (1,))
+    return words
+
+
+# Memoize the int32 offsets the kernel consumes and their host values; holding a
+# reference keeps the cached tensors alive and the version counter invalidates
+# on change. The host values let the launch skip the per-call device-to-host
+# read that sizes the data-dependent COO output.
+_OFFSETS_CACHE = {}
+
+
+def _offsets_meta(offsets):
+    key = id(offsets)
+    entry = _OFFSETS_CACHE.get(key)
+    if entry is not None and entry[0] is offsets and entry[1] == offsets._version:
+        return entry[2], entry[3]
+    narrowed = offsets.to(torch.int32)
+    host = offsets.tolist()
+    _OFFSETS_CACHE.clear()
+    _OFFSETS_CACHE[key] = (offsets, offsets._version, narrowed, host)
+    return narrowed, host
 
 
 @libentry()
@@ -35,61 +75,79 @@ def spdiags_kernel(
     offsets_ptr,
     indices_ptr,
     values_ptr,
-    num_diags: tl.constexpr,
+    col_off,
+    chunk_base,
+    diag_base,
+    num_chunk: tl.constexpr,
     diag_len: tl.constexpr,
     nrows: tl.constexpr,
     ncols: tl.constexpr,
-    numel: tl.constexpr,
+    OFF_PAD: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
+    """Build the compacted COO entries of a sparse diagonal matrix.
+
+    Program (pid_x, pid_y) covers the ``pid_y``-th diagonal of the current
+    chunk and the ``pid_x``-th block of that diagonal. The valid positions of
+    diagonal ``d`` with offset ``o`` are ``j`` in ``[max(0, o),
+    min(diag_len, ncols, nrows + o))`` mapped to ``(row, col) = (j - o, j)``.
+
+    The output is written straight into its final compacted slots, so no
+    sentinel / nonzero / index_select compaction pass is needed. The output
+    base of a diagonal is the number of valid entries of the earlier
+    diagonals of this chunk (recomputed in-kernel from the tiny offsets
+    vector) plus the host-provided ``chunk_base`` for multi-chunk launches.
+
+    ``indices_ptr`` must point to an int32 view over int64 COO index storage
+    and ``offsets_ptr`` must be int32: GCU's Triton backend has no 64-bit
+    support, so each int64 index entry is written as an int32 low word plus a
+    zero high word (little-endian), and the caller narrows the offsets before
+    the launch.
     """
-    Kernel to compute sparse COO indices and values from diagonals.
+    diag_local = tl.program_id(1)
+    diag_idx = diag_base + diag_local
 
-    Each program processes one block of one diagonal and writes into a
-    fixed-stride ``num_diags * diag_len`` scratch layout: entry ``i`` of
-    diagonal ``d`` lands at slot ``d * diag_len + i``. Invalid slots (positions
-    that fall outside the matrix) get their row index tagged with the sentinel
-    ``-1`` so the host side can compact the results with a single ``nonzero``
-    instead of a per-diagonal Python loop.
+    # All offsets of this chunk, per-diagonal valid ranges and counts.
+    # ``offsets_ptr`` is int32: GCU's Triton backend has no real 64-bit support
+    # (an int64 pointer is stepped by four bytes per element and int64 stores
+    # land only their low word), so every offset/position below stays int32.
+    d_idx = tl.arange(0, OFF_PAD)
+    d_mask = d_idx < num_chunk
+    offs_all = tl.load(offsets_ptr + diag_base + d_idx, mask=d_mask, other=0)
+    lo_all = tl.maximum(offs_all, 0)
+    hi_all = tl.minimum(diag_len, tl.minimum(ncols, nrows + offs_all))
+    cnt_all = tl.where(d_mask, tl.maximum(hi_all - lo_all, 0), 0)
 
-    Coordinates follow the native ``_spdiags`` layout contract: the ``j``-th
-    element of a diagonal lands at matrix position ``(j - offset, j)``. Only
-    positions whose row and column fall inside the matrix are valid; unlike the
-    previous implementation there is no row-major modulo wrapping.
-    """
-    pid = tl.program_id(0)
-    diag_idx = pid // tl.cdiv(diag_len, BLOCK_SIZE)
-    block_idx = pid % tl.cdiv(diag_len, BLOCK_SIZE)
-
-    if diag_idx >= num_diags:
-        return
-
-    # Load the offset without narrowing to int32: valid offsets are int64.
     offset = tl.load(offsets_ptr + diag_idx)
 
-    positions = (block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)).to(tl.int64)
-    inbound = positions < diag_len
+    j_lo = tl.maximum(offset, 0)
+    j_hi = tl.minimum(diag_len, tl.minimum(ncols, nrows + offset))
 
-    # Native coordinate mapping: diagonal value at position j maps to
-    # (row, col) = (j - offset, j). Filter out-of-bounds indices directly.
-    row_idx = positions - offset
-    col_idx = positions
+    # Empty block/diagonal intersection masks every lane instead of returning.
+    b_lo = tl.program_id(0) * BLOCK_SIZE
+    lo = tl.maximum(j_lo, b_lo)
+    hi = tl.minimum(j_hi, b_lo + BLOCK_SIZE)
 
-    valid = inbound & (row_idx >= 0) & (row_idx < nrows) & (col_idx < ncols)
+    # Entries of the earlier diagonals of this chunk, plus previous chunks.
+    cnt_early = tl.where(d_mask & (d_idx < diag_local), cnt_all, 0).to(tl.int32)
+    base = chunk_base + tl.sum(cnt_early, axis=0)
 
-    # Fixed-stride output position within the scratch buffers.
-    out_idx = diag_idx * diag_len + positions
+    j = lo + tl.arange(0, BLOCK_SIZE)
+    mask = j < hi
 
-    # Load diagonal values.
-    diag_base = diag_idx * diag_len
-    vals = tl.load(diagonals_ptr + diag_base + positions, mask=valid, other=0.0)
+    out_pos = base + (j - j_lo)
+    diag_addr = diag_idx * diag_len
 
-    # Store into the shared (2, numel) index buffer: row = indices[0], col = indices[1].
-    # Invalid entries carry a -1 row sentinel so they are dropped during compaction.
-    store_row = tl.where(valid, row_idx, -1)
-    tl.store(indices_ptr + out_idx, store_row, mask=inbound)
-    tl.store(indices_ptr + numel + out_idx, col_idx, mask=inbound)
-    tl.store(values_ptr + out_idx, vals, mask=inbound)
+    row = j - offset
+    vals = tl.load(diagonals_ptr + diag_addr + j, mask=mask)
+
+    # indices_ptr is an int32 view of int64 COO storage: low word + zero high word.
+    zero = tl.zeros((BLOCK_SIZE,), dtype=tl.int32)
+    tl.store(indices_ptr + 2 * out_pos, row, mask=mask)
+    tl.store(indices_ptr + 2 * out_pos + 1, zero, mask=mask)
+    tl.store(indices_ptr + 2 * (col_off + out_pos), j, mask=mask)
+    tl.store(indices_ptr + 2 * (col_off + out_pos) + 1, zero, mask=mask)
+    tl.store(values_ptr + out_pos, vals, mask=mask)
 
 
 def _to_layout(result_coo, layout):
@@ -98,6 +156,39 @@ def _to_layout(result_coo, layout):
     if layout == torch.sparse_csc:
         return result_coo.to_sparse_csc()
     return result_coo
+
+
+def _host_counts(offsets_host, diag_len, nrows, ncols):
+    """Per-diagonal valid-entry counts; mirrors the kernel's range formula."""
+    counts = []
+    for off in offsets_host:
+        lo = off if off > 0 else 0
+        hi = min(diag_len, ncols, nrows + off)
+        counts.append(hi - lo if hi > lo else 0)
+    return counts
+
+
+def _empty_result(diagonals, shape, layout):
+    indices = torch.empty((2, 0), dtype=torch.int64, device=diagonals.device)
+    values = torch.empty((0,), dtype=diagonals.dtype, device=diagonals.device)
+    result = torch.sparse_coo_tensor(
+        indices, values, size=shape, dtype=diagonals.dtype, device=diagonals.device
+    )
+    return _to_layout(result, layout)
+
+
+def _launch_grid(diag_len):
+    """Block size covering diag_len within the grid.x hardware limit."""
+    block_size = 512
+    n_blocks = triton.cdiv(diag_len, block_size)
+    while n_blocks > _MAX_GRID_X and block_size < _MAX_BLOCK:
+        block_size *= 2
+        n_blocks = triton.cdiv(diag_len, block_size)
+    if n_blocks > _MAX_GRID_X:
+        raise RuntimeError(
+            f"spdiags diagonal length {diag_len} exceeds the launchable grid"
+        )
+    return n_blocks, block_size
 
 
 def spdiags(diagonals, offsets, shape, layout=None):
@@ -116,7 +207,7 @@ def spdiags(diagonals, offsets, shape, layout=None):
     Returns:
         Sparse tensor in the requested layout.
     """
-    logger.debug("GEMS_ENFLAME_GCU400 SPDIAGS")
+    logger.debug("GEMS_ENFLAME SPDIAGS")
 
     # Promote 1-D diagonals and scalar offsets to the native 2-D/1-D forms.
     diagonals_2d = diagonals.unsqueeze(0) if diagonals.dim() == 1 else diagonals
@@ -144,6 +235,12 @@ def spdiags(diagonals, offsets, shape, layout=None):
             f"Offset Tensor must have dtype Long but got {offsets_1d.dtype}"
         )
 
+    if diagonals_2d.dtype in _UNSUPPORTED_DTYPES:
+        raise RuntimeError(
+            f"spdiags with {diagonals_2d.dtype} diagonals is not supported on "
+            "the enflame backend: GCU has no 64-bit or complex floating point"
+        )
+
     num_diags = diagonals_2d.shape[0]
     diag_len = diagonals_2d.shape[1]
     nrows, ncols = shape
@@ -154,64 +251,69 @@ def spdiags(diagonals, offsets, shape, layout=None):
             f"the number of offsets ({offsets_1d.shape[0]})"
         )
 
-    # Duplicate detection routes through the FlagGems unique op instead of
-    # torch.unique: _unique2 returns the deduplicated values, so a shrink in
-    # element count means the offsets contained duplicates. An empty offset
-    # tensor trivially has no duplicates and would make the unique kernel launch
-    # a zero-length arange, so guard the call.
-    if offsets_1d.numel() > 0:
-        unique_offsets = _unique2(offsets_1d, sorted=False)[0]
-        if offsets_1d.numel() != unique_offsets.numel():
-            raise RuntimeError("Offset tensor contains duplicate values")
-
     # Handle empty case
     if num_diags == 0 or diag_len == 0 or nrows == 0 or ncols == 0:
-        indices = torch.empty((2, 0), dtype=torch.int64, device=diagonals.device)
-        values = torch.empty((0,), dtype=diagonals.dtype, device=diagonals.device)
-        result = torch.sparse_coo_tensor(
-            indices, values, size=shape, dtype=diagonals.dtype, device=diagonals.device
-        )
-        return _to_layout(result, layout)
-
-    # Scratch buffers use a fixed ``num_diags * diag_len`` stride so the kernel
-    # can write each entry to a deterministic slot without any host-side nnz
-    # bookkeeping. The grid covers every slot exactly once, so the kernel fully
-    # initializes both buffers: valid entries get their real (row, col) while
-    # unused slots receive the -1 row sentinel used by the compaction below.
-    numel = num_diags * diag_len
-    indices_buffer = torch.empty((2, numel), dtype=torch.int64, device=diagonals.device)
-    values_buffer = torch.empty(
-        (numel,), dtype=diagonals.dtype, device=diagonals.device
-    )
-
-    # Launch kernel
-    BLOCK_SIZE = 256
-    grid = (num_diags * triton.cdiv(diag_len, BLOCK_SIZE),)
+        return _empty_result(diagonals, shape, layout)
 
     diagonals_contig = diagonals_2d.contiguous()
     offsets_contig = offsets_1d.contiguous()
-
-    with torch_device_fn.device(diagonals.device):
-        spdiags_kernel[grid](
-            diagonals_contig,
-            offsets_contig,
-            indices_buffer,
-            values_buffer,
-            num_diags,
-            diag_len,
-            nrows,
-            ncols,
-            numel,
-            BLOCK_SIZE=BLOCK_SIZE,
+    numel_max = num_diags * diag_len
+    if numel_max > 0x7FFFFFFF:
+        raise RuntimeError(
+            f"spdiags input has {numel_max} elements, exceeding the supported 2^31 - 1"
         )
 
-    # Compact valid entries by routing through supported FlagGems operators
-    # instead of calling PyTorch ge/nonzero/index_select directly.
-    keep = nonzero(indices_buffer[0] >= 0).reshape(-1)
-    indices = index_select(indices_buffer, 1, keep)
-    values = index_select(values_buffer, 0, keep)
+    # Kernel consumes int32 offsets (GCU steps int64 pointers by four bytes).
+    # Valid offsets fit int32; the memo also carries the host values, so a
+    # reused offsets tensor avoids the per-call device-to-host read.
+    offsets_i32, offsets_host = _offsets_meta(offsets_contig)
+    if len(set(offsets_host)) != len(offsets_host):
+        raise RuntimeError("Offset tensor contains duplicate values")
+    counts = _host_counts(offsets_host, diag_len, nrows, ncols)
+    nnz = sum(counts)
+    if nnz == 0:
+        return _empty_result(diagonals, shape, layout)
+    if nnz > 0x7FFFFFFF:
+        raise RuntimeError(
+            f"spdiags result has {nnz} nonzeros, exceeding the supported 2^31 - 1"
+        )
 
-    result = torch.sparse_coo_tensor(
-        indices, values, size=shape, dtype=diagonals.dtype, device=diagonals.device
-    )
+    # The generic path compacts with a nonzero + index_select chain whose
+    # int64 cumsum scan aborts the GCU runtime. Here the kernel writes the
+    # compacted COO directly into the exact nnz slots: no scratch, no
+    # compaction pass. The kernel also writes int32 words into the int64 index
+    # buffer (see kernel note).
+    n_blocks, block_size = _launch_grid(diag_len)
+    indices_flat = torch.empty((2 * nnz,), dtype=torch.int64, device=diagonals.device)
+    indices_words = _as_int32_words(indices_flat)
+    values = torch.empty((nnz,), dtype=diagonals.dtype, device=diagonals.device)
+
+    with torch_device_fn.device(diagonals.device):
+        chunk_base = 0
+        diag_base = 0
+        for chunk_start in range(0, num_diags, _MAX_GRID_Y):
+            num_chunk = min(_MAX_GRID_Y, num_diags - chunk_start)
+            spdiags_kernel[(n_blocks, num_chunk)](
+                diagonals_contig,
+                offsets_i32,
+                indices_words,
+                values,
+                nnz,
+                chunk_base,
+                diag_base,
+                num_chunk=num_chunk,
+                diag_len=diag_len,
+                nrows=nrows,
+                ncols=ncols,
+                OFF_PAD=max(_MIN_OFF_PAD, triton.next_power_of_2(num_chunk)),
+                BLOCK_SIZE=block_size,
+                num_warps=1,
+            )
+            chunk_base += sum(counts[chunk_start : chunk_start + num_chunk])
+            diag_base += num_chunk
+
+    indices = indices_flat.view(2, nnz)
+    # The kernel emits in-bounds indices by construction, so the sparse
+    # constructor only has to pack them into COO storage here.
+    result = torch.sparse_coo_tensor(indices, values, list(shape))
     return _to_layout(result, layout)

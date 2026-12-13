@@ -20,9 +20,9 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.contiguous import contiguous
-from flag_gems.ops.sum import sum_dim
+from flag_gems.runtime.backend._enflame.gcu400.ops.contiguous import contiguous
 from flag_gems.runtime.backend._enflame.gcu400.ops.copy import copy_
+from flag_gems.runtime.backend._enflame.gcu400.ops.sum import sum_dim
 from flag_gems.utils import libentry, libtuner
 
 logger = logging.getLogger(__name__)
@@ -111,7 +111,7 @@ def _trilinear(i1, i2, i3, expand1, expand2, expand3, sumdim, unroll_dim=1):
     and sums over ``sumdim``. ``unroll_dim`` does not affect the mathematical
     result and is accepted for aten signature compatibility.
     """
-    logger.debug("GEMS_ENFLAME_GCU400 _TRILINEAR")
+    logger.debug("GEMS_ENFLAME _TRILINEAR")
     if not (
         isinstance(i1, torch.Tensor)
         and isinstance(i2, torch.Tensor)
@@ -125,7 +125,7 @@ def _trilinear(i1, i2, i3, expand1, expand2, expand3, sumdim, unroll_dim=1):
 
 def _trilinear_out(i1, i2, i3, expand1, expand2, expand3, sumdim, unroll_dim=1, *, out):
     """Out variant of :func:`_trilinear` writing the result into ``out``."""
-    logger.debug("GEMS_ENFLAME_GCU400 _TRILINEAR_OUT")
+    logger.debug("GEMS_ENFLAME _TRILINEAR_OUT")
     if not (
         isinstance(i1, torch.Tensor)
         and isinstance(i2, torch.Tensor)

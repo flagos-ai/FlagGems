@@ -122,6 +122,14 @@ def _conv_kernel(
 
         ci_g = pid_g * C_in_pg + ci_loc
 
+        # A masked lane can still point past its channel block: GCU touches the
+        # address of a masked load, so an unclamped index reads the
+        # neighbouring allocation (which may hold NaN/Inf left in a freed
+        # buffer) instead of the masked-off lanes.  Clamp the channel indices
+        # the same way the spatial ones (i0/i1/i2) are clamped below.
+        ci_loc_v = tl.where(kmask, ci_loc, 0)
+        ci_g_v = tl.where(kmask, ci_g, 0)
+
         if TRANSPOSED:
             n0 = o0[:, None] + P0 - ka[None, :] * DL0
             i0 = n0 // S0
@@ -147,7 +155,7 @@ def _conv_kernel(
         amask = mask_m[:, None] & kmask[None, :] & v0 & v1 & v2
         aoff = (
             (bidx * x_ns)[:, None]
-            + (ci_g * x_cs)[None, :]
+            + (ci_g_v * x_cs)[None, :]
             + i0 * x_0s
             + i1 * x_1s
             + i2 * x_2s
@@ -155,11 +163,11 @@ def _conv_kernel(
         a = tl.load(x_ptr + aoff, mask=amask, other=0.0)
 
         if TRANSPOSED:
-            icv = ci_g[:, None]
-            ocv = offs_n[None, :]
+            icv = ci_g_v[:, None]
+            ocv = tl.where(mask_n, offs_n, 0)[None, :]
         else:
-            icv = ci_loc[:, None]
-            ocv = co_g[None, :]
+            icv = ci_loc_v[:, None]
+            ocv = tl.where(mask_n, co_g, 0)[None, :]
 
         woff = (
             icv * w_ic_s
@@ -181,7 +189,9 @@ def _conv_kernel(
         # only then adds the bias (a second rounding).  Reproduce that
         # round-trip instead of a single fused fp32 accumulate + bias + cast,
         # which is what makes bias-bearing reduced-precision workloads drift.
-        bv = tl.load(b_ptr + co_g, mask=mask_n, other=0.0).to(tl.float32)
+        bv = tl.load(b_ptr + tl.where(mask_n, co_g, 0), mask=mask_n, other=0.0).to(
+            tl.float32
+        )
         acc = acc.to(out_ptr.dtype.element_ty).to(tl.float32) + bv[None, :]
 
     ooff = (
@@ -195,6 +205,149 @@ def _conv_kernel(
     tl.store(out_ptr + ooff, acc.to(out_ptr.dtype.element_ty), mask=smask)
 
 
+@triton.jit
+def _conv_spatial_kernel(
+    x_ptr,
+    w_ptr,
+    b_ptr,
+    out_ptr,
+    N,
+    C_in_pg,
+    C_out_pg,
+    OUT0,
+    OUT1,
+    OUT2,
+    IN0,
+    IN1,
+    IN2,
+    KVOL,
+    K12,
+    K2,
+    S0,
+    S1,
+    S2,
+    P0,
+    P1,
+    P2,
+    DL0,
+    DL1,
+    DL2,
+    KDIM,
+    x_ns,
+    x_cs,
+    x_0s,
+    x_1s,
+    x_2s,
+    w_ic_s,
+    w_oc_s,
+    w_k0_s,
+    w_k1_s,
+    w_k2_s,
+    out_ns,
+    out_cs,
+    out_0s,
+    out_1s,
+    out_2s,
+    F32: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    pid_s = tl.program_id(0)
+    pid_c = tl.program_id(1)
+    pid_g = tl.program_id(2)
+
+    M = N * OUT0 * OUT1 * OUT2
+
+    offs_s = pid_s * BLOCK_S + tl.arange(0, BLOCK_S)
+    mask_s = offs_s < M
+
+    o2 = offs_s % OUT2
+    t1 = offs_s // OUT2
+    o1 = t1 % OUT1
+    t0 = t1 // OUT1
+    o0 = t0 % OUT0
+    bidx = t0 // OUT0
+
+    offs_c = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
+    mask_c = offs_c < C_out_pg
+    co_g = pid_g * C_out_pg + offs_c
+
+    acc = tl.zeros((BLOCK_C, BLOCK_S), dtype=tl.float32)
+
+    k_off = tl.arange(0, BLOCK_K)
+
+    for kstart in range(0, KDIM, BLOCK_K):
+        ks = kstart + k_off
+        kmask = ks < KDIM
+
+        ci_loc = ks // KVOL
+        rem = ks % KVOL
+        ka = rem // K12
+        rem2 = rem % K12
+        kb = rem2 // K2
+        kc = rem2 % K2
+
+        ci_g = pid_g * C_in_pg + ci_loc
+
+        ci_loc_v = tl.where(kmask, ci_loc, 0)
+        ci_g_v = tl.where(kmask, ci_g, 0)
+
+        i0 = o0[None, :] * S0 - P0 + ka[:, None] * DL0
+        v0 = (i0 >= 0) & (i0 < IN0)
+        i1 = o1[None, :] * S1 - P1 + kb[:, None] * DL1
+        v1 = (i1 >= 0) & (i1 < IN1)
+        i2 = o2[None, :] * S2 - P2 + kc[:, None] * DL2
+        v2 = (i2 >= 0) & (i2 < IN2)
+
+        i0 = tl.where(v0, i0, 0)
+        i1 = tl.where(v1, i1, 0)
+        i2 = tl.where(v2, i2, 0)
+
+        xmask = kmask[:, None] & mask_s[None, :] & v0 & v1 & v2
+        xoff = (
+            (ci_g_v * x_cs)[:, None]
+            + (bidx * x_ns)[None, :]
+            + i0 * x_0s
+            + i1 * x_1s
+            + i2 * x_2s
+        )
+        xt = tl.load(x_ptr + xoff, mask=xmask, other=0.0)
+
+        ocv = tl.where(mask_c, co_g, 0)
+        woff = (
+            ocv[:, None] * w_oc_s
+            + ci_loc_v[None, :] * w_ic_s
+            + ka[None, :] * w_k0_s
+            + kb[None, :] * w_k1_s
+            + kc[None, :] * w_k2_s
+        )
+        wmask = mask_c[:, None] & kmask[None, :]
+        wt = tl.load(w_ptr + woff, mask=wmask, other=0.0)
+
+        if F32:
+            acc = tl.dot(wt, xt, acc, input_precision="ieee")
+        else:
+            acc = tl.dot(wt, xt, acc)
+
+    if HAS_BIAS:
+        bv = tl.load(b_ptr + tl.where(mask_c, co_g, 0), mask=mask_c, other=0.0).to(
+            tl.float32
+        )
+        acc = acc.to(out_ptr.dtype.element_ty).to(tl.float32) + bv[:, None]
+
+    ooff = (
+        (co_g * out_cs)[:, None]
+        + (bidx * out_ns)[None, :]
+        + (o0 * out_0s)[None, :]
+        + (o1 * out_1s)[None, :]
+        + (o2 * out_2s)[None, :]
+    )
+    smask = mask_c[:, None] & mask_s[None, :]
+    tl.store(out_ptr + ooff, acc.to(out_ptr.dtype.element_ty), mask=smask)
+
+
 def _next_pow2(v, lo, hi):
     """Clamp ``v`` up to a power of two inside ``[lo, hi]``."""
     p = lo
@@ -203,59 +356,173 @@ def _next_pow2(v, lo, hi):
     return p
 
 
+@triton.jit
+def _conv_1x1_kernel(
+    x_ptr,
+    w_ptr,
+    b_ptr,
+    out_ptr,
+    N,
+    C_in_pg,
+    C_out_pg,
+    HW,
+    g,
+    x_ns,
+    x_cs,
+    w_oc_s,
+    w_ic_s,
+    out_ns,
+    out_cs,
+    F32: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    BLOCK_S: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    pid_s = tl.program_id(0)
+    pid_c = tl.program_id(1)
+    pid_ng = tl.program_id(2)
+
+    n = pid_ng // g
+    gi = pid_ng % g
+
+    offs_c = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
+    mask_c = offs_c < C_out_pg
+    co_g = gi * C_out_pg + offs_c
+    ci_base = gi * C_in_pg
+
+    x_base = n * x_ns + ci_base * x_cs
+    w_base = gi * C_out_pg * w_oc_s + ci_base * w_ic_s
+
+    acc = tl.zeros((BLOCK_C, BLOCK_S), dtype=tl.float32)
+    for kstart in range(0, C_in_pg, BLOCK_K):
+        x_bp = tl.make_block_ptr(
+            base=x_ptr + x_base,
+            shape=(C_in_pg, HW),
+            strides=(x_cs, 1),
+            offsets=(kstart, pid_s * BLOCK_S),
+            block_shape=(BLOCK_K, BLOCK_S),
+            order=(1, 0),
+        )
+        w_bp = tl.make_block_ptr(
+            base=w_ptr + w_base,
+            shape=(C_out_pg, C_in_pg),
+            strides=(w_oc_s, w_ic_s),
+            offsets=(pid_c * BLOCK_C, kstart),
+            block_shape=(BLOCK_C, BLOCK_K),
+            order=(1, 0),
+        )
+        xt = tl.load(x_bp, boundary_check=(0, 1), padding_option="zero")
+        wt = tl.load(w_bp, boundary_check=(0, 1), padding_option="zero")
+        if F32:
+            acc = tl.dot(wt, xt, acc, input_precision="ieee")
+        else:
+            acc = tl.dot(wt, xt, acc)
+
+    if HAS_BIAS:
+        bv = tl.load(b_ptr + tl.where(mask_c, co_g, 0), mask=mask_c, other=0.0).to(
+            tl.float32
+        )
+        acc = acc.to(out_ptr.dtype.element_ty).to(tl.float32) + bv[:, None]
+
+    o_bp = tl.make_block_ptr(
+        base=out_ptr + n * out_ns + gi * C_out_pg * out_cs,
+        shape=(C_out_pg, HW),
+        strides=(out_cs, 1),
+        offsets=(pid_c * BLOCK_C, pid_s * BLOCK_S),
+        block_shape=(BLOCK_C, BLOCK_S),
+        order=(1, 0),
+    )
+    tl.store(o_bp, acc.to(out_ptr.dtype.element_ty), boundary_check=(0, 1))
+
+
 # Below this many implicit-GEMM MACs the kernel retires inside its own launch
 # latency, so the tiling cannot be the bottleneck and is left alone.
 _COMPUTE_BOUND_MACS = 1 << 20
 
 
-def _select_tiles(M, C_out_pg, KDIM, is_ieee_fp32):
+def _select_tiles(M, C_out_pg, KDIM, is_ieee_fp32, nd):
     """Pick implicit-GEMM tiles for an (M, C_out_pg, KDIM) problem.
 
-    Tiny problems keep the original conservative 64x16x32 tiling: they are
-    bound by launch latency, so reshaping the tiles only perturbs noise.
+    GCU400 rework (measured on Triton GCU 4.1.6, bench core shapes, fp16/fp32,
+    per-shape sweep of BM/BN/BK x num_warps 1/2/4/8):
 
-    Past that point the fixed tiling starved the MMA pipelines. A 16-lane N
-    tile issues one ``tl.dot`` per 16 output channels, so a 64-channel layer
-    re-gathered the same activations four times instead of reusing them
-    inside one wider tile. Those shapes size all three tiles from the problem
-    instead.
-
-    The two dtype regimes want different shapes, which an exhaustive
-    BM/BN/BK/num_warps sweep over layer-sized shapes on H20-3e bears out:
-
-    * fp16/bf16 run on tensor cores, so a deep ``BK`` and a wide ``BN`` pay
-      for themselves.
-    * fp32 uses ``input_precision="ieee"`` to stay inside this operator's
-      accuracy tolerance, which lowers to plain FMA. With no MMA pipeline to
-      fill, a deep reduction tile only serializes the inner loop, so the fp32
-      path keeps the reduction shallow and spends occupancy on independent
-      programs instead.
+      * num_warps=1 wins everywhere. A single warp keeps the MMA pipeline
+        ownership intact; num_warps>=2 splits the (BLOCK_M, BLOCK_K) operand
+        tiles across warps, and on this backend that serializes the dot
+        issue path instead of helping it (group 612us at w1 vs 7279us at w2;
+        conv1d fp32 311us at w1 vs 4321us at w2).  The old table only reached
+        w1 for 128x128 tiles, which left every 64-wide-N shape on w4 and an
+        8-9x gap on the wide layers.
+      * fp32 (ieee FMA, no MMA) splits by shape: plain 2-D/3-D layers prefer
+        a shallower BM=64 tile -- more independent programs in flight beat a
+        deeper per-program loop when there is no tensor-core pipeline to
+        fill (stem fp32 7.3ms at (64,64,32) vs 15.5ms at (128,64,32)).
+        Single-block-K (1x1) and 1-D fp32 keep BM=128 (1x1 429us vs 557us;
+        conv1d 307us vs 422us).
+      * 16-bit keeps BM=128 for 2-D layers but drops to BM=64 for the 3-D
+        gather (three-deep tap decode makes the (128,*) address vectors the
+        per-program bottleneck: conv3d 1562us at (64,64,32) vs 3251us at
+        (128,64,32)).
+      * BN is sized from the problem (pow2, floor 64 for MMA width, cap 128)
+      and BK stays 32: BK=64 doubles the 2-D index/mask vectors and measured
+      slower everywhere (stem 52ms vs 46ms at w4, 15.5ms vs 5.3ms at w1
+      fp16); BK=16 won 1.06-1.22x in short probes but regressed up to 41%
+      under the official bench protocol, so it is vetoed.
+      * Tiny problems (launch-latency bound) sit on (32,16,32) w1: the old
+        (64,16,32) w4 grid left the whole conv on one program (~44us); a
+        32-row tile doubles the grid and a single warp runs the small
+        pipeline for ~11-13us.
     """
     if M * C_out_pg * KDIM < _COMPUTE_BOUND_MACS:
-        BM = 64
-        if M <= 16:
-            BM = 16
-        elif M <= 32:
-            BM = 32
-        return BM, 16, 32, 4
-
-    BM = _next_pow2(M, 16, 128)
-    BN = _next_pow2(C_out_pg, 16, 128)
-    BK = _next_pow2(KDIM, 16, 32)
+        return 32, 16, 32, 1
 
     if is_ieee_fp32:
-        BK = min(BK, 32)
-        BN = min(BN, 64)
-        return BM, BN, BK, 2 if BM * BN <= 128 * 32 else 4
+        # fp32 (ieee FMA, no MMA) regimes, all measured at w1:
+        #  * tiny K (1x1 projection): the whole reduction is one BK=32 block,
+        #    and the wider BM=128 tile keeps the per-program loop busy (1x1
+        #    429us at (128,64,32) vs 557us at (64,64,32)).
+        #  * 1-D: a wide BN=128 matches the 128-channel head (307us at
+        #    (128,128,32) vs 422us at (64,128,32)).
+        #  * plain 2-D/3-D: a shallower BM=64 tile -- more independent
+        #    programs in flight beat a deeper per-program loop when there is
+        #    no tensor-core pipeline to fill (stem fp32 7.3ms at (64,64,32)
+        #    vs 15.3ms at (128,64,32)).
+        if KDIM <= 64:
+            return 128, 64, 32, 1
+        if nd == 1:
+            return 128, 128, 32, 1
+        return 64, 64, 32, 1
 
-    tile = BM * BN
-    if tile >= 128 * 128:
-        num_warps = 1
-    elif tile >= 64 * 32:
-        num_warps = 4
-    else:
-        num_warps = 2
-    return BM, BN, BK, num_warps
+    # 16-bit regimes.  BK=32: BK=64 doubles the 2-D index/mask vectors and
+    # loses everywhere (stem 52ms vs 46ms at w4, 15.5ms vs 5.3ms at w1), and
+    # BK=16 wins 1.06x in a probe yet regressed 41% on the 3-D gather under
+    # the official bench protocol, so 32 stays.
+    if KDIM <= 32:
+        # Single-block reduction: a deeper BM tile halves the per-program gather setup.
+        return 256, _next_pow2(C_out_pg, 64, 128), 32, 1
+    if nd == 3:
+        return 64, 64, 32, 1
+    return 128, _next_pow2(C_out_pg, 64, 128), 32, 1
+
+
+def _select_spatial_tiles(M, C_out_pg, KDIM, is_ieee_fp32, nd, dilated=False):
+    """Tiles for the spatial-major forward kernel: (BLOCK_C, BLOCK_S, BLOCK_K)."""
+    if M * C_out_pg * KDIM < _COMPUTE_BOUND_MACS:
+        if C_out_pg >= 4:
+            return 16, 32, 32, 1
+        return 16, 64, 32, 1
+    if is_ieee_fp32:
+        return 64, 64, 32, 1
+    if nd == 1:
+        return 64, 512, 32, 1
+    if nd == 3:
+        return _next_pow2(C_out_pg, 32, 64), 128, 32, 1
+    if dilated:
+        # A dilated 2-D tap widens the per-K pointer vectors; a 64-wide K block
+        # amortizes that address math over twice as many MACs.
+        return 64, 128, 64, 1
+    return 64, 128, 32, 1
 
 
 def _gv(v, i, d):
@@ -270,10 +537,70 @@ def _gv(v, i, d):
     return int(v[i])
 
 
+# Cache launch geometry; tensor pointers are still read per call.
+_PLAN_CACHE = {}
+_PLAN_CACHE_MAX = 256
+
+
+def _ck(v):
+    if v is None or isinstance(v, (int, float, bool)):
+        return v
+    return v if isinstance(v, tuple) else tuple(v)
+
+
+def _conv_key(
+    x, w, bias, stride, padding, dilation, transposed, output_padding, groups
+):
+    return (
+        x.shape,
+        x.stride(),
+        x.dtype,
+        w.shape,
+        w.stride(),
+        None if bias is None else (bias.shape, bias.dtype),
+        _ck(stride),
+        _ck(padding),
+        _ck(dilation),
+        bool(transposed),
+        _ck(output_padding),
+        int(groups),
+        x.device,
+    )
+
+
+def _launch_plan(plan, x, w, bias):
+    kind, out_shape, runtimes, grid, ce, nw = plan
+    out = torch.empty(out_shape, device=x.device, dtype=x.dtype)
+    b_ptr = bias if ce["HAS_BIAS"] else x
+    if kind == "transposed":
+        kernel = _conv_kernel
+    elif kind == "1x1":
+        kernel = _conv_1x1_kernel
+    else:
+        kernel = _conv_spatial_kernel
+    kernel[grid](x, w, b_ptr, out, *runtimes, **ce, num_warps=nw)
+    return out
+
+
 def convolution(
     input, weight, bias, stride, padding, dilation, transposed, output_padding, groups
 ):
-    logger.debug("GEMS_ENFLAME_GCU400 CONVOLUTION")
+    logger.debug("GEMS_ENFLAME CONVOLUTION")
+    key = _conv_key(
+        input,
+        weight,
+        bias,
+        stride,
+        padding,
+        dilation,
+        transposed,
+        output_padding,
+        groups,
+    )
+    plan = _PLAN_CACHE.get(key)
+    if plan is not None:
+        return _launch_plan(plan, input, weight, bias)
+
     x = input
     w = weight
     nd = x.dim() - 2
@@ -470,14 +797,9 @@ def convolution(
     has_bias = bias is not None and getattr(bias, "numel", lambda: 0)() > 0
     b_ptr = bias if has_bias else x
 
-    BM, BN, BK, num_warps = _select_tiles(M, C_out_pg, KDIM, x.dtype == torch.float32)
-
-    grid = (triton.cdiv(M, BM), triton.cdiv(C_out_pg, BN), g)
-    _conv_kernel[grid](
-        x,
-        w,
-        b_ptr,
-        out,
+    out_ns = int(out.stride(0))
+    out_cs = int(out.stride(1))
+    runtimes = (
         n_,
         C_in_pg,
         C_out_pg,
@@ -510,19 +832,95 @@ def convolution(
         w_k0_s,
         w_k1_s,
         w_k2_s,
-        int(out.stride(0)),
-        int(out.stride(1)),
+        out_ns,
+        out_cs,
         out_0s,
         out_1s,
         out_2s,
-        F32=(x.dtype == torch.float32),
-        HAS_BIAS=has_bias,
-        TRANSPOSED=is_transposed,
-        BLOCK_M=BM,
-        BLOCK_N=BN,
-        BLOCK_K=BK,
-        num_warps=num_warps,
     )
+    out_shape = tuple(out.shape)
+
+    if (
+        not is_transposed
+        and KVOL == 1
+        and S[0] == 1
+        and S[1] == 1
+        and S[2] == 1
+        and P[0] == 0
+        and P[1] == 0
+        and P[2] == 0
+        and x.is_contiguous()
+        and out.is_contiguous()
+        and n_ * g <= 255
+    ):
+        HW = OUT[0] * OUT[1] * OUT[2]
+        BC = _next_pow2(C_out_pg, 16, 64)
+        BKC = _next_pow2(C_in_pg, 16, 64)
+        BS = _next_pow2(HW, 16, 1024)
+        grid = (triton.cdiv(HW, BS), triton.cdiv(C_out_pg, BC), n_ * g)
+        r1 = (
+            n_,
+            C_in_pg,
+            C_out_pg,
+            HW,
+            g,
+            int(x.stride(0)),
+            int(x.stride(1)),
+            int(w.stride(0)),
+            int(w.stride(1)),
+            out_ns,
+            out_cs,
+        )
+        ce = {
+            "F32": x.dtype == torch.float32,
+            "HAS_BIAS": has_bias,
+            "BLOCK_C": BC,
+            "BLOCK_S": BS,
+            "BLOCK_K": BKC,
+        }
+        nw = 1
+        _conv_1x1_kernel[grid](x, w, b_ptr, out, *r1, **ce, num_warps=nw)
+        if len(_PLAN_CACHE) >= _PLAN_CACHE_MAX:
+            _PLAN_CACHE.clear()
+        _PLAN_CACHE[key] = ("1x1", out_shape, r1, grid, ce, nw)
+        return out
+
+    if is_transposed:
+        BM, BN, BK, nw = _select_tiles(M, C_out_pg, KDIM, x.dtype == torch.float32, nd)
+        grid = (triton.cdiv(M, BM), triton.cdiv(C_out_pg, BN), g)
+        ce = {
+            "F32": x.dtype == torch.float32,
+            "HAS_BIAS": has_bias,
+            "TRANSPOSED": True,
+            "BLOCK_M": BM,
+            "BLOCK_N": BN,
+            "BLOCK_K": BK,
+        }
+        _conv_kernel[grid](x, w, b_ptr, out, *runtimes, **ce, num_warps=nw)
+        kind = "transposed"
+    else:
+        BC, BS, BK, nw = _select_spatial_tiles(
+            M,
+            C_out_pg,
+            KDIM,
+            x.dtype == torch.float32,
+            nd,
+            any(DL[i] > 1 for i in range(nd)),
+        )
+        grid = (triton.cdiv(M, BS), triton.cdiv(C_out_pg, BC), g)
+        ce = {
+            "F32": x.dtype == torch.float32,
+            "HAS_BIAS": has_bias,
+            "BLOCK_C": BC,
+            "BLOCK_S": BS,
+            "BLOCK_K": BK,
+        }
+        _conv_spatial_kernel[grid](x, w, b_ptr, out, *runtimes, **ce, num_warps=nw)
+        kind = "spatial"
+
+    if len(_PLAN_CACHE) >= _PLAN_CACHE_MAX:
+        _PLAN_CACHE.clear()
+    _PLAN_CACHE[key] = (kind, out_shape, runtimes, grid, ce, nw)
     return out
 
 

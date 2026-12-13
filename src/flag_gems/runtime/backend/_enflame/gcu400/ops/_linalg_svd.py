@@ -19,6 +19,7 @@ import torch
 # gcu400: bind the enflame-local svd (device-type gates, GCU kernel fixes).
 # Absolute import per the linalg_matmul/expand_copy backend precedent; the
 # generic flag_gems.ops.svd copy stays untouched as the semantic baseline.
+from flag_gems.ops._linalg_svd import _svd_backward
 from flag_gems.runtime.backend._enflame.gcu400.ops.svd import svd
 
 logger = logging.getLogger(__name__)
@@ -36,6 +37,38 @@ def _unknown_svd_driver_error(driver):
         "computation. Check doc at "
         "https://pytorch.org/docs/stable/generated/torch.linalg.svd.html"
     )
+
+
+class _LinalgSvdBackward(torch.autograd.Function):
+    """First-order autograd entry for ``aten::_linalg_svd``.
+
+    ``aten::_linalg_svd`` has no registered backward kernel: native PyTorch
+    differentiates it with the engine-generated ``LinalgSvdBackward0`` node,
+    which re-derives the gradient of the factors from the same formula the
+    shared Triton kernel evaluates. The forward keeps the enflame-local Triton
+    SVD path and the gradient w.r.t. ``A`` comes from ``_svd_backward``.
+    """
+
+    @staticmethod
+    def forward(ctx, A, full_matrices, compute_uv, driver):
+        # Autograd runs forward with grad mode disabled, so re-entering
+        # ``_linalg_svd`` here cannot recurse into ``apply``.
+        U, S, Vh = _linalg_svd(A, full_matrices, True, driver=driver)
+        ctx.save_for_backward(U, S, Vh)
+        ctx.compute_uv = compute_uv
+        if not compute_uv:
+            empty = A.new_empty(0)
+            return empty, S, empty
+        return U, S, Vh
+
+    @staticmethod
+    def backward(ctx, grad_U, grad_S, grad_Vh):
+        U, S, Vh = ctx.saved_tensors
+        if ctx.compute_uv:
+            grad_A = _svd_backward(grad_U, grad_S, grad_Vh, U, S, Vh)
+        else:
+            grad_A = _svd_backward(None, grad_S, None, U, S, Vh)
+        return grad_A, None, None, None
 
 
 def _linalg_svd(A, full_matrices=False, compute_uv=True, *, driver=None):
@@ -56,7 +89,7 @@ def _linalg_svd(A, full_matrices=False, compute_uv=True, *, driver=None):
     convention which returns zero-filled factors; we honor the aten contract
     here.
     """
-    logger.debug("GEMS_ENFLAME_GCU400 _LINALG_SVD")
+    logger.debug("GEMS_ENFLAME _LINALG_SVD")
     # ``driver`` is validated before anything else, matching the CUDA native op,
     # which rejects an unknown driver regardless of the input dtype. The Triton
     # kernels have no driver concept -- they always compute the reduced SVD and
@@ -69,6 +102,8 @@ def _linalg_svd(A, full_matrices=False, compute_uv=True, *, driver=None):
     # matrices (e.g. float16/bfloat16) are not supported by the backend.
     if A.dtype != torch.float32:
         raise TypeError(f"_linalg_svd only supports float32 input, got {A.dtype}")
+    if torch.is_grad_enabled() and A.requires_grad:
+        return _LinalgSvdBackward.apply(A, full_matrices, compute_uv, driver)
     U, S, V = svd(A, some=not full_matrices, compute_uv=compute_uv)
     if not compute_uv:
         # aten::_linalg_svd leaves U/Vh empty when compute_uv is False.

@@ -21,6 +21,15 @@
 #                     of length * dim_prod_post elements in both tensors:
 #                     per-(row, block) segment copy, index math once per
 #                     program instead of once per element.
+# The dim == 0 path uses a size/itemsize-tuned launch ladder (probed on
+# GCU400 / Triton GCU 4.1.6, interleaved do_bench w1000/r100):
+#   - small/mid sizes: exact-grid flat kernel, blocks sized so the grid
+#     stays within one 48-CTA wave (multi-wave flat grids pay a per-CTA
+#     dispatch tax that scales with program count);
+#   - large sizes: 48-program grid-stride persistent kernel; an int64
+#     word-lane arm (4/2 elements per lane for 2/4-byte dtypes) covers
+#     the mid-large ramp band where wide lanes track the DRAM roof
+#     better; element lanes win at the largest sizes.
 import logging
 
 import torch
@@ -30,6 +39,10 @@ import triton.language as tl
 logger = logging.getLogger(__name__)
 
 _GRID_X_LIMIT = 65535
+_PERSIST_CAP = 48
+_FLAT_BAND_MAX = 48 * 16384  # largest n where a flat band keeps grid <= 48
+_BIG_BAND_MAX = 1 << 24
+_WORD_BLOCK = 8192
 
 
 @triton.jit
@@ -57,6 +70,32 @@ def narrow_copy_flat_kernel(
         mask = offsets < total_elements
         val = tl.load(inp_ptr + src_offset + offsets, mask=mask)
         tl.store(out_ptr + offsets, val, mask=mask)
+
+
+@triton.jit
+def narrow_copy_persist_kernel(
+    out_ptr,
+    inp_ptr,
+    total_elements,
+    src_offset,
+    I64: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    EVEN: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    if I64:
+        pid = pid.to(tl.int64)
+    nprog = tl.num_programs(0)
+    num_tiles = tl.cdiv(total_elements, BLOCK_SIZE)
+    for tid in tl.range(pid, num_tiles, nprog):
+        offsets = tid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        if EVEN:
+            val = tl.load(inp_ptr + src_offset + offsets)
+            tl.store(out_ptr + offsets, val)
+        else:
+            mask = offsets < total_elements
+            val = tl.load(inp_ptr + src_offset + offsets, mask=mask)
+            tl.store(out_ptr + offsets, val, mask=mask)
 
 
 @triton.jit
@@ -107,8 +146,112 @@ def _launch_grid(num_programs):
     return (grid0, grid1), True
 
 
-def narrow_copy(inp, dim, start, length):
-    logger.debug("GEMS_ENFLAME_GCU400 NARROW_COPY")
+def _word64_plan(n, src_offset, itemsize, inp_numel):
+    """int64 word-lane plan for the ramp band, or None when inapplicable.
+
+    Views both tensors as int64 words so each lane moves 8 bytes (4
+    elements for 2-byte dtypes, 2 for 4-byte). Requires a byte-aligned
+    copy region and an int32-safe word index space.
+    """
+    if itemsize not in (2, 4):
+        return None
+    if (n * itemsize) % 8 != 0 or (src_offset * itemsize) % 8 != 0:
+        return None
+    if (inp_numel * itemsize) % 8 != 0:
+        return None
+    n_words = n * itemsize // 8
+    w_off = src_offset * itemsize // 8
+    if w_off + n_words + _WORD_BLOCK >= 2**31:
+        return None
+    return n_words, w_off
+
+
+def _launch_dim0(out, inp, n, src_offset, inp_numel):
+    itemsize = inp.element_size()
+    i64 = inp_numel >= 2**31
+
+    if n <= _FLAT_BAND_MAX:
+        # Exact-grid flat bands: block chosen so the grid stays <= 48.
+        if itemsize <= 2:
+            if n <= 4096:
+                block, nw = 2048, 4
+            elif n <= 65536:
+                block, nw = 8192, 4
+            else:
+                block, nw = 16384, 4
+        else:
+            if n <= 4096:
+                block, nw = 2048, 4
+            elif n <= 65536:
+                block, nw = 4096, 2
+            else:
+                block, nw = 8192, 4
+        num_programs = triton.cdiv(n, block)
+        if num_programs <= _PERSIST_CAP:
+            narrow_copy_flat_kernel[(num_programs,)](
+                out,
+                inp,
+                n,
+                src_offset,
+                GRID0=_GRID_X_LIMIT,
+                SPLIT_GRID=False,
+                I64=i64,
+                BLOCK_SIZE=block,
+                EVEN=n % block == 0,
+                num_warps=nw,
+            )
+            return
+        # Fall through: block too small for this n, use persistent form.
+
+    if n <= _BIG_BAND_MAX:
+        plan = _word64_plan(n, src_offset, itemsize, inp_numel)
+        if plan is not None:
+            n_words, w_off = plan
+            try:
+                src_w = inp.view(torch.int64)
+                out_w = out.view(torch.int64)
+            except (RuntimeError, TypeError, NotImplementedError):
+                src_w = None
+            if src_w is not None:
+                grid = (min(_PERSIST_CAP, triton.cdiv(n_words, _WORD_BLOCK)),)
+                narrow_copy_persist_kernel[grid](
+                    out_w,
+                    src_w,
+                    n_words,
+                    w_off,
+                    I64=False,
+                    BLOCK_SIZE=_WORD_BLOCK,
+                    EVEN=n_words % _WORD_BLOCK == 0,
+                    num_warps=8,
+                )
+                return
+        # Element-lane fallback for the ramp band.
+        if itemsize <= 2:
+            block, nw = 16384, 4
+        else:
+            block, nw = 32768, 2
+    else:
+        # Largest band: element lanes at the DRAM roof.
+        if itemsize <= 2:
+            block, nw = 65536, 2
+        else:
+            block, nw = 65536, 4
+
+    grid = (min(_PERSIST_CAP, triton.cdiv(n, block)),)
+    narrow_copy_persist_kernel[grid](
+        out,
+        inp,
+        n,
+        src_offset,
+        I64=i64,
+        BLOCK_SIZE=block,
+        EVEN=n % block == 0,
+        num_warps=nw,
+    )
+
+
+def _narrow_copy_forward_impl(inp, dim, start, length):
+    logger.debug("GEMS_ENFLAME NARROW_COPY")
     assert (
         dim >= -inp.ndim and dim < inp.ndim
     ), f"Invalid dim: {dim} for tensor with {inp.ndim} dimensions"
@@ -146,21 +289,7 @@ def narrow_copy(inp, dim, start, length):
     if dim == 0:
         # The whole narrowed slice is one contiguous block of the input.
         src_offset = start * dim_prod_post
-        block_size = _pick_block(total_elements)
-        num_programs = triton.cdiv(total_elements, block_size)
-        grid, split = _launch_grid(num_programs)
-        narrow_copy_flat_kernel[grid](
-            out,
-            inp,
-            total_elements,
-            src_offset,
-            GRID0=_GRID_X_LIMIT,
-            SPLIT_GRID=split,
-            I64=i64,
-            BLOCK_SIZE=block_size,
-            EVEN=total_elements % block_size == 0,
-            num_warps=4,
-        )
+        _launch_dim0(out, inp, total_elements, src_offset, inp.numel())
     else:
         # Per outer-index ("row") contiguous segment copy.
         row_elems = length * dim_prod_post
@@ -189,3 +318,327 @@ def narrow_copy(inp, dim, start, length):
         )
 
     return out
+
+
+@triton.jit
+def _narrow_bwd_offset(index, shape: tl.constexpr, strides: tl.constexpr):
+    offset = tl.full(index.shape, 0, tl.int64)
+    for axis in tl.static_range(len(shape) - 1, -1, -1):
+        offset += (index % shape[axis]) * strides[axis]
+        index //= shape[axis]
+    return offset
+
+
+@triton.jit
+def narrow_copy_bwd_contig_kernel(
+    grad_out_ptr,
+    grad_in_ptr,
+    total,
+    dim_size,
+    post,
+    start,
+    length,
+    I64: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    EVEN: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    if I64:
+        pid = pid.to(tl.int64)
+    nprog = tl.num_programs(0)
+    num_tiles = tl.cdiv(total, BLOCK_SIZE)
+    for tid in tl.range(pid, num_tiles, nprog):
+        offsets = tid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        pre = offsets // (dim_size * post)
+        dim_idx = (offsets // post) % dim_size
+        post_idx = offsets % post
+        valid = (dim_idx >= start) & (dim_idx < start + length)
+        if not EVEN:
+            valid = valid & (offsets < total)
+        src = pre * (length * post) + (dim_idx - start) * post + post_idx
+        val = tl.load(grad_out_ptr + src, mask=valid, other=0)
+        if EVEN:
+            tl.store(grad_in_ptr + offsets, val)
+        else:
+            tl.store(grad_in_ptr + offsets, val, mask=offsets < total)
+
+
+@triton.jit
+def narrow_copy_bwd_last_kernel(
+    grad_out_ptr,
+    grad_in_ptr,
+    num_rows,
+    dim_size,
+    start,
+    length,
+    BLOCK_D: tl.constexpr,
+    I64: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    if I64:
+        pid = pid.to(tl.int64)
+    nprog = tl.num_programs(0)
+    for row in tl.range(pid, num_rows, nprog):
+        for cb in tl.range(0, dim_size, BLOCK_D):
+            cols = cb + tl.arange(0, BLOCK_D)
+            col_valid = cols < dim_size
+            in_slice = (cols >= start) & (cols < start + length)
+            src = row * length + (cols - start)
+            val = tl.load(grad_out_ptr + src, mask=in_slice & col_valid, other=0)
+            tl.store(grad_in_ptr + row * dim_size + cols, val, mask=col_valid)
+
+
+@triton.jit
+def narrow_copy_bwd_copy_kernel(
+    grad_out_ptr,
+    grad_in_ptr,
+    num_rows,
+    src_row_len,
+    dst_row_len,
+    dst_col_offset,
+    BLOCK_R: tl.constexpr,
+    BLOCK_L: tl.constexpr,
+    I64: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    if I64:
+        pid = pid.to(tl.int64)
+    nprog = tl.num_programs(0)
+    row_blocks = tl.cdiv(num_rows, BLOCK_R)
+    col_blocks = tl.cdiv(src_row_len, BLOCK_L)
+    for tid in tl.range(pid, row_blocks * col_blocks, nprog):
+        rb = tid // col_blocks
+        cb = tid % col_blocks
+        src = tl.make_block_ptr(
+            base=grad_out_ptr,
+            shape=(num_rows, src_row_len),
+            strides=(src_row_len, 1),
+            offsets=(rb * BLOCK_R, cb * BLOCK_L),
+            block_shape=(BLOCK_R, BLOCK_L),
+            order=(1, 0),
+        )
+        dst = tl.make_block_ptr(
+            base=grad_in_ptr,
+            shape=(num_rows, dst_col_offset + src_row_len),
+            strides=(dst_row_len, 1),
+            offsets=(rb * BLOCK_R, dst_col_offset + cb * BLOCK_L),
+            block_shape=(BLOCK_R, BLOCK_L),
+            order=(1, 0),
+        )
+        val = tl.load(src, boundary_check=(0, 1), padding_option="zero")
+        tl.store(dst, val, boundary_check=(0, 1))
+
+
+@triton.jit
+def narrow_copy_bwd_zero_kernel(
+    grad_in_ptr,
+    num_rows,
+    row_len,
+    col_start,
+    col_end,
+    BLOCK_R: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    I64: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    if I64:
+        pid = pid.to(tl.int64)
+    nprog = tl.num_programs(0)
+    row_blocks = tl.cdiv(num_rows, BLOCK_R)
+    col_blocks = tl.cdiv(col_end - col_start, BLOCK_C)
+    zeros = tl.zeros((BLOCK_R, BLOCK_C), dtype=grad_in_ptr.dtype.element_ty)
+    for tid in tl.range(pid, row_blocks * col_blocks, nprog):
+        rb = tid // col_blocks
+        cb = tid % col_blocks
+        dst = tl.make_block_ptr(
+            base=grad_in_ptr,
+            shape=(num_rows, col_end),
+            strides=(row_len, 1),
+            offsets=(rb * BLOCK_R, col_start + cb * BLOCK_C),
+            block_shape=(BLOCK_R, BLOCK_C),
+            order=(1, 0),
+        )
+        tl.store(dst, zeros, boundary_check=(0, 1))
+
+
+@triton.jit
+def narrow_copy_bwd_strided_kernel(
+    grad_out_ptr,
+    grad_in_ptr,
+    total,
+    dim_size,
+    post,
+    start,
+    length,
+    SHAPE: tl.constexpr,
+    STRIDES: tl.constexpr,
+    I64: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    if I64:
+        pid = pid.to(tl.int64)
+    nprog = tl.num_programs(0)
+    num_tiles = tl.cdiv(total, BLOCK_SIZE)
+    for tid in tl.range(pid, num_tiles, nprog):
+        offsets = tid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        valid = offsets < total
+        pre = offsets // (dim_size * post)
+        dim_idx = (offsets // post) % dim_size
+        post_idx = offsets % post
+        in_slice = (dim_idx >= start) & (dim_idx < start + length)
+        logical = pre * (length * post) + (dim_idx - start) * post + post_idx
+        src = _narrow_bwd_offset(logical, SHAPE, STRIDES)
+        val = tl.load(grad_out_ptr + src, mask=valid & in_slice, other=0)
+        tl.store(grad_in_ptr + offsets, val, mask=valid)
+
+
+_BWD_BLOCK = 32768
+_BWD_WARPS = 4
+_BWD_SMALL_MAX = 65536
+
+
+def _narrow_copy_grad(grad_out, shape, dtype, device, dim, start, length):
+    ndim = len(shape)
+    dim = dim % ndim
+    size = shape[dim]
+    if start < 0:
+        start = start % size
+    length = min(length, size - start)
+    post = 1
+    for d in range(dim + 1, ndim):
+        post *= shape[d]
+    total = 1
+    for s in shape:
+        total *= s
+    grad_in = torch.empty(shape, dtype=dtype, device=device)
+    if total == 0:
+        return grad_in
+    i64 = total >= 2**31
+    if post == 1 and grad_out.is_contiguous():
+        num_rows = total // size
+        if total <= _BWD_SMALL_MAX:
+            block_d = min(8192, 1 << max(size.bit_length() - 1, 0))
+            grid = (min(_PERSIST_CAP, num_rows),)
+            narrow_copy_bwd_last_kernel[grid](
+                grad_out,
+                grad_in,
+                num_rows,
+                size,
+                start,
+                length,
+                BLOCK_D=block_d,
+                I64=i64,
+                num_warps=4,
+            )
+            return grad_in
+        block_r = 32
+        if length:
+            block_l = min(2048, 1 << max(length.bit_length() - 1, 0))
+            block_r = max(1, min(128, 32768 // block_l))
+            tiles = triton.cdiv(num_rows, block_r) * triton.cdiv(length, block_l)
+            narrow_copy_bwd_copy_kernel[(min(_PERSIST_CAP, tiles),)](
+                grad_out,
+                grad_in,
+                num_rows,
+                length,
+                size,
+                start,
+                BLOCK_R=block_r,
+                BLOCK_L=block_l,
+                I64=i64,
+                num_warps=4,
+            )
+        for col_start, col_end in ((0, start), (start + length, size)):
+            seg = col_end - col_start
+            if seg <= 0:
+                continue
+            block_c = min(2048, 1 << max(seg.bit_length() - 1, 0))
+            block_r = max(1, min(128, 32768 // block_c))
+            tiles = triton.cdiv(num_rows, block_r) * triton.cdiv(seg, block_c)
+            narrow_copy_bwd_zero_kernel[(min(_PERSIST_CAP, tiles),)](
+                grad_in,
+                num_rows,
+                size,
+                col_start,
+                col_end,
+                BLOCK_R=block_r,
+                BLOCK_C=block_c,
+                I64=i64,
+                num_warps=4,
+            )
+        return grad_in
+    grid = (min(_PERSIST_CAP, triton.cdiv(total, _BWD_BLOCK)),)
+    if grad_out.is_contiguous():
+        narrow_copy_bwd_contig_kernel[grid](
+            grad_out,
+            grad_in,
+            total,
+            size,
+            post,
+            start,
+            length,
+            I64=i64,
+            BLOCK_SIZE=_BWD_BLOCK,
+            EVEN=total % _BWD_BLOCK == 0,
+            num_warps=_BWD_WARPS,
+        )
+    else:
+        narrow_copy_bwd_strided_kernel[grid](
+            grad_out,
+            grad_in,
+            total,
+            size,
+            post,
+            start,
+            length,
+            SHAPE=tuple(grad_out.shape),
+            STRIDES=tuple(grad_out.stride()),
+            I64=i64,
+            BLOCK_SIZE=_BWD_BLOCK,
+            num_warps=_BWD_WARPS,
+        )
+    return grad_in
+
+
+def narrow_copy_backward(grad_output, inp, dim, start, length):
+    logger.debug("GEMS_ENFLAME NARROW_COPY_BACKWARD")
+    return _narrow_copy_grad(
+        grad_output, tuple(inp.shape), inp.dtype, inp.device, dim, start, length
+    )
+
+
+class NarrowCopyFunction(torch.autograd.Function):
+
+    @staticmethod
+    def forward(ctx, inp, dim, start, length):
+        ctx.inp_shape = tuple(inp.shape)
+        ctx.inp_dtype = inp.dtype
+        ctx.inp_device = inp.device
+        ctx.dim = dim
+        ctx.start = start
+        ctx.length = length
+        return _narrow_copy_forward_impl(inp, dim, start, length)
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        return (
+            _narrow_copy_grad(
+                grad_out,
+                ctx.inp_shape,
+                ctx.inp_dtype,
+                ctx.inp_device,
+                ctx.dim,
+                ctx.start,
+                ctx.length,
+            ),
+            None,
+            None,
+            None,
+        )
+
+
+def narrow_copy(inp, dim, start, length):
+    if torch.is_grad_enabled() and isinstance(inp, torch.Tensor) and inp.requires_grad:
+        return NarrowCopyFunction.apply(inp, dim, start, length)
+    return _narrow_copy_forward_impl(inp, dim, start, length)
