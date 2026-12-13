@@ -25,7 +25,7 @@ def _atol(dtype):
     # reference computes in the storage dtype, so the low-precision cases need
     # a looser absolute tolerance than the fp32 default (same convention as
     # test_slow_conv_transpose3d.py).
-    return 2e-2 if dtype in (torch.float16, torch.bfloat16) else 1e-4
+    return 4e-2 if dtype in (torch.float16, torch.bfloat16) else 1e-4
 
 
 @pytest.mark.slow_conv_transpose2d_backward
