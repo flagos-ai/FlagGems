@@ -21,7 +21,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import libentry, tl_extra_shim
+from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
 
@@ -50,15 +50,18 @@ _SCALAR_TYPE_NAMES = {
 # Channels handled by one program of the fused alpha/beta kernel.
 _ALPHA_BETA_BLOCK = 256
 
-# Fixed spatial tile width: one program per (channel, spatial-block). Each
-# program loops over the batch dimension; alpha/beta are loaded once per channel
-# and reused across the batch, minimizing parameter traffic and launch overhead
-# for the small NCHW shapes typical of quantized BN.
-_BLOCK_SIZE = 512
+# Fixed spatial tile width: one program per (batch, channel, spatial-block).
+# alpha/beta are loaded once per (batch, channel) program; the batch and channel
+# axes live on the launch grid so the kernel sees no serial batch loop.
+_BLOCK_SIZE = 8192
 
 # The gcu400 backend rejects launches with grid.y above 255; the main kernel
 # grid-strides over spatial blocks so the launch grid can stay under the limit.
 _GRID_Y_LIMIT = 255
+
+# Fixed program count on the (batch, channel) axis: grid-stride over the pairs
+# so each program keeps a larger back-to-back workload instead of one 4 KB tile.
+_GRID_X_LIMIT = 64
 
 # 2**63, exactly representable as an fp32 value: the out-of-range bound of
 # x86 ``lrintf`` (anything at or beyond it, or NaN, yields the "integer
@@ -226,9 +229,10 @@ def quantized_batch_norm_kernel(
     out_ptr,
     in_zero_point,
     out_zero_point,
-    batch,
+    C,
     spatial,
     n_s_blocks,
+    total_nc,
     in_n_stride,
     in_c_stride,
     in_s_stride,
@@ -261,27 +265,32 @@ def quantized_batch_norm_kernel(
     what the reference produces for every degenerate scale (output_scale == 0
     etc.) since INT64_MIN + zero_point always clamps to the minimum.
 
-    ``ALIGNED`` drops the boundary masks when the spatial size divides evenly
-    into blocks: masked loads lower to per-element gathers on this backend
-    even when the mask is runtime-true. The spatial-block loop grid-strides so
-    the launch grid stays within the backend's grid.y limit (255).
+    Each program grid-strides over the flattened ``(batch, channel)`` pairs and
+    the spatial blocks, so the launch grid stays small and every program keeps a
+    long back-to-back workload. ``ALIGNED`` drops the boundary masks when the
+    spatial size divides evenly into blocks: masked loads lower to per-element
+    gathers on this backend even when the mask is runtime-true. The
+    spatial-block loop grid-strides so the launch grid stays within the
+    backend's grid.y limit (255).
     """
-    c_pid = tl.program_id(axis=0)
+    nc_pid = tl.program_id(axis=0)
     s_pid = tl.program_id(axis=1)
     num_s = tl.num_programs(axis=1)
-
-    alpha = tl.load(alpha_ptr + c_pid).to(tl.float32)
-    beta = tl.load(beta_ptr + c_pid).to(tl.float32)
+    num_nc = tl.num_programs(axis=0)
 
     lane = tl.arange(0, BLOCK_SIZE)
-    base_ptr = in_ptr + in_c_stride * c_pid
-    out_base_ptr = out_ptr + out_c_stride * c_pid
+    for nc in tl.range(nc_pid, total_nc, num_nc):
+        c_pid = nc % C
+        n_pid = nc // C
+        alpha = tl.load(alpha_ptr + c_pid).to(tl.float32)
+        beta = tl.load(beta_ptr + c_pid).to(tl.float32)
+        base_ptr = in_ptr + in_c_stride * c_pid + in_n_stride * n_pid
+        out_base_ptr = out_ptr + out_c_stride * c_pid + out_n_stride * n_pid
 
-    for s_block in tl.range(s_pid, n_s_blocks, num_s):
-        offsets = s_block * BLOCK_SIZE + lane
-        for n in range(batch):
-            curr_in_ptr = base_ptr + in_n_stride * n + in_s_stride * offsets
-            curr_out_ptr = out_base_ptr + out_n_stride * n + out_s_stride * offsets
+        for s_block in tl.range(s_pid, n_s_blocks, num_s):
+            offsets = s_block * BLOCK_SIZE + lane
+            curr_in_ptr = base_ptr + in_s_stride * offsets
+            curr_out_ptr = out_base_ptr + out_s_stride * offsets
 
             if ALIGNED:
                 x_int = tl.load(curr_in_ptr).to(tl.float32)
@@ -292,7 +301,13 @@ def quantized_batch_norm_kernel(
 
             k = x_int - in_zero_point
             prod = tl.fma(alpha, k, Z0)
-            v = tl_extra_shim.nearbyint(tl.fma(prod, ONE, beta))
+            hv = tl.fma(prod, ONE, beta)
+            vf = tl.floor(hv)
+            vd = hv - vf
+            v_even = (vf * 0.5 - tl.floor(vf * 0.5)) == 0.0
+            v = vf + tl.where(
+                vd > 0.5, 1.0, tl.where(vd < 0.5, 0.0, tl.where(v_even, 0.0, 1.0))
+            )
             indefinite = (
                 (v != v) | (v >= 9223372036854775808.0) | (v <= -9223372036854775808.0)
             )
@@ -455,7 +470,7 @@ def _resize_quantized_out(out, shape):
 
 
 def _quantized_batch_norm_impl(
-    input, weight, bias, mean, var, eps, output_scale, output_zero_point
+    input, weight, bias, mean, var, eps, output_scale, output_zero_point, out=None
 ):
     """Shared implementation of the functional and ``out`` variants."""
     # ``weight``/``bias`` are optional in the schema and are checked first;
@@ -484,7 +499,16 @@ def _quantized_batch_norm_impl(
     # parameters, not the caller-supplied output_scale/output_zero_point. This
     # also keeps a zero-sized grid from ever being launched.
     if input.numel() == 0:
-        return input.clone()
+        result = input.clone()
+        if out is None:
+            return result
+        out.copy_(result)
+        if (
+            out.q_scale() != result.q_scale()
+            or out.q_zero_point() != result.q_zero_point()
+        ):
+            _adopt_quantizer(out, result)
+        return out
 
     in_dtype = input.dtype
     if in_dtype not in _QINT_DTYPES:
@@ -522,19 +546,30 @@ def _quantized_batch_norm_impl(
     alpha = torch.empty(channels, dtype=torch.float32, device=device)
     beta = torch.empty(channels, dtype=torch.float32, device=device)
 
-    # Allocate the quantized result up front so the main kernel can store
-    # straight into its storage. ``_int_view`` likewise aliases the input's
-    # storage, so neither side needs a repacked copy.
-    out = _allocate_out(input, out_scale, out_zero_point)
+    # The main kernel stores straight into the destination storage: a fresh
+    # quantized result for the functional variant, or the caller's ``out`` for
+    # the ``out`` variant. ``_int_view`` aliases the storage so neither side
+    # needs a repacked copy.
+    copy_back = False
+    if out is None:
+        sink = _allocate_out(input, out_scale, out_zero_point)
+    else:
+        sink = out
 
-    # Flatten (H, W) into a single spatial dimension. Both layouts produced by
-    # ``_allocate_out`` keep H and W adjacent in memory (NCHW-contiguous and
-    # channels-last both give the flattened axis a single stride), so this
-    # reshape is a pure view on either side and the kernel writes into ``out``'s
-    # own storage.
+    # Flatten (H, W) into a single spatial dimension. NCHW-contiguous and
+    # channels-last layouts both keep H and W adjacent in memory, so this
+    # reshape is a pure view. A caller ``out`` whose layout cannot be reshaped
+    # falls back to a fresh buffer plus a copy.
     spatial = height * width
     in_3d = _int_view(input).reshape(batch, channels, spatial)
-    out_3d = _int_view(out).reshape(batch, channels, spatial)
+    try:
+        out_3d = _int_view(sink).reshape(batch, channels, spatial)
+    except RuntimeError:
+        if out is None:
+            raise
+        sink = _allocate_out(input, out_scale, out_zero_point)
+        out_3d = _int_view(sink).reshape(batch, channels, spatial)
+        copy_back = True
 
     if in_dtype == torch.quint8:
         min_val, max_val = 0.0, 255.0
@@ -572,16 +607,20 @@ def _quantized_batch_norm_impl(
             1.0,
             BLOCK_SIZE=_ALPHA_BETA_BLOCK,
         )
-        quantized_batch_norm_kernel[(channels, min(n_s_blocks, _GRID_Y_LIMIT))](
+        total_nc = channels * batch
+        quantized_batch_norm_kernel[
+            (min(total_nc, _GRID_X_LIMIT), min(n_s_blocks, _GRID_Y_LIMIT))
+        ](
             in_3d,
             alpha,
             beta,
             out_3d,
             in_zero_point,
             out_zero_point,
-            batch,
+            channels,
             spatial,
             n_s_blocks,
+            total_nc,
             *in_3d.stride(),
             *out_3d.stride(),
             IS_QUINT8=in_dtype == torch.quint8,
@@ -591,9 +630,15 @@ def _quantized_batch_norm_impl(
             ONE=1.0,
             BLOCK_SIZE=_BLOCK_SIZE,
             ALIGNED=aligned,
+            num_warps=2,
         )
 
-    return out
+    if copy_back:
+        out.copy_(sink)
+    if out is not None:
+        _set_quantizer(out, in_dtype, device, out_scale, out_zero_point)
+        return out
+    return sink
 
 
 def quantized_batch_norm(
@@ -651,18 +696,9 @@ def quantized_batch_norm_out(
     if tuple(out.shape) != tuple(input.shape):
         _resize_quantized_out(out, tuple(input.shape))
 
-    result = _quantized_batch_norm_impl(
-        input, weight, bias, mean, var, eps, output_scale, output_zero_point
+    return _quantized_batch_norm_impl(
+        input, weight, bias, mean, var, eps, output_scale, output_zero_point, out=out
     )
-    # ``copy_`` writes through ``out``'s own strides -- so a sliced ``out`` with
-    # a non-zero storage offset is written in exactly the right region -- and
-    # adopts the source's scale/zero_point, which is what ATen leaves behind on
-    # ``out``. The Quantizedgcu ``copy_`` bridge only moves the integer payload,
-    # so the quantizer metadata is swapped explicitly afterwards.
-    out.copy_(result)
-    if out.q_scale() != result.q_scale() or out.q_zero_point() != result.q_zero_point():
-        _adopt_quantizer(out, result)
-    return out
 
 
 # Redispatch anchors for the quantizer swap: the QuantizedCPU kernels are
@@ -671,6 +707,36 @@ def quantized_batch_norm_out(
 _QCPU_KEYSET = torch._C.DispatchKeySet(torch._C.DispatchKey.QuantizedCPU)
 _EMPTY_AFFINE_OP = torch.ops.aten._empty_affine_quantized.default
 _SET_STORAGE_OP = torch.ops.aten.set_.source_Storage_storage_offset
+
+
+def _set_quantizer(out, dtype, device, scale, zero_point):
+    """Point ``out`` at a fresh per-tensor quantizer in place, without copying.
+
+    Shares ``out``'s storage, offset, sizes and strides; only the quantizer
+    metadata changes. A zero-length ``_empty_affine_quantized`` supplies the
+    quantizer so no element storage is allocated.
+    """
+    if out.q_scale() == scale and out.q_zero_point() == zero_point:
+        return out
+    alias = _EMPTY_AFFINE_OP.redispatch(
+        _QCPU_KEYSET,
+        [0],
+        dtype=dtype,
+        device=device,
+        scale=scale,
+        zero_point=zero_point,
+        memory_format=torch.contiguous_format,
+    )
+    _SET_STORAGE_OP.redispatch(
+        _QCPU_KEYSET,
+        alias,
+        out.untyped_storage(),
+        out.storage_offset(),
+        tuple(out.shape),
+        out.stride(),
+    )
+    out.data = alias
+    return out
 
 
 def _adopt_quantizer(out, result):
@@ -847,6 +913,45 @@ def _install_quantized_clone_shim():
 
 
 _install_quantized_clone_shim()
+
+
+# ---------------------------------------------------------------------------
+# QuantizedPrivateUse1 dispatch bridge.
+#
+# A GCU quantized tensor dispatches ``aten::quantized_batch_norm`` through the
+# ``QuantizedPrivateUse1`` key, but PyTorch ships this op's kernel only for
+# ``QuantizedCPU`` in this build, so the call silently computes on the host and
+# copies the result back -- orders of magnitude slower than the Triton kernel.
+# Registering this module's implementations on that key routes the dispatched
+# call to the kernel; CPU tensors keep dispatching to the native QuantizedCPU
+# kernel, so the accuracy reference is unaffected. Installed at import time and
+# fail-soft, like the ``quantized_max_pool2d`` bridge.
+# ---------------------------------------------------------------------------
+_QBN_BRIDGE_LIBRARY = None
+
+
+def _install_qbn_dispatch_bridge():
+    global _QBN_BRIDGE_LIBRARY
+    if _QBN_BRIDGE_LIBRARY is not None:
+        return
+    try:
+        library = torch.library.Library("aten", "IMPL")
+        library.impl(
+            "quantized_batch_norm", quantized_batch_norm, "QuantizedPrivateUse1"
+        )
+        library.impl(
+            "quantized_batch_norm.out",
+            quantized_batch_norm_out,
+            "QuantizedPrivateUse1",
+        )
+        _QBN_BRIDGE_LIBRARY = library
+    except Exception as err:  # noqa: BLE001
+        logger.debug(
+            "GEMS_ENFLAME quantized_batch_norm dispatch bridge not installed: %s", err
+        )
+
+
+_install_qbn_dispatch_bridge()
 
 
 # ---------------------------------------------------------------------------
