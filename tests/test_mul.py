@@ -359,6 +359,7 @@ def test_mul_contiguous_alias_expanded(tmp_path):
 
         import flag_gems
         from flag_gems.runtime.flagtune import TuningMode, resolve_tuning_mode
+        from flag_gems.testing import assert_equal
 
         assert resolve_tuning_mode("mul") is TuningMode.EXPANDED
         assert resolve_tuning_mode("mul", supports_cost_model=True) is TuningMode.EXPANDED
@@ -382,8 +383,8 @@ def test_mul_contiguous_alias_expanded(tmp_path):
 
         observed_launch.assert_called_once()
         assert out is x
-        torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
-        torch.testing.assert_close(y.cpu(), torch.full_like(expected, 2), rtol=0, atol=0)
+        assert_equal(out.cpu(), expected)
+        assert_equal(y.cpu(), torch.full_like(expected, 2))
         """)
     result = subprocess.run(
         [sys.executable, "-c", script, backend_sources[vendor]],
@@ -854,7 +855,7 @@ def test_mul_metax_fp8_broadcast_signed_zero(dtype, monkeypatch):
     def compare(actual):
         got = actual.cpu()
         wanted_nan = expected.float().isnan()
-        torch.testing.assert_close(got.float().isnan(), wanted_nan, rtol=0, atol=0)
+        utils.gems_assert_equal(got.float().isnan(), wanted_nan)
         # Equality of converted floats cannot distinguish +0 from -0.
         utils.gems_assert_equal(
             got.view(torch.uint8)[~wanted_nan], expected.view(torch.uint8)[~wanted_nan]
@@ -1210,9 +1211,11 @@ def test_mul_runtime_layouts_and_strided_output():
         out = backing[..., ::2]
         actual = module.mul_broadcast_func(x, b, out=out)
         assert actual is out
-        torch.testing.assert_close(actual.cpu(), ref.permute(1, 0, 2) * 3)
-        torch.testing.assert_close(
-            backing[..., 1::2].cpu(), torch.full((3, n, 4), -777.0)
+        utils.gems_assert_close(
+            actual, ref.permute(1, 0, 2) * 3, torch.float32, atol=1e-5
+        )
+        utils.gems_assert_close(
+            backing[..., 1::2], torch.full((3, n, 4), -777.0), torch.float32, atol=1e-5
         )
 
 
@@ -1229,9 +1232,7 @@ def test_mul_small_numel_wide_storage_span():
     x[0, 0], x[1, 0], x[2, 0] = 3, 5, 7
     y = torch.full((3, 1), 2, dtype=x.dtype, device=x.device)
     actual = flag_gems.mul(x, y)
-    torch.testing.assert_close(
-        actual.cpu(), torch.tensor([[6], [10], [14]], dtype=x.dtype)
-    )
+    utils.gems_assert_equal(actual, torch.tensor([[6], [10], [14]], dtype=x.dtype))
 
 
 @pytest.mark.mul
@@ -1247,7 +1248,7 @@ def test_mul_inplace_strided_broadcast_once(shape, dtype):
     cpu[..., ::2].mul_(weights)
     result = flag_gems.mul_(destination, weights_on_device)
     assert result.data_ptr() == destination.data_ptr()
-    torch.testing.assert_close(source.cpu(), cpu, atol=0, rtol=0)
+    utils.gems_assert_equal(source, cpu)
 
 
 @pytest.mark.mul
@@ -1269,4 +1270,4 @@ def test_mul_wide_nd_stride_after_narrow_layout():
         x[0].fill_(3)
         x[1].fill_(7)
         actual = flag_gems.mul(x, weights)
-        torch.testing.assert_close(actual.cpu(), expected, atol=0, rtol=0)
+        utils.gems_assert_equal(actual, expected)
