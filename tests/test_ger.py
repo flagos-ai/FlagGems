@@ -24,6 +24,8 @@ from . import conftest as cfg
 # through it rather than through the torch.ger alias.
 _ATEN_OP = torch.ops.aten.ger
 
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
 # Static device capability flags decide which optional dtypes are declared.
 GER_DTYPES = [
     torch.bool,
@@ -157,12 +159,26 @@ def _make_input(dtype, shape, value_range=("-1", "1")):
     )
 
 
-def _assert_close(result, reference, atol=1e-4):
-    """Compare in the result dtype, exactly for bool and integral results."""
+def _assert_close(result, reference, atol=None, reduce_dim=1):
+    """Compare in the result dtype, exactly for bool and integral results.
+
+    Both gradients accumulate ``reduce_dim`` terms, so the absolute tolerance
+    scales with that length the way it does for every other reducing operator.
+    A low-precision accumulation can still land ~1 ULP away from the aten
+    reference purely from summation order, and a bf16 ULP near 1.0 is 0.0078,
+    which the 1e-4 default cannot express; rtol does not cover it either,
+    since the near-zero entries blow the relative error up. test_cumprod,
+    test_cumsum_backward and test_embedding_spmdm_grad widen bf16 to 1e-3 for
+    exactly this reason. The elementwise forward holds to 1e-4.
+    """
     dtype = result.dtype
     assert dtype == reference.dtype
     if dtype.is_floating_point or dtype.is_complex:
-        utils.gems_assert_close(result, reference, dtype, equal_nan=True, atol=atol)
+        if atol is None:
+            atol = 1e-3 if dtype == torch.bfloat16 and reduce_dim > 1 else 1e-4
+        utils.gems_assert_close(
+            result, reference, dtype, equal_nan=True, atol=atol, reduce_dim=reduce_dim
+        )
     else:
         utils.gems_assert_equal(result, reference)
 
@@ -306,6 +322,13 @@ def test_ger_backward(shape_pair, dtype):
     ref_inp = utils.to_reference(inp).detach().requires_grad_(True)
     ref_vec2 = utils.to_reference(vec2).detach().requires_grad_(True)
     ref_upstream = utils.to_reference(upstream)
+    # The ger backward is a pair of reductions and XPU3's native sum rejects
+    # complex64 outright; take the reference on CPU instead, as test_std_mean
+    # does for the same platform gap. gems_assert_close moves the result over.
+    if IS_KUNLUNXIN and dtype.is_complex and ref_inp.device.type != "cpu":
+        ref_inp = ref_inp.cpu()
+        ref_vec2 = ref_vec2.cpu()
+        ref_upstream = ref_upstream.cpu()
 
     ref_out = _ATEN_OP(ref_inp, ref_vec2)
     res_out = flag_gems.ger(inp, vec2)
@@ -318,8 +341,10 @@ def test_ger_backward(shape_pair, dtype):
         res_out, (inp, vec2), grad_outputs=upstream
     )
 
-    _assert_close(res_dself, ref_dself)
-    _assert_close(res_dvec2, ref_dvec2)
+    # Each gradient is a sum over the opposite operand's length, so the
+    # tolerance scales with that reduction length rather than the output size.
+    _assert_close(res_dself, ref_dself, reduce_dim=vec2_len)
+    _assert_close(res_dvec2, ref_dvec2, reduce_dim=self_len)
 
 
 # Fixed payloads rather than random draws, so every non-finite value is

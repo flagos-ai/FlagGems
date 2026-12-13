@@ -49,7 +49,7 @@ def _split_tile_launches(first_dim, second_dim):
     ]
 
 
-_FUSED_JACOBI_MAX_K = 64
+_FUSED_JACOBI_MAX_K = 33
 _FUSED_JACOBI_MAX_K_FP64 = 32
 _FUSED_JACOBI_MAX_ROWS = 256
 # Wider fused tiles (k past the narrow cap) hold both rotation tiles in
@@ -351,6 +351,7 @@ def _matrix_rank_rank1_kernel(
     OUT,
     ATOL_S: tl.float64,
     RTOL_S: tl.float64,
+    RTOL_DEFAULT: tl.constexpr,
     M: tl.constexpr,
     N: tl.constexpr,
     ROWS: tl.constexpr,
@@ -358,6 +359,8 @@ def _matrix_rank_rank1_kernel(
     HERMITIAN: tl.constexpr,
     BLOCK_R: tl.constexpr,
     SCALAR_TOL: tl.constexpr,
+    DERIVE_RTOL: tl.constexpr,
+    FIXUP: tl.constexpr,
 ):
     batch = tl.program_id(0)
     rows = tl.arange(0, BLOCK_R)
@@ -365,26 +368,34 @@ def _matrix_rank_rank1_kernel(
     a_base = A + batch * M * N
 
     if HERMITIAN:
-        values = tl.load(a_base + rows * N, mask=row_mask, other=0.0)
+        raw = tl.load(a_base + rows * N, mask=row_mask, other=0.0)
     elif TALL:
-        values = tl.load(a_base + rows * N, mask=row_mask, other=0.0)
+        raw = tl.load(a_base + rows * N, mask=row_mask, other=0.0)
     else:
-        values = tl.load(a_base + rows, mask=row_mask, other=0.0)
+        raw = tl.load(a_base + rows, mask=row_mask, other=0.0)
 
-    # In-kernel scale normalization: the launcher hands over the per-batch
-    # max-abs so small paths pay no extra elementwise kernel.  Tolerances
-    # arrive RAW and are scaled here the same way.
-    inv_s = 1.0 / tl.load(SCALE + batch)
-    values = values * inv_s
+    # In-kernel scale normalization: the launcher hands over RAW values so
+    # small paths pay no extra elementwise kernel.  Tolerances arrive RAW
+    # and are scaled here the same way.
+    abs_max = tl.max(tl.abs(raw), axis=0)
+    inv_s = 1.0 / tl.where(abs_max > 0.0, abs_max, 1.0)
+    values = raw * inv_s
     singular_value = tl.sqrt(tl.sum(values * values, axis=0))
     if SCALAR_TOL:
         atol = ATOL_S * inv_s
         rtol = RTOL_S
     else:
-        atol = tl.load(ATOL + batch) * inv_s
-        rtol = tl.load(RTOL + batch)
+        atol_raw = tl.load(ATOL + batch)
+        atol = atol_raw * inv_s
+        if DERIVE_RTOL:
+            rtol = tl.where(atol_raw > 0.0, 0.0, RTOL_DEFAULT)
+        else:
+            rtol = tl.load(RTOL + batch)
     threshold = tl.maximum(atol, rtol * singular_value)
     rank = (singular_value > threshold).to(tl.int64)
+    if FIXUP:
+        negative = (atol < 0.0) & (rtol < 0.0) & (abs_max > 0.0)
+        rank = tl.where(negative, tl.full((), 1, tl.int64), rank)
     tl.store(OUT + batch, rank)
 
 
@@ -407,6 +418,9 @@ def _matrix_rank_rank2_kernel(
     REL_EPS: tl.constexpr,
     ABS_EPS: tl.constexpr,
     SCALAR_TOL: tl.constexpr,
+    RTOL_DEFAULT: tl.constexpr,
+    DERIVE_RTOL: tl.constexpr,
+    FIXUP: tl.constexpr,
 ):
     batch = tl.program_id(0)
     rows = tl.arange(0, BLOCK_R)
@@ -430,7 +444,8 @@ def _matrix_rank_rank2_kernel(
         y = tl.load(a_base + N + rows, mask=row_mask, other=0.0)
 
     # Same in-kernel scale normalization as the rank1 kernel.
-    inv_s = 1.0 / tl.load(SCALE + batch)
+    abs_max = tl.maximum(tl.max(tl.abs(x), axis=0), tl.max(tl.abs(y), axis=0))
+    inv_s = 1.0 / tl.where(abs_max > 0.0, abs_max, 1.0)
     x = x * inv_s
     y = y * inv_s
 
@@ -457,11 +472,18 @@ def _matrix_rank_rank2_kernel(
         atol = ATOL_S * inv_s
         rtol = RTOL_S
     else:
-        atol = tl.load(ATOL + batch) * inv_s
-        rtol = tl.load(RTOL + batch)
+        atol_raw = tl.load(ATOL + batch)
+        atol = atol_raw * inv_s
+        if DERIVE_RTOL:
+            rtol = tl.where(atol_raw > 0.0, 0.0, RTOL_DEFAULT)
+        else:
+            rtol = tl.load(RTOL + batch)
     threshold = tl.maximum(atol, rtol * max_value)
     rank = (singular_x > threshold).to(tl.int32)
     rank += (singular_y > threshold).to(tl.int32)
+    if FIXUP:
+        negative = (atol < 0.0) & (rtol < 0.0) & (abs_max > 0.0)
+        rank = tl.where(negative, tl.full((), 2, tl.int32), rank)
     tl.store(OUT + batch, rank.to(tl.int64))
 
 
@@ -493,6 +515,9 @@ def _matrix_rank_fused_jacobi_kernel(
     ABS_EPS: tl.constexpr,
     SCALAR_TOL: tl.constexpr,
     INLINE_SCALE: tl.constexpr,
+    RTOL_DEFAULT: tl.constexpr,
+    DERIVE_RTOL: tl.constexpr,
+    FIXUP: tl.constexpr,
 ):
     # One program owns one matrix and runs the whole one-sided cyclic Jacobi
     # iteration. All pairs of a round-robin step are disjoint, so they are
@@ -566,8 +591,12 @@ def _matrix_rank_fused_jacobi_kernel(
         atol = ATOL_S * inv_s
         rtol = RTOL_S
     else:
-        atol = tl.load(ATOL + batch) * inv_s
-        rtol = tl.load(RTOL + batch)
+        atol_raw = tl.load(ATOL + batch)
+        atol = atol_raw * inv_s
+        if DERIVE_RTOL:
+            rtol = tl.where(atol_raw > 0.0, 0.0, RTOL_DEFAULT)
+        else:
+            rtol = tl.load(RTOL + batch)
     sweep = 0
     e2_prev = tl.zeros((), dtype=accumulator_dtype)
     # Rebound by the per-sweep stability check; after the last sweep it
@@ -742,6 +771,10 @@ def _matrix_rank_fused_jacobi_kernel(
         ((singular_values > threshold) & (singular_indices < K)).to(tl.int32),
         axis=0,
     )
+    if FIXUP:
+        if INLINE_SCALE:
+            negative = (atol < 0.0) & (rtol < 0.0) & (abs_max > 0.0)
+            rank = tl.where(negative, tl.full((), K, tl.int32), rank)
     tl.store(OUT + batch, rank.to(tl.int64))
 
 
@@ -1352,6 +1385,11 @@ def _expand_tolerance(value, batch_shape, input, name):
                 f"be on the same device, but got {name} on {value.device} and "
                 f"input on {input.device}"
             )
+        if value.ndim == 0 and not batch_shape and value.dtype == tol_dtype:
+            # A scalar tolerance on a scalar output is already in its final
+            # shape and precision; the expand/to/contiguous passes below are
+            # pure host overhead for it.
+            return value
         try:
             value = value.expand(batch_shape)
         except RuntimeError as error:
@@ -1402,7 +1440,7 @@ def _materialize_tolerance(value, batch_shape, input):
     return tolerance
 
 
-def _prepare_tolerances(input, atol, rtol):
+def _prepare_tolerances(input, atol, rtol, derive_rtol=False):
     # Each return is either a Python float (scalar fast path -- no device
     # tensor is materialized) or a device tensor expanded to the batch
     # shape.  Only genuine tensor tolerances take the tensor path.
@@ -1419,6 +1457,10 @@ def _prepare_tolerances(input, atol, rtol):
         rtol_val = _expand_tolerance(rtol, batch_shape, input, "rtol")
     elif rtol is not None:
         rtol_val = _scalar_tolerance(rtol, "rtol")
+    elif derive_rtol:
+        # The caller's kernel derives rtol from the sign of the atol tensor,
+        # so no elementwise device pass is materialized here.
+        rtol_val = None
     else:
         default_rtol = max(input.shape[-2:]) * torch.finfo(input.dtype).eps
         if not atol_is_set:
@@ -2358,12 +2400,15 @@ def _matrix_rank_bidiag_bf_init_kernel(
     for rb in tl.range(0, (RS - 64) // 64):
         rr = rb * 64 + tl.arange(0, 64)
         cc = c0 + lc
-        mask = (rr < ROWS)[:, None] & (cc < K)[None, :]
+        # cc is the outer tile axis and rr the contiguous inner one: a
+        # row-major [ROWS, K] tile reverses them, and the resulting
+        # non-contiguous 2D store silently drops rows on this backend.
+        mask = (cc < K)[:, None] & (rr < ROWS)[None, :]
         if TALL:
-            at = tl.load(a_base + rr[:, None] * N + cc[None, :], mask=mask, other=0.0)
+            at = tl.load(a_base + rr[None, :] * N + cc[:, None], mask=mask, other=0.0)
         else:
-            at = tl.load(a_base + cc[None, :] * N + rr[:, None], mask=mask, other=0.0)
-        tl.store(wbase + cc[None, :] * RS + rr[:, None], at / s, mask=mask)
+            at = tl.load(a_base + cc[:, None] * N + rr[None, :], mask=mask, other=0.0)
+        tl.store(wbase + cc[:, None] * RS + rr[None, :], at / s, mask=mask)
 
 
 @libentry()
@@ -2864,6 +2909,7 @@ def _launch_matrix_rank(
     atol,
     rtol,
     hermitian,
+    out=None,
 ):
     # atol/rtol are tolerance descriptors: Python floats on the scalar fast
     # path, device tensors (batch shape) otherwise.
@@ -2936,29 +2982,40 @@ def _launch_matrix_rank(
     # tridiag / bidiag use the staged atol_tensor. It previously relied on fused_eligible,
     # which was out of sync with the actual branch when "hermitian and fused disabled".
     small_path = (k <= 2) or (not herm_tridiag and not use_bidiag)
-    # The actual condition for reaching the single-kernel fused Jacobi branch (consistent with the dispatch order
-    # below).
-    fused_path = (k > 2) and (not herm_tridiag) and (not use_bidiag)
-    out = torch.empty(output_shape, dtype=torch.int64, device=input.device)
-    if fused_path:
-        # Under INLINE_SCALE the SCALE pointer is not dereferenced; use out as a zero-cost placeholder.
-        scale = out
+    # The single-kernel fused Jacobi branch below is the remaining case:
+    # k > 2 with neither tridiagonalization nor bidiagonalization eligible.
+    derive_rtol = (
+        small_path and rtol is None and isinstance(atol, torch.Tensor) and not is_fp64
+    )
+    atol_val, rtol_val = _prepare_tolerances(input, atol, rtol, derive_rtol=derive_rtol)
+    result = (
+        out
+        if out is not None
+        else torch.empty(output_shape, dtype=torch.int64, device=input.device)
+    )
+    if small_path:
+        # Small paths normalize inside the kernel; SCALE is only a placeholder.
+        scale = result
+    elif hermitian and m == n and k <= 128:
+        # Small square matrices use a single Triton kernel; large matrices still use the general reduction to avoid
+        # an overly large BLOCK_K^2.
+        scale = torch.empty((batch_count,), dtype=input.dtype, device=input.device)
+        with torch_device_fn.device(input.device):
+            _matrix_rank_herm_scale_kernel[(batch_count,)](
+                matrix,
+                scale,
+                K=k,
+                BLOCK_K=triton.next_power_of_2(k),
+                num_warps=_HERM_SCALE_WARPS,
+            )
     else:
-        if hermitian and m == n and k <= 128:
-            # Small square matrices use a single Triton kernel; large matrices still use the general reduction to avoid
-            # an overly large BLOCK_K^2.
-            scale = torch.empty((batch_count,), dtype=input.dtype, device=input.device)
-            with torch_device_fn.device(input.device):
-                _matrix_rank_herm_scale_kernel[(batch_count,)](
-                    matrix,
-                    scale,
-                    K=k,
-                    BLOCK_K=triton.next_power_of_2(k),
-                    num_warps=_HERM_SCALE_WARPS,
-                )
+        if hermitian:
+            # Host-side Sturm scaling only needs the lower triangle.
+            visible = torch.tril(matrix)  # allow-torch-compute
         else:
-            visible = torch.tril(matrix) if hermitian else matrix
-            scale = visible.abs().amax(dim=(-2, -1))
+            visible = matrix
+        scale = visible.abs().amax(dim=(-2, -1))
+    if not small_path:
         # Zero scale -> 1 with a dedicated kernel (NOT torch.clamp_min: the
         # generic clamp casts through fp32 under use_gems() dispatch, flushing
         # any fp64 floor to zero; a zero scale then turns 0/0 into NaN and the
@@ -2990,8 +3047,12 @@ def _launch_matrix_rank(
             atol_ptr = rtol_ptr = scale  # dummies, unused under SCALAR_TOL
             atol_s, rtol_s = float(atol), float(rtol)
         else:
-            atol_ptr = _materialize_tolerance(atol, output_shape, input)
-            rtol_ptr = _materialize_tolerance(rtol, output_shape, input)
+            atol_ptr = _materialize_tolerance(atol_val, output_shape, input)
+            rtol_ptr = (
+                atol_ptr
+                if derive_rtol
+                else _materialize_tolerance(rtol_val, output_shape, input)
+            )
             atol_s = rtol_s = 0.0
     else:
         # Large graph-captured paths keep the staged-tensor convention
@@ -3004,14 +3065,16 @@ def _launch_matrix_rank(
         # matrix was flattened: a (2, 3, 65, 65) input arrives with
         # tolerances shaped (2, 3), and Tensor.copy_ does not reshape
         # equal-numel tensors.
-        atol_tensor = _materialize_tolerance(atol, output_shape, input)
-        rtol_tensor = _materialize_tolerance(rtol, output_shape, input)
+        atol_tensor = _materialize_tolerance(atol_val, output_shape, input)
+        rtol_tensor = _materialize_tolerance(rtol_val, output_shape, input)
         atol_tensor = atol_tensor.reshape(batch_count)
         rtol_tensor = rtol_tensor.reshape(batch_count)
     block_r = triton.next_power_of_2(rows)
     relative_epsilon = 1.0e-15 if is_fp64 else 1.0e-7
     absolute_epsilon = 1.0e-300 if is_fp64 else 1.0e-30
-    num_warps = 1 if block_r <= 64 else 4
+    num_warps = 1 if (k <= 2 or block_r <= 64) else 4
+    fixup_flag = small_path and _needs_negative_tolerance_fixup(atol, rtol)
+    rtol_default = rows * torch.finfo(input.dtype).eps
 
     with torch_device_fn.device(input.device):
         if k == 1:
@@ -3020,9 +3083,10 @@ def _launch_matrix_rank(
                 atol_ptr,
                 rtol_ptr,
                 scale,
-                out,
+                result,
                 atol_s,
                 rtol_s,
+                RTOL_DEFAULT=rtol_default,
                 M=m,
                 N=n,
                 ROWS=rows,
@@ -3030,6 +3094,8 @@ def _launch_matrix_rank(
                 HERMITIAN=hermitian,
                 BLOCK_R=block_r,
                 SCALAR_TOL=scalar_tol,
+                DERIVE_RTOL=derive_rtol,
+                FIXUP=fixup_flag,
                 num_warps=num_warps,
             )
         elif k == 2:
@@ -3038,7 +3104,7 @@ def _launch_matrix_rank(
                 atol_ptr,
                 rtol_ptr,
                 scale,
-                out,
+                result,
                 atol_s,
                 rtol_s,
                 M=m,
@@ -3050,11 +3116,14 @@ def _launch_matrix_rank(
                 REL_EPS=relative_epsilon,
                 ABS_EPS=absolute_epsilon,
                 SCALAR_TOL=scalar_tol,
+                RTOL_DEFAULT=rtol_default,
+                DERIVE_RTOL=derive_rtol,
+                FIXUP=fixup_flag,
                 num_warps=num_warps,
             )
         elif herm_tridiag:
             _launch_herm_tridiag_rank(
-                matrix, atol_tensor, rtol_tensor, scale, out, k, batch_count, input
+                matrix, atol_tensor, rtol_tensor, scale, result, k, batch_count, input
             )
         elif use_bidiag:
             _launch_bidiag_rank(
@@ -3062,7 +3131,7 @@ def _launch_matrix_rank(
                 atol_tensor,
                 rtol_tensor,
                 scale,
-                out,
+                result,
                 m,
                 n,
                 k,
@@ -3096,7 +3165,7 @@ def _launch_matrix_rank(
                 atol_ptr,
                 rtol_ptr,
                 scale,
-                out,
+                result,
                 atol_s,
                 rtol_s,
                 M=m,
@@ -3116,10 +3185,13 @@ def _launch_matrix_rank(
                 ABS_EPS=absolute_epsilon,
                 SCALAR_TOL=scalar_tol,
                 INLINE_SCALE=True,
+                RTOL_DEFAULT=rtol_default,
+                DERIVE_RTOL=derive_rtol,
+                FIXUP=fixup_flag,
                 num_warps=fused_warps,
                 enable_fp_fusion=not is_fp64,
             )
-    return out
+    return result, atol_val, rtol_val, small_path
 
 
 def _needs_negative_tolerance_fixup(atol, rtol):
@@ -3280,29 +3352,62 @@ def _correct_negative_tolerance_rank_eager(input, result, atol, rtol, hermitian)
     return torch.where(nonzero, k, result)
 
 
-def linalg_matrix_rank(input, *, atol=None, rtol=None, hermitian=False):
-    """Computes numerical matrix rank using shape-specialized Triton kernels."""
-    logger.debug("GEMS_ENFLAME LINALG_MATRIX_RANK")
+def _matrix_rank_impl(input, atol, rtol, hermitian, out):
     _check_input(input, hermitian)
 
     output_shape = input.shape[:-2]
     # Validate tolerances BEFORE the empty-input return: native torch runs
     # its same-device / non-complex tolerance checks first, so an empty
     # matrix must still reject an invalid tensor tolerance.
-    atol_val, rtol_val = _prepare_tolerances(input, atol, rtol)
     if input.numel() == 0:
-        return _empty_matrix_rank(input, output_shape)
-    result = _launch_matrix_rank(
+        _prepare_tolerances(input, atol, rtol)
+        result = _empty_matrix_rank(input, output_shape)
+        return result if out is None else _copy_rank_to_out(input, result, out)
+    result, atol_val, rtol_val, fixup_done = _launch_matrix_rank(
         input,
-        atol_val,
-        rtol_val,
+        atol,
+        rtol,
         hermitian,
+        out,
     )
-    if _needs_negative_tolerance_fixup(atol, rtol):
+    if not fixup_done and _needs_negative_tolerance_fixup(atol, rtol):
         result = _correct_negative_tolerance_rank(
             input, result, atol_val, rtol_val, hermitian
         )
     return result
+
+
+def linalg_matrix_rank(input, *, atol=None, rtol=None, hermitian=False):
+    """Computes numerical matrix rank using shape-specialized Triton kernels."""
+    logger.debug("GEMS_ENFLAME LINALG_MATRIX_RANK")
+    return _matrix_rank_impl(input, atol, rtol, hermitian, None)
+
+
+def _validate_out(input, out):
+    if out is None:
+        raise TypeError("torch.linalg.matrix_rank: out must be a Tensor")
+    if out.device != input.device:
+        raise RuntimeError(
+            "torch.linalg.matrix_rank: Expected result and input tensors to be on "
+            f"the same device, but got result on {out.device} and input on "
+            f"{input.device}"
+        )
+    if not torch.can_cast(torch.int64, out.dtype):
+        raise RuntimeError(
+            "torch.linalg.matrix_rank: Expected result to be safely castable from "
+            f"Long dtype, but got result with dtype {out.dtype}"
+        )
+    expected = input.shape[:-2]
+    if out.numel() != 0 and out.shape != expected:
+        warnings.warn(
+            "An output with one or more elements was resized because it had shape "
+            f"{tuple(out.shape)}, which does not match the required output shape "
+            f"{tuple(expected)}.",
+            UserWarning,
+            stacklevel=3,
+        )
+    out.resize_(expected)
+    return out
 
 
 def linalg_matrix_rank_tol(input, tol, hermitian=False):
@@ -3341,7 +3446,12 @@ def _copy_rank_to_out(input, result, out):
 
 def linalg_matrix_rank_out(input, *, atol=None, rtol=None, hermitian=False, out=None):
     logger.debug("GEMS_ENFLAME LINALG_MATRIX_RANK_OUT")
-    result = linalg_matrix_rank(input, atol=atol, rtol=rtol, hermitian=hermitian)
+    _check_input(input, hermitian)
+    out = _validate_out(input, out)
+    direct = out.is_contiguous() and out.dtype == torch.int64
+    result = _matrix_rank_impl(input, atol, rtol, hermitian, out if direct else None)
+    if direct:
+        return out
     return _copy_rank_to_out(input, result, out)
 
 

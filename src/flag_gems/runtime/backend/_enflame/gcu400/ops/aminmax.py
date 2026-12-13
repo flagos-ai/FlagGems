@@ -24,6 +24,8 @@ from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.limits import get_dtype_max, get_dtype_min
 
+from .aminmax_backward import aminmax_backward
+
 logger = logging.getLogger(__name__)
 
 # GCU400 reduction-affinity parameters. Calibrated on board in two rounds:
@@ -636,8 +638,38 @@ def _aminmax_impl(inp, dim, keepdim, out):
     return min_out, max_out
 
 
+class AminmaxFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, dim, keepdim):
+        min_output, max_output = _aminmax_impl(inp, dim, keepdim, None)
+        ctx.save_for_backward(inp, min_output, max_output)
+        ctx.dim = dim
+        ctx.keepdim = keepdim
+        return min_output, max_output
+
+    @staticmethod
+    def backward(ctx, grad_min, grad_max):
+        inp, min_output, max_output = ctx.saved_tensors
+        return (
+            aminmax_backward(
+                grad_min,
+                grad_max,
+                inp,
+                min_output,
+                max_output,
+                ctx.dim,
+                ctx.keepdim,
+            ),
+            None,
+            None,
+        )
+
+
 def aminmax(inp, dim=None, keepdim=False, *, out=None):
     logger.debug("GEMS_ENFLAME AMINMAX")
+
+    if out is None and torch.is_grad_enabled() and inp.requires_grad:
+        return AminmaxFunction.apply(inp, dim, keepdim)
 
     if inp.dtype is torch.float64 and not runtime_device.support_fp64:
         # GCU400 cannot lower fp64 Triton kernels, and aten's own fp64 path also

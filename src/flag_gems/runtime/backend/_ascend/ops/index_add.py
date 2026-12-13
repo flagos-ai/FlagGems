@@ -19,21 +19,10 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
-from flag_gems.runtime.backend._ascend.tensorview import (
-    HAS_TENSORVIEW,
-    has_no_duplicates,
-    tensorview_call,
-    tile_fits_ub,
-    tile_rows_for_ub,
-)
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as tle
 
 logger = logging.getLogger(__name__)
-
-if HAS_TENSORVIEW:
-    import triton.experimental.tle as tle_exp
-    from triton.experimental.tle import tile_load, tile_store
 
 
 @libentry()
@@ -127,20 +116,33 @@ def _index_add_contiguous_suffix_kernel(
             row = pid_row * BLOCK_M + row_offset
             row_mask = active_group & (row < row_count)
 
-            src_dim_idx = row % index_len
-            prefix_idx = row // index_len
+            # A masked load still needs a valid base address: the unused first
+            # row-group has pid_row == -1, so `row` is negative there and both
+            # `index + src_dim_idx` and `src + src_offsets` would be computed
+            # below the allocation. Masking the lanes does not help, because the
+            # Ascend lowering issues the scalar base address regardless and the
+            # core traps with
+            #   errorStr: The scalar instruction accesses an invalid GM address
+            # once that address is not mapped. Whether it is mapped depends on
+            # what the caching allocator placed before `src`, which is why this
+            # only fired after a larger index_add in the same process. Sanitize
+            # the coordinate before decoding, as the flat kernel below does.
+            safe_row = tl.where(row_mask, row, 0)
+
+            src_dim_idx = safe_row % index_len
+            prefix_idx = safe_row // index_len
             dst_dim_idx = tl.load(index + src_dim_idx, mask=row_mask, other=0).to(
                 tl.int64
             )
             valid = row_mask & (dst_dim_idx >= 0) & (dst_dim_idx < out_dim)
 
-            src_offsets = row * suffix_size + cols
-            # Keep the base scalar so complete columns retain vector stores.
-            # Masked atomics may still issue zero updates after Ascend lowering.
-            out_row = tl.where(valid, prefix_idx * out_dim + dst_dim_idx, 0)
             safe_cols = cols
             if not FULL_COLUMNS:
                 safe_cols = tl.minimum(cols, suffix_size - 1)
+            src_offsets = safe_row * suffix_size + safe_cols
+            # Keep the base scalar so complete columns retain vector stores.
+            # Masked atomics may still issue zero updates after Ascend lowering.
+            out_row = tl.where(valid, prefix_idx * out_dim + dst_dim_idx, 0)
             out_offsets = out_row * suffix_size + safe_cols
             values = tl.load(src + src_offsets, mask=row_mask & col_mask, other=0.0)
             if ACCUMULATE_FP32:
@@ -274,19 +276,28 @@ def _assert_index_in_bounds(index, upper_bound):
         ), "0 <= index < self.size(dim)"
         return
     with torch_device_fn.device(index.device):
-        single_program = index.numel() <= 8192
+        count = index.numel()
+        # Spread the scan. Sending the whole index to one program saves a
+        # reduction and one scalar read back, but it also serializes the scan
+        # onto a single core, and that costs far more than it saves: scanning
+        # 4096 indices on grid (1,) measures 258.8 us, which is 7x the add
+        # kernel this is guarding (35.1 us for a 4096-wide fp16 row) and 10x
+        # the same scan spread over 32 programs (11.0 us). Past 8192 indices
+        # the 1024-element block already reaches enough programs and a smaller
+        # one stops helping (262144 indices: 460.7 us at 1024, 479.1 at 128).
+        block = 128 if count <= 8192 else 1024
+        grid = (max(1, min(triton.cdiv(count, block), 65535)),)
+        single_program = grid[0] == 1
         if single_program:
             valid = torch.empty((), dtype=torch.int32, device=index.device)
-            grid = (1,)
         else:
             valid = torch.ones((), dtype=torch.int32, device=index.device)
-            grid = (min(triton.cdiv(index.numel(), 1024), 65535),)
         _index_add_bounds_kernel[grid](
             index,
             valid,
-            index.numel(),
+            count,
             upper_bound,
-            BLOCK=1024,
+            BLOCK=block,
             SINGLE_PROGRAM=single_program,
         )
     assert valid.item() != 0, "0 <= index < self.size(dim)"
@@ -352,10 +363,32 @@ def _run_contiguous_suffix_flat_path(out, dim, index, src, alpha):
     return True
 
 
-def _contiguous_suffix_block_config(row_count, suffix_size):
+# A column block wider than this buys nothing measurable: an 8192-wide fp32
+# index_add runs at 29.3 us with 16 KiB column blocks and 28.1 us with 32 KiB,
+# and UB is 192 KiB in total, so the block stops growing with the row here.
+_SUFFIX_BLOCK_BYTES = 32 * 1024
+
+
+def _contiguous_suffix_block_config(row_count, suffix_size, element_size):
     block_m = 16
-    block_n = min(512, triton.next_power_of_2(suffix_size))
+    # BLOCK_N must divide the row. Where it does not, the kernel clamps its
+    # column vector to the last element of the row, which makes the column
+    # addresses non-affine and loses the contiguous vector access for every
+    # row, not just the ragged one: a 768-wide fp16 index_add measures
+    # 15728.8 us clamped against 72.2 us on a dividing block, and 640-wide
+    # 12968.4 us against 27.7 us for the 512-wide row either side of it.
+    # The largest power of two dividing the row is always such a block, and it
+    # is never slower than the 512-element cap that used to be taken -- for a
+    # row that is itself a power of two it makes the row one single column
+    # block, worth a further 1.7x at 1024 wide fp32 (54.7 -> 32.2 us) and 5.5x
+    # at 4096 wide fp16 (194.6 -> 35.1 us), because every extra column block
+    # re-reads the index and re-derives the same addresses.
+    block_n = min(
+        suffix_size & (-suffix_size), max(1, _SUFFIX_BLOCK_BYTES // element_size)
+    )
     if triton.cdiv(suffix_size, block_n) > 65535:
+        # Only reachable for a row whose power-of-two divisor is tiny, i.e. an
+        # odd row above 65535 elements. Those get the dim_compress path.
         return None
 
     row_blocks = triton.cdiv(row_count, block_m)
@@ -392,7 +425,7 @@ def _run_contiguous_suffix_path(out, dim, index, src, alpha):
         return _run_contiguous_suffix_flat_path(out, dim, index, src, alpha)
 
     row_count = _volume(src.shape[:dim]) * index.numel()
-    config = _contiguous_suffix_block_config(row_count, suffix_size)
+    config = _contiguous_suffix_block_config(row_count, suffix_size, out.element_size())
     if config is None:
         return False
 
@@ -415,6 +448,10 @@ def _run_contiguous_suffix_path(out, dim, index, src, alpha):
             BLOCK_M=block_m,
             BLOCK_N=block_n,
             ROW_BLOCKS_PER_PROGRAM=row_blocks_per_program,
+            # Always true for a block_n from _contiguous_suffix_block_config,
+            # which picks a power-of-two divisor of the row precisely so the
+            # clamped branch is not taken. Left as the real predicate so the
+            # kernel stays correct if it is ever launched with another config.
             FULL_COLUMNS=(suffix_size % block_n == 0),
             ACCUMULATE_FP32=(
                 out.dtype == torch.float32 and src.dtype == torch.bfloat16
@@ -567,192 +604,36 @@ def _index_add__generic(inp, dim, index, src, alpha=1):
 
 
 # ---------------------------------------------------------------------------
-# TensorView fast path
+# No TensorView fast path here, deliberately.
 #
-# Along dim 0 an index names a whole contiguous row, so the accumulate becomes
-# read-modify-write on a GatherScatterView: the addressed rows come in as one
-# block DMA per tile, the source rows come in through a PartitionView, and the
-# sum goes back out through the same sparse view.
+# Two TensorView forms were measured on 910B4-1 (CANN 9.1.0, flagtree 3.5.1)
+# against the kernel above, each kernel timed on its own with do_bench_npu, no
+# range check and no clone in the measured region:
 #
-# Restricted to unique indices. Two tiles holding the same row would each read
-# it before either writes back, so one update would be lost -- the generic
-# kernel does not have this problem because it accumulates through a different
-# decomposition. torch.index_add explicitly permits repeated indices, and the
-# test suite exercises them, so the check is load-bearing rather than cautious.
+#   * gather the addressed rows through a GatherScatterView, add, scatter back
+#     through the same view: 32.9 us / 42.8 us / 56.9 us on 65536x128 fp16,
+#     32768x1024 fp32 and 151936x4096 fp16 with 4096 indices.
+#   * load the source rows through a PartitionView and atomic_add the tile
+#     straight to GM: 25.4 / 30.7 / 36.8 us on the same three.
 #
-# Also restricted to rows of at least one write granule, and skipped entirely
-# under graph capture; both are explained at the checks in _tv_eligible.
+# The second form is the faster of the two and needs no unique-index check at
+# all, which the first one does (two tiles holding the same row each read it
+# before either writes back, and torch.index_add explicitly permits repeats).
+# It is still not a reason to use TensorView here: the identical kernel with
+# the source loaded by an ordinary 2-D tl.load instead of a block DMA measures
+# 25.6 / 30.8 / 36.9 us, i.e. the same to within 1%. This operator is bound by
+# the scattered atomic accumulate into GM, and the view only addresses the
+# load side, so there is nothing for it to win. That is unlike index_select,
+# index_copy_ and index_put, where the gather or scatter addressing itself is
+# what the view replaces.
+#
+# What did cost this operator its time was the launch config of the kernel
+# above, and that is fixed in _contiguous_suffix_block_config and
+# _assert_index_in_bounds -- see their comments. On the production entry point
+# that took 151936x4096 fp16 with 4096 indices from 458.9 us to 48.3 us and
+# 32768x768 fp16 from 15991.8 us to 84.2 us. Kernel against kernel on the
+# first of those, the retuned one runs at 35.1 us against the 36.8 us of the
+# better TensorView form, which is the other reason not to add one.
 # ---------------------------------------------------------------------------
-TV_BLOCK_M = 32
-
-# Smallest row the scatter can write without disturbing its neighbour. Rows
-# below this share a write granule with the next row, which breaks the
-# read-modify-write above.
-_SCATTER_GRANULE_BYTES = 32
-
-if HAS_TENSORVIEW:
-
-    @triton.jit
-    def index_add_tv_kernel(
-        out,
-        src,
-        index,
-        num_indices,
-        num_rows,
-        alpha,
-        WIDTH: tl.constexpr,
-        BLOCK_M: tl.constexpr,
-        BLOCK_WIDTH: tl.constexpr,
-    ):
-        tile = tl.program_id(0)
-        offsets = tile * BLOCK_M + tl.arange(0, BLOCK_M)
-        rows = tl.load(index + offsets, mask=offsets < num_indices, other=-1).to(
-            tl.int32
-        )
-
-        out_view = tle_exp.make_gather_scatter_view(
-            out,
-            shape=[num_rows, WIDTH],
-            strides=[WIDTH, 1],
-            tile=[BLOCK_M, BLOCK_WIDTH],
-            sparse_dim=[0],
-            bounds_check=True,
-        )
-        src_view = tle_exp.make_partition_view(
-            src,
-            shape=[num_indices, WIDTH],
-            strides=[WIDTH, 1],
-            tile=[BLOCK_M, BLOCK_WIDTH],
-        )
-        current = tile_load(
-            out_view, index=(rows, 0), dst_space=tle_exp.language.dsa.ascend.UB
-        ).to(tl.float32)
-        update = tile_load(
-            src_view, index=(tile, 0), dst_space=tle_exp.language.dsa.ascend.UB
-        ).to(tl.float32)
-
-        tile_store(
-            out_view,
-            value=(current + alpha * update).to(out.dtype.element_ty),
-            index=(rows, 0),
-            src_space=tle_exp.language.dsa.ascend.UB,
-        )
-
-    def _launch_index_add_tv(out, index, src, alpha, block_m=None):
-        src = src.contiguous()
-        num_rows = out.shape[0]
-        # The destination view is built with bounds_check=True, which *defines*
-        # an out-of-range row as "skip this row". That is what lets the tail of
-        # the index tile carry -1, but it would also turn an invalid index into
-        # a silently dropped update, where the generic path raises. Assert here,
-        # before the launch, so an in-place call leaves its input unchanged --
-        # the same contract and the same message the generic path gives.
-        _assert_index_in_bounds(index, num_rows)
-        # Trailing dimensions collapse into one contiguous row.
-        width = _volume(out.shape[1:]) if out.dim() > 1 else 1
-        if block_m is None:
-            # The current and update tiles are both live as fp32.
-            block_m = tile_rows_for_ub(triton.next_power_of_2(width) * 4, 2, TV_BLOCK_M)
-        num_indices = index.numel()
-        grid = (triton.cdiv(num_indices, block_m),)
-        with torch_device_fn.device(out.device):
-            index_add_tv_kernel[grid](
-                out,
-                src,
-                index,
-                num_indices,
-                num_rows,
-                alpha,
-                WIDTH=width,
-                BLOCK_M=block_m,
-                BLOCK_WIDTH=triton.next_power_of_2(width),
-            )
-        return out
-
-    def _index_add_tensorview(inp, dim, index, src, alpha=1):
-        logger.debug("GEMS_ASCEND INDEX_ADD(TENSORVIEW)")
-        out = inp.contiguous().clone()
-        return _launch_index_add_tv(out, index.contiguous(), src, alpha)
-
-    def _index_add__tensorview(inp, dim, index, src, alpha=1):
-        logger.debug("GEMS_ASCEND INDEX_ADD_(TENSORVIEW)")
-        if inp.is_contiguous():
-            return _launch_index_add_tv(inp, index.contiguous(), src, alpha)
-        work = inp.contiguous()
-        _launch_index_add_tv(work, index.contiguous(), src, alpha)
-        inp.copy_(work)
-        return inp
-
-    def _tv_eligible(inp, dim, index, src):
-        if inp.numel() == 0 or index.numel() == 0:
-            return False
-        if dim % max(inp.ndim, 1) != 0:
-            return False
-        # This gate reads the index values, so its answer is only valid for the
-        # indices it saw. A captured graph replays with whatever the index
-        # buffer holds at replay time, which may well repeat a row the capture
-        # decided was unique. has_no_duplicates would also have to synchronize,
-        # which capture does not allow. The generic kernel masks every index on
-        # each execution, so it stays correct across replays; take it.
-        if inp.device.type != "cpu":
-            with torch_device_fn.device(inp.device):
-                if torch_device_fn.is_current_stream_capturing():
-                    return False
-        # bfloat16 goes through an fp32 staging buffer in the generic path to
-        # keep the accumulate accurate; leave that alone.
-        if inp.dtype == torch.bfloat16 or src.dtype != inp.dtype:
-            return False
-        if index.numel() != src.shape[0]:
-            return False
-        # The trailing dimensions collapse into one row, so a wide tail makes a
-        # row too wide to stage and UB overflow is a compile error. Same
-        # row_bytes and live_tiles the launch uses.
-        width = _volume(inp.shape[1:]) if inp.dim() > 1 else 1
-        if not tile_fits_ub(triton.next_power_of_2(width) * 4, 2):
-            return False
-        # A row narrower than one write granule cannot be scattered on its own:
-        # two destination rows share a granule, and the read-modify-write below
-        # then loses one of the two updates. Measured on this part, writing rows
-        # at index [100..107] through a GatherScatterView: 16 B rows lose an
-        # update at both fp16 and fp32, 24 B and wider never do. The loss needs
-        # the destinations to be close -- a gap of 4 rows or more is clean at
-        # 16 B -- but the gate cannot depend on the index values, so it requires
-        # a full granule. Narrow rows go to the generic kernel, which
-        # accumulates through a different decomposition and does not share this
-        # constraint.
-        if width * inp.element_size() < _SCATTER_GRANULE_BYTES:
-            return False
-        # Repeated indices lose updates on this path, see the note above.
-        return has_no_duplicates(index, inp.shape[0])
-
-    def index_add(inp, dim, index, src, alpha=1):
-        if not _tv_eligible(inp, dim, index, src):
-            return _index_add_generic(inp, dim, index, src, alpha)
-        return tensorview_call(
-            "INDEX_ADD",
-            _index_add_tensorview,
-            _index_add_generic,
-            inp,
-            dim,
-            index,
-            src,
-            alpha,
-        )
-
-    def index_add_(inp, dim, index, src, alpha=1):
-        if not _tv_eligible(inp, dim, index, src):
-            return _index_add__generic(inp, dim, index, src, alpha)
-        return tensorview_call(
-            "INDEX_ADD_",
-            _index_add__tensorview,
-            _index_add__generic,
-            inp,
-            dim,
-            index,
-            src,
-            alpha,
-        )
-
-else:
-    index_add = _index_add_generic
-    index_add_ = _index_add__generic
+index_add = _index_add_generic
+index_add_ = _index_add__generic

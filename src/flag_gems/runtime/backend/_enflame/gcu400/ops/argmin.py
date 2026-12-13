@@ -647,7 +647,7 @@ def _launch_flat(inp, out, M):
         else:
             block, num_warps = 32768, 2
     else:
-        block, num_warps = 16384, 4
+        block, num_warps = 8192, 4
     grid = min(triton.cdiv(M, block), MAX_GRID)
     mid_val = torch.empty([grid], dtype=_mid_val_dtype(inp), device=inp.device)
     mid_idx = torch.empty([grid], dtype=torch.int32, device=inp.device)
