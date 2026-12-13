@@ -50,17 +50,16 @@ def _convolution_mode(input, weight, bias, stride, padding, dilation, groups):
     function invoked by ``torch.nn.functional.conv1d/conv2d/conv3d`` when the
     ``padding`` argument is a string). ``padding`` is ``"valid"`` (no padding)
     or ``"same"`` (pad so the output spatial size matches the input; requires
-    unit strides). The actual convolution is delegated to the gcu400-adapted
-    FlagGems Triton convolution kernels (:func:`conv1d`, :func:`conv2d`,
-    :func:`conv3d`) -- the same kernels registered for ``aten::conv1d/2d/3d` --
+    unit strides). The convolution runs on the gcu400-adapted FlagGems Triton
+    convolution kernels (:func:`conv1d`, :func:`conv2d`, :func:`conv3d`),
     selected by the spatial dimensionality inferred from the weight tensor.
-    The generic (upstream) conv kernels miscompile masked fp32 tiles on this
-    backend (``tl.dot`` K-tail lane leak), so the delegation must stay on the
-    local copies. For ``"same"`` the asymmetric padding is applied with the FlagGems
-    :func:`constant_pad_nd` op to match PyTorch's reference exactly, then the
-    kernel runs with zero padding.
+    The delegation must stay on these local copies: the generic upstream conv
+    kernels miscompile masked fp32 tiles on this backend (``tl.dot`` K-tail
+    lane leak). For the asymmetric ``"same"`` geometry (even kernels) the
+    padding is applied with the FlagGems :func:`constant_pad_nd` op and the
+    kernel then runs with zero padding.
     """
-    logger.debug("GEMS_ENFLAME_GCU400 _CONVOLUTION_MODE")
+    logger.debug("GEMS_ENFLAME _CONVOLUTION_MODE")
     if padding == "same":
         if any(s != 1 for s in stride):
             raise ValueError("padding='same' is not supported for strided convolutions")
@@ -76,6 +75,18 @@ def _convolution_mode(input, weight, bias, stride, padding, dilation, groups):
     spatial_ndim = weight.ndim - 2
 
     if padding == "same":
+        # Symmetric "same" geometry (dilation*(k-1) even) has equal padding on
+        # both sides; pass integer padding straight to the kernel.
+        totals = [d * (k - 1) for k, d in zip(weight.shape[2:], dilation)]
+        if all(t % 2 == 0 for t in totals):
+            sym = tuple(t // 2 for t in totals)
+            sym = sym[0] if spatial_ndim == 1 else sym
+            if spatial_ndim == 1:
+                return conv1d(input, weight, bias, stride, sym, dilation, groups)
+            elif spatial_ndim == 2:
+                return conv2d(input, weight, bias, stride, sym, dilation, groups)
+            elif spatial_ndim == 3:
+                return conv3d(input, weight, bias, stride, sym, dilation, groups)
         input = _same_padding(input, weight, dilation)
         # After manual padding, run the kernel with zero padding and unit stride.
         if spatial_ndim == 1:

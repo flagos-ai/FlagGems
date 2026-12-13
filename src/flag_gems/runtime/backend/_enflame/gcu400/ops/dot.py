@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import math
 
 import torch
 import triton
@@ -68,21 +69,12 @@ def dot_kernel_2(mid_ptr, out_ptr, M, BLOCK_MID: tl.constexpr):
     tl.store(out_ptr, out_val)
 
 
-def dot(x, y):
-    logger.debug("GEMS_ENFLAME_GCU400 DOT")
-
-    assert x.shape == y.shape, "Input vectors must have the same shape"
-    assert x.dim() == 1, "Input must be 1D tensors"
-
+def _dot_impl(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """Forward kernel without the autograd bridge."""
     N = x.shape[0]
 
-    # Only when N is less than TRITON_MAX_TENSOR_NUMEL can it be processed with a single kernel,
-    # and performance is better when N < 4096
     if N >= 4096:
-        # t9 batch Step 4 B04: fix block_size=8192 instead of sqrt(N).
-        # mid_size drops from N/1024 to N/8192 (large shape 1024 -> 128 CTAs),
-        # reducing the second kernel's single-CTA reduction by 8x; 22 A/B rounds, three runs reproduced 2.58~2.68x.
-        block_size = 8192
+        block_size = triton.next_power_of_2(math.ceil(math.sqrt(N)))
 
         mid_size = triton.cdiv(N, block_size)
         block_mid = triton.next_power_of_2(mid_size)
@@ -102,12 +94,29 @@ def dot(x, y):
 
         grid = (1, 1, 1)
 
-        # t9 batch Step 4 B02: allocate the scalar output directly in the input dtype;
-        # tl.store's fp32->fp16/bf16 conversion is bit-identical to .to(x.dtype),
-        # saving one extra kernel launch on small shapes (0.0064 -> 0.0042ms).
-        out = torch.empty([], dtype=x.dtype, device=x.device)
+        out = torch.empty([], dtype=torch.float32, device=x.device)
 
         with torch_device_fn.device(x.device):
             dot_kernel[grid](x, y, out, N, block_size)
+            out = out.to(x.dtype)
 
     return out
+
+
+def dot(x, y):
+    logger.debug("GEMS_ENFLAME DOT")
+
+    assert x.shape == y.shape, "Input vectors must have the same shape"
+    assert x.dim() == 1, "Input must be 1D tensors"
+
+    # No standalone aten::dot_backward schema; use the FlagGems autograd bridge.
+    if (
+        isinstance(x, torch.Tensor)
+        and isinstance(y, torch.Tensor)
+        and (x.requires_grad or y.requires_grad)
+        and torch.is_grad_enabled()
+    ):
+        from flag_gems.ops.dot_backward import DotFunction
+
+        return DotFunction.apply(x, y)
+    return _dot_impl(x, y)

@@ -6,6 +6,11 @@ import torch
 import triton
 import triton.language as tl
 
+try:
+    from triton.compiler.errors import MLIRCompilationError
+except Exception:
+    MLIRCompilationError = None
+
 import flag_gems
 from flag_gems.ops.dropout import dropout as _dropout
 from flag_gems.runtime import torch_device_fn
@@ -24,6 +29,9 @@ _BLOCK_H_MAX = 128
 _MIN_TIMELOOP_BLOCK_B = 8
 
 _HSPLIT_BLOCK_B_MAX = 64
+
+# Set when the h-split timeloop kernel fails to build on this toolchain.
+_HSPLIT_DISABLED = False
 
 _IGEMM_BLOCK_B = 32
 _IGEMM_BLOCK_N = 128
@@ -1248,15 +1256,28 @@ def _run_direction(
             BLOCK_K=block_h,
             COMPUTE_DTYPE=compute_dtype,
         )
-        if hsplit is not None:
+        use_hsplit = hsplit is not None and not _HSPLIT_DISABLED
+        if use_hsplit:
             hs_block_b, hs_grid = hsplit
-            _gru_timeloop_hsplit_kernel[hs_grid](
-                *timeloop_args,
-                BLOCK_B=hs_block_b,
-                enable_auto_blockify=True,
-                **timeloop_kwargs,
-            )
-        else:
+            try:
+                _gru_timeloop_hsplit_kernel[hs_grid](
+                    *timeloop_args,
+                    BLOCK_B=hs_block_b,
+                    enable_auto_blockify=True,
+                    **timeloop_kwargs,
+                )
+            except Exception as _exc:
+                # Some CANN/flagtree combinations cannot deserialize the MLIR
+                # bytecode the h-split kernel emits (bishengir: "expected
+                # hivm::PipeAttr"). Fall back to the generic timeloop kernel,
+                # which builds there, and stop trying h-split this process.
+                if MLIRCompilationError is None or not isinstance(
+                    _exc, MLIRCompilationError
+                ):
+                    raise
+                globals()["_HSPLIT_DISABLED"] = True
+                use_hsplit = False
+        if not use_hsplit:
             # batch_size is only read by this kernel: the h-split variant requires
             # divisible tiles, so its rows are always in-bounds.
             _gru_timeloop_kernel[grid](

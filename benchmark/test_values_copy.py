@@ -15,6 +15,8 @@
 import pytest
 import torch
 
+import flag_gems
+
 from . import base, consts
 
 _LAYOUTS = {
@@ -125,6 +127,10 @@ class ValuesCopyBenchmark(base.Benchmark):
             yield inp,
 
 
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason="aten and cpu dosenot support",
+)
 @pytest.mark.values_copy
 def test_values_copy():
     bench = ValuesCopyBenchmark(
@@ -145,6 +151,10 @@ class ValuesCopyOutBenchmark(ValuesCopyBenchmark):
             yield inp, {"out": out}
 
 
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason="aten and cpu dosenot support",
+)
 @pytest.mark.values_copy_out
 def test_values_copy_out():
     bench = ValuesCopyOutBenchmark(
