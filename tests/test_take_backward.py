@@ -87,9 +87,12 @@ def test_take_backward_repeated_indices(dtype=torch.float32):
     # Repeated indices scatter-add: the gradient accumulates at the position.
     inp = torch.randn((4,), dtype=dtype, device=flag_gems.device).requires_grad_()
     ref_inp = utils.to_reference(inp, True)
+    # to_reference() relocates the reference operands to CPU in --ref cpu
+    # mode; the index tensor must live on the same device.
     index = torch.tensor([1, 1, 1], device=flag_gems.device)
+    ref_index = utils.to_reference(index, True).long()
 
-    ref_out = torch.take(ref_inp, index)
+    ref_out = torch.take(ref_inp, ref_index)
     res_out = flag_gems.take(inp, index)
 
     out_grad = torch.tensor([1.0, 2.0, 4.0], device=flag_gems.device, dtype=dtype)
