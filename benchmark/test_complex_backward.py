@@ -21,6 +21,10 @@ import flag_gems
 
 from . import base
 
+# The no-broadcast cases are a pure Re/Im extraction: the shape the forward
+# ``torch.complex`` produces when both operands share one shape.  The second
+# benchmark adds the broadcast reduction, which is the path the review asked
+# for; it is kept separate so the plain rows stay comparable with native ATen.
 COMPLEX_BACKWARD_SHAPES = [
     (16,),
     (1024,),
@@ -29,8 +33,14 @@ COMPLEX_BACKWARD_SHAPES = [
     (8, 32, 32),
 ]
 
-# ale: complex64 pairs with fp32 parts, complex128 with fp64 parts. Reduced
-# precision parts are not offered by aten::complex on CUDA.
+COMPLEX_BACKWARD_BROADCAST_SHAPES = [
+    ((1,), (5,)),
+    ((1, 7), (4096, 7)),
+    ((4096, 1), (1, 4096)),
+]
+
+# complex64 pairs with fp32 parts, complex128 with fp64 parts.  Reduced precision
+# parts are not offered by aten::complex on CUDA.
 COMPLEX_BACKWARD_DTYPES = [torch.complex64]
 if flag_gems.runtime.device.support_fp64:
     COMPLEX_BACKWARD_DTYPES.append(torch.complex128)
@@ -56,6 +66,7 @@ def complex_backward_build_inputs_fn(plan, dtype, device):
 
 
 def complex_backward_torch_op(grad_output, real, imag):
+    """Native baseline: ATen's own ``ComplexBackward0`` node."""
     ref_real = real.detach().requires_grad_(True)
     ref_imag = imag.detach().requires_grad_(True)
     ref_real_grad, ref_imag_grad = torch.autograd.grad(
@@ -64,10 +75,36 @@ def complex_backward_torch_op(grad_output, real, imag):
     return ref_real_grad, ref_imag_grad
 
 
+def complex_backward_broadcast_case_fn(shape, dtype):
+    del dtype
+    real_shape, imag_shape = shape
+    out_shape = tuple(torch.broadcast_shapes(real_shape, imag_shape))
+    yield base.BenchmarkCasePlan(
+        shape={"real": list(real_shape), "imag": list(imag_shape)},
+        params={},
+        builder_args=(tuple(real_shape), tuple(imag_shape), out_shape),
+    )
+
+
+def complex_backward_broadcast_build_inputs_fn(plan, dtype, device):
+    real_shape, imag_shape, out_shape = plan.builder_args
+    part_dtype = torch.float64 if dtype is torch.complex128 else torch.float32
+    real = torch.randn(real_shape, dtype=part_dtype, device=device)
+    imag = torch.randn(imag_shape, dtype=part_dtype, device=device)
+    grad_output = torch.randn(out_shape, dtype=dtype, device=device)
+    return grad_output, real, imag
+
+
 class ComplexBackwardBenchmark(base.GenericBenchmark):
     def set_shapes(self, shape_file_path=None):
         self.shapes = COMPLEX_BACKWARD_SHAPES
         self.shape_desc = "input shape"
+
+
+class ComplexBackwardBroadcastBenchmark(base.GenericBenchmark):
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = COMPLEX_BACKWARD_BROADCAST_SHAPES
+        self.shape_desc = "real/imag operand shapes"
 
 
 @pytest.mark.complex_backward
@@ -75,6 +112,19 @@ def test_complex_backward():
     bench = ComplexBackwardBenchmark(
         case_fn=complex_backward_case_fn,
         build_inputs_fn=complex_backward_build_inputs_fn,
+        op_name="complex_backward",
+        torch_op=complex_backward_torch_op,
+        gems_op=flag_gems.complex_backward,
+        dtypes=COMPLEX_BACKWARD_DTYPES,
+    )
+    bench.run()
+
+
+@pytest.mark.complex_backward
+def test_complex_backward_broadcast():
+    bench = ComplexBackwardBroadcastBenchmark(
+        case_fn=complex_backward_broadcast_case_fn,
+        build_inputs_fn=complex_backward_broadcast_build_inputs_fn,
         op_name="complex_backward",
         torch_op=complex_backward_torch_op,
         gems_op=flag_gems.complex_backward,

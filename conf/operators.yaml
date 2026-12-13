@@ -4060,19 +4060,20 @@ ops:
   stages:
   - alpha: '5.5'
 - id: complex_backward
-  description: Computes the gradients of aten::complex with respect to its real and
-    imaginary parts, returning (Re(grad), Im(grad)) for a complex upstream gradient.
-    FlagGems has no complex forward operator, so this kernel is exposed as a plain
-    function.
+  description: Computes the gradients of `torch.complex(real, imag)` with respect to its real and
+    imaginary parts, returning (Re(grad), Im(grad)) each reduced back to its own operand's shape.
+    `aten::complex` broadcasts, so both parts are broadcast-reduced; `aten::complex` is
+    CompositeExplicitAutograd with its own Autograd kernel and FlagGems ships no `complex` forward,
+    so this is a plain helper rather than a dispatcher entry.
   for:
-  - complex_backward
+  - complex
   labels:
   - aten
   - KernelGen
   kind:
   - Math
   stages:
-  - alpha: '5.5.0'
+  - alpha: '5.6.0'
 - id: compute_linear_combination
   description: 'Computes a batched linear combination: given `coefficients` of shape
 

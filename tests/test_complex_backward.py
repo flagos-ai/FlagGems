@@ -16,20 +16,19 @@
 
 """Accuracy tests for ``complex_backward``.
 
-``aten::complex(real, imag)`` builds a complex tensor from two real tensors.
-There is no ``aten::complex_backward`` schema; ATen's gradient is the
-``ComplexBackward0`` autograd node with the formula
+``aten::complex(real, imag)`` broadcasts its operands and builds
+``real + i*imag``.  There is no ``aten::complex_backward`` schema: ATen's
+gradient is the ``ComplexBackward0`` autograd node, which maps the upstream
+complex gradient ``g`` to ``Re(g)`` / ``Im(g)`` and reduces each part back to
+the corresponding operand's shape.
 
-    real: at::real(grad)
-    imag: at::imag(grad)
-
-i.e. for a complex upstream gradient ``g`` the partials are ``Re(g)`` and
-``Im(g)`` elementwise. FlagGems exposes this as a plain function rather than a
-dispatcher key, and the tests call it directly.
-
-Note the convention: PyTorch's complex autograd treats the VJP as the conjugate
-product, which for ``out = real + i*imag`` collapses to ``real -> Re(g)`` and
-``imag -> Im(g)``. Verified against ``torch.autograd.grad`` below.
+``aten::complex`` is ``CompositeExplicitAutograd`` with a dedicated ``Autograd``
+kernel, and FlagGems ships no ``complex`` forward operator at all, so PyTorch
+can never reach ``flag_gems.complex_backward`` through dispatch.  The helper is
+a plain callable and these tests (a) drive native ``torch.complex`` autograd to
+build the reference through ``torch.autograd.grad`` and (b) call the helper
+directly.  That is the only reach the helper has today; anything claiming it is
+invoked automatically by ``torch.complex`` would be wrong.
 """
 
 import pytest
@@ -39,15 +38,33 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
-BACKWARD_SHAPES = [
-    (4,),
-    (7, 13),
-    (2, 3, 5),
-    (1,),
+# ``aten::complex`` requires both operands to share one real dtype, so a
+# broadcast case is a pair of *shapes*.  Native autograd reduces every axis the
+# operand broadcast (and every leading axis the operand does not have).
+COMPLEX_BACKWARD_BROADCAST_CASES = [
+    # The regression the review flagged: a (1,) operand over a (5,) gradient used
+    # to write 2 * 5 floats into a 2-float buffer.
+    ((1,), (5,)),
+    ((5,), (1,)),
+    # Same shapes: no reduction at all.
+    ((4, 7), (4, 7)),
+    # One side broadcast along a single axis, in both directions.
+    ((1, 7), (4, 7)),
+    ((4, 7), (1, 7)),
+    ((4, 1), (4, 7)),
+    # 0-dim operand: the whole gradient collapses to a scalar.
+    ((), (5,)),
+    ((5,), ()),
+    # Leading dims the operand lacks entirely.
+    ((1, 1), (2, 5)),
+    ((3,), (2, 3)),
+    # 3-D with broadcasting in the middle.
+    ((1, 3, 1), (2, 3, 4)),
+    ((2, 1, 4), (2, 3, 4)),
 ]
 
-# complex64 accepts fp32 parts; complex128 accepts fp64 parts. Reduced-precision
-# parts are not supported by aten::complex on CUDA, so they are not tested.
+COMPLEX_BACKWARD_SHAPES = [(4,), (7, 13), (2, 3, 5), (1,)]
+
 COMPLEX_BACKWARD_DTYPES = [torch.complex64]
 if flag_gems.runtime.device.support_fp64:
     COMPLEX_BACKWARD_DTYPES.append(torch.complex128)
@@ -57,16 +74,51 @@ def _part_dtype(complex_dtype):
     return torch.float64 if complex_dtype is torch.complex128 else torch.float32
 
 
+def _native_pair(real_shape, imag_shape, dtype, grad=None):
+    """Reference through native ``torch.complex`` autograd."""
+    part = _part_dtype(dtype)
+    real = torch.randn(real_shape, dtype=part, device=flag_gems.device)
+    imag = torch.randn(imag_shape, dtype=part, device=flag_gems.device)
+    ref_real = real.detach().requires_grad_(True)
+    ref_imag = imag.detach().requires_grad_(True)
+    ref_out = torch.complex(ref_real, ref_imag)
+    assert ref_out.grad_fn is not None
+    if grad is None:
+        grad = torch.randn(ref_out.shape, dtype=dtype, device=flag_gems.device)
+    ref_real_grad, ref_imag_grad = torch.autograd.grad(
+        ref_out, (ref_real, ref_imag), grad
+    )
+    return real, imag, grad, ref_real_grad, ref_imag_grad
+
+
 @pytest.mark.complex_backward
-@pytest.mark.parametrize("shape", BACKWARD_SHAPES)
+@pytest.mark.parametrize("real_shape, imag_shape", COMPLEX_BACKWARD_BROADCAST_CASES)
+@pytest.mark.parametrize("dtype", COMPLEX_BACKWARD_DTYPES)
+def test_complex_backward_broadcast(real_shape, imag_shape, dtype):
+    """Both parts are reduced to their operand shape, values and shapes checked."""
+    part = _part_dtype(dtype)
+    real, imag, grad, ref_rg, ref_ig = _native_pair(real_shape, imag_shape, dtype)
+
+    res_rg, res_ig = flag_gems.complex_backward(grad, real, imag)
+
+    assert res_rg.shape == real_shape == ref_rg.shape
+    assert res_ig.shape == imag_shape == ref_ig.shape
+    assert res_rg.dtype == part and res_ig.dtype == part
+    utils.gems_assert_close(res_rg, ref_rg.cpu(), part)
+    utils.gems_assert_close(res_ig, ref_ig.cpu(), part)
+
+
+@pytest.mark.complex_backward
+@pytest.mark.parametrize("shape", COMPLEX_BACKWARD_SHAPES)
 @pytest.mark.parametrize("dtype", COMPLEX_BACKWARD_DTYPES)
 def test_complex_backward(shape, dtype):
-    dtype_part = _part_dtype(dtype)
-    real = torch.randn(shape, dtype=dtype_part, device=flag_gems.device)
-    imag = torch.randn(shape, dtype=dtype_part, device=flag_gems.device)
+    """Same-shape operands: the values are exactly Re(g) / Im(g)."""
+    part = _part_dtype(dtype)
+    real = torch.randn(shape, dtype=part, device=flag_gems.device)
+    imag = torch.randn(shape, dtype=part, device=flag_gems.device)
 
-    ref_real = real.detach().to(dtype_part).requires_grad_(True)
-    ref_imag = imag.detach().to(dtype_part).requires_grad_(True)
+    ref_real = real.detach().to(part).requires_grad_(True)
+    ref_imag = imag.detach().to(part).requires_grad_(True)
     ref_out = torch.complex(ref_real, ref_imag)
     out_grad = torch.randn(ref_out.shape, dtype=dtype, device=flag_gems.device)
     ref_real_grad, ref_imag_grad = torch.autograd.grad(
@@ -76,48 +128,172 @@ def test_complex_backward(shape, dtype):
     res_real_grad, res_imag_grad = flag_gems.complex_backward(out_grad, real, imag)
 
     assert res_real_grad.shape == real.shape
-    assert res_real_grad.dtype == dtype_part
+    assert res_real_grad.dtype == part
     assert res_imag_grad.shape == imag.shape
-    assert res_imag_grad.dtype == dtype_part
-    utils.gems_assert_close(res_real_grad, ref_real_grad.cpu(), dtype_part)
-    utils.gems_assert_close(res_imag_grad, ref_imag_grad.cpu(), dtype_part)
+    assert res_imag_grad.dtype == part
+    utils.gems_assert_close(res_real_grad, ref_real_grad.cpu(), part)
+    utils.gems_assert_close(res_imag_grad, ref_imag_grad.cpu(), part)
 
 
 @pytest.mark.complex_backward
 @pytest.mark.parametrize("dtype", COMPLEX_BACKWARD_DTYPES)
 def test_complex_backward_matches_parts(dtype):
     """The closed form is Re(g) / Im(g); check it against the autograd formula."""
-    dtype_part = _part_dtype(dtype)
+    part = _part_dtype(dtype)
     shape = (5, 9)
-    real = torch.randn(shape, dtype=dtype_part, device=flag_gems.device)
-    imag = torch.randn(shape, dtype=dtype_part, device=flag_gems.device)
+    real = torch.randn(shape, dtype=part, device=flag_gems.device)
+    imag = torch.randn(shape, dtype=part, device=flag_gems.device)
     out_grad = torch.randn(shape, dtype=dtype, device=flag_gems.device)
 
     res_real_grad, res_imag_grad = flag_gems.complex_backward(out_grad, real, imag)
-    # ``to_reference`` above may put the expectation on the CPU under --ref cpu,
-    # so move the device-side halves down to compare.
-    utils.gems_assert_close(res_real_grad, out_grad.real.cpu(), dtype_part)
-    utils.gems_assert_close(res_imag_grad, out_grad.imag.cpu(), dtype_part)
+    # ``to_reference`` may put the expectation on the CPU under --ref cpu, so
+    # move the device-side halves down to compare.
+    utils.gems_assert_close(res_real_grad, out_grad.real.cpu(), part)
+    utils.gems_assert_close(res_imag_grad, out_grad.imag.cpu(), part)
+
+
+@pytest.mark.complex_backward
+@pytest.mark.parametrize("dtype", COMPLEX_BACKWARD_DTYPES)
+def test_complex_backward_reduces_parts(dtype):
+    """Broadcasting reduces each part independently, not just elementwise."""
+    part = _part_dtype(dtype)
+    real_shape, imag_shape = (2, 3, 1), (1, 3, 4)
+    real, imag, grad, ref_rg, ref_ig = _native_pair(real_shape, imag_shape, dtype)
+
+    res_rg, res_ig = flag_gems.complex_backward(grad, real, imag)
+    utils.gems_assert_close(res_rg, ref_rg.cpu(), part)
+    utils.gems_assert_close(res_ig, ref_ig.cpu(), part)
+
+    # The reduction really happened: the gradient is 3-D but neither result is.
+    assert res_rg.shape == (2, 3, 1) and res_ig.shape == (1, 3, 4)
+    # ... and the two results cover different numbers of gradient elements, so
+    # each part was reduced over its own broadcast axes.
+    assert grad.numel() == 4 * res_rg.numel()
+    assert grad.numel() == 2 * res_ig.numel()
 
 
 @pytest.mark.complex_backward
 @pytest.mark.parametrize("dtype", COMPLEX_BACKWARD_DTYPES)
 def test_complex_backward_noncontiguous_grad(dtype):
     """A transposed upstream gradient is non-contiguous."""
-    dtype_part = _part_dtype(dtype)
+    part = _part_dtype(dtype)
     shape = (8, 6)
-    real = torch.randn(shape, dtype=dtype_part, device=flag_gems.device)
-    imag = torch.randn(shape, dtype=dtype_part, device=flag_gems.device)
-    out_grad = torch.randn((shape[1], shape[0]), dtype=dtype, device=real.device)
-    out_grad = out_grad.t()
+    base = torch.randn((shape[1], shape[0]), dtype=dtype, device=flag_gems.device)
+    out_grad = base.t()
+    assert not out_grad.is_contiguous()
+
+    real, imag, _, ref_real_grad, ref_imag_grad = _native_pair(
+        shape, shape, dtype, grad=out_grad
+    )
+    res_real_grad, res_imag_grad = flag_gems.complex_backward(out_grad, real, imag)
+    utils.gems_assert_close(res_real_grad, ref_real_grad.cpu(), part)
+    utils.gems_assert_close(res_imag_grad, ref_imag_grad.cpu(), part)
+
+
+@pytest.mark.complex_backward
+@pytest.mark.parametrize("dtype", COMPLEX_BACKWARD_DTYPES)
+def test_complex_backward_permuted_3d(dtype):
+    """3-D permuted operands and a permuted upstream gradient."""
+    part = _part_dtype(dtype)
+    # Non-contiguous operands: both come from permuted bases.
+    real_base = torch.randn((3, 5, 2), dtype=part, device=flag_gems.device)
+    imag_base = torch.randn((2, 3, 1), dtype=part, device=flag_gems.device)
+    real = real_base.permute(1, 0, 2)  # (5, 3, 2), strides (2, 10, 1)
+    imag = imag_base.permute(2, 1, 0)  # (1, 3, 2): broadcasts along dim 0
+    assert not real.is_contiguous() and not imag.is_contiguous()
+
+    # A permuted gradient of the broadcast output shape: allocate the base with
+    # the axes swapped, then permute back so the strides stay non-contiguous.
+    out_shape = torch.broadcast_shapes(real.shape, imag.shape)
+    assert len(out_shape) == 3
+    swapped = (out_shape[1], out_shape[0], out_shape[2])
+    out_grad = torch.randn(swapped, dtype=dtype, device=flag_gems.device).permute(
+        1, 0, 2
+    )
+    assert out_grad.shape == out_shape
     assert not out_grad.is_contiguous()
 
     ref_real = real.detach().requires_grad_(True)
     ref_imag = imag.detach().requires_grad_(True)
-    ref_real_grad, ref_imag_grad = torch.autograd.grad(
-        torch.complex(ref_real, ref_imag), (ref_real, ref_imag), out_grad
-    )
+    ref_out = torch.complex(ref_real, ref_imag)
+    ref_rg, ref_ig = torch.autograd.grad(ref_out, (ref_real, ref_imag), out_grad)
 
-    res_real_grad, res_imag_grad = flag_gems.complex_backward(out_grad, real, imag)
-    utils.gems_assert_close(res_real_grad, ref_real_grad.cpu(), dtype_part)
-    utils.gems_assert_close(res_imag_grad, ref_imag_grad.cpu(), dtype_part)
+    res_rg, res_ig = flag_gems.complex_backward(out_grad, real, imag)
+    assert res_rg.shape == real.shape and res_ig.shape == imag.shape
+    utils.gems_assert_close(res_rg, ref_rg.cpu(), part)
+    utils.gems_assert_close(res_ig, ref_ig.cpu(), part)
+
+
+@pytest.mark.complex_backward
+@pytest.mark.parametrize("dtype", COMPLEX_BACKWARD_DTYPES)
+def test_complex_backward_empty(dtype):
+    """Empty operands: the reduction length is zero, shapes still match."""
+    part = _part_dtype(dtype)
+    cases = [
+        ((0, 3), (0, 3)),
+        ((1, 3), (0, 3)),
+        ((0, 3), (1, 3)),
+        ((0,), (1,)),
+    ]
+    for real_shape, imag_shape in cases:
+        real, imag, grad, ref_rg, ref_ig = _native_pair(real_shape, imag_shape, dtype)
+        res_rg, res_ig = flag_gems.complex_backward(grad, real, imag)
+        assert res_rg.shape == real_shape
+        assert res_ig.shape == imag_shape
+        assert res_rg.dtype == part and res_ig.dtype == part
+
+
+@pytest.mark.complex_backward
+@pytest.mark.parametrize("dtype", COMPLEX_BACKWARD_DTYPES)
+def test_complex_backward_no_shared_storage(dtype):
+    """The two returned halves must not alias one buffer."""
+    part = _part_dtype(dtype)
+    shape = (4, 7)
+    real = torch.randn(shape, dtype=part, device=flag_gems.device)
+    imag = torch.randn(shape, dtype=part, device=flag_gems.device)
+    out_grad = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+
+    res_rg, res_ig = flag_gems.complex_backward(out_grad, real, imag)
+    assert res_rg.data_ptr() != res_ig.data_ptr()
+    assert res_rg.untyped_storage().data_ptr() != res_ig.untyped_storage().data_ptr()
+
+    # Writing one half must not disturb the other.
+    res_rg.zero_()
+    utils.gems_assert_close(res_ig, out_grad.imag.cpu(), part)
+
+
+@pytest.mark.complex_backward
+@pytest.mark.parametrize("dtype", COMPLEX_BACKWARD_DTYPES)
+def test_complex_backward_conjugated_grad(dtype):
+    """A lazily conjugated gradient is read as its logical value."""
+    part = _part_dtype(dtype)
+    shape = (4, 7)
+    base = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    conj_grad = base.conj()
+    assert conj_grad.is_conj()
+
+    real, imag, _, ref_rg, ref_ig = _native_pair(shape, shape, dtype, grad=conj_grad)
+    res_rg, res_ig = flag_gems.complex_backward(conj_grad, real, imag)
+    utils.gems_assert_close(res_rg, ref_rg.cpu(), part)
+    utils.gems_assert_close(res_ig, ref_ig.cpu(), part)
+
+
+@pytest.mark.complex_backward
+def test_complex_backward_rejects_invalid_broadcast():
+    """A gradient that cannot shrink to the operand shape is rejected, not read
+    out of bounds."""
+    grad = torch.randn((3,), dtype=torch.complex64, device=flag_gems.device)
+    real = torch.randn((1,), dtype=torch.float32, device=flag_gems.device)
+    imag = torch.randn((5,), dtype=torch.float32, device=flag_gems.device)
+    with pytest.raises(ValueError, match="cannot be reduced to operand shape"):
+        flag_gems.complex_backward(grad, real, imag)
+
+
+@pytest.mark.complex_backward
+def test_complex_backward_rejects_real_grad():
+    """The upstream gradient of ``torch.complex`` is complex by construction."""
+    real = torch.randn((4,), dtype=torch.float32, device=flag_gems.device)
+    imag = torch.randn((4,), dtype=torch.float32, device=flag_gems.device)
+    grad = torch.randn((4,), dtype=torch.float32, device=flag_gems.device)
+    with pytest.raises(TypeError, match="complex upstream gradient"):
+        flag_gems.complex_backward(grad, real, imag)
