@@ -269,3 +269,64 @@ def test_reshape_and_cache_flash_vllm_accuracy(
             rtol=1e-3,
             atol=1e-3,
         )
+
+
+@pytest.mark.reshape_and_cache_flash
+@torch.inference_mode()
+def test_reshape_and_cache_flash_strided_views():
+    torch.manual_seed(0)
+    num_tokens, num_heads, head_size, num_blocks, block_size = 8, 4, 16, 4, 4
+    dtype = torch.float16
+
+    slot_buf = torch.arange(num_tokens * 2, device=device, dtype=torch.int64)
+    slot_strided = slot_buf[0::2]
+    slot_strided[-1] = -1
+    slot_contig = slot_strided.contiguous()
+
+    key_buf = torch.randn(
+        num_tokens, num_heads, head_size * 2, device=device, dtype=dtype
+    )
+    val_buf = torch.randn(
+        num_tokens, num_heads, head_size * 2, device=device, dtype=dtype
+    )
+    key_s, val_s = key_buf[..., ::2], val_buf[..., ::2]
+
+    kc_ref = torch.zeros(
+        num_blocks, block_size, num_heads, head_size, device=device, dtype=dtype
+    )
+    vc_ref = torch.zeros_like(kc_ref)
+    for t in range(num_tokens):
+        s = slot_contig[t].item()
+        if s >= 0:
+            kc_ref[s // block_size, s % block_size] = key_s[t]
+            vc_ref[s // block_size, s % block_size] = val_s[t]
+
+    # Strided slot_mapping + strided key/value + non-contiguous key_cache/value_cache
+    # with distinct strides and sentinel guard lanes outside the active view.
+    kc_big = torch.full(
+        (num_blocks, block_size, num_heads, head_size * 2),
+        7.0,
+        device=device,
+        dtype=dtype,
+    )
+    vc_big = torch.full(
+        (num_blocks, block_size, num_heads * 2, head_size),
+        9.0,
+        device=device,
+        dtype=dtype,
+    )
+    kc_view = kc_big[..., ::2]
+    vc_view = vc_big[:, :, ::2, :]
+    kc_view.zero_()
+    vc_view.zero_()
+
+    flag_gems.reshape_and_cache_flash(
+        key_s, val_s, kc_view, vc_view, slot_strided, "auto", 1.0, 1.0
+    )
+
+    torch.testing.assert_close(kc_view, kc_ref, rtol=0, atol=0)
+    torch.testing.assert_close(vc_view, vc_ref, rtol=0, atol=0)
+    assert torch.equal(kc_big[..., 1::2], torch.full_like(kc_big[..., 1::2], 7.0))
+    assert torch.equal(
+        vc_big[:, :, 1::2, :], torch.full_like(vc_big[:, :, 1::2, :], 9.0)
+    )
