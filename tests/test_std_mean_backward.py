@@ -66,8 +66,12 @@ def test_std_mean_backward_dim(dim, dtype):
     ref_inp = utils.to_reference(inp, True)
 
     ref_std, ref_mean = torch.std_mean(ref_inp, dim=dim)
-    with flag_gems.use_gems(include=["std_mean"]):
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["std_mean.dim"])
         res_std, res_mean = torch.std_mean(inp, dim=dim)
+    finally:
+        lib._destroy()
     utils.gems_assert_close(res_std, ref_std, dtype)
     utils.gems_assert_close(res_mean, ref_mean, dtype)
 
