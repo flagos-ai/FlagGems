@@ -282,9 +282,13 @@ def cudnn_convolution_transpose_backward(
     against -- only the forward ``aten::cudnn_convolution_transpose`` exists --
     and the ATen backward that does exist returns a ``(grad_input,
     grad_weight)`` tuple that a single-Tensor helper cannot express. So this is
-    a package-level helper, not a dispatcher registration: ``backward`` of
-    ``CudnnConvolutionTranspose`` calls it for the ``grad_input`` half, and it
-    remains directly callable.
+    a package-level helper, not a dispatcher registration. It *is* on the
+    autograd path: ``_FULL_CONFIG`` gives ``aten::cudnn_convolution_transpose``
+    an Autograd-key fallthrough, so the node ``CudnnConvolutionTranspose`` (in
+    ``flag_gems.ops.cudnn_convolution_transpose``) owns the VJP and its
+    ``backward`` calls this helper for the ``grad_input`` half, with
+    ``torch.nn.grad.conv2d_weight`` supplying ``grad_weight``. It also remains
+    directly callable as ``flag_gems.cudnn_convolution_transpose_backward``.
     """
     logger.debug("GEMS CUDNN_CONVOLUTION_TRANSPOSE_BACKWARD")
     groups = int(groups)

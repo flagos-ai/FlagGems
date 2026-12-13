@@ -21,6 +21,7 @@ import torch
 import torch.nn.functional as F
 
 import flag_gems
+from flag_gems.runtime import torch_device_fn
 
 from . import accuracy_utils as utils
 
@@ -208,3 +209,74 @@ def test_cudnn_convolution_transpose_backward_reaches_autograd():
     assert len(calls) == 1, "backward did not route through the Triton kernel"
     assert inp.grad is not None
     assert inp.grad.shape == inp.shape
+
+
+@pytest.mark.cudnn_convolution_transpose_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "cambricon", reason="Issue #5254: Not supported"
+)
+def test_cudnn_convolution_transpose_backward_through_dispatcher():
+    """The registered operator, not a direct helper call, must reach the kernel.
+
+    ``_FULL_CONFIG`` puts an Autograd-key fallthrough on
+    ``aten::cudnn_convolution_transpose`` so ``CudnnConvolutionTranspose`` owns
+    the VJP. Without it ATen keeps ``CudnnConvolutionTransposeBackward0`` and
+    the backward runs cuDNN's ``convolution_backward`` instead of this Triton
+    kernel. Assert both the node type and that the kernel itself executed.
+    """
+    if utils.TO_CPU:
+        pytest.skip("only_enable registers CUDA kernels; nothing to dispatch on CPU")
+
+    from torch.profiler import ProfilerActivity, profile
+
+    # The autouse ``isolate_cudnn_tf32`` fixture already pins cuDNN TF32 off
+    # for this test and restores the caller's setting afterwards.
+    dtype = torch.float32
+    inp = torch.randn(
+        (2, 2, 8, 8), dtype=dtype, device=flag_gems.device, requires_grad=True
+    )
+    weight = torch.randn(
+        (2, 4, 3, 3), dtype=dtype, device=flag_gems.device
+    ).requires_grad_(True)
+    ref_inp = utils.to_reference(inp.detach(), True).requires_grad_(True)
+    ref_weight = utils.to_reference(weight.detach(), True).requires_grad_(True)
+
+    ref_out = F.conv_transpose2d(
+        ref_inp,
+        ref_weight,
+        bias=None,
+        stride=(2, 2),
+        padding=(1, 1),
+        output_padding=(1, 1),
+        groups=1,
+        dilation=(1, 1),
+    )
+    out_grad = torch.randn(ref_out.shape, dtype=dtype, device=flag_gems.device)
+
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["cudnn_convolution_transpose"])
+        res_out = torch.cudnn_convolution_transpose(
+            inp, weight, (1, 1), (1, 1), (2, 2), (1, 1), 1, False, False, False
+        )
+        assert type(res_out.grad_fn).__name__.startswith("CudnnConvolutionTranspose")
+        # Warm up so the profiler window only holds the steady-state launch.
+        for _ in range(3):
+            torch.autograd.grad(res_out, (inp, weight), out_grad, retain_graph=True)
+        torch_device_fn.synchronize()
+        with profile(activities=[ProfilerActivity.CUDA]) as prof:
+            res_in_grad, _ = torch.autograd.grad(res_out, (inp, weight), out_grad)
+        torch_device_fn.synchronize()
+    finally:
+        lib._destroy()
+
+    kernel_names = {e.key for e in prof.key_averages() if e.self_device_time_total > 0}
+    assert "_k_main" in kernel_names, f"Triton backward did not run: {kernel_names}"
+
+    ref_in_grad, _ = torch.autograd.grad(ref_out, (ref_inp, ref_weight), out_grad)
+    utils.gems_assert_close(
+        res_in_grad,
+        ref_in_grad,
+        dtype,
+        reduce_dim=_grad_input_reduction_dim(weight.shape, 1),
+    )
