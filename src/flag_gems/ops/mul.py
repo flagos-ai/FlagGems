@@ -37,6 +37,14 @@ _FP8_SATURATING_STORE = tl.constexpr(
     runtime_device.vendor_name in ("mthreads", "thead")
 )
 _PPU_FP8_STORE = tl.constexpr(runtime_device.vendor_name == "thead")
+# MUSA Torch builds differ on CPU E4M3FN overflow. Probe once outside the kernel.
+_MTHREADS_E4M3_SATURATES = tl.constexpr(
+    runtime_device.vendor_name == "mthreads"
+    and torch.tensor(896.0, device="cpu", dtype=torch.float32)
+    .to(torch.float8_e4m3fn)
+    .item()
+    == 448.0
+)
 
 # Some integrations expose the accelerator as a *renamed* PrivateUse1 device
 # (e.g. Torch-FL reports "flagos"). There ``device.type`` differs from the
@@ -125,8 +133,12 @@ def _store_mul_result(ptr, value, mask=None):
         sign = ((bits >> 24) & 0x80).to(tl.uint8)
         rounded = value.to(element_type).to(tl.uint8, bitcast=True)
         if element_type == tl.float8e4nv:
-            # Finite-only E4M3: 464 ties to 448, larger magnitudes encode NaN.
-            encoded = tl.where(magnitude > 0x43E80000, sign | 0x7F, rounded)
+            # 464 ties to 448. Preserve NaNs even when overflow saturates.
+            if _MTHREADS_E4M3_SATURATES:
+                overflow = tl.where(magnitude > 0x7F800000, sign | 0x7F, sign | 0x7E)
+            else:
+                overflow = sign | 0x7F
+            encoded = tl.where(magnitude > 0x43E80000, overflow, rounded)
         else:
             if _PPU_FP8_STORE:
                 # PPU rounds E5M2 ties away from zero. At a midpoint where
