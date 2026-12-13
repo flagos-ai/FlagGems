@@ -2806,7 +2806,17 @@ _FULL_CONFIG = (
     ("trapezoid.dx", trapz),
     ("trapezoid.x", trapezoid_x),
     ("trapz.dx", trapz),
-    ("triangular_solve", triangular_solve),
+    # Autograd fallthrough: ``TriangularSolveFunction`` owns the differentiable
+    # path and runs the Triton backward kernels. ``aten::triangular_solve`` is
+    # CompositeExplicitAutograd, so overriding only the device key would leave
+    # the composite decomposition's ``TriangularSolveBackward0`` node in charge
+    # (or, worse, drop the derivative entirely).
+    (
+        "triangular_solve",
+        triangular_solve,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("triangular_solve.X", triangular_solve_out),
     ("tril", tril),
     ("tril.out", tril_out),

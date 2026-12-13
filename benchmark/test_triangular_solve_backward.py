@@ -45,11 +45,14 @@ def build_inputs_fn(plan, dtype, device):
     rhs = torch.randn((*batch, n, nrhs), dtype=dtype, device=device)
     solution = torch.linalg.solve_triangular(coefficient, rhs, upper=upper)
     grad_solution = torch.randn_like(solution)
+    # A zero cloned-coefficient gradient isolates the solve term; the copy term
+    # is a plain add that would otherwise dilute the measurement.
     grad_clone = torch.zeros_like(coefficient)
     return grad_solution, grad_clone, rhs, coefficient, solution, upper
 
 
 def torch_op(grad_solution, grad_clone, rhs, coefficient, solution, upper):
+    """Native baseline: ATen autograd through the composite decomposition."""
     del rhs
     at = coefficient.transpose(-1, -2)
     grad_rhs = torch.linalg.solve_triangular(at, grad_solution, upper=not upper)
@@ -74,9 +77,8 @@ def test_triangular_solve_backward():
         op_name="triangular_solve_backward",
         torch_op=torch_op,
         gems_op=flag_gems.triangular_solve_backward,
-        # SOLVE_DTYPES 为硬编码：该算子的 ATen 参考实现只支持 fp32/fp64。
-        # VAR_DTYPES 为硬编码：该算子的 ATen 参考实现只支持 fp32/fp64。
-        # REAL_DTYPES 为硬编码：该算子的 ATen 参考实现只支持 fp32/fp64。
+        # Only fp32/fp64: the ATen reference implementation does not support
+        # fp16/bf16 on CUDA.
         dtypes=[torch.float32]
         + ([torch.float64] if flag_gems.runtime.device.support_fp64 else []),
     )
