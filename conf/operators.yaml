@@ -11328,7 +11328,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: '5.4'
+  - alpha: '5.6'
 - id: igammac
   description: 'Computes the regularized upper incomplete gamma function Q(a, x) element-wise.
 
@@ -12317,17 +12317,6 @@ ops:
   description: A variant of `leaky_relu()` for backward case.
   for:
   - leaky_relu_backward
-  labels:
-  - aten
-  - pointwise
-  kind:
-  - NeuralNetwork
-  stages:
-  - beta: '5.3'
-- id: leaky_relu_backward_
-  description: The in-place version of leaky_relu_backward. Writes the gradient into grad_output.
-  for:
-  - leaky_relu_backward_
   labels:
   - aten
   - pointwise
