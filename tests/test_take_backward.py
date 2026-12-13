@@ -66,7 +66,10 @@ def test_take_backward_non_contiguous(dtype):
     index = torch.randint(0, 20, (6,), device=flag_gems.device)
 
     ref_inp = utils.to_reference(inp_nc.contiguous(), True)
-    ref_out = torch.take(ref_inp, index)
+    # to_reference() relocates the reference operands to CPU in --ref cpu
+    # mode; the index tensor must live on the same device.
+    ref_index = utils.to_reference(index, True).long()
+    ref_out = torch.take(ref_inp, ref_index)
     res_out = flag_gems.take(inp_nc, index)
     utils.gems_assert_close(res_out, ref_out, dtype)
 
