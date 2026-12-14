@@ -53,6 +53,7 @@ from .gemm_config_profiles import SHARED_HCU_OPTIONS as _SHARED_HCU_OPTIONS
 from .gemm_utils import (
     HAS_FULL_LAUNCH_ARGUMENTS,
     I32_GEMM_COORD_LIMIT,
+    GemmCandidateResult,
     GemmChoice,
     GemmChoiceCache,
     benchmark_gemm_candidate,
@@ -3222,10 +3223,8 @@ def _measure_mv_family(inp, vec, out, ordinary_with_output, candidates):
     ordinary_with_output(out)
     available = [0]
     for index, candidate in enumerate(candidates, 1):
-        succeeded, _ = try_gemm_candidate(
-            _launch_mv_candidate, inp, vec, out, candidate
-        )
-        if succeeded:
+        result, _ = try_gemm_candidate(_launch_mv_candidate, inp, vec, out, candidate)
+        if result is GemmCandidateResult.SUCCESS:
             available.append(index)
     if len(available) == 1:
         return GemmChoice(0)
@@ -3326,12 +3325,15 @@ def try_mv_mmac(inp, vec, out, ordinary_with_output, *, tuning_key, expanded=Fal
             )
     if choice is None or choice.index == 0:
         return False
-    succeeded, _ = try_gemm_candidate(
-        _launch_mv_candidate, inp, vec, out, choice.candidates[choice.index - 1]
+    return _mv_mmac_choices.launch_candidate(
+        key,
+        choice,
+        _launch_mv_candidate,
+        inp,
+        vec,
+        out,
+        choice.candidates[choice.index - 1],
     )
-    if not succeeded:
-        _mv_mmac_choices.fallback(key, choice)
-    return succeeded
 
 
 # MM family shortlist, replay selection and choice cache.
@@ -3517,8 +3519,8 @@ def _measure_mm_family(
     )
     available = [0]
     for index, call in enumerate(calls[1:], 1):
-        succeeded, _ = try_gemm_candidate(call)
-        if succeeded:
+        result, _ = try_gemm_candidate(call)
+        if result is GemmCandidateResult.SUCCESS:
             available.append(index)
     samples = tuple([] for _ in calls)
     for repeat in range(3):
@@ -3763,7 +3765,9 @@ def _dispatch_hygon_mm(a, b, c, *, fresh_output=False):
             with gemm_device_context(a.device):
                 launch(a, b, c, *constants)
             return
-        succeeded, _ = try_gemm_candidate(
+        if _mm_family_choices.launch_candidate(
+            key,
+            choice,
             _dispatch_hygon_mm_candidate,
             a,
             b,
@@ -3771,10 +3775,8 @@ def _dispatch_hygon_mm(a, b, c, *, fresh_output=False):
             candidate,
             validate=False,
             launch_key=fixed_key,
-        )
-        if succeeded:
+        ):
             return
-        _mm_family_choices.fallback(key, choice)
     if choice.splitk:
         if _mm_splitk_post.fn._run_mode != "normal":
             bind = False

@@ -16,6 +16,7 @@ import logging
 import threading
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
+from enum import Enum, auto
 from functools import cache
 from inspect import Parameter
 from math import inf
@@ -34,7 +35,6 @@ I32_GEMM_COORD_LIMIT = 1 << 30
 _CANDIDATE_FAILURES = (
     CompilationError,
     errors.OutOfResources,
-    torch.OutOfMemoryError,
 ) + tuple(
     getattr(errors, name)
     for name in ("BackendCompilerError", "HSACOError")
@@ -126,6 +126,12 @@ class GemmChoiceCache:
             if self.get(key) is expected:
                 self._choices[key] = replace(expected, index=0)
 
+    def launch_candidate(self, key, expected, call, *args, **kwargs):
+        result, _ = try_gemm_candidate(call, *args, **kwargs)
+        if result is GemmCandidateResult.UNAVAILABLE:
+            self.fallback(key, expected)
+        return result is GemmCandidateResult.SUCCESS
+
     def remember(self, key, choice):
         with self._lock:
             if len(self._choices) >= self._maxsize:
@@ -156,17 +162,26 @@ def supports_hcu_options(options):
     return all(name in HIPOptions.__dataclass_fields__ for name in options)
 
 
+class GemmCandidateResult(Enum):
+    SUCCESS = auto()
+    UNAVAILABLE = auto()
+    OUT_OF_MEMORY = auto()
+
+
 def try_gemm_candidate(call, *args, **kwargs):
-    """Skip compile and allocation failures while propagating device errors."""
+    """Classify candidate failures while propagating unexpected device errors."""
     try:
-        return True, call(*args, **kwargs)
+        return GemmCandidateResult.SUCCESS, call(*args, **kwargs)
+    except torch.OutOfMemoryError as error:
+        logger.debug("Hygon GEMM candidate ran out of memory: %s", error)
+        return GemmCandidateResult.OUT_OF_MEMORY, None
     except _CANDIDATE_FAILURES as error:
         logger.debug("Hygon GEMM candidate unavailable: %s", error)
     except RuntimeError as error:
         if str(error) != "PassManager::run failed":
             raise
         logger.debug("Hygon GEMM candidate compilation failed: %s", error)
-    return False, None
+    return GemmCandidateResult.UNAVAILABLE, None
 
 
 def gemm_replay_benchmarker(warmup_ms, measurement_ms, n_retries):
@@ -182,8 +197,8 @@ def gemm_replay_benchmarker(warmup_ms, measurement_ms, n_retries):
 
 def benchmark_gemm_candidate(bench, call, *, optional):
     if optional:
-        succeeded, elapsed = try_gemm_candidate(bench, call, quantiles=(0.5,))
-        return float(elapsed) if succeeded else inf
+        result, elapsed = try_gemm_candidate(bench, call, quantiles=(0.5,))
+        return float(elapsed) if result is GemmCandidateResult.SUCCESS else inf
     return float(bench(call, quantiles=(0.5,)))
 
 
