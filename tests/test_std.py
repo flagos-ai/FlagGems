@@ -132,6 +132,17 @@ def test_operator_contract_std_strided_fp64(dim):
 
 
 @pytest.mark.std
+@pytest.mark.parametrize(
+    "shape, dim", [((4099,), None), ((3, 257), 1), ((3, 5, 257), (1, 2))]
+)
+def test_std_constant_non_power_of_two_count(shape, dim):
+    source = torch.full(shape, -float(2**70), dtype=torch.float32)
+    expected = torch.std(source, dim=dim, correction=1)
+    actual = flag_gems.std(source.to(flag_gems.device), dim=dim, correction=1)
+    utils.gems_assert_equal(actual, expected)
+
+
+@pytest.mark.std
 @pytest.mark.parametrize("size", [1, 1025, 4097])
 def test_std_welford_empty_partial_identity(size, dispatch_through_gems):
     # The square of this finite value overflows FP32. The variance

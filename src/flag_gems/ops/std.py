@@ -47,8 +47,13 @@ def _std_map_kernel(X, Tmp_mean, Tmp_m2, N, BLOCK_N: tl.constexpr):
     mask = offset < N
     x = tl.load(X + offset, mask=mask, other=0.0).to(cdtype)
     count = tl.sum(mask.to(tl.int64))
-    mean = tl.sum(x, axis=0) / count
-    delta = x - mean
+    # Center before averaging: a fused x - sum(x) * rcp(count) can
+    # leave a large nonzero residue even when the input is constant.
+    origin = tl.load(X + pid * BLOCK_N).to(cdtype)
+    centered = tl.where(mask, x - origin, 0.0)
+    offset_mean = tl.sum(centered, axis=0) / count
+    mean = origin + offset_mean
+    delta = centered - offset_mean
     m2 = tl.sum(tl.where(mask, delta * delta, 0.0), axis=0)
     tl.store(Tmp_mean + pid, mean)
     tl.store(Tmp_m2 + pid, m2)
@@ -133,6 +138,7 @@ def _std_fused_dim_kernel(
 
     mean_acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=cdtype)
     x_row_ptrs = X + row_offsets[:, None] * stride_x_row
+    origin = tl.load(x_row_ptrs, mask=row_mask[:, None], other=0.0).to(cdtype)
 
     for off in range(0, N, BLOCK_N):
         col_offsets = off + tl.arange(0, BLOCK_N)
@@ -140,7 +146,7 @@ def _std_fused_dim_kernel(
         x_ptrs = x_row_ptrs + col_offsets[None, :] * stride_x_col
         final_mask = row_mask[:, None] & col_mask[None, :]
         x = tl.load(x_ptrs, mask=final_mask, other=0.0)
-        mean_acc += x.to(cdtype)
+        mean_acc += tl.where(final_mask, x.to(cdtype) - origin, 0.0)
 
     mean = tl.sum(mean_acc, axis=1) / N
 
@@ -151,7 +157,7 @@ def _std_fused_dim_kernel(
         x_ptrs = x_row_ptrs + col_offsets[None, :] * stride_x_col
         final_mask = row_mask[:, None] & col_mask[None, :]
         x = tl.load(x_ptrs, mask=final_mask, other=0.0)
-        diff = x.to(cdtype) - mean[:, None]
+        diff = (x.to(cdtype) - origin) - mean[:, None]
         var_acc += tl.where(final_mask, diff * diff, 0.0)
 
     var = tl.sum(var_acc, axis=1)
@@ -198,12 +204,14 @@ def _std_dim_kernel_inner(
     row = X + pid_m * N
 
     if ONE_TILE_PER_CTA:
-        # The whole row fits in one tile: load once, reuse for mean and M2.
+        # Center on the first value before reducing this single tile.
         n_offsets = tl.arange(0, TILE_N)
         mask = n_offsets < N
         x = tl.load(row + n_offsets, mask=mask, other=0.0).to(cdtype)
-        mean = tl.sum(x, axis=0) / N
-        diff = x - mean
+        origin = tl.load(row).to(cdtype)
+        centered = tl.where(mask, x - origin, 0.0)
+        mean = tl.sum(centered, axis=0) / N
+        diff = centered - mean
         m2 = tl.sum(tl.where(mask, diff * diff, 0.0), axis=0)
     else:
         # Single-read Welford. The old code read the whole row twice (once for
@@ -255,13 +263,17 @@ def _std_dim_kernel_non_inner(
     k_offsets = pid_k * TILE_K + tl.arange(0, TILE_K)[None, :]
 
     if ONE_TILE_PER_CTA:
-        # The whole reduced dim fits in one tile: load once, reuse for mean/M2.
+        # Each column has its own origin, including a partial last tile.
         n_offsets = tl.arange(0, TILE_N)[:, None]
         mask = (n_offsets < N) & (k_offsets < K)
         offsets = pid_m * N * K + n_offsets * K + k_offsets
         x = tl.load(X + offsets, mask=mask, other=0.0).to(cdtype)
-        mean = tl.sum(x, axis=0, keep_dims=True) / N
-        diff = x - mean
+        origin = tl.load(
+            X + pid_m * N * K + k_offsets, mask=k_offsets < K, other=0.0
+        ).to(cdtype)
+        centered = tl.where(mask, x - origin, 0.0)
+        mean = tl.sum(centered, axis=0, keep_dims=True) / N
+        diff = centered - mean
         m2 = tl.sum(tl.where(mask, diff * diff, 0.0), axis=0, keep_dims=True)
     else:
         # Single-read Welford (see the inner kernel). Each (n_lane, k) slot
