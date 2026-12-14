@@ -2677,7 +2677,7 @@ _FULL_CONFIG = (
         "special_zeta",
         special_zeta,
         None,
-        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+        ((f"Autograd{backend_info.dispatch_key}", torch.library.fallthrough_kernel),),
     ),
     ("special_zeta.other_scalar", special_zeta_tensor_scalar),
     ("special_zeta.other_scalar_out", special_zeta_tensor_scalar_out),

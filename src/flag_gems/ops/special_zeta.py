@@ -510,9 +510,8 @@ def _prepare_out(out, shape, device, inputs):
 
 
 class _SpecialZeta(torch.autograd.Function):
-    """zeta backward matching ATen: the s operand (x) is non-differentiable
-    (ATen implements no derivative for tensor-s zeta), so it receives a zero
-    gradient; d/dq = -s * zeta(s + 1, q)."""
+    """zeta backward matching ATen: the s operand (x) has no implemented
+    derivative; d/dq = -s * zeta(s + 1, q)."""
 
     @staticmethod
     def forward(ctx, x, q):
@@ -536,10 +535,8 @@ class _SpecialZeta(torch.autograd.Function):
         x, q = ctx.saved_tensors
         grad_x = grad_q = None
         if ctx.needs_input_grad[0]:
-            grad_x = torch.zeros(
-                torch.broadcast_shapes(x.shape, q.shape),
-                dtype=grad_output.dtype,
-                device=grad_output.device,
+            raise NotImplementedError(
+                "the derivative for 'zeta' with respect to input is not implemented"
             )
         if ctx.needs_input_grad[1]:
             # d/dq Hurwitz zeta(s, q) = -s * zeta(s + 1, q), computed elementwise

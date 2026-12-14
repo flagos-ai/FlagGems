@@ -189,9 +189,16 @@ def zeta_backward_input_fn(shape, dtype, device):
     yield x, q
 
 
+class _ZetaQBackwardBenchmark(base.GenericBenchmark):
+    def unpack_to_args_kwargs(self, input_tuple):
+        args, kwargs = super().unpack_to_args_kwargs(input_tuple)
+        args[0].requires_grad_(False)
+        return args, kwargs
+
+
 @pytest.mark.special_zeta_backward
 def test_special_zeta_backward():
-    bench = base.GenericBenchmark(
+    bench = _ZetaQBackwardBenchmark(
         input_fn=zeta_backward_input_fn,
         op_name="special_zeta_backward",
         torch_op=torch.special.zeta,

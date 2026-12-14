@@ -31,8 +31,7 @@ _SKIP_FP64 = pytest.mark.skipif(
 )
 @pytest.mark.parametrize("shape", [(8,), (4, 5)])
 def test_special_zeta_backward(shape, dtype):
-    # Tensor-s zeta has no ATen derivative (zero gradient); q differentiates
-    # as d/dq zeta(s, q) = -s * zeta(s + 1, q).
+    # The q derivative is -s * zeta(s + 1, q).
     x = torch.rand(shape, dtype=dtype, device=flag_gems.device) + 1.0
     q = (torch.rand(shape, dtype=dtype, device=flag_gems.device) + 1.0).requires_grad_()
     ref_x = utils.to_reference(x, True)
@@ -78,15 +77,43 @@ def test_special_zeta_backward_non_contiguous(dtype=torch.float64):
 
 
 @pytest.mark.special_zeta_backward
-def test_special_zeta_backward_s_zero_grad(dtype=torch.float64):
-    # The s operand receives a zero gradient when it requires grad.
-    x = (torch.rand((4,), dtype=dtype, device=flag_gems.device) + 1.0).requires_grad_()
-    q = (torch.rand((4,), dtype=dtype, device=flag_gems.device) + 1.0).requires_grad_()
+def test_special_zeta_backward_torch_dispatch_q_only(monkeypatch):
+    from flag_gems.ops.special_zeta import _SpecialZeta
 
-    res_out = flag_gems.special_zeta(x, q)
-    out_grad = torch.randn_like(res_out)
-    res_x_grad, res_q_grad = torch.autograd.grad(
-        res_out, (x, q), out_grad, allow_unused=True, materialize_grads=True
-    )
-    utils.gems_assert_equal(res_x_grad, torch.zeros_like(x))
-    assert res_q_grad is not None
+    x = torch.rand(3, 4, dtype=torch.float64, device=flag_gems.device) + 1.0
+    q = (
+        torch.rand(3, 4, dtype=torch.float64, device=flag_gems.device) + 1.0
+    ).requires_grad_()
+    ref_x, ref_q = utils.to_reference(x, True), utils.to_reference(q, True)
+    ref_out = torch.special.zeta(ref_x, ref_q)
+    calls = []
+    original_forward = _SpecialZeta.forward
+
+    def tracked_forward(ctx, x, q):
+        calls.append((x, q))
+        return original_forward(ctx, x, q)
+
+    monkeypatch.setattr(_SpecialZeta, "forward", staticmethod(tracked_forward))
+    with flag_gems.use_gems(include=["special_zeta"]):
+        out = torch.special.zeta(x, q)
+    assert len(calls) == 1
+    assert type(out.grad_fn).__name__ == "_SpecialZetaBackward"
+    grad = torch.randn_like(out)
+    actual = torch.autograd.grad(out, q, grad)[0]
+    expected = torch.autograd.grad(ref_out, ref_q, utils.to_reference(grad, True))[0]
+    torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=1e-9, atol=1e-9)
+
+
+@pytest.mark.special_zeta_backward
+def test_special_zeta_backward_s_not_implemented():
+    x = (torch.rand(4, device=flag_gems.device) + 1).requires_grad_()
+    q = (torch.rand(4, device=flag_gems.device) + 1).requires_grad_()
+    ref_x, ref_q = utils.to_reference(x, True), utils.to_reference(q, True)
+    ref_out = torch.special.zeta(ref_x, ref_q)
+    with pytest.raises(NotImplementedError):
+        torch.autograd.grad(ref_out, (ref_x, ref_q), torch.ones_like(ref_out))
+    for op in (flag_gems.special_zeta, torch.special.zeta):
+        with flag_gems.use_gems():
+            out = op(x, q)
+        with pytest.raises(NotImplementedError):
+            torch.autograd.grad(out, (x, q), torch.ones_like(out))

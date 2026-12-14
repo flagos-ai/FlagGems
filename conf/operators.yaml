@@ -22684,10 +22684,10 @@ ops:
   stages:
   - alpha: '5.5'
 - id: special_zeta_backward
-  description: Backward of special.zeta through autograd. The s operand is
-    non-differentiable in ATen (zero gradient); d/dq zeta(s, q) = -s * zeta(s+1, q).
+  description: Backward of special.zeta through autograd. The derivative with
+    respect to s is not implemented; d/dq zeta(s, q) = -s * zeta(s+1, q).
   for:
-  - special_zeta_backward
+  - special_zeta
   labels:
   - aten
   - pointwise
