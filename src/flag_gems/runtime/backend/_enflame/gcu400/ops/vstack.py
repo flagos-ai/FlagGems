@@ -27,6 +27,7 @@ def vstack(
 ) -> torch.Tensor:
     # Constant logging is disabled (v7 equivalent rewrite)
 
+    logger.debug("GEMS_ENFLAME_GCU400 VSTACK")
     n = len(tensors)
     if n == 0:
         raise RuntimeError("vstack expected a non-empty TensorList")
