@@ -1942,10 +1942,9 @@ class SharedMMConfig:
 def _shared_address_supported(mode="scalar"):
     if mode == "direct":
         return True
-    options = ("coalesce_lgkm_waits", "combine_shifted_disjoint_or")
     if mode == "scalar":
-        options += ("buffer_store_address_mode",)
-    return supports_hcu_options(options)
+        return supports_hcu_options(("buffer_store_address_mode",))
+    return supports_hcu_options(("coalesce_lgkm_waits", "combine_shifted_disjoint_or"))
 
 
 @cache
@@ -1977,8 +1976,9 @@ def _shared_compile_parameters(config, transposed_b):
     # scalar-address flag was false, so immediate/base store options were inert.
     # Keep the candidate identity while checking/setting each real capability.
     if config.address_mode != "direct":
-        options["coalesce_lgkm_waits"] = True
-        options["combine_shifted_disjoint_or"] = True
+        for name in ("coalesce_lgkm_waits", "combine_shifted_disjoint_or"):
+            if supports_hcu_options((name,)):
+                options[name] = True
     if config.address_mode == "scalar":
         options["buffer_store_address_mode"] = "scalar-fold"
     if not config.local_prefetch:
@@ -2405,15 +2405,25 @@ if supports_hcu_options(("mmac_operand_reuse",)):
 
 
 @lru_cache(maxsize=1)
+def _cooperative_codegen_options():
+    return {
+        name: value
+        for name, value in _COOPERATIVE_HCU_OPTIONS.items()
+        if supports_hcu_options((name,))
+    }
+
+
+@lru_cache(maxsize=1)
 def _cooperative_supported():
     try:
         from triton._C.libtriton import hcu
     except ImportError:
         return False
     gpu = getattr(tle, "gpu", None)
+    explicit_ws = supports_hcu_features(("explicit_warp_specialize",))
+    legacy_ws = not explicit_ws and supports_hcu_features(("readonly_interleave",))
     return (
-        supports_hcu_features(("readonly_interleave",))
-        and supports_hcu_options(_COOPERATIVE_HCU_OPTIONS)
+        (explicit_ws or (legacy_ws and supports_hcu_options(_COOPERATIVE_HCU_OPTIONS)))
         and all(
             callable(op)
             for op in (
@@ -2549,7 +2559,7 @@ def launch_cooperative_mm(a, b, c, config):
                 a, packed, m, k, pitch, 16, 512, num_warps=4
             )
             a = packed
-        options = _COOPERATIVE_HCU_OPTIONS
+        options = _cooperative_codegen_options()
         if config.min_shared_memory > config.b_pool_bytes:
             options = dict(options, min_shared_memory=config.min_shared_memory)
         return _mm_cooperative_kernel[
