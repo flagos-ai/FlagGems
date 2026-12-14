@@ -94,8 +94,12 @@ def test_special_zeta_backward_torch_dispatch_q_only(monkeypatch):
         return original_forward(ctx, x, q)
 
     monkeypatch.setattr(_SpecialZeta, "forward", staticmethod(tracked_forward))
-    with flag_gems.use_gems(include=["special_zeta"]):
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["special_zeta"])
         out = torch.special.zeta(x, q)
+    finally:
+        lib._destroy()
     assert len(calls) == 1
     assert type(out.grad_fn).__name__ == "_SpecialZetaBackward"
     grad = torch.randn_like(out)
@@ -113,7 +117,11 @@ def test_special_zeta_backward_s_not_implemented():
     with pytest.raises(NotImplementedError):
         torch.autograd.grad(ref_out, (ref_x, ref_q), torch.ones_like(ref_out))
     for op in (flag_gems.special_zeta, torch.special.zeta):
-        with flag_gems.use_gems():
+        lib = torch.library.Library("aten", "IMPL")
+        try:
+            flag_gems.only_enable(lib=lib, include=["special_zeta"])
             out = op(x, q)
+        finally:
+            lib._destroy()
         with pytest.raises(NotImplementedError):
             torch.autograd.grad(out, (x, q), torch.ones_like(out))
