@@ -225,3 +225,22 @@ def test_combined(num_tokens, n_heads, block_size):
 
     torch.testing.assert_close(q_tri, q_ref, rtol=RTOL_BF16, atol=ATOL_Q)
     torch.testing.assert_close(kc_tri, kc_ref, rtol=RTOL_BF16, atol=ATOL_KV)
+
+
+@pytest.mark.fused_deepseek_v4_qnorm_rope_kv_rope_insert
+def test_q_tail_quarter_turn():
+    # An exact quarter turn maps (1, -1) to (1, 1). A second rotation
+    # would change the even component. Leave all cache slots disabled.
+    q, kv, cache, slots, positions, table = _make_inputs(16, 8, max_pos=16)
+    q.fill_(1)
+    q[..., 1::2] = -1
+    slots.fill_(-1)
+    table[:, : ROPE_DIM // 2] = 0
+    table[:, ROPE_DIM // 2 :] = 1
+    expected = q.clone()
+    expected[..., NOPE_DIM:] = 1
+
+    fused_deepseek_v4_qnorm_rope_kv_rope_insert(q, kv, cache, slots, positions, table)
+
+    torch.testing.assert_close(q, expected, rtol=0, atol=0)
+    torch.testing.assert_close(cache, torch.zeros_like(cache), rtol=0, atol=0)
