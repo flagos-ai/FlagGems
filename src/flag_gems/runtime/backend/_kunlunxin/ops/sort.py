@@ -442,6 +442,7 @@ def sort(inp, dim=-1, descending=False):
 
 
 def sort_stable(inp, *, stable, dim=-1, descending=False):
+    logger.debug("GEMS_KUNLUNXIN SORT_STABLE")
     return index_autograd(
         "sort",
         _sort_stable_forward,
@@ -451,7 +452,6 @@ def sort_stable(inp, *, stable, dim=-1, descending=False):
 
 
 def _sort_stable_forward(inp, *, stable, dim=-1, descending=False):
-    logger.debug("GEMS_KUNLUNXIN SORT_STABLE")
     # We only implement stable radix sort here
     _ = stable
     _check_dim(dim, inp.ndim)
