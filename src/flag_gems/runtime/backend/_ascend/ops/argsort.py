@@ -3175,12 +3175,10 @@ class _AscSortRuntime:
             [
                 sys.executable,
                 "-c",
-                "import sys; sys.path.insert(0, sys.argv[2]); "
-                "from tbe.common import platform as p; "
+                "import sys; from tbe.common import platform as p; "
                 "p.set_current_compile_soc_info(sys.argv[1]); "
                 "print('ARGSORT_UB=' + str(p.get_soc_spec('UB_SIZE')))",
                 device_name,
-                str(home / "python/site-packages"),
             ],
             capture_output=True,
             text=True,
@@ -3287,7 +3285,7 @@ def _asc_sort_get_runtime(device):
         return _ASC_SORT_RUNTIMES[key]
 
 
-def _argsort_asc_runtime(inp, descending, *, return_proposals=False):
+def _argsort_asc_runtime(inp, descending):
     n = inp.shape[-1]
     rows = inp.numel() // n
     with torch_device_fn.device(inp.device):
@@ -3304,11 +3302,7 @@ def _argsort_asc_runtime(inp, descending, *, return_proposals=False):
             stages.append((run, tasks, 4 * run >= n))
             run *= 4
         blocks = [min(runtime.aiv, tasks) for _, tasks, _ in stages]
-        out = (
-            torch.empty(inp.shape, dtype=torch.int64, device=inp.device)
-            if not return_proposals
-            else None
-        )
+        out = torch.empty(inp.shape, dtype=torch.int64, device=inp.device)
         current = torch.empty(
             (2 * inp.numel() + 8,), dtype=torch.float32, device=inp.device
         )
@@ -3322,10 +3316,8 @@ def _argsort_asc_runtime(inp, descending, *, return_proposals=False):
         stream_object = torch.npu.current_stream()
         stream = runtime.driver.get_current_stream(inp.device.index)
         _asc_sort_require(isinstance(stream, int), "unexpected NPU stream handle")
-        for tensor in (inp, current, scratch, *status):
+        for tensor in (inp, out, current, scratch, *status):
             tensor.record_stream(stream_object)
-        if out is not None:
-            out.record_stream(stream_object)
         name = (
             "v202_fp32_initial_a"
             if inp.dtype == torch.float32
@@ -3342,18 +3334,18 @@ def _argsort_asc_runtime(inp, descending, *, return_proposals=False):
                 stream,
                 (
                     current,
-                    out if final and not return_proposals else scratch,
+                    out if final else scratch,
                     status[i],
                     rows,
                     n,
                     run,
                     blocks[i],
-                    int(final and not return_proposals),
+                    int(final),
                 ),
             )
-            if not final or return_proposals:
+            if not final:
                 current, scratch = scratch, current
-        return current if return_proposals else out
+        return out
 
 
 # Bound logical row batches for the legacy Ascend launch ABI.
@@ -3362,6 +3354,10 @@ _MAX_BATCH_PROGRAMS = 32768
 
 def argsort(inp, dim=-1, descending=False):
     logger.debug("GEMS_ASCEND ARGSORT")
+    return _argsort_impl(inp, dim, descending, allow_ascendc=True)
+
+
+def _argsort_impl(inp, dim, descending, *, allow_ascendc):
     rank = inp.ndim
     if dim < -max(rank, 1) or dim >= max(rank, 1):
         raise IndexError("Dimension out of range")
@@ -3388,7 +3384,11 @@ def argsort(inp, dim=-1, descending=False):
         indices = torch.empty(rows.shape, dtype=torch.int64, device=inp.device)
         for start in range(0, rows.shape[0], max_rows):
             stop = min(start + max_rows, rows.shape[0])
-            indices[start:stop].copy_(argsort(rows[start:stop], -1, descending))
+            indices[start:stop].copy_(
+                _argsort_impl(
+                    rows[start:stop], -1, descending, allow_ascendc=allow_ascendc
+                )
+            )
         return indices.reshape(moved.shape).movedim(-1, axis)
     if n == 1:
         out = torch.empty(inp.shape, dtype=torch.int64, device=inp.device)
@@ -3398,7 +3398,8 @@ def argsort(inp, dim=-1, descending=False):
             )
         return out
     if (
-        rank > 0
+        allow_ascendc
+        and rank > 0
         and inp.dtype
         in (
             torch.float32,

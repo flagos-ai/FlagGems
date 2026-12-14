@@ -23,7 +23,7 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.tensor_wrapper import StridedBuffer
 
-from .argsort import _argsort_asc_runtime, _paired_sort_jit, argsort
+from .argsort import _argsort_impl, _paired_sort_jit
 
 logger = logging.getLogger(__name__)
 
@@ -156,13 +156,13 @@ def _sort_tiles_kernel(
     X,
     Keys,
     Indices,
-    N: tl.constexpr,
-    ROWS: tl.constexpr,
+    N,
+    ROWS,
     B: tl.constexpr,
     LOG_B: tl.constexpr,
     DESC: tl.constexpr,
 ):
-    TILES: tl.constexpr = triton.cdiv(N, B)
+    TILES = tl.cdiv(N, B)
     for task in range(tl.program_id(0), ROWS * TILES, tl.num_programs(0)):
         row = (task // TILES).to(tl.int32)
         lane = tl.arange(0, B)
@@ -209,14 +209,15 @@ def _sort_tiles_kernel(
 def _sort_partition_kernel(
     K,
     C,
-    N: tl.constexpr,
-    ROWS: tl.constexpr,
-    RUN: tl.constexpr,
+    N,
+    ROWS,
+    RUN,
+    STEPS,
     B: tl.constexpr,
     P: tl.constexpr,
 ):
-    TILES: tl.constexpr = triton.cdiv(N, B)
-    GROUPS: tl.constexpr = triton.cdiv(TILES, P)
+    TILES = tl.cdiv(N, B)
+    GROUPS = tl.cdiv(TILES, P)
     lane = tl.arange(0, P)
     for task in range(tl.program_id(0), ROWS * GROUPS, tl.num_programs(0)):
         row = (task // GROUPS).to(tl.int32)
@@ -230,7 +231,7 @@ def _sort_partition_kernel(
         low = tl.maximum(0, diag - blen).to(tl.int32)
         high = tl.minimum(diag, alen).to(tl.int32)
         base = row.to(tl.int64) * N
-        for _ in range((RUN + 1).bit_length()):
+        for _ in range(STEPS):
             mid = ((low + high) // 2).to(tl.int32)
             j = diag - mid
             active = (tile < TILES) & (low < high)
@@ -250,14 +251,14 @@ def _sort_merge_kernel(
     C,
     KO,
     IO,
-    N: tl.constexpr,
-    ROWS: tl.constexpr,
-    RUN: tl.constexpr,
+    N,
+    ROWS,
+    RUN,
     B: tl.constexpr,
     L: tl.constexpr,
     BITS: tl.constexpr,
 ):
-    TILES: tl.constexpr = triton.cdiv(N, B)
+    TILES = tl.cdiv(N, B)
     lane = tl.arange(0, B)
     for task in range(tl.program_id(0), ROWS * TILES, tl.num_programs(0)):
         row = (task // TILES).to(tl.int32)
@@ -327,8 +328,8 @@ def _sort_decode_kernel(
     indices_in,
     Y,
     OI,
-    N: tl.constexpr,
-    TOTAL: tl.constexpr,
+    N,
+    TOTAL,
     B: tl.constexpr,
     BITS: tl.constexpr,
     DESC: tl.constexpr,
@@ -355,41 +356,6 @@ def _sort_decode_kernel(
             raw = tl.where(unusual, original, raw)
         tl.store(Y + off, raw, off < TOTAL)
         tl.store(OI + off, index.to(tl.int64), off < TOTAL)
-
-
-@libentry()
-@triton.jit
-def _sort_unpack_proposals_kernel(
-    X,
-    P,
-    Y,
-    indices_out,
-    N: tl.constexpr,
-    TOTAL: tl.constexpr,
-    B: tl.constexpr,
-    DESC: tl.constexpr,
-):
-    for start in range(tl.program_id(0) * B, TOTAL, tl.num_programs(0) * B):
-        off = start + tl.arange(0, B)
-        packed_off = 2 * start + tl.arange(0, 2 * B)
-        packed = tl.load(P + packed_off, packed_off < 2 * TOTAL, other=0)
-        value, index = tl.split(tl.reshape(packed, (B, 2)))
-        index = index.to(tl.int32, bitcast=True)
-        if not DESC:
-            value = (value.to(tl.int32, bitcast=True) ^ (-2147483648)).to(
-                tl.float32, bitcast=True
-            )
-        result = value.to(Y.dtype.element_ty)
-        # The comparator normalizes NaNs and treats signed zero as equal.
-        # Recover only those original bits; ordinary output is contiguous.
-        unusual = (value != value) | (value == 0)
-        if tl.sum(unusual.to(tl.int32), 0) > 0:
-            original = tl.load(
-                X + off // N * N + index, (off < TOTAL) & unusual, other=0
-            )
-            result = tl.where(unusual, original, result)
-        tl.store(Y + off, result, off < TOTAL)
-        tl.store(indices_out + off, index.to(tl.int64), off < TOTAL)
 
 
 @libentry()
@@ -459,10 +425,19 @@ def sort_stable(inp, *, stable, dim=-1, descending=False):
     if dim < -max(rank, 1) or dim >= max(rank, 1):
         raise IndexError("Dimension out of range")
     dim %= max(rank, 1)
+    n = inp.shape[dim] if rank else 1
+    if (
+        inp.numel() > 0
+        and 4096 < n <= 262144
+        and dim == rank - 1
+        and inp.is_contiguous()
+        and inp.dtype in (torch.float16, torch.bfloat16, torch.float32)
+    ):
+        with torch_device_fn.device(inp.device):
+            return _sort_long_rows(inp, descending)
     out = torch.empty(inp.shape, dtype=inp.dtype, device=inp.device)
     if inp.numel() == 0:
         return out, torch.empty(inp.shape, dtype=torch.int64, device=inp.device)
-    n = inp.shape[dim] if rank else 1
     if n == 1 and inp.numel() <= 32768 * 1024:
         indices = torch.empty(inp.shape, dtype=torch.int64, device=inp.device)
         # A small copy must still expose enough programs to the Vector cores.
@@ -484,32 +459,6 @@ def sort_stable(inp, *, stable, dim=-1, descending=False):
                 num_warps=4,
             )
         return out, indices
-    if (
-        4096 < n <= 262144
-        and dim == rank - 1
-        and inp.is_contiguous()
-        and inp.dtype in (torch.float16, torch.bfloat16, torch.float32)
-    ):
-        with torch_device_fn.device(inp.device):
-            proposals = _argsort_asc_runtime(inp, descending, return_proposals=True)
-            if proposals is not None:
-                indices = torch.empty(inp.shape, dtype=torch.int64, device=inp.device)
-                _sort_unpack_proposals_kernel[
-                    (min(triton.cdiv(inp.numel(), 1024), 32768),)
-                ](
-                    inp,
-                    proposals,
-                    out,
-                    indices,
-                    n,
-                    inp.numel(),
-                    1024,
-                    descending,
-                    num_warps=4,
-                    num_stages=1,
-                )
-                return out, indices
-            return _sort_long_rows(inp, descending)
     if (
         32 <= n <= 4096
         and n & (n - 1) == 0
@@ -565,7 +514,7 @@ def sort_stable(inp, *, stable, dim=-1, descending=False):
         return out, indices
     # A stable ordering also satisfies the unstable interface. Keep both entry
     # points on the existing Ascend argsort paths, including their tie handling.
-    indices = argsort(inp, dim=dim, descending=descending)
+    indices = _argsort_impl(inp, dim, descending, allow_ascendc=False)
     with torch_device_fn.device(inp.device):
         sort_gather_kernel[(min(triton.cdiv(inp.numel(), 1024), 32768),)](
             inp,
@@ -598,11 +547,12 @@ def _sort_long_rows(x, descending):
     _sort_tiles_kernel[(min(rows * triton.cdiv(n, b), 32768),)](
         x, k, i, n, rows, b, b.bit_length() - 1, descending, num_warps=4, num_stages=1
     )
+    # Pass run lengths at runtime so all merge passes share compiled kernels.
     run = b
     while run < n:
         _sort_partition_kernel[
             (min(rows * triton.cdiv(triton.cdiv(n, b), 64), 32768),)
-        ](k, cuts, n, rows, run, b, 64, num_warps=4, num_stages=1)
+        ](k, cuts, n, rows, run, run.bit_length(), b, 64, num_warps=4, num_stages=1)
         _sort_merge_kernel[(min(rows * triton.cdiv(n, b), 32768),)](
             k,
             i,
