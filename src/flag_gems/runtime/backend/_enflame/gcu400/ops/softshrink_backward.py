@@ -298,7 +298,7 @@ def _softshrink_backward_impl(grad_output, self, lambd):
 
 
 def softshrink_backward(grad_output, self, lambd=0.5):
-    logger.debug("GEMS_ENFLAME SOFTSHRINK_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 SOFTSHRINK_BACKWARD")
     return _softshrink_backward_impl(grad_output, self, lambd)
 
 

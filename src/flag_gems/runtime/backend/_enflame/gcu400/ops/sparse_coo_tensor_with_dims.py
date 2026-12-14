@@ -77,7 +77,7 @@ def sparse_coo_tensor_with_dims(
 ):
     """Create an empty sparse COO tensor of the requested descriptor."""
     if logger.isEnabledFor(logging.DEBUG):
-        logger.debug("GEMS_ENFLAME SPARSE_COO_TENSOR_WITH_DIMS")
+        logger.debug("GEMS_ENFLAME_GCU400 SPARSE_COO_TENSOR_WITH_DIMS")
     if layout is not None and layout is not _SPARSE_COO:
         raise RuntimeError(
             "_sparse_coo_tensor_with_dims expected sparse_coo layout but got "

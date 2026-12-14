@@ -115,7 +115,7 @@ def le_func(x, y):
 
 
 def le_(A, B):
-    logger.debug("GEMS_ENFLAME LE_")
+    logger.debug("GEMS_ENFLAME_GCU400 LE_")
     if _can_use_fast_path(A, B):
         _launch_le_tensor(A, B)
         return A

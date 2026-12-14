@@ -1186,7 +1186,7 @@ def stft(
     return_complex=None,
     align_to_window=None,
 ):
-    logger.debug("GEMS_ENFLAME STFT")
+    logger.debug("GEMS_ENFLAME_GCU400 STFT")
     return stft_center(
         self,
         n_fft,

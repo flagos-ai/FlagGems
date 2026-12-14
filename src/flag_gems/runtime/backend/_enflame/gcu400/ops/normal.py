@@ -191,7 +191,7 @@ def normal_tt_fused_kernel(
 
 
 def normal_(self, mean=0, std=1, *, generator=None):
-    logger.debug("GEMS_ENFLAME NORMAL_")
+    logger.debug("GEMS_ENFLAME_GCU400 NORMAL_")
     shape = self.shape
     device = self.device
     N = volume(shape)

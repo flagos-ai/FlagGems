@@ -274,7 +274,7 @@ def slice_backward(
     end,
     step,
 ):
-    logger.debug("GEMS_TSINGMICRO SLICE_BACKWARD")
+    logger.debug("GEMS_TSINGMICRO_TX82 SLICE_BACKWARD")
     shape = list(input_sizes)
     if dim < 0:
         dim += len(shape)

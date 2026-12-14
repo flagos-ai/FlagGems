@@ -137,7 +137,7 @@ def _launch_copy(src, dst, n_elements):
 
 
 def alias_copy(x: torch.Tensor):
-    logger.debug("GEMS_ENFLAME ALIAS_COPY")
+    logger.debug("GEMS_ENFLAME_GCU400 ALIAS_COPY")
     out = torch.empty_like(x)
     n_elements = out.numel()
     if n_elements == 0:

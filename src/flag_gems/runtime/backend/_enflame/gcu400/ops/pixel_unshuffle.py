@@ -136,7 +136,7 @@ def _launch_pixel_unshuffle_kernel(
 
 
 def pixel_unshuffle(input, downscale_factor, *, layout=None):
-    logger.debug("GEMS_ENFLAME PIXEL_UNSHUFFLE")
+    logger.debug("GEMS_ENFLAME_GCU400 PIXEL_UNSHUFFLE")
     x = input
     if not x.is_contiguous():
         x = x.contiguous()

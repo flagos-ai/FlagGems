@@ -442,7 +442,7 @@ _index_put_func = IndexPutFunction()
 
 
 def index_put(inp, indices, values, accumulate=False):
-    logger.debug("GEMS_ENFLAME INDEX_PUT")
+    logger.debug("GEMS_ENFLAME_GCU400 INDEX_PUT")
 
     if (
         torch.is_grad_enabled()
@@ -581,7 +581,7 @@ def _prepare_index_put(inp, indices, values):
 
 
 def index_put_(inp, indices, values, accumulate=False):
-    logger.debug("GEMS_ENFLAME INDEX_PUT_")
+    logger.debug("GEMS_ENFLAME_GCU400 INDEX_PUT_")
 
     inp_view, tensors, values, unique_writer, _, _ = _prepare_index_put(
         inp, indices, values

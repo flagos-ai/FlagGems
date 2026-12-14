@@ -294,7 +294,7 @@ def softmax_backward_kernel_inner(
 
 
 def softmax(self, dim, half_to_float=False):
-    logger.debug("GEMS_ENFLAME SOFTMAX")
+    logger.debug("GEMS_ENFLAME_GCU300 SOFTMAX")
 
     assert dim >= -self.ndim and dim < self.ndim, "Invalid dim"
     dim = dim % self.ndim
