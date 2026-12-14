@@ -339,7 +339,9 @@ def complex_reduction(inp, dim, keepdim, *, dtype, operation, out=None):
                     # Complex tuple reductions select live values on both
                     # arms, which the XPU reduction unroller cannot lower.
                     tile_options["isCloseUnrollControl"] = True
-                block_m = 1 if xpu_sum else _BLOCK_M
+                # Keep one row per XPU program. Multi-row tuple reductions
+                # can mix lanes from different rows for strided inputs.
+                block_m = 1 if xpu else _BLOCK_M
                 stage_n = N
                 first_stage = True
                 while True:
