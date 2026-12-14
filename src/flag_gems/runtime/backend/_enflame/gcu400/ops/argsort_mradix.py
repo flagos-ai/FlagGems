@@ -463,7 +463,7 @@ def argsort_mradix(x, descending, out_i64=True):
     two row, i.e. the common case) and as int32 otherwise; the caller widens
     the int32 case.
     """
-    logger.debug("GEMS_ENFLAME ARGSORT_MRADIX")
+    logger.debug("GEMS_ENFLAME_GCU400 ARGSORT_MRADIX")
 
     n_rows, n_cols = x.shape
     block_n = max(VEC_LEN, triton.next_power_of_2(n_cols))
@@ -505,7 +505,7 @@ def argsort_mradix(x, descending, out_i64=True):
         # fills the tile (no per-lane predicate, so the 8-byte store is a plain
         # vector store) and the region is not already emitting the positions.
         OUT_I64=out_i64,
-        num_warps=NUM_WARPS,
+        num_warps=1 if block_n <= 256 else NUM_WARPS,
         num_stages=1,
     )
     return out
@@ -531,7 +531,7 @@ def argsort_mradix_i64(x, descending, out_i64=True):
     tile and int32 otherwise (a masked 64-bit store drops lanes on GCU, so the
     caller widens the int32 case).
     """
-    logger.debug("GEMS_ENFLAME ARGSORT_MRADIX_I64")
+    logger.debug("GEMS_ENFLAME_GCU400 ARGSORT_MRADIX_I64")
 
     n_rows, n_cols = x.shape
     block_n = max(VEC_LEN, triton.next_power_of_2(n_cols))
@@ -553,7 +553,7 @@ def argsort_mradix_i64(x, descending, out_i64=True):
         ASC=int(not descending),
         NDIGIT=7,
         OUT_I64=out_i64,
-        num_warps=NUM_WARPS,
+        num_warps=1 if block_n <= 256 else NUM_WARPS,
         num_stages=1,
     )
     return out

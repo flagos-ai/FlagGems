@@ -198,9 +198,8 @@ def test_grid_sampler_3d_ascend_strides_and_boundary(
     inp = volume.to(flag_gems.device).transpose(-1, -2)
     grid = coords.to(flag_gems.device).transpose(1, 2)
     params = (interpolation_mode, padding_mode, align_corners)
-    ref = torch.ops.aten.grid_sampler_3d(
-        volume.transpose(-1, -2).double(), coords.transpose(1, 2).double(), *params
-    )
+    ref_inp, ref_grid = _reference_inputs(inp, grid, True)
+    ref = torch.ops.aten.grid_sampler_3d(ref_inp, ref_grid, *params)
     with caplog.at_level(
         "DEBUG", logger=utils.gems_log_logger(flag_gems.grid_sampler_3d)
     ):
@@ -209,6 +208,7 @@ def test_grid_sampler_3d_ascend_strides_and_boundary(
         f"{utils.gems_log_prefix(flag_gems.grid_sampler_3d)} GRID_SAMPLER_3D"
         in caplog.text
     )
+    _assert_output_abi(result, inp, grid)
     assert result.is_contiguous()
     utils.gems_assert_close(result, ref, torch.float32, equal_nan=True, atol=1e-5)
 
@@ -224,10 +224,63 @@ def test_grid_sampler_3d_ascend_strides_and_boundary(
     ],
 )
 def test_grid_sampler_3d_ascend_empty_output(shape, output_size):
-    n, c, _, _, _ = shape
+    n = shape[0]
     inp = torch.empty(shape, device=flag_gems.device)
     grid = torch.empty((n, *output_size, 3), device=flag_gems.device)
     result = flag_gems.grid_sampler_3d(inp, grid)
-    assert result.shape == (n, c, *output_size)
-    assert result.dtype == inp.dtype
+    ref = torch.ops.aten.grid_sampler_3d(
+        *_reference_inputs(inp, grid, True), 0, 0, False
+    )
     assert result.device == inp.device
+    utils.gems_assert_equal(result, ref.to(inp.dtype))
+
+
+@pytest.mark.grid_sampler_3d
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend backend coverage")
+@pytest.mark.parametrize(
+    "shape, output_size",
+    [
+        ((3, 29, 7, 9, 11), (11, 13, 17)),
+        ((2, 35, 33, 35, 37), (11, 13, 17)),
+        ((9, 33, 33, 33, 33), (39, 39, 39)),
+    ],
+)
+def test_grid_sampler_3d_ascend_persistent_grid(shape, output_size):
+    """Exercise default sampling across multiple waves and partial tiles."""
+    torch.manual_seed(42)
+    inp = torch.randn(shape, device=flag_gems.device)
+    grid = torch.randn((shape[0], *output_size, 3), device=flag_gems.device)
+    # Make every plane boundary observable, even beyond exact FP32 integers.
+    grid[:, 0, 0, 0] = 0.0
+    ref_inp, ref_grid = _reference_inputs(inp, grid, True)
+    ref = torch.ops.aten.grid_sampler_3d(ref_inp, ref_grid, 0, 0, False)
+    result = flag_gems.grid_sampler_3d(inp, grid)
+    _assert_output_abi(result, inp, grid)
+    utils.gems_assert_close(result, ref, inp.dtype, atol=1e-5)
+    utils.gems_assert_equal(inp, ref_inp.to(inp.dtype))
+    utils.gems_assert_equal(grid, ref_grid.to(grid.dtype))
+
+
+@pytest.mark.grid_sampler_3d
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend backend coverage")
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("align", [True, False])
+def test_grid_sampler_3d_ascend_packed_strides(dtype, align):
+    """Offset views at both ends of a DMA tile and an incomplete channel tile."""
+    torch.manual_seed(1077)
+    inp = torch.randn((2, 17, 37, 39, 94), dtype=dtype, device=flag_gems.device)[
+        ..., 1::2
+    ]
+    grid = torch.randn((2, 11, 13, 17, 6), dtype=dtype, device=flag_gems.device)[
+        ..., ::2
+    ]
+    grid[:, 0, 0, 0] = -1.0
+    grid[:, -1, -1, -1] = 1.0
+    ref_inp, ref_grid = _reference_inputs(inp, grid, True)
+    ref = torch.ops.aten.grid_sampler_3d(ref_inp, ref_grid, 0, 0, align)
+    result = flag_gems.grid_sampler_3d(inp, grid, align_corners=align)
+    _assert_output_abi(result, inp, grid)
+    atol = {torch.float32: 1e-5, torch.float16: 1e-3, torch.bfloat16: 0.016}
+    utils.gems_assert_close(result, ref, dtype, atol=atol[dtype])
+    utils.gems_assert_equal(inp, ref_inp.to(dtype))
+    utils.gems_assert_equal(grid, ref_grid.to(dtype))
