@@ -217,6 +217,11 @@ class LinalgLuFactorExBenchmark(base.Benchmark):
         for inp_shape in self.shapes:
             inp_shape = tuple(inp_shape)
             for pivot in _PIVOT_VALUES:
+                if VENDOR == "kunlunxin" and not pivot:
+                    # The vendor lu_factor_ex primitive has no no-pivot kernel:
+                    # the native call falls back to CPU and rejects pivot=False,
+                    # so there is no baseline to measure.
+                    continue
                 # Only test check_errors variations for pivot=True to keep
                 # the benchmark size manageable.
                 check_errors_list = _CHECK_ERRORS_VALUES if pivot else [False]
