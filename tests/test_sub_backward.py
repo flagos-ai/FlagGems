@@ -241,7 +241,7 @@ def test_sub_backward_registered_dispatch(dtype, scalar_first):
         res_grads = torch.autograd.grad(
             res_out,
             (res_tensor, res_other),
-            utils.to_reference(grad),
+            grad,
         )
     finally:
         lib._destroy()
