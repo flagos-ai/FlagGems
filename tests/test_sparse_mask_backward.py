@@ -108,8 +108,12 @@ def test_sparse_mask_backward_uncoalesced_sparse_self(monkeypatch):
         indices, inp._values().detach().clone(), inp.shape
     ).requires_grad_()
     ref = torch.ops.aten.sparse_mask(ref_inp, mask)
-    with flag_gems.use_gems(include=["sparse_mask"]):
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["sparse_mask"])
         result = torch.ops.aten.sparse_mask(inp, mask)
+    finally:
+        lib._destroy()
     assert calls, "torch API did not enter the sparse-self FlagGems function"
     torch.testing.assert_close(result.to_dense(), ref.to_dense())
     grad = torch.randn(2, 3, device=device)
@@ -161,8 +165,12 @@ def test_sparse_mask_dispatch_gradient(monkeypatch, sparse_self, duplicate, empt
     target = values if sparse_self else inp
     ref_target = ref_values if sparse_self else ref_inp
     expected = torch.autograd.grad(ref.to_dense(), ref_target, grad)[0]
-    with flag_gems.use_gems(include=["sparse_mask"]):
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["sparse_mask"])
         result = inp.sparse_mask(mask)
+    finally:
+        lib._destroy()
     assert calls, "torch API did not enter the FlagGems autograd function"
     assert result.requires_grad
     actual = torch.autograd.grad(result.to_dense(), target, grad)[0]
