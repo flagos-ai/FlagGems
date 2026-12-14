@@ -809,6 +809,19 @@ def test_sum_dim_out_preserves_strided_buffer(shape, dim):
     utils.gems_assert_close(backing[1::2], expected_gaps, expected.dtype, atol=0)
 
 
+def _bool_reduction_reference(op, inp, *args, **kwargs):
+    try:
+        return op(inp, *args, **kwargs)
+    except RuntimeError as exc:
+        # MUSA 5.2 rejects native bool reductions in muDNN. Keep testing
+        # the registered device kernel against the same ATen call on CPU.
+        if flag_gems.device != "musa" or "ReduceCall MUDNN failed in: Run" not in str(
+            exc
+        ):
+            raise
+        return op(inp.cpu(), *args, **kwargs).to(inp.device)
+
+
 @pytest.mark.sum
 @pytest.mark.sum_dim
 @pytest.mark.prod
@@ -820,7 +833,7 @@ def test_explicit_bool_fractional_cast(name, dim):
     reference = getattr(torch, name)
     entry = name if dim is None else f"{name}_dim"
     args = (inp,) if dim is None else (inp, dim)
-    expected = reference(*args, dtype=torch.bool)
+    expected = _bool_reduction_reference(reference, *args, dtype=torch.bool)
     key = (
         name
         if dim is None
@@ -849,8 +862,8 @@ def test_explicit_bool_sum_across_tiles(width, dim):
         inp = inp.reshape(2, 2, width // 2)
     inp = inp.to(flag_gems.device)
     kwargs = {} if dim is None else {"dim": dim}
-    expected = torch.sum(inp, dtype=torch.bool, **kwargs)
-    expected_count = torch.sum(inp, **kwargs)
+    expected = _bool_reduction_reference(torch.sum, inp, dtype=torch.bool, **kwargs)
+    expected_count = _bool_reduction_reference(torch.sum, inp, **kwargs)
     entry = "sum" if dim is None else "sum_dim"
     key = "sum" if dim is None else "sum.dim_IntList"
     with utils.scoped_reduction_registration(entry):
@@ -867,7 +880,7 @@ def test_explicit_bool_sum_across_tiles(width, dim):
 @pytest.mark.sum_dim_out
 def test_explicit_bool_sum_strided_out():
     inp = torch.full((2, 256), 0.25, device=flag_gems.device)
-    expected = torch.sum(inp, dim=1, dtype=torch.bool)
+    expected = _bool_reduction_reference(torch.sum, inp, dim=1, dtype=torch.bool)
     backing = torch.zeros((2, 2), dtype=torch.bool, device=inp.device)
     out = backing[:, 1]
     with utils.scoped_reduction_registration("sum_dim_out"):
