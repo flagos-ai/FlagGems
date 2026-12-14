@@ -1938,78 +1938,485 @@ gru:
 # one N-tile column and therefore the L2 reuse for the GEMM shapes.
 # num_stages=1 entries are intentional -- on gfx938 both operands stage
 # through a 16 KiB LDS region and deeper pipelining only adds LDS traffic.
+# Frozen validated FP8 search space: Default and Expanded must enumerate the same candidates.
+# Keep this entry synchronized with mm_w8a8_fp8_hygon_expand.yaml; regression tests enforce it.
+# gfx938 candidates for tiled GEMM and the full split-K pipeline.
 mm_w8a8_fp8:
-- META:
-    FAMILY: 0
-    BLOCK_M: 16
-    BLOCK_N: 32
-    BLOCK_K: 256
-    GROUP_M: 8
-    SPLIT_K: 1
-  num_warps: 2
-  num_stages: 1
-- META:
-    FAMILY: 0
-    BLOCK_M: 16
-    BLOCK_N: 256
-    BLOCK_K: 64
-    GROUP_M: 1
-    SPLIT_K: 1
-  num_warps: 4
-  num_stages: 1
-- META:
-    FAMILY: 0
-    BLOCK_M: 64
-    BLOCK_N: 128
-    BLOCK_K: 128
-    GROUP_M: 8
-    SPLIT_K: 1
-  num_warps: 4
-  num_stages: 1
-- META:
-    FAMILY: 0
-    BLOCK_M: 128
-    BLOCK_N: 128
-    BLOCK_K: 128
-    GROUP_M: 8
-    SPLIT_K: 1
-  num_warps: 4
-  num_stages: 1
-- META:
-    FAMILY: 0
-    BLOCK_M: 16
-    BLOCK_N: 128
-    BLOCK_K: 128
-    GROUP_M: 8
-    SPLIT_K: 4
-  num_warps: 4
-  num_stages: 1
-- META:
-    FAMILY: 0
-    BLOCK_M: 128
-    BLOCK_N: 128
-    BLOCK_K: 128
-    GROUP_M: 8
-    SPLIT_K: 4
-  num_warps: 4
-  num_stages: 1
+- gen: true
+  param_map: &fp8_pipeline_params
+    META:
+      BLOCK_M: block_m
+      BLOCK_N: block_n
+      BLOCK_K: block_k
+      GROUP_M: group_m
+      SPLIT_K: split_k
+      FAMILY: family
+    num_warps: warps
+    num_stages: stages
+  family: [0]
+  block_m: [16]
+  block_n: [16]
+  block_k: [128]
+  group_m: [8]
+  split_k: [1]
+  warps: [1]
+  stages: [1, 2]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [0]
+  block_m: [16]
+  block_n: [32]
+  block_k: [256, 512]
+  group_m: [8]
+  split_k: [1]
+  warps: [1, 2]
+  stages: [1]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [0]
+  block_m: [16]
+  block_n: [64]
+  block_k: [64, 256, 512]
+  group_m: [1, 8]
+  split_k: [1]
+  warps: [4]
+  stages: [1]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [0]
+  block_m: [16, 32]
+  block_n: [256]
+  block_k: [64, 128]
+  group_m: [1]
+  split_k: [1]
+  warps: [4, 8]
+  stages: [1]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [0]
+  block_m: [32]
+  block_n: [32]
+  block_k: [256, 512]
+  group_m: [8]
+  split_k: [1]
+  warps: [2, 4]
+  stages: [1, 2]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [0]
+  block_m: [32]
+  block_n: [64]
+  block_k: [256, 512]
+  group_m: [1, 8]
+  split_k: [1]
+  warps: [4, 8]
+  stages: [1]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [0]
+  block_m: [64]
+  block_n: [64, 128]
+  block_k: [128, 256]
+  group_m: [8]
+  split_k: [1]
+  warps: [4]
+  stages: [1]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [0]
+  block_m: [64]
+  block_n: [64]
+  block_k: [512]
+  group_m: [8]
+  split_k: [1]
+  warps: [4]
+  stages: [1]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [0]
+  block_m: [128]
+  block_n: [128]
+  block_k: [128, 256]
+  group_m: [1, 8]
+  split_k: [1]
+  warps: [4, 8]
+  stages: [1, 2]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [0]
+  block_m: [256]
+  block_n: [128]
+  block_k: [128]
+  group_m: [8]
+  split_k: [1]
+  warps: [4]
+  stages: [1]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [0]
+  block_m: [256]
+  block_n: [256]
+  block_k: [64]
+  group_m: [1, 4, 8, 16]
+  split_k: [1]
+  warps: [8]
+  stages: [2]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [0]
+  block_m: [16, 32]
+  block_n: [128]
+  block_k: [128]
+  group_m: [8]
+  split_k: [4, 8, 16]
+  warps: [4]
+  stages: [1]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [0]
+  block_m: [16, 32, 128]
+  block_n: [64]
+  block_k: [256]
+  group_m: [8]
+  split_k: [4]
+  warps: [4]
+  stages: [1]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [0]
+  block_m: [16]
+  block_n: [256]
+  block_k: [128]
+  group_m: [8]
+  split_k: [4, 8, 16]
+  warps: [8]
+  stages: [1]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [0]
+  block_m: [128]
+  block_n: [128]
+  block_k: [128]
+  group_m: [8]
+  split_k: [2, 4, 8]
+  warps: [4]
+  stages: [1]
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [0]
+  block_m: [128]
+  block_n: [128]
+  block_k: [256]
+  group_m: [8]
+  split_k: [4]
+  warps: [8]
+  stages: [1]
+# The small-M swapped stream kernel also supports four waves for this tile.
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [0]
+  block_m: [16]
+  block_n: [32]
+  block_k: [256]
+  group_m: [8]
+  split_k: [2, 4, 8]
+  warps: [4]
+  stages: [2]
 
-# Keep the new candidates available without expanded tuning as well.
-- META:
-    FAMILY: 0
-    BLOCK_M: 16
-    BLOCK_N: 64
-    BLOCK_K: 256
-    GROUP_M: 8
-    SPLIT_K: 8
-  num_warps: 4
-  num_stages: 1
-- META:
-    FAMILY: 1
-    BLOCK_M: 16
-    BLOCK_N: 32
-    BLOCK_K: 256
-    GROUP_M: 8
-    SPLIT_K: 8
-  num_warps: 1
-  num_stages: 2
+# Adjacent split count validated for small M / narrow N.
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [0]
+  block_m: [16]
+  block_n: [64]
+  block_k: [256]
+  group_m: [8]
+  split_k: [8]
+  warps: [4]
+  stages: [1]
+# Compete with the swapped stream kernel using the complete tiled pipeline.
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [1]
+  block_m: [16]
+  block_n: [32]
+  block_k: [256]
+  group_m: [8]
+  split_k: [8]
+  warps: [1]
+  stages: [2]
+
+# Opt-in laboratory K11 schedule for two validated gfx938 shapes.
+mm_w8a8_fp8_k11_lab:
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [2]
+  block_m: [128]
+  block_n: [256]
+  block_k: [128]
+  group_m: [8]
+  split_k: [1]
+  warps: [8]
+  stages: [1]
+
+# gfx938 scalar assembly schedule for the validated K12 shape.
+mm_w8a8_fp8_k12:
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [3]
+  block_m: [192]
+  block_n: [256]
+  block_k: [128]
+  group_m: [8]
+  split_k: [1]
+  warps: [10]
+  stages: [1]
+
+# gfx938 scalar assembly schedule for the validated K13 shapes.
+mm_w8a8_fp8_k13:
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [4]
+  block_m: [256]
+  block_n: [256]
+  block_k: [128]
+  group_m: [1]
+  split_k: [1]
+  warps: [12]
+  stages: [1]
+
+# K02 and K09 use different operand layouts and workgroup schedules.
+mm_w8a8_fp8_k02:
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [5]
+  block_m: [192]
+  block_n: [256]
+  block_k: [128]
+  group_m: [8]
+  split_k: [1]
+  warps: [12]
+  stages: [1]
+
+mm_w8a8_fp8_k09:
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [6]
+  block_m: [256]
+  block_n: [192]
+  block_k: [128]
+  group_m: [8]
+  split_k: [1]
+  warps: [12]
+  stages: [1]
+
+# Compare both validated writeback policies on the current device.
+mm_w8a8_fp8_k14:
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [7, 8]
+  block_m: [256]
+  block_n: [256]
+  block_k: [128]
+  group_m: [5]
+  split_k: [1]
+  warps: [12]
+  stages: [1]
+
+# K16 combines the four K partials inside the workgroup.
+mm_w8a8_fp8_k16:
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [9]
+  block_m: [16]
+  block_n: [32]
+  block_k: [256]
+  group_m: [1]
+  split_k: [1]
+  warps: [4]
+  stages: [1]
+
+# K17 uses four K waves with a 32-row tile and in-workgroup reduction.
+mm_w8a8_fp8_k17:
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [10]
+  block_m: [32]
+  block_n: [32]
+  block_k: [256]
+  group_m: [1]
+  split_k: [1]
+  warps: [4]
+  stages: [1]
+
+# K24 uses a four-wave in-workgroup K split and three output waves.
+mm_w8a8_fp8_k24:
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [11]
+  block_m: [16]
+  block_n: [96]
+  block_k: [256]
+  group_m: [1]
+  split_k: [1]
+  warps: [4]
+  stages: [1]
+
+# K25 output-projection schedule for the validated gfx938 shape.
+mm_w8a8_fp8_k25:
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [12]
+  block_m: [32]
+  block_n: [96]
+  block_k: [128]
+  group_m: [1]
+  split_k: [1]
+  warps: [4]
+  stages: [1]
+
+# K23 output-projection schedule for the validated gfx938 shape.
+mm_w8a8_fp8_k23:
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [13]
+  block_m: [128]
+  block_n: [96]
+  block_k: [256]
+  group_m: [1]
+  split_k: [1]
+  warps: [12]
+  stages: [1]
+
+# K07 output-projection schedule for the validated gfx938 shape.
+mm_w8a8_fp8_k07:
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [14]
+  block_m: [128]
+  block_n: [192]
+  block_k: [128]
+  group_m: [1]
+  split_k: [1]
+  warps: [8]
+  stages: [1]
+
+mm_w8a8_fp8_k10:
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [15]
+  block_m: [128]
+  block_n: [256]
+  block_k: [128]
+  group_m: [1]
+  split_k: [1]
+  warps: [8]
+  stages: [1]
+
+mm_w8a8_fp8_k05:
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [16]
+  block_m: [64]
+  block_n: [128]
+  block_k: [256]
+  group_m: [1]
+  split_k: [1]
+  warps: [8]
+  stages: [1]
+
+mm_w8a8_fp8_k22:
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [17]
+  block_m: [64]
+  block_n: [64]
+  block_k: [128]
+  group_m: [8]
+  split_k: [1]
+  warps: [4]
+  stages: [1]
+
+mm_w8a8_fp8_indexer_small:
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [18, 19]
+  block_m: [16]
+  block_n: [16]
+  block_k: [128]
+  group_m: [8]
+  split_k: [1]
+  warps: [1]
+  stages: [2]
+
+mm_w8a8_fp8_indexer_large:
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [20, 21]
+  block_m: [128]
+  block_n: [128]
+  block_k: [128]
+  group_m: [1]
+  split_k: [1]
+  warps: [8]
+  stages: [2]
+
+mm_w8a8_fp8_k04:
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [22]
+  block_m: [128]
+  block_n: [128]
+  block_k: [64]
+  group_m: [8]
+  split_k: [1]
+  warps: [4]
+  stages: [1]
+
+mm_w8a8_fp8_indexer_unroll:
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [30]
+  block_m: [16]
+  block_n: [32]
+  block_k: [256]
+  group_m: [8]
+  split_k: [1]
+  warps: [1]
+  stages: [1]
+
+mm_w8a8_fp8_indexer_masked:
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [31]
+  block_m: [64]
+  block_n: [64]
+  block_k: [256]
+  group_m: [8]
+  split_k: [1]
+  warps: [4]
+  stages: [1]
+
+mm_w8a8_fp8_indexer_priority:
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [32]
+  block_m: [64]
+  block_n: [128]
+  block_k: [256]
+  group_m: [8]
+  split_k: [1]
+  warps: [4]
+  stages: [1]
+
+mm_w8a8_fp8_indexer_tail:
+- gen: true
+  param_map: *fp8_pipeline_params
+  family: [33]
+  block_m: [128]
+  block_n: [128]
+  block_k: [128]
+  group_m: [8]
+  split_k: [1]
+  warps: [4]
+  stages: [1]
