@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.svd import svd
+from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
@@ -30,6 +31,10 @@ logger = logging.getLogger(__name__)
 # rejects every driver at dispatch time, so the CUDA set is the relevant one).
 # The strings are case-sensitive on native.
 _VALID_DRIVERS = ("gesvd", "gesvda")
+
+# Ascend specializes only the padded tile capacities. Raw sizes control
+# masks and offsets at runtime, including in the tiled input gradient.
+_SVD_BWD_DYNAMIC = ["M", "N", "K"] if runtime_device.vendor_name == "ascend" else []
 
 # Smallest tile side accepted by ``tl.dot`` on the float32 path.
 _SVD_BWD_MIN_TILE = 16
@@ -54,7 +59,7 @@ _SVD_BWD_TENSORCORE_MIN_K = 64
 # kernel recomputes Uc @ C once per column tile, so total MAC scales with
 # M*N*KP^2/BN while CTA count scales as 1/(BM*BN). Hand-picking 16x16/BK=32 left
 # an unmeasured redundancy-vs-parallelism tradeoff, so a bounded config list now
-# measures it per (M, N, K) instead.
+# measures it per tile capacity on Ascend and per (M, N, K) elsewhere.
 
 
 def _svd_bwd_pad(size):
@@ -65,7 +70,7 @@ def _svd_bwd_pad(size):
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=_SVD_BWD_DYNAMIC)
 def _svd_backward_coeff_kernel(
     U_ptr,
     S_ptr,
@@ -190,7 +195,7 @@ def _svd_backward_coeff_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=_SVD_BWD_DYNAMIC)
 def _svd_backward_fused_kernel(
     U_ptr,
     Vh_ptr,
@@ -310,9 +315,9 @@ def _svd_backward_fused_kernel(
         triton.Config({"BM": 16, "BN": 16, "BK": 32}, num_warps=8),
         triton.Config({"BM": 32, "BN": 32, "BK": 64}, num_warps=8),
     ],
-    key=["M", "N", "K"],
+    key=["MP", "NP", "KP"] if _SVD_BWD_DYNAMIC else ["M", "N", "K"],
 )
-@triton.jit
+@triton.jit(do_not_specialize=_SVD_BWD_DYNAMIC)
 def _svd_backward_input_kernel(
     U_ptr,
     Vh_ptr,
