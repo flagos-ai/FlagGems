@@ -24,7 +24,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as tle
 from flag_gems.utils.code_cache import code_cache_dir
@@ -79,7 +79,7 @@ def generate_imports(code: IndentedBuffer) -> IndentedBuffer:
     code.writeline("import triton")
     code.writeline("from triton import language as tl")
     code.newline()
-    code.writeline("from flag_gems.runtime import torch_device_fn")
+    code.writeline("from flag_gems.runtime import device, torch_device_fn")
     code.writeline("from flag_gems.utils.shape_utils import volume")
     code.writeline("from flag_gems.utils.libentry import libentry")
     code.writeline("from flag_gems.utils.type_utils import type_promotion")
@@ -513,6 +513,11 @@ def repeat_backward(grad, repeats, input_shape):
     # H20 core-shape measurements favor 256 input elements per CTA: it keeps
     # the repeated-index arithmetic amortized without reducing occupancy.
     block = 256
+    options = {}
+    if device.vendor_name == "kunlunxin":
+        # The XPU loop unroller drops the i32-to-i64 extension between the
+        # replica index and the vector of input offsets. Keep the typed loop.
+        options["isCloseUnrollControl"] = True
     with torch_device_fn.device(grad.device):
         repeat_backward_kernel[(triton.cdiv(n_input, block),)](
             grad,
@@ -524,6 +529,7 @@ def repeat_backward(grad, repeats, input_shape):
             N_REPEATS=n_repeats,
             BLOCK_SIZE=block,
             num_warps=4,
+            **options,
         )
     return grad_input
 
