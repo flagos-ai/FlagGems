@@ -17720,6 +17720,7 @@ ops:
     the dimension `dim`.
   for:
   - quantile
+  - quantile.scalar
   labels:
   - aten
   kind:
