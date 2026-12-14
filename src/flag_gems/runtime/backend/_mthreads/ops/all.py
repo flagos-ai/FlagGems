@@ -216,17 +216,23 @@ def all(inp):
         return fill_scalar_(torch.empty((), dtype=dtype, device=inp.device), 1)
     # A full reduction is order-independent. Dense permutations contain
     # exactly numel() consecutive values starting at the tensor's data pointer.
-    if not is_flat_addressable(inp):
-        inp = contiguous_cast(inp)
+    if not inp.is_contiguous():
+        if inp.ndim == 2:
+            flat = inp.stride() == (1, inp.size(0))
+        else:
+            flat = is_flat_addressable(inp)
+        if not flat:
+            inp = contiguous_cast(inp)
     block_size = triton.next_power_of_2(math.ceil(math.sqrt(n_elements)))
     block_size = min(block_size * 2, 4096, triton.next_power_of_2(n_elements))
     mid_size = triton.cdiv(n_elements, block_size)
     block_mid = triton.next_power_of_2(mid_size)
 
-    mid = torch.empty((mid_size,), dtype=torch.bool, device=inp.device)
-    out = torch.empty([], dtype=dtype, device=inp.device)
+    device = inp.device
+    mid = torch.empty((mid_size,), dtype=torch.bool, device=device)
+    out = torch.empty([], dtype=dtype, device=device)
 
-    with torch_device_fn.device(inp.device):
+    with torch_device_fn.device(device):
         all_kernel_1[(mid_size, 1)](inp, mid, n_elements, mid_size, block_size)
         all_kernel_2[(1, 1)](mid, out, mid_size, block_mid)
 

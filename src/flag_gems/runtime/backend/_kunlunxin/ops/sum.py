@@ -23,6 +23,7 @@ import triton.language as tl
 from flag_gems.ops.zeros import zero_
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
+from flag_gems.utils.complex_reduction import complex_reduction
 
 try:
     import triton.experimental.tle.language as tle
@@ -1044,6 +1045,8 @@ def _prep_flat(inp, dtype):
 
 def sum(inp, *, dtype=None):
     logger.debug("GEMS_KUNLUNXIN SUM")
+    if inp.is_complex() or (dtype is not None and dtype.is_complex):
+        return complex_reduction(inp, None, False, dtype=dtype, operation="sum")
     inp, out_dtype, acc_dtype = _prep_flat(inp, dtype)
     out = torch.empty([], dtype=out_dtype, device=inp.device)
     _launch_sum_flat(inp, out, acc_dtype)
@@ -1052,6 +1055,10 @@ def sum(inp, *, dtype=None):
 
 def sum_out(inp, *, dtype=None, out):
     logger.debug("GEMS_KUNLUNXIN SUM_OUT")
+    if inp.is_complex() or (dtype is not None and dtype.is_complex) or out.is_complex():
+        return complex_reduction(
+            inp, None, False, dtype=dtype, operation="sum", out=out
+        )
     inp, _, acc_dtype = _prep_flat(inp, dtype)
     _launch_sum_flat(inp, out, acc_dtype)
     return out
@@ -1059,6 +1066,9 @@ def sum_out(inp, *, dtype=None, out):
 
 def sum_dim(inp, dim=None, keepdim=False, *, dtype=None, scale=1.0):
     logger.debug("GEMS_KUNLUNXIN SUM_DIM")
+    if inp.is_complex() or (dtype is not None and dtype.is_complex):
+        result = complex_reduction(inp, dim, keepdim, dtype=dtype, operation="sum")
+        return result if scale == 1.0 else result * scale
     out_dtype = _resolve_out_dtype(inp.dtype, dtype)
 
     if inp.numel() == 0:
@@ -1107,6 +1117,11 @@ def sum_dim(inp, dim=None, keepdim=False, *, dtype=None, scale=1.0):
 
 def sum_dim_out(inp, dim=None, keepdim=False, *, dtype=None, out):
     logger.debug("GEMS_KUNLUNXIN SUM_DIM_OUT")
+    requested_dtype = out.dtype if dtype is None else dtype
+    if inp.is_complex() or requested_dtype.is_complex:
+        return complex_reduction(
+            inp, dim, keepdim, dtype=requested_dtype, operation="sum", out=out
+        )
 
     if inp.numel() == 0:
         dims = (

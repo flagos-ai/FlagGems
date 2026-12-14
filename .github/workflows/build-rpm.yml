@@ -6,7 +6,7 @@ name: Build RPM Packages
 # triggers a build here.
 on:
   pull_request:
-    branches: [master]
+    branches: [master, "release/**"]
     # Only what changes the package. Source changes are covered by
     # this repository's own tests; a .deb or .rpm built on a source PR
     # has no consumer, and building one for every operator PR is the
