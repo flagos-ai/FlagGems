@@ -111,7 +111,7 @@ def _launch(x_contig: torch.Tensor, out_contig: torch.Tensor):
 
 
 def log1p(x: torch.Tensor):
-    logger.debug("GEMS_ENFLAME LOG1P")
+    logger.debug("GEMS_ENFLAME_GCU400 LOG1P")
     if x.is_floating_point():
         result_dtype = x.dtype
     else:
@@ -124,7 +124,7 @@ def log1p(x: torch.Tensor):
 
 
 def log1p_(x: torch.Tensor):
-    logger.debug("GEMS_ENFLAME LOG1P_")
+    logger.debug("GEMS_ENFLAME_GCU400 LOG1P_")
     if not x.is_floating_point():
         # Integer in-place is not representable; mirror the functional path.
         x.copy_(log1p(x))

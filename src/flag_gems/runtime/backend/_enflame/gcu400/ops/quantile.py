@@ -162,7 +162,7 @@ def _gather_launch(
 def quantile(
     inp, q, dim=None, keepdim=False, interpolation="linear", out=None
 ) -> Tensor:
-    logger.debug("GEMS_ENFLAME QUANTILE")
+    logger.debug("GEMS_ENFLAME_GCU400 QUANTILE")
     assert torch.is_floating_point(inp)
     assert dim is None or isinstance(dim, int)
     assert isinstance(q, (float, torch.Tensor))

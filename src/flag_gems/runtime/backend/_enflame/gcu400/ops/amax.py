@@ -383,7 +383,7 @@ class AmaxFunction(torch.autograd.Function):
 
 
 def amax(inp, dim=None, keepdim=False):
-    logger.debug("GEMS_ENFLAME AMAX")
+    logger.debug("GEMS_ENFLAME_GCU400 AMAX")
     if torch.is_grad_enabled() and inp.requires_grad:
         return AmaxFunction.apply(inp, dim, keepdim)
     return _amax_forward(inp, dim=dim, keepdim=keepdim)

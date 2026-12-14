@@ -471,7 +471,7 @@ def smooth_l1_loss(
     reduction=1,
     beta: float = 1.0,
 ) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME SMOOTH_L1_LOSS")
+    logger.debug("GEMS_ENFLAME_GCU400 SMOOTH_L1_LOSS")
     reduction = _normalize_reduction(reduction)
     input, target = _check_input(input, target, float(beta))
     if reduction == 0:

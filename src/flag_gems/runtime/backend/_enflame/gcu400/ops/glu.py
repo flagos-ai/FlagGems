@@ -159,7 +159,7 @@ def _glu_launch(inp, out, half, full):
 
 def glu(self, dim=-1):
     assert self.shape[dim] % 2 == 0, "Split dimension must be even"
-    logger.debug("GEMS_ENFLAME GLU")
+    logger.debug("GEMS_ENFLAME_GCU400 GLU")
     last_dim = self.dim() - 1
     if (dim == -1 or dim == last_dim) and self.is_contiguous():
         # t8 batch Step 4: the original implementation's torch.chunk + two .contiguous() full copies

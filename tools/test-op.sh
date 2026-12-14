@@ -88,10 +88,14 @@ NO_QUICK_CPU_TESTS=(
   "tests/test_cudnn_convolution_transpose.py"
 )
 
-# Benchmarks whose native baseline is metadata-only or needs specific hardware.
+# Benchmark test cases that should not run --kernel-check: vendor-specific or
+# hardware-specific tests, and operators whose implementation launches no
+# device kernel on any path (e.g. metadata-only ops returning the input
+# tensor), so no kernel launch can ever be observed
 NO_KERNEL_CHECK_TESTS=(
   "benchmark/test_is_same_size.py" # Native is_same_size only compares shapes.
   "benchmark/test_rms_norm_w8a16_fp8.py"
+  "benchmark/test_pin_memory.py" # Pinning and its copy run on the host.
 )
 
 # Extract test cases from CHANGED_FILES

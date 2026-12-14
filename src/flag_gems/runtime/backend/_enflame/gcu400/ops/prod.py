@@ -671,7 +671,7 @@ def _normalize_dtype(inp, dtype):
 
 
 def prod(inp, *, dtype=None):
-    logger.debug("GEMS_ENFLAME PROD")
+    logger.debug("GEMS_ENFLAME_GCU400 PROD")
 
     inp, dtype = _normalize_dtype(inp, dtype)
     inp = inp.contiguous()
