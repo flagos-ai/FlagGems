@@ -841,6 +841,67 @@ def test_cholesky_solve_function_autograd(shape, dtype, upper, grad_rhs, grad_fa
 
 @pytest.mark.cholesky_solve_backward
 @pytest.mark.parametrize("dtype", _REAL_DTYPES)
+@pytest.mark.parametrize("upper", [False, True])
+def test_cholesky_solve_backward_empty_rhs_zeroes_factor_grad(dtype, upper):
+    """A zero-column right-hand side still needs a real (zero) factor grad.
+
+    With ``k == 0`` no matrix work runs, but the factor gradient has the full
+    ``(n, n)`` shape and must be exactly zero. The factor helper used to return
+    ``torch.empty_like(factor)`` there, exposing uninitialised memory; a fresh
+    page reads as zero, so only a poisoned allocator reveals it. ATen's own
+    ``cholesky_solve`` returns an exact zero matrix for the same input.
+    """
+    n = 3
+    factor = _make_cholesky_solve_inputs((n, n, 1), dtype)[1]
+    rhs = torch.empty((n, 0), dtype=dtype, device=flag_gems.device)
+
+    original_empty_like = torch.empty_like
+    original_empty = torch.empty
+
+    def poisoned(tensor):
+        if tensor.is_floating_point():
+            tensor.fill_(float("nan"))
+        return tensor
+
+    def poisoned_empty_like(*args, **kwargs):
+        return poisoned(original_empty_like(*args, **kwargs))
+
+    def poisoned_empty(*args, **kwargs):
+        return poisoned(original_empty(*args, **kwargs))
+
+    ref_rhs = utils.to_reference(rhs).requires_grad_(True)
+    ref_factor = utils.to_reference(factor).requires_grad_(True)
+    ref_out = _reference_cholesky_solve(ref_rhs, ref_factor, upper=upper)
+    _, ref_factor_grad = torch.autograd.grad(
+        ref_out,
+        (ref_rhs, ref_factor),
+        torch.ones(ref_out.shape, dtype=dtype, device=ref_out.device),
+    )
+
+    torch.empty_like = poisoned_empty_like
+    torch.empty = poisoned_empty
+    try:
+        res_rhs = rhs.detach().requires_grad_(True)
+        res_factor = factor.detach().requires_grad_(True)
+        res_out = _solve_with_gems(res_rhs, res_factor, upper=upper)
+        (res_factor_grad,) = torch.autograd.grad(
+            res_out,
+            (res_factor,),
+            torch.ones_like(res_out),
+        )
+    finally:
+        torch.empty_like = original_empty_like
+        torch.empty = original_empty
+
+    assert res_factor_grad.shape == factor.shape
+    assert res_factor_grad.dtype == dtype
+    assert torch.isfinite(res_factor_grad).all(), "grad_factor left uninitialised"
+    assert (res_factor_grad == 0).all()
+    utils.gems_assert_close(res_factor_grad, ref_factor_grad.cpu(), dtype)
+
+
+@pytest.mark.cholesky_solve_backward
+@pytest.mark.parametrize("dtype", _REAL_DTYPES)
 def test_cholesky_solve_function_factor_grad_shares_batch(dtype):
     # A factor with its own leading batch dims broadcasts against a wider
     # right-hand side; autograd must reduce the oversized factor grad back.

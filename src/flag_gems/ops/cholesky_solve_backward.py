@@ -310,7 +310,10 @@ def cholesky_solve_backward_factor(grad_rhs, factor, result, upper=False):
     logger.debug("GEMS CHOLESKY_SOLVE_BACKWARD_FACTOR")
     n = int(factor.shape[-1])
     if n == 0 or int(result.shape[-1]) == 0:
-        return torch.empty_like(factor)
+        # No matrix work can run, so nothing can be derived from the operands;
+        # the gradient is exactly the zero matrix. ``empty_like`` would hand
+        # back whatever the allocator returns, which is *not* a gradient.
+        return torch.zeros_like(factor)
 
     from flag_gems.ops.add import add
     from flag_gems.ops.bmm import bmm
