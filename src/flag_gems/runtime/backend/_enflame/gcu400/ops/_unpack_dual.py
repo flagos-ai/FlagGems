@@ -112,4 +112,5 @@ def _unpack_dual(dual: torch.Tensor, level: int) -> tuple:
     is therefore absent from that diagnostic trace, matching the established
     no-trace host-op precedent of ``alias`` and ``_coalesced_``.
     """
+    logger.debug("GEMS_ENFLAME_GCU400 _UNPACK_DUAL")
     return _REDISPATCH(_FALLBACK_KEYSET, dual, level)

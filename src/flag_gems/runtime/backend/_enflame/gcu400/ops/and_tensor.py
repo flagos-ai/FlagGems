@@ -181,7 +181,7 @@ def and_tensor(self, other):
     shapes pin at ~3.04 TB/s (DRAM roof, 5% above torch native) and the tiny
     shapes sit on the event-pair floor.
     """
-    logger.debug("GEMS_ENFLAME AND")
+    logger.debug("GEMS_ENFLAME_GCU400 AND_TENSOR")
     if _use_fast_path(self, other):
         return _run_flat_and(self, other)
     if _fast_eligible(self, other):

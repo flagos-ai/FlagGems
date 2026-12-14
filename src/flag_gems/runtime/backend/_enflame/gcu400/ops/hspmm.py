@@ -108,7 +108,7 @@ def hspmm(mat1: torch.Tensor, mat2: torch.Tensor) -> torch.Tensor:
     Returns:
         Sparse COO tensor of shape (M, N), uncoalesced (one entry per input nnz)
     """
-    logger.debug("GEMS_ENFLAME HSPMM")
+    logger.debug("GEMS_ENFLAME_GCU400 HSPMM")
 
     if mat1.layout != torch.sparse_coo:
         raise ValueError(f"hspmm: mat1 must be sparse COO, got {mat1.layout}")

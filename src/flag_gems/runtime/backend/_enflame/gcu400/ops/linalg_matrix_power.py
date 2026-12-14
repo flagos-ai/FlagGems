@@ -3209,7 +3209,7 @@ def linalg_matrix_power(
     *,
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME LINALG_MATRIX_POWER")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_MATRIX_POWER")
 
     # ---- validation ----
     shape = A.shape

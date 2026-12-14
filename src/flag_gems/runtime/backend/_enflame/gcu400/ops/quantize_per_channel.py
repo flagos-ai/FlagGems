@@ -750,7 +750,7 @@ def _quantize_per_channel_impl(input, scales, zero_points, axis, dtype):
 
 
 def quantize_per_channel(input, scales, zero_points, axis, dtype):
-    logger.debug("GEMS_ENFLAME QUANTIZE_PER_CHANNEL")
+    logger.debug("GEMS_ENFLAME_GCU400 QUANTIZE_PER_CHANNEL")
     return _quantize_per_channel_impl(input, scales, zero_points, axis, dtype)
 
 

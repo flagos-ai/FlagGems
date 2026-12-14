@@ -688,6 +688,7 @@ def matrix_gradients(plan, a, b, grad):
 
 
 def bmm(A, B):
+    logger.debug("GEMS_ENFLAME_GCU400 BMM")
     if torch.is_grad_enabled() and (A.requires_grad or B.requires_grad):
         return BmmFunction.apply(A, B)
     return _bmm_forward(A, B)

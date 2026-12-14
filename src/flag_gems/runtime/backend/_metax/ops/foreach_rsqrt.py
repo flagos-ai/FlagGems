@@ -12,10 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice as _ld
+
+logger = logging.getLogger(__name__)
 
 # The MetaX warp is 64 threads wide, so BLOCK=2048 over 4 warps (256 threads)
 # gives 8 elements per thread: one full 16-byte access per thread for 2-byte
@@ -403,6 +407,7 @@ def _single(t):
 
 
 def foreach_rsqrt(self):
+    logger.debug("GEMS_METAX FOREACH_RSQRT")
     tensors = self
     if isinstance(tensors, torch.Tensor):
         tensors = [tensors]

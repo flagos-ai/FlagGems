@@ -34,10 +34,14 @@ Two dispatch families (host-side, metadata only):
             used there with addresses clamped in range.
 """
 
+import logging
+
 import torch
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 4096
 _MAXD = 8
@@ -227,6 +231,7 @@ def _merge_dims(shape, stride_lists):
 # entry point
 # --------------------------------------------------------------------------- #
 def logaddexp_out(self, other, out=None):
+    logger.debug("GEMS_ASCEND LOGADDEXP_OUT")
     a = self
     b = other
     if out is None:

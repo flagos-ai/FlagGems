@@ -3593,7 +3593,7 @@ def cholesky_solve(B, L, upper=False, *, _out=None):
     Returns:
         X: solution tensor of shape (*, N, nrhs)
     """
-    logger.debug("GEMS_ENFLAME CHOLESKY_SOLVE")
+    logger.debug("GEMS_ENFLAME_GCU400 CHOLESKY_SOLVE")
     assert L.dtype in (
         torch.float32,
         torch.float64,

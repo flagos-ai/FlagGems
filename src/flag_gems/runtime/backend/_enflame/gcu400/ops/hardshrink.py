@@ -211,7 +211,7 @@ def _hardshrink_impl(x: torch.Tensor, lambd: float, out: torch.Tensor):
 
 
 def hardshrink(self: torch.Tensor, lambd: float = 0.5):
-    logger.debug("GEMS_ENFLAME HARDSHRINK")
+    logger.debug("GEMS_ENFLAME_GCU400 HARDSHRINK")
     out = torch.empty_like(self)
     return _hardshrink_impl(self, lambd, out)
 

@@ -671,10 +671,10 @@ class RmsNorm(torch.autograd.Function):
 
 
 def rms_norm(x, normalized_shape, weight=None, eps=None):
+    logger.debug("GEMS_ENFLAME_GCU400 RMS_NORM")
     if x.numel() == 0:
         return default_rms_norm(x, normalized_shape, weight, eps)
     normalized_shape, weight, eps = rms_norm_parameters(
         x, normalized_shape, weight, eps
     )
-    logger.debug("GEMS_ENFLAME RMS_NORM")
     return RmsNorm.apply(x, normalized_shape, weight, eps)

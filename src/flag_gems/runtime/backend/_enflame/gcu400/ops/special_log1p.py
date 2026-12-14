@@ -136,7 +136,7 @@ def _can_use_flat_path(x):
 
 
 def special_log1p(A):
-    logger.debug("GEMS_ENFLAME SPECIAL_LOG1P")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_LOG1P")
     if isinstance(A, torch.Tensor):
         if _can_use_flat_path(A):
             return _launch_flat(A, torch.empty_like(A))

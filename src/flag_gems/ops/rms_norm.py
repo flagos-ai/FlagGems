@@ -426,6 +426,7 @@ class RmsNorm(torch.autograd.Function):
 
 
 def rms_norm(x, normalized_shape, weight=None, eps=None):
+    logger.debug("GEMS RMS_NORM")
     normalized_shape, weight, eps = rms_norm_parameters(
         x, normalized_shape, weight, eps
     )
