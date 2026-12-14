@@ -35,6 +35,24 @@ def test_softplus(shape, dtype):
     utils.gems_assert_close(res_out, ref_out, dtype)
 
 
+@pytest.mark.softplus
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_softplus_threshold_branch_overflow(dtype):
+    # beta * x may overflow to +Inf for finite inputs when beta is huge.
+    # PyTorch reverts to the linear branch and returns the input itself,
+    # so the threshold case must not divide the overflowed value by beta.
+    inp = torch.tensor([2.0, -2.0, 1.0], dtype=dtype, device=flag_gems.device)
+    beta = 2.0e38
+    threshold = 20.0
+    ref_inp = utils.to_reference(inp, True)
+    ref_out = torch.nn.functional.softplus(ref_inp, beta=beta, threshold=threshold)
+
+    res_out = flag_gems.softplus(inp, beta=beta, threshold=threshold)
+
+    utils.gems_assert_close(res_out, ref_out, dtype)
+    assert res_out[0].item() == ref_out[0].item()
+
+
 def _softplus_backward_raw_cpu(value):
     return torch.empty(0, dtype=value.dtype, device="cpu").set_(
         value.untyped_storage().cpu(),
