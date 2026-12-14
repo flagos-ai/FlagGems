@@ -122,6 +122,7 @@ def indices(self: torch.Tensor) -> torch.Tensor:
     coalesced to uncoalesced, and the stored indices buffer is never
     swapped in place, so the cached view cannot go stale.
     """
+    logger.debug("GEMS_ENFLAME_GCU400 INDICES")
     if type(self) is not torch.Tensor:
         raise TypeError(f"indices: input must be a Tensor, got {type(self).__name__}")
     if self.layout != torch.sparse_coo:

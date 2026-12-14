@@ -50,4 +50,5 @@ class Outer(torch.autograd.Function):
 
 
 def outer(inp, weight):
+    logger.debug("GEMS_ENFLAME_GCU300 OUTER")
     return Outer.apply(inp, weight)

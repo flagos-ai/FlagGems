@@ -590,5 +590,5 @@ def baddbmm_out(bias, A, B, *, beta=1.0, alpha=1.0, out):
 
 
 def baddbmm(bias, A, B, beta=1.0, alpha=1.0):
-    logger.debug("GEMS_ENFLAME BADDBMM")
+    logger.debug("GEMS_ENFLAME_GCU400 BADDBMM")
     return BaddbmmFunction.apply(bias, A, B, beta, alpha)

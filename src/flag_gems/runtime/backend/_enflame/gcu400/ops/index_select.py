@@ -168,7 +168,7 @@ def make_contiguous_with_correct_stride(tensor):
 
 
 def index_select(inp, dim, index):
-    logger.debug("GEMS_ENFLAME INDEX_SELECT")
+    logger.debug("GEMS_ENFLAME_GCU400 INDEX_SELECT")
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
     assert index.ndim <= 1, "Index should have dimension 1 or 0"
     # Do not write `assert (... for i in index)`: creating the generator already iterates index,

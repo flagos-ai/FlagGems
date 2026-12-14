@@ -442,6 +442,7 @@ class CatFunction(torch.autograd.Function):
 def cat(
     A: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]], dim: int = 0
 ) -> torch.Tensor:
+    logger.debug("GEMS_ENFLAME_GCU400 CAT")
     tensors = tuple(A)
     from flag_gems.ops.cat import _cat_graph, _needs_graph_op
 

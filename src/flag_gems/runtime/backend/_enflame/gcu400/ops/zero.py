@@ -221,15 +221,15 @@ def _prepare_zero_out(self, out):
 
 def zero(self):
     """Return a fresh zero tensor and preserve the input's values."""
-    logger.debug("GEMS_ENFLAME ZERO")
+    logger.debug("GEMS_ENFLAME_GCU400 ZERO")
     return _launch_zero_kernel(torch.empty_like(self))
 
 
 def zero_out(self, *, out):
-    logger.debug("GEMS_ENFLAME ZERO_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 ZERO_OUT")
     return _launch_zero_kernel(_prepare_zero_out(self, out))
 
 
 def zero_(x: torch.Tensor) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME ZERO_")
+    logger.debug("GEMS_ENFLAME_GCU400 ZERO_")
     return _launch_zero_kernel(x)

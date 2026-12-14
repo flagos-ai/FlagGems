@@ -46,9 +46,13 @@ profile measured ~0.30 ms of per-call dispatch at 1024x1024 against 3.9 ms of
 kernel time, and the fill stream at 3.3% of device time.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Kernels
@@ -238,4 +242,5 @@ def cummaxmin_backward(grad_output, input, indices, dim):
     ``input`` is accepted for signature compatibility; the implementation only
     needs the gradient, the indices and the reduction dimension.
     """
+    logger.debug("GEMS_ENFLAME_GCU300 CUMMAXMIN_BACKWARD")
     return run(grad_output, input, indices, dim)

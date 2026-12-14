@@ -197,7 +197,7 @@ _DOT_BLOCK = 512
 
 
 def histc(inp, bins=100, min=0, max=0):
-    logger.debug("GEMS_ENFLAME HISTC")
+    logger.debug("GEMS_ENFLAME_GCU400 HISTC")
     inp = inp.contiguous()
 
     N = inp.numel()

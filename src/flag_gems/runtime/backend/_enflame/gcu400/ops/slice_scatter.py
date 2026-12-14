@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 import math
 
 import torch
@@ -20,6 +21,8 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.shape_utils import MemOverlap, has_internal_overlapping
+
+logger = logging.getLogger(__name__)
 
 # GCU launcher caps grid.x at 65535; the y axis carries the remaining row blocks.
 _MAX_GRID_X = 65535
@@ -362,6 +365,7 @@ def _once_backward(ctx, grad):
 
 
 def slice_scatter(inp, src, dim=0, start=None, end=None, step=1):
+    logger.debug("GEMS_ENFLAME_GCU400 SLICE_SCATTER")
     spec = _slice_spec(inp, src, dim, start, end, step)
     if torch.is_grad_enabled() and (inp.requires_grad or src.requires_grad):
         return IndexBackwardFunction.apply(spec, inp, src)

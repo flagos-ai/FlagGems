@@ -3390,7 +3390,7 @@ def _widen_rank(input, result, out):
 
 def linalg_matrix_rank(input, *, atol=None, rtol=None, hermitian=False):
     """Computes numerical matrix rank using shape-specialized Triton kernels."""
-    logger.debug("GEMS_ENFLAME LINALG_MATRIX_RANK")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_MATRIX_RANK")
     return _matrix_rank_impl(input, atol, rtol, hermitian, None)
 
 

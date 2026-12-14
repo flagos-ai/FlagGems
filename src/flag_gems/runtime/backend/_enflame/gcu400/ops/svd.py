@@ -4419,7 +4419,7 @@ def _should_use_gram(batch, m, n):
 
 
 def svd(input, some=True, compute_uv=True):
-    logger.debug("GEMS_ENFLAME SVD")
+    logger.debug("GEMS_ENFLAME_GCU400 SVD")
     if (
         (input.device.type == flag_gems.device)
         and input.dtype == torch.complex64

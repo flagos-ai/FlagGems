@@ -177,7 +177,7 @@ def _sub_complex(A, B, alpha):
 
 
 def sub(A, B, *, alpha=1):
-    logger.debug("GEMS_ENFLAME SUB")
+    logger.debug("GEMS_ENFLAME_GCU400 SUB")
     from flag_gems.utils.arithmetic_contracts import (
         normalize_binary_devices,
         validate_alpha,
@@ -206,7 +206,7 @@ def sub(A, B, *, alpha=1):
 
 
 def sub_(A, B, *, alpha=1):
-    logger.debug("GEMS_ENFLAME SUB_")
+    logger.debug("GEMS_ENFLAME_GCU400 SUB_")
     from flag_gems.utils.arithmetic_contracts import (
         normalize_binary_devices,
         validate_alpha,

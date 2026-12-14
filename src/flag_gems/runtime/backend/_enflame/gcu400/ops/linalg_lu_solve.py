@@ -560,7 +560,7 @@ def linalg_lu_solve(LU, pivots, B, *, left=True, adjoint=False, out=None):
     Returns:
         X: (*, n, k) solution matrix
     """
-    logger.debug("GEMS_ENFLAME LINALG_LU_SOLVE")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_LU_SOLVE")
 
     # First-order autograd: wrap the real forward so the engine can reach the
     # Triton backward below. autograd.Function.forward runs with grad mode

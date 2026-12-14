@@ -456,7 +456,7 @@ def sort_kernel(
 
 def sort(inp, dim=-1, descending=False):
     # We only implement stable radix sort here
-    logger.debug("GEMS_ENFLAME SORT")
+    logger.debug("GEMS_ENFLAME_GCU300 SORT")
     return sort_stable(inp, stable=False, dim=dim, descending=descending)
 
 

@@ -375,7 +375,7 @@ def min_kernel_inner_batch(
 
 
 def min(inp):
-    logger.debug("GEMS_ENFLAME MIN")
+    logger.debug("GEMS_ENFLAME_GCU400 MIN")
 
     if torch.is_grad_enabled() and inp.requires_grad and inp.is_floating_point():
         return MinFunction.apply(inp)

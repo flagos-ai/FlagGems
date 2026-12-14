@@ -362,7 +362,7 @@ def _any_reduce_dims(inp, dims, keepdim, out_shape):
 
 
 def any(inp):
-    logger.debug("GEMS_ENFLAME ANY")
+    logger.debug("GEMS_ENFLAME_GCU400 ANY")
     return _launch_global(inp)
 
 

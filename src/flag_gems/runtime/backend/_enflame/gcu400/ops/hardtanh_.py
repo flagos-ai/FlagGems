@@ -204,6 +204,7 @@ def _launch_flat(A, numel, min_val, max_val, block, num_warps, body, wide, grid_
 
 
 def hardtanh_(A, min_val=-1.0, max_val=1.0):
+    logger.debug("GEMS_ENFLAME_GCU400 HARDTANH_")
     if A.dtype not in _SUPPORTED:
         raise RuntimeError(f"hardtanh_ not implemented for {A.dtype}")
     if not A.is_contiguous():

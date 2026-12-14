@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 
 def nan_to_num_(A, nan=None, posinf=None, neginf=None):
-    logger.debug("GEMS_ENFLAME NAN_TO_NUM_")
+    logger.debug("GEMS_ENFLAME_GCU400 NAN_TO_NUM_")
     if not A.dtype.is_floating_point and not A.dtype.is_complex:
         # aten nan_to_num_ is the identity on integer/bool tensors, which cannot represent NaN or Inf.
         return A

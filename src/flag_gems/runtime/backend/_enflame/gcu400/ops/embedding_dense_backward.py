@@ -36,7 +36,7 @@ def embedding_dense_backward(
     Triton-only backward path of the embedding module (deterministic bucket sum
     with an atomic fallback) instead of forwarding to the native kernel.
     """
-    logger.debug("GEMS_ENFLAME EMBEDDING_DENSE_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 EMBEDDING_DENSE_BACKWARD")
     assert indices.dtype in (
         torch.int32,
         torch.int64,

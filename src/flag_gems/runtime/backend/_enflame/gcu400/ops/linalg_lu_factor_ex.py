@@ -1024,7 +1024,7 @@ def _check_linalg_lu_factor_ex_args(pivot, check_errors):
 
 
 def linalg_lu_factor_ex(input, *, pivot=True, check_errors=False):
-    logger.debug("GEMS_ENFLAME LINALG_LU_FACTOR_EX")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_LU_FACTOR_EX")
     _check_linalg_lu_factor_ex_args(pivot, check_errors)
 
     if torch.is_grad_enabled() and input.requires_grad:

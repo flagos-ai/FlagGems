@@ -909,7 +909,7 @@ class _ProdFunction(torch.autograd.Function):
 
 
 def _prod_raw(inp, *, dtype=None):
-    logger.debug("GEMS_ENFLAME PROD")
+    logger.debug("GEMS_ENFLAME_GCU400 PROD")
 
     inp, dtype = _normalize_dtype(inp, dtype)
     inp = inp.contiguous()
@@ -925,13 +925,14 @@ def _prod_raw(inp, *, dtype=None):
 
 
 def prod(inp, *, dtype=None):
+    logger.debug("GEMS_ENFLAME_GCU400 PROD")
     if inp.requires_grad and inp.is_floating_point():
         return _ProdFunction.apply(inp, None, False, dtype)
     return _prod_raw(inp, dtype=dtype)
 
 
 def _prod_dim_raw(inp, dim=None, keepdim=False, *, dtype=None):
-    logger.debug("GEMS_ENFLAME PROD_DIM")
+    logger.debug("GEMS_ENFLAME_GCU400 PROD_DIM")
 
     if not (-inp.ndim <= dim < inp.ndim):
         raise IndexError(
@@ -970,6 +971,7 @@ def _prod_dim_raw(inp, dim=None, keepdim=False, *, dtype=None):
 
 
 def prod_dim(inp, dim=None, keepdim=False, *, dtype=None):
+    logger.debug("GEMS_ENFLAME_GCU400 PROD_DIM")
     if inp.requires_grad and inp.is_floating_point():
         return _ProdFunction.apply(inp, dim, keepdim, dtype)
     return _prod_dim_raw(inp, dim, keepdim, dtype=dtype)

@@ -323,7 +323,7 @@ def _is_fp8(t):
 
 
 def less_(A, B):
-    logger.debug("GEMS_ENFLAME LESS_")
+    logger.debug("GEMS_ENFLAME_GCU400 LESS_")
     if _is_fp8(A):
         raise NotImplementedError("less_ is not implemented for fp8 inputs")
     if (
@@ -342,7 +342,7 @@ def less_(A, B):
 
 
 def less_scalar_(A, B):
-    logger.debug("GEMS_ENFLAME LESS_SCALAR_")
+    logger.debug("GEMS_ENFLAME_GCU400 LESS_SCALAR_")
     if _is_fp8(A):
         raise NotImplementedError("less_ is not implemented for fp8 inputs")
     if isinstance(B, (int, float)) and A.dtype in _FLOAT_DTYPES and A.is_contiguous():

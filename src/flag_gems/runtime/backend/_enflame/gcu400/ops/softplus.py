@@ -80,7 +80,7 @@ def _choose_block(N, is_fp32):
 
 
 def _softplus_forward_impl(self, beta=1.0, threshold=20.0):
-    logger.debug("GEMS_ENFLAME SOFTPLUS")
+    logger.debug("GEMS_ENFLAME_GCU400 SOFTPLUS")
     inp = self if self.is_contiguous() else self.contiguous()
     N = inp.numel()
     out = torch.empty_like(inp)
@@ -112,6 +112,7 @@ def _softplus_forward_impl(self, beta=1.0, threshold=20.0):
 
 
 def softplus(self, beta=1.0, threshold=20.0):
+    logger.debug("GEMS_ENFLAME_GCU400 SOFTPLUS")
     return pointwise_autograd(self, _softplus_forward_impl, beta, threshold)
 
 

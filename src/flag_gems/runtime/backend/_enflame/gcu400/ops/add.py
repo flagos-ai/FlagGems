@@ -435,7 +435,7 @@ def _add_backward_impl(
     needs_self=True,
     needs_other=True,
 ):
-    logger.debug("GEMS_ENFLAME ADD_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 ADD_BACKWARD")
     if not needs_self and not needs_other:
         return None, None
 
@@ -551,7 +551,7 @@ def _add_impl(A, B, *, alpha=1):
 
 
 def add(A, B, *, alpha=1):
-    logger.debug("GEMS_ENFLAME ADD")
+    logger.debug("GEMS_ENFLAME_GCU400 ADD")
     validate_alpha(A, B, alpha)
     A, B = normalize_binary_devices(A, B)
     if (
@@ -565,7 +565,7 @@ def add(A, B, *, alpha=1):
 
 
 def add_(A, B, *, alpha=1):
-    logger.debug("GEMS_ENFLAME ADD_")
+    logger.debug("GEMS_ENFLAME_GCU400 ADD_")
     validate_alpha(A, B, alpha, inplace=True)
     A, B = normalize_binary_devices(A, B, inplace=True)
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):

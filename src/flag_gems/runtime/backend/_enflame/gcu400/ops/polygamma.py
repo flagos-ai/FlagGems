@@ -487,13 +487,14 @@ class _PolygammaFunction(torch.autograd.Function):
 
 
 def polygamma(n, A):
+    logger.debug("GEMS_ENFLAME_GCU400 POLYGAMMA")
     if torch.is_grad_enabled() and A.requires_grad:
         return _PolygammaFunction.apply(n, A, False)
     return _polygamma_raw(n, A)
 
 
 def _polygamma_raw(n, A):
-    logger.debug("GEMS_ENFLAME POLYGAMMA")
+    logger.debug("GEMS_ENFLAME_GCU400 POLYGAMMA")
     if n < 0:
         raise RuntimeError("polygamma(n, x) does not support negative n.")
     if n == 0:
@@ -513,7 +514,7 @@ def _polygamma_raw(n, A):
 
 
 def polygamma_(A, n):
-    logger.debug("GEMS_ENFLAME POLYGAMMA_")
+    logger.debug("GEMS_ENFLAME_GCU400 POLYGAMMA_")
     if n < 0:
         raise RuntimeError("polygamma(n, x) does not support negative n.")
     if n == 0:
@@ -531,7 +532,7 @@ def polygamma_(A, n):
 
 
 def polygamma_out(n, A, out):
-    logger.debug("GEMS_ENFLAME POLYGAMMA_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 POLYGAMMA_OUT")
     if n < 0:
         raise RuntimeError("polygamma(n, x) does not support negative n.")
     if n == 0:

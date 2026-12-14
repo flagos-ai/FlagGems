@@ -218,7 +218,7 @@ def max_kernel_non_inner(
 
 
 def max(inp):
-    logger.debug("GEMS_ENFLAME MAX")
+    logger.debug("GEMS_ENFLAME_GCU400 MAX")
 
     if torch.is_grad_enabled() and inp.requires_grad:
         return MaxFunction.apply(inp)

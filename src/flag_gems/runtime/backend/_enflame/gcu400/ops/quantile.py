@@ -168,7 +168,7 @@ def _gather_launch(
 def quantile(
     inp, q, dim=None, keepdim=False, interpolation="linear", out=None
 ) -> Tensor:
-    logger.debug("GEMS_ENFLAME QUANTILE")
+    logger.debug("GEMS_ENFLAME_GCU400 QUANTILE")
     if inp.dtype not in (torch.float32, torch.float64):
         raise RuntimeError(
             "quantile() input tensor must be either float or double dtype"

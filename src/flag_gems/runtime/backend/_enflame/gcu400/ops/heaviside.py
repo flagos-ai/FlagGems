@@ -34,7 +34,7 @@ def heaviside_func(x, values):
 
 
 def heaviside(input, values):
-    logger.debug("GEMS_ENFLAME HEAVISIDE")
+    logger.debug("GEMS_ENFLAME_GCU400 HEAVISIDE")
     return heaviside_func(input, values)
 
 

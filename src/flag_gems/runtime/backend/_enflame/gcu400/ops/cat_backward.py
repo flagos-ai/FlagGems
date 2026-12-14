@@ -140,7 +140,7 @@ def cat_backward(
     kernel.  Empty (0-sized first dimension) inputs always get a fresh empty
     gradient tensor instead of a view.
     """
-    logger.debug("GEMS_ENFLAME CAT_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 CAT_BACKWARD")
     outputs = []
     start = 0
     for shape, dtype, needed in zip(shapes, dtypes, needs_input_grad):

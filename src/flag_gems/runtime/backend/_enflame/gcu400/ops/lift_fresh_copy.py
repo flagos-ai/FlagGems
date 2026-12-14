@@ -120,7 +120,7 @@ def _find_input(*args, **kwargs):
 
 
 def lift_fresh_copy(*args, **kwargs):
-    logger.debug("GEMS_ENFLAME LIFT_FRESH_COPY")
+    logger.debug("GEMS_ENFLAME_GCU400 LIFT_FRESH_COPY")
     x = _find_input(*args, **kwargs)
     if x.device.type != flag_gems.device:
         raise ValueError(

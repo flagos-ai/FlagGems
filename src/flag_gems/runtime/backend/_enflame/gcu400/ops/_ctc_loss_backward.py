@@ -648,7 +648,7 @@ def _ctc_loss_backward(
     Returns:
         grad_log_probs: gradient w.r.t. log_probs
     """
-    logger.debug("GEMS_ENFLAME _CTC_LOSS_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 _CTC_LOSS_BACKWARD")
 
     setup = _prepare_backward(
         grad,

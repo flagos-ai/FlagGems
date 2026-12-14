@@ -1000,7 +1000,7 @@ class RepeatAutogradFunction(torch.autograd.Function):
 
 
 def repeat(inp: torch.Tensor, sizes) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME REPEAT")
+    logger.debug("GEMS_ENFLAME_GCU400 REPEAT")
 
     if torch.is_grad_enabled() and inp.requires_grad:
         return RepeatAutogradFunction.apply(inp, sizes)

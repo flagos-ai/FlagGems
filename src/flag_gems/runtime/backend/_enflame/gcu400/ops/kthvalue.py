@@ -489,7 +489,7 @@ def kthvalue(inp, k, dim=-1, keepdim=False):
     rank-selection kernel that binary-searches the float key in row-wide passes
     instead of materializing a whole-row topk tile.
     """
-    logger.debug("GEMS_ENFLAME KTHVALUE")
+    logger.debug("GEMS_ENFLAME_GCU400 KTHVALUE")
 
     original_dtype = inp.dtype
     ndim = inp.ndim

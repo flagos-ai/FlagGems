@@ -461,7 +461,7 @@ def aminmax_backward(
     keepdim=False,
 ):
     """Fuse the tie-aware amin and amax input gradients into one launch."""
-    logger.debug("GEMS_ENFLAME AMINMAX_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 AMINMAX_BACKWARD")
     if dim is None:
         reduce_dims = tuple(range(inp.ndim))
     elif isinstance(dim, int):
