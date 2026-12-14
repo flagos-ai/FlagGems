@@ -37,7 +37,23 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
+
 logger = logging.getLogger(__name__)
+
+# Capture the native device kernel for the N > _MAX_N fallback. Calling the
+# captured handle bypasses the dispatcher, so it never re-enters this function
+# (a plain torch.linalg.cholesky_ex call would recurse into the registered
+# FlagGems kernel). Guarded for older PyTorch versions without get_kernel.
+_CAN_CAPTURE_NATIVE_KERNEL = hasattr(torch.library, "get_kernel")
+
+if _CAN_CAPTURE_NATIVE_KERNEL:
+    _NATIVE_CHOLESKY_EX = torch.library.get_kernel(
+        torch.ops.aten.linalg_cholesky_ex.default, runtime.device.dispatch_key
+    )
+    _DEVICE_KEYSET = torch._C.DispatchKeySet(
+        getattr(torch._C.DispatchKey, runtime.device.dispatch_key)
+    )
 
 
 @triton.jit
@@ -153,6 +169,23 @@ def linalg_cholesky_ex(self, upper=False, check_errors=False):
         )
 
     if n > _MAX_N:
+        # The whole tile stays register-resident, which is only viable for
+        # small orders. Beyond that, delegate to the native LAPACK-backed
+        # aten::linalg_cholesky_ex captured at import time; raising here would
+        # break callers (e.g. the benchmark) because a registered device kernel
+        # has no automatic ATen fallback.
+        if _CAN_CAPTURE_NATIVE_KERNEL:
+            # upper/check_errors are keyword-only in the aten schema. The
+            # captured kernel returns a plain tuple; wrap it so callers see
+            # the same named-tuple type as the Triton path.
+            res = _NATIVE_CHOLESKY_EX.call_boxed(
+                _DEVICE_KEYSET,
+                a,
+                upper=bool(upper),
+                check_errors=bool(check_errors),
+            )
+            return_type = torch.return_types.linalg_cholesky_ex
+            return return_type(tuple(res))
         raise NotImplementedError("linalg_cholesky_ex kernel supports N <= 64")
     num = int(a.numel()) // (n * n)
 
