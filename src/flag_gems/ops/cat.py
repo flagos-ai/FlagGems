@@ -402,7 +402,6 @@ def _cat_forward(
 
 
 class CatFunction(torch.autograd.Function):
-
     @staticmethod
     def forward(ctx, dim, *tensors):
         output = _cat_forward(tensors, dim)
@@ -636,17 +635,23 @@ def _cat_out_functionalize(tensors, dim, out):
     return out
 
 
-_CAT_GRAPH_LIBRARY = torch.library.Library("flag_gems", "FRAGMENT")
-_CAT_GRAPH_LIBRARY.define(
-    "_cat_out_graph_v1(Tensor[] tensors, int dim, Tensor(a!) out) -> Tensor(a!)",
-    tags=(torch.Tag.pt2_compliant_tag,),
-)
-_CAT_GRAPH_LIBRARY.impl(
-    "_cat_out_graph_v1", _cat_out_graph_impl, "CompositeExplicitAutograd"
-)
-_CAT_GRAPH_LIBRARY.impl("_cat_out_graph_v1", _cat_out_graph_fake, "Meta")
-_CAT_GRAPH_LIBRARY.impl("_cat_out_graph_v1", _cat_out_graph_autograd, "Autograd")
-_CAT_GRAPH_LIBRARY.impl("_cat_out_graph_v1", _cat_out_functionalize, "Functionalize")
+# The module can be executed more than once in one process (e.g. the C++
+# runtime's signature extractor re-executes it via importlib). Library.define
+# raises on a duplicate schema, so register only the first time.
+if not hasattr(torch.ops.flag_gems, "_cat_out_graph_v1"):
+    _CAT_GRAPH_LIBRARY = torch.library.Library("flag_gems", "FRAGMENT")
+    _CAT_GRAPH_LIBRARY.define(
+        "_cat_out_graph_v1(Tensor[] tensors, int dim, Tensor(a!) out) -> Tensor(a!)",
+        tags=(torch.Tag.pt2_compliant_tag,),
+    )
+    _CAT_GRAPH_LIBRARY.impl(
+        "_cat_out_graph_v1", _cat_out_graph_impl, "CompositeExplicitAutograd"
+    )
+    _CAT_GRAPH_LIBRARY.impl("_cat_out_graph_v1", _cat_out_graph_fake, "Meta")
+    _CAT_GRAPH_LIBRARY.impl("_cat_out_graph_v1", _cat_out_graph_autograd, "Autograd")
+    _CAT_GRAPH_LIBRARY.impl(
+        "_cat_out_graph_v1", _cat_out_functionalize, "Functionalize"
+    )
 
 
 def cat_out(
