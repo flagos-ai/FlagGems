@@ -262,6 +262,48 @@ def test_index_fill_noncontiguous():
     )
 
 
+@pytest.mark.index_fill_
+@pytest.mark.parametrize("layout", ["plain", "dense", "overlapping"])
+def test_index_fill_noncontiguous_int32_inplace(layout):
+    if layout == "dense":
+        inp = (
+            torch.arange(304, dtype=torch.int32, device=flag_gems.device)
+            .remainder(251)
+            .to(torch.uint8)
+        )
+        planes = [
+            inp[:48].view(4, 12),
+            inp[48:176].view(4, 32),
+            inp[176:].view(4, 32),
+        ]
+    else:
+        inp = torch.arange(20, dtype=torch.int32, device=flag_gems.device).view(4, 5)
+        planes = [inp[:, :3], inp[:, 2:]] if layout == "overlapping" else [inp]
+    targets = [plane.view(torch.int32) for plane in planes]
+    ref_inp = to_reference(inp.clone(), False)
+    if layout == "dense":
+        ref_planes = [
+            ref_inp[:48].view(4, 12),
+            ref_inp[48:176].view(4, 32),
+            ref_inp[176:].view(4, 32),
+        ]
+    else:
+        ref_planes = (
+            [ref_inp[:, :3], ref_inp[:, 2:]] if layout == "overlapping" else [ref_inp]
+        )
+    ref_targets = [plane.view(torch.int32) for plane in ref_planes]
+    index = torch.tensor([3], dtype=torch.long, device=flag_gems.device)
+    ref_index = to_reference(index, False)
+
+    for target in ref_targets:
+        target.index_fill_(0, ref_index, 0)
+    for target in targets:
+        result = flag_gems.index_fill_(target, 0, index, 0)
+        assert result is target
+
+    torch.testing.assert_close(to_reference(inp, False), ref_inp, rtol=0, atol=0)
+
+
 INDEX_FILL_BACKWARD_CASES = [((1, 2), 0), ((4, 8), 0), ((2, 3, 5), 2)]
 
 

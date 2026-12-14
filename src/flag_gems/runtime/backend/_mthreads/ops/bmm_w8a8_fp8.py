@@ -365,6 +365,17 @@ def _launch_channel_bmm(a, b, sa, sb, out):
             enable_backend_opt=True,
         )
         return out
+    # Split small channel matrices across more CTAs and consume K in one
+    # tile. Restrict the larger K tile to packed, validated descriptors.
+    if (
+        descriptor
+        and 16 <= m <= 128
+        and 32 <= n <= 128
+        and k in (64, 128, 256)
+        and batch <= 4
+        and out.dtype == torch.bfloat16
+    ):
+        bm, bn, bk, stages, warps = min(32, triton.next_power_of_2(m)), 32, k, 1, 4
     if not descriptor:
         # Keep register/shared-memory use bounded on unvalidated compilers and
         # for dtypes/layouts whose descriptor path is deliberately disabled.

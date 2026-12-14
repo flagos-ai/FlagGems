@@ -275,6 +275,7 @@ def test_bmm_w8a8_fp8(batch, M, N, K, channel_wise, use_out, column_major):
     "batch, M, N, K",
     [
         (2, 16, 32, 64),
+        (2, 128, 128, 256),
         (2, 4, 1024, 4096),
         (1, 8, 1024, 4096),
         (1, 16, 1024, 4096),
