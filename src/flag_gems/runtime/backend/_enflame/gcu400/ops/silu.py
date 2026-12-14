@@ -238,7 +238,7 @@ def silu(self):
 
 
 def silu_backward(grad_output, self):
-    logger.debug("GEMS_ENFLAME SILU_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 SILU_BACKWARD")
     # The flat kernel assumes equal shape and dtype (no broadcasting or
     # mixed-dtype promotion); those cases keep the generic promotion path.
     fast = (
@@ -270,7 +270,7 @@ def silu_backward(grad_output, self):
 
 
 def silu_backward_out(grad_output, self, *, grad_input):
-    logger.debug("GEMS_ENFLAME SILU_BACKWARD_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SILU_BACKWARD_OUT")
     from flag_gems.ops.silu import silu_backward_out as _public
     from flag_gems.utils.shape_utils import broadcast_shapes
 

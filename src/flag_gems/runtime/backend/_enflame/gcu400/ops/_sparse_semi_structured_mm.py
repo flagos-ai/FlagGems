@@ -140,7 +140,7 @@ def sparse_semi_structured_mm_kernel(
 def _sparse_semi_structured_mm(mat1, mat1_meta, mat2, *, out_dtype=None):
     """2:4 semi-structured sparse matmul: pick 2 of every 4 elements by meta and accumulate with the matching mat2
     rows."""
-    logger.debug("GEMS_ENFLAME SPARSE_SEMI_STRUCTURED_MM")
+    logger.debug("GEMS_ENFLAME_GCU400 SPARSE_SEMI_STRUCTURED_MM")
     M, K4, N = mat1.shape[0], mat1_meta.shape[1], mat2.shape[1]
     assert mat1.shape == (M, 4 * K4), "mat1 shape mismatch"
     assert mat2.shape == (4 * K4, N), "mat2 shape mismatch"

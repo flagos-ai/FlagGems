@@ -256,7 +256,7 @@ def fmax(a, b):
 
 
 def fmax_out(a, b, out):
-    logger.debug("GEMS_ENFLAME FMAX_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 FMAX_OUT")
     a_c, b_c, out_dtype, compute_dtype = _prepare_inputs(a, b, out=out)
     out_shape = a_c.shape
     if tuple(out.shape) != tuple(out_shape):

@@ -420,7 +420,7 @@ def min(inp):
 
 
 def min_dim(inp, dim=None, keepdim=False):
-    logger.debug("GEMS_ENFLAME MIN_DIM")
+    logger.debug("GEMS_ENFLAME_GCU400 MIN_DIM")
 
     if torch.is_grad_enabled() and inp.requires_grad and inp.is_floating_point():
         values, indices = MinDimFunction.apply(inp, dim, keepdim)

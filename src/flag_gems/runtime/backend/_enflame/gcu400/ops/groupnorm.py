@@ -508,7 +508,7 @@ def _contiguous_copy(tensor):
 
 
 def group_norm(input, weight, bias, N, C, HxW, group, eps=1e-05):
-    logger.debug("GEMS_ENFLAME GROUP_NORM")
+    logger.debug("GEMS_ENFLAME_GCU400 GROUP_NORM")
 
     group_size = triton.cdiv(C, group)
     # Touching .contiguous() unconditionally costs one host dispatch per tensor,
@@ -553,7 +553,7 @@ def group_norm(input, weight, bias, N, C, HxW, group, eps=1e-05):
 def group_norm_backward(
     grad_out, input, mean, rstd, weight, N, C, HxW, group, output_mask
 ):
-    logger.debug("GEMS_ENFLAME GROUP_NORM_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 GROUP_NORM_BACKWARD")
 
     if not any(output_mask):
         return None, None, None

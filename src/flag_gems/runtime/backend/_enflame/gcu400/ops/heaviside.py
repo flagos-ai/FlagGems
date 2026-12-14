@@ -39,6 +39,6 @@ def heaviside(input, values):
 
 
 def heaviside_out(input, values, out):
-    logger.debug("GEMS_ENFLAME HEAVISIDE_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 HEAVISIDE_OUT")
     heaviside_func(input, values, out0=out)
     return out

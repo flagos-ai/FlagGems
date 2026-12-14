@@ -804,7 +804,7 @@ def linalg_lu_factor_ex_backward(grad, LU, pivots, *, pivot=True):
     if grad is None:
         return None
 
-    logger.debug("GEMS_ENFLAME LINALG_LU_FACTOR_EX_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_LU_FACTOR_EX_BACKWARD")
     LU = LU.contiguous()
     grad = grad.contiguous()
     *batch_shape, m, n = LU.shape
@@ -1069,7 +1069,7 @@ def linalg_lu_factor_ex_out(
     info=None,
     out=None,
 ):
-    logger.debug("GEMS_ENFLAME LINALG_LU_FACTOR_EX.OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_LU_FACTOR_EX.OUT")
     _check_linalg_lu_factor_ex_args(pivot, check_errors)
     lu_out, pivots_out, info_out = _resolve_linalg_lu_factor_ex_out_args(
         LU, pivots, info, out

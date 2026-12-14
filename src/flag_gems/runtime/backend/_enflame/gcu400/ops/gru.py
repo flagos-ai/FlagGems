@@ -1297,7 +1297,7 @@ def gru_data(
     train=False,
     bidirectional=False,
 ):
-    logger.debug("GEMS_ENFLAME GRU_DATA")
+    logger.debug("GEMS_ENFLAME_GCU400 GRU_DATA")
     if data.dim() != 2:
         raise RuntimeError("gru.data: packed data must have 2 dimensions")
     if batch_sizes.dim() != 1:

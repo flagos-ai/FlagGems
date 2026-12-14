@@ -227,7 +227,7 @@ def mean_kernel_dim_mid(
 
 
 def mean_dim(x, dim, keepdim=False, *, dtype=None):
-    logger.debug("GEMS_ENFLAME MEAN_DIM")
+    logger.debug("GEMS_ENFLAME_GCU300 MEAN_DIM")
     if not x.is_contiguous():
         x = x.contiguous()
     return_dtype = x.dtype

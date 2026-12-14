@@ -126,7 +126,7 @@ def _make_per_channel_quantized_tensor(
     Returns:
         torch.Tensor: Quantized tensor whose ``int_repr()`` equals ``self``.
     """
-    logger.debug("GEMS_ENFLAME MAKE_PER_CHANNEL_QUANTIZED_TENSOR")
+    logger.debug("GEMS_ENFLAME_GCU400 MAKE_PER_CHANNEL_QUANTIZED_TENSOR")
     dt = self.dtype
     qdtype = _QDTYPE.get(dt)
     if qdtype is None:

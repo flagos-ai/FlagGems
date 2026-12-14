@@ -988,7 +988,7 @@ def _histogramdd_from_bin_cts_impl(
     self, bins, *, range=None, weight=None, density=False, out=None
 ):
     """Shared implementation for the base and ``.out`` ATen variants."""
-    logger.debug("GEMS_ENFLAME _HISTOGRAMDD_FROM_BIN_CTS")
+    logger.debug("GEMS_ENFLAME_GCU400 _HISTOGRAMDD_FROM_BIN_CTS")
 
     if self.ndim < 2:
         raise RuntimeError(

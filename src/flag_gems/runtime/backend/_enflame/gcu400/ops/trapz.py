@@ -318,7 +318,7 @@ class TrapzOp(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, y, dx, dim):
-        logger.debug("GEMS_ENFLAME TRAPEZOID_DX")
+        logger.debug("GEMS_ENFLAME_GCU400 TRAPEZOID_DX")
 
         dim = _normalize_dim(dim, y.ndim)
         shape = y.shape

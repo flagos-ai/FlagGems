@@ -760,7 +760,7 @@ def linalg_lu_solve_backward(grad, LU, pivots, X, need_lu, need_b, *, adjoint=Fa
     ``linalg_lu_solve_backward.py``; both are launched here, directly on the
     backward path of ``_LinalgLuSolveBackward``.
     """
-    logger.debug("GEMS_ENFLAME LINALG_LU_SOLVE_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_LU_SOLVE_BACKWARD")
 
     if grad is None or grad.numel() == 0 or LU.numel() == 0 or X.numel() == 0:
         grad_lu = torch.zeros_like(LU) if need_lu else None

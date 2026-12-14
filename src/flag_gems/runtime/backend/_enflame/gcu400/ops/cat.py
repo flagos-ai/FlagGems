@@ -265,7 +265,7 @@ def cat_out(
     *,
     out: torch.Tensor,
 ) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME CAT_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 CAT_OUT")
     A = list(A)
     from flag_gems.ops.cat import _needs_graph_op
 
@@ -329,7 +329,7 @@ def cat_out(
 def _cat_forward(
     A: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]], dim: int = 0
 ) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME CAT")
+    logger.debug("GEMS_ENFLAME_GCU400 CAT")
     A = list(A)
     from .cat__opt import try_fast_cat as _try_fast_cat
 

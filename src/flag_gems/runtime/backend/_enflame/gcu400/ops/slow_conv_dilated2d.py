@@ -1198,7 +1198,7 @@ def slow_conv_dilated2d_out(
     an extra full-size device copy.  Registering the overload lets the kernel
     write the destination directly.
     """
-    logger.debug("GEMS_ENFLAME SLOW_CONV_DILATED2D_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SLOW_CONV_DILATED2D_OUT")
     return _run(self, weight, kernel_size, bias, stride, padding, dilation, out)
 
 

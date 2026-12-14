@@ -246,7 +246,7 @@ def gcd(self, other, *, out=None):
 
 
 def gcd_out(self, other, *, out=None):
-    logger.debug("GEMS_ENFLAME GCD_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 GCD_OUT")
     if out is None:
         return gcd(self, other)
     return gcd(self, other, out=out)

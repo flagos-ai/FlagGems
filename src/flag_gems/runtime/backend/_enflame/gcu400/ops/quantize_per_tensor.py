@@ -1184,7 +1184,7 @@ def quantize_per_tensor(a, scale, zero_point, dtype):
 
 
 def quantize_per_tensor_out(a, scale, zero_point, dtype, *, out=None):
-    logger.debug("GEMS_ENFLAME QUANTIZE_PER_TENSOR_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 QUANTIZE_PER_TENSOR_OUT")
     _check_zero_point_range(zero_point, dtype)
     if out is None:
         raise RuntimeError("quantize_per_tensor.out: argument 'out' is required")

@@ -3423,7 +3423,7 @@ def _validate_out(input, out):
 
 def linalg_matrix_rank_tol(input, tol, hermitian=False):
     """NumPy-compatible legacy overload where tol is an absolute tolerance."""
-    logger.debug("GEMS_ENFLAME LINALG_MATRIX_RANK_TOL")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_MATRIX_RANK_TOL")
     return linalg_matrix_rank(input, atol=tol, rtol=0.0, hermitian=hermitian)
 
 
@@ -3456,7 +3456,7 @@ def _copy_rank_to_out(input, result, out):
 
 
 def linalg_matrix_rank_out(input, *, atol=None, rtol=None, hermitian=False, out=None):
-    logger.debug("GEMS_ENFLAME LINALG_MATRIX_RANK_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_MATRIX_RANK_OUT")
     _check_input(input, hermitian)
     out = _validate_out(input, out)
     # Always count into an internal int32 buffer and cast into ``out``: the
@@ -3466,6 +3466,6 @@ def linalg_matrix_rank_out(input, *, atol=None, rtol=None, hermitian=False, out=
 
 
 def linalg_matrix_rank_tol_out(input, tol, hermitian=False, *, out=None):
-    logger.debug("GEMS_ENFLAME LINALG_MATRIX_RANK_TOL_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_MATRIX_RANK_TOL_OUT")
     result = linalg_matrix_rank_tol(input, tol, hermitian)
     return _copy_rank_to_out(input, result, out)

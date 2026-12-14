@@ -281,7 +281,7 @@ def matrix_power(A, n):
 
 
 def matrix_power_out(A, n, *, out):
-    logger.debug("GEMS_ENFLAME MATRIX_POWER_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 MATRIX_POWER_OUT")
     _validate_matrix_power_args(A)
 
     if _dest_writable(out, A):

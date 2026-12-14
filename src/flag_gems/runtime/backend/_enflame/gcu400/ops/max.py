@@ -273,7 +273,7 @@ def _reduction_cap(inp):
 
 
 def max_dim(inp, dim=None, keepdim=False):
-    logger.debug("GEMS_ENFLAME MAX_DIM")
+    logger.debug("GEMS_ENFLAME_GCU400 MAX_DIM")
 
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
     if torch.is_grad_enabled() and inp.requires_grad:
@@ -606,7 +606,7 @@ def max_backward(grad_output, self, result, indices, dim):
     Inputs above the int32 offset range, and float64 inputs, keep the generic
     implementation; those shapes are beyond what GCU400 runs anyway.
     """
-    logger.debug("GEMS_ENFLAME MAX_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 MAX_BACKWARD")
     outer, reduction, inner = _backward_geometry(self, dim)
     if self.numel() == 0:
         return torch.empty(self.shape, dtype=self.dtype, device=self.device)
@@ -671,7 +671,7 @@ def evenly_distribute_backward(grad_output, self, result):
     the count is exactly the number of matched elements. The count is accumulated
     with an atomic add, which keeps both launches on a capped grid.
     """
-    logger.debug("GEMS_ENFLAME EVENLY_DISTRIBUTE_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 EVENLY_DISTRIBUTE_BACKWARD")
     inp = self if self.is_contiguous() else self.contiguous()
     n_elements = inp.numel()
     out = torch.empty_like(inp)

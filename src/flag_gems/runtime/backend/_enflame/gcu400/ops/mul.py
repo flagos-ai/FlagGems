@@ -1755,7 +1755,7 @@ def mul_backward(
     grad_input_mask=(True, True),
 ):
     """Compute both tensor-input gradients with one fused Triton launch."""
-    logger.debug("GEMS_ENFLAME MUL_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 MUL_BACKWARD")
     if not (input.device == other.device == grad_output.device):
         raise RuntimeError("mul_backward tensors must share one device")
     if len(grad_input_mask) != 2:

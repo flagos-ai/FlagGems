@@ -276,7 +276,7 @@ def _amax_strided_launch(inp, out, I, K, J):  # noqa: E741
 
 
 def _amax_forward(inp, dim=None, keepdim=False):
-    logger.debug("GEMS_ENFLAME AMAX")
+    logger.debug("GEMS_ENFLAME_GCU400 AMAX")
     if isinstance(dim, int):
         dim = [dim]
     ndim = inp.ndim
