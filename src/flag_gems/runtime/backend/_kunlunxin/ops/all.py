@@ -742,7 +742,7 @@ def _per_row_all(inp, M, N, out_shape):
     src_ok = inp.dtype in (torch.float16, torch.float32, torch.bfloat16, torch.bool)
     # The descriptor path needs a full minimum column tile. Let the
     # pointer kernels handle shorter rows instead of shrinking it below 8.
-    src = inp if (inp.is_contiguous() and N >= 8 and src_ok) else None
+    src = inp if inp.ndim == 2 and inp.is_contiguous() and N >= 8 and src_ok else None
     if _TLE_MIN_AVAILABLE and src is not None and key not in _TLE_MIN_FAILED:
         try:
             out = _tle_min_row(src, M, N)
@@ -818,8 +818,9 @@ def all_dims(inp, dim=None, keepdim=False):
     if M == 1:
         return all(inp).reshape(shape)
 
-    # Keep the descriptor and the pointer path on the same logical [M, N].
-    source = dim_compress(inp, dims).reshape(M, N)
+    # A logical flatten must not opt a higher-rank input into the 2-D
+    # descriptor launch. The pointer kernels already index M x N linearly.
+    source = dim_compress(inp, dims)
     if dtype == torch.uint8 or (
         source.dtype == torch.bool and (N < 8 or source.storage_offset() % 4)
     ):
