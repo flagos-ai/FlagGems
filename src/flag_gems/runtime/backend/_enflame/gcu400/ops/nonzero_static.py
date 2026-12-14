@@ -654,7 +654,7 @@ def _nonzero_static_impl(
 
 
 def nonzero_static(input: torch.Tensor, *, size: int, fill_value: int = -1):
-    logger.debug("GEMS_ENFLAME NONZERO_STATIC")
+    logger.debug("GEMS_ENFLAME_GCU400 NONZERO_STATIC")
     return _nonzero_static_impl(input, size=size, fill_value=fill_value)
 
 

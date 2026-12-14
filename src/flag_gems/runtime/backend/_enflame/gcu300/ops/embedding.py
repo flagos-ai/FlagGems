@@ -55,7 +55,7 @@ def embedding(weight, indices, padding_idx=-1, scale_grad_by_freq=False, sparse=
         indices = indices.to(torch.int32)
     if weight.dtype == torch.float64:
         weight = weight.to(torch.float32)
-    logger.debug("GEMS_ENFLAME EMBEDDING")
+    logger.debug("GEMS_ENFLAME_GCU300 EMBEDDING")
     assert not sparse, "Currently do not support sparse format"
 
     if weight.dtype == torch.int64:

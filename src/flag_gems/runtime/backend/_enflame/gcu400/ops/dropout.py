@@ -174,7 +174,7 @@ def _choose_block(n):
 
 
 def dropout(input, p, train=True):
-    logger.debug("GEMS_ENFLAME NATIVE_DROPOUT_FORWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 DROPOUT")
     if not train or p == 0:
         out = input.clone()
         mask = torch.ones_like(input, dtype=torch.bool)

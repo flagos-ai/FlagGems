@@ -110,7 +110,7 @@ def sparse_coo_tensor_with_dims_and_tensors(
     is_coalesced=None,
 ):
     """Build a sparse COO tensor from explicit indices and values."""
-    logger.debug("GEMS_ENFLAMESPARSE_COO_TENSOR_WITH_DIMS_AND_TENSORS")
+    logger.debug("GEMS_ENFLAME_GCU400 SPARSE_COO_TENSOR_WITH_DIMS_AND_TENSORS")
     if layout is not None and layout is not _SPARSE_COO:
         raise RuntimeError(
             "_sparse_coo_tensor_with_dims_and_tensors expected sparse_coo "

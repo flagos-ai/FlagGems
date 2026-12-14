@@ -35,7 +35,7 @@ def _vecdot_kernel(
 def linalg_vecdot(x, y, dim=-1):
     # Fast path: dim=-1, same shape, already contiguous, no half-precision
     # The benchmark (and most real use cases) hit this path
-    logger.debug("GEMS_ENFLAME LINALG_VECDOT")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_VECDOT")
     if (
         dim == -1
         and x.is_contiguous()

@@ -438,7 +438,7 @@ def _replication_pad2d_backward_impl(
 
 
 def replication_pad2d_backward(grad_output, self, padding):
-    logger.debug("GEMS_ENFLAME REPLICATION_PAD2D_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 REPLICATION_PAD2D_BACKWARD")
     return _replication_pad2d_backward_impl(grad_output, self, padding)
 
 
