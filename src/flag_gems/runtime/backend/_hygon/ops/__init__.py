@@ -408,10 +408,6 @@ from .special_shifted_chebyshev_polynomial_v import (
     special_shifted_chebyshev_polynomial_v,
 )
 from .split_with_sizes_copy import split_with_sizes_copy
-from .swiglu import swiglu as swiglu
-from .swiglu import (
-    try_swiglu_with_activation_rounding_ as try_swiglu_with_activation_rounding_,
-)
 from .thnn_fused_gru_cell_backward import (
     _thnn_fused_gru_cell_backward,
     _thnn_fused_gru_cell_backward_out,
