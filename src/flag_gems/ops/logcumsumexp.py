@@ -161,7 +161,9 @@ def logcumsumexp_wrapper(inp, dim=1, dtype=None, out=None):
 # per-call autotune bookkeeping, which is measurable at the smallest shapes.
 def _backward_launch_config(n, itemsize):
     """Pick ``(BLOCK, num_warps)`` for a row of ``n`` elements."""
-    if n <= 64:
+    # Ascend stages the affine scan in UB, including the carry and tail.
+    # Bound its working set independently of the row length.
+    if device == "npu" or n <= 64:
         return 256, 2
     if n <= 256:
         return 512, 4
@@ -336,6 +338,14 @@ def logcumsumexp_backward(grad_output, inp, out, dim):
         return grad_output.contiguous().clone()
 
     dim = dim % inp.ndim
+    restore_dim = None
+    if device == "npu" and dim != inp.ndim - 1:
+        # Use the same dense scan rows as the forward pass.
+        restore_dim = dim
+        grad_output = grad_output.movedim(dim, -1)
+        inp = inp.movedim(dim, -1)
+        out = out.movedim(dim, -1)
+        dim = inp.ndim - 1
     shape = inp.shape
     M = 1
     for i in range(dim):
@@ -377,6 +387,8 @@ def logcumsumexp_backward(grad_output, inp, out, dim):
             VEC=vec if aligned else 1,
             num_warps=num_warps,
         )
+    if restore_dim is not None:
+        return grad_in.movedim(-1, restore_dim).contiguous()
     return grad_in
 
 
