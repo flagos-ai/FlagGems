@@ -74,9 +74,10 @@ def _input_fn_vector_bias_out(b, m, n, k, dtype, device, b_column_major):
 
 @pytest.mark.addmm
 @pytest.mark.op_timeout(9000)
-def test_addmm(monkeypatch):
+def test_addmm():
     bench = base.BlasBenchmark(
         op_name="addmm",
+        hygon_native_cache_flush=True,
         input_fn=_input_fn,
         torch_op=torch.addmm,
         dtypes=consts.FP16_BF16_DTYPES,

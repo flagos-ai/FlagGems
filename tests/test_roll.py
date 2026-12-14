@@ -119,6 +119,123 @@ def test_roll_with_non_dense_input(shape, dtype):
     utils.gems_assert_equal(res_out, ref_out)
 
 
+@pytest.mark.roll_backward
+@pytest.mark.parametrize(
+    "shape,shifts,dims",
+    [
+        ((7, 11), 3, 0),
+        ((4, 5, 6), -2, -1),
+        ((3, 5, 7), (1, -2), (0, 2)),
+        ((3, 5, 7), (2, -1), (1, 1)),
+        ((17,), 5, None),
+    ],
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_roll_backward(shape, shifts, dims, dtype):
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    grad = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp.detach()).requires_grad_()
+    res_inp = inp.detach().requires_grad_()
+
+    ref_out = (
+        torch.roll(ref_inp, shifts, dims)
+        if dims is not None
+        else torch.roll(ref_inp, shifts)
+    )
+    res_out = flag_gems.roll(res_inp, shifts, dims)
+    (ref_grad,) = torch.autograd.grad(ref_out, ref_inp, utils.to_reference(grad))
+    (res_grad,) = torch.autograd.grad(res_out, res_inp, grad)
+    direct_grad = flag_gems.roll_backward(grad, shifts, dims)
+
+    utils.gems_assert_equal(res_grad, ref_grad)
+    utils.gems_assert_equal(direct_grad, ref_grad)
+
+
+@pytest.mark.roll_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_roll_backward_registered_dispatch(dtype):
+    inp = torch.randn((7, 11), dtype=dtype, device=flag_gems.device, requires_grad=True)
+    grad = torch.randn((7, 11), dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp.detach()).requires_grad_()
+    (ref_grad,) = torch.autograd.grad(
+        torch.roll(ref_inp, (2, -3), (0, 1)),
+        ref_inp,
+        utils.to_reference(grad),
+    )
+
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
+    try:
+        flag_gems.only_enable(lib=lib, include=["roll"])
+        out = torch.roll(inp, (2, -3), (0, 1))
+        assert "RollAutogradFunction" in type(out.grad_fn).__name__
+        (res_grad,) = torch.autograd.grad(out, inp, grad)
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
+
+    utils.gems_assert_equal(res_grad, ref_grad)
+
+
+@pytest.mark.roll_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_roll_backward_noncontiguous(dtype):
+    inp = torch.randn((5, 7), dtype=dtype, device=flag_gems.device).t()
+    grad = torch.randn((5, 7), dtype=dtype, device=flag_gems.device).t()
+    ref_inp = utils.to_reference(inp.detach()).requires_grad_()
+    res_inp = inp.detach().requires_grad_()
+
+    (ref_grad,) = torch.autograd.grad(
+        torch.roll(ref_inp, 2, 0), ref_inp, utils.to_reference(grad)
+    )
+    (res_grad,) = torch.autograd.grad(flag_gems.roll(res_inp, 2, 0), res_inp, grad)
+    utils.gems_assert_equal(res_grad, ref_grad)
+
+
+@pytest.mark.roll_backward
+def test_roll_backward_single_kernel():
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame GCU profiler warms up for several seconds before tracing and "
+            "reports device_time_total=0 for every kernel activity, so this "
+            "single-launch assertion cannot observe the backward kernel"
+        )
+    from torch.profiler import ProfilerActivity, profile
+
+    inp = torch.randn(
+        (32, 64), dtype=torch.float32, device=flag_gems.device, requires_grad=True
+    )
+    grad = torch.randn((32, 64), dtype=torch.float32, device=flag_gems.device)
+    out = flag_gems.roll(inp, (3, -5), (0, 1))
+
+    if flag_gems.vendor_name == "ascend":
+        # CUDA profiler activities cannot observe NPU kernel launches.
+        from triton.backends.ascend.testing import KernelMonitor
+
+        launches = []
+        monitor = KernelMonitor()
+        flag_gems.runtime.torch_device_fn.synchronize()
+        monitor.start(lambda event: launches.append((event.name, 1)))
+        try:
+            torch.autograd.grad(out, inp, grad)
+            flag_gems.runtime.torch_device_fn.synchronize()
+        finally:
+            monitor.stop()
+    else:
+        with profile(activities=[ProfilerActivity.CUDA]) as prof:
+            torch.autograd.grad(out, inp, grad)
+            flag_gems.runtime.torch_device_fn.synchronize()
+
+        launches = [
+            (event.key, event.count)
+            for event in prof.key_averages()
+            if event.device_time_total > 0
+        ]
+    kernels = [item for item in launches if "roll" in item[0].lower()]
+    assert len(kernels) == 1 and kernels[0][1] == 1, launches
+    assert sum(count for _, count in launches) == 1, launches
+
+
 @pytest.mark.roll
 @pytest.mark.parametrize(
     "shape,strided,shifts,dims",
@@ -172,3 +289,93 @@ def test_roll_ascend_channels_last(shape, memory_format):
         actual = flag_gems.roll(inp, shifts, dims)
         utils.gems_assert_equal(actual, reference)
         assert actual.stride() == reference.stride()
+
+
+@pytest.mark.roll
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend layout coverage")
+@pytest.mark.parametrize(
+    "shape,memory_format",
+    [((2, 3, 5, 7), torch.channels_last), ((2, 3, 4, 5, 6), torch.channels_last_3d)],
+)
+def test_roll_ascend_conjugate_channels_last(shape, memory_format):
+    host = torch.randn(shape, dtype=torch.complex64).contiguous(
+        memory_format=memory_format
+    )
+    inp = host.to(flag_gems.device).conj()
+    assert inp.is_conj() and inp.is_contiguous(memory_format=memory_format)
+    for shifts, dims in (
+        ((2, -1), (1, 3)),
+        ((1, -1), (1, 1)),
+        ((1, 3), (0, 1)),
+        (0, 1),
+    ):
+        ref = torch.roll(host.conj(), shifts, dims)
+        actual = flag_gems.roll(inp, shifts, dims)
+        assert actual.stride() == ref.stride()
+        assert actual.untyped_storage().data_ptr() != inp.untyped_storage().data_ptr()
+        utils.gems_assert_equal(actual.cpu().resolve_conj(), ref.resolve_conj())
+    utils.gems_assert_equal(inp.cpu().resolve_conj(), host.conj().resolve_conj())
+
+
+@pytest.mark.roll
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend storage coverage")
+def test_roll_ascend_preserves_float_bits():
+    host = torch.tensor(
+        [0, -2147483648, 0x7F800000, -0x00800000, 0x7FC01234, 0x7F7FFFFF],
+        dtype=torch.int32,
+    ).view(torch.float32)
+    inp = host.to(flag_gems.device)
+    actual = flag_gems.roll(inp, -(2**40) + 5)
+    expected = torch.roll(host.view(torch.int32), -(2**40) + 5)
+    utils.gems_assert_equal(actual.cpu().view(torch.int32), expected)
+
+
+@pytest.mark.roll
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend dispatch coverage"
+)
+@pytest.mark.parametrize("shifts,dims", [(5, None), ((2, -3), (0, 1))])
+def test_roll_ascend_registered_forward_backward(shifts, dims):
+    host = torch.randn((7, 19), dtype=torch.float32, requires_grad=True)
+    inp = host.detach().to(flag_gems.device).requires_grad_()
+    host_grad = torch.randn_like(host)
+    kwargs = {"shifts": shifts}
+    if dims is not None:
+        kwargs["dims"] = dims
+    reference = torch.roll(host, **kwargs)
+    (reference_grad,) = torch.autograd.grad(reference, host, host_grad)
+
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
+    try:
+        flag_gems.only_enable(lib=lib, include=["roll"])
+        actual = torch.roll(inp, **kwargs)
+        (actual_grad,) = torch.autograd.grad(actual, inp, host_grad.to(inp.device))
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
+
+    utils.gems_assert_equal(actual, reference)
+    utils.gems_assert_equal(actual_grad, reference_grad)
+
+
+@pytest.mark.roll
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend tile boundaries")
+@pytest.mark.parametrize(
+    "shape,step,shifts,dims",
+    [
+        ((2049, 8193), 1, -113, None),
+        ((1025, 63), 1, (3, -5), (0, 1)),
+        ((101, 127), 2, -7, 0),
+        ((101, 129), 3, 5, 0),
+    ],
+)
+def test_roll_ascend_tile_boundaries(shape, step, shifts, dims):
+    host = torch.randint(-32768, 32768, shape, dtype=torch.int16)
+    inp = host.to(flag_gems.device)[::step]
+    reference = torch.roll(host[::step], shifts, dims if dims is not None else ())
+    actual = flag_gems.roll(inp, shifts, dims)
+    utils.gems_assert_equal(actual, reference)
+    utils.gems_assert_equal(inp, host[::step])
+    assert actual.stride() == reference.stride()
+    assert actual.untyped_storage().data_ptr() != inp.untyped_storage().data_ptr()

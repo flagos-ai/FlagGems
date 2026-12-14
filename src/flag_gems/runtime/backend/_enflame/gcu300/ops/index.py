@@ -429,7 +429,7 @@ _index_func = IndexFunction()
 
 
 def index(inp, indices):
-    logger.debug("GEMS_ENFLAME INDEX")
+    logger.debug("GEMS_ENFLAME_GCU300 INDEX")
     original_indices = list(indices)  # Save original indices for later checks
     indices = list(indices)
 

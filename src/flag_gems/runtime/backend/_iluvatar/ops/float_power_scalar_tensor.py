@@ -22,12 +22,15 @@ fp32; the transcendental itself is evaluated on the fp32 datapath and only the
 result is widened to the required float64 output.
 """
 
+import logging
 import struct
 
 import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
+
+logger = logging.getLogger(__name__)
 
 _POW = libdevice.pow
 
@@ -93,6 +96,7 @@ def _launch_geometry(n):
 
 
 def float_power_scalar_tensor(A, exponent):
+    logger.debug("GEMS_ILUVATAR FLOAT_POWER_SCALAR_TENSOR")
     out = torch.empty(exponent.shape, dtype=torch.float64, device=exponent.device)
     n = exponent.numel()
     if n == 0:

@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import logging
+from functools import lru_cache
+from math import gcd
 
 import torch
 import triton
@@ -21,321 +23,292 @@ import triton.language as tl
 from flag_gems.ops.roll import _as_tuple, _canonicalize_dim, validate_inputs
 from flag_gems.runtime import torch_device_fn
 
-from ..utils import CORE_NUM
-
 logger = logging.getLogger(__name__)
 
-
-@triton.jit(do_not_specialize=["n", "shift"])
-def _roll_flat_kernel(src, dst, n, shift, BLOCK: tl.constexpr, WIDE: tl.constexpr):
-    if WIDE:
-        n = n.to(tl.int64)
-    lanes = tl.arange(0, BLOCK)
-    for tile in range(tl.program_id(0), tl.cdiv(n, BLOCK), tl.num_programs(0)):
-        if WIDE:
-            tile = tile.to(tl.int64)
-        start = tile * BLOCK
-        source = start - shift
-        source = tl.where(source < 0, source + n, source)
-        count = tl.minimum(BLOCK, n - start)
-        first_count = tl.minimum(count, n - source)
-        first_mask = lanes < first_count
-        first = tl.load(src + source + lanes, first_mask, other=0)
-        tl.store(dst + start + lanes, first, first_mask)
-        if first_count < count:
-            # Only a tile whose valid span crosses the wrap needs a second copy.
-            second_mask = lanes < count - first_count
-            second = tl.load(src + lanes, second_mask, other=0)
-            tl.store(dst + start + first_count + lanes, second, second_mask)
+# Ascend tiles have a 32-byte transfer granularity. Limit each data tile to
+# 16 KiB to leave UB space for the two source spans of a wrapping tile.
+_DMA_BYTES = 32
+_TILE_BYTES = 16 * 1024
+# FlagTree specializes the leaves of runtime tuples even when the parameter
+# is marked do_not_specialize. Encode leaves as odd i64s unequal to one.
+_METADATA_BIAS = tl.constexpr((1 << 33) + 3)
 
 
-@triton.jit(do_not_specialize=["n", "shift"])
-def _roll_flat_chunk_kernel(src, dst, n, shift, BLOCK: tl.constexpr):
-    tiles = n // BLOCK
-    pid = tl.program_id(0)
-    chunk = tl.cdiv(tiles, tl.num_programs(0))
-    lane = tl.arange(0, BLOCK)
-    for tile in range(pid * chunk, tl.minimum(tiles, (pid + 1) * chunk)):
-        start = tile * BLOCK
-        if tile == 0:
-            prefix_mask = lane < shift
-            prefix = tl.load(src + n - shift + lane, prefix_mask, other=0)
-            tl.store(dst + lane, prefix, prefix_mask)
-            suffix_mask = lane < BLOCK - shift
-            suffix = tl.load(src + lane, suffix_mask, other=0)
-            tl.store(dst + shift + lane, suffix, suffix_mask)
-        else:
-            value = tl.load(src + start - shift + lane)
-            tl.store(dst + start + lane, value)
-
-
-def _runtime_tuple(values):
-    # FlagTree specializes tuple members even when the outer argument is
-    # marked do_not_specialize. Odd values above one avoid those value and
-    # alignment specializations. Geometry and normalized shifts are nonnegative.
-    return tuple((value << 1) + 3 for value in values)
-
-
-@triton.jit
-def _runtime_value(encoded):
-    return (encoded >> 1) - 1
-
-
-@triton.jit(do_not_specialize=["n", "axes"])
-def _roll_contiguous_kernel(
+@triton.jit(
+    do_not_specialize=[
+        "plane",
+        "wrap",
+        "tiles_per_plane",
+        "tiles",
+        "tiles_per_group",
+        "groups_per_core",
+        "extra_groups",
+    ],
+    do_not_specialize_on_alignment=["src"],
+)
+def _roll_dense(
     src,
     dst,
-    n,
-    axes,
-    BLOCK: tl.constexpr,
-    MOVES_IN_BLOCK: tl.constexpr,
-    WIDE: tl.constexpr,
-):
-    if WIDE:
-        n = n.to(tl.int64)
-    lanes = tl.arange(0, BLOCK)
-    for tile in range(tl.program_id(0), tl.cdiv(n, BLOCK), tl.num_programs(0)):
-        if WIDE:
-            tile = tile.to(tl.int64)
-        start = tile * BLOCK
-        index = start + lanes
-        # A tile that divides every rolled stride has a single displacement.
-        coordinate_base = index if MOVES_IN_BLOCK else start
-        source = coordinate_base
-        for axis in tl.static_range(len(axes)):
-            size, stride, shift = axes[axis]
-            size = _runtime_value(size)
-            stride = _runtime_value(stride)
-            shift = _runtime_value(shift)
-            coord = coordinate_base // stride % size
-            source += tl.where(coord < shift, size - shift, -shift) * stride
-        offsets = source if MOVES_IN_BLOCK else source + lanes
-        values = tl.load(src + offsets, index < n, other=0)
-        tl.store(dst + index, values, index < n)
-
-
-@triton.jit(do_not_specialize=["n", "axes", "row_size", "column_shift"])
-def _roll_last_axis_kernel(
-    src,
-    dst,
-    n,
-    axes,
-    row_size,
-    column_shift,
+    plane: tl.int64,
+    wrap: tl.int64,
+    tiles_per_plane,
+    tiles,
+    tiles_per_group,
+    groups_per_core,
+    extra_groups,
+    # Shifted outer axes only. Strides count storage words.
+    # Each (size, stride, shift) leaf is bias + 2*v, an odd i64 other
+    # than 1 to prevent FlagTree tuple specialization on values/alignment.
+    outer_axes,
     BLOCK: tl.constexpr,
     WIDE: tl.constexpr,
 ):
-    if WIDE:
-        n = n.to(tl.int64)
+    index_ty: tl.constexpr = tl.int64 if WIDE else tl.int32
+    # Use one scalar ABI across the sign boundary, then narrow local indexing.
+    plane = plane.to(index_ty)
+    wrap = wrap.to(index_ty)
+    pid = tl.program_id(0).to(index_ty)
+    start = (pid * groups_per_core + tl.minimum(pid, extra_groups)) * tiles_per_group
+    owned = (groups_per_core + (pid < extra_groups)) * tiles_per_group
+    end = start + tl.minimum(owned, tiles - start)
     lanes = tl.arange(0, BLOCK)
-    if WIDE:
-        row_size = row_size.to(tl.int64)
-    tiles_per_row = row_size // BLOCK
-    for tile in tl.range(
-        tl.program_id(0), n // BLOCK, tl.num_programs(0), num_stages=1
-    ):
-        if WIDE:
-            tile = tile.to(tl.int64)
-        row = tile // tiles_per_row
-        col_start = (tile % tiles_per_row) * BLOCK
-        row_start = row * row_size
-        start = row_start + col_start
-        source_row = row_start
-        for axis in tl.static_range(len(axes)):
-            size, stride, shift = axes[axis]
-            size = _runtime_value(size)
-            stride = _runtime_value(stride)
-            shift = _runtime_value(shift)
-            coord = row_start // stride % size
-            source_row += tl.where(coord < shift, size - shift, -shift) * stride
-        source_col = col_start - column_shift
-        source_col = tl.where(source_col < 0, source_col + row_size, source_col)
-        first_count = tl.minimum(BLOCK, row_size - source_col)
-        first_mask = lanes < first_count
-        first = tl.load(src + source_row + source_col + lanes, first_mask, other=0)
-        tl.store(dst + start + lanes, first, first_mask)
-        if first_count < BLOCK:
-            second_mask = lanes < BLOCK - first_count
-            second = tl.load(src + source_row + lanes, second_mask, other=0)
-            tl.store(dst + start + first_count + lanes, second, second_mask)
-
-
-@triton.jit(do_not_specialize=["n", "axes", "plane", "wrap"])
-def _roll_suffix_kernel(
-    src,
-    dst,
-    n,
-    axes,
-    plane,
-    wrap,
-    BLOCK: tl.constexpr,
-    WIDE: tl.constexpr,
-):
-    if WIDE:
-        n = n.to(tl.int64)
-        plane = plane.to(tl.int64)
-        wrap = wrap.to(tl.int64)
-    first_tiles = tl.cdiv(wrap, BLOCK)
-    last_tiles = tl.cdiv(plane - wrap, BLOCK)
-    tiles_per_plane = first_tiles + last_tiles
-    tile_count = (n // plane) * tiles_per_plane
-    pid = tl.program_id(0)
-    chunk = tl.cdiv(tile_count, tl.num_programs(0))
-    lanes = tl.arange(0, BLOCK)
-    for tile in range(pid * chunk, tl.minimum(tile_count, (pid + 1) * chunk)):
-        if WIDE:
-            tile = tile.to(tl.int64)
+    for tile in tl.range(start, end, num_stages=1):
         base = (tile // tiles_per_plane) * plane
-        source_base = base
-        for axis in tl.static_range(len(axes)):
-            size, stride, shift = axes[axis]
-            size = _runtime_value(size)
-            stride = _runtime_value(stride)
-            shift = _runtime_value(shift)
-            coord = base // stride % size
-            source_base += tl.where(coord < shift, size - shift, -shift) * stride
-        local_tile = tile % tiles_per_plane
-        first = local_tile < first_tiles
-        start = tl.where(
-            first, local_tile * BLOCK, wrap + (local_tile - first_tiles) * BLOCK
-        )
-        source = tl.where(first, start + plane - wrap, start - wrap)
-        if wrap % BLOCK == 0 and (plane - wrap) % BLOCK == 0:
-            values = tl.load(src + source_base + source + lanes)
-            tl.store(dst + base + start + lanes, values)
-        else:
-            valid = lanes < tl.where(first, wrap, plane) - start
-            values = tl.load(src + source_base + source + lanes, valid, other=0)
-            tl.store(dst + base + start + lanes, values, valid)
+        col = (tile % tiles_per_plane) * BLOCK
+        src_base = base
+        for axis in tl.static_range(len(outer_axes)):
+            encoded_size, encoded_stride, encoded_shift = outer_axes[axis]
+            size = ((encoded_size - _METADATA_BIAS) >> 1).to(index_ty)
+            stride = ((encoded_stride - _METADATA_BIAS) >> 1).to(index_ty)
+            shift = ((encoded_shift - _METADATA_BIAS) >> 1).to(index_ty)
+            coordinate = base // stride % size
+            src_base += tl.where(coordinate < shift, size - shift, -shift) * stride
 
-
-@triton.jit(do_not_specialize=["n", "flat_shift", "shape", "strides", "axis_shifts"])
-def _roll_strided_kernel(
-    src,
-    dst,
-    n,
-    flat_shift,
-    shape,
-    strides,
-    axis_shifts,
-    WORDS: tl.constexpr,
-    BLOCK: tl.constexpr,
-    WIDE: tl.constexpr,
-):
-    if WIDE:
-        n = n.to(tl.int64)
-    lanes = tl.arange(0, BLOCK)
-    for tile in range(tl.program_id(0), tl.cdiv(n * WORDS, BLOCK), tl.num_programs(0)):
-        if WIDE:
-            tile = tile.to(tl.int64)
-        index = tile * BLOCK + lanes
-        logical = index // WORDS
-        remaining = logical - flat_shift
-        remaining = tl.where(remaining < 0, remaining + n, remaining)
-        offsets = tl.full((BLOCK,), 0, tl.int64 if WIDE else tl.int32)
-        for dim in tl.static_range(len(shape) - 1, -1, -1):
-            size = _runtime_value(shape[dim])
-            shift = _runtime_value(axis_shifts[dim])
-            coordinate = remaining % size
-            coordinate += tl.where(coordinate < shift, size - shift, -shift)
-            offsets += coordinate * _runtime_value(strides[dim])
-            remaining = remaining // size
-        offsets = offsets * WORDS + index % WORDS
-        mask = logical < n
-        tl.store(dst + index, tl.load(src + offsets, mask, other=0), mask)
+        source = col - wrap
+        source = tl.where(source < 0, source + plane, source)
+        count = tl.minimum(BLOCK, plane - col)
+        first_count = tl.minimum(count, plane - source)
+        values = tl.load(src + src_base + source + lanes, lanes < first_count, other=0)
+        if first_count < count:
+            tail = tl.load(
+                src + src_base + lanes - first_count,
+                (lanes >= first_count) & (lanes < count),
+                other=0,
+            )
+            values = tl.where(lanes < first_count, values, tail)
+        tl.store(dst + base + col + lanes, values, lanes < count)
 
 
 @triton.jit(
     do_not_specialize=[
         "rows",
-        "row_shift",
-        "shape",
-        "strides",
-        "axis_shifts",
         "row_size",
-    ]
+        "row_shift",
+        "tiles_per_row",
+        "tiles",
+        "group",
+    ],
+    do_not_specialize_on_alignment=["src"],
 )
-def _roll_strided_rows_kernel(
+def _roll_rows(
     src,
     dst,
-    rows,
-    row_shift,
-    shape,
-    strides,
-    axis_shifts,
+    rows: tl.int64,
+    row_size: tl.int64,
+    row_shift: tl.int64,
+    tiles_per_row,
+    tiles,
+    group,
+    # Prefix axes only. Strides count elements before packing.
+    # Each (size, stride, shift) leaf is bias + 2*v, an odd i64 other
+    # than 1 to prevent FlagTree tuple specialization on values/alignment.
+    axes,
     WORDS: tl.constexpr,
-    row_size,
     BLOCK: tl.constexpr,
     WIDE: tl.constexpr,
 ):
-    if WIDE:
-        rows = rows.to(tl.int64)
-        row_size = row_size.to(tl.int64)
-    tiles_per_row = tl.cdiv(row_size, BLOCK)
+    index_ty: tl.constexpr = tl.int64 if WIDE else tl.int32
+    rows = rows.to(index_ty)
+    row_size = row_size.to(index_ty)
+    row_shift = row_shift.to(index_ty)
     lanes = tl.arange(0, BLOCK)
-    for tile in range(tl.program_id(0), rows * tiles_per_row, tl.num_programs(0)):
-        row = tile // tiles_per_row
-        col = (tile % tiles_per_row) * BLOCK + lanes
-        remaining = row - row_shift
-        remaining = tl.where(remaining < 0, remaining + rows, remaining)
-        source = row * 0
-        for dim in tl.static_range(len(shape) - 1, -1, -1):
-            size = _runtime_value(shape[dim])
-            shift = _runtime_value(axis_shifts[dim])
+    start = tl.program_id(0).to(index_ty) * group
+    for base in range(start, tiles, tl.num_programs(0) * group):
+        for tile in range(base, tl.minimum(base + group, tiles)):
+            row = tile // tiles_per_row
+            col = (tile % tiles_per_row) * BLOCK + lanes
+            remaining = row - row_shift
+            remaining = tl.where(remaining < 0, remaining + rows, remaining)
+            source = row * 0
+            for axis in tl.static_range(len(axes) - 1, -1, -1):
+                encoded_size, encoded_stride, encoded_shift = axes[axis]
+                size = ((encoded_size - _METADATA_BIAS) >> 1).to(index_ty)
+                stride = ((encoded_stride - _METADATA_BIAS) >> 1).to(index_ty)
+                shift = ((encoded_shift - _METADATA_BIAS) >> 1).to(index_ty)
+                coordinate = remaining % size
+                coordinate += tl.where(coordinate < shift, size - shift, -shift)
+                source += coordinate * stride
+                remaining = remaining // size
+            mask = col < row_size
+            values = tl.load(src + source * WORDS + col, mask, other=0)
+            tl.store(dst + row * row_size + col, values, mask)
+
+
+@triton.jit(
+    do_not_specialize=["n", "flat_shift", "tiles"],
+    do_not_specialize_on_alignment=["src"],
+)
+def _roll_strided(
+    src,
+    dst,
+    n: tl.int64,
+    flat_shift: tl.int64,
+    tiles,
+    # All non-singleton axes. Strides count input elements.
+    # Each (size, stride, shift) leaf is bias + 2*v, an odd i64 other
+    # than 1 to prevent FlagTree tuple specialization on values/alignment.
+    axes,
+    WORDS: tl.constexpr,
+    BLOCK: tl.constexpr,
+    WIDE: tl.constexpr,
+):
+    index_ty: tl.constexpr = tl.int64 if WIDE else tl.int32
+    n = n.to(index_ty)
+    flat_shift = flat_shift.to(index_ty)
+    lanes = tl.arange(0, BLOCK)
+    for tile in range(tl.program_id(0).to(index_ty), tiles, tl.num_programs(0)):
+        index = tile * BLOCK + lanes
+        logical = index // WORDS
+        remaining = logical - flat_shift
+        remaining = tl.where(remaining < 0, remaining + n, remaining)
+        offsets = tl.full((BLOCK,), 0, index_ty)
+        for axis in tl.static_range(len(axes) - 1, -1, -1):
+            encoded_size, encoded_stride, encoded_shift = axes[axis]
+            size = ((encoded_size - _METADATA_BIAS) >> 1).to(index_ty)
+            stride = ((encoded_stride - _METADATA_BIAS) >> 1).to(index_ty)
+            shift = ((encoded_shift - _METADATA_BIAS) >> 1).to(index_ty)
             coordinate = remaining % size
             coordinate += tl.where(coordinate < shift, size - shift, -shift)
-            source += coordinate * _runtime_value(strides[dim])
+            offsets += coordinate * stride
             remaining = remaining // size
-        mask = col < row_size
-        values = tl.load(src + source * WORDS + col, mask, other=0)
-        tl.store(dst + row * row_size + col, values, mask)
+        mask = logical < n
+        offsets = offsets * WORDS + index % WORDS
+        tl.store(dst + index, tl.load(src + offsets, mask, other=0), mask)
 
 
-def _launch_strided(src, dst, n, flat_shift, shape, strides, shifts, words, word_bytes):
-    highest = sum((size - 1) * stride for size, stride in zip(shape, strides))
+@lru_cache(maxsize=None)
+def _vector_cores(device_index):
+    return triton.runtime.driver.active.utils.get_device_properties(device_index)[
+        "num_vectorcore"
+    ]
+
+
+def _encode_axes(axes):
+    return tuple(
+        tuple((value << 1) + _METADATA_BIAS.value for value in axis) for axis in axes
+    )
+
+
+def _launch_dense(src, dst, n, flat_shift, axes, words, word_bytes, cores):
+    count = n * words
+    rolled = tuple(
+        (size, stride * words, shift) for size, stride, shift in axes if shift
+    )
+    if rolled:
+        size, stride, shift = rolled[-1]
+        plane, wrap = size * stride, shift * stride
+        outer_axes = rolled[:-1]
+    else:
+        plane, wrap, outer_axes = count, flat_shift * words, ()
+
+    plane_bytes = plane * word_bytes
+    # Use a quarter tile when a full tile cannot fill a wave. Only
+    # cap short planes if a single small tile covers the whole plane.
+    bytes_per_core = count * word_bytes // cores
+    block = 256
+    if plane > block:
+        if bytes_per_core >= _TILE_BYTES:
+            block = _TILE_BYTES // word_bytes
+        elif bytes_per_core >= _TILE_BYTES // 4:
+            block = _TILE_BYTES // (4 * word_bytes)
+    tiles_per_plane = triton.cdiv(plane, block)
+    tiles = (count // plane) * tiles_per_plane
+    # For an unaligned plane, give one core all planes until the next aligned
+    # boundary so stores from different cores never share a transfer unit.
+    alignment = _DMA_BYTES // gcd(plane_bytes, _DMA_BYTES)
+    tiles_per_group = (
+        alignment * tiles_per_plane if plane != count and alignment > 1 else 1
+    )
+    groups = triton.cdiv(tiles, tiles_per_group)
+    grid = min(cores, groups)
+    groups_per_core, extra_groups = divmod(groups, grid)
+    _roll_dense[(grid,)](
+        src,
+        dst,
+        plane,
+        wrap,
+        tiles_per_plane,
+        tiles,
+        tiles_per_group,
+        groups_per_core,
+        extra_groups,
+        _encode_axes(outer_axes),
+        block,
+        count + block + cores >= 2**31,
+    )
+
+
+def _launch_strided(src, dst, n, flat_shift, axes, words, word_bytes, cores):
+    highest = sum((size - 1) * stride for size, stride, _ in axes)
     span = 1
-    prefix = len(shape)
-    for size, stride, shift in reversed(tuple(zip(shape, strides, shifts))):
-        if shift or (size > 1 and stride != span):
+    prefix = len(axes)
+    for size, stride, shift in reversed(axes):
+        if shift or stride != span:
             break
         span *= size
         prefix -= 1
     row_size = span * words
-    # Use contiguous transfers when the unchanged suffix is a complete aligned row.
-    if (
-        row_size * word_bytes >= 32
-        and row_size * word_bytes % 32 == 0
-        and flat_shift % span == 0
-    ):
-        block = min(4096, triton.next_power_of_2(row_size))
+    wide = max(n, highest + 1) * words + _TILE_BYTES >= 2**31
+    if span > 1 and flat_shift % span == 0:
+        block = min(4096, _TILE_BYTES // word_bytes)
         rows = n // span
-        tiles = rows * triton.cdiv(row_size, block)
-        _roll_strided_rows_kernel[(min(CORE_NUM, tiles),)](
+        tiles_per_row = triton.cdiv(row_size, block)
+        tiles = rows * tiles_per_row
+        # Keep unaligned row boundaries on the same core. For aligned rows
+        # a group is a single tile, retaining parallelism within long rows.
+        alignment = _DMA_BYTES // gcd(row_size * word_bytes, _DMA_BYTES)
+        group = alignment * tiles_per_row if alignment > 1 else 1
+        _roll_rows[(min(cores, triton.cdiv(tiles, group)),)](
             src,
             dst,
             rows,
-            flat_shift // span,
-            _runtime_tuple(shape[:prefix]),
-            _runtime_tuple(strides[:prefix]),
-            _runtime_tuple(shifts[:prefix]),
-            words,
             row_size,
+            flat_shift // span,
+            tiles_per_row,
+            tiles,
+            group,
+            _encode_axes(axes[:prefix]),
+            words,
             block,
-            max(n, highest + 1) * words + block >= 2**31,
+            wide,
         )
     else:
-        block = 256
-        _roll_strided_kernel[(min(CORE_NUM, triton.cdiv(n * words, block)),)](
+        # Spread short gathers across cores instead of serializing a
+        # large vector of irregular input addresses on a few cores.
+        # Up to three short waves avoid idle cores in a long
+        # gather. Use larger tiles for sustained throughput beyond that.
+        block = 64 if n * words <= cores * 64 * 3 else 256
+        tiles = triton.cdiv(n * words, block)
+        _roll_strided[(min(cores, tiles),)](
             src,
             dst,
             n,
             flat_shift,
-            _runtime_tuple(shape),
-            _runtime_tuple(strides),
-            _runtime_tuple(shifts),
+            tiles,
+            _encode_axes(axes),
             words,
             block,
-            max(n, highest + 1) * words + block >= 2**31,
+            wide,
         )
 
 
@@ -355,8 +328,7 @@ def _storage_pointers(inp, out):
     return inp, out, 1
 
 
-def roll(inp: torch.Tensor, shifts, dims=None) -> torch.Tensor:
-    logger.debug("GEMS_ASCEND ROLL")
+def _roll_impl(inp, shifts, dims):
     validate_inputs(inp, shifts, dims)
     shifts = _as_tuple(shifts)
     dims = () if dims is None else _as_tuple(dims)
@@ -364,16 +336,21 @@ def roll(inp: torch.Tensor, shifts, dims=None) -> torch.Tensor:
     strides = inp.stride()
     n = inp.numel()
     effective = [0] * len(shape)
+    # ATen rolls axes sequentially. A zero rotation loses channels-last
+    # even when other axes move. Two nonzero rotations can cancel and
+    # still retain the layout, so test each shift before combining them.
+    preserve_layout = bool(dims)
     for shift, dim in zip(shifts, dims):
         dim = _canonicalize_dim(dim, len(shape), allow_empty_wrap=n == 0)
         if shape[dim]:
+            preserve_layout &= shift % shape[dim] != 0
             effective[dim] = (effective[dim] + shift) % shape[dim]
     if n == 0:
         return torch.empty_like(inp)
 
     flat_shift = 0 if dims else shifts[0] % n
     memory_format = torch.contiguous_format
-    if dims and any(effective) and not inp.is_contiguous():
+    if preserve_layout and not inp.is_contiguous():
         # An explicit roll of a channels-last tensor preserves that format.
         if len(shape) == 4 and inp.is_contiguous(memory_format=torch.channels_last):
             memory_format = torch.channels_last
@@ -396,112 +373,47 @@ def roll(inp: torch.Tensor, shifts, dims=None) -> torch.Tensor:
             inp.shape, inp.stride(), dtype=inp.dtype, device=inp.device
         )
     src, dst, words = _storage_pointers(inp, out)
+    word_bytes = inp.element_size() // words
+    axes = tuple(
+        (size, stride, shift)
+        for size, stride, shift in zip(shape, strides, effective)
+        if size > 1
+    )
     with torch_device_fn.device(inp.device):
+        cores = _vector_cores(inp.device.index)
         if inp.is_contiguous(memory_format=memory_format):
-            axes = tuple(
-                (size, stride * words, shift)
-                for size, stride, shift in zip(shape, strides, effective)
-                if shift
-            )
-            if len(axes) == 1 and n * words == axes[0][0] * axes[0][1]:
-                _, stride, shift = axes[0]
-                flat_shift = shift * stride // words
-                axes = ()
-            count = n * words
-            if axes:
-                size, stride, shift = axes[-1]
-                runtime_axes = tuple(_runtime_tuple(axis) for axis in axes)
-                row_size = size * words
-                word_bytes = inp.element_size() // words
-                copy_block = 16 * 1024 // word_bytes
-                row_block = min(row_size & -row_size, 4096, copy_block)
-                plane = size * stride
-                wrap = shift * stride
-                if stride == words and row_block >= 64:
-                    _roll_last_axis_kernel[(min(CORE_NUM, count // row_block),)](
-                        src,
-                        dst,
-                        count,
-                        runtime_axes[:-1],
-                        row_size,
-                        shift * words,
-                        row_block,
-                        count + row_block >= 2**31,
-                    )
-                elif (
-                    len(axes) > 1
-                    and stride * word_bytes % 32 == 0
-                    and plane >= 4 * copy_block
-                    and count >= CORE_NUM * copy_block
-                ):
-                    # Each plane has two contiguous source spans with aligned
-                    # output boundaries. Larger tiles can cross suffix rows.
-                    tiles = (count // plane) * (
-                        triton.cdiv(wrap, copy_block)
-                        + triton.cdiv(plane - wrap, copy_block)
-                    )
-                    _roll_suffix_kernel[(min(CORE_NUM, tiles),)](
-                        src,
-                        dst,
-                        count,
-                        runtime_axes[:-1],
-                        plane,
-                        wrap,
-                        copy_block,
-                        count + copy_block >= 2**31,
-                        num_stages=2,
-                    )
-                else:
-                    contiguous_tile = min(stride & -stride, 4096)
-                    block = contiguous_tile if contiguous_tile >= 128 else 256
-                    _roll_contiguous_kernel[
-                        (min(CORE_NUM, triton.cdiv(count, block)),)
-                    ](
-                        src,
-                        dst,
-                        count,
-                        runtime_axes,
-                        block,
-                        block > contiguous_tile,
-                        count + block >= 2**31,
-                    )
-            else:
-                word_bytes = inp.element_size() // words
-                shift = flat_shift * words
-                chunk_block = 16 * 1024
-                if (
-                    word_bytes == 2
-                    and 2**26 <= count < 2**31
-                    and count % chunk_block == 0
-                    and 0 < shift < chunk_block
-                ):
-                    # Each core walks a contiguous address range. Only the
-                    # first tile needs masked wrap transfers.
-                    _roll_flat_chunk_kernel[(min(CORE_NUM, count // chunk_block),)](
-                        src, dst, count, shift, chunk_block, num_stages=1
-                    )
-                else:
-                    # Cap a tile by bytes across storage widths to leave room in UB.
-                    block = (
-                        min(8192, 16 * 1024 // word_bytes) if count >= 2**20 else 256
-                    )
-                    _roll_flat_kernel[(min(CORE_NUM, triton.cdiv(count, block)),)](
-                        src, dst, count, shift, block, count + block >= 2**31
-                    )
+            _launch_dense(src, dst, n, flat_shift, axes, words, word_bytes, cores)
         else:
-            _launch_strided(
-                src,
-                dst,
-                n,
-                flat_shift,
-                shape,
-                strides,
-                tuple(effective),
-                words,
-                inp.element_size() // words,
-            )
+            _launch_strided(src, dst, n, flat_shift, axes, words, word_bytes, cores)
     if inp.is_conj():
         out = out.conj()
     if inp.is_neg():
         out = out._neg_view()
     return out
+
+
+def roll_backward(grad: torch.Tensor, shifts, dims=None) -> torch.Tensor:
+    """Invert the permutation in one launch, including repeated axes."""
+    logger.debug("GEMS_ASCEND ROLL_BACKWARD")
+    inverse_shifts = tuple(-shift for shift in reversed(_as_tuple(shifts)))
+    inverse_dims = None if dims is None else tuple(reversed(_as_tuple(dims)))
+    return _roll_impl(grad, inverse_shifts, inverse_dims)
+
+
+class RollAutogradFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, shifts, dims):
+        ctx.shifts = _as_tuple(shifts)
+        ctx.dims = None if dims is None else _as_tuple(dims)
+        return _roll_impl(inp, ctx.shifts, ctx.dims)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return roll_backward(grad_output, ctx.shifts, ctx.dims), None, None
+
+
+def roll(inp: torch.Tensor, shifts, dims=None) -> torch.Tensor:
+    logger.debug("GEMS_ASCEND ROLL")
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return RollAutogradFunction.apply(inp, shifts, dims)
+    return _roll_impl(inp, shifts, dims)

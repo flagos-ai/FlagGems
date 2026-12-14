@@ -129,7 +129,7 @@ def _choose_block(N_total, itemsize):
 
 
 def tanh(self):
-    logger.debug("GEMS_ENFLAME TANH")
+    logger.debug("GEMS_ENFLAME_GCU400 TANH")
     inp = self.contiguous()
     N_total = inp.numel()
     out = torch.empty_like(inp)
@@ -153,7 +153,7 @@ def tanh(self):
 
 
 def tanh_backward(grad_output, output):
-    logger.debug("GEMS_ENFLAME TANH_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 TANH_BACKWARD")
     # Floating-point inputs go through the hand-written flat kernel; mixed
     # dtype/device, fp64/int and int32-overflowing sizes keep the codegen path.
     if (
@@ -191,7 +191,7 @@ def tanh_backward(grad_output, output):
 
 
 def tanh_(A):
-    logger.debug("GEMS_ENFLAME TANH_")
+    logger.debug("GEMS_ENFLAME_GCU400 TANH_")
     inp = A.contiguous()
     N_total = inp.numel()
     # Empty tensors have no launchable CTA; return early to avoid a 0-CTA grid.

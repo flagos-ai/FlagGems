@@ -115,17 +115,17 @@ ID；与算子相关的步骤只有在检测到变更时才会运行：
 |---|---|---|
 | `build-doc` | `documentation`（且 PR 已合并） | 通过 `sync-docs.yaml` 同步文档 |
 | `cpp-op` | `ops/cpp` | 构建并运行 C++ 扩展测试套件（`cpp-op-test.yaml`） |
-| `python-op` | `tests` | 运行在 NVIDIA A100-40G 服务器上（安装官方 upstream Triton 编译器而非 FlagTree），对变更算子运行 `tools/test-op.sh` 进行单元测试，作业定义在共享的 `python-op-test.yaml` 中 |
-| `examples` | `examples` | 运行 `tools/test-examples.sh`（端到端模型测试） |
+| `triton-test` | `tests` | 运行在 NVIDIA A100-40G 服务器上（安装官方 upstream Triton 编译器而非 FlagTree），对变更算子运行 `tools/test-op.sh` 进行单元测试，作业定义在共享的 `triton-test.yaml` 中 |
+| `examples` | `examples` | 在 `nvidia-a100-0` runner 上，与 `triton-test` 相同的容器镜像内，先执行 `pip install -e ".[test]"`，再运行 `tools/test-examples.sh`（端到端模型测试） |
 | `backend-tests` | 任意 `vendor/*` 标签 | 针对每个匹配的后端/runner 运行一次 `backend-test.yaml` |
 | `alpha-ops` | `ops/alpha` | 在 NVIDIA 上运行实验性算子的测试脚本 |
 
-#### `python-op` 运行环境与编译器选型
+#### `triton-test` 运行环境与编译器选型
 
-`python-op` 是验证公版算子正确性与兼容性的核心门禁作业：
+`triton-test` 是验证公版算子正确性与兼容性的核心门禁作业：
 - **硬件基础设施**：该作业运行在自托管 Runner `nvidia-a100-0` 上，它是一个 Kubernetes Pod，配有一张 **NVIDIA A100-40G** GPU。作业在 `nvcr.m.daocloud.io/nvidia/pytorch:26.11-py3` 容器内运行，方式与下文容器化厂商作业相同。Runner 标签、镜像和 `docker run` 选项来自 `.github/backends.json` 中的 `nvidia-a100` 条目。该条目设置了 `"enabled": false`，因此不是 `backend-tests` 的测试目标，只用来保存容器配置；
-- **共享作业**：作业只在可复用工作流 `python-op-test.yaml` 中定义一次，`unittest.yaml`（PR CI，带 `--kernel-check`）和 `daily.yaml`（全量、分片）都会调用它。`resolve` 作业先读取 `nvidia-a100` 条目，随后测试作业检出代码、运行 `tools/gpu_check_nvidia.sh`、执行 `pip install -e ".[test]"`，再调用 `tools/test-op.sh`。基础依赖和 `[test]` 额外依赖都没有固定 PyTorch 和 Triton，所以直接使用镜像自带的版本；
-- **编译器选型**：在 `python-op` 测试环境中，**默认安装并使用的是官方上游原生 Triton 编译器，而非 FlagTree 编译器**。这一策略用于严格检验所有公版算子实现（位于 `src/flag_gems/ops`、`src/flag_gems/deprecated` 以及 `src/flag_gems/experimental_ops`）与官方社区 Triton 语义及 NVIDIA Ampere 架构的基线兼容性，防止依赖特定编译器衍生分支的代码合入公版目录。
+- **共享作业**：作业只在可复用工作流 `triton-test.yaml` 中定义一次，`unittest.yaml`（PR CI，带 `--kernel-check`）和 `daily.yaml`（全量、分片）都会调用它。`resolve` 作业先读取 `nvidia-a100` 条目，随后测试作业检出代码、运行 `tools/gpu_check_nvidia.sh`、执行 `pip install -e ".[test]"`，再调用 `tools/test-op.sh`。基础依赖和 `[test]` 额外依赖都没有固定 PyTorch 和 Triton，所以直接使用镜像自带的版本；
+- **编译器选型**：在 `triton-test` 测试环境中，**默认安装并使用的是官方上游原生 Triton 编译器，而非 FlagTree 编译器**。这一策略用于严格检验所有公版算子实现（位于 `src/flag_gems/ops`、`src/flag_gems/deprecated` 以及 `src/flag_gems/experimental_ops`）与官方社区 Triton 语义及 NVIDIA Ampere 架构的基线兼容性，防止依赖特定编译器衍生分支的代码合入公版目录。
 
 `backend-test.yaml`（一个可复用的 `workflow_call` 工作流）会通过 `checkout-retry`
 检出 PR 代码、运行对应厂商的 GPU 可用性检查、安装 FlagGems（原生 runner 上使用
@@ -143,11 +143,11 @@ ID；与算子相关的步骤只有在检测到变更时才会运行：
 （`.github/backends.json`）中，并与下文的按需工作流 `command.yaml` 共用。
 
 由于这些作业在对应标签缺失时会被跳过，`unittest-required` 汇总作业会以
-`if: always()` 聚合 `preprocess`、`cpp-op`、`python-op`、`examples`、
+`if: always()` 聚合 `preprocess`、`cpp-op`、`triton-test`、`examples`、
 `backend-tests`、`alpha-ops` 的结果，使分支保护规则可以要求这一个始终存在
 的检查，而不必逐个要求那些按标签门控的作业。
 
-`unittest.yaml` 的 `python-op`、`examples`，以及 `cpp-op-test.yaml`、
+`unittest.yaml` 的 `triton-test`、`examples`，以及 `cpp-op-test.yaml`、
 `backend-test.yaml` 中的作业，会先独立执行一次允许失败的
 `actions/checkout`，再调用 `checkout-retry`。该组合动作内部最多尝试检出
 3 次（首次检出加最多 2 次重试，每次重试前等待 30 秒），因此这类 PR 测试

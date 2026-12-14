@@ -53,3 +53,17 @@ def test_roll():
         dtypes=consts.FLOAT_DTYPES + consts.INT_DTYPES,
     )
     bench.run()
+
+
+@pytest.mark.roll_backward
+def test_roll_backward():
+    bench = base.GenericBenchmark(
+        op_name="roll_backward",
+        case_fn=_case_fn,
+        build_inputs_fn=_build_inputs,
+        torch_op=torch.roll,
+        gems_op=flag_gems.roll,
+        dtypes=consts.FLOAT_DTYPES,
+        is_backward=True,
+    )
+    bench.run()
