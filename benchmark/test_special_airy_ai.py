@@ -15,9 +15,7 @@
 import pytest
 import torch
 
-import flag_gems
-
-from . import base, consts
+from . import base
 
 
 @pytest.mark.special_airy_ai
@@ -38,17 +36,5 @@ def test_special_airy_ai_out():
         torch_op=torch.special.airy_ai,
         # torch.special.airy_ai only supports float32 on CUDA
         dtypes=[torch.float32],
-    )
-    bench.run()
-
-
-@pytest.mark.special_airy_ai_backward
-def test_special_airy_ai_backward():
-    bench = base.UnaryPointwiseBenchmark(
-        op_name="special_airy_ai_backward",
-        torch_op=torch.special.airy_ai,
-        gems_op=flag_gems.special_airy_ai,
-        dtypes=consts.FLOAT_DTYPES,
-        is_backward=True,
     )
     bench.run()
