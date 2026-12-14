@@ -67,3 +67,13 @@ def test_thead_scalar_repeat_integer_count():
     x = torch.tensor(7.0, device=flag_gems.device)
     result = thead_repeat(x, 2)
     utils.gems_assert_equal(result, torch.full((2,), 7.0))
+
+
+@pytest.mark.repeat
+@pytest.mark.skipif(flag_gems.vendor_name != "iluvatar", reason="Iluvatar repeat")
+@pytest.mark.parametrize("sizes", [(2, 3, 1, 2, 1), (2, 1, 2, 1, 1, 2)])
+def test_iluvatar_repeat_high_rank(sizes):
+    host = torch.arange(2 * 3 * 5 * 7 * 11, dtype=torch.float32).reshape(2, 3, 5, 7, 11)
+    x = host.to(flag_gems.device).transpose(1, 4)
+    actual = flag_gems.repeat(x, sizes)
+    utils.gems_assert_equal(actual.cpu(), host.transpose(1, 4).repeat(sizes))
