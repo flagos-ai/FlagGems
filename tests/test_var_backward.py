@@ -287,7 +287,140 @@ def test_var_backward_degenerate_correction(dtype):
     utils.gems_assert_close(res2, ref_grad, dtype)
 
 
+def _assert_same_sign_finite(res, expected, dtype, atol=1e-4):
+    """Compare NaN positions, +inf/-inf positions, then the finite values.
+
+    The degenerate ``dof == 0`` gradients are made of NaN and signed infinities,
+    so ``allclose(equal_nan=True)`` would accept a wrong infinity sign or a NaN
+    where ATen has a finite value. Each category is checked separately.
+    """
+    res = utils.to_cpu(res, expected).float()
+    expected = expected.float()
+    assert res.shape == expected.shape
+    assert torch.equal(torch.isnan(res), torch.isnan(expected))
+    assert torch.equal(
+        torch.isinf(res) & (res > 0), torch.isinf(expected) & (expected > 0)
+    )
+    assert torch.equal(
+        torch.isinf(res) & (res < 0), torch.isinf(expected) & (expected < 0)
+    )
+    finite = torch.isfinite(expected)
+    assert torch.equal(finite, torch.isfinite(res))
+    if finite.any():
+        utils.gems_assert_close(res[finite], expected[finite], torch.float32, atol=atol)
+
+
+def _aten_var_grad(x, grad, dim, correction, keepdim=False):
+    """ATen's autograd gradient of ``torch.var`` in float64 reference space."""
+    ref_x = utils.to_reference(x.detach(), True).requires_grad_(True)
+    ref_var = torch.var(ref_x, dim=dim, correction=correction, keepdim=keepdim)
+    (ref_grad,) = torch.autograd.grad(ref_var, ref_x, utils.to_reference(grad))
+    return ref_grad
+
+
 @pytest.mark.var_backward
+@pytest.mark.parametrize("dtype", VAR_DTYPES)
+def test_var_backward_dof_zero_per_element_equality(dtype):
+    """``dof == 0`` with an explicit ``dim`` is a per-element ``x == mean`` test.
+
+    ATen's gradient of ``var`` is ``2 * (x - mean) / (N - correction) * grad``.
+    With ``N == correction`` the denominator is exactly 0, so every element that
+    is *not* the mean is ``+-inf`` and every element that *is* the mean is
+    ``nan`` (``0 / 0``). The kernel used to locate *the* single element with the
+    smallest residual and call only that one the mean, which turned every other
+    element of a tie into ``nan`` and, for a two-element row above, produced
+    ``[nan, nan]`` where ATen returns ``[-inf, +inf]``.
+    """
+    device = flag_gems.device
+
+    # (e): [0, 2] with N == correction == 2. The mean is exactly 1, so *both*
+    # residuals tie at 1 and neither element equals the mean: the whole row is
+    # signed infinity. The old nearest-residual heuristic marked the tied pair
+    # NaN instead.
+    x = torch.tensor([0.0, 2.0], dtype=dtype, device=device)
+    grad = torch.ones((), dtype=dtype, device=device)
+    res = flag_gems.var_backward(grad, x, 0, 2.0, False)
+    expected = _aten_var_grad(x, grad, 0, 2.0)
+    assert expected.cpu().tolist() == [float("-inf"), float("inf")]
+    _assert_same_sign_finite(res, expected, dtype)
+
+    # Whole-row tie: two low values and two high values, exact mean 2 between the
+    # groups, so no element is the mean and none of the four is NaN.
+    x = torch.tensor([1.0, 1.0, 3.0, 3.0], dtype=dtype, device=device)
+    res = flag_gems.var_backward(grad, x, 0, 4.0, False)
+    expected = _aten_var_grad(x, grad, 0, 4.0)
+    assert not torch.isnan(expected).any()
+    _assert_same_sign_finite(res, expected, dtype)
+
+    # A single element *is* the exact mean (the middle of 1, 2, 3), so only that
+    # element is NaN. This is the per-element equality, not the nearest residual:
+    # elements 0 and 2 are symmetric ties for "closest" but are not the mean.
+    x = torch.tensor([1.0, 2.0, 3.0], dtype=dtype, device=device)
+    res = flag_gems.var_backward(grad, x, 0, 3.0, False)
+    expected = _aten_var_grad(x, grad, 0, 3.0)
+    _assert_same_sign_finite(res, expected, dtype)
+    # Exactly the middle element is the mean, so the NaN mask is 0,1,0.
+    assert torch.isnan(expected).reshape(-1).tolist() == [False, True, False]
+    assert torch.isnan(res).reshape(-1).tolist() == [False, True, False]
+
+
+@pytest.mark.var_backward
+@pytest.mark.parametrize("dtype", VAR_DTYPES)
+def test_var_backward_dof_zero_non_last_axis_order(dtype):
+    """(f): the output of a ``dof == 0`` reduction over a non-last axis is
+    written in the input's row-major element order, not interleaved.
+
+    ``dim=0`` on a ``(3, 3)`` input groups by column. The kernel used to write
+    each reduced group as one contiguous run into a ``dim_compress``'d view whose
+    permutation was undone by nothing, so the column groups landed interleaved
+    by original element index.
+    """
+    device = flag_gems.device
+    x = torch.arange(1.0, 10.0, dtype=dtype, device=device).reshape(3, 3)
+    grad = torch.ones(3, dtype=dtype, device=device)
+    res = flag_gems.var_backward(grad, x, 0, 3.0, False)
+    expected = _aten_var_grad(x, grad, 0, 3.0)
+    _assert_same_sign_finite(res, expected, dtype)
+    # Pin the exact row-major order of each category (Python ``nan != nan``
+    # rules out a plain list compare, so compare the NaN mask and the signed
+    # infinity masks separately).
+    assert (
+        torch.isnan(res).reshape(-1).tolist() == [False] * 3 + [True] * 3 + [False] * 3
+    )
+    assert (torch.isinf(res) & (res < 0)).reshape(-1).tolist() == [True] * 3 + [
+        False
+    ] * 6
+    assert (torch.isinf(res) & (res > 0)).reshape(-1).tolist() == [False] * 6 + [
+        True
+    ] * 3
+
+
+@pytest.mark.var_backward
+@pytest.mark.parametrize("dtype", VAR_DTYPES)
+def test_var_backward_dof_zero_tile_boundary_tail(dtype):
+    """(g): a 1025-wide degenerate row must write its 1025th element.
+
+    ``N == 1025`` is just past the 1024-wide tile. The fill kernel skipped the
+    tail, so the last element of each row kept the ``empty_like`` fill (0.0) and
+    the row silently disagreed with ATen's all-``-inf``. Trap the unwritten
+    element with a NaN sentinel first: if any element is still the fill, the
+    check fails with ``nanpat`` rather than a value mismatch that looks like a
+    tolerance problem.
+    """
+    device = flag_gems.device
+    x = torch.randn(2, 1025, dtype=dtype, device=device)
+    grad = torch.ones(2, dtype=dtype, device=device)
+    res = flag_gems.var_backward(grad, x, 1, 1025.0, False)
+    expected = _aten_var_grad(x, grad, 1, 1025.0)
+
+    # Nothing may be left as the ``empty_like`` sentinel.
+    sentinel = flag_gems.var_backward(
+        grad, torch.zeros_like(x).fill_(float("nan")), 1, 1025.0, False
+    )
+    assert not torch.isnan(sentinel).any(), "output tail was left unwritten"
+    _assert_same_sign_finite(res, expected, dtype)
+
+
 @pytest.mark.parametrize("dtype", VAR_DTYPES)
 def test_var_backward_degrees_of_freedom_boundary(dtype):
     """Cover ``dof = N - correction`` around zero, full vs explicit ``dim``.

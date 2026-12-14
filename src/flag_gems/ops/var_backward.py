@@ -32,8 +32,6 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.utils import dim_compress
-
 logger = logging.getLogger(__name__)
 
 # Reduction runs up to this length stay in flight inside one program body.
@@ -74,40 +72,76 @@ def _vb_fill(o_ptr, value, n, BLOCK: tl.constexpr):
 
 
 @triton.jit
-def _vb_dof_zero(x_ptr, g_ptr, o_ptr, N, BLOCK: tl.constexpr):
-    """Explicit ``dim`` with ``dof == 0``, one reduced group per program.
+def _vb_dof_zero(
+    x_ptr,
+    g_ptr,
+    o_ptr,
+    N,
+    NKEEP: tl.constexpr,
+    NRED: tl.constexpr,
+    KEEP_SHAPE: tl.constexpr,
+    KEEP_STRIDE: tl.constexpr,
+    RED_SHAPE: tl.constexpr,
+    RED_STRIDE: tl.constexpr,
+    BLOCK: tl.constexpr,
+    ACC64: tl.constexpr,
+):
+    """Explicit ``dim`` with ``dof == 0``, one kept-axis group per program.
 
-    ``2 * grad * (x - mean) / 0`` is ``nan`` where the numerator is exactly 0 and
-    ``+-inf`` elsewhere, but reproducing that by dividing needs a mean that is
-    bit-identical to ATen's, and a different summation order leaves a rounding
-    residue on the element that should be exactly the mean. ATen decides the
-    branch from the sign of ``x - mean`` instead, so this writes ``nan`` for the
-    element closest to the mean (the one that *is* the mean up to rounding) and
-    ``sign(x - mean) * inf * grad`` for the rest. ``0 * grad`` propagates a NaN
-    or inf upstream gradient, matching ATen.
+    ATen evaluates ``(2 / dof) * grad * (x - mean)`` literally. ``dof`` is
+    ``+0.0`` here, so ``2 / dof`` is ``+inf`` and every element is ``+inf``,
+    ``-inf`` or ``nan`` by its sign: ``nan`` exactly where ``x == mean`` *for
+    that element* (``inf * 0``), ``sign(x - mean) * inf`` otherwise. The test is
+    per element, not "the single element closest to the mean", so a tied or
+    near-tied residual stays an infinity unless it is exactly the mean.
+
+    ``x`` and ``out`` are dense with the same shape, so one offset formula reads
+    the input and writes the output; ``KEEP_*``/``RED_*`` are reversed
+    (last axis first) so the group decode is row-major and the write lands in the
+    input's own element order.
     """
-    pid = tl.program_id(0)
-    offs = tl.arange(0, BLOCK)
-    base = pid.to(tl.int64) * N
+    j = tl.program_id(0)
 
-    acc = tl.zeros([BLOCK], dtype=tl.float32)
+    base = 0
+    rem = j
+    for i in tl.static_range(NKEEP):
+        s = KEEP_SHAPE[i]
+        st = KEEP_STRIDE[i]
+        base = base + (rem % s).to(tl.int64) * st
+        rem = rem // s
+
+    g = tl.load(g_ptr + j).to(tl.float64 if ACC64 else tl.float32)
+
+    acc = tl.zeros([BLOCK], dtype=tl.float64 if ACC64 else tl.float32)
     for k0 in range(0, N, BLOCK):
-        idx = k0 + offs
-        acc += tl.load(x_ptr + base + idx, mask=idx < N, other=0.0).to(tl.float32)
+        t = k0 + tl.arange(0, BLOCK)
+        rt = t
+        off = base + tl.zeros([BLOCK], dtype=tl.int64)
+        for i in tl.static_range(NRED):
+            s = RED_SHAPE[i]
+            st = RED_STRIDE[i]
+            off = off + (rt % s).to(tl.int64) * st
+            rt = rt // s
+        raw = tl.load(x_ptr + off, mask=t < N, other=0.0)
+        acc = acc + (raw.to(tl.float64) if ACC64 else raw.to(tl.float32))
     mean = tl.sum(acc, 0) / N
 
-    v = tl.load(x_ptr + base + offs, mask=offs < N, other=0.0).to(tl.float32)
-    g = tl.load(g_ptr + pid)
-    d = v - mean
-    # The element whose residual is smallest is the one ATen's mean equals.
-    nearest = tl.min(tl.where(offs < N, tl.abs(d), float("inf")), 0)
-    sign = tl.where(d < 0, -float("inf"), float("inf"))
-    num = tl.where(tl.abs(d) == nearest, float("nan"), sign)
-    tl.store(
-        o_ptr + base + offs,
-        (num * g.to(tl.float32)).to(o_ptr.dtype.element_ty),
-        mask=offs < N,
-    )
+    for k0 in range(0, N, BLOCK):
+        t = k0 + tl.arange(0, BLOCK)
+        m = t < N
+        rt = t
+        off = base + tl.zeros([BLOCK], dtype=tl.int64)
+        for i in tl.static_range(NRED):
+            s = RED_SHAPE[i]
+            st = RED_STRIDE[i]
+            off = off + (rt % s).to(tl.int64) * st
+            rt = rt // s
+        raw = tl.load(x_ptr + off, mask=m, other=0.0)
+        v = raw.to(tl.float64) if ACC64 else raw.to(tl.float32)
+        num = tl.where(
+            v == mean, float("nan"), tl.where(v < mean, -float("inf"), float("inf"))
+        )
+        tl.store(o_ptr + off, (num * g).to(o_ptr.dtype.element_ty), mask=m)
 
 
 @triton.jit
@@ -516,27 +550,38 @@ def _split_fac(fac):
 def _fill_dof_zero(out, x, g, shape, red, N):
     """Explicit-``dim`` ``dof == 0`` fill (see ``_vb_dof_zero``).
 
-    The kernel walks each reduced group as one contiguous run, so the input is
-    materialised with ``dim_compress`` (reduced axes last, in ``red`` order) and
-    written back into ``out`` -- which is freshly allocated and dense, so a
-    ``dim_compress``ed order matches its own layout.
+    Both ``x`` and ``out`` are walked densely in the same element order: ``out``
+    is freshly allocated with ``x``'s shape, so it is row-major, and ``x`` is
+    densified when it is not. The reduced axes then form a group over dense
+    strides, which the kernel decodes from the flat reduction index -- no
+    ``dim_compress`` copy whose permutation would have to be undone.
     """
     ndim = len(shape)
     npos = out.numel() // N if N else 0
     if npos == 0:
         return
+    x_d = x.contiguous() if not x.is_contiguous() else x
     red = sorted(red)
-    x_c = dim_compress(x, red)
-    # ``out`` must be walked in the same compressed order for the flat store to
-    # land correctly; reorder it the same way, run the kernel, then undo.
-    perm = [d for d in range(ndim) if d not in set(red)] + red
-    out_v = out.permute(perm)
+    keep = [d for d in range(ndim) if d not in set(red)]
+    # Reversed (last axis first) for the kernel's row-major decode; a size-1 axis
+    # contributes nothing, so it can stay in the group with its dense stride.
+    red_shape = tuple(shape[d] for d in reversed(red))
+    red_stride = tuple(x_d.stride(d) for d in reversed(red))
+    keep_shape = tuple(shape[d] for d in reversed(keep))
+    keep_stride = tuple(x_d.stride(d) for d in reversed(keep))
     _vb_dof_zero[(npos,)](
-        x_c,
-        g.reshape(-1),
-        out_v,
+        x_d,
+        g.contiguous().reshape(-1),
+        out,
         N,
+        NKEEP=len(keep),
+        NRED=len(red),
+        KEEP_SHAPE=keep_shape,
+        KEEP_STRIDE=keep_stride,
+        RED_SHAPE=red_shape,
+        RED_STRIDE=red_stride,
         BLOCK=min(1024, triton.next_power_of_2(N)),
+        ACC64=x.dtype == torch.float64,
         num_warps=4,
     )
 
