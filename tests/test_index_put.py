@@ -574,11 +574,11 @@ def test_index_put_checked_broadcast(kind, accumulate):
     x = inp.to(flag_gems.device)
     v = values.to(flag_gems.device)
     result = flag_gems.index_put(x, device_indices, v, accumulate)
-    torch.testing.assert_close(result.cpu(), expected)
-    torch.testing.assert_close(x.cpu(), inp)
+    utils.gems_assert_close(result, expected, expected.dtype, atol=0)
+    utils.gems_assert_equal(x, inp)
     result = flag_gems._index_put_impl_(x, device_indices, v, accumulate, False)
     assert result is x
-    torch.testing.assert_close(x.cpu(), expected)
+    utils.gems_assert_close(x, expected, expected.dtype, atol=0)
 
 
 @pytest.mark.index_put_
@@ -602,8 +602,8 @@ def test_index_put_accepts_expanded_input_without_mutation():
     values = torch.full((1, 4), 7.0)
     expected = torch.index_put(base.expand(3, 4), [indices], values)
     actual = flag_gems.index_put(src, [indices.to(src.device)], values.to(src.device))
-    torch.testing.assert_close(actual.cpu(), expected)
-    torch.testing.assert_close(src.cpu(), base.expand(3, 4))
+    utils.gems_assert_close(actual, expected, expected.dtype, atol=1e-5)
+    utils.gems_assert_equal(src, base.expand(3, 4))
 
 
 @pytest.mark.index_put_
@@ -624,7 +624,7 @@ def test_index_put_overlap_guard_precedes_prepare(monkeypatch, operand):
     monkeypatch.setattr(common, "_prepare", no_prepare)
     with pytest.raises(RuntimeError, match="single memory location"):
         common.index_put_(inp, indices, values)
-    torch.testing.assert_close(inp, before)
+    utils.gems_assert_equal(inp, before)
 
 
 @pytest.mark.index_put
@@ -656,8 +656,8 @@ def test_index_put_boolean_normalized_once_public(monkeypatch, expanded):
             inp, [mask.to(flag_gems.device)], values.to(flag_gems.device), False
         )
     assert len(calls) == 1
-    torch.testing.assert_close(actual.cpu(), expected)
-    torch.testing.assert_close(inp.cpu(), cpu)
+    utils.gems_assert_close(actual, expected, expected.dtype, atol=1e-5)
+    utils.gems_assert_equal(inp, cpu)
 
 
 @pytest.mark.index_put_
@@ -671,4 +671,4 @@ def test_index_put_disjoint_values_shared_storage_public():
             target, [torch.tensor([0, 2], device=flag_gems.device)], storage[6:], False
         )
     assert result is target
-    torch.testing.assert_close(storage.cpu(), expected)
+    utils.gems_assert_equal(storage, expected)
