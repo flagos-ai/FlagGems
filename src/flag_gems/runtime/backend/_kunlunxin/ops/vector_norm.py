@@ -1370,6 +1370,10 @@ def _tle_flat(x, out, dtype):
         yb2 = 64
     if yb2 > 16384:
         yb2 = 16384
+    # Same descriptor rule on the column axis: a block wider than the (1, m2)
+    # view is not clamped on every XRE build and faults the device.
+    if yb2 > m2:
+        yb2 = 1 << (max(1, m2).bit_length() - 1)
     sq_2 = sq.view(1, m2)
     out_v = out.view(-1)
     _tle_norm_row_kernel[(1,)](
