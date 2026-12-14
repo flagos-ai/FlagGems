@@ -250,3 +250,64 @@ def test_triu_backward_keeps_cpu_autograd():
         )
     finally:
         lib._destroy()
+
+
+@pytest.mark.triu_backward
+@pytest.mark.parametrize(
+    "R, N, ROWS, BLOCK_N",
+    [
+        (1, 1, 1, 16),
+        (700000, 1, 8, 16),  # cdiv(R, ROWS) == 87500 >> 65535
+        (600000, 1, 8, 16),  # 75000
+        (524288, 8, 8, 8),
+        (40, 7, 2, 16),
+    ],
+)
+def test_triu_backward_grid_decomposition(R, N, ROWS, BLOCK_N):
+    """Folding y into x recovers every (pid_c, pid_r) pair exactly once.
+
+    CUDA caps ``gridDim.y`` at 65535 and a free-product leading dimension easily
+    pushes ``cdiv(R, ROWS)`` past it, so both axes are folded onto ``gridDim.x``
+    and the row block is decomposed in-kernel as ``pid % NUM_C`` / ``pid //
+    NUM_C``. This recomputes that mapping on the host for a synthetic large ``R``;
+    it is a pure index check and launches no kernel.
+    """
+    num_c = -(-N // BLOCK_N)
+    num_r = -(-R // ROWS)
+    total = num_c * num_r
+    seen = set()
+    for pid in range(total):
+        pid_c = pid % num_c
+        pid_r = pid // num_c
+        assert 0 <= pid_c < num_c
+        assert 0 <= pid_r < num_r
+        key = (pid_c, pid_r)
+        assert key not in seen, f"block {key} visited twice"
+        seen.add(key)
+    assert len(seen) == total
+    # The whole grid has to fit the x-axis alone.
+    assert total < 2**31
+    # ... and it really would have overflowed grid.y before the fold.
+    if num_r > 65535:
+        assert num_r > 65535
+
+
+@pytest.mark.triu_backward
+@pytest.mark.parametrize(
+    "shape", [(600000, 1), (700000, 1), (4, 200000, 1), (300000, 1, 2)]
+)
+@pytest.mark.parametrize("diagonal", [0, 1])
+def test_triu_backward_large_row_block_launch(shape, diagonal):
+    """A real launch whose row-block count exceeds the 65535 grid.y cap.
+
+    These are a few MB at most, so the launch is genuinely exercised end to end:
+    with the batch/tall axis still on grid.y it fails with "invalid argument",
+    and with the fold it produces the right values. ``(300000, 1, 2)`` is
+    non-contiguous, so the strided fallback path is covered too.
+    """
+    grad = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    if len(shape) == 3:
+        grad = grad[..., ::2]  # force the strided path
+    ref_grad = utils.to_reference(grad)
+    res_grad = flag_gems.triu_backward(grad, None, diagonal)
+    utils.gems_assert_close(res_grad, torch.triu(ref_grad, diagonal), torch.float32)

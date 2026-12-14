@@ -59,6 +59,7 @@ def _triu_bwd_rows_kernel(
     R,
     ROWS: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    NUM_C: tl.constexpr,
     I64: tl.constexpr,
 ):
     """Contiguous case: flat (R, N) view, `ROWS` rows per program.
@@ -76,8 +77,16 @@ def _triu_bwd_rows_kernel(
     (wide vector accesses) and skips reading `grad_output` in the zeroed region
     entirely, which removes half of the read traffic.
     """
-    pid_c = tl.program_id(0)
-    pid_r = tl.program_id(1)
+    # Both axes are folded onto program-id x. CUDA caps ``gridDim.y`` at 65535,
+    # and ``pid_r`` spans ``cdiv(R, ROWS)`` blocks where ``R`` is the product of
+    # *all* leading dims, so an ordinary wide-batch or tall tensor overflows it
+    # (e.g. R=600000, ROWS=8 -> 75000 blocks) and the launch fails with
+    # "invalid argument". gridDim.x allows 2**31-1 programs, so the row block is
+    # decomposed here instead (cf. ``col2im_backward._tile_kernel``); the column
+    # block varies fastest so consecutive programs still share a row band.
+    pid = tl.program_id(0)
+    pid_c = pid % NUM_C
+    pid_r = pid // NUM_C
 
     c0 = pid_c * BLOCK_N
     c1 = c0 + BLOCK_N
@@ -196,6 +205,33 @@ def _plan(n_elem, n, n_rows, n_sm):
     return block_n, rows, warps
 
 
+def _launch_rows(g, out, M, N, diag, R, n_elem, n_sm):
+    """Launch ``_triu_bwd_rows_kernel`` with the whole grid folded onto x.
+
+    ``gridDim.y`` caps at 65535 and ``cdiv(R, ROWS)`` easily exceeds that, so the
+    row-block axis is folded into ``gridDim.x`` (which allows 2**31-1 programs)
+    and decomposed in the kernel; ``NUM_C`` is the divisor it divides back out.
+    """
+    block_n, rows, warps = _plan(n_elem, N, R, n_sm)
+    num_c = triton.cdiv(N, block_n)
+    grid = (num_c * triton.cdiv(R, rows),)
+    with torch_device_fn.device(g.device):
+        _triu_bwd_rows_kernel[grid](
+            g,
+            out,
+            M,
+            N,
+            diag,
+            R,
+            ROWS=rows,
+            BLOCK_N=block_n,
+            NUM_C=num_c,
+            I64=n_elem > 2**31,
+            num_warps=warps,
+            num_stages=1,
+        )
+
+
 def triu_backward(
     grad_output: torch.Tensor, self: torch.Tensor, diagonal: int = 0
 ) -> torch.Tensor:
@@ -218,23 +254,7 @@ def triu_backward(
     n_sm = _num_sm(g.device)
 
     if g.is_contiguous():
-        i64 = n_elem > 2**31
-        block_n, rows, warps = _plan(n_elem, N, R, n_sm)
-        grid = (triton.cdiv(N, block_n), triton.cdiv(R, rows))
-        with torch_device_fn.device(g.device):
-            _triu_bwd_rows_kernel[grid](
-                g,
-                out,
-                M,
-                N,
-                diag,
-                R,
-                ROWS=rows,
-                BLOCK_N=block_n,
-                I64=i64,
-                num_warps=warps,
-                num_stages=1,
-            )
+        _launch_rows(g, out, M, N, diag, R, n_elem, n_sm)
         return out
 
     stride = g.stride()
@@ -248,23 +268,7 @@ def triu_backward(
     # and the result stays correct for any rank.
     if len(shape) - 2 > _MAX_LEADING_DIMS:
         dense = g.contiguous()
-        i64 = n_elem > 2**31
-        block_n, rows, warps = _plan(n_elem, N, R, n_sm)
-        grid = (triton.cdiv(N, block_n), triton.cdiv(R, rows))
-        with torch_device_fn.device(g.device):
-            _triu_bwd_rows_kernel[grid](
-                dense,
-                out,
-                M,
-                N,
-                diag,
-                R,
-                ROWS=rows,
-                BLOCK_N=block_n,
-                I64=i64,
-                num_warps=warps,
-                num_stages=1,
-            )
+        _launch_rows(dense, out, M, N, diag, R, n_elem, n_sm)
         return out
 
     shp = _pad7(shape[:-2], 1)
