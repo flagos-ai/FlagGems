@@ -1854,7 +1854,7 @@ class MulFunction(torch.autograd.Function):
 
 
 def mul(A, B, *, out=None):
-    logger.debug("GEMS_ENFLAME MUL")
+    logger.debug("GEMS_ENFLAME_GCU400 MUL")
     # Autograd-tracked calls go through MulFunction so the backward pass runs
     # the fused Triton kernel above instead of the generic decomposition.
     if (
@@ -1882,7 +1882,7 @@ def _mul_forward(A, B, *, out=None):
 
 
 def mul_(A, B):
-    logger.debug("GEMS_ENFLAME MUL_")
+    logger.debug("GEMS_ENFLAME_GCU400 MUL_")
     if not isinstance(A, torch.Tensor):
         raise TypeError("mul_ expects the first argument to be a tensor")
     dtype = _result_dtype(A, B)

@@ -1,3 +1,4 @@
+import logging
 import math
 from typing import List, Tuple, Union
 
@@ -9,6 +10,8 @@ from flag_gems.ops.cat import _is_graph_tensor
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.memory_overlap import assert_no_overlap
+
+logger = logging.getLogger(__name__)
 
 _ASCEND_MAX_CORE_DIM = 65535
 
@@ -155,6 +158,7 @@ def cat(
     ],
     dim: int = 0,
 ):
+    logger.debug("GEMS_ASCEND CAT")
     # Fake, Meta, and functional tensors must use the shared graph registration.
     if any(
         _is_graph_tensor(t)

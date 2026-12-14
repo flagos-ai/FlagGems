@@ -208,7 +208,7 @@ def _launch_zero_kernel(tensor: torch.Tensor) -> torch.Tensor:
 
 
 def zero(*args, **kwargs):
-    logger.debug("GEMS_ENFLAME ZERO")
+    logger.debug("GEMS_ENFLAME_GCU400 ZERO")
     target = None
     if len(args) >= 1 and isinstance(args[0], torch.Tensor):
         target = args[0]
@@ -240,5 +240,5 @@ def zero_out(*args, **kwargs):
 
 
 def zero_(x: torch.Tensor) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME ZERO_")
+    logger.debug("GEMS_ENFLAME_GCU400 ZERO_")
     return _launch_zero_kernel(x)

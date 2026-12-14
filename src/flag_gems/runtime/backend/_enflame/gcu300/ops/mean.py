@@ -53,7 +53,7 @@ def mean_kernel_2(mid, out, M, MID_SIZE, BLOCK_MID: tl.constexpr):
 
 
 def mean(inp, *, dtype=None):
-    logger.debug("GEMS_ENFLAME MEAN")
+    logger.debug("GEMS_ENFLAME_GCU300 MEAN")
     if not inp.is_contiguous():
         inp = inp.contiguous()
     M = inp.numel()

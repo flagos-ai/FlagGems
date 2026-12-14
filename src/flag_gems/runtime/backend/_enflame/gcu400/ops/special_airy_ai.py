@@ -347,7 +347,7 @@ def special_airy_ai_func(x):
 
 
 def special_airy_ai(A):
-    logger.debug("GEMS_ENFLAME SPECIAL_AIRY_AI")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_AIRY_AI")
     return special_airy_ai_func(A)
 
 

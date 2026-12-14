@@ -26,9 +26,13 @@ cross-program race.  That folds the zero fill into the scatter kernel and keeps
 the atomic destination lines in L2 between the two phases.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # Per-device cap on concurrently resident programs (device metadata only).
 _DEV_CAP = {}
@@ -172,6 +176,7 @@ def _fmp_bwd_scatter_strided(
 def fractional_max_pool2d_backward(
     grad_output, self, kernel_size, output_size, indices
 ):
+    logger.debug("GEMS_METAX FRACTIONAL_MAX_POOL2D_BACKWARD")
     global _CAP
     grad_input = torch.empty_like(
         self, dtype=grad_output.dtype, memory_format=torch.contiguous_format

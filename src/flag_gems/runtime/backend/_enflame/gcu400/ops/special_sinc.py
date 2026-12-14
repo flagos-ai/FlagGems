@@ -98,7 +98,7 @@ def special_sinc_func(x):
 
 
 def special_sinc(A):
-    logger.debug("GEMS_ENFLAME SPECIAL_SINC")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_SINC")
     if _fast_path_allowed(A):
         out = torch.empty_like(A)
         numel = A.numel()

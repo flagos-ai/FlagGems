@@ -22,9 +22,13 @@ strides derived inside the kernel.  Fallbacks: strided dot kernel for
 non-contiguous operands, FMA kernel for tiny channels / float64.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -301,6 +305,7 @@ def conv_tbc(input, weight, bias, pad=0, out=None, **kwargs):
     # Tolerate the out-variant forms:
     #   run(x, w, b, out_tensor)              -> out passed positionally
     #   run(x, w, b, pad=0, out=out_tensor)   -> keyword out
+    logger.debug("GEMS_METAX CONV_TBC")
     if out is None:
         if isinstance(pad, torch.Tensor):
             out = pad

@@ -240,7 +240,7 @@ class AngleFunction(torch.autograd.Function):
 
 
 def angle(input_tensor: torch.Tensor) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME ANGLE")
+    logger.debug("GEMS_ENFLAME_GCU400 ANGLE")
     if torch.is_grad_enabled() and input_tensor.requires_grad:
         return AngleFunction.apply(input_tensor)
     return _angle_impl(input_tensor)

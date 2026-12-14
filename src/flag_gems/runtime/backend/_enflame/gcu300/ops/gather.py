@@ -221,7 +221,7 @@ _gather_func = GatherFunction()
 
 
 def gather(inp, dim, index, out=None, sparse_grad=False):
-    logger.debug("GEMS_ENFLAME GATHER")
+    logger.debug("GEMS_ENFLAME_GCU300 GATHER")
 
     # index must have same number of dimensions as input
     if index.ndim != inp.ndim:

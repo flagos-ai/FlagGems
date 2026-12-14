@@ -138,7 +138,7 @@ def embedding(weight, indices, padding_idx=-1, scale_grad_by_freq=False, sparse=
     version uses host-side int32 indices plus a ``[ROWS, BLOCK_N]`` 2D tile
     and matches the reference bit-exactly in measurement.
     """
-    logger.debug("GEMS_ENFLAME EMBEDDING_FORWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 EMBEDDING")
     assert not sparse, "Currently do not support sparse format"
 
     M = indices.numel()

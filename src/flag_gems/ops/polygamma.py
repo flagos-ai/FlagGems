@@ -441,12 +441,14 @@ def _polygamma_zeta_args(n):
 # Entry points
 # ---------------------------------------------------------------------------
 def polygamma(n, A):
+    logger.debug("GEMS POLYGAMMA")
     if torch.is_grad_enabled() and A.requires_grad:
         return _PolygammaFunction.apply(n, A, False)
     return _polygamma_raw(n, A)
 
 
 def polygamma_(A, n):
+    logger.debug("GEMS POLYGAMMA_")
     return _polygamma_inplace_raw(A, n)
 
 

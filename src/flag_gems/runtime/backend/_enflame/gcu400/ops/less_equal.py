@@ -222,6 +222,7 @@ def _le_cmp_run(A, B, out):
 
 def less_equal(A, B):
     # Constant logging is disabled (equivalent rewrite in fix4)
+    logger.debug("GEMS_ENFLAME_GCU400 LESS_EQUAL")
     if (
         isinstance(B, torch.Tensor)
         and A.device == B.device

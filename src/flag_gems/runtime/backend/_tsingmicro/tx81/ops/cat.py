@@ -77,6 +77,7 @@ def copy_func(x):
 def cat(
     A: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]], dim: int = 0
 ) -> torch.Tensor:
+    logger.debug("GEMS_TSINGMICRO_TX81 CAT")
     if any(
         t.ndim == 0
         or t.numel() == 0
@@ -88,7 +89,6 @@ def cat(
         from flag_gems.ops.cat import cat as common_cat
 
         return common_cat(A, dim)
-    logger.debug("GEMS_TSINGMICRO CAT")
 
     if len(A) == 0:
         raise RuntimeError("torch.cat(): expected a non-empty list of Tensors")

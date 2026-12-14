@@ -71,3 +71,47 @@ def test_index_select_non_contiguous_index(shape, dim, dtype):
     res_out = flag_gems.index_select(inp, dim, index)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.index_select
+@pytest.mark.parametrize(
+    "shape,strided,dim,indices",
+    [
+        ((8, 16), True, 1, []),
+        ((4, 8), False, 0, []),
+        ((4, 8), False, -1, []),
+        ((2, 4, 8), False, 1, []),
+        ((4, 0), False, 1, []),
+        ((0, 8), False, 1, [0, 1]),
+        ((4, 0), False, 0, [0, 1]),
+    ],
+)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_index_select_empty_index_and_empty_input(
+    monkeypatch, shape, strided, dim, indices, dtype
+):
+    mod_globals = flag_gems.index_select.__globals__
+
+    class _NoLaunch:
+        def __getitem__(self, grid):
+            pytest.fail(f"empty index_select unexpectedly launched kernel grid {grid}")
+
+    if "index_select_kernel" in mod_globals:
+        monkeypatch.setitem(mod_globals, "index_select_kernel", _NoLaunch())
+    if "index_select_tv_kernel" in mod_globals:
+        monkeypatch.setitem(mod_globals, "index_select_tv_kernel", _NoLaunch())
+
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    if strided:
+        inp = inp[::2, ::2]
+    index = torch.tensor(indices, dtype=torch.int64, device=flag_gems.device)
+
+    ref_out = torch.index_select(
+        utils.to_reference(inp), dim, utils.to_reference(index)
+    )
+    res_out = flag_gems.index_select(inp, dim, index)
+
+    assert res_out.shape == ref_out.shape
+    assert res_out.stride() == ref_out.stride()
+    assert res_out.dtype == ref_out.dtype
+    utils.gems_assert_equal(res_out, ref_out)
