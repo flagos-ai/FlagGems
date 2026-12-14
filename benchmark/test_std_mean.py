@@ -380,9 +380,11 @@ def test_std_mean_backward():
     # UnaryReductionBenchmark passes (inp, dim) for multi-dim shapes, so the
     # callables must accept the dim argument.
     bench = base.UnaryReductionBenchmark(
-        op_name="std_mean_backward",
+        op_name="std_mean",
         torch_op=lambda inp, dim=None: torch.std_mean(inp, dim=dim, keepdim=False)[0],
-        gems_op=lambda inp, dim=None: flag_gems.std_mean(inp)[0],
+        gems_op=lambda inp, dim=None: flag_gems.std_mean_correction(
+            inp, dim=dim, keepdim=False
+        )[0],
         dtypes=consts.FLOAT_DTYPES,
         is_backward=True,
     )

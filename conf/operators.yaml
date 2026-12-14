@@ -23015,7 +23015,7 @@ ops:
     grad * (x - mean) / ((N - correction) * std) and the mean gradient is
     grad / N, each reduced over the reduced dims.
   for:
-  - std_mean_backward
+  - std_mean
   labels:
   - aten
   - reduction
