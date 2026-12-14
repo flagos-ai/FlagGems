@@ -686,16 +686,15 @@ def _launch_panel(grid, args):
     kernel = _panel_solve_kernel
     knobs = getattr(triton, "knobs", None)
     # Older Triton installations and other vendors retain ordinary JIT dispatch.
-    # The cache key below reads ``compilation.instrumentation_mode`` and
-    # ``nvidia.ptxas_options``; neither exists on every Triton release (3.5.0
-    # has neither), so their absence also means "use ordinary dispatch".
+    # The cache key below reads ``compilation.instrumentation_mode``, which does
+    # not exist on every Triton release (3.5.0 has no such knob); its absence
+    # also means "use ordinary dispatch".
     if (
         runtime.device.vendor_name != "nvidia"
         or knobs is None
         or not hasattr(kernel, "device_caches")
         or not hasattr(knobs, "nvidia")
-        or not hasattr(knobs.nvidia, "ptxas_options")
-        or not hasattr(knobs.compilation, "instrumentation_mode")
+        or getattr(knobs.compilation, "instrumentation_mode", None) is None
         or kernel.pre_run_hooks
     ):
         kernel[grid](*args, num_warps=4)
