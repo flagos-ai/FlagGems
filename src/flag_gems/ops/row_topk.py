@@ -232,10 +232,46 @@ def _setup_context(ctx, inputs, output):
     ctx.save_for_backward(output[1])
 
 
+if hasattr(torch, "musa"):
+    # Let MUSA own both directions of the custom op. Lowering zeros and
+    # scatter together needs Inductor's mtgpu tuner, which the FlagTree
+    # 0.7.0 MUSA build does not include.
+    @torch.library.custom_op(
+        "flag_gems_row_topk::musa_scatter_grad", mutates_args=(), device_types="musa"
+    )
+    def _musa_scatter_grad(
+        grad_values: torch.Tensor, indices: torch.Tensor, dim: int, shape: list[int]
+    ) -> torch.Tensor:
+        grad_input = grad_values.new_zeros(shape)
+        return grad_input.scatter_(dim, indices, grad_values)
+
+    @_musa_scatter_grad.register_fake
+    def _fake_scatter_grad(grad_values, indices, dim, shape):
+        return grad_values.new_empty(shape)
+
+    def _scatter_context(ctx, inputs, output):
+        _, indices, dim, _ = inputs
+        ctx.dim = dim
+        ctx.save_for_backward(indices)
+
+    def _scatter_backward(ctx, grad):
+        (indices,) = ctx.saved_tensors
+        return grad.gather(ctx.dim, indices), None, None, None
+
+    _musa_scatter_grad.register_autograd(
+        _scatter_backward, setup_context=_scatter_context
+    )
+
+
 def _backward(ctx, grad_values, unused_indices):
     (indices,) = ctx.saved_tensors
-    grad_input = grad_values.new_zeros(ctx.input_shape)
-    grad_input.scatter_(ctx.dim, indices, grad_values)
+    if grad_values.device.type == "musa":
+        grad_input = _musa_scatter_grad(
+            grad_values, indices, ctx.dim, list(ctx.input_shape)
+        )
+    else:
+        grad_input = grad_values.new_zeros(ctx.input_shape)
+        grad_input.scatter_(ctx.dim, indices, grad_values)
     return grad_input, None, None, None, None
 
 
