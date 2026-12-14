@@ -156,7 +156,13 @@ def test_repeat_backward_noncontiguous(dtype):
     ),
 )
 def test_repeat_backward_single_kernel():
-    from torch.profiler import ProfilerActivity, profile
+    from torch.profiler import ProfilerActivity, profile, supported_activities
+
+    activities = supported_activities()
+    activity = getattr(ProfilerActivity, flag_gems.device.upper(), None)
+    if activity not in activities:
+        activity = getattr(ProfilerActivity, "PrivateUse1", None)
+    assert activity in activities, f"No device profiler for {flag_gems.device}"
 
     inp = torch.randn(
         (32, 64), dtype=torch.float32, device=flag_gems.device, requires_grad=True
@@ -165,7 +171,7 @@ def test_repeat_backward_single_kernel():
     grad = torch.randn((64, 192), dtype=torch.float32, device=flag_gems.device)
     out = flag_gems.repeat(inp, repeats)
 
-    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+    with profile(activities=[activity]) as prof:
         torch.autograd.grad(out, inp, grad)
         flag_gems.runtime.torch_device_fn.synchronize()
 
@@ -202,3 +208,13 @@ def test_thead_scalar_repeat_integer_count():
     x = torch.tensor(7.0, device=flag_gems.device)
     result = thead_repeat(x, 2)
     utils.gems_assert_equal(result, torch.full((2,), 7.0))
+
+
+@pytest.mark.repeat
+@pytest.mark.skipif(flag_gems.vendor_name != "iluvatar", reason="Iluvatar repeat")
+@pytest.mark.parametrize("sizes", [(2, 3, 1, 2, 1), (2, 1, 2, 1, 1, 2)])
+def test_iluvatar_repeat_high_rank(sizes):
+    host = torch.arange(2 * 3 * 5 * 7 * 11, dtype=torch.float32).reshape(2, 3, 5, 7, 11)
+    x = host.to(flag_gems.device).transpose(1, 4)
+    actual = flag_gems.repeat(x, sizes)
+    utils.gems_assert_equal(actual.cpu(), host.transpose(1, 4).repeat(sizes))
