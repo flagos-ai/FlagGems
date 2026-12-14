@@ -65,9 +65,20 @@ def _tril_backward_kernel(
     WIDE: tl.constexpr,
     CONTIG: tl.constexpr,
 ):
-    pid_n = tl.program_id(0)
-    pid_m = tl.program_id(1)
-    pb = tl.program_id(2)
+    # The whole grid is folded onto the single program-id axis x. CUDA caps
+    # ``gridDim.y`` and ``.z`` at 65535, and the batch count is a free product of
+    # leading dimensions -- a (65536, 1, 1) input alone overflows ``.z`` and the
+    # launch fails with "invalid argument". ``gridDim.x`` allows 2**31-1
+    # programs, so the block index is decomposed here instead (the same shape as
+    # ``col2im_backward._tile_kernel``). ``pid_n`` varies fastest so consecutive
+    # programs still share a row band and keep the stores coalesced.
+    pid = tl.program_id(0)
+    num_n = tl.cdiv(N, BLOCK_N)
+    pid_n = pid % num_n
+    rest = pid // num_n
+    num_m = tl.cdiv(M, BLOCK_M)
+    pid_m = rest % num_m
+    pb = rest // num_m
 
     rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -131,11 +142,12 @@ def _batch_uniform(grad):
 
 
 def _launch(g, o, M, N, diag, B, srow, scol, sbatch, wide, contig):
+    # Batch is folded into grid x (see the kernel header): gridDim.y/.z cap at
+    # 65535, while .x allows 2**31-1 programs. The kernel recovers (pid_n,
+    # pid_m, pb) by dividing out the N and M block counts.
     _tril_backward_kernel[
         lambda meta: (
-            triton.cdiv(N, meta["BLOCK_N"]),
-            triton.cdiv(M, meta["BLOCK_M"]),
-            B,
+            triton.cdiv(N, meta["BLOCK_N"]) * triton.cdiv(M, meta["BLOCK_M"]) * B,
         )
     ](g, o, M, N, diag, srow, scol, sbatch, WIDE=wide, CONTIG=contig)
 

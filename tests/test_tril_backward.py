@@ -188,3 +188,57 @@ def test_tril_backward_keeps_cpu_autograd():
         )
     finally:
         lib._destroy()
+
+
+@pytest.mark.tril_backward
+@pytest.mark.parametrize(
+    "M, N, BLOCK_M, BLOCK_N, B",
+    [
+        (1, 1, 16, 16, 1),
+        (33, 17, 16, 16, 1),
+        (33, 17, 16, 16, 70000),  # grid.z would have been 70000
+        (2, 3, 4, 8, 65536),
+        (5, 7, 32, 32, 3),
+    ],
+)
+def test_tril_backward_grid_decomposition(M, N, BLOCK_M, BLOCK_N, B):
+    """The folded grid x recovers every (pid_n, pid_m, pb) exactly once.
+
+    CUDA caps ``gridDim.y``/``.z`` at 65535, so the batch count is folded into
+    ``gridDim.x`` and the block index is decomposed in-kernel. This recomputes
+    the same decomposition on the host for a synthetic, large ``B`` -- it is a
+    pure index-mapping check and runs no kernel.
+    """
+    num_n = -(-N // BLOCK_N)
+    num_m = -(-M // BLOCK_M)
+    total = num_n * num_m * B
+    seen = set()
+    for pid in range(total):
+        pid_n = pid % num_n
+        rest = pid // num_n
+        pid_m = rest % num_m
+        pb = rest // num_m
+        assert 0 <= pid_n < num_n
+        assert 0 <= pid_m < num_m
+        assert 0 <= pb < B
+        key = (pid_n, pid_m, pb)
+        assert key not in seen, f"block {key} visited twice"
+        seen.add(key)
+    assert len(seen) == total
+    # The x-axis alone must hold the whole grid.
+    assert total < 2**31
+
+
+@pytest.mark.tril_backward
+@pytest.mark.parametrize("shape", [(65536, 1, 1), (70000, 2, 3)])
+def test_tril_backward_large_batch_launch(shape):
+    """A real launch whose batch count exceeds the 65535 grid.y/.z cap.
+
+    These shapes are tiny in bytes (65536 * 4 B), so this is a genuine
+    end-to-end launch, not just an index check: it fails with "invalid argument"
+    if the launch still puts the batch on grid.z.
+    """
+    grad = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    ref_grad = utils.to_reference(grad)
+    res_grad = flag_gems.tril_backward(grad, None, 0)
+    utils.gems_assert_close(res_grad, torch.tril(ref_grad, 0), torch.float32)
