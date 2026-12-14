@@ -787,3 +787,74 @@ def test_sum_dim_out_preserves_strided_buffer(shape, dim):
     utils.gems_assert_close(out, expected, expected.dtype, atol=0)
     expected_gaps = torch.full_like(expected, -77)
     utils.gems_assert_close(backing[1::2], expected_gaps, expected.dtype, atol=0)
+
+
+@pytest.mark.sum
+@pytest.mark.sum_dim
+@pytest.mark.prod
+@pytest.mark.prod_dim
+@pytest.mark.parametrize("name", ["sum", "prod"])
+@pytest.mark.parametrize("dim", [None, 1])
+def test_explicit_bool_fractional_cast(name, dim):
+    inp = torch.tensor([[-0.5, 0.125], [0.0, 0.5]], device=flag_gems.device)
+    reference = getattr(torch, name)
+    entry = name if dim is None else f"{name}_dim"
+    args = (inp,) if dim is None else (inp, dim)
+    expected = reference(*args, dtype=torch.bool)
+    key = (
+        name
+        if dim is None
+        else {"sum": "sum.dim_IntList", "prod": "prod.dim_int"}[name]
+    )
+    with utils.scoped_reduction_registration(entry):
+        assert key in flag_gems.all_registered_keys()
+        actual = reference(*args, dtype=torch.bool)
+    assert actual.dtype == torch.bool
+    utils.gems_assert_equal(actual, expected)
+
+
+@pytest.mark.sum
+@pytest.mark.sum_dim
+@pytest.mark.parametrize("width", [256, 65536])
+@pytest.mark.parametrize("dim", [None, 1, 0, (1, 2)])
+def test_explicit_bool_sum_across_tiles(width, dim):
+    inp = torch.zeros((2, width), dtype=torch.bool)
+    if width == 256:
+        inp[0] = True
+    else:
+        inp[0, 0] = inp[0, width // 2] = True
+    if dim == 0:
+        inp = inp.t().contiguous()
+    elif dim == (1, 2):
+        inp = inp.reshape(2, 2, width // 2)
+    inp = inp.to(flag_gems.device)
+    kwargs = {} if dim is None else {"dim": dim}
+    expected = torch.sum(inp, dtype=torch.bool, **kwargs)
+    expected_count = torch.sum(inp, **kwargs)
+    entry = "sum" if dim is None else "sum_dim"
+    key = "sum" if dim is None else "sum.dim_IntList"
+    with utils.scoped_reduction_registration(entry):
+        assert key in flag_gems.all_registered_keys()
+        actual = torch.sum(inp, dtype=torch.bool, **kwargs)
+        count = torch.sum(inp, **kwargs)
+    assert actual.dtype == torch.bool
+    assert count.dtype == torch.int64
+    utils.gems_assert_equal(actual, expected)
+    utils.gems_assert_equal(actual.view(torch.uint8), expected.view(torch.uint8))
+    utils.gems_assert_equal(count, expected_count)
+
+
+@pytest.mark.sum_dim_out
+def test_explicit_bool_sum_strided_out():
+    inp = torch.full((2, 256), 0.25, device=flag_gems.device)
+    expected = torch.sum(inp, dim=1, dtype=torch.bool)
+    backing = torch.zeros((2, 2), dtype=torch.bool, device=inp.device)
+    out = backing[:, 1]
+    with utils.scoped_reduction_registration("sum_dim_out"):
+        assert "sum.IntList_out" in flag_gems.all_registered_keys()
+        actual = torch.ops.aten.sum.IntList_out(
+            inp, [1], False, dtype=torch.bool, out=out
+        )
+    assert actual is out
+    utils.gems_assert_equal(out, expected)
+    utils.gems_assert_equal(backing[:, 0], torch.zeros_like(expected))
