@@ -294,13 +294,13 @@ def test_convolution_overrideable_small_halo(shape, out_channels, dtype):
 @pytest.mark.convolution_overrideable
 @pytest.mark.skipif(
     flag_gems.vendor_name != "ascend",
-    reason="Ascend phase-packed stride-two regression",
+    reason="Ascend stride-two regression",
 )
 @pytest.mark.parametrize(
     "shape", [(16, 32, 16, 32), (16, 32, 24, 24), (32, 32, 24, 32)]
 )
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
-def test_convolution_overrideable_stride2_phase(shape, dtype):
+def test_convolution_overrideable_stride2(shape, dtype):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     weight = torch.randn((24, 32, 3, 3), dtype=dtype, device=inp.device)
     params = ([2, 2], [1, 1], [1, 1], False, [0, 0], 1)

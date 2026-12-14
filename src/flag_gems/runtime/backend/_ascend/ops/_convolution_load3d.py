@@ -12,10 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Optional dense convolution Load3D kernels for Ascend 910B4-1."""
+"""Packed, runtime-tiled Load3D for dense Ascend910B4-1 convolution."""
 
-import logging
-import stat
+import functools
+import hashlib
+import subprocess
+import tempfile
 import threading
 from pathlib import Path
 
@@ -23,33 +25,28 @@ import torch
 import triton
 import triton.language as tl
 from triton.compiler.compiler import make_backend
-from triton.compiler.errors import CompilationError, MLIRCompilationError
 from triton.language.extra.cann import extension as al
 
 from flag_gems.utils import libentry
+from flag_gems.utils.code_cache import code_cache_dir
 
-logger = logging.getLogger(__name__)
-_launchers = {}
-_launcher_lock = threading.Lock()
-# N, C, H, W, output channels, kernel width, stride
-_LAYOUTS = {
-    (16, 32, 24, 24, 24, 3, 1): "small_s1",
-    (32, 64, 64, 64, 32, 3, 1): "conv_case1",
-    (32, 64, 128, 128, 32, 3, 1): "conv_case2",
-    (16, 32, 24, 24, 24, 3, 2): "small_s2",
-    (32, 64, 64, 64, 32, 5, 1): "conv_case4",
-}
+_FILTER_TILE = 32
+_L1_BYTES = 512 * 1024
+_HALF_L0A_BYTES = 32 * 1024
+_L0C_BYTES = 256 * 1024
+_LAUNCHERS = {}
+_LAUNCH_LOCK = threading.Lock()
 
 
-def _register_load3d_op(layout, suffix, symbol):
-    name = f"{__name__.replace('.', '_')}_{layout}_{suffix}"
+def _register(suffix):
+    name = f"{__name__.replace('.', '_')}_{suffix}"
     return al.register_custom_op(
         type(
             name,
             (),
             {
                 "name": name,
-                "symbol": symbol,
+                "symbol": f"convolution_load3d_{suffix}",
                 "core": al.CORE.CUBE,
                 "pipe": al.PIPE.PIPE_ALL,
                 "mode": al.MODE.SIMD,
@@ -58,353 +55,378 @@ def _register_load3d_op(layout, suffix, symbol):
     )
 
 
-_OPERATORS = {}
-_MIXED_OPERATORS = {}
-for layout in _LAYOUTS.values():
-    for dtype, suffix in (
-        (torch.float16, "f16"),
-        (torch.float32, "f32"),
-        (torch.bfloat16, "bf16"),
-    ):
-        symbol = f"task003_{layout}_{suffix}"
-        if layout == "conv_case2" and dtype != torch.bfloat16:
-            symbol = f"task003_public_conv_{suffix}"
-        _OPERATORS[layout, dtype] = _register_load3d_op(layout, suffix, symbol)
-        if layout.startswith("conv_case"):
-            _MIXED_OPERATORS[layout, dtype] = _register_load3d_op(
-                f"mix_{layout}", suffix, f"task003_mix_{layout}_{suffix}"
-            )
+_OPERATORS = {
+    torch.float16: _register("f16"),
+    torch.bfloat16: _register("bf16"),
+    torch.float32: _register("f32"),
+}
 
 
 @libentry()
-@triton.jit
-def _pack_input_and_filters(
+@triton.jit(
+    do_not_specialize=["batches", "channels", "filters", "plane", "taps", "step"]
+)
+def _pack(
     X,
     W,
     PackedX,
     PackedW,
-    N: tl.constexpr,
-    C: tl.constexpr,
-    OUT_CHANNELS: tl.constexpr,
-    PLANE: tl.constexpr,
-    TAPS: tl.constexpr,
+    batches,
+    channels,
+    filters,
+    plane,
+    taps,
+    step,
+    PADDED_TAPS: tl.constexpr,
     C0: tl.constexpr,
-    OC_TILE: tl.constexpr,
-    GROUP: tl.constexpr,
-    BM: tl.constexpr,
+    FILTER_TILE: tl.constexpr,
+    BLOCK: tl.constexpr,
+    SPAN: tl.constexpr,
+    GATHER_ROWS: tl.constexpr,
 ):
-    program = tl.program_id(0)
-    positions: tl.constexpr = tl.cdiv(PLANE, BM)
-    input_tiles: tl.constexpr = N * (C // (C0 * GROUP)) * positions
-    if program < input_tiles:
-        plane = program // positions * GROUP
-        pos = program % positions * BM
-        if GROUP == 1:
-            input_src = tl.make_block_ptr(
-                X + plane * C0 * PLANE,
-                (C0, PLANE),
-                (PLANE, 1),
-                (0, pos),
-                (C0, BM),
+    positions = tl.cdiv(plane, BLOCK)
+    channel_groups = tl.cdiv(channels, C0)
+    input_tiles = batches.to(tl.int64) * channel_groups * positions
+    weight_tiles = (
+        channel_groups * tl.cdiv(filters, FILTER_TILE) * (FILTER_TILE // GATHER_ROWS)
+    )
+    for program in range(
+        tl.program_id(0).to(tl.int64), input_tiles + weight_tiles, tl.num_programs(0)
+    ):
+        if program < input_tiles:
+            group = program // positions
+            batch = group // channel_groups
+            first_channel = (group % channel_groups).to(tl.int32) * C0
+            count = tl.minimum(C0, channels - first_channel)
+            pos = (program % positions).to(tl.int32) * BLOCK
+            src = tl.make_block_ptr(
+                X + (batch * channels + first_channel) * plane * step,
+                (count, (plane - 1) * step + 1),
+                (plane * step, 1),
+                (0, pos * step),
+                (C0, SPAN),
                 (1, 0),
             )
             input_dst = tl.make_block_ptr(
-                PackedX + plane * PLANE * C0,
-                (PLANE, C0),
+                PackedX + group * C0 * plane,
+                (plane, C0),
                 (C0, 1),
                 (pos, 0),
-                (BM, C0),
+                (BLOCK, C0),
                 (1, 0),
             )
-            if PLANE % BM:
-                values = tl.load(input_src, boundary_check=(1,), padding_option="zero")
-                tl.store(input_dst, tl.trans(values), boundary_check=(0,))
-            else:
-                tl.store(input_dst, tl.trans(tl.load(input_src)))
+            input_values = tl.load(src, boundary_check=(0, 1), padding_option="zero")
+            if SPAN > BLOCK:
+                pick = tl.broadcast_to(
+                    (tl.arange(0, BLOCK) * step)[None, :], (C0, BLOCK)
+                )
+                input_values = tl.gather(input_values, pick, axis=1)
+            tl.store(input_dst, tl.trans(input_values), boundary_check=(0,))
         else:
-            grouped_src = tl.make_block_ptr(
-                X + plane * C0 * PLANE,
-                (GROUP, C0, PLANE),
-                (C0 * PLANE, PLANE, 1),
-                (0, 0, pos),
-                (GROUP, C0, BM),
-                (2, 1, 0),
+            index = (program - input_tiles).to(tl.int32)
+            # Padding the output dimension to a Cube tile also reserves whole
+            # groups of GATHER_ROWS for the last physical filter block.
+            channel_group = index % channel_groups
+            weight_channels = tl.minimum(C0, channels - channel_group * C0)
+            filter_group = index // channel_groups
+            first_filter = filter_group * GATHER_ROWS
+            lane = tl.arange(0, PADDED_TAPS * C0)
+            weight_ptr = tl.make_block_ptr(
+                W + channel_group * C0 * taps,
+                (filters, weight_channels * taps),
+                (channels * taps, 1),
+                (first_filter, 0),
+                (GATHER_ROWS, PADDED_TAPS * C0),
+                (1, 0),
             )
-            grouped_dst = tl.make_block_ptr(
-                PackedX + plane * PLANE * C0,
-                (GROUP, PLANE, C0),
-                (PLANE * C0, C0, 1),
-                (0, pos, 0),
-                (GROUP, BM, C0),
-                (2, 1, 0),
+            values = tl.load(weight_ptr, boundary_check=(0, 1), padding_option="zero")
+            indices = tl.broadcast_to(
+                (lane % C0 * taps + tl.minimum(lane // C0, taps - 1))[None, :],
+                (GATHER_ROWS, PADDED_TAPS * C0),
             )
-            if PLANE % BM:
-                grouped_values = tl.load(
-                    grouped_src, boundary_check=(2,), padding_option="zero"
-                )
-                tl.store(
-                    grouped_dst, grouped_values.permute((0, 2, 1)), boundary_check=(1,)
-                )
-            else:
-                tl.store(grouped_dst, tl.load(grouped_src).permute((0, 2, 1)))
-    else:
-        output_tiles: tl.constexpr = 32 // OC_TILE
-        channel_group = (program - input_tiles) // output_tiles
-        first_oc = (program - input_tiles) % output_tiles * OC_TILE
-        padded_taps: tl.constexpr = 16 if TAPS == 9 else 32
-        lane = tl.arange(0, padded_taps * C0)
-        oc = first_oc + tl.arange(0, OC_TILE)
-        coefficients = tl.load(
-            W + (oc[:, None] * C + channel_group * C0) * TAPS + lane[None, :],
-            (oc[:, None] < OUT_CHANNELS) & (lane[None, :] < C0 * TAPS),
-            0,
-        )
-        indices = tl.broadcast_to(
-            (lane % C0 * TAPS + lane // C0)[None, :], (OC_TILE, padded_taps * C0)
-        )
-        packed = tl.gather(coefficients, indices, axis=1).reshape(
-            (OC_TILE, padded_taps, C0)
-        )
-        taps = tl.arange(0, padded_taps)
-        weight_dst = (
-            PackedW
-            + ((channel_group * TAPS + taps[:, None, None]) * 32 + oc[None, :, None])
-            * C0
-        )
-        tl.store(
-            weight_dst + tl.arange(0, C0)[None, None, :],
-            packed.permute((1, 0, 2)),
-            taps[:, None, None] < TAPS,
-        )
+            packed = tl.gather(values, indices, axis=1).reshape(
+                (GATHER_ROWS, PADDED_TAPS, C0)
+            )
+            block = first_filter // FILTER_TILE * channel_groups + channel_group
+            weight_dst = tl.make_block_ptr(
+                PackedW + block.to(tl.int64) * taps * FILTER_TILE * C0,
+                (taps, FILTER_TILE * C0),
+                (FILTER_TILE * C0, 1),
+                (0, first_filter % FILTER_TILE * C0),
+                (PADDED_TAPS, GATHER_ROWS * C0),
+                (1, 0),
+            )
+            rows = packed.permute((1, 0, 2)).reshape((PADDED_TAPS, GATHER_ROWS * C0))
+            tl.store(weight_dst, rows, boundary_check=(0,))
 
 
-@triton.jit
-def _load3d_cube(
-    X,
-    W,
-    Y,
-    OP: tl.constexpr,
-    PROGRAMS: tl.constexpr,
-    BATCHES: tl.constexpr,
-    SMALL_IMAGE: tl.constexpr,
-    BITCODE_ID: tl.constexpr,
-):
-    if SMALL_IMAGE:
-        al.custom(OP, X, W, Y, tl.program_id(0), PROGRAMS, BATCHES)
-    else:
-        al.custom(OP, X, W, Y, tl.program_id(0), PROGRAMS, BATCHES, True, True)
-
-
-@triton.jit
-def _load3d_mixed_output(
+@triton.jit(
+    do_not_specialize="tiles height width out_h out_w channels filters size stride padding rows bias_stride".split()
+)
+def _convolve(
     X,
     W,
     Tiled,
     Output,
-    OP: tl.constexpr,
-    PROGRAMS: tl.constexpr,
-    BATCHES: tl.constexpr,
-    PLANE: tl.constexpr,
+    Bias,
+    bias_stride,
+    tiles,
+    height,
+    width,
+    out_h,
+    out_w,
+    channels,
+    filters,
+    size,
+    stride,
+    padding,
+    rows,
+    FILTER_TILE: tl.constexpr,
     POINTS: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    OP: tl.constexpr,
     BITCODE_ID: tl.constexpr,
 ):
     program = tl.program_id(0)
-    tiles_per_image: tl.constexpr = PLANE // POINTS
+    programs = tl.num_programs(0)
     with al.scope(core_mode="cube"):
-        al.custom(OP, X, W, Tiled, program, PROGRAMS, BATCHES)
-    with al.scope(core_mode="vector"):
-        for tile in range(program, BATCHES * tiles_per_image, PROGRAMS):
-            # The Cube helper signals on Fixpipe after writing this tile.
-            al.sync_block_wait("cube", "vector", 5)
-            pos = tile % tiles_per_image * POINTS
-            batch = tile // tiles_per_image
-            src = tl.make_block_ptr(
-                Tiled + tile * POINTS * 32,
-                (POINTS, 32),
-                (32, 1),
-                (0, 0),
-                (POINTS, 32),
-                (1, 0),
-            )
-            dst = tl.make_block_ptr(
-                Output + batch * PLANE * 32,
-                (32, PLANE),
-                (PLANE, 1),
-                (0, pos),
-                (32, POINTS),
-                (1, 0),
-            )
-            tl.store(dst, tl.trans(tl.load(src)))
-
-
-@libentry()
-@triton.jit
-def _unpack_output(
-    Tiled,
-    Output,
-    PLANE: tl.constexpr,
-    OUT_CHANNELS: tl.constexpr,
-    BM: tl.constexpr,
-):
-    pos = tl.program_id(0) * BM
-    batch = tl.program_id(1)
-    src = tl.make_block_ptr(
-        Tiled + batch * PLANE * 32,
-        (PLANE, 32),
-        (32, 1),
-        (pos, 0),
-        (BM, 32),
-        (1, 0),
-    )
-    dst = tl.make_block_ptr(
-        Output + batch * OUT_CHANNELS * PLANE,
-        (OUT_CHANNELS, PLANE),
-        (PLANE, 1),
-        (0, pos),
-        (32, BM),
-        (1, 0),
-    )
-    if OUT_CHANNELS == 32 and PLANE % BM == 0:
-        tl.store(dst, tl.trans(tl.load(src)))
-    else:
-        tile = tl.load(src, boundary_check=(0,), padding_option="zero")
-        tl.store(dst, tl.trans(tile), boundary_check=(0, 1))
-
-
-def _cube_launcher(path, op, arguments, programs, kernel_fn, mode, task_type):
-    device = arguments[0].device
-    key = (device, op.name, arguments[-1])
-    with _launcher_lock:
-        if key in _launchers:
-            return _launchers[key]
-        op.bitcode = str(path)
-        try:
-            kernel = kernel_fn.warmup(
-                *arguments,
-                grid=(programs,),
-                num_warps=4,
-                enable_auto_blockify=False,
-                mix_mode=mode,
-            )
-            if (
-                kernel.metadata.bs_task_type != task_type
-                or kernel.module is not None
-                or kernel.function is not None
-            ):
-                return None
-            # This FlagTree version marks a custom-op-only entry as AIV.
-            # BiSheng identifies the body as AIC or MIX_AIC by its task type.
-            kernel.metadata = kernel.metadata._replace(mix_mode=mode)
-            kernel.packed_metadata = make_backend(kernel.metadata.target).pack_metadata(
-                kernel.metadata
-            )
-            launcher = kernel[(programs, 1, 1)]
-        except (CompilationError, MLIRCompilationError, OSError, RuntimeError) as error:
-            logger.debug("Load3D Cube kernel unavailable: %s", error)
-            launcher = None
-        _launchers[key] = launcher
-        return launcher
-
-
-def convolution_load3d(input, weight, stride, bitcode_path):
-    """Evaluate a validated layout when the device helper is available."""
-    n, c, h, w = input.shape
-    o, _, kh, kw = weight.shape
-    layout = _LAYOUTS.get((n, c, h, w, o, kh, stride))
-    if layout is None or kh != kw or torch.npu.current_device() != input.device.index:
-        return None
-    if torch.npu.get_device_name(input.device) != "Ascend910B4-1":
-        return None
-    path = Path(bitcode_path).absolute()
-    try:
-        artifact = path.stat()
-    except OSError:
-        return None
-    if not stat.S_ISREG(artifact.st_mode):
-        return None
-    # The bitcode is attached by the custom-op registry. Include its identity
-    # in the JIT inputs so a cached launcher cannot silently reuse another body.
-    bitcode_id = f"{path}:{artifact.st_ino}:{artifact.st_mtime_ns}:{artifact.st_size}"
-    small = h == 24
-    programs = 16 if small else 20
-    input_block = 1024 if small or input.dtype == torch.float32 else 2048
-    input_group = 2 if input.dtype == torch.float32 else 1
-    if layout == "conv_case1":
-        if input.dtype == torch.float32:
-            input_block, input_group = 512, 4
-        else:
-            input_block, input_group = 1024, 2
-    weight_oc_tile = 16 if kh == 5 and input.dtype != torch.float32 else 32
-    output_block = 256 if small else 512
-    if h == 64 and input.dtype != torch.float32:
-        output_block = 1024
-    plane = h * w
-    oh, ow = h // stride, w // stride
-    output_plane = oh * ow
-    c0 = 32 // input.element_size()
-    packed_input = torch.empty(input.numel(), device=input.device, dtype=input.dtype)
-    packed_weight = torch.empty(
-        32 * c * kh * kw, device=weight.device, dtype=weight.dtype
-    )
-    tiled_output = torch.empty(
-        (n, output_plane, 32), device=input.device, dtype=input.dtype
-    )
-    output = torch.empty((n, o, oh, ow), device=input.device, dtype=input.dtype)
-    buffers = (packed_input, packed_weight, tiled_output)
-    mixed = _MIXED_OPERATORS.get((layout, input.dtype))
-    mixed_launch = None
-    if mixed is not None:
-        if input.dtype == torch.float32:
-            rows = 8 if layout == "conv_case1" else 4
-        else:
-            rows = 8 if layout == "conv_case2" else 16
-        args = (
-            *buffers,
-            output,
-            mixed.name,
+        al.custom(
+            OP,
+            X,
+            W,
+            Tiled,
+            program,
             programs,
-            n,
-            plane,
-            rows * w,
-            bitcode_id,
+            tiles.to(tl.int64),
+            height,
+            width,
+            out_h,
+            out_w,
+            channels,
+            filters,
+            size,
+            stride,
+            padding,
+            rows,
+            POINTS,
+            bias_stride,
         )
-        mixed_launch = _cube_launcher(
-            path, mixed, args, programs, _load3d_mixed_output, "mix", 32
+    with al.scope(core_mode="vector"):
+        row_blocks = tl.cdiv(out_h, rows)
+        filter_groups = tl.cdiv(filters, FILTER_TILE)
+        for tile in range(program.to(tl.int64), tiles.to(tl.int64), programs):
+            al.sync_block_wait("cube", "vector", 5)
+            first_row = (tile % row_blocks).to(tl.int32) * rows
+            first_filter = (tile // row_blocks % filter_groups).to(
+                tl.int32
+            ) * FILTER_TILE
+            batch = tile // row_blocks // filter_groups
+            positions = tl.minimum(rows, out_h - first_row) * out_w
+            count = tl.minimum(FILTER_TILE, filters - first_filter)
+            src = tl.make_block_ptr(
+                Tiled + tile * POINTS * FILTER_TILE,
+                (positions, FILTER_TILE),
+                (FILTER_TILE, 1),
+                (0, 0),
+                (POINTS, FILTER_TILE),
+                (1, 0),
+            )
+            plane = out_h * out_w
+            dest = Output + (batch * filters + first_filter) * plane + first_row * out_w
+            dst = tl.make_block_ptr(
+                dest,
+                (count, positions),
+                (plane, 1),
+                (0, 0),
+                (FILTER_TILE, POINTS),
+                (1, 0),
+            )
+            result = tl.load(src, boundary_check=(0,), padding_option="zero")
+            values = tl.trans(result)
+            if HAS_BIAS:
+                oc = first_filter + tl.arange(0, FILTER_TILE)
+                extra = tl.load(Bias + oc.to(tl.int64) * bias_stride, oc < filters, 0)
+                values = (values + extra[:, None].to(tl.float32)).to(
+                    Output.dtype.element_ty
+                )
+            tl.store(dst, values, boundary_check=(0, 1))
+
+
+@functools.lru_cache(maxsize=1)
+def _bitcode():
+    """Build the packaged Cube entry with the active CANN compiler."""
+    source = Path(__file__).with_suffix(".cpp")
+    flags = [
+        "-O2",
+        "-x",
+        "cce",
+        "-emit-llvm",
+        "-c",
+        "--cce-auto-sync=off",
+        "--cce-aicore-only",
+        "--cce-generic-addrspace=off",
+        "-mllvm",
+        "-disable-llvm-optzns",
+        "--cce-aicore-arch=dav-c220-cube",
+        "-std=c++17",
+    ]
+    version = subprocess.check_output(["bisheng", "--version"])
+    key = hashlib.sha256(
+        source.read_bytes() + version + repr(flags).encode()
+    ).hexdigest()
+    path = code_cache_dir().resolve() / f"convolution-{key}.aic.bc"
+    if not path.is_file():
+        with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+            artifact = Path(tmp) / path.name
+            subprocess.run(
+                ["bisheng", *flags, source.name, "-o", artifact],
+                cwd=source.parent,
+                check=True,
+            )
+            artifact.replace(path)
+    return path, key
+
+
+def _compiled(path, op, args, programs):
+    key = (args[0].device, *args[-4:])
+    with _LAUNCH_LOCK:
+        if key in _LAUNCHERS:
+            return _LAUNCHERS[key]
+        op.bitcode = str(path)
+        kernel = _convolve.warmup(
+            *args,
+            grid=(programs,),
+            num_warps=4,
+            enable_auto_blockify=False,
+            mix_mode="mix",
         )
-    if mixed_launch is None:
-        op = _OPERATORS[layout, input.dtype]
-        args = (*buffers, op.name, programs, n, small, bitcode_id)
-        launcher = _cube_launcher(path, op, args, programs, _load3d_cube, "aic", 20)
-        if launcher is None:
-            return None
-    tiles = n * (c // (c0 * input_group)) * triton.cdiv(plane, input_block)
-    tiles += (c // c0) * (32 // weight_oc_tile)
-    _pack_input_and_filters[(tiles,)](
+        if (
+            kernel.metadata.bs_task_type != 32
+            or kernel.module is not None
+            or kernel.function is not None
+        ):
+            raise RuntimeError("Load3D requires a mixed Cube/Vector binary")
+        # The compiler emits a mixed binary but its launcher defaults to Vector.
+        kernel.metadata = kernel.metadata._replace(mix_mode="mix")
+        kernel.packed_metadata = make_backend(kernel.metadata.target).pack_metadata(
+            kernel.metadata
+        )
+        _LAUNCHERS[key] = kernel
+        return kernel
+
+
+def convolution_load3d(input, weight, stride, output, properties, bias):
+    """Try the mixed execution path when the L0 and L1 tiles fit."""
+    n, channels, h, w = input.shape
+    filters, _, size, _ = weight.shape
+    _, _, out_h, out_w = output.shape
+    bytes_per_value = input.element_size()
+    c0 = 32 // bytes_per_value
+    # 16-bit spatial extents, 6-bit stride, and 16 KiB for each gathered value tile.
+    step = input.stride(-1)
+    if step > c0 or (h * w * step) > 0x7FFF_FFFF:
+        return False
+    padded_taps = triton.next_power_of_2(size * size)
+    # Leave room for the int32 gather indices and transposed buffers in UB.
+    gather_rows = 8
+    if max(h, w) > 65535 or gather_rows * padded_taps * 32 > 16 * 1024 or stride > 63:
+        return False
+    channel_groups = triton.cdiv(channels, c0)
+    packed_channels = channel_groups * c0
+    weight_bytes = packed_channels * _FILTER_TILE * size * size * bytes_per_value
+    rows_with_halo = (_L1_BYTES - weight_bytes) // (
+        2 * packed_channels * w * bytes_per_value
+    )
+    points = min(
+        _HALF_L0A_BYTES // (32 * max(1, bytes_per_value // 2)),
+        _L0C_BYTES // (_FILTER_TILE * 4),
+    )
+    if bias is not None:
+        # Keep at most 64 KiB of FP32 results for the Vector bias epilogue.
+        points = min(points, (64 * 1024) // (_FILTER_TILE * 4))
+    rows_limit = min((rows_with_halo - size) // stride + 1, points // out_w)
+    if rows_limit < 1 or h * w > 0x7FFF_FFFF or out_h * out_w > 0x7FFF_FFFF:
+        return False
+    rows = out_h if out_h <= rows_limit else 1 << (rows_limit.bit_length() - 1)
+    tile_capacity = max(16, triton.next_power_of_2(rows * out_w))
+    output_tiles = n * triton.cdiv(filters, _FILTER_TILE) * triton.cdiv(out_h, rows)
+    path, identity = _bitcode()
+    op = _OPERATORS[input.dtype]
+    programs = min(output_tiles, properties.cube_core_num)
+    packed_input = torch.empty(
+        (n * packed_channels * h * w,), device=input.device, dtype=input.dtype
+    )
+    packed_weight = torch.empty(
+        (
+            triton.cdiv(filters, _FILTER_TILE)
+            * _FILTER_TILE
+            * packed_channels
+            * size
+            * size,
+        ),
+        device=input.device,
+        dtype=input.dtype,
+    )
+    tiled = torch.empty(
+        (output_tiles * tile_capacity * _FILTER_TILE,),
+        device=input.device,
+        dtype=torch.float32 if bias is not None else input.dtype,
+    )
+    args = (
+        packed_input,
+        packed_weight,
+        tiled,
+        output,
+        input if bias is None else bias,
+        -1 if bias is None else bias.stride(0),
+        output_tiles,
+        h,
+        w,
+        out_h,
+        out_w,
+        packed_channels,
+        filters,
+        size,
+        stride,
+        size // 2,
+        rows,
+        _FILTER_TILE,
+        tile_capacity,
+        bias is not None,
+        op.name,
+        identity,
+    )
+    kernel = _compiled(path, op, args, programs)
+    # Small C0 planes use 16 KiB tiles to expose more parallel packing.
+    # A strided span needs scratch for gather indices as well as the values.
+    span = 512 if h * w * 32 <= 32 * 1024 else (1024 if bytes_per_value == 4 else 2048)
+    if step > 1:
+        span = 1024
+    input_block = span // triton.next_power_of_2(step)
+    pack_tiles = n * channel_groups * triton.cdiv(h * w, input_block)
+    pack_tiles += (
+        channel_groups
+        * triton.cdiv(filters, _FILTER_TILE)
+        * (_FILTER_TILE // gather_rows)
+    )
+    _pack[(min(pack_tiles, properties.vector_core_num),)](
         input,
         weight,
         packed_input,
         packed_weight,
         n,
-        c,
-        o,
-        plane,
-        kh * kw,
+        channels,
+        filters,
+        h * w,
+        size * size,
+        step,
+        padded_taps,
         c0,
-        weight_oc_tile,
-        input_group,
+        _FILTER_TILE,
         input_block,
+        span,
+        gather_rows,
         num_warps=4,
     )
-    if mixed_launch is not None:
-        mixed_launch(*args)
-        return output
-    launcher(*args)
-    _unpack_output[(triton.cdiv(output_plane, output_block), n)](
-        tiled_output,
-        output,
-        output_plane,
-        o,
-        output_block,
-        num_warps=4,
-    )
-    return output
+    kernel[(programs, 1, 1)](*args)
+    return True
