@@ -60,8 +60,19 @@ def normalize_indices(inp, indices):
                 idx = idx.unsqueeze(0)
             if tuple(idx.shape) != tuple(inp.shape[axis : axis + idx.ndim]):
                 raise IndexError("boolean mask shape does not match indexed dimensions")
-            nz = nonzero(idx)
-            normalized.extend(nz.select(1, d) for d in range(idx.ndim))
+            if idx.device.type == "npu":
+                # Let the Ascend backend write split coordinate buffers when
+                # possible. Its generic mask path can still return interleaved
+                # columns, including singletons with a nonzero storage offset.
+                from flag_gems import nonzero_numpy
+
+                for coord in nonzero_numpy(idx):
+                    if coord.storage_offset() or not coord.is_contiguous():
+                        coord = coord.clone(memory_format=torch.contiguous_format)
+                    normalized.append(coord)
+            else:
+                nz = nonzero(idx)
+                normalized.extend(nz.select(1, d) for d in range(idx.ndim))
         else:
             normalized.append(idx)
     if len(normalized) > inp.ndim:
