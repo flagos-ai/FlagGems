@@ -36,6 +36,14 @@ def cudnn_batch_norm_backward(
     standard deviation (the ATen parameter is named ``save_var`` but all
     callers pass ``1/sqrt(var + eps)``), so it is forwarded to
     ``batch_norm_backward`` unchanged.
+
+    cuDNN allocates the weight/bias gradients with the parameter dtype (the
+    kernel accumulates in float32 and casts on write).  The shared Kunlunxin
+    ``batch_norm_backward`` allocates them with the input element type, so the
+    two parameter gradients are cast to the weight dtype here; the channel
+    reduction itself still runs in float32 inside the kernels.  Keeping this
+    adaptation local leaves the ``native_batch_norm_backward`` contract
+    unchanged.
     """
     logger.debug("GEMS_KUNLUNXIN CUDNN_BATCH_NORM_BACKWARD")
     if save_mean is None or save_var is None:
@@ -45,7 +53,7 @@ def cudnn_batch_norm_backward(
     if weight is None:
         raise ValueError("cudnn_batch_norm_backward requires an affine weight tensor")
 
-    return batch_norm_backward(
+    input_grad, weight_grad, bias_grad = batch_norm_backward(
         grad_output,
         input,
         weight,
@@ -57,3 +65,9 @@ def cudnn_batch_norm_backward(
         eps=epsilon,
         output_mask=(True, True, True),
     )
+    param_dtype = weight.dtype
+    if weight_grad is not None and weight_grad.dtype != param_dtype:
+        weight_grad = weight_grad.to(param_dtype)
+    if bias_grad is not None and bias_grad.dtype != param_dtype:
+        bias_grad = bias_grad.to(param_dtype)
+    return input_grad, weight_grad, bias_grad
