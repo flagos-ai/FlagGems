@@ -33,7 +33,6 @@ from flag_gems.utils.code_cache import code_cache_dir
 _FILTER_TILE = 32
 _L1_BYTES = 512 * 1024
 _HALF_L0A_BYTES = 32 * 1024
-_L0C_BYTES = 256 * 1024
 _LAUNCHERS = {}
 _LAUNCH_LOCK = threading.Lock()
 
@@ -315,61 +314,58 @@ def _compiled(path, op, args, programs):
         return kernel
 
 
-def convolution_load3d(input, weight, stride, output, properties, bias):
+def convolution_load3d(input, weight, stride, shape, properties, bias, out):
     """Try the mixed execution path when the L0 and L1 tiles fit."""
     n, channels, h, w = input.shape
     filters, _, size, _ = weight.shape
-    _, _, out_h, out_w = output.shape
+    _, _, out_h, out_w = shape
     bytes_per_value = input.element_size()
     c0 = 32 // bytes_per_value
     # 16-bit spatial extents, 6-bit stride, and 16 KiB for each gathered value tile.
     step = input.stride(-1)
     if step > c0 or (h * w * step) > 0x7FFF_FFFF:
-        return False
+        return None
     padded_taps = triton.next_power_of_2(size * size)
     # Leave room for the int32 gather indices and transposed buffers in UB.
     gather_rows = 8
     if max(h, w) > 65535 or gather_rows * padded_taps * 32 > 16 * 1024 or stride > 63:
-        return False
+        return None
+    filter_groups = triton.cdiv(filters, _FILTER_TILE)
     channel_groups = triton.cdiv(channels, c0)
     packed_channels = channel_groups * c0
-    weight_bytes = packed_channels * _FILTER_TILE * size * size * bytes_per_value
+    weight_tile = packed_channels * _FILTER_TILE * size * size
+    weight_bytes = weight_tile * bytes_per_value
     rows_with_halo = (_L1_BYTES - weight_bytes) // (
         2 * packed_channels * w * bytes_per_value
     )
-    points = min(
-        _HALF_L0A_BYTES // (32 * max(1, bytes_per_value // 2)),
-        _L0C_BYTES // (_FILTER_TILE * 4),
-    )
+    # Half of L0A limits the tile to <= 1024 points, below L0C's 2048.
+    points = _HALF_L0A_BYTES // (16 * bytes_per_value)
     if bias is not None:
         # Keep at most 64 KiB of FP32 results for the Vector bias epilogue.
         points = min(points, (64 * 1024) // (_FILTER_TILE * 4))
     rows_limit = min((rows_with_halo - size) // stride + 1, points // out_w)
-    if rows_limit < 1 or h * w > 0x7FFF_FFFF or out_h * out_w > 0x7FFF_FFFF:
-        return False
+    if rows_limit < 1 or out_h * out_w > 0x7FFF_FFFF:
+        return None
     rows = out_h if out_h <= rows_limit else 1 << (rows_limit.bit_length() - 1)
     tile_capacity = max(16, triton.next_power_of_2(rows * out_w))
-    output_tiles = n * triton.cdiv(filters, _FILTER_TILE) * triton.cdiv(out_h, rows)
+    output_tiles = n * filter_groups * triton.cdiv(out_h, rows)
     path, identity = _bitcode()
     op = _OPERATORS[input.dtype]
     programs = min(output_tiles, properties.cube_core_num)
-    packed_input = torch.empty(
-        (n * packed_channels * h * w,), device=input.device, dtype=input.dtype
+    # Packing reads both operands before any direct store, even for aliased out.
+    direct = (
+        out is not None
+        and bias is None
+        and out.shape == shape
+        and out.device == input.device
+        and out.dtype == input.dtype
+        and out.is_contiguous()
     )
-    packed_weight = torch.empty(
-        (
-            triton.cdiv(filters, _FILTER_TILE)
-            * _FILTER_TILE
-            * packed_channels
-            * size
-            * size,
-        ),
-        device=input.device,
-        dtype=input.dtype,
-    )
-    tiled = torch.empty(
+    output = out if direct else input.new_empty(shape)
+    packed_input = input.new_empty((n * packed_channels * h * w,))
+    packed_weight = input.new_empty((filter_groups * weight_tile,))
+    tiled = input.new_empty(
         (output_tiles * tile_capacity * _FILTER_TILE,),
-        device=input.device,
         dtype=torch.float32 if bias is not None else input.dtype,
     )
     args = (
@@ -404,11 +400,7 @@ def convolution_load3d(input, weight, stride, output, properties, bias):
         span = 1024
     input_block = span // triton.next_power_of_2(step)
     pack_tiles = n * channel_groups * triton.cdiv(h * w, input_block)
-    pack_tiles += (
-        channel_groups
-        * triton.cdiv(filters, _FILTER_TILE)
-        * (_FILTER_TILE // gather_rows)
-    )
+    pack_tiles += channel_groups * filter_groups * (_FILTER_TILE // gather_rows)
     _pack[(min(pack_tiles, properties.vector_core_num),)](
         input,
         weight,
@@ -429,4 +421,4 @@ def convolution_load3d(input, weight, stride, output, properties, bias):
         num_warps=4,
     )
     kernel[(programs, 1, 1)](*args)
-    return True
+    return output

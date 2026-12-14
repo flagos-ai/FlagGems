@@ -30,14 +30,14 @@ _MAX_CORE_DIM = 65535
 
 @libentry()
 @triton.jit(
-    do_not_specialize="rows IH IW OH OW CI CO G KH KW SH SW PH PW DH DW XN XC XH XW WN WC WH WW BS".split()
+    do_not_specialize="tiles IH IW OH OW CI CO G KH KW SH SW PH PW DH DW XN XC XH XW WN WC WH WW BS".split()
 )
 def _conv_row_kernel(
     X,
     W,
     B,
     Y,
-    rows,
+    tiles,
     IH,
     IW,
     OH,
@@ -68,12 +68,12 @@ def _conv_row_kernel(
     BW: tl.constexpr,
     BC: tl.constexpr,
 ):
+    total = tiles.to(tl.int64)
     if FLAT:
         # Pair output channels within a group to share one spatial load per tap.
         plane = OH * OW
         chunks = tl.cdiv(plane, BW)
         pairs = tl.cdiv(CO // G, 2)
-        total = (rows.to(tl.int64) // OH // CO) * G * pairs * chunks
         for tile in range(tl.program_id(0).to(tl.int64), total, tl.num_programs(0)):
             pair = tile // chunks
             image = pair // pairs
@@ -112,10 +112,7 @@ def _conv_row_kernel(
             if has_next:
                 tl.store(dest + plane + pos, b, pos < plane)
     else:
-        XS = (XN, XC, XH, XW)
-        WS = (WN, WC, WH, WW)
         width_tiles = tl.cdiv(OW, BW)
-        total = rows.to(tl.int64) * width_tiles
         for tile in range(tl.program_id(0).to(tl.int64), total, tl.num_programs(0)):
             ox = (tile % width_tiles).to(tl.int32) * BW + tl.arange(0, BW)
             row = tile // width_tiles
@@ -134,22 +131,20 @@ def _conv_row_kernel(
                         hx = ox + PW - kx * DW
                         valid = (hy >= 0) & (hx >= 0) & (hy % SH == 0) & (hx % SW == 0)
                         iy, ix = hy // SH, hx // SW
-                        woff = (group * CI + c.to(tl.int64)) * WS[0] + (
-                            oc % (CO // G)
-                        ).to(tl.int64) * WS[1]
+                        woff = (group * CI + c.to(tl.int64)) * WN + (oc % (CO // G)).to(
+                            tl.int64
+                        ) * WC
                     else:
                         iy = oy * SH - PH + ky * DH
                         ix = ox * SW - PW + kx * DW
                         valid = (iy >= 0) & (ix >= 0)
-                        woff = oc.to(tl.int64) * WS[0] + c.to(tl.int64) * WS[1]
+                        woff = oc.to(tl.int64) * WN + c.to(tl.int64) * WC
                     valid = valid & (iy < IH) & (ix < IW)
-                    xoff = (batch * XS[0] + (group * CI + c.to(tl.int64)) * XS[1])[
-                        :, None
-                    ]
-                    xoff += (iy.to(tl.int64) * XS[2] + ix.to(tl.int64) * XS[3])[None, :]
+                    xoff = (batch * XN + (group * CI + c.to(tl.int64)) * XC)[:, None]
+                    xoff += (iy.to(tl.int64) * XH + ix.to(tl.int64) * XW)[None, :]
                     x = tl.load(X + xoff, (c < CI)[:, None] & valid[None, :], other=0)
                     w = tl.load(
-                        W + woff + ky.to(tl.int64) * WS[2] + kx.to(tl.int64) * WS[3],
+                        W + woff + ky.to(tl.int64) * WH + kx.to(tl.int64) * WW,
                         c < CI,
                         other=0,
                     )
@@ -165,49 +160,18 @@ def convolution_overrideable(
 ):
     """Compute convolution or transposed convolution with runtime geometry."""
     logger.debug("GEMS_ASCEND CONVOLUTION_OVERRIDEABLE")
-    return _convolution(
-        input,
-        weight,
-        bias,
-        stride,
-        padding,
-        dilation,
-        transposed,
-        output_padding,
-        groups,
-        out=None,
-    )
+    params = stride, padding, dilation, transposed, output_padding, groups
+    return _convolution(input, weight, bias, params, out=None)
 
 
-def _convolution(
-    input,
-    weight,
-    bias,
-    stride,
-    padding,
-    dilation,
-    transposed,
-    output_padding,
-    groups,
-    *,
-    out,
-):
+def _convolution(input, weight, bias, params, *, out):
     if (
         input.ndim != 4
         or weight.ndim != 4
         or input.dtype not in (torch.float16, torch.bfloat16, torch.float32)
     ):
-        return _convolution_overrideable_impl(
-            input,
-            weight,
-            bias,
-            stride,
-            padding,
-            dilation,
-            transposed,
-            output_padding,
-            groups,
-        )
+        return _convolution_overrideable_impl(input, weight, bias, *params)
+    stride, padding, dilation, transposed, output_padding, groups = params
     sh, sw = _pair(stride)
     ph, pw = _pair(padding)
     dh, dw = _pair(dilation)
@@ -250,74 +214,54 @@ def _convolution(
         raise ValueError("invalid convolution bias")
     shape = (n, co, oh, ow)
     if not n:
-        return torch.empty(shape, device=input.device, dtype=input.dtype)
+        return input.new_empty(shape)
     with torch.npu.device(input.device):
         properties = get_device_properties(input.device.index)
         # When one channel slice fits in a 32-byte transfer, avoid padding
         # both axes to a Cube tile. Cache up to 64 coefficients per filter.
         step = input.stride(-1)
+        dense = not transposed and sh == sw and dh == dw == 1 and weight.is_contiguous()
         flat = (
-            not transposed
-            and sh == sw == dh == dw == 1
+            dense
+            and sh == 1
             and kh == 2 * ph + 1
             and kw == 2 * pw + 1
             and input.is_contiguous()
-            and weight.is_contiguous()
             and ci * (co // groups) * input.element_size() <= 32
             and ci * kh * kw <= 64
             and ih * iw <= 0x3FFFFFFF
         )
         if (
-            not flat
+            dense
+            and not flat
             and properties.name == "Ascend910B4-1"
-            and not transposed
             and groups == 1
-            and sh == sw
-            and (dh, dw) == (1, 1)
             and kh == kw
             and (ph, pw) == (kh // 2, kw // 2)
             and step > 0
             and input.stride()
             == (channels * ih * iw * step, ih * iw * step, iw * step, step)
-            and weight.is_contiguous()
         ):
             from ._convolution_load3d import convolution_load3d
 
-            # The packing launch consumes both operands before the mixed kernel
-            # writes out, including when out shares storage with an operand.
-            direct = (
-                out is not None
-                and bias is None
-                and out.shape == shape
-                and out.device == input.device
-                and out.dtype == input.dtype
-                and out.is_contiguous()
-            )
-            output = (
-                out
-                if direct
-                else torch.empty(shape, device=input.device, dtype=input.dtype)
-            )
-            if convolution_load3d(input, weight, sh, output, properties, bias):
+            output = convolution_load3d(input, weight, sh, shape, properties, bias, out)
+            if output is not None:
                 return output
-            if direct:
-                output = torch.empty(shape, device=input.device, dtype=input.dtype)
-        else:
-            output = torch.empty(shape, device=input.device, dtype=input.dtype)
-        bw = min(128, triton.next_power_of_2(ow))
+        output = input.new_empty(shape)
         bc = min(32, triton.next_power_of_2(ci))
-        rows = n * co * oh
-        tiles = triton.cdiv(ow, bw) * rows
         if flat:
             bw = 4096
             tiles = n * groups * triton.cdiv(co // groups, 2) * triton.cdiv(oh * ow, bw)
+        else:
+            bw = min(128, triton.next_power_of_2(ow))
+            tiles = n * co * oh * triton.cdiv(ow, bw)
         programs = min(tiles, properties.vector_core_num, _MAX_CORE_DIM)
         _conv_row_kernel[(programs,)](
             input,
             weight,
             bias if bias is not None else input,
             output,
-            rows,
+            tiles,
             ih,
             iw,
             oh,
@@ -360,18 +304,8 @@ def convolution_overrideable_out(
 ):
     """Write the convolution result into the existing output tensor."""
     logger.debug("GEMS_ASCEND CONVOLUTION_OVERRIDEABLE_OUT")
-    result = _convolution(
-        input,
-        weight,
-        bias,
-        stride,
-        padding,
-        dilation,
-        transposed,
-        output_padding,
-        groups,
-        out=out,
-    )
+    params = stride, padding, dilation, transposed, output_padding, groups
+    result = _convolution(input, weight, bias, params, out=out)
     if result is not out:
         out.copy_(result)
     return out

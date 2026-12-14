@@ -173,6 +173,11 @@ AIC_INLINE void load_window(__gm__ T *input,
 }
 
 template <typename T>
+AIC_INLINE void store_tile(__gm__ T *dst, __cc__ float *acc, uint16_t points, QuantMode_t quant) {
+  copy_matrix_cc_to_gm(dst, acc, 0, kFilters, points, kFilters, points, 3, quant, 0, false, true);
+}
+
+template <typename T>
 AIC_INLINE void convolve(Buffer<T> *input,
                          Buffer<T> *weight,
                          Buffer<T> *output,
@@ -266,32 +271,11 @@ AIC_INLINE void convolve(Buffer<T> *input,
              reload_filter || previous_points != window.points);
     if (tile + 2 * blocks < tiles) set_flag(PIPE_MTE1, PIPE_MTE2, event);
     const auto points = static_cast<uint16_t>(window.points);
+    const int64_t offset = tile * tile_capacity * kFilters;
     if (bias_stride >= 0) {
-      copy_matrix_cc_to_gm(reinterpret_cast<__gm__ float *>(y) + tile * tile_capacity * kFilters,
-                           acc,
-                           0,
-                           kFilters,
-                           points,
-                           kFilters,
-                           points,
-                           3,
-                           QuantMode_t::NoQuant,
-                           0,
-                           false,
-                           true);
+      store_tile(reinterpret_cast<__gm__ float *>(y) + offset, acc, points, QuantMode_t::NoQuant);
     } else {
-      copy_matrix_cc_to_gm(y + tile * tile_capacity * kFilters,
-                           acc,
-                           0,
-                           kFilters,
-                           points,
-                           kFilters,
-                           points,
-                           3,
-                           quant,
-                           0,
-                           false,
-                           true);
+      store_tile(y + offset, acc, points, quant);
     }
     // Signal the Vector wait on channel 5 only after Fixpipe has written this tile.
     ffts_cross_core_sync(PIPE_FIX, uint16_t {0x521});
