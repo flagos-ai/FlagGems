@@ -217,7 +217,7 @@ def max_pool2d_backward(
     dilation,
     ceil_mode,
 ):
-    logger.debug("GEMS MAX_POOL2D_BACKWARD")
+    logger.debug("GEMS_MTHREADS MAX_POOL2D_BACKWARD")
     if grad_output.ndim != 4 or grad_output.shape[:2] != input.shape[:2]:
         raise ValueError(
             "grad_output must match the input batch and channel dimensions"

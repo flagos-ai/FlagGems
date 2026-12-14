@@ -1127,7 +1127,7 @@ def _try_optimized_backward(output, grad_output, grad_input, M, N, K):
 
 
 def softmax_backward_out(grad_output, output, dim, input_dtype, *, grad_input):
-    logger.debug("GEMS SOFTMAX_BACKWARD_OUT")
+    logger.debug("GEMS_MTHREADS SOFTMAX_BACKWARD_OUT")
 
     assert dim >= -output.ndim and dim < output.ndim, "Invalid dim"
 
