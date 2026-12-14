@@ -83,9 +83,11 @@ def test_feature_alpha_dropout_identity(p, train, dtype):
 
 
 @pytest.mark.feature_alpha_dropout
-def test_feature_alpha_dropout_p_one_special_values():
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_feature_alpha_dropout_p_one_special_values(dtype):
     input = torch.tensor(
         [[[float("nan"), float("inf"), -float("inf"), -0.0, 1.0, -1.0]]],
+        dtype=dtype,
         device=flag_gems.device,
     )
     reference = torch.ops.aten.feature_alpha_dropout(

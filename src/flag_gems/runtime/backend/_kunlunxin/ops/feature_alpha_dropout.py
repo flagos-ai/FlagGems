@@ -94,10 +94,26 @@ def _fad_apply_kernel(
 
 
 @triton.jit
+def _fad_logical_offset(linear, shape: tl.constexpr, strides: tl.constexpr):
+    # Row-major flat index -> storage offset for an arbitrary-strided view.
+    offset = linear * 0
+    for axis in tl.static_range(len(shape) - 1, -1, -1):
+        coordinate = linear % shape.value[axis]
+        linear //= shape.value[axis]
+        offset += coordinate * strides.value[axis]
+    return offset
+
+
+@triton.jit
 def _fad_zero_p_one_kernel(
     input_ptr,
     output_ptr,
     n_elements,
+    SHAPE: tl.constexpr,
+    IN_STRIDES: tl.constexpr,
+    OUT_STRIDES: tl.constexpr,
+    IS_CONTIGUOUS: tl.constexpr,
+    LARGE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     """``input * 0`` with IEEE signed zeros (p == 1.0 path).
@@ -105,15 +121,29 @@ def _fad_zero_p_one_kernel(
     XPU ``fmul`` flushes the sign of a zero result, so ``-0.0 * 0`` comes back
     as ``+0.0``.  Keep the multiply (it turns +-inf into NaN) and re-attach the
     input sign bit to the zero result.
+
+    Non-contiguous views are addressed through their strides instead of being
+    materialised (``contiguous()`` + ``copy_``): the kernel reads/writes the
+    logical element exactly once, and the same buffer may be passed as both
+    ``input_ptr`` and ``output_ptr`` for the in-place operator.
     """
-    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    program_id = tl.program_id(0)
+    if LARGE:
+        program_id = program_id.to(tl.int64)
+    offsets = program_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     active = offsets < n_elements
-    value = tl.load(input_ptr + offsets, mask=active)
+    if IS_CONTIGUOUS:
+        in_offsets = offsets
+        out_offsets = offsets
+    else:
+        in_offsets = _fad_logical_offset(offsets, SHAPE, IN_STRIDES)
+        out_offsets = _fad_logical_offset(offsets, SHAPE, OUT_STRIDES)
+    value = tl.load(input_ptr + in_offsets, mask=active)
     wide = value.to(tl.float32)
     prod = wide * 0.0
     sign = wide.to(tl.int32, bitcast=True) & -2147483648
     zero = (prod.to(tl.int32, bitcast=True) | sign).to(tl.float32, bitcast=True)
-    tl.store(output_ptr + offsets, zero.to(value.dtype), mask=active)
+    tl.store(output_ptr + out_offsets, zero.to(value.dtype), mask=active)
 
 
 def feature_alpha_dropout(input, p=0.5, train=True):
@@ -126,22 +156,26 @@ def feature_alpha_dropout(input, p=0.5, train=True):
     if p == 0.0 or not train or input.numel() == 0:
         return input
     if p == 1.0:
-        zero_input = input if input.is_contiguous() else input.contiguous()
-        output = torch.empty_like(zero_input)
-        n_elements = zero_input.numel()
+        output = torch.empty_like(input)
+        n_elements = input.numel()
         block_size = 4096
+        # ``empty_like`` preserves the input strides for a dense view, so a
+        # strided input stays strided and no contiguous materialisation is
+        # needed on either side.
+        contiguous = input.is_contiguous() and output.is_contiguous()
         with torch_device_fn.device(input.device):
             _fad_zero_p_one_kernel[(triton.cdiv(n_elements, block_size),)](
-                zero_input,
+                input,
                 output,
                 n_elements,
+                SHAPE=tuple(input.shape),
+                IN_STRIDES=tuple(input.stride()),
+                OUT_STRIDES=tuple(output.stride()),
+                IS_CONTIGUOUS=contiguous,
+                LARGE=n_elements > 2147483647,
                 BLOCK_SIZE=block_size,
             )
-        if input.is_contiguous():
-            return output
-        result = torch.empty_like(input)
-        result.copy_(output)
-        return result
+        return output
     if input.ndim < 2:
         raise RuntimeError(
             "Feature dropout requires at least 2 dimensions in the input"

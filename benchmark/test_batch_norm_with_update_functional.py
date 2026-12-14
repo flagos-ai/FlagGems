@@ -16,6 +16,8 @@ import pytest
 import torch
 from _pytest.mark.structures import Mark, MarkDecorator
 
+# ``flag_gems.vendor_name`` gates the pytest marker workaround below, and the
+# registered entry point is bound through this import in the benchmark test.
 import flag_gems
 
 from . import base, consts
@@ -92,7 +94,6 @@ def test__batch_norm_with_update_functional():
         torch_op=torch.ops.aten._batch_norm_with_update_functional,
         dtypes=consts.FLOAT_DTYPES,
     )
-    import flag_gems
 
     bench.set_gems(flag_gems._batch_norm_with_update_functional)
     bench.run()

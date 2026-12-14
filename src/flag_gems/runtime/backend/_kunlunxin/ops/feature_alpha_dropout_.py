@@ -31,6 +31,8 @@ from flag_gems.utils.random_utils import (
     uint_to_uniform_float,
 )
 
+from .feature_alpha_dropout import _fad_zero_p_one_kernel
+
 logger = logging.getLogger(__name__)
 
 _ALPHA = 1.7580993408473766
@@ -83,28 +85,6 @@ def _fad_inplace_apply_kernel(
     tl.store(input_ptr + offsets, output, mask=active)
 
 
-@triton.jit
-def _fad_inplace_zero_p_one_kernel(
-    input_ptr,
-    n_elements,
-    BLOCK_SIZE: tl.constexpr,
-):
-    """``input *= 0`` with IEEE signed zeros (p == 1.0 path).
-
-    XPU ``fmul`` flushes the sign of a zero result, so ``-0.0 * 0`` comes back
-    as ``+0.0``.  Keep the multiply (it turns +-inf into NaN) and re-attach the
-    input sign bit to the zero result.
-    """
-    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    active = offsets < n_elements
-    value = tl.load(input_ptr + offsets, mask=active)
-    wide = value.to(tl.float32)
-    prod = wide * 0.0
-    sign = wide.to(tl.int32, bitcast=True) & -2147483648
-    zero = (prod.to(tl.int32, bitcast=True) | sign).to(tl.float32, bitcast=True)
-    tl.store(input_ptr + offsets, zero.to(value.dtype), mask=active)
-
-
 def feature_alpha_dropout_(input, p=0.5, train=True):
     logger.debug("GEMS_KUNLUNXIN FEATURE_ALPHA_DROPOUT_")
 
@@ -115,17 +95,24 @@ def feature_alpha_dropout_(input, p=0.5, train=True):
     if p == 0.0 or not train or input.numel() == 0:
         return input
     if p == 1.0:
-        zero_input = input if input.is_contiguous() else input.contiguous()
-        n_elements = zero_input.numel()
+        n_elements = input.numel()
         block_size = 4096
+        # Same kernel as the out-of-place operator, with the input buffer bound
+        # to both pointers: every logical element is read and written exactly
+        # once, in stride order, so a non-contiguous view needs neither a
+        # contiguous copy nor a temporary.
         with torch_device_fn.device(input.device):
-            _fad_inplace_zero_p_one_kernel[(triton.cdiv(n_elements, block_size),)](
-                zero_input,
+            _fad_zero_p_one_kernel[(triton.cdiv(n_elements, block_size),)](
+                input,
+                input,
                 n_elements,
+                SHAPE=tuple(input.shape),
+                IN_STRIDES=tuple(input.stride()),
+                OUT_STRIDES=tuple(input.stride()),
+                IS_CONTIGUOUS=input.is_contiguous(),
+                LARGE=n_elements > 2147483647,
                 BLOCK_SIZE=block_size,
             )
-        if zero_input is not input:
-            input.copy_(zero_input)
         return input
     if input.ndim < 2:
         raise RuntimeError(
