@@ -87,7 +87,7 @@ def exponential_kernel(
 
 
 def exponential_(x, lambd: float = 1.0, *, generator=None):
-    logger.debug("GEMS_TSINGMICRO EXPONENTIAL_")
+    logger.debug("GEMS_TSINGMICRO_TX82 EXPONENTIAL_")
     if lambd <= 0:
         raise ValueError(f"lambd must be positive, got {lambd}")
 
@@ -110,13 +110,13 @@ def exponential_(x, lambd: float = 1.0, *, generator=None):
 
     # float64: DSA rand is float32-only; keep CPU for correctness.
     if dtype is torch.float64:
-        logger.debug("GEMS_TSINGMICRO EXPONENTIAL_ f64 → CPU")
+        logger.debug("GEMS_TSINGMICRO_TX82 EXPONENTIAL_ f64 → CPU")
         return _native_cpu_exponential_(x, lambd)
 
     # Small tensors: launch floor loses to CPU fill + H2D into ``x``.
     if N <= _CPU_FALLBACK_MAX and device.type != "cpu":
         logger.debug(
-            "GEMS_TSINGMICRO EXPONENTIAL_ cpu fallback N=%s (max=%s)",
+            "GEMS_TSINGMICRO_TX82 EXPONENTIAL_ cpu fallback N=%s (max=%s)",
             N,
             _CPU_FALLBACK_MAX,
         )

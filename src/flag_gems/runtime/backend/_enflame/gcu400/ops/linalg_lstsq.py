@@ -1422,7 +1422,7 @@ def _empty_rank_sv(A):
 
 
 def linalg_lstsq(A, b, rcond=None, driver=None):
-    logger.debug("GEMS_ENFLAME LINALG_LSTSQ")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_LSTSQ")
 
     # non-gels driver: torch's CUDA gels backend rejects it -> raise likewise
     # (do NOT silently CPU-fall-back and compute a result torch would refuse).

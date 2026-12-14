@@ -18,9 +18,13 @@ Every tensor in ``self`` is updated in place with the NaN-propagating elementwis
 minimum against the paired tensor (or scalar).  ``run`` returns ``None``.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_D = 8
 _BLOCK = 1024
@@ -674,6 +678,7 @@ def _run_scalar_list(pairs, value):
 
 
 def foreach_minimum_list_(self, other):
+    logger.debug("GEMS_METAX FOREACH_MINIMUM_LIST_")
     if isinstance(self, torch.Tensor):
         raise TypeError("_foreach_minimum_ expects a list of tensors")
     if not isinstance(other, (list, tuple)):

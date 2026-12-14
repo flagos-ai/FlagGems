@@ -515,7 +515,7 @@ def _int_mm_impl(self, mat2, out=None):
 
 
 def int_mm(self, mat2):
-    logger.debug("GEMS_ENFLAME INT_MM")
+    logger.debug("GEMS_ENFLAME_GCU400 INT_MM")
     return _int_mm_impl(self, mat2)
 
 
