@@ -458,7 +458,7 @@ def _prepare(input, indices, dim):
 
 
 def take_along_dim(input, indices, dim=None):
-    logger.debug("GEMS_ENFLAME TAKE_ALONG_DIM")
+    logger.debug("GEMS_ENFLAME_GCU400 TAKE_ALONG_DIM")
     if input.device != indices.device:
         raise RuntimeError("input and indices must be on the same device")
     fast = _fast_layout(input, indices, dim)

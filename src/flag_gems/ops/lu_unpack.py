@@ -392,6 +392,7 @@ def _lu_unpack_impl(
 
 def lu_unpack(LU_data, LU_pivots, unpack_data=True, unpack_pivots=True):
     """Forward-only aten::lu_unpack entry."""
+    logger.debug("GEMS LU_UNPACK")
     if torch.is_grad_enabled() and LU_data.requires_grad:
         return LuUnpackFunction.apply(LU_data, LU_pivots, unpack_data, unpack_pivots)
     return _lu_unpack_impl(LU_data, LU_pivots, unpack_data, unpack_pivots)

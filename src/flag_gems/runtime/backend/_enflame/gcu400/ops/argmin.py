@@ -768,7 +768,7 @@ def _launch_mid_big(inp, out, M, N, K):
 
 
 def argmin(inp, dim=None, keepdim=False, *, dtype=None):
-    logger.debug("GEMS_ENFLAME ARGMIN")
+    logger.debug("GEMS_ENFLAME_GCU400 ARGMIN")
     if dim is None:
         inp = inp.contiguous()
         M = inp.numel()

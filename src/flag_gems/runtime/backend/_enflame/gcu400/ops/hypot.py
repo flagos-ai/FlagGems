@@ -219,7 +219,7 @@ def _hypot_forward(a: torch.Tensor, b: torch.Tensor):
 
 
 def hypot(a: torch.Tensor, b: torch.Tensor):
-    logger.debug("GEMS_ENFLAME HYPOT")
+    logger.debug("GEMS_ENFLAME_GCU400 HYPOT")
     if torch.is_grad_enabled() and (a.requires_grad or b.requires_grad):
         return _HypotAutograd.apply(a, b)
     return _hypot_forward(a, b)

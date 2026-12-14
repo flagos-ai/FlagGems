@@ -585,7 +585,7 @@ def _launch_plan(plan, x, w, bias):
 def convolution(
     input, weight, bias, stride, padding, dilation, transposed, output_padding, groups
 ):
-    logger.debug("GEMS_ENFLAME CONVOLUTION")
+    logger.debug("GEMS_ENFLAME_GCU400 CONVOLUTION")
     key = _conv_key(
         input,
         weight,

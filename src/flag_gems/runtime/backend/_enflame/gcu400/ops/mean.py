@@ -97,7 +97,7 @@ def _mean_dtype(inp, dtype):
 
 
 def mean(inp, *, dtype=None):
-    logger.debug("GEMS_ENFLAME MEAN")
+    logger.debug("GEMS_ENFLAME_GCU400 MEAN")
     if not inp.is_contiguous():
         inp = inp.contiguous()
     M = inp.numel()
