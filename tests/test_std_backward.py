@@ -71,3 +71,63 @@ def test_std_backward_dim(shape, dtype, correction, dim, keepdim):
     res_in_grad = torch.autograd.grad(res_out, inp, out_grad)[0]
 
     utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
+
+
+@pytest.mark.std_backward
+@pytest.mark.parametrize("dim", [None, [], 0, -1, (0, 2)])
+@pytest.mark.parametrize("keepdim", [False, True])
+@pytest.mark.parametrize("correction", [0, 1, 4])
+@pytest.mark.parametrize("constant", [False, True])
+def test_std_backward_dispatch(dim, keepdim, correction, constant):
+    shape = (2, 3, 4)
+    inp = torch.randn(shape, device=flag_gems.device).transpose(0, 2)
+    if constant:
+        inp.fill_(1)
+    inp.requires_grad_()
+    ref_inp = utils.to_reference(inp, True)
+    ref = torch.std(ref_inp, dim=dim, keepdim=keepdim, correction=correction)
+    with flag_gems.use_gems(include=["std"]):
+        res = torch.std(inp, dim=dim, keepdim=keepdim, correction=correction)
+    assert type(res.grad_fn).__name__ == "_StdBackward"
+    outputs, refs = (res,), (ref,)
+    grads = (torch.randn_like(res),)
+    actual = torch.autograd.grad(outputs, inp, grads)[0]
+    expected = torch.autograd.grad(
+        refs, ref_inp, tuple(utils.to_reference(g, True) for g in grads)
+    )[0]
+    torch.testing.assert_close(
+        actual.cpu(),
+        expected.to(dtype=actual.dtype).cpu(),
+        rtol=2e-4,
+        atol=2e-5,
+        equal_nan=True,
+    )
+
+
+@pytest.mark.std_backward
+@pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+@pytest.mark.parametrize("dim", [None, -1, []])
+@pytest.mark.parametrize("correction", [0, 1])
+def test_std_backward_complex(dtype, dim, correction):
+    inp = torch.randn(3, 4, dtype=dtype, device=flag_gems.device).requires_grad_()
+    ref_inp = utils.to_reference(inp, True)
+    ref = torch.std(ref_inp, dim=dim, correction=correction)
+    with flag_gems.use_gems(include=["std"]):
+        res = torch.std(inp, dim=dim, correction=correction)
+    grad = torch.randn_like(res)
+    actual = torch.autograd.grad(res, inp, grad)[0]
+    expected = torch.autograd.grad(ref, ref_inp, utils.to_reference(grad, True))[0]
+    torch.testing.assert_close(
+        actual.cpu(), expected.to(dtype=actual.dtype).cpu(), rtol=2e-4, atol=2e-5
+    )
+
+
+@pytest.mark.std_backward
+def test_std_backward_cpu_scope():
+    inp = torch.randn(3, 4, requires_grad=True)
+    with flag_gems.use_gems(include=["std"]):
+        out = torch.std(inp, dim=1)
+        out = out
+        assert out.requires_grad
+        torch.autograd.grad(out.sum(), inp)
+    assert torch.std(inp, dim=1).requires_grad

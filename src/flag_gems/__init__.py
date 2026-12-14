@@ -2700,7 +2700,7 @@ _FULL_CONFIG = (
         "std.correction",
         std,
         None,
-        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+        (("Autograd" + backend_info.dispatch_key, torch.library.fallthrough_kernel),),
     ),
     (
         "std_mean",

@@ -23003,7 +23003,7 @@ ops:
   description: Backward of std through autograd; d/dx = grad * (x - mean) /
     ((N - correction) * std), broadcast back to the input shape.
   for:
-  - std_backward
+  - std
   labels:
   - aten
   - reduction

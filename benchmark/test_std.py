@@ -54,7 +54,7 @@ def test_std_dim():
 @pytest.mark.std_backward
 def test_std_backward():
     bench = base.UnaryReductionBenchmark(
-        op_name="std_backward",
+        op_name="std",
         torch_op=torch.std,
         gems_op=flag_gems.std,
         dtypes=consts.FLOAT_DTYPES,
