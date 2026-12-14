@@ -699,8 +699,8 @@ from .index_select import index_select
 from .index_select_backward import index_select_backward
 from .indices_copy import indices_copy_out  # noqa: F401
 from .int_mm import int_mm, int_mm_out  # noqa: F401
-from .inverse import inverse
 from .int_repr import int_repr  # noqa: F401
+from .inverse import inverse
 from .ior_scalar import ior_scalar
 from .ior_tensor import ior_tensor
 from .is_same_size import is_same_size  # noqa: F401
@@ -731,6 +731,7 @@ from .less_equal_ import less_equal_, less_equal_scalar_
 from .lgamma import lgamma, lgamma_
 from .lift_fresh_copy import lift_fresh_copy
 from .linalg_cholesky import linalg_cholesky
+from .linalg_cholesky_ex import linalg_cholesky_ex  # noqa: F401
 from .linalg_cross import linalg_cross, linalg_cross_out
 from .linalg_det import linalg_det, linalg_det_out
 from .linalg_householder_product import linalg_householder_product
