@@ -38,6 +38,24 @@ from flag_gems.utils.reduction_helpers import (
 logger = logging.getLogger(__name__)
 
 
+@triton.jit
+def _sum_accumulate(acc, value):
+    if tl.constexpr(acc.dtype == tl.int1):
+        # Across tiles, i1 addition would cancel two true values.
+        return acc | value
+    else:
+        return acc + value
+
+
+@triton.jit
+def _sum_tile(value, axis: tl.constexpr, keep_dims: tl.constexpr = False):
+    if tl.constexpr(value.dtype == tl.int1):
+        # Normalize partial and final results before storing to bool.
+        return tl.sum(value.to(tl.int32), axis=axis, keep_dims=keep_dims) != 0
+    else:
+        return tl.sum(value, axis=axis, keep_dims=keep_dims)
+
+
 @libentry()
 @triton.jit
 def sum_kernel_1(
@@ -59,7 +77,7 @@ def sum_kernel_1(
     mask = offset < M
 
     inp_val = tl.load(inp_ptrs, mask=mask, other=0).to(cdtype)
-    sum_val = tl.sum(inp_val)
+    sum_val = _sum_tile(inp_val, 0)
     mid_ptr = mid + pid
     tl.store(mid_ptr, sum_val)
 
@@ -78,7 +96,7 @@ def sum_kernel_2(mid, out, mid_size, BLOCK_MID: tl.constexpr):
     mid_ptrs = mid + offset
     mask = offset < mid_size
     mid_val = tl.load(mid_ptrs, mask=mask, other=0).to(cdtype)
-    sum_val = tl.sum(mid_val)
+    sum_val = _sum_tile(mid_val, 0)
     tl.store(out, sum_val)
 
 
@@ -153,7 +171,7 @@ def sum_dim_kernel_non_inner(
         mask = (n_offsets < N) & (k_offsets < K)
         input_ptrs = input_ptr + inp_offset
         inp = tl.load(input_ptrs, mask=mask, other=0).to(cdtype)
-        out = tl.sum(inp, axis=0, keep_dims=True)
+        out = _sum_tile(inp, axis=0, keep_dims=True)
         out_offset = pid_m * K + k_offsets
         output_ptrs = output_ptr + out_offset
         tl.store(output_ptrs, out, mask=k_offsets < K)
@@ -166,8 +184,8 @@ def sum_dim_kernel_non_inner(
             inp_offsets = pid_m * N * K + n_offsets * K + k_offsets
             mask = (n_offsets < N) & (k_offsets < K)
             inp = tl.load(input_ptr + inp_offsets, mask=mask, other=0).to(cdtype)
-            sum += inp
-        out = tl.sum(sum, axis=0, keep_dims=True)
+            sum = _sum_accumulate(sum, inp)
+        out = _sum_tile(sum, axis=0, keep_dims=True)
         out_offset = pid_m * K + k_offsets
         output_ptrs = output_ptr + out_offset
         tl.store(output_ptrs, out, mask=k_offsets < K)
@@ -198,7 +216,7 @@ def sum_dim_kernel_inner(
         input_ptrs = input_ptr + inp_offset
         mask = n_offsets < N
         inp = tl.load(input_ptrs, mask=mask, other=0).to(cdtype)
-        out = tl.sum(inp, axis=0)
+        out = _sum_tile(inp, axis=0)
         out_offset = pid_m
         output_ptrs = output_ptr + out_offset
         tl.store(output_ptrs, out)
@@ -214,8 +232,8 @@ def sum_dim_kernel_inner(
             inp_offsets = pid_m * N + n_offsets
             mask = n_offsets < N
             inp = tl.load(input_ptr + inp_offsets, mask=mask, other=0).to(cdtype)
-            sum += inp
-        out = tl.sum(sum, axis=0)
+            sum = _sum_accumulate(sum, inp)
+        out = _sum_tile(sum, axis=0)
         out_offset = pid_m
         output_ptrs = output_ptr + out_offset
         tl.store(output_ptrs, out)
@@ -252,11 +270,11 @@ def sum_dim_kernel(
     for off in range(0, N, BLOCK_N):
         cols = off + tl.arange(0, BLOCK_N)[None, :]
         col_mask = cols < N
-        mask = row_mask and col_mask
+        mask = row_mask & col_mask
 
         a = tl.load(inp + cols, mask, other=0).to(cdtype)
-        _sum += a
-    sum = tl.sum(_sum, axis=1)[:, None]
+        _sum = _sum_accumulate(_sum, a)
+    sum = _sum_tile(_sum, axis=1)[:, None]
     tl.store(out, sum, row_mask)
 
 
