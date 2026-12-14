@@ -372,7 +372,10 @@ class KernelGenerator:
             if self.abi.explicit_offsets and ndim > 0:
                 offset_args = _cs(
                     [f"in{i}_offset: int" for i in range(schema.num_input_tensors())]
-                    + [f"out{i}_offset: int" for i in range(schema.num_output_tensors())]
+                    + [
+                        f"out{i}_offset: int"
+                        for i in range(schema.num_output_tensors())
+                    ]
                 )
                 code.writeline(f"{offset_args}, # element offsets")
 
@@ -1183,7 +1186,11 @@ class ModuleGenerator:
         self.abi = abi or KernelABI()
         self.emit_wrapper = emit_wrapper
         self.wrapper_gen = WrapperGenerator(
-            function_schema, jit_fn_name, ndim, wrapper_name, config,
+            function_schema,
+            jit_fn_name,
+            ndim,
+            wrapper_name,
+            config,
             prefer_block_pointer=self.abi.prefer_block_pointer,
         )
         self.kernel_gen = KernelGenerator(
@@ -1950,11 +1957,18 @@ class PointwiseDynamicFunction:
         return kernel_name, wrapper_name, file_path
 
     def build_materialization(
-        self, cache_key: str, ndim: int, overload: Optional[Callable],
-        entry: Any, kernel_info: KernelInfo, effective_bptr: bool,
+        self,
+        cache_key: str,
+        ndim: int,
+        overload: Optional[Callable],
+        entry: Any,
+        kernel_info: KernelInfo,
+        effective_bptr: bool,
     ) -> PointwiseKernelMaterialization:
         jit_function = (
-            entry if isinstance(entry, JITFunction) else getattr(entry, "jit_function", None)
+            entry
+            if isinstance(entry, JITFunction)
+            else getattr(entry, "jit_function", None)
         )
         if not isinstance(jit_function, JITFunction):
             raise RuntimeError(
@@ -1969,22 +1983,41 @@ class PointwiseDynamicFunction:
                 break
             runtime_fn = getattr(runtime_fn, "fn", None)
         return PointwiseKernelMaterialization(
-            cache_key=cache_key, ndim=ndim, wrapper=overload, entry=entry,
-            jit_function=jit_function, kernel_info=kernel_info,
-            runtime_chain=tuple(runtime_chain), max_tile_size=self.config.max_tile_size,
+            cache_key=cache_key,
+            ndim=ndim,
+            wrapper=overload,
+            entry=entry,
+            jit_function=jit_function,
+            kernel_info=kernel_info,
+            runtime_chain=tuple(runtime_chain),
+            max_tile_size=self.config.max_tile_size,
             max_grid_size=tuple(self.config.max_grid_size),
             max_num_warps_per_cta=self.config.max_num_warps_per_cta,
-            prefer_block_pointer=effective_bptr, prefer_1d_tile=self.config.prefer_1d_tile,
+            prefer_block_pointer=effective_bptr,
+            prefer_1d_tile=self.config.prefer_1d_tile,
         )
 
     def codegen_and_load_module(
-        self, ndim: int, kernel_name: str, wrapper_name: str,
-        file_path: str, module_name: str, abi: KernelABI, *, emit_wrapper: bool = True,
+        self,
+        ndim: int,
+        kernel_name: str,
+        wrapper_name: str,
+        file_path: str,
+        module_name: str,
+        abi: KernelABI,
+        *,
+        emit_wrapper: bool = True,
     ):
         code = IndentedBuffer()
         ModuleGenerator(
-            self.fx, self._scalar_fn, ndim, kernel_name, wrapper_name,
-            self.config, abi=abi, emit_wrapper=emit_wrapper,
+            self.fx,
+            self._scalar_fn,
+            ndim,
+            kernel_name,
+            wrapper_name,
+            self.config,
+            abi=abi,
+            emit_wrapper=emit_wrapper,
         ).codegen(code)
         write_atomic(file_path, code.getvalue())
 
@@ -2012,19 +2045,30 @@ class PointwiseDynamicFunction:
         scalar_fn_name = self._scalar_fn.__name__
         kernel_name = f"{scalar_fn_name}_kernel_rank_{ndim}"
         wrapper_name = f"{scalar_fn_name}_wrapper_rank_{ndim}"
-        abi_hash = hashlib.sha1(repr((ndim, abi, self.config)).encode()).hexdigest()[:12]
+        abi_hash = hashlib.sha1(repr((ndim, abi, self.config)).encode()).hexdigest()[
+            :12
+        ]
         file_path = str(
             code_cache_dir()
             / f"pointwise_kernel_{self._scalar_fn_cache_key}_{kernel_name}_{abi_hash}.py"
         )
         m = self.codegen_and_load_module(
-            ndim, kernel_name, wrapper_name, file_path,
+            ndim,
+            kernel_name,
+            wrapper_name,
+            file_path,
             f"_gen_kernel_{self._scalar_fn_cache_key}_r{ndim}_{abi_hash}",
-            abi, emit_wrapper=False,
+            abi,
+            emit_wrapper=False,
         )
         kernel_info = KernelInfo(file_path, kernel_name, wrapper_name, ndim)
         mat = self.build_materialization(
-            f"{ndim}_{abi_hash}", ndim, None, getattr(m, kernel_name), kernel_info, effective_bptr,
+            f"{ndim}_{abi_hash}",
+            ndim,
+            None,
+            getattr(m, kernel_name),
+            kernel_info,
+            effective_bptr,
         )
         self._kernel_materializations[cache_key] = mat
         return mat
@@ -2046,7 +2090,10 @@ class PointwiseDynamicFunction:
             ndim, prefer_block_pointer=effective_bptr
         )
         m = self.codegen_and_load_module(
-            ndim, kernel_name, wrapper_name, file_path,
+            ndim,
+            kernel_name,
+            wrapper_name,
+            file_path,
             f"_gen_module_{self._scalar_fn_cache_key}_rank_{ndim}",
             KernelABI(prefer_block_pointer=effective_bptr),
         )

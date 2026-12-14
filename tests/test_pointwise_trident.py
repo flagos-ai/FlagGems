@@ -12,8 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import ast
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -180,19 +182,21 @@ def test_trident_no_strided_buffer_and_no_expand_in_trident_path(monkeypatch):
     b_row = torch.randn((1, 64), device=flag_gems.device, dtype=torch.float16)
     b_col = torch.randn((32, 1), device=flag_gems.device, dtype=torch.float16)
     b_1d = torch.randn((64,), device=flag_gems.device, dtype=torch.float16)
-    a_nhwc = torch.randn((2, 4, 8, 16), device=flag_gems.device, dtype=torch.float16).to(
-        memory_format=torch.channels_last
-    )
-    b_nhwc = torch.randn((2, 4, 8, 16), device=flag_gems.device, dtype=torch.float16).to(
-        memory_format=torch.channels_last
-    )
+    a_nhwc = torch.randn(
+        (2, 4, 8, 16), device=flag_gems.device, dtype=torch.float16
+    ).to(memory_format=torch.channels_last)
+    b_nhwc = torch.randn(
+        (2, 4, 8, 16), device=flag_gems.device, dtype=torch.float16
+    ).to(memory_format=torch.channels_last)
     a_cnn = torch.randn((4, 16, 8, 8), device=flag_gems.device, dtype=torch.float16)
     bias_cnn = torch.randn((1, 16, 1, 1), device=flag_gems.device, dtype=torch.float16)
     a_5d = torch.randn((2, 3, 4, 5, 6), device=flag_gems.device, dtype=torch.float16)
     b_5d = torch.randn((1, 3, 1, 5, 1), device=flag_gems.device, dtype=torch.float16)
     a_slice = a2[3:19, 8:40]  # storage_offset > 0, 16-byte aligned ptr
     b_slice = a2[5:21, 16:48]
-    a_unaligned = a2[3:19, 7:39]  # storage_offset > 0, unaligned ptr (explicit fallback)
+    a_unaligned = a2[
+        3:19, 7:39
+    ]  # storage_offset > 0, unaligned ptr (explicit fallback)
     b_unaligned = a2[5:21, 2:34]
     ref_unaligned = a_unaligned + b_unaligned
     a_0d = torch.tensor(2.5, device=flag_gems.device, dtype=torch.float16)
@@ -217,7 +221,9 @@ def test_trident_no_strided_buffer_and_no_expand_in_trident_path(monkeypatch):
     ref_multi_0, ref_multi_1 = b_col + b_row, b_col - b_row
 
     def _forbid_strided_buffer(*args, **kwargs):
-        raise AssertionError("StridedBuffer must NOT be constructed in the Trident path!")
+        raise AssertionError(
+            "StridedBuffer must NOT be constructed in the Trident path!"
+        )
 
     def _forbid_expand(self, *args, **kwargs):
         raise AssertionError("Tensor.expand() must NOT be called in the Trident path!")
@@ -290,7 +296,10 @@ def test_trident_layout_address_equivalence():
         (base[:1, :], (4, 6)),  # broadcast dim 0
         (base[:, :1], (4, 6)),  # broadcast dim 1
         (base[0], (4, 6)),  # lower-rank 1D -> 2D broadcast
-        (torch.tensor(7.0, dtype=torch.float32, device=flag_gems.device), (2, 3)),  # 0D -> 2D
+        (
+            torch.tensor(7.0, dtype=torch.float32, device=flag_gems.device),
+            (2, 3),
+        ),  # 0D -> 2D
     ]
     for t, bcast in layouts:
         st = align_strides_to_shape(bcast, tuple(t.shape), tuple(t.stride()))
@@ -298,12 +307,18 @@ def test_trident_layout_address_equivalence():
 
     # Verify canonicalize_from_raw_metadata collapses NHWC & CNN bias accurately
     c_shape, c_strides = canonicalize_from_raw_metadata(
-        (2, 4, 8, 16), ((2, 4, 8, 16), (2, 4, 8, 16)), ((512, 1, 64, 4), (512, 1, 64, 4)), ((512, 1, 64, 4),)
+        (2, 4, 8, 16),
+        ((2, 4, 8, 16), (2, 4, 8, 16)),
+        ((512, 1, 64, 4), (512, 1, 64, 4)),
+        ((512, 1, 64, 4),),
     )
     assert c_shape == (1024,) and c_strides == ((1,), (1,), (1,))
 
     c_shape, c_strides = canonicalize_from_raw_metadata(
-        (2, 4, 8, 16), ((2, 4, 8, 16), (1, 4, 1, 1)), ((512, 128, 16, 1), (4, 1, 1, 1)), ((512, 128, 16, 1),)
+        (2, 4, 8, 16),
+        ((2, 4, 8, 16), (1, 4, 1, 1)),
+        ((512, 128, 16, 1), (4, 1, 1, 1)),
+        ((512, 128, 16, 1),),
     )
     assert c_shape == (2, 4, 128)
     assert c_strides == ((512, 128, 1), (0, 1, 0), (512, 128, 1))
@@ -421,6 +436,122 @@ def test_trident_contiguous_slice_with_independent_out_hits_fast_path():
         neg_op.call_native = orig_native
 
 
+def test_trident_fill_scalar_nd_capped_grid(monkeypatch):
+    pytest.importorskip("trident", reason="Trident runtime is not installed")
+
+    config = CodeGenConfig(
+        max_tile_size=64,
+        max_grid_size=(8, 1, 1),
+        max_num_warps_per_cta=4,
+        prefer_block_pointer=True,
+        prefer_1d_tile=False,
+        enable_trident_jit=True,
+        trident_dynamic=True,
+    )
+
+    @pointwise_dynamic(
+        is_tensor=[True, False],
+        promotion_methods=[(0, "DEFAULT")],
+        config=config,
+        enable_trident=True,
+    )
+    @triton.jit
+    def fill_scalar_nd_test(x, value):
+        return value
+
+    native_calls = 0
+    original_native = fill_scalar_nd_test.call_native
+
+    def counting_native(*args, **kwargs):
+        nonlocal native_calls
+        native_calls += 1
+        return original_native(*args, **kwargs)
+
+    monkeypatch.setattr(fill_scalar_nd_test, "call_native", counting_native)
+    x = torch.zeros((64, 64), device=flag_gems.device, dtype=torch.float32).t()
+    out = torch.full_like(x, -1.0)
+    assert not x.is_contiguous()
+    assert triton.cdiv(x.numel(), config.max_tile_size) > config.max_grid_size[0]
+    result = fill_scalar_nd_test(x, 7.0, out0=out)
+    assert result is out
+    torch.testing.assert_close(result, torch.full_like(x, 7.0), rtol=0, atol=0)
+    assert native_calls == 0
+
+
+@pytest.mark.parametrize("prefer_block_pointer", [True, False])
+@pytest.mark.parametrize("in_ndims", [(1, 1), (1, 0)])
+def test_trident_nd_rank1_int32_guard(monkeypatch, prefer_block_pointer, in_ndims):
+    from flag_gems.utils import pointwise_trident
+
+    config = CodeGenConfig(
+        max_tile_size=64,
+        max_grid_size=(8, 1, 1),
+        max_num_warps_per_cta=4,
+        prefer_block_pointer=prefer_block_pointer,
+        prefer_1d_tile=False,
+        enable_trident_jit=True,
+        trident_dynamic=True,
+    )
+
+    @pointwise_dynamic(
+        num_inputs=2,
+        promotion_methods=[(0, 1, "DEFAULT")],
+        config=config,
+        enable_trident=True,
+    )
+    @triton.jit
+    def add_rank1_test(x, y):
+        return x + y
+
+    # Capture generated source before compilation; no device tensors or cache files are needed.
+    materialized_abis = []
+
+    def materialize_kernel(rank, abi):
+        assert rank == 1
+        materialized_abis.append(abi)
+        return SimpleNamespace(jit_function=None)
+
+    def capture_source(owner, **kwargs):
+        return kwargs["code_str"]
+
+    monkeypatch.setattr(add_rank1_test, "materialize_kernel", materialize_kernel)
+    monkeypatch.setattr(pointwise_trident, "compile_and_bind", capture_source)
+    source = pointwise_trident.build_nd_trident_wrapper(
+        add_rank1_test,
+        out_mode="external_out",
+        alias_index=None,
+        in_ndims=in_ndims,
+        in_dtypes=(torch.float32, torch.float32),
+        out_dtypes=(torch.float32,),
+    )
+    tree = ast.parse(source)
+    c1d_branch = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.If)
+        and any(
+            isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Call)
+            and isinstance(stmt.value.func, ast.Subscript)
+            and isinstance(stmt.value.func.value, ast.Name)
+            and stmt.value.func.value.id == "_k_rank_1_c1d"
+            for stmt in node.body
+        )
+    )
+    condition_source = ast.unparse(c1d_branch.test)
+    assert ("num_tasks <= 2147483647" in condition_source) == prefer_block_pointer
+    condition = compile(ast.Expression(c1d_branch.test), "<rank1_guard>", "eval")
+    strides = [(1,), (0 if in_ndims[1] == 0 else 1,), (1,)]
+    for num_tasks in (2147483647, 2147483648):
+        selected = eval(condition, {"c_strides": strides, "num_tasks": num_tasks})
+        assert selected == (not prefer_block_pointer or num_tasks <= 2147483647)
+    assert "_k_rank_1[grid]" in ast.unparse(
+        ast.Module(body=c1d_branch.orelse, type_ignores=[])
+    )
+    assert materialized_abis[0].prefer_block_pointer == prefer_block_pointer
+    assert materialized_abis[1].prefer_block_pointer is False
+
+
 def test_trident_bug2_non_dense_strided_slice_with_block_pointer():
     """Bug #2 regression: non-dense / expanded views under prefer_block_pointer=True."""
     pytest.importorskip("trident", reason="Trident runtime is not installed")
@@ -529,7 +660,9 @@ def test_trident_boundary_inputs_error_semantics_and_manual_instantiate():
 
     # Overlapping external out= must preserve original RuntimeError via explicit fallback
     x = torch.randn((4, 8), device=flag_gems.device, dtype=torch.float32)
-    bad_out = torch.empty((1, 8), device=flag_gems.device, dtype=torch.float32).expand(4, 8)
+    bad_out = torch.empty((1, 8), device=flag_gems.device, dtype=torch.float32).expand(
+        4, 8
+    )
     with pytest.raises(RuntimeError):
         copy_op(x, out0=bad_out)
 
@@ -581,7 +714,9 @@ def test_trident_nd_5d_non_contiguous_and_capture_stability():
         return x + y
 
     # 5D transposed, 2D transposed external out0, 5D in-place
-    x5 = torch.randn((2, 4, 4, 8, 8), device=flag_gems.device, dtype=torch.float16).transpose(0, 1)
+    x5 = torch.randn(
+        (2, 4, 4, 8, 8), device=flag_gems.device, dtype=torch.float16
+    ).transpose(0, 1)
     torch.testing.assert_close(neg_op(x5), -x5)
 
     x2t = torch.randn((16, 32), device=flag_gems.device, dtype=torch.float16).t()
@@ -607,11 +742,22 @@ def test_trident_nd_5d_non_contiguous_and_capture_stability():
     try:
         for b in (2, 4, 6, 8, 10, 12):
             for hw in (16, 32):
-                x4 = torch.randn((b, 32, hw, hw), device=flag_gems.device, dtype=torch.float16)
-                bias = torch.randn((1, 32, 1, 1), device=flag_gems.device, dtype=torch.float16)
+                x4 = torch.randn(
+                    (b, 32, hw, hw), device=flag_gems.device, dtype=torch.float16
+                )
+                bias = torch.randn(
+                    (1, 32, 1, 1), device=flag_gems.device, dtype=torch.float16
+                )
                 torch.testing.assert_close(add_op(x4, bias), x4 + bias)
         assert fb_calls == 0
-        nd_key = ("alloc_inside", None, (4, 4), (torch.float16, torch.float16), (torch.float16,), ())
+        nd_key = (
+            "alloc_inside",
+            None,
+            (4, 4),
+            (torch.float16, torch.float16),
+            (torch.float16,),
+            (),
+        )
         assert nd_key in add_op._trident_backend._nd
         # Bounded SCM count (all 12 shapes hit the exact same 1 or 2 div16 candidates!)
         assert len(add_op._trident_backend._nd[nd_key]._sub_modules) <= 2

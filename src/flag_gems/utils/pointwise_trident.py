@@ -107,14 +107,11 @@ def align_strides_to_shape(
     nd_b = len(bcast_shape)
     pad = nd_b - len(shape)
     return tuple(
-        0 if (k < pad or shape[k - pad] == 1) else stride[k - pad]
-        for k in range(nd_b)
+        0 if (k < pad or shape[k - pad] == 1) else stride[k - pad] for k in range(nd_b)
     )
 
 
-def is_non_overlapping_symint(
-    shape: Tuple[Any, ...], stride: Tuple[Any, ...]
-) -> bool:
+def is_non_overlapping_symint(shape: Tuple[Any, ...], stride: Tuple[Any, ...]) -> bool:
     """Pure tuple/SymInt non-overlapping check traceable by TorchDynamo."""
     for s in shape:
         if s == 0:
@@ -202,10 +199,13 @@ def canonicalize_from_raw_metadata(
     allow_sort: bool = True,
 ) -> Tuple[Tuple[Any, ...], Tuple[Tuple[Any, ...], ...]]:
     """Align input strides with zero-stride broadcasting and canonicalize jointly."""
-    aligned = tuple(
-        align_strides_to_shape(bcast_shape, sh, st)
-        for sh, st in zip(in_shapes, in_strides)
-    ) + out_strides
+    aligned = (
+        tuple(
+            align_strides_to_shape(bcast_shape, sh, st)
+            for sh, st in zip(in_shapes, in_strides)
+        )
+        + out_strides
+    )
     return canonicalize_pointwise_layout(
         bcast_shape, aligned, ref_index=-1, allow_sort=allow_sort
     )
@@ -224,7 +224,9 @@ def guard_triton_int_spec(val: Any) -> None:
         pass
 
 
-def emit_trident_imports(code: IndentedBuffer, *, need_nd_helpers: bool = False) -> None:
+def emit_trident_imports(
+    code: IndentedBuffer, *, need_nd_helpers: bool = False
+) -> None:
     code.writemultiline(
         "import math\n"
         "import torch\n"
@@ -248,16 +250,7 @@ def emit_grid_partition(
     *,
     mode: str,
     max_grid0: int,
-    fill_scalar_fixed: bool = False,
 ) -> None:
-    if fill_scalar_fixed:
-        code.writemultiline(
-            "tiles_per_cta = 1\n"
-            f"grid_x = min(num_tiles, {max_grid0})\n"
-            "one_tile_per_cta = True\n"
-            "grid = (grid_x, 1, 1)"
-        )
-        return
     if mode == "balanced":
         code.writemultiline(
             "cta_x = 128\n"
@@ -444,7 +437,6 @@ def build_nd_trident_wrapper(
     max_tile = config.max_tile_size
     max_grid0 = config.max_grid_size[0]
     mode = "balanced" if config.balance_grid else "dynamic"
-    fill_fixed = "fill_scalar" in owner._scalar_fn.__name__
     prefer_1d = config.prefer_1d_tile
     ret_expr = out_names[0] if num_outputs == 1 else f"({comma_sep(out_names)})"
 
@@ -617,7 +609,6 @@ def build_nd_trident_wrapper(
                         code,
                         mode=mode,
                         max_grid0=max_grid0,
-                        fill_scalar_fixed=fill_fixed,
                     )
                     code.writeline("guard_triton_int_spec(tiles_per_cta)")
                     code.writeline("num_warps = heuristics_for_num_warps(tile_size)")
@@ -638,6 +629,8 @@ def build_nd_trident_wrapper(
                             f"c_strides[{t}][0] == {st}"
                             for t, st in enumerate(expected_strides)
                         )
+                        if config.prefer_block_pointer:
+                            all_ones_cond += f" and num_tasks <= {_INT32_MAX}"
                         ones = comma_sep(
                             (f"{st}, 0" if config.prefer_block_pointer else f"{st}")
                             for st in expected_strides
@@ -742,7 +735,9 @@ class TridentPointwiseBackend:
         self._nd: Dict[Tuple[Any, ...], Callable] = {}
         self.dispatch: Callable = self.dispatch_call
 
-    def _fallback(self, reason: str, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Any:
+    def _fallback(
+        self, reason: str, args: Tuple[Any, ...], kwargs: Dict[str, Any]
+    ) -> Any:
         logger.debug("Trident pointwise fallback (%s)", reason)
         return self.owner.call_native(*args, **kwargs)
 
@@ -824,7 +819,11 @@ class TridentPointwiseBackend:
         return True, alias_index
 
     def _fast_out_dtypes_single(
-        self, t0: torch.Tensor, t_list: Tuple[torch.Tensor, ...], args: Tuple[Any, ...], stypes: Tuple[type, ...]
+        self,
+        t0: torch.Tensor,
+        t_list: Tuple[torch.Tensor, ...],
+        args: Tuple[Any, ...],
+        stypes: Tuple[type, ...],
     ) -> Tuple[torch.dtype, ...]:
         if self._is_always_bool:
             return (torch.bool,)
@@ -885,7 +884,10 @@ class TridentPointwiseBackend:
                                 t0_dt = t0.dtype
                                 if self._is_always_bool:
                                     return self.get_c1d(
-                                        "alloc_like", ndim, stypes, out_dtypes=(torch.bool,)
+                                        "alloc_like",
+                                        ndim,
+                                        stypes,
+                                        out_dtypes=(torch.bool,),
                                     )(*args)
                                 if not stypes and all(
                                     args[idx].dtype == t0_dt
@@ -894,10 +896,14 @@ class TridentPointwiseBackend:
                                     if self._is_default_promo or (
                                         self._is_int_to_float and t0.is_floating_point()
                                     ):
-                                        return self.get_c1d("alloc_like", ndim, stypes)(*args)
+                                        return self.get_c1d("alloc_like", ndim, stypes)(
+                                            *args
+                                        )
                                 out_dt = self.owner.promote_dtypes(args)[0]
                                 if out_dt == t0_dt:
-                                    return self.get_c1d("alloc_like", ndim, stypes)(*args)
+                                    return self.get_c1d("alloc_like", ndim, stypes)(
+                                        *args
+                                    )
                                 return self.get_c1d(
                                     "alloc_like", ndim, stypes, out_dtypes=(out_dt,)
                                 )(*args)
@@ -910,7 +916,9 @@ class TridentPointwiseBackend:
                                             no_other = False
                                             break
                                     if no_other:
-                                        self.get_c1d("inplace_alias", ndim, stypes, 0)(*args)
+                                        self.get_c1d("inplace_alias", ndim, stypes, 0)(
+                                            *args
+                                        )
                                         return t0
                                 elif (
                                     type(out0) is torch.Tensor
@@ -922,7 +930,9 @@ class TridentPointwiseBackend:
                                     and not out0.is_neg()
                                     and not out0.is_conj()
                                 ):
-                                    t_list = tuple(args[i] for i in self._tensor_indices)
+                                    t_list = tuple(
+                                        args[i] for i in self._tensor_indices
+                                    )
                                     ok, alias_idx = self.resolve_alias(t_list, out0)
                                     if ok:
                                         if alias_idx is not None:
@@ -978,7 +988,9 @@ class TridentPointwiseBackend:
                 or ti.is_neg()
                 or ti.is_conj()
             ):
-                return self._fallback("unsupported_or_unaligned_input_tensor", args, kwargs)
+                return self._fallback(
+                    "unsupported_or_unaligned_input_tensor", args, kwargs
+                )
             if ti.ndim > max_nd:
                 max_nd = ti.ndim
 
