@@ -566,7 +566,7 @@ def test_index_put_boolean_coordinate_views(width, count):
     assert shape == (count, 4)
     for coord, ref in zip(coords, mask.nonzero(as_tuple=True)):
         utils.gems_assert_equal(coord.cpu(), ref)
-        if x.device.type == "npu":
+        if x.device.type == "npu" or flag_gems.vendor_name == "kunlunxin":
             assert coord.is_contiguous() and coord.storage_offset() == 0
 
 

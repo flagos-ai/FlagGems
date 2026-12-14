@@ -60,10 +60,10 @@ def normalize_indices(inp, indices):
                 idx = idx.unsqueeze(0)
             if tuple(idx.shape) != tuple(inp.shape[axis : axis + idx.ndim]):
                 raise IndexError("boolean mask shape does not match indexed dimensions")
-            if idx.device.type == "npu":
-                # Let the Ascend backend write split coordinate buffers when
-                # possible. Its generic mask path can still return interleaved
-                # columns, including singletons with a nonzero storage offset.
+            if idx.device.type == "npu" or device.vendor_name == "kunlunxin":
+                # Use the backend-specific mask scan. Generic nonzero reads
+                # byte masks directly, which is unreliable on XPU. Materialize
+                # interleaved columns, including offset singletons, on both.
                 from flag_gems import nonzero_numpy
 
                 for coord in nonzero_numpy(idx):
@@ -102,8 +102,11 @@ def _kernel_source(rank, axes, index_rank, mode, negative, *, kunlun=False):
     code = IndentedBuffer()
     code.writeline("import triton")
     code.writeline("import triton.language as tl")
-    code.writeline("from flag_gems.utils import libentry")
-    code.writeline("@libentry()")
+    if mode not in ("put_scalar", "add_scalar"):
+        # Ascend's scalar scatter needs the Triton binder on both the first
+        # and subsequent launches. JIT caching still reuses compiled code.
+        code.writeline("from flag_gems.utils import libentry")
+        code.writeline("@libentry()")
     # Checks remain active without TRITON_DEBUG; invalid lanes are also masked.
     code.writeline(f"@triton.jit(debug=True, do_not_specialize={runtime_args!r})")
     args = (
