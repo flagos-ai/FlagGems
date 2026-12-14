@@ -785,7 +785,7 @@ def quantized_max_pool2d(
     An omitted or empty ``stride`` falls back to ``kernel_size``, matching the
     ``int[2] stride=[]`` schema default of ``aten::quantized_max_pool2d``.
     """
-    logger.debug("GEMS_ENFLAME QUANTIZED_MAX_POOL2D")
+    logger.debug("GEMS_ENFLAME_GCU400 QUANTIZED_MAX_POOL2D")
 
     params = _parse_pool_params(kernel_size, stride, padding, dilation)
     out_shape = _quantized_max_pool2d_output_shape(input, params, ceil_mode)

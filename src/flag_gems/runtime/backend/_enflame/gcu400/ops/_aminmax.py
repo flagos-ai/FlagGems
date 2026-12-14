@@ -351,7 +351,7 @@ def _aminmax(inp):
     GCU does not support fp64: torch_gcu replaces fp64 aten with float, but fp64 NaN detection
     in the generated Triton kernel cannot be legalized. Reduce over an fp32 view, then restore the input dtype.
     """
-    logger.debug("GEMS_ENFLAME _AMINMAX")
+    logger.debug("GEMS_ENFLAME_GCU400 _AMINMAX")
     if inp.dtype == torch.float64:
         min_out, max_out = _gcu400_aminmax_run(inp.to(torch.float32))
         return min_out.to(torch.float64), max_out.to(torch.float64)

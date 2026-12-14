@@ -680,7 +680,7 @@ class NanMedianDimFunction(torch.autograd.Function):
 
 
 def nanmedian(inp):
-    logger.debug("GEMS_ENFLAME NANMEDIAN")
+    logger.debug("GEMS_ENFLAME_GCU400 NANMEDIAN")
     _check_supported_dtype(inp)
     if torch.is_grad_enabled() and inp.requires_grad and torch.is_floating_point(inp):
         return NanMedianFunction.apply(inp)

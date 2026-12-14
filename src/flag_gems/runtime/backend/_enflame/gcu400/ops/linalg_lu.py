@@ -450,7 +450,7 @@ def _linalg_lu_impl(input, *, pivot=True, P=None, L=None, U=None):
 
 
 def linalg_lu(input, *, pivot=True):
-    logger.debug("GEMS_ENFLAME LINALG_LU")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_LU")
     _linalg_lu_check(input, pivot)
     return _linalg_lu_impl(input, pivot=pivot)
 
