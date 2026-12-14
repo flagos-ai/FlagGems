@@ -204,6 +204,11 @@ def test_rank9_and_scalar_view(dtype):
         pytest.skip(
             "native torch.sort aborts on rank-9 enflame tensors; reference unavailable"
         )
+    if dtype == torch.float64 and not utils.fp64_is_supported:
+        # torch_xmlir silently narrows a float64 tensor request to float32, so
+        # the tensors below are float32 while close() casts the reference to
+        # the parametrized float64; the dtype comparison cannot hold.
+        pytest.skip("float64 requires an fp64 datapath; this device has none")
     shape = (2, 1, 2, 1, 2, 1, 2, 1, 2)
     g = torch.randn(4, 8, 2, device=flag_gems.device, dtype=dtype)[..., 1]
     x = torch.randn(shape, device=g.device, dtype=dtype, requires_grad=True)
