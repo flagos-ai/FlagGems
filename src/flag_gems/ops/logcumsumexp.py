@@ -56,12 +56,15 @@ def _logaddexp_scan(a, b):
     maximum = tl.maximum(a, b)
     value = maximum + _scan_math.log1p(_scan_exp(-tl.abs(a - b)))
     # Equal infinities would otherwise evaluate inf-inf. NaNs still propagate.
-    return tl.where((a == b) & (tl.abs(a) == float("inf")), a, value)
+    same_inf = tl.where(a == b, tl.abs(a) == float("inf"), False)
+    return tl.where(same_inf, a, value)
 
 
 @libentry()
 @triton.jit
-def logcumsumexp_kernel(inp, out, N, K, BLOCK_SIZE: tl.constexpr):
+def logcumsumexp_kernel(
+    inp, out, N, K, BLOCK_SIZE: tl.constexpr, VECTOR_STEPS: tl.constexpr = 0
+):
     row = tle.program_id(0)
     base = (row // K) * N * K + row % K
     cdtype: tl.constexpr = (
@@ -74,7 +77,17 @@ def logcumsumexp_kernel(inp, out, N, K, BLOCK_SIZE: tl.constexpr):
         values = tl.load(inp + base + offsets * K, offsets < N, other=float("-inf")).to(
             cdtype
         )
-        local = tl.associative_scan(values, 0, _logaddexp_scan)
+        if VECTOR_STEPS:
+            # Ascend lowers a scan combiner to scalar expf, which the device
+            # linker cannot resolve. Merge disjoint prefixes in vector lanes.
+            local = values
+            for step in tl.static_range(VECTOR_STEPS):
+                distance = 1 << step
+                previous = tl.gather(local, tl.maximum(lane - distance, 0), axis=0)
+                merged = _logaddexp_scan(previous, local)
+                local = tl.where(lane >= distance, merged, local)
+        else:
+            local = tl.associative_scan(values, 0, _logaddexp_scan)
         result = _logaddexp_scan(carry, local)
         tl.store(out + base + offsets * K, result, offsets < N)
         carry = tl.sum(tl.where(lane == BLOCK_SIZE - 1, result, 0), 0)
@@ -109,8 +122,12 @@ def logcumsumexp_wrapper(inp, dim=1, dtype=None, out=None):
     )
     if inp.numel():
         block = min(1024, triton.next_power_of_2(N))
+        vector_steps = 0
+        if device == "npu":
+            block = min(256, max(32, block))
+            vector_steps = block.bit_length() - 1
         with torch_device_fn.device(inp.device):
-            logcumsumexp_kernel[(M * K,)](inp, work, N, K, block)
+            logcumsumexp_kernel[(M * K,)](inp, work, N, K, block, vector_steps)
     if out is not None:
         if out is not work:
             prepare_out(out, shape, dtype, inp.device)
