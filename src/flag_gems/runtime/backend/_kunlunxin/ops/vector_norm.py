@@ -366,10 +366,12 @@ def v_norm_kernel(X, Out, M, N, ord, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexp
     for off in range(0, N, BLOCK_N):
         cols = off + tl.arange(0, BLOCK_N)[None, :]
         col_mask = cols < N
-        mask = row_mask and col_mask
+        mask = row_mask & col_mask
 
         a = tl.load(X + cols, mask, other=0.0).to(tl.float32)
-        _sum += pow(tl.abs(a), ord)
+        # Masked lanes load 0.0; for negative orders pow(0, ord) is +inf and
+        # would swamp the reduction (the result then came out as 0).
+        _sum += tl.where(mask, pow(tl.abs(a), ord), 0.0)
     sum = tl.sum(_sum, axis=1)
     out = pow(sum, 1 / ord)[:, None]
     tl.store(Out, out, row_mask)
@@ -681,7 +683,9 @@ def _l2_flat_final_kernel(Partial, Out, N, VEC: tl.constexpr):
         total += tl.sum(tl.load(Partial + off + tl.arange(0, VEC)).to(tl.float64))
     for off in tl.range(0, N - full):
         total += tl.load(Partial + full + off).to(tl.float64)
-    tl.store(Out, tl.sqrt(total))
+    # The fp64 sqrt intrinsic is not linked on this backend (ld.lld:
+    # undefined symbol sqrt); the fp32 sqrt adds < 1 ulp of fp32 error.
+    tl.store(Out, tl.sqrt(total.to(tl.float32)))
 
 
 @libentry()
@@ -718,7 +722,7 @@ def _l2_flat_merge_tail_final_kernel(
         ft += tl.sum(tl.load(Partial + off + tl.arange(0, VEC)).to(tl.float64))
     for off in tl.range(0, MID_PREV - fullp):
         ft += tl.load(Partial + fullp + off).to(tl.float64)
-    tl.store(Out, tl.sqrt(ft))
+    tl.store(Out, tl.sqrt(ft.to(tl.float32)))
 
 
 def _l2_flat(x, out):
@@ -1198,6 +1202,10 @@ def _tle_flat(x, out, dtype):
     if dtype != x.dtype:
         return False
     n = x.numel()
+    # A (1, n) TMA descriptor requires the outer stride to be 16-byte aligned.
+    elem_bytes = x.element_size()
+    if n <= _TLE_FLAT_SINGLE_MAX and (n * elem_bytes) % 16 != 0:
+        return False
     if n <= _TLE_FLAT_SINGLE_MAX:
         # Single-launch small flat L2: ONE program streams [1, YBLOCK] tiles
         # (XBLOCK=1 so the row axis never overruns), squares + reduces the
@@ -1238,8 +1246,11 @@ def _tle_flat(x, out, dtype):
     plan = _tle_norm_plan(R, ncols, dtype)
     if plan is None:
         return False
-    xb, yb, ns = plan
+    # The tail-row and phase-2 descriptors need 16-byte-aligned outer strides.
     m2 = R + (1 if r else 0)
+    if (r and (r * elem_bytes) % 16 != 0) or (m2 * 4) % 16 != 0:
+        return False
+    xb, yb, ns = plan
     # Cached f32 scratch (see the cache block comment above); `empty` is NOT
     # usable here -- it is intercepted by the gems empty op and JIT-recompiles
     # per call on this XPU (~100ms/call class, see layernorm.py).
@@ -1331,6 +1342,25 @@ def _tle_flat(x, out, dtype):
         isCloseCoreTiling=False,
     )
     return True
+
+
+_TLE_RUNTIME_OK = [True]
+
+
+def _tle_flat_safe(x, out, dtype):
+    """_tle_flat with a one-shot fallback to the legacy flat kernels.
+
+    The tile-language kernel can fail to *compile* on a driver/toolchain where
+    the TLE extension still imports (make_range is not legalised), so a
+    runtime compile error disables the fast path for the rest of the process.
+    """
+    if not _TLE_RUNTIME_OK[0]:
+        return False
+    try:
+        return _tle_flat(x, out, dtype)
+    except RuntimeError:
+        _TLE_RUNTIME_OK[0] = False
+        return False
 
 
 @functools.lru_cache(maxsize=1024)
@@ -1464,7 +1494,7 @@ def vector_norm(x, ord=2, dim=None, keepdim=False, dtype=None):
                 out = torch.empty_strided(
                     shape, [1] * len(shape), dtype=dtype, device=x.device
                 )
-                if not _tle_flat(x, out, dtype):
+                if not _tle_flat_safe(x, out, dtype):
                     _l2_flat(x, out)
                 if not keepdim:
                     out = out.squeeze(dim=dim)
