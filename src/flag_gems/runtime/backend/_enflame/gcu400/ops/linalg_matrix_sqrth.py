@@ -424,7 +424,7 @@ def linalg_matrix_sqrth(inp):
 
 
 def linalg_matrix_sqrth_out(inp, *, out):
-    logger.debug("GEMS_ENFLAME LINALG_MATRIX_SQRTH_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_MATRIX_SQRTH_OUT")
     _validate_input(inp)
 
     if out.dtype != inp.dtype:

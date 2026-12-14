@@ -393,7 +393,7 @@ def fractional_max_pool2d_backward(
 
     Scatters gradients back to input positions using the indices from forward.
     """
-    logger.debug("GEMS_ENFLAME FRACTIONAL_MAX_POOL2D_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 FRACTIONAL_MAX_POOL2D_BACKWARD")
     if isinstance(kernel_size, int):
         kernel_h, kernel_w = kernel_size, kernel_size
     else:

@@ -43,7 +43,7 @@ def dim(self: torch.Tensor) -> int:
     recursed once registered). ``self.ndim`` is a TensorImpl property read,
     so it cannot re-enter this implementation.
 
-    logger.debug("GEMS_ENFLAME DIM")
+    logger.debug("GEMS_ENFLAME_GCU400 DIM")
     Host-path note (enflame-tuned copy): ``dim`` is a hot zero-kernel
     metadata call, so the per-call Python tax is the whole latency. The
     debug-log line and the ``operator.attrgetter`` indirection of the

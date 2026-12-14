@@ -282,7 +282,7 @@ def special_i0_out(x: torch.Tensor, out: torch.Tensor):
     """
     ATen wrapper: special_i0.out(Tensor self, Tensor out) -> Tensor
     """
-    logger.debug("GEMS_ENFLAME SPECIAL_I0_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_I0_OUT")
     if not (x.device.type == device.name and out.device.type == device.name):
         raise ValueError(
             "special_i0_out: input and output tensors must be on the "
