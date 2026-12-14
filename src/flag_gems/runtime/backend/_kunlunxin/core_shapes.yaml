@@ -12,6 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Same shapes as the generic benchmark/core_shapes.yaml entry. The platform
+# file replaces, rather than extends, the generic config, so a missing
+# backward entry would silently fall back to consts.DEFAULT_SHAPES.
+ceil_backward:
+  shapes:
+    - [257]
+    - [64, 64]
+    - [1024, 1024]
+    - [4096, 4096]
+  shape_desc: backward input shape
+
 fractional_max_pool2d_backward:
   shapes:
     - [4, 3, 224, 224]

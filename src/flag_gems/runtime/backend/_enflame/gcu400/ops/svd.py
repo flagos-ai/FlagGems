@@ -3216,10 +3216,8 @@ def _svals_graph_run(key, device, make_workspace, copy_in, run, copy_out):
 
 
 def _sval_sweep_count(k):
-    # 16 is an upper bound, not a fixed cost: the fused Jacobi kernels exit
-    # early once a full sweep applies no rotation. This keeps the smallest
-    # singular value within 1e-3 for matrices conditioned up to 1e3 without
-    # penalizing well-conditioned shapes that converge in fewer sweeps.
+    # 16 sweeps matches the blocked path and keeps the smallest singular value
+    # within the 1e-3 absolute tolerance even for matrices conditioned up to 1e3.
     return 16
 
 
@@ -3487,33 +3485,27 @@ def _fused_jacobi_svals_kernel(
                 other=0.0,
             )
         daw = daw.to(tl.float32)
-        finished = 0
         for _dsweep in range(0, SWEEPS):
-            if finished == 0:
-                rotated = tl.zeros((BLOCK_K,), dtype=tl.int32)
-                for dstep in range(0, STEPS):
-                    dpartner = tl.load(PARTNERS + dstep * K + rk, mask=k_mask, other=0)
-                    dperm = (rk[None, :] == dpartner[:, None]).to(tl.float32)
-                    dawp = tl.dot(dperm, daw, input_precision="ieee")
-                    dalpha = tl.sum(daw * daw, axis=1)
-                    dbeta = tl.sum(dawp * dawp, axis=1)
-                    dgamma = tl.sum(daw * dawp, axis=1)
-                    deps = 1.0e-20
-                    dag = tl.abs(dgamma)
-                    dthr = 1.0e-7 * tl.sqrt(dalpha * dbeta + deps)
-                    dactive = (dag > dthr) & (dpartner != rk)
-                    rotated |= dactive.to(tl.int32)
-                    dsafe = tl.where(dactive, dgamma, 1.0)
-                    dtau = (dbeta - dalpha) / (2.0 * dsafe)
-                    dst = tl.where(dtau >= 0.0, 1.0, -1.0)
-                    dt = dst / (tl.abs(dtau) + tl.sqrt(1.0 + dtau * dtau))
-                    dcos = tl.rsqrt(1.0 + dt * dt)
-                    dsin = dt * dcos
-                    dcos = tl.where(dactive, dcos, 1.0)
-                    dsin = tl.where(dactive, dsin, 0.0)
-                    daw = dcos[:, None] * daw - dsin[:, None] * dawp
-                if tl.sum(rotated, axis=0) == 0:
-                    finished = 1
+            for dstep in range(0, STEPS):
+                dpartner = tl.load(PARTNERS + dstep * K + rk, mask=k_mask, other=0)
+                dperm = (rk[None, :] == dpartner[:, None]).to(tl.float32)
+                dawp = tl.dot(dperm, daw, input_precision="ieee")
+                dalpha = tl.sum(daw * daw, axis=1)
+                dbeta = tl.sum(dawp * dawp, axis=1)
+                dgamma = tl.sum(daw * dawp, axis=1)
+                deps = 1.0e-20
+                dag = tl.abs(dgamma)
+                dthr = 1.0e-7 * tl.sqrt(dalpha * dbeta + deps)
+                dactive = (dag > dthr) & (dpartner != rk)
+                dsafe = tl.where(dactive, dgamma, 1.0)
+                dtau = (dbeta - dalpha) / (2.0 * dsafe)
+                dst = tl.where(dtau >= 0.0, 1.0, -1.0)
+                dt = dst / (tl.abs(dtau) + tl.sqrt(1.0 + dtau * dtau))
+                dcos = tl.rsqrt(1.0 + dt * dt)
+                dsin = dt * dcos
+                dcos = tl.where(dactive, dcos, 1.0)
+                dsin = tl.where(dactive, dsin, 0.0)
+                daw = dcos[:, None] * daw - dsin[:, None] * dawp
         dnorms = tl.sqrt(tl.sum(daw * daw, axis=1))
         si = dnorms[:, None]
         sj = dnorms[None, :]
@@ -3546,48 +3538,42 @@ def _fused_jacobi_svals_kernel(
 
     ring = ROUND - 1
     half_round = ROUND // 2
-    finished = 0
     for _sweep in range(0, SWEEPS):
-        if finished == 0:
-            rotated = tl.zeros((CHUNK,), dtype=tl.int32)
-            for step in range(0, STEPS):
-                for chunk in range(0, N_PAIR_CHUNKS):
-                    pairs = chunk * CHUNK + tl.arange(0, CHUNK)
-                    pos_p = pairs
-                    pos_q = ROUND - 1 - pairs
-                    p = tl.where(pos_p == 0, 0, ((pos_p + ring - step - 1) % ring) + 1)
-                    q = tl.where(pos_q == 0, 0, ((pos_q + ring - step - 1) % ring) + 1)
-                    valid = (p < K) & (q < K) & (pairs < half_round)
-                    swap = p > q
-                    p2 = tl.where(swap, q, p)
-                    q2 = tl.where(swap, p, q)
-                    mask = valid[:, None] & row_mask[None, :]
-                    offsets_p = aw_base + p2[:, None] * ROWS + rows[None, :]
-                    offsets_q = aw_base + q2[:, None] * ROWS + rows[None, :]
-                    ap = tl.load(offsets_p, mask=mask, other=0.0)
-                    aq = tl.load(offsets_q, mask=mask, other=0.0)
-                    alpha = tl.sum(ap * ap, axis=1)
-                    beta = tl.sum(aq * aq, axis=1)
-                    gamma = tl.sum(ap * aq, axis=1)
-                    eps = 1.0e-20
-                    abs_gamma = tl.abs(gamma)
-                    threshold = 1.0e-7 * tl.sqrt(alpha * beta + eps)
-                    active = abs_gamma > threshold
-                    rotated |= (active & valid).to(tl.int32)
-                    safe_gamma = tl.where(active, gamma, 1.0)
-                    tau = (beta - alpha) / (2.0 * safe_gamma)
-                    sign_tau = tl.where(tau >= 0.0, 1.0, -1.0)
-                    t = sign_tau / (tl.abs(tau) + tl.sqrt(1.0 + tau * tau))
-                    cos_rot = tl.rsqrt(1.0 + t * t)
-                    sin_rot = t * cos_rot
-                    cos_rot = tl.where(active & valid, cos_rot, 1.0)
-                    sin_rot = tl.where(active & valid, sin_rot, 0.0)
-                    c2 = cos_rot[:, None]
-                    s2 = sin_rot[:, None]
-                    tl.store(offsets_p, c2 * ap - s2 * aq, mask=mask)
-                    tl.store(offsets_q, s2 * ap + c2 * aq, mask=mask)
-            if tl.sum(rotated, axis=0) == 0:
-                finished = 1
+        for step in range(0, STEPS):
+            for chunk in range(0, N_PAIR_CHUNKS):
+                pairs = chunk * CHUNK + tl.arange(0, CHUNK)
+                pos_p = pairs
+                pos_q = ROUND - 1 - pairs
+                p = tl.where(pos_p == 0, 0, ((pos_p + ring - step - 1) % ring) + 1)
+                q = tl.where(pos_q == 0, 0, ((pos_q + ring - step - 1) % ring) + 1)
+                valid = (p < K) & (q < K) & (pairs < half_round)
+                swap = p > q
+                p2 = tl.where(swap, q, p)
+                q2 = tl.where(swap, p, q)
+                mask = valid[:, None] & row_mask[None, :]
+                offsets_p = aw_base + p2[:, None] * ROWS + rows[None, :]
+                offsets_q = aw_base + q2[:, None] * ROWS + rows[None, :]
+                ap = tl.load(offsets_p, mask=mask, other=0.0)
+                aq = tl.load(offsets_q, mask=mask, other=0.0)
+                alpha = tl.sum(ap * ap, axis=1)
+                beta = tl.sum(aq * aq, axis=1)
+                gamma = tl.sum(ap * aq, axis=1)
+                eps = 1.0e-20
+                abs_gamma = tl.abs(gamma)
+                threshold = 1.0e-7 * tl.sqrt(alpha * beta + eps)
+                active = abs_gamma > threshold
+                safe_gamma = tl.where(active, gamma, 1.0)
+                tau = (beta - alpha) / (2.0 * safe_gamma)
+                sign_tau = tl.where(tau >= 0.0, 1.0, -1.0)
+                t = sign_tau / (tl.abs(tau) + tl.sqrt(1.0 + tau * tau))
+                cos_rot = tl.rsqrt(1.0 + t * t)
+                sin_rot = t * cos_rot
+                cos_rot = tl.where(active & valid, cos_rot, 1.0)
+                sin_rot = tl.where(active & valid, sin_rot, 0.0)
+                c2 = cos_rot[:, None]
+                s2 = sin_rot[:, None]
+                tl.store(offsets_p, c2 * ap - s2 * aq, mask=mask)
+                tl.store(offsets_q, s2 * ap + c2 * aq, mask=mask)
 
     # Column norms are the singular values; ordering is left to the shared rank
     # kernel so the sort never races with these stores inside one program.
