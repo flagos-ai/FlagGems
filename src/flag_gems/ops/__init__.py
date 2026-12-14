@@ -38,6 +38,7 @@ from flag_gems.ops._amp_foreach_non_finite_check_and_unscale_ import (
     _amp_foreach_non_finite_check_and_unscale_,
 )
 from flag_gems.ops._amp_update_scale_ import _amp_update_scale_  # noqa: F401
+from flag_gems.ops._batch_norm_impl_index import batch_norm_impl_index  # noqa: F401
 from flag_gems.ops._batch_norm_impl_index import (
     batch_norm_impl_index as _batch_norm_impl_index,
 )
@@ -535,6 +536,7 @@ from flag_gems.ops._weight_norm import _weight_norm
 from flag_gems.ops._weight_norm_differentiable_backward import (
     weight_norm_differentiable_backward,
 )
+from flag_gems.ops._wrapped_linear_prepack import unpack_linear_weight  # noqa: F401
 from flag_gems.ops._wrapped_linear_prepack import _wrapped_linear_prepack
 from flag_gems.ops._wrapped_quantized_linear_prepacked import (
     _wrapped_quantized_linear_prepacked,
@@ -830,6 +832,7 @@ from flag_gems.ops.cummin import cummin
 from flag_gems.ops.cumprod import cumprod, cumprod_, cumprod_backward
 from flag_gems.ops.cumsum import cumsum, cumsum_out, normed_cumsum
 from flag_gems.ops.cumsum_ import cumsum_
+from flag_gems.ops.cumsum_backward import CumsumFunction  # noqa: F401
 from flag_gems.ops.cumsum_backward import cumsum_backward
 from flag_gems.ops.cumulative_trapezoid import cumulative_trapezoid
 from flag_gems.ops.deg2rad import deg2rad, deg2rad_, deg2rad_out
@@ -859,9 +862,11 @@ from flag_gems.ops.div import (
     floor_divide_,
     true_divide_out,
 )
+from flag_gems.ops.div_backward import DivFunction  # noqa: F401
 from flag_gems.ops.div_backward import div_backward
 from flag_gems.ops.divide import divide
 from flag_gems.ops.dot import dot
+from flag_gems.ops.dot_backward import DotFunction  # noqa: F401
 from flag_gems.ops.dot_backward import dot_backward
 from flag_gems.ops.dropout import dropout, dropout_backward  # noqa: F401
 from flag_gems.ops.dropout_ import dropout_
@@ -891,8 +896,10 @@ from flag_gems.ops.empty_permuted import empty_permuted
 from flag_gems.ops.eq import eq, eq_scalar, equal
 from flag_gems.ops.eq_ import eq_, eq_scalar_
 from flag_gems.ops.erf import erf, erf_
+from flag_gems.ops.erf_backward import ErfFunction  # noqa: F401
 from flag_gems.ops.erf_backward import erf_backward
 from flag_gems.ops.erfinv_ import erfinv, erfinv_
+from flag_gems.ops.erfinv_backward import ErfinvFunction  # noqa: F401
 from flag_gems.ops.erfinv_backward import erfinv_backward
 from flag_gems.ops.exp import exp, exp_, exp_out
 from flag_gems.ops.exp2 import exp2, exp2_
@@ -984,6 +991,7 @@ from flag_gems.ops.frexp import frexp
 from flag_gems.ops.frobenius_norm import frobenius_norm
 from flag_gems.ops.full import full
 from flag_gems.ops.full_like import full_like
+from flag_gems.ops.fused_dropout_backward import FusedDropoutFunction  # noqa: F401
 from flag_gems.ops.fused_dropout_backward import fused_dropout_backward
 from flag_gems.ops.fused_moving_avg_obs_fake_quant import (
     fused_moving_avg_obs_fake_quant,
@@ -1060,6 +1068,7 @@ from flag_gems.ops.has_same_storage_numel import (
     _has_same_storage_numel as has_same_storage_numel,
 )
 from flag_gems.ops.hash_tensor import hash_tensor
+from flag_gems.ops.heaviside import heaviside_out  # noqa: F401
 from flag_gems.ops.heaviside import heaviside
 from flag_gems.ops.heaviside_ import heaviside_
 from flag_gems.ops.hinge_embedding_loss import hinge_embedding_loss
@@ -1257,6 +1266,7 @@ from flag_gems.ops.lstm_cell import lstm_cell
 from flag_gems.ops.lt import lt, lt_scalar
 from flag_gems.ops.lt_ import lt_, lt_scalar_
 from flag_gems.ops.lu_solve import lu_solve, lu_solve_out
+from flag_gems.ops.lu_unpack import lu_unpack_backward  # noqa: F401
 from flag_gems.ops.lu_unpack import lu_unpack, lu_unpack_out
 from flag_gems.ops.make_dual_copy import _make_dual_copy, _make_dual_copy_out
 from flag_gems.ops.make_per_channel_quantized_tensor import (
@@ -1277,6 +1287,8 @@ from flag_gems.ops.matrix_exp import matrix_exp
 from flag_gems.ops.matrix_exp_backward import matrix_exp_backward
 from flag_gems.ops.matrix_H import matrix_H
 from flag_gems.ops.matrix_power import matrix_power, matrix_power_out
+from flag_gems.ops.max import evenly_distribute_backward  # noqa: F401
+from flag_gems.ops.max import max_backward  # noqa: F401
 from flag_gems.ops.max import max, max_dim
 from flag_gems.ops.max_pool1d import max_pool1d
 from flag_gems.ops.max_pool1d_with_indices import max_pool1d_with_indices
@@ -1290,7 +1302,9 @@ from flag_gems.ops.max_pool3d_with_indices import max_pool3d_with_indices
 from flag_gems.ops.max_pool3d_with_indices_backward import (
     max_pool3d_with_indices_backward,
 )
+from flag_gems.ops.max_unpool2d import max_unpool2d_backward  # noqa: F401
 from flag_gems.ops.max_unpool2d import max_unpool2d
+from flag_gems.ops.max_unpool3d import max_unpool3d_backward  # noqa: F401
 from flag_gems.ops.max_unpool3d import max_unpool3d
 from flag_gems.ops.maximum import maximum, maximum_backward
 from flag_gems.ops.mean import mean, mean_dim
@@ -2459,6 +2473,7 @@ __all__ = [
     "batch_norm_elemt",
     "batch_norm_gather_stats",
     "batch_norm_gather_stats_with_counts",
+    "batch_norm_impl_index",
     "batch_norm_stats",
     "batch_norm_update_stats",
     "bernoulli",
@@ -2643,6 +2658,7 @@ __all__ = [
     "cumsum_",
     "cumsum_backward",
     "cumsum_out",
+    "CumsumFunction",
     "cumulative_trapezoid",
     "deg2rad",
     "deg2rad_",
@@ -2670,9 +2686,11 @@ __all__ = [
     "div_backward",
     "div_mode",
     "div_mode_",
+    "DivFunction",
     "divide",
     "dot",
     "dot_backward",
+    "DotFunction",
     "dropout",
     "dropout_",
     "dstack",
@@ -2701,9 +2719,12 @@ __all__ = [
     "erf_backward",
     "erfc",
     "erfc_",
+    "ErfFunction",
     "erfinv",
     "erfinv_",
     "erfinv_backward",
+    "ErfinvFunction",
+    "evenly_distribute_backward",
     "exp",
     "exp2",
     "exp2_",
@@ -2787,6 +2808,7 @@ __all__ = [
     "full_like",
     "fused_dropout_backward",
     "fused_moving_avg_obs_fake_quant",
+    "FusedDropoutFunction",
     "gather",
     "gather_backward",
     "gather_block_quantized",
@@ -2865,6 +2887,7 @@ __all__ = [
     "hash_tensor",
     "heaviside",
     "heaviside_",
+    "heaviside_out",
     "hinge_embedding_loss",
     "histc",
     "histogram_bin_ct",
@@ -3092,6 +3115,7 @@ __all__ = [
     "lu_solve",
     "lu_solve_out",
     "lu_unpack",
+    "lu_unpack_backward",
     "lu_unpack_out",
     "margin_ranking_loss",
     "masked_fill",
@@ -3108,6 +3132,7 @@ __all__ = [
     "matrix_power",
     "matrix_power_out",
     "max",
+    "max_backward",
     "max_dim",
     "max_pool1d",
     "max_pool1d_with_indices",
@@ -3118,7 +3143,9 @@ __all__ = [
     "max_pool3d_with_indices",
     "max_pool3d_with_indices_backward",
     "max_unpool2d",
+    "max_unpool2d_backward",
     "max_unpool3d",
+    "max_unpool3d_backward",
     "maximum",
     "maximum_backward",
     "mean",
@@ -3681,6 +3708,7 @@ __all__ = [
     "unique_consecutive",
     "unique_dim",
     "unique_dim_consecutive",
+    "unpack_linear_weight",
     "unsafe_index",
     "unsafe_index_put",
     "unsafe_masked_index_put_accumulate_backward",

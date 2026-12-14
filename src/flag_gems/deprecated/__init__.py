@@ -33,10 +33,15 @@ from flag_gems.deprecated.deepseek_v4_attention_fused_q_kv_rmsnorm import (
     fused_q_kv_rmsnorm,
 )
 from flag_gems.deprecated.DSA.bin_topk import bucket_sort_topk
+from flag_gems.deprecated.DSA.indexer_k_tiled import (  # noqa: F401
+    triton_lighting_indexer_k_tiled_interface,
+)
 from flag_gems.deprecated.DSA.sparse_mla import (  # noqa: F401
     triton_sparse_mla_fwd_interface,
 )
 from flag_gems.deprecated.flash_mla import flash_mla
+from flag_gems.deprecated.flash_mla_with_kvcache import FlashMLASchedMeta  # noqa: F401
+from flag_gems.deprecated.flash_mla_with_kvcache import get_mla_metadata  # noqa: F401
 from flag_gems.deprecated.flash_mla_with_kvcache import (  # noqa: F401
     flash_mla_with_kvcache,
 )
@@ -51,6 +56,7 @@ from flag_gems.deprecated.fused_deepseek_v4_qnorm_rope_kv_rope_quant_insert impo
 )
 from flag_gems.deprecated.fused_indexer_q_rope_quant import fused_indexer_q_rope_quant
 from flag_gems.deprecated.fused_inv_rope_fp8_quant import fused_inv_rope_fp8_quant
+from flag_gems.deprecated.fused_marlin_moe import fused_marlin_moe  # noqa: F401
 from flag_gems.deprecated.fused_moe import (  # noqa: F401
     dispatch_fused_moe_kernel,
     fused_experts_impl,
@@ -155,6 +161,10 @@ __all__ = [
     "triton_sparse_mla_fwd_interface",
     "unpack_seq_triton",
     "w8a8_block_fp8_matmul",
+    "FlashMLASchedMeta",
+    "get_mla_metadata",
+    "fused_marlin_moe",
+    "triton_lighting_indexer_k_tiled_interface",
 ]
 
 

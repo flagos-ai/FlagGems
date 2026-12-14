@@ -3813,6 +3813,66 @@ ops:
   - Math
   stages:
   - alpha: 5.5.0
+- id: CumsumFunction
+  description: Autograd function exported as flag_gems.CumsumFunction.
+  for:
+  - CumsumFunction
+  labels:
+  - non-aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
+- id: DivFunction
+  description: Autograd function exported as flag_gems.DivFunction.
+  for:
+  - DivFunction
+  labels:
+  - non-aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
+- id: DotFunction
+  description: Autograd function exported as flag_gems.DotFunction.
+  for:
+  - DotFunction
+  labels:
+  - non-aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
+- id: ErfFunction
+  description: Autograd function exported as flag_gems.ErfFunction.
+  for:
+  - ErfFunction
+  labels:
+  - non-aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
+- id: ErfinvFunction
+  description: Autograd function exported as flag_gems.ErfinvFunction.
+  for:
+  - ErfinvFunction
+  labels:
+  - non-aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
+- id: evenly_distribute_backward
+  description: Implementation exported as flag_gems.evenly_distribute_backward.
+  for:
+  - evenly_distribute_backward
+  labels:
+  - non-aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
 - id: fft
   description: Fast Fourier transform over the last dimension.
   for:
@@ -3827,6 +3887,17 @@ ops:
   description: Multi-head latent attention decode with a paged KV cache.
   for:
   - flash_mla_with_kvcache
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
+- id: FlashMLASchedMeta
+  description: Implementation exported as flag_gems.FlashMLASchedMeta.
+  for:
+  - FlashMLASchedMeta
   labels:
   - fused
   - vLLM
@@ -3884,6 +3955,38 @@ ops:
   - non-aten
   kind:
   - Math
+  stages:
+  - alpha: '5.5'
+- id: fused_marlin_moe
+  description: Implementation exported as flag_gems.fused_marlin_moe.
+  for:
+  - fused_marlin_moe
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
+- id: FusedDropoutFunction
+  description: Autograd function exported as flag_gems.FusedDropoutFunction.
+  for:
+  - FusedDropoutFunction
+  labels:
+  - non-aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
+- id: get_mla_metadata
+  description: Implementation exported as flag_gems.get_mla_metadata.
+  for:
+  - get_mla_metadata
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
   stages:
   - alpha: '5.5'
 - id: greater_equal_tensor_
@@ -3997,6 +4100,16 @@ ops:
   - fused
   kind:
   - NeuralNetwork
+  stages:
+  - alpha: '5.5'
+- id: heaviside_out
+  description: Implementation exported as flag_gems.heaviside_out.
+  for:
+  - heaviside_out
+  labels:
+  - non-aten
+  kind:
+  - Math
   stages:
   - alpha: '5.5'
 - id: histogram_bin_ct
@@ -4592,6 +4705,16 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: unpack_linear_weight
+  description: Implementation exported as flag_gems.unpack_linear_weight.
+  for:
+  - unpack_linear_weight
+  labels:
+  - non-aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
 - id: where_scalar_other
   description: where with a scalar other operand.
   for:
