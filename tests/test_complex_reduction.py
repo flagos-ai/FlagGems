@@ -350,43 +350,12 @@ def test_complex_reduction_nonfinite_device_contract(name, values):
         expected = native.cpu()
     with utils.scoped_reduction_registration(name):
         actual = getattr(torch, name)(x).cpu()
-    try:
-        utils.gems_assert_close(
-            actual.real, expected.real, torch.float32, equal_nan=True, atol=1e-5
-        )
-        utils.gems_assert_close(
-            actual.imag, expected.imag, torch.float32, equal_nan=True, atol=1e-5
-        )
-    except AssertionError as exc:
-        if flag_gems.vendor_name != "metax" or name != "prod":
-            raise
-
-        def words(tensor):
-            return tuple(
-                f"0x{v & 0xFFFFFFFF:08x}"
-                for v in torch.view_as_real(tensor).view(torch.int32).tolist()
-            )
-
-        # The first real-component failure can hide the imaginary result and
-        # the input-order cases when the official shard stops at this test.
-        observations = {str(values): (words(expected), words(actual))}
-        inf = complex(float("inf"), 0)
-        for probe in ([inf], [1 + 0j, inf], [inf, 1 + 0j]):
-            if str(probe) in observations:
-                continue
-            try:
-                sample = torch.tensor(
-                    probe, dtype=torch.complex64, device=flag_gems.device
-                )
-                reference = torch.prod(sample).cpu()
-                with utils.scoped_reduction_registration("prod"):
-                    result = torch.prod(sample).cpu()
-                observations[str(probe)] = (words(reference), words(result))
-            except RuntimeError:
-                observations[str(probe)] = "RuntimeError"
-        raise AssertionError(
-            f"MetaX complex64 prod [native, FlagGems] [real, imag] words: {observations}"
-        ) from exc
+    utils.gems_assert_close(
+        actual.real, expected.real, torch.float32, equal_nan=True, atol=1e-5
+    )
+    utils.gems_assert_close(
+        actual.imag, expected.imag, torch.float32, equal_nan=True, atol=1e-5
+    )
 
 
 def test_complex_reduction_legal_graph_replay():
