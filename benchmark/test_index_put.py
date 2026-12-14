@@ -205,7 +205,7 @@ def test_index_put_backward():
     bench = IndexPutBackwardBenchmark(
         op_name="index_put",
         torch_op=torch.index_put,
-        dtypes=[torch.float32],
+        dtypes=consts.FLOAT_DTYPES,
         is_backward=True,
     )
     bench.run()
