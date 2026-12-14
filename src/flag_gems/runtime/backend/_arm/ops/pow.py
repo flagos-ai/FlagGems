@@ -30,6 +30,10 @@ logger = logging.getLogger(__name__)
 
 # For small tensors, bypass Triton entirely via numpy (zero-copy views).
 _POW_NATIVE_THRESHOLD = 4096
+# numpy has no bfloat16, and for integer/bool inputs numpy's promotion differs
+# from torch's (``int ** 2.0`` stays int64, ``int ** 0.5`` becomes float64), so
+# the numpy fast path is only taken for these dtypes.
+_POW_NUMPY_DTYPES = (torch.float16, torch.float32, torch.float64)
 
 _PREWARM_POW_DONE = False
 _POW_SQUARE_HOT_ENABLED = os.environ.get("GEMS_ARM_POW_SQUARE_HOT", "1") == "1"
@@ -225,6 +229,29 @@ def _maybe_scalar(v):
     if isinstance(v, (int, float)):
         return float(v)
     return None
+
+
+def _use_numpy_fast_path(A, exponent):
+    """Whether ``A ** exponent`` can be computed by numpy with torch semantics.
+
+    Only small contiguous CPU tensors whose dtype numpy supports and whose
+    result dtype under torch's type promotion is ``A.dtype`` qualify. A tensor
+    exponent must also have ``A.dtype``: numpy would otherwise promote a 0-dim
+    float64 exponent, which torch treats as a scalar, to a float64 result.
+    """
+    if not (
+        isinstance(A, torch.Tensor)
+        and A.device.type == "cpu"
+        and A.dtype in _POW_NUMPY_DTYPES
+        and A.numel() < _POW_NATIVE_THRESHOLD
+        and A.is_contiguous()
+    ):
+        return False
+    if isinstance(exponent, torch.Tensor):
+        return exponent.device.type == "cpu" and exponent.dtype == A.dtype
+    if isinstance(exponent, complex):
+        return False
+    return torch.result_type(A, exponent) == A.dtype
 
 
 def _is_supported_tensor(t):
@@ -445,11 +472,7 @@ def _maybe_prewarm_pow_kernels():
 
 def pow_tensor_tensor(A, exponent):
     logger.debug("GEMS_ARM POW_TENSOR_TENSOR")
-    if (
-        isinstance(A, torch.Tensor)
-        and A.numel() < _POW_NATIVE_THRESHOLD
-        and A.is_contiguous()
-    ):
+    if _use_numpy_fast_path(A, exponent):
         return torch.from_numpy(
             np.power(
                 A.detach().numpy(),
@@ -484,11 +507,7 @@ def pow_tensor_tensor_(A, exponent):
 
 def pow_tensor_scalar(A, exponent):
     logger.debug("GEMS_ARM POW_TENSOR_SCALAR")
-    if (
-        isinstance(A, torch.Tensor)
-        and A.numel() < _POW_NATIVE_THRESHOLD
-        and A.is_contiguous()
-    ):
+    if _use_numpy_fast_path(A, exponent):
         exp = (
             float(exponent)
             if not isinstance(exponent, torch.Tensor)
