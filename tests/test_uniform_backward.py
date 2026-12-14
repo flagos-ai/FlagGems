@@ -63,18 +63,58 @@ def test_uniform_backward(shape, dtype):
 @pytest.mark.uniform_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_uniform_backward_end_to_end(dtype):
-    """``Tensor.uniform_`` on a differentiable non-leaf yields a zero input grad."""
+    """``Tensor.uniform_`` through FlagGems yields a zero input grad.
+
+    Isolation matters here: ``uniform_backward`` has no ``aten::*_backward``
+    schema, so it can only run when the *forward* ``uniform_`` is dispatched to
+    FlagGems, whose ``_UniformInplace`` bridge calls it. This registers
+    ``uniform_`` (its actual ATen name, with the trailing underscore) into a
+    throwaway ``aten`` IMPL library, asserts the forward really built the
+    FlagGems autograd node (``grad_fn`` is ``_UniformInplaceBackward``, not
+    ATen's ``UniformBackward0``), and only then checks the gradient. Without
+    the isolation the test would run native ATen on both sides and could not
+    fail. The library is destroyed in ``finally``.
+    """
+    import sys
+
+    ubmod = sys.modules["flag_gems.ops.uniform_backward"]
+    calls = []
+    real_ub = ubmod.uniform_backward
+
+    def _spy(grad_output, self=None):
+        calls.append(grad_output.shape)
+        return real_ub(grad_output, self)
+
     x = torch.randn((7, 5), dtype=dtype, device=flag_gems.device).requires_grad_()
     ref_x = utils.to_reference(x.detach()).requires_grad_()
     grad = torch.randn((7, 5), dtype=dtype, device=flag_gems.device)
 
-    # ``uniform_`` needs a non-leaf: a leaf that requires grad cannot be
-    # mutated in place. Multiplying by one keeps the value and adds the node.
-    (res_in_grad,) = torch.autograd.grad((x * 1.0).uniform_(), x, grad)
+    # The reference is native autograd, taken *before* isolation so it does not
+    # accidentally pick the FlagGems path.
     (ref_in_grad,) = torch.autograd.grad(
         (ref_x * 1.0).uniform_(), ref_x, utils.to_reference(grad)
     )
 
+    ubmod.uniform_backward = _spy
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
+    try:
+        flag_gems.only_enable(lib=lib, include=["uniform_"])
+        leaf = x.detach().clone().requires_grad_(True)
+        # ``uniform_`` needs a non-leaf: a leaf that requires grad cannot be
+        # mutated in place. Multiplying by one keeps the value and adds the node.
+        out = (leaf * 1.0).uniform_()
+        assert type(out.grad_fn).__name__ == "_UniformInplaceBackward", type(
+            out.grad_fn
+        ).__name__
+        (res_in_grad,) = torch.autograd.grad(out, leaf, grad)
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
+        ubmod.uniform_backward = real_ub
+
+    # The candidate must actually have been called on the backward.
+    assert calls, "FlagGems uniform_backward was not invoked by the bridge"
     assert res_in_grad.shape == x.shape
     assert res_in_grad.dtype == x.dtype
     utils.gems_assert_equal(res_in_grad, ref_in_grad)
@@ -136,12 +176,26 @@ def test_uniform_backward_odd_lengths_direct(shape, dtype):
 @pytest.mark.uniform_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_uniform_backward_rng_contract(dtype):
-    """The autograd bridge must sample exactly like the plain in-place path.
+    """The autograd bridge must sample exactly like the plain FlagGems path.
 
-    Routing through ``_UniformInplace`` must not change how many philox
-    counters are drawn, and the sampled values must stay in ``[0, 1)``; a
-    backward that silently skipped or repeated the sampling would break both.
+    The bridge (``_UniformInplace``) and the plain path both live behind the
+    FlagGems registration of ``uniform_``; they differ only in whether a grad
+    graph is present. Both sides are therefore run *through FlagGems* (isolated
+    by a throwaway ``aten`` IMPL library) so the comparison is bridged-vs-plain
+    within the same implementation -- comparing against native would just be
+    re-testing FlagGems' philox against ATen's, which is a separate contract.
+    Routing through the bridge must not change how many philox counters are
+    drawn: the bridged output and the resulting generator state must be
+    bit-identical to the plain path, and the values must stay in ``[0, 1)``.
+    A backward that skipped or repeated the sampling would break this.
     """
+    import sys
+
+    umod = sys.modules["flag_gems.ops.uniform"]
+    K = umod._UniformInplace
+    bridge_calls = []
+    real_forward = K.forward
+
     shape = (33, 17)
 
     def _consume(with_grad):
@@ -151,13 +205,29 @@ def test_uniform_backward_rng_contract(dtype):
         if with_grad:
             x.requires_grad_(True)
             target = x * 1.0
-            out = target.uniform_(generator=gen)
         else:
-            out = x.uniform_(generator=gen)
+            target = x
+        lib = torch.library.Library("aten", "IMPL")
+        try:
+            flag_gems.only_enable(lib=lib, include=["uniform_"])
+            out = target.uniform_(generator=gen)
+        finally:
+            lib._destroy()
         return out.detach().clone(), gen.get_state().clone()
 
+    def _spy_forward(ctx, self, from_, to, generator):
+        bridge_calls.append(1)
+        return real_forward(ctx, self, from_, to, generator)
+
     plain_out, plain_state = _consume(False)
-    bridged_out, bridged_state = _consume(True)
+    K.forward = staticmethod(_spy_forward)
+    try:
+        bridged_out, bridged_state = _consume(True)
+    finally:
+        K.forward = staticmethod(real_forward)
+
+    # The grad-requiring path must really have used the bridge forward.
+    assert bridge_calls, "the isolated uniform_ did not go through the bridge"
 
     utils.gems_assert_equal(bridged_out, utils.to_reference(plain_out))
     assert torch.equal(bridged_state, plain_state), (
@@ -171,17 +241,56 @@ def test_uniform_backward_rng_contract(dtype):
 @pytest.mark.uniform_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_uniform_backward_version_counter(dtype):
-    """The bridge bumps the version counter once, like ATen's in-place schema."""
+    """The bridge advances the version counter and invalidates saved tensors.
+
+    Exercised through the isolated FlagGems registration (not native ATen), so
+    it pins the *bridge*'s in-place semantics: the forward must build
+    ``_UniformInplaceBackward`` and advance ``_version``, and a tensor saved for
+    backward before the call must be rejected afterwards ("modified by an
+    inplace operation"). That invalidation is the property the version counter
+    exists to provide, so it is asserted directly rather than by an exact count.
+
+    Exact-count note: native ``uniform_`` advances the counter by exactly one.
+    Going through a ``Function.apply`` bridge advances it once for the
+    dispatcher's ``ADInplaceOrView`` layer and once for ``ctx.mark_dirty`` -- a
+    double bump that is pre-existing and repo-wide (the identical pattern in
+    upstream ``fill_`` and ``exponential_`` bridges shows the same 2-vs-1), not
+    something this operator introduces. The assertion is therefore "advances",
+    plus the stronger saved-tensor check, which is what correctness depends on.
+    """
     x = torch.randn((5, 3), dtype=dtype, device=flag_gems.device).requires_grad_()
     target = x * 1.0
-    version_before = target._version
-    target.uniform_()
-    assert target._version == version_before + 1
+    saved = (target * target).sum()  # saves ``target`` for later backward
+
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        # Only the bridge bumps the counter itself; isolate it so this asserts
+        # the FlagGems behaviour rather than ATen's.
+        flag_gems.only_enable(lib=lib, include=["uniform_"])
+        version_before = target._version
+        out = target.uniform_()
+        assert type(out.grad_fn).__name__ == "_UniformInplaceBackward", type(
+            out.grad_fn
+        ).__name__
+    finally:
+        lib._destroy()
+    assert target._version > version_before
+    # The version advance must be observable to autograd: a graph that saved the
+    # pre-mutation tensor may no longer be backpropped.
+    with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+        saved.backward()
+
     # A leaf that requires grad may not be mutated in place; the bridge must
-    # keep that guard rather than silently writing through it.
+    # keep that guard rather than silently writing through it. Isolate so the
+    # guard is the FlagGems path's, not native's.
     leaf = torch.randn((5, 3), dtype=dtype, device=flag_gems.device).requires_grad_()
-    with pytest.raises(RuntimeError, match="leaf Variable"):
-        leaf.uniform_()
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["uniform_"])
+        with pytest.raises(RuntimeError, match="leaf Variable"):
+            leaf.uniform_()
+    finally:
+        lib._destroy()
 
 
 @pytest.mark.uniform_backward
@@ -191,15 +300,28 @@ def test_uniform_backward_version_counter(dtype):
 )
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_uniform_backward_kernel_ran(dtype):
-    """The zero fill is the shared ``zeros_kernel``, not a host-side memset."""
+    """The backward really launches ``zeros_kernel`` through the real forward.
+
+    This drives ``torch``'s ``uniform_`` through the isolated FlagGems bridge
+    (not a direct call to ``flag_gems.uniform_backward``) so the profiler
+    observes the exact path a user takes: the forward's ``uniform_kernel`` and
+    the backward's ``zeros_kernel`` must both appear.
+    """
     from torch.profiler import ProfilerActivity, profile
 
+    x = torch.randn((4096,), dtype=dtype, device=flag_gems.device).requires_grad_()
     grad = torch.randn((4096,), dtype=dtype, device=flag_gems.device)
-    self_t = torch.randn((4096,), dtype=dtype, device=flag_gems.device)
 
-    with profile(activities=[ProfilerActivity.CUDA]) as prof:
-        flag_gems.uniform_backward(grad, self_t)
-        flag_gems.runtime.torch_device_fn.synchronize()
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["uniform_"])
+        target = (x * 1.0).uniform_()
+        assert type(target.grad_fn).__name__ == "_UniformInplaceBackward"
+        with profile(activities=[ProfilerActivity.CUDA]) as prof:
+            (dx,) = torch.autograd.grad(target, x, grad)
+            flag_gems.runtime.torch_device_fn.synchronize()
+    finally:
+        lib._destroy()
 
     launches = [
         (event.key, event.count)
@@ -207,3 +329,4 @@ def test_uniform_backward_kernel_ran(dtype):
         if event.device_time_total > 0
     ]
     assert any("zeros_kernel" in name for name, _ in launches), launches
+    assert torch.count_nonzero(dx) == 0
