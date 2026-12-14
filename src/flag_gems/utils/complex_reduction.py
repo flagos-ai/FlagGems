@@ -192,6 +192,46 @@ def _reduce_complex_tile(
 
 @libentry()
 @triton.jit
+def _xpu_short_complex_rows(
+    source,
+    partial,
+    M,
+    ROW_SHAPE: tl.constexpr,
+    ROW_STRIDES: tl.constexpr,
+    WIDTH: tl.constexpr,
+    STRIDE: tl.constexpr,
+    CONJ: tl.constexpr,
+    NEG: tl.constexpr,
+    PRODUCT: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # On XPU a padded tuple reduction can drop non-leading values of a
+    # short conjugated row. Vectorize across rows, folding only live columns.
+    rows = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    active = rows < M
+    offset = 2 * _strided_offset(rows, ROW_SHAPE, ROW_STRIDES)
+    real = tl.full((BLOCK,), 0, tl.float32)
+    imag = tl.full((BLOCK,), 0, tl.float32)
+    for col in tl.static_range(WIDTH):
+        address = source + offset + 2 * col * STRIDE
+        a = tl.load(address, active, other=0)
+        b = tl.load(address + 1, active, other=0)
+        if CONJ:
+            b = -b
+        if NEG:
+            a, b = -a, -b
+        if col == 0:
+            real, imag = a, b
+        elif PRODUCT:
+            real, imag = real * a - imag * b, real * b + imag * a
+        else:
+            real, imag = real + a, imag + b
+    tl.store(partial + 2 * rows, real, active)
+    tl.store(partial + 2 * rows + 1, imag, active)
+
+
+@libentry()
+@triton.jit
 def _finish_complex_reduction(
     partial,
     output,
@@ -349,6 +389,30 @@ def complex_reduction(inp, dim, keepdim, *, dtype, operation, out=None):
                     partial = torch.empty(
                         (M, split, 2), dtype=acc_dtype, device=inp.device
                     )
+                    if (
+                        xpu
+                        and first_stage
+                        and inp.dtype == dtype == torch.complex64
+                        and M > 1
+                        and len(red_shape) == 1
+                        and 2 <= N <= 8
+                    ):
+                        _xpu_short_complex_rows[(triton.cdiv(M, 128),)](
+                            source,
+                            partial,
+                            M,
+                            row_shape,
+                            row_strides,
+                            WIDTH=N,
+                            STRIDE=red_strides[0],
+                            CONJ=inp.is_conj(),
+                            NEG=inp.is_neg(),
+                            PRODUCT=operation == "prod",
+                            BLOCK=128,
+                            num_warps=4,
+                            enable_fp_fusion=False,
+                        )
+                        break
                     _reduce_complex_tile[(triton.cdiv(M, block_m) * split,)](
                         source,
                         partial,
