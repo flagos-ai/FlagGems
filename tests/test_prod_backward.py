@@ -191,12 +191,19 @@ FORBIDDEN = {
 }
 
 
+def _to_reference(tensor):
+    tensor = utils.to_reference(tensor)
+    # MUSA eager differs for empty products and FP16 reduction rounding.
+    # Keep both forward and gradient references on the independent CPU path.
+    return tensor.cpu() if flag_gems.vendor_name == "mthreads" else tensor
+
+
 def clone_inputs(case, needs_grad, reference=False):
     result = []
     for i, x in enumerate(case.args):
         if isinstance(x, torch.Tensor):
             if reference:
-                x = utils.to_reference(x)
+                x = _to_reference(x)
             size = (
                 1
                 + x.storage_offset()
@@ -267,12 +274,16 @@ def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False)
         expected_grad = torch.autograd.grad(
             expected,
             tuple((refs[i] for i in case.grad_inputs)),
-            utils.to_reference(grad),
+            _to_reference(grad),
             allow_unused=True,
         )
-    if differentiable and utils.TO_CPU and (dtype == torch.float16):
+    if (
+        differentiable
+        and (utils.TO_CPU or flag_gems.vendor_name == "mthreads")
+        and dtype == torch.float16
+    ):
         expected_forward, corrected_grad = prod_cpu_half_precision(
-            case, refs, utils.to_reference(grad)
+            case, refs, _to_reference(grad)
         )
         if corrected_grad is not None:
             expected_grad = corrected_grad
@@ -437,7 +448,7 @@ def test_split_product_with_and_without_zeros(dtype, dim, zeros):
     x.requires_grad_()
     kw = {} if dim is None else {"dim": dim}
     actual = flag_gems.prod(x) if dim is None else flag_gems.prod_dim(x, dim)
-    ref = utils.to_reference(x).detach().requires_grad_()
+    ref = _to_reference(x).detach().requires_grad_()
     if dtype == torch.float16 and zeros and (not utils.TO_CPU):
         ref = x.detach().cpu().requires_grad_()
     expected = torch.prod(ref, **kw)
@@ -471,7 +482,7 @@ def test_split_product_with_and_without_zeros(dtype, dim, zeros):
 )
 def test_product_zeros_and_nonfinite_values(dtype, dim, values):
     x = torch.tensor(values, dtype=dtype, device=flag_gems.device, requires_grad=True)
-    ref = utils.to_reference(x).detach().requires_grad_()
+    ref = _to_reference(x).detach().requires_grad_()
     kw = {} if dim is None else {"dim": dim}
     actual = flag_gems.prod(x) if dim is None else flag_gems.prod_dim(x, dim)
     expected = torch.prod(ref, **kw)
