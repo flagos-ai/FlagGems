@@ -151,12 +151,16 @@ single-tile-per-program launch could not cover them.
 from __future__ import annotations
 
 import logging
+from functools import lru_cache
 
 import torch
-import torch_npu  # noqa: F401  (must precede triton on this stack)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+from flag_gems.runtime import torch_device_fn
+
+from ..utils import get_vector_core_count
 
 logger = logging.getLogger(__name__)
 
@@ -208,75 +212,14 @@ _MAX_GRID_1D = 65535
 # large shapes.
 _PROGRAMS_PER_CORE = 8
 
-_NUM_VEC_CORES = None
-_L2_BYTES = {}
 
-
-def _num_vector_cores():
-    """Live vector-core count of the *actual* target device (0 when unknown).
-
-    Never hard-code a core count observed on the development device: the
-    submission target is Ascend910B2, which need not be the SKU the service
-    reports.  This is output-independent target state, so it is resolved once and
-    reused; when the target will not report it the caller falls back to the
-    device's maximum 1-D grid extent.
-    """
-    global _NUM_VEC_CORES
-    if _NUM_VEC_CORES is not None:
-        return _NUM_VEC_CORES
-
-    count = 0
+@lru_cache(maxsize=32)
+def _device_properties(device_index):
+    """Read optional runtime properties for the selected device."""
     try:
-        from triton.backends.ascend import driver as _ascend_driver
-
-        props = _ascend_driver.active.utils.get_device_properties(
-            torch.npu.current_device()
-        )
-        if isinstance(props, dict):
-            count = props.get("num_vectorcore") or props.get("vector_core_num") or 0
-        else:
-            count = getattr(props, "num_vectorcore", 0) or getattr(
-                props, "vector_core_num", 0
-            )
-    except Exception:
-        count = 0
-
-    if not count:
-        try:
-            count = int(
-                torch.npu.get_device_properties(
-                    torch.npu.current_device()
-                ).vector_core_num
-            )
-        except Exception:
-            count = 0
-
-    _NUM_VEC_CORES = int(count) if count else 0
-    return _NUM_VEC_CORES
-
-
-def _l2_bytes(device_index):
-    """L2 capacity of the live device, or 0 when it cannot be read.
-
-    Same portability rule as the core count: read it, never assume it.  On this
-    stack the Triton Ascend driver exposes no ``active`` handle at all, so the
-    query goes through ``torch.npu``, whose ``_NPUDeviceProperties`` carries
-    ``L2_cache_size``.  A failed query returns 0, which selects the narrow
-    payload for every shape -- always correct, just not specialised.
-    """
-    idx = int(device_index)
-    if idx in _L2_BYTES:
-        return _L2_BYTES[idx]
-
-    value = 0
-    try:
-        props = torch.npu.get_device_properties(idx)
-        value = int(getattr(props, "L2_cache_size", 0) or 0)
-    except Exception:
-        value = 0
-
-    _L2_BYTES[idx] = value
-    return value
+        return torch_device_fn.get_device_properties(device_index)
+    except (AttributeError, RuntimeError):
+        return None
 
 
 def _pick_block(n, itemsize, l2_bytes):
@@ -299,18 +242,6 @@ def _pick_block(n, itemsize, l2_bytes):
     if block > _BLOCK_MAX:
         block = _BLOCK_MAX
     return block
-
-
-def _grid_for(ntile):
-    """Program count for ``ntile`` tiles, capped by the live vector-core count.
-
-    The tiles a program cannot reach in one pass are picked up by the kernel's
-    interleaved strided loop, so capping the grid is safe at any tensor size; the
-    cap only exists to keep the 2**30-element cases inside the 1-D grid extent
-    and to avoid oversubscribing the cores.
-    """
-    cap = _num_vector_cores() * _PROGRAMS_PER_CORE or _MAX_GRID_1D
-    return (ntile if ntile < cap else cap,)
 
 
 @triton.jit
@@ -440,24 +371,33 @@ def bitwise_xor_tensor_(A, B, out0=None, *args, **kwargs):
     o_flat = _payload(target).reshape(-1)
     n = a_flat.numel()
 
+    device = a_flat.device
+    index = device.index
+    if index is None:
+        index = torch_device_fn.current_device()
+    cores = get_vector_core_count(device, default=0)
+    if not cores:
+        cores = getattr(_device_properties(index), "vector_core_num", 0) or 0
+    grid_cap = min(cores * _PROGRAMS_PER_CORE or _MAX_GRID_1D, _MAX_GRID_1D)
+
     if n <= _SMALL_LIMIT:
-        _bitwise_xor_masked_kernel[_grid_for(triton.cdiv(n, _BLOCK_SMALL))](
+        grid = (min(triton.cdiv(n, _BLOCK_SMALL), grid_cap),)
+        _bitwise_xor_masked_kernel[grid](
             a_flat, b_flat, o_flat, 0, n, BLOCK=_BLOCK_SMALL
         )
         return target
 
-    device_index = a_flat.device.index
-    block = _pick_block(
-        n, a_flat.element_size(), _l2_bytes(0 if device_index is None else device_index)
-    )
+    l2_bytes = getattr(_device_properties(index), "L2_cache_size", 0) or 0
+    block = _pick_block(n, a_flat.element_size(), l2_bytes)
     n_full = (n // block) * block
 
     if n_full:
-        _bitwise_xor_inplace_kernel[_grid_for(n_full // block)](
+        _bitwise_xor_inplace_kernel[(min(n_full // block, grid_cap),)](
             a_flat, b_flat, o_flat, n_full, BLOCK=block
         )
     if n_full < n:
-        _bitwise_xor_masked_kernel[_grid_for(triton.cdiv(n - n_full, _BLOCK_SMALL))](
+        grid = (min(triton.cdiv(n - n_full, _BLOCK_SMALL), grid_cap),)
+        _bitwise_xor_masked_kernel[grid](
             a_flat, b_flat, o_flat, n_full, n, BLOCK=_BLOCK_SMALL
         )
     return target
