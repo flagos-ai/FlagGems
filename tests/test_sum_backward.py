@@ -79,3 +79,68 @@ def test_sum_backward_dtype(dtype):
 
     assert res_in_grad.dtype == dtype
     utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
+
+
+@pytest.mark.sum_backward
+@pytest.mark.parametrize("dim", [None, [], 0, -1, (0, 2)])
+@pytest.mark.parametrize("keepdim", [False, True])
+@pytest.mark.parametrize("shape", [(2, 3, 4), (2, 0, 4)])
+def test_sum_backward_dispatch(dim, keepdim, shape):
+    shape = shape
+    inp = torch.randn(shape, device=flag_gems.device).transpose(0, 2)
+    inp.requires_grad_()
+    ref_inp = utils.to_reference(inp, True)
+    ref = torch.sum(ref_inp, dim=dim, keepdim=keepdim)
+    with flag_gems.use_gems(include=["sum_dim"]):
+        res = torch.sum(inp, dim=dim, keepdim=keepdim)
+    assert type(res.grad_fn).__name__ == "_SumDimBackward"
+    outputs, refs = (res,), (ref,)
+    grads = (torch.randn_like(res),)
+    actual = torch.autograd.grad(outputs, inp, grads)[0]
+    expected = torch.autograd.grad(
+        refs, ref_inp, tuple(utils.to_reference(g, True) for g in grads)
+    )[0]
+    torch.testing.assert_close(
+        actual.cpu(),
+        expected.to(dtype=actual.dtype).cpu(),
+        rtol=2e-4,
+        atol=2e-5,
+        equal_nan=True,
+    )
+
+
+@pytest.mark.sum_backward
+@pytest.mark.parametrize("dim", [0, -1, [], (), None])
+@pytest.mark.parametrize("keepdim", [False, True])
+def test_sum_backward_scalar_dispatch(dim, keepdim):
+    inp = torch.randn((), device=flag_gems.device).requires_grad_()
+    ref_inp = utils.to_reference(inp, True)
+    ref = torch.sum(ref_inp, dim=dim, keepdim=keepdim)
+    with flag_gems.use_gems(include=["sum_dim"]):
+        res = torch.sum(inp, dim=dim, keepdim=keepdim)
+    assert res.shape == ref.shape
+    grad = torch.randn_like(res)
+    actual = torch.autograd.grad(res, inp, grad)[0]
+    expected = torch.autograd.grad(ref, ref_inp, utils.to_reference(grad, True))[0]
+    torch.testing.assert_close(actual.cpu(), expected.to(actual.dtype).cpu())
+
+
+@pytest.mark.sum_backward
+@pytest.mark.parametrize("dim", [2, -3, [0, 0], [0, 2]])
+@pytest.mark.parametrize("requires_grad", [False, True])
+def test_sum_backward_invalid_dim(dim, requires_grad):
+    inp = torch.randn(2, 3, device=flag_gems.device, requires_grad=requires_grad)
+    with flag_gems.use_gems(include=["sum_dim"]):
+        with pytest.raises((IndexError, RuntimeError)):
+            torch.sum(inp, dim=dim)
+
+
+@pytest.mark.sum_backward
+def test_sum_backward_cpu_scope():
+    inp = torch.randn(3, 4, requires_grad=True)
+    with flag_gems.use_gems(include=["sum_dim"]):
+        out = torch.sum(inp, dim=1)
+        out = out
+        assert out.requires_grad
+        torch.autograd.grad(out.sum(), inp)
+    assert torch.sum(inp, dim=1).requires_grad

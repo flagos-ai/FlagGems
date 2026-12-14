@@ -23162,7 +23162,7 @@ ops:
   description: Backward of sum through autograd; the input gradient is the upstream
     gradient expanded to the input shape.
   for:
-  - sum_backward
+  - sum
   labels:
   - aten
   - reduction
