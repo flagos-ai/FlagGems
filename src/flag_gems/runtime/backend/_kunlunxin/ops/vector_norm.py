@@ -1162,6 +1162,12 @@ def _tle_norm_plan(m, n, dtype):
         xb = 256
     else:
         xb = 1 << (int(max(m // 8, 16)).bit_length() - 1)
+    # A descriptor block must never be taller than the tensor it describes:
+    # XBLOCK is floored at 16 above, so m < 16 would otherwise get
+    # block_shape[0] > shape[0], which faults the device (status 719) on a
+    # build that does not clamp transfers to the descriptor shape.
+    if xb > m:
+        xb = 1 << (max(1, m).bit_length() - 1)
     yb = (128 * 1024) // (xb * esz)
     yb = 1 << (int(builtins.min(n, yb)).bit_length() - 1)
     if yb > 1024:
@@ -1340,6 +1346,10 @@ def _tle_flat(x, out, dtype):
         yb2 = 64
     if yb2 > 16384:
         yb2 = 16384
+    # Same descriptor rule on the column axis: a block wider than the (1, m2)
+    # view is not clamped on every XRE build and faults the device.
+    if yb2 > m2:
+        yb2 = 1 << (max(1, m2).bit_length() - 1)
     sq_2 = sq.view(1, m2)
     out_v = out.view(-1)
     _tle_norm_row_kernel[(1,)](
