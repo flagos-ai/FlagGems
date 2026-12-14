@@ -222,6 +222,7 @@ def _le_cmp_run(A, B, out):
 
 def less_equal(A, B):
     # Constant logging is disabled (equivalent rewrite in fix4)
+    logger.debug("GEMS_ENFLAME_GCU400 LESS_EQUAL")
     if (
         isinstance(B, torch.Tensor)
         and A.device == B.device
@@ -238,7 +239,7 @@ def less_equal(A, B):
 
 
 def less_equal_scalar(A, B):
-    logger.debug("GEMS_ENFLAME LESS_EQUAL_SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU400 LESS_EQUAL_SCALAR")
     if isinstance(B, (int, float)) and A.dtype in _FLOAT_DTYPES and A.is_contiguous():
         n = A.numel()
         if n > 0:

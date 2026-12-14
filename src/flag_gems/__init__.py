@@ -30,6 +30,7 @@ from flag_gems.modules import *  # noqa: F403
 from flag_gems.ops import *  # noqa: F403
 from flag_gems.ops._dirichlet_grad import _HAS_MAP_ELEMENTWISE
 from flag_gems.ops._upsample_nearest_exact2d import _upsample_nearest_exact2d_out
+from flag_gems.ops.real import real_conjugate, real_device
 from flag_gems.ops.sparse_coo_tensor_with_dims_and_tensors import (
     HAS_NATIVE_SPARSE_COO_CONSTRUCTOR as _HAS_NATIVE_SPARSE_COO_CONSTRUCTOR,
 )
@@ -1979,7 +1980,12 @@ _FULL_CONFIG = (
     ("linalg_ldl_factor_ex", ldl_factor_ex),
     ("linalg_ldl_solve", linalg_ldl_solve),
     ("linalg_lstsq", linalg_lstsq),
-    ("linalg_lu", linalg_lu),
+    (
+        "linalg_lu",
+        linalg_lu,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("linalg_lu.out", linalg_lu_out),
     ("linalg_lu_factor", linalg_lu_factor),
     ("linalg_lu_factor.out", linalg_lu_factor_out),

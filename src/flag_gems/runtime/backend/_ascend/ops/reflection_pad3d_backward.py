@@ -46,11 +46,15 @@ restricted to exactly the affected row loads; everything else stays in TLE-enabl
 triton.
 """
 
+import logging
+
 import torch
 import torch_npu  # noqa: F401  (must be imported before triton here)
 import triton
 import triton.experimental.tle as tle  # noqa: F401  (enables the TLE dialect)
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -164,6 +168,7 @@ def _reflection_pad3d_backward_kernel(
 
 def reflection_pad3d_backward(grad_output, self, padding):
     """Gradient of reflection_pad3d with respect to its input."""
+    logger.debug("GEMS_ASCEND REFLECTION_PAD3D_BACKWARD")
     if isinstance(padding, int):
         pads = (padding, padding, padding, padding, padding, padding)
     else:

@@ -19,8 +19,17 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+# On A100 the generic Triton kernel can widen E5M2 in software.
+NVIDIA_SM80 = (
+    flag_gems.vendor_name == "nvidia"
+    and torch.cuda.is_available()
+    and torch.cuda.get_device_capability() == (8, 0)
+)
 FP8_DTYPE = torch.float8_e5m2
 FP8_GROUP_SIZE = 128
+USE_E4M3FN = (
+    flag_gems.vendor_name in ("hygon", "mthreads", "nvidia") and not NVIDIA_SM80
+)
 
 
 def _fp8_available():
@@ -66,7 +75,9 @@ def _dequant_fp8(x_fp8, x_scale, group_size=FP8_GROUP_SIZE):
     not in ("thead", "hygon", "mthreads", "nvidia", "metax", "enflame"),
     reason="topk_w8a16_fp8 requires an implemented backend",
 )
-@pytest.mark.skipif(not _fp8_available(), reason="required FP8 format is unavailable")
+@pytest.mark.skipif(
+    not (_fp8_available() or NVIDIA_SM80), reason="required FP8 format is unavailable"
+)
 @pytest.mark.parametrize(
     "shape, k",
     [
@@ -86,15 +97,15 @@ def _dequant_fp8(x_fp8, x_scale, group_size=FP8_GROUP_SIZE):
         pytest.param(
             torch.float8_e5m2,
             marks=pytest.mark.skipif(
-                flag_gems.vendor_name in ("hygon", "mthreads", "nvidia"),
-                reason="Hygon, MThreads and NVIDIA use E4M3FN coverage",
+                USE_E4M3FN,
+                reason="backend uses E4M3FN coverage",
             ),
         ),
         pytest.param(
             torch.float8_e4m3fn,
             marks=pytest.mark.skipif(
-                flag_gems.vendor_name not in ("hygon", "mthreads", "nvidia"),
-                reason="E4M3FN extension requires Hygon, MThreads or NVIDIA",
+                not USE_E4M3FN,
+                reason="backend uses E5M2 coverage",
             ),
         ),
     ],

@@ -230,7 +230,7 @@ def _prepare(input, indices, dim):
 
 
 def take_along_dim(input, indices, dim=None):
-    logger.debug("GEMS TAKE_ALONG_DIM")
+    logger.debug("GEMS_ASCEND TAKE_ALONG_DIM")
     if input.device != indices.device:
         raise RuntimeError("input and indices must be on the same device")
     inp2d, idx2d, out_shape, restore = _prepare(input, indices, dim)
