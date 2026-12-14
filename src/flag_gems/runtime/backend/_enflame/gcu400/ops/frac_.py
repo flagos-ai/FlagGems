@@ -202,7 +202,7 @@ def frac(A):
 
 
 def frac_(A):
-    logger.debug("GEMS_ENFLAME FRAC_")
+    logger.debug("GEMS_ENFLAME_GCU400 FRAC_")
     if not _flat_ok(A):
         from flag_gems.ops.frac_ import frac_ as _generic_frac_
 

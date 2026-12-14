@@ -87,7 +87,7 @@ def ne_func(x, y):
 
 
 def ne(A, B):
-    logger.debug("GEMS_ENFLAME NE")
+    logger.debug("GEMS_ENFLAME_GCU300 NE")
     if _is_float64_scalar(A, B):
         dev = A.device if isinstance(A, torch.Tensor) else B.device
         A_cpu = A.cpu() if isinstance(A, torch.Tensor) else A

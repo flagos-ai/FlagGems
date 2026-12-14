@@ -133,7 +133,7 @@ def _ne_cmp_run(A, B, out):
 
 
 def ne(A, B):
-    logger.debug("GEMS_ENFLAME NE")
+    logger.debug("GEMS_ENFLAME_GCU400 NE")
     if (
         A.dtype == B.dtype
         and A.dtype in _FLOAT_DTYPES

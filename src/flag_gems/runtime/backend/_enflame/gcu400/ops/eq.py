@@ -310,7 +310,7 @@ def eq(A, B):
             B = B.to(A.device)
         else:
             A = A.to(B.device)
-    logger.debug("GEMS_ENFLAME EQ")
+    logger.debug("GEMS_ENFLAME_GCU400 EQ")
     if A.dtype == B.dtype and not A.dtype.is_floating_point and not A.dtype.is_complex:
         return eq_func_exact(A, B)
     if (

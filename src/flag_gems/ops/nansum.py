@@ -271,6 +271,7 @@ def _nansum_global(inp, *, dtype=None):
 
 
 def nansum(inp, dim=None, keepdim=False, *, dtype=None):
+    logger.debug("GEMS NANSUM")
     if inp.is_floating_point() and inp.requires_grad:
         return NansumFunction.apply(inp, dim, keepdim, dtype)
     return nansum_impl(inp, dim=dim, keepdim=keepdim, dtype=dtype)

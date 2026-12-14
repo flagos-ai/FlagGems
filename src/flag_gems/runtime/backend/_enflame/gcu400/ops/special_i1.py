@@ -84,7 +84,7 @@ def _launch_special_i1(x: torch.Tensor, out: torch.Tensor):
 
 
 def special_i1(self: torch.Tensor):
-    logger.debug("GEMS_ENFLAME SPECIAL_I1")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_I1")
     x_c = self.contiguous()
     out = torch.empty_like(x_c)
     _launch_special_i1(x_c, out)
