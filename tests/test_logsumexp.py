@@ -17,8 +17,6 @@ import torch
 
 import flag_gems
 
-IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
-
 from .accuracy_utils import (
     FLOAT_DTYPES,
     REDUCTION_SHAPES,
@@ -26,6 +24,8 @@ from .accuracy_utils import (
     to_reference,
 )
 from .conftest import QUICK_MODE
+
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
 
 DIM_LIST = [0] if QUICK_MODE else [0, 1]
 

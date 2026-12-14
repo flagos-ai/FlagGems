@@ -19,7 +19,6 @@ import os
 import torch
 import triton
 import triton.language as tl
-from triton.runtime import driver
 
 from flag_gems.ops.logsumexp import (  # existing elementwise backward helpers
     _backward_multi_axis,
@@ -709,16 +708,6 @@ _LSE_BWD_EXACT_BLOCKS = (32768, 16384, 8192, 4096)
 _LSE_BWD_WIDE_BLOCKS = (65536, 32768, 16384, 8192, 4096)
 # Below four programs the wide tier only loses occupancy to no gain.
 _LSE_BWD_WIDE_MIN_ELEMS = 1 << 22
-# Launch-time LM staging budget for the flat backward. ``buffer_size_limit`` is
-# not a codegen switch -- the compiled binary is byte-identical (verified: same
-# .xpubin md5 for both settings) -- it sizes the per-core staging buffer through
-# ``xpu.get_buffer_len(mod, max_buffer_size, ...)`` at launch. The default 512
-# leaves the exp pass under-staged: the same kernel runs 0.297 ms at 512 and
-# 0.209 ms at 8192 on [4096, 4096] fp32 (ATen's fused composite: 0.219 ms), and
-# 0.249 -> 0.201 ms on fp16. unroll_num is inert under budget_tiling; it is
-# pinned so the tile decision cannot drift.
-_LSE_BWD_BUFFER_SIZE = 8192
-_LSE_BWD_UNROLL = 4
 
 
 @functools.lru_cache(maxsize=1024)
@@ -811,106 +800,17 @@ def _lse_bwd_flat_plan(inp, dim):
     return N, K, block, grid_0, masked, n_elements
 
 
-# Host-bound tier: below the wide-block threshold the whole backward is smaller
-# than the Python launch path, so the two small benchmark cells (4096 and 1M
-# elements: kernel 6 / 21 us) are decided by host time. `kernel[grid](...)` pays
-# the JITFunction.run bookkeeping (binder, cache key, option parsing: ~20 us)
-# because launch options (buffer_size_limit) force the non-memoized path; a
-# flat_launcher replays the compiled binary through the C ABI (~5 us, the same
-# in-repo pattern as ops/hardsigmoid_backward.py). The kernel body is identical
-# to `_lse_bwd_flat_kernel`; it is duplicated only so the large shapes keep the
-# alignment-specialized binary that the wide tier was tuned against.
 _LSE_BWD_FLAT_MAX_ELEMS = _LSE_BWD_WIDE_MIN_ELEMS
-_MISS = object()
-_FLAT = _MISS
-
-
-def _flat_launchers():
-    """``driver.active.flat_launchers``, resolved once (`driver.active` is lazy)."""
-    global _FLAT
-    if _FLAT is _MISS:
-        _FLAT = getattr(driver.active, "flat_launchers", None)
-    return _FLAT
-
-
-@triton.jit(
-    do_not_specialize=["n_elements"],
-    do_not_specialize_on_alignment=[
-        "grad_out_ptr",
-        "input_ptr",
-        "out_ptr",
-        "grad_in_ptr",
-    ],
-)
-def _lse_bwd_flat_kernel_ns(
-    grad_out_ptr,
-    input_ptr,
-    out_ptr,
-    grad_in_ptr,
-    n_elements,
-    N: tl.constexpr,
-    K: tl.constexpr,
-    MASKED: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    """``_lse_bwd_flat_kernel`` without pointer/alignment specialization.
-
-    The no-specialize decorators are what make the flat replay sound: the
-    compiled binary assumes nothing about pointer alignment or the divisibility
-    of ``n_elements``, so the launch key carries only dtypes/constexprs/grid.
-    Body and numerics are otherwise identical (bitwise A/B verified).
-    """
-    pid = ext.program_id(0)
-    offsets = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    t = offsets // K
-    k = offsets - t * K
-    src = (t // N) * K + k
-    if MASKED:
-        mask = offsets < n_elements
-        grad_out = tl.load(grad_out_ptr + src, mask=mask, other=0.0)
-        out = tl.load(out_ptr + src, mask=mask, other=0.0)
-        inp = tl.load(input_ptr + offsets, mask=mask, other=0.0)
-        grad_in = grad_out * tl.exp((inp - out).to(tl.float32)).to(grad_out.dtype)
-        tl.store(grad_in_ptr + offsets, grad_in, mask=mask)
-    else:
-        grad_out = tl.load(grad_out_ptr + src)
-        out = tl.load(out_ptr + src)
-        inp = tl.load(input_ptr + offsets)
-        grad_in = grad_out * tl.exp((inp - out).to(tl.float32)).to(grad_out.dtype)
-        tl.store(grad_in_ptr + offsets, grad_in)
 
 
 def _lse_backward_flat(grad_out, inp, out, plan):
-    """Flat-launcher launch of the elementwise backward (host-bound tier)."""
+    """Launch the elementwise backward with a concrete tuple grid."""
     N, K, block, grid_0, masked, n_elements = plan
     grad_in = torch.empty_like(inp)
     if n_elements == 0:  # empty backward: nothing to launch
         return grad_in
-    launchers = _flat_launchers()
-    if launchers is None:  # triton without the launcher cache: correct, slower
-        with torch_device_fn.device(inp.device):
-            _lse_bwd_flat_kernel[(grid_0,)](
-                grad_out,
-                inp,
-                out,
-                grad_in,
-                n_elements,
-                N=N,
-                K=K,
-                MASKED=masked,
-                BLOCK=block,
-                num_warps=4,
-                buffer_size_limit=_LSE_BWD_BUFFER_SIZE,
-                unroll_num=_LSE_BWD_UNROLL,
-            )
-        return grad_in
-    # Grid is part of the compiled XPU kernel, so it is part of the key; pointers
-    # are not (alignment specialization is off), and n_elements is not
-    # (do_not_specialize).
-    key = (inp.dtype, out.dtype, N, K, masked, block, grid_0)
-    launch, stream = launchers.acquire(_lse_bwd_flat_kernel_ns, key)
-    if launch is None:  # first call for this key: compile+launch, then bind
-        kernel = _lse_bwd_flat_kernel_ns[(grid_0,)](
+    with torch_device_fn.device(inp.device):
+        _lse_bwd_flat_kernel[(grid_0,)](
             grad_out,
             inp,
             out,
@@ -921,20 +821,7 @@ def _lse_backward_flat(grad_out, inp, out, plan):
             MASKED=masked,
             BLOCK=block,
             num_warps=4,
-            buffer_size_limit=_LSE_BWD_BUFFER_SIZE,
-            unroll_num=_LSE_BWD_UNROLL,
         )
-        launchers.bind(_lse_bwd_flat_kernel_ns, key, kernel, (grid_0,))
-        return grad_in
-    # flat ABI: non-constexpr params in signature order (pointers as raw ints)
-    launch(
-        stream,
-        grad_out.data_ptr(),
-        inp.data_ptr(),
-        out.data_ptr(),
-        grad_in.data_ptr(),
-        n_elements,
-    )
     return grad_in
 
 
@@ -975,8 +862,6 @@ def _lse_backward_block(grad_out, inp, out, dim):
             MASKED=masked,
             BLOCK=block,
             num_warps=4,
-            buffer_size_limit=_LSE_BWD_BUFFER_SIZE,
-            unroll_num=_LSE_BWD_UNROLL,
         )
     return grad_in
 
