@@ -491,6 +491,20 @@ def conv_depthwise3d_backward(
         device=input.device,
         memory_format=torch.contiguous_format,
     )
+    # ``grad_input`` is empty when ``N == 0`` or a spatial extent is zero, and
+    # no kernel launch would fill the other two. Every reduction window is then
+    # empty, so both gradients are exactly zero: allocate them zeroed rather
+    # than returning ``torch.empty`` buffers nobody ever writes.
+    grad_slots_empty = grad_input.numel() == 0
+    if grad_slots_empty:
+        # ``zeros_like`` keeps the weight/bias dtype, device and layout.
+        grad_weight = torch.zeros_like(weight, memory_format=torch.contiguous_format)
+        grad_bias = (
+            None
+            if bias is None
+            else torch.zeros_like(bias, memory_format=torch.contiguous_format)
+        )
+        return grad_input, grad_weight, grad_bias
     grad_weight = torch.empty(
         weight.shape,
         dtype=weight.dtype,
@@ -507,8 +521,6 @@ def conv_depthwise3d_backward(
             memory_format=torch.contiguous_format,
         )
     )
-    if grad_input.numel() == 0:
-        return grad_input, grad_weight, grad_bias
 
     go = grad_output.contiguous()
     x = input.contiguous()

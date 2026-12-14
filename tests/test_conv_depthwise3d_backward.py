@@ -264,6 +264,77 @@ def test_conv_depthwise3d_backward_every_channel_written(dtype):
 
 @pytest.mark.conv_depthwise3d_backward
 @pytest.mark.parametrize("dtype", BACKWARD_DTYPES)
+@pytest.mark.parametrize(
+    "shape, weight_shape",
+    [((0, 1, 4, 4, 4), (1, 1, 3, 3, 3)), ((0, 3, 4, 4, 4), (3, 1, 3, 3, 3))],
+)
+def test_conv_depthwise3d_backward_empty_input_zeroes_parameter_grads(
+    shape, weight_shape, dtype
+):
+    """An empty input volume must still return *zero* weight and bias grads.
+
+    ``grad_input`` is empty for ``N == 0``, so no kernel runs. ``grad_weight``
+    and ``grad_bias`` are non-empty and their reduction windows are empty, so
+    the answer is exactly zero -- not whatever ``torch.empty`` returned. The
+    bug only shows with a poisoned allocator, so poison ``torch.empty`` and
+    check the values are finite and zero (the initial report saw zeros only
+    because a fresh page happens to read as zero).
+    """
+    torch.manual_seed(0)
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    weight = torch.randn(weight_shape, dtype=dtype, device=flag_gems.device)
+    bias = torch.randn(weight_shape[0], dtype=dtype, device=flag_gems.device)
+    kernel = list(weight_shape[2:])
+    out_shape = torch.nn.functional.conv3d(
+        inp, weight, bias, groups=max(shape[1], 1)
+    ).shape
+    out_grad = torch.ones(out_shape, dtype=dtype, device=flag_gems.device)
+
+    original_empty = torch.empty
+
+    def poisoned_empty(*args, **kwargs):
+        tensor = original_empty(*args, **kwargs)
+        if tensor.is_floating_point():
+            tensor.fill_(float("nan"))
+        return tensor
+
+    torch.empty = poisoned_empty
+    try:
+        res_in_grad, res_weight_grad, res_bias_grad = _call_backward(
+            out_grad, inp, weight, kernel, [1, 1, 1], [1, 1, 1], [1, 1, 1], bias
+        )
+    finally:
+        torch.empty = original_empty
+
+    assert res_in_grad.numel() == 0
+    assert res_weight_grad.shape == weight.shape
+    assert res_weight_grad.dtype == dtype
+    assert torch.isfinite(res_weight_grad).all(), "grad_weight left uninitialised"
+    assert (res_weight_grad == 0).all(), "empty batch must yield a zero grad_weight"
+    assert res_bias_grad.shape == bias.shape
+    assert torch.isfinite(res_bias_grad).all(), "grad_bias left uninitialised"
+    assert (res_bias_grad == 0).all(), "empty batch must yield a zero grad_bias"
+
+
+@pytest.mark.conv_depthwise3d_backward
+@pytest.mark.parametrize("dtype", BACKWARD_DTYPES)
+def test_conv_depthwise3d_backward_empty_input_no_bias(dtype):
+    """Same empty-batch guard without a bias: only ``grad_weight`` is returned."""
+    torch.manual_seed(0)
+    inp = torch.randn((0, 1, 4, 4, 4), dtype=dtype, device=flag_gems.device)
+    weight = torch.randn((1, 1, 2, 2, 2), dtype=dtype, device=flag_gems.device)
+    out_grad = torch.empty((0, 1, 2, 2, 2), dtype=dtype, device=flag_gems.device)
+
+    res_in_grad, res_weight_grad, res_bias_grad = _call_backward(
+        out_grad, inp, weight, [2, 2, 2], [2, 2, 2], [0, 0, 0], [1, 1, 1], None
+    )
+    assert res_bias_grad is None
+    assert res_weight_grad.shape == weight.shape
+    assert (res_weight_grad == 0).all()
+
+
+@pytest.mark.conv_depthwise3d_backward
+@pytest.mark.parametrize("dtype", BACKWARD_DTYPES)
 def test_conv_depthwise3d_backward_noncontiguous_grad(dtype):
     """An expanded upstream gradient is non-contiguous and must not be read linearly."""
     torch.manual_seed(0)
