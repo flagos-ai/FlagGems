@@ -33,10 +33,10 @@ def celu_forward_kernel(x, alpha):
 
 
 def celu(A, alpha=1.0):
-    logger.debug("GEMS_TSINGMICRO CELU")
+    logger.debug("GEMS_TSINGMICRO_TX82 CELU")
     return celu_forward_kernel(A, alpha)
 
 
 def celu_(A, alpha=1.0):
-    logger.debug("GEMS_TSINGMICRO CELU_")
+    logger.debug("GEMS_TSINGMICRO_TX82 CELU_")
     return celu_forward_kernel(A, alpha, out0=A)

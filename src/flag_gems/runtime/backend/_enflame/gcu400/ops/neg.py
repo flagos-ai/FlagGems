@@ -269,7 +269,7 @@ def _needs_graph_op(inp):
 def neg(A):
     if _needs_graph_op(A):
         return torch.ops.flag_gems._neg_graph_v1.default(A)
-    logger.debug("GEMS_ENFLAME NEG")
+    logger.debug("GEMS_ENFLAME_GCU400 NEG")
     if torch.is_grad_enabled() and A.requires_grad:
         return NegFunction.apply(A)
     return _neg_forward(A)
@@ -278,7 +278,7 @@ def neg(A):
 def neg_(A):
     if _needs_graph_op(A):
         return torch.ops.flag_gems._neg_inplace_graph_v1.default(A)
-    logger.debug("GEMS_ENFLAME NEG_")
+    logger.debug("GEMS_ENFLAME_GCU400 NEG_")
     if not A.is_contiguous():
         # In-place through the strided kernel keeps the storage-aliasing
         # semantics without the contiguous copy / copy_() round trip.
