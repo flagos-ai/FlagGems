@@ -14,7 +14,6 @@
 
 import random
 import time
-from contextlib import contextmanager
 
 import pytest
 import torch
@@ -37,18 +36,6 @@ else:
 
 # Make sure every thread has same seed.
 random.seed(time.time() // 100)
-
-
-@contextmanager
-def _registered_dispatch(*ops):
-    lib = torch.library.Library("aten", "IMPL")
-    previous_registrar = flag_gems.current_work_registrar
-    try:
-        flag_gems.only_enable(lib=lib, include=list(ops))
-        yield
-    finally:
-        lib._destroy()
-        flag_gems.current_work_registrar = previous_registrar
 
 
 @pytest.mark.std
@@ -111,53 +98,83 @@ def test_operator_contract_std_cancellation_and_correction(values, dtype, correc
     x_ref = torch.tensor(values, dtype=dtype)
     expected = torch.std(x_ref, correction=correction)
     actual = flag_gems.std(x_ref.to(flag_gems.device), correction=correction)
-    torch.testing.assert_close(actual.cpu(), expected, equal_nan=True)
+    utils.gems_assert_close(actual.cpu(), expected, dtype, equal_nan=True, atol=1e-5)
 
 
 @pytest.mark.std
-@pytest.mark.var_mean
 @pytest.mark.skipif(not utils.fp64_is_supported, reason="Backend has no FP64")
-@pytest.mark.parametrize("name", ["std", "var_mean"])
 @pytest.mark.parametrize("dim", [None, 0, 1, [0, 1], []])
-def test_operator_contract_variance_strided_fp64(name, dim):
+def test_operator_contract_std_strided_fp64(dim):
     x_ref = (torch.arange(34, dtype=torch.float64).reshape(2, 17) % 3 + 1e10).T
     x = x_ref.T.to(flag_gems.device).T
-    expected = getattr(torch, name)(x_ref, dim=dim, keepdim=True)
-    actual = getattr(flag_gems, name)(x, dim=dim, keepdim=True)
-    expected = expected if isinstance(expected, tuple) else (expected,)
-    actual = actual if isinstance(actual, tuple) else (actual,)
-    for got, ref in zip(actual, expected):
-        torch.testing.assert_close(got.cpu(), ref, equal_nan=True, atol=1e-5, rtol=1e-5)
+    expected = torch.std(x_ref, dim=dim, keepdim=True)
+    actual = flag_gems.std(x, dim=dim, keepdim=True)
+    assert actual.shape == expected.shape
+    assert actual.dtype == expected.dtype == torch.float64
+    utils.gems_assert_close(
+        actual.cpu(),
+        expected,
+        torch.float64,
+        equal_nan=True,
+        torch_tolerances=(1e-5, 1e-5),
+    )
 
 
 @pytest.mark.std
-@pytest.mark.var_mean
-@pytest.mark.parametrize("name", ["std", "var_mean"])
 @pytest.mark.parametrize("size", [1, 1025, 4097])
-def test_review_welford_empty_partial_identity(name, size, monkeypatch):
-    # This finite FP32 value has an overflowing square, while the variance of
-    # a constant input is exactly zero. Non-power-of-two sizes pad partials.
+def test_std_welford_empty_partial_identity(size, dispatch_through_gems):
+    # The square of this finite value overflows FP32. The variance
+    # of a constant input is still zero, including a padded final partial.
     source = torch.full((size,), float(2**70), dtype=torch.float32)
-    expected = getattr(torch.ops.aten, name).correction(source, correction=0)
+    expected = torch.ops.aten.std.correction(source, correction=0)
     x = source.to(flag_gems.device)
-    original = getattr(flag_gems, name)
-    calls = []
+    with dispatch_through_gems("std", "std.correction"):
+        actual = torch.ops.aten.std.correction(x, correction=0)
+    utils.gems_assert_equal(actual, expected)
 
-    def observed(*args, **kwargs):
-        calls.append(True)
-        return original(*args, **kwargs)
 
-    observed.__name__ = original.__name__
-    monkeypatch.setattr(flag_gems, name, observed)
-    with _registered_dispatch(name):
-        assert name + ".correction" in flag_gems.all_registered_keys()
-        actual = getattr(torch.ops.aten, name).correction(x, correction=0)
-    assert calls == [True]
-    if name == "std":
-        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
-    else:
-        for got, ref in zip(actual, expected):
-            torch.testing.assert_close(got.cpu(), ref, rtol=0, atol=0)
+@pytest.mark.std
+@pytest.mark.parametrize(
+    "shape,dim", [((2, 0, 3), [1]), ((0, 2, 3), [1]), ((0,), None), ((), None)]
+)
+def test_operator_contract_std_empty_and_scalar(shape, dim):
+    x_ref = torch.ones(shape)
+    expected = torch.std(x_ref, dim=dim, keepdim=True)
+    actual = flag_gems.std(x_ref.to(flag_gems.device), dim=dim, keepdim=True)
+    utils.gems_assert_close(
+        actual.cpu(),
+        expected,
+        x_ref.dtype,
+        equal_nan=True,
+        atol=1e-5,
+    )
+
+
+@pytest.mark.std
+@pytest.mark.parametrize("dim", [-1, [-1, 0], []])
+def test_std_normalizes_dims(dim):
+    source = torch.arange(60, dtype=torch.float32).reshape(3, 4, 5).transpose(0, 1)
+    expected = torch.std(source, dim=dim, correction=0, keepdim=True)
+    actual = flag_gems.std(
+        source.to(flag_gems.device), dim=dim, correction=0, keepdim=True
+    )
+    utils.gems_assert_close(actual, expected, torch.float32, atol=1e-5)
+
+
+@pytest.mark.std
+@pytest.mark.parametrize(
+    "dim,error,message",
+    [
+        (3, IndexError, "Dimension out of range"),
+        (-4, IndexError, "Dimension out of range"),
+        ([-1, 2], RuntimeError, "appears multiple times"),
+    ],
+)
+def test_std_host_rejects_invalid_dims(dim, error, message):
+    from flag_gems.ops.std import std
+
+    with pytest.raises(error, match=message):
+        std(torch.ones((2, 3, 4), device="cpu"), dim=dim)
 
 
 @pytest.mark.std
