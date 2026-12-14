@@ -1132,11 +1132,9 @@ def _launch_complex_generic(
     out_i_stride = out_i_stride or (0,)
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
     if _needs_runtime_meta_for_constexpr_tuple():
-        launch = {}
-        if kernels is None:
-            runtime_meta_kernel, launch = _mul_launch_for_output(
-                runtime_meta_kernel, output, ar, ai, br, bi
-            )
+        runtime_meta_kernel, launch = _mul_launch_for_output(
+            runtime_meta_kernel, output, ar, ai, br, bi
+        )
         meta = torch.tensor(
             shape
             + strides[0]
@@ -1164,9 +1162,7 @@ def _launch_complex_generic(
             )
         return output
 
-    launch = {}
-    if kernels is None:
-        kernel, launch = _mul_launch_for_output(kernel, output, ar, ai, br, bi)
+    kernel, launch = _mul_launch_for_output(kernel, output, ar, ai, br, bi)
     with torch_device_fn.device(output.device):
         kernel[grid](
             ar,
