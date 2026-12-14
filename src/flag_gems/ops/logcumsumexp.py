@@ -103,22 +103,33 @@ def logcumsumexp_wrapper(inp, dim=1, dtype=None, out=None):
         raise RuntimeError("logcumsumexp requires a real floating point dtype")
     if out is not None and (out.dtype != dtype or out.device != inp.device):
         raise RuntimeError("logcumsumexp out must match dtype and device")
+    # Store each Ascend prefix in one dense row. Otherwise adjacent programs
+    # write interleaved columns when the scan axis is not the last one.
+    restore_dim = None
+    if device == "npu" and inp.ndim and dims[0] != inp.ndim - 1:
+        restore_dim = dims[0]
+        inp = inp.movedim(restore_dim, -1)
     inp = contiguous_cast(inp, dtype)
     if inp.ndim == 0:
         inp = inp.reshape(1)
         dim = 0
     else:
-        dim = dims[0]
+        dim = dims[0] if restore_dim is None else inp.ndim - 1
     M = math.prod(inp.shape[:dim])
     N = inp.shape[dim]
     K = math.prod(inp.shape[dim + 1 :])
     direct = (
-        out is not None and out.is_contiguous() and not torch._C._is_alias_of(inp, out)
+        restore_dim is None
+        and out is not None
+        and out.is_contiguous()
+        and not torch._C._is_alias_of(inp, out)
     )
     work = (
         prepare_out(out, shape, dtype, inp.device)
         if direct
-        else torch.empty(shape, dtype=dtype, device=inp.device)
+        else torch.empty(
+            shape if restore_dim is None else inp.shape, dtype=dtype, device=inp.device
+        )
     )
     if inp.numel():
         block = min(1024, triton.next_power_of_2(N))
@@ -128,6 +139,10 @@ def logcumsumexp_wrapper(inp, dim=1, dtype=None, out=None):
             vector_steps = block.bit_length() - 1
         with torch_device_fn.device(inp.device):
             logcumsumexp_kernel[(M * K,)](inp, work, N, K, block, vector_steps)
+    if restore_dim is not None:
+        work = work.movedim(-1, restore_dim)
+        if out is None:
+            return work.contiguous()
     if out is not None:
         if out is not work:
             prepare_out(out, shape, dtype, inp.device)
