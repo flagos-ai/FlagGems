@@ -66,10 +66,8 @@ from flag_gems.deprecated.grouped_topk import grouped_topk
 from flag_gems.deprecated.indexer_k_quant_and_cache import indexer_k_quant_and_cache
 from flag_gems.deprecated.mhc import (  # noqa: F401
     hc_head_fused_kernel,
-    hc_head_fused_kernel_ref,
     hc_split_sinkhorn,
     mhc_bwd,
-    mhc_bwd_ref,
     mhc_post,
     mhc_pre,
     sinkhorn_forward,

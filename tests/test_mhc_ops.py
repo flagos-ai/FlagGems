@@ -26,7 +26,6 @@ import torch
 
 import flag_gems
 from flag_gems import hc_head_fused_kernel
-from flag_gems.deprecated.mhc import hc_head_fused_kernel_ref
 
 try:
     from vllm.model_executor.layers.mhc import (
@@ -63,7 +62,6 @@ try:
         mhc_pre,
         sinkhorn_forward,
     )
-    from flag_gems.deprecated.mhc.mhc_bwd import mhc_bwd_ref
 except ImportError as missing_op_error:
     if flag_gems.vendor_name == "enflame":
         pytest.skip(
@@ -73,9 +71,13 @@ except ImportError as missing_op_error:
             allow_module_level=True,
         )
     raise
-from flag_gems.deprecated.mhc.hc_split_sinkhorn import mhc_split_sinkhorn_torch_ref
-from flag_gems.deprecated.mhc.mhc_post import mhc_post_ref
-from flag_gems.deprecated.mhc.mhc_pre import mhc_pre_ref
+from tests.deprecated.mhc_ref import (
+    hc_head_fused_kernel_ref,
+    mhc_bwd_ref,
+    mhc_post_ref,
+    mhc_pre_ref,
+    mhc_split_sinkhorn_torch_ref,
+)
 
 from . import conftest as cfg
 
