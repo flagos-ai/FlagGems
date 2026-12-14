@@ -27,7 +27,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.reduction_helpers import normalize_dims, prepare_out
 
@@ -308,6 +308,15 @@ def complex_reduction(inp, dim, keepdim, *, dtype, operation, out=None):
         partial = _component_pointer(result)
         with torch_device_fn.device(inp.device):
             if N:
+                tile_options = {}
+                if (
+                    device.vendor_name == "kunlunxin"
+                    and operation == "prod"
+                    and dtype.is_complex
+                ):
+                    # The XPU unroller assumes a constant arm in masked
+                    # reductions. Complex products select two live partials.
+                    tile_options["isCloseUnrollControl"] = True
                 stage_n = N
                 first_stage = True
                 while True:
@@ -336,6 +345,7 @@ def complex_reduction(inp, dim, keepdim, *, dtype, operation, out=None):
                         BLOCK_N=_BLOCK_N,
                         num_warps=4,
                         enable_fp_fusion=False,
+                        **tile_options,
                     )
                     if split == 1:
                         break
