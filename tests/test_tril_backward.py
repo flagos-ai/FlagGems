@@ -165,3 +165,26 @@ def test_tril_backward_wired_into_autograd_diagonal(diagonal):
 
     assert launches, "tril_backward Triton kernel was never launched"
     utils.gems_assert_close(dx, ref_dx, torch.float32)
+
+
+@pytest.mark.tril_backward
+def test_tril_backward_keeps_cpu_autograd():
+    """Enabling one operator must not strip CPU autograd from unrelated ops.
+
+    A *generic* ``Autograd`` fallthrough is a catch-all that every backend hits,
+    so it also replaces ``AutogradCPU``'s formula and CPU leaves silently lose
+    their autograd node -- ``torch.sin(cpu_leaf)` would return ``grad_fn=None``.
+    The fallthrough must target the backend-specific Autograd key instead
+    (``AutogradCUDA`` on NVIDIA). Regression guard for exactly that.
+    """
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["tril"])
+        cpu_leaf = torch.randn(8, requires_grad=True)
+        out = torch.sin(cpu_leaf)
+        assert type(out.grad_fn).__name__ == "SinBackward0", (
+            f"CPU autograd was lost for torch.sin while only the target op "
+            f"was enabled: grad_fn={out.grad_fn!r}"
+        )
+    finally:
+        lib._destroy()

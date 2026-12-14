@@ -73,6 +73,13 @@ SpecOpRegistrar(registry=globals(), vendor=vendor_name).apply()
 registrar = GeneralOpRegistrar
 current_work_registrar = None
 AUTOGRAD_DISPATCH_KEY = torch._C.DispatchKey.Autograd.name
+# The backend-specific Autograd key (AutogradCUDA on NVIDIA, AutogradNPU on
+# Ascend, ...). A *generic* `Autograd` kernel is a catch-all that every
+# backend hits, so a fallthrough there also replaces AutogradCPU's formula and
+# CPU tensors silently lose their autograd node -- e.g. `torch.sin(cpu_leaf)`
+# returns `grad_fn is None`. An op that only overrides one backend's device
+# key must register its Autograd fallthrough on this key instead.
+AUTOGRAD_BACKEND_DISPATCH_KEY = "Autograd" + backend_info.dispatch_key
 CONJUGATE_DISPATCH_KEY = torch._C.DispatchKey.Conjugate.name
 QUANTIZED_CUDA_DISPATCH_KEY = torch._C.DispatchKey.QuantizedCUDA.name
 SPARSE_CSR_DISPATCH_KEY = "SparseCsr" + backend_info.dispatch_key
@@ -2817,7 +2824,7 @@ _FULL_CONFIG = (
         "tril",
         tril,
         None,
-        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("tril.out", tril_out),
     ("tril_", tril_),
