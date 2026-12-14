@@ -117,3 +117,26 @@ def test_zero_backward_noncontiguous(dtype):
     )
     utils.gems_assert_equal(res_in_grad, ref_in_grad)
     assert torch.count_nonzero(res_in_grad) == 0
+
+
+@pytest.mark.zero_backward
+def test_zero_backward_keeps_cpu_autograd():
+    """Enabling one operator must not strip CPU autograd from unrelated ops.
+
+    A *generic* ``Autograd`` fallthrough is a catch-all that every backend hits,
+    so it also replaces ``AutogradCPU``'s formula and CPU leaves silently lose
+    their autograd node -- ``torch.sin(cpu_leaf)` would return ``grad_fn=None``.
+    The fallthrough must target the backend-specific Autograd key instead
+    (``AutogradCUDA`` on NVIDIA). Regression guard for exactly that.
+    """
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["zero_"])
+        cpu_leaf = torch.randn(8, requires_grad=True)
+        out = torch.sin(cpu_leaf)
+        assert type(out.grad_fn).__name__ == "SinBackward0", (
+            f"CPU autograd was lost for torch.sin while only the target op "
+            f"was enabled: grad_fn={out.grad_fn!r}"
+        )
+    finally:
+        lib._destroy()
