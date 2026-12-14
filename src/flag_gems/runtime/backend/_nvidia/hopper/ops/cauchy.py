@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 
 def cauchy_(self, median=0, sigma=1, *, generator=None):
     # Keep short draws distributed across SMs without increasing register pressure.
-    logger.debug("GEMS_NVIDIA CAUCHY_")
+    logger.debug("GEMS_NVIDIA_HOPPER CAUCHY_")
     if self.numel() <= 65536:
         block = 128
     else:

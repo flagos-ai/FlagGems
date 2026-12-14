@@ -278,7 +278,7 @@ def _flat_tensor_or_scalar(value, other, out):
 
 
 def bitwise_right_shift(A, B, *, out=None):
-    logger.debug("GEMS_ENFLAME BITWISE_RIGHT_SHIFT")
+    logger.debug("GEMS_ENFLAME_GCU400 BITWISE_RIGHT_SHIFT")
     if isinstance(A, torch.Tensor):
         if isinstance(B, torch.Tensor):
             if _use_flat(A, B, out):
@@ -306,7 +306,7 @@ def bitwise_right_shift(A, B, *, out=None):
 
 
 def bitwise_right_shift_(A, B, *, out=None):
-    logger.debug("GEMS_ENFLAME BITWISE_RIGHT_SHIFT_")
+    logger.debug("GEMS_ENFLAME_GCU400 BITWISE_RIGHT_SHIFT_")
     if isinstance(B, torch.Tensor):
         if _use_flat(A, B, A):
             return _launch(A, B, A)

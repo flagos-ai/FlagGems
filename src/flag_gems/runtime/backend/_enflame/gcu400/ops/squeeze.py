@@ -51,7 +51,7 @@ def squeeze(self: torch.Tensor, dim=None) -> torch.Tensor:
         torch.Tensor: A view of ``self`` with the selected size-1 dimensions
         removed, which is 0-d when every dimension was dropped.
     """
-    logger.debug("GEMS_ENFLAME SQUEEZE")
+    logger.debug("GEMS_ENFLAME_GCU400 SQUEEZE")
     shape = self.shape
     strides = self.stride()
     offset = self.storage_offset()

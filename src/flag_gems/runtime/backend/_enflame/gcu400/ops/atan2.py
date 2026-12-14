@@ -360,7 +360,7 @@ class Atan2Function(torch.autograd.Function):
 
 
 def atan2(input, other):
-    logger.debug("GEMS_ENFLAME ATAN2")
+    logger.debug("GEMS_ENFLAME_GCU400 ATAN2")
     if torch.is_grad_enabled() and (input.requires_grad or other.requires_grad):
         return Atan2Function.apply(input, other)
     return _atan2_forward(input, other)

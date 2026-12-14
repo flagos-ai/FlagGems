@@ -51,5 +51,5 @@ def dim(self: torch.Tensor) -> int:
     copy keeps only the direct ``self.ndim`` property read (~54ns total,
     measured perf_counter 21x4000 interleaved medians on GCU tensors).
     """
-    logger.debug("GEMS_ENFLAME DIM")
+    logger.debug("GEMS_ENFLAME_GCU400 DIM")
     return self.ndim

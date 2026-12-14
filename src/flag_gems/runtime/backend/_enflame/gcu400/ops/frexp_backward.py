@@ -122,7 +122,7 @@ def _frexp_backward_impl(grad_output, exponent):
 
 
 def frexp_backward(grad_output, exponent):
-    logger.debug("GEMS_ENFLAME FREXP_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 FREXP_BACKWARD")
     if (
         grad_output.device.type == device
         and grad_output.dtype in _FAST_DTYPES

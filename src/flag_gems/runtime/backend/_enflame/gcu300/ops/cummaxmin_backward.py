@@ -242,5 +242,5 @@ def cummaxmin_backward(grad_output, input, indices, dim):
     ``input`` is accepted for signature compatibility; the implementation only
     needs the gradient, the indices and the reduction dimension.
     """
-    logger.debug("GEMS_ENFLAME CUMMAXMIN_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU300 CUMMAXMIN_BACKWARD")
     return run(grad_output, input, indices, dim)

@@ -32,7 +32,7 @@ _empty_strided = (
 
 def pin_memory(self: torch.Tensor, device=None) -> torch.Tensor:
     """Public ATen entry for pinning a strided CPU tensor into page-locked memory."""
-    logger.debug("GEMS_ENFLAME PIN_MEMORY")
+    logger.debug("GEMS_ENFLAME_GCU400 PIN_MEMORY")
     if not self.is_cpu:
         raise RuntimeError("cannot pin a tensor that is not on the CPU")
     if device is not None:

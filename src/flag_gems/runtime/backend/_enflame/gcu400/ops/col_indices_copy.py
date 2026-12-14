@@ -151,9 +151,9 @@ def col_indices_copy(self: torch.Tensor, *, out: torch.Tensor = None) -> torch.T
             + _LAYOUT_NAMES.get(layout, str(layout))
         )
     if out is None:
-        logger.debug("GEMS_ENFLAME COL_INDICES_COPY")
+        logger.debug("GEMS_ENFLAME_GCU400 COL_INDICES_COPY")
         return _col_indices_copy_impl(self)
-    logger.debug("GEMS_ENFLAME COL_INDICES_COPY_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 COL_INDICES_COPY_OUT")
     src = self.col_indices()
     if out.dtype != src.dtype:
         raise RuntimeError(

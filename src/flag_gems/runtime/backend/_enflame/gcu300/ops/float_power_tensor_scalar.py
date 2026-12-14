@@ -161,5 +161,5 @@ def run(A, exponent):
 
 def float_power_tensor_scalar(A, exponent):
     """ATen entry point for ``float_power.Tensor_Scalar``."""
-    logger.debug("GEMS_ENFLAME FLOAT_POWER_TENSOR_SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU300 FLOAT_POWER_TENSOR_SCALAR")
     return run(A, exponent)

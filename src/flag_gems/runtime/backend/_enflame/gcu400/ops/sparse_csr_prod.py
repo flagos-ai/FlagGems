@@ -220,7 +220,7 @@ def _assemble(crow, col, values, size, dtype):
 
 def sparse_csr_prod(self, dim, keepdim=False, *, dtype=None):
     """Multiply a sparse CSR tensor along ``dim``, returning sparse CSR."""
-    logger.debug("GEMS_ENFLAME SPARSE_CSR_PROD")
+    logger.debug("GEMS_ENFLAME_GCU400 SPARSE_CSR_PROD")
     if self.layout != torch.sparse_csr:
         raise RuntimeError("_sparse_csr_prod expects a sparse CSR input")
     if not keepdim:

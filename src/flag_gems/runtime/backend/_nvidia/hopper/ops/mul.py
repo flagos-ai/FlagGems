@@ -516,7 +516,7 @@ class _HopperMulFunction(MulFunction):
 
 
 def mul(A, B, *, out=None):
-    logger.debug("GEMS_NVIDIA MUL")
+    logger.debug("GEMS_NVIDIA_HOPPER MUL")
     if (
         out is None
         and torch.is_grad_enabled()

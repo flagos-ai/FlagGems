@@ -767,7 +767,7 @@ class _PsiFunction(torch.autograd.Function):
 
 def special_psi(self, out=None):
     """Elementwise digamma (psi), matching aten::special_psi semantics."""
-    logger.debug("GEMS_ENFLAME SPECIAL_PSI")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_PSI")
     if not isinstance(self, torch.Tensor):
         raise TypeError("special_psi expects a torch.Tensor as the first argument")
 

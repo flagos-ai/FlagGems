@@ -74,6 +74,6 @@ def _remove_batch_dim(
     legs of this op at the event-pair floor (~2.0us on GCU400), so these
     micro-savings only show up in direct-call / dispatcher latency.
     """
-    logger.debug("GEMS_ENFLAME _REMOVE_BATCH_DIM")
+    logger.debug("GEMS_ENFLAME_GCU400 _REMOVE_BATCH_DIM")
     sz = self.shape
     return _TENSOR_EXPAND(self, (*sz[:out_dim], batch_size, *sz[out_dim:]))

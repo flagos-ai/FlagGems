@@ -76,7 +76,7 @@ def _lazy_conj(self):
 
 
 def matrix_H(self):
-    logger.debug("GEMS_ENFLAME MATRIX_H")
+    logger.debug("GEMS_ENFLAME_GCU400 MATRIX_H")
     ndim = self.ndim
     if ndim == 2:
         # Hot path first: 2-D real input is a single stride exchange.

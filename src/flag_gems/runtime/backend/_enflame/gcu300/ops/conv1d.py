@@ -558,7 +558,7 @@ class _Conv1dFn(torch.autograd.Function):
 
 
 def conv1d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
-    logger.debug("GEMS_ENFLAME CONV1D")
+    logger.debug("GEMS_ENFLAME_GCU300 CONV1D")
     stride_w = stride[0] if isinstance(stride, (list, tuple)) else stride
     dilation_w = dilation[0] if isinstance(dilation, (list, tuple)) else dilation
 

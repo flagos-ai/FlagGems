@@ -755,7 +755,7 @@ def _to_sss_fast(dense):
 
 
 def to_sparse_semi_structured(dense):
-    logger.debug("GEMS_ENFLAME TO_SPARSE_SEMI_STRUCTURED")
+    logger.debug("GEMS_ENFLAME_GCU400 TO_SPARSE_SEMI_STRUCTURED")
     result = _to_sss_fast(dense)
     if result is not None:
         return result

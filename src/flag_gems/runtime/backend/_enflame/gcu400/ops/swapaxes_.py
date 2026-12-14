@@ -43,7 +43,7 @@ def swapaxes_(self: torch.Tensor, axis0: int, axis1: int) -> torch.Tensor:
     normalization/error machinery runs only when an axis is negative or out
     of range.
     """
-    logger.debug("GEMS_ENFLAME SWAPAXES_")
+    logger.debug("GEMS_ENFLAME_GCU400 SWAPAXES_")
     ndim = self.dim()
     max_axis = ndim if ndim > 1 else 1
 

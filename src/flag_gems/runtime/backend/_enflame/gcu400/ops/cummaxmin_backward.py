@@ -204,7 +204,7 @@ def _zero_fill(numel, dtype, device):
 
 
 def cummaxmin_backward(grad_output, input, indices, dim):
-    logger.debug("GEMS_ENFLAME CUMMAXMIN_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 CUMMAXMIN_BACKWARD")
     ndim = grad_output.ndim
     if dim < 0:
         dim += ndim

@@ -150,7 +150,7 @@ def sparse_compressed_tensor_unsafe(
     pin_memory=None,
 ):
     logger.debug(
-        "GEMS_ENFLAME SPARSE_COMPRESSED_TENSOR_UNSAFE COMPRESSED TENSOR UNSAFE"
+        "GEMS_ENFLAME_GCU400 SPARSE_COMPRESSED_TENSOR_UNSAFE COMPRESSED TENSOR UNSAFE"
     )
     if layout is None:
         raise RuntimeError(

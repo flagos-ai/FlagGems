@@ -518,7 +518,7 @@ def searchsorted(
     side=None,
     sorter=None,
 ):
-    logger.debug("GEMS_ENFLAME SEARCHSORTED")
+    logger.debug("GEMS_ENFLAME_GCU400 SEARCHSORTED")
     return _searchsorted_impl(
         sorted_sequence,
         self,

@@ -37,5 +37,5 @@ logger = logging.getLogger(__name__)
 
 def swapaxes(self: torch.Tensor, axis0: int, axis1: int) -> torch.Tensor:
     """Return a view of ``self`` with ``axis0`` and ``axis1`` exchanged."""
-    logger.debug("GEMS_ENFLAME SWAPAXES")
+    logger.debug("GEMS_ENFLAME_GCU400 SWAPAXES")
     return torch.transpose(self, axis0, axis1)

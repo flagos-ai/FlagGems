@@ -27,9 +27,11 @@ Convention:
   2. The operator function must contain a logger.debug("<PREFIX> <OP_ID>")
      call, where <OP_ID> is the operator ID in uppercase and <PREFIX> is:
        GEMS            for generic ops (src/flag_gems/ops)
-       GEMS_<VENDOR>   for files under src/flag_gems/runtime/backend/_<vendor>/
-                       (e.g. GEMS_NVIDIA, GEMS_ASCEND), including per-model
-                       subfolders such as _enflame/gcu300
+       GEMS_<VENDOR>   for files under src/flag_gems/runtime/backend/_<vendor>/ops
+                       (e.g. GEMS_NVIDIA, GEMS_ASCEND)
+       GEMS_<VENDOR>_<MODEL>
+                       for per-model folders _<vendor>/<model>/ops
+                       (e.g. GEMS_NVIDIA_HOPPER, GEMS_ENFLAME_GCU300)
      e.g. logger.debug("GEMS ADD") or logger.debug("GEMS_NVIDIA ADD").
      The message may be a string literal, an f-string, a module-level string
      constant, or built with +, % or .format(), as long as its statically
@@ -226,8 +228,10 @@ def op_functions(
 def expected_log_prefix(path: Path) -> str:
     """Log prefix required for an operator source file.
 
-    Generic ops use ``GEMS``; files under ``runtime/backend/_<vendor>/`` use
-    ``GEMS_<VENDOR>`` (e.g. ``GEMS_NVIDIA``), including per-model subfolders.
+    Generic ops use ``GEMS``. Files under ``runtime/backend/_<vendor>/ops/``
+    use ``GEMS_<VENDOR>`` (e.g. ``GEMS_NVIDIA``); files under
+    ``runtime/backend/_<vendor>/<model>/ops/`` also carry the model, e.g.
+    ``GEMS_NVIDIA_HOPPER``.
     """
     parts = path.parts
     for i, part in enumerate(parts[:-1]):
@@ -238,7 +242,12 @@ def expected_log_prefix(path: Path) -> str:
             and i + 1 < len(parts) - 1
             and parts[i + 1].startswith("_")
         ):
-            return f"GEMS_{parts[i + 1].lstrip('_').upper()}"
+            prefix = f"GEMS_{parts[i + 1].lstrip('_').upper()}"
+            model_start = i + 2
+            rest = parts[model_start:-1]
+            if len(rest) >= 2 and rest[1] == "ops":
+                prefix += f"_{rest[0].upper()}"
+            return prefix
     return "GEMS"
 
 

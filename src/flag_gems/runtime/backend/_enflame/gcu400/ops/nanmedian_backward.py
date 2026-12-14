@@ -270,7 +270,7 @@ def nanmedian_dim_backward(grad_out, values, indices, inp, dim, keepdim, input_s
 def nanmedian_backward(
     grad_out, values, indices, inp, dim=None, keepdim=False, input_shape=None
 ):
-    logger.debug("GEMS_ENFLAME NANMEDIAN_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 NANMEDIAN_BACKWARD")
     if input_shape is None:
         input_shape = tuple(inp.shape)
     if dim is None:

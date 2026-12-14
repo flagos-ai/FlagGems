@@ -636,7 +636,7 @@ def column_stack(
     *,
     out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME COLUMN_STACK")
+    logger.debug("GEMS_ENFLAME_GCU400 COLUMN_STACK")
 
     if len(tensors) == 0:
         raise RuntimeError("column_stack expected a non-empty TensorList")

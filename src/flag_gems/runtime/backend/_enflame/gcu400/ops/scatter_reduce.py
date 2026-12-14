@@ -233,7 +233,7 @@ def scatter_reduce(
     _use_product_lock=False,
     _product_grid_limit=None,
 ):
-    logger.debug("GEMS_ENFLAME SCATTER_REDUCE")
+    logger.debug("GEMS_ENFLAME_GCU400 SCATTER_REDUCE")
     candidate = _scan_candidate(inp, dim, index, src, reduce, include_self)
     if candidate is None:
         return _generic_sr.scatter_reduce(

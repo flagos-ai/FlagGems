@@ -75,7 +75,7 @@ def _transpose_generic(self: torch.Tensor, dim0: int, dim1: int) -> torch.Tensor
 
 def transpose_(self: torch.Tensor, dim0: int, dim1: int) -> torch.Tensor:
     """Swap two dimensions of ``self`` in place and return ``self``."""
-    logger.debug("GEMS_ENFLAME TRANSPOSE_")
+    logger.debug("GEMS_ENFLAME_GCU400 TRANSPOSE_")
     shape = self.shape
     ndim = len(shape)
     if 0 <= dim0 < ndim and 0 <= dim1 < ndim:

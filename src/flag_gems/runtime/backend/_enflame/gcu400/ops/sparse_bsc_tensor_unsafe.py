@@ -67,7 +67,7 @@ def sparse_bsc_tensor_unsafe(
     device=None,
     pin_memory=None,
 ):
-    logger.debug("GEMS_ENFLAME SPARSE_BSC_TENSOR_UNSAFE")
+    logger.debug("GEMS_ENFLAME_GCU400 SPARSE_BSC_TENSOR_UNSAFE")
     if dtype is None and device is None and pin_memory is None and layout is None:
         return _COMPRESSED_UNSAFE_OP(
             ccol_indices,

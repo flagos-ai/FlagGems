@@ -100,7 +100,7 @@ def _sort_scatter_kernel(
 
 
 def sort_backward(grad_output, indices, dim=-1):
-    logger.debug("GEMS_ENFLAME SORT_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 SORT_BACKWARD")
     if grad_output.shape != indices.shape:
         raise RuntimeError("sort gradient and indices shapes differ")
     if indices.dtype not in (torch.int64, torch.int32):
