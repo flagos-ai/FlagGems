@@ -303,7 +303,7 @@ def softshrink_backward(grad_output, self, lambd=0.5):
 
 
 def softshrink_backward_out(grad_output, self, lambd=0.5, *, grad_input):
-    logger.debug("GEMS_ENFLAME SOFTSHRINK_BACKWARD_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SOFTSHRINK_BACKWARD_OUT")
     if not isinstance(grad_input, torch.Tensor):
         raise TypeError("grad_input must be a tensor")
     if grad_input.dtype not in _FLOAT_DTYPES:

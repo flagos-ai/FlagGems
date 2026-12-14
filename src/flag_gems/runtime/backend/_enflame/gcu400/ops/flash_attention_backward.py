@@ -662,15 +662,13 @@ def _flash_attn_bwd_dkv(
             p = tl.where(drop_mask, p * drop_scale, 0.0)
 
         ds = p * (dp - Di[:, None]) * sm_scale
-        # Same fp16-resolution compensation as the dq kernel: dK needs the
-        # residual of ds and dV the residual of p, otherwise cancellation in
-        # the query/key sum breaks the fp16 tolerance.
+        # dK compensates the ds fp16 residual; dV uses the plain probability
+        # cast because the reference dV accumulates that single-term product.
         ds_hi = ds.to(q.dtype)
         ds_lo = (ds - ds_hi.to(tl.float32)).to(q.dtype)
         p_hi = p.to(q.dtype)
-        p_lo = (p - p_hi.to(tl.float32)).to(q.dtype)
         dk = dk + tl.dot(tl.trans(ds_hi), q) + tl.dot(tl.trans(ds_lo), q)
-        dv = dv + tl.dot(tl.trans(p_hi), do) + tl.dot(tl.trans(p_lo), do)
+        dv = dv + tl.dot(tl.trans(p_hi), do)
 
     tl.store(
         dK + k_base + offs_n[:, None] * stride_km + offs_d[None, :] * stride_kd,
@@ -1614,7 +1612,7 @@ def scaled_dot_product_flash_attention_backward(
     *,
     scale=None,
 ):
-    logger.debug("GEMS_ENFLAME SCALED_DOT_PRODUCT_FLASH_ATTENTION_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 SCALED_DOT_PRODUCT_FLASH_ATTENTION_BACKWARD")
     is_dropout = dropout_p > 0.0
     rng_tuple = _parse_philox(philox_seed, philox_offset) if is_dropout else None
     use_varlen = (cum_seq_q is not None) and (cum_seq_k is not None)
@@ -1678,7 +1676,7 @@ def scaled_dot_product_cudnn_attention_backward(
     scale=None,
     bias_requires_grad=False,
 ):
-    logger.debug("GEMS_ENFLAME SCALED_DOT_PRODUCT_CUDNN_ATTENTION_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 SCALED_DOT_PRODUCT_CUDNN_ATTENTION_BACKWARD")
     lse = logsumexp.float()
 
     is_dropout = dropout_p > 0.0
@@ -1765,7 +1763,7 @@ def efficient_attention_backward(
     window_size=None,
     shared_storage_dqdkdv=False,
 ):
-    logger.debug("GEMS_ENFLAME EFFICIENT_ATTENTION_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 EFFICIENT_ATTENTION_BACKWARD")
     if custom_mask_type == 0:
         is_causal, wl, wr = False, -1, -1
     elif custom_mask_type == 1:
@@ -1829,7 +1827,7 @@ def scaled_dot_product_efficient_attention_backward(
     *,
     scale=None,
 ):
-    logger.debug("GEMS_ENFLAME SCALED_DOT_PRODUCT_EFFICIENT_ATTENTION_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 SCALED_DOT_PRODUCT_EFFICIENT_ATTENTION_BACKWARD")
     need_dq, need_dk, need_dv, need_dbias = grad_input_mask
 
     grad_out_bshd = grad_out_.permute(0, 2, 1, 3).contiguous()
@@ -1860,6 +1858,12 @@ def scaled_dot_product_efficient_attention_backward(
         softmax_scale=scale,
         attn_bias=attn_bias,
         bias_requires_grad=bias_req_grad,
+        # Same convention as `efficient_attention_backward`: the forward that
+        # produced out/logsumexp masks with `offs_m >= offs_n`, so the causal
+        # diagonal sits at the top-left corner. Flipping it to the
+        # flash-attention bottom-right alignment only shows up when
+        # seqlen_q != seqlen_k (square shapes make the two coincide).
+        top_left_causal=True,
     )
 
     dQ_bhsd = dQ_bshd.permute(0, 2, 1, 3).contiguous()
@@ -1958,6 +1962,7 @@ def _rebind_generic_entry_points():
         "scaled_dot_product_flash_attention_backward",
         "scaled_dot_product_cudnn_attention_backward",
         "efficient_attention_backward",
+        "scaled_dot_product_efficient_attention_backward",
     ):
         impl = globals()[entry_point]
         generic_module = sys.modules.get("flag_gems.ops.flash_attention_backward")

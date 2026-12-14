@@ -723,7 +723,7 @@ def quantized_max_pool3d_out(
     and finally the pooled values *and* the input's quantization parameters are
     written into it.
     """
-    logger.debug("GEMS_ENFLAME QUANTIZED_MAX_POOL3D_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 QUANTIZED_MAX_POOL3D_OUT")
 
     params = _parse_pool3d_params(kernel_size, stride, padding, dilation)
     _check_quantized_input(input)

@@ -227,6 +227,7 @@ from .conv_tbc import conv_tbc, conv_tbc_out
 from .cumulative_trapezoid import cumulative_trapezoid
 from .dstack import dstack
 from .index_fill import index_fill, index_fill_
+from .index_fill import index_fill_backward
 from .ldexp_ import ldexp_
 from .pairwise_distance import pairwise_distance
 from .special_laguerre_polynomial_l import (
@@ -292,9 +293,6 @@ from .fill import (
     fill_tensor,
     fill_tensor_,
     fill_tensor_out,
-)
-from .flash_attention_backward_gcu400__opt import (
-    scaled_dot_product_efficient_attention_backward,
 )
 from .flip import flip
 from .floor_ import floor_
@@ -532,6 +530,7 @@ from .sgn_ import sgn_
 from .sigmoid import sigmoid, sigmoid_, sigmoid_backward
 from .signbit__opt import signbit
 from .silu import silu, silu_, silu_backward
+from .silu import silu_backward_out
 from .slow_conv_dilated2d import slow_conv_dilated2d, slow_conv_dilated2d_out
 from .sin import sin, sin_
 from .sinh_ import sinh_
@@ -541,6 +540,7 @@ from .smooth_l1_loss import smooth_l1_loss, smooth_l1_loss_backward, smooth_l1_l
 from .soft_margin_loss import soft_margin_loss, soft_margin_loss_out  # noqa: F401
 from .softmax import softmax, softmax_backward, softmax_backward_out, softmax_out
 from .softplus import softplus
+from .softplus import softplus_backward_out
 from .softshrink import softshrink, softshrink_out
 from .sort import sort, sort_stable
 from .sort_backward import sort_backward
@@ -979,6 +979,9 @@ from ._transformer_encoder_layer_fwd import _transformer_encoder_layer_fwd
 from ._unpack_dual import _unpack_dual
 from ._unsafe_masked_index import _unsafe_masked_index
 from ._unsafe_masked_index_put_accumulate import _unsafe_masked_index_put_accumulate
+from ._unsafe_masked_index_put_accumulate import (
+    unsafe_masked_index_put_accumulate_backward,
+)
 from ._upsample_bilinear2d_aa_backward import _upsample_bilinear2d_aa_backward
 from ._upsample_lanczos2d_aa_backward import (
     upsample_lanczos2d_aa_backward,
@@ -1219,6 +1222,7 @@ from .flash_attention_backward import (
     efficient_attention_backward,
     flash_attention_backward,
     scaled_dot_product_cudnn_attention_backward,
+    scaled_dot_product_efficient_attention_backward,
     scaled_dot_product_flash_attention_backward,
 )
 from .flatten_dense_tensors import flatten_dense_tensors
@@ -2750,6 +2754,7 @@ __all__ = [
     "index_copy_",
     "index_fill",
     "index_fill_",
+    "index_fill_backward",
     "index_put",
     "index_put_",
     "index_put_impl_backward_",
@@ -3275,6 +3280,7 @@ __all__ = [
     "silu",
     "silu_",
     "silu_backward",
+    "silu_backward_out",
     "sin",
     "sin_",
     "sinc",
@@ -3304,6 +3310,7 @@ __all__ = [
     "softmax_out",
     "softplus",
     "softplus_backward",
+    "softplus_backward_out",
     "softshrink",
     "softshrink_backward",
     "softshrink_backward_out",
@@ -3530,6 +3537,7 @@ __all__ = [
     "unique_dim_consecutive",
     "unsafe_index",
     "unsafe_index_put",
+    "unsafe_masked_index_put_accumulate_backward",
     "upsample_bicubic2d",
     "upsample_bicubic2d_backward",
     "upsample_bicubic2d_backward_grad_input",

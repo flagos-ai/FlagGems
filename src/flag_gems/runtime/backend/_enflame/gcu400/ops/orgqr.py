@@ -467,5 +467,5 @@ def orgqr(input, tau):
 
 def orgqr_out(input, tau, *, out):
     """Write Q into ``out``, preserving its storage and arbitrary batch strides."""
-    logger.debug("GEMS_ENFLAME ORGQR_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 ORGQR_OUT")
     return _orgqr_impl(input, tau, out)

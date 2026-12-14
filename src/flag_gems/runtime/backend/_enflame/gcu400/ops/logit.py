@@ -186,7 +186,7 @@ def logit(input, eps=None):
 
 
 def logit_out(input, eps=None, out=None):
-    logger.debug("GEMS_ENFLAME LOGIT_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 LOGIT_OUT")
     if out is None:
         raise TypeError("logit_out requires an 'out' tensor.")
     return _logit_impl(input, eps=eps, out=out)

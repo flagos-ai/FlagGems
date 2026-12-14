@@ -1052,7 +1052,7 @@ def _amin_backward_strided(grad_output, inp, output, I, K, J):  # noqa: E741
 
 
 def amin_backward(grad_output, inp, output, dim=None, keepdim=False):
-    logger.debug("GEMS_ENFLAME AMIN_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 AMIN_BACKWARD")
     fast = (
         inp.is_floating_point()
         and grad_output.is_contiguous()
