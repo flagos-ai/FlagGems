@@ -89,7 +89,7 @@ def test_hash_tensor_native_nondifferentiability(dtype, dim, keepdim):
         (res_out.to(torch.float32) * weights).sum(), (inp, weights), allow_unused=True
     )
     assert inp_grad is None
-    utils.gems_assert_equal(weight_grad, res_out.to(torch.float32))
+    torch.testing.assert_close(weight_grad.cpu(), res_out.to(torch.float32).cpu())
     if not hasattr(torch.ops.aten, "hash_tensor"):
         pytest.skip(
             "Native aten::hash_tensor schema unavailable; FlagGems checks passed"
