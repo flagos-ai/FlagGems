@@ -117,6 +117,7 @@ def bmm_kernel(
 
 
 def bmm(A, B):
+    logger.debug("GEMS_SPACEMIT BMM")
     return bmm_out(A, B)
 
 

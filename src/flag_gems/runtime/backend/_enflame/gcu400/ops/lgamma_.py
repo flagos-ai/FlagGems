@@ -163,7 +163,7 @@ def _launch_lgamma(X, out):
 
 
 def lgamma(A):
-    logger.debug("GEMS_ENFLAME LGAMMA")
+    logger.debug("GEMS_ENFLAME_GCU400 LGAMMA")
     x = A if A.is_contiguous() else A.contiguous()
     out_dtype = torch.float32 if not x.dtype.is_floating_point else x.dtype
     out = torch.empty(x.shape, dtype=out_dtype, device=x.device)
@@ -171,7 +171,7 @@ def lgamma(A):
 
 
 def lgamma_(A):
-    logger.debug("GEMS_ENFLAME LGAMMA_")
+    logger.debug("GEMS_ENFLAME_GCU400 LGAMMA_")
     # torch promotes integral inputs of lgamma to float32, so the in-place form
     # cannot write the result back and raises instead of silently truncating.
     if not A.dtype.is_floating_point:

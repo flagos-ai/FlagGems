@@ -130,7 +130,7 @@ def gcd_(A: torch.Tensor, B: torch.Tensor):
     back into ``A`` -- one kernel launch, no scratch buffer, no trailing
     full-tensor copy.
     """
-    logger.debug("GEMS_ENFLAME GCD_")
+    logger.debug("GEMS_ENFLAME_GCU400 GCD_")
     numel = A.numel()
     if (
         numel > 0

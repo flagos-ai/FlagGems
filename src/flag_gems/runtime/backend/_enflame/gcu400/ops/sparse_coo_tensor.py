@@ -387,7 +387,7 @@ def sparse_coo_tensor(
     index normalization routes through CPU because on-device complex casts
     abort the process (torch_gcu P21).
     """
-    logger.debug("GEMS_ENFLAME SPARSE_COO_TENSOR")
+    logger.debug("GEMS_ENFLAME_GCU400 SPARSE_COO_TENSOR")
     if layout is not None and layout != torch.sparse_coo:
         raise RuntimeError(f"expected sparse layout, but got layout {layout}")
     if not isinstance(indices, torch.Tensor) or not isinstance(values, torch.Tensor):
