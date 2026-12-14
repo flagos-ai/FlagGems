@@ -132,6 +132,15 @@ jobs:
         continue-on-error: true
         run: python3 tools/ci_checks/check_backend_imports.py
 
+      # Tests and benchmarks must reach dispatchable ops via flag_gems.<name> so
+      # vendor overrides are not bypassed. Opt out per line with
+      # '# noqa: flag_gems_dispatch'.
+      - name: Check tests and benchmarks for direct ops imports
+        id: check-direct-ops-imports
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        run: python3 tools/ci_checks/check_direct_ops_imports.py --benchmark-dir benchmark
+
       - name: Check changed test files for use_gems
         id: check-kernelgen-tests
         if: github.event_name == 'pull_request' && steps.derive.outputs.has_changes == 'true'
@@ -202,6 +211,7 @@ jobs:
             "check-operators-yaml|Check operators.yaml"
             "check-init-exports|Check __init__.py exports and registry"
             "check-backend-imports|Check vendor backend imports against shared code"
+            "check-direct-ops-imports|Check tests and benchmarks for direct ops imports"
             "check-kernelgen-tests|Check changed test files for use_gems"
             "check-operator-markers|Check operator test files and markers"
             "check-aten-operators|Check aten operator names"
