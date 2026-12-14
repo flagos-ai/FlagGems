@@ -1,336 +1,511 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-import math
+"""Rectangular halo packing and affine Cube contraction for dense operands."""
 
-import torch
 import triton
 import triton.language as tl
 
-from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
-from .cudnn_convolution import _memset_kernel
+
+@triton.jit
+def _nonfinite(values):
+    if values.dtype == tl.float16:
+        word = values.to(tl.int16, bitcast=True)
+        return (tl.max((word & 32767), 0) >= 31744).to(tl.int32)
+    bits = values.to(tl.float32).to(tl.uint32, bitcast=True)
+    return tl.max(((bits & 0x7F800000) == 0x7F800000).to(tl.int32), 0)
 
 
 @libentry()
 @triton.jit(
-    do_not_specialize=["ID", "IH", "IW", "LD", "LH", "LW", "DP", "WP", "SP", "CI", "PC"]
+    do_not_specialize=[
+        "TOTAL",
+        "LAST_ROWS",
+        "SKIP",
+        "GUARD_SIZE",
+        "KHW",
+        "ZP",
+        "PZ",
+        "STACKS",
+        "XT",
+        "ID",
+        "IH",
+        "IW",
+        "START",
+        "DP",
+        "WP",
+        "SP",
+        "CI",
+        "OC",
+        "PC",
+        "PO",
+        "G",
+        "TAPS",
+        "ROW_TAPS",
+        "DEPTH_TILES",
+        "HEIGHT_TILES",
+        "WIDTH_TILES",
+    ]
 )
-def _copy_halo_interior(
-    Source,
-    Dest,
+def _pack_operands(
+    X,
+    W,
+    PackedX,
+    PackedW,
     Flags,
+    TOTAL,
+    LAST_ROWS,
+    SKIP,
+    GUARD_SIZE,
+    KHW,
+    ZP,
+    PZ,
+    STACKS,
+    XT,
     ID,
     IH,
     IW,
-    LD,
-    LH,
-    LW,
+    START,
     DP,
     WP,
     SP,
-    CI,
-    PC,
-    BD: tl.constexpr,
-    BH: tl.constexpr,
-    BW: tl.constexpr,
-    CLEAN: tl.constexpr,
-    CHECK_FINITE: tl.constexpr,
-):
-    depth = tl.program_id(0) * BD
-    channel = tl.program_id(1)
-    dst_channel = channel // CI * PC + channel % CI
-    src = tl.make_block_ptr(
-        Source + channel * ID * IH * IW,
-        (ID, IH, IW),
-        (IH * IW, IW, 1),
-        (depth, 0, 0),
-        (BD, BH, BW),
-        (2, 1, 0),
-    )
-    dst = tl.make_block_ptr(
-        Dest + dst_channel * SP + LD * DP + LH * WP + LW,
-        (ID, IH, IW),
-        (DP, WP, 1),
-        (depth, 0, 0),
-        (BD, BH, BW),
-        (2, 1, 0),
-    )
-    if CLEAN:
-        values = tl.load(src)
-        tl.store(dst, values)
-    else:
-        values = tl.load(src, boundary_check=(0, 1, 2), padding_option="zero")
-        tl.store(dst, values, boundary_check=(0, 1, 2))
-    if CHECK_FINITE:
-        flag = channel * tl.num_programs(0) + tl.program_id(0)
-        tl.store(Flags + flag, _contains_nonfinite(values.reshape((BD * BH * BW,))))
-
-
-@libentry()
-@triton.jit(do_not_specialize=["SIZE"])
-def _cast_dense_input(X, Y, SIZE, BLOCK: tl.constexpr):
-    pos = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    keep = pos < SIZE
-    tl.store(Y + pos, tl.load(X + pos, mask=keep, other=0).to(tl.float32), mask=keep)
-
-
-@triton.jit
-def _contains_nonfinite(values):
-    if values.dtype == tl.float32:
-        bits = values.to(tl.uint32, bitcast=True)
-        exponent = 0x7F800000
-    elif values.dtype == tl.float16:
-        bits = values.to(tl.uint16, bitcast=True)
-        exponent = 0x7C00
-    else:
-        bits = values.to(tl.uint16, bitcast=True)
-        exponent = 0x7F80
-    return tl.max(((bits & exponent) == exponent).to(tl.int32), 0)
-
-
-@libentry()
-@triton.jit(do_not_specialize=["INPUT", "SP"])
-def _extend_dense_input(X, Y, Flags, INPUT, SP, BLOCK: tl.constexpr):
-    position = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    channel = tl.program_id(1)
-    values = tl.load(
-        X + channel * INPUT + position,
-        mask=position < INPUT,
-        other=0,
-    )
-    tl.store(
-        Y + channel * SP + position,
-        values.to(Y.dtype.element_ty),
-        mask=position < SP,
-    )
-    flag = channel * tl.cdiv(SP, BLOCK) + tl.program_id(0)
-    tl.store(Flags + flag, _contains_nonfinite(values))
-
-
-@libentry()
-@triton.jit(do_not_specialize=["CI", "OC", "PC", "PO", "G", "TAPS", "ROW_TAPS"])
-def _pack_weights(
-    W,
-    Packed,
-    Flags,
     CI,
     OC,
     PC,
     PO,
     G,
     TAPS,
-    BLOCK_I: tl.constexpr,
-    BLOCK_O: tl.constexpr,
-    BLOCK_T: tl.constexpr,
     ROW_TAPS,
+    DEPTH_TILES,
+    HEIGHT_TILES,
+    WIDTH_TILES,
+    BK: tl.constexpr,
+    BD: tl.constexpr,
+    BH: tl.constexpr,
+    BW: tl.constexpr,
+    BT: tl.constexpr,
+    TAP_BLOCK: tl.constexpr,
     MERGED: tl.constexpr,
-    CHECK_FINITE: tl.constexpr,
+    SLAB: tl.constexpr,
+    WINDOW: tl.constexpr,
+    PLANAR: tl.constexpr,
+    STREAM: tl.constexpr,
+    PAGED: tl.constexpr,
+    FOLD: tl.constexpr,
 ):
-    block_i = tl.program_id(0) * BLOCK_I
-    block_o = tl.program_id(1) * BLOCK_O
-    group = tl.program_id(2)
-    source = tl.make_block_ptr(
-        base=W + group * CI * OC * TAPS,
-        shape=(CI, OC, TAPS),
-        strides=(OC * TAPS, TAPS, 1),
-        offsets=(block_i, block_o, 0),
-        block_shape=(BLOCK_I, BLOCK_O, BLOCK_T),
-        order=(2, 1, 0),
-    )
-    value = tl.load(source, boundary_check=(0, 1, 2), padding_option="zero")
-    if CHECK_FINITE:
-        flag = (group * (PC // BLOCK_I) + tl.program_id(0)) * (PO // BLOCK_O)
-        flag += tl.program_id(1)
-        tl.store(
-            Flags + flag,
-            _contains_nonfinite(value.reshape((BLOCK_I * BLOCK_O * BLOCK_T,))),
-        )
-    value = value.to(Packed.dtype.element_ty)
-    # The two packed layouts require different block pointer types.
-    if MERGED:
-        dest = tl.make_block_ptr(
-            base=Packed + (group * PO + block_o) * ROW_TAPS * PC,
-            shape=(BLOCK_O, ROW_TAPS, PC),
-            strides=(ROW_TAPS * PC, PC, 1),
-            offsets=(0, 0, block_i),
-            block_shape=(BLOCK_O, BLOCK_T, BLOCK_I),
-            order=(2, 1, 0),
-        )
-        tl.store(dest, tl.permute(value, (1, 2, 0)), boundary_check=(1,))
-    else:
-        dest = tl.make_block_ptr(
-            base=Packed + group * PO * PC,
-            shape=(TAPS, PO, PC),
-            strides=(G * PO * PC, PC, 1),
-            offsets=(0, block_o, block_i),
-            block_shape=(BLOCK_T, BLOCK_O, BLOCK_I),
-            order=(2, 1, 0),
-        )
-        tl.store(dest, tl.permute(value, (2, 1, 0)), boundary_check=(0,))
+    ROWS: tl.constexpr = 64 // TAP_BLOCK
+    # Each row covers 64 channel-depth pairs and 16 or 32 spatial taps.
+    # Filter jobs come first for both layouts. Their flag prefix can
+    # be kept when only the input image segment changes.
+    for work in range(tl.program_id(0) + SKIP, TOTAL, tl.num_programs(0)):
+        tile = (work + XT) % TOTAL if FOLD > 1 or PLANAR else work
+        if tile < XT:
+            if PLANAR:
+                # Leave each plane contiguous. All input channels use real
+                # filter taps here. Only nonfinite weights can meet a
+                # synthetic spatial zero, so only the filter needs flags.
+                plane = tile // (HEIGHT_TILES * WIDTH_TILES)
+                row = tile // WIDTH_TILES % HEIGHT_TILES * BH
+                col = tile % WIDTH_TILES * BW
+                channel = plane // ID
+                packed = (channel // CI * ID + plane % ID) * PC + channel % CI
+                origin = tl.make_block_ptr(
+                    X + plane * IH * IW, (IH, IW), (IW, 1), (row, col), (BH, BW), (1, 0)
+                )
+                panel = tl.load(origin, boundary_check=(0, 1), padding_option="zero")
+                target = tl.make_block_ptr(
+                    PackedX + packed * SP + START,
+                    (IH, WP),
+                    (WP, 1),
+                    (row, col),
+                    (BH, BW),
+                    (1, 0),
+                )
+                tl.store(target, panel, boundary_check=(0, 1))
+                # Horizontal padding was included in the rectangle.
+                # Only its exterior rows and the aligned tail remain.
+                if (row == 0) & (col == 0):
+                    gap = START + IH * WP
+                    tail = SP - gap
+                    lo = tl.arange(0, 1024)
+                    for chunk in range(tl.cdiv(tl.maximum(START, tail), 1024)):
+                        idx = lo + chunk * 1024
+                        tl.store(PackedX + packed * SP + idx, 0.0, idx < START)
+                        tl.store(PackedX + packed * SP + gap + idx, 0.0, idx < tail)
+            elif WINDOW:
+                # Each load holds 16K elements. Pack as many channels
+                # as fit, reusing the source for every overlapping window.
+                AREA: tl.constexpr = BH * BW
+                SOURCE: tl.constexpr = 16384 // AREA
+                LANES: tl.constexpr = BD * FOLD
+                PARTS: tl.constexpr = 128 // LANES
+                w0 = tile % WIDTH_TILES * BW
+                h0 = tile // WIDTH_TILES % HEIGHT_TILES * BH
+                slot = tile // (WIDTH_TILES * HEIGHT_TILES)
+                image = slot // PARTS
+                part = slot % PARTS
+                # Do not fetch the next channel panel when the current
+                # one is shorter than a 16K transfer.
+                if PARTS > 1:
+                    panel_end = tl.minimum(CI, (part + 1) * BD) * ID
+                else:
+                    panel_end = CI * ID
+                source_x = tl.make_block_ptr(
+                    X + image * CI * ID * IH * IW,
+                    (panel_end, IH, IW),
+                    (IH * IW, IW, 1),
+                    (part * BD * ID, h0, w0),
+                    (SOURCE, BH, BW),
+                    (2, 1, 0),
+                )
+                raw_x = tl.load(
+                    source_x, boundary_check=(0, 1, 2), padding_option="zero"
+                ).reshape((16384,))
+                # Map the flattened index to a channel and a window lane.
+                k = tl.arange(0, LANES * AREA)
+                # Each channel contributes 8 planes of 64 positions. Keep
+                # index extraction in shifts and masks on the vector unit.
+                local = (k >> 9) * ID * AREA + (k & 511)
+                for index_z in range(STACKS):
+                    shift = tl.minimum(index_z * (FOLD + 1 - TAPS // KHW), ID - FOLD)
+                    gathered = tl.gather(raw_x, local + shift * AREA, axis=0)
+                    base = (
+                        index_z * DEPTH_TILES + image
+                        if STREAM
+                        else image * STACKS + index_z
+                    )
+                    target_x = tl.make_block_ptr(
+                        PackedX + (base * SP + START) * BK,
+                        (IH, IW, BK),
+                        (WP * BK, BK, 1),
+                        (h0, w0, part * LANES),
+                        (BH, BW, LANES),
+                        (2, 1, 0),
+                    )
+                    tl.store(
+                        target_x,
+                        tl.trans(gathered.reshape((LANES, AREA))).reshape(
+                            (BH, BW, LANES)
+                        ),
+                        boundary_check=(0, 1),
+                    )
+                tl.store(Flags + work, _nonfinite(raw_x))
+            elif FOLD > 1 and BW == 64:
+                # The final image cannot borrow zeros from the next
+                # image. Reserve and initialize its entire Cube overhang.
+                if tile == 0:
+                    guard = PackedX + (XT // WIDTH_TILES) * SP * BK
+                    for border_idx in range(tl.cdiv(GUARD_SIZE, 8192)):
+                        elements = border_idx * 8192 + tl.arange(0, 8192)
+                        tl.store(guard + elements, 0.0, elements < GUARD_SIZE)
+                # Gather the halo into a contiguous strip of 64 positions.
+                # Every valid source position lies within the same span
+                # since the input contains no gaps between rows.
+                strip_first = tile % WIDTH_TILES * 64
+                strip_slab = tile // WIDTH_TILES
+                strip_group = strip_slab // (ZP // (BK // 16))
+                strip_bank = strip_slab % (ZP // (BK // 16))
+                strip_panel = strip_bank * DEPTH_TILES + strip_group
+                strip_offset = tl.maximum(strip_first - START, 0)
+                strip_origin = strip_offset // WP * IW + tl.minimum(
+                    strip_offset % WP, IW
+                )
+                strip_source = tl.make_block_ptr(
+                    X + strip_group * CI * ID * IH * IW,
+                    (CI * ID, IH * IW),
+                    (IH * IW, 1),
+                    (strip_bank * BK, strip_origin),
+                    (BK, 64),
+                    (1, 0),
+                )
+                strip_source_x = tl.load(
+                    strip_source, boundary_check=(0, 1), padding_option="zero"
+                )
+                strip_pos = strip_first + tl.arange(0, 64) - START
+                strip_seq = tl.maximum(0, strip_pos)
+                strip_row = strip_seq // WP
+                strip_col = strip_seq % WP
+                strip_valid = (strip_pos >= 0) & (strip_row < IH) & (strip_col < IW)
+                strip_delta = tl.where(
+                    strip_valid, strip_row * IW + strip_col - strip_origin, 0
+                )
+                strip_outer = tl.arange(0, BK)
+                strip_raw_x = tl.trans(strip_source_x).reshape((BK * 64,))
+                strip_local = (
+                    strip_delta[:, None] * BK + strip_outer[None, :]
+                ).reshape((BK * 64,))
+                strip_gathered = tl.gather(strip_raw_x, strip_local, axis=0)
+                strip_values = strip_gathered.reshape((64, BK))
+                strip_target = tl.make_block_ptr(
+                    PackedX + strip_panel * SP * BK,
+                    (SP, BK),
+                    (BK, 1),
+                    (strip_first, 0),
+                    (64, BK),
+                    (1, 0),
+                )
+                tl.store(
+                    strip_target,
+                    tl.where(strip_valid[:, None], strip_values, 0.0).to(
+                        strip_values.dtype
+                    ),
+                    boundary_check=(0,),
+                )
+                tl.store(Flags + work, _nonfinite(strip_raw_x))
+            elif FOLD > 1:
+                # Flatten channel and depth together. Each K block can
+                # now be read as a rectangle and transposed once.
+                w0 = tile % WIDTH_TILES * BW
+                h0 = tile // WIDTH_TILES % HEIGHT_TILES * BH
+                slab = tile // (WIDTH_TILES * HEIGHT_TILES)
+                first = slab % (ZP // (BK // 16)) * BK
+                group = slab // (ZP // (BK // 16))
+                from_x = tl.make_block_ptr(
+                    X + group * CI * ID * IH * IW,
+                    (CI * ID, IH, IW),
+                    (IH * IW, IW, 1),
+                    (first, h0, w0),
+                    (BK, BH, BW),
+                    (2, 1, 0),
+                )
+                vals = tl.load(from_x, boundary_check=(0, 1, 2), padding_option="zero")
+                # Keep all images in a continuous run for each K panel.
+                panel = (first // BK * DEPTH_TILES + group) if STREAM else slab
+                to_x = tl.make_block_ptr(
+                    PackedX + (panel * SP + START) * BK,
+                    (IH, IW, BK),
+                    (WP * BK, BK, 1),
+                    (h0, w0, 0),
+                    (BH, BW, BK),
+                    (2, 1, 0),
+                )
+                tl.store(
+                    to_x,
+                    tl.trans(vals.reshape((BK, 128))).reshape((BH, BW, BK)),
+                    boundary_check=(0, 1),
+                )
+                tl.store(Flags + work, _nonfinite(vals.reshape((BK * 128,))))
+            elif SLAB:
+                # A tile of padded elements spans at most one tile of
+                # the source. Clamp a start inside the halo to the
+                # first real source element that follows it.
+                count = tl.cdiv(SP, 4096)
+                packed = tile // count
+                lane = tl.arange(0, 4096)
+                offset = tile % count * 4096
+                if PAGED:
+                    # Every output page contains the same input halo.
+                    page = packed // PC % DEPTH_TILES
+                    channel = packed // (PC * DEPTH_TILES) * PC + packed % PC
+                    start = page * WIDTH_TILES + offset
+                else:
+                    channel = packed
+                    start = offset
+                anchor = tl.maximum(start - START, 0)
+                zbase = anchor // DP
+                ybase = anchor % DP // WP
+                xbase = anchor % WP
+                base = (zbase * IH + tl.minimum(ybase, IH)) * IW + tl.where(
+                    ybase < IH, tl.minimum(xbase, IW), 0
+                )
+                pos = tl.maximum(start + lane - START, 0) - zbase * DP
+                z0 = tl.floor((pos.to(tl.float32) + 0.25) / DP).to(tl.int32)
+                y0 = tl.floor(((pos - z0 * DP).to(tl.float32) + 0.25) / WP).to(tl.int32)
+                x0 = pos - z0 * DP - y0 * WP
+                z0 += zbase
+                keep = (start + lane >= START) & (z0 < ID) & (y0 < IH) & (x0 < IW)
+                idx = tl.where(keep, (z0 * IH + y0) * IW + x0 - base, 0)
+                size = ID * IH * IW
+                src_c = channel // PC * CI + channel % PC
+                vals = tl.load(
+                    X + src_c * size + base + lane,
+                    (lane + base < size) & (channel % PC < CI),
+                    0,
+                )
+                flat = tl.gather(vals.to(tl.float32), idx, axis=0)
+                tl.store(
+                    PackedX + packed * SP + offset + lane,
+                    tl.where(keep, flat, 0),
+                    offset + lane < SP,
+                )
+                tl.store(Flags + work, _nonfinite(vals))
+            else:
+                w = tile % WIDTH_TILES * BW
+                h = tile // WIDTH_TILES % HEIGHT_TILES * BH
+                d = tile // (WIDTH_TILES * HEIGHT_TILES) % DEPTH_TILES * BD
+                c = tile // (WIDTH_TILES * HEIGHT_TILES * DEPTH_TILES)
+                dst_c = c // CI * PC + c % CI
+                src = tl.make_block_ptr(
+                    X + c * ID * IH * IW,
+                    (ID, IH, IW),
+                    (IH * IW, IW, 1),
+                    (d, h, w),
+                    (BD, BH, BW),
+                    (2, 1, 0),
+                )
+                dst = tl.make_block_ptr(
+                    PackedX + dst_c * SP + START,
+                    (ID, IH, IW),
+                    (DP, WP, 1),
+                    (d, h, w),
+                    (BD, BH, BW),
+                    (2, 1, 0),
+                )
+                x = tl.load(src, boundary_check=(0, 1, 2), padding_option="zero")
+                tl.store(dst, x, boundary_check=(0, 1, 2))
+                if MERGED:
+                    tl.store(Flags + work, _nonfinite(x.reshape((BD * BH * BW,))))
+        elif FOLD > 1:
+            # Reuse one input filter across neighboring output depths.
+            # Wide spatial filters use fewer rows at the same tile size.
+            task = tile - XT
+            phase = task % (FOLD // ROWS) * ROWS
+            c_tile = task // (FOLD // ROWS) % (ZP // 4)
+            out_ch = task // ((FOLD // ROWS) * (ZP // 4)) % PO
+            bank = task // ((FOLD // ROWS) * (ZP // 4) * PO)
+            group = bank // STACKS
+            # A packed filter row maps 64 channel-depth pairs per tile.
+            # For output depth z and input depth i, the only weight
+            # depth that contributes is z + padding - i.
+            orig = tl.make_block_ptr(
+                W + group * CI * OC * TAPS,
+                (CI, OC, TAPS),
+                (OC * TAPS, TAPS, 1),
+                (0, out_ch, 0),
+                (16, 1, BT),
+                (2, 1, 0),
+            )
+            data = tl.load(
+                orig, boundary_check=(0, 1, 2), padding_option="zero"
+            ).reshape((16 * BT,))
+            # Form one vector of channel-depth pairs, then broadcast it
+            # across taps instead of dividing every expanded weight.
+            pair = c_tile * 64 + tl.arange(0, 64)
+            if WINDOW:
+                step = FOLD + 1 - TAPS // KHW
+                # The leading window covers FOLD - PZ outputs. Interior
+                # windows advance by FOLD - KD + 1 to retain every tap.
+                window = bank % STACKS
+                origin = tl.minimum(window * step, ID - FOLD)
+                first_out = tl.where(window == 0, 0, FOLD - PZ + (window - 1) * step)
+                ci = pair >> 3
+                src_z = origin + (pair & 7)
+            else:
+                ci = tl.floor((pair.to(tl.float32) + 0.25) / ID).to(tl.int32)
+                first_out = bank % STACKS * FOLD
+                src_z = pair - ci * ID
+            tap_origin = first_out + phase + PZ - src_z
+            row_d = tl.arange(0, ROWS)[:, None] + tap_origin[None, :]
+            valid_k = (ci < CI)[None, :] & (row_d >= 0) & (row_d < TAPS // KHW)
+            index = (ci[None, :] * BT + row_d * KHW)[:, None, :] + tl.arange(
+                0, TAP_BLOCK
+            )[None, :, None]
+            ok = (
+                valid_k[:, None, :] & (tl.arange(0, TAP_BLOCK) < KHW)[None, :, None]
+            ).reshape((4096,))
+            off = tl.where(ok, index.reshape((4096,)), 0)
+            values = tl.gather(data, off, axis=0)
+            # Stack live groups of four rows at the front of a short bank.
+            short = (bank % STACKS == STACKS - 1) & (LAST_ROWS < FOLD)
+            compact_row = (phase // 4 * PO + out_ch) * 4 + phase % 4
+            line = tl.where(short, compact_row, out_ch * FOLD + phase)
+            row = (bank * PO * FOLD + line) * KHW * (PC * ZP)
+            dest = tl.make_block_ptr(
+                PackedW + row,
+                (ROWS, KHW, PC * ZP),
+                (KHW * PC * ZP, PC * ZP, 1),
+                (0, 0, c_tile * 64),
+                (ROWS, TAP_BLOCK, 64),
+                (2, 1, 0),
+            )
+            tl.store(
+                dest,
+                tl.where(ok, values, 0)
+                .to(PackedW.dtype.element_ty)
+                .reshape((ROWS, TAP_BLOCK, 64)),
+                boundary_check=(1,),
+            )
+            tl.store(Flags + work, _nonfinite(data))
+        else:
+            index = tile - XT
+            i = index % (PC // 8) * 8
+            o = index // (PC // 8) % (PO // 4) * 4
+            group = index // ((PC // 8) * (PO // 4))
+            source = tl.make_block_ptr(
+                W + group * CI * OC * TAPS,
+                (CI, OC, TAPS),
+                (OC * TAPS, TAPS, 1),
+                (i, o, 0),
+                (8, 4, BT),
+                (2, 1, 0),
+            )
+            v = tl.load(source, boundary_check=(0, 1, 2), padding_option="zero")
+            if MERGED:
+                tl.store(Flags + work, _nonfinite(v.reshape((8 * 4 * BT,))))
+                dest = tl.make_block_ptr(
+                    PackedW + (group * PO + o) * ROW_TAPS * PC,
+                    (4, ROW_TAPS, PC),
+                    (ROW_TAPS * PC, PC, 1),
+                    (0, 0, i),
+                    (4, BT, 8),
+                    (2, 1, 0),
+                )
+                tl.store(dest, tl.permute(v, (1, 2, 0)), boundary_check=(1,))
+            else:
+                target = tl.make_block_ptr(
+                    PackedW + group * PO * PC,
+                    (TAPS, PO, PC),
+                    (G * PO * PC, PC, 1),
+                    (0, o, i),
+                    (BT, 4, 8),
+                    (2, 1, 0),
+                )
+                tl.store(target, tl.permute(v, (2, 1, 0)), boundary_check=(0,))
 
 
-@libentry()
-@triton.jit(
-    do_not_specialize=[
-        "G",
-        "PC",
-        "PO",
-        "Q",
-        "SP",
-        "XP",
-        "XD",
-        "LD",
-        "LH",
-        "LW",
-        "OC",
-        "OD",
-        "OH",
-        "OW",
-    ]
-)
-def _affine_dot(
+@triton.jit
+def _contract_bank(
     X,
     W,
     Y,
-    G,
+    bank,
+    image,
+    image_phase,
+    first,
+    pos,
+    DP,
     PC,
     PO,
-    Q,
-    SP,
-    XP,
-    XD,
-    LD,
-    LH,
-    LW,
-    SD: tl.constexpr,
-    SH: tl.constexpr,
-    SW: tl.constexpr,
-    PD: tl.constexpr,
-    PH: tl.constexpr,
-    PW: tl.constexpr,
-    KD: tl.constexpr,
-    KH: tl.constexpr,
-    KW: tl.constexpr,
-    FD: tl.constexpr,
-    FH: tl.constexpr,
-    FW: tl.constexpr,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
-    BK: tl.constexpr,
-    CHECK_X_TAIL: tl.constexpr,
-    DIRECT: tl.constexpr,
-    OC,
-    OD,
-    OH,
-    OW,
-):
-    position = tl.program_id(0) * BN + tl.arange(0, BN)
-    oc = tl.program_id(1) * BM + tl.arange(0, BM)
-    index = tl.program_id(2)
-    phase = index % (FD * FH * FW)
-    group = index // (FD * FH * FW) % G
-    batch_group = index // (FD * FH * FW)
-    rd = phase // (FH * FW)
-    rh = phase // FW % FH
-    rw = phase % FW
-    first_d = (rd + PD) % SD
-    first_h = (rh + PH) % SH
-    first_w = (rw + PW) % SW
-    taps_d = (KD - first_d + SD - 1) // SD
-    taps_h = (KH - first_h + SH - 1) // SH
-    taps_w = (KW - first_w + SW - 1) // SW
-    c = tl.arange(0, BK)
-    acc = tl.zeros((BM, BN), tl.float32)
-    # Each tap adds a scalar displacement to an otherwise contiguous spatial tile.
-    for tap in range(taps_d * taps_h * taps_w):
-        kd = tap // (taps_h * taps_w) * SD + first_d
-        kh = tap // taps_w % taps_h * SH + first_h
-        kw = tap % taps_w * SW + first_w
-        d = (rd + PD - kd) // SD + LD
-        h = (rh + PH - kh) // SH + LH
-        w = (rw + PW - kw) // SW + LW
-        offset = position + d * XD + h * XP + w
-        tap_id = (kd * KH + kh) * KW + kw
-        for block in range(tl.cdiv(PC, BK)):
-            ic = block * BK + c
-            wp = ((tap_id * G + group) * PO + oc[:, None]) * PC + ic[None, :]
-            xp = (batch_group * PC + ic[:, None]) * SP + offset[None, :]
-            a = tl.load(W + wp)
-            if CHECK_X_TAIL:
-                b = tl.load(X + xp, mask=(offset < SP)[None, :], other=0)
-            else:
-                b = tl.load(X + xp)
-            acc = tl.dot(a, b, acc, input_precision="ieee")
-    if DIRECT == 2:
-        output_channel = batch_group * OC + oc
-        volume = OD * OH * OW
-        tl.store(
-            Y + output_channel[:, None] * volume + position[None, :],
-            acc.to(Y.dtype.element_ty),
-            mask=(oc < OC)[:, None] & (position < volume)[None, :],
-        )
-    else:
-        tl.store(
-            Y + (index * PO + oc[:, None]) * Q + position[None, :],
-            acc.to(Y.dtype.element_ty),
-        )
-
-
-@libentry()
-@triton.jit
-def _pack_shared_phases(
-    W, Shared, CI: tl.constexpr, OC: tl.constexpr, PO: tl.constexpr, G: tl.constexpr
-):
-    anchor = tl.program_id(0)
-    phase = tl.program_id(1)
-    group = tl.program_id(2)
-    ad, ah, aw = anchor // 4, anchor // 2 % 2, anchor % 2
-    rd, rh, rw = phase // 4, phase // 2 % 2, phase % 2
-    lanes = tl.arange(0, OC * CI)
-    if (ad <= rd) & (ah <= rh) & (aw <= rw):
-        kd, kh, kw = 1 + rd - 2 * ad, 1 + rh - 2 * ah, 1 + rw - 2 * aw
-        tap = (kd * 3 + kh) * 3 + kw
-        values = tl.load(W + ((tap * G + group) * PO) * CI + lanes)
-    else:
-        values = tl.full((OC * CI,), 0, Shared.dtype.element_ty)
-    target = ((anchor * G + group) * 8 + phase) * OC * CI
-    tl.store(Shared + target + lanes, values)
-
-
-@libentry()
-@triton.jit(do_not_specialize=["G", "SP", "Q", "WP", "DP"])
-def _shared_phase_dot(
-    X,
-    W,
-    Y,
-    CI: tl.constexpr,
-    OC: tl.constexpr,
-    G,
     SP,
     Q,
     WP,
-    DP,
+    KH,
+    KW,
+    ROW_TAPS,
+    WINDOW: tl.constexpr,
+    BM: tl.constexpr,
     BN: tl.constexpr,
+    BK: tl.constexpr,
 ):
-    position = tl.program_id(0) * BN + tl.arange(0, BN)
-    image_group = tl.program_id(1)
-    group = image_group % G
-    out = tl.arange(0, 8 * OC)
-    channel = tl.arange(0, CI)
-    acc = tl.zeros((8 * OC, BN), tl.float32)
-    # The eight input anchors are shared by all output phases.
-    for i in range(8):
-        delta = (i // 4) * DP + (i // 2 % 2) * WP + i % 2
-        off = position + delta
+    oc = first * BM + tl.arange(0, BM)
+    lanes = tl.arange(0, BK)
+    acc = tl.zeros((BM, BN), tl.float32)
+    span = ROW_TAPS // (KH * KW) * PC
+    for block in range(ROW_TAPS * PC // BK):
+        tap = block // (span // BK)
+        dz = block % (span // BK) * BK
+        shift = (KH - 1 - tap // KW) * WP + (KW - 1 - tap % KW)
         a = tl.load(
-            W + ((i * G + group) * (8 * OC) + out[:, None]) * CI + channel[None, :]
+            W
+            + ((bank * PO + oc[:, None]) * ROW_TAPS * PC + block * BK + lanes[None, :])
         )
-        b = tl.load(X + (image_group * CI + channel[:, None]) * SP + off[None, :])
-        acc = tl.dot(a, b, acc, input_precision="ieee")
+        segment = image_phase if WINDOW else (image * DP * PC + dz) // BK
+        b = tl.load(X + ((segment * SP + shift + pos[:, None]) * BK + lanes[None, :]))
+        acc = tl.dot(a, tl.trans(b), acc, input_precision="ieee")
     tl.store(
-        Y + (image_group * 8 * OC + out[:, None]) * Q + position[None, :],
+        Y + (image_phase * PO + oc[:, None]) * Q + pos[None, :],
         acc.to(Y.dtype.element_ty),
     )
 
@@ -338,515 +513,257 @@ def _shared_phase_dot(
 @libentry()
 @triton.jit(
     do_not_specialize=[
-        "OC",
-        "PO",
-        "G",
-        "Q",
-        "OH",
-        "OW",
-        "OD",
-        "XP",
-        "XD",
-        "BIAS_STRIDE",
-    ]
-)
-def _extract_output(
-    X,
-    Bias,
-    Y,
-    OC,
-    PO,
-    G,
-    Q,
-    OH,
-    OW,
-    OD,
-    XP,
-    XD,
-    SD: tl.constexpr,
-    SH: tl.constexpr,
-    SW: tl.constexpr,
-    FD: tl.constexpr,
-    FH: tl.constexpr,
-    FW: tl.constexpr,
-    BIAS_STRIDE,
-    HAS_BIAS: tl.constexpr,
-    BR: tl.constexpr,
-    BW: tl.constexpr,
-):
-    row = tl.program_id(0) * BR + tl.arange(0, BR)
-    channel = tl.program_id(1)
-    batch_group = channel // OC
-    ch = channel % OC
-    d = row // OH
-    h = row % OH
-    w = tl.arange(0, BW)
-    valid = (d < OD)[:, None] & (w < OW)[None, :]
-    phase = ((d % SD * FH + h % SH) * FW)[:, None] + (w % SW)[None, :]
-    spatial = (d // SD * XD + h // SH * XP)[:, None] + (w // SW)[None, :]
-    value = tl.load(
-        X + ((batch_group * FD * FH * FW + phase) * PO + ch) * Q + spatial,
-        mask=valid,
-        other=0,
-    )
-    if HAS_BIAS:
-        bias = tl.load(Bias + (channel % (G * OC)) * BIAS_STRIDE)
-        value = value.to(tl.float32) + bias.to(tl.float32)
-    tl.store(
-        Y + ((channel * OD * OH + row[:, None]) * OW + w[None, :]),
-        value.to(Y.dtype.element_ty),
-        mask=valid,
-    )
-
-
-@libentry()
-@triton.jit(do_not_specialize=["ID", "OC", "PAD_OC", "GROUPS", "Q", "BIAS_STRIDE"])
-def _write_stride_two(
-    Phases,
-    Bias,
-    Output,
-    OC,
-    PAD_OC,
-    GROUPS,
-    Q,
-    ID,
-    IH: tl.constexpr,
-    IW: tl.constexpr,
-    BIAS_STRIDE,
-    HAS_BIAS: tl.constexpr,
-):
-    OD = 2 * ID - 1
-    OH: tl.constexpr = 2 * IH - 1
-    OW: tl.constexpr = 2 * IW - 1
-    od = tl.program_id(0)
-    output_channel = tl.program_id(1)
-    group_image = output_channel // OC
-    phase = od % 2 * 4
-    lane = tl.arange(0, IH * IW)
-    plane = od // 2 * (IH * IW)
-    source = Phases + ((group_image * 8 + phase) * PAD_OC + output_channel % OC) * Q
-    phase_offset = PAD_OC * Q
-    a = tl.load(source + plane + lane).reshape((IH, IW))
-    b = tl.load(source + phase_offset + plane + lane).reshape((IH, IW))
-    c = tl.load(source + 2 * phase_offset + plane + lane).reshape((IH, IW))
-    d = tl.load(source + 3 * phase_offset + plane + lane).reshape((IH, IW))
-    even = tl.interleave(a, b)
-    odd = tl.interleave(c, d)
-    if HAS_BIAS:
-        bias = tl.load(Bias + output_channel % (OC * GROUPS) * BIAS_STRIDE).to(
-            tl.float32
-        )
-        even = even.to(tl.float32) + bias
-        odd = odd.to(tl.float32) + bias
-    dest = Output + (output_channel * OD + od) * OH * OW
-    # The two stores own alternating rows in one output plane. Keeping the
-    # interleave on width avoids a second layout conversion for odd dimensions.
-    even_rows = tl.make_block_ptr(
-        dest,
-        ((OH + 1) // 2, OW),
-        (2 * OW, 1),
-        (0, 0),
-        (IH, 2 * IW),
-        (1, 0),
-    )
-    odd_rows = tl.make_block_ptr(
-        dest + OW,
-        (OH // 2, OW),
-        (2 * OW, 1),
-        (0, 0),
-        (IH, 2 * IW),
-        (1, 0),
-    )
-    tl.store(even_rows, even.to(Output.dtype.element_ty), boundary_check=(0, 1))
-    tl.store(odd_rows, odd.to(Output.dtype.element_ty), boundary_check=(0, 1))
-
-
-@libentry()
-@triton.jit(
-    do_not_specialize=[
+        "N",
+        "CI",
         "G",
         "PC",
         "PO",
         "OC",
         "SP",
         "Q",
-        "XP",
-        "XD",
-        "LD",
-        "LH",
-        "LW",
-        "OUT_VOLUME",
+        "LAST_ROWS",
+        "WP",
+        "DP",
+        "START",
+        "KD",
+        "KH",
+        "KW",
+        "SD",
+        "SH",
+        "SW",
+        "PD",
+        "PH",
+        "PW",
+        "ROW_TAPS",
+        "VOLUME",
+        "PHASES",
+        "PAGES",
+        "PAGE_SIZE",
+        "FH",
+        "FW",
     ]
 )
-def _merged_taps(
+def _phase_dot(
     X,
     W,
     Y,
+    N,
+    CI,
     G,
     PC,
     PO,
     OC,
     SP,
     Q,
-    XP,
-    XD,
-    LD,
-    LH,
-    LW,
-    PD: tl.constexpr,
-    PH: tl.constexpr,
-    PW: tl.constexpr,
-    KD: tl.constexpr,
-    KH: tl.constexpr,
-    KW: tl.constexpr,
-    TAPS: tl.constexpr,
-    PAD_TAPS: tl.constexpr,
+    LAST_ROWS,
+    WP,
+    DP,
+    START,
+    KD,
+    KH,
+    KW,
+    SD,
+    SH,
+    SW,
+    PD,
+    PH,
+    PW,
+    ROW_TAPS,
+    VOLUME,
+    PHASES,
+    PAGES,
+    PAGE_SIZE,
+    FH,
+    FW,
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
-    OUT_VOLUME,
+    MERGED: tl.constexpr,
     DIRECT: tl.constexpr,
+    BORROW: tl.constexpr,
+    FOLD: tl.constexpr,
+    SLAB: tl.constexpr,
+    WINDOW: tl.constexpr,
+    PLANAR: tl.constexpr,
+    PAGED: tl.constexpr,
 ):
-    p = tl.program_id(0) * BN + tl.arange(0, BN)
-    oc = tl.program_id(1) * BM + tl.arange(0, BM)
-    image_group = tl.program_id(2)
-    grp = image_group % G
-    r = tl.arange(0, BK)
-    acc = tl.zeros((BM, BN), tl.float32)
-    for block in range(PAD_TAPS * PC // BK):
-        k = block * BK + r
-        tap = tl.minimum(k // PC, TAPS - 1)
-        d = LD + PD - tap // (KH * KW)
-        h = LH + PH - tap // KW % KH
-        w = LW + PW - tap % KW
-        xrow = (image_group * PC + k % PC) * SP + (d * XD + h * XP + w)
-        a = tl.load(W + ((grp * PO + oc[:, None]) * PAD_TAPS * PC + k[None, :]))
-        b = tl.load(X + xrow[:, None] + p[None, :])
-        acc = tl.dot(a, b, acc, input_precision="ieee")
-    if DIRECT:
-        index = (image_group * OC + oc[:, None]) * OUT_VOLUME + p[None, :]
-        tl.store(
-            Y + index,
-            acc.to(Y.dtype.element_ty),
-            mask=(oc < OC)[:, None] & (p < OUT_VOLUME)[None, :],
-        )
-    else:
-        tl.store(
-            Y + (image_group * PO + oc[:, None]) * Q + p[None, :],
-            acc.to(Y.dtype.element_ty),
-        )
-
-
-def _axis_geometry(length, out, kernel, stride, pad):
-    phases = min(out, stride)
-    extent = triton.cdiv(out, stride)
-    shifts = [
-        (r + pad - tap) // stride
-        for r in range(phases)
-        for tap in range((r + pad) % stride, kernel, stride)
-    ]
-    if not shifts:
-        return phases, extent, 0, length, 0, False
-    low = max(0, -min(shifts))
-    high = max(shifts)
-    last = max(
-        (out - 1 - r) // stride + (r + pad - tap) // stride
-        for r in range(phases)
-        for tap in range((r + pad) % stride, kernel, stride)
-    )
-    return (
-        phases,
-        extent,
-        low,
-        max(length + low, last + low + 1),
-        high + low,
-        (min(shifts) >= 0 and last < length),
-    )
-
-
-def launch_affine(
-    input,
-    weight,
-    bias,
-    output,
-    input_shape,
-    output_shape,
-    kernel_shape,
-    stride,
-    padding,
-    groups,
-    cin,
-    cout,
-    batch,
-):
-    compact = stride == (1, 1, 1) and padding == (0, 0, 0) and bias is None
-    axes = [
-        _axis_geometry(length, out, k, s, p)
-        for length, out, k, s, p in zip(
-            input_shape, output_shape, kernel_shape, stride, padding
-        )
-    ]
-    phases, extent, low, padded_shape, high, no_padding = zip(*axes)
-    pc = triton.cdiv(cin, 16) * 16
-    po = triton.cdiv(cout, 16) * 16
-    bm, bn, bk = (32 if po % 32 == 0 else 16), 128, (32 if pc % 32 == 0 else 16)
-    if compact and cin == 16 and cout == 32 and input.dtype != torch.float32:
-        bn = 256
-    use_input = pc == cin and all(no_padding)
-    promote = (
-        use_input
-        and stride == (2, 2, 2)
-        and groups > 1
-        and cin == 16
-        and input.dtype in (torch.float16, torch.bfloat16)
-    )
-    operand_dtype = torch.float32 if promote else input.dtype
-    if compact:
-        # Right-width/height overflow wraps into the next row/plane's zero prefix.
-        # The only overflow that reaches beyond the volume uses the zero tail.
-        _, hp, wp = output_shape
-    else:
-        _, hp, wp = input_shape if use_input else padded_shape
-    dp = hp * wp
-    qd, qh, qw = extent
-    q = triton.cdiv((qd - 1) * dp + (qh - 1) * wp + qw, bn) * bn
-    last_tap = high[0] * dp + high[1] * wp + high[2]
-    taps = math.prod(kernel_shape)
-    merge = stride == (1, 1, 1) and not use_input
-    merged_k = 64
-    padded_taps = triton.cdiv(taps, merged_k // pc) * (merged_k // pc) if merge else 0
-    weight_shape = (groups, po, padded_taps, pc) if merge else (taps, groups, po, pc)
-    packed_weight = torch.empty(weight_shape, dtype=operand_dtype, device=weight.device)
-    od, oh, ow = output_shape
-    row_tile = 8
-    stride_two = (
-        stride == (2, 2, 2)
-        and padding == (1, 1, 1)
-        and tuple(kernel_shape) == (3, 3, 3)
-        and all(o == 2 * i - 1 for o, i in zip(output_shape, input_shape))
-        and all(f == 2 for f in phases)
-        and wp == input_shape[2]
-        and hp == input_shape[1]
-        and wp == triton.next_power_of_2(wp)
-        and hp == triton.next_power_of_2(hp)
-    )
-    direct = 2 if compact else 0
-    shared_phases = stride_two and use_input and cout == 8
-    raw_space = math.prod(input_shape)
-    sp = (
-        raw_space
-        if use_input and not shared_phases
-        else triton.cdiv(q + last_tap, 32) * 32
-    )
-    depth, height, width = input_shape
-    bd = min(8, triton.next_power_of_2(depth))
-    bh, bw = triton.next_power_of_2(height), triton.next_power_of_2(width)
-    halo_tiles = triton.cdiv(depth, bd)
-    check_halo_input = merge and padded_taps != taps
-    input_tiles = triton.cdiv(sp, 1024) if shared_phases else halo_tiles
-    check_finite = not stride_two or shared_phases
-    weight_flags = (
-        torch.empty(
-            (groups, (pc // 8) * (po // 4)), device=input.device, dtype=torch.int32
-        )
-        if check_finite
-        else None
-    )
-    input_flags = (
-        torch.empty(
-            (batch * groups, cin * input_tiles),
-            device=input.device,
-            dtype=torch.int32,
-        )
-        if shared_phases or check_halo_input
-        else None
-    )
-    if not use_input or shared_phases:
-        packed = torch.empty(
-            (batch, groups, pc, sp), dtype=operand_dtype, device=input.device
-        )
-    elif promote:
-        packed = torch.empty(input.shape, dtype=operand_dtype, device=input.device)
-    else:
-        packed = input
-    tmp_channels = cout if shared_phases else po
-    tmp = (
-        output
-        if compact
-        else torch.empty(
-            (batch, groups, math.prod(phases), tmp_channels, q),
-            dtype=torch.float32 if bias is not None else output.dtype,
-            device=output.device,
-        )
-    )
-    with torch_device_fn.device(input.device):
-        if shared_phases:
-            _extend_dense_input[(triton.cdiv(sp, 1024), batch * groups * cin)](
-                input,
-                packed,
-                input_flags,
-                raw_space,
-                sp,
-                1024,
-            )
-        elif not use_input:
-            _memset_kernel[(triton.cdiv(packed.numel(), 4096),)](
-                packed,
-                packed.numel(),
-                BLOCK=4096,
-            )
-            _copy_halo_interior[(halo_tiles, batch * groups * cin)](
-                input,
-                packed,
-                input_flags if check_halo_input else output,
-                depth,
-                height,
-                width,
-                *low,
-                dp,
-                wp,
-                sp,
-                cin,
-                pc,
-                bd,
-                bh,
-                bw,
-                depth % bd == 0 and height == bh and width == bw,
-                check_halo_input,
-            )
-        elif promote:
-            _cast_dense_input[(triton.cdiv(input.numel(), 4096),)](
-                input,
-                packed,
-                input.numel(),
-                4096,
-            )
-        _pack_weights[(pc // 8, po // 4, groups)](
-            weight,
-            packed_weight,
-            weight_flags if check_finite else output,
-            cin,
-            cout,
-            pc,
-            po,
-            groups,
-            taps,
-            8,
-            4,
-            triton.next_power_of_2(max(taps, padded_taps)),
-            padded_taps,
-            merge,
-            check_finite,
-        )
-        if shared_phases:
-            shared = torch.empty(
-                (8, groups, 8 * cout, cin),
-                dtype=operand_dtype,
-                device=weight.device,
-            )
-            _pack_shared_phases[(8, 8, groups)](
-                packed_weight, shared, cin, cout, po, groups
-            )
-            _shared_phase_dot[(q // bn, batch * groups)](
-                packed,
-                shared,
-                tmp,
-                cin,
-                cout,
-                groups,
-                sp,
-                q,
-                wp,
-                dp,
-                bn,
-            )
-        elif merge:
-            _merged_taps[(q // bn, po // bm, batch * groups)](
-                packed,
-                packed_weight,
-                tmp,
-                groups,
-                pc,
-                po,
-                cout,
-                sp,
-                q,
-                wp,
-                dp,
-                *low,
-                *padding,
-                *kernel_shape,
-                taps,
-                padded_taps,
-                bm,
-                bn,
-                merged_k,
-                od * oh * ow,
-                compact,
-            )
+    for tile in range(tl.program_id(0), N, tl.num_programs(0)):
+        pos = tile % (Q // BN) * BN + tl.arange(0, BN)
+        oc = tile // (Q // BN) % (PO // BM) * BM + tl.arange(0, BM)
+        image_phase = tile // ((Q // BN) * (PO // BM))
+        image = image_phase // PHASES
+        group = image % G
+        lanes = tl.arange(0, BK)
+        acc = tl.zeros((BM, BN), tl.float32)
+        if FOLD > 1:
+            bank = group * PHASES + image_phase % PHASES
+            first = tile // (Q // BN) % (PO // BM)
+            if (image_phase % PHASES == PHASES - 1) & (LAST_ROWS < FOLD):
+                _contract_bank(
+                    X,
+                    W,
+                    Y,
+                    bank,
+                    image,
+                    image_phase,
+                    first,
+                    pos,
+                    DP,
+                    PC,
+                    PO,
+                    SP,
+                    Q,
+                    WP,
+                    KH,
+                    KW,
+                    ROW_TAPS,
+                    WINDOW,
+                    BM // 2,
+                    BN,
+                    BK,
+                )
+            else:
+                _contract_bank(
+                    X,
+                    W,
+                    Y,
+                    bank,
+                    image,
+                    image_phase,
+                    first,
+                    pos,
+                    DP,
+                    PC,
+                    PO,
+                    SP,
+                    Q,
+                    WP,
+                    KH,
+                    KW,
+                    ROW_TAPS,
+                    WINDOW,
+                    BM,
+                    BN,
+                    BK,
+                )
+        elif PLANAR:
+            # Schedule both short edges before the full interior so that
+            # the first wave of work contains both clipped reductions.
+            order = image_phase % PHASES
+            out_z = tl.where(order % 2 == 0, order // 2, PHASES - 1 - order // 2)
+            # Only visit filter planes intersecting the source volume.
+            first_z = tl.maximum(0, out_z + 1 - PAGES)
+            last_z = tl.minimum(KD, out_z + 1)
+            slice_k = KH * KW * (PC // BK)
+            for block in range(first_z * slice_k, last_z * slice_k):
+                tap = block // (PC // BK)
+                shift = tap // KW % KH * WP + tap % KW
+                z = out_z - block // slice_k
+                ic = block % (PC // BK) * BK + lanes
+                a = tl.load(
+                    W
+                    + (
+                        (group * PO + oc[:, None]) * ROW_TAPS * PC
+                        + block * BK
+                        + lanes[None, :]
+                    )
+                )
+                b = tl.load(
+                    X
+                    + ((image * PAGES + z) * PC + ic[:, None]) * SP
+                    + START
+                    - shift
+                    + pos[None, :]
+                )
+                acc = tl.dot(a, b, acc, input_precision="ieee")
+        elif SLAB:
+            if PAGED:
+                page = (tile % (Q // BN) * BN) // PAGE_SIZE
+                source = image * PAGES + page
+                local_pos = pos - page * PAGE_SIZE
+            else:
+                source = image
+                local_pos = pos
+            # A single tap gives each Cube read a uniform row pitch.
+            for block in range(ROW_TAPS * PC // BK):
+                tap = block // (PC // BK)
+                ic = block % (PC // BK) * BK + lanes
+                shift = tap // (KH * KW) * DP + tap // KW % KH * WP + tap % KW
+                a = tl.load(
+                    W
+                    + (
+                        (group * PO + oc[:, None]) * ROW_TAPS * PC
+                        + block * BK
+                        + lanes[None, :]
+                    )
+                )
+                b = tl.load(
+                    X
+                    + (source * PC + ic[:, None]) * SP
+                    + START
+                    - shift
+                    + local_pos[None, :]
+                )
+                acc = tl.dot(a, b, acc, input_precision="ieee")
+        elif MERGED:
+            # Pack successive taps into K. The zero tail of each input row
+            # permits an unmasked rectangular read through the final tile.
+            for block in range(ROW_TAPS * PC // BK):
+                k = block * BK + lanes
+                tap = tl.minimum(k // PC, KD * KH * KW - 1)
+                shift = tap // (KH * KW) * DP + tap // KW % KH * WP + tap % KW
+                xrow = (image * PC + k % PC) * SP + START - shift
+                a = tl.load(
+                    W + ((group * PO + oc[:, None]) * ROW_TAPS * PC + k[None, :])
+                )
+                b = tl.load(X + xrow[:, None] + pos[None, :])
+                acc = tl.dot(a, b, acc, input_precision="ieee")
         else:
-            _affine_dot[(q // bn, po // bm, batch * groups * math.prod(phases))](
-                packed,
-                packed_weight,
-                tmp,
-                groups,
-                pc,
-                po,
-                q,
-                sp,
-                wp,
-                dp,
-                *low,
-                *stride,
-                *padding,
-                *kernel_shape,
-                *phases,
-                bm,
-                bn,
-                bk,
-                use_input,
-                direct,
-                cout,
-                od,
-                oh,
-                ow,
+            phase = image_phase % PHASES
+            rd, rh, rw = phase // (FH * FW), phase // FW % FH, phase % FW
+            fd, fh, fw = (rd + PD) % SD, (rh + PH) % SH, (rw + PW) % SW
+            td = tl.maximum(0, tl.cdiv(KD - fd, SD))
+            th = tl.maximum(0, tl.cdiv(KH - fh, SH))
+            tw = tl.maximum(0, tl.cdiv(KW - fw, SW))
+            for step in range(td * th * tw * (PC // BK)):
+                tap = step // (PC // BK)
+                kd = tap // (th * tw) * SD + fd
+                kh = tap // tw % th * SH + fh
+                kw = tap % tw * SW + fw
+                offset = (
+                    pos
+                    + (rd + PD - kd) // SD * DP
+                    + (rh + PH - kh) // SH * WP
+                    + (rw + PW - kw) // SW
+                )
+                tap_id = (kd * KH + kh) * KW + kw
+                ic = step % (PC // BK) * BK + lanes
+                a = tl.load(
+                    W + ((tap_id * G + group) * PO + oc[:, None]) * PC + ic[None, :]
+                )
+                if BORROW:
+                    ptr = X + (image * CI + ic[:, None]) * SP + offset[None, :]
+                    b = tl.load(ptr, (ic < CI)[:, None] & (offset[None, :] < SP), 0)
+                else:
+                    ptr = X + (image * PC + ic[:, None]) * SP + offset[None, :]
+                    b = tl.load(ptr)
+                acc = tl.dot(a, b, acc, input_precision="ieee")
+        if PLANAR:
+            out = (image * OC + oc[:, None]) * VOLUME + out_z * DP + pos[None, :]
+            tl.store(
+                Y + out,
+                acc.to(Y.dtype.element_ty),
+                (oc < OC)[:, None] & (pos < DP)[None, :],
             )
-        if compact:
-            return weight_flags, input_flags
-        bias_pointer = output if bias is None else bias
-        bias_stride = 0 if bias is None else bias.stride(0)
-        if stride_two:
-            _write_stride_two[(od, batch * groups * cout)](
-                tmp,
-                bias_pointer,
-                output,
-                cout,
-                tmp_channels,
-                groups,
-                q,
-                *input_shape,
-                bias_stride,
-                bias is not None,
+        elif DIRECT:
+            out = (image * OC + oc[:, None]) * VOLUME + pos[None, :]
+            tl.store(
+                Y + out,
+                acc.to(Y.dtype.element_ty),
+                (oc < OC)[:, None] & (pos < VOLUME)[None, :],
             )
-        else:
-            _extract_output[(triton.cdiv(od * oh, row_tile), batch * groups * cout)](
-                tmp,
-                bias_pointer,
-                output,
-                cout,
-                po,
-                groups,
-                q,
-                oh,
-                ow,
-                od,
-                wp,
-                dp,
-                *stride,
-                *phases,
-                bias_stride,
-                bias is not None,
-                row_tile,
-                triton.next_power_of_2(ow),
+        elif FOLD == 1:
+            tl.store(
+                Y + (image_phase * PO + oc[:, None]) * Q + pos[None, :],
+                acc.to(Y.dtype.element_ty),
             )
-    return weight_flags, input_flags
