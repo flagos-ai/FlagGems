@@ -307,3 +307,69 @@ def test_diagonal_copy_ascend_strided_copy(offset, caplog):
     if actual.numel():
         assert actual.untyped_storage().data_ptr() != inp.untyped_storage().data_ptr()
     utils.gems_assert_equal(actual, ref)
+
+
+@pytest.mark.diagonal_copy
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend storage-word copy"
+)
+@pytest.mark.parametrize(
+    "dtype,conjugate",
+    [
+        (torch.float32, False),
+        (torch.float64, False),
+        (torch.complex64, False),
+        (torch.complex64, True),
+        (torch.complex128, False),
+        (torch.complex128, True),
+    ],
+)
+@pytest.mark.parametrize("negative", [False, True])
+def test_diagonal_copy_ascend_storage_word_views(dtype, conjugate, negative):
+    """Copy the exact component bits of a sliced view, including lazy signs."""
+    parts = torch.tensor(
+        [0.0, -0.0, 1.0 + 2**-40, -4.0, float("inf"), -float("inf"), float("nan")],
+        dtype=torch.float64,
+    )
+    real = parts.repeat(2, 9, 2)
+    host = torch.complex(real, real.roll(2, -1)) if dtype.is_complex else real
+    host = host.to(dtype)
+
+    def view(x):
+        x = x[:, 1:, 1::2]
+        if conjugate:
+            x = x.conj()
+        return torch._neg_view(x) if negative else x
+
+    inp = view(host.to(flag_gems.device))
+    assert inp.is_conj() == conjugate and inp.is_neg() == negative
+    ref = torch.diagonal_copy(view(host), -1, -2, -1)
+    actual = flag_gems.diagonal_copy(inp, -1, -2, -1)
+    assert actual.shape == ref.shape and actual.dtype == ref.dtype
+    assert actual.stride() == ref.stride() and actual.is_contiguous()
+    assert not actual.is_conj() and not actual.is_neg()
+    assert actual.untyped_storage().data_ptr() != inp.untyped_storage().data_ptr()
+    utils.gems_assert_equal(actual.cpu().view(torch.uint8), ref.view(torch.uint8))
+
+
+@pytest.mark.diagonal_copy
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend DMA tiling")
+@pytest.mark.parametrize(
+    "shape,args",
+    [
+        ((37, 43, 40), ()),
+        ((641, 653), ()),
+        ((47, 27, 105), (0, 0, 2)),
+        ((8193, 11, 13), (-1, 1, 2)),
+        ((21, 23, 8193), ()),
+    ],
+)
+def test_diagonal_copy_ascend_grid_stride(shape, args):
+    """Exercise default axes, column splitting and non-aligned row tails."""
+    host = torch.arange(torch.Size(shape).numel(), dtype=torch.float32).reshape(shape)
+    inp = host.to(flag_gems.device)
+    ref = torch.diagonal_copy(host, *args)
+    actual = flag_gems.diagonal_copy(inp, *args)
+    assert actual.stride() == ref.stride()
+    assert actual.untyped_storage().data_ptr() != inp.untyped_storage().data_ptr()
+    utils.gems_assert_equal(actual, ref)
