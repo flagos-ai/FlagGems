@@ -248,7 +248,7 @@ def ceil_(A):
 
 
 def ceil_out(A, *, out=None):
-    logger.debug("GEMS_ENFLAME CEIL_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 CEIL_OUT")
     if out is None:
         return ceil(A)
     if (

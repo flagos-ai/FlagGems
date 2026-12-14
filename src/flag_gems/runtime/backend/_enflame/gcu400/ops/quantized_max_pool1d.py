@@ -616,7 +616,7 @@ def quantized_max_pool1d_out(
     *,
     out=None,
 ):
-    logger.debug("GEMS_ENFLAME QUANTIZED_MAX_POOL1D_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 QUANTIZED_MAX_POOL1D_OUT")
 
     if out is None:
         return quantized_max_pool1d(

@@ -47,5 +47,5 @@ def not_equal_func_scalar(x, y):
 
 
 def not_equal_scalar(A, B):
-    logger.debug("GEMS_ENFLAME NOT_EQUAL_SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU400 NOT_EQUAL_SCALAR")
     return not_equal_func_scalar(A, B)

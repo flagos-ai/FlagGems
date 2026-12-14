@@ -133,7 +133,7 @@ def sobol_scramble_kernel(
 
 def _sobol_engine_scramble_(sobolstate, ltm, dimension):
     """Owen scrambling of the Sobol state (per-slot GF(2) bit transform, in place)."""
-    logger.debug("GEMS_ENFLAME _SOBOL_ENGINE_SCRAMBLE_")
+    logger.debug("GEMS_ENFLAME_GCU400 _SOBOL_ENGINE_SCRAMBLE_")
 
     assert (
         sobolstate.dtype == torch.long

@@ -137,7 +137,7 @@ def addbmm_kernel(
 
 
 def _addbmm_impl(bias, batch1, batch2, beta=1.0, alpha=1.0):
-    logger.debug("GEMS_ENFLAME ADDBMM")
+    logger.debug("GEMS_ENFLAME_GCU400 ADDBMM")
 
     assert batch1.ndim == 3 and batch2.ndim == 3, "batch1 and batch2 must be 3D"
     assert bias.ndim == 2, "bias must be 2D"
@@ -403,7 +403,7 @@ def addbmm_backward(
     alpha=1.0,
     needs_input_grad=(True, True, True),
 ):
-    logger.debug("GEMS_ENFLAME ADDBMM_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 ADDBMM_BACKWARD")
     if grad_output.device != batch1.device or grad_output.device != batch2.device:
         raise ValueError("addbmm_backward inputs must be on one device")
     if grad_output.dtype != batch1.dtype or grad_output.dtype != batch2.dtype:
