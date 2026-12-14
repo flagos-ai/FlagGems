@@ -33,7 +33,9 @@ jobs:
     # Runs on GitHub-hosted ubuntu-latest: this job only computes metadata via
     # the GitHub API and git (changed files, PR labels, backend matrix), needs
     # no self-hosted hardware, and avoids the injected-proxy environment where
-    # wait-for-triage's octokit cannot tunnel HTTPS to api.github.com. Downstream
+    # octokit cannot tunnel HTTPS to api.github.com. It must not wait for the
+    # triage workflow: that queues on ubuntu-latest and can take longer than any
+    # sane timeout, so gate labels are computed locally (see get-labels). Downstream
     # jobs are unaffected — needs/runs-on are decoupled, so they still schedule
     # onto the self-hosted runners (nvidia-a100-0, h20, cpu-runner).
     runs-on: ubuntu-latest
@@ -48,50 +50,6 @@ jobs:
     steps:
       - id: changed-files
         uses: tj-actions/changed-files@9426d40962ed5378910ee2e21d5f8c6fcbf2dd96  # v47.0.6
-      - id: wait-for-triage
-        if: github.event_name == 'pull_request'
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
-        env:
-          CHANGED_FILES: ${{ steps.changed-files.outputs.all_changed_files }}
-        with:
-          script: |
-            const changed = (process.env.CHANGED_FILES || "").split(/\s+/).filter(Boolean);
-            if (changed.length && changed.every(path => path.startsWith(".github/"))) {
-              core.info("Workflow-only change: no operator labels are needed.");
-              return;
-            }
-            const sha = context.payload.pull_request.head.sha;
-            const title = `Triage ${sha}`;
-            for (let attempt = 0; attempt < 60; attempt++) {
-              const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                workflow_id: "triage.yaml",
-                event: "workflow_run",
-                created: `>=${new Date(Date.now() - 6 * 60 * 60 * 1000).toISOString()}`,
-                per_page: 100,
-              });
-              // workflow_run uses the default-branch head_sha. The trusted workflow's
-              // run-name carries the originating PR commit instead.
-              const run = runs.find(item => item.display_title === title);
-              if (run && run.status === "completed") {
-                const {data} = await github.rest.actions.listJobsForWorkflowRun({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  run_id: run.id,
-                  per_page: 100,
-                });
-                const triage = data.jobs.find(job => job.name === "triage");
-                if (run.conclusion !== "success" || !triage || triage.conclusion !== "success") {
-                  core.setFailed(`Triage for ${sha} did not succeed: workflow=${run.conclusion}, job=${triage?.conclusion}`);
-                } else {
-                  core.info(`Triage completed: ${run.html_url}`);
-                }
-                return;
-              }
-              if (attempt < 59) await new Promise(resolve => setTimeout(resolve, 10000));
-            }
-            core.setFailed(`Timed out waiting for triage of PR commit ${sha}`);
       - id: get-pr-id
         shell: bash
         run: |
@@ -105,8 +63,31 @@ jobs:
           # NOTE: Preserve these line for debugging's purpose
           echo "PR_ID: ${PR_ID}"
 
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          sparse-checkout: |
+            .github/backends.json
+            src/flag_gems/backends.yaml
+          sparse-checkout-cone-mode: false
+
+      # Trusted copy of the base branch. Gate labels are computed from its
+      # labeler.yml so a PR cannot change its own gating. Must come after the
+      # main checkout, which would otherwise `git clean` this directory.
+      - name: Checkout base branch labeler config
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base-trusted
+          sparse-checkout: |
+            .github/labeler.yml
+            .github/scripts/compute_labels.cjs
+          sparse-checkout-cone-mode: false
+
       - id: get-labels
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
+        env:
+          CHANGED_FILES: ${{ steps.changed-files.outputs.all_changed_files }}
         with:
           script: |
             // Determine if the event is a pull request
@@ -115,6 +96,15 @@ jobs:
               return "";
             }
 
+            // Labels the triage workflow would assign, computed locally from the
+            // base branch's labeler.yml instead of waiting for that workflow.
+            // Manually added labels (e.g. vendor labels) are read from the PR.
+            const fs = require('fs');
+            const root = `${process.env.GITHUB_WORKSPACE}/base-trusted/.github`;
+            const {computeLabels} = require(`${root}/scripts/compute_labels.cjs`);
+            const changed = (process.env.CHANGED_FILES || "").split(/\s+/).filter(Boolean);
+            const computed = computeLabels(fs.readFileSync(`${root}/labeler.yml`, 'utf8'), changed);
+
             const prNumber = context.payload.pull_request.number;
             const { data: labels } = await github.rest.issues.listLabelsOnIssue({
               owner: context.repo.owner,
@@ -122,15 +112,10 @@ jobs:
               issue_number: prNumber,
             });
 
-            console.log('Labels:', labels.map(label => label.name));
-            return JSON.stringify(labels.map(label => label.name));
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          sparse-checkout: |
-            .github/backends.json
-            src/flag_gems/backends.yaml
-          sparse-checkout-cone-mode: false
+            const names = [...new Set([...computed, ...labels.map(label => label.name)])];
+            console.log('Computed labels:', computed);
+            console.log('Labels:', names);
+            return JSON.stringify(names);
 
       - id: build-backend-matrix
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
