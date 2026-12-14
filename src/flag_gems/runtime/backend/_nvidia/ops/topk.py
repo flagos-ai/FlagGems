@@ -28,7 +28,8 @@ _devices = frozenset(
 
 
 def topk(x, k, dim=-1, largest=True, sorted=True):
-    logger.debug("GEMS_NVIDIA TOPK")
+    if not torch.compiler.is_compiling():
+        logger.debug("GEMS_NVIDIA TOPK")
     if (
         x.dtype in (torch.float32, torch.bfloat16)
         and x.ndim
