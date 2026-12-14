@@ -127,6 +127,7 @@ def moveaxis(self: torch.Tensor, source, destination) -> torch.Tensor:
     permutation machinery and go straight to ``as_strided`` with identical
     validation order and error messages.
     """
+    logger.debug("GEMS_ENFLAME_GCU400 MOVEAXIS")
     if type(source) is int:
         if type(destination) is not int:
             return _moveaxis_view(self, source, destination)

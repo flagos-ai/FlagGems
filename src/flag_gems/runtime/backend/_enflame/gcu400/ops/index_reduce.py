@@ -672,7 +672,7 @@ def _restore_dim(out, inp, dim):
 
 
 def index_reduce_(inp, dim, index, source, reduce, *, include_self=True):
-    logger.debug("GEMS_ENFLAME INDEX_REDUCE_")
+    logger.debug("GEMS_ENFLAME_GCU400 INDEX_REDUCE_")
     return _index_reduce_impl(
         inp,
         dim,
@@ -1062,7 +1062,7 @@ def _index_reduce_out(
 
 
 def index_reduce(inp, dim, index, source, reduce, *, include_self=True):
-    logger.debug("GEMS_ENFLAME INDEX_REDUCE")
+    logger.debug("GEMS_ENFLAME_GCU400 INDEX_REDUCE")
     return IndexReduceOpFunction.apply(inp, dim, index, source, reduce, include_self)
 
 

@@ -262,7 +262,7 @@ def _geq_pair_run(A, B, out, inplace=False):
 
 
 def greater_equal(A, B):
-    logger.debug("GEMS_ENFLAME GREATER_EQUAL")
+    logger.debug("GEMS_ENFLAME_GCU400 GREATER_EQUAL")
     if (
         A.dtype == B.dtype
         and A.dtype in _FLOAT_DTYPES
@@ -298,7 +298,7 @@ def greater_equal_scalar(A, B):
 
 
 def greater_equal_(A, B):
-    logger.debug("GEMS_ENFLAME GREATER_EQUAL_")
+    logger.debug("GEMS_ENFLAME_GCU400 GREATER_EQUAL_")
     if not isinstance(B, torch.Tensor):
         # aten dispatches ``Tensor.greater_equal_(scalar)`` onto the Tensor
         # overload, so B can arrive as a Python number. Compare through the

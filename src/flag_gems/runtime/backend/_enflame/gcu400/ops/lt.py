@@ -160,7 +160,7 @@ def _lt_cmp_run(A, B, out):
 
 
 def lt(A, B):
-    logger.debug("GEMS_ENFLAME LT")
+    logger.debug("GEMS_ENFLAME_GCU400 LT")
     if (
         A.numel() >= _SMALL_N
         and A.device == B.device

@@ -483,6 +483,7 @@ _pad_func = PadFunction()
 
 
 def pad(self, pad, mode="constant", value=None):
+    logger.debug("GEMS_ENFLAME_GCU400 PAD")
     if mode == "constant" and (
         self.ndim == 0
         or not self.dtype.is_floating_point
@@ -495,7 +496,6 @@ def pad(self, pad, mode="constant", value=None):
         from flag_gems.ops.pad import pad as common_pad
 
         return common_pad(self, pad, mode, value)
-    logger.debug("GEMS_ENFLAME CONSTANT_PAD_ND")
 
     ndim = self.ndim
 

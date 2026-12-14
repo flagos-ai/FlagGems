@@ -1017,7 +1017,7 @@ def mkldnn_rnn_layer(
     (``batch_sizes``), ``batch_first`` and non-LSTM ``mode`` all raise
     ``NotImplementedError``.
     """
-    logger.debug("GEMS_ENFLAME MKLDNN_RNN_LAYER")
+    logger.debug("GEMS_ENFLAME_GCU400 MKLDNN_RNN_LAYER")
 
     if mode != 2:
         raise NotImplementedError("GEMS MKLDNN_RNN_LAYER only supports LSTM (mode=2)")

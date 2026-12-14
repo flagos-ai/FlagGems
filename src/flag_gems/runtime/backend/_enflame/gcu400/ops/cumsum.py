@@ -548,7 +548,7 @@ def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
 
 
 def cumsum(inp, dim=1, *, dtype=None):
-    logger.debug("GEMS_ENFLAME CUMSUM")
+    logger.debug("GEMS_ENFLAME_GCU400 CUMSUM")
     return cumsum_wrapper(inp, dim, dtype)
 
 

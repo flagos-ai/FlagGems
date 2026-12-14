@@ -490,7 +490,7 @@ _pad_func = PadFunction()
 
 
 def pad(self, pad, mode="constant", value=None):
-    logger.debug("GEMS CONSTANT_PAD_ND")
+    logger.debug("GEMS PAD")
 
     ndim = self.ndim
     if len(pad) % 2 or len(pad) > 2 * ndim:

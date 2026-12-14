@@ -534,7 +534,7 @@ def _check_same_device(self, index, source, out=None):
 
 
 def put(self, index, source, accumulate=False):
-    logger.debug("GEMS_ENFLAME PUT")
+    logger.debug("GEMS_ENFLAME_GCU400 PUT")
     _check_same_device(self, index, source)
 
     # `empty_like` mirrors `self`'s layout when `self` is dense and falls back to

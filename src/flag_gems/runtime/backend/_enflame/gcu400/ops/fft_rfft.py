@@ -487,7 +487,7 @@ def fft_rfft(self, n=None, dim=-1, norm=None):
     # ``aten::fft_rfft(Tensor self, SymInt? n=None, int dim=-1, str? norm=None)``
     # defaults every argument but ``self``, so ``torch.fft.rfft(x)`` only binds
     # if the defaults are mirrored here.
-    logger.debug("GEMS_ENFLAME FFT_RFFT")
+    logger.debug("GEMS_ENFLAME_GCU400 FFT_RFFT")
     x = self
     if not isinstance(x, torch.Tensor):
         x = torch.as_tensor(x)

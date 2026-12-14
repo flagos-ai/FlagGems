@@ -563,6 +563,7 @@ def _constant_pad_int64(self, pad, value):
 
 
 def pad(self, pad, mode="constant", value=None):
+    logger.debug("GEMS_KUNLUNXIN PAD")
     if mode == "constant" and self.dtype == torch.int64 and self.ndim > 0:
         return _constant_pad_int64(self, pad, value)
     if mode == "constant" and (
@@ -577,7 +578,6 @@ def pad(self, pad, mode="constant", value=None):
         from flag_gems.ops.pad import pad as common_pad
 
         return common_pad(self, pad, mode, value)
-    logger.debug("GEMS_KUNLUNXIN CONSTANT_PAD_ND")
 
     ndim = self.ndim
 

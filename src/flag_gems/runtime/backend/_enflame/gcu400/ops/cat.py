@@ -438,6 +438,7 @@ class CatFunction(torch.autograd.Function):
 def cat(
     A: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]], dim: int = 0
 ) -> torch.Tensor:
+    logger.debug("GEMS_ENFLAME_GCU400 CAT")
     tensors = tuple(A)
     if torch.is_grad_enabled() and any(x.requires_grad for x in tensors):
         return CatFunction.apply(dim, *tensors)
