@@ -16,9 +16,6 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.fused_moving_avg_obs_fq_helper_backward import (
-    fused_moving_avg_obs_fq_helper_backward,
-)
 
 from . import accuracy_utils as utils
 
@@ -137,7 +134,7 @@ def test_fused_moving_avg_obs_fq_helper_backward_native_ref(shape):
     ref_grad, _ = _native_autograd_ref(x, go, observer_on=0, fake_quant_on=1)
 
     scale, zero_point = _qparams(0.003921568859368563, 127)
-    res_grad, dummy = fused_moving_avg_obs_fq_helper_backward(
+    res_grad, dummy = flag_gems.fused_moving_avg_obs_fq_helper_backward(
         go, x, scale, zero_point, 0, 255, True, True
     )
     utils.gems_assert_close(res_grad, ref_grad, torch.float32)
@@ -154,7 +151,7 @@ def test_fused_moving_avg_obs_fq_helper_backward(dtype, shape):
     scale, zero_point = _qparams(0.004, 120)
     ref_grad, _ = _formula_ref(x, go, scale, zero_point, 0, 255)
 
-    res_grad, dummy = fused_moving_avg_obs_fq_helper_backward(
+    res_grad, dummy = flag_gems.fused_moving_avg_obs_fq_helper_backward(
         go, x, scale, zero_point, 0, 255, True, True
     )
     utils.gems_assert_close(res_grad, ref_grad, dtype)
@@ -174,7 +171,7 @@ def test_fused_moving_avg_obs_fq_helper_backward_per_channel(dtype):
     zero_point = torch.arange(n, dtype=torch.int32, device=flag_gems.device) * 10
     ref_grad, _ = _formula_ref(x, go, scale, zero_point, 0, 255)
 
-    res_grad, _ = fused_moving_avg_obs_fq_helper_backward(
+    res_grad, _ = flag_gems.fused_moving_avg_obs_fq_helper_backward(
         go, x, scale, zero_point, 0, 255, True, True
     )
     utils.gems_assert_close(res_grad, ref_grad, dtype)
@@ -197,7 +194,7 @@ def test_fused_moving_avg_obs_fq_helper_backward_fq_switch(fq):
     )
 
     scale, zero_point = _qparams(0.5 / 127.5, 127)
-    res_grad, _ = fused_moving_avg_obs_fq_helper_backward(
+    res_grad, _ = flag_gems.fused_moving_avg_obs_fq_helper_backward(
         go, x, scale, zero_point, 0, 255, fq, True
     )
     utils.gems_assert_close(res_grad, ref_grad, torch.float32)
@@ -216,7 +213,7 @@ def test_fused_moving_avg_obs_fq_helper_backward_mask_parts():
 
     scale = torch.full((1,), 1 / 255, dtype=torch.float32, device=dev)
     zero_point = torch.full((1,), 127, dtype=torch.int32, device=dev)
-    res_grad, _ = fused_moving_avg_obs_fq_helper_backward(
+    res_grad, _ = flag_gems.fused_moving_avg_obs_fq_helper_backward(
         go, x, scale, zero_point, 0, 255, True, True
     )
     utils.gems_assert_close(res_grad, ref_grad, torch.float32, equal_nan=True)
@@ -240,7 +237,7 @@ def test_fused_moving_avg_obs_fq_helper_backward_mask_extremes(dtype):
     zero_point = torch.zeros(1, dtype=torch.int32, device=flag_gems.device)
 
     # All-ones mask: range wide enough for every element; gradient identical.
-    res_grad, _ = fused_moving_avg_obs_fq_helper_backward(
+    res_grad, _ = flag_gems.fused_moving_avg_obs_fq_helper_backward(
         go, x, scale, zero_point, -1000, 1000, True, True
     )
     assert torch.equal(res_grad, go)
@@ -248,7 +245,7 @@ def test_fused_moving_avg_obs_fq_helper_backward_mask_extremes(dtype):
     # All-zero mask: the quantized range [qmax, qmin] sits far away from
     # round(x / 1.0) + 0 for every element.
     ref_grad, _ = _formula_ref(x, go, scale, zero_point, 900, 901)
-    res_grad0, _ = fused_moving_avg_obs_fq_helper_backward(
+    res_grad0, _ = flag_gems.fused_moving_avg_obs_fq_helper_backward(
         go, x, scale, zero_point, 900, 901, True, True
     )
     utils.gems_assert_close(res_grad0, ref_grad, dtype)
@@ -267,7 +264,7 @@ def test_fused_moving_avg_obs_fq_helper_backward_symmetric():
     # (asymmetric branch: scale = 1/255, zero_point clamps to qmin=0).
     scale = torch.full((1,), 1 / 255, dtype=torch.float32, device=flag_gems.device)
     zero_point = torch.full((1,), 0, dtype=torch.int32, device=flag_gems.device)
-    res_grad, _ = fused_moving_avg_obs_fq_helper_backward(
+    res_grad, _ = flag_gems.fused_moving_avg_obs_fq_helper_backward(
         go, x, scale, zero_point, -128, 127, True, True
     )
     utils.gems_assert_close(res_grad, ref_grad, torch.float32)
@@ -285,7 +282,7 @@ def test_fused_moving_avg_obs_fq_helper_backward_non_contiguous(dtype):
     zero_point = torch.full((1,), 120, dtype=torch.int32, device=flag_gems.device)
     ref_grad, _ = _formula_ref(base, go_base, scale, zero_point, 0, 255)
 
-    res_grad, _ = fused_moving_avg_obs_fq_helper_backward(
+    res_grad, _ = flag_gems.fused_moving_avg_obs_fq_helper_backward(
         go, x, scale, zero_point, 0, 255, True, True
     )
     utils.gems_assert_close(res_grad, ref_grad.t(), dtype)
@@ -300,7 +297,7 @@ def test_fused_moving_avg_obs_fq_helper_backward_empty():
     go = torch.empty(0, dtype=torch.float32, device=dev)
     scale = torch.ones(1, dtype=torch.float32, device=dev)
     zero_point = torch.zeros(1, dtype=torch.int32, device=dev)
-    res_grad, dummy = fused_moving_avg_obs_fq_helper_backward(
+    res_grad, dummy = flag_gems.fused_moving_avg_obs_fq_helper_backward(
         go, x, scale, zero_point, 0, 255, True, True
     )
     assert res_grad.shape == (0,)
@@ -315,7 +312,7 @@ def test_fused_moving_avg_obs_fq_helper_backward_0d(dtype):
     go = torch.tensor(2.0, dtype=torch.float32, device=flag_gems.device)
     scale = torch.full((), 1.0, dtype=torch.float32, device=flag_gems.device)
     zero_point = torch.zeros((), dtype=torch.int32, device=flag_gems.device)
-    res_grad, _ = fused_moving_avg_obs_fq_helper_backward(
+    res_grad, _ = flag_gems.fused_moving_avg_obs_fq_helper_backward(
         go, x, scale, zero_point, 0, 255, True, True
     )
     # 0.3 in range -> gradient passes.
@@ -323,7 +320,7 @@ def test_fused_moving_avg_obs_fq_helper_backward_0d(dtype):
 
     # An out-of-range element (q = 1e6 > qmax) receives zero gradient.
     x_out = torch.tensor(1e6, dtype=torch.float32, device=flag_gems.device)
-    res_out, _ = fused_moving_avg_obs_fq_helper_backward(
+    res_out, _ = flag_gems.fused_moving_avg_obs_fq_helper_backward(
         go, x_out, scale, zero_point, 0, 255, True, True
     )
     assert res_out.item() == 0.0
@@ -350,7 +347,7 @@ def test_fused_moving_avg_obs_fq_helper_backward_boundary():
         (1,), 0.06666667014360428, dtype=torch.float32, device=flag_gems.device
     )
     zero_point = torch.full((1,), 0, dtype=torch.int32, device=flag_gems.device)
-    res_grad, _ = fused_moving_avg_obs_fq_helper_backward(
+    res_grad, _ = flag_gems.fused_moving_avg_obs_fq_helper_backward(
         go, x, scale, zero_point, -8, 7, True, True
     )
     utils.gems_assert_close(res_grad, ref_grad, torch.float32)
@@ -365,7 +362,7 @@ def test_fused_moving_avg_obs_fq_helper_backward_mismatched_qparams_rejected():
     bad_scale = torch.ones(3, dtype=torch.float32, device=dev)
     bad_zp = torch.zeros(3, dtype=torch.int32, device=dev)
     with pytest.raises(RuntimeError):
-        fused_moving_avg_obs_fq_helper_backward(
+        flag_gems.fused_moving_avg_obs_fq_helper_backward(
             go, x, bad_scale, bad_zp, 0, 255, True, True
         )
 
@@ -379,7 +376,7 @@ def test_fused_moving_avg_obs_fq_helper_backward_int_rejected():
     scale = torch.ones(1, dtype=torch.float32, device=dev)
     zero_point = torch.zeros(1, dtype=torch.int32, device=dev)
     with pytest.raises(RuntimeError):
-        fused_moving_avg_obs_fq_helper_backward(
+        flag_gems.fused_moving_avg_obs_fq_helper_backward(
             go, x, scale, zero_point, 0, 255, True, True
         )
 
@@ -414,7 +411,7 @@ def test_fused_moving_avg_obs_fq_helper_backward_updated_qparams():
 
     scale = scale.to(flag_gems.device)
     zero_point = zero_point.to(flag_gems.device)
-    res_grad, _ = fused_moving_avg_obs_fq_helper_backward(
+    res_grad, _ = flag_gems.fused_moving_avg_obs_fq_helper_backward(
         go32, x32, scale, zero_point, 0, 255, True, True
     )
     utils.gems_assert_close(res_grad, ref_grad, torch.float32)
@@ -458,7 +455,7 @@ def test_fused_moving_avg_obs_fq_helper_backward_fp64_full_precision(per_channel
     scale = torch.full((n,), 1 / 255, dtype=torch.float32, device=dev)
     zero_point = torch.full((n,), 127, dtype=torch.int32, device=dev)
 
-    res_grad, dummy = fused_moving_avg_obs_fq_helper_backward(
+    res_grad, dummy = flag_gems.fused_moving_avg_obs_fq_helper_backward(
         go, x, scale, zero_point, 0, 255, True, True
     )
     assert res_grad.dtype == torch.float64

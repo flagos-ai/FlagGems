@@ -17,9 +17,7 @@ import math
 import pytest
 import torch
 
-from flag_gems.ops.fused_moving_avg_obs_fq_helper_backward import (
-    fused_moving_avg_obs_fq_helper_backward,
-)
+import flag_gems
 
 from . import base, consts
 
@@ -90,7 +88,7 @@ def test_fused_moving_avg_obs_fq_helper_backward():
     bench = FusedMovingAvgObsFqHelperBackwardBenchmark(
         op_name="fused_moving_avg_obs_fq_helper_backward",
         torch_op=_torch_backward,
-        gems_op=fused_moving_avg_obs_fq_helper_backward,
+        gems_op=flag_gems.fused_moving_avg_obs_fq_helper_backward,
         input_fn=fused_moving_avg_obs_fq_helper_backward_input_fn,
         dtypes=consts.FLOAT_DTYPES,
     )
