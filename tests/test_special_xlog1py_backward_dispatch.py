@@ -25,13 +25,14 @@ def test_special_xlog1py_torch_dispatch_and_cpu_isolation():
     native_cpu_out = torch.special.xlog1py(cpu_x, cpu_y)
     native_cpu_grad_fn = type(native_cpu_out.grad_fn)
     out_grad = torch.tensor([1.0, -2.0, 0.5])
-    expected_grads = torch.autograd.grad(
-        native_cpu_out, (cpu_x, cpu_y), out_grad
-    )
+    expected_grads = torch.autograd.grad(native_cpu_out, (cpu_x, cpu_y), out_grad)
 
     gems_x = cpu_x.detach().to(flag_gems.device).requires_grad_()
     gems_y = cpu_y.detach().to(flag_gems.device).requires_grad_()
-    with flag_gems.use_gems(include=["special_xlog1py"]):
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
+    try:
+        flag_gems.only_enable(lib=lib, include=["special_xlog1py"])
         out = torch.special.xlog1py(gems_x, gems_y)
         assert type(out.grad_fn).__name__ == "_SpecialXlog1PyBackward"
         actual_grads = torch.autograd.grad(
@@ -45,3 +46,6 @@ def test_special_xlog1py_torch_dispatch_and_cpu_isolation():
         cpu_grads = torch.autograd.grad(cpu_out, (cpu_x, cpu_y), out_grad)
         for actual, expected in zip(cpu_grads, expected_grads):
             torch.testing.assert_close(actual, expected)
+    finally:
+        flag_gems.current_work_registrar = previous_registrar
+        lib._destroy()
