@@ -1569,7 +1569,7 @@ def flash_attention_backward(
     window_size_left=None,
     window_size_right=None,
 ):
-    logger.debug("GEMS_ENFLAME FLASH_ATTENTION_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 FLASH_ATTENTION_BACKWARD")
     is_dropout = dropout_p > 0.0
     rng_tuple = _parse_rng_state(rng_state, unused) if is_dropout else None
     wl = -1 if window_size_left is None else int(window_size_left)

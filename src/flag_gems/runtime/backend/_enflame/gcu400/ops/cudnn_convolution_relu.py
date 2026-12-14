@@ -743,7 +743,7 @@ def cudnn_convolution_relu(
     Returns:
         Output tensor of shape (N, C_out, *out_spatial_dims)
     """
-    logger.debug("GEMS_ENFLAME CUDNN_CONVOLUTION_RELU")
+    logger.debug("GEMS_ENFLAME_GCU400 CUDNN_CONVOLUTION_RELU")
     _check_dtype(input)
 
     if _should_compute_in_fp32(input, weight, bias, stride, padding, dilation, groups):

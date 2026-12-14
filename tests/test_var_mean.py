@@ -102,38 +102,25 @@ def test_operator_contract_var_mean_strided_fp64(dim):
     for got, ref in zip(actual, expected):
         assert got.shape == ref.shape
         assert got.dtype == ref.dtype == torch.float64
-        # The shared close helper fixes FP64 rtol at 1e-7.
-        close = torch.isclose(got.cpu(), ref, rtol=1e-5, atol=1e-5, equal_nan=True)
-        utils.gems_assert_equal(close, torch.ones_like(close))
+        utils.gems_assert_close(
+            got.cpu(),
+            ref,
+            torch.float64,
+            equal_nan=True,
+            torch_tolerances=(1e-5, 1e-5),
+        )
 
 
 @pytest.mark.var_mean
 @pytest.mark.parametrize("size", [1, 1025, 4097])
-def test_var_mean_welford_empty_partial_identity(size, monkeypatch):
+def test_var_mean_welford_empty_partial_identity(size, dispatch_through_gems):
     # The square of this finite value overflows FP32. The variance
     # of a constant input is still zero, including a padded final partial.
     source = torch.full((size,), float(2**70), dtype=torch.float32)
     expected = torch.ops.aten.var_mean.correction(source, correction=0)
     x = source.to(flag_gems.device)
-    original = flag_gems.var_mean
-    calls = []
-
-    def observed(*args, **kwargs):
-        calls.append(True)
-        return original(*args, **kwargs)
-
-    observed.__name__ = original.__name__
-    monkeypatch.setattr(flag_gems, "var_mean", observed)
-    lib = torch.library.Library("aten", "IMPL")
-    previous_registrar = flag_gems.current_work_registrar
-    try:
-        flag_gems.only_enable(lib=lib, include=["var_mean"])
-        assert "var_mean.correction" in flag_gems.all_registered_keys()
+    with dispatch_through_gems("var_mean", "var_mean.correction"):
         actual = torch.ops.aten.var_mean.correction(x, correction=0)
-    finally:
-        lib._destroy()
-        flag_gems.current_work_registrar = previous_registrar
-    assert calls == [True]
     for got, ref in zip(actual, expected):
         utils.gems_assert_equal(got, ref)
 

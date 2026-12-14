@@ -111,39 +111,25 @@ def test_operator_contract_std_strided_fp64(dim):
     actual = flag_gems.std(x, dim=dim, keepdim=True)
     assert actual.shape == expected.shape
     assert actual.dtype == expected.dtype == torch.float64
-    # The shared close helper fixes FP64 rtol at 1e-7. Keep this case's
-    # original explicit 1e-5 relative and absolute error bound.
-    close = torch.isclose(actual.cpu(), expected, rtol=1e-5, atol=1e-5, equal_nan=True)
-    utils.gems_assert_equal(close, torch.ones_like(close))
+    utils.gems_assert_close(
+        actual.cpu(),
+        expected,
+        torch.float64,
+        equal_nan=True,
+        torch_tolerances=(1e-5, 1e-5),
+    )
 
 
 @pytest.mark.std
 @pytest.mark.parametrize("size", [1, 1025, 4097])
-def test_std_welford_empty_partial_identity(size, monkeypatch):
+def test_std_welford_empty_partial_identity(size, dispatch_through_gems):
     # The square of this finite value overflows FP32. The variance
     # of a constant input is still zero, including a padded final partial.
     source = torch.full((size,), float(2**70), dtype=torch.float32)
     expected = torch.ops.aten.std.correction(source, correction=0)
     x = source.to(flag_gems.device)
-    original = flag_gems.std
-    calls = []
-
-    def observed(*args, **kwargs):
-        calls.append(True)
-        return original(*args, **kwargs)
-
-    observed.__name__ = original.__name__
-    monkeypatch.setattr(flag_gems, "std", observed)
-    lib = torch.library.Library("aten", "IMPL")
-    previous_registrar = flag_gems.current_work_registrar
-    try:
-        flag_gems.only_enable(lib=lib, include=["std"])
-        assert "std.correction" in flag_gems.all_registered_keys()
+    with dispatch_through_gems("std", "std.correction"):
         actual = torch.ops.aten.std.correction(x, correction=0)
-    finally:
-        lib._destroy()
-        flag_gems.current_work_registrar = previous_registrar
-    assert calls == [True]
     utils.gems_assert_equal(actual, expected)
 
 

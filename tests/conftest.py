@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import sys
+from contextlib import contextmanager
 from datetime import datetime
 
 import pytest
@@ -55,6 +56,37 @@ device = flag_gems.device
 
 TIMESTAMP = datetime.now().strftime("%Y%m%d_%H%M%S")
 REPORT_FILE = "accuracy_result.json"
+
+
+@pytest.fixture
+def dispatch_through_gems(monkeypatch):
+    """Assert a single call through the requested registered ATen overload."""
+
+    @contextmanager
+    def registered(op_name, overload):
+        original = getattr(flag_gems, op_name)
+        calls = 0
+
+        def observed(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return original(*args, **kwargs)
+
+        observed.__name__ = original.__name__
+        with monkeypatch.context() as patch:
+            patch.setattr(flag_gems, op_name, observed)
+            lib = torch.library.Library("aten", "IMPL")
+            previous_registrar = flag_gems.current_work_registrar
+            try:
+                flag_gems.only_enable(lib=lib, include=[op_name])
+                assert overload in flag_gems.all_registered_keys()
+                yield
+                assert calls == 1
+            finally:
+                lib._destroy()
+                flag_gems.current_work_registrar = previous_registrar
+
+    return registered
 
 
 def pytest_addoption(parser):

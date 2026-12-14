@@ -46,7 +46,7 @@ def eq(A, B):
             B = B.to(A.device)
         else:
             A = A.to(B.device)
-    logger.debug("GEMS_ENFLAME EQ")
+    logger.debug("GEMS_ENFLAME_GCU300 EQ")
     if _is_float64_scalar(A, B):
         dev = A.device
         return torch.eq(A.cpu(), B.cpu()).to(dev)

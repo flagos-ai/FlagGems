@@ -1821,7 +1821,7 @@ def _solve_dense(A, B, *, upper, unitriangular, out=None, coefficient, original)
 
 
 def triangular_solve(B, A, upper=True, transpose=False, unitriangular=False):
-    logger.debug("GEMS_ENFLAME TRIANGULAR_SOLVE")
+    logger.debug("GEMS_ENFLAME_GCU400 TRIANGULAR_SOLVE")
     return _triangular_solve(
         B,
         A,

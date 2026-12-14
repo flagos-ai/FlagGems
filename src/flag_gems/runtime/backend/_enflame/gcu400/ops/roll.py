@@ -63,7 +63,7 @@ class RollAutogradFunction(torch.autograd.Function):
 
 
 def roll(inp: torch.Tensor, shifts, dims=None) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME ROLL")
+    logger.debug("GEMS_ENFLAME_GCU400 ROLL")
     if torch.is_grad_enabled() and inp.requires_grad:
         return RollAutogradFunction.apply(inp, shifts, dims)
     return _roll_impl(inp, shifts, dims)

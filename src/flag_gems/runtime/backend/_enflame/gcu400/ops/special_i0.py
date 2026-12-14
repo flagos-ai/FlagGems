@@ -267,7 +267,7 @@ def special_i0(x: torch.Tensor):
     ATen wrapper: special_i0(Tensor self) -> Tensor
     Computes the zeroth order modified Bessel function of the first kind for each element.
     """
-    logger.debug("GEMS_ENFLAME SPECIAL_I0")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_I0")
     if x.device.type != device.name:
         raise ValueError(
             f"special_i0: input tensor must be on the {device.name} device"

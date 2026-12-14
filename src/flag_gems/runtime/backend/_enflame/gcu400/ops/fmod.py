@@ -278,7 +278,7 @@ def fmod_tensor_(A, B):
 
 
 def fmod_(A, B):
-    logger.debug("GEMS_ENFLAME FMOD_")
+    logger.debug("GEMS_ENFLAME_GCU400 FMOD_")
     if isinstance(B, torch.Tensor):
         if B.dim() == 0:
             return fmod_scalar_(A, float(B))

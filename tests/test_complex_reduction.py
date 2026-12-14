@@ -1,0 +1,401 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import pytest
+import torch
+
+import flag_gems
+from flag_gems.runtime import torch_device_fn
+from tests import accuracy_utils as utils
+
+pytestmark = [
+    pytest.mark.sum,
+    pytest.mark.sum_dim,
+    pytest.mark.sum_out,
+    pytest.mark.sum_dim_out,
+    pytest.mark.mean,
+    pytest.mark.mean_dim,
+    pytest.mark.prod,
+    pytest.mark.prod_dim,
+    pytest.mark.skipif(
+        not utils.complex_is_supported,
+        reason="backend does not advertise complex tensor storage support",
+    ),
+]
+
+
+def _require_dtype(dtype):
+    if dtype in (torch.float64, torch.complex128) and not utils.fp64_is_supported:
+        pytest.skip("complex128 requires real FP64 storage and arithmetic support")
+    if dtype == torch.int64 and not utils.int64_is_supported:
+        pytest.skip("backend does not advertise int64 tensor support")
+
+
+def _flag(x, flag):
+    if flag == "conj":
+        return x.conj()
+    if flag == "neg":
+        return torch._neg_view(x)
+    if flag == "both":
+        return torch._neg_view(x.conj())
+    return x
+
+
+@pytest.mark.parametrize("name", ["sum", "mean", "prod"])
+@pytest.mark.parametrize("dim", [None, 1])
+@pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+@pytest.mark.parametrize("flag", ["normal", "conj", "neg", "both"])
+def test_complex_registered_reduction(name, dim, dtype, flag, monkeypatch):
+    _require_dtype(dtype)
+    source = torch.tensor([[1 + 2j, 3 - 1j], [-2 + 1j, 1 + 0j]], dtype=dtype)
+    backing = torch.empty((2, 5), dtype=dtype, device=flag_gems.device)
+    x = backing[:, 1::2]
+    x.copy_(source.to(flag_gems.device))
+    source, x = _flag(source, flag), _flag(x, flag)
+    kwargs = {} if dim is None else {"dim": dim}
+    expected = getattr(torch, name)(source, **kwargs)
+    entry = name if dim is None else name + "_dim"
+    original = getattr(flag_gems, entry)
+    hits = []
+
+    def observed(*args, **kwargs):
+        hits.append(True)
+        return original(*args, **kwargs)
+
+    observed.__name__ = original.__name__
+    monkeypatch.setattr(flag_gems, entry, observed)
+    with utils.scoped_reduction_registration(entry):
+        actual = getattr(torch, name)(x, **kwargs)
+    assert hits == [True]
+    utils.gems_assert_close(
+        actual.cpu(), expected, expected.dtype, torch_tolerances=(None, None)
+    )
+
+
+@pytest.mark.parametrize("name", ["sum", "mean", "prod"])
+@pytest.mark.parametrize(
+    "source_dtype,dtype",
+    [
+        (torch.float32, torch.complex64),
+        (torch.int64, torch.complex64),
+        (torch.complex128, torch.complex64),
+        (torch.complex64, torch.float32),
+        (torch.complex64, torch.int16),
+        (torch.complex64, torch.uint8),
+        (torch.complex64, torch.bool),
+    ],
+)
+def test_complex_reduction_cast_before_reduce(name, source_dtype, dtype):
+    _require_dtype(source_dtype)
+    _require_dtype(dtype)
+    if name == "mean" and not (dtype.is_floating_point or dtype.is_complex):
+        pytest.skip("mean integral dtype rejection is covered by the guard test")
+    if source_dtype.is_complex:
+        source = torch.tensor([[1 + 1j, -1 - 1j], [0 + 1j, 0 - 1j]], dtype=source_dtype)
+        if source_dtype == torch.complex128:
+            source[0, 0], source[0, 1] = 16777217 + 1j, -16777216 + 0j
+        if dtype == torch.uint8:
+            source = torch.tensor(
+                [[-1.5 + 3j, 256.9 - 2j], [1.5 + 0j, 2.5 + 1j]], dtype=source_dtype
+            )
+    else:
+        source = torch.tensor([[1, -1], [0, 2]], dtype=source_dtype)
+        if source_dtype == torch.int64:
+            source[0, 0], source[0, 1] = 2**40 + 1, -(2**40)
+    expected = getattr(torch, name)(source, dim=1, dtype=dtype)
+    x = source.to(flag_gems.device)
+    entry = name + "_dim"
+    with utils.scoped_reduction_registration(entry):
+        actual = getattr(torch, name)(x, dim=1, dtype=dtype)
+    utils.gems_assert_close(
+        actual.cpu(), expected, expected.dtype, torch_tolerances=(None, None)
+    )
+
+
+@pytest.mark.parametrize("name", ["sum", "mean", "prod"])
+@pytest.mark.parametrize("dim", [None, 1])
+@pytest.mark.parametrize(
+    "dtype,midpoint", [(torch.float16, 2**-11), (torch.bfloat16, 2**-8)]
+)
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_complex128_reduction_low_precision_rounding(
+    name, dim, dtype, midpoint, sign, monkeypatch
+):
+    _require_dtype(torch.complex128)
+    # A direct FP64 -> low-precision cast rounds away from one. ATen's
+    # conversion through FP32 lands exactly on the tie and rounds to one.
+    # Use one element so CPU/CUDA mean accumulation differences do not enter.
+    source = torch.tensor(
+        [[complex(sign * (1 + midpoint + 2**-40), 0)]], dtype=torch.complex128
+    )
+    kwargs = {"dtype": dtype}
+    if dim is not None:
+        kwargs["dim"] = dim
+    expected = getattr(torch, name)(source, **kwargs)
+    utils.gems_assert_close(
+        expected,
+        torch.full_like(expected, sign),
+        expected.dtype,
+        torch_tolerances=(0, 0),
+    )
+    x = source.to(flag_gems.device)
+    entry = name if dim is None else name + "_dim"
+    original = getattr(flag_gems, entry)
+    hits = []
+
+    def observed(*args, **kwargs):
+        hits.append(True)
+        return original(*args, **kwargs)
+
+    observed.__name__ = original.__name__
+    monkeypatch.setattr(flag_gems, entry, observed)
+    with utils.scoped_reduction_registration(entry):
+        actual = getattr(torch, name)(x, **kwargs)
+    assert hits == [True]
+    utils.gems_assert_close(
+        actual.cpu(), expected, expected.dtype, torch_tolerances=(0, 0)
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.bool, torch.int16, torch.uint8])
+def test_complex_mean_integer_dtype_guard(dtype):
+    source = torch.ones((2, 3), dtype=torch.complex64)
+    with pytest.raises(RuntimeError):
+        torch.mean(source, dim=1, dtype=dtype)
+    x = source.to(flag_gems.device)
+    with utils.scoped_reduction_registration("mean_dim"), pytest.raises(RuntimeError):
+        torch.mean(x, dim=1, dtype=dtype)
+
+
+@pytest.mark.parametrize("name", ["sum", "mean", "prod"])
+@pytest.mark.parametrize(
+    "shape,dim", [((), 0), ((0,), 0), ((2, 0, 3), 1), ((0, 2, 3), 1)]
+)
+@pytest.mark.parametrize("keepdim", [False, True])
+def test_complex_reduction_scalar_and_empty(name, shape, dim, keepdim):
+    source = torch.ones(shape, dtype=torch.complex64)
+    expected = getattr(torch, name)(source, dim=dim, keepdim=keepdim)
+    x = source.to(flag_gems.device)
+    with utils.scoped_reduction_registration(name + "_dim"):
+        actual = getattr(torch, name)(x, dim=dim, keepdim=keepdim)
+    utils.gems_assert_close(
+        actual.cpu(),
+        expected,
+        expected.dtype,
+        equal_nan=True,
+        torch_tolerances=(None, None),
+    )
+
+
+@pytest.mark.parametrize("name", ["sum", "mean"])
+@pytest.mark.parametrize("keepdim", [False, True])
+def test_complex_reduction_multiple_dims(name, keepdim):
+    source = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4).to(torch.complex64)
+    source = (source + 1j).permute(2, 0, 1)
+    expected = getattr(torch, name)(source, dim=(2, 0), keepdim=keepdim)
+    x = source.permute(1, 2, 0).to(flag_gems.device).permute(2, 0, 1)
+    with utils.scoped_reduction_registration(name + "_dim"):
+        actual = getattr(torch, name)(x, dim=(2, 0), keepdim=keepdim)
+    utils.gems_assert_close(
+        actual.cpu(), expected, expected.dtype, torch_tolerances=(None, None)
+    )
+
+
+@pytest.mark.parametrize("flag", ["normal", "conj", "neg", "both"])
+@pytest.mark.parametrize("dim", [None, [1]])
+def test_complex_sum_public_out_flags_and_stride(flag, dim):
+    source = torch.tensor([[1 + 2j, -3 + 1j], [2 - 1j, 4 + 0j]])
+    expected = torch.sum(source, dim=dim)
+    shape = () if dim is None else (2,)
+    backing = torch.full(
+        (*shape, 3), -17 + 3j, dtype=torch.complex64, device=flag_gems.device
+    )
+    out = _flag(backing[..., 1], flag)
+    x = source.to(flag_gems.device)
+    entry = "sum_out" if dim is None else "sum_dim_out"
+    with utils.scoped_reduction_registration(entry):
+        result = (
+            torch.ops.aten.sum.out(x, out=out)
+            if dim is None
+            else torch.ops.aten.sum.IntList_out(x, dim, False, out=out)
+        )
+    assert result is out
+    utils.gems_assert_close(
+        out.cpu(), expected, expected.dtype, torch_tolerances=(None, None)
+    )
+    utils.gems_assert_close(
+        backing[..., 0].cpu(),
+        torch.full(shape, -17 + 3j),
+        backing.dtype,
+        torch_tolerances=(None, None),
+    )
+    utils.gems_assert_close(
+        backing[..., 2].cpu(),
+        torch.full(shape, -17 + 3j),
+        backing.dtype,
+        torch_tolerances=(None, None),
+    )
+
+
+def test_complex_sum_out_resize_and_input_alias():
+    source = torch.tensor([[1 + 2j, -3 + 1j], [2 - 1j, 4 + 0j]])
+    expected = torch.sum(source, dim=1)
+    x = source.to(flag_gems.device)
+    out = x[:, 0]
+    with utils.scoped_reduction_registration("sum_dim_out"):
+        assert torch.ops.aten.sum.IntList_out(x, [1], False, out=out) is out
+    utils.gems_assert_close(
+        out.cpu(), expected, expected.dtype, torch_tolerances=(None, None)
+    )
+    out = torch.empty(0, dtype=torch.complex64, device=flag_gems.device)
+    with utils.scoped_reduction_registration("sum_out"):
+        assert torch.ops.aten.sum.out(source.to(flag_gems.device), out=out) is out
+    utils.gems_assert_close(
+        out.cpu(), torch.sum(source), source.dtype, torch_tolerances=(None, None)
+    )
+
+
+def test_complex_sum_empty_zero_stride_out():
+    source = torch.empty((0, 2, 3), dtype=torch.complex64)
+    cpu_out = torch.empty(0, dtype=source.dtype).as_strided((0, 3), (0, 0))
+    assert torch.ops.aten.sum.IntList_out(source, [1], False, out=cpu_out) is cpu_out
+    x = source.to(flag_gems.device)
+    out = torch.empty(0, dtype=source.dtype, device=x.device).as_strided((0, 3), (0, 0))
+    with utils.scoped_reduction_registration("sum_dim_out"):
+        assert torch.ops.aten.sum.IntList_out(x, [1], False, out=out) is out
+    utils.gems_assert_close(
+        out.cpu(), cpu_out, cpu_out.dtype, torch_tolerances=(None, None)
+    )
+
+
+@pytest.mark.parametrize("dim", [None, [1]])
+def test_real_input_complex_sum_out_infers_dtype(dim):
+    source = torch.tensor([[1.0, -1.0], [2.0, 3.0]])
+    shape = () if dim is None else (2,)
+    cpu_out = torch.full(shape, -17 + 3j, dtype=torch.complex64)
+    if dim is None:
+        with pytest.raises(RuntimeError):
+            torch.ops.aten.sum.out(source, out=cpu_out)
+    else:
+        torch.ops.aten.sum.IntList_out(source, dim, False, out=cpu_out)
+    x = source.to(flag_gems.device)
+    out = torch.full(shape, -17 + 3j, dtype=torch.complex64, device=x.device)
+    entry = "sum_out" if dim is None else "sum_dim_out"
+    with utils.scoped_reduction_registration(entry):
+        if dim is None:
+            with pytest.raises(RuntimeError):
+                torch.ops.aten.sum.out(x, out=out)
+            utils.gems_assert_close(
+                out.cpu(), cpu_out, cpu_out.dtype, torch_tolerances=(None, None)
+            )
+            return
+        actual = torch.ops.aten.sum.IntList_out(x, dim, False, out=out)
+    assert actual is out
+    utils.gems_assert_close(
+        out.cpu(), cpu_out, cpu_out.dtype, torch_tolerances=(None, None)
+    )
+
+
+@pytest.mark.parametrize("name", ["sum", "mean", "prod"])
+@pytest.mark.parametrize("size", [257, 65537])
+def test_complex_reduction_multiple_partial_stages(name, size):
+    source = torch.ones(size, dtype=torch.complex64)
+    source[-1] = 2 + 3j
+    expected = getattr(torch, name)(source)
+    with utils.scoped_reduction_registration(name):
+        actual = getattr(torch, name)(source.to(flag_gems.device))
+    utils.gems_assert_close(
+        actual.cpu(), expected, expected.dtype, torch_tolerances=(None, None)
+    )
+
+
+@pytest.mark.parametrize("name", ["sum", "mean", "prod"])
+@pytest.mark.parametrize(
+    "values",
+    [
+        [complex(float("inf"), 0)],
+        [1 + 0j, complex(float("inf"), 0)],
+        [complex(float("inf"), 0), 1 + 0j],
+    ],
+)
+def test_complex_reduction_nonfinite_device_contract(name, values):
+    # Prefer same-device ATen parity, without FlagGems registration.
+    x = torch.tensor(values, dtype=torch.complex64, device=flag_gems.device)
+    try:
+        native = getattr(torch, name)(x)
+    except RuntimeError as exc:
+        if (
+            flag_gems.device != "musa"
+            or "SetMUTensorDType Unsupported tensor dtype: ComplexFloat" not in str(exc)
+        ):
+            raise
+        # MUSA's reference rejects complex64 here. These fixtures contain
+        # one +inf and otherwise positive real units, with zero imaginary
+        # inputs. Sum and mean preserve +inf + 0j; CUDA's complex product
+        # has an imaginary NaN from inf * 0, in either input order.
+        imag = float("nan") if name == "prod" else 0.0
+        expected = torch.tensor(complex(float("inf"), imag), dtype=torch.complex64)
+    else:
+        expected = native.cpu()
+    with utils.scoped_reduction_registration(name):
+        actual = getattr(torch, name)(x).cpu()
+    utils.gems_assert_close(
+        actual.real, expected.real, torch.float32, equal_nan=True, atol=1e-5
+    )
+    utils.gems_assert_close(
+        actual.imag, expected.imag, torch.float32, equal_nan=True, atol=1e-5
+    )
+
+
+def test_complex_reduction_legal_graph_replay():
+    graph_type = next(
+        (
+            getattr(torch_device_fn, name)
+            for name in ("CUDAGraph", "MUSAGraph", "NPUGraph")
+            if hasattr(torch_device_fn, name)
+        ),
+        None,
+    )
+    if graph_type is None or not hasattr(torch_device_fn, "graph"):
+        pytest.skip("no supported graph API is exposed by this backend")
+    source = torch.tensor([[1 + 2j, -3 + 1j], [2 - 1j, 4 + 0j]])
+    x = source.to(flag_gems.device)
+    out = torch.empty(2, dtype=torch.complex64, device=flag_gems.device)
+    warmup = torch_device_fn.Stream()
+    warmup.wait_stream(torch_device_fn.current_stream())
+    with utils.scoped_reduction_registration("sum_dim_out", "mean", "prod"):
+        with torch_device_fn.stream(warmup):
+            for _ in range(3):
+                torch.sum(x, dim=1, out=out)
+                torch.mean(x)
+                torch.prod(x)
+        torch_device_fn.current_stream().wait_stream(warmup)
+        graph = graph_type()
+        with torch_device_fn.graph(graph):
+            torch.sum(x, dim=1, out=out)
+            mean = torch.mean(x)
+            product = torch.prod(x)
+        source = source + 1
+        x.copy_(source.to(flag_gems.device))
+        graph.replay()
+    torch_device_fn.synchronize()
+    utils.gems_assert_close(
+        out.cpu(), torch.sum(source, dim=1), source.dtype, torch_tolerances=(None, None)
+    )
+    utils.gems_assert_close(
+        mean.cpu(), torch.mean(source), source.dtype, torch_tolerances=(None, None)
+    )
+    utils.gems_assert_close(
+        product.cpu(), torch.prod(source), source.dtype, torch_tolerances=(None, None)
+    )
