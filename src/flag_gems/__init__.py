@@ -2054,7 +2054,12 @@ _FULL_CONFIG = (
     ("linalg_vander", linalg_vander),
     ("linalg_vecdot", linalg_vecdot),
     ("linalg_vecdot.out", linalg_vecdot_out),
-    ("linalg_vector_norm", vector_norm),
+    (
+        "linalg_vector_norm",
+        linalg_vector_norm,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("linear", linear),
     ("linear_backward", linear_backward),
     ("linspace", linspace),
