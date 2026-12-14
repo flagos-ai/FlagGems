@@ -240,11 +240,15 @@ def test_sampled_addmm_structural_mask_dispatch(monkeypatch, sparse_grad, beta, 
             crow, col, grad[crow.new_tensor([0, 0, 1]), col], size=(2, 3)
         )
     expected = torch.autograd.grad(ref, refs, grad)
-    with flag_gems.use_gems(include=["sparse_sampled_addmm"]):
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["sparse_sampled_addmm"])
         # A CPU reference must keep native autograd inside this context.
         cpu = torch.eye(2).to_sparse_csr().requires_grad_()
         assert torch.sparse.sampled_addmm(cpu, torch.eye(2), torch.eye(2)).requires_grad
         result = torch.sparse.sampled_addmm(inp, mat1, mat2, beta=beta, alpha=alpha)
+    finally:
+        lib._destroy()
     assert calls, "torch API did not enter the FlagGems autograd function"
     actual = torch.autograd.grad(result, (inp, mat1, mat2), grad)
     torch.testing.assert_close(result.to_dense(), ref.to_dense(), atol=1e-5, rtol=1e-4)
