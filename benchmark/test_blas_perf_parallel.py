@@ -562,21 +562,14 @@ class ParallelBenchmarkMixin:
             if self.gems_op:
                 metric.latency = self.get_latency(self.gems_op, *args, **kwargs)
             else:
-                if self.op_name == "zero_":
-                    with flag_gems.use_gems():
-                        metric.latency = self.get_latency(
-                            self.torch_op, *args, **kwargs
-                        )
-                elif self.op_name in ("mm", "mm_out"):
-                    with flag_gems.use_gems(include=[self.op_name]):
-                        metric.latency = self.get_latency(
-                            self.torch_op, *args, **kwargs
-                        )
+                if self.op_name in ("mm", "mm_out"):
+                    dispatch = flag_gems.use_gems(include=[self.op_name])
                 else:
-                    with flag_gems.use_gems(exclude=["zero_"]):
-                        metric.latency = self.get_latency(
-                            self.torch_op, *args, **kwargs
-                        )
+                    dispatch = flag_gems.use_gems(
+                        exclude=self._cache_flush_exclusions()
+                    )
+                with dispatch:
+                    metric.latency = self.get_latency(self.torch_op, *args, **kwargs)
         if "speedup" in self.to_bench_metrics:
             metric.speedup = metric.latency_base / metric.latency
         if "gbps" in self.to_bench_metrics:
@@ -1182,7 +1175,12 @@ class ParallelMulBenchmark(ParallelBenchmarkMixin, Benchmark):
 
 class ParallelRouterGemmBenchmark(ParallelBenchmarkMixin, RouterGemmBenchmark):
     # NVIDIA and Cambricon report through the dedicated Router GEMM benchmark.
-    RECORD_PARALLEL_RESULTS = flag_gems.vendor_name == "thead"
+    RECORD_PARALLEL_RESULTS = flag_gems.vendor_name in (
+        "thead",
+        "mthreads",
+        "ascend",
+        "hygon",
+    )
 
     def get_parallel_metric_group_size(self, shape):
         return len(
@@ -1380,6 +1378,7 @@ def test_blas_benchmark(op_name, torch_op, input_fn, bench_cls):
     bench = bench_cls(
         input_fn=input_fn,
         op_name=op_name,
+        hygon_native_cache_flush=op_name in ("addmm", "bmm", "baddbmm"),
         torch_op=torch_op,
         dtypes=consts.FP16_BF16_DTYPES,
     )
