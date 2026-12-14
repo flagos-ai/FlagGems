@@ -16,6 +16,7 @@ import pytest
 import torch
 
 import flag_gems
+from flag_gems.ops.not_equal_ import not_equal_scalar_
 
 from . import accuracy_utils as utils
 
@@ -48,7 +49,7 @@ def test_accuracy_not_equal_scalar_(shape, dtype):
     ref_inp = utils.to_reference(inp.clone(), True)
     ref_out = ref_inp.not_equal_(scalar)
 
-    res_out = flag_gems.not_equal_scalar_(inp, scalar)
+    res_out = not_equal_scalar_(inp, scalar)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
     utils.gems_assert_close(inp, ref_inp, dtype)

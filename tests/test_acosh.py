@@ -16,6 +16,7 @@ import pytest
 import torch
 
 import flag_gems
+from flag_gems.ops.acosh import acosh_backward
 
 from . import accuracy_utils as utils
 
@@ -289,7 +290,7 @@ def test_acosh_backward(shape, dtype):
     res_grad = torch.autograd.grad(flag_gems.acosh(res_inp), res_inp, grad)[0]
 
     utils.gems_assert_close(res_grad, ref_grad, dtype)
-    direct_grad = flag_gems.acosh_backward(grad, res_inp)
+    direct_grad = acosh_backward(grad, res_inp)
     utils.gems_assert_close(direct_grad, ref_grad, dtype)
 
 

@@ -9,6 +9,7 @@ rule-check.yaml (GitHub Actions workflow)
 └── derive-changed-operators (git diff → operator IDs)
     ├── check-operators-yaml       [blocking]  schema + duplicate ID
     ├── check-init-exports         [blocking]  __all__ + registry
+    ├── check-exported-symbols     [blocking]  __all__ names must be ids in operator yaml
     ├── check-kernelgen-tests      [blocking]  use_gems() prohibition
     ├── check-operator-markers     [blocking]  test file + marker
     ├── check-aten-operators       [blocking]  aten name format

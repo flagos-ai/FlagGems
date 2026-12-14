@@ -15,7 +15,7 @@
 import pytest
 import torch
 
-import flag_gems
+from flag_gems.ops.fft import fft
 
 from .base import Benchmark
 
@@ -77,7 +77,7 @@ def test_perf_fft():
         return torch.fft.fft(x)
 
     def gems_fft(x):
-        return flag_gems.fft(x)
+        return fft(x)
 
     bench = FFTBenchmark(
         op_name="fft",

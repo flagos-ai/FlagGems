@@ -18,9 +18,15 @@ import pytest
 import torch
 import torch.nn.functional as F
 import triton
-from packaging.version import Version
 
-import flag_gems
+from flag_gems.ops.hadamard_transform import (
+    hadamard_transform,
+    hadamard_transform_12N,
+    hadamard_transform_20N,
+    hadamard_transform_28N,
+    hadamard_transform_40N,
+)
+from packaging.version import Version
 
 from . import base, consts
 
@@ -111,7 +117,7 @@ def test_hadamard_transform():
         input_fn=ht_input_fn,
         op_name="hadamard_transform",
         torch_op=torch_ht,
-        gems_op=flag_gems.hadamard_transform,
+        gems_op=hadamard_transform,
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()
@@ -156,10 +162,10 @@ _TAG_FOR_DIM = {
 }
 
 _FN_MAP = {
-    "12N": flag_gems.hadamard_transform_12N,
-    "20N": flag_gems.hadamard_transform_20N,
-    "28N": flag_gems.hadamard_transform_28N,
-    "40N": flag_gems.hadamard_transform_40N,
+    "12N": hadamard_transform_12N,
+    "20N": hadamard_transform_20N,
+    "28N": hadamard_transform_28N,
+    "40N": hadamard_transform_40N,
 }
 
 

@@ -19,6 +19,7 @@ import pytest
 import torch
 
 import flag_gems
+from flag_gems.ops.topk_w8a16_fp8 import topk_w8a16_fp8
 
 from . import base
 from .conftest import Config
@@ -81,7 +82,7 @@ def _gems_bf16_topk(x_fp8, x_scale, k, dequant, group_size):
 
 
 def _gems_topk_w8a16(x_fp8, x_scale, k, dequant, group_size):
-    return flag_gems.topk_w8a16_fp8(
+    return topk_w8a16_fp8(
         x_fp8, x_scale, k, dim=-1, largest=True, sorted=True, group_size=group_size
     )
 
@@ -121,7 +122,7 @@ class TopKFp8W8A16Benchmark(base.Benchmark):
                 reference = x_fp8.float() * x_scale.float()
                 x_fp8 = x_fp8.view(torch.uint8).to(self.device).view(FP8_DTYPE)
                 x_scale = x_scale.to(self.device)
-                values, indices = flag_gems.topk_w8a16_fp8(
+                values, indices = topk_w8a16_fp8(
                     x_fp8, x_scale, k, group_size=group_size
                 )
                 torch.testing.assert_close(

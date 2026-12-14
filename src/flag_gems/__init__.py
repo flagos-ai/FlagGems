@@ -16,7 +16,6 @@
 import warnings
 
 import torch
-from packaging.version import parse as _parse_version
 
 from flag_gems import deprecated as _deprecated
 from flag_gems import testing  # noqa: F401
@@ -30,6 +29,7 @@ from flag_gems.modules import *  # noqa: F403
 from flag_gems.ops import *  # noqa: F403
 from flag_gems.ops._dirichlet_grad import _HAS_MAP_ELEMENTWISE
 from flag_gems.ops._upsample_nearest_exact2d import _upsample_nearest_exact2d_out
+from flag_gems.ops.real import real_conjugate, real_device
 from flag_gems.ops.sparse_coo_tensor_with_dims_and_tensors import (
     HAS_NATIVE_SPARSE_COO_CONSTRUCTOR as _HAS_NATIVE_SPARSE_COO_CONSTRUCTOR,
 )
@@ -38,6 +38,7 @@ from flag_gems.patches import patch_empty_vllm  # noqa: F401
 from flag_gems.runtime import flagtune
 from flag_gems.runtime.backend import SpecOpRegistrar
 from flag_gems.runtime.op_registrar import GeneralOpRegistrar
+from packaging.version import parse as _parse_version
 
 try:
     from flag_gems._version import commit_id as _commit_id

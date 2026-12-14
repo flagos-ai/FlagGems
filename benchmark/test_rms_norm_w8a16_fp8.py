@@ -17,6 +17,7 @@ import torch
 import yaml
 
 import flag_gems
+from flag_gems.ops.rms_norm_w8a16_fp8 import rms_norm_w8a16_fp8
 from flag_gems.runtime import torch_device_fn
 
 from . import base
@@ -42,7 +43,7 @@ def _torch_rms_norm(x, shape, weight_fp8, weight_scale, weight_ref):
 
 
 def _gems_rms_norm_w8a16_fp8(x, shape, weight_fp8, weight_scale, weight_ref):
-    return flag_gems.rms_norm_w8a16_fp8(
+    return rms_norm_w8a16_fp8(
         x, shape, weight_fp8, weight_scale, eps=1e-5, group_size=GROUP_SIZE
     )
 

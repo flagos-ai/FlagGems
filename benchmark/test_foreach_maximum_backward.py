@@ -15,7 +15,7 @@
 import pytest
 import torch
 
-import flag_gems
+from flag_gems.ops.foreach_maximum_backward import ForeachMaximumFunction
 
 from . import base, consts
 
@@ -48,7 +48,7 @@ def test_foreach_maximum_backward():
     bench = _ForeachMaximumBackwardBenchmark(
         op_name="foreach_maximum_backward",
         torch_op=_torch_backward,
-        gems_op=flag_gems.ForeachMaximumFunction.apply,
+        gems_op=ForeachMaximumFunction.apply,
         dtypes=consts.FLOAT_DTYPES,
         is_backward=True,
     )

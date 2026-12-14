@@ -16,6 +16,7 @@ import pytest
 import torch
 
 import flag_gems
+from flag_gems.ops.index_reduce import index_reduce_backward
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
@@ -351,7 +352,7 @@ def test_index_reduce_backward(shape, dim, dtype, index_dtype, reduce, include_s
     utils.gems_assert_close(res_grads[0], ref_grads[0], dtype)
     utils.gems_assert_close(res_grads[1], ref_grads[1], dtype)
 
-    res_dinp, res_dsrc = flag_gems.index_reduce_backward(
+    res_dinp, res_dsrc = index_reduce_backward(
         out_grad, res_out, inp, source, dim, index, reduce, include_self
     )
     utils.gems_assert_close(res_dinp.to(dtype), ref_grads[0], dtype)

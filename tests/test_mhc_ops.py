@@ -25,7 +25,8 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems import hc_head_fused_kernel, hc_head_fused_kernel_ref
+from flag_gems import hc_head_fused_kernel
+from flag_gems.deprecated.mhc import hc_head_fused_kernel_ref
 
 try:
     from vllm.model_executor.layers.mhc import (
@@ -55,14 +56,7 @@ except Exception as vllm_import_error:
 # 1. Skip the module on the enflame backend with the real cause instead of
 # failing collection for every operator of the run.
 try:
-    from flag_gems import (
-        hc_split_sinkhorn,
-        mhc_bwd,
-        mhc_bwd_ref,
-        mhc_post,
-        mhc_pre,
-        sinkhorn_forward,
-    )
+    from flag_gems import mhc_bwd, mhc_post, mhc_pre
 except ImportError as missing_op_error:
     if flag_gems.vendor_name == "enflame":
         pytest.skip(
@@ -72,7 +66,11 @@ except ImportError as missing_op_error:
             allow_module_level=True,
         )
     raise
-from flag_gems.deprecated.mhc.hc_split_sinkhorn import mhc_split_sinkhorn_torch_ref
+from flag_gems.deprecated.mhc.hc_split_sinkhorn import (
+    hc_split_sinkhorn,
+    mhc_split_sinkhorn_torch_ref,
+)
+from flag_gems.deprecated.mhc.mhc_bwd import mhc_bwd_ref, sinkhorn_forward
 from flag_gems.deprecated.mhc.mhc_post import mhc_post_ref
 from flag_gems.deprecated.mhc.mhc_pre import mhc_pre_ref
 

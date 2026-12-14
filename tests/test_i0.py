@@ -16,6 +16,7 @@ import pytest
 import torch
 
 import flag_gems
+from flag_gems.ops.i0 import i0_backward
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
@@ -84,5 +85,5 @@ def test_i0_backward(shape, dtype):
     utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
 
     # The public backward primitive must agree with the autograd path.
-    res_direct = flag_gems.i0_backward(out_grad, inp)
+    res_direct = i0_backward(out_grad, inp)
     utils.gems_assert_close(res_direct, ref_in_grad, dtype)

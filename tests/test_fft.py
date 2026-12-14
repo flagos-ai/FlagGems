@@ -16,6 +16,7 @@ import pytest
 import torch
 
 import flag_gems
+from flag_gems.ops.fft import fft
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
@@ -52,6 +53,6 @@ def test_fft(shape):
 
     # with flag_gems.use_gems():
     #     res_out = torch.fft.fft(x)
-    res_out = flag_gems.fft(x)
+    res_out = fft(x)
 
     utils.gems_assert_close(res_out, ref_out, torch.complex64, reduce_dim=n)

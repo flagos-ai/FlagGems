@@ -23,6 +23,7 @@ import pytest
 import torch
 
 import flag_gems
+from flag_gems.ops.grid_sample import grid_sample
 from flag_gems.utils import shape_utils
 
 from . import base, consts, utils
@@ -208,7 +209,7 @@ def test_grid_sample(dtype):
     bench = GridSampleBenchmark(
         op_name="grid_sample",
         torch_op=torch.nn.functional.grid_sample,
-        gems_op=flag_gems.grid_sample,
+        gems_op=grid_sample,
         dtypes=[dtype],
     )
     bench.run()

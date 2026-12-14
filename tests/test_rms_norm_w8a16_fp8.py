@@ -17,6 +17,7 @@ import pytest
 import torch
 
 import flag_gems
+from flag_gems.ops.rms_norm_w8a16_fp8 import rms_norm_w8a16_fp8
 from flag_gems.runtime import torch_device_fn
 
 from . import accuracy_utils as utils
@@ -84,7 +85,7 @@ def test_rms_norm_w8a16_fp8_weight_updates(dtype, n, capture):
     weight_scale = torch.ones(n // GROUP_SIZE, device=inp.device, dtype=dtype)
 
     def run():
-        return flag_gems.rms_norm_w8a16_fp8(
+        return rms_norm_w8a16_fp8(
             inp, (n,), weight_q, weight_scale, eps=1e-5, group_size=GROUP_SIZE
         )
 
@@ -158,7 +159,7 @@ def test_rms_norm_w8a16_fp8_encodings(dtype, shape, group_size, strided):
         # Strided input weights/scales were accepted by the unfused path.
         scales = scales.repeat_interleave(2)[::2]
     inp = torch.ones(shape, device=flag_gems.device, dtype=dtype)
-    result = flag_gems.rms_norm_w8a16_fp8(
+    result = rms_norm_w8a16_fp8(
         inp, (n,), weight_q, scales, eps=0.0, group_size=group_size
     )
     # Keep native FP8 conversion independent of the operator's strided loads.
@@ -225,7 +226,7 @@ def _run_rms_norm_w8a16_test(shape, quantize_weight, op):
     reason="RMSNorm W8A16 FP8 requires CUDA float8_e4m3fn",
 )
 def test_rms_norm_w8a16_fp8(shape):
-    _run_rms_norm_w8a16_test(shape, _quantize_fp8_weight, flag_gems.rms_norm_w8a16_fp8)
+    _run_rms_norm_w8a16_test(shape, _quantize_fp8_weight, rms_norm_w8a16_fp8)
 
 
 @pytest.mark.rms_norm_w8a16
@@ -274,7 +275,7 @@ def test_rms_norm_w8a16_fp8_mthreads_shapes(
     if strided:
         weight = weight.view(torch.uint8).repeat_interleave(2)[::2].view(FP8_DTYPE)
         scale = scale.repeat_interleave(2)[::2]
-    result = flag_gems.rms_norm_w8a16_fp8(
+    result = rms_norm_w8a16_fp8(
         inp, normalized_shape, weight, scale, eps=1e-5, group_size=group_size
     )
     ref_x = utils.to_reference(inp).float().reshape(-1, n)

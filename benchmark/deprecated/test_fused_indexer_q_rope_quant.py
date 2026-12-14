@@ -16,6 +16,7 @@ import pytest
 import torch
 
 import flag_gems
+from flag_gems.deprecated.per_token_group_quant_fp8 import SUPPORTED_FP8_DTYPE
 
 from .. import base
 
@@ -35,7 +36,7 @@ MAX_POS = 4096
 MXFP4_BLOCK_SIZE = 32
 
 HAS_NATIVE_FP8 = hasattr(torch, "float8_e4m3fn") and (
-    flag_gems.SUPPORTED_FP8_DTYPE == torch.float8_e4m3fn
+    SUPPORTED_FP8_DTYPE == torch.float8_e4m3fn
 )
 
 
