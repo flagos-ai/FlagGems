@@ -18,6 +18,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+from torch.autograd.function import once_differentiable
 
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 
@@ -27,8 +28,9 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
 @triton.jit
 def tan_func(x):
-    y = tl_extra_shim.tan(x.to(tl.float32))
-    return y
+    if x.dtype != tl.float64:
+        x = x.to(tl.float32)
+    return tl_extra_shim.tan(x)
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
@@ -41,7 +43,10 @@ def tan_backward_func(out, grad):
     # different rounding than ATen on those elements. The intermediate abs()
     # is a no-op on finite values but stops ptxas from contracting the multiply
     # and add into an FMA that would skip the intermediate rounding.
-    o2 = tl.abs((out * out).to(tl.float32)).to(out.dtype)
+    o2 = out * out
+    if o2.dtype != tl.float64:
+        o2 = o2.to(tl.float32).to(out.dtype)
+    o2 = tl.abs(o2)
     one = tl.full(o2.shape, 1.0, o2.dtype)
     return grad * (o2 + one)
 
@@ -56,6 +61,7 @@ class _Tan(torch.autograd.Function):
         return out
 
     @staticmethod
+    @once_differentiable
     def backward(ctx, grad_output):
         (out,) = ctx.saved_tensors
         grad_A = None
