@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 import random
 import time
 from contextlib import contextmanager
@@ -136,6 +137,17 @@ def test_ascend_cumsum_widened_block_carry(shape):
         actual = flag_gems.cumsum(x, 0, dtype=dtype)
         assert actual.dtype == expected.dtype
         utils.gems_assert_equal(actual.cpu(), expected)
+
+
+@pytest.mark.cumsum
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend block scan")
+@pytest.mark.parametrize("shape, dim", [((4097,), 0), ((3, 4097, 2), 1)])
+def test_ascend_cumsum_reuses_programs(monkeypatch, shape, dim):
+    # Exercise multiple passes of both the scan and carry grids on small tensors.
+    monkeypatch.setitem(flag_gems.cumsum.__globals__, "_MAX_SCAN_PROGRAMS", 3)
+    host = (torch.arange(math.prod(shape), dtype=torch.int32) % 37).view(shape)
+    actual = flag_gems.cumsum(host.to(flag_gems.device), dim)
+    utils.gems_assert_equal(actual.cpu(), torch.cumsum(host, dim))
 
 
 @pytest.mark.cumsum
