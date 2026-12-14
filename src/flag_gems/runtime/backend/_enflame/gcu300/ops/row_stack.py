@@ -167,7 +167,7 @@ def _stack_by_copy(tensors, output):
 
 
 def row_stack(tensors: list):
-    logger.debug("GEMS_ENFLAME ROW_STACK")
+    logger.debug("GEMS_ENFLAME_GCU300 ROW_STACK")
 
     tensors, memory_format, dtype, row_width, output_shape = _prepare(tensors)
     device = tensors[0].device

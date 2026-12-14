@@ -550,7 +550,7 @@ def linalg_lu_solve(LU, pivots, B, *, left=True, adjoint=False, out=None):
     Returns:
         X: (*, n, k) solution matrix
     """
-    logger.debug("GEMS_ENFLAME LINALG_LU_SOLVE")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_LU_SOLVE")
 
     if LU.ndim < 2 or B.ndim < 2:
         raise ValueError("LU and B must be at least 2D")

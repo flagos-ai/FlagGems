@@ -58,7 +58,13 @@ def test_scalar_repeat_has_fresh_storage():
 @pytest.mark.repeat_backward
 @pytest.mark.parametrize(
     "shape,repeats",
-    [((3, 5), (2, 3)), ((2, 3), (2, 1, 3)), ((2, 3, 4), (1, 2, 1))],
+    [
+        ((3, 5), (2, 3)),
+        ((2, 3), (2, 1, 3)),
+        ((2, 3, 4), (1, 2, 1)),
+        ((2, 3), (2, 1)),
+        ((2, 3), (3, 1)),
+    ],
 )
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_repeat_backward(shape, repeats, dtype):

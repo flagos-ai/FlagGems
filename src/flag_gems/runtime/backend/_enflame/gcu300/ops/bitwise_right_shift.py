@@ -61,7 +61,7 @@ def _uint8_operands(*args):
 
 
 def bitwise_right_shift(A, B):
-    logger.debug("GEMS_ENFLAME BITWISE_RIGHT_SHIFT")
+    logger.debug("GEMS_ENFLAME_GCU300 BITWISE_RIGHT_SHIFT")
     if isinstance(A, torch.Tensor) or isinstance(B, torch.Tensor):
         (A, B), narrow = _uint8_operands(A, B)
         if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
@@ -78,7 +78,7 @@ def bitwise_right_shift(A, B):
 
 
 def bitwise_right_shift_(A, B):
-    logger.debug("GEMS_ENFLAME BITWISE_RIGHT_SHIFT_")
+    logger.debug("GEMS_ENFLAME_GCU300 BITWISE_RIGHT_SHIFT_")
     (A32, B32), narrow = _uint8_operands(A, B)
     if not narrow:
         if isinstance(B, torch.Tensor):

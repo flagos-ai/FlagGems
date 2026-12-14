@@ -128,6 +128,12 @@ def repeat(inp: torch.Tensor, sizes) -> torch.Tensor:
         from flag_gems.ops.repeat import repeat as common_repeat
 
         return common_repeat(inp, sizes)
+    if torch.is_grad_enabled() and inp.requires_grad:
+        from flag_gems.ops.repeat import RepeatAutogradFunction
+
+        # autograd.Function.forward runs with gradient recording disabled,
+        # so the same entry can keep its vendor-specific forward kernel.
+        return RepeatAutogradFunction.apply(inp, sizes, repeat)
     logger.debug("GEMS_HYGON REPEAT")
 
     in_rank = inp.dim()

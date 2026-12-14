@@ -290,7 +290,7 @@ def fractional_max_pool2d(
         return_indices: Whether to return the max indices.
         _random_samples: Optional tensor of shape (N, C, 2) with values in [0, 1).
     """
-    logger.debug("GEMS_ENFLAME FRACTIONAL_MAX_POOL2D")
+    logger.debug("GEMS_ENFLAME_GCU400 FRACTIONAL_MAX_POOL2D")
     assert input.dim() == 4, f"Expected 4D input, got {input.dim()}D"
 
     in_n, in_c, in_h, in_w = input.shape

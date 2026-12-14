@@ -684,7 +684,7 @@ def _logcumsumexp_wrapper(inp, dim=1, dtype=None, out=None):
 
 
 def _logcumsumexp(inp, dim=1, *, dtype=None):
-    logger.debug("GEMS_ENFLAME _LOGCUMSUMEXP")
+    logger.debug("GEMS_ENFLAME_GCU400 _LOGCUMSUMEXP")
     return _logcumsumexp_wrapper(inp, dim, dtype)
 
 

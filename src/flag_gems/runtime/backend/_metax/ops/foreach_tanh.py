@@ -22,9 +22,13 @@ inputs are promoted to float32 exactly as ATen's TensorIterator does, and
 complex inputs use tanh(a+bi) = sinh(2a)/(cosh2a+cos2b) + i sin(2b)/(cosh2a+cos2b).
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 try:  # MetaX/flagtree layout
     from triton.language.extra import libdevice as _ld
@@ -544,6 +548,7 @@ def _tanh_one(t):
 
 
 def foreach_tanh(self):
+    logger.debug("GEMS_METAX FOREACH_TANH")
     try:
         count = len(self)
     except TypeError:

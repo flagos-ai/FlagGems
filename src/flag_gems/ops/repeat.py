@@ -543,19 +543,19 @@ def _repeat_impl(inp, sizes):
 
 class RepeatAutogradFunction(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, inp, sizes):
+    def forward(ctx, inp, sizes, forward_impl):
         ctx.input_shape = tuple(inp.shape)
         ctx.sizes = tuple(sizes)
-        return _repeat_impl(inp, sizes)
+        return forward_impl(inp, ctx.sizes)
 
     @staticmethod
     def backward(ctx, grad_output):
-        return repeat_backward(grad_output, ctx.sizes, ctx.input_shape), None
+        return repeat_backward(grad_output, ctx.sizes, ctx.input_shape), None, None
 
 
 def repeat(inp: torch.Tensor, sizes) -> torch.Tensor:
     logger.debug("GEMS REPEAT")
     if torch.is_grad_enabled() and inp.requires_grad:
-        return RepeatAutogradFunction.apply(inp, sizes)
+        return RepeatAutogradFunction.apply(inp, sizes, _repeat_impl)
 
     return _repeat_impl(inp, sizes)
