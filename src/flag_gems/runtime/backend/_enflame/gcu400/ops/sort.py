@@ -614,6 +614,7 @@ def sort_kernel(
 
 
 def sort(inp, dim=-1, descending=False):
+    logger.debug("GEMS_ENFLAME_GCU400 SORT")
     return index_autograd(
         "sort", _sort_forward_impl, [inp], {"dim": dim, "descending": descending}
     )

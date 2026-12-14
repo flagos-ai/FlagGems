@@ -28,4 +28,5 @@ def relu6_func(x):
 
 
 def relu6(A):
+    logger.debug("GEMS_KUNLUNXIN RELU6")
     return relu6_func(A)

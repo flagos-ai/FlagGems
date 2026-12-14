@@ -366,10 +366,12 @@ def _select_tiles(M, C_out_pg, KDIM, is_f32):
 _STATIC_UNROLL_DSM_BUDGET = 300 * 1024
 
 
-def _select_tiles_1d(C_out_pg, C_in_pg, is_f32, clamp, stride_width):
+def _select_tiles_1d(OL, C_out_pg, C_in_pg, is_f32, clamp, stride_width):
     bk = _next_pow2(C_in_pg, 16, 128)
     bn = _next_pow2(C_out_pg, 16, 64)
     bm = 256 if (is_f32 and clamp and stride_width > 1) else 512
+    if bm > OL:
+        bm = _next_pow2(OL, 64, bm)
     return bm, bn, bk
 
 
@@ -391,6 +393,7 @@ def _launch_conv1d_implicit_gemm(
         return None
 
     BM, BN, BK = _select_tiles_1d(
+        OL,
         C_out_pg,
         C_in_pg,
         x.dtype == torch.float32,

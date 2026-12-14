@@ -46,12 +46,15 @@ grad_input write per element (no zero-fill pass, no atomics):
     gather (slow, but exact and never reached for size-consistent scales).
 """
 
+import logging
 import struct
 from typing import Optional, Tuple
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -583,6 +586,7 @@ def upsample_nearest_exact3d_backward_grad_input(
     scales_w: Optional[float] = None,
     grad_input: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
+    logger.debug("GEMS_ASCEND UPSAMPLE_NEAREST_EXACT3D_BACKWARD_GRAD_INPUT")
     go = grad_output
     if go.ndim != 5:
         raise RuntimeError("grad_output must be a 5D tensor")

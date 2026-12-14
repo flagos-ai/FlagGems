@@ -159,7 +159,7 @@ def _check_supported_dtype(t: torch.Tensor):
 
 
 def hardshrink_backward(grad_out: torch.Tensor, self_t: torch.Tensor, lambd=0.5):
-    logger.debug("GEMS_ENFLAME HARDSHRINK_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 HARDSHRINK_BACKWARD")
     _check_supported_dtype(grad_out)
     _check_supported_dtype(self_t)
     if self_t.shape != grad_out.shape:

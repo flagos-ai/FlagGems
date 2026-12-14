@@ -70,6 +70,7 @@ def dense_dim(self: torch.Tensor) -> int:
     same), so this gain is visible only in wall-clock timeit / OPERATOR
     mode, not in the event-based kernel-mode record.
     """
+    logger.debug("GEMS_ENFLAME_GCU400 DENSE_DIM")
     if self.layout is _STRIDED:
         return self.ndim
     if self.layout is _SPARSE_COO:
