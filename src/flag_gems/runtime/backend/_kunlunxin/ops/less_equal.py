@@ -458,7 +458,7 @@ def less_equal_func_tensor_inplace(x, y):
 
 
 def less_equal_(A, B):
-    logger.debug("GEMS_KUNLUNXIN LESS_EQUAL__TENSOR")
+    logger.debug("GEMS_KUNLUNXIN LESS_EQUAL_")
     if A.device != B.device:
         if A.device.type == device:
             B = B.to(A.device)

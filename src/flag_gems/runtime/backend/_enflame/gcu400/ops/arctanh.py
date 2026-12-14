@@ -94,7 +94,7 @@ def _launch(x_contig, y_contig, N_total, dtype):
 
 
 def arctanh(x: torch.Tensor):
-    logger.debug("GEMS_ENFLAME ARCTANH")
+    logger.debug("GEMS_ENFLAME_GCU400 ARCTANH")
     if x.is_floating_point():
         result_dtype = x.dtype
     else:

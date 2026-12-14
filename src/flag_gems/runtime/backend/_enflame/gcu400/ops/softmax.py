@@ -999,7 +999,7 @@ def softmax_out(self, dim, half_to_float=False, *, out):
 
 
 def softmax(self, dim, half_to_float=False):
-    logger.debug("GEMS_ENFLAME SOFTMAX")
+    logger.debug("GEMS_ENFLAME_GCU400 SOFTMAX")
 
     assert dim >= -self.ndim and dim < self.ndim, "Invalid dim"
 

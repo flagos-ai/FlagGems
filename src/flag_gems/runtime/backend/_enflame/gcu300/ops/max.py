@@ -251,7 +251,7 @@ def max_kernel_dim_mid(
 
 
 def max(inp):
-    logger.debug("GEMS_ENFLAME MAX")
+    logger.debug("GEMS_ENFLAME_GCU300 MAX")
     return_dtype = inp.dtype
     if inp.dtype == torch.int64:
         inp = inp.to(torch.int32)

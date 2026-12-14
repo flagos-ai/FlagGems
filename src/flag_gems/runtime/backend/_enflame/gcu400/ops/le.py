@@ -53,7 +53,7 @@ def le_func(x, y):
 
 
 def le(A, B):
-    logger.debug("GEMS_ENFLAME LE")
+    logger.debug("GEMS_ENFLAME_GCU400 LE")
     return le_func(A, B)
 
 

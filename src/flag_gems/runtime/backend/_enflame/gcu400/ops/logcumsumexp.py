@@ -182,7 +182,7 @@ class LogcumsumexpFunction(torch.autograd.Function):
 
 
 def logcumsumexp(inp, dim=1, *, dtype=None):
-    logger.debug("GEMS_ENFLAME LOGCUMSUMEXP")
+    logger.debug("GEMS_ENFLAME_GCU400 LOGCUMSUMEXP")
     if torch.is_grad_enabled() and inp.requires_grad:
         return LogcumsumexpFunction.apply(inp, dim, dtype)
     return logcumsumexp_wrapper(inp, dim, dtype)
