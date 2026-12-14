@@ -33,7 +33,11 @@ def test_histc_nondifferentiable(shape):
     with pytest.raises(RuntimeError, match="does not require grad"):
         torch.autograd.grad(actual, inp, torch.ones_like(actual))
 
-    with flag_gems.use_gems():
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["histc"])
         dispatched = torch.histc(inp, bins=10, min=0, max=1)
+    finally:
+        lib._destroy()
     gems_assert_close(dispatched, ref, inp.dtype)
     assert not dispatched.requires_grad and dispatched.grad_fn is None
