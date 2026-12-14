@@ -526,6 +526,14 @@ def _mm(a, b):
     if runtime_device.vendor_name == "kunlunxin":
         from flag_gems.runtime.backend._kunlunxin.ops.mm import mm
 
+        if a.dtype == torch.bfloat16:
+            # The TritonXPU bf16 dot is not equivalent to the correctly
+            # rounded product (measured: up to ~1 bf16 ulp of error per node,
+            # biased low), while its fp32 dot matches the native GEMM exactly.
+            # Chained over several nodes the per-node difference compounds
+            # past the test tolerance, so evaluate bf16 nodes in fp32 and
+            # round the node result once. This reproduces the native path.
+            return mm(a.float(), b.float()).to(torch.bfloat16)
         return mm(a, b)
     m, k = a.shape
     n = b.shape[1]
