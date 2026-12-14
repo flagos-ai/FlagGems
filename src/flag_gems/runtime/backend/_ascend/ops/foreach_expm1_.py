@@ -49,9 +49,13 @@ overlapping (``expand``) tensors and for an empty list, and strictly sequential
 application in list order when two list elements alias.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _SLOTS = 16
 _DIMS = 6
@@ -640,6 +644,7 @@ def _check_float(t):
 
 
 def foreach_expm1_(self):
+    logger.debug("GEMS_ASCEND FOREACH_EXPM1_")
     ts = self
     if not isinstance(ts, (list, tuple)):
         raise TypeError("argument 'self' must be tuple of Tensors")

@@ -291,7 +291,6 @@ from .ldexp import ldexp
 from .ldexp_ import ldexp_
 from .ldl_factor_ex import ldl_factor_ex
 from .lerp import lerp_scalar, lerp_scalar_, lerp_tensor, lerp_tensor_
-from .lift_fresh import lift_fresh
 from .linalg_ldl_factor import ldl_factor, linalg_ldl_factor
 from .linalg_lstsq import linalg_lstsq
 from .linalg_matrix_norm import linalg_matrix_norm, linalg_matrix_norm_out
@@ -361,6 +360,7 @@ from .replication_pad2d_backward import (
 )
 from .replication_pad3d_backward import replication_pad3d_backward
 from .rms_norm_w8a16_fp8 import rms_norm_w8a16_fp8
+from .router_gemm import router_gemm
 from .rrelu_with_noise import rrelu_with_noise, rrelu_with_noise_
 from .scalar_tensor import scalar_tensor
 from .scatter import scatter, scatter_
@@ -681,7 +681,6 @@ __all__ = [
     "lerp_scalar_",
     "lerp_tensor",
     "lerp_tensor_",
-    "lift_fresh",
     "linalg_ldl_factor",
     "linalg_lstsq",
     "linalg_matrix_norm",
@@ -754,6 +753,7 @@ __all__ = [
     "replication_pad2d_backward_grad_input",
     "replication_pad3d_backward",
     "rms_norm_w8a16_fp8",
+    "router_gemm",
     "rrelu_with_noise",
     "rrelu_with_noise_",
     "scalar_tensor",

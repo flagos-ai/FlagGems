@@ -28,7 +28,7 @@ def square_func(x):
 
 
 def square(A):
-    logger.debug("GEMS_TSINGMICRO SQUARE")
+    logger.debug("GEMS_TSINGMICRO_TX82 SQUARE")
     return square_func(A)
 
 
@@ -41,6 +41,6 @@ def square_out(A, *, out=None):
 
 
 def square_(A):
-    logger.debug("GEMS_TSINGMICRO SQUARE_")
+    logger.debug("GEMS_TSINGMICRO_TX82 SQUARE_")
     square_func(A, out0=A)
     return A

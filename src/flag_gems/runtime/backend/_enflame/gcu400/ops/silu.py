@@ -212,7 +212,7 @@ def _launch_flat(kernel, args, n_total, block, num_warps):
 
 
 def silu(self):
-    logger.debug("GEMS_ENFLAME SILU")
+    logger.debug("GEMS_ENFLAME_GCU400 SILU")
     if not isinstance(self, torch.Tensor):
         raise TypeError("silu(): expected a Tensor")
     if self.dtype not in _FLAT_DTYPES or self.numel() >= _INT32_SAFE_LIMIT:
@@ -261,7 +261,7 @@ def silu_backward(grad_output, self):
 
 
 def silu_(A):
-    logger.debug("GEMS_ENFLAME SILU_")
+    logger.debug("GEMS_ENFLAME_GCU400 SILU_")
     if not isinstance(A, torch.Tensor):
         raise TypeError("silu_(): expected a Tensor")
     if A.dtype not in _FLAT_DTYPES or A.numel() >= _INT32_SAFE_LIMIT:

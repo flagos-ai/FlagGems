@@ -174,7 +174,7 @@ def _choose_block(n):
 
 
 def dropout(input, p, train=True):
-    logger.debug("GEMS_ENFLAME NATIVE_DROPOUT_FORWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 DROPOUT")
     if not train or p == 0:
         out = input.clone()
         mask = torch.ones_like(input, dtype=torch.bool)
@@ -288,6 +288,7 @@ def dropout_backward_u8_kernel(
 def dropout_backward(grad_output, mask, scale):
     logger.debug("GEMS_ENFLAME NATIVE_DROPOUT_BACKWARD")
     grad_output = grad_output.contiguous()
+    mask = mask.contiguous()
     grad_input = torch.empty_like(grad_output)
     N = grad_output.numel()
     if N == 0:

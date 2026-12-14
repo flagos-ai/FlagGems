@@ -630,7 +630,7 @@ def _prepare(tensors):
 
 
 def row_stack(tensors: list):
-    logger.debug("GEMS_ENFLAME ROW_STACK")
+    logger.debug("GEMS_ENFLAME_GCU400 ROW_STACK")
 
     aligned = _fast_stack_eligible(tensors)
     if aligned is not None:

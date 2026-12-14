@@ -1430,7 +1430,7 @@ def linalg_matrix_norm(
     provided, writes the result into it and returns the same (aliased) tensor
     (out variant); otherwise returns a freshly-allocated result.
     """
-    logger.debug("GEMS_ENFLAME LINALG_MATRIX_NORM")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_MATRIX_NORM")
     return _linalg_matrix_norm_impl(
         A, ord=ord, dim=dim, keepdim=keepdim, dtype=dtype, out=out
     )

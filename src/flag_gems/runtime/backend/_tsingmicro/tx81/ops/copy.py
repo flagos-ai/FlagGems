@@ -251,7 +251,7 @@ def _expand_like(src: torch.Tensor, target_shape: torch.Size) -> torch.Tensor:
 def copy(
     template: torch.Tensor, src: torch.Tensor, *, non_blocking: Optional[bool] = False
 ):
-    logger.debug("GEMS_TSINGMICRO COPY (functional)")
+    logger.debug("GEMS_TSINGMICRO_TX81 COPY (functional)")
     out = torch.empty_strided(
         template.size(), template.stride(), dtype=template.dtype, device=template.device
     )
@@ -346,7 +346,7 @@ def _cudagraph_copy_(dst: torch.Tensor, src: torch.Tensor, non_blocking: bool):
 
 
 def copy_(dst: torch.Tensor, src: torch.Tensor, non_blocking: bool = False):
-    logger.debug("GEMS_TSINGMICRO COPY_")
+    logger.debug("GEMS_TSINGMICRO_TX81 COPY_")
     if _FORCE_CUDAGRAPH:
         return _cudagraph_copy_(dst, src, non_blocking)
     if isinstance(src, (int, float, bool)):

@@ -14,6 +14,14 @@ DTYPES = (
     if QUICK_MODE
     else utils.FLOAT_DTYPES + [pytest.param(torch.float64, marks=_SKIP_FP64)]
 )
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
+
+def _ref_upsample_nearest1d_backward_uint8(grad_output, output_size, input_size):
+    ref_grad_output = utils.to_reference(grad_output).cpu().to(torch.float32)
+    return torch.ops.aten.upsample_nearest1d_backward.default(
+        ref_grad_output, output_size, input_size
+    ).to(torch.uint8)
 
 
 # Core shapes exercised by SHAPES (mirrors worktree CI branch).
@@ -74,10 +82,13 @@ def test_upsample_nearest1d_backward(shape, dtype, noncontiguous):
     utils.gems_assert_close(result, reference, dtype)
 
 
+SCALE_CASES = [(3, 5, 1.6), (4, 7, 2.0), (9, 4, 0.5)]
+if IS_KUNLUNXIN:
+    SCALE_CASES += [(8, 4, 0.5), (1376, 688, 0.5)]
+
+
 @pytest.mark.upsample_nearest1d_backward
-@pytest.mark.parametrize(
-    "input_w,output_w,scale", [(3, 5, 1.6), (4, 7, 2.0), (9, 4, 0.5)]
-)
+@pytest.mark.parametrize("input_w,output_w,scale", SCALE_CASES)
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_upsample_nearest1d_backward_with_scale(input_w, output_w, scale, dtype):
     if (
@@ -107,6 +118,67 @@ def test_upsample_nearest1d_backward_with_scale(input_w, output_w, scale, dtype)
 
 
 @pytest.mark.upsample_nearest1d_backward
+@pytest.mark.parametrize("shape", [(16, 16, 64, 96), (17, 16, 64, 96)])
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_upsample_nearest1d_backward_half_scale(shape, dtype):
+    batch, channels, input_w, output_w = shape
+    scale = 1.5
+    grad_output = torch.randn(
+        (batch, channels, output_w), dtype=dtype, device=flag_gems.device
+    )
+    ref_grad_output = utils.to_reference(grad_output)
+    output_size = (output_w,)
+    input_size = (batch, channels, input_w)
+
+    reference = torch.ops.aten.upsample_nearest1d_backward.default(
+        ref_grad_output, output_size, input_size, scale
+    )
+    result = flag_gems.upsample_nearest1d_backward(
+        grad_output, output_size, input_size, scale
+    )
+
+    utils.gems_assert_close(result, reference, dtype)
+
+
+@pytest.mark.upsample_nearest1d_backward
+@pytest.mark.skipif(
+    not IS_KUNLUNXIN, reason="wide-window runtime loop is vendor specific"
+)
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_upsample_nearest1d_backward_wide_window(dtype):
+    grad_output = torch.randn((2, 3, 1000), dtype=dtype, device=flag_gems.device)
+    ref_grad_output = utils.to_reference(grad_output)
+    output_size = (1000,)
+    input_size = (2, 3, 1)
+
+    reference = torch.ops.aten.upsample_nearest1d_backward.default(
+        ref_grad_output.cpu(), output_size, input_size
+    )
+    result = flag_gems.upsample_nearest1d_backward(grad_output, output_size, input_size)
+
+    utils.gems_assert_close(result, reference, dtype)
+
+
+@pytest.mark.upsample_nearest1d_backward
+@pytest.mark.skipif(not IS_KUNLUNXIN, reason="trailing-tail window is vendor specific")
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_upsample_nearest1d_backward_scale_gap(dtype):
+    grad_output = torch.randn((2, 3, 9), dtype=dtype, device=flag_gems.device)
+    ref_grad_output = utils.to_reference(grad_output)
+    output_size = (9,)
+    input_size = (2, 3, 4)
+
+    reference = torch.ops.aten.upsample_nearest1d_backward.default(
+        ref_grad_output.cpu(), output_size, input_size, 2.0
+    )
+    result = flag_gems.upsample_nearest1d_backward(
+        grad_output, output_size, input_size, 2.0
+    )
+
+    utils.gems_assert_close(result, reference, dtype)
+
+
+@pytest.mark.upsample_nearest1d_backward
 @pytest.mark.parametrize("shape", [(0, 3, 7, 13), (2, 0, 7, 13)])
 def test_upsample_nearest1d_backward_empty(shape):
     batch, channels, input_w, output_w = shape
@@ -127,13 +199,20 @@ def test_upsample_nearest1d_backward_empty(shape):
 def test_upsample_nearest1d_backward_uint8():
     if flag_gems.vendor_name == "ascend":
         pytest.skip("Ascend native nearest1d backward does not support uint8")
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip("gcu native aten upsample_nearest1d_backward has no uint8 kernel")
     grad_output = torch.randint(
         0, 256, (2, 3, 17), dtype=torch.uint8, device=flag_gems.device
     )
     expected_abi = (grad_output.device, grad_output.dtype, (2, 3, 5))
-    reference = torch.ops.aten.upsample_nearest1d_backward.default(
-        grad_output, (17,), (2, 3, 5)
-    )
+    if IS_KUNLUNXIN:
+        reference = _ref_upsample_nearest1d_backward_uint8(
+            grad_output, (17,), (2, 3, 5)
+        )
+    else:
+        reference = torch.ops.aten.upsample_nearest1d_backward.default(
+            grad_output, (17,), (2, 3, 5)
+        )
     result = flag_gems.upsample_nearest1d_backward(grad_output, (17,), (2, 3, 5))
     _assert_result_abi(result, expected_abi)
     utils.gems_assert_equal(result, reference)
