@@ -33,6 +33,11 @@ does compile correctly.
 
 The global-memory round-robin schedule visits every pair exactly once per
 sweep; each step rotates ``n // 2`` disjoint pairs in parallel.
+
+The backward is evaluated on-device with one ``tl.dot`` per kernel (the XPU
+backend rejects kernels containing two or more dots and does not lower
+``tl.trans``), so every product is materialized through a transposed-index
+matmul kernel and the gap-scaled middle term is assembled by a flat 1-D pass.
 """
 
 import logging
@@ -43,7 +48,6 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 
-from .bmm import bmm
 from .eye import eye
 
 logger = logging.getLogger(__name__)
@@ -436,13 +440,88 @@ def _real_jacobi(Af, n, cv, uplo_l=True):
                 BN=BN,
                 HALF=cnt,
             )
-        WS = torch.diagonal(work, dim1=-2, dim2=-1).contiguous()
+        # One Newton-Schulz step reorthonormalizes V and a Rayleigh diagonal
+        # of the rotated eigenbasis removes the fp32 accumulation drift of the
+        # sequential rotations, keeping gradients accurate at small entries.
+        V_use = V
+        if cv and n >= 2:
+            block = 16
+            order = triton.cdiv(n, block) * block
+            total_elem = B * n * n
+            grid_pad = (triton.cdiv(total_elem, 256),)
+            v_pad = torch.zeros(
+                (B, order, order), dtype=torch.float32, device=Af.device
+            )
+            a_pad = torch.zeros_like(v_pad)
+            _eigh_bwd_pad_kernel[grid_pad](V, v_pad, n, order, total_elem, BLOCK=256)
+            _eigh_bwd_pad_kernel[grid_pad](work, a_pad, n, order, total_elem, BLOCK=256)
+            tiles = order // block
+            grid3 = (B, tiles, tiles)
+            gram = torch.empty_like(v_pad)
+            _eigh_bwd_mm_kernel[grid3](
+                v_pad,
+                v_pad,
+                gram,
+                N=order,
+                TRANS_A=True,
+                TRANS_B=False,
+                IS_F64=False,
+                BLOCK=block,
+            )
+            q_mat = torch.empty_like(v_pad)
+            total_pad = B * order * order
+            _eigh_refine_q_kernel[(triton.cdiv(total_pad, 256),)](
+                gram, q_mat, order, total_pad, BLOCK=256
+            )
+            v_new_pad = torch.empty_like(v_pad)
+            _eigh_bwd_mm_kernel[grid3](
+                v_pad,
+                q_mat,
+                v_new_pad,
+                N=order,
+                TRANS_A=False,
+                TRANS_B=False,
+                IS_F64=False,
+                BLOCK=block,
+            )
+            m_mat = torch.empty_like(v_pad)
+            _eigh_bwd_mm_kernel[grid3](
+                a_pad,
+                q_mat,
+                m_mat,
+                N=order,
+                TRANS_A=False,
+                TRANS_B=False,
+                IS_F64=False,
+                BLOCK=block,
+            )
+            r_mat = torch.empty_like(v_pad)
+            _eigh_bwd_mm_kernel[grid3](
+                q_mat,
+                m_mat,
+                r_mat,
+                N=order,
+                TRANS_A=True,
+                TRANS_B=False,
+                IS_F64=False,
+                BLOCK=block,
+            )
+            V_use = torch.empty((B, n, n), dtype=torch.float32, device=Af.device)
+            _eigh_bwd_crop_kernel[grid_pad](
+                v_new_pad, V_use, n, order, total_elem, BLOCK=256
+            )
+            WS = torch.empty((B, n), dtype=torch.float32, device=Af.device)
+            _eigh_diag_kernel[(triton.cdiv(B * n, 256),)](
+                r_mat, WS, n, order, B * n, BLOCK=256
+            )
+        else:
+            WS = torch.diagonal(work, dim1=-2, dim2=-1).contiguous()
         W_OUT = torch.empty_like(WS)
         PERM = torch.empty((B, n), dtype=torch.int32, device=Af.device)
         _eigh_rank_kernel[(B * n,)](WS, W_OUT, PERM, N=n, BN=BN)
         if cv:
             V_OUT = torch.empty_like(V)
-            _eigh_gather_kernel[(B * n,)](V, PERM, V_OUT, N=n, BN=BN)
+            _eigh_gather_kernel[(B * n,)](V_use, PERM, V_OUT, N=n, BN=BN)
             return W_OUT, V_OUT
         return W_OUT, torch.empty((0,), dtype=torch.float32, device=Af.device)
 
@@ -522,47 +601,266 @@ def _eigh_forward(A, UPLO, compute_v):
 
 
 @triton.jit
-def _build_eigh_gradient_middle(projected, eigvals, grad_w, middle, n, size,
-                                HAS_V: tl.constexpr, HAS_W: tl.constexpr, BLOCK: tl.constexpr):
+def _eigh_refine_q_kernel(GRAM, Q, order: tl.constexpr, size, BLOCK: tl.constexpr):
+    # Q = 3/2 I - 1/2 V^T V: one Newton-Schulz reorthonormalization factor.
     off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     valid = off < size
-    col = off % n
-    row = (off // n) % n
-    batch = off // (n * n)
-    value = tl.full((BLOCK,), 0, dtype=middle.dtype.element_ty)
-    if HAS_V:
-        a = tl.load(projected + off, mask=valid, other=0)
-        b = tl.load(projected + batch * n * n + col * n + row, mask=valid, other=0)
-        wr = tl.load(eigvals + batch * n + row, mask=valid, other=0)
-        wc = tl.load(eigvals + batch * n + col, mask=valid, other=0)
-        value = tl.where(row != col, 0.5 * (a - b) / (wc - wr), 0)
+    plane = order * order
+    b = off // plane
+    rem = off - b * plane
+    i = rem // order
+    j = rem - i * order
+    g = tl.load(GRAM + off, mask=valid, other=0.0)
+    q = tl.where(i == j, 1.5, 0.0) - 0.5 * g
+    tl.store(Q + off, q, mask=valid)
+
+
+@triton.jit
+def _eigh_diag_kernel(
+    MAT, OUT, n: tl.constexpr, order: tl.constexpr, size, BLOCK: tl.constexpr
+):
+    # Write the diagonal of each padded (order, order) plane to (batch, n).
+    off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = off < size
+    b = off // n
+    i = off - b * n
+    val = tl.load(MAT + b * order * order + i * order + i, mask=valid, other=0.0)
+    tl.store(OUT + off, val, mask=valid)
+
+
+@triton.jit
+def _eigh_bwd_pad_kernel(
+    src, dst, n: tl.constexpr, order: tl.constexpr, size, BLOCK: tl.constexpr
+):
+    # Copy the leading n x n block of each (n, n) plane into a zero-padded
+    # (order, order) plane.  Flat 1-D indexing keeps every address affine.
+    off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = off < size
+    plane = n * n
+    b = off // plane
+    rem = off - b * plane
+    i = rem // n
+    j = rem - i * n
+    val = tl.load(src + off, mask=valid, other=0.0)
+    tl.store(dst + b * order * order + i * order + j, val, mask=valid)
+
+
+@triton.jit
+def _eigh_bwd_mm_kernel(
+    A,
+    B,
+    C,
+    N: tl.constexpr,
+    TRANS_A: tl.constexpr,
+    TRANS_B: tl.constexpr,
+    IS_F64: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # Single-dot blocked C = op(A) op(B) on padded (N, N) planes.  No masks:
+    # N is a whole multiple of BLOCK and the buffers are zero-padded.
+    pid_b = tl.program_id(0)
+    pid_i = tl.program_id(1)
+    pid_j = tl.program_id(2)
+    ri = pid_i * BLOCK + tl.arange(0, BLOCK)
+    rj = pid_j * BLOCK + tl.arange(0, BLOCK)
+    rk = tl.arange(0, BLOCK)
+    acc = tl.zeros((BLOCK, BLOCK), dtype=tl.float64 if IS_F64 else tl.float32)
+    base = pid_b * N * N
+    for k0 in range(0, N, BLOCK):
+        kk = k0 + rk
+        if TRANS_A:
+            a = tl.load(A + base + kk[None, :] * N + ri[:, None])
+        else:
+            a = tl.load(A + base + ri[:, None] * N + kk[None, :])
+        if TRANS_B:
+            b = tl.load(B + base + rj[None, :] * N + rk[:, None] + k0)
+        else:
+            b = tl.load(B + base + (rk[:, None] + k0) * N + rj[None, :])
+        acc += tl.dot(a, b, input_precision="ieee")
+    tl.store(C + base + ri[:, None] * N + rj[None, :], acc)
+
+
+@triton.jit
+def _eigh_bwd_y_kernel(
+    X,
+    W,
+    GW,
+    Y,
+    n: tl.constexpr,
+    order: tl.constexpr,
+    size,
+    HAS_X: tl.constexpr,
+    HAS_W: tl.constexpr,
+    IS_F64: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # Flat elementwise Y = diag(grad_w) + F * (X - X^T) / 2 where
+    # X = V^T grad_v and F[i, j] = 1 / (w[j] - w[i]) off the diagonal.
+    # Entries outside the leading n x n block stay zero.
+    off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = off < size
+    plane = order * order
+    b = off // plane
+    rem = off - b * plane
+    i = rem // order
+    j = rem - i * order
+    real = valid & (i < n) & (j < n)
+    ilog = tl.minimum(i, n - 1)
+    jlog = tl.minimum(j, n - 1)
+    acc_ty = tl.float64 if IS_F64 else tl.float32
+    value = tl.zeros((BLOCK,), dtype=acc_ty)
+    if HAS_X:
+        x_ij = tl.load(X + off, mask=valid, other=0.0).to(acc_ty)
+        x_ji = tl.load(X + b * plane + j * order + i, mask=valid, other=0.0).to(acc_ty)
+        wi = tl.load(W + b * n + ilog, mask=valid, other=0.0).to(acc_ty)
+        wj = tl.load(W + b * n + jlog, mask=valid, other=0.0).to(acc_ty)
+        offdiag = real & (i != j)
+        gap = tl.where(offdiag, wj - wi, 1.0)
+        value = tl.where(offdiag, 0.5 * (x_ij - x_ji) / gap, value)
     if HAS_W:
-        dw = tl.load(grad_w + batch * n + row, mask=valid, other=0)
-        value = tl.where(row == col, dw, value)
-    tl.store(middle + off, value, mask=valid)
+        gw = tl.load(GW + b * n + ilog, mask=valid, other=0.0).to(acc_ty)
+        value = tl.where(real & (i == j), gw, value)
+    tl.store(Y + off, value, mask=valid)
+
+
+@triton.jit
+def _eigh_bwd_crop_kernel(
+    src, dst, n: tl.constexpr, order: tl.constexpr, size, BLOCK: tl.constexpr
+):
+    # Copy the leading n x n block of each padded (order, order) plane into a
+    # contiguous (n, n) output plane.
+    off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = off < size
+    plane = n * n
+    b = off // plane
+    rem = off - b * plane
+    i = rem // n
+    j = rem - i * n
+    val = tl.load(src + b * order * order + i * order + j, mask=valid, other=0.0)
+    tl.store(dst + off, val, mask=valid)
 
 
 def _eigh_device_gradient(grad_w, grad_v, w, v):
+    """Evaluate ``grad_A = V Y V^T`` with one-dot kernels.
+
+    The XPU Triton compiler rejects kernels containing two or more ``tl.dot``
+    ops and does not lower ``tl.trans``, so ``Y = diag(grad_w) + F *
+    (V^T grad_v - grad_v^T V) / 2`` is staged through separate matmuls and one
+    flat elementwise kernel.  Matrices are zero-padded to a 16-wide tile so no
+    2-D masked tile is needed; the padded band is inert in ``Y``.
+    """
     n = v.shape[-1]
     if v.numel() == 0:
         return torch.empty_like(v)
-    vectors = v.reshape(-1, n, n)
-    transposed = vectors.transpose(1, 2).contiguous()
-    projected = bmm(transposed, grad_v.reshape_as(vectors).contiguous()) if grad_v is not None else vectors
-    middle = torch.empty(vectors.shape, dtype=v.dtype, device=v.device)
-    count = middle.numel()
-    _build_eigh_gradient_middle[(triton.cdiv(count, 256),)](
-        projected, w.contiguous(), grad_w.contiguous() if grad_w is not None else w,
-        middle, n, count, grad_v is not None, grad_w is not None, BLOCK=256,
+    out_dtype = v.dtype
+    work = torch.float64 if out_dtype == torch.float64 else torch.float32
+    is_f64 = work == torch.float64
+    batch = v.numel() // (n * n)
+
+    def _flat_3d(t):
+        t = t.reshape(batch, n, n) if t.shape != (batch, n, n) else t
+        if t.dtype != work:
+            t = t.to(work)
+        return t if t.is_contiguous() else t.contiguous()
+
+    def _flat_2d(t):
+        t = t.reshape(batch, n) if t.shape != (batch, n) else t
+        if t.dtype != work:
+            t = t.to(work)
+        return t if t.is_contiguous() else t.contiguous()
+
+    flat_v = _flat_3d(v)
+    flat_w = _flat_2d(w)
+    flat_gv = _flat_3d(grad_v) if grad_v is not None else None
+    flat_gw = _flat_2d(grad_w) if grad_w is not None else None
+
+    block = 16
+    order = triton.cdiv(n, block) * block
+    if order != n:
+        total = batch * n * n
+        grid_pad = (triton.cdiv(total, 256),)
+        v_pad = torch.zeros((batch, order, order), dtype=work, device=v.device)
+        _eigh_bwd_pad_kernel[grid_pad](flat_v, v_pad, n, order, total, BLOCK=256)
+        if flat_gv is not None:
+            gv_pad = torch.zeros_like(v_pad)
+            _eigh_bwd_pad_kernel[grid_pad](flat_gv, gv_pad, n, order, total, BLOCK=256)
+        else:
+            gv_pad = None
+    else:
+        v_pad = flat_v
+        gv_pad = flat_gv
+
+    tiles = order // block
+    grid = (batch, tiles, tiles)
+    if gv_pad is not None:
+        x_mat = torch.empty((batch, order, order), dtype=work, device=v.device)
+        _eigh_bwd_mm_kernel[grid](
+            v_pad,
+            gv_pad,
+            x_mat,
+            N=order,
+            TRANS_A=True,
+            TRANS_B=False,
+            IS_F64=is_f64,
+            BLOCK=block,
+        )
+    else:
+        x_mat = v_pad
+
+    y_mat = torch.empty((batch, order, order), dtype=work, device=v.device)
+    total_y = batch * order * order
+    _eigh_bwd_y_kernel[(triton.cdiv(total_y, 256),)](
+        x_mat,
+        flat_w,
+        flat_gw if flat_gw is not None else flat_w,
+        y_mat,
+        n,
+        order,
+        total_y,
+        HAS_X=gv_pad is not None,
+        HAS_W=flat_gw is not None,
+        IS_F64=is_f64,
+        BLOCK=256,
     )
-    return bmm(bmm(vectors.contiguous(), middle), transposed).reshape_as(v)
+
+    t_mat = torch.empty_like(y_mat)
+    _eigh_bwd_mm_kernel[grid](
+        v_pad,
+        y_mat,
+        t_mat,
+        N=order,
+        TRANS_A=False,
+        TRANS_B=False,
+        IS_F64=is_f64,
+        BLOCK=block,
+    )
+    c_mat = torch.empty_like(y_mat)
+    _eigh_bwd_mm_kernel[grid](
+        t_mat,
+        v_pad,
+        c_mat,
+        N=order,
+        TRANS_A=False,
+        TRANS_B=True,
+        IS_F64=is_f64,
+        BLOCK=block,
+    )
+
+    total_out = batch * n * n
+    grad_a = torch.empty((batch, n, n), dtype=out_dtype, device=v.device)
+    _eigh_bwd_crop_kernel[(triton.cdiv(total_out, 256),)](
+        c_mat, grad_a, n, order, total_out, BLOCK=256
+    )
+    return grad_a.reshape(v.shape)
 
 
 class _EighBackward(torch.autograd.Function):
     """Autograd wrapper keeping the forward on this backend's kernels.
 
-    The generic backward launch is reused for the gradient; it consumes the
-    same ``(w, V)`` contract that this forward produces.
+    The backward is evaluated on-device with ``_eigh_device_gradient``: the
+    shared launch helper's multi-dot kernels and ``tl.trans`` are rejected by
+    the XPU backend, so the products are staged through one-dot kernels and a
+    flat elementwise pass.
     """
 
     @staticmethod
