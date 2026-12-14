@@ -114,4 +114,5 @@ class Sigmoid(torch.autograd.Function):
 
 
 def sigmoid(A):
+    logger.debug("GEMS_METAX SIGMOID")
     return Sigmoid.apply(A)

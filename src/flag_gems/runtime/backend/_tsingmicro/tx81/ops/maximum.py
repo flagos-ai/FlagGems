@@ -87,7 +87,7 @@ def _maximum_with_cpu_scalar(scalar, tensor):
 
 
 def maximum(X, Y):
-    logger.debug("GEMS_TSINGMICRO MAXIMUM")
+    logger.debug("GEMS_TSINGMICRO_TX81 MAXIMUM")
     if X.device == Y.device:
         _check_backend(X)
         return maximum_kernel(X, Y)

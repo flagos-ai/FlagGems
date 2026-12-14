@@ -31,6 +31,7 @@ def _gt_inplace_kernel(a_ptr, b_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
 
 
 def gt_tensor_(A, B):
+    logger.debug("GEMS_METAX GT_TENSOR_")
     n_elements = A.numel()
     if n_elements == 0:
         return A
