@@ -14,8 +14,12 @@
 
 import logging
 
+import torch
 import triton
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
+
+from flag_gems.ops.neg import _needs_graph_op
+from flag_gems.ops.neg import neg as graph_neg
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
@@ -42,6 +46,8 @@ def neg_func(x):
 
 def neg(A):
     logger.debug("GEMS_KUNLUNXIN NEG")
+    if _needs_graph_op(A) or (torch.is_grad_enabled() and A.requires_grad):
+        return graph_neg(A)
     return neg_func(A)
 
 
