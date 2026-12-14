@@ -406,6 +406,8 @@ def cat_out(
     *,
     out: torch.Tensor,
 ) -> torch.Tensor:
+    logger.debug("GEMS_ENFLAME_GCU300 CAT_OUT")
+    A = list(A)
     if not out.is_contiguous() or any(
         t.ndim == 0
         or t.numel() == 0
@@ -426,8 +428,6 @@ def cat_out(
         assert_no_overlap(out, tensor)
         if output_numel != out.numel():
             assert_no_overlap(out, tensor, destination_numel=output_numel)
-    logger.debug("GEMS_ENFLAME CAT_OUT")
-    A = list(A)
     if _should_use_uint8_view_path(A):
         mode, payload, original_dtype = _cat_build_working_list_uint8_view(A, dim)
         if mode == "single":

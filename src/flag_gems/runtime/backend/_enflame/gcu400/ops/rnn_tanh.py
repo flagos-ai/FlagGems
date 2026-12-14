@@ -3886,7 +3886,7 @@ def rnn_tanh_data(
     bidirectional,
 ):
     """PackedSequence overload of :func:`rnn_tanh`, implemented in Triton."""
-    logger.debug("GEMS_ENFLAME RNN_TANH_DATA")
+    logger.debug("GEMS_ENFLAME_GCU400 RNN_TANH_DATA")
     if data.ndim != 2:
         raise RuntimeError(f"rnn_tanh.data: expected 2-D data, got {data.ndim}-D")
     params = tuple(params)
