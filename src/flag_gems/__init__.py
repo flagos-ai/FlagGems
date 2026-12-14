@@ -2840,17 +2840,22 @@ _FULL_CONFIG = (
     ("unfold_backward", unfold_backward),
     ("unfold_copy", unfold_copy),
     ("uniform", uniform),
-    # Autograd fallthrough: the _UniformInplace wrapper in
-    # ``flag_gems.ops.uniform`` owns the differentiable path and calls
-    # ``flag_gems.uniform_backward``. There is deliberately no
-    # "uniform_backward" entry: ATen has no ``aten::uniform_backward`` schema,
-    # so the backward kernel is reached only through
-    # _UniformInplace.backward.
+    # Route the differentiable in-place path through ``flag_gems.uniform_``.
+    # The backend-specific Autograd key must hold a real implementation rather
+    # than a fallthrough: with a fallthrough, ``ADInplaceOrView`` runs first and
+    # (a) samples the replacement values before the leaf guard can reject the
+    # call -- touching the data *and* advancing the RNG stream -- and
+    # (b) bumps the version counter a second time on top of
+    # ``_UniformInplace.mark_dirty``. ``uniform_`` guards before sampling and
+    # owns the single bump itself. Same wiring as ``gt_``/``ge_``.
+    # There is deliberately no "uniform_backward" entry: ATen has no
+    # ``aten::uniform_backward`` schema, so the backward kernel is reached only
+    # through _UniformInplace.backward.
     (
         "uniform_",
         uniform_,
         None,
-        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+        (AUTOGRAD_BACKEND_DISPATCH_KEY,),
     ),
     ("unique_consecutive", unique_consecutive),
     ("unique_dim", unique_dim),

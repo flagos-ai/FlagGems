@@ -245,18 +245,14 @@ def test_uniform_backward_version_counter(dtype):
 
     Exercised through the isolated FlagGems registration (not native ATen), so
     it pins the *bridge*'s in-place semantics: the forward must build
-    ``_UniformInplaceBackward`` and advance ``_version``, and a tensor saved for
-    backward before the call must be rejected afterwards ("modified by an
-    inplace operation"). That invalidation is the property the version counter
-    exists to provide, so it is asserted directly rather than by an exact count.
-
-    Exact-count note: native ``uniform_`` advances the counter by exactly one.
-    Going through a ``Function.apply`` bridge advances it once for the
-    dispatcher's ``ADInplaceOrView`` layer and once for ``ctx.mark_dirty`` -- a
-    double bump that is pre-existing and repo-wide (the identical pattern in
-    upstream ``fill_`` and ``exponential_`` bridges shows the same 2-vs-1), not
-    something this operator introduces. The assertion is therefore "advances",
-    plus the stronger saved-tensor check, which is what correctness depends on.
+    ``_UniformInplaceBackward`` and advance ``_version`` by exactly one, and a
+    tensor saved for backward before the call must be rejected afterwards
+    ("modified by an inplace operation"). The exact-count assertion matches
+    native ``uniform_``, which advances the counter once; it previously
+    advanced by 2 here because ``ctx.mark_dirty`` and the dispatcher's
+    ``ADInplaceOrView`` layer each bumped it. The wiring now registers a real
+    implementation at the Autograd key (so ``ADInplaceOrView`` does not run)
+    and ``mark_dirty`` alone owns the bump.
     """
     x = torch.randn((5, 3), dtype=dtype, device=flag_gems.device).requires_grad_()
     target = x * 1.0
@@ -274,7 +270,10 @@ def test_uniform_backward_version_counter(dtype):
         ).__name__
     finally:
         lib._destroy()
-    assert target._version > version_before
+    assert target._version == version_before + 1, (
+        f"uniform_ advanced _version by {target._version - version_before} "
+        "where native advances by exactly one"
+    )
     # The version advance must be observable to autograd: a graph that saved the
     # pre-mutation tensor may no longer be backpropped.
     with pytest.raises(RuntimeError, match="modified by an inplace operation"):
@@ -330,3 +329,119 @@ def test_uniform_backward_kernel_ran(dtype):
     ]
     assert any("zeros_kernel" in name for name, _ in launches), launches
     assert torch.count_nonzero(dx) == 0
+
+
+@pytest.mark.uniform_backward
+@pytest.mark.parametrize(
+    "make_receiver",
+    [
+        lambda: torch.randn(8, device=flag_gems.device).requires_grad_(),
+        lambda: torch.randn((4, 5), device=flag_gems.device)
+        .requires_grad_()
+        .view(4, 5),
+        lambda: torch.randn(8, device=flag_gems.device).detach().requires_grad_(True),
+    ],
+    ids=["leaf", "view-of-leaf", "detached-leaf"],
+)
+def test_uniform_backward_rejected_call_preserves_data(make_receiver):
+    """A rejected ``uniform_`` must leave the tensor's data bit-identical.
+
+    Native checks for a grad-requiring leaf (and a view of one) *before* the
+    kernel samples, so the rejection leaves the buffer untouched. The previous
+    wiring sampled first and let ``ADInplaceOrView`` reject afterwards, so the
+    tensor came back filled with fresh random values. Assert the full tensor is
+    bit-identical afterwards.
+    """
+    receiver = make_receiver()
+    before = receiver.detach().clone()
+
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["uniform_"])
+        with pytest.raises(RuntimeError, match="leaf Variable that requires grad"):
+            receiver.uniform_()
+    finally:
+        lib._destroy()
+
+    assert torch.equal(receiver.detach(), before), (
+        f"rejected uniform_ mutated the data: before={before.tolist()} "
+        f"after={receiver.detach().tolist()}"
+    )
+    assert (
+        receiver._version == 0
+    ), f"rejected uniform_ must not advance _version, got {receiver._version}"
+
+
+@pytest.mark.uniform_backward
+@pytest.mark.parametrize("shape", [(1,), (17,), (4, 7), (33, 17)])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_uniform_backward_rejected_call_does_not_advance_rng(shape, dtype):
+    """A rejected ``uniform_`` must not consume RNG state.
+
+    Native rejects a grad-requiring leaf before it draws any random numbers, so
+    the global generator is left untouched. The buggy wiring sampled inside the
+    forward and rejected in ``ADInplaceOrView`` afterwards, advancing the
+    stream. Check both the global CUDA generator and an explicit ``generator=``.
+    """
+    before = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    receiver = before.clone().requires_grad_()
+    rng_before = torch.cuda.get_rng_state().clone()
+    gen = torch.Generator(device=flag_gems.device)
+    gen.manual_seed(2024)
+    gen_before = gen.get_state().clone()
+
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["uniform_"])
+        with pytest.raises(RuntimeError, match="leaf Variable that requires grad"):
+            receiver.uniform_(generator=gen)
+    finally:
+        lib._destroy()
+
+    assert torch.equal(
+        torch.cuda.get_rng_state(), rng_before
+    ), "rejected uniform_ advanced the global CUDA RNG state"
+    assert torch.equal(
+        gen.get_state(), gen_before
+    ), "rejected uniform_ advanced the explicit generator's state"
+
+
+@pytest.mark.uniform_backward
+@pytest.mark.parametrize("shape", [(1,), (17,), (4, 7), (33, 17)])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_uniform_backward_version_increments_exactly_once(shape, dtype):
+    """A valid non-leaf in-place ``uniform_`` advances ``_version`` by one.
+
+    Native ``uniform_`` advances the counter exactly once. The buggy bridge let
+    both ``ADInplaceOrView`` and ``ctx.mark_dirty`` bump it, so a valid call
+    reported a delta of 2. Compare against native in the same process rather
+    than hard-coding an integer, so the assertion pins equality with native.
+    """
+    ref_leaf = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    ref_leaf.requires_grad_(True)
+    ref_receiver = ref_leaf * 1.0
+    ref_before = ref_receiver._version
+    ref_receiver.uniform_()
+    ref_delta = ref_receiver._version - ref_before
+    assert ref_delta == 1, f"native delta changed: {ref_delta}"
+
+    leaf = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    leaf.requires_grad_(True)
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["uniform_"])
+        receiver = leaf * 1.0
+        before = receiver._version
+        out = receiver.uniform_()
+        assert type(out.grad_fn).__name__ == "_UniformInplaceBackward", type(
+            out.grad_fn
+        ).__name__
+        delta = receiver._version - before
+    finally:
+        lib._destroy()
+
+    assert delta == ref_delta, (
+        f"FlagGems uniform_ advanced _version by {delta}, native advances by "
+        f"{ref_delta}"
+    )
+    assert delta == 1, delta

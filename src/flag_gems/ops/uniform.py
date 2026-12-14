@@ -135,13 +135,27 @@ def _uniform_impl(self, from_=0.0, to=1.0, *, generator=None):
 class _UniformInplace(torch.autograd.Function):
     """Autograd bridge for ``uniform_``.
 
-    ``_FULL_CONFIG`` overrides the device key of ``aten::uniform_`` but leaves
-    the Autograd key to ATen's ``UniformBackward0``.  Without a bridge of our
-    own the Triton ``uniform_backward`` kernel would never run, so the
-    differentiable path is routed through this Function, whose ``backward``
-    calls ``flag_gems.ops.uniform_backward``.
+    ``_FULL_CONFIG`` registers ``flag_gems.uniform_`` at *both* the device key
+    and the backend-specific Autograd key (``AutogradCUDA`` on NVIDIA; the same
+    wiring ``gt_``/``ge_`` use).  Without the Autograd registration ATen's
+    ``UniformBackward0`` owns the differentiable path and our Triton
+    ``uniform_backward`` kernel never runs.
 
-    The RNG behaviour is unchanged: the forward still draws
+    Two invariants follow from that wiring and are why ``uniform_`` itself does
+    the guard and the version bump:
+
+    * With a kernel registered at the Autograd key, ``ADInplaceOrView`` does
+      not run, so the "leaf Variable ... in an in-place operation" check has to
+      happen before the kernel samples anything.  Rejecting first also matches
+      native twice over: the data is left untouched *and* no philox counters
+      are drawn from the generator, so a rejected call does not perturb the
+      RNG stream.
+    * The version counter advances exactly once -- from ``mark_dirty`` on the
+      differentiable path and from the explicit ``increment_version`` on the
+      plain path -- instead of the +2 that ``mark_dirty`` plus an
+      ``ADInplaceOrView`` bump produced.
+
+    The RNG behaviour is unchanged for accepted calls: the forward still draws
     ``numel`` philox counters from the generator (or the given ``generator``),
     so the sampled values -- and the generator's resulting state -- match a
     native ``uniform_`` call exactly.
@@ -149,10 +163,8 @@ class _UniformInplace(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, self, from_, to, generator):
-        # ``mark_dirty`` is required: without it PyTorch does not treat the
-        # call as an in-place view op and the "leaf Variable ... used in an
-        # in-place operation" guard is skipped.  It also bumps the version
-        # counter, so the no-bridge path below does not need to.
+        # ``mark_dirty`` records the in-place write on the autograd node and
+        # advances the version counter for this path.
         ctx.mark_dirty(self)
         # Toggling grad off keeps the launch itself from being recorded again;
         # the Triton kernel allocates nothing and does not recurse into
@@ -171,11 +183,29 @@ class _UniformInplace(torch.autograd.Function):
 def uniform_(self, from_=0.0, to=1.0, *, generator=None):
     logger.debug("GEMS UNIFORM")
     if torch.is_grad_enabled() and self.requires_grad:
+        # Reject what native rejects *before* sampling, so a rejected call
+        # leaves the data bit-identical and does not advance the RNG stream.
+        # This function is registered at the Autograd key, so ADInplaceOrView
+        # does not run and would not have raised for us (see
+        # ``_UniformInplace``).
+        if self.is_leaf:
+            raise RuntimeError(
+                "a leaf Variable that requires grad is being used in an "
+                "in-place operation."
+            )
+        if self._base is not None and self._base.is_leaf:
+            raise RuntimeError(
+                "a view of a leaf Variable that requires grad is being used "
+                "in an in-place operation."
+            )
         return _UniformInplace.apply(self, from_, to, generator)
-    # ADInplaceOrView already bumps the version counter for the aten::uniform_
-    # in-place schema, the same as for ``fill_``; bumping it here as well would
-    # advance it twice and diverge from native PyTorch.
-    return _uniform_impl(self, from_, to, generator=generator)
+    # No autograd node is built on this path, so the write has to bump the
+    # version counter itself.  The Autograd-key registration means
+    # ADInplaceOrView does not do it for us either, and bumping here is what
+    # keeps the delta at native's +1.
+    _uniform_impl(self, from_, to, generator=generator)
+    torch.autograd.graph.increment_version(self)
+    return self
 
 
 def uniform(self, from_=0.0, to=1.0, *, generator=None):
