@@ -28,7 +28,7 @@ _BACKWARD_BRIDGE = "runtime.backend" not in flag_gems.log_normal.__module__
 @pytest.mark.log_normal_backward_
 @pytest.mark.skipif(
     not _BACKWARD_BRIDGE,
-    reason="this backend's log_normal has no FlagGems autograd bridge",
+    reason="this backend's log_normal has no generic autograd bridge (#11828)",
 )
 def test_log_normal_backward_():
     """Time the FlagGems autograd backward for ``log_normal``.

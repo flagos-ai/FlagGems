@@ -26,7 +26,7 @@ from . import accuracy_utils as utils
 _BACKWARD_BRIDGE = "runtime.backend" not in flag_gems.log_normal.__module__
 _needs_bridge = pytest.mark.skipif(
     not _BACKWARD_BRIDGE,
-    reason="this backend's log_normal has no FlagGems autograd bridge",
+    reason="this backend's log_normal has no generic autograd bridge (#11828)",
 )
 
 
@@ -127,7 +127,6 @@ def test_log_normal_backward_empty(dtype):
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_log_normal_backward_direct(dtype):
     """The exported entry point materialises the same zero gradient."""
-    # A compact matrix validates the public zero-gradient entry point.
     # A compact matrix validates the public zero-gradient entry point.
     shape = (64, 128)
     res_inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
