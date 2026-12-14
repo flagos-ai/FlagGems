@@ -109,9 +109,11 @@ def test_reduction_integer_reductions(name, dtype, dim):
 
 
 @pytest.mark.prod_dim
-@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend typed product")
+@pytest.mark.skipif(
+    flag_gems.vendor_name not in ("ascend", "metax"), reason="Typed product override"
+)
 @pytest.mark.parametrize("dtype", [None, torch.int64, torch.int32])
-def test_ascend_integer_product_non_inner(dtype):
+def test_integer_product_override_non_inner(dtype):
     host = torch.tensor([[16777217, -16777217], [3, 2]], dtype=torch.int32)
     expected = torch.prod(host, dim=0, keepdim=True, dtype=dtype)
     actual = flag_gems.prod_dim(host.to(flag_gems.device), 0, True, dtype=dtype)
