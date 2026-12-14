@@ -36,6 +36,10 @@ def argmax_maximum_nan(a, b):
 
 @triton.jit
 def argmax_reduce(values, indices, AXIS: tl.constexpr):
+    # Use a consistent NaN-aware maximum for every dispatch path. Padding
+    # follows valid lanes, so the smallest matching index always wins.
+    if values.dtype == tl.bfloat16:
+        values = values.to(tl.float32)
     if values.dtype.is_floating():
         maximum = tl.reduce(values, AXIS, argmax_maximum_nan)
         expanded = tl.expand_dims(maximum, AXIS)
@@ -152,8 +156,7 @@ def argmax_kernel_1(
         mask = offset < M
         min_value = get_dtype_min(inp.type.element_ty)
         inp_val = tl.load(inp_ptrs, mask=mask, other=min_value)
-        max_val, max_index = tl.max(inp_val, axis=0, return_indices=True)
-        max_index = max_index + pid * BLOCK_SIZE
+        max_val, max_index = argmax_reduce(inp_val, offset, 0)
         mid_value_ptr = mid_value + pid
         max_index_ptr = mid_index + pid
         tl.store(mid_value_ptr, max_val)
@@ -174,12 +177,10 @@ def argmax_kernel_2(mid_value, mid_index, out, mid_size, BLOCK_MID: tl.constexpr
     for start in range(0, mid_size, BLOCK_MID):
         offset = start + tl.arange(0, BLOCK_MID)
         values = tl.load(mid_value + offset, offset < mid_size, min_value).to(acc_type)
-        value, index = tl.max(
-            values, axis=0, return_indices=True, return_indices_tie_break_left=True
-        )
+        value, index = argmax_reduce(values, offset, 0)
         update = (value > best_value) | ((value != value) & (best_value == best_value))
         update = update | (start == 0)
-        original_index = tl.load(mid_index + start + index)
+        original_index = tl.load(mid_index + index)
         best_value = tl.where(update, value, best_value)
         best_index = tl.where(update, original_index, best_index)
     tl.store(out, best_index)
@@ -214,14 +215,12 @@ def argmax_kernel(
             mask = (m_offset[:, None] < M) & (n_offset[None, :] < N)
             inp_ptrs = inp + offset
             inp_vals = tl.load(inp_ptrs, mask=mask, other=min_value)
-            local_max, local_argmax = tl.max(
-                inp_vals, 1, return_indices=True, return_indices_tie_break_left=True
-            )
+            local_max, local_argmax = argmax_reduce(inp_vals, n_offset[None, :], 1)
             update = (local_max > max_values) | (
                 (local_max != local_max) & (max_values == max_values)
             )
             max_values = tl.where(update, local_max, max_values)
-            argmax_values = tl.where(update, start_n + local_argmax, argmax_values)
+            argmax_values = tl.where(update, local_argmax, argmax_values)
 
         offset_index = m_offset * K + pid_k
         out_index_ptrs = out_index + offset_index
@@ -248,7 +247,7 @@ def argmax_row_kernel(
             (rows[:, None] < M) & (cols[None, :] < N),
             get_dtype_min(dtype),
         )
-        idx = tl.argmax(values, 1, tie_break_left=True)
+        _, idx = argmax_reduce(values, cols[None, :], 1)
         tl.store(out + rows, idx.to(tl.int64), rows < M)
 
 
@@ -276,7 +275,7 @@ def argmax_strided_kernel(
                 (ns[:, None] < N) & (ks[None, :] < K),
                 get_dtype_min(dtype),
             )
-            idx = tl.argmax(values, 0, tie_break_left=True)
+            _, idx = argmax_reduce(values, ns[:, None], 0)
             tl.store(out + m * K + ks, idx.to(tl.int64), ks < K)
         else:
             best = tl.full((BLOCK_K,), get_dtype_min(dtype), acc_type)
@@ -288,12 +287,10 @@ def argmax_strided_kernel(
                     (nr[:, None] < N) & (ks[None, :] < K),
                     get_dtype_min(dtype),
                 )
-                val, idx = tl.max(
-                    values, 0, return_indices=True, return_indices_tie_break_left=True
-                )
+                val, idx = argmax_reduce(values, nr[:, None], 0)
                 update = (val > best) | ((val != val) & (best == best))
                 best = tl.where(update, val, best)
-                best_idx = tl.where(update, start * BLOCK_N + idx, best_idx)
+                best_idx = tl.where(update, idx, best_idx)
             tl.store(out + m * K + ks, best_idx.to(tl.int64), ks < K)
 
 
@@ -326,9 +323,7 @@ def argmax_stream_kernel(
             update = (x > vals) | ((x != x) & (vals == vals))
             vals = tl.where(update, x, vals)
             idx = tl.where(update, col[None, :], idx)
-        mx = tl.max(vals, 1)
-        match = (vals == mx[:, None]) | ((vals != vals) & (mx[:, None] != mx[:, None]))
-        result = tl.min(tl.where(match, idx, 2147483647), 1)
+        _, result = argmax_reduce(vals, idx, 1)
         tl.store(out + row, result.to(tl.int64), row < M)
 
 
@@ -443,7 +438,7 @@ def argmax(inp, dim=None, keepdim=False, *, dtype=None):
             elif K == 1:
                 if N <= 4096:
                     block_n = triton.next_power_of_2(N)
-                    budget = 16384 if inp.dtype == torch.float16 else 8192
+                    budget = 8192 if inp.dtype == torch.float16 else 4096
                     block_m = min(16, max(1, budget // block_n))
                     argmax_row_kernel[(min(65535, triton.cdiv(M, block_m)),)](
                         inp, out_index, M, N, block_m, block_n
