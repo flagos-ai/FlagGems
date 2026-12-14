@@ -46,7 +46,9 @@ def test_take_backward(input_shape, index_shape, dtype):
     res_out = flag_gems.take(inp, index)
     utils.gems_assert_close(res_out, ref_out, dtype)
 
-    out_grad = torch.randn_like(res_out)
+    # Small integer gradients keep repeated-index accumulation exact for fp16
+    # and bfloat16 regardless of GPU atomic scatter order.
+    out_grad = torch.randint(-2, 3, res_out.shape, device=flag_gems.device).to(dtype)
     ref_grad = utils.to_reference(out_grad, True)
 
     ref_in_grad = torch.autograd.grad(ref_out, ref_inp, ref_grad)[0]
@@ -104,6 +106,38 @@ def test_take_backward_repeated_indices(dtype=torch.float32):
     assert torch.allclose(
         res_in_grad, torch.tensor([0.0, 7.0, 0.0, 0.0], device=flag_gems.device)
     )
+    utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
+
+
+@pytest.mark.take_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_take_backward_negative_indices(dtype):
+    inp = torch.randn((8,), dtype=dtype, device=flag_gems.device).requires_grad_()
+    ref_inp = utils.to_reference(inp, True)
+    index = torch.tensor(
+        [0, -1, 2, -3, 2, -1, -8], dtype=torch.int64, device=flag_gems.device
+    )
+    ref_index = utils.to_reference(index, True).long()
+
+    ref_out = torch.take(ref_inp, ref_index)
+    res_out = flag_gems.take(inp, index)
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+    out_grad = torch.tensor(
+        [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0],
+        dtype=dtype,
+        device=flag_gems.device,
+    )
+    ref_grad = utils.to_reference(out_grad, True)
+    ref_in_grad = torch.autograd.grad(ref_out, ref_inp, ref_grad)[0]
+    res_in_grad = torch.autograd.grad(res_out, inp, out_grad)[0]
+
+    expected = torch.tensor(
+        [8.0, 0.0, 8.0, 0.0, 0.0, 4.0, 0.0, 8.0],
+        dtype=dtype,
+        device=flag_gems.device,
+    )
+    torch.testing.assert_close(res_in_grad, expected)
     utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
 
 

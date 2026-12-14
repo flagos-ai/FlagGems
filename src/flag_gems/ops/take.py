@@ -70,6 +70,7 @@ class _Take(torch.autograd.Function):
     def forward(ctx, input, index):
         ctx.save_for_backward(index)
         ctx.input_shape = input.shape
+        ctx.input_numel = input.numel()
         return _take_impl(input, index)
 
     @staticmethod
@@ -81,6 +82,10 @@ class _Take(torch.autograd.Function):
                 ctx.input_shape.numel(),
                 dtype=grad_output.dtype,
                 device=grad_output.device,
+            )
+            # Autograd normalization is required to match ATen's negative-index VJP.
+            index = torch.where(  # allow-torch-compute
+                index < 0, index + ctx.input_numel, index
             )
             flat.scatter_add_(
                 0,

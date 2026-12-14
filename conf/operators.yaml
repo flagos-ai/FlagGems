@@ -23547,7 +23547,7 @@ ops:
   description: Backward of take through autograd; the input gradient is the upstream
     gradient scatter-added into the flattened input at the index positions.
   for:
-  - take_backward
+  - take
   labels:
   - aten
   - pointwise
