@@ -559,6 +559,15 @@ def test_mm_out_preserves_selected_storage(layout):
 
 
 @pytest.mark.mm_out
+def test_mm_out_empty_expanded_view():
+    a = torch.empty((0, 3), device=flag_gems.device)
+    b = torch.empty((3, 4), device=a.device)
+    out = torch.empty((0, 1), device=a.device).expand(0, 4)
+    assert flag_gems.mm_out(a, b, out=out) is out
+    utils.gems_assert_equal(out, torch.mm(a.cpu(), b.cpu()))
+
+
+@pytest.mark.mm_out
 def test_mm_rejects_out_of_incompatible_dtype():
     a = torch.ones((2, 2), device=flag_gems.device)
     out = torch.full((2, 2), 9.0, dtype=torch.float16, device=flag_gems.device)
