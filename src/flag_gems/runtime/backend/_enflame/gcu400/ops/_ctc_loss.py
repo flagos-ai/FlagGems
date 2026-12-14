@@ -363,7 +363,7 @@ def _ctc_loss(
     zero_infinity: bool = False,
 ):
     """Public entry point: the signature is identical to the generic implementation."""
-    logger.debug("GEMS_ENFLAME _CTC_LOSS")
+    logger.debug("GEMS_ENFLAME_GCU400 _CTC_LOSS")
     return _ctc_loss_impl(
         log_probs,
         targets,

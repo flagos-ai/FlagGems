@@ -304,7 +304,7 @@ def _sspaddmm_impl(input, mat1, mat2, beta=1.0, alpha=1.0, out=None):
 
 
 def sspaddmm(input, mat1, mat2, *, beta=1.0, alpha=1.0):
-    logger.debug("GEMS_ENFLAME SSPADDMM")
+    logger.debug("GEMS_ENFLAME_GCU400 SSPADDMM")
     return _sspaddmm_impl(input, mat1, mat2, beta=beta, alpha=alpha)
 
 

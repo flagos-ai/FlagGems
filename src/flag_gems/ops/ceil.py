@@ -105,4 +105,5 @@ def ceil_(A):
 
 
 def ceil(A):
+    logger.debug("GEMS CEIL")
     return zero_autograd(A, lambda x: _ceil_forward(x), inplace=False)

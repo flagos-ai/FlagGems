@@ -407,7 +407,7 @@ def _compose_matrix_sqrth(eigenvalues, eigenvectors):
 
 def linalg_matrix_sqrth(inp):
     """Compute the principal square root of a Hermitian positive-definite matrix."""
-    logger.debug("GEMS_ENFLAME LINALG_MATRIX_SQRTH")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_MATRIX_SQRTH")
     _validate_input(inp)
 
     if inp.shape[-1] == 0:

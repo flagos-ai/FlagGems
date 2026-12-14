@@ -265,7 +265,7 @@ class ConjPhysicalFunction(torch.autograd.Function):
 
 
 def conj_physical(input: torch.Tensor) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME CONJ_PHYSICAL")
+    logger.debug("GEMS_ENFLAME_GCU400 CONJ_PHYSICAL")
     if not input.is_complex():
         # Public-op contract: conjugation is the identity for a real input
         # and the public op may hand the tensor straight back (the generic

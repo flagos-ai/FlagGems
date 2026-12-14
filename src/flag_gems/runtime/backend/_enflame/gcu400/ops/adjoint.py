@@ -59,6 +59,7 @@ def adjoint(self: torch.Tensor) -> torch.Tensor:
     only, visible in operator/wrapper modes where we already beat native
     (1.09 vs 1.35us median across dtypes).
     """
+    logger.debug("GEMS_ENFLAME_GCU400 ADJOINT")
     ndim = self.dim()
     if ndim == 0:
         # 0-D: native adjoint() emits a deprecation warning and degrades to

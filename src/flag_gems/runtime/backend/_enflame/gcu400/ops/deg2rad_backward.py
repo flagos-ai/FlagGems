@@ -162,7 +162,7 @@ def _launch_strided(grad, out):
 
 def deg2rad_backward(grad_output: torch.Tensor, x: torch.Tensor = None):
     """Gradient of ``deg2rad``: elementwise ``grad_output * (pi / 180)``."""
-    logger.debug("GEMS_ENFLAME DEG2RAD_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 DEG2RAD_BACKWARD")
     if grad_output.numel() == 0:
         return torch.empty_like(grad_output)
     flat_ok = (

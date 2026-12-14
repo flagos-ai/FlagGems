@@ -244,7 +244,7 @@ def _eigvalsh_hql_kernel(
 def linalg_eigvalsh(self, UPLO="L"):
     # ``aten::linalg_eigvalsh(Tensor self, str UPLO="L")`` defaults UPLO, so it
     # has to default here too or ``torch.linalg.eigvalsh(A)`` fails to bind.
-    logger.debug("GEMS_ENFLAME LINALG_EIGVALSH")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_EIGVALSH")
     if UPLO not in ("L", "U"):
         raise RuntimeError(
             "Expected UPLO argument to be 'L' or 'U', but got " + str(UPLO)
