@@ -65,9 +65,16 @@ COMPLEX_BACKWARD_BROADCAST_CASES = [
 
 COMPLEX_BACKWARD_SHAPES = [(4,), (7, 13), (2, 3, 5), (1,)]
 
-COMPLEX_BACKWARD_DTYPES = [torch.complex64]
-if flag_gems.runtime.device.support_fp64:
-    COMPLEX_BACKWARD_DTYPES.append(torch.complex128)
+# complex64 pairs with fp32 parts, complex128 with fp64 parts.  A backend
+# without complex support cannot build either dtype, and complex128 also needs
+# fp64, so each entry carries the capability skip for its own requirement.
+COMPLEX_BACKWARD_DTYPES = [
+    pytest.param(torch.complex64, marks=utils._SKIP_COMPLEX),
+    pytest.param(torch.complex128, marks=[utils._SKIP_COMPLEX, utils._SKIP_FP64]),
+]
+
+# The dedicated invalid-broadcast test hard-codes a complex64 gradient, so it
+# needs the same capability gate as the parametrized cases.
 
 
 def _part_dtype(complex_dtype):
@@ -279,6 +286,7 @@ def test_complex_backward_conjugated_grad(dtype):
 
 
 @pytest.mark.complex_backward
+@utils._SKIP_COMPLEX
 def test_complex_backward_rejects_invalid_broadcast():
     """A gradient that cannot shrink to the operand shape is rejected, not read
     out of bounds."""

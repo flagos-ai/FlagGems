@@ -40,9 +40,13 @@ COMPLEX_BACKWARD_BROADCAST_SHAPES = [
 ]
 
 # complex64 pairs with fp32 parts, complex128 with fp64 parts.  Reduced precision
-# parts are not offered by aten::complex on CUDA.
-COMPLEX_BACKWARD_DTYPES = [torch.complex64]
-if flag_gems.runtime.device.support_fp64:
+# parts are not offered by aten::complex on CUDA, and a backend that cannot build
+# complex tensors at all benches neither dtype, so gate on the backend capability
+# (complex128 additionally needs fp64).
+COMPLEX_BACKWARD_DTYPES = (
+    [torch.complex64] if flag_gems.runtime.device.support_complex else []
+)
+if flag_gems.runtime.device.support_complex and flag_gems.runtime.device.support_fp64:
     COMPLEX_BACKWARD_DTYPES.append(torch.complex128)
 
 
