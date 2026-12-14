@@ -68,9 +68,12 @@ def test_complex_registered_reduction(name, dim, dtype, flag, monkeypatch):
     entry = name if dim is None else name + "_dim"
     original = getattr(flag_gems, entry)
     hits = []
+    dispatched = []
 
     def observed(*args, **kwargs):
         hits.append(True)
+        if flag_gems.vendor_name == "kunlunxin" and flag in ("neg", "both"):
+            dispatched.append(args[0])
         return original(*args, **kwargs)
 
     observed.__name__ = original.__name__
@@ -78,9 +81,28 @@ def test_complex_registered_reduction(name, dim, dtype, flag, monkeypatch):
     with utils.scoped_reduction_registration(entry):
         actual = getattr(torch, name)(x, **kwargs)
     assert hits == [True]
-    utils.gems_assert_close(
-        actual.cpu(), expected, expected.dtype, torch_tolerances=(None, None)
-    )
+    try:
+        utils.gems_assert_close(
+            actual.cpu(), expected, expected.dtype, torch_tolerances=(None, None)
+        )
+    except AssertionError:
+        # Negative dispatch may resolve the view before the vendor entry.
+        # Report only the fixed 2x2 fixture, and keep the original assertion.
+        if dispatched:
+            seen = dispatched[0]
+            direct = original(x, **kwargs)
+            print(
+                "XPU negative view:",
+                "input",
+                (x.is_neg(), x.is_conj(), x.stride()),
+                "entry",
+                (seen.is_neg(), seen.is_conj(), seen.stride()),
+                "entry values",
+                seen.cpu().tolist(),
+                "direct result",
+                direct.cpu().tolist(),
+            )
+        raise
 
 
 @pytest.mark.parametrize("name", ["sum", "mean", "prod"])
