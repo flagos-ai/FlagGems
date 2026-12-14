@@ -1158,7 +1158,7 @@ from flag_gems.ops.linalg_inv import linalg_inv
 from flag_gems.ops.linalg_inv_ex import linalg_inv_ex, linalg_inv_ex_backward
 from flag_gems.ops.linalg_ldl_factor import ldl_factor
 from flag_gems.ops.linalg_ldl_solve import linalg_ldl_solve
-from flag_gems.ops.linalg_lstsq import linalg_lstsq
+from flag_gems.ops.linalg_lstsq import linalg_lstsq, linalg_lstsq_backward
 from flag_gems.ops.linalg_lu import linalg_lu, linalg_lu_out
 from flag_gems.ops.linalg_lu_backward import linalg_lu_backward
 from flag_gems.ops.linalg_lu_factor import linalg_lu_factor, linalg_lu_factor_out
@@ -2970,6 +2970,7 @@ __all__ = [
     "linalg_inv_ex_backward",
     "linalg_ldl_solve",
     "linalg_lstsq",
+    "linalg_lstsq_backward",
     "linalg_lu",
     "linalg_lu_backward",
     "linalg_lu_factor",
