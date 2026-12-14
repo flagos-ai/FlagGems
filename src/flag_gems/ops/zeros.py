@@ -20,10 +20,27 @@ import triton.language as tl
 
 from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.codegen_config_utils import get_codegen_config
 from flag_gems.utils.shape_utils import volume
 
 device_ = device
 logger = logging.getLogger(__name__)
+
+_BLOCK_SIZE = 1024
+
+
+def _zeros_grid(n_elements):
+    """Launch grid for the flat zeroing kernel, capped at the program budget.
+
+    The number of blocks follows ``numel`` linearly, so on backends that limit
+    a single grid dimension the launch can be rejected for large tensors
+    (Hygon fails once gridX reaches 2**24, see Issue #8848). Cap the grid at
+    the vendor program budget ``pointwise_dynamic`` already honours;
+    ``zeros_kernel`` zeroes the remaining blocks with a grid-stride loop.
+    """
+    n_blocks = triton.cdiv(n_elements, _BLOCK_SIZE)
+    max_programs = get_codegen_config().max_grid_size[0]
+    return (min(n_blocks, max_programs),)
 
 
 @triton.jit
@@ -33,10 +50,16 @@ def zeros_kernel(
     BLOCK_SIZE: tl.constexpr,
 ):
     pid = ext.program_id(axis=0)  # We use a 1D launch grid so axis is 0.
-    block_start = pid * BLOCK_SIZE
-    offsets = block_start + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
-    tl.store(output_ptr + offsets, 0.0, mask=mask)
+    num_programs = ext.num_programs(axis=0)
+    # Grid-stride loop over the blocks that were cut off by the capped grid.
+    # Cast before dividing so tensors with more than INT32_MAX elements stay
+    # addressable.
+    n_blocks = tl.cdiv(tl.cast(n_elements, tl.int64), BLOCK_SIZE)
+    for block_id in range(pid, n_blocks, num_programs):
+        block_start = block_id * BLOCK_SIZE
+        offsets = block_start + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < n_elements
+        tl.store(output_ptr + offsets, 0.0, mask=mask)
 
 
 def zeros(size, *, dtype=None, layout=None, device=None, pin_memory=None):
@@ -48,9 +71,8 @@ def zeros(size, *, dtype=None, layout=None, device=None, pin_memory=None):
 
     out = torch.empty(size, device=device, dtype=dtype)
     N = volume(size)
-    grid_fn = lambda meta: (triton.cdiv(N, meta["BLOCK_SIZE"]),)
     with torch_device_fn.device(device):
-        zeros_kernel[grid_fn](out, N, BLOCK_SIZE=1024)
+        zeros_kernel[_zeros_grid(N)](out, N, BLOCK_SIZE=_BLOCK_SIZE)
     return out
 
 
@@ -79,7 +101,6 @@ def zero_(x: torch.Tensor) -> torch.Tensor:
     N = x.numel()
     if N == 0:
         return x
-    grid_fn = lambda meta: (triton.cdiv(N, meta["BLOCK_SIZE"]),)
     with torch_device_fn.device(x.device):
-        zeros_kernel[grid_fn](x, N, BLOCK_SIZE=1024)
+        zeros_kernel[_zeros_grid(N)](x, N, BLOCK_SIZE=_BLOCK_SIZE)
     return x
