@@ -365,7 +365,7 @@ def test_review_rms_norm_default_eps_public(dtype, width, with_weight, monkeypat
     explicit = torch.ops.aten.rms_norm.default(
         source, [width], cpu_weight, torch.finfo(torch.float32).eps
     )
-    torch.testing.assert_close(expected, explicit, rtol=0, atol=0)
+    utils.gems_assert_close(expected, explicit, explicit.dtype, torch_tolerances=(0, 0))
     x = source.to(flag_gems.device)
     weight = None if cpu_weight is None else cpu_weight.to(flag_gems.device)
     original = flag_gems.rms_norm

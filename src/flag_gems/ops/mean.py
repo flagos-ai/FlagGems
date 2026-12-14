@@ -25,6 +25,7 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.codegen_config_utils import get_codegen_config
+from flag_gems.utils.complex_reduction import complex_reduction
 from flag_gems.utils.reduction_helpers import (
     accumulation_dtype,
     compress_dims,
@@ -103,6 +104,8 @@ def _mean_dtype(inp, dtype):
 
 def mean(inp, *, dtype=None):
     logger.debug("GEMS MEAN")
+    if inp.is_complex() or (dtype is not None and dtype.is_complex):
+        return complex_reduction(inp, None, False, dtype=dtype, operation="mean")
     M = inp.numel()
     dtype = _mean_dtype(inp, dtype)
 
@@ -324,6 +327,10 @@ def mean_dim_kernel(
 
 def mean_dim_comm(inp, dim=None, keepdim=False, *, dtype=None, out=None):
     logger.debug("GEMS MEAN_DIM")
+    if inp.is_complex() or (dtype is not None and dtype.is_complex):
+        return complex_reduction(
+            inp, dim, keepdim, dtype=dtype, operation="mean", out=out
+        )
     dtype = _mean_dtype(inp, dtype)
 
     normalize_dims(inp, dim)
