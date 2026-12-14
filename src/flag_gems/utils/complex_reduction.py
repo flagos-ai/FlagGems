@@ -27,7 +27,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.reduction_helpers import normalize_dims, prepare_out
 
@@ -69,6 +69,15 @@ def _real_product(a, b):
 
 
 @triton.jit
+def _masked_complex_sum(ar, ai, av, br, bi, bv):
+    # Keep the mask in the reduction itself. On XPU a masked gather can
+    # contribute copies of the first source element from inactive lanes.
+    real = tl.where(av, ar, 0) + tl.where(bv, br, 0)
+    imag = tl.where(av, ai, 0) + tl.where(bv, bi, 0)
+    return real, imag, av | bv
+
+
+@triton.jit
 def _complex_product(ar, ai, av, br, bi, bv):
     # Empty lanes are not complex (1, 0) multiplications: 0*inf would change
     # a valid nonfinite result. Select before arithmetic and preserve the
@@ -103,6 +112,7 @@ def _reduce_complex_tile(
     INPUT_NEG: tl.constexpr,
     FIRST_STAGE: tl.constexpr,
     TARGET_DTYPE: tl.constexpr,
+    XPU_SUM: tl.constexpr,
     PRODUCT: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -165,6 +175,10 @@ def _reduce_complex_tile(
             real = tl.where(valid, real, 1)
             real = tl.reduce(real, axis=1, combine_fn=_real_product)
             imag = tl.full((BLOCK_M,), 0, acc_dtype)
+    elif XPU_SUM:
+        real, imag, _ = tl.reduce(
+            (real, imag, valid), axis=1, combine_fn=_masked_complex_sum
+        )
     else:
         real = tl.sum(tl.where(valid, real, 0), axis=1)
         if OUTPUT_COMPLEX:
@@ -174,6 +188,46 @@ def _reduce_complex_tile(
     destination = 2 * (rows * SPLIT + split)
     tl.store(partial + destination, real, rows < M)
     tl.store(partial + destination + 1, imag, rows < M)
+
+
+@libentry()
+@triton.jit
+def _xpu_short_complex_rows(
+    source,
+    partial,
+    M,
+    ROW_SHAPE: tl.constexpr,
+    ROW_STRIDES: tl.constexpr,
+    WIDTH: tl.constexpr,
+    STRIDE: tl.constexpr,
+    CONJ: tl.constexpr,
+    NEG: tl.constexpr,
+    PRODUCT: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # On XPU a padded tuple reduction can drop non-leading values of a
+    # short conjugated row. Vectorize across rows, folding only live columns.
+    rows = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    active = rows < M
+    offset = 2 * _strided_offset(rows, ROW_SHAPE, ROW_STRIDES)
+    real = tl.full((BLOCK,), 0, tl.float32)
+    imag = tl.full((BLOCK,), 0, tl.float32)
+    for col in tl.static_range(WIDTH):
+        address = source + offset + 2 * col * STRIDE
+        a = tl.load(address, active, other=0)
+        b = tl.load(address + 1, active, other=0)
+        if CONJ:
+            b = -b
+        if NEG:
+            a, b = -a, -b
+        if col == 0:
+            real, imag = a, b
+        elif PRODUCT:
+            real, imag = real * a - imag * b, real * b + imag * a
+        else:
+            real, imag = real + a, imag + b
+    tl.store(partial + 2 * rows, real, active)
+    tl.store(partial + 2 * rows + 1, imag, active)
 
 
 @libentry()
@@ -188,6 +242,7 @@ def _finish_complex_reduction(
     PRODUCT: tl.constexpr,
     EMPTY: tl.constexpr,
     BLOCK: tl.constexpr,
+    METAX_GLOBAL_PROD: tl.constexpr,
 ):
     index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     valid = index < M
@@ -207,6 +262,15 @@ def _finish_complex_reduction(
             factor = tl.full((), 1.0, real.dtype) / N
             real = real * factor
             imag = imag * factor
+        elif METAX_GLOBAL_PROD:
+            # MetaX global complex64 prod propagates a nonfinite component
+            # across the pair, as in a final multiplication by (1, 0).
+            # Keep finite values, including the signs of zeros, unchanged.
+            finite = (tl.abs(real) < float("inf")) & (tl.abs(imag) < float("inf"))
+            real, imag = (
+                tl.where(finite, real, real - 0.0 * imag),
+                tl.where(finite, imag, imag + 0.0 * real),
+            )
     if OUTPUT_COMPLEX:
         tl.store(output + 2 * index, real, valid)
         tl.store(output + 2 * index + 1, imag, valid)
@@ -308,6 +372,16 @@ def complex_reduction(inp, dim, keepdim, *, dtype, operation, out=None):
         partial = _component_pointer(result)
         with torch_device_fn.device(inp.device):
             if N:
+                tile_options = {}
+                xpu = device.vendor_name == "kunlunxin"
+                xpu_sum = xpu and operation != "prod"
+                if xpu and (xpu_sum or dtype.is_complex):
+                    # Complex tuple reductions select live values on both
+                    # arms, which the XPU reduction unroller cannot lower.
+                    tile_options["isCloseUnrollControl"] = True
+                # Keep one row per XPU program. Multi-row tuple reductions
+                # can mix lanes from different rows for strided inputs.
+                block_m = 1 if xpu else _BLOCK_M
                 stage_n = N
                 first_stage = True
                 while True:
@@ -315,7 +389,31 @@ def complex_reduction(inp, dim, keepdim, *, dtype, operation, out=None):
                     partial = torch.empty(
                         (M, split, 2), dtype=acc_dtype, device=inp.device
                     )
-                    _reduce_complex_tile[(triton.cdiv(M, _BLOCK_M) * split,)](
+                    if (
+                        xpu
+                        and first_stage
+                        and inp.dtype == dtype == torch.complex64
+                        and M > 1
+                        and len(red_shape) == 1
+                        and 2 <= N <= 8
+                    ):
+                        _xpu_short_complex_rows[(triton.cdiv(M, 128),)](
+                            source,
+                            partial,
+                            M,
+                            row_shape,
+                            row_strides,
+                            WIDTH=N,
+                            STRIDE=red_strides[0],
+                            CONJ=inp.is_conj(),
+                            NEG=inp.is_neg(),
+                            PRODUCT=operation == "prod",
+                            BLOCK=128,
+                            num_warps=4,
+                            enable_fp_fusion=False,
+                        )
+                        break
+                    _reduce_complex_tile[(triton.cdiv(M, block_m) * split,)](
                         source,
                         partial,
                         M,
@@ -332,10 +430,12 @@ def complex_reduction(inp, dim, keepdim, *, dtype, operation, out=None):
                         FIRST_STAGE=first_stage,
                         TARGET_DTYPE=_TRITON_DTYPE[component_dtype],
                         PRODUCT=operation == "prod",
-                        BLOCK_M=_BLOCK_M,
+                        XPU_SUM=xpu_sum,
+                        BLOCK_M=block_m,
                         BLOCK_N=_BLOCK_N,
                         num_warps=4,
                         enable_fp_fusion=False,
+                        **tile_options,
                     )
                     if split == 1:
                         break
@@ -353,6 +453,12 @@ def complex_reduction(inp, dim, keepdim, *, dtype, operation, out=None):
                 MEAN=operation == "mean",
                 PRODUCT=operation == "prod",
                 EMPTY=N == 0,
+                METAX_GLOBAL_PROD=(
+                    device.vendor_name == "metax"
+                    and operation == "prod"
+                    and dim is None
+                    and inp.dtype == dtype == torch.complex64
+                ),
                 BLOCK=256,
                 num_warps=4,
             )

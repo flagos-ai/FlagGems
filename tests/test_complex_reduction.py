@@ -358,6 +358,36 @@ def test_complex_reduction_nonfinite_device_contract(name, values):
     )
 
 
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "metax", reason="MetaX complex64 global product"
+)
+@pytest.mark.parametrize(
+    "values",
+    [
+        [],
+        [-2 + 3j],
+        [2 + 1j, 3 - 2j, -1 + 1j],
+        [complex(-float("inf"), 0)],
+        [complex(0, float("inf")), 1 + 0j],
+        [1 + 0j, complex(0, -float("inf"))],
+        [1 + 0j, complex(float("inf"), 0), -1 + 0j],
+        [1 + 0j] * 256 + [complex(-float("inf"), 0)],
+    ],
+)
+def test_metax_complex64_global_product(values):
+    x = torch.tensor(values, dtype=torch.complex64, device=flag_gems.device)
+    expected = torch.prod(x).cpu()
+    with utils.scoped_reduction_registration("prod"):
+        actual = torch.prod(x).cpu()
+    torch.testing.assert_close(
+        torch.view_as_real(actual),
+        torch.view_as_real(expected),
+        rtol=0,
+        atol=0,
+        equal_nan=True,
+    )
+
+
 def test_complex_reduction_legal_graph_replay():
     graph_type = next(
         (
