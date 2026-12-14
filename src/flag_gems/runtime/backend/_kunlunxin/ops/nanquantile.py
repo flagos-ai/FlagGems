@@ -452,6 +452,7 @@ def _nanquantile_impl(
 
 
 def nanquantile(inp, q, dim=None, keepdim=False, interpolation="linear") -> Tensor:
+    logger.debug("GEMS_KUNLUNXIN NANQUANTILE")
     return _nanquantile_impl(inp, q, dim, keepdim, interpolation)
 
 

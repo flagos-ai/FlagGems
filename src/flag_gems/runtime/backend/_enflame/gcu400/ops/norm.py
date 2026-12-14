@@ -204,7 +204,7 @@ class _NormFunction(torch.autograd.Function):
 
 
 def norm(x, p=2, dim=None, keepdim=False):
-    logger.debug("GEMS_ENFLAME NORM_SCALAR_OPT_DIM")
+    logger.debug("GEMS_ENFLAME NORM")
     _validate(x, p)
     # p defaults to 2 in torch.norm; dim=None means a global reduction (corresponding to the dim=None global path of
     # linalg_vector_norm).

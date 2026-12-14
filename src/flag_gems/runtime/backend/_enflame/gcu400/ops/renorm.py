@@ -682,6 +682,7 @@ def _renorm_impl(input, p, dim, maxnorm):
 
 
 def renorm_(input, p, dim, maxnorm):
+    logger.debug("GEMS_ENFLAME RENORM_")
     d = _renorm_dim(input, dim)
     p_mode, pf, inv_p = _renorm_prepare(p)
     maxn = float(maxnorm)

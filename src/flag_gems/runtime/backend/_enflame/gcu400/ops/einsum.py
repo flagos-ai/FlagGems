@@ -240,7 +240,7 @@ def einsum(equation, *operands):
         try:
             return _dispatch(equation, operands)
         except Exception:
-            logger.debug("GCU400 einsum fell back for equation %s", equation)
+            logger.debug("GEMS_ENFLAME EINSUM fell back for equation %s", equation)
             return _ORIGINAL_EINSUM(equation, *operands)
     return _ORIGINAL_EINSUM(equation, *operands)
 

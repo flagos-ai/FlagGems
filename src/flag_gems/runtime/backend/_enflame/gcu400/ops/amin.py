@@ -1103,7 +1103,7 @@ class AminFunction(torch.autograd.Function):
 
 
 def amin(inp, dim=None, keepdim=False):
-    logger.debug("GEMS_ENFLAMEAMIN")
+    logger.debug("GEMS_ENFLAME AMIN")
     if torch.is_grad_enabled() and inp.requires_grad and inp.is_floating_point():
         return AminFunction.apply(inp, dim, keepdim)
     return _amin_forward(inp, dim=dim, keepdim=keepdim)

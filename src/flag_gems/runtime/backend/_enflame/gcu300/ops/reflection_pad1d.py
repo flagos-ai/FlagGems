@@ -224,7 +224,7 @@ def _launch_reflection_pad1d(input, padding, out=None):
 
 
 def reflection_pad1d(input, padding):
-    logger.debug("GEMS_ENFLAME_GCU300 REFLECTION_PAD1D")
+    logger.debug("GEMS_ENFLAME REFLECTION_PAD1D")
     return _launch_reflection_pad1d(input, padding, out=None)
 
 

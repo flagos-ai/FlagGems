@@ -142,6 +142,7 @@ def _launch_copy(inp, out, n):
 
 
 def resize(inp: torch.Tensor, size, memory_format=None):
+    logger.debug("GEMS_ENFLAME RESIZE")
     out = torch.empty(size, device=inp.device, dtype=inp.dtype)
     n_out = out.numel()
     if n_out == 0:

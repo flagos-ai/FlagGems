@@ -315,6 +315,7 @@ def nextafter(input, other, *, out=None):
 
 
 def nextafter_(input, other):
+    logger.debug("GEMS_ENFLAME NEXTAFTER_")
     if _fast_path_ok(input, other, input):
         return _launch_1d(input, other, input)
     return nextafter_func(input, other, out0=input)

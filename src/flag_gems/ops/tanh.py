@@ -38,7 +38,7 @@ def tanh_backward_kernel(y, dy):
 
 
 def tanh(self):
-    logger.debug("GEMS TANH_FORWARD")
+    logger.debug("GEMS TANH")
     out = tanh_kernel(self)
     return out
 
@@ -50,6 +50,6 @@ def tanh_backward(grad_output, output):
 
 
 def tanh_(A):
-    logger.debug("GEMS TANH__FORWARD")
+    logger.debug("GEMS TANH_")
     out = tanh_kernel(A, out0=A)
     return out

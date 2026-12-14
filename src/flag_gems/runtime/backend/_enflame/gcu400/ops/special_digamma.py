@@ -216,7 +216,7 @@ def _flat_kwargs(n, block):
 
 def special_digamma(A):
     """Elementwise digamma, matching aten::special_digamma semantics."""
-    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_DIGAMMA")
+    logger.debug("GEMS_ENFLAME SPECIAL_DIGAMMA")
     if not isinstance(A, torch.Tensor):
         raise TypeError("special_digamma expects a torch.Tensor as the first argument")
 

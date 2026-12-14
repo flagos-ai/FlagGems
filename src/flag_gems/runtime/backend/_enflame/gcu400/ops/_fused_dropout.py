@@ -617,7 +617,7 @@ def _fused_dropout(self, p, generator=None):
     (higher-rank non-flat layouts, float64, beyond-int32 sizes) keeps the
     generic philox kernel.
     """
-    logger.debug("GEMS_ENFLAME_GCU400 _FUSED_DROPOUT")
+    logger.debug("GEMS_ENFLAME _FUSED_DROPOUT")
     if self.dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
         raise RuntimeError("_fused_dropout supports floating-point inputs only")
     if self.dtype == torch.float64 and flag_gems.vendor_name in (
