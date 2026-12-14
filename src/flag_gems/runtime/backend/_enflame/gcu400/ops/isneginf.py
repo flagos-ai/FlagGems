@@ -76,7 +76,7 @@ def isneginf(A):
 
 
 def isneginf_out(A, *, out=None):
-    logger.debug("GEMS_ENFLAME ISNEGINF_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 ISNEGINF_OUT")
     if out is None:
         return isneginf(A)
     inp = A if A.is_contiguous() else A.contiguous()

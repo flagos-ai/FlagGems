@@ -547,7 +547,7 @@ def put(self, index, source, accumulate=False):
 
 
 def put_out(self, index, source, accumulate=False, *, out=None):
-    logger.debug("GEMS_ENFLAME PUT_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 PUT_OUT")
 
     if out is None:
         return put(self, index, source, accumulate)
