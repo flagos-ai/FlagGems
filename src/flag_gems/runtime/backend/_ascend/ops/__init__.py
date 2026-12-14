@@ -462,6 +462,7 @@ from .rnn_tanh_cell import rnn_tanh_cell  # noqa: F401
 from .round_out import round_out
 from .router_gemm import router_gemm
 from .row_indices_copy_out import row_indices_copy_out
+from .rrelu import rrelu
 from .rrelu_with_noise import rrelu_with_noise, rrelu_with_noise_
 from .rsub_scalar import rsub_scalar
 from .rsub_tensor import rsub_tensor
@@ -1047,6 +1048,7 @@ __all__ = [
     "round_out",
     "router_gemm",
     "row_indices_copy_out",
+    "rrelu",
     "rrelu_with_noise",
     "rrelu_with_noise_",
     "rsub_scalar",
