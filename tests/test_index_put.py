@@ -689,3 +689,25 @@ def test_index_put_disjoint_values_shared_storage_public():
         )
     assert result is target
     utils.gems_assert_equal(storage, expected)
+
+
+@pytest.mark.index_put
+@pytest.mark.index_put_
+@pytest.mark.parametrize("size", [63, 100, 129])
+@pytest.mark.parametrize("accumulate", [False, True])
+def test_index_put_mask_partial_tile(size, accumulate):
+    # Keep both interior and last-vector lanes live with distinct sources.
+    x = torch.arange(size, dtype=torch.float16)
+    mask = torch.arange(size) % 3 == 1
+    mask[-2:] = True
+    values = -torch.arange(1, int(mask.sum()) + 1, dtype=x.dtype)
+    expected = torch.index_put(x, (mask,), values, accumulate)
+    dst = x.to(flag_gems.device).clone()
+    indices = [mask.to(flag_gems.device)]
+    src = values.to(flag_gems.device)
+    actual = flag_gems.index_put(dst, indices, src, accumulate)
+    utils.gems_assert_equal(actual.cpu(), expected)
+    utils.gems_assert_equal(dst.cpu(), x)
+    result = flag_gems.index_put_(dst, indices, src, accumulate)
+    assert result is dst
+    utils.gems_assert_equal(result.cpu(), expected)
