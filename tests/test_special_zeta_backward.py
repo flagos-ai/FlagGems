@@ -78,8 +78,6 @@ def test_special_zeta_backward_non_contiguous(dtype=torch.float64):
 
 @pytest.mark.special_zeta_backward
 def test_special_zeta_backward_torch_dispatch_q_only(monkeypatch):
-    from flag_gems.ops.special_zeta import _SpecialZeta
-
     x = torch.rand(3, 4, dtype=torch.float64, device=flag_gems.device) + 1.0
     q = (
         torch.rand(3, 4, dtype=torch.float64, device=flag_gems.device) + 1.0
@@ -87,13 +85,13 @@ def test_special_zeta_backward_torch_dispatch_q_only(monkeypatch):
     ref_x, ref_q = utils.to_reference(x, True), utils.to_reference(q, True)
     ref_out = torch.special.zeta(ref_x, ref_q)
     calls = []
-    original_forward = _SpecialZeta.forward
+    original = flag_gems.special_zeta
 
-    def tracked_forward(ctx, x, q):
-        calls.append((x, q))
-        return original_forward(ctx, x, q)
+    def tracked(*args, **kwargs):
+        calls.append((args, kwargs))
+        return original(*args, **kwargs)
 
-    monkeypatch.setattr(_SpecialZeta, "forward", staticmethod(tracked_forward))
+    monkeypatch.setattr(flag_gems, "special_zeta", tracked)
     lib = torch.library.Library("aten", "IMPL")
     try:
         flag_gems.only_enable(lib=lib, include=["special_zeta"])
