@@ -165,10 +165,21 @@ def bmm_kernel(
     tl.store(o_ptrs, o, mask_c)
 
 
+def _check_bmm_shapes(A, B, out=None):
+    # Match torch.bmm: incompatible batch or contraction dimensions raise a
+    # RuntimeError with this exact message, even when the offending dimension
+    # is zero-sized.
+    if (
+        A.shape[0] != B.shape[0]
+        or A.shape[2] != B.shape[1]
+        or (out is not None and out.shape[0] != A.shape[0])
+    ):
+        raise RuntimeError("incompatible matrix dimensions")
+
+
 def _bmm_forward(A, B):
     logger.debug("GEMS_KUNLUNXIN BMM")
-    assert A.shape[0] == B.shape[0], "Batch dim mismatch"
-    assert A.shape[2] == B.shape[1], "K dim mismatch"
+    _check_bmm_shapes(A, B)
     batch, M, K = A.shape
     _, _, N = B.shape
     A = A.contiguous()
@@ -476,8 +487,7 @@ def _bmm_out_zero_kernel(
 
 def bmm_out(A, B, out):
     logger.debug("GEMS_KUNLUNXIN BMM_OUT")
-    assert A.shape[0] == B.shape[0] == out.shape[0], "Batch dim mismatch"
-    assert A.shape[2] == B.shape[1], "K dim mismatch"
+    _check_bmm_shapes(A, B, out)
     batch, M, K = A.shape
     _, _, N = B.shape
 
