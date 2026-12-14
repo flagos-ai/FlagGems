@@ -32,7 +32,6 @@ _SPECIAL_VALUES = [
 ]
 
 # Odd and three-dimensional shapes exercise sliced and transposed layouts.
-# Odd and three-dimensional shapes exercise sliced and transposed layouts.
 _NONCONTIG_SHAPES = [(37, 41), (8, 16, 33)]
 
 
@@ -49,7 +48,7 @@ def _skip_unsupported_autograd(dtype):
     if flag_gems.vendor_name == "enflame" and dtype == torch.bfloat16:
         pytest.skip(
             "enflame GCU400 bfloat16 log_sigmoid_forward autograd reference does "
-            "not build a grad_fn"
+            "not build a grad_fn (#11822)"
         )
 
 
