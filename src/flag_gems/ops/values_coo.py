@@ -25,14 +25,26 @@ probe in ``tests/test_values_backward.py``, stores ``grad_output`` itself as the
 ``values()`` (no copy).  Consequently no Triton kernel of ours can sit behind it
 unless the Autograd key is re-registered, which is what this module does.
 
-The hook is registered at the Autograd key of ``aten::values`` because that is
-the only key at which a Python ``autograd.Function`` may legitimately take over
-a differentiable view op.  The Sparse device key cannot host it: dispatch on the
-sparse tensor is ``SparseCUDA -> ADInplaceOrView -> AutogradCUDA``, so a
-Sparse-key override returns a tensor that the Autograd layer then wraps, which
-raises "Attempted to make a tensor into a differentiable view, but the tensor
-already had autograd metadata" (verified on H20).  The Autograd key runs after
-that layer, so returning a plain view there is well defined.
+The hook is registered at the backend-specific Autograd key of ``aten::values``
+(``AutogradCUDA`` on NVIDIA) because that is the only key at which a Python
+``autograd.Function`` may legitimately take over a differentiable view op.  The
+Sparse device key cannot host it: dispatch on the sparse tensor is
+``SparseCUDA -> ADInplaceOrView -> AutogradCUDA``, so a Sparse-key override
+returns a tensor that the Autograd layer then wraps, which raises "Attempted to
+make a tensor into a differentiable view, but the tensor already had autograd
+metadata" (verified on H20).  The Autograd key runs after that layer, so
+returning a plain view there is well defined.
+
+That key is *shared* by every CUDA sparse layout, not just COO: a CSR or CSC
+tensor dispatches on ``AutogradCUDA`` too (there is no per-layout Autograd key).
+The native ``ValuesBackward0`` node is layout-agnostic, so the right behaviour
+for a non-COO input is to keep native autograd untouched.  Simply delegating
+with ``torch.ops.aten.values`` again would re-enter this override and either
+recurse or drop the autograd node; instead the native kernel is captured with
+``torch.library.get_kernel`` *before* this module overrides the key and
+redispatched to it through ``call_boxed``.  The registry capture happens in
+``capture_native_values_kernel``, which ``flag_gems/__init__.py`` calls right
+before ``only_enable``/``enable`` registers the override.
 
 Contract, as measured against native:
 
@@ -50,6 +62,35 @@ import logging
 import torch
 
 logger = logging.getLogger(__name__)
+
+# The native ``aten::values`` Autograd kernel, captured before this module takes
+# over the key.  ``None`` until ``capture_native_values_kernel`` runs; the COO
+# path never needs it, and the non-COO fallback raises a clear error rather than
+# silently losing autograd if a caller registered the hook without the capture.
+_NATIVE_AUTOGRAD_KERNEL = None
+
+
+def capture_native_values_kernel(dispatch_key: str) -> None:
+    """Snapshot ``aten::values``' native Autograd kernel for ``dispatch_key``.
+
+    Must run *before* the FlagGems override is registered on that key.
+    ``torch.library.get_kernel`` returns a handle whose ``call_boxed`` invokes
+    the previously-registered (native) implementation, which is how a non-COO
+    input can fall back to native autograd from inside our override.
+
+    Idempotent: ``get_kernel`` returns whatever is registered *now*, so a second
+    call after our override is already live would capture our own kernel and
+    make the non-COO delegate recurse.  The capture is therefore taken once and
+    kept for the process lifetime (it is the same native kernel for every
+    ``aten`` IMPL library).
+    """
+    global _NATIVE_AUTOGRAD_KERNEL
+    if _NATIVE_AUTOGRAD_KERNEL is not None:
+        return
+    try:
+        _NATIVE_AUTOGRAD_KERNEL = torch.library.get_kernel("aten::values", dispatch_key)
+    except Exception:  # pragma: no cover - capture is best-effort
+        _NATIVE_AUTOGRAD_KERNEL = None
 
 
 class _ValuesFunction(torch.autograd.Function):
@@ -78,9 +119,38 @@ def _native_values(self: torch.Tensor) -> torch.Tensor:
     implementation would re-enter this module and recurse, so the dispatch is
     pushed below the Autograd key first -- the same idiom
     ``flag_gems.ops.values._values`` uses for ``aten::_values``.
+
+    Note this skips the *autograd* node as well: it is only valid for the COO
+    forward view, which ``_ValuesFunction`` rebuilds with its own node.  For a
+    non-COO input the node must be preserved, which is what
+    ``_delegate_to_native_autograd`` does instead.
     """
     with torch._C._AutoDispatchBelowAutograd():
         return torch.ops.aten.values.default(self)  # allow-torch-compute
+
+
+def _delegate_to_native_autograd(self: torch.Tensor) -> torch.Tensor:
+    """Keep native autograd for a non-COO ``values()`` input.
+
+    ``AutogradCUDA`` is shared by every CUDA sparse layout, so our override also
+    sees CSR/CSC/hybrid-dense inputs.  Native ``ValuesBackward0`` already handles
+    those correctly; the fix is to hand the call straight back to it rather than
+    re-entering our own override (which would recurse) or dropping below the
+    Autograd key (which would strip the ``values()`` gradient connection).
+
+    ``call_boxed`` on the captured native handle does exactly that: it invokes
+    the implementation that was registered before ours, on the same dispatch
+    keyset the caller dispatched with, so the returned view still carries
+    ``ValuesBackward0``.
+    """
+    if _NATIVE_AUTOGRAD_KERNEL is None:  # pragma: no cover - defensive
+        raise RuntimeError(
+            "flag_gems.values_coo cannot delegate a non-COO aten::values call: "
+            "the native Autograd kernel was not captured. "
+            "capture_native_values_kernel() must run before the override is "
+            "registered."
+        )
+    return _NATIVE_AUTOGRAD_KERNEL.call_boxed(torch._C._dispatch_keys(self), self)
 
 
 def values_coo(self: torch.Tensor) -> torch.Tensor:
@@ -93,10 +163,14 @@ def values_coo(self: torch.Tensor) -> torch.Tensor:
     that name would make the registrar substitute ``_values`` here, which
     returns the raw view below the Autograd key and would leave the output
     without a ``grad_fn``.
+
+    Only COO tensors take the Triton path.  Everything else -- CSR, CSC, BSR,
+    BSC and the strided tensors native rejects -- is handed to the captured
+    native Autograd kernel so its gradient connection is preserved.
     """
     logger.debug("GEMS VALUES")
     if not torch.is_grad_enabled() or not self.requires_grad:
         return _native_values(self)
     if self.layout != torch.sparse_coo:
-        return _native_values(self)
+        return _delegate_to_native_autograd(self)
     return _ValuesFunction.apply(self)

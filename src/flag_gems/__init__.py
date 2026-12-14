@@ -2940,6 +2940,21 @@ for _alias, _target in (
         FULL_CONFIG_BY_FUNC.setdefault(_alias, []).extend(FULL_CONFIG_BY_FUNC[_target])
 
 
+def _capture_values_native_kernel():
+    """Snapshot the native Autograd kernel of ``aten::values`` before override.
+
+    ``flag_gems.values_coo`` is registered at the backend-specific Autograd key
+    of ``aten::values`` (``AutogradCUDA`` on NVIDIA).  That key is shared by
+    every CUDA sparse layout, so a non-COO input reaches our override too; the
+    override delegates those back to the *native* kernel to keep their autograd
+    node.  The handle has to be taken before our registration replaces it, and
+    this runs at the top of ``enable``/``only_enable`` for exactly that reason.
+    """
+    from flag_gems.ops.values_coo import capture_native_values_kernel
+
+    capture_native_values_kernel(AUTOGRAD_BACKEND_DISPATCH_KEY)
+
+
 def enable(
     lib=aten_lib,
     unused=None,
@@ -2969,6 +2984,7 @@ def enable(
     """
     global current_work_registrar
     exclude_ops = resolve_user_setting(unused, "exclude")
+    _capture_values_native_kernel()
     current_work_registrar = registrar(
         _FULL_CONFIG,
         user_include_ops=[],
@@ -3023,6 +3039,7 @@ def only_enable(
         return
 
     global current_work_registrar
+    _capture_values_native_kernel()
     current_work_registrar = registrar(
         _FULL_CONFIG,
         user_include_ops=include_ops,

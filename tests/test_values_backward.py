@@ -112,19 +112,43 @@ def test_values_backward_direct(shape, k, dtype):
 @pytest.mark.parametrize("shape,k", SPARSE_CASES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_values_backward_end_to_end(shape, k, dtype):
-    """Drive the gradient through the real ``Tensor.values()`` dispatch."""
+    """Drive the gradient through the real ``Tensor.values()`` dispatch.
+
+    The candidate side must run with ``values_coo`` registered, otherwise both
+    sides take native ``ValuesBackward0`` and the test cannot fail.  The
+    reference is computed *first*, outside the isolated registration, so it is
+    genuinely native ATen; then ``only_enable`` activates the FlagGems hook and
+    the candidate is taken inside it.  Ordering matters: ``only_enable`` also
+    snapshots the native ``aten::values`` Autograd kernel for the non-COO
+    delegation and registers the backend-specific Autograd key, so entering it
+    only around the candidate keeps the reference path untouched.
+    """
     values = torch.randn(k, dtype=dtype, device=flag_gems.device)
     grad = torch.randn(k, dtype=dtype, device=flag_gems.device)
 
     # The VJP is an exact copy of the upstream gradient, so the reference is
-    # taken at the same dtype rather than upcast.
+    # taken at the same dtype rather than upcast.  Computed BEFORE isolation.
     ref_values = utils.to_reference(values.detach()).requires_grad_(True)
     ref_sparse = _sorted_sparse(shape, k, ref_values.device, ref_values).coalesce()
     (ref_grad,) = _native_values_grad(ref_sparse, ref_values, utils.to_reference(grad))
 
     res_values = values.detach().requires_grad_()
     res_sparse = _sorted_sparse(shape, k, flag_gems.device, res_values)
-    (res_grad,) = torch.autograd.grad(res_sparse.values(), res_values, grad)
+
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
+    try:
+        flag_gems.only_enable(lib=lib, include=["values_coo", "_values"])
+        out = res_sparse.values()
+        # The candidate must actually take the FlagGems bridge, not native.
+        assert "ValuesFunction" in type(out.grad_fn).__name__, (
+            f"candidate values() did not go through the FlagGems bridge: "
+            f"grad_fn={out.grad_fn!r}"
+        )
+        (res_grad,) = torch.autograd.grad(out, res_values, grad)
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
 
     assert res_grad.shape == ref_grad.shape
     assert res_grad.dtype == ref_grad.dtype
@@ -259,6 +283,85 @@ def test_values_backward_rejects_non_coo(dtype):
     dense = torch.randn(3, dtype=dtype, device=flag_gems.device)
     with pytest.raises(RuntimeError, match="sparse coordinate"):
         flag_gems.values_backward(dense, dense)
+
+
+def _make_compressed(layout, values):
+    """Build a CSR/CSC tensor with fixed indices and the given value buffer."""
+    # Match the value buffer's device so this also works under ``--ref cpu``,
+    # where the reference values live on the CPU.
+    device = values.device
+    crow = torch.tensor([0, 1, 3], device=device)
+    col = torch.tensor([0, 1, 2], device=device)
+    if layout == "csr":
+        return torch.sparse_csr_tensor(crow, col, values, size=(3, 3))
+    return torch.sparse_csc_tensor(crow, col, values, size=(3, 3))
+
+
+@pytest.mark.values_backward
+@pytest.mark.parametrize("layout", ["csr", "csc"])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_values_backward_preserves_native_autograd_for_non_coo(layout, dtype):
+    """Enabling the hook must not break CSR/CSC ``values()`` gradients.
+
+    ``AutogradCUDA`` -- the key ``values_coo`` occupies -- is shared by every
+    CUDA sparse layout, so the override also saw CSR/CSC tensors.  The previous
+    fallback pushed below the Autograd key, which dropped the ``values()``
+    autograd node entirely: ``autograd.grad(crs.values().sum(), v)`` returned
+    ``None`` with the hook on but ``tensor([1., 1., 1.])`` without it.  The
+    gradient must be identical with and without the hook, and it must be the
+    native ``ValuesBackward0`` node (not the FlagGems bridge, which is COO-only).
+    """
+
+    def _grad_with_hook():
+        values = torch.randn(3, dtype=dtype, device=flag_gems.device).requires_grad_()
+        tensor = _make_compressed(layout, values)
+        lib = torch.library.Library("aten", "IMPL")
+        previous_registrar = getattr(flag_gems, "current_work_registrar", None)
+        try:
+            flag_gems.only_enable(lib=lib, include=["values_coo", "_values"])
+            out = tensor.values()
+            assert type(out.grad_fn).__name__ == "ValuesBackward0", (
+                f"non-COO values() lost its native autograd node: "
+                f"grad_fn={out.grad_fn!r}"
+            )
+            (grad,) = torch.autograd.grad(out.sum(), values, allow_unused=True)
+        finally:
+            lib._destroy()
+            flag_gems.current_work_registrar = previous_registrar
+        return grad
+
+    # Reference: no hook at all, so this is plain native autograd.  Build it in
+    # reference space (CPU under ``--ref cpu``) so both sides share a device.
+    ref_values = utils.to_reference(
+        torch.randn(3, dtype=dtype, device=flag_gems.device)
+    ).requires_grad_(True)
+    ref_tensor = _make_compressed(layout, ref_values)
+    (ref_grad,) = torch.autograd.grad(ref_tensor.values().sum(), ref_values)
+
+    grad = _grad_with_hook()
+    assert grad is not None, (
+        f"with values_coo enabled, the {layout.upper()} values() gradient was "
+        "disconnected (autograd.grad returned None)"
+    )
+    utils.gems_assert_equal(grad, ref_grad)
+
+
+@pytest.mark.values_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_values_backward_keeps_coo_hybrid_on_bridge(values_autograd, dtype):
+    """A hybrid COO tensor still takes the Triton bridge, not the delegate."""
+    del values_autograd
+    indices = torch.tensor([[0, 1], [1, 0]], device=flag_gems.device)
+    values = torch.randn(2, 3, dtype=dtype, device=flag_gems.device).requires_grad_()
+    sparse = torch.sparse_coo_tensor(
+        indices, values, (2, 2, 3), device=flag_gems.device
+    ).coalesce()
+
+    out = sparse.values()
+    assert "ValuesFunction" in type(out.grad_fn).__name__, type(out.grad_fn).__name__
+    grad = torch.randn(2, 3, dtype=dtype, device=flag_gems.device)
+    (res_grad,) = torch.autograd.grad(out, values, grad)
+    utils.gems_assert_equal(res_grad, utils.to_reference(grad))
 
 
 @pytest.mark.values_backward
