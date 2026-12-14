@@ -83,7 +83,7 @@ def _launch(x_contig: torch.Tensor, out_contig: torch.Tensor):
 
 
 def asinh(x: torch.Tensor):
-    logger.debug("GEMS_ENFLAME ASINH")
+    logger.debug("GEMS_ENFLAME_GCU400 ASINH")
     if x.is_floating_point():
         result_dtype = x.dtype
     else:
@@ -96,7 +96,7 @@ def asinh(x: torch.Tensor):
 
 
 def asinh_(x: torch.Tensor):
-    logger.debug("GEMS_ENFLAME ASINH_")
+    logger.debug("GEMS_ENFLAME_GCU400 ASINH_")
     if not x.is_floating_point():
         x.copy_(asinh(x))
         return x

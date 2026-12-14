@@ -115,7 +115,7 @@ def special_gammaincc(self, other):
     a, x in [0.1, 1.1]: 100% of elements mismatched, max absolute error 20.6), while the
     dedicated igammac kernel is validated at BLOCK_SIZE=256 (test_igammac.py fully passes).
     """
-    logger.debug("GEMS_ENFLAME SPECIAL_GAMMAINCC")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_GAMMAINCC")
     # The kernel only supports floating point dtypes; igammac_cuda does
     # not support Half/BFloat16 either. Reject them explicitly.
     supported_dtypes = (torch.float32, torch.float64)

@@ -508,7 +508,7 @@ def _det_pack_kernel(A, out, BATCH, N, BLOCK_N: tl.constexpr, PACK: tl.constexpr
 
 
 def linalg_det(A):
-    logger.debug("GEMS_ENFLAME LINALG_DET")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_DET")
     return _linalg_det_impl(A)
 
 

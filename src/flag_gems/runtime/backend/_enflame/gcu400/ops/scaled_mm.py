@@ -210,7 +210,7 @@ def scaled_mm(
     out_dtype=None,
     use_fast_accum=False,
 ):
-    logger.debug("GEMS_ENFLAME SCALED_MM")
+    logger.debug("GEMS_ENFLAME_GCU400 SCALED_MM")
     # Match ATen GPU semantics: scale_result and the fast accumulation hint
     # do not change the mathematical result in this implementation.
     return _scaled_mm_impl(

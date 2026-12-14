@@ -74,7 +74,7 @@ def miopen_batch_norm(
     Returns:
         Tuple of (output, save_mean, save_var)
     """
-    logger.debug("GEMS_ENFLAME MIOPEN_BATCH_NORM_FORWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 MIOPEN_BATCH_NORM")
 
     input_3d = make_3d_for_bn(input)
 

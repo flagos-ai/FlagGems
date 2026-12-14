@@ -37,7 +37,7 @@ def le_func(x, y):
 
 
 def le(A, B):
-    logger.debug("GEMS_ENFLAME LE")
+    logger.debug("GEMS_ENFLAME_GCU300 LE")
     if isinstance(A, torch.Tensor) and A.dtype == torch.int64:
         A = A.to(torch.int32)
     if isinstance(B, torch.Tensor) and B.dtype == torch.int64:

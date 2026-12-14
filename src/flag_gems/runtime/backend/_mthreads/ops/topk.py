@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 
 from flag_gems.ops.row_topk import select
+
+logger = logging.getLogger(__name__)
 
 _devices = frozenset(
     i
@@ -24,6 +28,7 @@ _devices = frozenset(
 
 
 def topk(x, k, dim=-1, largest=True, sorted=True):
+    logger.debug("GEMS_MTHREADS TOPK")
     if (
         x.dtype in (torch.float32, torch.bfloat16)
         and x.ndim

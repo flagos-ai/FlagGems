@@ -612,7 +612,7 @@ def t_copy_out(
 
 
 def t_copy(input: torch.Tensor, memory_format: torch.memory_format | None = None):
-    logger.debug("GEMS_ENFLAME T_COPY")
+    logger.debug("GEMS_ENFLAME_GCU400 T_COPY")
     dim = input.dim()
     if dim == 0:
         out = torch.empty((), dtype=input.dtype, device=input.device)
