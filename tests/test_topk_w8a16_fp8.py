@@ -364,7 +364,7 @@ def test_topk_fp8_validation():
 
 @E4M3_ONLY
 @pytest.mark.topk_w8a16
-@pytest.mark.parametrize("n,k", [(4097, 32), (32769, 256)])
+@pytest.mark.parametrize("n,k", [(256, 8), (4097, 32), (16385, 128), (32769, 256)])
 @pytest.mark.parametrize("largest", [True, False])
 def test_topk_fp8_partition_tails(n, k, largest):
     torch.manual_seed(5966)
