@@ -43,6 +43,16 @@ def copy_to(out, inp):
     if out.shape != inp.shape:
         raise RuntimeError("copy source and destination must have the same shape")
     if out.numel():
+        if (
+            inp.device.type == "npu"
+            and inp.element_size() < 4
+            and not inp.is_contiguous()
+        ):
+            # The Ascend copy kernel gathers narrow strided inputs before
+            # casting. A pointwise read can pick up adjacent elements.
+            from flag_gems import copy_ as device_copy_
+
+            return device_copy_(out, inp)
         if out.dtype == torch.bool and inp.dtype != torch.bool:
             # A float store to bool can truncate fractional values. Use the
             # same nonzero test as copy_ before converting to bool storage.
