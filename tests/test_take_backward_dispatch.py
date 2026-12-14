@@ -30,7 +30,10 @@ def test_take_torch_dispatch_and_cpu_isolation():
 
     gems_inp = cpu_inp.detach().to(flag_gems.device).requires_grad_()
     gems_index = index.to(flag_gems.device)
-    with flag_gems.use_gems(include=["take"]):
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
+    try:
+        flag_gems.only_enable(lib=lib, include=["take"])
         out = torch.take(gems_inp, gems_index)
         assert type(out.grad_fn).__name__ == "_TakeBackward"
         actual_grad = torch.autograd.grad(out, gems_inp, out_grad.to(out.device))[0]
@@ -43,3 +46,6 @@ def test_take_torch_dispatch_and_cpu_isolation():
 
         with pytest.raises(IndexError):
             torch.take(cpu_inp, torch.tensor([8], dtype=torch.int64))
+    finally:
+        flag_gems.current_work_registrar = previous_registrar
+        lib._destroy()
