@@ -201,6 +201,11 @@ def _tle_logsumexp_row(inp, out, M, N):
     # runtime revision; keep those row counts on the stock kernels.
     if xblock < _LSE_TLE_XBLOCK:
         return False
+    # A row length that is not a multiple of YBLOCK needs the zero-fill epilogue
+    # (the descriptor copy clamps and leaves stale LM bytes); that form is not
+    # usable everywhere either, so keep it on the stock kernels.
+    if need_zero:
+        return False
     a = inp if inp.ndim == 2 and inp.shape[0] == M else inp.view(M, N)
     c = out if out.ndim == 1 else out.view(M)
     grid = (triton.cdiv(M, xblock),)
