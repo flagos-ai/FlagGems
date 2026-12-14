@@ -226,6 +226,10 @@ from ._slow_conv2d_forward import _slow_conv2d_forward  # noqa: F401
 from ._sobol_engine_ff_ import _sobol_engine_ff_  # noqa: F401
 from ._sparse_semi_structured_linear import _sparse_semi_structured_linear  # noqa: F401
 from ._sparse_semi_structured_mm import _sparse_semi_structured_mm  # noqa: F401
+from ._sparse_sparse_matmul import (  # noqa: F401
+    _sparse_sparse_matmul,
+    _sparse_sparse_matmul_out,
+)
 from ._thnn_differentiable_gru_cell_backward import (  # noqa: F401
     _thnn_differentiable_gru_cell_backward,
 )
@@ -443,6 +447,7 @@ from .convert_indices_from_csr_to_coo import (  # noqa: F401
 from .convert_indices_from_csr_to_coo_out import (  # noqa: F401
     _convert_indices_from_csr_to_coo_out,
 )
+from .convolution_overrideable_backward import convolution_overrideable_backward
 from .copy import copy, copy_
 from .copy_sparse_to_sparse_ import copy_sparse_to_sparse_
 from .copysign import copysign, copysign_out
@@ -455,6 +460,7 @@ from .cov import cov
 from .cudnn_batch_norm import cudnn_batch_norm  # noqa: F401
 from .cudnn_batch_norm_backward import cudnn_batch_norm_backward  # noqa: F401
 from .cudnn_convolution import cudnn_convolution  # noqa: F401
+from .cudnn_convolution_transpose import cudnn_convolution_transpose  # noqa: F401
 from .cudnn_grid_sampler_backward import (  # noqa: F401
     cudnn_grid_sampler_backward,
     cudnn_grid_sampler_backward_out,
@@ -1419,6 +1425,8 @@ __all__ = [
     "_segment_reduce_backward_out",
     "_slow_conv2d_forward",
     "_sparse_semi_structured_linear",
+    "_sparse_sparse_matmul",
+    "_sparse_sparse_matmul_out",
     "_thnn_fused_gru_cell",
     "_thnn_fused_gru_cell_out",
     "_thnn_fused_lstm_cell",
@@ -1613,6 +1621,7 @@ __all__ = [
     "conv_transpose1d",
     "conv_transpose2d",
     "conv_transpose3d",
+    "convolution_overrideable_backward",
     "copy",
     "copy_",
     "copy_sparse_to_sparse_",
@@ -2579,6 +2588,7 @@ def _patch_fused_rms_norm_backward_ops_module():
 
 
 _patch_fused_rms_norm_backward_ops_module()
+
 
 # --- Route DivFunction.backward to the vendor div_backward kernel ---------------
 # ``SpecOpRegistrar`` only swaps the top-level ``flag_gems.div_backward``, but
