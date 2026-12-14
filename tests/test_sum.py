@@ -811,7 +811,7 @@ def test_sum_dim_out_preserves_strided_buffer(shape, dim):
 
 def _bool_reduction_reference(op, inp, *args, **kwargs):
     try:
-        return op(inp, *args, **kwargs)
+        expected = op(inp, *args, **kwargs)
     except RuntimeError as exc:
         # MUSA 5.2 rejects native bool reductions in muDNN. Keep testing
         # the registered device kernel against the same ATen call on CPU.
@@ -819,7 +819,9 @@ def _bool_reduction_reference(op, inp, *args, **kwargs):
             exc
         ):
             raise
-        return op(inp.cpu(), *args, **kwargs).to(inp.device)
+        expected = op(inp.cpu(), *args, **kwargs).to(inp.device)
+    # Compute the native result first, then follow the selected comparison device.
+    return utils.to_reference(expected)
 
 
 @pytest.mark.sum

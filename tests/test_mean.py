@@ -312,3 +312,21 @@ def test_reduction_mean_fp64_scalar(dim):
         assert "mean.dim" in flag_gems.all_registered_keys()
         actual = torch.ops.aten.mean.dim(x, dim, True, dtype=torch.float64)
     _assert_ascend_fp64_mean(actual, expected, x.device)
+
+
+@pytest.mark.mean_dim
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend FP64 integer mean regression"
+)
+def test_reduction_mean_fp64_partial_row_groups():
+    # Two complete chunks plus a tail, across a full group and one more row.
+    cpu = torch.zeros((513, 9), dtype=torch.int32)
+    signs = torch.tensor([-1, 1] * 4 + [-1], dtype=torch.int32)
+    cpu[0] = signs * (2**30)
+    cpu[-1] = -cpu[0] + signs * torch.arange(1, 10, dtype=torch.int32)
+    expected = torch.mean(cpu.t(), dim=-1, dtype=torch.float64)
+    x = cpu.to(flag_gems.device).t()
+    with utils.scoped_reduction_registration("mean_dim"):
+        assert "mean.dim" in flag_gems.all_registered_keys()
+        actual = torch.mean(x, dim=-1, dtype=torch.float64)
+    _assert_ascend_fp64_mean(actual, expected, x.device)
