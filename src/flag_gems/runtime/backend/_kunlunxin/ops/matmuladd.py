@@ -242,7 +242,7 @@ def matmuladd(input, other, bias):
     M, K = input.shape
     _, N = other.shape
 
-    if not input.is_contiguous():
+    if _lacks_unit_inner_stride(input):
         input = _materialise_contiguous_2d(input)
     if _lacks_unit_inner_stride(other):
         other = _materialise_contiguous_2d(other)
