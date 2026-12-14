@@ -104,7 +104,7 @@ def test_index_copy_backward():
         input_fn=_tensor_input_fn,
         op_name="index_copy",
         torch_op=torch.index_copy,
-        dtypes=[torch.float32],
+        dtypes=consts.FLOAT_DTYPES,
         is_backward=True,
     )
     bench.run()
