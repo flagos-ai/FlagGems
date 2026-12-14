@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
+
 import pytest
 import torch
 
@@ -23,7 +25,12 @@ from . import base, consts
 class VectorNormBackwardBenchmark(base.Benchmark):
     def set_shapes(self, shape_file_path=None):
         # Preserve the generated benchmark's core shapes and framework cap.
-        self.shapes = list(consts.DEFAULT_SHAPES)
+        self.shapes = [
+            shape
+            for shape in consts.DEFAULT_SHAPES
+            if self.MAX_BACKWARD_ELEMENTS is None
+            or math.prod(shape) <= self.MAX_BACKWARD_ELEMENTS
+        ]
 
     def get_input_iter(self, dtype):
         for shape in self.shapes:
