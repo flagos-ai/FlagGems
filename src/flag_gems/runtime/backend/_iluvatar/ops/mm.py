@@ -62,6 +62,8 @@ def _to_tl_type(ty):
 )
 @triton.heuristics(
     {
+        "EVEN_M": lambda args: args["M"] % args["BLOCK_M"] == 0,
+        "EVEN_N": lambda args: args["N"] % args["BLOCK_N"] == 0,
         "EVEN_K": lambda args: args["K"] % (args["BLOCK_K"] * args["SPLIT_K"]) == 0,
         "UPGRADE": lambda args: math.ceil(
             (args["M"] * args["N"]) / (args["BLOCK_M"] * args["BLOCK_N"])
@@ -98,6 +100,8 @@ def mm_kernel(
     GROUP_M: tl.constexpr,
     SPLIT_K: tl.constexpr,
     EVEN_K: tl.constexpr,
+    EVEN_M: tl.constexpr,
+    EVEN_N: tl.constexpr,
     AB_DTYPE: tl.constexpr,
     UPGRADE: tl.constexpr,
     UPGRADE_A_OFFS: tl.constexpr,
@@ -122,18 +126,16 @@ def mm_kernel(
     pid_m = pid // grid_n
     pid_n = pid % grid_n
     # do matrix multiplication
+    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     if UPGRADE_A_OFFS:
-        rm = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
-        ram = (tl.max_contiguous(tl.multiple_of(rm % M, BLOCK_M), BLOCK_M)).to(tl.int64)
-    else:
-        rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-        ram = tl.max_contiguous(tl.multiple_of(rm % M, BLOCK_M), BLOCK_M)
+        rm = rm.to(tl.int64)
     if UPGRADE_B_OFFS:
-        rn = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
-        rbn = (tl.max_contiguous(tl.multiple_of(rn % N, BLOCK_N), BLOCK_N)).to(tl.int64)
-    else:
-        rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-        rbn = tl.max_contiguous(tl.multiple_of(rn % N, BLOCK_N), BLOCK_N)
+        rn = rn.to(tl.int64)
+    # Wrapped tail lanes are not contiguous. On full tiles the original
+    # aranges already convey the alignment and contiguous run to Triton.
+    ram = rm if EVEN_M else rm % M
+    rbn = rn if EVEN_N else rn % N
     rk = pid_z * BLOCK_K + tl.arange(0, BLOCK_K)
     # pointers
     A = A + (ram[:, None] * stride_am + rk[None, :] * stride_ak)

@@ -1236,7 +1236,7 @@ def mm(a, b):
     return c
 
 
-@matrix_contract(2, out=True)
+@matrix_contract(2, out=True, contiguous_out=True)
 def mm_out(a, b, *, out):
     logger.debug("GEMS_ASCEND MM_OUT")
     assert a.ndim == b.ndim == 2 and a.shape[1] == b.shape[0], "incompatible dimensions"
