@@ -28,9 +28,8 @@ pipeline.  For a stored-entry axis ordered by the kept-coordinate key:
 1. ``_ssum_keys`` computes, per entry, the rank of its kept sparse coordinates
    (the output key) as int32.  The key sequence is non-decreasing for a
    coalesced input that keeps a prefix of the sparse dims; other layouts run
-   ``torch.sort`` on the keys (a streaming native sort) and one
-   ``torch.index_select`` permutes the values.
-2. ``torch.nonzero`` on the key-change mask yields the compact run offsets
+   the kunlunxin ``sort`` kernel and one ``index_select`` permutes the values.
+2. ``nonzero`` on the key-change mask yields the compact run offsets
    (``run_start``), so each output position is one contiguous key run.
 3. ``_ssum_scan_blocks`` / ``_ssum_scan_offsets`` / ``_ssum_scan_prefix``
    build the inclusive prefix sum of the value buffer (hierarchical scan,
@@ -43,6 +42,12 @@ A kept dense dim makes the values ``(nnz, dense_num)``.  A strided vector
 access (``offs * DENSE_NUM + j``) is miscompiled by this target, so such cases
 transpose to a column-major buffer and run the scan/emit pipeline once per
 dense column over a contiguous entry row.
+
+The value-only sums (``_sparse_sum`` / ``.dtype``) and the all-dims dense
+result fold the stored values with an order-independent compensated (two-sum)
+tree.  fp32 results are compared against the fp64 CPU reference within about
+one ulp, and a plain ``tl.sum`` tree can drift a few ulp depending on the
+reduction order the backend lowering picks.
 
 ``fp64_enabled`` is False on this backend: every float64 tensor (including
 ``torch.empty(..., dtype=torch.float64)``) is materialized as float32, so
@@ -69,6 +74,10 @@ from flag_gems.ops._sparse_sum import (
 )
 from flag_gems.ops.sparse_coo_tensor import sparse_coo_tensor
 from flag_gems.runtime import torch_device_fn
+
+from .index_select import index_select
+from .nonzero import nonzero
+from .sort import sort
 
 logger = logging.getLogger(__name__)
 
@@ -103,7 +112,7 @@ def _acc_mode(dtype):
     return _ACC_I64, torch.int64
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["nnz"])
 def _ssum_keys(
     idx_ptr,
     keys_ptr,
@@ -128,7 +137,7 @@ def _ssum_keys(
     tl.store(keys_ptr + offs, key, mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["nnz", "nblocks"])
 def _ssum_scan_blocks(
     val_ptr,
     sums_ptr,
@@ -149,7 +158,7 @@ def _ssum_scan_blocks(
     tl.store(sums_ptr + pid, acc)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["nblocks"])
 def _ssum_scan_offsets(
     sums_ptr,
     base_ptr,
@@ -173,7 +182,7 @@ def _ssum_scan_offsets(
         running += tl.sum(vals, axis=0)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["nnz", "nblocks"])
 def _ssum_scan_prefix(
     val_ptr,
     base_ptr,
@@ -195,7 +204,7 @@ def _ssum_scan_prefix(
     tl.store(prefix_ptr + offs, tl.cumsum(val, axis=0) + base, mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["out_nnz", "nnz"])
 def _ssum_emit_prefix(
     keys_ptr,
     prefix_ptr,
@@ -243,6 +252,50 @@ def _ssum_emit_prefix(
 
 
 @triton.jit
+def _two_sum(a, b):
+    # Knuth error-free transformation: ``a + b`` as an unevaluated pair.
+    s = a + b
+    bp = s - a
+    err = (a - (s - bp)) + (b - bp)
+    # The residual is NaN once an operand is infinite (the two subtractions
+    # above are inf-inf).  Drop it there so an infinite input still yields the
+    # IEEE sum instead of NaN; finite operands give an exact, non-NaN residual.
+    err = tl.where(err == err, err, tl.zeros_like(err))
+    return s, err
+
+
+@triton.jit
+def _compensated_add(a_hi, a_lo, b_hi, b_lo):
+    # Fold two compensated partial sums, keeping the low part separate.  The
+    # tree built from this combine is order independent and returns the
+    # correctly rounded fp32 sum on any reduction lowering, unlike a plain
+    # ``tl.sum`` tree (whose error depends on the backend's chosen order).
+    s, err = _two_sum(a_hi, b_hi)
+    hi, lo = _two_sum(s, a_lo + b_lo + err)
+    return hi, lo
+
+
+@triton.jit(do_not_specialize=["n"])
+def _ssum_stage1_compensated(val_ptr, mid_hi_ptr, mid_lo_ptr, n, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    val = tl.load(val_ptr + offs, mask=offs < n, other=0).to(tl.float32)
+    hi, lo = tl.reduce((val, tl.zeros_like(val)), 0, _compensated_add)
+    tl.store(mid_hi_ptr + pid, hi)
+    tl.store(mid_lo_ptr + pid, lo)
+
+
+@triton.jit(do_not_specialize=["n"])
+def _ssum_stage2_compensated(hi_ptr, lo_ptr, out_ptr, n, BLOCK: tl.constexpr):
+    offs = tl.arange(0, BLOCK)
+    mask = offs < n
+    hi = tl.load(hi_ptr + offs, mask=mask, other=0.0)
+    lo = tl.load(lo_ptr + offs, mask=mask, other=0.0)
+    hi, lo = tl.reduce((hi, lo), 0, _compensated_add)
+    tl.store(out_ptr, hi + lo)
+
+
+@triton.jit(do_not_specialize=["nnz"])
 def _ssum_reduce_cols(
     val_ptr,
     out_ptr,
@@ -302,12 +355,36 @@ def _reduce_values(values, out_dtype):
             out = torch.zeros((), dtype=acc_dtype, device=device)
         else:
             mid_num = triton.cdiv(num, _BLOCK)
-            mid = torch.empty(mid_num, dtype=acc_dtype, device=device)
-            _ssum_stage1[(mid_num,)](values, mid, num, BLOCK=_BLOCK, MODE=mode)
             out = torch.empty((), dtype=acc_dtype, device=device)
-            _ssum_stage2[(1,)](
-                mid, out, mid_num, BLOCK=triton.next_power_of_2(mid_num), MODE=mode
-            )
+            if acc_dtype == torch.float32:
+                # fp32 results are compared against the fp64 CPU reference at
+                # the master atol (1e-5), i.e. within about one ulp of the
+                # correctly rounded sum.  A plain tl.sum tree drifts a few ulp
+                # depending on the reduction order the backend picks (the CI
+                # runner and the dev card differ), so fold with an
+                # order-independent compensated tree instead.
+                mid_hi = torch.empty(mid_num, dtype=torch.float32, device=device)
+                mid_lo = torch.empty(mid_num, dtype=torch.float32, device=device)
+                _ssum_stage1_compensated[(mid_num,)](
+                    values, mid_hi, mid_lo, num, BLOCK=_BLOCK
+                )
+                _ssum_stage2_compensated[(1,)](
+                    mid_hi,
+                    mid_lo,
+                    out,
+                    mid_num,
+                    BLOCK=triton.next_power_of_2(mid_num),
+                )
+            else:
+                mid = torch.empty(mid_num, dtype=acc_dtype, device=device)
+                _ssum_stage1[(mid_num,)](values, mid, num, BLOCK=_BLOCK, MODE=mode)
+                _ssum_stage2[(1,)](
+                    mid,
+                    out,
+                    mid_num,
+                    BLOCK=triton.next_power_of_2(mid_num),
+                    MODE=mode,
+                )
     return out.to(total)
 
 
@@ -398,6 +475,13 @@ def _project(self, dims, dtype, op_name):
     # Result dtype of this overload; ``_sum_dense_dims`` may keep a wider
     # float accumulator, so the final cast is applied on the way out.
     result_dtype = values.dtype
+    if values.dtype in (torch.float16, torch.bfloat16):
+        # Every reducing kernel folds in fp32 anyway; widen the payload once
+        # here so a single fp32 specialization serves all dtypes.  The 16-bit
+        # load variants of the shared dense-dim kernel are the slowest to
+        # compile and are the ones that miscompare here.  fp16/bf16 -> fp32
+        # is exact.
+        values = values.to(torch.float32)
     if sum_dense:
         values = _sum_dense_dims(values, dense_shape, sum_dense, keep_dense)
     out_dense_shape = [dense_shape[d] for d in keep_dense]
@@ -470,10 +554,10 @@ def _project(self, dims, dtype, op_name):
             # Order the entries by key: a streaming sort plus one gather is far
             # cheaper than per-lane atomics on this target.  Equal keys become
             # adjacent runs, which is all the prefix scan needs.
-            keys, perm = torch.sort(keys)
-            values = torch.index_select(values, 0, perm)
+            keys, perm = sort(keys)
+            values = index_select(values, 0, perm)
         change = keys[1:] != keys[:-1]
-        starts = torch.nonzero(change).flatten()
+        starts = nonzero(change).flatten()
         out_nnz = int(starts.numel()) + 1
         # raw change positions; slots 0 and out_nnz are guarded in the emit
         # kernel, so only the interior needs to be written.
