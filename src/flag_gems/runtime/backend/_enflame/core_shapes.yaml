@@ -73,6 +73,17 @@ native_batch_norm_backward:
     - [32, 128, 32, 32]
   shape_desc: "Frozen backward30 native_norm input shape"
 
+# test_native_group_norm_backward.py unpacks each shape as (N, C, H, W); the
+# generic 1-D DEFAULT_SHAPES entry fails that unpack, so pin the same 4-D
+# ladder the shared benchmark/core_shapes.yaml declares.
+native_group_norm_backward:
+  shapes:
+    - [2, 8, 4, 4]
+    - [8, 32, 16, 16]
+    - [16, 64, 32, 32]
+    - [32, 128, 32, 32]
+  shape_desc: "Frozen backward30 native_norm input shape"
+
 # The generic DEFAULT_SHAPES include a 3-D entry that nll_loss_forward cannot accept.
 baddbmm_backward:
   shapes:

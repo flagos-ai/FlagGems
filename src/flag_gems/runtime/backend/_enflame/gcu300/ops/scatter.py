@@ -369,7 +369,7 @@ def scatter(inp, dim, index, src, reduce=None):
         from flag_gems.ops.scatter import scatter as common_scatter
 
         return common_scatter(inp, dim, index, src, reduce)
-    logger.debug("GEMS_ENFLAME SCATTER")
+    logger.debug("GEMS_ENFLAME_GCU300 SCATTER")
     out = inp.clone()
 
     if reduce is not None:
@@ -412,7 +412,7 @@ def scatter_(inp, dim, index, src, reduce=None):
         from flag_gems.ops.scatter import scatter_ as common_scatter
 
         return common_scatter(inp, dim, index, src, reduce)
-    logger.debug("GEMS_ENFLAME SCATTER_")
+    logger.debug("GEMS_ENFLAME_GCU300 SCATTER_")
     out = inp
 
     if reduce is not None:

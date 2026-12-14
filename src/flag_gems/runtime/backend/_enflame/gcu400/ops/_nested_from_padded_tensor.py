@@ -166,7 +166,7 @@ def _nested_from_padded_tensor(
     flat values buffer) is performed by a Triton kernel, then the resulting
     values buffer is wrapped into a nested tensor view together with ``offsets``.
     """
-    logger.debug("GEMS_ENFLAME _NESTED_FROM_PADDED_TENSOR")
+    logger.debug("GEMS_ENFLAME_GCU400 _NESTED_FROM_PADDED_TENSOR")
 
     # Route the differentiable path through the autograd wrapper so the packed
     # nested tensor keeps a grad_fn and exposes the Triton-backed backward; the

@@ -1695,7 +1695,7 @@ def _median_flat(inp, dest=None):
 
 
 def median_out(inp, *, out):
-    logger.debug("GEMS_ENFLAME MEDIAN.OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 MEDIAN.OUT")
     if out.device != inp.device:
         raise RuntimeError(
             f"Expected out tensor to have device {inp.device}, "
@@ -1719,7 +1719,7 @@ def median_out(inp, *, out):
 
 
 def median_dim(inp, dim=0, keepdim=False):
-    logger.debug("GEMS_ENFLAME MEDIAN.DIM")
+    logger.debug("GEMS_ENFLAME_GCU400 MEDIAN.DIM")
     if torch.is_grad_enabled() and inp.requires_grad:
         return _MedianDimFn.apply(inp, dim, keepdim)
     return _median_dim_forward(inp, dim, keepdim)
@@ -1834,7 +1834,7 @@ def _median_dim_forward(inp, dim=0, keepdim=False):
 
 
 def median_dim_values(inp, dim=0, keepdim=False, *, values, indices):
-    logger.debug("GEMS_ENFLAME MEDIAN.DIM_VALUES")
+    logger.debug("GEMS_ENFLAME_GCU400 MEDIAN.DIM_VALUES")
     result = _median_dim_forward(inp, dim=dim, keepdim=keepdim)
     _copy_out(result.values, values, "values")
     _copy_out(result.indices, indices, "indices")

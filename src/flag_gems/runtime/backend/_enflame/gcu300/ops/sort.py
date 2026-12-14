@@ -461,7 +461,7 @@ def sort(inp, dim=-1, descending=False):
 
 
 def sort_stable(inp, *, stable, dim=-1, descending=False):
-    logger.debug("GEMS_ENFLAME SORT_STABLE")
+    logger.debug("GEMS_ENFLAME_GCU300 SORT_STABLE")
 
     _ = stable
     sort_elem_cnt = inp.shape[dim]
