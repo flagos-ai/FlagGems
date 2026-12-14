@@ -494,3 +494,26 @@ def test_xlogy_forward_backward_reaches_gems(dtype):
             dtype,
             reduce_dim=_reduce_len(other_shape, grad.shape),
         )
+
+
+@pytest.mark.xlogy_backward
+def test_xlogy_backward_keeps_cpu_autograd():
+    """Enabling one operator must not strip CPU autograd from unrelated ops.
+
+    A *generic* ``Autograd`` fallthrough is a catch-all that every backend hits,
+    so it also replaces ``AutogradCPU``'s formula and CPU leaves silently lose
+    their autograd node -- ``torch.sin(cpu_leaf)` would return ``grad_fn=None``.
+    The fallthrough must target the backend-specific Autograd key instead
+    (``AutogradCUDA`` on NVIDIA). Regression guard for exactly that.
+    """
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["xlogy.Tensor"])
+        cpu_leaf = torch.randn(8, requires_grad=True)
+        out = torch.sin(cpu_leaf)
+        assert type(out.grad_fn).__name__ == "SinBackward0", (
+            f"CPU autograd was lost for torch.sin while only the target op "
+            f"was enabled: grad_fn={out.grad_fn!r}"
+        )
+    finally:
+        lib._destroy()
