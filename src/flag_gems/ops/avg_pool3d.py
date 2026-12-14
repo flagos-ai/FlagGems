@@ -18,9 +18,13 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as runtime_device
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
+
+# Keep the shared autotuner safe when the generic kernel is called on Ascend.
+_MIN_ROW = tl.constexpr(16 if runtime_device.vendor_name == "ascend" else 1)
 
 
 def pool3d_output_size(
@@ -115,10 +119,14 @@ def avg_pool3d_forward_kernel(
     c_idx = pid_nc % in_c
 
     h_out_offsets = h_block_idx * BLOCK_H + tl.arange(0, BLOCK_H)
-    w_out_offsets = w_block_idx * BLOCK_W + tl.arange(0, BLOCK_W)
+    # Use full 32-byte rows for half types while retaining the logical
+    # block width for both grid decomposition and ownership of stores.
+    WIDTH: tl.constexpr = _MIN_ROW if BLOCK_W < _MIN_ROW else BLOCK_W
+    lanes = tl.arange(0, WIDTH)
+    w_out_offsets = w_block_idx * BLOCK_W + lanes
 
-    sum_acc = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.float32)
-    count_acc = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.int32)
+    sum_acc = tl.zeros((BLOCK_H, WIDTH), dtype=tl.float32)
+    count_acc = tl.zeros((BLOCK_H, WIDTH), dtype=tl.int32)
 
     input_base_ptr = input_ptr + n_idx * in_stride_n + c_idx * in_stride_c
 
@@ -143,7 +151,7 @@ def avg_pool3d_forward_kernel(
                 count_acc += in_mask.to(tl.int32)
 
     if divisor_override != 0:
-        divisor = tl.full((BLOCK_H, BLOCK_W), divisor_override, dtype=tl.float32)
+        divisor = tl.full((BLOCK_H, WIDTH), divisor_override, dtype=tl.float32)
     elif COUNT_INCLUDE_PAD:
         # Count positions within padded boundary (correct for ceil_mode edges)
         d_start_fwd = d_idx * stride_d - padding_d
@@ -172,12 +180,16 @@ def avg_pool3d_forward_kernel(
 
     out_base_ptr = output_ptr + pid_nc * out_d * out_h * out_w + d_idx * out_h * out_w
     out_h_offsets = h_block_idx * BLOCK_H + tl.arange(0, BLOCK_H)
-    out_w_offsets = w_block_idx * BLOCK_W + tl.arange(0, BLOCK_W)
+    out_w_offsets = w_block_idx * BLOCK_W + lanes
     output_block_ptr = (
         out_base_ptr + out_h_offsets[:, None] * out_w + out_w_offsets[None, :]
     )
 
-    out_mask = (out_h_offsets[:, None] < out_h) & (out_w_offsets[None, :] < out_w)
+    out_mask = (
+        (out_h_offsets[:, None] < out_h)
+        & (out_w_offsets[None, :] < out_w)
+        & (lanes[None, :] < BLOCK_W)
+    )
     tl.store(
         output_block_ptr, output_vals.to(output_ptr.type.element_ty), mask=out_mask
     )
