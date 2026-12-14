@@ -90,3 +90,22 @@ def test_operator_contract_cumsum_boolean_shortcuts(shape):
             0,
             dtype=torch.bool,
         )
+
+
+@pytest.mark.cumsum_
+@pytest.mark.cumsum
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend strided loads")
+@pytest.mark.parametrize(
+    "dtype", [torch.int8, torch.uint8, torch.float16, torch.bfloat16]
+)
+def test_ascend_cumsum_narrow_strided_offset(dtype):
+    source = torch.arange(21).to(dtype).reshape(3, 7)
+    backing = source.to(flag_gems.device)
+    view = backing[:, 1::2]
+    wide = flag_gems.cumsum(view, 0, dtype=torch.int64)
+    utils.gems_assert_equal(wide.cpu(), source[:, 1::2].cumsum(0, dtype=torch.int64))
+
+    expected = source.clone()
+    expected[:, 1::2].cumsum_(0)
+    assert flag_gems.cumsum_(view, 0) is view
+    utils.gems_assert_equal(backing.cpu(), expected)
