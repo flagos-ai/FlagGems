@@ -278,7 +278,7 @@ def _scaled_dot_product_attention_math(
     kernel rejects, so it is accepted and ignored.  ``enable_gqa`` selects the
     grouped-query head mapping described below.
     """
-    logger.debug("GEMS_ENFLAME _SCALED_DOT_PRODUCT_ATTENTION_MATH")
+    logger.debug("GEMS_ENFLAME_GCU400 _SCALED_DOT_PRODUCT_ATTENTION_MATH")
 
     assert dropout_p == 0.0, "dropout_p != 0.0 is not supported"
     assert query.dim() == 4, "expected 4D (batch, heads, seq_len, head_dim) tensors"
@@ -308,7 +308,7 @@ def _scaled_dot_product_attention_math(
         ), f"query heads ({heads}) must be a multiple of key heads ({key_heads})"
     group_size = heads // key_heads if key_heads else 1
     logger.debug(
-        "GEMS_ENFLAME _SCALED_DOT_PRODUCT_ATTENTION_MATH group_size=%d",
+        "GEMS_ENFLAME_GCU400 _SCALED_DOT_PRODUCT_ATTENTION_MATH group_size=%d",
         group_size,
     )
 

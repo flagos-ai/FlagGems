@@ -134,7 +134,7 @@ _INFO_CACHE = {}
 
 
 def cholesky(A, upper=False):
-    logger.debug("GEMS_ENFLAME CHOLESKY")
+    logger.debug("GEMS_ENFLAME_GCU400 CHOLESKY")
     if A.dim() < 2:
         raise RuntimeError(
             "cholesky: The input tensor A must have at least 2 dimensions."
