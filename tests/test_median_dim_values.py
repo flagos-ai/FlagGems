@@ -94,6 +94,11 @@ def _call_median_dim_values(inp, dim, keepdim, equal_nan=False, exact_indices=Tr
     "dtype", utils.FLOAT_DTYPES + utils.ALL_INT_DTYPES + utils.BYTE_DTYPES
 )
 def test_median_dim_values(dim, keepdim, dtype):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "aten::median.dim_values has no usable GCU kernel; the device-side "
+            "native reference aborts the process (SIGABRT)"
+        )
     inp = _unique_input((9, 7), dim, dtype)
     _call_median_dim_values(inp, dim, keepdim)
 
@@ -102,6 +107,11 @@ def test_median_dim_values(dim, keepdim, dtype):
 @pytest.mark.parametrize("keepdim", KEEPDIM)
 @pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES)
 def test_median_dim_values_keepdim_shapes(keepdim, dtype):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "aten::median.dim_values has no usable GCU kernel; the device-side "
+            "native reference aborts the process (SIGABRT)"
+        )
     inp = _unique_input((9, 7), 1, dtype)
     result = _call_median_dim_values(inp, 1, keepdim)
 
@@ -116,6 +126,11 @@ def test_median_dim_values_ties(keepdim):
     """Integer inputs collide often.  ATen does not pin which of several equal
     elements the index refers to, so only the reported values are compared
     exactly; the index is checked to select the value it claims."""
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "aten::median.dim_values has no usable GCU kernel; the device-side "
+            "native reference aborts the process (SIGABRT)"
+        )
     inp = torch.randint(0, 6, (5, 9), device=flag_gems.device).to(torch.int32)
     _call_median_dim_values(inp, 1, keepdim, exact_indices=False)
 
@@ -125,6 +140,11 @@ def test_median_dim_values_ties(keepdim):
 def test_median_dim_values_strided_nonlast_reduction(keepdim):
     """Reducing dim 0 of a (384, 7) tensor exercises the strided input path,
     where the reduction axis is not the innermost one."""
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "aten::median.dim_values has no usable GCU kernel; the device-side "
+            "native reference aborts the process (SIGABRT)"
+        )
     inp = _unique_input((384, 7), 0, torch.float32)
     _call_median_dim_values(inp, 0, keepdim)
 

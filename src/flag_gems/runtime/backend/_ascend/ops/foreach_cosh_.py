@@ -32,9 +32,13 @@ Launch decomposition:
 * otherwise                    -> one direct launch per tensor.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 8192
 _BLOCK_2B = 16384
@@ -343,6 +347,7 @@ def _stride_plan(t):
 
 
 def foreach_cosh_(self):
+    logger.debug("GEMS_ASCEND FOREACH_COSH_")
     if not isinstance(self, (list, tuple)):
         raise TypeError("argument 'self' must be tuple of Tensors")
     tensors = list(self)

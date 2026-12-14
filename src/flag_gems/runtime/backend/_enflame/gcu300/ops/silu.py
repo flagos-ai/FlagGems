@@ -49,18 +49,18 @@ def silu_backward_kernel(x, dy):
 
 
 def silu(self):
-    logger.debug("GEMS_ENFLAME SILU")
+    logger.debug("GEMS_ENFLAME_GCU300 SILU")
     output = silu_forward(self)
     return output
 
 
 def silu_backward(grad_output, self):
-    logger.debug("GEMS_ENFLAME SILU_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU300 SILU_BACKWARD")
     grad_input = silu_backward_kernel(self, grad_output)
     return grad_input
 
 
 def silu_(A):
-    logger.debug("GEMS_ENFLAME SILU_")
+    logger.debug("GEMS_ENFLAME_GCU300 SILU_")
     out = silu_forward(A, out0=A)
     return out

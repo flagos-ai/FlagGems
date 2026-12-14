@@ -91,7 +91,7 @@ def bucketize_kernel(
 
 
 def bucketize(input, boundaries, *, out_int32=False, right=False):
-    logger.debug("GEMS_ENFLAME BUCKETIZE")
+    logger.debug("GEMS_ENFLAME_GCU300 BUCKETIZE")
     if boundaries.numel() == 0:
         # Empty boundaries - all zeros
         if out_int32:

@@ -695,7 +695,7 @@ def _launch_dim_norm(x, out, M, N, ord_val):
 
 
 def vector_norm(x, ord=2, dim=None, keepdim=False, dtype=None):
-    logger.debug("GEMS_ENFLAME VECTOR_NORM")
+    logger.debug("GEMS_ENFLAME_GCU400 VECTOR_NORM")
     if dtype is not None:
         if isinstance(dtype, str):
             dtype = getattr(torch, dtype)
