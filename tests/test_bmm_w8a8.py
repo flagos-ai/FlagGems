@@ -158,6 +158,15 @@ def test_bmm_w8a8(out_dtype, shape, transpose):
     )
 
 
+def _channel_bmm_reference(a, b, sa, sb, out_dtype):
+    # muDNN cannot run this FP64 batched matmul. Preserve double precision
+    # for the reference on CPU while the operator still runs on MUSA.
+    device = "cpu" if flag_gems.vendor_name == "mthreads" else a.device
+    product = torch.bmm(a.to(device, torch.float64), b.to(device, torch.float64))
+    expected = product * sa.to(device)[:, :, None] * sb.to(device)[:, None, :]
+    return expected.to(out_dtype).to(a.device)
+
+
 @pytest.mark.parametrize(
     "shape",
     [
@@ -182,9 +191,7 @@ def test_bmm_w8a8_aligned(shape):
     ).transpose(1, 2)
     sa = torch.rand(batch, m, device=flag_gems.device) * 0.001
     sb = torch.rand(batch, n, device=flag_gems.device) * 0.001
-    expected = (
-        torch.bmm(a.double(), b.double()) * sa[:, :, None] * sb[:, None, :]
-    ).bfloat16()
+    expected = _channel_bmm_reference(a, b, sa, sb, torch.bfloat16)
     actual = flag_gems.bmm_w8a8(a, b, sa, sb)
     torch.testing.assert_close(actual, expected, atol=1e-5, rtol=0.01)
 
@@ -408,11 +415,9 @@ def test_channel_int8_bmm_output_arguments(out_dtype, call_style):
             out_dtype=out_dtype,
             out=out,
         )
-    expected = (
-        torch.bmm(activation.double(), weight.double())
-        * activation_scale[:, :, None]
-        * weight_scale[:, None, :]
-    ).to(out_dtype)
+    expected = _channel_bmm_reference(
+        activation, weight, activation_scale, weight_scale, out_dtype
+    )
     assert actual is out
     torch.testing.assert_close(
         actual, expected, atol=1e-5, rtol=0.002 if out_dtype == torch.float16 else 0.01
