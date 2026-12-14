@@ -317,7 +317,24 @@ def _value_shape(shape, sparse_dim, nnz):
     return (nnz,) + tuple(shape[sparse_dim:])
 
 
+# The native sparse COO invariant validator is a CUDA CUB device transform that
+# this backend does not implement; it raises cudaErrorInvalidDeviceFunction for
+# two or more sparse dimensions.  Validate the identical descriptor on the host
+# and move it, so the invariant check still runs and the device tensor carries
+# the same indices, values, dtype, shape and coalesced metadata.
+_CPU_COO_CONSTRUCTION = flag_gems.vendor_name == "kunlunxin"
+
+
 def _make_coo(indices, values, shape, dtype, is_coalesced=True):
+    if _CPU_COO_CONSTRUCTION:
+        return torch.sparse_coo_tensor(
+            indices.cpu(),
+            values.cpu(),
+            shape,
+            dtype=dtype,
+            is_coalesced=is_coalesced,
+            check_invariants=True,
+        ).to(flag_gems.device)
     return torch.sparse_coo_tensor(
         indices,
         values,
@@ -395,15 +412,7 @@ def _scalar_coo(nnz, dtype):
     """Rank-0 sparse COO tensor: sparse_dim 0 with ``nnz`` stored values."""
     indices = torch.zeros((0, nnz), dtype=torch.long, device=flag_gems.device)
     values = tu.make_input(dtype, (nnz,), ("-1", "1"))
-    return torch.sparse_coo_tensor(
-        indices,
-        values,
-        (),
-        device=flag_gems.device,
-        dtype=dtype,
-        is_coalesced=True,
-        check_invariants=True,
-    )
+    return _make_coo(indices, values, (), dtype)
 
 
 def _sparse_upstream(out):
@@ -515,11 +524,12 @@ def test__sparse_log_softmax_int_special_values(in_dtype, out_dtype, scenario):
 # vendor independent implementation of this operator fails these same two cases
 # identically, and evaluating the gradient formula exactly in float64 deviates
 # from the native float32 result by the same amount. Only these two
-# parametrizations are skipped, and only on enflame.
+# parametrizations are skipped, and only on the vendors whose float32 kernels
+# have this measured rounding divergence (enflame, kunlunxin).
 _ILL_CONDITIONED_F32_BACKWARD = frozenset(
     {((20, 320, 15), 2, 2), ((16, 128, 64, 60), 3, 1)}
 )
-IS_ENFLAME = flag_gems.vendor_name == "enflame"
+_ILL_CONDITIONED_F32_VENDORS = ("enflame", "kunlunxin")
 
 ILL_CONDITIONED_SKIP_REASON = (
     "float32 gradient is ill conditioned on this fixture: the arange upstream "
@@ -532,7 +542,7 @@ ILL_CONDITIONED_SKIP_REASON = (
 @pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
 def test__sparse_log_softmax_backward(shape, sparse_dim, dim, dtype):
     if (
-        IS_ENFLAME
+        flag_gems.vendor_name in _ILL_CONDITIONED_F32_VENDORS
         and dtype == torch.float32
         and (shape, sparse_dim, dim) in _ILL_CONDITIONED_F32_BACKWARD
     ):

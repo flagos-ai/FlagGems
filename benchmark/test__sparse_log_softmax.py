@@ -127,6 +127,19 @@ def _sparse_input(shape, sparse_dim, dtype, device, dim):
     values = torch.randn(
         (stored,) + tuple(shape[sparse_dim:]), dtype=dtype, device=device
     )
+    if flag_gems.vendor_name == "kunlunxin":
+        # The native sparse COO invariant validator (a CUB device transform) is
+        # unavailable here and aborts for two or more sparse dimensions; validate
+        # the identical descriptor on the host and move it so the timed input is
+        # the same tensor the benchmark intends.
+        return torch.sparse_coo_tensor(
+            indices.cpu(),
+            values.cpu(),
+            shape,
+            dtype=dtype,
+            is_coalesced=True,
+            check_invariants=True,
+        ).to(device)
     return torch.sparse_coo_tensor(
         indices,
         values,
@@ -186,6 +199,13 @@ class SparseLogSoftmaxBenchmark(OperatorBenchmark):
         super().set_shapes(shape_file_path, default_shapes=SPARSE_SHAPES)
 
 
+@pytest.mark.skip_native(
+    vendors=["kunlunxin"],
+    reason=(
+        "the P800 native SparseCUDA transform fails with "
+        "cudaErrorInvalidDeviceFunction, so there is no native baseline"
+    ),
+)
 @pytest.mark.sparse_log_softmax
 def test__sparse_log_softmax():
     bench = SparseLogSoftmaxBenchmark(
