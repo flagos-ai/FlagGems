@@ -20,6 +20,7 @@ from .sparse_attention import sparse_attn_triton
 from .top_k_per_row_prefill import top_k_per_row_prefill
 
 __all__ = [
+    "SUPPORTED_FP8_DTYPE",
     "per_token_group_quant_fp8",
     "sparse_attn_triton",
     "top_k_per_row_prefill",

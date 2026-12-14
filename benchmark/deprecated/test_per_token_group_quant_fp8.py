@@ -18,7 +18,6 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.deprecated.per_token_group_quant_fp8 import SUPPORTED_FP8_DTYPE
 
 from .. import base
 
@@ -48,7 +47,7 @@ def _input_fn(shape, dtype, device):
 
 
 def torch_per_token_group_quant_fp8_ref(x, group_size, scale_ue8m0):
-    dtype = SUPPORTED_FP8_DTYPE
+    dtype = flag_gems.SUPPORTED_FP8_DTYPE
     eps = 1e-10
     assert (
         x.shape[-1] % group_size == 0

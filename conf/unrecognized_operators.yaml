@@ -3876,6 +3876,16 @@ ops:
   - Math
   stages:
   - stable: '2.2'
+- id: ForeachMaximumFunction
+  description: Autograd function of _foreach_maximum, exported as flag_gems.ForeachMaximumFunction.
+  for:
+  - ForeachMaximumFunction
+  labels:
+  - non-aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
 - id: greater_equal_tensor_
   description: Implementation of aten::greater_equal_.Tensor, exported as flag_gems.greater_equal_tensor_.
   for:
@@ -4492,6 +4502,17 @@ ops:
   - special_scaled_modified_bessel_k1.out
   labels:
   - aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
+- id: SUPPORTED_FP8_DTYPE
+  description: FP8 dtype supported by the current device, exported as flag_gems.SUPPORTED_FP8_DTYPE.
+  for:
+  - SUPPORTED_FP8_DTYPE
+  labels:
+  - fused
+  - vLLM
   kind:
   - Math
   stages:

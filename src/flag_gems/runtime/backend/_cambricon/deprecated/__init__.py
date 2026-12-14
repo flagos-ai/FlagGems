@@ -41,6 +41,7 @@ from .top_k_per_row_decode import top_k_per_row_decode
 from .weight_norm import weight_norm
 
 __all__ = [
+    "SUPPORTED_FP8_DTYPE",
     "per_token_group_quant_fp8",
     "cross_entropy_loss",
     "dispatch_fused_moe_kernel",

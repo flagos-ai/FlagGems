@@ -16,7 +16,6 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.foreach_maximum_backward import ForeachMaximumFunction
 
 from . import accuracy_utils as utils
 
@@ -196,7 +195,7 @@ def test_foreach_maximum_backward_autograd_bridge():
     (ref_grad,) = torch.autograd.grad(ref_out, ref_x, ref_go)
 
     res_x = x.clone().requires_grad_(True)
-    res_out = ForeachMaximumFunction.apply(res_x, 0.5)
+    res_out = flag_gems.ForeachMaximumFunction.apply(res_x, 0.5)
     assert res_out.grad_fn is not None
     assert "ForeachMaximumFunction" in type(res_out.grad_fn).__name__
     res_out.backward(go)

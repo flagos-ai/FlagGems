@@ -16,7 +16,6 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.deprecated.per_token_group_quant_fp8 import SUPPORTED_FP8_DTYPE
 
 from .. import accuracy_utils as utils
 
@@ -25,7 +24,7 @@ def native_per_token_group_quant_fp8(
     x, group_size, eps=1e-10, dtype=None, scale_ue8m0=False
 ):
     if dtype is None:
-        dtype = SUPPORTED_FP8_DTYPE
+        dtype = flag_gems.SUPPORTED_FP8_DTYPE
 
     assert (
         x.shape[-1] % group_size == 0

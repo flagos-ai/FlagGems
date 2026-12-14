@@ -147,6 +147,7 @@ __all__ = [
     "sinkhorn_forward",
     "skip_layer_norm",
     "sparse_attn_triton",
+    "SUPPORTED_FP8_DTYPE",
     "top_k_per_row_decode",
     "top_k_per_row_prefill",
     "topk_softmax",

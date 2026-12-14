@@ -68,6 +68,7 @@ from .topk_softmax import topk_softmax
 from .weight_norm import weight_norm
 
 __all__ = [
+    "SUPPORTED_FP8_DTYPE",
     "get_paged_mqa_logits_metadata",
     "get_scheduler_metadata",
     "per_token_group_quant_fp8",

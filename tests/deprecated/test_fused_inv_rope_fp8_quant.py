@@ -16,7 +16,6 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.deprecated.per_token_group_quant_fp8 import SUPPORTED_FP8_DTYPE
 from flag_gems.modules.rotary_embedding import (
     yarn_find_correction_range,
     yarn_linear_ramp_mask,
@@ -31,7 +30,7 @@ QUANT_GROUP_SIZE = 128
 EPS = 1e-10
 
 HAS_NATIVE_FP8 = hasattr(torch, "float8_e4m3fn") and (
-    SUPPORTED_FP8_DTYPE == torch.float8_e4m3fn
+    flag_gems.SUPPORTED_FP8_DTYPE == torch.float8_e4m3fn
 )
 
 

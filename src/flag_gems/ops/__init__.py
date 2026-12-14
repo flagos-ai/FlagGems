@@ -2774,6 +2774,7 @@ __all__ = [
     "fmod_tensor_",
     "foreach_maximum_backward",
     "foreach_norm_backward",
+    "ForeachMaximumFunction",
     "frac",
     "frac_",
     "fractional_max_pool2d",
