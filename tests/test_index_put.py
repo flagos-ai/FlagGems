@@ -555,6 +555,23 @@ def test_index_put__single_element_index(input_shape, index_dim, dtype):
 
 @pytest.mark.index_put
 @pytest.mark.index_put_
+@pytest.mark.parametrize("width, count", [(3, 0), (3, 1), (3, 3), (4, 4)])
+def test_index_put_boolean_coordinate_views(width, count):
+    from flag_gems.utils.indexing_kernels import normalize_indices
+
+    mask = torch.arange(2 * width).reshape(width, 2).T < count
+    x = torch.zeros((2, width, 4), device=flag_gems.device)
+    _, axes, coords, shape = normalize_indices(x, [mask.to(x.device)])
+    assert axes == (0, 1)
+    assert shape == (count, 4)
+    for coord, ref in zip(coords, mask.nonzero(as_tuple=True)):
+        utils.gems_assert_equal(coord.cpu(), ref)
+        if x.device.type == "npu":
+            assert coord.is_contiguous() and coord.storage_offset() == 0
+
+
+@pytest.mark.index_put
+@pytest.mark.index_put_
 @pytest.mark.parametrize("accumulate", [False, True])
 @pytest.mark.parametrize("kind", ["none", "mask", "separated"])
 def test_index_put_checked_broadcast(kind, accumulate):
