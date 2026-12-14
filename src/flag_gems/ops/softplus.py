@@ -267,9 +267,8 @@ logger = logging.getLogger(__name__)
 def softplus_forward(x, beta, threshold):
     x_fp = x.to(tl.float32)
     z = x_fp * beta
-    soft_z = tl.where(z > threshold, z, tl.log(1 + tl.exp(z)))
-    out = (soft_z / beta).to(x.dtype)
-    return out
+    out = tl.where(z > threshold, x_fp, tl.log(1.0 + tl.exp(z)) / beta)
+    return out.to(x.dtype)
 
 
 def softplus(self, beta=1.0, threshold=20.0):
