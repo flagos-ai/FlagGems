@@ -35,6 +35,16 @@ from flag_gems.utils.reduction_helpers import (
 device = device.name
 logger = logging.getLogger(__name__)
 
+# The generic libdevice functions are stubs on Ascend. Keep log1p for
+# small contributions instead of rounding them away in log(1 + exp(x)).
+if device == "npu":
+    from triton.language.extra.cann import libdevice as _scan_math
+
+    _scan_exp = tl.exp
+else:
+    _scan_math = libdevice
+    _scan_exp = libdevice.exp
+
 
 @functools.lru_cache
 def get_num_sms(idx: int) -> int:
@@ -44,7 +54,7 @@ def get_num_sms(idx: int) -> int:
 @triton.jit
 def _logaddexp_scan(a, b):
     maximum = tl.maximum(a, b)
-    value = maximum + libdevice.log1p(libdevice.exp(-tl.abs(a - b)))
+    value = maximum + _scan_math.log1p(_scan_exp(-tl.abs(a - b)))
     # Equal infinities would otherwise evaluate inf-inf. NaNs still propagate.
     return tl.where((a == b) & (tl.abs(a) == float("inf")), a, value)
 
