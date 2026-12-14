@@ -2576,13 +2576,11 @@ _FULL_CONFIG = (
     # Route grad-requiring sparse_compressed_tensor calls through the FlagGems wrappers:
     # ATen's native Autograd kernel would otherwise bypass their custom Function.
     (
-        "sparse_compressed_tensor",
+        "sparse_compressed_tensor.comp_plain_value_size",
         sparse_compressed_tensor,
         None,
-        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+        ((f"Autograd{backend_info.dispatch_key}", sparse_compressed_tensor),),
     ),
-    ("sparse_compressed_tensor.comp_plain_value", sparse_compressed_tensor),
-    ("sparse_compressed_tensor.comp_plain_value_size", sparse_compressed_tensor),
     ("sparse_coo_tensor.indices", sparse_coo_tensor),
     ("sparse_coo_tensor.indices_size", sparse_coo_tensor),
     ("sparse_csc_tensor.ccol_row_value", sparse_csc_tensor),

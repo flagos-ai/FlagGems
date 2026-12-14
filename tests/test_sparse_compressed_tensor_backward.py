@@ -131,3 +131,67 @@ def test_sparse_compressed_tensor_backward_needs_input_grad(dtype=torch.float32)
     out_grad = torch.randn((2, 2), dtype=dtype, device=flag_gems.device)
     (res_values_grad,) = torch.autograd.grad(res_out.to_dense(), values, out_grad)
     assert res_values_grad is not None
+
+
+@pytest.mark.sparse_compressed_tensor_backward
+@pytest.mark.parametrize("infer_size", [False, True])
+def test_sparse_compressed_tensor_backward_dispatch_and_cpu_isolation(infer_size):
+    crow = torch.tensor([0, 2], dtype=torch.int64, device=flag_gems.device)
+    col = torch.tensor([0, 1], dtype=torch.int64, device=flag_gems.device)
+    values = torch.randn(2, device=flag_gems.device, requires_grad=True)
+    cpu_ci = crow.cpu()
+    cpu_pi = col.cpu()
+    cpu_values = values.detach().cpu().requires_grad_()
+    size = None if infer_size else (1, 2)
+    weight = torch.randn_like(values)
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["sparse_compressed_tensor"])
+        size_args = () if infer_size else (size,)
+        result = torch.sparse_compressed_tensor(
+            crow, col, values, *size_args, layout=torch.sparse_csr
+        )
+        if infer_size:
+            assert type(result.grad_fn).__name__ == "NotImplemented"
+            with pytest.raises(RuntimeError, match="derivative.*not implemented"):
+                torch.autograd.grad(result.values().sum(), values)
+        else:
+            assert type(result.grad_fn).__name__ == "_SparseCompressedTensorBackward"
+            actual = torch.autograd.grad((result.values() * weight).sum(), values)[0]
+
+        native = torch.sparse_compressed_tensor(
+            cpu_ci, cpu_pi, cpu_values, *size_args, layout=torch.sparse_csr
+        )
+        if infer_size:
+            assert type(native.grad_fn).__name__ == "NotImplemented"
+            with pytest.raises(RuntimeError, match="derivative.*not implemented"):
+                torch.autograd.grad(native.values().sum(), cpu_values)
+        else:
+            assert type(native.grad_fn).__name__ == "SparseCompressedTensorBackward0"
+            expected = torch.autograd.grad(
+                (native.values() * weight.cpu()).sum(), cpu_values
+            )[0]
+    finally:
+        lib._destroy()
+    if not infer_size:
+        torch.testing.assert_close(actual.cpu(), expected)
+
+
+@pytest.mark.sparse_compressed_tensor
+def test_sparse_compressed_tensor_infer_size_cpu_indices():
+    # no-size inference must move indices to the target device before Triton,
+    # and must tolerate a non-contiguous plain-index buffer.
+    crow = torch.tensor([0, 2], dtype=torch.int64)
+    plain = torch.tensor([[0, 1], [1, 0]], dtype=torch.int64)[:, 0]
+    assert not plain.is_contiguous()
+    values = torch.randn(2, dtype=torch.float32, device=flag_gems.device)
+    result = flag_gems.sparse_compressed_tensor(
+        crow, plain, values, layout=torch.sparse_csr, device=values.device
+    )
+    expected = torch.sparse_compressed_tensor(
+        crow.to(values.device),
+        plain.to(values.device),
+        values,
+        layout=torch.sparse_csr,
+    )
+    torch.testing.assert_close(result.to_dense().cpu(), expected.to_dense().cpu())

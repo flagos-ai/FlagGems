@@ -21025,7 +21025,8 @@ ops:
     receives the gradient of the output's values and the integer index tensors are
     non-differentiable, matching ATen.
   for:
-  - sparse_compressed_tensor_backward
+  - sparse_compressed_tensor.comp_plain_value
+  - sparse_compressed_tensor.comp_plain_value_size
   labels:
   - aten
   - pointwise

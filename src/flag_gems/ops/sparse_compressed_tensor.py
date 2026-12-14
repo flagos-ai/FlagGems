@@ -150,6 +150,39 @@ def _infer_size(compressed_indices, plain_indices, values, layout):
     return list(batch) + [rows, cols]
 
 
+def _construct_compressed_tensor(
+    compressed_indices,
+    plain_indices,
+    values,
+    size,
+    dtype,
+    layout,
+    device,
+    pin_memory=False,
+):
+    """Assemble through the layout factory without re-entering the ATen overload."""
+    kwargs = {"dtype": dtype, "device": device}
+    # Omitting size (rather than passing None) selects native size inference.
+    if size is not None:
+        kwargs["size"] = size
+    if pin_memory is not False:
+        kwargs["pin_memory"] = pin_memory
+    # The layout factories dispatch back to aten::sparse_compressed_tensor.
+    # Exclude only our backend's Autograd kernel while assembling so this
+    # internal call reaches the native constructor instead of recursing.
+    import flag_gems
+
+    autograd_key = torch._C._dispatch_key_parse(
+        f"Autograd{flag_gems.backend_info.dispatch_key}"
+    )
+    was_excluded = torch._C._dispatch_tls_is_dispatch_key_excluded(autograd_key)
+    torch._C._dispatch_tls_set_dispatch_key_excluded(autograd_key, True)
+    try:
+        return _FACTORY[layout](compressed_indices, plain_indices, values, **kwargs)
+    finally:
+        torch._C._dispatch_tls_set_dispatch_key_excluded(autograd_key, was_excluded)
+
+
 # Bound method / constant hoists are above. The autograd Function wraps the
 # container construction so grad-requiring calls build a graph whose backward
 # returns the output's values gradient for ``values`` (the output holds the
@@ -168,14 +201,8 @@ class _SparseCompressedTensor(torch.autograd.Function):
         # inside Function.forward makes torch raise SystemError during apply.
         # allow-torch-compute: sparse assembly only, no compute kernel.
         with torch.no_grad():
-            return torch.ops.aten.sparse_compressed_tensor(  # allow-torch-compute
-                compressed_indices,
-                plain_indices,
-                values,
-                size,
-                layout=layout,
-                dtype=dtype,
-                device=device,
+            return _construct_compressed_tensor(
+                compressed_indices, plain_indices, values, size, dtype, layout, device
             )
 
     @staticmethod
@@ -212,7 +239,7 @@ def sparse_compressed_tensor(
     # call on the hot path, and the KeyError/TypeError path is cold (only the
     # negative cases arrive here).
     try:
-        factory = _FACTORY[layout]
+        _FACTORY[layout]
     except (KeyError, TypeError):
         try:
             got = _LAYOUT_NAMES.get(layout, str(layout).replace("torch.", ""))
@@ -236,6 +263,13 @@ def sparse_compressed_tensor(
             )
         )
 
+    target_device = values.device if device is None else torch.device(device)
+    if target_device.type != "cpu":
+        if compressed_indices.device != target_device:
+            compressed_indices = compressed_indices.to(target_device)
+        if plain_indices.device != target_device:
+            plain_indices = plain_indices.to(target_device)
+
     # The common case is an explicit list, which the first test resolves with a
     # single comparison; the inference overload and the remaining sequence types
     # (tuple, torch.Size, SymInt[]) are handled off the hot path.  Plain list and
@@ -246,7 +280,9 @@ def sparse_compressed_tensor(
         elif type(size) is not tuple:
             size = list(size)
 
-    if torch.is_grad_enabled() and values.requires_grad:
+    # Native ATen implements values autograd only for the explicit-size overload.
+    # Keep the no-size overload's NotImplemented graph semantics.
+    if torch.is_grad_enabled() and values.requires_grad and size is not None:
         # Route grad-requiring calls through the autograd Function: the values
         # gradient is the gradient of the output's values, gathered in order;
         # the integer index tensors are non-differentiable.  The ATen factory
@@ -259,28 +295,16 @@ def sparse_compressed_tensor(
             size,
             requested,
             layout,
-            device if device is not None else values.device,
+            target_device,
         )
 
-    # The timed path is pure host dispatch between two CUDA events, so the call
-    # shape matters: passing device= explicitly (even when it is None) keeps the
-    # constructor off its own device-resolution path. ``pin_memory`` is omitted
-    # for its default, which the constructor itself treats as False.
-    if pin_memory is False:
-        return factory(
-            compressed_indices,
-            plain_indices,
-            values,
-            size,
-            dtype=requested,
-            device=device,
-        )
-    return factory(
+    return _construct_compressed_tensor(
         compressed_indices,
         plain_indices,
         values,
         size,
-        dtype=requested,
-        device=device,
-        pin_memory=pin_memory,
+        requested,
+        layout,
+        device,
+        pin_memory,
     )
