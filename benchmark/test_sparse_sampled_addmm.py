@@ -179,8 +179,9 @@ def sampled_addmm_backward_input_fn(shape, dtype, device):
     if batch:
         dense = dense.expand(*batch, m, n).contiguous()
     s = dense.to_sparse_csr()
-    mat1 = torch.randn(shape, dtype=dtype, device=device)
-    mat2 = torch.randn(shape, dtype=dtype, device=device)
+    s.requires_grad_()
+    mat1 = torch.randn((*batch, m, n), dtype=dtype, device=device, requires_grad=True)
+    mat2 = torch.randn((*batch, n, n), dtype=dtype, device=device, requires_grad=True)
     yield s, mat1, mat2
 
 

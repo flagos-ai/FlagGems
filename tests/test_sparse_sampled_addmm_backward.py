@@ -105,8 +105,8 @@ def test_sparse_sampled_addmm_backward_non_contiguous(dtype=torch.float64):
     mat2 = torch.randn(size, dtype=dtype, device=flag_gems.device).requires_grad_()
     mat1 = mat1.t()
     mat2 = mat2.t()
-    ref_mat1 = utils.to_reference(mat1.contiguous(), True)
-    ref_mat2 = utils.to_reference(mat2.contiguous(), True)
+    ref_mat1 = utils.to_reference(mat1, True)
+    ref_mat2 = utils.to_reference(mat2, True)
     ref_s = _make_csr(size, _ref_dtype(dtype), _ref_device(), False)
 
     ref_out = torch.sparse.sampled_addmm(ref_s, ref_mat1, ref_mat2)
@@ -136,3 +136,119 @@ def test_sparse_sampled_addmm_backward_needs_input_grad(dtype=torch.float32):
     out_grad = torch.randn_like(res_out.to_dense())
     (res_g1,) = torch.autograd.grad(res_out.to_dense(), mat1, out_grad)
     assert res_g1 is not None
+
+
+@pytest.mark.sparse_sampled_addmm_backward
+@pytest.mark.parametrize("batched", [False, True])
+def test_sparse_sampled_addmm_backward_batched_csr_non_contiguous(batched):
+    device = flag_gems.device
+    batch_shape = (2,) if batched else ()
+    rows, cols, inner = 3, 4, 5
+    # Non-unit values and an explicitly stored zero ensure the backward uses
+    # CSR structure rather than input values as a mask.
+    dense = torch.zeros(batch_shape + (rows, cols), device=device)
+    dense[..., 0, 0] = 2.0
+    dense[..., 0, 2] = 0.0
+    dense[..., 1, 1] = -3.0
+    dense[..., 2, 3] = 0.5
+    inp = dense.to_sparse_csr().requires_grad_()
+    mat1 = (
+        torch.randn(batch_shape + (inner, rows), device=device)
+        .transpose(-1, -2)
+        .requires_grad_()
+    )
+    mat2 = (
+        torch.randn(batch_shape + (cols, inner), device=device)
+        .transpose(-1, -2)
+        .requires_grad_()
+    )
+    ref_inp = inp.detach().to(dtype=_ref_dtype(torch.float32)).clone().requires_grad_()
+    ref_mat1 = utils.to_reference(mat1, True)
+    ref_mat2 = utils.to_reference(mat2, True)
+    ref = torch.sparse.sampled_addmm(ref_inp, ref_mat1, ref_mat2, beta=1.5, alpha=2.0)
+    result = flag_gems.sparse_sampled_addmm(inp, mat1, mat2, beta=1.5, alpha=2.0)
+    torch.testing.assert_close(
+        result.to_dense(), ref.to_dense().to(result.dtype), rtol=1e-4, atol=1e-5
+    )
+    grad = torch.randn_like(result.to_dense())
+    if batched:
+        # ATen implements batched sampled_addmm forward but its backward only
+        # accepts matrix dense operands. Validate each batch against the native
+        # matrix backward and combine the results.
+        expected = [None, [], []]
+        input_grads = []
+        for batch in range(batch_shape[0]):
+            ref_s_b = ref_inp.to_dense()[batch].to_sparse_csr().requires_grad_()
+            ref_m1_b = ref_mat1[batch].detach().requires_grad_()
+            ref_m2_b = ref_mat2[batch].detach().requires_grad_()
+            ref_b = torch.sparse.sampled_addmm(
+                ref_s_b, ref_m1_b, ref_m2_b, beta=1.5, alpha=2.0
+            )
+            grads_b = torch.autograd.grad(
+                ref_b,
+                (ref_s_b, ref_m1_b, ref_m2_b),
+                utils.to_reference(grad[batch], True),
+            )
+            input_grads.append(grads_b[0].to_dense())
+            expected[1].append(grads_b[1])
+            expected[2].append(grads_b[2])
+        expected = (
+            torch.stack(input_grads),
+            torch.stack(expected[1]),
+            torch.stack(expected[2]),
+        )
+    else:
+        expected = torch.autograd.grad(
+            ref, (ref_inp, ref_mat1, ref_mat2), utils.to_reference(grad, True)
+        )
+    actual = torch.autograd.grad(result, (inp, mat1, mat2), grad)
+    for got, want in zip(actual, expected):
+        if got.layout != torch.strided:
+            got = got.to_dense()
+        if want.layout != torch.strided:
+            want = want.to_dense()
+        torch.testing.assert_close(got, want.to(dtype=got.dtype), rtol=2e-4, atol=5e-3)
+
+
+@pytest.mark.sparse_sampled_addmm_backward
+@pytest.mark.parametrize("sparse_grad", [False, True])
+@pytest.mark.parametrize("beta,alpha", [(1.5, -2.0), (0.0, 1.0), (1.0, 0.0)])
+def test_sampled_addmm_structural_mask_dispatch(monkeypatch, sparse_grad, beta, alpha):
+    import importlib
+
+    module = importlib.import_module("flag_gems.ops.sparse_sampled_addmm")
+    calls = []
+    original = module._SparseSampledAddmm.forward
+
+    def forward(*args):
+        calls.append(True)
+        return original(*args)
+
+    monkeypatch.setattr(module._SparseSampledAddmm, "forward", forward)
+    device = flag_gems.device
+    crow = torch.tensor([0, 2, 3], device=device)
+    col = torch.tensor([0, 2, 1], device=device)
+    values = torch.tensor([2.0, 0.0, -3.0], device=device)
+    inp = torch.sparse_csr_tensor(crow, col, values, size=(2, 3)).requires_grad_()
+    mat1 = torch.randn(4, 2, device=device).t().requires_grad_()
+    mat2 = torch.randn(3, 4, device=device).t().requires_grad_()
+    refs = [x.detach().clone().requires_grad_() for x in (inp, mat1, mat2)]
+    ref = torch.sparse.sampled_addmm(*refs, beta=beta, alpha=alpha)
+    grad = torch.randn(2, 3, device=device)
+    if sparse_grad:
+        grad = torch.sparse_csr_tensor(
+            crow, col, grad[crow.new_tensor([0, 0, 1]), col], size=(2, 3)
+        )
+    expected = torch.autograd.grad(ref, refs, grad)
+    with flag_gems.use_gems(include=["sparse_sampled_addmm"]):
+        # A CPU reference must keep native autograd inside this context.
+        cpu = torch.eye(2).to_sparse_csr().requires_grad_()
+        assert torch.sparse.sampled_addmm(cpu, torch.eye(2), torch.eye(2)).requires_grad
+        result = torch.sparse.sampled_addmm(inp, mat1, mat2, beta=beta, alpha=alpha)
+    assert calls, "torch API did not enter the FlagGems autograd function"
+    actual = torch.autograd.grad(result, (inp, mat1, mat2), grad)
+    torch.testing.assert_close(result.to_dense(), ref.to_dense(), atol=1e-5, rtol=1e-4)
+    for got, want in zip(actual, expected):
+        torch.testing.assert_close(
+            got.to_dense(), want.to_dense(), atol=1e-5, rtol=1e-4
+        )

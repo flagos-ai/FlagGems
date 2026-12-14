@@ -21387,7 +21387,7 @@ ops:
     values receive beta * grad_output.values() and the dense mat1/mat2 receive
     alpha * (grad_output masked to the input sparsity) @ other.T, matching ATen.
   for:
-  - sparse_sampled_addmm_backward
+  - sparse_sampled_addmm
   labels:
   - aten
   - pointwise
