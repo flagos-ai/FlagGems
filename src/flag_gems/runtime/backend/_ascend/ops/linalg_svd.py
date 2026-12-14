@@ -111,11 +111,12 @@ def _orthogonalize(
             d = 0.5 * tl.abs(delta)
             cross = ab * ab
             norm = tl.sqrt(d * d + cross)
-            active = (cross > 1.0e-12 * (aa * bb)) & (norm > 0.0)
+            active = cross > 1.0e-12 * (aa * bb)
             rotated = rotated | active
             top = tl.where(active, d + norm, 1.0)
-            right = tl.where(col < partner, delta >= 0, delta > 0)
-            bot = tl.where(active, tl.where(right, ab, -ab), 0.0)
+            # Only exact norm ties need a lane-order tie break.
+            signed = tl.where(delta == 0, (partner - col).to(tl.float32), delta)
+            bot = tl.where(active, tl.where(signed > 0, ab, -ab), 0.0)
             inv = tl.rsqrt(top * top + bot * bot)
             c = (top * inv)[:, None]
             s = (bot * inv)[:, None]

@@ -1001,17 +1001,13 @@ def test_linalg_svd_ascend_panel_rotations(shape, full, seed):
 @pytest.mark.underscore_linalg_svd
 @pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend SVD coverage")
 @pytest.mark.parametrize("shape", [(13, 9), (9, 13)])
-@pytest.mark.parametrize("dispatch", [False, True])
-def test__linalg_svd_values_only_gradient(shape, dispatch):
+@pytest.mark.parametrize("full", [False, True])
+def test__linalg_svd_values_only_gradient(shape, full):
     # Backward still needs the reduced bases when the user only requests S.
     gen = torch.Generator().manual_seed(812)
     src = torch.randn(shape, generator=gen, requires_grad=True)
     inp = src.detach().to(flag_gems.device).requires_grad_()
-    if dispatch:
-        with flag_gems.use_gems(include=["_linalg_svd"]):
-            u, s, vh = torch.ops.aten._linalg_svd.default(inp, False, False)
-    else:
-        u, s, vh = flag_gems._linalg_svd(inp, compute_uv=False)
+    u, s, vh = flag_gems._linalg_svd(inp, full_matrices=full, compute_uv=False)
     assert u.shape == vh.shape == (0,)
     weights = torch.randn(s.shape, generator=gen)
     (expected,) = torch.autograd.grad(torch.linalg.svdvals(src), src, weights)
