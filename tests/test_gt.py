@@ -72,7 +72,7 @@ def test_gt_native_nondifferentiability(dtype, shape, strided, operand):
             (out.to(dtype) * weights).sum(), (*inputs, weights), allow_unused=True
         )
         assert all(grad is None for grad in grads[:-1])
-        utils.gems_assert_equal(grads[-1], out.to(dtype))
+        torch.testing.assert_close(grads[-1].cpu(), out.to(dtype).cpu())
 
 
 @pytest.mark.gt_scalar
