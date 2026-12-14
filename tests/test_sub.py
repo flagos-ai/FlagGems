@@ -230,6 +230,56 @@ def test_sub_complex_int_scalar(shape, complex_dtype):
 
 
 @pytest.mark.sub
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Issues #3267: Ascend NPU does not support complex32 dtype",
+)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro",
+    reason="Issues #3897: TX81 does not support complex32 dtype",
+)
+@pytest.mark.parametrize("scalar_first", [False, True])
+@pytest.mark.parametrize("alpha", [0.5, 0.5 + 0.25j])
+@pytest.mark.parametrize(
+    "left_dtype,right_dtype,result_dtype",
+    [
+        (torch.complex64, torch.float32, torch.complex64),
+        (torch.complex64, torch.float64, torch.complex128),
+        (torch.complex128, torch.float32, torch.complex128),
+        (torch.complex64, torch.int64, torch.complex64),
+    ],
+)
+def test_sub_complex_promotion(
+    scalar_first, alpha, left_dtype, right_dtype, result_dtype
+):
+    shape = (2, 3)
+    left = torch.randn(shape, dtype=left_dtype, device=flag_gems.device)
+    right = torch.randn(shape, dtype=torch.float64, device=flag_gems.device).to(
+        right_dtype
+    )
+    ref_out = torch.sub(
+        utils.to_reference(left), utils.to_reference(right), alpha=alpha
+    )
+    res_out = flag_gems.sub(left, right, alpha=alpha)
+    assert res_out.dtype == result_dtype == ref_out.dtype
+    utils.gems_assert_close(res_out, ref_out, result_dtype)
+
+    # Exercise the same mixed-dtype and complex-alpha path with one scalar operand.
+    ref_out = (
+        torch.sub(1.25 - 0.75j, utils.to_reference(left), alpha=alpha)
+        if scalar_first
+        else torch.sub(utils.to_reference(left), 1.25 - 0.75j, alpha=alpha)
+    )
+    res_out = (
+        flag_gems.sub(1.25 - 0.75j, left, alpha=alpha)
+        if scalar_first
+        else flag_gems.sub(left, 1.25 - 0.75j, alpha=alpha)
+    )
+    assert res_out.dtype == left_dtype == ref_out.dtype
+    utils.gems_assert_close(res_out, ref_out, left_dtype)
+
+
+@pytest.mark.sub
 @pytest.mark.sub_
 @pytest.mark.parametrize("alpha", [1.0, 1.5, True, 1 + 0j])
 def test_sub_contract_rejects_integer_alpha_before_writes(alpha):

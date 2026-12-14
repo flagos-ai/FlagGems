@@ -72,7 +72,7 @@ SpecOpRegistrar(registry=globals(), vendor=vendor_name).apply()
 
 registrar = GeneralOpRegistrar
 current_work_registrar = None
-AUTOGRAD_DISPATCH_KEY = torch._C.DispatchKey.Autograd.name
+AUTOGRAD_DISPATCH_KEY = f"Autograd{backend_info.dispatch_key}"
 CONJUGATE_DISPATCH_KEY = torch._C.DispatchKey.Conjugate.name
 QUANTIZED_CUDA_DISPATCH_KEY = torch._C.DispatchKey.QuantizedCUDA.name
 SPARSE_CSR_DISPATCH_KEY = "SparseCsr" + backend_info.dispatch_key
@@ -2732,8 +2732,8 @@ _FULL_CONFIG = (
         None,
         ("Autograd" + backend_info.dispatch_key,),
     ),
-    # Route grad-requiring sub calls through the FlagGems wrappers:
-    # ATen's native Autograd kernel would otherwise bypass their custom Function.
+    # The backend-scoped Autograd fallthrough lets _Sub own differentiation
+    # instead of dispatching to ATen's generated native SubBackward node.
     (
         "sub.Tensor",
         sub,

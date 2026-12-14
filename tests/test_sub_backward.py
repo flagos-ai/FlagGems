@@ -99,3 +99,174 @@ def test_sub_backward_needs_input_grad():
     out_grad = torch.randn_like(res_out)
     (res_g1,) = torch.autograd.grad(res_out, inp1, out_grad)
     assert res_g1 is not None
+
+
+@pytest.mark.sub_backward
+@pytest.mark.parametrize("scalar_first", [False, True])
+@pytest.mark.parametrize("alpha", [1, 0.5, 2.0])
+@pytest.mark.parametrize("shape", [(), (2, 3)])
+def test_sub_backward_real_scalar(scalar_first, alpha, shape):
+    tensor = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    ref_tensor = utils.to_reference(tensor).requires_grad_()
+    res_tensor = tensor.detach().requires_grad_()
+    scalar = 1.25
+
+    ref_out = (
+        torch.sub(scalar, ref_tensor, alpha=alpha)
+        if scalar_first
+        else torch.sub(ref_tensor, scalar, alpha=alpha)
+    )
+    res_out = (
+        flag_gems.sub(scalar, res_tensor, alpha=alpha)
+        if scalar_first
+        else flag_gems.sub(res_tensor, scalar, alpha=alpha)
+    )
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
+    grad = torch.randn_like(res_out)
+    (ref_grad,) = torch.autograd.grad(ref_out, ref_tensor, utils.to_reference(grad))
+    (res_grad,) = torch.autograd.grad(res_out, res_tensor, grad)
+    utils.gems_assert_close(res_grad, ref_grad, torch.float32)
+
+
+@pytest.mark.sub_backward
+@pytest.mark.parametrize("alpha", [1, 0.5, 0.5 + 0.25j])
+@pytest.mark.parametrize("requires_grad", [(True, True), (True, False), (False, True)])
+@pytest.mark.parametrize("shape_a,shape_b", [((3, 4), (3, 4)), ((3, 1), (1, 4))])
+def test_sub_backward_complex_tensor_tensor(alpha, requires_grad, shape_a, shape_b):
+    dtype = torch.complex64
+    inp1 = torch.randn(shape_a, dtype=dtype, device=flag_gems.device)
+    inp2 = torch.randn(shape_b, dtype=dtype, device=flag_gems.device)
+    ref1 = utils.to_reference(inp1).requires_grad_(requires_grad[0])
+    ref2 = utils.to_reference(inp2).requires_grad_(requires_grad[1])
+    res1 = inp1.detach().requires_grad_(requires_grad[0])
+    res2 = inp2.detach().requires_grad_(requires_grad[1])
+
+    ref_out = torch.sub(ref1, ref2, alpha=alpha)
+    res_out = flag_gems.sub(res1, res2, alpha=alpha)
+    assert res_out.dtype == ref_out.dtype
+    utils.gems_assert_close(res_out, ref_out, dtype)
+    grad = torch.randn_like(res_out)
+    inputs = tuple(t for t in (ref1, ref2) if t.requires_grad)
+    ref_grads = torch.autograd.grad(ref_out, inputs, utils.to_reference(grad))
+    res_grads = torch.autograd.grad(
+        res_out, tuple(t for t in (res1, res2) if t.requires_grad), grad
+    )
+    for actual, expected in zip(res_grads, ref_grads):
+        utils.gems_assert_close(actual, expected, dtype)
+
+
+@pytest.mark.sub_backward
+@pytest.mark.parametrize("scalar_first", [False, True])
+@pytest.mark.parametrize("alpha", [1, 0.5, 0.5 + 0.25j])
+@pytest.mark.parametrize("dtype", utils.COMPLEX_DTYPES)
+def test_sub_backward_complex_scalar(scalar_first, alpha, dtype):
+    if flag_gems.vendor_name == "ascend":
+        pytest.skip("Ascend does not support complex32")
+    if flag_gems.vendor_name == "tsingmicro":
+        pytest.skip("TX81 does not support complex32")
+    tensor = torch.randn((2, 3), dtype=dtype, device=flag_gems.device)
+    ref_tensor = utils.to_reference(tensor).requires_grad_()
+    res_tensor = tensor.detach().requires_grad_()
+    scalar = 1.25 - 0.75j
+
+    ref_out = (
+        torch.sub(scalar, ref_tensor, alpha=alpha)
+        if scalar_first
+        else torch.sub(ref_tensor, scalar, alpha=alpha)
+    )
+    res_out = (
+        flag_gems.sub(scalar, res_tensor, alpha=alpha)
+        if scalar_first
+        else flag_gems.sub(res_tensor, scalar, alpha=alpha)
+    )
+    assert res_out.dtype == ref_out.dtype
+    utils.gems_assert_close(res_out, ref_out, dtype)
+    grad = torch.randn_like(res_out)
+    (ref_grad,) = torch.autograd.grad(ref_out, ref_tensor, utils.to_reference(grad))
+    (res_grad,) = torch.autograd.grad(res_out, res_tensor, grad)
+    utils.gems_assert_close(res_grad, ref_grad, dtype)
+
+
+@pytest.mark.sub_backward
+@pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
+def test_sub_backward_complex_conjugate_semantics(dtype):
+    # A non-real alpha makes the conjugate in -grad * conj(alpha) observable.
+    # This scalar loss also checks conjugate-bit handling in autograd.
+    inp = torch.randn((2, 3), dtype=dtype, device=flag_gems.device)
+    other = torch.randn((1, 3), dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp).requires_grad_()
+    ref_other = utils.to_reference(other).requires_grad_()
+    res_inp = inp.detach().requires_grad_()
+    res_other = other.detach().requires_grad_()
+    alpha = 0.5 + 0.25j if dtype.is_complex else 0.5
+
+    ref_out = torch.sub(ref_inp, ref_other, alpha=alpha)
+    res_out = flag_gems.sub(res_inp, res_other, alpha=alpha)
+    ref_loss = ref_out.abs().square().sum()
+    res_loss = res_out.abs().square().sum()
+    ref_grads = torch.autograd.grad(ref_loss, (ref_inp, ref_other))
+    res_grads = torch.autograd.grad(res_loss, (res_inp, res_other))
+    for actual, expected in zip(res_grads, ref_grads):
+        utils.gems_assert_close(actual, expected, dtype)
+
+
+@pytest.mark.sub_backward
+@pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
+@pytest.mark.parametrize("scalar_first", [False, True])
+def test_sub_backward_registered_dispatch(dtype, scalar_first):
+    tensor = torch.randn((4, 4), dtype=dtype, device=flag_gems.device)
+    other = torch.randn_like(tensor)
+    ref_tensor = utils.to_reference(tensor).requires_grad_()
+    ref_other = utils.to_reference(other).requires_grad_()
+    res_tensor = tensor.detach().requires_grad_()
+    res_other = other.detach().requires_grad_()
+    alpha = 0.5 + 0.25j if dtype.is_complex else 0.5
+    ref_out = torch.sub(ref_tensor, ref_other, alpha=alpha)
+    grad = torch.randn_like(tensor)
+    ref_grads = torch.autograd.grad(
+        ref_out, (ref_tensor, ref_other), utils.to_reference(grad)
+    )
+
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
+    try:
+        flag_gems.only_enable(lib=lib, include=["sub"])
+        res_out = torch.sub(res_tensor, res_other, alpha=alpha)
+        assert "_SubBackward" in type(res_out.grad_fn).__name__
+        if scalar_first:
+            scalar_out = torch.sub(
+                1.25 - 0.5j if dtype.is_complex else 1.25, res_tensor
+            )
+            assert "_SubBackward" in type(scalar_out.grad_fn).__name__
+        res_grads = torch.autograd.grad(
+            res_out,
+            (res_tensor, res_other),
+            utils.to_reference(grad),
+        )
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
+    for actual, expected in zip(res_grads, ref_grads):
+        utils.gems_assert_close(actual, expected, dtype)
+
+
+@pytest.mark.sub_backward
+def test_sub_backward_cpu_isolation_while_enabled(monkeypatch):
+    ref1 = torch.tensor([1.0, 3.0], requires_grad=True)
+    ref2 = torch.tensor([2.0], requires_grad=True)
+    expected = torch.autograd.grad(
+        torch.sub(ref1, ref2, alpha=0.5), (ref1, ref2), torch.tensor([2.0, -1.0])
+    )
+
+    def unexpected_gems_call(*args, **kwargs):
+        raise AssertionError("CPU subtraction must not call FlagGems")
+
+    monkeypatch.setattr(flag_gems, "sub", unexpected_gems_call)
+    with flag_gems.use_gems():
+        actual_out = torch.sub(ref1, ref2, alpha=0.5)
+        assert type(actual_out.grad_fn).__name__ == "SubBackward0"
+        actual = torch.autograd.grad(
+            actual_out, (ref1, ref2), torch.tensor([2.0, -1.0])
+        )
+    for actual_grad, expected_grad in zip(actual, expected):
+        torch.testing.assert_close(actual_grad, expected_grad)

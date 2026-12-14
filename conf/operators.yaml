@@ -23124,10 +23124,11 @@ ops:
   stages:
   - stable: '2.2'
 - id: sub_backward
-  description: Backward of sub through autograd; d/dA = grad, d/dB = -alpha*grad,
-    each reduced to the operand shape for broadcast inputs.
+  description: Backward of sub through autograd; d/dA = grad, d/dB = -conj(alpha)*grad
+    for complex outputs (-alpha*grad for real outputs), each reduced to the operand
+    shape for broadcast inputs.
   for:
-  - sub_backward
+  - sub.Tensor
   labels:
   - aten
   - pointwise
