@@ -318,7 +318,7 @@ def _less_scalar_run(A, scalar, n):
 
 
 def less_(A, B):
-    logger.debug("GEMS_ENFLAME LESS_")
+    logger.debug("GEMS_ENFLAME_GCU400 LESS_")
     if (
         A.numel() >= _SMALL_N
         and A.device == B.device

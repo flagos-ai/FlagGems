@@ -144,14 +144,14 @@ def masked_scatter_impl(inp, mask, source, N):
 
 
 def masked_scatter(inp, mask, source):
-    logger.debug("GEMS SHARED_MASKED_SCATTER")
+    logger.debug("GEMS_ASCEND MASKED_SCATTER")
     from flag_gems.ops.masked_scatter import masked_scatter as common_scatter
 
     return common_scatter(inp, mask, source)
 
 
 def masked_scatter_(inp, mask, source):
-    logger.debug("GEMS SHARED_MASKED_SCATTER_")
+    logger.debug("GEMS_ASCEND MASKED_SCATTER_")
     from flag_gems.ops.masked_scatter import masked_scatter_ as common_scatter
 
     return common_scatter(inp, mask, source)

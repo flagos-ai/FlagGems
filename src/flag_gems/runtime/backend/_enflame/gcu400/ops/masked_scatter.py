@@ -139,6 +139,10 @@ def masked_scatter_kernel(
 
 
 def masked_scatter_impl(inp, mask, source, N):
+    # An empty input scatters nothing; next_power_of_2(0) would yield tl.arange(0, 0).
+    if N == 0:
+        return inp
+
     if N <= 4096:
         BLOCK_SIZE = triton.next_power_of_2(N)
         num_warps = 4
@@ -195,14 +199,14 @@ def masked_scatter_impl(inp, mask, source, N):
 
 
 def masked_scatter(inp, mask, source):
-    logger.debug("GEMS SHARED_MASKED_SCATTER")
+    logger.debug("GEMS_ENFLAME_GCU400 MASKED_SCATTER")
     from flag_gems.ops.masked_scatter import masked_scatter as common_scatter
 
     return common_scatter(inp, mask, source)
 
 
 def masked_scatter_(inp, mask, source):
-    logger.debug("GEMS SHARED_MASKED_SCATTER_")
+    logger.debug("GEMS_ENFLAME_GCU400 MASKED_SCATTER_")
     from flag_gems.ops.masked_scatter import masked_scatter_ as common_scatter
 
     return common_scatter(inp, mask, source)

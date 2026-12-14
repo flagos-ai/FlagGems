@@ -513,7 +513,7 @@ def _run(x, scale, zero_point, quant_min, quant_max, out0=None, out1=None):
 def fake_quantize_per_tensor_affine_cachemask(
     input, scale, zero_point, quant_min, quant_max
 ):
-    logger.debug("GEMS_ENFLAME FAKE_QUANTIZE_PER_TENSOR_AFFINE_CACHEMASK")
+    logger.debug("GEMS_ENFLAME_GCU400 FAKE_QUANTIZE_PER_TENSOR_AFFINE_CACHEMASK")
     return _run(input, scale, zero_point, quant_min, quant_max)
 
 

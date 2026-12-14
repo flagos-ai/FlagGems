@@ -157,6 +157,12 @@ def _get_max_warps(device):
 
 
 def masked_scatter_impl(inp, mask, source, N):
+    # An empty input has nothing to scatter. Return before choosing a block
+    # size: ``triton.next_power_of_2(0)`` is 0, and ``tl.arange(0, 0)`` is
+    # rejected at compile time.
+    if N == 0:
+        return inp
+
     max_warps = _get_max_warps(inp.device)
 
     if N <= 4096:
@@ -219,14 +225,14 @@ def masked_scatter_impl(inp, mask, source, N):
 
 
 def masked_scatter(inp, mask, source):
-    logger.debug("GEMS SHARED_MASKED_SCATTER")
+    logger.debug("GEMS_METAX MASKED_SCATTER")
     from flag_gems.ops.masked_scatter import masked_scatter as common_scatter
 
     return common_scatter(inp, mask, source)
 
 
 def masked_scatter_(inp, mask, source):
-    logger.debug("GEMS SHARED_MASKED_SCATTER_")
+    logger.debug("GEMS_METAX MASKED_SCATTER_")
     from flag_gems.ops.masked_scatter import masked_scatter_ as common_scatter
 
     return common_scatter(inp, mask, source)

@@ -38,6 +38,18 @@ attention:
       - 2
       - 3
       - 4
+attention_bwd:
+  - gen: true
+    param_map:
+      META: metas
+      num_warps: warps
+      num_stages: stages
+    metas:
+      - {BLOCK_M1: 128, BLOCK_N1: 128, BLOCK_M2: 128, BLOCK_N2: 128}
+    warps:
+      - 4
+    stages:
+      - 3
 addmm:
 - META:
     BLOCK_SIZE_M: 32
@@ -115,7 +127,27 @@ addbmm:
     BLOCK_SIZE_N: 128
     BLOCK_SIZE_K: 512
   num_stages: 2
-  num_warps: 1
+  num_warps: 4
+- META:
+    BLOCK_SIZE_M: 128
+    BLOCK_SIZE_N: 128
+    BLOCK_SIZE_K: 256
+  num_stages: 4
+  num_warps: 4
+- META:
+    BLOCK_SIZE_M: 64
+    BLOCK_SIZE_N: 128
+    BLOCK_SIZE_K: 512
+  num_stages: 2
+  num_warps: 4
+- META:
+    BLOCK_SIZE_M: 128
+    BLOCK_SIZE_N: 128
+    BLOCK_SIZE_K: 64
+  num_stages: 2
+  num_warps: 4
+# Backward tiles are independent per gradient, so a 32-wide M tile keeps more programs on the 48 SPs.
+addbmm_backward:
 - META:
     BLOCK_SIZE_M: 128
     BLOCK_SIZE_N: 128
@@ -134,6 +166,24 @@ addbmm:
     BLOCK_SIZE_K: 64
   num_stages: 2
   num_warps: 4
+- META:
+    BLOCK_SIZE_M: 32
+    BLOCK_SIZE_N: 128
+    BLOCK_SIZE_K: 256
+  num_stages: 2
+  num_warps: 2
+- META:
+    BLOCK_SIZE_M: 32
+    BLOCK_SIZE_N: 128
+    BLOCK_SIZE_K: 512
+  num_stages: 2
+  num_warps: 2
+- META:
+    BLOCK_SIZE_M: 64
+    BLOCK_SIZE_N: 64
+    BLOCK_SIZE_K: 256
+  num_stages: 2
+  num_warps: 2
 bmm:
 - META:
     BLOCK_M: 256
@@ -158,25 +208,25 @@ bmm:
     BLOCK_N: 256
     BLOCK_K: 256
   num_stages: 2
-  num_warps: 2
+  num_warps: 4
 - META:
     BLOCK_M: 128
     BLOCK_N: 128
     BLOCK_K: 256
   num_stages: 2
-  num_warps: 2
+  num_warps: 4
 - META:
     BLOCK_M: 64
     BLOCK_N: 128
     BLOCK_K: 256
   num_stages: 2
-  num_warps: 2
+  num_warps: 4
 - META:
     BLOCK_M: 64
     BLOCK_N: 64
     BLOCK_K: 64
   num_stages: 2
-  num_warps: 2
+  num_warps: 4
 baddbmm:
 - META:
     TILE_M: 128
@@ -1072,31 +1122,31 @@ linear:
       BLOCK_SIZE_N: 256
       BLOCK_SIZE_K: 128
     num_stages: 2
-    num_warps: 2
+    num_warps: 4
   - META:
       BLOCK_SIZE_M: 128
       BLOCK_SIZE_N: 256
       BLOCK_SIZE_K: 128
     num_stages: 2
-    num_warps: 2
+    num_warps: 4
   - META:
       BLOCK_SIZE_M: 128
       BLOCK_SIZE_N: 256
       BLOCK_SIZE_K: 64
     num_stages: 2
-    num_warps: 2
+    num_warps: 4
   - META:
       BLOCK_SIZE_M: 64
       BLOCK_SIZE_N: 64
       BLOCK_SIZE_K: 128
     num_stages: 2
-    num_warps: 1
+    num_warps: 4
   - META:
       BLOCK_SIZE_M: 128
       BLOCK_SIZE_N: 128
       BLOCK_SIZE_K: 64
     num_stages: 2
-    num_warps: 2
+    num_warps: 4
 
 adaptive_max_pool3d:
   # gcu400 tuned (2026-11-09, direct-scan kernel, 2x640x64x42x72->16x14x14):
@@ -1135,7 +1185,7 @@ adaptive_max_pool3d:
   - META:
       OUT_PER_BLOCK: 64
       CHAN_PER_BLOCK: 1
-    num_warps: 2
+    num_warps: 4
     num_stages: 5
 
 adaptive_max_pool2d:
@@ -1164,7 +1214,7 @@ adaptive_max_pool2d:
     num_stages: 4
   - META:
       OUT_PER_BLOCK: 64
-    num_warps: 2
+    num_warps: 4
     num_stages: 5
 
 quantized_max_pool3d:
@@ -1177,17 +1227,17 @@ quantized_max_pool3d:
   - META:
       BLOCK_H: 16
       BLOCK_W: 32
-    num_warps: 1
+    num_warps: 4
     num_stages: 3
   - META:
       BLOCK_H: 8
       BLOCK_W: 32
-    num_warps: 1
+    num_warps: 4
     num_stages: 3
   - META:
       BLOCK_H: 4
       BLOCK_W: 32
-    num_warps: 1
+    num_warps: 4
     num_stages: 3
   - META:
       BLOCK_H: 64
@@ -1207,19 +1257,19 @@ quantized_max_pool3d_channel:
       BLOCK_C: 16
       BLOCK_H: 4
       BLOCK_W: 16
-    num_warps: 1
+    num_warps: 4
     num_stages: 3
   - META:
       BLOCK_C: 16
       BLOCK_H: 8
       BLOCK_W: 8
-    num_warps: 1
+    num_warps: 4
     num_stages: 3
   - META:
       BLOCK_C: 32
       BLOCK_H: 4
       BLOCK_W: 4
-    num_warps: 2
+    num_warps: 4
     num_stages: 3
   - META:
       BLOCK_C: 64
@@ -1233,3 +1283,20 @@ quantized_max_pool3d_channel:
       BLOCK_W: 4
     num_warps: 8
     num_stages: 3
+_copysign_backward:
+- META:
+    BLOCK: 65536
+  num_warps: 8
+  num_stages: 1
+# cudnn_convolution_backward: the shared nvidia-default autotune space holds 60
+# candidates (BLOCK_S 16..256 x num_warps 1..8 x num_stages 1..3). Every distinct
+# shape is a separate autotune key and every candidate is a cold compile, so a
+# single accuracy case spent ~110s tuning and the whole suite timed out. The
+# kernel is numerically identical for any BLOCK_S (each program owns a disjoint
+# spatial tile and the reduction order over out-channels/kernel taps is fixed), so
+# a small representative set removes the timeout without changing accuracy.
+_cudnn_convolution_backward:
+- META:
+    BLOCK_S: 16
+  num_warps: 4
+  num_stages: 1

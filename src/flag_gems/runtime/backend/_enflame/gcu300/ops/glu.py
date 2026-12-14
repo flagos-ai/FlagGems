@@ -36,7 +36,7 @@ def glu_kernel(a, b):
 
 def glu(self, dim=-1):
     assert self.shape[dim] % 2 == 0, "Split dimension must be even"
-    logger.debug("GEMS_ENFLAME GLU")
+    logger.debug("GEMS_ENFLAME_GCU300 GLU")
     return_type = self.dtype
     if self.dtype == torch.int64:
         self = self.to(torch.in32)
