@@ -230,4 +230,85 @@ def test_reduction_mean_explicit_dtype(dim):
     x = torch.full((2, 2), 2**30, dtype=torch.int32, device=flag_gems.device)
     expected = torch.mean(x.cpu(), dim=dim, keepdim=True, dtype=torch.float64)
     actual = flag_gems.mean_dim(x, dim=dim, keepdim=True, dtype=torch.float64)
-    utils.gems_assert_equal(actual, expected)
+    utils.gems_assert_close(
+        actual.cpu(), expected, expected.dtype, torch_tolerances=(0, 0)
+    )
+
+
+def _assert_ascend_fp64_mean(actual, expected, device):
+    assert actual.dtype == expected.dtype == torch.float64
+    assert actual.device == device
+    actual_words = actual.reshape(-1).view(torch.int32)
+    expected_words = expected.reshape(-1).view(torch.int32)
+    assert actual_words.device == device
+    assert actual_words.data_ptr() == actual.data_ptr()
+    assert actual_words.shape == (2 * actual.numel(),)
+    utils.gems_assert_close(
+        actual.cpu(), expected, torch.float64, torch_tolerances=(0, 0)
+    )
+    utils.gems_assert_close(
+        actual_words.cpu(), expected_words, torch.int32, torch_tolerances=(0, 0)
+    )
+
+
+@pytest.mark.mean
+@pytest.mark.mean_dim
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend FP64 integer mean regression"
+)
+@pytest.mark.parametrize("dim", [0, -1, [0, 1], None, []])
+@pytest.mark.parametrize("keepdim", [False, True])
+def test_reduction_mean_fp64_cancellation(dim, keepdim):
+    pair = [2**30, -(2**30) + 1]
+    cpu = torch.tensor([pair, pair[::-1]], dtype=torch.int32)
+    x = cpu.to(flag_gems.device)
+    dtype = torch.float64
+    expected = torch.ops.aten.mean.dim(cpu, dim, keepdim, dtype=dtype)
+    assert (expected == 0.5).all()
+
+    actual = flag_gems.mean_dim(x, dim, keepdim, dtype=dtype)
+    _assert_ascend_fp64_mean(actual, expected, x.device)
+
+    with utils.scoped_reduction_registration("mean", "mean_dim"):
+        assert {"mean", "mean.dim"}.issubset(flag_gems.all_registered_keys())
+        actual = torch.ops.aten.mean.dim(x, dim, keepdim, dtype=dtype)
+        if dim is None and not keepdim:
+            full_result = torch.ops.aten.mean.default(x, dtype=dtype)
+    _assert_ascend_fp64_mean(actual, expected, x.device)
+
+    if dim is None and not keepdim:
+        actual = flag_gems.mean(x, dtype=dtype)
+        _assert_ascend_fp64_mean(actual, expected, x.device)
+        _assert_ascend_fp64_mean(full_result, expected, x.device)
+
+
+@pytest.mark.mean_dim
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend FP64 integer mean regression"
+)
+def test_reduction_mean_fp64_across_tiles():
+    cpu = torch.zeros((259, 2), dtype=torch.int32)
+    cpu[0, 0], cpu[-1, 0] = 2**30, -(2**30) + 1
+    cpu[:, 1] = -cpu[:, 0]
+    x = cpu.to(flag_gems.device).t()
+    assert not x.is_contiguous()
+    expected = torch.mean(cpu.t(), dim=-1, dtype=torch.float64)
+    with utils.scoped_reduction_registration("mean_dim"):
+        assert "mean.dim" in flag_gems.all_registered_keys()
+        actual = torch.mean(x, dim=-1, dtype=torch.float64)
+    _assert_ascend_fp64_mean(actual, expected, x.device)
+
+
+@pytest.mark.mean_dim
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend FP64 integer mean regression"
+)
+@pytest.mark.parametrize("dim", [0, -1, []])
+def test_reduction_mean_fp64_scalar(dim):
+    cpu = torch.tensor(2**30 + 1, dtype=torch.int32)
+    x = cpu.to(flag_gems.device)
+    expected = torch.ops.aten.mean.dim(cpu, dim, True, dtype=torch.float64)
+    with utils.scoped_reduction_registration("mean_dim"):
+        assert "mean.dim" in flag_gems.all_registered_keys()
+        actual = torch.ops.aten.mean.dim(x, dim, True, dtype=torch.float64)
+    _assert_ascend_fp64_mean(actual, expected, x.device)
