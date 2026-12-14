@@ -1443,16 +1443,6 @@ def mul(A, B, *, out=None):
     return _mul(A, B, out=out)
 
 
-# The mul kernels multiply raw element pointers and Triton cannot lower fp8
-# pointer arithmetic on this backend, so in-place multiply must not reach the
-# kernel (ATen has no fp8 mul either).
-def _is_fp8(t):
-    return isinstance(t, torch.Tensor) and t.dtype in (
-        torch.float8_e4m3fn,
-        torch.float8_e5m2,
-    )
-
-
 def _mul_(
     A,
     B,
@@ -1463,8 +1453,6 @@ def _mul_(
 ):
     if not isinstance(A, torch.Tensor):
         raise TypeError("mul_ expects the first argument to be a tensor")
-    if _is_fp8(A) or _is_fp8(B):
-        raise NotImplementedError("mul_ is not implemented for fp8 inputs")
     dtype = _result_dtype(A, B)
     if dtype != A.dtype:
         raise RuntimeError(

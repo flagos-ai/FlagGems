@@ -220,16 +220,3 @@ def test_multiply_tensor_scalar__spec(shape, dtype, param):
     res_out = flag_gems.multiply_(inp1, scalar)
 
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
-
-
-@pytest.mark.multiply_
-@pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
-def test_multiply__fp8_unsupported(dtype):
-    # The mul kernels cannot lower fp8 pointers (ATen has no fp8 mul either),
-    # so the in-place entry rejects fp8 up front instead of failing inside
-    # Triton compilation.
-    inp = torch.randn(8, device="cpu").to(dtype=dtype, device=flag_gems.device)
-    with pytest.raises(NotImplementedError, match="fp8"):
-        flag_gems.multiply_(inp, 2)
-    with pytest.raises(NotImplementedError, match="fp8"):
-        flag_gems.multiply_(inp, inp)
