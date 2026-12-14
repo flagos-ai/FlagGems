@@ -140,7 +140,7 @@ _BIG_TIERS = {
 
 
 def logical_xor_(A, B):
-    logger.debug("GEMS_ENFLAME LOGICAL_XOR_")
+    logger.debug("GEMS_ENFLAME_GCU400 LOGICAL_XOR_")
     if A.numel() >= _BIG_SHAPE_MIN:
         fn = _BIG_TIERS.get(A.dtype, logical_xor_func_default)
     else:
