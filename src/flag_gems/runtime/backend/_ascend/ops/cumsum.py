@@ -23,6 +23,13 @@ import triton.runtime.driver as driver
 from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.reduction_helpers import (
+    accumulation_dtype,
+    contiguous_cast,
+    copy_to,
+    normalize_dims,
+    reduction_dtype,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -50,16 +57,8 @@ def scan_part_sum_kernel(
     mask = offset < n_elements
 
     inp_ptrs = inp + offset
-    inp_vals = tl.load(inp_ptrs, mask=mask)
-    if (
-        tl.constexpr(inp_vals.dtype.is_int64())
-        or tl.constexpr(inp_vals.dtype.is_uint64())
-    ) or tl.constexpr(inp_vals.dtype.is_fp64()):
-        inp_vals = inp_vals
-    elif tl.constexpr(inp_vals.dtype.is_int()):
-        inp_vals = inp_vals.to(tl.int32)
-    else:
-        inp_vals = inp_vals.to(tl.float32)
+    # Widen before the scan and block sum, not just when storing the prefix.
+    inp_vals = tl.load(inp_ptrs, mask=mask, other=0).to(partial_sum.dtype.element_ty)
     result = tl.cumsum(inp_vals, axis=0)
 
     part_sum_via_sum = tl.sum(inp_vals)
@@ -120,16 +119,8 @@ def scan_part_sum_abc_kernel(
 
     mask = b_idx < B
     inp_ptrs = inp + offset
-    inp_vals = tl.load(inp_ptrs, mask=mask)
-    if (
-        tl.constexpr(inp_vals.dtype.is_int64())
-        or tl.constexpr(inp_vals.dtype.is_uint64())
-    ) or tl.constexpr(inp_vals.dtype.is_fp64()):
-        inp_vals = inp_vals
-    elif tl.constexpr(inp_vals.dtype.is_int()):
-        inp_vals = inp_vals.to(tl.int32)
-    else:
-        inp_vals = inp_vals.to(tl.float32)
+    # Widen before the scan and block sum, not just when storing the prefix.
+    inp_vals = tl.load(inp_ptrs, mask=mask, other=0).to(partial_sum.dtype.element_ty)
     result = tl.cumsum(inp_vals, axis=0)
 
     part_sum_via_sum = tl.sum(inp_vals)
@@ -214,33 +205,26 @@ def scan_then_fan(inp, out, A, B, C, dtype):
 
 def cumsum(inp, dim=1, *, dtype=None):
     logger.debug("GEMS_ASCEND CUMSUM")
-    assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
-    shape = inp.shape
-    dim = dim % inp.ndim
-    M = 1
-    N = shape[dim]
-    for i in range(dim):
-        M *= shape[i]
-    inp = inp.contiguous()
-
-    if dtype is None:
-        dtype = inp.dtype
-        if dtype is torch.bool:
-            dtype = torch.int64
-    if inp.dtype in (torch.int8, torch.int16, torch.int32, torch.uint8):
-        dtype = torch.int64
-    out = torch.empty_like(inp, dtype=dtype)
-
-    # Empty tensor: return early to avoid the zero-size division below
-    # (issue #4602), matching torch.cumsum semantics.
-    if inp.numel() == 0:
+    if not isinstance(dim, int):
+        raise TypeError("scan dim must be an integer")
+    dims = normalize_dims(inp, dim)
+    result_dtype = reduction_dtype(inp, dtype)
+    if result_dtype == torch.bool and inp.ndim and inp.numel():
+        raise RuntimeError("cumsum is not implemented for nonempty bool outputs")
+    # Explicit dtype converts the values before scanning. For default integer
+    # promotion, widen on load to avoid a full int64 input copy.
+    inp = contiguous_cast(inp, dtype)
+    out = torch.empty_like(inp, dtype=result_dtype)
+    if not inp.numel():
         return out
+    if not dims:
+        return copy_to(out, inp)
 
-    K = inp.numel() // M // N
-
-    compute_dtype = out.dtype
-    if inp.dtype == torch.float16 or inp.dtype == torch.bfloat16:
-        compute_dtype = torch.float32
+    dim = dims[0]
+    M = math.prod(inp.shape[:dim])
+    N = inp.shape[dim]
+    K = math.prod(inp.shape[dim + 1 :])
+    compute_dtype = accumulation_dtype(result_dtype)
 
     if M == 1 and K == 1:
         scan_then_fan_col(inp, out, N, compute_dtype)

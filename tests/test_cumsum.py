@@ -125,6 +125,20 @@ def test_cumsum_out(shape, dtype):
 
 
 @pytest.mark.cumsum
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend block scan")
+@pytest.mark.parametrize("shape", [(4097,), (4097, 3)])
+def test_ascend_cumsum_widened_block_carry(shape):
+    host = torch.full(shape, 2**30, dtype=torch.int32)
+    host[1024::2] = -(2**30)
+    x = host.to(flag_gems.device)
+    for dtype in (None, torch.int64, torch.int32):
+        expected = torch.cumsum(host, 0, dtype=dtype)
+        actual = flag_gems.cumsum(x, 0, dtype=dtype)
+        assert actual.dtype == expected.dtype
+        utils.gems_assert_equal(actual.cpu(), expected)
+
+
+@pytest.mark.cumsum
 @pytest.mark.parametrize("width", [65535, 65536, 65537])
 def test_operator_contract_cumsum_column_grid(width):
     x = torch.full((2, width), 2**30, dtype=torch.int32, device=flag_gems.device)
