@@ -282,8 +282,8 @@ def _select_gemm_config(N, K):
     both of which measurably lower MMA occupancy on GCU400.
 
     The short-K rowtile layout keeps the A row block resident across the N loop;
-    the deep-K path uses a 128x128 tile with a 512-wide K step. A 128-wide N tile
-    is kept even for wide N so the accumulator stays 128x128.
+    the deep-K path uses a 256x128 tile with a 256-wide K step. A 128-wide N tile
+    is kept even for wide N so the accumulator stays 256x128.
     """
     block_n = _select_block_n(N)
     if N % 128 == 0:
@@ -298,14 +298,13 @@ def _select_gemm_config(N, K):
             6,
             False,
         )
-    if K >= 1024:
-        return ("persistent", 128, block_n, _select_block_k(K), 1, 3, False)
-    return ("persistent", 128, block_n, _select_block_k(K), 1, 3, False)
+    # Deep-K 256x128 tile lifts B reuse; a 256 K step keeps DSM at 320KB within the 448KB 48-way budget.
+    block_k = min(_select_block_k(K), 256)
+    return ("persistent", 256, block_n, block_k, 2, 3, False)
 
 
 def _select_block_k(K):
-    # A 512-wide K step with the 128x128 tile is what reaches plain-mm
-    # throughput on the deep-K shapes (see _select_gemm_config).
+    # Widest K step dividing K; the deep-K path caps it at 256 to fit the 48-way DSM budget.
     if K >= 1024 and K % 512 == 0:
         return 512
     if K >= 256 and K % 256 == 0:
@@ -519,8 +518,29 @@ def group_mm(A: torch.Tensor, B: torch.Tensor, offs: torch.Tensor) -> torch.Tens
         grouped_mm_kernel[grid](*launch_args, **launch_kwargs)
     else:
         # The pointer-arithmetic fallback has no USE_WS parameter: it predates
-        # warp specialization and stays on the non-WS path.
-        generic_kwargs = {k: v for k, v in launch_kwargs.items() if k != "USE_WS"}
-        grouped_mm_generic_kernel[grid](*launch_args, **generic_kwargs)
+        # warp specialization and stays on the non-WS path. Its materialized
+        # tiles also need a smaller footprint: the persistent tile sizes above
+        # exceed the 896KB DSM budget of this backend.
+        generic_block_m = min(BLOCK_M, 128)
+        generic_block_n = min(BLOCK_N, 128)
+        generic_block_k = min(BLOCK_K, 64)
+        generic_grid = (
+            min(
+                GCU_NUM_GRID,
+                triton.cdiv(M, generic_block_m) * triton.cdiv(N, generic_block_n),
+            ),
+        )
+        generic_kwargs = {
+            "BLOCK_M": generic_block_m,
+            "BLOCK_N": generic_block_n,
+            "BLOCK_K": generic_block_k,
+            "NUM_N_TILES": triton.cdiv(N, generic_block_n),
+            "K_BLOCKS": triton.cdiv(K, generic_block_k),
+            "EVEN_K": K % generic_block_k == 0,
+            "EVEN_N": N % generic_block_n == 0,
+            "num_warps": 2,
+            "num_stages": 2,
+        }
+        grouped_mm_generic_kernel[generic_grid](*launch_args, **generic_kwargs)
 
     return C

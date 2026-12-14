@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 from contextlib import nullcontext
 
 import torch
@@ -34,6 +35,8 @@ from flag_gems.ops.mul import mul_complex_broadcast_func as _mul_complex_broadca
 from flag_gems.ops.mul import mul_kernel
 from flag_gems.runtime import flagtune_enabled, torch_device_fn
 from flag_gems.utils import libentry, libtuner
+
+logger = logging.getLogger(__name__)
 
 
 @libentry()
@@ -734,6 +737,7 @@ _REAL_LAUNCHERS = (
 
 
 def mul(A, B, *, out=None):
+    logger.debug("GEMS_HYGON MUL")
     return _mul(
         A,
         B,
@@ -745,6 +749,7 @@ def mul(A, B, *, out=None):
 
 
 def mul_(A, B):
+    logger.debug("GEMS_HYGON MUL_")
     return _mul_(
         A,
         B,

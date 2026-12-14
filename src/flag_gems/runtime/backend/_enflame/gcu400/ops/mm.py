@@ -428,7 +428,7 @@ def _launch_legacy_mm(a, b, c, M, K, N):
 
 
 def mm(a, b):
-    logger.debug("GEMS_ENFLAME MM")
+    logger.debug("GEMS_ENFLAME_GCU400 MM")
     assert a.shape[1] == b.shape[0], "incompatible dimensions"
     M, K = a.shape
     _, N = b.shape
@@ -891,8 +891,8 @@ def _router_gemm_heur_full_even(args):
     configs=_ROUTER_GEMM_CONFIGS,
     key=["M", "N", "K"],
     strategy=["align32", "align32", "align32"],
-    warmup=5,
-    rep=10,
+    warmup=25,
+    rep=50,
     prune_configs_by={"early_config_prune": _router_gemm_prune_configs},
 )
 @triton.heuristics(

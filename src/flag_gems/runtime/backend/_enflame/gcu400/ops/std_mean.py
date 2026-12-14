@@ -2046,7 +2046,7 @@ def _std_mean_impl(
 
 
 def std_mean(inp, unbiased=True):
-    logger.debug("GEMS_ENFLAME STD_MEAN")
+    logger.debug("GEMS_ENFLAME_GCU400 STD_MEAN")
     return _std_mean_impl(inp, None, 1.0 if unbiased else 0.0, False)
 
 

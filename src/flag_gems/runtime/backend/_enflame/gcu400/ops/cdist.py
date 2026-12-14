@@ -398,5 +398,5 @@ def cdist(x1: torch.Tensor, x2: torch.Tensor, p: float = 2.0, compute_mode=None)
     Returns:
         Tensor of shape (..., P, R) containing pairwise distances
     """
-    logger.debug("GEMS_ENFLAME CDIST")
+    logger.debug("GEMS_ENFLAME_GCU400 CDIST")
     return _cdist_forward(x1, x2, p, compute_mode)

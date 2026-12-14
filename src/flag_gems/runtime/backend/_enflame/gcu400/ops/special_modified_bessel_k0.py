@@ -171,7 +171,7 @@ def _run_special_modified_bessel_k0(x: torch.Tensor, out: torch.Tensor):
 
 
 def special_modified_bessel_k0(x: torch.Tensor):
-    logger.debug("GEMS_ENFLAME SPECIAL_MODIFIED_BESSEL_K0")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_MODIFIED_BESSEL_K0")
     x_c = x.contiguous()
     out = torch.empty_like(x_c)
     _run_special_modified_bessel_k0(x_c, out)

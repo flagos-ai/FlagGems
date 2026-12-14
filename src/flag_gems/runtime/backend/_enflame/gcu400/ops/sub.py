@@ -167,7 +167,7 @@ def _sub_complex(A, B, alpha):
 
 
 def sub(A, B, *, alpha=1):
-    logger.debug("GEMS_ENFLAME SUB")
+    logger.debug("GEMS_ENFLAME_GCU400 SUB")
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
         if A.is_complex() or B.is_complex():
             return _sub_complex(A, B, alpha)
@@ -197,7 +197,7 @@ def sub(A, B, *, alpha=1):
 
 
 def sub_(A, B, *, alpha=1):
-    logger.debug("GEMS_ENFLAME SUB_")
+    logger.debug("GEMS_ENFLAME_GCU400 SUB_")
     _check_alpha(
         alpha, A.dtype.is_floating_point is False and A.dtype.is_complex is False
     )

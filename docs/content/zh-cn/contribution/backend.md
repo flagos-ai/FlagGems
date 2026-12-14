@@ -208,9 +208,9 @@ runner 就绪后改为 `true`。对于容器化 runner，参照现有条目（�
 添加 `"container"` 块。
 
 条目也可以只保存容器配置。例如 `nvidia-a100` 设置了 `"enabled": false` 且没有
-`label`，因此不会成为 `backend-tests` 的测试目标。共享的 `python-op-test.yaml`
+`label`，因此不会成为 `backend-tests` 的测试目标。共享的 `triton-test.yaml`
 工作流会读取它的 `container` 块（`runs_on_default`、`image`、`options`）来运行
-`python-op` 作业。
+`triton-test` 作业。
 
 ### 4.6 `.github/labeler.yml` — PR 标签规则
 
