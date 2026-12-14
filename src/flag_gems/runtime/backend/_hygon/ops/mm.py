@@ -1983,6 +1983,9 @@ def _shared_compile_parameters(config, transposed_b):
         options["buffer_store_address_mode"] = "scalar-fold"
     if not config.local_prefetch:
         options["schedule_hint"] = "none"
+    if config.local_prefetch and options["num_warps"] % 8 == 0:
+        if supports_hcu_options(("memory_mma_schedule",)):
+            options["memory_mma_schedule"] = True
     if config.pair_columns:
         options["mmac_pair_columns"] = True
         if supports_hcu_options(("buffer_store_factor_offsets",)):
@@ -2399,9 +2402,9 @@ _COOPERATIVE_HCU_OPTIONS = dict(
     buffer_store_address_mode="scalar",
     interleave_global_lds_reads=True,
     combine_shifted_disjoint_or=True,
+    mmac_operand_reuse=True,
+    ready_lds_issue=True,
 )
-if supports_hcu_options(("mmac_operand_reuse",)):
-    _COOPERATIVE_HCU_OPTIONS["mmac_operand_reuse"] = True
 
 
 @lru_cache(maxsize=1)
@@ -2423,7 +2426,16 @@ def _cooperative_supported():
     explicit_ws = supports_hcu_features(("explicit_warp_specialize",))
     legacy_ws = not explicit_ws and supports_hcu_features(("readonly_interleave",))
     return (
-        (explicit_ws or (legacy_ws and supports_hcu_options(_COOPERATIVE_HCU_OPTIONS)))
+        (
+            explicit_ws
+            or (
+                legacy_ws
+                and supports_hcu_options(
+                    _COOPERATIVE_HCU_OPTIONS.keys()
+                    - {"mmac_operand_reuse", "ready_lds_issue"}
+                )
+            )
+        )
         and all(
             callable(op)
             for op in (
