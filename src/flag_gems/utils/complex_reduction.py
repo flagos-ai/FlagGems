@@ -69,6 +69,15 @@ def _real_product(a, b):
 
 
 @triton.jit
+def _masked_complex_sum(ar, ai, av, br, bi, bv):
+    # Keep the mask in the reduction itself. On XPU a masked gather can
+    # contribute copies of the first source element from inactive lanes.
+    real = tl.where(av, ar, 0) + tl.where(bv, br, 0)
+    imag = tl.where(av, ai, 0) + tl.where(bv, bi, 0)
+    return real, imag, av | bv
+
+
+@triton.jit
 def _complex_product(ar, ai, av, br, bi, bv):
     # Empty lanes are not complex (1, 0) multiplications: 0*inf would change
     # a valid nonfinite result. Select before arithmetic and preserve the
@@ -103,6 +112,7 @@ def _reduce_complex_tile(
     INPUT_NEG: tl.constexpr,
     FIRST_STAGE: tl.constexpr,
     TARGET_DTYPE: tl.constexpr,
+    XPU_SUM: tl.constexpr,
     PRODUCT: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -165,12 +175,14 @@ def _reduce_complex_tile(
             real = tl.where(valid, real, 1)
             real = tl.reduce(real, axis=1, combine_fn=_real_product)
             imag = tl.full((BLOCK_M,), 0, acc_dtype)
+    elif XPU_SUM:
+        real, imag, _ = tl.reduce(
+            (real, imag, valid), axis=1, combine_fn=_masked_complex_sum
+        )
     else:
-        # The masked loads already zero-fill every invalid lane. Selecting
-        # a second time inside tl.sum can miscompile a strided row on XPU.
-        real = tl.sum(real, axis=1)
+        real = tl.sum(tl.where(valid, real, 0), axis=1)
         if OUTPUT_COMPLEX:
-            imag = tl.sum(imag, axis=1)
+            imag = tl.sum(tl.where(valid, imag, 0), axis=1)
         else:
             imag = tl.full((BLOCK_M,), 0, acc_dtype)
     destination = 2 * (rows * SPLIT + split)
@@ -321,14 +333,13 @@ def complex_reduction(inp, dim, keepdim, *, dtype, operation, out=None):
         with torch_device_fn.device(inp.device):
             if N:
                 tile_options = {}
-                if (
-                    device.vendor_name == "kunlunxin"
-                    and operation == "prod"
-                    and dtype.is_complex
-                ):
-                    # The XPU unroller assumes a constant arm in masked
-                    # reductions. Complex products select two live partials.
+                xpu = device.vendor_name == "kunlunxin"
+                xpu_sum = xpu and operation != "prod"
+                if xpu and (xpu_sum or dtype.is_complex):
+                    # Complex tuple reductions select live values on both
+                    # arms, which the XPU reduction unroller cannot lower.
                     tile_options["isCloseUnrollControl"] = True
+                block_m = 1 if xpu_sum else _BLOCK_M
                 stage_n = N
                 first_stage = True
                 while True:
@@ -336,7 +347,7 @@ def complex_reduction(inp, dim, keepdim, *, dtype, operation, out=None):
                     partial = torch.empty(
                         (M, split, 2), dtype=acc_dtype, device=inp.device
                     )
-                    _reduce_complex_tile[(triton.cdiv(M, _BLOCK_M) * split,)](
+                    _reduce_complex_tile[(triton.cdiv(M, block_m) * split,)](
                         source,
                         partial,
                         M,
@@ -353,7 +364,8 @@ def complex_reduction(inp, dim, keepdim, *, dtype, operation, out=None):
                         FIRST_STAGE=first_stage,
                         TARGET_DTYPE=_TRITON_DTYPE[component_dtype],
                         PRODUCT=operation == "prod",
-                        BLOCK_M=_BLOCK_M,
+                        XPU_SUM=xpu_sum,
+                        BLOCK_M=block_m,
                         BLOCK_N=_BLOCK_N,
                         num_warps=4,
                         enable_fp_fusion=False,
