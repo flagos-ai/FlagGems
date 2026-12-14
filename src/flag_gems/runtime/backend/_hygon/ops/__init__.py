@@ -561,6 +561,7 @@ __all__ = [
     "_foreach_tanh_",
     "_foreach_trunc",
     "_foreach_trunc_",
+    "_fused_rms_norm",
     "_fused_rms_norm_backward",
     "_masked_scale",
     "_native_batch_norm_legit_no_training",
