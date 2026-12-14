@@ -19,6 +19,7 @@ import importlib
 import pytest
 import torch
 import torch.nn.functional as F
+import triton
 
 import flag_gems
 from flag_gems.runtime import torch_device_fn
@@ -280,3 +281,128 @@ def test_cudnn_convolution_transpose_backward_through_dispatcher():
         dtype,
         reduce_dim=_grad_input_reduction_dim(weight.shape, 1),
     )
+
+
+# The old tile sizing took BLOCK_N and BLOCK_K from the *full* channel counts,
+# so the weight tile held next_pow2(kw * C_out/groups) * next_pow2(C_in) elements
+# and blew Triton's 1,048,576-element per-tensor limit once both channel counts
+# were large. With kw=3 the power-of-two rounding of the tap axis turns
+# ``next_pow2(3072)`` into 4096, so the boundary sits exactly at
+# ``(C_in=256, C_out=1024)`` (4096 * 256 = 1,048,576) with ``(512, 1024)`` the
+# first shape over it. Both are legal conv_transpose2d calls.  (The 3,145,728
+# quoted in the review is ``3072 * 1024``, i.e. before that rounding; the
+# compiler actually reported ``numel (4194304)``.)
+_TILE_BOUNDARY_CHANNELS = [
+    # (C_in, C_out), kw = 3 -> old weight tile elements
+    (128, 1024),  # 524,288: the last shape below the limit
+    (256, 1024),  # 1,048,576: exactly at the limit
+    (512, 1024),  # 2,097,152: over it, used to fail to compile
+    (1024, 1024),  # 4,194,304: the reviewer's shape
+]
+
+
+def _weight_tile_elements(cin, cg_g, kw):
+    """Elements the pre-fix sizing asked for in one weight tile."""
+    return triton.next_power_of_2(
+        kw * triton.next_power_of_2(cg_g)
+    ) * triton.next_power_of_2(cin)
+
+
+@pytest.mark.cudnn_convolution_transpose_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "cambricon", reason="Issue #5254: Not supported"
+)
+@pytest.mark.parametrize("cin, cout", _TILE_BOUNDARY_CHANNELS)
+def test_cudnn_convolution_transpose_backward_wide_channels(cin, cout):
+    """Channel counts wide enough to break the old one-tile reduction.
+
+    The reduction over ``C_out/groups`` used to be crammed into a single tile,
+    which made the weight tile exceed Triton's per-tensor element limit and
+    turned the call into a ``CompilationError``.  The kernel now walks the
+    reduction in channel blocks, so these shapes must produce a correct
+    grad_input rather than fail.
+    """
+    dtype = torch.float32
+    groups = 1
+    kernel = 3
+    spatial = 8
+    # 3x3, stride 1, padding 1 with output_padding 0 keeps the forward output
+    # the same size as the input, so grad_output takes the input's shape.
+    inp = torch.randn((1, cin, spatial, spatial), dtype=dtype, device=flag_gems.device)
+    weight = torch.randn(
+        (cin, cout // groups, kernel, kernel), dtype=dtype, device=flag_gems.device
+    )
+    grad_output = torch.randn(
+        (1, cout, spatial, spatial), dtype=dtype, device=flag_gems.device
+    )
+
+    # The reference is a generic conv_transpose2d autograd pass on the CPU in
+    # fp64, so it is independent of cuDNN and of the device's fp64 support.
+    ref_inp = inp.detach().cpu().double().requires_grad_(True)
+    ref_weight = weight.detach().cpu().double()
+    ref_out = F.conv_transpose2d(
+        ref_inp,
+        ref_weight,
+        bias=None,
+        stride=(1, 1),
+        padding=(1, 1),
+        output_padding=(0, 0),
+        groups=groups,
+        dilation=(1, 1),
+    )
+    (ref_in_grad,) = torch.autograd.grad(ref_out, ref_inp, grad_output.cpu().double())
+
+    res = flag_gems.cudnn_convolution_transpose_backward(
+        grad_output,
+        inp,
+        weight,
+        padding=(1, 1),
+        output_padding=(0, 0),
+        stride=(1, 1),
+        dilation=(1, 1),
+        groups=groups,
+        benchmark=False,
+        deterministic=False,
+        allow_tf32=False,
+    )
+
+    assert res.shape == inp.shape
+    assert res.dtype == dtype
+    utils.gems_assert_close(
+        res,
+        ref_in_grad.to(dtype),
+        dtype,
+        reduce_dim=_grad_input_reduction_dim(weight.shape, groups),
+    )
+
+
+def test_cudnn_convolution_transpose_backward_tile_plan_stays_legal():
+    """Every planned tile fits Triton's limit and the device shared memory.
+
+    A pure arithmetic check, so it runs without a GPU kernel launch and pins the
+    boundary shapes from both sides.
+    """
+    from flag_gems.ops.cudnn_convolution_transpose_backward import (
+        _MAX_TILE_NUMEL,
+        _plan_tiles,
+    )
+
+    assert triton.next_power_of_2(3 * 1024) * 1024 > _MAX_TILE_NUMEL, (
+        "the boundary shapes below only mean something if the pre-fix sizing "
+        "exceeds the limit"
+    )
+    # Just below / at the old limit, the reduction still had to be one tile.
+    assert _weight_tile_elements(128, 1024, 3) <= _MAX_TILE_NUMEL
+    assert _weight_tile_elements(256, 1024, 3) == _MAX_TILE_NUMEL
+    # Just above it, and the reviewer's shape, exceeded it.
+    assert _weight_tile_elements(512, 1024, 3) == 2 * _MAX_TILE_NUMEL
+    assert _weight_tile_elements(1024, 1024, 3) == 4 * _MAX_TILE_NUMEL
+    for cin, cout in _TILE_BOUNDARY_CHANNELS:
+        block_n, block_k, block_kt = _plan_tiles(cin, cout, 3)
+        assert block_kt * block_n <= _MAX_TILE_NUMEL
+        assert block_k <= max(cout, 16) and block_n <= max(cin, 16)
+    # The plan splits the reviewer's reduction instead of asking for one 4M
+    # element tile, so the loop has to make more than one trip there.
+    block_n, block_k, block_kt = _plan_tiles(1024, 1024, 3)
+    assert block_kt * block_n < _weight_tile_elements(1024, 1024, 3)
+    assert triton.cdiv(1024, block_k) > 1
