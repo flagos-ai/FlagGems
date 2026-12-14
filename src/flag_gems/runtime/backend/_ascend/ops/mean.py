@@ -85,9 +85,11 @@ def _mean_select_words(mask, a_hi, a_mid, a_lo, b_hi, b_mid, b_lo):
 
 @triton.jit
 def _mean_shift_words(high, middle, low):
+    # Ascend can lower uint32 >> as an arithmetic shift. Only bit 31
+    # crosses into the next word, even when the source sign bit is set.
     return (
-        (high << 1) | (middle >> 31),
-        (middle << 1) | (low >> 31),
+        (high << 1) | ((middle >> 31) & 1),
+        (middle << 1) | ((low >> 31) & 1),
         low << 1,
     )
 
@@ -106,7 +108,7 @@ def _mean_sub_words(a_hi, a_mid, a_lo, b_hi, b_mid, b_lo):
 @triton.jit
 def _mean_add_word(a, b):
     low = a + b
-    carry = ((a & b) | ((a | b) & (low ^ 0xFFFFFFFF))) >> 31
+    carry = (((a & b) | ((a | b) & (low ^ 0xFFFFFFFF))) >> 31) & 1
     return low, carry
 
 
@@ -171,7 +173,7 @@ def _mean_integer_ratio_words(
         remainder = _mean_select_words(
             bit, *_mean_sub_words(*remainder, *divisor), *remainder
         )
-        fraction_hi = (fraction_hi << 1) | (fraction_lo >> 31)
+        fraction_hi = (fraction_hi << 1) | ((fraction_lo >> 31) & 1)
         fraction_lo = (fraction_lo << 1) | bit.to(tl.uint32)
 
     twice_remainder = _mean_shift_words(*remainder)
