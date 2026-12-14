@@ -32,6 +32,23 @@ from flag_gems.utils.reduction_helpers import (
     reduction_dtype,
 )
 
+# Capture the original NPU kernel before registering cumsum. BiSheng's
+# hfusion.cumsum cannot lower FP64, including the out and in-place variants.
+_NPU_CUMSUM = None
+if (
+    device.name == "npu"
+    and hasattr(torch.library, "get_kernel")
+    and torch._C._dispatch_has_kernel_for_dispatch_key(
+        "aten::cumsum", device.dispatch_key
+    )
+):
+    _NPU_CUMSUM = torch.library.get_kernel(
+        torch.ops.aten.cumsum.default, device.dispatch_key
+    )
+    _NPU_KEYSET = torch._C.DispatchKeySet(
+        getattr(torch._C.DispatchKey, device.dispatch_key)
+    )
+
 device = device.name
 logger = logging.getLogger(__name__)
 _ROW_SCAN_TILE_LIMIT = 16384
@@ -273,6 +290,17 @@ def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
         raise RuntimeError("cumsum is not implemented for nonempty bool outputs")
     if out is not None and (out.dtype != dtype or out.device != inp.device):
         raise RuntimeError("cumsum out must match the requested dtype and input device")
+    if _NPU_CUMSUM is not None and dtype == torch.float64 and inp.device.type == "npu":
+        result = _NPU_CUMSUM.call_boxed(
+            _NPU_KEYSET, inp, dims[0] if dims else 0, dtype=dtype
+        )
+        if result.dtype != dtype:
+            raise RuntimeError(
+                "Ascend cumsum did not preserve the requested FP64 dtype"
+            )
+        if out is None:
+            return result
+        return copy_to(prepare_out(out, original_shape, dtype, inp.device), result)
     if device == "musa" and out is None:
         if (
             dtype == inp.dtype == torch.float32

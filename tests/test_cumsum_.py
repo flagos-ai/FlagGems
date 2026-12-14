@@ -123,3 +123,25 @@ def test_cumsum_inplace_strided_double_preserves_low_bits():
     view = x[:, 1::2]
     assert flag_gems.cumsum_(view, 0) is view
     utils.gems_assert_equal(x.cpu(), expected)
+
+
+@pytest.mark.cumsum
+@pytest.mark.cumsum_out
+@pytest.mark.cumsum_
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend FP64 cumsum")
+def test_ascend_cumsum_double_registered_variants():
+    src = torch.tensor(
+        [[2**40, 0.125, -0.5], [-(2**40), -0.25, 0.125]], dtype=torch.float64
+    )
+    expected = src.cumsum(-1)
+    inp = src.to(flag_gems.device)
+    utils.gems_assert_equal(flag_gems.cumsum(inp, -1).cpu(), expected)
+    backing = torch.zeros((2, 6), dtype=src.dtype, device=flag_gems.device)
+    out = backing[:, 1::2]
+    with utils.scoped_reduction_registration("cumsum", "cumsum_out", "cumsum_"):
+        actual = torch.cumsum(inp, -1)
+        assert torch.cumsum(inp, -1, out=out) is out
+        assert inp.cumsum_(-1) is inp
+    for result in (actual, out, inp):
+        utils.gems_assert_equal(result.cpu(), expected)
+    utils.gems_assert_equal(backing[:, ::2].cpu(), torch.zeros_like(src))

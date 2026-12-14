@@ -203,6 +203,10 @@ def cumsum(inp, dim=1, *, dtype=None):
     result_dtype = reduction_dtype(inp, dtype)
     if result_dtype == torch.bool and inp.ndim and inp.numel():
         raise RuntimeError("cumsum is not implemented for nonempty bool outputs")
+    if result_dtype == torch.float64:
+        from flag_gems.ops.cumsum import cumsum_wrapper
+
+        return cumsum_wrapper(inp, dim, dtype=result_dtype)
     # Explicit dtype converts the values before scanning. For default integer
     # promotion, widen on load to avoid a full int64 input copy.
     inp = contiguous_cast(inp, dtype)
