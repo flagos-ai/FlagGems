@@ -163,7 +163,7 @@ def test_slow_conv_dilated2d_out(dtype, buffer_kind):
         ).transpose(2, 3)
         assert not out_buf.is_contiguous()
 
-    res_out = flag_gems.ops.slow_conv_dilated2d_out(
+    res_out = flag_gems.slow_conv_dilated2d_out(
         inp, weight, [3, 3], None, [1, 1], [1, 1], [2, 2], out=out_buf
     )
 
@@ -304,7 +304,7 @@ def test_slow_conv_dilated2d_unbatched(dtype):
     # unbatched destination keeps the caller's rank rather than gaining a batch
     # axis internally.
     out_buf = torch.empty((4, 6, 6), dtype=dtype, device=flag_gems.device)
-    out_res = flag_gems.ops.slow_conv_dilated2d_out(
+    out_res = flag_gems.slow_conv_dilated2d_out(
         x3, weight, [3, 3], None, [1, 1], [0, 0], [1, 1], out=out_buf
     )
     assert out_res is out_buf
@@ -427,7 +427,7 @@ def test_slow_conv_dilated2d_empty(dtype):
     assert res_out.numel() == 0
     out = torch.empty((1,), dtype=dtype, device=inp.device)
     assert (
-        flag_gems.ops.slow_conv_dilated2d_out(
+        flag_gems.slow_conv_dilated2d_out(
             inp, weight, [3, 3], None, [1, 1], [1, 1], out=out
         )
         is out

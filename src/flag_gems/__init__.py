@@ -95,6 +95,23 @@ def torch_has_aten_overload(operator, overload):
     return True
 
 
+if vendor_name in ("nvidia", "mthreads"):
+    from flag_gems.ops.quantile_pt2 import quantile_autograd as _quantile_autograd
+
+    _quantile_dispatch = ((f"Autograd{backend_info.dispatch_key}", _quantile_autograd),)
+    _quantile_config = (
+        ("quantile", quantile, None, _quantile_dispatch),
+        (
+            "quantile.scalar",
+            quantile,
+            lambda: torch_has_aten_overload("quantile", "scalar"),
+            _quantile_dispatch,
+        ),
+    )
+else:
+    _quantile_config = (("quantile", quantile),)
+
+
 _FULL_CONFIG = (
     ("__and__.Scalar", and_scalar),
     ("__and__.Tensor", and_tensor),
@@ -1824,7 +1841,7 @@ _FULL_CONFIG = (
         "igammac",
         igammac,
         None,
-        (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
+        ((f"Autograd{backend_info.dispatch_key}", torch.library.fallthrough_kernel),),
     ),
     ("igammac.out", igammac_out),
     ("igammac_", igammac_),
@@ -1832,14 +1849,14 @@ _FULL_CONFIG = (
         "im2col",
         im2col,
         None,
-        (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
+        ((f"Autograd{backend_info.dispatch_key}", torch.library.fallthrough_kernel),),
     ),
     ("index.Tensor", index),
     (
         "index_add",
         index_add,
         None,
-        (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
+        ((f"Autograd{backend_info.dispatch_key}", torch.library.fallthrough_kernel),),
     ),
     ("index_add_", index_add_),
     ("index_copy", index_copy),
@@ -1894,7 +1911,7 @@ _FULL_CONFIG = (
         "ldexp.Tensor",
         ldexp,
         None,
-        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+        ((f"Autograd{backend_info.dispatch_key}", torch.library.fallthrough_kernel),),
     ),
     ("ldexp_", ldexp_),
     ("le.Scalar", le_scalar),
@@ -1931,7 +1948,7 @@ _FULL_CONFIG = (
         "lgamma",
         lgamma,
         None,
-        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+        ((f"Autograd{backend_info.dispatch_key}", torch.library.fallthrough_kernel),),
     ),
     ("lgamma_", lgamma_),
     ("lift_fresh_copy", lift_fresh_copy),
@@ -1952,18 +1969,38 @@ _FULL_CONFIG = (
     ("linalg_eigvalsh.out", linalg_eigvalsh_out),
     ("linalg_householder_product", linalg_householder_product),
     ("linalg_inv", linalg_inv),
-    ("linalg_inv_ex", linalg_inv_ex),
+    (
+        "linalg_inv_ex",
+        linalg_inv_ex,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("linalg_ldl_factor", ldl_factor),
     ("linalg_ldl_factor_ex", ldl_factor_ex),
     ("linalg_ldl_solve", linalg_ldl_solve),
     ("linalg_lstsq", linalg_lstsq),
-    ("linalg_lu", linalg_lu),
+    (
+        "linalg_lu",
+        linalg_lu,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("linalg_lu.out", linalg_lu_out),
     ("linalg_lu_factor", linalg_lu_factor),
     ("linalg_lu_factor.out", linalg_lu_factor_out),
-    ("linalg_lu_factor_ex", linalg_lu_factor_ex),
+    (
+        "linalg_lu_factor_ex",
+        linalg_lu_factor_ex,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("linalg_lu_factor_ex.out", linalg_lu_factor_ex_out),
-    ("linalg_lu_solve", linalg_lu_solve),
+    (
+        "linalg_lu_solve",
+        linalg_lu_solve,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("linalg_matmul", linalg_matmul),
     ("linalg_matrix_exp", linalg_matrix_exp),
     ("linalg_matrix_exp.out", linalg_matrix_exp_out),
@@ -2283,7 +2320,7 @@ _FULL_CONFIG = (
     ("put", put),
     ("put.out", put_out),
     ("put_", put_),
-    ("quantile", quantile),
+    *_quantile_config,
     ("quantize_per_channel", quantize_per_channel),
     ("quantize_per_channel.out", quantize_per_channel_out),
     ("quantize_per_tensor", quantize_per_tensor),
@@ -2343,7 +2380,7 @@ _FULL_CONFIG = (
         "rad2deg",
         rad2deg,
         None,
-        (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
+        ((f"Autograd{backend_info.dispatch_key}", torch.library.fallthrough_kernel),),
     ),
     ("rad2deg_", rad2deg_),
     ("rand", rand),

@@ -15,6 +15,7 @@
 import logging
 import math
 
+import torch
 import triton
 import triton.language as tl
 
@@ -169,6 +170,8 @@ def _select_flat_block_size(numel, inner_size):
 
 
 def _launch_index_copy(out, dim, index, src):
+    index = index.contiguous()
+    src = src.contiguous()
     index_len = index.numel()
     inner_size = math.prod(out.shape[dim + 1 :])
     outer_size = math.prod(out.shape[:dim])
@@ -216,14 +219,24 @@ def _index_copy_generic(inp, dim, index, src):
     logger.debug("GEMS_ASCEND INDEX_COPY")
     dim %= inp.ndim
     out = inp.clone()
-    _launch_index_copy(out, dim, index, src)
+    if out.is_contiguous():
+        _launch_index_copy(out, dim, index, src)
+    else:
+        work = inp.contiguous()
+        _launch_index_copy(work, dim, index, src)
+        out.copy_(work)
     return out
 
 
 def _index_copy__generic(inp, dim, index, src):
     logger.debug("GEMS_ASCEND INDEX_COPY_")
     dim %= inp.ndim
-    _launch_index_copy(inp, dim, index, src)
+    if inp.is_contiguous():
+        _launch_index_copy(inp, dim, index, src)
+    else:
+        work = inp.contiguous()
+        _launch_index_copy(work, dim, index, src)
+        inp.copy_(work)
     return inp
 
 
@@ -329,6 +342,11 @@ if HAS_TENSORVIEW:
         if dim % max(inp.ndim, 1) != 0:
             return False
         if src.dtype != inp.dtype:
+            return False
+        # TensorView gather/scatter currently drops or misaligns int32 row
+        # stores on Ascend 910C. Keep int32 on the Triton path until the
+        # backend implementation provides reliable masked row stores.
+        if inp.dtype == torch.int32:
             return False
         if index.numel() != src.shape[0]:
             return False

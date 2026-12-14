@@ -23,6 +23,7 @@ from .accuracy_utils import (
     POINTWISE_SHAPES,
     SCALARS,
     gems_assert_close,
+    randint_in_range,
     ref_fmod,
     to_reference,
 )
@@ -40,6 +41,25 @@ def test_fmod_tensor(shape, dtype):
     ref_inp2 = to_reference(inp2, True)
     ref_out = ref_fmod(ref_inp1, ref_inp2)
     res_out = flag_gems.fmod_tensor(inp1, inp2)
+    gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.fmod
+@pytest.mark.fmod_tensor
+@pytest.mark.parametrize("shape", POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", BYTE_DTYPES)
+def test_fmod_tensor_byte(shape, dtype):
+    # ATen fmod accepts integer dtypes; the result is the C-style truncated
+    # remainder. Positive divisors keep CPU and CUDA references identical.
+    inp1 = randint_in_range(shape, dtype, low=1, high=100).to(flag_gems.device)
+    inp2 = randint_in_range(shape, dtype, low=1, high=7).to(flag_gems.device)
+    ref_inp1 = to_reference(inp1)
+    ref_inp2 = to_reference(inp2)
+
+    ref_out = torch.fmod(ref_inp1, ref_inp2)
+    res_out = flag_gems.fmod_tensor(inp1, inp2)
+
+    assert res_out.dtype == ref_out.dtype
     gems_assert_close(res_out, ref_out, dtype)
 
 
