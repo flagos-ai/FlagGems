@@ -55,6 +55,30 @@ def _std_map_kernel(X, Tmp_mean, Tmp_m2, N, BLOCK_N: tl.constexpr):
 
 
 @triton.jit
+def _std_merge_m2(mean, count, m2, N, ASCEND: tl.constexpr, KEEP_DIMS: tl.constexpr):
+    if ASCEND:
+        # Ascend lowers only one- and two-input reductions. Combine the same
+        # Welford partials with scalar sums, relative to a populated lane.
+        lane = tl.arange(0, mean.shape[0])
+        if KEEP_DIMS:
+            first = lane[:, None] == 0
+        else:
+            first = lane == 0
+        origin = tl.sum(tl.where(first, mean, 0.0), 0, keep_dims=True)
+        weight = count.to(mean.dtype)
+        offset = tl.where(count > 0, mean - origin, 0.0)
+        center = tl.sum(offset * (weight / N), 0, keep_dims=True)
+        # A padded lane is the identity, even if center**2 overflows.
+        delta = tl.where(count > 0, offset - center, 0.0)
+        total = tl.sum(m2 + weight * delta * delta, 0, keep_dims=KEEP_DIMS)
+    else:
+        _, _, total = tl.reduce(
+            (mean, count, m2), axis=0, combine_fn=welford_combine, keep_dims=KEEP_DIMS
+        )
+    return total
+
+
+@triton.jit
 def _std_reduce_kernel(
     Tmp_mean,
     Tmp_m2,
@@ -64,6 +88,7 @@ def _std_reduce_kernel(
     BLOCK_NUM,
     BLOCK_SIZE: tl.constexpr,
     MAP_BLOCK: tl.constexpr,
+    ASCEND: tl.constexpr,
 ):
     cdtype: tl.constexpr = (
         tl.float64 if Tmp_mean.dtype.element_ty == tl.float64 else tl.float32
@@ -80,7 +105,7 @@ def _std_reduce_kernel(
         mean_acc, count_acc, m2_acc = welford_combine(
             mean_acc, count_acc, m2_acc, mean, count, m2
         )
-    _, _, m2 = tl.reduce((mean_acc, count_acc, m2_acc), 0, welford_combine)
+    m2 = _std_merge_m2(mean_acc, count_acc, m2_acc, N, ASCEND, False)
     variance = m2 / tl.maximum(N - correction, 0.0)
     tl.store(Out, sqrt_variance(variance))
 
@@ -150,6 +175,7 @@ def _std_dim_kernel_inner(
     correction,
     TILE_N: tl.constexpr,
     ONE_TILE_PER_CTA: tl.constexpr,
+    ASCEND: tl.constexpr,
 ):
     cdtype: tl.constexpr = (
         tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
@@ -184,9 +210,7 @@ def _std_dim_kernel_inner(
             mean_acc += tl.where(mask, delta / tl.maximum(new_count, 1.0), 0.0)
             m2_acc += tl.where(mask, delta * (x - mean_acc), 0.0)
             count_acc = new_count
-        _mean, _count, m2 = tl.reduce(
-            (mean_acc, count_acc, m2_acc), axis=0, combine_fn=welford_combine
-        )
+        m2 = _std_merge_m2(mean_acc, count_acc, m2_acc, N, ASCEND, False)
 
     denom = N - correction
     var = m2 / tl.maximum(denom, 0.0)
@@ -207,6 +231,7 @@ def _std_dim_kernel_non_inner(
     TILE_N: tl.constexpr,
     TILE_K: tl.constexpr,
     ONE_TILE_PER_CTA: tl.constexpr,
+    ASCEND: tl.constexpr,
 ):
     cdtype: tl.constexpr = (
         tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
@@ -242,12 +267,7 @@ def _std_dim_kernel_non_inner(
             mean_acc += tl.where(mask, delta / tl.maximum(new_count, 1.0), 0.0)
             m2_acc += tl.where(mask, delta * (x - mean_acc), 0.0)
             count_acc = new_count
-        _mean, _count, m2 = tl.reduce(
-            (mean_acc, count_acc, m2_acc),
-            axis=0,
-            combine_fn=welford_combine,
-            keep_dims=True,
-        )
+        m2 = _std_merge_m2(mean_acc, count_acc, m2_acc, N, ASCEND, True)
 
     denom = N - correction
     var = m2 / tl.maximum(denom, 0.0)
@@ -278,6 +298,7 @@ def std(x, dim=None, *, correction=None, keepdim=False):
     if N == 0:
         return fill_scalar_(out, float("nan"))
     x = contiguous_cast(x)
+    ascend = x.device.type == "npu"
     with torch_device_fn.device(x.device):
         if len(dims) == x.ndim:
             block = 1024
@@ -295,6 +316,7 @@ def std(x, dim=None, *, correction=None, keepdim=False):
                 chunks,
                 min(1024, triton.next_power_of_2(chunks)),
                 block,
+                ASCEND=ascend,
             )
         elif len(dims) == 1:
             d = dims[0]
@@ -305,10 +327,14 @@ def std(x, dim=None, *, correction=None, keepdim=False):
             for size in x.shape[d + 1 :]:
                 K *= size
             if K == 1:
-                _std_dim_kernel_inner[(M,)](out, x, M, N, effective_correction)
+                _std_dim_kernel_inner[(M,)](
+                    out, x, M, N, effective_correction, ASCEND=ascend
+                )
             else:
                 grid = lambda meta: (M, triton.cdiv(K, meta["TILE_K"]))
-                _std_dim_kernel_non_inner[grid](out, x, M, N, K, effective_correction)
+                _std_dim_kernel_non_inner[grid](
+                    out, x, M, N, K, effective_correction, ASCEND=ascend
+                )
         else:
             x = compress_dims(x, dims)
             M = out.numel()
