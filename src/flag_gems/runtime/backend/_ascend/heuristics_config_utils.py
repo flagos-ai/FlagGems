@@ -16,7 +16,7 @@ import triton
 
 
 def argmax_heur_block_m(args):
-    return 16
+    return 8 if args["K"] > 1 else 16
 
 
 def argmax_heur_block_n(args):
