@@ -1093,6 +1093,7 @@ if _TLE_GPU_OK:
         NS: tl.constexpr,
         DTYPE: tl.constexpr,
         NEED_PAD: tl.constexpr,
+        TAIL: tl.constexpr = 0,
         SQ_ONLY: tl.constexpr = False,
         SQUARE: tl.constexpr = True,
         C_DTYPE: tl.constexpr = None,
@@ -1131,7 +1132,12 @@ if _TLE_GPU_OK:
             # by the clamped copy, so zero the buffer first (stale LM bytes
             # would otherwise be double-counted) and re-accumulate.
             tl.store(a_ptrs, tl.zeros([XBLOCK, YBLOCK], DTYPE))
-            tle.gpu.copy(a_desc, a_lmem, [XBLOCK, YBLOCK], [row_off, n_full])
+            if TAIL > 0:
+                # Never describe a tile wider than what is left of the row: a
+                # build that does not clamp a partial transfer faults the device.
+                tle.gpu.copy(a_desc, a_lmem, [XBLOCK, TAIL], [row_off, n_full])
+            else:
+                tle.gpu.copy(a_desc, a_lmem, [XBLOCK, YBLOCK], [row_off, n_full])
             v = tl.load(a_ptrs).to(tl.float32)
             if SQUARE:
                 v = v * v
@@ -1194,6 +1200,12 @@ def _tle_norm_plan(m, n, dtype):
     return (xb, yb, 2)
 
 
+def _tle_tail(n, block):
+    """Power-of-two floor of the tile remainder, or 0 when it divides evenly."""
+    r = n % block
+    return 1 << (r.bit_length() - 1) if r else 0
+
+
 def _tle_norm_launch(x, m, n, xb, yb, ns, dtype):
     """Full-precision row norms of the logical (m, n) view of `x` via the tle
     kernel; returns a (m,) tensor. The grid is padded to a multiple of XBLOCK
@@ -1209,6 +1221,7 @@ def _tle_norm_launch(x, m, n, xb, yb, ns, dtype):
         ns,
         _TLE_NORM_DTYPE[dtype],
         n % yb != 0,
+        TAIL=_tle_tail(n, yb),
         isCloseCoreTiling=False,
     )
     return out[:m]
@@ -1268,8 +1281,7 @@ def _tle_flat(x, out, dtype):
             2,
             _TLE_NORM_DTYPE[dtype],
             n % yb != 0,
-            False,
-            True,
+            TAIL=_tle_tail(n, yb),
             C_DTYPE=_TLE_NORM_DTYPE[dtype],
             isCloseCoreTiling=False,
         )
@@ -1330,7 +1342,8 @@ def _tle_flat(x, out, dtype):
         ns,
         _TLE_NORM_DTYPE[dtype],
         ncols % yb != 0,
-        True,
+        TAIL=_tle_tail(ncols, yb),
+        SQ_ONLY=True,
         isCloseCoreTiling=False,
     )
     if r:
@@ -1354,7 +1367,8 @@ def _tle_flat(x, out, dtype):
             2,
             _TLE_NORM_DTYPE[dtype],
             r % yb_t != 0,
-            True,
+            TAIL=_tle_tail(r, yb_t),
+            SQ_ONLY=True,
             isCloseCoreTiling=False,
         )
     # phase 2: scalarise f32 sq straight into `out` (XBLOCK=1 so no row
@@ -1391,8 +1405,8 @@ def _tle_flat(x, out, dtype):
         2,
         tl.float32,
         m2 % yb2 != 0,
-        False,
-        False,
+        TAIL=_tle_tail(m2, yb2),
+        SQUARE=False,
         C_DTYPE=_TLE_NORM_DTYPE[dtype],
         isCloseCoreTiling=False,
     )
