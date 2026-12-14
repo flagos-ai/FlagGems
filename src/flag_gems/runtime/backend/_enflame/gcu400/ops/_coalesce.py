@@ -608,9 +608,9 @@ def _coalesce(self: torch.Tensor, *, out: torch.Tensor = None) -> torch.Tensor:
     written into the caller buffer and that object is returned.
     """
     if out is None:
-        logger.debug("GEMS_ENFLAME _COALESCE")
+        logger.debug("GEMS_ENFLAME_GCU400 _COALESCE")
         return _coalesce_impl(self)
-    logger.debug("GEMS_ENFLAME _COALESCE_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 _COALESCE_OUT")
     return _coalesce_impl(self, out=out)
 
 

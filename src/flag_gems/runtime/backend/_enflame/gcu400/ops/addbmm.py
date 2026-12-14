@@ -188,7 +188,7 @@ def _addbmm_impl(bias, batch1, batch2, beta=1.0, alpha=1.0):
 
 
 def addbmm_(bias, batch1, batch2, beta=1.0, alpha=1.0):
-    logger.debug("GEMS_ENFLAME ADDBMM_")
+    logger.debug("GEMS_ENFLAME_GCU400 ADDBMM_")
 
     assert batch1.ndim == 3 and batch2.ndim == 3, "batch1 and batch2 must be 3D"
     assert bias.ndim == 2, "bias must be 2D"
@@ -505,6 +505,7 @@ class AddbmmFunction(torch.autograd.Function):
 
 
 def addbmm(bias, batch1, batch2, beta=1.0, alpha=1.0):
+    logger.debug("GEMS_ENFLAME_GCU400 ADDBMM")
     if torch.is_grad_enabled() and (
         bias.requires_grad or batch1.requires_grad or batch2.requires_grad
     ):

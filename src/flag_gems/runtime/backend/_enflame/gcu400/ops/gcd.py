@@ -228,7 +228,7 @@ def _launch_gcd(lhs, rhs, out):
 
 
 def gcd(self, other, *, out=None):
-    logger.debug("GEMS_ENFLAME GCD")
+    logger.debug("GEMS_ENFLAME_GCU400 GCD")
     lhs, rhs, promoted_dtype = _materialize_inputs(self, other)
     # The kernel is the only producer of the values, so a contiguous `out` of
     # the promoted dtype can be written in place: no staging buffer and no

@@ -325,7 +325,7 @@ class SgnAutogradFunction(torch.autograd.Function):
 
 
 def sgn(x: torch.Tensor):
-    logger.debug("GEMS_ENFLAME SGN")
+    logger.debug("GEMS_ENFLAME_GCU400 SGN")
     if torch.is_grad_enabled() and x.requires_grad:
         return SgnAutogradFunction.apply(x)
     out = torch.empty_like(x)

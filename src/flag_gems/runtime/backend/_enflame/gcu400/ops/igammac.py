@@ -1115,7 +1115,7 @@ class IgammacFunction(torch.autograd.Function):
 
 
 def igammac(a: torch.Tensor, x: torch.Tensor, *, out: torch.Tensor = None):
-    logger.debug("GEMS_ENFLAME IGAMMAC")
+    logger.debug("GEMS_ENFLAME_GCU400 IGAMMAC")
     if out is not None:
         return _igammac_forward(a, x, out=out)
     return IgammacFunction.apply(a, x)

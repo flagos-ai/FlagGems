@@ -189,7 +189,7 @@ def indices_copy_impl(self, out=None, *, caller_out=False):
 
 def indices_copy(self: torch.Tensor) -> torch.Tensor:
     """``aten::indices_copy``: fresh copy of a sparse COO tensor's indices."""
-    logger.debug("GEMS_ENFLAME INDICES_COPY")
+    logger.debug("GEMS_ENFLAME_GCU400 INDICES_COPY")
     if not isinstance(self, torch.Tensor) or self.layout != torch.sparse_coo:
         raise RuntimeError(
             "indices_copy only supports sparse coordinate (coo) tensors, "

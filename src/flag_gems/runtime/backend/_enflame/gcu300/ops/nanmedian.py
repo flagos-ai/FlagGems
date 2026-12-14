@@ -1364,7 +1364,7 @@ def _nanmedian_flat_impl(inp, out=None):
 
 
 def nanmedian(inp):
-    logger.debug("GEMS_ENFLAME NANMEDIAN")
+    logger.debug("GEMS_ENFLAME_GCU300 NANMEDIAN")
     _check_supported_dtype(inp)
     return _nanmedian_flat_impl(inp)
 
