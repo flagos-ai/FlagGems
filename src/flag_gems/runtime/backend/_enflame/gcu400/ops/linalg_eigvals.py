@@ -45,7 +45,7 @@ def linalg_eigvals(A):
     decomposes towards the eigenvalue kernels, so this entry makes the routing
     explicit instead of depending on the decomposition staying in place.
     """
-    logger.debug("GEMS_ENFLAME LINALG_EIGVALS")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_EIGVALS")
     return _linalg_eigvals(A)
 
 

@@ -113,6 +113,9 @@ def index_put_(inp, indices, values, accumulate=False):
 
 
 def _index_put_prepared(inp, view, axes, tensors, values, accumulate):
+    # Avoid allocating an accumulation workspace for an empty selection.
+    if values.numel() == 0:
+        return inp
     # Wider atomic workspaces cover storage dtypes without portable atomics.
     dtype = view.dtype
     workspace_dtype = None

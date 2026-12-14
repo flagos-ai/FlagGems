@@ -120,7 +120,7 @@ def erfc(x):
 
 
 def special_erfc(x):
-    logger.debug("GEMS_ENFLAME SPECIAL_ERFC")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_ERFC")
     inp = _erfc_input(x)
     return _launch(inp, torch.empty_like(inp))
 

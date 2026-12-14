@@ -310,7 +310,7 @@ def _ge_scalar_launch(A, out, n, scalar):
 
 
 def ge(A, B):
-    logger.debug("GEMS_ENFLAME GE")
+    logger.debug("GEMS_ENFLAME_GCU400 GE")
     if (
         A.dtype == B.dtype
         and A.dtype in _FLOAT_DTYPES

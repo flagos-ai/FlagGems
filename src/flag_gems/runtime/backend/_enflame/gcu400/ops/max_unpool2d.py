@@ -180,7 +180,7 @@ class MaxUnpool2dFunction(torch.autograd.Function):
 
 
 def max_unpool2d(pooled: torch.Tensor, indices: torch.Tensor, output_size: list):
-    logger.debug("GEMS_ENFLAME MAX_UNPOOL2D")
+    logger.debug("GEMS_ENFLAME_GCU400 MAX_UNPOOL2D")
 
     # 3D (unbatched) inputs share the batched kernel through an unsqueeze; the
     # autograd dispatch below must see the batched form so the saved shape and

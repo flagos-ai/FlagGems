@@ -178,7 +178,7 @@ def special_logit(input, eps=None, out=None):
     Returns:
         Tensor with logit values
     """
-    logger.debug("GEMS_ENFLAME SPECIAL_LOGIT")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_LOGIT")
     return _special_logit_impl(input, eps=eps, out=out)
 
 

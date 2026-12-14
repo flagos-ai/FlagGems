@@ -78,7 +78,7 @@ def _lt_scalar_inplace_kernel(A, N, Y, BLOCK: tl.constexpr, EVEN: tl.constexpr):
 
 
 def lt_(A, B):
-    logger.debug("GEMS_ENFLAME LT_")
+    logger.debug("GEMS_ENFLAME_GCU400 LT_")
     if (
         A.device == B.device
         and A.dtype == B.dtype

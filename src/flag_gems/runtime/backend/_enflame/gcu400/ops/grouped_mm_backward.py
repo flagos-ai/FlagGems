@@ -279,7 +279,7 @@ def grouped_mm_backward(grad_output, mat1, mat2, offs=None):
     Returns:
         ``(grad_mat1, grad_mat2)`` with the shapes of ``mat1`` / ``mat2``.
     """
-    logger.debug("GEMS_ENFLAME GROUPED_MM_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 GROUPED_MM_BACKWARD")
     if grad_output.dtype != torch.bfloat16:
         raise ValueError("grouped_mm_backward only supports bfloat16 inputs")
     if offs is None:

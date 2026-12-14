@@ -1636,7 +1636,7 @@ class _MedianDimFn(torch.autograd.Function):
 
 
 def median(inp):
-    logger.debug("GEMS_ENFLAME MEDIAN")
+    logger.debug("GEMS_ENFLAME_GCU400 MEDIAN")
     if torch.is_grad_enabled() and inp.requires_grad:
         return _MedianGlobal.apply(inp)
     return _median_flat(inp)

@@ -25,9 +25,13 @@ Large tensors use one persistent per-tensor launch (grid capped at the backend
 grid limit). Non-contiguous tensors use a generic up-to-8D strided kernel.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_SLOTS = 8
 _MAX_GRID = 65535
@@ -504,6 +508,7 @@ def _run(self, scalars):
 
 def foreach_sub_scalar_list(*args, **kwargs):
     """Entry point: run(self, scalars) -> list[Tensor]."""
+    logger.debug("GEMS_ASCEND FOREACH_SUB_SCALAR_LIST")
     if kwargs:
         self = kwargs.pop("self", None)
         scalars = kwargs.pop("scalars", None)
