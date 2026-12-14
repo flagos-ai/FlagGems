@@ -17,7 +17,6 @@ import torch
 
 import flag_gems
 from flag_gems import bmm_w8a8_fp8
-from flag_gems.ops.bmm import bmm_out as triton_bmm_out
 
 from . import base, consts
 
@@ -36,9 +35,10 @@ def _input_fn(b, m, n, k, dtype, device, b_column_major):
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
 )
-def test_bmm(monkeypatch):
+def test_bmm():
     bench = base.BlasBenchmark(
         op_name="bmm",
+        hygon_native_cache_flush=True,
         input_fn=_input_fn,
         torch_op=torch.bmm,
         dtypes=consts.FP16_BF16_DTYPES,
@@ -178,7 +178,7 @@ def _quantize_b_fp8_per_nk_block(B, block_n=128, block_k=128):
 def _triton_bmm_bf16_block_scale_baseline(
     A, B, A_fp8, B_fp8, A_scale, B_scale, out, block_m, block_n, block_k
 ):
-    return triton_bmm_out(A, B, out)
+    return flag_gems.bmm_out(A, B, out)
 
 
 def _gems_bmm_w8a8_fp8(

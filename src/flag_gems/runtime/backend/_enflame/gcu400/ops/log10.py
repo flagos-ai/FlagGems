@@ -193,7 +193,7 @@ class _Log10Function(torch.autograd.Function):
 
 
 def log10(A):
-    logger.debug("GEMS_ENFLAME LOG10")
+    logger.debug("GEMS_ENFLAME_GCU400 LOG10")
     if torch.is_grad_enabled() and A.requires_grad and A.is_floating_point():
         return _Log10Function.apply(A)
     contiguous_input = A if A.is_contiguous() else A.contiguous()
@@ -204,7 +204,7 @@ def log10(A):
 
 
 def log10_(A):
-    logger.debug("GEMS_ENFLAME LOG10_")
+    logger.debug("GEMS_ENFLAME_GCU400 LOG10_")
     if A.is_contiguous():
         return _launch_log10(A, A)
     # Non-contiguous in-place inputs compute on a linear copy first, then write back by the original stride.
@@ -215,7 +215,7 @@ def log10_(A):
 
 
 def log10_out(A, out):
-    logger.debug("GEMS_ENFLAME LOG10_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 LOG10_OUT")
     contiguous_input = A if A.is_contiguous() else A.contiguous()
     if out.is_contiguous():
         return _launch_log10(contiguous_input, out)

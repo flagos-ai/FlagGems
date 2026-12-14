@@ -37,11 +37,15 @@ All accumulation is fp32 with a single fp32 division by the window volume and a
 cast to the output dtype, matching ATen's opmath behaviour.
 """
 
+import logging
+
 import torch
 import torch_npu  # noqa: F401  (must be imported before triton in this env)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------- helpers
 
@@ -270,6 +274,7 @@ def _normalize_output_size(output_size, spatial):
 
 
 def adaptive_avg_pool3d_out(self, output_size=None, out=None, *args, **kwargs):
+    logger.debug("GEMS_ASCEND ADAPTIVE_AVG_POOL3D_OUT")
     x = self
     if output_size is None:
         output_size = kwargs.pop("output_size", None)

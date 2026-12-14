@@ -143,7 +143,7 @@ def _choose_block(spatial_size, dtype):
 
 
 def feature_alpha_dropout(input, p=0.5, train=True):
-    logger.debug("GEMS_ENFLAME FEATURE_ALPHA_DROPOUT")
+    logger.debug("GEMS_ENFLAME_GCU400 FEATURE_ALPHA_DROPOUT")
 
     if not (0.0 <= p <= 1.0):
         raise RuntimeError(
