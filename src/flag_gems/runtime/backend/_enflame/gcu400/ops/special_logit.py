@@ -80,25 +80,24 @@ def special_logit_flat_kernel(
 
 
 def _choose_block(n_elements, itemsize):
-    # 1R1W pointwise ladder validated on this kernel family (sigmoid/square):
-    # tiny shapes want the exact next_pow2 tile; 2-byte large shapes peak at
-    # 131072 (fp16 536M), 4-byte mid shapes at 32768 and 536M at 65536.
+    # 1R1W pointwise ladder validated on this kernel family (sigmoid/square).
     # 2026-11-16: tiny rung caps the tile at 1024 so the tail spreads over
     # several CTAs instead of one serial CTA (4096 fp16 4.07 -> 3.70 us,
     # fp32 4.67 -> 3.71 us, do_bench kernel mode).
     if n_elements <= 8192:
         return max(256, min(triton.next_power_of_2(n_elements), 1024))
-    if n_elements <= 65536:
-        return 8192
-    if n_elements <= 524288:
-        return 32768
-    if itemsize <= 2:
-        return 131072 if n_elements > (1 << 28) else 65536
-    return 32768 if n_elements <= (1 << 25) else 65536
+    # Log throughput, not HBM, caps logit; small tiles with 8 warps limit per-thread serialization.
+    return 4096 if itemsize == 4 else 8192
+
+
+def _choose_warps(n_elements, itemsize):
+    return 8 if n_elements > 8192 else 2
 
 
 def _launch_flat(input, result, n_elements, eps):
-    BLOCK = _choose_block(n_elements, input.element_size())
+    itemsize = input.element_size()
+    BLOCK = _choose_block(n_elements, itemsize)
+    num_warps = _choose_warps(n_elements, itemsize)
     if triton.cdiv(n_elements, BLOCK) * BLOCK > INT32_MAX:
         return False
     grid_size = min(triton.cdiv(n_elements, BLOCK), NUM_SIPS * 2)
@@ -116,7 +115,7 @@ def _launch_flat(input, result, n_elements, eps):
                     HAS_EPS=(eps is not None),
                     IS_16BIT=(input.element_size() <= 2),
                     BLOCK=BLOCK,
-                    num_warps=2,
+                    num_warps=num_warps,
                 )
             return True
         except Exception as exc:

@@ -59,7 +59,7 @@ _LONG_ROW_L = 256
 
 # Sweep knob: a probe may emulate a persistent-style capped launch by
 # overriding this module global through the registered function's __globals__.
-_GRID_CAP = _GRID_LIMIT
+_GRID_CAP = 48
 
 
 def max_pool1d_output_size(
@@ -230,9 +230,9 @@ def _select_launch_config(nc_total, out_l, target_elems=None):
 
     BLOCK_L covers out_l in as few power-of-two chunks as possible (capped at
     _MAX_BLOCK_L); ROWS then grows the per-program tile toward target_elems
-    (2048 for long rows, 4096 otherwise - the 2026-11-19 GCU400 sweep winners
-    for every core bench shape), and keeps growing until the flat tile grid
-    fits the 65535 hard limit.
+    (sectioned by row length and tile width - the 2026-11-19 GCU400 sweep
+    winners for every core bench shape), and keeps growing until the flat tile
+    grid fits the 65535 hard limit.
     """
     block_l = _MIN_BLOCK_L
     while block_l < out_l and block_l < _MAX_BLOCK_L:
@@ -240,15 +240,17 @@ def _select_launch_config(nc_total, out_l, target_elems=None):
     l_blocks = triton.cdiv(out_l, block_l)
 
     if target_elems is None:
-        target_elems = 2048 if out_l >= _LONG_ROW_L else 4096
+        if out_l >= _LONG_ROW_L:
+            target_elems = 4096 if block_l >= 512 else 2048
+        else:
+            target_elems = 4096
     rows = max(1, target_elems // block_l)
     while triton.cdiv(nc_total, rows) * l_blocks > _GRID_LIMIT and rows < _MAX_ROWS:
         rows *= 2
 
-    # Long rows are occupancy bound: the 2048-element tile needs several warps
-    # to keep the 3-tap loads in flight. Short rows run on small grids where the
-    # single-warp CTA still wins (see the module header note).
-    num_warps = 4 if out_l >= _LONG_ROW_L else 1
+    # Warp count follows tile width: a 1024-wide block needs 4 warps to keep
+    # its 3-tap loads in flight, while narrower blocks plateau at 1-2.
+    num_warps = 4 if block_l >= 1024 else (1 if 128 <= out_l < 256 else 2)
     return block_l, rows, l_blocks, num_warps
 
 

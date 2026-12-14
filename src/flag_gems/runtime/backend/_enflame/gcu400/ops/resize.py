@@ -46,7 +46,7 @@ _FIXED_CTAS = 48  # enflame codegen max_grid_size[0]
 _TINY_N = 4096
 _SMALL_N = 1 << 20
 _LARGE_N = 1 << 26
-_LARGE_TILE_BYTES = 512 * 1024
+_LARGE_TILE_BYTES = 256 * 1024
 _MEDIUM_TILE_BYTES = 256 * 1024
 _SMALL_TILE_BYTES = 32 * 1024
 _MEDIUM_WIDE_TILE_BYTES = 64 * 1024
@@ -91,7 +91,7 @@ def _pick_launch(n, element_size):
     if element_size == 4:
         # Medium fp32 band: 8-byte lanes keep the DMA queue full.
         return 8, _MEDIUM_WIDE_TILE_BYTES, 4
-    return element_size, _MEDIUM_TILE_BYTES, 2
+    return 4, _MEDIUM_TILE_BYTES, 4
 
 
 def _widen(t, view_bytes):
@@ -152,6 +152,25 @@ def resize(inp: torch.Tensor, size, memory_format=None):
     # native aten::resize semantics: linear raw-storage prefix copy of
     # min(numel) elements into a freshly allocated contiguous tensor.
     n = n_out if n_out < n_in else n_in
+    # Tiny contiguous copies are host-launch bound; one masked single-CTA tile
+    # avoids per-call band-selection overhead.
+    if (
+        n <= _TINY_N
+        and inp.is_contiguous()
+        and out.is_contiguous()
+        and inp.element_size() == out.element_size()
+    ):
+        _resize_copy_kernel[(1, 1, 1)](
+            inp,
+            out,
+            n,
+            1,
+            BLOCK=_TINY_TILE,
+            MASKED=n < _TINY_TILE,
+            IDX64=False,
+            num_warps=4,
+        )
+        return out
     with torch_device_fn.device(inp.device):
         _launch_copy(inp, out, n)
     return out
