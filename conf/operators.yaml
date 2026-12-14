@@ -23762,7 +23762,7 @@ ops:
   description: Backward of to_sparse. The forward re-wraps the payload in a sparse layout, so the
     gradient flows back to the input unchanged.
   for:
-  - to_sparse
+  - to_sparse_backward
   labels:
   - aten
   - KernelGen

@@ -23,7 +23,7 @@ from . import accuracy_utils as utils
 @pytest.mark.to_sparse_backward
 @pytest.mark.parametrize("shape", [(4, 8), (2, 3, 5)])
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
-def test_to_sparse_backward(shape, dtype):
+def test_to_sparse_backward_sparse_grad(shape, dtype):
     input = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     sparse = input.to_sparse()
 
@@ -45,3 +45,15 @@ def test_to_sparse_backward(shape, dtype):
     ref = ref_sparse.to_dense()
     utils.gems_assert_close(res, ref, dtype)
     assert res.shape == input.shape
+
+
+@pytest.mark.to_sparse_backward
+@pytest.mark.parametrize("shape", [(4, 8), (2, 3, 5)])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_to_sparse_backward_dense_grad(shape, dtype):
+    input = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    grad = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+
+    res = flag_gems.to_sparse_backward(grad, input)
+    assert res is not grad
+    utils.gems_assert_close(res, grad, dtype)
