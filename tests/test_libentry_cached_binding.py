@@ -312,6 +312,16 @@ def test_cold_launch_uses_generic_path(entry):
     assert not entry._launch_plans
 
 
+def test_cache_miss_fallback_does_not_bind_provisional_launch(entry):
+    args, kwargs = (torch.ones(8), 8), {"grid": (1,)}
+    probe = Kernel()
+    entry._cache_miss_fallback = lambda *_: (probe, {"BLOCK": 4})
+    assert entry.run(*args, **kwargs) == (probe, {"BLOCK": 4})
+    assert not any(entry.kernel_cache)
+    assert not entry._cpu_cache
+    assert not entry._launch_plans
+
+
 def test_cached_binding_preserves_custom_specialization_key(entry, monkeypatch):
     original_key = entry.key
     monkeypatch.setattr(

@@ -81,6 +81,29 @@ def test_libentry_uses_platform_appropriate_lock():
     assert type(softmax_kernel_inner.lock) is expected_lock_type
 
 
+def test_replay_refinement_remeasures_close_winners_and_restores_state():
+    tuner = object.__new__(LibTuner)
+    original_bench, final_bench = object(), object()
+    original_metas = {"screened": True}
+    tuner.do_bench = original_bench
+    tuner.seen_tuned_metas = original_metas
+    tuner._replay_final = SimpleNamespace(benchmark=final_bench)
+    tested = []
+
+    def bench(config):
+        assert tuner.do_bench is final_bench
+        assert not tuner.seen_tuned_metas
+        tested.append(config)
+        return ({"screen": 1.1, "refined": 0.9}[config],)
+
+    tuner._bench = bench
+    timings = {"screen": [1], "refined": [1.02], "slow": [1.2]}
+    assert tuner._refine_replay("screen", timings, (), {}) == "refined"
+    assert tested == ["screen", "refined"]
+    assert tuner.do_bench is original_bench
+    assert tuner.seen_tuned_metas is original_metas
+
+
 # not_raises is copied from https://gist.github.com/oisinmulvihill/45c14271fad7794a4a52516ecb784e69
 @contextmanager
 def not_raises(ExpectedException):
