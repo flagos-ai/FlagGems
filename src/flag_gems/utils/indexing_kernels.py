@@ -222,8 +222,12 @@ def launch_index(base, axes, indices, other, mode="gather", negative=True):
         _check_kunlun_indices(base, axes, indices, negative)
     if base.device.type == "npu" and mode in ("put", "add") and not any(other.stride()):
         if n <= 256:
-            # Give a partial scatter tile a dense vector, not a scalar load
-            # attached to an indirect store. Keep the value on device.
+            from flag_gems.runtime.backend._ascend.indexing import (
+                _try_scalar_membership,
+            )
+
+            if _try_scalar_membership(base, axes, indices, other, mode, negative):
+                return other
             other = other.contiguous()
         else:
             # Larger broadcasts stay O(1) in auxiliary storage.

@@ -711,3 +711,21 @@ def test_index_put_mask_partial_tile(size, accumulate):
     result = flag_gems.index_put_(dst, indices, src, accumulate)
     assert result is dst
     utils.gems_assert_equal(result.cpu(), expected)
+
+
+@pytest.mark.index_put
+@pytest.mark.index_put_
+def test_index_put_repeated_scalar_accumulate():
+    x = torch.arange(24, dtype=torch.float32).reshape(3, 4, 2)
+    axes = (torch.tensor([0, 1, -3]), torch.tensor([2, 1, 2]))
+    value = torch.tensor(1.5)
+    expected = torch.index_put(x, axes, value, accumulate=True)
+    dst = x.to(flag_gems.device).clone()
+    indices = [axis.to(dst.device) for axis in axes]
+    scalar = value.to(dst.device)
+    got = flag_gems.index_put(dst, indices, scalar, accumulate=True)
+    utils.gems_assert_equal(got.cpu(), expected)
+    utils.gems_assert_equal(dst.cpu(), x)
+    result = flag_gems.index_put_(dst, indices, scalar, accumulate=True)
+    assert result is dst
+    utils.gems_assert_equal(result.cpu(), expected)
