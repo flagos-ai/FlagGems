@@ -156,7 +156,7 @@ def _launch_flat(x, out, threshold, value):
 
 
 def threshold(self, threshold, value):
-    logger.debug("GEMS_ENFLAME THRESHOLD")
+    logger.debug("GEMS_ENFLAME_GCU400 THRESHOLD")
     if (
         self.is_contiguous()
         and self.dtype in _FLOAT_DTYPES

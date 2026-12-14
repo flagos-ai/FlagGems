@@ -1017,7 +1017,7 @@ def upsample_bilinear2d_backward(
     *,
     grad_input=None,
 ):
-    logger.debug("GEMS_ENFLAME UPSAMPLE_BILINEAR2D_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 UPSAMPLE_BILINEAR2D_BACKWARD")
     if len(output_size) != 2 or len(input_size) != 4:
         raise RuntimeError(
             "output_size must have 2 elements and input_size must have 4 elements"

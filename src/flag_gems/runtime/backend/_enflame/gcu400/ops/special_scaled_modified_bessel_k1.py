@@ -294,7 +294,7 @@ def _launch_special_scaled_modified_bessel_k1(out: torch.Tensor, x: torch.Tensor
 
 
 def special_scaled_modified_bessel_k1(x: torch.Tensor):
-    logger.debug("GEMS_ENFLAME SPECIAL_SCALED_MODIFIED_BESSEL_K1")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_SCALED_MODIFIED_BESSEL_K1")
     if x.device.type != flag_gems.device:
         raise ValueError(
             "special_scaled_modified_bessel_k1: input tensor must be on CUDA device"

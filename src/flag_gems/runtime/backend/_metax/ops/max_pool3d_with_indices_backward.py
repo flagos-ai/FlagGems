@@ -154,6 +154,7 @@ def _maxpool3d_bwd_gather(
 def max_pool3d_with_indices_backward(
     grad_output, self, kernel_size, stride, padding, dilation, ceil_mode, indices
 ):
+    logger.debug("GEMS_METAX MAX_POOL3D_WITH_INDICES_BACKWARD")
     k = _triple(kernel_size)
     s = _triple(stride)
     p = _triple(padding)
