@@ -1149,7 +1149,7 @@ def slow_conv_dilated2d(
     out=None,
 ):
     """Compute ``slow_conv_dilated2d``; see ``_run`` for the argument defaults."""
-    logger.debug("GEMS_ENFLAME SLOW_CONV_DILATED2D")
+    logger.debug("GEMS_ENFLAME_GCU400 SLOW_CONV_DILATED2D")
     return _run(self, weight, kernel_size, bias, stride, padding, dilation, out)
 
 

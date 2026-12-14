@@ -337,7 +337,7 @@ def _run(x, n, out=None):
 
 
 def special_chebyshev_polynomial_w(x, n):
-    logger.debug("GEMS_ENFLAME SPECIAL_CHEBYSHEV_POLYNOMIAL_W")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_CHEBYSHEV_POLYNOMIAL_W")
     return _run(x, n)
 
 

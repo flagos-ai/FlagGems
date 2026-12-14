@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 import math
 
 import torch
@@ -19,6 +20,8 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+
+logger = logging.getLogger(__name__)
 
 
 def contiguous_strides(shape):
@@ -97,6 +100,7 @@ def _sort_scatter_kernel(
 
 
 def sort_backward(grad_output, indices, dim=-1):
+    logger.debug("GEMS_ENFLAME_GCU400 SORT_BACKWARD")
     if grad_output.shape != indices.shape:
         raise RuntimeError("sort gradient and indices shapes differ")
     if indices.dtype not in (torch.int64, torch.int32):

@@ -155,7 +155,7 @@ def _launch_sinh_flat(inp, out, N_total, itemsize, dtype):
 
 
 def sinh(A):
-    logger.debug("GEMS_ENFLAME SINH")
+    logger.debug("GEMS_ENFLAME_GCU400 SINH")
     if A.dtype not in (torch.float16, torch.bfloat16, torch.float32):
         return sinh_kernel(A)
     inp = A if A.is_contiguous() else A.contiguous()
@@ -169,7 +169,7 @@ def sinh(A):
 
 
 def sinh_(A):
-    logger.debug("GEMS_ENFLAME SINH_")
+    logger.debug("GEMS_ENFLAME_GCU400 SINH_")
     if A.dtype not in (torch.float16, torch.bfloat16, torch.float32):
         sinh_kernel(A, out0=A)
         return A

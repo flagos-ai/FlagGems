@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 2048
 _S2_BLOCK = 1024
@@ -661,6 +665,7 @@ def _run_group(dev, dt, ot, items, tl_dt, tl_ot, mode, ident, other, dummy):
 
 
 def foreach_max(self):
+    logger.debug("GEMS_METAX FOREACH_MAX")
     if isinstance(self, torch.Tensor):
         tensors = [self]
     else:

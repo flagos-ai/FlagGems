@@ -166,7 +166,7 @@ def _eq_inplace_run(A, B):
 
 
 def eq_(A, B):
-    logger.debug("GEMS_ENFLAME EQ_")
+    logger.debug("GEMS_ENFLAME_GCU400 EQ_")
     if A.device != B.device:
         B = B.to(A.device)
     if (
