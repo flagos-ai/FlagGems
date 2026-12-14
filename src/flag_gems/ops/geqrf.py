@@ -228,6 +228,7 @@ def _geqrf_forward(A):
             f"got dtype={A.dtype}"
         )
 
+    A = _geqrf_contiguous(A)
     shape = A.shape
     m, n = shape[-2], shape[-1]
     k = m if m < n else n
@@ -279,192 +280,197 @@ def _geqrf_forward(A):
     if A.dim() == 2:
         a = w[0].transpose(-1, -2)
     else:
-        a = w.transpose(-1, -2)
+        a = w.reshape((*shape[:-2], n, m)).transpose(-1, -2)
     return a, tau, A
 
 
-def _geqrf_bwd_single(A_b, GA_b, Gtau_b):
-    """Exact adjoint of one 2-D packed QR factorisation.
+@libentry()
+@triton.jit
+def _geqrf_copy_kernel(
+    X,
+    Y,
+    NUMEL: tl.constexpr,
+    SHAPE: tl.constexpr,
+    STRIDES: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    rem = idx
+    offset = tl.full((BLOCK,), 0, tl.int64)
+    for axis in tl.static_range(len(SHAPE) - 1, -1, -1):
+        offset += (rem % SHAPE[axis]) * STRIDES[axis]
+        rem = rem // SHAPE[axis]
+    tl.store(Y + idx, tl.load(X + offset, idx < NUMEL, other=0), idx < NUMEL)
 
-    Walks the Householder recursion in reverse.  Per step ``j`` the block
-    ``B = A_b[j:, j:]`` evolves as (LAPACK dlarfg)::
 
-        x = B[:, 0]; alpha = x[0]; x2 = sum(x[1:]^2)
-        beta  = -sgn(alpha) * ||x||      (or alpha if x2 == 0)
-        tau   = (beta - alpha) / beta    (or 0)
-        v     = [1, x[1:] / (alpha - beta)]
-        B'[:, 1:] = B[:, 1:] - tau * outer(v, v^T B[:, 1:])
-        B'[0, 0] := beta;  B'[1:, 0] := x[1:] / (alpha - beta)   (overwrites)
+def _geqrf_contiguous(X):
+    if X.is_contiguous():
+        return X
+    Y = torch.empty(X.shape, dtype=X.dtype, device=X.device)
+    if X.numel():
+        _geqrf_copy_kernel[(triton.cdiv(X.numel(), 256),)](
+            X, Y, X.numel(), tuple(X.shape), tuple(X.stride()), 256
+        )
+    return Y
 
-    Only the region ``[1:, 1:]`` feeds the next step; row ``j`` and the packed
-    column ``j`` are final outputs, so their gradients come straight from
-    ``GA_b`` / ``Gtau_b``.
+
+@libentry()
+@triton.jit
+def _geqrf_reverse_columns(
+    W,
+    T,
+    G,
+    V,
+    S,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    J: tl.constexpr,
+    BM: tl.constexpr,
+):
+    b = tl.program_id(0)
+    c = J + 1 + tl.program_id(1)
+    r = tl.arange(0, BM)
+    mask = (r >= J) & (r < M)
+    packed = tl.load(W + b * M * N + r * N + J, r < M, other=0)
+    v = tl.where(r == J, 1.0, tl.where(r > J, packed, 0.0))
+    tau = tl.load(T + b * K + J)
+    y = tl.load(W + b * M * N + r * N + c, mask, other=0)
+    g = tl.load(G + b * M * N + r * N + c, mask, other=0)
+    # H is its own inverse: recover the input column without forward replay.
+    x = y - tau * v * tl.sum(v * y, 0)
+    s = tl.sum(v * x, 0)
+    vg = tl.sum(v * g, 0)
+    tl.store(V + b * M * N + r * N + c, -tau * (g * s + x * vg), mask)
+    tl.store(S + b * N + c, -vg * s)
+    tl.store(W + b * M * N + r * N + c, x, mask)
+    tl.store(G + b * M * N + r * N + c, g - tau * v * vg, mask)
+
+
+@libentry()
+@triton.jit
+def _geqrf_reduce_v(
+    V, GV, M: tl.constexpr, N: tl.constexpr, J: tl.constexpr, BN: tl.constexpr
+):
+    b = tl.program_id(0)
+    r = J + 1 + tl.program_id(1)
+    c = tl.arange(0, BN)
+    values = tl.load(V + b * M * N + r * N + c, (c > J) & (c < N), other=0)
+    tl.store(GV + b * M + r, tl.sum(values, 0))
+
+
+@libentry()
+@triton.jit
+def _geqrf_reverse_vector(
+    W,
+    T,
+    G,
+    GT,
+    GV,
+    S,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    J: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+):
+    b = tl.program_id(0)
+    r = tl.arange(0, BM)
+    c = tl.arange(0, BN)
+    tail = (r > J) & (r < M)
+    p = tl.load(W + b * M * N + r * N + J, r < M, other=0)
+    beta = tl.sum(tl.where(r == J, p, 0), 0)
+    tau = tl.load(T + b * K + J)
+    safe = tau != 0
+    denom = tl.where(safe, -beta * tau, 1.0)
+    alpha = beta * (1.0 - tau)
+    x = tl.where(r == J, alpha, tl.where(tail, p * denom, 0.0))
+    gp = tl.load(G + b * M * N + r * N + J, r < M, other=0)
+    gv = tl.load(GV + b * M + r, tail & (J + 1 < N), other=0)
+    dr = tl.where(tail, gp + gv, 0.0)
+    gd = tl.where(safe, -tl.sum(dr * p, 0) / denom, 0.0)
+    st = tl.load(S + b * N + c, (c > J) & (c < N), other=0)
+    gtau = tl.load(GT + b * K + J) + tl.sum(st, 0)
+    gb = tl.sum(tl.where(r == J, gp, 0), 0) - gd
+    beta_safe = tl.where(safe, beta, 1.0)
+    gb += tl.where(safe, gtau * alpha / (beta_safe * beta_safe), 0.0)
+    ga = gd - tl.where(safe, gtau / beta_safe, 0.0)
+    # d beta / d x = x / beta for the fixed-sign Householder branch.
+    gx = tl.where(tail, dr / denom + tl.where(safe, gb * x / beta_safe, 0.0), 0.0)
+    ga += tl.where(safe, gb * alpha / beta_safe, gb)
+    gx = tl.where(r == J, ga, gx)
+    tl.store(G + b * M * N + r * N + J, gx, (r >= J) & (r < M))
+    tl.store(W + b * M * N + r * N + J, x, (r >= J) & (r < M))
+
+
+def geqrf_backward(grad_a, grad_tau, a, tau):
+    """First-order real packed-QR adjoint, an extension absent from native ATen.
+
+    Invert one Householder step at a time in Triton and propagate its adjoint.
+    Workspace is O(batch*m*n); no Python tensor arithmetic or device-to-host
+    scalar decisions are used. The tau=0 branch follows the forward convention.
     """
-    m, n = A_b.shape
+    m, n = a.shape[-2:]
     k = min(m, n)
-    dtype = A_b.dtype
-    # Replay the forward recursion to snapshot each step's input block B_ev
-    # (the state of the matrix after steps 0..j-1) -- the adjoint needs those,
-    # not the blocks of the original input.
-    B_evs = []
-    work = A_b.clone()
-    for j in range(k):
-        Bj = work[j:, j:].clone()
-        B_evs.append(Bj)
-        x = Bj[:, 0]
-        alpha = x[0]
-        x2 = (x[1:] ** 2).sum()
-        safe = bool(x2 > 0)
-        normx = (alpha * alpha + x2).sqrt()
-        sgn = 1.0 if alpha >= 0 else -1.0
-        beta = (-sgn * normx) if safe else alpha
-        vb0 = (alpha - beta) if safe else torch.ones((), dtype=dtype, device=A_b.device)
-        tauj = (
-            ((beta - alpha) / beta)
-            if safe
-            else torch.zeros((), dtype=dtype, device=A_b.device)
+    batches = tau.numel() // k if k else 0
+    g = torch.empty(a.shape, dtype=a.dtype, device=a.device)
+    if not a.numel():
+        return g
+    # Private copies: reverse steps modify both the packed state and its adjoint.
+    w = torch.empty(a.shape, dtype=a.dtype, device=a.device)
+    _geqrf_copy_kernel[(triton.cdiv(a.numel(), 256),)](
+        a, w, a.numel(), tuple(a.shape), tuple(a.stride()), 256
+    )
+    if grad_a is None:
+        g = torch.zeros(a.shape, dtype=a.dtype, device=a.device)
+    else:
+        _geqrf_copy_kernel[(triton.cdiv(a.numel(), 256),)](
+            grad_a, g, a.numel(), tuple(grad_a.shape), tuple(grad_a.stride()), 256
         )
-        mb = m - j
-        rpack = torch.zeros(mb, dtype=dtype, device=A_b.device)
-        rpack[1:] = x[1:] / vb0
-        v = torch.zeros(mb, dtype=dtype, device=A_b.device)
-        v[0] = 1.0
-        v[1:] = rpack[1:]
-        Bnew = Bj.clone()
-        Bnew[:, 1:] = Bj[:, 1:] - (v * tauj).unsqueeze(-1) * (v @ Bj[:, 1:]).unsqueeze(
-            -2
-        )
-        Bnew[1:, 0] = rpack[1:]
-        Bnew[0, 0] = beta
-        work[j:, j:] = Bnew
-
-    G_blk = None  # grad flowing into the [1:, 1:] region of the next step
+    gt = (
+        torch.zeros(tau.shape, dtype=tau.dtype, device=tau.device)
+        if grad_tau is None
+        else _geqrf_contiguous(grad_tau)
+    )
+    tau = _geqrf_contiguous(tau)
+    v = torch.empty(a.shape, dtype=a.dtype, device=a.device)
+    gv = torch.empty((batches, m), dtype=a.dtype, device=a.device)
+    s = torch.empty((batches, n), dtype=a.dtype, device=a.device)
+    bm, bn = triton.next_power_of_2(m), triton.next_power_of_2(n)
     for j in range(k - 1, -1, -1):
-        B = B_evs[j]
-        mb, nb = m - j, n - j
-        x = B[:, 0]
-        alpha = x[0]
-        x2 = (x[1:] ** 2).sum()
-        safe = bool(x2 > 0)
-        normx = (alpha * alpha + x2).sqrt()
-        sgn = 1.0 if alpha >= 0 else -1.0
-        beta = (-sgn * normx) if safe else alpha
-        vb0 = (alpha - beta) if safe else torch.ones((), dtype=dtype, device=A_b.device)
-        tauj = (
-            ((beta - alpha) / beta)
-            if safe
-            else torch.zeros((), dtype=dtype, device=A_b.device)
-        )
-        rpack = torch.zeros(mb, dtype=dtype, device=A_b.device)
-        rpack[1:] = x[1:] / vb0
-        v = torch.zeros(mb, dtype=dtype, device=A_b.device)
-        v[0] = 1.0
-        v[1:] = rpack[1:]
-
-        # grad wrt the step's output block
-        Gnew = torch.zeros(mb, nb, dtype=dtype, device=A_b.device)
-        Gnew[0, :] = GA_b[j, j:]  # row j: beta + R tail (final outputs)
-        Gnew[1:, 0] = GA_b[j + 1 :, j]  # packed reflector tail
-        if G_blk is not None:
-            Gnew[1:, 1:] = G_blk  # everything flows through the next step
-        else:
-            Gnew[1:, 1:] = GA_b[j + 1 :, j + 1 :]  # last step: direct grads
-
-        # slots rewritten by the storage overwrite get their grads through
-        # rpack / beta instead of the linear update
-        Gup = Gnew.clone()
-        Gup[1:, 0] = 0.0
-        Gup[0, 0] = 0.0
-        # adjoint of B'[:, 1:] = B[:, 1:] - tau * outer(v, v^T B[:, 1:])
-        # (s over the full block is safe: Gup[:, 0] is zeroed, so the col-0
-        # terms cancel)
-        s = v @ B
-        G_B = Gup - tauj * v.unsqueeze(-1) * (v @ Gup).unsqueeze(-2)
-        Gs = -tauj * (v @ Gup)
-        G_tau_H = -(v @ Gup) @ s
-        G_v = -tauj * (Gup @ s) + B @ Gs
-
-        # packed storage path: a[j+1:, j] = rpack[1:] = x[1:] / vb0
-        dL_drpack = torch.zeros(mb, dtype=dtype, device=A_b.device)
-        dL_drpack[1:] += GA_b[j + 1 :, j] + G_v[1:]
-        # drpack / dvb0 = -rpack[1:] / vb0
-        if safe:
-            G_vb0 = -(dL_drpack[1:] * rpack[1:]).sum() / vb0
-        else:
-            G_vb0 = torch.zeros((), dtype=dtype, device=A_b.device)
-        dL_dtau = Gtau_b[j] + G_tau_H
-        # beta = alpha - vb0; tau = (beta - alpha) / beta
-        if safe:
-            G_beta = GA_b[j, j] - G_vb0 + dL_dtau * (alpha / (beta * beta))
-            G_alpha = dL_dtau * (-1.0 / beta) + G_vb0
-        else:
-            G_beta = GA_b[j, j] - G_vb0
-            G_alpha = G_vb0
-        G_x = torch.zeros(mb, dtype=dtype, device=A_b.device)
-        if safe:
-            G_x[1:] += dL_drpack[1:] / vb0
-            # beta = -sgn(alpha) * ||x||
-            G_normx = G_beta * (-sgn)
-            G_alpha += G_normx * alpha / normx
-            G_x[1:] += G_normx * x[1:] / normx
-        else:
-            G_x[1:] += dL_drpack[1:]  # vb0 == 1, rpack == x[1:]
-            G_alpha += G_beta  # beta == alpha
-        G_x[0] += G_alpha
-        G_B[:, 0] += G_x
-        G_blk = G_B
-    return G_blk
+        if j + 1 < n:
+            _geqrf_reverse_columns[(batches, n - j - 1)](
+                w, tau, g, v, s, m, n, k, j, bm
+            )
+            if j + 1 < m:
+                _geqrf_reduce_v[(batches, m - j - 1)](v, gv, m, n, j, bn)
+        _geqrf_reverse_vector[(batches,)](w, tau, g, gt, gv, s, m, n, k, j, bm, bn)
+    return g
 
 
 class _Geqrf(torch.autograd.Function):
-    """Adds the ATen gradient that PyTorch does not implement for geqrf
-    ("the derivative for 'geqrf' is not implemented"), via the exact adjoint
-    of the packed Householder recursion."""
+    """First-order differentiable packed QR; native geqrf has no derivative."""
 
     @staticmethod
     def forward(ctx, A):
         a, tau, _ = _geqrf_forward(A)
-        ctx.save_for_backward(A)
+        ctx.set_materialize_grads(False)
+        ctx.save_for_backward(a, tau)
         return a, tau
 
     @staticmethod
+    @torch.autograd.function.once_differentiable
     def backward(ctx, grad_a, grad_tau):
-        (A,) = ctx.saved_tensors
-        if grad_a is None and grad_tau is None:
-            return None
-        m, n = A.shape[-2], A.shape[-1]
-        k = min(m, n)
-        if grad_tau is None:
-            grad_tau = torch.zeros(A.shape[:-2] + (k,), dtype=A.dtype, device=A.device)
-        if grad_a is None:
-            grad_a = torch.zeros_like(A)
-        if A.dim() == 2:
-            gA = _geqrf_bwd_single(A, grad_a, grad_tau)
-        else:
-            gA = torch.empty_like(A)
-            Ab = A.reshape((-1, m, n))
-            GA_b = grad_a.reshape((-1, m, n))
-            Gtau_b = grad_tau.reshape((-1, k))
-            gA_b = gA.view((-1, m, n))
-            for b in range(Ab.shape[0]):
-                gA_b[b] = _geqrf_bwd_single(Ab[b], GA_b[b], Gtau_b[b])
-        return gA
+        a, tau = ctx.saved_tensors
+        return geqrf_backward(grad_a, grad_tau, a, tau)
 
 
 def geqrf(A):
-    """Packed Householder QR factorisation (LAPACK GEQRF).
+    """Real packed Householder QR with a first-order autograd extension.
 
-    Args:
-        A: (..., m, n) float32/float64 tensor.
-
-    Returns:
-        (a, tau): ``a`` is (..., m, n) with R in the upper triangle and the
-        Householder vectors packed below the diagonal of the first
-        k = min(m, n) columns; ``tau`` is (..., k).
-
-        When ``A`` requires grad under an enabled autograd graph, the ATen
-        gradient (not implemented in PyTorch) is provided through the exact
-        adjoint of the packed Householder recursion.
+    Native PyTorch geqrf does not implement a derivative. FlagGems differentiates
+    the packed reflector convention for float32/float64 away from branch changes.
     """
     if torch.is_grad_enabled() and A.requires_grad:
         return _Geqrf.apply(A)

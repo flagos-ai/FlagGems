@@ -278,3 +278,80 @@ def test_geqrf_backward_dtypes_and_tau_only():
     )
     expected = A64.grad.to(torch.float32).cpu()
     utils.gems_assert_close(A32_.grad.cpu(), expected, torch.float32, atol=1e-3)
+
+
+@pytest.mark.geqrf_backward
+@pytest.mark.parametrize(
+    "shape",
+    [(4, 3), (3, 8), (2, 3, 4, 5), (2, 3, 100, 100), (300, 100), (0, 4, 3), (2, 0, 3)],
+)
+@pytest.mark.parametrize("dtype", _TEST_DTYPES)
+@pytest.mark.parametrize("outputs", ["packed", "tau", "both"])
+def test_geqrf_backward_independent_reference(shape, dtype, outputs):
+    from .geqrf_reference import differentiable_geqrf
+
+    torch.manual_seed(42)
+    inp = _well_conditioned(shape, dtype, DEVICE)
+    if len(shape) == 4:
+        inp = inp.transpose(0, 1)
+    inp = inp.detach().requires_grad_()
+    ref = inp.detach().cpu().double().requires_grad_()
+    actual = flag_gems.geqrf(inp)
+    expected = differentiable_geqrf(ref)
+    for got, want in zip(actual, expected):
+        torch.testing.assert_close(got.cpu().double(), want, atol=2e-4, rtol=2e-4)
+    indices = {"packed": (0,), "tau": (1,), "both": (0, 1)}[outputs]
+    if not inp.numel():
+        # Empty tau for m=0 still has a valid autograd connection in the kernel.
+        indices = (0,)
+    grads = tuple(
+        (
+            torch.randn_like(actual[i].transpose(-1, -2)).transpose(-1, -2)
+            if actual[i].ndim >= 2
+            else torch.randn_like(actual[i])
+        )
+        for i in indices
+    )
+    got = torch.autograd.grad(tuple(actual[i] for i in indices), inp, grads)[0]
+    want = torch.autograd.grad(
+        tuple(expected[i] for i in indices), ref, tuple(g.cpu().double() for g in grads)
+    )[0]
+    torch.testing.assert_close(got.cpu().double(), want, atol=3e-4, rtol=3e-4)
+
+
+@pytest.mark.geqrf_backward
+@_SKIP_FP64
+@pytest.mark.parametrize("layout", ["batch_transpose", "slice", "expanded"])
+def test_geqrf_backward_strided_gradcheck(layout):
+    inp = _well_conditioned((2, 3, 3, 4), torch.float64, DEVICE)
+    if layout == "batch_transpose":
+        inp = inp.transpose(0, 1)
+    elif layout == "slice":
+        inp = inp[..., ::2]
+    else:
+        inp = inp[:1, :1].expand(2, 3, 3, 4)
+        # Check independent logical entries through a non-overlapping source.
+        base = inp[:1, :1].detach().requires_grad_()
+        assert torch.autograd.gradcheck(
+            lambda x: flag_gems.geqrf(x.expand(2, 3, 3, 4)),
+            (base,),
+            fast_mode=True,
+        )
+        return
+    inp = inp.detach().requires_grad_()
+    assert torch.autograd.gradcheck(flag_gems.geqrf, (inp,), fast_mode=True)
+
+
+@pytest.mark.geqrf_backward
+def test_geqrf_backward_dispatch_and_cpu_isolation():
+    inp = _well_conditioned((4, 3), torch.float32, DEVICE).requires_grad_()
+    cpu = torch.randn(3, 2, requires_grad=True)
+    with flag_gems.use_gems(include=["geqrf"]):
+        packed, tau = torch.geqrf(inp)
+        assert type(packed.grad_fn).__name__ == "_GeqrfBackward"
+        torch.autograd.grad(
+            (packed, tau), inp, (torch.ones_like(packed), torch.ones_like(tau))
+        )
+        native, _ = torch.geqrf(cpu)
+        with pytest.raises(NotImplementedError, match="derivative.*geqrf"):
+            torch.autograd.grad(native.sum(), cpu)

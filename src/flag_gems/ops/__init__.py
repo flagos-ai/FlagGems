@@ -992,7 +992,7 @@ from flag_gems.ops.ge import ge, ge_scalar
 from flag_gems.ops.ge_ import ge_scalar_, ge_tensor_
 from flag_gems.ops.gelu import gelu, gelu_, gelu_backward
 from flag_gems.ops.geometric import geometric, geometric_
-from flag_gems.ops.geqrf import geqrf
+from flag_gems.ops.geqrf import geqrf, geqrf_backward
 from flag_gems.ops.ger import run as ger
 from flag_gems.ops.glu import glu, glu_backward
 from flag_gems.ops.glu_backward_jvp import glu_backward_jvp
@@ -2779,6 +2779,7 @@ __all__ = [
     "geometric",
     "geometric_",
     "geqrf",
+    "geqrf_backward",
     "ger",
     "glu",
     "glu_backward",

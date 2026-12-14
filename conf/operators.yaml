@@ -10151,11 +10151,8 @@ ops:
   stages:
   - alpha: '5.5'
 - id: geqrf_backward
-  description: 'Backward of the packed Householder QR factorization through
-    autograd (the ATen derivative PyTorch does not implement), via the exact
-    adjoint of the packed Householder recursion.
-
-    '
+  description: First-order real packed Householder QR adjoint in Triton.
+    This extends geqrf, whose native ATen derivative is not implemented.
   for:
   - geqrf
   labels:

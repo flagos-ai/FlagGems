@@ -65,39 +65,41 @@ def test_geqrf():
     bench.run()
 
 
-def _ref_geqrf_autograd(A):
-    """ATen geqrf wrapped so the backward benchmark can time a derivative
-    chain: aten::geqrf itself has no implemented derivative, so the reference
-    uses the same exact adjoint of the packed Householder recursion."""
+class GeqrfBackwardBenchmark(GeqrfBenchmark):
+    """Time autograd.grad on both packed outputs, with forward outside timing.
 
-    class _RefGeqrf(torch.autograd.Function):
-        @staticmethod
-        def forward(ctx, A):
-            a, tau = torch.ops.aten.geqrf(A)
-            ctx.save_for_backward(A)
-            return a, tau
+    The reference is an independent differentiable PyTorch decomposition.
+    Native ATen geqrf has no backward; these ratios are NOT native speedups.
+    """
 
-        @staticmethod
-        def backward(ctx, ga, gt):
-            (A,) = ctx.saved_tensors
-            m, n = A.shape[-2], A.shape[-1]
-            k = min(m, n)
-            if gt is None:
-                gt = torch.zeros(A.shape[:-2] + (k,), dtype=A.dtype, device=A.device)
-            if ga is None:
-                ga = torch.zeros_like(A)
-            return flag_gems.ops.geqrf._geqrf_bwd_single(A, ga, gt)
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [(16, 16), (64, 32), (2, 3, 8, 12), (128, 64)]
+        self.shape_desc = "Independent PyTorch decomposition; no native geqrf backward"
 
-    return _RefGeqrf.apply(A)
+    def get_input_iter(self, cur_dtype):
+        for (inp,) in super().get_input_iter(cur_dtype):
+            yield (inp.requires_grad_(),)
+
+    def _benchmark_callable(self, op, *args, **kwargs):
+        assert self.is_backward
+        outputs = op(*args, **kwargs)
+        # The same deterministic upstream gradients for reference and candidate.
+        grads = tuple(torch.ones_like(out) for out in outputs)
+        xs = [arg for arg in args if torch.is_tensor(arg) and arg.requires_grad]
+        assert xs and all(out.requires_grad for out in outputs)
+        return lambda: torch.autograd.grad(outputs, xs, grads, retain_graph=True), xs
 
 
 @pytest.mark.geqrf_backward
 def test_geqrf_backward():
-    bench = GeqrfBenchmark(
-        op_name="geqrf",
-        torch_op=_ref_geqrf_autograd,
+    from tests.geqrf_reference import differentiable_geqrf
+
+    bench = GeqrfBackwardBenchmark(
+        op_name="geqrf_backward",
+        torch_op=differentiable_geqrf,
         input_fn=None,
         dtypes=GEQRF_DTYPES,
+        is_backward=True,
     )
     bench.set_gems(flag_gems.geqrf)
     bench.run()
