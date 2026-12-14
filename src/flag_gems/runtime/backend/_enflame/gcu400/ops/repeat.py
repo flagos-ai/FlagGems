@@ -960,7 +960,7 @@ _MAX_GRID_X = 65535
 
 def repeat_backward(grad, repeats, input_shape):
     """Sum all repeated copies into the input gradient in one Triton launch."""
-    logger.debug("GEMS_ENFLAME REPEAT_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 REPEAT_BACKWARD")
     repeats = tuple(repeats)
     input_shape = tuple(input_shape)
     assert len(repeats) >= len(input_shape)
@@ -1000,7 +1000,7 @@ class RepeatAutogradFunction(torch.autograd.Function):
 
 
 def repeat(inp: torch.Tensor, sizes) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME REPEAT")
+    logger.debug("GEMS_ENFLAME_GCU400 REPEAT")
 
     if torch.is_grad_enabled() and inp.requires_grad:
         return RepeatAutogradFunction.apply(inp, sizes)
