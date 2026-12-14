@@ -372,7 +372,7 @@ def as_strided_scatter(
     storage_offset=None,
 ) -> torch.Tensor:
     """Clone ``self`` storage and scatter ``src`` through an as-strided view."""
-    logger.debug("GEMS_ENFLAME AS_STRIDED_SCATTER")
+    logger.debug("GEMS_ENFLAME_GCU400 AS_STRIDED_SCATTER")
     if torch.is_grad_enabled() and (self.requires_grad or src.requires_grad):
         return AsStridedScatterFunction.apply(
             self, src, tuple(size), tuple(stride), storage_offset

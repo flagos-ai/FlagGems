@@ -711,7 +711,7 @@ def _nanmean_output_shape(inp, dim, keepdim):
 
 
 def nanmean(inp, dim=None, keepdim=False, *, dtype=None, out_flat=None):
-    logger.debug("GEMS_ENFLAME NANMEAN")
+    logger.debug("GEMS_ENFLAME_GCU400 NANMEAN")
     if not (inp.is_floating_point() or inp.is_complex()):
         raise NotImplementedError(
             "nanmean(): expected input to have floating point or complex dtype but got "

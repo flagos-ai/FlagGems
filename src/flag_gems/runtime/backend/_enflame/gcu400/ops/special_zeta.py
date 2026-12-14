@@ -510,7 +510,7 @@ def _prepare_out(out, shape, device, inputs):
 
 
 def special_zeta(x, q):
-    logger.debug("GEMS_ENFLAME SPECIAL_ZETA")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_ZETA")
     _validate_tensor_devices(x, q)
     dtype = _promoted_dtype(x, q)
     x_compute = _cast_tensor(x, dtype)
