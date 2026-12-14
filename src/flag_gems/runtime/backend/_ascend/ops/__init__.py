@@ -157,6 +157,9 @@ from .expm1_ import expm1_
 from .expm1_out import expm1_out
 from .exponential import exponential
 from .exponential_ import exponential_
+from .fake_quantize_per_channel_affine_cachemask_out import (
+    fake_quantize_per_channel_affine_cachemask_out,
+)
 from .fake_quantize_per_tensor_affine_cachemask_out import (
     fake_quantize_per_tensor_affine_cachemask,
     fake_quantize_per_tensor_affine_cachemask_out,
@@ -711,6 +714,7 @@ __all__ = [
     "expm1_out",
     "exponential",
     "exponential_",
+    "fake_quantize_per_channel_affine_cachemask_out",
     "fake_quantize_per_tensor_affine_cachemask",
     "fake_quantize_per_tensor_affine_cachemask_out",
     "feature_dropout",
