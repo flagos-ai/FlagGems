@@ -39,5 +39,5 @@ def log10_(A):
 
 
 def log10_out(A, out):
-    logger.debug("GEMS_ENFLAME LOG10_OUT")
+    logger.debug("GEMS_ENFLAME_GCU300 LOG10_OUT")
     return log10_func(A, out0=out)
