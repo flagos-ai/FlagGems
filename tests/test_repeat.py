@@ -197,15 +197,35 @@ def test_repeat_backward_single_kernel():
     grad = torch.randn((64, 192), dtype=torch.float32, device=flag_gems.device)
     out = flag_gems.repeat(inp, repeats)
 
-    with profile(activities=[activity]) as prof:
+    def kernel_launches(prof):
+        if flag_gems.vendor_name == "kunlunxin":
+            # XPU can expose device records without durations. Count the
+            # actual launches, never their CPU-side operators or parents.
+            return [
+                (event.key, event.count)
+                for event in prof.events()
+                if event.device_type != torch.autograd.DeviceType.CPU
+            ]
+        return [
+            (event.key, event.count)
+            for event in prof.key_averages()
+            if event.device_time_total > 0
+        ]
+
+    trace = [activity]
+    if flag_gems.vendor_name == "kunlunxin" and ProfilerActivity.CPU in activities:
+        trace.append(ProfilerActivity.CPU)
+    with profile(activities=trace) as prof:
         torch.autograd.grad(out, inp, grad)
         flag_gems.runtime.torch_device_fn.synchronize()
 
-    launches = [
-        (event.key, event.count)
-        for event in prof.key_averages()
-        if event.device_time_total > 0
-    ]
+    launches = kernel_launches(prof)
+    if not launches and flag_gems.vendor_name == "kunlunxin":
+        # Distinguish a missing trace from a missing backward kernel.
+        with profile(activities=trace) as control:
+            torch.add(inp.detach(), 1)
+            flag_gems.runtime.torch_device_fn.synchronize()
+        pytest.fail(f"No device launches; native add: {kernel_launches(control)}")
     backward = [item for item in launches if "repeat_backward" in item[0].lower()]
     assert len(backward) == 1 and backward[0][1] == 1, launches
     assert sum(count for _, count in launches) == 1, launches
