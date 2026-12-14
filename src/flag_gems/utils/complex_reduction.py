@@ -190,6 +190,7 @@ def _finish_complex_reduction(
     PRODUCT: tl.constexpr,
     EMPTY: tl.constexpr,
     BLOCK: tl.constexpr,
+    METAX_GLOBAL_PROD: tl.constexpr,
 ):
     index = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     valid = index < M
@@ -209,6 +210,15 @@ def _finish_complex_reduction(
             factor = tl.full((), 1.0, real.dtype) / N
             real = real * factor
             imag = imag * factor
+        elif METAX_GLOBAL_PROD:
+            # MetaX global complex64 prod propagates a nonfinite component
+            # across the pair, as in a final multiplication by (1, 0).
+            # Keep finite values, including the signs of zeros, unchanged.
+            finite = (tl.abs(real) < float("inf")) & (tl.abs(imag) < float("inf"))
+            real, imag = (
+                tl.where(finite, real, real - 0.0 * imag),
+                tl.where(finite, imag, imag + 0.0 * real),
+            )
     if OUTPUT_COMPLEX:
         tl.store(output + 2 * index, real, valid)
         tl.store(output + 2 * index + 1, imag, valid)
@@ -365,6 +375,12 @@ def complex_reduction(inp, dim, keepdim, *, dtype, operation, out=None):
                 MEAN=operation == "mean",
                 PRODUCT=operation == "prod",
                 EMPTY=N == 0,
+                METAX_GLOBAL_PROD=(
+                    device.vendor_name == "metax"
+                    and operation == "prod"
+                    and dim is None
+                    and inp.dtype == dtype == torch.complex64
+                ),
                 BLOCK=256,
                 num_warps=4,
             )
