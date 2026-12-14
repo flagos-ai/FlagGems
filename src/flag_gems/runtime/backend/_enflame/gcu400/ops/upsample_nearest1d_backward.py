@@ -110,7 +110,7 @@ def upsample_nearest1d_backward(
     input_size: Sequence[int],
     scales: Optional[float] = None,
 ) -> torch.Tensor:
-    logger.debug("GEMS_GCU400 UPSAMPLE_NEAREST1D_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 UPSAMPLE_NEAREST1D_BACKWARD")
     if FORCE_PUBLIC:
         return _public.upsample_nearest1d_backward(
             grad_output, output_size, input_size, scales

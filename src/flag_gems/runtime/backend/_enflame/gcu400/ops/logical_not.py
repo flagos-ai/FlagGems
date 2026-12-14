@@ -326,7 +326,7 @@ def _fake_i64_words(t):
 
 
 def logical_not(A):
-    logger.debug("GEMS_ENFLAME LOGICAL_NOT")
+    logger.debug("GEMS_ENFLAME_GCU400 LOGICAL_NOT")
     if _fast_tensor(A):
         out = torch.empty_like(A, dtype=torch.bool)
         n_total = out.numel()

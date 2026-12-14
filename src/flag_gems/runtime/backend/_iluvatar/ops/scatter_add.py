@@ -48,15 +48,16 @@ def scatter_add_kernel_1(
 
 
 def scatter_add_(x, dim, index, src):
+    logger.debug("GEMS_ILUVATAR SCATTER_ADD_")
     if (
-        not all(t.is_contiguous() for t in (x, index, src))
+        index.numel() == 0
+        or not all(t.is_contiguous() for t in (x, index, src))
         or x.numel() >= 2**31
         or dim % max(x.ndim, 1) != x.ndim - 1
     ):
         from flag_gems.ops.scatter_add import scatter_add_ as common_scatter
 
         return common_scatter(x, dim, index, src)
-    logger.debug("ILUVATAR GEMS SCATTER_ADD")
     assert x.dim() == index.dim() and x.dim() == src.dim(), "Invalid dim"
     dim = dim % x.ndim
     assert dim >= 0 and dim < x.dim(), "Invalid dim"

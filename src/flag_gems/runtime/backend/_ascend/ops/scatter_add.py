@@ -711,7 +711,8 @@ def _run(inp, dim, index, src, out):
 
 def scatter_add(inp, dim, index, src):
     if (
-        not all(t.is_contiguous() for t in (inp, index, src))
+        index.numel() == 0
+        or not all(t.is_contiguous() for t in (inp, index, src))
         or inp.numel() >= 2**31
         or dim % max(inp.ndim, 1) != inp.ndim - 1
     ):
@@ -725,7 +726,8 @@ def scatter_add(inp, dim, index, src):
 
 def scatter_add_(x, dim, index, src):
     if (
-        not all(t.is_contiguous() for t in (x, index, src))
+        index.numel() == 0
+        or not all(t.is_contiguous() for t in (x, index, src))
         or x.numel() >= 2**31
         or dim % max(x.ndim, 1) != x.ndim - 1
     ):

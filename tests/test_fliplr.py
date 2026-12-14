@@ -56,6 +56,28 @@ def test_accuracy_fliplr_non_float(dtype, high):
     utils.gems_assert_equal(result, expected)
 
 
+def _make_fliplr_low_precision_input(shape, dtype):
+    # randn only supports float dtypes, so build in fp32 and cast down.
+    x = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    return x.to(dtype)
+
+
+@pytest.mark.fliplr
+@pytest.mark.parametrize("shape", [(2, 3), (32, 64), (4, 3, 5)])
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES + utils.FP8_DTYPES)
+def test_accuracy_fliplr_low_precision(shape, dtype):
+    inp = _make_fliplr_low_precision_input(shape, dtype)
+    # CPU fliplr is not implemented for fp8; flipping only reorders elements,
+    # so the reference computed after an upcast is exactly equivalent.
+    ref_dtype = torch.float32 if dtype in utils.FP8_DTYPES else dtype
+    expected = torch.fliplr(utils.to_reference(inp, False).to(ref_dtype))
+
+    result = flag_gems.fliplr(inp)
+
+    utils.gems_assert_equal(result.to(ref_dtype), expected)
+    assert result.shape == inp.shape
+
+
 def _make_transposed(dtype):
     return torch.randn((5, 7), dtype=dtype, device=flag_gems.device).T
 

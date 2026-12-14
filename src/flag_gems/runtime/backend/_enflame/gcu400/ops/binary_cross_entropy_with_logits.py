@@ -515,7 +515,7 @@ def _bce_forward_impl(self, target, weight, pos_weight, reduction):
 def binary_cross_entropy_with_logits(
     self, target, weight=None, pos_weight=None, reduction=1
 ):
-    logger.debug("GEMS_ENFLAME BINARY_CROSS_ENTROPY_WITH_LOGITS")
+    logger.debug("GEMS_ENFLAME_GCU400 BINARY_CROSS_ENTROPY_WITH_LOGITS")
     if torch.is_grad_enabled():
         for parameter in (weight, pos_weight):
             if parameter is not None and parameter.requires_grad:

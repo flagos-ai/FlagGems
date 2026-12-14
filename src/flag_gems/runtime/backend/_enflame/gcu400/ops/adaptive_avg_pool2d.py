@@ -297,7 +297,7 @@ def _launch_adaptive_pool_windows(input: torch.Tensor, output: torch.Tensor):
 
 
 def adaptive_avg_pool2d(input: torch.Tensor, output_size):
-    logger.debug("GEMS_ENFLAME ADAPTIVE_AVG_POOL2D")
+    logger.debug("GEMS_ENFLAME_GCU400 ADAPTIVE_AVG_POOL2D")
     input = input.contiguous()
     oh, ow = _normalize_output_size_2d(output_size)
     n, c, ih, iw = input.shape

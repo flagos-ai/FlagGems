@@ -25,21 +25,18 @@ from ._sparse_mm_reduce_impl import _gcu_int64_indices
 
 logger = logging.getLogger(__name__)
 
-# A warp scans one compressed segment in tiles; larger segments loop without
-# assuming a maximum number of entries per row/column.
-_BLOCK = 128
-# One warp per program keeps the device_assert path short (a single SIP
-# assertion instead of one per warp), which matters for the async error path.
-_NUM_WARPS = 1
-# Fixed grid matched to GCU400 topology: 4 DIEs x 6 SIPs x 8 sub-threads.
-_NUM_PROGRAMS = 48
-# Wide grids pay off as soon as there are many tiny segments: one warp per
-# program keeps a single SIP busy per program, so 96 two-warp programs measured
-# ~3% faster than 48 one-warp programs on the 131072-segment batch case while
-# the small cases keep the original launch shape.
+# Segments are validated in tiles of _SEG_BLOCK consecutive segments; each
+# segment contributes up to _TILE_N plain entries per vector iteration and
+# longer segments keep looping without assuming a maximum entries per segment.
+# Few segments do not fill the wide tile, so they use a narrow one.
+_SEG_BLOCK = 128
+_SMALL_SEG_BLOCK = 16
 _WIDE_SEGMENT_THRESHOLD = 1024
-_WIDE_NUM_PROGRAMS = 96
-_WIDE_NUM_WARPS = 2
+_TILE_N = 4
+# Fixed grid matched to GCU400 topology: 4 DIEs x 6 SIPs x 8 sub-threads.
+_NUM_WARPS = 2
+_SMALL_NUM_WARPS = 1
+_NUM_PROGRAMS = 48
 
 
 @triton.jit
@@ -56,7 +53,8 @@ def _check_indices_kernel(
     BSHAPE: tl.constexpr,
     CSTRIDES: tl.constexpr,
     PSTRIDES: tl.constexpr,
-    BLOCK: tl.constexpr,
+    SEG_BLOCK: tl.constexpr,
+    TILE_N: tl.constexpr,
     NUM_PROGRAMS: tl.constexpr,
     INT32_IDX: tl.constexpr,
 ):
@@ -68,19 +66,21 @@ def _check_indices_kernel(
         plain = plain.to(tl.pointer_type(tl.int32))
     program = tl.program_id(0)
     cdim_safe = tl.maximum(cdim, 1)
-    lanes = tl.arange(0, BLOCK)
-    # Verdicts accumulate lane-wise and are reduced once at the end: a
-    # cross-lane reduction inside the segment loop costs a full shuffle
-    # cascade per segment, which dominates once there are tens of thousands of
-    # one-entry segments.
-    bad_lanes = tl.zeros((BLOCK,), tl.int32)
+    segs = tl.arange(0, SEG_BLOCK)
+    cols = tl.arange(0, TILE_N)
+    # Per-segment verdicts accumulate across tiles and are reduced once at the
+    # end; cross-lane reductions inside the tile loop dominate tiny segments.
+    bad_acc = tl.zeros((SEG_BLOCK, TILE_N), tl.int32)
+    num_tiles = (total_segments + SEG_BLOCK - 1) // SEG_BLOCK
     # Each program strides over a disjoint subset of all (row, batch) segments;
     # verdicts are accumulated and asserted once, keeping the error path intact.
-    for segment in range(program, total_segments, NUM_PROGRAMS):
+    for tile_id in range(program, num_tiles, NUM_PROGRAMS):
+        segment = tile_id * SEG_BLOCK + segs
+        active = segment < total_segments
         row = segment % cdim_safe
         batch = (segment // cdim_safe).to(tl.int64)
-        cb = tl.full((), 0, tl.int64)
-        pb = tl.full((), 0, tl.int64)
+        cb = tl.zeros((SEG_BLOCK,), tl.int64)
+        pb = tl.zeros((SEG_BLOCK,), tl.int64)
         for d in tl.static_range(len(BSHAPE) - 1, -1, -1):
             coord = batch % BSHAPE[d]
             batch = batch // BSHAPE[d]
@@ -90,32 +90,41 @@ def _check_indices_kernel(
             # ATen has no compressed segments to check, but still validates every
             # plain coordinate against dim. Compressed offsets and ordering are
             # irrelevant in this case, including when nnz is nonzero.
-            start = tl.full((), 0, tl.int64)
-            end = nnz.to(tl.int64)
-            bad = tl.full((BLOCK,), False, tl.int1)
+            start = tl.zeros((SEG_BLOCK,), tl.int64)
+            end = tl.zeros((SEG_BLOCK,), tl.int64) + nnz
+            bad = tl.zeros((SEG_BLOCK,), tl.int32)
         else:
-            lo = tl.load(comp + cb + row * cs).to(tl.int64)
-            hi = tl.load(comp + cb + (row + 1) * cs, mask=row < cdim, other=0).to(
-                tl.int64
-            )
+            lo = tl.load(comp + cb + row * cs, mask=active, other=0).to(tl.int64)
+            hi = tl.load(
+                comp + cb + (row + 1) * cs, mask=active & (row < cdim), other=0
+            ).to(tl.int64)
             valid = (lo >= 0) & (hi >= lo) & (hi <= nnz) & (hi - lo <= dim)
             valid &= (row != 0) | (lo == 0)
             valid &= (row != cdim - 1) | (hi == nnz)
-            bad = (lanes == 0) & ~valid
+            bad = (~valid & active).to(tl.int32)
             # Invalid offsets must be rejected without an out-of-bounds read.
             start = tl.minimum(tl.maximum(lo, 0), nnz)
             end = tl.minimum(tl.maximum(hi, 0), nnz)
-        for offset in range(start, end, BLOCK):
-            idx = offset + lanes
-            mask = idx < end
-            val = tl.load(plain + pb + idx * ps, mask=mask, other=0).to(tl.int64)
-            predecessor = mask & (idx > start) & (cdim != 0)
-            prev = tl.load(plain + pb + (idx - 1) * ps, mask=predecessor, other=0).to(
+        bad_acc = tl.maximum(bad_acc, bad[:, None])
+        seg_max = tl.max(tl.where(active, end - start, 0), axis=0)
+        for base in range(0, seg_max, TILE_N):
+            off = base + cols
+            idx = start[:, None] + off[None, :]
+            take = (idx < end[:, None]) & active[:, None]
+            predecessor = take & (off[None, :] > 0) & (cdim != 0)
+            val = tl.load(plain + pb[:, None] + idx * ps, mask=take, other=0).to(
                 tl.int64
             )
-            bad |= mask & ((val < 0) | (val >= dim) | (predecessor & (prev >= val)))
-        bad_lanes = tl.maximum(bad_lanes, bad.to(tl.int32))
-    bad_any = tl.max(bad_lanes, 0)
+            prev = tl.load(
+                plain + pb[:, None] + (idx - 1) * ps, mask=predecessor, other=0
+            ).to(tl.int64)
+            bad_acc = tl.maximum(
+                bad_acc,
+                (take & ((val < 0) | (val >= dim) | (predecessor & (prev >= val)))).to(
+                    tl.int32
+                ),
+            )
+    bad_any = tl.max(tl.max(bad_acc, axis=1), axis=0)
     # Publish the verdict to a per-program slot instead of raising a device
     # assertion.  On GCU400 a SIP assertion aborts the whole process (it cannot
     # be turned into a catchable RuntimeError) and additionally hangs when the
@@ -177,10 +186,10 @@ def _check_indices(is_crow, compressed_idx, plain_idx, cdim, dim, nnz):
     )
     if total_segments:
         if total_segments >= _WIDE_SEGMENT_THRESHOLD:
-            programs, num_warps = _WIDE_NUM_PROGRAMS, _WIDE_NUM_WARPS
+            seg_block, num_warps = _SEG_BLOCK, _NUM_WARPS
         else:
-            programs, num_warps = _NUM_PROGRAMS, _NUM_WARPS
-        grid = min(programs, total_segments)
+            seg_block, num_warps = _SMALL_SEG_BLOCK, _SMALL_NUM_WARPS
+        grid = min(_NUM_PROGRAMS, -(-total_segments // seg_block))
         # One int32 verdict slot per program; every program stores its slot, so
         # no device-side initialisation kernel is needed.
         verdict = torch.empty(grid, dtype=torch.int32, device=compressed_idx.device)
@@ -198,8 +207,9 @@ def _check_indices(is_crow, compressed_idx, plain_idx, cdim, dim, nnz):
                 BSHAPE=tuple(batch_shape),
                 CSTRIDES=compressed_idx.stride()[:-1],
                 PSTRIDES=plain_idx.stride()[:-1],
-                BLOCK=_BLOCK,
-                NUM_PROGRAMS=programs,
+                SEG_BLOCK=seg_block,
+                TILE_N=_TILE_N,
+                NUM_PROGRAMS=_NUM_PROGRAMS,
                 INT32_IDX=int32_idx,
                 num_warps=num_warps,
             )

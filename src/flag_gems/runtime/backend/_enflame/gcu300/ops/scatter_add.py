@@ -495,8 +495,10 @@ def scatter_add_1(x, dim, index, src):
 
 
 def scatter_add_(x, dim, index, src):
+    logger.debug("GEMS_ENFLAME_GCU300 SCATTER_ADD_")
     if (
-        not all(t.is_contiguous() for t in (x, index, src))
+        index.numel() == 0
+        or not all(t.is_contiguous() for t in (x, index, src))
         or x.numel() >= 2**31
         or dim % max(x.ndim, 1) != x.ndim - 1
     ):
@@ -533,15 +535,16 @@ def scatter_add_(x, dim, index, src):
 
 
 def scatter_add(inp, dim, index, src):
+    logger.debug("GEMS_ENFLAME_GCU300 SCATTER_ADD")
     if (
-        not all(t.is_contiguous() for t in (inp, index, src))
+        index.numel() == 0
+        or not all(t.is_contiguous() for t in (inp, index, src))
         or inp.numel() >= 2**31
         or dim % max(inp.ndim, 1) != inp.ndim - 1
     ):
         from flag_gems.ops.scatter_add import scatter_add as common_scatter
 
         return common_scatter(inp, dim, index, src)
-    logger.debug("GEMS SCATTER_ADD")
     # Non-inplace variant: produce out = inp (copied) then scatter-add src into it.
     #
     # The naive implementation ``out = inp.clone(); return scatter_add_(out, ...)``

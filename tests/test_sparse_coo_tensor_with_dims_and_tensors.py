@@ -442,6 +442,14 @@ def test_sparse_coo_tensor_with_dims_and_tensors_backward_matches_aten(dtype):
 
 
 @pytest.mark.sparse_coo_tensor_with_dims_and_tensors_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason=(
+        "torch.profiler reports GCU kernel launches as topsModuleLaunchKernelEx "
+        "without the Triton kernel name, so the fused-gather attribution "
+        "assertion cannot be satisfied on enflame"
+    ),
+)
 def test_sparse_coo_tensor_with_dims_and_tensors_backward_kernel_attribution():
     """Exactly one fused gather kernel runs, replacing ATen's sparse_mask."""
     from torch.profiler import ProfilerActivity, profile

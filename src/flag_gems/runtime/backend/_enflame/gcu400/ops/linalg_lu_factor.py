@@ -808,7 +808,7 @@ def _linalg_lu_factor_impl(input, *, pivot=True, LU=None, pivots=None):
 
 
 def linalg_lu_factor(input, *, pivot=True):
-    logger.debug("GEMS_ENFLAME LINALG_LU_FACTOR")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_LU_FACTOR")
     return _linalg_lu_factor_impl(input, pivot=pivot)
 
 

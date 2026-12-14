@@ -1133,7 +1133,7 @@ def launch_replication_pad2d(input: torch.Tensor, padding, out: torch.Tensor = N
 
 
 def replication_pad2d(input: torch.Tensor, padding):
-    logger.debug("GEMS_ENFLAME REPLICATION_PAD2D")
+    logger.debug("GEMS_ENFLAME_GCU400 REPLICATION_PAD2D")
     return launch_replication_pad2d(input, padding, out=None)
 
 
