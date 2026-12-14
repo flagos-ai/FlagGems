@@ -263,9 +263,12 @@ def _aminmax_flat(inp, min_out, max_out, device):
     if inp.is_contiguous():
         flat = inp.view(-1)
     else:
-        flat = torch.empty((inp.numel(),), dtype=inp.dtype, device=inp.device)
+        # _copy_from copies self into dst with copy_ semantics, so dst has to
+        # have the same shape; flatten the contiguous copy afterwards.
+        flat = torch.empty(inp.shape, dtype=inp.dtype, device=inp.device)
         with torch_device_fn.device(inp.device):
             torch.ops.aten._copy_from(inp, flat, False)
+        flat = flat.view(-1)
     inp = flat
     block = _FULL_REDUCTION_BLOCK_SIZE
     numel = inp.numel()
