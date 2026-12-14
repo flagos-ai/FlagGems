@@ -26,7 +26,7 @@ from . import accuracy_utils as utils
 _BACKWARD_BRIDGE = "runtime.backend" not in flag_gems.log.__module__
 _needs_bridge = pytest.mark.skipif(
     not _BACKWARD_BRIDGE,
-    reason="this backend's log has no FlagGems autograd bridge",
+    reason="this backend's log has no generic autograd bridge (#11821)",
 )
 
 # The bit-exact special-value table cannot be met on the enflame backend: its
@@ -36,7 +36,7 @@ _needs_bridge = pytest.mark.skipif(
 # hold; the tolerance-based backward cases pass with zero violations.
 _skip_exact_rounding = pytest.mark.skipif(
     flag_gems.vendor_name == "enflame",
-    reason="enflame Triton float32 divide is one ulp off the native divider",
+    reason="enflame Triton divide differs by one ulp from the native divider (#11821)",
 )
 
 # ``d/dx log(x) = g / x`` keeps a finite gradient for negative inputs even
