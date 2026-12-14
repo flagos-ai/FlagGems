@@ -561,7 +561,7 @@ def test_mm_out_empty_inner_dimension(dtype):
 @pytest.mark.parametrize("dtype", _MM_CONTRACT_DTYPES)
 @pytest.mark.parametrize("layout", ["resize", "strided", "alias", "alias_resize"])
 def test_mm_out_preserves_selected_storage(dtype, layout):
-    values = torch.arange(9, device=flag_gems.device).to(dtype)
+    values = torch.arange(9, dtype=dtype, device="cpu").to(flag_gems.device)
     a = values.reshape(3, 3) / 8
     b = a.t() + 1
     if layout == "alias_resize":
@@ -618,8 +618,8 @@ def test_mm_out_rejects_invalid_metadata_before_write(invalid):
 @pytest.mark.mm
 @pytest.mark.parametrize("dtype", _MM_CONTRACT_DTYPES)
 def test_mm_preserves_keyword_arguments(dtype):
-    a = torch.arange(6, device=flag_gems.device).to(dtype).reshape(2, 3)
-    b = torch.arange(3, device=a.device).to(dtype).reshape(3, 1)
+    a = torch.arange(6, dtype=dtype, device="cpu").to(flag_gems.device).reshape(2, 3)
+    b = torch.arange(3, dtype=dtype, device="cpu").to(a.device).reshape(3, 1)
     expected = torch.mm(utils.to_reference(a, True), utils.to_reference(b, True))
     operands = tuple(inspect.signature(flag_gems.mm).parameters)[:2]
     actual = flag_gems.mm(**dict(zip(operands, (a, b))))
