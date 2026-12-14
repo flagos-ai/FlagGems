@@ -45,6 +45,16 @@ def copy_to(out, inp):
     if out.numel():
         if (
             inp.device.type == "npu"
+            and inp.dtype == out.dtype == torch.float64
+            and not inp.is_neg()
+            and not out.is_neg()
+        ):
+            # BiSheng cannot broadcast an f64 lane in a strided copy.
+            # Equal-width integer views preserve the payload in both directions.
+            _copy_value(inp.view(torch.int64), out0=out.view(torch.int64))
+            return out
+        if (
+            inp.device.type == "npu"
             and inp.element_size() < 4
             and not inp.is_contiguous()
         ):

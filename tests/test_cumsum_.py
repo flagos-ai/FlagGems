@@ -109,3 +109,17 @@ def test_ascend_cumsum_narrow_strided_offset(dtype):
     expected[:, 1::2].cumsum_(0)
     assert flag_gems.cumsum_(view, 0) is view
     utils.gems_assert_equal(backing.cpu(), expected)
+
+
+@pytest.mark.cumsum_
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend FP64 copy")
+def test_cumsum_inplace_strided_double_preserves_low_bits():
+    src = torch.tensor(
+        [[3, 2**40, 4, -(2**40)], [5, 0.125, 6, -0.25]], dtype=torch.float64
+    )
+    expected = src.clone()
+    expected[:, 1::2].cumsum_(0)
+    x = src.to(flag_gems.device)
+    view = x[:, 1::2]
+    assert flag_gems.cumsum_(view, 0) is view
+    utils.gems_assert_equal(x.cpu(), expected)
