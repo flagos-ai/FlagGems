@@ -1017,7 +1017,7 @@ def _linalg_cross_impl(input, other, dim, output=None):
 
 def linalg_cross(input, other, *, dim=-1):
     """NVIDIA Triton implementation of ``torch.linalg.cross``."""
-    logger.debug("GEMS_ENFLAME LINALG_CROSS")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_CROSS")
     return _linalg_cross_impl(input, other, dim)
 
 

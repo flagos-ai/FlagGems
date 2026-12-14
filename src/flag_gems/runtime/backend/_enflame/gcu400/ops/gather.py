@@ -316,7 +316,7 @@ def _gather_2d_fast(inp, dim, index, out):
 
 
 def gather(inp, dim, index, out=None, sparse_grad=False):
-    logger.debug("GEMS_ENFLAME GATHER")
+    logger.debug("GEMS_ENFLAME_GCU400 GATHER")
     if inp.ndim != index.ndim:
         raise IndexError(
             f"self and index must have the same number of dimensions, "

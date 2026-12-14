@@ -373,7 +373,7 @@ class Flipud(torch.autograd.Function):
 
 
 def flipud(self: torch.Tensor) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME FLIPUD")
+    logger.debug("GEMS_ENFLAME_GCU400 FLIPUD")
 
     if torch.is_grad_enabled() and self.requires_grad:
         return Flipud.apply(self)

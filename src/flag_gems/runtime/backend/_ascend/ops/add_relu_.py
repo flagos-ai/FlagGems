@@ -36,11 +36,15 @@ Backend facts measured on the target drive this structure:
     Gems accuracy suite passes 72/72).
 """
 
+import logging
+
 import torch
 import torch_npu  # noqa: F401  (must be imported before triton in this env)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # UB budget with the compiler's automatic multi-buffer: 3 tiles * 16 KB * 2.
 _BLOCK_32 = 4096  # fp32: 3 * 16 KB * 2 = 96 KB of ~192 KB
@@ -96,6 +100,7 @@ def _npow2(v):
 
 def add_relu_(self, other, *args, **kwargs):
     """In-place ``relu(self + alpha * other)``; returns the same tensor object."""
+    logger.debug("GEMS_ASCEND ADD_RELU_")
     alpha = kwargs.get("alpha", 1) if kwargs else 1
     if args:
         alpha = args[0]

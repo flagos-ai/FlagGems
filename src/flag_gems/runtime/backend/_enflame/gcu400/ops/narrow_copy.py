@@ -639,6 +639,7 @@ class NarrowCopyFunction(torch.autograd.Function):
 
 
 def narrow_copy(inp, dim, start, length):
+    logger.debug("GEMS_ENFLAME_GCU400 NARROW_COPY")
     if torch.is_grad_enabled() and isinstance(inp, torch.Tensor) and inp.requires_grad:
         return NarrowCopyFunction.apply(inp, dim, start, length)
     return _narrow_copy_forward_impl(inp, dim, start, length)

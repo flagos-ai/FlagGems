@@ -48,7 +48,7 @@ def embedding_dense_backward(
     of the embedding module is reused only when flag_gems has already taken over
     that aten op (enable scenario) and aten can no longer be entered.
     """
-    logger.debug("GEMS_ENFLAME EMBEDDING_DENSE_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 EMBEDDING_DENSE_BACKWARD")
     assert indices.dtype in (
         torch.int32,
         torch.int64,

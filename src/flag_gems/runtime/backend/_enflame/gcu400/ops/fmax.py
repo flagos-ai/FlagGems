@@ -237,7 +237,7 @@ def _fmax_forward(a, b):
 
 
 def fmax(a, b):
-    logger.debug("GEMS_ENFLAME FMAX")
+    logger.debug("GEMS_ENFLAME_GCU400 FMAX")
     if (
         torch.is_grad_enabled()
         and isinstance(a, torch.Tensor)

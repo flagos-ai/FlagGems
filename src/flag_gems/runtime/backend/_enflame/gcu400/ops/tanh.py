@@ -129,7 +129,7 @@ def _choose_block(N_total, itemsize):
 
 
 def tanh(self):
-    logger.debug("GEMS_ENFLAME TANH")
+    logger.debug("GEMS_ENFLAME_GCU400 TANH")
     inp = self.contiguous()
     N_total = inp.numel()
     out = torch.empty_like(inp)
@@ -191,7 +191,7 @@ def tanh_backward(grad_output, output):
 
 
 def tanh_(A):
-    logger.debug("GEMS_ENFLAME TANH_")
+    logger.debug("GEMS_ENFLAME_GCU400 TANH_")
     inp = A.contiguous()
     N_total = inp.numel()
     # Empty tensors have no launchable CTA; return early to avoid a 0-CTA grid.

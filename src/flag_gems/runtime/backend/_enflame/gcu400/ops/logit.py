@@ -181,7 +181,7 @@ def _logit_impl(input: torch.Tensor, eps=None, out: torch.Tensor = None):
 
 
 def logit(input, eps=None):
-    logger.debug("GEMS_ENFLAME LOGIT")
+    logger.debug("GEMS_ENFLAME_GCU400 LOGIT")
     return _logit_impl(input, eps=eps, out=None)
 
 
@@ -193,7 +193,7 @@ def logit_out(input, eps=None, out=None):
 
 
 def logit_(*args, **kwargs):
-    logger.debug("GEMS_ENFLAME LOGIT_")
+    logger.debug("GEMS_ENFLAME_GCU400 LOGIT_")
     if len(args) == 0:
         raise TypeError("logit_ expected at least 1 argument (got 0)")
     x = args[0]

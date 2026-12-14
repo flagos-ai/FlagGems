@@ -939,7 +939,7 @@ def linalg_cond(A, p=None):
     Returns:
         Tensor containing the condition number(s).
     """
-    logger.debug("GEMS_ENFLAME LINALG_COND")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_COND")
 
     assert A.dtype == torch.float32, f"linalg_cond only supports float32, got {A.dtype}"
 

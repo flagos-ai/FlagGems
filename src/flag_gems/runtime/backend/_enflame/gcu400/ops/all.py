@@ -365,7 +365,7 @@ def _launch_block_all(inp, out, O, B, C):  # noqa: E741
 
 
 def all(inp):
-    logger.debug("GEMS_ENFLAME ALL")
+    logger.debug("GEMS_ENFLAME_GCU400 ALL")
     inp = _to_u8_if_bool(inp)
     N_total = inp.numel()
     if N_total == 0:

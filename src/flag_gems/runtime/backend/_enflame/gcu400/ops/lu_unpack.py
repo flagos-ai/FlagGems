@@ -209,6 +209,7 @@ def lu_unpack(LU_data, LU_pivots, unpack_data=True, unpack_pivots=True):
     gets the fused backward. ``autograd.Function.forward`` runs with grad mode
     disabled, so the recursive entry resolves to the raw kernels.
     """
+    logger.debug("GEMS_ENFLAME_GCU400 LU_UNPACK")
     if torch.is_grad_enabled() and LU_data.requires_grad:
         return LuUnpackFunction.apply(LU_data, LU_pivots, unpack_data, unpack_pivots)
     return lu_unpack_forward(LU_data, LU_pivots, unpack_data, unpack_pivots)
