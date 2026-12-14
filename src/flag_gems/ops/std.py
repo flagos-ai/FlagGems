@@ -164,8 +164,22 @@ def _std_fused_dim_kernel(
     tl.store(out_ptrs, std_dev.to(Out.dtype.element_ty), mask=row_mask)
 
 
+def _std_heuristics(name):
+    config = runtime.get_heuristic_config(name)
+    if runtime.device.name != "npu":
+        return config
+    # Welford keeps three live accumulators. Each row in Ascend's unified
+    # buffer occupies at least 32 bytes, even for a single FP32 column.
+    # Align the trailing axis before deriving TILE_N and the one-tile flag.
+    if name == "softmax_non_inner":
+        tile_k = config["TILE_K"]
+        return {**config, "TILE_K": lambda args: min(1024, max(8, tile_k(args)))}
+    tile_n = config["TILE_N"]
+    return {**config, "TILE_N": lambda args: min(1024, tile_n(args))}
+
+
 @libentry()
-@triton.heuristics(runtime.get_heuristic_config("softmax_inner"))
+@triton.heuristics(_std_heuristics("softmax_inner"))
 @triton.jit(do_not_specialize=["correction"])
 def _std_dim_kernel_inner(
     Out,
@@ -219,7 +233,7 @@ def _std_dim_kernel_inner(
 
 
 @libentry()
-@triton.heuristics(runtime.get_heuristic_config("softmax_non_inner"))
+@triton.heuristics(_std_heuristics("softmax_non_inner"))
 @triton.jit(do_not_specialize=["correction"])
 def _std_dim_kernel_non_inner(
     Out,
