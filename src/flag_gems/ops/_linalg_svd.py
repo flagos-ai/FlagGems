@@ -81,6 +81,7 @@ def _svd_backward_coeff_kernel(
     NP: tl.constexpr,
     KP: tl.constexpr,
     KC: tl.constexpr,
+    PREC: tl.constexpr,
 ):
     """Build the k x k coefficient matrix of the real SVD backward, tiled.
 
@@ -125,10 +126,10 @@ def _svd_backward_coeff_kernel(
         mask=(offs_m[:, None] < M) & j_valid[None, :],
         other=0.0,
     )
-    gu_ij = tl.dot(tl.trans(u_i), gu_j, input_precision="tf32x3")
+    gu_ij = tl.dot(tl.trans(u_i), gu_j, input_precision=PREC)
     # Gu_ji = Gu[j0+a, i0+b] and the formula needs its transpose,
     # (Gu_ji)^T[a, b] = gU[j0+b] . U[i0+a] = Gu[i0+a, j0+b] -- the (i, j) block.
-    gu_ji_t = tl.trans(tl.dot(tl.trans(u_j), gu_i, input_precision="tf32x3"))
+    gu_ji_t = tl.trans(tl.dot(tl.trans(u_j), gu_i, input_precision=PREC))
     vh_row_i = pid_b.to(tl.int64) * K * N + offs_i[:, None] * N
     vh_row_j = pid_b.to(tl.int64) * K * N + offs_j[:, None] * N
     vh_i = tl.load(
@@ -151,10 +152,10 @@ def _svd_backward_coeff_kernel(
         mask=j_valid[:, None] & (offs_n[None, :] < N),
         other=0.0,
     )
-    gv_ij = tl.dot(vh_i, tl.trans(gvh_j), input_precision="tf32x3")
+    gv_ij = tl.dot(vh_i, tl.trans(gvh_j), input_precision=PREC)
     # Same relation for Gv: the formula consumes (Gv_ji)^T, which is the (i, j)
     # block again.
-    gv_ji_t = tl.trans(tl.dot(vh_j, tl.trans(gvh_i), input_precision="tf32x3"))
+    gv_ji_t = tl.trans(tl.dot(vh_j, tl.trans(gvh_i), input_precision=PREC))
     si = tl.load(S_ptr + pid_b.to(tl.int64) * K + offs_i, mask=i_valid, other=1.0)[
         :, None
     ]
@@ -457,7 +458,8 @@ def _svd_backward(grad_U, grad_S, grad_Vh, U, S, Vh):
     mp = _svd_bwd_pad(m)
     np = _svd_bwd_pad(n)
     # Tensor cores only where the per-k dot volume amortizes MMA setup.
-    prec = "tf32x3" if k >= _SVD_BWD_TENSORCORE_MIN_K else "ieee"
+    ascend = S.device.type == "npu"
+    prec = "tf32x3" if not ascend and k >= _SVD_BWD_TENSORCORE_MIN_K else "ieee"
     n_batch = 1
     for size in batch_shape:
         n_batch *= size
@@ -519,6 +521,7 @@ def _svd_backward(grad_U, grad_S, grad_Vh, U, S, Vh):
             NP=np,
             KP=kp,
             KC=_SVD_BWD_BLOCK_K,
+            PREC="ieee" if ascend else "tf32x3",
         )
         _svd_backward_input_kernel[
             lambda meta: (
@@ -625,6 +628,7 @@ def _linalg_svd(A, full_matrices=False, compute_uv=True, *, driver=None):
 
 def linalg_svd_backward(grad_U, grad_S, grad_Vh, U, S, Vh):
     """Return the first-order input gradient from real float32 SVD factors."""
+    logger.debug("GEMS LINALG_SVD_BACKWARD")
     if any(
         t is not None and t.dtype != torch.float32
         for t in (grad_U, grad_S, grad_Vh, U, S, Vh)

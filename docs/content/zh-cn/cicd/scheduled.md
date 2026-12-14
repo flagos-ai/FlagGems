@@ -32,8 +32,8 @@ weight: 20
 运行完整的算子测试套件（而非仅测试变更的算子）：
 
 - `cpp-op` —— 完整的 C++ 扩展测试套件。
-- `python-op` —— 以 `CHANGED_FILES=__ALL__` 运行 `tools/test-op.sh`，覆盖全部
-  `tests/test*.py` 测试用例。它以 8 个矩阵分片，通过共享的 `python-op-test.yaml`
+- `triton-test` —— 以 `CHANGED_FILES=__ALL__` 运行 `tools/test-op.sh`，覆盖全部
+  `tests/test*.py` 测试用例。它以 8 个矩阵分片，通过共享的 `triton-test.yaml`
   工作流运行在 `nvidia-a100-0` runner 上（一个配有一张 **NVIDIA A100-40G** GPU 的
   Pod，运行镜像 `nvcr.m.daocloud.io/nvidia/pytorch:26.11-py3`，由
   `.github/backends.json` 中的 `nvidia-a100` 条目配置），使用官方 upstream
@@ -41,7 +41,7 @@ weight: 20
   `op-ut-coverage-shard<N>` 构件（artifact）上传。
 - `ascend-op` —— 在 `cann9` runner 上以 4 个分片运行同一套完整测试，通过
   `backend-test.yaml` 使用 `ascend-cann900` 后端。
-- `examples` —— 对所有示例/模型测试运行 `tools/test-examples.sh`。
+- `examples` —— 在 `nvidia-a100-0` runner 上、与 `triton-test` 相同的容器镜像内，对所有示例/模型测试运行 `tools/test-examples.sh`。
 
 ## `coverage.yaml` — 将覆盖率发布到文档站点
 
