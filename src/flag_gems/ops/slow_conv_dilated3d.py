@@ -52,6 +52,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.dot_precision import dot_input_precision
 
 logger = logging.getLogger(__name__)
 
@@ -416,7 +417,13 @@ def _launch(
 
     BLOCK_CO, BLOCK_P, BK = _pick_blocks(N, COUT, CIN, P_TOTAL, KD * KH * KW, dtype)
     if dtype == torch.float32:
-        prec = 1 if CIN * KD * KH * KW >= 1024 else 0
+        # Backends that do not implement tf32x3 (Hygon, Enflame) report only
+        # ieee; PREC=0 keeps the same IEEE dot the small-K branch already uses.
+        prec = (
+            1
+            if CIN * KD * KH * KW >= 1024 and dot_input_precision("tf32x3") == "tf32x3"
+            else 0
+        )
     elif fp64:
         prec = 0
     else:

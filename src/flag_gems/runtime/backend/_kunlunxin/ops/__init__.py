@@ -447,6 +447,7 @@ from .convert_indices_from_csr_to_coo import (  # noqa: F401
 from .convert_indices_from_csr_to_coo_out import (  # noqa: F401
     _convert_indices_from_csr_to_coo_out,
 )
+from .convolution_overrideable_backward import convolution_overrideable_backward
 from .copy import copy, copy_
 from .copy_sparse_to_sparse_ import copy_sparse_to_sparse_
 from .copysign import copysign, copysign_out
@@ -459,6 +460,7 @@ from .cov import cov
 from .cudnn_batch_norm import cudnn_batch_norm  # noqa: F401
 from .cudnn_batch_norm_backward import cudnn_batch_norm_backward  # noqa: F401
 from .cudnn_convolution import cudnn_convolution  # noqa: F401
+from .cudnn_convolution_transpose import cudnn_convolution_transpose  # noqa: F401
 from .cudnn_grid_sampler_backward import (  # noqa: F401
     cudnn_grid_sampler_backward,
     cudnn_grid_sampler_backward_out,
@@ -978,6 +980,10 @@ from .sinc import sinc, sinc_, special_sinc
 from .sinh import sinh, sinh_  # noqa: F401
 from .slice_backward import slice_backward
 from .slice_scatter import slice_scatter
+from .slow_conv_dilated2d import (  # noqa: F401
+    slow_conv_dilated2d,
+    slow_conv_dilated2d_out,
+)
 from .slow_conv_dilated3d import slow_conv_dilated3d, slow_conv_dilated3d_out
 from .smooth_l1_loss import smooth_l1_loss, smooth_l1_loss_backward, smooth_l1_loss_out
 from .soft_margin_loss import soft_margin_loss, soft_margin_loss_out
@@ -1619,6 +1625,7 @@ __all__ = [
     "conv_transpose1d",
     "conv_transpose2d",
     "conv_transpose3d",
+    "convolution_overrideable_backward",
     "copy",
     "copy_",
     "copy_sparse_to_sparse_",
@@ -2585,6 +2592,7 @@ def _patch_fused_rms_norm_backward_ops_module():
 
 
 _patch_fused_rms_norm_backward_ops_module()
+
 
 # --- Route DivFunction.backward to the vendor div_backward kernel ---------------
 # ``SpecOpRegistrar`` only swaps the top-level ``flag_gems.div_backward``, but
