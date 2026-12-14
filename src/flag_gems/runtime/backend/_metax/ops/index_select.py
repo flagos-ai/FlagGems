@@ -78,15 +78,21 @@ def index_select(inp, dim, index):
     if index.ndim == 0:
         index = index.unsqueeze(0)
     dim = dim % inp.ndim
+    # Both kernels below read the index tensor with flat offsets, so a strided
+    # view (e.g. a sliced index) has to be materialised first; otherwise it
+    # selects the wrong rows instead of following index.stride(0).
+    index = index.contiguous()
     index_len = index.numel()
     inp_shape = list(inp.shape)
     N = inp_shape[dim]
-    M = inp.numel() // N
-    out_shape = list(inp.shape)
+    out_shape = list(inp_shape)
     out_shape[dim] = index_len
     out = torch.empty(out_shape, dtype=inp.dtype, device=inp.device)
+    if out.numel() == 0:
+        return out
 
     if inp.ndim == 2 and dim == 0:
+        M = inp.numel() // N
         BLOCK_SIZE = min(triton.next_power_of_2(M), 4096)
         if dim == 0:
             index_select_2d_opt_kernel[(index_len,)](

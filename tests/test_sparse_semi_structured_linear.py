@@ -236,6 +236,7 @@ def _assert_close(res, ref, dtype, atol):
     assert res.dtype == dtype
     ref = utils.to_reference(ref, True)
     if TO_CPU:
+        ref = ref.to("cpu")
         res = res.to("cpu")
     utils.gems_assert_close(res, ref, dtype, atol=atol)
 

@@ -1332,7 +1332,7 @@ def mm(a, b, *, out=None):
             out.zero_()
             return out
         if n == 1:
-            mv(a, b[:, 0], out=out[:, 0])
+            mv(a, b.squeeze(1), out=out.squeeze(1))
             return out
         if m == 1:
             mv(b.transpose(0, 1), a[0], out=out[0])

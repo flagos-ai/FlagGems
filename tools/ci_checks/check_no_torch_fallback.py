@@ -55,6 +55,10 @@ ALLOWED_TORCH_CALLS = {
     "ones_like",
     "arange",
     "from_numpy",
+    # Sparse tensor construction from indices and values.
+    "sparse_coo_tensor",
+    "sparse_csr_tensor",
+    "sparse_csc_tensor",
     "result_type",
     "promote_types",
     "is_grad_enabled",
@@ -140,6 +144,10 @@ ALLOWED_TORCH_NAMESPACES = {
     "gcu",
     "ixuca",
 }
+# torch.ops.aten.* calls that only query tensor metadata (no device compute).
+ALLOWED_ATEN_CALLS = {
+    "torch.ops.aten.is_non_overlapping_and_dense",
+}
 PRAGMA = "allow-torch-compute"
 CORE_DIRS = ("ops", "deprecated", "experimental_ops")
 VENDOR_SUBDIRS = ("ops", "deprecated", "fla")
@@ -185,6 +193,11 @@ def classify(name: str, aliases: set[str]) -> bool:
     if name.startswith("torch.nn.functional."):
         return True
     if name.startswith("torch.ops.aten."):
+        # torch.ops.aten.<op>[.<overload>]: allowed if <op> is a metadata/creation
+        # helper from ALLOWED_TORCH_CALLS or an explicit aten-only entry.
+        op = parts[3] if len(parts) > 3 else ""
+        if op in ALLOWED_TORCH_CALLS or f"torch.ops.aten.{op}" in ALLOWED_ATEN_CALLS:
+            return False
         return True
     # Bumps the autograd version counter after a direct device-kernel mutation;
     # it does not perform tensor computation.

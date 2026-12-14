@@ -11,12 +11,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-#
-# GCU400 customization (2026-11-21 retune): DMA bytes per tile (not CTAs or
-# num_stages) set the streaming bandwidth. Measured A/B on do_bench(median):
-# 512 KiB/tile at num_warps=4 reaches ~1.73 TB/s for fp32 and ~2.04 TB/s for
-# 16-bit in the big band, versus ~1.5 TB/s for the previous 256 KiB ladder;
-# the 1M-64M fp32 band prefers 8-byte lanes with a 64 KiB tile.
 import logging
 
 import torch
@@ -71,12 +65,7 @@ def _pick_launch(n, element_size):
         return element_size, max(triton.next_power_of_2(n), 64) * element_size, 4
     if n <= _SMALL_N:
         return element_size, _SMALL_TILE_BYTES, 4
-    if n >= _LARGE_N:
-        return element_size, _LARGE_TILE_BYTES, 4
-    if element_size == 4:
-        # Medium fp32 band: 8-byte lanes keep the DMA queue full.
-        return 8, _MEDIUM_WIDE_TILE_BYTES, 4
-    return element_size, _MEDIUM_TILE_BYTES, 2
+    return element_size, _MEDIUM_TILE_BYTES, 4
 
 
 def _widen(t, view_bytes):

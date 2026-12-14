@@ -127,6 +127,12 @@ class CudnnConvolutionBackwardBenchmark(base.GenericBenchmarkExcluse1D):
     flag_gems.vendor_name == "cambricon", reason="Issue #5254: Not supported"
 )
 def test_cudnn_convolution_backward():
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "aten gap: torch.cudnn_convolution has no GCU kernel "
+            "(aten::cudnn_convolution raises NotImplementedError), so the native "
+            "baseline cannot be timed and speedup is not measurable"
+        )
     bench = CudnnConvolutionBackwardBenchmark(
         case_fn=cudnn_convolution_backward_case_fn,
         build_inputs_fn=cudnn_convolution_backward_build_inputs_fn,

@@ -490,7 +490,16 @@ def test_multilabel_margin_loss_forward_backward_dtypes(dtype):
 
 
 @pytest.mark.multilabel_margin_loss_forward_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia",
+    reason="ProfilerActivity.CUDA is only available on NVIDIA hardware",
+)
 def test_multilabel_margin_loss_forward_backward_single_kernel():
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "torch.profiler reports device_time_total == 0 for every GCU event, "
+            "so the single-kernel launch count is not observable on this backend"
+        )
     from torch.profiler import ProfilerActivity, profile
 
     shape = (8, 128)
