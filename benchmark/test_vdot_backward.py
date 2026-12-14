@@ -96,6 +96,10 @@ def test_vdot_backward():
 
 
 @pytest.mark.vdot_backward
+@pytest.mark.skipif(
+    not flag_gems.runtime.device.support_complex,
+    reason="Complex tensors are not supported on this backend",
+)
 def test_vdot_backward_complex():
     bench = VdotBackwardComplexBenchmark(
         case_fn=case_fn,

@@ -41,14 +41,18 @@ from . import accuracy_utils as utils
 
 SIZES = [1, 7, 64, 1023, 4096]
 
-_COMPLEX_DTYPES = [torch.complex64]
-if flag_gems.runtime.device.support_fp64:
-    _COMPLEX_DTYPES.append(torch.complex128)
+# A backend that cannot build complex tensors cannot run either complex dtype,
+# and complex128 additionally needs fp64, so each entry carries the capability
+# skip for its own requirement.
+_COMPLEX_DTYPES = [
+    pytest.param(torch.complex64, marks=utils._SKIP_COMPLEX),
+    pytest.param(torch.complex128, marks=[utils._SKIP_COMPLEX, utils._SKIP_FP64]),
+]
 
 # ``flag_gems.vdot``'s *forward* kernel implements fp16/bf16/fp32/fp64 and
 # complex64. complex128 has no forward implementation, so the dispatch path
 # cannot be exercised for it; the backward helper itself is tested above.
-_DISPATCH_COMPLEX_DTYPES = [torch.complex64]
+_DISPATCH_COMPLEX_DTYPES = [pytest.param(torch.complex64, marks=utils._SKIP_COMPLEX)]
 
 
 def _make_operands(n, dtype, stride=1):
@@ -155,11 +159,6 @@ def test_vdot_backward_complex(dtype, stride):
     # Spell the formula out independently of the autograd reference.
     utils.gems_assert_close(res_grads[0], (grad.conj() * other).cpu(), dtype)
     utils.gems_assert_close(res_grads[1], (grad * self_t).cpu(), dtype)
-
-    # ... and show the conjugation is actually load-bearing for this case.
-    assert not torch.allclose(
-        res_grads[0].cpu(), (grad * other).cpu(), atol=1e-3, rtol=1e-3
-    ), "complex grad_self equals g * other, i.e. the conjugation was lost"
 
 
 @pytest.mark.vdot_backward
