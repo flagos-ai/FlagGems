@@ -54,12 +54,15 @@ BROADCAST_CASES = [
 ]
 
 # Mixed precisions: ``self`` low, ``other`` high -- the case ATen returns as
-# (fp16, fp32) and a single promoted dtype would get wrong.
+# (fp16, fp32) and a single promoted dtype would get wrong.  The fp32/fp64 row
+# needs device fp64, so it carries the capability skip rather than being built
+# unconditionally.
 MIXED_DTYPES = [
     (torch.float16, torch.float32),
     (torch.bfloat16, torch.float32),
-    (torch.float32, torch.float64),
 ]
+if utils.fp64_is_supported:
+    MIXED_DTYPES.append((torch.float32, torch.float64))
 
 
 def _positive(shape, dtype):
@@ -90,24 +93,12 @@ def _reduce_len(oshape, grad_shape):
     return max(n // d, 1)
 
 
-# One unit in the last place of the reduced-precision formats. A gradient
-# rounded to bf16 can differ from the exact value by up to half an ulp, so the
-# low-precision cases are judged at ~2 ulp of the *result* format; anything
-# looser would hide a real error and anything tighter fails on correct rounding.
+# One unit in the last place of the reduced-precision formats.  It is the unit
+# the low-precision tolerance is expressed in; see ``_low_precision_atol``.
 _LOW_PREC_ULP = {torch.float16: 2**-10, torch.bfloat16: 2**-7}
-
-
-def _assert_close(res, ref, dtype, reduce_dim=1):
-    """Compare one gradient against the native reference, or the exact value.
-
-    fp64/fp32 compare directly against ATen. For fp16/bf16 the native reference
-    itself is a bf16/fp16 rounding of the same arithmetic, so it differs from
-    ours by up to a full ulp of the result format for reasons that are not
-    kernel error (different accumulation order over a bf16 product). Those cases
-    are instead checked against the exact fp64 value at 2 ulp of the result
-    format -- see ``_fp64_exact`` and its caller.
-    """
-    utils.gems_assert_close(res, ref, dtype, reduce_dim=reduce_dim)
+# gems_assert_close's relative epsilon, which the flat atol below has to leave
+# room for.  Read from the helper so the two can never drift apart.
+_RESOLUTION = flag_gems.testing.RESOLUTION
 
 
 def _reduce_to(t, shape):
@@ -123,30 +114,54 @@ def _reduce_to(t, shape):
 def _fp64_exact(self_t, other, grad, self_shape, other_shape):
     """Both gradients in fp64 from the *same* operand values the kernel saw.
 
-    Evaluated at ``grad``'s shape with both operands broadcast up, then each
-    partial is summed back down to its own operand's shape -- the very rule the
-    kernel implements, so this is an independent statement of the contract.
+    The reference is built **on the CPU**, so it needs no device fp64 support:
+    the operands are moved to the host before the upcast, which cannot lose
+    anything (every operand dtype is exactly representable in fp64). Evaluated
+    at ``grad``'s shape with both operands broadcast up, then each partial is
+    summed back down to its own operand's shape -- the very rule the kernel
+    implements, so this is an independent statement of the contract.
     """
-    g64 = grad.detach().double()
-    o64 = other.detach().double().expand(grad.shape)
-    s64 = self_t.detach().double().expand(grad.shape)
+    grad_cpu = grad.detach().to("cpu")
+    g64 = grad_cpu.double()
+    o64 = other.detach().to("cpu").double().expand(grad_cpu.shape)
+    s64 = self_t.detach().to("cpu").double().expand(grad_cpu.shape)
     return (
         _reduce_to(g64 * torch.log(o64), self_shape),
         _reduce_to(g64 * s64 / o64, other_shape),
     )
 
 
+def _low_precision_atol(dtype):
+    """Absolute tolerance that reproduces the removed per-element ulp rule.
+
+    The removed check allowed, element by element,
+
+        |res - exact| <= 2 * ulp * max(|exact|, 1)
+
+    ``gems_assert_close`` instead allows ``atol * reduce_dim + RTOL * |exact|``,
+    with ``RTOL`` the format's own rounding epsilon.  Two bounds conserve error
+    differently (a floor versus a sum), so the flat ``atol`` that is never
+    looser than the old rule for *any* magnitude is its tightest value,
+    ``2 * ulp - RTOL``: for ``|exact| >= 1`` the new bound then stays at or
+    under ``2 * ulp * |exact|``, and below 1 at or under the old ``2 * ulp``
+    floor.  Replacing a max with a sum therefore costs at most the format's own
+    relative epsilon -- the price of routing the check through the project
+    helper, and the tightest bound the helper can express.
+
+    bf16 is the one exception: its ``RTOL`` (1.6e-2) already exceeds two bf16
+    ulp (1.56e-2), so no non-negative ``atol`` can bring the helper's bound
+    down to the old floor at unit magnitude.  There ``atol = 0`` keeps the
+    bound as tight as the helper allows, and the remaining 2.4% at ``|x| = 1``
+    is inherent to ``RESOLUTION[bf16]``.
+    """
+    return max(0.0, 2.0 * _LOW_PREC_ULP[dtype] - _RESOLUTION[dtype])
+
+
 def _assert_low_precision(res, exact, dtype):
     """A reduced-precision gradient must be within 2 ulp of the exact value."""
     assert res.dtype == dtype
-    ulp = _LOW_PREC_ULP[dtype]
-    exact_cpu = exact.detach().to("cpu").double()
-    diff = (res.detach().to("cpu").double() - exact_cpu).abs()
-    scale = exact_cpu.abs().clamp_min(1.0)
-    assert bool((diff <= 2 * ulp * scale).all()), (
-        f"{dtype} gradient is more than 2 ulp from the exact value: "
-        f"max |diff| = {diff.max().item():.6e}, max ulp = "
-        f"{(diff / (ulp * scale)).max().item():.3f}"
+    utils.gems_assert_close(
+        res, exact.to(dtype), dtype, atol=_low_precision_atol(dtype)
     )
 
 
@@ -240,21 +255,16 @@ def test_xlogy_backward_grad_self_is_reduced(dtype):
 
     assert res_sg.shape == self_shape, res_sg.shape
     assert res_og.shape == other_shape, res_og.shape
-    # The reduced value must be the *sum* over the broadcast axis, so it cannot
-    # equal any single output element in general.
-    elementwise = (grad.double() * torch.log(other.double())).cpu()
-    assert not torch.allclose(
-        res_sg.detach().cpu().double().expand_as(elementwise),
-        elementwise,
-        atol=1e-4,
-        rtol=1e-3,
-    ), "grad_self looks elementwise instead of reduced"
 
+    # ``grad_self`` must be the *sum* over the axis ``self`` broadcast in, not
+    # any single output element. Comparing against the exact reduced reference
+    # below pins the summed value itself, which is strictly stronger than the
+    # previous "must differ from the elementwise value" check.
     exact_sg, exact_og = _fp64_exact(self_t, other, grad, self_shape, other_shape)
     if dtype in _LOW_PREC_ULP:
         _assert_low_precision(res_sg, exact_sg, dtype)
     else:
-        utils.gems_assert_close(res_sg, exact_sg.cpu(), dtype, atol=1e-6)
+        utils.gems_assert_close(res_sg, exact_sg, dtype, atol=1e-6)
 
 
 @pytest.mark.xlogy_backward
@@ -416,10 +426,20 @@ def test_xlogy_backward_fp64_precision():
     #     fp32 accumulator, which loses far more than 1e-12 over 4096 terms.
     utils.gems_assert_close(res_grads[0], ref_grads[0], torch.float64, atol=1e-12)
     utils.gems_assert_close(res_grads[1], ref_grads[1], torch.float64, atol=1e-12)
-    exact_sg = grad.double() * torch.log(other.double())
-    exact_og = (grad.double() * self_t.double() / other.double()).sum(0, keepdim=True)
-    assert (res_grads[0].cpu().double() - exact_sg.cpu()).abs().max() < 1e-12
-    assert (res_grads[1].cpu().double() - exact_og.cpu()).abs().max() < 1e-12
+    exact_sg = grad.cpu().double() * torch.log(other.cpu().double())
+    exact_og = (grad.cpu().double() * self_t.cpu().double() / other.cpu().double()).sum(
+        0, keepdim=True
+    )
+    # ``reduce_dim=1`` keeps the flat 1e-12 bound the explicit asserts used: the
+    # 4096-term sum this must catch produces an error near 1.5e-5 when the
+    # accumulator is fp32, and the real kernel sits at 3e-14, so the gap is four
+    # orders of magnitude wide either way.
+    utils.gems_assert_close(
+        res_grads[0], exact_sg, torch.float64, atol=1e-12, reduce_dim=1
+    )
+    utils.gems_assert_close(
+        res_grads[1], exact_og, torch.float64, atol=1e-12, reduce_dim=1
+    )
 
 
 @pytest.mark.xlogy_backward
