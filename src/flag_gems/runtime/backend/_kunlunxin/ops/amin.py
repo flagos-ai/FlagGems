@@ -319,6 +319,14 @@ if _HAS_TLE:
     except Exception:  # pragma: no cover - environment without tle.raw
         _HAS_RAW = False
 
+# The precompiled raw payloads are not routed for now.  They cannot be
+# exercised on the local flagtree 0.7.1a1 image (object= is rejected there),
+# while CI on flagtree 0.7.1 failed test_amin shape (16, 128, 64, 60), dim=-1,
+# fp32 with 16% of rows missing the minimum -- the signature of the raw
+# row-min path.  Route forward reductions through the validated tle/Triton
+# kernels until the payloads are repacked and verified on that compiler.
+_HAS_RAW = False
+
 
 # Raw-path routing thresholds (P800, do_bench median vs torch.amin):
 #   * 3D middle-dim: raw wins hugely for mid>1 (0.86-1.19 vs 0.11-0.25 baseline).
@@ -694,6 +702,8 @@ def _tle_row_config(M, N, dtype):
             return None
         cap = 128
         yblock = min(ypow, cap)
+        if N % yblock:
+            return None
         return xblock, yblock
     if dtype == torch.bfloat16:
         xblock = 256 if M % 256 == 0 else (128 if M % 128 == 0 else 64)
@@ -703,6 +713,12 @@ def _tle_row_config(M, N, dtype):
         cap = 256
     yblock = min(triton.next_power_of_2(N), cap)
     yblock = max(yblock, 1)
+    # The reduction axis can only be reduced on tle.gpu when YBLOCK divides N;
+    # a masked tail on the LM tile is mis-lowered by the backend (stale LM
+    # bytes / wrong tl.where select), so tail widths fall back to the Triton
+    # row kernels.
+    if N % yblock:
+        return None
     return xblock, yblock
 
 
