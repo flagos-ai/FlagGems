@@ -141,52 +141,27 @@ def mm_kernel(
     A = A + (ram[:, None] * stride_am + rk[None, :] * stride_ak)
     B = B + (rk[:, None] * stride_bk + rbn[None, :] * stride_bn)
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=acc_dtype)
-    if EVEN_K:
-        for k in range(0, tl.cdiv(K, BLOCK_K * SPLIT_K)):
+    # Keep a single dot loop. In the ragged case every tile uses the same
+    # logical K mask and input conversions, including the final partial tile.
+    for k in range(0, tl.cdiv(K, BLOCK_K * SPLIT_K)):
+        if EVEN_K:
             a = tl.load(A)
             b = tl.load(B)
-            if AB_DTYPE is not None:
-                a = a.to(AB_DTYPE)
-                b = b.to(AB_DTYPE)
-            if fp8_fast_accum:
-                acc = tl.dot(
-                    a, b, acc, out_dtype=acc_dtype, input_precision=input_precision
-                )
-            else:
-                acc += tl.dot(
-                    a, b, out_dtype=acc_dtype, input_precision=input_precision
-                )
-            A += BLOCK_K * SPLIT_K * stride_ak
-            B += BLOCK_K * SPLIT_K * stride_bk
-    else:
-        loop_num = tl.cdiv(K, BLOCK_K * SPLIT_K) - 1
-        for k in range(0, loop_num):
-            a = tl.load(A)
-            b = tl.load(B)
-            if AB_DTYPE is not None:
-                a = a.to(AB_DTYPE)
-                b = b.to(AB_DTYPE)
-            if fp8_fast_accum:
-                acc = tl.dot(
-                    a, b, acc, out_dtype=acc_dtype, input_precision=input_precision
-                )
-            else:
-                acc += tl.dot(
-                    a, b, out_dtype=acc_dtype, input_precision=input_precision
-                )
-            A += BLOCK_K * SPLIT_K * stride_ak
-            B += BLOCK_K * SPLIT_K * stride_bk
-
-        _0 = tl.zeros((1, 1), dtype=C.dtype.element_ty)
-        k_remaining = K - loop_num * (BLOCK_K * SPLIT_K)
-        a = tl.load(A, mask=rk[None, :] < k_remaining, other=_0)
-        b = tl.load(B, mask=rk[:, None] < k_remaining, other=_0)
+        else:
+            valid_k = rk < K - k * (BLOCK_K * SPLIT_K)
+            a = tl.load(A, mask=valid_k[None, :], other=0.0)
+            b = tl.load(B, mask=valid_k[:, None], other=0.0)
+        if AB_DTYPE is not None:
+            a = a.to(AB_DTYPE)
+            b = b.to(AB_DTYPE)
         if fp8_fast_accum:
             acc = tl.dot(
                 a, b, acc, out_dtype=acc_dtype, input_precision=input_precision
             )
         else:
             acc += tl.dot(a, b, out_dtype=acc_dtype, input_precision=input_precision)
+        A += BLOCK_K * SPLIT_K * stride_ak
+        B += BLOCK_K * SPLIT_K * stride_bk
 
     acc = acc.to(C.dtype.element_ty)
     # rematerialize rm and rn to save registers
