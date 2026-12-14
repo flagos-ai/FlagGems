@@ -211,3 +211,27 @@ def test_round_backward_single_kernel():
     kernels = [item for item in launches if "round_backward" in item[0].lower()]
     assert len(kernels) == 1 and kernels[0][1] == 1, launches
     assert sum(count for _, count in launches) == 1, launches
+
+
+@pytest.mark.round
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("decimals", [5, 8, 20])
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin-specific aten::round.decimals override (Issue #8305)",
+)
+def test_round_decimals_aten_overload(dtype, decimals):
+    inp = torch.tensor(
+        [1.23456789, -12345.6789, 0.1, 123.456], dtype=dtype, device=flag_gems.device
+    )
+    ref = torch.round(utils.to_reference(inp), decimals=decimals)
+
+    with flag_gems.use_gems():
+        res = torch.round(inp, decimals=decimals)
+        res_out = torch.empty_like(inp)
+        torch.round(inp, decimals=decimals, out=res_out)
+        res_inplace = inp.clone().round_(decimals=decimals)
+
+    utils.gems_assert_equal(res, ref)
+    utils.gems_assert_equal(res_out, ref)
+    utils.gems_assert_equal(res_inplace, ref)

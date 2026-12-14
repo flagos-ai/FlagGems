@@ -65,6 +65,8 @@ def round_func_0(x):
 
 
 def _scale(decimals):
+    if decimals >= 309:
+        return float("inf")
     return 10.0**decimals
 
 

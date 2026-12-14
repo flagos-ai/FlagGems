@@ -2902,6 +2902,17 @@ _FULL_CONFIG = (
 if vendor_name == "amd":
     _FULL_CONFIG = _FULL_CONFIG + (("empty.memory_format", empty),)
 
+# aten::round.decimals, aten::round.decimals_out, and aten::round_.decimals
+# default to ATen's composite scaling in the input dtype, which overflows
+# float16 and saturates XPU's native round for large magnitudes (Issue #8305).
+# Kunlunxin's round / round_out / round_ already scale in float32.
+if vendor_name == "kunlunxin":
+    _FULL_CONFIG = _FULL_CONFIG + (
+        ("round.decimals", round),
+        ("round.decimals_out", round_out),
+        ("round_.decimals", round_),
+    )
+
 # Cache mapping from function name -> list of _FULL_CONFIG entries for quick lookup
 FULL_CONFIG_BY_FUNC = {}
 for _item in _FULL_CONFIG:
