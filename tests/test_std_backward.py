@@ -86,8 +86,12 @@ def test_std_backward_dispatch(dim, keepdim, correction, constant):
     inp.requires_grad_()
     ref_inp = utils.to_reference(inp, True)
     ref = torch.std(ref_inp, dim=dim, keepdim=keepdim, correction=correction)
-    with flag_gems.use_gems(include=["std"]):
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["std"])
         res = torch.std(inp, dim=dim, keepdim=keepdim, correction=correction)
+    finally:
+        lib._destroy()
     assert type(res.grad_fn).__name__ == "_StdBackward"
     outputs, refs = (res,), (ref,)
     grads = (torch.randn_like(res),)
@@ -112,8 +116,12 @@ def test_std_backward_complex(dtype, dim, correction):
     inp = torch.randn(3, 4, dtype=dtype, device=flag_gems.device).requires_grad_()
     ref_inp = utils.to_reference(inp, True)
     ref = torch.std(ref_inp, dim=dim, correction=correction)
-    with flag_gems.use_gems(include=["std"]):
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["std"])
         res = torch.std(inp, dim=dim, correction=correction)
+    finally:
+        lib._destroy()
     grad = torch.randn_like(res)
     actual = torch.autograd.grad(res, inp, grad)[0]
     expected = torch.autograd.grad(ref, ref_inp, utils.to_reference(grad, True))[0]
@@ -125,9 +133,12 @@ def test_std_backward_complex(dtype, dim, correction):
 @pytest.mark.std_backward
 def test_std_backward_cpu_scope():
     inp = torch.randn(3, 4, requires_grad=True)
-    with flag_gems.use_gems(include=["std"]):
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["std"])
         out = torch.std(inp, dim=1)
-        out = out
         assert out.requires_grad
         torch.autograd.grad(out.sum(), inp)
+    finally:
+        lib._destroy()
     assert torch.std(inp, dim=1).requires_grad
