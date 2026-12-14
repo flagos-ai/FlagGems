@@ -117,6 +117,8 @@ if _HAS_WS:
     ):
         grid_m = tl.cdiv(M, BM)
         grid_n = tl.cdiv(N, BN)
+        if GM == 1:
+            return tile // grid_n, tile % grid_n
         group = tile // (GM * grid_n)
         group_m = tl.minimum(GM, grid_m - group * GM)
         pm = group * GM + tile % group_m
@@ -692,6 +694,7 @@ if _HAS_WS:
         BK: tl.constexpr,
         GM: tl.constexpr,
         SMS: tl.constexpr,
+        UNROLL: tl.constexpr,
         STAGES: tl.constexpr,
     ):
         tile_count = tl.cdiv(M, BM) * tl.cdiv(N, BN)
@@ -700,7 +703,7 @@ if _HAS_WS:
         for batch in tl.range(0, count, num_stages=1):
             tile = tl.program_id(0) + batch * SMS
             pm, pn = _tile_index(tile, M, N, BM, BN, GM)
-            for block in tl.range(0, steps, num_stages=1):
+            for block in tl.range(0, steps, num_stages=1, loop_unroll_factor=UNROLL):
                 iteration = batch * steps + block
                 slot = writer.acquire(iteration)
                 _copy_fp8_tile(A, slot.a, (BM, BK), (pm * BM, block * BK), True)
@@ -728,15 +731,18 @@ if _HAS_WS:
         BK: tl.constexpr,
         GM: tl.constexpr,
         SMS: tl.constexpr,
+        UNROLL: tl.constexpr,
     ):
         tile_count = tl.cdiv(M, BM) * tl.cdiv(N, BN)
         steps: tl.constexpr = tl.cdiv(K, BK)
         count = tl.cdiv(tile_count - tl.program_id(0), SMS)
+        scale_a = tl.load(SA)
+        scale_b = tl.load(SB)
         for batch in tl.range(0, count, num_stages=1):
             tile = tl.program_id(0) + batch * SMS
             pm, pn = _tile_index(tile, M, N, BM, BN, GM)
             acc = tl.zeros((BM, BN), tl.float32)
-            for block in tl.range(0, steps, num_stages=1):
+            for block in tl.range(0, steps, num_stages=1, loop_unroll_factor=UNROLL):
                 iteration = batch * steps + block
                 ready = reader.wait(iteration)
                 acc = tle.gpu.wgmma(ready.slot.a, ready.slot.b0, acc, trans_b=True)
@@ -747,9 +753,13 @@ if _HAS_WS:
                 reader.release(iteration)
             rm = pm * BM + tl.arange(0, BM)
             rn = pn * BN + tl.arange(0, BN)
-            value = acc * tl.load(SA) * tl.load(SB)
+            value = acc * scale_a * scale_b
+            if tl.cdiv(M, BM) * BM * N < 2147483648:
+                row = rm * N
+            else:
+                row = rm.to(tl.int64) * N
             tl.store(
-                C + rm[:, None].to(tl.int64) * N + rn[None, :],
+                C + row[:, None] + rn[None, :],
                 value,
                 (rm[:, None] < M) & (rn[None, :] < N),
             )
@@ -777,6 +787,7 @@ if _HAS_WS:
         STAGES: tl.constexpr,
         GM: tl.constexpr,
         SMS: tl.constexpr,
+        UNROLL: tl.constexpr,
     ):
         aa = tle.gpu.alloc(
             (STAGES, BM, BK), A.dtype, scope=tle.gpu.smem, nv_mma_shared_layout=True
@@ -808,6 +819,7 @@ if _HAS_WS:
                         BK,
                         GM,
                         SMS,
+                        UNROLL,
                     ),
                 ),
                 (
@@ -825,6 +837,7 @@ if _HAS_WS:
                         BK,
                         GM,
                         SMS,
+                        UNROLL,
                         STAGES,
                     ),
                 ),
@@ -1476,9 +1489,10 @@ def _launch(a, b, out, sa, sb, sa_stride, sb_stride, bias, sr, sr_stride):
         and out.dtype == torch.bfloat16
         and out.is_contiguous()
     )
-    # A single M tile avoids reloading wide weights for each 32-row squad.
-    # Use the ordinary descriptor kernel without a warp-specialized pipe.
+    # Keep a single M tile for wide projections. Only aligned full N tiles
+    # use the persistent pipe, never the short-lived WS kernel.
     wide_tme = avoid_short_ws and m >= 96 and k in (2048, 7168) and n >= 8192
+    persistent_wide = wide_tme and n % 256 == 0 and 96 <= m <= 128
     prefer_masked_dot = avoid_short_ws and not wide_tme
     is_transposed_ws = (
         (m <= 8 and n >= 1024 and k >= 1024 and not (n == 1024 and k == 2048))
@@ -1524,7 +1538,17 @@ def _launch(a, b, out, sa, sb, sa_stride, sb_stride, bias, sr, sr_stride):
         )
     )
     family_config = None
-    if (m, n, k) == (64, 7168, 1024):
+    if m == n == k == 512:
+        # Avoid a persistent grid of just four tiles for small square products.
+        family_config = (32, 64, 256, 4, 2, 1, False)
+    elif (m, n, k) == (512, 256, 2048):
+        # Use four 256-deep stages instead of two 512-deep stages.
+        family_config = (64, 64, 256, 4, 4, 1, False)
+    elif (m, n, k) == (64, 384, 7168):
+        family_config = (32, 32, 1024, 4, 2, 1, True)
+    elif 128 < m <= 160 and n == 4096 and k == 1024:
+        family_config = (64, 64, 128, 4, 2, 1, False)
+    elif (m, n, k) == (64, 7168, 1024):
         # A wider N tile uses the available parallelism of this shallow-K row.
         family_config = (64, 128, 256, 8, 3, 2, False)
     elif (m, n, k) == (16, 4096, 1024):
@@ -1820,7 +1844,7 @@ def _launch(a, b, out, sa, sb, sa_stride, sb_stride, bias, sr, sr_stride):
         is_transposed_ws = family_config[-1]
     if (
         _HAS_WS
-        and not avoid_short_ws
+        and (not avoid_short_ws or persistent_wide)
         and (
             is_transposed_ws
             or is_short_ws
@@ -1842,10 +1866,18 @@ def _launch(a, b, out, sa, sb, sa_stride, sb_stride, bias, sr, sr_stride):
         and out.dtype == torch.bfloat16
         and out.is_contiguous()
     ):
-        if is_persistent_ws:
+        if is_persistent_ws or persistent_wide:
+            # Unroll the producer and consumer equally, retaining per-slot fences.
+            unroll = 1
             # Reuse TME buffers across output tiles; four slots avoid the
             # repeated-launch barrier failure seen with three-slot tiles.
-            if (m, n, k) == (16384, 1024, 2048):
+            if persistent_wide:
+                # The longer reduction needs four slots to hide the weight
+                # stream. For shorter K, double N with two slots instead.
+                bm, bn, bk = 128, 128 if k == 7168 else 256, 128
+                persistent_config = (1, 8, 4, 4 if k == 7168 else 2, 4)
+                unroll = 4
+            elif (m, n, k) == (16384, 1024, 2048):
                 # A 128x256 persistent tile clears the long-M K=2048 row better.
                 bm, bn, bk = 128, 256, 64
                 persistent_config = (1, 16, 4, 4, 4)
@@ -1862,6 +1894,15 @@ def _launch(a, b, out, sa, sb, sa_stride, sb_stride, bias, sr, sr_stride):
                 # Shallow-K tall rows favor wide persistent N tiles.
                 bm, bn, bk = 128, 256, 64
                 persistent_config = (1, 16, 4, 4, 4)
+            elif m >= 8192 and n == 2048 and k == 512:
+                bm, bn, bk = 256, 256, 128
+                persistent_config = (1, 16, 4, 2, 1)
+                unroll = 2
+            elif m >= 8192 and n >= 1536 and k in (1024, 1536) and n % 256 == 0:
+                # Two deeper K tiles keep the same shared-memory footprint
+                # while halving the number of pipeline handoffs.
+                bm, bn, bk = 256, 256, 128
+                persistent_config = (1, 16, 4, 2, 4)
             elif (m, n, k) == (3080, 7168, 256):
                 bm, bn, bk = 256, 128, 128
                 persistent_config = (1, 16, 4, 4, 4)
@@ -1880,7 +1921,22 @@ def _launch(a, b, out, sa, sb, sa_stride, sb_stride, bias, sr, sr_stride):
             _launch_ws_tuned(
                 persistent_fp8_kernel,
                 (min(sms, triton.cdiv(m, bm) * triton.cdiv(n, bn)),),
-                (aa, bb, out, sa, sb, m, n, k, bm, bn, bk, *persistent_config, sms),
+                (
+                    aa,
+                    bb,
+                    out,
+                    sa,
+                    sb,
+                    m,
+                    n,
+                    k,
+                    bm,
+                    bn,
+                    bk,
+                    *persistent_config,
+                    sms,
+                    unroll,
+                ),
                 fixed_config={"num_warps": persistent_config[1], "num_stages": 1},
             )
             return out
@@ -2061,7 +2117,9 @@ def _launch(a, b, out, sa, sb, sa_stride, sb_stride, bias, sr, sr_stride):
             bv, bk = 64, k
             dot_m = min(32 if k == 256 else 64, max(16, triton.next_power_of_2(m)))
         elif native_dot and n == 1:
-            bv, bk, dot_m = 64, 512, 16
+            # Shorter K steps reduce register pressure on tall GEMV grids.
+            bk = 128 if m >= 16384 and k == 4096 else 512
+            bv, dot_m = 64, 16
         elif native_dot and n <= 4:
             bv, bk, dot_m = 64, 256, 16
             split = min(8, max(1, triton.cdiv(k, 4096)))
@@ -2205,7 +2263,9 @@ def _launch(a, b, out, sa, sb, sa_stride, sb_stride, bias, sr, sr_stride):
             # reaching this branch; specialized/fixed routes above stay intact.
             bm, bn, bk = 256, 256, 64
             generic_stages = 4
-            if (m, n, k) == (16384, 12288, 2048):
+            if (m, n, k) == (16384, 12288, 2048) or (
+                k == 4096 and m >= 4096 and n >= 2048 and m % 256 == n % 256 == 0
+            ):
                 bk, generic_stages = 128, 2
             aa.block_shape = [bm, bk]
             bb.block_shape = [bn, bk]
@@ -2231,6 +2291,7 @@ def _launch(a, b, out, sa, sb, sa_stride, sb_stride, bias, sr, sr_stride):
                     generic_stages,
                     4,
                     sms,
+                    8 if k == 4096 and bk == 128 else 1,
                 ),
                 fixed_config={"num_warps": 16, "num_stages": 1},
             )
