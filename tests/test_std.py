@@ -193,10 +193,8 @@ def test_std_normalizes_dims(dim):
     ],
 )
 def test_std_host_rejects_invalid_dims(dim, error, message):
-    from flag_gems.ops.std import std
-
     with pytest.raises(error, match=message):
-        std(torch.ones((2, 3, 4), device="cpu"), dim=dim)
+        flag_gems.std(torch.ones((2, 3, 4), device="cpu"), dim=dim)
 
 
 @pytest.mark.std
@@ -211,11 +209,9 @@ def test_std_host_rejects_invalid_dims(dim, error, message):
     ],
 )
 def test_std_host_rejects_unsupported_dtype(dtype, error, message):
-    from flag_gems.ops.std import std
-
     source = torch.empty((2, 3), dtype=dtype, device="cpu")
     with pytest.raises(error, match=message) as caught:
-        std(source)
+        flag_gems.std(source)
     if dtype in (torch.bool, torch.int32):
         with pytest.raises(RuntimeError) as native:
             torch.std(source)

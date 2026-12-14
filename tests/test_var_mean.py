@@ -159,10 +159,8 @@ def test_var_mean_normalizes_dims(dim):
     ],
 )
 def test_var_mean_host_rejects_invalid_dims(dim, error, message):
-    from flag_gems.ops.var_mean import var_mean
-
     with pytest.raises(error, match=message):
-        var_mean(torch.ones((2, 3, 4), device="cpu"), dim=dim)
+        flag_gems.var_mean(torch.ones((2, 3, 4), device="cpu"), dim=dim)
 
 
 @pytest.mark.var_mean
@@ -177,11 +175,9 @@ def test_var_mean_host_rejects_invalid_dims(dim, error, message):
     ],
 )
 def test_var_mean_host_rejects_unsupported_dtype(dtype, error, message):
-    from flag_gems.ops.var_mean import var_mean
-
     source = torch.empty((2, 3), dtype=dtype, device="cpu")
     with pytest.raises(error, match=message) as caught:
-        var_mean(source)
+        flag_gems.var_mean(source)
     if dtype in (torch.bool, torch.int32):
         with pytest.raises(RuntimeError) as native:
             torch.var_mean(source)

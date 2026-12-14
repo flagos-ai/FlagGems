@@ -22,6 +22,8 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.reduction_helpers import normalize_dims
+from flag_gems.utils.variance import check_variance_dtype
 
 logger = logging.getLogger(__name__)
 
@@ -169,11 +171,12 @@ def var_mean_kernel_2(
 
 def var_mean(x, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS_KUNLUNXIN VAR_MEAN")
+    check_variance_dtype(x.dtype, "var_mean")
     if correction is None:
         correction = 1.0
 
-    if dim is None or len(dim) == x.ndim:
-        dim = list(range(x.ndim))
+    dim = normalize_dims(x, dim)
+    if len(dim) == x.ndim:
         shape = [1] * x.ndim
         N = x.numel()
         var = torch.empty(shape, dtype=x.dtype, device=x.device)
@@ -199,7 +202,6 @@ def var_mean(x, dim=None, *, correction=None, keepdim=False):
             )
     else:
         shape = list(x.shape)
-        dim = [d % x.ndim for d in dim]
         x = dim_compress(x, dim)
         N = 1
         for i in dim:

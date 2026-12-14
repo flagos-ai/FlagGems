@@ -23,7 +23,9 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.reduction_helpers import normalize_dims
 from flag_gems.utils.shape_utils import can_use_int32_index
+from flag_gems.utils.variance import check_variance_dtype
 
 logger = logging.getLogger(__name__)
 
@@ -560,11 +562,14 @@ def _std_dim_kernel_non_inner(
 
 def std(x, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS_ENFLAME_GCU400 STD")
+    # Preserve the global complex implementation on GCU400.
+    if not (x.is_complex() and dim is None and x.device.type == "gcu"):
+        check_variance_dtype(x.dtype, "std")
     effective_correction = 1.0 if correction is None else float(correction)
     original_shape = x.shape
     input_ndim = x.ndim
 
-    if dim is None:
+    if dim is None or dim == [] or dim == ():
         N = x.numel()
         if N == 0 or N - effective_correction <= 0:
             return torch.full([], float("nan"), device=x.device, dtype=x.dtype)
@@ -627,11 +632,7 @@ def std(x, dim=None, *, correction=None, keepdim=False):
         return out.view([1] * input_ndim) if keepdim else out
 
     else:
-        if isinstance(dim, int):
-            dim_list = [dim]
-        else:
-            dim_list = list(dim)
-        dim_list_normalized = [d % input_ndim for d in dim_list]
+        dim_list_normalized = normalize_dims(x, dim)
 
         if len(dim_list_normalized) == 1:
             dim0 = dim_list_normalized[0]
