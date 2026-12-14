@@ -595,7 +595,7 @@ def _cudagraph_index(inp, indices):
 
 
 def index(inp, indices):
-    logger.debug("GEMS_TSINGMICRO INDEX")
+    logger.debug("GEMS_TSINGMICRO_TX81 INDEX")
     if _FORCE_CUDAGRAPH:
         return _cudagraph_index(inp, indices)
     indices = list(indices)
