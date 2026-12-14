@@ -39,6 +39,17 @@ random.seed(time.time() // 100)
 
 
 @pytest.mark.std
+def test_std_leading_axis_uneven_partials():
+    source = (torch.arange(4099 * 13).reshape(4099, 13) % 31).float()
+    # A large constant column must survive the padded tail without 0 * inf.
+    source[:, 0] = float(2**70)
+    source[-1, 1] = 1024.0
+    expected = torch.std(source, dim=0, correction=1)
+    actual = flag_gems.std(source.to(flag_gems.device), dim=0, correction=1)
+    utils.gems_assert_close(actual, expected, torch.float32, atol=1e-5)
+
+
+@pytest.mark.std
 @pytest.mark.parametrize("shape", utils.REDUCTION_SHAPES)
 @pytest.mark.parametrize("dim", DIMS_LIST + [None])
 @pytest.mark.parametrize("correction", CORRECTION)
@@ -118,6 +129,17 @@ def test_operator_contract_std_strided_fp64(dim):
         equal_nan=True,
         torch_tolerances=(1e-5, 1e-5),
     )
+
+
+@pytest.mark.std
+@pytest.mark.parametrize(
+    "shape, dim", [((4099,), None), ((3, 257), 1), ((3, 5, 257), (1, 2))]
+)
+def test_std_constant_non_power_of_two_count(shape, dim):
+    source = torch.full(shape, -float(2**70), dtype=torch.float32)
+    expected = torch.std(source, dim=dim, correction=1)
+    actual = flag_gems.std(source.to(flag_gems.device), dim=dim, correction=1)
+    utils.gems_assert_equal(actual, expected)
 
 
 @pytest.mark.std

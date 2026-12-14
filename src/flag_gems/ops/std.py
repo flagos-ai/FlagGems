@@ -47,11 +47,40 @@ def _std_map_kernel(X, Tmp_mean, Tmp_m2, N, BLOCK_N: tl.constexpr):
     mask = offset < N
     x = tl.load(X + offset, mask=mask, other=0.0).to(cdtype)
     count = tl.sum(mask.to(tl.int64))
-    mean = tl.sum(x, axis=0) / count
-    delta = x - mean
+    # Center before averaging: a fused x - sum(x) * rcp(count) can
+    # leave a large nonzero residue even when the input is constant.
+    origin = tl.load(X + pid * BLOCK_N).to(cdtype)
+    centered = tl.where(mask, x - origin, 0.0)
+    offset_mean = tl.sum(centered, axis=0) / count
+    mean = origin + offset_mean
+    delta = centered - offset_mean
     m2 = tl.sum(tl.where(mask, delta * delta, 0.0), axis=0)
     tl.store(Tmp_mean + pid, mean)
     tl.store(Tmp_m2 + pid, m2)
+
+
+@triton.jit
+def _std_merge_m2(mean, count, m2, N, ASCEND: tl.constexpr, KEEP_DIMS: tl.constexpr):
+    if ASCEND:
+        # Ascend lowers only one- and two-input reductions. Combine the same
+        # Welford partials with scalar sums, relative to a populated lane.
+        lane = tl.arange(0, mean.shape[0])
+        if KEEP_DIMS:
+            first = lane[:, None] == 0
+        else:
+            first = lane == 0
+        origin = tl.sum(tl.where(first, mean, 0.0), 0, keep_dims=True)
+        weight = count.to(mean.dtype)
+        offset = tl.where(count > 0, mean - origin, 0.0)
+        center = tl.sum(offset * (weight / N), 0, keep_dims=True)
+        # A padded lane is the identity, even if center**2 overflows.
+        delta = tl.where(count > 0, offset - center, 0.0)
+        total = tl.sum(m2 + weight * delta * delta, 0, keep_dims=KEEP_DIMS)
+    else:
+        _, _, total = tl.reduce(
+            (mean, count, m2), axis=0, combine_fn=welford_combine, keep_dims=KEEP_DIMS
+        )
+    return total
 
 
 @triton.jit
@@ -64,6 +93,7 @@ def _std_reduce_kernel(
     BLOCK_NUM,
     BLOCK_SIZE: tl.constexpr,
     MAP_BLOCK: tl.constexpr,
+    ASCEND: tl.constexpr,
 ):
     cdtype: tl.constexpr = (
         tl.float64 if Tmp_mean.dtype.element_ty == tl.float64 else tl.float32
@@ -80,7 +110,7 @@ def _std_reduce_kernel(
         mean_acc, count_acc, m2_acc = welford_combine(
             mean_acc, count_acc, m2_acc, mean, count, m2
         )
-    _, _, m2 = tl.reduce((mean_acc, count_acc, m2_acc), 0, welford_combine)
+    m2 = _std_merge_m2(mean_acc, count_acc, m2_acc, N, ASCEND, False)
     variance = m2 / tl.maximum(N - correction, 0.0)
     tl.store(Out, sqrt_variance(variance))
 
@@ -108,6 +138,7 @@ def _std_fused_dim_kernel(
 
     mean_acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=cdtype)
     x_row_ptrs = X + row_offsets[:, None] * stride_x_row
+    origin = tl.load(x_row_ptrs, mask=row_mask[:, None], other=0.0).to(cdtype)
 
     for off in range(0, N, BLOCK_N):
         col_offsets = off + tl.arange(0, BLOCK_N)
@@ -115,7 +146,7 @@ def _std_fused_dim_kernel(
         x_ptrs = x_row_ptrs + col_offsets[None, :] * stride_x_col
         final_mask = row_mask[:, None] & col_mask[None, :]
         x = tl.load(x_ptrs, mask=final_mask, other=0.0)
-        mean_acc += x.to(cdtype)
+        mean_acc += tl.where(final_mask, x.to(cdtype) - origin, 0.0)
 
     mean = tl.sum(mean_acc, axis=1) / N
 
@@ -126,7 +157,7 @@ def _std_fused_dim_kernel(
         x_ptrs = x_row_ptrs + col_offsets[None, :] * stride_x_col
         final_mask = row_mask[:, None] & col_mask[None, :]
         x = tl.load(x_ptrs, mask=final_mask, other=0.0)
-        diff = x.to(cdtype) - mean[:, None]
+        diff = (x.to(cdtype) - origin) - mean[:, None]
         var_acc += tl.where(final_mask, diff * diff, 0.0)
 
     var = tl.sum(var_acc, axis=1)
@@ -139,8 +170,22 @@ def _std_fused_dim_kernel(
     tl.store(out_ptrs, std_dev.to(Out.dtype.element_ty), mask=row_mask)
 
 
+def _std_heuristics(name):
+    config = runtime.get_heuristic_config(name)
+    if runtime.device.name != "npu":
+        return config
+    # Welford keeps three live accumulators. Each row in Ascend's unified
+    # buffer occupies at least 32 bytes, even for a single FP32 column.
+    # Align the trailing axis before deriving TILE_N and the one-tile flag.
+    if name == "softmax_non_inner":
+        tile_k = config["TILE_K"]
+        return {**config, "TILE_K": lambda args: min(1024, max(8, tile_k(args)))}
+    tile_n = config["TILE_N"]
+    return {**config, "TILE_N": lambda args: min(1024, tile_n(args))}
+
+
 @libentry()
-@triton.heuristics(runtime.get_heuristic_config("softmax_inner"))
+@triton.heuristics(_std_heuristics("softmax_inner"))
 @triton.jit(do_not_specialize=["correction"])
 def _std_dim_kernel_inner(
     Out,
@@ -150,6 +195,7 @@ def _std_dim_kernel_inner(
     correction,
     TILE_N: tl.constexpr,
     ONE_TILE_PER_CTA: tl.constexpr,
+    ASCEND: tl.constexpr,
 ):
     cdtype: tl.constexpr = (
         tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
@@ -158,12 +204,14 @@ def _std_dim_kernel_inner(
     row = X + pid_m * N
 
     if ONE_TILE_PER_CTA:
-        # The whole row fits in one tile: load once, reuse for mean and M2.
+        # Center on the first value before reducing this single tile.
         n_offsets = tl.arange(0, TILE_N)
         mask = n_offsets < N
         x = tl.load(row + n_offsets, mask=mask, other=0.0).to(cdtype)
-        mean = tl.sum(x, axis=0) / N
-        diff = x - mean
+        origin = tl.load(row).to(cdtype)
+        centered = tl.where(mask, x - origin, 0.0)
+        mean = tl.sum(centered, axis=0) / N
+        diff = centered - mean
         m2 = tl.sum(tl.where(mask, diff * diff, 0.0), axis=0)
     else:
         # Single-read Welford. The old code read the whole row twice (once for
@@ -184,9 +232,7 @@ def _std_dim_kernel_inner(
             mean_acc += tl.where(mask, delta / tl.maximum(new_count, 1.0), 0.0)
             m2_acc += tl.where(mask, delta * (x - mean_acc), 0.0)
             count_acc = new_count
-        _mean, _count, m2 = tl.reduce(
-            (mean_acc, count_acc, m2_acc), axis=0, combine_fn=welford_combine
-        )
+        m2 = _std_merge_m2(mean_acc, count_acc, m2_acc, N, ASCEND, False)
 
     denom = N - correction
     var = m2 / tl.maximum(denom, 0.0)
@@ -195,7 +241,7 @@ def _std_dim_kernel_inner(
 
 
 @libentry()
-@triton.heuristics(runtime.get_heuristic_config("softmax_non_inner"))
+@triton.heuristics(_std_heuristics("softmax_non_inner"))
 @triton.jit(do_not_specialize=["correction"])
 def _std_dim_kernel_non_inner(
     Out,
@@ -207,6 +253,7 @@ def _std_dim_kernel_non_inner(
     TILE_N: tl.constexpr,
     TILE_K: tl.constexpr,
     ONE_TILE_PER_CTA: tl.constexpr,
+    ASCEND: tl.constexpr,
 ):
     cdtype: tl.constexpr = (
         tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
@@ -216,13 +263,17 @@ def _std_dim_kernel_non_inner(
     k_offsets = pid_k * TILE_K + tl.arange(0, TILE_K)[None, :]
 
     if ONE_TILE_PER_CTA:
-        # The whole reduced dim fits in one tile: load once, reuse for mean/M2.
+        # Each column has its own origin, including a partial last tile.
         n_offsets = tl.arange(0, TILE_N)[:, None]
         mask = (n_offsets < N) & (k_offsets < K)
         offsets = pid_m * N * K + n_offsets * K + k_offsets
         x = tl.load(X + offsets, mask=mask, other=0.0).to(cdtype)
-        mean = tl.sum(x, axis=0, keep_dims=True) / N
-        diff = x - mean
+        origin = tl.load(
+            X + pid_m * N * K + k_offsets, mask=k_offsets < K, other=0.0
+        ).to(cdtype)
+        centered = tl.where(mask, x - origin, 0.0)
+        mean = tl.sum(centered, axis=0, keep_dims=True) / N
+        diff = centered - mean
         m2 = tl.sum(tl.where(mask, diff * diff, 0.0), axis=0, keep_dims=True)
     else:
         # Single-read Welford (see the inner kernel). Each (n_lane, k) slot
@@ -242,12 +293,7 @@ def _std_dim_kernel_non_inner(
             mean_acc += tl.where(mask, delta / tl.maximum(new_count, 1.0), 0.0)
             m2_acc += tl.where(mask, delta * (x - mean_acc), 0.0)
             count_acc = new_count
-        _mean, _count, m2 = tl.reduce(
-            (mean_acc, count_acc, m2_acc),
-            axis=0,
-            combine_fn=welford_combine,
-            keep_dims=True,
-        )
+        m2 = _std_merge_m2(mean_acc, count_acc, m2_acc, N, ASCEND, True)
 
     denom = N - correction
     var = m2 / tl.maximum(denom, 0.0)
@@ -278,6 +324,7 @@ def std(x, dim=None, *, correction=None, keepdim=False):
     if N == 0:
         return fill_scalar_(out, float("nan"))
     x = contiguous_cast(x)
+    ascend = x.device.type == "npu"
     with torch_device_fn.device(x.device):
         if len(dims) == x.ndim:
             block = 1024
@@ -295,6 +342,7 @@ def std(x, dim=None, *, correction=None, keepdim=False):
                 chunks,
                 min(1024, triton.next_power_of_2(chunks)),
                 block,
+                ASCEND=ascend,
             )
         elif len(dims) == 1:
             d = dims[0]
@@ -305,10 +353,14 @@ def std(x, dim=None, *, correction=None, keepdim=False):
             for size in x.shape[d + 1 :]:
                 K *= size
             if K == 1:
-                _std_dim_kernel_inner[(M,)](out, x, M, N, effective_correction)
+                _std_dim_kernel_inner[(M,)](
+                    out, x, M, N, effective_correction, ASCEND=ascend
+                )
             else:
                 grid = lambda meta: (M, triton.cdiv(K, meta["TILE_K"]))
-                _std_dim_kernel_non_inner[grid](out, x, M, N, K, effective_correction)
+                _std_dim_kernel_non_inner[grid](
+                    out, x, M, N, K, effective_correction, ASCEND=ascend
+                )
         else:
             x = compress_dims(x, dims)
             M = out.numel()
