@@ -373,7 +373,7 @@ def scatter_add_2d_kernel(
 
 
 def scatter_add_0(inp, dim, index, src):
-    logger.debug("GEMS_ENFLAME SCATTER_ADD_0")
+    logger.debug("GEMS_ENFLAME_GCU400 SCATTER_ADD_0")
     dtype_convert = False
     if inp.dtype == torch.float16 or inp.dtype == torch.bfloat16:
         out = inp.to(torch.float32)
@@ -585,7 +585,7 @@ def _native_ok(x, index):
 
 
 def scatter_add_1(x, dim, index, src):
-    logger.debug("GEMS_ENFLAME SCATTER_ADD_1")
+    logger.debug("GEMS_ENFLAME_GCU400 SCATTER_ADD_1")
     index_dim_n = index.size(dim)
     inp_dim_n = x.size(dim)
     origin = x
@@ -681,7 +681,7 @@ def scatter_add_(x, dim, index, src):
 
 def scatter_add(inp, dim, index, src):
     """Non-in-place scatter_add: prefer the single-kernel one-hot write, else clone and go in place."""
-    logger.debug("GEMS_ENFLAME SCATTER_ADD")
+    logger.debug("GEMS_ENFLAME_GCU400 SCATTER_ADD")
 
     src_view = src.as_strided(index.shape, src.stride())
     if is_last_dim_flat(inp, dim, index, src_view):

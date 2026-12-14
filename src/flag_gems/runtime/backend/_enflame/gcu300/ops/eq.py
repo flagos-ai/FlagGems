@@ -60,14 +60,14 @@ def eq_func_scalar(x, y):
 
 
 def eq_scalar(A, B):
-    logger.debug("GEMS_ENFLAME EQ_SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU300 EQ_SCALAR")
     if _is_float64_scalar(A):
         return torch.eq(A.cpu(), B).to(A.device)
     return eq_func_scalar(A, B)
 
 
 def equal(x: torch.Tensor, y: torch.Tensor) -> bool:
-    logger.debug("GEMS_ENFLAME EQUAL")
+    logger.debug("GEMS_ENFLAME_GCU300 EQUAL")
     if x.shape != y.shape:
         return False
     eq_tensor = eq(x, y)

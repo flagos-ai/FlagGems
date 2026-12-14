@@ -499,7 +499,8 @@ def test_index_noncontiguous_leading(dtype, layout, mode):
 
 @pytest.mark.index
 @pytest.mark.skipif(
-    flag_gems.vendor_name != "ascend", reason="Ascend strided negative indexing"
+    flag_gems.vendor_name not in ("ascend", "enflame"),
+    reason="strided negative indexing regression",
 )
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("layout", ["transpose", "slice"])
@@ -578,7 +579,8 @@ def test_index_mask_coordinate_order(payload_dtype, mask_dtype, pattern):
 
 @pytest.mark.index
 @pytest.mark.skipif(
-    flag_gems.vendor_name != "ascend", reason="Ascend advanced indexing metadata"
+    flag_gems.vendor_name not in ("ascend", "enflame"),
+    reason="advanced indexing metadata regression",
 )
 @pytest.mark.parametrize("dtype", [torch.float32, torch.int64])
 @pytest.mark.parametrize("mode", ["scalar", "nonleading", "nonadjacent", "broadcast"])
@@ -668,7 +670,8 @@ def test_index_out_of_bounds_block_tail(count, bad):
 
 @pytest.mark.index
 @pytest.mark.skipif(
-    flag_gems.vendor_name != "ascend", reason="Ascend strided negative indexing"
+    flag_gems.vendor_name not in ("ascend", "enflame"),
+    reason="strided negative indexing regression",
 )
 @pytest.mark.parametrize("dtype", [torch.float32, torch.int64])
 @pytest.mark.parametrize("layout", ["transpose", "slice"])
@@ -693,7 +696,8 @@ def test_index_noncontiguous_suffix_tail(dtype, layout, paired):
 
 @pytest.mark.index
 @pytest.mark.skipif(
-    flag_gems.vendor_name != "ascend", reason="Ascend sparse strided indexing"
+    flag_gems.vendor_name not in ("ascend", "enflame"),
+    reason="sparse strided indexing regression",
 )
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("extent", [1025, 4097])

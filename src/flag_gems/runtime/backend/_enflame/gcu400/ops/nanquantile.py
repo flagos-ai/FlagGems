@@ -366,7 +366,7 @@ def _validate_args(inp, q, dim, interpolation, out):
 def _nanquantile_impl(
     inp, q, dim=None, keepdim=False, interpolation="linear", out=None
 ) -> Tensor:
-    logger.debug("GEMS_ENFLAME NANQUANTILE")
+    logger.debug("GEMS_ENFLAME_GCU400 NANQUANTILE")
     _validate_args(inp, q, dim, interpolation, out)
 
     original_ndim = inp.ndim
