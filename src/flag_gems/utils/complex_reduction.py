@@ -166,9 +166,11 @@ def _reduce_complex_tile(
             real = tl.reduce(real, axis=1, combine_fn=_real_product)
             imag = tl.full((BLOCK_M,), 0, acc_dtype)
     else:
-        real = tl.sum(tl.where(valid, real, 0), axis=1)
+        # The masked loads already zero-fill every invalid lane. Selecting
+        # a second time inside tl.sum can miscompile a strided row on XPU.
+        real = tl.sum(real, axis=1)
         if OUTPUT_COMPLEX:
-            imag = tl.sum(tl.where(valid, imag, 0), axis=1)
+            imag = tl.sum(imag, axis=1)
         else:
             imag = tl.full((BLOCK_M,), 0, acc_dtype)
     destination = 2 * (rows * SPLIT + split)
