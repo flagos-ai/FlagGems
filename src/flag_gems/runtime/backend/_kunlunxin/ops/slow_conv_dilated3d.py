@@ -57,7 +57,10 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.slow_conv_dilated3d import _slow_conv_dilated3d_impl
+from flag_gems.ops.slow_conv_dilated3d import (
+    _fill_bias_or_zero,
+    _slow_conv_dilated3d_impl,
+)
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
@@ -269,6 +272,10 @@ def _launch_xpu(
     WO,
     P_TOTAL,
 ):
+    if inp.numel() == 0:
+        _fill_bias_or_zero(out, bias)
+        return
+
     KD, KH, KW = kernel_size
     SD, SH, SW = stride
     PD, PH, PW = padding
@@ -389,11 +396,26 @@ def _launch_xpu(
         )
 
 
+def _check_operands(self, weight, bias):
+    """Match the native operand contract before the shared host path runs."""
+    if not torch.is_tensor(self) or not torch.is_tensor(weight):
+        return
+    if weight.dtype != self.dtype:
+        raise RuntimeError(
+            f"expected scalar type {self.dtype} but found {weight.dtype}"
+        )
+    if weight.device != self.device:
+        raise RuntimeError("weight must be on the same device as the input")
+    if bias is not None and torch.is_tensor(bias) and bias.device != self.device:
+        raise RuntimeError("bias must be on the same device as the input")
+
+
 def slow_conv_dilated3d(
     self, weight, kernel_size, bias=None, stride=1, padding=0, dilation=1
 ):
     """Direct 3-D dilated convolution (im2col + split-K GEMM on XPU)."""
     logger.debug("GEMS_KUNLUNXIN SLOW_CONV_DILATED3D")
+    _check_operands(self, weight, bias)
     return _slow_conv_dilated3d_impl(
         self,
         weight,
@@ -412,6 +434,7 @@ def slow_conv_dilated3d_out(
 ):
     """``aten::slow_conv_dilated3d.out``: writes into ``out`` and returns it."""
     logger.debug("GEMS_KUNLUNXIN SLOW_CONV_DILATED3D_OUT")
+    _check_operands(self, weight, bias)
     return _slow_conv_dilated3d_impl(
         self,
         weight,
