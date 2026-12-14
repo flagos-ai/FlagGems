@@ -43,6 +43,12 @@ def copy_to(out, inp):
     if out.shape != inp.shape:
         raise RuntimeError("copy source and destination must have the same shape")
     if out.numel():
+        if out.dtype == torch.bool and inp.dtype != torch.bool:
+            # A float store to bool can truncate fractional values. Use the
+            # same nonzero test as copy_ before converting to bool storage.
+            from flag_gems.ops.copy import copy_
+
+            return copy_(out, inp)
         _copy_value(inp, out0=out)
     return out
 
@@ -62,7 +68,10 @@ def prepare_out(out, shape, dtype, device):
         raise RuntimeError("input and out must be on the same device")
     if tuple(out.shape) != tuple(shape):
         out.resize_(shape)
-    if any(size > 1 and stride == 0 for size, stride in zip(out.shape, out.stride())):
+    # Empty outputs have no elements that can overlap, irrespective of stride.
+    if out.numel() > 1 and any(
+        size > 1 and stride == 0 for size, stride in zip(out.shape, out.stride())
+    ):
         raise RuntimeError("out has overlapping elements")
     return out
 

@@ -225,9 +225,45 @@ def scan_then_fan(inp, out, A, B, C, dtype):
             add_base_sum_abc_kernel[grid](out, partial_sum, B, C, part_num, BLOCK_SIZE)
 
 
+@libentry()
+@triton.jit
+def _scan_transposed_fp32(
+    inp, out, N: tl.constexpr, C: tl.constexpr, BLOCK_SIZE: tl.constexpr
+):
+    column = tl.program_id(0).to(tl.int64)
+    offset = tl.arange(0, BLOCK_SIZE)
+    valid = offset < N
+    values = tl.load(inp + column * N + offset, mask=valid, other=0.0)
+    prefix = tl.cumsum(values, axis=0)
+    tl.store(out + offset * C + column, prefix, mask=valid)
+
+
 def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
     if not isinstance(dim, int):
         raise TypeError("scan dim must be an integer")
+    # Contiguous last-axis scans need neither normalization of a dimension
+    # list nor a materialized input. Keep this fast path limited to the exact
+    # FP32 and signed INT32 widening contracts; other dtypes and out/in-place
+    # use the common validator below.
+    if device == "musa" and out is None and inp.ndim and dim in (-1, inp.ndim - 1):
+        in_dtype = inp.dtype
+        if (
+            (in_dtype == torch.float32 and dtype in (None, torch.float32))
+            or (in_dtype == torch.int32 and dtype in (None, torch.int64))
+        ) and inp.is_contiguous():
+            shape = inp.shape
+            numel = inp.numel()
+            if numel:
+                n = shape[-1]
+                result_dtype = torch.int64 if in_dtype == torch.int32 else in_dtype
+                input_device = inp.device
+                result = torch.empty(shape, dtype=result_dtype, device=input_device)
+                if torch_device_fn.current_device() == input_device.index:
+                    reduce_then_scan_row(inp, result, numel // n, n, result_dtype)
+                    return result
+                with torch_device_fn.device(input_device):
+                    reduce_then_scan_row(inp, result, numel // n, n, result_dtype)
+                    return result
     dims = normalize_dims(inp, dim)
     original_shape = inp.shape
     if dtype is None and out is not None:
@@ -237,7 +273,34 @@ def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
         raise RuntimeError("cumsum is not implemented for nonempty bool outputs")
     if out is not None and (out.dtype != dtype or out.device != inp.device):
         raise RuntimeError("cumsum out must match the requested dtype and input device")
-    inp = contiguous_cast(inp, dtype)
+    if device == "musa" and out is None:
+        if (
+            dtype == inp.dtype == torch.float32
+            and inp.ndim == 2
+            and dims[0] == 0
+            and 1 < inp.shape[0] <= 4096
+            and inp.shape[1] > 1
+            and inp.stride() == (1, inp.shape[0])
+        ):
+            n, columns = inp.shape
+            result = torch.empty(original_shape, dtype=dtype, device=inp.device)
+            # One tile per physically contiguous column, with a contiguous
+            # logical output. Avoid a separate transpose materialization.
+            tile = triton.next_power_of_2(n)
+            with torch_device_fn.device(inp.device):
+                _scan_transposed_fp32[(columns,)](
+                    inp, result, n, columns, tile, num_warps=8 if tile > 2048 else 4
+                )
+            return result
+        # Every existing integer scan widens its loaded values to int64
+        # before accumulation, so this conversion is exact without a copy.
+        loaded_widening = (
+            inp.dtype == torch.int32 and dtype == torch.int64 and inp.is_contiguous()
+        )
+    else:
+        loaded_widening = False
+    if not loaded_widening:
+        inp = contiguous_cast(inp, dtype)
     if inp.ndim == 0:
         inp = inp.reshape(1)
         dim = 0

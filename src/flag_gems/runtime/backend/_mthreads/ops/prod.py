@@ -23,6 +23,7 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.complex_reduction import complex_reduction
 from flag_gems.utils.reduction_helpers import (
     accumulation_dtype,
     contiguous_cast,
@@ -273,6 +274,8 @@ def prod_kernel_dim(
 
 def prod(inp, *, dtype=None):
     logger.debug("GEMS_MTHREADS PROD")
+    if inp.is_complex() or (dtype is not None and dtype.is_complex):
+        return complex_reduction(inp, None, False, dtype=dtype, operation="prod")
     dtype = reduction_dtype(inp, dtype)
     inp = contiguous_cast(inp, dtype)
 
@@ -301,6 +304,8 @@ def prod_dim(inp, dim=None, keepdim=False, *, dtype=None):
     if len(dims) != 1:
         raise RuntimeError("prod.dim expects one dimension")
     dim = dims[0]
+    if inp.is_complex() or (dtype is not None and dtype.is_complex):
+        return complex_reduction(inp, dim, keepdim, dtype=dtype, operation="prod")
     dtype = reduction_dtype(inp, dtype)
     inp = contiguous_cast(inp, dtype)
 
