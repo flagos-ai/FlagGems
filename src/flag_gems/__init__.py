@@ -2073,7 +2073,12 @@ _FULL_CONFIG = (
     ("log_sigmoid", log_sigmoid),
     ("log_sigmoid_backward", log_sigmoid_backward),
     ("log_sigmoid_backward.grad_input", log_sigmoid_backward_out),
-    ("log_sigmoid_forward", log_sigmoid_forward),
+    (
+        "log_sigmoid_forward",
+        log_sigmoid_forward,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("logaddexp", logaddexp),
     ("logaddexp.out", logaddexp_out),
     ("logaddexp2", logaddexp2),
