@@ -43,10 +43,11 @@ The generic implementation cannot compile on this backend at all:
   kernel (``CUDA error: invalid device function``), so the result is wrapped
   by a custom autograd Function instead (sparse upstream gradients hand their
   values back to the dense graph).
-* Dense-position vectors are capped at 32 lanes and the surviving dense chunks
-  are separate host-side launches: the XPU unroll pass miscompiles the
-  loop-carried vector when an in-kernel chunk loop runs three or more times
-  (probed; two chunks happen to work).
+* Dense-position vectors are capped (32 lanes for the case-A group form, 64
+  for the case-B trailing axis) and the surviving chunks are separate
+  host-side launches: the XPU unroll pass miscompiles the loop-carried vector
+  when an in-kernel chunk loop runs three or more times (probed; two chunks
+  happen to work).
 
 Semantics are unchanged: case A normalizes the entries that share every
 sparse coordinate except ``dim`` (per dense position); case B is a plain
@@ -64,9 +65,7 @@ import triton.language as tl
 
 from flag_gems.ops._sparse_log_softmax import _sparse_meta, _strides, _triton_cast
 
-from .copy import copy_
 from .copy_sparse_to_sparse_ import copy_sparse_to_sparse_
-from .nonzero import nonzero
 from .sort import sort
 
 logger = logging.getLogger(__name__)
@@ -78,6 +77,13 @@ _BLOCK = 512
 # reject loop-carried vectors wider than 32 lanes (probed: 128 lanes fails
 # TritonXPUUnrollControl, 32 compiles); wider dense blocks use more launches.
 _BLOCK_D = 32
+# Lane cap for the case-B trailing axis: 64 compiles for the forward and
+# backward kernels across the probed L sweep while 128 fails the same
+# TritonXPUUnrollControl pass (uni_sram OutOfResources); wider trailing axes
+# are chunked by the host into ``_BLOCK_I`` lanes.
+_BLOCK_I = 64
+# Entries per run-start / key-change tile of the sorted-key scans.
+_B_E = 16384
 
 # Integer payloads accumulate exactly in the sort-based merge.
 _COALESCE_INT_DTYPES = (
@@ -123,15 +129,43 @@ def _gid_kernel(
 
 
 @triton.jit
-def _first_flag_kernel(key_ptr, flag_ptr, n, BLOCK: tl.constexpr):
-    """Mark the first entry of every equal-key run of a sorted key array."""
+def _first_count_kernel(key_ptr, cnt_ptr, n, B_E: tl.constexpr):
+    """Count, per ``B_E``-entry tile of the sorted key array, how many equal-key
+    runs start in the tile.
+
+    Positions are global, so the first lane of every non-zero tile compares
+    against the previous tile's last key and a tile spanning ``span`` entries
+    of a run-free range reports ``span`` starts.
+    """
     pid = tl.program_id(0)
-    p = pid * BLOCK + tl.arange(0, BLOCK)
-    m = p < n
-    cur = tl.load(key_ptr + p, mask=m, other=-1)
-    prev = tl.load(key_ptr + p - 1, mask=m & (p > 0), other=-2)
-    first = (p == 0) | (cur != prev)
-    tl.store(flag_ptr + p, first.to(tl.int32), mask=m)
+    e = pid * B_E + tl.arange(0, B_E)
+    m = e < n
+    cur = tl.load(key_ptr + e, mask=m, other=0)
+    prev = tl.load(key_ptr + e - 1, mask=m & (e > 0), other=0)
+    first = m & ((e == 0) | (cur != prev))
+    tl.store(cnt_ptr + pid, tl.sum(first.to(tl.int32), axis=0))
+
+
+@triton.jit
+def _first_scatter_kernel(key_ptr, offsets_ptr, out_ptr, n, total, B_E: tl.constexpr):
+    """Write every run's start position into the compact ``out`` array.
+
+    ``offsets`` are the host-computed exclusive sums of the per-tile counts, so
+    each tile's starts land after the starts of every earlier tile.  The store
+    is *unmasked*: a masked scatter writes from masked-off lanes on this
+    backend, so every non-start lane is redirected to the spare ``total`` slot
+    that ``_set_end_kernel`` overwrites right after (the ``nonzero`` write
+    kernel uses the same dummy-slot pattern).
+    """
+    pid = tl.program_id(0)
+    e = pid * B_E + tl.arange(0, B_E)
+    m = e < n
+    cur = tl.load(key_ptr + e, mask=m, other=0)
+    prev = tl.load(key_ptr + e - 1, mask=m & (e > 0), other=0)
+    first = (e == 0) | (cur != prev)
+    loc = tl.cumsum(first.to(tl.int32), axis=0) - 1
+    dest = tl.where(m & first, tl.load(offsets_ptr + pid) + loc, total)
+    tl.store(out_ptr + dest, e.to(tl.int64))
 
 
 @triton.jit
@@ -211,6 +245,7 @@ def _dense_softmax_kernel(
     outer,
     L,
     inner,
+    base_i,
     stride_r,
     stride_l,
     outer_stride,
@@ -219,16 +254,20 @@ def _dense_softmax_kernel(
     """Case B: softmax along dense axis ``a`` (stride ``stride_l``) of the
     values block, vectorized over the trailing dense axes.
 
-    One program per ``(stored entry, outer)`` row; the reduce axis is walked
-    with scalar ``for`` loops and the trailing axes fill one lane vector, so
-    no 2-D masked tile is materialised (that form fails LLVM translation).
+    One program per ``(stored entry, outer, inner chunk)`` row; the reduce
+    axis is walked with scalar ``for`` loops and the trailing axes fill one
+    lane vector, so no 2-D masked tile is materialised (that form fails LLVM
+    translation).  ``base_i`` is the chunk's first trailing-axis position: the
+    host launches once per chunk because a lane vector wider than ``B_I`` does
+    not cover the row, and the host loop (instead of an in-kernel chunk loop)
+    also dodges the XPU unroll miscompile described in the module docstring.
     """
     pid = tl.program_id(0)
     r = pid // outer
     o = pid - r * outer
-    off_i = tl.arange(0, B_I)
-    inm = off_i < inner
-    base = r * stride_r + o * outer_stride + off_i
+    off = base_i + tl.arange(0, B_I)
+    inm = off < inner
+    base = r * stride_r + o * outer_stride + off
 
     mx = tl.full([B_I], NEGINF, dtype=tl.float32)
     for li in range(0, L):
@@ -319,19 +358,21 @@ def _bw_dense_kernel(
     outer,
     L,
     inner,
+    base_i,
     stride_r,
     stride_l,
     outer_stride,
     B_I: tl.constexpr,
 ):
     """Case B backward: ``dv = o * (g - sum_L g*o)``, one program per
-    ``(stored entry, outer)`` row (same lane layout as the forward)."""
+    ``(stored entry, outer, inner chunk)`` row (same lane layout and host-side
+    chunk loop as the forward)."""
     pid = tl.program_id(0)
     r = pid // outer
     o = pid - r * outer
-    off_i = tl.arange(0, B_I)
-    inm = off_i < inner
-    base = r * stride_r + o * outer_stride + off_i
+    off = base_i + tl.arange(0, B_I)
+    inm = off < inner
+    base = r * stride_r + o * outer_stride + off
 
     s = tl.zeros([B_I], dtype=tl.float32)
     for li in range(0, L):
@@ -482,29 +523,44 @@ def _run_profile(gid):
     n = int(gid.numel())
     if n < 2:
         return n == 1
-    B_E = 16384
-    ntile = triton.cdiv(n, B_E)
+    ntile = triton.cdiv(n, _B_E)
     counts = torch.empty(ntile, dtype=torch.int32, device=gid.device)
-    _runlen_kernel[(ntile,)](gid, counts, n, B_E=B_E)
+    _runlen_kernel[(ntile,)](gid, counts, n, B_E=_B_E)
     for i, c in enumerate(counts.tolist()):
         c = int(c)
-        span = min(B_E, n - i * B_E)
+        span = min(_B_E, n - i * _B_E)
         if c < span - 1:
             return False
     return True
 
 
 def _bounds_from_sorted(sorted_keys):
-    """Per-run bounds ``[lo, hi)`` of a sorted key array plus the run count."""
+    """Per-run bounds ``[lo, hi)`` of a sorted key array plus the run count.
+
+    A count pass followed by a scatter pass, both over ``_B_E``-entry tiles,
+    with the tiny per-tile exclusive prefix computed on the host.  The vendored
+    ``nonzero`` is deliberately not used: on this stack its packed ``tle.raw``
+    payload silently mangles 1-D inputs, and the coalesce / case-A bounds must
+    not inherit that failure mode.
+    """
     n = int(sorted_keys.numel())
-    flags = torch.empty(n, dtype=torch.int32, device=sorted_keys.device)
-    _first_flag_kernel[(triton.cdiv(n, _BLOCK),)](sorted_keys, flags, n, BLOCK=_BLOCK)
-    starts = nonzero(flags).reshape(-1)
-    ngroups = starts.numel()
-    bounds = torch.empty(ngroups + 1, dtype=torch.int64, device=sorted_keys.device)
-    copy_(bounds[:ngroups], starts)
-    _set_end_kernel[(1,)](bounds, ngroups, n)
-    return bounds, ngroups
+    device = sorted_keys.device
+    if n == 0:
+        return torch.zeros(1, dtype=torch.int64, device=device), 0
+    ntile = triton.cdiv(n, _B_E)
+    counts = torch.empty(ntile, dtype=torch.int32, device=device)
+    _first_count_kernel[(ntile,)](sorted_keys, counts, n, B_E=_B_E)
+    offsets = []
+    total = 0
+    for c in counts.tolist():
+        offsets.append(total)
+        total += int(c)
+    bounds = torch.empty(total + 1, dtype=torch.int64, device=device)
+    if total:
+        off_t = torch.tensor(offsets, dtype=torch.int64, device=device)
+        _first_scatter_kernel[(ntile,)](sorted_keys, off_t, bounds, n, total, B_E=_B_E)
+    _set_end_kernel[(1,)](bounds, total, n)
+    return bounds, total
 
 
 def _resolve_dim(self, dim):
@@ -630,32 +686,38 @@ def _case_a_backward(cfg, grad_out, out_values, dv):
 
 
 def _case_b_forward(cfg, values, out_values):
-    _dense_softmax_kernel[(cfg["nnz"] * cfg["outer"],)](
-        values,
-        out_values,
-        cfg["outer"],
-        cfg["L"],
-        cfg["inner"],
-        cfg["stride_r"],
-        cfg["stride_l"],
-        cfg["outer_stride"],
-        B_I=cfg["B_I"],
-    )
+    # One launch per trailing-axis chunk: a single lane vector covers at most
+    # ``B_I`` positions, so every chunk of a wider row needs its own launch.
+    for base_i in range(0, cfg["inner"], cfg["B_I"]):
+        _dense_softmax_kernel[(cfg["nnz"] * cfg["outer"],)](
+            values,
+            out_values,
+            cfg["outer"],
+            cfg["L"],
+            cfg["inner"],
+            base_i,
+            cfg["stride_r"],
+            cfg["stride_l"],
+            cfg["outer_stride"],
+            B_I=cfg["B_I"],
+        )
 
 
 def _case_b_backward(cfg, grad_out, out_values, dv):
-    _bw_dense_kernel[(cfg["nnz"] * cfg["outer"],)](
-        grad_out,
-        out_values,
-        dv,
-        cfg["outer"],
-        cfg["L"],
-        cfg["inner"],
-        cfg["stride_r"],
-        cfg["stride_l"],
-        cfg["outer_stride"],
-        B_I=cfg["B_I"],
-    )
+    for base_i in range(0, cfg["inner"], cfg["B_I"]):
+        _bw_dense_kernel[(cfg["nnz"] * cfg["outer"],)](
+            grad_out,
+            out_values,
+            dv,
+            cfg["outer"],
+            cfg["L"],
+            cfg["inner"],
+            base_i,
+            cfg["stride_r"],
+            cfg["stride_l"],
+            cfg["outer_stride"],
+            B_I=cfg["B_I"],
+        )
 
 
 def triton_coalesce(self):
@@ -727,9 +789,10 @@ class _Coalesce(torch.autograd.Function):
     on this stack (``coalesce_sparse_reduce_with_segment_descriptor`` raises
     ``XDNN_UNIMPLEMENTED``), which blocks every caller that builds an integer
     sparse input -- including the accuracy test's own input construction.  The
-    import-time registration below routes the op to this Triton implementation
-    for all payload dtypes; the forward output is the same sorted, duplicate-
-    summed COO result as the native op.
+    import-time registration below routes exactly those payload dtypes to this
+    Triton implementation; every dtype with a working native kernel keeps it.
+    The forward output is the same sorted, duplicate-summed COO result as the
+    native op.
     """
 
     @staticmethod
@@ -738,8 +801,12 @@ class _Coalesce(torch.autograd.Function):
         src = self
         wide = None
         if vals_dtype == torch.bool:
-            # bool payloads are merged as int8 counts and cast back.
-            wide = torch.int8
+            # Native bool coalesce treats duplicate values as a logical OR
+            # (``True + True -> True``).  int8 cannot carry that count: a
+            # coordinate holding 256 duplicates wraps back to 0 and would
+            # coalesce to False, so the counts accumulate in int32 (an nnz
+            # count always fits) and cast back as ``!= 0``.
+            wide = torch.int32
             src = torch.sparse_coo_tensor(  # allow-torch-compute: COO container
                 self._indices(),
                 _triton_cast(self._values(), wide),
@@ -778,14 +845,33 @@ class _Coalesce(torch.autograd.Function):
         )
 
 
-def _coalesce_impl(self):
+def _coalesce_impl(keyset, self):
     if self.is_coalesced():
         return self
+    if self.dtype not in _COALESCE_VENDOR_MISSING_DTYPES:
+        # Payloads with a working native kernel keep the vendor implementation
+        # (and its performance); the override below only shadows them.
+        return _coalesce_native_kernel.call_boxed(keyset, self)
     return _Coalesce.apply(self)
 
 
+# Payload dtypes the vendor sparse bridge cannot coalesce: int8/uint8/int64
+# raise ``XDNN_UNIMPLEMENTED`` in
+# ``coalesce_sparse_reduce_with_segment_descriptor`` (probed).  Every other
+# payload dtype (float16/bfloat16/float32/float64/int16/int32/bool) coalesces
+# natively, so only the missing three route to the Triton merge.
+_COALESCE_VENDOR_MISSING_DTYPES = (torch.int8, torch.uint8, torch.int64)
+
+# The native SparseCUDA kernel, captured before the registration below
+# replaces it.  ``call_boxed`` invokes that kernel directly (no dispatcher
+# round trip), so the native path is preserved bit-for-bit.
+_coalesce_native_kernel = torch.library.get_kernel("aten::coalesce", "SparseCUDA")
+
+
 _coalesce_aten_lib = torch.library.Library("aten", "IMPL")
-_coalesce_aten_lib.impl("coalesce", _coalesce_impl, "SparseCUDA", allow_override=True)
+_coalesce_aten_lib.impl(
+    "coalesce", _coalesce_impl, "SparseCUDA", with_keyset=True, allow_override=True
+)
 
 
 def _normalize_input(self, shape, out_dtype):
@@ -858,7 +944,9 @@ def _plan(shape, k, d, dense_shape, nnz, nc_indices, out_dtype, group_bw):
         cfg["L"] = D[a]
         cfg["outer"] = _prod(D[:a])
         cfg["inner"] = _prod(D[a + 1 :])
-        cfg["B_I"] = min(_pow2(cfg["inner"]), 128)
+        # Lane vector cap; a wider trailing axis is covered by the host-side
+        # chunk loop in ``_case_b_forward`` / ``_case_b_backward``.
+        cfg["B_I"] = min(_pow2(cfg["inner"]), _BLOCK_I)
         cfg["stride_r"] = m
         cfg["stride_l"] = cfg["inner"]
         cfg["outer_stride"] = D[a] * cfg["inner"]

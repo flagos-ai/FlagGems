@@ -272,7 +272,10 @@ _DTYPE_NONE_ROWS = tu.selected_cases(
 )
 
 # Hybrid COO rows: (shape, sparse_dim, nnz, dim). Reductions run over sparse axes and
-# over dense value axes, including the fully dense sparse_dim 0 form.
+# over dense value axes, including the fully dense sparse_dim 0 form. The last two
+# rows put ``dim`` on a dense axis whose trailing extent (300/200) is wider than the
+# 64-lane vector: every host-side chunk of the row must be reduced and written, not
+# just the first one.
 _HYBRID_ROWS = tu.selected_cases(
     [
         ((8, 9, 4, 5), 2, 64, 2),
@@ -282,6 +285,8 @@ _HYBRID_ROWS = tu.selected_cases(
         ((4,), 0, 1, 0),
         ((4, 5), 0, 1, 0),
         ((4, 5), 0, 1, 1),
+        ((2, 3, 4, 300), 2, 6, 2),
+        ((2, 3, 5, 2, 200), 2, 6, 3),
     ],
     quick=[],
 )
@@ -455,12 +460,27 @@ def test__sparse_softmax_backward(case, value_range, dtype):
     tu.assert_result_close(res_grad, ref_grad)
 
 
+# Hybrid backward rows: (shape, sparse_dim, dim). The first row keeps ``dim`` on a
+# sparse axis (case-A group backward); the case-B rows put it on a dense axis, and
+# the trailing extents 300/200 exceed the 64-lane vector, so the gradient is pinned
+# per host-side chunk as well.
+_HYBRID_BACKWARD_ROWS = tu.selected_cases(
+    [
+        ((8, 6, 4), 2, 1),
+        ((2, 3, 4, 300), 2, 2),
+        ((2, 3, 5, 2, 200), 2, 3),
+    ],
+    quick=[((2, 3, 4, 300), 2, 2)],
+)
+
+
 @pytest.mark.sparse_softmax
+@pytest.mark.parametrize("case", _HYBRID_BACKWARD_ROWS)
 @pytest.mark.parametrize("dtype", _DEFAULT_FORM_DTYPES)
-def test__sparse_softmax_backward_hybrid(dtype):
+def test__sparse_softmax_backward_hybrid(case, dtype):
     """Hybrid COO (values carry dense dims) backward: the group sum is taken
     per dense position, not across positions."""
-    shape, sparse_dim, dim = (8, 6, 4), 2, 1
+    shape, sparse_dim, dim = case
     dense = shape[sparse_dim:]
     indices = _linear_coords(shape[:sparse_dim], 24)
     values = tu.make_input(dtype, (indices.shape[1],) + dense, ["-1", "1"])
@@ -646,14 +666,22 @@ def test_kunlunxin_sparse_softmax_vendor_rejections():
         flag_gems._sparse_softmax(inp32, 0, half_to_float=True)
 
 
+# Payload dtypes the vendored override actually serves: the vendor sparse
+# bridge raises XDNN_UNIMPLEMENTED for exactly int8/uint8/int64, so every other
+# dtype keeps (and is expected to keep) the native coalesce kernel.
+_COALESCE_OVERRIDE_DTYPES = [torch.int8, torch.uint8] + (
+    [torch.int64] if _DEVICE.support_int64 else []
+)
+
+
 @pytest.mark.sparse_softmax
 @pytest.mark.skipif(
     not _IS_KUNLUNXIN,
-    reason="the process-global aten::coalesce override is registered at import "
+    reason="the dtype-scoped aten::coalesce override is registered at import "
     "time only by the kunlunxin backend (the vendor sparse bridge has no "
-    "int64/bool coalesce kernel); other backends keep the native op",
+    "int8/uint8/int64 coalesce kernel); other backends keep the native op",
 )
-@pytest.mark.parametrize("dtype", [torch.int64, torch.bool])
+@pytest.mark.parametrize("dtype", _COALESCE_OVERRIDE_DTYPES)
 def test_kunlunxin_coalesce_override(dtype):
     """``aten::coalesce`` is replaced for SparseCUDA at import time, so every
     sparse COO coalesce caller on this backend changes, not just
@@ -679,6 +707,33 @@ def test_kunlunxin_coalesce_override(dtype):
     assert torch.equal(res._indices().cpu(), ref._indices())
     assert torch.equal(res._values().cpu(), ref._values())
     assert torch.equal(res.cpu().to_dense(), ref.to_dense())
+
+
+@pytest.mark.sparse_softmax
+@pytest.mark.skipif(
+    not _IS_KUNLUNXIN,
+    reason="pins the kunlunxin aten::coalesce behaviour, where the payload "
+    "dtype decides between the native kernel and the vendored Triton merge",
+)
+def test_kunlunxin_coalesce_bool_duplicates():
+    """bool payloads coalesce as a logical OR (``True + True -> True``).
+
+    A byte-wide duplicate count wraps modulo 256, so a coordinate holding a
+    multiple of 256 ``True`` entries would coalesce to ``False``; the OR
+    contract must hold for any duplicate multiplicity.
+    """
+    n = 256
+    indices = torch.zeros(2, n, dtype=torch.long, device=flag_gems.device)
+    values = torch.ones(n, dtype=torch.bool, device=flag_gems.device)
+    inp = torch.sparse_coo_tensor(indices, values, (2, 3), device=flag_gems.device)
+
+    res = inp.coalesce()
+
+    ref = torch.sparse_coo_tensor(indices.cpu(), values.cpu(), (2, 3)).coalesce()
+    assert res._nnz() == 1 == ref._nnz()
+    assert torch.equal(res._indices().cpu(), ref._indices())
+    assert torch.equal(res._values().cpu(), ref._values())
+    assert res._values().tolist() == [True]
 
 
 @pytest.mark.skipif(
