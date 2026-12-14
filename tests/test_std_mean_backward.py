@@ -105,8 +105,12 @@ def test_std_mean_backward_dispatch(dim, keepdim, correction, constant, output):
     inp.requires_grad_()
     ref_inp = utils.to_reference(inp, True)
     ref = torch.std_mean(ref_inp, dim=dim, keepdim=keepdim, correction=correction)
-    with flag_gems.use_gems(include=["std_mean_correction"]):
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["std_mean_correction"])
         res = torch.std_mean(inp, dim=dim, keepdim=keepdim, correction=correction)
+    finally:
+        lib._destroy()
     assert type(res[0].grad_fn).__name__ == "_StdMeanBackward"
     indices = {"std": (0,), "mean": (1,), "both": (0, 1)}[output]
     outputs = tuple(res[i] for i in indices)
@@ -132,8 +136,12 @@ def test_std_mean_backward_mean_only_nonfinite_std(value, dim):
     inp = torch.full((3, 4), value, device=flag_gems.device, requires_grad=True)
     ref_inp = utils.to_reference(inp, True)
     ref = torch.std_mean(ref_inp, dim=dim, correction=1)
-    with flag_gems.use_gems(include=["std_mean_correction"]):
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["std_mean_correction"])
         res = torch.std_mean(inp, dim=dim, correction=1)
+    finally:
+        lib._destroy()
     grad = torch.randn_like(res[1])
     actual = torch.autograd.grad(res[1], inp, grad)[0]
     expected = torch.autograd.grad(ref[1], ref_inp, utils.to_reference(grad, True))[0]
@@ -150,8 +158,12 @@ def test_std_mean_backward_complex(dtype, output, dim):
     inp = torch.randn(3, 4, dtype=dtype, device=flag_gems.device).requires_grad_()
     ref_inp = utils.to_reference(inp, True)
     ref = torch.std_mean(ref_inp, dim=dim, correction=1)
-    with flag_gems.use_gems(include=["std_mean_correction"]):
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["std_mean_correction"])
         res = torch.std_mean(inp, dim=dim, correction=1)
+    finally:
+        lib._destroy()
     indices = {"std": (0,), "mean": (1,), "both": (0, 1)}[output]
     outputs = tuple(res[i] for i in indices)
     refs = tuple(ref[i] for i in indices)
@@ -168,9 +180,12 @@ def test_std_mean_backward_complex(dtype, output, dim):
 @pytest.mark.std_mean_backward
 def test_std_mean_backward_cpu_scope():
     inp = torch.randn(3, 4, requires_grad=True)
-    with flag_gems.use_gems(include=["std_mean_correction"]):
-        out = torch.std_mean(inp, dim=1)
-        out = out[0]
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["std_mean_correction"])
+        out = torch.std_mean(inp, dim=1)[0]
         assert out.requires_grad
         torch.autograd.grad(out.sum(), inp)
+    finally:
+        lib._destroy()
     assert torch.std_mean(inp, dim=1)[0].requires_grad
