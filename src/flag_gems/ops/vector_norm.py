@@ -710,7 +710,7 @@ class _VectorNormFunction(torch.autograd.Function):
 
 def linalg_vector_norm(x, ord=2, dim=None, keepdim=False, dtype=None):
     """Autograd-aware implementation registered for ``aten::linalg_vector_norm``."""
-    logger.debug("GEMS VECTOR_NORM")
+    logger.debug("GEMS LINALG_VECTOR_NORM")
     if isinstance(dim, int):
         dim = [dim]
     if torch.is_grad_enabled() and x.requires_grad:
@@ -726,4 +726,5 @@ linalg_vector_norm.__name__ = "vector_norm"
 
 def vector_norm(x, ord=2, dim=None, keepdim=False, dtype=None):
     """Historical forward entry point, including backend override dispatch."""
+    logger.debug("GEMS VECTOR_NORM")
     return linalg_vector_norm(x, ord, dim, keepdim, dtype)
