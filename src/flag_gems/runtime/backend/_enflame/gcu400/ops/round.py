@@ -303,7 +303,7 @@ def round_backward_kernel(grad_input, n_elements, BLOCK_SIZE: tl.constexpr):
 
 def round_backward(grad):
     """Return the zero derivative of round with one Triton launch."""
-    logger.debug("GEMS_ENFLAME ROUND_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 ROUND_BACKWARD")
     grad_input = torch.empty(
         grad.shape,
         dtype=grad.dtype,
@@ -341,7 +341,7 @@ def round(input, decimals=0):
 
 
 def round_out(input, *, decimals=0, out=None):
-    logger.debug("GEMS_ENFLAME ROUND_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 ROUND_OUT")
     if out is None:
         return round_func(input, decimals=decimals)
     if not isinstance(input, torch.Tensor):

@@ -23619,6 +23619,7 @@ ops:
   - alpha: '5.5'
 - id: thnn_fused_gru_cell_backward
   description: Computes gradients for a fused GRU cell.
+  notes: "Kunlunxin CI-compiler throughput is below native parity; tracked in #11764."
   for:
   - _thnn_fused_gru_cell_backward
   labels:

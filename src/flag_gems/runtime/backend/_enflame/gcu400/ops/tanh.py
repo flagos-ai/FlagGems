@@ -153,7 +153,7 @@ def tanh(self):
 
 
 def tanh_backward(grad_output, output):
-    logger.debug("GEMS_ENFLAME TANH_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 TANH_BACKWARD")
     # Floating-point inputs go through the hand-written flat kernel; mixed
     # dtype/device, fp64/int and int32-overflowing sizes keep the codegen path.
     if (

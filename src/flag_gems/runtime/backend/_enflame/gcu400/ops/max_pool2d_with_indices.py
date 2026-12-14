@@ -369,7 +369,7 @@ def max_pool2d_backward(
     dilation,
     ceil_mode,
 ):
-    logger.debug("GEMS_ENFLAME MAX_POOL2D_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 MAX_POOL2D_BACKWARD")
     grad_output = grad_output.contiguous()
     indices = indices.contiguous()
 
@@ -454,7 +454,7 @@ def max_pool2d_with_indices_backward(
     indices: torch.Tensor,
 ):
     """Wrapper matching the aten::max_pool2d_with_indices_backward schema."""
-    logger.debug("GEMS_ENFLAME MAX_POOL2D_WITH_INDICES_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 MAX_POOL2D_WITH_INDICES_BACKWARD")
     return max_pool2d_backward(
         grad_output, self, indices, kernel_size, stride, padding, dilation, ceil_mode
     )
