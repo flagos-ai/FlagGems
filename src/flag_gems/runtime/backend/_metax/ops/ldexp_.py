@@ -30,9 +30,13 @@ Two kernels:
   * _ldexp_gen  : correctness path for non-contiguous self / broadcast exponent
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_DIMS = 8
 
@@ -202,6 +206,7 @@ def _launch_config(numel):
 
 
 def ldexp_(self, other):
+    logger.debug("GEMS_METAX LDEXP_")
     if not isinstance(self, torch.Tensor):
         raise TypeError("ldexp_(): argument 'self' must be Tensor")
     if not isinstance(other, torch.Tensor):

@@ -115,7 +115,7 @@ def _launch_mish_flat(inp, out, N_total, itemsize):
 
 
 def mish(A):
-    logger.debug("GEMS_ENFLAME MISH")
+    logger.debug("GEMS_ENFLAME_GCU400 MISH")
     if A.dtype not in (torch.float16, torch.bfloat16, torch.float32):
         return mish_func(A)
     inp = A if A.is_contiguous() else A.contiguous()
@@ -127,7 +127,7 @@ def mish(A):
 
 
 def mish_(A):
-    logger.debug("GEMS_ENFLAME MISH_")
+    logger.debug("GEMS_ENFLAME_GCU400 MISH_")
     if A.dtype not in (torch.float16, torch.bfloat16, torch.float32):
         return mish_func(A, out0=A)
     if not A.is_contiguous():
