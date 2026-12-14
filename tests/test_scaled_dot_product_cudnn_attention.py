@@ -4,6 +4,7 @@ import torch
 import flag_gems
 
 from . import accuracy_utils as utils
+from .conftest import TO_CPU
 
 
 @pytest.mark.scaled_dot_product_cudnn_attention
@@ -195,6 +196,11 @@ def test_scaled_dot_product_cudnn_attention_logsumexp(dtype, is_causal):
     log2-base accumulator would rescale every softmax probability and silently
     corrupt the gradients (issue #11794).
     """
+    if TO_CPU:
+        pytest.skip(
+            "aten::_scaled_dot_product_cudnn_attention is CUDA-only, "
+            "cannot run in quick-cpu mode"
+        )
     utils.init_seed(42)
     batch, num_head, seq_len, head_size = 2, 4, 256, 64
     q, k, v = (
