@@ -43,6 +43,12 @@ def copy_to(out, inp):
     if out.shape != inp.shape:
         raise RuntimeError("copy source and destination must have the same shape")
     if out.numel():
+        if out.dtype == torch.bool and inp.dtype != torch.bool:
+            # A float store to bool can truncate fractional values. Use the
+            # same nonzero test as copy_ before converting to bool storage.
+            from flag_gems.ops.copy import copy_
+
+            return copy_(out, inp)
         _copy_value(inp, out0=out)
     return out
 
