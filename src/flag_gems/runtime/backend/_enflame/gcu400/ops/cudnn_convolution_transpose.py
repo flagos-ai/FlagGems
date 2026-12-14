@@ -202,7 +202,7 @@ def cudnn_convolution_transpose(
     allow_tf32=True,
 ):
     # Handle default values
-    logger.debug("GEMS_ENFLAME CUDNN_CONVOLUTION_TRANSPOSE")
+    logger.debug("GEMS_ENFLAME_GCU400 CUDNN_CONVOLUTION_TRANSPOSE")
     padding = _pair(padding)
     output_padding = _pair(output_padding)
     stride = _pair(stride)

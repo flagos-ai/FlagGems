@@ -269,7 +269,7 @@ def _dest_writable(out, A):
 
 
 def matrix_power(A, n):
-    logger.debug("GEMS_ENFLAME MATRIX_POWER")
+    logger.debug("GEMS_ENFLAME_GCU400 MATRIX_POWER")
     _validate_matrix_power_args(A)
 
     M = A.shape[-1]

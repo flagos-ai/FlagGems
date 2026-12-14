@@ -654,7 +654,7 @@ def embedding_bag(
     # implementation and validation with aten._embedding_bag.
     from flag_gems import _embedding_bag
 
-    logger.debug("GEMS_ENFLAME EMBEDDING_BAG")
+    logger.debug("GEMS_ENFLAME_GCU400 EMBEDDING_BAG")
     return _embedding_bag(
         weight,
         indices,

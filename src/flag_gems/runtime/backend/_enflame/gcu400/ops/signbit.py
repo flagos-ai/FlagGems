@@ -42,7 +42,7 @@ def signbit_func(x):
 
 
 def signbit(A):
-    logger.debug("GEMS_ENFLAME SIGNBIT")
+    logger.debug("GEMS_ENFLAME_GCU400 SIGNBIT")
     return signbit_func(A)
 
 

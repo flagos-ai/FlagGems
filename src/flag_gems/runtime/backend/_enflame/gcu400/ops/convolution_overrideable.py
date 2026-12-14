@@ -631,7 +631,7 @@ def convolution_overrideable(
     output_padding,
     groups,
 ):
-    logger.debug("GEMS_ENFLAME CONVOLUTION_OVERRIDEABLE")
+    logger.debug("GEMS_ENFLAME_GCU400 CONVOLUTION_OVERRIDEABLE")
     return _convolution_overrideable_impl(
         input,
         weight,

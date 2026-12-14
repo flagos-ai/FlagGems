@@ -509,7 +509,7 @@ def xlogy_func_scalar_tensor(x, y):
 
 
 def xlogy(self, other):
-    logger.debug("GEMS_ENFLAME XLOGY")
+    logger.debug("GEMS_ENFLAME_GCU400 XLOGY")
     if _xlogy_tt_flat_applicable(self, other, None):
         return _launch_xlogy_tt(self, other, None)
     return xlogy_func(self, other)

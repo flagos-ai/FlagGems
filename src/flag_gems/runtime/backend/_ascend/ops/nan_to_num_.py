@@ -57,9 +57,13 @@ call alone costs 10.1 us and each kernel parameter adds to it):
     non-contiguous or unaligned input falls back to the validated generic path.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK_MIN = 1024
 _BLOCK_TARGET_PROGRAMS = 8
@@ -687,4 +691,5 @@ def run(A, nan=None, posinf=None, neginf=None):
 # FlagGems entry points
 # --------------------------------------------------------------------------- #
 def nan_to_num_(*args, **kwargs):
+    logger.debug("GEMS_ASCEND NAN_TO_NUM_")
     return run(*args, **kwargs)

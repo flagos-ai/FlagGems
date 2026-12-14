@@ -196,7 +196,7 @@ class Logaddexp2Function(torch.autograd.Function):
 
 
 def logaddexp2(self, other):
-    logger.debug("GEMS_ENFLAME LOGADDEXP2")
+    logger.debug("GEMS_ENFLAME_GCU400 LOGADDEXP2")
     if self.is_complex() or other.is_complex():
         raise NotImplementedError("FlagGems logaddexp2 does not support complex inputs")
     if torch.is_grad_enabled() and (self.requires_grad or other.requires_grad):
