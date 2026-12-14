@@ -257,10 +257,16 @@ def var_mean_backward(
     out = torch.empty_like(x)
     if out.numel() == 0:
         return out
-    gv = grad_var.reshape(-1)
-    gm = grad_mean.reshape(-1)
+    # ``reshape(-1)`` of a broadcast (stride-0) upstream gradient keeps stride 0,
+    # so a flat read of it returns the *first* element for every group and walks
+    # past the end of its one-element storage. Materialise any non-dense upstream
+    # tensor first, so the flat read follows its real layout.
+    gv = grad_var.contiguous().reshape(-1)
+    gm = grad_mean.contiguous().reshape(-1)
 
-    corr = float(correction)
+    # ``correction=None`` is ``torch.var_mean``'s default and ATen reads it as the
+    # legacy ``unbiased=True`` (``correction=1``).
+    corr = 1.0 if correction is None else float(correction)
     # fp64 inputs keep fp64 accumulation; every other dtype accumulates in fp32.
     acc64 = x.dtype == torch.float64
 
@@ -270,6 +276,19 @@ def var_mean_backward(
     # ``dim`` instead keeps the regular formula with the signed infinities that
     # IEEE division by a non-positive denominator produces.
     degen = dim is None and (N - corr) <= 0
+
+    # The general kernel walks the input *and* writes the output with ``x``'s
+    # strides, which is only valid when ``empty_like`` reproduced that exact
+    # layout. It does for a dense permutation (transpose/permute keep their
+    # memory format), but a view with holes (``x[:, ::2]``) or a broadcast axis
+    # (``expand``, stride 0) gets a *contiguous* output, so the stores would land
+    # at the input's offsets -- leaving every other element at the ``empty_like``
+    # fill and, for a step > 1 slice along the leading axis, past the end of
+    # ``out``. Densify those layouts; a dense contiguous copy then agrees with
+    # the contiguous gradient ATen returns for exactly these inputs.
+    if x.stride() != out.stride():
+        x = x.contiguous()
+        out = torch.empty_like(x)
 
     # Trailing contiguous reduction -> single fused row kernel, no copies.
     p = len(red)

@@ -226,6 +226,148 @@ def test_var_mean_backward_closed_form(dtype):
 
 @pytest.mark.var_mean_backward
 @pytest.mark.parametrize("dtype", VAR_DTYPES)
+def test_var_mean_backward_default_correction_is_none(dtype):
+    """``correction=None`` must behave exactly like ``correction=1.0``.
+
+    ``torch.var_mean``'s keyword default is ``correction=None``, which ATen reads
+    as the legacy ``unbiased=True`` (``correction=1``). The autograd bridge passes
+    the stored value straight to the backward kernel, so ``float(None)`` used to
+    raise ``TypeError`` on the whole differentiable path.
+    """
+    device = flag_gems.device
+    x = torch.randn(4, 8, dtype=dtype, device=device)
+    ref_var, ref_mean = torch.var_mean(
+        utils.to_reference(x, True), dim=1, correction=1.0
+    )
+    grad_var = torch.randn(ref_var.shape, dtype=dtype, device=device)
+    grad_mean = torch.randn(ref_mean.shape, dtype=dtype, device=device)
+
+    res_none = flag_gems.var_mean_backward(grad_var, grad_mean, x, 1, None, False)
+    res_one = flag_gems.var_mean_backward(grad_var, grad_mean, x, 1, 1.0, False)
+    expected = _reference_grad(x, grad_var, grad_mean, 1, 1.0, False)
+    utils.gems_assert_close(res_none, expected, dtype)
+    # Both sides on the CPU so this holds under ``--ref cpu`` as well.
+    utils.gems_assert_equal(res_none.cpu(), res_one.cpu())
+
+
+@pytest.mark.var_mean_backward
+@pytest.mark.parametrize("dtype", VAR_DTYPES)
+def test_var_mean_backward_noncontiguous_layouts(dtype):
+    """Non-contiguous inputs the row kernel cannot walk must go through a
+    supported path instead of being read as if they were dense.
+
+    The general kernel decodes each group from ``x.stride(d)``, so a layout that
+    is not a nested-contiguous permutation -- a step-sliced view or a
+    broadcast (stride 0) axis -- needs a dense copy, not ``shape``-derived
+    strides. Each case then compares the full gradient elementwise.
+    """
+    device = flag_gems.device
+    base = torch.randn(4, 16, device=device)
+    cases = [
+        # Step-sliced view: last axis stride 2 with an inner gap.
+        (base[:, ::2], 1),
+        # Step-sliced along the reduced axis.
+        (base[::2], 0),
+        # Broadcast (stride-0) axis.
+        (torch.randn(4, 1, device=device).expand(4, 6), 1),
+        # Transposed input (already covered, kept as the dense reference).
+        (torch.randn(4, 8, device=device).transpose(0, 1), 0),
+        # Permuted rank-3 input reduced over the last axis.
+        (torch.randn(2, 3, 4, device=device).permute(2, 1, 0), 2),
+    ]
+    for case, dim in cases:
+        x = case.detach().to(dtype)
+        ref_var, ref_mean = torch.var_mean(x.double(), dim=dim, correction=1.0)
+        grad_var = torch.randn(ref_var.shape, dtype=dtype, device=device)
+        grad_mean = torch.randn(ref_mean.shape, dtype=dtype, device=device)
+
+        res_grad = flag_gems.var_mean_backward(grad_var, grad_mean, x, dim, 1.0, False)
+        assert res_grad.shape == x.shape
+        assert res_grad.dtype == dtype and res_grad.device == x.device
+        utils.gems_assert_close(
+            res_grad, _reference_grad(x, grad_var, grad_mean, dim, 1.0, False), dtype
+        )
+
+
+@pytest.mark.var_mean_backward
+@pytest.mark.parametrize("dtype", VAR_DTYPES)
+def test_var_mean_backward_broadcast_gradients(dtype):
+    """A stride-0 (or otherwise non-contiguous) upstream gradient of the right
+    shape must be read by its real stride, or densified before the kernel.
+
+    ``out.backward(torch.ones(1).expand(4))`` hands the backward a stride-0
+    ``grad_var`` whose ``reshape(-1)`` keeps stride 0, so indexing it as if the
+    elements were consecutive returned the first value for every row.
+    """
+    device = flag_gems.device
+    x = torch.randn(4, 8, dtype=dtype, device=device)
+
+    def expected(grad_var, grad_mean):
+        return _reference_grad(x, grad_var, grad_mean, 1, 1.0, False)
+
+    # stride-0 upstream gradient for the variance term, dense for the mean.
+    grad_mean = torch.randn(4, dtype=dtype, device=device)
+    expanded = flag_gems.var_mean_backward(
+        torch.ones(1, dtype=dtype, device=device).expand(4), grad_mean, x, 1, 1.0, False
+    )
+    utils.gems_assert_close(
+        expanded,
+        expected(torch.ones(4, dtype=torch.float64, device=device), grad_mean),
+        dtype,
+    )
+
+    # stride-0 for both, with distinct values so only the real stride matches.
+    grad_var = torch.arange(4.0, dtype=dtype, device=device).expand(4, 4)[0]
+    grad_mean_t = torch.arange(4.0, 8.0, dtype=dtype, device=device)
+    both = flag_gems.var_mean_backward(
+        grad_var.expand(4), grad_mean_t.expand(4, 4)[0], x, 1, 1.0, False
+    )
+    utils.gems_assert_close(both, expected(grad_var, grad_mean_t), dtype)
+
+
+@pytest.mark.var_mean_backward
+@pytest.mark.parametrize("dtype", VAR_DTYPES)
+def test_var_mean_backward_e2e_partial_and_backward_shortcuts(dtype):
+    """Drive the real autograd bridge with ``sum().backward()``/partial grads.
+
+    Only one of the two outputs may contribute; the unused one arrives as
+    ``None``. ``.sum()`` on the outputs also makes PyTorch's grad plumbing hand
+    us an expanded, stride-0 upstream gradient, so this covers (c) end to end.
+    """
+    flag_gems.only_enable(include=["var_mean"])
+    device = flag_gems.device
+    base = torch.randn(8, 4, dtype=dtype, device=device)
+
+    def ref(grad_var, grad_mean, x):
+        ref_x = utils.to_reference(x.detach(), True).requires_grad_(True)
+        ref_var, ref_mean = torch.var_mean(ref_x, dim=0, correction=1.0)
+        (ref_grad,) = torch.autograd.grad(
+            (ref_var, ref_mean),
+            ref_x,
+            (utils.to_reference(grad_var), utils.to_reference(grad_mean)),
+        )
+        return ref_grad
+
+    ones = torch.ones(4, dtype=dtype, device=device)
+    zeros = torch.zeros(4, dtype=dtype, device=device)
+
+    for which in ("var", "mean", "both"):
+        x = base.detach().requires_grad_(True)
+        var, mean = torch.var_mean(x, dim=0, correction=1.0)
+        assert type(var.grad_fn).__name__ == "VarMeanFunctionBackward"
+        if which == "var":
+            var.sum().backward()
+        elif which == "mean":
+            mean.sum().backward()
+        else:
+            (var + mean).sum().backward()
+        g_v = ones if which in ("var", "both") else zeros
+        g_m = ones if which in ("mean", "both") else zeros
+        utils.gems_assert_close(x.grad, ref(g_v, g_m, base), dtype)
+
+
+@pytest.mark.var_mean_backward
+@pytest.mark.parametrize("dtype", VAR_DTYPES)
 def test_var_mean_backward_degenerate_correction(dtype):
     """``N - correction <= 0`` must follow ATen's inf/nan semantics.
 
