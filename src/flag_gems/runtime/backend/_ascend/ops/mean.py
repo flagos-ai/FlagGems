@@ -194,20 +194,29 @@ def _mean_integer_ratio_words(
 
 @libentry()
 @triton.jit
-def _mean_integer_partials(inp, partials, m, count, num_chunks, BLOCK_N: tl.constexpr):
-    num_partials = tl.cast(m, tl.int64) * num_chunks
-    lanes = tl.arange(0, BLOCK_N)
-    for part in range(tl.program_id(0), num_partials, tl.num_programs(0)):
-        index = tl.cast(part, tl.int64)
-        chunk = index // m
-        row = index % m
-        start = chunk * BLOCK_N
-        valid = lanes < count - start
-        cols = start + tl.where(valid, lanes, 0)
-        values = tl.load(inp + row * count + cols, mask=valid, other=0).to(tl.int32)
-        hi, lo = _mean_chunk_words(values, 0)
-        tl.store(partials + index, lo.to(tl.int32))
-        tl.store(partials + num_partials + index, hi.to(tl.int32))
+def _mean_integer_partials(
+    inp, partials, m, count, num_chunks, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr
+):
+    # Give each program a complete, 32-byte-aligned group of int32 words.
+    # Adjacent chunks and the two planes must never share a scratch row.
+    groups = tl.cdiv(m, BLOCK_M)
+    tiles = tl.cast(num_chunks, tl.int64) * groups
+    plane = tiles * BLOCK_M
+    cols = tl.arange(0, BLOCK_N)[None, :]
+    lanes = tl.arange(0, BLOCK_M)
+    for tile in range(tl.program_id(0), tiles, tl.num_programs(0)):
+        index = tl.cast(tile, tl.int64)
+        rows = (index % groups) * BLOCK_M + lanes
+        start = (index // groups) * BLOCK_N
+        valid_cols = cols < count - start
+        offsets = tl.where(rows < m, rows, 0)[:, None] * count + start
+        offsets = offsets + tl.where(valid_cols, cols, 0)
+        mask = (rows < m)[:, None] & valid_cols
+        values = tl.load(inp + offsets, mask=mask, other=0).to(tl.int32)
+        hi, lo = _mean_chunk_words(values, 1)
+        out = index * BLOCK_M + lanes
+        tl.store(partials + out, lo.to(tl.int32))
+        tl.store(partials + plane + out, hi.to(tl.int32))
 
 
 @libentry()
@@ -244,15 +253,12 @@ def _mean_integer_fp64_kernel(
             word = tl.full((BLOCK_M,), 0, tl.uint32)
             total = (word, word, word)
             if USE_PARTIALS:
-                plane = tl.cast(m, tl.int64) * num_chunks
+                stride = tl.cast(tl.cdiv(m, BLOCK_M), tl.int64) * BLOCK_M
+                plane = stride * num_chunks
                 for part in range(0, num_chunks):
-                    offsets = tl.cast(part, tl.int64) * m + rows
-                    part_lo = tl.load(partials + offsets, mask=valid, other=0).to(
-                        tl.uint32
-                    )
-                    part_hi = tl.load(
-                        partials + plane + offsets, mask=valid, other=0
-                    ).to(tl.uint32)
+                    offsets = part * stride + rows
+                    part_lo = tl.load(partials + offsets).to(tl.uint32)
+                    part_hi = tl.load(partials + plane + offsets).to(tl.uint32)
                     total = _mean_add_partial(*total, part_hi, part_lo)
             else:
                 cols = tl.arange(0, BLOCK_N)[None, :]
@@ -267,7 +273,8 @@ def _mean_integer_fp64_kernel(
             lo, hi = _mean_integer_ratio_words(*total, *divisor, BLOCK_M, STEPS)
 
         offsets = start * 2 + tl.arange(0, BLOCK_M * 2)
-        tl.store(out_words + offsets, tl.interleave(lo, hi), mask=(offsets >> 1) < m)
+        word_count = tl.cast(m, tl.int64) * 2
+        tl.store(out_words + offsets, tl.interleave(lo, hi), mask=offsets < word_count)
 
 
 def _mean_integer_fp64(inp, dim, keepdim):
@@ -293,11 +300,12 @@ def _mean_integer_fp64(inp, dim, keepdim):
     with torch_device_fn.device(inp.device):
         partials = out_words
         if num_chunks > 1:
+            groups = triton.cdiv(m, block_m)
             partials = torch.empty(
-                (2, num_chunks, m), dtype=torch.int32, device=inp.device
+                (2, num_chunks, groups, block_m), dtype=torch.int32, device=inp.device
             )
-            _mean_integer_partials[(min(m * num_chunks, CORE_NUM),)](
-                inp, partials, m, count, num_chunks, BLOCK_N=block_n
+            _mean_integer_partials[(min(groups * num_chunks, CORE_NUM),)](
+                inp, partials, m, count, num_chunks, BLOCK_M=block_m, BLOCK_N=block_n
             )
         _mean_integer_fp64_kernel[grid](
             inp if count else out_words,
