@@ -1,0 +1,80 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: examples-test
+
+permissions:
+  contents: read
+
+# Shared examples job for unittest.yaml (PR CI) and daily.yaml (daily).
+# Runs in the same container as triton-test.yaml; the runner label, image and
+# docker options come from the "nvidia-a100" entry in .github/backends.json.
+on:
+  workflow_call:
+    inputs:
+      run_tag:
+        description: 'ID passed to tools/test-examples.sh (PR id, or date for daily)'
+        type: string
+        required: true
+      changed_files:
+        description: 'Space separated changed files, or __ALL__ for the full range'
+        type: string
+        required: true
+      concurrency_group:
+        type: string
+        required: true
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      runs_on: ${{ steps.resolve.outputs.runs_on }}
+      container_image: ${{ steps.resolve.outputs.container_image }}
+      container_options: ${{ steps.resolve.outputs.container_options }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          sparse-checkout: |
+            .github/backends.json
+            .github/actions/resolve-nvidia-a100
+          sparse-checkout-cone-mode: false
+      - id: resolve
+        uses: ./.github/actions/resolve-nvidia-a100
+
+  examples:
+    needs: resolve
+    concurrency:
+      group: ${{ inputs.concurrency_group }}
+      cancel-in-progress: true
+    runs-on: ${{ needs.resolve.outputs.runs_on }}
+    container:
+      image: ${{ needs.resolve.outputs.container_image }}
+      options: ${{ needs.resolve.outputs.container_options }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        continue-on-error: true
+      - uses: flagos-ai/FlagOps/actions/checkout-retry@main
+
+      - shell: bash
+        run: tools/gpu_check_nvidia.sh
+
+      - name: Install FlagGems and test dependencies
+        shell: bash
+        # Keep the image's torch/triton; the base and [test] extras do not pin them.
+        run: pip install -e ".[test]"
+
+      - shell: bash
+        env:
+          CHANGED_FILES: ${{ inputs.changed_files }}
+        run: bash tools/test-examples.sh ${{ inputs.run_tag }}
