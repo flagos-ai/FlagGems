@@ -49,7 +49,27 @@ jobs:
       backend_matrix: ${{ steps.build-backend-matrix.outputs.matrix }}
     steps:
       - id: changed-files
-        uses: tj-actions/changed-files@9426d40962ed5378910ee2e21d5f8c6fcbf2dd96  # v47.0.6
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
+        with:
+          script: |
+            // Space-separated list of changed paths (same format the downstream
+            // jobs already consume). No checkout needed: use the API.
+            const {owner, repo} = context.repo;
+            let files = [];
+            if (context.eventName === 'pull_request') {
+              const list = await github.paginate(github.rest.pulls.listFiles, {
+                owner, repo, pull_number: context.payload.pull_request.number, per_page: 100,
+              });
+              files = list.map(f => f.filename);
+            } else {
+              const before = context.payload.before;
+              const hasBefore = before && !/^0+$/.test(before);
+              const {data} = hasBefore
+                ? await github.rest.repos.compareCommitsWithBasehead({owner, repo, basehead: `${before}...${context.sha}`})
+                : await github.rest.repos.getCommit({owner, repo, ref: context.sha});
+              files = (data.files || []).map(f => f.filename);
+            }
+            core.setOutput('all_changed_files', files.join(' '));
       - id: get-pr-id
         shell: bash
         run: |
@@ -62,27 +82,6 @@ jobs:
           echo "PR_ID=${PR_ID}" >> "$GITHUB_OUTPUT"
           # NOTE: Preserve these line for debugging's purpose
           echo "PR_ID: ${PR_ID}"
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          sparse-checkout: |
-            .github/backends.json
-            src/flag_gems/backends.yaml
-          sparse-checkout-cone-mode: false
-
-      # Trusted copy of the base branch. Gate labels are computed from its
-      # labeler.yml so a PR cannot change its own gating. Must come after the
-      # main checkout, which would otherwise `git clean` this directory.
-      - name: Checkout base branch labeler config
-        if: github.event_name == 'pull_request'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.base.sha }}
-          path: base-trusted
-          sparse-checkout: |
-            .github/labeler.yml
-            .github/scripts/compute_labels.cjs
-          sparse-checkout-cone-mode: false
 
       - id: get-labels
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
@@ -99,11 +98,25 @@ jobs:
             // Labels the triage workflow would assign, computed locally from the
             // base branch's labeler.yml instead of waiting for that workflow.
             // Manually added labels (e.g. vendor labels) are read from the PR.
+            // Both files are fetched from the PR's base commit through the API,
+            // never from the PR head, so a PR cannot change its own gating.
             const fs = require('fs');
-            const root = `${process.env.GITHUB_WORKSPACE}/base-trusted/.github`;
-            const {computeLabels} = require(`${root}/scripts/compute_labels.cjs`);
+            const path = require('path');
+            const {owner, repo} = context.repo;
+            const baseSha = context.payload.pull_request.base.sha;
+            const dir = fs.mkdtempSync(path.join(process.env.RUNNER_TEMP, 'base-'));
+            const fetchBase = async name => {
+              const {data} = await github.rest.repos.getContent({
+                owner, repo, path: name, ref: baseSha, mediaType: {format: 'raw'},
+              });
+              const file = path.join(dir, path.basename(name));
+              fs.writeFileSync(file, data);
+              return file;
+            };
+            const {computeLabels} = require(await fetchBase('.github/scripts/compute_labels.cjs'));
+            const labelerConfig = fs.readFileSync(await fetchBase('.github/labeler.yml'), 'utf8');
             const changed = (process.env.CHANGED_FILES || "").split(/\s+/).filter(Boolean);
-            const computed = computeLabels(fs.readFileSync(`${root}/labeler.yml`, 'utf8'), changed);
+            const computed = computeLabels(labelerConfig, changed);
 
             const prNumber = context.payload.pull_request.number;
             const { data: labels } = await github.rest.issues.listLabelsOnIssue({
@@ -121,9 +134,12 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
         with:
           script: |
-            const fs = require('fs');
-            const backends = JSON.parse(fs.readFileSync('.github/backends.json', 'utf8'));
-            const backendsYaml = fs.readFileSync('src/flag_gems/backends.yaml', 'utf8');
+            const read = async name => (await github.rest.repos.getContent({
+              owner: context.repo.owner, repo: context.repo.repo, path: name,
+              ref: context.sha, mediaType: {format: 'raw'},
+            })).data;
+            const backends = JSON.parse(await read('.github/backends.json'));
+            const backendsYaml = await read('src/flag_gems/backends.yaml');
             const labels = JSON.parse(${{ steps.get-labels.outputs.result }} || '[]');
             const filtered = backends.filter(b => b.enabled && labels.includes(b.label));
 

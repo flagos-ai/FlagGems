@@ -24,9 +24,21 @@ test("preprocess no longer waits for the triage workflow", () => {
   assert.doesNotMatch(yaml, /listWorkflowRuns/);
 });
 
+test("preprocess needs no checkout or third-party changed-files action", () => {
+  const preprocess = yaml.split("\n  build-doc:")[0];
+  assert.doesNotMatch(preprocess, /actions\/checkout/);
+  assert.doesNotMatch(preprocess, /tj-actions/);
+});
+
+test("superseded triage runs are cancelled", () => {
+  const triage = fs.readFileSync(".github/workflows/triage.yaml", "utf8");
+  assert.match(triage, /concurrency:\n  group: triage-.*head_branch/);
+  assert.match(triage, /cancel-in-progress: true/);
+});
+
 test("gate labels come from the base branch labeler config", () => {
-  assert.match(yaml, /ref: \$\{\{ github\.event\.pull_request\.base\.sha \}\}/);
-  assert.match(yaml, /base-trusted\/\.github/);
+  assert.match(yaml, /baseSha = context\.payload\.pull_request\.base\.sha/);
+  assert.match(yaml, /ref: baseSha/);
 });
 
 test("repository labeler.yml is fully supported by the parser", () => {
