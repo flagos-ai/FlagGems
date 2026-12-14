@@ -127,9 +127,9 @@ def addmm_(self, mat1, mat2, *, beta=1, alpha=1):
         and self.data_ptr() != mat1.data_ptr()
         and self.data_ptr() != mat2.data_ptr()
     ):
-        logger.debug("GEMS_ENFLAME ADDMM_ (inplace)")
+        logger.debug("GEMS_ENFLAME_GCU400 ADDMM_ (inplace)")
         return _addmm_inplace(self, mat1, mat2, alpha, beta)
 
-    logger.debug("GEMS_ENFLAME ADDMM_")
+    logger.debug("GEMS_ENFLAME_GCU400 ADDMM_")
     result = addmm(self, mat1, mat2, beta=beta, alpha=alpha)
     return self.copy_(result)

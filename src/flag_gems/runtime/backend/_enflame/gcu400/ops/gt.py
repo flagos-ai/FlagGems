@@ -404,7 +404,7 @@ def _gt_scalar_launch(A, out, n, scalar, inplace=False):
 
 
 def gt(A, B):
-    logger.debug("GEMS_ENFLAME GT")
+    logger.debug("GEMS_ENFLAME_GCU400 GT")
     if (
         A.dtype == B.dtype
         and A.dtype in _FLOAT_DTYPES

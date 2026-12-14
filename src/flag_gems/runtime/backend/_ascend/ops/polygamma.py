@@ -290,7 +290,7 @@ def _polygamma_zeta_args(n):
 
 
 def polygamma(n, A):
-    logger.debug("GEMS POLYGAMMA")
+    logger.debug("GEMS_ASCEND POLYGAMMA")
     if n < 0:
         raise RuntimeError("polygamma(n, x) does not support negative n.")
     if n == 0:
@@ -310,7 +310,7 @@ def polygamma(n, A):
 
 
 def polygamma_(A, n):
-    logger.debug("GEMS POLYGAMMA_")
+    logger.debug("GEMS_ASCEND POLYGAMMA_")
     if n < 0:
         raise RuntimeError("polygamma(n, x) does not support negative n.")
     if n == 0:

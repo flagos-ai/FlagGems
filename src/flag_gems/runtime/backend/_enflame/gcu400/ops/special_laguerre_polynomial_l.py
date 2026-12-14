@@ -556,7 +556,7 @@ def _dispatch(x, n, out=None):
 
 
 def special_laguerre_polynomial_l(x, n):
-    logger.debug("GEMS_ENFLAME SPECIAL_LAGUERRE_POLYNOMIAL_L")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_LAGUERRE_POLYNOMIAL_L")
     return _dispatch(x, n)
 
 

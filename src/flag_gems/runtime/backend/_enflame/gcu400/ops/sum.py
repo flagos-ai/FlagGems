@@ -564,7 +564,7 @@ def _normalize_dtype(inp, dtype):
 
 
 def sum(inp, *, dtype=None):
-    logger.debug("GEMS_ENFLAME SUM")
+    logger.debug("GEMS_ENFLAME_GCU400 SUM")
 
     inp, out_dtype = _normalize_dtype(inp, dtype)
     inp = inp.contiguous()

@@ -40,6 +40,8 @@ JIT-specialised on divisibility/== 1, so every new shape would otherwise cost a 
 one compile per (MODE, PAD, AC, EXACT, dtype) combination.
 """
 
+import logging
+
 import torch
 
 try:  # torch_npu must be imported before triton on this backend
@@ -50,6 +52,8 @@ except Exception:  # pragma: no cover - import-order shim only
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK_BIG = 512  # used when the plane is at least this wide, so no lane is wasted
 _BLOCK_SMALL = 256  # used for small planes (e.g. 16x16) to keep every lane productive
@@ -1051,6 +1055,7 @@ def grid_sampler_2d(
 
     Accepts both ABIs: the int-code form (interpolation_mode, padding_mode,
     align_corners) and the string form (mode=..., padding_mode=...)."""
+    logger.debug("GEMS_ASCEND GRID_SAMPLER_2D")
     if mode is not None:
         interpolation_mode = mode
     if "interpolation" in kwargs:

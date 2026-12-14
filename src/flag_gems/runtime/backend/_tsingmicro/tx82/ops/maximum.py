@@ -36,6 +36,6 @@ def maximum_kernel(X, Y):
 
 
 def maximum(X, Y):
-    logger.debug("GEMS_TSINGMICRO MAXIMUM")
+    logger.debug("GEMS_TSINGMICRO_TX82 MAXIMUM")
     assert X.device.type == device and Y.device.type == device
     return maximum_kernel(X, Y)

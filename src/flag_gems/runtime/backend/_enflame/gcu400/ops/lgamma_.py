@@ -171,7 +171,7 @@ def lgamma(A):
 
 
 def lgamma_(A):
-    logger.debug("GEMS_ENFLAME LGAMMA_")
+    logger.debug("GEMS_ENFLAME_GCU400 LGAMMA_")
     # torch promotes integral inputs of lgamma to float32, so the in-place form
     # cannot write the result back and raises instead of silently truncating.
     if not A.dtype.is_floating_point:

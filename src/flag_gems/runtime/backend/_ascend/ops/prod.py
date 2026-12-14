@@ -66,7 +66,7 @@ def prod_kernel_result(mid, out, mid_size, BLOCK_MID: tl.constexpr):
 
 
 def prod(inp, *, dtype=None):
-    logger.debug("GEMS PROD")
+    logger.debug("GEMS_ASCEND PROD")
     if dtype is None:
         dtype = inp.dtype
 

@@ -39,6 +39,8 @@ Fallback path (other dim orders): two kernels - a TLE contiguous copy followed b
 generic diagonal scatter over the host-computed flat source/destination strides.
 """
 
+import logging
+
 import torch
 
 try:  # torch_npu must be imported before triton on Ascend builds.
@@ -49,6 +51,8 @@ except ImportError:  # pragma: no cover - non-Ascend hosts
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _GRID_CAP = 65535
 _COPY_BLOCK = 8192
@@ -223,6 +227,7 @@ def _tile_rows(width, n_outer, itemsize):
 
 
 def diagonal_scatter(input, src, offset=0, dim1=0, dim2=1):
+    logger.debug("GEMS_ASCEND DIAGONAL_SCATTER")
     ndim = input.ndim
     d1 = dim1 % ndim
     d2 = dim2 % ndim

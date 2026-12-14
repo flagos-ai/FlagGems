@@ -421,7 +421,7 @@ def _matrix_exp_square_kernel(
 
 
 def linalg_matrix_exp(A):
-    logger.debug("GEMS_ENFLAME LINALG_MATRIX_EXP")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_MATRIX_EXP")
     return _linalg_matrix_exp_impl(A)
 
 
