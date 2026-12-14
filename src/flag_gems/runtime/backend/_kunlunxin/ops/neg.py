@@ -19,8 +19,7 @@ import triton
 import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
-from flag_gems.ops.neg import _negative_value
-from flag_gems.ops.neg import _needs_graph_op
+from flag_gems.ops.neg import _needs_graph_op, _negative_value
 from flag_gems.ops.neg import neg as graph_neg
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
