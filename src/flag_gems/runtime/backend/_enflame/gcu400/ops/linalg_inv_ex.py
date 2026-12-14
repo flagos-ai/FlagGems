@@ -311,7 +311,7 @@ def linalg_inv_ex(A, *, check_errors=False):
         `info` is an int32 tensor of shape A.shape[:-2] holding 0 on
         success or k+1 (LAPACK order) when the k-th pivot is exactly zero.
     """
-    logger.debug("GEMS_ENFLAME LINALG_INV_EX")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_INV_EX")
     if torch.is_grad_enabled() and A.requires_grad and A.is_floating_point():
         inverse, info = _LinalgInvExBackward.apply(A, bool(check_errors))
         return LinalgInvExResult(inverse, info)
