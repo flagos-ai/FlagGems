@@ -28,10 +28,10 @@ def test_grid_sampler_3d_backward(
     # Create grad_output matching forward output shape
     grad_output = torch.randn(N, C, oD, oH, oW, device=flag_gems.device, dtype=dtype)
 
-    # Reference
-    ref_input = utils.to_reference(input_tensor, upcast=True)
-    ref_grid = utils.to_reference(grid, upcast=True)
-    ref_grad_output = utils.to_reference(grad_output, upcast=True)
+    # Use the high precision CPU reference when requested.
+    ref_input = utils.to_reference(input_tensor, upcast=utils.TO_CPU)
+    ref_grid = utils.to_reference(grid, upcast=utils.TO_CPU)
+    ref_grad_output = utils.to_reference(grad_output, upcast=utils.TO_CPU)
 
     ref_out = torch.ops.aten.grid_sampler_3d_backward.default(
         ref_grad_output,
@@ -96,7 +96,9 @@ def test_grid_sampler_3d_backward_ascend_boundaries(
         logging.DEBUG, logger=utils.gems_log_logger(flag_gems.grid_sampler_3d_backward)
     ):
         actual = flag_gems.grid_sampler_3d_backward(grad_output, inputs, grid, *params)
-    assert "GEMS_ASCEND GRID_SAMPLER_3D_BACKWARD" in caplog.text
+    prefix = utils.gems_log_prefix(flag_gems.grid_sampler_3d_backward)
+    assert prefix == "GEMS_ASCEND"
+    assert f"{prefix} GRID_SAMPLER_3D_BACKWARD" in caplog.text
     for res, target in zip(actual, ref):
         utils.gems_assert_close(res, target.to(torch.float32), torch.float32)
 
@@ -128,7 +130,10 @@ def test_grid_sampler_3d_backward_ascend_output_mask(dtype, mask):
     )
     for needed, res, target in zip(mask, actual, ref):
         expected = target.to(dtype) if needed else torch.zeros_like(target, dtype=dtype)
-        utils.gems_assert_close(res, expected, dtype)
+        if needed:
+            utils.gems_assert_close(res, expected, dtype)
+        else:
+            utils.gems_assert_equal(res, expected)
 
 
 @pytest.mark.grid_sampler_3d_backward
@@ -144,3 +149,63 @@ def test_grid_sampler_3d_backward_ascend_empty(channels, out_w):
     )
     for res, template in zip(actual, (inputs, grid)):
         utils.gems_assert_equal(res, torch.zeros(template.shape))
+
+
+@pytest.mark.grid_sampler_3d_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend coverage")
+def test_grid_sampler_3d_backward_shared_storage():
+    """Input and grad_output may alias. Neither gradient may alias them."""
+    x = torch.randn(2, 9, 3, 5, 7, device=flag_gems.device)
+    grid = torch.rand(1, 3, 5, 7, 3, device=x.device).expand(2, -1, -1, -1, -1)
+    before_x, before_grid = x.clone(), grid.clone()
+    params = (0, 0, False, [True, True])
+    ref_x = before_x.cpu().double()
+    ref = torch.ops.aten.grid_sampler_3d_backward.default(
+        ref_x, ref_x, before_grid.cpu().double(), *params
+    )
+    actual = flag_gems.grid_sampler_3d_backward(x, x, grid, *params)
+    assert len({t.untyped_storage().data_ptr() for t in (x, grid, *actual)}) == 4
+    utils.gems_assert_equal(x, before_x.cpu())
+    utils.gems_assert_equal(grid, before_grid.cpu())
+    for value, expected in zip(actual, ref):
+        utils.gems_assert_close(value, expected.float(), x.dtype)
+
+
+@pytest.mark.grid_sampler_3d_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend coverage")
+def test_grid_sampler_3d_backward_grid_stride():
+    """Only the last point contributes, beyond the first 65535 spatial tiles."""
+    shape = (80, 97, 137)
+    x = torch.ones(1, 1, 1, 1, 1, device=flag_gems.device)
+    grid = torch.full((1, *shape, 3), 4.0, device=x.device)
+    grid[0, -1, -1, -1] = 0.0
+    upstream = torch.ones(1, 1, *shape, device=x.device)
+    params = (0, 0, False, [True, True])
+    ref = torch.ops.aten.grid_sampler_3d_backward.default(
+        upstream.cpu().double(), x.cpu().double(), grid.cpu().double(), *params
+    )
+    actual = flag_gems.grid_sampler_3d_backward(upstream, x, grid, *params)
+    for value, expected in zip(actual, ref):
+        utils.gems_assert_equal(value, expected.float())
+
+
+@pytest.mark.grid_sampler_3d_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend coverage")
+@pytest.mark.parametrize("step", [2, 3, 4])
+def test_grid_sampler_3d_backward_interleaved_channels(step):
+    """Check split-channel packing with an offset and no trailing storage."""
+
+    def interleaved(shape):
+        data = torch.randn(*shape[:-1], shape[-1] * step, device=flag_gems.device)
+        return data[..., step - 1 :: step]
+
+    x = interleaved((2, 151, 7, 9, 11))
+    grad = interleaved((2, 151, 3, 5, 7))
+    grid = interleaved((2, 3, 5, 7, 3))
+    params = (0, 0, False, [True, True])
+    reference = torch.ops.aten.grid_sampler_3d_backward.default(
+        grad.cpu().double(), x.cpu().double(), grid.cpu().double(), *params
+    )
+    actual = flag_gems.grid_sampler_3d_backward(grad, x, grid, *params)
+    for value, expected in zip(actual, reference):
+        utils.gems_assert_close(value, expected.float(), x.dtype)
