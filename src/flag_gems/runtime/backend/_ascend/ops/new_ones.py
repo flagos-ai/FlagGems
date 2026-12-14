@@ -19,6 +19,8 @@ import torch
 import triton
 import triton.language as tl
 
+from ..utils import get_vector_core_count
+
 
 @triton.jit
 def _fill_ones_kernel(out_ptr, numel, BLOCK: tl.constexpr):
@@ -31,25 +33,6 @@ def _fill_ones_kernel(out_ptr, numel, BLOCK: tl.constexpr):
         offs = start + tl.arange(0, BLOCK)
         mask = offs < numel
         tl.store(out_ptr + offs, one, mask=mask)
-
-
-_VECTOR_CORES = None
-
-
-def _num_vector_cores():
-    global _VECTOR_CORES
-    if _VECTOR_CORES is not None:
-        return _VECTOR_CORES
-    cores = 32
-    try:
-        from triton.runtime import driver
-
-        props = driver.active.utils.get_device_properties(torch.npu.current_device())
-        cores = int(props.get("num_vectorcore") or props.get("num_aicore") or cores)
-    except Exception:
-        cores = 32
-    _VECTOR_CORES = cores
-    return cores
 
 
 def _resolve_shape(size):
@@ -99,7 +82,7 @@ def new_ones(*args, **kwargs):
     flat = out.view(-1)
     BLOCK = 16384
 
-    ncores = _num_vector_cores()
+    ncores = get_vector_core_count(out.device, default=32)
     blocks_needed = triton.cdiv(numel, BLOCK)
     grid = (min(blocks_needed, ncores),)
     _fill_ones_kernel[grid](flat, numel, BLOCK=BLOCK)
