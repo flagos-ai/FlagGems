@@ -101,6 +101,32 @@ def test_special_xlog1py_backward_non_contiguous(dtype):
 
 
 @pytest.mark.special_xlog1py_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("scalar_first", [False, True])
+def test_special_xlog1py_backward_scalar(scalar_first, dtype):
+    inp = torch.randn((8,), dtype=dtype, device=flag_gems.device).requires_grad_()
+    ref_inp = utils.to_reference(inp, True)
+    scalar = 0.25
+
+    ref_args = (scalar, ref_inp) if scalar_first else (ref_inp, scalar)
+    res_args = (scalar, inp) if scalar_first else (inp, scalar)
+    ref_out = torch.special.xlog1py(*ref_args)
+    res_out = flag_gems.special_xlog1py(*res_args)
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+    assert res_out.dtype == inp.dtype
+    assert res_out.device == inp.device
+
+    out_grad = torch.randn_like(res_out)
+    ref_grad = utils.to_reference(out_grad, True)
+    ref_in_grad = torch.autograd.grad(ref_out, ref_inp, ref_grad)[0]
+    res_in_grad = torch.autograd.grad(res_out, inp, out_grad)[0]
+
+    assert res_in_grad.dtype == inp.dtype
+    assert res_in_grad.device == inp.device
+    utils.gems_assert_close(res_in_grad, ref_in_grad, dtype, equal_nan=True)
+
+
+@pytest.mark.special_xlog1py_backward
 def test_special_xlog1py_backward_needs_input_grad(dtype=torch.float32):
     inp1 = torch.randn((4,), dtype=dtype, device=flag_gems.device).requires_grad_()
     inp2 = torch.randn((4,), dtype=dtype, device=flag_gems.device)

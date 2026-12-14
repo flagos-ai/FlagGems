@@ -22649,7 +22649,7 @@ ops:
   description: Backward of special.xlog1py through autograd; d/dA = grad*log1p(B)
     and d/dB = grad*A/(1+B), matching ATen.
   for:
-  - special_xlog1py_backward
+  - special.xlog1py
   labels:
   - aten
   - pointwise

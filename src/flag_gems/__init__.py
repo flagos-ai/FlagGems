@@ -2675,7 +2675,7 @@ _FULL_CONFIG = (
         "special_xlog1py",
         special_xlog1py,
         None,
-        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+        ((f"Autograd{backend_info.dispatch_key}", torch.library.fallthrough_kernel),),
     ),
     ("special_xlogy", special_xlogy),
     ("special_zeta", special_zeta),
