@@ -106,7 +106,7 @@ def _run_special_i0e_kernel(x: torch.Tensor, out: torch.Tensor):
 
 
 def special_i0e(x: torch.Tensor):
-    logger.debug("GEMS_ENFLAME SPECIAL_I0E")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_I0E")
     out = torch.empty_like(x)
     return _run_special_i0e_kernel(x, out)
 

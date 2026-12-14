@@ -598,7 +598,7 @@ def cudnn_convolution_backward(
     single-return ABI. ``benchmark``/``deterministic``/``allow_tf32`` only tune
     the forward algorithm and do not affect the gradient.
     """
-    logger.debug("GEMS_ENFLAME CUDNN_CONVOLUTION_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 CUDNN_CONVOLUTION_BACKWARD")
     ndim = weight.dim() - 2
     groups = int(groups)
     pad = _spatial_tuple(padding, ndim)

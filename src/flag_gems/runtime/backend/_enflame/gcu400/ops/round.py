@@ -334,7 +334,7 @@ class RoundAutogradFunction(torch.autograd.Function):
 
 
 def round(input, decimals=0):
-    logger.debug("GEMS_ENFLAME ROUND")
+    logger.debug("GEMS_ENFLAME_GCU400 ROUND")
     if torch.is_grad_enabled() and input.requires_grad:
         return RoundAutogradFunction.apply(input, decimals)
     return round_func(input, decimals=decimals)
@@ -363,7 +363,7 @@ def round_out(input, *, decimals=0, out=None):
 
 
 def round_(input, *, decimals=0):
-    logger.debug("GEMS_ENFLAME ROUND_")
+    logger.debug("GEMS_ENFLAME_GCU400 ROUND_")
     if not isinstance(input, torch.Tensor):
         raise TypeError("round expects a torch.Tensor.")
     if input.is_complex():

@@ -94,7 +94,7 @@ def _lu_solve_impl(B, LU_data, LU_pivots, out):
 
 
 def lu_solve(B, LU_data, LU_pivots, *, out=None):
-    logger.debug("GEMS_ENFLAME LU_SOLVE")
+    logger.debug("GEMS_ENFLAME_GCU400 LU_SOLVE")
     if out is not None:
         return _lu_solve_impl(B, LU_data, LU_pivots, out)
     return _lu_solve_impl(B, LU_data, LU_pivots, None)

@@ -276,7 +276,7 @@ def _handle_locally(input: torch.Tensor) -> bool:
 
 
 def _conj_physical(input: torch.Tensor) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME _CONJ_PHYSICAL")
+    logger.debug("GEMS_ENFLAME_GCU400 _CONJ_PHYSICAL")
     if not _handle_locally(input):
         # complex32, non-gcu inputs and anything exotic keep the generic
         # dtype validation and error contract.

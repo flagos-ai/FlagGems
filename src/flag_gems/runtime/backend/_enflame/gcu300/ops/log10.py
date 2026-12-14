@@ -29,12 +29,12 @@ def log10_func(x):
 
 
 def log10(A):
-    logger.debug("GEMS_ENFLAME LOG10")
+    logger.debug("GEMS_ENFLAME_GCU300 LOG10")
     return log10_func(A)
 
 
 def log10_(A):
-    logger.debug("GEMS_ENFLAME LOG10_")
+    logger.debug("GEMS_ENFLAME_GCU300 LOG10_")
     return log10_func(A, out0=A)
 
 

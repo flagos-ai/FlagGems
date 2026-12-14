@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -47,8 +51,8 @@ def add_kernel(
 
 
 def add(x: torch.Tensor, y: torch.Tensor):
+    logger.debug("GEMS_NVIDIA ADD")
     # We need to preallocate the output.
-    print("\n.......test for mutibackend specific add........\n")
     output = torch.empty_like(x)
     n_elements = output.numel()
     # The SPMD launch grid denotes the number of kernel instances that run in parallel.

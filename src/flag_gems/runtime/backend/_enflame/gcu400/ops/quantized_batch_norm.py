@@ -651,7 +651,7 @@ def quantized_batch_norm(
     output_scale=1.0,
     output_zero_point=0,
 ):
-    logger.debug("GEMS_ENFLAME QUANTIZED_BATCH_NORM")
+    logger.debug("GEMS_ENFLAME_GCU400 QUANTIZED_BATCH_NORM")
     return _quantized_batch_norm_impl(
         input, weight, bias, mean, var, eps, output_scale, output_zero_point
     )

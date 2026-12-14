@@ -428,7 +428,7 @@ def _launch_legacy_mm(a, b, c, M, K, N):
 
 
 def mm(a, b):
-    logger.debug("GEMS_ENFLAME MM")
+    logger.debug("GEMS_ENFLAME_GCU400 MM")
     assert a.shape[1] == b.shape[0], "incompatible dimensions"
     M, K = a.shape
     _, N = b.shape

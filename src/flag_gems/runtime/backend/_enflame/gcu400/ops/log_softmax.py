@@ -324,7 +324,7 @@ def log_softmax_out(self, dim, half_to_float=False, *, out):
 
 
 def log_softmax(self, dim, half_to_float=False):
-    logger.debug("GEMS_ENFLAME LOG_SOFTMAX")
+    logger.debug("GEMS_ENFLAME_GCU400 LOG_SOFTMAX")
 
     assert dim >= -self.ndim and dim < self.ndim, "Invalid dim"
     dim = dim % self.ndim

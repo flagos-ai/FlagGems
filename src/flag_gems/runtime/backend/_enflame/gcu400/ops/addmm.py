@@ -442,7 +442,7 @@ def _launch_addmm(bias, mat1, mat2, out, beta, alpha, config_fn):
 
 
 def addmm(bias, mat1, mat2, *, beta=1, alpha=1):
-    logger.debug("GEMS_ENFLAME ADDMM")
+    logger.debug("GEMS_ENFLAME_GCU400 ADDMM")
     assert mat1.shape[1] == mat2.shape[0], "Incompatible dimensions"
     if bias.numel() != 1 and bias.shape != (mat1.shape[0], mat2.shape[1]):
         # Common fast path (bias shape already equals out) skips one broadcastable_to call
