@@ -120,6 +120,86 @@ def test_zero_backward_noncontiguous(dtype):
 
 
 @pytest.mark.zero_backward
+@pytest.mark.parametrize(
+    "make_receiver",
+    [
+        lambda: torch.randn(4, device=flag_gems.device).requires_grad_(),
+        lambda: torch.randn((3, 4), device=flag_gems.device)
+        .requires_grad_()
+        .view(3, 4),
+        lambda: torch.randn(4, device=flag_gems.device).detach().requires_grad_(True),
+    ],
+    ids=["leaf", "view-of-leaf", "detached-leaf"],
+)
+def test_zero_backward_rejected_call_preserves_data(make_receiver):
+    """A rejected ``zero_`` must leave the tensor's data bit-identical.
+
+    Native checks for a grad-requiring leaf (and a view of one) *before* the
+    kernel writes, so the rejection leaves the buffer untouched. The previous
+    wiring wrote first and let ``ADInplaceOrView`` reject afterwards, so the
+    tensor came back zeroed. Assert the full tensor bit pattern is unchanged,
+    not just that a ``RuntimeError`` was raised.
+    """
+    receiver = make_receiver()
+    before = receiver.detach().clone()
+
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["zero_"])
+        with pytest.raises(RuntimeError, match="leaf Variable that requires grad"):
+            receiver.zero_()
+    finally:
+        lib._destroy()
+
+    # Bit-identical, not merely close: ``zero_`` writes exact zeros, so any
+    # writes show up as changed values.
+    assert torch.equal(receiver.detach(), before), (
+        f"rejected zero_ mutated the data: before={before.tolist()} "
+        f"after={receiver.detach().tolist()}"
+    )
+    assert (
+        receiver._version == 0
+    ), f"rejected zero_ must not advance _version, got {receiver._version}"
+
+
+@pytest.mark.zero_backward
+@pytest.mark.parametrize("shape", [(1,), (17,), (4, 7), (33, 17)])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_zero_backward_version_increments_exactly_once(shape, dtype):
+    """A valid non-leaf in-place ``zero_`` advances ``_version`` by one.
+
+    Native ``zero_`` advances the counter exactly once. The buggy bridge let
+    both ``ADInplaceOrView`` and ``ctx.mark_dirty`` bump it, so a valid call
+    reported a delta of 2. Compare against native in the same process rather
+    than hard-coding an integer, so the assertion pins equality with native.
+    """
+    ref_leaf = torch.randn(shape, dtype=dtype, device=flag_gems.device).requires_grad_()
+    ref_receiver = ref_leaf * 1.0
+    ref_before = ref_receiver._version
+    ref_receiver.zero_()
+    ref_delta = ref_receiver._version - ref_before
+    assert ref_delta == 1, f"native delta changed: {ref_delta}"
+
+    leaf = torch.randn(shape, dtype=dtype, device=flag_gems.device).requires_grad_()
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["zero_"])
+        receiver = leaf * 1.0
+        before = receiver._version
+        out = receiver.zero_()
+        assert type(out.grad_fn).__name__ == "ZeroFunctionBackward"
+        delta = receiver._version - before
+    finally:
+        lib._destroy()
+
+    assert delta == ref_delta, (
+        f"FlagGems zero_ advanced _version by {delta}, native advances by "
+        f"{ref_delta}"
+    )
+    assert delta == 1, delta
+
+
+@pytest.mark.zero_backward
 def test_zero_backward_keeps_cpu_autograd():
     """Enabling one operator must not strip CPU autograd from unrelated ops.
 

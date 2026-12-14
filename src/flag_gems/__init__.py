@@ -2897,8 +2897,13 @@ _FULL_CONFIG = (
     ("xlogy_.Tensor", xlogy_),
     ("zero", zero),
     ("zero.out", zero_out),
-    # Autograd fallthrough: the ZeroFunction wrapper in ``flag_gems.ops.zeros``
-    # owns the differentiable path and calls ``flag_gems.zero_backward``.
+    # Route the differentiable in-place path through ``flag_gems.zero_``.
+    # The backend-specific Autograd key must hold a real implementation rather
+    # than a fallthrough: with a fallthrough, ``ADInplaceOrView`` runs first and
+    # (a) zeroes the tensor before the leaf guard can reject the call and
+    # (b) bumps the version counter a second time on top of
+    # ``ZeroFunction.mark_dirty``. ``zero_`` performs the guard before writing
+    # and owns the single bump itself. Same wiring as ``gt_``/``ge_``.
     # There is deliberately no "zero_backward" entry: ATen has no
     # ``aten::zero_backward`` schema, so the backward kernel is reached only
     # through ZeroFunction.backward.
@@ -2906,7 +2911,7 @@ _FULL_CONFIG = (
         "zero_",
         zero_,
         None,
-        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+        (AUTOGRAD_BACKEND_DISPATCH_KEY,),
     ),
     ("zeros", zeros),
     ("zeros_like", zeros_like),
