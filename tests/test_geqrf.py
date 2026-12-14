@@ -346,12 +346,17 @@ def test_geqrf_backward_strided_gradcheck(layout):
 def test_geqrf_backward_dispatch_and_cpu_isolation():
     inp = _well_conditioned((4, 3), torch.float32, DEVICE).requires_grad_()
     cpu = torch.randn(3, 2, requires_grad=True)
-    with flag_gems.use_gems(include=["geqrf"]):
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["geqrf"])
         packed, tau = torch.geqrf(inp)
         assert type(packed.grad_fn).__name__ == "_GeqrfBackward"
         torch.autograd.grad(
             (packed, tau), inp, (torch.ones_like(packed), torch.ones_like(tau))
         )
+        # Backend-scoped Autograd fallthrough must not replace CPU autograd.
         native, _ = torch.geqrf(cpu)
         with pytest.raises(NotImplementedError, match="derivative.*geqrf"):
             torch.autograd.grad(native.sum(), cpu)
+    finally:
+        lib._destroy()
