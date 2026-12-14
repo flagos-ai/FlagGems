@@ -12,11 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 from flag_gems.ops.cauchy import sample_cauchy_
+
+logger = logging.getLogger(__name__)
 
 
 def cauchy_(self, median=0, sigma=1, *, generator=None):
     # Keep short draws distributed across SMs without increasing register pressure.
+    logger.debug("GEMS_NVIDIA_HOPPER CAUCHY_")
     if self.numel() <= 65536:
         block = 128
     else:

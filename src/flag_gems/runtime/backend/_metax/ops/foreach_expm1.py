@@ -14,10 +14,14 @@
 
 """Triton implementation of aten::_foreach_expm1 (elementwise expm1 over a tensor list)."""
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice as _libdevice
+
+logger = logging.getLogger(__name__)
 
 _MAX_RANK = 8
 _FLAT_BLOCK = 1024
@@ -627,6 +631,7 @@ def _launch_complex(t, out):
 
 
 def foreach_expm1(self):
+    logger.debug("GEMS_METAX FOREACH_EXPM1")
     if not isinstance(self, (list, tuple)):
         raise TypeError("run() expects a sequence of tensors")
     if len(self) == 0:

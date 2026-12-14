@@ -248,7 +248,7 @@ class _FloorFunction(torch.autograd.Function):
 
 
 def floor(A):
-    logger.debug("GEMS_ENFLAME FLOOR")
+    logger.debug("GEMS_ENFLAME_GCU400 FLOOR")
     if torch.is_grad_enabled() and A.requires_grad:
         return _FloorFunction.apply(A)
     if not _flat_eligible(A):
