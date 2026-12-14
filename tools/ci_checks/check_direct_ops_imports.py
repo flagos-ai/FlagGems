@@ -13,16 +13,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Check that test files do not import dispatchable operators directly from
-flag_gems.ops submodules.
+"""Check that tests and benchmarks do not import operators directly from
+flag_gems submodules.
 
-Rule: If a name is in ``flag_gems.ops.__all__``, it is registered in the ATen
-dispatcher via ``SpecOpRegistrar`` and surfaces on ``flag_gems.<name>``.
-Importing it with ``from flag_gems.ops[.<submod>] import <name>`` binds the
-*generic* implementation at module load time, before the backend override is
-applied, so vendor overrides are silently bypassed.
+Rule: a name in ``__all__`` of ``flag_gems.ops``, ``flag_gems.fused`` or
+``flag_gems.deprecated`` is an operator. It surfaces on ``flag_gems.<name>``,
+where a backend may override it. Importing it with
+``from flag_gems.ops[.<submod>] import <name>`` (also ``fused``, ``deprecated``,
+with or without ``as``, on one line or several) binds the *generic*
+implementation and silently bypasses the backend override.
 
-Tests must reference such names via ``flag_gems.<name>`` at call time.
+Tests must reference such names via ``flag_gems.<name>``. Helpers that are not
+exported (reference implementations, classes, constants) may be imported from
+their module. A deliberate wiring test can opt out with
+``# noqa: flag_gems_dispatch`` on any line of the import.
 
 Exit codes:
   0 - all checks pass
@@ -37,71 +41,70 @@ import sys
 from pathlib import Path
 
 TESTS_DIR = Path("tests")
-BENCHMARK_DIR = Path("benchmark")
-OPS_INIT = Path("src/flag_gems/ops/__init__.py")
+SRC = Path("src/flag_gems")
+OPERATOR_PACKAGES = ("ops", "fused", "deprecated")
+SUBMODULE_RE = re.compile(r"flag_gems\.(ops|fused|deprecated)(\.|$)")
+NOQA_RE = re.compile(r"#\s*noqa:.*flag_gems_dispatch", re.IGNORECASE)
 
 
-def _load_ops_all(ops_init: Path) -> set:
-    """Return the set of names listed in flag_gems.ops.__all__."""
-    if not ops_init.exists():
-        print(f"::error::Cannot find {ops_init}", file=sys.stderr)
+def _load_all(init: Path) -> set:
+    """Return the string entries of ``__all__`` in *init*."""
+    if not init.exists():
+        print(f"::error::Cannot find {init}", file=sys.stderr)
         sys.exit(2)
-    with open(ops_init) as f:
-        tree = ast.parse(f.read(), filename=str(ops_init))
-    for node in ast.walk(tree):
+    names: set = set()
+    for node in ast.walk(ast.parse(init.read_text(encoding="utf-8"), str(init))):
+        targets = []
         if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name) and target.id == "__all__":
-                    if isinstance(node.value, (ast.List, ast.Tuple)):
-                        return {
-                            elt.s
-                            for elt in node.value.elts
-                            if isinstance(elt, ast.Constant) and isinstance(elt.s, str)
-                        }
-    return set()
+            targets = node.targets
+        elif isinstance(node, ast.AugAssign):
+            targets = [node.target]
+        if any(isinstance(t, ast.Name) and t.id == "__all__" for t in targets):
+            if isinstance(node.value, (ast.List, ast.Tuple)):
+                names |= {
+                    e.value
+                    for e in node.value.elts
+                    if isinstance(e, ast.Constant) and isinstance(e.value, str)
+                }
+    return names
 
 
-def _scan_file(path: Path, dispatchable: set) -> list:
+def _scan_file(path: Path, operators: set) -> list:
     """Return list of (line_no, name, source_line) violations in *path*."""
     try:
         source = path.read_text(encoding="utf-8")
     except OSError as exc:
         print(f"::warning::Cannot read {path}: {exc}", file=sys.stderr)
         return []
-
-    # Quick pre-filter: skip files with no suspicious import at all
-    if "flag_gems.ops" not in source:
+    if "flag_gems." not in source:
+        return []
+    try:
+        tree = ast.parse(source, str(path))
+    except SyntaxError as exc:
+        print(f"::warning::Cannot parse {path}: {exc}", file=sys.stderr)
         return []
 
+    lines = source.splitlines()
     violations = []
-    for lineno, raw_line in enumerate(source.splitlines(), 1):
-        line = raw_line.strip()
-        # Match: from flag_gems.ops[.anything] import name[, name ...]
-        # Honour ``# noqa: flag_gems_dispatch`` to allow deliberate wiring tests.
-        m = re.match(r"from\s+flag_gems\.ops[\w.]*\s+import\s+(.+)", line)
-        if not m:
+    for node in ast.walk(tree):
+        if not (
+            isinstance(node, ast.ImportFrom)
+            and node.module
+            and SUBMODULE_RE.match(node.module)
+        ):
             continue
-        if re.search(r"#\s*noqa:.*flag_gems_dispatch", raw_line, re.IGNORECASE):
+        span = lines[node.lineno - 1 : node.end_lineno]
+        if any(NOQA_RE.search(line) for line in span):
             continue
-        imports_str = m.group(1)
-        # Strip trailing comments
-        imports_str = imports_str.split("#")[0]
-        # Flatten multi-line parens: treat as single line (we match per line)
-        imports_str = imports_str.replace("(", "").replace(")", "")
-        for token in imports_str.split(","):
-            token = token.strip()
-            if not token:
-                continue
-            # Handle "name as alias" — the original name is what matters
-            name = token.split(" as ")[0].strip() if " as " in token else token
-            if name in dispatchable:
-                violations.append((lineno, name, raw_line.rstrip()))
+        for alias in node.names:
+            if alias.name in operators:
+                violations.append((node.lineno, alias.name, lines[node.lineno - 1]))
     return violations
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Check tests/benchmarks for direct imports of dispatchable ops."
+        description="Check tests/benchmarks for direct imports of operators."
     )
     parser.add_argument(
         "--tests-dir",
@@ -114,18 +117,17 @@ def main() -> int:
         help="Optional benchmark directory to also scan (not scanned by default).",
     )
     parser.add_argument(
-        "--ops-init",
-        default=str(OPS_INIT),
-        help="Path to flag_gems/ops/__init__.py",
+        "--src-dir",
+        default=str(SRC),
+        help="Path to the flag_gems package (default: src/flag_gems)",
     )
     args = parser.parse_args()
 
-    dispatchable = _load_ops_all(Path(args.ops_init))
-    if not dispatchable:
-        print(
-            "::warning::flag_gems.ops.__all__ is empty; skipping check.",
-            file=sys.stderr,
-        )
+    operators: set = set()
+    for pkg in OPERATOR_PACKAGES:
+        operators |= _load_all(Path(args.src_dir) / pkg / "__init__.py")
+    if not operators:
+        print("::warning::operator __all__ is empty; skipping check.", file=sys.stderr)
         return 0
 
     scan_dirs = [Path(args.tests_dir)]
@@ -137,7 +139,7 @@ def main() -> int:
         if not scan_dir.exists():
             continue
         for path in sorted(scan_dir.rglob("*.py")):
-            for lineno, name, src_line in _scan_file(path, dispatchable):
+            for lineno, name, src_line in _scan_file(path, operators):
                 all_violations.append((path, lineno, name, src_line))
 
     if not all_violations:
@@ -145,17 +147,17 @@ def main() -> int:
         return 0
 
     print(
-        "FAIL: The following test/benchmark files import dispatchable ops directly\n"
-        "      from flag_gems.ops submodules. This bypasses backend vendor overrides.\n"
+        "FAIL: The following test/benchmark files import operators directly from\n"
+        "      flag_gems submodules. This bypasses backend overrides.\n"
         "      Use ``flag_gems.<name>`` at call time instead.\n",
         file=sys.stderr,
     )
     for path, lineno, name, src_line in all_violations:
         print(
-            f"  {path}:{lineno}: '{name}' is dispatchable — import via flag_gems.{name}",
+            f"  {path}:{lineno}: '{name}' is an operator - use flag_gems.{name}",
             file=sys.stderr,
         )
-        print(f"    {src_line}", file=sys.stderr)
+        print(f"    {src_line.strip()}", file=sys.stderr)
     print(
         f"\n{len(all_violations)} violation(s) in "
         f"{len(set(p for p, *_ in all_violations))} file(s).",

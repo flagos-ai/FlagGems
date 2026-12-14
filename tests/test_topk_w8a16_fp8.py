@@ -16,7 +16,6 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.topk_w8a16_fp8 import topk_w8a16_fp8
 
 from . import accuracy_utils as utils
 
@@ -109,7 +108,7 @@ def test_topk_w8a16_fp8(shape, k, largest, fp8_dtype):
     ref_value, ref_index = torch.topk(
         utils.to_reference(dequant), k, dim=-1, largest=largest, sorted=True
     )
-    res_value, res_index = topk_w8a16_fp8(
+    res_value, res_index = flag_gems.topk_w8a16_fp8(
         x_fp8,
         x_scale,
         k,
@@ -143,7 +142,7 @@ def test_topk_w8a16_fp8_grouped_scale_nvidia(shape, topk, largest):
     x_dequant = x_fp8.float() * x_scale.index_select(-1, group_ids).float()
 
     ref_value = torch.topk(x_dequant, topk, dim=-1, largest=largest, sorted=True).values
-    res_value, res_index = topk_w8a16_fp8(
+    res_value, res_index = flag_gems.topk_w8a16_fp8(
         x_fp8, x_scale, topk, dim=-1, largest=largest, sorted=True
     )
 
@@ -163,7 +162,9 @@ def test_topk_w8a16_fp8_row_scale(shape, topk):
     x_dequant = x_fp8.float() * x_scale.float()
 
     ref_value = torch.topk(x_dequant, topk, dim=-1, largest=True, sorted=True).values
-    res_value, res_index = topk_w8a16_fp8(x_fp8, x_scale, topk, group_size=shape[-1])
+    res_value, res_index = flag_gems.topk_w8a16_fp8(
+        x_fp8, x_scale, topk, group_size=shape[-1]
+    )
 
     gathered = torch.gather(x_dequant, dim=-1, index=res_index)
     torch.testing.assert_close(res_value.float(), ref_value, rtol=0, atol=2e-2)
@@ -205,7 +206,7 @@ def _check_topk(
     reference_dtype = torch.float32 if flag_gems.device == "npu" else out_dtype
     ref = _cpu_dequant(q, scale, group_size, reference_dtype)
     if result is None:
-        values, indices = topk_w8a16_fp8(
+        values, indices = flag_gems.topk_w8a16_fp8(
             q,
             scale,
             k,
@@ -294,14 +295,14 @@ def test_topk_fp8_strides_graph_and_ties():
     stream.wait_stream(device_api.current_stream())
     with device_api.stream(stream):
         for _ in range(3):
-            topk_w8a16_fp8(q, scale, 17)
+            flag_gems.topk_w8a16_fp8(q, scale, 17)
     device_api.current_stream().wait_stream(stream)
     graph_type = (
         device_api.MUSAGraph if flag_gems.device == "musa" else device_api.CUDAGraph
     )
     graph = graph_type()
     with device_api.graph(graph):
-        v, i = topk_w8a16_fp8(q, scale, 17)
+        v, i = flag_gems.topk_w8a16_fp8(q, scale, 17)
     for change in (0, 1, 2):
         if change == 0:
             scale.neg_()
@@ -343,22 +344,22 @@ def test_topk_fp8_validation():
         {"k": 1, "group_size": 0},
     ):
         with pytest.raises(ValueError):
-            topk_w8a16_fp8(q, s, **kwargs)
+            flag_gems.topk_w8a16_fp8(q, s, **kwargs)
     with pytest.raises(ValueError):
-        topk_w8a16_fp8(q, s.expand(2, 2), 1)
+        flag_gems.topk_w8a16_fp8(q, s.expand(2, 2), 1)
     with pytest.raises(ValueError):
-        topk_w8a16_fp8(q, s.reshape(1, 2), 1)
+        flag_gems.topk_w8a16_fp8(q, s.reshape(1, 2), 1)
     with pytest.raises(TypeError):
-        topk_w8a16_fp8(torch.zeros((2, 128), device=q.device), s, 1)
+        flag_gems.topk_w8a16_fp8(torch.zeros((2, 128), device=q.device), s, 1)
     if flag_gems.device == "npu":
-        topk_w8a16_fp8(e5, s, 1)
+        flag_gems.topk_w8a16_fp8(e5, s, 1)
     else:
         with pytest.raises(TypeError, match="float8_e4m3fn"):
-            topk_w8a16_fp8(e5, s, 1)
+            flag_gems.topk_w8a16_fp8(e5, s, 1)
     with pytest.raises(TypeError):
-        topk_w8a16_fp8(q, s, 1, out_dtype=torch.float32)
+        flag_gems.topk_w8a16_fp8(q, s, 1, out_dtype=torch.float32)
     with pytest.raises(ValueError):
-        topk_w8a16_fp8(q, s.cpu(), 1)
+        flag_gems.topk_w8a16_fp8(q, s.cpu(), 1)
 
 
 @E4M3_ONLY
@@ -482,11 +483,11 @@ def test_topk_fp8_graph_replay_changed_inputs_ascend():
     stream = torch.npu.Stream()
     stream.wait_stream(torch.npu.current_stream())
     with torch.npu.stream(stream):
-        topk_w8a16_fp8(q, s, 64, group_size=4096)
+        flag_gems.topk_w8a16_fp8(q, s, 64, group_size=4096)
     torch.npu.synchronize()
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph, stream=stream):
-        values, indices = topk_w8a16_fp8(q, s, 64, group_size=4096)
+        values, indices = flag_gems.topk_w8a16_fp8(q, s, 64, group_size=4096)
     for changed in (False, True):
         if changed:
             q_cpu = (torch.randn((64, 4096)) * 2).to(torch.float8_e4m3fn)
@@ -523,7 +524,7 @@ def test_topk_fp8_unaligned_storage_and_current_stream_ascend():
         stream = torch.npu.Stream()
         stream.wait_stream(torch.npu.current_stream())
         with torch.npu.stream(stream):
-            values, indices = topk_w8a16_fp8(q, s, 64, group_size=4096)
+            values, indices = flag_gems.topk_w8a16_fp8(q, s, 64, group_size=4096)
         stream.synchronize()
         _check_topk(q_cpu, s_cpu, 64, 4096, largest=True, result=(values, indices))
         q_cpu = (-torch.randn(q_cpu.shape)).to(torch.float8_e4m3fn)
@@ -549,7 +550,7 @@ def test_topk_fp8_over_sort_capacity_ascend():
     q = torch.zeros((1, 8192), dtype=torch.uint8).view(torch.float8_e4m3fn).npu()
     s = torch.ones((1, 1), dtype=torch.bfloat16, device=q.device)
     with pytest.raises(ValueError, match="sort capacity"):
-        topk_w8a16_fp8(q, s, 4096, group_size=8192)
+        flag_gems.topk_w8a16_fp8(q, s, 4096, group_size=8192)
 
 
 @pytest.mark.skipif(flag_gems.device != "npu", reason="Ascend only")
@@ -568,7 +569,7 @@ def test_topk_fp8_output_dtype_and_strides_ascend():
     s = torch.ones((4, 4), device="npu", dtype=torch.float16)[::2, ::2]
     # n=128 columns with two scale groups -> group_size=64 (ng=2) matches the
     # (2, 2) scale; the default group_size would expect a single group.
-    result = topk_w8a16_fp8(
+    result = flag_gems.topk_w8a16_fp8(
         q, s, 17, group_size=64, out_dtype=torch.float16, sorted=False
     )
     _check_topk(

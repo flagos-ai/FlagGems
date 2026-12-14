@@ -16,7 +16,6 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.reciprocal import reciprocal_backward
 
 from . import accuracy_utils as utils
 
@@ -114,7 +113,7 @@ def test_reciprocal_backward_functional(dtype):
     )
 
     result = flag_gems.reciprocal(inp)
-    grad_input = reciprocal_backward(grad, result)
+    grad_input = flag_gems.reciprocal_backward(grad, result)
     utils.gems_assert_close(grad_input, ref_grad, dtype)
 
 
@@ -131,7 +130,7 @@ def test_reciprocal_backward_noncontiguous(dtype):
     )
 
     result = flag_gems.reciprocal(base).t()
-    grad_input = reciprocal_backward(grad, result)
+    grad_input = flag_gems.reciprocal_backward(grad, result)
     utils.gems_assert_close(grad_input, ref_grad, dtype)
 
 

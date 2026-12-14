@@ -20,13 +20,6 @@ import torch.nn.functional as F
 import triton
 
 import flag_gems
-from flag_gems.ops.hadamard_transform import (
-    hadamard_transform,
-    hadamard_transform_12N,
-    hadamard_transform_20N,
-    hadamard_transform_28N,
-    hadamard_transform_40N,
-)
 from packaging.version import Version
 
 from . import accuracy_utils as utils
@@ -87,10 +80,10 @@ else:
     ]
 
 _FN_MAP = {
-    "12N": hadamard_transform_12N,
-    "20N": hadamard_transform_20N,
-    "28N": hadamard_transform_28N,
-    "40N": hadamard_transform_40N,
+    "12N": flag_gems.hadamard_transform_12N,
+    "20N": flag_gems.hadamard_transform_20N,
+    "28N": flag_gems.hadamard_transform_28N,
+    "40N": flag_gems.hadamard_transform_40N,
 }
 
 
@@ -138,7 +131,7 @@ def test_hadamard_transform(dim, dtype):
     x_pt = x.detach().clone().requires_grad_()
     scale = 1 / math.sqrt(dim)
 
-    out = hadamard_transform(x, scale=scale)
+    out = flag_gems.hadamard_transform(x, scale=scale)
     out_ref = _hadamard_transform_ref(x_ref.float(), scale=scale)
     out_pt = _hadamard_transform_ref(x_pt, scale=scale)
 
@@ -195,7 +188,7 @@ def _ref_mn(x: torch.Tensor, M: int) -> torch.Tensor:
         raise ValueError(f"Unsupported M={M}")
 
     ym = torch.stack(rows, dim=1).reshape(batch * M, n_cols)  # keep fp32
-    ym = hadamard_transform(ym)  # FHT in fp32
+    ym = flag_gems.hadamard_transform(ym)  # FHT in fp32
     out = ym.to(orig_dtype).reshape(*leading, dim)
     if cfg.TO_CPU:
         out = out.cpu()
@@ -222,7 +215,7 @@ def test_hadamard_transform_mn_scale(scale, dtype):
     batch, dim, M = 16, 6144, 3
     x = torch.randn(batch, dim, dtype=dtype, device=flag_gems.device)
     ref_out = _ref_mn(x, M) * scale
-    res_out = hadamard_transform_12N(x, scale=scale)
+    res_out = flag_gems.hadamard_transform_12N(x, scale=scale)
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=dim)
 
 
@@ -233,5 +226,5 @@ def test_hadamard_transform_mn_scale(scale, dtype):
 def test_hadamard_transform_mn_leading_dims(shape, dtype):
     x = torch.randn(*shape, dtype=dtype, device=flag_gems.device)
     ref_out = _ref_mn(x, M=3)
-    res_out = hadamard_transform_12N(x)
+    res_out = flag_gems.hadamard_transform_12N(x)
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=shape[-1])

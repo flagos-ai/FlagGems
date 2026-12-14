@@ -4412,6 +4412,16 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: acos_backward
+  description: Computes the gradient of acos.
+  for:
+  - acos_backward
+  labels:
+  - non-aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
 - id: acosh
   description: Triton kernel implementation for acosh.
   for:
@@ -4434,6 +4444,16 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: acosh_backward
+  description: Computes the gradient of acosh.
+  for:
+  - acosh_backward
+  labels:
+  - non-aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
 - id: act_quant_triton
   description: This is a fused operator.
   for:
@@ -10928,6 +10948,16 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.3'
+- id: fft
+  description: Fast Fourier transform over the last dimension.
+  for:
+  - fft
+  labels:
+  - non-aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
 - id: fft_ifftshift
   description: Shifts the zero-frequency component to the beginning of the tensor,
     the inverse of torch.fft.fftshift().
@@ -14170,6 +14200,16 @@ ops:
   - Math
   stages:
   - stable: '5.3'
+- id: grid_sample
+  description: Samples the input at the locations given by a flow-field grid.
+  for:
+  - grid_sample
+  labels:
+  - non-aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
 - id: grid_sampler
   description: 'Given an `input` and a flow-field `grid`, computes the `output` using
     `input` values and pixel locations from `grid`. Supports bilinear, nearest, and
@@ -14451,6 +14491,56 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: hadamard_transform
+  description: Fast Walsh-Hadamard transform over the last dimension.
+  for:
+  - hadamard_transform
+  labels:
+  - non-aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
+- id: hadamard_transform_12N
+  description: Fast Walsh-Hadamard transform over a last dimension of the form 12N.
+  for:
+  - hadamard_transform_12N
+  labels:
+  - non-aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
+- id: hadamard_transform_20N
+  description: Fast Walsh-Hadamard transform over a last dimension of the form 20N.
+  for:
+  - hadamard_transform_20N
+  labels:
+  - non-aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
+- id: hadamard_transform_28N
+  description: Fast Walsh-Hadamard transform over a last dimension of the form 28N.
+  for:
+  - hadamard_transform_28N
+  labels:
+  - non-aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
+- id: hadamard_transform_40N
+  description: Fast Walsh-Hadamard transform over a last dimension of the form 40N.
+  for:
+  - hadamard_transform_40N
+  labels:
+  - non-aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
 - id: hamming_window
   description: Computes the Hamming window function.
   for:
@@ -15154,6 +15244,16 @@ ops:
   stages:
   - beta: '5.0'
   - stable: '5.3'
+- id: i0_backward
+  description: Computes the gradient of i0.
+  for:
+  - i0_backward
+  labels:
+  - non-aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
 - id: i0_out
   description: A variant of `i0` that assigns the output to the `out` tensor.
   for:
@@ -15401,6 +15501,16 @@ ops:
   - Tensor
   stages:
   - alpha: '5.4'
+- id: index_fill_backward
+  description: Computes the gradient of index_fill.
+  for:
+  - index_fill_backward
+  labels:
+  - non-aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
 - id: index_put
   description: 'Puts values from the tensor `values` into the tensor `input` using
     the indices specified
@@ -15488,6 +15598,16 @@ ops:
   - Tensor
   stages:
   - beta: '5.4'
+- id: index_reduce_backward
+  description: Computes the gradient of index_reduce.
+  for:
+  - index_reduce_backward
+  labels:
+  - non-aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
 - id: index_reduce_out
   description: 'An out variant of `index_reduce` that writes the reduced values to
     `out`.
@@ -16118,6 +16238,16 @@ ops:
   - Math
   stages:
   - alpha: '5.5'
+- id: ldexp_backward
+  description: Computes the gradient of ldexp.
+  for:
+  - ldexp_backward
+  labels:
+  - non-aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
 - id: ldexp_out
   description: A variant of ldexp() that assigns the output to the out tensor.
   for:
@@ -16235,6 +16365,16 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.3'
+- id: lerp_backward
+  description: Computes the gradient of lerp.
+  for:
+  - lerp_backward
+  labels:
+  - non-aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
 - id: lerp_scalar
   description: The scalar version of `lerp()`.
   for:
@@ -16372,6 +16512,16 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: lgamma_backward
+  description: Computes the gradient of lgamma.
+  for:
+  - lgamma_backward
+  labels:
+  - non-aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
 - id: lift_fresh_copy
   description: 'Creates a new, independent copy of a tensor within a compiled graph.
 
@@ -21061,6 +21211,16 @@ ops:
   - Logic
   stages:
   - alpha: '5.4'
+- id: not_equal_scalar_
+  description: In-place elementwise not-equal comparison against a scalar.
+  for:
+  - not_equal_scalar_
+  labels:
+  - non-aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
 - id: nuclear_norm
   description: 'Computes the nuclear norm (sum of singular values) of a matrix.
 
@@ -22220,6 +22380,16 @@ ops:
   - Math
   stages:
   - stable: '2.2'
+- id: reciprocal_backward
+  description: Computes the gradient of reciprocal.
+  for:
+  - reciprocal_backward
+  labels:
+  - non-aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
 - id: reflection_pad1d
   description: 'Pads the input 3D or 2D tensor (typically representing signals or
     sequences)
@@ -22336,6 +22506,16 @@ ops:
   - Math
   stages:
   - alpha: '5.1'
+- id: reflection_pad3d_out
+  description: Reflection padding of a 3D input, writing into a pre-allocated output tensor.
+  for:
+  - reflection_pad3d_out
+  labels:
+  - non-aten
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
 - id: reglu
   description: 'Rectified Gated Linear Unit is a variant of GLU that uses ReLU instead
     of the sigmoid function for gating.
@@ -22913,6 +23093,18 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
+- id: rms_norm_w8a16_fp8
+  description: RMS normalization with fp8 weights and 16-bit activations.
+  for:
+  - rms_norm_w8a16_fp8
+  labels:
+  - NoCPU
+  - non-aten
+  - Quantization
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
 - id: rms_norm_w8a16_int8
   description: RMS normalization with int8 weights and 16-bit activations, provided by some backends.
   for:
@@ -28069,6 +28261,18 @@ ops:
   - Tensor
   stages:
   - alpha: '5.4'
+- id: topk_w8a16_fp8
+  description: Top-k selection with fp8 weights and 16-bit activations.
+  for:
+  - topk_w8a16_fp8
+  labels:
+  - NoCPU
+  - non-aten
+  - Quantization
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
 - id: trace
   description: Returns the sum of the elements of the diagonal of the input 2-D matrix.
   for:
@@ -29564,6 +29768,26 @@ ops:
   - NeuralNetwork
   stages:
   - stable: '3.0'
+- id: where_scalar_other
+  description: where with a scalar other operand.
+  for:
+  - where_scalar_other
+  labels:
+  - non-aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
+- id: where_scalar_self
+  description: where with a scalar self operand.
+  for:
+  - where_scalar_self
+  labels:
+  - non-aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
 - id: where_self
   description: 'Returns a LongTensor. This operation is identical to `torch.nonzero(condition,
     as_tuple=True)`.

@@ -85,6 +85,7 @@ __all__ = [
     "geglu",
     "dgeglu",
     "gelu_and_mul",
+    "hc_split_sinkhorn",
     "cross_entropy_loss",
     "outer",
     "post_layer_norm_residual",

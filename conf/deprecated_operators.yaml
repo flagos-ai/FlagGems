@@ -175,6 +175,17 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.3'
+- id: flash_mla_with_kvcache
+  description: Multi-head latent attention decode with a paged KV cache.
+  for:
+  - flash_mla_with_kvcache
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
 - id: fp8_fp4_mega_moe
   description: 'Functional Triton fallback for local FP8 x FP4 MegaMoE. It consumes
 
@@ -471,6 +482,16 @@ ops:
   stages:
   - beta: '5.2'
   - stable: '5.3'
+- id: hc_split_sinkhorn
+  description: Splits the hyper-connection mixes and applies Sinkhorn normalisation.
+  for:
+  - hc_split_sinkhorn
+  labels:
+  - fused
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
 - id: hc_split_sinkhorn_forward
   description: 'Computes a differentiable approximation of the Wasserstein distance
     (Optimal Transport)
@@ -601,6 +622,17 @@ ops:
   - MoE
   stages:
   - stable: '4.2'
+- id: mrope
+  description: Multimodal rotary position embedding.
+  for:
+  - mrope
+  labels:
+  - fused
+  - vLLM
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
 - id: outplace_fused_experts
   description: This operator allocates and returns a new output tensor.
   for:
@@ -705,6 +737,16 @@ ops:
   - Activation
   stages:
   - stable: '5.3'
+- id: sinkhorn_forward
+  description: Sinkhorn normalisation forward pass.
+  for:
+  - sinkhorn_forward
+  labels:
+  - fused
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
 - id: skip_layer_norm
   description: 'An optimized operation used in Transformer models to improve performance
 
@@ -826,6 +868,18 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.3'
+- id: triton_sparse_mla_fwd_interface
+  description: Sparse multi-head latent attention forward interface.
+  for:
+  - triton_sparse_mla_fwd_interface
+  labels:
+  - fused
+  - vLLM
+  - DSA
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.5'
 - id: unpack_seq_triton
   description: Unpack a packed sequence tensor back to its original variable-length
     form.

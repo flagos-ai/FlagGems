@@ -16,7 +16,6 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.lgamma_ import lgamma_backward
 
 from . import accuracy_utils as utils
 
@@ -67,5 +66,5 @@ def test_lgamma_backward(shape, dtype):
     (ref_dx,) = torch.autograd.grad(ref_out, ref_inp, ref_out_grad)
     utils.gems_assert_close(res_dx, ref_dx, dtype)
 
-    res_direct = lgamma_backward(out_grad, inp)
+    res_direct = flag_gems.lgamma_backward(out_grad, inp)
     utils.gems_assert_close(res_direct, ref_dx, dtype)

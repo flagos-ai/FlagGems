@@ -30,7 +30,7 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.grid_sample import grid_sample
+from flag_gems import grid_sample
 
 from . import conftest as cfg
 

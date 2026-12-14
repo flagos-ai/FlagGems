@@ -576,6 +576,8 @@ __all__ = [
     "vdot",
     "weight_norm_interface",
     "weight_norm_interface_backward",
+    "where_scalar_other",
+    "where_scalar_self",
     "where_self",
     "where_self_out",
     "xlogy",

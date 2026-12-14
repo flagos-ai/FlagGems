@@ -18,7 +18,6 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.index_fill import index_fill_backward
 
 from . import accuracy_utils as utils
 from .accuracy_utils import (
@@ -347,6 +346,8 @@ def test_index_fill_backward(shape, dim, dtype):
     utils.gems_assert_close(res_dinp, ref_dinp, dtype)
     utils.gems_assert_close(res_dval, ref_dval, dtype)
 
-    res_dinp_direct, res_dval_direct = index_fill_backward(out_grad, dim, index, True)
+    res_dinp_direct, res_dval_direct = flag_gems.index_fill_backward(
+        out_grad, dim, index, True
+    )
     utils.gems_assert_close(res_dinp_direct, ref_dinp, dtype)
     utils.gems_assert_close(res_dval_direct, ref_dval, dtype)

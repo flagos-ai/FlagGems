@@ -220,6 +220,7 @@ __all__ = [
     "grid_sampler_3d",
     "gru",
     "gru_data",
+    "hadamard_transform",
     "histc",
     "igamma",
     "igamma_",

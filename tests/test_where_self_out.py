@@ -16,7 +16,6 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.where import where_scalar_other, where_scalar_self
 
 from . import accuracy_utils as utils
 
@@ -54,7 +53,7 @@ def test_where_self_scalar(shape, scalar, dtype):
     ref_inp2 = utils.to_reference(inp2)
 
     ref_out = torch.where(ref_inp2 > 0, inp1, ref_inp2)
-    res_out = where_scalar_self(inp2 > 0, inp1, inp2)
+    res_out = flag_gems.where_scalar_self(inp2 > 0, inp1, inp2)
 
     utils.gems_assert_equal(res_out, ref_out)
 
@@ -73,7 +72,7 @@ def test_where_self_scalar_other(shape, scalar, dtype):
     ref_inp2 = utils.to_reference(inp2)
 
     ref_out = torch.where(ref_inp2 > 0, ref_inp2, inp1)
-    res_out = where_scalar_other(inp2 > 0, inp2, inp1)
+    res_out = flag_gems.where_scalar_other(inp2 > 0, inp2, inp1)
 
     utils.gems_assert_equal(res_out, ref_out)
 
@@ -184,10 +183,10 @@ def test_where_uniform_condition_scalar(dtype, scalar_first):
     for value in (True, False):
         storage[1].fill_(value)
         if scalar_first:
-            actual = where_scalar_self(condition, 1.25, inp)
+            actual = flag_gems.where_scalar_self(condition, 1.25, inp)
             expected = torch.where(torch.tensor(value), 1.25, cpu)
         else:
-            actual = where_scalar_other(condition, inp, 1.25)
+            actual = flag_gems.where_scalar_other(condition, inp, 1.25)
             expected = torch.where(torch.tensor(value), cpu, 1.25)
         utils.gems_assert_equal(actual.cpu(), expected)
 

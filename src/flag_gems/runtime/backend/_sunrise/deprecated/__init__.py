@@ -41,4 +41,5 @@ __all__ = [
     "skip_layer_norm",
     "reshape_and_cache_flash",
     "sparse_attn_triton",
+    "triton_sparse_mla_fwd_interface",
 ]

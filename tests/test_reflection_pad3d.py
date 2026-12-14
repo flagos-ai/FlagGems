@@ -16,7 +16,6 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.reflection_pad3d import reflection_pad3d_out
 
 from . import accuracy_utils as utils
 
@@ -136,7 +135,7 @@ def test_reflection_pad3d_out(shape, dtype, padding):
     ref_out = torch.ops.aten.reflection_pad3d(ref_x, padding)
 
     out = torch.empty(ref_out.shape, dtype=dtype, device=flag_gems.device)
-    reflection_pad3d_out(x, padding, out)
+    flag_gems.reflection_pad3d_out(x, padding, out)
 
     utils.gems_assert_close(out, ref_out, dtype, equal_nan=True)
 
@@ -202,7 +201,7 @@ def test_reflection_pad3d_ascend_writes_out(output_layout):
     else:
         out = torch.empty(0, device=flag_gems.device)
 
-    actual = reflection_pad3d_out(x, padding, out)
+    actual = flag_gems.reflection_pad3d_out(x, padding, out)
     assert actual is out
     utils.gems_assert_equal(out, expected)
     utils.gems_assert_equal(x, ref_x)

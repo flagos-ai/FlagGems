@@ -16,7 +16,6 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.lerp import lerp_backward
 
 from . import accuracy_utils as utils
 
@@ -151,7 +150,7 @@ def test_lerp_tensor_backward(shape, dtype):
     for res_grad, ref_grad in zip(res_grads, ref_grads):
         utils.gems_assert_close(res_grad, ref_grad, dtype)
 
-    res_direct = lerp_backward(out_grad, input, end, weight)
+    res_direct = flag_gems.lerp_backward(out_grad, input, end, weight)
     for res_grad, ref_grad in zip(res_direct, ref_grads):
         utils.gems_assert_close(res_grad, ref_grad, dtype)
 
@@ -177,7 +176,7 @@ def test_lerp_scalar_backward(shape, dtype):
     for res_grad, ref_grad in zip(res_grads, ref_grads):
         utils.gems_assert_close(res_grad, ref_grad, dtype)
 
-    res_direct = lerp_backward(out_grad, input, end, weight)
+    res_direct = flag_gems.lerp_backward(out_grad, input, end, weight)
     assert res_direct[2] is None
     utils.gems_assert_close(res_direct[0], ref_grads[0], dtype)
     utils.gems_assert_close(res_direct[1], ref_grads[1], dtype)

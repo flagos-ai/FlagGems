@@ -58,6 +58,7 @@ __all__ = [
     "silu_and_mul_out",
     "skip_layer_norm",
     "top_k_per_row_decode",
+    "triton_sparse_mla_fwd_interface",
     "matmuladd",
     "weight_norm",
 ]

@@ -16,7 +16,6 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.ldexp import ldexp_backward
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
@@ -458,7 +457,7 @@ def test_ldexp_backward_int_exponent(dtype):
     )
     utils.gems_assert_close(res_dself, ref_dself, dtype)
 
-    res_d, res_o = ldexp_backward(out_grad, self.detach(), other)
+    res_d, res_o = flag_gems.ldexp_backward(out_grad, self.detach(), other)
     utils.gems_assert_close(res_d, ref_dself, dtype)
     assert res_o is None
 
@@ -486,7 +485,7 @@ def test_ldexp_backward_float_exponent(dtype):
     utils.gems_assert_close(res_dself, ref_dself, dtype)
     utils.gems_assert_close(res_dother, ref_dother, dtype)
 
-    res_d, res_o = ldexp_backward(out_grad, self.detach(), other.detach())
+    res_d, res_o = flag_gems.ldexp_backward(out_grad, self.detach(), other.detach())
     utils.gems_assert_close(res_d, ref_dself, dtype)
     utils.gems_assert_close(res_o, ref_dother, dtype)
 

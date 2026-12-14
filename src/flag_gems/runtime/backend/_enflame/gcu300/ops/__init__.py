@@ -889,6 +889,8 @@ __all__ = [
     "var_mean",
     "vector_norm",
     "vstack",
+    "where_scalar_other",
+    "where_scalar_self",
     "where_self",
     "where_self_out",
     "zero_",
