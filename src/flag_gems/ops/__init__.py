@@ -1206,7 +1206,7 @@ from flag_gems.ops.linalg_vecdot import linalg_vecdot, linalg_vecdot_out
 from flag_gems.ops.linear import linear
 from flag_gems.ops.linear_backward import linear_backward
 from flag_gems.ops.linspace import linspace
-from flag_gems.ops.log import log
+from flag_gems.ops.log import log, log_backward
 from flag_gems.ops.log1p import log1p, log1p_out
 from flag_gems.ops.log1p_ import log1p_
 from flag_gems.ops.log2 import log2, log2_
@@ -3029,6 +3029,7 @@ __all__ = [
     "log2",
     "log2_",
     "log_",
+    "log_backward",
     "log_normal",
     "log_normal_",
     "log_sigmoid",

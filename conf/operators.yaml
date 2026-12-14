@@ -13642,6 +13642,19 @@ ops:
   - Math
   stages:
   - beta: '5.3'
+- id: log_backward
+  description: |
+    The backward computation of `log()`, exercised through the autograd of the forward operator.
+  for:
+    - log
+  labels:
+    - aten
+    - pointwise
+    - KernelGen
+  kind:
+    - Math
+  stages:
+    - alpha: '5.6'
 - id: log_normal
   description: Returns a new tensor with log-normal samples parameterized by mean
     and standard deviation.
