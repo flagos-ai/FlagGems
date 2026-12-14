@@ -288,7 +288,7 @@ def nll_loss_nd_backward(
     ignore_index: int = -100,
     total_weight: torch.Tensor = None,
 ):
-    logger.debug("GEMS NLL_LOSS_ND_BWD")
+    logger.debug("GEMS_MTHREADS NLL_LOSS_ND_BACKWARD")
 
     if input.dim() < 3:
         return _matrix_backward(
