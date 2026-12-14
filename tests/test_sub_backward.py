@@ -262,11 +262,17 @@ def test_sub_backward_cpu_isolation_while_enabled(monkeypatch):
         raise AssertionError("CPU subtraction must not call FlagGems")
 
     monkeypatch.setattr(flag_gems, "sub", unexpected_gems_call)
-    with flag_gems.use_gems():
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
+    try:
+        flag_gems.only_enable(lib=lib, include=["sub"])
         actual_out = torch.sub(ref1, ref2, alpha=0.5)
         assert type(actual_out.grad_fn).__name__ == "SubBackward0"
         actual = torch.autograd.grad(
             actual_out, (ref1, ref2), torch.tensor([2.0, -1.0])
         )
+    finally:
+        flag_gems.current_work_registrar = previous_registrar
+        lib._destroy()
     for actual_grad, expected_grad in zip(actual, expected):
         torch.testing.assert_close(actual_grad, expected_grad)
