@@ -37,7 +37,7 @@ _WARPS = 4
 
 
 @triton.jit
-def _sin_f32(x):
+def _sin_to_f32(x):
     # Portable ``tl.sin`` rather than inline PTX ``sin.approx.f32``: the inline
     # asm has a single-operand ``=f,f`` constraint that fails to compile on
     # non-NVIDIA backends (Hygon ``gfx936``), and the hardware approximation is
@@ -54,6 +54,7 @@ def _cos_backward_flat(
     x_ptr,
     o_ptr,
     n_elements,
+    IS64: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0)
@@ -62,7 +63,16 @@ def _cos_backward_flat(
     mask = offs < n_elements
     g = tl.load(g_ptr + offs, mask=mask, other=0.0)
     x = tl.load(x_ptr + offs, mask=mask, other=0.0)
-    res = -_sin_f32(x.to(tl.float32)) * g.to(tl.float32)
+    # ATen upcasts fp16/bf16 to fp32 opmath but keeps fp64 through the whole
+    # ``-sin(x) * g``. An unconditional ``x.to(tl.float32)`` would round a
+    # float64 input to fp32 *before* ``sin``; at ``x = 16777217`` that turns the
+    # exact ``-0.10583256734754364`` into ``+0.7795637249946594`` and flips the
+    # sign. Triton unifies the two arms of a ``tl.constexpr`` ``if`` inside a
+    # helper into one return type, so the choice is inlined at the use site.
+    if IS64:
+        res = -tl.sin(x) * g
+    else:
+        res = -_sin_to_f32(x.to(tl.float32)) * g.to(tl.float32)
     tl.store(o_ptr + offs, res.to(o_ptr.dtype.element_ty), mask=mask)
 
 
@@ -98,6 +108,7 @@ def _cos_backward_strided(
     d6,
     d7,
     RANK: tl.constexpr,
+    IS64: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0)
@@ -148,7 +159,10 @@ def _cos_backward_strided(
         goff += i7 * g7
     x = tl.load(x_ptr + xoff, mask=mask, other=0.0)
     g = tl.load(g_ptr + goff, mask=mask, other=0.0)
-    res = -_sin_f32(x.to(tl.float32)) * g.to(tl.float32)
+    if IS64:
+        res = -tl.sin(x) * g
+    else:
+        res = -_sin_to_f32(x.to(tl.float32)) * g.to(tl.float32)
     tl.store(o_ptr + offs, res.to(o_ptr.dtype.element_ty), mask=mask)
 
 
@@ -178,10 +192,13 @@ def cos_backward(grad_output, self):
     if n == 0:
         return out
     grid = (max(1, (n + _BLOCK - 1) // _BLOCK),)
+    acc_f64 = x.dtype == torch.float64
 
     if x.is_contiguous() and g.is_contiguous():
         with torch_device_fn.device(x.device):
-            _cos_backward_flat[grid](g, x, out, n, BLOCK=_BLOCK, num_warps=_WARPS)
+            _cos_backward_flat[grid](
+                g, x, out, n, IS64=acc_f64, BLOCK=_BLOCK, num_warps=_WARPS
+            )
         return out
 
     rank = len(shape)
@@ -192,7 +209,9 @@ def cos_backward(grad_output, self):
         x = x.contiguous()
         g = g.contiguous()
         with torch_device_fn.device(x.device):
-            _cos_backward_flat[grid](g, x, out, n, BLOCK=_BLOCK, num_warps=_WARPS)
+            _cos_backward_flat[grid](
+                g, x, out, n, IS64=acc_f64, BLOCK=_BLOCK, num_warps=_WARPS
+            )
         return out
 
     sizes = _pad8(list(reversed(shape)), 1)
@@ -208,6 +227,7 @@ def cos_backward(grad_output, self):
             *gs,
             *sizes,
             RANK=rank,
+            IS64=acc_f64,
             BLOCK=_BLOCK,
             num_warps=_WARPS,
         )

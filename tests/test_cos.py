@@ -115,6 +115,42 @@ def test_cos_backward_empty(shape, dtype):
 
 
 @pytest.mark.cos_backward
+@pytest.mark.skipif(
+    not utils.fp64_is_supported, reason="fp64 not supported on this backend"
+)
+def test_cos_backward_fp64_keeps_double_precision():
+    """A float64 input must reach ``sin`` as float64, not rounded to float32.
+
+    The kernel used to do an unconditional ``x.to(tl.float32)``, which rounds
+    the argument before ``sin``. At ``x = 16777217`` (exactly representable in
+    fp64, one above the fp32 integer range) the fp32 rounding moves the
+    argument by half a period: ATen returns ``-0.10583`` while the kernel
+    returned ``+0.77956`` -- the wrong sign. The remaining values are chosen so
+    the eighth significant digit differs between an fp32 and an fp64 ``sin``,
+    which makes any silent downcast visible even without a sign flip.
+    """
+    vals = [16777217.0, 1e8 + 0.5, 123456789.123456, 1.23456789012345]
+    x = torch.tensor(vals, dtype=torch.float64, device=flag_gems.device)
+    grad = torch.ones_like(x)
+    ref_x = utils.to_reference(x.detach().clone()).requires_grad_()
+
+    res = flag_gems.cos_backward(grad, x)
+    (ref,) = torch.autograd.grad(
+        torch.cos(ref_x), (ref_x,), (utils.to_reference(grad),)
+    )
+
+    assert res.dtype == torch.float64
+    # fp64 keeps the full precision, so the gradient agrees with ATen to within
+    # a couple of ulps (the reference may be evaluated by a different libm
+    # under --ref cpu, so this is not bit-exact).
+    torch.testing.assert_close(res.cpu(), ref.cpu(), rtol=1e-14, atol=0)
+    # ``16777217`` rounds to ``16777216`` in fp32 and ``-sin`` of that is
+    # *positive*, so a silent downcast flips the sign. ATen returns ``-0.10583``.
+    assert res[0].item() < 0
+    assert res[0].item() == pytest.approx(-0.10583256734754364, abs=1e-14)
+
+
+@pytest.mark.cos_backward
 def test_cos_backward_large_argument():
     """``-sin(x)`` must stay accurate for large |x|.
 
