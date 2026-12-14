@@ -947,7 +947,8 @@ def _install_qbn_dispatch_bridge():
         _QBN_BRIDGE_LIBRARY = library
     except Exception as err:  # noqa: BLE001
         logger.debug(
-            "GEMS_ENFLAME_GCU400 quantized_batch_norm dispatch bridge not installed: %s", err
+            "GEMS_ENFLAME_GCU400 quantized_batch_norm dispatch bridge not installed: %s",
+            err,
         )
 
 

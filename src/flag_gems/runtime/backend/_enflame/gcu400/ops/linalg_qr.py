@@ -2604,7 +2604,9 @@ def _linalg_qr(A, mode="reduced", *, out=None):
     if _TALL_SPLIT_ENABLE and not is_ts and m > _MCTA_ROWS and n <= m:
         split = _tall_split_qr(W, m, n, k, mode, B, qcols, out_Q, out_R)
         if split is not None:
-            logger.debug("GEMS_ENFLAME_GCU400 LINALG_QR tall row split (m=%d, n=%d)", m, n)
+            logger.debug(
+                "GEMS_ENFLAME_GCU400 LINALG_QR tall row split (m=%d, n=%d)", m, n
+            )
             Q, R = split
             if mode == "r":
                 return (Q, R.reshape(*batch_shape, k, n))
