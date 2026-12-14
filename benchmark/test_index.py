@@ -120,7 +120,7 @@ def test_index_backward():
         op_name="index",
         torch_op=torch.ops.aten.index,
         input_fn=_input_fn,
-        dtypes=[torch.float32],
+        dtypes=consts.FLOAT_DTYPES,
         is_backward=True,
     )
     bench.run()
