@@ -119,19 +119,23 @@ class WhereFunction(torch.autograd.Function):
 
 
 def _match_operand(grad, operand):
-    """Hand back ``grad`` with the operand's strides when that is free.
+    """Return ``grad`` unchanged; the free layout-restoring view is unsound.
 
-    The reduction produces a contiguous result. Returning it as-is is correct,
-    but ``self.grad`` then carries a layout the user's tensor did not have, so a
-    non-contiguous operand gets its layout restored -- as a view, no kernel.
+    The reduction produces a contiguous result in the operand's shape, which is
+    exactly what native ``WhereBackward0`` also returns: checked against ATen,
+    ``.grad`` comes back contiguous for a transposed operand and for a stride-0
+    (broadcast) operand alike. There is therefore no layout to restore.
+
+    An earlier version re-viewed the contiguous grad through the operand's
+    strides with ``as_strided`` whenever the operand was *not*
+    non-overlapping-and-dense. That is never a pure permutation: any stride
+    vector other than the contiguous one -- a stride-0 broadcast axis, an
+    overlapping axis, even a plain axis permutation of a compact operand --
+    reinterprets the flat buffer under a different ordering, so the readback
+    duplicates or permutes elements instead of holding the computed gradient.
+    Returning ``grad`` unchanged is both correct and native-matching; the
+    ``operand`` argument is kept only to mirror the call sites.
     """
-    if grad.shape == operand.shape and not torch.ops.aten.is_non_overlapping_and_dense(
-        operand
-    ):
-        try:
-            return grad.as_strided(operand.shape, operand.stride())
-        except RuntimeError:
-            return grad
     return grad
 
 

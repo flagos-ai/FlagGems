@@ -307,3 +307,126 @@ def test_where_backward_keeps_cpu_autograd():
         )
     finally:
         lib._destroy()
+
+
+@pytest.mark.where_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_where_backward_same_shape_stride_zero_operand_values(dtype):
+    """A same-shape, stride-0 operand must keep the *values* of its gradient.
+
+    ``other`` is a size-1 tensor expanded along an axis other than the one it
+    eventually broadcasts along, so its shape already equals the reduced grad's
+    shape and only its strides (``(0, 1)``) are degenerate. That is the case an
+    ``as_strided`` layout-restore used to corrupt: re-viewing a contiguous grad
+    through ``(0, 1)`` aliases every row onto the first, so the readback
+    duplicated the first row's values. The assertion is on values, not shape --
+    a shape check passes either way -- and it goes through the real forward.
+    """
+    shape = (3, 3)
+    cond = torch.rand(shape, device=flag_gems.device) > 0.5
+    self_t = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    obase = torch.randn((1, shape[1]), dtype=dtype, device=flag_gems.device)
+    other = obase.expand(shape)
+    assert tuple(other.shape) == shape and other.stride() == (0, 1)
+    assert not torch.ops.aten.is_non_overlapping_and_dense(other)
+    # Distinct rows make the aliasing visible: a re-view that repeated the
+    # first row would still be "the right shape".
+    grad = torch.arange(
+        1, other.numel() + 1, dtype=dtype, device=flag_gems.device
+    ).reshape(shape)
+
+    ref_cond = utils.to_reference(cond)
+    ref_grad = utils.to_reference(grad)
+    ref_zero = torch.zeros((), dtype=dtype, device=ref_grad.device)
+    want_self = torch.where(ref_cond, ref_grad, ref_zero)
+    # The grad w.r.t. the *expanded* tensor is the full-shape masked gradient
+    # (the row-sum only appears one hop further back, at ``obase``).
+    want_other = torch.where(ref_cond, ref_zero, ref_grad)
+    want_obase = want_other.sum(0).reshape(1, shape[1])  # keeps obase's shape
+
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
+    try:
+        flag_gems.only_enable(lib=lib, include=["where_self"])
+        leaf_self = self_t.detach().clone().requires_grad_(True)
+        leaf_obase = obase.detach().clone().requires_grad_(True)
+        leaf_other = leaf_obase.expand(shape)
+        out = torch.where(cond, leaf_self, leaf_other)
+        assert type(out.grad_fn).__name__ == "WhereFunctionBackward", type(
+            out.grad_fn
+        ).__name__
+        # Ask for ``leaf_other`` itself so we read back exactly the tensor the
+        # backward returned, not a further-reduced alias of it.
+        res_self, res_other = torch.autograd.grad(out, (leaf_self, leaf_other), grad)
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
+
+    assert res_other.shape == shape
+    utils.gems_assert_equal(res_self, want_self)
+    # Every element of the returned gradient equals the correctly masked grad.
+    utils.gems_assert_equal(res_other, want_other)
+
+    # One hop further back the aliasing would be invisible in the reduction, so
+    # check ``obase``'s gradient too: it is exactly the column sum of the
+    # unmasked-but-masked gradient, which a corrupted (row-repeated) view of the
+    # gradient could not reproduce.
+    leaf_obase = obase.detach().clone().requires_grad_(True)
+    leaf_self = self_t.detach().clone().requires_grad_(True)
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
+    try:
+        flag_gems.only_enable(lib=lib, include=["where_self"])
+        out = torch.where(cond, leaf_self, leaf_obase.expand(shape))
+        (res_obase,) = torch.autograd.grad(out, leaf_obase, grad)
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
+    utils.gems_assert_equal(res_obase, want_obase)
+
+
+@pytest.mark.where_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_where_backward_transposed_operand_values(dtype):
+    """A transposed operand's gradient must be correct and contiguous.
+
+    Native ``WhereBackward0`` returns a *contiguous* gradient for a transposed
+    operand; it does not reproduce the operand's strides. This pins that our
+    node agrees on both values and layout, so the previous behaviour (a free
+    ``as_strided`` restamp of the operand's strides, which permuted the flat
+    buffer) can never come back.
+    """
+    shape = (7, 5)
+    cond = torch.rand(shape, device=flag_gems.device) > 0.5
+    self_t = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    other = torch.randn((shape[1], shape[0]), dtype=dtype, device=flag_gems.device).t()
+    assert other.shape == shape and other.stride() == (1, shape[0])
+    grad = torch.arange(
+        1, other.numel() + 1, dtype=dtype, device=flag_gems.device
+    ).reshape(shape)
+
+    ref_cond = utils.to_reference(cond)
+    ref_grad = utils.to_reference(grad)
+    ref_zero = torch.zeros((), dtype=dtype, device=ref_grad.device)
+
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
+    try:
+        flag_gems.only_enable(lib=lib, include=["where_self"])
+        # ``requires_grad_`` on the transposed tensor preserves its strides, so
+        # the backward really sees a non-contiguous operand of shape (7, 5).
+        leaf_self = self_t.detach().clone().requires_grad_(True)
+        leaf_other = other.detach().clone().requires_grad_(True)
+        out = torch.where(cond, leaf_self, leaf_other)
+        assert type(out.grad_fn).__name__ == "WhereFunctionBackward", type(
+            out.grad_fn
+        ).__name__
+        res_self, res_other = torch.autograd.grad(out, (leaf_self, leaf_other), grad)
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
+
+    assert leaf_other.stride() == (1, shape[0])
+    utils.gems_assert_equal(res_self, torch.where(ref_cond, ref_grad, ref_zero))
+    utils.gems_assert_equal(res_other, torch.where(ref_cond, ref_zero, ref_grad))
+    assert res_other.is_contiguous(), res_other.stride()
