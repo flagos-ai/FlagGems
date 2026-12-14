@@ -357,7 +357,12 @@ def test_underscore_aminmax_out_rejects_mismatch(bad):
     """A dtype or device mismatch on the outputs raises, as in ATen."""
     inp = torch.randn(32, dtype=torch.float32, device=flag_gems.device)
     if bad == "dtype":
-        out0 = torch.empty((), dtype=torch.float64, device=flag_gems.device)
+        # Kunlunxin's device fp64 factory silently returns float32, so a
+        # float64 out would not actually mismatch there; use fp16 instead.
+        mismatch_dtype = (
+            torch.float16 if flag_gems.vendor_name == "kunlunxin" else torch.float64
+        )
+        out0 = torch.empty((), dtype=mismatch_dtype, device=flag_gems.device)
         out1 = torch.empty((), dtype=torch.float32, device=flag_gems.device)
         match = "dtype"
     else:
@@ -416,7 +421,7 @@ def _aminmax_strided_view(base, view):
         torch.float16,
         torch.bfloat16,
         torch.float32,
-        torch.float64,
+        pytest.param(torch.float64, marks=_SKIP_FP64),
         torch.int32,
         torch.int64,
     ],
@@ -602,7 +607,11 @@ def test_aminmax_backward_noncontiguous_and_nan():
     grad_min = torch.randn_like(min_output)
     grad_max = torch.randn_like(max_output)
     # Native KLX reductions drop NaNs; CPU preserves the PyTorch gradient contract.
-    reference_device = "cpu" if flag_gems.vendor_name == "kunlunxin" else utils.to_reference(inp, False).device
+    reference_device = (
+        "cpu"
+        if flag_gems.vendor_name == "kunlunxin"
+        else utils.to_reference(inp, False).device
+    )
     ref_inp = inp.detach().to(reference_device).requires_grad_()
     ref_min, ref_max = _aminmax_reference(ref_inp, dim=2)
     expected = torch.autograd.grad(
@@ -613,7 +622,7 @@ def test_aminmax_backward_noncontiguous_and_nan():
     result = flag_gems.aminmax_backward(
         grad_min, grad_max, inp, min_output, max_output, dim=2
     )
-    utils.gems_assert_close(result, expected.to(result.device), dtype, equal_nan=True)
+    utils.gems_assert_close(result, expected, dtype, equal_nan=True)
 
 
 @pytest.mark.aminmax_backward
