@@ -123,6 +123,12 @@ jobs:
         continue-on-error: true
         run: python3 tools/ci_checks/check_init_exports.py
 
+      - name: Check exported symbols are declared in operator yaml
+        id: check-exported-symbols
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        run: python3 tools/ci_checks/check_exported_symbols.py
+
       # Runs on every PR (not only operator changes): renaming or removing a
       # shared symbol in utils/, runtime/ or ops/ can break vendor backends
       # whose own CI is never triggered. Needs no hardware.
@@ -234,6 +240,7 @@ jobs:
           checks=(
             "check-operators-yaml|Check operators.yaml"
             "check-init-exports|Check __init__.py exports and registry"
+            "check-exported-symbols|Check exported symbols are declared in operator yaml"
             "check-backend-imports|Check vendor backend imports against shared code"
             "check-direct-ops-imports|Check tests and benchmarks for direct ops imports"
             "check-kernelgen-tests|Check changed test files for use_gems"
