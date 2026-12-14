@@ -307,7 +307,7 @@ class _SparseAddmmFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         self, mat1, mat2 = ctx.saved_tensors
-        from flag_gems.ops._sparse_addmm_backward import sparse_addmm_backward
+        from ._sparse_addmm_backward import sparse_addmm_backward
 
         grad_self, grad_mat1, grad_mat2 = sparse_addmm_backward(
             grad_output,

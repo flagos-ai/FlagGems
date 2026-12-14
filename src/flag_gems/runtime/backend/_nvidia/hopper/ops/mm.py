@@ -2767,6 +2767,7 @@ def cluster_remote_mm(a, b, c, M, N, K):
 
 @matrix_contract(2)
 def mm(a, b):
+    logger.debug("GEMS_NVIDIA_HOPPER MM")
     device = a.device
     # handle non-contiguous inputs if necessary
     if a.stride(0) > 1 and a.stride(1) > 1:

@@ -567,14 +567,17 @@ def mm_splitk_reduce_kernel(
     tl.store(C + offsets, tl.sum(values, axis=0), offsets < SIZE)
 
 
-def mm_small(a, b, c=None):
+def mm_small(a, b, c=None, *, skip_empty_splits=False):
     M, K = a.shape
     N = b.shape[1]
     if c is None:
         c = torch.empty((M, N), device=a.device, dtype=a.dtype)
-    # Populate the S5000 MPs even for small output grids. Keep partials in
-    # FP32 and reduce once, avoiding low-precision atomics and an output memset.
+    # Reduce the FP32 partials once, avoiding low-precision atomics and an
+    # output memset. Router GEMM caps the grid to K tiles with work.
+    block_k = 128
     split_k = 32
+    if skip_empty_splits:
+        split_k = min(split_k, max(1, triton.cdiv(K, block_k)))
     partial = torch.empty((split_k, M, N), device=a.device, dtype=torch.float32)
     with torch_device_fn.device(a.device):
         mm_splitk_kernel[(triton.cdiv(M, 32), triton.cdiv(N, 32), split_k)](
@@ -590,7 +593,7 @@ def mm_small(a, b, c=None):
             b.stride(1),
             BLOCK_M=32,
             BLOCK_N=32,
-            BLOCK_K=128,
+            BLOCK_K=block_k,
             SPLIT_K=split_k,
             num_warps=4,
             num_stages=1,
@@ -777,7 +780,7 @@ def mm_sqmma_ws_kernel(
 
     a_smem = tle.gpu.alloc(
         (pipeline_stages, block_m, block_k),
-        dtype=c_ptr.dtype.element_ty,
+        dtype=a_desc.dtype,
         scope=tle.gpu.smem,
         nv_mma_shared_layout=True,
     )
@@ -788,7 +791,7 @@ def mm_sqmma_ws_kernel(
     )
     b_smem = tle.gpu.alloc(
         b_shape,
-        dtype=c_ptr.dtype.element_ty,
+        dtype=b_desc.dtype,
         scope=tle.gpu.smem,
         nv_mma_shared_layout=True,
     )
@@ -3096,6 +3099,7 @@ def mm_large_half(a, b, M, N, K, trans_b, c=None):
 
 @matrix_contract(2)
 def mm(a, b):
+    logger.debug("GEMS_MTHREADS MM")
     return _mm_impl(a, b)
 
 

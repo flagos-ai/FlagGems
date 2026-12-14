@@ -212,7 +212,7 @@ def _linalg_polar_impl(A, out_U=None, out_H=None):
 
 
 def linalg_polar(A):
-    logger.debug("GEMS_ENFLAME LINALG_POLAR")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_POLAR")
     return _linalg_polar_impl(A)
 
 

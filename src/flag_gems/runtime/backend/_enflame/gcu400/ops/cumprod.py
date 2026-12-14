@@ -432,7 +432,7 @@ def reduce_then_scan_block_scan_kernel_row(
 
 
 def cumprod(inp, dim, *, dtype=None):
-    logger.debug("GEMS_ENFLAME CUMPROD")
+    logger.debug("GEMS_ENFLAME_GCU400 CUMPROD")
     out_dtype = _get_output_dtype(inp, dtype)
     if is_boolean_dtype(inp.dtype):
         if is_boolean_dtype(out_dtype):
@@ -453,7 +453,7 @@ def cumprod(inp, dim, *, dtype=None):
 
 
 def cumprod_(inp, dim, *, dtype=None):
-    logger.debug("GEMS_ENFLAME CUMPROD_")
+    logger.debug("GEMS_ENFLAME_GCU400 CUMPROD_")
     if dtype is not None and dtype != inp.dtype:
         raise RuntimeError(
             "Bad in-place call: input tensor dtype and output tensor dtype should match"

@@ -30,7 +30,9 @@ def mm_input_fn(b, m, n, k, cur_dtype, device, b_column_major):
         yield inp1, inp2
 
 
+# Optest reads this file for the timeout of the full `-m mm` benchmark run.
 @pytest.mark.mm
+@pytest.mark.op_timeout(7200)
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
 )

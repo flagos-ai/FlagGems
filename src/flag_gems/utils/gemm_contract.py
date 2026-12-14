@@ -30,12 +30,16 @@ def prepare_out(out, shape, dtype, device):
         raise RuntimeError("input and out must be on the same device")
     if tuple(out.shape) != tuple(shape):
         out.resize_(shape)
-    if any(size > 1 and stride == 0 for size, stride in zip(out.shape, out.stride())):
+    # Empty outputs contain no pair of overlapping elements, even when a
+    # nonempty dimension has stride zero (e.g. an expanded [0, 1, N] view).
+    if out.numel() > 1 and any(
+        size > 1 and stride == 0 for size, stride in zip(out.shape, out.stride())
+    ):
         raise RuntimeError("out has overlapping elements")
     return out
 
 
-def matrix_contract(rank, *, out=False, contiguous_out=False):
+def matrix_contract(rank, *, out=False, contiguous_out=False, handle_empty=True):
     """Validate GEMM metadata before launch; preserve out identity and aliases."""
 
     def decorate(fn):
@@ -80,7 +84,7 @@ def matrix_contract(rank, *, out=False, contiguous_out=False):
                     )
             else:
                 target = None
-            if a.shape[-1] == 0 or any(size == 0 for size in shape):
+            if handle_empty and (a.shape[-1] == 0 or any(size == 0 for size in shape)):
                 if target is None:
                     target = torch.empty(shape, dtype=a.dtype, device=a.device)
                 if target.numel():

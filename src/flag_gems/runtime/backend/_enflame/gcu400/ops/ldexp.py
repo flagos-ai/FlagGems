@@ -534,7 +534,7 @@ class LdexpFunction(torch.autograd.Function):
 
 
 def ldexp(self, other):
-    logger.debug("GEMS_ENFLAME LDEXP")
+    logger.debug("GEMS_ENFLAME_GCU400 LDEXP")
     return LdexpFunction.apply(self, other)
 
 

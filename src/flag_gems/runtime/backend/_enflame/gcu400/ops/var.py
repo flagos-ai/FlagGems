@@ -195,7 +195,7 @@ def var_split_kernel_2(
 
 
 def var(x, dim=None, *, correction=None, keepdim=False):
-    logger.debug("GEMS_ENFLAME VAR")
+    logger.debug("GEMS_ENFLAME_GCU400 VAR")
     if correction is None:
         correction = 1.0
 

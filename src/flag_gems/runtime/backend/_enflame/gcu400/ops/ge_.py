@@ -104,6 +104,9 @@ _TL_DTYPE = {
 # cached values describe how to launch, never what to compute on.
 _PLANS = {}
 
+# Cached 0-dim zero per (device, dtype); the zero comparison grad is a stride-0 expand of it, not a full memset.
+_ZERO_SCALARS = {}
+
 
 @triton.jit(do_not_specialize=["other_scalar"])
 def _ge_contig_kernel(
@@ -630,6 +633,15 @@ def _launch(self, other):
             )
 
 
+def _zero_meta(device, dtype, shape):
+    key = (device, dtype)
+    z = _ZERO_SCALARS.get(key)
+    if z is None:
+        z = torch.zeros((), dtype=dtype, device=device)
+        _ZERO_SCALARS[key] = z
+    return z.expand(shape)
+
+
 class _GeInplace(torch.autograd.Function):
     """Autograd bookkeeping for the in-place comparison.
 
@@ -645,15 +657,19 @@ class _GeInplace(torch.autograd.Function):
         if x.numel():
             _launch(x, y)
         ctx.mark_dirty(x)
+        ctx.set_materialize_grads(False)
+        ctx.x_meta = (x.device, x.dtype, x.shape) if ctx.needs_input_grad[0] else None
         if isinstance(y, torch.Tensor) and ctx.needs_input_grad[1]:
-            ctx.other = y.detach()
+            ctx.y_meta = (y.device, y.dtype, y.shape)
+        else:
+            ctx.y_meta = None
         return x
 
     @staticmethod
     def backward(ctx, grad_output):
         return (
-            torch.zeros_like(grad_output) if ctx.needs_input_grad[0] else None,
-            torch.zeros_like(ctx.other) if ctx.needs_input_grad[1] else None,
+            _zero_meta(*ctx.x_meta) if ctx.x_meta is not None else None,
+            _zero_meta(*ctx.y_meta) if ctx.y_meta is not None else None,
         )
 
 

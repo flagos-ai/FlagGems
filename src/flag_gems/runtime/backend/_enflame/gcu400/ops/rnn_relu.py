@@ -464,7 +464,7 @@ def rnn_relu(
     Supports single-layer, unidirectional RNN without dropout.
     Multi-layer, bidirectional, and train-mode dropout raise NotImplementedError.
     """
-    logger.debug("GEMS_ENFLAME RNN_RELU")
+    logger.debug("GEMS_ENFLAME_GCU400 RNN_RELU")
 
     if params is None:
         raise ValueError("params must be provided")

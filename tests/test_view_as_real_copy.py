@@ -20,6 +20,8 @@ import flag_gems
 from . import accuracy_utils as utils
 from . import conftest as cfg
 
+pytestmark = utils._SKIP_COMPLEX
+
 IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
 IS_ENFLAME = flag_gems.vendor_name == "enflame"
 
@@ -263,6 +265,20 @@ def test_accuracy_view_as_real_copy_independent_storage(dtype):
 @pytest.mark.parametrize("dtype", VIEW_AS_REAL_COMPLEX_DTYPE_PARAMS)
 def test_accuracy_view_as_real_copy_conj(dtype):
     # A lazy conjugate input must be resolved before the reinterpret.
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not cfg.TO_CPU
+        and dtype
+        in (
+            torch.complex32,
+            torch.complex64,
+        )
+    ):
+        pytest.skip(
+            "enflame: torch_gcu aten::view_as_real_copy reference does not "
+            "resolve lazy conjugate bits and raises on unresolved conjugated "
+            "tensors"
+        )
     inp = torch.randn(4, 3, dtype=dtype, device=flag_gems.device)
     conj_inp = inp.conj()
     ref_inp = utils.to_reference(conj_inp)

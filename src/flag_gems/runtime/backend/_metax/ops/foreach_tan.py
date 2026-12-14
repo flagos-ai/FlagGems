@@ -14,10 +14,14 @@
 
 """Triton implementation of aten::_foreach_tan (elementwise tan over a tensor list)."""
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 _NUM_WARPS = 4
@@ -463,6 +467,7 @@ def _try_fuse(xs, ys):
 
 
 def foreach_tan(self):
+    logger.debug("GEMS_METAX FOREACH_TAN")
     tensors = self if isinstance(self, (list, tuple)) else [self]
     n = len(tensors)
     if n == 0:

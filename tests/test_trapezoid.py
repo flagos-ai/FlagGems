@@ -247,6 +247,7 @@ def test_trapezoid_x_mixed_dtype():
 @pytest.mark.parametrize(
     "dtype", [torch.complex64, pytest.param(torch.complex128, marks=_SKIP_FP64)]
 )
+@utils._SKIP_COMPLEX
 def test_trapezoid_x_complex(dtype):
     # Complex inputs follow ATen's contract: same-rank broadcastable shapes,
     # forward in the complex dtype, and Wirtinger-convention backward
@@ -278,6 +279,7 @@ def test_trapezoid_x_complex(dtype):
 
 
 @pytest.mark.trapezoid
+@utils._SKIP_COMPLEX
 def test_trapezoid_x_complex_mixed():
     # Real y + complex x promotes to the complex dtype (ATen result_type).
     y = torch.randn(3, 5, device=flag_gems.device)
