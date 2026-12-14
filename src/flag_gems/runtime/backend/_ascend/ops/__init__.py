@@ -260,6 +260,7 @@ from .foreach_trunc_ import foreach_trunc_
 from .frac import frac
 from .frac_ import frac_
 from .fractional_max_pool2d import fractional_max_pool2d
+from .fractional_max_pool2d_backward import fractional_max_pool2d_backward
 from .full import full
 from .full_like import full_like
 from .fused_adam_ import fused_adam_
@@ -814,6 +815,7 @@ __all__ = [
     "frac",
     "frac_",
     "fractional_max_pool2d",
+    "fractional_max_pool2d_backward",
     "full",
     "full_like",
     "fused_adam_",

@@ -9,6 +9,7 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.codegen_config_utils import get_codegen_config
 
 from .uniform import uniform_
 
@@ -17,13 +18,21 @@ logger = logging.getLogger(__name__)
 _MAX_STAGED_PLANE = 256
 _MAX_STAGED_ROW = 256
 _STAGED_TILE_SIZE = 4096
-_LARGE_PLANE_TILE_SIZE = 16384
 _DIRECT_BLOCK_SIZE = 256
 
 
 @triton.jit
 def _sample_round(value, dtype: tl.constexpr):
-    return value.to(dtype).to(tl.float32)
+    # ATen rounds each operation in the sample dtype. Explicit mantissa
+    # rounding keeps scalar cast pairs from disappearing in the compiler.
+    x = value.to(tl.float32)
+    if dtype == tl.float32:
+        return x
+    else:
+        shift: tl.constexpr = 13 if dtype == tl.float16 else 16
+        bits = x.to(tl.int32, bitcast=True)
+        bias = (1 << (shift - 1)) - 1 + ((bits >> shift) & 1)
+        return ((bits + bias) & (-1 << shift)).to(tl.float32, bitcast=True)
 
 
 @triton.jit
@@ -105,9 +114,8 @@ def _fractional_max_pool2d_kernel(
     block: tl.constexpr,
 ):
     for pid in range(tl.program_id(0), tl.cdiv(total, block), tl.num_programs(0)):
-        if wide_offsets:
-            pid = pid.to(tl.int64)
-        offset = pid * block + tl.arange(0, block)
+        index_dtype: tl.constexpr = tl.int64 if wide_offsets else tl.int32
+        offset = pid.to(index_dtype) * block + tl.arange(0, block)
         valid = offset < total
         plane = offset // (out_h * out_w)
         y = (offset // out_w) % out_h
@@ -120,9 +128,8 @@ def _fractional_max_pool2d_kernel(
         sample_h = tl.load(sample_base + sample_stride_axis, valid, other=0)
         start_y = _window_start(y, sample_h, height, kernel_h, out_h)
         start_x = _window_start(x, sample_w, width, kernel_w, out_w)
-        if wide_offsets:
-            start_y = start_y.to(tl.int64)
-            start_x = start_x.to(tl.int64)
+        start_y = start_y.to(index_dtype)
+        start_x = start_x.to(index_dtype)
         valid &= (
             (start_y >= 0)
             & (start_y <= height - kernel_h)
@@ -132,7 +139,6 @@ def _fractional_max_pool2d_kernel(
         window_base = inp + n * stride_n + c * stride_c + start_y * stride_h
         window_base += start_x * stride_w
         best = tl.load(window_base, valid, other=-float("inf")).to(tl.float32)
-        index_dtype: tl.constexpr = tl.int64 if wide_offsets else tl.int32
         best_offset = tl.full((block,), 0, index_dtype)
         for k in range(1, kernel_h * kernel_w):
             row = (k // kernel_w).to(index_dtype)
@@ -205,36 +211,41 @@ def _fractional_max_pool2d_rows(
     block_rows: tl.constexpr,
     block_out: tl.constexpr,
 ):
-    row = tl.program_id(0) * block_rows + tl.arange(0, block_rows)
-    plane = row // out_h
-    row_valid = row < rows
-    n = plane // channels
-    c = plane % channels
-    sample_base = samples + n * sample_stride_n + c * sample_stride_c
-    sample_w = tl.load(sample_base, row_valid, other=0)
-    sample_h = tl.load(sample_base + sample_stride_axis, row_valid, other=0)
-    start_y = _window_start(row % out_h, sample_h, height, 2, out_h)
-    out_x = tl.arange(0, block_out)
-    row_valid &= (start_y >= 0) & (start_y <= height - 2)
+    for pid in range(tl.program_id(0), tl.cdiv(rows, block_rows), tl.num_programs(0)):
+        row = pid * block_rows + tl.arange(0, block_rows)
+        plane = row // out_h
+        row_valid = row < rows
+        n = plane // channels
+        c = plane % channels
+        sample_base = samples + n * sample_stride_n + c * sample_stride_c
+        sample_w = tl.load(sample_base, row_valid, other=0)
+        sample_h = tl.load(sample_base + sample_stride_axis, row_valid, other=0)
+        start_y = _window_start(row % out_h, sample_h, height, 2, out_h)
+        out_x = tl.arange(0, block_out)
+        row_valid &= (start_y >= 0) & (start_y <= height - 2)
 
-    start_x = _window_start(out_x[None, :], sample_w[:, None], width, 2, out_w)
-    valid = row_valid[:, None] & (out_x[None, :] < out_w)
-    valid &= (start_x >= 0) & (start_x <= width - 2)
-    # Compute the translated address for each valid window. Device loads
-    # stay inside the two actual rows and need no padded UB gather.
-    base = ((plane * height + start_y) * width)[:, None] + start_x
-    top_left = tl.load(inp + base, valid, other=-float("inf")).to(tl.float32)
-    top_right = tl.load(inp + base + 1, valid, other=-float("inf")).to(tl.float32)
-    bottom_left = tl.load(inp + base + width, valid, other=-float("inf")).to(tl.float32)
-    bottom_right = tl.load(inp + base + width + 1, valid, other=-float("inf")).to(
-        tl.float32
-    )
-    value, dx, dy = _pool_2x2(top_left, top_right, bottom_left, bottom_right)
-    offset = row[:, None] * out_w + out_x[None, :]
-    mask = (row[:, None] < rows) & (out_x[None, :] < out_w)
-    tl.store(output + offset, value, mask)
-    if return_indices:
-        tl.store(indices + offset, (start_y[:, None] + dy) * width + start_x + dx, mask)
+        start_x = _window_start(out_x[None, :], sample_w[:, None], width, 2, out_w)
+        valid = row_valid[:, None] & (out_x[None, :] < out_w)
+        valid &= (start_x >= 0) & (start_x <= width - 2)
+        # Compute the translated address for each valid window. Device loads
+        # stay inside the two actual rows and need no padded UB gather.
+        base = ((plane * height + start_y) * width)[:, None] + start_x
+        top_left = tl.load(inp + base, valid, other=-float("inf")).to(tl.float32)
+        top_right = tl.load(inp + base + 1, valid, other=-float("inf")).to(tl.float32)
+        bottom_left = tl.load(inp + base + width, valid, other=-float("inf")).to(
+            tl.float32
+        )
+        bottom_right = tl.load(inp + base + width + 1, valid, other=-float("inf")).to(
+            tl.float32
+        )
+        value, dx, dy = _pool_2x2(top_left, top_right, bottom_left, bottom_right)
+        offset = row[:, None] * out_w + out_x[None, :]
+        mask = (row[:, None] < rows) & (out_x[None, :] < out_w)
+        tl.store(output + offset, value, mask)
+        if return_indices:
+            tl.store(
+                indices + offset, (start_y[:, None] + dy) * width + start_x + dx, mask
+            )
 
 
 @libentry()
@@ -270,48 +281,51 @@ def _fractional_max_pool2d_planes(
     block_in: tl.constexpr,
     block_out: tl.constexpr,
 ):
-    plane = tl.program_id(0) * block_planes + tl.arange(0, block_planes)
-    valid = plane < planes
-    n = plane // channels
-    c = plane % channels
-    sample_base = samples + n * sample_stride_n + c * sample_stride_c
-    sample_w = tl.load(sample_base, valid, other=0)
-    sample_h = tl.load(sample_base + sample_stride_axis, valid, other=0)
+    for pid in range(
+        tl.program_id(0), tl.cdiv(planes, block_planes), tl.num_programs(0)
+    ):
+        plane = pid * block_planes + tl.arange(0, block_planes)
+        valid = plane < planes
+        n = plane // channels
+        c = plane % channels
+        sample_base = samples + n * sample_stride_n + c * sample_stride_c
+        sample_w = tl.load(sample_base, valid, other=0)
+        sample_h = tl.load(sample_base + sample_stride_axis, valid, other=0)
 
-    out_pos = tl.arange(0, block_out)
-    start_y = _window_start(
-        out_pos[None, :] // out_w, sample_h[:, None], height, 2, out_h
-    )
-    start_x = _window_start(
-        out_pos[None, :] % out_w, sample_w[:, None], width, 2, out_w
-    )
-    start = tl.broadcast_to(start_y * width + start_x, (block_planes, block_out))
-    legal = (
-        (out_pos[None, :] < out_h * out_w)
-        & (start_y >= 0)
-        & (start_y <= height - 2)
-        & (start_x >= 0)
-        & (start_x <= width - 2)
-    )
-    win = tl.where(legal, start, 0)
+        out_pos = tl.arange(0, block_out)
+        start_y = _window_start(
+            out_pos[None, :] // out_w, sample_h[:, None], height, 2, out_h
+        )
+        start_x = _window_start(
+            out_pos[None, :] % out_w, sample_w[:, None], width, 2, out_w
+        )
+        start = tl.broadcast_to(start_y * width + start_x, (block_planes, block_out))
+        legal = (
+            (out_pos[None, :] < out_h * out_w)
+            & (start_y >= 0)
+            & (start_y <= height - 2)
+            & (start_x >= 0)
+            & (start_x <= width - 2)
+        )
+        win = tl.where(legal, start, 0)
 
-    in_pos = tl.arange(0, block_in)
-    data = tl.load(
-        inp + plane[:, None] * (height * width) + in_pos[None, :],
-        valid[:, None] & (in_pos[None, :] < height * width),
-        other=0,
-    ).to(tl.float32)
-    value, dx, dy = _pool_2x2(
-        tl.gather(data, win, axis=1),
-        tl.gather(data, win + 1, axis=1),
-        tl.gather(data, win + width, axis=1),
-        tl.gather(data, win + width + 1, axis=1),
-    )
-    offset = plane[:, None] * (out_h * out_w) + out_pos[None, :]
-    mask = valid[:, None] & (out_pos[None, :] < out_h * out_w)
-    tl.store(output + offset, value, mask)
-    if return_indices:
-        tl.store(indices + offset, start + dy * width + dx, mask)
+        in_pos = tl.arange(0, block_in)
+        data = tl.load(
+            inp + plane[:, None] * (height * width) + in_pos[None, :],
+            valid[:, None] & (in_pos[None, :] < height * width),
+            other=0,
+        ).to(tl.float32)
+        value, dx, dy = _pool_2x2(
+            tl.gather(data, win, axis=1),
+            tl.gather(data, win + 1, axis=1),
+            tl.gather(data, win + width, axis=1),
+            tl.gather(data, win + width + 1, axis=1),
+        )
+        offset = plane[:, None] * (out_h * out_w) + out_pos[None, :]
+        mask = valid[:, None] & (out_pos[None, :] < out_h * out_w)
+        tl.store(output + offset, value, mask)
+        if return_indices:
+            tl.store(indices + offset, start + dy * width + dx, mask)
 
 
 def fractional_max_pool2d(
@@ -392,29 +406,25 @@ def fractional_max_pool2d(
     stride_n = input_strides[0] if input.ndim == 4 else 0
     stride_c, stride_h, stride_w = input_strides[-3:]
     # Older Ascend compilers lower some int32 divisions through FP32.
-    wide_offsets = (
-        max(
-            total,
-            input.numel(),
-            sum(
-                (size - 1) * stride for size, stride in zip(input.shape, input_strides)
-            ),
-            sum(
-                (size - 1) * stride
-                for size, stride in zip(_random_samples.shape, sample_strides)
-            ),
-        )
-        >= 1 << 24
+    span = max(
+        total,
+        input.numel(),
+        sum((size - 1) * stride for size, stride in zip(input.shape, input_strides)),
+        sum(
+            (size - 1) * stride
+            for size, stride in zip(_random_samples.shape, sample_strides)
+        ),
     )
+    wide_offsets = span >= 1 << 24
+    # Limit launches by the vector-core count reported by the backend.
+    grid_limit = get_codegen_config().max_grid_size[0]
     stage_input = (
         kernel_h == kernel_w == 2
-        and not wide_offsets
+        # Staged kernels divide only row or plane numbers, not flat offsets.
+        and batches * channels * out_h < 1 << 24
+        and span < 1 << 31
         and input.is_contiguous()
         and width <= _MAX_STAGED_ROW
-        and triton.cdiv(
-            batches * channels * out_h, _STAGED_TILE_SIZE // _MAX_STAGED_ROW
-        )
-        <= 65535
     )
 
     with torch_device_fn.device(input.device):
@@ -436,13 +446,12 @@ def fractional_max_pool2d(
                 if area > _MAX_STAGED_PLANE:
                     # Load two aligned planes per block to bound UB use.
                     tile_size = 2 * triton.next_power_of_2(area)
-                elif (
-                    area > 128
-                    and groups >= 4096
-                    and height == 2 * out_h
-                    and width == 2 * out_w
-                ):
-                    tile_size = _LARGE_PLANE_TILE_SIZE
+                else:
+                    # Bound live per-output coordinates and four gather tiles.
+                    block_capacity = max(1, 1024 // triton.next_power_of_2(output_area))
+                    tile_size = min(
+                        tile_size, block_capacity * triton.next_power_of_2(area)
+                    )
             else:
                 kernel = _fractional_max_pool2d_rows
                 input_span, output_span = width, out_w
@@ -457,7 +466,8 @@ def fractional_max_pool2d(
                 launch_options["multibuffer"] = False
             else:
                 tile_args = (block_groups, block_in, block_out)
-            kernel[(triton.cdiv(groups, block_groups),)](
+            programs = triton.cdiv(groups, block_groups)
+            kernel[(min(programs, grid_limit),)](
                 input,
                 _random_samples,
                 output,
@@ -474,29 +484,29 @@ def fractional_max_pool2d(
                 enable_fp_fusion=False,
                 **launch_options,
             )
-        else:
-            block = _DIRECT_BLOCK_SIZE
-            _fractional_max_pool2d_kernel[(min(65535, triton.cdiv(total, block)),)](
-                input,
-                _random_samples,
-                output,
-                indices,
-                total,
-                channels,
-                height,
-                width,
-                out_h,
-                out_w,
-                kernel_h,
-                kernel_w,
-                stride_n,
-                stride_c,
-                stride_h,
-                stride_w,
-                *sample_strides,
-                return_indices,
-                wide_offsets,
-                block,
-                enable_fp_fusion=False,
-            )
+            return (output, indices) if return_indices else output
+        block = _DIRECT_BLOCK_SIZE
+        _fractional_max_pool2d_kernel[(min(grid_limit, triton.cdiv(total, block)),)](
+            input,
+            _random_samples,
+            output,
+            indices,
+            total,
+            channels,
+            height,
+            width,
+            out_h,
+            out_w,
+            kernel_h,
+            kernel_w,
+            stride_n,
+            stride_c,
+            stride_h,
+            stride_w,
+            *sample_strides,
+            return_indices,
+            wide_offsets,
+            block,
+            enable_fp_fusion=False,
+        )
     return (output, indices) if return_indices else output
