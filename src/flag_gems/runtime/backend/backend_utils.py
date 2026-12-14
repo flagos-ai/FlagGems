@@ -80,18 +80,15 @@ def declared_exports(*modules):
 
 
 class BackendEventBase:
-    def __init__(self):
-        ...
+    def __init__(self): ...
 
-    def get_ops(self):
-        ...
+    def get_ops(self): ...
 
     def get_declared_names(self):
         """Names this event may add to flag_gems that flag_gems does not export."""
         return set()
 
-    def is_available(self):
-        ...
+    def is_available(self): ...
 
 
 @functools.lru_cache(maxsize=None)

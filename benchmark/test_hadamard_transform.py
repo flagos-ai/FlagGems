@@ -18,9 +18,9 @@ import pytest
 import torch
 import torch.nn.functional as F
 import triton
+from packaging.version import Version
 
 import flag_gems
-from packaging.version import Version
 
 from . import base, consts
 
