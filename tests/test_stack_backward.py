@@ -63,3 +63,80 @@ def test_stack_backward_nonuniform_requires_grad(dtype):
     (res_ga,) = torch.autograd.grad(res_out, a, out_grad)
 
     assert res_ga is not None
+
+
+@pytest.mark.stack
+@pytest.mark.stack_backward
+@pytest.mark.parametrize("dim", [0, 1, -1])
+def test_torch_stack_dispatches_to_gems(dim, monkeypatch):
+    tensors = [
+        torch.randn((2, 3), device=flag_gems.device).requires_grad_() for _ in range(3)
+    ]
+    refs = [t.detach().cpu().requires_grad_() for t in tensors]
+    expected = torch.stack(refs, dim=dim)
+
+    calls = []
+    original = flag_gems.stack
+
+    def tracked_stack(*args, **kwargs):
+        calls.append(args[0])
+        return original(*args, **kwargs)
+
+    tracked_stack.__name__ = original.__name__
+    monkeypatch.setattr(flag_gems, "stack", tracked_stack)
+    lib = torch.library.Library("aten", "IMPL")
+    previous = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=lib, include=["stack"])
+        actual = torch.stack(tensors, dim=dim)
+        assert len(calls) == 1
+        assert len(calls[0]) == len(tensors)
+        assert all(got is want for got, want in zip(calls[0], tensors))
+        assert actual.grad_fn is not None
+        torch.testing.assert_close(actual.cpu(), expected)
+        grad = torch.randn_like(actual)
+        actual_grads = torch.autograd.grad(actual, tensors, grad)
+        expected_grads = torch.autograd.grad(expected, refs, grad.cpu())
+        for actual_grad, expected_grad in zip(actual_grads, expected_grads):
+            torch.testing.assert_close(actual_grad.cpu(), expected_grad)
+    finally:
+        flag_gems.current_work_registrar = previous
+        lib._destroy()
+
+
+@pytest.mark.stack
+@pytest.mark.stack_backward
+def test_torch_stack_cpu_autograd_isolated(monkeypatch):
+    tensors = [
+        torch.arange(6, dtype=torch.float32).reshape(2, 3).requires_grad_(),
+        torch.arange(6, 12, dtype=torch.float32).reshape(2, 3).requires_grad_(),
+    ]
+    expected_out = torch.stack(tensors, dim=1)
+    grad = torch.arange(12, dtype=torch.float32).reshape_as(expected_out)
+    expected_grads = [grad.select(1, i) for i in range(len(tensors))]
+    calls = []
+    original = flag_gems.stack
+
+    def tracked_stack(*args, **kwargs):
+        calls.append(args[0])
+        return original(*args, **kwargs)
+
+    tracked_stack.__name__ = original.__name__
+    monkeypatch.setattr(flag_gems, "stack", tracked_stack)
+    lib = torch.library.Library("aten", "IMPL")
+    previous = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=lib, include=["stack"])
+        actual = torch.stack(tensors, dim=1)
+        assert actual.requires_grad
+        assert actual.grad_fn is not None
+        assert type(actual.grad_fn).__name__ == "StackBackward0"
+        actual_grads = torch.autograd.grad(actual, tensors, grad)
+    finally:
+        flag_gems.current_work_registrar = previous
+        lib._destroy()
+
+    assert calls == []
+    torch.testing.assert_close(actual, expected_out)
+    for actual_grad, expected_grad in zip(actual_grads, expected_grads):
+        torch.testing.assert_close(actual_grad, expected_grad)

@@ -22948,7 +22948,7 @@ ops:
   description: Backward of stack through autograd; the gradient of each input
     tensor is the upstream gradient narrowed along the stacked dim.
   for:
-  - stack_backward
+  - stack
   labels:
   - aten
   - pointwise
