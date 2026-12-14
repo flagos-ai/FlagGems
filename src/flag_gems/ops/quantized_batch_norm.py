@@ -66,8 +66,8 @@ def quantized_batch_norm_alpha_beta_kernel(
     alpha_ptr,
     beta_ptr,
     C,
-    INPUT_SCALE,
-    OUTPUT_SCALE,
+    INPUT_SCALE: tl.float64,
+    OUTPUT_SCALE: tl.float64,
     EPS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -170,7 +170,16 @@ def quantized_batch_norm_kernel(
 
         x_int = tl.load(curr_in_ptr, mask=mask, other=0).to(tl.float32)
 
-        raw = alpha * (x_int - in_zero_point) + beta
+        # The CPU reference is compiled with float contraction enabled, so
+        # ``alpha * (x - zp) + beta`` rounds once; two separately rounded
+        # float32 operations move values sitting on the .5 boundary by one
+        # integer (e.g. -131.5 vs -131.49998). Evaluate the expression in
+        # float64 and narrow once: the double rounding matches the single
+        # fp32 rounding except in vanishingly rare tie-to-tie cases.
+        raw = (
+            alpha.to(tl.float64) * (x_int - in_zero_point).to(tl.float64)
+            + beta.to(tl.float64)
+        ).to(tl.float32)
         q_out = tl_extra_shim.nearbyint(raw)
         # The reference converts through ``lrintf`` (long). On x86 a NaN or an
         # out-of-range value yields the "integer indefinite" value INT64_MIN,
@@ -187,9 +196,7 @@ def quantized_batch_norm_kernel(
         # maximum instead of the integer-indefinite INT64_MIN that eventually
         # folds to the minimum. NaN and +inf were already covered.
         magnitude_limit = 9.2233720368547758e18
-        indefinite = (
-            (raw != raw) | (raw >= magnitude_limit) | (raw <= -magnitude_limit)
-        )
+        indefinite = (raw != raw) | (raw >= magnitude_limit) | (raw <= -magnitude_limit)
         q_int = tl.where(indefinite, -(2**63), q_int)
         q_int = q_int + out_zero_point
         q_int = tl.minimum(tl.maximum(q_int, MIN_VAL), MAX_VAL)
