@@ -17,6 +17,8 @@ import torch
 
 import flag_gems
 
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
 from .accuracy_utils import (
     FLOAT_DTYPES,
     REDUCTION_SHAPES,
@@ -237,7 +239,10 @@ def test_accuracy_logsumexp_backward_empty_reduction(dtype):
     ``-inf`` and the returned gradient is an empty tensor.
     """
     inp = torch.randn((4, 0, 3), dtype=dtype, device=flag_gems.device)
-    ref_inp = to_reference(inp)
+    if IS_KUNLUNXIN:
+        ref_inp = to_reference(inp).cpu()
+    else:
+        ref_inp = to_reference(inp)
     ref_out = torch.logsumexp(ref_inp, dim=1)
     res_out = flag_gems.logsumexp(inp, dim=1)
     assert res_out.shape == ref_out.shape
