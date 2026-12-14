@@ -998,6 +998,11 @@ except ImportError:  # triton without the XPU tile-language extension
     TensorDescriptor = None
     _TLE_GPU_OK = False
 
+# The flat L2 path streams rows with a one-lane row tile (XBLOCK=1), which is
+# not usable on every runtime revision and can abort the device; keep the flat
+# reduction on the pointer kernels until a wider tile is available.
+_TLE_FLAT_ENABLED = False
+
 # tritonxpu-tle-pipeline (third_party/xpu/backend/compiler.py) is gated by this
 # env var: without it tl.range(num_stages=...) is left alone and the loop runs
 # synchronously (~2-3x slower, measured). setdefault so an explicit user
@@ -1226,7 +1231,7 @@ def _tle_flat(x, out, dtype):
     Column tails are exact via the kernel's zero-fill epilogue (clamped
     descriptor copy), so no divisibility of n is required.
     """
-    if not _TLE_GPU_OK or dtype not in _TLE_NORM_DTYPE:
+    if not _TLE_FLAT_ENABLED or not _TLE_GPU_OK or dtype not in _TLE_NORM_DTYPE:
         return False
     # dtype promotion (e.g. vector_norm(x_fp16, 2, dtype=torch.float32)) would
     # build the input descriptor from x.dtype while the LM buffer is allocated
