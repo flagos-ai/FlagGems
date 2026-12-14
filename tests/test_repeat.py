@@ -92,6 +92,32 @@ def test_repeat_backward(shape, repeats, dtype):
 
 
 @pytest.mark.repeat_backward
+@pytest.mark.parametrize(
+    "dtype", [d for d in utils.FLOAT_DTYPES if d in (torch.float16, torch.bfloat16)]
+)
+@pytest.mark.parametrize("leading", [(2,), (2, 2)])
+def test_repeat_backward_leading_dims_round_between_sums(dtype, leading):
+    x = torch.ones((2, 3), device=flag_gems.device, dtype=dtype, requires_grad=True)
+    ref = utils.to_reference(x.detach()).requires_grad_()
+    repeats = leading + (1, 3)
+    # At this magnitude one is half an ulp. A flat, high-precision sum
+    # incorrectly retains the one across the leading-axis reduction.
+    scale = 2 / torch.finfo(dtype).eps
+    values = torch.zeros(leading + (3,), dtype=dtype)
+    values.reshape(-1, 3)[0, 0] = scale
+    values.reshape(-1, 3)[0, 1] = -scale
+    values.reshape(-1, 3)[1, 0] = 1
+    grad = values[..., None, :, None].expand(*leading, 2, 3, 3).reshape(*leading, 2, 9)
+    grad = grad.to(x.device)
+    (expected,) = torch.autograd.grad(
+        ref.repeat(*repeats), ref, utils.to_reference(grad)
+    )
+    (actual,) = torch.autograd.grad(flag_gems.repeat(x, repeats), x, grad)
+    utils.gems_assert_equal(actual, expected)
+    utils.gems_assert_equal(flag_gems.repeat_backward(grad, repeats, x.shape), expected)
+
+
+@pytest.mark.repeat_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_repeat_backward_zero_repeat(dtype):
     inp = torch.randn((3, 5), dtype=dtype, device=flag_gems.device)

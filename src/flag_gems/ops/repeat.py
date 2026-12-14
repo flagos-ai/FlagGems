@@ -79,7 +79,7 @@ def generate_imports(code: IndentedBuffer) -> IndentedBuffer:
     code.writeline("import triton")
     code.writeline("from triton import language as tl")
     code.newline()
-    code.writeline("from flag_gems.runtime import device, torch_device_fn")
+    code.writeline("from flag_gems.runtime import torch_device_fn")
     code.writeline("from flag_gems.utils.shape_utils import volume")
     code.writeline("from flag_gems.utils.libentry import libentry")
     code.writeline("from flag_gems.utils.type_utils import type_promotion")
@@ -468,6 +468,7 @@ def repeat_backward_kernel(
     REPEATS: tl.constexpr,
     GRAD_STRIDES: tl.constexpr,
     N_REPEATS: tl.constexpr,
+    PREFIX_GROUPS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     input_index = tle.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -478,6 +479,9 @@ def repeat_backward_kernel(
         accumulation_dtype = tl.float32
     parts = tl.zeros([BLOCK_SIZE], accumulation_dtype)
 
+    partials = ()
+    for level in tl.static_range(len(PREFIX_GROUPS.value)):
+        partials += (tl.zeros([BLOCK_SIZE], accumulation_dtype),)
     for replica in range(0, N_REPEATS.value):
         replica_remainder = replica
         input_remainder = input_index
@@ -491,9 +495,20 @@ def repeat_backward_kernel(
                 replica_coordinate * INPUT_SHAPE.value[axis] + input_coordinate
             )
             grad_offset += output_coordinate * GRAD_STRIDES.value[axis]
-        parts += tl.load(grad + grad_offset, mask=input_mask, other=0.0).to(
+        value = tl.load(grad + grad_offset, mask=input_mask, other=0.0).to(
             accumulation_dtype
         )
+        # ATen reduces added leading dimensions individually, storing each
+        # partial in the gradient dtype before the remaining replica sum.
+        pending = ()
+        for level in tl.static_range(len(PREFIX_GROUPS.value)):
+            total = partials[level] + value
+            complete = (replica + 1) % PREFIX_GROUPS.value[level] == 0
+            rounded = total.to(grad.dtype.element_ty).to(accumulation_dtype)
+            value = tl.where(complete, rounded, 0.0)
+            pending += (tl.where(complete, 0.0, total),)
+        partials = pending
+        parts += value
 
     tl.store(grad_input + input_index, parts, mask=input_mask)
 
@@ -510,6 +525,16 @@ def repeat_backward(grad, repeats, input_shape):
     if n_input == 0:
         return grad_input
     n_repeats = math.prod(repeats)
+    grad_strides = tuple(grad.stride())
+    prefix_groups = ()
+    extra = len(repeats) - len(input_shape)
+    if extra and n_repeats and grad.dtype in (torch.float16, torch.bfloat16):
+        # Walk replicas of the outermost dimension first. These dimensions
+        # have input extent one, so reordering does not move the input index.
+        prefix_groups = tuple(math.prod(repeats[:end]) for end in range(1, extra + 1))
+        padded_shape = input_shape + (1,) * extra
+        repeats = repeats[extra:] + repeats[:extra][::-1]
+        grad_strides = grad_strides[extra:] + grad_strides[:extra][::-1]
     # H20 core-shape measurements favor 256 input elements per CTA: it keeps
     # the repeated-index arithmetic amortized without reducing occupancy.
     block = 256
@@ -525,7 +550,8 @@ def repeat_backward(grad, repeats, input_shape):
             n_input,
             INPUT_SHAPE=padded_shape,
             REPEATS=repeats,
-            GRAD_STRIDES=tuple(grad.stride()),
+            GRAD_STRIDES=grad_strides,
+            PREFIX_GROUPS=prefix_groups,
             N_REPEATS=n_repeats,
             BLOCK_SIZE=block,
             num_warps=4,
