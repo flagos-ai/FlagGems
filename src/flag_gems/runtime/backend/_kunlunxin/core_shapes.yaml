@@ -12,6 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Same shapes as the generic benchmark/core_shapes.yaml entry. The platform
+# file replaces, rather than extends, the generic config, so a missing
+# backward entry would silently fall back to consts.DEFAULT_SHAPES.
+ceil_backward:
+  shapes:
+    - [257]
+    - [64, 64]
+    - [1024, 1024]
+    - [4096, 4096]
+  shape_desc: backward input shape
+
 fractional_max_pool2d_backward:
   shapes:
     - [4, 3, 224, 224]
@@ -545,3 +556,15 @@ conv_depthwise2d:
     - [1, 64, 224, 224, 3, 3, 1, 1, 1]
     - [1, 128, 112, 112, 5, 5, 2, 2, 1]
   shape_desc: "N, C, H, W, K_h, K_w, stride, padding, dilation"
+
+# The platform file replaces the whole generic config, so the master
+# benchmark/core_shapes.yaml entry must be repeated here: without it the
+# backward benchmark falls back to DEFAULT_SHAPES and feeds a 2-D tensor to
+# torch.channel_shuffle, which requires >2 dims.  Same shapes/order as master.
+channel_shuffle_backward:
+  shapes:
+    - [2, 6, 8, 8]
+    - [8, 32, 32, 32]
+    - [16, 64, 64, 64]
+    - [4, 96, 128, 128]
+  shape_desc: "backward input shape"

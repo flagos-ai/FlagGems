@@ -24,6 +24,8 @@ def kthvalue_input_fn(shape, dtype, device):
     x = torch.randn(shape, device=device, dtype=dtype)
     k = 2 if shape[-1] > 2 else shape[-1]
     yield {"input": x, "k": k, "dim": -1},
+    if shape[-1] >= 65536:
+        yield {"input": x, "k": shape[-1] // 2, "dim": -1},
 
 
 class KthvalueBenchmark(base.GenericBenchmarkExcluse1D):
@@ -35,6 +37,9 @@ class KthvalueBenchmark(base.GenericBenchmarkExcluse1D):
             (16384, 128),
             (512, 512),
             (2048, 512),
+            (8, 65536),
+            (1, 131073),
+            (1, 1000000),
         ]
 
 
