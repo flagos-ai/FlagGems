@@ -9,11 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.mul import (
-    MulFunction,
-    _contiguous_configs,
-    _dtype_name,
-)
+from flag_gems.ops.mul import MulFunction, _contiguous_configs, _dtype_name
 from flag_gems.ops.mul import _launch_2d_broadcast as _launch_runtime_2d_broadcast
 from flag_gems.ops.mul import (
     _mul,

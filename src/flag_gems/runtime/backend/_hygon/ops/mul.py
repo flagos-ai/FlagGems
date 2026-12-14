@@ -19,9 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.mul import (
-    _as_tensor,
-)
+from flag_gems.ops.mul import _as_tensor
 from flag_gems.ops.mul import _complex_output as _output
 from flag_gems.ops.mul import (
     _contiguous_configs,
