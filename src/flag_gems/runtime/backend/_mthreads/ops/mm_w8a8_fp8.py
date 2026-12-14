@@ -120,6 +120,9 @@ if _HAS_WS:
         if GM == 1:
             return tile // grid_n, tile % grid_n
         group = tile // (GM * grid_n)
+        # Full groups need no runtime division by the size of the last group.
+        if M % (BM * GM) == 0:
+            return group * GM + tile % GM, tile // GM % grid_n
         group_m = tl.minimum(GM, grid_m - group * GM)
         pm = group * GM + tile % group_m
         pn = tile % (GM * grid_n) // group_m
@@ -707,7 +710,11 @@ if _HAS_WS:
                 iteration = batch * steps + block
                 slot = writer.acquire(iteration)
                 _copy_fp8_tile(A, slot.a, (BM, BK), (pm * BM, block * BK), True)
-                _copy_fp8_tile(B, slot.b0, (BN, BK), (pn * BN, block * BK), True)
+                # Large grids reuse A across columns. Let B use the normal
+                # cache policy instead of pinning both operands in the outer cache.
+                _copy_fp8_tile(
+                    B, slot.b0, (BN, BK), (pn * BN, block * BK), M < 4096 or K < 1024
+                )
                 writer.commit(iteration)
         # Keep producer-owned pipeline resources live through the final release.
         writer.acquire(count * steps + STAGES - 1)
@@ -758,11 +765,11 @@ if _HAS_WS:
                 row = rm * N
             else:
                 row = rm.to(tl.int64) * N
-            tl.store(
-                C + row[:, None] + rn[None, :],
-                value,
-                (rm[:, None] < M) & (rn[None, :] < N),
-            )
+            dst = C + row[:, None] + rn[None, :]
+            if M % BM == 0 and N % BN == 0:
+                tl.store(dst, value)
+            else:
+                tl.store(dst, value, (rm[:, None] < M) & (rn[None, :] < N))
         # Every warp partition joins before CTA resources can be reclaimed.
         tle.gpu.barrier_arrive(finish, phaseIdx=0)
         tle.gpu.barrier_wait(finish, phaseIdx=0)
@@ -1524,8 +1531,15 @@ def _launch(a, b, out, sa, sb, sa_stride, sb_stride, bias, sr, sr_stride):
     is_tall_narrow_ws = m >= 1024 and 64 <= n <= 128 and k in (2048, 4096)
     is_small_long_ws = 16 <= m <= 256 and 64 <= n <= 512 and k in (2048, 4096, 7168)
     is_mid_k_ws = 64 <= m <= 256 and 1024 <= n <= 4096 and k == 1536
+    # For aligned grids with a short final wave, halving M doubles the
+    # tile count and fits four K stages in shared memory. On 60 SMs the
+    # 4096 square then fills 32 slots in the last wave instead of 16.
+    narrow_m_tile = m == n == k == 4096 or (
+        m >= 8192 and n == k == 1536 and m % 256 == 0
+    )
     is_persistent_ws = (
-        (m >= 4096 and n >= 512 and 256 <= k <= 1024)
+        narrow_m_tile
+        or (m >= 4096 and n >= 512 and 256 <= k <= 1024)
         or (m >= 8192 and n >= 1024 and k == 1536)
         or (128 < m <= 256 and n == 8192 and k == 1536)
         or (m >= 8192 and n == 2048 and k == 128)
@@ -1898,6 +1912,10 @@ def _launch(a, b, out, sa, sb, sa_stride, sb_stride, bias, sr, sr_stride):
                 bm, bn, bk = 256, 256, 128
                 persistent_config = (1, 16, 4, 2, 1)
                 unroll = 2
+            elif narrow_m_tile:
+                bm, bn, bk = 128, 256, 128
+                persistent_config = (1, 8, 4, 4, 4)
+                unroll = 4
             elif m >= 8192 and n >= 1536 and k in (1024, 1536) and n % 256 == 0:
                 # Two deeper K tiles keep the same shared-memory footprint
                 # while halving the number of pipeline handoffs.
