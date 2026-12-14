@@ -246,7 +246,7 @@ def logsumexp_kernel_inner_rowloop(
 
 
 def logsumexp(inp, dim, keepdim=False):
-    logger.debug("GEMS_ENFLAME LOGSUMEXP")
+    logger.debug("GEMS_ENFLAME_GCU400 LOGSUMEXP")
 
     dims = tuple(dim) if isinstance(dim, (list, tuple)) else (dim,)
     normalized = []

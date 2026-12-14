@@ -691,9 +691,9 @@ def values_copy(self: torch.Tensor, *, out: torch.Tensor = None) -> torch.Tensor
     the caller buffer and that object is returned.
     """
     if out is None:
-        logger.debug("GEMS_ENFLAME VALUES_COPY")
+        logger.debug("GEMS_ENFLAME_GCU400 VALUES_COPY")
         return _values_copy_impl(self, None)
-    logger.debug("GEMS_ENFLAME VALUES_COPY_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 VALUES_COPY_OUT")
     return _values_copy_impl(self, out)
 
 

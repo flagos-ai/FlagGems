@@ -465,6 +465,7 @@ def _lce_generic32(
 
 
 def logcumsumexp_out(inp, dim=1, *, dtype=None, out):
+    logger.debug("GEMS_METAX LOGCUMSUMEXP_OUT")
     expected_dtype = inp.dtype if dtype is None else dtype
     if (
         inp.ndim == 0

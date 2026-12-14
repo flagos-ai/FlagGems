@@ -243,6 +243,7 @@ class LogcumsumexpFunction(SharedLogcumsumexpFunction):
 
 
 def logcumsumexp(inp, dim=1, *, dtype=None):
+    logger.debug("GEMS_METAX LOGCUMSUMEXP")
     if isinstance(dtype, str):
         dtype = getattr(torch, dtype)
     dtype = inp.dtype if dtype is None else dtype

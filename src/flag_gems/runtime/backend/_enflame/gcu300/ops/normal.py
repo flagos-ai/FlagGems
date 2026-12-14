@@ -101,7 +101,7 @@ def normal_float_tensor(mean, std, *, generator=None):
 
 
 def normal_(self, mean=0, std=1, *, generator=None):
-    logger.debug("GEMS_ENFLAME NORMAL_")
+    logger.debug("GEMS_ENFLAME_GCU300 NORMAL_")
     shape = self.shape
     device = self.device
     out = normal_distribution(shape, device, generator=generator)

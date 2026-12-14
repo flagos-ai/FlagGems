@@ -271,7 +271,7 @@ def xlogy_func_tensor_scalar(x, y):
 
 
 def xlogy_(A, B):
-    logger.debug("GEMS_ENFLAME XLOGY_")
+    logger.debug("GEMS_ENFLAME_GCU400 XLOGY_")
     if (
         isinstance(B, torch.Tensor)
         and A.dtype in _FLOAT_DTYPES

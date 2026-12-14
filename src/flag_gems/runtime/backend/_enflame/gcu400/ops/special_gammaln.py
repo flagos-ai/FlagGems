@@ -142,7 +142,7 @@ def _check(x: torch.Tensor, out: torch.Tensor):
 
 
 def special_gammaln(A):
-    logger.debug("GEMS_ENFLAME SPECIAL_GAMMALN")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_GAMMALN")
     out = torch.empty_like(A)
     _run(A if A.is_contiguous() else A.contiguous(), out)
     return out

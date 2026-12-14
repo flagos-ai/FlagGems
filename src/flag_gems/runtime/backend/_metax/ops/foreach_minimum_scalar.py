@@ -12,11 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 import struct
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 _NUM_WARPS = 4
@@ -243,6 +246,7 @@ def _launch_strided(x, out, n, s):
 
 
 def foreach_minimum_scalar(self, scalar):
+    logger.debug("GEMS_METAX FOREACH_MINIMUM_SCALAR")
     tensors = self
     count = len(tensors)
     if count == 0:
