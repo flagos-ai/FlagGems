@@ -67,11 +67,14 @@ def take_along_dim_kernel(
     tl.store(out_ptr + offs, vals, mask=mask)
 
 
-# Accelerated last-dimension gather carrier for the 2-D (R, D_in) view. When the
-# device can service this kernel shape with a vendor gather it bypasses the
-# per-lane Triton body; otherwise the body below is the correct fallback.
-# Signature order is fixed (inp, out, index, inp strides, index strides, index
-# shape, dim, stride_dim, inp_dim_size, M, N, block sizes).
+# Accelerated last-dimension gather carrier for the 2-D (R, D_in) view.
+#
+# The argument list is a fixed launch contract: a device build that services
+# this kernel shape with a native gather reads the arguments positionally, so
+# the order and arity must not change. A build without that support runs the
+# portable Triton body below, which reads only the three pointers,
+# `inp_stride_0`, `stride_dim`, `inp_dim_size`, `N` and `BLOCK_N`; every other
+# parameter exists for the launch contract and is not used by the body.
 @triton.jit
 def take_along_dim_gather_jit_function(
     inp,
@@ -98,8 +101,16 @@ def take_along_dim_gather_jit_function(
     col64 = cols.to(tl.int64)
     idx = tl.load(
         index + row64 * index_stride_0 + col64 * index_stride_1, mask=mask, other=0
+    ).to(tl.int32)
+    # Same index handling as the 1-D kernel: wrap negative indices, then clamp
+    # invalid lanes to offset 0 so a masked load never forms an out-of-range
+    # device address.
+    idx = tl.where(idx < 0, idx + inp_dim_size, idx)
+    valid = (idx >= 0) & (idx < inp_dim_size)
+    src = tl.where(valid, idx, 0)
+    vals = tl.load(
+        inp + row64 * inp_stride_0 + src * stride_dim, mask=mask & valid, other=0
     )
-    vals = tl.load(inp + row64 * inp_stride_0 + idx * stride_dim, mask=mask, other=0)
     tl.store(out + row64 * N + col64, vals, mask=mask)
 
 
