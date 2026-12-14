@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Packed, runtime-tiled Load3D for dense Ascend910B4-1 convolution."""
+"""Packed, runtime-tiled Load3D for dense Ascend 910B convolution."""
 
 import functools
 import hashlib

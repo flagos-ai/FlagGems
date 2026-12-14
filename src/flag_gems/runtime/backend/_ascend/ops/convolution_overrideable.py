@@ -234,7 +234,8 @@ def _convolution(input, weight, bias, params, *, out):
         if (
             dense
             and not flat
-            and properties.name == "Ascend910B4-1"
+            # Both targets use the dav-c220-cube ISA and the same L0/L1 limits.
+            and properties.name in ("Ascend910B3", "Ascend910B4-1")
             and groups == 1
             and kh == kw
             and (ph, pw) == (kh // 2, kw // 2)
