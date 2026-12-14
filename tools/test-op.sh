@@ -92,6 +92,7 @@ NO_QUICK_CPU_TESTS=(
 # (vendor-specific or hardware-specific tests)
 NO_KERNEL_CHECK_TESTS=(
   "benchmark/test_rms_norm_w8a16_fp8.py"
+  "benchmark/test_pin_memory.py" # Pinning and its copy run on the host.
 )
 
 # Extract test cases from CHANGED_FILES
