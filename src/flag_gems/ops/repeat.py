@@ -514,11 +514,31 @@ def repeat_backward_kernel(
 
 
 def repeat_backward(grad, repeats, input_shape):
-    """Sum all repeated copies into the input gradient in one Triton launch."""
+    """Sum all repeated copies, retaining ATen's leading-axis rounding."""
     logger.debug("GEMS REPEAT_BACKWARD")
     repeats = tuple(repeats)
     input_shape = tuple(input_shape)
     assert len(repeats) >= len(input_shape)
+    if (
+        device.vendor_name == "kunlunxin"
+        and grad.dtype == torch.bfloat16
+        and grad.numel()
+    ):
+        # On XPU the BF16 round trip inside the FP32 loop can preserve
+        # the low bits. Materialize only the added axes, in ATen order.
+        extra = len(repeats) - len(input_shape)
+        for size in repeats[:extra]:
+            if size == 1:
+                grad = grad[0]
+            else:
+                src_shape = (1,) + tuple(grad.shape[1:])
+                factors = (size,) + (1,) * (grad.ndim - 1)
+                grad = _reduce_replicas(grad, factors, src_shape)[0]
+        repeats = repeats[extra:]
+    return _reduce_replicas(grad, repeats, input_shape)
+
+
+def _reduce_replicas(grad, repeats, input_shape):
     padded_shape = (1,) * (len(repeats) - len(input_shape)) + input_shape
     grad_input = torch.empty(input_shape, dtype=grad.dtype, device=grad.device)
     n_input = math.prod(input_shape)
