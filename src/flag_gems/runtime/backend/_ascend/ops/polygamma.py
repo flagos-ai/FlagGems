@@ -18,6 +18,12 @@
 # autotune re-runs the kernel on the same buffer and would corrupt an aliased
 # in-place write. Non-contiguous / integer / mismatched-out inputs fall back to
 # the pointwise_dynamic kernels.
+#
+# Every launch grid is capped at the device's program limit (see ``_grid``) and
+# the kernels walk the remaining blocks with a grid-stride loop, because
+# triton-ascend does not queue CTAs past the vector-core count: it pads the
+# launch to the next multiple of that count and every padding CTA reports
+# ``program_id == 0``.
 import logging
 
 import torch
@@ -26,6 +32,7 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
+from flag_gems.utils.codegen_config_utils import get_codegen_config
 
 _pow = tl_extra_shim.pow
 _lgamma = tl_extra_shim.lgamma
@@ -122,19 +129,23 @@ def _trigamma_body(x_f32):
 @triton.jit
 def digamma_kernel(x_ptr, o_ptr, n_elements, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_elements
-    x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
-    tl.store(o_ptr + offs, _digamma_body(x), mask=mask)
+    num_programs = tl.num_programs(0)
+    for block_id in range(pid, tl.cdiv(n_elements, BLOCK), num_programs):
+        offs = block_id * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n_elements
+        x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
+        tl.store(o_ptr + offs, _digamma_body(x), mask=mask)
 
 
 @triton.jit
 def digamma_kernel_small(x_ptr, o_ptr, n_elements, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_elements
-    x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
-    tl.store(o_ptr + offs, _digamma_body(x), mask=mask)
+    num_programs = tl.num_programs(0)
+    for block_id in range(pid, tl.cdiv(n_elements, BLOCK), num_programs):
+        offs = block_id * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n_elements
+        x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
+        tl.store(o_ptr + offs, _digamma_body(x), mask=mask)
 
 
 @triton.autotune(
@@ -151,52 +162,41 @@ def digamma_kernel_small(x_ptr, o_ptr, n_elements, BLOCK: tl.constexpr):
 @triton.jit
 def trigamma_kernel(x_ptr, o_ptr, n_elements, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_elements
-    x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
-    tl.store(o_ptr + offs, _trigamma_body(x), mask=mask)
+    num_programs = tl.num_programs(0)
+    for block_id in range(pid, tl.cdiv(n_elements, BLOCK), num_programs):
+        offs = block_id * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n_elements
+        x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
+        tl.store(o_ptr + offs, _trigamma_body(x), mask=mask)
 
 
 @triton.jit
 def trigamma_kernel_small(x_ptr, o_ptr, n_elements, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_elements
-    x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
-    tl.store(o_ptr + offs, _trigamma_body(x), mask=mask)
+    num_programs = tl.num_programs(0)
+    for block_id in range(pid, tl.cdiv(n_elements, BLOCK), num_programs):
+        offs = block_id * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n_elements
+        x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
+        tl.store(o_ptr + offs, _trigamma_body(x), mask=mask)
 
 
-# Ascend refuses a launch whose grid exceeds 65535 programs. The autotune space
-# includes a BLOCK=256 candidate, and at 2**24 elements that asks for
-# ``cdiv(2**24, 256) == 65536`` programs -- one past the cap. The refused launch
-# is asynchronous, so nothing is enqueued and the autotuner's own event timing
-# then fails inside ``do_bench`` with
-# ``elapsed_time ... event recorder null`` (aclrtEventElapsedTime 507000,
-# start_event_recorded=0, end_event_recorded=0). Prune, per call, the candidates
-# this device cannot launch.
-_MAX_PROGRAMS = 65535
+def _grid(ne, block):
+    """Grid for a flat pointwise kernel, capped at the device program limit.
 
-
-def _install_grid_cap(kernel):
-    previous = kernel.early_config_prune
-
-    def prune(configs, named_args, **kwargs):
-        if previous is not None:
-            configs = previous(configs, named_args, **kwargs)
-        n_elements = named_args.get("n_elements")
-        if n_elements is None:
-            return configs
-        return [
-            config
-            for config in configs
-            if triton.cdiv(n_elements, config.kwargs["BLOCK"]) <= _MAX_PROGRAMS
-        ]
-
-    kernel.early_config_prune = prune
-
-
-_install_grid_cap(digamma_kernel)
-_install_grid_cap(trigamma_kernel)
+    triton-ascend does not queue CTAs past the number of vector cores: it pads
+    the launch up to the next multiple of that count and every padding CTA
+    reports ``program_id == 0``. A grid above the limit is therefore not simply
+    queued -- for this operator it surfaced as a failed launch, and the
+    autotuner's own timing then raised ``elapsed_time ... event recorder null``
+    (aclrtEventElapsedTime 507000, start_event_recorded=0,
+    end_event_recorded=0). ``max_grid_size[0]`` is the per-vendor cap
+    ``pointwise_dynamic`` already honours; Ascend derives it from the vector-core
+    count, so it follows the part instead of a hard-coded constant. The kernels
+    walk the remaining blocks with a grid-stride loop.
+    """
+    cap = get_codegen_config().max_grid_size[0]
+    return (min(triton.cdiv(ne, block), cap),)
 
 
 def _launch_raw(k_fixed, k_auto, A, out):
@@ -207,18 +207,26 @@ def _launch_raw(k_fixed, k_auto, A, out):
     # corrupt the data. Route aliased writes (and small N) through the
     # fixed-config kernel, which runs exactly once.
     aliased = out.data_ptr() == A.data_ptr()
-    # An aliased write cannot go straight into ``out`` either: the kernel loads
-    # and stores the same flat offsets, and the codegen may hoist a store above
-    # a later load of that storage. On 910B4 that cost one 1024-element block
-    # (1024/1048576 elements mismatched, max |diff| 3.67e3). Stage it instead.
+    # An aliased write is also staged instead of going straight into ``out``.
+    # Before the grid was capped, the padding CTAs that all report program_id 0
+    # re-applied the transform to the first tile (1024/1048576 elements
+    # mismatched, max |diff| 3.67e3). The cap removes that cause; staging keeps
+    # an aliased call honest if a launch is padded again.
     dst = torch.empty_like(A) if aliased else out
     with torch_device_fn.device(A.device):
         if aliased or ne <= _SMALL_N_THRESHOLD:
             block = _SMALL_BLOCK if ne <= _SMALL_N_THRESHOLD else 1024
-            grid = (triton.cdiv(ne, block),)
-            k_fixed.run(A, dst, ne, BLOCK=block, num_warps=8, grid=grid, warmup=False)
+            k_fixed.run(
+                A,
+                dst,
+                ne,
+                BLOCK=block,
+                num_warps=8,
+                grid=_grid(ne, block),
+                warmup=False,
+            )
         else:
-            grid = lambda meta: (triton.cdiv(ne, meta["BLOCK"]),)
+            grid = lambda meta: _grid(ne, meta["BLOCK"])
             k_auto.run(A, dst, ne, grid=grid, warmup=False)
     if aliased:
         out.copy_(dst)
@@ -331,6 +339,16 @@ def _polygamma_zeta_args(n):
 
 def polygamma(n, A):
     logger.debug("GEMS POLYGAMMA")
+    if torch.is_grad_enabled() and A.requires_grad:
+        # The raw kernels below are forward-only: they write into a freshly
+        # allocated ``empty_like`` and never build a graph, so calling them for
+        # a differentiable input leaves ``grad_fn`` unset. The generic
+        # implementation wraps its kernels in ``_PolygammaFunction`` (a
+        # ``torch.autograd.Function``), so route those calls through it instead
+        # of duplicating the backward math here.
+        from flag_gems.ops.polygamma import polygamma as _generic_polygamma
+
+        return _generic_polygamma(n, A)
     if n < 0:
         raise RuntimeError("polygamma(n, x) does not support negative n.")
     if n == 0:
