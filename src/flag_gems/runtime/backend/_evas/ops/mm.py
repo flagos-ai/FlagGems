@@ -9,6 +9,7 @@ from flag_gems.ops.mm import get_higher_dtype, is_syrk_transpose_pair
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libtuner
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.gemm_contract import matrix_contract
 
 from ..utils.double_die import is_double_die_enabled
 from ..utils.entry import libentry
@@ -283,6 +284,7 @@ def _resolve_mm_weight(b, out=None):
     return preserve_readonly_contiguous(b)
 
 
+@matrix_contract(2)
 def mm(a, b):
     logger.debug("GEMS_EVAS MM")
     device = a.device
@@ -315,6 +317,7 @@ def mm(a, b):
     return evas_general_mm(a, b, c, M, N, K)
 
 
+@matrix_contract(2, out=True, contiguous_out=True)
 def mm_out(a, b, *, out):
     logger.debug("GEMS_EVAS MM_OUT")
     dual = is_double_die_enabled()

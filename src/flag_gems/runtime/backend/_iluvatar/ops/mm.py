@@ -24,6 +24,7 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as tle
+from flag_gems.utils.gemm_contract import matrix_contract
 
 logger = logging.getLogger(__name__)
 
@@ -237,6 +238,7 @@ def _launch_mm(a, b, c, M, N, K):
     return c
 
 
+@matrix_contract(2)
 def mm(a, b):
     logger.debug("GEMS_ILUVATAR MM")
     device = a.device
@@ -252,6 +254,7 @@ def mm(a, b):
     return _launch_mm(a, b, c, M, N, K)
 
 
+@matrix_contract(2, out=True, contiguous_out=True)
 def mm_out(a, b, *, out):
     logger.debug("GEMS_ILUVATAR MM_OUT")
     if a.stride(0) > 1 and a.stride(1) > 1:
