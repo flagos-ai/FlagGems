@@ -372,5 +372,5 @@ def test_avg_pool3d_unbatched_registered_autograd(monkeypatch):
     assert called == ops
     assert out.shape == ref_out.shape
     assert inp_grad.shape == inp.shape
-    torch.testing.assert_close(out.cpu(), ref_out)
-    torch.testing.assert_close(inp_grad.cpu(), ref_grad)
+    gems_assert_close(out, ref_out, ref_out.dtype)
+    gems_assert_close(inp_grad, ref_grad, ref_grad.dtype)
