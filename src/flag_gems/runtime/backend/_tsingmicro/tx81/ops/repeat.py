@@ -216,6 +216,11 @@ def repeat(inp, sizes):
         from flag_gems.ops.repeat import repeat as common_repeat
 
         return common_repeat(inp, sizes)
+    if torch.is_grad_enabled() and inp.requires_grad:
+        from flag_gems.ops.repeat import RepeatAutogradFunction
+
+        # The autograd forward calls this backend again under no_grad.
+        return RepeatAutogradFunction.apply(inp, sizes, repeat)
     x, sizes, in_shape, out_shape = _normalize_shapes(inp, sizes)
 
     if any(d == 0 for d in out_shape):

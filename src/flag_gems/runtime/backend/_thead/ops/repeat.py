@@ -199,6 +199,11 @@ def repeat(inp: torch.Tensor, sizes) -> torch.Tensor:
         from flag_gems.ops.repeat import repeat as common_repeat
 
         return common_repeat(inp, sizes)
+    if torch.is_grad_enabled() and inp.requires_grad:
+        from flag_gems.ops.repeat import RepeatAutogradFunction
+
+        # The autograd forward calls this backend again under no_grad.
+        return RepeatAutogradFunction.apply(inp, sizes, repeat)
 
     x, d, sh, r = _align_ranks(inp, sizes)
     out_shape = [sh[i] * d[i] for i in range(r)]
