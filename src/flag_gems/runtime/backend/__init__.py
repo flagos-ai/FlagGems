@@ -59,6 +59,9 @@ class BackendState:
         """Provide a unified interface for the upper layer"""
         return get_customized_ops(vendor)
 
+    def get_declared_names(self):
+        return backend_utils.declared_exports(self.ops_module, self.fused_module)
+
 
 # Global singleton instance
 _state = BackendState()
@@ -136,6 +139,7 @@ class BackendArchEvent(BackendEventBase):
         BackendArchEvent._initialized = True
         self.backend = backend
         self.error_msgs = []
+        self._declared_names = set()
         self.arch = self.get_arch()
         if self.has_arch:
             self.supported_archs = self._get_supported_archs()
@@ -262,7 +266,13 @@ class BackendArchEvent(BackendEventBase):
                 self.get_functions_from_module(deprecated_module)
             )
 
+        self._declared_names = backend_utils.declared_exports(
+            ops_module, deprecated_module
+        )
         return arch_specialized_ops
+
+    def get_declared_names(self):
+        return self._declared_names
 
     def _import_arch_deprecated_module(self):
         module_name = f"{self.arch}.deprecated"
@@ -289,8 +299,13 @@ class SpecOpRegistrar:
             if not event.is_available():
                 continue
             operators = event.get_ops(vendor)
+            declared = event.get_declared_names()
             for fn_name, fn in operators:
-                self._globals[fn_name] = fn
+                # A backend may override what flag_gems already exports, or add
+                # the names it declares in __all__. Any other function it
+                # imports is internal and must not become flag_gems.<name>.
+                if fn_name in self._globals or fn_name in declared:
+                    self._globals[fn_name] = fn
 
     def _get_specific_events(self):
         return (_state, BackendArchEvent(), TritonVersionEvent())
