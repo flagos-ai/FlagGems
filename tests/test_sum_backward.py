@@ -91,8 +91,12 @@ def test_sum_backward_dispatch(dim, keepdim, shape):
     inp.requires_grad_()
     ref_inp = utils.to_reference(inp, True)
     ref = torch.sum(ref_inp, dim=dim, keepdim=keepdim)
-    with flag_gems.use_gems(include=["sum_dim"]):
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["sum_dim"])
         res = torch.sum(inp, dim=dim, keepdim=keepdim)
+    finally:
+        lib._destroy()
     assert type(res.grad_fn).__name__ == "_SumDimBackward"
     outputs, refs = (res,), (ref,)
     grads = (torch.randn_like(res),)
@@ -116,8 +120,12 @@ def test_sum_backward_scalar_dispatch(dim, keepdim):
     inp = torch.randn((), device=flag_gems.device).requires_grad_()
     ref_inp = utils.to_reference(inp, True)
     ref = torch.sum(ref_inp, dim=dim, keepdim=keepdim)
-    with flag_gems.use_gems(include=["sum_dim"]):
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["sum_dim"])
         res = torch.sum(inp, dim=dim, keepdim=keepdim)
+    finally:
+        lib._destroy()
     assert res.shape == ref.shape
     grad = torch.randn_like(res)
     actual = torch.autograd.grad(res, inp, grad)[0]
@@ -130,17 +138,24 @@ def test_sum_backward_scalar_dispatch(dim, keepdim):
 @pytest.mark.parametrize("requires_grad", [False, True])
 def test_sum_backward_invalid_dim(dim, requires_grad):
     inp = torch.randn(2, 3, device=flag_gems.device, requires_grad=requires_grad)
-    with flag_gems.use_gems(include=["sum_dim"]):
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["sum_dim"])
         with pytest.raises((IndexError, RuntimeError)):
             torch.sum(inp, dim=dim)
+    finally:
+        lib._destroy()
 
 
 @pytest.mark.sum_backward
 def test_sum_backward_cpu_scope():
     inp = torch.randn(3, 4, requires_grad=True)
-    with flag_gems.use_gems(include=["sum_dim"]):
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["sum_dim"])
         out = torch.sum(inp, dim=1)
-        out = out
         assert out.requires_grad
         torch.autograd.grad(out.sum(), inp)
+    finally:
+        lib._destroy()
     assert torch.sum(inp, dim=1).requires_grad
