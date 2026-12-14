@@ -46,6 +46,19 @@ def _divider(block, divisor):
     return triton.cdiv(1 << shift, divisor), shift
 
 
+@triton.jit
+def _split_axis(base, delta, size, BLOCK: tl.constexpr):
+    # Keep the potentially large quotient scalar. Vector division on Ascend
+    # can round offsets beyond the exact integer range of float32.
+    outer = base // size
+    start = base - outer * size
+    # delta < BLOCK. Large dimensions can cross at most one boundary.
+    local = tl.minimum(start, BLOCK).to(tl.int32) + delta
+    carry = local // tl.minimum(size, BLOCK).to(tl.int32)
+    carry = tl.where(size > BLOCK, (delta >= size - start).to(tl.int32), carry)
+    return outer, carry, start + delta - carry * size
+
+
 @libentry()
 @triton.jit(
     do_not_specialize=[
@@ -116,13 +129,11 @@ def _reflection_pad3d_flat(
             source_offset = offset
             destination_offset = offset
         else:
-            voxel = offset // PACK
-            w = voxel % OW
-            row = voxel // OW
-            h = row % OH
-            plane = row // OH
-            d = plane % OD
-            nc = plane // OD
+            base = block * (BLOCK // PACK)
+            delta = tl.arange(0, BLOCK) // PACK
+            row, dy, w = _split_axis(base, delta, OW, BLOCK)
+            plane, dz, h = _split_axis(row, dy, OH, BLOCK)
+            channel, dc, d = _split_axis(plane, dz, OD, BLOCK)
             if COPY:
                 iw = w
                 ih = h
@@ -132,11 +143,12 @@ def _reflection_pad3d_flat(
                 ih = _reflect(h, TOP, H)
                 id_ = _reflect(d, FRONT, D)
             if DENSE:
+                nc = channel + dc
                 source_offset = (((nc * D + id_) * H + ih) * W + iw) * PACK
                 destination_offset = offset
             else:
-                n = nc // C
-                c = nc % C
+                batch, dn, c = _split_axis(channel, dc, C, BLOCK)
+                n = batch + dn
                 source_offset = (n * SN + c * SC + id_ * SD + ih * SH + iw * SW) * PACK
                 destination_offset = (
                     n * TN + c * TC + d * TD + h * TH + w * TW

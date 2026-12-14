@@ -265,3 +265,26 @@ def test_reflection_pad3d_ascend_wide(width, padding):
     pads = (*padding, 1, 2, 1, 0)
     expected = torch.ops.aten.reflection_pad3d(host, pads)
     utils.gems_assert_equal(flag_gems.reflection_pad3d(x, pads), expected)
+
+
+@pytest.mark.reflection_pad3d
+@pytest.mark.reflection_pad3d_out
+@pytest.mark.parametrize("use_out", [False, True])
+def test_reflection_pad3d_ascend_large_strided(use_out):
+    if flag_gems.vendor_name != "ascend":
+        pytest.skip("Ascend backend coverage")
+    # The flattened output crosses the exact integer range of float32.
+    host = torch.randn(1, 1, 257, 257, 271).transpose(-1, -2)
+    x = host.to(flag_gems.device)
+    assert x.stride() == host.stride()
+    padding = (1, 3, 2, 2, 1, 2)
+    expected = torch.ops.aten.reflection_pad3d(host, padding)
+    if use_out:
+        d, h, w = expected.shape[-3:]
+        out = torch.empty(1, 1, d, w, h, device=x.device).transpose(-1, -2)
+        actual = flag_gems.reflection_pad3d_out(x, padding, out)
+        assert actual is out
+    else:
+        actual = flag_gems.reflection_pad3d(x, padding)
+    utils.gems_assert_equal(actual, expected)
+    utils.gems_assert_equal(x, host)
