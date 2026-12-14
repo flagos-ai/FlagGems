@@ -282,7 +282,7 @@ def test_reduction_mean_fp64_cancellation(dim, keepdim):
     actual = flag_gems.mean_dim(x, dim, keepdim, dtype=dtype)
     _assert_ascend_fp64_mean(actual, expected, x.device)
 
-    with flag_gems.use_gems(include=["mean", "mean_dim"]):
+    with utils.scoped_reduction_registration("mean", "mean_dim"):
         assert {"mean", "mean.dim"}.issubset(flag_gems.all_registered_keys())
         actual = torch.ops.aten.mean.dim(x, dim, keepdim, dtype=dtype)
         if dim is None and not keepdim:
@@ -306,7 +306,8 @@ def test_reduction_mean_fp64_across_tiles():
     x = cpu.to(flag_gems.device).t()
     assert not x.is_contiguous()
     expected = torch.mean(cpu.t(), dim=-1, dtype=torch.float64)
-    with flag_gems.use_gems(include=["mean_dim"]):
+    with utils.scoped_reduction_registration("mean_dim"):
+        assert "mean.dim" in flag_gems.all_registered_keys()
         actual = torch.mean(x, dim=-1, dtype=torch.float64)
     _assert_ascend_fp64_mean(actual, expected, x.device)
 
@@ -320,6 +321,7 @@ def test_reduction_mean_fp64_scalar(dim):
     cpu = torch.tensor(2**30 + 1, dtype=torch.int32)
     x = cpu.to(flag_gems.device)
     expected = torch.ops.aten.mean.dim(cpu, dim, True, dtype=torch.float64)
-    with flag_gems.use_gems(include=["mean_dim"]):
+    with utils.scoped_reduction_registration("mean_dim"):
+        assert "mean.dim" in flag_gems.all_registered_keys()
         actual = torch.ops.aten.mean.dim(x, dim, True, dtype=torch.float64)
     _assert_ascend_fp64_mean(actual, expected, x.device)
