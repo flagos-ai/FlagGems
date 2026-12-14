@@ -248,12 +248,13 @@ def _convolution(input, weight, bias, params, *, out):
             if output is not None:
                 return output
         output = input.new_empty(shape)
-        bc = min(32, triton.next_power_of_2(ci))
         if flat:
-            bw = 4096
+            bw, bc = 4096, 1
             tiles = n * groups * triton.cdiv(co // groups, 2) * triton.cdiv(oh * ow, bw)
         else:
             bw = min(128, triton.next_power_of_2(ow))
+            # Bound the live FP32 accumulators, int64 offsets and masks in UB.
+            bc = min(32, 1024 // bw, triton.next_power_of_2(ci))
             tiles = n * co * oh * triton.cdiv(ow, bw)
         programs = min(tiles, properties.vector_core_num, _MAX_CORE_DIM)
         _conv_row_kernel[(programs,)](

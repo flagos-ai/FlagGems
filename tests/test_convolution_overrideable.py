@@ -248,15 +248,17 @@ def test_convolution_overrideable_strided_cube(
     flag_gems.vendor_name != "ascend", reason="Ascend launch grid regression"
 )
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
-def test_convolution_overrideable_split_launch(dtype, monkeypatch):
+@pytest.mark.parametrize("channels", [6, 33])
+def test_convolution_overrideable_split_launch(dtype, channels, monkeypatch):
     backend = importlib.import_module(flag_gems.convolution_overrideable.__module__)
     monkeypatch.setattr(backend, "_MAX_CORE_DIM", 3)
-    inp = torch.randn((2, 6, 385, 7), dtype=dtype, device=flag_gems.device).transpose(
-        -2, -1
-    )
-    weight = torch.randn((4, 6, 3, 3), dtype=dtype, device=flag_gems.device).transpose(
-        -2, -1
-    )
+    # Noncontiguous weights force the row path, including wide multi-tile reductions.
+    inp = torch.randn(
+        (2, channels, 385, 7), dtype=dtype, device=flag_gems.device
+    ).transpose(-2, -1)
+    weight = torch.randn(
+        (4, channels, 3, 3), dtype=dtype, device=flag_gems.device
+    ).transpose(-2, -1)
     bias = torch.randn(4, dtype=dtype, device=flag_gems.device)
     params = ([1, 1], [1, 1], [1, 1], False, [0, 0], 1)
     expected = _reference_convolution(
@@ -266,7 +268,7 @@ def test_convolution_overrideable_split_launch(dtype, monkeypatch):
         *params,
     ).to(dtype)
     actual = flag_gems.convolution_overrideable(inp, weight, bias, *params)
-    utils.gems_assert_close(actual, expected, dtype, reduce_dim=6 * 9)
+    utils.gems_assert_close(actual, expected, dtype, reduce_dim=channels * 9)
 
 
 @pytest.mark.convolution_overrideable
