@@ -375,7 +375,7 @@ def min_kernel_inner_batch(
 
 
 def min(inp):
-    logger.debug("GEMS_ENFLAME MIN")
+    logger.debug("GEMS_ENFLAME_GCU400 MIN")
 
     if torch.is_grad_enabled() and inp.requires_grad and inp.is_floating_point():
         return MinFunction.apply(inp)
@@ -617,7 +617,7 @@ def min_dim(inp, dim=None, keepdim=False):
                     BLOCK_K=BLOCK_K,
                     BLOCK_N=BLOCK_N,
                     num_stages=num_stages,
-                    num_warps=1,
+                    num_warps=2 if inp.dtype == torch.float32 else 1,
                 )
 
     out_index = out_index.to(torch.int64)

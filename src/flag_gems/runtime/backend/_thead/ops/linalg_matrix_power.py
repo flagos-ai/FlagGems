@@ -14,6 +14,7 @@ imported from the generic module.
 
 import contextlib
 import importlib
+import logging
 import os
 
 import torch
@@ -43,6 +44,8 @@ from flag_gems.ops.linalg_matrix_power import (
     _trsm_update_register,
 )
 from flag_gems.utils import libentry
+
+logger = logging.getLogger(__name__)
 
 # NB: bind the *module* explicitly - ``import flag_gems.ops.linalg_matrix_power
 # as _generic`` would resolve through the package attribute, which the
@@ -927,6 +930,7 @@ _generic._matmul = _mp_generic_matmul
 
 def linalg_matrix_power(A, n, *, out=None):
     """Public entry — the dispatch below plus the operator-local safety layer."""
+    logger.debug("GEMS_THEAD LINALG_MATRIX_POWER")
     with _mp_aabs_off():
         return _linalg_matrix_power(A, n, out=out)
 

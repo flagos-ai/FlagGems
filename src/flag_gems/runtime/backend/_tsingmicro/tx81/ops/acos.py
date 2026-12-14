@@ -33,6 +33,6 @@ def acos_kernel(x):
 
 
 def acos(x):
-    logger.debug("GEMS_TSINGMICRO ACOS")
+    logger.debug("GEMS_TSINGMICRO_TX81 ACOS")
     y = acos_kernel(x)
     return y

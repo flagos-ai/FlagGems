@@ -3119,7 +3119,7 @@ def convolution_backward(
     groups,
     output_mask,
 ):
-    logger.debug("GEMS_ENFLAME CONVOLUTION_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 CONVOLUTION_BACKWARD")
     return _convolution_backward_impl(
         grad_output,
         input,

@@ -135,7 +135,7 @@ def _launch_contiguous_kernel(grad_output, self, buffer, grad_input):
 
 
 def log_sigmoid_backward(grad_output, self, buffer):
-    logger.debug("GEMS_ENFLAME LOG_SIGMOID_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 LOG_SIGMOID_BACKWARD")
 
     if (
         buffer.shape == self.shape

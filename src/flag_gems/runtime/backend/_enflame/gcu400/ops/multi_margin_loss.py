@@ -331,7 +331,7 @@ def multi_margin_loss(
     weight=None,
     reduction=1,
 ) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME MULTI_MARGIN_LOSS")
+    logger.debug("GEMS_ENFLAME_GCU400 MULTI_MARGIN_LOSS")
     p = _normalize_p(p)
     reduction = _normalize_reduction(reduction)
     try:

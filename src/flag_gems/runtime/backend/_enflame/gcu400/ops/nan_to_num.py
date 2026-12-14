@@ -311,7 +311,7 @@ def _try_flat(A, nan, posinf, neginf, out=None):
 
 
 def nan_to_num(A, nan=None, posinf=None, neginf=None):
-    logger.debug("GEMS_ENFLAME NAN_TO_NUM")
+    logger.debug("GEMS_ENFLAME_GCU400 NAN_TO_NUM")
     if posinf is None:
         posinf = torch.finfo(A.dtype).max
     if neginf is None:
@@ -325,7 +325,7 @@ def nan_to_num(A, nan=None, posinf=None, neginf=None):
 
 
 def nan_to_num_(A, nan=None, posinf=None, neginf=None):
-    logger.debug("GEMS_ENFLAME NAN_TO_NUM_")
+    logger.debug("GEMS_ENFLAME_GCU400 NAN_TO_NUM_")
     if posinf is None:
         posinf = torch.finfo(A.dtype).max
     if neginf is None:

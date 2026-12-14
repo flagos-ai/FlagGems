@@ -145,7 +145,7 @@ def _flat_path_ok(A):
 
 
 def abs(A):
-    logger.debug("GEMS_ENFLAME ABS")
+    logger.debug("GEMS_ENFLAME_GCU400 ABS")
     # The tuned flat kernel is inference only: it cannot attach an autograd
     # node. Differentiable calls must go through the AbsFunction so the
     # result carries grad_fn and abs_backward receives the saved input.
@@ -161,7 +161,7 @@ def abs(A):
 
 
 def abs_(A):
-    logger.debug("GEMS_ENFLAME ABS_")
+    logger.debug("GEMS_ENFLAME_GCU400 ABS_")
     if not _flat_path_ok(A):
         from flag_gems.ops.abs import abs_ as _public
 

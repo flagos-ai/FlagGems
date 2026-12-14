@@ -140,7 +140,7 @@ def _out_dtype(input):
 
 
 def arccosh(A):
-    logger.debug("GEMS_ENFLAME ARCCOSH")
+    logger.debug("GEMS_ENFLAME_GCU400 ARCCOSH")
     x = A if A.is_contiguous() else A.contiguous()
     out = torch.empty(x.shape, dtype=_out_dtype(x), device=x.device)
     _launch(x, out)
