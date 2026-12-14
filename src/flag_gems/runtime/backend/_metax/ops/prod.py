@@ -69,7 +69,11 @@ def prod(inp, *, dtype=None):
         return complex_reduction(inp, None, False, dtype=dtype, operation="prod")
     # MetaX's fast tree uses FP32 accumulators. Integer products and
     # explicit casts need the shared kernels' convert-before-reduce semantics.
-    if not inp.is_floating_point() or (dtype is not None and dtype != inp.dtype):
+    if (
+        inp.numel() == 0
+        or not inp.is_floating_point()
+        or (dtype is not None and dtype != inp.dtype)
+    ):
         from flag_gems.ops.prod import prod as typed_prod
 
         return typed_prod(inp, dtype=dtype)
@@ -149,7 +153,12 @@ def prod_dim(inp, dim=None, keepdim=False, *, dtype=None):
         if len(dims) != 1:
             raise RuntimeError("prod.dim expects one dimension")
         return complex_reduction(inp, dims[0], keepdim, dtype=dtype, operation="prod")
-    if not inp.is_floating_point() or (dtype is not None and dtype != inp.dtype):
+    # Resolve empty axes before dividing by M and N to build the grid.
+    if (
+        inp.numel() == 0
+        or not inp.is_floating_point()
+        or (dtype is not None and dtype != inp.dtype)
+    ):
         from flag_gems.ops.prod import prod_dim as typed_prod_dim
 
         return typed_prod_dim(inp, dim, keepdim, dtype=dtype)
