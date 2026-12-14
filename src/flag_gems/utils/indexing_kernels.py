@@ -221,8 +221,13 @@ def launch_index(base, axes, indices, other, mode="gather", negative=True):
     if kunlun:
         _check_kunlun_indices(base, axes, indices, negative)
     if base.device.type == "npu" and mode in ("put", "add") and not any(other.stride()):
-        # Read a broadcast scalar once instead of issuing a zero-stride gather.
-        mode += "_scalar"
+        if n <= 256:
+            # Give a partial scatter tile a dense vector, not a scalar load
+            # attached to an indirect store. Keep the value on device.
+            other = other.contiguous()
+        else:
+            # Larger broadcasts stay O(1) in auxiliary storage.
+            mode += "_scalar"
     kernel = _index_kernel(base.ndim, tuple(axes), rank, mode, negative, kunlun=kunlun)
     args = [
         base,
