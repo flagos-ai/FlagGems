@@ -920,6 +920,9 @@ def _install_reference_shims():
                 return overload(*args, **kwargs)
 
             _safe_overload._flaggems_gcu_quantize_ref = True
+            tags = getattr(overload, "tags", None)
+            if tags is not None:
+                _safe_overload.tags = tags
             return _safe_overload
 
         try:

@@ -25,6 +25,7 @@ logger = logging.getLogger(__name__)
 
 from flag_gems.ops.addmm import addmm  # noqa: E402
 from flag_gems.runtime.backend._enflame.gcu400.ops.addmm import (  # noqa: E402
+    _fit_dsm_budget,
     _select_addmm_config,
     addmm_kernel,
 )
@@ -43,7 +44,7 @@ def _select_addmm_inplace_config(M, N, K, dtype):
     if K <= 64 or M <= 64 or N <= 64:
         return _select_addmm_config(M, N, K, dtype)
     if dtype != torch.float32 and M <= 512 and N <= 512 and K <= 512:
-        return 64, 128, 512, 2, 2
+        return _fit_dsm_budget(64, 128, 512, 2, 2, dtype)
     return _select_addmm_config(M, N, K, dtype)
 
 

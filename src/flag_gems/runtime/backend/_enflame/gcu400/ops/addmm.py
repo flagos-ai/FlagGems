@@ -26,6 +26,31 @@ logger = logging.getLogger(__name__)
 
 GCU_MAX_GRID_Y = 255
 
+# Two programs share one SIP's DSM; a larger live tile is silently corrupted once the grid
+# needs more than one wave of programs.
+_DSM_BUDGET_BYTES = {2: 224 * 1024, 4: 128 * 1024}
+
+
+def _fit_dsm_budget(block_m, block_n, block_k, num_warps, num_stages, dtype):
+    """Shrink the K tile (then M) until one program fits the per-SIP DSM budget."""
+    elem_bytes = 4 if dtype == torch.float32 else 2
+    budget = _DSM_BUDGET_BYTES.get(elem_bytes)
+    if budget is None:
+        return block_m, block_n, block_k, num_warps, num_stages
+    while (
+        block_m * block_n * 4
+        + num_stages * (block_m * block_k + block_k * block_n) * elem_bytes
+        > budget
+    ):
+        if block_k > 64:
+            block_k //= 2
+        elif block_m > 16:
+            block_m //= 2
+        else:
+            break
+    return block_m, block_n, block_k, num_warps, num_stages
+
+
 # Reusable empty context: when the device already matches, it replaces the construction/destruction overhead of
 # torch_device_fn.device(...)
 _NULL_CONTEXT = nullcontext()
@@ -92,7 +117,7 @@ def _select_addmm_config(M, N, K, dtype):
         block_n = triton.cdiv(N, GCU_MAX_GRID_Y)
         block_n = max(triton.next_power_of_2(block_n), 16)
 
-    return block_m, block_n, block_k, num_warps, num_stages
+    return _fit_dsm_budget(block_m, block_n, block_k, num_warps, num_stages, dtype)
 
 
 def _classify_bias(bias, m, n):

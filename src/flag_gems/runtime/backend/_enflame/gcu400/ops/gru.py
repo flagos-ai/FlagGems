@@ -1471,6 +1471,9 @@ def _gru_ref_guard(call):
             )
 
     guarded._flaggems_gcu_gru_ref_guard = True
+    tags = getattr(call, "tags", None)
+    if tags is not None:
+        guarded.tags = tags
     return guarded
 
 

@@ -267,6 +267,10 @@ def cat_out(
 ) -> torch.Tensor:
     logger.debug("GEMS_ENFLAME CAT_OUT")
     A = list(A)
+    from flag_gems.ops.cat import _needs_graph_op
+
+    if _needs_graph_op(A, out):
+        return torch.ops.flag_gems._cat_out_graph_v1.default(A, dim, out)
     from .cat__opt import try_fast_cat_out as _try_fast_cat_out
 
     if _try_fast_cat_out(A, dim, out):
@@ -439,6 +443,10 @@ def cat(
     A: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]], dim: int = 0
 ) -> torch.Tensor:
     tensors = tuple(A)
+    from flag_gems.ops.cat import _cat_graph, _needs_graph_op
+
+    if _needs_graph_op(tensors):
+        return _cat_graph(list(tensors), dim)
     if torch.is_grad_enabled() and any(x.requires_grad for x in tensors):
         return CatFunction.apply(dim, *tensors)
     return _cat_forward(tensors, dim)

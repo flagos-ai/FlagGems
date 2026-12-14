@@ -227,6 +227,10 @@ def max(inp):
         inp = inp.contiguous()
     M = inp.numel()
     dtype = inp.dtype
+    # A single-warp int64 reduction links the tops_redmax_v1/v2_si64 builtin
+    # into an ICALL relocation the GCU400 toolchain cannot resolve, so the
+    # int64 dtype launches four warps.
+    num_warps = 4 if dtype == torch.int64 else 1
 
     if M <= 10 * 1024 * 1024:
         bsize = 16384
@@ -236,9 +240,9 @@ def max(inp):
         out = torch.empty([], dtype=dtype, device=inp.device)
         with torch_device_fn.device(inp.device):
             max_kernel_1_grid[(num_programs,)](
-                inp, mid, M, BLOCK_SIZE=bsize, num_warps=1
+                inp, mid, M, BLOCK_SIZE=bsize, num_warps=num_warps
             )
-            max_kernel_2[(1,)](mid, out, num_programs, block_mid, num_warps=1)
+            max_kernel_2[(1,)](mid, out, num_programs, block_mid, num_warps=num_warps)
     else:
         block_size = triton.next_power_of_2(math.ceil(math.sqrt(M)))
         mid_size = triton.cdiv(M, block_size)
@@ -246,8 +250,10 @@ def max(inp):
         mid = torch.empty((mid_size,), dtype=dtype, device=inp.device)
         out = torch.empty([], dtype=dtype, device=inp.device)
         with torch_device_fn.device(inp.device):
-            max_kernel_1_simple[(mid_size, 1, 1)](inp, mid, M, block_size, num_warps=1)
-            max_kernel_2[(1, 1, 1)](mid, out, mid_size, block_mid, num_warps=1)
+            max_kernel_1_simple[(mid_size, 1, 1)](
+                inp, mid, M, block_size, num_warps=num_warps
+            )
+            max_kernel_2[(1, 1, 1)](mid, out, mid_size, block_mid, num_warps=num_warps)
     return out
 
 

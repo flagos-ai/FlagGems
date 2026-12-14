@@ -161,8 +161,16 @@ def histc(inp, bins=100, min=0, max=0):
     min_val = float(min)
     max_val = float(max)
     if min_val == 0 and max_val == 0:
-        min_val = float(inp.min().item())
-        max_val = float(inp.max().item())
+        if inp.dtype == torch.uint8:
+            # aten max/min has no Byte (uint8) lowering on this backend; use the Triton aminmax reduction.
+            from .aminmax import aminmax as _aminmax
+
+            ext_min, ext_max = _aminmax(inp)
+            min_val = float(ext_min.item())
+            max_val = float(ext_max.item())
+        else:
+            min_val = float(inp.min().item())
+            max_val = float(inp.max().item())
 
     if min_val == max_val:
         out = torch.zeros(bins, dtype=inp.dtype, device=inp.device)
@@ -170,10 +178,10 @@ def histc(inp, bins=100, min=0, max=0):
         out[0] = count
         return out
 
-    out = torch.zeros(bins, dtype=inp.dtype, device=inp.device)
+    out = torch.zeros(bins, dtype=torch.float32, device=inp.device)
     N = inp.numel()
     if N == 0:
-        return out
+        return out.to(inp.dtype)
 
     NBINS = _next_pow2(bins + 1)
     if 16 <= NBINS <= 128 and N > _DOT_MIN_N:
@@ -227,4 +235,4 @@ def histc(inp, bins=100, min=0, max=0):
                 BLOCK=BLOCK,
                 num_warps=4,
             )
-    return out
+    return out.to(inp.dtype)

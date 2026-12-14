@@ -1759,12 +1759,3 @@ def scaled_dot_product_efficient_attention_backward(
         dBias = None
 
     return dQ_bhsd, dK_bhsd, dV_bhsd, dBias
-
-
-# Bind the backend specialization into the common ops namespace so benchmark flag_gems.ops.* calls also use this
-# implementation
-import flag_gems.ops as _generic_ops  # noqa: E402
-
-_generic_ops.scaled_dot_product_efficient_attention_backward = (
-    scaled_dot_product_efficient_attention_backward
-)

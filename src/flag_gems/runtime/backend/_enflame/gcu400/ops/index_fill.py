@@ -18,6 +18,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.full import full
+from flag_gems.ops.index_select import index_select
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
@@ -501,6 +503,43 @@ def _prepare_tensor_value(inp, value):
     return True, value
 
 
+class IndexFillOpFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, dim, index, value):
+        ctx.dim = dim
+        ctx.index = index
+        ctx.value_is_tensor = isinstance(value, torch.Tensor)
+        ctx.save_for_backward(index)
+        return _index_fill_forward(inp, dim, index, value)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (index,) = ctx.saved_tensors
+        grad_input, grad_value = index_fill_backward(
+            grad_output, ctx.dim, index, ctx.value_is_tensor
+        )
+        return grad_input, None, None, grad_value
+
+
+def index_fill_backward(grad_output, dim, index, value_is_tensor):
+    """Backward of ``index_fill``.
+
+    The filled positions are cut out of the ``inp`` gradient, and the ``value``
+    gradient sums the output gradient over the filled positions.
+    """
+    logger.debug("GEMS_ENFLAME INDEX_FILL_BACKWARD")
+    if index.numel() == 0:
+        grad_value = None
+        if value_is_tensor:
+            grad_value = full((), 0, dtype=grad_output.dtype, device=grad_output.device)
+        return grad_output, grad_value
+    grad_input = index_fill(grad_output, dim, index, 0)
+    grad_value = None
+    if value_is_tensor:
+        grad_value = index_select(grad_output, dim, index).sum()
+    return grad_input, grad_value
+
+
 def _index_fill_copy_launch(out, inp):
     # Adaptive flat-copy block: gcu400 needs 8K-32K-wide blocks to stream near
     # peak (1024-wide blocks plateau at ~80 GB/s); the block is additionally
@@ -514,7 +553,7 @@ def _index_fill_copy_launch(out, inp):
     index_fill_copy_kernel[grid](out, inp, n, BLOCK_SIZE=block, num_warps=4)
 
 
-def index_fill(inp, dim, index, value):
+def _index_fill_forward(inp, dim, index, value):
     # Entry for both `index_fill.int_Scalar` and `index_fill.int_Tensor`: the
     # dispatcher routes by value type, so a 0-dimensional tensor value arrives
     # as a Tensor and a plain number as a Python scalar.
@@ -536,6 +575,11 @@ def index_fill(inp, dim, index, value):
         return _index_fill_impl(out, dim, index, value, value_is_tensor)
     out = _native_clone(inp)
     return _index_fill_impl(out, dim, index, value, value_is_tensor)
+
+
+def index_fill(inp, dim, index, value):
+    # Functional entry; the autograd.Function supplies the inp/value backward.
+    return IndexFillOpFunction.apply(inp, dim, index, value)
 
 
 def index_fill_(inp, dim, index, value):

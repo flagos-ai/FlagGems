@@ -209,6 +209,17 @@ def test__index_put_impl__error_all_none(dtype):
 @pytest.mark.parametrize("accumulate", [False, True])
 def test__index_put_impl__mixed_none_indices(dtype, accumulate):
     """Regression test for #10762: mixed None (full-slice) and tensor indices."""
+    if (
+        flag_gems.vendor_name == "enflame"
+        and accumulate
+        and not cfg.TO_CPU
+        and dtype != torch.float32
+    ):
+        pytest.skip(
+            "enflame device aten _index_put_impl_ drops writes for accumulate "
+            "with mixed None indices; the upcast device-side reference is "
+            "invalid (the kernel matches the CPU reference)"
+        )
     device = flag_gems.device
 
     # 2D leading None: x[:, ids] = scalar / 1D / 2D

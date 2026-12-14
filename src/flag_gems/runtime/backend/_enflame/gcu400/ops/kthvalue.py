@@ -22,7 +22,6 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime  # noqa: F401
-from flag_gems.ops.topk import topk as gems_topk
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
@@ -329,6 +328,128 @@ def _launch_kpass_selection(inp, k, out_shape):
     return y_vals.reshape(out_shape), y_idx.reshape(out_shape)
 
 
+# Per-pass tile for rank selection: rows are scanned tile by tile so DSM never
+# holds a whole-row tile.
+_KTH_RANK_BLOCK = 4096
+
+
+@triton.jit
+def _sortable_hi_lo(xv):
+    # Sortable unsigned key (same order as _to_key) as two 16-bit words so the
+    # scalar midpoint below cannot overflow int32.
+    bits = xv.to(tl.float32).to(tl.int32, bitcast=True)
+    neg = bits < 0
+    nb = ~bits
+    nhi = tl.where(neg, (nb >> 16) & 0xFFFF, (bits >> 16) + 32768)
+    nlo = tl.where(neg, nb & 0xFFFF, bits & 0xFFFF)
+    return nhi, nlo
+
+
+@libentry()
+@triton.jit
+def kthvalue_rank_select_kernel(
+    X,
+    Yv,
+    Yi,
+    stride_xm,
+    n_rows,
+    n_cols,
+    K,
+    BLOCK: tl.constexpr,
+    INT64_IDX: tl.constexpr,
+):
+    # Bounded-memory k-th selection: binary-search the 16-bit high then low key
+    # word in row-wide [BLOCK] passes, so DSM stays flat for any row width.
+    pid = tl.program_id(0)
+    nprog = tl.num_programs(0)
+    offs = tl.arange(0, BLOCK)
+    row = pid
+    while row < n_rows:
+        row_ptr = X + row * stride_xm
+        blo = 0
+        bhi = 65535
+        for _b in tl.range(0, 16):
+            mid = (blo + bhi) >> 1
+            cnt_hi = 0
+            for start in tl.range(0, n_cols, BLOCK):
+                c = start + offs
+                live = c < n_cols
+                khi, _klo = _sortable_hi_lo(tl.load(row_ptr + c, mask=live, other=0.0))
+                cnt_hi += tl.sum(((khi <= mid) & live).to(tl.int32), axis=0)
+            low_half = cnt_hi >= K
+            bhi = tl.where(low_half, mid, bhi)
+            blo = tl.where(low_half, blo, mid + 1)
+        key_hi = blo
+        cnt_lt = 0
+        for start in tl.range(0, n_cols, BLOCK):
+            c = start + offs
+            live = c < n_cols
+            khi, _klo = _sortable_hi_lo(tl.load(row_ptr + c, mask=live, other=0.0))
+            cnt_lt += tl.sum(((khi < key_hi) & live).to(tl.int32), axis=0)
+        rank = K - cnt_lt
+        blo2 = 0
+        bhi2 = 65535
+        for _b2 in tl.range(0, 16):
+            mid2 = (blo2 + bhi2) >> 1
+            cnt_hilo = 0
+            for start in tl.range(0, n_cols, BLOCK):
+                c = start + offs
+                live = c < n_cols
+                khi, klo = _sortable_hi_lo(tl.load(row_ptr + c, mask=live, other=0.0))
+                cnt_hilo += tl.sum(
+                    ((khi == key_hi) & (klo <= mid2) & live).to(tl.int32), axis=0
+                )
+            low_half2 = cnt_hilo >= rank
+            bhi2 = tl.where(low_half2, mid2, bhi2)
+            blo2 = tl.where(low_half2, blo2, mid2 + 1)
+        key_lo = blo2
+        # Reconstruct the exact float bit pattern from the two key words.
+        pos_bits = ((key_hi - 32768) << 16) | key_lo
+        neg_bits = ~((key_hi << 16) | key_lo)
+        bits = tl.where(key_hi >= 32768, pos_bits, neg_bits)
+        vk = bits.to(tl.float32, bitcast=True)
+        # Leftmost column holding that key: torch's ascending-index tie break.
+        best = n_cols
+        for start in tl.range(0, n_cols, BLOCK):
+            c = start + offs
+            live = c < n_cols
+            t_hi, t_lo = _sortable_hi_lo(tl.load(row_ptr + c, mask=live, other=0.0))
+            match = live & (t_hi == key_hi) & (t_lo == key_lo)
+            best = tl.minimum(best, tl.min(tl.where(match, c, n_cols), axis=0))
+        tl.store(Yv + row, vk)
+        if INT64_IDX:
+            tl.store(Yi + row, best.to(tl.int64))
+        else:
+            tl.store(Yi.to(tl.pointer_type(tl.int32)) + row, best)
+        row += nprog
+
+
+def _launch_rank_select(inp, k, out_shape):
+    n_rows = inp.numel() // inp.shape[-1]
+    n_cols = inp.shape[-1]
+    x_2d = inp.reshape(n_rows, n_cols)
+    y_vals = torch.empty((n_rows,), device=inp.device, dtype=torch.float32)
+    y_idx = torch.empty((n_rows,), device=inp.device, dtype=torch.int64)
+    int64_idx = _gcu_int64_indices()
+    with torch_device_fn.device(inp.device):
+        _launch_with_toolchain_retry(
+            lambda: kthvalue_rank_select_kernel[(min(n_rows, _MAX_GRID_X),)](
+                x_2d,
+                y_vals,
+                y_idx,
+                x_2d.stride(0),
+                n_rows,
+                n_cols,
+                k,
+                BLOCK=_KTH_RANK_BLOCK,
+                INT64_IDX=int64_idx,
+                num_warps=4,
+                num_stages=1,
+            )
+        )
+    return y_vals.reshape(out_shape), y_idx.reshape(out_shape)
+
+
 def kthvalue(inp, k, dim=-1, keepdim=False):
     """
     Returns the kth smallest elements and their indices along the given dimension.
@@ -336,9 +457,10 @@ def kthvalue(inp, k, dim=-1, keepdim=False):
     The fast path runs one k-pass selection kernel (k unrolled min reductions
     per row, mirror of the gcu400 topk small-K path in the ascending
     direction). Rows wider than the register-file budget go through a
-    chunk/merge pair of the same primitive. Exotic cases (k > 16, or merge
-    candidates beyond the register budget) fall back to the generic topk
-    composition.
+    chunk/merge pair of the same primitive. Large k (k > 16, or long rows whose
+    per-chunk candidates exceed the register budget) uses a bounded-memory
+    rank-selection kernel that binary-searches the float key in row-wide passes
+    instead of materializing a whole-row topk tile.
     """
     logger.debug("GEMS_ENFLAME KTHVALUE")
 
@@ -400,60 +522,34 @@ def kthvalue(inp, k, dim=-1, keepdim=False):
     n_cols = inp.shape[-1]
     chunk_num = triton.cdiv(n_cols, _KTH_CHUNK)
 
+    out_shape = list(inp.shape[:-1])
     if k <= _KTH_MAX_K and (n_cols <= _KTH_MAX_COLS or chunk_num * k <= _KTH_MAX_COLS):
-        out_shape = list(inp.shape[:-1])
         values_kth, indices_kth = _launch_kpass_selection(inp, k, out_shape)
-        if need_transpose:
-            # Transpose back: unsqueeze the reduced axis, apply the inverse
-            # permutation (the swap is its own inverse), then drop the axis
-            # unless keepdim.
-            inv_perm = list(range(ndim))
-            inv_perm[dim] = ndim - 1
-            inv_perm[-1] = dim
-
-            values = values_kth.unsqueeze(-1).permute(inv_perm)
-            indices = indices_kth.unsqueeze(-1).permute(inv_perm)
-
-            if not keepdim:
-                values = values.squeeze(dim)
-                indices = indices.squeeze(dim)
-        elif keepdim:
-            values = values_kth.unsqueeze(-1)
-            indices = indices_kth.unsqueeze(-1)
-        else:
-            values = values_kth
-            indices = indices_kth
     else:
-        # Fallback for the exotic cases: generic topk composition (k smallest
-        # sorted ascending), then take the k-th element.
-        values, indices = gems_topk(inp, k, dim=-1, largest=False, sorted=True)
+        # Large-k / long-row: rank selection, since a whole-row topk tile
+        # would overflow DSM here.
+        values_kth, indices_kth = _launch_rank_select(inp, k, out_shape)
 
-        slice_idx = k - 1
-        if k == 1:
-            values_kth = values
-            indices_kth = indices
-        else:
-            values_kth = values[..., slice_idx : slice_idx + 1]
-            indices_kth = indices[..., slice_idx : slice_idx + 1]
+    if need_transpose:
+        # Transpose back: unsqueeze the reduced axis, apply the inverse
+        # permutation (the swap is its own inverse), then drop the axis
+        # unless keepdim.
+        inv_perm = list(range(ndim))
+        inv_perm[dim] = ndim - 1
+        inv_perm[-1] = dim
 
-        if need_transpose:
-            inv_perm = list(range(ndim))
-            inv_perm[dim] = ndim - 1
-            inv_perm[-1] = dim
+        values = values_kth.unsqueeze(-1).permute(inv_perm)
+        indices = indices_kth.unsqueeze(-1).permute(inv_perm)
 
-            values = values_kth.permute(inv_perm)
-            indices = indices_kth.permute(inv_perm)
-
-            if not keepdim:
-                values = values.squeeze(dim)
-                indices = indices.squeeze(dim)
-        else:
-            if not keepdim:
-                values = values_kth.squeeze(-1)
-                indices = indices_kth.squeeze(-1)
-            else:
-                values = values_kth
-                indices = indices_kth
+        if not keepdim:
+            values = values.squeeze(dim)
+            indices = indices.squeeze(dim)
+    elif keepdim:
+        values = values_kth.unsqueeze(-1)
+        indices = indices_kth.unsqueeze(-1)
+    else:
+        values = values_kth
+        indices = indices_kth
 
     if original_dtype is not torch.float32:
         values = values.to(original_dtype)

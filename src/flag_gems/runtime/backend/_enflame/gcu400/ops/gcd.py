@@ -182,7 +182,7 @@ def _kernel_meta(dtype):
         return gcd_kernel_i64, 256, 4, 4
     if dtype == torch.int32:
         return gcd_kernel_i32, 4096, 4, 32
-    if dtype in (torch.int8, torch.int16):
+    if dtype in (torch.int8, torch.int16, torch.uint8):
         return gcd_kernel_narrow, 4096, 8, 8
     raise TypeError(f"unsupported dtype for gcd: {dtype}")
 

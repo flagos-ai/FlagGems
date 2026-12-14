@@ -43,12 +43,14 @@ task partitioning.
 
 import builtins
 import logging
+import math
 from functools import reduce as _reduce
 
 import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.prod import linear_offset, reduction_plan
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
@@ -670,7 +672,207 @@ def _normalize_dtype(inp, dtype):
     return inp, dtype
 
 
-def prod(inp, *, dtype=None):
+@libentry()
+@triton.jit(do_not_specialize=["N"])
+def prod_bwd_count_zeros_kernel(
+    X,
+    ZC,
+    N,
+    OSH: tl.constexpr,
+    XOS: tl.constexpr,
+    RSH: tl.constexpr,
+    XRS: tl.constexpr,
+    B: tl.constexpr,
+):
+    """Count zero elements per reduction row; the backward derivative path depends on it."""
+    row = tl.program_id(0)
+    xb = linear_offset(row, OSH, XOS)
+    idx = tl.arange(0, B)
+    acc = tl.zeros([B], tl.int32)
+    num_tile = (N + B - 1) // B
+    for t in tl.range(0, num_tile):
+        col = t * B + idx
+        m = col < N
+        x = tl.load(X + xb + linear_offset(col, RSH, XRS), mask=m, other=1.0)
+        acc += tl.where(m & (x == 0), 1, 0).to(tl.int32)
+    tl.store(ZC + row, tl.sum(acc, 0))
+
+
+@libentry()
+@triton.jit(do_not_specialize=["N"])
+def prod_bwd_ratio_kernel(
+    X,
+    G,
+    Y,
+    ZC,
+    OUT,
+    N,
+    OSH: tl.constexpr,
+    XOS: tl.constexpr,
+    OOS: tl.constexpr,
+    RSH: tl.constexpr,
+    XRS: tl.constexpr,
+    ORS: tl.constexpr,
+    GOS: tl.constexpr,
+    B: tl.constexpr,
+):
+    """No-zero rows: derivative is grad * result / x.
+
+    X is indexed with its own strides (input may be non-contiguous) while OUT is a fresh
+    contiguous buffer, so the two require separate offset maps.
+    """
+    tile = tl.program_id(0)
+    row = tl.program_id(1)
+    if tl.load(ZC + row) == 0:
+        xb = linear_offset(row, OSH, XOS)
+        ob = linear_offset(row, OSH, OOS)
+        g = tl.load(G + linear_offset(row, OSH, GOS)).to(tl.float32)
+        y = tl.load(Y + row).to(tl.float32)
+        col = tile * B + tl.arange(0, B)
+        m = col < N
+        xoff = xb + linear_offset(col, RSH, XRS)
+        ooff = ob + linear_offset(col, RSH, ORS)
+        x = tl.load(X + xoff, mask=m, other=1.0).to(tl.float32)
+        val = g * y / x
+        tl.store(OUT + ooff, val.to(OUT.dtype.element_ty), mask=m)
+
+
+@libentry()
+@triton.jit(do_not_specialize=["N"])
+def prod_bwd_zero_kernel(
+    X,
+    G,
+    Y,
+    ZC,
+    OUT,
+    PREF,
+    N,
+    OSH: tl.constexpr,
+    XOS: tl.constexpr,
+    OOS: tl.constexpr,
+    RSH: tl.constexpr,
+    XRS: tl.constexpr,
+    ORS: tl.constexpr,
+    GOS: tl.constexpr,
+    GLOBAL: tl.constexpr,
+    B: tl.constexpr,
+):
+    """Rows containing zeros: derivative is the product of the other elements per position.
+
+    Global prod (dim=None) zeroes the whole row when two or more zeros are present, matching
+    the ATen global prod_backward contract; the per-dim path keeps the naive other-product.
+    """
+    row = tl.program_id(0)
+    zc = tl.load(ZC + row)
+    if zc == 0:
+        return
+    xb = linear_offset(row, OSH, XOS)
+    ob = linear_offset(row, OSH, OOS)
+    if GLOBAL and zc > 1:
+        idx = tl.arange(0, B)
+        num_tile = (N + B - 1) // B
+        for t in tl.range(0, num_tile):
+            col = t * B + idx
+            m = col < N
+            ooff = ob + linear_offset(col, RSH, ORS)
+            tl.store(
+                OUT + ooff, tl.zeros([B], tl.float32).to(OUT.dtype.element_ty), mask=m
+            )
+        return
+    g = tl.load(G + linear_offset(row, OSH, GOS)).to(tl.float32)
+    run = 1.0
+    for i in tl.range(0, N):
+        x = tl.load(X + xb + linear_offset(i, RSH, XRS)).to(tl.float32)
+        tl.store(PREF + row * N + i, run)
+        run = run * x
+    run = 1.0
+    for i in tl.range(0, N):
+        c = N - 1 - i
+        x = tl.load(X + xb + linear_offset(c, RSH, XRS)).to(tl.float32)
+        pre = tl.load(PREF + row * N + c)
+        ooff = ob + linear_offset(c, RSH, ORS)
+        tl.store(OUT + ooff, (g * pre * run).to(OUT.dtype.element_ty))
+        run = run * x
+
+
+def _prod_backward(x, grad, y, dim, keepdim):
+    shape = tuple(x.shape)
+    if x.numel() == 0:
+        return torch.empty(shape, dtype=x.dtype, device=x.device)
+
+    dims, outer, osh, rsh, ostr, rstr = reduction_plan(x, dim)
+    rows = math.prod(osh)
+    n = math.prod(rsh)
+    strides = []
+    stride = 1
+    for size in reversed(shape):
+        strides.append(stride)
+        stride *= size
+    strides = tuple(reversed(strides))
+    oos = tuple(strides[i] for i in outer)
+    ors = tuple(strides[i] for i in dims)
+    if keepdim:
+        gos = tuple(grad.stride(i) for i in outer)
+    else:
+        gos = tuple(grad.stride(i) for i in range(len(outer)))
+
+    dx = torch.empty(shape, dtype=x.dtype, device=x.device)
+    zc = torch.empty((rows,), dtype=torch.int32, device=x.device)
+    pref = torch.empty((rows * n,), dtype=torch.float32, device=x.device)
+    block = triton.next_power_of_2(_min(_max(n, 1), 4096))
+    global_prod = dim is None
+    with torch_device_fn.device(x.device):
+        prod_bwd_count_zeros_kernel[(rows,)](x, zc, n, osh, ostr, rsh, rstr, block)
+        prod_bwd_ratio_kernel[(triton.cdiv(n, block), rows)](
+            x, grad, y, zc, dx, n, osh, ostr, oos, rsh, rstr, ors, gos, block
+        )
+        prod_bwd_zero_kernel[(rows,)](
+            x,
+            grad,
+            y,
+            zc,
+            dx,
+            pref,
+            n,
+            osh,
+            ostr,
+            oos,
+            rsh,
+            rstr,
+            ors,
+            gos,
+            global_prod,
+            block,
+        )
+    return dx
+
+
+class _ProdFunction(torch.autograd.Function):
+
+    @staticmethod
+    def forward(ctx, x, dim, keepdim, dtype):
+        if dtype is not None and dtype != x.dtype:
+            from flag_gems.ops.to import to_copy
+
+            working = to_copy(x, dtype=dtype)
+        else:
+            working = x
+        if dim is None:
+            y = _prod_raw(working)
+        else:
+            y = _prod_dim_raw(working, dim, keepdim)
+        ctx.save_for_backward(x, y)
+        ctx.dim = dim
+        ctx.keepdim = keepdim
+        return y
+
+    @staticmethod
+    def backward(ctx, grad):
+        x, y = ctx.saved_tensors
+        return (_prod_backward(x, grad, y, ctx.dim, ctx.keepdim), None, None, None)
+
+
+def _prod_raw(inp, *, dtype=None):
     logger.debug("GEMS_ENFLAME PROD")
 
     inp, dtype = _normalize_dtype(inp, dtype)
@@ -686,7 +888,13 @@ def prod(inp, *, dtype=None):
     return out
 
 
-def prod_dim(inp, dim=None, keepdim=False, *, dtype=None):
+def prod(inp, *, dtype=None):
+    if inp.requires_grad and inp.is_floating_point():
+        return _ProdFunction.apply(inp, None, False, dtype)
+    return _prod_raw(inp, dtype=dtype)
+
+
+def _prod_dim_raw(inp, dim=None, keepdim=False, *, dtype=None):
     logger.debug("GEMS_ENFLAME PROD_DIM")
 
     if not (-inp.ndim <= dim < inp.ndim):
@@ -723,3 +931,9 @@ def prod_dim(inp, dim=None, keepdim=False, *, dtype=None):
     if not keepdim:
         out = torch.squeeze(out, d)
     return out
+
+
+def prod_dim(inp, dim=None, keepdim=False, *, dtype=None):
+    if inp.requires_grad and inp.is_floating_point():
+        return _ProdFunction.apply(inp, dim, keepdim, dtype)
+    return _prod_dim_raw(inp, dim, keepdim, dtype=dtype)
