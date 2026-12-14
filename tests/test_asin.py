@@ -378,6 +378,11 @@ def test_asin_backward_matches_aten_rounding(dtype):
 
 @pytest.mark.asin_backward
 def test_asin_backward_single_kernel():
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame GCU torch.profiler reports no device kernel events "
+            "(device_time_total is always 0), so the launch-count check cannot run"
+        )
     from torch.profiler import ProfilerActivity, profile
 
     x = torch.rand((64, 512), device=flag_gems.device) * 1.8 - 0.9

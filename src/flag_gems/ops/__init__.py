@@ -477,6 +477,7 @@ from flag_gems.ops._unpack_dual import _unpack_dual
 from flag_gems.ops._unsafe_masked_index import _unsafe_masked_index
 from flag_gems.ops._unsafe_masked_index_put_accumulate import (
     _unsafe_masked_index_put_accumulate,
+    unsafe_masked_index_put_accumulate_backward,
 )
 from flag_gems.ops._upsample_bilinear2d_aa import _upsample_bilinear2d_aa
 from flag_gems.ops._upsample_bilinear2d_aa_backward import (
@@ -1154,17 +1155,19 @@ from flag_gems.ops.linalg_eigvals import linalg_eigvals, linalg_eigvals_out
 from flag_gems.ops.linalg_eigvalsh import linalg_eigvalsh, linalg_eigvalsh_out
 from flag_gems.ops.linalg_householder_product import linalg_householder_product
 from flag_gems.ops.linalg_inv import linalg_inv
-from flag_gems.ops.linalg_inv_ex import linalg_inv_ex
+from flag_gems.ops.linalg_inv_ex import linalg_inv_ex, linalg_inv_ex_backward
 from flag_gems.ops.linalg_ldl_factor import ldl_factor
 from flag_gems.ops.linalg_ldl_solve import linalg_ldl_solve
 from flag_gems.ops.linalg_lstsq import linalg_lstsq
 from flag_gems.ops.linalg_lu import linalg_lu, linalg_lu_out
+from flag_gems.ops.linalg_lu_backward import linalg_lu_backward
 from flag_gems.ops.linalg_lu_factor import linalg_lu_factor, linalg_lu_factor_out
 from flag_gems.ops.linalg_lu_factor_ex import (
     linalg_lu_factor_ex,
+    linalg_lu_factor_ex_backward,
     linalg_lu_factor_ex_out,
 )
-from flag_gems.ops.linalg_lu_solve import linalg_lu_solve
+from flag_gems.ops.linalg_lu_solve import linalg_lu_solve, linalg_lu_solve_backward
 from flag_gems.ops.linalg_matmul import linalg_matmul
 from flag_gems.ops.linalg_matrix_exp import linalg_matrix_exp, linalg_matrix_exp_out
 from flag_gems.ops.linalg_matrix_norm import linalg_matrix_norm, linalg_matrix_norm_out
@@ -1547,15 +1550,15 @@ from flag_gems.ops.sgn import sgn, sgn_backward, sgn_out
 from flag_gems.ops.sgn_ import sgn_
 from flag_gems.ops.shape_as_tensor import shape_as_tensor
 from flag_gems.ops.sigmoid import sigmoid, sigmoid_, sigmoid_backward
-from flag_gems.ops.sign import sign, sign_, sign_out
+from flag_gems.ops.sign import sign, sign_, sign_backward, sign_out
 from flag_gems.ops.signbit import signbit, signbit_out
-from flag_gems.ops.silu import silu, silu_, silu_backward
+from flag_gems.ops.silu import silu, silu_, silu_backward, silu_backward_out
 from flag_gems.ops.sin import sin, sin_
 from flag_gems.ops.sinc import sinc, sinc_
 from flag_gems.ops.sinh import sinh, sinh_
 from flag_gems.ops.slice_backward import slice_backward
 from flag_gems.ops.slice_copy import slice_copy, slice_copy_out
-from flag_gems.ops.slice_scatter import slice_scatter
+from flag_gems.ops.slice_scatter import slice_scatter, slice_scatter_backward
 from flag_gems.ops.slogdet import slogdet
 from flag_gems.ops.slow_conv_dilated2d import (
     slow_conv_dilated2d,
@@ -1581,7 +1584,7 @@ from flag_gems.ops.softmax import (
     softmax_backward_out,
     softmax_out,
 )
-from flag_gems.ops.softplus import softplus, softplus_backward
+from flag_gems.ops.softplus import softplus, softplus_backward, softplus_backward_out
 from flag_gems.ops.softshrink import softshrink, softshrink_out
 from flag_gems.ops.softshrink_backward import (
     softshrink_backward,
@@ -2964,15 +2967,19 @@ __all__ = [
     "linalg_householder_product",
     "linalg_inv",
     "linalg_inv_ex",
+    "linalg_inv_ex_backward",
     "linalg_ldl_solve",
     "linalg_lstsq",
     "linalg_lu",
+    "linalg_lu_backward",
     "linalg_lu_factor",
     "linalg_lu_factor_ex",
+    "linalg_lu_factor_ex_backward",
     "linalg_lu_factor_ex_out",
     "linalg_lu_factor_out",
     "linalg_lu_out",
     "linalg_lu_solve",
+    "linalg_lu_solve_backward",
     "linalg_matmul",
     "linalg_matrix_exp",
     "linalg_matrix_exp_out",
@@ -3394,12 +3401,14 @@ __all__ = [
     "sigmoid_backward",
     "sign",
     "sign_",
+    "sign_backward",
     "sign_out",
     "signbit",
     "signbit_out",
     "silu",
     "silu_",
     "silu_backward",
+    "silu_backward_out",
     "sin",
     "sin_",
     "sinc",
@@ -3410,6 +3419,7 @@ __all__ = [
     "slice_copy",
     "slice_copy_out",
     "slice_scatter",
+    "slice_scatter_backward",
     "slogdet",
     "slow_conv2d_forward_backward",
     "slow_conv_dilated2d",
@@ -3431,6 +3441,7 @@ __all__ = [
     "softmax_out",
     "softplus",
     "softplus_backward",
+    "softplus_backward_out",
     "softshrink",
     "softshrink_backward",
     "softshrink_backward_out",
@@ -3657,6 +3668,7 @@ __all__ = [
     "unique_dim_consecutive",
     "unsafe_index",
     "unsafe_index_put",
+    "unsafe_masked_index_put_accumulate_backward",
     "upsample_bicubic2d",
     "upsample_bicubic2d_backward",
     "upsample_bicubic2d_backward_grad_input",

@@ -25,10 +25,7 @@ logger = logging.getLogger(__name__)
 
 from flag_gems.ops.addmm import addmm  # noqa: E402
 from flag_gems.runtime.backend._enflame.gcu400.ops.addmm import (  # noqa: E402
-    _DEVICE_KEYSET,
-    _NATIVE_ADDMM_OUT,
     _select_addmm_config,
-    _should_delegate_to_native,
     addmm_kernel,
 )
 
@@ -130,24 +127,7 @@ def addmm_(self, mat1, mat2, *, beta=1, alpha=1):
         and self.data_ptr() != mat1.data_ptr()
         and self.data_ptr() != mat2.data_ptr()
     ):
-        # Delegate the saturated/long-K regime to native (same capture and dispatch line as addmm/mm/bmm, with the
-        # threshold sourced from a single
-        # place, addmm.py): Triton GEMM has a structural ceiling on large shapes on GCU400 (1024³-4096³
-        # measured 0.49-0.96x vs native); addmm.out(out=self) is the internal landing point of native addmm_
-        # (isomorphic on CUDA), and bit-level equivalence has been cross-checked (3 dtypes × alpha/beta × beta=0-NaN).
-        # Delegate only when dtypes match (following the addmm_out precedent); mixed dtypes keep the original Triton
-        # behavior.
-        if (
-            _NATIVE_ADDMM_OUT is not None
-            and mat2.dtype == mat1.dtype
-            and _should_delegate_to_native(self, mat1, mat2)
-        ):
-            logger.debug("GEMS_ENFLAMEADDMM_ (native delegate)")
-            _NATIVE_ADDMM_OUT.call_boxed(
-                _DEVICE_KEYSET, self, mat1, mat2, beta=beta, alpha=alpha, out=self
-            )
-            return self
-        logger.debug("GEMS_ENFLAMEADDMM_ (inplace)")
+        logger.debug("GEMS_ENFLAME ADDMM_ (inplace)")
         return _addmm_inplace(self, mat1, mat2, alpha, beta)
 
     logger.debug("GEMS_ENFLAME ADDMM_")

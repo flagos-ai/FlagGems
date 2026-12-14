@@ -124,7 +124,8 @@ cambricon-neuware472 = [
 
 enflame-tops1106 = [
     "enflame-modelopt==3.6.20260615+torch.2.11.0",
-    "numpy==2.3.5",
+    "flagcx==0.14.0+tops1.10.6",
+    "numpy==1.26.4",
     "pyefml==1.10.6",
     "torch==2.11.0+cpu",
     "torchaudio==2.11.0+cpu",
@@ -137,14 +138,22 @@ enflame-tops1106 = [
     "flagtree==0.7.1+enflame3.6",
 ]
 
-enflame-tops1910 = [
-    "pyefml==1.9.10",
-    "torch==2.10.0+cpu",
-    "torchaudio==2.10.0+cpu",
-    "torchvision==0.25.0+cpu",
-    "torch-gcu==2.10.0+3.7.20260408",
-    "flash-attn==2.7.2+torch.2.10.0.gcu.3.4.20260506",
-    "flagtree==0.6.0+enflame3.6",
+enflame-tops1929 = [
+    "flagcx==0.14.1+tops1.9.29",
+    "numpy==1.26.4",
+    "pyefml==1.9.29",
+    "torch==2.13.0+cpu",
+    "torchaudio==2.11.0+cpu",
+    "torchvision==0.28.0+cpu",
+    "torch-gcu==2.13.0+3.8.20261020",
+    "flagtree==0.7.0+enflame3.6",
+]
+
+evas-epoch100 = [
+    "numpy==1.26.4",
+    "torch==2.11.0+cpu",
+    "torch_lpu==2.11.0+tag.cxx11.abi",
+    "flagtree==0.7.0+evas3.6",
 ]
 
 hygon-dtk2604 = [
@@ -294,6 +303,8 @@ hygon = [
 ]
 
 metax = [
+    # ContinuousGroupedGEMM reference for the C550 OPTest image (MACA 3.8, torch 2.10).
+    "mctlassEx==0.1.1+metax3.8.1.0torch2.10; python_version == '3.12' and sys_platform == 'linux' and platform_machine == 'x86_64'",
     "scikit-learn>=1.4,<2.0",
     "xgboost==3.2.0; python_version < '3.12'",
     "xgboost==3.3.0; python_version >= '3.12'",
@@ -389,8 +400,14 @@ index-strategy = "unsafe-best-match"
 [tool.uv.sources]
 lmslim = { index = "hygon-dtk2610", extra = "hygon" }
 lightop = { index = "hygon-dtk2610", extra = "hygon" }
+mctlassex = { index = "metax", extra = "metax" }
 
 [[tool.uv.index]]
 name = "hygon-dtk2610"
 url = "https://pypi.sourcefind.cn/nightly/dtk2610/+simple/"
+explicit = true
+
+[[tool.uv.index]]
+name = "metax"
+url = "https://repos.metax-tech.com/r/maca-pypi/simple/"
 explicit = true

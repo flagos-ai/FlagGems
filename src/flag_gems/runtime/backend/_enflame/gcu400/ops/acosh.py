@@ -20,6 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.acosh import acosh_backward
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
@@ -127,8 +128,7 @@ def _launch_acosh_flat(inp, out, N_total, dtype):
             )
 
 
-def acosh(A):
-    logger.debug("GEMS_ENFLAME ACOSH")
+def _acosh_compute(A):
     if A.dtype not in (torch.float16, torch.bfloat16, torch.float32):
         return acosh_func(A)
     inp = A if A.is_contiguous() else A.contiguous()
@@ -138,6 +138,28 @@ def acosh(A):
         return out
     _launch_acosh_flat(inp, out, N_total, inp.dtype)
     return out
+
+
+class AcoshFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, input):
+        input = input.contiguous()
+        ctx.save_for_backward(input)
+        return _acosh_compute(input)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (input,) = ctx.saved_tensors
+        if not ctx.needs_input_grad[0]:
+            return None
+        return acosh_backward(grad_output, input)
+
+
+def acosh(A):
+    logger.debug("GEMS_ENFLAME ACOSH")
+    if torch.is_grad_enabled() and A.requires_grad and not A.is_complex():
+        return AcoshFunction.apply(A)
+    return _acosh_compute(A)
 
 
 def acosh_(A):
