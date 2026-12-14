@@ -90,6 +90,7 @@ def test_alias_backward_preserves_forward_view_semantics():
 
 
 @pytest.mark.alias_backward
+@utils._SKIP_CUDA_PROFILER_ON_NPU
 def test_alias_backward_single_kernel():
     if flag_gems.vendor_name == "enflame":
         pytest.skip(

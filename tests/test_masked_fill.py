@@ -182,8 +182,10 @@ def test_masked_fill_mutual_broadcast_and_wide_values(shape, value_kind):
     x, mask = source.to(flag_gems.device), mask_cpu.to(flag_gems.device)
     value = -1 if value_kind == "scalar" else torch.tensor(-1, device=x.device)
     actual = flag_gems.masked_fill(x, mask, value)
-    torch.testing.assert_close(actual.cpu(), source.masked_fill(mask_cpu, -1))
-    torch.testing.assert_close(x.cpu(), source)
+    utils.gems_assert_close(
+        actual.cpu(), source.masked_fill(mask_cpu, -1), source.dtype, atol=0
+    )
+    utils.gems_assert_equal(x.cpu(), source)
     assert actual.untyped_storage().data_ptr() != x.untyped_storage().data_ptr()
 
 
@@ -201,9 +203,7 @@ def test_masked_fill_precise_scalar_and_complex(dtype):
     actual = flag_gems.masked_fill(
         source.to(flag_gems.device), mask_cpu.to(flag_gems.device), value
     )
-    torch.testing.assert_close(
-        actual.cpu(), source.masked_fill(mask_cpu, value), rtol=0, atol=0
-    )
+    utils.gems_assert_equal(actual.cpu(), source.masked_fill(mask_cpu, value))
 
 
 @pytest.mark.masked_fill_
@@ -217,7 +217,7 @@ def test_masked_fill_inplace_view_preserves_outside_storage():
         view, torch.tensor([[True, False, True]], device=view.device), 2**53 + 1
     )
     assert actual is view
-    torch.testing.assert_close(device_backing.cpu(), expected)
+    utils.gems_assert_close(device_backing.cpu(), expected, expected.dtype, atol=0)
     with pytest.raises(RuntimeError):
         flag_gems.masked_fill_(
             view[:1], torch.ones((4, 1), device=view.device, dtype=torch.bool), 0
@@ -241,11 +241,11 @@ def test_masked_fill_graph_reads_changed_scalar_and_mask():
     mask.fill_(True)
     value.fill_(2**53 + 3)
     graph.replay()
-    torch.testing.assert_close(out.cpu(), torch.tensor(2**53 + 3))
+    utils.gems_assert_close(out.cpu(), torch.tensor(2**53 + 3), torch.int64, atol=0)
     mask.fill_(False)
     x.fill_(11)
     graph.replay()
-    torch.testing.assert_close(out.cpu(), torch.tensor(11))
+    utils.gems_assert_close(out.cpu(), torch.tensor(11), torch.int64, atol=0)
 
 
 @pytest.mark.masked_fill
@@ -271,7 +271,7 @@ def test_masked_fill_tensor_checked_conversion_before_writes(
     x = source.to(flag_gems.device)
     with pytest.raises(RuntimeError, match="overflow"):
         getattr(flag_gems, method)(x, mask_cpu.to(x.device), value_cpu.to(x.device))
-    torch.testing.assert_close(x.cpu(), source, rtol=0, atol=0)
+    utils.gems_assert_equal(x.cpu(), source)
 
 
 @pytest.mark.masked_fill
@@ -287,7 +287,7 @@ def test_masked_fill_fp64_scalar_overflow_checked(method):
     x = source.to(flag_gems.device)
     with pytest.raises(RuntimeError, match="overflow"):
         getattr(flag_gems, method)(x, mask_cpu.to(x.device), value_cpu.to(x.device))
-    torch.testing.assert_close(x.cpu(), source)
+    utils.gems_assert_equal(x.cpu(), source)
 
 
 @pytest.mark.masked_fill
@@ -313,11 +313,11 @@ def test_masked_fill_legal_tensor_checked_conversions(
     actual = getattr(flag_gems, method)(
         x, mask_cpu.to(x.device), value_cpu.to(x.device)
     )
-    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    utils.gems_assert_equal(actual.cpu(), expected)
     if method.endswith("_"):
         assert actual is x
     else:
-        torch.testing.assert_close(x.cpu(), source)
+        utils.gems_assert_equal(x.cpu(), source)
 
 
 @pytest.mark.masked_fill
@@ -331,7 +331,7 @@ def test_masked_fill_negative_floating_scalar_to_uint8_rejected(method):
     x = source.to(flag_gems.device)
     with pytest.raises(RuntimeError, match="overflow"):
         getattr(flag_gems, method)(x, mask_cpu.to(x.device), -1.0)
-    torch.testing.assert_close(x.cpu(), source)
+    utils.gems_assert_equal(x.cpu(), source)
 
 
 @pytest.mark.masked_fill

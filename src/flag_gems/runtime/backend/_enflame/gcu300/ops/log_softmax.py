@@ -193,7 +193,7 @@ def log_softmax_kernel_non_inner(
 
 
 def log_softmax(self, dim, half_to_float=False):
-    logger.debug("GEMS_ENFLAME LOG_SOFTMAX")
+    logger.debug("GEMS_ENFLAME_GCU300 LOG_SOFTMAX")
 
     assert dim >= -self.ndim and dim < self.ndim, "Invalid dim"
     dim = dim % self.ndim

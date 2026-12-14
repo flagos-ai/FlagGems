@@ -1805,7 +1805,7 @@ def segment_reduce(
     unsafe=False,
     initial=None,
 ):
-    logger.debug("GEMS_ENFLAME SEGMENT_REDUCE")
+    logger.debug("GEMS_ENFLAME_GCU400 SEGMENT_REDUCE")
     _check_reduce_and_dtype(data, reduce)
     axis = _wrap_axis(axis, data.dim())
     if indices is not None:

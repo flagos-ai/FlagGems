@@ -107,7 +107,7 @@ def any_kernel_2(mid, out, MID_SIZE, BLOCK_MID: tl.constexpr):
 
 
 def any(inp):
-    logger.debug("GEMS_ENFLAME ANY")
+    logger.debug("GEMS_ENFLAME_GCU300 ANY")
     n_elements = inp.numel()
     block_size = triton.next_power_of_2(math.ceil(math.sqrt(n_elements)))
     mid_size = triton.cdiv(n_elements, block_size)

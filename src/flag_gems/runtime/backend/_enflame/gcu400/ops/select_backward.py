@@ -226,7 +226,7 @@ def _select_bwd_fused_kernel(
 
 
 def select_backward(grad, input_sizes, dim, index, out=None):
-    logger.debug("GEMS_ENFLAME SELECT_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 SELECT_BACKWARD")
     dim = int(dim)
     index = int(index)
     sizes = list(input_sizes)

@@ -35,7 +35,7 @@ def threshold_backward_kernel(grad_output, self, threshold):
 
 
 def threshold(self, threshold, value):
-    logger.debug("GEMS THRESHOLD_FORWARD")
+    logger.debug("GEMS THRESHOLD")
     output = threshold_kernel(self, threshold, value)
     return output
 

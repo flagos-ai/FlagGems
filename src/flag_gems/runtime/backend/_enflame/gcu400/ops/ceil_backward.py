@@ -97,7 +97,7 @@ def ceil_backward(grad_output, x):
     carries the forward input's shape/dtype/device so autograd accumulation sees
     the right layout.
     """
-    logger.debug("GEMS_ENFLAME CEIL_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 CEIL_BACKWARD")
     out = torch.empty_like(x, memory_format=torch.contiguous_format)
     if out.numel() == 0:
         return out

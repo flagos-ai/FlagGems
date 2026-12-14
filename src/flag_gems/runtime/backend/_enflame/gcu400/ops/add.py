@@ -547,7 +547,7 @@ def _add_impl(A, B, *, alpha=1):
 
 
 def add(A, B, *, alpha=1):
-    logger.debug("GEMS_ENFLAME ADD")
+    logger.debug("GEMS_ENFLAME_GCU400 ADD")
     if (
         torch.is_grad_enabled()
         and isinstance(A, torch.Tensor)
@@ -559,7 +559,7 @@ def add(A, B, *, alpha=1):
 
 
 def add_(A, B, *, alpha=1):
-    logger.debug("GEMS_ENFLAME ADD_")
+    logger.debug("GEMS_ENFLAME_GCU400 ADD_")
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
         if A.is_complex() or B.is_complex():
             A.copy_(_add_complex(A, B, alpha))

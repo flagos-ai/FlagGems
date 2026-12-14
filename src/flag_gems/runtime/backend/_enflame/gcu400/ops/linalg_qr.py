@@ -2494,7 +2494,7 @@ def _validate_out(out, dtype, batch_shape, m, n, mode):
 
 
 def linalg_qr(A, mode="reduced", *, out=None):
-    logger.debug("GEMS_ENFLAME LINALG_QR")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_QR")
     return _linalg_qr(A, mode, out=out)
 
 

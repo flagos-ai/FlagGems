@@ -762,14 +762,14 @@ def _fused_sorted_flat(flat: torch.Tensor):
     return sorted_vals, sorted_idx.to(torch.int64)
 
 
-def _sorted_flat(inp: torch.Tensor):
+def _sorted_flat(inp: torch.Tensor, with_indices: bool = True):
     """Return (sorted_values, sorted_indices) for a flat 1-D input."""
     flat = inp.ravel()
     if flat.numel() <= _UNIQUE_FUSED_SORT_MAX_NUMEL:
         return torch.sort(flat)
     if flat.numel() <= _UNIQUE_FUSED_SORT_CAP:
         return _fused_sorted_flat(flat)
-    return radix_sort(flat, _UNIQUE_RADIX_BITS, False)
+    return radix_sort(flat, _UNIQUE_RADIX_BITS, False, with_indices)
 
 
 def _unique2(
@@ -809,7 +809,7 @@ def _unique2(
             sorted_data, sorted_indices, return_counts, nan_as_unique=True
         )
     else:
-        sorted_data, _ = _sorted_flat(compute_inp)
+        sorted_data, _ = _sorted_flat(compute_inp, with_indices=False)
         data_out, inverse_indices, counts = sorted_quick_unique_flat(
             sorted_data, return_counts, nan_as_unique=True
         )
