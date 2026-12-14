@@ -106,16 +106,16 @@ _MAX_GRID_X = 65535
 def _to_key(xv, live):
     # Monotone signed-int key of the float bits (bijective, so the winner's
     # exact bit pattern is recovered by inverting the key). Key order matches
-    # torch's float ordering: -NaN < -inf < ... < -0.0 < +0.0 < ... < +inf
-    # < +NaN. Dead lanes sink to INT32_MAX so they never win a min pass.
-    bits = xv.to(tl.float32).to(tl.int32, bitcast=True)
+    # torch's: -inf < ... < -0.0 < +0.0 < ... < +inf < NaN, i.e. a NaN of
+    # either sign sorts after +inf. Every NaN therefore collapses onto the same
+    # key (2147483646, one below the dead-lane value) so they all tie and the
+    # leftmost column wins, which is what torch does. Dead lanes sink to
+    # INT32_MAX so they never win a min pass.
+    xf = xv.to(tl.float32)
+    bits = xf.to(tl.int32, bitcast=True)
     key = tl.where(bits >= 0, bits, bits ^ 0x7FFFFFFF)
+    key = tl.where(xf != xf, 2147483646, key)
     return tl.where(live, key, 2147483647)
-
-
-@triton.jit
-def _from_key(vk):
-    return tl.where(vk >= 0, vk, vk ^ 0x7FFFFFFF).to(tl.float32, bitcast=True)
 
 
 @triton.jit
@@ -174,7 +174,16 @@ def kthvalue_kpass_kernel(
             match = (key == vk[:, None]) & mask2 & (~taken)
             i = tl.min(tl.where(match, cols_b, BLOCK_N), axis=1)
             taken = taken | (cols_b == i[:, None])
-        tl.store(Yv + rows, _from_key(vk), mask=row_ok)
+        # Store the winner's exact source element rather than the inverse of
+        # its key: the key collapses every NaN onto one sentinel, so inverting
+        # it would drop the original sign bit that torch preserves.
+        tl.store(
+            Yv + rows,
+            tl.load(X + rows * stride_xm + i, mask=row_ok, other=float("nan")).to(
+                tl.float32
+            ),
+            mask=row_ok,
+        )
         # Store the winner's column at the element width torch will use when it
         # reads the int64 output: a true int64 store when the int64 layout is
         # enabled, and an int32 view of the same buffer when torch_gcu's
@@ -220,8 +229,17 @@ def kthvalue_stage1_kernel(
             vk = tl.min(tl.where(taken, 2147483647, key), axis=0)
             i = tl.min(tl.where((key == vk) & live & (~taken), cols, CHUNK), axis=0)
             taken = taken | (cols == i)
-            tl.store(V + base + j, _from_key(vk))
-            tl.store(I + base + j, chunk * CHUNK + i)
+            # Keep the candidate's exact source element (see _to_key): the
+            # padding slot left when a chunk has fewer than K live columns
+            # loads NaN and still ranks last.
+            gcol = chunk * CHUNK + i
+            tl.store(
+                V + base + j,
+                tl.load(
+                    X + row * stride_xm + gcol, mask=gcol < n_cols, other=float("nan")
+                ),
+            )
+            tl.store(I + base + j, gcol)
         p += nprog
 
 
@@ -251,7 +269,9 @@ def kthvalue_stage2_kernel(
         key = _to_key(v, live)
         vk, i = _kth_select(key, live, cols, BLOCK_M, K)
         col = tl.load(I + row * m + i)
-        tl.store(Yv + row, _from_key(vk))
+        # The selected candidate value is already the exact source element
+        # (stage 1 stores it), so NaNs keep their sign bit.
+        tl.store(Yv + row, tl.load(V + row * m + i))
         # Same dual-width index store as the k-pass kernel: match the element
         # stride torch_gcu uses for the int64 output (see _gcu_int64_indices).
         if INT64_IDX:
@@ -336,8 +356,13 @@ _KTH_RANK_BLOCK = 4096
 @triton.jit
 def _sortable_hi_lo(xv):
     # Sortable unsigned key (same order as _to_key) as two 16-bit words so the
-    # scalar midpoint below cannot overflow int32.
-    bits = xv.to(tl.float32).to(tl.int32, bitcast=True)
+    # scalar midpoint below cannot overflow int32. A NaN of either sign is
+    # rewritten to the 0x7FFFFFFE bit pattern first: that key sits above +inf
+    # and is shared by every NaN, matching torch's "NaN sorts last" order and
+    # its leftmost-index tie break.
+    xf = xv.to(tl.float32)
+    bits = xf.to(tl.int32, bitcast=True)
+    bits = tl.where(xf != xf, 0x7FFFFFFE, bits)
     neg = bits < 0
     nb = ~bits
     nhi = tl.where(neg, (nb >> 16) & 0xFFFF, (bits >> 16) + 32768)
@@ -403,11 +428,6 @@ def kthvalue_rank_select_kernel(
             bhi2 = tl.where(low_half2, mid2, bhi2)
             blo2 = tl.where(low_half2, blo2, mid2 + 1)
         key_lo = blo2
-        # Reconstruct the exact float bit pattern from the two key words.
-        pos_bits = ((key_hi - 32768) << 16) | key_lo
-        neg_bits = ~((key_hi << 16) | key_lo)
-        bits = tl.where(key_hi >= 32768, pos_bits, neg_bits)
-        vk = bits.to(tl.float32, bitcast=True)
         # Leftmost column holding that key: torch's ascending-index tie break.
         best = n_cols
         for start in tl.range(0, n_cols, BLOCK):
@@ -416,7 +436,14 @@ def kthvalue_rank_select_kernel(
             t_hi, t_lo = _sortable_hi_lo(tl.load(row_ptr + c, mask=live, other=0.0))
             match = live & (t_hi == key_hi) & (t_lo == key_lo)
             best = tl.minimum(best, tl.min(tl.where(match, c, n_cols), axis=0))
-        tl.store(Yv + row, vk)
+        # Reload the winner instead of inverting the key: the key collapses all
+        # NaNs onto one sentinel, so vk would lose the original sign bit.
+        tl.store(
+            Yv + row,
+            tl.load(row_ptr + best, mask=best < n_cols, other=float("nan")).to(
+                tl.float32
+            ),
+        )
         if INT64_IDX:
             tl.store(Yi + row, best.to(tl.int64))
         else:

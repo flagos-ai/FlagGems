@@ -58,7 +58,7 @@ def test_kthvalue(shape, k, dim, keepdim, dtype):
     res_values, res_indices = flag_gems.kthvalue(inp, k, dim=dim, keepdim=keepdim)
 
     utils.gems_assert_close(res_values, ref_values, dtype)
-    if flag_gems.vendor_name == "enflame":
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
         pytest.skip(
             "enflame GCU: device aten torch.kthvalue emits corrupted int64 indices "
             "(values verified against the device reference; gems indices are correct "
@@ -89,7 +89,7 @@ def test_kthvalue_default_dim(shape, k, dtype):
     res_values, res_indices = flag_gems.kthvalue(inp, k)
 
     utils.gems_assert_close(res_values, ref_values, dtype)
-    if flag_gems.vendor_name == "enflame":
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
         pytest.skip(
             "enflame GCU: device aten torch.kthvalue emits corrupted int64 indices "
             "(values verified against the device reference; gems indices are correct "
