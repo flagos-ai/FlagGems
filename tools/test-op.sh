@@ -92,6 +92,7 @@ NO_QUICK_CPU_TESTS=(
 # (vendor-specific or hardware-specific tests)
 NO_KERNEL_CHECK_TESTS=(
   "benchmark/test_rms_norm_w8a16_fp8.py"
+  "benchmark/test_clone_backward.py" # Native backward returns the upstream gradient.
 )
 
 # Extract test cases from CHANGED_FILES

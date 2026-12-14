@@ -27,8 +27,12 @@ logger = logging.getLogger(__name__)
 
 
 @triton.jit
-def _clone_kernel(src_ptr, dst_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+def _clone_kernel(
+    src_ptr, dst_ptr, n_elements, BLOCK_SIZE: tl.constexpr, WIDE_OFFSETS: tl.constexpr
+):
     pid = tl.program_id(axis=0)
+    if WIDE_OFFSETS:
+        pid = pid.to(tl.int64)
     block_start = pid * BLOCK_SIZE
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
@@ -75,7 +79,9 @@ def _launch_copy(src: torch.Tensor, dst: torch.Tensor):
     n_elements = src.numel()
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
     with torch_device_fn.device(src.device):
-        _clone_kernel[grid](src, dst, n_elements, BLOCK_SIZE=1024)
+        _clone_kernel[grid](
+            src, dst, n_elements, BLOCK_SIZE=1024, WIDE_OFFSETS=n_elements > 2**31
+        )
 
 
 def _is_fake_or_meta(inp: torch.Tensor) -> bool:
