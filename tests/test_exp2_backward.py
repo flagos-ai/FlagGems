@@ -18,7 +18,6 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.exp2_backward import Exp2Function
 
 from . import accuracy_utils as utils
 
@@ -74,7 +73,7 @@ def test_exp2_backward_autograd(dtype):
     # this would exercise the native chain instead of the Triton kernel.
     torch.manual_seed(0)
     inp = torch.randn((1024,), dtype=dtype, device=flag_gems.device, requires_grad=True)
-    out = Exp2Function.apply(inp)
+    out = flag_gems.Exp2Function.apply(inp)
     assert out.requires_grad and out.grad_fn is not None
 
     grad_output = torch.randn_like(out)
@@ -122,7 +121,7 @@ def test_exp2_backward_dispatch():
         # leaves the native ``torch.exp2`` measured above untouched elsewhere.
         flag_gems.only_enable(lib=lib, include=["exp2"])
         inp = x.clone().requires_grad_(True)
-        out = Exp2Function.apply(inp)
+        out = flag_gems.Exp2Function.apply(inp)
         (res_grad,) = torch.autograd.grad(out, (inp,), (grad_output,))
     finally:
         lib._destroy()

@@ -17,7 +17,7 @@
 import pytest
 import torch
 
-from flag_gems.ops.exp2_backward import Exp2Function
+import flag_gems
 
 from . import base, consts
 
@@ -55,7 +55,7 @@ def test_exp2_backward():
     bench = Exp2BackwardBenchmark(
         op_name="exp2_backward",
         torch_op=torch.exp2,
-        gems_op=Exp2Function.apply,
+        gems_op=flag_gems.Exp2Function.apply,
         dtypes=consts.FLOAT_DTYPES,
         is_backward=True,
     )
