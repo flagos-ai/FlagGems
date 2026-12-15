@@ -1424,7 +1424,15 @@ _FULL_CONFIG = (
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("coalesce", coalesce, None, (AUTOGRAD_DISPATCH_KEY,)),
-    ("col2im", col2im),
+    # Autograd fallthrough: the Col2ImFunction wrapper owns the differentiable
+    # path. Without it the device-key override drops ATen's autograd formula
+    # and torch.col2im() takes the native backward.
+    (
+        "col2im",
+        col2im,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("col_indices", col_indices, None, (AUTOGRAD_DISPATCH_KEY,)),
     ("col_indices_copy", col_indices_copy, None, (AUTOGRAD_DISPATCH_KEY,)),
     ("col_indices_copy.out", col_indices_copy_out, None, (AUTOGRAD_DISPATCH_KEY,)),
@@ -2573,7 +2581,7 @@ _FULL_CONFIG = (
     ("segment_reduce.out", segment_reduce_out),
     ("select_backward", select_backward),
     ("select_copy.int", select_copy),
-    ("select_scatter", select_scatter),
+    ("select_scatter", select_scatter, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("selu", selu),
     ("selu_", selu_),
     ("set_", set_default),
