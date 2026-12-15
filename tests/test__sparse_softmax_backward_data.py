@@ -201,6 +201,20 @@ SPECIAL_ROW = Row(
 )
 
 
+def _ref(t):
+    """Reference oracle kept on CPU for Kunlunxin.
+
+    The device-native ``aten::_sparse_softmax_backward_data`` is unusable on
+    this backend (it fails inside the XPU coalesce/CUB path for ordinary sparse
+    inputs), so the oracle runs on CPU there; upstream keeps
+    ``tu.to_reference`` unchanged (device reference on every other vendor).
+    """
+    ref = tu.to_reference(t)
+    if flag_gems.vendor_name == "kunlunxin":
+        return ref.cpu()
+    return ref
+
+
 @pytest.mark.sparse_softmax_backward_data
 @pytest.mark.parametrize("case", CASE_ROWS)
 @pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
@@ -208,10 +222,10 @@ def test__sparse_softmax_backward_data(case, dtype):
     grad, output, self_tensor = _make_inputs(case, dtype)
 
     ref = torch.ops.aten._sparse_softmax_backward_data(
-        tu.to_reference(grad),
-        tu.to_reference(output),
+        _ref(grad),
+        _ref(output),
         case.dim,
-        tu.to_reference(self_tensor),
+        _ref(self_tensor),
     )
     res = flag_gems._sparse_softmax_backward_data(grad, output, case.dim, self_tensor)
 
@@ -246,10 +260,10 @@ def test__sparse_softmax_backward_data_wide_support(dtype):
     self_tensor = tu.make_input(dtype, (1,), ["-1", "1"])
 
     ref = torch.ops.aten._sparse_softmax_backward_data(
-        tu.to_reference(grad),
-        tu.to_reference(output),
+        _ref(grad),
+        _ref(output),
         dim,
-        tu.to_reference(self_tensor),
+        _ref(self_tensor),
     )
     res = flag_gems._sparse_softmax_backward_data(grad, output, dim, self_tensor)
 
@@ -273,13 +287,13 @@ def test__sparse_softmax_backward_data_out(shape, dtype):
     # directly on both sides. The reference buffer follows the configured
     # reference device; the two buffers own their storage.
     res_buffer = _zeroed_buffer(grad)
-    ref_buffer = tu.to_reference(_zeroed_buffer(grad))
+    ref_buffer = _ref(_zeroed_buffer(grad))
 
     ref = torch.ops.aten._sparse_softmax_backward_data.out(
-        tu.to_reference(grad),
-        tu.to_reference(output),
+        _ref(grad),
+        _ref(output),
         -1,
-        tu.to_reference(self_tensor),
+        _ref(self_tensor),
         out=ref_buffer,
     )
     res = flag_gems._sparse_softmax_backward_data(
@@ -310,10 +324,10 @@ def test__sparse_softmax_backward_data_special_values(dtype, scenario):
     grad, output, self_tensor = _make_special_inputs(dtype, scenario)
 
     ref = torch.ops.aten._sparse_softmax_backward_data(
-        tu.to_reference(grad),
-        tu.to_reference(output),
+        _ref(grad),
+        _ref(output),
         SPECIAL_ROW.dim,
-        tu.to_reference(self_tensor),
+        _ref(self_tensor),
     )
     res = flag_gems._sparse_softmax_backward_data(
         grad, output, SPECIAL_ROW.dim, self_tensor
@@ -412,15 +426,37 @@ def test_sparse_softmax_backward_data_dispatch():
     idx = torch.tensor([[0, 1], [0, 1]], device=flag_gems.device)
     vals = torch.randn(2, 4, device=flag_gems.device)
     inp = torch.sparse_coo_tensor(idx, vals, (8, 8, 4), device=flag_gems.device)
-    out = torch.ops.aten._sparse_softmax(inp, 1)
-    grad = torch.sparse_coo_tensor(
-        idx,
-        torch.randn(2, 4, device=flag_gems.device),
-        (8, 8, 4),
-        device=flag_gems.device,
-    )
-    ref = torch.ops.aten._sparse_softmax_backward_data(grad, out, 1, inp)
-    o = torch.empty_like(ref)
+    if flag_gems.vendor_name == "kunlunxin":
+        # Device-native sparse softmax is unavailable on this backend; run the
+        # reference on CPU with the same stored values.
+        ref_idx = idx.cpu()
+        ref_inp = torch.sparse_coo_tensor(ref_idx, vals.cpu(), (8, 8, 4))
+        ref_out = torch.ops.aten._sparse_softmax(ref_inp, 1)
+        out = torch.sparse_coo_tensor(
+            idx,
+            ref_out._values().to(flag_gems.device),
+            (8, 8, 4),
+            device=flag_gems.device,
+        )
+        grad_vals = torch.randn(2, 4, device=flag_gems.device)
+        grad = torch.sparse_coo_tensor(
+            idx, grad_vals, (8, 8, 4), device=flag_gems.device
+        )
+        ref_grad = torch.sparse_coo_tensor(ref_idx, grad_vals.cpu(), (8, 8, 4))
+        ref = torch.ops.aten._sparse_softmax_backward_data(
+            ref_grad, ref_out, 1, ref_inp
+        )
+        o = _zeroed_buffer(grad)
+    else:
+        out = torch.ops.aten._sparse_softmax(inp, 1)
+        grad = torch.sparse_coo_tensor(
+            idx,
+            torch.randn(2, 4, device=flag_gems.device),
+            (8, 8, 4),
+            device=flag_gems.device,
+        )
+        ref = torch.ops.aten._sparse_softmax_backward_data(grad, out, 1, inp)
+        o = torch.empty_like(ref)
     res = flag_gems._sparse_softmax_backward_data(grad, out, 1, inp)
     res_out = flag_gems._sparse_softmax_backward_data_out(grad, out, 1, inp, out=o)
     assert res.shape == ref.shape
