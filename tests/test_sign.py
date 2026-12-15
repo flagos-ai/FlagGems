@@ -526,3 +526,58 @@ def test_sign_out_ascend_rejects_expanded_output():
         torch.sign(inp.cpu(), out=out[:1].cpu().expand_as(inp))
     with pytest.raises(RuntimeError, match="single memory location"):
         _call_sign_checked("sign_out", inp, out=out)
+
+
+@pytest.mark.sign_out
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend output resize")
+@pytest.mark.parametrize("n", [5, 32, 33])
+@pytest.mark.parametrize("view", ["short", "same_start", "reshape", "expanded"])
+def test_sign_out_ascend_rejects_overlap_before_resize(n, view):
+    def output(buf):
+        if view == "short":
+            return buf[1:2]
+        if view == "same_start":
+            return buf[:1]
+        if view == "expanded":
+            return buf[1:2].expand(2)
+        rows = 4 if n % 4 == 0 else 1
+        return buf[1 : n + 1].view(rows, -1)
+
+    cpu = torch.arange(n + 2, dtype=torch.float32) - 14
+    buf = cpu.to(flag_gems.device)
+    out = output(buf)
+    version = out._version
+    with pytest.raises(RuntimeError, match="single memory location"):
+        torch.sign(cpu[:n], out=output(cpu))
+    with pytest.raises(RuntimeError, match="single memory location"):
+        _call_sign_checked("sign_out", buf[:n], out=out)
+    assert out._version == version
+    utils.gems_assert_equal(buf, cpu, equal_nan=False)
+
+
+@pytest.mark.sign_out
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend output resize")
+@pytest.mark.parametrize("n", [5, 32, 33])
+@pytest.mark.parametrize(
+    "src, dst, size",
+    [
+        (0, 1, 0),  # Empty view grows into the input.
+        (0, 0, 0),  # Same address after resize.
+        (2, 0, 1),  # A disjoint nonempty view grows into the input.
+        (0, -1, 1),  # Same storage, still disjoint after resize.
+    ],
+)
+def test_sign_out_ascend_resize_shared_storage(n, src, dst, size):
+    if dst == -1:
+        dst = n + 1
+    cpu = torch.arange(2 * n + 2, dtype=torch.float32) - 14
+    buf = cpu.to(flag_gems.device)
+    inp = buf[src : src + n]
+    out = buf[dst : dst + size]
+    expected = cpu.clone()
+    # Keep the reference independent of writes to the overlapping storage.
+    expected[dst : dst + n] = torch.sign(cpu[src : src + n].clone())
+    result = _call_sign_checked("sign_out", inp, out=out)
+    assert result.data_ptr() == buf[dst:].data_ptr()
+    utils.gems_assert_equal(result, expected[dst : dst + n], equal_nan=False)
+    utils.gems_assert_equal(buf, expected, equal_nan=False)

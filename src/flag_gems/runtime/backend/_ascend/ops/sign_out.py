@@ -430,7 +430,7 @@ def _needs_temporary(x, out, flat):
     out_start, out_end = byte_range(out)
     if x_end <= out_start or out_end <= x_start:
         return False
-    if x_start == out_start and x.stride() == out.stride():
+    if x_start == out_start and x_end == out_end and x.stride() == out.stride():
         return not flat
     if (
         x_end - x_start == x.numel() * x.element_size()
@@ -455,12 +455,6 @@ def sign_out(x: torch.Tensor, *, out: torch.Tensor):
         raise RuntimeError("input and out must be on the same device")
     if x.dtype != out.dtype:
         raise RuntimeError(f"out must have dtype {x.dtype}, but got {out.dtype}")
-    if out.shape != x.shape:
-        out.resize_(x.shape)
-
-    n = x.numel()
-    if n == 0:
-        return out
     if has_internal_overlapping(out) == MemOverlap.Yes:
         raise RuntimeError(
             "unsupported operation: more than one element of the written-to tensor "
@@ -468,10 +462,24 @@ def sign_out(x: torch.Tensor, *, out: torch.Tensor):
             "performing the operation."
         )
 
+    n = x.numel()
+    resize = out.shape != x.shape
+    if resize:
+        # ATen checks the original views. An empty output has no overlap
+        # yet, while an invalid nonempty view must not be resized at all.
+        if n and out.numel():
+            _needs_temporary(x, out, flat=False)
+        out.resize_(x.shape)
+    if n == 0:
+        return out
+
     flat = x.is_contiguous() and out.is_contiguous()
     if not flat and x.stride() == out.stride():
         flat = torch.ops.aten.is_non_overlapping_and_dense(x)
-    destination = torch.empty_like(x) if _needs_temporary(x, out, flat) else out
+    # Even an initially disjoint view can grow into the input. Finish
+    # reading it before the separate write-back kernel touches that storage.
+    temporary = torch._C._overlaps(x, out) if resize else _needs_temporary(x, out, flat)
+    destination = torch.empty_like(x) if temporary else out
     neg_input = x.is_neg()
     # A temporary can hold the physical output bits, including for negated views.
     neg_output = out.is_neg()
