@@ -137,3 +137,62 @@ def test_xlogy_scalar_tensor_out(shape, dtype):
     res_out = flag_gems.xlogy_scalar_tensor_out(scalar, y, out=res_out_buf)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+# int8/uint8 are accepted natively by ATen xlogy (TensorIterator promotes
+# integer inputs to float32); fp8 is not, so it is not exercised here.
+BYTE_DTYPES = utils.BYTE_DTYPES
+
+
+def _make_byte_input(shape, dtype):
+    return utils.randint_in_range(shape, dtype).to(flag_gems.device)
+
+
+@pytest.mark.xlogy
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", BYTE_DTYPES)
+def test_xlogy_byte(shape, dtype):
+    x = _make_byte_input(shape, dtype)
+    # keep ``other`` positive so ``log`` stays finite for a clean comparison
+    y = utils.randint_in_range(shape, torch.uint8).to(flag_gems.device) % 5 + 1
+
+    ref_x = utils.to_reference(x, True)
+    ref_y = utils.to_reference(y, True)
+    ref_out = torch.xlogy(ref_x, ref_y)
+
+    res_out = flag_gems.xlogy(x, y)
+
+    assert res_out.dtype == torch.float32
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
+
+
+@pytest.mark.xlogy_tensor_scalar
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", BYTE_DTYPES)
+def test_xlogy_tensor_scalar_byte(shape, dtype):
+    x = _make_byte_input(shape, dtype)
+    scalar = 3.5
+
+    ref_x = utils.to_reference(x, True)
+    ref_out = torch.xlogy(ref_x, scalar)
+
+    res_out = flag_gems.xlogy_tensor_scalar(x, scalar)
+
+    assert res_out.dtype == torch.float32
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
+
+
+@pytest.mark.xlogy_scalar_tensor
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", BYTE_DTYPES)
+def test_xlogy_scalar_tensor_byte(shape, dtype):
+    scalar = 2.0
+    y = utils.randint_in_range(shape, torch.uint8).to(flag_gems.device) % 5 + 1
+
+    ref_y = utils.to_reference(y, True)
+    ref_out = torch.xlogy(scalar, ref_y)
+
+    res_out = flag_gems.xlogy_scalar_tensor(scalar, y)
+
+    assert res_out.dtype == torch.float32
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
