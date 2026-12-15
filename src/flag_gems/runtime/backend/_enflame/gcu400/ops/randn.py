@@ -223,7 +223,7 @@ device_ = device
 
 
 def randn(size, *, dtype=None, layout=None, device=None, pin_memory=None):
-    logger.debug("GEMS_ENFLAME RANDN")
+    logger.debug("GEMS_ENFLAME_GCU400 RANDN")
     if dtype is None:
         dtype = torch.get_default_dtype()
     if device is None:

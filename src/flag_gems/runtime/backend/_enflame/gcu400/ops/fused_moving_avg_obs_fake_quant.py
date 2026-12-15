@@ -375,7 +375,7 @@ def fused_moving_avg_obs_fake_quant(
     or 1-element device tensors (direct calls); both are read on the device,
     so the wrapper never blocks on the accelerator.
     """
-    logger.debug("GEMS_ENFLAME FUSED_MOVING_AVG_OBS_FAKE_QUANT")
+    logger.debug("GEMS_ENFLAME_GCU400 FUSED_MOVING_AVG_OBS_FAKE_QUANT")
 
     # The native ATen operator is intentionally restricted to float32 input;
     # reject anything else at the dispatch boundary instead of silently

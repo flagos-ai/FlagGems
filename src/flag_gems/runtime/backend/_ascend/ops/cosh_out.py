@@ -69,9 +69,13 @@ try:  # must precede triton on this target; harmless if already imported
 except Exception:  # pragma: no cover
     torch_npu = None
 
+import logging
+
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 try:  # vendor libdevice on this build
     from triton.language.extra.cann import libdevice as _libdevice
@@ -111,6 +115,7 @@ def _cosh_out_kernel(x_ptr, o_ptr, n, BLOCK: tl.constexpr):
 
 
 def cosh_out(A, out):
+    logger.debug("GEMS_ASCEND COSH_OUT")
     n = A.numel()
     if n == 0:
         return out

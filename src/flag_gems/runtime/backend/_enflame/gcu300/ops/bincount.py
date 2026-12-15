@@ -68,7 +68,7 @@ def bincount(inp, weights=None, minlength=0):
     Returns:
         Tensor of shape (max(inp) + 1,) or (minlength,) if minlength is larger
     """
-    logger.debug("GEMS_ENFLAME BINCOUNT")
+    logger.debug("GEMS_ENFLAME_GCU300 BINCOUNT")
 
     # Input validation
     assert inp.ndim == 1, "bincount only supports 1-d tensors"
