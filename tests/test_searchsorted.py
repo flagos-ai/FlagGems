@@ -35,6 +35,19 @@ pytestmark = pytest.mark.skipif(
     reason="Ascend native torch.searchsorted reference has dtype and side/right semantic gaps; run with --ref cpu.",
 )
 
+# Kunlunxin's native torch.searchsorted rejects a zero-length sorted sequence
+# (the xdnn wrapper raises INVALID PARAMETER), so the on-device reference
+# cannot evaluate the empty_boundaries cases without --ref cpu. Compute the
+# reference on CPU there, matching the --ref cpu path; the candidate inputs
+# and outputs stay on the device.
+_CPU_REFERENCE = flag_gems.vendor_name == "kunlunxin"
+
+
+def _to_reference(inp, upcast=False):
+    if _CPU_REFERENCE and inp is not None:
+        return utils.to_reference(inp.cpu(), upcast)
+    return utils.to_reference(inp, upcast)
+
 
 def _tensor(data, dtype, device):
     if dtype.is_floating_point:
@@ -86,8 +99,8 @@ def _make_case(case_name, dtype, device):
 @pytest.mark.parametrize("dtype", SEARCHSORTED_DTYPES)
 def test_searchsorted_tensor(case_name, right, side, out_int32, dtype):
     sorted_sequence, values = _make_case(case_name, dtype, flag_gems.device)
-    ref_sorted_sequence = utils.to_reference(sorted_sequence)
-    ref_values = utils.to_reference(values)
+    ref_sorted_sequence = _to_reference(sorted_sequence)
+    ref_values = _to_reference(values)
     kwargs = {"out_int32": out_int32, "right": right, "side": side}
     ref = torch.searchsorted(ref_sorted_sequence, ref_values, **kwargs)
 
@@ -108,7 +121,7 @@ def test_searchsorted_tensor_nan_inf(dtype, right):
         device=flag_gems.device,
     )
     ref = torch.searchsorted(
-        utils.to_reference(sorted_sequence), utils.to_reference(values), right=right
+        _to_reference(sorted_sequence), _to_reference(values), right=right
     )
 
     res = flag_gems.searchsorted(sorted_sequence, values, right=right)
@@ -127,10 +140,10 @@ def test_searchsorted_tensor_sorter(dtype, right):
     # of the operator under test (same CPU-workaround pattern as test_allclose).
     sorter = sorted_sequence.cpu().argsort(dim=-1).to(flag_gems.device)
     ref = torch.searchsorted(
-        utils.to_reference(sorted_sequence),
-        utils.to_reference(values),
+        _to_reference(sorted_sequence),
+        _to_reference(values),
         right=right,
-        sorter=utils.to_reference(sorter),
+        sorter=_to_reference(sorter),
     )
 
     res = flag_gems.searchsorted(sorted_sequence, values, right=right, sorter=sorter)
@@ -146,7 +159,7 @@ def test_searchsorted_tensor_noncontiguous(dtype, right):
     sorted_sequence = base[:, ::2]
     values = _tensor([[0, 1], [2, 4], [5, 9]], dtype, flag_gems.device).t()
     ref = torch.searchsorted(
-        utils.to_reference(sorted_sequence), utils.to_reference(values), right=right
+        _to_reference(sorted_sequence), _to_reference(values), right=right
     )
 
     res = flag_gems.searchsorted(sorted_sequence, values, right=right)
@@ -162,7 +175,7 @@ def test_searchsorted_scalar(right, side, out_int32, dtype):
     sorted_sequence = _tensor([0, 2, 2, 5, 9], dtype, flag_gems.device)
     value = 2.0 if dtype.is_floating_point else 2
     kwargs = {"out_int32": out_int32, "right": right, "side": side}
-    ref = torch.searchsorted(utils.to_reference(sorted_sequence), value, **kwargs)
+    ref = torch.searchsorted(_to_reference(sorted_sequence), value, **kwargs)
 
     res = flag_gems.searchsorted_scalar(sorted_sequence, value, **kwargs)
 
@@ -183,15 +196,15 @@ def test_searchsorted_tensor_out(out_int32, right, dtype):
         values.shape,
         (1, values.shape[0]),
         dtype=out_dtype,
-        device=utils.to_reference(values).device,
+        device=_to_reference(values).device,
     )
     res_out = torch.empty_strided(
         values.shape, (1, values.shape[0]), dtype=out_dtype, device=flag_gems.device
     )
 
     ref = torch.ops.aten.searchsorted.Tensor_out(
-        utils.to_reference(sorted_sequence),
-        utils.to_reference(values),
+        _to_reference(sorted_sequence),
+        _to_reference(values),
         out_int32=out_int32,
         right=right,
         out=ref_out,
@@ -218,12 +231,12 @@ def test_searchsorted_scalar_out(out_int32, right, dtype):
     value = 2.0 if dtype.is_floating_point else 2
     out_dtype = torch.int32 if out_int32 else torch.int64
     ref_out = torch.empty(
-        (), dtype=out_dtype, device=utils.to_reference(sorted_sequence).device
+        (), dtype=out_dtype, device=_to_reference(sorted_sequence).device
     )
     res_out = torch.empty((), dtype=out_dtype, device=flag_gems.device)
 
     ref = torch.ops.aten.searchsorted.Scalar_out(
-        utils.to_reference(sorted_sequence),
+        _to_reference(sorted_sequence),
         value,
         out_int32=out_int32,
         right=right,
@@ -255,8 +268,8 @@ def test_searchsorted_byte_boundaries(dtype, right, out_int32):
     boundaries = _tensor(data, dtype, flag_gems.device)
     values = _tensor(queries, dtype, flag_gems.device)
     ref = torch.searchsorted(
-        utils.to_reference(boundaries),
-        utils.to_reference(values),
+        _to_reference(boundaries),
+        _to_reference(values),
         right=right,
         out_int32=out_int32,
     )
@@ -276,7 +289,7 @@ def test_searchsorted_scalar_byte_boundaries(dtype, right, out_int32, position):
     value = queries[["below", "duplicate", "above"].index(position)]
     boundaries = _tensor(data, dtype, flag_gems.device)
     ref = torch.searchsorted(
-        utils.to_reference(boundaries), value, right=right, out_int32=out_int32
+        _to_reference(boundaries), value, right=right, out_int32=out_int32
     )
     res = flag_gems.searchsorted_scalar(
         boundaries, value, right=right, out_int32=out_int32
