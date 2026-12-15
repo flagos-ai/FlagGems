@@ -1,6 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
+import logging
 import threading
 
 import torch
@@ -10,6 +11,8 @@ import triton.language as tl
 from flag_gems.ops.bmm_w8a8 import bmm_w8a8 as triton_bmm_w8a8
 from flag_gems.ops.bmm_w8a8 import validate_inputs
 from flag_gems.utils import libentry
+
+logger = logging.getLogger(__name__)
 
 
 class NativeState(threading.local):
@@ -196,6 +199,7 @@ def bmm_w8a8(
     casting to out_dtype.
     block_size is retained for API compatibility and is unused here.
     """
+    logger.debug("GEMS_METAX BMM_W8A8")
     A, B = activation, weight
     A_scale, B_scale = activation_scale, weight_scale
     out = validate_inputs(A, B, A_scale, B_scale, out_dtype, out)

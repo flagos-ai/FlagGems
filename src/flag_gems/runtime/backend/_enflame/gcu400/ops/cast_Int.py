@@ -365,7 +365,7 @@ def _sparse_run(self):
 
 
 def cast_Int(self, non_blocking=False):
-    logger.debug("GEMS_ENFLAME CAST_INT")
+    logger.debug("GEMS_ENFLAME_GCU400 CAST_INT")
     if not isinstance(self, torch.Tensor):
         raise TypeError(
             "Expected a value of type 'Tensor' for argument 'self' but got '"

@@ -117,7 +117,7 @@ def dequantize(a):
     Returns:
         A float32 tensor with the dequantized values
     """
-    logger.debug("GEMS_ENFLAME DEQUANTIZE")
+    logger.debug("GEMS_ENFLAME_GCU400 DEQUANTIZE")
 
     # Get quantized tensor info
     x = _int_alias(a)

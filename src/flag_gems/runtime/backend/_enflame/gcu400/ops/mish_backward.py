@@ -162,7 +162,7 @@ def _launch(grad, inp, out):
 
 
 def mish_backward(grad_output, input):
-    logger.debug("GEMS_ENFLAME MISH_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 MISH_BACKWARD")
     if _can_flatten(grad_output, input):
         return _launch(grad_output, input, torch.empty_like(input))
     return _mish_backward_generic(grad_output, input)
