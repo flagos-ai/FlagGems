@@ -296,7 +296,7 @@ from .hinge_embedding_loss import hinge_embedding_loss
 from .histc import histc
 from .hstack import hstack
 from .igammac import igammac, igammac_out
-from .im2col import im2col
+from .im2col import im2col, im2col_backward
 from .index import index
 from .index_add import index_add, index_add_
 from .index_copy_ import index_copy, index_copy_
@@ -855,6 +855,7 @@ __all__ = [
     "igammac",
     "igammac_out",
     "im2col",
+    "im2col_backward",
     "index",
     "index_add",
     "index_add_",
