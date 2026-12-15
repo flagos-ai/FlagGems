@@ -211,6 +211,7 @@ class ConvDepthwise3DFunction(torch.autograd.Function):
 
 
 def conv_depthwise3d(input, weight, kernel_size, bias, stride, padding, dilation):
+    logger.debug("GEMS CONV_DEPTHWISE3D")
     # Unsupported training requests must be rejected *before* the custom path
     # is entered, otherwise the wrapper would silently return a wrong gradient.
     if bias is not None and bias.shape != (weight.shape[0],):
