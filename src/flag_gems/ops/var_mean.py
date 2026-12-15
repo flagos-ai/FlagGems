@@ -145,13 +145,14 @@ def var_mean(x, dim=None, *, correction=None, keepdim=False):
         dim = list(range(x.ndim))
         shape = [1] * x.ndim
         N = x.numel()
+        x = x.contiguous()
         var = torch.empty(shape, dtype=x.dtype, device=x.device)
         mean = torch.empty(shape, dtype=x.dtype, device=x.device)
         BLOCK_N = 1024
         BLOCK_NUM = triton.cdiv(N, BLOCK_N)
-        acc = torch.empty([BLOCK_NUM], dtype=x.dtype, device=x.device)
-        average = torch.empty([BLOCK_NUM], dtype=x.dtype, device=x.device)
-        count = torch.empty([BLOCK_NUM], dtype=x.dtype, device=x.device)
+        acc = torch.empty([BLOCK_NUM], dtype=torch.float32, device=x.device)
+        average = torch.empty([BLOCK_NUM], dtype=torch.float32, device=x.device)
+        count = torch.empty([BLOCK_NUM], dtype=torch.float32, device=x.device)
 
         with torch_device_fn.device(x.device):
             var_mean_kernel_1[(BLOCK_NUM,)](x, acc, average, count, N, BLOCK_N=BLOCK_N)
