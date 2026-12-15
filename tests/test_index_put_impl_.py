@@ -202,3 +202,157 @@ def test__index_put_impl__error_all_none(dtype):
 
     with pytest.raises(ValueError):
         flag_gems._index_put_impl_(inp, indices, values, accumulate=False, unsafe=False)
+
+
+@pytest.mark.index_put_impl_
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.parametrize("accumulate", [False, True])
+def test__index_put_impl__mixed_none_indices(dtype, accumulate):
+    """Regression test for #10762: mixed None (full-slice) and tensor indices."""
+    if (
+        flag_gems.vendor_name == "enflame"
+        and accumulate
+        and not cfg.TO_CPU
+        and dtype != torch.float32
+    ):
+        pytest.skip(
+            "enflame device aten _index_put_impl_ drops writes for accumulate "
+            "with mixed None indices; the upcast device-side reference is "
+            "invalid (the kernel matches the CPU reference)"
+        )
+    device = flag_gems.device
+
+    # 2D leading None: x[:, ids] = scalar / 1D / 2D
+    ids = torch.tensor([1, 4], dtype=torch.int64, device=device)
+    for values in (
+        torch.tensor(0.0, dtype=dtype, device=device),
+        torch.tensor([2.0, -3.0], dtype=dtype, device=device),
+        torch.randn((3, 2), dtype=dtype, device=device),
+    ):
+        inp = torch.full((3, 5), 1.25, dtype=dtype, device=device)
+        ref_inp = utils.to_reference(inp, upcast=accumulate)
+        ref_ids = utils.to_reference(ids)
+        ref_values = utils.to_reference(values, upcast=accumulate)
+        torch.ops.aten._index_put_impl_.default(
+            ref_inp, [None, ref_ids], ref_values, accumulate, False
+        )
+        flag_gems._index_put_impl_(
+            inp, [None, ids], values, accumulate=accumulate, unsafe=False
+        )
+        utils.gems_assert_close(inp, ref_inp, dtype)
+
+    # 3D interior tensor index: x[:, ids, :] = scalar (Mamba state clearing pattern)
+    inp_3d = torch.randn((4, 6, 8), dtype=dtype, device=device)
+    ref_3d = utils.to_reference(inp_3d, upcast=accumulate)
+    val_0 = torch.tensor(0.0, dtype=dtype, device=device)
+    torch.ops.aten._index_put_impl_.default(
+        ref_3d,
+        [None, utils.to_reference(ids), None],
+        utils.to_reference(val_0, upcast=accumulate),
+        accumulate,
+        False,
+    )
+    flag_gems._index_put_impl_(
+        inp_3d, [None, ids, None], val_0, accumulate=accumulate, unsafe=False
+    )
+    utils.gems_assert_close(inp_3d, ref_3d, dtype)
+
+    # 3D non-contiguous tensor indices: x[i0, :, i2] = scalar
+    i0 = torch.tensor([0, 2], dtype=torch.int64, device=device)
+    inp_nc = torch.randn((4, 6, 5), dtype=dtype, device=device)
+    ref_nc = utils.to_reference(inp_nc, upcast=accumulate)
+    torch.ops.aten._index_put_impl_.default(
+        ref_nc,
+        [utils.to_reference(i0), None, utils.to_reference(ids)],
+        utils.to_reference(val_0, upcast=accumulate),
+        accumulate,
+        False,
+    )
+    flag_gems._index_put_impl_(
+        inp_nc, [i0, None, ids], val_0, accumulate=accumulate, unsafe=False
+    )
+    utils.gems_assert_close(inp_nc, ref_nc, dtype)
+
+    # 2D mixed None + bool mask: x[:, mask] = scalar
+    mask = torch.tensor(
+        [False, True, False, False, True], dtype=torch.bool, device=device
+    )
+    inp_m = torch.randn((3, 5), dtype=dtype, device=device)
+    ref_m = utils.to_reference(inp_m, upcast=accumulate)
+    torch.ops.aten._index_put_impl_.default(
+        ref_m,
+        [None, utils.to_reference(mask)],
+        utils.to_reference(val_0, upcast=accumulate),
+        accumulate,
+        False,
+    )
+    flag_gems._index_put_impl_(
+        inp_m, [None, mask], val_0, accumulate=accumulate, unsafe=False
+    )
+    utils.gems_assert_close(inp_m, ref_m, dtype)
+
+
+# #7205: empty selections must not launch a zero-sized grid, and negative
+# indices must wrap instead of being masked out. Both defects are in the
+# generated kernel shared with index_put_/index_put.
+@pytest.mark.index_put_impl_
+@pytest.mark.parametrize("case", ["bool_mask", "bool_mask_1d", "int_index"])
+def test__index_put_impl__empty_selection_noop(case):
+    device = flag_gems.device
+    if case == "bool_mask":
+        inp = torch.ones((1, 1024), dtype=torch.float32, device=device)
+        indices = [torch.zeros((1, 1024), dtype=torch.bool, device=device)]
+        values = torch.tensor(0.0, dtype=torch.float32, device=device)
+    elif case == "bool_mask_1d":
+        inp = torch.ones((1024,), dtype=torch.float32, device=device)
+        indices = [torch.zeros((1024,), dtype=torch.bool, device=device)]
+        values = torch.tensor(0.0, dtype=torch.float32, device=device)
+    else:
+        inp = torch.ones((8, 4), dtype=torch.float32, device=device)
+        indices = [torch.empty((0,), dtype=torch.int64, device=device)]
+        values = torch.empty((0, 4), dtype=torch.float32, device=device)
+
+    ref_inp = utils.to_reference(inp).clone()
+    ref_indices = [utils.to_reference(index) for index in indices]
+    ref_values = utils.to_reference(values)
+    torch._index_put_impl_(ref_inp, ref_indices, ref_values, False, unsafe=False)
+
+    flag_gems._index_put_impl_(inp, indices, values, False, unsafe=False)
+    utils.gems_assert_close(inp, ref_inp, torch.float32)
+
+
+@pytest.mark.index_put_impl_
+@pytest.mark.parametrize("input_shape", [(8, 4), (8,)])
+def test__index_put_impl__negative_index_wraps(input_shape):
+    device = flag_gems.device
+    inp = torch.zeros(input_shape, dtype=torch.float32, device=device)
+    index = torch.tensor([-1, -3, 0], dtype=torch.int64, device=device)
+    values = torch.ones((3,) + input_shape[1:], dtype=torch.float32, device=device)
+
+    ref_inp = utils.to_reference(inp).clone()
+    torch._index_put_impl_(
+        ref_inp, [utils.to_reference(index)], utils.to_reference(values), False, False
+    )
+
+    flag_gems._index_put_impl_(inp, [index], values, False, unsafe=False)
+    utils.gems_assert_close(inp, ref_inp, torch.float32)
+
+
+@pytest.mark.index_put_impl_
+@pytest.mark.parametrize(
+    "dtype", [torch.float16] + ([torch.bfloat16] if utils.bf16_is_supported else [])
+)
+def test__index_put_impl__half_accumulate_duplicates(dtype):
+    device = flag_gems.device
+    utils.init_seed(0)
+    inp = torch.zeros((64, 128), dtype=dtype, device=device)
+    index = torch.randint(0, 64, (4096,), device=device)
+    values = torch.randn((4096, 128), dtype=dtype, device=device)
+
+    ref_inp = utils.to_reference(inp, upcast=True).clone()
+    ref_index = utils.to_reference(index)
+    ref_values = utils.to_reference(values, upcast=True)
+    torch._index_put_impl_(ref_inp, [ref_index], ref_values, True, unsafe=False)
+
+    flag_gems._index_put_impl_(inp, [index], values, True, unsafe=False)
+    utils.gems_assert_close(inp, ref_inp, dtype)

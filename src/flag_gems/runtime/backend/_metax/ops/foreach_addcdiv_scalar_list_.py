@@ -43,11 +43,14 @@ Launch strategy (metadata only, no GPU sync):
   ordinary ``kernel[grid](...)`` form stays as a fallback.
 """
 
+import logging
 import numbers
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _N_SLOTS = 16
 
@@ -499,6 +502,7 @@ def _try_fused(self_list, t1_list, t2_list, alphas, n):
 
 
 def foreach_addcdiv_scalar_list_(*args, **kwargs):
+    logger.debug("GEMS_METAX FOREACH_ADDCDIV_SCALAR_LIST_")
     if len(args) >= 4:
         self_list, t1_list, t2_list, scalars = args[0], args[1], args[2], args[3]
     elif len(args) == 3:

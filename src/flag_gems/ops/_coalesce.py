@@ -57,6 +57,7 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.runtime import device as runtime_device
 
 logger = logging.getLogger(__name__)
 
@@ -1458,8 +1459,10 @@ def _coalesce_impl(self, out=None):
             '"flag_gems/ops/_coalesce.py", please report a bug to PyTorch.'
         )
     device = self.device
-    if device.type != "cuda":
-        raise NotImplementedError("_coalesce triton implementation requires CUDA")
+    if device.type != runtime_device.name:
+        raise NotImplementedError(
+            f"_coalesce triton implementation requires {runtime_device.name}"
+        )
     dtype = self.dtype
     if dtype not in _ACC_DTYPE:
         raise RuntimeError(f"_coalesce does not support values dtype {dtype}")
