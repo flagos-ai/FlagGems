@@ -123,7 +123,7 @@ def _paged_mqa_logits_metadata_kernel(
 def get_paged_mqa_logits_metadata(
     context_lens: torch.Tensor, block_size: int, num_sms: int
 ) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME GET_PAGED_MQA_LOGITS_METADATA")
+    logger.debug("GEMS_ENFLAME_GCU400 GET_PAGED_MQA_LOGITS_METADATA")
     # One scheduling segment per paged-cache block, matching the reference
     # (ceil(ctx_len / block_size) segments); the block size is a runtime value so
     # it is forwarded to the kernel as a scalar argument.
