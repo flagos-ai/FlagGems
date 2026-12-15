@@ -325,7 +325,7 @@ def _zero_or_empty(tensor, zero):
     # A gradient that reduces over an empty axis is exactly zero; an empty
     # buffer is only correct when the gradient itself has no elements.
     if zero and tensor.numel():
-        return torch.zeros(tensor.shape, dtype=tensor.dtype, device=tensor.device)
+        return _fill_tensor(tensor.shape, tensor.dtype, 0.0, tensor.device)
     return torch.empty(tensor.shape, dtype=tensor.dtype, device=tensor.device)
 
 
@@ -499,6 +499,30 @@ def _cast_down(x, dtype):
         with torch_device_fn.device(x.device):
             _cast_rne_kernel[(triton.cdiv(x.numel(), 1024),)](
                 x, out, x.numel(), RSHIFT=rshift, BLOCK=1024
+            )
+    return out
+
+
+@triton.jit
+def _fill_value_kernel(OUT, N, VALUE: tl.constexpr, BLOCK: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    val = tl.zeros((BLOCK,), tl.float32) + VALUE
+    tl.store(OUT + offsets, val, offsets < N)
+
+
+def _fill_tensor(shape, dtype, value, device):
+    """Create an exact-constant tensor through Triton.
+
+    Native torch_xmlir fill kernels (torch.zeros/ones) can hang the P800
+    context when autograd runs the backward on a non-default stream; keep the
+    backward path purely on Triton kernels.
+    """
+    out = torch.empty(shape, dtype=dtype, device=device)
+    n = out.numel()
+    if n:
+        with torch_device_fn.device(device):
+            _fill_value_kernel[(triton.cdiv(n, 1024),)](
+                out, n, VALUE=float(value), BLOCK=1024
             )
     return out
 
@@ -790,7 +814,7 @@ def _fast_backward(ctx, fast, A, B, grad_output):
         ones_key = (device, dtype, br, md)
         ones = _FUSED_ONES.get(ones_key)
         if ones is None:
-            ones = torch.ones((md, br), dtype=dtype, device=device)
+            ones = _fill_tensor((md, br), dtype, 1.0, device)
             _FUSED_ONES[ones_key] = ones
         args = (
             A,
@@ -915,7 +939,7 @@ def _fast_backward(ctx, fast, A, B, grad_output):
 
 def _chunked_bmm(lhs, rhs, scale):
     batch, M, N = lhs.shape[0], lhs.shape[1], rhs.shape[2]
-    bias = torch.zeros((batch, M, N), dtype=lhs.dtype, device=lhs.device)
+    bias = _fill_tensor((batch, M, N), lhs.dtype, 0.0, lhs.device)
     return _direct_baddbmm(lhs, rhs, bias, scale, 0.0)
 
 
