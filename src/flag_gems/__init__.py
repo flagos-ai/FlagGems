@@ -1362,7 +1362,11 @@ _FULL_CONFIG = (
         "cholesky_inverse",
         cholesky_inverse,
         None,
-        (f"Autograd{backend_info.dispatch_key}",),
+        (
+            (f"Autograd{backend_info.dispatch_key}",)
+            if cholesky_inverse.__module__ == "flag_gems.ops.cholesky_inverse"
+            else ()
+        ),
     ),
     ("cholesky_solve", cholesky_solve, None, (CONJUGATE_DISPATCH_KEY,)),
     ("cholesky_solve.out", cholesky_solve_out, None, (CONJUGATE_DISPATCH_KEY,)),

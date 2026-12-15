@@ -345,7 +345,6 @@ def _cholesky_inverse_forward(L, upper=False):
     Returns:
         The inverse of the original positive-definite matrix.
     """
-    logger.debug("GEMS CHOLESKY_INVERSE")
     assert L.dtype in (
         torch.float32,
         torch.float64,
@@ -461,6 +460,7 @@ class CholeskyInverseFunction(torch.autograd.Function):
             return torch.empty_like(L), None
         n = L.shape[-1]
         factor = (L if L.is_contiguous() else copy_tensor(L)).view(-1, n, n)
+        grad = grad.resolve_neg()
         g = (grad if grad.is_contiguous() else copy_tensor(grad)).view(-1, n, n)
         inv = inverse.view(-1, n, n)
         if n <= 64:
@@ -506,6 +506,7 @@ class CholeskyInverseFunction(torch.autograd.Function):
 
 
 def cholesky_inverse(L, upper=False):
+    logger.debug("GEMS CHOLESKY_INVERSE")
     if torch.is_grad_enabled() and L.requires_grad:
         return CholeskyInverseFunction.apply(L, upper)
     return _cholesky_inverse_forward(L, upper)

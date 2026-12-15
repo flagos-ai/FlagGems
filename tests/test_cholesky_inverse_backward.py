@@ -18,11 +18,16 @@ import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
 import flag_gems
+from flag_gems.ops.cholesky_inverse import cholesky_inverse as generic_op
+
+from . import accuracy_utils as utils
 
 
 @pytest.mark.cholesky_inverse_backward
 @pytest.mark.cholesky_inverse
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32] + ([torch.float64] if utils.fp64_is_supported else [])
+)
 @pytest.mark.parametrize(
     "shape", [(0, 0), (1, 1), (4, 4), (17, 17), (2, 32, 32), (2, 2, 8, 8), (0, 4, 4)]
 )
@@ -39,7 +44,7 @@ def test_cholesky_inverse_backward(dtype, shape, upper, strided):
         value = storage[..., 1]
     x = value.detach().requires_grad_()
     ref = x.detach().clone().requires_grad_()
-    out = flag_gems.cholesky_inverse(x, upper=upper)
+    out = generic_op(x, upper=upper)
     expected = torch.cholesky_inverse(ref, upper=upper)
     grad = torch.randn_like(out)
     actual_grad = torch.autograd.grad(out, x, grad)[0]
@@ -53,7 +58,9 @@ def test_cholesky_inverse_backward(dtype, shape, upper, strided):
 
 @pytest.mark.cholesky_inverse_backward
 @pytest.mark.cholesky_inverse
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32] + ([torch.float64] if utils.fp64_is_supported else [])
+)
 @pytest.mark.parametrize("n", [33, 64, 65, 129])
 @pytest.mark.parametrize("upper", [False, True])
 def test_cholesky_inverse_backward_boundaries(dtype, n, upper):
@@ -62,7 +69,7 @@ def test_cholesky_inverse_backward_boundaries(dtype, n, upper):
     value = value + torch.eye(n, device=value.device, dtype=dtype) * 2
     x = value.detach().requires_grad_()
     reference_x = value.detach().clone().requires_grad_()
-    actual = flag_gems.cholesky_inverse(x, upper=upper)
+    actual = generic_op(x, upper=upper)
     expected = torch.cholesky_inverse(reference_x, upper=upper)
     grad = torch.randn((2, n, n, 2), device=x.device, dtype=dtype)[..., 1]
     actual_grad = torch.autograd.grad(actual, x, grad)[0]
@@ -108,7 +115,10 @@ def test_backward_real_dispatch(name):
         target = getattr(torch.ops.aten, name)
         out = call(target, inputs)
         assert out.grad_fn is not None
-        assert not type(out.grad_fn).__name__.endswith("Backward0")
+        if getattr(flag_gems, name) is generic_op:
+            assert not type(out.grad_fn).__name__.endswith("Backward0")
+        else:
+            assert type(out.grad_fn) is type(reference.grad_fn)
         actual = torch.autograd.grad(out, inputs, grad)
     finally:
         lib._destroy()
@@ -129,7 +139,7 @@ class RecordCompute(TorchDispatchMode):
 @pytest.mark.parametrize("name", [marker(name) for name in OPERATORS])
 def test_backward_uses_gems_compute(name):
     inputs, call = build_case(name)
-    output = call(getattr(flag_gems, name), inputs)
+    output = call(generic_op, inputs)
     grad = torch.randn_like(output)
     torch.autograd.grad(output, inputs, grad, retain_graph=True)
     recorder = RecordCompute()
@@ -169,3 +179,22 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.cholesky_inverse_backward
+@pytest.mark.parametrize("shape", [(1, 1), (4, 4), (64, 64), (65, 65)])
+def test_negative_bit_incoming_gradient(shape):
+    x = torch.eye(shape[0], device=flag_gems.device).requires_grad_()
+    ref = x.detach().clone().requires_grad_()
+
+    def evaluate(value):
+        y = torch.cholesky_inverse(value)
+        z = torch.complex(torch.ones_like(y), y)
+        loss = (z.conj() - 1j).abs().square().mean()
+        return torch.autograd.grad(loss, value)[0]
+
+    expected = evaluate(ref)
+    with torch.library._scoped_library("aten", "IMPL") as lib:
+        flag_gems.only_enable(lib=lib, include=["cholesky_inverse"])
+        actual = evaluate(x)
+    utils.gems_assert_close(actual, utils.to_reference(expected), x.dtype)
