@@ -266,6 +266,7 @@ def _launch_pixel_unshuffle_kernel(
 def pixel_unshuffle(input, downscale_factor=2, *, layout=None):
     # Compatibility keyword retained from the original forward API; it was
     # advisory/unused, so it must not change the permutation or tensor layout.
+    logger.debug("GEMS PIXEL_UNSHUFFLE")
     factor = int(downscale_factor)
     if torch.is_grad_enabled() and input.requires_grad:
         return PixelUnshuffle.apply(input, factor)
