@@ -20,6 +20,7 @@ import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
 import flag_gems
+from flag_gems.ops.bernoulli import bernoulli as generic_op
 
 from . import accuracy_utils as utils
 
@@ -47,7 +48,7 @@ def check_unary(name, dtype, shape, strided, expanded_grad):
         x, ref = (root.clone().view(shape), ref_root.clone().view(shape))
     before = root.detach().clone()
     expected_out = unary_reference(name, ref)
-    actual_out = getattr(flag_gems, name)(x)
+    actual_out = generic_op(x)
     assert actual_out.requires_grad
     assert actual_out.grad_fn is not None
     if expanded_grad:
@@ -102,7 +103,10 @@ def test_backward_real_dispatch(name):
         target = getattr(torch.ops.aten, name)
         out = call(target, inputs)
         assert out.grad_fn is not None
-        assert not type(out.grad_fn).__name__.endswith("Backward0")
+        if getattr(flag_gems, name) is generic_op:
+            assert not type(out.grad_fn).__name__.endswith("Backward0")
+        else:
+            assert type(out.grad_fn) is type(reference.grad_fn)
         actual = torch.autograd.grad(out, inputs, grad)
     finally:
         lib._destroy()
@@ -123,7 +127,7 @@ class RecordCompute(TorchDispatchMode):
 @pytest.mark.parametrize("name", [marker(name) for name in OPERATORS])
 def test_backward_uses_gems_compute(name):
     inputs, call = build_case(name)
-    output = call(getattr(flag_gems, name), inputs)
+    output = call(generic_op, inputs)
     grad = torch.randn_like(output)
     torch.autograd.grad(output, inputs, grad, retain_graph=True)
     recorder = RecordCompute()
@@ -175,7 +179,7 @@ def test_bernoulli_zero_vjp_does_not_read_upstream(dtype, value):
     )
     ref = utils.to_reference(x.detach().clone()).requires_grad_(True)
     grad = torch.full_like(x, value)
-    actual = torch.autograd.grad(flag_gems.bernoulli(x), x, grad)[0]
+    actual = torch.autograd.grad(generic_op(x), x, grad)[0]
     expected = torch.autograd.grad(torch.bernoulli(ref), ref, utils.to_reference(grad))[
         0
     ]

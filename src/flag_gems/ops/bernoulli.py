@@ -154,6 +154,7 @@ class BernoulliAutograd(torch.autograd.Function):
 
 
 def bernoulli(self, *, generator=None):
+    logger.debug("GEMS BERNOULLI")
     if torch.is_grad_enabled() and self.requires_grad:
         return BernoulliAutograd.apply(self, generator)
     return _bernoulli_forward(self, generator=generator)
