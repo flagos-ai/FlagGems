@@ -1172,7 +1172,11 @@ from flag_gems.ops.linalg_cholesky_ex import (
     linalg_cholesky_ex_backward,
 )
 from flag_gems.ops.linalg_cond import linalg_cond, linalg_cond_p_str
-from flag_gems.ops.linalg_cross import linalg_cross, linalg_cross_out
+from flag_gems.ops.linalg_cross import (
+    linalg_cross,
+    linalg_cross_backward,
+    linalg_cross_out,
+)
 from flag_gems.ops.linalg_det import linalg_det, linalg_det_out
 from flag_gems.ops.linalg_eig import linalg_eig
 from flag_gems.ops.linalg_eigh import linalg_eigh, linalg_eigh_backward
@@ -3015,6 +3019,7 @@ __all__ = [
     "linalg_cond",
     "linalg_cond_p_str",
     "linalg_cross",
+    "linalg_cross_backward",
     "linalg_cross_out",
     "linalg_det",
     "linalg_det_out",
