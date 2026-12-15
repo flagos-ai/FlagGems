@@ -16,20 +16,16 @@
 import importlib
 import logging
 import os
-import weakref
 from typing import Any, Callable, Mapping, Tuple
 
 import torch
 import triton
-import triton.language as tl
 
 from flag_gems.ops._unsafe_masked_index_put_accumulate import reduce_values
-from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
+from flag_gems.utils.index_autograd import _overwrite_rows, index_autograd
 from flag_gems.utils.indexing import indexed
-from flag_gems.utils.indexing import pack_tensors as _pack
-from flag_gems.utils.indexing import unpack_tensors as _unpack
 from flag_gems.utils.kernel_utils import PreparedLaunch as Launch
 
 
@@ -39,53 +35,10 @@ def unsafe_index_put_backward(grad_output, self, indices, values, accumulate=Fal
     return (dx, reduce_values(dv, values.shape))
 
 
-@triton.jit
-def _overwrite_rows(
-    G,
-    I,
-    DX,
-    DV,
-    D: tl.constexpr,
-    K: tl.constexpr,
-    SHARED: tl.constexpr,
-    GS0: tl.constexpr,
-    IS0: tl.constexpr,
-    IS1: tl.constexpr,
-    BD: tl.constexpr,
-    BK: tl.constexpr,
-):
-    row = tl.program_id(0)
-    d, k = (tl.arange(0, BD), tl.arange(0, BK))
-    base = 0 if SHARED else row * IS0
-    indices = tl.load(I + base + k * IS1, k < K, other=D).to(tl.int64)
-    indices = tl.where(indices < 0, indices + D, indices)
-    touched = (
-        tl.sum(((d[:, None] == indices[None, :]) & (k[None, :] < K)).to(tl.int32), 1)
-        != 0
-    )
-    g = tl.load(G + row * GS0 + d, d < D, other=0)
-    v = tl.load(G + row * GS0 + indices, k < K, other=0)
-    tl.store(DX + row * D + d, tl.where(touched, 0, g), d < D)
-    tl.store(DV + row * K + k, v, k < K)
-
-
-def prepare_index(inputs, p, tensors):
+def prepare_index(inputs, p, slots):
     """Return a guarded fast plan or keep the existing general implementation."""
     x = inputs[0]
     shape, dtype, device, n = (tuple(x.shape), x.dtype, x.device, x.numel())
-    slots = {id(t): i for (i, t) in enumerate(tensors)}
-    protected = [
-        p[k] for k in ("index", "mask") if k in p and isinstance(p[k], torch.Tensor)
-    ]
-    protected += [t for t in p.get("indices", []) if t is not None]
-    protected = [
-        (
-            slots[id(t)],
-            weakref.ref(t),
-            (tuple(t.shape), t.stride(), t.dtype, t.device, t.data_ptr() & 15),
-        )
-        for t in protected
-    ]
     if not p["accumulate"]:
         indices = p["indices"]
         if (
@@ -124,28 +77,7 @@ def prepare_index(inputs, p, tensors):
     else:
         return None
 
-    def guarded(saved, grad):
-        if (
-            not grad.is_contiguous()
-            or grad.dtype != dtype
-            or grad.device != device
-            or grad.data_ptr() & 15
-        ):
-            return None
-        for slot, original, spec in protected:
-            t = saved[slot]
-            if (
-                t is not original()
-                and (tuple(t.shape), t.stride(), t.dtype, t.device, t.data_ptr() & 15)
-                != spec
-            ):
-                return None
-        if torch_device_fn.current_device() == device.index:
-            return backward(saved, grad)
-        with torch_device_fn.device(device):
-            return backward(saved, grad)
-
-    return guarded
+    return backward
 
 
 def _invoke(inputs, p):
@@ -155,46 +87,10 @@ def _invoke(inputs, p):
     )
 
 
-class IndexBackwardFunction(torch.autograd.Function):
-
-    @staticmethod
-    def forward(ctx, p, *inputs):
-        result = _invoke(inputs, p)
-        tensors = list(inputs)
-        ctx.ninputs = len(inputs)
-        extras = dict(p)
-        ctx.packed = _pack(extras, tensors)
-        ctx.prepared = prepare_index(inputs, p, tensors)
-        ctx.save_for_backward(*tensors)
-        return result
-
-    @staticmethod
-    def backward(ctx, grad, *unused):
-        if torch.is_grad_enabled():
-            return _once_backward(ctx, grad, *unused)
-        tensors = ctx.saved_tensors
-        if ctx.prepared is not None:
-            result = ctx.prepared(tensors, grad)
-            if result is not None:
-                return (None, *result)
-        inputs = tensors[: ctx.ninputs]
-        p = _unpack(ctx.packed, tensors)
-        x = inputs[0]
-        grads = unsafe_index_put_backward(
-            grad, x, p["indices"], inputs[1], p["accumulate"]
-        )
-        return (None, *grads)
-
-
-def index_autograd(inputs, p):
-    if torch.is_grad_enabled() and any((t.requires_grad for t in inputs)):
-        return IndexBackwardFunction.apply(p, *inputs)
-    return _invoke(inputs, p)
-
-
-@torch.autograd.function.once_differentiable
-def _once_backward(ctx, grad, *unused):
-    return IndexBackwardFunction.backward(ctx, grad, *unused)
+def _vjp(grad, inputs, p):
+    return unsafe_index_put_backward(
+        grad, inputs[0], p["indices"], inputs[1], p["accumulate"]
+    )
 
 
 logger = logging.getLogger(__name__)
@@ -426,7 +322,14 @@ _unsafe_index_put_func = UnsafeIndexPutFunction()
 
 
 def unsafe_index_put(inp, indices, values, accumulate=False):
-    return index_autograd([inp, values], {"indices": indices, "accumulate": accumulate})
+    logger.debug("GEMS UNSAFE_INDEX_PUT")
+    return index_autograd(
+        [inp, values],
+        {"indices": indices, "accumulate": accumulate},
+        _invoke,
+        prepare_index,
+        _vjp,
+    )
 
 
 def unsafe_index_put_impl(inp, indices, values, accumulate=False):
@@ -524,7 +427,6 @@ def unsafe_index_put_impl(inp, indices, values, accumulate=False):
 
 
 def _unsafe_index_put_forward_impl(inp, indices, values, accumulate=False):
-    logger.debug("GEMS UNSAFE_INDEX_PUT")
     out = inp.clone()
     return unsafe_index_put_impl(out, indices, values, accumulate)
 
