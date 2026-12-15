@@ -414,17 +414,19 @@ def _roll_phase_keys(
 
 
 @triton.jit
-def _strided_offset(plane, s, channels, height, width, strides):
+def _strided_offset(plane, s, channels, height, width, sn, sc, sd, sh, sw):
+    # Keep strides as scalar SSA arguments across both JIT calls. FlagTree can
+    # capture a tuple of runtime strides as a constant from the caller.
     batch = plane // channels
     channel = plane % channels
     depth = s // (height * width)
     row = s // width % height
     return (
-        batch.to(tl.int64) * strides[0]
-        + channel.to(tl.int64) * strides[1]
-        + depth.to(tl.int64) * strides[2]
-        + row.to(tl.int64) * strides[3]
-        + (s % width).to(tl.int64) * strides[4]
+        batch.to(tl.int64) * sn
+        + channel.to(tl.int64) * sc
+        + depth.to(tl.int64) * sd
+        + row.to(tl.int64) * sh
+        + (s % width).to(tl.int64) * sw
     )
 
 
@@ -440,21 +442,33 @@ def _repair_slab(
     channels,
     OH,
     OW,
-    gs,
-    ix,
     BLOCK: tl.constexpr,
     READ: tl.constexpr,
     GC: tl.constexpr,
     IC: tl.constexpr,
     CHANNELS_LAST: tl.constexpr,
+    gs0=0,
+    gs1=0,
+    gs2=0,
+    gs3=0,
+    gs4=0,
+    is0=0,
+    is1=0,
+    is2=0,
+    is3=0,
+    is4=0,
 ):
     acc = dsa.to_buffer(tl.full((BLOCK,), 0, tl.float32), dsa.ascend.UB)
     lane = tl.arange(0, READ)
     for start in range(0, OV, READ):
         s = start + lane
         flat = plane.to(tl.int64) * OV + s
-        go = flat if GC else _strided_offset(plane, s, channels, OH, OW, gs)
-        io = flat if IC else _strided_offset(plane, s, channels, OH, OW, ix)
+        go = flat
+        if not GC:
+            go = _strided_offset(plane, s, channels, OH, OW, gs0, gs1, gs2, gs3, gs4)
+        io = flat
+        if not IC:
+            io = _strided_offset(plane, s, channels, OH, OW, is0, is1, is2, is3, is4)
         raw = tl.load(index + io, s < OV, other=-1)
         v = tl.load(grad + go, s < OV, other=0).to(tl.float32)
         valid = (raw >= first) & (raw < tl.minimum(IV, first + BLOCK - 1))
@@ -580,8 +594,6 @@ def _gather_disjoint(
                 1,
                 OH,
                 OW,
-                (0, 0, 0, 0, 0),
-                (0, 0, 0, 0, 0),
                 2 * BLOCK,
                 READ,
                 True,
@@ -746,13 +758,21 @@ def _reduce_planes(
                                         channels,
                                         OH,
                                         OW,
-                                        (gs0, gs1, gs2, gs3, gs4),
-                                        (is0, is1, is2, is3, is4),
                                         BLOCK,
                                         READ,
                                         GC,
                                         IC,
                                         CHANNELS_LAST,
+                                        gs0,
+                                        gs1,
+                                        gs2,
+                                        gs3,
+                                        gs4,
+                                        is0,
+                                        is1,
+                                        is2,
+                                        is3,
+                                        is4,
                                     )
             else:
                 _repair_slab(
@@ -766,13 +786,21 @@ def _reduce_planes(
                     channels,
                     OH,
                     OW,
-                    (gs0, gs1, gs2, gs3, gs4),
-                    (is0, is1, is2, is3, is4),
                     BLOCK,
                     READ,
                     GC,
                     IC,
                     CHANNELS_LAST,
+                    gs0,
+                    gs1,
+                    gs2,
+                    gs3,
+                    gs4,
+                    is0,
+                    is1,
+                    is2,
+                    is3,
+                    is4,
                 )
 
 

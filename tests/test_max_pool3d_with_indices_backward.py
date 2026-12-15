@@ -203,7 +203,10 @@ def test_accuracy_max_pool3d_with_indices_backward_channels_last_3d(
 
 @pytest.mark.max_pool3d_with_indices_backward
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
-@pytest.mark.parametrize("layout", ("unbatched", "strided", "channels_last", "empty"))
+@pytest.mark.parametrize(
+    "layout",
+    ("unbatched", "strided", "strided_grad", "strided_index", "channels_last", "empty"),
+)
 def test_accuracy_max_pool3d_with_indices_backward_ascend_dispatch(dtype, layout):
     if flag_gems.vendor_name != "ascend":
         pytest.skip("Tests the Ascend backend override and its supported input layouts")
@@ -230,9 +233,12 @@ def test_accuracy_max_pool3d_with_indices_backward_ascend_dispatch(dtype, layout
     if layout == "channels_last":
         x = _as_channels_last_3d(x)
         index = _as_channels_last_3d(index)
-    if layout == "strided":
+    if layout in ("strided", "strided_grad"):
         grad = grad.transpose(-2, -1).contiguous().transpose(-2, -1)
+        assert not grad.is_contiguous()
+    if layout in ("strided", "strided_index"):
         index = index.transpose(-3, -1).contiguous().transpose(-3, -1)
+        assert not index.is_contiguous()
 
     assert "_ascend" in flag_gems.max_pool3d_with_indices_backward.__module__.split(".")
     result = flag_gems.max_pool3d_with_indices_backward(
