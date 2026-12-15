@@ -57,8 +57,8 @@ from flag_gems.ops.int_repr import (
     _int_view,
     _is_storage_dense,
     _padded,
-    int_repr as _generic_int_repr,
 )
+from flag_gems.ops.int_repr import int_repr as _generic_int_repr
 
 logger = logging.getLogger(__name__)
 
@@ -172,12 +172,6 @@ def _int_repr_strided_kernel(
         tl.store(out_ptr + oidx, val, mask=mask)
 
 
-def _byte_span_alias(tensor, dtype, storage_offset, n):
-    """Metadata-only ``set_`` alias of ``tensor``'s storage over ``n`` elements.
-
-    ``storage_offset`` is in units of ``dtype``'s element size.  No device work
-    and no payload allocation happen here.
-    """
 def _byte_span_alias(tensor, dtype, storage_offset, n):
     """Metadata-only ``set_`` alias of ``tensor``'s storage over ``n`` elements.
 

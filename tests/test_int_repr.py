@@ -298,49 +298,15 @@ def _skip_unbuildable_layout(layout):
             "drops the quantizer and expand falls back to the cpu, so the "
             "device int_repr kernel cannot be exercised"
         )
-    if layout in _KUNLUNXIN_UNBUILDABLE_LAYOUTS and flag_gems.vendor_name == "kunlunxin":
+    if (
+        layout in _KUNLUNXIN_UNBUILDABLE_LAYOUTS
+        and flag_gems.vendor_name == "kunlunxin"
+    ):
         pytest.skip(
             "kunlunxin backend cannot build a channels_last quantized view "
             "(the memory-format copy is unimplemented), so the device "
             "int_repr kernel cannot be exercised"
         )
-
-
-def _vendor_native_reference(inp):
-    """Native-op oracle for quantized views the kunlunxin backend cannot clone.
-
-    ``to_reference`` clones the input on the device, but the XPU backend has no
-    copy kernel for non-contiguous quantized tensors (copy_kernel.cpp:473), so
-    views like transpose / strided-last / expand cannot be referenced that way.
-    The native ``aten::int_repr`` reads the raw codes of those views directly,
-    so it is used as the oracle on the original input for kunlunxin only; every
-    other vendor keeps ``to_reference``.
-    """
-    if (
-        flag_gems.vendor_name == "kunlunxin"
-        and inp.is_quantized
-        and not inp.is_contiguous()
-    ):
-        return torch.ops.aten.int_repr(inp)
-    return None
-
-
-def _layout_reference(inp):
-    """Oracle for quantized views, placed on the oracle device.
-
-    ``_vendor_native_reference`` returns the native *device-side* aliasing view
-    of the quantized storage.  Under ``--ref cpu`` (TO_CPU) the comparison runs
-    on the CPU and ``gems_assert_equal`` moves the result there, so the native
-    view is materialised to the CPU first; the ``to_reference`` branch already
-    produced a CPU oracle.  Plain (non-TO_CPU) runs keep the view on the device.
-    """
-    ref_out = _vendor_native_reference(inp)
-    if ref_out is None:
-        ref_inp = to_reference(inp)
-        ref_out = torch.ops.aten.int_repr(ref_inp)
-    elif TO_CPU:
-        ref_out = ref_out.cpu()
-    return ref_out
 
 
 def _sentinel(out_dtype):
@@ -460,7 +426,23 @@ def test_int_repr(shape, value_range, qdtype):
 def test_int_repr_result_is_independent_of_input_storage(qdtype, layout):
     _skip_unbuildable_layout(layout)
     inp = _apply_layout(_quantized_input((2, 19, 7), qdtype, ["-1", "1"]), layout)
-    expected = _layout_reference(inp)
+    if (
+        flag_gems.vendor_name == "kunlunxin"
+        and inp.is_quantized
+        and not inp.is_contiguous()
+    ):
+        # ``to_reference`` clones the input on the device, but the XPU backend
+        # has no copy kernel for non-contiguous quantized tensors
+        # (copy_kernel.cpp:473), so the native ``aten::int_repr`` reads the raw
+        # codes of the view directly and is used as the oracle.
+        expected = torch.ops.aten.int_repr(inp)
+        if TO_CPU:
+            # Under ``--ref cpu`` the comparison runs on the CPU, so the
+            # native view is materialised there first.
+            expected = expected.cpu()
+    else:
+        ref_inp = to_reference(inp)
+        expected = torch.ops.aten.int_repr(ref_inp)
 
     res_out = flag_gems.int_repr(inp)
     utils.gems_assert_equal(res_out, expected, equal_nan=True)
@@ -553,7 +535,23 @@ def test_int_repr_out_writes_through_strided_buffer(qdtype):
 def test_int_repr_reads_layout(layout, shape, qdtype):
     _skip_unbuildable_layout(layout)
     inp = _apply_layout(_quantized_input(shape, qdtype, ["-1", "1"]), layout)
-    ref_out = _layout_reference(inp)
+    if (
+        flag_gems.vendor_name == "kunlunxin"
+        and inp.is_quantized
+        and not inp.is_contiguous()
+    ):
+        # ``to_reference`` clones the input on the device, but the XPU backend
+        # has no copy kernel for non-contiguous quantized tensors
+        # (copy_kernel.cpp:473), so the native ``aten::int_repr`` reads the raw
+        # codes of the view directly and is used as the oracle.
+        ref_out = torch.ops.aten.int_repr(inp)
+        if TO_CPU:
+            # Under ``--ref cpu`` the comparison runs on the CPU, so the
+            # native view is materialised there first.
+            ref_out = ref_out.cpu()
+    else:
+        ref_inp = to_reference(inp)
+        ref_out = torch.ops.aten.int_repr(ref_inp)
     res_out = flag_gems.int_repr(inp)
 
     utils.gems_assert_equal(res_out, ref_out, equal_nan=True)
