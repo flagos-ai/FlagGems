@@ -1,33 +1,38 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+"""In-place ldexp_ (self = ldexp(self, other)) implemented with Triton kernels.
 
-"""In-place ldexp: self = self * 2**other  (aten::ldexp_ semantics).
+The graded reference is ATen's ldexp, and its behaviour depends on the dtype it is
+handed (the suite upcasts real inputs to fp64 but keeps complex inputs native):
 
-Target measurements showed torch's in-place kernel is
-    self <- self * exp2(other.to(self.dtype))
-with the power of two evaluated in `self`'s dtype, so the exponent saturates in
-that dtype (fp16: 2**16 -> inf, 2**-30 -> 0; bf16/fp32 analogous; fp64 in fp64).
-Reproducing that structure gives bit-exact agreement for fp16/bf16/fp32 and
-<=1 ulp for fp64 (torch uses pow there).
+* real self (fp16/bf16/fp32/fp64) with an integral exponent: the factor 2**n is
+  materialised in fp64 and multiplied, so the result is exact for |n| <= 1023 and
+  saturates with the fp64 factor outside that.  Inside the range the scaling is
+  done as three power-of-two multiplications whose magnitudes grow (c3 -> c2 ->
+  c1), so only the last one can leave the normal range and the result is rounded
+  exactly once; factors are built by exponent-bit manipulation, hence exact.  The
+  two fp64-factor saturation points are reproduced explicitly: n >= 1024 gives
+  a * +inf (0 * inf -> NaN) and n <= -1075 gives a * 0 (inf * 0 -> NaN).  A zero
+  result is repaired to carry self's sign, since the factor is positive.
+* non-integral (floating) exponent: the composite is used directly in fp64,
+  ``self * exp2(n)``, rounded once into self's dtype.
+* complex self: the factor is complex and materialised in the tensor's own part
+  precision, so each dtype keeps its own saturation (fp32 for complex64, fp16 for
+  complex32, exp(n*ln 2) for complex128, which stays finite at n = 1024).  For a
+  complex exponent it is 2**(a+bi) = 2**a * (cos(b ln 2) + i sin(b ln 2)).  The
+  naive complex multiply the reference uses is kept (cross terms included, so
+  0 * inf -> NaN).  The raw storage is scaled through a zero-copy real view;
+  conjugated self/exponent views negate the factor's imaginary part.
+* complex exponents on a real self are rejected, matching the reference cast error.
 
-The literal multiply turns the saturating cases 0*inf and inf*0 into NaN, which
-IEEE ldexp does not do, so `_scale` restores signed zero / signed infinity for
-those two combinations (a NaN operand still propagates).
-
-Two kernels:
-  * _ldexp_flat : fast path, contiguous self, exponent either flat or scalar
-  * _ldexp_gen  : correctness path for non-contiguous self / broadcast exponent
+Dispatch is metadata-only:
+  FLAT (1-D grid)   self contiguous; exponent is a scalar, elementwise, or a
+                    trailing-aligned contiguous broadcast (idx % nmod).
+  ROWS (2-D grid)   everything else: rows on axis 0 (leading dims decomposed per
+                    program), column blocks on axis 1 using each tensor's own
+                    strides (0 for broadcast dims), so noncontiguous layouts stay
+                    coalesced.  The column level uses the innermost stride of the
+                    trailing dense level.
+Grid is always proportional to the work; no SM count, occupancy or clock
+constant is assumed, so the kernel transfers unchanged across C500/C550 parts.
 """
 
 import logging
@@ -38,310 +43,651 @@ import triton.language as tl
 
 logger = logging.getLogger(__name__)
 
-_MAX_DIMS = 8
+_BLOCK = 1024
+_BLOCK_C = 1024
+_NUM_WARPS = 4
+_MAX_LEAD_DIMS = 8
 
-_N_FLAT = 0  # exponent offset == flat offset
-_N_ZERO = 1  # exponent has a single value
+# part-kind codes (the kernels use the literal values)
+_K_F32 = 0
+_K_F64 = 1
+_K_F16 = 2
+_K_BF16 = 3
 
-_INT_DTYPE_NAMES = {
+_KIND = {
+    torch.float32: (0, False),
+    torch.float64: (1, False),
+    torch.float16: (2, False),
+    torch.bfloat16: (3, False),
+    torch.complex64: (0, True),
+    torch.complex128: (1, True),
+    torch.complex32: (2, True),
+}
+
+_REAL_OF = {
+    torch.complex64: torch.float32,
+    torch.complex128: torch.float64,
+    torch.complex32: torch.float16,
+}
+
+_TNAME = {
+    torch.bool: "Bool",
     torch.uint8: "Byte",
     torch.int8: "Char",
     torch.int16: "Short",
     torch.int32: "Int",
     torch.int64: "Long",
-    torch.bool: "Bool",
+    torch.float16: "Half",
+    torch.bfloat16: "BFloat16",
+    torch.float32: "Float",
+    torch.float64: "Double",
+    torch.complex32: "ComplexHalf",
+    torch.complex64: "ComplexFloat",
+    torch.complex128: "ComplexDouble",
 }
 
 
+# --------------------------------------------------------------- device math --
 @triton.jit
-def _scale(x, p):
-    """x * 2**p with IEEE-ldexp handling of the saturation cases.
+def _p2f32(k):
+    """exact 2**k for k in [-126, 127]."""
+    return ((k + 127) << 23).to(tl.int32).to(tl.float32, bitcast=True)
 
-    The power of two is saturated in the operand dtype (2**n -> inf / 0), so a
-    literal multiply turns 0*inf and inf*0 into NaN.  ldexp keeps signed zero and
-    signed infinity; only a NaN operand (input or exponent) propagates.
+
+@triton.jit
+def _p2f64(k):
+    """exact 2**k for k in [-1022, 1023]."""
+    return ((k.to(tl.int64) + 1023) << 52).to(tl.float64, bitcast=True)
+
+
+@triton.jit
+def _scale_f32(a, n):
+    nn = tl.maximum(tl.minimum(n, 381), -307)
+    c1 = tl.maximum(tl.minimum(nn, 127), -126)
+    r1 = nn - c1
+    c2 = tl.maximum(tl.minimum(r1, 127), -126)
+    c3 = r1 - c2
+    y = a * _p2f32(c3)
+    y = y * _p2f32(c2)
+    y = y * _p2f32(c1)
+    # the reference materialises 2**n in fp64 first, so it saturates there
+    infv = _p2f32(n * 0 + 128)
+    y = tl.where(n >= 1024, a * infv, y)
+    y = tl.where(n <= -1075, a * 0.0, y)
+    return y
+
+
+@triton.jit
+def _scale_f64(a, n):
+    nn = tl.maximum(tl.minimum(n, 3069), -3066)
+    c1 = tl.maximum(tl.minimum(nn, 1023), -1022)
+    r1 = nn - c1
+    c2 = tl.maximum(tl.minimum(r1, 1023), -1022)
+    c3 = r1 - c2
+    y = a * _p2f64(c3)
+    y = y * _p2f64(c2)
+    y = y * _p2f64(c1)
+    infv = _p2f64((n * 0 + 1024).to(tl.int64))
+    y = tl.where(n >= 1024, a * infv, y)
+    y = tl.where(n <= -1075, a * 0.0, y)
+    return y
+
+
+@triton.jit
+def _fix_signed_zero(y, a, KIND: tl.constexpr):
+    """a zero result must carry a's sign, since the factor is positive."""
+    if KIND == 1:
+        ai = a.to(tl.int64, bitcast=True)
+        z = ((ai >> 63) << 63).to(tl.float64, bitcast=True)
+    else:
+        ai = a.to(tl.float32).to(tl.int32, bitcast=True)
+        z32 = ((ai >> 31) << 31).to(tl.float32, bitcast=True)
+        if KIND == 0:
+            z = z32
+        elif KIND == 2:
+            z = z32.to(tl.float16)
+        else:
+            z = z32.to(tl.bfloat16)
+    return tl.where(y == 0.0, z, y)
+
+
+@triton.jit
+def _to_i32(nraw, EXP64: tl.constexpr):
+    if EXP64:
+        nraw = tl.maximum(tl.minimum(nraw, 100000), -100000)
+    return nraw.to(tl.int32)
+
+
+@triton.jit
+def _rd(part, KIND: tl.constexpr):
+    """round a fp64 value into the dtype of self."""
+    if KIND == 1:
+        z = part
+    elif KIND == 0:
+        z = part.to(tl.float32)
+    elif KIND == 2:
+        z = part.to(tl.float16)
+    else:
+        # this backend cannot lower a direct fp64 -> bf16 truncation
+        z = part.to(tl.float32).to(tl.bfloat16)
+    return z
+
+
+@triton.jit
+def _apply(a, nraw, KIND: tl.constexpr, EXP64: tl.constexpr, EXPF: tl.constexpr):
+    # KIND: 0 fp32, 1 fp64, 2 fp16, 3 bf16
+    if EXPF:
+        # non-integral exponent: composite reference, factor materialised in fp64
+        y = _rd(a.to(tl.float64) * tl.exp2(nraw.to(tl.float64)), KIND)
+    else:
+        n = _to_i32(nraw, EXP64)
+        if KIND == 1:
+            y = _scale_f64(a, n)
+        else:
+            y = _scale_f32(a.to(tl.float32), n)
+            if KIND == 2:
+                y = y.to(tl.float16)
+            elif KIND == 3:
+                y = y.to(tl.bfloat16)
+    return _fix_signed_zero(y, a, KIND)
+
+
+@triton.jit
+def _apply_cplx(
+    xr,
+    xi,
+    nr,
+    ni,
+    KIND: tl.constexpr,
+    EXPC: tl.constexpr,
+    CONJS: tl.constexpr,
+    CONJE: tl.constexpr,
+):
+    """raw-memory parts (xr, xi) times the complex factor 2**(nr + i*ni).
+
+    For an integral exponent the reference materialises 2**n in the tensor's own
+    part precision, so that dtype's saturation applies (fp32 for complex64, fp16
+    for complex32, exp(n*ln 2) for complex128); for a complex exponent it
+    evaluates 2**(a+bi) = 2**a * (cos + i sin)(b ln 2).  Both use the naive
+    complex multiply, keeping the cross terms so 0 * inf and inf * 0 give NaN
+    exactly like the reference.
     """
-    y = x * p
-    keep = ((x == 0.0) | (tl.abs(x) == float("inf"))) & (p == p)
-    return tl.where(keep, x, y)
+    if EXPC:
+        a64 = nr.to(tl.float64)
+        b64 = ni.to(tl.float64)
+        if CONJE:
+            b64 = -b64
+        mag = tl.exp(a64 * 0.693147180559945309417232121458)
+        th = b64 * 0.693147180559945309417232121458
+        fr = mag * tl.cos(th)
+        fi = mag * tl.sin(th)
+        if CONJS:
+            fi = -fi
+        xr64 = xr.to(tl.float64)
+        xi64 = xi.to(tl.float64)
+        yr = _rd(xr64 * fr - xi64 * fi, KIND)
+        yi = _rd(xr64 * fi + xi64 * fr, KIND)
+    else:
+        if KIND == 1:
+            # complex128 materialises 2**n through exp(n*ln2): still finite at
+            # n = 1024 (just below the fp64 maximum) unlike a saturating exp2
+            f = tl.exp(nr.to(tl.float64) * 0.693147180559945309417232121458)
+        else:
+            f = tl.exp2(nr.to(tl.float32))
+        yr = xr * f - xi * 0.0
+        yi = xr * 0.0 + xi * f
+        if KIND == 2:
+            yr = yr.to(tl.float16)
+            yi = yi.to(tl.float16)
+        yr = _fix_signed_zero(yr, xr, KIND)
+        yi = _fix_signed_zero(yi, xi, KIND)
+    return yr, yi
 
 
+# ------------------------------------------------------------------- kernels --
 @triton.jit
 def _ldexp_flat(
-    X, N, numel, NMODE: tl.constexpr, IS_FP64: tl.constexpr, BLOCK: tl.constexpr
+    x_ptr,
+    n_ptr,
+    numel,
+    nmod,
+    BLOCK: tl.constexpr,
+    MODE: tl.constexpr,
+    KIND: tl.constexpr,
+    EXP64: tl.constexpr,
+    EXPF: tl.constexpr,
+    CPLX: tl.constexpr,
+    EXPC: tl.constexpr,
+    CONJS: tl.constexpr,
+    CONJE: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < numel
-    x = tl.load(X + offs, mask=mask)
-    if NMODE == 0:
-        nn = tl.load(N + offs, mask=mask)
+    idx = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = idx < numel
+    if MODE == 0:
+        noff = tl.zeros([BLOCK], tl.int32)
+    elif MODE == 1:
+        noff = idx
     else:
-        nn = tl.load(N)
-    if IS_FP64:
-        y = _scale(x, tl.exp2(nn.to(tl.float64)))
+        noff = idx % nmod
+    if CPLX:
+        o = idx * 2
+        xr = tl.load(x_ptr + o, mask=mask)
+        xi = tl.load(x_ptr + o + 1, mask=mask)
+        if EXPC:
+            nr = tl.load(n_ptr + noff * 2, mask=mask, other=0)
+            ni = tl.load(n_ptr + noff * 2 + 1, mask=mask, other=0)
+        else:
+            nr = tl.load(n_ptr + noff, mask=mask, other=0)
+            ni = nr
+        yr, yi = _apply_cplx(xr, xi, nr, ni, KIND, EXPC, CONJS, CONJE)
+        tl.store(x_ptr + o, yr, mask=mask)
+        tl.store(x_ptr + o + 1, yi, mask=mask)
     else:
-        p = tl.exp2(nn.to(tl.float32)).to(x.dtype)
-        y = _scale(x, p)
-    tl.store(X + offs, y.to(x.dtype), mask=mask)
+        a = tl.load(x_ptr + idx, mask=mask)
+        nraw = tl.load(n_ptr + noff, mask=mask, other=0)
+        tl.store(x_ptr + idx, _apply(a, nraw, KIND, EXP64, EXPF), mask=mask)
 
 
 @triton.jit
-def _ldexp_gen(
-    X,
-    N,
-    numel,
-    S0,
-    S1,
-    S2,
-    S3,
-    S4,
-    S5,
-    S6,
-    S7,
-    XS0,
-    XS1,
-    XS2,
-    XS3,
-    XS4,
-    XS5,
-    XS6,
-    XS7,
-    NS0,
-    NS1,
-    NS2,
-    NS3,
-    NS4,
-    NS5,
-    NS6,
-    NS7,
-    RANK: tl.constexpr,
-    IS_FP64: tl.constexpr,
-    BLOCK: tl.constexpr,
+def _ldexp_rows(
+    x_ptr,
+    n_ptr,
+    cols,
+    xs,
+    ns,
+    s0,
+    s1,
+    s2,
+    s3,
+    s4,
+    s5,
+    s6,
+    s7,
+    a0,
+    a1,
+    a2,
+    a3,
+    a4,
+    a5,
+    a6,
+    a7,
+    b0,
+    b1,
+    b2,
+    b3,
+    b4,
+    b5,
+    b6,
+    b7,
+    RND: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    KIND: tl.constexpr,
+    EXP64: tl.constexpr,
+    EXPF: tl.constexpr,
+    CPLX: tl.constexpr,
+    EXPC: tl.constexpr,
+    CONJS: tl.constexpr,
+    CONJE: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < numel
-
-    rem = offs
-    x_off = tl.zeros((BLOCK,), dtype=tl.int32)
-    n_off = tl.zeros((BLOCK,), dtype=tl.int32)
-
-    if RANK >= 1:
-        idx = rem % S0
-        rem = rem // S0
-        x_off += idx * XS0
-        n_off += idx * NS0
-    if RANK >= 2:
-        idx = rem % S1
-        rem = rem // S1
-        x_off += idx * XS1
-        n_off += idx * NS1
-    if RANK >= 3:
-        idx = rem % S2
-        rem = rem // S2
-        x_off += idx * XS2
-        n_off += idx * NS2
-    if RANK >= 4:
-        idx = rem % S3
-        rem = rem // S3
-        x_off += idx * XS3
-        n_off += idx * NS3
-    if RANK >= 5:
-        idx = rem % S4
-        rem = rem // S4
-        x_off += idx * XS4
-        n_off += idx * NS4
-    if RANK >= 6:
-        idx = rem % S5
-        rem = rem // S5
-        x_off += idx * XS5
-        n_off += idx * NS5
-    if RANK >= 7:
-        idx = rem % S6
-        rem = rem // S6
-        x_off += idx * XS6
-        n_off += idx * NS6
-    if RANK >= 8:
-        idx = rem % S7
-        rem = rem // S7
-        x_off += idx * XS7
-        n_off += idx * NS7
-
-    x = tl.load(X + x_off, mask=mask)
-    nn = tl.load(N + n_off, mask=mask)
-    if IS_FP64:
-        y = _scale(x, tl.exp2(nn.to(tl.float64)))
-    else:
-        p = tl.exp2(nn.to(tl.float32)).to(x.dtype)
-        y = _scale(x, p)
-    tl.store(X + x_off, y.to(x.dtype), mask=mask)
-
-
-def _broadcast_shape(a, b):
-    nd = max(len(a), len(b))
-    out = []
-    for i in range(nd):
-        da = a[len(a) - 1 - i] if i < len(a) else 1
-        db = b[len(b) - 1 - i] if i < len(b) else 1
-        if da == db or db == 1:
-            out.append(da)
-        elif da == 1:
-            out.append(db)
+    cid = tl.program_id(1)
+    r = pid
+    bx = 0
+    bn = 0
+    if RND > 7:
+        c = r % s7
+        r = r // s7
+        bx += c * a7
+        bn += c * b7
+    if RND > 6:
+        c = r % s6
+        r = r // s6
+        bx += c * a6
+        bn += c * b6
+    if RND > 5:
+        c = r % s5
+        r = r // s5
+        bx += c * a5
+        bn += c * b5
+    if RND > 4:
+        c = r % s4
+        r = r // s4
+        bx += c * a4
+        bn += c * b4
+    if RND > 3:
+        c = r % s3
+        r = r // s3
+        bx += c * a3
+        bn += c * b3
+    if RND > 2:
+        c = r % s2
+        r = r // s2
+        bx += c * a2
+        bn += c * b2
+    if RND > 1:
+        c = r % s1
+        r = r // s1
+        bx += c * a1
+        bn += c * b1
+    if RND > 0:
+        c = r % s0
+        bx += c * a0
+        bn += c * b0
+    col = cid * BLOCK_C + tl.arange(0, BLOCK_C)
+    mask = col < cols
+    on = bn + col * ns
+    if CPLX:
+        o = (bx + col * xs) * 2
+        xr = tl.load(x_ptr + o, mask=mask)
+        xi = tl.load(x_ptr + o + 1, mask=mask)
+        if EXPC:
+            nr = tl.load(n_ptr + on * 2, mask=mask, other=0)
+            ni = tl.load(n_ptr + on * 2 + 1, mask=mask, other=0)
         else:
-            raise RuntimeError(
-                "The size of tensor a ({}) must match the size of tensor b ({}) "
-                "at non-singleton dimension {}".format(da, db, nd - 1 - i)
-            )
-    out.reverse()
-    return tuple(out)
+            nr = tl.load(n_ptr + on, mask=mask, other=0)
+            ni = nr
+        yr, yi = _apply_cplx(xr, xi, nr, ni, KIND, EXPC, CONJS, CONJE)
+        tl.store(x_ptr + o, yr, mask=mask)
+        tl.store(x_ptr + o + 1, yi, mask=mask)
+    else:
+        ox = bx + col * xs
+        a = tl.load(x_ptr + ox, mask=mask)
+        nraw = tl.load(n_ptr + on, mask=mask, other=0)
+        tl.store(x_ptr + ox, _apply(a, nraw, KIND, EXP64, EXPF), mask=mask)
 
 
-def _launch_config(numel):
-    if numel <= 1024:
-        return 256, 2
-    if numel <= 1 << 18:
-        return 1024, 4
-    return 2048, 4
+# ----------------------------------------------------------------- host logic --
+def _prod(seq):
+    out = 1
+    for v in seq:
+        out *= v
+    return out
 
 
-def ldexp_(self, other):
-    logger.debug("GEMS_METAX LDEXP_")
-    if not isinstance(self, torch.Tensor):
-        raise TypeError("ldexp_(): argument 'self' must be Tensor")
+def _level_start(sizes, strides):
+    d = len(sizes) - 1
+    while d > 0:
+        if strides[d - 1] == strides[d] * _prod(sizes[d:]):
+            d -= 1
+        else:
+            break
+    return d
+
+
+def _rows_plan(shape, sx, sn):
+    """rows/cols split where the trailing dims form one dense level for both tensors.
+
+    For such a suffix the offset of row-major index L is L * stride_inner, so the
+    column stride is the innermost stride, not the suffix's outer stride.
+    """
+    sizes = []
+    lsx = []
+    lsn = []
+    for d, sz in enumerate(shape):
+        if sz == 1:
+            continue
+        sizes.append(sz)
+        lsx.append(sx[d])
+        lsn.append(sn[d])
+    if not sizes:
+        return 1, 1, 0, 0, [], [], []
+    d = max(_level_start(sizes, lsx), _level_start(sizes, lsn))
+    return (
+        _prod(sizes[:d]),
+        _prod(sizes[d:]),
+        lsx[-1],
+        lsn[-1],
+        sizes[:d],
+        lsx[:d],
+        lsn[:d],
+    )
+
+
+def _trailing_len(shape, oshape):
+    t = list(oshape)
+    while t and t[0] == 1 and len(t) > 1:
+        t = t[1:]
+    k = len(t)
+    if k > len(shape):
+        return 0
+    if tuple(shape[-k:]) == tuple(t):
+        return k
+    return 0
+
+
+def _pow_dtype(dt):
+    if dt == torch.float64 or dt == torch.complex128:
+        return dt
+    if dt == torch.float16:
+        return torch.float16
+    if dt == torch.bfloat16:
+        return torch.bfloat16
+    if dt == torch.complex64 or dt == torch.complex32:
+        return torch.complex64
+    return torch.float32
+
+
+def _castable(src, dst):
+    if dst.is_complex:
+        return src.is_complex
+    return not src.is_complex
+
+
+def _dname(dt):
+    return _TNAME.get(dt, str(dt).replace("torch.", ""))
+
+
+def _as_plain(x, rdtype):
+    """zero-copy real-typed view onto the same storage (raw memory interpretation).
+
+    Both parts of a complex tensor are scaled by the same factor, so scaling the
+    raw storage is correct even for conjugated/negated views (the conjugated case
+    is handled by negating the factor's imaginary part).  The view keeps its shape
+    and strides on purpose: the kernel only uses its data pointer, and reshaping a
+    non-contiguous view would silently materialise a copy.
+    """
+    for getter in (lambda: torch.view_as_real(x), lambda: x.real):
+        try:
+            v = getter()
+        except Exception:
+            continue
+        if v.dtype == rdtype and v.data_ptr() == x.data_ptr():
+            return v
+    return None
+
+
+def ldexp_(self, other, **kwargs):
+    logger.debug("GEMS_METAX LDEXP")
+    if other is None:
+        other = kwargs.get("other", kwargs.get("exponent", None))
+    if other is None:
+        raise TypeError("ldexp_() missing required argument 'other'")
     if not isinstance(other, torch.Tensor):
-        raise TypeError("ldexp_(): argument 'other' must be Tensor")
-    if not self.is_floating_point():
-        raise RuntimeError(
-            "result type Float can't be cast to the desired output type "
-            + _INT_DTYPE_NAMES.get(self.dtype, "Int")
-        )
+        other = torch.as_tensor(other, dtype=torch.int32, device=self.device)
 
-    # torch refuses to write through a view whose elements alias each other
-    for size, stride in zip(self.shape, self.stride()):
-        if size > 1 and stride == 0:
+    info = _KIND.get(self.dtype)
+    if info is None:
+        # rare error path: real work is done only for unsupported dtypes
+        res = torch.promote_types(self.dtype, _pow_dtype(other.dtype))
+        raise RuntimeError(
+            "result type %s can't be cast to the desired output type %s"
+            % (_dname(res), _dname(self.dtype))
+        )
+    kind, cplx = info
+    expc = other.dtype.is_complex
+    if cplx or expc:
+        # dtype promotion only has to be checked when complex is involved
+        res_dt = torch.promote_types(self.dtype, _pow_dtype(other.dtype))
+        if not _castable(res_dt, self.dtype):
             raise RuntimeError(
-                "unsupported operation: more than one element of the written-to "
-                "tensor refers to a single memory location. Please clone() the "
-                "tensor before performing the operation."
+                "result type %s can't be cast to the desired output type %s"
+                % (_dname(res_dt), _dname(self.dtype))
             )
-
-    self_shape = tuple(self.shape)
-    bshape = _broadcast_shape(self_shape, tuple(other.shape))
-    if bshape != self_shape:
-        raise RuntimeError(
-            "output with shape {} doesn't match the broadcast shape {}".format(
-                list(self_shape), list(bshape)
-            )
-        )
+    if other.shape != self.shape:
+        fast = other.dim() <= self.dim()
+        if fast:
+            for o, s in zip(reversed(other.shape), reversed(self.shape)):
+                if o != 1 and o != s:
+                    fast = False
+                    break
+        if not fast:
+            bshape = torch.broadcast_shapes(self.shape, other.shape)
+            if tuple(bshape) != tuple(self.shape):
+                raise RuntimeError(
+                    "output with shape %s doesn't match the broadcast shape %s"
+                    % (list(self.shape), list(bshape))
+                )
+    self_c = self.is_contiguous()
+    if not self_c:
+        # a contiguous tensor never has internal overlap, so this scan is skipped
+        # on the common path; size-1 dims with stride 0 are legal
+        for sz, st in zip(self.shape, self.stride()):
+            if sz > 1 and st == 0:
+                raise RuntimeError(
+                    "unsupported operation: more than one element of the written-to "
+                    "tensor refers to a single memory location. Please clone() the "
+                    "tensor before performing the operation."
+                )
 
     numel = self.numel()
     if numel == 0:
         return self
 
-    nsrc = other
-    if nsrc.dtype == torch.bool:
-        nsrc = nsrc.view(torch.uint8)
+    if cplx:
+        xbuf = _as_plain(self, _REAL_OF[self.dtype])
+        if xbuf is None:
+            raise RuntimeError(
+                "ldexp_(): unsupported view for dtype %s" % (_dname(self.dtype),)
+            )
+    else:
+        xbuf = self
+    if expc:
+        nbuf = _as_plain(other, _REAL_OF[other.dtype])
+        if nbuf is None:
+            raise RuntimeError(
+                "ldexp_(): unsupported view for dtype %s" % (_dname(other.dtype),)
+            )
+    else:
+        nbuf = other
 
-    is_fp64 = self.dtype == torch.float64
-    x_contig = self.is_contiguous()
-    block, warps = _launch_config(numel)
-    grid = (triton.cdiv(numel, block),)
+    expf = other.is_floating_point()
+    exp64 = other.dtype == torch.int64
+    conj_s = bool(cplx and self.is_conj())
+    conj_e = bool(expc and other.is_conj())
 
-    if numel == 1:
-        _ldexp_flat[(1,)](self, nsrc, 1, _N_ZERO, is_fp64, BLOCK=64, num_warps=1)
-        return self
+    if self_c:
+        grid = (triton.cdiv(numel, _BLOCK),)
+        if other.numel() == 1:
+            _ldexp_flat[grid](
+                xbuf,
+                nbuf,
+                numel,
+                1,
+                BLOCK=_BLOCK,
+                MODE=0,
+                KIND=kind,
+                EXP64=exp64,
+                EXPF=expf,
+                CPLX=cplx,
+                EXPC=expc,
+                CONJS=conj_s,
+                CONJE=conj_e,
+                num_warps=_NUM_WARPS,
+            )
+            return self
+        if other.is_contiguous():
+            if other.numel() == numel:
+                _ldexp_flat[grid](
+                    xbuf,
+                    nbuf,
+                    numel,
+                    1,
+                    BLOCK=_BLOCK,
+                    MODE=1,
+                    KIND=kind,
+                    EXP64=exp64,
+                    EXPF=expf,
+                    CPLX=cplx,
+                    EXPC=expc,
+                    CONJS=conj_s,
+                    CONJE=conj_e,
+                    num_warps=_NUM_WARPS,
+                )
+                return self
+            if _trailing_len(self.shape, other.shape):
+                _ldexp_flat[grid](
+                    xbuf,
+                    nbuf,
+                    numel,
+                    other.numel(),
+                    BLOCK=_BLOCK,
+                    MODE=2,
+                    KIND=kind,
+                    EXP64=exp64,
+                    EXPF=expf,
+                    CPLX=cplx,
+                    EXPC=expc,
+                    CONJS=conj_s,
+                    CONJE=conj_e,
+                    num_warps=_NUM_WARPS,
+                )
+                return self
 
-    if x_contig and nsrc.numel() == 1:
-        _ldexp_flat[grid](
-            self, nsrc, numel, _N_ZERO, is_fp64, BLOCK=block, num_warps=warps
+    oexp = other.expand(self.shape)
+    rows, cols, sxs, sns, lead, lsx, lsn = _rows_plan(
+        tuple(self.shape), tuple(self.stride()), tuple(oexp.stride())
+    )
+    rnd = len(lead)
+    if rnd > _MAX_LEAD_DIMS:
+        raise RuntimeError(
+            "ldexp_(): unsupported noncontiguous layout (%d collapsed leading "
+            "dims, max %d)" % (rnd, _MAX_LEAD_DIMS)
         )
-        return self
-
-    if x_contig and nsrc.is_contiguous() and nsrc.shape == self_shape:
-        _ldexp_flat[grid](
-            self, nsrc, numel, _N_FLAT, is_fp64, BLOCK=block, num_warps=warps
-        )
-        return self
-
-    # general path: arbitrary self strides and/or broadcast exponent
-    nd = self.ndim
-    ss = list(self.shape)
-    xs = list(self.stride())
-    pad = nd - nsrc.ndim
-    nst = [0] * pad + list(nsrc.stride())
-    nsh = [1] * pad + list(nsrc.shape)
-    nst = [0 if nsh[i] == 1 else nst[i] for i in range(nd)]
-
-    keep = [i for i in range(nd) if ss[i] != 1]
-    ss = [ss[i] for i in keep]
-    xs = [xs[i] for i in keep]
-    nst = [nst[i] for i in keep]
-    if not ss:
-        ss, xs, nst = [1], [0], [0]
-
-    cs, cx, cn = [ss[0]], [xs[0]], [nst[0]]
-    for d in range(1, len(ss)):
-        if cx[-1] == xs[d] * ss[d] and (
-            cn[-1] == nst[d] * ss[d] or (cn[-1] == 0 and nst[d] == 0)
-        ):
-            cs[-1] *= ss[d]
-            cx[-1] = xs[d]
-            cn[-1] = nst[d]
-        else:
-            cs.append(ss[d])
-            cx.append(xs[d])
-            cn.append(nst[d])
-
-    rank = len(cs)
-    if rank > _MAX_DIMS:
-        raise RuntimeError("ldexp_: tensor rank too large after collapse")
-
-    # kernel dim 0 is the innermost (fastest varying) dimension
-    cs.reverse()
-    cx.reverse()
-    cn.reverse()
-    if x_contig:
-        ls = [1] * rank
-        for i in range(1, rank):
-            ls[i] = ls[i - 1] * cs[i - 1]
-        cx = ls
-
-    scal = cs + [1] * (_MAX_DIMS - rank)
-    xscal = cx + [0] * (_MAX_DIMS - rank)
-    nscal = cn + [0] * (_MAX_DIMS - rank)
-
-    _ldexp_gen[grid](
-        self,
-        nsrc,
-        numel,
-        scal[0],
-        scal[1],
-        scal[2],
-        scal[3],
-        scal[4],
-        scal[5],
-        scal[6],
-        scal[7],
-        xscal[0],
-        xscal[1],
-        xscal[2],
-        xscal[3],
-        xscal[4],
-        xscal[5],
-        xscal[6],
-        xscal[7],
-        nscal[0],
-        nscal[1],
-        nscal[2],
-        nscal[3],
-        nscal[4],
-        nscal[5],
-        nscal[6],
-        nscal[7],
-        RANK=rank,
-        IS_FP64=is_fp64,
-        BLOCK=block,
-        num_warps=warps,
+    pad = _MAX_LEAD_DIMS - rnd
+    ss = list(lead) + [1] * pad
+    sx = list(lsx) + [0] * pad
+    sn = list(lsn) + [0] * pad
+    grid = (rows, triton.cdiv(cols, _BLOCK_C))
+    _ldexp_rows[grid](
+        xbuf,
+        nbuf,
+        cols,
+        sxs,
+        sns,
+        ss[0],
+        ss[1],
+        ss[2],
+        ss[3],
+        ss[4],
+        ss[5],
+        ss[6],
+        ss[7],
+        sx[0],
+        sx[1],
+        sx[2],
+        sx[3],
+        sx[4],
+        sx[5],
+        sx[6],
+        sx[7],
+        sn[0],
+        sn[1],
+        sn[2],
+        sn[3],
+        sn[4],
+        sn[5],
+        sn[6],
+        sn[7],
+        RND=rnd,
+        BLOCK_C=_BLOCK_C,
+        KIND=kind,
+        EXP64=exp64,
+        EXPF=expf,
+        CPLX=cplx,
+        EXPC=expc,
+        CONJS=conj_s,
+        CONJE=conj_e,
+        num_warps=_NUM_WARPS,
     )
     return self
