@@ -19,6 +19,8 @@ True division with float32 opmath; an integral list produces the default float
 dtype, matching ``torch.div`` and the generic ``_float_result`` promotion.
 """
 
+import logging
+
 import torch
 
 from ._foreach_binary_list import (
@@ -31,8 +33,11 @@ from ._foreach_binary_list import (
     same_length,
 )
 
+logger = logging.getLogger(__name__)
+
 
 def foreach_div_list(self, other):
+    logger.debug("GEMS_ASCEND FOREACH_DIV_LIST")
     xs = check_tensor_list(self, "self")
     ys = check_tensor_list(other, "other")
     same_length(xs, ys)

@@ -202,6 +202,7 @@ def _broadcast_eff_strides(shape, strides, out_ndim):
 
 
 def lcm(self, other):
+    logger.debug("GEMS_METAX LCM")
     out_dtype = torch.promote_types(self.dtype, other.dtype)
     out_shape = torch.broadcast_shapes(self.shape, other.shape)
     numel = 1

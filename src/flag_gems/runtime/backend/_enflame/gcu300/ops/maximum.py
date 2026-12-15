@@ -44,7 +44,7 @@ def maximum_kernel(X, Y):
 
 
 def maximum(X, Y):
-    logger.debug("GEMS_ENFLAME MAXIMUM")
+    logger.debug("GEMS_ENFLAME_GCU300 MAXIMUM")
     if _is_float64_scalar(X, Y):
         dev = X.device
         return torch.maximum(X.cpu(), Y.cpu()).to(dev)

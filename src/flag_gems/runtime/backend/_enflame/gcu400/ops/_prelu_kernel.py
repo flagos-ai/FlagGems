@@ -97,7 +97,7 @@ def _choose_launch(numel, itemsize):
 
 
 def _prelu_kernel(A, B):
-    logger.debug("GEMS_ENFLAME _PRELU_KERNEL")
+    logger.debug("GEMS_ENFLAME_GCU400 _PRELU_KERNEL")
     # Fall back to the generic pointwise template when shapes or dtypes differ
     # (broadcast / type promotion needed)
     if A.shape != B.shape or A.dtype != B.dtype:

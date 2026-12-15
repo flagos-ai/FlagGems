@@ -38,10 +38,14 @@ window):
   never change which binary or which values are produced.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 from triton.runtime import driver as _driver
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 _NDIM = 8
@@ -400,6 +404,7 @@ def _launch_multi(dense):
 
 
 def foreach_frac_(self):
+    logger.debug("GEMS_METAX FOREACH_FRAC_")
     if not isinstance(self, (list, tuple)):
         raise TypeError(_ERR_LIST)
     if len(self) == 0:
