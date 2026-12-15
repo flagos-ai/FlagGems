@@ -234,21 +234,25 @@ def _neg_inplace_functionalize(inp):
 
 # Unlike custom_op's non-aliasing outputs, this internal mutable operator must
 # return its input alias so ignored-return calls still rebase autograd history.
-_NEG_GRAPH_LIBRARY = torch.library.Library("flag_gems", "FRAGMENT")
-_NEG_GRAPH_LIBRARY.define(
-    "_neg_inplace_graph_v1(Tensor(a!) inp) -> Tensor(a!)",
-    tags=(torch.Tag.pt2_compliant_tag,),
-)
-_NEG_GRAPH_LIBRARY.impl(
-    "_neg_inplace_graph_v1", _neg_inplace_graph_impl, "CompositeExplicitAutograd"
-)
-_NEG_GRAPH_LIBRARY.impl("_neg_inplace_graph_v1", _neg_inplace_graph_fake, "Meta")
-_NEG_GRAPH_LIBRARY.impl(
-    "_neg_inplace_graph_v1", _neg_inplace_graph_autograd, "Autograd"
-)
-_NEG_GRAPH_LIBRARY.impl(
-    "_neg_inplace_graph_v1", _neg_inplace_functionalize, "Functionalize"
-)
+# The module can be executed more than once in one process (e.g. the C++
+# runtime's signature extractor re-executes it via importlib). Library.define
+# raises on a duplicate schema, so register only the first time.
+if not hasattr(torch.ops.flag_gems, "_neg_inplace_graph_v1"):
+    _NEG_GRAPH_LIBRARY = torch.library.Library("flag_gems", "FRAGMENT")
+    _NEG_GRAPH_LIBRARY.define(
+        "_neg_inplace_graph_v1(Tensor(a!) inp) -> Tensor(a!)",
+        tags=(torch.Tag.pt2_compliant_tag,),
+    )
+    _NEG_GRAPH_LIBRARY.impl(
+        "_neg_inplace_graph_v1", _neg_inplace_graph_impl, "CompositeExplicitAutograd"
+    )
+    _NEG_GRAPH_LIBRARY.impl("_neg_inplace_graph_v1", _neg_inplace_graph_fake, "Meta")
+    _NEG_GRAPH_LIBRARY.impl(
+        "_neg_inplace_graph_v1", _neg_inplace_graph_autograd, "Autograd"
+    )
+    _NEG_GRAPH_LIBRARY.impl(
+        "_neg_inplace_graph_v1", _neg_inplace_functionalize, "Functionalize"
+    )
 
 
 def neg(A):

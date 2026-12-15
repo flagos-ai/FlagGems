@@ -253,7 +253,7 @@ def _launch_tiled_scatter(
 
 
 def diagonal_backward(grad_output, input_sizes, offset, dim1, dim2):
-    logger.debug("GEMS_ENFLAME DIAGONAL_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 DIAGONAL_BACKWARD")
     input_sizes = tuple(input_sizes)
     grad_input = torch.empty(
         input_sizes, dtype=grad_output.dtype, device=grad_output.device

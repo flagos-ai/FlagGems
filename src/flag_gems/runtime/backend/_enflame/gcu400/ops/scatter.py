@@ -372,7 +372,7 @@ def _reduce_needs_fp32_upcast(dtype, reduce):
 
 
 def scatter(inp, dim, index, src, reduce=None):
-    logger.debug("GEMS_ENFLAME SCATTER")
+    logger.debug("GEMS_ENFLAME_GCU400 SCATTER")
 
     orig_dtype = inp.dtype
     needs_upcast = _reduce_needs_fp32_upcast(orig_dtype, reduce)
@@ -425,7 +425,7 @@ def scatter(inp, dim, index, src, reduce=None):
 
 
 def scatter_(inp, dim, index, src, reduce=None):
-    logger.debug("GEMS_ENFLAME SCATTER_")
+    logger.debug("GEMS_ENFLAME_GCU400 SCATTER_")
 
     orig_dtype = inp.dtype
     needs_upcast = _reduce_needs_fp32_upcast(orig_dtype, reduce)
