@@ -149,6 +149,7 @@ def _pick(numel):
 
 
 def special_legendre_polynomial_p(x, n):
+    logger.debug("GEMS_METAX SPECIAL_LEGENDRE_POLYNOMIAL_P")
     if not isinstance(x, torch.Tensor):
         raise TypeError("x must be a torch.Tensor")
     if not x.is_floating_point():

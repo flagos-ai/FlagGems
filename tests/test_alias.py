@@ -112,3 +112,74 @@ def test_alias_backward_single_kernel():
     backward = [(name, count) for name, count in launches if "alias" in name]
     assert len(backward) == 1 and backward[0][1] == 1, launches
     assert sum(count for _, count in launches) == 1, launches
+
+
+def _make_input(shape, dtype):
+    """fp8/integer inputs have no direct GPU random init; sample in fp32 and cast."""
+    if dtype in utils.BYTE_DTYPES:
+        return utils.randint_in_range(shape, dtype).to(flag_gems.device)
+    if dtype in utils.FP8_DTYPES:
+        return torch.randn(shape, dtype=torch.float32, device=flag_gems.device).to(
+            dtype
+        )
+    return torch.randn(shape, dtype=dtype, device=flag_gems.device)
+
+
+def _assert_view_metadata(res, ref, x):
+    """The view contract shared by every supported input: identical shape,
+    stride, storage alias and view-ness as native ATen."""
+    assert tuple(res.shape) == tuple(ref.shape)
+    assert tuple(res.stride()) == tuple(ref.stride())
+    assert res.data_ptr() == x.data_ptr(), "alias must share the input storage"
+    assert res._is_view()
+
+
+@pytest.mark.alias_backward
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize(
+    "dtype", utils.FLOAT_DTYPES + utils.BYTE_DTYPES + utils.FP8_DTYPES
+)
+def test_alias_view_metadata(shape, dtype):
+    # flag_gems.alias delegates to as_strided, a metadata-only view op that
+    # never touches element data, so every dtype ATen accepts must round-trip
+    # byte-identically through the FlagGems path too.
+    inp = _make_input(shape, dtype)
+    ref_inp = utils.to_reference(inp)
+
+    ref_out = torch.ops.aten.alias(ref_inp)
+    res_out = flag_gems.alias(inp)
+
+    utils.gems_assert_equal(res_out, ref_out)
+    _assert_view_metadata(res_out, ref_out, inp)
+
+
+@pytest.mark.alias_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES + utils.BYTE_DTYPES)
+def test_alias_view_mutation_propagates(dtype):
+    # alias is a view, not a copy: writes through it must reach the original
+    # tensor (the _copy variant behaves the other way).
+    inp = _make_input((4, 8), dtype)
+    # Pin two distinct source values: with random byte inputs the two sampled
+    # elements are equal ~1/256 of the time, which would make the mutation
+    # assertion below flaky.
+    if inp.numel() >= 2:
+        flat = inp.view(-1)
+        flat[0] = 0
+        flat[1] = 1
+    res = flag_gems.alias(inp)
+    snapshot = inp.clone()
+    res.view(-1)[0] = res.view(-1)[1]
+    assert inp.view(-1)[0].item() == res.view(-1)[1].item()
+    assert not torch.equal(inp, snapshot) or inp.numel() == 1
+
+
+@pytest.mark.alias_backward
+def test_alias_view_non_contiguous():
+    # ATen alias preserves the input layout; it must not fall back to a
+    # contiguous copy.
+    base = torch.randn(6, 8, device=flag_gems.device)
+    inp = base.t()
+    res = flag_gems.alias(inp)
+    assert res.data_ptr() == inp.data_ptr()
+    assert res.stride() == inp.stride()
+    utils.gems_assert_equal(res, inp.cpu())
