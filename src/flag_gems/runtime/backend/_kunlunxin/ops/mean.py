@@ -227,7 +227,11 @@ def mean_dim(x, dim, keepdim=False, *, dtype=None):
         # _tle_sum_row_kernel faults (-714) when M_tle is not a multiple of its
         # XBLOCK on Kunlunxin XPU, and _tle_sum_mid only handles K_tle >= _TLE_CORE_NUM.
         # Keep incompatible shapes on mean_dim_kernel so they never poison XPU context.
-        use_tle_mid = d_norm != x.ndim - 1 and K_tle >= _TLE_CORE_NUM and M_tle >= 4 * _TLE_CORE_NUM
+        use_tle_mid = (
+            d_norm != x.ndim - 1
+            and K_tle >= _TLE_CORE_NUM
+            and M_tle >= 4 * _TLE_CORE_NUM
+        )
         use_tle_row = (
             M_tle > 1 and M_tle % _tle_row_geom(M_tle, N_tle, x.element_size())[0] == 0
         )
