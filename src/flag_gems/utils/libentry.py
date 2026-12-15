@@ -58,6 +58,17 @@ except Exception:  # pragma: no cover - older/newer triton layouts
     _TritonOutOfResources = ()
 
 try:
+    # A backend compiler can reject a config for a reason that is neither
+    # RuntimeError nor OutOfResources: FlagTree ascend raises
+    # MLIRCompilationError (a bare TritonError) when a tile's fp32 accumulator
+    # exceeds the AI-core UB, bishengir's "cc overflow". Such a config has to
+    # be a non-candidate too, or the failure escapes tuning and aborts the
+    # whole operator call.
+    from triton.errors import TritonError as _TritonError
+except Exception:  # pragma: no cover - older/newer triton layouts
+    _TritonError = RuntimeError
+
+try:
     import triton.flagtune  # noqa: F401
 except ModuleNotFoundError as exc:
     if exc.name != "triton.flagtune":
@@ -1188,18 +1199,25 @@ class LibTuner(triton.runtime.Autotuner):
                         if ret is None:
                             try:
                                 ret = self._bench(*args, config=config, **kwargs)
-                            except (RuntimeError, _TritonOutOfResources) as e:
+                            except (
+                                RuntimeError,
+                                _TritonOutOfResources,
+                                _TritonError,
+                            ) as e:
                                 if getattr(self, "_flagtune_strict_benchmark", False):
                                     raise
-                                # A config whose COMPILE raises a plain RuntimeError
-                                # is outside triton's autotuner catch list
-                                # (OutOfResources / CompileTimeAssertionFailure /
-                                # PTXASError) and would kill the whole process. Some
-                                # backend compilers do this — e.g. cambricon MLU
-                                # AutoTileForTritonPass raises "PassManager::run
-                                # failed" on a tensor.expand_shape it cannot tile.
-                                # Treat such a config as a non-candidate (inf) so
-                                # tuning continues and a working config is selected.
+                                # A config whose COMPILE raises is outside triton's
+                                # autotuner catch list (OutOfResources /
+                                # CompileTimeAssertionFailure / PTXASError) and
+                                # would kill the whole process. Backend compilers
+                                # do this with their own exception types —
+                                # cambricon MLU AutoTileForTritonPass raises
+                                # "PassManager::run failed" on a
+                                # tensor.expand_shape it cannot tile, FlagTree
+                                # ascend raises MLIRCompilationError on a tile
+                                # that overflows the AI-core UB. Treat such a
+                                # config as a non-candidate (inf) so tuning
+                                # continues and a working config is selected.
                                 print(
                                     f"[libentry] config {config} failed to compile: {e}"
                                 )
