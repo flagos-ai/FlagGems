@@ -260,7 +260,16 @@ def test_min_backward_nan_forward_gap(shape, dtype):
     # `grad_output`.  ATen's own NaN rule (NaN wins, split between the NaN
     # entries) differs from the result produced by this forward kernel.
     inp = _nan_input(shape, dtype)
-    assert bool(torch.isnan(torch.min(inp)))
+    # Under --ref=cpu the reference reduction is the CPU one.  The kunlunxin
+    # device-native min drops NaN exactly like the candidate kernel, so the
+    # premise check ("torch.min keeps the NaN, the FlagGems forward does not")
+    # has to look at the same reference the rest of the CPU-ref suite uses.
+    premise_inp = (
+        utils.to_reference(inp)
+        if cfg.TO_CPU and flag_gems.vendor_name == "kunlunxin"
+        else inp
+    )
+    assert bool(torch.isnan(torch.min(premise_inp)))
 
     res_inp = inp.detach().clone().requires_grad_(True)
     grad = torch.randn((), dtype=dtype, device=flag_gems.device)
