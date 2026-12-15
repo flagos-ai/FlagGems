@@ -280,7 +280,7 @@ def _public_remainder(A, B):
 
 
 def remainder(A, B):
-    logger.debug("GEMS_ENFLAME REMAINDER")
+    logger.debug("GEMS_ENFLAME_GCU400 REMAINDER")
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
         inp_a = A if A.is_contiguous() else A.contiguous()
         inp_b = B if B.is_contiguous() else B.contiguous()
@@ -321,7 +321,7 @@ def remainder(A, B):
 
 
 def remainder_(A, B):
-    logger.debug("GEMS_ENFLAME REMAINDER_")
+    logger.debug("GEMS_ENFLAME_GCU400 REMAINDER_")
     inp_a = A if A.is_contiguous() else A.contiguous()
     n_elements = inp_a.numel()
     if n_elements == 0:
