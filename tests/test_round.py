@@ -224,7 +224,7 @@ def test_round_decimals_aten_overload(dtype, decimals):
     inp = torch.tensor(
         [1.23456789, -12345.6789, 0.1, 123.456], dtype=dtype, device=flag_gems.device
     )
-    ref = torch.round(utils.to_reference(inp), decimals=decimals)
+    ref = torch.round(inp.cpu(), decimals=decimals)
 
     lib = torch.library.Library("aten", "IMPL")
     previous_registrar = getattr(flag_gems, "current_work_registrar", None)
