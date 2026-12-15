@@ -25,6 +25,21 @@ try:
     TE_OP = getattr(tex, "dgeglu", None)
 except ImportError:
     TE_OP = None
+except RuntimeError as te_import_error:
+    # The installed transformer-engine here is only the PyPI metapackage, so
+    # transformer_engine.common aborts while importing and turns the whole
+    # module uncollectable.  The TE reference op has no GCU implementation
+    # (torch aten/TE not supported on this backend), so skip the module on
+    # enflame with the real cause instead of failing collection for every
+    # operator of the run.
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame GCU: transformer-engine metapackage has no framework "
+            f"extension ({te_import_error}); the TE reference op is not "
+            "supported on this backend (torch aten/TE not supported on GCU)",
+            allow_module_level=True,
+        )
+    raise
 
 
 def _reference_dgeglu(
@@ -80,7 +95,11 @@ def test_dgeglu(shape, dtype):
         tuple(grad_output_shape), dtype=dtype, device=flag_gems.device
     )
 
-    if flag_gems.vendor_name == "kunlunxin":
+    if flag_gems.vendor_name == "enflame":
+        # GCU has no fp64: torch silently promotes Double to Float on the
+        # device, so the fp64 reference must be built on CPU to stay exact.
+        ref_out = _reference_dgeglu(grad_output.cpu(), input_tensor.cpu())
+    elif flag_gems.vendor_name == "kunlunxin":
         ref_out = _reference_dgeglu(
             utils.to_reference(grad_output, True),
             utils.to_reference(input_tensor, True),

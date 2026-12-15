@@ -26,16 +26,15 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems import runtime
 from flag_gems.utils import libentry
+from flag_gems.utils.dot_precision import dot_input_precision
 
 logger = logging.getLogger(__name__)
 
-# The AMD backend rejects tf32x3 (it only accepts ieee/bf16x3/bf16x6), so fall
-# back to full-precision ieee there; every other backend keeps tf32x3.
-_DOT_PRECISION = tl.constexpr(
-    "ieee" if runtime.device.vendor_name == "amd" else "tf32x3"
-)
+# Some backends reject tf32x3 (AMD only accepts ieee/bf16x3/bf16x6; Hygon and
+# Enflame only accept ieee), so fall back to full-precision ieee where the
+# backend does not implement it; the rest keep tf32x3.
+_DOT_PRECISION = tl.constexpr(dot_input_precision("tf32x3"))
 
 _TRITON_DIRECT_LOWP_DTYPES = (torch.float16, torch.bfloat16)
 

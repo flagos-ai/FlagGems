@@ -53,7 +53,7 @@ def mean_kernel_2(mid, out, M, MID_SIZE, BLOCK_MID: tl.constexpr):
 
 
 def mean(inp, *, dtype=None):
-    logger.debug("GEMS_ENFLAME MEAN")
+    logger.debug("GEMS_ENFLAME_GCU300 MEAN")
     if not inp.is_contiguous():
         inp = inp.contiguous()
     M = inp.numel()
@@ -227,7 +227,7 @@ def mean_kernel_dim_mid(
 
 
 def mean_dim(x, dim, keepdim=False, *, dtype=None):
-    logger.debug("GEMS_ENFLAME MEAN_DIM")
+    logger.debug("GEMS_ENFLAME_GCU300 MEAN_DIM")
     if not x.is_contiguous():
         x = x.contiguous()
     return_dtype = x.dtype
@@ -250,6 +250,8 @@ def mean_dim(x, dim, keepdim=False, *, dtype=None):
     # print("print_x", print_x)
     # print("inp.shape:", x.shape)
     # print("dim:", dim)
+    if isinstance(dim, int):
+        dim = [dim]
     if len(dim) == 1:
         inp = x
         mean_dim = dim[0] % inp.ndim

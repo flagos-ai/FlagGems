@@ -64,6 +64,11 @@ def find_benchmark_file(op_id: str) -> Path | None:
     if direct.exists():
         return direct
 
+    # Operators migrated to flag_gems.deprecated keep benchmarks in benchmark/deprecated.
+    deprecated = BENCHMARK_DIR / "deprecated" / f"test_{op_id}.py"
+    if deprecated.exists():
+        return deprecated
+
     # Inplace variant shares benchmark with base
     if op_id.endswith("_"):
         base = BENCHMARK_DIR / f"test_{op_id[:-1]}.py"

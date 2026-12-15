@@ -104,7 +104,6 @@ HAS_TLE_WARP_SPECIALIZATION = (
 
 
 if HAS_TLE_DEVICE_MESH and tle_exp is not None:
-
     BLOCK_CLUSTER_MESH = tle_exp.device_mesh({"block_cluster": [("cluster_x", 2)]})
     TLE_CLUSTER_SIZE = 2
     TLE_REMOTE_BM = 64
@@ -2766,6 +2765,7 @@ def cluster_remote_mm(a, b, c, M, N, K):
 
 
 def mm(a, b):
+    logger.debug("GEMS_NVIDIA_HOPPER MM")
     device = a.device
     # handle non-contiguous inputs if necessary
     if a.stride(0) > 1 and a.stride(1) > 1:
