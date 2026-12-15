@@ -189,15 +189,11 @@ def _inputs(index_values, offset_values, dtype, index_dtype, dim=17, strided=Fal
         # P800 hangs on non-contiguous device copies; build the same values
         # and strides as views over contiguous device buffers.
         weight = weight.t().contiguous().to(flag_gems.device).t()
-        stacked = torch.empty(
-            (indices.numel(), 2), dtype=indices.dtype, device="cpu"
-        )
+        stacked = torch.empty((indices.numel(), 2), dtype=indices.dtype, device="cpu")
         stacked[:, 0] = indices
         stacked[:, 1] = indices
         indices = stacked.to(flag_gems.device)[:, 0]
-        stacked = torch.empty(
-            (offsets.numel(), 2), dtype=offsets.dtype, device="cpu"
-        )
+        stacked = torch.empty((offsets.numel(), 2), dtype=offsets.dtype, device="cpu")
         stacked[:, 0] = offsets
         stacked[:, 1] = offsets
         offsets = stacked.to(flag_gems.device)[:, 0]

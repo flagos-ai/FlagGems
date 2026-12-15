@@ -103,9 +103,7 @@ def _ebb_validate(
                 & (o_end > o_start)
                 & (o_end <= num_indices)
             )
-            st_safe = tl.minimum(
-                tl.maximum(o_start, 0), tl.maximum(num_indices - 1, 0)
-            )
+            st_safe = tl.minimum(tl.maximum(o_start, 0), tl.maximum(num_indices - 1, 0))
             en_safe = tl.minimum(
                 tl.maximum(o_end - 1, 0), tl.maximum(num_indices - 1, 0)
             )
@@ -117,10 +115,7 @@ def _ebb_validate(
             bag_safe = tl.where(bag_ok, bag, 0).to(tl.int64)
             sample_size = tl.load(bag_size + bag_safe * stride_b)
             valid_idx = (
-                (off < num_indices)
-                & (idx >= 0)
-                & (idx < num_weights)
-                & (idx != pad)
+                (off < num_indices) & (idx >= 0) & (idx < num_weights) & (idx != pad)
             )
             bad_sample = valid_idx & bag_ok & (sample_size <= 0)
             code |= 8 * bad_sample.to(tl.int32)
@@ -187,10 +182,7 @@ def _ebb_validate_bags(
     o_next = tl.load(offsets + o_next_safe * stride_o).to(tl.int64)
     o_end = tl.where(k_safe + 1 < num_offsets, o_next, num_indices)
     nonempty = (
-        (off < num_bags)
-        & (o_start >= 0)
-        & (o_end > o_start)
-        & (o_end <= num_indices)
+        (off < num_bags) & (o_start >= 0) & (o_end > o_start) & (o_end <= num_indices)
     )
     st_safe = tl.minimum(tl.maximum(o_start, 0), tl.maximum(num_indices - 1, 0))
     en_safe = tl.minimum(tl.maximum(o_end - 1, 0), tl.maximum(num_indices - 1, 0))
@@ -225,9 +217,7 @@ def _ebb_radix_pass_single(
         bin_mask = mask & (digit == b)
         cnt = tl.sum(tl.where(bin_mask, 1, 0), axis=0)
         local_rank = tl.cumsum(tl.where(bin_mask, 1, 0), axis=0) - 1
-        dest_idx = tl.where(
-            bin_mask, (base + local_rank).to(tl.int64), dest_idx
-        )
+        dest_idx = tl.where(bin_mask, (base + local_rank).to(tl.int64), dest_idx)
         base = base + cnt
     tl.store(out_k + dest_idx, key)
     tl.store(out_p + dest_idx, perm)
@@ -295,12 +285,7 @@ def _ebb_dense_prepare_validate(
     if check_sample:
         bag_safe = tl.where(bag_ok, bag, 0).to(tl.int64)
         sample_size = tl.load(bag_size + bag_safe * stride_b)
-        valid_idx = (
-            live_n
-            & (idx >= 0)
-            & (idx < num_weights)
-            & (idx != pad)
-        )
+        valid_idx = live_n & (idx >= 0) & (idx < num_weights) & (idx != pad)
         code |= 8 * (valid_idx & bag_ok & (sample_size <= 0)).to(tl.int32)
 
     if check_size:
@@ -319,10 +304,7 @@ def _ebb_dense_prepare_validate(
     o_next = tl.load(offsets + o_next_safe * stride_o).to(tl.int64)
     o_end = tl.where(k_safe + 1 < num_offsets, o_next, num_indices)
     nonempty = (
-        (pos < num_bags)
-        & (o_start >= 0)
-        & (o_end > o_start)
-        & (o_end <= num_indices)
+        (pos < num_bags) & (o_start >= 0) & (o_end > o_start) & (o_end <= num_indices)
     )
     st_safe = tl.minimum(tl.maximum(o_start, 0), tl.maximum(num_indices - 1, 0))
     en_safe = tl.minimum(tl.maximum(o_end - 1, 0), tl.maximum(num_indices - 1, 0))
@@ -446,9 +428,7 @@ def _ebb_build_max_keys(
     cell = mx * embedding_dim + col
     tl.store(
         keys + item_safe,
-        tl.where(valid, cell, num_weights * embedding_dim).to(
-            keys.dtype.element_ty
-        ),
+        tl.where(valid, cell, num_weights * embedding_dim).to(keys.dtype.element_ty),
         live,
     )
     tl.store(vals + item_safe, tl.where(valid, value, 0.0), live)
@@ -713,9 +693,7 @@ def _ebb_sparse_flat(
         )
         bag_safe = tl.where(valid, bag, 0)
         col_safe = tl.where(live, col, 0)
-        g = tl.load(grad + bag_safe * stride_g0 + col_safe * stride_g1).to(
-            tl.float32
-        )
+        g = tl.load(grad + bag_safe * stride_g0 + col_safe * stride_g1).to(tl.float32)
         if mode == 1:
             # ATen materializes the reciprocal in the gradient dtype before the
             # per-occurrence multiply, including the reduced-dtype rounding.
@@ -893,10 +871,7 @@ def _ebb_sparse_prefix_validate(
     o_next = tl.load(offsets + o_next_safe * stride_o).to(tl.int64)
     o_end = tl.where(k_safe + 1 < num_offsets, o_next, num_indices)
     nonempty = (
-        (offs < num_bags)
-        & (o_start >= 0)
-        & (o_end > o_start)
-        & (o_end <= num_indices)
+        (offs < num_bags) & (o_start >= 0) & (o_end > o_start) & (o_end <= num_indices)
     )
     st_safe = tl.minimum(tl.maximum(o_start, 0), tl.maximum(num_indices - 1, 0))
     en_safe = tl.minimum(tl.maximum(o_end - 1, 0), tl.maximum(num_indices - 1, 0))
@@ -938,7 +913,6 @@ def _ebb_sparse_vals_fast(
     flat = pid * BLOCK + offs
     pos = flat // embedding_dim
     col = flat % embedding_dim
-    idx = tl.load(indices + pos * stride_i).to(tl.int64)
     bag = tl.load(bags + pos).to(tl.int64)
     bag = tl.minimum(tl.maximum(bag, 0), tl.maximum(num_bags - 1, 0))
     g = tl.load(grad + bag * stride_g0 + col * stride_g1).to(tl.float32)
@@ -1320,9 +1294,7 @@ def _sparse_backward(
                     indices,
                     bags,
                     bag_size,
-                    per_sample_weights
-                    if per_sample_weights is not None
-                    else grad,
+                    per_sample_weights if per_sample_weights is not None else grad,
                     dst_rows,
                     values,
                     b,
@@ -1331,9 +1303,11 @@ def _sparse_backward(
                     grad.stride(1),
                     indices.stride(0),
                     size_stride,
-                    per_sample_weights.stride(0)
-                    if per_sample_weights is not None
-                    else 0,
+                    (
+                        per_sample_weights.stride(0)
+                        if per_sample_weights is not None
+                        else 0
+                    ),
                     pad,
                     mode=mode,
                     has_weights=per_sample_weights is not None,
@@ -1650,9 +1624,7 @@ def _dense_fast_backward(
     size_stride,
 ):
     device = grad.device
-    block = max(
-        64, triton.next_power_of_2(max(n, offsets.numel(), b))
-    )
+    block = max(64, triton.next_power_of_2(max(n, offsets.numel(), b)))
     keys = torch.empty((block,), dtype=torch.int32, device=device)
     err = torch.empty((1,), dtype=torch.int32, device=device)
     _ebb_dense_prepare_validate[(1,)](
