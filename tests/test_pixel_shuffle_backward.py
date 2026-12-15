@@ -378,6 +378,8 @@ def test_saved_hooks_and_fresh_data(hooks):
 @pytest.mark.pixel_shuffle
 @pytest.mark.pixel_shuffle_backward
 def test_nondefault_stream():
+    if flag_gems.vendor_name != "nvidia" or not torch.cuda.is_available():
+        pytest.skip("requires NVIDIA CUDA streams")
     check_stream("pixel_shuffle_backward")
 
 
