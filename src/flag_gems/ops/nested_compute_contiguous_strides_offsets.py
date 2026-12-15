@@ -133,7 +133,7 @@ def nested_compute_contiguous_strides_offsets(
         ``nested_size``) and exclusive storage offsets (shape ``(ntensors,)``,
         with no trailing total).
     """
-    logger.debug("GEMS _NESTED_COMPUTE_CONTIGUOUS_STRIDES_OFFSETS")
+    logger.debug("GEMS NESTED_COMPUTE_CONTIGUOUS_STRIDES_OFFSETS")
 
     sizes = nested_size
 

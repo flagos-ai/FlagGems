@@ -29,6 +29,7 @@ _SUPPORTED_VENDORS = {
     "metax",
     "mthreads",
     "nvidia",
+    "thead",
 }
 
 pytestmark = pytest.mark.skipif(

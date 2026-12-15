@@ -48,6 +48,10 @@ def embedding_backward_input_fn(shape, dtype, device):
         input = forward_args[0]["input"]
         weight = forward_args[0]["weight"]
 
+        if flag_gems.vendor_name == "enflame":
+            # The aten baseline only accepts int32 indices; the gathered gradient
+            # does not depend on the index dtype.
+            input = input.to(torch.int32)
         weight.requires_grad_(True)
         # import pudb; pudb.set_trace()
         # output = torch.nn.functional.embedding(input, weight)
@@ -71,10 +75,6 @@ def test_embedding():
 
 
 @pytest.mark.embedding_backward
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="aten 不支持",
-)
 def test_embedding_backward():
     # Note(Zhengzekang): triton do not support bfloat16 atomic add which is used in embedding grad.
     bench = EmbeddingBenchmark(

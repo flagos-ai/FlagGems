@@ -377,7 +377,7 @@ def t_copy_gather_pow2_kernel(
     mask = offsets < n_elements
     a = offsets >> M_LOG2
     b = offsets - (a << M_LOG2)
-    vals = tl.load(in_ptr + b * in_row_stride + a, mask=mask, other=0)
+    vals = tl.load(in_ptr + b * in_row_stride + a, mask=mask)
     tl.store(out_ptr + offsets, vals, mask=mask)
 
 
@@ -606,13 +606,13 @@ def t_copy_out(
     out: torch.Tensor,
     memory_format: torch.memory_format | None = None,
 ):
-    logger.debug("GEMS_ENFLAME T_COPY_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 T_COPY_OUT")
     _launch_t_copy_kernel(input, out)
     return out
 
 
 def t_copy(input: torch.Tensor, memory_format: torch.memory_format | None = None):
-    logger.debug("GEMS_ENFLAME T_COPY")
+    logger.debug("GEMS_ENFLAME_GCU400 T_COPY")
     dim = input.dim()
     if dim == 0:
         out = torch.empty((), dtype=input.dtype, device=input.device)

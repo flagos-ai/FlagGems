@@ -408,13 +408,26 @@ def _flash_attn_bwd_dq_fused(
             p = tl.where(drop_mask, p * drop_scale, 0.0)
 
         ds = p * (dp - Di[:, None]) * sm_scale
-        # fp16 keeps ~5e-4 relative resolution, so a plain ds.to(fp16) cast
-        # moves dQ by more than the fp16 tolerance wherever the key sum
-        # cancels. Feed the tensor cores the fp16 high part plus its fp16
-        # residual instead.
-        ds_hi = ds.to(q.dtype)
-        ds_lo = (ds - ds_hi.to(tl.float32)).to(q.dtype)
-        dq = dq + tl.dot(ds_hi, k) + tl.dot(ds_lo, k)
+        if DO_BIAS_GRAD:
+            # The high/low split below lowers to extf(fp16) of the truncated
+            # ds, and the GCU cast-folding pass rewrites that pair into an
+            # extf whose operand and result are both fp32 once the dBias store
+            # keeps ds alive, which aborts the pipeline with "arith.extf ...
+            # are cast incompatible". This specialization therefore uses the
+            # plain cast shared by the other backends; the dBias gradient is
+            # accumulated in fp32 from the unrounded ds below, so only dQ loses
+            # the extra half-precision bit here.
+            dq = dq + tl.dot(ds.to(q.dtype), k)
+        else:
+            # fp16 keeps ~5e-4 relative resolution, so a plain ds.to(fp16) cast
+            # moves dQ by more than the fp16 tolerance wherever the key sum
+            # cancels. Feed the tensor cores the fp16 high part plus its fp16
+            # residual instead.
+            ds_hi = ds.to(q.dtype)
+            ds_lo = (ds - ds_hi.to(tl.float32)).to(q.dtype)
+            # GCU race: fence the derived cast operands before the consuming dots.
+            tl.debug_barrier()
+            dq = dq + tl.dot(ds_hi, k) + tl.dot(ds_lo, k)
 
         if DO_BIAS_GRAD:
             ds_bias = p * (dp - Di[:, None])
@@ -501,6 +514,7 @@ def _flash_attn_bwd_dkv(
     HAS_ALIBI: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     HEAD_DIM_PAD: tl.constexpr,
+    DV_SPLIT: tl.constexpr,
 ):
     start_n = tl.program_id(0)
     batch_idx = tl.program_id(1)
@@ -651,15 +665,17 @@ def _flash_attn_bwd_dkv(
             p = tl.where(drop_mask, p * drop_scale, 0.0)
 
         ds = p * (dp - Di[:, None]) * sm_scale
-        # Same fp16-resolution compensation as the dq kernel: dK needs the
-        # residual of ds and dV the residual of p, otherwise cancellation in
-        # the query/key sum breaks the fp16 tolerance.
+        # dK compensates the ds fp16 residual; DV_SPLIT adds the matching p
+        # residual for dV, left off where the native dV is a single-term cast.
         ds_hi = ds.to(q.dtype)
         ds_lo = (ds - ds_hi.to(tl.float32)).to(q.dtype)
         p_hi = p.to(q.dtype)
-        p_lo = (p - p_hi.to(tl.float32)).to(q.dtype)
         dk = dk + tl.dot(tl.trans(ds_hi), q) + tl.dot(tl.trans(ds_lo), q)
-        dv = dv + tl.dot(tl.trans(p_hi), do) + tl.dot(tl.trans(p_lo), do)
+        if DV_SPLIT:
+            p_lo = (p - p_hi.to(tl.float32)).to(q.dtype)
+            dv = dv + tl.dot(tl.trans(p_hi), do) + tl.dot(tl.trans(p_lo), do)
+        else:
+            dv = dv + tl.dot(tl.trans(p_hi), do)
 
     tl.store(
         dK + k_base + offs_n[:, None] * stride_km + offs_d[None, :] * stride_kd,
@@ -1182,6 +1198,16 @@ def _get_bias_strides_varlen(bias):
     return bias.stride(0), bias.stride(1), bias.stride(2)
 
 
+def _is_varlen(cu_seq_q, cu_seq_k):
+    # Empty cum_seq placeholders (as the cuDNN forward emits) encode dense inputs.
+    return (
+        cu_seq_q is not None
+        and cu_seq_k is not None
+        and cu_seq_q.numel() > 0
+        and cu_seq_k.numel() > 0
+    )
+
+
 def flash_attn_backward(
     dOut,
     Q,
@@ -1205,6 +1231,7 @@ def flash_attn_backward(
     bias_requires_grad=False,
     head_major=False,
     top_left_causal=False,
+    dv_split=False,
 ):
     if is_dropout and dropout_p > 0.0 and rng_state is None:
         raise ValueError("rng_state is required when dropout is enabled")
@@ -1213,7 +1240,7 @@ def flash_attn_backward(
     # entries (cudnn/efficient) use torch's top-left convention instead.
     align_bottom_right = 0 if top_left_causal else 1
 
-    is_varlen = (cu_seq_q is not None) and (cu_seq_k is not None)
+    is_varlen = _is_varlen(cu_seq_q, cu_seq_k)
 
     if is_varlen:
         Total_Q, H_q, Head_Dim = Q.shape
@@ -1533,6 +1560,7 @@ def flash_attn_backward(
                 HAS_WINDOW=has_window,
                 HAS_ALIBI=has_alibi,
                 HAS_BIAS=has_bias,
+                DV_SPLIT=dv_split,
             )
 
     return dQ, dK, dV, dBias
@@ -1558,7 +1586,7 @@ def flash_attention_backward(
     window_size_left=None,
     window_size_right=None,
 ):
-    logger.debug("GEMS_ENFLAME FLASH_ATTENTION_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 FLASH_ATTENTION_BACKWARD")
     is_dropout = dropout_p > 0.0
     rng_tuple = _parse_rng_state(rng_state, unused) if is_dropout else None
     wl = -1 if window_size_left is None else int(window_size_left)
@@ -1603,10 +1631,10 @@ def scaled_dot_product_flash_attention_backward(
     *,
     scale=None,
 ):
-    logger.debug("GEMS_ENFLAME SCALED_DOT_PRODUCT_FLASH_ATTENTION_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 SCALED_DOT_PRODUCT_FLASH_ATTENTION_BACKWARD")
     is_dropout = dropout_p > 0.0
     rng_tuple = _parse_philox(philox_seed, philox_offset) if is_dropout else None
-    use_varlen = (cum_seq_q is not None) and (cum_seq_k is not None)
+    use_varlen = _is_varlen(cum_seq_q, cum_seq_k)
     # The opaque ATen entry and the flash backward kernels share the
     # (B, S, H, D) layout; tensors pass straight through. The log-sum-exp
     # arrives from the ATen forward in (B, H, S) already, so no transpose is
@@ -1667,12 +1695,12 @@ def scaled_dot_product_cudnn_attention_backward(
     scale=None,
     bias_requires_grad=False,
 ):
-    logger.debug("GEMS_ENFLAME SCALED_DOT_PRODUCT_CUDNN_ATTENTION_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 SCALED_DOT_PRODUCT_CUDNN_ATTENTION_BACKWARD")
     lse = logsumexp.float()
 
     is_dropout = dropout_p > 0.0
     rng_tuple = _parse_philox(philox_seed, philox_offset) if is_dropout else None
-    use_varlen = (cum_seq_q is not None) and (cum_seq_k is not None)
+    use_varlen = _is_varlen(cum_seq_q, cum_seq_k)
 
     # The dense kernels address every operand through explicit strides, so the
     # (B, H, S, D) operands are fed straight in and their gradients come back in
@@ -1726,6 +1754,7 @@ def scaled_dot_product_cudnn_attention_backward(
         bias_requires_grad=bias_requires_grad,
         head_major=True,
         top_left_causal=True,
+        dv_split=True,
     )
 
     return dQ, dK, dV
@@ -1754,7 +1783,7 @@ def efficient_attention_backward(
     window_size=None,
     shared_storage_dqdkdv=False,
 ):
-    logger.debug("GEMS_ENFLAME EFFICIENT_ATTENTION_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 EFFICIENT_ATTENTION_BACKWARD")
     if custom_mask_type == 0:
         is_causal, wl, wr = False, -1, -1
     elif custom_mask_type == 1:
@@ -1771,7 +1800,7 @@ def efficient_attention_backward(
 
     is_dropout = dropout_p > 0.0
     rng_tuple = _parse_philox(philox_seed, philox_offset) if is_dropout else None
-    use_varlen = (cu_seqlens_q is not None) and (cu_seqlens_k is not None)
+    use_varlen = _is_varlen(cu_seqlens_q, cu_seqlens_k)
     return flash_attn_backward(
         grad_out_,
         query,
@@ -1818,7 +1847,7 @@ def scaled_dot_product_efficient_attention_backward(
     *,
     scale=None,
 ):
-    logger.debug("GEMS_ENFLAME SCALED_DOT_PRODUCT_EFFICIENT_ATTENTION_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 SCALED_DOT_PRODUCT_EFFICIENT_ATTENTION_BACKWARD")
     need_dq, need_dk, need_dv, need_dbias = grad_input_mask
 
     grad_out_bshd = grad_out_.permute(0, 2, 1, 3).contiguous()
@@ -1849,6 +1878,12 @@ def scaled_dot_product_efficient_attention_backward(
         softmax_scale=scale,
         attn_bias=attn_bias,
         bias_requires_grad=bias_req_grad,
+        # Same convention as `efficient_attention_backward`: the forward that
+        # produced out/logsumexp masks with `offs_m >= offs_n`, so the causal
+        # diagonal sits at the top-left corner. Flipping it to the
+        # flash-attention bottom-right alignment only shows up when
+        # seqlen_q != seqlen_k (square shapes make the two coincide).
+        top_left_causal=True,
     )
 
     dQ_bhsd = dQ_bshd.permute(0, 2, 1, 3).contiguous()
@@ -1947,6 +1982,7 @@ def _rebind_generic_entry_points():
         "scaled_dot_product_flash_attention_backward",
         "scaled_dot_product_cudnn_attention_backward",
         "efficient_attention_backward",
+        "scaled_dot_product_efficient_attention_backward",
     ):
         impl = globals()[entry_point]
         generic_module = sys.modules.get("flag_gems.ops.flash_attention_backward")

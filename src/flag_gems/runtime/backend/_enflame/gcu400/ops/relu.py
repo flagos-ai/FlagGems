@@ -126,7 +126,7 @@ def relu_backward(x, dy):
 
 
 def relu(self):
-    logger.debug("GEMS_ENFLAME RELU")
+    logger.debug("GEMS_ENFLAME_GCU400 RELU")
     numel = self.numel()
     if _use_flat_path(self, numel):
         out = torch.empty_like(self)
@@ -137,7 +137,7 @@ def relu(self):
 
 
 def relu_(A):
-    logger.debug("GEMS_ENFLAME RELU_")
+    logger.debug("GEMS_ENFLAME_GCU400 RELU_")
     numel = A.numel()
     if _use_flat_path(A, numel):
         _relu_flat_launch(A, A)
