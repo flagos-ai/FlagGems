@@ -12,10 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import flag_gems
 import pytest
 import torch
-
-import flag_gems
 
 from . import accuracy_utils as utils
 
@@ -90,4 +89,4 @@ def test_exp_float64_numerical_derivative():
     lower = flag_gems.exp((ref_inp - step).to(flag_gems.device)).cpu()
     upper = flag_gems.exp((ref_inp + step).to(flag_gems.device)).cpu()
     derivative = (upper - lower) / (2 * step)
-    torch.testing.assert_close(derivative, torch.exp(ref_inp), rtol=1e-3, atol=1e-5)
+    utils.gems_assert_close(derivative, torch.exp(ref_inp), torch.float64, atol=1e-5)
