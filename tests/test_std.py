@@ -80,3 +80,32 @@ def test_std(shape, dim, correction, keepdim, dtype):
     ref_out = torch.std(ref_inp, dim=dim, correction=correction, keepdim=keepdim)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.std
+@pytest.mark.parametrize(
+    "shape, dim, correction",
+    [
+        ((2,), None, 1.5),
+        ((2, 2), None, 3.5),
+        ((1, 2), -1, 1.5),
+        ((2, 3), 0, 1.5),
+        ((2, 2, 2), (0, 1), 3.5),
+    ],
+)
+@pytest.mark.parametrize("keepdim", [False, True])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+)
+def test_std_fractional_dof(shape, dim, correction, keepdim, dtype):
+    numel = 1
+    for s in shape:
+        numel *= s
+    inp = torch.arange(1, numel + 1, dtype=dtype, device=flag_gems.device).view(shape)
+    ref_inp = utils.to_reference(inp)
+
+    res_out = flag_gems.std(inp, dim=dim, correction=correction, keepdim=keepdim)
+    ref_out = torch.std(ref_inp, dim=dim, correction=correction, keepdim=keepdim)
+
+    utils.gems_assert_close(res_out, ref_out, dtype)
