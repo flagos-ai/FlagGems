@@ -73,6 +73,7 @@ def generate_index_kernel(
             "N,",
             "BLOCK_SIZE0: tl.constexpr,",
             "BLOCK_SIZE1: tl.constexpr,",
+            "INT64_OFFSET: tl.constexpr,",
             "GRID_Y_MAX: tl.constexpr = 255,",
         ]
         code.writelines(args)
@@ -110,10 +111,38 @@ def generate_index_kernel(
         code.newline()
         code.writeline("mask0 = offset0 < M")
         for i in range(indices_len):
-            comp = [f"indices_idx{j} * indices{i}_stride{j}" for j in range(index_rank)]
+            if index_rank == 0:
+                # A 0-d index tensor holds exactly one element, so every lane
+                # loads element 0: no stride term and no per-lane mask (the
+                # value is a scalar and broadcasts against offset0).
+                code.writeline(f"cur_index{i} = tl.load(indices{i}_ptr)")
+            else:
+                comp = [
+                    f"indices_idx{j} * indices{i}_stride{j}" for j in range(index_rank)
+                ]
+                code.writeline(
+                    f"cur_index{i} = tl.load("
+                    f"indices{i}_ptr + {' + '.join(comp)}, mask=mask0, other=0)"
+                )
+        code.newline()
+        # ATen semantics: a negative index counts from the end of its dimension
+        # (x[-1] is the last element). Normalize before the validity mask, or a
+        # negative index would simply be dropped and `out` -- allocated with
+        # torch.empty -- would keep uninitialized data (seen as garbage logprob
+        # values in the MTP path).
+        for i in range(indices_len):
             code.writeline(
-                f"cur_index{i} = tl.load(indices{i}_ptr + {' + '.join(comp)}, mask=mask0, other=0)"
+                f"cur_index{i} = tl.where(cur_index{i} < 0, "
+                f"cur_index{i} + input_shape{i}, cur_index{i})"
             )
+        code.newline()
+        # The offset product overflows int32 once a tensor spans more than
+        # INT32_MAX elements (issue #4153); widen the loaded index before the
+        # multiply in that case only.
+        code.writeline("if INT64_OFFSET:")
+        with code.indent():
+            for i in range(indices_len):
+                code.writeline(f"cur_index{i} = cur_index{i}.to(tl.int64)")
         code.newline()
         index_mask = [
             f"(cur_index{i} >= 0) & (cur_index{i} < input_shape{i})"
@@ -182,6 +211,7 @@ def generate_index_rowcopy_kernel(
             args += [f"indices{i}_stride{j}," for j in range(index_rank)]
         args += [
             "BLOCK_SIZE1: tl.constexpr,",
+            "INT64_OFFSET: tl.constexpr,",
             "GRID_Y_MAX: tl.constexpr = 255,",
         ]
         code.writelines(args)
@@ -211,12 +241,27 @@ def generate_index_rowcopy_kernel(
         # an out-of-range user index must not form an invalid pointer.
         code.writeline("row_base = input_ptr")
         for i in range(indices_len):
-            comp = [f"coord{j} * indices{i}_stride{j}" for j in range(index_rank)]
-            code.writeline(f"idxval{i} = tl.load(indices{i}_ptr + {' + '.join(comp)})")
+            if index_rank == 0:
+                # 0-d index tensor: the single element is the whole index.
+                src = f"indices{i}_ptr"
+            else:
+                comp = [f"coord{j} * indices{i}_stride{j}" for j in range(index_rank)]
+                src = f"indices{i}_ptr + {' + '.join(comp)}"
+            code.writeline(f"idxval{i} = tl.load({src})")
+            # ATen semantics: negative indices count from the end of the dim.
+            code.writeline(
+                f"idxval{i} = tl.where(idxval{i} < 0, "
+                f"idxval{i} + input_shape{i}, idxval{i})"
+            )
+            # Clamping keeps the addresses valid for out-of-range values; GCU
+            # validates addresses before the store mask is applied.
             code.writeline(
                 f"idxval{i} = tl.where(idxval{i} >= 0, "
                 f"tl.minimum(idxval{i}, input_shape{i} - 1), 0)"
             )
+            code.writeline("if INT64_OFFSET:")
+            with code.indent():
+                code.writeline(f"idxval{i} = idxval{i}.to(tl.int64)")
             code.writeline(f"row_base = row_base + idxval{i} * input_stride{i}")
         code.writeline("out_base = out_ptr + row * N")
         code.writeline("n = pid1 * BLOCK_SIZE1 + tl.arange(0, BLOCK_SIZE1)[None, :]")
@@ -249,6 +294,16 @@ def generate_index_wrapper(
         code.writeline("M = indices[0].numel()")
         code.writeline(f"N = volume(input_shape[{indices_len}: ])")
         code.newline()
+        # Widen the index arithmetic only when an element range can exceed
+        # int32; the common case keeps the cheaper int32 address math. The
+        # storage size is a conservative bound on every offset the kernel can
+        # form (all offsets start at the tensor's data_ptr), and costs one C
+        # call per tensor instead of a per-dimension stride walk.
+        terms = ["input", "out"] + [f"indices[{i}]" for i in range(indices_len)]
+        cond = " or ".join(
+            f"{t}.untyped_storage().nbytes() > {2**31 - 1}" for t in terms
+        )
+        code.writeline(f"_int64_offset = {cond}")
         # Row-copy fast path: applies when the indexed dims are leading and the
         # tail (dims indices_len..) is a contiguous span in both input and the
         # freshly allocated output, i.e. the gather is M row-copies of N
@@ -290,6 +345,7 @@ def generate_index_wrapper(
                     for i in range(indices_len):
                         args += [f"indices{i}_stride[{j}]," for j in range(index_rank)]
                     args += ["BLOCK_SIZE1=_RC_B1,"]
+                    args += ["INT64_OFFSET=_int64_offset,"]
                     args += ["num_warps=8,"]
                     code.writelines(args)
                 code.writeline(")")
@@ -324,6 +380,11 @@ def generate_index_wrapper(
             "_BLOCK_SIZE0 = max(_BLOCK_SIZE0, triton.next_power_of_2("
             "triton.cdiv(M * max(_y_rounds, 1), 60000)))"
         )
+        if index_rank == 0:
+            # A 0-d index selects one element, so there is exactly one gather
+            # row; BLOCK_SIZE0 must stay 1 to match the (1, BLOCK_SIZE1) shape
+            # of the broadcast offsets and masks.
+            code.writeline("_BLOCK_SIZE0 = 1")
         code.newline()
         code.writeline("grid = lambda meta: (")
         with code.indent():
@@ -352,6 +413,7 @@ def generate_index_wrapper(
             ]
             args += ["M,", "N,"]
             args += ["BLOCK_SIZE0=_BLOCK_SIZE0,", "BLOCK_SIZE1=_BLOCK_SIZE1,"]
+            args += ["INT64_OFFSET=_int64_offset,"]
             args += ["num_warps=4,"]
             code.writelines(args)
         code.writeline(")")
@@ -441,7 +503,7 @@ _index_func = IndexFunction()
 
 
 def index(inp, indices):
-    logger.debug("GEMS_ENFLAME INDEX")
+    logger.debug("GEMS_ENFLAME_GCU400 INDEX")
     original_indices = list(indices)
     indices = list(indices)
 

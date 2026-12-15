@@ -88,7 +88,7 @@ class AddcmulFunction(torch.autograd.Function):
 
 
 def addcmul(inp, tensor1, tensor2, *, value=1.0, out=None):
-    logger.debug("GEMS_ENFLAME ADDCMUL")
+    logger.debug("GEMS_ENFLAME_GCU400 ADDCMUL")
     if out is None:
         if torch.is_grad_enabled() and (
             inp.requires_grad or tensor1.requires_grad or tensor2.requires_grad
@@ -96,7 +96,7 @@ def addcmul(inp, tensor1, tensor2, *, value=1.0, out=None):
             return AddcmulFunction.apply(inp, tensor1, tensor2, value)
         return _addcmul_impl(inp, tensor1, tensor2, value=value)
 
-    logger.debug("GEMS_ENFLAME ADDCMUL_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 ADDCMUL_OUT")
     # Must import inside the function: pointwise_dynamic's codegen copies top-level
     # ``from .xxx import`` statements verbatim into generated code, where a relative import resolves to
     # ``gcu400.ops.addcmul.addcmul__common`` and raises ImportError.

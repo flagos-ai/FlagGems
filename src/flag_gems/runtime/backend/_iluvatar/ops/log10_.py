@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -41,6 +45,7 @@ def _log10_inplace_kernel_cg(A_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
 
 
 def log10_(A):
+    logger.debug("GEMS_ILUVATAR LOG10_")
     x = A.view(-1)
     n = x.numel()
     if n == 0:
