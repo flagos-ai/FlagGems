@@ -37,9 +37,13 @@ Design:
     sequential list order of ATen in-place foreach semantics is preserved.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_RANK = 8
 _BLOCK_BYTES = 32768
@@ -458,6 +462,7 @@ def _run_pairs(pairs):
 
 def foreach_add_scalar_list_(self, scalars, alpha=1):
     """In-place foreach add; mutates every tensor in ``self`` and returns None."""
+    logger.debug("GEMS_ASCEND FOREACH_ADD_SCALAR_LIST_")
     tensors = self
     if isinstance(tensors, torch.Tensor):
         tensors = [tensors]

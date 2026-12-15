@@ -32,9 +32,13 @@ binding, not by GPU work):
 fp16/bf16/fp32 use fp32 opmath (ATen opmath_t == float); fp64 uses fp64.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 _BLOCK_HALF = 2048
@@ -736,6 +740,7 @@ def _launch_fused(idxs, self, t1, t2, f64, even, use_s_ptr, s_view, s_vals, blk)
 
 
 def foreach_addcdiv_tensor_(self, tensor1, tensor2, scalars):
+    logger.debug("GEMS_METAX FOREACH_ADDCDIV_TENSOR_")
     n = len(self)
     if n == 0:
         return None
