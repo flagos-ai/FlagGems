@@ -232,7 +232,7 @@ class _FmodScalar(torch.autograd.Function):
 
 
 def fmod_scalar(A, B):
-    logger.debug("GEMS_ENFLAME FMOD_SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU400 FMOD_SCALAR")
     if torch.is_grad_enabled() and A.requires_grad:
         return _FmodScalar.apply(A, B)
     inp = A if A.is_contiguous() else A.contiguous()
@@ -240,7 +240,7 @@ def fmod_scalar(A, B):
 
 
 def fmod_scalar_(A, B):
-    logger.debug("GEMS_ENFLAME FMOD_SCALAR_")
+    logger.debug("GEMS_ENFLAME_GCU400 FMOD_SCALAR_")
     if not A.is_contiguous():
         A.copy_(fmod_scalar(A, B))
         return A
@@ -248,7 +248,7 @@ def fmod_scalar_(A, B):
 
 
 def fmod_tensor(A, B):
-    logger.debug("GEMS_ENFLAME FMOD_TENSOR")
+    logger.debug("GEMS_ENFLAME_GCU400 FMOD_TENSOR")
     if torch.is_grad_enabled() and (A.requires_grad or B.requires_grad):
         return _FmodTensor.apply(A, B)
     if B.dim() == 0:
@@ -264,7 +264,7 @@ def fmod_tensor(A, B):
 
 
 def fmod_tensor_(A, B):
-    logger.debug("GEMS_ENFLAME FMOD_TENSOR_")
+    logger.debug("GEMS_ENFLAME_GCU400 FMOD_TENSOR_")
     if B.dim() == 0:
         return fmod_scalar_(A, float(B))
     if A.shape != B.shape:
@@ -278,7 +278,7 @@ def fmod_tensor_(A, B):
 
 
 def fmod_(A, B):
-    logger.debug("GEMS_ENFLAME FMOD_")
+    logger.debug("GEMS_ENFLAME_GCU400 FMOD_")
     if isinstance(B, torch.Tensor):
         if B.dim() == 0:
             return fmod_scalar_(A, float(B))
