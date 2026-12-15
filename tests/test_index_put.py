@@ -587,6 +587,8 @@ def test_index_put_backward(shape, dim, accumulate, dtype):
     )
     utils.gems_assert_close(res_dinp_direct, ref_dinp, dtype)
     utils.gems_assert_close(res_dval_direct, ref_dval, dtype)
+
+
 # #7205: an empty selection used to launch a zero-sized grid, which Ascend
 # rejects (coreDim must not be 0). Both the bool-mask expansion and an empty
 # integer index reach the same generated kernel.
