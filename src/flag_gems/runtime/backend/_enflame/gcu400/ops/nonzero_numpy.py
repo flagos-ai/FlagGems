@@ -26,7 +26,7 @@ def nonzero_numpy(inp):
 
     This is equivalent to torch.nonzero(...).T or numpy.nonzero() behavior.
     """
-    logger.debug("GEMS_ENFLAME NONZERO_NUMPY")
+    logger.debug("GEMS_ENFLAME_GCU400 NONZERO_NUMPY")
 
     # Use the existing nonzero implementation which returns shape [N, ndim]
     out = nonzero(inp, as_tuple=False)
