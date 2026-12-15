@@ -184,6 +184,7 @@ def grouped_matmul(
     group_list_type: int = 0,
 ) -> torch.Tensor:
     """Compute ``Y[group] = X[group] @ Weight[group]`` on GCU400."""
+    logger.debug("GEMS_ENFLAME_GCU400 GROUPED_MATMUL")
     if weight.ndim != 3:
         raise ValueError("weight must have shape [G, K, N]")
     groups, weight_k, n = weight.shape
