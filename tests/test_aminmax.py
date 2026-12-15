@@ -639,3 +639,14 @@ def test_aminmax_backward_single_kernel():
     backward = [(name, count) for name, count in launches if "aminmax" in name]
     assert len(backward) == 1 and backward[0][1] == 1, launches
     assert sum(count for _, count in launches) == 1, launches
+
+
+@pytest.mark.aminmax
+@pytest.mark.parametrize("shape", [(0,), (2, 0, 3)])
+def test_aminmax_empty_input_raises(shape):
+    # Issue #8596: an empty global reduction has no identity to return, so
+    # ATen raises RuntimeError; the kernel used to reach cdiv(0, 0) and crash
+    # with ZeroDivisionError instead
+    inp = torch.empty(shape, dtype=torch.float32, device=flag_gems.device)
+    with pytest.raises(RuntimeError, match="cannot compute aminmax"):
+        flag_gems.aminmax(inp)
