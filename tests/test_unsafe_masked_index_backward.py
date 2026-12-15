@@ -77,13 +77,7 @@ def to_cpu(value):
     return value
 
 
-DTYPES = list(dict.fromkeys([*utils.FLOAT_DTYPES, torch.float64]))
-TOL = {
-    torch.float16: (0.002, 0.0005),
-    torch.bfloat16: (0.016, 0.003),
-    torch.float32: (3e-05, 2e-06),
-    torch.float64: (2e-12, 2e-13),
-}
+DTYPES = utils.ALL_FLOAT_DTYPES
 OPS = [
     pytest.param(
         "unsafe_masked_index",
@@ -106,11 +100,12 @@ def verify(inputs, p, strided):
     cpu_result = forward(cpu_inputs, to_cpu(p))
     cpu_expected = torch.autograd.grad(cpu_result, cpu_inputs, grad.cpu())
     for a, e, c in zip(actual, expected, cpu_expected):
-        rtol, atol = TOL[a.dtype]
-        torch.testing.assert_close(a, e, rtol=rtol, atol=atol, equal_nan=True)
-        torch.testing.assert_close(a.cpu(), c, rtol=rtol, atol=atol, equal_nan=True)
+        utils.gems_assert_close(a, utils.to_reference(e), a.dtype, equal_nan=True)
+        utils.gems_assert_close(
+            a.cpu(), utils.to_reference(c), a.cpu().dtype, equal_nan=True
+        )
     for a, b in zip(inputs, before):
-        torch.testing.assert_close(a, b)
+        utils.gems_assert_close(a, utils.to_reference(b), a.dtype)
 
 
 @pytest.mark.unsafe_masked_index
@@ -190,21 +185,15 @@ def test_registered_forward_backward(op):
     finally:
         lib._destroy()
     for a, b in zip(got, want):
-        torch.testing.assert_close(a, b, rtol=3e-05, atol=2e-06)
+        utils.gems_assert_close(a, utils.to_reference(b), a.dtype)
 
 
-_test_unsafe_masked_index_edges_DTYPES = list(
-    dict.fromkeys([*utils.FLOAT_DTYPES, torch.float64])
-)
+_test_unsafe_masked_index_edges_DTYPES = utils.ALL_FLOAT_DTYPES
 
 
 def close(a, b, dtype):
-    torch.testing.assert_close(
-        a.cpu(),
-        b.cpu().to(dtype),
-        rtol=TOL[dtype][0],
-        atol=TOL[dtype][1],
-        equal_nan=True,
+    utils.gems_assert_close(
+        a.cpu(), utils.to_reference(b.cpu().to(dtype)), a.cpu().dtype, equal_nan=True
     )
 
 
@@ -242,13 +231,13 @@ def test_index_autograd(op, dtype, strided):
     refs = [x.detach().requires_grad_() for x in inputs]
     y = gems_forward(inputs, p)
     expected = forward(refs, p)
-    torch.testing.assert_close(y, expected, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+    utils.gems_assert_close(y, utils.to_reference(expected), y.dtype)
     g = make_tensor(y.shape, dtype, flag_gems.device, strided)
     want = torch.autograd.grad(expected, refs, g)
     with NoNativeCompute():
         got = torch.autograd.grad(y, inputs, g)
     for a, b in zip(got, want):
-        torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+        utils.gems_assert_close(a, utils.to_reference(b), a.dtype)
 
 
 _MISSING_REGISTRAR = object()
