@@ -171,6 +171,7 @@ def arange(
     device=None,
     pin_memory: Optional[bool] = None,
 ):
+    logger.debug("GEMS_MTHREADS ARANGE")
     return arange_start(
         0,
         end,

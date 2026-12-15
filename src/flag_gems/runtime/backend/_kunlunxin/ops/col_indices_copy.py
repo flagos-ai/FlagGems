@@ -20,9 +20,13 @@ plain fixed configurations - an in-window autotune search costs far more than th
 configuration it can win here.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # Short copies: at least 16 programs up to 262144 entries.
 _BLOCK = 8192
@@ -79,6 +83,7 @@ def _elem_stride(t):
 
 
 def col_indices_copy(self, *, out=None):
+    logger.debug("GEMS_KUNLUNXIN COL_INDICES_COPY")
     if not isinstance(self, torch.Tensor):
         raise _ColIndicesCopyContractError(
             "col_indices_copy: self must be a sparse CSR/BSR Tensor"
