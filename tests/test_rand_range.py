@@ -14,11 +14,12 @@
 
 import importlib
 
-import flag_gems
 import pytest
 import torch
 import triton
 import triton.language as tl
+
+import flag_gems
 from flag_gems.ops.rand import _uint_to_uniform_float_for_dtype, rand_kernel
 from flag_gems.runtime import torch_device_fn
 
