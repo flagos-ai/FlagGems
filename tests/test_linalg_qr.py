@@ -106,6 +106,26 @@ def _harmonise_r_sign(res_R, ref_R):
     return res_R * full.unsqueeze(-1)
 
 
+def _verification_tensor(t):
+    """Copy a candidate output to the CPU for the numerical checks.
+
+    With ``--ref cpu`` the reference already lives on the CPU and the
+    reconstruction / orthonormality products carry no device semantics, so the
+    auxiliary checks are computed where the reference is.  This also avoids the
+    XPU aten GEMM that an explicit matmul-precision setting selects (the test
+    suite sets ``allow_tf32 = False`` while collecting unrelated modules) and
+    that takes minutes to build for the first shape.  The candidate's device
+    contract is asserted before the copy; only the values are moved.
+    """
+    if flag_gems.vendor_name == "kunlunxin" and utils.TO_CPU:
+        assert t.device.type == flag_gems.device
+        return t.cpu()
+    # Other platforms keep the original TF32 policy: it inflates the
+    # verification matmuls on NVIDIA Ampere+.
+    torch.backends.cuda.matmul.allow_tf32 = False
+    return t
+
+
 def _assert_qr_valid(res_Q, res_R, ref_Q, ref_R, mode, dtype):
     """Check a gems (Q, R) factorisation against the torch reference.
 
@@ -113,10 +133,8 @@ def _assert_qr_valid(res_Q, res_R, ref_Q, ref_R, mode, dtype):
     triangular, and (for non-"r" modes) that Q @ R reconstructs the reference
     factorisation and Q is orthonormal.
     """
-    # TF32 (NVIDIA Ampere+) inflates the verification matmuls (Q @ R, Q^H Q)
-    # with ~1e-3 noise; turn it off so the checks reflect the real
-    # factorisation error.
-    torch.backends.cuda.matmul.allow_tf32 = False
+    res_Q = _verification_tensor(res_Q)
+    res_R = _verification_tensor(res_R)
 
     res_R_h = _harmonise_r_sign(res_R, ref_R.to(res_R.dtype))
     utils.gems_assert_close(res_R_h, ref_R.to(res_R.dtype), dtype)
@@ -242,7 +260,13 @@ def test_linalg_qr_non_contiguous(shape, dtype):
     )
     inp = full[..., ::2, ::2]
     assert not inp.is_contiguous()
-    ref_inp = utils.to_reference(inp)
+    if flag_gems.vendor_name == "kunlunxin" and utils.TO_CPU:
+        # XPU -> CPU copies of a strided view can stall on this backend; move
+        # the contiguous backing storage and slice on the CPU so the reference
+        # keeps the same values, shape and strides.
+        ref_inp = full.to("cpu")[..., ::2, ::2]
+    else:
+        ref_inp = utils.to_reference(inp)
 
     ref_Q, ref_R = torch.linalg.qr(ref_inp)
     res_Q, res_R = flag_gems.linalg_qr(inp)
@@ -303,7 +327,8 @@ def test_linalg_qr_zero_column(shape, dtype):
     res_Q, res_R = flag_gems.linalg_qr(inp, mode="reduced")
 
     assert not torch.isnan(res_Q).any() and not torch.isnan(res_R).any()
-    torch.backends.cuda.matmul.allow_tf32 = False
+    res_Q = _verification_tensor(res_Q)
+    res_R = _verification_tensor(res_R)
     k = min(shape[-2], shape[-1])
     utils.gems_assert_close(res_Q @ res_R, utils.to_reference(inp), dtype, reduce_dim=k)
     gram = res_Q.transpose(-1, -2) @ res_Q
@@ -345,6 +370,14 @@ def test_linalg_qr_rank_deficient(shape, kind, dtype):
     elif kind == "dup_col":
         inp[..., -1] = inp[..., 0] * 2
         inp[..., n // 2] = inp[..., 1] - inp[..., 0]
+    elif flag_gems.vendor_name == "kunlunxin":
+        # Build the rank-1 input on the CPU on kunlunxin: the device GEMM
+        # selected by an explicit matmul-precision setting is prohibitively
+        # slow to build here (see _verification_tensor); the values are random
+        # either way.
+        inp = (torch.randn(m, 1, dtype=dtype) @ torch.randn(1, n, dtype=dtype)).to(
+            DEVICE
+        )
     else:
         inp = torch.randn(m, 1, dtype=dtype, device=DEVICE) @ torch.randn(
             1, n, dtype=dtype, device=DEVICE
@@ -353,7 +386,8 @@ def test_linalg_qr_rank_deficient(shape, kind, dtype):
     res_Q, res_R = flag_gems.linalg_qr(inp, mode="reduced")
 
     assert not torch.isnan(res_Q).any() and not torch.isnan(res_R).any()
-    torch.backends.cuda.matmul.allow_tf32 = False
+    res_Q = _verification_tensor(res_Q)
+    res_R = _verification_tensor(res_R)
     k = min(m, n)
     utils.gems_assert_close(res_Q @ res_R, utils.to_reference(inp), dtype, reduce_dim=k)
     gram = res_Q.transpose(-1, -2) @ res_Q
@@ -402,7 +436,13 @@ def test_linalg_qr_transposed_input(shape, dtype):
     full = torch.randn(shape[:-2] + (shape[-1], shape[-2]), dtype=dtype, device=DEVICE)
     inp = full.transpose(-1, -2)
     assert not inp.is_contiguous()
-    ref_inp = utils.to_reference(inp)
+    if flag_gems.vendor_name == "kunlunxin" and utils.TO_CPU:
+        # Same as non_contiguous: move the contiguous backing storage and
+        # transpose on the CPU to preserve the exact layout without a strided
+        # XPU -> CPU copy.
+        ref_inp = full.to("cpu").transpose(-1, -2)
+    else:
+        ref_inp = utils.to_reference(inp)
 
     ref_Q, ref_R = torch.linalg.qr(ref_inp)
     res_Q, res_R = flag_gems.linalg_qr(inp)
