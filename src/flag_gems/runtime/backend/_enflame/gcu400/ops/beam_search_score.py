@@ -333,7 +333,7 @@ def beam_search_score(log_probs, beam_scores):
     Returns:
         Updated beam scores with shape [batch_size, vocab_size]
     """
-    logger.debug("GEMS_ENFLAME BEAM_SEARCH_SCORE")
+    logger.debug("GEMS_ENFLAME_GCU400 BEAM_SEARCH_SCORE")
 
     # Only the documented [batch] + [batch, vocab] pairing is re-shaped; any
     # other rank combination keeps torch's own broadcasting rules.
@@ -367,7 +367,7 @@ def beam_search_score_(log_probs, beam_scores):
 
     Computes Beam Search scores in-place, modifying log_probs directly.
     """
-    logger.debug("GEMS_ENFLAME BEAM_SEARCH_SCORE_")
+    logger.debug("GEMS_ENFLAME_GCU400 BEAM_SEARCH_SCORE_")
 
     if beam_scores.dim() == 1 and log_probs.dim() > 1:
         beam_scores = beam_scores.unsqueeze(-1)

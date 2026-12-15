@@ -365,7 +365,7 @@ def _launch_block_all(inp, out, O, B, C):  # noqa: E741
 
 
 def all(inp):
-    logger.debug("GEMS_ENFLAME ALL")
+    logger.debug("GEMS_ENFLAME_GCU400 ALL")
     inp = _to_u8_if_bool(inp)
     N_total = inp.numel()
     if N_total == 0:
@@ -461,7 +461,7 @@ def _all_dim_impl(inp, dims, keepdim):
 
 
 def all_dim(inp, dim=None, keepdim=False):
-    logger.debug("GEMS_ENFLAME ALL_DIM")
+    logger.debug("GEMS_ENFLAME_GCU400 ALL_DIM")
     if dim is None:
         out = all(inp)
         if keepdim:
@@ -473,7 +473,7 @@ def all_dim(inp, dim=None, keepdim=False):
 
 
 def all_dims(inp, dim=None, keepdim=False):
-    logger.debug("GEMS_ENFLAME ALL_DIMS")
+    logger.debug("GEMS_ENFLAME_GCU400 ALL_DIMS")
 
     if dim is None or isinstance(dim, int):
         return all_dim(inp, dim=dim, keepdim=keepdim)
