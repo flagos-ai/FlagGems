@@ -20,7 +20,6 @@ import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
 import flag_gems
-from flag_gems.ops.bernoulli import bernoulli as generic_op
 
 from . import accuracy_utils as utils
 
@@ -48,7 +47,7 @@ def check_unary(name, dtype, shape, strided, expanded_grad):
         x, ref = (root.clone().view(shape), ref_root.clone().view(shape))
     before = root.detach().clone()
     expected_out = unary_reference(name, ref)
-    actual_out = generic_op(x)
+    actual_out = run_candidate(x)
     assert actual_out.requires_grad
     assert actual_out.grad_fn is not None
     if expanded_grad:
@@ -60,6 +59,18 @@ def check_unary(name, dtype, shape, strided, expanded_grad):
     utils.gems_assert_close(actual, utils.to_reference(expected), dtype, equal_nan=True)
     torch.testing.assert_close(actual, torch.zeros_like(actual), atol=0, rtol=0)
     torch.testing.assert_close(root.detach(), before, atol=0, rtol=0)
+
+
+CUSTOM_BACKWARD = flag_gems.bernoulli.__module__ == "flag_gems.ops.bernoulli"
+
+
+def run_candidate(*args, **kwargs):
+    if CUSTOM_BACKWARD:
+        return flag_gems.bernoulli(*args, **kwargs)
+    # Forward-only overrides rely on ATen's autograd registration.
+    with torch.library._scoped_library("aten", "IMPL") as lib:
+        flag_gems.only_enable(lib=lib, include=["bernoulli"])
+        return torch.bernoulli(*args, **kwargs)
 
 
 @pytest.mark.bernoulli_backward
@@ -103,7 +114,7 @@ def test_backward_real_dispatch(name):
         target = getattr(torch.ops.aten, name)
         out = call(target, inputs)
         assert out.grad_fn is not None
-        if getattr(flag_gems, name) is generic_op:
+        if CUSTOM_BACKWARD:
             assert not type(out.grad_fn).__name__.endswith("Backward0")
         else:
             assert type(out.grad_fn) is type(reference.grad_fn)
@@ -125,9 +136,10 @@ class RecordCompute(TorchDispatchMode):
 
 
 @pytest.mark.parametrize("name", [marker(name) for name in OPERATORS])
+@pytest.mark.skipif(not CUSTOM_BACKWARD, reason="requires the generic backward kernel")
 def test_backward_uses_gems_compute(name):
     inputs, call = build_case(name)
-    output = call(generic_op, inputs)
+    output = call(run_candidate, inputs)
     grad = torch.randn_like(output)
     torch.autograd.grad(output, inputs, grad, retain_graph=True)
     recorder = RecordCompute()
@@ -179,7 +191,7 @@ def test_bernoulli_zero_vjp_does_not_read_upstream(dtype, value):
     )
     ref = utils.to_reference(x.detach().clone()).requires_grad_(True)
     grad = torch.full_like(x, value)
-    actual = torch.autograd.grad(generic_op(x), x, grad)[0]
+    actual = torch.autograd.grad(run_candidate(x), x, grad)[0]
     expected = torch.autograd.grad(torch.bernoulli(ref), ref, utils.to_reference(grad))[
         0
     ]
