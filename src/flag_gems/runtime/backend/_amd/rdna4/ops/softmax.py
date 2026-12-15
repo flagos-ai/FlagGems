@@ -237,6 +237,7 @@ def softmax_out(self, dim, half_to_float=False, *, out):
 
 
 def softmax(self, dim, half_to_float=False):
+    logger.debug("GEMS_AMD_RDNA4 SOFTMAX")
     assert dim >= -self.ndim and dim < self.ndim, "Invalid dim"
 
     dtype = torch.float32 if half_to_float else self.dtype

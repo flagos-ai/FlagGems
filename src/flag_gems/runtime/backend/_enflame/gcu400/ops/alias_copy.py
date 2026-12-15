@@ -137,7 +137,7 @@ def _launch_copy(src, dst, n_elements):
 
 
 def alias_copy(x: torch.Tensor):
-    logger.debug("GEMS_ENFLAME ALIAS_COPY")
+    logger.debug("GEMS_ENFLAME_GCU400 ALIAS_COPY")
     out = torch.empty_like(x)
     n_elements = out.numel()
     if n_elements == 0:
@@ -152,7 +152,7 @@ def alias_copy(x: torch.Tensor):
 
 
 def alias_copy_out(x: torch.Tensor, out: torch.Tensor):
-    logger.debug("GEMS_ENFLAME ALIAS_COPY_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 ALIAS_COPY_OUT")
     if x.dtype != out.dtype:
         raise RuntimeError("alias_copy_out: dtype of input and output must match.")
     if x.numel() != out.numel():
