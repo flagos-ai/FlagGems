@@ -508,7 +508,7 @@ def embedding_backward(
     buckets the source rows per destination row and sums each bucket without
     atomics; the atomic path is used only above the bucket / launch limits.
     """
-    logger.debug("GEMS_ENFLAME EMBEDDING_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 EMBEDDING_BACKWARD")
     assert not sparse, "Currently do not support sparse format"
 
     grad_outputs = grad_outputs.contiguous()

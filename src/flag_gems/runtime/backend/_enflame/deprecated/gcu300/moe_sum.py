@@ -71,7 +71,7 @@ def moe_sum(
     input: torch.Tensor,
     output: torch.Tensor,
 ):
-    logger.debug("GEMS_ENFLAME MOE_SUM")
+    logger.debug("GEMS_ENFLAME_GCU300 MOE_SUM")
     num_tokens, topk, hidden_size = input.shape
     input_strides = input.stride()
     output_strides = output.stride()

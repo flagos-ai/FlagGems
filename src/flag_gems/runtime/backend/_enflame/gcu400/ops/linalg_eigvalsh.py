@@ -294,7 +294,7 @@ def linalg_eigvalsh_out(self, UPLO="L", *, out):
     kernel above.  Like ATen, a mismatched ``out`` dtype is rejected instead of
     being cast, and a wrongly-shaped ``out`` is resized.
     """
-    logger.debug("GEMS_ENFLAME LINALG_EIGVALSH_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_EIGVALSH_OUT")
     result = linalg_eigvalsh(self, UPLO)
     if out.dtype != result.dtype:
         raise RuntimeError(

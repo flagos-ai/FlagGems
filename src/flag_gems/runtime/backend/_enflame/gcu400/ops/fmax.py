@@ -39,6 +39,7 @@ def fmax_kernel(
     BLOCK_SIZE: tl.constexpr,
     GRID_SIZE: tl.constexpr,
     NUM_STAGES: tl.constexpr,
+    UPCAST_FP8: tl.constexpr,
 ):
     pid = tl.program_id(axis=0)
     num_tile = (n_elements + BLOCK_SIZE - 1) // BLOCK_SIZE
@@ -47,8 +48,12 @@ def fmax_kernel(
         mask = offsets < n_elements
         x = tl.load(x_ptr + offsets, mask=mask)
         y = tl.load(y_ptr + offsets, mask=mask)
+        # fp8 maxf cannot be lowered directly on this backend; run maxnum in fp32.
+        if UPCAST_FP8:
+            x = x.to(tl.float32)
+            y = y.to(tl.float32)
         out = tl.maximum(x, y)
-        tl.store(out_ptr + offsets, out, mask=mask)
+        tl.store(out_ptr + offsets, out.to(out_ptr.dtype.element_ty), mask=mask)
 
 
 @libentry()
@@ -138,6 +143,7 @@ def _launch(a_c, b_c, out_c):
         num_stages = 4
     num_tile = triton.cdiv(n_elements, block_size)
     grid = (min(_GRID_SIZE, num_tile), 1, 1)
+    upcast_fp8 = a_c.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
     with torch_device_fn.device(out_c.device.index):
         fmax_kernel[grid](
             a_c,
@@ -147,6 +153,7 @@ def _launch(a_c, b_c, out_c):
             BLOCK_SIZE=block_size,
             GRID_SIZE=min(_GRID_SIZE, num_tile),
             NUM_STAGES=num_stages,
+            UPCAST_FP8=upcast_fp8,
             num_warps=2,
         )
 
@@ -249,7 +256,7 @@ def fmax(a, b):
 
 
 def fmax_out(a, b, out):
-    logger.debug("GEMS_ENFLAME FMAX_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 FMAX_OUT")
     a_c, b_c, out_dtype, compute_dtype = _prepare_inputs(a, b, out=out)
     out_shape = a_c.shape
     if tuple(out.shape) != tuple(out_shape):
