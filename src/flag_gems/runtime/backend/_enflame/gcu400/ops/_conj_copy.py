@@ -117,10 +117,10 @@ def _choose_launch(n_floats):
         # 2^25-float band (the official 4096x4096 / 64x512x512 cases): a 256KB
         # tile over 48 CTAs rides the copy floor, 94.1us vs 103.7us for the
         # previous B32768/g1 (native 94.5us), i.e. 0.91x -> 1.00x.
-        return 65536, 2, 2
+        return 65536, 4, 1
     if n_floats <= (1 << 27):
         return 32768, 2, 2
-    return 32768, 4, 8
+    return 65536, 4, 8
 
 
 def _float_dtype(x: torch.Tensor) -> torch.dtype:
@@ -228,7 +228,7 @@ def _flat_path_ok(tensor: torch.Tensor) -> bool:
 
 
 def _conj_copy(input: torch.Tensor) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME _CONJ_COPY")
+    logger.debug("GEMS_ENFLAME_GCU400 _CONJ_COPY")
     if not input.is_complex():
         raise RuntimeError("_conj_copy only supports complex tensors")
 
@@ -253,7 +253,7 @@ def _conj_copy(input: torch.Tensor) -> torch.Tensor:
 
 
 def _conj_copy_out(input: torch.Tensor, *, out: torch.Tensor) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME _CONJ_COPY_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 _CONJ_COPY_OUT")
     if not input.is_complex():
         raise RuntimeError("_conj_copy only supports complex tensors")
     if out.dtype != input.dtype:

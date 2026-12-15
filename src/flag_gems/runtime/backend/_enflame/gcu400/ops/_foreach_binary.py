@@ -1669,7 +1669,7 @@ for _inplace in (False, True):
 
 
 def _foreach_copy(self, src, non_blocking=False):
-    logger.debug("GEMS_ENFLAME _FOREACH_COPY")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_COPY")
     del non_blocking
     _log("copy", "copy", False)
     res = run_copy(self, src, False)
@@ -1694,7 +1694,7 @@ def _foreach_copy(self, src, non_blocking=False):
 
 
 def _foreach_copy_(self, src, non_blocking=False):
-    logger.debug("GEMS_ENFLAME _FOREACH_COPY_")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_COPY_")
     del non_blocking
     _log("copy", "copy", True)
     res = run_copy(self, src, True)
@@ -1724,7 +1724,7 @@ def _foreach_pow_ScalarAndTensor(self, exponent):
     The argument order is reversed relative to every other overload in this
     family, which is why it cannot share the generated wrappers.
     """
-    logger.debug("GEMS_ENFLAME _FOREACH_POW_SCALARANDTENSOR")
+    logger.debug("GEMS_ENFLAME_GCU400 _FOREACH_POW_SCALARANDTENSOR")
     _log("pow", "ScalarAndTensor", False)
     op = BINARY_OPS["pow"]
     for t in exponent:
