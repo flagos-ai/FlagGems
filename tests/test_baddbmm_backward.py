@@ -210,24 +210,26 @@ NAMES = [pytest.param("baddbmm", marks=[pytest.mark.baddbmm_backward])]
 MATRICES = NAMES
 
 
-def build(name, dtype, shape=(2, 17, 31, 23)):
+def build_reference(name, inputs):
+    """Reference forward graph carrying the same values as ``inputs``."""
+    refs = reference_tensors(inputs)
+    return getattr(torch, name)(*refs, alpha=0.3, beta=0.7), refs
+
+
+def build(name, dtype, shape=(2, 17, 31, 23), *, with_reference=True):
 
     def rand(s):
         return torch.randn(s, device=flag_gems.device, dtype=dtype, requires_grad=True)
 
     batch, m, k, n = shape
     inputs = [rand((batch, m, k)), rand((batch, k, n))]
-    kwargs = {}
     inputs.insert(0, rand((n,)))
-    kwargs = dict(alpha=0.3, beta=0.7)
-    refs = reference_tensors(inputs)
-    return (
-        getattr(flag_gems, name)(*inputs, **kwargs),
-        getattr(torch, name)(*refs, **kwargs),
-        inputs,
-        refs,
-        max(1, batch * m, m, n, k),
-    )
+    out = getattr(flag_gems, name)(*inputs, alpha=0.3, beta=0.7)
+    reduction = max(1, batch * m, m, n, k)
+    if not with_reference:
+        return out, None, inputs, None, reduction
+    ref, refs = build_reference(name, inputs)
+    return out, ref, inputs, refs, reduction
 
 
 def compare(actual, expected, dtype, reduce_dim):
@@ -370,13 +372,26 @@ def test_numeric_backward_cached_launch_uses_forward_stream(name, dtype, monkeyp
     warm, _, inputs, _, _ = build(name, dtype)
     torch.autograd.grad(warm, inputs, torch.ones_like(warm))
     stream = torch_device_fn.Stream(device=warm.device)
-    with torch_device_fn.stream(stream):
-        out, ref, inputs, refs, reduction = build(name, dtype)
-        incoming = torch.ones_like(out)
-        forward_stream = triton.runtime.driver.active.get_current_stream(
-            warm.device.index
-        )
-    stream.synchronize()
+    if flag_gems.vendor_name == "kunlunxin":
+        # Keep the CPU reference graph (including its device-to-host input
+        # copies) off the forward side stream; only the candidate's device
+        # work belongs on the stream under test.
+        with torch_device_fn.stream(stream):
+            out, _, inputs, _, reduction = build(name, dtype, with_reference=False)
+            incoming = torch.ones_like(out)
+            forward_stream = triton.runtime.driver.active.get_current_stream(
+                warm.device.index
+            )
+        stream.synchronize()
+        ref, refs = build_reference(name, inputs)
+    else:
+        with torch_device_fn.stream(stream):
+            out, ref, inputs, refs, reduction = build(name, dtype)
+            incoming = torch.ones_like(out)
+            forward_stream = triton.runtime.driver.active.get_current_stream(
+                warm.device.index
+            )
+        stream.synchronize()
     caller = torch_device_fn.current_stream()
     original = triton.runtime.driver.active.get_current_stream
     launches = []

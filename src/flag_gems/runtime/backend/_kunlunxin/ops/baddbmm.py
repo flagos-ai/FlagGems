@@ -598,6 +598,7 @@ def _baddbmm_bwd_kernel(
     SCALE: tl.constexpr,
     NEED_COL_MASK: tl.constexpr,
     DTYPE: tl.constexpr,
+    NEED_ROW_MASK: tl.constexpr,
 ):
     PA: tl.constexpr = ((M + TM - 1) // TM) * ((K + TN - 1) // TN)
     PB: tl.constexpr = ((K + TM - 1) // TM) * ((N + TN - 1) // TN)
@@ -664,7 +665,13 @@ def _baddbmm_bwd_kernel(
         for off in range(0, R, BR):
             rows = off + tl.arange(0, BR)
             ptr = G + rows[:, None] * N + cols[None, :]
-            if NEED_COL_MASK:
+            if NEED_ROW_MASK:
+                rm = rows[:, None] < R
+                if NEED_COL_MASK:
+                    a = tl.load(ptr, mask=rm & (cols[None, :] < N), other=0.0)
+                else:
+                    a = tl.load(ptr, mask=rm, other=0.0)
+            elif NEED_COL_MASK:
                 cm = cols[None, :] < N
                 a = tl.load(ptr, mask=cm, other=0.0)
             else:
@@ -715,8 +722,12 @@ def _fast_plan(A, B, bias, alpha, beta):
     r = batch * m
     lowbit = r & -r
     br = lowbit if lowbit < 256 else 256
-    if br < 16:
-        return None
+    if br < 32:
+        # dot reductions on this backend need a >=32 reduction width for
+        # 16-bit inputs; mask the tail iteration for smaller batch*m instead
+        # of rejecting the layout.
+        br = 32
+    need_row_mask = (r % br) != 0
     bc = min(triton.next_power_of_2(n), 64)
     if bc < 16:
         return None
@@ -771,6 +782,7 @@ def _fast_plan(A, B, bias, alpha, beta):
         dtype,
         A.device,
         grid,
+        need_row_mask,
     )
 
 
@@ -801,6 +813,7 @@ def _fast_backward(ctx, fast, A, B, grad_output):
         dtype,
         device,
         grid,
+        need_row_mask,
     ) = fast
     ga = torch.empty(a_shape, dtype=dtype, device=device)
     gb = torch.empty(b_shape, dtype=dtype, device=device)
@@ -841,6 +854,7 @@ def _fast_backward(ctx, fast, A, B, grad_output):
             scale,
             need_col_mask,
             tldt,
+            need_row_mask,
         )
         key = (
             device,
@@ -859,6 +873,7 @@ def _fast_backward(ctx, fast, A, B, grad_output):
             rshift,
             scale,
             need_col_mask,
+            need_row_mask,
         )
         try:
             entry = _FUSED_LAUNCHERS.get(key)
@@ -901,6 +916,7 @@ def _fast_backward(ctx, fast, A, B, grad_output):
             scale,
             need_col_mask,
             tldt,
+            need_row_mask,
         )
         return (gc_full[:n], ga, gb, None, None)
     # Direct kernel launch skips the Triton binder's per-call
