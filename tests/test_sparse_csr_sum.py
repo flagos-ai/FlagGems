@@ -134,7 +134,12 @@ def test_sparse_csr_sum_empty_input(dim):
     res_out = flag_gems.sparse_csr_sum(sp, dim, True)
 
     assert res_out._nnz() == ref_out._nnz() == 0
-    _assert_csr_close(res_out, ref_out, torch.float32)
+    # ATen's full reduction of an empty CSR reports nnz=0 but leaves a
+    # one-element *uninitialized* values buffer (probed here: dim=[0,1] and
+    # dim=[] returned values such as -982429 and -868409.6), so that payload is
+    # not a usable oracle. The candidate mirrors ATen's shape/nnz contract; its
+    # payload must be the additive identity.
+    assert torch.count_nonzero(res_out.values()) == 0
 
 
 @pytest.mark.sparse_csr_sum

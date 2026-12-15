@@ -79,7 +79,7 @@ UNROLL = 4
 
 
 def bernoulli_(self, p=0.5, *, generator=None):
-    logger.debug("GEMS_ENFLAME BERNOULLI_")
+    logger.debug("GEMS_ENFLAME_GCU300 BERNOULLI_")
     N = volume(self.shape)
     grid_fn = lambda meta: (triton.cdiv(N, meta["BLOCK"] * UNROLL),)
 

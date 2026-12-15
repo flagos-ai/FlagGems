@@ -667,6 +667,7 @@ def cat_out(
 
 
 def cat(A, dim=0):
+    logger.debug("GEMS CAT")
     tensors = tuple(A)
     if _needs_graph_op(tensors):
         return _cat_graph(list(tensors), dim)
