@@ -1028,6 +1028,22 @@ def test_aminmax_backward_noncontiguous_and_nan():
     utils.gems_assert_close(result, expected, dtype, equal_nan=True)
 
 
+def _ascend_kernel_launches(trace_dir):
+    # KernelViewParser projects "Op Name" to "Name" without aggregating rows.
+    # If timeline parsing failed, use the same device records from CANN directly.
+    for pattern, column in (
+        ("kernel_details.csv", "Name"),
+        ("mindstudio_profiler_output/op_summary_*.csv", "Op Name"),
+    ):
+        events = Counter()
+        for trace in trace_dir.rglob(pattern):
+            with trace.open(encoding="utf-8-sig", newline="") as stream:
+                events.update(row[column] for row in csv.DictReader(stream))
+        if events:
+            return list(events.items())
+    pytest.fail(f"No Ascend kernel events in kernel_details or op_summary: {trace_dir}")
+
+
 @pytest.mark.aminmax_backward
 def test_aminmax_backward_single_kernel(tmp_path):
     if flag_gems.vendor_name == "enflame":
@@ -1047,21 +1063,20 @@ def test_aminmax_backward_single_kernel(tmp_path):
     if flag_gems.vendor_name == "ascend":
         from torch_npu import profiler
 
-        launch()
         config = profiler._ExperimentalConfig(
-            profiler_level=profiler.ProfilerLevel.Level1
+            profiler_level=profiler.ProfilerLevel.Level1,
+            data_simplification=False,
         )
         with profiler.profile(
             activities=[profiler.ProfilerActivity.CPU, profiler.ProfilerActivity.NPU],
+            schedule=profiler.schedule(wait=0, warmup=1, active=1, repeat=1),
             experimental_config=config,
             on_trace_ready=profiler.tensorboard_trace_handler(str(tmp_path)),
-        ):
-            launch()
-        events = Counter()
-        for trace in tmp_path.rglob("kernel_details.csv"):
-            with trace.open(newline="") as stream:
-                events.update(row["Name"] for row in csv.DictReader(stream))
-        launches = list(events.items())
+        ) as prof:
+            for _ in range(2):
+                launch()
+                prof.step()
+        launches = _ascend_kernel_launches(tmp_path)
     else:
         from torch.profiler import ProfilerActivity, profile
 
