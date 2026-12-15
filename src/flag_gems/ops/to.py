@@ -105,7 +105,7 @@ def to_copy_backward(grad_output: torch.Tensor, input_dtype: torch.dtype):
     if grad_output.dtype == input_dtype:
         return grad_output
 
-    grad_output = grad_output.contiguous()
+    grad_output = grad_output.resolve_neg().contiguous()
     grad_input = torch.empty_like(
         grad_output,
         dtype=input_dtype,
