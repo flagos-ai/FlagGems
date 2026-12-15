@@ -238,6 +238,7 @@ def _sign_impl(x: torch.Tensor, out: torch.Tensor):
 
 
 def sign(x):
+    logger.debug("GEMS SIGN")
     return pointwise_autograd(x, "sign", _sign_forward_impl)
 
 

@@ -289,4 +289,5 @@ def _nonzero_impl(inp, *, as_tuple=False, split=False):
 
 
 def nonzero(inp, *, as_tuple=False):
+    logger.debug("GEMS_ASCEND NONZERO")
     return _nonzero_impl(inp, as_tuple=as_tuple)
