@@ -77,10 +77,20 @@ def mse_loss(inp, target, reduction=Reduction.MEAN.value):
     if reduction == Reduction.NONE.value:
         return func(inp, target)
 
-    inp = inp.contiguous()
-    target = target.contiguous()
+    if inp.shape != target.shape:
+        shape = torch.broadcast_shapes(inp.shape, target.shape)
+        inp = inp.expand(shape)
+        target = target.expand(shape)
+
     M = inp.numel()
     dtype = inp.dtype
+    if M == 0:
+        if reduction == Reduction.MEAN.value:
+            return torch.full([], float("nan"), dtype=dtype, device=inp.device)
+        return torch.zeros([], dtype=dtype, device=inp.device)
+
+    inp = inp.contiguous()
+    target = target.contiguous()
 
     block_size = triton.next_power_of_2(math.ceil(math.sqrt(M)))
     mid_size = triton.cdiv(M, block_size)
