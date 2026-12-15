@@ -170,6 +170,7 @@ def poisson(input, generator=None):
     from a Poisson distribution with rate parameter given by the corresponding
     element in input.
     """
+    logger.debug("GEMS POISSON")
     if torch.is_grad_enabled() and input.requires_grad:
         return Poisson.apply(input, generator)
     return _poisson_forward_impl(input, generator)
@@ -177,7 +178,6 @@ def poisson(input, generator=None):
 
 def _poisson_forward_impl(input, generator=None):
     """Forward sampling kernel launcher (never rebinds poisson)."""
-    logger.debug("GEMS POISSON")
 
     assert input.dtype in (
         torch.float16,

@@ -188,7 +188,7 @@ def assert_tree(actual, expected, reduce_dim=1):
             torch.view_as_real(actual), torch.view_as_real(expected), reduce_dim
         )
     else:
-        torch.testing.assert_close(actual, expected)
+        utils.gems_assert_close(actual, utils.to_reference(expected), actual.dtype)
 
 
 def reference_inputs(op, case, differentiable):
@@ -265,12 +265,8 @@ def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False)
                 )
             for a, b in zip(actual_grad, expected_grad):
                 assert_tree(a, b, case.reduction_size)
-                torch.testing.assert_close(
-                    utils.to_reference(a),
-                    utils.to_reference(b),
-                    atol=0,
-                    rtol=0,
-                    equal_nan=True,
+                utils.gems_assert_equal(
+                    utils.to_reference(a), utils.to_reference(b), equal_nan=True
                 )
         else:
             with recorder if record else torch.no_grad():
@@ -423,11 +419,11 @@ def test_zero_gradient_is_dense_writable_and_fresh(dtype, shape):
     )[0]
     assert first.is_contiguous()
     assert first.untyped_storage().nbytes() == first.numel() * first.element_size()
-    torch.testing.assert_close(first, torch.zeros_like(first), atol=0, rtol=0)
+    utils.gems_assert_equal(first, utils.to_reference(torch.zeros_like(first)))
     first.add_(1)
-    torch.testing.assert_close(first, torch.ones_like(first), atol=0, rtol=0)
+    utils.gems_assert_equal(first, utils.to_reference(torch.ones_like(first)))
     second = torch.autograd.grad(y, x, torch.ones_like(y))[0]
-    torch.testing.assert_close(second, torch.zeros_like(second), atol=0, rtol=0)
+    utils.gems_assert_equal(second, utils.to_reference(torch.zeros_like(second)))
 
 
 @pytest.mark.poisson
@@ -442,7 +438,7 @@ def test_input_value_mutation_does_not_invalidate_zero_derivative():
         ref.add_(1)
     actual_grad = torch.autograd.grad(y, x, torch.ones_like(y))[0]
     expected_grad = torch.autograd.grad(expected, ref, torch.ones_like(expected))[0]
-    torch.testing.assert_close(actual_grad, expected_grad, atol=0, rtol=0)
+    utils.gems_assert_equal(actual_grad, utils.to_reference(expected_grad))
 
 
 @pytest.mark.poisson
@@ -471,7 +467,7 @@ def test_inference_has_no_backward_plan_or_saved_input(monkeypatch):
         y = flag_gems.poisson(x)
         grad = torch.autograd.grad(y, x, torch.ones_like(y))[0]
     assert not captured
-    torch.testing.assert_close(grad, torch.zeros_like(grad), atol=0, rtol=0)
+    utils.gems_assert_equal(grad, utils.to_reference(torch.zeros_like(grad)))
 
 
 @pytest.mark.poisson
@@ -487,4 +483,4 @@ def test_zero_backward_active_backend_stream():
         grad = torch.autograd.grad(y, x, torch.ones_like(y))[0]
         grad.add_(1)
     torch_device_fn.current_stream().wait_stream(stream)
-    torch.testing.assert_close(grad, torch.ones_like(grad), atol=0, rtol=0)
+    utils.gems_assert_equal(grad, utils.to_reference(torch.ones_like(grad)))
