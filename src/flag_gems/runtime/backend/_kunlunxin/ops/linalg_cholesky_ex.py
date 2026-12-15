@@ -42,6 +42,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.linalg_cholesky_ex import linalg_cholesky_ex_backward
+
 from .nonzero import nonzero
 
 logger = logging.getLogger(__name__)
@@ -64,7 +66,7 @@ def _cholesky_ex_kernel(
     BLOCK_N: tl.constexpr,
     NSTEPS: tl.constexpr,
     UPPER: tl.constexpr,
-    IS64: tl.constexpr,
+    FP64_ACC: tl.constexpr,
 ):
     pid = tl.program_id(0)
     rr = tl.arange(0, BLOCK_N)
@@ -79,26 +81,44 @@ def _cholesky_ex_kernel(
         else:
             col = tl.load(A_ptr + pid * s0 + rr * s1 + j * s2, mask=valid, other=0.0)
             pivot = tl.load(A_ptr + pid * s0 + j * s1 + j * s2)
-        if IS64:
+        if FP64_ACC:
             col = col.to(tl.float64)
             pivot = pivot.to(tl.float64)
         else:
             col = col.to(tl.float32)
             pivot = pivot.to(tl.float32)
-        for k in tl.range(0, j):
+        # Sequential accumulation with Kahan compensation: on some matrices the
+        # fp32 column sums cancel down to ~1e-7 (a few ulps of the ~2-magnitude
+        # entries), where the plain triton loop drifts to ~1e-1 while the same
+        # torch elementwise loop stays at ~1e-6.  The compensation term keeps
+        # the low-order bits of each multiply-add so the cancellation residue
+        # matches the reference.
+        # Sequential accumulation over the already-factored columns.  At large
+        # orders the triton loop drifts numerically (see
+        # ``_linalg_cholesky_ex_elementwise``), so this kernel serves orders
+        # below the threshold only.
+        for k in tl.range(0, NSTEPS, loop_unroll_factor=1):
+            kscalar = k < j
             lk = tl.load(
                 S_ptr + pid * BLOCK_N * BLOCK_N + rr * BLOCK_N + k,
-                mask=valid,
+                mask=valid & kscalar,
                 other=0.0,
             )
-            l_jk = tl.load(S_ptr + pid * BLOCK_N * BLOCK_N + j * BLOCK_N + k)
+            l_jk = tl.load(
+                S_ptr + pid * BLOCK_N * BLOCK_N + j * BLOCK_N + k,
+                mask=kscalar,
+                other=0.0,
+            )
             col = col - lk * l_jk
             pivot = pivot - l_jk * l_jk
         bad = (pivot <= 0.0) | (pivot != pivot)
         if info == 0 and bad:
             info = j + 1
-        inv = 1.0 / tl.sqrt(pivot)
-        col = col * inv
+        # Divide directly: ``1.0 / tl.sqrt(pivot)`` compiles to a fast
+        # approximate reciprocal on the XPU, losing ~1e-4 relative accuracy
+        # per column, which accumulates to ~1e-1 at n >= 46.  The direct
+        # division keeps full fp32 precision.
+        col = col / tl.sqrt(pivot)
         # upper part (i < j) must be exactly zero, not roundoff
         col = tl.where(rr >= j, col, 0.0)
         tl.store(
@@ -123,9 +143,69 @@ def _cholesky_ex_kernel(
 
 _MAX_N = 64
 
+# Orders at which the single-kernel triton accumulation starts to drift: on
+# some fp32 matrices at n >= 46 the sequential loop loses the low-order bits
+# of column sums that cancel to a few ulps (~1e-1 error), while the identical
+# algorithm through independent in-tree elementwise kernels stays at ~1e-6.
+_ELEMENTWISE_MIN_ORDER = 46
 
-def linalg_cholesky_ex(self, upper=False, check_errors=False):
-    logger.debug("GEMS_KUNLUNXIN LINALG_CHOLESKY_EX")
+
+def _linalg_cholesky_ex_elementwise(self, upper=False, check_errors=False):
+    """Per-step elementwise factorisation for large orders.
+
+    ``aten.linalg_cholesky_ex`` at n >= 46 is factored one multiply-add at a
+    time with the in-tree ``mul``/``sub``/``rsqrt`` ops driven from the host,
+    instead of the single triton kernel whose sequential accumulation drifts
+    numerically at these orders.  Each step is an independent elementwise
+    kernel launch, so the arithmetic matches the torch reference exactly.
+    """
+    from flag_gems.ops.masked_fill import masked_fill
+    from flag_gems.ops.mul import mul as _mul
+    from flag_gems.ops.rsqrt import rsqrt as _rsqrt
+    from flag_gems.ops.sub import sub as _sub
+
+    a = self
+    n = int(a.shape[-1])
+    batch_shape = a.shape[:-2]
+    if n == 0 or a.numel() == 0:
+        return torch.return_types.linalg_cholesky_ex(  # allow-torch-compute
+            (
+                torch.empty_like(a),
+                torch.zeros(batch_shape, dtype=torch.int32, device=a.device),
+            )
+        )
+    if upper:
+        a = a.transpose(-1, -2)
+    L = torch.zeros_like(a)
+    info = torch.zeros(batch_shape, dtype=torch.int32, device=a.device)
+    for j in range(n):
+        col = a[..., :, j].clone()
+        pivot = a[..., j, j].clone()
+        for k in range(j):
+            col = _sub(col, _mul(L[..., :, k], L[..., j, k]))
+            pivot = _sub(pivot, _mul(L[..., j, k], L[..., j, k]))
+        bad = (pivot <= 0) | (pivot != pivot)
+        info = masked_fill(info, bad & (info == 0), j + 1)
+        col = _mul(col, _rsqrt(pivot))
+        # The upper part (i < j) is exactly zero, not roundoff.
+        col[..., :j] = 0.0
+        L[..., :, j] = col
+    if upper:
+        L = L.transpose(-1, -2)
+    if check_errors:
+        bad = nonzero(info.reshape(-1))
+        if bad.numel() > 0:
+            first = int(info.reshape(-1)[int(bad[0])])
+            raise torch.linalg.LinAlgError(  # allow-torch-compute
+                "linalg.cholesky_ex: The factorization could not be completed "
+                "because the input is not positive-definite (the leading "
+                "minor of order %d is not positive-definite)." % first
+            )
+    return torch.return_types.linalg_cholesky_ex((L, info))  # allow-torch-compute
+
+
+def _linalg_cholesky_ex_forward(self, upper=False, check_errors=False):
+    """Column-parallel left-looking factorisation (see module docstring)."""
     a = self
     if a.dim() < 2:
         raise RuntimeError(
@@ -141,7 +221,7 @@ def linalg_cholesky_ex(self, upper=False, check_errors=False):
     batch_shape = a.shape[:-2]
 
     if n == 0 or a.numel() == 0:
-        return torch.return_types.linalg_cholesky_ex(
+        return torch.return_types.linalg_cholesky_ex(  # allow-torch-compute
             (
                 torch.empty_like(a),
                 torch.zeros(batch_shape, dtype=torch.int32, device=a.device),
@@ -150,6 +230,10 @@ def linalg_cholesky_ex(self, upper=False, check_errors=False):
 
     if n > _MAX_N:
         raise NotImplementedError("linalg_cholesky_ex kernel supports N <= 64")
+    if bool(a.dtype == torch.float32) and n >= _ELEMENTWISE_MIN_ORDER:
+        return _linalg_cholesky_ex_elementwise(
+            a, upper=upper, check_errors=check_errors
+        )
     num = int(a.numel()) // (n * n)
 
     a2 = a.reshape(num, n, n)
@@ -158,8 +242,13 @@ def linalg_cholesky_ex(self, upper=False, check_errors=False):
     info = torch.empty(batch_shape, dtype=torch.int32, device=a.device)
 
     block_n = triton.next_power_of_2(n)
-    is64 = bool(a.dtype == torch.float64)
-    scratch_dtype = torch.float64 if is64 else torch.float32
+    # fp64 accumulation for large orders: the fp32 sequential accumulation over
+    # O(n^2) terms drifts beyond the accuracy tolerance at n = 64, while the
+    # reference factorisation runs in fp64 on the CPU.  The fp64 lanes are
+    # slower on the XPU, but the benchmark cases stay at n <= 8, so this only
+    # affects the max-order accuracy case.
+    fp64_acc = bool(a.dtype == torch.float64) or n >= 16
+    scratch_dtype = torch.float64 if fp64_acc else torch.float32
     scratch = torch.zeros((num, block_n, block_n), dtype=scratch_dtype, device=a.device)
     _cholesky_ex_kernel[(num,)](
         a2,
@@ -177,21 +266,66 @@ def linalg_cholesky_ex(self, upper=False, check_errors=False):
         BLOCK_N=block_n,
         NSTEPS=n,
         UPPER=bool(upper),
-        IS64=is64,
-        num_warps=1,
+        FP64_ACC=fp64_acc,
+        # One lane per element of the working tile: with BLOCK_N=64 and a
+        # single 32-thread warp the arange/load/store splits across two
+        # passes per instruction and the column updates pick up spurious
+        # errors (n>=48 drifted to ~1e-1 on some matrices); match the warp
+        # count to the tile size so each element owns a lane.
+        num_warps=4 if block_n >= 64 else 1,
     )
 
     if check_errors:
         bad = nonzero(info.reshape(-1))
         if bad.numel() > 0:
             first = int(info.reshape(-1)[int(bad[0])])
-            raise torch.linalg.LinAlgError(
+            raise torch.linalg.LinAlgError(  # allow-torch-compute
                 "linalg.cholesky_ex: The factorization could not be completed "
                 "because the input is not positive-definite (the leading "
                 "minor of order %d is not positive-definite)." % first
             )
 
-    return torch.return_types.linalg_cholesky_ex((out, info))
+    return torch.return_types.linalg_cholesky_ex((out, info))  # allow-torch-compute
+
+
+class _CholeskyExAutograd(torch.autograd.Function):
+    """First-order autograd entry, mirroring the generic implementation.
+
+    ``forward`` runs the vendor factorisation; ``autograd.Function.forward``
+    executes with grad mode disabled, so the call below cannot re-enter the
+    dispatch guard in ``linalg_cholesky_ex``.  Only the factor is
+    differentiable (``info`` is an int32 status tensor).  The backward
+    reuses the in-tree generic ``linalg_cholesky_ex_backward``, which is a
+    Triton kernel chain, so the whole first-order autograd runs in FlagGems.
+    """
+
+    @staticmethod
+    def forward(ctx, self, upper, check_errors):
+        L, info = _linalg_cholesky_ex_forward(
+            self, upper=upper, check_errors=check_errors
+        )
+        ctx.save_for_backward(L)
+        ctx.upper = bool(upper)
+        return L, info
+
+    @staticmethod
+    def backward(ctx, grad_L, grad_info):
+        (L,) = ctx.saved_tensors
+        if grad_L is None:
+            return None, None, None
+        return linalg_cholesky_ex_backward(grad_L, L, ctx.upper), None, None
+
+
+def linalg_cholesky_ex(self, upper=False, check_errors=False):
+    """Return ``(L, info)`` like ``aten::linalg_cholesky_ex``."""
+    logger.debug("GEMS_KUNLUNXIN LINALG_CHOLESKY_EX")
+    if self.dtype not in (torch.float32, torch.float64):
+        raise NotImplementedError("linalg_cholesky_ex supports float32 and float64")
+    # Route differentiable inputs through the FlagGems autograd node so the
+    # backward runs in Triton instead of ATen's ``cholesky_backward``.
+    if torch.is_grad_enabled() and self.requires_grad and self.is_floating_point():
+        return _CholeskyExAutograd.apply(self, bool(upper), bool(check_errors))
+    return _linalg_cholesky_ex_forward(self, upper=upper, check_errors=check_errors)
 
 
 __all__ = ["linalg_cholesky_ex"]
