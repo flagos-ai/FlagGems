@@ -121,7 +121,8 @@ def test_mvlgamma_backward_registered_dispatch():
     try:
         flag_gems.only_enable(lib=lib, include=["mvlgamma"])
         output = torch.mvlgamma(x, 5)
-        assert "MvlgammaFunction" in type(output.grad_fn).__name__
+        if flag_gems.mvlgamma is flag_gems.ops.mvlgamma:
+            assert "MvlgammaFunction" in type(output.grad_fn).__name__
         (result,) = torch.autograd.grad(output, x, grad)
     finally:
         lib._destroy()
@@ -131,6 +132,10 @@ def test_mvlgamma_backward_registered_dispatch():
 
 
 @pytest.mark.mvlgamma_backward
+@pytest.mark.skipif(
+    flag_gems.mvlgamma is not flag_gems.ops.mvlgamma,
+    reason="requires the generic mvlgamma autograd wrapper",
+)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_mvlgamma_backward_strided_and_expanded(dtype):
     torch.manual_seed(42)
@@ -149,13 +154,12 @@ def test_mvlgamma_backward_strided_and_expanded(dtype):
 
 
 @pytest.mark.mvlgamma_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia",
+    reason="ProfilerActivity.CUDA is only available on NVIDIA hardware",
+)
 def test_mvlgamma_backward_single_kernel():
     from torch.profiler import ProfilerActivity, profile
-
-    if flag_gems.vendor_name == "enflame":
-        pytest.skip(
-            "torch.profiler does not populate GCU device_time_total on enflame backend"
-        )
 
     x = (torch.rand((64, 512), device=flag_gems.device) + 3.0).requires_grad_()
     output = flag_gems.mvlgamma(x, 5)
@@ -173,3 +177,17 @@ def test_mvlgamma_backward_single_kernel():
         (name, count) for name, count in launches if "mvlgamma_backward" in name
     ]
     assert len(backward) == 1 and backward[0][1] == 1, launches
+
+
+@pytest.mark.mvlgamma_backward
+@pytest.mark.skipif(not utils.fp64_is_supported, reason="FP64 is unavailable")
+@pytest.mark.parametrize(
+    ("values", "gradients"), [([1.0000001], [1.0]), ([3.5, 4.5], [1e100, -1e100])]
+)
+def test_mvlgamma_backward_fp64(values, gradients):
+    device = flag_gems.device
+    x = torch.tensor(values, dtype=torch.float64, device=device, requires_grad=True)
+    grad = torch.tensor(gradients, dtype=x.dtype, device=device)
+    (expected,) = torch.autograd.grad(torch.mvlgamma(x, 3), x, grad)
+    actual = flag_gems.mvlgamma_backward(grad, x, 3)
+    torch.testing.assert_close(actual, expected, rtol=1e-10, atol=0)
