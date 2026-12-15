@@ -68,14 +68,10 @@ def cudnn_convolution(
         and input.is_cuda
         and weight.is_cuda
     ):
-        out = fast_conv_flat(
-            input, weight, None, stride, padding, dilation, groups
-        )
+        out = fast_conv_flat(input, weight, None, stride, padding, dilation, groups)
         if out is not None:
             return out
-        out = conv_nd_gemm(
-            input, weight, None, stride, padding, dilation, groups
-        )
+        out = conv_nd_gemm(input, weight, None, stride, padding, dilation, groups)
         if out is not None:
             return out
 

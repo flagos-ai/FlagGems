@@ -76,9 +76,7 @@ def conv3d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
     # Patch-matrix x weight-matrix GEMM: the tuned Gems GEMM is orders of
     # magnitude faster than the scalar-gather 3D kernel on this backend.
     if input.dtype == weight.dtype and input.is_cuda and weight.is_cuda:
-        out = fast_conv_flat(
-            input, weight, bias, stride, padding, dilation, groups
-        )
+        out = fast_conv_flat(input, weight, bias, stride, padding, dilation, groups)
         if out is not None:
             return out
         if bias is not None and input.dtype in (torch.float16, torch.bfloat16):
@@ -96,9 +94,7 @@ def conv3d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
             )
             if out is not None:
                 return out.to(input.dtype)
-        out = conv_nd_gemm(
-            input, weight, bias, stride, padding, dilation, groups
-        )
+        out = conv_nd_gemm(input, weight, bias, stride, padding, dilation, groups)
         if out is not None:
             return out
 

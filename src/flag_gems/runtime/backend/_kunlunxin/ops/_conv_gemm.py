@@ -78,7 +78,6 @@ def conv_nd_gemm(input, weight, bias, stride, padding, dilation, groups):
         spatial *= o
 
     # Zero-padded, group-split, contiguous input: (n, groups, cpg, *padded).
-    spatial_strides = []
     padded_shape = []
     for size, p in zip(in_spatial, padding):
         padded_shape.append(size + 2 * p)
@@ -126,12 +125,7 @@ def conv_nd_gemm(input, weight, bias, stride, padding, dilation, groups):
     ksize = 1
     for k in kernel:
         ksize *= k
-    perm = (
-        [1, 2]
-        + list(range(3 + nd, 3 + 2 * nd))
-        + [0]
-        + list(range(3, 3 + nd))
-    )
+    perm = [1, 2] + list(range(3 + nd, 3 + 2 * nd)) + [0] + list(range(3, 3 + nd))
     a = patches.permute(*perm).reshape(groups, cpg * ksize, n * spatial)
 
     # W: (groups, opg, cpg * prod(kernel)).
@@ -142,9 +136,7 @@ def conv_nd_gemm(input, weight, bias, stride, padding, dilation, groups):
     else:
         c = flag_gems.bmm(w, a)
     # C: (groups, opg, n, *out_spatial) -> (n, groups, opg, *out_spatial)
-    c = c.reshape(groups, opg, n, *out_spatial).permute(
-        2, 0, 1, *range(3, 3 + nd)
-    )
+    c = c.reshape(groups, opg, n, *out_spatial).permute(2, 0, 1, *range(3, 3 + nd))
     out = c.reshape(n, cout, *out_spatial)
     # reshape cannot view the permuted result, so it already materialised a
     # contiguous tensor; make that explicit for the caller's device contract.
