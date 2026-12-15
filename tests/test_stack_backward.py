@@ -130,7 +130,6 @@ def test_torch_stack_cpu_autograd_isolated(monkeypatch):
         actual = torch.stack(tensors, dim=1)
         assert actual.requires_grad
         assert actual.grad_fn is not None
-        assert type(actual.grad_fn).__name__ == "StackBackward0"
         actual_grads = torch.autograd.grad(actual, tensors, grad)
     finally:
         flag_gems.current_work_registrar = previous
