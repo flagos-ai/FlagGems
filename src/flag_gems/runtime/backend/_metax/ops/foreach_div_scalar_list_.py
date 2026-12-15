@@ -27,9 +27,13 @@ lane-fastest. 16-bit dtypes are divided in fp32 opmath with a single rounding
 on store; 32-bit dtypes divide in fp32. run() mutates in place and returns None.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 BLOCK = 1024
 NUM_WARPS = 4
@@ -316,6 +320,7 @@ def _collapse(t):
 
 
 def foreach_div_scalar_list_(self, scalars):
+    logger.debug("GEMS_METAX FOREACH_DIV_SCALAR_LIST_")
     if isinstance(self, torch.Tensor):
         tensors = [self]
     else:

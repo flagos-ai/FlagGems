@@ -124,7 +124,7 @@ class MarginRankingLossOp(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x1, x2, target, margin=0.0, reduction="mean"):
-        logger.debug("GEMS_ENFLAME MARGIN_RANKING_LOSS")
+        logger.debug("GEMS_ENFLAME_GCU400 MARGIN_RANKING_LOSS")
 
         if not (
             x1.is_floating_point()
@@ -205,7 +205,7 @@ class MarginRankingLossOp(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        logger.debug("GEMS_ENFLAME MARGIN_RANKING_LOSS_BACKWARD")
+        logger.debug("GEMS_ENFLAME_GCU400 MARGIN_RANKING_LOSS_BACKWARD")
 
         x1, x2, target = ctx.saved_tensors
         margin = ctx.margin
@@ -271,5 +271,5 @@ class MarginRankingLossOp(torch.autograd.Function):
 
 def margin_ranking_loss(x1, x2, target, margin=0.0, reduction="mean"):
     """Compute loss = max(0, -target * (x1 - x2) + margin); signature matches the common implementation."""
-    logger.debug("GEMS_ENFLAME MARGIN_RANKING_LOSS")
+    logger.debug("GEMS_ENFLAME_GCU400 MARGIN_RANKING_LOSS")
     return MarginRankingLossOp.apply(x1, x2, target, margin, reduction)

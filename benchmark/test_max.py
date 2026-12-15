@@ -20,17 +20,17 @@ import flag_gems
 from . import base, consts
 
 
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="aten and cpu dosenot support",
-)
 @pytest.mark.max
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
 )
 def test_max():
+    dtypes = consts.FLOAT_DTYPES
+    if flag_gems.vendor_name == "enflame":
+        # 16-bit native max.dim aborts on GCU (no int64-index topsaten path); only fp32 is measurable.
+        dtypes = [dtype for dtype in dtypes if dtype == torch.float32]
     bench = base.UnaryReductionBenchmark(
-        op_name="max", torch_op=torch.max, dtypes=consts.FLOAT_DTYPES
+        op_name="max", torch_op=torch.max, dtypes=dtypes
     )
     bench.run()
 
@@ -70,8 +70,12 @@ def _max_backward_gems(inp, dim=None):
     return flag_gems.max_dim(inp, dim=dim).values
 
 
-@pytest.mark.max_backward
+# benchmark/conftest.py files the pass/fail outcome under the first operator
+# mark it iterates, so max_backward must be the innermost operator marker.
+# Otherwise the outcome lands under "max" while the per-dtype timings stay under
+# "max_backward", and tools/run_tests.py reports the op as NotFound.
 @pytest.mark.max
+@pytest.mark.max_backward
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
 )

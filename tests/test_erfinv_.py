@@ -48,3 +48,69 @@ def test_erfinv_(shape, dtype):
 
     utils.gems_assert_close(res_out, ref_out, dtype)
     utils.gems_assert_close(inp, ref_inp, dtype)
+
+
+@pytest.mark.erfinv
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES + utils.FP8_DTYPES)
+def test_erfinv_low_precision(shape, dtype):
+    # Native erfinv promotes integer inputs to float32; fp8 is not implemented
+    # natively on CUDA ("erfinv_cuda"), so the reference runs through float32
+    # there. The input range stays inside (-1, 1).
+    if dtype in utils.BYTE_DTYPES:
+        if dtype == torch.uint8:
+            inp = (
+                torch.randint(0, 100, shape, dtype=dtype, device=flag_gems.device) / 100
+            )
+        else:
+            inp = (
+                torch.randint(-99, 100, shape, dtype=dtype, device=flag_gems.device)
+                / 100
+            )
+    else:
+        # Keep |x| <= 0.9: fp8 rounding of values near 0.99 can land exactly on
+        # +/-1.0, where erfinv is +/-inf and the fp8 cast is NaN.
+        inp = (
+            torch.empty(shape, dtype=torch.float32, device=flag_gems.device)
+            .uniform_(-0.9, 0.9)
+            .to(dtype)
+        )
+
+    ref_inp = utils.to_reference(inp.float())
+    ref_out = torch.erfinv(ref_inp)
+    res_out = flag_gems.erfinv(inp)
+
+    # Gems keeps the input dtype for fp8 (integer inputs are promoted to
+    # float32 by the INT_TO_FLOAT promotion). Quantize the float32 reference
+    # to the same fp8 dtype so both sides carry identical output rounding.
+    if dtype in utils.BYTE_DTYPES:
+        assert res_out.dtype == torch.float32
+        utils.gems_assert_close(res_out, ref_out, torch.float32)
+    else:
+        assert res_out.dtype == dtype
+        utils.gems_assert_close(
+            res_out.float(), ref_out.to(dtype).float(), torch.float32
+        )
+
+
+@pytest.mark.erfinv_
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
+def test_erfinv__fp8(shape, dtype):
+    # In-place erfinv keeps the self tensor's dtype. Native erfinv_ is not
+    # implemented for fp8 on CUDA; FlagGems supports it, so the reference runs
+    # through float32 and casts back.
+    torch.manual_seed(0)
+    # |x| <= 0.9 so fp8 rounding cannot land on +/-1.0 (erfinv is inf there).
+    inp = (
+        torch.empty(shape, dtype=torch.float32, device=flag_gems.device)
+        .uniform_(-0.9, 0.9)
+        .to(dtype)
+    )
+
+    ref_inp = utils.to_reference(inp.float())
+    ref_out = torch.erfinv(ref_inp).to(dtype)
+    res_out = flag_gems.erfinv_(inp)
+
+    assert res_out.dtype == dtype
+    utils.gems_assert_close(res_out.float(), ref_out.float(), torch.float32)
