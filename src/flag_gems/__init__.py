@@ -2844,7 +2844,17 @@ _FULL_CONFIG = (
     ("true_divide.Tensor", true_divide_tensor),
     ("true_divide_.Scalar", true_divide_),
     ("true_divide_.Tensor", true_divide_tensor_),
-    ("trunc", trunc),
+    # Autograd fallthrough: the _TruncFunction wrapper in
+    # ``flag_gems.ops.trunc_`` owns the differentiable path and calls
+    # ``flag_gems.trunc_backward``. There is deliberately no "trunc_backward"
+    # entry: ATen has no ``aten::trunc_backward`` schema, so the backward
+    # kernel is reached only through _TruncFunction.backward.
+    (
+        "trunc",
+        trunc,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("trunc_", trunc_),
     ("unbind_copy.int", unbind_copy),
     ("unflatten_dense_tensors", unflatten_dense_tensors),
