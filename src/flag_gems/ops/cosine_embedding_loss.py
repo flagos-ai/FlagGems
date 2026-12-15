@@ -20,12 +20,13 @@ import triton
 import triton.language as tl
 
 import flag_gems
+from flag_gems.utils import triton_lang_extension as tle
 
 logger = logging.getLogger(__name__)
 
-# The denominator is guarded against zero-norm inputs with a literal 1e-8 inside
-# each kernel (Triton @jit bodies cannot read module-level Python globals). This
-# matches the PyTorch reference on the tested float16/bfloat16/float32 workloads.
+# Match ATen's cosine_embedding_loss denominator:
+# sqrt((sum(x1^2) + 1e-12) * (sum(x2^2) + 1e-12)), using a literal 1e-12
+# inside each kernel (Triton @jit bodies cannot read module-level globals).
 
 
 @triton.jit
@@ -43,7 +44,7 @@ def _cosine_embedding_loss_elementwise_kernel(
 ):
     # One program per row: compute cosine similarity along the last dim, then
     # the per-sample loss, and write it to out[row].
-    row = tl.program_id(axis=0)
+    row = tle.program_id(0)
     if row >= n_rows:
         return
 
@@ -54,10 +55,9 @@ def _cosine_embedding_loss_elementwise_kernel(
     x2 = tl.load(x2_ptr + row * x2_stride0 + cols, mask=mask, other=0.0).to(tl.float32)
 
     dot = tl.sum(x1 * x2, axis=0)
-    norm1 = tl.sqrt(tl.sum(x1 * x1, axis=0))
-    norm2 = tl.sqrt(tl.sum(x2 * x2, axis=0))
-    denom = norm1 * norm2
-    cos = dot / (denom + 1e-8)
+    mag1 = tl.sum(x1 * x1, axis=0) + 1e-12
+    mag2 = tl.sum(x2 * x2, axis=0) + 1e-12
+    cos = dot / tl.sqrt(mag1 * mag2)
 
     y = tl.load(y_ptr + row).to(tl.float32)
     # target == 1  -> 1 - cos ; target == -1 -> max(0, cos - margin)
@@ -84,7 +84,7 @@ def _cosine_embedding_loss_per_row_kernel(
     # it to mid[row]. A 1D (BLOCK_D,) tile keeps every load well under Triton's
     # per-tile numel limit regardless of the row count. The final reduction over
     # mid is done by _cosine_embedding_loss_final_reduce_kernel.
-    row = tl.program_id(axis=0)
+    row = tle.program_id(0)
     if row >= n_rows:
         return
     cols = tl.arange(0, BLOCK_D)
@@ -97,9 +97,9 @@ def _cosine_embedding_loss_per_row_kernel(
         tl.float32
     )
     dot = tl.sum(x1 * x2, axis=0)
-    norm1 = tl.sqrt(tl.sum(x1 * x1, axis=0))
-    norm2 = tl.sqrt(tl.sum(x2 * x2, axis=0))
-    cos = dot / (norm1 * norm2 + 1e-8)
+    mag1 = tl.sum(x1 * x1, axis=0) + 1e-12
+    mag2 = tl.sum(x2 * x2, axis=0) + 1e-12
+    cos = dot / tl.sqrt(mag1 * mag2)
 
     y = tl.load(y_ptr + row).to(tl.float32)
     is_pos = y > 0.0
@@ -115,7 +115,7 @@ def _cosine_embedding_loss_final_reduce_kernel(
     # single oversized block. Accumulate in float32. inv_scale folds the mean
     # division into the kernel (inv_scale=1/n_rows for mean, 1.0 for sum) so the
     # host never issues a tensor/scalar div that use_gems would re-dispatch.
-    offsets = tl.arange(0, BLOCK_MID)
+    offsets = tl.arange(0, BLOCK_MID).to(tl.int64)
     acc = 0.0
     for start in range(0, mid_size, BLOCK_MID):
         idx = start + offsets
