@@ -20,6 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
@@ -79,7 +80,10 @@ def _is_any_true(self):
             output = torch.empty((), dtype=torch.bool, device=self.device)
             target = output
             block = max(16, triton.next_power_of_2(n))
-            warps = max(1, min(32, block // 256))
+            # A single 65536-wide tile would need 32 warps; the C550 allows 8
+            # (512 threads). Cap the launch width on that vendor.
+            max_warps = 8 if runtime.device.vendor_name == "metax" else 32
+            warps = max(1, min(max_warps, block // 256))
         _any_kernel[(max(1, triton.cdiv(n, block)),)](
             self,
             target,
