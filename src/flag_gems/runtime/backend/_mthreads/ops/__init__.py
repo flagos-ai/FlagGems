@@ -213,6 +213,7 @@ from .greater_ import greater_
 from .grid_sampler_3d import grid_sampler_3d
 from .grid_sampler_3d_backward import grid_sampler_3d_backward
 from .hardtanh_backward import hardtanh_backward
+from .hash_tensor import hash_tensor
 from .histc import histc
 from .hspmm import hspmm
 from .igamma import igamma
@@ -552,6 +553,7 @@ __all__ = [
     "grid_sampler_3d",
     "grid_sampler_3d_backward",
     "hardtanh_backward",
+    "hash_tensor",
     "histc",
     "hspmm",
     "igamma",
