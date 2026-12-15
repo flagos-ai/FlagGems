@@ -2285,8 +2285,26 @@ _FULL_CONFIG = (
     ("native_norm", native_norm),
     ("ne.Scalar", ne_scalar),
     ("ne.Tensor", ne),
-    ("ne_.Scalar", ne_scalar_, None, (f"Autograd{backend_info.dispatch_key}",)),
-    ("ne_.Tensor", ne_, None, (f"Autograd{backend_info.dispatch_key}",)),
+    (
+        "ne_.Scalar",
+        ne_scalar_,
+        None,
+        (
+            (f"Autograd{backend_info.dispatch_key}",)
+            if ne_scalar_.__module__ == "flag_gems.ops.ne_"
+            else ()
+        ),
+    ),
+    (
+        "ne_.Tensor",
+        ne_,
+        None,
+        (
+            (f"Autograd{backend_info.dispatch_key}",)
+            if ne_.__module__ == "flag_gems.ops.ne_"
+            else ()
+        ),
+    ),
     ("neg", neg, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("neg_", neg_),
     ("negative", negative),

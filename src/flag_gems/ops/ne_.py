@@ -68,9 +68,9 @@ def _ne_strided_kernel(
     x_ptr,
     y_ptr,
     out_ptr,
-    sizes_ptr,
-    x_strides_ptr,
-    y_strides_ptr,
+    sizes: tl.constexpr,
+    x_strides: tl.constexpr,
+    y_strides: tl.constexpr,
     n_elements,
     RANK: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -82,11 +82,11 @@ def _ne_strided_kernel(
     x_off = tl.zeros([BLOCK], dtype=tl.int32)
     y_off = tl.zeros([BLOCK], dtype=tl.int32)
     for i in tl.static_range(RANK):
-        dim = tl.load(sizes_ptr + i).to(tl.int32)
+        dim = sizes[i]
         cur = tmp % dim
         tmp = tmp // dim
-        x_off += cur * tl.load(x_strides_ptr + i).to(tl.int32)
-        y_off += cur * tl.load(y_strides_ptr + i).to(tl.int32)
+        x_off += cur * x_strides[i]
+        y_off += cur * y_strides[i]
     x = tl.load(x_ptr + x_off, mask=mask, other=0)
     y = tl.load(y_ptr + y_off, mask=mask, other=0)
     res = x != y
@@ -97,8 +97,8 @@ def _ne_strided_kernel(
 def _ne_scalar_strided_kernel(
     x_ptr,
     scalar,
-    sizes_ptr,
-    x_strides_ptr,
+    sizes: tl.constexpr,
+    x_strides: tl.constexpr,
     n_elements,
     RANK: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -109,23 +109,17 @@ def _ne_scalar_strided_kernel(
     tmp = tl.where(mask, offs, 0)
     x_off = tl.zeros([BLOCK], dtype=tl.int32)
     for i in tl.static_range(RANK):
-        dim = tl.load(sizes_ptr + i).to(tl.int32)
+        dim = sizes[i]
         cur = tmp % dim
         tmp = tmp // dim
-        x_off += cur * tl.load(x_strides_ptr + i).to(tl.int32)
+        x_off += cur * x_strides[i]
     x = tl.load(x_ptr + x_off, mask=mask, other=0)
     res = x != scalar
     tl.store(x_ptr + x_off, res.to(x_ptr.dtype.element_ty), mask=mask)
 
 
 def _strides_in(shape, strides):
-    sizes = list(shape)[::-1]
-    stride_list = list(strides)[::-1]
-    dev = torch.device("cpu")
-    return (
-        torch.tensor(sizes, dtype=torch.int32, device=dev),
-        torch.tensor(stride_list, dtype=torch.int32, device=dev),
-    )
+    return tuple(reversed(shape)), tuple(reversed(strides))
 
 
 def _ne_forward(self, other):
@@ -141,17 +135,14 @@ def _ne_forward(self, other):
     other_b = other.expand(shape)
     sizes, x_strides = _strides_in(self.shape, self.stride())
     _, y_strides = _strides_in(other_b.shape, other_b.stride())
-    sizes_d = sizes.to(self.device)
-    x_strides_d = x_strides.to(self.device)
-    y_strides_d = y_strides.to(self.device)
     grid = lambda meta: (triton.cdiv(n, meta["BLOCK"]),)
     _ne_strided_kernel[grid](
         self,
         other_b,
         self,
-        sizes_d,
-        x_strides_d,
-        y_strides_d,
+        sizes,
+        x_strides,
+        y_strides,
         n,
         RANK=len(self.shape),
         BLOCK=1024,
@@ -164,11 +155,9 @@ def _ne_scalar_forward(self, other):
     if n == 0:
         return self
     sizes, x_strides = _strides_in(self.shape, self.stride())
-    sizes_d = sizes.to(self.device)
-    x_strides_d = x_strides.to(self.device)
     grid = lambda meta: (triton.cdiv(n, meta["BLOCK"]),)
     _ne_scalar_strided_kernel[grid](
-        self, other, sizes_d, x_strides_d, n, RANK=len(self.shape), BLOCK=1024
+        self, other, sizes, x_strides, n, RANK=len(self.shape), BLOCK=1024
     )
     return self
 
@@ -221,6 +210,7 @@ def _check_inplace(A):
 
 
 def ne_(A, B):
+    logger.debug("GEMS NE_")
     _check_inplace(A)
     if torch.is_grad_enabled() and (A.requires_grad or B.requires_grad):
         return NeBackward.apply(A, B)
