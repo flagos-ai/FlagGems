@@ -18,6 +18,13 @@ import torch
 import triton
 import triton.language as tl
 
+try:
+    from triton import knobs
+    from triton.runtime.driver import driver
+except ImportError:
+    knobs = None
+    driver = None
+
 from flag_gems.ops.baddbmm import compute_bias_grad as _fused_bias_grad
 from flag_gems.ops.baddbmm import matrix_gradients, matrix_plan
 from flag_gems.runtime import torch_device_fn
@@ -372,14 +379,445 @@ def _bias_grad(grad, beta, bias):
     return out.reshape(kept_shape).reshape(target)
 
 
+# Fused single-launch backward for the common broadcast-bias layout.
+#
+# The core backward shapes are tiny (native backward 10-70 us), so a second
+# kernel launch, a dim_compress copy and the per-program cross-lane tl.sum of
+# the reduction kernels dominate the device time. This kernel computes grad_A
+# and grad_B in the same launch as grad_bias:
+#   - grad_A / grad_B reuse the shared gradient GEMM tiling (128x128x64 for the
+#     large shapes, 64^3 / 32^3 for the small ones), which is 4-5x faster than
+#     the default 64x64x32 tile on XPU.
+#   - grad_bias accumulates the fp32 column sums with a 16-row `ones @ G` dot
+#     (a plain fp32 accumulate over the reduction rows without the ~12 us
+#     cross-lane tl.sum), applies beta per element in fp32 and rounds with
+#     explicit round-to-nearest-even bit math (XPU 16-bit stores truncate).
+#     The dot keeps MD duplicate result rows written unmasked to a padded
+#     scratch buffer; a masked 2-D store of a dot result is unreliable on XPU.
+@triton.jit
+def _rne16(v, RSHIFT: tl.constexpr):
+    bits = v.to(tl.int32, bitcast=True)
+    half = 1 << (RSHIFT - 1)
+    bits = (bits + (half - 1) + ((bits >> RSHIFT) & 1)) & ~(2 * half - 1)
+    return bits.to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _bwd_grad_product(
+    X,
+    Y,
+    O,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    R: tl.constexpr,
+    SX0: tl.constexpr,
+    SX1: tl.constexpr,
+    SY0: tl.constexpr,
+    SY1: tl.constexpr,
+    SO0: tl.constexpr,
+    PM,
+    PN,
+    ALPHA,
+    TM: tl.constexpr,
+    TN: tl.constexpr,
+    TK: tl.constexpr,
+):
+    rows = PM * TM + tl.arange(0, TM)
+    cols = PN * TN + tl.arange(0, TN)
+    inner = tl.arange(0, TK)
+    acc = tl.zeros((TM, TN), tl.float32)
+    for start in range(0, R, TK):
+        kk = start + inner
+        x = tl.load(
+            X + rows[:, None] * SX0 + kk[None, :] * SX1,
+            (rows[:, None] < M) & (kk[None, :] < R),
+            other=0.0,
+        )
+        y = tl.load(
+            Y + kk[:, None] * SY0 + cols[None, :] * SY1,
+            (kk[:, None] < R) & (cols[None, :] < N),
+            other=0.0,
+        )
+        acc += tl.dot(x, y, allow_tf32=False)
+    value = acc.to(O.dtype.element_ty).to(tl.float32) * ALPHA
+    tl.store(
+        O + rows[:, None] * SO0 + cols[None, :],
+        value,
+        (rows[:, None] < M) & (cols[None, :] < N),
+    )
+
+
+@triton.jit
+def _baddbmm_bwd_kernel(
+    A,
+    B,
+    G,
+    ONES,
+    GA,
+    GB,
+    GCB,
+    ALPHA,
+    BETA,
+    M: tl.constexpr,
+    K: tl.constexpr,
+    N: tl.constexpr,
+    BS: tl.constexpr,
+    TM: tl.constexpr,
+    TN: tl.constexpr,
+    TK: tl.constexpr,
+    BC: tl.constexpr,
+    BR: tl.constexpr,
+    MD: tl.constexpr,
+    PADN: tl.constexpr,
+    RSHIFT: tl.constexpr,
+    SCALE: tl.constexpr,
+    NEED_COL_MASK: tl.constexpr,
+    DTYPE: tl.constexpr,
+):
+    PA: tl.constexpr = ((M + TM - 1) // TM) * ((K + TN - 1) // TN)
+    PB: tl.constexpr = ((K + TM - 1) // TM) * ((N + TN - 1) // TN)
+    NUM_A: tl.constexpr = BS * PA
+    NUM_B: tl.constexpr = BS * PB
+    task = tl.program_id(0)
+    if task < NUM_A:
+        batch = task // PA
+        tile = task % PA
+        pm = tile // ((K + TN - 1) // TN)
+        pn = tile % ((K + TN - 1) // TN)
+        _bwd_grad_product(
+            G + batch * M * N,
+            B + batch * K * N,
+            GA + batch * M * K,
+            M,
+            K,
+            N,
+            N,
+            1,
+            1,
+            N,
+            K,
+            pm,
+            pn,
+            ALPHA,
+            TM,
+            TN,
+            TK,
+        )
+    elif task < NUM_A + NUM_B:
+        local = task - NUM_A
+        batch = local // PB
+        tile = local % PB
+        pm = tile // ((N + TN - 1) // TN)
+        pn = tile % ((N + TN - 1) // TN)
+        _bwd_grad_product(
+            A + batch * M * K,
+            G + batch * M * N,
+            GB + batch * K * N,
+            K,
+            N,
+            M,
+            1,
+            K,
+            N,
+            1,
+            N,
+            pm,
+            pn,
+            ALPHA,
+            TM,
+            TN,
+            TK,
+        )
+    else:
+        pid_b = task - NUM_A - NUM_B
+        cols = pid_b * BC + tl.arange(0, BC)
+        acc = tl.zeros((MD, BC), tl.float32)
+        orow = tl.arange(0, MD)[:, None]
+        ocol = tl.arange(0, BR)[None, :]
+        ones = tl.load(ONES + orow * BR + ocol)
+        R: tl.constexpr = BS * M
+        for off in range(0, R, BR):
+            rows = off + tl.arange(0, BR)
+            ptr = G + rows[:, None] * N + cols[None, :]
+            if NEED_COL_MASK:
+                cm = cols[None, :] < N
+                a = tl.load(ptr, mask=cm, other=0.0)
+            else:
+                a = tl.load(ptr)
+            if SCALE:
+                v = a.to(tl.float32) * BETA
+                if NEED_COL_MASK:
+                    v = tl.where(cols[None, :] < N, v, 0.0)
+                if RSHIFT > 0:
+                    v = _rne16(v, RSHIFT)
+                x = v.to(DTYPE)
+            else:
+                x = a
+            acc += tl.dot(ones, x, allow_tf32=False)
+        if RSHIFT > 0:
+            acc = _rne16(acc, RSHIFT)
+        r_idx = tl.arange(0, MD)[:, None]
+        tl.store(GCB + r_idx * PADN + cols[None, :], acc)
+
+
+_FUSED_ONES = {}
+_FUSED_LAUNCHERS = {}
+
+
+def _fast_plan(A, B, bias, alpha, beta):
+    """Static fast-path plan, or None when the generic path must be used."""
+    if A.dim() != 3 or B.dim() != 3 or bias.dim() != 1:
+        return None
+    if not (A.is_contiguous() and B.is_contiguous()):
+        return None
+    dtype = A.dtype
+    if dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        return None
+    if B.dtype is not dtype or bias.dtype is not dtype:
+        return None
+    if A.device != B.device or A.device != bias.device:
+        return None
+    batch, m, k = A.shape
+    if B.shape[0] != batch or B.shape[1] != k:
+        return None
+    n = B.shape[2]
+    if bias.shape[0] != n:
+        return None
+    if 0 in (batch, m, k, n):
+        return None
+    r = batch * m
+    lowbit = r & -r
+    br = lowbit if lowbit < 256 else 256
+    if br < 16:
+        return None
+    bc = min(triton.next_power_of_2(n), 64)
+    if bc < 16:
+        return None
+    mx = max(m, k, n)
+    if mx <= 32:
+        tm = tn = tk = 32
+    elif mx <= 64:
+        tm = tn = tk = 64
+    else:
+        tm = tn = 128
+        tk = 64
+    md = 16
+    nb = (n + bc - 1) // bc
+    padn = nb * bc
+    need_col_mask = (n % bc) != 0
+    rshift = {torch.bfloat16: 16, torch.float16: 13}.get(dtype, 0)
+    tldt = {
+        torch.float16: tl.float16,
+        torch.bfloat16: tl.bfloat16,
+        torch.float32: tl.float32,
+    }[dtype]
+    ptr_a = A.data_ptr()
+    ptr_b = B.data_ptr()
+    if (ptr_a | ptr_b) & 15:
+        return None
+    pa = ((m + tm - 1) // tm) * ((k + tn - 1) // tn)
+    pb = ((k + tm - 1) // tm) * ((n + tn - 1) // tn)
+    grid = batch * (pa + pb) + nb
+    return (
+        batch,
+        m,
+        k,
+        n,
+        tm,
+        tn,
+        tk,
+        bc,
+        br,
+        md,
+        padn,
+        rshift,
+        tldt,
+        need_col_mask,
+        float(alpha),
+        float(beta),
+        float(beta) != 1.0,
+        A.shape,
+        B.shape,
+        md * padn,
+        ptr_a,
+        ptr_b,
+        dtype,
+        A.device,
+        grid,
+    )
+
+
+def _fast_backward(ctx, fast, A, B, grad_output):
+    (
+        batch,
+        m,
+        k,
+        n,
+        tm,
+        tn,
+        tk,
+        bc,
+        br,
+        md,
+        padn,
+        rshift,
+        tldt,
+        need_col_mask,
+        alpha,
+        beta,
+        scale,
+        a_shape,
+        b_shape,
+        gc_len,
+        _ptr_a,
+        _ptr_b,
+        dtype,
+        device,
+        grid,
+    ) = fast
+    ga = torch.empty(a_shape, dtype=dtype, device=device)
+    gb = torch.empty(b_shape, dtype=dtype, device=device)
+    gc_full = torch.empty((gc_len,), dtype=dtype, device=device)
+    raw = ctx._fast_raw
+    if raw is None:
+        needs = ctx.needs_input_grad
+        if not (needs[0] and needs[1] and needs[2]):
+            ctx._fast = None
+            return None
+        ones_key = (device, dtype, br, md)
+        ones = _FUSED_ONES.get(ones_key)
+        if ones is None:
+            ones = torch.ones((md, br), dtype=dtype, device=device)
+            _FUSED_ONES[ones_key] = ones
+        args = (
+            A,
+            B,
+            grad_output,
+            ones,
+            ga,
+            gb,
+            gc_full,
+            alpha,
+            beta,
+            m,
+            k,
+            n,
+            batch,
+            tm,
+            tn,
+            tk,
+            bc,
+            br,
+            md,
+            padn,
+            rshift,
+            scale,
+            need_col_mask,
+            tldt,
+        )
+        key = (
+            device,
+            dtype,
+            m,
+            k,
+            n,
+            batch,
+            tm,
+            tn,
+            tk,
+            bc,
+            br,
+            md,
+            padn,
+            rshift,
+            scale,
+            need_col_mask,
+        )
+        try:
+            entry = _FUSED_LAUNCHERS.get(key)
+            if entry is None:
+                kernel = _baddbmm_bwd_kernel[(grid,)](*args, num_warps=4, num_stages=2)
+                raw = kernel[grid, 1, 1]
+                entry = (raw, kernel.run, kernel.function, kernel.packed_metadata)
+                if len(_FUSED_LAUNCHERS) >= 256:
+                    _FUSED_LAUNCHERS.pop(next(iter(_FUSED_LAUNCHERS)))
+                _FUSED_LAUNCHERS[key] = entry
+            else:
+                raw = entry[0]
+                raw(*args)
+        except Exception:
+            # Unexpected tile/shape: let the generic path handle it.
+            ctx._fast = None
+            return None
+        ctx._fast_raw = raw
+        ctx._fast_run = entry[1]
+        ctx._fast_function = entry[2]
+        ctx._fast_packed = entry[3]
+        ctx._fast_ones = ones
+        ctx._fast_grid = grid
+        ctx._fast_devidx = device.index or 0
+        ctx._fast_tail = (
+            alpha,
+            beta,
+            m,
+            k,
+            n,
+            batch,
+            tm,
+            tn,
+            tk,
+            bc,
+            br,
+            md,
+            padn,
+            rshift,
+            scale,
+            need_col_mask,
+            tldt,
+        )
+        return (gc_full[:n], ga, gb, None, None)
+    # Direct kernel launch skips the Triton binder's per-call
+    # get_current_device()/launch_metadata work; the stream is still queried
+    # each call, and the normal runner is used when a profiling hook is live.
+    hook_in = knobs.runtime.launch_enter_hook if knobs is not None else True
+    hook_out = knobs.runtime.launch_exit_hook if knobs is not None else None
+    hook_active = (hook_in is not None and getattr(hook_in, "calls", True)) or (
+        hook_out is not None and getattr(hook_out, "calls", True)
+    )
+    if driver is None or hook_active:
+        raw(A, B, grad_output, ctx._fast_ones, ga, gb, gc_full, *ctx._fast_tail)
+    else:
+        stream = driver.active.get_current_stream(ctx._fast_devidx)
+        ctx._fast_run(
+            ctx._fast_grid,
+            1,
+            1,
+            stream,
+            ctx._fast_function,
+            ctx._fast_packed,
+            None,
+            None,
+            None,
+            A,
+            B,
+            grad_output,
+            ctx._fast_ones,
+            ga,
+            gb,
+            gc_full,
+            *ctx._fast_tail,
+        )
+    return (gc_full[:n], ga, gb, None, None)
+
+
 class BaddbmmFunction(torch.autograd.Function):
-    """Vendor fused forward with the shared fused backward.
+    """Vendor fused forward with a fused single-launch XPU backward.
 
     The forward stays on the vendor-tuned GEMM + epilogue kernel. The backward
-    reuses the generic single-launch gradient kernel: it reads the saved
-    dtype tensors directly and accumulates in fp32, avoiding the fp32 copies,
-    zero-bias allocation and extra GEMMs of the previous
-    transpose + chunked-bmm path on XPU.
+    uses the fused `_baddbmm_bwd_kernel` fast path for the common contiguous
+    broadcast-bias layout (grad_A, grad_B and grad_bias in one launch) and keeps
+    the shared matrix-gradient kernel + row bias reduction for strided, hooked,
+    zero-size and other bias-layout inputs.
     """
 
     @staticmethod
@@ -393,6 +831,8 @@ class BaddbmmFunction(torch.autograd.Function):
         ctx.save_for_backward(A, B, bias)
         ctx.alpha = alpha
         ctx.beta = beta
+        ctx._fast = _fast_plan(A, B, bias, alpha, beta)
+        ctx._fast_raw = None
         # XPU miscompiles the shared kernel's in-kernel bias reduction (a 2-D
         # axis-0 tl.sum) for bfloat16, so the matrix kernel only produces the
         # two GEMM gradients and the bias is reduced separately in _bias_grad.
@@ -403,18 +843,28 @@ class BaddbmmFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         logger.debug("GEMS_KUNLUNXIN BADDBMM_BACKWARD")
-        if torch.is_grad_enabled():
-            return BaddbmmFunction._backward_once(ctx, grad_output)
-        return BaddbmmFunction._backward_impl(ctx, grad_output)
-
-    @staticmethod
-    @torch.autograd.function.once_differentiable
-    def _backward_once(ctx, grad_output):
-        return BaddbmmFunction._backward_impl(ctx, grad_output)
-
-    @staticmethod
-    def _backward_impl(ctx, grad_output):
         A, B, bias = ctx.saved_tensors
+        fast = ctx._fast
+        if fast is not None:
+            ptr_a = fast[20]
+            ptr_b = fast[21]
+            if (
+                grad_output.is_contiguous()
+                and A.is_contiguous()
+                and B.is_contiguous()
+                and grad_output.dtype is fast[22]
+                and grad_output.device == fast[23]
+                and A.data_ptr() == ptr_a
+                and B.data_ptr() == ptr_b
+                and not ((grad_output.data_ptr() | ptr_a | ptr_b) & 15)
+            ):
+                res = _fast_backward(ctx, fast, A, B, grad_output)
+                if res is not None:
+                    return res
+        return BaddbmmFunction._backward_impl(ctx, grad_output, A, B, bias)
+
+    @staticmethod
+    def _backward_impl(ctx, grad_output, A, B, bias):
         # XPU dot-operand loads require unit-stride operands. Autograd may
         # hand back an incoming gradient that is a strided view, and
         # saved_tensors_hooks may restore the saved matrices as views with the

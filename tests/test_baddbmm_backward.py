@@ -267,6 +267,32 @@ def test_matrix_backward_full_benchmark_sizes(name, dtype, shape):
 
 @pytest.mark.parametrize("name", MATRICES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "shape", [(2, 16, 32, 24), (4, 64, 64, 64), (4, 128, 256, 128), (8, 256, 256, 256)]
+)
+@pytest.mark.parametrize("scalars", [(1.0, 1.0), (0.25, 0.5)])
+def test_matrix_backward_fused_bias_path(name, dtype, shape, scalars):
+    batch, m, k, n = shape
+
+    def rand(s):
+        return torch.randn(s, device=flag_gems.device, dtype=dtype, requires_grad=True)
+
+    inputs = [rand((n,)), rand((batch, m, k)), rand((batch, k, n))]
+    refs = reference_tensors(inputs)
+    kwargs = {"alpha": scalars[0], "beta": scalars[1]}
+    out = getattr(flag_gems, name)(*inputs, **kwargs)
+    ref = getattr(torch, name)(*refs, **kwargs)
+    grad = torch.randn_like(out)
+    compare(
+        torch.autograd.grad(out, inputs, grad),
+        torch.autograd.grad(ref, refs, reference_grad(grad, ref)),
+        dtype,
+        max(1, batch * m, m, n, k),
+    )
+
+
+@pytest.mark.parametrize("name", MATRICES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_matrix_backward_saved_tensor_hooks_restore_strides(name, dtype):
 
     def unpack(tensor):
