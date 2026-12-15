@@ -2719,6 +2719,7 @@ def cholesky_solve(B, L, upper=False, *, _out=None):
     Returns:
         X: solution tensor of shape (*, N, nrhs)
     """
+    logger.debug("GEMS CHOLESKY_SOLVE")
     # ``cholesky_solve`` registers an Autograd-key fallthrough, so this entry
     # owns the autograd node whenever a gradient is requested. Without the
     # Function the dispatcher path keeps ATen's ``CholeskySolveBackward0``
