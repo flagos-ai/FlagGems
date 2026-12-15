@@ -1,0 +1,43 @@
+# Imports from flag_gems.ops / fused / deprecated submodules that tests and
+# benchmarks still need. Format: <file>::<name>.
+# Export the name through flag_gems and delete the line; do not add new ones.
+benchmark/deprecated/test_FLA/test_chunk_gated_delta_rule_fwd.py::naive_chunk_gated_delta_rule_fwd
+benchmark/deprecated/test_fused_marlin_moe_w4a16_int4.py::QUANT_TYPE_UINT4B8
+benchmark/deprecated/test_fused_marlin_moe_w4a16_mxfp4.py::QUANT_TYPE_FP4_E2M1
+benchmark/deprecated/test_fused_marlin_moe_w8a16_int8.py::QUANT_TYPE_UINT8B128
+benchmark/deprecated/test_moe_align_block_size_triton.py::moe_align_block_size_singleton
+benchmark/deprecated/test_moe_align_block_size_triton.py::moe_align_block_size_small_grouped
+benchmark/test_avg_pool3d_backward.py::pool3d_output_size
+benchmark/test_foreach_ops.py::registered_wrappers
+benchmark/test_foreach_unary.py::UNARY_OPS
+benchmark/test_quantized_max_pool2d.py::_parse_pool_params
+benchmark/test_quantized_max_pool2d.py::max_pool2d_output_size
+tests/deprecated/test_DSA/test_bin_topk.py::HAS_TLE
+tests/deprecated/test_FLA/test_chunk_gated_delta_rule_fwd.py::naive_chunk_gated_delta_rule_fwd
+tests/deprecated/test_FLA/test_fla_utils_input_guard.py::input_guard
+tests/deprecated/test_fused_marlin_moe.py::QUANT_TYPE_FP4_E2M1
+tests/deprecated/test_fused_marlin_moe.py::QUANT_TYPE_UINT4B8
+tests/deprecated/test_fused_marlin_moe.py::QUANT_TYPE_UINT8B128
+tests/deprecated/test_moe_align_block_size.py::moe_align_block_size_singleton
+tests/deprecated/test_moe_align_block_size.py::moe_align_block_size_small_grouped
+tests/deprecated/test_top_k_per_row_prefill.py::_use_radix_final_for_prefill
+tests/test_copy.py::_can_use_triton
+tests/test_flash_attention.py::flash_api
+tests/test_flash_attention.py::flash_fwd_splitkv_combine_kernel
+tests/test_foreach_ops.py::BINARY_OPS
+tests/test_foreach_ops.py::registered_wrappers
+tests/test_foreach_unary.py::UNARY_OPS
+tests/test_index_add.py::_assert_index_in_bounds
+tests/test_index_put.py::generate_code
+tests/test_lu_with_info.py::_lu_info_kernel
+tests/test_nested_from_padded_tensor.py::_SUM_S_CACHE
+tests/test_quantize_per_tensor.py::_quantize_per_tensor_impl
+tests/test_rnn_relu.py::_params_unpack
+tests/test_slow_conv_dilated2d.py::_WIDE_K_TOT
+tests/test_slow_conv_dilated2d.py::_WIDE_PLANE
+tests/test_slow_conv_dilated2d.py::_as_pair
+tests/test_slow_conv_dilated2d.py::_tap_tile
+tests/test_sparse_sampled_addmm.py::_broadcast_sparse_csr
+tests/test_sparse_semi_structured_mm.py::_sparse_semi_structured_mm_ref
+tests/test_wrapped_linear_prepack.py::_PACK_MAGIC
+tests/test_wrapped_linear_prepack.py::_PACK_VERSION

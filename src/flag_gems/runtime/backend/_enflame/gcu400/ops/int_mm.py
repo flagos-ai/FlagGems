@@ -523,7 +523,7 @@ def int_mm_out(self, mat2, *, out):
     # Each entry point announces itself: tests/test_int_mm.py::test_int_mm_out_gems_route
     # asserts that the out variant logs "...INT_MM_OUT" (the tag used to be
     # emitted by int_mm, so the out entry point looked unrouted).
-    logger.debug("GEMS_ENFLAME INT_MM_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 INT_MM_OUT")
     return _int_mm_impl(self, mat2, out=out)
 
 

@@ -76,9 +76,9 @@ def _direct_tiled_family_params(
         return None
     if input.dtype not in _GENERAL_TRITON_DTYPES or weight.dtype != input.dtype:
         return None
-    if input.device.type != "cuda" or weight.device != input.device:
+    if input.device.type != runtime.device.name or weight.device != input.device:
         return None
-    if input.dtype is torch.bfloat16 and not torch.cuda.is_bf16_supported():
+    if input.dtype is torch.bfloat16 and not runtime.device.support_bf16:
         return None
     if input.dim() != 4 or weight.dim() != 4:
         return None
@@ -191,8 +191,8 @@ def _unsupported_conv_transpose2d(
 ):
     bias_dtype = None if bias is None else bias.dtype
     raise NotImplementedError(
-        "flag_gems.conv_transpose2d supports 3D or 4D CUDA input tensors "
-        "and 4D CUDA weight tensors with float32, float16, or bfloat16 dtype; got "
+        "flag_gems.conv_transpose2d supports 3D or 4D accelerator input tensors "
+        "and 4D accelerator weight tensors with float32, float16, or bfloat16 dtype; got "
         f"input_shape={tuple(input.shape)}, weight_shape={tuple(weight.shape)}, "
         f"input_dtype={input.dtype}, weight_dtype={weight.dtype}, bias_dtype={bias_dtype}, "
         f"input_device={input.device}, weight_device={weight.device}, "
@@ -216,7 +216,7 @@ def _validate_conv_transpose2d_args(
     dilation_h,
     dilation_w,
 ):
-    if input.device.type != "cuda" or weight.device != input.device:
+    if input.device.type != runtime.device.name or weight.device != input.device:
         return False
     if input.dim() != 4 or weight.dim() != 4:
         return False
@@ -224,7 +224,7 @@ def _validate_conv_transpose2d_args(
         return False
     if input.dtype not in _GENERAL_TRITON_DTYPES or weight.dtype != input.dtype:
         return False
-    if input.dtype is torch.bfloat16 and not torch.cuda.is_bf16_supported():
+    if input.dtype is torch.bfloat16 and not runtime.device.support_bf16:
         return False
     if bias is not None:
         if bias.device != input.device or bias.dtype != input.dtype:
@@ -343,11 +343,11 @@ def _can_use_stride2_pad1_3x3_direct(
         return False
     if input.dim() != 4 or weight.dim() != 4:
         return False
-    if input.device.type != "cuda" or weight.device != input.device:
+    if input.device.type != runtime.device.name or weight.device != input.device:
         return False
     if input.dtype not in _GENERAL_TRITON_DTYPES or weight.dtype != input.dtype:
         return False
-    if input.dtype is torch.bfloat16 and not torch.cuda.is_bf16_supported():
+    if input.dtype is torch.bfloat16 and not runtime.device.support_bf16:
         return False
     if not input.is_contiguous() or not weight.is_contiguous():
         return False
