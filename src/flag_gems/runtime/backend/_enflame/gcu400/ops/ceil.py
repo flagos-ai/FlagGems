@@ -209,7 +209,7 @@ class CeilFunction(torch.autograd.Function):
 
 
 def ceil(A):
-    logger.debug("GEMS_ENFLAME CEIL")
+    logger.debug("GEMS_ENFLAME_GCU400 CEIL")
     if torch.is_grad_enabled() and A.requires_grad:
         return CeilFunction.apply(A)
     if not _flat_path_ok(A):
@@ -222,7 +222,7 @@ def ceil(A):
 
 
 def ceil_(A):
-    logger.debug("GEMS_ENFLAME CEIL_")
+    logger.debug("GEMS_ENFLAME_GCU400 CEIL_")
     if not isinstance(A, torch.Tensor):
         raise TypeError("ceil_ expects a torch.Tensor.")
     if A.is_complex():
@@ -248,7 +248,7 @@ def ceil_(A):
 
 
 def ceil_out(A, *, out=None):
-    logger.debug("GEMS_ENFLAME CEIL_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 CEIL_OUT")
     if out is None:
         return ceil(A)
     if (
