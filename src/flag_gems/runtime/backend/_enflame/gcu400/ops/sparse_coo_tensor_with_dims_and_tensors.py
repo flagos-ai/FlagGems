@@ -110,7 +110,7 @@ def sparse_coo_tensor_with_dims_and_tensors(
     is_coalesced=None,
 ):
     """Build a sparse COO tensor from explicit indices and values."""
-    logger.debug("GEMS_ENFLAMESPARSE_COO_TENSOR_WITH_DIMS_AND_TENSORS")
+    logger.debug("GEMS_ENFLAME_GCU400 SPARSE_COO_TENSOR_WITH_DIMS_AND_TENSORS")
     if layout is not None and layout is not _SPARSE_COO:
         raise RuntimeError(
             "_sparse_coo_tensor_with_dims_and_tensors expected sparse_coo "
@@ -349,7 +349,7 @@ def sparse_coo_tensor_with_dims_and_tensors_backward(
     ``grad.sparse_mask(result)._values()`` exactly (including duplicate,
     unsorted and empty payloads).
     """
-    logger.debug("GEMS_ENFLAME SPARSE_COO_TENSOR_WITH_DIMS_AND_TENSORS BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 SPARSE_COO_TENSOR_WITH_DIMS_AND_TENSORS BACKWARD")
     nnz = int(indices.shape[1]) if indices.dim() == 2 else 0
     # A fresh row-major buffer matches ATen, which also returns a contiguous
     # values gradient even when the payload itself is a strided view, and the

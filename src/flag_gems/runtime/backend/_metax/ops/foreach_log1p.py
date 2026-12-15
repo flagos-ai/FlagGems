@@ -22,10 +22,14 @@ Reference semantics measured on the target (torch 2.10.0+metax3.8.1.0):
   * the return value is a tuple
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 # 16-bit dtypes need twice the elements per thread to reach 128-bit accesses.
@@ -643,6 +647,7 @@ def _alloc(t):
 
 
 def foreach_log1p(self):
+    logger.debug("GEMS_METAX FOREACH_LOG1P")
     if isinstance(self, torch.Tensor):
         self = [self]
     n = len(self)
