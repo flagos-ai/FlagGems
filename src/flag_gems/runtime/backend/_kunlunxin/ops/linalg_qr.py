@@ -111,6 +111,21 @@ def _pack_kernel(
 
 
 @libentry()
+@triton.jit(do_not_specialize=["B", "m"])
+def _eye_kernel(Qflat, B, m, BLOCK: tl.constexpr):
+    """Fill a batch of m x m identity matrices."""
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mm = m * m
+    b = offs // mm
+    rem = offs - b * mm
+    i = rem // m
+    j = rem - i * m
+    val = tl.where(i == j, 1.0, 0.0)
+    tl.store(Qflat + offs, val.to(Qflat.dtype.element_ty))
+
+
+@libentry()
 @triton.jit(do_not_specialize=["B", "m", "qcols", "sQb"])
 def _q_out_kernel(
     Qpad,
@@ -1259,8 +1274,14 @@ def _linalg_qr(A, mode="reduced", *, out=None):
             Q = A.new_empty(q_shape)
             R = A.new_empty(r_shape)
         if mode == "complete" and n == 0 and m > 0:
-            eye = torch.eye(m, dtype=orig_dtype, device=A.device)
-            Q.copy_(eye.expand(*batch_shape, m, m))
+            dev = A.device
+            with torch_device_fn.device(dev):
+                total = B * m * m
+                grid = triton.cdiv(total, 1024)
+                qflat = torch.empty(grid * 1024, dtype=orig_dtype, device=dev)
+                _eye_kernel[(grid,)](qflat, B, m, BLOCK=1024)
+                eye = qflat[:total].view(*batch_shape, m, m)
+            Q.copy_(eye)
         return Q, R
 
     device = A.device
@@ -1364,12 +1385,12 @@ def _linalg_qr(A, mode="reduced", *, out=None):
 
 
 def linalg_qr(A, mode="reduced", *, out=None):
-    logger.debug("GEMS KUNLUNXIN LINALG_QR")
+    logger.debug("GEMS_KUNLUNXIN LINALG_QR")
     return _linalg_qr(A, mode, out=out)
 
 
 def linalg_qr_out(A, mode="reduced", *, Q, R):
-    logger.debug("GEMS KUNLUNXIN LINALG_QR_OUT")
+    logger.debug("GEMS_KUNLUNXIN LINALG_QR_OUT")
     return _linalg_qr(A, mode, out=(Q, R))
 
 
