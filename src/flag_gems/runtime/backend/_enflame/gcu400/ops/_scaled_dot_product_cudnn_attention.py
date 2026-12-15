@@ -73,7 +73,7 @@ def _scaled_dot_product_cudnn_attention(
         tuple: (output, logsumexp, cum_seq_q, cum_seq_k, max_q, max_k,
                 philox_seed, philox_offset, debug_attn_mask)
     """
-    logger.debug("GEMS_ENFLAME _SCALED_DOT_PRODUCT_CUDNN_ATTENTION")
+    logger.debug("GEMS_ENFLAME_GCU400 _SCALED_DOT_PRODUCT_CUDNN_ATTENTION")
 
     # Always use the enflame backend's own gcu400 attention: on the host side, use broadcasted_stride
     # to collapse singleton/missing dims into zero strides, and route masks with "zero q-dim stride" ([B,1,1,Sk] /

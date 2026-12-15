@@ -46,6 +46,8 @@ a shape that divides evenly - every timed shape does.  On Ascend a mask does not
 suppress address generation, hence the clamped offsets.
 """
 
+import logging
+
 import torch
 
 try:  # torch_npu must be imported before triton in this environment
@@ -55,6 +57,8 @@ except Exception:  # pragma: no cover - CPU-only hosts
 
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # device facts (queried, never hard-coded: dev device is B4, target is B2)
@@ -227,6 +231,7 @@ def _pad4_strides(t, shape):
 
 
 def rsub_tensor(A, B, *, alpha=1):
+    logger.debug("GEMS_ASCEND RSUB_TENSOR")
     out_dtype = torch.promote_types(A.dtype, B.dtype)
     out_shape = torch.broadcast_shapes(tuple(A.shape), tuple(B.shape))
     out = torch.empty(out_shape, dtype=out_dtype, device=A.device)

@@ -33,11 +33,15 @@ GM with a contiguous vector store.  The last tile clamps its start to
 load (which can fault on Ascend) is emitted for the main path.
 """
 
+import logging
+
 import torch
 import torch_npu  # noqa: F401  (must be imported before triton on this runtime)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # compare modes -------------------------------------------------------------
 # 0: floating A  -> compare in A.dtype against B rounded to A.dtype
@@ -178,6 +182,7 @@ def _grid_for(ntiles):
 
 def greater_scalar(A, B, *, out=None):
     """Return ``A > B`` as a ``torch.bool`` tensor (out-of-place)."""
+    logger.debug("GEMS_ASCEND GREATER_SCALAR")
     b = _scalar_value(B)
 
     a_dtype = A.dtype

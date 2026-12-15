@@ -234,7 +234,7 @@ def underscore_sobol_engine_draw(
     quasi, n, sobolstate, dimension, num_generated, *, dtype=torch.float32
 ):
     """Generates n Sobol sequence points, returning (result, updated quasi state)."""
-    logger.debug("GEMS_ENFLAME UNDERSCORE_SOBOL_ENGINE_DRAW")
+    logger.debug("GEMS_ENFLAME_GCU400 UNDERSCORE_SOBOL_ENGINE_DRAW")
 
     MAXBIT = 30
     recipd = 1.0 / (2**MAXBIT)
