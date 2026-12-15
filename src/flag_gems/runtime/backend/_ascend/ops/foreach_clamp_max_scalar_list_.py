@@ -992,8 +992,8 @@ class _ClampInplace(torch.autograd.Function):
     """Supply the missing autograd edge for a direct, unregistered call."""
 
     @staticmethod
-    def forward(ctx, tensor, scalar):
-        ctx.save_for_backward(tensor.detach().clone())
+    def forward(ctx, tensor, scalar, original):
+        ctx.save_for_backward(original)
         ctx.scalar = scalar
         _launch_all([tensor], [scalar])
         ctx.mark_dirty(tensor)
@@ -1004,7 +1004,11 @@ class _ClampInplace(torch.autograd.Function):
         from flag_gems import le_scalar, where_scalar_other
 
         (original,) = ctx.saved_tensors
-        return where_scalar_other(le_scalar(original, ctx.scalar), grad, 0.0), None
+        return (
+            where_scalar_other(le_scalar(original, ctx.scalar), grad, 0.0),
+            None,
+            None,
+        )
 
 
 def _validate_inplace(tensors):
@@ -1067,14 +1071,27 @@ def foreach_clamp_max_scalar_list_(self, scalars):
 
     raw_scalars = _scalar_list(scalars, len(tensors))
     # Registered calls already run below ATen's autograd wrapper. Direct
-    # calls need a separate history edge per write, including repeated views.
+    # calls need a history edge per distinct differentiable tensor.
     if _validate_inplace(
         tensors
     ) and not torch._C._dispatch_tls_is_dispatch_key_excluded(
         torch._C.DispatchKey.AutogradOther
     ):
-        for t, s in zip(tensors, raw_scalars):
-            _ClampInplace.apply(t, s)
+        # ATen saves each original before any writes. If the same tensor
+        # occurs repeatedly, its final history edge uses the last bound.
+        # Keep distinct views separate even when they share storage.
+        last = {id(t): i for i, t in enumerate(tensors)}
+        originals = {
+            key: tensors[i].detach().clone()
+            for key, i in last.items()
+            if tensors[i].requires_grad
+        }
+        for i, (t, s) in enumerate(zip(tensors, raw_scalars)):
+            if t.requires_grad and last[id(t)] == i:
+                _ClampInplace.apply(t, s, originals[id(t)])
+            else:
+                _launch_all([t], [s])
+                torch.autograd.graph.increment_version(t)
     else:
         _launch_all(tensors, raw_scalars)
         torch.autograd.graph.increment_version(tensors)

@@ -211,13 +211,16 @@ def test_foreach_clamp_max_scalar_list_partial_update():
 
 
 @pytest.mark.foreach_clamp_max_scalar_list_
-def test_foreach_clamp_max_scalar_list_grad():
+@pytest.mark.parametrize("repeat", [False, True])
+def test_foreach_clamp_max_scalar_list_grad(repeat):
     def run(op, x):
         x.requires_grad_()
         y = x * 2
         version = y._version
-        assert op([y[::2]], [4.0]) is None
-        assert y._version == version + 1
+        items = [y, y] if repeat else [y[::2]]
+        bounds = [2.0, 5.0] if repeat else [4.0]
+        assert op(items, bounds) is None
+        assert y._version == version + len(items)
         y.sum().backward()
         return y.detach().cpu(), x.grad.cpu()
 
