@@ -301,6 +301,13 @@ def test_prepared_fresh_gradients(op, dtype, variant, layout):
     ],
 )
 def test_prepared_current_stream_and_hooks(op, monkeypatch):
+    if flag_gems.vendor_name == "kunlunxin":
+        # torch_xmlir's autograd worker thread does not inherit the caller's
+        # torch.cuda.stream() context, so Triton backward launches stay on
+        # the default stream while the test only synchronizes its custom
+        # stream.  This is the same NVIDIA-CUDA-only launcher contract that
+        # the sibling stream launcher tests guard with an nvidia skip.
+        pytest.skip("stream launcher test requires NVIDIA CUDA")
     xs, refs, y, expected = _graph("sort", torch.float32, 0)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
