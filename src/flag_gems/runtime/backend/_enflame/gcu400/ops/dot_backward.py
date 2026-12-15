@@ -164,6 +164,7 @@ def dot_backward(
         ``grad_self = grad_output * tensor`` and
         ``grad_tensor = grad_output * self_``.
     """
+    logger.debug("GEMS_ENFLAME_GCU400 DOT_BACKWARD")
     if not isinstance(grad_output, torch.Tensor):
         raise TypeError("dot_backward expects grad_output to be a torch.Tensor")
     if not isinstance(self_, torch.Tensor) or not isinstance(tensor, torch.Tensor):

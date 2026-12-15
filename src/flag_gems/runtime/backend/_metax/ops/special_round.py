@@ -174,6 +174,7 @@ _MID_N = 1 << 25
 
 
 def special_round(A, *, decimals=0):
+    logger.debug("GEMS_METAX SPECIAL_ROUND")
     if isinstance(decimals, torch.Tensor):
         decimals = int(decimals.item())
     else:

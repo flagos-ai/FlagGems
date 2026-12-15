@@ -33,11 +33,15 @@ memref<1xt> -> !tt.ptr<t>; 1-D make_block_ptr destination ->
 affine ``tl.store`` from registers, which is the vector store path.
 """
 
+import logging
+
 import torch
 import torch_npu  # noqa: F401  (must be imported before triton on this stack)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # device capability query (a physical core count is never hard-coded)
@@ -129,6 +133,7 @@ def _pick_tile(dtype, n):
 
 
 def exp_out(A, out=None, **kwargs):
+    logger.debug("GEMS_ASCEND EXP_OUT")
     if out is None:
         out = kwargs.pop("out", None)
     n = A.numel()

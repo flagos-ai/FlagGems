@@ -37,5 +37,5 @@ logger = logging.getLogger(__name__)
 def stack(
     tensors: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]], dim: int = 0
 ) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME STACK")
+    logger.debug("GEMS_ENFLAME_GCU400 STACK")
     return _stack(tensors, dim)

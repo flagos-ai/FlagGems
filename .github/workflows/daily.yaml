@@ -92,27 +92,8 @@ jobs:
 
   examples:
     needs: prepare
-    concurrency:
-      group: examples-test-${{ needs.prepare.outputs.datetime }}
-      cancel-in-progress: true
-    runs-on: jiuding
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        continue-on-error: true
-      - uses: flagos-ai/FlagOps/actions/checkout-retry@main
-
-      - shell: bash
-        run: tools/gpu_check_nvidia.sh
-      - shell: bash
-        env:
-          CHANGED_FILES: '__ALL__'
-        run: |
-          # Invoke script to run full-range example tests,
-          # Use datetime timestamp as the fake PR ID, with optional affix if
-          # workflow is triggered manually
-          if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
-             PR_ID="${{ needs.prepare.outputs.datetime}}-manual"
-          else
-             PR_ID="${{ needs.prepare.outputs.datetime}}"
-          fi
-          bash tools/test-examples.sh ${PR_ID}
+    uses: ./.github/workflows/examples-test.yaml
+    with:
+      run_tag: ${{ needs.prepare.outputs.datetime }}${{ github.event_name == 'workflow_dispatch' && '-manual' || '' }}
+      changed_files: '__ALL__'
+      concurrency_group: examples-test-${{ needs.prepare.outputs.datetime }}
