@@ -47,7 +47,7 @@ def add_func_scalar_tensor(x, y, alpha, inplace):
 
 
 def add(A, B, *, alpha=1):
-    logger.debug("GEMS_TSINGMICRO ADD")
+    logger.debug("GEMS_TSINGMICRO_TX81 ADD")
     A_is_complex = (isinstance(A, torch.Tensor) and A.is_complex()) or isinstance(
         A, complex
     )
@@ -99,7 +99,7 @@ def add(A, B, *, alpha=1):
 
 
 def add_(A, B, *, alpha=1):
-    logger.debug("GEMS_TSINGMICRO ADD_")
+    logger.debug("GEMS_TSINGMICRO_TX81 ADD_")
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
         if B.device != A.device:
             B = B.to(A.device)

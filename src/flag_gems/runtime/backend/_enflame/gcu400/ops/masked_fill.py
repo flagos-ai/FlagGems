@@ -129,7 +129,7 @@ def masked_fill(inp, mask, value):
         _launch_flat(inp, mask, out, value)
         return out
 
-    logger.debug("GEMS_ENFLAME MASKED_FILL")
+    logger.debug("GEMS_ENFLAME_GCU400 MASKED_FILL")
     if inp.ndim == 0:
         # inp is a single-value
         return (
@@ -152,7 +152,7 @@ def masked_fill_(inp, mask, value):
         _launch_flat(inp, mask, inp, value)
         return inp
 
-    logger.debug("GEMS_ENFLAME MASKED_FILL_")
+    logger.debug("GEMS_ENFLAME_GCU400 MASKED_FILL_")
     if inp.ndim == 0:
         # inp is a single-value
         if mask.item():

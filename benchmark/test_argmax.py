@@ -32,12 +32,12 @@ def test_argmax():
 
 
 class WideLastDimArgmaxBenchmark(base.UnaryReductionBenchmark):
-    def get_input_iter(self, cur_dtype):
-        for rows in (1, 4, 16, 32):
-            for width in (128000, 131072, 151936, 262144):
-                yield torch.randn(
-                    (rows, width), dtype=cur_dtype, device=self.device
-                ), -1
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [
+            (rows, width)
+            for rows in (1, 4, 16, 32)
+            for width in (128000, 131072, 151936, 262144)
+        ]
 
 
 @pytest.mark.argmax
