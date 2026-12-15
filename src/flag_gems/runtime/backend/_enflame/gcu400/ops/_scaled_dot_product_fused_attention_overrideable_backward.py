@@ -298,6 +298,7 @@ def _dense_bhsd_direct_backward(
         "HAS_WINDOW": False,
         "HAS_ALIBI": False,
         "HAS_BIAS": has_bias,
+        "DV_SPLIT": False,
     }
 
     dq_tile_table = _DQ_BIAS_GRAD_TILES if bias_req_grad else _PINNED_DQ_TILES

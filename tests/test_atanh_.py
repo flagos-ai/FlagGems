@@ -443,3 +443,16 @@ def test_atanh__saved_values_and_negative_gradient(negative, step):
     expected_grad = torch.autograd.grad(expected, ref, utils.to_reference(dout))[0]
     actual_grad = torch.autograd.grad(result, root, dout)[0]
     utils.gems_assert_close(actual_grad, expected_grad, root.dtype)
+
+
+@pytest.mark.atanh_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend atanh_ regression"
+)
+def test_atanh__saved_output_version():
+    root = torch.linspace(-0.7, 0.7, 513, device=flag_gems.device).requires_grad_()
+    result = flag_gems.atanh_(root.clone())
+    with torch.no_grad():
+        result.zero_()
+    with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+        torch.autograd.grad(result, root, torch.ones_like(result))

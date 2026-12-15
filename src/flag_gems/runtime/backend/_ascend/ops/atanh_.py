@@ -19,10 +19,12 @@ import torch
 import torch_npu
 import triton
 import triton.language as tl
+from torch.autograd.function import once_differentiable
+from torch.autograd.graph import increment_version
 
+from flag_gems.ops.atanh import _atanh_derivative
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
-from flag_gems.utils._atanh_autograd import unary_autograd, unary_derivative
 from flag_gems.utils.codegen_config_utils import get_codegen_config
 
 logger = logging.getLogger(__name__)
@@ -170,7 +172,7 @@ def _atanh_layout_kernel(
                 gradient = tl.load(grad + grad_offset, valid, other=0)
                 if NEG_GRAD:
                     gradient = -gradient
-                value = unary_derivative(value, gradient, "atanh", 1.0)
+                value = _atanh_derivative(value, gradient)
             tl.store(out + linear, value.to(out.dtype.element_ty), valid)
 
 
@@ -230,11 +232,6 @@ def _copy_for_backward(x):
     return _launch_layout(
         x, torch.empty(x.shape, dtype=x.dtype, device=x.device), "copy"
     )
-
-
-def _backward(x, grad, op, alpha):
-    out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
-    return _launch_layout(x, out, "backward", grad)
 
 
 # Only cache the compiled runner, never a tensor, shape, stride or stream.
@@ -312,6 +309,63 @@ def _atanh_inplace(x):
     return x
 
 
+def _check_inplace(x):
+    if x.is_inference() and not torch._C.is_inference_mode_enabled():
+        raise RuntimeError(
+            "Inplace update to inference tensor outside InferenceMode is not allowed"
+        )
+    if torch.is_grad_enabled() and x.requires_grad:
+        # mark_dirty would detect a forbidden rebase only after the kernel
+        # had already changed the storage shared by the other views.
+        if x._base is not None:
+            meta = torch._C._autograd._get_creation_meta(x)
+            kinds = torch._C._autograd.CreationMeta
+            if meta == kinds.MULTI_OUTPUT_NODE:
+                raise RuntimeError(
+                    "Cannot modify an output of a function that returns multiple views inplace"
+                )
+            if meta == kinds.NO_GRAD_MODE:
+                raise RuntimeError(
+                    "A view was created in no_grad mode and is being modified "
+                    "inplace with grad mode enabled"
+                )
+            if meta != kinds.DEFAULT:
+                raise RuntimeError(f"Cannot modify a view created under {meta} inplace")
+        if x.is_leaf:
+            raise RuntimeError(
+                "a leaf Variable that requires grad is being used in an in-place operation."
+            )
+        if x._base is not None and x._base.is_leaf and x._base.requires_grad:
+            raise RuntimeError(
+                "a view of a leaf Variable that requires grad is being used in an in-place operation."
+            )
+    strides = x.stride()
+    if 0 in strides and any(
+        size > 1 and stride == 0 for size, stride in zip(x.shape, strides)
+    ):
+        raise RuntimeError(
+            "unsupported operation: more than one element of the written-to tensor refers to a single memory location"
+        )
+
+
+class _AtanhInplace(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        saved = _copy_for_backward(x)
+        result = _atanh_inplace(x)
+        # Saving the output also detects subsequent in-place changes.
+        ctx.save_for_backward(saved, result)
+        ctx.mark_dirty(x)
+        return result
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad):
+        x, _ = ctx.saved_tensors
+        out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+        return _launch_layout(x, out, "backward", grad)
+
+
 def atanh_(A):
     """Compute the inverse hyperbolic tangent in place."""
     logger.debug("GEMS_ASCEND ATANH_")
@@ -319,11 +373,9 @@ def atanh_(A):
         raise RuntimeError(
             f"result type Float can't be cast to the desired output type {A.dtype}"
         )
-    return unary_autograd(
-        A,
-        "atanh",
-        _atanh_inplace,
-        inplace=True,
-        copy=_copy_for_backward,
-        derivative=_backward,
-    )
+    _check_inplace(A)
+    if torch.is_grad_enabled() and A.requires_grad:
+        return _AtanhInplace.apply(A)
+    result = _atanh_inplace(A)
+    increment_version(A)
+    return result

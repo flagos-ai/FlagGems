@@ -727,6 +727,7 @@ from flag_gems.ops.clip import clip, clip_
 from flag_gems.ops.clone import clone
 from flag_gems.ops.coalesce import coalesce
 from flag_gems.ops.col2im import col2im
+from flag_gems.ops.col2im_backward import col2im_backward
 from flag_gems.ops.col_indices import col_indices
 from flag_gems.ops.col_indices_copy import col_indices_copy, col_indices_copy_out
 from flag_gems.ops.column_stack import column_stack, column_stack_out
@@ -971,7 +972,7 @@ from flag_gems.ops.float_power_ import (
 from flag_gems.ops.floor import floor, floor_out
 from flag_gems.ops.floor_ import floor_
 from flag_gems.ops.fmax import fmax, fmax_out
-from flag_gems.ops.fmin import fmin, fmin_out
+from flag_gems.ops.fmin import fmin, fmin_backward, fmin_out
 from flag_gems.ops.fmod import fmod_scalar, fmod_scalar_, fmod_tensor, fmod_tensor_
 from flag_gems.ops.fmod_ import fmod_
 from flag_gems.ops.foreach_maximum_backward import (  # noqa: F401
@@ -1585,7 +1586,7 @@ from flag_gems.ops.segment_reduce import (
 )
 from flag_gems.ops.select_backward import select_backward
 from flag_gems.ops.select_copy import select_copy
-from flag_gems.ops.select_scatter import select_scatter
+from flag_gems.ops.select_scatter import select_scatter, select_scatter_backward
 from flag_gems.ops.selu import selu
 from flag_gems.ops.selu_ import selu_
 from flag_gems.ops.set_ import (
@@ -2577,6 +2578,7 @@ __all__ = [
     "clone",
     "coalesce",
     "col2im",
+    "col2im_backward",
     "col_indices",
     "col_indices_copy",
     "col_indices_copy_out",
@@ -2799,6 +2801,7 @@ __all__ = [
     "fmax",
     "fmax_out",
     "fmin",
+    "fmin_backward",
     "fmin_out",
     "fmod_",
     "fmod_scalar",
@@ -3449,6 +3452,7 @@ __all__ = [
     "select_backward",
     "select_copy",
     "select_scatter",
+    "select_scatter_backward",
     "selu",
     "selu_",
     "set_default",
