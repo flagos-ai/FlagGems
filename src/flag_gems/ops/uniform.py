@@ -119,7 +119,6 @@ UNROLL = 4
 
 
 def _uniform_impl(self, from_=0.0, to=1.0, *, generator=None):
-    logger.debug("GEMS UNIFORM")
     N = volume(self.shape)
     grid_fn = lambda meta: (triton.cdiv(N, meta["BLOCK"] * UNROLL),)
 
@@ -181,7 +180,7 @@ class _UniformInplace(torch.autograd.Function):
 
 
 def uniform_(self, from_=0.0, to=1.0, *, generator=None):
-    logger.debug("GEMS UNIFORM")
+    logger.debug("GEMS UNIFORM_")
     if torch.is_grad_enabled() and self.requires_grad:
         # Reject what native rejects *before* sampling, so a rejected call
         # leaves the data bit-identical and does not advance the RNG stream.
