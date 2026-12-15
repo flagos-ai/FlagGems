@@ -666,7 +666,11 @@ def _validate_put_args(out, index, source):
 def _put_bounds_kernel(INDEX, INVALID, N, NUMEL, BLOCK: tl.constexpr):
     off = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     valid = off < N
-    pos = tl.load(INDEX + off, mask=valid, other=0)
+    # XPU masked loads can still issue the tail address and `other=` is not a
+    # dependable cure there; clamp the read and ignore clamped lanes via
+    # `valid` so no lane ever dereferences past the index buffer.
+    safe = tl.where(valid, off, 0)
+    pos = tl.load(INDEX + safe)
     if tl.max((valid & ((pos < -NUMEL) | (pos >= NUMEL))).to(tl.int32), axis=0):
         tl.store(INVALID, 1)
 

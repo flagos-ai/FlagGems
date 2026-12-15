@@ -24,7 +24,7 @@ from flag_gems.utils import libentry
 logger = logging.getLogger(__name__)
 
 
-def _contig_fast(t):
+def _contig_fast(t, pad=0):
     """Contiguous (copy-if-needed) via ``aten::_copy_from``.
 
     ``t.clone()`` / ``t.contiguous()`` (on a non-contiguous tensor) funnel into
@@ -33,17 +33,22 @@ def _contig_fast(t):
     index_add call inside the gems dispatch). ``aten::_copy_from`` is never
     overridden and dispatches to the vendor strided-copy engine (same pattern
     as the slice_backward / resize / constant_pad_nd fixes).
+
+    ``pad`` reserves extra elements after the tensor's logical view (held by
+    the returned view's storage) for the unique-path kernel's scratch slot.
     """
-    if t.is_contiguous():
+    if t.is_contiguous() and pad == 0:
         return t
-    dst = torch.empty_like(t, memory_format=torch.contiguous_format)
+    buf = torch.empty(t.numel() + pad, dtype=t.dtype, device=t.device)
+    dst = buf[: t.numel()].view(t.shape)
     torch.ops.aten._copy_from(t, dst, False)
     return dst
 
 
-def _clone_fast(t):
+def _clone_fast(t, pad=0):
     """Always-copy variant (``t.clone()`` semantics), ``_copy_from`` based."""
-    dst = torch.empty_like(t, memory_format=torch.contiguous_format)
+    buf = torch.empty(t.numel() + pad, dtype=t.dtype, device=t.device)
+    dst = buf[: t.numel()].view(t.shape)
     torch.ops.aten._copy_from(t, dst, False)
     return dst
 
@@ -85,18 +90,24 @@ def index_add_kernel(
     rows_offsets = pid_x * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
     cols_offsets = pid_y * BLOCK_N + tl.arange(0, BLOCK_N)
 
-    rows_mask = rows_offsets < M
-    index_mask = cols_offsets < N
-    block_mask = rows_mask and index_mask
-
-    cur_indices = tl.load(index + cols_offsets, mask=index_mask, other=0)
-    inp_off = rows_offsets * inp_len + cur_indices[None, :]
-    cur_inp = tl.load(inp_cont + inp_off, mask=block_mask, other=0.0)
-    src_off = rows_offsets * N + cols_offsets[None, :]
-    cur_src = tl.load(src + src_off, mask=block_mask, other=0.0)
-    cur_inp += alpha * cur_src
-
-    tl.store(inp_cont + inp_off, cur_inp, mask=block_mask)
+    # XPU masks are unreliable (masked stores write every lane and masked
+    # loads can issue the tail address / mis-handle `other=`). Clamp every
+    # lane's load address instead, and send out-of-range lanes to the single
+    # scratch slot past the logical inp view with a zero addend: a duplicate
+    # read-modify-write is not idempotent on this backend, so tail lanes must
+    # never touch an active destination.
+    active = (rows_offsets < M) & (cols_offsets < N)[None, :]
+    row_safe = tl.minimum(rows_offsets, M - 1)
+    col_safe = tl.minimum(cols_offsets, N - 1)
+    cur_indices = tl.load(index + col_safe).to(tl.int64)
+    inp_off = row_safe.to(tl.int64) * inp_len + cur_indices[None, :]
+    scratch = row_safe.to(tl.int64) * 0 + (M * inp_len)
+    inp_off = tl.where(active, inp_off, scratch)
+    cur_inp = tl.load(inp_cont + inp_off)
+    src_off = row_safe.to(tl.int64) * N + col_safe[None, :].to(tl.int64)
+    cur_src = tl.load(src + src_off)
+    addend = tl.where(active, alpha * cur_src, cur_src * 0)
+    tl.store(inp_cont + inp_off, cur_inp + addend)
 
 
 @libentry()
@@ -127,23 +138,27 @@ def index_add_seg_kernel(
     pid_s = tl.program_id(axis=1)
     r = pid_m
     cc = tl.arange(0, BLOCK_C)
+    r_off = r.to(tl.int64) * N
+    out_row = r.to(tl.int64) * out_len
     for s in tl.static_range(BLOCK_S):
         gs = pid_s * BLOCK_S + s
-        ok_s = gs < U
-        c0_t = tl.load(head_ptr + gs)
-        l_s = tl.load(len_ptr + gs)
-        j_s = tl.load(v_ptr + c0_t)
-        m_s = (cc < l_s) & ok_s
-        # XPU masked loads may ignore `other=0` for runtime masks; read within
-        # the padded buffers, then zero the out-of-segment lanes explicitly.
-        cols = tl.load(perm_ptr + tl.where(m_s, c0_t + cc, 0))
-        col_clamped = tl.minimum(tl.where(m_s, cols, 0), N - 1)
-        vals = tl.load(src_ptr + r.to(tl.int64) * N + col_clamped)
-        vals = tl.where(m_s, vals, 0)
-        seg_sum = tl.sum(vals, axis=0)
-        dst = r.to(tl.int64) * out_len + j_s
-        cur = tl.load(out_ptr + dst, mask=ok_s, other=0.0)
-        tl.store(out_ptr + dst, cur + alpha * seg_sum, mask=ok_s)
+        # XPU masked memory accesses are unreliable; skip out-of-range segment
+        # slots with a uniform branch instead of masking every access.
+        if gs < U:
+            c0_t = tl.load(head_ptr + gs)
+            l_s = tl.load(len_ptr + gs)
+            j_s = tl.load(v_ptr + c0_t)
+            m_s = cc < l_s
+            # Read within the padded buffers, then zero out-of-segment lanes
+            # explicitly (never rely on a masked load's `other=`).
+            cols = tl.load(perm_ptr + tl.where(m_s, c0_t + cc, 0))
+            col_clamped = tl.minimum(tl.where(m_s, cols, 0), N - 1)
+            vals = tl.load(src_ptr + r_off + col_clamped)
+            vals = tl.where(m_s, vals, 0)
+            seg_sum = tl.sum(vals, axis=0)
+            dst = out_row + j_s
+            cur = tl.load(out_ptr + dst)
+            tl.store(out_ptr + dst, cur + alpha * seg_sum)
 
 
 @libentry()
@@ -169,27 +184,30 @@ def index_add_seg_loop_kernel(
     pid_s = tl.program_id(axis=1)
     r = pid_m
     cc = tl.arange(0, BLOCK_C)
+    r_off = r.to(tl.int64) * N
+    out_row = r.to(tl.int64) * out_len
     for s in tl.static_range(BLOCK_S):
         gs = pid_s * BLOCK_S + s
-        ok_s = gs < U
-        c0_t = tl.load(head_ptr + gs)
-        l_s = tl.load(len_ptr + gs)
-        j_s = tl.load(v_ptr + c0_t)
-        if src_ptr.dtype.element_ty.is_floating():
-            acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
-        else:
-            acc = tl.zeros((BLOCK_C,), dtype=tl.int64)
-        for k in range(0, l_s, BLOCK_C):
-            m_s = ((k + cc) < l_s) & ok_s
-            cols = tl.load(perm_ptr + tl.where(m_s, c0_t + k + cc, 0))
-            col_clamped = tl.minimum(tl.where(m_s, cols, 0), N - 1)
-            vals = tl.load(src_ptr + r.to(tl.int64) * N + col_clamped)
-            vals = tl.where(m_s, vals, 0)
-            acc += vals
-        seg_sum = tl.sum(acc, axis=0)
-        dst = r.to(tl.int64) * out_len + j_s
-        cur = tl.load(out_ptr + dst, mask=ok_s, other=0.0)
-        tl.store(out_ptr + dst, cur + alpha * seg_sum, mask=ok_s)
+        if gs < U:
+            c0_t = tl.load(head_ptr + gs)
+            l_s = tl.load(len_ptr + gs)
+            j_s = tl.load(v_ptr + c0_t)
+            if src_ptr.dtype.element_ty.is_floating():
+                acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
+            else:
+                acc = tl.zeros((BLOCK_C,), dtype=tl.int64)
+            for k in range(0, l_s, BLOCK_C):
+                kk = k + cc
+                m_s = kk < l_s
+                cols = tl.load(perm_ptr + tl.where(m_s, c0_t + kk, 0))
+                col_clamped = tl.minimum(tl.where(m_s, cols, 0), N - 1)
+                vals = tl.load(src_ptr + r_off + col_clamped)
+                vals = tl.where(m_s, vals, 0)
+                acc += vals
+            seg_sum = tl.sum(acc, axis=0)
+            dst = out_row + j_s
+            cur = tl.load(out_ptr + dst)
+            tl.store(out_ptr + dst, cur + alpha * seg_sum)
 
 
 # Duplicate-safe segment-reduction tile sizes (bounded: BLOCK_S * BLOCK_C
@@ -227,9 +245,12 @@ def index_mark_unique_kernel(index_ptr, mark_ptr, N, BLOCK: tl.constexpr):
     # after this kernel sum(mark) == number of distinct index values.
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < N
-    v = tl.load(index_ptr + offs, mask=mask, other=0).to(tl.int64)
-    tl.store(mark_ptr + v, tl.full((BLOCK,), 1, dtype=tl.int32), mask=mask)
+    # Clamp tail lanes to the last element. An unhonoured store mask then
+    # just repeats the last active lane's write of 1, and the load never
+    # leaves the index buffer.
+    safe = tl.minimum(offs, N - 1)
+    v = tl.load(index_ptr + safe).to(tl.int64)
+    tl.store(mark_ptr + v, tl.full((BLOCK,), 1, dtype=tl.int32))
 
 
 def _index_unique_gate(index, inp_len):
@@ -258,17 +279,24 @@ def index_seg_flags_kernel(v_ptr, flags_ptr, N, BLOCK: tl.constexpr):
     # pointwise codegen path (which fails to lower large N tiles on XPU).
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < N
-    cur = tl.load(v_ptr + offs, mask=mask, other=-1)
-    prev = tl.load(v_ptr + offs - 1, mask=mask & (offs > 0))
-    is_head = tl.where(offs == 0, True, cur != prev)
-    tl.store(flags_ptr + offs, is_head.to(tl.int64), mask=mask)
+    # Clamp tail lanes to position N-1: they load the same values as the last
+    # active lane and rewrite the same flag value, so neither an issued tail
+    # address nor an unhonoured store mask can escape the buffer.
+    safe = tl.minimum(offs, N - 1)
+    cur = tl.load(v_ptr + safe)
+    prev_off = tl.where(safe > 0, safe - 1, 0)
+    prev = tl.load(v_ptr + prev_off)
+    is_head = tl.where(safe == 0, True, cur != prev)
+    tl.store(flags_ptr + safe, is_head.to(tl.int64))
 
 
 @triton.jit
 def _segment_max_kernel(X, RESULT, N: tl.constexpr, BLOCK: tl.constexpr):
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    val = tl.load(X + i, mask=i < N, other=0)
+    # Clamp to the last element instead of relying on a masked load: the max
+    # is unchanged by repeating an already-included element, and no lane issues
+    # an out-of-bounds address.
+    val = tl.load(X + tl.minimum(i, N - 1))
     tl.store(RESULT + tl.program_id(0), tl.max(val, axis=0))
 
 
@@ -352,7 +380,7 @@ def index_add(inp, dim, index, src, alpha=1):
         order = [i for i in range(inp.ndim) if i != dim] + [dim]
         inp = _contig_fast(inp.permute(order))
         src = _contig_fast(src.permute(order))
-    inp_cont = _clone_fast(inp)
+    inp_cont = _clone_fast(inp, pad=1)
 
     if N > 0 and M > 0:
         if _index_unique_gate(index, inp_len):
@@ -437,7 +465,7 @@ def index_add_(inp, dim, index, src, alpha=1):
     # clone/contig via the vendor strided-copy engine (aten::_copy_from is
     # never overridden): torch.clone()/contiguous() funnel into the gems
     # copy_ override (Triton pointwise, ~3.4ms/1M elements on XPU).
-    inp_cont = _clone_fast(inp)
+    inp_cont = _clone_fast(inp, pad=1)
     index = _contig_fast(index)
     src = _contig_fast(src)
 
@@ -451,7 +479,7 @@ def index_add_(inp, dim, index, src, alpha=1):
         # but with the vendor strided-copy engine instead of the gems copy_
         # override (perf: contiguous() on the permuted view is O(numel) Triton).
         order = [i for i in range(inp_cont.ndim) if i != dim] + [dim]
-        inp_cont = _contig_fast(inp_cont.permute(order))
+        inp_cont = _contig_fast(inp_cont.permute(order), pad=1)
         src = _contig_fast(src.permute(order))
 
     if N > 0 and M > 0:
