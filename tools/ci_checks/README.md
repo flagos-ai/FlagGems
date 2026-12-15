@@ -7,18 +7,23 @@ Lightweight, incremental rule checks for FlagGems PRs. These checks validate ope
 ```
 rule-check.yaml (GitHub Actions workflow)
 └── derive-changed-operators (git diff → operator IDs)
+    ├── pre-commit / code style     [blocking]  changed files on PR, all files on push
     ├── check-operators-yaml       [blocking]  schema + duplicate ID
     ├── check-init-exports         [blocking]  __all__ + registry
+    ├── check-exported-symbols     [blocking]  __all__ names must be ids in operator yaml (incl. unrecognized_operators.yaml)
+    ├── check-backend-imports      [blocking]  vendor backends' imports against shared code
+    ├── check-direct-ops-imports   [blocking]  tests/benchmarks dispatch via flag_gems.<name>
     ├── check-kernelgen-tests      [blocking]  use_gems() prohibition
     ├── check-operator-markers     [blocking]  test file + marker
     ├── check-aten-operators       [blocking]  aten name format
-    ├── check-api-logs             [warning]   logger.debug convention
+    ├── check-no-torch-fallback    [blocking]  no torch compute calls on added lines
+    ├── check-api-logs             [blocking]  logger.debug convention
     └── check-benchmark-coverage   [warning]   benchmark file existence
 ```
 
 ## How It Works
 
-1. `derive_changed_operators.py` diffs `base..head` and maps changed files to operator IDs using `conf/operators.yaml`
+1. `derive_changed_operators.py` diffs `base..head` and maps changed files to operator IDs using `conf/operators.yaml` and `conf/deprecated_operators.yaml`
 2. Each check script receives the list of affected operators via `--operators '[...]'`
 3. Blocking checks exit 1 on failure; warning checks always exit 0 but emit `::warning` annotations
 
@@ -31,12 +36,13 @@ python tools/ci_checks/check_operator_markers.py --operators '["my_new_op"]'
 python tools/ci_checks/check_aten_operators.py --operators '["my_new_op"]'
 python tools/ci_checks/check_kernelgen_tests.py --operators '["my_new_op"]'
 python tools/ci_checks/check_api_logs.py --operators '["my_new_op"]'
+python tools/ci_checks/check_no_torch_fallback.py --base origin/master src/flag_gems/ops/my_new_op.py
 python tools/ci_checks/check_performance_reference.py --operators '["my_new_op"]'
 
 # Check all (for __init__.py)
 python tools/ci_checks/check_init_exports.py
 
-# Check all operators.yaml entries
+# Check entries in both operator inventories
 python tools/ci_checks/check_operators_yaml.py --all
 ```
 
@@ -45,7 +51,7 @@ python tools/ci_checks/check_operators_yaml.py --all
 Two checks run as local pre-commit hooks:
 
 - **check-init-exports**: triggers when `src/flag_gems/__init__.py` is modified
-- **check-operators-yaml**: triggers when `conf/operators.yaml` is modified
+- **check-operators-yaml**: triggers when `conf/operators.yaml` or `conf/deprecated_operators.yaml` is modified
 
 These run automatically on `git commit`. To install:
 
@@ -57,9 +63,9 @@ pre-commit install
 
 ### check_operators_yaml.py (blocking)
 
-- Required fields: `id`, `name`, `labels`
-- No duplicate `id` entries (global check, catches merge conflicts)
-- Sort order check (disabled, available for future)
+- Required fields: `id`, `description`, `for`, `labels`, `kind`, `stages`
+- No duplicate `id` entries within or across the two inventories
+- Entries sorted by `id.casefold()` in each inventory
 
 ### check_init_exports.py (blocking)
 
@@ -82,11 +88,24 @@ pre-commit install
 - Operators with `aten` label must have a non-empty `for` field
 - Each aten name must match the pattern: `aten::<name>.<overload>` or `aten::<name>`
 
-### check_api_logs.py (warning)
+### check_backend_imports.py (blocking)
+
+- Runs on every PR, not only operator changes
+- Detects when a rename or removal in `utils/`, `runtime/`, or `ops/` would break a vendor backend that imports the changed symbol
+- Compares the current import surface against `tools/ci_checks/backend_imports_baseline.txt`
+
+### check_direct_ops_imports.py (blocking)
+
+- Tests and benchmarks must reach dispatchable ops via `flag_gems.<name>` so vendor overrides are not bypassed
+- Flags any direct import of `flag_gems.ops.*` in `tests/` or `benchmark/`
+- Opt out per line with `# noqa: flag_gems_dispatch`
+
+### check_api_logs.py (blocking)
 
 - Source file should have `import logging` + `logger = logging.getLogger(__name__)`
 - Public functions should call `logger.debug("GEMS <OP_NAME>")`
 - Triton kernels (`@triton.jit`, `@pointwise_dynamic`) are automatically skipped
+- Only functions named after an id in `conf/operators.yaml` or `conf/deprecated_operators.yaml` and touched by the PR are checked
 
 ### check_performance_reference.py (warning)
 
@@ -114,3 +133,9 @@ Some `_FULL_CONFIG` duplicates are intentional (overloads). These are listed in 
 ## Dependencies
 
 Only `pyyaml` is needed (already a project dependency). All checks use Python stdlib AST parsing — no import of FlagGems or PyTorch required.
+
+The CI metadata lookups and `tools/add_labels.py` include deprecated operators.
+`tools/run_tests.py` keeps its default inventory limited to active operators;
+deprecated operators can still be selected explicitly with `--ops`.
+`tools/stat_operators.py --yaml conf/deprecated_operators.yaml` reports the
+deprecated inventory separately.

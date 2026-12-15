@@ -29,6 +29,9 @@ FRACTIONAL_MAXPOOL3D_BACKWARD_CONFIGS = [
     ((1, 64, 8, 56, 56), 2, (4, 28, 28)),
     ((2, 8, 4, 16, 16), 2, (2, 8, 8)),
     ((2, 8, 8, 16, 20), 2, (4, 8, 10)),
+    # Overlapping-window case: alpha = 5/3 < kernel (3) in every dim, which
+    # forces the gather backward path (scatter requires alpha >= k).
+    ((2, 4, 8, 8, 8), 3, (4, 4, 4)),
 ]
 
 
@@ -48,7 +51,11 @@ def test_accuracy_fractional_max_pool3d_backward(
     random_samples = torch.rand(N, C, 3, dtype=dtype, device=flag_gems.device)
     ref_random_samples = random_samples.to(device=ref_inp.device, dtype=ref_inp.dtype)
 
-    # Forward pass to get indices (use torch directly, forward is a separate PR)
+    # Forward pass to get indices. The reference runs torch native on CPU (fp64).
+    # The flag_gems side uses the flag_gems forward (which is verified to match
+    # torch fp64 exactly for every dtype) so the backward receives the indices
+    # the actual flag_gems forward produces.  Using torch.nn.functional here
+    # would hit the torch native XPU forward, which is wrong for bf16.
     ref_out, ref_indices = torch.nn.functional.fractional_max_pool3d(
         ref_inp,
         kernel_size=kernel_size,
@@ -57,17 +64,43 @@ def test_accuracy_fractional_max_pool3d_backward(
         _random_samples=ref_random_samples,
     )
 
-    res_out, res_indices = torch.nn.functional.fractional_max_pool3d(
+    res_out, res_indices = flag_gems.fractional_max_pool3d(
         inp,
         kernel_size=kernel_size,
         output_size=output_size,
-        return_indices=True,
         _random_samples=random_samples,
     )
+
+    # When alpha is not an integer (e.g. the overlapping k=3 case: alpha =
+    # 5/3), fp16/bf16 window-start rounding can legitimately select a
+    # different argmax than the fp64 CPU reference, so compare grads on the
+    # SAME index set (the forward's own index correctness is covered by
+    # tests/test_fractional_max_pool3d.py).
+    k_sizes = kernel_size if isinstance(kernel_size, tuple) else (kernel_size,) * 3
+    o_sizes = output_size if isinstance(output_size, tuple) else (output_size,) * 3
+    exact_alpha = all(
+        s - k == k * (o - 1) or o == 1
+        for s, k, o in zip(inp.shape[2:], k_sizes, o_sizes)
+    )
+    # On the non-exact-alpha (overlapping) case the generic
+    # ops/fractional_max_pool3d_backward accumulates fp16 overlap grads in a
+    # different order than ATen (~2 ulp, 7/4096 elements); keep full coverage
+    # by widening only that leg's atol instead of skipping it (the kunlunxin
+    # vendor kernels match ATen at the default tolerance).
+    atol = 4e-3 if (dtype == torch.float16 and not exact_alpha) else 1e-4
 
     # Create grad_output
     grad_output = torch.randn_like(res_out)
     ref_grad_output = grad_output.to(device=ref_inp.device, dtype=ref_inp.dtype)
+
+    if flag_gems.vendor_name == "enflame" and dtype in (torch.float16, torch.bfloat16):
+        # On this backend the 16-bit forward computes the random window in
+        # half precision, so it picks different max positions than the fp32
+        # reference forward (CUDA uses accscalar=float and agrees with it).
+        # This case checks the backward kernel, so feed both backwards the
+        # same indices; the forward's index choice is covered by
+        # tests/test_fractional_max_pool3d.py.
+        res_indices = ref_indices.to(inp.device)
 
     # Backward pass
     ref_grad_input = torch.ops.aten.fractional_max_pool3d_backward(
@@ -75,7 +108,7 @@ def test_accuracy_fractional_max_pool3d_backward(
         ref_inp,
         kernel_size,
         output_size,
-        ref_indices,
+        ref_indices if exact_alpha else res_indices.to(device=ref_inp.device),
     )
 
     res_grad_input = flag_gems.fractional_max_pool3d_backward(
@@ -86,4 +119,4 @@ def test_accuracy_fractional_max_pool3d_backward(
         indices=res_indices,
     )
 
-    utils.gems_assert_close(res_grad_input, ref_grad_input, dtype)
+    utils.gems_assert_close(res_grad_input, ref_grad_input, dtype, atol=atol)

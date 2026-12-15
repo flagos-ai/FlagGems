@@ -19,15 +19,16 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems import runtime
+from flag_gems.utils.dot_precision import dot_input_precision
 
 logger = logging.getLogger(__name__)
 
-# The AMD backend rejects tf32/tf32x3 (it only accepts ieee/bf16x3/bf16x6), so
-# fall back to full-precision ieee there; every other backend keeps tf32/tf32x3.
-_IS_AMD = runtime.device.vendor_name == "amd"
-_DOT_PRECISION_HIGH = tl.constexpr("ieee" if _IS_AMD else "tf32x3")
-_DOT_PRECISION = tl.constexpr("ieee" if _IS_AMD else "tf32")
+# Not every backend implements tf32/tf32x3: AMD accepts only ieee/bf16x3/bf16x6,
+# and Enflame/Hygon assert `input_precision must be one of ('ieee',)`. Ask the
+# backend for its allowed set and fall back to full-precision ieee where the
+# requested precision is unavailable; backends that support it keep tf32/tf32x3.
+_DOT_PRECISION_HIGH = tl.constexpr(dot_input_precision("tf32x3"))
+_DOT_PRECISION = tl.constexpr(dot_input_precision("tf32"))
 
 
 @triton.jit
@@ -195,8 +196,8 @@ def cov(
     between the number of observations and the divisor (Bessel's correction, 1
     by default). ``fweights`` and ``aweights`` are optional frequency and
     analytic weights over the observations. The computation runs in float32
-    internally and the result is cast back to the input dtype, matching the
-    precision behaviour expected from a stable Triton implementation.
+    internally and the result is cast back to the input dtype, promoted to the
+    ``aweights`` dtype exactly as ``torch.cov`` does.
     """
     logger.debug("GEMS COV")
 
@@ -212,7 +213,11 @@ def cov(
     x = x.contiguous()
     n_rows, n_cols = x.shape
     device = x.device
+    # torch.cov promotes the result to the analytic-weight dtype; fweights are
+    # integral and do not participate in the promotion.
     out_dtype = input.dtype
+    if aweights is not None:
+        out_dtype = torch.promote_types(out_dtype, aweights.dtype)
     single_variable = n_rows == 1
 
     # Build the combined observation weight vector w = fweights * aweights,

@@ -21,9 +21,11 @@ import triton.language as tl
 from triton.tools.tensor_descriptor import TensorDescriptor
 
 from flag_gems import runtime
+from flag_gems.ops.bmm import BmmFunction, _zero_bmm_output, matrix_plan
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.gemm_contract import matrix_contract
 
 # Reuse the warp-specialized mm building blocks: the TLE tile pipeline, the
 # column-panel rasterization helper and the tuned 256x256x64 tile shape are
@@ -44,7 +46,74 @@ try:
 except ImportError:  # pragma: no cover - depends on the installed Triton build
     tle = None
 
+try:
+    from triton.experimental.tle import is_tle_supported
+except ImportError:  # Keep the existing vendor WS path on older FlagTree builds.
+    is_tle_supported = None
+
+from .bmm_kernels import direct_tiled
+
+_BMM_TLE_PRIMITIVES = (
+    "pipe",
+    "pipe.reader",
+    "pipe.reader.wait",
+    "pipe.reader.release",
+    "pipe.writer",
+    "pipe.writer.acquire",
+    "pipe.writer.commit",
+    "gpu.alloc",
+    "gpu.copy",
+    "gpu.alloc_barrier",
+    "gpu.alloc_barriers",
+    "gpu.barrier_arrive",
+    "gpu.barrier_wait",
+    "gpu.warp_specialize",
+    "gpu.wgmma",
+    "gpu.wgmma_wait",
+)
+_BMM_TLE_ON = (
+    tle is not None
+    and is_tle_supported is not None
+    and is_tle_supported(_BMM_TLE_PRIMITIVES)
+    and hasattr(tle, "gpu")
+    and hasattr(tle.gpu, "buffered_tensor")
+    and hasattr(tle.gpu.buffered_tensor, "subslice")
+)
+
+if _BMM_TLE_ON:
+    from .bmm_kernels import (
+        cooperative_split_m,
+        cooperative_split_n_spmc,
+        explicit_barrier_ws,
+        persistent_ws,
+        small_m,
+        square_kernels,
+    )
+else:  # Keep the generic vendor implementation importable on older FlagTree builds.
+    cooperative_split_m = cooperative_split_n_spmc = explicit_barrier_ws = None
+    persistent_ws = small_m = square_kernels = None
+
 logger = logging.getLogger(__name__)
+
+_PERSISTENT_BM256_BN256_BK64_S3_GROUP2_UNROLL2_SHAPE = (16384, 7168, 1024)
+_PERSISTENT_BM256_BN256_BK64_S3_GROUP4_UNROLL1_SHAPE = (16384, 2112, 7168)
+_EXPLICIT_BARRIER_BM256_BN256_BK64_S2_COOP_M4_SHAPE = (448, 7168, 256)
+_SPLIT_M_BM384_BN256_BK32_S3_COOP_M2_SHAPE = (14429, 7168, 1024)
+_SPMC_BM256_BN320_BK64_S2_COOP_N2_SHAPE = (14429, 2112, 7168)
+_SQUARE_DIRECT_BM64_BN64_BK64_SHAPE = (2, 384, 384, 384)
+_SQUARE_PERSISTENT_BM256_BN256_BK64_S3_SHAPES = {
+    (2, 4096, 4096, 4096),
+    (16, 1024, 1024, 1024),
+    (16, 2048, 2048, 2048),
+    (16, 4096, 4096, 4096),
+}
+_SQUARE_FP32_BM64_BN64_BK32_SHAPES = {
+    (2, 384, 384, 384),
+    (2, 4096, 4096, 4096),
+    (16, 1024, 1024, 1024),
+    (16, 2048, 2048, 2048),
+    (16, 4096, 4096, 4096),
+}
 
 EXPAND_CONFIG_FILENAME = os.path.normpath(
     os.path.join(os.path.dirname(__file__), "..", "bmm_mthreads_expand.yaml")
@@ -57,9 +126,15 @@ def is_supported_sqmma_layout(tensor):
     )
 
 
+# Both SQMMA launchers place the batch on a 16-bit grid axis. The FMA
+# launcher flattens batch and tile indices onto grid axis 0.
+_SQMMA_MAX_BATCH = 65_535
+
+
 def is_sqmma_compatible(a, b, N, K):
     return (
-        a.dtype == b.dtype
+        a.shape[0] <= _SQMMA_MAX_BATCH
+        and a.dtype == b.dtype
         and a.dtype in (torch.float16, torch.bfloat16)
         and is_supported_sqmma_layout(a)
         and is_supported_sqmma_layout(b)
@@ -93,20 +168,22 @@ def bmm_kernel(
     IS_FP64: tl.constexpr = False,
 ):
     # batch offsets
-    pid_b = ext.program_id(2)
+    gridx = tl.cdiv(M, TILE_M)
+    gridy = tl.cdiv(N, TILE_N)
+    flat_pid = ext.program_id(0)
+    pid_b = (flat_pid // (gridx * gridy)).to(tl.int64)
+    tile_pid = flat_pid % (gridx * gridy)
     A += pid_b * M * K
     B += pid_b * K * N
     O += pid_b * M * N
 
-    pidx = ext.program_id(0)
-    pidy = ext.program_id(1)
+    pidx = tile_pid % gridx
+    pidy = tile_pid // gridx
 
     if GROUP_M == 1:
         pid_m, pid_n = pidx, pidy
     else:
         # reorder CTAs
-        gridx = ext.num_programs(0)
-        gridy = ext.num_programs(1)
         pid = pidx + pidy * gridx
 
         num_CTA_per_group = gridy * GROUP_M
@@ -189,9 +266,9 @@ def bmm_fma(A, B, C=None):
         out = torch.empty((batch, M, N), dtype=A.dtype, device=A.device)
 
     grid_fn = lambda meta: (
-        triton.cdiv(meta["M"], meta["TILE_M"]),
-        triton.cdiv(meta["N"], meta["TILE_N"]),
-        batch,
+        triton.cdiv(meta["M"], meta["TILE_M"])
+        * triton.cdiv(meta["N"], meta["TILE_N"])
+        * batch,
     )
     with torch_device_fn.device(A.device):
         bmm_kernel[grid_fn](A, B, out, M, N, K, IS_FP64=A.dtype == torch.float64)
@@ -626,10 +703,202 @@ def bmm_sqmma_ws(A, B, batch, M, N, K, C=None):
     return C
 
 
+def _normalized_shape(a, b):
+    return a.shape[1], b.shape[2], a.shape[2]
+
+
+def _fast_output_eligible(a, b, out):
+    return out is None or (
+        out.is_contiguous()
+        and tuple(out.shape) == (a.shape[0], a.shape[1], b.shape[2])
+        and out.dtype == a.dtype
+        and out.device == a.device
+    )
+
+
+def _new_fast_output(a, b, out):
+    if out is not None:
+        return out
+    return torch.empty(
+        (a.shape[0], a.shape[1], b.shape[2]), dtype=a.dtype, device=a.device
+    )
+
+
+def _contiguous_bf16_path_eligible(a, b, out, shape):
+    return (
+        a.shape[0] == b.shape[0] == 1
+        and _normalized_shape(a, b) == shape
+        and a.dtype == b.dtype == torch.bfloat16
+        and a.is_contiguous()
+        and b.is_contiguous()
+        and _fast_output_eligible(a, b, out)
+    )
+
+
+def _small_m_path_eligible(a, b, out):
+    batch, m, k = a.shape
+    n = b.shape[2]
+    if (
+        not (2 <= batch <= 8 and 2 < m <= 32 and 128 <= n <= 512 and 1024 <= k <= 4096)
+        or batch * triton.cdiv(n, 64) < 12
+        or batch != b.shape[0]
+        or k != b.shape[1]
+        # The flattened descriptor must not load K values from the next batch.
+        or k % 64
+        or n % 8
+        or a.dtype not in (torch.float16, torch.bfloat16)
+        or a.dtype != b.dtype
+        or a.device != b.device
+        or not a.is_contiguous()
+        or a.data_ptr() % 16
+        or b.data_ptr() % 16
+        or not _fast_output_eligible(a, b, out)
+        or (
+            out is not None
+            and (torch._C._overlaps(out, a) or torch._C._overlaps(out, b))
+        )
+    ):
+        return False
+    return b.is_contiguous() or tuple(b.stride()) == (n * k, 1, k)
+
+
+def _square_persistent_path_eligible(a, b, out):
+    shape = (a.shape[0], a.shape[1], b.shape[2], a.shape[2])
+    return (
+        shape in _SQUARE_PERSISTENT_BM256_BN256_BK64_S3_SHAPES
+        # The vendor WS path is faster for this one BF16 square shape on S5000.
+        and not (shape == (16, 1024, 1024, 1024) and a.dtype == torch.bfloat16)
+        and a.dtype in (torch.float16, torch.bfloat16)
+        and a.dtype == b.dtype
+        and a.is_contiguous()
+        and b.is_contiguous()
+        and _fast_output_eligible(a, b, out)
+    )
+
+
+def _square_fp32_path_eligible(a, b, out):
+    return (
+        (a.shape[0], a.shape[1], b.shape[2], a.shape[2])
+        in _SQUARE_FP32_BM64_BN64_BK32_SHAPES
+        and a.dtype == b.dtype == torch.float32
+        and a.is_contiguous()
+        and b.is_contiguous()
+        and _fast_output_eligible(a, b, out)
+    )
+
+
+def _square_small_path_eligible(a, b, out):
+    return (
+        (a.shape[0], a.shape[1], b.shape[2], a.shape[2])
+        == _SQUARE_DIRECT_BM64_BN64_BK64_SHAPE
+        and a.dtype in (torch.float16, torch.bfloat16)
+        and a.dtype == b.dtype
+        and a.is_contiguous()
+        and b.is_contiguous()
+        and _fast_output_eligible(a, b, out)
+    )
+
+
+def _try_direct_tiled_bmm(a, b, out):
+    path = direct_tiled.dispatch_path(a, b)
+    if path is None or (
+        out is not None and not direct_tiled.output_eligible(out, a, b)
+    ):
+        return None
+    out = _new_fast_output(a, b, out)
+    with torch_device_fn.device(a.device):
+        direct_tiled.launch(path, a, b, out)
+    return out
+
+
+def _try_bmm_fast_path(a, b, out=None):
+    """Run a specialized path or return ``None`` for vendor BMM."""
+
+    direct_tiled_out = _try_direct_tiled_bmm(a, b, out)
+    if direct_tiled_out is not None:
+        return direct_tiled_out
+    if not _BMM_TLE_ON:
+        return None
+
+    if _square_small_path_eligible(a, b, out):
+        out = _new_fast_output(a, b, out)
+        return square_kernels.bmm_bm64_bn64_bk64_tiled_ieee_out(a, b, out)
+    if _square_fp32_path_eligible(a, b, out):
+        out = _new_fast_output(a, b, out)
+        return square_kernels.bmm_bm64_bn64_bk32_tiled_tf32x3_out(a, b, out)
+    if _square_persistent_path_eligible(a, b, out):
+        out = _new_fast_output(a, b, out)
+        return square_kernels.bmm_bm256_bn256_bk64_s3_batch_persistent_ws_out(a, b, out)
+    if _small_m_path_eligible(a, b, out):
+        out = _new_fast_output(a, b, out)
+        return small_m.bmm_bm64_bn64_bk64_s2_small_m_ws_out(a, b, out)
+    if _contiguous_bf16_path_eligible(
+        a, b, out, _PERSISTENT_BM256_BN256_BK64_S3_GROUP2_UNROLL2_SHAPE
+    ):
+        out = _new_fast_output(a, b, out)
+        persistent_ws.bmm_bm256_bn256_bk64_s3_persistent_ws_out(
+            a[0], b[0], out[0], group_m=2, unroll_k=2
+        )
+        return out
+    if _contiguous_bf16_path_eligible(
+        a, b, out, _PERSISTENT_BM256_BN256_BK64_S3_GROUP4_UNROLL1_SHAPE
+    ):
+        out = _new_fast_output(a, b, out)
+        persistent_ws.bmm_bm256_bn256_bk64_s3_persistent_ws_out(
+            a[0], b[0], out[0], group_m=4, unroll_k=1
+        )
+        return out
+    if _contiguous_bf16_path_eligible(
+        a, b, out, _EXPLICIT_BARRIER_BM256_BN256_BK64_S2_COOP_M4_SHAPE
+    ):
+        out = _new_fast_output(a, b, out)
+        return explicit_barrier_ws.bmm_bm256_bn256_bk64_s2_coop_m4_out(a, b, out)
+    if _contiguous_bf16_path_eligible(
+        a, b, out, _SPLIT_M_BM384_BN256_BK32_S3_COOP_M2_SHAPE
+    ):
+        out = _new_fast_output(a, b, out)
+        cooperative_split_m.bmm_bm384_bn256_bk32_s3_coop_m2_out(a[0], b[0], out[0])
+        return out
+    if _contiguous_bf16_path_eligible(
+        a, b, out, _SPMC_BM256_BN320_BK64_S2_COOP_N2_SHAPE
+    ):
+        out = _new_fast_output(a, b, out)
+        cooperative_split_n_spmc.bmm_bm256_bn320_bk64_s2_coop_n2_spmc_out(
+            a[0], b[0], out[0]
+        )
+        return out
+    return None
+
+
+@matrix_contract(3, handle_empty=False)
 def bmm(a, b):
+    logger.debug("GEMS_MTHREADS BMM")
+    if torch.is_grad_enabled() and (a.requires_grad or b.requires_grad):
+        return _MThreadsBmmFunction.apply(a, b)
+    return _bmm_forward(a, b)
+
+
+class _MThreadsBmmFunction(BmmFunction):
+    @staticmethod
+    def forward(ctx, a, b):
+        out = _bmm_forward(a, b)
+        ctx.save_for_backward(a, b)
+        ctx.matrix_plan = matrix_plan(a, b, ctx.needs_input_grad)
+        return out
+
+
+def _bmm_forward(a, b):
     a_dtype = a.dtype
     batch, M, K = a.shape
-    _, _, N = b.shape
+    batch_b, K_b, N = b.shape
+    assert batch == batch_b, "Batch dim mismatch"
+    assert K == K_b, "K dim mismatch"
+    if batch == 0 or M == 0 or N == 0 or K == 0:
+        out = torch.empty((batch, M, N), dtype=a_dtype, device=a.device)
+        return _zero_bmm_output(out) if out.numel() else out
+    fast_out = _try_bmm_fast_path(a, b)
+    if fast_out is not None:
+        return fast_out
     if is_bmm_ws_compatible(a, b, M, N, K):
         return bmm_sqmma_ws(a, b, batch, M, N, K)
     elif is_sqmma_compatible(a, b, N, K) and M >= 128:
@@ -638,13 +907,23 @@ def bmm(a, b):
         return bmm_fma(a, b)
 
 
-def bmm_out(a, b, *, out):
+@matrix_contract(3, out=True, contiguous_out=True, handle_empty=False)
+def bmm_out(a, b, out):
     logger.debug("GEMS_MTHREADS BMM_OUT")
     batch, M, K = a.shape
-    _, _, N = b.shape
+    batch_b, K_b, N = b.shape
+    assert batch == batch_b, "Batch dim mismatch"
+    assert K == K_b, "K dim mismatch"
     assert (
         out.shape == (batch, M, N) and out.dtype == a.dtype
     ), "Incompatible output shape or dtype for bmm.out"
+    if out.numel() == 0:
+        return out
+    if K == 0:
+        return _zero_bmm_output(out)
+    fast_out = _try_bmm_fast_path(a, b, out)
+    if fast_out is not None:
+        return fast_out
     # All three specialized kernels store straight into a row-major buffer of
     # the operand dtype, so a contiguous `out` can be the destination itself
     # instead of paying for a temporary result plus a full-tensor copy.
@@ -655,5 +934,5 @@ def bmm_out(a, b, *, out):
             if is_sqmma_compatible(a, b, N, K) and M >= 128:
                 return bmm_sqmma(a, b, a.dtype, batch, M, N, K, C=out)
             return bmm_fma(a, b, C=out)
-    out.copy_(bmm(a, b))
+    out.copy_(_bmm_forward(a, b))
     return out

@@ -5,6 +5,7 @@ import flag_gems
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
+from .accuracy_utils import _SKIP_FP64
 
 if cfg.QUICK_MODE:
     FLOAT_DTYPES = [torch.float32]
@@ -30,7 +31,17 @@ def test_nanmean(shape, dtype):
     inp = _nan_input(shape, dtype, flag_gems.device)
     ref_inp = utils.to_reference(inp, True)
 
-    ref_out = torch.nanmean(ref_inp)
+    if (
+        flag_gems.vendor_name == "mthreads"
+        and ref_inp.device.type != "cpu"
+        and dtype == torch.float16
+        and shape == (200, 40999, 3)
+    ):
+        # At this size native MUSA FP16 overflows or rounds the sum/count
+        # before division. Keep the original FP16 input and output.
+        ref_out = torch.nanmean(ref_inp, dtype=torch.float32).to(dtype)
+    else:
+        ref_out = torch.nanmean(ref_inp)
     res_out = flag_gems.nanmean(inp)
 
     utils.gems_assert_close(
@@ -115,9 +126,17 @@ def test_nanmean_edge():
 
     # all NaN in a row -> result is NaN
     x = torch.full((5, 5), float("nan"), device=device)
-    ref_out = torch.nanmean(x, dim=1)
+    # torch_gcu segfaults inside aten::nanmean as soon as a reduction window is
+    # entirely NaN, so the reference for that check is evaluated on the host for
+    # enflame and stays on the device for every other vendor.
     res = flag_gems.nanmean(x, dim=1)
-    torch.testing.assert_close(res, ref_out, equal_nan=True)
+    if flag_gems.vendor_name == "enflame":
+        torch.testing.assert_close(
+            res.cpu(), torch.nanmean(x.cpu(), dim=1), equal_nan=True
+        )
+    else:
+        ref_out = torch.nanmean(x, dim=1)
+        torch.testing.assert_close(res, ref_out, equal_nan=True)
 
     # no NaN present -> equals mean
     x = torch.randn((4, 8), device=device)
@@ -129,10 +148,21 @@ def test_nanmean_edge():
 
 @pytest.mark.nanmean
 def test_nanmean_empty_and_dtype():
+    if flag_gems.vendor_name == "ascend" and not utils.TO_CPU:
+        pytest.skip("Ascend native nanmean does not support FP64 output")
     inp = torch.empty((2, 0, 3), device=flag_gems.device)
     result = flag_gems.nanmean(inp, dim=1, keepdim=True, dtype=torch.float64)
-    reference = torch.nanmean(inp, dim=1, keepdim=True, dtype=torch.float64)
-    torch.testing.assert_close(result, reference, equal_nan=True)
+    assert result.device == inp.device
+    use_cpu_reference = flag_gems.vendor_name == "mthreads"
+    ref_inp = inp.cpu() if use_cpu_reference else utils.to_reference(inp)
+    reference = torch.nanmean(ref_inp, dim=1, keepdim=True, dtype=torch.float64)
+    assert result.dtype == reference.dtype == torch.float64
+    assert result.shape == reference.shape
+    torch.testing.assert_close(
+        result.cpu() if use_cpu_reference else result.cpu(),
+        reference.cpu(),
+        equal_nan=True,
+    )
 
 
 @pytest.mark.nanmean
@@ -156,16 +186,32 @@ def test_nanmean_zero_sized_free_dimensions(shape, dim, keepdim):
 
 
 @pytest.mark.nanmean
-@pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128])
+@pytest.mark.parametrize(
+    "dtype", [torch.complex64, pytest.param(torch.complex128, marks=_SKIP_FP64)]
+)
+@pytest.mark.skipif(
+    utils.TO_CPU or flag_gems.vendor_name in ("ascend", "enflame"),
+    reason="CPU/Ascend/Enflame native nanmean does not support complex output dtypes",
+)
 def test_nanmean_real_input_complex_output(dtype):
     if dtype == torch.complex128 and not utils.fp64_is_supported:
         pytest.skip("FP64 is not supported")
     inp = _nan_input((7, 11), torch.float32, flag_gems.device)
-    reference = torch.nanmean(inp.clone(), dim=1, dtype=dtype)
+    use_cpu_reference = flag_gems.vendor_name == "mthreads"
+    if use_cpu_reference:
+        real = inp.cpu()
+        sum_dtype = torch.float64 if dtype == torch.complex128 else torch.float32
+        total = torch.nansum(real, dim=1, dtype=sum_dtype).to(dtype)
+        reference = total / (~real.isnan()).sum(dim=1)
+    else:
+        reference = torch.nanmean(inp.clone(), dim=1, dtype=dtype)
 
     result = flag_gems.nanmean(inp, dim=1, dtype=dtype)
 
     assert result.dtype == dtype
+    if use_cpu_reference:
+        assert result.device == inp.device
+        result = result.cpu()
     torch.testing.assert_close(result, reference, equal_nan=True)
 
 
@@ -199,7 +245,7 @@ def test_nanmean_invalid_dims():
     inp = torch.randn((2, 3), device=flag_gems.device)
     with pytest.raises(RuntimeError, match="appears multiple times"):
         flag_gems.nanmean(inp, dim=(0, -2))
-    with pytest.raises(IndexError, match="Dimension out of range"):
+    with pytest.raises((IndexError, RuntimeError), match="Dimension out of range"):
         flag_gems.nanmean(inp, dim=2)
 
 
@@ -270,16 +316,29 @@ def test_nanmean_out_rejects_device_mismatch():
 
 
 @pytest.mark.nanmean
-def test_nanmean_complex_and_autograd():
+@pytest.mark.skipif(
+    utils.TO_CPU or flag_gems.vendor_name in ("ascend", "enflame"),
+    reason="CPU/Ascend/Enflame native nanmean does not support complex inputs",
+)
+def test_nanmean_complex_input():
     inp = torch.tensor(
         [complex(float("nan"), 1), complex(2, float("nan")), 3 + 4j],
         dtype=torch.complex64,
         device=flag_gems.device,
     )
-    torch.testing.assert_close(
-        flag_gems.nanmean(inp), torch.nanmean(inp), equal_nan=True
-    )
+    result = flag_gems.nanmean(inp)
+    if flag_gems.vendor_name == "mthreads":
+        # Only 3+4j has no NaN component in this fixture.
+        reference = torch.tensor(3 + 4j, dtype=inp.dtype, device="cpu")
+        assert result.device == inp.device
+        result = result.cpu()
+    else:
+        reference = torch.nanmean(inp)
+    torch.testing.assert_close(result, reference, equal_nan=True)
 
+
+@pytest.mark.nanmean
+def test_nanmean_complex_and_autograd():
     grad_inp = torch.tensor(
         [1.0, float("nan"), 3.0], device=flag_gems.device, requires_grad=True
     )
@@ -320,17 +379,29 @@ def test_nanmean_out_rejects_autograd():
 
 @pytest.mark.nanmean
 @pytest.mark.skipif(
-    cfg.TO_CPU, reason="native CPU nanmean does not support complex inputs"
+    cfg.TO_CPU or flag_gems.vendor_name == "ascend",
+    reason="CPU/Ascend native nanmean does not support complex inputs",
 )
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
+)
 def test_nanmean_complex_input_real_dtype(dtype):
     inp = torch.tensor(
         [2 + complex(0, float("nan")), 3 + 4j, complex(float("nan"), 1)],
         dtype=torch.complex64,
         device=flag_gems.device,
     )
-    reference = torch.nanmean(utils.to_reference(inp), dtype=dtype)
+    use_cpu_reference = flag_gems.vendor_name == "mthreads"
+    if use_cpu_reference:
+        # ATen counts non-NaN complex samples, independently of the sum dtype.
+        source = inp.cpu()
+        reference = torch.nansum(source.real, dtype=dtype) / (~source.isnan()).sum()
+    else:
+        reference = torch.nanmean(utils.to_reference(inp), dtype=dtype)
     result = flag_gems.nanmean(inp, dtype=dtype)
+    if use_cpu_reference:
+        assert result.device == inp.device
+        result = result.cpu()
     utils.gems_assert_close(result, reference, dtype, equal_nan=True)
 
 
@@ -347,4 +418,5 @@ def test_nanmean_backward_dim(keepdim):
     reference.backward(utils.to_reference(grad))
 
     utils.gems_assert_close(result, reference, torch.float32, equal_nan=True)
-    utils.gems_assert_close(inp.grad, ref_inp.grad, torch.float32)
+    # A randomly all-NaN slice has undefined (NaN) gradients on both sides.
+    utils.gems_assert_close(inp.grad, ref_inp.grad, torch.float32, equal_nan=True)

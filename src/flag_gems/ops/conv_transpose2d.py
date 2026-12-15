@@ -26,16 +26,15 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems import runtime
 from flag_gems.utils import libentry
+from flag_gems.utils.dot_precision import dot_input_precision
 
 logger = logging.getLogger(__name__)
 
-# The AMD backend rejects tf32x3 (it only accepts ieee/bf16x3/bf16x6), so fall
-# back to full-precision ieee there; every other backend keeps tf32x3.
-_DOT_PRECISION = tl.constexpr(
-    "ieee" if runtime.device.vendor_name == "amd" else "tf32x3"
-)
+# Some backends reject tf32x3 (AMD only accepts ieee/bf16x3/bf16x6; Hygon and
+# Enflame only accept ieee), so fall back to full-precision ieee where the
+# backend does not implement it; the rest keep tf32x3.
+_DOT_PRECISION = tl.constexpr(dot_input_precision("tf32x3"))
 
 _TRITON_DIRECT_LOWP_DTYPES = (torch.float16, torch.bfloat16)
 
@@ -1915,6 +1914,13 @@ def _conv_transpose2d_residue(
         num_warps = 8
     if stride_h * stride_w >= 4 and input.dtype is not torch.float32:
         block_nhw = 128
+        num_warps = 8
+
+    # Workaround for Triton compiler bug: when the output spatial size is
+    # degenerate (e.g. output_width==1 from a 1-D convolution unsqueezed to
+    # 2-D), BLOCK_NHW=64 with num_warps=4 triggers an illegal shared-memory
+    # access inside tl.dot.  Bumping to 8 warps avoids the mis-compilation.
+    if (output_height <= 1 or output_width <= 1) and num_warps < 8:
         num_warps = 8
 
     compact_height = triton.cdiv(output_height, stride_h)

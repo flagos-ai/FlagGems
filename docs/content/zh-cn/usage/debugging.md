@@ -19,10 +19,6 @@ weight: 45
  limitations under the License.
  -->
 
-
-<!--
-# Enable Debug Logging
--->
 # 调试与调用日志追踪
 
 为了方便算子开发、执行路径排查以及性能 Profiling 分析，*FlagGems* 在 `enable()` 和 `only_enable()` 接口中提供了算子调用追踪参数：
@@ -52,7 +48,7 @@ $ cat ./gems_debug.log
 [DEBUG] flag_gems.ops.fill: GEMS FILL_SCALAR_
 [DEBUG] flag_gems.ops.fill: GEMS FILL_SCALAR_
 [DEBUG] flag_gems.ops.mm: GEMS MM
-[DEBUG] flag_gems.fused.reshape_and_cache: GEMS RESHAPE_AND_CACHE
+[DEBUG] flag_gems.deprecated.reshape_and_cache: GEMS RESHAPE_AND_CACHE
 ```
 
 > [!WARNING]
