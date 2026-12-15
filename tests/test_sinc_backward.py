@@ -22,7 +22,7 @@ from flag_gems.runtime import torch_device_fn
 
 from . import accuracy_utils as utils
 
-DTYPES = list(dict.fromkeys([*utils.FLOAT_DTYPES, torch.float64]))
+DTYPES = utils.ALL_FLOAT_DTYPES
 TOL = {
     torch.float16: (0.002, 0.0005),
     torch.bfloat16: (0.016, 0.003),
@@ -248,3 +248,39 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.sinc_backward
+@pytest.mark.parametrize("dtype", utils.ALL_FLOAT_DTYPES)
+@pytest.mark.parametrize("strided", [False, True])
+def test_sinc_double_backward(dtype, strided):
+    x = torch.tensor(
+        [0.0, 1e-5, 1e-3, -0.75, -0.25, 0.25, 0.75, 1.0],
+        device=flag_gems.device,
+        dtype=dtype,
+    )
+    if strided:
+        x = torch.stack([x, x], dim=1)[:, 1]
+
+    def evaluate(fn):
+        a = x.detach().requires_grad_()
+        g = torch.full_like(a, 0.7, requires_grad=True)
+        first = torch.autograd.grad(fn(a), a, g, create_graph=True)[0]
+        return torch.autograd.grad(first, (a, g), torch.ones_like(first))
+
+    for got, want in zip(evaluate(flag_gems.sinc), evaluate(torch.sinc)):
+        utils.gems_assert_close(got, utils.to_reference(want), dtype, equal_nan=True)
+
+
+@pytest.mark.sinc_backward
+def test_sinc_half_large_input():
+    x = torch.tensor(
+        [-300.0, 144.0, 256.0, 270.0, 300.0],
+        device=flag_gems.device,
+        dtype=torch.float16,
+        requires_grad=True,
+    )
+    ref = x.detach().float().requires_grad_()
+    actual = torch.autograd.grad(flag_gems.sinc(x), x, torch.ones_like(x))[0]
+    expected = torch.autograd.grad(torch.sinc(ref), ref, torch.ones_like(ref))[0]
+    utils.gems_assert_close(actual, utils.to_reference(expected.half()), x.dtype)

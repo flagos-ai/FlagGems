@@ -20422,7 +20422,7 @@ ops:
   stages:
   - alpha: '5.4'
 - id: sinc_backward
-  description: First-order backward of sinc, using saved forward state.
+  description: Backward of sinc with double backward support.
   for:
   - sinc
   labels:
@@ -20431,7 +20431,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: 5.6.0
 - id: sinh
   description: 'Computes the hyperbolic sine (e^x - e^{-x}) / 2 element-wise.
 

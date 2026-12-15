@@ -30,7 +30,7 @@ sub_rn = tl_extra_shim.sub_rn
 div_rn = tl_extra_shim.div_rn
 
 
-def _run(kernel, grad, saved, *params, out=None):
+def _run(kernel, grad, saved, out=None):
     if grad.dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
         raise RuntimeError("backward requires a real floating gradient")
     if saved.dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
@@ -39,7 +39,7 @@ def _run(kernel, grad, saved, *params, out=None):
         raise RuntimeError("gradient and saved tensor must be on the same device")
     if torch_device_fn.current_device() != saved.device.index:
         with torch_device_fn.device(saved.device):
-            return _run(kernel, grad, saved, *params, out=out)
+            return _run(kernel, grad, saved, out=out)
     if (
         grad.shape == saved.shape
         and grad.is_contiguous()
@@ -55,27 +55,22 @@ def _run(kernel, grad, saved, *params, out=None):
         )
         n = target.numel()
         if n:
-            first = params[0] if params else 0.0
-            second = params[1] if len(params) > 1 else 0.0
             _pointwise_flat[triton.cdiv(n, 1024),](
                 grad,
                 saved,
                 target,
                 n,
-                "sinc",
-                first,
-                second,
                 1024,
                 enable_fp_fusion=False,
             )
         return target
     if out is None:
-        return kernel(grad, saved, *params)
-    return kernel(grad, saved, *params, out0=out)
+        return kernel(grad, saved)
+    return kernel(grad, saved, out0=out)
 
 
 @triton.jit
-def _sinc_value(grad_output, self):
+def _sinc_value(grad_output, self, MIXED: tl.constexpr = False):
     DTYPE: tl.constexpr = self.dtype
     XTYPE: tl.constexpr = tl.float64 if DTYPE == tl.float64 else tl.float32
     pi = tl.full((), 3.141592653589793, XTYPE)
@@ -89,6 +84,16 @@ def _sinc_value(grad_output, self):
     numerator = sub_rn(product.to(XTYPE), sine.to(XTYPE)).to(DTYPE)
     quotient = div_rn(numerator.to(XTYPE), denominator.to(XTYPE)).to(DTYPE)
     result = mul_rn(grad_output.to(XTYPE), quotient.to(XTYPE))
+    # Preserve native rounding near zero. Widen before pi*x*x can overflow half.
+    if DTYPE == tl.float16:
+        px = mul_rn(x, pi)
+        wide = div_rn(sub_rn(mul_rn(px, cos(px)), sin(px)), mul_rn(mul_rn(x, x), pi))
+        result = tl.where(
+            tl.abs(x) >= 144.0, mul_rn(grad_output.to(XTYPE), wide), result
+        )
+    if MIXED:
+        # Differentiating the native masked product still evaluates 0 * (0/0).
+        return tl.where(denominator == 0, float("nan"), result)
     return tl.where(denominator == 0, 0, result)
 
 
@@ -102,26 +107,85 @@ def sinc_backward(grad_output, self):
     return _run(_sinc_backward_kernel, grad_output, self)
 
 
-class PointwiseBackwardFunction(torch.autograd.Function):
+@triton.jit
+def _second(g, x, h, D: tl.constexpr):
+    # Differentiate the quotient in the same order as the native VJP.
+    T: tl.constexpr = tl.float64 if D == tl.float64 else tl.float32
+    pi = tl.full((), 3.141592653589793, T)
+    a = x.to(T)
+    px = mul_rn(a, pi).to(D).to(T)
+    den = mul_rn(mul_rn(a, a).to(D).to(T), pi).to(D).to(T)
+    c = cos(px).to(D).to(T)
+    s = sin(px).to(D).to(T)
+    num = sub_rn(mul_rn(px, c).to(D).to(T), s).to(D).to(T)
+    up = mul_rn(tl.where(den == 0, 0.0, h.to(T)), g.to(T)).to(D).to(T)
+    dn = div_rn(up, den).to(D).to(T)
+    dd = mul_rn(-up, div_rn(div_rn(num, den).to(D).to(T), den).to(D).to(T)).to(D).to(T)
+    dpx = (
+        sub_rn(
+            mul_rn(dn, c).to(D).to(T), mul_rn(mul_rn(dn, px).to(D).to(T), s).to(D).to(T)
+        )
+        .to(D)
+        .to(T)
+    )
+    dpx = sub_rn(dpx, mul_rn(dn, c).to(D).to(T)).to(D).to(T)
+    dx = mul_rn(mul_rn(dd, pi).to(D).to(T), a).to(D).to(T)
+    return (dx + dx).to(D).to(T) + mul_rn(dpx, pi).to(D).to(T)
+
+
+@pointwise_dynamic(promotion_methods=[(0, 1, 2, "DEFAULT")])
+@triton.jit
+def _sinc_double_backward(g, x, h):
+    result = _second(g, x, h, x.dtype)
+    if x.dtype == tl.float16:
+        result = tl.where(
+            tl.abs(x.to(tl.float32)) >= 144.0, _second(g, x, h, tl.float32), result
+        )
+    return result
+
+
+@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
+@triton.jit
+def _sinc_mixed_backward(h, x):
+    return _sinc_value(h, x, True)
+
+
+class _SincGradient(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, grad, x):
+        ctx.save_for_backward(grad, x)
+        return sinc_backward(grad, x)
 
     @staticmethod
-    def forward(ctx, x, op, raw, params):
+    def backward(ctx, incoming):
+        grad, x = ctx.saved_tensors
+        dg = _sinc_mixed_backward(incoming, x) if ctx.needs_input_grad[0] else None
+        dx = (
+            _sinc_double_backward(grad, x, incoming)
+            if ctx.needs_input_grad[1]
+            else None
+        )
+        return dg, dx
+
+
+class PointwiseBackwardFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, raw):
         ctx.save_for_backward(x)
-        ctx.op, ctx.params = ("sinc", params)
-        return raw(x, *params)
+        return raw(x)
 
     @staticmethod
     def backward(ctx, grad):
-        if torch.is_grad_enabled():
-            return _once_backward(ctx, grad)
         (x,) = ctx.saved_tensors
-        return (sinc_backward(grad, x, *ctx.params), None, None, None)
+        if torch.is_grad_enabled():
+            return _SincGradient.apply(grad, x), None
+        return sinc_backward(grad, x), None
 
 
-def pointwise_autograd(x, op, raw, *params):
+def pointwise_autograd(x, raw):
     if torch.is_grad_enabled() and x.requires_grad:
-        return PointwiseBackwardFunction.apply(x, "sinc", raw, params)
-    return raw(x, *params)
+        return PointwiseBackwardFunction.apply(x, raw)
+    return raw(x)
 
 
 @triton.jit
@@ -130,9 +194,6 @@ def _pointwise_flat(
     X,
     O,
     N: tl.constexpr,
-    OP: tl.constexpr,
-    P0: tl.constexpr,
-    P1: tl.constexpr,
     B: tl.constexpr,
 ):
     i = tl.program_id(0) * B + tl.arange(0, B)
@@ -143,23 +204,21 @@ def _pointwise_flat(
     tl.store(O + i, value, live)
 
 
-@torch.autograd.function.once_differentiable
-def _once_backward(ctx, grad):
-    return PointwiseBackwardFunction.backward(ctx, grad)
-
-
 logger = logging.getLogger(__name__)
 
 
 @pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
 @triton.jit
 def sinc_func(x):
-    px = math.pi * x.to(tl.float32)
-    return tl.where(x == 0.0, 1.0, tl.sin(px) / px)
+    dtype: tl.constexpr = tl.float64 if x.dtype == tl.float64 else tl.float32
+    px = math.pi * x.to(dtype)
+    value = sin(px) if x.dtype == tl.float64 else tl.sin(px)
+    return tl.where(x == 0.0, 1.0, value / px)
 
 
 def sinc(A):
-    return pointwise_autograd(A, "sinc", _sinc_forward_impl)
+    logger.debug("GEMS SINC")
+    return pointwise_autograd(A, _sinc_forward_impl)
 
 
 def sinc_(A):
@@ -169,8 +228,7 @@ def sinc_(A):
 
 
 def _sinc_forward_impl(A):
-    logger.debug("GEMS SINC")
     return sinc_func(A)
 
 
-__all__ = ["sinc", "sinc_backward"]
+__all__ = ["sinc", "sinc_", "sinc_backward"]
