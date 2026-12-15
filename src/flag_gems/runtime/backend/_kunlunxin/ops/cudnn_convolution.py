@@ -14,11 +14,17 @@
 
 import logging
 
+import torch
+
+from ._conv_flat import fast_conv_flat
+from ._conv_gemm import conv_nd_gemm
 from .conv1d import conv1d
 from .conv2d import conv2d
 from .conv3d import conv3d
 
 logger = logging.getLogger(__name__)
+
+_CONV_GEMM_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
 
 def _spatial_tuple(value, dimensions, name):
@@ -51,6 +57,28 @@ def cudnn_convolution(
     padding = _spatial_tuple(padding, dimensions, "padding")
     stride = _spatial_tuple(stride, dimensions, "stride")
     dilation = _spatial_tuple(dilation, dimensions, "dilation")
+
+    # The scalar-gather conv kernels are two to four orders of magnitude below
+    # the tuned GEMM on this backend, so route every supported float dtype
+    # through the patch-matrix GEMM path and keep the scalar kernels only as a
+    # fallback for shapes/dtypes that path cannot represent.
+    if (
+        input.dtype == weight.dtype
+        and input.dtype in _CONV_GEMM_DTYPES
+        and input.is_cuda
+        and weight.is_cuda
+    ):
+        out = fast_conv_flat(
+            input, weight, None, stride, padding, dilation, groups
+        )
+        if out is not None:
+            return out
+        out = conv_nd_gemm(
+            input, weight, None, stride, padding, dilation, groups
+        )
+        if out is not None:
+            return out
+
     if dimensions == 1:
         return conv1d(input, weight, None, stride, padding, dilation, groups)
     if dimensions == 2:

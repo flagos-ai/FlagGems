@@ -15,15 +15,14 @@
 import logging
 
 import torch
-import triton
-import triton.language as tl
 
-# from flag_gems import runtime
-from flag_gems.utils import libentry
-
+from ._conv_flat import fast_conv_flat
+from ._conv_gemm import conv_nd_gemm
 from .conv2d import conv2d_output_size
 
 logger = logging.getLogger(__name__)
+
+_CONV_GEMM_DTYPES = None
 
 
 def conv3d_output_size(
@@ -49,189 +48,10 @@ def conv3d_output_size(
     return conv2d_output_size(in_size, kernel_size, stride, padding, dilation)
 
 
-@libentry()
-# @triton.autotune(
-#     configs=runtime.get_tuned_config("conv3d_forward"),
-#     key=[
-#         "in_n",
-#         "weight_c",
-#         "input_depth",
-#         "input_height",
-#         "input_width",
-#         "out_c",
-#         "out_depth",
-#         "out_height",
-#         "out_width",
-#         "weight_depth",
-#         "weight_height",
-#         "weight_width",
-#         "stride_depth",
-#         "stride_height",
-#         "stride_width",
-#         "padding_depth",
-#         "padding_height",
-#         "padding_width",
-#         "groups",
-#     ],
-# )
-@triton.jit
-def conv3d_forward_kernel(
-    input_pointer,
-    weight_pointer,
-    output_pointer,
-    bias_pointer,
-    in_n,
-    input_depth,
-    input_height,
-    input_width,
-    out_c,
-    out_depth,
-    out_height,
-    out_width,
-    input_n_stride,
-    input_c_stride,
-    input_depth_stride,
-    input_height_stride,
-    input_width_stride,
-    weight_n_stride,
-    weight_c_stride,
-    weight_depth_stride,
-    weight_height_stride,
-    weight_width_stride,
-    output_n_stride,
-    output_c_stride,
-    output_depth_stride,
-    output_height_stride,
-    output_width_stride,
-    weight_c: tl.constexpr,
-    weight_depth: tl.constexpr,
-    weight_height: tl.constexpr,
-    weight_width: tl.constexpr,
-    stride_depth: tl.constexpr,
-    stride_height: tl.constexpr,
-    stride_width: tl.constexpr,
-    padding_depth: tl.constexpr,
-    padding_height: tl.constexpr,
-    padding_width: tl.constexpr,
-    dilation_depth: tl.constexpr,
-    dilation_height: tl.constexpr,
-    dilation_width: tl.constexpr,
-    groups: tl.constexpr,
-    BLOCK_NI_DO_HO_WO: tl.constexpr,
-    BLOCK_CI: tl.constexpr,
-    BLOCK_CO: tl.constexpr,
-):
-    pid_ni_do_ho_wo = tl.program_id(0)
-    pid_co = tl.program_id(1)
-    pid_group = tl.program_id(2)
-
-    # caculate in_n out_depth out_height out_weight value in kernel
-    ni_do_ho_wo_offset = pid_ni_do_ho_wo * BLOCK_NI_DO_HO_WO + tl.arange(
-        0, BLOCK_NI_DO_HO_WO
-    )
-    ni_do_ho_offset = ni_do_ho_wo_offset // out_width
-    ni_do_offset = ni_do_ho_offset // out_height
-    in_n_point_value = ni_do_offset // out_depth
-    output_depth_point_value = ni_do_offset % out_depth
-    output_height_point_value = ni_do_ho_offset % out_height
-    output_width_point_value = ni_do_ho_wo_offset % out_width
-
-    # Load the input and weight pointers. input and weight are of shape
-    # [in_n, groups, in_c, input_height, input_width] and [groups, out_c, in_c, weight_height, weight_width]
-    out_per_group_c = out_c // groups
-    output_c_offset = pid_co * BLOCK_CO + tl.arange(0, BLOCK_CO)
-    input_pointer += (
-        input_n_stride * in_n_point_value + input_c_stride * pid_group * weight_c
-    )[:, None]
-    weight_pointer += (
-        weight_n_stride * output_c_offset
-        + weight_n_stride * pid_group * out_per_group_c
-    )[None, :]
-
-    accum = tl.zeros((BLOCK_NI_DO_HO_WO, BLOCK_CO), dtype=tl.float32)
-    BLOCK_CI_COUNT = (weight_c + BLOCK_CI - 1) // BLOCK_CI
-    for dhwc in range(weight_depth * weight_height * weight_width * BLOCK_CI_COUNT):
-        c = (dhwc % BLOCK_CI_COUNT) * BLOCK_CI
-        dhw = dhwc // BLOCK_CI_COUNT
-        dh = dhw // weight_width
-        d = dh // weight_height
-        h = dh % weight_height
-        w = dhw % weight_width
-
-        input_c_offset = c + tl.arange(0, BLOCK_CI)
-        input_depth_offset = (
-            d * dilation_depth - padding_depth + stride_depth * output_depth_point_value
-        )
-        input_height_offset = (
-            h * dilation_height
-            - padding_height
-            + stride_height * output_height_point_value
-        )
-        input_width_offset = (
-            w * dilation_width - padding_width + stride_width * output_width_point_value
-        )
-
-        curr_input_pointer = (
-            input_pointer
-            + (input_c_stride * input_c_offset)[None, :]
-            + (input_depth_stride * input_depth_offset)[:, None]
-            + (input_height_stride * input_height_offset)[:, None]
-            + (input_width_stride * input_width_offset)[:, None]
-        )
-        curr_weight_pointer = (
-            weight_pointer
-            + (weight_c_stride * input_c_offset)[:, None]
-            + (weight_depth_stride * d)
-            + (weight_height_stride * h)
-            + (weight_width_stride * w)
-        )
-
-        input_mask = (
-            (in_n_point_value < in_n)[:, None]
-            & (input_c_offset < weight_c)[None, :]
-            & (0 <= input_depth_offset)[:, None]
-            & (input_depth_offset < input_depth)[:, None]
-            & (0 <= input_height_offset)[:, None]
-            & (input_height_offset < input_height)[:, None]
-            & (0 <= input_width_offset)[:, None]
-            & (input_width_offset < input_width)[:, None]
-        )
-        weight_mask = (input_c_offset < weight_c)[:, None] & (
-            output_c_offset < out_per_group_c
-        )[None, :]
-
-        input_block = tl.load(curr_input_pointer, mask=input_mask, other=0.0)
-        weight_block = tl.load(curr_weight_pointer, mask=weight_mask, other=0.0)
-
-        accum += tl.sum(input_block[:, :, None] * weight_block[None, :, :], axis=1)
-    bias_pointer += (pid_group[None] * out_per_group_c)[None, :] + output_c_offset[
-        None, :
-    ]
-    mask_bias = (output_c_offset < out_per_group_c)[None, :]
-    bias = tl.load(bias_pointer, mask=mask_bias, other=0.0).to(tl.float32)
-    accum += bias
-    output_pointer += (
-        (output_n_stride * in_n_point_value)[:, None]
-        + (output_c_stride * (pid_group * out_per_group_c + output_c_offset))[None, :]
-        + (output_depth_stride * output_depth_point_value)[:, None]
-        + (output_height_stride * output_height_point_value)[:, None]
-        + (output_width_stride * output_width_point_value)[:, None]
-    )
-    output_mask = (
-        (in_n_point_value < in_n)[:, None]
-        & (output_c_offset < out_per_group_c)[None, :]
-        & (output_depth_point_value < out_depth)[:, None]
-        & (output_height_point_value < out_height)[:, None]
-        & (output_width_point_value < out_width)[:, None]
-    )
-
-    tl.store(output_pointer, accum, mask=output_mask)
-
-
-# class Conv3d(torch.autograd.Function):
-#     @staticmethod
-#     def forward(ctx, input, weight, bias, stride, padding, dilation, groups):
-#         pass
+def _as_tuple3(value):
+    if isinstance(value, (list, tuple)):
+        return tuple(value)
+    return (value, value, value)
 
 
 def conv3d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
@@ -249,108 +69,49 @@ def conv3d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
         bias is None or weight.shape[0] == bias.shape[0]
     ), "Incompatible weights ({weight.shape}) and bias ({bias.shape}) shape"
 
-    if isinstance(stride, (list, tuple)):
-        stride_depth, stride_height, stride_width = stride
-    else:
-        stride_depth = stride_height = stride_width = stride
+    stride = _as_tuple3(stride)
+    padding = _as_tuple3(padding)
+    dilation = _as_tuple3(dilation)
 
-    if isinstance(padding, (list, tuple)):
-        padding_depth, padding_height, padding_width = padding
-    else:
-        padding_depth = padding_height = padding_width = padding
+    # Patch-matrix x weight-matrix GEMM: the tuned Gems GEMM is orders of
+    # magnitude faster than the scalar-gather 3D kernel on this backend.
+    if input.dtype == weight.dtype and input.is_cuda and weight.is_cuda:
+        out = fast_conv_flat(
+            input, weight, bias, stride, padding, dilation, groups
+        )
+        if out is not None:
+            return out
+        if bias is not None and input.dtype in (torch.float16, torch.bfloat16):
+            # Accumulate bias in fp32 before the single cast back to the
+            # low-precision dtype so the result matches a full-precision
+            # reference (conv_nd_gemm adds bias after rounding its output).
+            out = conv_nd_gemm(
+                input.float(),
+                weight.float(),
+                bias.float(),
+                stride,
+                padding,
+                dilation,
+                groups,
+            )
+            if out is not None:
+                return out.to(input.dtype)
+        out = conv_nd_gemm(
+            input, weight, bias, stride, padding, dilation, groups
+        )
+        if out is not None:
+            return out
 
-    if isinstance(dilation, (list, tuple)):
-        dilation_depth, dilation_height, dilation_width = dilation
-    else:
-        dilation_depth = dilation_height = dilation_width = dilation
+    # Anything the GEMM path cannot represent (e.g. fp64) keeps the generic
+    # implementation.
+    from flag_gems.ops.conv3d import conv3d as _generic_conv3d
 
-    in_n, _, input_depth, input_height, input_width = input.shape
-    out_c, weight_c, weight_depth, weight_height, weight_width = weight.shape
-    out_depth = conv3d_output_size(
-        input_depth, weight_depth, stride_depth, padding_depth, dilation_depth
-    )
-
-    out_height = conv3d_output_size(
-        input_height, weight_height, stride_height, padding_height, dilation_height
-    )
-    out_width = conv3d_output_size(
-        input_width, weight_width, stride_width, padding_width, dilation_width
-    )
-
-    output_dtype = input.dtype
-
-    # For float16 inputs, promote to float32 for computation to prevent overflow
-    # Same issue as conv2d: float16 max value ~65504, 3D convolution with large
-    # channels/kernels easily overflows causing NaN propagation
-    use_fp32_compute = input.dtype == torch.float16
-    if use_fp32_compute:
-        input = input.to(torch.float32)
-        weight = weight.to(torch.float32)
-        if bias is not None:
-            bias = bias.to(torch.float32)
-        compute_dtype = torch.float32
-    else:
-        compute_dtype = output_dtype
-
-    output = torch.empty(
-        (in_n, out_c, out_depth, out_height, out_width),
-        device=input.device,
-        dtype=compute_dtype,
-    )
-
-    # BLOCK_NI_HO_WO along the in_n, out_height, and out_width dimensions,
-    # BLOCK_CO along the out_c,
-    # one group per cat
-    grid = lambda META: (
-        triton.cdiv(
-            in_n * out_depth * out_height * out_width, META["BLOCK_NI_DO_HO_WO"]
-        ),
-        triton.cdiv(out_c // groups, META["BLOCK_CO"]),
-        groups,
-    )
-
-    if bias is None:
-        bias_pointer = torch.zeros(out_c, device=input.device, dtype=torch.float)
-    else:
-        bias_pointer = bias.to(torch.float)
-
-    conv3d_forward_kernel[grid](
+    return _generic_conv3d(
         input,
         weight,
-        output,
-        bias_pointer,
-        in_n,
-        input_depth,
-        input_height,
-        input_width,
-        out_c,
-        out_depth,
-        out_height,
-        out_width,
-        *input.stride(),
-        *weight.stride(),
-        *output.stride(),
-        weight_c,
-        weight_depth,
-        weight_height,
-        weight_width,
-        stride_depth,
-        stride_height,
-        stride_width,
-        padding_depth,
-        padding_height,
-        padding_width,
-        dilation_depth,
-        dilation_height,
-        dilation_width,
+        bias=bias,
+        stride=stride,
+        padding=padding,
+        dilation=dilation,
         groups=groups,
-        BLOCK_NI_DO_HO_WO=32,
-        BLOCK_CI=32,
-        BLOCK_CO=32,
     )
-
-    # Convert back to original dtype if we promoted to fp32
-    if use_fp32_compute:
-        output = output.to(output_dtype)
-
-    return output
