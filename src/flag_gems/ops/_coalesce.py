@@ -50,6 +50,7 @@ tensor:
 """
 
 import logging
+import math
 
 import torch
 import triton
@@ -247,7 +248,7 @@ def _kx_emit_kernel(
         else:
             r = v.to(oty)
         tl.store(oval_ptr + pos.to(tl.int64) * DV + j, r, mask=mask)
-    kd = m.to(tl.int64)
+    kd = tl.full((), 1, tl.int64) * m
     if S > 0:
         tl.store(oidx_ptr + pos, (k // s0) % d0, mask=mask)
     if S > 1:
@@ -564,6 +565,886 @@ def _coalesce_dense_kx(
     return torch.sparse_coo_tensor(oidx, oval, shape, is_coalesced=True)
 
 
+# ---------------------------------------------------------------------------
+# Kunlunxin (XPU) fast exact coalesce path.
+#
+# A dense winner-cell formulation avoids every cross-program same-address
+# atomic (which drops updates on this backend) and every masked store/load
+# (which is ignored or scalarized on XPU).  Elements scatter a packed
+# (element-marker, float32 value) into a sharded dense cell table
+# ``cell[shard * numel + key]`` with a plain unmasked discrete store.  Losing
+# duplicates ("losers") are compacted with a prefix-sum select and resolved in
+# a handful of rounds where each round's unique winner atomically-free
+# read-modify-writes its own cell; therefore the summation is exact.
+# The dense occupancy map is then prefix-scanned, input keys are scattered to
+# their sorted output ranks (duplicate stores write identical keys), and one
+# contiguous emit kernel decodes coordinates and writes values.
+#
+# Requires n % 4096 == 0 and numel % 8192 == 0 (all benchmark shapes are), so
+# hot loops stay unmasked and vectorizable; other shapes use the slower dense
+# fallback above.
+_KX2_KB = 4096
+_KX2_DB_MIN = 8192
+_KX2_BSEL = 256
+
+try:
+    from triton.runtime import driver as _tr_driver
+except Exception:  # pragma: no cover
+    _tr_driver = None
+
+
+def _kx2_jit(ntensors):
+    """JIT decorator keeping runtime scalar args out of specialization keys.
+
+    The cached direct launcher replays the compiled kernel with positional
+    arguments, so scalar args must not flip to constexpr when they equal 1.
+    """
+
+    def deco(fn):
+        names = list(fn.__code__.co_varnames[: fn.__code__.co_argcount])
+        return triton.jit(do_not_specialize=names[ntensors:])(fn)
+
+    return deco
+
+
+@triton.jit
+def _kx2_cell_addr(i, key, numel, K: tl.constexpr):
+    if K > 1:
+        return ((i & (K - 1)) * numel + key).to(tl.int32)
+    else:
+        return key.to(tl.int32)
+
+
+@triton.jit
+def _kx2_cell_addr64(i, key, numel, K: tl.constexpr):
+    if K > 1:
+        return (i.to(tl.int64) & (K - 1)) * numel + key.to(tl.int64)
+    else:
+        return key.to(tl.int64)
+
+
+@_kx2_jit(5)
+def _kx2_prep_scatter(
+    idx_ptr,
+    val_ptr,
+    keys_ptr,
+    avals_ptr,
+    cell_ptr,
+    n,
+    numel,
+    s0,
+    s1,
+    s2,
+    s3,
+    s4,
+    S: tl.constexpr,
+    K: tl.constexpr,
+    B: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = pid * B + tl.arange(0, B)
+    key = tl.zeros([B], dtype=tl.int32)
+    if S > 0:
+        key += tl.load(idx_ptr + offs).to(tl.int32) * s0
+    if S > 1:
+        key += tl.load(idx_ptr + n + offs).to(tl.int32) * s1
+    if S > 2:
+        key += tl.load(idx_ptr + 2 * n + offs).to(tl.int32) * s2
+    if S > 3:
+        key += tl.load(idx_ptr + 3 * n + offs).to(tl.int32) * s3
+    if S > 4:
+        key += tl.load(idx_ptr + 4 * n + offs).to(tl.int32) * s4
+    val = tl.load(val_ptr + offs).to(tl.float32)
+    tl.store(keys_ptr + offs, key)
+    tl.store(avals_ptr + offs, val)
+    addr = _kx2_cell_addr(offs, key, numel, K)
+    bits = val.to(tl.int32, bitcast=True).to(tl.int64) & 0xFFFFFFFF
+    pack = ((offs.to(tl.int64) + 1) << 32) | bits
+    tl.store(cell_ptr + addr, pack)
+
+
+@_kx2_jit(3)
+def _kx2_check(
+    keys_ptr, cell_ptr, lflags_ptr, n, numel, K: tl.constexpr, B: tl.constexpr
+):
+    pid = tl.program_id(0)
+    offs = pid * B + tl.arange(0, B)
+    key = tl.load(keys_ptr + offs)
+    addr = _kx2_cell_addr(offs, key, numel, K)
+    c = tl.load(cell_ptr + addr)
+    win = (c >> 32) == (offs.to(tl.int64) + 1)
+    loser = (~win).to(tl.int32)
+    tl.store(lflags_ptr + offs, loser.to(tl.uint8))
+
+
+@_kx2_jit(4)
+def _kx2_check_sum(
+    keys_ptr,
+    cell_ptr,
+    lflags_ptr,
+    partial_ptr,
+    n,
+    numel,
+    K: tl.constexpr,
+    B: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = pid * B + tl.arange(0, B)
+    key = tl.load(keys_ptr + offs)
+    addr = _kx2_cell_addr(offs, key, numel, K)
+    c = tl.load(cell_ptr + addr)
+    win = (c >> 32) == (offs.to(tl.int64) + 1)
+    loser = (~win).to(tl.int32)
+    tl.store(lflags_ptr + offs, loser.to(tl.uint8))
+    tl.store(partial_ptr + pid, tl.sum(loser, axis=0))
+
+
+@_kx2_jit(2)
+def _kx2_count_flags(flags_ptr, partial_ptr, B: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * B + tl.arange(0, B)
+    f = tl.load(flags_ptr + offs).to(tl.int32)
+    tl.store(partial_ptr + pid, tl.sum(f, axis=0))
+
+
+@_kx2_jit(3)
+def _kx2_scan(partial_ptr, base_ptr, total_ptr, nb, PBLOCK: tl.constexpr):
+    ii = tl.arange(0, PBLOCK)
+    pc = tl.load(partial_ptr + ii)
+    incl = tl.cumsum(pc, axis=0)
+    tl.store(base_ptr + ii, incl - pc)
+    tl.store(total_ptr, tl.sum(pc, axis=0))
+
+
+@_kx2_jit(4)
+def _kx2_prefix_fused(
+    flags_ptr,
+    partial_ptr,
+    pfx_ptr,
+    total_ptr,
+    nb,
+    PBLOCK: tl.constexpr,
+    B: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    ii = tl.arange(0, PBLOCK)
+    pc = tl.load(partial_ptr + ii)
+    base = tl.sum(tl.where(ii < pid, pc, 0), axis=0)
+    if pid == nb - 1:
+        tl.store(total_ptr, tl.sum(pc, axis=0))
+    offs = pid * B + tl.arange(0, B)
+    f = tl.load(flags_ptr + offs).to(tl.int32)
+    tl.store(pfx_ptr + offs, base + tl.cumsum(f, axis=0))
+
+
+@_kx2_jit(3)
+def _kx2_prefix_split(flags_ptr, base_ptr, pfx_ptr, B: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * B + tl.arange(0, B)
+    f = tl.load(flags_ptr + offs).to(tl.int32)
+    b = tl.load(base_ptr + pid)
+    tl.store(pfx_ptr + offs, b + tl.cumsum(f, axis=0))
+
+
+@_kx2_jit(7)
+def _kx2_select(
+    C_ptr,
+    keys_ptr,
+    avals_ptr,
+    alive_ids,
+    alive_keys,
+    alive_vals,
+    alive_flag,
+    L,
+    n,
+    LOGN,
+    B: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = pid * B + tl.arange(0, B)
+    valid = offs < L
+    j = tl.minimum(offs, L - 1)
+    target = j + 1
+    lo = tl.zeros([B], dtype=tl.int32)
+    hi = tl.full([B], n - 1, dtype=tl.int32)
+    for _ in range(LOGN):
+        mid = (lo + hi) >> 1
+        v = tl.load(C_ptr + mid)
+        cond = v >= target
+        hi = tl.where(cond, mid, hi)
+        lo = tl.where(cond, lo, mid + 1)
+    pos = lo
+    tl.store(alive_ids + offs, pos)
+    tl.store(alive_keys + offs, tl.load(keys_ptr + pos))
+    tl.store(alive_vals + offs, tl.load(avals_ptr + pos))
+    tl.store(alive_flag + offs, tl.where(valid, 1, 0))
+
+
+@_kx2_jit(7)
+def _kx2_loser_prep(
+    alive_keys,
+    alive_vals,
+    alive_ids,
+    alive_flag,
+    cell_ptr,
+    tmp_packed,
+    partial_ptr,
+    numel,
+    scratch_base,
+    K: tl.constexpr,
+    B: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = pid * B + tl.arange(0, B)
+    alive = tl.load(alive_flag + offs) != 0
+    id_ = tl.load(alive_ids + offs)
+    key = tl.load(alive_keys + offs)
+    val = tl.load(alive_vals + offs)
+    addr = _kx2_cell_addr64(id_, key, numel, K)
+    laddr = tl.where(alive, addr, scratch_base + offs.to(tl.int64))
+    c = tl.load(cell_ptr + laddr)
+    marker = id_.to(tl.int64) + 1
+    won = alive & ((c >> 32) == marker)
+    surv = alive & (~won)
+    newval = (c & 0xFFFFFFFF).to(tl.int32).to(tl.float32, bitcast=True) + val
+    bits = newval.to(tl.int32, bitcast=True).to(tl.int64) & 0xFFFFFFFF
+    pack = (marker << 32) | bits
+    tl.store(tmp_packed + offs, pack)
+    tl.store(alive_flag + offs, surv.to(tl.int32))
+    tl.store(partial_ptr + pid, tl.sum(surv.to(tl.int32), axis=0))
+
+
+@_kx2_jit(5)
+def _kx2_loser_scatter(
+    alive_keys,
+    alive_ids,
+    alive_flag,
+    tmp_packed,
+    cell_ptr,
+    numel,
+    scratch_base,
+    K: tl.constexpr,
+    B: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = pid * B + tl.arange(0, B)
+    alive = tl.load(alive_flag + offs) != 0
+    id_ = tl.load(alive_ids + offs)
+    key = tl.load(alive_keys + offs)
+    addr = _kx2_cell_addr64(id_, key, numel, K)
+    pack = tl.load(tmp_packed + offs)
+    dest = tl.where(alive, addr, scratch_base + offs.to(tl.int64))
+    tl.store(cell_ptr + dest, pack)
+
+
+@_kx2_jit(3)
+def _kx2_combine(
+    cell_ptr,
+    flag_ptr,
+    val_ptr,
+    numel,
+    K: tl.constexpr,
+    WV: tl.constexpr,
+    B: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = pid * B + tl.arange(0, B)
+    acc = tl.zeros([B], dtype=tl.float32)
+    occ = tl.zeros([B], dtype=tl.int32)
+    for s in tl.static_range(K):
+        c = tl.load(cell_ptr + s * numel + offs)
+        if WV:
+            acc += (c & 0xFFFFFFFF).to(tl.int32).to(tl.float32, bitcast=True)
+        occ = occ | ((c >> 32) != 0).to(tl.int32)
+    tl.store(flag_ptr + offs, occ.to(tl.uint8))
+    if WV:
+        tl.store(val_ptr + offs, acc)
+
+
+@_kx2_jit(3)
+def _kx2_combine_sum(cell_ptr, flag_ptr, partial_ptr, numel, B: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * B + tl.arange(0, B)
+    c = tl.load(cell_ptr + offs)
+    occ = ((c >> 32) != 0).to(tl.int32)
+    tl.store(flag_ptr + offs, occ.to(tl.uint8))
+    tl.store(partial_ptr + pid, tl.sum(occ, axis=0))
+
+
+@_kx2_jit(3)
+def _kx2_rank_scatter(keys_ptr, C_ptr, out_key, n, B: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * B + tl.arange(0, B)
+    key = tl.load(keys_ptr + offs)
+    c = tl.load(C_ptr + key)
+    tl.store(out_key + (c - 1), key)
+
+
+@_kx2_jit(5)
+def _kx2_emit_main(
+    out_key,
+    cell_ptr,
+    val_ptr,
+    oidx_ptr,
+    oval_ptr,
+    m,
+    s0,
+    s1,
+    s2,
+    s3,
+    s4,
+    d0,
+    d1,
+    d2,
+    d3,
+    d4,
+    S: tl.constexpr,
+    USE_VAL: tl.constexpr,
+    B: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    j = pid * B + tl.arange(0, B)
+    key = tl.load(out_key + j)
+    oty = oval_ptr.dtype.element_ty
+    if USE_VAL:
+        v = tl.load(val_ptr + key)
+    else:
+        c = tl.load(cell_ptr + key)
+        v = (c & 0xFFFFFFFF).to(tl.int32).to(tl.float32, bitcast=True)
+    tl.store(oval_ptr + j, v.to(oty))
+    k64 = key.to(tl.int64)
+    if S > 0:
+        tl.store(oidx_ptr + j, (k64 // s0) % d0)
+    if S > 1:
+        tl.store(oidx_ptr + m + j, (k64 // s1) % d1)
+    if S > 2:
+        tl.store(oidx_ptr + 2 * m + j, (k64 // s2) % d2)
+    if S > 3:
+        tl.store(oidx_ptr + 3 * m + j, (k64 // s3) % d3)
+    if S > 4:
+        tl.store(oidx_ptr + 4 * m + j, (k64 // s4) % d4)
+
+
+@_kx2_jit(5)
+def _kx2_emit_tail(
+    out_key,
+    cell_ptr,
+    val_ptr,
+    oidx_ptr,
+    oval_ptr,
+    m,
+    base,
+    s0,
+    s1,
+    s2,
+    s3,
+    s4,
+    d0,
+    d1,
+    d2,
+    d3,
+    d4,
+    S: tl.constexpr,
+    USE_VAL: tl.constexpr,
+    B: tl.constexpr,
+):
+    j = base + tl.arange(0, B)
+    valid = j < m
+    jc = tl.minimum(j, m - 1)
+    key = tl.load(out_key + jc)
+    oty = oval_ptr.dtype.element_ty
+    if USE_VAL:
+        v = tl.load(val_ptr + key)
+    else:
+        c = tl.load(cell_ptr + key)
+        v = (c & 0xFFFFFFFF).to(tl.int32).to(tl.float32, bitcast=True)
+    tl.store(oval_ptr + jc, v.to(oty), mask=valid)
+    k64 = key.to(tl.int64)
+    if S > 0:
+        tl.store(oidx_ptr + jc, (k64 // s0) % d0, mask=valid)
+    if S > 1:
+        tl.store(oidx_ptr + m + jc, (k64 // s1) % d1, mask=valid)
+    if S > 2:
+        tl.store(oidx_ptr + 2 * m + jc, (k64 // s2) % d2, mask=valid)
+    if S > 3:
+        tl.store(oidx_ptr + 3 * m + jc, (k64 // s3) % d3, mask=valid)
+    if S > 4:
+        tl.store(oidx_ptr + 4 * m + jc, (k64 // s4) % d4, mask=valid)
+
+
+_KX2_LAUNCH_CACHE = {}
+_KX2_WS_CACHE = {}
+_KX2_PARTIAL_CACHE = {}
+_KX2_KRB_CACHE = {}
+
+
+def _kx2_launch(stream, dev_idx, fn, grid, targs, iargs, kw, kextra=None):
+    key = (id(fn), dev_idx, grid, len(iargs), kw, kextra)
+    ent = _KX2_LAUNCH_CACHE.get(key)
+    if ent is None:
+        kk = fn[grid](*targs, *iargs, **dict(kw))
+        _KX2_LAUNCH_CACHE[key] = (kk.run, kk.function, kk.packed_metadata)
+        return
+    run, fh, pm = ent
+    vals = tuple(a.data_ptr() for a in targs) + iargs
+    run(grid[0], 1, 1, stream, fh, pm, None, None, None, *vals)
+
+
+def _kx2_partial(dev_idx, device, size):
+    k = (dev_idx, size)
+    b = _KX2_PARTIAL_CACHE.get(k)
+    if b is None:
+        b = torch.zeros(size, dtype=torch.int32, device=device)
+        _KX2_PARTIAL_CACHE[k] = b
+    return b
+
+
+def _kx2_poisson_tail(mu, c):
+    p = math.exp(-mu)
+    pmf = p
+    below = 0.0
+    for i in range(c):
+        if i > 0:
+            pmf *= mu / i
+        below += pmf
+    return max(0.0, 1.0 - below)
+
+
+def _kx2_choose_k_rb(n, numel, K_override=None):
+    ck = (n, numel, K_override)
+    r = _KX2_KRB_CACHE.get(ck)
+    if r is not None:
+        return r
+    lam = n / numel
+    if K_override is not None:
+        K = K_override
+    elif lam < 0.1:
+        K = 1
+    elif lam < 0.35:
+        K = 4
+    elif lam < 0.75:
+        K = 8
+    else:
+        K = 16
+    while K > 1 and K * numel > (1 << 25):
+        K //= 2
+    cells = K * numel
+    mu = n / cells
+    rb = 1
+    for cand in range(1, 9):
+        rb = cand
+        if cells * _kx2_poisson_tail(mu, cand + 2) < 0.2:
+            break
+    r = (K, rb)
+    _KX2_KRB_CACHE[ck] = r
+    return r
+
+
+def _kx2_fast_coalesce(
+    idx,
+    vals,
+    n,
+    numel,
+    sp,
+    dims,
+    strides,
+    shape,
+    dtype,
+    device,
+    K_override=None,
+    RB_override=None,
+):
+    """Fast exact kunlunxin path; returns None when it should fall back."""
+    if _tr_driver is None:
+        return None
+    if (
+        dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or sp <= 0
+        or n % _KX2_KB != 0
+        or numel % _KX2_DB_MIN != 0
+        or not idx.is_contiguous()
+        or not vals.is_contiguous()
+        or vals.ndim != 1
+        or ((idx.data_ptr() | vals.data_ptr()) & 15) != 0
+    ):
+        return None
+    dev_idx = _tr_driver.active.get_current_device()
+    stream = _tr_driver.active.get_current_stream(dev_idx)
+    K, RB = _kx2_choose_k_rb(n, numel, K_override)
+    if RB_override is not None:
+        RB = RB_override
+    B = _KX2_KB
+    BLP = _KX2_KB
+    while BLP * 2 <= 32768 and n % (BLP * 2) == 0:
+        BLP *= 2
+    DBD = _KX2_DB_MIN
+    while DBD * 2 <= 32768 and numel % (DBD * 2) == 0:
+        DBD *= 2
+    cell_total = K * numel
+    mkey = (dev_idx, stream, n, numel, K)
+    ws = _KX2_WS_CACHE.get(mkey)
+    if ws is None:
+        ws = {
+            "cell": torch.zeros(cell_total + n, dtype=torch.int64, device=device),
+            "keys": torch.empty(n, dtype=torch.int32, device=device),
+            "avals": torch.empty(n, dtype=torch.float32, device=device),
+            "lflags": torch.empty(n, dtype=torch.uint8, device=device),
+            "C": torch.empty(n, dtype=torch.int32, device=device),
+            "flag": torch.empty(numel, dtype=torch.uint8, device=device),
+            "valbuf": torch.empty(
+                numel if K > 1 else 1, dtype=torch.float32, device=device
+            ),
+            "Cd": torch.empty(numel, dtype=torch.int32, device=device),
+            "total": torch.empty(1, dtype=torch.int32, device=device),
+            "totald": torch.empty(1, dtype=torch.int32, device=device),
+        }
+        _KX2_WS_CACHE[mkey] = ws
+    cell = ws["cell"]
+    cell[:cell_total].zero_()
+    keys = ws["keys"]
+    avals = ws["avals"]
+    lflags = ws["lflags"]
+    C = ws["C"]
+    flag = ws["flag"]
+    valbuf = ws["valbuf"]
+    Cd = ws["Cd"]
+    total = ws["total"]
+    totald = ws["totald"]
+    s = strides + [0] * (5 - sp)
+    s0, s1, s2, s3, s4 = s
+    _kx2_launch(
+        stream,
+        dev_idx,
+        _kx2_prep_scatter,
+        (n // B,),
+        (idx, vals, keys, avals, cell),
+        (n, numel, s0, s1, s2, s3, s4),
+        (("S", sp), ("K", K), ("B", B)),
+        dtype,
+    )
+    if n <= 262144:
+        nbk = n // B
+        PBLOCK = triton.next_power_of_2(nbk)
+        partial = _kx2_partial(dev_idx, device, PBLOCK)
+        if nbk != PBLOCK:
+            partial.zero_()
+        _kx2_launch(
+            stream,
+            dev_idx,
+            _kx2_check_sum,
+            (nbk,),
+            (keys, cell, lflags, partial),
+            (n, numel),
+            (("K", K), ("B", B)),
+        )
+        _kx2_launch(
+            stream,
+            dev_idx,
+            _kx2_prefix_fused,
+            (nbk,),
+            (lflags, partial, C, total),
+            (nbk,),
+            (("PBLOCK", PBLOCK), ("B", B)),
+        )
+    else:
+        _kx2_launch(
+            stream,
+            dev_idx,
+            _kx2_check,
+            (n // B,),
+            (keys, cell, lflags),
+            (n, numel),
+            (("K", K), ("B", B)),
+        )
+        nbl = n // BLP
+        PBLOCK = triton.next_power_of_2(nbl)
+        partial = _kx2_partial(dev_idx, device, PBLOCK)
+        if nbl != PBLOCK:
+            partial.zero_()
+        _kx2_launch(
+            stream,
+            dev_idx,
+            _kx2_count_flags,
+            (nbl,),
+            (lflags, partial),
+            (),
+            (("B", BLP),),
+        )
+        if PBLOCK <= 256:
+            _kx2_launch(
+                stream,
+                dev_idx,
+                _kx2_prefix_fused,
+                (nbl,),
+                (lflags, partial, C, total),
+                (nbl,),
+                (("PBLOCK", PBLOCK), ("B", BLP)),
+            )
+        else:
+            based = torch.empty(PBLOCK, dtype=torch.int32, device=device)
+            _kx2_launch(
+                stream,
+                dev_idx,
+                _kx2_scan,
+                (1,),
+                (partial, based, total),
+                (nbl,),
+                (("PBLOCK", PBLOCK),),
+            )
+            _kx2_launch(
+                stream,
+                dev_idx,
+                _kx2_prefix_split,
+                (nbl,),
+                (lflags, based, C),
+                (),
+                (("B", BLP),),
+            )
+    L = int(total.item())
+    if L > 0:
+        BR = 256 if L <= 4096 else 4096
+        Lp = ((L + BR - 1) // BR) * BR
+        akey = (dev_idx, stream, Lp)
+        lws = _KX2_WS_CACHE.get(akey)
+        if lws is None:
+            lws = {
+                "ids": torch.empty(Lp, dtype=torch.int32, device=device),
+                "keys": torch.empty(Lp, dtype=torch.int32, device=device),
+                "vals": torch.empty(Lp, dtype=torch.float32, device=device),
+                "flag": torch.empty(Lp, dtype=torch.int32, device=device),
+                "tmp": torch.empty(Lp, dtype=torch.int64, device=device),
+            }
+            _KX2_WS_CACHE[akey] = lws
+        alive_ids = lws["ids"]
+        alive_keys = lws["keys"]
+        alive_vals = lws["vals"]
+        alive_flag = lws["flag"]
+        tmp_packed = lws["tmp"]
+        LOGN = max(1, (n - 1).bit_length())
+        _kx2_launch(
+            stream,
+            dev_idx,
+            _kx2_select,
+            (Lp // _KX2_BSEL,),
+            (C, keys, avals, alive_ids, alive_keys, alive_vals, alive_flag),
+            (L, n, LOGN),
+            (
+                ("B", _KX2_BSEL),
+                ("isCloseUnrollControl", True),
+                ("isCloseVectorization", True),
+            ),
+        )
+        lk = (dev_idx, stream, "lp", Lp // BR)
+        lpart = _KX2_WS_CACHE.get(lk)
+        if lpart is None:
+            lpart = torch.empty(Lp // BR, dtype=torch.int32, device=device)
+            _KX2_WS_CACHE[lk] = lpart
+        first = True
+        batches = 0
+        while True:
+            batches += 1
+            if not first:
+                _kx2_launch(
+                    stream,
+                    dev_idx,
+                    _kx2_loser_scatter,
+                    (Lp // BR,),
+                    (alive_keys, alive_ids, alive_flag, tmp_packed, cell),
+                    (numel, cell_total),
+                    (("K", K), ("B", BR)),
+                )
+            for _ in range(RB):
+                _kx2_launch(
+                    stream,
+                    dev_idx,
+                    _kx2_loser_prep,
+                    (Lp // BR,),
+                    (
+                        alive_keys,
+                        alive_vals,
+                        alive_ids,
+                        alive_flag,
+                        cell,
+                        tmp_packed,
+                        lpart,
+                    ),
+                    (numel, cell_total),
+                    (("K", K), ("B", BR)),
+                )
+                _kx2_launch(
+                    stream,
+                    dev_idx,
+                    _kx2_loser_scatter,
+                    (Lp // BR,),
+                    (alive_keys, alive_ids, alive_flag, tmp_packed, cell),
+                    (numel, cell_total),
+                    (("K", K), ("B", BR)),
+                )
+            _kx2_launch(
+                stream,
+                dev_idx,
+                _kx2_loser_prep,
+                (Lp // BR,),
+                (
+                    alive_keys,
+                    alive_vals,
+                    alive_ids,
+                    alive_flag,
+                    cell,
+                    tmp_packed,
+                    lpart,
+                ),
+                (numel, cell_total),
+                (("K", K), ("B", BR)),
+            )
+            if lpart.numel() == 1:
+                cnt = int(lpart.item())
+            else:
+                cnt = int(lpart.cpu().sum().item())
+            if cnt == 0:
+                break
+            if batches > 8:
+                return None
+            first = False
+    DBn = DBD
+    if K == 1 and numel <= (1 << 20):
+        ndb = numel // DBn
+        PBLOCKD = triton.next_power_of_2(ndb)
+        partial_d = _kx2_partial(dev_idx, device, PBLOCKD)
+        if ndb != PBLOCKD:
+            partial_d.zero_()
+        _kx2_launch(
+            stream,
+            dev_idx,
+            _kx2_combine_sum,
+            (ndb,),
+            (cell, flag, partial_d),
+            (numel,),
+            (("B", DBn),),
+        )
+        _kx2_launch(
+            stream,
+            dev_idx,
+            _kx2_prefix_fused,
+            (ndb,),
+            (flag, partial_d, Cd, totald),
+            (ndb,),
+            (("PBLOCK", PBLOCKD), ("B", DBn)),
+        )
+    else:
+        _kx2_launch(
+            stream,
+            dev_idx,
+            _kx2_combine,
+            (numel // DBn,),
+            (cell, flag, valbuf),
+            (numel,),
+            (("K", K), ("WV", K > 1), ("B", DBn)),
+        )
+        ndb = numel // DBn
+        PBLOCKD = triton.next_power_of_2(ndb)
+        partial_d = _kx2_partial(dev_idx, device, PBLOCKD)
+        if ndb != PBLOCKD:
+            partial_d.zero_()
+        _kx2_launch(
+            stream,
+            dev_idx,
+            _kx2_count_flags,
+            (ndb,),
+            (flag, partial_d),
+            (),
+            (("B", DBn),),
+        )
+        if PBLOCKD <= 256:
+            _kx2_launch(
+                stream,
+                dev_idx,
+                _kx2_prefix_fused,
+                (ndb,),
+                (flag, partial_d, Cd, totald),
+                (ndb,),
+                (("PBLOCK", PBLOCKD), ("B", DBn)),
+            )
+        else:
+            based = torch.empty(PBLOCKD, dtype=torch.int32, device=device)
+            _kx2_launch(
+                stream,
+                dev_idx,
+                _kx2_scan,
+                (1,),
+                (partial_d, based, totald),
+                (ndb,),
+                (("PBLOCK", PBLOCKD),),
+            )
+            _kx2_launch(
+                stream,
+                dev_idx,
+                _kx2_prefix_split,
+                (ndb,),
+                (flag, based, Cd),
+                (),
+                (("B", DBn),),
+            )
+    m = int(totald.item())
+    ok = (dev_idx, stream, "ok", m)
+    out_key = _KX2_WS_CACHE.get(ok)
+    if out_key is None:
+        out_key = torch.empty(m, dtype=torch.int32, device=device)
+        _KX2_WS_CACHE[ok] = out_key
+    _kx2_launch(
+        stream,
+        dev_idx,
+        _kx2_rank_scatter,
+        (n // B,),
+        (keys, Cd, out_key),
+        (n,),
+        (("B", B), ("isCloseVectorization", True), ("isCloseUnrollControl", True)),
+    )
+    oidx = torch.empty((sp, m), dtype=torch.int64, device=device)
+    oval = torch.empty((m,), dtype=dtype, device=device)
+    USE_VAL = K > 1
+    sd = strides + [1] * (5 - sp)
+    dd_ = dims + [1] * (5 - sp)
+    s0e, s1e, s2e, s3e, s4e = sd
+    d0e, d1e, d2e, d3e, d4e = dd_
+    BEM = 4096
+    best = None
+    for cand in (4096, 2048, 1024, 512):
+        nf = m // cand
+        remc = m - nf * cand
+        tb = triton.next_power_of_2(remc) if remc else 0
+        score = tb + 4 * (nf + (1 if remc else 0))
+        if best is None or score < best:
+            best = score
+            BEM = cand
+    nfull = m // BEM
+    if nfull > 0:
+        _kx2_launch(
+            stream,
+            dev_idx,
+            _kx2_emit_main,
+            (nfull,),
+            (out_key, cell, valbuf, oidx, oval),
+            (m, s0e, s1e, s2e, s3e, s4e, d0e, d1e, d2e, d3e, d4e),
+            (("S", sp), ("USE_VAL", USE_VAL), ("B", BEM)),
+            dtype,
+        )
+    rem = m - nfull * BEM
+    if rem > 0:
+        TB = triton.next_power_of_2(rem)
+        _kx2_launch(
+            stream,
+            dev_idx,
+            _kx2_emit_tail,
+            (1,),
+            (out_key, cell, valbuf, oidx, oval),
+            (m, nfull * BEM, s0e, s1e, s2e, s3e, s4e, d0e, d1e, d2e, d3e, d4e),
+            (("S", sp), ("USE_VAL", USE_VAL), ("B", TB)),
+            dtype,
+        )
+    return torch.sparse_coo_tensor(oidx, oval, shape, is_coalesced=True)
+
+
 def _coalesce_impl(self, out=None):
     """Coalesce a sparse COO tensor ``self`` (optionally into ``out``)."""
     if not isinstance(self, torch.Tensor) or self.layout != torch.sparse_coo:
@@ -665,6 +1546,21 @@ def _coalesce_impl(self, out=None):
     d0, d1, d2, d3, d4 = d
 
     if runtime.device.vendor_name == "kunlunxin":
+        if (
+            dv == 1
+            and not is_bool
+            and dtype
+            in (
+                torch.float16,
+                torch.bfloat16,
+                torch.float32,
+            )
+        ):
+            fast = _kx2_fast_coalesce(
+                idx, vals, n, numel, sp, dims, strides, shape, dtype, device
+            )
+            if fast is not None:
+                return _finish(fast)
         return _finish(
             _coalesce_dense_kx(
                 idx,
