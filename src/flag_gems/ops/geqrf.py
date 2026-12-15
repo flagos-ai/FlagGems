@@ -472,7 +472,7 @@ def geqrf(A):
     Native PyTorch geqrf does not implement a derivative. FlagGems differentiates
     the packed reflector convention for float32/float64 away from branch changes.
     """
-    logger.debug("GEMS GEQRF_BACKWARD")
+    logger.debug("GEMS GEQRF")
     if torch.is_grad_enabled() and A.requires_grad:
         return _Geqrf.apply(A)
     a, tau, _ = _geqrf_forward(A)
