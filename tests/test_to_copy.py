@@ -348,9 +348,8 @@ def test_to_copy_backward_negative_view():
     inp = torch.ones(
         1, device=flag_gems.device, dtype=torch.float16, requires_grad=True
     )
-    with flag_gems.use_gems(include=["to_copy"]):
-        converted = inp.float()
-        z = torch.complex(torch.ones_like(converted), converted)
-        loss = (z.conj() - 1j).abs().square().mean()
-        (actual,) = torch.autograd.grad(loss, inp)
+    converted = flag_gems.to_copy(inp, dtype=torch.float32)
+    z = torch.complex(torch.ones_like(converted), converted)
+    loss = (z.conj() - 1j).abs().square().mean()
+    (actual,) = torch.autograd.grad(loss, inp)
     torch.testing.assert_close(actual, torch.full_like(inp, 4))
