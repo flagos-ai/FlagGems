@@ -1831,6 +1831,7 @@ def test_benchmark_success_count_tracks_finite_uncached_benchmarks(monkeypatch):
         arg_names = ["M"]
         benchmark_table_name = "fake_benchmark"
         fn = FakeFn()
+        _uses_replay_refinement = LibTuner._uses_replay_refinement
 
         @staticmethod
         def get_key(_args):
