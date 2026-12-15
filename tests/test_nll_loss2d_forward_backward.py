@@ -212,7 +212,7 @@ def assert_tree(actual, expected, reduce_dim=1):
             torch.view_as_real(actual), torch.view_as_real(expected), reduce_dim
         )
     else:
-        torch.testing.assert_close(actual, expected)
+        utils.gems_assert_close(actual, utils.to_reference(expected), actual.dtype)
 
 
 def reference_inputs(op, case, differentiable):
@@ -471,8 +471,8 @@ def test_nll_loss2d_forward_zero_weight_mean_nan_contract(dtype):
     expected = torch.nn.functional.nll_loss(ref, target, weight)
     got = torch.autograd.grad(actual, x)[0]
     want = torch.autograd.grad(expected, ref)[0]
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
-    torch.testing.assert_close(got, want, rtol=0, atol=0, equal_nan=True)
+    utils.gems_assert_equal(actual, utils.to_reference(expected), equal_nan=True)
+    utils.gems_assert_equal(got, utils.to_reference(want), equal_nan=True)
 
 
 @pytest.mark.nllloss
@@ -489,8 +489,8 @@ def test_nll_loss2d_forward_all_ignored_index_contract(dtype, ignore_index):
     expected = torch.nn.functional.nll_loss(ref, target, ignore_index=ignore_index)
     got = torch.autograd.grad(actual, x)[0]
     want = torch.autograd.grad(expected, ref)[0]
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
-    torch.testing.assert_close(got, want, rtol=0, atol=0, equal_nan=True)
+    utils.gems_assert_equal(actual, utils.to_reference(expected), equal_nan=True)
+    utils.gems_assert_equal(got, utils.to_reference(want), equal_nan=True)
 
 
 @pytest.mark.nll_loss2d_forward
@@ -555,3 +555,25 @@ def test_undefined_loss_gradient_and_contiguous_copy_fastpath():
     value = torch.randn(3, 4, device=flag_gems.device)
     assert module.copy_tensor(value) is value
     assert module.copy_tensor(value.t()).is_contiguous()
+
+
+@pytest.mark.nll_loss2d_forward_backward
+@pytest.mark.parametrize("reduction", [0, 1, 2])
+def test_byte_target(reduction):
+    x = torch.randn((2, 3, 2, 2), device=flag_gems.device, requires_grad=True)
+    target = torch.randint(3, (2, 2, 2), device=x.device, dtype=torch.uint8)
+    expected, weight = torch.ops.aten.nll_loss2d_forward(
+        x, target.long(), None, reduction, -100
+    )
+    actual, total = flag_gems.nll_loss2d_forward(x, target, None, reduction, -100)
+    utils.gems_assert_close(actual, utils.to_reference(expected), x.dtype)
+    # ATen leaves total_weight uninitialized without reduction.
+    assert total.shape == weight.shape and total.dtype == weight.dtype
+    if reduction != 0:
+        utils.gems_assert_equal(total, utils.to_reference(weight))
+    grad = torch.ones_like(actual)
+    utils.gems_assert_close(
+        torch.autograd.grad(actual, x, grad)[0],
+        utils.to_reference(torch.autograd.grad(expected, x, grad)[0]),
+        x.dtype,
+    )

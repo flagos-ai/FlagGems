@@ -60,7 +60,7 @@ def _total(
     accumulator = tl.full((B,), 0, tl.float32)
     for start in range(tl.cdiv(M, B)):
         j = start * B + i
-        target = tl.load(T + linear_offset(j, SH, TS), j < M, other=IGNORE)
+        target = tl.load(T + linear_offset(j, SH, TS), j < M, other=0).to(tl.int64)
         valid = (j < M) & (target != IGNORE)
         if HAS_WEIGHT:
             value = tl.load(W + target * WS, valid, other=0).to(tl.float32)
@@ -95,7 +95,7 @@ def _gradient(
     row = i // (C * D) * D + i % D
     cls = i // D % C
     off = row if TC else linear_offset(row, SH, TS)
-    target = tl.load(T + off, i < N * C * D, other=IGNORE)
+    target = tl.load(T + off, i < N * C * D, other=0).to(tl.int64)
     selected = (i < N * C * D) & (target != IGNORE) & (cls == target)
     if RED == 0:
         goff = row if GC else linear_offset(row, SH, GS)
@@ -129,14 +129,16 @@ def _target_bounds_kernel(
     invalid = tl.full((BLOCK,), False, tl.int1)
     for start in range(tl.cdiv(COUNT, BLOCK)):
         index = start * BLOCK + lane
-        value = tl.load(T + linear_offset(index, SH, ST), index < COUNT, other=IGNORE)
+        value = tl.load(T + linear_offset(index, SH, ST), index < COUNT, other=0).to(
+            tl.int64
+        )
         invalid |= (index < COUNT) & (value != IGNORE) & ((value < 0) | (value >= C))
     tl.store(VALID, tl.sum(invalid.to(tl.int32), 0) == 0)
 
 
 def _validate_nll2d_targets(inp, target, weight, ignore_index):
-    if target.dtype != torch.int64:
-        raise RuntimeError("nll_loss2d expects an int64 target")
+    if target.dtype not in (torch.int64, torch.uint8):
+        raise RuntimeError("nll_loss2d expects an int64 or uint8 target")
     if inp.device != target.device or (
         weight is not None and weight.device != inp.device
     ):
@@ -348,7 +350,11 @@ def nll_loss2d_forward_kernel(
     offset_d = offset_nd % D
     offset_n = offset_nd // D
     mask_block = offset_nd < N * D
-    tgt = tl.load(tgt_ptr + offset_n * D + offset_d, mask=mask_block, other=0)
+    tgt = (
+        tl.load(tgt_ptr + offset_n * D + offset_d, mask=mask_block, other=0)
+        .to(tl.int64)
+        .to(tl.int64)
+    )
     ignore_mask = (tgt != ignore_index) & mask_block
     tgt_safe = tl.where(ignore_mask, tgt, 0)
 
@@ -378,8 +384,8 @@ def nll_loss2d_forward_kernel(
             total_wgt = tl.load(out_ptr + 1)
             tl.store(out_ptr + 3, total_out / total_wgt)
     else:
-        total_out = tl.sum(out)
-        tl.atomic_add(out_ptr, total_out, sem="relaxed")
+        tl.atomic_add(out_ptr, tl.sum(out), sem="relaxed")
+        tl.atomic_add(out_ptr + 1, tl.sum(wgt_tgt), sem="relaxed")
 
 
 @libentry()
@@ -476,7 +482,7 @@ def nll_loss2d_forward_raw(self, target, weight=None, reduction=1, ignore_index=
     elif reduction == 1:
         out = torch.zeros([4], dtype=torch.float32, device=self.device)
     else:
-        out = torch.zeros([], dtype=torch.float32, device=self.device)
+        out = torch.zeros([2], dtype=torch.float32, device=self.device)
 
     # See nll_loss_forward_raw: keep one masked block for 'mean' on empty
     # batches so the nan divide matches native behavior.
@@ -503,8 +509,7 @@ def nll_loss2d_forward_raw(self, target, weight=None, reduction=1, ignore_index=
         output = out[3]
         total_weight = out[1]
     else:
-        output = out.to(self.dtype)
-        total_weight = torch.empty([], dtype=self.dtype, device=self.device)
+        output, total_weight = out.to(self.dtype).unbind()
 
     return output, total_weight
 
