@@ -440,9 +440,7 @@ def _coalesce_arrays(
     keys = _compute_keys(idx, nnz, sparse_dim, sstrides, key_dtype, device)
     sorted_keys, perm = _native_sort(keys)
     flags, slots, ngroups = _group_boundaries(sorted_keys, nnz, device)
-    ukeys, out_idx = _compact_results(
-        sorted_keys, perm, idx, flags, nnz, need_idx, nnz
-    )
+    ukeys, out_idx = _compact_results(sorted_keys, perm, idx, flags, nnz, need_idx, nnz)
     sorted_vals = _native_index_select(vals2d, 0, perm)
     D = int(vals2d.shape[1])
     uvals = sorted_vals
@@ -450,9 +448,7 @@ def _coalesce_arrays(
         buf = _zeros_flat(ngroups * D, vals2d.dtype, device)
         uvals = buf.view(ngroups, D)
         if D == 1:
-            _native_scatter_add(
-                uvals.view(-1), 0, slots[:nnz], sorted_vals.view(-1)
-            )
+            _native_scatter_add(uvals.view(-1), 0, slots[:nnz], sorted_vals.view(-1))
         else:
             sidx = slots[:nnz].view(nnz, 1).expand(nnz, D)
             _native_scatter_add(uvals, 0, sidx, sorted_vals)
@@ -474,9 +470,7 @@ def _coalesce_shared(
     keys = _compute_keys(idx, nnz, sparse_dim, sstrides, key_dtype, device)
     sorted_keys, perm = _native_sort(keys)
     flags, slots, ngroups = _group_boundaries(sorted_keys, nnz, device)
-    ukeys, out_idx = _compact_results(
-        sorted_keys, perm, idx, flags, nnz, True, nnz
-    )
+    ukeys, out_idx = _compact_results(sorted_keys, perm, idx, flags, nnz, True, nnz)
     sorted_o = _native_index_select(o_vals2d, 0, perm)
     sorted_g = _native_index_select(g_vals2d, 0, perm)
     D = int(o_vals2d.shape[1])
@@ -488,9 +482,7 @@ def _coalesce_shared(
         uov = buf[: ngroups * D].view(ngroups, D)
         ugv = buf[ngroups * D : 2 * ngroups * D].view(ngroups, D)
         if D == 1:
-            _native_scatter_add(
-                uov.view(-1), 0, slots[:nnz], sorted_o.view(-1)
-            )
+            _native_scatter_add(uov.view(-1), 0, slots[:nnz], sorted_o.view(-1))
             _native_scatter_add(
                 ugv.view(-1),
                 0,
@@ -538,9 +530,7 @@ def _join_grad_dy(
     pos = _native_searchsorted(g_keys, o_keys)
     pad_u = _pad_len(uo)
     gm_pad = torch.empty(pad_u, dtype=torch.int64, device=device)
-    _match_kernel[(pad_u // _BLOCK,)](
-        o_keys, g_keys, pos, gm_pad, uo, ug, BLOCK=_BLOCK
-    )
+    _match_kernel[(pad_u // _BLOCK,)](o_keys, g_keys, pos, gm_pad, uo, ug, BLOCK=_BLOCK)
     n_elem = uo * D
     dy_flat = torch.empty(n_elem, dtype=g_vals2d.dtype, device=device)
     _gather_rows_kernel[((n_elem + _ELEM_BLOCK - 1) // _ELEM_BLOCK,)](
@@ -686,9 +676,7 @@ def _sparse_softmax_backward_data(grad_output, output, dim, self, out=None):
             ug = 1
             g_uniq = _sd0_coalesce(g_vals2d, nnz_g, device)
             out_idx = None
-            dy_vals = _join_grad_dy(
-                o_keys, uo, g_keys, ug, g_uniq, D, device
-            )
+            dy_vals = _join_grad_dy(o_keys, uo, g_keys, ug, g_uniq, D, device)
         else:
             o_keys, y_vals, out_idx, uo = _coalesce_arrays(
                 o_idx,
@@ -719,9 +707,7 @@ def _sparse_softmax_backward_data(grad_output, output, dim, self, out=None):
                     device,
                     need_idx=False,
                 )
-            dy_vals = _join_grad_dy(
-                o_keys, uo, g_keys, ug, g_uniq, D, device
-            )
+            dy_vals = _join_grad_dy(o_keys, uo, g_keys, ug, g_uniq, D, device)
 
     # ensure contiguous views for the elementwise kernels
     y_flat = y_vals.reshape(-1)
