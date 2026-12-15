@@ -24,9 +24,13 @@ alias each other are fused into a single multi-slot kernel launch; the
 launch cost is the dominant non-bandwidth cost on the target.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_DIMS = 4
 _FUSE = 4
@@ -492,6 +496,7 @@ def _launch_one(x, other):
 
 
 def foreach_mul_tensor_(self, other):
+    logger.debug("GEMS_ASCEND FOREACH_MUL_TENSOR_")
     tensors = self if isinstance(self, (list, tuple)) else [self]
     if len(tensors) == 0:
         return None

@@ -359,6 +359,12 @@ def _run_cluster_remote(
 
 
 def cluster_remote_mm_scenario(a, b, c, M, N, K):
+    # The TLE cluster/mesh path is a Hopper feature. Hygon reports capability
+    # 9.3 (so the numeric guard below would select it) and ships the TLE
+    # package, but its compiler cannot lower the mesh/cluster intrinsics
+    # ("Failed: at 25:19 ... mesh/cluster"), so keep it on the general kernel.
+    if runtime.device.vendor_name == "hygon":
+        return False
     capability = get_device_capability()
     return (
         HAS_TLE
