@@ -34,6 +34,8 @@ staged in UB with `tle.dsa`; only the global-memory write falls back to
 TLE path.
 """
 
+import logging
+
 import torch
 
 try:  # must be imported before triton on this backend
@@ -43,6 +45,8 @@ except Exception:  # pragma: no cover - non-NPU host
 
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_RANK = 8
 # 64 KiB is the best tile while the output still fits L2.  Past L2 the store is
@@ -253,6 +257,7 @@ def _resolve_value(value, out):
 
 
 def fill_tensor_out(input, value, out=None):
+    logger.debug("GEMS_ASCEND FILL_TENSOR_OUT")
     if out is None:
         # A contiguous allocation is value-identical to `empty_like` on a
         # non-contiguous input and keeps the fast bulk-store path.
