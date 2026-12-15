@@ -73,7 +73,9 @@ def _tile_cfg(mp):
 
 
 @libentry()
-@triton.jit(do_not_specialize=["B", "m", "n", "nb_blocks", "RB", "n_alloc", "sAb", "sAm", "sAn"])
+@triton.jit(
+    do_not_specialize=["B", "m", "n", "nb_blocks", "RB", "n_alloc", "sAb", "sAm", "sAn"]
+)
 def _pack_kernel(
     A,
     Wflat,
@@ -629,9 +631,7 @@ def _lr_gram_reduce_kernel(
     pb = tl.program_id(0)
     pair = tl.program_id(1)
     offs = tl.arange(0, NP)
-    val = tl.load(
-        Gpart + pb * sGpb + pair * NBLK + tl.minimum(offs, NBLK - 1)
-    )
+    val = tl.load(Gpart + pb * sGpb + pair * NBLK + tl.minimum(offs, NBLK - 1))
     val = tl.where(offs < NBLK, val, 0.0)
     tl.store(G + pb * sGb + pair, tl.sum(val))
 
@@ -676,7 +676,8 @@ def _lr_build_x_kernel(
     zw = w * 0.0
     v = tl.where(rows == 3, zw + 1.0, tl.where(rows > 3, w, zw))
     x3 = tl.load(TAU + pb * sTb + 3) * (
-        v - tl.load(gb + 3 * 8 + 0) * x0
+        v
+        - tl.load(gb + 3 * 8 + 0) * x0
         - tl.load(gb + 3 * 8 + 1) * x1
         - tl.load(gb + 3 * 8 + 2) * x2
     )
@@ -685,7 +686,8 @@ def _lr_build_x_kernel(
     zw = w * 0.0
     v = tl.where(rows == 4, zw + 1.0, tl.where(rows > 4, w, zw))
     x4 = tl.load(TAU + pb * sTb + 4) * (
-        v - tl.load(gb + 4 * 8 + 0) * x0
+        v
+        - tl.load(gb + 4 * 8 + 0) * x0
         - tl.load(gb + 4 * 8 + 1) * x1
         - tl.load(gb + 4 * 8 + 2) * x2
         - tl.load(gb + 4 * 8 + 3) * x3
@@ -695,7 +697,8 @@ def _lr_build_x_kernel(
     zw = w * 0.0
     v = tl.where(rows == 5, zw + 1.0, tl.where(rows > 5, w, zw))
     x5 = tl.load(TAU + pb * sTb + 5) * (
-        v - tl.load(gb + 5 * 8 + 0) * x0
+        v
+        - tl.load(gb + 5 * 8 + 0) * x0
         - tl.load(gb + 5 * 8 + 1) * x1
         - tl.load(gb + 5 * 8 + 2) * x2
         - tl.load(gb + 5 * 8 + 3) * x3
@@ -706,7 +709,8 @@ def _lr_build_x_kernel(
     zw = w * 0.0
     v = tl.where(rows == 6, zw + 1.0, tl.where(rows > 6, w, zw))
     x6 = tl.load(TAU + pb * sTb + 6) * (
-        v - tl.load(gb + 6 * 8 + 0) * x0
+        v
+        - tl.load(gb + 6 * 8 + 0) * x0
         - tl.load(gb + 6 * 8 + 1) * x1
         - tl.load(gb + 6 * 8 + 2) * x2
         - tl.load(gb + 6 * 8 + 3) * x3
@@ -718,7 +722,8 @@ def _lr_build_x_kernel(
     zw = w * 0.0
     v = tl.where(rows == 7, zw + 1.0, tl.where(rows > 7, w, zw))
     x7 = tl.load(TAU + pb * sTb + 7) * (
-        v - tl.load(gb + 7 * 8 + 0) * x0
+        v
+        - tl.load(gb + 7 * 8 + 0) * x0
         - tl.load(gb + 7 * 8 + 1) * x1
         - tl.load(gb + 7 * 8 + 2) * x2
         - tl.load(gb + 7 * 8 + 3) * x3
@@ -831,9 +836,7 @@ def _factor_packed(W, tau, B_eff, k, n, n_alloc, MP, panel, bc):
         ncols = n - (j + panel)
         if ncols > 0:
             if bc == 1:
-                _update1_kernel[(B_eff, ncols)](
-                    W, tau, j, B_eff, sWb, sTb, MP=MP
-                )
+                _update1_kernel[(B_eff, ncols)](W, tau, j, B_eff, sWb, sTb, MP=MP)
             elif MP == 2048:
                 _update_col_kernel[(B_eff, ncols)](
                     W, tau, j, B_eff, sWb, sTb, MP=MP, PANEL=panel
@@ -878,7 +881,15 @@ def _build_q(W, tau, B, k, qcols, sWb, sTb, MP, bc, dtype, device, BLOCK=1024):
     sQb = qcols_pad * MP
     if bc == 1:
         _q_col_kernel[(B, qcols_pad)](
-            W, tau, Qpad, k, B, sWb, sTb, sQb, MP=MP,
+            W,
+            tau,
+            Qpad,
+            k,
+            B,
+            sWb,
+            sTb,
+            sQb,
+            MP=MP,
             isCloseUnrollControl=True,
         )
     else:
@@ -917,9 +928,7 @@ def _q_output(Qpad, sQb, B, m, qcols, MP, dtype, device, BLOCK=1024):
     return out[:total].view(B, m, qcols)
 
 
-def _build_complete_lowrank(
-    W, tau, B, k, m, sWb, sTb, MP, dtype, device
-):
+def _build_complete_lowrank(W, tau, B, k, m, sWb, sTb, MP, dtype, device):
     """Complete Q for m > 1024 with small k (<= 8): Q = I - X V^T."""
     xbuf = torch.empty(B * 8 * MP, dtype=dtype, device=device)
     BLKG = 1024
@@ -930,9 +939,7 @@ def _build_complete_lowrank(
     )
     gram = torch.empty(B * 64, dtype=dtype, device=device)
     NP = 1 << (NBLK - 1).bit_length()
-    _lr_gram_reduce_kernel[(B, 64)](
-        gpart, gram, B, 64 * NBLK, 64, NBLK=NBLK, NP=NP
-    )
+    _lr_gram_reduce_kernel[(B, 64)](gpart, gram, B, 64 * NBLK, 64, NBLK=NBLK, NP=NP)
     BR = 512
     _lr_build_x_kernel[(B, MP // BR)](
         W, tau, gram, xbuf, B, sWb, sTb, 64, 8 * MP, MP=MP, BR=BR
@@ -961,7 +968,16 @@ def _build_complete_lowrank(
     Qpad = qflat.view(B, qcols, MP)
     sQb = qcols * MP
     _lr_q_kernel[(B, qcols)](
-        W, xbuf, Qpad, k, qcols, B, sWb, sQb, 8 * MP, MP=MP,
+        W,
+        xbuf,
+        Qpad,
+        k,
+        qcols,
+        B,
+        sWb,
+        sQb,
+        8 * MP,
+        MP=MP,
     )
     return _q_output(Qpad, sQb, B, m, qcols, MP, dtype, device)
 
@@ -1136,7 +1152,7 @@ def _tsqr(A, sAb, sAm, sAn, B, m, n, mode, dtype, device):
     total_t = B * n_alloc_t * mp_t
     grid_t = triton.cdiv(total_t, 1024)
     wtree_flat = torch.empty(grid_t * 1024, dtype=dtype, device=device)
-    _stack_r_kernel[(grid_t,) ](
+    _stack_r_kernel[(grid_t,)](
         Wb,
         wtree_flat,
         B,
@@ -1165,9 +1181,7 @@ def _tsqr(A, sAb, sAm, sAn, B, m, n, mode, dtype, device):
         Wtree, tau_t, B, n, qcols, sWt, n_alloc_t, mp_t, bc_t, dtype, device
     )
     qcols_pad = _pad_to(qcols, bc)
-    qpad_b = torch.zeros(
-        B * nb * qcols_pad * mp, dtype=dtype, device=device
-    )
+    qpad_b = torch.zeros(B * nb * qcols_pad * mp, dtype=dtype, device=device)
     sQb = qcols_pad * mp
     _init_qpad_tsqr_kernel[(B * nb, qcols)](
         Qtree,
@@ -1195,7 +1209,7 @@ def _tsqr(A, sAb, sAm, sAn, B, m, n, mode, dtype, device):
     total_q = B * m * qcols
     grid_q = triton.cdiv(total_q, 1024)
     qout = torch.empty(grid_q * 1024, dtype=dtype, device=device)
-    _q_out_tsqr_kernel[(grid_q,) ](
+    _q_out_tsqr_kernel[(grid_q,)](
         qpad_b,
         qout,
         B,
