@@ -29,12 +29,12 @@ def exp_func(x):
 
 
 def exp(A):
-    logger.debug("GEMS_TSINGMICRO EXP")
+    logger.debug("GEMS_TSINGMICRO_TX81 EXP")
     return exp_func(A)
 
 
 def exp_(A):
-    logger.debug("GEMS_TSINGMICRO EXP_")
+    logger.debug("GEMS_TSINGMICRO_TX81 EXP_")
     return exp_func(A, out0=A)
 
 

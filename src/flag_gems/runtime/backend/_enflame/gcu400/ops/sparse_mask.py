@@ -340,7 +340,7 @@ def _dense_self(self):
 
 def sparse_mask(self, mask, out=None):
 
-    logger.debug("GEMS_ENFLAMESPARSE_MASK")
+    logger.debug("GEMS_ENFLAME_GCU400 SPARSE_MASK")
     if not isinstance(self, torch.Tensor) or not isinstance(mask, torch.Tensor):
         raise TypeError("sparse_mask expects two tensors")
 

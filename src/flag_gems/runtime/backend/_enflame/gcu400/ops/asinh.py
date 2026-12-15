@@ -83,7 +83,7 @@ def _launch(x_contig: torch.Tensor, out_contig: torch.Tensor):
 
 
 def asinh(x: torch.Tensor):
-    logger.debug("GEMS_ENFLAME ASINH")
+    logger.debug("GEMS_ENFLAME_GCU400 ASINH")
     if x.is_floating_point():
         result_dtype = x.dtype
     else:
@@ -96,7 +96,7 @@ def asinh(x: torch.Tensor):
 
 
 def asinh_(x: torch.Tensor):
-    logger.debug("GEMS_ENFLAME ASINH_")
+    logger.debug("GEMS_ENFLAME_GCU400 ASINH_")
     if not x.is_floating_point():
         x.copy_(asinh(x))
         return x
@@ -111,7 +111,7 @@ def asinh_(x: torch.Tensor):
 
 
 def asinh_out(x: torch.Tensor, out: torch.Tensor):
-    logger.debug("GEMS_ENFLAME ASINH_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 ASINH_OUT")
     # Compute at x's original precision and let Triton convert to out.dtype on write:
     # this avoids premature precision loss and an extra dtype conversion copy.
     x_contig = x.contiguous()
