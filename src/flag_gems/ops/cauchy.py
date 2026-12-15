@@ -32,27 +32,10 @@ from flag_gems.utils.random_utils import (
 )
 from flag_gems.utils.shape_utils import volume
 
-_ZERO_FILL_LAUNCHERS = {}
-
-
-@triton.jit
-def _zero_fill_kernel(OUT, N, BLOCK: tl.constexpr):
-    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    tl.store(OUT + i, tl.zeros((BLOCK,), tl.float32), i < N)
-
 
 def fresh_zero_gradient(shape, dtype, device):
-    if 0 in shape:
-        return torch.empty(shape, dtype=dtype, device=device)
-    out = torch.empty((), dtype=dtype, device=device)
-    key = (device, dtype)
-    launch = _ZERO_FILL_LAUNCHERS.get(key)
-    if launch is None:
-        kernel = _zero_fill_kernel[1,](out, 1, 32, num_warps=1)
-        _ZERO_FILL_LAUNCHERS[key] = kernel[1, 1, 1]
-    else:
-        launch(out, 1, 32)
-    return out.expand(shape)
+    template = torch.empty((), dtype=dtype, device=device).expand(shape)
+    return copy_tensor(template, zero=True)
 
 
 def check_inplace(x):

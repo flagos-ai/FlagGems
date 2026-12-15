@@ -58,8 +58,8 @@ def check_unary(name, dtype, shape, strided, expanded_grad):
     actual = torch.autograd.grad(actual_out, root, grad)[0]
     expected = torch.autograd.grad(expected_out, ref_root, grad)[0]
     utils.gems_assert_close(actual, utils.to_reference(expected), dtype, equal_nan=True)
-    torch.testing.assert_close(actual, torch.zeros_like(actual), atol=0, rtol=0)
-    torch.testing.assert_close(root.detach(), before, atol=0, rtol=0)
+    utils.gems_assert_equal(actual, utils.to_reference(torch.zeros_like(actual)))
+    utils.gems_assert_equal(root.detach(), utils.to_reference(before))
 
 
 @pytest.mark.cauchy_backward_
@@ -79,7 +79,7 @@ def test_cauchy_backward__leaf_error_preserves_input():
     before = x.detach().clone()
     with pytest.raises(RuntimeError, match="leaf"):
         flag_gems.cauchy_(x)
-    torch.testing.assert_close(x.detach(), before, atol=0, rtol=0)
+    utils.gems_assert_equal(x.detach(), utils.to_reference(before))
 
 
 @pytest.mark.cauchy_backward_
@@ -92,9 +92,9 @@ def test_cauchy_backward_strided_storage():
     output = flag_gems.cauchy_(view)
     mask = torch.ones(40, device=leaf.device, dtype=torch.bool)
     mask[1::3] = False
-    torch.testing.assert_close(storage[mask], before[mask], atol=0, rtol=0)
+    utils.gems_assert_equal(storage[mask], utils.to_reference(before[mask]))
     actual = torch.autograd.grad(output, leaf, torch.ones_like(output))[0]
-    torch.testing.assert_close(actual, torch.zeros_like(leaf), atol=0, rtol=0)
+    utils.gems_assert_equal(actual, utils.to_reference(torch.zeros_like(leaf)))
 
 
 OPERATORS = ["cauchy_"]
@@ -133,7 +133,7 @@ def test_backward_real_dispatch(name):
     finally:
         lib._destroy()
     for got, want in zip(actual, expected):
-        torch.testing.assert_close(got, want, atol=1e-05, rtol=0.0001)
+        utils.gems_assert_close(got, utils.to_reference(want), got.dtype)
 
 
 class RecordCompute(TorchDispatchMode):
@@ -195,11 +195,12 @@ def test_zero_backward_results_are_independent(name, dtype, shape):
     first = torch.autograd.grad(
         output, leaf, torch.ones_like(output), retain_graph=True
     )[0]
-    torch.testing.assert_close(first, torch.zeros_like(first), atol=0, rtol=0)
-    first.fill_(7)
+    utils.gems_assert_equal(first, utils.to_reference(torch.zeros_like(first)))
+    assert first.is_contiguous()
+    first.add_(7)
     incoming = torch.full_like(output, float("nan"))
     second = torch.autograd.grad(output, leaf, incoming)[0]
-    torch.testing.assert_close(second, torch.zeros_like(second), atol=0, rtol=0)
+    utils.gems_assert_equal(second, utils.to_reference(torch.zeros_like(second)))
 
 
 @pytest.mark.parametrize("name", NAMES)
@@ -211,7 +212,7 @@ def test_zero_backward_accumulates_into_existing_leaf_grad(name, dtype):
     leaf.grad = torch.ones_like(leaf)
     before = leaf.grad.clone()
     apply(name, leaf).sum().backward()
-    torch.testing.assert_close(leaf.grad, before, atol=0, rtol=0)
+    utils.gems_assert_equal(leaf.grad, utils.to_reference(before))
 
 
 @pytest.mark.parametrize("name", NAMES)
@@ -246,7 +247,7 @@ def test_zero_backward_cached_launch_uses_forward_stream(name, dtype, monkeypatc
     assert torch.cuda.current_stream() == caller
     stream.synchronize()
     assert launches and all((raw == stream.cuda_stream for (_, raw) in launches))
-    torch.testing.assert_close(actual, torch.zeros_like(actual), atol=0, rtol=0)
+    utils.gems_assert_equal(actual, utils.to_reference(torch.zeros_like(actual)))
 
 
 _MISSING_REGISTRAR = object()
@@ -304,4 +305,4 @@ def test_zero_backward_active_backend_stream(dtype, monkeypatch):
     assert torch_device_fn.current_stream() == caller
     stream.synchronize()
     assert launches and all(raw == expected for raw in launches)
-    torch.testing.assert_close(actual, torch.zeros_like(actual), atol=0, rtol=0)
+    utils.gems_assert_equal(actual, utils.to_reference(torch.zeros_like(actual)))
