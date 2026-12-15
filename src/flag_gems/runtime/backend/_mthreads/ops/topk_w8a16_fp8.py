@@ -107,8 +107,19 @@ def _select(
     ).to(tl.float32)
     value = (_decode(bits) * scale).to(Y.dtype.element_ty)
     packed = _pack(value, col[None, :], valid, DESC, WIDE)
-    packed = tl.sort(packed, descending=True, dim=1)
-    rank = tl.arange(0, BLOCK)
+    # Retain the best packed keys at each step. Including the index in
+    # the key preserves the ordering of ties, signed zeros and NaNs.
+    if (
+        not WIDE
+        and (K == 8 or K == 128 or K == 256)
+        and BLOCK >= 256
+        and K <= BLOCK // 2
+    ):
+        packed = tl.topk(packed, K, dim=1)
+        rank = tl.arange(0, K)
+    else:
+        packed = tl.sort(packed, descending=True, dim=1)
+        rank = tl.arange(0, BLOCK)
     mask = (rows[:, None] < M) & (rank[None, :] < K)
     if FINAL:
         offsets = rows[:, None].to(tl.int64) * K + rank[None, :]
@@ -137,7 +148,11 @@ def _merge(
     rank = tl.arange(0, BLOCK)
     col = part * BLOCK + rank
     packed = tl.load(C + row * COUNT + col, col < COUNT, other=0)
-    packed = tl.sort(packed, descending=True)
+    if not WIDE and (K == 128 or K == 256) and K <= BLOCK // 2:
+        packed = tl.topk(packed, K)
+        rank = tl.arange(0, K)
+    else:
+        packed = tl.sort(packed, descending=True)
     if FINAL:
         _store(packed, Y, Indices, row * K + rank, rank < K, DESC, WIDE)
     else:
@@ -482,10 +497,14 @@ def topk_w8a16_fp8(
     # Avoid sorting a full 1024-element tile for small K on long rows.
     if n >= 4096 and k <= 64:
         block = 256 if k <= 32 else 512
-    parts = triton.cdiv(n, block)
     # One row per program keeps short-row workloads spread across the CUs.
     rows = 1 if n <= 128 else (4 if n <= 256 else 1)
     warps = 2 if n <= 128 or (n >= 4096 and k <= 64) else 4
+    if 128 < n <= 256 and k == 8:
+        rows, warps = 1, 8
+    if 8192 < n <= 65535 and k in (128, 256):
+        warps = 8
+    parts = triton.cdiv(n, block)
     candidate_dtype = torch.uint64 if wide else torch.uint32
     candidates = (
         torch.empty((m, parts * k), device=x.device, dtype=candidate_dtype)
@@ -535,7 +554,9 @@ def topk_w8a16_fp8(
                 parts == 1,
                 largest,
                 wide,
-                num_warps=4,
+                num_warps=(
+                    16 if merge_block >= 1024 and not wide and k in (128, 256) else 4
+                ),
             )
             candidates = dest
             count = parts * k

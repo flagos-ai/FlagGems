@@ -326,7 +326,7 @@ def gelu_(A, *, approximate="none"):
 
 
 def gelu_backward(grad_output, self, *, approximate="none"):
-    logger.debug("GEMS_ENFLAME GELU_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 GELU_BACKWARD")
     dy = grad_output if grad_output.is_contiguous() else grad_output.contiguous()
     inp = self if self.is_contiguous() else self.contiguous()
     out = torch.empty_like(dy)

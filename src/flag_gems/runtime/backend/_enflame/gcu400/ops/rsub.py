@@ -39,7 +39,7 @@ def rsub_func_tensor_scalar(x, y, alpha):
 
 
 def rsub_scalar(A, B, alpha=1):
-    logger.debug("GEMS_ENFLAME RSUB_SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU400 RSUB_SCALAR")
     return rsub_func_tensor_scalar(A, B, alpha)
 
 
@@ -95,7 +95,7 @@ def _rsub_flat_kernel_exact(X, Y, Out, num_tiles, alpha, BLOCK: tl.constexpr):
 
 
 def rsub_tensor(A, B, *, alpha=1):
-    logger.debug("GEMS_ENFLAME RSUB_TENSOR_FLAT")
+    logger.debug("GEMS_ENFLAME_GCU400 RSUB_TENSOR_FLAT")
     if (
         A.is_contiguous()
         and B.is_contiguous()
