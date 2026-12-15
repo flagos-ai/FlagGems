@@ -176,9 +176,7 @@ def _scatter_reduce_oneshot_kernel(
         # device launch exception, so pack the selected count and negative-sign
         # parity into a single int32 reduction.
         neg_mask = selected & (values.to(tl.int32, bitcast=True) < 0)
-        packed = tl.sum(
-            selected.to(tl.int32) * 65536 + neg_mask.to(tl.int32), axis=0
-        )
+        packed = tl.sum(selected.to(tl.int32) * 65536 + neg_mask.to(tl.int32), axis=0)
         selected_count = packed // 65536
         negative = packed & 65535
         masked = tl.where(selected, values, 1.0)
@@ -755,7 +753,6 @@ def _scatter_reduce_prod_general_kernel(
     tl.store(out + output_offset, product)
 
 
-
 # ---------------------------------------------------------------------------
 # 2-D row-wise fast path (contiguous, dim=-1, index/src shape == inp shape).
 #
@@ -794,7 +791,11 @@ def _tle_atomic_add_i32(val, ptr):
 @triton.jit
 def _tle_atomic_max_f32(val, ptr):
     tl.inline_asm_elementwise(
-        asm="1: loada.w $0, $4; setle.f $2, $0, $0; bneq $2, zero, 3f; addli $1, $0, 0; j 4f; 3: setle.f $2, $3, $0; bneq $2, zero, 5f; addli $1, $3, 0; j 4f; 5: addli $1, $0, 0; 4: storea.w $2, $1, $4; bneq $2, zero, 1b;",
+        asm=(
+            "1: loada.w $0, $4; setle.f $2, $0, $0; bneq $2, zero, 3f; addli $1, $0, 0; j 4f; 3: setle.f $2, $3, "
+            "$0; bneq $2, zero, 5f; addli $1, $3, 0; j 4f; 5: addli $1, $0, 0; 4: storea.w $2, $1, $4; bneq $2, "
+            "zero, 1b;"
+        ),
         constraints="=&r,=&r,=&r,r,r",
         args=[val, ptr],
         dtype=(tl.int32, tl.float32, tl.int32),
@@ -806,7 +807,11 @@ def _tle_atomic_max_f32(val, ptr):
 @triton.jit
 def _tle_atomic_min_f32(val, ptr):
     tl.inline_asm_elementwise(
-        asm="1: loada.w $0, $4; setle.f $2, $0, $0; bneq $2, zero, 3f; addli $1, $0, 0; j 4f; 3: setle.f $2, $0, $3; bneq $2, zero, 5f; addli $1, $3, 0; j 4f; 5: addli $1, $0, 0; 4: storea.w $2, $1, $4; bneq $2, zero, 1b;",
+        asm=(
+            "1: loada.w $0, $4; setle.f $2, $0, $0; bneq $2, zero, 3f; addli $1, $0, 0; j 4f; 3: setle.f $2, $0, "
+            "$3; bneq $2, zero, 5f; addli $1, $3, 0; j 4f; 5: addli $1, $0, 0; 4: storea.w $2, $1, $4; bneq $2, "
+            "zero, 1b;"
+        ),
         constraints="=&r,=&r,=&r,r,r",
         args=[val, ptr],
         dtype=(tl.int32, tl.float32, tl.int32),
@@ -896,11 +901,7 @@ def _tle_scatter_reduce_kernel(
             negbit = (sbits < 0).to(tl.int32)
             one = tl.full([XR, CK], 1, tl.int32)
             inc1 = is_zero.to(tl.int32) + (is_inf.to(tl.int32) << 16)
-            inc2 = (
-                is_nan.to(tl.int32)
-                + (one << 13)
-                + (negbit << 26)
-            )
+            inc2 = is_nan.to(tl.int32) + (one << 13) + (negbit << 26)
             _tle_atomic_add_f32(logv, q.to(tl.int64))
             _tle_atomic_add_i32(inc1, tle.gpu.local_ptr(aux1, (lq,)).to(tl.int64))
             _tle_atomic_add_i32(inc2, tle.gpu.local_ptr(aux2, (lq,)).to(tl.int64))
@@ -913,9 +914,7 @@ def _tle_scatter_reduce_kernel(
                 _tle_atomic_add_f32(vv, q.to(tl.int64))
             if NEED_COUNT:
                 qc = tle.gpu.local_ptr(cnt, (lq,))
-                _tle_atomic_add_i32(
-                    tl.full([XR, CK], 1, tl.int32), qc.to(tl.int64)
-                )
+                _tle_atomic_add_i32(tl.full([XR, CK], 1, tl.int32), qc.to(tl.int64))
     _tle_bar_sm(bd)
 
     for c in tl.static_range(0, K, CK):
@@ -943,9 +942,7 @@ def _tle_scatter_reduce_kernel(
             src_res = tl.where(
                 nan_cond,
                 nan_res,
-                tl.where(
-                    zcnt > 0, zero_res, tl.where(icnt > 0, inf_res, finite_res)
-                ),
+                tl.where(zcnt > 0, zero_res, tl.where(icnt > 0, inf_res, finite_res)),
             )
             if INCLUDE_SELF:
                 res = src_res * base
@@ -1048,6 +1045,7 @@ def _tle_scatter_reduce_fast(inp, dim, index, src, out, reduce, include_self):
         )
     return True
 
+
 _REDUCTIONS = {"sum": 0, "prod": 1, "mean": 2, "amax": 3, "amin": 4}
 # Widest single-tile scan kept for the fixed-width kernels. Longer scatter
 # axes use the staged partial/combine pair with _CHUNK_BLOCK-wide tiles.
@@ -1091,8 +1089,7 @@ def _canonicalize_active_prefix(inp, dim, index, src, reduce, include_self):
     ).reshape(tuple(active_inp.shape))
 
     if all(
-        axis == dim or size == inp.size(axis)
-        for axis, size in enumerate(index_shape)
+        axis == dim or size == inp.size(axis) for axis, size in enumerate(index_shape)
     ):
         return active_result
 
@@ -1154,9 +1151,7 @@ def scatter_reduce(inp, dim, index, src, reduce, *, include_self=True, _out=None
         and dim == 1
         and index.shape == inp.shape
         and src.shape == inp.shape
-        and _tle_scatter_reduce_fast(
-            inp, dim, index, src, result, reduce, include_self
-        )
+        and _tle_scatter_reduce_fast(inp, dim, index, src, result, reduce, include_self)
     ):
         return result
 
