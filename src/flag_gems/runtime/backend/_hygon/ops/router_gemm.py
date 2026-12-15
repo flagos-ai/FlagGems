@@ -20,6 +20,7 @@ The host dispatch selects GEMV, shared-row GEMV, two-stage Split-K, or GEMM.
 FlagTune searches a bounded candidate set within the selected kernel family.
 """
 
+import logging
 from functools import lru_cache
 
 import torch
@@ -31,6 +32,8 @@ from flag_gems.ops.mm_streamk import swizzle_tile
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
+
+logger = logging.getLogger(__name__)
 
 __all__ = ["router_gemm"]
 
@@ -681,6 +684,7 @@ def _router_fast(x, weight):
 
 def router_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """FP16/BF16/FP32 router projection, with FP32 accumulation and output."""
+    logger.debug("GEMS_HYGON ROUTER_GEMM")
     if x.ndim != 2 or weight.ndim != 2:
         raise ValueError("router_gemm expects two rank-2 tensors")
     if x.shape[1] != weight.shape[1]:

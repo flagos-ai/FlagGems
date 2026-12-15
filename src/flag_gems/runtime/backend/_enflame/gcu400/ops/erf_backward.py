@@ -40,7 +40,7 @@ _GRID_CAP = 65535
 
 def erf_backward(grad_output: torch.Tensor, x: torch.Tensor):
     """Gradient of ``erf``: elementwise ``grad_output * 2/sqrt(pi) * exp(-x^2)``."""
-    logger.debug("GEMS_ENFLAME ERF_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 ERF_BACKWARD")
     if grad_output.numel() == 0:
         return torch.empty(grad_output.shape, dtype=x.dtype, device=x.device)
 

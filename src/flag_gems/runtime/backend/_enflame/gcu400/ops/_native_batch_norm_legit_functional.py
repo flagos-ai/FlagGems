@@ -419,7 +419,7 @@ def _native_batch_norm_legit_functional(
     eps=1e-05,
 ):
     """GCU400 functional batch norm, returning the output / save_mean / save_var and other five-tuple values."""
-    logger.debug("GEMS_ENFLAME _NATIVE_BATCH_NORM_LEGIT_FUNCTIONAL")
+    logger.debug("GEMS_ENFLAME_GCU400 _NATIVE_BATCH_NORM_LEGIT_FUNCTIONAL")
 
     input_3d = make_3d_for_bn(input)
     batch_dim, feat_dim, spatial_dim = input_3d.shape

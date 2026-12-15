@@ -30,11 +30,15 @@ partial DMA and no element-wise masked store ever runs. Non-contiguous
 destinations take a generic strided scatter (correctness path only).
 """
 
+import logging
+
 import torch
 import torch_npu  # noqa: F401  (must precede the triton import on this backend)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # 2048 elements is a 16 KiB DMA tile for int64 and 8 KiB for int32; well inside
 # the 192 KiB per-vector-core UB budget for a single live buffer. The tile is
@@ -157,6 +161,7 @@ def _tile_for(n):
 
 
 def row_indices_copy_out(self, out=None):
+    logger.debug("GEMS_ASCEND ROW_INDICES_COPY_OUT")
     if not isinstance(self, torch.Tensor):
         raise TypeError("row_indices_copy(): self must be a torch.Tensor")
 

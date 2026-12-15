@@ -1250,7 +1250,7 @@ def batch_norm(
     momentum=0.1,
     eps=1e-05,
 ):
-    logger.debug("GEMS BATCHNORM_FORWARD")
+    logger.debug("GEMS BATCH_NORM")
 
     input_3d = make_3d_for_bn(input)
 
