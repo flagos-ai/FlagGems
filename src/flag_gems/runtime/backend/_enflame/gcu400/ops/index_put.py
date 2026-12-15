@@ -442,15 +442,38 @@ _index_put_func = IndexPutFunction()
 
 
 def index_put(inp, indices, values, accumulate=False):
-    logger.debug("GEMS_ENFLAME INDEX_PUT")
+    logger.debug("GEMS_ENFLAME_GCU400 INDEX_PUT")
+
+    if (
+        torch.is_grad_enabled()
+        and isinstance(inp, torch.Tensor)
+        and (
+            inp.requires_grad
+            or (isinstance(values, torch.Tensor) and values.requires_grad)
+        )
+    ):
+        # No aten backward schema exists, so route differentiable forwards through the FlagGems bridge.
+        from .index_put_impl_backward_ import IndexPutImplBackwardFunction
+
+        out = inp.clone()
+        return IndexPutImplBackwardFunction.apply(
+            out, list(indices), values, accumulate
+        )
 
     out = inp.clone()
     return index_put_(out, indices, values, accumulate)
 
 
-def index_put_(inp, indices, values, accumulate=False):
-    logger.debug("GEMS_ENFLAME INDEX_PUT_")
+def _prepare_index_put(inp, indices, values):
+    """Normalize ``(indices, values)`` into the layout the kernel expects.
 
+    Returns ``(inp_view, tensor_indices, values, unique_writer, perm_order,
+    values_inv_perm)`` where ``inp_view`` is ``inp`` (or a permuted view of it)
+    with all tensor indices in the leading dims, ``perm_order`` is the
+    permutation applied to ``inp`` (``None`` when no transpose was needed) and
+    ``values_inv_perm`` maps a kernel-orientation ``values`` gradient back to its
+    natural (user-facing) orientation (``None`` when no reorder is required).
+    """
     indices = list(indices)
 
     if not indices:
@@ -514,6 +537,7 @@ def index_put_(inp, indices, values, accumulate=False):
             len(indices) - len(tensor_pos)
         )
     else:
+        perm_order = None
         inp_view = inp
         final_indices = indices
 
@@ -524,6 +548,7 @@ def index_put_(inp, indices, values, accumulate=False):
 
     target_shape = broadcast_shape + slice_shape
     values = values.to(inp.device)
+    values_inv_perm = None
     if need_transpose and is_contiguous:
         num_before = tensor_pos[0]
 
@@ -539,6 +564,9 @@ def index_put_(inp, indices, values, accumulate=False):
             list(range(B, B + T)) + list(range(0, B)) + list(range(B + T, values.ndim))
         )
         values = values.permute(val_perm)
+        values_inv_perm = [0] * len(val_perm)
+        for i, p in enumerate(val_perm):
+            values_inv_perm[p] = i
     else:
         # direct broadcast
         values = values.broadcast_to(target_shape)
@@ -549,6 +577,15 @@ def index_put_(inp, indices, values, accumulate=False):
     # can use plain read-modify-write instead of low-throughput scalar
     # atomics (bool-mask accumulate: 0.96ms -> 0.13ms measured on L600).
     unique_writer = bool_mask_count == 1 and other_tensor_count == 0
+    return inp_view, tensors, values, unique_writer, perm_order, values_inv_perm
+
+
+def index_put_(inp, indices, values, accumulate=False):
+    logger.debug("GEMS_ENFLAME_GCU400 INDEX_PUT_")
+
+    inp_view, tensors, values, unique_writer, _, _ = _prepare_index_put(
+        inp, indices, values
+    )
     _index_put_func(inp_view, tensors, values, accumulate, unique_writer)
 
     return inp
@@ -560,55 +597,7 @@ def _index_put_impl_(inp, indices, values, accumulate=False, unsafe=False):
     # The `unsafe` parameter is a hint to PyTorch for bounds checking.
     # Our implementation always performs bounds checking, so we ignore this parameter.
     # This is consistent with how PyTorch handles it internally.
-
-    # Coordinates expanded by torch.where(bool mask) are naturally unique, so accumulation has no address contention
-    # and plain read-modify-write can replace low-throughput scalar atomics; integer indices may duplicate, so keep the
-    # atomic path.
-    unique_writer = False
-    indices = list(indices)
-    if len(indices) == 1 and indices[0].dtype == torch.bool:
-        unique_writer = True
-        mask = indices[0]
-
-        if mask.device != inp.device:
-            mask = mask.to(inp.device)
-
-        indices = list(torch.where(mask))
-
-        K = indices[0].numel()
-        target_shape = (K,) + inp.shape[len(indices) :]
-
-        if values.numel() == 1:
-            values = torch.full(
-                target_shape, values.item(), dtype=inp.dtype, device=inp.device
-            )
-        elif values.numel() == K:
-            values = values.reshape((K,)).expand(target_shape)
-
-    indices = [
-        (
-            index.to(inp.device)
-            if index is not None and index.device != inp.device
-            else index
-        )
-        for index in indices
-    ]
-
-    target_shape = get_max_rank_shape(indices)
-    broadcast_indices(indices, target_shape)
-    target_shape += inp.shape[len(indices) :]
-    # Filter out None values for kernel call (only tensor indices)
-    # Must be done AFTER broadcast_indices, as broadcast may create new tensors
-    tensor_indices = [idx for idx in indices if idx is not None]
-    if not tensor_indices:
-        raise ValueError("At least one non-None index tensor is required")
-
-    if values.device != inp.device:
-        values = values.to(inp.device)
-    values = torch.broadcast_to(values, target_shape)
-
-    _index_put_func(inp, tensor_indices, values, accumulate, unique_writer)
-    return inp
+    return index_put_(inp, indices, values, accumulate=accumulate)
 
 
 def _install_torch_index_put_shims() -> None:

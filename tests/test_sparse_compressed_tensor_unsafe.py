@@ -100,6 +100,7 @@ def test_sparse_compressed_tensor_unsafe(nnz, layout, dtype):
 
 
 @pytest.mark.sparse_compressed_tensor_unsafe
+@utils._SKIP_FP64
 @pytest.mark.parametrize("nnz", [1, 4])
 @pytest.mark.parametrize("layout", [lo for lo, _, _, _ in LAYOUTS])
 @pytest.mark.parametrize("dtype", COMPRESSED_UNSAFE_DTYPES)

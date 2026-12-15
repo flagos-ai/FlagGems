@@ -76,9 +76,11 @@ _DEBUG_ENABLED = logger.isEnabledFor(logging.DEBUG)
 # (4.97us vs 4.42us), while at 256KB+ it is neutral (6.89us vs 6.93us) and
 # keeps the streaming read from evicting useful lines.
 _FLAT_PLAN = (
-    (8192, 1024, 4, False),
-    (131072, 4096, 8, False),
-    (None, 4096, 8, True),
+    (16384, 1024, 1, False),
+    (32768, 512, 1, False),
+    (65536, 2048, 1, False),
+    (131072, 1024, 1, False),
+    (None, 4096, 4, False),
 )
 _SCATTER_BLOCK = 1024
 _SCATTER_WARPS = 4
@@ -378,11 +380,11 @@ def _row_indices_copy_impl(self: torch.Tensor, *, out=None):
 
 def row_indices_copy(self: torch.Tensor):
     if _DEBUG_ENABLED:
-        logger.debug("GEMS_ENFLAME ROW_INDICES_COPY")
+        logger.debug("GEMS_ENFLAME_GCU400 ROW_INDICES_COPY")
     return _row_indices_copy_impl(self)
 
 
 def row_indices_copy_out(self: torch.Tensor, *, out: torch.Tensor):
     if _DEBUG_ENABLED:
-        logger.debug("GEMS_ENFLAME ROW_INDICES_COPY_OUT")
+        logger.debug("GEMS_ENFLAME_GCU400 ROW_INDICES_COPY_OUT")
     return _row_indices_copy_impl(self, out=out)

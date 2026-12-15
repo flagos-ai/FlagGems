@@ -259,6 +259,10 @@ def test_addcmul_backward_noncontiguous(dtype):
 @pytest.mark.addcmul_backward
 def test_addcmul_backward_fused_kernel_count():
     """The three addcmul gradients are emitted by one Triton kernel."""
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "torch.profiler does not populate GCU device_time_total on enflame backend"
+        )
     from torch.profiler import ProfilerActivity, profile
 
     shape = (4096,)
