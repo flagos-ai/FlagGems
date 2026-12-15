@@ -12,12 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+
+logger = logging.getLogger(__name__)
 
 
 @libentry()
@@ -136,6 +140,7 @@ def _router_reduce(
 
 def router_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """Compute router scores with FP32 accumulation and output."""
+    logger.debug("GEMS_ASCEND ROUTER_GEMM")
     if x.ndim != 2 or weight.ndim != 2 or x.shape[1] != weight.shape[1]:
         raise ValueError("router_gemm expects x[M, K] and weight[N, K]")
     if x.device != weight.device or x.dtype != weight.dtype:
