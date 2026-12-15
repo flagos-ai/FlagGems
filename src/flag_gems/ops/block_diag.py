@@ -130,7 +130,6 @@ def block_diag_varlen_general_kernel(
 
 def _block_diag_forward(*tensors):
     """Block diagonal matrix construction using Triton kernel."""
-    logger.debug("GEMS BLOCK_DIAG")
 
     # Handle case where tensors is passed as a single list/tuple
     if len(tensors) == 1 and isinstance(tensors[0], (list, tuple)):
@@ -379,6 +378,7 @@ class BlockDiagFunction(torch.autograd.Function):
 
 
 def block_diag(*tensors):
+    logger.debug("GEMS BLOCK_DIAG")
     if len(tensors) == 1 and isinstance(tensors[0], (list, tuple)):
         tensors = tuple(tensors[0])
     if torch.is_grad_enabled() and any(x.requires_grad for x in tensors):
