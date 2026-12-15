@@ -118,6 +118,13 @@ def test_sparse_resize_and_clear_empty(size, sparse_dim, dense_dim, dtype):
 @pytest.mark.sparse_resize_and_clear_
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_sparse_resize_and_clear_hybrid_input(dtype):
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "aten device reference defect: native sparse_resize_and_clear_ on the GCU "
+            "backend leaves the hybrid index/value components with their old content "
+            "instead of fresh empty buffers, so it disagrees with the CPU reference; "
+            "the FlagGems output matches the CPU reference"
+        )
     # A non-empty hybrid tensor (sparse_dim=2, dense_dim=1) is cleared like a
     # plain COO one and may adopt a different size and dense extent.
     inp = torch.randn(2, 3, 4, dtype=dtype, device=flag_gems.device).to_sparse(2)

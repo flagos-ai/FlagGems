@@ -457,7 +457,7 @@ def _mul_fast_broadcast(
 
 
 def mul(A, B):
-    logger.debug("GEMS_TSINGMICRO MUL")
+    logger.debug("GEMS_TSINGMICRO_TX82 MUL")
     A_is_complex = (isinstance(A, torch.Tensor) and A.is_complex()) or isinstance(
         A, complex
     )
@@ -526,7 +526,7 @@ def mul(A, B):
 
 
 def mul_(A, B):
-    logger.debug("GEMS_TSINGMICRO MUL_")
+    logger.debug("GEMS_TSINGMICRO_TX82 MUL_")
     if isinstance(B, torch.Tensor):
         if B.device != A.device and B.dim() == 0:
             assert B.device == torch.device("cpu"), "expect scalar tensor on cpu"

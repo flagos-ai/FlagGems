@@ -1698,7 +1698,7 @@ def _launch_geqrt_mcta(
     )
 
 
-def _launch_larft(V, tau, Tout, m, kk, ib, B):
+def _launch_larft(V, tau, Tout, m, kk, ib, B, num_warps=None, rm=None):
     M = m - kk
     sVb, sVm, sVn = V.stride()
     sTauB, sTauN = tau.stride()
@@ -1717,10 +1717,10 @@ def _launch_larft(V, tau, Tout, m, kk, ib, B):
         sTb,
         sTm,
         sTn,
-        RM=_PANEL_RM,
+        RM=_PANEL_RM if rm is None else rm,
         IBN=max(16, triton.next_power_of_2(ib)),
         INVERT=_LARFT_INVERT_ON_GCU400 and V.element_size() == 4,
-        num_warps=_LARFT_WARPS,
+        num_warps=_LARFT_WARPS if num_warps is None else num_warps,
     )
 
 
@@ -2494,7 +2494,7 @@ def _validate_out(out, dtype, batch_shape, m, n, mode):
 
 
 def linalg_qr(A, mode="reduced", *, out=None):
-    logger.debug("GEMS_ENFLAME LINALG_QR")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_QR")
     return _linalg_qr(A, mode, out=out)
 
 
@@ -2604,7 +2604,9 @@ def _linalg_qr(A, mode="reduced", *, out=None):
     if _TALL_SPLIT_ENABLE and not is_ts and m > _MCTA_ROWS and n <= m:
         split = _tall_split_qr(W, m, n, k, mode, B, qcols, out_Q, out_R)
         if split is not None:
-            logger.debug("GEMS_ENFLAME LINALG_QR tall row split (m=%d, n=%d)", m, n)
+            logger.debug(
+                "GEMS_ENFLAME_GCU400 LINALG_QR tall row split (m=%d, n=%d)", m, n
+            )
             Q, R = split
             if mode == "r":
                 return (Q, R.reshape(*batch_shape, k, n))
@@ -2662,7 +2664,7 @@ def _linalg_qr(A, mode="reduced", *, out=None):
 
 
 def linalg_qr_out(A, mode="reduced", *, Q, R):
-    logger.debug("GEMS_ENFLAME LINALG_QR_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_QR_OUT")
     return _linalg_qr(A, mode, out=(Q, R))
 
 

@@ -483,7 +483,7 @@ def _dirichlet_grad_func(x, alpha, total):
 
 
 def _dirichlet_grad(x, alpha, total):
-    logger.debug("GEMS_ENFLAME DIRICHLET_GRAD")
+    logger.debug("GEMS_ENFLAME_GCU400 DIRICHLET_GRAD")
     # The ATen reference only implements the AT_DISPATCH_FLOATING_TYPES path
     # (float32 / float64); reject other dtypes explicitly to match the CUDA
     # dispatcher behaviour.
@@ -501,7 +501,7 @@ def _dirichlet_grad(x, alpha, total):
 
 
 def _dirichlet_grad_into(x, alpha, total, *, out):
-    logger.debug("GEMS_ENFLAME DIRICHLET_GRAD_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 DIRICHLET_GRAD_OUT")
     assert x.dtype in (
         torch.float32,
         torch.float64,
