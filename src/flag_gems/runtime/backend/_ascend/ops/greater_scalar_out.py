@@ -40,11 +40,15 @@ The bool destination is written through a zero-copy int8 view so the store stays
 a bulk vector/DMA store instead of a scalarized i1 store.
 """
 
+import logging
+
 import torch
 import torch_npu  # noqa: F401  -- must precede the triton import in this runtime
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # --- runtime device query (cached; never hard-coded from the dev device) ------
 _NVEC = {}
@@ -116,6 +120,7 @@ def _greater_small(a_ptr, o_ptr, n, b, TILE: tl.constexpr):
 
 
 def greater_scalar_out(A, B, *, out=None):
+    logger.debug("GEMS_ASCEND GREATER_SCALAR_OUT")
     if out is None:
         out = torch.empty(A.shape, dtype=torch.bool, device=A.device)
     n = A.numel()
