@@ -134,6 +134,32 @@ def _make_int_input(dtype, shape, low, high):
     return inp
 
 
+def ref_acosh(x):
+    # Kunlunxin eager acosh computes the naive log(x + sqrt(x*x - 1)) form,
+    # which overflows to inf for x near the fp32/bf16 max and returns +/-inf
+    # instead of NaN for large negative x (the same defects the _kunlunxin
+    # kernel avoids with the factored identity).  Compute the reference on CPU
+    # there.  Other backends keep the on-device reference.
+    if flag_gems.vendor_name != "kunlunxin":
+        return torch.acosh(x)
+    x_cpu = x.cpu() if isinstance(x, torch.Tensor) else x
+    ref = torch.acosh(x_cpu)
+    if not utils.TO_CPU and isinstance(x, torch.Tensor):
+        ref = ref.to(x.device)
+    return ref
+
+
+def ref_acosh_(x):
+    # Same device-reference defect as ref_acosh, for the in-place overload.
+    if flag_gems.vendor_name != "kunlunxin":
+        return torch.acosh_(x)
+    x_cpu = x.cpu() if isinstance(x, torch.Tensor) else x
+    ref = torch.acosh_(x_cpu)
+    if not utils.TO_CPU and isinstance(x, torch.Tensor):
+        ref = ref.to(x.device)
+    return ref
+
+
 @pytest.mark.acosh
 @pytest.mark.parametrize("shape", ACOSH_SHAPES)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES + FP8_DTYPES)
@@ -156,7 +182,7 @@ def test_acosh(shape, dtype, value_range):
     else:
         ref_inp = utils.to_reference(inp)
 
-        ref_out = torch.acosh(ref_inp)
+        ref_out = ref_acosh(ref_inp)
         res_out = flag_gems.acosh(inp)
 
         # Three of the five ranges sit outside acosh's domain [1, inf), so the
@@ -180,7 +206,7 @@ def test_acosh_int_promote(shape, dtype, value_range):
     inp = _make_int_input(dtype, shape, low, high)
     ref_inp = utils.to_reference(inp)
 
-    ref_out = torch.acosh(ref_inp)
+    ref_out = ref_acosh(ref_inp)
     res_out = flag_gems.acosh(inp)
 
     assert res_out.dtype == torch.float32
@@ -196,7 +222,7 @@ def test_acosh_(shape, dtype, value_range):
     inp = _make_float_input(dtype, shape, low, high)
     ref_inp = utils.to_reference(inp.clone())
 
-    ref_out = torch.acosh_(ref_inp)
+    ref_out = ref_acosh_(ref_inp)
     res_out = flag_gems.acosh_(inp)
 
     # Out-of-domain inputs yield NaN on both sides; equal_nan=True.
