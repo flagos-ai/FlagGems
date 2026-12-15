@@ -240,7 +240,11 @@ def int_repr(self, out=None):
             itemsize = out.element_size()
             head = min(numel, (_ALIGN_BYTES - misalign) // itemsize)
             rest = numel - head
-            bulk = rest - rest % _BLOCK
+            # The bulk kernel is launched with BLOCK=_FLAT_BLOCK and a grid of
+            # bulk // _FLAT_BLOCK, so the bulk length must round down on the
+            # same multiple as its grid; otherwise a gap between the covered
+            # span and the tail is never copied.
+            bulk = rest - rest % _FLAT_BLOCK
             if head:
                 _int_repr_flat_kernel[(1,)](in_view, out, head, BLOCK=_HEAD_BLOCK)
             if bulk:
