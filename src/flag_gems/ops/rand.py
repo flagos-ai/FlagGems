@@ -88,7 +88,7 @@ def rand(size, *, dtype=None, layout=None, device=None, pin_memory=None):
     # (TODO) Using Triton autotuner makes kernel parameters opaque to the caller,
     # hence we cannot obtain the per thread offset as in Pytorch.
     increment = triton.cdiv(N, UNROLL)
-    philox_seed, philox_offset = philox_backend_seed_offset(increment)
-    with torch_device_fn.device(device):
+    with torch_device_fn.device(out.device.index):
+        philox_seed, philox_offset = philox_backend_seed_offset(increment)
         rand_kernel[grid_fn](out, N, philox_seed, philox_offset)
     return out
