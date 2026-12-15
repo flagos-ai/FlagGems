@@ -265,7 +265,7 @@ def diag_embed_backward(
     dim2: int = -1,
 ):
     """Gradient of ``torch.diag_embed``: the diagonal of the upstream gradient."""
-    logger.debug("GEMS_GCU400 DIAG_EMBED_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 DIAG_EMBED_BACKWARD")
 
     rank = x.ndim + 1
     a = dim1 % rank

@@ -100,6 +100,25 @@ def test_copy_inplace_same_dtype(shape, dtype):
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
 )
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend custom _flat_plan has not guarded singleton int32 view yet",
+)
+@pytest.mark.parametrize("src_step,dst_step", [(3, 1), (1, 3), (3, 3)])
+def test_copy_singleton_nonunit_stride(src_step, dst_step):
+    src = torch.tensor([11, 21, 31], dtype=torch.int64, device=flag_gems.device)
+    dst = torch.tensor([-1, -2, -3], dtype=torch.int64, device=flag_gems.device)
+    src_view = src[1:2:src_step]
+    dst_view = dst[1:2:dst_step]
+    res = flag_gems.copy_(dst_view, src_view)
+    assert res is dst_view
+    assert dst.tolist() == [-1, 21, -3]
+
+
+@pytest.mark.copy_
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+)
 def test_copy_inplace_broadcast():
     dst_shape = (2, 3)
     src = torch.arange(0, 3, dtype=torch.float32, device=flag_gems.device)

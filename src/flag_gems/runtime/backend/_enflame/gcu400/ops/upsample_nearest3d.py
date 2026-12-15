@@ -503,7 +503,7 @@ def upsample_nearest3d(
     scales_h: Optional[float] = None,
     scales_w: Optional[float] = None,
 ) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME UPSAMPLE_NEAREST3D")
+    logger.debug("GEMS_ENFLAME_GCU400 UPSAMPLE_NEAREST3D")
     assert input.device.type == device
     assert input.ndim == 5, "The ndim of input must be 5"
 

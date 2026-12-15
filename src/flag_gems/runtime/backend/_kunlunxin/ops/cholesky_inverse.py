@@ -50,9 +50,13 @@ backend fp64 inputs never reach the kernels (torch.linalg.cholesky
 silently returns fp32 for fp64 requests), the kernels are dtype-generic.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _CBLK = 64  # max vector lanes for the serial kernels (compile safe;
 # 128-wide unmasked vectors miscompile on TritonXPU)
@@ -336,6 +340,7 @@ def _run_blocked(A):
 def cholesky_inverse(a, upper=False):
     """Compute the inverse of a symmetric positive-definite matrix from its
     Cholesky factor (lower by default, or upper)."""
+    logger.debug("GEMS_KUNLUNXIN CHOLESKY_INVERSE")
     assert a.dtype in (
         torch.float32,
         torch.float64,
