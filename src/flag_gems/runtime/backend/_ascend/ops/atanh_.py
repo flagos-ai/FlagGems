@@ -198,9 +198,9 @@ def _launch_layout(x, out, mode, grad=None):
     if n == 0:
         return out
     if x.is_contiguous() and (grad is None or grad.is_contiguous()):
-        # A rank-zero descriptor is never dereferenced. Keep its pointer
-        # type identical to the runtime layout descriptor.
-        layout, rank = triton.reinterpret(x, tl.int64), 0
+        # The flat modes compile out all layout loads. Pass a real tensor
+        # so profiler hooks can still inspect the unused pointer argument.
+        layout, rank = x, 0
         mode = "flat_" + mode
         block = 4096
     else:
