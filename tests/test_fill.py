@@ -125,6 +125,42 @@ def test_fill_scalar_(value, shape, dtype):
     flag_gems.fill_scalar_(x, value)
 
 
+@pytest.mark.fill_backward_
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("shape", [(0,), (3, 4)])
+@pytest.mark.parametrize("tensor_value", [False, True])
+@pytest.mark.parametrize("view", [False, True])
+def test_fill_backward_(dtype, shape, tensor_value, view):
+    inp = torch.randn(shape, device=flag_gems.device, dtype=dtype)
+    grad = torch.ones_like(inp)
+    ref = utils.to_reference(inp.detach(), False).requires_grad_()
+    actual = inp.detach().requires_grad_()
+    ref_grad = utils.to_reference(grad, False)
+    ref_target = ref.clone()
+    target = actual.clone()
+    if view and len(shape) > 1:
+        ref_target = ref_target.T
+        target = target.T
+        ref_grad = ref_grad.T
+        grad = grad.T
+    if tensor_value:
+        value = torch.tensor(
+            2.0, device=flag_gems.device, dtype=dtype, requires_grad=True
+        )
+        ref_value = utils.to_reference(value.detach(), False).requires_grad_()
+        expected = torch.autograd.grad(
+            ref_target.fill_(ref_value), (ref, ref_value), ref_grad
+        )
+        result = torch.autograd.grad(
+            flag_gems.fill_tensor_(target, value), (actual, value), grad
+        )
+        utils.gems_assert_close(result[1], expected[1], dtype)
+    else:
+        expected = torch.autograd.grad(ref_target.fill_(2.0), ref, ref_grad)
+        result = torch.autograd.grad(flag_gems.fill_scalar_(target, 2.0), actual, grad)
+    utils.gems_assert_equal(result[0], expected[0])
+
+
 @pytest.mark.fill_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("shape", [(0,), (3, 4)])
@@ -153,10 +189,15 @@ def test_fill_backward(dtype, shape, tensor_value):
     utils.gems_assert_equal(result[0], expected[0])
 
 
-@pytest.mark.fill_backward
+@pytest.mark.parametrize(
+    "inplace",
+    [
+        pytest.param(False, marks=pytest.mark.fill_backward, id="outplace"),
+        pytest.param(True, marks=pytest.mark.fill_backward_, id="inplace"),
+    ],
+)
 @pytest.mark.parametrize("value_device", ["cpu", "gpu"])
-def test_fill_tensor_value_gradient_mixed_dtype(value_device):
-    inplace = False
+def test_fill_tensor_value_gradient_mixed_dtype(value_device, inplace):
     inp = torch.randn((3, 4), device=flag_gems.device, dtype=torch.float16)
     grad = torch.ones_like(inp)
     ref = utils.to_reference(inp.detach(), False).requires_grad_()
@@ -187,10 +228,15 @@ def test_fill_tensor_value_gradient_mixed_dtype(value_device):
     utils.gems_assert_equal(result[1], expected[1])
 
 
-@pytest.mark.fill_backward
+@pytest.mark.parametrize(
+    "inplace",
+    [
+        pytest.param(False, marks=pytest.mark.fill_backward, id="outplace"),
+        pytest.param(True, marks=pytest.mark.fill_backward_, id="inplace"),
+    ],
+)
 @pytest.mark.parametrize("value_device", ["cpu", "gpu"])
-def test_fill_tensor_double_backward(value_device):
-    inplace = False
+def test_fill_tensor_double_backward(value_device, inplace):
     x = torch.randn((3, 4), device=flag_gems.device, requires_grad=True)
     value = torch.tensor(
         2.0,
@@ -291,5 +337,56 @@ def test_fill_sliced_view_tensor(shape, slc, dtype, value):
     ref_value_tensor = utils.to_reference(value_tensor, False)
     ref_x[slc] = ref_value_tensor
     flag_gems.fill_tensor_(x[slc], value_tensor)
+
+    utils.gems_assert_equal(x, ref_x)
+
+
+FILL_STRIDED_VIEW_CASES = [
+    # Slices whose stride is not 1 in the last dimension: the flat store kernel
+    # would write past the view, so these guard the stride-aware fallback.
+    ((4, 8), (slice(None), slice(None, None, 2))),
+    ((8, 4), (slice(None, None, 2), slice(None))),
+    ((2, 3, 8), (slice(None), slice(None), slice(1, None, 3))),
+]
+
+
+@pytest.mark.fill_scalar_
+@pytest.mark.parametrize("shape, slc", FILL_STRIDED_VIEW_CASES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro",
+    reason="Issues #3861: some ops hang in op tests",
+)
+def test_fill_scalar_strided_view(shape, slc, dtype):
+    """In-place fill must only touch the elements of a strided view (Issue #9914)."""
+    x = torch.ones(shape, device=flag_gems.device, dtype=dtype)
+    ref_x = utils.to_reference(x, False)
+    x_view = x[slc]
+    assert not x_view.is_contiguous()
+
+    ref_x[slc] = 3
+    flag_gems.fill_scalar_(x_view, 3)
+
+    utils.gems_assert_equal(x, ref_x)
+
+
+@pytest.mark.fill_tensor_
+@pytest.mark.parametrize("shape, slc", FILL_STRIDED_VIEW_CASES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro",
+    reason="Issues #3861: some ops hang in op tests",
+)
+def test_fill_tensor_strided_view(shape, slc, dtype):
+    """Tensor-valued in-place fill must stay inside a strided view (Issue #9914)."""
+    x = torch.ones(shape, device=flag_gems.device, dtype=dtype)
+    ref_x = utils.to_reference(x, False)
+    x_view = x[slc]
+    assert not x_view.is_contiguous()
+
+    value_tensor = torch.tensor(3, device=flag_gems.device, dtype=dtype)
+    ref_value_tensor = utils.to_reference(value_tensor, False)
+    ref_x[slc] = ref_value_tensor
+    flag_gems.fill_tensor_(x_view, value_tensor)
 
     utils.gems_assert_equal(x, ref_x)

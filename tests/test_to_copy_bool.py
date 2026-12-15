@@ -14,10 +14,9 @@
 
 import math
 
+import flag_gems
 import pytest
 import torch
-
-import flag_gems
 from flag_gems.ops.to import to_copy
 
 from . import accuracy_utils as utils
@@ -142,7 +141,12 @@ def test_to_copy_other_destination_controls(dtype):
     device = cpu.to(flag_gems.device)
     actual = to_copy(device, dtype=dtype)
     assert actual is not device and actual.dtype == dtype
-    torch.testing.assert_close(actual.cpu(), cpu.to(dtype), rtol=0, atol=0)
+    utils.gems_assert_close(
+        actual.cpu().view(torch.uint8),
+        cpu.to(dtype).view(torch.uint8),
+        torch.uint8,
+        atol=0,
+    )
 
 
 @pytest.mark.to_copy
@@ -157,4 +161,4 @@ def test_to_copy_bool_device_transfer_controls(direction):
         actual = to_copy(cpu.to(flag_gems.device), dtype=torch.bool, device="cpu")
     else:
         actual = to_copy(cpu, dtype=torch.bool, device="cpu")
-    torch.testing.assert_close(actual.cpu(), cpu.to(torch.bool), rtol=0, atol=0)
+    utils.gems_assert_close(actual.cpu(), cpu.to(torch.bool), torch.bool, atol=0)

@@ -24,14 +24,23 @@ from . import base
 from .conftest import Config
 
 GROUP_SIZE = 128
+# On A100 the generic Triton kernel can widen E5M2 in software.
+NVIDIA_SM80 = (
+    flag_gems.vendor_name == "nvidia"
+    and torch.cuda.is_available()
+    and torch.cuda.get_device_capability() == (8, 0)
+)
 FP8_DTYPE = (
     torch.float8_e4m3fn
     if flag_gems.vendor_name in ("ascend", "hygon", "mthreads", "nvidia")
+    and not NVIDIA_SM80
     else torch.float8_e5m2
 )
 
 
 def _fp8_available():
+    if flag_gems.vendor_name == "enflame":
+        return hasattr(torch, "float8_e5m2")
     if flag_gems.device == "npu":
         return torch.npu.is_available() and hasattr(torch, "float8_e4m3fn")
     if flag_gems.device == "musa":
@@ -41,6 +50,7 @@ def _fp8_available():
         and hasattr(torch, "float8_e5m2")
         and (
             flag_gems.vendor_name != "nvidia"
+            or NVIDIA_SM80
             or torch.cuda.get_device_capability()[0] >= 9
         )
     )
@@ -185,7 +195,7 @@ class AscendGraphMode(Enum):
 @pytest.mark.topk_w8a16
 @pytest.mark.skipif(
     flag_gems.vendor_name
-    not in ("ascend", "thead", "hygon", "mthreads", "nvidia", "metax"),
+    not in ("ascend", "thead", "hygon", "mthreads", "nvidia", "metax", "enflame"),
     reason="topk_w8a16_fp8 requires an implemented backend",
 )
 @pytest.mark.skipif(not _fp8_available(), reason="required FP8 format is unavailable")
