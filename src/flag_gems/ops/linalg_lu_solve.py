@@ -1,4 +1,4 @@
-# Copyright 2026 FlagOS Contributors
+# Copyright 2026, The FlagOS Contributors.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -23,6 +23,17 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
+from flag_gems.ops.linalg_lu_solve_backward import (
+    _BWD_BLOCK_K,
+    _BWD_BLOCK_K_WIDE,
+    _BWD_BLOCK_M,
+    _BWD_BLOCK_N,
+    _BWD_BLOCK_Q,
+    _lu_solve_adjoint_kernel,
+    _lu_solve_packed_grad_kernel,
+)
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
@@ -452,6 +463,319 @@ def _get_blocked_block_rhs(nrhs):
     return 16
 
 
+# XPU cannot lower ``tt.gather`` at all (constant indices included), so the
+# gather/blocked kernels above do not exist on that backend. The alternative
+# below keeps the whole column in registers and extracts each serial step's
+# scalar with a one-hot weighted reduction instead of a gather.
+_XPU_SERIAL = runtime.device.vendor_name == "kunlunxin"
+
+
+@libentry()
+@triton.jit
+def _xpu_lu_solve_kernel(
+    LU,
+    B,
+    X,
+    pivots,
+    N,
+    nrhs,
+    batch_stride_lu,
+    stride_lu_row,
+    stride_lu_col,
+    batch_stride_piv,
+    stride_piv_row,
+    batch_stride_b,
+    stride_b_row,
+    stride_b_col,
+    batch_stride_x,
+    stride_x_row,
+    stride_x_col,
+    BLOCK_N: tl.constexpr,
+):
+    """One solution column in registers, one program per (batch, RHS column).
+
+    ``w`` is the whole RHS column held in a single ``BLOCK_N``-lane vector, so
+    both triangular sweeps are pure elementwise updates of ``w``: step ``i``
+    reads the solution component it needs with a one-hot weight
+    (``tl.sum(w * oh)``) and applies the rank-1 update
+    ``w -= L[:, i] * w_i`` (forward) or ``w -= U[:, i] * x_i`` (backward).
+
+    Weights are built arithmetically (``max(1 - |row - i|, 0)``) rather than
+    from comparisons: this backend miscompiles kernels that mix tile shapes or
+    keep boolean masks live across a serial loop, and it cannot lower
+    ``tl.gather`` at all. A one-hot weight plus a 1-D reduction is the
+    supported way to extract a scalar component of a live vector.
+    """
+    pid = tl.program_id(0)
+    batch = pid // nrhs
+    col = pid % nrhs
+
+    rows = tl.arange(0, BLOCK_N)
+    rows_mask = rows < N
+    lu_base = LU + batch * batch_stride_lu
+    piv_base = pivots + batch * batch_stride_piv
+
+    # Compose the sequential 1-indexed pivot swaps into one row permutation.
+    perm = rows
+    for i in range(N):
+        p = tl.load(piv_base + i * stride_piv_row).to(tl.int32) - 1
+        at_i = rows == i
+        at_p = rows == p
+        v_i = tl.sum(tl.where(at_i, perm, 0).to(tl.int32), axis=0)
+        v_p = tl.sum(tl.where(at_p, perm, 0).to(tl.int32), axis=0)
+        perm = tl.where(at_i, v_p, tl.where(at_p, v_i, perm))
+
+    # w = (P @ B)[:, col]
+    w = tl.load(
+        B + batch * batch_stride_b + perm * stride_b_row + col * stride_b_col,
+        mask=rows_mask,
+        other=0.0,
+    )
+
+    # Forward substitution, L has an implicit unit diagonal.
+    for i in range(N):
+        df = (rows - i).to(tl.float32)
+        oh = tl.maximum(1.0 - tl.abs(df), 0.0)
+        step = tl.maximum(tl.minimum(df, 1.0), 0.0)
+        w_i = tl.sum(w * oh, axis=0)
+        l_col = tl.load(
+            lu_base + rows * stride_lu_row + i * stride_lu_col,
+            mask=rows_mask,
+            other=0.0,
+        )
+        w = w - step * l_col * w_i
+
+    # Backward substitution with U; x_i replaces w_i as it is produced.
+    for i in range(N - 1, -1, -1):
+        df = (rows - i).to(tl.float32)
+        oh = tl.maximum(1.0 - tl.abs(df), 0.0)
+        below = tl.maximum(tl.minimum(-df, 1.0), 0.0)
+        w_i = tl.sum(w * oh, axis=0)
+        diag = tl.load(lu_base + i * stride_lu_row + i * stride_lu_col)
+        x_i = w_i / diag
+        u_col = tl.load(
+            lu_base + rows * stride_lu_row + i * stride_lu_col,
+            mask=rows_mask,
+            other=0.0,
+        )
+        w = w - below * u_col * x_i
+        w = w + oh * (x_i - w)
+
+    tl.store(
+        X + batch * batch_stride_x + rows * stride_x_row + col * stride_x_col,
+        w,
+        mask=rows_mask,
+    )
+
+
+def _xpu_lu_solve_serial(LU_work, piv_work, B, batch, n, nrhs):
+    """Register-resident column solve used on XPU."""
+    B_work = B.reshape(batch, n, nrhs).contiguous()
+    X = torch.empty_like(B_work)
+    block_n = max(triton.next_power_of_2(n), 16)
+    with torch.no_grad():
+        _xpu_lu_solve_kernel[(batch * nrhs,)](
+            LU_work,
+            B_work,
+            X,
+            piv_work,
+            n,
+            nrhs,
+            LU_work.stride(0),
+            LU_work.stride(1),
+            LU_work.stride(2),
+            piv_work.stride(0),
+            piv_work.stride(1),
+            B_work.stride(0),
+            B_work.stride(1),
+            B_work.stride(2),
+            X.stride(0),
+            X.stride(1),
+            X.stride(2),
+            BLOCK_N=block_n,
+            num_warps=1,
+            num_stages=1,
+        )
+    return X.reshape(B.shape)
+
+
+def _lu_solve_adjoint(LU_work, piv_work, G_work, need_b=True):
+    """Solve A.T @ DB = G and return both DB and the permuted P @ DB."""
+    batch, n, nrhs = G_work.shape
+    Y_work = torch.empty_like(G_work)
+    DB_work = torch.empty_like(G_work) if need_b else Y_work
+    with torch_device_fn.device(LU_work.device):
+        _lu_solve_adjoint_kernel[(batch * nrhs,)](
+            LU_work,
+            G_work,
+            DB_work,
+            Y_work,
+            piv_work,
+            n,
+            nrhs,
+            *LU_work.stride(),
+            *piv_work.stride(),
+            *G_work.stride(),
+            *DB_work.stride(),
+            *Y_work.stride(),
+            STORE_DB=need_b,
+            BLOCK_N=triton.next_power_of_2(n),
+            num_warps=1,
+            num_stages=1,
+        )
+    return DB_work, Y_work
+
+
+def linalg_lu_solve_backward(grad, LU, pivots, X, need_lu, need_b, *, adjoint=False):
+    """Return ``(grad_LU, grad_B)`` for ``X = linalg_lu_solve(LU, pivots, B)``.
+
+    ``grad`` is the upstream gradient of ``X``; ``X`` is the forward solution
+    saved by the autograd node.  Either return value is ``None`` when the
+    matching input does not require a gradient.
+
+    The adjoint solve and the packed-factor gradient are the Triton kernels of
+    ``linalg_lu_solve_backward.py``; both are launched here, directly on the
+    backward path of ``_LinalgLuSolveBackward``.
+    """
+    logger.debug("GEMS LINALG_LU_SOLVE_BACKWARD")
+
+    if grad is None or grad.numel() == 0 or LU.numel() == 0 or X.numel() == 0:
+        grad_lu = torch.zeros_like(LU) if need_lu else None
+        grad_b = torch.zeros_like(X) if need_b else None
+        return grad_lu, grad_b
+
+    n = LU.shape[-1]
+    nrhs = X.shape[-1]
+    batch = math.prod(LU.shape[:-2])
+
+    LU_work = LU.reshape(batch, n, n).contiguous()
+    piv_work = pivots.reshape(batch, n).contiguous()
+    G_work = grad.reshape(batch, n, nrhs).contiguous()
+    X_work = X.reshape(batch, n, nrhs).contiguous()
+
+    if adjoint:
+        # X = A^-T B: dB = A^-1 G and dA = -X dB.T. The packed
+        # factor kernel expects P dA = -Y Z.T, hence Y = P X, Z = dB.
+        DB_work = linalg_lu_solve(LU_work, piv_work, G_work)
+        Y_work = torch.empty_like(X_work)
+        if need_lu:
+            rhs_tile = min(32, triton.next_power_of_2(nrhs))
+            with torch_device_fn.device(LU.device):
+                linalg_lu_solve_permute_kernel[(batch, triton.cdiv(nrhs, rhs_tile))](
+                    X_work,
+                    Y_work,
+                    piv_work,
+                    n,
+                    nrhs,
+                    *piv_work.stride(),
+                    *X_work.stride(),
+                    *Y_work.stride(),
+                    BLOCK_N=triton.next_power_of_2(n),
+                    BLOCK_RHS=rhs_tile,
+                    num_warps=4,
+                )
+        X_work = DB_work
+    else:
+        DB_work, Y_work = _lu_solve_adjoint(LU_work, piv_work, G_work, need_b)
+
+    grad_b = DB_work.reshape(X.shape) if need_b else None
+
+    grad_lu = None
+    if need_lu:
+        # dM = P dA = -(P dB) X^T = -y X^T, so the row permutation is already
+        # folded into y and no separate gather is needed.
+        dLU_work = torch.empty_like(LU_work)
+        grid = (
+            batch,
+            triton.cdiv(n, _BWD_BLOCK_M),
+            triton.cdiv(n, _BWD_BLOCK_N),
+        )
+        block_k = _BWD_BLOCK_K if nrhs <= _BWD_BLOCK_K else _BWD_BLOCK_K_WIDE
+        with torch_device_fn.device(LU.device):
+            _lu_solve_packed_grad_kernel[grid](
+                LU_work,
+                X_work,
+                Y_work,
+                dLU_work,
+                n,
+                nrhs,
+                LU_work.stride(0),
+                LU_work.stride(1),
+                LU_work.stride(2),
+                X_work.stride(0),
+                X_work.stride(1),
+                X_work.stride(2),
+                Y_work.stride(0),
+                Y_work.stride(1),
+                Y_work.stride(2),
+                dLU_work.stride(0),
+                dLU_work.stride(1),
+                dLU_work.stride(2),
+                BLOCK_M=_BWD_BLOCK_M,
+                BLOCK_N=_BWD_BLOCK_N,
+                BLOCK_K=block_k,
+                BLOCK_Q=_BWD_BLOCK_Q,
+                num_warps=4,
+                num_stages=2,
+            )
+        grad_lu = dLU_work.reshape(LU.shape)
+
+    return grad_lu, grad_b
+
+
+class _LinalgLuSolveBackward(torch.autograd.Function):
+    """First-order autograd entry for ``aten::linalg_lu_solve``.
+
+    ATen registers no ``linalg_lu_solve_backward`` schema: native PyTorch
+    differentiates the forward with the engine-generated node that applies
+    ``torch::autograd::linalg_lu_solve_backward`` to the saved solution.  The
+    forward keeps the existing Triton solve and the gradients w.r.t. ``LU``
+    and ``B`` are produced by the Triton kernels in
+    ``linalg_lu_solve_backward.py``; the integer ``pivots`` is not
+    differentiable, matching native.
+    """
+
+    @staticmethod
+    def forward(ctx, LU, pivots, B, left, adjoint):
+        # Autograd runs forward with grad mode disabled, so re-entering
+        # ``linalg_lu_solve`` here cannot recurse into ``apply``.
+        X = linalg_lu_solve(LU, pivots, B, left=left, adjoint=adjoint)
+        ctx.save_for_backward(LU, pivots, X)
+        ctx.left = bool(left)
+        ctx.adjoint = bool(adjoint)
+        return X
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        LU, pivots, X = ctx.saved_tensors
+        need_lu = ctx.needs_input_grad[0]
+        need_b = ctx.needs_input_grad[2]
+        if grad_output is None or (not need_lu and not need_b):
+            return None, None, None, None, None
+        if ctx.left:
+            grad_lu, grad_b = linalg_lu_solve_backward(
+                grad_output,
+                LU,
+                pivots,
+                X,
+                need_lu,
+                need_b,
+                adjoint=ctx.adjoint,
+            )
+        else:
+            grad_lu, grad_bt = linalg_lu_solve_backward(
+                grad_output.mT,
+                LU,
+                pivots,
+                X.mT,
+                need_lu,
+                need_b,
+                adjoint=not ctx.adjoint,
+            )
+            grad_b = grad_bt.mT if grad_bt is not None else None
+        return grad_lu, None, grad_b, None, None
+
+
 def linalg_lu_solve(LU, pivots, B, *, left=True, adjoint=False):
     """
     Solve the linear system AX = B using the LU factorization of A.
@@ -467,6 +791,16 @@ def linalg_lu_solve(LU, pivots, B, *, left=True, adjoint=False):
         X: (*, n, k) solution matrix
     """
     logger.debug("GEMS LINALG_LU_SOLVE")
+
+    # First-order autograd: wrap the real forward so the engine can reach the
+    # Triton backward above.  autograd.Function.forward runs with grad mode
+    # off, so the recursive call inside the node does not re-enter this branch.
+    if torch.is_grad_enabled() and (LU.requires_grad or B.requires_grad):
+        return _LinalgLuSolveBackward.apply(LU, pivots, B, left, adjoint)
+
+    if not left:
+        # A right solve becomes a left solve after transposing the equation.
+        return linalg_lu_solve(LU, pivots, B.mT, adjoint=not adjoint).mT
 
     if LU.ndim < 2 or B.ndim < 2:
         raise ValueError("LU and B must be at least 2D")
@@ -492,6 +826,14 @@ def linalg_lu_solve(LU, pivots, B, *, left=True, adjoint=False):
     # Make contiguous working copies
     LU_work = LU.reshape(batch, n, n).contiguous()
     piv_work = pivots.reshape(batch, n).contiguous()
+
+    if adjoint:
+        B_work = B.reshape(batch, n, nrhs).contiguous()
+        result, _ = _lu_solve_adjoint(LU_work, piv_work, B_work)
+        return result.reshape(B.shape)
+
+    if _XPU_SERIAL:
+        return _xpu_lu_solve_serial(LU_work, piv_work, B, batch, n, nrhs)
 
     with torch.no_grad():
         if _can_use_gather_path(n, nrhs):

@@ -437,6 +437,208 @@ def _f16_order_key(x):
     return bits ^ mask
 
 
+@triton.jit
+def _int_order_key(x, KEY_BYTES: tl.constexpr, IS_UNSIGNED: tl.constexpr):
+    """Monotonic uint64 key for an integer value restricted to its low
+    KEY_BYTES bytes. Signed values flip the field's top bit so the unsigned
+    byte order matches the numeric order; unsigned values pass through.
+    Higher key bytes stay zero."""
+    if IS_UNSIGNED:
+        # Unsigned keys need no flip and no mask.
+        return x.to(tl.int64).to(tl.uint64)
+    top_bit = tl.full((), 1, dtype=tl.int64) << (8 * KEY_BYTES - 1)
+    wide = x.to(tl.int64) ^ top_bit
+    if KEY_BYTES == 8:
+        # The field already spans the full 64 bits; masking would shift by 64.
+        return wide.to(tl.uint64)
+    field_mask = (tl.full((), 1, dtype=tl.uint64) << (8 * KEY_BYTES)) - 1
+    return (wide.to(tl.uint64)) & field_mask
+
+
+@triton.jit
+def _radix_decode_8(key, IS_UNSIGNED: tl.constexpr):
+    """uint8/int8 order key back to the original value. The signed key flips
+    the byte's top bit (see _int_order_key), so undo exactly that flip."""
+    lo8 = key.to(tl.uint8)
+    if IS_UNSIGNED:
+        return lo8.to(tl.int64)
+    else:
+        return (lo8 ^ 0x80).to(tl.int8, bitcast=True).to(tl.int64)
+
+
+@triton.jit
+def _radix_decode_16(key, DTYPE: tl.constexpr):
+    """fp16/bf16/int16 order key back to the original value. Float keys were
+    built with a full-field XOR for negatives (see _f16_order_key), so the
+    inverse flips the complement field for key < 0x8000 and the sign bit for
+    key >= 0x8000."""
+    lo16 = key.to(tl.uint16)
+    if DTYPE == tl.float16:
+        bits = tl.where(lo16 >= 0x8000, lo16 ^ 0x8000, lo16 ^ 0xFFFF)
+        return bits.to(tl.float16, bitcast=True)
+    elif DTYPE == tl.bfloat16:
+        bits = tl.where(lo16 >= 0x8000, lo16 ^ 0x8000, lo16 ^ 0xFFFF)
+        return bits.to(tl.bfloat16, bitcast=True)
+    else:
+        mask = tl.full((), 0x8000, dtype=tl.uint16)
+        return (lo16 ^ mask).to(tl.int16, bitcast=True).to(tl.int64)
+
+
+@triton.jit
+def _radix_decode_32(key, DTYPE: tl.constexpr):
+    """fp32/int32 order key back to the original value (full-field XOR
+    inversion for negative float keys, matching _fp32_order_key)."""
+    lo32 = key.to(tl.uint32)
+    if DTYPE == tl.float32:
+        bits = tl.where(lo32 >= 0x80000000, lo32 ^ 0x80000000, lo32 ^ 0xFFFFFFFF)
+        return bits.to(tl.float32, bitcast=True)
+    else:
+        mask = tl.full((), 0x80000000, dtype=tl.uint32)
+        return (lo32 ^ mask).to(tl.int32, bitcast=True).to(tl.int64)
+
+
+@triton.jit
+def _radix_decode_f64(key):
+    """fp64 order key back to the original value (full-field XOR inversion
+    for negative keys, matching _fp64_order_key)."""
+    sign_bit = tl.full((), 1, dtype=tl.uint64) << 63
+    all_ones = tl.full((), -1, dtype=tl.int64).to(tl.uint64)
+    bits = tl.where(key >= sign_bit, key ^ sign_bit, key ^ all_ones)
+    return bits.to(tl.float64, bitcast=True)
+
+
+# Order key width in bytes per input dtype for the chunked radix select; the
+# key occupies the low bytes of a uint64 and higher bytes stay zero.
+_RADIX_KEY_BYTES = {
+    torch.uint8: 1,
+    torch.int8: 1,
+    torch.int16: 2,
+    torch.float16: 2,
+    torch.bfloat16: 2,
+    torch.int32: 4,
+    torch.float32: 4,
+    torch.int64: 8,
+    torch.float64: 8,
+}
+
+_RADIX_BINS = tl.constexpr(256)
+_RADIX_BLOCK = 4096
+
+
+@libentry()
+@triton.jit
+def median_radix_hist_kernel(
+    inp,
+    bins,
+    nan_index,
+    prefix_ptr,
+    n_elements,
+    byte_idx: tl.constexpr,
+    IS_FLOAT: tl.constexpr,
+    KEY_BYTES: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """One radix pass: per-element atomic histogram of the ``byte_idx``-th key
+    byte over the elements whose already-resolved higher bytes equal the
+    current prefix. Also records the first NaN's index for float inputs
+    (ATen's median propagates NaN)."""
+    pid = tl.program_id(0)
+    cols = pid * BLOCK + tl.arange(0, BLOCK)
+    valid = cols < n_elements
+    data = tl.load(inp + cols, mask=valid)
+
+    if byte_idx == 0 and IS_FLOAT:
+        nan_mask = valid & (data != data)
+        first_nan = tl.min(tl.where(nan_mask, cols, n_elements), axis=0)
+        if first_nan < n_elements:
+            tl.atomic_min(nan_index, first_nan.to(tl.int64))
+
+    prefix = tl.load(prefix_ptr)
+    if IS_FLOAT:
+        if data.dtype == tl.float64:
+            keys = _fp64_order_key(data)
+        elif data.dtype == tl.float32:
+            keys = _fp32_order_key(data).to(tl.uint64)
+        else:
+            keys = _f16_order_key(data).to(tl.uint64)
+    else:
+        if (
+            (data.dtype == tl.uint8)
+            or (data.dtype == tl.uint16)
+            or (data.dtype == tl.uint32)
+        ):
+            keys = _int_order_key(data, KEY_BYTES, IS_UNSIGNED=True)
+        else:
+            keys = _int_order_key(data, KEY_BYTES, IS_UNSIGNED=False)
+    if byte_idx == 0:
+        # First pass: no resolved prefix yet, every element participates.
+        active = valid
+    else:
+        resolved = keys >> (8 * (KEY_BYTES - byte_idx))
+        active = valid & (resolved == prefix)
+    byte = (keys >> (8 * (KEY_BYTES - 1 - byte_idx))) & 0xFF
+    tl.atomic_add(bins + byte, 1, mask=active)
+
+
+@libentry()
+@triton.jit
+def median_radix_locate_kernel(
+    bins,
+    prefix_ptr,
+    rank_ptr,
+    BIN_BLOCK: tl.constexpr,
+):
+    """Prefix-sum the 256 bins; the bin holding the current rank grows the
+    resolved key prefix by that byte and demotes the rank to its offset inside
+    the bin. Fully device-side: no host sync between passes."""
+    offs = tl.arange(0, BIN_BLOCK)
+    counts = tl.load(bins + offs, mask=offs < _RADIX_BINS, other=0)
+    cum = tl.cumsum(counts, axis=0)
+    rank = tl.load(rank_ptr)
+    hits = (cum > rank) & (offs < _RADIX_BINS)
+    chosen = tl.min(tl.where(hits, offs, _RADIX_BINS), axis=0)
+    below = tl.min(tl.where(hits, cum - counts, 1 << 62), axis=0)
+
+    prefix = tl.load(prefix_ptr)
+    tl.store(prefix_ptr, (prefix << 8) | chosen.to(tl.uint64))
+    tl.store(rank_ptr, rank - below)
+
+
+@libentry()
+@triton.jit
+def median_radix_finalize_kernel(
+    values,
+    prefix_ptr,
+    nan_index,
+    n_elements,
+    nan_value_ptr,
+    DTYPE: tl.constexpr,
+    KEY_BYTES: tl.constexpr,
+    IS_UNSIGNED: tl.constexpr,
+):
+    """Emit the scalar result: the first NaN's value when one exists,
+    otherwise the rank-r element decoded from its resolved order key."""
+    target = tl.load(prefix_ptr)
+    nan_idx = tl.load(nan_index)
+    has_nan = nan_idx < n_elements
+    out_ty = values.dtype.element_ty
+    if has_nan:
+        value = tl.load(nan_value_ptr).to(out_ty)
+    elif KEY_BYTES == 8:
+        if DTYPE == tl.float64:
+            value = _radix_decode_f64(target).to(out_ty)
+        else:
+            mask = tl.full((), 1, dtype=tl.uint64) << 63
+            value = (target ^ mask).to(tl.int64, bitcast=True).to(out_ty)
+    elif KEY_BYTES == 4:
+        value = _radix_decode_32(target, DTYPE).to(out_ty)
+    elif KEY_BYTES == 2:
+        value = _radix_decode_16(target, DTYPE).to(out_ty)
+    else:
+        value = _radix_decode_8(target, IS_UNSIGNED).to(out_ty)
+    tl.store(values, value)
+
+
 @libentry()
 @triton.jit
 def median_f16_key_select_kernel(
@@ -754,7 +956,16 @@ def median_fp32_strided_key_select_kernel(
     tl.store(indices + out_offsets, first_match.to(tl.int64), mask=out_mask)
 
 
+# Some vendor torch builds (e.g. txda) strip the experimental named-tensor
+# API entirely, so Tensor has no `names`/`rename`/`refine_names`. Probe once
+# at import time: on such builds no tensor can carry names, so report False
+# instead of crashing every median call.
+_HAS_NAMES_API = hasattr(torch.Tensor, "names")
+
+
 def _has_names(inp):
+    if not _HAS_NAMES_API:
+        return False
     return any(name is not None for name in inp.names)
 
 
@@ -1215,6 +1426,248 @@ def _median_direct_dim(inp, dim, output_shape):
     return values, indices
 
 
+_MEDIAN_BACKWARD_SINGLE_PROGRAM = 4096
+_MEDIAN_BACKWARD_BLOCK = 1024
+_MEDIAN_DIM_BACKWARD_BLOCK = 1024
+_MEDIAN_BACKWARD_LAUNCH_CACHE = {}
+
+
+@libentry()
+@triton.jit
+def median_backward_small_kernel(
+    inp,
+    grad_output,
+    value,
+    out,
+    n_elements,
+    BLOCK: tl.constexpr,
+):
+    """One-program ``evenly_distribute_backward`` for a small flat reduction."""
+    offsets = tl.arange(0, BLOCK)
+    valid = offsets < n_elements
+    # Issue the two 0-D loads first so their cold-miss latency overlaps the
+    # bulk input loads and the cross-lane reduction instead of being
+    # serialized behind them.
+    grad = tl.load(grad_output)
+    median_value = tl.load(value)
+    data = tl.load(inp + offsets, mask=valid, other=0.0)
+    nan_value = median_value != median_value
+    match = valid & ((data == median_value) | ((data != data) & nan_value))
+    count = tl.sum(match.to(tl.int32), axis=0)
+    scale = grad / count.to(grad.dtype)
+    tl.store(out + offsets, scale * match.to(grad.dtype), mask=valid)
+
+
+@libentry()
+@triton.jit
+def median_backward_count_kernel(
+    inp,
+    value,
+    count,
+    n_elements,
+    BLOCK: tl.constexpr,
+):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = offsets < n_elements
+    data = tl.load(inp + offsets, mask=valid, other=0.0)
+    median_value = tl.load(value)
+    nan_value = median_value != median_value
+    match = valid & ((data == median_value) | ((data != data) & nan_value))
+    tl.atomic_add(count, tl.sum(match.to(tl.int32), axis=0))
+
+
+@libentry()
+@triton.jit
+def median_backward_write_kernel(
+    inp,
+    grad_output,
+    value,
+    count,
+    out,
+    n_elements,
+    BLOCK: tl.constexpr,
+):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = offsets < n_elements
+    data = tl.load(inp + offsets, mask=valid, other=0.0)
+    median_value = tl.load(value)
+    nan_value = median_value != median_value
+    match = valid & ((data == median_value) | ((data != data) & nan_value))
+    grad = tl.load(grad_output)
+    total = tl.load(count)
+    scale = grad / total.to(grad.dtype)
+    tl.store(out + offsets, scale * match.to(grad.dtype), mask=valid)
+
+
+@libentry()
+@triton.jit
+def median_dim_backward_kernel(
+    grad_values,
+    indices,
+    out,
+    total_elements,
+    reduction_size,
+    inner_size,
+    BLOCK: tl.constexpr,
+):
+    """Gather-style ``value_selecting_reduction_backward``.
+
+    Every element of the input gradient is written, so no separate zero-fill
+    launch is needed: an element keeps ``grad_values`` only when its offset
+    along ``dim`` equals the median index the forward saved for that slice.
+    """
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = offsets < total_elements
+    inner_offsets = offsets % inner_size
+    outer_offsets = offsets // (reduction_size * inner_size)
+    dim_offsets = (offsets // inner_size) % reduction_size
+    src = outer_offsets * inner_size + inner_offsets
+    grad = tl.load(grad_values + src, mask=valid, other=0.0)
+    grad_indices = tl.load(indices + src, mask=valid, other=0)
+    tl.store(
+        out + offsets, grad * (dim_offsets == grad_indices).to(grad.dtype), mask=valid
+    )
+
+
+def _median_backward(grad_output, src, value):
+    n_elements = src.numel()
+    grad_input = torch.empty_like(src)
+    if n_elements == 0:
+        return grad_input
+    with torch_device_fn.device(src.device):
+        if n_elements <= _MEDIAN_BACKWARD_SINGLE_PROGRAM:
+            block, num_warps = _median_backward_launch_config(n_elements)
+            median_backward_small_kernel[(1,)](
+                src,
+                grad_output,
+                value,
+                grad_input,
+                n_elements,
+                BLOCK=block,
+                num_warps=num_warps,
+            )
+        else:
+            count = torch.zeros((), dtype=torch.int32, device=src.device)
+            grid = (triton.cdiv(n_elements, _MEDIAN_BACKWARD_BLOCK),)
+            median_backward_count_kernel[grid](
+                src,
+                value,
+                count,
+                n_elements,
+                BLOCK=_MEDIAN_BACKWARD_BLOCK,
+                num_warps=4,
+            )
+            median_backward_write_kernel[grid](
+                src,
+                grad_output,
+                value,
+                count,
+                grad_input,
+                n_elements,
+                BLOCK=_MEDIAN_BACKWARD_BLOCK,
+                num_warps=4,
+            )
+    return grad_input
+
+
+def _median_backward_launch_config(n_elements):
+    """Launch shape for the single-program kernel, memoized per reduction size.
+
+    Four elements per lane measured fastest for the default core shapes: fewer
+    warps lengthen the per-lane load/compare/reduce chain and more warps only
+    add reduction traffic.
+    """
+    config = _MEDIAN_BACKWARD_LAUNCH_CACHE.get(n_elements)
+    if config is None:
+        block = triton.next_power_of_2(n_elements)
+        config = (block, min(32, max(1, block // 128)))
+        _MEDIAN_BACKWARD_LAUNCH_CACHE[n_elements] = config
+    return config
+
+
+def _median_dim_backward(grad_values, indices, input_shape, reduction_size, inner_size):
+    if len(input_shape) == 0:
+        # 0-dim input: median(x, dim=0) is the identity, so is its gradient
+        return grad_values.clone()
+    grad_input = torch.empty(
+        input_shape, dtype=grad_values.dtype, device=grad_values.device
+    )
+    total_elements = grad_input.numel()
+    if total_elements == 0:
+        return grad_input
+    grad_values = grad_values.contiguous()
+    indices = indices.contiguous()
+    with torch_device_fn.device(grad_values.device):
+        median_dim_backward_kernel[
+            (triton.cdiv(total_elements, _MEDIAN_DIM_BACKWARD_BLOCK),)
+        ](
+            grad_values,
+            indices,
+            grad_input,
+            total_elements,
+            reduction_size,
+            inner_size,
+            BLOCK=_MEDIAN_DIM_BACKWARD_BLOCK,
+            num_warps=4,
+        )
+    return grad_input
+
+
+class _Median(torch.autograd.Function):
+    """Autograd entry for the global reduction ``median``.
+
+    PyTorch differentiates the global median by distributing the scalar
+    gradient evenly over every element that equals the median
+    (``evenly_distribute_backward``); NaN elements match a NaN median.
+    """
+
+    @staticmethod
+    def forward(ctx, inp):
+        logger.debug("GEMS MEDIAN_FORWARD")
+        contiguous = _anonymous(inp).contiguous()
+        value = median(contiguous)
+        ctx.save_for_backward(contiguous, value)
+        return value
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        logger.debug("GEMS MEDIAN_BACKWARD")
+        contiguous, value = ctx.saved_tensors
+        return _median_backward(grad_output, contiguous, value)
+
+
+class _MedianDim(torch.autograd.Function):
+    """Autograd entry for ``median(input, dim, keepdim)``.
+
+    ``indices`` is an integer output and carries no gradient; the gradient of
+    ``values`` is scattered back to the element each saved index selected.
+    """
+
+    @staticmethod
+    def forward(ctx, inp, dim, keepdim):
+        logger.debug("GEMS MEDIAN_DIM_FORWARD")
+        values, indices = median_dim(inp, dim, keepdim)
+        ctx.input_shape = tuple(inp.shape)
+        ctx.reduction_size = inp.shape[dim] if inp.ndim else 0
+        ctx.inner_size = math.prod(inp.shape[dim + 1 :]) if inp.ndim else 1
+        ctx.mark_non_differentiable(indices)
+        ctx.save_for_backward(indices)
+        return values, indices
+
+    @staticmethod
+    def backward(ctx, grad_values, grad_indices):
+        logger.debug("GEMS MEDIAN_DIM_BACKWARD")
+        (indices,) = ctx.saved_tensors
+        grad_input = _median_dim_backward(
+            grad_values,
+            indices,
+            ctx.input_shape,
+            ctx.reduction_size,
+            ctx.inner_size,
+        )
+        return grad_input, None, None
+
+
 def _copy_out(src, out, name):
     if out.device != src.device:
         raise RuntimeError(
@@ -1232,6 +1685,8 @@ def _copy_out(src, out, name):
 
 def median(inp):
     logger.debug("GEMS MEDIAN")
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return _Median.apply(inp)
 
     inp = _anonymous(inp)
     if inp.numel() == 0:
@@ -1262,11 +1717,110 @@ def median(inp):
         and inp.dtype in _INT_LASTDIM_SELECT_DTYPES
     ):
         values, _ = _median_int_lastdim_select(row_data, ())
+    elif inp.dtype in _RADIX_KEY_BYTES:
+        values = _median_radix_flat(flat)
     else:
         values, _ = _median_from_rows(row_data, ())
     return values.reshape(())
 
 
+def _median_radix_flat(flat):
+    """Median of a flat tensor of any length via a chunked radix select.
+
+    The single-block key-select paths cap the row width at 16384 elements
+    (BLOCK = next_power_of_2(width) no longer fits); this path resolves the
+    rank-``(n-1)//2`` element one key byte per pass instead, so any flat
+    length works. Each pass histograms 256 key-byte bins with per-element
+    atomics, then a single-block locate step advances the resolved key
+    prefix and demotes the rank — all device-side, no host sync between
+    passes. NaN follows ATen: the first NaN's value wins.
+    """
+    n = flat.numel()
+    dtype = flat.dtype
+    key_bytes = _RADIX_KEY_BYTES[dtype]
+    is_float = dtype.is_floating_point
+
+    device = flat.device
+    bins = torch.zeros((_RADIX_BINS,), dtype=torch.int64, device=device)
+    prefix = torch.zeros((), dtype=torch.int64, device=device)
+    rank = torch.full((), (n - 1) // 2, dtype=torch.int64, device=device)
+    nan_index = torch.full((), 1 << 62, dtype=torch.int64, device=device)
+    nan_value = torch.empty((), dtype=dtype, device=device)
+    values = torch.empty((), dtype=dtype, device=device)
+
+    grid = (triton.cdiv(n, _RADIX_BLOCK),)
+    with torch_device_fn.device(device):
+        for byte_idx in range(key_bytes):
+            bins.zero_()
+            median_radix_hist_kernel[grid](
+                flat,
+                bins,
+                nan_index,
+                prefix,
+                n,
+                byte_idx=byte_idx,
+                IS_FLOAT=is_float,
+                KEY_BYTES=key_bytes,
+                BLOCK=_RADIX_BLOCK,
+                num_warps=8,
+            )
+            median_radix_locate_kernel[(1,)](
+                bins,
+                prefix,
+                rank,
+                BIN_BLOCK=_RADIX_BINS,
+            )
+        # Materialize the first NaN's value for the finalize kernel; reading
+        # it via a masked load keyed on the device-side index would race with
+        # the has_nan decision inside the kernel itself.
+        median_radix_gather_nan_kernel[(1,)](
+            flat,
+            nan_index,
+            nan_value,
+            n,
+        )
+        tl_dtype = {
+            torch.float16: tl.float16,
+            torch.bfloat16: tl.bfloat16,
+            torch.float32: tl.float32,
+            torch.float64: tl.float64,
+            torch.int8: tl.int8,
+            torch.uint8: tl.uint8,
+            torch.int16: tl.int16,
+            torch.int32: tl.int32,
+            torch.int64: tl.int64,
+        }[dtype]
+        median_radix_finalize_kernel[(1,)](
+            values,
+            prefix,
+            nan_index,
+            n,
+            nan_value,
+            DTYPE=tl_dtype,
+            KEY_BYTES=key_bytes,
+            IS_UNSIGNED=(dtype is torch.uint8),
+        )
+    return values
+
+
+@libentry()
+@triton.jit
+def median_radix_gather_nan_kernel(
+    inp,
+    nan_index,
+    nan_value,
+    n_elements,
+):
+    idx = tl.load(nan_index)
+    has_nan = idx < n_elements
+    # Clamp before pointer arithmetic: the uninitialized sentinel (1 << 62)
+    # overflows the address computation even though the load is masked.
+    safe_idx = tl.where(has_nan, idx, 0)
+    v = tl.load(inp + safe_idx, mask=has_nan, other=0.0)
+    tl.store(nan_value, v)
+
+
+@torch.no_grad()
 def median_out(inp, *, out):
     logger.debug("GEMS MEDIAN.OUT")
     return _copy_out(median(inp), out, "out")
@@ -1278,6 +1832,9 @@ def median_dim(inp, dim=0, keepdim=False):
     if isinstance(dim, str):
         dim = _name_to_dim(inp, dim)
     dim = _canonical_dim(inp.ndim, dim)
+    if torch.is_grad_enabled() and inp.requires_grad:
+        values, indices = _MedianDim.apply(inp, dim, keepdim)
+        return MedianResult(values, indices)
     names = inp.names if _has_names(inp) else None
     work = _anonymous(inp)
 
@@ -1377,6 +1934,7 @@ def median_dim(inp, dim=0, keepdim=False):
     return MedianResult(values=values, indices=indices)
 
 
+@torch.no_grad()
 def median_dim_values(inp, dim=0, keepdim=False, *, values, indices):
     logger.debug("GEMS MEDIAN.DIM_VALUES")
     result = median_dim(inp, dim=dim, keepdim=keepdim)

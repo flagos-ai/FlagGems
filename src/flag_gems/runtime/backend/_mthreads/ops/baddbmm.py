@@ -23,9 +23,13 @@ from triton.tools.tensor_descriptor import TensorDescriptor
 from flag_gems import runtime
 from flag_gems.ops.add import add, add_func
 from flag_gems.ops.mul import mul
+from flag_gems.ops.sum_to_size import sum_to_size
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
+
+from . import baddbmm_kernels as _baddbmm_kernels
+from .baddbmm_kernels.generic import bias_gradient
 
 # Reuse the warp-specialized bmm pipeline: baddbmm is a batched GEMM whose
 # consumer only gains the extra beta * bias term before the store, so it shares
@@ -498,9 +502,11 @@ def _use_ws(bias, A, B, M, N, K):
     )
 
 
-def _use_sqmma(A, B, N, K):
+def _use_sqmma(A, B, N, K, alpha, beta):
     return (
-        is_sqmma_compatible(A, B, N, K)
+        float(alpha) == 1.0
+        and float(beta) == 1.0
+        and is_sqmma_compatible(A, B, N, K)
         and A.shape[0] * A.shape[1] * N * K * 2 >= _SQMMA_MIN_FLOPS
     )
 
@@ -516,9 +522,15 @@ class BaddbmmFunction(torch.autograd.Function):
 
         batch, M, K = A.shape
         _, _, N = B.shape
+        fast_out = _baddbmm_kernels.try_forward(bias, A, B, alpha, beta)
+        if fast_out is not None:
+            return fast_out
+        # Legacy kernels assume row-major operands.  Keep their original
+        # contract after giving stride-aware specialized paths the raw views.
+        bias, A, B = bias.contiguous(), A.contiguous(), B.contiguous()
         if _use_ws(bias, A, B, M, N, K):
             return baddbmm_sqmma_ws(bias, A, B, batch, M, N, K, alpha, beta)
-        if _use_sqmma(A, B, N, K):
+        if _use_sqmma(A, B, N, K, alpha, beta):
             return _baddbmm_sqmma(bias, A, B, beta, alpha)
         out = torch.empty((batch, M, N), dtype=A.dtype, device=A.device)
         _baddbmm_launch(bias, A, B, beta, alpha, out)
@@ -528,6 +540,19 @@ class BaddbmmFunction(torch.autograd.Function):
     def backward(ctx, grad_output):
         logger.debug("GEMS_MTHREADS BADDBMM_BACKWARD")
         A, B, bias = ctx.saved_tensors
+
+        fast_grads = _baddbmm_kernels.try_backward(
+            ctx.needs_input_grad,
+            grad_output,
+            bias,
+            A,
+            B,
+            ctx.alpha,
+            ctx.beta,
+        )
+        if fast_grads is not None:
+            grad_bias, grad_A, grad_B = fast_grads
+            return grad_bias, grad_A, grad_B, None, None
 
         grad_A = None
         grad_B = None
@@ -543,15 +568,15 @@ class BaddbmmFunction(torch.autograd.Function):
 
 
 def compute_bias_grad(d_output, beta, bias):
-    grad_bias = mul(d_output, beta)
-    if grad_bias.shape != bias.shape:
-        # Sum over broadcasted dimensions
-        while grad_bias.dim() > bias.dim():
-            grad_bias = grad_bias.sum(dim=0)
-        for i in range(bias.dim()):
-            if bias.shape[i] == 1 and grad_bias.shape[i] > 1:
-                grad_bias = grad_bias.sum(dim=i, keepdim=True)
-    return grad_bias.view(bias.shape)
+    if d_output.numel() == 0:
+        return torch.zeros_like(bias)
+    if (
+        d_output.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and d_output.shape != bias.shape
+    ):
+        return bias_gradient(d_output, bias, beta=beta)
+
+    return sum_to_size(mul(d_output, beta), bias.shape)
 
 
 def compute_A_grad(d_output, B, alpha):
@@ -589,12 +614,15 @@ def baddbmm_out(bias, A, B, *, beta=1.0, alpha=1.0, out):
     assert (
         out.shape == (batch, M, N) and out.dtype == A.dtype
     ), "Incompatible output shape or dtype for baddbmm.out"
+    fast_out = _baddbmm_kernels.try_forward(bias, A, B, alpha, beta, out)
+    if fast_out is not None:
+        return fast_out
     # The SQMMA consumer stores straight into a row-major buffer of the operand
     # dtype, so a contiguous `out` of that dtype can be the destination itself
     # instead of paying for a temporary product plus three elementwise passes.
     if out.is_contiguous() and _use_ws(bias, A, B, M, N, K):
         return baddbmm_sqmma_ws(bias, A, B, batch, M, N, K, alpha, beta, C=out)
-    if _use_sqmma(A, B, N, K):
+    if _use_sqmma(A, B, N, K, alpha, beta):
         A, B = A.contiguous(), B.contiguous()
         product = bmm_sqmma(A, B, A.dtype, batch, M, N, K)
         scaled = mul(product, alpha)
@@ -612,10 +640,11 @@ def baddbmm_out(bias, A, B, *, beta=1.0, alpha=1.0, out):
 
 
 def baddbmm(bias, A, B, beta=1.0, alpha=1.0):
+    logger.debug("GEMS_MTHREADS BADDBMM")
     return BaddbmmFunction.apply(
-        bias.contiguous(),
-        A.contiguous(),
-        B.contiguous(),
+        bias,
+        A,
+        B,
         beta,
         alpha,
     )

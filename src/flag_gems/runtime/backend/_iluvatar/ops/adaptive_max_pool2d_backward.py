@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -60,6 +64,7 @@ _TL_DTYPES = {
 
 
 def adaptive_max_pool2d_backward(grad_output, self, indices):
+    logger.debug("GEMS_ILUVATAR ADAPTIVE_MAX_POOL2D_BACKWARD")
     out = torch.empty(self.shape, dtype=grad_output.dtype, device=grad_output.device)
     if self.dim() == 4:
         N, C, H_in, W_in = self.shape
