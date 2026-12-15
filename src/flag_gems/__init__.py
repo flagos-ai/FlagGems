@@ -2738,7 +2738,7 @@ _FULL_CONFIG = (
         "sub.Tensor",
         sub,
         None,
-        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+        ((f"Autograd{backend_info.dispatch_key}", torch.library.fallthrough_kernel),),
     ),
     ("sub_.Tensor", sub_),
     ("subtract.Tensor", subtract),
