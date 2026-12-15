@@ -33,9 +33,13 @@ executes B/64 instructions per element instead of one scalar step per element.
 The inter-chunk offset uses a Neumaier-compensated scalar carry.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # Ascend launches at most 65535 blocks (coreDim) per kernel.
 _MAX_GRID = 65535
@@ -88,6 +92,7 @@ def _chunk(N, post):
 
 
 def cumulative_trapezoid(y, dx=1, dim=-1):
+    logger.debug("GEMS_ASCEND CUMULATIVE_TRAPEZOID")
     ndim = y.dim()
     d = dim if dim >= 0 else dim + ndim
     N = y.shape[d]

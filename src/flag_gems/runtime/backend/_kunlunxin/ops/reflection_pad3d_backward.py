@@ -285,6 +285,7 @@ _BLOCK = 256
 
 
 def reflection_pad3d_backward(grad_output, self, padding):
+    logger.debug("GEMS_KUNLUNXIN REFLECTION_PAD3D_BACKWARD")
     with torch_device_fn.device(grad_output.device):
         out = torch.empty_like(self, memory_format=torch.contiguous_format)
         numel = self.numel()

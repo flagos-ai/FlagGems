@@ -196,6 +196,7 @@ def ormqr(input, tau, other, left=True, transpose=False):
     Q = H_0 H_1 ... H_{k-1}, H_i = I - tau_i v_i v_i^T, v_i[i] = 1,
     v_i[j] = input[j, i] for j > i, k = min(m, n).
     """
+    logger.debug("GEMS_METAX ORMQR")
     m, n = input.shape[-2], input.shape[-1]
     k = min(m, n)
 

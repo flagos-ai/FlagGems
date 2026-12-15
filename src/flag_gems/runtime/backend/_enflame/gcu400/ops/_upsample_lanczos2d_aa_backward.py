@@ -915,7 +915,7 @@ def upsample_lanczos2d_aa_backward(
     scales_h=None,
     scales_w=None,
 ) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME UPSAMPLE_LANCZOS2D_AA_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 UPSAMPLE_LANCZOS2D_AA_BACKWARD")
     if grad_output.ndim != 4:
         raise RuntimeError(
             "Expected grad_output to be a tensor of dimension 4 but got: "
@@ -958,7 +958,7 @@ def upsample_lanczos2d_aa_backward_grad_input(
     *,
     grad_input: torch.Tensor,
 ) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME UPSAMPLE_LANCZOS2D_AA_BACKWARD_GRAD_INPUT")
+    logger.debug("GEMS_ENFLAME_GCU400 UPSAMPLE_LANCZOS2D_AA_BACKWARD_GRAD_INPUT")
     if grad_input.device != grad_output.device:
         raise RuntimeError(
             f"Expected grad_input on {grad_output.device}, but got {grad_input.device}"
