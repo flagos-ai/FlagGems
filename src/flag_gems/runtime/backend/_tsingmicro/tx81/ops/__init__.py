@@ -22,6 +22,7 @@ from .add import add, add_
 from .addcdiv import addcdiv, addcdiv_, addcdiv_out
 from .addcmul import addcmul, addcmul_, addcmul_out
 from .all import all, all_dim, all_dims
+from .aminmax import aminmax, aminmax_backward
 from .angle import angle
 from .any import any, any_dim, any_dims
 from .arange import arange, arange_start
@@ -75,6 +76,7 @@ from .celu import celu, celu_
 from .clamp import clamp, clamp_, clamp_min, clamp_min_, clamp_tensor, clamp_tensor_
 from .clamp_max import clamp_max
 from .clip import clip, clip_
+from .contiguous import contiguous
 from .copy import copy, copy_
 from .copysign import copysign, copysign_out
 from .cos import cos, cos_
@@ -99,6 +101,7 @@ from .eq import eq, eq_scalar, equal
 from .erf import erf, erf_
 from .erfinv_ import erfinv, erfinv_
 from .exp import exp, exp_, exp_out
+from .expand_copy import expand_copy
 from .exp2 import exp2, exp2_
 from .expm1 import expm1, expm1_, expm1_out
 from .exponential_ import exponential_
@@ -280,6 +283,8 @@ __all__ = [
     "all_dim",
     "all_dims",
     "allclose",
+    "aminmax",
+    "aminmax_backward",
     "angle",
     "any",
     "any_dim",
@@ -345,6 +350,7 @@ __all__ = [
     "clamp_tensor_",
     "clip",
     "clip_",
+    "contiguous",
     "copy",
     "copy_",
     "copysign",
@@ -375,6 +381,7 @@ __all__ = [
     "erfinv",
     "erfinv_",
     "exp",
+    "expand_copy",
     "exp2",
     "exp2_",
     "exp_",

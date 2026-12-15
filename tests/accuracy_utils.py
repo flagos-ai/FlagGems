@@ -85,7 +85,7 @@ _SKIP_COMPLEX = pytest.mark.skipif(
     not complex_is_supported, reason="Complex tensors are not supported on this backend"
 )
 _SKIP_CUDA_PROFILER_ON_NPU = pytest.mark.skipif(
-    flag_gems.vendor_name == "ascend",
+    flag_gems.vendor_name in ("ascend", "tsingmicro"),
     reason="CUDA profiler cannot measure NPU kernel launches",
 )
 
