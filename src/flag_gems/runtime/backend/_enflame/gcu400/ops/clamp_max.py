@@ -220,7 +220,7 @@ def _clamp_max_forward(A, max_value):
 
 
 def clamp_max(A, max_value):
-    logger.debug("GEMS_ENFLAME CLAMP_MAX")
+    logger.debug("GEMS_ENFLAME_GCU400 CLAMP_MAX")
     max_value = _convert_integral_max(A, max_value)
     if torch.is_grad_enabled() and A.requires_grad:
         return ClampMaxFunction.apply(A, max_value)
@@ -228,7 +228,7 @@ def clamp_max(A, max_value):
 
 
 def clamp_max_(A, max_value):
-    logger.debug("GEMS_ENFLAME CLAMP_MAX_")
+    logger.debug("GEMS_ENFLAME_GCU400 CLAMP_MAX_")
     max_value = _convert_integral_max(A, max_value)
     if (
         not A.is_contiguous()

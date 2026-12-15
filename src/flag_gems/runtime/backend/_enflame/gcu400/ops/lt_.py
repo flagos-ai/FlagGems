@@ -78,7 +78,7 @@ def _lt_scalar_inplace_kernel(A, N, Y, BLOCK: tl.constexpr, EVEN: tl.constexpr):
 
 
 def lt_(A, B):
-    logger.debug("GEMS_ENFLAME LT_")
+    logger.debug("GEMS_ENFLAME_GCU400 LT_")
     if (
         A.device == B.device
         and A.dtype == B.dtype
@@ -103,7 +103,7 @@ def lt_func_scalar(x, y):
 
 
 def lt_scalar_(A, B):
-    logger.debug("GEMS_ENFLAME LT_SCALAR_")
+    logger.debug("GEMS_ENFLAME_GCU400 LT_SCALAR_")
     if isinstance(B, (int, float)) and A.dtype in _FLOAT_DTYPES and A.is_contiguous():
         n = A.numel()
         if n >= _INPLACE_MIN_N:
