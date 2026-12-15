@@ -15,10 +15,11 @@
 import concurrent.futures
 import multiprocessing
 
-import flag_gems
 import pytest
 import torch
 import triton
+
+import flag_gems
 from flag_gems.utils import get_device_properties
 
 if flag_gems.vendor_name == "cambricon":
