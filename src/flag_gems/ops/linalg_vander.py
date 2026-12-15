@@ -33,8 +33,8 @@ def vander_kernel(
     total_elements,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid = tl.program_id(axis=0)
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    pid = tl.program_id(axis=0).to(tl.int64)
+    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(tl.int64)
     mask = offsets < total_elements
 
     # offsets map to flat output: out_flat[k*N + j] = x_flat[k] ** j
@@ -71,8 +71,8 @@ def vander_complex_kernel(
     the kernel only ever handles real dtypes (Triton cannot specialise on
     complex tensors).
     """
-    pid = tl.program_id(axis=0)
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    pid = tl.program_id(axis=0).to(tl.int64)
+    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(tl.int64)
     mask = offsets < total_elements
 
     # offsets index the flat *complex* output; each complex element occupies
