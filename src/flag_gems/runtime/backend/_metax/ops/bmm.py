@@ -910,15 +910,16 @@ def bmm(a, b, *, out=None):
         out = torch.empty(shape, device=device, dtype=dtype)
     elif out.dtype != dtype or out.device != device:
         raise RuntimeError("out must have the input dtype and device")
-    elif torch._C._is_alias_of(out, a) or torch._C._is_alias_of(out, b):
-        from flag_gems.ops.copy import copy_
+    elif out.shape != shape:
+        if out.numel():
+            from flag_gems.ops.copy import copy_
 
-        # Finish reading both inputs before resizing or writing an aliased out.
-        tmp = torch.empty(shape, device=device, dtype=dtype)
-        _launch_bmm(a, b, tmp, batch, m, n, k)
-        prepare_out(out, shape, dtype, device)
-        return copy_(out, tmp)
-    elif out.shape != shape or not out.is_contiguous():
+            # Resizing a nonempty destination can change an operand's shape.
+            tmp = torch.empty(shape, device=device, dtype=dtype)
+            _launch_bmm(a, b, tmp, batch, m, n, k)
+            return copy_(out.resize_(shape), tmp)
+        out.resize_(shape)
+    elif not out.is_contiguous():
         prepare_out(out, shape, dtype, device)
     return _launch_bmm(a, b, out, batch, m, n, k)
 
