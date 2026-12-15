@@ -814,3 +814,81 @@ def test_div_scalar__low_precision(shape, scalar, dtype):
     assert res_out is inp
     assert res_out.dtype == dtype
     utils.gems_assert_close(res_out.float(), ref_out.float(), torch.float32)
+
+
+# ---------------------------------------------------------------------------
+# Extended coverage: value-range grid for div.Scalar — the existing tests use
+# randn (~[-3, 3]) and SCALARS; the dtype-edge ranges are the uncovered part.
+# ---------------------------------------------------------------------------
+
+DIV_SCALAR_VALUE_RANGES = [
+    ("[-1,1]", -1.0, 1.0),
+    ("[0,1]", 0.0, 1.0),
+    ("[-1,0]", -1.0, 0.0),
+    ("[0,max]", 0.0, None),
+    ("[min,0]", None, 0.0),
+]
+
+
+def _make_div_scalar_input(shape, dtype, lo, hi):
+    if lo is None or hi is None:
+        cap = 1e12 if dtype is torch.float32 else torch.finfo(dtype).max / 4
+        lo = -cap if lo is None else lo
+        hi = cap if hi is None else hi
+    return torch.empty(shape, dtype=dtype, device=flag_gems.device).uniform_(lo, hi)
+
+
+@pytest.mark.div_scalar
+@pytest.mark.parametrize("rng", DIV_SCALAR_VALUE_RANGES, ids=lambda r: r[0])
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_div_scalar_value_ranges(shape, rng, dtype):
+    # Dividing wide-range numerators (up to the dtype edge) by a fixed scalar
+    # pins the quotient overflow/underflow behaviour ATen exhibits.
+    _, lo, hi = rng
+    inp1 = _make_div_scalar_input(shape, dtype, lo, hi)
+    ref_inp1 = utils.to_reference(inp1, False)
+
+    ref_out = utils.ref_div_rounding(ref_inp1, -2.0, None)
+    res_out = flag_gems.true_divide(inp1, -2.0)
+
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+
+
+@pytest.mark.div_scalar
+@pytest.mark.parametrize("rng", DIV_SCALAR_VALUE_RANGES, ids=lambda r: r[0])
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES + utils.FP8_DTYPES)
+def test_div_scalar_low_precision_value_ranges(shape, rng, dtype):
+    # int8/uint8/fp8 numerators promote to fp32; the reference runs through
+    # fp32 as in test_div_scalar_low_precision above.
+    if dtype in utils.BYTE_DTYPES:
+        info = torch.iinfo(dtype)
+        lo = int(info.min) if rng[1] is None else int(rng[1] * 100)
+        hi = int(info.max) if rng[2] is None else int(rng[2] * 100)
+        lo, hi = max(lo, int(info.min)), min(hi, int(info.max))
+        if lo >= hi:
+            lo, hi = int(info.min), int(info.max)
+        inp1 = (
+            torch.randint(lo, hi + 1, shape, dtype=torch.int32, device="cpu")
+            .to(dtype)
+            .to(flag_gems.device)
+        )
+    else:
+        info = torch.finfo(dtype)
+        lo = -1.0 if rng[1] is None else rng[1]
+        hi = info.max if rng[2] is None else rng[2]
+        hi = min(hi, 4.0)
+        if lo >= hi:
+            lo, hi = -1.0, 1.0
+        inp1 = (
+            torch.empty(shape, dtype=torch.float32, device=flag_gems.device)
+            .uniform_(lo, hi)
+            .to(dtype)
+        )
+
+    ref_out = torch.div(utils.to_reference(inp1.float()), -2.0)
+    res_out = flag_gems.true_divide(inp1, -2.0)
+
+    assert res_out.dtype == torch.float32
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
