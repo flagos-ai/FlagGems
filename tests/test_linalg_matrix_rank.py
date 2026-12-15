@@ -22,6 +22,7 @@ from . import accuracy_utils as utils
 
 VENDOR_NAME = getattr(flag_gems, "vendor_name", "")
 IS_ASCEND = VENDOR_NAME == "ascend"
+IS_KUNLUNXIN = VENDOR_NAME == "kunlunxin"
 SUPPORT_FP64 = flag_gems.runtime.device.support_fp64
 
 # torch.linalg.matrix_rank officially accepts these four dtypes. FlagGems
@@ -86,6 +87,14 @@ EMPTY_SHAPES = [
 
 
 def _make_matrix_with_rank(shape, rank, dtype=torch.float32):
+    if IS_KUNLUNXIN:
+        # Device-side advanced indexing with leading batch dimensions hangs
+        # under torch_xmlir; build the same matrix on CPU and copy it.
+        matrix = torch.zeros(shape, dtype=dtype)
+        diagonal = torch.arange(rank)
+        values = torch.arange(1, rank + 1, dtype=dtype)
+        matrix[..., diagonal, diagonal] = values
+        return matrix.to(flag_gems.device)
     matrix = torch.zeros(shape, dtype=dtype, device=flag_gems.device)
     diagonal = torch.arange(rank, device=matrix.device)
     values = torch.arange(1, rank + 1, dtype=dtype, device=matrix.device)
@@ -199,10 +208,20 @@ def test_accuracy_linalg_matrix_rank_well_separated_spectrum(dtype, k, tiny, ato
             dtype=dtype,
             generator=generator,
         )
-    ).Q.to(flag_gems.device)
-    spectrum = torch.ones(k, dtype=dtype, device=flag_gems.device)
-    spectrum[-1] = tiny
-    matrix = orthogonal @ torch.diag(spectrum) @ orthogonal.mT
+    ).Q
+    if IS_KUNLUNXIN:
+        # Device-side eager matmul hangs under torch_xmlir on kunlunxin;
+        # build the equivalent matrix on CPU and copy it to the device.
+        spectrum = torch.ones(k, dtype=dtype)
+        spectrum[-1] = tiny
+        matrix = (orthogonal @ torch.diag(spectrum) @ orthogonal.mT).to(
+            flag_gems.device
+        )
+    else:
+        orthogonal = orthogonal.to(flag_gems.device)
+        spectrum = torch.ones(k, dtype=dtype, device=flag_gems.device)
+        spectrum[-1] = tiny
+        matrix = orthogonal @ torch.diag(spectrum) @ orthogonal.mT
     expected = torch.tensor(k - 1, dtype=torch.int64, device=matrix.device)
 
     result = _assert_direct_matches_native(matrix, atol=atol)
@@ -292,10 +311,13 @@ def test_accuracy_linalg_matrix_rank_aah_svd_matches_hermitian(dtype):
             [1.0, 1.0, 1.0],
         ],
         dtype=dtype,
-        device=flag_gems.device,
+        device=torch.device("cpu") if IS_KUNLUNXIN else flag_gems.device,
     )
     matrix = torch.stack((matrix, matrix.roll(1, dims=0)))
     aah = matrix @ matrix.mH
+    if IS_KUNLUNXIN:
+        # Device-side eager matmul hangs under torch_xmlir on kunlunxin.
+        aah = aah.to(flag_gems.device)
     expected = torch.full((2,), 3, dtype=torch.int64, device=matrix.device)
 
     svd_rank = _assert_direct_matches_native(aah, atol=5e-2, hermitian=False)
@@ -632,9 +654,16 @@ def test_accuracy_linalg_matrix_rank_hermitian_dense_low_rank(dtype):
     n, rank = 300, 250
     # CPU generator + CPU draw, then move: a CPU generator on a device-side
     # randn raises on backends that validate the generator device.
-    basis = torch.randn(n, rank, dtype=dtype, generator=generator).to(flag_gems.device)
-    weights = torch.linspace(2.0, 1.0, rank, dtype=dtype, device=flag_gems.device)
-    matrix = basis @ torch.diag(weights) @ basis.mT
+    basis = torch.randn(n, rank, dtype=dtype, generator=generator)
+    weights = torch.linspace(2.0, 1.0, rank, dtype=dtype)
+    if IS_KUNLUNXIN:
+        # Device-side eager matmul hangs under torch_xmlir on kunlunxin;
+        # build the equivalent matrix on CPU and copy it to the device.
+        matrix = (basis @ torch.diag(weights) @ basis.mT).to(flag_gems.device)
+    else:
+        basis = basis.to(flag_gems.device)
+        weights = weights.to(flag_gems.device)
+        matrix = basis @ torch.diag(weights) @ basis.mT
     expected = torch.tensor(rank, dtype=torch.int64, device=matrix.device)
 
     result = _assert_direct_matches_native(matrix, atol=5e-2, hermitian=True)
@@ -759,7 +788,12 @@ def test_accuracy_linalg_matrix_rank_out_wrong_shape_warns_and_resizes():
 @pytest.mark.linalg_matrix_rank
 @pytest.mark.parametrize("dtype,is_supported", OFFICIAL_DTYPE_CASES)
 def test_accuracy_linalg_matrix_rank_official_dtype_contract(dtype, is_supported):
-    matrix = torch.eye(3, dtype=dtype, device=flag_gems.device)
+    if IS_KUNLUNXIN and dtype.is_complex:
+        # torch_xmlir has no device-side complex eye kernel; build the
+        # complex matrix on CPU and copy it (the copy preserves the dtype).
+        matrix = torch.eye(3, dtype=dtype).to(flag_gems.device)
+    else:
+        matrix = torch.eye(3, dtype=dtype, device=flag_gems.device)
 
     if is_supported:
         result = _assert_direct_matches_native(matrix)
@@ -772,6 +806,11 @@ def test_accuracy_linalg_matrix_rank_official_dtype_contract(dtype, is_supported
 
 @pytest.mark.linalg_matrix_rank
 @pytest.mark.skipif(SUPPORT_FP64, reason="device supports native float64")
+@pytest.mark.skipif(
+    IS_KUNLUNXIN,
+    reason="torch_xmlir silently narrows float64 device requests to float32, "
+    "so no float64 tensor can be passed to the device API",
+)
 @pytest.mark.parametrize(
     "shape",
     [
@@ -1502,7 +1541,12 @@ def test_accuracy_linalg_matrix_rank_empty_validates_tolerances():
     # them); building the tolerance on CPU still exercises the complex
     # rejection because the dtype check precedes the device check.
     complex_device = torch.device("cpu") if IS_ASCEND else matrix.device
-    complex_tol = torch.ones(2, dtype=torch.complex64, device=complex_device)
+    if IS_KUNLUNXIN:
+        # torch_xmlir has no device complex fill kernel; build on CPU and copy
+        # (the copy preserves the complex dtype).
+        complex_tol = torch.ones(2, dtype=torch.complex64).to(complex_device)
+    else:
+        complex_tol = torch.ones(2, dtype=torch.complex64, device=complex_device)
     with pytest.raises(RuntimeError, match="complex"):
         flag_gems.linalg_matrix_rank(matrix, atol=complex_tol)
     if matrix.device.type != "cpu":
