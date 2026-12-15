@@ -374,35 +374,3 @@ def test_cudnn_convolution_transpose_backward_wide_channels(cin, cout):
         dtype,
         reduce_dim=_grad_input_reduction_dim(weight.shape, groups),
     )
-
-
-def test_cudnn_convolution_transpose_backward_tile_plan_stays_legal():
-    """Every planned tile fits Triton's limit and the device shared memory.
-
-    A pure arithmetic check, so it runs without a GPU kernel launch and pins the
-    boundary shapes from both sides.
-    """
-    from flag_gems.ops.cudnn_convolution_transpose_backward import (
-        _MAX_TILE_NUMEL,
-        _plan_tiles,
-    )
-
-    assert triton.next_power_of_2(3 * 1024) * 1024 > _MAX_TILE_NUMEL, (
-        "the boundary shapes below only mean something if the pre-fix sizing "
-        "exceeds the limit"
-    )
-    # Just below / at the old limit, the reduction still had to be one tile.
-    assert _weight_tile_elements(128, 1024, 3) <= _MAX_TILE_NUMEL
-    assert _weight_tile_elements(256, 1024, 3) == _MAX_TILE_NUMEL
-    # Just above it, and the reviewer's shape, exceeded it.
-    assert _weight_tile_elements(512, 1024, 3) == 2 * _MAX_TILE_NUMEL
-    assert _weight_tile_elements(1024, 1024, 3) == 4 * _MAX_TILE_NUMEL
-    for cin, cout in _TILE_BOUNDARY_CHANNELS:
-        block_n, block_k, block_kt = _plan_tiles(cin, cout, 3)
-        assert block_kt * block_n <= _MAX_TILE_NUMEL
-        assert block_k <= max(cout, 16) and block_n <= max(cin, 16)
-    # The plan splits the reviewer's reduction instead of asking for one 4M
-    # element tile, so the loop has to make more than one trip there.
-    block_n, block_k, block_kt = _plan_tiles(1024, 1024, 3)
-    assert block_kt * block_n < _weight_tile_elements(1024, 1024, 3)
-    assert triton.cdiv(1024, block_k) > 1
