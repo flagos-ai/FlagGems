@@ -178,6 +178,8 @@ def index_select(inp, dim, index):
 
     if index.ndim == 0:
         index = index.unsqueeze(0)
+    # The kernels read the index with unit-stride offsets; materialise a strided view first.
+    index = index.contiguous()
     dim = dim % inp.ndim
     inp_shape = list(inp.shape)
     index_len = index.numel()

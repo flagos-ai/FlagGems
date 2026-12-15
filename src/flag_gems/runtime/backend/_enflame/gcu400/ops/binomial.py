@@ -273,6 +273,6 @@ def binomial(count, prob, generator=None):
 
 
 def binomial_out(count, prob, generator=None, *, out):
-    logger.debug("GEMS_ENFLAME BINOMIAL_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 BINOMIAL_OUT")
     count, prob, shape = _prepare_inputs(count, prob)
     return _binomial_launch(count, prob, out, generator=generator)

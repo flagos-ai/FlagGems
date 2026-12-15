@@ -299,7 +299,7 @@ def _build_plan(in_shape, pad_list):
 
 
 def _constant_pad_nd_impl(inp, pad_list, value=0):
-    logger.debug("GEMS_ENFLAME CONSTANT_PAD_ND")
+    logger.debug("GEMS_ENFLAME_GCU400 CONSTANT_PAD_ND")
     in_shape = tuple(inp.shape)
     pad_key = tuple(int(x) for x in pad_list)
     key = (in_shape, pad_key)
