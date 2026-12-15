@@ -212,7 +212,7 @@ def col2im(
     Returns:
         Output tensor of shape (N, C, output_h, output_w).
     """
-    logger.debug("GEMS COL2IM")
+    logger.debug("GEMS_ASCEND COL2IM")
 
     # Parse parameters
     (

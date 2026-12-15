@@ -412,7 +412,7 @@ _SUPPORTED_DTYPES = (
 
 def bitwise_xor_tensor_(A, B, out0=None, *args, **kwargs):
     """``A ^= B`` in place; returns the mutated tensor."""
-    logger.debug("GEMS BITWISE_XOR_TENSOR_")
+    logger.debug("GEMS_ASCEND BITWISE_XOR_TENSOR_")
     if A.dtype not in _SUPPORTED_DTYPES:
         from flag_gems.ops.bitwise_xor import bitwise_xor_tensor_ as _generic
 
