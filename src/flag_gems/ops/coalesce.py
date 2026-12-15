@@ -22,15 +22,15 @@ Pipeline (all real device work stays inside triton kernels):
                             input, and (when the key space fits in 32 bits)
                             publish each element's linear key so the scatter
                             kernel can reload it coalesced.
-2. ``_coalesce_scan``     - word-level popcount + inclusive scan, pack
-                            ``(exclusive_prefix << 32) | word_bits`` per word and
-                            publish the per-superblock totals.
-3. ``_coalesce_scatter``  - rank every stored element, atomically accumulate its
-                            value into the dense accumulator and record the
-                            element's linear key at the ranked position. The
-                            per-superblock offsets are folded into this kernel as
-                            an in-register scan, so no separate scan kernel
-                            launch is needed for the workload sizes in use.
+2. ``_coalesce_scan``     - word-level popcount + inclusive scan, publish the
+                            per-word exclusive prefix (the word itself stays in
+                            the histogram bitmask) and the per-superblock
+                            totals.
+3. ``_coalesce_blkoff``   - exclusive prefix of the per-superblock totals (and
+                            the grand nnz total). ``_coalesce_scatter`` then
+                            ranks every stored element, atomically accumulates
+                            its value into the dense accumulator and records the
+                            element's linear key at the ranked position.
 4. ``_coalesce_finalize`` - decode the ranked linear keys back into per-dimension
                             coordinates (a fully coalesced div/mod pass) and cast
                             the dense accumulator to the output dtype over the
@@ -89,7 +89,7 @@ def _fold_key(
     offs,
     m,
     n,
-    S,
+    S: tl.constexpr,
     D1: tl.constexpr,
     D2: tl.constexpr,
     D3: tl.constexpr,
@@ -120,7 +120,7 @@ def _coalesce_hist(
     cnt_ptr,
     key_out_ptr,
     n,
-    S,
+    S: tl.constexpr,
     D1: tl.constexpr,
     D2: tl.constexpr,
     D3: tl.constexpr,
@@ -158,7 +158,6 @@ def _coalesce_scan(
     bits_ptr,
     table_ptr,
     blk_tot_ptr,
-    cnt_ptr,
     NW,
     BLOCK: tl.constexpr,
 ):
@@ -169,11 +168,30 @@ def _coalesce_scan(
     pc = _popc32(v)
     inc = tl.cumsum(pc, axis=0)
     exc = inc - pc
-    packed = (exc.to(tl.int64) << 32) | (v.to(tl.int64) & 0xFFFFFFFF)
-    tl.store(table_ptr + woffs, packed, mask=wm)
+    tl.store(table_ptr + woffs, exc, mask=wm)
     tot = tl.sum(pc, axis=0)
     tl.store(blk_tot_ptr + pid, tot)
-    tl.atomic_add(cnt_ptr, tot, sem="relaxed")
+
+
+@triton.jit
+def _coalesce_blkoff(
+    blk_tot_ptr,
+    blk_off_ptr,
+    cnt_ptr,
+    NB2,
+    BLOCK: tl.constexpr,
+):
+    """Single-program exclusive prefix over the superblock totals (small NB2).
+
+    Also publishes the grand total so the host read sizes the output without a
+    separate reduction launch.
+    """
+    offs = tl.arange(0, BLOCK)
+    m = offs < NB2
+    t = tl.load(blk_tot_ptr + offs, mask=m, other=0)
+    inc = tl.cumsum(t, axis=0)
+    tl.store(blk_off_ptr + offs, inc - t, mask=m)
+    tl.store(cnt_ptr, tl.sum(t, axis=0))
 
 
 @triton.jit
@@ -198,6 +216,7 @@ def _coalesce_blkoff_l1(
 def _coalesce_blkoff_l2(
     chunk_tot_ptr,
     chunk_base_ptr,
+    cnt_ptr,
     nchunks,
     BLOCK: tl.constexpr,
 ):
@@ -207,6 +226,7 @@ def _coalesce_blkoff_l2(
     t = tl.load(chunk_tot_ptr + idx, mask=m, other=0)
     inc = tl.cumsum(t, axis=0)
     tl.store(chunk_base_ptr + idx, inc - t, mask=m)
+    tl.store(cnt_ptr, tl.sum(t, axis=0))
 
 
 @triton.jit
@@ -230,22 +250,19 @@ def _coalesce_scatter(
     keyin_ptr,
     idx_ptr,
     vals_ptr,
+    bits_ptr,
     table_ptr,
-    blk_tot_ptr,
     blk_off_ptr,
     acc_ptr,
     key_ptr,
     out_idx_ptr,
     n,
-    NB2,
-    S,
+    S: tl.constexpr,
     D1: tl.constexpr,
     D2: tl.constexpr,
     D3: tl.constexpr,
     D4: tl.constexpr,
-    NTP: tl.constexpr,
     KEY_PATH: tl.constexpr,
-    INREG_SB: tl.constexpr,
     SB_LOG: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -257,19 +274,17 @@ def _coalesce_scatter(
     else:
         k = _fold_key(idx_ptr, offs, m, n, S, D1, D2, D3, D4)
     w = (k >> 5).to(tl.int32)
-    packed = tl.load(table_ptr + w, mask=m, other=0)
-    exc = (packed >> 32).to(tl.int32)
-    bits = (packed & 0xFFFFFFFF).to(tl.int32)
+    # The scan only publishes the exclusive prefix; the word itself is still
+    # live in the histogram bitmask, so reload it from there instead of
+    # packing both halves into an int64 table (the 64-bit vector was over the
+    # XPU local-memory budget).
+    exc = tl.load(table_ptr + w, mask=m, other=0)
+    bits = tl.load(bits_ptr + w, mask=m, other=0)
     lmask = (tl.full([BLOCK], 1, tl.int32) << (k & 31).to(tl.int32)) - 1
-    if INREG_SB:
-        # Each program re-derives the superblock exclusive offsets in registers;
-        # NB2 is small enough for this size class that no extra launch is needed.
-        sidx = tl.arange(0, NTP)
-        st = tl.load(blk_tot_ptr + sidx, mask=sidx < NB2, other=0)
-        soff = tl.cumsum(st, axis=0) - st
-        blk = tl.gather(soff, w >> SB_LOG, axis=0)
-    else:
-        blk = tl.load(blk_off_ptr + (w >> SB_LOG), mask=m, other=0)
+    # Superblock offsets are published to global memory by the prefix kernel:
+    # XPU marks ``tt.gather`` illegal, so an in-register lookup is not an
+    # option there.
+    blk = tl.load(blk_off_ptr + (w >> SB_LOG), mask=m, other=0)
     pos = exc + _popc32(bits & lmask) + blk
     raw = tl.load(vals_ptr + offs, mask=m, other=0)
     val = tl.where(m, raw, 0).to(acc_ptr.dtype.element_ty)
@@ -290,7 +305,7 @@ def _coalesce_finalize(
     key_ptr,
     out_idx_ptr,
     n,
-    S,
+    S: tl.constexpr,
     D1: tl.constexpr,
     D2: tl.constexpr,
     D3: tl.constexpr,
@@ -382,16 +397,25 @@ def coalesce(self):
         K *= d
     key_path = K < _U32_MAX
     NW = (K + 31) // 32
-    NB2 = (NW + _SCAN_SB - 1) // _SCAN_SB
+    # Round the key-space word count up to a whole scan block.  XPU miscomputes
+    # ``tl.sum`` over a masked tail (the last scan program can report bits that
+    # are not there), so every reduction below runs on full blocks instead.
+    # The padding words of ``bits`` stay zero and contribute nothing.
+    NW = ((NW + _SCAN_BLOCK - 1) // _SCAN_BLOCK) * _SCAN_BLOCK
+    NB2 = NW // _SCAN_SB
     inreg_sb = NB2 <= _SB_INREG_MAX
-    NTP = max(16, triton.next_power_of_2(NB2)) if inreg_sb else 16
+    if inreg_sb:
+        NTP = max(16, triton.next_power_of_2(NB2))
+        NB2_PAD = NTP
+    else:
+        NB2_PAD = ((NB2 + 2047) // 2048) * 2048
     dims = list(shape) + [0] * (5 - len(shape))
     D1, D2, D3, D4 = dims[1], dims[2], dims[3], dims[4]
 
     indices = self._indices()
 
     bits = torch.zeros(NW, dtype=torch.int32, device=dev)
-    table = torch.empty(NW, dtype=torch.int64, device=dev)
+    table = torch.empty(NW, dtype=torch.int32, device=dev)
     cnt = torch.empty(1, dtype=torch.int32, device=dev)
     is_bool = vdt == torch.bool
     out_vals = torch.empty(n, dtype=torch.uint8 if is_bool else vdt, device=dev)
@@ -401,15 +425,13 @@ def coalesce(self):
     keyin = torch.empty(n, dtype=torch.uint32, device=dev)
     keys = torch.empty(n, dtype=torch.uint32, device=dev)
     out_idx = torch.empty(S * n, dtype=torch.int64, device=dev)
-    if inreg_sb:
-        blk_tot = torch.empty(NB2, dtype=torch.int32, device=dev)
-        blk_off = blk_tot
-    else:
-        blk_tot = torch.empty(NB2, dtype=torch.int32, device=dev)
-        blk_off = torch.empty(NB2, dtype=torch.int32, device=dev)
-        nchunks = (NB2 + 2047) // 2048
-        chunk_tot = torch.empty(nchunks, dtype=torch.int32, device=dev)
-        chunk_base = torch.empty(nchunks, dtype=torch.int32, device=dev)
+    blk_tot = torch.zeros(NB2_PAD, dtype=torch.int32, device=dev)
+    blk_off = torch.zeros(NB2_PAD, dtype=torch.int32, device=dev)
+    if not inreg_sb:
+        nchunks = NB2_PAD // 2048
+        chunk_n = triton.next_power_of_2(nchunks)
+        chunk_tot = torch.zeros(chunk_n, dtype=torch.int32, device=dev)
+        chunk_base = torch.zeros(chunk_n, dtype=torch.int32, device=dev)
 
     grid_n = (triton.cdiv(n, _HIST_BLOCK),)
     _coalesce_hist[grid_n](
@@ -429,36 +451,35 @@ def coalesce(self):
         num_warps=8,
     )
     _coalesce_scan[(triton.cdiv(NW, _SCAN_BLOCK),)](
-        bits, table, blk_tot, cnt, NW, BLOCK=_SCAN_BLOCK, num_warps=8
+        bits, table, blk_tot, NW, BLOCK=_SCAN_BLOCK, num_warps=8
     )
-    if not inreg_sb:
-        # NB2 can exceed 1024 here (the single-program 16-lane version read
-        # uninitialized / out-of-bounds offsets).  Scan in two levels instead.
-        _coalesce_blkoff_l1[(nchunks,)](blk_tot, blk_off, chunk_tot, NB2, BLOCK=2048)
-        _coalesce_blkoff_l2[(1,)](
-            chunk_tot, chunk_base, nchunks, BLOCK=triton.next_power_of_2(nchunks)
+    if inreg_sb:
+        _coalesce_blkoff[(1,)](blk_tot, blk_off, cnt, NB2_PAD, BLOCK=NTP)
+    else:
+        # NB2 can exceed 1024 here (a single-program prefix would be wider than
+        # one block), so scan the superblock totals in two levels.
+        _coalesce_blkoff_l1[(nchunks,)](
+            blk_tot, blk_off, chunk_tot, NB2_PAD, BLOCK=2048
         )
-        _coalesce_blkoff_add[(nchunks,)](blk_off, chunk_base, NB2, BLOCK=2048)
+        _coalesce_blkoff_l2[(1,)](chunk_tot, chunk_base, cnt, chunk_n, BLOCK=chunk_n)
+        _coalesce_blkoff_add[(nchunks,)](blk_off, chunk_base, NB2_PAD, BLOCK=2048)
     _coalesce_scatter[grid_n](
         keyin,
         indices,
         values,
+        bits,
         table,
-        blk_tot,
         blk_off,
         accbuf,
         keys,
         out_idx,
         n,
-        NB2,
         S,
         D1,
         D2,
         D3,
         D4,
-        NTP=NTP,
         KEY_PATH=key_path,
-        INREG_SB=inreg_sb,
         SB_LOG=_SCAN_SB_LOG,
         BLOCK=_HIST_BLOCK,
         num_warps=8,

@@ -268,12 +268,27 @@ def test_coalesce_large_key_space(case, dtype):
     assert not inp.is_coalesced()
 
 
+def _make_coalesced_input(shape, nnz, dtype):
+    """Build the already-coalesced fixture input.
+
+    This is fixture setup, not the operator under test.  Kunlunxin's native
+    ``coalesce`` has no integer value kernel, so coalescing such an input there
+    fails before the candidate is reached.  Build the same tensor on CPU for
+    that backend and move the finished coalesced COO tensor to the device
+    (values, dtype, shape, layout and the ``is_coalesced`` flag are preserved).
+    """
+    inp = _make_sparse_input(shape, nnz, dtype)
+    if flag_gems.vendor_name == "kunlunxin":
+        return inp.to("cpu").coalesce().to(flag_gems.device)
+    return inp.coalesce()
+
+
 @pytest.mark.coalesce
 @pytest.mark.parametrize("case", _COALESCED_CASES)
 @pytest.mark.parametrize("dtype", _COALESCE_DTYPES)
 def test_coalesce_coalesced_input(case, dtype):
     shape, nnz = case
-    inp = _make_sparse_input(shape, nnz, dtype).coalesce()
+    inp = _make_coalesced_input(shape, nnz, dtype)
     assert inp.is_coalesced()
     ref_inp = utils.to_reference(inp)
 
@@ -348,9 +363,14 @@ def test_coalesce_rejects_csr_input():
 @pytest.mark.coalesce
 def test_coalesce_rejects_fp8_input():
     indices = torch.zeros((1, 3), dtype=torch.long, device=flag_gems.device)
-    values = torch.zeros(3, dtype=torch.float8_e4m3fn, device=flag_gems.device)
+    # Kunlunxin's device zero-fill has no fp8 path, so build the (identical)
+    # fp8 payload on CPU and move it over. This only prepares the rejection
+    # input; the operator calls below still run on the device.
+    values = torch.zeros(3, dtype=torch.float8_e4m3fn).to(flag_gems.device)
     inp = torch.sparse_coo_tensor(indices, values, (4,), device=flag_gems.device)
-    with pytest.raises(RuntimeError):
+    # XPU's native sparse coalesce reports the missing fp8 kernel as
+    # ValueError rather than RuntimeError; either way it must reject the input.
+    with pytest.raises((RuntimeError, ValueError)):
         torch.ops.aten.coalesce(inp)
     with pytest.raises((NotImplementedError, RuntimeError, TypeError)):
         flag_gems.coalesce(inp)
