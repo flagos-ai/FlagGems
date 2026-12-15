@@ -453,18 +453,3 @@ def copy_(dst: torch.Tensor, src: torch.Tensor, non_blocking: bool = False):
         if precision_token is not None:
             restore_precision_mode(precision_token)
     return dst
-
-
-def contiguous_on_device(t: torch.Tensor) -> torch.Tensor:
-    """``t.contiguous()`` that always routes through the FlagGems copy kernel.
-
-    The native TXDA backend mishandles some permuted int64 copies (e.g. a 2-D
-    transpose of int64 data), so op implementations must not rely on aten
-    ``contiguous()``/``copy_`` when the FlagGems dispatcher may be inactive
-    (direct ``flag_gems.<op>`` function calls).
-    """
-    if t.is_contiguous():
-        return t
-    out = torch.empty(t.shape, dtype=t.dtype, device=t.device)
-    copy_(out, t, False)
-    return out
