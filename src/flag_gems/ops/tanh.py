@@ -60,7 +60,7 @@ class _Tanh(torch.autograd.Function):
 
 
 def tanh(self):
-    logger.debug("GEMS TANH_FORWARD")
+    logger.debug("GEMS TANH")
     if torch.is_grad_enabled() and self.requires_grad:
         return _Tanh.apply(self)
     return tanh_kernel(self)
