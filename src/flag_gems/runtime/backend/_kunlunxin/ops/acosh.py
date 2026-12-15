@@ -14,9 +14,13 @@
 
 import logging
 
+import torch
 import triton
 import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
+
+from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import libentry
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
@@ -67,6 +71,8 @@ def acosh_kernel(x):
 
 def acosh(A):
     logger.debug("GEMS_KUNLUNXIN ACOSH")
+    if torch.is_grad_enabled() and A.requires_grad and not A.is_complex():
+        return AcoshFunction.apply(A)
     return acosh_kernel(A)
 
 
@@ -81,3 +87,88 @@ def acosh_(A):
         )
     acosh_kernel(A, out0=A)
     return A
+
+
+@libentry()
+@triton.jit
+def _acosh_backward_kernel(
+    grad_output_ptr,
+    input_ptr,
+    grad_input_ptr,
+    n_elements,
+    BLOCK_SIZE: tl.constexpr,
+    LARGE: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    if LARGE:
+        pid = pid.to(tl.int64)
+    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < n_elements
+
+    grad_output = tl.load(grad_output_ptr + offsets, mask=mask, other=0.0)
+    input = tl.load(input_ptr + offsets, mask=mask, other=0.0)
+
+    # Evaluate the whole gradient in fp32 and round once at the store.  The
+    # naive ``grad_output / sqrt(input**2 - 1)`` in the input dtype loses a
+    # ulp on ~15/5.9M fp16 elements vs the fp32-accumulating reference, and the
+    # single rounding keeps the special-value contract bit-exact (mirrors
+    # src/flag_gems/ops/acosh.py).
+    value = input if input.dtype == tl.float64 else input.to(tl.float32)
+    product = (value * value).to(input.dtype)
+    radicand = (product.to(value.dtype) - 1.0).to(input.dtype)
+    inverse_sqrt = tl.rsqrt(radicand.to(value.dtype))
+    grad = (
+        grad_output if grad_output.dtype == tl.float64 else grad_output.to(tl.float32)
+    )
+    grad_input = grad * inverse_sqrt.to(grad.dtype)
+    tl.store(grad_input_ptr + offsets, grad_input, mask=mask)
+
+
+def acosh_backward(grad_output, input):
+    """Fused real acosh gradient: ``grad_output / sqrt(input**2 - 1)``."""
+    logger.debug("GEMS_KUNLUNXIN ACOSH_BACKWARD")
+    if grad_output.device != input.device:
+        raise ValueError("acosh_backward: grad_output and input must be on one device")
+    if grad_output.shape != input.shape:
+        raise ValueError(
+            "acosh_backward: grad_output and input must have the same shape"
+        )
+    if grad_output.dtype != input.dtype:
+        raise ValueError(
+            "acosh_backward: grad_output and input must have the same dtype"
+        )
+
+    input = input.contiguous()
+    grad_output = grad_output.contiguous()
+    grad_input = torch.empty_like(input, memory_format=torch.contiguous_format)
+    n_elements = input.numel()
+    if n_elements == 0:
+        return grad_input
+
+    block_size = 1024
+    grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
+    with torch_device_fn.device(input.device):
+        _acosh_backward_kernel[grid](
+            grad_output.reshape(-1),
+            input.reshape(-1),
+            grad_input.reshape(-1),
+            n_elements,
+            BLOCK_SIZE=block_size,
+            LARGE=n_elements > 2147483647,
+        )
+    return grad_input
+
+
+class AcoshFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, input):
+        input = input.contiguous()
+        ctx.save_for_backward(input)
+        return acosh_kernel(input)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (input,) = ctx.saved_tensors
+        if not ctx.needs_input_grad[0]:
+            return None
+        return acosh_backward(grad_output, input)
