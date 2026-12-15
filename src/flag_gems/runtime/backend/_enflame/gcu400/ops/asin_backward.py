@@ -82,7 +82,7 @@ def asin_backward_kernel(
 
 def asin_backward(grad_output: torch.Tensor, x: torch.Tensor):
     """Fused real-valued adjoint of asin in one tiled Triton kernel."""
-    logger.debug("GEMS_ENFLAME ASIN_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 ASIN_BACKWARD")
     if grad_output.device != x.device:
         raise RuntimeError("asin_backward: grad_output and x must share a device")
     if grad_output.dtype != x.dtype:

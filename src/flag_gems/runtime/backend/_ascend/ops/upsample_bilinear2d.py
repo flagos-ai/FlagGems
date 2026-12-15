@@ -333,7 +333,7 @@ def upsample_bilinear2d(
     scales_h=None,
     scales_w=None,
 ) -> torch.Tensor:
-    logger.debug("GEMS UPSAMPLE_BILINEAR2D")
+    logger.debug("GEMS_ASCEND UPSAMPLE_BILINEAR2D")
     if input.dtype not in _SUPPORTED_DTYPES:
         from flag_gems.ops.upsample_bilinear2d import upsample_bilinear2d as _generic
 

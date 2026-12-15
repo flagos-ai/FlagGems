@@ -1016,7 +1016,7 @@ def cudnn_ctc_loss(
     deterministic=True,
     zero_infinity=False,
 ):
-    logger.debug("GEMS_ENFLAME CUDNN_CTC_LOSS")
+    logger.debug("GEMS_ENFLAME_GCU400 CUDNN_CTC_LOSS")
     return _cudnn_ctc_loss_impl(
         log_probs,
         targets,
