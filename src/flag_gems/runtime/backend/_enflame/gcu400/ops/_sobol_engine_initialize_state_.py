@@ -3054,7 +3054,7 @@ def _sobol_table(device):
 
 def _sobol_engine_initialize_state_(state: torch.Tensor, dimension: int):
     """Initialize Sobol state with Joe-Kuo direction numbers, in place."""
-    logger.debug("GEMS_ENFLAME _SOBOL_ENGINE_INITIALIZE_STATE_")
+    logger.debug("GEMS_ENFLAME_GCU400 _SOBOL_ENGINE_INITIALIZE_STATE_")
 
     assert state.dim() == 2, f"Expected 2D tensor, got {state.dim()}D"
     assert (

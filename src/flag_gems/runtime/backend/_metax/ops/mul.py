@@ -4,6 +4,7 @@
 """MetaX mul: scalar kernels and broadcast tiles."""
 
 import copy
+import logging
 
 import torch
 import triton
@@ -23,6 +24,8 @@ from flag_gems.ops.mul import (
 )
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -573,8 +576,10 @@ _REAL_LAUNCHERS = (
 
 
 def mul(A, B, *, out=None):
+    logger.debug("GEMS_METAX MUL")
     return _mul(A, B, out=out, launchers=_REAL_LAUNCHERS)
 
 
 def mul_(A, B):
+    logger.debug("GEMS_METAX MUL_")
     return _mul_(A, B, launchers=_REAL_LAUNCHERS)

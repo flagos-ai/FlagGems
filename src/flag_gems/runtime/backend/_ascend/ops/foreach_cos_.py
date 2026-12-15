@@ -49,9 +49,13 @@ mantissa bits so the products stay exact without FMA contraction, evaluate one
 even polynomial in r^2 on |r| <= pi/2, then flip the sign for odd q.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 # Each dependent vector step pays a fixed pipe drain, so large tensors use a
@@ -323,6 +327,7 @@ def _fused_offsets(tensors):
 
 
 def foreach_cos_(self):
+    logger.debug("GEMS_ASCEND FOREACH_COS_")
     if not isinstance(self, (list, tuple)):
         if isinstance(self, torch.Tensor):
             raise TypeError("argument 'self' must be tuple of Tensors")

@@ -29,9 +29,13 @@ All computation happens inside the Triton kernels; the host side only
 allocates the output, reads metadata and launches.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _INT32_MAX = 2**31 - 1
 _MAX_RANK = 8
@@ -370,6 +374,7 @@ def _launch_bcast_scalar(a, out, s, shape, n):
 
 
 def not_equal(self, other):
+    logger.debug("GEMS_ASCEND NOT_EQUAL")
     if not torch.is_tensor(other):
         n = self.numel()
         out = torch.empty_like(self, dtype=torch.bool)
