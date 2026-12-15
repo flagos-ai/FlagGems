@@ -310,7 +310,7 @@ def eq(A, B):
             B = B.to(A.device)
         else:
             A = A.to(B.device)
-    logger.debug("GEMS_ENFLAME EQ")
+    logger.debug("GEMS_ENFLAME_GCU400 EQ")
     if A.dtype == B.dtype and not A.dtype.is_floating_point and not A.dtype.is_complex:
         return eq_func_exact(A, B)
     if (
@@ -345,7 +345,7 @@ def eq_func_scalar_exact(x, y):
 
 
 def eq_scalar(A, B):
-    logger.debug("GEMS_ENFLAME EQ_SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU400 EQ_SCALAR")
     if (
         not A.dtype.is_floating_point
         and not A.dtype.is_complex
@@ -502,7 +502,7 @@ def _reduce_min_k(in_ptr, out_ptr, N: tl.constexpr):
 
 
 def equal(x: torch.Tensor, y: torch.Tensor) -> bool:
-    logger.debug("GEMS_ENFLAME EQUAL")
+    logger.debug("GEMS_ENFLAME_GCU400 EQUAL")
     if x.shape != y.shape:
         return False
     if x.numel() == 0:
