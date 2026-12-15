@@ -12,10 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 from flag_gems.ops.cauchy import sample_cauchy_
+
+logger = logging.getLogger(__name__)
 
 
 def cauchy_(self, median=0, sigma=1, *, generator=None):
+    logger.debug("GEMS_THEAD CAUCHY_")
     if self.numel() <= 4096:
         block, num_warps = 256, 8
     else:

@@ -15,7 +15,7 @@
 import pytest
 import torch
 
-from flag_gems.ops.dot_backward import DotFunction
+import flag_gems
 
 from . import base, consts
 
@@ -41,7 +41,7 @@ def test_dot_backward():
         input_fn=dot_backward_input_fn,
         op_name="dot_backward",
         torch_op=torch.dot,
-        gems_op=DotFunction.apply,
+        gems_op=flag_gems.DotFunction.apply,
         dtypes=consts.FLOAT_DTYPES,
         is_backward=True,
     )

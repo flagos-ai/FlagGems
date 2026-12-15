@@ -140,7 +140,7 @@ def cat_backward(
     kernel.  Empty (0-sized first dimension) inputs always get a fresh empty
     gradient tensor instead of a view.
     """
-    logger.debug("GEMS_ENFLAME CAT_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 CAT_BACKWARD")
     outputs = []
     start = 0
     for shape, dtype, needed in zip(shapes, dtypes, needs_input_grad):
@@ -215,6 +215,10 @@ def cat(
     A: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]], dim: int = 0
 ) -> torch.Tensor:
     tensors = tuple(A)
+    from flag_gems.ops.cat import _cat_graph, _needs_graph_op
+
+    if _needs_graph_op(tensors):
+        return _cat_graph(list(tensors), dim)
     if torch.is_grad_enabled() and any(x.requires_grad for x in tensors):
         return CatFunction.apply(dim, *tensors)
     return _cat_forward(tensors, dim)

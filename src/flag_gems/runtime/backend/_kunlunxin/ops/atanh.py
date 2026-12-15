@@ -34,10 +34,12 @@ def atanh_func(x):
 
 
 def atanh(A):
+    logger.debug("GEMS_KUNLUNXIN ATANH")
     return _atanh_autograd_run(A)
 
 
 def atanh_(A):
+    logger.debug("GEMS_KUNLUNXIN ATANH_")
     # ATen rejects in-place atanh on integer and bool inputs (the float result
     # cannot be cast back into the output buffer); mirror that instead of
     # silently truncating.
