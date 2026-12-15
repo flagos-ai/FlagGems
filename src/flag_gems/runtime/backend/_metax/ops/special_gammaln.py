@@ -133,6 +133,7 @@ def _gammaln_kernel(x_ptr, y_ptr, n, IS16: tl.constexpr, BLOCK: tl.constexpr):
 
 
 def special_gammaln(A):
+    logger.debug("GEMS_METAX SPECIAL_GAMMALN")
     out = torch.empty_like(A)
     n = A.numel()
     if n == 0:
