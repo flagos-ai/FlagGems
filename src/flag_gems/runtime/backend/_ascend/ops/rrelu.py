@@ -28,6 +28,7 @@ The slope is a runtime fp32 scalar, rounded exactly the way ATen rounds it for t
 input dtype (measured from the reference: out(-1.0) == -slope).
 """
 
+import logging
 import struct
 
 import torch
@@ -40,6 +41,8 @@ except Exception:  # pragma: no cover - non-NPU import context
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_PROGRAMS = 65535  # Ascend 1-D grid limit (coreDim)
 
@@ -211,6 +214,7 @@ def _launch_strided(x, out, n, slope, tile):
 
 
 def rrelu(self, lower=0.125, upper=0.3333333333333333, training=False, generator=None):
+    logger.debug("GEMS_ASCEND RRELU")
     x = self
     if not x.is_floating_point():
         raise NotImplementedError(f"\"leaky_relu_cpu\" not implemented for '{x.dtype}'")
