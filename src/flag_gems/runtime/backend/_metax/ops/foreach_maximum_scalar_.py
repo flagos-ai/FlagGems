@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 try:
     from triton import knobs as _knobs
@@ -474,6 +478,7 @@ def _apply_scalar(tensors, scalar):
 
 
 def foreach_maximum_scalar_(self, scalar=None, **kwargs):
+    logger.debug("GEMS_METAX FOREACH_MAXIMUM_SCALAR_")
     if scalar is None and "other" in kwargs:
         scalar = kwargs["other"]
     tensors = self if isinstance(self, (list, tuple)) else [self]

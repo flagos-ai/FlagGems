@@ -258,7 +258,7 @@ def batch_norm_backward_reduce(
         (sum_dy, sum_dy_xmu, grad_weight, grad_bias) tuple
         Each is (C,) or None depending on the corresponding flag
     """
-    logger.debug("GEMS_ENFLAME BATCH_NORM_BACKWARD_REDUCE")
+    logger.debug("GEMS_ENFLAME_GCU400 BATCH_NORM_BACKWARD_REDUCE")
 
     # Ensure contiguous memory layout
     grad_out = grad_out.contiguous()
