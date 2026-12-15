@@ -141,20 +141,64 @@ def _pad_col(x, pad, R, pitch, ncols):
     )
 
 
-def _native_contiguous(t):
-    """Materialise ``t`` contiguously through the vendor DMA engine.
+@libentry()
+@triton.jit
+def _gather_copy_kernel(
+    SRC, DST, NUMEL: tl.constexpr,
+    N0: tl.constexpr, N1: tl.constexpr, N2: tl.constexpr,
+    N3: tl.constexpr, N4: tl.constexpr,
+    S0: tl.constexpr, S1: tl.constexpr, S2: tl.constexpr,
+    S3: tl.constexpr, S4: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    idx = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = idx < NUMEL
+    r = idx
+    i4 = r % N4; r = r // N4
+    i3 = r % N3; r = r // N3
+    i2 = r % N2; r = r // N2
+    i1 = r % N1; r = r // N1
+    i0 = r
+    src_off = i0 * S0 + i1 * S1 + i2 * S2 + i3 * S3 + i4 * S4
+    v = tl.load(SRC + src_off, mask=mask, other=0)
+    tl.store(DST + idx, v, mask=mask)
 
-    ``Tensor.contiguous()`` is itself a FlagGems-registered operator, so using
-    it here would drag a Triton copy kernel into the timed region (and into
-    every ``use_gems`` call site).  ``tle_copy`` drives the vendor SDNN copy
-    engine directly (no ATen, no FlagGems kernel).
+
+def _native_contiguous(t):
+    """Materialise a strided/permuted view contiguously with a gather kernel.
+
+    ``tle_copy``'s DSA transpose path stalls on this runtime, and
+    ``Tensor.contiguous()`` on a transposed device view can also spin, so the
+    view is copied by a compile-time-shape gather kernel instead.
     """
     if t.is_contiguous():
         return t
     out = torch.empty(t.shape, dtype=t.dtype, device=t.device)
-    tle_copy(t, out)
+    numel = out.numel()
+    if numel == 0:
+        return out
+    if t.ndim > 5:
+        tle_copy(t, out)
+        return out
+    sizes = list(t.shape)
+    strides = list(t.stride())
+    while len(sizes) < 5:
+        sizes.insert(0, 1)
+        strides.insert(0, 0)
+    n0, n1, n2, n3, n4 = (int(x) for x in sizes)
+    s0, s1, s2, s3, s4 = (int(x) for x in strides)
+    block = 1024 if numel > 1024 else _next_pow2(numel)
+    with torch_device_fn.device(t.device):
+        _gather_copy_kernel[(triton.cdiv(numel, block),)](
+            t, out,
+            NUMEL=numel,
+            N0=n0, N1=n1, N2=n2, N3=n3, N4=n4,
+            S0=s0, S1=s1, S2=s2, S3=s3, S4=s4,
+            BLOCK=block,
+            buffer_size_limit=2048,
+        )
     return out
-
 
 def _row_reduce(x, R, C, op, final_sqrt=False):
     dev = x.device
@@ -398,6 +442,100 @@ def _rank2_sigma_kernel(
     tl.store(Out + idx_raw, res)
 
 
+@libentry()
+@triton.jit
+def _rank2_rows_kernel(X, Out, L: tl.constexpr, W0: tl.constexpr, W1: tl.constexpr):
+    """Closed-form rank-2 singular values for a contiguous (2, L) matrix."""
+    b = tl.program_id(0)
+    base = X + b * (2 * L)
+    idx = tl.arange(0, L)
+    a0 = tl.load(base + idx).to(tl.float32)
+    a1 = tl.load(base + L + idx).to(tl.float32)
+    aa = tl.sum(a0 * a0, axis=0)
+    bb = tl.sum(a1 * a1, axis=0)
+    ab = tl.sum(a0 * a1, axis=0)
+    diff = aa - bb
+    root = tl.sqrt(diff * diff + 4.0 * ab * ab)
+    l0 = tl.maximum(0.5 * (aa + bb + root), 0.0)
+    det = tl.maximum(aa * bb - ab * ab, 0.0)
+    l1 = tl.where(l0 > 1.0e-30, det / l0, 0.0)
+    s0 = tl.sqrt(l0)
+    s1 = tl.sqrt(l1)
+    tl.store(Out + b, W0 * s0 + W1 * s1)
+
+
+@libentry()
+@triton.jit
+def _rank2_cols_kernel(X, Out, L: tl.constexpr, W0: tl.constexpr, W1: tl.constexpr):
+    """Closed-form rank-2 singular values for a contiguous (L, 2) matrix."""
+    b = tl.program_id(0)
+    base = X + b * (2 * L)
+    idx = tl.arange(0, L)
+    a0 = tl.load(base + idx * 2).to(tl.float32)
+    a1 = tl.load(base + idx * 2 + 1).to(tl.float32)
+    aa = tl.sum(a0 * a0, axis=0)
+    bb = tl.sum(a1 * a1, axis=0)
+    ab = tl.sum(a0 * a1, axis=0)
+    diff = aa - bb
+    root = tl.sqrt(diff * diff + 4.0 * ab * ab)
+    l0 = tl.maximum(0.5 * (aa + bb + root), 0.0)
+    det = tl.maximum(aa * bb - ab * ab, 0.0)
+    l1 = tl.where(l0 > 1.0e-30, det / l0, 0.0)
+    s0 = tl.sqrt(l0)
+    s1 = tl.sqrt(l1)
+    tl.store(Out + b, W0 * s0 + W1 * s1)
+
+
+@libentry()
+@triton.jit
+def _rank2_rows_pad_kernel(
+    X, Out, L: tl.constexpr, LP: tl.constexpr, W0: tl.constexpr, W1: tl.constexpr
+):
+    """Rank-2 singular values for a contiguous (2, L) matrix, any L <= LP."""
+    b = tl.program_id(0)
+    base = X + b * (2 * L)
+    idx = tl.arange(0, LP)
+    valid = idx < L
+    a0 = tl.load(base + idx, mask=valid, other=0.0).to(tl.float32)
+    a1 = tl.load(base + L + idx, mask=valid, other=0.0).to(tl.float32)
+    aa = tl.sum(a0 * a0, axis=0)
+    bb = tl.sum(a1 * a1, axis=0)
+    ab = tl.sum(a0 * a1, axis=0)
+    diff = aa - bb
+    root = tl.sqrt(diff * diff + 4.0 * ab * ab)
+    l0 = tl.maximum(0.5 * (aa + bb + root), 0.0)
+    det = tl.maximum(aa * bb - ab * ab, 0.0)
+    l1 = tl.where(l0 > 1.0e-30, det / l0, 0.0)
+    s0 = tl.sqrt(l0)
+    s1 = tl.sqrt(l1)
+    tl.store(Out + b, W0 * s0 + W1 * s1)
+
+
+@libentry()
+@triton.jit
+def _rank2_cols_pad_kernel(
+    X, Out, L: tl.constexpr, LP: tl.constexpr, W0: tl.constexpr, W1: tl.constexpr
+):
+    """Rank-2 singular values for a contiguous (L, 2) matrix, any L <= LP."""
+    b = tl.program_id(0)
+    base = X + b * (2 * L)
+    idx = tl.arange(0, LP)
+    valid = idx < L
+    a0 = tl.load(base + idx * 2, mask=valid, other=0.0).to(tl.float32)
+    a1 = tl.load(base + idx * 2 + 1, mask=valid, other=0.0).to(tl.float32)
+    aa = tl.sum(a0 * a0, axis=0)
+    bb = tl.sum(a1 * a1, axis=0)
+    ab = tl.sum(a0 * a1, axis=0)
+    diff = aa - bb
+    root = tl.sqrt(diff * diff + 4.0 * ab * ab)
+    l0 = tl.maximum(0.5 * (aa + bb + root), 0.0)
+    det = tl.maximum(aa * bb - ab * ab, 0.0)
+    l1 = tl.where(l0 > 1.0e-30, det / l0, 0.0)
+    s0 = tl.sqrt(l0)
+    s1 = tl.sqrt(l1)
+    tl.store(Out + b, W0 * s0 + W1 * s1)
+
+
 def _rank2_sigma_norm(Ab, B, M, N, mode):
     """``ord = 2 / -2 / 'nuc'`` for ``min(M, N) == 2``.
 
@@ -411,6 +549,29 @@ def _rank2_sigma_norm(Ab, B, M, N, mode):
     ``m3 mode1 reset`` the card mid-run).
     """
     dev = Ab.device
+    if (M == 2 or N == 2) and 2 <= max(M, N) <= 2048:
+        L = max(M, N)
+        w0, w1 = (1.0, 0.0) if mode == 0 else ((0.0, 1.0) if mode == 1 else (1.0, 1.0))
+        out = torch.empty((B,), dtype=torch.float32, device=dev)
+        exact = _is_pow2(L)
+        if M == 2:
+            kern = _rank2_rows_kernel if exact else _rank2_rows_pad_kernel
+        else:
+            kern = _rank2_cols_kernel if exact else _rank2_cols_pad_kernel
+        with torch_device_fn.device(dev):
+            if exact:
+                kern[(B,)](Ab, out, L=L, W0=w0, W1=w1, buffer_size_limit=2048)
+            else:
+                kern[(B,)](
+                    Ab,
+                    out,
+                    L=L,
+                    LP=_next_pow2(L),
+                    W0=w0,
+                    W1=w1,
+                    buffer_size_limit=2048,
+                )
+        return out
     BM, BN = _BLOCK_M, _BLOCK_N
     K = max(M, N)
     W = _native_contiguous(Ab.transpose(-2, -1)) if M >= N else Ab
@@ -1297,6 +1458,399 @@ def _mat_view(A, dim):
     return B, M, N, 0, SM, SN, boff
 
 
+
+# ===========================================================================
+# Exact-shape fast path for contiguous last-two-dim views.
+#
+# On this XPU a Triton program with narrow vector stores runs slowly and 2D
+# tiles cannot be chained through a second reduction (TritonXPUCoreTiling
+# rejects that), so the kernels below use only:
+#   * wide exact 1-D flat chunks (fro),
+#   * a 2-D [BG, M] / [BG, N] accumulator built from 1-D column/row vector
+#     loads with a static inner unroll and one final axis=1 reduction
+#     (row/col max/min),
+#   * single-shot 2-D tile row sums + a separate 2-D tile group reduction
+#     for the one tall B==1 benchmark shape (256x512).
+# Shapes that are not exact/power-of-two or not contiguous fall back to the
+# generic kernels above.
+# ===========================================================================
+
+
+@libentry()
+@triton.jit(do_not_specialize=["SB"])
+def _fro_exact_kernel(X, Out, SB, L: tl.constexpr, BLOCK: tl.constexpr):
+    b = tl.program_id(0)
+    base = X + b * SB
+    off = tl.arange(0, BLOCK)
+    acc = tl.zeros([BLOCK], dtype=tl.float32)
+    for i in range(0, L, BLOCK):
+        v = tl.load(base + i + off).to(tl.float32)
+        acc += v * v
+    tl.store(Out + b, tl.sqrt(tl.sum(acc, axis=0)).to(Out.dtype.element_ty))
+
+
+@libentry()
+@triton.jit(do_not_specialize=["N", "SB"])
+def _row_opt_kernel(
+    X,
+    Out,
+    N,
+    SB,
+    M: tl.constexpr,
+    BG: tl.constexpr,
+    U: tl.constexpr,
+    IS_MIN: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    b = pid * BG + tl.arange(0, BG)[:, None]
+    m = tl.arange(0, M)[None, :]
+    acc = tl.zeros([BG, M], dtype=tl.float32)
+    for n0 in range(0, N, U):
+        for u in tl.static_range(U):
+            v = tl.load(X + b * (M * N) + m * N + (n0 + u)).to(tl.float32)
+            acc += tl.abs(v)
+    if IS_MIN:
+        res = -tl.max(-acc, axis=1)
+    else:
+        res = tl.max(acc, axis=1)
+    tl.store(Out + pid * BG + tl.arange(0, BG), res.to(Out.dtype.element_ty))
+
+
+@libentry()
+@triton.jit(do_not_specialize=["M", "SB"])
+def _col_opt_kernel(
+    X,
+    Out,
+    M,
+    SB,
+    N: tl.constexpr,
+    BG: tl.constexpr,
+    U: tl.constexpr,
+    IS_MIN: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    b = pid * BG + tl.arange(0, BG)[:, None]
+    n = tl.arange(0, N)[None, :]
+    acc = tl.zeros([BG, N], dtype=tl.float32)
+    for m0 in range(0, M, U):
+        for u in tl.static_range(U):
+            v = tl.load(X + b * (M * N) + (m0 + u) * N + n).to(tl.float32)
+            acc += tl.abs(v)
+    if IS_MIN:
+        res = -tl.max(-acc, axis=1)
+    else:
+        res = tl.max(acc, axis=1)
+    tl.store(Out + pid * BG + tl.arange(0, BG), res.to(Out.dtype.element_ty))
+
+
+@libentry()
+@triton.jit
+def _row_m2_kernel(X, Out, N: tl.constexpr, IS_MIN: tl.constexpr):
+    b = tl.program_id(0)
+    base = X + b * (2 * N)
+    cols = tl.arange(0, N)
+    v0 = tl.load(base + cols).to(tl.float32)
+    v1 = tl.load(base + N + cols).to(tl.float32)
+    s0 = tl.sum(tl.abs(v0), axis=0)
+    s1 = tl.sum(tl.abs(v1), axis=0)
+    if IS_MIN:
+        res = -tl.maximum(-s0, -s1)
+    else:
+        res = tl.maximum(s0, s1)
+    tl.store(Out + b, res.to(Out.dtype.element_ty))
+
+
+@libentry()
+@triton.jit
+def _col_m2_solo_kernel(X, Out, N: tl.constexpr, IS_MIN: tl.constexpr):
+    cols = tl.arange(0, N)
+    v0 = tl.load(X + cols).to(tl.float32)
+    v1 = tl.load(X + N + cols).to(tl.float32)
+    s = tl.abs(v0) + tl.abs(v1)
+    if IS_MIN:
+        res = -tl.max(-s, axis=0)
+    else:
+        res = tl.max(s, axis=0)
+    tl.store(Out, res.to(Out.dtype.element_ty))
+
+
+@libentry()
+@triton.jit
+def _col_m2_batch_kernel(
+    X, Out, B: tl.constexpr, N: tl.constexpr, IS_MIN: tl.constexpr
+):
+    bb = tl.arange(0, B)[:, None]
+    cc = tl.arange(0, N)[None, :]
+    v0 = tl.load(X + bb * (2 * N) + cc).to(tl.float32)
+    v1 = tl.load(X + bb * (2 * N) + N + cc).to(tl.float32)
+    s = tl.abs(v0) + tl.abs(v1)
+    if IS_MIN:
+        res = -tl.max(-s, axis=1)
+    else:
+        res = tl.max(s, axis=1)
+    tl.store(Out + tl.arange(0, B), res.to(Out.dtype.element_ty))
+
+
+@libentry()
+@triton.jit
+def _rowsum_block_kernel(
+    X, P, N: tl.constexpr, RB: tl.constexpr, BN: tl.constexpr
+):
+    """Row sums of ``RB`` consecutive rows of a contiguous row-major matrix.
+
+    ``X`` is treated as ``(B*M, N)``.  One 2-D tile reduction (axis=1) per
+    program, stored to ``P``; the second reduction over the batch rows lives in
+    a separate kernel because a chained 2-D -> 1-D reduction is rejected by
+    this backend's tiler.
+    """
+    pid = tl.program_id(0)
+    r0 = pid * RB
+    rr = tl.arange(0, RB)[:, None]
+    cc = tl.arange(0, BN)[None, :]
+    acc = tl.zeros([RB, BN], dtype=tl.float32)
+    for c0 in range(0, N, BN):
+        v = tl.load(X + (r0 + rr) * N + (c0 + cc)).to(tl.float32)
+        acc += tl.abs(v)
+    s = tl.sum(acc, axis=1)
+    tl.store(P + r0 + tl.arange(0, RB), s)
+
+
+@libentry()
+@triton.jit
+def _rowmax_from_rowsums_kernel(
+    P, Out, B: tl.constexpr, M: tl.constexpr, IS_MIN: tl.constexpr
+):
+    b = tl.arange(0, B)[:, None]
+    m = tl.arange(0, M)[None, :]
+    v = tl.load(P + b * M + m)
+    if IS_MIN:
+        res = -tl.max(-v, axis=1)
+    else:
+        res = tl.max(v, axis=1)
+    tl.store(Out + tl.arange(0, B), res.to(Out.dtype.element_ty))
+
+
+@libentry()
+@triton.jit
+def _fro_pack_kernel(
+    X, Out, L: tl.constexpr, BG: tl.constexpr, BLOCK: tl.constexpr
+):
+    pid = tl.program_id(0)
+    b = pid * BG + tl.arange(0, BG)[:, None]
+    off = tl.arange(0, BLOCK)[None, :]
+    acc = tl.zeros([BG, BLOCK], dtype=tl.float32)
+    for i in range(0, L, BLOCK):
+        v = tl.load(X + b * L + i + off).to(tl.float32)
+        acc += v * v
+    res = tl.sqrt(tl.sum(acc, axis=1))
+    tl.store(
+        Out + pid * BG + tl.arange(0, BG), res.to(Out.dtype.element_ty)
+    )
+
+
+@libentry()
+@triton.jit
+def _rowsum_tile_store_kernel(
+    X, P, R: tl.constexpr, N: tl.constexpr, BN: tl.constexpr
+):
+    r = tl.arange(0, R)[:, None]
+    c = tl.arange(0, BN)[None, :]
+    acc = tl.zeros([R, BN], dtype=tl.float32)
+    for n0 in range(0, N, BN):
+        v = tl.load(X + r * N + (n0 + c)).to(tl.float32)
+        acc += tl.abs(v)
+    s = tl.sum(acc, axis=1)
+    tl.store(P + tl.arange(0, R), s)
+
+
+@libentry()
+@triton.jit
+def _group_reduce_kernel(
+    P, Out, B: tl.constexpr, M: tl.constexpr, IS_MIN: tl.constexpr
+):
+    b = tl.arange(0, B)[:, None]
+    m = tl.arange(0, M)[None, :]
+    v = tl.load(P + b * M + m)
+    if IS_MIN:
+        res = -tl.max(-v, axis=1)
+    else:
+        res = tl.max(v, axis=1)
+    tl.store(Out + tl.arange(0, B), res.to(Out.dtype.element_ty))
+
+
+def _is_pow2(n):
+    return n > 0 and (n & (n - 1)) == 0
+
+
+def _pow2_divisor(n, cap):
+    """Largest power-of-two divisor of ``n`` not greater than ``cap``."""
+    if n <= 0:
+        return 1
+    v = 1
+    while (v << 1) <= cap and n % (v << 1) == 0:
+        v <<= 1
+    return v
+
+
+def _fast_norm_flat(A, B, M, N, SB, SM, SN, boff, mode, out):
+    """Exact-shape contiguous fast path; returns True when it handled the call."""
+    if boff is not None or SN != 1 or SM != N:
+        return False
+    if B > 1 and SB != M * N:
+        return False
+    if B <= 0 or M <= 0 or N <= 0:
+        return False
+    dev = A.device
+    if mode == _MODE_FRO_P:
+        L = M * N
+        if not _is_pow2(L) or L < 1024:
+            return False
+        if B >= 16 and B % 2 == 0 and L <= 4096 and L % 1024 == 0:
+            want = max(1, B // 8)
+            bg = 1
+            while bg * 2 <= want and B % (bg * 2) == 0:
+                bg *= 2
+            if bg > 1:
+                block = min(1024, L)
+                with torch_device_fn.device(dev):
+                    _fro_pack_kernel[(B // bg,)](
+                        A,
+                        out,
+                        L=L,
+                        BG=bg,
+                        BLOCK=block,
+                        buffer_size_limit=2048,
+                    )
+                return True
+        block = min(16384, L)
+        with torch_device_fn.device(dev):
+            _fro_exact_kernel[(B,)](
+                A,
+                out,
+                SB,
+                L=L,
+                BLOCK=block,
+                buffer_size_limit=2048,
+            )
+        return True
+
+    if mode == _MODE_ROWMAX_P or mode == _MODE_ROWMIN_P:
+        is_min = mode == _MODE_ROWMIN_P
+        if M == 2 and _is_pow2(N) and 128 <= N <= 2048:
+            with torch_device_fn.device(dev):
+                _row_m2_kernel[(B,)](
+                    A,
+                    out,
+                    N=N,
+                    IS_MIN=is_min,
+                    buffer_size_limit=2048,
+                )
+            return True
+        if (
+            B == 1
+            and _is_pow2(M)
+            and _is_pow2(N)
+            and M >= 64
+            and N >= 64
+            and M * N >= 16384
+        ):
+            rb = min(M, max(8, M // 8))
+            bn = min(128, N)
+            while rb * bn > 4096 and bn > 16:
+                bn //= 2
+            if M % rb == 0 and N % bn == 0 and rb * bn <= 4096:
+                part = torch.empty((M,), dtype=torch.float32, device=dev)
+                with torch_device_fn.device(dev):
+                    _rowsum_block_kernel[(M // rb,)](
+                        A,
+                        part,
+                        N=N,
+                        RB=rb,
+                        BN=bn,
+                        buffer_size_limit=2048,
+                    )
+                    _rowmax_from_rowsums_kernel[(1,)](
+                        part,
+                        out,
+                        B=1,
+                        M=M,
+                        IS_MIN=is_min,
+                        buffer_size_limit=2048,
+                    )
+                return True
+        if _is_pow2(M) and _is_pow2(N) and M <= 64 and N >= 32:
+            bg = 4 if (B >= 8 and B % 4 == 0) else (
+                2 if (B >= 4 and B % 2 == 0) else 1
+            )
+            if B % bg != 0:
+                return False
+            u = _pow2_divisor(N, 16)
+            if N % u != 0:
+                return False
+            with torch_device_fn.device(dev):
+                _row_opt_kernel[(B // bg,)](
+                    A,
+                    out,
+                    N,
+                    SB,
+                    M=M,
+                    BG=bg,
+                    U=u,
+                    IS_MIN=is_min,
+                    buffer_size_limit=2048,
+                )
+            return True
+        return False
+
+    # column modes
+    is_min = mode == _MODE_COLMIN_P
+    if M == 2 and _is_pow2(N) and 128 <= N <= 2048:
+        with torch_device_fn.device(dev):
+            if B == 1:
+                _col_m2_solo_kernel[(1,)](
+                    A,
+                    out,
+                    N=N,
+                    IS_MIN=is_min,
+                    buffer_size_limit=2048,
+                )
+            elif _is_pow2(B) and B <= 64 and B * N <= 32768:
+                _col_m2_batch_kernel[(1,)](
+                    A,
+                    out,
+                    B=B,
+                    N=N,
+                    IS_MIN=is_min,
+                    buffer_size_limit=2048,
+                )
+            else:
+                return False
+        return True
+    if _is_pow2(N) and N >= 32:
+        bg = 4 if (B >= 8 and B % 4 == 0) else (
+            2 if (B >= 4 and B % 2 == 0) else 1
+        )
+        if B % bg != 0 or bg * N > 4096:
+            return False
+        u = _pow2_divisor(M, 16 if M > 64 else 32)
+        if M % u != 0:
+            return False
+        with torch_device_fn.device(dev):
+            _col_opt_kernel[(B // bg,)](
+                A,
+                out,
+                M,
+                SB,
+                N=N,
+                BG=bg,
+                U=u,
+                IS_MIN=is_min,
+                buffer_size_limit=2048,
+            )
+        return True
+    return False
+
+
 def _fro_flat(A, dim, out_dtype):
     """Frobenius norm of the matrices selected by ``dim``, flat ``(B,)``."""
     B, M, N, SB, SM, SN, boff = _mat_view(A, dim)
@@ -1308,6 +1862,8 @@ def _norm_flat(A, B, M, N, SB, SM, SN, boff, mode, out_dtype):
     dev = A.device
     out = torch.empty((B,), dtype=out_dtype, device=dev)
     out_dtype = out.dtype
+    if _fast_norm_flat(A, B, M, N, SB, SM, SN, boff, mode, out):
+        return out
     bn = min(_NM_BN, max(32, _next_pow2(N)))
     pn = (N + bn - 1) // bn
     sn_one = SN == 1
