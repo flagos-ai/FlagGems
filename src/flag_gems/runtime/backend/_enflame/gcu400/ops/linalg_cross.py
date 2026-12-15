@@ -1022,7 +1022,7 @@ def linalg_cross(input, other, *, dim=-1):
 
 
 def linalg_cross_out(input, other, *, dim=-1, out):
-    logger.debug("GEMS_ENFLAME LINALG_CROSS_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_CROSS_OUT")
     if torch._C._is_alias_of(out, input) or torch._C._is_alias_of(out, other):
         raise RuntimeError(
             "linalg_cross: out must not share memory with either input tensor"

@@ -434,7 +434,7 @@ def _empty_mean_dim_output(x, dim, keepdim, dtype):
 
 
 def mean_dim(x, dim, keepdim=False, *, dtype=None):
-    logger.debug("GEMS_ENFLAME MEAN_DIM")
+    logger.debug("GEMS_ENFLAME_GCU400 MEAN_DIM")
     if not x.is_contiguous():
         x = x.contiguous()
     dtype = _mean_dtype(x, dtype)

@@ -488,7 +488,7 @@ def mm(a, b):
 
 
 def mm_out(a, b, *, out):
-    logger.debug("GEMS_ENFLAME MM_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 MM_OUT")
     assert a.shape[1] == b.shape[0], "incompatible dimensions"
     M, K = a.shape
     _, N = b.shape
@@ -978,7 +978,7 @@ def router_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     aten::_to_copy pair, which is bit-identical to the plain torch router
     path (bf16-rounded logits stored in fp32).
     """
-    logger.debug("GEMS_ENFLAME ROUTER_GEMM")
+    logger.debug("GEMS_ENFLAME_GCU400 ROUTER_GEMM")
     if x.stride(0) > 1 and x.stride(1) > 1:
         x = x.contiguous()
     M, K = x.shape

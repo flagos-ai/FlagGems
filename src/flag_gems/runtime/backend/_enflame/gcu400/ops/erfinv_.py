@@ -106,7 +106,7 @@ def _erfinv_out(A):
 
 
 def erfinv(x):
-    logger.debug("GEMS_ENFLAME ERFINV")
+    logger.debug("GEMS_ENFLAME_GCU400 ERFINV")
     return _erfinv_out(x)
 
 

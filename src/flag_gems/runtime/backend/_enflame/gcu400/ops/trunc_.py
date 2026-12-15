@@ -222,7 +222,7 @@ def _flat_ok(A):
 
 
 def trunc(A):
-    logger.debug("GEMS_ENFLAME TRUNC")
+    logger.debug("GEMS_ENFLAME_GCU400 TRUNC")
     n = A.numel()
     if _flat_ok(A):
         out = torch.empty_like(A)
