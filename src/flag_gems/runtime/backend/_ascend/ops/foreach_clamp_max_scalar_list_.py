@@ -1015,10 +1015,13 @@ def _validate_inplace(tensors):
             raise RuntimeError(
                 "mutable TensorLists with negation inputs are unsupported"
             )
-        if t.is_inference() and not torch.is_inference_mode_enabled():
-            raise RuntimeError(
-                "Inplace update to inference tensor outside InferenceMode"
-            )
+        if t.is_inference():
+            # Thread-local mode query, with no tensor arguments or device work.
+            enabled = torch.is_inference_mode_enabled()  # allow-torch-compute: TLS
+            if not enabled:
+                raise RuntimeError(
+                    "Inplace update to inference tensor outside InferenceMode"
+                )
         if not grad_enabled or not t.requires_grad:
             continue
         needs_grad = True
