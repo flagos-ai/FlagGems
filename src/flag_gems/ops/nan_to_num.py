@@ -42,7 +42,7 @@ def nan_to_num_func(x, nan, posinf, neginf):
 
 # nan_to_num(Tensor self, float? nan=None, float? posinf=None, float? neginf=None) -> Tensor
 def nan_to_num(A, nan=None, posinf=None, neginf=None):
-    logger.debug("GEMS NAN_TO_NUM_TENSOR")
+    logger.debug("GEMS NAN_TO_NUM")
     # Match native autograd's explicit complex-output limitation. This PR's
     # backward covers real floating dtypes, not a fabricated complex VJP.
     if A.is_complex() and torch.is_grad_enabled() and A.requires_grad:
