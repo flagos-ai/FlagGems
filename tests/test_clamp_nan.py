@@ -210,3 +210,27 @@ def test_clamp_tensor_bound_nonfinite_contract(dtype, layout, case, mode):
     _assert_exact(device_hi_storage, hi_storage)
     if mode == "inplace":
         assert actual is inp
+
+
+
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon contiguous kernel")
+@pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.parametrize("form", ["min", "max", "both"])
+@pytest.mark.parametrize("inplace", [False, True])
+def test_hygon_clamp_contiguous_tensor_nan(dtype, form, inplace):
+    x = torch.tensor([float("nan"), 1.0, -1.0, 0.0], dtype=dtype)
+    lo = torch.tensor([-2.0, float("nan"), -2.0, -2.0], dtype=dtype)
+    hi = torch.tensor([2.0, 2.0, float("nan"), 2.0], dtype=dtype)
+    device = flag_gems.device
+    inp = x.to(device)
+    mini = lo if form != "max" else None
+    maxi = hi if form != "min" else None
+    device_mini = mini.to(device) if mini is not None else None
+    device_maxi = maxi.to(device) if maxi is not None else None
+    clamp = flag_gems.clamp_tensor_ if inplace else flag_gems.clamp_tensor
+
+    actual = clamp(inp, device_mini, device_maxi)
+
+    _assert_exact(actual, torch.clamp(x, mini, maxi))
+    if inplace:
+        assert actual is inp
