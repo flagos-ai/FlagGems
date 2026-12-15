@@ -72,10 +72,9 @@ def add_base_max_kernel(
         partial_max_indices_ptrs = partial_max_indices + pid - 1
         last_part_max_index_via_max = tl.load(partial_max_indices_ptrs)
 
-        final_vals = tl.maximum(out_vals, last_part_max_via_max)
-        final_indices = tl.where(
-            out_vals >= last_part_max_via_max, out_indices, last_part_max_index_via_max
-        )
+        use_local = (out_vals != out_vals) | (out_vals >= last_part_max_via_max)
+        final_vals = tl.where(use_local, out_vals, last_part_max_via_max)
+        final_indices = tl.where(use_local, out_indices, last_part_max_index_via_max)
         tl.store(out_ptrs, final_vals.to(out_vals.dtype), mask=mask)
         tl.store(out_indices_ptrs, final_indices, mask=mask)
 
@@ -288,10 +287,9 @@ def add_base_max_abc_kernel(
         partial_max_index_ptrs = partial_max_indices + last_part_offset
         last_part_max_index_via_max = tl.load(partial_max_index_ptrs)
 
-        final_vals = tl.maximum(out_vals, last_part_max_via_max)
-        final_indices = tl.where(
-            out_vals >= last_part_max_via_max, out_indices, last_part_max_index_via_max
-        )
+        use_local = (out_vals != out_vals) | (out_vals >= last_part_max_via_max)
+        final_vals = tl.where(use_local, out_vals, last_part_max_via_max)
+        final_indices = tl.where(use_local, out_indices, last_part_max_index_via_max)
         tl.store(out_ptrs, final_vals.to(out_vals.dtype), mask=mask)
         tl.store(out_indices_ptrs, final_indices, mask=mask)
 
