@@ -940,6 +940,7 @@ from .replication_pad2d_backward import (
 from .replication_pad3d import replication_pad3d  # noqa: F401
 from .replication_pad3d_backward import replication_pad3d_backward  # noqa: F401
 from .resize import resize, resize_
+from ._reshape_from_tensor import _reshape_from_tensor
 from .resize_as import resize_as  # noqa: F401
 from .resize_output import _resize_output, _resize_output_  # noqa: F401
 from .resolve_conj import resolve_conj
@@ -1446,6 +1447,7 @@ __all__ = [
     "_padded_dense_to_jagged_forward",
     "_pdist_backward",
     "_pdist_forward",
+    "_reshape_from_tensor",
     "_resize_output",
     "_resize_output_",
     "_safe_softmax",

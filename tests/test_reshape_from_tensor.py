@@ -84,7 +84,29 @@ def test_reshape_from_tensor_lazy_bits(conjugate, negative):
     if negative:
         inp = torch.ops.aten._neg_view.default(inp)
     shape = torch.tensor([2, 12], dtype=torch.int64)
-    ref = torch.ops.aten._reshape_from_tensor.default(utils.to_reference(inp), shape)
+    ref_inp = utils.to_reference(inp)
+    if (
+        flag_gems.vendor_name == "kunlunxin"
+        and utils.TO_CPU
+        and (inp.is_conj() or inp.is_neg())
+    ):
+        # The KLX device-to-CPU copy drops the lazy negative bit and compacts
+        # the strides, so the transferred tensor no longer describes the
+        # operand (the compacted copy is view-expressible, which leaves a stale
+        # negative bit on the reference).  Rebuild it from the CPU storage with
+        # the operand's own layout and re-apply the bits on CPU, where they are
+        # honoured.
+        ref_inp = torch.empty(0, dtype=inp.dtype, device="cpu").set_(
+            inp.untyped_storage().cpu(),
+            inp.storage_offset(),
+            inp.shape,
+            inp.stride(),
+        )
+        if inp.is_conj():
+            ref_inp = ref_inp.conj()
+        if inp.is_neg():
+            ref_inp = torch._neg_view(ref_inp)
+    ref = torch.ops.aten._reshape_from_tensor.default(ref_inp, shape)
     res = flag_gems._reshape_from_tensor(inp, shape)
     utils.gems_assert_equal(res, ref)
     assert res.is_conj() == ref.is_conj()
