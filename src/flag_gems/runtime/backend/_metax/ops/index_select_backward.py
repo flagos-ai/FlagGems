@@ -117,6 +117,7 @@ def _cast_copy_kernel(src_ptr, dst_ptr, total, BLOCK: tl.constexpr):
 
 
 def index_select_backward(grad, self_sizes, dim, index):
+    logger.debug("GEMS_METAX INDEX_SELECT_BACKWARD")
     ndim = grad.ndim
     if dim < 0:
         dim += ndim
