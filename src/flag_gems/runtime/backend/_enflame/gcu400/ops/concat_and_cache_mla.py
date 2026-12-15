@@ -221,7 +221,7 @@ def concat_and_cache_mla(
     kv_cache_dtype: str,
     scale: torch.Tensor,
 ) -> None:
-    logger.debug("GEMS_ENFLAME CONCAT_AND_CACHE_MLA")
+    logger.debug("GEMS_ENFLAME_GCU400 CONCAT_AND_CACHE_MLA")
     # The op writes kv_cache in place and defines no backward, so going through
     # autograd.Function.apply only builds a graph node that is never used.
     # Calling forward directly saves 1.7-5.7us of fixed host cost on gcu400.

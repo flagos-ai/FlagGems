@@ -24,11 +24,15 @@ The Gems pytest (flaggems_tests/test_isneginf.py) calls
 plain ``torch.isneginf(inp)`` form is covered too, so ``out=None`` allocates.
 """
 
+import logging
+
 import torch
 import torch_npu  # noqa: F401  (must be imported before triton in this env)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _NEG_INF = tl.constexpr(float("-inf"))
 _MAX_GRID = 65535
@@ -111,6 +115,7 @@ def _isneginf_kernel(x_ptr, y_ptr, n, tiles, BLOCK: tl.constexpr):
 
 
 def isneginf_out(A, *, out=None):
+    logger.debug("GEMS_ASCEND ISNEGINF_OUT")
     if out is None:
         out = torch.empty_like(
             A, dtype=torch.bool, memory_format=torch.contiguous_format

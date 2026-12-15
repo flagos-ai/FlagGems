@@ -56,7 +56,7 @@ def _left_shift_kernel_for(self, other):
 
 
 def bitwise_left_shift(self, other, *, out=None):
-    logger.debug("GEMS_TSINGMICRO BITWISE_LEFT_SHIFT")
+    logger.debug("GEMS_TSINGMICRO_TX82 BITWISE_LEFT_SHIFT")
     kernel = _left_shift_kernel_for(self, other)
     if out is None:
         return kernel(self, other)
@@ -65,6 +65,6 @@ def bitwise_left_shift(self, other, *, out=None):
 
 
 def bitwise_left_shift_(self, other):
-    logger.debug("GEMS_TSINGMICRO BITWISE_LEFT_SHIFT_")
+    logger.debug("GEMS_TSINGMICRO_TX82 BITWISE_LEFT_SHIFT_")
     kernel = _left_shift_kernel_for(self, other)
     return kernel(self, other, out0=self)

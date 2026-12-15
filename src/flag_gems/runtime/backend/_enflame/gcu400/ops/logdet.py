@@ -209,7 +209,7 @@ def _logdet_batch_register_kernel(
 
 
 def logdet(inp):
-    logger.debug("GEMS_ENFLAME LOGDET")
+    logger.debug("GEMS_ENFLAME_GCU400 LOGDET")
 
     if inp.dim() < 2 or inp.shape[-1] != inp.shape[-2]:
         raise RuntimeError("logdet: input must be batches of square matrices")
