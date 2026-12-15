@@ -404,6 +404,7 @@ from .bucketize import bucketize
 from .cast_Byte import cast_Byte  # noqa: F401
 from .cast_Char import cast_Char  # noqa: F401
 from .cast_Float import cast_Float  # noqa: F401
+from .cast_Int import cast_Int  # noqa: F401
 from .cast_Long import cast_Long  # noqa: F401
 from .cast_Short import cast_Short  # noqa: F401
 from .cat import cat, cat_out
@@ -1608,6 +1609,7 @@ __all__ = [
     "cast_Byte",
     "cast_Char",
     "cast_Float",
+    "cast_Int",
     "cast_Long",
     "cast_Short",
     "cat",
