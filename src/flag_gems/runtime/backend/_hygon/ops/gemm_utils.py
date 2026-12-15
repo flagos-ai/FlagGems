@@ -155,6 +155,22 @@ def supports_hcu_features(features):
         return False
 
 
+def supports_hcu_tle(*primitives):
+    """Use the compiler's primitive declarations when it provides a whitelist."""
+    try:
+        from triton.experimental import tle
+    except ImportError:
+        return False
+    is_supported = getattr(tle, "is_tle_supported", None)
+    if callable(is_supported):
+        return is_supported(primitives)
+    legacy_is_supported = getattr(tle, "is_primitive_supported", None)
+    if callable(legacy_is_supported):
+        return all(legacy_is_supported("hcu", name) for name in primitives)
+    # Compilers older than the whitelist gate use the frontend attributes.
+    return True
+
+
 def supports_hcu_options(options):
     try:
         from triton.backends.hcu.compiler import HIPOptions

@@ -8,6 +8,32 @@ import flag_gems
 
 
 @pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon GEMM dispatch")
+@pytest.mark.parametrize("legacy_api", (False, True))
+def test_gemm_tle_obeys_compiler_primitive_whitelist(monkeypatch, legacy_api):
+    from triton.experimental import tle
+
+    from flag_gems.runtime.backend._hygon.ops.gemm_utils import supports_hcu_tle
+
+    if legacy_api:
+        monkeypatch.delattr(tle, "is_tle_supported", raising=False)
+        monkeypatch.setattr(
+            tle,
+            "is_primitive_supported",
+            lambda backend, name: backend == "hcu" and name == "gpu.alloc",
+            raising=False,
+        )
+    else:
+        monkeypatch.setattr(
+            tle,
+            "is_tle_supported",
+            lambda names: set(names) <= {"gpu.alloc"},
+            raising=False,
+        )
+    assert supports_hcu_tle("gpu.alloc")
+    assert not supports_hcu_tle("gpu.alloc", "load")
+
+
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon GEMM dispatch")
 @pytest.mark.parametrize(
     "exception,winner_survives",
     [

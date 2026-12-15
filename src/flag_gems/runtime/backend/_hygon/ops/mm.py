@@ -29,13 +29,10 @@ from torch import is_inference_mode_enabled
 
 try:
     import triton.experimental.tle.language as tle
-
-    HAS_HYGON_TLE = True
 except ImportError:
     # HCU FlagTree builds provide TLE.  Keep module importable with a stock
     # Triton so non-HCU tooling can still inspect the backend.
     tle = None
-    HAS_HYGON_TLE = False
 
 try:
     from triton.language.extra.hip import accumulator_fence
@@ -66,12 +63,16 @@ from .gemm_utils import (
     gemm_tuning_key,
     supports_hcu_features,
     supports_hcu_options,
+    supports_hcu_tle,
     try_gemm_candidate,
 )
 
 logger = logging.getLogger(__name__)
 EXPAND_CONFIG_FILENAME = os.path.normpath(
     os.path.join(os.path.dirname(__file__), "..", "mm_hygon_expand.yaml")
+)
+_HYGON_TLE_LOAD_SUPPORTED = callable(getattr(tle, "load", None)) and supports_hcu_tle(
+    "load"
 )
 
 
@@ -247,7 +248,7 @@ def _hygon_mm_async_load_mask(a, b, c, M, N, K):
     """Describe legal direct-to-LDS operands independently of tuning choices."""
     if not (
         _HYGON_MM_LARGE_OPTIONS_SUPPORTED
-        and HAS_HYGON_TLE
+        and _HYGON_TLE_LOAD_SUPPORTED
         and a is not None
         and b is not None
         and c is not None
@@ -1707,7 +1708,7 @@ def _mm_splitk_partial(
 
 
 def _splitk_eligible(a, b, c, *, allow_single_row=False, expanded_pool=False):
-    if not (HAS_HYGON_TLE and _HYGON_SPLITK_OPTIONS_SUPPORTED):
+    if not (_HYGON_TLE_LOAD_SUPPORTED and _HYGON_SPLITK_OPTIONS_SUPPORTED):
         return False
     if a.ndim != 2 or b.ndim != 2 or c.ndim != 2:
         return False
@@ -2322,9 +2323,7 @@ _SHORT_K_HCU_OPTIONS = dict(
 
 @cache
 def _short_k_supported():
-    return callable(getattr(tle, "load", None)) and supports_hcu_options(
-        _SHORT_K_HCU_OPTIONS
-    )
+    return _HYGON_TLE_LOAD_SUPPORTED and supports_hcu_options(_SHORT_K_HCU_OPTIONS)
 
 
 def short_k_mm_candidates(a, b, c, *, extended=False):
@@ -2431,7 +2430,15 @@ def _cooperative_supported():
     explicit_ws = supports_hcu_features(("explicit_warp_specialize",))
     legacy_ws = not explicit_ws and supports_hcu_features(("readonly_interleave",))
     return (
-        (
+        _HYGON_TLE_LOAD_SUPPORTED
+        and supports_hcu_tle(
+            "gpu.alloc",
+            "gpu.warp_specialize",
+            "gpu.buffered_tensor.load",
+            "gpu.buffered_tensor.store",
+            "gpu.buffered_tensor.slot",
+        )
+        and (
             explicit_ws
             or (
                 legacy_ws
@@ -2448,7 +2455,6 @@ def _cooperative_supported():
                 accumulator_fence,
                 getattr(gpu, "alloc", None),
                 getattr(gpu, "warp_specialize", None),
-                getattr(tle, "load", None),
             )
         )
         and all(
@@ -3382,7 +3388,7 @@ _SPLITK_SHARED = SharedMMConfig((32, 64, 64))
 
 @lru_cache(maxsize=1)
 def _shared_supported():
-    return callable(getattr(tle, "load", None)) and supports_hcu_options(
+    return _HYGON_TLE_LOAD_SUPPORTED and supports_hcu_options(
         (*_SHARED_HCU_OPTIONS, "mmac_warps_m")
     )
 
@@ -3884,7 +3890,7 @@ def _launch_ordinary_mm(a, b, c, *, launch_key=None):
             IS_FP64=c.dtype == torch.float64,
             MASK_EDGES=_hygon_mm_requires_edge_mask(M, N, large_tile_configs),
             # Triton block-pointer offsets are i32 even with i64 strides.
-            USE_TLE=HAS_HYGON_TLE and bounded_coords,
+            USE_TLE=_HYGON_TLE_LOAD_SUPPORTED and bounded_coords,
             WIDE_INDEX=wide_index,
             LARGE_TILE_CONFIGS=large_tile_configs,
             ASYNC_LOAD_MASK=load_mask,
