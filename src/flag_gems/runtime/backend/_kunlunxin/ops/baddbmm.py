@@ -26,13 +26,39 @@ except ImportError:
     driver = None
 
 from flag_gems.ops.baddbmm import compute_bias_grad as _fused_bias_grad
+from flag_gems.ops.baddbmm import copy_tensor as _triton_copy
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import dim_compress, libentry
+from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
 
 from .mul import mul
 
 logger = logging.getLogger(__name__)
+
+
+def _as_contiguous(tensor, dtype=None):
+    """Contiguous copy through the Triton copy kernel.
+
+    Native torch strided copies (``transpose().contiguous()`` and friends) can
+    hang the XPU device when autograd runs the backward on a non-default
+    stream, so non-contiguous operands use the shared Triton strided copy.
+    The optional dtype is only used for exact widening (16-bit to fp32).
+    """
+    if dtype is None and tensor.is_contiguous():
+        return tensor
+    return _triton_copy(tensor, dtype)
+
+
+def _compress_dims(inp, dims):
+    """``dim_compress`` with a Triton permute-copy instead of a native copy."""
+    if isinstance(dims, int):
+        dims = [dims]
+    dim = inp.ndim
+    stride = inp.stride()
+    batch_dim = [i for i in range(dim) if i not in dims]
+    sorted_reduction_dim = sorted(dims, key=lambda x: stride[x], reverse=True)
+    order = batch_dim + sorted_reduction_dim
+    return _as_contiguous(inp.permute(order))
 
 
 # Fused batch-GEMM + bias/alpha/beta epilogue.
@@ -224,14 +250,14 @@ def _masked_config(M, N, K, dtype):
 def _direct_baddbmm(A, B, bias, alpha, beta, out=None):
     batch, M, K = A.shape
     _, _, N = B.shape
-    A = A.contiguous()
-    B = B.contiguous()
+    A = _as_contiguous(A)
+    B = _as_contiguous(B)
     # XPU miscomputes the masked bias load when the broadcast keeps a non-unit
     # last-dim stride (e.g. a stride-2 view of shape (N,)); the epilogue then
     # reads the wrong bias elements. A compact copy is O(N) and is a no-op for
     # the usual contiguous bias.
     if not bias.is_contiguous():
-        bias = bias.contiguous()
+        bias = _as_contiguous(bias)
     if out is None:
         out = torch.empty((batch, M, N), dtype=A.dtype, device=A.device)
 
@@ -255,7 +281,10 @@ def _direct_baddbmm(A, B, bias, alpha, beta, out=None):
         # product term is exactly zero, so the epilogue reduces to beta * bias.
         if out.numel():
             bias_view = bias.broadcast_to(out.shape)
-            out.copy_(bias_view if float(beta) == 1.0 else mul(bias_view, beta))
+            src = bias_view if float(beta) == 1.0 else mul(bias_view, beta)
+            if not src.is_contiguous():
+                src = _as_contiguous(src)
+            out.copy_(src)
         return out
 
     bias = bias.broadcast_to((batch, M, N))
@@ -413,7 +442,7 @@ def _bias_grad(grad, beta, bias):
     k = grad.numel() // r
     # Keep the unreduced dims leading and the reduced ones trailing/contiguous,
     # so every output element is one contiguous run of R values.
-    rows = dim_compress(grad, reduce_dims)
+    rows = _compress_dims(grad, reduce_dims)
     out = torch.empty((k,), dtype=grad.dtype, device=grad.device)
     rshift = {torch.bfloat16: 16, torch.float16: 13}.get(grad.dtype, 0)
     _reduce_rows(rows, out, k, r, beta, rshift)
@@ -442,6 +471,36 @@ def _rne16(v, RSHIFT: tl.constexpr):
     half = 1 << (RSHIFT - 1)
     bits = (bits + (half - 1) + ((bits >> RSHIFT) & 1)) & ~(2 * half - 1)
     return bits.to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _cast_rne_kernel(X, Y, N, RSHIFT: tl.constexpr, BLOCK: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    v = tl.load(X + offsets, offsets < N, other=0.0).to(tl.float32)
+    v = _rne16(v, RSHIFT)
+    tl.store(Y + offsets, v, offsets < N)
+
+
+def _cast_down(x, dtype):
+    """fp32 -> fp16/bf16 cast with explicit RNE, avoiding a native cast op.
+
+    The generic backward can run on a non-default stream (autograd follows the
+    forward stream), and native torch_xmlir TensorIterator copies/casts have
+    been observed to hang the P800 context there. This keeps the cast on the
+    Triton path with the same round-to-nearest-even semantics.
+    """
+    if x.dtype is dtype:
+        return x
+    rshift = {torch.bfloat16: 16, torch.float16: 13}.get(dtype)
+    if x.dtype is not torch.float32 or rshift is None:
+        return x.to(dtype)
+    out = torch.empty(x.shape, dtype=dtype, device=x.device)
+    if x.numel():
+        with torch_device_fn.device(x.device):
+            _cast_rne_kernel[(triton.cdiv(x.numel(), 1024),)](
+                x, out, x.numel(), RSHIFT=rshift, BLOCK=1024
+            )
+    return out
 
 
 @triton.jit
@@ -868,17 +927,23 @@ def _matrix_gradients_fallback(A, B, grad_output, alpha, need_a, need_b):
         B_T = B.transpose(1, 2)
         d_out = grad_output
         if out_dtype in (torch.float16, torch.bfloat16):
-            B_T = B_T.to(torch.float32)
-            d_out = d_out.to(torch.float32)
-        grad_A = _chunked_bmm(d_out, B_T, alpha).to(out_dtype)
+            B_T = _as_contiguous(B_T, torch.float32)
+            d_out = _as_contiguous(d_out, torch.float32)
+        else:
+            B_T = _as_contiguous(B_T)
+            d_out = _as_contiguous(d_out)
+        grad_A = _cast_down(_chunked_bmm(d_out, B_T, alpha), out_dtype)
     if need_b:
         out_dtype = A.dtype
         A_T = A.transpose(1, 2)
         d_out = grad_output
         if out_dtype in (torch.float16, torch.bfloat16):
-            A_T = A_T.to(torch.float32)
-            d_out = d_out.to(torch.float32)
-        grad_B = _chunked_bmm(A_T, d_out, alpha).to(out_dtype)
+            A_T = _as_contiguous(A_T, torch.float32)
+            d_out = _as_contiguous(d_out, torch.float32)
+        else:
+            A_T = _as_contiguous(A_T)
+            d_out = _as_contiguous(d_out)
+        grad_B = _cast_down(_chunked_bmm(A_T, d_out, alpha), out_dtype)
     return grad_A, grad_B
 
 
@@ -936,11 +1001,11 @@ class BaddbmmFunction(torch.autograd.Function):
         # saved_tensors_hooks may restore the saved matrices as views with the
         # layout they had at forward time.
         if not grad_output.is_contiguous():
-            grad_output = grad_output.contiguous()
+            grad_output = _as_contiguous(grad_output)
         if not A.is_contiguous():
-            A = A.contiguous()
+            A = _as_contiguous(A)
         if not B.is_contiguous():
-            B = B.contiguous()
+            B = _as_contiguous(B)
         batch, m, k = A.shape
         n = B.shape[2]
         if 0 in (batch, m, k, n):
@@ -970,7 +1035,9 @@ class BaddbmmFunction(torch.autograd.Function):
 
 def baddbmm(bias, A, B, beta=1.0, alpha=1.0):
     logger.debug("GEMS_KUNLUNXIN BADDBMM")
-    return BaddbmmFunction.apply(bias, A.contiguous(), B.contiguous(), beta, alpha)
+    return BaddbmmFunction.apply(
+        bias, _as_contiguous(A), _as_contiguous(B), beta, alpha
+    )
 
 
 def baddbmm_(self, batch1, batch2, *, beta=1.0, alpha=1.0):
