@@ -140,6 +140,6 @@ def asin(x):
 
 
 def asin_(x):
-    logger.debug("GEMS ASIN")
+    logger.debug("GEMS ASIN_")
     asin_kernel(x, out0=x)
     return x
