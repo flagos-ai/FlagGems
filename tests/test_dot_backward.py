@@ -18,7 +18,6 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.dot import dot
 from flag_gems.ops.dot_backward import DotFunction
 
 from . import accuracy_utils as utils
@@ -138,7 +137,11 @@ def test_dot_backward_use_gems_entry():
     # scopes the registration to this test, matching the teardown the
     # flag_gems.use_gems() context manager would otherwise need.
     expected_fwd = torch.dot(x, y)
-    gems_fwd = dot(x, y)
+    # Compare against the function the registry actually binds to
+    # ``aten::dot``.  Importing ``flag_gems.ops.dot.dot`` directly would pick
+    # the generic kernel even where the backend overrides it, and two
+    # independent (equally valid) reduction orders are not bit-identical.
+    gems_fwd = flag_gems.dot(x, y)
 
     lib = torch.library.Library("aten", "IMPL")
     try:

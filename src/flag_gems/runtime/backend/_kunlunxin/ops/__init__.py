@@ -492,6 +492,7 @@ from .div import (
     true_divide_tensor_,
 )
 from .dot import dot
+from .dot_backward import dot_backward
 from .dropout import dropout, dropout_backward
 from .dropout_ import dropout_  # noqa: F401
 from .dstack import dstack  # noqa: F401
@@ -1634,6 +1635,7 @@ __all__ = [
     "div_mode_",
     "divide",
     "dot",
+    "dot_backward",
     "dropout",
     "dropout_backward",
     "dstack",
