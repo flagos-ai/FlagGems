@@ -951,7 +951,7 @@ def _raise_validation_error(code):
 def _radix_sort_keys(keys):
     if keys.dtype != torch.int32:
         keys = keys.to(torch.int32)
-    values, perm = torch.sort(keys)
+    values, perm = torch.sort(keys)  # allow-torch-compute: native device aten sort
     return values, perm
 
 
@@ -1030,9 +1030,16 @@ def _embedding_bag_backward(
             raise RuntimeError(
                 "per_sample_weights must match indices length and grad dtype and device"
             )
-    if not sparse and n and d and torch.are_deterministic_algorithms_enabled():
+    if (
+        not sparse
+        and n
+        and d
+        and torch.are_deterministic_algorithms_enabled()  # allow-torch-compute: reads a runtime flag
+    ):
         message = "_embedding_bag_backward uses atomic accumulation and does not have a deterministic implementation"
-        if torch.is_deterministic_algorithms_warn_only_enabled():
+        if (
+            torch.is_deterministic_algorithms_warn_only_enabled()  # allow-torch-compute: reads a runtime flag
+        ):
             warnings.warn(message, UserWarning, stacklevel=2)
         else:
             raise RuntimeError(message)
@@ -1650,7 +1657,7 @@ def _dense_fast_backward(
     code = int(err.item())
     if code:
         _raise_validation_error(code)
-    cur_k, cur_p = torch.sort(keys[:n])
+    cur_k, cur_p = torch.sort(keys[:n])  # allow-torch-compute: native device aten sort
     return _dense_finish(
         cur_k,
         cur_p,
