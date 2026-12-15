@@ -195,6 +195,7 @@ def _lcse_apply_kernel(
 
 
 def logcumsumexp(inp, dim=1, *, dtype=None):
+    logger.debug("GEMS_METAX LOGCUMSUMEXP")
     if dtype is not None and not isinstance(dtype, torch.dtype):
         dtype = getattr(torch, dtype) if isinstance(dtype, str) else torch.dtype(dtype)
     if not inp.is_contiguous():

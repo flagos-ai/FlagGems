@@ -47,7 +47,9 @@ def sparse_compressed_tensor_with_dims(
     device=None,
     pin_memory=None,
 ):
-    logger.debug("GEMS_ENFLAME SPARSE COMPRESSED TENSOR WITH DIMS")
+    logger.debug(
+        "GEMS_ENFLAME_GCU400 SPARSE_COMPRESSED_TENSOR_WITH_DIMS COMPRESSED TENSOR WITH DIMS"
+    )
 
     if _NATIVE_WITH_DIMS is None:
         raise RuntimeError(
