@@ -37,7 +37,7 @@ logger = logging.getLogger(__name__)
 
 
 def argsort(inp, dim=-1, descending=False, stable=False):
-    logger.debug("GEMS_ENFLAME ARGSORT")
+    logger.debug("GEMS_ENFLAME_GCU400 ARGSORT")
 
     rank = max(inp.ndim, 1)
     if dim < -rank or dim >= rank:

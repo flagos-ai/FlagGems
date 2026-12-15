@@ -747,7 +747,7 @@ def _launch_kron_outer(A2, B2, C_reshaped, M1, M2, N1, N2, M, N):
 
 
 def kron(A, B):
-    logger.debug("GEMS_ENFLAME KRON")
+    logger.debug("GEMS_ENFLAME_GCU400 KRON")
     if A.dim() == 0 and B.dim() == 0:
         return A * B
 

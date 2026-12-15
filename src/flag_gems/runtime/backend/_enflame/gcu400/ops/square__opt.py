@@ -71,7 +71,7 @@ def _choose_launch(n_total, itemsize):
 
 
 def square_(A):
-    logger.debug("GEMS_ENFLAME SQUARE_")
+    logger.debug("GEMS_ENFLAME_GCU400 SQUARE_")
     n = A.numel()
     if (
         n < 65536

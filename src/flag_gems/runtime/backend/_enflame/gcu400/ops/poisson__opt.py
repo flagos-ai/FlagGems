@@ -186,7 +186,7 @@ def poisson_kernel_dyn(
 
 
 def poisson(input, generator=None):
-    logger.debug("GEMS_ENFLAME POISSON")
+    logger.debug("GEMS_ENFLAME_GCU400 POISSON")
     assert input.dtype in (
         torch.float16,
         torch.bfloat16,

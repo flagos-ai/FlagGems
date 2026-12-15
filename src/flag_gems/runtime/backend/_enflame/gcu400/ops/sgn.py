@@ -260,7 +260,7 @@ def sgn_backward(
     x: torch.Tensor, grad_output: torch.Tensor, result: torch.Tensor
 ) -> torch.Tensor:
     """Compute the derivative used by ``aten::sgn`` in one Triton launch."""
-    logger.debug("GEMS_ENFLAME SGN_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 SGN_BACKWARD")
     if x.device != grad_output.device or x.device != result.device:
         raise RuntimeError("input, grad_output, and result must be on the same device")
     if x.dtype != grad_output.dtype or x.dtype != result.dtype:
@@ -325,7 +325,7 @@ class SgnAutogradFunction(torch.autograd.Function):
 
 
 def sgn(x: torch.Tensor):
-    logger.debug("GEMS_ENFLAME SGN")
+    logger.debug("GEMS_ENFLAME_GCU400 SGN")
     if torch.is_grad_enabled() and x.requires_grad:
         return SgnAutogradFunction.apply(x)
     out = torch.empty_like(x)
@@ -333,5 +333,5 @@ def sgn(x: torch.Tensor):
 
 
 def sgn_out(x: torch.Tensor, *, out: torch.Tensor):
-    logger.debug("GEMS_ENFLAME SGN_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SGN_OUT")
     return _sgn_impl(x, out)
