@@ -64,7 +64,10 @@ def flash_backward_baseline(monkeypatch):
 
 
 def _flash_backward_saved_forward(*args, **kwargs):
-    if _ascend_missing_flash_kernel("flash_attention_forward"):
+    if (
+        _ascend_missing_flash_kernel("flash_attention_forward")
+        or flag_gems.vendor_name == "kunlunxin"
+    ):
         return flag_gems.flash_attention_forward(*args, **kwargs)
     return torch.ops.aten._flash_attention_forward.default(*args, **kwargs)
 
@@ -592,6 +595,11 @@ def _flash_family_param(family, index, case):
     ],
 )
 def test_perf_flash_attention_backward_native_families(family, case_index):
+    if flag_gems.vendor_name == "kunlunxin":
+        pytest.skip(
+            "Native flash-attention saved-state forward is unavailable on "
+            "kunlunxin; cross-chip H800 coverage uses the standard dense cases"
+        )
     if flag_gems.vendor_name == "ascend" and family.endswith("dropout"):
         pytest.skip("Ascend flash backward has no saved dropout RNG mapping")
     if (

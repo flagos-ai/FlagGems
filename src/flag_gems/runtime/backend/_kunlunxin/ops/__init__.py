@@ -561,6 +561,7 @@ from .fill import (
 )
 from .fix import fix, fix_out  # noqa: F401
 from .fix_ import fix_  # noqa: F401
+from .flash_attention_backward import flash_attention_backward
 from .flip import flip
 from .fliplr import fliplr
 from .flipud import flipud  # noqa: F401
@@ -1730,6 +1731,7 @@ __all__ = [
     "fix",
     "fix_",
     "fix_out",
+    "flash_attention_backward",
     "flash_attention_forward",
     "flash_attn_varlen_func",
     "flip",
