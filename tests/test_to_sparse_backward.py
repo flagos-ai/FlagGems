@@ -56,4 +56,5 @@ def test_to_sparse_backward_dense_grad(shape, dtype):
 
     res = flag_gems.to_sparse_backward(grad, input)
     assert res is not grad
-    utils.gems_assert_close(res, grad, dtype)
+    ref = utils.to_reference(grad, False)
+    utils.gems_assert_close(res, ref, dtype)
