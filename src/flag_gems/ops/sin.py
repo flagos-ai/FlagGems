@@ -266,6 +266,7 @@ def sin_func(x):
 
 
 def sin(A):
+    logger.debug("GEMS SIN")
     return pointwise_autograd(A, _sin_forward_impl)
 
 
@@ -276,7 +277,6 @@ def sin_(A):
 
 
 def _sin_forward_impl(A):
-    logger.debug("GEMS SIN")
     return sin_func(A)
 
 

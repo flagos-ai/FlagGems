@@ -23,7 +23,7 @@ from flag_gems.runtime import torch_device_fn
 
 from . import accuracy_utils as utils
 
-DTYPES = list(dict.fromkeys([*utils.FLOAT_DTYPES, torch.float64]))
+DTYPES = utils.ALL_FLOAT_DTYPES
 TOL = {
     torch.float16: (0.002, 0.0005),
     torch.bfloat16: (0.016, 0.003),
@@ -176,8 +176,7 @@ def test_registered_forward_backward(op):
     grad = torch.randn_like(expected)
     want = torch.autograd.grad(expected, refs, grad)
     included = "sin"
-    lib = torch.library.Library("aten", "IMPL")
-    try:
+    with torch.library._scoped_library("aten", "IMPL") as lib:
         flag_gems.only_enable(lib=lib, include=[included])
         actual = invoke()
         assert type(actual.grad_fn).__name__ in (
@@ -186,8 +185,6 @@ def test_registered_forward_backward(op):
         )
         with NoNativeCompute():
             got = torch.autograd.grad(actual, xs, grad)
-    finally:
-        lib._destroy()
     for a, b in zip(got, want):
         utils.gems_assert_close(
             a, utils.to_reference(b), a.dtype, atol=2e-06, equal_nan=False
@@ -235,7 +232,7 @@ def test_pointwise_autograd(op, dtype, strided):
 
 
 OPS = ["sin"]
-_test_sin_prepared_DTYPES = list(dict.fromkeys([*utils.FLOAT_DTYPES, torch.float64]))
+_test_sin_prepared_DTYPES = utils.ALL_FLOAT_DTYPES
 
 
 def _graph(op, dtype, variant):
