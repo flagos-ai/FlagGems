@@ -72,10 +72,9 @@ def add_base_min_kernel(
         partial_min_indices_ptrs = partial_min_indices + pid - 1
         last_part_min_index_via_min = tl.load(partial_min_indices_ptrs)
 
-        final_vals = tl.minimum(out_vals, last_part_min_via_min)
-        final_indices = tl.where(
-            out_vals <= last_part_min_via_min, out_indices, last_part_min_index_via_min
-        )
+        use_local = (out_vals != out_vals) | (out_vals <= last_part_min_via_min)
+        final_vals = tl.where(use_local, out_vals, last_part_min_via_min)
+        final_indices = tl.where(use_local, out_indices, last_part_min_index_via_min)
         tl.store(out_ptrs, final_vals.to(out_vals.dtype), mask=mask)
         tl.store(out_indices_ptrs, final_indices, mask=mask)
 
@@ -288,10 +287,9 @@ def add_base_min_abc_kernel(
         partial_min_index_ptrs = partial_min_indices + last_part_offset
         last_part_min_index_via_min = tl.load(partial_min_index_ptrs)
 
-        final_vals = tl.minimum(out_vals, last_part_min_via_min)
-        final_indices = tl.where(
-            out_vals <= last_part_min_via_min, out_indices, last_part_min_index_via_min
-        )
+        use_local = (out_vals != out_vals) | (out_vals <= last_part_min_via_min)
+        final_vals = tl.where(use_local, out_vals, last_part_min_via_min)
+        final_indices = tl.where(use_local, out_indices, last_part_min_index_via_min)
         tl.store(out_ptrs, final_vals.to(out_vals.dtype), mask=mask)
         tl.store(out_indices_ptrs, final_indices, mask=mask)
 

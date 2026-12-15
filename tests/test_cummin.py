@@ -94,3 +94,19 @@ def test_cummin_with_nan(shape, dtype, nan_ratio):
         res_out[0], ref_out.values, dtype, reduce_dim=shape[dim], equal_nan=True
     )
     utils.gems_assert_equal(res_out[1], ref_out.indices)
+
+
+@pytest.mark.cummin
+@pytest.mark.parametrize("shape", [(4097,), (2, 4097)])
+def test_cummin_multiblock_nan(shape, caplog):
+    inp = torch.zeros(shape, device=flag_gems.device, dtype=torch.float32)
+    # First NaN after a finite block, then a newer NaN after another boundary.
+    inp[..., 1100] = float("nan")
+    inp[..., 2500] = float("nan")
+    ref = torch.cummin(utils.to_reference(inp), dim=-1)
+
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.cummin)):
+        values, indices = flag_gems.cummin(inp, dim=-1)
+    assert f"{utils.gems_log_prefix(flag_gems.cummin)} CUMMIN" in caplog.text
+    utils.gems_assert_equal(values, ref.values, equal_nan=True)
+    utils.gems_assert_equal(indices, ref.indices)
