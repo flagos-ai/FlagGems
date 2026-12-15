@@ -546,3 +546,81 @@ def test_index_put__single_element_index(input_shape, index_dim, dtype):
     ref_inp[tuple(ref_slices)] = ref_values
     flag_gems.index_put_(inp, indices, values, False)
     utils.gems_assert_close(inp, ref_inp, dtype)
+
+
+# #7205: an empty selection used to launch a zero-sized grid, which Ascend
+# rejects (coreDim must not be 0). Both the bool-mask expansion and an empty
+# integer index reach the same generated kernel.
+@pytest.mark.index_put
+@pytest.mark.index_put_
+@pytest.mark.parametrize("op_name", ["index_put", "index_put_"])
+@pytest.mark.parametrize("case", ["bool_mask", "bool_mask_1d", "int_index"])
+def test_index_put__empty_selection_noop(op_name, case):
+    device = flag_gems.device
+    if case == "bool_mask":
+        inp = torch.ones((1, 1024), dtype=torch.float32, device=device)
+        indices = [torch.zeros((1, 1024), dtype=torch.bool, device=device)]
+        values = torch.tensor(0.0, dtype=torch.float32, device=device)
+    elif case == "bool_mask_1d":
+        inp = torch.ones((1024,), dtype=torch.float32, device=device)
+        indices = [torch.zeros((1024,), dtype=torch.bool, device=device)]
+        values = torch.tensor(0.0, dtype=torch.float32, device=device)
+    else:
+        inp = torch.ones((8, 4), dtype=torch.float32, device=device)
+        indices = [torch.empty((0,), dtype=torch.int64, device=device)]
+        values = torch.empty((0, 4), dtype=torch.float32, device=device)
+
+    ref_inp = utils.to_reference(inp).clone()
+    ref_indices = [utils.to_reference(index) for index in indices]
+    ref_values = utils.to_reference(values)
+    torch.index_put_(ref_inp, ref_indices, ref_values, False)
+
+    out = getattr(flag_gems, op_name)(inp, indices, values, False)
+    utils.gems_assert_close(out, ref_inp, torch.float32)
+
+
+# #7205: negative indices are offsets from the end of the dimension, as in
+# PyTorch; the generated kernel used to mask them out and silently skip the
+# write.
+@pytest.mark.index_put
+@pytest.mark.index_put_
+@pytest.mark.parametrize("op_name", ["index_put", "index_put_"])
+@pytest.mark.parametrize("input_shape", [(8, 4), (8,)])
+def test_index_put__negative_index_wraps(op_name, input_shape):
+    device = flag_gems.device
+    inp = torch.zeros(input_shape, dtype=torch.float32, device=device)
+    index = torch.tensor([-1, -3, 0], dtype=torch.int64, device=device)
+    values = torch.ones((3,) + input_shape[1:], dtype=torch.float32, device=device)
+
+    ref_inp = utils.to_reference(inp).clone()
+    torch.index_put_(
+        ref_inp, [utils.to_reference(index)], utils.to_reference(values), False
+    )
+
+    out = getattr(flag_gems, op_name)(inp, [index], values, False)
+    utils.gems_assert_close(out, ref_inp, torch.float32)
+
+
+# #7205: half-precision accumulate atomics round on every addition and their
+# order is unspecified, so duplicates drift from the reference and the result
+# varies run to run. The kernel now accumulates in an fp32 buffer.
+@pytest.mark.index_put
+@pytest.mark.index_put_
+@pytest.mark.parametrize("op_name", ["index_put", "index_put_"])
+@pytest.mark.parametrize(
+    "dtype", [torch.float16] + ([torch.bfloat16] if utils.bf16_is_supported else [])
+)
+def test_index_put__half_accumulate_duplicates(op_name, dtype):
+    device = flag_gems.device
+    utils.init_seed(0)
+    inp = torch.zeros((64, 128), dtype=dtype, device=device)
+    index = torch.randint(0, 64, (4096,), device=device)
+    values = torch.randn((4096, 128), dtype=dtype, device=device)
+
+    ref_inp = utils.to_reference(inp, upcast=True).clone()
+    ref_index = utils.to_reference(index)
+    ref_values = utils.to_reference(values, upcast=True)
+    torch.index_put_(ref_inp, [ref_index], ref_values, True)
+
+    out = getattr(flag_gems, op_name)(inp, [index], values, True)
+    utils.gems_assert_close(out, ref_inp, dtype)

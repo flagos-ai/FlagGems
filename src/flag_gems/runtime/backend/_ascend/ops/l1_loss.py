@@ -30,12 +30,15 @@ Design notes
   finalize kernel that reduces the fp32 partials and applies ``1/N``.
 """
 
+import logging
 import numbers
 from contextlib import nullcontext
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_RANK = 8
 _BLOCK = 2048
@@ -308,6 +311,7 @@ def _generic_args(dims):
 
 
 def l1_loss(self, target, reduction=1):
+    logger.debug("GEMS_ASCEND L1_LOSS")
     red = _normalize_reduction(reduction)
     if self.device != target.device:
         raise AssertionError("l1_loss: input and target must be on the same device.")
