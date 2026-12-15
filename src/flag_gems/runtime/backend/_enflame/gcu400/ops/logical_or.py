@@ -293,7 +293,7 @@ def _packed_gate(A, B, out, n_total):
 
 
 def logical_or(A, B):
-    logger.debug("GEMS_ENFLAME LOGICAL_OR")
+    logger.debug("GEMS_ENFLAME_GCU400 LOGICAL_OR")
     if _fast_pair(A, B):
         out = torch.empty_like(A, dtype=torch.bool)
         n_total = out.numel()
@@ -336,7 +336,7 @@ def logical_or(A, B):
 
 
 def logical_or_(A, B):
-    logger.debug("GEMS_ENFLAME LOGICAL_OR_")
+    logger.debug("GEMS_ENFLAME_GCU400 LOGICAL_OR_")
     if A.numel() == 0:
         return A
     if _fast_pair(A, B):

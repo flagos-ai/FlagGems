@@ -509,14 +509,14 @@ def xlogy_func_scalar_tensor(x, y):
 
 
 def xlogy(self, other):
-    logger.debug("GEMS_ENFLAME XLOGY")
+    logger.debug("GEMS_ENFLAME_GCU400 XLOGY")
     if _xlogy_tt_flat_applicable(self, other, None):
         return _launch_xlogy_tt(self, other, None)
     return xlogy_func(self, other)
 
 
 def xlogy_out(self, other, out):
-    logger.debug("GEMS_ENFLAME XLOGY_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 XLOGY_OUT")
     if _xlogy_tt_flat_applicable(self, other, out):
         _launch_xlogy_tt(self, other, out)
         return out
@@ -525,7 +525,7 @@ def xlogy_out(self, other, out):
 
 
 def xlogy_tensor_scalar(self, other):
-    logger.debug("GEMS_ENFLAME XLOGY_TENSOR_SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU400 XLOGY_TENSOR_SCALAR")
     if (
         isinstance(other, (int, float))
         and isinstance(self, torch.Tensor)
@@ -537,7 +537,7 @@ def xlogy_tensor_scalar(self, other):
 
 
 def xlogy_tensor_scalar_out(self, other, out):
-    logger.debug("GEMS_ENFLAME XLOGY_TENSOR_SCALAR_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 XLOGY_TENSOR_SCALAR_OUT")
     if (
         isinstance(other, (int, float))
         and isinstance(self, torch.Tensor)
@@ -555,7 +555,7 @@ def xlogy_tensor_scalar_out(self, other, out):
 
 
 def xlogy_scalar_tensor(self, other):
-    logger.debug("GEMS_ENFLAME XLOGY_SCALAR_TENSOR")
+    logger.debug("GEMS_ENFLAME_GCU400 XLOGY_SCALAR_TENSOR")
     if (
         isinstance(self, (int, float))
         and isinstance(other, torch.Tensor)
@@ -567,7 +567,7 @@ def xlogy_scalar_tensor(self, other):
 
 
 def xlogy_scalar_tensor_out(self, other, out):
-    logger.debug("GEMS_ENFLAME XLOGY_SCALAR_TENSOR_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 XLOGY_SCALAR_TENSOR_OUT")
     if (
         isinstance(self, (int, float))
         and isinstance(other, torch.Tensor)
