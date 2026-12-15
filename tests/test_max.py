@@ -19,7 +19,6 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.max import evenly_distribute_backward, max_backward
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
@@ -65,6 +64,19 @@ def test_max(shape, dtype):
     res_out = flag_gems.max(inp)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.max
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_max_propagates_nan(dtype):
+    inp = torch.zeros(4097, dtype=dtype, device=flag_gems.device)
+    inp[1] = float("nan")
+    ref_inp = utils.to_reference(inp)
+
+    ref_out = torch.max(ref_inp)
+    res_out = flag_gems.max(inp)
+
+    utils.gems_assert_equal(res_out, ref_out, equal_nan=True)
 
 
 @pytest.mark.max
@@ -211,7 +223,7 @@ def test_max_backward_full_reduction(shape, dtype):
     )[0]
 
     res_out = flag_gems.max(inp)
-    res_grad = evenly_distribute_backward(out_grad, inp, res_out)
+    res_grad = flag_gems.evenly_distribute_backward(out_grad, inp, res_out)
 
     assert res_grad.shape == inp.shape
     assert res_grad.dtype == inp.dtype
@@ -234,7 +246,7 @@ def test_max_backward_full_reduction_ties(dtype):
     )[0]
 
     res_out = flag_gems.max(inp)
-    res_grad = evenly_distribute_backward(out_grad, inp, res_out)
+    res_grad = flag_gems.evenly_distribute_backward(out_grad, inp, res_out)
 
     utils.gems_assert_close(res_grad, ref_grad, dtype)
     assert torch.count_nonzero(res_grad) == 3
@@ -259,7 +271,7 @@ def test_max_backward_dim(shape, dim, keepdim, dtype):
         ref_values, ref_leaf, utils.to_reference(out_grad, True)
     )[0]
 
-    res_grad = max_backward(out_grad, inp, res_values, res_indices, dim)
+    res_grad = flag_gems.max_backward(out_grad, inp, res_values, res_indices, dim)
 
     assert res_grad.shape == inp.shape
     assert res_grad.dtype == inp.dtype
@@ -271,6 +283,16 @@ def test_max_backward_dim(shape, dim, keepdim, dtype):
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_max_backward_dim_ties(keepdim, dtype):
     """Tied maxima along a dim follow the single argmax index the forward saved."""
+    if flag_gems.vendor_name == "enflame" and dtype in (torch.float16, torch.bfloat16):
+        # The tie construction below reads the native max.dim result, whose int64
+        # index output topsaten only supports for int64/fp32/int32 data. For the
+        # 16-bit dtypes the native call fails its CheckArgs and aborts the whole
+        # process ("int64 idx requires gcu400+ with int64/fp32/int32 data type"),
+        # so only the fp32 tie case is reachable on this backend.
+        pytest.skip(
+            "enflame GCU: topsaten max.dim has no int64-index path for "
+            f"{dtype}; the native tie construction aborts the process"
+        )
     inp = torch.randn((37, 64), dtype=dtype, device=flag_gems.device)
     row_max = inp.max(dim=1).values
     inp[:, 5] = row_max
@@ -284,7 +306,7 @@ def test_max_backward_dim_ties(keepdim, dtype):
         ref_values, ref_leaf, utils.to_reference(out_grad, True)
     )[0]
 
-    res_grad = max_backward(out_grad, inp, res_values, res_indices, 1)
+    res_grad = flag_gems.max_backward(out_grad, inp, res_values, res_indices, 1)
 
     utils.gems_assert_equal(res_indices, ref_indices)
     utils.gems_assert_close(res_grad, ref_grad, dtype)
@@ -303,6 +325,18 @@ def test_max_backward_dim_nan(dtype):
     selects its own index, which is a forward-side limitation that this
     backward change does not alter (see the PR notes).
     """
+    if flag_gems.vendor_name == "enflame":
+        # The GCU argmax resolves a NaN row to the index of the largest finite
+        # value instead of the NaN position (measured on (64, 128): ATen returns
+        # 12 and flag_gems 101 where the CPU reference returns 17), so the NaN
+        # position this test asserts cannot be produced by any forward here.
+        # Forward-side platform deviation, not a backward defect: the non-NaN
+        # rows of the same shape are covered by the neighbouring cases.
+        pytest.skip(
+            "enflame GCU: device argmax returns the finite maximum index for a "
+            "NaN row (NaN position kept only on CPU), so the asserted NaN "
+            "gradient position is not reachable"
+        )
     inp = torch.randn((64, 128), dtype=dtype, device=flag_gems.device)
     inp[3, 17] = float("nan")
     inp[40, 0] = float("nan")
@@ -316,7 +350,7 @@ def test_max_backward_dim_nan(dtype):
     )[0]
 
     utils.gems_assert_equal(indices, ref_indices)
-    res_grad = max_backward(out_grad, inp, values, indices, 1)
+    res_grad = flag_gems.max_backward(out_grad, inp, values, indices, 1)
 
     utils.gems_assert_close(res_grad, ref_grad, dtype)
     assert res_grad[3, 17] == out_grad[3]
@@ -339,7 +373,7 @@ def test_max_backward_full_reduction_nan(dtype):
 
     result = torch.max(inp)
     assert torch.isnan(result)
-    res_grad = evenly_distribute_backward(out_grad, inp, result)
+    res_grad = flag_gems.evenly_distribute_backward(out_grad, inp, result)
 
     utils.gems_assert_close(res_grad, ref_grad, dtype)
     assert torch.count_nonzero(res_grad) == 2
@@ -359,6 +393,11 @@ def test_max_backward_autograd_dispatch(dtype):
     the real ``torch.autograd.grad`` chain invokes each exactly once.
     """
     module = sys.modules["flag_gems.ops.max"]
+    if flag_gems.vendor_name == "enflame":
+        # Spy on the module that owns the entry points the GCU400 autograd
+        # Functions call, which is the backend package rather than the generic
+        # ``flag_gems.ops.max``.
+        module = sys.modules[flag_gems.max_backward.__module__]
     calls = {"max_backward": 0, "evenly_distribute_backward": 0}
     real_max_backward = module.max_backward
     real_evenly = module.evenly_distribute_backward

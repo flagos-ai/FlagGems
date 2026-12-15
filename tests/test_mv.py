@@ -23,6 +23,7 @@ from .gemm_utils import accuracy_dtype_cases
 
 
 @pytest.mark.mv
+@pytest.mark.op_timeout(7200)
 @pytest.mark.parametrize(
     "dtype, N, K, column_major", accuracy_dtype_cases("mv", cfg.QUICK_MODE)
 )

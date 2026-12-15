@@ -35,9 +35,10 @@ def test_clone(shape, dtype):
 def test_clone_preserve_format_layout(dtype, case):
     torch.manual_seed(0)
     if case == "channels_last":
-        inp = torch.randn((2, 3, 4, 5), dtype=dtype, device=flag_gems.device).to(
-            memory_format=torch.channels_last
+        inp = torch.randn((2, 4, 5, 3), dtype=dtype, device=flag_gems.device).permute(
+            0, 3, 1, 2
         )
+        assert inp.is_contiguous(memory_format=torch.channels_last)
     elif case == "permuted":
         inp = torch.randn((2, 3, 4), dtype=dtype, device=flag_gems.device).permute(
             2, 0, 1
@@ -53,7 +54,11 @@ def test_clone_preserve_format_layout(dtype, case):
         else:
             inp = base.t()
 
-    ref_out = torch.clone(utils.to_reference(inp))
+    if case == "channels_last" and flag_gems.vendor_name == "ascend":
+        ref_inp = inp.cpu().contiguous(memory_format=torch.channels_last)
+    else:
+        ref_inp = utils.to_reference(inp)
+    ref_out = torch.clone(ref_inp)
     res_out = flag_gems.clone(inp)
 
     assert res_out.shape == ref_out.shape
