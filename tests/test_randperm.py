@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import subprocess
+import sys
+
 import pytest
 import torch
 
@@ -40,3 +43,23 @@ def test_randperm(n, dtype):
     sorted_ref, _ = torch.sort(ref_out)
     sorted_res, _ = torch.sort(res_out)
     utils.gems_assert_equal(sorted_res, sorted_ref)
+
+
+@pytest.mark.randperm
+@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin backend")
+def test_randperm_import_preserves_torch_factory():
+    code = """
+import torch
+
+factory = torch.randperm
+import flag_gems
+
+assert flag_gems.vendor_name == "kunlunxin"
+assert torch.randperm is factory
+with flag_gems.use_gems(include=["randperm"]):
+    assert "randperm" in flag_gems.all_registered_keys()
+    result = torch.randperm(37, device=flag_gems.device)
+    torch.testing.assert_close(result.cpu().sort().values, torch.arange(37))
+assert torch.randperm is factory
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)
