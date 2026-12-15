@@ -314,7 +314,7 @@ def bmm_w8a8_fp8(
     out_dtype=torch.bfloat16,
     out=None,
 ):
-    logger.debug("GEMS_ENFLAME BMM_W8A8_FP8_BLOCK_SCALE")
+    logger.debug("GEMS_ENFLAME_GCU400 BMM_W8A8_FP8")
     assert A.ndim == 3 and B.ndim == 3 and A_scale.ndim == 3 and B_scale.ndim == 3
     assert A.shape[0] == B.shape[0] == A_scale.shape[0] == B_scale.shape[0]
     assert A.shape[2] == B.shape[1], "K dim mismatch"
@@ -561,7 +561,10 @@ def _select_bmm_w8a8_config(batch, M, N, K):
         return 16, 64, _w8a8_next_pow2(K, 4096), 1, 1
     if M <= 128:
         return 64, 128, _w8a8_next_pow2(K, 2048), 1, 1
-    return 128, 128, _w8a8_next_pow2(K, 1024), 2, 1
+    # BLOCK_K caps at 256: with a 128x128 tile, num_warps >= 2 and a K loop that
+    # reuses one BLOCK_K >= 512 tile across iterations, the GCU400 dot lowering
+    # corrupts the second warp's rows of the output tile.
+    return 128, 128, _w8a8_next_pow2(K, 256), 2, 1
 
 
 def _validate_bmm_w8a8_inputs(A, B, A_scale, B_scale, out_dtype, out):

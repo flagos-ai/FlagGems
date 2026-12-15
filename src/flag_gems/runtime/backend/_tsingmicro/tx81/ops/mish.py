@@ -36,10 +36,10 @@ def mish_func(x):
 
 
 def mish(A):
-    logger.debug("GEMS_TSINGMICRO MISH")
+    logger.debug("GEMS_TSINGMICRO_TX81 MISH")
     return mish_func(A)
 
 
 def mish_(A):
-    logger.debug("GEMS_TSINGMICRO MISH_")
+    logger.debug("GEMS_TSINGMICRO_TX81 MISH_")
     return mish_func(A, out0=A)
