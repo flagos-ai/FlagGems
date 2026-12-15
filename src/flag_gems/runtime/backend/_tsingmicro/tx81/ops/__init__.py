@@ -105,7 +105,14 @@ from .expand_copy import expand_copy
 from .exp2 import exp2, exp2_
 from .expm1 import expm1, expm1_, expm1_out
 from .exponential_ import exponential_
-from .fill import fill_scalar, fill_scalar_, fill_scalar_out, fill_tensor, fill_tensor_
+from .fill import (
+    fill_scalar,
+    fill_scalar_,
+    fill_scalar_out,
+    fill_tensor,
+    fill_tensor_,
+    fill_tensor_out,
+)
 from .flash_api import mha_fwd, mha_varlan_fwd  # noqa: F401
 from .flip import flip
 from .floor import floor, floor_out
@@ -395,6 +402,7 @@ __all__ = [
     "fill_scalar_out",
     "fill_tensor",
     "fill_tensor_",
+    "fill_tensor_out",
     "flash_attention_forward",
     "flash_attn_varlen_func",
     "flip",
