@@ -162,6 +162,20 @@ def _compute_ref(A, ord, dim=(-2, -1), keepdim=False, dtype=None):
                     A.device
                 )
             return result
+    # Kunlunxin device torch.linalg.matrix_norm hangs (no completion / device
+    # error 299) when dim selects dimensions other than the trailing matrix
+    # pair, e.g. shape (3, 8, 8) with dim=(0, 2) in the default reference
+    # mode.  Compute this reference on CPU in the same dtype and move it back
+    # to the device so the default comparison contract is preserved.
+    if (
+        not TO_CPU
+        and flag_gems.vendor_name == "kunlunxin"
+        and not _is_svd(ord)
+        and tuple(d % A.ndim for d in dim) != (A.ndim - 2, A.ndim - 1)
+    ):
+        return torch.linalg.matrix_norm(
+            ref.cpu(), ord, dim, keepdim=keepdim, dtype=dtype
+        ).to(A.device)
     # For non-SVD ords with --ref cpu: upcast to fp64 so the reference uses
     # accurate accumulation.  PyTorch CPU linalg.matrix_norm for fp32 input
     # uses fp32 summation; FlagGems uses fp64 accumulation (_use_fp64_acc)
