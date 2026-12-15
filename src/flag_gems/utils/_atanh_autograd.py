@@ -21,7 +21,6 @@ from torch.autograd.function import once_differentiable
 from torch.autograd.graph import increment_version
 
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import tl_extra_shim
 
 
 @triton.jit
@@ -79,7 +78,8 @@ def unary_derivative(x, g, OP: tl.constexpr, ALPHA: tl.constexpr):
     else:
         value = x.to(tl.float32)
         grad = g.to(tl.float32)
-    square = tl_extra_shim.mul_rn(value, value).to(dtype).to(value.dtype)
+    # Round the square separately, including on vendors without libdevice mul_rn.
+    square = tl.math.fma(value, value, 0.0).to(dtype).to(value.dtype)
     denominator = (1.0 - square).to(dtype).to(value.dtype)
     result = grad / denominator
     return result
@@ -135,7 +135,27 @@ def unary_backward(x, grad, op, alpha=1.0):
 
 
 def check_inplace(x):
+    if x.is_inference() and not torch.is_inference_mode_enabled():
+        raise RuntimeError(
+            "Inplace update to inference tensor outside InferenceMode is not allowed"
+        )
     if torch.is_grad_enabled() and x.requires_grad:
+        # mark_dirty would detect a forbidden rebase only after the kernel
+        # had already changed the storage shared by the other views.
+        if x._base is not None:
+            meta = torch._C._autograd._get_creation_meta(x)
+            kinds = torch._C._autograd.CreationMeta
+            if meta == kinds.MULTI_OUTPUT_NODE:
+                raise RuntimeError(
+                    "Cannot modify an output of a function that returns multiple views inplace"
+                )
+            if meta == kinds.NO_GRAD_MODE:
+                raise RuntimeError(
+                    "A view was created in no_grad mode and is being modified "
+                    "inplace with grad mode enabled"
+                )
+            if meta != kinds.DEFAULT:
+                raise RuntimeError(f"Cannot modify a view created under {meta} inplace")
         if x.is_leaf:
             raise RuntimeError(
                 "a leaf Variable that requires grad is being used in an in-place operation."
@@ -144,7 +164,10 @@ def check_inplace(x):
             raise RuntimeError(
                 "a view of a leaf Variable that requires grad is being used in an in-place operation."
             )
-    if any(size > 1 and stride == 0 for size, stride in zip(x.shape, x.stride())):
+    strides = x.stride()
+    if 0 in strides and any(
+        size > 1 and stride == 0 for size, stride in zip(x.shape, strides)
+    ):
         raise RuntimeError(
             "unsupported operation: more than one element of the written-to tensor refers to a single memory location"
         )
@@ -152,10 +175,11 @@ def check_inplace(x):
 
 class UnaryAutograd(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, op, forward, alpha, inplace):
+    def forward(ctx, x, op, forward, alpha, inplace, copy, derivative):
         ctx.op, ctx.alpha = op, alpha
 
-        saved = copy_tensor(x) if inplace else x
+        ctx.derivative = derivative
+        saved = copy(x) if inplace else x
         result = forward(x)
         (
             ctx.save_for_backward(saved, result)
@@ -170,14 +194,31 @@ class UnaryAutograd(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad):
         x = ctx.saved_tensors[0]
-        return unary_backward(x, grad, ctx.op, ctx.alpha), None, None, None, None
+        return (
+            ctx.derivative(x, grad, ctx.op, ctx.alpha),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
 
 
-def unary_autograd(x, op, forward, alpha=1.0, inplace=False):
+def unary_autograd(
+    x,
+    op,
+    forward,
+    alpha=1.0,
+    inplace=False,
+    *,
+    copy=copy_tensor,
+    derivative=unary_backward,
+):
     if inplace:
         check_inplace(x)
     if torch.is_grad_enabled() and x.requires_grad:
-        return UnaryAutograd.apply(x, op, forward, alpha, inplace)
+        return UnaryAutograd.apply(x, op, forward, alpha, inplace, copy, derivative)
     result = forward(x)
     if inplace:
         increment_version(x)
