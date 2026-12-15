@@ -110,6 +110,29 @@ def index_add_kernel(
     tl.store(inp_cont + inp_off, cur_inp + addend)
 
 
+@triton.jit
+def _sum_int64(vec):
+    """Sum a 1-D int64 tile bit-exactly without a 64-bit ``tl.sum``.
+
+    Under FlagTree 0.7.1 the XPU backend miscompiles ``tl.sum`` on an int64
+    tile into an illegal memory access (error 700). Split every
+    two's-complement value into four 16-bit fields, reduce each field as
+    int32 (64 * 0xffff < 2**31, so the partial sums cannot overflow) and
+    reassemble modulo 2**64, matching int64 wrap-around.
+    """
+    MASK: tl.constexpr = 0xFFFF
+    w0 = tl.sum((vec & MASK).to(tl.int32), axis=0)
+    w1 = tl.sum(((vec >> 16) & MASK).to(tl.int32), axis=0)
+    w2 = tl.sum(((vec >> 32) & MASK).to(tl.int32), axis=0)
+    w3 = tl.sum(((vec >> 48) & MASK).to(tl.int32), axis=0)
+    return (
+        w0.to(tl.int64)
+        + (w1.to(tl.int64) << 16)
+        + (w2.to(tl.int64) << 32)
+        + (w3.to(tl.int64) << 48)
+    )
+
+
 @libentry()
 @triton.jit
 def index_add_seg_kernel(
@@ -126,6 +149,7 @@ def index_add_seg_kernel(
     alpha,
     BLOCK_S: tl.constexpr,
     BLOCK_C: tl.constexpr,
+    INT64_SUM: tl.constexpr,
 ):
     # Deterministic duplicate-safe path. The index is sorted once (host side);
     # equal values form adjacent runs ("segments"). One program handles one row
@@ -155,7 +179,10 @@ def index_add_seg_kernel(
             col_clamped = tl.minimum(tl.where(m_s, cols, 0), N - 1)
             vals = tl.load(src_ptr + r_off + col_clamped)
             vals = tl.where(m_s, vals, 0)
-            seg_sum = tl.sum(vals, axis=0)
+            if INT64_SUM:
+                seg_sum = _sum_int64(vals)
+            else:
+                seg_sum = tl.sum(vals, axis=0)
             dst = out_row + j_s
             cur = tl.load(out_ptr + dst)
             tl.store(out_ptr + dst, cur + alpha * seg_sum)
@@ -177,6 +204,7 @@ def index_add_seg_loop_kernel(
     alpha,
     BLOCK_S: tl.constexpr,
     BLOCK_C: tl.constexpr,
+    INT_SUM: tl.constexpr,
 ):
     # Same deterministic segment reduction for segments longer than BLOCK_C:
     # each segment's source columns are accumulated in column tiles.
@@ -204,7 +232,10 @@ def index_add_seg_loop_kernel(
                 vals = tl.load(src_ptr + r_off + col_clamped)
                 vals = tl.where(m_s, vals, 0)
                 acc += vals
-            seg_sum = tl.sum(acc, axis=0)
+            if INT_SUM:
+                seg_sum = _sum_int64(acc)
+            else:
+                seg_sum = tl.sum(acc, axis=0)
             dst = out_row + j_s
             cur = tl.load(out_ptr + dst)
             tl.store(out_ptr + dst, cur + alpha * seg_sum)
@@ -214,6 +245,11 @@ def index_add_seg_loop_kernel(
 # stays well under the XPU tl.sum safety ceiling of 8192 elements).
 index_add_seg_block_s = 64
 index_add_seg_block_c = 64
+
+# The chunked integer reduction issues four int32 sums per segment slot; a
+# 64-slot unroll trips the XPU compiler into the same runtime fault, so the
+# integer segment paths use a narrower strip.
+index_add_seg_int_block_s = 4
 
 # Fixed tiles reused by the non-atomic fast kernel when invoked without
 # heuristics (bounded, mirrors the index_add heuristics caps).
@@ -398,7 +434,6 @@ def index_add(inp, dim, index, src, alpha=1):
             v_pad, perm_pad, head_pad, len_pad, U, len_max = _index_add_segments(
                 index, index_add_seg_block_s, index_add_seg_block_c
             )
-            grid = (M, triton.cdiv(U, index_add_seg_block_s))
             seg_args = (
                 src,
                 perm_pad,
@@ -413,16 +448,30 @@ def index_add(inp, dim, index, src, alpha=1):
                 alpha,
             )
             if len_max <= index_add_seg_block_c:
+                if src.dtype == torch.int64:
+                    block_s = index_add_seg_int_block_s
+                else:
+                    block_s = index_add_seg_block_s
+                grid = (M, triton.cdiv(U, block_s))
                 index_add_seg_kernel[grid](
                     *seg_args,
-                    BLOCK_S=index_add_seg_block_s,
+                    BLOCK_S=block_s,
                     BLOCK_C=index_add_seg_block_c,
+                    INT64_SUM=(src.dtype == torch.int64),
                 )
             else:
+                if src.dtype.is_floating_point:
+                    block_s = index_add_seg_block_s
+                    int_sum = False
+                else:
+                    block_s = index_add_seg_int_block_s
+                    int_sum = True
+                grid = (M, triton.cdiv(U, block_s))
                 index_add_seg_loop_kernel[grid](
                     *seg_args,
-                    BLOCK_S=index_add_seg_block_s,
+                    BLOCK_S=block_s,
                     BLOCK_C=index_add_seg_block_c,
+                    INT_SUM=int_sum,
                 )
     if dim != fine_dim:
         order = [i for i in range(inp_cont.ndim - 1)]
@@ -497,7 +546,6 @@ def index_add_(inp, dim, index, src, alpha=1):
             v_pad, perm_pad, head_pad, len_pad, U, len_max = _index_add_segments(
                 index, index_add_seg_block_s, index_add_seg_block_c
             )
-            grid = (M, triton.cdiv(U, index_add_seg_block_s))
             seg_args = (
                 src,
                 perm_pad,
@@ -512,16 +560,30 @@ def index_add_(inp, dim, index, src, alpha=1):
                 alpha,
             )
             if len_max <= index_add_seg_block_c:
+                if src.dtype == torch.int64:
+                    block_s = index_add_seg_int_block_s
+                else:
+                    block_s = index_add_seg_block_s
+                grid = (M, triton.cdiv(U, block_s))
                 index_add_seg_kernel[grid](
                     *seg_args,
-                    BLOCK_S=index_add_seg_block_s,
+                    BLOCK_S=block_s,
                     BLOCK_C=index_add_seg_block_c,
+                    INT64_SUM=(src.dtype == torch.int64),
                 )
             else:
+                if src.dtype.is_floating_point:
+                    block_s = index_add_seg_block_s
+                    int_sum = False
+                else:
+                    block_s = index_add_seg_int_block_s
+                    int_sum = True
+                grid = (M, triton.cdiv(U, block_s))
                 index_add_seg_loop_kernel[grid](
                     *seg_args,
-                    BLOCK_S=index_add_seg_block_s,
+                    BLOCK_S=block_s,
                     BLOCK_C=index_add_seg_block_c,
+                    INT_SUM=int_sum,
                 )
     if dim != fine_dim:
         order = [i for i in range(inp_cont.ndim - 1)]
