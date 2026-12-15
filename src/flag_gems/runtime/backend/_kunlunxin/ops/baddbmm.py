@@ -1035,9 +1035,10 @@ class BaddbmmFunction(torch.autograd.Function):
 
 def baddbmm(bias, A, B, beta=1.0, alpha=1.0):
     logger.debug("GEMS_KUNLUNXIN BADDBMM")
-    return BaddbmmFunction.apply(
-        bias, _as_contiguous(A), _as_contiguous(B), beta, alpha
-    )
+    # Pass the caller's tensors to the Function so autograd keeps the edge to
+    # the original (possibly strided) inputs; the forward and generic backward
+    # make contiguous Triton copies internally where the kernels need them.
+    return BaddbmmFunction.apply(bias, A, B, beta, alpha)
 
 
 def baddbmm_(self, batch1, batch2, *, beta=1.0, alpha=1.0):
