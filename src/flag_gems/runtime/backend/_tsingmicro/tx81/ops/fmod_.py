@@ -73,7 +73,7 @@ def fmod(A, B):
 
 
 def fmod_(A, B):
-    logger.debug("GEMS_TSINGMICRO FMOD_")
+    logger.debug("GEMS_TSINGMICRO_TX81 FMOD_")
     assert A.dtype.is_floating_point, "fmod_ only supports floating point dtypes"
     if isinstance(B, torch.Tensor):
         return fmod_tt(A, B, out0=A)

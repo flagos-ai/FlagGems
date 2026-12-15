@@ -117,7 +117,7 @@ def _validate_coo_kernel(
 def _validate_sparse_coo_tensor_args(
     indices, values, size, is_coalesced=None, check_pinning=None
 ):
-    logger.debug("GEMS_ENFLAME _VALIDATE_SPARSE_COO_TENSOR_ARGS")
+    logger.debug("GEMS_ENFLAME_GCU400 _VALIDATE_SPARSE_COO_TENSOR_ARGS")
     _dispatch_logger.debug("GEMS _VALIDATE_SPARSE_COO_TENSOR_ARGS")
     # ---- Layer 1: descriptor-only preconditions, checked before any launch ----
     if not isinstance(indices, torch.Tensor):

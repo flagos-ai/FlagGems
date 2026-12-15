@@ -93,6 +93,7 @@ _NUM_WARPS = 8
 
 
 def arctan(A):
+    logger.debug("GEMS_KUNLUNXIN ARCTAN")
     with torch_device_fn.device(A.device):
         A = A.contiguous()
         out = torch.empty_like(A)
