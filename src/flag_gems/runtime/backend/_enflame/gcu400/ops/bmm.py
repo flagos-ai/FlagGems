@@ -481,7 +481,7 @@ def _as_gemm_friendly(A, B):
 
 
 def _bmm_forward(A, B):
-    logger.debug("GEMS_ENFLAME BMM")
+    logger.debug("GEMS_ENFLAME_GCU400 BMM")
     if A.shape[0] != B.shape[0] or A.shape[2] != B.shape[1]:
         raise RuntimeError("incompatible matrix dimensions")
     Batch, M, K = A.shape
@@ -493,7 +493,7 @@ def _bmm_forward(A, B):
 
 
 def bmm_out(A, B, out):
-    logger.debug("GEMS_ENFLAME BMM_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 BMM_OUT")
     if A.shape[0] != B.shape[0] or A.shape[2] != B.shape[1]:
         raise RuntimeError("incompatible matrix dimensions")
     Batch, M, K = A.shape
@@ -688,6 +688,7 @@ def matrix_gradients(plan, a, b, grad):
 
 
 def bmm(A, B):
+    logger.debug("GEMS_ENFLAME_GCU400 BMM")
     if torch.is_grad_enabled() and (A.requires_grad or B.requires_grad):
         return BmmFunction.apply(A, B)
     return _bmm_forward(A, B)
@@ -719,7 +720,7 @@ class BmmFunction(torch.autograd.Function):
 
 
 def bmm_backward(grad_output, a, b, needs_input_grad=(True, True)):
-    logger.debug("GEMS_ENFLAME BMM_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 BMM_BACKWARD")
     plan = matrix_plan(a, b, needs_input_grad)
     grad_a, grad_b, _ = matrix_gradients(plan, a, b, grad_output)
     return grad_a, grad_b

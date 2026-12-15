@@ -29,6 +29,6 @@ def log_sigmoid_forward(x):
 
 
 def log_sigmoid(x):
-    logger.debug("GEMS_TSINGMICRO LOG_SIGMOID")
+    logger.debug("GEMS_TSINGMICRO_TX82 LOG_SIGMOID")
 
     return log_sigmoid_forward(x)

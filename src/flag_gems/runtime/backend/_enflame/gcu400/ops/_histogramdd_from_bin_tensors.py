@@ -1011,7 +1011,7 @@ def _histogramdd_from_bin_tensors(self, bins, *, weight=None, density=False):
     Returns:
         Tensor: the histogram, shaped ``(len(bins[0])-1, ..., len(bins[D-1])-1)``.
     """
-    logger.debug("GEMS_ENFLAME _HISTOGRAMDD_FROM_BIN_TENSORS")
+    logger.debug("GEMS_ENFLAME_GCU400 _HISTOGRAMDD_FROM_BIN_TENSORS")
     return _run_histogram(self, bins, weight, density, None)
 
 
@@ -1019,7 +1019,7 @@ def _histogramdd_from_bin_tensors_out(
     self, bins, *, weight=None, density=False, out=None
 ):
     """Out variant of :func:`_histogramdd_from_bin_tensors`."""
-    logger.debug("GEMS_ENFLAME _HISTOGRAMDD_FROM_BIN_TENSORS_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 _HISTOGRAMDD_FROM_BIN_TENSORS_OUT")
     if out is None:
         raise RuntimeError(
             "_histogramdd_from_bin_tensors.out: 'out' argument is required"

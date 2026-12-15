@@ -42,11 +42,15 @@ ascend toolchain produced uninitialised elements intermittently for the kernel
 shape that allocates a single bound buffer.
 """
 
+import logging
+
 import torch
 import torch_npu  # noqa: F401  (must be imported before triton in this runtime)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # kernel
@@ -149,6 +153,7 @@ def _pick_block(n, itemsize):
 
 def clamp_tensor_(A, mini=None, maxi=None, **kwargs):
     # tolerate torch's own keyword names (min= / max=) as well as mini= / maxi=
+    logger.debug("GEMS_ASCEND CLAMP_TENSOR_")
     if mini is None and "min" in kwargs:
         mini = kwargs.pop("min")
     if maxi is None and "max" in kwargs:

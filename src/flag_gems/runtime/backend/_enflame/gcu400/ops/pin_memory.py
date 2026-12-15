@@ -32,7 +32,7 @@ _empty_strided = (
 
 def pin_memory(self: torch.Tensor, device=None) -> torch.Tensor:
     """Public ATen entry for pinning a strided CPU tensor into page-locked memory."""
-    logger.debug("GEMS_ENFLAME PIN_MEMORY")
+    logger.debug("GEMS_ENFLAME_GCU400 PIN_MEMORY")
     if not self.is_cpu:
         raise RuntimeError("cannot pin a tensor that is not on the CPU")
     if device is not None:
@@ -41,6 +41,8 @@ def pin_memory(self: torch.Tensor, device=None) -> torch.Tensor:
             raise RuntimeError(f"{device_type.upper()} is not an accelerator")
     if self.layout != torch.strided:
         raise RuntimeError("_pin_memory currently supports strided tensors only")
+    if self.is_pinned(device=device):
+        return self
 
     # Contiguous inputs (the hot path) take the cheaper empty_like factory;
     # strided inputs keep exact stride preservation like the native kernel.
