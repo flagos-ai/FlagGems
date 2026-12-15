@@ -22,9 +22,7 @@ import triton.language as tl
 from flag_gems.ops.sort import index_autograd
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
-from flag_gems.utils.tensor_wrapper import StridedBuffer
 
-from .cat import copy_func
 from .topk import _get_finfo_val, _get_iinfo_val, argsort
 
 logger = logging.getLogger(__name__)
@@ -348,18 +346,6 @@ def radix_sort_low_mem(arr, k_bits=4, descending=False):
     return arr_in.reshape(original_shape), idx_in.reshape(original_shape)
 
 
-def _copy_bitview(t):
-    # NOTE(kunlunxin): the tuned copy codegen hits an illegal memory access for
-    # int32 on the strided-read path at some shapes (deterministic repro:
-    # permute-read of a (65536, 4) / (32768, 8) int32 tensor, i.e.
-    # M * N = 256 Ki; smaller shapes are clean).  int32 and float32 share
-    # itemsize, so bit-cast both sides and reuse the proven fp32 copy path;
-    # the copy is bit-exact.  Same workaround as the cat family.
-    if t.dtype == torch.int32:
-        return t.view(torch.float32)
-    return t
-
-
 def _check_dim(dim, ndim):
     """Reject out-of-range dims exactly like torch (also for 0-d inputs)."""
     if dim < -max(ndim, 1) or dim >= max(ndim, 1):
@@ -370,36 +356,20 @@ def _check_dim(dim, ndim):
 
 
 def _permute_copy_to_last(inp, dim):
-    """Materialize a dim-last view without routing a strided copy through copy_."""
+    """Materialize a dim-last view as a contiguous tensor.
+
+    The pointwise StridedBuffer copy mis-copies multi-row transposes such as
+    (1025, 3) -> (3, 1025) (row 1+ read from the wrong offsets), so use the
+    contiguous() copy path for every dtype.
+    """
     order = [i for i in range(inp.ndim) if i != dim] + [dim]
-    if inp.dtype in (torch.int8, torch.uint8):
-        # The pointwise StridedBuffer copy emits a VGather for 8-bit elements,
-        # which this XPU compiler rejects at some strided shapes ("Only support
-        # I16/FP16/BF16/I32/FP32 in VGather").  The scatter-slice copy_ path
-        # behind contiguous() handles 8-bit strided reads.
-        return inp.permute(order).contiguous(), order
-    shape = tuple(inp.shape[i] for i in order)
-    strides = tuple(inp.stride()[i] for i in order)
-    out = torch.empty(shape, dtype=inp.dtype, device=inp.device)
-    src = _copy_bitview(inp)
-    dst = _copy_bitview(out)
-    in_view = StridedBuffer(src, shape, strides)
-    out_view = StridedBuffer(dst, shape, dst.stride())
-    copy_func.instantiate(inp.ndim)(in_view, out0=out_view)
-    return out, order
+    return inp.permute(order).contiguous(), order
 
 
 def _permute_copy_from_last(inp, out_shape, order):
     """Copy a dim-last result into the original contiguous dimension order."""
-    out = torch.empty(out_shape, dtype=inp.dtype, device=inp.device)
-    shape = tuple(out_shape[i] for i in order)
-    strides = tuple(out.stride()[i] for i in order)
-    src = _copy_bitview(inp)
-    dst = _copy_bitview(out)
-    in_view = StridedBuffer(src, shape, src.stride())
-    out_view = StridedBuffer(dst, shape, strides)
-    copy_func.instantiate(len(order))(in_view, out0=out_view)
-    return out
+    inv_order = [order.index(i) for i in range(len(order))]
+    return inp.permute(inv_order).contiguous()
 
 
 @libentry()
