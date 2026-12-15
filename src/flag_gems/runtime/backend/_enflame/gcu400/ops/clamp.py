@@ -278,7 +278,7 @@ def clamp_(A, mini=None, maxi=None):
 
 
 def clamp_tensor(A, mini=None, maxi=None):
-    logger.debug("GEMS_ENFLAME CLAMP_TENSOR")
+    logger.debug("GEMS_ENFLAME_GCU400 CLAMP_TENSOR")
     if mini is None and maxi is None:
         raise ValueError("At least one of mini or maxi must not be None")
     if (
@@ -314,7 +314,7 @@ def clamp_tensor(A, mini=None, maxi=None):
 
 
 def clamp_tensor_(A, mini=None, maxi=None):
-    logger.debug("GEMS_ENFLAME CLAMP_TENSOR_")
+    logger.debug("GEMS_ENFLAME_GCU400 CLAMP_TENSOR_")
     if mini is None and maxi is None:
         raise ValueError("At least one of mini or maxi must not be None")
     if (

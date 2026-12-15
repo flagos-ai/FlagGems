@@ -30,16 +30,12 @@ pytestmark = [
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_fw_primal_copy(shape, dtype):
-    # The op output is device-independent, but --ref=cpu moves the native
-    # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
-    # The native reference only runs under InferenceMode; the GEMS path is
-    # dtype-exact for the copy, so compare against the InferenceMode reference.
     res_inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    # The native op is CPU-capable but only runs on inference tensors; build
+    # the reference on the reference device (CPU under --ref=cpu).
     with torch.inference_mode():
-        ref_inp = res_inp.clone()
-        ref_out = flag_gems._fw_primal_copy(ref_inp, 0)
+        ref_inp = utils.to_reference(res_inp).clone()
+        ref_out = torch.ops.aten._fw_primal_copy(ref_inp, 0)
 
     res_out = flag_gems._fw_primal_copy(res_inp, 0)
 
@@ -50,12 +46,8 @@ def test_fw_primal_copy(shape, dtype):
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.INT_DTYPES)
 def test_fw_primal_copy_int(shape, dtype):
-    # The op output is device-independent, but --ref=cpu moves the native
-    # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
     res_inp = torch.randint(-100, 100, shape, dtype=dtype, device=flag_gems.device)
-    ref_out = res_inp.clone()
+    ref_out = utils.to_reference(res_inp).clone()
 
     res_out = flag_gems._fw_primal_copy(res_inp, 0)
 
@@ -64,15 +56,11 @@ def test_fw_primal_copy_int(shape, dtype):
 
 @pytest.mark.fw_primal_copy
 def test_fw_primal_copy_noncontiguous():
-    # The op output is device-independent, but --ref=cpu moves the native
-    # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
     # Non-contiguous inputs must materialize a fresh contiguous copy.
     res_inp = torch.randn((16, 32), device=flag_gems.device)[:, ::2]
     with torch.inference_mode():
-        ref_inp = res_inp.clone()
-        ref_out = flag_gems._fw_primal_copy(ref_inp, 0)
+        ref_inp = utils.to_reference(res_inp).clone()
+        ref_out = torch.ops.aten._fw_primal_copy(ref_inp, 0)
 
     res_out = flag_gems._fw_primal_copy(res_inp, 0)
 
@@ -82,18 +70,14 @@ def test_fw_primal_copy_noncontiguous():
 
 @pytest.mark.fw_primal_copy_out
 def test_fw_primal_copy_out():
-    # The op output is device-independent, but --ref=cpu moves the native
-    # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
-        pytest.skip("reference-device suite; skipped under --ref=cpu")
     res_inp = torch.randn((16, 16), device=flag_gems.device)
     res_out = torch.empty_like(res_inp)
     # The native .out reference only runs under InferenceMode with
     # inference tensors, so build the reference inputs inside the block.
     with torch.inference_mode():
-        ref_inp = res_inp.clone()
+        ref_inp = utils.to_reference(res_inp).clone()
         ref_out = torch.empty_like(ref_inp)
-        flag_gems._fw_primal_copy_out(ref_inp, 0, out=ref_out)
+        torch.ops.aten._fw_primal_copy.out(ref_inp, 0, out=ref_out)
     res_ret = flag_gems._fw_primal_copy_out(res_inp, 0, out=res_out)
 
     assert res_ret is res_out

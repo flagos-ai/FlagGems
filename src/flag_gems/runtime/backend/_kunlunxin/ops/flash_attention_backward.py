@@ -419,7 +419,9 @@ def _general_backward(
             dv[k0:k1] += dv_s
         return dq.to(query.dtype), dk.to(key.dtype), dv.to(value.dtype)
 
-    if cum_seq_q is not None or cum_seq_k is not None:
+    if (cum_seq_q is not None and cum_seq_q.numel() > 0) or (
+        cum_seq_k is not None and cum_seq_k.numel() > 0
+    ):
         raise ValueError("dense tensors require undefined cumulative sequence arrays")
     batch, sq, hq, _ = query.shape
     hk = key.shape[-2]
@@ -500,8 +502,8 @@ def flash_attention_backward(
         and query.shape[1] == key.shape[1]
         and query.shape[1] >= _FAST_BLOCK
         and query.shape[1] % _FAST_BLOCK == 0
-        and cum_seq_q is None
-        and cum_seq_k is None
+        and (cum_seq_q is None or cum_seq_q.numel() == 0)
+        and (cum_seq_k is None or cum_seq_k.numel() == 0)
         and query.is_contiguous()
         and key.is_contiguous()
         and value.is_contiguous()
