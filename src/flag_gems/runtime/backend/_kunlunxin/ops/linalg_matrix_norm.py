@@ -144,21 +144,33 @@ def _pad_col(x, pad, R, pitch, ncols):
 @libentry()
 @triton.jit
 def _gather_copy_kernel(
-    SRC, DST, NUMEL: tl.constexpr,
-    N0: tl.constexpr, N1: tl.constexpr, N2: tl.constexpr,
-    N3: tl.constexpr, N4: tl.constexpr,
-    S0: tl.constexpr, S1: tl.constexpr, S2: tl.constexpr,
-    S3: tl.constexpr, S4: tl.constexpr,
+    SRC,
+    DST,
+    NUMEL: tl.constexpr,
+    N0: tl.constexpr,
+    N1: tl.constexpr,
+    N2: tl.constexpr,
+    N3: tl.constexpr,
+    N4: tl.constexpr,
+    S0: tl.constexpr,
+    S1: tl.constexpr,
+    S2: tl.constexpr,
+    S3: tl.constexpr,
+    S4: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0)
     idx = pid * BLOCK + tl.arange(0, BLOCK)
     mask = idx < NUMEL
     r = idx
-    i4 = r % N4; r = r // N4
-    i3 = r % N3; r = r // N3
-    i2 = r % N2; r = r // N2
-    i1 = r % N1; r = r // N1
+    i4 = r % N4
+    r = r // N4
+    i3 = r % N3
+    r = r // N3
+    i2 = r % N2
+    r = r // N2
+    i1 = r % N1
+    r = r // N1
     i0 = r
     src_off = i0 * S0 + i1 * S1 + i2 * S2 + i3 * S3 + i4 * S4
     v = tl.load(SRC + src_off, mask=mask, other=0)
@@ -191,14 +203,24 @@ def _native_contiguous(t):
     block = 1024 if numel > 1024 else _next_pow2(numel)
     with torch_device_fn.device(t.device):
         _gather_copy_kernel[(triton.cdiv(numel, block),)](
-            t, out,
+            t,
+            out,
             NUMEL=numel,
-            N0=n0, N1=n1, N2=n2, N3=n3, N4=n4,
-            S0=s0, S1=s1, S2=s2, S3=s3, S4=s4,
+            N0=n0,
+            N1=n1,
+            N2=n2,
+            N3=n3,
+            N4=n4,
+            S0=s0,
+            S1=s1,
+            S2=s2,
+            S3=s3,
+            S4=s4,
             BLOCK=block,
             buffer_size_limit=2048,
         )
     return out
+
 
 def _row_reduce(x, R, C, op, final_sqrt=False):
     dev = x.device
@@ -1116,13 +1138,33 @@ def _svd_bidiag_sturm(Ab, B, M, N, mode):
         el = torch.zeros_like(dh)
         nd = min(_BD_L, RP)
         _bidiag_diag_pair_kernel[(triton.cdiv(nd, 256), B)](
-            Wh, Wl, dh, dl, B, nd, 0, RP, PROW, int(_BD_L), BLOCK=256,
+            Wh,
+            Wl,
+            dh,
+            dl,
+            B,
+            nd,
+            0,
+            RP,
+            PROW,
+            int(_BD_L),
+            BLOCK=256,
             buffer_size_limit=2048,
         )
         ne = min(_BD_L, RP - 1)
         if ne > 0:
             _bidiag_diag_pair_kernel[(triton.cdiv(ne, 256), B)](
-                Wh, Wl, eh, el, B, ne, 1, RP, PROW, int(_BD_L), BLOCK=256,
+                Wh,
+                Wl,
+                eh,
+                el,
+                B,
+                ne,
+                1,
+                RP,
+                PROW,
+                int(_BD_L),
+                BLOCK=256,
                 buffer_size_limit=2048,
             )
         td = torch.empty((B, _BD_L), dtype=torch.float32, device=dev)
@@ -1315,9 +1357,7 @@ def _colsum_final_kernel(P, OUT, B, PN, OP: tl.constexpr, BLOCK: tl.constexpr):
 
 
 @libentry()
-@triton.jit(
-    do_not_specialize=["B", "M", "N", "SB", "SM", "SN", "MB", "NTASK"]
-)
+@triton.jit(do_not_specialize=["B", "M", "N", "SB", "SM", "SN", "MB", "NTASK"])
 def _rowsum_part_kernel(
     X,
     OFF,
@@ -1458,7 +1498,6 @@ def _mat_view(A, dim):
     return B, M, N, 0, SM, SN, boff
 
 
-
 # ===========================================================================
 # Exact-shape fast path for contiguous last-two-dim views.
 #
@@ -1593,9 +1632,7 @@ def _col_m2_batch_kernel(
 
 @libentry()
 @triton.jit
-def _rowsum_block_kernel(
-    X, P, N: tl.constexpr, RB: tl.constexpr, BN: tl.constexpr
-):
+def _rowsum_block_kernel(X, P, N: tl.constexpr, RB: tl.constexpr, BN: tl.constexpr):
     """Row sums of ``RB`` consecutive rows of a contiguous row-major matrix.
 
     ``X`` is treated as ``(B*M, N)``.  One 2-D tile reduction (axis=1) per
@@ -1632,9 +1669,7 @@ def _rowmax_from_rowsums_kernel(
 
 @libentry()
 @triton.jit
-def _fro_pack_kernel(
-    X, Out, L: tl.constexpr, BG: tl.constexpr, BLOCK: tl.constexpr
-):
+def _fro_pack_kernel(X, Out, L: tl.constexpr, BG: tl.constexpr, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
     b = pid * BG + tl.arange(0, BG)[:, None]
     off = tl.arange(0, BLOCK)[None, :]
@@ -1643,16 +1678,12 @@ def _fro_pack_kernel(
         v = tl.load(X + b * L + i + off).to(tl.float32)
         acc += v * v
     res = tl.sqrt(tl.sum(acc, axis=1))
-    tl.store(
-        Out + pid * BG + tl.arange(0, BG), res.to(Out.dtype.element_ty)
-    )
+    tl.store(Out + pid * BG + tl.arange(0, BG), res.to(Out.dtype.element_ty))
 
 
 @libentry()
 @triton.jit
-def _rowsum_tile_store_kernel(
-    X, P, R: tl.constexpr, N: tl.constexpr, BN: tl.constexpr
-):
+def _rowsum_tile_store_kernel(X, P, R: tl.constexpr, N: tl.constexpr, BN: tl.constexpr):
     r = tl.arange(0, R)[:, None]
     c = tl.arange(0, BN)[None, :]
     acc = tl.zeros([R, BN], dtype=tl.float32)
@@ -1779,9 +1810,7 @@ def _fast_norm_flat(A, B, M, N, SB, SM, SN, boff, mode, out):
                     )
                 return True
         if _is_pow2(M) and _is_pow2(N) and M <= 64 and N >= 32:
-            bg = 4 if (B >= 8 and B % 4 == 0) else (
-                2 if (B >= 4 and B % 2 == 0) else 1
-            )
+            bg = 4 if (B >= 8 and B % 4 == 0) else (2 if (B >= 4 and B % 2 == 0) else 1)
             if B % bg != 0:
                 return False
             u = _pow2_divisor(N, 16)
@@ -1827,9 +1856,7 @@ def _fast_norm_flat(A, B, M, N, SB, SM, SN, boff, mode, out):
                 return False
         return True
     if _is_pow2(N) and N >= 32:
-        bg = 4 if (B >= 8 and B % 4 == 0) else (
-            2 if (B >= 4 and B % 2 == 0) else 1
-        )
+        bg = 4 if (B >= 8 and B % 4 == 0) else (2 if (B >= 4 and B % 2 == 0) else 1)
         if B % bg != 0 or bg * N > 4096:
             return False
         u = _pow2_divisor(M, 16 if M > 64 else 32)
@@ -2022,9 +2049,7 @@ def linalg_matrix_norm(
             A = A.to(dtype)
         Ab, B, M, N = _batched_view(A, dim)
         if k <= 1:
-            res = _norm_flat(
-                Ab, B, M, N, M * N, N, 1, None, _MODE_FRO_P, out_dtype
-            )
+            res = _norm_flat(Ab, B, M, N, M * N, N, 1, None, _MODE_FRO_P, out_dtype)
         elif k == 2:
             mode = 2 if is_str else (0 if ord_val > 0 else 1)
             res = _rank2_sigma_norm(Ab, B, M, N, mode)
