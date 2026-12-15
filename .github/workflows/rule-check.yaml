@@ -225,6 +225,7 @@ jobs:
         env:
           OUTCOME_check_operators_yaml: ${{ steps.check-operators-yaml.outcome }}
           OUTCOME_check_init_exports: ${{ steps.check-init-exports.outcome }}
+          OUTCOME_check_exported_symbols: ${{ steps.check-exported-symbols.outcome }}
           OUTCOME_check_backend_imports: ${{ steps.check-backend-imports.outcome }}
           OUTCOME_check_direct_ops_imports: ${{ steps.check-direct-ops-imports.outcome }}
           OUTCOME_check_kernelgen_tests: ${{ steps.check-kernelgen-tests.outcome }}

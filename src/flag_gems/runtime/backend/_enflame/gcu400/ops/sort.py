@@ -631,12 +631,12 @@ def sort_stable(inp, *, stable, dim=-1, descending=False):
 
 def _sort_forward_impl(inp, dim=-1, descending=False):
     # We only implement stable radix sort here
-    logger.debug("GEMS_ENFLAME SORT")
+    logger.debug("GEMS_ENFLAME_GCU400 SORT")
     return _sort_stable_forward_impl(inp, stable=False, dim=dim, descending=descending)
 
 
 def _sort_stable_forward_impl(inp, *, stable, dim=-1, descending=False):
-    logger.debug("GEMS_ENFLAME SORT_STABLE")
+    logger.debug("GEMS_ENFLAME_GCU400 SORT_STABLE")
     # We only implement stable radix sort here
     _ = stable
     sort_elem_cnt = inp.shape[dim]
