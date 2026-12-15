@@ -794,11 +794,11 @@ def scatter_add_(x, dim, index, src):
 
 
 def scatter_add(inp, dim, index, src):
+    logger.debug("GEMS SCATTER_ADD")
     return index_autograd([inp, src], {"dim": dim, "index": index})
 
 
 def _scatter_add_forward_impl(inp, dim, index, src):
-    logger.debug("GEMS SCATTER_ADD")
     if not inp.is_contiguous():
         out = inp.clone()
         return scatter_add_(out, dim, index, src)

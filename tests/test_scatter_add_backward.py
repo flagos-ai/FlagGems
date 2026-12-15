@@ -74,7 +74,7 @@ def to_cpu(value):
     return value
 
 
-DTYPES = list(dict.fromkeys([*utils.FLOAT_DTYPES, torch.float64]))
+DTYPES = utils.ALL_FLOAT_DTYPES
 TOL = {
     torch.float16: (0.002, 0.0005),
     torch.bfloat16: (0.016, 0.003),
@@ -104,18 +104,20 @@ def verify(inputs, p, strided):
             a, utils.to_reference(e), a.dtype, atol=atol, equal_nan=True
         )
         if a.dtype == torch.float64:
-            torch.testing.assert_close(a, e, rtol=rtol, atol=atol, equal_nan=True)
+            utils.gems_assert_close(a, utils.to_reference(e), a.dtype, equal_nan=True)
         utils.gems_assert_close(
             a.cpu(), utils.to_reference(c), a.cpu().dtype, atol=atol, equal_nan=True
         )
         if a.cpu().dtype == torch.float64:
-            torch.testing.assert_close(a.cpu(), c, rtol=rtol, atol=atol, equal_nan=True)
+            utils.gems_assert_close(
+                a.cpu(), utils.to_reference(c), a.cpu().dtype, equal_nan=True
+            )
     for a, b in zip(inputs, before):
         utils.gems_assert_close(
             a, utils.to_reference(b), a.dtype, atol=1e-5, equal_nan=False
         )
         if a.dtype == torch.float64:
-            torch.testing.assert_close(a, b)
+            utils.gems_assert_close(a, utils.to_reference(b), a.dtype)
 
 
 @pytest.mark.scatter_add
@@ -199,7 +201,7 @@ def test_registered_forward_backward(op):
             a, utils.to_reference(b), a.dtype, atol=2e-06, equal_nan=False
         )
         if a.dtype == torch.float64:
-            torch.testing.assert_close(a, b, rtol=3e-05, atol=2e-06)
+            utils.gems_assert_close(a, utils.to_reference(b), a.dtype)
 
 
 @pytest.mark.scatter_add
@@ -224,7 +226,7 @@ def test_index_autograd(op, dtype, strided):
         y, utils.to_reference(expected), y.dtype, atol=TOL[dtype][1], equal_nan=False
     )
     if y.dtype == torch.float64:
-        torch.testing.assert_close(y, expected, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+        utils.gems_assert_close(y, utils.to_reference(expected), y.dtype)
     g = make_tensor(y.shape, dtype, flag_gems.device, strided)
     want = torch.autograd.grad(expected, refs, g)
     with NoNativeCompute():
@@ -234,13 +236,11 @@ def test_index_autograd(op, dtype, strided):
             a, utils.to_reference(b), a.dtype, atol=TOL[dtype][1], equal_nan=False
         )
         if a.dtype == torch.float64:
-            torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+            utils.gems_assert_close(a, utils.to_reference(b), a.dtype)
 
 
 _test_scatter_add_prepared_OPS = ["scatter_add"]
-_test_scatter_add_prepared_DTYPES = list(
-    dict.fromkeys([*utils.FLOAT_DTYPES, torch.float64])
-)
+_test_scatter_add_prepared_DTYPES = utils.ALL_FLOAT_DTYPES
 
 
 def _graph(op, dtype, variant):
@@ -279,7 +279,7 @@ def test_prepared_fresh_gradients(op, dtype, variant, layout):
                 a, utils.to_reference(b), a.dtype, atol=TOL[dtype][1], equal_nan=False
             )
             if a.dtype == torch.float64:
-                torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+                utils.gems_assert_close(a, utils.to_reference(b), a.dtype)
 
 
 @pytest.mark.scatter_add
@@ -292,6 +292,8 @@ def test_prepared_fresh_gradients(op, dtype, variant, layout):
     ],
 )
 def test_prepared_current_stream_and_hooks(op, monkeypatch):
+    if flag_gems.vendor_name != "nvidia" or not torch.cuda.is_available():
+        pytest.skip("requires NVIDIA CUDA streams")
     xs, refs, y, expected = _graph("scatter_add", torch.float32, 0)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -314,9 +316,7 @@ def test_prepared_current_stream_and_hooks(op, monkeypatch):
                 equal_nan=False,
             )
             if a.dtype == torch.float64:
-                torch.testing.assert_close(
-                    a, b, rtol=TOL[torch.float32][0], atol=TOL[torch.float32][1]
-                )
+                utils.gems_assert_close(a, utils.to_reference(b), a.dtype)
     assert len(events) >= 3
 
 
@@ -351,7 +351,7 @@ def test_prepared_saved_tensor_hook_layout(op, dtype):
             a, utils.to_reference(b), a.dtype, atol=TOL[dtype][1], equal_nan=False
         )
         if a.dtype == torch.float64:
-            torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+            utils.gems_assert_close(a, utils.to_reference(b), a.dtype)
 
 
 @pytest.mark.scatter_add
@@ -384,7 +384,7 @@ def test_scatter_add_saves_index_only(dtype):
             a, utils.to_reference(b), a.dtype, atol=TOL[dtype][1], equal_nan=False
         )
         if a.dtype == torch.float64:
-            torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+            utils.gems_assert_close(a, utils.to_reference(b), a.dtype)
 
 
 @pytest.mark.scatter_add
@@ -447,8 +447,8 @@ def test_scalar_scatter_vjp(op, dtype, dim, registered, ranks, pair):
                 equal_nan=False,
             )
             if actual.dtype == torch.float64:
-                torch.testing.assert_close(
-                    actual, expected, rtol=TOL[dtype][0], atol=TOL[dtype][1]
+                utils.gems_assert_close(
+                    actual, utils.to_reference(expected), actual.dtype
                 )
             with NoNativeCompute():
                 got = torch.autograd.grad(actual, [x, src], grad)
@@ -460,12 +460,12 @@ def test_scalar_scatter_vjp(op, dtype, dim, registered, ranks, pair):
                 a, utils.to_reference(b), a.dtype, atol=TOL[dtype][1], equal_nan=False
             )
             if a.dtype == torch.float64:
-                torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+                utils.gems_assert_close(a, utils.to_reference(b), a.dtype)
             utils.gems_assert_close(
                 c, utils.to_reference(b), c.dtype, atol=TOL[dtype][1], equal_nan=False
             )
             if c.dtype == torch.float64:
-                torch.testing.assert_close(c, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+                utils.gems_assert_close(c, utils.to_reference(b), c.dtype)
         for a, b in zip(got, cpu_want):
             utils.gems_assert_close(
                 a.cpu(),
@@ -475,9 +475,7 @@ def test_scalar_scatter_vjp(op, dtype, dim, registered, ranks, pair):
                 equal_nan=False,
             )
             if a.cpu().dtype == torch.float64:
-                torch.testing.assert_close(
-                    a.cpu(), b, rtol=TOL[dtype][0], atol=TOL[dtype][1]
-                )
+                utils.gems_assert_close(a.cpu(), utils.to_reference(b), a.cpu().dtype)
 
 
 @pytest.mark.scatter_add
@@ -564,7 +562,7 @@ def test_prepared_plan_rechecks_index_stride(dtype):
     plan = module.prepare_index((x, src), {"dim": 1, "index": index}, [index])
     grad = torch.randn_like(x)
     first = plan([index], grad)
-    torch.testing.assert_close(first[1], torch.gather(grad, 1, index), atol=0, rtol=0)
+    utils.gems_assert_equal(first[1], utils.to_reference(torch.gather(grad, 1, index)))
     index.transpose_(0, 1)
     second = plan([index], grad)
-    torch.testing.assert_close(second[1], torch.gather(grad, 1, index), atol=0, rtol=0)
+    utils.gems_assert_equal(second[1], utils.to_reference(torch.gather(grad, 1, index)))
