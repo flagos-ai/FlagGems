@@ -26,7 +26,6 @@ except ImportError:
     driver = None
 
 from flag_gems.ops.baddbmm import compute_bias_grad as _fused_bias_grad
-from flag_gems.ops.baddbmm import matrix_gradients, matrix_plan
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as ext
@@ -810,14 +809,42 @@ def _fast_backward(ctx, fast, A, B, grad_output):
     return (gc_full[:n], ga, gb, None, None)
 
 
+def _chunked_bmm(lhs, rhs, scale):
+    batch, M, N = lhs.shape[0], lhs.shape[1], rhs.shape[2]
+    bias = torch.zeros((batch, M, N), dtype=lhs.dtype, device=lhs.device)
+    return _direct_baddbmm(lhs, rhs, bias, scale, 0.0)
+
+
+def _matrix_gradients_fallback(A, B, grad_output, alpha, need_a, need_b):
+    grad_A = None
+    grad_B = None
+    if need_a:
+        out_dtype = B.dtype
+        B_T = B.transpose(1, 2)
+        d_out = grad_output
+        if out_dtype in (torch.float16, torch.bfloat16):
+            B_T = B_T.to(torch.float32)
+            d_out = d_out.to(torch.float32)
+        grad_A = _chunked_bmm(d_out, B_T, alpha).to(out_dtype)
+    if need_b:
+        out_dtype = A.dtype
+        A_T = A.transpose(1, 2)
+        d_out = grad_output
+        if out_dtype in (torch.float16, torch.bfloat16):
+            A_T = A_T.to(torch.float32)
+            d_out = d_out.to(torch.float32)
+        grad_B = _chunked_bmm(A_T, d_out, alpha).to(out_dtype)
+    return grad_A, grad_B
+
+
 class BaddbmmFunction(torch.autograd.Function):
     """Vendor fused forward with a fused single-launch XPU backward.
 
     The forward stays on the vendor-tuned GEMM + epilogue kernel. The backward
     uses the fused `_baddbmm_bwd_kernel` fast path for the common contiguous
-    broadcast-bias layout (grad_A, grad_B and grad_bias in one launch) and keeps
-    the shared matrix-gradient kernel + row bias reduction for strided, hooked,
-    zero-size and other bias-layout inputs.
+    broadcast-bias layout (grad_A, grad_B and grad_bias in one launch) and
+    falls back to the vendor baddbmm kernel + row bias reduction for strided,
+    hooked, zero-size and other bias-layout inputs.
     """
 
     @staticmethod
@@ -833,12 +860,6 @@ class BaddbmmFunction(torch.autograd.Function):
         ctx.beta = beta
         ctx._fast = _fast_plan(A, B, bias, alpha, beta)
         ctx._fast_raw = None
-        # XPU miscompiles the shared kernel's in-kernel bias reduction (a 2-D
-        # axis-0 tl.sum) for bfloat16, so the matrix kernel only produces the
-        # two GEMM gradients and the bias is reduced separately in _bias_grad.
-        ctx.matrix_plan = matrix_plan(
-            A, B, ctx.needs_input_grad[1:3], alpha, beta, bias, False
-        )
 
     @staticmethod
     def backward(ctx, grad_output):
@@ -888,7 +909,14 @@ class BaddbmmFunction(torch.autograd.Function):
                 else None
             )
             return (grad_bias, grad_A, grad_B, None, None)
-        grad_A, grad_B, _ = matrix_gradients(ctx.matrix_plan, A, B, grad_output)
+        grad_A, grad_B = _matrix_gradients_fallback(
+            A,
+            B,
+            grad_output,
+            ctx.alpha,
+            ctx.needs_input_grad[1],
+            ctx.needs_input_grad[2],
+        )
         grad_bias = (
             _bias_grad(grad_output, ctx.beta, bias) if ctx.needs_input_grad[0] else None
         )

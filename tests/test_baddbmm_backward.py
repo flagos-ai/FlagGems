@@ -26,13 +26,15 @@ from . import accuracy_utils as utils
 def reference_tensors(inputs):
     """Independent leaf tensors carrying the same values as ``inputs``.
 
-    With ``--ref cpu`` the reference graph must live on the CPU. Kunlunxin's
-    native device ``baddbmm`` rejects zero-size GEMMs (cublas fc_batch
-    asserts), and its low-precision reductions round more than the
-    fp32-accumulating backward kernels, so a device graph is not a valid
-    reference there.
+    Kunlunxin's native device ``baddbmm`` rejects zero-size GEMMs (cublas
+    fc_batch asserts), and its device bf16 GEMM/bias path rounds with much
+    larger error than the fp32-accumulating kernels (so the device graph is
+    not a valid reference in either ``--ref cpu`` or the default device-ref
+    mode). Build the reference graph on the CPU from the same values; the
+    candidate still runs on the device with the original inputs. Other
+    vendors keep the original device-reference behavior.
     """
-    if utils.TO_CPU and flag_gems.vendor_name == "kunlunxin":
+    if flag_gems.vendor_name == "kunlunxin":
         return [x.detach().to("cpu").requires_grad_() for x in inputs]
     return [x.detach().clone().requires_grad_() for x in inputs]
 
