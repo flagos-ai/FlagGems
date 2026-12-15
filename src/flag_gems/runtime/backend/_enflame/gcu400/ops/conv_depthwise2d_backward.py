@@ -198,7 +198,7 @@ def conv_depthwise2d_backward(grad_output, self, weight, stride, padding, dilati
     Returns:
         (grad_input, grad_weight) with shapes [N, C, H, W] and [C, 1, KH, KW].
     """
-    logger.debug("GEMS_ENFLAME CONV_DEPTHWISE2D_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 CONV_DEPTHWISE2D_BACKWARD")
     go = grad_output.contiguous()
     x = self.contiguous()
     w = weight.contiguous()

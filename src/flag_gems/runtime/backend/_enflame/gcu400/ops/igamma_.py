@@ -206,7 +206,7 @@ def igamma_(self, other):
     Computes P(a, x) = γ(a, x) / Γ(a) where a=self and x=other.
     The result is stored in self (in-place operation).
     """
-    logger.debug("GEMS_ENFLAME IGAMMA_")
+    logger.debug("GEMS_ENFLAME_GCU400 IGAMMA_")
 
     if not isinstance(self, torch.Tensor):
         raise TypeError("igamma_ expects a torch.Tensor as the first argument")

@@ -367,7 +367,7 @@ def sort_mradix(x, out_shape, descending, out_vals=None, out_idx32=None):
     Returns the sorted values and the int32 row positions; the caller widens
     the positions to int64 (torch.sort's index dtype).
     """
-    logger.debug("GEMS_ENFLAME SORT_MRADIX")
+    logger.debug("GEMS_ENFLAME_GCU400 SORT_MRADIX")
 
     n_rows, n_cols = x.shape
     if out_vals is None:

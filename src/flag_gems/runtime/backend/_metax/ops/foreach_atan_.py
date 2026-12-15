@@ -57,10 +57,14 @@ mutually compatible, otherwise one launch per element.
 * Nothing is allocated, no copy, no staging: read + write of the same bytes.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 4096
 _MAX_DIMS = 8
@@ -410,6 +414,7 @@ def _launch_fused_tiny(group, k, n, tiles, dt, base=0):
 
 
 def foreach_atan_(self):
+    logger.debug("GEMS_METAX FOREACH_ATAN_")
     if not isinstance(self, (list, tuple)):
         raise TypeError("argument 'self' must be tuple of Tensors")
     k = len(self)
