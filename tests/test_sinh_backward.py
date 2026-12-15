@@ -23,7 +23,7 @@ from flag_gems.runtime import torch_device_fn
 
 from . import accuracy_utils as utils
 
-DTYPES = list(dict.fromkeys([*utils.FLOAT_DTYPES, torch.float64]))
+DTYPES = utils.ALL_FLOAT_DTYPES
 TOL = {
     torch.float16: (0.002, 0.0005),
     torch.bfloat16: (0.016, 0.003),
@@ -235,7 +235,7 @@ def test_pointwise_autograd(op, dtype, strided):
 
 
 OPS = ["sinh"]
-_test_sinh_prepared_DTYPES = list(dict.fromkeys([*utils.FLOAT_DTYPES, torch.float64]))
+_test_sinh_prepared_DTYPES = utils.ALL_FLOAT_DTYPES
 
 
 def _graph(op, dtype, variant):

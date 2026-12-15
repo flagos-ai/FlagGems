@@ -264,6 +264,7 @@ def sinh_kernel(x):
 
 
 def sinh(A):
+    logger.debug("GEMS SINH")
     return pointwise_autograd(A, _sinh_forward_impl)
 
 
@@ -274,8 +275,7 @@ def sinh_(A):
 
 
 def _sinh_forward_impl(A):
-    logger.debug("GEMS SINH")
     return sinh_kernel(A)
 
 
-__all__ = ["sinh", "sinh_backward"]
+__all__ = ["sinh", "sinh_", "sinh_backward"]
