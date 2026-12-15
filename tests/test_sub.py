@@ -105,10 +105,10 @@ def test_sub_inplace_rejects_unsafe_cast(other_kind):
     with pytest.raises(RuntimeError, match="can't be cast"):
         ref_inp.sub_(ref_other)
 
-    with pytest.raises(RuntimeError, match="can't be cast"):
+    with pytest.raises(RuntimeError, match="(?:can't|cannot) be cast"):
         flag_gems.sub_(inp, other)
 
-    assert torch.equal(inp, before)
+    utils.gems_assert_equal(inp, utils.to_reference(before))
     assert inp.dtype == torch.int64
 
 

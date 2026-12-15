@@ -389,7 +389,7 @@ def test_dynamic_function_with_predefined_out_rejects_unsafe_cast(
     with pytest.raises(RuntimeError, match="can't be cast"):
         add_func(x, y, out0=out)
 
-    utils.gems_assert_equal(out, before)
+    utils.gems_assert_equal(out, utils.to_reference(before))
 
 
 @pytest.mark.parametrize("use_block_pointer", USE_BLOCK_POINTER)
