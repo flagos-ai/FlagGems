@@ -198,7 +198,7 @@ def assert_tree(actual, expected, reduce_dim=1):
             torch.view_as_real(actual), torch.view_as_real(expected), reduce_dim
         )
     else:
-        torch.testing.assert_close(actual, expected)
+        utils.gems_assert_close(actual, utils.to_reference(expected), actual.dtype)
 
 
 def reference_inputs(op, case, differentiable):
@@ -284,12 +284,8 @@ def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False)
                 )
             for a, b in zip(actual_grad, expected_grad):
                 assert_tree(a, b, case.reduction_size)
-                torch.testing.assert_close(
-                    utils.to_reference(a),
-                    utils.to_reference(b),
-                    atol=0,
-                    rtol=0,
-                    equal_nan=True,
+                utils.gems_assert_equal(
+                    utils.to_reference(a), utils.to_reference(b), equal_nan=True
                 )
         else:
             with recorder if record else torch.no_grad():
@@ -442,7 +438,7 @@ def test_tensor_parameter_dtype_and_zero_derivative(dtype, shape, kind):
     [
         (torch.float16, torch.float32),
         (torch.bfloat16, torch.float32),
-        (torch.float32, torch.float64),
+        *([(torch.float32, torch.float64)] if utils.fp64_is_supported else []),
     ],
 )
 def test_mixed_tensor_parameter_output_dtype(mean_dtype, std_dtype):
@@ -467,14 +463,14 @@ def test_zero_derivatives_are_fresh_and_outputs_do_not_alias(upstream):
     a, b = torch.autograd.grad(
         y, (mean, std), torch.full_like(y, upstream), retain_graph=True
     )
-    torch.testing.assert_close(a, torch.zeros_like(a), atol=0, rtol=0)
-    torch.testing.assert_close(b, torch.zeros_like(b), atol=0, rtol=0)
+    utils.gems_assert_equal(a, utils.to_reference(torch.zeros_like(a)))
+    utils.gems_assert_equal(b, utils.to_reference(torch.zeros_like(b)))
     assert a.data_ptr() != b.data_ptr()
     a[(0,) * a.ndim] = 7
     assert b[(0,) * b.ndim].item() == 0
     c, d = torch.autograd.grad(y, (mean, std), torch.ones_like(y))
-    torch.testing.assert_close(c, torch.zeros_like(c), atol=0, rtol=0)
-    torch.testing.assert_close(d, torch.zeros_like(d), atol=0, rtol=0)
+    utils.gems_assert_equal(c, utils.to_reference(torch.zeros_like(c)))
+    utils.gems_assert_equal(d, utils.to_reference(torch.zeros_like(d)))
     assert c.data_ptr() != a.data_ptr()
 
 
@@ -522,12 +518,12 @@ def test_zero_gradients_have_dense_writable_storage(dtype, shape, kind):
     for g in first:
         assert g.is_contiguous()
         assert g.untyped_storage().nbytes() == g.numel() * g.element_size()
-        torch.testing.assert_close(g, torch.zeros_like(g), atol=0, rtol=0)
+        utils.gems_assert_equal(g, utils.to_reference(torch.zeros_like(g)))
         g.add_(1)
-        torch.testing.assert_close(g, torch.ones_like(g), atol=0, rtol=0)
+        utils.gems_assert_equal(g, utils.to_reference(torch.ones_like(g)))
     second = torch.autograd.grad(y, inputs, torch.ones_like(y))
     for g in second:
-        torch.testing.assert_close(g, torch.zeros_like(g), atol=0, rtol=0)
+        utils.gems_assert_equal(g, utils.to_reference(torch.zeros_like(g)))
     if len(first) == 2 and first[0].numel():
         assert first[0].data_ptr() != first[1].data_ptr()
 
@@ -571,4 +567,4 @@ def test_zero_gradients_on_active_backend_stream():
         g = torch.autograd.grad(y, x, torch.ones_like(y))[0]
         g.add_(1)
     torch_device_fn.current_stream().wait_stream(stream)
-    torch.testing.assert_close(g, torch.ones_like(g), atol=0, rtol=0)
+    utils.gems_assert_equal(g, utils.to_reference(torch.ones_like(g)))
