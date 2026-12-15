@@ -29,5 +29,5 @@ def logical_and_func(x, y):
 
 
 def logical_and(A, B):
-    logger.debug("GEMS_ENFLAME LOGICAL_AND")
+    logger.debug("GEMS_ENFLAME_GCU300 LOGICAL_AND")
     return logical_and_func(A, B)

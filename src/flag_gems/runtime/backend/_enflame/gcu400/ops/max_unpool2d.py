@@ -158,7 +158,7 @@ def _max_unpool2d_forward(
 class MaxUnpool2dFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, pooled, indices, output_size):
-        logger.debug("GEMS_ENFLAME MAX_UNPOOL2D FORWARD")
+        logger.debug("GEMS_ENFLAME_GCU400 MAX_UNPOOL2D FORWARD")
 
         output = _max_unpool2d_forward(pooled, indices, output_size)
         ctx.save_for_backward(indices)
@@ -168,7 +168,7 @@ class MaxUnpool2dFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        logger.debug("GEMS_ENFLAME MAX_UNPOOL2D BACKWARD")
+        logger.debug("GEMS_ENFLAME_GCU400 MAX_UNPOOL2D BACKWARD")
 
         (indices,) = ctx.saved_tensors
         grad_pooled = None
@@ -180,7 +180,7 @@ class MaxUnpool2dFunction(torch.autograd.Function):
 
 
 def max_unpool2d(pooled: torch.Tensor, indices: torch.Tensor, output_size: list):
-    logger.debug("GEMS_ENFLAME MAX_UNPOOL2D")
+    logger.debug("GEMS_ENFLAME_GCU400 MAX_UNPOOL2D")
 
     # 3D (unbatched) inputs share the batched kernel through an unsqueeze; the
     # autograd dispatch below must see the batched form so the saved shape and
@@ -292,7 +292,7 @@ def _max_unpool2d_backward_impl(grad_output, indices, pooled_shape):
 
 def max_unpool2d_backward(grad_output, self, indices, output_size=None):
     """Gradient of ``max_unpool2d`` with respect to its pooled input."""
-    logger.debug("GEMS_ENFLAME MAX_UNPOOL2D BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 MAX_UNPOOL2D BACKWARD")
 
     if grad_output.dim() not in (3, 4):
         raise ValueError(
