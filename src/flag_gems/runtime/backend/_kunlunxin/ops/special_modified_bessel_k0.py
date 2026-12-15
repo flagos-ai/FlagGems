@@ -1,6 +1,10 @@
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # Modified Bessel function K0, elementwise.
 #
@@ -237,6 +241,7 @@ def _k0_grid(n):
 
 # --- backend entry point ---------------------------------------------------
 def special_modified_bessel_k0(A, out=None):
+    logger.debug("GEMS_KUNLUNXIN SPECIAL_MODIFIED_BESSEL_K0")
     return run(A, out)
 
 

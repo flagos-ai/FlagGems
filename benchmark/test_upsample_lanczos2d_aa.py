@@ -16,10 +16,6 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.upsample_lanczos2d_aa import (
-    _upsample_lanczos2d_aa_out,
-    _upsample_lanczos2d_aa_vec,
-)
 
 from . import base, consts
 
@@ -134,7 +130,7 @@ def test_upsample_lanczos2d_aa_out():
         input_fn=_input_fn_out,
         op_name="upsample_lanczos2d_aa_out",
         torch_op=_composite_reference_out,
-        gems_op=_upsample_lanczos2d_aa_out,
+        gems_op=flag_gems._upsample_lanczos2d_aa_out,
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()
@@ -151,7 +147,7 @@ def test_upsample_lanczos2d_aa_vec():
         input_fn=_input_fn_vec,
         op_name="upsample_lanczos2d_aa_vec",
         torch_op=_composite_reference_vec,
-        gems_op=_upsample_lanczos2d_aa_vec,
+        gems_op=flag_gems._upsample_lanczos2d_aa_vec,
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()
