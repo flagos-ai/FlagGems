@@ -7,13 +7,17 @@ Lightweight, incremental rule checks for FlagGems PRs. These checks validate ope
 ```
 rule-check.yaml (GitHub Actions workflow)
 └── derive-changed-operators (git diff → operator IDs)
+    ├── pre-commit / code style     [blocking]  changed files on PR, all files on push
     ├── check-operators-yaml       [blocking]  schema + duplicate ID
     ├── check-init-exports         [blocking]  __all__ + registry
+    ├── check-exported-symbols     [blocking]  __all__ names must be ids in operator yaml (incl. unrecognized_operators.yaml)
+    ├── check-backend-imports      [blocking]  vendor backends' imports against shared code
+    ├── check-direct-ops-imports   [blocking]  tests/benchmarks dispatch via flag_gems.<name>
     ├── check-kernelgen-tests      [blocking]  use_gems() prohibition
     ├── check-operator-markers     [blocking]  test file + marker
     ├── check-aten-operators       [blocking]  aten name format
     ├── check-no-torch-fallback    [blocking]  no torch compute calls on added lines
-    ├── check-api-logs             [warning]   logger.debug convention
+    ├── check-api-logs             [blocking]  logger.debug convention
     └── check-benchmark-coverage   [warning]   benchmark file existence
 ```
 
@@ -84,11 +88,24 @@ pre-commit install
 - Operators with `aten` label must have a non-empty `for` field
 - Each aten name must match the pattern: `aten::<name>.<overload>` or `aten::<name>`
 
-### check_api_logs.py (warning)
+### check_backend_imports.py (blocking)
+
+- Runs on every PR, not only operator changes
+- Detects when a rename or removal in `utils/`, `runtime/`, or `ops/` would break a vendor backend that imports the changed symbol
+- Compares the current import surface against `tools/ci_checks/backend_imports_baseline.txt`
+
+### check_direct_ops_imports.py (blocking)
+
+- Tests and benchmarks must reach dispatchable ops via `flag_gems.<name>` so vendor overrides are not bypassed
+- Flags any direct import of `flag_gems.ops.*` in `tests/` or `benchmark/`
+- Opt out per line with `# noqa: flag_gems_dispatch`
+
+### check_api_logs.py (blocking)
 
 - Source file should have `import logging` + `logger = logging.getLogger(__name__)`
 - Public functions should call `logger.debug("GEMS <OP_NAME>")`
 - Triton kernels (`@triton.jit`, `@pointwise_dynamic`) are automatically skipped
+- Only functions named after an id in `conf/operators.yaml` or `conf/deprecated_operators.yaml` and touched by the PR are checked
 
 ### check_performance_reference.py (warning)
 

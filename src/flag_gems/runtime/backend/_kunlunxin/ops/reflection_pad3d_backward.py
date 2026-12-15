@@ -158,7 +158,7 @@ def reflection_pad3d_backward(grad_output, self, padding):
         padding: int or sequence of pad pairs following ``torch.nn.functional.pad``
             (W pair first, then H, then D).
     """
-    logger.debug("GEMS REFLECTION_PAD3D_BACKWARD")
+    logger.debug("GEMS_KUNLUNXIN REFLECTION_PAD3D_BACKWARD")
     with torch_device_fn.device(grad_output.device):
         if self.dim() < 4:
             raise ValueError("input must have at least 4 dimensions")

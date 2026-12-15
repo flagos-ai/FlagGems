@@ -219,14 +219,14 @@ def _hypot_forward(a: torch.Tensor, b: torch.Tensor):
 
 
 def hypot(a: torch.Tensor, b: torch.Tensor):
-    logger.debug("GEMS_ENFLAME HYPOT")
+    logger.debug("GEMS_ENFLAME_GCU400 HYPOT")
     if torch.is_grad_enabled() and (a.requires_grad or b.requires_grad):
         return _HypotAutograd.apply(a, b)
     return _hypot_forward(a, b)
 
 
 def hypot_out(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor):
-    logger.debug("GEMS_ENFLAME HYPOT_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 HYPOT_OUT")
     if out.dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
         raise ValueError(f"Unsupported out dtype for hypot_out: {out.dtype}")
 

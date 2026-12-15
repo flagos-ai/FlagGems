@@ -119,6 +119,7 @@ _TINY_N = 1 << 16
 
 
 def erfinv(x):
+    logger.debug("GEMS_METAX ERFINV")
     out = torch.empty_like(x)
     n = x.numel()
     if x.dtype == torch.float64:
