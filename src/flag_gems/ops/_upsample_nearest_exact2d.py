@@ -137,12 +137,18 @@ def _launch_upsample_nearest_exact2d_kernel(input, out, output_size=None, scale=
     N, C, IH, IW = input.shape
     OH, OW = out.shape[-2:]
 
-    # Fixed tile size covers one output pixel row segment per program.
-    BLOCK_SIZE = 256
+    # One tile covers one output pixel row segment per program. Backends cap
+    # the *product* of the grid dimensions (65535 on Ascend), so widen the
+    # pixel tile until pixels_grid * nc_grid fits under that cap.
     total_threads = OH * OW
+    nc_grid = triton.cdiv(N * C, 4)
+    pixel_grid_cap = max(1, 65535 // nc_grid)
+    BLOCK_SIZE = max(
+        256, triton.next_power_of_2(triton.cdiv(total_threads, pixel_grid_cap))
+    )
     grid = (
         triton.cdiv(total_threads, BLOCK_SIZE),
-        triton.cdiv(N * C, 4),
+        nc_grid,
     )
 
     use_scales = scale is not None and output_size is None
