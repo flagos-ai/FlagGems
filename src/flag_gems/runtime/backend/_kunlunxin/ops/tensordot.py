@@ -150,7 +150,7 @@ def _tensordot_impl(self, other, dims_self, dims_other):
 class TensordotFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, self, other, dims_self, dims_other):
-        logger.debug("GEMS TENSORDOT_FORWARD")
+        logger.debug("GEMS_KUNLUNXIN TENSORDOT_FORWARD")
 
         dims_self_n, dims_other_n, _, _ = _resolve_contraction(
             self, other, dims_self, dims_other
@@ -163,7 +163,7 @@ class TensordotFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        logger.debug("GEMS TENSORDOT_BACKWARD")
+        logger.debug("GEMS_KUNLUNXIN TENSORDOT_BACKWARD")
 
         self, other = ctx.saved_tensors
         dims_self = ctx.dims_self
@@ -216,5 +216,5 @@ class TensordotFunction(torch.autograd.Function):
 
 
 def tensordot(self, other, dims_self, dims_other):
-    logger.debug("GEMS TENSORDOT")
+    logger.debug("GEMS_KUNLUNXIN TENSORDOT")
     return TensordotFunction.apply(self, other, dims_self, dims_other)

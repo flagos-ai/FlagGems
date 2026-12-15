@@ -285,7 +285,7 @@ def test_tensordot_unsupported_dtypes():
 
     # FP64 should be rejected when the device does not support it
     if not utils.fp64_is_supported:
-        if flag_gems.vendor_name == "kunlunxin" and utils.TO_CPU:
+        if flag_gems.vendor_name == "kunlunxin":
             # XMLIR silently narrows device float64 tensor requests to
             # float32 on kunlunxin, so construct the float64 operands on CPU
             # to preserve their dtype and still exercise the unsupported-dtype
