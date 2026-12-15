@@ -31,11 +31,15 @@ Strategy
   layout is byte-identical (False/True == 0/1).
 """
 
+import logging
+
 import torch
 import torch_npu  # noqa: F401  (must be imported before triton on this backend)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # --------------------------------------------------------------------------
 # integer / bool dtype gate (mirrors torch.bitwise_and)
@@ -322,6 +326,7 @@ def _launch_generic(a, b, out, vec):
 
 
 def bitwise_and_tensor(A, B):
+    logger.debug("GEMS_ASCEND BITWISE_AND_TENSOR")
     if not isinstance(A, torch.Tensor):
         A = torch.as_tensor(A)
     if not isinstance(B, torch.Tensor):
