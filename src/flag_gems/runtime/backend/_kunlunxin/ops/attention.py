@@ -1307,45 +1307,39 @@ def efficient_attention_backward(
     shared_storage_dqdkdv=False,
 ):
     """Kunlunxin implementation of ATen's dense efficient-attention backward."""
+    assert bias is None and not bias_requires_grad, "attention bias is unsupported"
     assert dropout_p == 0.0, "dropout is unsupported"
-    assert (cu_seqlens_q is None or cu_seqlens_q.numel() == 0) and (
-        cu_seqlens_k is None or cu_seqlens_k.numel() == 0
+    assert (
+        cu_seqlens_q is None and cu_seqlens_k is None
     ), "varlen attention is unsupported"
     assert num_splits_key is None, "split-key attention is unsupported"
+    assert window_size is None, "windowed attention is unsupported"
     assert not shared_storage_dqdkdv, "shared gradient storage is unsupported"
 
     if custom_mask_type == 0:
-        is_causal, wl, wr = False, -1, -1
-    elif custom_mask_type == 1:
-        is_causal, wl, wr = True, -1, -1
-    elif custom_mask_type == 2:
         is_causal = False
-        wl = 0
-        wr = max_seqlen_q + max_seqlen_k + 1
+    elif custom_mask_type == 1:
+        is_causal = True
     else:
         raise ValueError(f"unsupported custom_mask_type: {custom_mask_type}")
-    if window_size is not None and window_size >= 0:
-        wl = wr = window_size
-
-    from .flash_attention_backward import _dense_backward_compose
 
     q_len = query.shape[1]
-    lse = logsumexp[:, :, :q_len].contiguous()
-    need_dbias = bool(bias_requires_grad and bias is not None)
-    return _dense_backward_compose(
-        grad_out_,
-        query,
-        key,
-        value,
-        out,
-        lse,
-        scale=scale,
-        is_causal=is_causal,
-        causal_top_left=True,
-        attn_bias=bias,
-        need_dbias=need_dbias,
-        window_size_left=wl,
-        window_size_right=wr,
+    sm_scale = 1.0 / math.sqrt(query.shape[-1]) if scale is None else scale
+    d_query, d_key, d_value = _staged_attention_backward(
+        grad_out_.permute(0, 2, 1, 3).contiguous(),
+        query.permute(0, 2, 1, 3).contiguous(),
+        key.permute(0, 2, 1, 3).contiguous(),
+        value.permute(0, 2, 1, 3).contiguous(),
+        out.permute(0, 2, 1, 3).contiguous(),
+        logsumexp[:, :, :q_len].contiguous(),
+        sm_scale,
+        is_causal,
+    )
+    return (
+        d_query.permute(0, 2, 1, 3).contiguous(),
+        d_key.permute(0, 2, 1, 3).contiguous(),
+        d_value.permute(0, 2, 1, 3).contiguous(),
+        None,
     )
 
 
@@ -1793,40 +1787,32 @@ def scaled_dot_product_efficient_attention_backward(
         raise NotImplementedError(
             "Kunlunxin efficient attention backward does not support dropout"
         )
+    if attn_bias is not None or need_dbias:
+        raise NotImplementedError(
+            "Kunlunxin efficient attention backward does not support attention bias"
+        )
 
-    from .flash_attention_backward import _dense_backward_compose
-
-    q_len = query.shape[2]
-    lse = logsumexp[:, :, :q_len].contiguous()
-    grad_out_bshd = grad_out.permute(0, 2, 1, 3).contiguous()
-    query_bshd = query.permute(0, 2, 1, 3).contiguous()
-    key_bshd = key.permute(0, 2, 1, 3).contiguous()
-    value_bshd = value.permute(0, 2, 1, 3).contiguous()
-    out_bshd = out.permute(0, 2, 1, 3).contiguous()
-    dbias_needed = bool(need_dbias and attn_bias is not None)
-    dq, dk, dv, dbias = _dense_backward_compose(
-        grad_out_bshd,
-        query_bshd,
-        key_bshd,
-        value_bshd,
-        out_bshd,
-        lse,
+    # The native efficient-attention LSE is already in the primitive's BHS layout.
+    logsumexp_base2 = logsumexp.contiguous()
+    dq, dk, dv = scaled_dot_product_attention_backward(
+        grad_out.contiguous(),
+        query.contiguous(),
+        key.contiguous(),
+        value.contiguous(),
+        out.contiguous(),
+        logsumexp_base2,
+        dropout_p=dropout_p,
+        is_causal=is_causal,
         scale=scale,
-        is_causal=bool(is_causal),
-        causal_top_left=True,
-        attn_bias=attn_bias,
-        need_dbias=dbias_needed,
     )
-    dq = dq.permute(0, 2, 1, 3).contiguous()
-    dk = dk.permute(0, 2, 1, 3).contiguous()
-    dv = dv.permute(0, 2, 1, 3).contiguous()
+    dbias = None
     if not need_dq:
         dq = torch.zeros_like(query)
     if not need_dk:
         dk = torch.zeros_like(key)
     if not need_dv:
         dv = torch.zeros_like(value)
-    if not dbias_needed:
+    if not need_dbias:
         dbias = None
     return dq, dk, dv, dbias
 
