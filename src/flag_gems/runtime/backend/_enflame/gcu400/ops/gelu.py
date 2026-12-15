@@ -311,14 +311,14 @@ def _launch_forward(inp, out, approximate):
 
 
 def gelu(self, *, approximate="none"):
-    logger.debug("GEMS_ENFLAME GELU")
+    logger.debug("GEMS_ENFLAME_GCU400 GELU")
     inp = self if self.is_contiguous() else self.contiguous()
     out = torch.empty_like(inp)
     return _launch_forward(inp, out, approximate)
 
 
 def gelu_(A, *, approximate="none"):
-    logger.debug("GEMS_ENFLAME GELU_")
+    logger.debug("GEMS_ENFLAME_GCU400 GELU_")
     if not A.is_contiguous():
         A.copy_(gelu(A, approximate=approximate))
         return A
@@ -326,7 +326,7 @@ def gelu_(A, *, approximate="none"):
 
 
 def gelu_backward(grad_output, self, *, approximate="none"):
-    logger.debug("GEMS_ENFLAME GELU_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 GELU_BACKWARD")
     dy = grad_output if grad_output.is_contiguous() else grad_output.contiguous()
     inp = self if self.is_contiguous() else self.contiguous()
     out = torch.empty_like(dy)

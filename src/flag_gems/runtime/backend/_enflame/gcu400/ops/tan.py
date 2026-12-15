@@ -69,7 +69,7 @@ def _launch(inp, out):
 
 
 def tan(A):
-    logger.debug("GEMS_ENFLAME TAN")
+    logger.debug("GEMS_ENFLAME_GCU400 TAN")
     inp = A if A.is_contiguous() else A.contiguous()
     out = torch.empty_like(inp)
     _launch(inp, out)
@@ -77,7 +77,7 @@ def tan(A):
 
 
 def tan_(A):
-    logger.debug("GEMS_ENFLAME TAN_")
+    logger.debug("GEMS_ENFLAME_GCU400 TAN_")
     if not A.is_contiguous():
         A.copy_(tan(A))
         return A

@@ -294,13 +294,54 @@ def round_func(input, decimals=0):
     return output
 
 
+@triton.jit
+def round_backward_kernel(grad_input, n_elements, BLOCK_SIZE: tl.constexpr):
+    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < n_elements
+    tl.store(grad_input + offsets, 0.0, mask=mask)
+
+
+def round_backward(grad):
+    """Return the zero derivative of round with one Triton launch."""
+    logger.debug("GEMS_ENFLAME_GCU400 ROUND_BACKWARD")
+    grad_input = torch.empty(
+        grad.shape,
+        dtype=grad.dtype,
+        device=grad.device,
+    )
+    n_elements = grad.numel()
+    if n_elements == 0:
+        return grad_input
+
+    block_size = 1024
+    with torch_device_fn.device(grad.device):
+        round_backward_kernel[(triton.cdiv(n_elements, block_size),)](
+            grad_input,
+            n_elements,
+            BLOCK_SIZE=block_size,
+        )
+    return grad_input
+
+
+class RoundAutogradFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, input, decimals):
+        return round_func(input, decimals=decimals)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return round_backward(grad_output), None
+
+
 def round(input, decimals=0):
-    logger.debug("GEMS_ENFLAME ROUND")
+    logger.debug("GEMS_ENFLAME_GCU400 ROUND")
+    if torch.is_grad_enabled() and input.requires_grad:
+        return RoundAutogradFunction.apply(input, decimals)
     return round_func(input, decimals=decimals)
 
 
 def round_out(input, *, decimals=0, out=None):
-    logger.debug("GEMS_ENFLAME ROUND_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 ROUND_OUT")
     if out is None:
         return round_func(input, decimals=decimals)
     if not isinstance(input, torch.Tensor):
@@ -322,7 +363,7 @@ def round_out(input, *, decimals=0, out=None):
 
 
 def round_(input, *, decimals=0):
-    logger.debug("GEMS_ENFLAME ROUND_")
+    logger.debug("GEMS_ENFLAME_GCU400 ROUND_")
     if not isinstance(input, torch.Tensor):
         raise TypeError("round expects a torch.Tensor.")
     if input.is_complex():

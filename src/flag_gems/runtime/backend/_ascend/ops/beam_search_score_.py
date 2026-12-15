@@ -54,11 +54,15 @@ target toolchain does not support the TLE path for the access.
 dialect for this module.
 """
 
+import logging
+
 import torch
 import torch_npu  # noqa: F401  (must precede triton in this environment)
 import triton
 import triton.experimental.tle as tle  # noqa: F401  (enables the TLE dialect)
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _TILE_BYTES = 32768  # elements-per-tile budget, in bytes (the UB maximum)
 _MIN_FAST_TPB = 512  # elems; keeps the tile >= 1 KB (fp16) / 2 KB (fp32)
@@ -161,6 +165,7 @@ def _vec_cores(device):
 
 
 def beam_search_score_(log_probs, beam_scores):
+    logger.debug("GEMS_ASCEND BEAM_SEARCH_SCORE_")
     if beam_scores.dim() == 2 and beam_scores.shape[-1] == 1:
         beam_scores = beam_scores.squeeze(-1)
 
