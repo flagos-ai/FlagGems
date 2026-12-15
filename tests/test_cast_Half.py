@@ -35,14 +35,18 @@ DTYPES = [
 
 TARGET = torch.float16
 
-# The complex cases compare against the native ``aten::_cast_Half`` reference,
-# which on the enflame backend redispatches into a complex copy the runtime
-# reports as unsupported (TOPSATEN_STATUS_NOT_SUPPORT, and a hard abort for
-# complex128).  The reference itself cannot run there, so those cases are
-# skipped for the enflame vendor only.
+# The complex cases compare against the native ``aten::_cast_Half`` reference.
+# On enflame the reference redispatches into a complex copy the runtime reports
+# as unsupported (TOPSATEN_STATUS_NOT_SUPPORT, and a hard abort for complex128).
+# On kunlunxin the device-side eager copy of a complex tensor is not
+# implemented (copy_kernel / xdnn cast), so those cases are skipped there in
+# device-reference mode only; under ``--ref cpu`` the reference runs on the CPU
+# and the complex cases still validate the candidate.
 _SKIP_COMPLEX = pytest.mark.skipif(
-    not utils.complex_is_supported or flag_gems.vendor_name == "enflame",
-    reason="backend cannot run the native complex _cast_Half reference",
+    not utils.complex_is_supported
+    or flag_gems.vendor_name == "enflame"
+    or (flag_gems.vendor_name == "kunlunxin" and not utils.TO_CPU),
+    reason="backend cannot run the native complex _cast_Half reference on device",
 )
 
 
