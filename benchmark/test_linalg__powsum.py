@@ -41,6 +41,16 @@ class LinalgPowsumBenchmark(base.Benchmark):
     CORE_SHAPES = [(1024,), (256, 256), (1024, 1024), (64, 512, 256)]
     COMPREHENSIVE_SHAPES = [(2048, 2048), (128, 1024, 512)]
 
+    def record_shapes(self, inp, ord, dim, keepdim):
+        key = [*inp.shape, ord]
+        return {
+            "shape": list(inp.shape),
+            "ord": ord,
+            "dim": dim,
+            "keepdim": keepdim,
+            "baseline_key": key,
+        }
+
     def __init__(self, *args, ord, **kwargs):
         super().__init__(*args, **kwargs)
         self.ord = ord
