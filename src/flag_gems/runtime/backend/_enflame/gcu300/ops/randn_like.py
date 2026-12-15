@@ -28,7 +28,7 @@ UNROLL = 4
 def randn_like(
     x, *, dtype=None, layout=None, device=None, pin_memory=None, memory_format=None
 ):
-    logger.debug("GEMS_ENFLAME RANDN_LIKE")
+    logger.debug("GEMS_ENFLAME_GCU300 RANDN_LIKE")
     if device is None:
         device = x.device.index
     if dtype is None:

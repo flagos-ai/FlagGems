@@ -150,7 +150,7 @@ def baddbmm_kernel(
 class BaddbmmFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, bias, A, B, beta, alpha):
-        logger.debug("GEMS_ENFLAME BADDBMM_FORWARD")
+        logger.debug("GEMS_ENFLAME_GCU300 BADDBMM_FORWARD")
 
         ctx.save_for_backward(A, B, bias)
         ctx.alpha = alpha
@@ -191,7 +191,7 @@ class BaddbmmFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        logger.debug("GEMS_ENFLAME BADDBMM_BACKWARD")
+        logger.debug("GEMS_ENFLAME_GCU300 BADDBMM_BACKWARD")
         A, B, bias = ctx.saved_tensors
 
         grad_A = None
@@ -257,6 +257,7 @@ def compute_B_grad(A, d_output, alpha):
 
 
 def baddbmm(bias, A, B, beta=1.0, alpha=1.0):
+    logger.debug("GEMS_ENFLAME_GCU300 BADDBMM")
     return BaddbmmFunction.apply(
         bias.contiguous(),
         A.contiguous(),
