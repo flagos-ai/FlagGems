@@ -20,7 +20,7 @@ import os
 import statistics
 from dataclasses import asdict, dataclass, replace
 from functools import cache, lru_cache
-from math import inf, isfinite, prod
+from math import gcd, inf, isfinite, prod
 
 import torch
 import triton
@@ -1829,7 +1829,12 @@ def _launch_mm_splitk(a, b, c, *, symmetric_async=False, launch_key=None):
                     post_meta,
                     2,
                 )
-        if launch_key is not None and not torch.cuda.is_current_stream_capturing():
+        if (
+            launch_key is not None
+            and not _mm_splitk_partial.fn._flagtune_provisional_launch
+            and (not needs_post or not _mm_splitk_post.fn._flagtune_provisional_launch)
+            and not torch.cuda.is_current_stream_capturing()
+        ):
             bound = bind_gemm_launch(
                 _mm_splitk_partial, partial, grid(meta), args, options, meta, 4
             )
@@ -3244,14 +3249,17 @@ def _launch_mv_candidate(inp, vec, out, candidate):
 def _measure_mv_family(inp, vec, out, ordinary_with_output, candidates):
     ordinary_with_output(out)
     available = [0]
+    cacheable = True
     for index, candidate in enumerate(candidates, 1):
         result, _ = try_gemm_candidate(_launch_mv_candidate, inp, vec, out, candidate)
         if result is GemmCandidateResult.SUCCESS:
             available.append(index)
+        cacheable &= result is not GemmCandidateResult.OUT_OF_MEMORY
     if len(available) == 1:
-        return GemmChoice(0)
+        return GemmChoice(0, cacheable=cacheable)
 
     def compare(bench, indices):
+        nonlocal cacheable
         samples = {index: [] for index in indices}
         for repeat in range(3):
             for index in indices if repeat % 2 == 0 else reversed(indices):
@@ -3264,13 +3272,11 @@ def _measure_mv_family(inp, vec, out, ordinary_with_output, candidates):
                         ordinary_with_output(output)
                     return output
 
-                samples[index].append(
-                    benchmark_gemm_candidate(
-                        bench,
-                        fresh_output,
-                        optional=index != 0,
-                    )
+                elapsed, complete = benchmark_gemm_candidate(
+                    bench, fresh_output, optional=index != 0
                 )
+                samples[index].append(elapsed)
+                cacheable &= complete
         return {
             index: statistics.median(x) if all(map(isfinite, x)) else inf
             for index, x in samples.items()
@@ -3292,7 +3298,7 @@ def _measure_mv_family(inp, vec, out, ordinary_with_output, candidates):
     logger.debug(
         "Hygon MV family=%s screening=%s allocating=%s ms", choice, screened, medians
     )
-    return GemmChoice(choice, candidates)
+    return GemmChoice(choice, candidates, cacheable=cacheable)
 
 
 def _measure_eligible_mv(inp, vec, out, ordinary_with_output, expanded):
@@ -3301,7 +3307,11 @@ def _measure_eligible_mv(inp, vec, out, ordinary_with_output, expanded):
         candidates += _mv_splitk_candidates(inp, vec, out)
     if not candidates:
         return GemmChoice(0)
-    return _measure_mv_family(inp, vec, out, ordinary_with_output, candidates)
+    choice = _measure_mv_family(inp, vec, out, ordinary_with_output, candidates)
+    return replace(
+        choice,
+        cacheable=choice.cacheable and not mv_kernel.fn._flagtune_provisional_launch,
+    )
 
 
 def try_mv_mmac(inp, vec, out, ordinary_with_output, *, tuning_key, expanded=False):
@@ -3540,23 +3550,23 @@ def _measure_mm_family(
         for candidate in candidates
     )
     available = [0]
+    cacheable = True
     for index, call in enumerate(calls[1:], 1):
         result, _ = try_gemm_candidate(call)
         if result is GemmCandidateResult.SUCCESS:
             available.append(index)
+        cacheable &= result is not GemmCandidateResult.OUT_OF_MEMORY
     samples = tuple([] for _ in calls)
     for repeat in range(3):
         order = available
         if repeat % 2:
             order = reversed(order)
         for index in order:
-            samples[index].append(
-                benchmark_gemm_candidate(
-                    screen,
-                    calls[index],
-                    optional=index != 0,
-                )
+            elapsed, complete = benchmark_gemm_candidate(
+                screen, calls[index], optional=index != 0
             )
+            samples[index].append(elapsed)
+            cacheable &= complete
     medians = tuple(
         statistics.median(x) if x and all(map(isfinite, x)) else inf for x in samples
     )
@@ -3584,13 +3594,11 @@ def _measure_mm_family(
                         ordinary_with_output(output)
                     return output
 
-                refined_samples[index].append(
-                    benchmark_gemm_candidate(
-                        refine,
-                        fresh_output,
-                        optional=index != 0,
-                    )
+                elapsed, complete = benchmark_gemm_candidate(
+                    refine, fresh_output, optional=index != 0
                 )
+                refined_samples[index].append(elapsed)
+                cacheable &= complete
         refined = {
             i: statistics.median(x) if all(map(isfinite, x)) else inf
             for i, x in refined_samples.items()
@@ -3602,7 +3610,7 @@ def _measure_mm_family(
     logger.debug(
         "Hygon MM family=%s screening=%s allocating=%s ms", label, medians, refined
     )
-    return GemmChoice(choice, candidates)
+    return GemmChoice(choice, candidates, cacheable=cacheable)
 
 
 @dataclass(frozen=True)
@@ -3627,8 +3635,15 @@ def _measure_mm_launch(a, b, c):
         tuner._flagtune_mode == runtime.TuningMode.EXPANDED,
     )
     if choice is None:
-        return _MMChoice(0, splitk=splitk)
-    return _MMChoice(choice.index, choice.candidates, splitk)
+        return _MMChoice(
+            0, splitk=splitk, cacheable=not tuner._flagtune_provisional_launch
+        )
+    return _MMChoice(
+        choice.index,
+        choice.candidates,
+        splitk,
+        cacheable=choice.cacheable and not tuner._flagtune_provisional_launch,
+    )
 
 
 def _mm_launch_key(a, b, c, fresh_output):
@@ -3708,18 +3723,23 @@ def get_higher_dtype(a, b):
             return a
 
 
+def _mm_shape(a, b):
+    if a.ndim != 2 or b.ndim != 2 or a.shape[1] != b.shape[0]:
+        raise RuntimeError("mm expects two matrices with compatible dimensions")
+    if a.device != b.device:
+        raise RuntimeError("mm expects both matrices on the same device")
+    return a.shape[0], b.shape[1], a.shape[1]
+
+
 def mm(a, b):
     logger.debug("GEMS_HYGON MM")
+    M, N, K = _mm_shape(a, b)
     device = a.device
     # handle non-contiguous inputs if necessary
     if a.stride(0) > 1 and a.stride(1) > 1:
         a = a.contiguous()
     if b.stride(0) > 1 and b.stride(1) > 1:
         b = b.contiguous()
-    # checks constraints
-    assert a.shape[1] == b.shape[0], "incompatible dimensions"
-    M, K = a.shape
-    _, N = b.shape
     # allocates output
     c_dtype = get_higher_dtype(a.dtype, b.dtype)
     if M == 0 or N == 0 or K == 0:
@@ -3773,7 +3793,8 @@ def _dispatch_hygon_mm(a, b, c, *, fresh_output=False):
         launch(a, b, c)
         return
     bind = (
-        HAS_FULL_LAUNCH_ARGUMENTS
+        choice.cacheable
+        and HAS_FULL_LAUNCH_ARGUMENTS
         and not triton.knobs.autotuning.adjust_block_size
         and runtime.resolve_tuning_mode("mm") == runtime.TuningMode.DEFAULT
         and type(a) is type(b) is type(c) is torch.Tensor
@@ -3860,7 +3881,7 @@ def _launch_ordinary_mm(a, b, c, *, launch_key=None):
             c.stride(1),
         )
         options = dict(
-            IS_FP64=a.dtype == torch.float64,
+            IS_FP64=c.dtype == torch.float64,
             MASK_EDGES=_hygon_mm_requires_edge_mask(M, N, large_tile_configs),
             # Triton block-pointer offsets are i32 even with i64 strides.
             USE_TLE=HAS_HYGON_TLE and bounded_coords,
@@ -3871,7 +3892,11 @@ def _launch_ordinary_mm(a, b, c, *, launch_key=None):
             B_K_CONTIGUOUS=b.stride(0) == 1,
         )
         kernel, meta = mm_kernel[grid](*args, **options)
-        if launch_key is not None and not torch.cuda.is_current_stream_capturing():
+        if (
+            launch_key is not None
+            and not mm_kernel.fn._flagtune_provisional_launch
+            and not torch.cuda.is_current_stream_capturing()
+        ):
             plan = bind_gemm_launch(
                 mm_kernel, kernel, grid(meta), args, options, meta, 3
             )
@@ -3879,57 +3904,54 @@ def _launch_ordinary_mm(a, b, c, *, launch_key=None):
                 _ordinary_mm_launches.remember(launch_key, plan)
 
 
-def _hygon_mm_direct_mv_out(a, b, c, M, N):
-    # Preserve conversion and overlapping-storage behavior of the temporary
-    # route. A vector view retains c's stride without allocating another output.
-    return (
-        c.shape == (M, N)
-        and a.dtype == b.dtype == c.dtype
-        and a.device == b.device == c.device
-        and not c.requires_grad
-        and (not c.is_inference() or torch.is_inference_mode_enabled())
-        and (c.stride(0) if N == 1 else c.stride(1)) > 0
-        and c.untyped_storage().data_ptr()
-        not in (a.untyped_storage().data_ptr(), b.untyped_storage().data_ptr())
-    )
+def _mm_out_overlaps(out):
+    m, n = out.shape
+    if not m or not n or out.is_contiguous():
+        return False
+    row, col = out.stride()
+    if not row or not col:
+        return (m > 1 and not row) or (n > 1 and not col)
+    # The shortest pair of coordinate displacements with the same address is
+    # (col/gcd, -row/gcd). It aliases only if both displacements fit.
+    common = gcd(row, col)
+    return col // common < m and row // common < n
 
 
 def mm_out(a, b, *, out):
     logger.debug("GEMS_HYGON MM_OUT")
-    # handle non-contiguous inputs if necessary
+    M, N, K = _mm_shape(a, b)
+    if out.device != a.device:
+        raise RuntimeError("mm.out expects all tensors on the same device")
+    if out.dtype != get_higher_dtype(a.dtype, b.dtype):
+        raise RuntimeError("mm.out expects the output to have the result dtype")
+    if out.is_inference() and not is_inference_mode_enabled():
+        raise RuntimeError(
+            "mm.out cannot write to an inference tensor outside inference mode"
+        )
+
+    # Compute before resizing or writing an output that shares input storage.
+    aliases_input = torch._C._is_alias_of(out, a) or torch._C._is_alias_of(out, b)
+    value = mm(a, b) if aliases_input and M and N and K else None
+    if out.shape != (M, N):
+        out.resize_(M, N)
+    if _mm_out_overlaps(out):
+        raise RuntimeError("mm.out expects a non-overlapping output")
+    if value is not None:
+        return out.copy_(value)
+    if not M or not N:
+        return out
+    if not K:
+        return out.zero_()
+
     if a.stride(0) > 1 and a.stride(1) > 1:
         a = a.contiguous()
     if b.stride(0) > 1 and b.stride(1) > 1:
         b = b.contiguous()
-    # checks constraints
-    assert a.shape[1] == b.shape[0], "incompatible dimensions"
-    M, K = a.shape
-    _, N = b.shape
-    # allocates output
-    c = out
-    if M == 0 or N == 0:
-        return c
-    if K == 0:
-        return c.zero_()
-    if (M == 1 or N == 1) and a.dtype != torch.float64 and b.dtype != torch.float64:
-        if _hygon_mm_direct_mv_out(a, b, c, M, N):
-            if N == 1:
-                _mv_out(a, b[:, 0], c[:, 0])
-            else:
-                _mv_out(b.transpose(0, 1), a[0], c[0])
-            torch.autograd.graph.increment_version(c)
-            return c
-        if a.dtype == b.dtype == c.dtype:
-            value = mv(a, b[:, 0]) if N == 1 else mv(b.transpose(0, 1), a[0])
-            value = value.reshape(M, N)
-        else:
-            # A low-precision MV temporary would round before conversion to
-            # the requested output dtype. Keep the MM computation in that
-            # dtype, with a temporary to preserve alias and copy_ semantics.
-            value = torch.empty((M, N), device=c.device, dtype=c.dtype)
-            _dispatch_hygon_mm(a, b, value)
-        c.copy_(value)
-        return c
-
-    _dispatch_hygon_mm(a, b, c)
-    return c
+    if a.dtype == b.dtype and out.dtype != torch.float64 and N == 1:
+        _mv_out(a, b[:, 0], out[:, 0])
+    elif a.dtype == b.dtype and out.dtype != torch.float64 and M == 1:
+        _mv_out(b.transpose(0, 1), a[0], out[0])
+    else:
+        _dispatch_hygon_mm(a, b, out)
+    torch.autograd.graph.increment_version(out)
+    return out

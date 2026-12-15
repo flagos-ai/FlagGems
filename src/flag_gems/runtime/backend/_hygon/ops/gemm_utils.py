@@ -15,7 +15,7 @@
 import logging
 import threading
 from contextlib import nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from functools import cache
 from inspect import Parameter
@@ -90,6 +90,7 @@ def gemm_tuning_key(tuner):
 class GemmChoice:
     index: int
     candidates: tuple = ()
+    cacheable: bool = field(default=True, kw_only=True)
 
 
 class GemmChoiceCache:
@@ -115,7 +116,7 @@ class GemmChoiceCache:
             choice = self.get(key)
             if choice is None:
                 choice = measure(*args, **kwargs)
-                if choice is not None:
+                if choice is not None and choice.cacheable:
                     if len(self._choices) >= self._maxsize:
                         del self._choices[next(iter(self._choices))]
                     self._choices[key] = choice
@@ -198,8 +199,11 @@ def gemm_replay_benchmarker(warmup_ms, measurement_ms, n_retries):
 def benchmark_gemm_candidate(bench, call, *, optional):
     if optional:
         result, elapsed = try_gemm_candidate(bench, call, quantiles=(0.5,))
-        return float(elapsed) if result is GemmCandidateResult.SUCCESS else inf
-    return float(bench(call, quantiles=(0.5,)))
+        return (
+            float(elapsed) if result is GemmCandidateResult.SUCCESS else inf,
+            result is not GemmCandidateResult.OUT_OF_MEMORY,
+        )
+    return float(bench(call, quantiles=(0.5,))), True
 
 
 @cache
