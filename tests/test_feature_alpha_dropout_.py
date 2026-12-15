@@ -129,6 +129,7 @@ def test_feature_alpha_dropout__p_one_special_values(dtype):
 
 
 _P_ONE_STRIDED_VIEWS = ("slice-step", "expand", "transpose", "permute-5d")
+_IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
 
 
 def _p_one_strided_input(view, dtype):
@@ -176,6 +177,17 @@ def _covered_storage_mask(input, base):
 def test_feature_alpha_dropout__p_one_strided(view, dtype):
     input, base = _p_one_strided_input(view, dtype)
     assert not input.is_contiguous()
+    if view == "expand" and not _IS_KUNLUNXIN:
+        # ``expand`` maps several logical elements onto one storage location, so
+        # the in-place write is ambiguous and ATen refuses it
+        # (``mul_`` -> "more than one element of the written-to tensor refers
+        # to a single memory location").  The generic p == 1.0 path is
+        # ``input.mul_(0)`` and raises the same error; only the Kunlunxin
+        # override, which writes the stride-0-free reduced view once, can
+        # succeed here -- so the success assertions below are Kunlunxin-only.
+        with pytest.raises(RuntimeError, match="more than one element"):
+            flag_gems.feature_alpha_dropout_(input, 1.0, True)
+        return
     covered = _covered_storage_mask(input, base)
 
     original = input.clone()
