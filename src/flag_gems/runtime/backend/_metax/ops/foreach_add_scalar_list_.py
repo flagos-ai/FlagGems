@@ -44,11 +44,14 @@ covers contiguous tensors, transposed / permuted / unit-inner-stride views and
 views carrying a storage offset, all of which stay fully coalesced.
 """
 
+import logging
 import struct
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_SLOTS = 8
 _MAX_DIMS = 8
@@ -462,6 +465,7 @@ def _launch_strided(t, n, s, dt):
 
 
 def foreach_add_scalar_list_(self, scalars):
+    logger.debug("GEMS_METAX FOREACH_ADD_SCALAR_LIST_")
     ts = self
     if isinstance(ts, torch.Tensor):
         ts = [ts]

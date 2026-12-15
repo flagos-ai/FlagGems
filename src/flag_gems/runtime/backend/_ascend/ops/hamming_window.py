@@ -86,7 +86,7 @@ def hamming_window(
     device=None,
     pin_memory=None,
 ):
-    logger.debug("GEMS HAMMING_WINDOW")
+    logger.debug("GEMS_ASCEND HAMMING_WINDOW")
     assert window_length >= 0, "window_length must be non-negative"
 
     if dtype is None:

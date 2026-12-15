@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -235,6 +239,7 @@ def _scalar_run(x, nv):
 
 def special_chebyshev_polynomial_u(x, n):
     # scalar n (python int, numpy scalar, or 0-dim/1-elem tensor): fast path
+    logger.debug("GEMS_ILUVATAR SPECIAL_CHEBYSHEV_POLYNOMIAL_U")
     if isinstance(n, int):
         if n < 0 or n > 5:
             _raise_bad_n()

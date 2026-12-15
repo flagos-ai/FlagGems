@@ -807,7 +807,7 @@ def linalg_pinv(
     Returns:
         Pseudoinverse of shape (*, n, m).
     """
-    logger.debug("GEMS_ENFLAME LINALG_PINV")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_PINV")
 
     # torch.linalg.pinv rejects non-float input with a RuntimeError, which is
     # what the accuracy suite asserts for complex tensors.
