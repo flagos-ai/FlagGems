@@ -666,7 +666,7 @@ class AminmaxFunction(torch.autograd.Function):
 
 
 def aminmax(inp, dim=None, keepdim=False, *, out=None):
-    logger.debug("GEMS_ENFLAME AMINMAX")
+    logger.debug("GEMS_ENFLAME_GCU400 AMINMAX")
 
     if out is None and torch.is_grad_enabled() and inp.requires_grad:
         return AminmaxFunction.apply(inp, dim, keepdim)
