@@ -70,7 +70,7 @@ def _sqrt_forward(A):
 
 
 def sqrt(A):
-    logger.debug("GEMS_NVIDIA SQRT")
+    logger.debug("GEMS_NVIDIA_HOPPER SQRT")
     return _sqrt(A, _sqrt_forward)
 
 
