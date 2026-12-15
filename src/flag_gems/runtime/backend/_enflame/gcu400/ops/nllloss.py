@@ -46,9 +46,6 @@ import triton
 import triton.language as tl
 
 import flag_gems
-from flag_gems.ops.nllloss import nll_loss_backward as _common_backward
-from flag_gems.ops.nllloss import nll_loss_forward_raw as _common_forward_raw
-from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 _common = importlib.import_module("flag_gems.ops.nll_loss2d")
@@ -419,7 +416,7 @@ def _forward_impl(self, target, weight, reduction_val, ignore_index_val):
 
 
 def nll_loss2d_forward(self, target, weight=None, reduction=1, ignore_index=-100):
-    logger.debug("GEMS_ENFLAME NLL_LOSS2D_FWD")
+    logger.debug("GEMS_ENFLAME_GCU400 NLL_LOSS2D_FWD")
     if self.device.type != flag_gems.device or target.device.type != flag_gems.device:
         raise RuntimeError("nll_loss2d_forward: expected tensors on the GCU device")
     assert self.ndim == 4, "nll_loss2d_forward: expected 4D input (N, C, H, W)"
@@ -441,13 +438,31 @@ def nll_loss2d_backward(
     ignore_index=-100,
     total_weight=None,
 ):
-    logger.debug("GEMS_ENFLAME NLL_LOSS2D_BWD")
+    logger.debug("GEMS_ENFLAME_GCU400 NLL_LOSS2D_BWD")
     N, C, H, W = self.shape
     HW = H * W
     total = N * HW
     reduction_val = _as_int(reduction)
     ignore_index_val = _as_int(ignore_index)
     has_weight = weight is not None
+
+    # Non-contiguous layouts would require host copies that lower to forbidden
+    # aten::clone/zero_; use the shared stride-aware Triton implementation.
+    if (
+        not self.is_contiguous()
+        or not grad_output.is_contiguous()
+        or not target.is_contiguous()
+        or (has_weight and not weight.is_contiguous())
+    ):
+        return _common.nll_loss2d_backward(
+            grad_output,
+            self,
+            target,
+            weight,
+            reduction_val,
+            ignore_index_val,
+            total_weight,
+        )
 
     grad_output = _contiguous_if_needed(grad_output)
     target = _contiguous_if_needed(target)
@@ -495,6 +510,15 @@ def nll_loss2d_backward(
 # Python `not`/`and` on tl.tensor with explicit bitwise logic, and uses a
 # smaller BLOCK_N / num_warps=1 so small-N launches get more programs.
 # ---------------------------------------------------------------------------
+
+import triton.language as tl  # noqa: E402
+
+from flag_gems.ops.nllloss import nll_loss_backward as _common_backward  # noqa: E402
+from flag_gems.ops.nllloss import (  # noqa: E402
+    nll_loss_forward_raw as _common_forward_raw,
+)
+from flag_gems.runtime import torch_device_fn  # noqa: E402
+from flag_gems.utils import libentry  # noqa: E402
 
 _GCU400_BWD_BLOCK = 512
 # The sparse scatter kernel only touches N elements, so it is launch bound: a
@@ -631,7 +655,7 @@ def nll_loss_backward(
     ignore_index=-100,
     total_weight=None,
 ):
-    logger.debug("GEMS_ENFLAME NLL_LOSS_BWD")
+    logger.debug("GEMS_ENFLAME_GCU400 NLL_LOSS_BWD")
     N = 1 if self.ndim == 1 else self.shape[0]
     C = self.shape[-1]
     reduction = _as_int(reduction)
@@ -958,7 +982,7 @@ def nll_loss_forward(self, target, weight=None, reduction=1, ignore_index=-100):
     # V1 (skip autograd.Function wrapper) rolled back: the Autograd-key
     # override swallows grad-mode recording, so without apply() the
     # aten::nll_loss output loses requires_grad entirely (verified).
-    logger.debug("GEMS_ENFLAME NLL_LOSS_FWD")
+    logger.debug("GEMS_ENFLAME_GCU400 NLL_LOSS_FWD")
     return NllLossForwardFunctionGCU400.apply(
         self, target, weight, reduction, ignore_index
     )

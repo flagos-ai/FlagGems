@@ -179,7 +179,14 @@ def quantized_batch_norm_kernel(
         # A plain float clamp would instead saturate +inf to MAX_VAL and cast
         # NaN unpredictably, so reproduce the integer conversion explicitly.
         q_int = q_out.to(tl.int64)
-        indefinite = (q_out != q_out) | (q_out >= 9.2233720368547758e18)
+        # Both overflow directions must be caught: on Hygon the int64 cast of
+        # -inf yields 2**32 (a positive value), which would clamp to the dtype
+        # maximum instead of the integer-indefinite INT64_MIN that eventually
+        # folds to the minimum. NaN and +inf were already covered.
+        magnitude_limit = 9.2233720368547758e18
+        indefinite = (
+            (q_out != q_out) | (q_out >= magnitude_limit) | (q_out <= -magnitude_limit)
+        )
         q_int = tl.where(indefinite, -(2**63), q_int)
         q_int = q_int + out_zero_point
         q_int = tl.minimum(tl.maximum(q_int, MIN_VAL), MAX_VAL)
