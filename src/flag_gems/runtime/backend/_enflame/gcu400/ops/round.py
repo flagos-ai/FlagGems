@@ -303,7 +303,7 @@ def round_backward_kernel(grad_input, n_elements, BLOCK_SIZE: tl.constexpr):
 
 def round_backward(grad):
     """Return the zero derivative of round with one Triton launch."""
-    logger.debug("GEMS_ENFLAME ROUND_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 ROUND_BACKWARD")
     grad_input = torch.empty(
         grad.shape,
         dtype=grad.dtype,
@@ -334,14 +334,14 @@ class RoundAutogradFunction(torch.autograd.Function):
 
 
 def round(input, decimals=0):
-    logger.debug("GEMS_ENFLAME ROUND")
+    logger.debug("GEMS_ENFLAME_GCU400 ROUND")
     if torch.is_grad_enabled() and input.requires_grad:
         return RoundAutogradFunction.apply(input, decimals)
     return round_func(input, decimals=decimals)
 
 
 def round_out(input, *, decimals=0, out=None):
-    logger.debug("GEMS_ENFLAME ROUND_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 ROUND_OUT")
     if out is None:
         return round_func(input, decimals=decimals)
     if not isinstance(input, torch.Tensor):
@@ -363,7 +363,7 @@ def round_out(input, *, decimals=0, out=None):
 
 
 def round_(input, *, decimals=0):
-    logger.debug("GEMS_ENFLAME ROUND_")
+    logger.debug("GEMS_ENFLAME_GCU400 ROUND_")
     if not isinstance(input, torch.Tensor):
         raise TypeError("round expects a torch.Tensor.")
     if input.is_complex():

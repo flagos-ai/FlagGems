@@ -42,7 +42,7 @@ def signbit_func(x):
 
 
 def signbit(A):
-    logger.debug("GEMS_TSINGMICRO SIGNBIT")
+    logger.debug("GEMS_TSINGMICRO_TX82 SIGNBIT")
     return signbit_func(A)
 
 

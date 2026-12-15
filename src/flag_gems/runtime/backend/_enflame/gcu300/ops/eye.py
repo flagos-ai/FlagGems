@@ -60,7 +60,7 @@ def eye(size, *, dtype=None, layout=torch.strided, device=None, pin_memory=None)
     """
     Triton-based implementation of torch.eye(n, n), using 2D tiles to split the matrix into blocks.
     """
-    logger.debug("GEMS_ENFLAME EYE")
+    logger.debug("GEMS_ENFLAME_GCU300 EYE")
 
     if dtype is None:
         dtype = torch.get_default_dtype()

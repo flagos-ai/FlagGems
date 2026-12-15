@@ -2843,7 +2843,8 @@ def _scatter_reduce_forward_impl(
     Returns:
         Output tensor with same shape and dtype as inp.
     """
-    logger.debug("GEMS SCATTER_REDUCE_TWO")
+    logger.debug("GEMS SCATTER_REDUCE")
+
     assert reduce in (
         "sum",
         "prod",
