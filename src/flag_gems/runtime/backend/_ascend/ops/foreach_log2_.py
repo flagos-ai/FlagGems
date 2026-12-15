@@ -38,9 +38,13 @@ no copy-back.  Launch concurrency comes from the driver-reported vector-core
 count (never hard-coded) and falls back to one program per tile.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAXN = 16
 _MAX_OUTER = 7
@@ -444,6 +448,7 @@ def _launch_flat_group(dtype, n, group):
 
 
 def foreach_log2_(self, *extra):
+    logger.debug("GEMS_ASCEND FOREACH_LOG2_")
     if extra:
         if isinstance(self, torch.Tensor):
             tensors = (self,) + extra
