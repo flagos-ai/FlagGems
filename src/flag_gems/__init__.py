@@ -30,6 +30,7 @@ from flag_gems.modules import *  # noqa: F403
 from flag_gems.ops import *  # noqa: F403
 from flag_gems.ops._dirichlet_grad import _HAS_MAP_ELEMENTWISE
 from flag_gems.ops._upsample_nearest_exact2d import _upsample_nearest_exact2d_out
+from flag_gems.ops.real import real_conjugate, real_device
 from flag_gems.ops.sparse_coo_tensor_with_dims_and_tensors import (
     HAS_NATIVE_SPARSE_COO_CONSTRUCTOR as _HAS_NATIVE_SPARSE_COO_CONSTRUCTOR,
 )
@@ -73,6 +74,13 @@ SpecOpRegistrar(registry=globals(), vendor=vendor_name).apply()
 registrar = GeneralOpRegistrar
 current_work_registrar = None
 AUTOGRAD_DISPATCH_KEY = torch._C.DispatchKey.Autograd.name
+# The backend-specific Autograd key (AutogradCUDA on NVIDIA, AutogradNPU on
+# Ascend, ...). A *generic* `Autograd` kernel is a catch-all that every
+# backend hits, so a fallthrough there also replaces AutogradCPU's formula and
+# CPU tensors silently lose their autograd node -- e.g. `torch.sin(cpu_leaf)`
+# returns `grad_fn is None`. An op that only overrides one backend's device
+# key must register its Autograd fallthrough on this key instead.
+AUTOGRAD_BACKEND_DISPATCH_KEY = "Autograd" + backend_info.dispatch_key
 CONJUGATE_DISPATCH_KEY = torch._C.DispatchKey.Conjugate.name
 QUANTIZED_CUDA_DISPATCH_KEY = torch._C.DispatchKey.QuantizedCUDA.name
 SPARSE_CSR_DISPATCH_KEY = "SparseCsr" + backend_info.dispatch_key
@@ -93,6 +101,23 @@ def torch_has_aten_overload(operator, overload):
     except (AttributeError, RuntimeError):
         return False
     return True
+
+
+if vendor_name in ("nvidia", "mthreads"):
+    from flag_gems.ops.quantile_pt2 import quantile_autograd as _quantile_autograd
+
+    _quantile_dispatch = ((f"Autograd{backend_info.dispatch_key}", _quantile_autograd),)
+    _quantile_config = (
+        ("quantile", quantile, None, _quantile_dispatch),
+        (
+            "quantile.scalar",
+            quantile,
+            lambda: torch_has_aten_overload("quantile", "scalar"),
+            _quantile_dispatch,
+        ),
+    )
+else:
+    _quantile_config = (("quantile", quantile),)
 
 
 _FULL_CONFIG = (
@@ -696,6 +721,7 @@ _FULL_CONFIG = (
     ("_sparse_bsc_tensor_unsafe", sparse_bsc_tensor_unsafe),
     ("_sparse_bsr_tensor_unsafe", sparse_bsr_tensor_unsafe),
     ("_sparse_compressed_tensor_unsafe", sparse_compressed_tensor_unsafe),
+    ("_sparse_compressed_tensor_with_dims", sparse_compressed_tensor_with_dims),
     ("_sparse_coo_tensor_unsafe", sparse_coo_tensor_unsafe),
     (
         "_sparse_coo_tensor_with_dims",
@@ -967,7 +993,12 @@ _FULL_CONFIG = (
     ("_unsafe_index.Tensor", unsafe_index),
     ("_unsafe_index_put", unsafe_index_put),
     ("_unsafe_masked_index", _unsafe_masked_index),
-    ("_unsafe_masked_index_put_accumulate", _unsafe_masked_index_put_accumulate),
+    (
+        "_unsafe_masked_index_put_accumulate",
+        _unsafe_masked_index_put_accumulate,
+        None,
+        (f"Autograd{backend_info.dispatch_key}",),
+    ),
     ("_upsample_bicubic2d_aa", _upsample_bicubic2d_aa),
     ("_upsample_bicubic2d_aa_backward", _upsample_bicubic2d_aa_backward),
     ("_upsample_bilinear2d_aa", _upsample_bilinear2d_aa),
@@ -1116,7 +1147,12 @@ _FULL_CONFIG = (
     ("addmv", addmv),
     ("addmv.out", addmv_out),
     ("addmv_", addmv_),
-    ("addr", addr),
+    (
+        "addr",
+        addr,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("addr_", addr_),
     ("adjoint", adjoint),
     ("affine_grid_generator", affine_grid_generator),
@@ -1153,7 +1189,12 @@ _FULL_CONFIG = (
         None,
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
-    ("angle", angle),
+    (
+        "angle",
+        angle,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("any", any),
     ("any.dim", any_dim),
     ("any.dims", any_dims),
@@ -1190,7 +1231,12 @@ _FULL_CONFIG = (
         None,
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
-    ("asin", asin),
+    (
+        "asin",
+        asin,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("asin_", asin_),
     ("asinh", asinh),
     ("asinh.out", asinh_out),
@@ -1378,7 +1424,15 @@ _FULL_CONFIG = (
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("coalesce", coalesce, None, (AUTOGRAD_DISPATCH_KEY,)),
-    ("col2im", col2im),
+    # Autograd fallthrough: the Col2ImFunction wrapper owns the differentiable
+    # path. Without it the device-key override drops ATen's autograd formula
+    # and torch.col2im() takes the native backward.
+    (
+        "col2im",
+        col2im,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("col_indices", col_indices, None, (AUTOGRAD_DISPATCH_KEY,)),
     ("col_indices_copy", col_indices_copy, None, (AUTOGRAD_DISPATCH_KEY,)),
     ("col_indices_copy.out", col_indices_copy_out, None, (AUTOGRAD_DISPATCH_KEY,)),
@@ -1797,14 +1851,34 @@ _FULL_CONFIG = (
     ),
     ("i0.out", i0_out),
     ("i0_", i0_),
-    ("igamma", igamma),
+    (
+        "igamma",
+        igamma,
+        None,
+        (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
+    ),
     ("igamma_", igamma_),
-    ("igammac", igammac),
+    (
+        "igammac",
+        igammac,
+        None,
+        ((f"Autograd{backend_info.dispatch_key}", torch.library.fallthrough_kernel),),
+    ),
     ("igammac.out", igammac_out),
     ("igammac_", igammac_),
-    ("im2col", im2col),
+    (
+        "im2col",
+        im2col,
+        None,
+        ((f"Autograd{backend_info.dispatch_key}", torch.library.fallthrough_kernel),),
+    ),
     ("index.Tensor", index),
-    ("index_add", index_add),
+    (
+        "index_add",
+        index_add,
+        None,
+        ((f"Autograd{backend_info.dispatch_key}", torch.library.fallthrough_kernel),),
+    ),
     ("index_add_", index_add_),
     ("index_copy", index_copy),
     ("index_copy_", index_copy_),
@@ -1849,7 +1923,12 @@ _FULL_CONFIG = (
     ("kaiser_window.periodic", kaiser_window_periodic),
     ("kl_div", kl_div),
     ("kron", kron),
-    ("kthvalue", kthvalue),
+    (
+        "kthvalue",
+        kthvalue,
+        None,
+        (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
+    ),
     ("l1_loss", l1_loss),
     ("lcm", lcm),
     ("lcm_", lcm_),
@@ -1858,7 +1937,7 @@ _FULL_CONFIG = (
         "ldexp.Tensor",
         ldexp,
         None,
-        (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
+        ((f"Autograd{backend_info.dispatch_key}", torch.library.fallthrough_kernel),),
     ),
     ("ldexp_", ldexp_),
     ("le.Scalar", le_scalar),
@@ -1869,6 +1948,7 @@ _FULL_CONFIG = (
     ("leaky_relu.out", leaky_relu_out),
     ("leaky_relu_", leaky_relu_),
     ("leaky_relu_backward", leaky_relu_backward),
+    ("leaky_relu_backward_", leaky_relu_backward_),
     (
         "lerp.Scalar",
         lerp_scalar,
@@ -1895,16 +1975,18 @@ _FULL_CONFIG = (
         "lgamma",
         lgamma,
         None,
-        (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
+        ((f"Autograd{backend_info.dispatch_key}", torch.library.fallthrough_kernel),),
     ),
     ("lgamma_", lgamma_),
-    ("lift", lift),
-    ("lift.out", lift_out),
-    ("lift_fresh", lift_fresh),
     ("lift_fresh_copy", lift_fresh_copy),
     ("linalg__powsum", linalg__powsum),
     ("linalg_cholesky", linalg_cholesky),
-    ("linalg_cholesky_ex", linalg_cholesky_ex),
+    (
+        "linalg_cholesky_ex",
+        linalg_cholesky_ex,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("linalg_cond", linalg_cond),
     ("linalg_cond.p_str", linalg_cond_p_str),
     ("linalg_cross", linalg_cross),
@@ -1919,20 +2001,45 @@ _FULL_CONFIG = (
     ("linalg_eigvalsh.out", linalg_eigvalsh_out),
     ("linalg_householder_product", linalg_householder_product),
     ("linalg_inv", linalg_inv),
-    ("linalg_inv_ex", linalg_inv_ex),
+    (
+        "linalg_inv_ex",
+        linalg_inv_ex,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("linalg_ldl_factor", ldl_factor),
     ("linalg_ldl_factor_ex", ldl_factor_ex),
     ("linalg_ldl_solve", linalg_ldl_solve),
     ("linalg_lstsq", linalg_lstsq),
-    ("linalg_lu", linalg_lu),
+    (
+        "linalg_lu",
+        linalg_lu,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("linalg_lu.out", linalg_lu_out),
     ("linalg_lu_factor", linalg_lu_factor),
     ("linalg_lu_factor.out", linalg_lu_factor_out),
-    ("linalg_lu_factor_ex", linalg_lu_factor_ex),
+    (
+        "linalg_lu_factor_ex",
+        linalg_lu_factor_ex,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("linalg_lu_factor_ex.out", linalg_lu_factor_ex_out),
-    ("linalg_lu_solve", linalg_lu_solve),
+    (
+        "linalg_lu_solve",
+        linalg_lu_solve,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("linalg_matmul", linalg_matmul),
-    ("linalg_matrix_exp", linalg_matrix_exp),
+    (
+        "linalg_matrix_exp",
+        linalg_matrix_exp,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("linalg_matrix_exp.out", linalg_matrix_exp_out),
     ("linalg_matrix_norm", linalg_matrix_norm),
     ("linalg_matrix_norm.out", linalg_matrix_norm_out),
@@ -1952,6 +2059,7 @@ _FULL_CONFIG = (
         "linalg_matrix_sqrth",
         linalg_matrix_sqrth,
         lambda: torch_ge("2.15.0.dev20260627"),
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     (
         "linalg_matrix_sqrth.out",
@@ -1969,12 +2077,22 @@ _FULL_CONFIG = (
     ("linalg_pinv.atol_rtol_tensor_out", linalg_pinv_out),
     ("linalg_polar", linalg_polar),
     ("linalg_polar.out", linalg_polar_out),
-    ("linalg_qr", linalg_qr),
+    (
+        "linalg_qr",
+        linalg_qr,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("linalg_qr.out", linalg_qr_out),
     ("linalg_slogdet", linalg_slogdet),
     ("linalg_solve", linalg_solve),
     ("linalg_solve_ex", linalg_solve_ex),
-    ("linalg_solve_triangular", linalg_solve_triangular),
+    (
+        "linalg_solve_triangular",
+        linalg_solve_triangular,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("linalg_solve_triangular.out", linalg_solve_triangular_out),
     ("linalg_svd", linalg_svd),
     ("linalg_svdvals", linalg_svdvals),
@@ -2199,8 +2317,13 @@ _FULL_CONFIG = (
         lambda: torch_ge("2.1"),
     ),
     ("nonzero_static.out", nonzero_static_out, lambda: torch_ge("2.1")),
-    ("norm.Scalar", norm_scalar),
-    ("norm.ScalarOpt_dim", norm_scalaropt_dim),
+    ("norm.Scalar", norm_scalar, None, (f"Autograd{backend_info.dispatch_key}",)),
+    (
+        "norm.ScalarOpt_dim",
+        norm_scalaropt_dim,
+        None,
+        (f"Autograd{backend_info.dispatch_key}",),
+    ),
     ("norm_except_dim", norm_except_dim),
     ("normal.float_Tensor", normal_float_tensor),
     ("normal.Tensor_float", normal_tensor_float),
@@ -2231,7 +2354,7 @@ _FULL_CONFIG = (
     ("poisson", poisson),
     ("poisson_nll_loss", poisson_nll_loss),
     ("polar", polar),
-    ("polygamma", polygamma),
+    ("polygamma", polygamma, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("polygamma.out", polygamma_out),
     ("polygamma_", polygamma_),
     ("pow.Scalar", pow_scalar),
@@ -2240,12 +2363,12 @@ _FULL_CONFIG = (
     ("pow_.Scalar", pow_tensor_scalar_),
     ("pow_.Tensor", pow_tensor_tensor_),
     ("prelu", prelu),
-    ("prod", prod),
-    ("prod.dim_int", prod_dim),
+    ("prod", prod, None, (f"Autograd{backend_info.dispatch_key}",)),
+    ("prod.dim_int", prod_dim, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("put", put),
     ("put.out", put_out),
     ("put_", put_),
-    ("quantile", quantile),
+    *_quantile_config,
     ("quantize_per_channel", quantize_per_channel),
     ("quantize_per_channel.out", quantize_per_channel_out),
     ("quantize_per_tensor", quantize_per_tensor),
@@ -2301,7 +2424,12 @@ _FULL_CONFIG = (
         None,
         (QUANTIZED_CUDA_DISPATCH_KEY,),
     ),
-    ("rad2deg", rad2deg),
+    (
+        "rad2deg",
+        rad2deg,
+        None,
+        ((f"Autograd{backend_info.dispatch_key}", torch.library.fallthrough_kernel),),
+    ),
     ("rad2deg_", rad2deg_),
     ("rand", rand),
     ("rand_like", rand_like),
@@ -2347,9 +2475,19 @@ _FULL_CONFIG = (
     ("remainder.Tensor", remainder),
     ("remainder_.Scalar", remainder_),
     ("remainder_.Tensor", remainder_),
-    ("renorm", renorm),
+    (
+        "renorm",
+        renorm,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("renorm_", renorm_),
-    ("repeat", repeat),
+    (
+        "repeat",
+        repeat,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("repeat_interleave.self_int", repeat_interleave_self_int),
     ("repeat_interleave.self_Tensor", repeat_interleave_self_tensor),
     ("repeat_interleave.Tensor", repeat_interleave_tensor),
@@ -2387,9 +2525,19 @@ _FULL_CONFIG = (
     ("rnn_tanh.data", rnn_tanh_data),
     ("rnn_tanh.input", rnn_tanh),
     ("rnn_tanh_cell", rnn_tanh_cell),
-    ("roll", roll),
+    (
+        "roll",
+        roll,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("rot90", rot90),
-    ("round", round),
+    (
+        "round",
+        round,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("round.out", round_out),
     ("round_", round_),
     ("row_indices_copy", row_indices_copy, None, (SPARSE_CSR_DISPATCH_KEY,)),
@@ -2406,7 +2554,12 @@ _FULL_CONFIG = (
     ("rrelu_with_noise_", rrelu_with_noise_),
     ("rrelu_with_noise_backward", rrelu_with_noise_backward),
     ("rrelu_with_noise_functional", rrelu_with_noise_functional),
-    ("rsqrt", rsqrt),
+    (
+        "rsqrt",
+        rsqrt,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("rsqrt_", rsqrt_),
     ("rsub.Scalar", rsub_scalar),
     ("rsub.Tensor", rsub_tensor),
@@ -2428,26 +2581,32 @@ _FULL_CONFIG = (
     ("segment_reduce.out", segment_reduce_out),
     ("select_backward", select_backward),
     ("select_copy.int", select_copy),
-    ("select_scatter", select_scatter),
+    ("select_scatter", select_scatter, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("selu", selu),
     ("selu_", selu_),
     ("set_", set_default),
     ("set_.source_Tensor", set_source_tensor),
     ("set_.source_Tensor_storage_offset", set_source_tensor_storage_offset),
-    ("sgn", sgn),
+    (
+        "sgn",
+        sgn,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("sgn.out", sgn_out),
     ("sgn_", sgn_),
     ("sigmoid", sigmoid),
     ("sigmoid_", sigmoid_),
     ("sigmoid_backward", sigmoid_backward),
-    ("sign", sign),
+    ("sign", sign, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("sign.out", sign_out),
     ("sign_", sign_),
     ("signbit", signbit),
     ("signbit.out", signbit_out),
-    ("silu", silu),
+    ("silu", silu, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("silu_", silu_),
     ("silu_backward", silu_backward),
+    ("silu_backward.grad_input", silu_backward_out),
     ("sin", sin),
     ("sin_", sin_),
     ("sinc", sinc),
@@ -2457,7 +2616,7 @@ _FULL_CONFIG = (
     ("slice_backward", slice_backward),
     ("slice_copy.Tensor", slice_copy),
     ("slice_copy.Tensor_out", slice_copy_out),
-    ("slice_scatter", slice_scatter),
+    ("slice_scatter", slice_scatter, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("slogdet", slogdet),
     ("slow_conv_dilated2d", slow_conv_dilated2d),
     ("slow_conv_dilated2d.out", slow_conv_dilated2d_out),
@@ -2471,8 +2630,9 @@ _FULL_CONFIG = (
     ("smooth_l1_loss_backward", smooth_l1_loss_backward),
     ("soft_margin_loss", soft_margin_loss),
     ("soft_margin_loss_backward", soft_margin_loss_backward),
-    ("softplus", softplus),
+    ("softplus", softplus, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("softplus_backward", softplus_backward),
+    ("softplus_backward.grad_input", softplus_backward_out),
     ("softshrink", softshrink, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("softshrink.out", softshrink_out),
     ("softshrink_backward", softshrink_backward),
@@ -2689,6 +2849,7 @@ _FULL_CONFIG = (
     ("threshold", threshold),
     ("threshold_", threshold_),
     ("threshold_backward", threshold_backward),
+    ("threshold_backward_", threshold_backward_),
     ("tile", tile),
     ("to_dense_backward", to_dense_backward, None, ["CompositeImplicitAutograd"]),
     ("topk", topk),
@@ -2699,7 +2860,17 @@ _FULL_CONFIG = (
     ("trapezoid.dx", trapz),
     ("trapezoid.x", trapezoid_x),
     ("trapz.dx", trapz),
-    ("triangular_solve", triangular_solve),
+    # Autograd fallthrough: ``TriangularSolveFunction`` owns the differentiable
+    # path and runs the Triton backward kernels. ``aten::triangular_solve`` is
+    # CompositeExplicitAutograd, so overriding only the device key would leave
+    # the composite decomposition's ``TriangularSolveBackward0`` node in charge
+    # (or, worse, drop the derivative entirely).
+    (
+        "triangular_solve",
+        triangular_solve,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("triangular_solve.X", triangular_solve_out),
     ("tril", tril),
     ("tril.out", tril_out),
@@ -2714,11 +2885,20 @@ _FULL_CONFIG = (
     ("true_divide.Tensor", true_divide_tensor),
     ("true_divide_.Scalar", true_divide_),
     ("true_divide_.Tensor", true_divide_tensor_),
-    ("trunc", trunc),
+    # Autograd fallthrough: the _TruncFunction wrapper in
+    # ``flag_gems.ops.trunc_`` owns the differentiable path and calls
+    # ``flag_gems.trunc_backward``. There is deliberately no "trunc_backward"
+    # entry: ATen has no ``aten::trunc_backward`` schema, so the backward
+    # kernel is reached only through _TruncFunction.backward.
+    (
+        "trunc",
+        trunc,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("trunc_", trunc_),
     ("unbind_copy.int", unbind_copy),
     ("unflatten_dense_tensors", unflatten_dense_tensors),
-    ("unfold", unfold),
     ("unfold_backward", unfold_backward),
     ("unfold_copy", unfold_copy),
     ("uniform", uniform),

@@ -1,9 +1,8 @@
 import math
 
+import flag_gems
 import pytest
 import torch
-
-import flag_gems
 
 from . import accuracy_utils as utils
 
@@ -142,18 +141,23 @@ def test_hygon_native_dropout_backward(
     for actual_grad, ref_input in zip(gradients, (qr, kr, vr)):
         result = actual_grad.cpu().float()
         assert torch.isfinite(result).all()
-        torch.testing.assert_close(
-            result,
-            ref_input.grad.transpose(1, 2),
-            rtol=0.08,
-            atol=backward_atol,
-            msg=lambda message: (
-                f"{message}\nforward_device={q.device.type}; "
+        reference = ref_input.grad.transpose(1, 2)
+        # Keep the original absolute and relative acceptance bounds.
+        allowed = backward_atol + 0.08 * reference.abs()
+        relative_error = (result - reference) / allowed
+        try:
+            utils.gems_assert_close(
+                relative_error, torch.zeros_like(relative_error), result.dtype, atol=1
+            )
+        except AssertionError as error:
+            mask_subset = mask[0, 0, :64, :64]
+            serialized_mask = bytes(int(v) for v in mask_subset.flatten().tolist())
+            pytest.fail(
+                f"{error}\nforward_device={q.device.type}; "
                 f"seed={int(seed.cpu())}; offset={int(offset.cpu())}; "
-                f"native_mask_subset_shape={tuple(mask[0, 0, :64, :64].shape)}; "
-                f"native_mask_subset_hex={bytes(int(v) for v in mask[0, 0, :64, :64].flatten().tolist()).hex()}"
-            ),
-        )
+                f"native_mask_subset_shape={tuple(mask_subset.shape)}; "
+                f"native_mask_subset_hex={serialized_mask.hex()}"
+            )
 
 
 @pytest.mark.flash_attention_backward
