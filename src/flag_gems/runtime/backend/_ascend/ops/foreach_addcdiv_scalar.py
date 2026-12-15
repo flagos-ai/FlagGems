@@ -20,6 +20,8 @@ only: ATen refuses integral operands outright, and that refusal is reproduced
 here instead of silently rounding the quotient.
 """
 
+import logging
+
 import torch
 
 from ._foreach_ternary_scalar import (
@@ -33,6 +35,8 @@ from ._foreach_ternary_scalar import (
     same_length,
 )
 
+logger = logging.getLogger(__name__)
+
 
 def _check_float(ss, aa, bb):
     for t in list(ss) + list(aa) + list(bb):
@@ -43,6 +47,7 @@ def _check_float(ss, aa, bb):
 
 
 def foreach_addcdiv_scalar(self, tensor1, tensor2, value=1):
+    logger.debug("GEMS_ASCEND FOREACH_ADDCDIV_SCALAR")
     ss = check_tensor_list(self, "self")
     aa = check_tensor_list(tensor1, "tensor1")
     bb = check_tensor_list(tensor2, "tensor2")
