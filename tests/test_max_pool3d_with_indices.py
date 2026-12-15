@@ -96,6 +96,36 @@ def test_max_pool3d_with_indices(
 
 
 @pytest.mark.max_pool3d_with_indices
+@pytest.mark.xfail(
+    flag_gems.vendor_name == "cambricon",
+    raises=AssertionError,
+    reason="MLU uses window-relative indices instead of flat spatial offsets",
+)
+@pytest.mark.xfail(
+    flag_gems.vendor_name == "kunlunxin",
+    run=False,
+    reason="XPU uses unmasked tail loads and does not yet handle NaN or all -inf windows",
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "stride, padding, dilation, ceil_mode",
+    [(2, 0, 1, False), (2, 1, 2, True), (1, 1, 3, False)],
+)
+def test_max_pool3d_with_indices_nonfinite(dtype, stride, padding, dilation, ceil_mode):
+    # Channel 0 tests first maxima, including padded/dilated windows.
+    # Channel 1 tests NaNs followed by a finite value or a later NaN in depth.
+    inp = torch.full((1, 2, 2, 2, 6), -torch.inf, dtype=dtype)
+    inp[0, 1, 0, 0, :4] = torch.nan
+    inp[0, 1, 1, 1, 1] = 5
+    inp[0, 1, 1, 1, 3] = torch.nan
+    args = (2, stride, padding, dilation, ceil_mode)
+    ref_out, ref_indices = torch.nn.functional.max_pool3d_with_indices(inp, *args)
+    out, indices = flag_gems.max_pool3d_with_indices(inp.to(flag_gems.device), *args)
+    utils.gems_assert_equal(out, ref_out, equal_nan=True)
+    utils.gems_assert_equal(indices, ref_indices)
+
+
+@pytest.mark.max_pool3d_with_indices
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_max_pool3d_with_indices_ties(dtype):
     """Repeated maxima must resolve to the same index as the reference."""
