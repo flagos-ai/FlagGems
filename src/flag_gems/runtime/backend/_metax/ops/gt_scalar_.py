@@ -36,6 +36,7 @@ def _gt_scalar_kernel(
 
 
 def gt_scalar_(A, B):
+    logger.debug("GEMS_METAX GT_SCALAR_")
     b = B.item() if hasattr(B, "item") else B
     numel = A.numel()
     if numel == 0:
