@@ -203,7 +203,7 @@ def test_special_zeta_backward():
         op_name="special_zeta_backward",
         torch_op=torch.special.zeta,
         gems_op=flag_gems.special_zeta,
-        dtypes=consts.FLOAT_DTYPES,
+        dtypes=_ZETA_DTYPES,
         is_backward=True,
     )
     bench.run()
