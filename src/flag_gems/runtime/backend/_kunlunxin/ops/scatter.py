@@ -19,6 +19,8 @@ from typing import Any, Callable, List, Mapping, Tuple
 
 import torch
 
+import flag_gems
+from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
@@ -29,6 +31,92 @@ from flag_gems.utils.shape_utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+# The reduce overloads (aten::scatter.reduce / aten::scatter_.reduce) delegate to
+# the vendor runtime's own implementation, captured at import time (before
+# FlagGems registers its overrides inside use_gems).  The generated Triton
+# kernel reduces through GM atomics, which on P800 are ~115 ns/element (~10x
+# slower than the native ~10 ns/element), miscompile for a scatter dim >= 8192,
+# reject fp16 atomic_mul, and bfloat16 was a hard assert.  The vendor kernel is
+# the reference implementation and keeps the full dtype/dim/alias contract.
+# Same capture + call_boxed pattern as multiply_ / conv_transpose3d.
+_CAN_CAPTURE_NATIVE_KERNEL = hasattr(torch.library, "get_kernel")
+_NATIVE_SCATTER_REDUCE = None
+_NATIVE_SCATTER_REDUCE_ = None
+if _CAN_CAPTURE_NATIVE_KERNEL:
+    try:
+        _NATIVE_SCATTER_REDUCE = torch.library.get_kernel(
+            torch.ops.aten.scatter.reduce, runtime.device.dispatch_key
+        )
+        _NATIVE_SCATTER_REDUCE_ = torch.library.get_kernel(
+            torch.ops.aten.scatter_.reduce, runtime.device.dispatch_key
+        )
+    except Exception:  # pragma: no cover - older torch / backend
+        _NATIVE_SCATTER_REDUCE = None
+        _NATIVE_SCATTER_REDUCE_ = None
+_NATIVE_KEY_SET = torch._C.DispatchKeySet(
+    getattr(torch._C.DispatchKey, runtime.device.dispatch_key)
+)
+
+
+def _use_native_reduce(kernel, reduce):
+    # The captured scatter.reduce/scatter_.reduce entries are the vendor's
+    # composite implementations, which internally redispatch helper ops such
+    # as clone/_copy_from_and_resize.  While FlagGems has its own overrides
+    # registered (use_gems / only_enable), those helpers would be intercepted;
+    # fall back to the local implementation in that case.
+    return (
+        kernel is not None
+        and reduce is not None
+        and getattr(flag_gems, "current_work_registrar", None) is None
+    )
+
+
+def _needs_fp32_workspace(inp, reduce):
+    # bfloat16 has no GM atomics on this backend and this Triton build rejects
+    # fp16 atomic_mul; both reduce through an fp32 workspace (same strategy as
+    # the generic ops/scatter.py, Issue #7828).
+    return reduce is not None and (
+        inp.dtype == torch.bfloat16
+        or (inp.dtype == torch.float16 and reduce == "multiply")
+    )
+
+
+def _reduce_workspace(inp, dim, index, src, reduce, inplace):
+    work = inp.to(torch.float32)
+    src32 = src.to(torch.float32)
+    out = work.clone()
+    if has_internal_overlapping(out) == MemOverlap.Yes:
+        out = out.contiguous()
+    _scatter_launch(work, dim, index, src32, reduce, out)
+    if inplace:
+        inp.copy_(out.to(inp.dtype))
+        return inp
+    return out.to(inp.dtype)
+
+
+def _scatter_launch(inp, dim, index, src, reduce, out):
+    src_strided = src.as_strided(index.shape, src.stride())
+    inp_restrided = restride_dim(inp, dim, index.shape)
+    dim_size = inp.size(dim)
+    dim_stride = inp.stride(dim)
+    N = index.numel()
+
+    int32_size_dim = lambda x: x.stride(dim) * x.size(dim) < 2**32
+    use_int32_offset = all(map(int32_size_dim, (inp, index, src)))
+
+    _scatter_func(
+        src_strided,
+        index,
+        inp_restrided,
+        out,
+        dim_size,
+        dim_stride,
+        N,
+        reduce,
+        int32_offset=use_int32_offset,
+    )
+    return out
 
 
 def generate_imports(code: IndentedBuffer) -> IndentedBuffer:
@@ -624,13 +712,12 @@ def _tle_scatter_src(inp, dim, index, src):
 
 def scatter(inp, dim, index, src, reduce=None):
     logger.debug("GEMS_KUNLUNXIN SCATTER")
+    if _use_native_reduce(_NATIVE_SCATTER_REDUCE, reduce):
+        return _NATIVE_SCATTER_REDUCE.call_boxed(
+            _NATIVE_KEY_SET, inp, dim, index, src, reduce=reduce
+        )
     if dim < 0:
         dim += inp.ndim
-
-    if reduce is not None:
-        assert inp.dtype not in (
-            torch.bfloat16,
-        ), "Unsupported operation: reduce scatter bfloat tensors."
 
     if reduce is None:
         # The TLE LM-staging path allocates its own output and, when the index
@@ -640,68 +727,31 @@ def scatter(inp, dim, index, src, reduce=None):
         if res is not None:
             return res
 
+    if _needs_fp32_workspace(inp, reduce):
+        return _reduce_workspace(inp, dim, index, src, reduce, inplace=False)
+
     out = inp.clone()
 
     if has_internal_overlapping(out) == MemOverlap.Yes:
         out = out.contiguous()
 
-    src_strided = src.as_strided(index.shape, src.stride())
-    inp_restrided = restride_dim(inp, dim, index.shape)
-    dim_size = inp.size(dim)
-    dim_stride = inp.stride(dim)
-    N = index.numel()
-
-    int32_size_dim = lambda x: x.stride(dim) * x.size(dim) < 2**32
-    use_int32_offset = all(map(int32_size_dim, (inp, index, src)))
-
-    _scatter_func(
-        src_strided,
-        index,
-        inp_restrided,
-        out,
-        dim_size,
-        dim_stride,
-        N,
-        reduce,
-        int32_offset=use_int32_offset,
-    )
-
-    return out
+    return _scatter_launch(inp, dim, index, src, reduce, out)
 
 
 def scatter_(inp, dim, index, src, reduce=None):
     logger.debug("GEMS_KUNLUNXIN SCATTER_")
+    if _use_native_reduce(_NATIVE_SCATTER_REDUCE_, reduce):
+        return _NATIVE_SCATTER_REDUCE_.call_boxed(
+            _NATIVE_KEY_SET, inp, dim, index, src, reduce=reduce
+        )
     if dim < 0:
         dim += inp.ndim
-    out = inp
-
-    if reduce is not None:
-        assert inp.dtype not in (
-            torch.bfloat16,
-        ), "Unsupported operation: reduce scatter bfloat tensors."
 
     assert (
-        has_internal_overlapping(out) != MemOverlap.Yes
+        has_internal_overlapping(inp) != MemOverlap.Yes
     ), "Unsupported operation: trying to inplace write to an internally overlapping tensor."
 
-    src_restrided = src.as_strided(index.shape, src.stride())
-    inp_restrided = restride_dim(inp, dim, index.shape)
-    dim_size = inp.size(dim)
-    dim_stride = inp.stride(dim)
-    N = index.numel()
+    if _needs_fp32_workspace(inp, reduce):
+        return _reduce_workspace(inp, dim, index, src, reduce, inplace=True)
 
-    int32_size_dim = lambda x: x.stride(dim) * x.size(dim) < 2**32
-    use_int32_offset = all(map(int32_size_dim, (inp, index, src)))
-    _scatter_func(
-        src_restrided,
-        index,
-        inp_restrided,
-        out,
-        dim_size,
-        dim_stride,
-        N,
-        reduce,
-        int32_offset=use_int32_offset,
-    )
-
-    return inp
+    return _scatter_launch(inp, dim, index, src, reduce, inp)
