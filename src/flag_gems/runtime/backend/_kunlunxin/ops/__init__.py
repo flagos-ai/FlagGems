@@ -562,7 +562,11 @@ from .fill import (
 )
 from .fix import fix, fix_out  # noqa: F401
 from .fix_ import fix_  # noqa: F401
-from .flash_attention_backward import flash_attention_backward
+from .flash_attention_backward import (
+    flash_attention_backward,
+    scaled_dot_product_cudnn_attention_backward,
+    scaled_dot_product_flash_attention_backward,
+)
 from .flip import flip
 from .fliplr import fliplr
 from .flipud import flipud  # noqa: F401
@@ -2185,7 +2189,9 @@ __all__ = [
     "scaled_dot_product_attention",
     "scaled_dot_product_attention_backward",
     "scaled_dot_product_attention_forward",
+    "scaled_dot_product_cudnn_attention_backward",
     "scaled_dot_product_efficient_attention_backward",
+    "scaled_dot_product_flash_attention_backward",
     "scaled_grouped_mm",
     "scaled_softmax_backward",
     "scaled_softmax_forward",

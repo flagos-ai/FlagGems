@@ -247,7 +247,22 @@ def _fast_dense_backward(grad_out, query, key, value, out, logsumexp, scale, is_
     return dq, dk, dv
 
 
-def _seq_backward_torch(q, k, v, grad_out, out, lse, scale, is_causal, wl, wr):
+def _seq_backward_torch(
+    q,
+    k,
+    v,
+    grad_out,
+    out,
+    lse,
+    scale,
+    is_causal,
+    wl,
+    wr,
+    *,
+    bias=None,
+    need_dbias=False,
+    causal_top_left=False,
+):
     """fp32 backward for one sequence using the saved out/lse state."""
     sq, hq, dim = q.shape
     sk, hk, _ = k.shape
@@ -255,8 +270,13 @@ def _seq_backward_torch(q, k, v, grad_out, out, lse, scale, is_causal, wl, wr):
     dq = torch.zeros((sq, hq, dim), dtype=torch.float32, device=device)
     dk = torch.zeros((sk, hk, dim), dtype=torch.float32, device=device)
     dv = torch.zeros((sk, hk, dim), dtype=torch.float32, device=device)
+    dbias = (
+        torch.zeros((hq, sq, sk), dtype=torch.float32, device=device)
+        if need_dbias and bias is not None
+        else None
+    )
     if sq == 0 or sk == 0:
-        return dq, dk, dv
+        return dq, dk, dv, dbias
 
     group = hq // hk
     qf = q.to(torch.float32)
@@ -273,7 +293,7 @@ def _seq_backward_torch(q, k, v, grad_out, out, lse, scale, is_causal, wl, wr):
 
     q_index = torch.arange(sq, device=device)[:, None]
     k_index = torch.arange(sk, device=device)[None, :]
-    aligned = q_index + (sk - sq)
+    aligned = q_index + (0 if causal_top_left else sk - sq)
     valid = torch.ones((sq, sk), dtype=torch.bool, device=device)
     if is_causal:
         valid = valid & (k_index <= aligned)
@@ -287,6 +307,8 @@ def _seq_backward_torch(q, k, v, grad_out, out, lse, scale, is_causal, wl, wr):
         q_heads, k_full.transpose(-1, -2).contiguous()
     )
     scores = scores * scale
+    if bias is not None:
+        scores = scores + bias.to(torch.float32)
     lse3 = lse.to(torch.float32).unsqueeze(-1)
     diff = torch.where(  # allow-torch-compute
         valid3, scores - lse3, torch.zeros_like(scores)
@@ -298,6 +320,8 @@ def _seq_backward_torch(q, k, v, grad_out, out, lse, scale, is_causal, wl, wr):
     )
     delta = (out_heads * do_heads).sum(-1)
     ds = p * (dp - delta.unsqueeze(-1))
+    if dbias is not None:
+        dbias = ds
 
     dq_h = scale * torch.matmul(ds, k_full)  # allow-torch-compute
     dk_h = (
@@ -320,7 +344,7 @@ def _seq_backward_torch(q, k, v, grad_out, out, lse, scale, is_causal, wl, wr):
         dv_h = dv_h.reshape(hk, group, sk, dim).sum(1)
     dk = dk_h.permute(1, 0, 2).contiguous()
     dv = dv_h.permute(1, 0, 2).contiguous()
-    return dq, dk, dv
+    return dq, dk, dv, dbias
 
 
 def _general_backward(
@@ -402,7 +426,7 @@ def _general_backward(
             k0, k1 = int(k_offsets[idx]), int(k_offsets[idx + 1])
             if q1 == q0 or k1 == k0:
                 continue
-            dq_s, dk_s, dv_s = _seq_backward_torch(
+            dq_s, dk_s, dv_s, _ = _seq_backward_torch(
                 query[q0:q1],
                 key[k0:k1],
                 value[k0:k1],
@@ -441,7 +465,7 @@ def _general_backward(
     dk = torch.zeros_like(key, dtype=torch.float32)
     dv = torch.zeros_like(value, dtype=torch.float32)
     for idx in range(batch):
-        dq_s, dk_s, dv_s = _seq_backward_torch(
+        dq_s, dk_s, dv_s, _ = _seq_backward_torch(
             query[idx],
             key[idx],
             value[idx],
@@ -535,4 +559,209 @@ def flash_attention_backward(
         scale,
         window_size_left,
         window_size_right,
+    )
+
+
+def _is_packed_varlen(cu_seq_q, cu_seq_k):
+    return (
+        cu_seq_q is not None
+        and cu_seq_k is not None
+        and cu_seq_q.numel() > 0
+        and cu_seq_k.numel() > 0
+    )
+
+
+def _dense_backward_compose(
+    grad_out,
+    query,
+    key,
+    value,
+    out,
+    logsumexp,
+    *,
+    scale=None,
+    is_causal=False,
+    causal_top_left=True,
+    attn_bias=None,
+    need_dbias=False,
+    window_size_left=None,
+    window_size_right=None,
+):
+    """Dense BSHD backward from the saved out/logsumexp state via fp32 torch ops."""
+    if query.ndim != 4 or key.ndim != 4 or value.ndim != 4:
+        raise ValueError("dense backward expects BSHD tensors")
+    if query.shape != out.shape or query.shape != grad_out.shape:
+        raise ValueError("incompatible query/output/gradient shapes")
+    if key.shape != value.shape:
+        raise ValueError("incompatible key/value shapes")
+    batch, sq, hq, dim = query.shape
+    hk = key.shape[-2]
+    if hq <= 0 or hk <= 0 or hq % hk:
+        raise ValueError("query heads must be a positive multiple of KV heads")
+    if logsumexp.ndim != 3 or tuple(logsumexp.shape) != (batch, hq, sq):
+        raise ValueError(f"logsumexp must have shape {(batch, hq, sq)}")
+    if attn_bias is not None and tuple(attn_bias.shape) != (
+        batch,
+        hq,
+        sq,
+        key.shape[1],
+    ):
+        raise ValueError("attn_bias must have shape (batch, heads, seqlen_q, seqlen_k)")
+    if need_dbias and attn_bias is None:
+        need_dbias = False
+
+    scale_val = dim**-0.5 if scale is None else float(scale)
+    wl = -1 if window_size_left is None else int(window_size_left)
+    wr = -1 if window_size_right is None else int(window_size_right)
+    wl = max(-1, wl)
+    wr = max(-1, wr)
+    if is_causal:
+        wr = 0
+    max_k = key.shape[1]
+    if wl >= max_k:
+        wl = -1
+    if wr >= max_k:
+        wr = -1
+    wl_arg = None if wl < 0 else wl
+    wr_arg = None if wr < 0 else wr
+
+    dq = torch.zeros_like(query, dtype=torch.float32)
+    dk = torch.zeros_like(key, dtype=torch.float32)
+    dv = torch.zeros_like(value, dtype=torch.float32)
+    dbias_f = torch.zeros_like(attn_bias, dtype=torch.float32) if need_dbias else None
+    if batch == 0 or sq == 0 or key.shape[1] == 0:
+        dbias = None if dbias_f is None else dbias_f.to(attn_bias.dtype)
+        return (
+            dq.to(query.dtype),
+            dk.to(key.dtype),
+            dv.to(value.dtype),
+            dbias,
+        )
+    lse = logsumexp.contiguous()
+    for idx in range(batch):
+        bias_b = None if attn_bias is None else attn_bias[idx]
+        dq_s, dk_s, dv_s, dbias_s = _seq_backward_torch(
+            query[idx],
+            key[idx],
+            value[idx],
+            grad_out[idx],
+            out[idx],
+            lse[idx],
+            scale_val,
+            is_causal,
+            wl_arg,
+            wr_arg,
+            bias=bias_b,
+            need_dbias=need_dbias,
+            causal_top_left=causal_top_left,
+        )
+        dq[idx] = dq_s
+        dk[idx] = dk_s
+        dv[idx] = dv_s
+        if dbias_f is not None:
+            dbias_f[idx] = dbias_s
+    dbias = None if dbias_f is None else dbias_f.to(attn_bias.dtype)
+    return dq.to(query.dtype), dk.to(key.dtype), dv.to(value.dtype), dbias
+
+
+def scaled_dot_product_flash_attention_backward(
+    grad_out,
+    query,
+    key,
+    value,
+    out,
+    logsumexp,
+    cum_seq_q,
+    cum_seq_k,
+    max_q,
+    max_k,
+    dropout_p,
+    is_causal,
+    philox_seed,
+    philox_offset,
+    *,
+    scale=None,
+):
+    logger.debug("GEMS_KUNLUNXIN SCALED_DOT_PRODUCT_FLASH_ATTENTION_BACKWARD")
+    if dropout_p != 0.0:
+        raise NotImplementedError(
+            "Kunlunxin scaled_dot_product_flash_attention_backward "
+            "does not support dropout"
+        )
+    if _is_packed_varlen(cum_seq_q, cum_seq_k):
+        raise NotImplementedError(
+            "Kunlunxin scaled_dot_product_flash_attention_backward "
+            "does not support varlen"
+        )
+    lse = logsumexp.squeeze(-1) if logsumexp.ndim == 4 else logsumexp
+    lse = lse[:, :, : query.shape[1]].contiguous()
+    dq, dk, dv, _ = _dense_backward_compose(
+        grad_out,
+        query,
+        key,
+        value,
+        out,
+        lse,
+        scale=scale,
+        is_causal=bool(is_causal),
+        causal_top_left=True,
+    )
+    return dq, dk, dv
+
+
+def scaled_dot_product_cudnn_attention_backward(
+    grad_out,
+    query,
+    key,
+    value,
+    out,
+    logsumexp,
+    philox_seed,
+    philox_offset,
+    attn_bias,
+    cum_seq_q,
+    cum_seq_k,
+    max_q,
+    max_k,
+    dropout_p,
+    is_causal,
+    *,
+    scale=None,
+    bias_requires_grad=False,
+):
+    logger.debug("GEMS_KUNLUNXIN SCALED_DOT_PRODUCT_CUDNN_ATTENTION_BACKWARD")
+    if dropout_p != 0.0:
+        raise NotImplementedError(
+            "Kunlunxin scaled_dot_product_cudnn_attention_backward "
+            "does not support dropout"
+        )
+    if _is_packed_varlen(cum_seq_q, cum_seq_k):
+        raise NotImplementedError(
+            "Kunlunxin scaled_dot_product_cudnn_attention_backward "
+            "does not support varlen"
+        )
+    lse = logsumexp.squeeze(-1) if logsumexp.ndim == 4 else logsumexp
+    grad_out_bshd = grad_out.permute(0, 2, 1, 3).contiguous()
+    query_bshd = query.permute(0, 2, 1, 3).contiguous()
+    key_bshd = key.permute(0, 2, 1, 3).contiguous()
+    value_bshd = value.permute(0, 2, 1, 3).contiguous()
+    out_bshd = out.permute(0, 2, 1, 3).contiguous()
+    lse = lse.contiguous()
+    dq, dk, dv, _ = _dense_backward_compose(
+        grad_out_bshd,
+        query_bshd,
+        key_bshd,
+        value_bshd,
+        out_bshd,
+        lse,
+        scale=scale,
+        is_causal=bool(is_causal),
+        causal_top_left=True,
+        attn_bias=attn_bias,
+        need_dbias=bool(bias_requires_grad and attn_bias is not None),
+    )
+    return (
+        dq.permute(0, 2, 1, 3).contiguous(),
+        dk.permute(0, 2, 1, 3).contiguous(),
+        dv.permute(0, 2, 1, 3).contiguous(),
     )

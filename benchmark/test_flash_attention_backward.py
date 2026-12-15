@@ -28,11 +28,20 @@ _SAFE_HEAD_SIZES = (64, 128)
 _NATIVE_SDPA_BHSD = flag_gems.vendor_name in ("hygon", "thead")
 # torch_gcu ships no GCU kernel for aten::_efficient_attention_forward; only a
 # CPU fallback is registered, so the native saved-state forward is unavailable.
-_ENFLAME_NO_ATEN_EFFICIENT_FORWARD = flag_gems.vendor_name == "enflame"
+# P800 registers CPU fallbacks for the flash/cuDNN SDPA forwards, and its
+# native efficient-attention kernel times out at head_size=128.
+_NO_ATEN_EFFICIENT_FORWARD = flag_gems.vendor_name in ("enflame", "kunlunxin")
 
 
 def _is_unsafe_decode_causal(seq_len: int, is_causal: bool) -> bool:
     return seq_len == 1 and is_causal
+
+
+def _attention_gems_op(name):
+    # Kunlunxin exposes vendor overrides on the top-level package; other
+    # vendors keep benchmarking the generic ops module.
+    module = flag_gems if flag_gems.vendor_name == "kunlunxin" else flag_gems.ops
+    return getattr(module, name)
 
 
 def _device_index(device) -> int:
@@ -92,6 +101,22 @@ def flash_attn_forward_native(
     if window_size_right >= 0:
         kwargs["window_size_right"] = window_size_right
 
+    if flag_gems.vendor_name == "kunlunxin":
+        output, lse, _, _, _ = flag_gems.flash_attention_forward(
+            Q,
+            K,
+            V,
+            None,
+            None,
+            Q.shape[1],
+            K.shape[1],
+            dropout_p,
+            is_causal,
+            False,
+            **kwargs,
+        )
+        return output, lse.float(), None, None
+
     output, lse, rng_state, unused, _ = torch.ops.aten._flash_attention_forward(
         Q,
         K,
@@ -125,6 +150,24 @@ def sdp_flash_attn_forward_native(
 
     scale = softmax_scale if softmax_scale is not None else (1.0 / math.sqrt(D))
 
+    if flag_gems.vendor_name == "kunlunxin":
+        output, lse, _, _, _ = flag_gems.flash_attention_forward(
+            Q_fa,
+            K_fa,
+            V_fa,
+            None,
+            None,
+            S_q,
+            S_k,
+            dropout_p,
+            is_causal,
+            False,
+            scale=scale,
+        )
+        out = output.transpose(1, 2).contiguous()
+        zero = torch.zeros((), dtype=torch.int64, device=Q.device)
+        return out, lse.float(), zero, zero.clone()
+
     output, lse, rng_state, _, _ = torch.ops.aten._flash_attention_forward(
         Q_fa,
         K_fa,
@@ -157,6 +200,22 @@ def cudnn_attn_forward_native(
     scale = (
         softmax_scale if softmax_scale is not None else (1.0 / math.sqrt(Q.shape[-1]))
     )
+
+    if flag_gems.vendor_name == "kunlunxin":
+        results = flag_gems._scaled_dot_product_cudnn_attention(
+            Q,
+            K,
+            V,
+            attn_bias,
+            compute_log_sumexp=True,
+            dropout_p=dropout_p,
+            is_causal=is_causal,
+            return_debug_mask=False,
+            scale=scale,
+        )
+        out = results[0]
+        lse = results[1].float()
+        return out, lse, results[6], results[7]
 
     results = torch.ops.aten._scaled_dot_product_cudnn_attention(
         Q,
@@ -231,6 +290,22 @@ def efficient_attn_sdp_forward_native(
     scale = (
         softmax_scale if softmax_scale is not None else (1.0 / math.sqrt(Q.shape[-1]))
     )
+
+    if flag_gems.vendor_name == "kunlunxin":
+        results = flag_gems._scaled_dot_product_cudnn_attention(
+            Q,
+            K,
+            V,
+            attn_bias,
+            compute_log_sumexp=True,
+            dropout_p=dropout_p,
+            is_causal=is_causal,
+            return_debug_mask=False,
+            scale=scale,
+        )
+        actual_seq_len = Q.shape[2]
+        lse_clipped = results[1][:, :, :actual_seq_len].float().contiguous()
+        return results[0], lse_clipped, results[6], results[7]
 
     results = torch.ops.aten._scaled_dot_product_efficient_attention(
         Q,
@@ -775,7 +850,7 @@ def _sdp_flash_attn_bwd_gems(
     philox_offset,
     scale=None,
 ):
-    return flag_gems.ops.scaled_dot_product_flash_attention_backward(
+    return _attention_gems_op("scaled_dot_product_flash_attention_backward")(
         dOut_bshd,
         Q_bshd,
         K_bshd,
@@ -798,6 +873,13 @@ def _sdp_flash_attn_bwd_gems(
 @pytest.mark.skipif(
     flag_gems.vendor_name == "enflame",
     reason="aten and cpu dosenot support",
+)
+@pytest.mark.skip_native(
+    vendors=["kunlunxin"],
+    reason=(
+        "aten::_flash_attention_forward is unavailable on P800 (CPU fallback "
+        "only), so the native saved-state baseline cannot be constructed"
+    ),
 )
 @pytest.mark.scaled_dot_product_flash_attention_backward
 @pytest.mark.parametrize("is_causal", [False, True])
@@ -971,7 +1053,7 @@ def _cudnn_attn_bwd_gems(
     # FlagGems Triton kernel expects 3-D lse (B, H, S); the forward now
     # returns the raw 4-D tensor so that the aten reference (cuDNN) is happy.
     lse_3d = lse.squeeze(-1) if lse.dim() == 4 else lse
-    return flag_gems.ops.scaled_dot_product_cudnn_attention_backward(
+    return _attention_gems_op("scaled_dot_product_cudnn_attention_backward")(
         dOut_bhsd,
         Q_bhsd,
         K_bhsd,
@@ -994,11 +1076,13 @@ def _cudnn_attn_bwd_gems(
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
 @pytest.mark.skip_native(
-    vendors=["enflame"],
+    vendors=["enflame", "kunlunxin"],
     reason=(
-        "torch_gcu has no PrivateUse1 kernel for "
-        "aten::_scaled_dot_product_cudnn_attention_backward, so only the Triton "
-        "candidate is benchmarked"
+        "native saved-state forward/backward unavailable on this vendor "
+        "(torch_gcu has no PrivateUse1 kernel for "
+        "aten::_scaled_dot_product_cudnn_attention_backward; P800 has no "
+        "native cuDNN flash attention forward), so only the Gems candidate is "
+        "benchmarked"
     ),
 )
 @pytest.mark.scaled_dot_product_cudnn_attention_backward
@@ -1080,7 +1164,7 @@ def efficient_attn_bwd_input_fn(config, dtype, device):
     K_bshd = K_bhsd.permute(0, 2, 1, 3).contiguous()
     V_bshd = V_bhsd.permute(0, 2, 1, 3).contiguous()
 
-    if _ENFLAME_NO_ATEN_EFFICIENT_FORWARD:
+    if _NO_ATEN_EFFICIENT_FORWARD:
         # Only a CPU fallback is registered for the efficient-attention forward
         # on this vendor, so the saved state is produced by the flash forward
         # FlagGems implements here. It already returns BSHD output with an
@@ -1203,7 +1287,7 @@ def _efficient_attn_bwd_gems(
     lse,
     scale=None,
 ):
-    return flag_gems.ops.efficient_attention_backward(
+    return _attention_gems_op("efficient_attention_backward")(
         dOut_bshd,
         Q_bshd,
         K_bshd,
@@ -1228,11 +1312,13 @@ def _efficient_attn_bwd_gems(
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
 @pytest.mark.skip_native(
-    vendors=["enflame"],
+    vendors=["enflame", "kunlunxin"],
     reason=(
-        "torch_gcu has no PrivateUse1 kernel for "
-        "aten::_efficient_attention_backward, so the native baseline leg cannot "
-        "run on this vendor"
+        "native efficient-attention forward/backward is unavailable or "
+        "unstable on this vendor (torch_gcu has no PrivateUse1 kernel for "
+        "aten::_efficient_attention_backward; P800 native efficient attention "
+        "hits wait-for-noc-idle-timeout at head_size=128), so only the Gems "
+        "candidate is benchmarked"
     ),
 )
 @pytest.mark.efficient_attention_backward
@@ -1406,7 +1492,7 @@ def _sdp_eff_attn_bwd_gems(
     is_causal,
     scale=None,
 ):
-    return flag_gems.ops.scaled_dot_product_efficient_attention_backward(
+    return _attention_gems_op("scaled_dot_product_efficient_attention_backward")(
         dOut_bhsd,
         Q_bhsd,
         K_bhsd,
@@ -1424,6 +1510,15 @@ def _sdp_eff_attn_bwd_gems(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+@pytest.mark.skip_native(
+    vendors=["kunlunxin"],
+    reason=(
+        "P800 native efficient-attention forward/backward shares the "
+        "wait-for-noc-idle-timeout path observed at head_size=128 (and has no "
+        "registered flash/cuDNN-style saved-state network), so only the Gems "
+        "candidate is benchmarked against the H800 baseline"
+    ),
+)
 @pytest.mark.scaled_dot_product_efficient_attention_backward
 def test_perf_scaled_dot_product_efficient_attention_backward():
     bench = SdpEfficientAttentionBackwardBenchmark(
