@@ -52,7 +52,7 @@ def sqrt_kernel(
 
 
 def _sqrt_forward(A):
-    logger.debug("GEMS_NVIDIA SQRT")
+    logger.debug("GEMS_NVIDIA_HOPPER SQRT")
     # The tuned kernel assumes contiguous real floating-point storage.
     if not A.is_contiguous() or A.dtype not in (
         torch.float16,
@@ -75,7 +75,7 @@ def sqrt(A):
 
 
 def sqrt_(A):
-    logger.debug("GEMS_NVIDIA SQRT_")
+    logger.debug("GEMS_NVIDIA_HOPPER SQRT_")
     output = torch.empty_like(A)
     n_elements = A.numel()
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)

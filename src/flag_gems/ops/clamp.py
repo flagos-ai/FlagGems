@@ -19,6 +19,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.type_utils import convert_scalar_to_dtype
 
 logger = logging.getLogger(__name__)
 
@@ -26,19 +27,23 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(promotion_methods=[(0, 1, 2, "DEFAULT")])
 @triton.jit
 def clamp_func_tensor(x, mini, maxi):
-    return tl.minimum(maxi, tl.maximum(mini, x.to(tl.float32)))
+    return tl.minimum(
+        maxi,
+        tl.maximum(mini, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL),
+        propagate_nan=tl.PropagateNan.ALL,
+    )
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def clamp_func_min_tensor(x, mini):
-    return tl.maximum(mini, x.to(tl.float32))
+    return tl.maximum(mini, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL)
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def clamp_func_max_tensor(x, maxi):
-    return tl.minimum(maxi, x.to(tl.float32))
+    return tl.minimum(maxi, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL)
 
 
 def clamp_tensor(A, mini=None, maxi=None):
@@ -70,19 +75,23 @@ def clamp_tensor_(A, mini=None, maxi=None):
 )
 @triton.jit
 def clamp_func(x, mini, maxi):
-    return tl.minimum(maxi, tl.maximum(mini, x.to(tl.float32)))
+    return tl.minimum(
+        maxi,
+        tl.maximum(mini, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL),
+        propagate_nan=tl.PropagateNan.ALL,
+    )
 
 
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def clamp_func_min(x, mini):
-    return tl.maximum(mini, x.to(tl.float32))
+    return tl.maximum(mini, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL)
 
 
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def clamp_func_max(x, maxi):
-    return tl.minimum(maxi, x.to(tl.float32))
+    return tl.minimum(maxi, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL)
 
 
 class ClampMinFunction(torch.autograd.Function):
@@ -107,6 +116,9 @@ def clamp_min(A, mini):
     logger.debug("GEMS CLAMP_MIN")
     if mini is None:
         raise ValueError("Mini must not be None")
+    # ATen casts integral scalars to the tensor's dtype before the op; match
+    # its overflow rules here (see convert_scalar_to_dtype).
+    mini = convert_scalar_to_dtype(mini, A.dtype)
     if torch.is_grad_enabled() and A.requires_grad:
         return ClampMinFunction.apply(A, mini)
     return clamp_func_min(A, mini)
@@ -116,6 +128,7 @@ def clamp_min_(A, mini):
     logger.debug("GEMS CLAMP__MIN")
     if mini is None:
         raise ValueError("Mini must not be None")
+    mini = convert_scalar_to_dtype(mini, A.dtype)
     return clamp_func_min(A, mini, out0=A)
 
 
@@ -123,7 +136,12 @@ def clamp(A, mini=None, maxi=None):
     logger.debug("GEMS CLAMP")
     if mini is None and maxi is None:
         raise ValueError("At least one of mini or maxi must not be None")
-    elif mini is None:
+    # Same scalar-conversion contract as clip (see convert_scalar_to_dtype).
+    if maxi is not None:
+        maxi = convert_scalar_to_dtype(maxi, A.dtype)
+    if mini is not None:
+        mini = convert_scalar_to_dtype(mini, A.dtype)
+    if mini is None:
         return clamp_func_max(A, maxi)
     elif maxi is None:
         return clamp_func_min(A, mini)
@@ -135,7 +153,11 @@ def clamp_(A, mini=None, maxi=None):
     logger.debug("GEMS CLAMP_")
     if mini is None and maxi is None:
         raise ValueError("At least one of mini or maxi must not be None")
-    elif mini is None:
+    if maxi is not None:
+        maxi = convert_scalar_to_dtype(maxi, A.dtype)
+    if mini is not None:
+        mini = convert_scalar_to_dtype(mini, A.dtype)
+    if mini is None:
         return clamp_func_max(A, maxi, out0=A)
     elif maxi is None:
         return clamp_func_min(A, mini, out0=A)

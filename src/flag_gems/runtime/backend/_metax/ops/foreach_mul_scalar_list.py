@@ -22,11 +22,14 @@ single 2D-grid launch: program_id(1) selects the tensor slot, program_id(0) the
 element block.  Anything non-uniform falls back to one launch per tensor.
 """
 
+import logging
 import struct
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 _NW = 4
@@ -423,6 +426,7 @@ def _launch_one(t, o, n, mode, flat, s_f, s_hi, s_lo, s_i):
 
 
 def foreach_mul_scalar_list(self, scalars=None, *args, **kwargs):
+    logger.debug("GEMS_METAX FOREACH_MUL_SCALAR_LIST")
     tensors = self
     if isinstance(tensors, torch.Tensor):
         tensors = [tensors]
