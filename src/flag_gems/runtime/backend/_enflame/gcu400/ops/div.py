@@ -174,7 +174,7 @@ _TRUNC_FLAT_DTYPES = (torch.float16, torch.float32, torch.bfloat16)
 
 
 def true_divide(A, B):
-    logger.debug("GEMS_ENFLAME TRUE_DIVIDE")
+    logger.debug("GEMS_ENFLAME_GCU400 TRUE_DIVIDE")
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
         flat = _try_flat_tensor(
             A,
@@ -197,7 +197,7 @@ def true_divide(A, B):
 
 
 def true_divide_(A, B):
-    logger.debug("GEMS_ENFLAME TRUE_DIVIDE_")
+    logger.debug("GEMS_ENFLAME_GCU400 TRUE_DIVIDE_")
     if isinstance(B, torch.Tensor):
         flat = _try_flat_tensor(
             A,
@@ -253,7 +253,7 @@ def trunc_div_int_func_scalar_tensor(x, y):
 
 
 def trunc_divide(A, B):
-    logger.debug("GEMS_ENFLAME TRUNC_DIVIDE")
+    logger.debug("GEMS_ENFLAME_GCU400 TRUNC_DIVIDE")
     # Integer types: dedicated int kernels (Triton // is C-style truncation)
     if isinstance(A, torch.Tensor) and not A.is_floating_point():
         if isinstance(B, torch.Tensor):
@@ -308,7 +308,7 @@ def _trunc_divide_scalars(A, B):
 
 
 def trunc_divide_(A, B):
-    logger.debug("GEMS_ENFLAME TRUNC_DIVIDE_")
+    logger.debug("GEMS_ENFLAME_GCU400 TRUNC_DIVIDE_")
     # Integer types: dedicated int kernels (Triton // is C-style truncation)
     if not A.is_floating_point():
         if isinstance(B, torch.Tensor):
@@ -773,7 +773,7 @@ def _try_flat_scalar(A, B, out, kernel=None, wide16=False, dtypes=None):
 
 
 def floor_divide(A, B):
-    logger.debug("GEMS_ENFLAME FLOOR_DIVIDE")
+    logger.debug("GEMS_ENFLAME_GCU400 FLOOR_DIVIDE")
     # gcu400: pointwise_dynamic allocates its output with ``empty_like`` of the
     # first input, so a non-contiguous input makes the store use a
     # non-contiguous block_ptr.  The backend's block_ptr store lowering writes
@@ -824,7 +824,7 @@ def floor_divide(A, B):
 
 
 def floor_divide_(A, B):
-    logger.debug("GEMS_ENFLAME FLOOR_DIVIDE_")
+    logger.debug("GEMS_ENFLAME_GCU400 FLOOR_DIVIDE_")
     if isinstance(A, torch.Tensor) and not A.is_contiguous():
         # Same block_ptr store issue as floor_divide: writing into a
         # non-contiguous destination corrupts the result, so compute into a
@@ -910,7 +910,7 @@ def rem_st(x, y):
 
 
 def remainder(A, B):
-    logger.debug("GEMS_ENFLAME FLOOR_DIVIDE")
+    logger.debug("GEMS_ENFLAME_GCU400 REMAINDER")
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
         return rem_tt(A, B)
     elif isinstance(A, torch.Tensor):
@@ -923,7 +923,7 @@ def remainder(A, B):
 
 
 def remainder_(A, B):
-    logger.debug("GEMS_ENFLAME REMAINDER_")
+    logger.debug("GEMS_ENFLAME_GCU400 REMAINDER_")
     if isinstance(B, torch.Tensor):
         return rem_tt(A, B, out0=A)
     else:
