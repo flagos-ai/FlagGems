@@ -78,7 +78,7 @@ def to_cpu(value):
     return value
 
 
-DTYPES = list(dict.fromkeys([*utils.FLOAT_DTYPES, torch.float64]))
+DTYPES = utils.ALL_FLOAT_DTYPES
 TOL = {
     torch.float16: (0.002, 0.0005),
     torch.bfloat16: (0.016, 0.003),
@@ -206,9 +206,7 @@ def test_registered_forward_backward(op):
             torch.testing.assert_close(a, b, rtol=3e-05, atol=2e-06)
 
 
-_test_scatter_reduce_edges_DTYPES = list(
-    dict.fromkeys([*utils.FLOAT_DTYPES, torch.float64])
-)
+_test_scatter_reduce_edges_DTYPES = utils.ALL_FLOAT_DTYPES
 
 
 def close(a, b, dtype):
@@ -290,9 +288,7 @@ def test_index_autograd(op, dtype, strided):
 
 
 OPS = ["scatter_reduce"]
-_test_scatter_reduce_prepared_DTYPES = list(
-    dict.fromkeys([*utils.FLOAT_DTYPES, torch.float64])
-)
+_test_scatter_reduce_prepared_DTYPES = utils.ALL_FLOAT_DTYPES
 
 
 def _graph(op, dtype, variant):
@@ -348,6 +344,8 @@ def test_prepared_fresh_gradients(op, dtype, variant, layout):
     ],
 )
 def test_prepared_current_stream_and_hooks(op, monkeypatch):
+    if flag_gems.vendor_name != "nvidia" or not torch.cuda.is_available():
+        pytest.skip("requires NVIDIA CUDA streams")
     xs, refs, y, expected = _graph("scatter_reduce", torch.float32, 0)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())

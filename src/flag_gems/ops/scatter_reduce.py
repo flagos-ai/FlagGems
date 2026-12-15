@@ -15,7 +15,7 @@
 
 import logging
 import math
-import weakref
+from functools import partial
 
 import torch
 import triton
@@ -24,9 +24,12 @@ import triton.language as tl
 import flag_gems
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.index_autograd import (
+    IndexBackwardFunction,
+    _overwrite_rows,
+    index_autograd,
+)
 from flag_gems.utils.indexing import contiguous_strides
-from flag_gems.utils.indexing import pack_tensors as _pack
-from flag_gems.utils.indexing import unpack_tensors as _unpack
 from flag_gems.utils.kernel_utils import PreparedLaunch as Launch
 from flag_gems.utils.kernel_utils import strided_offset as offset
 
@@ -524,35 +527,6 @@ def scatter_reduce_backward(
 
 
 @triton.jit
-def _overwrite_rows(
-    G,
-    I,
-    DX,
-    DV,
-    D: tl.constexpr,
-    K: tl.constexpr,
-    SHARED: tl.constexpr,
-    GS0: tl.constexpr,
-    IS0: tl.constexpr,
-    IS1: tl.constexpr,
-    BD: tl.constexpr,
-    BK: tl.constexpr,
-):
-    row = tl.program_id(0)
-    d, k = (tl.arange(0, BD), tl.arange(0, BK))
-    base = 0 if SHARED else row * IS0
-    indices = tl.load(I + base + k * IS1, k < K, other=D).to(tl.int64)
-    indices = tl.where(indices < 0, indices + D, indices)
-    # A row histogram computes touched destinations in O(K + D), avoiding
-    # the former D-by-K comparison matrix. Integer counts preserve duplicates.
-    touched = tl.histogram(indices.to(tl.int32), BD, mask=k < K) > 0
-    g = tl.load(G + row * GS0 + d, d < D, other=0)
-    v = tl.load(G + row * GS0 + indices, k < K, other=0)
-    tl.store(DX + row * D + d, tl.where(touched, 0, g), d < D)
-    tl.store(DV + row * K + k, v, k < K)
-
-
-@triton.jit
 def _reduce_small_rows(
     G,
     X,
@@ -608,23 +582,10 @@ def _reduce_small_rows(
     tl.store(DS + row * K + k, ds, k < K)
 
 
-def prepare_index(inputs, p, tensors):
+def prepare_index(inputs, p, slots):
     """Return a guarded fast plan or keep the existing general implementation."""
     x = inputs[0]
     shape, dtype, device, n = (tuple(x.shape), x.dtype, x.device, x.numel())
-    slots = {id(t): i for (i, t) in enumerate(tensors)}
-    protected = [
-        p[k] for k in ("index", "mask") if k in p and isinstance(p[k], torch.Tensor)
-    ]
-    protected += [t for t in p.get("indices", []) if t is not None]
-    protected = [
-        (
-            slots[id(t)],
-            weakref.ref(t),
-            (tuple(t.shape), t.stride(), t.dtype, t.device, t.data_ptr() & 15),
-        )
-        for t in protected
-    ]
     if p["reduce"] == "sum":
         index, src = (p["index"], inputs[1])
         if src.shape != index.shape:
@@ -722,28 +683,7 @@ def prepare_index(inputs, p, tensors):
     else:
         return None
 
-    def guarded(saved, grad):
-        if (
-            not grad.is_contiguous()
-            or grad.dtype != dtype
-            or grad.device != device
-            or grad.data_ptr() & 15
-        ):
-            return None
-        for slot, original, spec in protected:
-            t = saved[slot]
-            if (
-                t is not original()
-                and (tuple(t.shape), t.stride(), t.dtype, t.device, t.data_ptr() & 15)
-                != spec
-            ):
-                return None
-        if torch_device_fn.current_device() == device.index:
-            return backward(saved, grad)
-        with torch_device_fn.device(device):
-            return backward(saved, grad)
-
-    return guarded
+    return backward
 
 
 def _invoke(raw, inputs, p):
@@ -753,43 +693,17 @@ def _invoke(raw, inputs, p):
     )
 
 
-class IndexBackwardFunction(torch.autograd.Function):
-
-    @staticmethod
-    def forward(ctx, raw, p, *inputs):
-        result = _invoke(raw, inputs, p)
-        tensors = list(inputs)
-        ctx.ninputs = len(inputs)
-        extras = dict(p)
-        extras["result"] = result
-        ctx.packed = _pack(extras, tensors)
-        ctx.prepared = prepare_index(inputs, extras, tensors)
-        ctx.save_for_backward(*tensors)
-        return result
-
-    @staticmethod
-    def backward(ctx, grad, *unused):
-        if torch.is_grad_enabled():
-            return _once_backward(ctx, grad, *unused)
-        tensors = ctx.saved_tensors
-        if ctx.prepared is not None:
-            result = ctx.prepared(tensors, grad)
-            if result is not None:
-                return (None, None, *result)
-        inputs = tensors[: ctx.ninputs]
-        p = _unpack(ctx.packed, tensors)
-        x = inputs[0]
-        grads = scatter_reduce_backward(
-            grad,
-            x,
-            p["dim"],
-            p["index"],
-            inputs[1],
-            p["reduce"],
-            p["include_self"],
-            p["result"],
-        )
-        return (None, None, *grads)
+def _vjp(grad, inputs, p):
+    return scatter_reduce_backward(
+        grad,
+        inputs[0],
+        p["dim"],
+        p["index"],
+        inputs[1],
+        p["reduce"],
+        p["include_self"],
+        p["result"],
+    )
 
 
 class ScalarScatterBackwardFunction(torch.autograd.Function):
@@ -805,7 +719,10 @@ class ScalarScatterBackwardFunction(torch.autograd.Function):
         if inputs[0].dtype == torch.float64:
             raw = scalar_reduce_fp64_forward
         result = IndexBackwardFunction.forward(
-            ctx, raw, params, *(scalar_to_vector(t) for t in inputs)
+            ctx,
+            (partial(_invoke, raw), prepare_index, _vjp, True),
+            params,
+            *(scalar_to_vector(t) for t in inputs),
         )
         return vector_to_scalar(result) if ctx.scalar_ranks[0] == 0 else result
 
@@ -825,7 +742,7 @@ class ScalarScatterBackwardFunction(torch.autograd.Function):
         )
 
 
-def index_autograd(raw, inputs, p):
+def _scatter_autograd(raw, inputs, p):
     if scalar_scatter_layout(*inputs, p["index"]):
         if p["dim"] not in (-1, 0):
             raise IndexError("dimension out of range for scalar scatter")
@@ -837,14 +754,9 @@ def index_autograd(raw, inputs, p):
             raw = scalar_reduce_fp64_forward
         result = _invoke(raw, tuple((scalar_to_vector(t) for t in inputs)), params)
         return vector_to_scalar(result) if inputs[0].ndim == 0 else result
-    if torch.is_grad_enabled() and any((t.requires_grad for t in inputs)):
-        return IndexBackwardFunction.apply(raw, p, *inputs)
-    return _invoke(raw, inputs, p)
-
-
-@torch.autograd.function.once_differentiable
-def _once_backward(ctx, grad, *unused):
-    return IndexBackwardFunction.backward(ctx, grad, *unused)
+    return index_autograd(
+        inputs, p, partial(_invoke, raw), prepare_index, _vjp, save_result=True
+    )
 
 
 logger = logging.getLogger(__name__)
@@ -2731,6 +2643,7 @@ def scatter_reduce(
     _use_product_lock=False,
     _product_grid_limit=None,
 ):
+    logger.debug("GEMS SCATTER_REDUCE")
     if _deduplicate_programs or _use_product_lock or _product_grid_limit is not None:
         return _scatter_reduce_forward_impl(
             inp,
@@ -2743,7 +2656,7 @@ def scatter_reduce(
             _use_product_lock=_use_product_lock,
             _product_grid_limit=_product_grid_limit,
         )
-    return index_autograd(
+    return _scatter_autograd(
         _scatter_reduce_forward_impl,
         [inp, src],
         {"dim": dim, "index": index, "reduce": reduce, "include_self": include_self},
@@ -2843,7 +2756,6 @@ def _scatter_reduce_forward_impl(
     Returns:
         Output tensor with same shape and dtype as inp.
     """
-    logger.debug("GEMS SCATTER_REDUCE")
 
     assert reduce in (
         "sum",
