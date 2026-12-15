@@ -14,9 +14,10 @@
 
 import importlib
 
-import flag_gems
 import pytest
 import torch
+
+import flag_gems
 
 from . import accuracy_utils as utils
 
@@ -210,7 +211,6 @@ def test_clamp_tensor_bound_nonfinite_contract(dtype, layout, case, mode):
     _assert_exact(device_hi_storage, hi_storage)
     if mode == "inplace":
         assert actual is inp
-
 
 
 @pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon contiguous kernel")
