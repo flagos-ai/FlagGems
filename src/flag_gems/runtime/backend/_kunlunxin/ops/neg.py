@@ -95,18 +95,18 @@ def neg_func(x):
 
 
 @triton.jit
-def _neg_xor_kernel(G, O, TILE: tl.constexpr, SIGN: tl.constexpr):
+def _neg_xor_kernel(G, Out, TILE: tl.constexpr, SIGN: tl.constexpr):
     pid = ext.program_id(0)
     tid = pid * TILE + tl.arange(0, TILE)
     gi = G.to(tl.pointer_type(tl.int32))
-    oi = O.to(tl.pointer_type(tl.int32))
+    oi = Out.to(tl.pointer_type(tl.int32))
     tl.store(oi + tid, tl.load(gi + tid) ^ SIGN)
 
 
 @triton.jit
 def _neg_xor_tail_kernel(
     G,
-    O,
+    Out,
     num_tasks: tl.constexpr,
     tile_size: tl.constexpr,
     SIGN: tl.constexpr,
@@ -116,7 +116,7 @@ def _neg_xor_tail_kernel(
     tid = OFFSET + pid * tile_size + tl.arange(0, tile_size)
     mask = tid < OFFSET + num_tasks
     gi = G.to(tl.pointer_type(tl.int32))
-    oi = O.to(tl.pointer_type(tl.int32))
+    oi = Out.to(tl.pointer_type(tl.int32))
     tl.store(oi + tid, tl.load(gi + tid, mask=mask, other=0) ^ SIGN, mask=mask)
 
 
@@ -132,7 +132,7 @@ def _offset(index, shape: tl.constexpr, strides: tl.constexpr):
 @triton.jit
 def _neg_value_kernel(
     G,
-    O,
+    Out,
     N,
     OFFSET: tl.constexpr,
     SHAPE: tl.constexpr,
@@ -144,7 +144,7 @@ def _neg_value_kernel(
     mask = i < N
     src = OFFSET + (i if CONTIGUOUS else _offset(i, SHAPE, GS))
     g = tl.load(G + src, mask=mask, other=0)
-    tl.store(O + OFFSET + i, _neg_value(g), mask=mask)
+    tl.store(Out + OFFSET + i, _neg_value(g), mask=mask)
 
 
 def _num_warps(tile_size):
