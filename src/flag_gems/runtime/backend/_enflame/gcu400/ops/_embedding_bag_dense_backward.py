@@ -388,7 +388,7 @@ def _embedding_bag_dense_backward(
     padding_idx: int = -1,
 ) -> torch.Tensor:
     """Compute gradient for embedding_bag dense backward (GCU400 tuned)."""
-    logger.debug("GEMS_ENFLAME _EMBEDDING_BAG_DENSE_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 _EMBEDDING_BAG_DENSE_BACKWARD")
 
     assert indices.dtype in (
         torch.int32,

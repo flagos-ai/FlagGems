@@ -893,7 +893,7 @@ def _launch_bmm_mma(a, b, out, *, wide):
 
 
 def bmm(a, b, *, out=None):
-    logger.debug("GEMS METAX BMM")
+    logger.debug("GEMS_METAX BMM")
     assert a.shape[0] == b.shape[0], "Batch dim mismatch"
     assert a.shape[2] == b.shape[1], "K dim mismatch"
     shape = (a.shape[0], a.shape[1], b.shape[2])

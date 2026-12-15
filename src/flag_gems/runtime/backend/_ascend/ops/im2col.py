@@ -43,6 +43,8 @@ Kernel shape: vec-explicit.
                     tl.load, which is correct but runs on the scalar unit.
 """
 
+import logging
+
 import torch
 
 try:  # torch_npu must be imported before triton on this target
@@ -53,6 +55,8 @@ except Exception:  # pragma: no cover
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 def _parse_2tuple(x, name):
@@ -323,6 +327,7 @@ def _padded_input(x, pH, pW, nvec):
 
 
 def im2col(input, kernel_size, dilation=1, padding=0, stride=1):
+    logger.debug("GEMS_ASCEND IM2COL")
     x = input
     if x.ndim == 3:
         x = x.unsqueeze(0)

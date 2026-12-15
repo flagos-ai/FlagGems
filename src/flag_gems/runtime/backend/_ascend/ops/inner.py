@@ -43,9 +43,13 @@ layouts are distinguished:
 * more than four leading dims -> the outermost dim is sliced (zero-copy view).
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_LEAD_DIMS = 4
 _ZERO_BLOCK = 256
@@ -726,6 +730,7 @@ def _scale_into(x, s):
 # entry point
 # --------------------------------------------------------------------------- #
 def inner(self, other):
+    logger.debug("GEMS_ASCEND INNER")
     if self.dim() == 0 and other.dim() == 0:
         out_dtype = torch.promote_types(self.dtype, other.dtype)
         out = torch.empty((), dtype=out_dtype, device=self.device)
