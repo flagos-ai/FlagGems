@@ -39,6 +39,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .pad import constant_pad_nd
+
 logger = logging.getLogger(__name__)
 
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
@@ -726,7 +728,7 @@ def _get_padded_input(x, pad_tuple):
         and ent[0]._version == x._version
     ):
         return ent[1]
-    xp = torch.nn.functional.pad(x, pad_tuple)
+    xp = constant_pad_nd(x, pad_tuple, 0.0)
     if len(_PAD_CACHE) >= _PAD_CACHE_MAX:
         _PAD_CACHE.clear()
     _PAD_CACHE[key] = (x, xp)
