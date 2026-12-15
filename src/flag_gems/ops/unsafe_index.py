@@ -31,7 +31,10 @@ def unsafe_index_backward(grad_output, self, indices):
     As with the unsafe forward, index values must lie in [-size, size).
     Valid negative indices wrap; out-of-range values have undefined behavior.
     """
-    return indexed(grad_output, self, indices, 1)
+    # Preserve Python negative indices while bounding every atomic address.
+    if self.numel() == 0:
+        return torch.empty_like(self)
+    return indexed(grad_output, self, indices, 1, clamp=1)
 
 
 class IndexBackwardFunction(torch.autograd.Function):
@@ -406,6 +409,7 @@ def _eliminate_scalar_indices(inp, indices):
 
 
 def unsafe_index(inp, indices):
+    logger.debug("GEMS UNSAFE_INDEX")
     if torch.is_grad_enabled() and inp.requires_grad:
         return IndexBackwardFunction.apply(inp, tuple(indices))
     return _unsafe_index_forward_impl(inp, indices)
@@ -420,7 +424,6 @@ def _unsafe_index_forward_impl(inp, indices):
     input/output strides, so no input permute/contiguous and no output
     post-permute is ever needed.
     """
-    logger.debug("GEMS UNSAFE_INDEX")
     if not indices:
         raise ValueError("at least one index must be provided")
     indices = _check_indices(inp, list(indices))

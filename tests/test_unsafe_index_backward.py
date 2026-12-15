@@ -78,7 +78,7 @@ def to_cpu(value):
     return value
 
 
-DTYPES = list(dict.fromkeys([*utils.FLOAT_DTYPES, torch.float64]))
+DTYPES = utils.ALL_FLOAT_DTYPES
 TOL = {
     torch.float16: (0.002, 0.0005),
     torch.bfloat16: (0.016, 0.003),
@@ -207,9 +207,7 @@ def test_registered_forward_backward(op):
             torch.testing.assert_close(a, b, rtol=3e-05, atol=2e-06)
 
 
-_test_unsafe_index_edges_DTYPES = list(
-    dict.fromkeys([*utils.FLOAT_DTYPES, torch.float64])
-)
+_test_unsafe_index_edges_DTYPES = utils.ALL_FLOAT_DTYPES
 
 
 def close(a, b, dtype):
@@ -295,3 +293,14 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.unsafe_index_backward
+def test_backward_bounds_atomic_writes():
+    x = torch.empty(3, device=flag_gems.device)
+    idx = torch.tensor([-20, -1, 20], device=x.device)
+    g = torch.tensor([1.0, 2.0, 4.0], device=x.device)
+    actual = flag_gems.unsafe_index_backward(g, x, [idx])
+    utils.gems_assert_equal(
+        actual, utils.to_reference(torch.tensor([1.0, 0.0, 6.0], device=x.device))
+    )
