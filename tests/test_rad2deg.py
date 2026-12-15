@@ -114,6 +114,11 @@ def test_rad2deg_backward_noncontiguous(dtype):
 
 @pytest.mark.rad2deg_backward
 def test_rad2deg_backward_single_kernel():
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame GCU torch.profiler reports device_time_total==0 for every GCU "
+            "kernel event, so the launch count cannot be observed"
+        )
     from torch.profiler import ProfilerActivity, profile
 
     inp = torch.randn(

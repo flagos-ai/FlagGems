@@ -197,7 +197,7 @@ def elu_backward(
     is_result=False,
     self_or_result=None,
 ):
-    logger.debug("GEMS_ENFLAME ELU_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 ELU_BACKWARD")
     grad = grad_output.contiguous()
     sor = (grad_output if self_or_result is None else self_or_result).contiguous()
     out_dtype = torch.result_type(grad, sor)
