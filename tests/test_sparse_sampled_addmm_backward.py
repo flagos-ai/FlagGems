@@ -162,13 +162,21 @@ def test_sparse_sampled_addmm_backward_batched_csr_non_contiguous(batched):
         .transpose(-1, -2)
         .requires_grad_()
     )
-    ref_inp = inp.detach().to(dtype=_ref_dtype(torch.float32)).clone().requires_grad_()
+    ref_inp = (
+        inp.detach()
+        .to(device=_ref_device(), dtype=_ref_dtype(torch.float32))
+        .clone()
+        .requires_grad_()
+    )
     ref_mat1 = utils.to_reference(mat1, True)
     ref_mat2 = utils.to_reference(mat2, True)
     ref = torch.sparse.sampled_addmm(ref_inp, ref_mat1, ref_mat2, beta=1.5, alpha=2.0)
     result = flag_gems.sparse_sampled_addmm(inp, mat1, mat2, beta=1.5, alpha=2.0)
     torch.testing.assert_close(
-        result.to_dense(), ref.to_dense().to(result.dtype), rtol=1e-4, atol=1e-5
+        result.to_dense().cpu(),
+        ref.to_dense().to(result.dtype).cpu(),
+        rtol=1e-4,
+        atol=1e-5,
     )
     grad = torch.randn_like(result.to_dense())
     if batched:
@@ -207,7 +215,9 @@ def test_sparse_sampled_addmm_backward_batched_csr_non_contiguous(batched):
             got = got.to_dense()
         if want.layout != torch.strided:
             want = want.to_dense()
-        torch.testing.assert_close(got, want.to(dtype=got.dtype), rtol=2e-4, atol=5e-3)
+        torch.testing.assert_close(
+            got.cpu(), want.to(dtype=got.dtype).cpu(), rtol=2e-4, atol=5e-3
+        )
 
 
 @pytest.mark.sparse_sampled_addmm_backward
