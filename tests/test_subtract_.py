@@ -42,8 +42,9 @@ def test_subtract(shape, alpha, dtype):
 
 @pytest.mark.subtract
 @pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
-def test_subtract_float_alpha_rejected(dtype):
-    """ATen rejects a fractional alpha for integral inputs; FlagGems must too."""
+@pytest.mark.parametrize("alpha", [0.5, 1.0])
+def test_subtract_float_alpha_rejected(dtype, alpha):
+    """ATen rejects floating alpha for integral inputs; FlagGems must too."""
     inp1 = torch.randint(-50, 50, (4,), dtype=torch.int32, device=flag_gems.device).to(
         dtype
     )
@@ -54,21 +55,24 @@ def test_subtract_float_alpha_rejected(dtype):
         RuntimeError,
         match="argument alpha must not be a floating point number",
     ):
-        flag_gems.subtract(inp1, inp2, alpha=0.5)
+        flag_gems.subtract(inp1, inp2, alpha=alpha)
 
 
 @pytest.mark.subtract_
 @pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
-def test_subtract__float_alpha_rejected(dtype):
-    """The in-place variant with a scalar other must reject fractional alpha too."""
+@pytest.mark.parametrize("alpha", [0.5, 1.0])
+def test_subtract__float_alpha_rejected(dtype, alpha):
+    """The in-place variant rejects floating alpha before modifying its input."""
     inp1 = torch.randint(-50, 50, (4,), dtype=torch.int32, device=flag_gems.device).to(
         dtype
     )
+    original = inp1.clone()
     with pytest.raises(
         RuntimeError,
         match="argument alpha must not be a floating point number",
     ):
-        flag_gems.subtract_(inp1, 2, alpha=0.5)
+        flag_gems.subtract_(inp1, 2, alpha=alpha)
+    assert torch.equal(inp1, original)
 
 
 @pytest.mark.subtract_
