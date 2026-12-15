@@ -30,6 +30,7 @@ from ._ctc_loss_backward import _ctc_loss_backward, _ctc_loss_backward_out
 from ._dirichlet_grad import _dirichlet_grad, _dirichlet_grad_into  # noqa: F401
 from ._dyn_quant_pack_4bit_weight import _dyn_quant_pack_4bit_weight
 from ._embedding_bag_dense_backward import _embedding_bag_dense_backward
+from .embedding_bag_backward import _embedding_bag_backward  # noqa: F401
 from ._embedding_bag_per_sample_weights_backward import (  # noqa: F401
     _embedding_bag_per_sample_weights_backward,
 )
@@ -1301,6 +1302,7 @@ __all__ = [
     "_ctc_loss_out",
     "_dyn_quant_pack_4bit_weight",
     "_embedding_bag",
+    "_embedding_bag_backward",
     "_embedding_bag_dense_backward",
     "_embedding_bag_forward_only",
     "_euclidean_dist",

@@ -185,6 +185,23 @@ def _inputs(index_values, offset_values, dtype, index_dtype, dim=17, strided=Fal
     weight = torch.randn((8, dim), generator=generator, dtype=torch.float64).to(dtype)
     indices = torch.tensor(index_values, dtype=index_dtype)
     offsets = torch.tensor(offset_values, dtype=index_dtype)
+    if strided and flag_gems.vendor_name == "kunlunxin":
+        # P800 hangs on non-contiguous device copies; build the same values
+        # and strides as views over contiguous device buffers.
+        weight = weight.t().contiguous().to(flag_gems.device).t()
+        stacked = torch.empty(
+            (indices.numel(), 2), dtype=indices.dtype, device="cpu"
+        )
+        stacked[:, 0] = indices
+        stacked[:, 1] = indices
+        indices = stacked.to(flag_gems.device)[:, 0]
+        stacked = torch.empty(
+            (offsets.numel(), 2), dtype=offsets.dtype, device="cpu"
+        )
+        stacked[:, 0] = offsets
+        stacked[:, 1] = offsets
+        offsets = stacked.to(flag_gems.device)[:, 0]
+        return weight, indices, offsets
     weight = weight.to(flag_gems.device)
     indices = indices.to(flag_gems.device)
     offsets = offsets.to(flag_gems.device)
@@ -195,10 +212,26 @@ def _inputs(index_values, offset_values, dtype, index_dtype, dim=17, strided=Fal
     return weight, indices, offsets
 
 
+def _oracle_values_to_cpu(tensor):
+    if (
+        flag_gems.vendor_name == "kunlunxin"
+        and tensor.device.type != "cpu"
+        and not tensor.is_contiguous()
+    ):
+        # P800 hangs on a non-contiguous device->host copy.  Copy the
+        # contiguous backing storage instead and rebuild the same strided
+        # view on CPU, preserving shape, strides and values.
+        base = tensor._base
+        if base is not None and base.is_contiguous() and base.device.type != "cpu":
+            offset = tensor.storage_offset() - base.storage_offset()
+            return base.cpu().as_strided(tensor.shape, tensor.stride(), offset)
+    return tensor.cpu()
+
+
 def _oracle(weight, indices, offsets, mode, include_last, padding, psw=None):
-    weight = weight.cpu().double()
-    rows = indices.cpu().tolist()
-    starts = offsets.cpu().tolist()
+    weight = _oracle_values_to_cpu(weight).double()
+    rows = _oracle_values_to_cpu(indices).tolist()
+    starts = _oracle_values_to_cpu(offsets).tolist()
     num_bags = len(starts) - int(include_last)
     out = torch.zeros((num_bags, weight.shape[1]), dtype=torch.float64)
     sizes = torch.zeros(num_bags, dtype=indices.dtype)
