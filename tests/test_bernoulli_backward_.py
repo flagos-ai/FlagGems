@@ -238,7 +238,8 @@ def test_zero_backward_results_are_independent(name, dtype, shape):
         output, leaf, torch.ones_like(output), retain_graph=True
     )[0]
     torch.testing.assert_close(first, torch.zeros_like(first), atol=0, rtol=0)
-    first.fill_(7)
+    assert first.is_contiguous()
+    first.add_(7)
     incoming = torch.full_like(output, float("nan"))
     second = torch.autograd.grad(output, leaf, incoming)[0]
     torch.testing.assert_close(second, torch.zeros_like(second), atol=0, rtol=0)
@@ -507,3 +508,24 @@ def test_tensor_zero_backward_active_backend_stream(
     assert launches and all(raw == expected for raw in launches)
     for actual in gradients:
         utils.gems_assert_equal(actual, utils.to_reference(torch.zeros_like(actual)))
+
+
+@pytest.mark.bernoulli_backward_
+@pytest.mark.skipif(not utils.fp64_is_supported, reason="requires FP64")
+@pytest.mark.parametrize("requires_grad", [False, True])
+def test_tensor_probability_double(requires_grad):
+    x = torch.zeros(3, device=flag_gems.device, requires_grad=requires_grad)
+    p = torch.tensor(
+        [0.0, 1.0, 0.0],
+        dtype=torch.float64,
+        device=x.device,
+        requires_grad=requires_grad,
+    )
+    with torch.library._scoped_library("aten", "IMPL") as lib:
+        flag_gems.only_enable(lib=lib, include=["bernoulli_"])
+        y = x.clone().bernoulli_(p)
+    utils.gems_assert_equal(y, utils.to_reference(p.float()))
+    if requires_grad:
+        for grad in torch.autograd.grad(y, (x, p), torch.ones_like(y)):
+            grad.add_(1)
+            utils.gems_assert_equal(grad, utils.to_reference(torch.ones_like(grad)))

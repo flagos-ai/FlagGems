@@ -24,20 +24,13 @@ from flag_gems import runtime
 from flag_gems.ops.bernoulli import bernoulli as _bernoulli_forward
 from flag_gems.ops.copy import copy_
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils.kernel_utils import copy_tensor
+from flag_gems.utils.indexing import contiguous_strides
+from flag_gems.utils.kernel_utils import PreparedLaunch, _copy_kernel, copy_tensor
 from flag_gems.utils.random_utils import (
     philox_backend_seed_offset,
     uint_to_uniform_float,
 )
 from flag_gems.utils.shape_utils import volume
-
-_ZERO_FILL_LAUNCHERS = {}
-
-
-@triton.jit
-def _zero_fill_kernel(OUT, N, BLOCK: tl.constexpr):
-    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    tl.store(OUT + i, tl.zeros((BLOCK,), tl.float32), i < N)
 
 
 def check_inplace(x):
@@ -57,22 +50,19 @@ def check_inplace(x):
 
 
 def make_zero_gradient(shape, dtype, device):
-    """Bind metadata/code in forward; allocate and initialize data in backward."""
-    if 0 in shape:
-        return lambda: torch.empty(shape, dtype=dtype, device=device)
-    key = (device, dtype)
-    launch = _ZERO_FILL_LAUNCHERS.get(key)
+    count = volume(shape)
+    fill = PreparedLaunch(
+        _copy_kernel,
+        triton.cdiv(count, 256),
+        (count, tuple(shape), contiguous_strides(shape), True, True, 256),
+    )
 
     def gradient():
-        nonlocal launch
-        out = torch.empty((), dtype=dtype, device=device)
-        if launch is None:
-            kernel = _zero_fill_kernel[1,](out, 1, 32, num_warps=1)
-            launch = kernel[1, 1, 1]
-            _ZERO_FILL_LAUNCHERS[key] = launch
-        else:
-            launch(out, 1, 32)
-        return out.expand(shape) if shape else out
+        out = torch.empty(shape, dtype=dtype, device=device)
+        if count:
+            with torch_device_fn.device(device):
+                fill(out, out)
+        return out
 
     return gradient
 
@@ -126,7 +116,6 @@ UNROLL = 4
 
 
 def _bernoulli_raw_forward(self, p=0.5, *, generator=None):
-    logger.debug("GEMS BERNOULLI_")
     N = volume(self.shape)
     grid_fn = lambda meta: (triton.cdiv(N, meta["BLOCK"] * UNROLL),)
 
@@ -151,10 +140,8 @@ def _bernoulli__forward(self, p=0.5, *, generator=None):
     return _bernoulli_raw_forward(self, p, generator=generator)
 
 
-_BERNOULLI_TENSOR_ZERO_LAUNCHERS = {}
-
-
 def bernoulli_(self, p=0.5, *, generator=None):
+    logger.debug("GEMS BERNOULLI_")
     if isinstance(p, torch.Tensor):
         check_inplace(self)
         if torch.is_grad_enabled() and (self.requires_grad or p.requires_grad):
@@ -168,16 +155,6 @@ def bernoulli_(self, p=0.5, *, generator=None):
     result = _bernoulli__forward(self, p, generator=generator)
     increment_version(self)
     return result
-
-
-@triton.jit
-def _bernoulli_tensor_zero_kernel(X, P, NEED_X: tl.constexpr, NEED_P: tl.constexpr):
-    # One warp initializes independent scalar buffers for the two zero gradients.
-    offsets = tl.arange(0, 32)
-    if NEED_X:
-        tl.store(X + offsets, 0.0, offsets < 1)
-    if NEED_P:
-        tl.store(P + offsets, 0.0, offsets < 1)
 
 
 class BernoulliTensorFunction(torch.autograd.Function):
@@ -222,75 +199,7 @@ class BernoulliInplace(torch.autograd.Function):
         return ctx.gradient_factory(), None, None
 
 
-_BERNOULLI_PACKED_ZERO_LAUNCHERS = {}
-
-
-@triton.jit
-def _bernoulli_packed_zero_kernel(BUFFER):
-    # Two distinct scalar cells back the two gradient views; one warp writes
-    # both cells, and every backward supplies a newly allocated buffer.
-    offset = tl.arange(0, 32)
-    tl.store(BUFFER + offset, 0.0, offset < 2)
-
-
 def _make_bernoulli_tensor_gradients(x_shape, p_shape, x_dtype, p_dtype, device, needs):
-    need_x, need_p = needs[:2]
-    active_x = need_x and 0 not in x_shape
-    active_p = need_p and 0 not in p_shape
-    if active_x and active_p and x_dtype == p_dtype and x_shape == p_shape:
-        shape = (2, *x_shape)
-        storage_strides = (1, *(0 for _ in x_shape))
-        packed_key = (device, x_dtype)
-        packed_launch = _BERNOULLI_PACKED_ZERO_LAUNCHERS.get(packed_key)
-
-        def packed_gradients():
-            nonlocal packed_launch
-            # Allocate exactly two scalar cells with the final view strides;
-            # no separate expand operation or dense gradient fill is needed.
-            storage = torch.empty_strided(
-                shape, storage_strides, dtype=x_dtype, device=device
-            )
-            if packed_launch is None:
-                kernel = _bernoulli_packed_zero_kernel[(1,)](storage, num_warps=1)
-                packed_launch = kernel[(1, 1, 1)]
-                _BERNOULLI_PACKED_ZERO_LAUNCHERS[packed_key] = packed_launch
-            else:
-                packed_launch(storage)
-            # Unbind only creates metadata views. Leading stride 1 keeps
-            # the two gradients in distinct, nonoverlapping scalar cells.
-            return (*storage.unbind(0), None)
-
-        return packed_gradients
-    key = (device, x_dtype, p_dtype, active_x, active_p)
-    launch = _BERNOULLI_TENSOR_ZERO_LAUNCHERS.get(key)
-
-    def gradients():
-        # Capture metadata/code only. Both allocations and all zero writes stay
-        # in backward and receive fresh pointers on each invocation.
-        nonlocal launch
-        gx = (
-            torch.empty(() if active_x else x_shape, dtype=x_dtype, device=device)
-            if need_x
-            else None
-        )
-        gp = (
-            torch.empty(() if active_p else p_shape, dtype=p_dtype, device=device)
-            if need_p
-            else None
-        )
-        if active_x or active_p:
-            if launch is None:
-                kernel = _bernoulli_tensor_zero_kernel[(1,)](
-                    gx, gp, active_x, active_p, num_warps=1
-                )
-                launch = kernel[(1, 1, 1)]
-                _BERNOULLI_TENSOR_ZERO_LAUNCHERS[key] = launch
-            else:
-                launch(gx, gp, active_x, active_p)
-        return (
-            gx.expand(x_shape) if active_x else gx,
-            gp.expand(p_shape) if active_p else gp,
-            None,
-        )
-
-    return gradients
+    gx = make_zero_gradient(x_shape, x_dtype, device)
+    gp = make_zero_gradient(p_shape, p_dtype, device)
+    return lambda: (gx() if needs[0] else None, gp() if needs[1] else None, None)
