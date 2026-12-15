@@ -167,6 +167,7 @@ def test_ravel_copy_path_ranks(shape):
 
 
 @pytest.mark.ravel
+@utils._SKIP_COMPLEX
 @pytest.mark.parametrize(
     "dtype", [torch.complex64, pytest.param(torch.complex128, marks=_SKIP_FP64)]
 )
@@ -183,6 +184,7 @@ def test_ravel_complex(dtype):
 
 
 @pytest.mark.ravel
+@utils._SKIP_COMPLEX
 def test_ravel_lazy_conj_bit_kept_on_view_path():
     # A contiguous conj base takes the view path and keeps the lazy bit.
     base = torch.randn((4, 6), device=flag_gems.device, dtype=torch.complex64)

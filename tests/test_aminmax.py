@@ -615,7 +615,10 @@ def test_aminmax_backward_noncontiguous_and_nan():
 
 
 @pytest.mark.aminmax_backward
+@utils._SKIP_CUDA_PROFILER_ON_NPU
 def test_aminmax_backward_single_kernel():
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip("torch.profiler reports no device_time_total for GCU kernel events")
     from torch.profiler import ProfilerActivity, profile
 
     inp = torch.randn((64, 512), dtype=torch.float16, device=flag_gems.device)

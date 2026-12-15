@@ -160,7 +160,7 @@ def _lt_cmp_run(A, B, out):
 
 
 def lt(A, B):
-    logger.debug("GEMS_ENFLAME LT")
+    logger.debug("GEMS_ENFLAME_GCU400 LT")
     if (
         A.numel() >= _SMALL_N
         and A.device == B.device
@@ -177,7 +177,7 @@ def lt(A, B):
 
 
 def lt_scalar(A, B):
-    logger.debug("GEMS_ENFLAME LT_SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU400 LT_SCALAR")
     if isinstance(B, (int, float)) and A.dtype in _FLOAT_DTYPES and A.is_contiguous():
         n = A.numel()
         if n > 0:

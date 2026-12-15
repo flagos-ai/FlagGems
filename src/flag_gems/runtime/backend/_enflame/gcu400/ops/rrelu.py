@@ -236,8 +236,8 @@ def _check_args(lower, upper):
 def rrelu(
     self, lower=DEFAULT_LOWER, upper=DEFAULT_UPPER, training=False, generator=None
 ):
-    logger.debug("GEMS_ENFLAME RRELU")
-    logger.debug("GEMS_ENFLAME RRELU_")
+    logger.debug("GEMS_ENFLAME_GCU400 RRELU")
+    logger.debug("GEMS_ENFLAME_GCU400 RRELU_")
     _check_args(lower, upper)
     n_elements = self.numel()
     if training:
@@ -259,6 +259,7 @@ def rrelu(
 def rrelu_(
     self, lower=DEFAULT_LOWER, upper=DEFAULT_UPPER, training=False, generator=None
 ):
+    logger.debug("GEMS_ENFLAME_GCU400 RRELU_")
     _check_args(lower, upper)
     n_elements = self.numel()
     if n_elements == 0:

@@ -20,31 +20,6 @@ import torch
 
 import flag_gems
 
-# The backward helpers moved out of ``flag_gems.ops.max`` in this source tree,
-# which makes the whole module uncollectable and turns the run's exit code into
-# 1. Skip the module on the enflame backend with the real cause instead of
-# failing collection for every operator of the run.
-#
-# enflame carries its own ``max_backward``/``evenly_distribute_backward`` in the
-# GCU400 backend package (GCU grid limits and the int64 argmax need a
-# specialised launch), and those reach the package top level through the backend
-# operator registry, so prefer them over the generic kernels.
-if flag_gems.vendor_name == "enflame" and hasattr(flag_gems, "max_backward"):
-    from flag_gems import evenly_distribute_backward, max_backward
-else:
-    try:
-        from flag_gems.ops.max import evenly_distribute_backward, max_backward
-    except ImportError as missing_op_error:
-        if flag_gems.vendor_name == "enflame":
-            pytest.skip(
-                "enflame GCU: flag_gems.ops.max does not export "
-                f"evenly_distribute_backward/max_backward ({missing_op_error}); "
-                "the test and the public ops are out of sync, not a GCU "
-                "limitation",
-                allow_module_level=True,
-            )
-        raise
-
 from . import accuracy_utils as utils
 from . import conftest as cfg
 
@@ -89,6 +64,19 @@ def test_max(shape, dtype):
     res_out = flag_gems.max(inp)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.max
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_max_propagates_nan(dtype):
+    inp = torch.zeros(4097, dtype=dtype, device=flag_gems.device)
+    inp[1] = float("nan")
+    ref_inp = utils.to_reference(inp)
+
+    ref_out = torch.max(ref_inp)
+    res_out = flag_gems.max(inp)
+
+    utils.gems_assert_equal(res_out, ref_out, equal_nan=True)
 
 
 @pytest.mark.max
@@ -235,7 +223,7 @@ def test_max_backward_full_reduction(shape, dtype):
     )[0]
 
     res_out = flag_gems.max(inp)
-    res_grad = evenly_distribute_backward(out_grad, inp, res_out)
+    res_grad = flag_gems.evenly_distribute_backward(out_grad, inp, res_out)
 
     assert res_grad.shape == inp.shape
     assert res_grad.dtype == inp.dtype
@@ -258,7 +246,7 @@ def test_max_backward_full_reduction_ties(dtype):
     )[0]
 
     res_out = flag_gems.max(inp)
-    res_grad = evenly_distribute_backward(out_grad, inp, res_out)
+    res_grad = flag_gems.evenly_distribute_backward(out_grad, inp, res_out)
 
     utils.gems_assert_close(res_grad, ref_grad, dtype)
     assert torch.count_nonzero(res_grad) == 3
@@ -283,7 +271,7 @@ def test_max_backward_dim(shape, dim, keepdim, dtype):
         ref_values, ref_leaf, utils.to_reference(out_grad, True)
     )[0]
 
-    res_grad = max_backward(out_grad, inp, res_values, res_indices, dim)
+    res_grad = flag_gems.max_backward(out_grad, inp, res_values, res_indices, dim)
 
     assert res_grad.shape == inp.shape
     assert res_grad.dtype == inp.dtype
@@ -318,7 +306,7 @@ def test_max_backward_dim_ties(keepdim, dtype):
         ref_values, ref_leaf, utils.to_reference(out_grad, True)
     )[0]
 
-    res_grad = max_backward(out_grad, inp, res_values, res_indices, 1)
+    res_grad = flag_gems.max_backward(out_grad, inp, res_values, res_indices, 1)
 
     utils.gems_assert_equal(res_indices, ref_indices)
     utils.gems_assert_close(res_grad, ref_grad, dtype)
@@ -362,7 +350,7 @@ def test_max_backward_dim_nan(dtype):
     )[0]
 
     utils.gems_assert_equal(indices, ref_indices)
-    res_grad = max_backward(out_grad, inp, values, indices, 1)
+    res_grad = flag_gems.max_backward(out_grad, inp, values, indices, 1)
 
     utils.gems_assert_close(res_grad, ref_grad, dtype)
     assert res_grad[3, 17] == out_grad[3]
@@ -385,7 +373,7 @@ def test_max_backward_full_reduction_nan(dtype):
 
     result = torch.max(inp)
     assert torch.isnan(result)
-    res_grad = evenly_distribute_backward(out_grad, inp, result)
+    res_grad = flag_gems.evenly_distribute_backward(out_grad, inp, result)
 
     utils.gems_assert_close(res_grad, ref_grad, dtype)
     assert torch.count_nonzero(res_grad) == 2

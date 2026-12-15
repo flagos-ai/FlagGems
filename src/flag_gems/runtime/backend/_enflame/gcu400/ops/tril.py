@@ -929,7 +929,7 @@ def _launch_tril(input: torch.Tensor, out: torch.Tensor, diagonal: int):
 
 
 def tril(input: torch.Tensor, diagonal: int = 0):
-    logger.debug("GEMS_ENFLAME TRIL")
+    logger.debug("GEMS_ENFLAME_GCU400 TRIL")
     _check_input(input)
 
     out = _empty_contiguous_like(input)
@@ -937,7 +937,7 @@ def tril(input: torch.Tensor, diagonal: int = 0):
 
 
 def tril_(input: torch.Tensor, diagonal: int = 0):
-    logger.debug("GEMS_ENFLAME TRIL_")
+    logger.debug("GEMS_ENFLAME_GCU400 TRIL_")
     _check_input(input)
 
     diagonal = int(diagonal)
@@ -957,7 +957,7 @@ def tril_(input: torch.Tensor, diagonal: int = 0):
 
 
 def tril_out(input: torch.Tensor, diagonal: int = 0, *, out: torch.Tensor = None):
-    logger.debug("GEMS_ENFLAME TRIL_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 TRIL_OUT")
 
     if out is None:
         return tril(input, diagonal)

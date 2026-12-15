@@ -429,7 +429,7 @@ def _launch_r3_pack16(x, out, r, Cout, C, H, W, n):
 
 
 def pixel_shuffle(input, upscale_factor):
-    logger.debug("GEMS_ENFLAME PIXEL_SHUFFLE")
+    logger.debug("GEMS_ENFLAME_GCU400 PIXEL_SHUFFLE")
     r = int(upscale_factor)
     assert input.ndim == 4
     N, C, H, W = input.shape
