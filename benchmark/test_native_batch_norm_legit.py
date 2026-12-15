@@ -19,27 +19,6 @@ import flag_gems
 
 from . import base, consts
 
-if flag_gems.vendor_name == "kunlunxin":
-    # Call the registered entry points (``flag_gems.<op>``) rather than the
-    # ``flag_gems.ops`` submodule: the submodule holds the vendor-agnostic
-    # kernels, which do not lower on XPU, while the registered names resolve to
-    # the backend overrides that ``tests/test_native_batch_norm_legit.py``
-    # exercises.  Other backends keep the submodule binding they benchmarked so
-    # far.
-    _native_batch_norm_legit = flag_gems._native_batch_norm_legit
-    _native_batch_norm_legit_no_stats = flag_gems._native_batch_norm_legit_no_stats
-    _native_batch_norm_legit_no_stats_out = (
-        flag_gems._native_batch_norm_legit_no_stats_out
-    )
-    _native_batch_norm_legit_out = flag_gems._native_batch_norm_legit_out
-else:
-    from flag_gems.ops._native_batch_norm_legit import (
-        _native_batch_norm_legit,
-        _native_batch_norm_legit_no_stats,
-        _native_batch_norm_legit_no_stats_out,
-        _native_batch_norm_legit_out,
-    )
-
 
 class NormBenchmark(base.GenericBenchmark):
     def set_more_shapes(self):
@@ -123,7 +102,7 @@ def test_native_batch_norm_legit():
     _run_benchmark(
         "native_batch_norm_legit",
         torch.ops.aten._native_batch_norm_legit.default,
-        _native_batch_norm_legit,
+        flag_gems._native_batch_norm_legit,
         _default_input_fn,
     )
 
@@ -133,7 +112,7 @@ def test_native_batch_norm_legit_no_stats():
     _run_benchmark(
         "native_batch_norm_legit_no_stats",
         torch.ops.aten._native_batch_norm_legit.no_stats,
-        _native_batch_norm_legit_no_stats,
+        flag_gems._native_batch_norm_legit_no_stats,
         _no_stats_input_fn,
     )
 
@@ -150,7 +129,7 @@ def test_native_batch_norm_legit_out():
     _run_benchmark(
         "native_batch_norm_legit_out",
         torch.ops.aten._native_batch_norm_legit.out,
-        _native_batch_norm_legit_out,
+        flag_gems._native_batch_norm_legit_out,
         _out_input_fn,
     )
 
@@ -167,6 +146,6 @@ def test_native_batch_norm_legit_no_stats_out():
     _run_benchmark(
         "native_batch_norm_legit_no_stats_out",
         torch.ops.aten._native_batch_norm_legit.no_stats_out,
-        _native_batch_norm_legit_no_stats_out,
+        flag_gems._native_batch_norm_legit_no_stats_out,
         _no_stats_out_input_fn,
     )
