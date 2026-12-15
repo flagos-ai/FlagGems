@@ -25,6 +25,28 @@ from . import accuracy_utils as utils
 
 @pytest.mark.foreach_clamp_max_scalar_list_
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_foreach_clamp_max_scalar_list_independent_views(dtype):
+    """Check writeback, untouched gaps and argument order on every backend."""
+    x = torch.arange(77, dtype=dtype, device=flag_gems.device).reshape(7, 11)
+    bases = [x.clone() for _ in range(6)]
+    refs = [t.cpu().clone() for t in bases]
+    ptrs = [t.data_ptr() for t in bases]
+
+    def views(xs):
+        a, b, c, d, e, f = xs
+        return [a.t(), b[:, 1::3], c[:, 1::3], d[1:, 2:5], e[:0], f[0, 0]]
+
+    bounds = [61, 41, 13, 17, 1, -1]
+    aten = torch.ops.aten._foreach_clamp_max_.ScalarList
+    assert aten(views(refs), bounds) is None
+    assert flag_gems._foreach_clamp_max__ScalarList(views(bases), bounds) is None
+    for actual, ref, ptr in zip(bases, refs, ptrs):
+        assert actual.data_ptr() == ptr
+        utils.gems_assert_equal(actual, ref)
+
+
+@pytest.mark.foreach_clamp_max_scalar_list_
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_foreach_clamp_max_scalar_list_views(dtype, caplog):
     """Compare the entire backing storage, including holes and shared writes."""
     op = flag_gems._foreach_clamp_max__ScalarList
