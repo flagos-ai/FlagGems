@@ -789,8 +789,7 @@ if get_device_capability(current_device())[0] >= 3:
         from .addmm import addmm, addmm_dtype, addmm_dtype_out, addmm_out  # noqa: F401
         from .baddbmm import baddbmm  # noqa: F401
         from .baddbmm_out import baddbmm_out  # noqa: F401
-        from .bmm import bmm  # noqa: F401
-        from .bmm_out import bmm_out  # noqa: F401
+        from .bmm import bmm, bmm_out  # noqa: F401
         from .group_mm import group_mm  # noqa: F401
         from .mm import mm, mm_out  # noqa: F401
 
