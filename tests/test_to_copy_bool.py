@@ -14,9 +14,10 @@
 
 import math
 
-import flag_gems
 import pytest
 import torch
+
+import flag_gems
 from flag_gems.ops.to import to_copy
 
 from . import accuracy_utils as utils
