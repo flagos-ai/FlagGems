@@ -45,6 +45,7 @@ The result is written as a 0/1 byte through a zero-copy torch.bool -> uint8
 view of the output.
 """
 
+import logging
 import math
 import struct
 
@@ -53,6 +54,8 @@ import torch_npu  # noqa: F401  (must precede triton in this environment)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # Preferred tile size by element size.  Per stage the UB holds the input tile,
 # the byte result and the byte store tile; with num_stages buffers that must
@@ -194,6 +197,7 @@ def _less_equal_scalar_kernel(
 
 
 def less_equal_scalar(A, B):
+    logger.debug("GEMS_ASCEND LESS_EQUAL_SCALAR")
     x = A
     if not x.is_contiguous():
         x = x.contiguous()
