@@ -18,6 +18,8 @@ import logging
 import torch
 import triton
 import triton.language as tl
+from torch import Tensor
+
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
@@ -26,7 +28,6 @@ from flag_gems.utils import libentry, tl_extra_shim
 from flag_gems.utils.batch_norm_backward import (
     batch_norm_backward_kernel as _legacy_batch_norm_backward_kernel,
 )
-from torch import Tensor
 
 batch_norm_backward_kernel = _legacy_batch_norm_backward_kernel
 
