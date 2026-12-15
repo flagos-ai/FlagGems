@@ -156,7 +156,7 @@ def _launch_params(n_elements, element_size):
 def elu_backward_out(
     grad_output, alpha, scale, input_scale, is_result, self_or_result, *, grad_input
 ):
-    logger.debug("GEMS_ENFLAME ELU_BACKWARD_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 ELU_BACKWARD_OUT")
     n_elements = grad_output.numel()
     if n_elements == 0:
         return grad_input
