@@ -161,7 +161,7 @@ def _prepare(A, B):
 
 
 def arctan2(input, other):
-    logger.debug("GEMS_ENFLAME ARCTAN2")
+    logger.debug("GEMS_ENFLAME_GCU400 ARCTAN2")
     A, B, out_dtype = _prepare(input, other)
     out = torch.empty(A.shape, dtype=out_dtype, device=A.device)
     return _launch(A, B, out)
@@ -176,7 +176,7 @@ def arctan2_(input, other):
     copy and written back with copy_, preserving the in-place alias without falling back to common codegen's multi-dim
     index decomposition.
     """
-    logger.debug("GEMS_ENFLAME ARCTAN2_")
+    logger.debug("GEMS_ENFLAME_GCU400 ARCTAN2_")
     # ATen rejects in-place arctan2 on integer and bool inputs (the float result
     # cannot be cast back into the output buffer); mirror that instead of
     # silently truncating.

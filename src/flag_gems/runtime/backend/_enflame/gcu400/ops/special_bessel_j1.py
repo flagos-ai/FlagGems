@@ -70,7 +70,7 @@ def _j1_flat_kernel(
 
 
 def special_bessel_j1(A):
-    logger.debug("GEMS_GCU400 SPECIAL_BESSEL_J1")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_BESSEL_J1")
     inp = A.contiguous() if USE_CONTIGUOUS else A
     if ALLOC_OUT_MODE:
         out = torch.empty(tuple(inp.shape), dtype=inp.dtype, device=inp.device)
