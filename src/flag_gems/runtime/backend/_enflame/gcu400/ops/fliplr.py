@@ -48,6 +48,10 @@ logger = logging.getLogger(__name__)
 # when unset they are fake (a compact N x int32 word payload, P17).
 _INT64_ENV = "TORCH_GCU_ENABLE_INT64_AND_UINT64"
 
+# The GCU400 linker cannot resolve the fp8e5m2 masked-gather/store symbols the
+# generic kernel emits, so fp8 inputs are handled as a byte view (see fliplr).
+_FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
+
 
 @triton.jit
 def _fliplr_rev_word(v, L: tl.constexpr, ESIZE: tl.constexpr, WBYTES: tl.constexpr):
@@ -224,10 +228,13 @@ def _fliplr_pack_L(esize, W):
 
 
 def fliplr(self: torch.Tensor) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME FLIPLR")
+    logger.debug("GEMS_ENFLAME_GCU400 FLIPLR")
 
     if self.ndim < 2:
         raise RuntimeError("Input must be >= 2-d.")
+
+    if self.dtype in _FP8_DTYPES and self.is_contiguous():
+        return fliplr(self.view(torch.uint8)).view(self.dtype)
 
     output = torch.empty_like(self)
     n_elements = self.numel()

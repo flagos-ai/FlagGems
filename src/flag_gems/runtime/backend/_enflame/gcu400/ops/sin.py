@@ -123,14 +123,14 @@ def sin_func(x):
 
 
 def sin(A):
-    logger.debug("GEMS_ENFLAME SIN")
+    logger.debug("GEMS_ENFLAME_GCU400 SIN")
     if _can_use_flat_path(A):
         return _sin_flat(A, torch.empty_like(A))
     return sin_func(A)
 
 
 def sin_(A):
-    logger.debug("GEMS_ENFLAME SIN_")
+    logger.debug("GEMS_ENFLAME_GCU400 SIN_")
     if _can_use_flat_path(A):
         return _sin_flat(A, A)
     sin_func(A, out0=A)

@@ -759,12 +759,12 @@ def _scatter_reduce_with_segments(inp, dim, index, src, reduce, include_self):
 
 
 def scatter_reduce(inp, dim, index, src, reduce, *, include_self=True):
-    logger.debug("GEMS_ASCEND SCATTER_REDUCE_TWO")
+    logger.debug("GEMS_ASCEND SCATTER_REDUCE")
     return _scatter_reduce_with_segments(inp, dim, index, src, reduce, include_self)
 
 
 def scatter_reduce_(inp, dim, index, src, reduce, *, include_self=True):
-    logger.debug("GEMS_ASCEND SCATTER_REDUCE_TWO_")
+    logger.debug("GEMS_ASCEND SCATTER_REDUCE_")
     result = _scatter_reduce_with_segments(inp, dim, index, src, reduce, include_self)
     inp.copy_(result)
     return inp
