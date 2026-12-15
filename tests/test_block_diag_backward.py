@@ -18,7 +18,6 @@ import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
 import flag_gems
-from flag_gems.ops.block_diag import block_diag as generic_op
 
 from . import accuracy_utils as utils
 
@@ -48,6 +47,18 @@ def compare_gradients(
         )
 
 
+CUSTOM_BACKWARD = flag_gems.block_diag.__module__ == "flag_gems.ops.block_diag"
+
+
+def run_candidate(*args, **kwargs):
+    if CUSTOM_BACKWARD:
+        return flag_gems.block_diag(*args, **kwargs)
+    # Forward-only overrides rely on ATen's autograd registration.
+    with torch.library._scoped_library("aten", "IMPL") as lib:
+        flag_gems.only_enable(lib=lib, include=["block_diag"])
+        return torch.block_diag(*args, **kwargs)
+
+
 @pytest.mark.block_diag_backward
 @pytest.mark.block_diag
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
@@ -66,7 +77,9 @@ def test_block_diag_backward(dtype, shapes, strided):
         )
         inputs.append(x.detach().requires_grad_())
     refs = [x.detach().clone().requires_grad_() for x in inputs]
-    compare_gradients(generic_op(*inputs), torch.block_diag(*refs), inputs, refs, dtype)
+    compare_gradients(
+        run_candidate(*inputs), torch.block_diag(*refs), inputs, refs, dtype
+    )
 
 
 OPERATORS = ["block_diag"]
@@ -100,7 +113,7 @@ def test_backward_real_dispatch(name):
         target = lambda *xs: torch.ops.aten.block_diag(list(xs))
         out = call(target, inputs)
         assert out.grad_fn is not None
-        if getattr(flag_gems, name) is generic_op:
+        if CUSTOM_BACKWARD:
             assert not type(out.grad_fn).__name__.endswith("Backward0")
         else:
             assert type(out.grad_fn) is type(reference.grad_fn)
@@ -122,9 +135,10 @@ class RecordCompute(TorchDispatchMode):
 
 
 @pytest.mark.parametrize("name", [marker(name) for name in OPERATORS])
+@pytest.mark.skipif(not CUSTOM_BACKWARD, reason="requires the generic backward kernel")
 def test_backward_uses_gems_compute(name):
     inputs, call = build_case(name)
-    output = call(generic_op, inputs)
+    output = call(run_candidate, inputs)
     grad = torch.randn_like(output)
     torch.autograd.grad(output, inputs, grad, retain_graph=True)
     recorder = RecordCompute()
@@ -163,7 +177,7 @@ def test_block_diag_backward_views_higher_order(dtype, shapes, strided):
         for s in shapes
     ]
     refs = [x.detach().clone().requires_grad_() for x in xs]
-    actual, expected = (generic_op(*xs), torch.block_diag(*refs))
+    actual, expected = (run_candidate(*xs), torch.block_diag(*refs))
     shape = (*actual.shape, 3) if strided else actual.shape
     grad = torch.randn(shape, device=flag_gems.device, dtype=dtype)
     grad = (grad[..., 1] if strided else grad).detach().requires_grad_()
@@ -172,7 +186,8 @@ def test_block_diag_backward_views_higher_order(dtype, shapes, strided):
     want = torch.autograd.grad(expected, refs, reference_grad, create_graph=True)
     for a, b in zip(got, want):
         utils.gems_assert_equal(a, utils.to_reference(b))
-        assert a.untyped_storage().data_ptr() == grad.untyped_storage().data_ptr()
+        if CUSTOM_BACKWARD:
+            assert a.untyped_storage().data_ptr() == grad.untyped_storage().data_ptr()
     weights = [torch.randn_like(x) for x in xs]
     actual_second = torch.autograd.grad(got, grad, weights)[0]
     expected_second = torch.autograd.grad(want, reference_grad, weights)[0]
@@ -188,7 +203,7 @@ def test_block_diag_backward_views_one_input(dtype, needed):
     xs[needed].requires_grad_()
     refs = [x.detach().clone().requires_grad_(i == needed) for (i, x) in enumerate(xs)]
     grad = torch.randn((6, 8, 3), device=flag_gems.device, dtype=dtype)[..., 1]
-    got = torch.autograd.grad(generic_op(*xs), xs[needed], grad)[0]
+    got = torch.autograd.grad(run_candidate(*xs), xs[needed], grad)[0]
     want = torch.autograd.grad(torch.block_diag(*refs), refs[needed], grad)[0]
     utils.gems_assert_equal(got, utils.to_reference(want))
 
@@ -216,7 +231,7 @@ def test_general_backward_first_order_only_contract(mixed_dtype, strided_grad):
     # cast/copy path currently promises first order; pin that boundary explicitly.
     shapes = [(2, 3), (1, 2)] if mixed_dtype else [(3,), (2, 2)]
     mixed = (
-        [torch.float32] + ([torch.float64] if utils.fp64_is_supported else [])
+        [torch.float32, torch.float64]
         if utils.fp64_is_supported
         else [torch.float16, torch.float32]
     )
@@ -226,7 +241,7 @@ def test_general_backward_first_order_only_contract(mixed_dtype, strided_grad):
         for shape, dtype in zip(shapes, dtypes)
     ]
     refs = [x.detach().clone().requires_grad_() for x in xs]
-    actual, expected = generic_op(*xs), torch.block_diag(*refs)
+    actual, expected = run_candidate(*xs), torch.block_diag(*refs)
     shape = (*actual.shape, 2) if strided_grad else actual.shape
     grad = torch.randn(shape, device=actual.device, dtype=actual.dtype)
     grad = (grad[..., 1] if strided_grad else grad).detach().requires_grad_()
@@ -238,5 +253,11 @@ def test_general_backward_first_order_only_contract(mixed_dtype, strided_grad):
     weights = [torch.ones_like(x) for x in xs]
     native_second = torch.autograd.grad(want, reference_grad, weights)[0]
     assert native_second.shape == expected.shape
-    with pytest.raises(RuntimeError):
-        torch.autograd.grad(got, grad, weights)
+    if CUSTOM_BACKWARD:
+        with pytest.raises(RuntimeError):
+            torch.autograd.grad(got, grad, weights)
+    else:
+        utils.gems_assert_equal(
+            torch.autograd.grad(got, grad, weights)[0],
+            utils.to_reference(native_second),
+        )
