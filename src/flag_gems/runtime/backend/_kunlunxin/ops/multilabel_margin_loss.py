@@ -28,9 +28,11 @@ tensor 1D:
 * backward kernels compute the multiplicity, the non-target count and the
   target-side count in separate vectorised passes, then combine them.
 
-The hinge is evaluated in the input element type (bit-level round-to-nearest-
-even for fp16/bf16, since XPU casts are not reliable for bf16) and accumulated
-in fp32, matching the reference semantics.
+The forward hinge is evaluated in fp32 (the XPU native reference widens the
+expression to float before accumulating, so 1 - x[target] + x[d] is not rounded
+to the input type per operation), while the backward hinge masks use bit-level
+round-to-nearest-even to the input element type (since XPU casts are not
+reliable for bf16); both accumulate in fp32.
 """
 
 import logging
@@ -99,9 +101,7 @@ def _prep_single_kernel(
     tl.store(stop_ptr + row, stop)
     valid = mt & (ar < stop) & (tb >= 0) & (tb < C)
     safe = tl.where(valid, tb.to(tl.int32), 0)
-    xv = tl.load(
-        x_ptr + row * srs + safe * scs, mask=valid, other=0.0
-    ).to(tl.float32)
+    xv = tl.load(x_ptr + row * srs + safe * scs, mask=valid, other=0.0).to(tl.float32)
     y = _rne_in(1.0 - xv, DT)
     idv = tl.where(valid, safe, -1)
     tl.store(ybuf_ptr + row * tpad + ar, y)
@@ -147,9 +147,9 @@ def _prep_loop_kernel(
         tb = tl.where(mt, tb, -1)
         valid = act & (tb >= 0) & (tb < C)
         safe = tl.where(valid, tb.to(tl.int32), 0)
-        xv = tl.load(
-            x_ptr + row * srs + safe * scs, mask=valid, other=0.0
-        ).to(tl.float32)
+        xv = tl.load(x_ptr + row * srs + safe * scs, mask=valid, other=0.0).to(
+            tl.float32
+        )
         y = _rne_in(1.0 - xv, DT)
         idv = tl.where(valid, safe, -1)
         tl.store(ybuf_ptr + row * tpad + ot, y)
@@ -419,9 +419,7 @@ def _grad_combine_kernel(
     scale = 1.0 / (C.to(tl.float32) * n_mean.to(tl.float32))
     g = tl.where(mult > 0.0, -mult * ct, cn) * (scale * factor)
     safe_offs = tl.where(cm, offs, 0)
-    tl.store(
-        g_ptr + row * C + safe_offs, g.to(g_ptr.dtype.element_ty), mask=cm
-    )
+    tl.store(g_ptr + row * C + safe_offs, g.to(g_ptr.dtype.element_ty), mask=cm)
 
 
 # ---------------------------------------------------------------------------
@@ -477,7 +475,6 @@ def _prep_block(C):
 
 def _launch_forward(x, target, reduction, dest, exact):
     rows, C = _row_col(x)
-    dt = _dtype_code(x.dtype)
     srs, scs = _strides2d(x)
     trs, tcs = _strides2d(target)
     bc = _block_c(C)
@@ -502,7 +499,7 @@ def _launch_forward(x, target, reduction, dest, exact):
                 tcs,
                 srs,
                 scs,
-                DT=dt,
+                DT=0,
                 BS=bs,
             )
         else:
@@ -518,7 +515,7 @@ def _launch_forward(x, target, reduction, dest, exact):
                 tcs,
                 srs,
                 scs,
-                DT=dt,
+                DT=0,
                 BS=_PREP_LOOP_BLOCK,
             )
         part = torch.empty(rows * n_ct, dtype=torch.float32, device=device)
@@ -533,7 +530,7 @@ def _launch_forward(x, target, reduction, dest, exact):
             tpad,
             srs,
             scs,
-            DT=dt,
+            DT=0,
             BC=bc,
         )
         rbc = _REDUCE_ROWS_BLOCK
@@ -561,12 +558,8 @@ def _launch_forward(x, target, reduction, dest, exact):
                 )
             else:
                 n_rb = (rows + rbc - 1) // rbc
-                rowbuf = torch.empty(
-                    n_rb * rbc, dtype=torch.float32, device=device
-                )
-                _rows_f32_kernel[(n_rb,)](
-                    part, rowbuf, rows, n_ct, BC=rbc
-                )
+                rowbuf = torch.empty(n_rb * rbc, dtype=torch.float32, device=device)
+                _rows_f32_kernel[(n_rb,)](part, rowbuf, rows, n_ct, BC=rbc)
                 _sum_rows_kernel[(1,)](
                     rowbuf,
                     dest,
