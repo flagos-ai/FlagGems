@@ -548,12 +548,12 @@ def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
 
 
 def cumsum(inp, dim=1, *, dtype=None):
-    logger.debug("GEMS_ENFLAME CUMSUM")
+    logger.debug("GEMS_ENFLAME_GCU400 CUMSUM")
     return cumsum_wrapper(inp, dim, dtype)
 
 
 def cumsum_out(inp, dim=1, *, dtype=None, out):
-    logger.debug("GEMS_ENFLAME CUMSUM_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 CUMSUM_OUT")
     return cumsum_wrapper(inp, dim, dtype, out)
 
 
@@ -751,7 +751,7 @@ GRID_X_LIMIT = 65535
 
 
 def normed_cumsum(inp, dim=-1):
-    logger.debug("GEMS_ENFLAME NORMED_CUMSUM")
+    logger.debug("GEMS_ENFLAME_GCU400 NORMED_CUMSUM")
     assert inp.dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
     dim = dim % inp.ndim
     N = inp.numel()
