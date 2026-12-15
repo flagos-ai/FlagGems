@@ -88,7 +88,7 @@ def _launch_kernel_with_retry(launch, op_desc):
             if attempt == _LAUNCH_RETRIES:
                 raise
             logger.warning(
-                "GEMS_ENFLAME %s launch failed (attempt %d/%d): %s; retrying",
+                "GEMS_ENFLAME_GCU400 %s launch failed (attempt %d/%d): %s; retrying",
                 op_desc,
                 attempt,
                 _LAUNCH_RETRIES,
@@ -344,7 +344,7 @@ def scaled_dot_product_fused_attention_overrideable_backward(
     scale=None,
 ):
     logger.debug(
-        "GEMS_ENFLAME _scaled_dot_product_fused_attention_overrideable_backward"
+        "GEMS_ENFLAME_GCU400 _scaled_dot_product_fused_attention_overrideable_backward"
     )
 
     need_dq, need_dk, need_dv, need_dbias = grad_input_mask
@@ -486,4 +486,4 @@ def _patch_gems_ops_entry():
 try:
     _patch_gems_ops_entry()
 except Exception as error:  # pragma: no cover - import-order edge cases
-    logger.warning("GEMS_ENFLAME gems ops entry rebind skipped: %s", error)
+    logger.warning("GEMS_ENFLAME_GCU400 gems ops entry rebind skipped: %s", error)

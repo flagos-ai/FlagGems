@@ -108,7 +108,7 @@ def unary_backward(x, grad, op, alpha=1.0):
 def atan_backward(x, grad):
     # First-order derivative of atan: grad / (1 + x ** 2). Same kernel and
     # dtype handling as the shared reference's unary_backward(x, grad, "atan").
-    logger.debug("GEMS_ENFLAME ATAN_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 ATAN_BACKWARD")
     return unary_backward(x, grad, "atan")
 
 
