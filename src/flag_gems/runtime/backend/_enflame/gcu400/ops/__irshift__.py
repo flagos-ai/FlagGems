@@ -36,7 +36,7 @@ logger = logging.getLogger(__name__)
 
 def __irshift__(self: torch.Tensor, other) -> torch.Tensor:
     """In-place right shift ``self >>= other``, returning the modified ``self``."""
-    logger.debug("GEMS_ENFLAME IRSHIFT")
+    logger.debug("GEMS_ENFLAME_GCU400 IRSHIFT")
 
     # In-place semantics: out is fixed to self, and ATen's __irshift__ accepts only this form.
     bitwise_right_shift_(self, other)

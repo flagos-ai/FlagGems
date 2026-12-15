@@ -96,13 +96,13 @@ def _launch(inp, out):
 
 
 def exp(A):
-    logger.debug("GEMS_ENFLAME EXP")
+    logger.debug("GEMS_ENFLAME_GCU400 EXP")
     inp = A if A.is_contiguous() else A.contiguous()
     return _launch(inp, torch.empty_like(inp))
 
 
 def exp_(A):
-    logger.debug("GEMS_ENFLAME EXP_")
+    logger.debug("GEMS_ENFLAME_GCU400 EXP_")
     if not A.is_contiguous():
         A.copy_(exp(A))
         return A
@@ -110,7 +110,7 @@ def exp_(A):
 
 
 def exp_out(A, out):
-    logger.debug("GEMS_ENFLAME EXP_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 EXP_OUT")
     inp = A if A.is_contiguous() else A.contiguous()
     if not out.is_contiguous():
         out.copy_(_launch(inp, torch.empty_like(inp)))

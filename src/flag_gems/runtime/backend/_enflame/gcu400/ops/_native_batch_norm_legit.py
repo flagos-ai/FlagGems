@@ -588,7 +588,7 @@ def _native_batch_norm_legit(
     eps: float,
 ):
     """Batch normalization with in-place running statistics updates."""
-    logger.debug("GEMS_ENFLAME _NATIVE_BATCH_NORM_LEGIT")
+    logger.debug("GEMS_ENFLAME_GCU400 _NATIVE_BATCH_NORM_LEGIT")
     output, save_mean, save_invstd = batch_norm(
         input,
         weight=weight,
@@ -611,7 +611,7 @@ def _native_batch_norm_legit_no_stats(
     eps: float,
 ):
     """Batch normalization without persistent running statistics."""
-    logger.debug("GEMS_ENFLAME _NATIVE_BATCH_NORM_LEGIT_NO_STATS")
+    logger.debug("GEMS_ENFLAME_GCU400 _NATIVE_BATCH_NORM_LEGIT_NO_STATS")
     if not training:
         raise RuntimeError("Expected has_running_mean to be true, but got false.")
     channels = input.shape[1]
@@ -658,7 +658,7 @@ def _native_batch_norm_legit_out(
     save_mean: Tensor,
     save_invstd: Tensor,
 ):
-    logger.debug("GEMS_ENFLAME _NATIVE_BATCH_NORM_LEGIT_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 _NATIVE_BATCH_NORM_LEGIT_OUT")
     input_3d, out_3d, _ = _prepare_out_views(input, out, save_mean, save_invstd)
     if input_3d.numel() > 0 and _direct_out_ready(out, out_3d, save_mean, save_invstd):
         _bn_direct_launch(
@@ -701,7 +701,7 @@ def _native_batch_norm_legit_no_stats_out(
     save_mean: Tensor,
     save_invstd: Tensor,
 ):
-    logger.debug("GEMS_ENFLAME _NATIVE_BATCH_NORM_LEGIT_NO_STATS_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 _NATIVE_BATCH_NORM_LEGIT_NO_STATS_OUT")
     if not training:
         raise RuntimeError("Expected has_running_mean to be true, but got false.")
     input_3d, out_3d, _ = _prepare_out_views(input, out, save_mean, save_invstd)

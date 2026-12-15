@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import numbers
 
 import torch
 import triton
@@ -53,10 +54,9 @@ def _quantile_gather_kernel(
     n_rows,
     reduction_size,
     q_size,
-    q_scalar,
+    q_stride,
     BLOCK_N: tl.constexpr,
     BLOCK_Q: tl.constexpr,
-    Q_SCALAR: tl.constexpr,
     interpolation: tl.constexpr,
 ):
     row_offsets = ext.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -65,10 +65,7 @@ def _quantile_gather_kernel(
     valid_q = q_offsets < q_size
     ctype = sorted_inp.dtype.element_ty
 
-    if Q_SCALAR:
-        q_vals = tl.zeros((BLOCK_Q,), dtype=tl.float32) + q_scalar
-    else:
-        q_vals = tl.load(q + q_offsets, mask=valid_q, other=0.0).to(tl.float32)
+    q_vals = tl.load(q + q_offsets * q_stride, mask=valid_q, other=0.0).to(tl.float32)
     # Out-of-range or NaN q would index past the row end (device-abort risk);
     # clamp instead of a host sync (torch.all + .item()) or a device assert,
     # both of which cost a kernel launch or an RAS-prone abort on this backend.
@@ -87,12 +84,14 @@ def _quantile_gather_kernel(
     lower_f = lower_vals.to(tl.float32)
     upper_f = upper_vals.to(tl.float32)
 
+    difference = upper_f - lower_f
     if interpolation == 0:
-        # Deliberately unguarded: torch's own linear interpolation computes
-        # lower + (upper - lower) * frac, which yields NaN for infinite
-        # windows even at integral ranks; guard-free matches it exactly.
-        result = lower_f + (upper_f - lower_f) * (
-            ranks[None, :] - lower.to(tl.float32)[None, :]
+        # ATen's stable lerp form keeps selected infinite windows finite.
+        weight = ranks[None, :] - lower.to(tl.float32)[None, :]
+        result = tl.where(
+            weight < 0.5,
+            lower_f + weight * difference,
+            upper_f - difference * (1.0 - weight),
         )
     elif interpolation == 1:
         result = lower_f
@@ -102,9 +101,17 @@ def _quantile_gather_kernel(
         rounded = tl_extra_shim.rint(ranks).to(tl.int32)
         result = tl.where(rounded[None, :] == upper[None, :], upper_f, lower_f)
     else:
-        # Lerp form on purpose: torch's midpoint yields NaN for infinite
-        # windows (a + (b - a) * 0.5), while (a + b) / 2 would give inf.
-        result = lower_f + (upper_f - lower_f) * 0.5
+        # Midpoint is the same stable lerp at weight 0.5.
+        result = upper_f - difference * 0.5
+
+    # NaN sorts to the row tail; any row NaN makes all of its quantiles NaN.
+    row_last = tl.load(
+        sorted_inp + row_offsets.to(tl.int64) * reduction_size + (reduction_size - 1),
+        mask=valid_row,
+        other=0.0,
+    )
+    has_nan = row_last != row_last
+    result = tl.where(has_nan[:, None], float("nan"), result)
 
     out_ptrs = out + row_offsets.to(tl.int64)[:, None] * q_size + q_offsets[None, :]
     tl.store(out_ptrs, result.to(ctype), mask=mask)
@@ -129,7 +136,7 @@ def _sort_rows(rows2d):
 
 
 def _gather_launch(
-    sorted_vals, q, output, n_rows, M, Q, q_value, interpolation, device
+    sorted_vals, q, output, n_rows, M, Q, q_stride, interpolation, device
 ):
     block_n = min(_GATHER_BLOCK_N_CAP, triton.next_power_of_2(max(n_rows, 1)))
     min_needed = triton.cdiv(max(n_rows, 1), _GRID_MAX)
@@ -150,10 +157,9 @@ def _gather_launch(
             n_rows,
             M,
             Q,
-            0.0 if q_value is None else q_value,
+            q_stride,
             BLOCK_N=block_n,
             BLOCK_Q=block_q,
-            Q_SCALAR=q_value is not None,
             interpolation=interpolation,
             num_warps=4,
         )
@@ -162,102 +168,92 @@ def _gather_launch(
 def quantile(
     inp, q, dim=None, keepdim=False, interpolation="linear", out=None
 ) -> Tensor:
-    logger.debug("GEMS_ENFLAME QUANTILE")
-    assert torch.is_floating_point(inp)
-    assert dim is None or isinstance(dim, int)
-    assert isinstance(q, (float, torch.Tensor))
-    assert interpolation in INTERPOLATION_METHODS
-
+    logger.debug("GEMS_ENFLAME_GCU400 QUANTILE")
+    if inp.dtype not in (torch.float32, torch.float64):
+        raise RuntimeError(
+            "quantile() input tensor must be either float or double dtype"
+        )
+    if inp.numel() == 0:
+        raise RuntimeError("quantile() input tensor must be non-empty")
+    if interpolation not in INTERPOLATION_METHODS:
+        raise RuntimeError(
+            f"quantile() interpolation must be one of {INTERPOLATION_METHODS}"
+        )
     if inp.dtype == torch.float64:
         raise RuntimeError("quantile() float64 input is not supported on this device")
 
-    # Handle dim
-    original_ndim = inp.ndim
-    dim_was_none = dim is None
-    if inp.ndim == 0:
-        inp = inp.reshape(1)
-        dim = 0
+    original_shape = tuple(inp.shape)
+    rank = inp.ndim
+    if dim is not None:
+        if not isinstance(dim, int):
+            raise TypeError("quantile() dim must be an integer")
+        if dim < -max(rank, 1) or dim >= max(rank, 1):
+            raise IndexError("Dimension out of range")
+        dim %= max(rank, 1)
+    if out is not None:
+        if out.dtype != inp.dtype:
+            raise RuntimeError("quantile() out tensor must be same dtype as input")
+        if out.device != inp.device:
+            raise RuntimeError("quantile() out tensor must be on the input device")
+
+    if isinstance(q, numbers.Real):
+        if not 0.0 <= q <= 1.0:
+            raise RuntimeError("quantile() q values must be in the range [0, 1]")
+        q = torch.tensor(float(q), dtype=inp.dtype, device=inp.device)
+    elif not isinstance(q, torch.Tensor):
+        raise TypeError("quantile() q must be a scalar or tensor")
+    if q.ndim > 1:
+        raise RuntimeError("quantile() q must be a scalar or 1D tensor")
+    if q.dtype != inp.dtype or q.device != inp.device:
+        raise RuntimeError("quantile() q must have the same dtype and device as input")
+    scalar_q = q.ndim == 0
+    q_count = q.numel()
+    q_stride = q.stride(0) if q.ndim else 0
+
     if dim is None:
-        inp = inp.ravel()
-        dim = 0
-    if dim < 0:
-        dim = dim + inp.ndim
-
-    # Handle q
-    q_value = None
-    q_all_ones = False
-    q_all_zeros = False
-    if isinstance(q, torch.Tensor):
-        if q.dim() > 1:
-            raise RuntimeError("quantile() q must be a scalar or 1D tensor")
-        # Only move/cast q when it does not already live where the gather reads it: an
-        # identity .to() still costs a dispatch on every call.
-        if q.device != inp.device or q.dtype != inp.dtype:
-            q = q.to(device=inp.device, dtype=inp.dtype)
-        Q = 1 if q.numel() == 1 else len(q)
-    else:
-        q_value = float(q)
-        q_all_ones = q_value == 1.0
-        q_all_zeros = q_value == 0.0
-        if not 0.0 <= q_value <= 1.0:
-            raise RuntimeError(
-                f"quantile() q must be in the range [0, 1] but got {q_value}"
+        reduced_shape = (1,) * rank if keepdim else ()
+        m = inp.numel()
+        rows = inp
+    elif rank:
+        reduced_shape = (
+            tuple(
+                (1 if axis == dim else size) for axis, size in enumerate(original_shape)
             )
-        Q = 1
-
-    # Fast path: q == 0.0 -> min, q == 1.0 -> max (no sort needed)
-    if q_all_ones or q_all_zeros:
-        reduce_fn = torch.amax if q_all_ones else torch.amin
-        if out is not None and Q == 1:
-            reduce_fn(inp, dim=dim, keepdim=keepdim, out=out)
-            return out
-        output = reduce_fn(inp, dim=dim, keepdim=keepdim)
-        if Q > 1:
-            output = output.unsqueeze(0).expand(Q, *output.shape)
-        if out is not None:
-            copy_(out, output)
-            return out
-        return output
-
-    # handle input tensor
-    if dim != inp.ndim - 1:
-        reduced = contiguous(torch.movedim(inp, dim, -1))
+            if keepdim
+            else original_shape[:dim] + original_shape[dim + 1 :]
+        )
+        m = inp.shape[dim]
+        rows = inp.movedim(dim, -1)
     else:
-        reduced = contiguous(inp)
+        reduced_shape = ()
+        m = 1
+        rows = inp
 
-    M = reduced.size(-1)
-    N = reduced.numel() // M
-
-    output = torch.empty(reduced.shape[:-1] + (Q,), dtype=inp.dtype, device=inp.device)
-
-    if N > 0 and M > 0 and Q > 0:
-        sorted_vals = _sort_rows(reduced.view(N, M))
+    output_shape = (() if scalar_q else (q_count,)) + reduced_shape
+    n = inp.numel() // m
+    output = torch.empty((n, q_count), dtype=inp.dtype, device=inp.device)
+    if q_count:
+        if not rows.is_contiguous():
+            rows = contiguous(rows)
+        rows = rows.reshape(n, m)
+        sorted_vals = _sort_rows(rows)
         _gather_launch(
             sorted_vals,
-            q if q_value is None else reduced,
+            q,
             output,
-            N,
-            M,
-            Q,
-            q_value,
+            n,
+            m,
+            q_count,
+            q_stride,
             INTERPOLATION_CODES[interpolation],
             inp.device,
         )
-
-    if Q == 1:
-        output = output.squeeze(-1)
-    else:
-        output = output.movedim(-1, 0)
-    if keepdim:
-        if dim_was_none:
-            # dim=None reduced every original dim, so keepdim keeps them all.
-            if Q == 1:
-                output = output.reshape([1] * original_ndim)
-            else:
-                output = output.reshape([Q] + [1] * original_ndim)
-        else:
-            output = output.unsqueeze(dim + (1 if Q != 1 else 0))
-
+    result = (
+        output.reshape(output_shape) if scalar_q else output.t().reshape(output_shape)
+    )
     if out is not None:
-        copy_(out, output)
-    return output
+        if tuple(out.shape) != output_shape:
+            out.resize_(output_shape)
+        copy_(out, result)
+        return out
+    return result
