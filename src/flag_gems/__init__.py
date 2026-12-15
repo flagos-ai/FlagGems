@@ -2755,7 +2755,12 @@ _FULL_CONFIG = (
     ("take_along_dim.out", take_along_dim_out),
     # Route grad-requiring tan calls through the FlagGems wrappers:
     # ATen's native Autograd kernel would otherwise bypass their custom Function.
-    ("tan", tan, None, ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),)),
+    (
+        "tan",
+        tan,
+        None,
+        ((f"Autograd{backend_info.dispatch_key}", torch.library.fallthrough_kernel),),
+    ),
     ("tan_", tan_),
     ("tanh", tanh),
     ("tanh_", tanh_),
