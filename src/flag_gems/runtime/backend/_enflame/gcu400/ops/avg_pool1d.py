@@ -16,7 +16,11 @@ import logging
 
 import torch
 
-from flag_gems.ops.avg_pool2d import avg_pool2d
+# Import the gcu400 override, not flag_gems.ops.avg_pool2d: the generic
+# kernel's 2-D launch asks for grid.x = 65536 on the benchmark shapes, one
+# over the gcu400 hardware limit, while the override compresses grid.x to 48
+# and walks the (n, c) planes in a pid-stride loop.
+from .avg_pool2d import avg_pool2d
 
 logger = logging.getLogger(__name__)
 
