@@ -1223,8 +1223,6 @@ from flag_gems.ops.linalg_polar import (
     linalg_polar_backward,
     linalg_polar_out,
 )
-from flag_gems.ops.linalg_qr import linalg_qr, linalg_qr_out
-from flag_gems.ops.linalg_polar import linalg_polar, linalg_polar_out
 from flag_gems.ops.linalg_qr import linalg_qr, linalg_qr_backward, linalg_qr_out
 from flag_gems.ops.linalg_slogdet import linalg_slogdet
 from flag_gems.ops.linalg_solve import linalg_solve
