@@ -74,13 +74,7 @@ def to_cpu(value):
     return value
 
 
-DTYPES = list(dict.fromkeys([*utils.FLOAT_DTYPES, torch.float64]))
-TOL = {
-    torch.float16: (0.002, 0.0005),
-    torch.bfloat16: (0.016, 0.003),
-    torch.float32: (3e-05, 2e-06),
-    torch.float64: (2e-12, 2e-13),
-}
+DTYPES = utils.ALL_FLOAT_DTYPES
 OPS = [
     pytest.param("scatter", marks=[pytest.mark.scatter, pytest.mark.scatter_backward])
 ]
@@ -97,11 +91,12 @@ def verify(inputs, p, strided):
     cpu_result = forward(cpu_inputs, to_cpu(p))
     cpu_expected = torch.autograd.grad(cpu_result, cpu_inputs, grad.cpu())
     for a, e, c in zip(actual, expected, cpu_expected):
-        rtol, atol = TOL[a.dtype]
-        torch.testing.assert_close(a, e, rtol=rtol, atol=atol, equal_nan=True)
-        torch.testing.assert_close(a.cpu(), c, rtol=rtol, atol=atol, equal_nan=True)
+        utils.gems_assert_close(a, utils.to_reference(e), a.dtype, equal_nan=True)
+        utils.gems_assert_close(
+            a.cpu(), utils.to_reference(c), a.cpu().dtype, equal_nan=True
+        )
     for a, b in zip(inputs, before):
-        torch.testing.assert_close(a, b)
+        utils.gems_assert_close(a, utils.to_reference(b), a.dtype)
 
 
 @pytest.mark.scatter
@@ -182,7 +177,7 @@ def test_registered_forward_backward(op):
     finally:
         lib._destroy()
     for a, b in zip(got, want):
-        torch.testing.assert_close(a, b, rtol=3e-05, atol=2e-06)
+        utils.gems_assert_close(a, utils.to_reference(b), a.dtype)
 
 
 @pytest.mark.scatter
@@ -204,19 +199,17 @@ def test_index_autograd(op, dtype, strided):
     refs = [x.detach().requires_grad_() for x in inputs]
     y = gems_forward(inputs, p)
     expected = forward(refs, p)
-    torch.testing.assert_close(y, expected, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+    utils.gems_assert_close(y, utils.to_reference(expected), y.dtype)
     g = make_tensor(y.shape, dtype, flag_gems.device, strided)
     want = torch.autograd.grad(expected, refs, g)
     with NoNativeCompute():
         got = torch.autograd.grad(y, inputs, g)
     for a, b in zip(got, want):
-        torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+        utils.gems_assert_close(a, utils.to_reference(b), a.dtype)
 
 
 _test_scatter_prepared_OPS = ["scatter"]
-_test_scatter_prepared_DTYPES = list(
-    dict.fromkeys([*utils.FLOAT_DTYPES, torch.float64])
-)
+_test_scatter_prepared_DTYPES = utils.ALL_FLOAT_DTYPES
 
 
 def _graph(op, dtype, variant):
@@ -251,7 +244,7 @@ def test_prepared_fresh_gradients(op, dtype, variant, layout):
         with NoNativeCompute():
             got = torch.autograd.grad(y, xs, g, retain_graph=True)
         for a, b in zip(got, want):
-            torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+            utils.gems_assert_close(a, utils.to_reference(b), a.dtype)
 
 
 @pytest.mark.scatter
@@ -264,6 +257,8 @@ def test_prepared_fresh_gradients(op, dtype, variant, layout):
     ],
 )
 def test_prepared_current_stream_and_hooks(op, monkeypatch):
+    if flag_gems.vendor_name != "nvidia" or not torch.cuda.is_available():
+        pytest.skip("requires NVIDIA CUDA streams")
     xs, refs, y, expected = _graph("scatter", torch.float32, 0)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -278,9 +273,7 @@ def test_prepared_current_stream_and_hooks(op, monkeypatch):
             want = torch.autograd.grad(expected, refs, g, retain_graph=True)
         stream.synchronize()
         for a, b in zip(got, want):
-            torch.testing.assert_close(
-                a, b, rtol=TOL[torch.float32][0], atol=TOL[torch.float32][1]
-            )
+            utils.gems_assert_close(a, utils.to_reference(b), a.dtype)
     assert len(events) >= 3
 
 
@@ -311,7 +304,7 @@ def test_prepared_saved_tensor_hook_layout(op, dtype):
         with NoNativeCompute():
             got = torch.autograd.grad(y, xs, grad)
     for a, b in zip(got, want):
-        torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+        utils.gems_assert_close(a, utils.to_reference(b), a.dtype)
 
 
 @pytest.mark.scatter
@@ -362,21 +355,17 @@ def test_scalar_scatter_vjp(op, dtype, dim, registered, ranks, pair):
             actual = getattr(torch if registered else flag_gems, "scatter")(
                 x, dim, index, src, **extra
             )
-            torch.testing.assert_close(
-                actual, expected, rtol=TOL[dtype][0], atol=TOL[dtype][1]
-            )
+            utils.gems_assert_close(actual, utils.to_reference(expected), actual.dtype)
             with NoNativeCompute():
                 got = torch.autograd.grad(actual, [x, src], grad)
         finally:
             if lib is not None:
                 lib._destroy()
         for a, b, c in zip(got, want, got_direct):
-            torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
-            torch.testing.assert_close(c, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+            utils.gems_assert_close(a, utils.to_reference(b), a.dtype)
+            utils.gems_assert_close(c, utils.to_reference(b), c.dtype)
         for a, b in zip(got, cpu_want):
-            torch.testing.assert_close(
-                a.cpu(), b, rtol=TOL[dtype][0], atol=TOL[dtype][1]
-            )
+            utils.gems_assert_close(a.cpu(), utils.to_reference(b), a.cpu().dtype)
 
 
 @pytest.mark.scatter
@@ -403,7 +392,7 @@ def test_scalar_scatter_native_unsupported_gradient_shape(
         else:
             results.append(torch.autograd.grad(y, x, torch.ones_like(y))[0])
     if results:
-        torch.testing.assert_close(*results, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+        utils.gems_assert_close(results[0], utils.to_reference(results[1]), dtype)
 
 
 @pytest.mark.scatter
@@ -458,3 +447,29 @@ def test_scatter_repeated_destinations_vjp(k):
     expected = torch.autograd.grad(ref, (rx, rs), utils.to_reference(g))
     for a, b in zip(actual, expected):
         utils.gems_assert_equal(a, b)
+
+
+@pytest.mark.scatter_backward
+@pytest.mark.parametrize("rows", [2, 3])
+def test_invalid_scatter_indices(rows):
+    x = torch.zeros((rows, 4), device=flag_gems.device, requires_grad=True)
+    index = torch.tensor([[-1, 1, 4]], device=x.device).expand(rows, -1)
+    src = torch.ones_like(index, dtype=x.dtype, requires_grad=True)
+    out = flag_gems.scatter(x, 1, index, src)
+    dx, ds = torch.autograd.grad(out, (x, src), torch.ones_like(out))
+    expected = torch.zeros_like(x)
+    expected[:, 1] = 1
+    utils.gems_assert_equal(out, utils.to_reference(expected))
+    utils.gems_assert_equal(dx, utils.to_reference(1 - expected))
+    utils.gems_assert_equal(ds, utils.to_reference(expected[:, :3]))
+
+
+@pytest.mark.scatter_backward
+def test_transposed_scatter_layout():
+    x = torch.randn(3, 4, device=flag_gems.device).t().requires_grad_()
+    index = torch.zeros((4, 1), device=x.device, dtype=torch.long)
+    src = torch.ones((4, 1), device=x.device)
+    expected = torch.scatter(x, 1, index, src)
+    actual = flag_gems.scatter(x, 1, index, src)
+    assert actual.stride() == expected.stride()
+    utils.gems_assert_equal(actual, utils.to_reference(expected))

@@ -68,6 +68,7 @@ def gather_kernel(
     GS: tl.constexpr,
     XS: tl.constexpr,
     DIM: tl.constexpr,
+    SIZE: tl.constexpr,
     CLEAR: tl.constexpr,
     B: tl.constexpr,
 ):
@@ -79,6 +80,7 @@ def gather_kernel(
         coords = (rem % SHAPE[d],) + coords
         rem = rem // SHAPE[d]
     index = tl.load(I + offset(i, SHAPE, IS), live, other=0).to(tl.int64)
+    valid = live & (index >= 0) & (index < SIZE)
     address = tl.full((B,), 0, tl.int64)
     for d in tl.static_range(len(SHAPE)):
         c = index if d == DIM else coords[d]
@@ -87,9 +89,9 @@ def gather_kernel(
         else:
             address += c * GS[d]
     if CLEAR:
-        tl.store(O + address, 0, live)
+        tl.store(O + address, 0, valid)
     else:
-        value = tl.load(G + address, live, other=0)
+        value = tl.load(G + address, valid, other=0)
         tl.store(O + i, value, live)
 
 
@@ -107,6 +109,7 @@ def gather(grad, dim, index):
             grad.stride(),
             contiguous_strides(grad.shape),
             dim,
+            grad.shape[dim],
             False,
             256,
         )
@@ -127,6 +130,7 @@ def clear(grad, dim, index):
             grad.stride(),
             contiguous_strides(grad.shape),
             dim,
+            grad.shape[dim],
             True,
             256,
         )
@@ -144,6 +148,7 @@ def scatter_set_kernel(
     IS: tl.constexpr,
     XS: tl.constexpr,
     DIM: tl.constexpr,
+    SIZE: tl.constexpr,
     B: tl.constexpr,
 ):
     i = tl.program_id(0) * B + tl.arange(0, B)
@@ -158,7 +163,7 @@ def scatter_set_kernel(
     for d in tl.static_range(len(SHAPE)):
         target += (index if d == DIM else coords[d]) * XS[d]
     value = tl.load(S + offset(i, SHAPE, SS), live, other=0)
-    tl.store(O + target, value, live)
+    tl.store(O + target, value, live & (index >= 0) & (index < SIZE))
 
 
 def scatter_forward(self, dim, index, src):
@@ -173,8 +178,9 @@ def scatter_forward(self, dim, index, src):
             tuple(index.shape),
             src.stride(),
             index.stride(),
-            contiguous_strides(self.shape),
+            out.stride(),
             dim,
+            self.shape[dim],
             256,
         )
     return out
@@ -219,13 +225,13 @@ def _overwrite_rows(
     d, k = (tl.arange(0, BD), tl.arange(0, BK))
     base = 0 if SHARED else row * IS0
     indices = tl.load(I + base + k * IS1, k < K, other=D).to(tl.int64)
-    indices = tl.where(indices < 0, indices + D, indices)
+    valid = (k < K) & (indices >= 0) & (indices < D)
     touched = (
         tl.sum(((d[:, None] == indices[None, :]) & (k[None, :] < K)).to(tl.int32), 1)
         != 0
     )
     g = tl.load(G + row * GS0 + d, d < D, other=0)
-    v = tl.load(G + row * GS0 + indices, k < K, other=0)
+    v = tl.load(G + row * GS0 + indices, valid, other=0)
     tl.store(DX + row * D + d, tl.where(touched, 0, g), d < D)
     tl.store(DV + row * K + k, v, k < K)
 
