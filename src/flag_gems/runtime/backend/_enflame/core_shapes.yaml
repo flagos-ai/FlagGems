@@ -944,3 +944,11 @@ foreach_norm_backward:
     - [64, 512, 512]
     - [1024, 4096]
   shape_desc: "self shape"
+
+upsample_bilinear2d_aa:
+  shapes:
+    - [1, 3, 64, 64]
+    - [1, 3, 128, 128]
+    - [2, 3, 128, 128]
+    - [8, 16, 64, 64]
+  shape_desc: "N, C, H, W"
