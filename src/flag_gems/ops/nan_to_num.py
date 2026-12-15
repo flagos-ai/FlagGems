@@ -110,6 +110,7 @@ class NanToNumFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out):
         (A,) = ctx.saved_tensors
+        grad_out = grad_out.resolve_neg()
         if A.is_contiguous() and grad_out.is_contiguous():
             out = torch.empty(A.shape, dtype=A.dtype, device=A.device)
             n = A.numel()
