@@ -98,7 +98,9 @@ jobs:
       - name: Install FlagGems and test dependencies
         shell: bash
         # Keep the image's torch/triton; the base and [test] extras do not pin them.
-        run: pip install -e ".[test]"
+        # Pod runners occasionally lose their PyPI proxy for several minutes.
+        # Allow pip enough time to recover instead of failing before tests start.
+        run: pip install --timeout 120 --retries 10 -e ".[test]"
 
       - name: Precompile flag_gems Python bytecode
         if: ${{ inputs.daily }}
