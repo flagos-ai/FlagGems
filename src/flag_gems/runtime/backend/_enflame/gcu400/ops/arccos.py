@@ -125,7 +125,7 @@ def _launch(inp, out):
 
 
 def arccos(A):
-    logger.debug("GEMS_ENFLAME ARCCOS")
+    logger.debug("GEMS_ENFLAME_GCU400 ARCCOS")
     inp = A if A.is_contiguous() else A.contiguous()
     out = torch.empty_like(inp)
     _launch(inp, out)
@@ -133,7 +133,7 @@ def arccos(A):
 
 
 def arccos_(x):
-    logger.debug("GEMS_ENFLAME ARCCOS_")
+    logger.debug("GEMS_ENFLAME_GCU400 ARCCOS_")
     if x.numel() == 0:
         return x
     if not x.is_contiguous():
