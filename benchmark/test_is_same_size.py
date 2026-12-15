@@ -33,4 +33,8 @@ def test_is_same_size():
         torch_op=torch.ops.aten.is_same_size,
         dtypes=consts.FLOAT_DTYPES,
     )
+    # is_same_size is a pure metadata query: neither the native baseline nor the
+    # FlagGems candidate launches a device kernel, so --kernel-check has nothing
+    # to profile.
+    bench.kernel_check_exempt = True
     bench.run()
