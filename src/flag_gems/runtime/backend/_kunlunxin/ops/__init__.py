@@ -515,6 +515,7 @@ from .dot import dot
 from .dropout import dropout, dropout_backward  # noqa: F401
 from .dropout_ import dropout_  # noqa: F401
 from .dstack import dstack  # noqa: F401
+from .einsum import einsum
 from .elu import elu, elu_, elu_backward
 from .embedding import embedding, embedding_backward, embedding_dense_backward
 from .embedding_bag import _embedding_bag, _embedding_bag_forward_only, embedding_bag
@@ -1704,6 +1705,7 @@ __all__ = [
     "dropout",
     "dstack",
     "efficient_attention_backward",
+    "einsum",
     "elu",
     "elu_",
     "elu_backward",
