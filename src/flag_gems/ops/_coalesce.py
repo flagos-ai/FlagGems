@@ -152,6 +152,60 @@ def _scatter_kernel(
 
 
 @triton.jit
+def _scatter_kernel_serial(
+    idx_ptr,
+    val_ptr,
+    acc_ptr,
+    flag_ptr,
+    n,
+    numel,
+    dv,
+    j,
+    s0,
+    s1,
+    s2,
+    s3,
+    s4,
+    S: tl.constexpr,
+):
+    """Single-lane sequential variant of ``_scatter_kernel``.
+
+    XPU's ``atomic_add`` can drop concurrent updates; processing one element
+    per iteration with a single active lane keeps the dense accumulation exact.
+    """
+    lane = tl.arange(0, 1)
+    for i in tl.range(0, n):
+        offs = (i + lane).to(tl.int64)
+        mask = offs < n
+        k = tl.zeros((1,), dtype=tl.int64)
+        if S > 0:
+            k = k + tl.load(idx_ptr + offs, mask=mask, other=0).to(tl.int64) * s0
+        if S > 1:
+            k = k + tl.load(idx_ptr + n + offs, mask=mask, other=0).to(tl.int64) * s1
+        if S > 2:
+            k = (
+                k
+                + tl.load(idx_ptr + 2 * n + offs, mask=mask, other=0).to(tl.int64) * s2
+            )
+        if S > 3:
+            k = (
+                k
+                + tl.load(idx_ptr + 3 * n + offs, mask=mask, other=0).to(tl.int64) * s3
+            )
+        if S > 4:
+            k = (
+                k
+                + tl.load(idx_ptr + 4 * n + offs, mask=mask, other=0).to(tl.int64) * s4
+            )
+        ok = mask & (k >= 0) & (k < numel)
+        kk = k.to(tl.int32)
+        aty = acc_ptr.dtype.element_ty
+        v = tl.load(val_ptr + offs * dv + j, mask=ok, other=0)
+        tl.atomic_add(acc_ptr + kk * dv + j, v.to(aty), mask=ok)
+        tl.store(flag_ptr + kk, tl.full((1,), 1, tl.uint8), mask=ok)
+
+
+@triton.jit
 def _count_kernel(flag_ptr, cnt_ptr, numel, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
@@ -179,7 +233,10 @@ def _keylist_kernel(flag_ptr, base_ptr, key_ptr, numel, BLOCK: tl.constexpr):
     incl = tl.cumsum(f, axis=0)
     base = tl.load(base_ptr + pid)
     pos = base + incl - 1
-    tl.store(key_ptr + pos, offs, mask=mask & (f == 1))
+    # Compact through a single predicate: a conjoined store mask drops lanes
+    # on XPU, and ``pos`` for an unoccupied lane aliases the previous slot.
+    # Redirect those lanes to the spare sentinel slot at ``numel``.
+    tl.store(key_ptr + tl.where(f != 0, pos, numel), offs, mask=mask)
 
 
 @triton.jit
@@ -225,13 +282,37 @@ def _keylist_prefix_kernel(
 
 
 @triton.jit
-def _emit_kernel(
+def _emit_values_kernel(
     key_ptr,
     acc_ptr,
-    oidx_ptr,
     oval_ptr,
     m,
     dv,
+    IS_BOOL: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Copy each group's merged value from the dense accumulator."""
+    pid = tl.program_id(0)
+    pos = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = pos < m
+    # The dense key space is bounded by ``_DENSE_MAX`` (2**24), so int32
+    # offsets stay exact and avoid mixed i64/i32 arithmetic on XPU.
+    k = tl.load(key_ptr + pos, mask=mask, other=0)
+    oty = oval_ptr.dtype.element_ty
+    for j in tl.range(0, dv):
+        v = tl.load(acc_ptr + k * dv + j, mask=mask, other=0)
+        if IS_BOOL:
+            r = tl.where(v != 0, 1, 0).to(oty)
+        else:
+            r = v.to(oty)
+        tl.store(oval_ptr + pos * dv + j, r, mask=mask)
+
+
+@triton.jit
+def _emit_coords_kernel(
+    key_ptr,
+    oidx_ptr,
+    m,
     kstride,
     s0,
     s1,
@@ -244,33 +325,29 @@ def _emit_kernel(
     d3,
     d4,
     S: tl.constexpr,
-    IS_BOOL: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    """One lane per group: gather the merged value and decode the coordinates."""
+    """Decode each group's linear key into per-dimension coordinates."""
     pid = tl.program_id(0)
     pos = pid * BLOCK + tl.arange(0, BLOCK)
     mask = pos < m
-    k = tl.load(key_ptr + pos, mask=mask, other=0).to(tl.int64)
-    oty = oval_ptr.dtype.element_ty
-    for j in tl.range(0, dv):
-        v = tl.load(acc_ptr + k * dv + j, mask=mask, other=0)
-        if IS_BOOL:
-            r = tl.where(v != 0, 1, 0).to(oty)
-        else:
-            r = v.to(oty)
-        tl.store(oval_ptr + pos.to(tl.int64) * dv + j, r, mask=mask)
-    kd = tl.full((), 1, tl.int64) * kstride
+    k = tl.load(key_ptr + pos, mask=mask, other=0)
+    kd = kstride
     if S > 0:
-        tl.store(oidx_ptr + pos, (k // s0) % d0, mask=mask)
+        q0 = k // s0
+        tl.store(oidx_ptr + pos, q0 - (q0 // d0) * d0, mask=mask)
     if S > 1:
-        tl.store(oidx_ptr + kd + pos, (k // s1) % d1, mask=mask)
+        q1 = k // s1
+        tl.store(oidx_ptr + kd + pos, q1 - (q1 // d1) * d1, mask=mask)
     if S > 2:
-        tl.store(oidx_ptr + 2 * kd + pos, (k // s2) % d2, mask=mask)
+        q2 = k // s2
+        tl.store(oidx_ptr + 2 * kd + pos, q2 - (q2 // d2) * d2, mask=mask)
     if S > 3:
-        tl.store(oidx_ptr + 3 * kd + pos, (k // s3) % d3, mask=mask)
+        q3 = k // s3
+        tl.store(oidx_ptr + 3 * kd + pos, q3 - (q3 // d3) * d3, mask=mask)
     if S > 4:
-        tl.store(oidx_ptr + 4 * kd + pos, (k // s4) % d4, mask=mask)
+        q4 = k // s4
+        tl.store(oidx_ptr + 4 * kd + pos, q4 - (q4 // d4) * d4, mask=mask)
 
 
 def _as_u8(t):
@@ -389,31 +466,52 @@ def _coalesce_impl(self, out=None):
     acc_buf = torch.zeros(numel * dv, dtype=acc_dtype, device=device)
     flag_buf = torch.zeros(numel, dtype=torch.uint8, device=device)
 
-    _scatter_kernel[(triton.cdiv(n, _SCAT_BLOCK),)](
-        idx,
-        vals,
-        acc_buf,
-        flag_buf,
-        n,
-        numel,
-        dv,
-        s0,
-        s1,
-        s2,
-        s3,
-        s4,
-        S=sp,
-        BLOCK=_SCAT_BLOCK,
-        num_warps=_SCAT_WARPS,
-    )
+    if runtime_device.vendor_name == "kunlunxin":
+        for j in range(dv):
+            _scatter_kernel_serial[(1,)](
+                idx,
+                vals,
+                acc_buf,
+                flag_buf,
+                n,
+                numel,
+                dv,
+                j,
+                s0,
+                s1,
+                s2,
+                s3,
+                s4,
+                S=sp,
+                num_warps=1,
+            )
+    else:
+        _scatter_kernel[(triton.cdiv(n, _SCAT_BLOCK),)](
+            idx,
+            vals,
+            acc_buf,
+            flag_buf,
+            n,
+            numel,
+            dv,
+            s0,
+            s1,
+            s2,
+            s3,
+            s4,
+            S=sp,
+            BLOCK=_SCAT_BLOCK,
+            num_warps=_SCAT_WARPS,
+        )
 
     nb = triton.cdiv(numel, _TILE)
     cnt = torch.empty(nb, dtype=torch.int32, device=device)
     mtens = torch.empty(1, dtype=torch.int32, device=device)
-    key_buf = torch.empty(n, dtype=torch.int32, device=device)
+    # One extra sentinel slot keeps unoccupied-lane stores in-bounds.
+    key_buf = torch.empty(n + 1, dtype=torch.int32, device=device)
 
     _count_kernel[(nb,)](flag_buf, cnt, numel, BLOCK=_TILE, num_warps=_TILE_WARPS)
-    if nb <= _PREFIX_LANES:
+    if nb <= _PREFIX_LANES and runtime_device.vendor_name != "kunlunxin":
         _keylist_prefix_kernel[(nb,)](
             flag_buf,
             cnt,
@@ -432,7 +530,7 @@ def _coalesce_impl(self, out=None):
             base,
             mtens,
             nb,
-            B=triton.next_power_of_2(nb),
+            B=triton.next_power_of_2(max(nb, 16)),
             num_warps=8,
         )
         _keylist_kernel[(nb,)](
@@ -452,13 +550,20 @@ def _coalesce_impl(self, out=None):
     oval = torch.empty((m,) + dense_shape, dtype=dtype, device=device)
     oval_ptr = _as_u8(oval) if is_bool else oval
 
-    _emit_kernel[(triton.cdiv(m, _EMIT_BLOCK),)](
+    _emit_values_kernel[(triton.cdiv(m, _EMIT_BLOCK),)](
         key_buf,
         acc_buf,
-        oidx,
         oval_ptr,
         m,
         dv,
+        IS_BOOL=is_bool,
+        BLOCK=_EMIT_BLOCK,
+        num_warps=_EMIT_WARPS,
+    )
+    _emit_coords_kernel[(triton.cdiv(m, _EMIT_BLOCK),)](
+        key_buf,
+        oidx,
+        m,
         m,
         s0,
         s1,
@@ -471,7 +576,6 @@ def _coalesce_impl(self, out=None):
         d3,
         d4,
         S=sp,
-        IS_BOOL=is_bool,
         BLOCK=_EMIT_BLOCK,
         num_warps=_EMIT_WARPS,
     )
