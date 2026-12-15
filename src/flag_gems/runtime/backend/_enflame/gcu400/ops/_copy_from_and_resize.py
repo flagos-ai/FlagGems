@@ -231,7 +231,7 @@ def _copy_from_and_resize(self: torch.Tensor, dst: torch.Tensor) -> torch.Tensor
     Returns ``dst`` itself; the caller's tensor object is mutated in place
     (``self``'s shape, ``dst``'s dtype preserved).
     """
-    logger.debug("GEMS_ENFLAME _COPY_FROM_AND_RESIZE")
+    logger.debug("GEMS_ENFLAME_GCU400 _COPY_FROM_AND_RESIZE")
     dst.resize_(self.shape)
     if not _fast_resize_copy(dst, self):
         copy_(dst, self)
@@ -251,7 +251,7 @@ def _copy_from_and_resize_out(
     raise match torchgen's generated out wrapper: warn, resize ``out``, then
     validate, with ``dst`` already materialized before any error surfaces.
     """
-    logger.debug("GEMS_ENFLAME _COPY_FROM_AND_RESIZE_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 _COPY_FROM_AND_RESIZE_OUT")
     dst.resize_(self.shape)
     if out is dst:
         if not _fast_resize_copy(dst, self):
