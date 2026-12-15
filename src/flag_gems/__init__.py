@@ -2908,7 +2908,12 @@ if vendor_name == "amd":
 # Kunlunxin's round / round_out / round_ already scale in float32.
 if vendor_name == "kunlunxin":
     _FULL_CONFIG = _FULL_CONFIG + (
-        ("round.decimals", round),
+        (
+            "round.decimals",
+            round,
+            None,
+            ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+        ),
         ("round.decimals_out", round_out),
         ("round_.decimals", round_),
     )

@@ -70,8 +70,19 @@ def _scale(decimals):
     return 10.0**decimals
 
 
-def round(input, decimals=0):
-    logger.debug("GEMS_KUNLUNXIN ROUND")
+class RoundAutogradFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, input, decimals):
+        return _round_forward(input, decimals=decimals)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        from flag_gems.ops.round import round_backward
+
+        return round_backward(grad_output), None
+
+
+def _round_forward(input, decimals=0):
     if not isinstance(input, torch.Tensor):
         raise TypeError("round expects a torch.Tensor.")
     if input.is_complex():
@@ -85,6 +96,17 @@ def round(input, decimals=0):
     if decimals == 0:
         return round_func_0(input)
     return round_func(input, _scale(decimals))
+
+
+def round(input, decimals=0):
+    logger.debug("GEMS_KUNLUNXIN ROUND")
+    if (
+        isinstance(input, torch.Tensor)
+        and torch.is_grad_enabled()
+        and input.requires_grad
+    ):
+        return RoundAutogradFunction.apply(input, decimals)
+    return _round_forward(input, decimals=decimals)
 
 
 def round_out(input, *, decimals=0, out=None):
