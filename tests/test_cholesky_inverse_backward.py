@@ -18,9 +18,21 @@ import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
 import flag_gems
-from flag_gems.ops.cholesky_inverse import cholesky_inverse as generic_op
 
 from . import accuracy_utils as utils
+
+CUSTOM_BACKWARD = (
+    flag_gems.cholesky_inverse.__module__ == "flag_gems.ops.cholesky_inverse"
+)
+
+
+def run_candidate(*args, **kwargs):
+    if CUSTOM_BACKWARD:
+        return flag_gems.cholesky_inverse(*args, **kwargs)
+    # Forward-only overrides rely on ATen's autograd registration.
+    with torch.library._scoped_library("aten", "IMPL") as lib:
+        flag_gems.only_enable(lib=lib, include=["cholesky_inverse"])
+        return torch.cholesky_inverse(*args, **kwargs)
 
 
 @pytest.mark.cholesky_inverse_backward
@@ -44,7 +56,7 @@ def test_cholesky_inverse_backward(dtype, shape, upper, strided):
         value = storage[..., 1]
     x = value.detach().requires_grad_()
     ref = x.detach().clone().requires_grad_()
-    out = generic_op(x, upper=upper)
+    out = run_candidate(x, upper=upper)
     expected = torch.cholesky_inverse(ref, upper=upper)
     grad = torch.randn_like(out)
     actual_grad = torch.autograd.grad(out, x, grad)[0]
@@ -69,7 +81,7 @@ def test_cholesky_inverse_backward_boundaries(dtype, n, upper):
     value = value + torch.eye(n, device=value.device, dtype=dtype) * 2
     x = value.detach().requires_grad_()
     reference_x = value.detach().clone().requires_grad_()
-    actual = generic_op(x, upper=upper)
+    actual = run_candidate(x, upper=upper)
     expected = torch.cholesky_inverse(reference_x, upper=upper)
     grad = torch.randn((2, n, n, 2), device=x.device, dtype=dtype)[..., 1]
     actual_grad = torch.autograd.grad(actual, x, grad)[0]
@@ -115,7 +127,7 @@ def test_backward_real_dispatch(name):
         target = getattr(torch.ops.aten, name)
         out = call(target, inputs)
         assert out.grad_fn is not None
-        if getattr(flag_gems, name) is generic_op:
+        if CUSTOM_BACKWARD:
             assert not type(out.grad_fn).__name__.endswith("Backward0")
         else:
             assert type(out.grad_fn) is type(reference.grad_fn)
@@ -137,9 +149,10 @@ class RecordCompute(TorchDispatchMode):
 
 
 @pytest.mark.parametrize("name", [marker(name) for name in OPERATORS])
+@pytest.mark.skipif(not CUSTOM_BACKWARD, reason="requires the generic backward kernel")
 def test_backward_uses_gems_compute(name):
     inputs, call = build_case(name)
-    output = call(generic_op, inputs)
+    output = call(run_candidate, inputs)
     grad = torch.randn_like(output)
     torch.autograd.grad(output, inputs, grad, retain_graph=True)
     recorder = RecordCompute()
