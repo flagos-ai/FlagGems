@@ -588,8 +588,10 @@ def _baddbmm_bwd_kernel(
                 a = tl.load(ptr)
             if SCALE:
                 v = a.to(tl.float32) * BETA
-                if NEED_COL_MASK:
-                    v = tl.where(cols[None, :] < N, v, 0.0)
+                # Padding columns are loaded as zero and only feed the padded
+                # columns of the scratch result, which gc_full[:n] drops. A
+                # tl.where re-zero here lowers to sdnn.ew rect_select, which is
+                # unsupported on arch3 and aborts the whole kernel compile.
                 if RSHIFT > 0:
                     v = _rne16(v, RSHIFT)
                 x = v.to(DTYPE)
