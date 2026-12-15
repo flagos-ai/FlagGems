@@ -146,6 +146,7 @@ def _lgamma_kernel(
 
 
 def lgamma_(A):
+    logger.debug("GEMS_METAX LGAMMA_")
     n = A.numel()
     if n == 0:
         return A

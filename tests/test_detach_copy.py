@@ -35,6 +35,9 @@ _HAS_COMPLEX = utils.complex_is_supported and flag_gems.vendor_name != "kunlunxi
 # Select every overload and contract case with the operator marker.
 pytestmark = pytest.mark.detach_copy
 
+# Select every overload and contract case with the operator marker.
+pytestmark = pytest.mark.detach_copy
+
 
 def _gen_input(shape, dtype):
     # Complex dtypes must be generated explicitly: without this branch they

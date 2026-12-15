@@ -31,8 +31,10 @@ def fmax_kernel(x_ptr, y_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     block_start = pid * BLOCK_SIZE
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
-    x = tl.load(x_ptr + offsets, mask=mask)
-    y = tl.load(y_ptr + offsets, mask=mask)
+    # fp8 loads cannot be lowered through arith.maxnumf directly, so compute
+    # in fp32 and cast back for the store.
+    x = tl.load(x_ptr + offsets, mask=mask).to(tl.float32)
+    y = tl.load(y_ptr + offsets, mask=mask).to(tl.float32)
     # fmax semantics: ignore NaN when possible
     # - if one is NaN, return the other
     # - if both are NaN, return NaN
@@ -40,7 +42,7 @@ def fmax_kernel(x_ptr, y_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     y_nan = y != y
     # When x is NaN, use y; when y is NaN, use x; otherwise use maximum
     out = tl.where(x_nan, y, tl.where(y_nan, x, tl.maximum(x, y)))
-    tl.store(out_ptr + offsets, out, mask=mask)
+    tl.store(out_ptr + offsets, out.to(x_ptr.dtype.element_ty), mask=mask)
 
 
 def _to_tensor(x, device=None, dtype=None):

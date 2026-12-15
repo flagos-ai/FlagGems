@@ -25,9 +25,13 @@ plain fixed configurations - an in-window autotune search costs far more than th
 configuration it can win here.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # Short copies: at least 16 programs up to 262144 entries.
 _BLOCK = 8192
@@ -137,11 +141,13 @@ def _check_sparse_row_compressed(self):
 
 
 def col_indices_copy(self, *, out=None):
+    logger.debug("GEMS_KUNLUNXIN COL_INDICES_COPY")
     _check_sparse_row_compressed(self)
     return _col_indices_copy_impl(self, out)
 
 
 def col_indices_copy_out(self, *, out):
     """``aten::col_indices_copy.out``: write the column indices into ``out``."""
+    logger.debug("GEMS_KUNLUNXIN COL_INDICES_COPY_OUT")
     _check_sparse_row_compressed(self)
     return _col_indices_copy_impl(self, out)
