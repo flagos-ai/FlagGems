@@ -508,7 +508,7 @@ class _CastHalf(torch.autograd.Function):
 
 def cast_Half(self, non_blocking=False):
     """Narrowing cast of ``self`` to float16 (native ``aten::_cast_Half``)."""
-    logger.debug("GEMS_ENFLAME CAST_HALF")
+    logger.debug("GEMS_ENFLAME_GCU400 CAST_HALF")
     if not isinstance(self, torch.Tensor):
         raise TypeError(
             "_cast_Half(): argument 'self' must be a Tensor, not "

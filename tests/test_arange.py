@@ -36,3 +36,63 @@ def test_arange(end, dtype):
     ref_out = torch.arange(end, dtype=dtype, device="cpu")
 
     utils.gems_assert_equal(res_out.cpu(), ref_out)
+
+
+@pytest.mark.arange
+@pytest.mark.parametrize("args", [(3.0,), (0.0, 1.0, 0.5), (3.0, -1.0, -0.5)])
+def test_arange_default_floating_dtype(args):
+    expected = torch.arange(*args)
+    result = (
+        flag_gems.arange(*args, device=flag_gems.device)
+        if len(args) == 1
+        else flag_gems.arange_start(*args, device=flag_gems.device)
+    )
+    assert result.dtype == expected.dtype
+    utils.gems_assert_equal(result, expected)
+
+
+@pytest.mark.arange
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia",
+    reason="FP64 launch ABI on upstream NVIDIA Triton",
+)
+@pytest.mark.parametrize("use_default_dtype", [False, True])
+def test_arange_fp64_scalar_bits(use_default_dtype):
+    previous_dtype = torch.get_default_dtype()
+    try:
+        if use_default_dtype:
+            torch.set_default_dtype(torch.float64)
+        dtype = None if use_default_dtype else torch.float64
+        start = 1.0 + 2.0**-40
+        step = 2.0**-42
+        end = start + 4 * step
+        expected = torch.arange(start, end, step, dtype=dtype)
+        result = flag_gems.arange_start(
+            start, end, step, dtype=dtype, device=flag_gems.device
+        )
+        assert result.dtype == torch.float64
+        utils.gems_assert_equal(result, expected)
+    finally:
+        torch.set_default_dtype(previous_dtype)
+
+
+@pytest.mark.arange
+@pytest.mark.parametrize(
+    "start,end,step,dtype",
+    [
+        (2**53 + 1, 2**53 + 2, 1, torch.float64),
+        (2**53 + 1, 2**53 + 3, 1, torch.float64),
+        (2**53 + 1, 2**53 + 2, 1, torch.int64),
+        (0, 3, 0.5, torch.int32),
+        (2**31 - 1, 2**31 + 3, 1, torch.float32),
+        (2**31 - 1, 2**31 + 3, 1, torch.bfloat16),
+    ],
+)
+def test_arange_scalar_conversion_and_length(start, end, step, dtype):
+    if dtype == torch.float64 and flag_gems.vendor_name != "nvidia":
+        pytest.skip("FP64 launch ABI is checked on the NVIDIA reference backend")
+    expected = torch.arange(start, end, step, dtype=dtype)
+    actual = flag_gems.arange_start(
+        start, end, step, dtype=dtype, device=flag_gems.device
+    )
+    utils.gems_assert_equal(actual, expected)
