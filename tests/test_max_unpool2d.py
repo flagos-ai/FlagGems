@@ -16,7 +16,6 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.max_unpool2d import max_unpool2d_backward
 
 from . import accuracy_utils as utils
 
@@ -187,7 +186,7 @@ def test_max_unpool2d_backward_public_entry(dtype):
         device=flag_gems.device,
     )
 
-    res_grad = max_unpool2d_backward(out_grad, pooled, indices, output_size)
+    res_grad = flag_gems.max_unpool2d_backward(out_grad, pooled, indices, output_size)
 
     ref_pooled = utils.to_reference(pooled, True).detach().requires_grad_(True)
     ref_out = torch.ops.aten.max_unpool2d(
@@ -303,7 +302,9 @@ def test_max_unpool2d_backward_dispatch(monkeypatch):
     assert "MaxUnpool2dFunction" in type(out.grad_fn).__name__
     grad_output = torch.randn_like(out)
     (grad,) = torch.autograd.grad(out, pooled, grad_output)
-    expected = max_unpool2d_backward(grad_output, pooled.detach(), indices, [6, 10])
+    expected = flag_gems.max_unpool2d_backward(
+        grad_output, pooled.detach(), indices, [6, 10]
+    )
     torch.testing.assert_close(grad, expected, rtol=0, atol=0)
 
 

@@ -19,10 +19,6 @@ weight: 40
  limitations under the License.
  -->
 
-
-<!--
-# Project Structure
--->
 # 项目源码结构
 
 ```none

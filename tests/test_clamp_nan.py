@@ -14,10 +14,9 @@
 
 import importlib
 
+import flag_gems
 import pytest
 import torch
-
-import flag_gems
 
 from . import accuracy_utils as utils
 
@@ -97,11 +96,13 @@ def _assert_exact(actual, expected):
     assert actual.shape == expected.shape
     assert actual.dtype == expected.dtype
     utils.gems_assert_equal(torch.isnan(actual), torch.isnan(expected))
-    assert torch.equal(torch.isposinf(actual), torch.isposinf(expected))
-    assert torch.equal(torch.isneginf(actual), torch.isneginf(expected))
+    utils.gems_assert_equal(torch.isposinf(actual), torch.isposinf(expected))
+    utils.gems_assert_equal(torch.isneginf(actual), torch.isneginf(expected))
     utils.gems_assert_equal(actual, expected, equal_nan=True)
     zeros = (actual == 0) & (expected == 0)
-    assert torch.equal(torch.signbit(actual[zeros]), torch.signbit(expected[zeros]))
+    utils.gems_assert_equal(
+        torch.signbit(actual[zeros]), torch.signbit(expected[zeros])
+    )
 
 
 @pytest.mark.parametrize("dtype", DTYPES)

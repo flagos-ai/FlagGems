@@ -64,17 +64,28 @@ def _make_coo(nnd, nnz, size, device, seed=0):
     return torch.sparse_coo_tensor(indices.to(device), values.to(device), size)
 
 
+def _ref_device():
+    """Device that must hold the reference tensor.
+
+    Only reached on the enflame backend under ``--ref cpu`` (every other vendor
+    keeps the upstream skip); there the reference lives on the CPU. Otherwise
+    it stays on ``flag_gems.device`` so the default lane keeps its device-side
+    comparison.
+    """
+    return "cpu" if utils.TO_CPU else flag_gems.device
+
+
 @pytest.mark.indices_copy
 @pytest.mark.parametrize("nnd, nnz, size", SPARSE_INDICES_SHAPES)
 def test_indices_copy(nnd, nnz, size):
     # The op output is device-independent, but --ref=cpu moves the native
     # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
+    if utils.TO_CPU and flag_gems.vendor_name != "enflame":
         pytest.skip("reference-device suite; skipped under --ref=cpu")
     # The native CUDA op has no sparse-COO kernel, so the reference is the
     # plain indices accessor copied on device.
     res_inp = _make_coo(nnd, nnz, size, flag_gems.device, seed=3)
-    ref_inp = _make_coo(nnd, nnz, size, flag_gems.device, seed=3)
+    ref_inp = _make_coo(nnd, nnz, size, _ref_device(), seed=3)
     ref_out = ref_inp._indices().clone()
 
     res_out = flag_gems.indices_copy(res_inp)
@@ -83,7 +94,7 @@ def test_indices_copy(nnd, nnz, size):
     assert res_out.shape == (nnd, nnz)
     # The copy must not alias the input storage.
     assert res_out.data_ptr() != res_inp._indices().data_ptr()
-    utils.gems_assert_equal(res_out, res_inp._indices())
+    utils.gems_assert_equal(res_out, ref_inp._indices())
     utils.gems_assert_equal(res_out, ref_out)
 
 
@@ -91,7 +102,7 @@ def test_indices_copy(nnd, nnz, size):
 def test_indices_copy_empty():
     # The op output is device-independent, but --ref=cpu moves the native
     # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
+    if utils.TO_CPU and flag_gems.vendor_name != "enflame":
         pytest.skip("reference-device suite; skipped under --ref=cpu")
     res_inp = torch.sparse_coo_tensor(
         torch.zeros((2, 0), dtype=torch.int64, device=flag_gems.device),
@@ -107,15 +118,16 @@ def test_indices_copy_empty():
 def test_indices_copy_out():
     # The op output is device-independent, but --ref=cpu moves the native
     # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
+    if utils.TO_CPU and flag_gems.vendor_name != "enflame":
         pytest.skip("reference-device suite; skipped under --ref=cpu")
     res_inp = _make_coo(2, 16, (8, 8), flag_gems.device, seed=5)
+    ref_inp = _make_coo(2, 16, (8, 8), _ref_device(), seed=5)
     res_out = torch.empty((2, 16), dtype=torch.int64, device=flag_gems.device)
 
     res_ret = flag_gems.indices_copy_out(res_inp, out=res_out)
 
     assert res_ret is res_out
-    utils.gems_assert_equal(res_out, res_inp._indices())
+    utils.gems_assert_equal(res_out, ref_inp._indices())
 
 
 @pytest.mark.underscore_indices_copy
@@ -123,12 +135,12 @@ def test_indices_copy_out():
 def test__indices_copy(nnd, nnz, size):
     # The op output is device-independent, but --ref=cpu moves the native
     # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
+    if utils.TO_CPU and flag_gems.vendor_name != "enflame":
         pytest.skip("reference-device suite; skipped under --ref=cpu")
     # The native CUDA op has no sparse-COO kernel, so the reference is the
     # plain indices accessor copied on device.
     res_inp = _make_coo(nnd, nnz, size, flag_gems.device, seed=3)
-    ref_inp = _make_coo(nnd, nnz, size, flag_gems.device, seed=3)
+    ref_inp = _make_coo(nnd, nnz, size, _ref_device(), seed=3)
     ref_out = ref_inp._indices().clone()
 
     res_out = flag_gems._indices_copy(res_inp)
@@ -137,7 +149,7 @@ def test__indices_copy(nnd, nnz, size):
     assert res_out.shape == (nnd, nnz)
     # The copy must not alias the input storage.
     assert res_out.data_ptr() != res_inp._indices().data_ptr()
-    utils.gems_assert_equal(res_out, res_inp._indices())
+    utils.gems_assert_equal(res_out, ref_inp._indices())
     utils.gems_assert_equal(res_out, ref_out)
 
 
@@ -145,7 +157,7 @@ def test__indices_copy(nnd, nnz, size):
 def test__indices_copy_empty():
     # The op output is device-independent, but --ref=cpu moves the native
     # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
+    if utils.TO_CPU and flag_gems.vendor_name != "enflame":
         pytest.skip("reference-device suite; skipped under --ref=cpu")
     res_inp = torch.sparse_coo_tensor(
         torch.zeros((2, 0), dtype=torch.int64, device=flag_gems.device),
@@ -161,15 +173,16 @@ def test__indices_copy_empty():
 def test__indices_copy_out():
     # The op output is device-independent, but --ref=cpu moves the native
     # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU:
+    if utils.TO_CPU and flag_gems.vendor_name != "enflame":
         pytest.skip("reference-device suite; skipped under --ref=cpu")
     res_inp = _make_coo(2, 16, (8, 8), flag_gems.device, seed=5)
+    ref_inp = _make_coo(2, 16, (8, 8), _ref_device(), seed=5)
     res_out = torch.empty((2, 16), dtype=torch.int64, device=flag_gems.device)
 
     res_ret = flag_gems._indices_copy_out(res_inp, out=res_out)
 
     assert res_ret is res_out
-    utils.gems_assert_equal(res_out, res_inp._indices())
+    utils.gems_assert_equal(res_out, ref_inp._indices())
 
 
 @pytest.mark.underscore_indices_copy_out

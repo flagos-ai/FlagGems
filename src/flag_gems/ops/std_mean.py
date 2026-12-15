@@ -1290,7 +1290,7 @@ def _real_dtype(dtype):
 
 
 def _has_names(inp):
-    return any(name is not None for name in inp.names)
+    return any(name is not None for name in getattr(inp, "names", ()))
 
 
 def _canonical_dim(ndim, dim):
