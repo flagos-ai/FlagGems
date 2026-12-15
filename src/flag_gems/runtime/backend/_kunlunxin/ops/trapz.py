@@ -220,7 +220,7 @@ class _TrapzFn(torch.autograd.Function):
 
 
 def trapz(y, dx=1.0, dim=-1):
-    logger.debug("GEMS_KUNLUNXIN TRAPEZOID_DX")
+    logger.debug("GEMS_KUNLUNXIN TRAPZ")
     dim = _normalize_dim(dim, y.ndim)
     if y.shape[dim] == 0:
         out_shape = y.shape[:dim] + y.shape[dim + 1 :]
