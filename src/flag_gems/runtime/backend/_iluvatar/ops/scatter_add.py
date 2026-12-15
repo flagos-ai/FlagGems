@@ -48,7 +48,7 @@ def scatter_add_kernel_1(
 
 
 def scatter_add_(x, dim, index, src):
-    logger.debug("ILUVATAR GEMS SCATTER_ADD")
+    logger.debug("GEMS_ILUVATAR SCATTER_ADD_")
     assert x.dim() == index.dim() and x.dim() == src.dim(), "Invalid dim"
     dim = dim % x.ndim
     assert dim >= 0 and dim < x.dim(), "Invalid dim"
