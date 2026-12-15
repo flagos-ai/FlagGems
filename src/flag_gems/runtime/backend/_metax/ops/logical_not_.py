@@ -41,6 +41,7 @@ def _logical_not_u8_kernel(x_ptr, n_elements, BLOCK: tl.constexpr):
 
 
 def logical_not_(A):
+    logger.debug("GEMS_METAX LOGICAL_NOT_")
     n = A.numel()
     if n == 0:
         return A

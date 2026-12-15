@@ -73,7 +73,7 @@ def _ones_like_block(n_elements):
 def ones_like(
     x, *, dtype=None, layout=None, device=None, pin_memory=None, memory_format=None
 ):
-    logger.debug("GEMS_ENFLAME ONES_LIKE")
+    logger.debug("GEMS_ENFLAME_GCU400 ONES_LIKE")
     if device is None:
         device = x.device
     if dtype is None:
