@@ -199,7 +199,7 @@ def _launch_triu_3d(x, y, batch, mn, n, diagonal, dtype):
 
 
 def triu(A, diagonal=0):
-    logger.debug("GEMS_ENFLAME TRIU")
+    logger.debug("GEMS_ENFLAME_GCU400 TRIU")
 
     assert len(A.shape) > 1, "Input tensor must have at least 2 dimensions"
 
@@ -224,7 +224,7 @@ def triu(A, diagonal=0):
 
 
 def triu_(A, diagonal=0):
-    logger.debug("GEMS_ENFLAME TRIU_ (inplace)")
+    logger.debug("GEMS_ENFLAME_GCU400 TRIU_ (inplace)")
 
     assert len(A.shape) > 1, "Input tensor must have at least 2 dimensions"
     diagonal = int(diagonal)
