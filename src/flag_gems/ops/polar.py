@@ -219,6 +219,7 @@ def polar_kernel(abs, angle):
 
 
 def polar(abs, angle):
+    logger.debug("GEMS POLAR")
     _validate_polar_inputs(abs, angle)
     if torch.is_grad_enabled() and (abs.requires_grad or angle.requires_grad):
         return PolarFunction.apply(abs, angle)

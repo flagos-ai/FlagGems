@@ -355,7 +355,9 @@ def check_stream(op):
 
 @pytest.mark.polar
 @pytest.mark.polar_backward
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32] + ([torch.float64] if utils.fp64_is_supported else [])
+)
 @pytest.mark.parametrize(
     "shape,strided,variant", list(accuracy_specs("polar_backward"))
 )
