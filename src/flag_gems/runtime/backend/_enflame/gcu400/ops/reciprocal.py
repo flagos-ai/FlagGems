@@ -151,7 +151,7 @@ class ReciprocalFunction(torch.autograd.Function):
 
 
 def reciprocal(A):
-    logger.debug("GEMS_ENFLAME RECIPROCAL | GEMS RECIPROCAL")
+    logger.debug("GEMS_ENFLAME_GCU400 RECIPROCAL | GEMS RECIPROCAL")
     if (
         isinstance(A, torch.Tensor)
         and A.requires_grad
@@ -163,7 +163,7 @@ def reciprocal(A):
 
 
 def reciprocal_(A):
-    logger.debug("GEMS_ENFLAME RECIPROCAL_")
+    logger.debug("GEMS_ENFLAME_GCU400 RECIPROCAL_")
     if not _flat_path_ok(A):
         from flag_gems.ops.reciprocal import reciprocal_ as _public
 

@@ -114,7 +114,7 @@ def _leaky_relu_bwd_config(numel, dtype):
 
 
 def leaky_relu_backward(grad_output, self, negative_slope=0.01, self_is_result=False):
-    logger.debug("GEMS_ENFLAME LEAKY_RELU_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 LEAKY_RELU_BACKWARD")
     n_elements = self.numel()
     if n_elements >= _BWD_MAX_NUMEL:
         from flag_gems.ops.leaky_relu import leaky_relu_backward as _public
