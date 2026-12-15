@@ -532,6 +532,7 @@ def _householder_apply_right_kernel(
 # Python wrapper — unified 2D/3D dispatch via stride
 # =============================================================================
 def ormqr(input, tau, other, left=True, transpose=False):
+    logger.debug("GEMS ORMQR")
     if input.dtype not in (torch.float32, torch.float64):
         raise RuntimeError("ormqr supports only float32 and float64 inputs")
     if tau.dtype != input.dtype or other.dtype != input.dtype:
@@ -698,7 +699,6 @@ def _ormqr_raw(input, tau, other, left=True, transpose=False):
     Returns:
         The result of the matrix multiplication.
     """
-    logger.debug("GEMS ORMQR")
     if input.dim() == 2:
         # 2D case: matrix C of shape (m, n) with Householder vectors of shape (mn, k)
         M, N = other.shape

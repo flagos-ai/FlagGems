@@ -374,7 +374,9 @@ def check_stream(op):
 
 @pytest.mark.ormqr
 @pytest.mark.ormqr_backward
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32] + ([torch.float64] if utils.fp64_is_supported else [])
+)
 @pytest.mark.parametrize(
     "shape,strided,variant", list(accuracy_specs("ormqr_backward"))
 )
@@ -438,7 +440,9 @@ def test_batched_ormqr_all_parameter_gradients(left, transpose, strided):
 
 @pytest.mark.ormqr
 @pytest.mark.ormqr_backward
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32] + ([torch.float64] if utils.fp64_is_supported else [])
+)
 @pytest.mark.parametrize("left", [False, True])
 @pytest.mark.parametrize("transpose", [False, True])
 @pytest.mark.parametrize("tf32", [False, True])
