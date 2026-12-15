@@ -123,11 +123,17 @@ from importlib import metadata
 from multiprocessing import Process, Queue
 from pathlib import Path
 
-import consts
 import distro
 import yaml
 
 import flag_gems
+
+try:
+    # Imported as a module (e.g. `from tools import run_tests`).
+    from . import consts
+except ImportError:
+    # Run as a script (`python tools/run_tests.py`): tools/ is on sys.path.
+    import consts
 
 getcontext().prec = 18
 RED = "\033[31m"
