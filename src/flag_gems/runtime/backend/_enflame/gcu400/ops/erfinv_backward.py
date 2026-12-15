@@ -151,7 +151,7 @@ def erfinv_backward(grad_output: torch.Tensor, x: torch.Tensor):
     Returns:
         Gradient w.r.t. the input, with the same dtype as ``x``.
     """
-    logger.debug("GEMS_ENFLAME ERFINV_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 ERFINV_BACKWARD")
     if grad_output.numel() == 0:
         return torch.empty(grad_output.shape, dtype=x.dtype, device=x.device)
 

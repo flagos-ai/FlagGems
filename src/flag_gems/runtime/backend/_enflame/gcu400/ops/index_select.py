@@ -168,7 +168,7 @@ def make_contiguous_with_correct_stride(tensor):
 
 
 def index_select(inp, dim, index):
-    logger.debug("GEMS_ENFLAME INDEX_SELECT")
+    logger.debug("GEMS_ENFLAME_GCU400 INDEX_SELECT")
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
     assert index.ndim <= 1, "Index should have dimension 1 or 0"
     # Do not write `assert (... for i in index)`: creating the generator already iterates index,
@@ -178,6 +178,8 @@ def index_select(inp, dim, index):
 
     if index.ndim == 0:
         index = index.unsqueeze(0)
+    # The kernels read the index with unit-stride offsets; materialise a strided view first.
+    index = index.contiguous()
     dim = dim % inp.ndim
     inp_shape = list(inp.shape)
     index_len = index.numel()

@@ -159,7 +159,7 @@ def _renorm_last_kernel(
 
 
 def renorm_(input, p, dim, maxnorm):
-    logger.debug("GEMS_ENFLAME RENORM")
+    logger.debug("GEMS_ENFLAME_GCU400 RENORM_")
     d = _renorm_dim(input, dim)
     p_mode, pf, inv_p = _renorm_prepare(p)
     maxn = float(maxnorm)

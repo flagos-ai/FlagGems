@@ -32,11 +32,14 @@ Design notes
   machinery and converts all four scalars with one struct call.
 """
 
+import logging
 import struct
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------- scalar plumbing
 
@@ -504,6 +507,7 @@ def _fuse_four(tensors, scl):
 
 
 def foreach_clamp_max_scalar_list(self, scalars):
+    logger.debug("GEMS_METAX FOREACH_CLAMP_MAX_SCALAR_LIST")
     tensors = self
     if type(tensors) is not list and type(tensors) is not tuple:
         tensors = [tensors] if torch.is_tensor(tensors) else list(tensors)
