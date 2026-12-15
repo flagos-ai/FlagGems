@@ -27,6 +27,10 @@ from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.codegen_config_utils import get_codegen_config
 
 _NVIDIA_NAN_SEMANTICS = tl.constexpr(runtime_device.vendor_name == "nvidia")
+# Kunlunxin's Triton lowering rejects the 16-bit bitcast used by the bf16
+# path ("Cannot bitcast data-type of size 32 to data-type of size 16"). Flip
+# the bf16 sign bit at fp32 register width instead, which is exact for bf16.
+_XPU_WIDENS_BF16 = tl.constexpr(runtime_device.vendor_name == "kunlunxin")
 
 
 @triton.jit
@@ -65,7 +69,13 @@ def _negative_value(x):
         return _flip_sign_bit(x, tl.uint64, 64)
     elif x.dtype == tl.float32:
         return _flip_sign_bit(x, tl.uint32, 32)
-    elif x.dtype == tl.float16 or x.dtype == tl.bfloat16:
+    elif x.dtype == tl.float16:
+        return _flip_sign_bit(x, tl.uint16, 16)
+    elif x.dtype == tl.bfloat16 and _XPU_WIDENS_BF16:
+        wide = x.to(tl.float32).to(tl.uint32, bitcast=True)
+        wide = wide ^ (tl.full((), 1, tl.uint32) << 31)
+        return wide.to(tl.float32, bitcast=True).to(tl.bfloat16)
+    elif x.dtype == tl.bfloat16:
         return _flip_sign_bit(x, tl.uint16, 16)
     else:
         return -x
