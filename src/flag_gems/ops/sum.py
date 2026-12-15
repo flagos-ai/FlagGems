@@ -189,7 +189,10 @@ def _sum_impl(inp, *, dtype=None):
     mid_size = triton.cdiv(M, block_size)
     block_mid = triton.next_power_of_2(mid_size)
 
-    mid = torch.empty((mid_size,), dtype=dtype, device=inp.device)
+    # Accumulate low-precision partial sums in float32 so the second stage does
+    # not round every partial to the output dtype before the final reduction.
+    mid_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+    mid = torch.empty((mid_size,), dtype=mid_dtype, device=inp.device)
     out = torch.empty([], dtype=dtype, device=inp.device)
 
     with torch_device_fn.device(inp.device):
