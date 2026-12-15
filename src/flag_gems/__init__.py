@@ -2021,7 +2021,12 @@ _FULL_CONFIG = (
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("linalg_matmul", linalg_matmul),
-    ("linalg_matrix_exp", linalg_matrix_exp),
+    (
+        "linalg_matrix_exp",
+        linalg_matrix_exp,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("linalg_matrix_exp.out", linalg_matrix_exp_out),
     ("linalg_matrix_norm", linalg_matrix_norm),
     ("linalg_matrix_norm.out", linalg_matrix_norm_out),

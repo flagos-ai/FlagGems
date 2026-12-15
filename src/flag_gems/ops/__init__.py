@@ -1191,7 +1191,11 @@ from flag_gems.ops.linalg_lu_factor_ex import (
 )
 from flag_gems.ops.linalg_lu_solve import linalg_lu_solve, linalg_lu_solve_backward
 from flag_gems.ops.linalg_matmul import linalg_matmul
-from flag_gems.ops.linalg_matrix_exp import linalg_matrix_exp, linalg_matrix_exp_out
+from flag_gems.ops.linalg_matrix_exp import (
+    linalg_matrix_exp,
+    linalg_matrix_exp_backward,
+    linalg_matrix_exp_out,
+)
 from flag_gems.ops.linalg_matrix_norm import linalg_matrix_norm, linalg_matrix_norm_out
 from flag_gems.ops.linalg_matrix_power import (
     linalg_matrix_power,
@@ -3035,6 +3039,7 @@ __all__ = [
     "linalg_lu_solve_backward",
     "linalg_matmul",
     "linalg_matrix_exp",
+    "linalg_matrix_exp_backward",
     "linalg_matrix_exp_out",
     "linalg_matrix_norm",
     "linalg_matrix_norm_out",
