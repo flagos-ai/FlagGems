@@ -2812,7 +2812,6 @@ __all__ = [
     "foreach_maximum_backward",
     "foreach_norm_backward",
     "ForeachMaximumFunction",
-    "fp8_matmul",
     "frac",
     "frac_",
     "fractional_max_pool2d",
