@@ -28,11 +28,14 @@ Architecture:
 Division is IEEE true division with float32 opmath, matching ATen's scalar op.
 """
 
+import logging
 import numbers
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK_BIG = 8192
 _BLOCK_SMALL = 4096
@@ -248,6 +251,7 @@ def _normalize_scalars(scalars, n):
 
 
 def foreach_div_scalar_list(self, scalars):
+    logger.debug("GEMS_ASCEND FOREACH_DIV_SCALAR_LIST")
     if isinstance(self, torch.Tensor):
         tensors = [self]
     else:

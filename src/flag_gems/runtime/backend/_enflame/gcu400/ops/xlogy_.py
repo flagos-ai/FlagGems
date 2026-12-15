@@ -271,7 +271,7 @@ def xlogy_func_tensor_scalar(x, y):
 
 
 def xlogy_(A, B):
-    logger.debug("GEMS_ENFLAME XLOGY_")
+    logger.debug("GEMS_ENFLAME_GCU400 XLOGY_")
     if (
         isinstance(B, torch.Tensor)
         and A.dtype in _FLOAT_DTYPES
@@ -310,7 +310,7 @@ def xlogy_(A, B):
 
 
 def xlogy_tensor_scalar_(A, B):
-    logger.debug("GEMS_ENFLAME XLOGY__TENSOR_SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU400 XLOGY__TENSOR_SCALAR")
     if isinstance(B, (int, float)) and A.dtype in _FLOAT_DTYPES and A.is_contiguous():
         y = float(B)
         # Host-visible scalar metadata only (never device data): y > 0 makes

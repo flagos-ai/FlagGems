@@ -38,8 +38,12 @@ geometry (orientation, DMA width, single vs. two-pass) is derived from the layou
 exactly as before; the plan only memoizes it.
 """
 
+import logging
+
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # PMODE: 0 = p==0 (nonzero count), 1 = p==1 (sum |x|), 2 = p==2 (sqrt of sum sq),
 #        3 = p==+inf (max |x|), 4 = p==-inf (min |x|), 5 = generic pow
@@ -669,6 +673,7 @@ def _plan(x, pv, dim, mv, key):
 
 
 def renorm_(self, p, dim, maxnorm):
+    logger.debug("GEMS_ASCEND RENORM_")
     x = self
     pv = float(p)
     mv = float(maxnorm)
