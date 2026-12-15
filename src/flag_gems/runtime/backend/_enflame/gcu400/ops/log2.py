@@ -244,7 +244,7 @@ class _Log2Function(torch.autograd.Function):
 
 
 def log2(A):
-    logger.debug("GEMS_ENFLAME LOG2")
+    logger.debug("GEMS_ENFLAME_GCU400 LOG2")
     if A.is_complex():
         return _log2_complex(A)
     if A.dtype in _FLOAT_DTYPES and torch.is_grad_enabled() and A.requires_grad:
@@ -253,7 +253,7 @@ def log2(A):
 
 
 def log2_(A):
-    logger.debug("GEMS_ENFLAME LOG2_")
+    logger.debug("GEMS_ENFLAME_GCU400 LOG2_")
     if A.is_complex():
         A.copy_(_log2_complex(A))
         return A

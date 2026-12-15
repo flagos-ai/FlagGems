@@ -58,11 +58,15 @@ shape`), so TLE is used for the bulk load it does express and plain Triton for t
 store side.
 """
 
+import logging
+
 import torch
 import torch_npu  # noqa: F401  (must precede triton in this environment)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAXROW = 4096  # largest row staged in UB
 _WIDE = 1024  # row width from which the gather-free path pays off
@@ -329,6 +333,7 @@ def _lead(t, rs):
 
 
 def reflection_pad1d_out(input, padding, out=None):
+    logger.debug("GEMS_ASCEND REFLECTION_PAD1D_OUT")
     pl = int(padding[0])
     pr = int(padding[1])
     W = input.shape[-1]

@@ -25,11 +25,14 @@ dtype and a scalar are fused into a single launch of an 8-slot kernel, so a
 4-tensor foreach list costs one Triton launch instead of four.
 """
 
+import logging
 import struct
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_DIMS = 8
 _SLOTS = 8
@@ -527,6 +530,7 @@ def _try_fast(tensors, count, scalar):
 
 
 def foreach_clamp_min_scalar_(self, scalar):
+    logger.debug("GEMS_METAX FOREACH_CLAMP_MIN_SCALAR_")
     if type(self) is list and not isinstance(scalar, (list, tuple)):
         fast_count = len(self)
         if 0 < fast_count <= 4 and _try_fast(self, fast_count, scalar):

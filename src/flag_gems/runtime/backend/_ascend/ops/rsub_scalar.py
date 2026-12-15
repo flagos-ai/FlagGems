@@ -22,11 +22,15 @@ separate masked triton.language kernel, so no kernel mixes tile.copy with tt.loa
 on the same pointer (that mix fails to legalize in ConvertTritonIRToLinalgIR).
 """
 
+import logging
+
 import torch
 import torch_npu  # noqa: F401  (must precede triton import in this environment)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 8192
 _GRID_MULT = 8
@@ -117,6 +121,7 @@ def _rsub_scalar_tail_kernel(
 
 
 def rsub_scalar(A, B, alpha=1):
+    logger.debug("GEMS_ASCEND RSUB_SCALAR")
     x = A
     if not x.is_contiguous():
         x = x.contiguous()
