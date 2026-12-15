@@ -1097,7 +1097,7 @@ def _slow_conv2d_backward(
     out1=None,
     out2=None,
 ):
-    logger.debug("GEMS_ENFLAME _SLOW_CONV2D_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 _SLOW_CONV2D_BACKWARD")
     # The generic ``flag_gems.ops`` entry point contract marker (this backend
     # implementation rebinds that entry point, see the module bottom).
     _entry_point_logger.debug("GEMS _SLOW_CONV2D_BACKWARD")

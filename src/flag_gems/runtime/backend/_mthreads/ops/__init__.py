@@ -176,7 +176,10 @@ from .conv1d import conv1d
 from .conv2d import conv2d
 from .conv_tbc import conv_tbc
 from .conv_tbc_backward import conv_tbc_backward
-from .conv_transpose1d import conv_transpose1d, conv_transpose1d_output_size
+from .conv_transpose1d import (  # noqa: F401
+    conv_transpose1d,
+    conv_transpose1d_output_size,
+)
 from .conv_transpose2d import conv_transpose2d
 from .convolution_backward import convolution_backward, convolution_backward_out
 from .convolution_overrideable import convolution_overrideable
@@ -186,7 +189,7 @@ from .cummaxmin_backward import cummaxmin_backward
 from .deg2rad_ import deg2rad_
 from .diagonal_scatter import diagonal_scatter
 from .div import div_mode, div_mode_, floor_divide, floor_divide_, true_divide_out
-from .dropout import dropout, dropout_backward
+from .dropout import dropout, dropout_backward  # noqa: F401
 from .einsum import einsum
 from .embedding_bag import _embedding_bag, _embedding_bag_forward_only
 from .embedding_bag_backward import _embedding_bag_backward
@@ -294,7 +297,7 @@ from .replication_pad2d import replication_pad2d
 from .replication_pad2d_out import replication_pad2d_out
 from .replication_pad3d_backward import replication_pad3d_backward
 from .resolve_conj import resolve_conj
-from .rms_norm_w8a16_fp8 import rms_norm_w8a16_fp8
+from .rms_norm_w8a16_fp8 import rms_norm_w8a16_fp8  # noqa: F401
 from .round_ import round_
 from .router_gemm import router_gemm
 from .scaled_grouped_mm import scaled_grouped_mm
@@ -320,7 +323,7 @@ from .special_round import special_round
 from .special_round_out import special_round_out
 from .square_ import square_
 from .tile import tile
-from .topk_w8a16_fp8 import topk_w8a16_fp8
+from .topk_w8a16_fp8 import topk_w8a16_fp8  # noqa: F401
 from .triangular_solve import triangular_solve, triangular_solve_out
 from .true_divide import true_divide
 from .true_divide_ import true_divide_
@@ -511,7 +514,6 @@ __all__ = [
     "conv_tbc",
     "conv_tbc_backward",
     "conv_transpose1d",
-    "conv_transpose1d_output_size",
     "conv_transpose2d",
     "convolution_backward",
     "convolution_backward_out",
@@ -524,7 +526,6 @@ __all__ = [
     "div_mode",
     "div_mode_",
     "dropout",
-    "dropout_backward",
     "einsum",
     "erfinv",
     "erfinv_",
@@ -801,9 +802,10 @@ if get_device_capability(current_device())[0] >= 3:
         )
 
 if _HAS_TENSOR_DESCRIPTOR and get_device_capability(current_device()) >= (3, 1):
+    from .bmm_w8a8_fp8 import bmm_w8a8_fp8  # noqa: F401
     from .mm_w8a8_fp8 import _HAS_WS, mm_w8a8_fp8, mm_w8a8_fp8_out  # noqa: F401
 
-    __all__.extend(["mm_w8a8_fp8", "mm_w8a8_fp8_out"])
+    __all__.extend(["bmm_w8a8_fp8", "mm_w8a8_fp8", "mm_w8a8_fp8_out"])
     if _HAS_WS:
         from .grouped_gemm_w8a8_fp8 import grouped_gemm_w8a8_fp8  # noqa: F401
 

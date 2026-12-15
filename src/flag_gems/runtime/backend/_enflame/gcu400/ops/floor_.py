@@ -81,7 +81,7 @@ def _choose_launch_inplace(n_total, dtype):
 
 
 def floor_(input):
-    logger.debug("GEMS_ENFLAME FLOOR_")
+    logger.debug("GEMS_ENFLAME_GCU400 FLOOR_")
     x = input
     if not isinstance(x, torch.Tensor):
         raise TypeError("floor_ expects a torch.Tensor.")

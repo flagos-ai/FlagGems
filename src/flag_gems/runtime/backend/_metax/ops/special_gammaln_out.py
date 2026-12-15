@@ -146,6 +146,7 @@ _TINY_BLOCK = 512
 
 
 def special_gammaln_out(A, *, out=None):
+    logger.debug("GEMS_METAX SPECIAL_GAMMALN_OUT")
     if out is None:
         out = torch.empty_like(A)
     n = A.numel()
