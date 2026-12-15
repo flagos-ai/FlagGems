@@ -52,8 +52,12 @@ the output DMA overlap the next tile's math (26.5 us vs 31.9 us on 16.7M fp16,
 ``tl.load``/``tl.store`` grid-stride kernels.
 """
 
+import logging
+
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 try:  # TLE (DSA copy) ships with the Ascend triton fork
     from triton.experimental.tle import language as _tle_language
@@ -351,4 +355,5 @@ def run(self, other):
 # FlagGems entry points
 # --------------------------------------------------------------------------- #
 def xlogy_scalar_tensor(*args, **kwargs):
+    logger.debug("GEMS_ASCEND XLOGY_SCALAR_TENSOR")
     return run(*args, **kwargs)

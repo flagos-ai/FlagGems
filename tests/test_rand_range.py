@@ -14,12 +14,11 @@
 
 import importlib
 
+import flag_gems
 import pytest
 import torch
 import triton
 import triton.language as tl
-
-import flag_gems
 from flag_gems.ops.rand import _uint_to_uniform_float_for_dtype, rand_kernel
 from flag_gems.runtime import torch_device_fn
 
@@ -134,7 +133,7 @@ def test_uniform_conversion_excluded_endpoint(dtype):
     upper = torch.nextafter(
         torch.tensor(1.0, dtype=dtype), torch.tensor(0.0, dtype=dtype)
     )
-    assert torch.equal(actual[-2:], upper.expand(2))
+    utils.gems_assert_equal(actual[-2:], upper.expand(2))
 
 
 @pytest.mark.parametrize("dtype", utils.ALL_FLOAT_DTYPES)

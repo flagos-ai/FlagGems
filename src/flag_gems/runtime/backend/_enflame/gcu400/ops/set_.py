@@ -30,7 +30,7 @@ def set_default(self: torch.Tensor) -> torch.Tensor:
     Returns:
         torch.Tensor: ``self`` (now empty).
     """
-    logger.debug("GEMS_ENFLAME SET_")
+    logger.debug("GEMS_ENFLAME_GCU400 SET_")
     # Delegate directly to aten::set_.source_Storage_storage_offset (NOT
     # registered by FlagGems) instead of resize_: under use_gems the latter
     # re-enters FlagGems' Python resize_ kernel (double dispatch) only to end
@@ -49,7 +49,6 @@ def set_source_tensor(self: torch.Tensor, source: torch.Tensor) -> torch.Tensor:
     Returns:
         torch.Tensor: ``self`` (modified in-place).
     """
-    logger.debug("GEMS_ENFLAME SET_SOURCE_TENSOR")
     # Delegate to aten::set_.source_Storage_storage_offset (NOT registered
     # by FlagGems) to avoid recursive dispatch.
     self.set_(
@@ -80,7 +79,7 @@ def set_source_tensor_storage_offset(
     Returns:
         torch.Tensor: ``self`` (modified in-place).
     """
-    logger.debug("GEMS_ENFLAME SET_SOURCE_TENSOR_STORAGE_OFFSET")
+    logger.debug("GEMS_ENFLAME_GCU400 SET_SOURCE_TENSOR_STORAGE_OFFSET")
     if not stride:
         stride = []
         acc = 1

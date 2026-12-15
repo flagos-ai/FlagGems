@@ -194,7 +194,7 @@ def _solve_dense(A, B, *, upper, unitriangular, out=None):
 
 
 def triangular_solve(B, A, upper=True, transpose=False, unitriangular=False):
-    logger.debug("GEMS TRIANGULAR_SOLVE")
+    logger.debug("GEMS_KUNLUNXIN TRIANGULAR_SOLVE")
     return _triangular_solve(
         B, A, upper, transpose, unitriangular, _solve_dense, solver_out=True
     )

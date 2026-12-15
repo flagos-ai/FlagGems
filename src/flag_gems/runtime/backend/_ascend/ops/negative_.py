@@ -37,10 +37,14 @@ the input's own dtype with no upcast and no allocation: the kernel writes into
 A's own storage and run() returns A.
 """
 
+import logging
+
 import torch
 import triton
 import triton.experimental.tle as tle  # noqa: F401  (TLE dialect enabled per profile)
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 try:  # torch_npu must be loaded for torch.npu / the triton ascend driver
     import torch_npu  # noqa: F401
@@ -194,6 +198,7 @@ def _run_strided(A, n):
 
 
 def negative_(A=_MISSING, **kwargs):
+    logger.debug("GEMS_ASCEND NEGATIVE_")
     if A is _MISSING:
         A = kwargs.get("input", kwargs.get("self", None))
         if A is None:

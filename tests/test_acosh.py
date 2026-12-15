@@ -58,7 +58,16 @@ ACOSH_VALUE_RANGES = [
 
 # FP8_DTYPES is arch-gated in accuracy_utils.py (sm89+): Triton's CUDA backend
 # only compiles fp8e4nv pointers on sm89+.
-FP8_DTYPES = utils.FP8_DTYPES
+FP8_DTYPES = [
+    pytest.param(
+        dtype,
+        marks=pytest.mark.skipif(
+            flag_gems.vendor_name == "ascend",
+            reason="NPU aclnnInplaceCopy does not support fp8 dtypes (error 561103)",
+        ),
+    )
+    for dtype in utils.FP8_DTYPES
+]
 
 FLOAT_DTYPES = [
     torch.float16,
@@ -132,7 +141,7 @@ def _make_int_input(dtype, shape, low, high):
 def test_acosh(shape, dtype, value_range):
     _, low, high = value_range
     inp = _make_float_input(dtype, shape, low, high)
-    if dtype in FP8_DTYPES:
+    if dtype in utils.FP8_DTYPES:
         # FP8 has no ATen acosh kernel on any backend; the reference is the
         # float32 upcast of the fp8 input, compared at fp8 resolution.
         res_out = flag_gems.acosh(inp)
@@ -161,6 +170,12 @@ def test_acosh(shape, dtype, value_range):
 @pytest.mark.parametrize("value_range", ACOSH_VALUE_RANGES)
 def test_acosh_int_promote(shape, dtype, value_range):
     # Integer inputs are promoted to float32 by acosh, exactly as ATen does.
+    if flag_gems.vendor_name == "enflame" and dtype == torch.int64 and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device aten torch.acosh on int64 aborts under "
+            "TORCH_GCU_ENABLE_INT64_AND_UINT64=1; the FlagGems kernel result is "
+            "correct (these cases pass with --ref cpu)"
+        )
     _, low, high = value_range
     inp = _make_int_input(dtype, shape, low, high)
     ref_inp = utils.to_reference(inp)
@@ -246,6 +261,18 @@ def test_acosh__integer_rejects(shape, dtype):
         inp = torch.randint(0, 3, shape, dtype=dtype, device="cpu").to(flag_gems.device)
     with pytest.raises(RuntimeError):
         flag_gems.acosh_(inp)
+
+
+@pytest.mark.acosh_
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_acosh_inplace_strided(dtype):
+    base = torch.rand(8, 12, dtype=dtype, device=flag_gems.device) + 1
+    expected = base.cpu().clone()
+    expected[:, ::2].acosh_()
+    view = base[:, ::2].t()
+
+    assert flag_gems.acosh_(view) is view
+    utils.gems_assert_close(base, expected, dtype)
 
 
 @pytest.mark.acosh_backward
@@ -353,9 +380,19 @@ def test_acosh_backward_empty(dtype):
 
 
 @pytest.mark.acosh_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia",
+    reason="ProfilerActivity.CUDA is only available on NVIDIA hardware",
+)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_acosh_backward_fused_kernel_count(dtype):
     """The backward replaces ATen's four-kernel formula with one fused kernel."""
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame GCU profiler warms up for several seconds before tracing and "
+            "reports device_time_total=0 for every kernel activity, so this "
+            "single-launch assertion cannot observe the backward kernel"
+        )
     from torch.profiler import ProfilerActivity, profile
 
     # This size is large enough for the profiler to record the Triton launch.
