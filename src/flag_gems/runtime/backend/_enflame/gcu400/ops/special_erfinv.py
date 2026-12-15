@@ -145,7 +145,7 @@ def special_erfinv(x: torch.Tensor):
 
 def special_erfinv_out(x: torch.Tensor, out: torch.Tensor):
     """Special erfinv out function"""
-    logger.debug("GEMS_ENFLAME SPECIAL_ERFINV_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_ERFINV_OUT")
     # Resize out to match input shape if necessary
     if out.shape != x.shape:
         out.resize_(x.shape)

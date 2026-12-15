@@ -54,3 +54,29 @@ def test_absolute__non_contiguous(dtype):
     res_out = flag_gems.absolute_(inp)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.absolute
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
+def test_absolute_byte(shape, dtype):
+    # Native absolute accepts int8/uint8 and keeps the input dtype.
+    inp = utils.randint_in_range(shape, dtype).to(flag_gems.device)
+    ref_inp = utils.to_reference(inp)
+    ref_out = torch.absolute(ref_inp)
+    res_out = flag_gems.absolute(inp)
+    assert res_out.dtype == inp.dtype
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.absolute_
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
+def test_absolute__byte(shape, dtype):
+    # In-place absolute on integer inputs mirrors ATen: values mutate in place.
+    inp = utils.randint_in_range(shape, dtype).to(flag_gems.device)
+    ref_inp = utils.to_reference(inp.clone())
+    ref_out = ref_inp.absolute_()
+    res_out = flag_gems.absolute_(inp)
+    utils.gems_assert_equal(res_out, ref_out)
+    utils.gems_assert_equal(inp, ref_inp)

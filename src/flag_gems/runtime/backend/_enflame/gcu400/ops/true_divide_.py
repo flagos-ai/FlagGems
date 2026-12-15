@@ -63,7 +63,7 @@ def _eligible(a, b):
 
 
 def true_divide_tensor_(A, B):
-    logger.debug("GEMS_ENFLAME TRUE_DIVIDE_")
+    logger.debug("GEMS_ENFLAME_GCU400 TRUE_DIVIDE_")
     if _eligible(A, B):
         return _launch(A, B, A, 8192, 4)
     return _generic_true_divide_(A, B)
