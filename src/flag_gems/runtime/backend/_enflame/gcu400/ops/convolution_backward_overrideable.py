@@ -1335,7 +1335,7 @@ def convolution_backward_overrideable(
     groups,
     output_mask,
 ):
-    logger.debug("GEMS_ENFLAME CONVOLUTION_BACKWARD_OVERRIDEABLE")
+    logger.debug("GEMS_ENFLAME_GCU400 CONVOLUTION_BACKWARD_OVERRIDEABLE")
     if transposed:
         raise RuntimeError(
             "convolution_backward_overrideable: transposed not supported"
@@ -1380,7 +1380,7 @@ def convolution_backward_overrideable_out(
     out1,
     out2,
 ):
-    logger.debug("GEMS_ENFLAME CONVOLUTION_BACKWARD_OVERRIDEABLE_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 CONVOLUTION_BACKWARD_OVERRIDEABLE_OUT")
     if transposed:
         raise RuntimeError(
             "convolution_backward_overrideable: transposed not supported"

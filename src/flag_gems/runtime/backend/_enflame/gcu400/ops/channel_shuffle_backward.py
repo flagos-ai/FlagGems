@@ -145,6 +145,6 @@ def channel_shuffle_backward(grad, groups):
     inverse is P_{C // groups}, so the input gradient is produced by the
     same permutation kernel with the swapped group count.
     """
-    logger.debug("GEMS_ENFLAME CHANNEL_SHUFFLE_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 CHANNEL_SHUFFLE_BACKWARD")
     cpg = grad.shape[1] // groups
     return _channel_shuffle_permute(grad, cpg)

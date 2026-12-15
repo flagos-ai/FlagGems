@@ -114,7 +114,7 @@ def batch_norm_update_stats(
     running_var,
     momentum: float,
 ):
-    logger.debug("GEMS_ENFLAME BATCH_NORM_UPDATE_STATS")
+    logger.debug("GEMS_ENFLAME_GCU400 BATCH_NORM_UPDATE_STATS")
     input = input.contiguous()
     N = input.shape[0]
     C = input.shape[1]
