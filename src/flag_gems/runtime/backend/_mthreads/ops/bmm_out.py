@@ -21,14 +21,11 @@ import triton.language as tl
 from triton.tools.tensor_descriptor import TensorDescriptor
 
 from flag_gems import runtime
-from flag_gems.ops.bmm import _zero_bmm_output
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
-from flag_gems.utils.gemm_contract import matrix_contract
 
 from .bmm import (
-    _bmm_forward,
     _contiguous_bf16_path_eligible,
     _fast_output_eligible,
     _new_fast_output,
@@ -1442,20 +1439,7 @@ def _maybe_pack_bmm_rhs(a, b, batch, M, N, K):
     return b
 
 
-@matrix_contract(3, out=True, contiguous_out=True, handle_empty=False)
-def bmm_out(a, b, out):
-    logger.debug("GEMS_MTHREADS BMM_OUT")
-    batch, M, K = a.shape
-    batch_b, K_b, N = b.shape
-    assert batch == batch_b, "Batch dim mismatch"
-    assert K == K_b, "K dim mismatch"
-    assert (
-        out.shape == (batch, M, N) and out.dtype == a.dtype
-    ), "Incompatible output shape or dtype for bmm.out"
-    if out.numel() == 0:
-        return out
-    if K == 0:
-        return _zero_bmm_output(out)
+def _dispatch_bmm_out(a, b, out, batch, M, N, K):
     b = _maybe_pack_bmm_rhs(a, b, batch, M, N, K)
     config = _special_bmm_ws_config(a, b, M, N, K)
     if config is not None:
@@ -1464,18 +1448,12 @@ def bmm_out(a, b, out):
     fast_out = _try_bmm_fast_path(a, b, out)
     if fast_out is not None:
         return fast_out
-    # All three specialized kernels store straight into a row-major buffer of
-    # the operand dtype, so a contiguous `out` can be the destination itself
-    # instead of paying for a temporary result plus a full-tensor copy.
-    if out.is_contiguous():
-        with torch_device_fn.device(a.device):
-            if is_bmm_ws_compatible(a, b, M, N, K):
-                return bmm_sqmma_ws(a, b, batch, M, N, K, C=out)
-            if _can_use_descriptor_sqmma(a, b, M, N, K):
-                return bmm_sqmma(a, b, a.dtype, batch, M, N, K, C=out)
-            return bmm_fma(a, b, C=out)
-    out.copy_(_bmm_forward(a, b))
-    return out
+    with torch_device_fn.device(a.device):
+        if is_bmm_ws_compatible(a, b, M, N, K):
+            return bmm_sqmma_ws(a, b, batch, M, N, K, C=out)
+        if _can_use_descriptor_sqmma(a, b, M, N, K):
+            return bmm_sqmma(a, b, a.dtype, batch, M, N, K, C=out)
+        return bmm_fma(a, b, C=out)
 
 
 @triton.jit
