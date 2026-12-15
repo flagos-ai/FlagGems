@@ -19,10 +19,11 @@ import math
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra.cuda import libdevice
 
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import pointwise_dynamic, tl_extra_shim
+from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils import tl_extra_shim
+from flag_gems.utils import tl_extra_shim as libdevice
 
 
 @triton.jit
@@ -145,8 +146,9 @@ def tensor_scalar_gradient(x, exponent, g):
 @triton.jit
 def scalar_tensor_gradient(base, exponent, result, g):
     dtype: tl.constexpr = g.dtype
-    logbase = libdevice.log(base.to(tl.float64))
-    scale = (result.to(tl.float64) * logbase).to(dtype).to(tl.float32)
+    compute: tl.constexpr = tl.float64 if dtype == tl.float64 else tl.float32
+    logbase = libdevice.log(base.to(compute))
+    scale = (result.to(compute) * logbase).to(dtype).to(tl.float32)
     scale = tl.where((base == 0) & (exponent >= 0), 0, scale)
     return (g.to(tl.float32) * scale).to(dtype)
 
