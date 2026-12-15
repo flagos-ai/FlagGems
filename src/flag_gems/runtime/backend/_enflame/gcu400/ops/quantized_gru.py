@@ -1625,7 +1625,7 @@ def quantized_gru_input(
     bidirectional,
     batch_first,
 ):
-    logger.debug("GEMS_ENFLAME QUANTIZED_GRU.INPUT")
+    logger.debug("GEMS_ENFLAME_GCU400 QUANTIZED_GRU.INPUT")
     _validate_common(
         input, hx, params, has_biases, num_layers, dropout, train, bidirectional
     )
@@ -1669,7 +1669,7 @@ def quantized_gru_data(
     train,
     bidirectional,
 ):
-    logger.debug("GEMS_ENFLAME QUANTIZED_GRU.DATA")
+    logger.debug("GEMS_ENFLAME_GCU400 QUANTIZED_GRU.DATA")
     _validate_common(
         data, hx, params, has_biases, num_layers, dropout, train, bidirectional
     )
