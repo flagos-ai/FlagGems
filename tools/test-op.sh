@@ -93,6 +93,7 @@ NO_QUICK_CPU_TESTS=(
 # device kernel on any path (e.g. metadata-only ops returning the input
 # tensor), so no kernel launch can ever be observed
 NO_KERNEL_CHECK_TESTS=(
+  "benchmark/test_is_same_size.py" # Native is_same_size only compares shapes.
   "benchmark/test_rms_norm_w8a16_fp8.py"
   "benchmark/test_pin_memory.py" # Pinning and its copy run on the host.
 )
@@ -402,7 +403,6 @@ for marker in "${OPS_MARKERS[@]}"; do
 done
 
 for item in "${KERNEL_CHECK_EXTRAS[@]}"; do
-  # Skip vendor-specific/hardware-specific benchmark tests
   skip_kernel_check=0
   for skip_test in "${NO_KERNEL_CHECK_TESTS[@]}"; do
     if [[ "$item" == "$skip_test" ]]; then
@@ -412,7 +412,7 @@ for item in "${KERNEL_CHECK_EXTRAS[@]}"; do
   done
 
   if [[ $skip_kernel_check -eq 1 ]]; then
-    echo "Skipping kernel-check for ${item} (vendor-specific test)"
+    echo "Skipping kernel-check for ${item}"
     continue
   fi
 
@@ -428,7 +428,20 @@ fi
 # Coverage data HTML dumped to `htmlcov/` by default
 if [ -n "$COLLECT_COVERAGE" ]; then
   coverage combine
-  coverage html
+  # Keep the HTML report small: GitHub Pages rejects artifacts over 10GB and
+  # every per-file page of the vendor backends that never run in this job is
+  # pure 0% noise. Only report the backend directory this job exercises.
+  ACTIVE_BACKEND_DIR="_nvidia"
+  if [[ "${BACKEND:-}" == *ascend* ]]; then
+    ACTIVE_BACKEND_DIR="_ascend"
+  fi
+  COV_OMIT=""
+  for backend_dir in src/flag_gems/runtime/backend/_*/; do
+    backend_dir=$(basename "$backend_dir")
+    [[ "$backend_dir" == "$ACTIVE_BACKEND_DIR" ]] && continue
+    COV_OMIT+="*/flag_gems/runtime/backend/${backend_dir}/*,"
+  done
+  coverage html --skip-empty --omit="${COV_OMIT%,}"
   rm -fr coverage
   mkdir coverage
   mv htmlcov coverage/
