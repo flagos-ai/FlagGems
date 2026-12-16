@@ -47,10 +47,10 @@ import weakref
 import torch
 import triton
 import triton.language as tl
+from triton.runtime import driver
 
 from flag_gems.ops.dot_backward import dot_backward as _generic_dot_backward
 from flag_gems.runtime import torch_device_fn
-from triton.runtime import driver
 from flag_gems.runtime.backend._kunlunxin.utils.pointwise_dynamic import (
     pointwise_dynamic,
 )
