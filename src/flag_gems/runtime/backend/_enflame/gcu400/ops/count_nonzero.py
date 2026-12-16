@@ -372,7 +372,7 @@ def _launch_dim_count(inp, out, M, N, K):
 
 
 def count_nonzero(x, dim=None):
-    logger.debug("GEMS_ENFLAME COUNT_NONZERO")
+    logger.debug("GEMS_ENFLAME_GCU400 COUNT_NONZERO")
     if dim is not None:
         dim = dim % x.ndim
         shape = list(x.shape)

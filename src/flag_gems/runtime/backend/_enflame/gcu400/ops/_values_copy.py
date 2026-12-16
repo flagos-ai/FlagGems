@@ -263,7 +263,7 @@ def _values_copy_impl(self, out=None, vals=None):
 
 def _values_copy(self: torch.Tensor) -> torch.Tensor:
     """``aten::_values_copy``: fresh copy of a sparse COO tensor's values."""
-    logger.debug("GEMS_ENFLAME _VALUES_COPY")
+    logger.debug("GEMS_ENFLAME_GCU400 _VALUES_COPY")
     if not isinstance(self, torch.Tensor) or self.layout != torch.sparse_coo:
         raise RuntimeError(
             "_values_copy only supports sparse coordinate (coo) tensors, "
@@ -274,7 +274,7 @@ def _values_copy(self: torch.Tensor) -> torch.Tensor:
 
 def _values_copy_out(self: torch.Tensor, *, out: torch.Tensor) -> torch.Tensor:
     """``aten::_values_copy.out``: write the values copy into ``out``."""
-    logger.debug("GEMS_ENFLAME _VALUES_COPY_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 _VALUES_COPY_OUT")
     if not isinstance(self, torch.Tensor) or self.layout != torch.sparse_coo:
         raise RuntimeError(
             "_values_copy only supports sparse coordinate (coo) tensors, "

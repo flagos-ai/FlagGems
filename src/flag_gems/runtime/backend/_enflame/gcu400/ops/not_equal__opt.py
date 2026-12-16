@@ -91,7 +91,7 @@ def not_equal(A, B):
             B = B.to(A.device)
         else:
             A = A.to(B.device)
-    logger.debug("GEMS_ENFLAME NOT_EQUAL")
+    logger.debug("GEMS_ENFLAME_GCU400 NOT_EQUAL")
     if (
         A.dtype is B.dtype
         and A.dtype in _FAST_DTYPES

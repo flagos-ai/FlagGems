@@ -35,7 +35,7 @@ from .asinh import asinh, asinh_out
 from .atan import atan, atan_
 from .atan2 import atan2, atan2_out
 from .atanh import atanh, atanh_
-from .attention import (
+from .attention import (  # noqa: F401
     ScaleDotProductAttention,
     flash_attention_forward,
     flash_attn_varlen_func,
@@ -102,7 +102,7 @@ from .exp2 import exp2, exp2_
 from .expm1 import expm1, expm1_, expm1_out
 from .exponential_ import exponential_
 from .fill import fill_scalar, fill_scalar_, fill_scalar_out, fill_tensor, fill_tensor_
-from .flash_api import mha_fwd, mha_varlan_fwd
+from .flash_api import mha_fwd, mha_varlan_fwd  # noqa: F401
 from .flip import flip
 from .floor import floor, floor_out
 from .fmod import fmod_scalar, fmod_scalar_, fmod_tensor, fmod_tensor_
@@ -149,8 +149,8 @@ from .lt import lt, lt_scalar
 from .lt_ import lt_, lt_scalar_
 from .masked_fill import masked_fill, masked_fill_
 from .masked_select import masked_select
-from .matmul_bf16 import matmul_bf16
-from .matmul_int8 import matmul_int8
+from .matmul_bf16 import matmul_bf16  # noqa: F401
+from .matmul_int8 import matmul_int8  # noqa: F401
 from .max import max, max_dim
 from .maximum import maximum
 from .mean import mean, mean_dim
@@ -163,7 +163,7 @@ from .nan_to_num import nan_to_num
 from .ne import ne, ne_scalar
 from .neg import neg, neg_
 from .nextafter_ import nextafter_
-from .normal import (
+from .normal import (  # noqa: F401
     normal_,
     normal_distribution,
     normal_float_tensor,
@@ -191,7 +191,7 @@ from .repeat_interleave import (
     repeat_interleave_self_tensor,
     repeat_interleave_tensor,
 )
-from .rms_norm import rms_norm, rms_norm_backward, rms_norm_forward
+from .rms_norm import rms_norm, rms_norm_backward, rms_norm_forward  # noqa: F401
 from .rrelu_with_noise_functional import rrelu_with_noise_functional
 from .rsqrt import rsqrt, rsqrt_
 from .rsub import rsub_scalar, rsub_tensor
@@ -233,7 +233,12 @@ from .upsample_bicubic2d_aa import _upsample_bicubic2d_aa
 from .upsample_bicubic2d_aa_backward import _upsample_bicubic2d_aa_backward
 from .vdot import vdot
 from .weightnorm import weight_norm_interface, weight_norm_interface_backward
-from .where import where_scalar_other, where_scalar_self, where_self, where_self_out
+from .where import (  # noqa: F401
+    where_scalar_other,
+    where_scalar_self,
+    where_self,
+    where_self_out,
+)
 from .xlogy import (
     xlogy,
     xlogy_out,
@@ -461,15 +466,11 @@ __all__ = [
     "masked_fill",
     "masked_fill_",
     "masked_select",
-    "matmul_bf16",
-    "matmul_int8",
     "max",
     "max_dim",
     "maximum",
     "mean",
     "mean_dim",
-    "mha_fwd",
-    "mha_varlan_fwd",
     "minimum",
     "mish",
     "mish_",
@@ -485,7 +486,6 @@ __all__ = [
     "neg_",
     "nextafter_",
     "normal_",
-    "normal_distribution",
     "normal_float_tensor",
     "normal_tensor_float",
     "normal_tensor_tensor",
@@ -513,8 +513,6 @@ __all__ = [
     "repeat_interleave_self_tensor",
     "repeat_interleave_tensor",
     "rms_norm",
-    "rms_norm_backward",
-    "rms_norm_forward",
     "rrelu_with_noise_functional",
     "rsqrt",
     "rsqrt_",
@@ -523,7 +521,6 @@ __all__ = [
     "scaled_dot_product_attention",
     "scaled_dot_product_attention_backward",
     "scaled_dot_product_attention_forward",
-    "ScaleDotProductAttention",
     "select_scatter",
     "sigmoid",
     "sigmoid_",
