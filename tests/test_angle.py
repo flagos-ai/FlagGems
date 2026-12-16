@@ -180,7 +180,7 @@ def test_angle_backward_single_kernel():
         pytest.skip("torch.profiler reports no device_time_total for GCU kernel events")
     from torch.profiler import ProfilerActivity, profile
 
-    inp = torch.randn((64, 512), dtype=torch.complex64, device=flag_gems.device)
+    inp = utils.randn((64, 512), dtype=torch.complex64, device=flag_gems.device)
     grad = torch.randn((64, 512), dtype=torch.float32, device=flag_gems.device)
     with profile(activities=[ProfilerActivity.CUDA]) as prof:
         flag_gems.angle_backward(grad, inp)

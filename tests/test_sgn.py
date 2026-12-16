@@ -49,8 +49,8 @@ def _make_input(shape, dtype):
                 message="ComplexHalf support is experimental.*",
                 category=UserWarning,
             )
-            return torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    return torch.randn(shape, dtype=dtype, device=flag_gems.device)
+            return utils.randn(shape, dtype=dtype, device=flag_gems.device)
+    return utils.randn(shape, dtype=dtype, device=flag_gems.device)
 
 
 _DEVICE_REF_UNSUPPORTED = (
