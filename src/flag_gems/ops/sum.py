@@ -166,12 +166,19 @@ def sum_dim_kernel_non_inner(
     k_offsets = pid_k * TILE_K + tl.arange(0, TILE_K)[None, :]
 
     if ONE_TILE_PER_CTA:
-        n_offsets = tl.arange(0, TILE_N)[:, None]
+        # A singleton column can make the bool layout replicate the entire
+        # reduction across every lane. Express it as a strided vector instead.
+        bool_column: tl.constexpr = TILE_K == 1 and cdtype == tl.int1
+        if bool_column:
+            n_offsets = tl.arange(0, TILE_N)
+            k_offsets = pid_k
+        else:
+            n_offsets = tl.arange(0, TILE_N)[:, None]
         inp_offset = pid_m * N * K + n_offsets * K + k_offsets
         mask = (n_offsets < N) & (k_offsets < K)
         input_ptrs = input_ptr + inp_offset
         inp = tl.load(input_ptrs, mask=mask, other=0).to(cdtype)
-        out = _sum_tile(inp, axis=0, keep_dims=True)
+        out = _sum_tile(inp, axis=0, keep_dims=not bool_column)
         out_offset = pid_m * K + k_offsets
         output_ptrs = output_ptr + out_offset
         tl.store(output_ptrs, out, mask=k_offsets < K)
