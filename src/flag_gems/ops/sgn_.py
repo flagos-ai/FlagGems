@@ -19,9 +19,26 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.sgn import _sgn_impl
 from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
+
+# dtypes the in-place sgn_kernel_ handles natively; everything else real goes
+# through _sgn_impl (which supports bool and all real dtypes, complex included).
+supported_dtypes = frozenset(
+    {
+        torch.float16,
+        torch.float32,
+        torch.float64,
+        torch.bfloat16,
+        torch.int8,
+        torch.int16,
+        torch.int32,
+        torch.int64,
+        torch.uint8,
+    }
+)
 
 
 @triton.jit
@@ -57,20 +74,19 @@ def sgn_(*args, **kwargs):
     if x is None:
         raise TypeError("sgn_ expects a single Tensor argument")
 
-    unsupported = (not x.is_contiguous()) or x.is_complex()
-    supported_dtypes = {
-        torch.float16,
-        torch.float32,
-        torch.float64,
-        torch.bfloat16,
-        torch.int8,
-        torch.int16,
-        torch.int32,
-        torch.int64,
-        torch.uint8,
-    }
-    if unsupported or x.dtype not in supported_dtypes:
-        return torch.ops.aten.sgn_(x)
+    if x.is_complex():
+        # sgn on complex numbers reduces them to unit magnitude; the in-place
+        # variant shares the out-of-place kernel and writes back.
+        return _sgn_impl(x, x)
+
+    # Do NOT fall back to torch.ops.aten.sgn_ here: sgn_ itself is registered
+    # as the CUDA kernel for that op, so the fallback would re-enter this
+    # function and recurse forever (observed with bool and fp8 inputs).
+    # Every real dtype (bool included) is handled by the shared _sgn_impl
+    # from sgn.py, which writes in place; complex went through the branch
+    # above.
+    if not x.is_contiguous() or x.dtype not in supported_dtypes:
+        return _sgn_impl(x, x)
 
     n_elements = x.numel()
     if n_elements == 0:
