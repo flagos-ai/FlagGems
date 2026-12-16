@@ -64,7 +64,7 @@ def _scaled_dot_product_fused_attention_overrideable(
     the rest of this backend (and bit-compatible with the device flash
     reference).
     """
-    logger.debug("GEMS_ENFLAME _SCALED_DOT_PRODUCT_FUSED_ATTENTION_OVERRIDEABLE")
+    logger.debug("GEMS_ENFLAME_GCU400 _SCALED_DOT_PRODUCT_FUSED_ATTENTION_OVERRIDEABLE")
     assert dropout_p == 0.0, "Only dropout_p=0.0 is supported"
 
     output, logsumexp = scaled_dot_product_attention_forward(

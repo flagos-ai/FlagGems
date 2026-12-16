@@ -19,11 +19,6 @@ weight: 30
  limitations under the License.
  -->
 
-<!--
-# Pointwise Dynamic Operators
-
-## 1. Pointwise Operations
--->
 # 逐点动态算子（Pointwise Dynamic）
 
 ## 1. 逐点操作 {#pointwise-operations}
@@ -109,7 +104,6 @@ def abs_func(x):
 def add_func(x, y, alpha):
     return x + y * alpha
 
-
 a = torch.randn(128, 256, device="cuda")
 b = torch.randn(256, device="cuda")
 add_func(a, b, 0.2)
@@ -174,11 +168,9 @@ def polar_kernel(abs, angle):
 def add_func(x, y, alpha):
     return x + y * alpha
 
-
 # 原地加法实现
 def add_(A, B, *, alpha=1):
     return add_func(A, B, alpha, out0=A)
-
 
 # 显式指定输出目标张量
 def add_out(A, B, *, alpha=1, out=None):
@@ -197,7 +189,6 @@ def add_out(A, B, *, alpha=1, out=None):
 @triton.jit
 def copy_func(x):
     return x
-
 
 def flip(A: torch.Tensor, dims) -> torch.Tensor:
     strides = list(A.stride())

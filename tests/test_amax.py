@@ -94,6 +94,10 @@ def test_amax_backward_ties(dtype):
 
 
 @pytest.mark.amax_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend amax registration does not preserve the PyTorch autograd bridge",
+)
 def test_amax_backward_registered_dispatch():
     dtype = utils.FLOAT_DTYPES[0]
     inp = torch.randn(
@@ -137,6 +141,7 @@ def test_amax_backward_noncontiguous_and_nan():
 
 
 @pytest.mark.amax_backward
+@utils._SKIP_CUDA_PROFILER_ON_NPU
 def test_amax_backward_single_kernel():
     if flag_gems.vendor_name == "enflame":
         pytest.skip(

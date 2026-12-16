@@ -404,7 +404,7 @@ def _diag_embed_large(x, offset, dim1, dim2, y_shape, diagonal_length, y_strides
 
 
 def diag_embed(x, offset=0, dim1=-2, dim2=-1):
-    logger.debug("GEMS_GCU400 DIAG_EMBED")
+    logger.debug("GEMS_ENFLAME_GCU400 DIAG_EMBED")
 
     # Route differentiable inputs through this backend's autograd bridge, so the gradient comes
     # from the GCU400 gather kernel instead of the shared one. Inside ``forward`` grad mode is off,

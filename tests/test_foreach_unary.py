@@ -460,14 +460,16 @@ def _assert_trunc_special(got, want):
     """Exact trunc result, including ``+-Inf``, NaN and the sign of zero.
 
     NaN payload/sign is not part of the contract, so the sign-of-zero check
-    excludes NaN lanes; ``assert_close(equal_nan=True)`` still requires NaN to
-    appear exactly where the reference has one.
+    excludes NaN lanes; ``gems_assert_close(equal_nan=True)`` still requires NaN
+    to appear exactly where the reference has one.
     """
     got = got.detach().float().cpu()
     want = want.detach().float().cpu()
-    torch.testing.assert_close(got, want, rtol=0, atol=0, equal_nan=True)
+    gems_assert_close(got, want, got.dtype, equal_nan=True, atol=0)
     not_nan = ~torch.isnan(want)
-    assert torch.equal(torch.signbit(got)[not_nan], torch.signbit(want)[not_nan])
+    gems_assert_equal(
+        torch.signbit(got)[not_nan], torch.signbit(want)[not_nan]
+    )
 
 
 @pytest.mark.foreach_trunc_
@@ -592,7 +594,14 @@ def test_foreach_unary_registration_is_live(name, inplace, caplog):
     if IS_KUNLUNXIN and not _supports(name, torch.float32):
         pytest.skip(f"kunlunxin backend has no kernel for _foreach_{name} on float32")
     inp = [_sample((8,), torch.float32, flag_gems.device)]
-    want = f"GEMS _FOREACH_{name.upper()}{'_' if inplace else ''}"
+    # Vendor overrides log their own prefix (measured: the Hygon
+    # _foreach_round_/_foreach_sign_ kernels log "GEMS_HYGON _FOREACH_*"), so
+    # derive the expected prefix from the resolved implementation rather than
+    # hard-coding the generic "GEMS".
+    want = (
+        f"{gems_log_prefix(_gems_op(name, inplace))}"
+        f" _FOREACH_{name.upper()}{'_' if inplace else ''}"
+    )
     wants = (want,)
     logger_name = gems_log_logger(_gems_op(name, inplace))
     if IS_KUNLUNXIN:

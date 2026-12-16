@@ -250,7 +250,7 @@ def _launch_erfinv_impl(x: torch.Tensor, out: torch.Tensor):
 
 def erfinv(x: torch.Tensor):
     """Inverse error function (aten::erfinv)."""
-    logger.debug("GEMS_KUNLUNXIN ERFCINV")
+    logger.debug("GEMS_KUNLUNXIN ERFINV")
 
     x_in = x if x.is_contiguous() else x.contiguous()
     out = torch.empty_like(x_in)
@@ -267,7 +267,7 @@ def erfinv_(x: torch.Tensor):
     Non-contiguous inputs are evaluated through a contiguous scratch and
     written back in the original layout via the native strided copy engine.
     """
-    logger.debug("GEMS_KUNLUNXIN ERFCINV_")
+    logger.debug("GEMS_KUNLUNXIN ERFINV_")
 
     if x.is_contiguous():
         _launch_erfinv(x, x)
