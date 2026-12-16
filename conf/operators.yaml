@@ -3717,14 +3717,8 @@ ops:
   stages:
   - alpha: '5.4'
 - id: choose_qparams_optimized
-  description: 'Chooses optimized quantization parameters (scale and zero-point) for
-    a tensor
-
-    by searching candidate value ranges and selecting the pair that minimizes the
-
-    quantization error.
-
-    '
+  description: Searches candidate quantization ranges for the input prefix and returns
+    the selected upper and lower bounds.
   for:
   - choose_qparams_optimized
   labels:
