@@ -103,7 +103,7 @@ def test_special_zeta_backward_torch_dispatch_q_only(monkeypatch):
     grad = torch.randn_like(out)
     actual = torch.autograd.grad(out, q, grad)[0]
     expected = torch.autograd.grad(ref_out, ref_q, utils.to_reference(grad, True))[0]
-    torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=1e-9, atol=1e-9)
+    utils.gems_assert_close(actual, expected, torch.float64, atol=1e-9)
 
 
 @pytest.mark.special_zeta_backward
