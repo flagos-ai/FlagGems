@@ -13,10 +13,12 @@
 # limitations under the License.
 
 import ast
+import importlib.util
 import inspect
 import random
 import time
 from contextlib import contextmanager
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -402,10 +404,7 @@ def test_index_put__large_n_grid(op_name, accumulate):
     assert torch.all(inp == expected).item()
 
 
-def test_index_put__logical_grid_is_capped_and_stride_covers_all_tiles():
-    """The logical-index kernel walks further tiles when its grid is capped."""
-    module = ast.parse(_kernel_source(1, (0,), 1, "put", True))
-    kernel = next(node for node in module.body if isinstance(node, ast.FunctionDef))
+def _assert_index_put_grid(kernel):
     step = next(
         node.value
         for node in kernel.body
@@ -425,6 +424,53 @@ def test_index_put__logical_grid_is_capped_and_stride_covers_all_tiles():
         and node.value.id == "kernel"
     )
     assert "65535" in ast.unparse(grid)
+
+
+def test_index_put__logical_grid_is_capped_and_stride_covers_all_tiles():
+    """The logical-index kernel walks further tiles when its grid is capped."""
+    module = ast.parse(_kernel_source(1, (0,), 1, "put", True))
+    kernel = next(node for node in module.body if isinstance(node, ast.FunctionDef))
+    _assert_index_put_grid(kernel)
+
+
+@pytest.mark.index_put_
+def test_mthreads_index_put__generated_kernel_widens_offsets_and_caps_grid(monkeypatch):
+    """Check #11114 on the actual MUSA route, now backed by the shared generator."""
+    source_path = (
+        Path(__file__).resolve().parents[1]
+        / "src/flag_gems/runtime/backend/_mthreads/ops/index_put.py"
+    )
+    spec = importlib.util.spec_from_file_location(
+        "_mthreads_index_put_under_test", source_path
+    )
+    backend_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(backend_module)
+
+    # Capture the launch metadata on a one-element CPU input; there is no need
+    # to allocate a large tensor or launch a device kernel for this regression.
+    common = importlib.import_module("flag_gems.ops.index_put")
+    assert common.launch_index is launch_index
+    calls = []
+    default_wrap = inspect.signature(launch_index).parameters["negative"].default
+
+    def capture(base, axes, indices, other, mode, negative=default_wrap):
+        calls.append((base.ndim, tuple(axes), indices[0].ndim, mode, negative))
+
+    monkeypatch.setattr(common, "launch_index", capture)
+    inp = torch.zeros(1, device="cpu")
+    index = torch.tensor([-1], dtype=torch.int32, device="cpu")
+    assert backend_module.index_put_(inp, [index], torch.ones_like(inp)) is inp
+    assert calls == [(1, (0,), 1, "put", True)]
+
+    module = ast.parse(_kernel_source(*calls[0]))
+    kernel = next(node for node in module.body if isinstance(node, ast.FunctionDef))
+    kernel_src = ast.unparse(kernel)
+    load = kernel_src.index("idx0 = tl.load(")
+    widen = kernel_src.index(".to(tl.int64)", load)
+    wrap = kernel_src.index("idx0 = tl.where(idx0 < 0, idx0 + size0, idx0)")
+    offset = kernel_src.index("base_offset += idx0 * stride0")
+    assert load < widen < wrap < offset
+    _assert_index_put_grid(kernel)
 
 
 @pytest.mark.index_put_
