@@ -1040,6 +1040,28 @@ class Benchmark:
                 break
         return executed
 
+    def _usable_latency(self, value, label, dtype):
+        """Return *value* if it is a real measurement, else None.
+
+        The Ascend profiler reports 0 when it collects no device-side kernel
+        time (``No profiling data on the device side``), and a wall clock can
+        round a sub-tick operator to 0 as well. Neither is a timing: dividing
+        by it raises ZeroDivisionError in the tflops metric and the
+        EPS-guarded speedup would report a bogus ratio. Such timings are
+        dropped so the dependent metrics stay unset and the benchmark run
+        completes normally.
+        """
+        if value is None:
+            return None
+        if math.isfinite(value) and value > 0.0:
+            return value
+        print(
+            f"\033[33mUNMEASURED\033[0m: Operator={self.op_name} dtype={dtype} "
+            f"{label}={value!r}; no usable timing was collected, dependent "
+            "metrics are left unset"
+        )
+        return None
+
     def _measure_input(self, input, case_id=None, dtype=None):
         metric = BenchmarkMetrics(case_id=case_id)
         # Attach profiling time-share metadata when --model-profile was
@@ -1100,6 +1122,12 @@ class Benchmark:
                             "Benchmark did not invoke the injected candidate"
                         )
                     metric.candidate_source = "override"
+            # A zero, negative or non-finite timing is not a measurement; see
+            # _usable_latency. Drop it before any ratio divides by it.
+            metric.latency = self._usable_latency(metric.latency, "latency", dtype)
+            metric.latency_base = self._usable_latency(
+                metric.latency_base, "latency_base", dtype
+            )
             if "speedup" in self.to_bench_metrics:
                 if metric.latency_base is not None and metric.latency is not None:
                     metric.speedup = (metric.latency_base + self.EPS) / (
