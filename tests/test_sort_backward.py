@@ -299,6 +299,8 @@ def test_prepared_fresh_gradients(op, dtype, variant, layout):
     ],
 )
 def test_prepared_current_stream_and_hooks(op, monkeypatch):
+    if flag_gems.vendor_name != "nvidia" or not torch.cuda.is_available():
+        pytest.skip("stream launcher test requires NVIDIA CUDA")
     xs, refs, y, expected = _graph("sort", torch.float32, 0)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
