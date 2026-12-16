@@ -1,0 +1,44 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import pytest
+import torch
+
+import flag_gems
+
+from . import base, consts
+from .slow_conv_backward import make_gems_callback, make_input_fn, native_callback
+
+CASES = [
+    ((1, 2, 6, 6), (2, 3, 3, 3), (3, 3), (1, 1), (1, 1), (1, 1)),
+    ((1, 2, 6, 6), (2, 3, 3, 3), (3, 3), (2, 2), (1, 1), (1, 1)),
+]
+
+
+class SlowConvTranspose2DBackwardBenchmark(base.GenericBenchmark):
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = CASES
+        self.shape_desc = "input_shape, weight_shape, kernel, stride, padding, dilation"
+
+
+@pytest.mark.slow_conv_transpose2d_backward
+def test_slow_conv_transpose2d_backward():
+    bench = SlowConvTranspose2DBackwardBenchmark(
+        op_name="slow_conv_transpose2d_backward",
+        input_fn=make_input_fn(torch.ops.aten.slow_conv_transpose2d, CASES),
+        torch_op=native_callback,
+        gems_op=make_gems_callback(flag_gems.slow_conv_transpose2d_backward),
+        dtypes=consts.FLOAT_DTYPES,
+    )
+    bench.run()
