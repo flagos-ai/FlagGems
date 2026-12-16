@@ -90,12 +90,12 @@ LINALG_MATMUL_ZERO_SIZED_SHAPES = [
 ]
 
 # The reference product below runs native ``torch.linalg.matmul`` on the
-# target device. On kunlunxin that native path raises for a zero-sized batched
-# operand (XMLIR bmm error code 7; cublasLt
-# ``A ptr(0)!=nullptr`` at lt_matmul.cpp:940), so no expected result can be
-# produced and the candidate is never reached. Skip only these exact pairs on
-# that vendor; every non-batched zero-sized case still exercises the operator.
-KLX_ZERO_BATCH_REFERENCE_BROKEN = {
+# reference device. On kunlunxin the on-device native path raises for a
+# zero-sized batched operand (XMLIR bmm error code 7; cublasLt
+# ``A ptr(0)!=nullptr`` at lt_matmul.cpp:940), so compute just these reference
+# products on CPU and move the result back to the device. Every zero-sized case
+# still runs the candidate on the target device.
+KLX_ZERO_BATCH_CPU_REFERENCE_SHAPES = {
     ((0, 2, 5), (0, 5, 6)),
     ((1, 0, 2, 5), (0, 5, 6)),
     ((2, 5), (0, 5, 6)),
@@ -126,22 +126,21 @@ def test_linalg_matmul_broadcast(shape1, shape2, dtype):
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_linalg_matmul_zero_sized(shape1, shape2, dtype):
     """Test zero-sized inputs: output shape must match native matmul"""
-    if (
-        flag_gems.vendor_name == "kunlunxin"
-        and (shape1, shape2) in KLX_ZERO_BATCH_REFERENCE_BROKEN
-    ):
-        pytest.skip(
-            "kunlunxin native reference linalg_matmul raises on zero-sized "
-            "batched operands (XMLIR bmm error code 7; A ptr(0)!=nullptr at "
-            "lt_matmul.cpp:940)"
-        )
-
     mat1 = torch.randn(shape1, dtype=dtype, device=flag_gems.device)
     mat2 = torch.randn(shape2, dtype=dtype, device=flag_gems.device)
     ref_mat1 = utils.to_reference(mat1, True)
     ref_mat2 = utils.to_reference(mat2, True)
 
-    ref_out = torch.linalg.matmul(ref_mat1, ref_mat2)
+    if (
+        flag_gems.vendor_name == "kunlunxin"
+        and not utils.TO_CPU
+        and (shape1, shape2) in KLX_ZERO_BATCH_CPU_REFERENCE_SHAPES
+    ):
+        ref_out = torch.linalg.matmul(ref_mat1.cpu(), ref_mat2.cpu()).to(
+            ref_mat1.device
+        )
+    else:
+        ref_out = torch.linalg.matmul(ref_mat1, ref_mat2)
     res_out = flag_gems.linalg_matmul(mat1, mat2)
 
     assert res_out.shape == ref_out.shape
@@ -276,9 +275,9 @@ def _test_linalg_matmul_double_grad(dtype):
     if dtype in (torch.float16, torch.bfloat16):
         res_sum = res_dd.float().sum()
         ref_sum = ref_dd.float().sum()
-        if flag_gems.vendor_name == "kunlunxin":
+        if flag_gems.vendor_name == "kunlunxin" and utils.TO_CPU:
             # --ref=cpu leaves the reference scalar on CPU. Compare both
-            # reduced scalars there; XPU le cannot mix device and CPU tensors.
+            # reduced scalars there; XPU cannot mix device and CPU tensors.
             res_sum = res_sum.cpu()
             ref_sum = ref_sum.cpu()
         assert abs(res_sum - ref_sum) <= 0.05 * ref_sum.abs()
