@@ -22,6 +22,7 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, pointwise_dynamic
+from flag_gems.utils import triton_lang_extension as tle
 
 
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
@@ -92,12 +93,14 @@ def _gradient(
     HAS_WEIGHT: tl.constexpr,
     B: tl.constexpr,
 ):
-    i = tl.program_id(0) * B + tl.arange(0, B)
-    row = i // (C * D) * D + i % D
+    i = tle.program_id(0) * B + tl.arange(0, B)
+    cd = tl.cast(C, tl.int64) * D
+    total_elems = tl.cast(N, tl.int64) * cd
+    row = i // cd * D + i % D
     cls = i // D % C
     off = row if TC else linear_offset(row, SH, TS)
-    target = tl.load(T + off, i < N * C * D, other=IGNORE)
-    selected = (i < N * C * D) & (target != IGNORE) & (cls == target)
+    target = tl.load(T + off, i < total_elems, other=IGNORE)
+    selected = (i < total_elems) & (target != IGNORE) & (cls == target)
     if RED == 0:
         goff = row if GC else linear_offset(row, SH, GS)
         g = tl.load(G + goff, selected, other=0).to(tl.float32)
@@ -112,7 +115,7 @@ def _gradient(
     else:
         total = 1.0
     value = tl.where(selected, -g * weight / total, 0.0)
-    tl.store(O + i, value, i < N * C * D)
+    tl.store(O + i, value, i < total_elems)
 
 
 def make_nll_plan(inp, spatial=False):
@@ -206,7 +209,7 @@ def nll_loss_forward_kernel(
     reduction: tl.constexpr = 1,
     BLOCK_N: tl.constexpr = 128,
 ):
-    pid_n = tl.program_id(0)
+    pid_n = tle.program_id(0)
     offsets_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     mask_n = offsets_n < N
     tgt = tl.load(tgt_ptr + offsets_n, mask=mask_n, other=0)
@@ -255,7 +258,7 @@ def nll_loss_backward_kernel(
     reduction: tl.constexpr = 1,
     BLOCK_N: tl.constexpr = 128,
 ):
-    pid_n = tl.program_id(0)
+    pid_n = tle.program_id(0)
     offsets_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
 
     mask_n = offsets_n < N
@@ -297,12 +300,12 @@ def nll_loss2d_forward_kernel(
     reduction: tl.constexpr = 1,
     BLOCK_ND: tl.constexpr = 128,
 ):
-    pid_nd = tl.program_id(0)
+    pid_nd = tle.program_id(0)
     offset_nd = pid_nd * BLOCK_ND + tl.arange(0, BLOCK_ND)
     offset_d = offset_nd % D
     offset_n = offset_nd // D
 
-    mask_block = offset_nd < N * D
+    mask_block = offset_nd < tl.cast(N, tl.int64) * D
 
     tgt_ptrs = tgt_ptr + offset_n * D + offset_d
     tgt = tl.load(tgt_ptrs, mask=mask_block, other=0)
@@ -355,12 +358,12 @@ def nll_loss2d_backward_kernel(
     reduction: tl.constexpr = 1,
     BLOCK_ND: tl.constexpr = 128,
 ):
-    pid_nd = tl.program_id(0)
+    pid_nd = tle.program_id(0)
     offset_nd = pid_nd * BLOCK_ND + tl.arange(0, BLOCK_ND)
     offset_d = offset_nd % D
     offset_n = offset_nd // D
 
-    mask_block = offset_nd < N * D
+    mask_block = offset_nd < tl.cast(N, tl.int64) * D
 
     tgt_ptrs = tgt_ptr + offset_n * D + offset_d
     tgt = tl.load(tgt_ptrs, mask=mask_block, other=0)
