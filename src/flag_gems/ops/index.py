@@ -18,6 +18,8 @@ import os
 from typing import Any, Callable, List, Mapping, Tuple
 
 import torch
+import triton
+import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.utils.code_cache import code_cache_dir
@@ -704,6 +706,29 @@ def _linearized_adjacent_index_configs(inp, indices):
     return _index_candidate_configs(inp, start_dim, len(tensor_indices), tensor_indices)
 
 
+@triton.jit
+def _fast_dim0_index_kernel(
+    inp_ptr,
+    idx_ptr,
+    out_ptr,
+    D0: tl.int64,
+    M: tl.int64,
+    N: tl.int64,
+    BLOCK_N: tl.constexpr,
+):
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_n = tl.program_id(1).to(tl.int64)
+    if pid_m >= M:
+        return
+    raw = tl.load(idx_ptr + pid_m).to(tl.int64)
+    row = tl.where(raw < 0, raw + D0, raw)
+    offs_n = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
+    mask_n = offs_n < N
+    valid = (row >= 0) & (row < D0) & mask_n
+    val = tl.load(inp_ptr + row * N + offs_n, mask=valid, other=0)
+    tl.store(out_ptr + pid_m * N + offs_n, val, mask=mask_n)
+
+
 def _run_linearized_adjacent_index(inp, indices):
     tensor_index_dims = _tensor_index_dims(indices)
     start_dim = tensor_index_dims[0]
@@ -721,6 +746,26 @@ def _run_linearized_adjacent_index(inp, indices):
 
     # The generated kernel assumes contiguous index tensors and contiguous input.
     tensor_indices = [idx.contiguous() for idx in tensor_indices]
+    if (
+        start_dim == 0
+        and len(tensor_indices) == 1
+        and inp.is_cuda
+        and not inp.is_complex()
+    ):
+        idx0 = tensor_indices[0]
+        M = int(idx0.numel())
+        D0 = int(inp.shape[0])
+        N = _volume(inp.shape[1:])
+        block_n = min(2048, max(64, _next_power_of_2(N)))
+        grid_n = (N + block_n - 1) // block_n
+        if grid_n <= 65535:
+            warps = 8 if block_n >= 2048 else 4
+            grid = (M, grid_n)
+            with runtime.torch_device_fn.device(inp.device):
+                _fast_dim0_index_kernel[grid](
+                    inp, idx0, out, D0, M, N, BLOCK_N=block_n, num_warps=warps
+                )
+            return out
     _linearized_adjacent_index_func(inp, start_dim, tensor_indices, out)
     return out.contiguous()
 
