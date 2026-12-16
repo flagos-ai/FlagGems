@@ -55,10 +55,15 @@ def test_nan_to_num__low_precision(shape, dtype):
     # Integer tensors have no NaN/inf representation, so native nan_to_num_ is
     # the identity on them; the host wrapper must not hit torch.finfo (which
     # only accepts floating dtypes) and the kernel must leave values as-is.
-    inp1 = torch.randint(1, 100, shape, dtype=torch.int32, device="cpu").to(
-        dtype=dtype, device=flag_gems.device
+    cpu_input = torch.randint(1, 100, shape, dtype=torch.int32, device="cpu").to(
+        dtype=dtype
     )
+    inp1 = cpu_input.to(flag_gems.device)
     ref_input = utils.to_reference(inp1.clone())
+    if flag_gems.vendor_name == "kunlunxin":
+        # XPU eager nan_to_num_ does not implement int8/uint8; keep the
+        # candidate on device and compare with the CPU eager reference.
+        ref_input = cpu_input.clone()
     ref_out = ref_input.nan_to_num_()
 
     res_out = flag_gems.nan_to_num_(inp1)
