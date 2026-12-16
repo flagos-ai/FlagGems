@@ -681,7 +681,7 @@ def _copy_negative(x, out=None):
     return out
 
 
-def _forward(input, kernel_size, dilation, padding, stride):
+def _im2col_impl(input, kernel_size, dilation=1, padding=0, stride=1):
     channels, height, width = input.shape[-3:]
     if not channels:
         raise ValueError("im2col requires nonzero channels")
@@ -713,7 +713,7 @@ def _forward(input, kernel_size, dilation, padding, stride):
     ):
         # Reuse one physical transpose when multiple windows amortize
         # both transfers. The inner single-tap call cannot recurse.
-        input = _forward(input, 1, 1, 0, 1).view(input.shape)
+        input = _im2col_impl(input, 1, 1, 0, 1).view(input.shape)
     input_span = sum(
         (size - 1) * step for size, step in zip(input.shape, input.stride())
     )
@@ -1221,28 +1221,39 @@ def im2col_backward(
     return dx
 
 
-class _Im2col(torch.autograd.Function):
+class Im2colFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, input, kernel_size, dilation, padding, stride):
-        ctx.params = (
-            input.shape[-2:],
-            _parse_2tuple(kernel_size, "kernel_size"),
-            _parse_2tuple(dilation, "dilation"),
-            _parse_2tuple(padding, "padding"),
-            _parse_2tuple(stride, "stride"),
-        )
-        return _forward(input, kernel_size, dilation, padding, stride)
+        ctx.input_size = (input.shape[-2], input.shape[-1])
+        ctx.kernel_size = _parse_2tuple(kernel_size, "kernel_size")
+        ctx.dilation = _parse_2tuple(dilation, "dilation")
+        ctx.padding = _parse_2tuple(padding, "padding")
+        ctx.stride = _parse_2tuple(stride, "stride")
+        return _im2col_impl(input, kernel_size, dilation, padding, stride)
 
     @staticmethod
     def backward(ctx, grad_output):
-        return im2col_backward(grad_output, *ctx.params), None, None, None, None
+        return (
+            im2col_backward(
+                grad_output,
+                ctx.input_size,
+                ctx.kernel_size,
+                ctx.dilation,
+                ctx.padding,
+                ctx.stride,
+            ),
+            None,
+            None,
+            None,
+            None,
+        )
 
 
 def im2col(input, kernel_size, dilation=1, padding=0, stride=1):
     """Extract sliding blocks from a 3-D or 4-D input into new storage."""
     logger.debug("GEMS_ASCEND IM2COL")
     if input.ndim not in (3, 4):
-        raise ValueError("im2col expects a 3-D or 4-D input")
+        raise ValueError("im2col expects input of shape (N, C, H, W) or (C, H, W)")
     if torch.is_grad_enabled() and input.requires_grad:
-        return _Im2col.apply(input, kernel_size, dilation, padding, stride)
-    return _forward(input, kernel_size, dilation, padding, stride)
+        return Im2colFunction.apply(input, kernel_size, dilation, padding, stride)
+    return _im2col_impl(input, kernel_size, dilation, padding, stride)
