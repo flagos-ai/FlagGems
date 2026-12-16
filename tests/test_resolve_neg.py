@@ -40,3 +40,26 @@ def test_accuracy_resolve_neg(shape, dtype):
 
     out = flag_gems.resolve_neg(z)
     assert not out.is_neg()
+
+
+@pytest.mark.resolve_neg
+@pytest.mark.skipif(
+    flag_gems.resolve_neg.__module__ != "flag_gems.ops.resolve_neg",
+    reason="Generic resolve_neg only",
+)
+@utils._SKIP_COMPLEX
+@pytest.mark.parametrize("conjugate", [False, True])
+def test_resolve_neg_complex_view(conjugate):
+    x = torch.tensor([[1 + 2j, 3 - 4j, 5], [-6j, 7 - 8j, 9]]).to(flag_gems.device)
+    view = x[:, ::2]
+    if conjugate:
+        view = view.conj()
+    assert flag_gems.resolve_neg(view) is view
+    negative = torch._neg_view(view)
+    expected = torch.resolve_neg(negative)
+    result = flag_gems.resolve_neg(negative)
+    assert negative.is_neg() and negative.is_conj() == conjugate
+    assert not result.is_neg() and not result.is_conj()
+    assert not torch._C._is_alias_of(result, negative)
+    assert result.stride() == expected.stride()
+    utils.gems_assert_equal(result.cpu(), expected.cpu())
