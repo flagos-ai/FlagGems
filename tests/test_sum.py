@@ -879,6 +879,34 @@ def test_explicit_bool_sum_across_tiles(width, dim):
     utils.gems_assert_equal(count, expected_count)
 
 
+@pytest.mark.sum_dim
+@pytest.mark.sum_dim_out
+@pytest.mark.skipif(not utils.complex_is_supported, reason="Complex storage required")
+def test_explicit_bool_sum_complex_raw_storage():
+    # Two non-zero elements must produce byte 1, and 256 must not wrap to 0.
+    data = torch.zeros((6, 513), dtype=torch.complex64)
+    data[0, :256] = 1j
+    data[1, ::512] = 1j
+    data[2, -1] = complex(0, float("nan"))
+    data[3, 0] = complex(float("nan"), 0)
+    data[4, :512] = 0.25
+    expected = torch.sum(data, dim=1, dtype=torch.bool)
+    inp = data.to(flag_gems.device)
+    bank = torch.ones((6, 3), dtype=torch.bool, device=inp.device)
+    out = bank[:, 1]
+    with utils.scoped_reduction_registration("sum_dim", "sum_dim_out"):
+        keys = flag_gems.all_registered_keys()
+        assert "sum.dim_IntList" in keys and "sum.IntList_out" in keys
+        result = torch.sum(inp, dim=1, dtype=torch.bool)
+        returned = torch.ops.aten.sum.IntList_out(inp, [1], False, out=out)
+    assert result.dtype == torch.bool
+    assert returned is out
+    utils.gems_assert_equal(result.view(torch.uint8).cpu(), expected.view(torch.uint8))
+    reference = torch.ones((6, 3), dtype=torch.bool)
+    reference[:, 1] = expected
+    utils.gems_assert_equal(bank.view(torch.uint8).cpu(), reference.view(torch.uint8))
+
+
 @pytest.mark.sum_dim_out
 def test_explicit_bool_sum_strided_out():
     inp = torch.full((2, 256), 0.25, device=flag_gems.device)
