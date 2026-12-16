@@ -90,7 +90,7 @@ def neg(A):
 
 
 def neg_(A):
-    if _needs_graph_op(A):
+    if _needs_graph_op(A) or (torch.is_grad_enabled() and A.requires_grad):
         return torch.ops.flag_gems._neg_inplace_graph_v1.default(A)
     logger.debug("GEMS_KUNLUNXIN NEG_")
     return _neg_forward(A, inplace=True)
