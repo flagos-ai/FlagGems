@@ -129,9 +129,8 @@ def test_fused_dropout_backward_non_contiguous(dtype):
 def test_fused_dropout_backward_forward_autograd_bridge(p):
     """The FusedDropoutFunction bridge produces the native input gradient."""
     x = torch.randn(4096, device=flag_gems.device, requires_grad=True)
-    from flag_gems.ops.fused_dropout_backward import FusedDropoutFunction
 
-    out, mask = FusedDropoutFunction.apply(x, p)
+    out, mask = flag_gems.FusedDropoutFunction.apply(x, p)
     assert mask.dtype == torch.uint8
     if p == 0.0:
         # The forward is all-NaN (scale 1/0) and no finite gradient exists.
