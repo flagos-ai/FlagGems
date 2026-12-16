@@ -45,10 +45,14 @@ trunc/rint 在 fp16 上没有实现，所以整数截断路线在本后端都不
   constexpr 形参同样占一个位置），所以按 entry 记录的常量尾参数展开。
 """
 
+import logging
+
 import torch
 import torch_npu
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _OK_DTYPE = frozenset((torch.float16, torch.bfloat16, torch.float32))
 _empty_like = torch.empty_like
@@ -416,4 +420,5 @@ def run(self):
 # FlagGems entry points
 # --------------------------------------------------------------------------- #
 def fix(*args, **kwargs):
+    logger.debug("GEMS_ASCEND FIX")
     return run(*args, **kwargs)

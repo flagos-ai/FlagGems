@@ -5,7 +5,16 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.linalg_lu import _zeros_like_device
+from flag_gems.ops.linalg_lu_backward import (
+    _assemble,
+    _batch_view,
+    _coeff_matrix,
+    _fused_backward,
+    _fused_block,
+)
 from flag_gems.ops.linalg_lu_factor import _lu_scale_col
+from flag_gems.ops.linalg_solve_triangular import linalg_solve_triangular
 from flag_gems.ops.lu_unpack import (
     lu_unpack_l_kernel,
     lu_unpack_p_kernel_large,
@@ -20,6 +29,7 @@ from flag_gems.utils import libentry
 # input with more than 255 matrices died with ``out of resource: grid.y``
 # (e.g. the (1024, 512, 512) benchmark shape).  The sibling module keeps every
 # launch on a flat 1-D grid and chunks oversized batches itself.
+from .bmm import bmm
 from .linalg_lu_factor import linalg_lu_factor
 
 logger = logging.getLogger(__name__)
@@ -449,9 +459,96 @@ def _linalg_lu_impl(input, *, pivot=True, P=None, L=None, U=None):
 # ---------------------------------------------------------------------------
 
 
+def _bwd_matmul(a, b):
+    out = bmm(_batch_view(a.contiguous()), _batch_view(b.contiguous()))
+    return out.reshape(*a.shape[:-2], a.shape[-2], b.shape[-1])
+
+
+def linalg_lu_backward(L_grad, U_grad, P, L, U, pivot=True):
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_LU_BACKWARD")
+    if L.dtype not in (torch.float32, torch.float64):
+        raise NotImplementedError(
+            "FlagGems linalg_lu_backward supports float32 and float64 only, "
+            f"got {L.dtype}"
+        )
+    if U.dtype != L.dtype:
+        raise ValueError("L and U must have the same dtype")
+
+    L = L.contiguous()
+    U = U.contiguous()
+    if L_grad is None:
+        L_grad = _zeros_like_device(L)
+    if U_grad is None:
+        U_grad = _zeros_like_device(U)
+    L_grad = L_grad.contiguous()
+    U_grad = U_grad.contiguous()
+
+    m = L.shape[-2]
+    n = U.shape[-1]
+    k = min(m, n)
+
+    block = _fused_block(m, n, L.dtype)
+    if block is not None and k > 0:
+        return _fused_backward(L, L_grad, U_grad, U, P, m, n, k, pivot, block)
+
+    C = _coeff_matrix(L, L_grad, U_grad, U, m, n, k)
+
+    if m == n:
+        solved = linalg_solve_triangular(U.mH.contiguous(), C, upper=False, left=False)
+        solved = linalg_solve_triangular(
+            L.mH.contiguous(), solved, upper=True, left=True, unitriangular=True
+        )
+    elif m < n:
+        U1 = U[..., :, :k].contiguous()
+        solved = linalg_solve_triangular(U1.mH.contiguous(), C, upper=False, left=False)
+        solved = _assemble(solved, U_grad, m, n, k, wide=True)
+        solved = linalg_solve_triangular(
+            L.mH.contiguous(), solved, upper=True, left=True, unitriangular=True
+        )
+    else:
+        L1 = L[..., :k, :].contiguous()
+        solved = linalg_solve_triangular(
+            L1.mH.contiguous(), C, upper=True, left=True, unitriangular=True
+        )
+        solved = _assemble(solved, L_grad, m, n, k, wide=False)
+        solved = linalg_solve_triangular(
+            U.mH.contiguous(), solved, upper=False, left=False
+        )
+
+    if pivot and P is not None and P.numel() > 0:
+        solved = _bwd_matmul(P, solved)
+    return solved
+
+
+class _LinalgLuBackward(torch.autograd.Function):
+    """First-order autograd entry for ``aten::linalg_lu``."""
+
+    @staticmethod
+    def forward(ctx, input, pivot):
+        P, L, U = _linalg_lu_impl(input, pivot=pivot)
+        ctx.save_for_backward(P, L, U)
+        ctx.pivot = pivot
+        ctx.mark_non_differentiable(P)
+        return P, L, U
+
+    @staticmethod
+    def backward(ctx, grad_P, grad_L, grad_U):
+        P, L, U = ctx.saved_tensors
+        if not ctx.needs_input_grad[0]:
+            return None, None
+        if grad_L is None:
+            grad_L = _zeros_like_device(L)
+        if grad_U is None:
+            grad_U = _zeros_like_device(U)
+        grad_input = linalg_lu_backward(grad_L, grad_U, P, L, U, pivot=ctx.pivot)
+        return grad_input, None
+
+
 def linalg_lu(input, *, pivot=True):
-    logger.debug("GEMS_ENFLAME LINALG_LU")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_LU")
     _linalg_lu_check(input, pivot)
+    if torch.is_grad_enabled() and input.requires_grad:
+        return LinalgLUResult(*_LinalgLuBackward.apply(input, pivot))
     return _linalg_lu_impl(input, pivot=pivot)
 
 
@@ -470,7 +567,7 @@ def _resolve_linalg_lu_out_args(P, L, U, out):
 
 
 def linalg_lu_out(input, *, pivot=True, P=None, L=None, U=None, out=None):
-    logger.debug("GEMS_ENFLAME LINALG_LU_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_LU_OUT")
     _linalg_lu_check(input, pivot)
     p_out, l_out, u_out = _resolve_linalg_lu_out_args(P, L, U, out)
     return _linalg_lu_impl(input, pivot=pivot, P=p_out, L=l_out, U=u_out)

@@ -12,11 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 import struct
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAXOUT = 8
 _BLOCK_C = 1024
@@ -260,6 +263,7 @@ def _fused_entry(t0, t1, t2, t3, n, sarg, sp, key, SPTR, SBITS, SC, MASKED):
 
 
 def foreach_sub_scalar_(self, scalar):
+    logger.debug("GEMS_METAX FOREACH_SUB_SCALAR_")
     k = len(self)
     if k == 0:
         return None
