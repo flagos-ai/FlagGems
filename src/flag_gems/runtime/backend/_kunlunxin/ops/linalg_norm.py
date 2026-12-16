@@ -30,40 +30,11 @@ kunlunxin ``vector_norm`` / ``linalg_matrix_norm`` instead.
 """
 
 import logging
-import sys
 
 logger = logging.getLogger(__name__)
 
 from .linalg_matrix_norm import linalg_matrix_norm as _knl_matrix_norm  # noqa: E402
 from .vector_norm import vector_norm as _knl_vector_norm  # noqa: E402
-
-# The arch backend imports these ops under the arch path (``_kunlunxin.ops``),
-# which is a *different* module object than
-# ``flag_gems.runtime.backend._kunlunxin.ops``.  Resolve the module that the
-# function actually belongs to so the state toggle below hits the live copy.
-_vn_mod = sys.modules[_knl_vector_norm.__module__]
-
-
-class _tle_disabled:
-    """Temporarily disable vector_norm's tle.gpu flat fast path.
-
-    On this XPU (KL3, driver 5.0.21) the single-row ``tle.gpu`` descriptor copy
-    in ``_tle_norm_row_kernel`` raises a device kernel exception (status
-    719/700) for ``vector_norm(x, 2)`` over a flat tensor -- measured for
-    (1024,) and (65536,).  The plain ``_l2_flat`` fallback is exact and only
-    slightly slower, so route the linalg_norm vector calls through it.  The
-    flag is only read while tracing/launching, so restoring it on exit is safe
-    for the single-threaded call path here.
-    """
-
-    def __enter__(self):
-        self._old = _vn_mod._TLE_GPU_OK
-        _vn_mod._TLE_GPU_OK = False
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        _vn_mod._TLE_GPU_OK = self._old
-        return False
 
 
 def _parse_ord(ord):
@@ -74,8 +45,7 @@ def _parse_ord(ord):
 
 
 def _vector_norm(x, ord, dim, keepdim, dtype):
-    with _tle_disabled():
-        return _knl_vector_norm(x, ord, dim, keepdim, dtype=dtype)
+    return _knl_vector_norm(x, ord, dim, keepdim, dtype=dtype)
 
 
 def linalg_norm(A, ord=None, dim=None, keepdim=False, *, dtype=None):
