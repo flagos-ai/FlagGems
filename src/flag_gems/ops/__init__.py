@@ -1184,13 +1184,20 @@ from flag_gems.ops.linalg_cholesky_ex import (
     linalg_cholesky_ex_backward,
 )
 from flag_gems.ops.linalg_cond import linalg_cond, linalg_cond_p_str
-from flag_gems.ops.linalg_cross import linalg_cross, linalg_cross_out
+from flag_gems.ops.linalg_cross import (
+    linalg_cross,
+    linalg_cross_backward,
+    linalg_cross_out,
+)
 from flag_gems.ops.linalg_det import linalg_det, linalg_det_out
 from flag_gems.ops.linalg_eig import linalg_eig
 from flag_gems.ops.linalg_eigh import linalg_eigh, linalg_eigh_backward
 from flag_gems.ops.linalg_eigvals import linalg_eigvals, linalg_eigvals_out
 from flag_gems.ops.linalg_eigvalsh import linalg_eigvalsh, linalg_eigvalsh_out
-from flag_gems.ops.linalg_householder_product import linalg_householder_product
+from flag_gems.ops.linalg_householder_product import (
+    linalg_householder_product,
+    linalg_householder_product_backward,
+)
 from flag_gems.ops.linalg_inv import linalg_inv
 from flag_gems.ops.linalg_inv_ex import linalg_inv_ex, linalg_inv_ex_backward
 from flag_gems.ops.linalg_ldl_factor import ldl_factor
@@ -1630,12 +1637,16 @@ from flag_gems.ops.slow_conv_dilated2d import (
     slow_conv_dilated2d,
     slow_conv_dilated2d_out,
 )
+from flag_gems.ops.slow_conv_dilated2d_backward import slow_conv_dilated2d_backward
 from flag_gems.ops.slow_conv_dilated3d import (
     slow_conv_dilated3d,
     slow_conv_dilated3d_out,
 )
+from flag_gems.ops.slow_conv_dilated3d_backward import slow_conv_dilated3d_backward
 from flag_gems.ops.slow_conv_transpose2d import slow_conv_transpose2d
+from flag_gems.ops.slow_conv_transpose2d_backward import slow_conv_transpose2d_backward
 from flag_gems.ops.slow_conv_transpose3d import slow_conv_transpose3d
+from flag_gems.ops.slow_conv_transpose3d_backward import slow_conv_transpose3d_backward
 from flag_gems.ops.smm import smm
 from flag_gems.ops.smooth_l1_loss import (
     smooth_l1_loss,
@@ -3043,6 +3054,7 @@ __all__ = [
     "linalg_cond",
     "linalg_cond_p_str",
     "linalg_cross",
+    "linalg_cross_backward",
     "linalg_cross_out",
     "linalg_det",
     "linalg_det_out",
@@ -3054,6 +3066,7 @@ __all__ = [
     "linalg_eigvalsh",
     "linalg_eigvalsh_out",
     "linalg_householder_product",
+    "linalg_householder_product_backward",
     "linalg_inv",
     "linalg_inv_ex",
     "linalg_inv_ex_backward",
@@ -3523,11 +3536,15 @@ __all__ = [
     "slogdet",
     "slow_conv2d_forward_backward",
     "slow_conv_dilated2d",
+    "slow_conv_dilated2d_backward",
     "slow_conv_dilated2d_out",
     "slow_conv_dilated3d",
+    "slow_conv_dilated3d_backward",
     "slow_conv_dilated3d_out",
     "slow_conv_transpose2d",
+    "slow_conv_transpose2d_backward",
     "slow_conv_transpose3d",
+    "slow_conv_transpose3d_backward",
     "smm",
     "smooth_l1_loss",
     "smooth_l1_loss_backward",

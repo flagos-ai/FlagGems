@@ -2005,7 +2005,12 @@ _FULL_CONFIG = (
     ),
     ("linalg_cond", linalg_cond),
     ("linalg_cond.p_str", linalg_cond_p_str),
-    ("linalg_cross", linalg_cross),
+    (
+        "linalg_cross",
+        linalg_cross,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("linalg_cross.out", linalg_cross_out),
     ("linalg_det", linalg_det),
     ("linalg_det.out", linalg_det_out),
@@ -2015,7 +2020,12 @@ _FULL_CONFIG = (
     ("linalg_eigvals.out", linalg_eigvals_out),
     ("linalg_eigvalsh", linalg_eigvalsh),
     ("linalg_eigvalsh.out", linalg_eigvalsh_out),
-    ("linalg_householder_product", linalg_householder_product),
+    (
+        "linalg_householder_product",
+        linalg_householder_product,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("linalg_inv", linalg_inv),
     (
         "linalg_inv_ex",
