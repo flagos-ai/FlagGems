@@ -110,6 +110,7 @@ def _impl(
             IS_FP64=grad_output.dtype == torch.float64,
             IS_UINT8=grad_output.dtype == torch.uint8,
             MAX_CONTRIBUTORS=max_contributors,
+            HAS_TAIL=_public._has_tail(input_w, output_w, backward_scale),
             BLOCK_SIZE=block_size,
             num_warps=NUM_WARPS,
         )
