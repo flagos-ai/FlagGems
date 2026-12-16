@@ -406,6 +406,34 @@ def test_trunc_value_ranges_fp8(shape, rng, dtype):
     utils.gems_assert_equal(res_out.view(torch.uint8), ref_out.view(torch.uint8))
 
 
+@pytest.mark.trunc
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend override coverage"
+)
+@pytest.mark.parametrize("format_name", ["float8_e4m3fn", "float8_e5m2"])
+@pytest.mark.parametrize("step", [1, 2])
+def test_trunc_ascend_fp8_encodings(format_name, step):
+    # Ascend disables generic FP8 tests, but trunc operates on the raw bytes.
+    # Cover every encoding, including negative zero and nonfinite values.
+    dtype = getattr(torch, format_name)
+    codes = torch.arange(256, dtype=torch.int32).to(torch.uint8)
+    host = torch.full((256, step), 0x55, dtype=torch.uint8)
+    host[:, 0] = codes
+    storage = host.to(flag_gems.device)
+    inp = storage[:, 0].view(dtype)
+    version = inp._version
+    assert inp.device.type == flag_gems.device and inp.stride() == (step,)
+    utils.gems_assert_equal(storage.cpu(), host)
+
+    out = flag_gems.trunc(inp)
+
+    assert out.device == inp.device and out.dtype == dtype
+    assert out.data_ptr() != inp.data_ptr() and inp._version == version
+    utils.gems_assert_equal(storage.cpu(), host)
+    expected = torch.trunc(codes.view(dtype).float()).to(dtype).view(torch.uint8)
+    utils.gems_assert_equal(out.view(torch.uint8).cpu(), expected)
+
+
 # Scalar-param sweep: values that exercise the truncation boundary per dtype.
 TRUNC_PARAMS = [
     True,
