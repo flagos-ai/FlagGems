@@ -79,6 +79,36 @@ def _fallback_asin(x):
 
 
 @triton.jit
+def _fallback_sinh(x):
+    ax = tl.abs(x)
+    # Splitting exp avoids premature overflow near the dtype limit.
+    e = tl.exp(0.5 * ax)
+    magnitude = (0.5 * e) * e - 0.5 * tl.exp(-ax)
+    # Avoid subtractive cancellation around zero and preserve signed zero.
+    small = x * (1.0 + x * x * (1.0 / 6.0 + x * x / 120.0))
+    return tl.where(ax < 0.125, small, tl.where(x < 0, -magnitude, magnitude))
+
+
+@triton.jit
+def _fallback_cosh(x):
+    ax = tl.abs(x)
+    e = tl.exp(0.5 * ax)
+    return (0.5 * e) * e + 0.5 * tl.exp(-ax)
+
+
+@triton.jit
+def _fallback_hypot(x, y):
+    hi = tl.maximum(tl.abs(x), tl.abs(y))
+    lo = tl.minimum(tl.abs(x), tl.abs(y))
+    ratio = lo / tl.where(hi == 0, 1.0, hi)
+    result = hi * tl.sqrt(1.0 + ratio * ratio)
+    result = tl.where((x != x) | (y != y), float("nan"), result)
+    return tl.where(
+        (tl.abs(x) == float("inf")) | (tl.abs(y) == float("inf")), float("inf"), result
+    )
+
+
+@triton.jit
 def _fallback_tanh(x):
     return 2.0 / (1.0 + tl.exp(-2.0 * x)) - 1.0
 
@@ -1425,11 +1455,25 @@ def _fallback_ffs(x):
     return tl.where(x == 0, zero, n + 1).to(tl.int32)
 
 
+@triton.jit
+def _fallback_atanh(x):
+    a = tl.abs(x)
+    # The odd Taylor series avoids cancellation near zero.
+    z = x * x
+    small = x + x * z * (1.0 / 3.0 + z * (1.0 / 5.0 + z / 7.0))
+    large = 0.5 * tl.log((1.0 + a) / (1.0 - a))
+    return tl.where(a < 0.125, small, tl.where(x < 0, -large, large))
+
+
 _FALLBACK_SYMBOLS = {
+    "atanh": _fallback_atanh,
     "pow": _fallback_pow,
     "asin": _fallback_asin,
     "div_rn": _fallback_div_rn,
     "div_rz": _fallback_div_rz,
+    "sinh": _fallback_sinh,
+    "cosh": _fallback_cosh,
+    "hypot": _fallback_hypot,
     "tanh": _fallback_tanh,
     "erfc": _fallback_erfc,
     "erfinv": _fallback_erfinv,
@@ -1494,6 +1538,7 @@ tl_extra_shim = _patch_missing_symbols(
         "acos",
         "asin",
         "atan",
+        "atanh",
         "j0",
         "j1",
         "atan2",
@@ -1536,6 +1581,9 @@ tl_extra_shim = _patch_missing_symbols(
         "silu",
         "sinpi",
         "tan",
+        "sinh",
+        "cosh",
+        "hypot",
         "tanh",
         "trunc",
         "xpu_trunc_div",
