@@ -51,6 +51,7 @@ from .cudnn_convolution import cudnn_convolution
 from .det import det
 from .diagonal_scatter import diagonal_scatter
 from .div import div_mode, div_mode_
+from .einsum import einsum
 from .embedding_bag import _embedding_bag, _embedding_bag_forward_only
 from .embedding_bag_backward import _embedding_bag_backward
 from .expand_copy import expand_copy
@@ -209,6 +210,7 @@ __all__ = [
     "diagonal_scatter",
     "div_mode",
     "div_mode_",
+    "einsum",
     "expand_copy",
     "fake_quantize_per_tensor_affine",
     "float_power_scalar_tensor",
