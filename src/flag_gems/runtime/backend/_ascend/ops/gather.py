@@ -66,6 +66,21 @@ def _gather_flat_kernel_fixed(
 
 def gather_flat_fixed(inp: torch.Tensor, dim: int, index: torch.Tensor, out=None):
     logger.debug("GEMS_ASCEND GATHER")
+    dim_stride = inp.stride(dim)
+    if out is None:
+        out = torch.empty(index.shape, dtype=inp.dtype, device=inp.device)
+    else:
+        if out.dtype != inp.dtype:
+            raise RuntimeError(
+                f"Expected out tensor to have dtype {inp.dtype}, "
+                f"but got {out.dtype} instead"
+            )
+        if out.shape != index.shape:
+            out.resize_(index.shape)
+
+    N = index.numel()
+    if N == 0:
+        return out
 
     # `_gather_flat_kernel_fixed` walks `index` in flat row-major order -- it
     # loads `index + offset` and never looks at `index.stride()` -- and then
@@ -84,14 +99,9 @@ def gather_flat_fixed(inp: torch.Tensor, dim: int, index: torch.Tensor, out=None
     if not index.is_contiguous():
         index = index.contiguous()
 
-    if out is None:
-        out = torch.empty_like(index, dtype=inp.dtype, device=inp.device)
-
-    N = index.numel()
-    dim_stride = inp.stride(dim)
     inp_strided = restride_dim(inp, dim, index.shape)
-    if dim == -1:
-        dim = inp_strided.dim() - 1
+    if dim < 0:
+        dim = dim + inp_strided.dim()
     base_offset = compute_base_offset(index.shape, inp_strided.stride(), dim).to(
         torch.int64
     )
@@ -115,8 +125,20 @@ def gather(inp, dim, index, out=None, sparse_grad=False):
             f"self and index must have the same number of dimensions, "
             f"got self.ndim = {inp.ndim} and index.ndim = {index.ndim}"
         )
+    inp.stride(dim)
     if out is None:
-        out = torch.empty_like(index, dtype=inp.dtype, device=inp.device)
+        out = torch.empty(index.shape, dtype=inp.dtype, device=inp.device)
+    else:
+        if out.dtype != inp.dtype:
+            raise RuntimeError(
+                f"Expected out tensor to have dtype {inp.dtype}, "
+                f"but got {out.dtype} instead"
+            )
+        if out.shape != index.shape:
+            out.resize_(index.shape)
+
+    if index.numel() == 0:
+        return out
 
     dim = dim % inp.dim()
     return gather_flat_fixed(inp, dim, index, out)
@@ -127,4 +149,6 @@ def gather_backward(grad, self, dim, index, sparse_grad):
     from .scatter import scatter_
 
     result = grad.new_zeros(self.shape)
+    if index.numel() == 0:
+        return result
     return scatter_(result, dim, index, grad, reduce="add")

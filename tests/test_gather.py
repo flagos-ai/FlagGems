@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
 import random
 import time
 
@@ -183,3 +184,61 @@ def test_gather_backward(inp_shape, dim, dtype, duplicate_indices):
     res_out = flag_gems.gather_backward(grad, inp, dim, index, False)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.gather
+@pytest.mark.parametrize(
+    "inp_shape,dim,index_shape",
+    [
+        ((2, 4), 1, (2, 0)),
+        ((2, 4), -1, (2, 0)),
+        ((2, 4), 0, (0, 4)),
+        ((0, 4), 1, (0, 2)),
+        ((4,), 0, (0,)),
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.int64])
+def test_gather_empty_index(inp_shape, dim, index_shape, dtype, monkeypatch):
+    # Regression test for issue #11877: empty index tensors must return an
+    # empty output without launching a zero-grid kernel.
+    ops = importlib.import_module(flag_gems.gather.__module__)
+
+    class NoLaunch:
+        def __init__(self, name):
+            self.name = name
+
+        def __getitem__(self, grid):
+            pytest.fail(f"gather must not launch {self.name} for empty index")
+
+        def __call__(self, *args, **kwargs):
+            pytest.fail(f"gather must not launch {self.name} for empty index")
+
+    for attr in ("_gather_func", "_gather_flat_kernel_fixed"):
+        if hasattr(ops, attr):
+            monkeypatch.setattr(ops, attr, NoLaunch(attr))
+
+    inp = torch.empty(inp_shape, dtype=dtype, device=flag_gems.device)
+    index = torch.empty(index_shape, dtype=torch.long, device=flag_gems.device)
+
+    ref_out = torch.gather(utils.to_reference(inp), dim, utils.to_reference(index))
+    res_out = flag_gems.gather(inp, dim, index)
+
+    assert res_out.shape == ref_out.shape
+    assert res_out.dtype == ref_out.dtype
+    assert res_out.stride() == ref_out.stride()
+    utils.gems_assert_equal(res_out, ref_out)
+
+    # Also verify out= argument, dim validation, and gather_backward on empty index.
+    out_buf = torch.empty(0, dtype=dtype, device=flag_gems.device)
+    res_with_out = flag_gems.gather(inp, dim, index, out=out_buf)
+    assert res_with_out is out_buf
+    assert res_with_out.shape == ref_out.shape
+
+    with pytest.raises(IndexError):
+        flag_gems.gather(inp, inp.ndim + 1, index)
+
+    if dtype.is_floating_point:
+        grad = torch.empty(index_shape, dtype=dtype, device=flag_gems.device)
+        res_grad = flag_gems.gather_backward(grad, inp, dim, index, False)
+        ref_grad = torch.zeros(inp_shape, dtype=dtype)
+        utils.gems_assert_equal(res_grad, ref_grad)
