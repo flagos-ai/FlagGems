@@ -183,3 +183,18 @@ def test_gather_backward(inp_shape, dim, dtype, duplicate_indices):
     res_out = flag_gems.gather_backward(grad, inp, dim, index, False)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.gather
+@pytest.mark.parametrize("dim", [0, 1])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+def test_gather_empty_index(dim, dtype):
+    inp = torch.arange(8, dtype=dtype, device=flag_gems.device).reshape(2, 4)
+    shape = list(inp.shape)
+    shape[dim] = 0
+    index = torch.empty(shape, dtype=torch.long, device=flag_gems.device)
+    ref = torch.gather(utils.to_reference(inp), dim, index)
+    out = flag_gems.gather(inp, dim, index)
+    assert out.shape == ref.shape
+    assert out.dtype == ref.dtype
+    assert out.numel() == 0
