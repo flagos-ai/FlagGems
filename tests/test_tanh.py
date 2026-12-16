@@ -66,7 +66,7 @@ def test_tanh_backward(shape, dtype):
     ref_in_grad = torch.autograd.grad(ref_out, ref_inp, ref_grad)[0]
     res_in_grad = torch.autograd.grad(res_out, inp, out_grad)[0]
 
-    torch.testing.assert_close(res_in_grad.cpu(), ref_in_grad)
+    utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
 
 
 @pytest.mark.tanh_backward
@@ -89,7 +89,7 @@ def test_tanh_backward_non_contiguous(shape, dtype):
     ref_in_grad = torch.autograd.grad(ref_out, ref_inp, ref_grad)[0]
     res_in_grad = torch.autograd.grad(res_out, inp, out_grad)[0]
 
-    torch.testing.assert_close(res_in_grad.cpu(), ref_in_grad)
+    utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
 
 
 @pytest.mark.tanh_backward
