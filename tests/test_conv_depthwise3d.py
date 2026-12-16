@@ -45,15 +45,20 @@ def test_conv_depthwise3d(
     # aten::conv_depthwise3d has no CPU implementation, so the reference has to
     # run on the device even under --ref cpu; gems_assert_close moves both
     # tensors to the CPU before comparing.
-    ref_out = torch.ops.aten.conv_depthwise3d(
-        inp,
-        weight,
-        kernel,
-        bias_tensor,
-        stride,
-        padding,
-        dilation,
-    )
+    if flag_gems.vendor_name == "ascend":
+        ref_out = torch.nn.functional.conv3d(
+            inp.cpu().float(),
+            weight.cpu().float(),
+            bias_tensor.cpu().float() if bias else None,
+            stride,
+            padding,
+            dilation,
+            groups=shape_input[1],
+        ).to(dtype)
+    else:
+        ref_out = torch.ops.aten.conv_depthwise3d(
+            inp, weight, kernel, bias_tensor, stride, padding, dilation
+        )
 
     res_out = flag_gems.conv_depthwise3d(
         inp, weight, kernel, bias_tensor, stride, padding, dilation

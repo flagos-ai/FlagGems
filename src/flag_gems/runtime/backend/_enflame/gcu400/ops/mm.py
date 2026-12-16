@@ -428,7 +428,7 @@ def _launch_legacy_mm(a, b, c, M, K, N):
 
 
 def mm(a, b):
-    logger.debug("GEMS_ENFLAME MM")
+    logger.debug("GEMS_ENFLAME_GCU400 MM")
     assert a.shape[1] == b.shape[0], "incompatible dimensions"
     M, K = a.shape
     _, N = b.shape
@@ -488,7 +488,7 @@ def mm(a, b):
 
 
 def mm_out(a, b, *, out):
-    logger.debug("GEMS_ENFLAME MM_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 MM_OUT")
     assert a.shape[1] == b.shape[0], "incompatible dimensions"
     M, K = a.shape
     _, N = b.shape
@@ -667,6 +667,189 @@ _ROUTER_GEMM_CONFIGS = [
     triton.Config(
         {"BLOCK_M": 64, "BLOCK_N": 32, "BLOCK_K": 512}, num_warps=2, num_stages=2
     ),
+    triton.Config(
+        {"BLOCK_M": 16, "BLOCK_N": 16, "BLOCK_K": 2048}, num_warps=4, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 32, "BLOCK_N": 32, "BLOCK_K": 2048}, num_warps=4, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 64, "BLOCK_N": 32, "BLOCK_K": 2048}, num_warps=4, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 16, "BLOCK_N": 16, "BLOCK_K": 1024}, num_warps=4, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 1024}, num_warps=4, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 1024}, num_warps=4, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 128, "BLOCK_N": 16, "BLOCK_K": 1024}, num_warps=4, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 256, "BLOCK_N": 16, "BLOCK_K": 1024}, num_warps=4, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 64, "BLOCK_N": 16, "BLOCK_K": 2048}, num_warps=4, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 128, "BLOCK_N": 64, "BLOCK_K": 1024}, num_warps=4, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 256, "BLOCK_N": 128, "BLOCK_K": 1024}, num_warps=4, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 128, "BLOCK_N": 256, "BLOCK_K": 1024}, num_warps=4, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 64, "BLOCK_N": 16, "BLOCK_K": 2048}, num_warps=4, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 32, "BLOCK_N": 16, "BLOCK_K": 2048}, num_warps=4, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 512}, num_warps=4, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 128, "BLOCK_N": 64, "BLOCK_K": 512}, num_warps=4, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 32, "BLOCK_N": 32, "BLOCK_K": 1024}, num_warps=4, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 16, "BLOCK_N": 32, "BLOCK_K": 1024}, num_warps=2, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 32, "BLOCK_N": 64, "BLOCK_K": 512}, num_warps=2, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 16, "BLOCK_N": 64, "BLOCK_K": 1024}, num_warps=2, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 32, "BLOCK_N": 64, "BLOCK_K": 1024}, num_warps=4, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 16, "BLOCK_N": 32, "BLOCK_K": 2048}, num_warps=4, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 512}, num_warps=2, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 32, "BLOCK_N": 16, "BLOCK_K": 1024}, num_warps=2, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 64, "BLOCK_N": 16, "BLOCK_K": 1024}, num_warps=2, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 128, "BLOCK_N": 16, "BLOCK_K": 2048}, num_warps=2, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 256, "BLOCK_N": 16, "BLOCK_K": 2048}, num_warps=2, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 16, "BLOCK_N": 16, "BLOCK_K": 2048}, num_warps=2, num_stages=1
+    ),
+    triton.Config(
+        {"BLOCK_M": 256, "BLOCK_N": 128, "BLOCK_K": 512}, num_warps=4, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 256}, num_warps=4, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 256, "BLOCK_N": 64, "BLOCK_K": 512}, num_warps=4, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 16, "BLOCK_N": 64, "BLOCK_K": 2048}, num_warps=2, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 32, "BLOCK_N": 64, "BLOCK_K": 2048}, num_warps=2, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 16, "BLOCK_N": 32, "BLOCK_K": 2048}, num_warps=2, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 32, "BLOCK_N": 32, "BLOCK_K": 2048}, num_warps=2, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 256, "BLOCK_N": 128, "BLOCK_K": 128}, num_warps=2, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 128, "BLOCK_N": 256, "BLOCK_K": 128}, num_warps=4, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 256, "BLOCK_N": 64, "BLOCK_K": 1024}, num_warps=4, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 128, "BLOCK_N": 16, "BLOCK_K": 512}, num_warps=2, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 256, "BLOCK_N": 16, "BLOCK_K": 1024}, num_warps=2, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 16, "BLOCK_N": 16, "BLOCK_K": 4096}, num_warps=2, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 16, "BLOCK_N": 64, "BLOCK_K": 4096}, num_warps=2, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 32, "BLOCK_N": 64, "BLOCK_K": 4096}, num_warps=2, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 512}, num_warps=2, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 128, "BLOCK_N": 64, "BLOCK_K": 1024}, num_warps=4, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 1024}, num_warps=4, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 128, "BLOCK_N": 64, "BLOCK_K": 2048}, num_warps=4, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 256, "BLOCK_N": 64, "BLOCK_K": 1024}, num_warps=2, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 32, "BLOCK_N": 16, "BLOCK_K": 4096}, num_warps=2, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 64, "BLOCK_N": 16, "BLOCK_K": 4096}, num_warps=2, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 2048}, num_warps=4, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 2048}, num_warps=2, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 128, "BLOCK_N": 256, "BLOCK_K": 512}, num_warps=4, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 2048}, num_warps=2, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 32, "BLOCK_N": 128, "BLOCK_K": 2048}, num_warps=4, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 256, "BLOCK_N": 128, "BLOCK_K": 512}, num_warps=2, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 1024}, num_warps=2, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_K": 1024}, num_warps=2, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 128, "BLOCK_N": 128, "BLOCK_K": 512}, num_warps=1, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 128, "BLOCK_N": 64, "BLOCK_K": 512}, num_warps=2, num_stages=2
+    ),
+    triton.Config(
+        {"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 1024}, num_warps=2, num_stages=2
+    ),
 ]
 
 
@@ -708,8 +891,8 @@ def _router_gemm_heur_full_even(args):
     configs=_ROUTER_GEMM_CONFIGS,
     key=["M", "N", "K"],
     strategy=["align32", "align32", "align32"],
-    warmup=5,
-    rep=10,
+    warmup=25,
+    rep=50,
     prune_configs_by={"early_config_prune": _router_gemm_prune_configs},
 )
 @triton.heuristics(
@@ -795,7 +978,7 @@ def router_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     aten::_to_copy pair, which is bit-identical to the plain torch router
     path (bf16-rounded logits stored in fp32).
     """
-    logger.debug("GEMS_ENFLAME ROUTER_GEMM")
+    logger.debug("GEMS_ENFLAME_GCU400 ROUTER_GEMM")
     if x.stride(0) > 1 and x.stride(1) > 1:
         x = x.contiguous()
     M, K = x.shape
