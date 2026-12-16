@@ -417,7 +417,7 @@ def randint(
     requires_grad=False,
     pin_memory=None,
 ):
-    logger.debug("GEMS_ENFLAME RANDINT")
+    logger.debug("GEMS_ENFLAME_GCU400 RANDINT")
     if dtype is None:
         dtype = torch.int64
 

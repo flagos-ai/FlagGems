@@ -133,7 +133,7 @@ def _forward_config(n_elements, itemsize):
 
 
 def log_sigmoid_forward(A):
-    logger.debug("GEMS_ENFLAME LOG_SIGMOID_FORWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 LOG_SIGMOID_FORWARD")
     if not (A.is_contiguous() and A.dtype in _FLAT_DTYPES):
         # Non-contiguous / non-float inputs. The generic public
         # log_sigmoid_forward is the same flat KernelGen shape as the pre-fix
