@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import struct
 
 import torch
 import triton
@@ -30,6 +31,9 @@ logger = logging.getLogger(__name__)
 )
 @triton.jit
 def fill_scalar_func(inp, value_scalar):
+    if inp.dtype == tl.float64:
+        # Python float arguments are inferred as fp32 by the Triton launcher.
+        value_scalar = value_scalar.to(tl.int64).to(tl.float64, bitcast=True)
     return tl.full(inp.shape, value_scalar, dtype=inp.dtype)
 
 
@@ -41,11 +45,28 @@ def fill_tensor_func(inp, value):
     return value
 
 
+def _fill_scalar(input, value, out):
+    if input.dtype == torch.float64:
+        value = struct.unpack("=q", struct.pack("=d", value))[0]
+    return fill_scalar_func(input, value, out0=out)
+
+
+def _can_load_fill_value(input, value):
+    if value.ndim != 0:
+        raise RuntimeError(
+            f"fill_ only supports 0-dimension value tensor but got tensor with {value.ndim} dimensions."
+        )
+    # PrivateUse1 tensors do not report is_cuda even on Hygon. Keep the
+    # scalar conversion path for mixed dtypes; the HCU compiler does not
+    # support every direct device conversion (for example FP64 to BF16).
+    return value.device == input.device and value.dtype == input.dtype
+
+
 def fill_scalar(input, value):
     logger.debug("GEMS_HYGON FILL")
     out = torch.empty_like(input)
     with torch_device_fn.device(input.device):
-        return fill_scalar_func(input, value, out0=out)
+        return _fill_scalar(input, value, out)
 
 
 def fill_scalar_out(input, value, *, out=None):
@@ -53,18 +74,14 @@ def fill_scalar_out(input, value, *, out=None):
     if out is None:
         return fill_scalar(input, value)
     with torch_device_fn.device(input.device):
-        fill_scalar_func(input, value, out0=out)
+        _fill_scalar(input, value, out)
     return out
 
 
 def fill_tensor(input, value):
-    if not value.is_cuda:
+    if not _can_load_fill_value(input, value):
         return fill_scalar(input, value.item())
     logger.debug("GEMS_HYGON FILL")
-    if value.ndim != 0:
-        raise RuntimeError(
-            f"fill_ only supports 0-dimension value tensor but got tensor with {value.ndim} dimensions."
-        )
     out = torch.empty_like(input)
     with torch_device_fn.device(input.device):
         return fill_tensor_func(input, value, out0=out)
@@ -74,25 +91,17 @@ def fill_tensor_out(input, value, *, out=None):
     logger.debug("GEMS_HYGON FILL_TENSOR_OUT")
     if out is None:
         return fill_tensor(input, value)
-    if not value.is_cuda:
+    if not _can_load_fill_value(input, value):
         return fill_scalar_out(input, value.item(), out=out)
-    if value.ndim != 0:
-        raise RuntimeError(
-            f"fill_ only supports 0-dimension value tensor but got tensor with {value.ndim} dimensions."
-        )
     with torch_device_fn.device(input.device):
         fill_tensor_func(input, value, out0=out)
     return out
 
 
 def fill_tensor_(self, value):
-    if not value.is_cuda:
+    if not _can_load_fill_value(self, value):
         return fill_scalar_(self, value.item())
     logger.debug("GEMS_HYGON FILL_TENSOR_")
-    if value.ndim != 0:
-        raise RuntimeError(
-            f"fill_ only supports 0-dimension value tensor but got tensor with {value.ndim} dimensions."
-        )
     with torch_device_fn.device(self.device):
         fill_tensor_func(self, value, out0=self)
     return self
@@ -101,5 +110,5 @@ def fill_tensor_(self, value):
 def fill_scalar_(self, value):
     logger.debug("GEMS_HYGON FILL_SCALAR_")
     with torch_device_fn.device(self.device):
-        fill_scalar_func(self, value, out0=self)
+        _fill_scalar(self, value, self)
     return self
