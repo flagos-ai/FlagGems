@@ -493,9 +493,11 @@ def test_ldexp_backward_float_exponent(dtype):
 @pytest.mark.parametrize(
     "op_name",
     [
+        pytest.param("igamma", marks=pytest.mark.igamma),
         pytest.param("igammac", marks=pytest.mark.igammac),
         pytest.param("im2col", marks=pytest.mark.im2col),
         pytest.param("index_add", marks=pytest.mark.index_add),
+        pytest.param("kthvalue", marks=pytest.mark.kthvalue),
         pytest.param("ldexp.Tensor", marks=pytest.mark.ldexp),
         pytest.param("lgamma", marks=pytest.mark.lgamma),
         pytest.param("rad2deg", marks=pytest.mark.rad2deg),
