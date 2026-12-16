@@ -1891,7 +1891,12 @@ _FULL_CONFIG = (
         ((f"Autograd{backend_info.dispatch_key}", torch.library.fallthrough_kernel),),
     ),
     ("index_add_", index_add_),
-    ("index_copy", index_copy),
+    (
+        "index_copy",
+        index_copy,
+        None,
+        (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
+    ),
     ("index_copy_", index_copy_),
     ("index_fill.int_Scalar", index_fill),
     ("index_fill.int_Tensor", index_fill),
@@ -2998,6 +3003,22 @@ _FULL_CONFIG = (
 # not pay an extra zero-fill kernel on every torch.empty under use_gems.
 if vendor_name == "amd":
     _FULL_CONFIG = _FULL_CONFIG + (("empty.memory_format", empty),)
+
+# aten::round.decimals, aten::round.decimals_out, and aten::round_.decimals
+# default to ATen's composite scaling in the input dtype, which overflows
+# float16 and saturates XPU's native round for large magnitudes (Issue #8305).
+# Kunlunxin's round / round_out / round_ already scale in float32.
+if vendor_name == "kunlunxin":
+    _FULL_CONFIG = _FULL_CONFIG + (
+        (
+            "round.decimals",
+            round,
+            None,
+            ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+        ),
+        ("round.decimals_out", round_out),
+        ("round_.decimals", round_),
+    )
 
 # Cache mapping from function name -> list of _FULL_CONFIG entries for quick lookup
 FULL_CONFIG_BY_FUNC = {}
