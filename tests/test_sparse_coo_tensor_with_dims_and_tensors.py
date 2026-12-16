@@ -107,14 +107,18 @@ def test_sparse_coo_tensor_redispatches_to_payload_device(on_cpu):
     result = flag_gems.sparse_coo_tensor_with_dims_and_tensors(
         2, 0, [4, 4], indices, values, dtype=values.dtype
     )
-    expected = _native(2, 0, [4, 4], indices, values, values.dtype)
     assert result.device == values.device
-    if flag_gems.vendor_name == "kunlunxin":
-        # P800 torch_xmlir has no device kernel for sparse to_dense; compare
-        # the CPU same-interface dense views (device assertion above retained).
+    if flag_gems.vendor_name == "kunlunxin" or utils.TO_CPU:
+        # Compare CPU same-interface dense views: under --ref cpu the reference
+        # is built from CPU payload copies, and P800 torch_xmlir also has no
+        # device kernel for sparse to_dense. The device assertion above is
+        # retained.
+        ref_indices, ref_values = indices.cpu(), values.cpu()
+        expected = _native(2, 0, [4, 4], ref_indices, ref_values, values.dtype)
         result_dense = result.cpu().coalesce().to_dense()
-        expected_dense = expected.cpu().coalesce().to_dense()
+        expected_dense = expected.coalesce().to_dense()
     else:
+        expected = _native(2, 0, [4, 4], indices, values, values.dtype)
         result_dense = result.coalesce().to_dense()
         expected_dense = expected.coalesce().to_dense()
     utils.gems_assert_close(result_dense, expected_dense, values.dtype)
