@@ -432,17 +432,28 @@ def _run_mm(a, b, scale_a, scale_b, out, m, n, k, bias=None):
                 out, bias, m * n, n, bias is not None, BLOCK=1024
             )
         return out
+    # The column stride is irrelevant when B has only one column.
+    b_column_major = b.stride(0) == 1 and (n == 1 or b.stride(1) == k)
     small_long_k = m <= 8 and n <= 512 and 4096 < k <= 8192
+    narrow_long_k = m <= 64 and n <= 4 and 8192 < k <= 16384
     vector_dp4a = m == 1 and 512 <= n <= 16384 and 512 <= k <= 2048
     if (
-        ((1 < m <= 8 and n <= 512 and k <= 4096) or small_long_k or vector_dp4a)
+        (
+            (1 < m <= 8 and n <= 512 and k <= 4096)
+            or small_long_k
+            or narrow_long_k
+            or vector_dp4a
+        )
         and k % 4 == 0
         and a.is_contiguous()
-        and b.stride() == (1, k)
+        and b_column_major
         and a.data_ptr() % 4 == 0
         and b.data_ptr() % 4 == 0
     ):
-        if small_long_k:
+        if narrow_long_k:
+            # One output per CTA avoids underfilled AIU tiles and long-K spills.
+            r, warps = 1, 8
+        elif small_long_k:
             # Limit live DP4A values to avoid spills during long reductions.
             r, warps = (1 if m == 1 else 2), 4
         elif vector_dp4a:
@@ -472,7 +483,7 @@ def _run_mm(a, b, scale_a, scale_b, out, m, n, k, bias=None):
         and k <= 4096
         and n <= 16384
         and a.stride() == (k, 1)
-        and b.stride() == (1, k)
+        and b_column_major
     ):
         length = max(m, n)
         with torch_device_fn.device(a.device):
@@ -500,7 +511,7 @@ def _run_mm(a, b, scale_a, scale_b, out, m, n, k, bias=None):
         and 1024 <= k <= 4096
         and k % 4 == 0
         and a.is_contiguous()
-        and b.stride() == (1, k)
+        and b_column_major
         and a.data_ptr() % 4 == 0
         and b.data_ptr() % 4 == 0
     ):
