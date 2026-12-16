@@ -144,3 +144,42 @@ def test_accuracy_log_softmax_backward_out(shape, dtype, dim):
     res_in_grad = torch.empty(shape, dtype=dtype, device=flag_gems.device)
     flag_gems.log_softmax_backward_out(res_grad, res_out, dim, dtype, out=res_in_grad)
     utils.gems_assert_close(res_in_grad, ref_in_grad, dtype, reduce_dim=shape[dim])
+
+
+@pytest.mark.log_softmax_out
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_log_softmax_out_non_contiguous(dtype):
+    torch.manual_seed(42)
+    inp = torch.randn((4, 8), dtype=dtype, device=flag_gems.device).t()
+    ref_out = torch._log_softmax(
+        utils.to_reference(inp, True), dim=-1, half_to_float=False
+    )
+    res_out = torch.empty((4, 8), dtype=dtype, device=flag_gems.device).t()
+    assert not res_out.is_contiguous()
+    flag_gems.log_softmax_out(inp, -1, out=res_out)
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.log_softmax_backward_data
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_log_softmax_backward_non_contiguous(dtype):
+    torch.manual_seed(42)
+    out = torch.randn((4, 8), dtype=dtype, device=flag_gems.device).t()
+    grad = torch.randn_like(out)
+    ref_in_grad = torch._log_softmax_backward_data(grad, out, -1, out.dtype)
+    res_in_grad = flag_gems.log_softmax_backward(grad, out, -1, dtype)
+    utils.gems_assert_close(res_in_grad, ref_in_grad, dtype, reduce_dim=out.shape[-1])
+
+
+@pytest.mark.log_softmax_backward_out
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_log_softmax_backward_out_non_contiguous(dtype):
+    torch.manual_seed(42)
+    out = torch.randn((4, 8), dtype=dtype, device=flag_gems.device).t()
+    grad = torch.randn_like(out)
+    ref_in_grad = torch.empty(out.shape, dtype=out.dtype, device=flag_gems.device)
+    torch._log_softmax_backward_data(grad, out, -1, out.dtype, out=ref_in_grad)
+    res_in_grad = torch.empty((4, 8), dtype=dtype, device=flag_gems.device).t()
+    assert not res_in_grad.is_contiguous()
+    flag_gems.log_softmax_backward_out(grad, out, -1, dtype, out=res_in_grad)
+    utils.gems_assert_close(res_in_grad, ref_in_grad, dtype, reduce_dim=out.shape[-1])

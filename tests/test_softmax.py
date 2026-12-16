@@ -373,3 +373,54 @@ def test_softmax_backward_out_and_strided_grad(dtype):
     )
     assert result.data_ptr() == out.data_ptr()
     utils.gems_assert_close(result, ref, dtype, reduce_dim=shape[1], equal_nan=True)
+
+
+@pytest.mark.softmax
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_softmax_non_contiguous_input(dtype):
+    torch.manual_seed(42)
+    inp = torch.randn((4, 8), dtype=dtype, device=flag_gems.device).t()
+    assert not inp.is_contiguous()
+    ref_out = torch.nn.functional.softmax(utils.to_reference(inp, True), dim=-1)
+    res_out = flag_gems.softmax(inp, -1)
+    utils.gems_assert_close(res_out, ref_out, dtype)
+    assert res_out.is_contiguous()
+
+
+@pytest.mark.softmax_out
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_softmax_out_non_contiguous(dtype):
+    torch.manual_seed(42)
+    inp = torch.randn((4, 8), dtype=dtype, device=flag_gems.device).t()
+    ref_out = torch.nn.functional.softmax(utils.to_reference(inp, True), dim=-1)
+    res_out = torch.empty((4, 8), dtype=dtype, device=flag_gems.device).t()
+    assert not res_out.is_contiguous()
+    flag_gems.softmax_out(inp, -1, False, out=res_out)
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.softmax_backward
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_softmax_backward_non_contiguous(dtype):
+    torch.manual_seed(42)
+    out = torch.randn((4, 8), dtype=dtype, device=flag_gems.device).t()
+    grad = torch.randn_like(out)
+    ref_in_grad = torch.ops.aten._softmax_backward_data(grad, out, -1, out.dtype)
+    res_in_grad = flag_gems.softmax_backward(grad, out, -1, dtype)
+    utils.gems_assert_close(res_in_grad, ref_in_grad, dtype, reduce_dim=out.shape[-1])
+
+
+@pytest.mark.softmax_backward_out
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_softmax_backward_out_non_contiguous(dtype):
+    torch.manual_seed(42)
+    out = torch.randn((4, 8), dtype=dtype, device=flag_gems.device).t()
+    grad = torch.randn_like(out)
+    ref_in_grad = torch.empty(out.shape, dtype=out.dtype, device=flag_gems.device)
+    torch.ops.aten._softmax_backward_data.out(
+        grad, out, -1, out.dtype, grad_input=ref_in_grad
+    )
+    res_in_grad = torch.empty((4, 8), dtype=dtype, device=flag_gems.device).t()
+    assert not res_in_grad.is_contiguous()
+    flag_gems.softmax_backward_out(grad, out, -1, dtype, grad_input=res_in_grad)
+    utils.gems_assert_close(res_in_grad, ref_in_grad, dtype, reduce_dim=out.shape[-1])

@@ -343,13 +343,19 @@ def softmax_out(self, dim, half_to_float=False, *, out):
         out.resize_(self.shape)
     K = self.numel() // M // N
 
+    kernel_out = out
+    if not out.is_contiguous():
+        kernel_out = torch.empty_like(out, memory_format=torch.contiguous_format)
+
     with torch_device_fn.device(self.device):
         if K > 1:
             grid = lambda meta: (M, triton.cdiv(K, meta["TILE_K"]), 1)
-            softmax_kernel_non_inner[grid](out, self, M, N, K)
+            softmax_kernel_non_inner[grid](kernel_out, self, M, N, K)
         else:
             grid = (M, 1, 1)
-            softmax_kernel_inner[grid](out, self, M, N)
+            softmax_kernel_inner[grid](kernel_out, self, M, N)
+    if kernel_out is not out:
+        out.copy_(kernel_out)
     return out
 
 
@@ -363,8 +369,11 @@ def softmax_backward(grad_output, output, dim, input_dtype):
     for i in range(dim):
         M *= output.shape[i]
 
+    output = output.contiguous()
     grad_output = grad_output.contiguous()
-    in_grad = torch.empty_like(output, dtype=input_dtype)
+    in_grad = torch.empty_like(
+        output, dtype=input_dtype, memory_format=torch.contiguous_format
+    )
     if output.numel() == 0:
         return in_grad
     K = output.numel() // M // N
@@ -391,6 +400,7 @@ def softmax_backward_out(grad_output, output, dim, input_dtype, *, grad_input):
     for i in range(dim):
         M *= output.shape[i]
 
+    output = output.contiguous()
     grad_output = grad_output.contiguous()
     if tuple(grad_input.shape) != tuple(output.shape):
         grad_input.resize_(output.shape)
@@ -398,13 +408,23 @@ def softmax_backward_out(grad_output, output, dim, input_dtype, *, grad_input):
         return grad_input
     K = output.numel() // M // N
 
+    kernel_grad_input = grad_input
+    if not grad_input.is_contiguous():
+        kernel_grad_input = torch.empty_like(
+            grad_input, memory_format=torch.contiguous_format
+        )
+
     with torch_device_fn.device(grad_input.device):
         if K > 1:
             grid = lambda meta: (M, triton.cdiv(K, meta["TILE_K"]), 1)
             softmax_backward_kernel_non_inner[grid](
-                output, grad_output, grad_input, M, N, K
+                output, grad_output, kernel_grad_input, M, N, K
             )
         else:
             grid = lambda meta: (triton.cdiv(M, meta["TILE_M"]), 1, 1)
-            softmax_backward_kernel_inner[grid](output, grad_output, grad_input, M, N)
+            softmax_backward_kernel_inner[grid](
+                output, grad_output, kernel_grad_input, M, N
+            )
+    if kernel_grad_input is not grad_input:
+        grad_input.copy_(kernel_grad_input)
     return grad_input
