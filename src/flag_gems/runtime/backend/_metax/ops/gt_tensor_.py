@@ -14,12 +14,14 @@
 
 import logging
 
+import torch
 import triton
 import triton.language as tl
 
 logger = logging.getLogger(__name__)
 
 
+@triton.jit
 def _gt_inplace_kernel(a_ptr, b_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     pid = tl.program_id(0).to(tl.int64)
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -35,6 +37,19 @@ def gt_tensor_(A, B):
     n_elements = A.numel()
     if n_elements == 0:
         return A
+    # The flat kernel assumes two contiguous operands of the same shape. A
+    # broadcast, strided, autograd-tracked or fp8 comparison needs the generic
+    # pointwise path (which also raises the expected fp8 NotImplementedError).
+    if (
+        tuple(A.shape) != tuple(B.shape)
+        or not A.is_contiguous()
+        or not B.is_contiguous()
+        or A.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+        or (torch.is_grad_enabled() and (A.requires_grad or B.requires_grad))
+    ):
+        from flag_gems.ops.gt import gt_tensor_ as generic_gt_tensor_
+
+        return generic_gt_tensor_(A, B)
     grid = (triton.cdiv(n_elements, 1024),)
     _gt_inplace_kernel[grid](A, B, n_elements, BLOCK_SIZE=1024)
     return A
