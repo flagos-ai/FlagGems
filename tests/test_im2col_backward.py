@@ -57,3 +57,25 @@ def test_im2col_backward(shape, dtype, kernel_size, dilation, padding, stride):
         stride,
     )
     utils.gems_assert_close(res_direct, ref_dx, dtype)
+
+
+@pytest.mark.im2col_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "spacemit", reason="SpacemiT kernel")
+@pytest.mark.parametrize("shape,dilation", [((19, 27, 4, 5), 1), ((1, 3, 7, 1), 2)])
+def test_im2col_backward_spacemit_boundaries(shape, dilation):
+    # 513 batch/channel pairs exceed the grid limit. A single column needs
+    # masked loads even when a row contains only one value.
+    n, _, h, w = shape
+    x = torch.ones(shape, device=flag_gems.device, requires_grad=True)
+    args = (3, dilation, dilation, 1)
+    y = flag_gems.im2col(x, *args)
+    grad = torch.arange(y.numel(), dtype=x.dtype, device=x.device)
+    grad = grad.view(n, h * w, -1).transpose(1, 2).requires_grad_()
+    (dx,) = torch.autograd.grad(y, x, grad, create_graph=True)
+    expected = torch.nn.functional.fold(grad, (h, w), *args)
+    utils.gems_assert_equal(dx, expected)
+    direct = flag_gems.ops.im2col_backward(grad, (h, w), *args)
+    utils.gems_assert_equal(direct, expected)
+
+    (dgrad,) = torch.autograd.grad(dx, grad, x.detach())
+    utils.gems_assert_equal(dgrad, torch.nn.functional.unfold(x.detach(), *args))
