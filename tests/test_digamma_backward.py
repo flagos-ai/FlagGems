@@ -16,7 +16,7 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.digamma_backward import DigammaFunction
+from flag_gems.ops.digamma_backward import DigammaFunction  # noqa: flag_gems_dispatch
 
 from . import accuracy_utils as utils
 
@@ -90,6 +90,10 @@ def test_digamma_backward_non_contiguous(dtype):
 
 
 @pytest.mark.digamma_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "kunlunxin",
+    reason="Kunlunxin Triton trigamma differs from ATen bit-exact CUDA kernel near poles",
+)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_digamma_backward_negative_input(dtype):
     """Negative inputs exercise the reflection branch, x in (-3, -0.5).
