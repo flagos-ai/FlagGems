@@ -225,6 +225,7 @@ class _CholeskyExBackward(torch.autograd.Function):
 
 
 def linalg_cholesky_ex(self, upper=False, check_errors=False):
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_CHOLESKY_EX")
     if torch.is_grad_enabled() and self.requires_grad and self.is_floating_point():
         return _CholeskyExBackward.apply(self, bool(upper), bool(check_errors))
     return _linalg_cholesky_ex_forward(self, upper=upper, check_errors=check_errors)

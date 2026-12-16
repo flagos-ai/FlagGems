@@ -271,7 +271,7 @@ def complex_backward(
         own real dtype.  The two results are independent allocations -- they do
         not share storage with each other or with ``grad_output``.
     """
-    logger.debug("GEMS_ENFLAME COMPLEX_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 COMPLEX_BACKWARD")
     if not grad_output.is_complex():
         raise TypeError(
             f"complex_backward expects a complex upstream gradient, got "
