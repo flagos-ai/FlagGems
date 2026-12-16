@@ -19,7 +19,6 @@ import logging
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra import libdevice
 
 from flag_gems.runtime import torch_device_fn
 

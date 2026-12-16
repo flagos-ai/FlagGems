@@ -399,3 +399,4 @@ tests/test_special_shifted_chebyshev_polynomial_v.py  # Out-of-range tensor case
 tests/test_triangular_solve.py  # Ascend triangular_solve autograd broadcast failure
 tests/test_triangular_solve_backward.py  # Ascend triangular_solve backward/transpose accuracy failures
 tests/test_unsafe_masked_index_put_accumulate_backward.py  # Ascend masked index_put_accumulate backward stream/hook failure
+tests/test_polygamma_backward.py  # Ascend polygamma forward drops autograd graph; test also requires fp64 logspace unsupported on NPU
