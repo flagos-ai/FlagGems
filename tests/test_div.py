@@ -761,7 +761,10 @@ def test_div_tensor_low_precision(shape, dtype):
             .clamp(-4, 4)
             .to(dtype)
         )
-        inp2 = torch.where(inp2 == 0, 1, inp2)
+        # Test for zero after FP8 rounding. Some backends lack FP8 where;
+        # selection in FP32 preserves every nonzero value in this finite input.
+        denominator = inp2.float()
+        inp2 = torch.where(denominator == 0, 1.0, denominator).to(dtype)
         ref_inp1 = utils.to_reference(inp1.float())
         ref_inp2 = utils.to_reference(inp2.float())
 
