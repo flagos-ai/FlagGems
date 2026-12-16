@@ -24,6 +24,25 @@ from flag_gems.utils.codegen_config_utils import get_codegen_config
 from flag_gems.utils.shape_utils import MemOverlap, has_internal_overlapping
 
 logger = logging.getLogger(__name__)
+_FP8_UNIT = {torch.float8_e4m3fn: 0x38, torch.float8_e5m2: 0x3C}
+
+
+@triton.jit
+def _fp8_sign(
+    value, unit: tl.constexpr, neg_input: tl.constexpr, neg_output: tl.constexpr
+):
+    # Both encodings have one sign bit. The FP32 relay maps zero and
+    # NaN to +0, and all other values (including E5M2 infinities) to ±1.
+    largest: tl.constexpr = 0x7E if unit == 0x38 else 0x7C
+    bits = value.to(tl.int32)
+    magnitude = bits & 0x7F
+    sign = bits & 0x80
+    if neg_input:
+        sign ^= 0x80
+    encoded = tl.where((magnitude > 0) & (magnitude <= largest), sign | unit, 0)
+    if neg_output:
+        encoded ^= 0x80
+    return encoded.to(tl.uint8)
 
 
 @triton.jit
@@ -417,6 +436,7 @@ def _sgn_strided(
     conj_output: tl.constexpr,
     copy: tl.constexpr,
     fp64_bits: tl.constexpr,
+    fp8_unit: tl.constexpr,
 ):
     lanes = tl.arange(0, block)
     packed: tl.constexpr = complex_input and metadata is None
@@ -488,7 +508,9 @@ def _sgn_strided(
                 tl.store(out + 2 * dst + 1, imag, valid)
         else:
             value = tl.load(x + src, valid, other=0)
-            if not copy:
+            if fp8_unit and not copy:
+                value = _fp8_sign(value, fp8_unit, neg_input, neg_output)
+            elif not copy:
                 value = _real_sign(value, neg_input, neg_output, fp64_bits=fp64_bits)
             tl.store(out + dst, value, valid)
 
@@ -585,12 +607,17 @@ def _physical_components(tensor):
     return _binary64_storage(torch.view_as_real(tensor))
 
 
+def _storage_view(tensor, dtype):
+    # Keep a real Tensor for profiler shape queries. The kernel handles the sign bit.
+    if tensor.is_neg():
+        tensor = torch._neg_view(tensor)
+    return tensor.view(dtype)
+
+
 def _binary64_storage(tensor):
-    return (
-        triton.reinterpret(tensor, tl.int64)
-        if tensor.dtype == torch.float64
-        else tensor
-    )
+    if tensor.dtype == torch.float64:
+        return _storage_view(tensor, torch.int64)
+    return tensor
 
 
 def _launch_strided(x, out, logical_out, cores, *, copy=False):
@@ -657,9 +684,16 @@ def _launch_strided(x, out, logical_out, cores, *, copy=False):
             dtype=torch.int64 if wide else torch.int32,
             device=x.device,
         )
+    fp8_unit = _FP8_UNIT.get(x.dtype, 0)
+
+    def storage(tensor):
+        if fp8_unit:
+            return _storage_view(tensor, torch.uint8)
+        return _physical_components(tensor) if is_complex else _binary64_storage(tensor)
+
     _sgn_strided[(min(cores, tiles),)](
-        _physical_components(x) if is_complex else _binary64_storage(x),
-        _physical_components(out) if is_complex else _binary64_storage(out),
+        storage(x),
+        storage(out),
         None if by_row else n,
         tiles,
         metadata,
@@ -683,6 +717,7 @@ def _launch_strided(x, out, logical_out, cores, *, copy=False):
         logical_out.is_conj(),
         copy,
         x.dtype == torch.float64,
+        fp8_unit,
         enable_fp_fusion=x.dtype != torch.complex128,
     )
 
@@ -728,7 +763,7 @@ def _write_sign(x, out, resize_alias):
     with torch_device_fn.device(x.device):
         props = torch_device_fn.get_device_properties(x.device)
         cores = min(get_codegen_config().max_grid_size[0], props.vector_core_num)
-        if flat and not temp and not x.is_complex():
+        if flat and not temp and not x.is_complex() and x.dtype not in _FP8_UNIT:
             width = x.element_size()
             # Amortize launch overhead with at least one 4 KiB transfer per
             # worker. Larger tiles stay within the live UB budget, including

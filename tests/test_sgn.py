@@ -170,6 +170,30 @@ def test_sgn__low_precision(shape, dtype):
     assert res_out is inp
 
 
+def _fp8_inputs(shape, dtype):
+    samples = torch.randn(shape, dtype=torch.float32, device=flag_gems.device).clamp(
+        -3, 3
+    )
+    if flag_gems.vendor_name == "ascend":
+        # 910B supports FP8 storage, but its Copy cannot cast FP32 to FP8.
+        # Quantize the same samples on CPU, and transfer the exact bytes.
+        quantized = samples.cpu().to(dtype)
+        encoded = quantized.view(torch.uint8)
+        inp = encoded.to(samples.device).view(dtype)
+        utils.gems_assert_equal(inp.view(torch.uint8).cpu(), encoded)
+        return inp, utils.to_reference(quantized.float())
+    inp = samples.to(dtype)
+    return inp, utils.to_reference(inp.float())
+
+
+def _assert_fp8(result, ref):
+    if flag_gems.vendor_name == "ascend":
+        actual = result.view(torch.uint8).cpu()
+        utils.gems_assert_equal(actual, ref.view(torch.uint8))
+        result = actual.view(result.dtype)
+    utils.gems_assert_equal(result.float(), ref.float())
+
+
 @pytest.mark.sgn_
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
@@ -177,19 +201,15 @@ def test_sgn__fp8(shape, dtype):
     # Native CUDA sgn_ is not implemented for fp8 (sign_cuda rejects it);
     # FlagGems keeps the in-place fp8 path working, so the reference runs
     # through float32 and quantizes to the self dtype.
-    inp = (
-        torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
-        .clamp(-3, 3)
-        .to(dtype)
-    )
-    ref_inp = utils.to_reference(inp.float()).clone()
+    inp, ref = _fp8_inputs(shape, dtype)
+    ref_inp = ref.clone()
     ref_out = ref_inp.sgn_().to(dtype)
 
     res_out = flag_gems.sgn_(inp)
 
     assert res_out.dtype == dtype
     assert res_out is inp
-    utils.gems_assert_equal(res_out.float(), ref_out.float())
+    _assert_fp8(res_out, ref_out)
 
 
 @pytest.mark.sgn
@@ -215,33 +235,25 @@ def test_sgn_fp8(shape, dtype):
     # Native CUDA sgn is not implemented for fp8 (sign_cuda rejects it);
     # FlagGems computes the sign in float32 and stores back to fp8, so the
     # reference runs through float32 and quantizes to the fp8 dtype.
-    inp = (
-        torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
-        .clamp(-3, 3)
-        .to(dtype)
-    )
-    ref_out = torch.sgn(utils.to_reference(inp.float())).to(dtype)
+    inp, ref = _fp8_inputs(shape, dtype)
+    ref_out = torch.sgn(ref).to(dtype)
     res_out = flag_gems.sgn(inp)
 
     assert res_out.dtype == dtype
-    utils.gems_assert_equal(res_out.float(), ref_out.float())
+    _assert_fp8(res_out, ref_out)
 
 
 @pytest.mark.sgn_out
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
 def test_sgn_out_fp8(shape, dtype):
-    inp = (
-        torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
-        .clamp(-3, 3)
-        .to(dtype)
-    )
+    inp, ref = _fp8_inputs(shape, dtype)
     out = torch.empty_like(inp)
-    ref_out = torch.sgn(utils.to_reference(inp.float())).to(dtype)
+    ref_out = torch.sgn(ref).to(dtype)
     flag_gems.sgn_out(inp, out=out)
 
     assert out.dtype == dtype
-    utils.gems_assert_equal(out.float(), ref_out.float())
+    _assert_fp8(out, ref_out)
 
 
 @pytest.mark.sgn
@@ -760,3 +772,29 @@ def test_sgn_registered_complex_views(dtype, negative, conjugate):
     if conjugate:
         x, expected = x.conj(), expected.conj()
     utils.gems_assert_close(physical(x), expected.resolve_conj(), dtype, atol=atol)
+
+
+@pytest.mark.sgn
+@pytest.mark.sgn_
+@pytest.mark.sgn_out
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="NPU FP8 storage")
+@pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
+def test_sgn_fp8_encodings(dtype):
+    values = torch.arange(256, dtype=torch.uint8)
+    ref = torch.sgn(values.view(dtype).float()).to(dtype)
+    storage = torch.full((256, 3), 17, dtype=torch.uint8)
+    storage[:, 1] = values
+    raw = storage.to(flag_gems.device)
+    x = raw[:, 1].view(dtype)
+    output = torch.full_like(raw, 17)
+    out = output[:, 1].view(dtype)
+    version = x._version
+    dest_version = out._version
+    _assert_fp8(flag_gems.sgn(x), ref)
+    assert flag_gems.sgn_out(x, out=out) is out
+    assert out._version == dest_version + 1 and x._version == version
+    utils.gems_assert_equal(raw.cpu(), storage)
+    assert flag_gems.sgn_(x) is x and x._version == version + 1
+    storage[:, 1] = ref.view(torch.uint8)
+    utils.gems_assert_equal(output.cpu(), storage)
+    utils.gems_assert_equal(raw.cpu(), storage)
