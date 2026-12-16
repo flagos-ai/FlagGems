@@ -52,7 +52,7 @@ def test_subtract_float_alpha_rejected(dtype):
     )
     with pytest.raises(
         RuntimeError,
-        match="For integral input tensors, alpha must be an integer",
+        match="For integral input tensors, argument alpha must not be a floating point number",
     ):
         flag_gems.subtract(inp1, inp2, alpha=0.5)
 
@@ -66,7 +66,7 @@ def test_subtract__float_alpha_rejected(dtype):
     )
     with pytest.raises(
         RuntimeError,
-        match="For integral input tensors, alpha must be an integer",
+        match="For integral input tensors, argument alpha must not be a floating point number",
     ):
         flag_gems.subtract_(inp1, 2, alpha=0.5)
 
