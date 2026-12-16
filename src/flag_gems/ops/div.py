@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as runtime_device
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.pointwise_dynamic import ComplexMode
 from flag_gems.utils.scalar_promotion import (
@@ -32,6 +33,8 @@ from flag_gems.utils.scalar_promotion import (
 from flag_gems.utils.triton_lang_extension import div_rn, fmod, trunc
 
 logger = logging.getLogger(__name__)
+
+_NVIDIA_TRUE_DIV_RN = tl.constexpr(runtime_device.vendor_name == "nvidia")
 
 
 @pointwise_dynamic(
@@ -186,6 +189,10 @@ def real_divide_value(
     x = cast_operand(x, DTYPE, X_BITS)
     y = cast_operand(y, DTYPE, Y_BITS)
     if MODE == 0:
+        # On NVIDIA the libdevice wrapper can flush subnormals to zero.
+        # Triton's FP32 intrinsic preserves both subnormals and RN rounding.
+        if _NVIDIA_TRUE_DIV_RN and DTYPE == tl.float32:
+            return tl.math.div_rn(x, y)
         return div_rn(x, y)
     elif MODE == 1:
         if DTYPE.is_int():

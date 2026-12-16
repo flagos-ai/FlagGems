@@ -39,6 +39,24 @@ def test_div_tensor_tensor(shape, dtype):
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
 
+@pytest.mark.div_tensor
+@pytest.mark.div_scalar
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia", reason="NVIDIA FP32 division code generation"
+)
+@pytest.mark.parametrize(
+    "dtype", [d for d in utils.FLOAT_DTYPES if d in (torch.float32, torch.bfloat16)]
+)
+def test_true_divide_preserves_subnormals(dtype):
+    tiny = torch.finfo(dtype).tiny
+    x = torch.tensor([tiny, -tiny, 1.0, -1.0], device=flag_gems.device, dtype=dtype)
+    y = torch.tensor([2.0, 2.0, 3.0, 3.0], device=flag_gems.device, dtype=dtype)
+    ref_x = utils.to_reference(x)
+    ref_y = utils.to_reference(y)
+    utils.gems_assert_equal(flag_gems.true_divide(x, y), torch.div(ref_x, ref_y))
+    utils.gems_assert_equal(flag_gems.true_divide(x, 2.0), torch.div(ref_x, 2.0))
+
+
 # div_.Tensor with true_divide_
 @pytest.mark.div_tensor_
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
