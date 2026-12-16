@@ -1843,6 +1843,7 @@ from flag_gems.ops.threshold_ import threshold_
 from flag_gems.ops.tile import tile
 from flag_gems.ops.to import to_copy
 from flag_gems.ops.to_dense_backward import to_dense_backward
+from flag_gems.ops.to_sparse_backward import to_sparse_backward
 from flag_gems.ops.to_sparse_semi_structured import to_sparse_semi_structured
 from flag_gems.ops.topk import topk
 from flag_gems.ops.topk_backward import topk_backward
@@ -3717,6 +3718,7 @@ __all__ = [
     "tile",
     "to_copy",
     "to_dense_backward",
+    "to_sparse_backward",
     "to_sparse_semi_structured",
     "topk",
     "topk_backward",
