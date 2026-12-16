@@ -16,7 +16,7 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.digamma_backward import DigammaFunction
+from flag_gems.ops.digamma_backward import DigammaFunction  # noqa: flag_gems_dispatch
 
 from . import accuracy_utils as utils
 
