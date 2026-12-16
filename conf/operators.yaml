@@ -10173,6 +10173,17 @@ ops:
   - LinearAlg
   stages:
   - alpha: '5.5'
+- id: geqrf_backward
+  description: First-order real packed Householder QR adjoint in Triton.
+    This extends geqrf, whose native ATen derivative is not implemented.
+  for:
+  - geqrf
+  labels:
+  - aten
+  kind:
+  - LinearAlg
+  stages:
+  - alpha: '5.6'
 - id: ger
   description: 'Outer product of two 1-D tensors: out[i, j] = self[i] * vec2[j].
 
@@ -17477,6 +17488,18 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: pdist_forward_backward
+  description: The backward computation of `pdist()`, exercised through the
+    autograd of the forward operator.
+  for:
+  - pdist
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - beta: '5.6'
 - id: permute_copy
   description: Creates and returns a copy of x with permuted dimensions.
   for:
@@ -20858,10 +20881,12 @@ ops:
   labels:
   - aten
   - nn.functional
+  - KernelGen
   kind:
   - Reduction
   stages:
   - stable: '3.0'
+  - beta: '5.5.0'
 - id: softmax_backward_data
   description: Alias entry named after the aten symbol `_softmax_backward_data`; the
     backward version of `softmax()` (same semantics as the `softmax_backward` entry).
