@@ -312,6 +312,11 @@ def test_pdist_backward_grad_fn_attribution():
 @pytest.mark.pdist_forward_backward
 def test_pdist_backward_single_kernel():
     """One Triton launch per backward call, with no ATen fallback kernels."""
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame GCU profiler reports device_time_total==0 for every event, "
+            "so the single-kernel launch count cannot be observed"
+        )
     from torch.profiler import ProfilerActivity, profile
 
     inp = torch.randn((128, 256), dtype=torch.float32, device=flag_gems.device)
