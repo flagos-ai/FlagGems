@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -106,6 +110,7 @@ def _tri(v, dflt):
 def max_pool3d_with_indices_backward(
     grad_output, self, kernel_size, stride, padding, dilation, ceil_mode, indices
 ):
+    logger.debug("GEMS_ILUVATAR MAX_POOL3D_WITH_INDICES_BACKWARD")
     n_planes = self.shape[0] * self.shape[1]
     G_plane = grad_output.shape[2] * grad_output.shape[3] * grad_output.shape[4]
     DHW = self.shape[2] * self.shape[3] * self.shape[4]
