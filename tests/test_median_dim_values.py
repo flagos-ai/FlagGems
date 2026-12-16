@@ -39,18 +39,16 @@ def _selected_along_dim(inp, dim, indices, keepdim):
         torch.uint8,
     ):
         # KLX int16/uint8 gather is unavailable; this is only a post-candidate
-        # selected-value observation, not a replacement median operation.
+        # selected-value observation on CPU, after checking original metadata.
         assert indices.device == inp.device
         assert indices.dtype == torch.int64
         host_inp, host_idx = inp.detach().cpu(), idx.detach().cpu()
         assert host_inp.dtype == inp.dtype and host_inp.shape == inp.shape
         assert host_idx.dtype == idx.dtype and host_idx.shape == idx.shape
-        host_picked = torch.gather(host_inp, dim, host_idx)
-        picked = host_picked.to(inp.device)
+        picked = torch.gather(host_inp, dim, host_idx)
         assert picked.dtype == inp.dtype and picked.shape == idx.shape
-        assert picked.device == inp.device
     else:
-        picked = torch.gather(inp, dim, idx)
+        picked = torch.gather(inp.cpu(), dim, idx.cpu())
     return picked if keepdim else picked.squeeze(dim)
 
 
@@ -82,15 +80,20 @@ def _call_median_dim_values(inp, dim, keepdim, equal_nan=False, exact_indices=Tr
     # The wrapper must fill and hand back the caller's buffers.
     assert result.values is values
     assert result.indices is indices
+    assert result.values.device == inp.device and result.values.dtype == inp.dtype
+    assert result.indices.device == inp.device and result.indices.dtype == torch.int64
+    assert result.values.shape == result.indices.shape
+    assert result.values.shape == ref_result.values.shape
+    assert result.indices.shape == ref_result.indices.shape
     utils.gems_assert_equal(result.values, ref_result.values, equal_nan=equal_nan)
     utils.gems_assert_equal(values, ref_values, equal_nan=equal_nan)
 
-    # Whatever index comes back has to point at the median it reports.  Both
-    # sides live on the accelerator, so move them to the reference device
-    # first: gems_assert_equal expects `ref` to be there when --ref=cpu is used.
-    utils.gems_assert_equal(
-        utils.to_reference(_selected_along_dim(inp, dim, result.indices, keepdim)),
-        utils.to_reference(result.values),
+    # Observe that each index selects its reported value on CPU, after checking
+    # the original target metadata above. This also covers backends whose
+    # gather implementation does not accept the input dtype.
+    flag_gems.testing.assert_equal(
+        _selected_along_dim(inp, dim, result.indices, keepdim),
+        result.values.cpu(),
         equal_nan=equal_nan,
     )
     if exact_indices:
@@ -102,17 +105,67 @@ def _call_median_dim_values(inp, dim, keepdim, equal_nan=False, exact_indices=Tr
 @pytest.mark.parametrize("keepdim", KEEPDIM)
 @pytest.mark.parametrize("dim", [0, -1])
 @pytest.mark.parametrize(
-    "dtype", utils.FLOAT_DTYPES + utils.ALL_INT_DTYPES + utils.BYTE_INT_DTYPES
+    "dtype", utils.FLOAT_DTYPES + utils.ALL_INT_DTYPES + utils.BYTE_DTYPES
 )
 def test_median_dim_values(dim, keepdim, dtype):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "aten::median.dim_values has no usable GCU kernel; the device-side "
+            "native reference aborts the process (SIGABRT)"
+        )
     inp = _unique_input((9, 7), dim, dtype)
     _call_median_dim_values(inp, dim, keepdim)
+
+
+# The shape/dim/value-range sweep. Reduction widths stay inside the limits the
+# Triton selection paths implement for every dtype; outer ranks cover 1-5 D
+# model-like layouts. Range inputs collide heavily on narrow int dtypes, so
+# indices are only checked to select the values they claim.
+MEDIAN_DIM_VALUES_SHAPES = [
+    ((1,), 0),
+    ((256,), 0),
+    ((1024, 1024), 0),
+    ((20, 320, 15), 1),
+    ((16, 128, 64, 60), 2),
+    ((16, 7, 57, 32, 29), -1),
+]
+
+
+@pytest.mark.median_dim_values
+@pytest.mark.parametrize("keepdim", KEEPDIM)
+@pytest.mark.parametrize(
+    "dtype", utils.FLOAT_DTYPES + utils.ALL_INT_DTYPES + utils.BYTE_DTYPES
+)
+@pytest.mark.parametrize("shape, dim", MEDIAN_DIM_VALUES_SHAPES)
+@pytest.mark.parametrize("value_range", utils.VALUE_RANGES)
+def test_median_dim_values_range_sweep(shape, dim, keepdim, dtype, value_range):
+    torch.manual_seed(0)
+    inp = utils.make_range_input(shape, dtype, value_range)
+    _call_median_dim_values(inp, dim, keepdim, exact_indices=False)
+
+
+@pytest.mark.median_dim_values
+@pytest.mark.parametrize("keepdim", KEEPDIM)
+@pytest.mark.parametrize(
+    "dtype", utils.FLOAT_DTYPES + utils.ALL_INT_DTYPES + utils.BYTE_DTYPES
+)
+def test_median_dim_values_negative_dim_sweep(keepdim, dtype):
+    """Every negative dim index of a 3D tensor must fill the out buffers."""
+    torch.manual_seed(0)
+    inp = utils.make_range_input((20, 320, 15), dtype, (-1, 1))
+    for dim in (-1, -2, -3):
+        _call_median_dim_values(inp, dim, keepdim, exact_indices=False)
 
 
 @pytest.mark.median_dim_values
 @pytest.mark.parametrize("keepdim", KEEPDIM)
 @pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES)
 def test_median_dim_values_keepdim_shapes(keepdim, dtype):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "aten::median.dim_values has no usable GCU kernel; the device-side "
+            "native reference aborts the process (SIGABRT)"
+        )
     inp = _unique_input((9, 7), 1, dtype)
     result = _call_median_dim_values(inp, 1, keepdim)
 
@@ -127,6 +180,11 @@ def test_median_dim_values_ties(keepdim):
     """Integer inputs collide often.  ATen does not pin which of several equal
     elements the index refers to, so only the reported values are compared
     exactly; the index is checked to select the value it claims."""
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "aten::median.dim_values has no usable GCU kernel; the device-side "
+            "native reference aborts the process (SIGABRT)"
+        )
     inp = torch.randint(0, 6, (5, 9), device=flag_gems.device).to(torch.int32)
     _call_median_dim_values(inp, 1, keepdim, exact_indices=False)
 
@@ -136,6 +194,11 @@ def test_median_dim_values_ties(keepdim):
 def test_median_dim_values_strided_nonlast_reduction(keepdim):
     """Reducing dim 0 of a (384, 7) tensor exercises the strided input path,
     where the reduction axis is not the innermost one."""
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "aten::median.dim_values has no usable GCU kernel; the device-side "
+            "native reference aborts the process (SIGABRT)"
+        )
     inp = _unique_input((384, 7), 0, torch.float32)
     _call_median_dim_values(inp, 0, keepdim)
 
