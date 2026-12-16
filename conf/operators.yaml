@@ -1336,7 +1336,7 @@ ops:
   kind:
   - BLAS
   stages:
-  - alpha: '5.5'
+  - alpha: '5.6'
 - id: adjoint
   description: 'Returns the conjugate transpose view of a tensor: out[..., j, i] =
     conj(self[..., i, j]).
@@ -1685,7 +1685,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: '5.5'
+  - alpha: '5.6'
 - id: any
   description: Tests if any element in `input` evaluates to True.
   for:
@@ -2138,7 +2138,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: '5.4'
+  - alpha: '5.6'
 - id: asinh
   description: Returns a new tensor with the inverse hyperbolic sine of the elements
     of input.
@@ -5902,6 +5902,24 @@ ops:
   stages:
   - beta: '5.0'
   - stable: '5.3'
+- id: digamma_backward
+  description: |
+    Backward pass for `digamma`: the input gradient is the elementwise product of
+    the upstream gradient with polygamma(1, x) (the trigamma function).
+    polygamma(1) is computed in float32 opmath for fp16/bf16 and materialised in
+    the input dtype before the multiply, matching ATen's DigammaBackward0.
+    Exposed as an explicit Triton entry point through a
+    `torch.autograd.Function` bridge because this Torch build has no standalone
+    `aten::digamma_backward` schema.
+  for:
+  - digamma_backward
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: dim
   description: 'Returns the number of dimensions (rank) of a tensor: a pure metadata
     query independent of layout, dtype and stored data.
@@ -7759,7 +7777,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: '5.5'
+  - alpha: '5.6'
 - id: fmod_scalar
   description: 'Computes the element-wise remainder of division of input by a scalar
     divisor.
@@ -11249,7 +11267,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: '5.5'
+  - alpha: '5.6'
 - id: hypot_out
   description: 'Given the legs of a right triangle, return its hypotenuse.
 
@@ -11401,7 +11419,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: '5.4'
+  - alpha: '5.6'
 - id: igammac_out
   description: Out-of-place variant of igammac that writes the result to the out tensor.
   for:
@@ -11445,7 +11463,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: '5.4'
+  - alpha: '5.6'
 - id: index
   description: 'Extract, access or modify specific elements, slices, or subsets of
     data within a tensor.
@@ -11499,7 +11517,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: '5.4'
+  - alpha: '5.6'
 - id: index_copy
   description: 'Copies the elements from `source` into `input` at the positions specified
     by
@@ -16975,7 +16993,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.6'
 - id: norm_except_dim
   description: 'Computes the p-norm of a tensor over all dimensions except the given
     one, keeping that dimension so the result broadcasts against the input.
@@ -17674,7 +17692,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.6'
 - id: polygamma_out
   description: A variant of `polygamma` that allows the output to be assigned to the
     `out` tensor.
@@ -17846,7 +17864,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.6'
 - id: prod_dim_int
   description: Returns the product of each row of the `input` tensor in the given
     dimension `dim`.
@@ -18152,7 +18170,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: '5.5'
+  - alpha: '5.6'
 - id: rand
   description: Returns a tensor filled with random numbers from a uniform distribution
     on the interval `[0,1)`.
@@ -18627,7 +18645,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: '5.5'
+  - alpha: '5.6'
 - id: repeat
   description: Repeats this tensor along the specified dimensions.
   for:
@@ -18649,7 +18667,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: '5.5'
+  - alpha: '5.6'
 - id: repeat_interleave_self_int
   description: Repeats elements of a tensor. The number of repetitions is specified
     as an integer `repeats`.
@@ -19087,7 +19105,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: '5.5'
+  - alpha: '5.6'
 - id: rot90
   description: Triton kernel implementation for rot90.
   for:
@@ -19132,7 +19150,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: '5.5'
+  - alpha: '5.6'
 - id: round_out
   description: A variant of `round` that assigns the output to the specifiec `out`.
   for:
@@ -19411,7 +19429,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: '5.5'
+  - alpha: '5.6'
 - id: rsub_scalar
   description: Substracts `other`, scaled by `alpha`, from `input`. This is the scalar
     version.
@@ -20220,7 +20238,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: '5.5'
+  - alpha: '5.6'
 - id: sgn_out
   description: 'Writes the element-wise sign of the input tensor to the `out` tensor.
 
@@ -20329,7 +20347,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.6'
 - id: sign_out
   description: 'Out-variant of sign. Writes the element-wise sign to the `out` tensor.
 
@@ -20417,7 +20435,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.6'
 - id: sin
   description: 'Returns a new tensor with the sine of the elements in the `input`
     tensor,
@@ -20570,7 +20588,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.6'
 - id: slogdet
   description: 'Computes the sign and natural logarithm of the absolute value of the
 
@@ -20957,7 +20975,7 @@ ops:
   kind:
   - NeuralNetwork
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.6'
 - id: softshrink
   description: 'Applies the soft shrinkage function element-wise to an input tensor.
 
@@ -21233,7 +21251,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: '5.5'
+  - alpha: '5.6'
 - id: sparse_compressed_tensor_with_dims
   description: 'Allocates an empty compressed (CSR/CSC/BSR/BSC) tensor shell directly
     from the layout geometry: nnz stored entries, dense_dim trailing dense axes, the
@@ -21249,7 +21267,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: '5.5'
+  - alpha: '5.6'
 - id: sparse_coo_tensor
   description: 'Assembles a sparse COO tensor from its stored components: the coordinate
     index matrix and the payload (values), with an explicit logical size or one inferred
@@ -24627,7 +24645,7 @@ ops:
   kind:
   - Math
   stages:
-  - alpha: 5.5.0
+  - alpha: '5.6'
 - id: upsample_bicubic2d
   description: A variant of `upsample()` that has `mode` set to `bicubic`.
   for:
@@ -25015,7 +25033,7 @@ ops:
   kind:
   - Math
   stages:
-  - stable: '5.3'
+  - stable: '5.6'
 - id: upsample_nearest_exact3d
   description: 'Increases the depth, height, and width of a 3D tensor using nearest-neighbor
     interpolation,
