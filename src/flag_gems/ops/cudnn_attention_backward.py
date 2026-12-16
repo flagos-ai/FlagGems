@@ -30,6 +30,7 @@ from flag_gems.ops.flash_attention_backward import (
     _get_bias_strides_varlen,
     _parse_philox,
 )
+from flag_gems.runtime import device
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
@@ -1067,6 +1068,13 @@ def cudnn_attention_backward(
 
     head_dim_qk = query.shape[-1]
     head_dim_v = value.shape[-1]
+    # Only the Iluvatar cuDNN entries align causal masks bottom-right for
+    # q_len != kv_len; PyTorch's SDPA-style cuDNN entries use top-left.
+    causal_diag = (
+        query.shape[-2] - key.shape[-2]
+        if is_causal and device.vendor_name == "iluvatar"
+        else 0
+    )
     if head_dim_qk != head_dim_v or triton.next_power_of_2(head_dim_qk) != head_dim_qk:
         # The shared flash backward kernels use a single HEAD_DIM constexpr
         # for q/k and value, which requires equal power-of-two head dims.
@@ -1082,7 +1090,7 @@ def cudnn_attention_backward(
             is_causal=is_causal,
             softmax_scale=scale,
             attn_bias=attn_bias,
-            causal_diag=(query.shape[-2] - key.shape[-2] if is_causal else 0),
+            causal_diag=causal_diag,
         )
         return dQ, dK, dV
 
@@ -1102,6 +1110,6 @@ def cudnn_attention_backward(
         softmax_scale=scale,
         attn_bias=attn_bias,
         bias_requires_grad=False,
-        causal_diag=query.shape[-2] - key.shape[-2] if is_causal else 0,
+        causal_diag=causal_diag,
     )
     return dQ, dK, dV
