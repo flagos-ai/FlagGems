@@ -559,3 +559,59 @@ def test_flash_attn_varlen_func_swap_qg(
         torch.testing.assert_close(
             output, ref_output, atol=2e-2, rtol=1e-2
         ), f"{torch.max(torch.abs(output - ref_output))}"
+
+
+@pytest.mark.flash_attn_varlen_func
+@pytest.mark.flash_attn_varlen_opt_func
+@pytest.mark.skipif(vendor_name == "kunlunxin", reason="Issue #2815: Not supported")
+@pytest.mark.skipif(vendor_name == "hygon", reason="Issue #2816: Not working")
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+)
+@pytest.mark.parametrize("dtype", NONCONTIG_DTYPES)
+@pytest.mark.parametrize("optimize_init", NONCONTIG_OPTIMIZE_INIT)
+@torch.inference_mode()
+def test_flash_attn_varlen_func_unpaged_mismatched_kv_strides(
+    dtype, optimize_init, caplog
+):
+    utils.init_seed(20261127)
+    q_lens, k_lens = [17, 65, 9], [33, 129, 9]
+    opts = {"device": device, "dtype": dtype}
+    q = torch.randn(sum(q_lens), 8, 128, **opts)
+    k = torch.randn(sum(k_lens), 2, 128, **opts)
+    v = torch.randn(sum(k_lens), 3, 2, 128, **opts)[:, 2]
+    assert k.stride(0) != v.stride(0)
+
+    def offsets(lengths):
+        return torch.tensor([0] + lengths, device=device).cumsum(0, dtype=torch.int32)
+
+    op = (
+        flag_gems.flash_attn_varlen_opt_func
+        if optimize_init
+        else flag_gems.flash_attn_varlen_func
+    )
+    scale = q.size(-1) ** -0.5
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(op)):
+        out = op(
+            q=q,
+            k=k,
+            v=v,
+            cu_seqlens_q=offsets(q_lens),
+            cu_seqlens_k=offsets(k_lens),
+            max_seqlen_q=max(q_lens),
+            max_seqlen_k=max(k_lens),
+            softmax_scale=scale,
+            causal=True,
+            fa_version=2,
+        )
+    assert f"{utils.gems_log_prefix(op)} {op.__name__.upper()}" in caplog.text
+
+    # One token per page lets the existing reference read packed K and V.
+    pages = torch.nn.utils.rnn.pad_sequence(
+        torch.arange(sum(k_lens)).split(k_lens), batch_first=True
+    )
+    ref = ref_paged_attn(
+        q.float(), k[:, None].float(), v[:, None].float(), q_lens, k_lens, pages, scale
+    )
+    tol = 2e-2 if dtype == torch.bfloat16 else 1e-2
+    torch.testing.assert_close(out, ref.to(dtype), atol=tol, rtol=tol)

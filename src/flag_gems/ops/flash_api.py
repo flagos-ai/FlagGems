@@ -383,7 +383,7 @@ def mha_varlan_fwd(
     if is_paged:
         assert k.shape == (num_pages, block_size, num_heads_k, head_size)
         assert v.shape == (num_pages, block_size, num_heads_k, head_size)
-    assert k.stride() == v.stride()
+        assert k.stride() == v.stride()
 
     if softcap > 0.0:
         assert p_dropout == 0, "dropout is not supported if softcap is used."
@@ -639,7 +639,7 @@ def mha_varlan_fwd_opt(
 
     is_paged = page_table is not None
     if not is_paged:
-        page_table = torch.emtpty((0, 0), device=q_device, dtype=torch.int32)
+        page_table = torch.empty((0, 0), device=q_device, dtype=torch.int32)
 
     # q shape: [total_q_tokens, num_heads, head_size]
     # k shape:
@@ -731,7 +731,7 @@ def mha_varlan_fwd_opt(
     if is_paged:
         assert k.shape == (num_pages, block_size, num_heads_k, head_size)
         assert v.shape == (num_pages, block_size, num_heads_k, head_size)
-    assert k.stride() == v.stride()
+        assert k.stride() == v.stride()
 
     if softcap > 0.0:
         assert p_dropout == 0, "dropout is not supported if softcap is used."
