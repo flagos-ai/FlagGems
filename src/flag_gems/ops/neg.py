@@ -27,6 +27,7 @@ from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.codegen_config_utils import get_codegen_config
 
 _NVIDIA_NAN_SEMANTICS = tl.constexpr(runtime_device.vendor_name == "nvidia")
+_MTHREADS_BF16_NEG = tl.constexpr(runtime_device.vendor_name == "mthreads")
 
 
 @triton.jit
@@ -71,6 +72,12 @@ def _negative_value(x):
     elif x.dtype == tl.bfloat16 and _XPU_WIDENS_BF16:
         # KLX widens BF16 registers before this bitcast. FP32 represents each
         # finite BF16 value exactly and lets us flip signed zero as well.
+        return _flip_sign_bit(x.to(tl.float32), tl.uint32, 32).to(tl.bfloat16)
+    elif x.dtype == tl.bfloat16 and _MTHREADS_BF16_NEG:
+        # MUSA LLVM on mp_31 cannot select scalar bf16 fneg, and it folds the
+        # sign-bit XOR into fneg even on the non-NaN path (#11955). bf16 is
+        # exactly representable in fp32, so negate there and narrow back;
+        # this keeps signed zeros and the native NaN behavior intact.
         return _flip_sign_bit(x.to(tl.float32), tl.uint32, 32).to(tl.bfloat16)
     elif x.dtype == tl.float16 or x.dtype == tl.bfloat16:
         return _flip_sign_bit(x, tl.uint16, 16)
