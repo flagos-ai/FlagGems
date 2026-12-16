@@ -435,7 +435,9 @@ def _run_mm(a, b, scale_a, scale_b, out, m, n, k, bias=None):
     # The column stride is irrelevant when B has only one column.
     b_column_major = b.stride(0) == 1 and (n == 1 or b.stride(1) == k)
     small_long_k = m <= 8 and n <= 512 and 4096 < k <= 8192
-    narrow_long_k = m <= 64 and n <= 4 and 8192 < k <= 16384
+    # Four or fewer columns underfill AIU tiles even beyond the first 64 rows.
+    # Bound the DP4A grid to limit repeated reads on taller products.
+    narrow_long_k = m <= 512 and n <= 4 and 8192 < k <= 16384
     vector_dp4a = m == 1 and 512 <= n <= 16384 and 512 <= k <= 2048
     if (
         (
