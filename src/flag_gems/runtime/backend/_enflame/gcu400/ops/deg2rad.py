@@ -171,7 +171,7 @@ def deg2rad_(x: torch.Tensor):
 
 
 def deg2rad_out(x: torch.Tensor, out: torch.Tensor):
-    logger.debug("GEMS_ENFLAME DEG2RAD_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 DEG2RAD_OUT")
     if not (
         _flat_path_ok(x)
         and out.is_contiguous()

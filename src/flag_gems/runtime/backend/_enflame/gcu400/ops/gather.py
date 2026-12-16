@@ -436,7 +436,7 @@ def _gather_backward_onehot_eligible(self, grad, index, ndim_dim):
 
 
 def gather_backward(grad, self, dim, index, sparse_grad):
-    logger.debug("GEMS_ENFLAME GATHER_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 GATHER_BACKWARD")
     ndim_dim = dim if dim >= 0 else dim + self.ndim
 
     if _gather_backward_onehot_eligible(self, grad, index, ndim_dim):

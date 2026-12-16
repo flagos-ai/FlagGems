@@ -44,3 +44,16 @@ def threshold_backward(grad_output, self, threshold):
     logger.debug("GEMS THRESHOLD_BACKWARD")
     grad_input = threshold_backward_kernel(grad_output, self, threshold)
     return grad_input
+
+
+def threshold_backward_(grad_output, self, threshold):
+    """In-place variant of ``threshold_backward``.
+
+    The masked gradient is written into ``grad_output`` and the same tensor is
+    returned. A scratch buffer is used internally because the kernel must not
+    read back a partially written output.
+    """
+    logger.debug("GEMS THRESHOLD_BACKWARD_")
+    grad_input = threshold_backward(grad_output, self, threshold)
+    grad_output.copy_(grad_input)
+    return grad_output

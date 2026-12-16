@@ -322,10 +322,10 @@ def var(x, dim=None, *, correction=None, keepdim=False):
 
 
 def var_dim(x, dim=None, *, correction=None, keepdim=False):
-    logger.debug("GEMS_ENFLAME VAR_DIM")
+    logger.debug("GEMS_ENFLAME_GCU400 VAR_DIM")
     return var(x, dim=dim, correction=correction, keepdim=keepdim)
 
 
 def var_correction(x, dim=None, *, correction=None, keepdim=False):
-    logger.debug("GEMS_ENFLAME VAR_CORRECTION")
+    logger.debug("GEMS_ENFLAME_GCU400 VAR_CORRECTION")
     return var(x, dim=dim, correction=correction, keepdim=keepdim)
