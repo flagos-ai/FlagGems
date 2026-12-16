@@ -20,6 +20,7 @@ import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime.backend._iluvatar.tuner_strategies import align32_geometric
 from flag_gems.utils import libentry, libtuner
 
 logger = logging.getLogger(__name__)
@@ -29,7 +30,8 @@ logger = logging.getLogger(__name__)
 @libtuner(
     configs=runtime.get_tuned_config("linear"),
     key=["M", "N", "K"],
-    strategy=["align32", "align32", "align32"],
+    # Bucket the runtime token count so adjacent prefills reuse tuned configs.
+    strategy=[align32_geometric, "align32", "align32"],
     warmup=5,
     rep=10,
 )
@@ -136,31 +138,74 @@ def linear(input, weight, bias=None):
     weight = weight.contiguous()
     output = torch.empty((M, N), device=input.device, dtype=input.dtype)
 
-    grid = lambda META: (
-        triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),
-        META.get("SPLIT_K", 1),
-    )
+    # No-bias MiniCPM projections: same skinny tiles as mm.py, but keep the
+    # (N,K) weight layout that linear_kernel expects (no weight.t() copy).
+    skinny_cfg = None
+    if bias is None:
+        from .mm import _pick_skinny_mm_cfg
 
-    with torch_device_fn.device(input.device):
-        linear_kernel[grid](
-            input_flat,
-            weight,
-            bias if bias is not None else weight,
-            output,
-            M,
-            N,
-            K,
-            input_flat.stride(0),
-            input_flat.stride(1),
-            weight.stride(0),
-            weight.stride(1),
-            output.stride(0),
-            output.stride(1),
-            bias.stride(0) if bias is not None else 0,
-            BIAS=bias is not None,
-            GROUP_M=8,
-            SPLIT_K=1,
+        skinny_cfg = _pick_skinny_mm_cfg(M, N, K)
+
+    if skinny_cfg is not None:
+        block_m, block_n, block_k, split_k, num_warps, num_stages = skinny_cfg
+        grid = (
+            triton.cdiv(M, block_m) * triton.cdiv(N, block_n),
+            split_k,
         )
+        with torch_device_fn.device(input.device):
+            if split_k > 1:
+                output.zero_()
+            linear_kernel.jit_function[grid](
+                input_flat,
+                weight,
+                weight,  # unused when BIAS=False
+                output,
+                M,
+                N,
+                K,
+                input_flat.stride(0),
+                input_flat.stride(1),
+                weight.stride(0),
+                weight.stride(1),
+                output.stride(0),
+                output.stride(1),
+                0,
+                BIAS=False,
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+                BLOCK_K=block_k,
+                GROUP_M=8,
+                SPLIT_K=split_k,
+                EVEN_K=(K % (block_k * split_k) == 0),
+                num_warps=num_warps,
+                num_stages=num_stages,
+            )
+    else:
+        grid = lambda META: (
+            triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),
+            META.get("SPLIT_K", 1),
+        )
+
+        with torch_device_fn.device(input.device):
+            linear_kernel[grid](
+                input_flat,
+                weight,
+                bias if bias is not None else weight,
+                output,
+                M,
+                N,
+                K,
+                input_flat.stride(0),
+                input_flat.stride(1),
+                weight.stride(0),
+                weight.stride(1),
+                output.stride(0),
+                output.stride(1),
+                bias.stride(0) if bias is not None else 0,
+                BIAS=bias is not None,
+                GROUP_M=8,
+                SPLIT_K=1,
+            )
 
     output = output.view(*batch_dims, N)
     if single_1d:
