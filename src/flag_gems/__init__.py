@@ -2015,7 +2015,12 @@ _FULL_CONFIG = (
     ("linalg_eigvals.out", linalg_eigvals_out),
     ("linalg_eigvalsh", linalg_eigvalsh),
     ("linalg_eigvalsh.out", linalg_eigvalsh_out),
-    ("linalg_householder_product", linalg_householder_product),
+    (
+        "linalg_householder_product",
+        linalg_householder_product,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("linalg_inv", linalg_inv),
     (
         "linalg_inv_ex",
