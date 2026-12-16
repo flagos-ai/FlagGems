@@ -19,6 +19,7 @@ import torch
 from packaging.version import parse as _parse_version
 
 from flag_gems import deprecated as _deprecated
+from flag_gems import ops as _ops
 from flag_gems import testing  # noqa: F401
 from flag_gems import runtime
 from flag_gems.config import aten_patch_list, resolve_user_setting
@@ -2306,7 +2307,16 @@ _FULL_CONFIG = (
     ("multiply.Tensor", multiply),
     ("multiply_.Scalar", multiply_),
     ("multiply_.Tensor", multiply_),
-    ("mv", mv),
+    (
+        "mv",
+        mv,
+        None,
+        (
+            ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if mv is _ops.mv
+            else ()
+        ),
+    ),
     ("mvlgamma", mvlgamma),
     ("mvlgamma_", mvlgamma_),
     ("nan_to_num", nan_to_num),
