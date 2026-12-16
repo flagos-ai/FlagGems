@@ -131,7 +131,7 @@ _SUPPORTED_DTYPES = (torch.float16, torch.float32, torch.bfloat16)
 
 def special_xlogy_(A, B):
     """In-place ``special_xlogy_``: mutates ``A`` and returns it."""
-    logger.debug("GEMS SPECIAL_XLOGY_")
+    logger.debug("GEMS_ASCEND SPECIAL_XLOGY_")
     if A.dtype not in _SUPPORTED_DTYPES:
         from flag_gems.ops.special_xlogy import special_xlogy_ as _generic
 

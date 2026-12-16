@@ -25,9 +25,13 @@ The wrapper only allocates outputs, reads metadata, collapses metadata for
 non-contiguous inputs and launches the kernels.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 _NUM_WARPS = 4
@@ -207,6 +211,7 @@ def _collapse(shape, strides):
 
 
 def foreach_clamp_min_scalar_list(self, scalars):
+    logger.debug("GEMS_METAX FOREACH_CLAMP_MIN_SCALAR_LIST")
     tensors = list(self)
     count = len(tensors)
 
