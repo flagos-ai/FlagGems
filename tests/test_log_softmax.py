@@ -127,3 +127,29 @@ def test_accuracy_log_softmax_backward_out(shape, dtype, dim):
     res_in_grad = torch.empty(shape, dtype=dtype, device=flag_gems.device)
     flag_gems.log_softmax_backward_out(res_grad, res_out, dim, dtype, out=res_in_grad)
     utils.gems_assert_close(res_in_grad, ref_in_grad, dtype, reduce_dim=shape[dim])
+
+
+@pytest.mark.log_softmax
+@pytest.mark.parametrize(
+    "shape, dim, nan_index",
+    [
+        ((2, 129), -1, (0, 3)),
+        ((2, 600), -1, (0, 3)),
+        ((2, 600), -1, (0, 300)),
+        ((2, 32, 8), 1, (0, 3, 2)),
+        ((2, 65536, 8), 1, (0, 3, 2)),
+    ],
+)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_log_softmax_nan_propagation(shape, dim, nan_index, dtype):
+    torch.manual_seed(0)
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    inp[nan_index] = float("nan")
+
+    ref_inp = utils.to_reference(inp, True)
+    ref_out = torch._log_softmax(ref_inp, dim=dim, half_to_float=False)
+    res_out = flag_gems.log_softmax(inp, dim=dim)
+
+    assert torch.equal(res_out.isnan().cpu(), ref_out.isnan().cpu())
+    valid = ~ref_out.isnan().cpu()
+    utils.gems_assert_close(res_out.cpu()[valid], ref_out.cpu()[valid], dtype)
