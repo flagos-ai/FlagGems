@@ -23,10 +23,13 @@ implementation, so large shapes keep their tuned path.
 """
 
 import importlib
+import logging
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # ``flag_gems.ops`` re-exports ``scatter_reduce`` as a function, so importing
 # the attribute from the package yields that function instead of the module.
@@ -230,6 +233,7 @@ def scatter_reduce(
     _use_product_lock=False,
     _product_grid_limit=None,
 ):
+    logger.debug("GEMS_ENFLAME_GCU400 SCATTER_REDUCE")
     candidate = _scan_candidate(inp, dim, index, src, reduce, include_self)
     if candidate is None:
         return _generic_sr.scatter_reduce(
