@@ -19,6 +19,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .clone import clone
+
 logger = logging.getLogger(__name__)
 
 
@@ -406,6 +408,10 @@ def cat_out(
 ) -> torch.Tensor:
     logger.debug("GEMS_ENFLAME_GCU300 CAT_OUT")
     A = list(A)
+    from flag_gems.ops.cat import _needs_graph_op
+
+    if _needs_graph_op(A, out):
+        return torch.ops.flag_gems._cat_out_graph_v1.default(A, dim, out)
     if _should_use_uint8_view_path(A):
         mode, payload, original_dtype = _cat_build_working_list_uint8_view(A, dim)
         if mode == "single":
@@ -462,10 +468,19 @@ def cat(
 ) -> torch.Tensor:
     logger.debug("GEMS_ENFLAME_GCU300 CAT")
     A = list(A)
+    from flag_gems.ops.cat import _cat_graph, _needs_graph_op
+
+    if _needs_graph_op(A) or (
+        torch.is_grad_enabled() and any(t.requires_grad for t in A)
+    ):
+        return _cat_graph(A, dim)
+
     if _should_use_uint8_view_path(A):
         mode, payload, original_dtype = _cat_build_working_list_uint8_view(A, dim)
         if mode == "single":
-            return payload.view(original_dtype)
+            return clone(payload, memory_format=torch.contiguous_format).view(
+                original_dtype
+            )
         if mode == "empty":
             return payload.view(original_dtype)
 
@@ -476,7 +491,7 @@ def cat(
 
     mode, payload = _cat_build_working_list(A, dim)
     if mode == "single":
-        return payload
+        return clone(payload, memory_format=torch.contiguous_format)
     if mode == "empty":
         return payload
 
