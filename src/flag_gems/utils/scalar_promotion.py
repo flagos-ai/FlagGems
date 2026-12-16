@@ -26,6 +26,9 @@ import triton
 import triton.language as tl
 from torch._prims_common import ELEMENTWISE_TYPE_PROMOTION_KIND, elementwise_dtypes
 
+from flag_gems.utils.scalar_utils import wrap_scalar_to_dtype
+from flag_gems.utils.type_utils import convert_scalar_to_dtype
+
 _TORCH_TO_TRITON = {
     torch.bool: tl.int1,
     torch.uint8: tl.uint8,
@@ -65,7 +68,28 @@ def validate_inplace_cast(target, *operands, kind="DEFAULT"):
         raise RuntimeError(f"result type {dtype} cannot be cast to {target.dtype}")
 
 
+_UNSIGNED_COMPARISON_DTYPES = {
+    torch.uint16: tl.uint16,
+    torch.uint32: tl.uint32,
+    torch.uint64: tl.uint64,
+}
+
+
+def comparison_dtype(a, b):
+    """Compare in the common dtype. FP8 loads are exact in FP32."""
+    dtype = torch.result_type(a, b)
+    if dtype in FP8_STORAGE_DTYPES:
+        return torch.float32
+    return dtype
+
+
+def comparison_payload(value, dtype):
+    return scalar_payload(wrap_scalar_to_dtype(value, dtype), dtype)
+
+
 def kernel_dtype(dtype):
+    if dtype in _UNSIGNED_COMPARISON_DTYPES:
+        return _UNSIGNED_COMPARISON_DTYPES[dtype]
     return _TORCH_TO_TRITON[dtype]
 
 
@@ -114,10 +138,5 @@ def checked_clamp_scalar(value, dtype):
         if math.isfinite(value) and abs(value) > torch.finfo(dtype).max:
             raise RuntimeError(f"value cannot be converted to {dtype} without overflow")
     elif dtype != torch.bool:
-        info = torch.iinfo(dtype)
-        lower = -info.max if dtype == torch.uint8 else info.min
-        if value < lower or value > info.max:
-            raise RuntimeError(f"value cannot be converted to {dtype} without overflow")
-        if dtype == torch.uint8:
-            value %= 256
+        return convert_scalar_to_dtype(value, dtype)
     return value

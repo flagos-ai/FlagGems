@@ -117,6 +117,9 @@ def test_clamp_max_int8_overflow_scalar():
         return
     with pytest.raises(RuntimeError, match="overflow"):
         torch.clamp_max(inp.cpu(), 200)
+    if flag_gems.vendor_name != "ascend":
+        with pytest.raises(RuntimeError):
+            torch.clamp_max(inp, 200)
     with pytest.raises(RuntimeError):
         flag_gems.clamp_max(inp, 200)
 
@@ -132,6 +135,9 @@ def test_clamp_max_uint8_overflow_scalar():
         return
     with pytest.raises(RuntimeError, match="overflow"):
         torch.clamp_max(inp.cpu(), -256)
+    if flag_gems.vendor_name != "ascend":
+        with pytest.raises(RuntimeError):
+            torch.clamp_max(inp, -256)
     with pytest.raises(RuntimeError):
         flag_gems.clamp_max(inp, -256)
 
@@ -217,12 +223,12 @@ def test_clamp_max__value_ranges(shape, rng, dtype):
     utils.gems_assert_close(res_out, ref_out, dtype)
 
 
-# Scalar params sweep: bool, int boundaries, float boundaries incl. inf.
-# The nan scalar is dropped: FlagGems' tl.minimum kernel returns the input
-# unchanged while ATen propagates NaN, so the param would fail on every dtype.
-# int64-range scalars are also dropped for fp16: ATen raises "value cannot be
-# converted to type at::Half without overflow" there but FlagGems accepts
-# them silently, so the case cannot compare both sides.
+# Scalar params sweep: bool, int boundaries, float boundaries incl. inf/nan.
+# The nan scalar is included now that the kernel propagates NaN like ATen
+# (propagate_nan=ALL); previously it was dropped because tl.minimum returned
+# the input unchanged. int64-range scalars are still dropped for fp16: ATen
+# raises "value cannot be converted to type at::Half without overflow" there
+# but FlagGems accepts them silently, so the case cannot compare both sides.
 CLAMP_PARAMS = [
     True,
     False,
@@ -241,6 +247,7 @@ CLAMP_PARAMS = [
     -1.0,
     float("inf"),
     float("-inf"),
+    float("nan"),
 ]
 
 

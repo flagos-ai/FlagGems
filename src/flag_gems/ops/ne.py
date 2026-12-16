@@ -21,10 +21,10 @@ import triton.language as tl
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.scalar_promotion import (
     cast_operand,
+    comparison_dtype,
+    comparison_payload,
     kernel_dtype,
     pointwise_output,
-    promoted_dtypes,
-    scalar_payload,
 )
 
 logger = logging.getLogger(__name__)
@@ -52,14 +52,14 @@ def ne_func_scalar(x, y, DTYPE: tl.constexpr, Y_BITS: tl.constexpr):
 
 def ne(A, B):
     logger.debug("GEMS NE")
-    _, dtype = promoted_dtypes(A, B)
+    dtype = comparison_dtype(A, B)
     out = pointwise_output((A, B), torch.bool)
     return ne_func(A, B, kernel_dtype(dtype), out0=out)
 
 
 def ne_scalar(A, B):
     logger.debug("GEMS NE_SCALAR")
-    _, dtype = promoted_dtypes(A, B)
+    dtype = comparison_dtype(A, B)
     out = pointwise_output((A,), torch.bool)
-    value, is_bits = scalar_payload(B, dtype)
+    value, is_bits = comparison_payload(B, dtype)
     return ne_func_scalar(A, value, kernel_dtype(dtype), is_bits, out0=out)

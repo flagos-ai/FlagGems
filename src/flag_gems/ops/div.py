@@ -22,6 +22,7 @@ import triton.language as tl
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.pointwise_dynamic import ComplexMode
 from flag_gems.utils.scalar_promotion import (
+    FP8_STORAGE_DTYPES,
     cast_operand,
     kernel_dtype,
     pointwise_output,
@@ -251,8 +252,15 @@ def real_div_scalar_tensor(
 
 def _real_divide(A, B, mode, out=None, *, resize=False):
     compute, result = promoted_dtypes(
-        A, B, kind="INT_TO_FLOAT" if mode == 0 else "DEFAULT"
+        A,
+        B,
+        kind="INT_TO_FLOAT" if mode == 0 else "DEFAULT",
+        allow_fp8_storage=mode == 0,
     )
+    # The low-precision true-divide API returns FP32 for FP8 inputs.
+    # An explicit output, including div_, still controls the storage dtype.
+    if result in FP8_STORAGE_DTYPES:
+        compute = result = torch.float32
     if result == torch.bool:
         raise NotImplementedError("rounded division is not implemented for Bool")
     output = pointwise_output((A, B), result, out, resize=resize)

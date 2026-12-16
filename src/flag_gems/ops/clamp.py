@@ -39,7 +39,11 @@ logger = logging.getLogger(__name__)
 )
 @triton.jit
 def clamp_func_tensor(x, mini, maxi, DTYPE: tl.constexpr):
-    return tl.minimum(maxi.to(DTYPE), tl.maximum(mini.to(DTYPE), x.to(DTYPE)))
+    return tl.minimum(
+        maxi.to(DTYPE),
+        tl.maximum(mini.to(DTYPE), x.to(DTYPE), propagate_nan=tl.PropagateNan.ALL),
+        propagate_nan=tl.PropagateNan.ALL,
+    )
 
 
 @pointwise_dynamic(
@@ -50,8 +54,10 @@ def clamp_func_tensor(x, mini, maxi, DTYPE: tl.constexpr):
 @triton.jit
 def clamp_bound_tensor(x, bound, DTYPE: tl.constexpr, IS_MIN: tl.constexpr):
     if IS_MIN:
-        return tl.maximum(bound.to(DTYPE), x.to(DTYPE))
-    return tl.minimum(bound.to(DTYPE), x.to(DTYPE))
+        return tl.maximum(
+            bound.to(DTYPE), x.to(DTYPE), propagate_nan=tl.PropagateNan.ALL
+        )
+    return tl.minimum(bound.to(DTYPE), x.to(DTYPE), propagate_nan=tl.PropagateNan.ALL)
 
 
 @pointwise_dynamic(
@@ -65,7 +71,11 @@ def clamp_func(
 ):
     low = cast_operand(mini, DTYPE, MIN_BITS)
     high = cast_operand(maxi, DTYPE, MAX_BITS)
-    return tl.minimum(high, tl.maximum(low, x.to(DTYPE)))
+    return tl.minimum(
+        high,
+        tl.maximum(low, x.to(DTYPE), propagate_nan=tl.PropagateNan.ALL),
+        propagate_nan=tl.PropagateNan.ALL,
+    )
 
 
 @pointwise_dynamic(
@@ -79,8 +89,8 @@ def clamp_bound_scalar(
 ):
     value = cast_operand(bound, DTYPE, IS_BITS)
     if IS_MIN:
-        return tl.maximum(value, x.to(DTYPE))
-    return tl.minimum(value, x.to(DTYPE))
+        return tl.maximum(value, x.to(DTYPE), propagate_nan=tl.PropagateNan.ALL)
+    return tl.minimum(value, x.to(DTYPE), propagate_nan=tl.PropagateNan.ALL)
 
 
 def _clamp_impl(A, mini=None, maxi=None, *, tensor_bounds=False, out=None):
