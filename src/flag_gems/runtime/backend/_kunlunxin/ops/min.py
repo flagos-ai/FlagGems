@@ -1219,13 +1219,14 @@ def _min_backward_dim(grad_output, inp, indices, dim):
     for size in shape[dim + 1 :]:
         inner *= size
     n_elements = inp.numel()
-    n_rows = n_elements // n_reduce if n_reduce else 0
+    # One scattered gradient per (outer, inner) pair: n_elements // n_reduce
+    # is already outer * inner, the flattened output value count.
+    n_values = n_elements // n_reduce if n_reduce else 0
     out = torch.empty(shape, dtype=inp.dtype, device=inp.device)
     if n_elements == 0:
         return out
     grad = grad_output if grad_output.is_contiguous() else grad_output.contiguous()
     index = indices if indices.is_contiguous() else indices.contiguous()
-    n_values = n_rows * inner
     out.zero_()
     if n_values == 0:
         return out
