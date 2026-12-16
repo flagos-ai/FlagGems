@@ -408,7 +408,6 @@ def _launch_wide_addmm(a, b, bias, out):
                 panel_start,
                 count,
                 multibuffer=False,
-                enable_auto_blockify=True,
             )
             _addmm_wide_panel_kernel[(triton.cdiv(m, bm) * count,)](
                 a,
@@ -426,7 +425,6 @@ def _launch_wide_addmm(a, b, bias, out):
                 multibuffer=True,
                 unit_flag=True,
                 sync_solver=False,
-                enable_auto_blockify=True,
             )
     return out
 
@@ -538,15 +536,12 @@ def _launch_addmm(bias, mat1, mat2, out, alpha, beta):
                 partial,
                 N,
                 bm,
-                enable_auto_blockify=True,
                 num_warps=4,
                 num_stages=2,
             )
             if alpha == 1 and beta == 1:
                 grid_size = min(triton.cdiv(M * N, 8192), MAX_CORE_DIM)
-                _addmm_small_add[(grid_size,)](
-                    partial, bias, out, N, enable_auto_blockify=True
-                )
+                _addmm_small_add[(grid_size,)](partial, bias, out, N)
             else:
                 grid_size = min(triton.cdiv(M * N, 8192), MAX_CORE_DIM)
                 _addmm_small_finish[(grid_size,)](
@@ -558,7 +553,6 @@ def _launch_addmm(bias, mat1, mat2, out, alpha, beta):
                     N,
                     UNIT=False,
                     BETA_IS_ZERO=beta == 0,
-                    enable_auto_blockify=True,
                 )
         return out
 
@@ -628,7 +622,6 @@ def _launch_addmm(bias, mat1, mat2, out, alpha, beta):
             out.stride(1),
             dot_out_dtype=dot_out_dtype,
             GROUP_M=8,
-            enable_auto_blockify=True,
             BIAS_IS_VECTOR=bias_is_vector,
             BIAS_IS_SCALAR=bias_is_scalar,
             BETA_IS_ZERO=beta == 0,
