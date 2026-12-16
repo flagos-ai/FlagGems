@@ -21,6 +21,8 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, pointwise_dynamic
 
+from .clamp_min_backward import clamp_min_backward
+
 logger = logging.getLogger(__name__)
 
 NUM_SIPS = 24
@@ -48,7 +50,7 @@ def clamp_func_max_tensor(x, maxi):
 
 
 def clamp_tensor(A, mini=None, maxi=None):
-    logger.debug("GEMS_ENFLAME CLAMP_TENSOR")
+    logger.debug("GEMS_ENFLAME_GCU400 CLAMP_TENSOR")
     if mini is None and maxi is None:
         raise ValueError("At least one of mini or maxi must not be None")
     elif mini is None:
@@ -60,7 +62,7 @@ def clamp_tensor(A, mini=None, maxi=None):
 
 
 def clamp_tensor_(A, mini=None, maxi=None):
-    logger.debug("GEMS_ENFLAME CLAMP__TENSOR")
+    logger.debug("GEMS_ENFLAME_GCU400 CLAMP__TENSOR")
     if mini is None and maxi is None:
         raise ValueError("At least one of mini or maxi must not be None")
     elif mini is None:
@@ -232,9 +234,28 @@ def _flat_eligible(A, mini):
     )
 
 
+class ClampMinFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, A, mini):
+        ctx.save_for_backward(A)
+        ctx.mini = mini
+        return _clamp_min_forward(A, mini)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (A,) = ctx.saved_tensors
+        return clamp_min_backward(grad_output, A, ctx.mini), None
+
+
 def clamp_min(A, mini):
     if mini is None:
         raise ValueError("Mini must not be None")
+    if torch.is_grad_enabled() and A.requires_grad:
+        return ClampMinFunction.apply(A, mini)
+    return _clamp_min_forward(A, mini)
+
+
+def _clamp_min_forward(A, mini):
     if _flat_eligible(A, mini):
         out = torch.empty_like(A)
         n_total = A.numel()
@@ -256,7 +277,7 @@ def clamp_min(A, mini):
 
 
 def clamp_min_(A, mini):
-    logger.debug("GEMS_ENFLAME CLAMP__MIN")
+    logger.debug("GEMS_ENFLAME_GCU400 CLAMP__MIN")
     if mini is None:
         raise ValueError("Mini must not be None")
     if _flat_eligible(A, mini):
@@ -279,7 +300,7 @@ def clamp_min_(A, mini):
 
 
 def clamp(A, mini=None, maxi=None):
-    logger.debug("GEMS_ENFLAME CLAMP")
+    logger.debug("GEMS_ENFLAME_GCU400 CLAMP")
     if mini is None and maxi is None:
         raise ValueError("At least one of mini or maxi must not be None")
     elif mini is None:
@@ -291,7 +312,7 @@ def clamp(A, mini=None, maxi=None):
 
 
 def clamp_(A, mini=None, maxi=None):
-    logger.debug("GEMS_ENFLAME CLAMP_")
+    logger.debug("GEMS_ENFLAME_GCU400 CLAMP_")
     if mini is None and maxi is None:
         raise ValueError("At least one of mini or maxi must not be None")
     elif mini is None:

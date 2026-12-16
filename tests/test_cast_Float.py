@@ -25,7 +25,8 @@ from . import accuracy_utils as utils
 # therefore cannot be validated through the aten reference on this backend.
 # Every other vendor keeps the original condition (device-reference mode only).
 _SKIP_COMPLEX_ON_DEVICE = pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame"
+    not utils.complex_is_supported
+    or flag_gems.vendor_name == "enflame"
     or (flag_gems.vendor_name == "kunlunxin" and not utils.TO_CPU),
     reason="device aten _cast_Float aborts on complex input",
 )
@@ -41,7 +42,7 @@ DTYPES = [
     torch.float16,
     torch.bfloat16,
     torch.float32,
-    torch.float64,
+    pytest.param(torch.float64, marks=utils._SKIP_FP64),
 ]
 
 
@@ -90,13 +91,26 @@ def test_cast_Float_strided(dtype, layout):
     elif layout == "permuted_slice":
         x = x.transpose(0, 3)[::2, :, 1::2, :]
     else:
-        x = x.contiguous(memory_format=torch.channels_last)
-    assert_cast(x)
+        x = x.permute(0, 2, 3, 1).contiguous().permute(0, 3, 1, 2)
+    if layout == "channels_last" and flag_gems.vendor_name == "ascend":
+        ref = x.permute(0, 2, 3, 1).cpu().permute(0, 3, 1, 2).float()
+        actual = flag_gems.cast_Float(x)
+        actual_values = actual.permute(0, 2, 3, 1).cpu().permute(0, 3, 1, 2)
+        torch.testing.assert_close(actual_values, ref, rtol=0, atol=0)
+        assert actual.stride() == ref.stride()
+    else:
+        assert_cast(x)
 
 
 @pytest.mark.cast_Float
 @pytest.mark.parametrize(
-    "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64]
+    "dtype",
+    [
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+        pytest.param(torch.float64, marks=utils._SKIP_FP64),
+    ],
 )
 def test_cast_Float_special_values(dtype):
     info = torch.finfo(dtype)
@@ -138,7 +152,7 @@ def test_cast_Float_integer_limits(dtype):
     "dtype",
     [
         torch.float32,
-        torch.float64,
+        pytest.param(torch.float64, marks=utils._SKIP_FP64),
         pytest.param(torch.complex64, marks=_SKIP_COMPLEX_ON_DEVICE),
     ],
 )
@@ -165,6 +179,7 @@ def test_cast_Float_complex(dtype):
 
 
 @pytest.mark.cast_Float
+@utils._SKIP_FP64
 def test_cast_Float_negative_view():
     assert_cast(torch._neg_view(make_input((17,), torch.float64)))
 
@@ -176,6 +191,7 @@ def test_cast_Float_cpu(dtype):
 
 
 @pytest.mark.cast_Float
+@utils._SKIP_FP64
 def test_cast_Float_sparse():
     x = make_input((4, 5), torch.float64).to_sparse()
     expected = torch.ops.aten._cast_Float(x)
