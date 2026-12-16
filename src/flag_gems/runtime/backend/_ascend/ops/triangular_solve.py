@@ -20,11 +20,16 @@ from importlib.metadata import PackageNotFoundError, version
 import torch
 import triton
 import triton.language as tl
+from packaging.version import Version
 
 from flag_gems.ops.triangular_solve import _copy_matrix, _triangular_solve
 from flag_gems.utils import libentry
 
-from .linalg_solve_triangular import _num_cores, linalg_solve_triangular
+from .linalg_solve_triangular import (
+    _num_cores,
+    _solve_diag_block,
+    linalg_solve_triangular,
+)
 
 logger = logging.getLogger(__name__)
 _launch_cache = {}
@@ -63,30 +68,20 @@ def _launch_resident(entry, pointers, constants, grid):
     kernel[(grid[0], 1, 1)](*pointers, *constants, stream=stream)
 
 
-# These compiler closures cannot lower the resident substitution loop.
-# Use streamed substitution or the existing pure-Triton panel solver instead.
+_TRITON_VERSION = Version(triton.__version__)
+_USE_LEGACY_SOLVER = _TRITON_VERSION.release[:2] == (3, 2)
+_USE_PLAN_MEMORY_WORKAROUND = _TRITON_VERSION >= Version("3.5")
+
+# Some Triton 3.5.1 builds need streamed substitution to avoid UB planning errors.
 try:
     _FLAGTREE_VERSION = version("flagtree")
-    _USE_PANEL_SOLVER = (triton.__version__, _FLAGTREE_VERSION) in (
-        ("3.2.0", "0.6.0+ascend3.2"),
-        ("3.5.1", "0.7.0+ascend3.5"),
-    )
-    _USE_STREAMED_SOLVER = (
-        triton.__version__ == "3.5.1" and _FLAGTREE_VERSION == "0.7.0+ascend3.5"
-    )
-    _USE_LAUNCH_CACHE = triton.__version__ == "3.5.1" and _FLAGTREE_VERSION in (
-        "0.6.0+ascend3.5",
-        "0.7.0+ascend3.5",
-    )
-    _USE_PLAN_MEMORY_WORKAROUND = (triton.__version__, _FLAGTREE_VERSION) == (
-        "3.5.1",
-        "0.7.1a1+ascend3.5",
-    )
 except PackageNotFoundError:
-    _USE_PANEL_SOLVER = False
-    _USE_STREAMED_SOLVER = False
-    _USE_LAUNCH_CACHE = False
-    _USE_PLAN_MEMORY_WORKAROUND = False
+    _FLAGTREE_VERSION = None
+
+_USE_STREAMED_SOLVER = (
+    _TRITON_VERSION == Version("3.5.1") and _FLAGTREE_VERSION == "0.7.0+ascend3.5"
+)
+_USE_LAUNCH_CACHE = _TRITON_VERSION == Version("3.5.1")
 
 
 def _wide_matrix_offsets(batch, strides, rows, cols):
@@ -388,15 +383,80 @@ def _resident_solve_fused_kernel(
         )
 
 
+@triton.jit
+def _legacy_broadcast_copy_kernel(
+    SRC,
+    DST,
+    size,
+    SHAPE: tl.constexpr,
+    SRC_STRIDES: tl.constexpr,
+    DST_STRIDES: tl.constexpr,
+    SCALAR_SOURCE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    for tile in range(tl.program_id(0), tl.cdiv(size, BLOCK), tl.num_programs(0)):
+        index = tile.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        remaining = index
+        src_offset = tl.full((BLOCK,), 0, tl.int64)
+        dst_offset = tl.full((BLOCK,), 0, tl.int64)
+        for dim in tl.static_range(len(SHAPE) - 1, -1, -1):
+            coordinate = remaining % SHAPE.value[dim]
+            remaining //= SHAPE.value[dim]
+            src_offset += coordinate * SRC_STRIDES.value[dim]
+            dst_offset += coordinate * DST_STRIDES.value[dim]
+        if SCALAR_SOURCE:
+            value = tl.load(SRC)
+        else:
+            value = tl.load(SRC + src_offset, mask=index < size, other=0.0)
+        tl.store(DST + dst_offset, value, mask=index < size)
+
+
+def _legacy_copy_matrix(dst, src):
+    if 0 not in src.stride()[-2:]:
+        _copy_matrix(dst, src)
+        return
+    # The 8.5.0 compiler rejects zero strides in tiled memrefs. Use indexed
+    # loads with the tuple representation available in Triton 3.2.
+    shape, strides = tuple(src.shape), tuple(src.stride())
+    scalar_source = all(
+        size == 1 or stride == 0 for size, stride in zip(shape, strides)
+    )
+    block = 1024
+    grid = (min(triton.cdiv(src.numel(), block), _num_cores()),)
+    _legacy_broadcast_copy_kernel[grid](
+        src, dst, src.numel(), shape, strides, tuple(dst.stride()), scalar_source, block
+    )
+
+
+_copy_solve_matrix = _legacy_copy_matrix if _USE_LEGACY_SOLVER else _copy_matrix
+
+
+def _legacy_solve(A, B, *, upper, unitriangular):
+    # CANN 8.5.0 does not accept the sync-solver option used by the panel
+    # solver's GEMM updates. Solve the full system in the serial row kernel.
+    n, k = B.shape[-2:]
+    if not A.is_contiguous():
+        packed = torch.empty_like(A, memory_format=torch.contiguous_format)
+        _legacy_copy_matrix(packed, A)
+        A = packed
+    result = torch.empty_like(B, memory_format=torch.contiguous_format)
+    _legacy_copy_matrix(result, B)
+    _solve_diag_block(
+        A.view(-1, n, n), result.view(-1, n, k), k, 0, n, upper, unitriangular
+    )
+    return result
+
+
 def _resident_solve(
     A, B, *, upper, unitriangular, out=None, coefficient=None, original=None
 ):
     n, k = B.shape[-2:]
     streamed = _USE_STREAMED_SOLVER and n <= 1024
-    if _USE_PANEL_SOLVER and not streamed:
+    if _USE_LEGACY_SOLVER or (_USE_STREAMED_SOLVER and not streamed):
         if coefficient is not None:
-            _copy_matrix(coefficient, original)
-        result = linalg_solve_triangular(A, B, upper=upper, unitriangular=unitriangular)
+            _copy_solve_matrix(coefficient, original)
+        solve = _legacy_solve if _USE_LEGACY_SOLVER else linalg_solve_triangular
+        result = solve(A, B, upper=upper, unitriangular=unitriangular)
         if out is not None:
             _copy_matrix(out, result)
             return out
@@ -509,6 +569,7 @@ def triangular_solve(B, A, upper=True, transpose=False, unitriangular=False):
             _resident_solve,
             solver_out=True,
             solver_coeff=True,
+            copy_fn=_copy_solve_matrix,
         )
         # A nonempty B can broadcast to an empty output batch.
         if key is not None and outputs[0].numel():
@@ -567,4 +628,5 @@ def triangular_solve_out(
         M,
         solver_out=True,
         solver_coeff=True,
+        copy_fn=_copy_solve_matrix,
     )

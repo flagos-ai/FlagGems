@@ -219,7 +219,7 @@ def _native_batch_norm_legit_no_training(
     ``weight`` and ``bias`` are, so the call is wrapped in an autograd Function
     whenever one of them requires a gradient.
     """
-    logger.debug("GEMS_ENFLAME _NATIVE_BATCH_NORM_LEGIT_NO_TRAINING")
+    logger.debug("GEMS_ENFLAME_GCU400 _NATIVE_BATCH_NORM_LEGIT_NO_TRAINING")
 
     if torch.is_grad_enabled() and (
         input.requires_grad

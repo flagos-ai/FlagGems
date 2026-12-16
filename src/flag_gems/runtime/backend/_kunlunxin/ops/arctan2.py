@@ -5,7 +5,6 @@
 
 import logging
 
-import torch
 import triton
 import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
@@ -14,6 +13,8 @@ from flag_gems.utils import tl_extra_shim
 from flag_gems.utils import triton_lang_extension as ext
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
+from .atan2_fast import _launch as _atan2_fast_launch
+from .atan2_fast import run as _atan2_fast_run
 
 logger = logging.getLogger(__name__)
 
@@ -259,19 +260,27 @@ def _use_fast_path(input, other):
 
 def arctan2(input, other):
     logger.debug("GEMS_KUNLUNXIN ARCTAN2")
-    if _use_fast_path(input, other):
-        out = torch.empty_like(input)
-        _launch(input, other, out)
-        return out
-    return _arctan2_kernel(input, other)
+    # arctan2 is the same ATen op as atan2; use the repaired, branch-free
+    # atan2 fast path (exact signed-zero signs, IEEE special values, NaN,
+    # integer promotion) instead of the legacy in-tree select-free kernel.
+    return _atan2_fast_run(input, other)
 
 
 def arctan2_(input, other):
     logger.debug("GEMS_KUNLUNXIN ARCTAN2_")
+    # ATen rejects in-place arctan2 on integer/bool self; the legacy path
+    # silently truncated through the pointwise promotion.
+    if not input.dtype.is_floating_point:
+        raise RuntimeError(
+            "result type Float can't be cast to the desired output type {}".format(
+                input.dtype
+            )
+        )
     if _use_fast_path(input, other):
-        # Both operands are read before the lane is stored, so out aliasing
-        # input is safe (including the degenerate x.arctan2_(x) case).
-        _launch(input, other, input)
+        # Each lane reads y/x before storing to out, and out aliases input,
+        # so the elementwise fast kernel is in-place safe (including the
+        # degenerate x.arctan2_(x) case).
+        _atan2_fast_launch(input, other, input)
         return input
     _arctan2_kernel(input, other, out0=input)
     return input

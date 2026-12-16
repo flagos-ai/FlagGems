@@ -554,7 +554,7 @@ def _launch_generic(
 
 def amax_backward(grad_output, inp, output, dim=None, keepdim=False):
     """Compute the tie-aware amax input gradient on GCU400."""
-    logger.debug("GEMS_ENFLAME AMAX_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 AMAX_BACKWARD")
     ndim = inp.ndim
     if dim is None or (not isinstance(dim, int) and len(dim) == 0):
         reduce_dims = tuple(range(ndim))

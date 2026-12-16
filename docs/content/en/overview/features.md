@@ -60,16 +60,14 @@ preserving full tuning functionality. However, it avoids nested runtime type inv
 eliminating redundant parameter processing. This means no need for binding or type wrapping,
 resulting in a simplified cache key format and reduced unnecessary key computation.
 
-### Multi-backend hardware support
+## Multi-Backend Hardware Support
 
 FlagGems supports a wide range of hardware platforms (10+ backends) and
 has been extensively tested across different hardware configurations.
-For a comprehensive and up to date list of supported platforms,
-please check [platforms supported](platforms.md).
+For a comprehensive and up-to-date list of supported platforms,
+please check [Supported Platforms](platforms.md).
 
-### C++-wrapped operators
-
-### C++ Triton Function Dispatcher
+## C++ Extensions and Dispatcher
 
 *FlagGems* can be installed either as a pure Python package or as a package with C++ extensions.
 The C++ runtime is designed to address the overhead of the Python runtime
