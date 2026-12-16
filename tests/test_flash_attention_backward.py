@@ -1732,3 +1732,51 @@ def test_scaled_dot_product_flash_attention_backward(
     utils.gems_assert_close(res_dQ, ref_dQ, dtype, equal_nan=True, atol=3e-2)
     utils.gems_assert_close(res_dK, ref_dK, dtype, equal_nan=True, atol=3e-2)
     utils.gems_assert_close(res_dV, ref_dV, dtype, equal_nan=True, atol=3e-2)
+
+
+@pytest.mark.scaled_dot_product_flash_attention
+@pytest.mark.scaled_dot_product_flash_attention_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "nvidia", reason="CUDA SDPA dispatch")
+@pytest.mark.parametrize("seq_len, causal", [(4, False), (129, True)])
+def test_sdpa_flash_backward_fused_v(seq_len, causal, caplog):
+    # When H == S, swapping the axes preserves the shape.
+    generator = torch.Generator().manual_seed(42)
+
+    def make(factor=1):
+        x = torch.randn(2, seq_len, factor, 4, 128, generator=generator)
+        x = x.to(device=flag_gems.device, dtype=torch.float16)
+        return x[:, :, -1].transpose(1, 2)
+
+    inputs = make(), make(), make(3)
+    grad = torch.randn(inputs[0].shape, generator=generator).to(inputs[0])
+    ref_inputs = [t.detach().cpu().float().requires_grad_() for t in inputs]
+    ref = torch.nn.functional.scaled_dot_product_attention(
+        *ref_inputs, is_causal=causal
+    )
+    ref_grads = torch.autograd.grad(ref, ref_inputs, grad.cpu().float())
+
+    entry = next(item for item in flag_gems._FULL_CONFIG if item[0] == "_" + _SDP_FLASH)
+    adapter = dict(entry[3])[flag_gems.backend_info.dispatch_key]
+    assert adapter is flag_gems._aten_sdpa_flash_backward
+    forward = flag_gems._scaled_dot_product_flash_attention
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(forward)):
+        out, lse, cq, ck, mq, mk, rng, unused, _ = forward(*inputs, 0.0, causal, False)
+    assert (
+        f"{utils.gems_log_prefix(forward)} _SCALED_DOT_PRODUCT_FLASH_ATTENTION"
+        in caplog.text
+    )
+    backward = flag_gems.scaled_dot_product_flash_attention_backward
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(backward)):
+        grads = flag_gems._aten_sdpa_flash_backward(
+            grad, *inputs, out, lse, cq, ck, mq, mk, 0.0, causal, rng, unused
+        )
+    assert (
+        f"{utils.gems_log_prefix(backward)} SCALED_DOT_PRODUCT_FLASH_ATTENTION_BACKWARD"
+        in caplog.text
+    )
+    assert len(grads) == 3
+
+    for actual, expected in zip((out, *grads), (ref, *ref_grads)):
+        torch.testing.assert_close(
+            actual.cpu().float(), expected, atol=0.005, rtol=0.005
+        )
