@@ -51,9 +51,9 @@ are not flat-addressable, tensors with internal overlap, and empty lists --
 delegates to the master executor unchanged, so validation, grouping, staged
 writeback and error messages stay identical to the master implementation.  A
 bf16-only list that is not homogeneous-contiguous is still served by the fused
-bf16 body: a contiguous tensor is launched in place, and a strided one is staged
-through a dense copy and written back, exactly the staging the master executor
-does.  Lists that mix bf16 with another dtype keep the master executor
+bf16 body: a contiguous tensor is launched in place, and a strided one runs
+the same bit-mask body through a stride-aware pointwise launch writing in place.
+Lists that mix bf16 with another dtype keep the master executor
 unchanged and therefore keep its pre-existing bf16 behaviour (the libdevice
 defect above is not introduced by this override).
 """
@@ -63,9 +63,12 @@ import logging
 import torch
 import triton
 import triton.language as tl
+from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
 from flag_gems.ops._foreach_unary import apply_unary
 from flag_gems.utils.foreach import check_tensor_list, has_internal_overlap
+
+from ..utils.pointwise_dynamic import pointwise_dynamic
 
 logger = logging.getLogger(f"flag_gems.ops.{__name__.rsplit('.', 1)[-1]}")
 
@@ -207,6 +210,33 @@ def _trunc_fused16(
         tl.store(p + offs, y.to(x.dtype), mask=offs < n)
 
 
+_STRIDED_CONFIG = CodeGenConfig(
+    512,
+    (65536, 65536, 65536),
+    32,
+    True,
+    prefer_1d_tile=True,
+    buffer_size_limit=4096,
+    isCloseVectorization=False,
+    kunlunAutoGrid=True,
+    unroll_num=8,
+)
+
+
+@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")], config=_STRIDED_CONFIG)
+@triton.jit
+def _trunc_bf16_strided(x):
+    # Same exponent-mask truncation as MODE 0, used for non-contiguous bf16
+    # tensors directly so staging never routes a transposed bf16 view through
+    # the TLE transpose copy path.
+    u = x.to(tl.float32).to(tl.int32, bitcast=True)
+    e = (u >> 23) & 0xFF
+    c = tl.minimum(tl.maximum(150 - e, 0), 31)
+    r = u & (-1 << c)
+    r = tl.where(e < 127, u & (-2147483648), r)
+    return r.to(tl.float32, bitcast=True).to(tl.bfloat16)
+
+
 def _fast_path_ok(tensors):
     """Preconditions the fused launch (and only it) is allowed to assume.
 
@@ -280,11 +310,10 @@ def _run_bf16(tensors):
 
     ``_run_fast`` needs homogeneous contiguous tensors.  Here every tensor is
     served on its own: a contiguous one is launched in place, and a strided one
-    is staged through a dense copy and written back -- the same staging the
-    master executor performs.  Internal overlap gets the executor's exact error
-    message.  This is the bf16 case the master generic body cannot serve
-    correctly (see the module docstring); other dtype fallbacks still use the
-    master executor unchanged.
+    uses the stride-aware pointwise kernel in place.  Internal overlap gets the
+    executor's exact error message.  This is the bf16 case the master generic
+    body cannot serve correctly (see the module docstring); other dtype
+    fallbacks still use the master executor unchanged.
     """
     for t in tensors:
         if t.numel() == 0:
@@ -298,9 +327,7 @@ def _run_bf16(tensors):
         if t.is_contiguous():
             _run_fast([t])
             continue
-        staged = t.contiguous()
-        _run_fast([staged])
-        t.copy_(staged)
+        _trunc_bf16_strided(t, out0=t)
 
 
 def _foreach_trunc_(self):

@@ -19,6 +19,8 @@ import triton
 import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
+from flag_gems.ops.neg import _needs_graph_op, _neg_graph
+
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
@@ -49,10 +51,23 @@ def _neg_bf16_kernel(src, dst, n, BLOCK: tl.constexpr):
     tl.store(dst + idx, (bits ^ -32768).to(tl.int16), mask=idx < n)
 
 
+@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")], config=config_)
+@triton.jit
+def _neg_bf16_func(x):
+    # Strided bf16 view: bit-flip the sign through fp32 instead of staging with
+    # contiguous(), which on a transposed bf16 tensor routes through the TLE
+    # transpose copy path.
+    bits = x.to(tl.float32).to(tl.int32, bitcast=True)
+    bits = bits ^ -2147483648
+    return bits.to(tl.float32, bitcast=True).to(tl.bfloat16)
+
+
 def _neg_forward(inp, inplace=False):
     if inp.dtype == torch.bfloat16:
         # Work on stored bits so signed zero and NaN payloads match native neg.
-        src = inp.contiguous()
+        if not inp.is_contiguous():
+            return _neg_bf16_func(inp, out0=inp) if inplace else _neg_bf16_func(inp)
+        src = inp
         out = src if inplace else torch.empty_like(src)
         n = src.numel()
         if n:
@@ -60,8 +75,6 @@ def _neg_forward(inp, inplace=False):
                 _neg_bf16_kernel[(triton.cdiv(n, 512),)](
                     src.view(torch.int16), out.view(torch.int16), n, BLOCK=512
                 )
-        if inplace and out is not inp:
-            inp.copy_(out)
         return inp if inplace else out
     if inplace:
         return neg_func(inp, out0=inp)
@@ -80,6 +93,8 @@ class _Neg(torch.autograd.Function):
 
 def neg(A):
     logger.debug("GEMS_KUNLUNXIN NEG")
+    if _needs_graph_op(A):
+        return _neg_graph(A)
     if torch.is_grad_enabled() and A.requires_grad:
         return _Neg.apply(A)
     return _neg_forward(A)
@@ -87,4 +102,6 @@ def neg(A):
 
 def neg_(A):
     logger.debug("GEMS_KUNLUNXIN NEG_")
+    if _needs_graph_op(A):
+        return torch.ops.flag_gems._neg_inplace_graph_v1.default(A)
     return _neg_forward(A, inplace=True)

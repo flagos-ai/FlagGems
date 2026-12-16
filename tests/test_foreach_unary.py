@@ -463,13 +463,11 @@ def _assert_trunc_special(got, want):
     excludes NaN lanes; ``gems_assert_close(equal_nan=True)`` still requires NaN
     to appear exactly where the reference has one.
     """
-    got = got.detach().float().cpu()
-    want = want.detach().float().cpu()
+    got = got.detach().cpu().float()
+    want = want.detach().cpu().float()
     gems_assert_close(got, want, got.dtype, equal_nan=True, atol=0)
     not_nan = ~torch.isnan(want)
-    gems_assert_equal(
-        torch.signbit(got)[not_nan], torch.signbit(want)[not_nan]
-    )
+    gems_assert_equal(torch.signbit(got)[not_nan], torch.signbit(want)[not_nan])
 
 
 @pytest.mark.foreach_trunc_
@@ -513,21 +511,28 @@ def test_accuracy_foreach_unary_trunc_special_values_kunlunxin():
         _gems_op("trunc", inplace=True)(inp)
         _assert_trunc_special(inp[0], ref)
 
-    # A strided bf16 view is not flat-addressable; the override must still use
-    # its corrected bf16 body (staging a dense copy and writing it back).
+    # A gappy bf16 view is not flat-addressable; the override must still use
+    # its corrected bf16 body (staging a dense copy and writing it back into
+    # the original storage without touching the gaps).
+    vals = torch.tensor(values, dtype=torch.float32, device=flag_gems.device).reshape(
+        len(values) // 2, 2
+    )
     base = torch.zeros(
-        (2, len(values) // 2), dtype=torch.float32, device=flag_gems.device
+        (len(values) // 2, 4), dtype=torch.bfloat16, device=flag_gems.device
     )
-    base.reshape(-1)[:] = torch.tensor(
-        values, dtype=torch.float32, device=flag_gems.device
-    )
-    src = base.to(torch.bfloat16).t()
-    ref = to_reference(src.clone())
+    base[:, ::2] = vals.to(torch.bfloat16)
+    src = base[:, ::2]
+    assert not src.is_contiguous()
+
+    ref_base = torch.zeros_like(base)
+    ref_base[:, ::2] = vals.to(torch.bfloat16)
+    ref = to_reference(ref_base[:, ::2])
     _torch_op("trunc", inplace=True)([ref])
 
-    inp = [src.clone()]
+    inp = [src]
     _gems_op("trunc", inplace=True)(inp)
     _assert_trunc_special(inp[0], ref)
+    assert inp[0].stride() == src.stride()
 
 
 @pytest.mark.foreach_unary

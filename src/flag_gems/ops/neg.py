@@ -27,7 +27,9 @@ from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.codegen_config_utils import get_codegen_config
 
 _NVIDIA_NAN_SEMANTICS = tl.constexpr(runtime_device.vendor_name == "nvidia")
-_BF16_NEG_IN_FP32 = tl.constexpr(runtime_device.vendor_name in ("mthreads", "kunlunxin"))
+_BF16_NEG_IN_FP32 = tl.constexpr(
+    runtime_device.vendor_name in ("mthreads", "kunlunxin")
+)
 
 
 @triton.jit
