@@ -31,6 +31,7 @@ from flag_gems.ops import *  # noqa: F403
 from flag_gems.ops._dirichlet_grad import _HAS_MAP_ELEMENTWISE
 from flag_gems.ops._upsample_nearest_exact2d import _upsample_nearest_exact2d_out
 from flag_gems.ops.real import real_conjugate, real_device
+from flag_gems.ops.sgn import _sgn_view_keys
 from flag_gems.ops.sparse_coo_tensor_with_dims_and_tensors import (
     HAS_NATIVE_SPARSE_COO_CONSTRUCTOR as _HAS_NATIVE_SPARSE_COO_CONSTRUCTOR,
 )
@@ -88,6 +89,15 @@ SPARSE_CSR_DISPATCH_KEY = "SparseCsr" + backend_info.dispatch_key
 SPARSE_CUDA_DISPATCH_KEY = torch._C.DispatchKey.SparseCUDA.name
 SPARSE_DISPATCH_KEY = "Sparse" + backend_info.dispatch_key
 QUANTIZED_DISPATCH_KEY = "Quantized" + backend_info.dispatch_key
+
+
+def _sgn_dispatch(op, fn):
+    if vendor_name != "ascend":
+        return ()
+    extra = ((AUTOGRAD_BACKEND_DISPATCH_KEY, fn),) if op == "sgn_" else ()
+    if hasattr(torch.library, "get_kernel"):
+        extra += _sgn_view_keys(op, fn)
+    return extra
 
 
 def torch_ge(v):
@@ -2642,10 +2652,11 @@ _FULL_CONFIG = (
         "sgn",
         sgn,
         None,
-        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+        + _sgn_dispatch("sgn", sgn),
     ),
-    ("sgn.out", sgn_out),
-    ("sgn_", sgn_),
+    ("sgn.out", sgn_out, None, _sgn_dispatch("sgn.out", sgn_out)),
+    ("sgn_", sgn_, None, _sgn_dispatch("sgn_", sgn_)),
     ("sigmoid", sigmoid),
     ("sigmoid_", sigmoid_),
     ("sigmoid_backward", sigmoid_backward),
