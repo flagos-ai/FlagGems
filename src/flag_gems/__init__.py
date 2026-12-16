@@ -3207,6 +3207,7 @@ __all__ = [
     "only_enable",
     "pdist_backward",
     "slow_conv2d_forward_backward",
+    "softmax_backward",
     "sparse_addmm_backward",
     "sparse_coo_tensor_with_dims_and_tensors_backward",
     "sparse_log_softmax_backward",
