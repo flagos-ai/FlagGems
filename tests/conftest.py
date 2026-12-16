@@ -56,6 +56,73 @@ device = flag_gems.device
 TIMESTAMP = datetime.now().strftime("%Y%m%d_%H%M%S")
 REPORT_FILE = "accuracy_result.json"
 
+# Some CPU reference implementations need PyTorch built with LAPACK/BLAS; a
+# backend image whose CPU torch lacks them fails those references with a
+# fixed RuntimeError instead of a numeric mismatch. Probe once, lazily.
+_CPU_LAPACK_AVAILABLE = None
+_LAPACK_REFERENCE_ERRORS = (
+    "requires compiling PyTorch with LAPACK",
+    "requires compiling PyTorch with BLAS",
+    "LAPACK library not found",
+)
+
+
+def cpu_lapack_available():
+    """Whether the CPU torch can run the LAPACK/BLAS-backed references."""
+    global _CPU_LAPACK_AVAILABLE
+    if _CPU_LAPACK_AVAILABLE is None:
+        try:
+            torch.linalg.svd(torch.eye(2))
+            torch.linalg.qr(torch.eye(2))
+            _CPU_LAPACK_AVAILABLE = True
+        except RuntimeError:
+            _CPU_LAPACK_AVAILABLE = False
+    return _CPU_LAPACK_AVAILABLE
+
+
+def _cpu_lapack_reference_error(report):
+    """The LAPACK/BLAS build error a reference raised, if that is the cause."""
+    if not getattr(report, "failed", False):
+        return None
+    try:
+        message = report.longrepr.reprcrash.message
+    except AttributeError:
+        return None
+    for marker in _LAPACK_REFERENCE_ERRORS:
+        if marker in message:
+            return message
+    return None
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    """Skip a case whose only failure is a CPU reference needing LAPACK/BLAS.
+
+    Narrow by construction: the architecture probe must fail, the exception
+    must be the exact LAPACK/BLAS build error, and only a raised RuntimeError
+    is converted. A failed assertion (a numeric mismatch) is never skipped.
+    """
+    outcome = yield
+    report = outcome.get_result()
+    if call.excinfo is None or not issubclass(call.excinfo.type, RuntimeError):
+        return
+    if cpu_lapack_available():
+        return
+    if _cpu_lapack_reference_error(report) is None:
+        return
+    report.outcome = "skipped"
+    # pytest's status reporting keys on hasattr(report, "wasxfail"), so the
+    # attribute has to be absent (setting it to None still reports XFAIL).
+    if hasattr(report, "wasxfail"):
+        del report.wasxfail
+    report.longrepr = (
+        "tests/conftest.py",
+        0,
+        "CPU reference needs a PyTorch LAPACK/BLAS build; this image's CPU "
+        "torch has none (probed via torch.linalg.svd/qr). Environment gap, "
+        "not an operator defect.",
+    )
+
 
 def pytest_addoption(parser):
     parser.addoption(
