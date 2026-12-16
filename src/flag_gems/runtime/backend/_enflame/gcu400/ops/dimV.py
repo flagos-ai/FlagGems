@@ -16,12 +16,7 @@ import logging
 
 import torch
 
-from ._dimI import ensure_sparse_coo_gcu_fallback
-
 logger = logging.getLogger(__name__)
-
-# Share GCU400's sparse COO constructor compatibility layer with _dimI, so importing this module alone also works.
-ensure_sparse_coo_gcu_fallback()
 
 
 def _dimV(self: torch.Tensor) -> int:
@@ -29,27 +24,25 @@ def _dimV(self: torch.Tensor) -> int:
 
     Mirrors ``aten::_dimV(Tensor self) -> int``. This is a pure layout-metadata
     query: the result never depends on stored element data, so it is computed
-    from TensorImpl properties without re-dispatching the ``_dimV`` operator
-    itself (re-entering the dispatcher from inside a registered Sparse kernel
-    would recurse into this implementation).
+    from TensorImpl properties without re-dispatching ``_dimV`` (re-entering
+    the dispatcher from inside a registered Sparse kernel would recurse here).
 
-    Semantics by layout (verified against native ATen on H20, torch
-    2.8.0a0+5228986c39.nv25.05):
-    - ``torch.sparse_coo``: ``sparse_dim`` equals ``self._indices().shape[0]``
-      (the leading index-matrix dimension), so ``_dimV == dim() -
-      indices.shape[0]``. Plain 2-D COO gives 0, hybrid COO tensors (values
-      with trailing dense dimensions) give ``dim() - 1``, zero-nnz and
-      uncoalesced COO behave identically to coalesced plain COO (metadata is
-      unaffected by coalescing state).
+    Semantics by layout:
+    - ``torch.sparse_coo``: ``_dimV`` equals ``self.dense_dim()`` (plain COO
+      gives 0; hybrid COO with trailing dense dims gives ``dim() - 1``;
+      zero-nnz and uncoalesced COO behave identically, since metadata is
+      independent of coalescing state).
     - Every other layout: native ATen registers ``aten::_dimV`` only for the
-      Sparse (COO) backends — strided, CSR/CSC (and BSR/BSC) raise
-      ``NotImplementedError`` natively ("Could not run 'aten::_dimV' ... from
-      the 'CUDA'/'SparseCsrCUDA' backend"). Mirror that contract here instead
-      of guessing a formula.
+      Sparse (COO) backends, so strided / CSR / CSC (and BSR / BSC) raise
+      ``NotImplementedError`` here to mirror that contract.
+
+    Enflame GCU400 has no sparse-COO TensorImpl, so this is a pure host-side
+    Python query; ``Tensor.is_sparse`` is a single TensorImpl property read
+    (cheaper than comparing the ``layout`` enum) and still restricts the
+    result to the COO layouts that ``aten::_dimV`` supports.
     """
-    logger.debug("GEMS_ENFLAME_GCU400 _DIMV")
-    if self.layout == torch.sparse_coo:
-        return self.dim() - self._indices().shape[0]
+    if self.is_sparse:
+        return self.dense_dim()
     raise NotImplementedError(
         f"Could not run 'aten::_dimV' with arguments from the '{self.layout}' layout; "
         "aten::_dimV is only registered for the Sparse (COO) backends"

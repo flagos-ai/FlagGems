@@ -16,12 +16,6 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops._native_batch_norm_legit import (
-    _native_batch_norm_legit,
-    _native_batch_norm_legit_no_stats,
-    _native_batch_norm_legit_no_stats_out,
-    _native_batch_norm_legit_out,
-)
 
 from . import base, consts
 
@@ -108,7 +102,7 @@ def test_native_batch_norm_legit():
     _run_benchmark(
         "native_batch_norm_legit",
         torch.ops.aten._native_batch_norm_legit.default,
-        _native_batch_norm_legit,
+        flag_gems._native_batch_norm_legit,
         _default_input_fn,
     )
 
@@ -118,26 +112,40 @@ def test_native_batch_norm_legit_no_stats():
     _run_benchmark(
         "native_batch_norm_legit_no_stats",
         torch.ops.aten._native_batch_norm_legit.no_stats,
-        _native_batch_norm_legit_no_stats,
+        flag_gems._native_batch_norm_legit_no_stats,
         _no_stats_input_fn,
     )
 
 
+@pytest.mark.skip_native(
+    vendors=["enflame"],
+    reason=(
+        "torch_gcu has no PrivateUse1 kernel for aten::_native_batch_norm_legit.out; its CPU fallback "
+        "cannot serve the benchmark, so there is no native baseline"
+    ),
+)
 @pytest.mark.native_batch_norm_legit_out
 def test_native_batch_norm_legit_out():
     _run_benchmark(
         "native_batch_norm_legit_out",
         torch.ops.aten._native_batch_norm_legit.out,
-        _native_batch_norm_legit_out,
+        flag_gems._native_batch_norm_legit_out,
         _out_input_fn,
     )
 
 
+@pytest.mark.skip_native(
+    vendors=["enflame"],
+    reason=(
+        "torch_gcu has no PrivateUse1 kernel for aten::_native_batch_norm_legit.no_stats_out; its CPU fallback "
+        "cannot serve the benchmark, so there is no native baseline"
+    ),
+)
 @pytest.mark.native_batch_norm_legit_no_stats_out
 def test_native_batch_norm_legit_no_stats_out():
     _run_benchmark(
         "native_batch_norm_legit_no_stats_out",
         torch.ops.aten._native_batch_norm_legit.no_stats_out,
-        _native_batch_norm_legit_no_stats_out,
+        flag_gems._native_batch_norm_legit_no_stats_out,
         _no_stats_out_input_fn,
     )
