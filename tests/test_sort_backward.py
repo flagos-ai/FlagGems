@@ -68,10 +68,15 @@ def to_cpu(value):
     return value
 
 
-def sort_backward_dtypes():
+def sort_backward_dtypes(mark_fp64=False):
     # These tests compare against native torch.sort, so FP64 is usable only
     # when the backend advertises FP64 support. MUSA can allocate FP64 tensors
     # but its native muDNN sort has no FP64 kernel.
+    if mark_fp64:
+        return [
+            *dict.fromkeys(utils.FLOAT_DTYPES),
+            pytest.param(torch.float64, marks=utils._SKIP_FP64),
+        ]
     if not utils.fp64_is_supported:
         return utils.FLOAT_DTYPES
     return list(dict.fromkeys([*utils.FLOAT_DTYPES, torch.float64]))
@@ -191,7 +196,7 @@ def test_registered_forward_backward(op):
         torch.testing.assert_close(a, b, rtol=3e-05, atol=2e-06)
 
 
-_test_sort_edges_DTYPES = sort_backward_dtypes()
+_test_sort_edges_DTYPES = sort_backward_dtypes(mark_fp64=True)
 
 
 def close(a, b, dtype):
