@@ -274,6 +274,9 @@ def _finish_complex_reduction(
     if OUTPUT_COMPLEX:
         tl.store(output + 2 * index, real, valid)
         tl.store(output + 2 * index + 1, imag, valid)
+    elif tl.constexpr(output.dtype.element_ty == tl.int1):
+        # A non-zero count is true even when its low byte is zero.
+        tl.store(output + index, real != 0, valid)
     else:
         tl.store(output + index, real, valid)
 
