@@ -209,9 +209,26 @@ def conv2d_forward_kernel(
     tl.store(output_pointer, accum, mask=output_mask)
 
 
+def _conv2d_backward_weight_configs():
+    """Tuned backward-weight configs that can launch on this backend."""
+    configs = runtime.get_tuned_config("conv2d_backward_weight")
+    if runtime.device.vendor_name == "metax":
+        # MACA caps private memory at 4 KB/thread. The 128x128 and 128x256
+        # (BLOCK_CI_HK_WK x BLOCK_CO) tiles request 7 KB and 13 KB/thread in
+        # this kernel and fail to launch from the autotuner; the 128x64 tile
+        # fits. Keep tiles at or below 128x64.
+        configs = [
+            config
+            for config in configs
+            if config.kwargs.get("BLOCK_CI_HK_WK", 1) * config.kwargs.get("BLOCK_CO", 1)
+            <= 128 * 64
+        ]
+    return configs
+
+
 @libentry()
 @triton.autotune(
-    configs=runtime.get_tuned_config("conv2d_backward_weight"),
+    configs=_conv2d_backward_weight_configs(),
     key=[
         "in_n",
         "input_height",
