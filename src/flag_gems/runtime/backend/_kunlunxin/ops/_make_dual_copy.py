@@ -16,9 +16,13 @@ Every dtype is copied bit-exactly: the integer reinterpretation is a zero-copy
 layout view, so NaN payloads, signed zeros, bool and complex payloads survive.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _SBLOCK = 2048
 _SWARPS = 4
@@ -325,4 +329,5 @@ def run(primal, tangent=None, level=0, out=None, *args, **kwargs):
 # ---------------------------------------------------------------------------
 def _make_dual_copy(primal, tangent, level):
     """Return an independent copy of ``primal`` (functional overload)."""
+    logger.debug("GEMS_KUNLUNXIN _MAKE_DUAL_COPY")
     return run(primal, tangent, level)
