@@ -416,7 +416,7 @@ def _forward_impl(self, target, weight, reduction_val, ignore_index_val):
 
 
 def nll_loss2d_forward(self, target, weight=None, reduction=1, ignore_index=-100):
-    logger.debug("GEMS_ENFLAME NLL_LOSS2D_FWD")
+    logger.debug("GEMS_ENFLAME_GCU400 NLL_LOSS2D_FWD")
     if self.device.type != flag_gems.device or target.device.type != flag_gems.device:
         raise RuntimeError("nll_loss2d_forward: expected tensors on the GCU device")
     assert self.ndim == 4, "nll_loss2d_forward: expected 4D input (N, C, H, W)"
@@ -438,7 +438,7 @@ def nll_loss2d_backward(
     ignore_index=-100,
     total_weight=None,
 ):
-    logger.debug("GEMS_ENFLAME NLL_LOSS2D_BWD")
+    logger.debug("GEMS_ENFLAME_GCU400 NLL_LOSS2D_BWD")
     N, C, H, W = self.shape
     HW = H * W
     total = N * HW
@@ -655,7 +655,7 @@ def nll_loss_backward(
     ignore_index=-100,
     total_weight=None,
 ):
-    logger.debug("GEMS_ENFLAME NLL_LOSS_BWD")
+    logger.debug("GEMS_ENFLAME_GCU400 NLL_LOSS_BWD")
     N = 1 if self.ndim == 1 else self.shape[0]
     C = self.shape[-1]
     reduction = _as_int(reduction)
@@ -982,7 +982,7 @@ def nll_loss_forward(self, target, weight=None, reduction=1, ignore_index=-100):
     # V1 (skip autograd.Function wrapper) rolled back: the Autograd-key
     # override swallows grad-mode recording, so without apply() the
     # aten::nll_loss output loses requires_grad entirely (verified).
-    logger.debug("GEMS_ENFLAME NLL_LOSS_FWD")
+    logger.debug("GEMS_ENFLAME_GCU400 NLL_LOSS_FWD")
     return NllLossForwardFunctionGCU400.apply(
         self, target, weight, reduction, ignore_index
     )

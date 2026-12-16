@@ -14,6 +14,7 @@ backend's autotuned mm/bmm — see the note above that helper.
 
 import contextlib
 import importlib
+import logging
 import os
 
 import torch
@@ -29,9 +30,10 @@ from flag_gems.ops.linalg_matrix_power import (
     _eye_like,
     _inverse,
     _trsm_solve_register,
-    logger,
 )
 from flag_gems.utils import libentry
+
+logger = logging.getLogger(__name__)
 
 # NB: bind the *module* explicitly - ``import flag_gems.ops.linalg_matrix_power
 # as _generic`` would resolve through the package attribute, which the
@@ -840,6 +842,7 @@ def linalg_matrix_power(
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Public entry — the dispatch below plus the operator-local safety layer."""
+    logger.debug("GEMS_METAX LINALG_MATRIX_POWER")
     with _mp_aabs_off():
         return _linalg_matrix_power(A, n, out=out)
 
