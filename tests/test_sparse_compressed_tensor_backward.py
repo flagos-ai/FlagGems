@@ -188,10 +188,11 @@ def test_sparse_compressed_tensor_infer_size_cpu_indices():
     result = flag_gems.sparse_compressed_tensor(
         crow, plain, values, layout=torch.sparse_csr, device=values.device
     )
+    ref_values = utils.to_reference(values)
     expected = torch.sparse_compressed_tensor(
-        crow.to(values.device),
-        plain.to(values.device),
-        values,
+        crow.to(ref_values.device),
+        plain.to(ref_values.device),
+        ref_values,
         layout=torch.sparse_csr,
     )
     utils.gems_assert_close(result.to_dense(), expected.to_dense(), torch.float32)
