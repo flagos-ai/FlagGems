@@ -78,7 +78,11 @@ jobs:
       # behavior or break on a cache miss; bump deliberately when needed.
       - name: Install pre-commit and pyyaml
         if: github.event_name != 'merge_group'
-        run: pip install "pre-commit==4.2.0" "pyyaml==6.0.2"
+        run: pip install "pre-commit==4.2.0" "pyyaml==6.0.2" "pytest==9.0.3"
+
+      - name: Test PR test selection and coverage guards
+        if: github.event_name != 'merge_group'
+        run: python -m pytest tools/ci_checks/tests/test_pr_test_selection.py -q
 
       # On PRs lint only the files the PR touched; hooks with pass_filenames:
       # false still run when a file matching their `files:` regex changed. The
