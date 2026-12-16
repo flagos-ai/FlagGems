@@ -1542,6 +1542,7 @@ from .sgn import sgn, sgn_out
 from .sgn import sgn_backward
 from .shape_as_tensor import shape_as_tensor
 from .sign import sign, sign_, sign_out
+from .sign import sign_backward
 from .signbit import signbit_out
 from .sinc import sinc, sinc_
 from .sinh import sinh
@@ -3274,6 +3275,7 @@ __all__ = [
     "sigmoid_backward",
     "sign",
     "sign_",
+    "sign_backward",
     "sign_out",
     "signbit",
     "signbit_out",
