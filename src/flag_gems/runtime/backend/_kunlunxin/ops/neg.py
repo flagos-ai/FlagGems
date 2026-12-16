@@ -92,16 +92,28 @@ class _Neg(torch.autograd.Function):
 
 
 def neg(A):
-    logger.debug("GEMS_KUNLUNXIN NEG")
     if _needs_graph_op(A):
         return _neg_graph(A)
+    logger.debug("GEMS_KUNLUNXIN NEG")
     if torch.is_grad_enabled() and A.requires_grad:
         return _Neg.apply(A)
     return _neg_forward(A)
 
 
-def neg_(A):
+def _neg_inplace_cuda(inp):
     logger.debug("GEMS_KUNLUNXIN NEG_")
-    if _needs_graph_op(A):
-        return torch.ops.flag_gems._neg_inplace_graph_v1.default(A)
-    return _neg_forward(A, inplace=True)
+    return _neg_forward(inp, inplace=True)
+
+
+if not hasattr(torch, "_kunlunxin_neg_inplace_lib"):
+    _NEG_INPLACE_LIB = torch.library.Library("flag_gems", "FRAGMENT")
+    _NEG_INPLACE_LIB.impl("_neg_inplace_graph_v1", _neg_inplace_cuda, "CUDA")
+    torch._kunlunxin_neg_inplace_lib = _NEG_INPLACE_LIB
+
+
+def neg_(A):
+    # Call the graph custom op unconditionally: Dynamo traces this wrapper
+    # directly, and a Python branch on torch.compiler.is_compiling() before an
+    # in-place alias custom op drops its autograd edge on the compiled path.
+    # The CUDA implementation above keeps the vendor fast path.
+    return torch.ops.flag_gems._neg_inplace_graph_v1.default(A)
