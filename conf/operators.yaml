@@ -12913,6 +12913,20 @@ ops:
   - BLAS
   stages:
   - alpha: '5.4'
+- id: linalg_lstsq_backward
+  description: |
+    Gradients of the gels least-squares solution with respect to the coefficient
+    matrix and the right-hand side, computed with Triton kernels.
+  for:
+    - linalg_lstsq
+  labels:
+    - aten
+    - KernelGen
+  kind:
+    - LinearAlg
+    - BLAS
+  stages:
+    - alpha: '5.6'
 - id: linalg_lu
   description: 'Computes the LU factorization with partial pivoting of a matrix and
 
