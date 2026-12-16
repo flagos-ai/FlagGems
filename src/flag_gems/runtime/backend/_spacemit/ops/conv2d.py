@@ -22,9 +22,60 @@ from flag_gems import runtime
 from flag_gems.ops.conv2d import conv2d as _general_conv2d
 from flag_gems.utils import libentry, libtuner
 
+from ..utils.config_pre_hook import supports_conv2d_bmm
 from .bmm import bmm_kernel
 
 logger = logging.getLogger(__name__)
+
+# Share the BMM implementation, not its tuning state or architecture policy.
+conv2d_x60_kernel = libentry()(
+    libtuner(
+        configs=runtime.get_tuned_config("conv2d_bmm"),
+        key=["batch", "M", "N", "K"],
+        disable_aabs=True,
+    )(bmm_kernel.jit_function)
+)
+
+
+@libentry()
+@triton.jit
+def _x60_columns(
+    X,
+    Col,
+    C,
+    H,
+    W,
+    KH,
+    KW,
+    OH,
+    OW,
+    sh,
+    sw,
+    ph,
+    pw,
+    dh,
+    dw,
+    sn,
+    sc,
+    sy,
+    sx,
+    blocks_per_row,
+    tasks,
+    BLOCK: tl.constexpr,
+):
+    # Each task writes a contiguous slice of one output row in [N, K, OH*OW].
+    # The grid stays bounded even for large spatial dimensions or batches.
+    for task in tl.range(tl.program_id(0), tasks, tl.num_programs(0)):
+        line = task // blocks_per_row
+        row = line // OH
+        nc = row // (KH * KW)
+        ih = line % OH * sh + row // KW % KH * dh - ph
+        ow = task % blocks_per_row * BLOCK + tl.arange(0, BLOCK)
+        iw = ow * sw + row % KW * dw - pw
+        base = X + nc // C * sn + nc % C * sc + ih * sy
+        valid = (ih >= 0) & (ih < H) & (iw >= 0) & (iw < W) & (ow < OW)
+        values = tl.load(base + iw * sx, mask=valid, other=0.0)
+        tl.store(Col + line * OW + ow, values, mask=ow < OW)
 
 
 @libentry()
@@ -238,8 +289,43 @@ def conv2d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
     if N == 0:
         return output
     K, L = CG * KH * KW, oh * ow
-    if (KH, KW, sh, sw, ph, pw) == (1, 1, 1, 1, 0, 0):
-        columns = input.reshape(N * groups, K, L)
+    pointwise = (KH, KW, sh, sw, ph, pw) == (1, 1, 1, 1, 0, 0)
+    use_x60 = (
+        groups == 1
+        and OC >= 64
+        and L >= 64
+        and (pointwise or N * K * L * input.element_size() <= 16 * 1024**2)
+        and supports_conv2d_bmm(input.dtype)
+    )
+    if pointwise or use_x60:
+        if pointwise:
+            columns = input.reshape(N * groups, K, L)
+        else:
+            columns = input.new_empty((N, K, L))
+            block = min(triton.next_power_of_2(ow), 128)
+            blocks_per_row = triton.cdiv(ow, block)
+            tasks = N * K * oh * blocks_per_row
+            _x60_columns[(min(tasks, 128),)](
+                input,
+                columns,
+                C,
+                IH,
+                IW,
+                KH,
+                KW,
+                oh,
+                ow,
+                sh,
+                sw,
+                ph,
+                pw,
+                dh,
+                dw,
+                *input.stride(),
+                blocks_per_row,
+                tasks,
+                block,
+            )
         weights = weight.reshape(groups, OC // groups, K)
         weights = (
             weights.unsqueeze(0)
@@ -268,7 +354,8 @@ def conv2d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
             )
             return (min(tiles, meta["num_ctas"], 512),)
 
-        bmm_kernel[grid](
+        kernel = conv2d_x60_kernel if use_x60 else bmm_kernel
+        kernel[grid](
             weights,
             columns,
             result,

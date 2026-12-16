@@ -132,6 +132,39 @@ def test_conv2d(
         utils.gems_assert_close(res_bias_grad, ref_bias_grad, dtype)
 
 
+@pytest.mark.conv2d
+@pytest.mark.skipif(vendor_name != "spacemit", reason="SpacemiT inference path")
+@pytest.mark.parametrize(
+    "shape, kernel, stride, padding, dilation",
+    [
+        ((2, 65, 9, 9), 1, 1, 0, 1),
+        ((2, 9, 19, 23), 3, (2, 1), (2, 1), (2, 1)),
+        ((2, 3, 11, 261), 3, (1, 2), 1, 1),
+        ((17, 9, 11), 2, 1, "same", 1),
+    ],
+)
+@torch.no_grad()
+def test_conv2d_spacemit_inference(shape, kernel, stride, padding, dilation, caplog):
+    # The training tests use the generic backward-capable implementation.
+    # Exercise strided inputs and bias, shared weights, and M/N/K tails here.
+    options = {
+        "generator": torch.Generator(device=flag_gems.device).manual_seed(97),
+        "dtype": torch.float32,
+        "device": flag_gems.device,
+    }
+    x = torch.randn((*shape[:-1], 2 * shape[-1]), **options)[..., 1::2]
+    weight = torch.randn((67, shape[-3], kernel, kernel), **options)
+    bias = torch.randn(134, **options)[::2]
+
+    expected = torch.nn.functional.conv2d(
+        x.double(), weight.double(), bias.double(), stride, padding, dilation
+    )
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.conv2d)):
+        actual = flag_gems.conv2d(x, weight, bias, stride, padding, dilation)
+    assert "GEMS_SPACEMIT CONV2D" in caplog.text
+    utils.gems_assert_close(actual, expected, torch.float32)
+
+
 @pytest.mark.conv2d_padding
 @pytest.mark.skipif(vendor_name == "hygon", reason="Issue #2802: operator doesn't work")
 @pytest.mark.parametrize("shape, kernel,groups", SHAPE_CONV2D)

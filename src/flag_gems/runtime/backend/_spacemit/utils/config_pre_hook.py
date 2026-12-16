@@ -49,6 +49,7 @@ LEGAL_CONFIGS = {
     "0xA03C": {
         "mm": _GEMM_CONFIG_A03C,
         "bmm": _GEMM_CONFIG_A03C,
+        "conv2d_bmm": {torch.float32: [{"MICRO_M": 8, "MICRO_N": 8, "MICRO_K": 8}]},
         "addmm": _GEMM_CONFIG_A03C,
         "attention": _GEMM_CONFIG_A03C,
     },
@@ -66,7 +67,7 @@ LEGAL_CONFIGS = {
     },
 }
 
-SUPPORTED_OPS = ["mm", "bmm", "addmm", "attention"]
+SUPPORTED_OPS = ["mm", "bmm", "conv2d_bmm", "addmm", "attention"]
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +77,11 @@ def get_current_arch_id():
 
     arch_id = triton.runtime.driver.active.current_arch_id
     return arch_id
+
+
+def supports_conv2d_bmm(dtype):
+    arch = LEGAL_CONFIGS.get(get_current_arch_id(), {})
+    return dtype in arch.get("conv2d_bmm", {})
 
 
 def _strip_spacemit_suffix(op_name):
