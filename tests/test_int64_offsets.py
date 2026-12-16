@@ -10,8 +10,7 @@ from flag_gems.ops.t_copy import copy_1d_strided_kernel
 from flag_gems.ops.view_copy import _view_copy_kernel
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available()
-    or torch.cuda.mem_get_info()[0] < 6 * 2**30,
+    not torch.cuda.is_available() or torch.cuda.mem_get_info()[0] < 6 * 2**30,
     reason="needs CUDA with >6 GiB free for >2**31-element tensors",
 )
 
@@ -39,8 +38,6 @@ def test_t_copy_1d_int64_offsets():
     n = 2**31 + 1024
     x = torch.full((n,), 3, dtype=torch.uint8, device="cuda")
     out = torch.empty_like(x)
-    copy_1d_strided_kernel[(triton.cdiv(n, 1024),)](
-        x, out, 1, 1, n, BLOCK_SIZE=1024
-    )
+    copy_1d_strided_kernel[(triton.cdiv(n, 1024),)](x, out, 1, 1, n, BLOCK_SIZE=1024)
     torch.cuda.synchronize()
     assert out[-1].item() == 3
