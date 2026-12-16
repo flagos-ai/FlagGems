@@ -498,7 +498,7 @@ def _as_plain(x, rdtype):
 
 
 def ldexp_(self, other, **kwargs):
-    logger.debug("GEMS_METAX LDEXP")
+    logger.debug("GEMS_METAX LDEXP_")
     if other is None:
         other = kwargs.get("other", kwargs.get("exponent", None))
     if other is None:
