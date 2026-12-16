@@ -372,6 +372,14 @@ def _reduce_needs_fp32_upcast(dtype, reduce):
 
 
 def scatter(inp, dim, index, src, reduce=None):
+    if (
+        index.numel() == 0
+        or not all(t.is_contiguous() for t in (inp, index, src))
+        or inp.numel() >= 2**31
+    ):
+        from flag_gems.ops.scatter import scatter as common_scatter
+
+        return common_scatter(inp, dim, index, src, reduce)
     logger.debug("GEMS_ENFLAME_GCU400 SCATTER")
 
     orig_dtype = inp.dtype
@@ -425,6 +433,14 @@ def scatter(inp, dim, index, src, reduce=None):
 
 
 def scatter_(inp, dim, index, src, reduce=None):
+    if (
+        index.numel() == 0
+        or not all(t.is_contiguous() for t in (inp, index, src))
+        or inp.numel() >= 2**31
+    ):
+        from flag_gems.ops.scatter import scatter_ as common_scatter
+
+        return common_scatter(inp, dim, index, src, reduce)
     logger.debug("GEMS_ENFLAME_GCU400 SCATTER_")
 
     orig_dtype = inp.dtype
