@@ -328,8 +328,8 @@ def test_scatter_cloned_stride_is_independent():
     actual = flag_gems.scatter(
         base[::2], 0, index.to(flag_gems.device), source.to(flag_gems.device)
     )
-    torch.testing.assert_close(actual.cpu(), expected)
-    torch.testing.assert_close(base.cpu(), cpu)
+    utils.gems_assert_equal(actual.cpu(), expected)
+    utils.gems_assert_equal(base.cpu(), cpu)
 
 
 @pytest.mark.scatter_add_
@@ -348,7 +348,7 @@ def test_scatter_add_updates_original_nonlast_dimension(dtype, strided):
         view, 0, idx.to(flag_gems.device), src.to(flag_gems.device)
     )
     assert result is view
-    torch.testing.assert_close(base.cpu(), expected)
+    utils.gems_assert_equal(base.cpu(), expected)
 
 
 @pytest.mark.scatter_
@@ -357,7 +357,7 @@ def test_scatter_empty_is_identity():
     idx = torch.empty(0, dtype=torch.int64, device=flag_gems.device)
     src = torch.empty(0, device=flag_gems.device)
     assert flag_gems.scatter_(x, 0, idx, src) is x
-    torch.testing.assert_close(x.cpu(), torch.ones(3))
+    utils.gems_assert_equal(x.cpu(), torch.ones(3))
 
 
 @pytest.mark.scatter
@@ -381,7 +381,7 @@ def test_scatter_empty_int32_public(index_shape, inplace, add):
         actual = overload(inp, 0, index, source)
     if inplace:
         assert actual is inp
-    torch.testing.assert_close(actual.cpu(), expected)
+    utils.gems_assert_equal(actual.cpu(), expected)
 
 
 @pytest.mark.scatter_
@@ -402,7 +402,7 @@ def test_scatter_overlap_guard_precedes_launch(monkeypatch, operand):
     monkeypatch.setattr(common, "_scatter_launch", no_launch)
     with pytest.raises(RuntimeError, match="single memory location"):
         common.scatter_(inp, 0, index, source)
-    torch.testing.assert_close(inp, before)
+    utils.gems_assert_equal(inp, before)
 
 
 @pytest.mark.scatter
@@ -422,3 +422,24 @@ def test_scatter_nonempty_int32_still_rejected_before_launch(monkeypatch):
     monkeypatch.setattr(common, "clone_strided", no_clone)
     with pytest.raises(RuntimeError, match="int64"):
         common.scatter(inp, 0, index, source)
+
+
+@pytest.mark.scatter
+@pytest.mark.parametrize(
+    "ranks", [(0, 0, 1), (0, 1, 0), (0, 1, 1), (1, 0, 0), (1, 0, 1), (1, 1, 0)]
+)
+@pytest.mark.parametrize("dim", [-1, 0])
+def test_scatter_mixed_scalar_layouts(ranks, dim):
+    import importlib
+
+    common = importlib.import_module("flag_gems.ops.scatter")
+    inp, index, src = (
+        torch.tensor([0, value], device=flag_gems.device)[1:].reshape((1,) * rank)
+        for value, rank in zip((4.0, 0, 7.0), ranks)
+    )
+    expected = inp.cpu().scatter(dim, index.cpu(), src.cpu())
+    result = common.scatter(inp, dim, index, src)
+    utils.gems_assert_equal(result.cpu(), expected)
+    assert inp.item() == 4.0
+    assert common.scatter_(inp, dim, index, src) is inp
+    utils.gems_assert_equal(inp.cpu(), expected)

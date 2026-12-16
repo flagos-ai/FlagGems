@@ -374,7 +374,12 @@ def _validate_scatter(inp, dim, index, src, reduce):
     if index.numel() == 0:
         return dim
     if inp.ndim != index.ndim or inp.ndim != src.ndim:
-        raise RuntimeError("scatter operands must have the same rank")
+        # ATen treats a scalar as a length-one vector on the scatter axis.
+        if ndim != 1 or index.ndim > 1 or src.ndim > 1 or inp.numel() == 0:
+            raise RuntimeError("scatter operands must have the same rank")
+        if index.numel() > src.numel():
+            raise RuntimeError("scatter index must not be larger than source")
+        return dim
     for axis in range(inp.ndim):
         if index.shape[axis] > src.shape[axis]:
             raise RuntimeError("scatter index must not be larger than source")
@@ -387,8 +392,10 @@ def _scatter_launch(inp, dim, index, src, reduce, out):
     if index.numel() == 0:
         return out
     result = out
-    if inp.ndim == 0:
-        inp, out, index, src = (t.reshape(1) for t in (inp, out, index, src))
+    if inp.ndim == 0 or index.ndim == 0 or src.ndim == 0:
+        inp, out, index, src = (
+            t.unsqueeze(0) if t.ndim == 0 else t for t in (inp, out, index, src)
+        )
     src_strided = src.as_strided(index.shape, src.stride())
     # The cloned destination can have different strides from the original view.
     out_restrided = restride_dim(out, dim, index.shape)
