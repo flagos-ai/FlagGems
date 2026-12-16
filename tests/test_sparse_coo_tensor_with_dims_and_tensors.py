@@ -117,7 +117,7 @@ def test_sparse_coo_tensor_redispatches_to_payload_device(on_cpu):
     else:
         result_dense = result.coalesce().to_dense()
         expected_dense = expected.coalesce().to_dense()
-    torch.testing.assert_close(result_dense, expected_dense)
+    utils.gems_assert_close(result_dense, expected_dense, values.dtype)
 
 
 @pytest.mark.sparse_coo_tensor_with_dims_and_tensors
