@@ -64,6 +64,122 @@ def test_trunc_(shape, dtype):
     utils.gems_assert_equal(res_out, ref_out)
 
 
+@pytest.mark.trunc_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend override coverage"
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("strided", [False, True])
+def test_trunc_inplace_ascend(dtype, strided, caplog):
+    max_finite = torch.finfo(dtype).max
+    host = torch.tensor(
+        SPECIAL_VALUES + [max_finite, -max_finite, min(max_finite, 2.0**23)],
+        dtype=dtype,
+    ).repeat(4, 1)
+    target = host.to(flag_gems.device)
+    if strided:
+        ref_inp = host[1:, 1::2].T
+        inp = target[1:, 1::2].T
+    else:
+        ref_inp = host[1:, :]
+        inp = target[1:, :]
+    ref_inp.trunc_()
+    pointer, stride, offset = inp.data_ptr(), inp.stride(), inp.storage_offset()
+
+    version = inp._version
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.trunc_)):
+        result = flag_gems.trunc_(inp)
+
+    assert f"{utils.gems_log_prefix(flag_gems.trunc_)} TRUNC_" in caplog.text
+    assert result is inp
+    assert inp._version == version + 1
+    assert (result.data_ptr(), result.stride(), result.storage_offset()) == (
+        pointer,
+        stride,
+        offset,
+    )
+    utils.gems_assert_equal(target, host, equal_nan=True)
+    utils.gems_assert_equal(
+        target.cpu().signbit()[host == 0], host.signbit()[host == 0]
+    )
+
+
+@pytest.mark.trunc_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend override coverage"
+)
+def test_trunc_inplace_integer_ascend():
+    host = torch.tensor([-(2**63), -16777217, 16777217, 2**63 - 1], dtype=torch.int64)
+    inp = host.to(flag_gems.device)
+    assert flag_gems.trunc_(inp) is inp
+    utils.gems_assert_equal(inp, host)
+
+
+@pytest.mark.trunc_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend override coverage"
+)
+@pytest.mark.parametrize("kind", ["leaf", "view", "split", "chunk", "no_grad"])
+def test_trunc_inplace_rejects_before_write(kind):
+    leaf = torch.tensor(
+        [1.25, -2.5, 0.5, -0.25], device=flag_gems.device, requires_grad=True
+    )
+    root = leaf if kind in ("leaf", "view") else leaf.clone()
+    if kind == "no_grad":
+        with torch.no_grad():
+            x = root[:2]
+    elif kind == "chunk":
+        x = root.chunk(2)[0]
+    elif kind == "split":
+        x = root.split(2)[0]
+    else:
+        x = root if kind == "leaf" else root[:2]
+    before = root.detach().cpu()
+    version = root._version
+    with pytest.raises(RuntimeError):
+        flag_gems.trunc_(x)
+    assert root._version == version
+    utils.gems_assert_equal(root.detach().cpu(), before)
+
+
+@pytest.mark.trunc_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend override coverage"
+)
+def test_trunc_inplace_gradient_ascend():
+    leaf = torch.tensor(
+        [1.5, -0.75, 0.5, -1.25], device=flag_gems.device, requires_grad=True
+    )
+    value = leaf.clone()
+    view = value[::2]
+    assert flag_gems.trunc_(view) is view
+    (grad,) = torch.autograd.grad(value.sum(), leaf)
+    utils.gems_assert_equal(grad.cpu(), torch.tensor([0.0, 1.0, 0.0, 1.0]))
+
+
+@pytest.mark.trunc
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend override coverage"
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("transpose", [False, True])
+def test_trunc_separate_storage_ascend(dtype, transpose):
+    host = torch.tensor(SPECIAL_VALUES, dtype=dtype).repeat(3, 1)
+    x = host.to(flag_gems.device)
+    if transpose:
+        host, x = host.T, x.T
+    version = x._version
+    out = flag_gems.trunc(x)
+    assert out.data_ptr() != x.data_ptr()
+    assert x._version == version
+    utils.gems_assert_equal(x.cpu(), host, equal_nan=True)
+    expected = host.trunc()
+    utils.gems_assert_equal(out.cpu(), expected, equal_nan=True)
+    utils.gems_assert_equal(
+        out.cpu().signbit()[expected == 0], expected.signbit()[expected == 0]
+    )
+
+
 @pytest.mark.trunc
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_trunc_special_values(dtype):
@@ -85,6 +201,9 @@ def test_trunc_always_rounds_towards_zero(dtype):
     res_out = flag_gems.trunc(inp)
 
     assert (res_out == 0).all()
+    if flag_gems.vendor_name == "ascend":
+        # NPU signbit can report False for a stored negative zero.
+        res_out = res_out.cpu()
     # -0.5 -> -0.0, not +0.0: truncation is towards zero, never across it.
     assert torch.signbit(res_out[0]).item()
     assert torch.signbit(res_out[1]).item()
