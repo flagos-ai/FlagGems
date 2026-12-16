@@ -812,6 +812,7 @@ from .moe_load_balance_loss import moe_load_balance_loss
 from .moe_sum import moe_sum
 from .mse_loss import mse_loss
 from .mse_loss_backward import mse_loss_backward
+from .msort import msort, msort_out
 from .mul import mul, mul_
 from .multi_margin_loss import (
     multi_margin_loss,
@@ -2029,6 +2030,8 @@ __all__ = [
     "moe_sum",
     "mse_loss",
     "mse_loss_backward",
+    "msort",
+    "msort_out",
     "mul",
     "mul_",
     "multi_margin_loss",
