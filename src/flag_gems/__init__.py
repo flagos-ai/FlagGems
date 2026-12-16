@@ -1891,7 +1891,12 @@ _FULL_CONFIG = (
         ((f"Autograd{backend_info.dispatch_key}", torch.library.fallthrough_kernel),),
     ),
     ("index_add_", index_add_),
-    ("index_copy", index_copy),
+    (
+        "index_copy",
+        index_copy,
+        None,
+        (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
+    ),
     ("index_copy_", index_copy_),
     ("index_fill.int_Scalar", index_fill),
     ("index_fill.int_Tensor", index_fill),
@@ -2000,7 +2005,12 @@ _FULL_CONFIG = (
     ),
     ("linalg_cond", linalg_cond),
     ("linalg_cond.p_str", linalg_cond_p_str),
-    ("linalg_cross", linalg_cross),
+    (
+        "linalg_cross",
+        linalg_cross,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("linalg_cross.out", linalg_cross_out),
     ("linalg_det", linalg_det),
     ("linalg_det.out", linalg_det_out),
@@ -2010,7 +2020,12 @@ _FULL_CONFIG = (
     ("linalg_eigvals.out", linalg_eigvals_out),
     ("linalg_eigvalsh", linalg_eigvalsh),
     ("linalg_eigvalsh.out", linalg_eigvalsh_out),
-    ("linalg_householder_product", linalg_householder_product),
+    (
+        "linalg_householder_product",
+        linalg_householder_product,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("linalg_inv", linalg_inv),
     (
         "linalg_inv_ex",
@@ -2021,7 +2036,12 @@ _FULL_CONFIG = (
     ("linalg_ldl_factor", ldl_factor),
     ("linalg_ldl_factor_ex", ldl_factor_ex),
     ("linalg_ldl_solve", linalg_ldl_solve),
-    ("linalg_lstsq", linalg_lstsq),
+    (
+        "linalg_lstsq",
+        linalg_lstsq,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     (
         "linalg_lu",
         linalg_lu,
@@ -2086,7 +2106,12 @@ _FULL_CONFIG = (
     ("linalg_pinv.atol_rtol_float_out", linalg_pinv_out),
     ("linalg_pinv.atol_rtol_tensor", linalg_pinv),
     ("linalg_pinv.atol_rtol_tensor_out", linalg_pinv_out),
-    ("linalg_polar", linalg_polar),
+    (
+        "linalg_polar",
+        linalg_polar,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("linalg_polar.out", linalg_polar_out),
     (
         "linalg_qr",
@@ -2117,7 +2142,12 @@ _FULL_CONFIG = (
     ("linear", linear),
     ("linear_backward", linear_backward),
     ("linspace", linspace),
-    ("log", log),
+    (
+        "log",
+        log,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("log10", log10),
     ("log10.out", log10_out),
     ("log10_", log10_),
@@ -2127,12 +2157,22 @@ _FULL_CONFIG = (
     ("log2", log2),
     ("log2_", log2_),
     ("log_", log_),
-    ("log_normal", log_normal),
+    (
+        "log_normal",
+        log_normal,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("log_normal_", log_normal_),
     ("log_sigmoid", log_sigmoid),
     ("log_sigmoid_backward", log_sigmoid_backward),
     ("log_sigmoid_backward.grad_input", log_sigmoid_backward_out),
-    ("log_sigmoid_forward", log_sigmoid_forward),
+    (
+        "log_sigmoid_forward",
+        log_sigmoid_forward,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("logaddexp", logaddexp),
     ("logaddexp.out", logaddexp_out),
     ("logaddexp2", logaddexp2),
@@ -2993,6 +3033,22 @@ _FULL_CONFIG = (
 # not pay an extra zero-fill kernel on every torch.empty under use_gems.
 if vendor_name == "amd":
     _FULL_CONFIG = _FULL_CONFIG + (("empty.memory_format", empty),)
+
+# aten::round.decimals, aten::round.decimals_out, and aten::round_.decimals
+# default to ATen's composite scaling in the input dtype, which overflows
+# float16 and saturates XPU's native round for large magnitudes (Issue #8305).
+# Kunlunxin's round / round_out / round_ already scale in float32.
+if vendor_name == "kunlunxin":
+    _FULL_CONFIG = _FULL_CONFIG + (
+        (
+            "round.decimals",
+            round,
+            None,
+            ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+        ),
+        ("round.decimals_out", round_out),
+        ("round_.decimals", round_),
+    )
 
 # Cache mapping from function name -> list of _FULL_CONFIG entries for quick lookup
 FULL_CONFIG_BY_FUNC = {}
