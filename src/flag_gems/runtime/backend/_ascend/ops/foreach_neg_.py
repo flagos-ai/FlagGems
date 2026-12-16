@@ -36,9 +36,13 @@ being launched once per tile.
 * nothing is allocated and no framework arithmetic is used
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_DIMS = 8
 _MAX_BATCH = 16
@@ -400,6 +404,7 @@ def _launch_flat(pairs, itemsize):
 
 
 def foreach_neg_(self):
+    logger.debug("GEMS_ASCEND FOREACH_NEG_")
     if not isinstance(self, (list, tuple)):
         raise TypeError("argument 'self' must be tuple of Tensors")
     if len(self) == 0:

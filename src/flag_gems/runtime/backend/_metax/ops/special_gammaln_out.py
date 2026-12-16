@@ -21,6 +21,7 @@ import triton.language as tl
 logger = logging.getLogger(__name__)
 
 
+@triton.jit
 def _gammaln_kernel(
     x_ptr, y_ptr, n_elements, SIMPLE_DEG: tl.constexpr, BLOCK: tl.constexpr
 ):
@@ -146,6 +147,7 @@ _TINY_BLOCK = 512
 
 
 def special_gammaln_out(A, *, out=None):
+    logger.debug("GEMS_METAX SPECIAL_GAMMALN_OUT")
     if out is None:
         out = torch.empty_like(A)
     n = A.numel()

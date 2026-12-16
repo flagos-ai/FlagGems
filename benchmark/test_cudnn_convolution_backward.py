@@ -115,6 +115,19 @@ def cudnn_convolution_backward_torch_op(
 
 
 class CudnnConvolutionBackwardBenchmark(base.GenericBenchmarkExcluse1D):
+    def record_shapes(
+        self, grad, inp, weight, padding, stride, dilation, groups, *flags
+    ):
+        case = (
+            tuple(inp.shape),
+            tuple(weight.shape),
+            tuple(stride),
+            tuple(padding),
+            tuple(dilation),
+            groups,
+        )
+        return {"baseline_key": str(case), "case": case}
+
     def set_shapes(self, shape_file_path=None):
         self.shapes = CUDNN_CONV_BACKWARD_CASES
         self.shape_desc = (
@@ -127,6 +140,12 @@ class CudnnConvolutionBackwardBenchmark(base.GenericBenchmarkExcluse1D):
     flag_gems.vendor_name == "cambricon", reason="Issue #5254: Not supported"
 )
 def test_cudnn_convolution_backward():
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "aten gap: torch.cudnn_convolution has no GCU kernel "
+            "(aten::cudnn_convolution raises NotImplementedError), so the native "
+            "baseline cannot be timed and speedup is not measurable"
+        )
     bench = CudnnConvolutionBackwardBenchmark(
         case_fn=cudnn_convolution_backward_case_fn,
         build_inputs_fn=cudnn_convolution_backward_build_inputs_fn,
