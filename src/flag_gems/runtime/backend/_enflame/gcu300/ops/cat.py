@@ -19,7 +19,10 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.cat import _cat_graph, _needs_graph_op
+
 from .clone import clone
+from .copy import copy_
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +55,15 @@ def _cat_build_working_list_uint8_view(
     A_u8 = [tensor.view(torch.uint8) for tensor in A]
     mode, payload = _cat_build_working_list(A_u8, dim)
     return mode, payload, original_dtype
+
+
+def _cat_copy_input(tensor: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    if tensor.dtype == dtype and tensor.is_contiguous():
+        return clone(tensor, memory_format=torch.contiguous_format)
+    out = torch.empty(tensor.shape, dtype=dtype, device=tensor.device)
+    if tensor.numel():
+        copy_(out, tensor)
+    return out
 
 
 # GCU limits each grid dimension as follows (triton_gcu GcuLauncher):
@@ -244,7 +256,9 @@ def _cat_run_kernel(
 
         for j in range(4):
             if j < num_tensors_in_batch:
-                tensor = tensors_in_batch[j].contiguous()
+                tensor = tensors_in_batch[j]
+                if not tensor.is_contiguous():
+                    tensor = _cat_copy_input(tensor, tensor.dtype)
                 total_elements = tensor.numel()
                 dim_size_in = tensor.shape[dim]
                 slots.append((tensor, dim_size_in, current_dim_offset, total_elements))
@@ -391,7 +405,7 @@ def _cat_build_working_list(
     dtype = dtypes[0]
     for dt in dtypes[1:]:
         dtype = torch.promote_types(dtype, dt)
-    A = [t.to(dtype) if t.dtype != dtype else t for t in A]
+    A = [_cat_copy_input(t, dtype) if t.dtype != dtype else t for t in A]
 
     shapes = [t.shape for t in A]
     cat_dim_sizes = [s[dim] for s in shapes]
@@ -408,24 +422,24 @@ def cat_out(
 ) -> torch.Tensor:
     logger.debug("GEMS_ENFLAME_GCU300 CAT_OUT")
     A = list(A)
-    from flag_gems.ops.cat import _needs_graph_op
-
     if _needs_graph_op(A, out):
         return torch.ops.flag_gems._cat_out_graph_v1.default(A, dim, out)
+    return _cat_out_forward(A, dim, out)
+
+
+def _cat_out_forward(A, dim, out):
     if _should_use_uint8_view_path(A):
         mode, payload, original_dtype = _cat_build_working_list_uint8_view(A, dim)
         if mode == "single":
-            t = payload.view(original_dtype)
-            out.resize_(t.shape)
-            if out.dtype != t.dtype:
-                out.copy_(t.to(out.dtype))
-            else:
-                out.copy_(t)
+            out.resize_(payload.shape)
+            if payload.numel():
+                if out.dtype == original_dtype:
+                    copy_(out.view(torch.uint8), payload)
+                else:
+                    copy_(out, payload.view(original_dtype))
             return out
         if mode == "empty":
-            t = payload.view(original_dtype)
-            out.resize_(t.shape)
-            out.copy_(t)
+            out.resize_(payload.shape)
             return out
 
         A_u8, dim, out_shape, _, _ = payload
@@ -440,18 +454,10 @@ def cat_out(
         return out
 
     mode, payload = _cat_build_working_list(A, dim)
-    if mode == "single":
-        t = payload
-        out.resize_(t.shape)
-        if out.dtype != t.dtype:
-            out.copy_(t.to(out.dtype))
-        else:
-            out.copy_(t)
-        return out
-    if mode == "empty":
-        t = payload
-        out.resize_(t.shape)
-        out.copy_(t)
+    if mode != "multi":
+        out.resize_(payload.shape)
+        if payload.numel():
+            copy_(out, payload)
         return out
 
     A, dim, out_shape, dtype, device = payload
@@ -468,19 +474,18 @@ def cat(
 ) -> torch.Tensor:
     logger.debug("GEMS_ENFLAME_GCU300 CAT")
     A = list(A)
-    from flag_gems.ops.cat import _cat_graph, _needs_graph_op
-
     if _needs_graph_op(A) or (
         torch.is_grad_enabled() and any(t.requires_grad for t in A)
     ):
         return _cat_graph(A, dim)
+    return _cat_forward(A, dim)
 
+
+def _cat_forward(A, dim=0):
     if _should_use_uint8_view_path(A):
         mode, payload, original_dtype = _cat_build_working_list_uint8_view(A, dim)
         if mode == "single":
-            return clone(payload, memory_format=torch.contiguous_format).view(
-                original_dtype
-            )
+            return _cat_copy_input(payload, payload.dtype).view(original_dtype)
         if mode == "empty":
             return payload.view(original_dtype)
 
@@ -491,7 +496,7 @@ def cat(
 
     mode, payload = _cat_build_working_list(A, dim)
     if mode == "single":
-        return clone(payload, memory_format=torch.contiguous_format)
+        return _cat_copy_input(payload, payload.dtype)
     if mode == "empty":
         return payload
 
@@ -499,3 +504,11 @@ def cat(
     out = torch.empty(out_shape, dtype=dtype, device=device)
     _cat_run_kernel(A, dim, out_shape, out)
     return out
+
+
+if not torch._C._dispatch_has_kernel_for_dispatch_key(
+    "flag_gems::_cat_out_graph_v1", "PrivateUse1"
+):
+    _CAT_GRAPH_BACKEND = torch.library.Library("flag_gems", "IMPL", "PrivateUse1")
+    _CAT_GRAPH_BACKEND.impl("_cat_out_graph_v1", _cat_out_forward)
+    _cat_graph.register_kernel("gcu", _cat_forward)
