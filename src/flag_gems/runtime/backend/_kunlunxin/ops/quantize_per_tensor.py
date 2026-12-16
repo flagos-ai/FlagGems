@@ -28,11 +28,11 @@ multiply runs at the copy floor.
 
 Arithmetic used here
 --------------------
-* The quotient is ``x * (1 / scale)``.  ``1 / scale`` is rounded to fp32 on
-  the host and passed as a kernel argument, so the kernel does one fp32
-  multiply (an fp32 divide runs at roughly half the bandwidth on this part).
-  This is the same fp32 reciprocal-multiply ATen's CPU kernel performs, which
-  is what the ``--ref cpu`` comparison uses.
+* The quotient is ``x * (1 / fp32(scale))``.  ATen narrows the double
+  ``scale`` to fp32 and multiplies by the fp32 reciprocal, so the host
+  narrows ``scale`` to fp32 and rounds ``1 / scale`` to fp32 before passing
+  it as a kernel argument.  The kernel does one fp32 multiply (an fp32
+  divide runs at roughly half the bandwidth on this part).
 * Rounding and the integer conversion share one fp32 add.  ``M = 1.5 * 2**23``
   has the property that, for ``|v| < 2**22``, ``v + M`` lands in the binade
   whose spacing is 1.0 and round-to-nearest-even on that add *is*
@@ -63,10 +63,17 @@ Rounding happens before the ``zero_point`` add, and the ``out=`` path keeps
 the master contract: the kernel writes through ``out``'s own strides and
 storage offset, ``out`` keeps its identity, and its quantizer is updated to
 the requested ``scale`` / ``zero_point`` in place.
+
+The XPU signed 8-bit conversion saturates -128 to -127, so signed outputs are
+converted with the unsigned unit biased by +128 and the byte sign bits are
+flipped afterwards; that keeps the full qint8 range exact.  Functional results
+are allocated contiguously, matching the native XPU quantized layout (the
+native op also returns contiguous strides for channels-last input).
 """
 
 import logging
 import os
+import struct
 
 import torch
 import triton
@@ -86,7 +93,6 @@ from flag_gems.ops.quantize_per_tensor import (
     _int_view,
     _padded,
     _same_quantizer,
-    _suggest_memory_format,
     _validate_quant_args,
 )
 from flag_gems.utils import tl_extra_shim
@@ -412,13 +418,29 @@ def _linear_layout(a, out_int):
     return torch.ops.aten.is_non_overlapping_and_dense(a)
 
 
+_INV_SCALE_CACHE = {}
+
+
+def _inv_scale_for(scale):
+    """ATen narrows the double scale to fp32 before taking its fp32 reciprocal."""
+    key = float(scale)
+    inv = _INV_SCALE_CACHE.get(key)
+    if inv is None:
+        s32 = struct.unpack("f", struct.pack("f", key))[0]
+        inv = struct.unpack("f", struct.pack("f", 1.0 / s32))[0]
+        if len(_INV_SCALE_CACHE) >= 64:
+            _INV_SCALE_CACHE.clear()
+        _INV_SCALE_CACHE[key] = inv
+    return inv
+
+
 def _launch_quantize_kernel(a, out_int, scale, zero_point, qmin, qmax):
     """Quantize ``a`` into ``out_int`` (an integer alias of the destination)."""
     n_elements = out_int.numel()
     if n_elements == 0:
         return out_int
 
-    inv_scale = 1.0 / float(scale)
+    inv_scale = _inv_scale_for(scale)
     zero_point = int(zero_point)
     # The magic add is exact only for |v| < 2**22; a quant range wider than
     # that interval (qint32 in practice) takes the per-lane nearbyint path.
@@ -482,48 +504,33 @@ def _launch_quantize_kernel(a, out_int, scale, zero_point, qmin, qmax):
 
 
 def _quantize_per_tensor_impl(a, scale, zero_point, dtype):
-    """Shared core: return the integer storage holding the quantized values."""
+    """Shared core: return the integer storage holding the quantized values.
+
+    The XPU quantized backend stores the integer image contiguously (the
+    native op also returns contiguous strides for channels-last input), so
+    the destination is always allocated in the default contiguous format.
+    """
     storage_dtype, qmin, qmax = _validate_quant_args(a, dtype)
-    memory_format = _suggest_memory_format(a)
-    if memory_format is torch.contiguous_format or a.dim() < 4:
-        out = torch.empty(a.shape, dtype=storage_dtype, device=a.device)
-        a = a.contiguous()
-    else:
-        out = torch.empty(
-            a.shape, dtype=storage_dtype, device=a.device, memory_format=memory_format
-        )
-        a = a.contiguous(memory_format=memory_format)
+    out = torch.empty(a.shape, dtype=storage_dtype, device=a.device)
+    a = a.contiguous()
     return _launch_quantize_kernel(a, out, scale, zero_point, qmin, qmax)
 
 
 def quantize_per_tensor(a, scale, zero_point, dtype):
-    logger.debug("GEMS KUNLUNXIN QUANTIZE_PER_TENSOR")
+    logger.debug("GEMS_KUNLUNXIN QUANTIZE_PER_TENSOR")
     _check_zero_point_range(zero_point, dtype)
     storage_dtype, qmin, qmax = _validate_quant_args(a, dtype)
-    # Allocate the quantized tensor itself, in the memory format ATen would
-    # pick, and fill its integer view.  Wrapping an int buffer afterwards with
-    # ``Tensor.set_`` re-strides a quantized tensor, which the XPU wrapper
-    # rejects for a channels-last layout ("kqint8 ... as_strided" unsupported).
-    memory_format = _suggest_memory_format(a)
-    if memory_format is torch.contiguous_format or a.dim() < 4:
-        out = torch._empty_affine_quantized(
-            a.shape,
-            scale=float(scale),
-            zero_point=int(zero_point),
-            dtype=dtype,
-            device=a.device,
-        )
-        a = a.contiguous()
-    else:
-        out = torch._empty_affine_quantized(
-            a.shape,
-            scale=float(scale),
-            zero_point=int(zero_point),
-            dtype=dtype,
-            device=a.device,
-            memory_format=memory_format,
-        )
-        a = a.contiguous(memory_format=memory_format)
+    # Allocate the quantized tensor itself contiguously, matching the native
+    # XPU quantization result (channels-last storage is normalised by the
+    # hardware path), and fill its integer view.
+    out = torch._empty_affine_quantized(
+        a.shape,
+        scale=float(scale),
+        zero_point=int(zero_point),
+        dtype=dtype,
+        device=a.device,
+    )
+    a = a.contiguous()
     if out.numel() == 0:
         return out
     _launch_quantize_kernel(a, _int_view(out), scale, zero_point, qmin, qmax)
@@ -531,7 +538,7 @@ def quantize_per_tensor(a, scale, zero_point, dtype):
 
 
 def quantize_per_tensor_out(a, scale, zero_point, dtype, out=None):
-    logger.debug("GEMS KUNLUNXIN QUANTIZE_PER_TENSOR_OUT")
+    logger.debug("GEMS_KUNLUNXIN QUANTIZE_PER_TENSOR_OUT")
     _check_zero_point_range(zero_point, dtype)
     if out is None:
         raise RuntimeError("quantize_per_tensor.out: argument 'out' is required")

@@ -4,14 +4,14 @@
 #define QT_CH 1024
 
 static __device__ __attribute__((always_inline)) inline float32x16_t qt_prep(
-        float32x16_t v, float inv, float lo, float hi, float zpf) {
+        float32x16_t v, float inv, float lo, float hi, float bias) {
     const float M = 12582912.0f;
     v = svmul_float32x16(inv, v);
     v = svmax_float32x16(lo, v);
     v = svmin_float32x16(hi, v);
     v = svadd_float32x16(M, v);
     v = svadd_float32x16(-M, v);
-    v = svadd_float32x16(zpf, v);
+    v = svadd_float32x16(bias, v);
     return v;
 }
 
@@ -37,6 +37,10 @@ extern "C" __device__ int gems_quantize_per_tensor_f32_i8(
     float zpf = (float)zero_point;
     float lo = (float)qmin - zpf;
     float hi = (float)qmax - zpf;
+    // The signed int8 conversion unit saturates -128 to -127, so signed
+    // output goes through the unsigned unit biased by +128 and the byte sign
+    // bits are flipped afterwards.
+    float bias = is_signed ? zpf + 128.0f : zpf;
     const float M = 12582912.0f;
 
     for (long long pos = start; pos < end; pos += QT_CH) {
@@ -50,18 +54,16 @@ extern "C" __device__ int gems_quantize_per_tensor_f32_i8(
                 float32x16_t v1 = vload_lm_float32x16(inbuf + i + 16);
                 float32x16_t v2 = vload_lm_float32x16(inbuf + i + 32);
                 float32x16_t v3 = vload_lm_float32x16(inbuf + i + 48);
-                v0 = qt_prep(v0, inv_scale, lo, hi, zpf);
-                v1 = qt_prep(v1, inv_scale, lo, hi, zpf);
-                v2 = qt_prep(v2, inv_scale, lo, hi, zpf);
-                v3 = qt_prep(v3, inv_scale, lo, hi, zpf);
-                __asm__ __volatile__(
-                    "vfloat2ufix8_ll.rz vr0, %0\n"
-                    "vfloat2ufix8_lh.rz vr0, %1\n"
-                    "vfloat2ufix8_hl.rz vr0, %2\n"
-                    "vfloat2ufix8_hh.rz vr0, %3\n"
-                    "vstore.mz vr0{mr1}, 0(%4)"
-                    :: "v"(v0), "v"(v1), "v"(v2), "v"(v3), "r"(outbuf + i)
-                    : "vr0");
+                v0 = qt_prep(v0, inv_scale, lo, hi, bias);
+                v1 = qt_prep(v1, inv_scale, lo, hi, bias);
+                v2 = qt_prep(v2, inv_scale, lo, hi, bias);
+                v3 = qt_prep(v3, inv_scale, lo, hi, bias);
+                uint8x64_t u;
+                u = vfloat2ufix8_ll(u, v0);
+                u = vfloat2ufix8_lh(u, v1);
+                u = vfloat2ufix8_hl(u, v2);
+                u = vfloat2ufix8_hh(u, v3);
+                vstore_lm_int8x64_mz(outbuf + i, (int8x64_t)u);
             }
         } else {
             for (int i = 0; i < vcnt; i += 64) {
@@ -69,18 +71,21 @@ extern "C" __device__ int gems_quantize_per_tensor_f32_i8(
                 float32x16_t v1 = vload_lm_float32x16(inbuf + i + 16);
                 float32x16_t v2 = vload_lm_float32x16(inbuf + i + 32);
                 float32x16_t v3 = vload_lm_float32x16(inbuf + i + 48);
-                v0 = qt_prep(v0, inv_scale, lo, hi, zpf);
-                v1 = qt_prep(v1, inv_scale, lo, hi, zpf);
-                v2 = qt_prep(v2, inv_scale, lo, hi, zpf);
-                v3 = qt_prep(v3, inv_scale, lo, hi, zpf);
-                __asm__ __volatile__(
-                    "vfloat2fix8_ll.rz vr0, %0\n"
-                    "vfloat2fix8_lh.rz vr0, %1\n"
-                    "vfloat2fix8_hl.rz vr0, %2\n"
-                    "vfloat2fix8_hh.rz vr0, %3\n"
-                    "vstore.mz vr0{mr1}, 0(%4)"
-                    :: "v"(v0), "v"(v1), "v"(v2), "v"(v3), "r"(outbuf + i)
-                    : "vr0");
+                v0 = qt_prep(v0, inv_scale, lo, hi, bias);
+                v1 = qt_prep(v1, inv_scale, lo, hi, bias);
+                v2 = qt_prep(v2, inv_scale, lo, hi, bias);
+                v3 = qt_prep(v3, inv_scale, lo, hi, bias);
+                uint8x64_t u;
+                u = vfloat2ufix8_ll(u, v0);
+                u = vfloat2ufix8_lh(u, v1);
+                u = vfloat2ufix8_hl(u, v2);
+                u = vfloat2ufix8_hh(u, v3);
+                union { uint8x64_t u8; float32x16_t f; } cv;
+                union { unsigned int ui; float fl; } cm;
+                cm.ui = 0x80808080u;
+                cv.u8 = u;
+                cv.f = svxor_float32x16(cm.fl, cv.f);
+                vstore_lm_int8x64_mz(outbuf + i, (int8x64_t)cv.u8);
             }
         }
         for (int i = vcnt; i < cnt; ++i) {
