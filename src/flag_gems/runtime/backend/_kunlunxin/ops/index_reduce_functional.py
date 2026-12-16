@@ -171,6 +171,44 @@ def _ir_final(
     tl.store(out_ptr + off, v.to(out_ptr.dtype.element_ty), mask=m)
 
 
+@triton.jit
+def _ir_copy_strided(
+    src_ptr,
+    dst_ptr,
+    n,
+    sh0,
+    sh1,
+    sh2,
+    sh3,
+    sh4,
+    sh5,
+    sh6,
+    sh7,
+    ds0,
+    ds1,
+    ds2,
+    ds3,
+    ds4,
+    ds5,
+    ds6,
+    ds7,
+    NDIM: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    off = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = off < n
+    rem = off
+    dst_off = tl.zeros([BLOCK], tl.int64)
+    shp = (sh0, sh1, sh2, sh3, sh4, sh5, sh6, sh7)
+    dst_strides = (ds0, ds1, ds2, ds3, ds4, ds5, ds6, ds7)
+    for k in tl.static_range(NDIM - 1, -1, -1):
+        ck = rem % shp[k]
+        rem = rem // shp[k]
+        dst_off += ck * dst_strides[k]
+    v = tl.load(src_ptr + off, mask=mask, other=0)
+    tl.store(dst_ptr + dst_off, v.to(dst_ptr.dtype.element_ty), mask=mask)
+
+
 # ------------------------------------------------------------------ fallback path
 @triton.jit
 def _ir_gather_strided(
@@ -416,6 +454,17 @@ def index_reduce_backward(grad_out, out, inp, source, dim, index, reduce, includ
     M = inp.size(d)
     N = index.numel()
     device = inp.device
+    original_dtype = inp.dtype
+    compute_dtype = (
+        torch.float32
+        if original_dtype in (torch.float16, torch.bfloat16)
+        else original_dtype
+    )
+    if compute_dtype != original_dtype:
+        grad_out = grad_out.to(compute_dtype)
+        out = out.to(compute_dtype)
+        inp = inp.to(compute_dtype)
+        source = source.to(compute_dtype)
     index = index.to(torch.int64)
     with torch_device_fn.device(device):
         src_count = scatter_add(
@@ -544,6 +593,9 @@ def index_reduce_backward(grad_out, out, inp, source, dim, index, reduce, includ
                     zeros_like(grad_out),
                 )
 
+    if compute_dtype != original_dtype:
+        grad_inp = grad_inp.to(original_dtype)
+        grad_source = grad_source.to(original_dtype)
     return grad_inp, grad_source
 
 
@@ -747,5 +799,36 @@ def index_reduce_out(self, dim, index, source, reduce, *, include_self=True, out
         result = _index_reduce(self, dim, index, source, reduce, include_self)
         if out.shape != self.shape:
             out.resize_(self.shape)
-        copy_(out, result)
+        if out.is_contiguous():
+            copy_(out, result)
+        elif result.numel():
+            # Non-contiguous destination: use our stride-aware copy instead of
+            # the general copy_ path, whose small transpose route (TLE DSA)
+            # can hang intermittently on repeated launches.
+            nd = result.ndim
+            shp = list(result.shape) + [1] * (8 - nd)
+            sts = list(out.stride()) + [0] * (8 - nd)
+            _ir_copy_strided[(_cdiv(result.numel(), 1024),)](
+                result,
+                out,
+                result.numel(),
+                shp[0],
+                shp[1],
+                shp[2],
+                shp[3],
+                shp[4],
+                shp[5],
+                shp[6],
+                shp[7],
+                sts[0],
+                sts[1],
+                sts[2],
+                sts[3],
+                sts[4],
+                sts[5],
+                sts[6],
+                sts[7],
+                nd,
+                BLOCK=1024,
+            )
     return out

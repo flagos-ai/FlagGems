@@ -330,9 +330,19 @@ def test_index_reduce_backward(shape, dim, dtype, index_dtype, reduce, include_s
     source = _make_values(source_shape, dtype).requires_grad_(True)
     index = _make_index(4, shape[dim], index_dtype)
 
-    ref_inp = utils.to_reference(inp, upcast=True)
-    ref_source = utils.to_reference(source, upcast=True)
-    ref_index = utils.to_reference(index).to(torch.int64)
+    if flag_gems.vendor_name == "kunlunxin":
+        # Native XPU backward can hang on some shapes, and an on-device
+        # reference graph would stay linked to the KLX inputs. Use independent
+        # CPU leaves; CPU supports fp64, matching utils.to_reference(upcast=True)
+        # in --ref cpu mode.
+        ref_dtype = torch.float64
+        ref_inp = inp.detach().cpu().to(ref_dtype).requires_grad_(True)
+        ref_source = source.detach().cpu().to(ref_dtype).requires_grad_(True)
+        ref_index = index.detach().cpu().to(torch.int64)
+    else:
+        ref_inp = utils.to_reference(inp, upcast=True)
+        ref_source = utils.to_reference(source, upcast=True)
+        ref_index = utils.to_reference(index).to(torch.int64)
 
     res_out = flag_gems.index_reduce(
         inp, dim, index, source, reduce, include_self=include_self
@@ -342,7 +352,10 @@ def test_index_reduce_backward(shape, dim, dtype, index_dtype, reduce, include_s
     )
 
     out_grad = torch.randn_like(res_out)
-    ref_out_grad = utils.to_reference(out_grad, True)
+    if flag_gems.vendor_name == "kunlunxin":
+        ref_out_grad = out_grad.detach().cpu().to(ref_dtype)
+    else:
+        ref_out_grad = utils.to_reference(out_grad, True)
 
     res_grads = torch.autograd.grad(res_out, (inp, source), out_grad, allow_unused=True)
     ref_grads = torch.autograd.grad(
