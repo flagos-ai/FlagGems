@@ -157,6 +157,10 @@ def cat(
     dim: int = 0,
 ):
     logger.debug("GEMS_ASCEND CAT")
+    from flag_gems.ops.cat import _needs_graph_op, cat as _generic_cat
+
+    if _needs_graph_op(tuple(A)):
+        return _generic_cat(A, dim)
     A, dim, device, dtype, out_shape = _prepare_cat_inputs(A, dim)
 
     if len(A) == 0:
@@ -186,6 +190,10 @@ def cat_out(
     *,
     out: torch.Tensor,
 ):
+    from flag_gems.ops.cat import _needs_graph_op, cat_out as _generic_cat_out
+
+    if _needs_graph_op(list(A), out):
+        return _generic_cat_out(A, dim, out=out)
     A, dim, device, dtype, out_shape = _prepare_cat_inputs(A, dim)
 
     if not torch.can_cast(dtype, out.dtype):

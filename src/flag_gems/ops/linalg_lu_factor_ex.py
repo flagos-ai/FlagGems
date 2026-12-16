@@ -830,7 +830,13 @@ def linalg_lu_factor_ex_backward(grad, LU, pivots, *, pivot=True):
     device = LU.device
     dtype = LU.dtype
 
-    if m == n and m <= _LU_BWD_FUSED_MAX:
+    import flag_gems
+
+    if (
+        m == n
+        and m <= _LU_BWD_FUSED_MAX
+        and flag_gems.vendor_name != "ascend"
+    ):
         lu_flat = LU.reshape(batch, m, n)
         grad_flat = grad.reshape(batch, m, n)
         pivots_flat = pivots.reshape(batch, k).contiguous()

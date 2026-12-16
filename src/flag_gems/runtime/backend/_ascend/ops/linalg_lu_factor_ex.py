@@ -331,6 +331,11 @@ def _check_linalg_lu_factor_ex_args(pivot, check_errors):
 def linalg_lu_factor_ex(input, *, pivot=True, check_errors=False):
     logger.debug("GEMS_ASCEND LINALG_LU_FACTOR_EX")
     _check_linalg_lu_factor_ex_args(pivot, check_errors)
+    if torch.is_grad_enabled() and isinstance(input, torch.Tensor) and input.requires_grad:
+        import importlib
+
+        generic = importlib.import_module("flag_gems.ops.linalg_lu_factor_ex")
+        return generic.linalg_lu_factor_ex(input, pivot=pivot, check_errors=check_errors)
 
     res = _linalg_lu_factor_ex_impl(input, pivot=pivot)
 

@@ -184,10 +184,10 @@ def test_round_backward_noncontiguous(dtype):
 
 @pytest.mark.round_backward
 @pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
+    flag_gems.vendor_name in ("enflame", "ascend"),
     reason=(
-        "enflame GCU torch.profiler does not populate device_time_total, "
-        "so kernel launch counts cannot be observed on this backend"
+        "torch.profiler does not populate device_time_total on this backend, "
+        "so kernel launch counts cannot be observed"
     ),
 )
 def test_round_backward_single_kernel():
