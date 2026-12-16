@@ -150,7 +150,7 @@ class RsqrtAutogradFunction(torch.autograd.Function):
 
 
 def rsqrt(A):
-    logger.debug("GEMS_ENFLAME RSQRT")
+    logger.debug("GEMS_ENFLAME_GCU400 RSQRT")
     if torch.is_grad_enabled() and A.requires_grad:
         return RsqrtAutogradFunction.apply(A)
     if not _flat_path_ok(A):
@@ -163,7 +163,7 @@ def rsqrt(A):
 
 
 def rsqrt_(A):
-    logger.debug("GEMS_ENFLAME RSQRT_")
+    logger.debug("GEMS_ENFLAME_GCU400 RSQRT_")
     if not _flat_path_ok(A):
         from flag_gems.ops.rsqrt import rsqrt_ as _public
 

@@ -30,6 +30,8 @@ Fix:
   - real * real:       use backend scalar and dense-row kernels
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
@@ -51,6 +53,8 @@ from flag_gems.ops.mul import mul_broadcast_2d_kernel as _runtime_broadcast_2d_k
 from flag_gems.ops.mul import mul_kernel
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
+
+logger = logging.getLogger(__name__)
 
 
 @libentry()
@@ -604,10 +608,12 @@ _REAL_LAUNCHERS = (
 
 
 def mul(A, B, *, out=None):
+    logger.debug("GEMS_MTHREADS MUL")
     return _mul(
         A, B, out=out, launchers=_REAL_LAUNCHERS, complex_mul=_complex_broadcast_func
     )
 
 
 def mul_(A, B):
+    logger.debug("GEMS_MTHREADS MUL_")
     return _mul_(A, B, launchers=_REAL_LAUNCHERS, complex_mul=_complex_broadcast_func)
