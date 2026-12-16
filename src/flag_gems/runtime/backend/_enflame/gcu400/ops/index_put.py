@@ -18,6 +18,8 @@ import os
 from typing import Any, Callable, List, Mapping, Tuple
 
 import torch
+import triton
+import triton.language as tl
 
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
@@ -182,6 +184,10 @@ def generate_index_put_kernel(
                 code.writeline(
                     f"cur_index{i} = tl.load(indices{i}_ptr + {' + '.join(comp)}, "
                     "mask=mask0, other=0)"
+                )
+                code.writeline(
+                    f"cur_index{i} = tl.where(cur_index{i} < 0, "
+                    f"cur_index{i} + input_shape{i}, cur_index{i})"
                 )
             code.newline()
             index_mask = [
@@ -580,13 +586,58 @@ def _prepare_index_put(inp, indices, values):
     return inp_view, tensors, values, unique_writer, perm_order, values_inv_perm
 
 
+# Masked flat cast avoids the DTE tail overrun of the pointwise copy_ on this backend.
+@triton.jit
+def _cast_copy_flat_kernel(
+    src_ptr,
+    dst_ptr,
+    n_elements,
+    BLOCK_SIZE: tl.constexpr,
+    GRID_SIZE: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_tiles = tl.cdiv(n_elements, BLOCK_SIZE)
+    for tile_id in tl.range(pid, num_tiles, GRID_SIZE):
+        offsets = tile_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < n_elements
+        value = tl.load(src_ptr + offsets, mask=mask, other=0)
+        tl.store(dst_ptr + offsets, value.to(dst_ptr.dtype.element_ty), mask=mask)
+
+
+def _cast_copy_flat(src, dst):
+    n_elements = src.numel()
+    grid_size = 48
+    block_size = 32768 if n_elements >= (1 << 18) else 8192
+    grid = (min(grid_size, triton.cdiv(n_elements, block_size)),)
+    _cast_copy_flat_kernel[grid](
+        src,
+        dst,
+        n_elements,
+        BLOCK_SIZE=block_size,
+        GRID_SIZE=grid_size,
+        num_warps=4,
+    )
+
+
 def index_put_(inp, indices, values, accumulate=False):
     logger.debug("GEMS_ENFLAME_GCU400 INDEX_PUT_")
 
     inp_view, tensors, values, unique_writer, _, _ = _prepare_index_put(
         inp, indices, values
     )
-    _index_put_func(inp_view, tensors, values, accumulate, unique_writer)
+    if inp_view.numel() == 0 or tensors[0].numel() == 0:
+        return inp
+    if (
+        accumulate
+        and inp_view.dtype in (torch.float16, torch.bfloat16)
+        and inp_view.is_contiguous()
+    ):
+        work = torch.empty(inp_view.shape, dtype=torch.float32, device=inp_view.device)
+        _cast_copy_flat(inp_view, work)
+        _index_put_func(work, tensors, values, accumulate, unique_writer)
+        _cast_copy_flat(work, inp_view)
+    else:
+        _index_put_func(inp_view, tensors, values, accumulate, unique_writer)
 
     return inp
 
