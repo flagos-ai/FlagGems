@@ -133,7 +133,7 @@ def _launch(x_contig: torch.Tensor, out_contig: torch.Tensor):
 
 
 def digamma(A):
-    logger.debug("GEMS_ENFLAME DIGAMMA")
+    logger.debug("GEMS_ENFLAME_GCU400 DIGAMMA")
     # Like torch.digamma, integral inputs are computed in and returned as the
     # default float dtype, so int8/uint8 inputs must not keep their storage
     # dtype (which would also truncate the fp32 result in the store).
@@ -150,7 +150,7 @@ def digamma(A):
 
 
 def digamma_out(A, out):
-    logger.debug("GEMS_ENFLAME DIGAMMA_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 DIGAMMA_OUT")
     x_contig = A.to(out.dtype).contiguous()
     if out.is_contiguous():
         _launch(x_contig, out)

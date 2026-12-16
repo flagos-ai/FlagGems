@@ -21,6 +21,19 @@ def make_channel_int8_bmm_inputs(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     batch, rows, columns, reduction = shape
     torch.manual_seed(0)
+    if dtype.is_floating_point:
+        activation = torch.randn((batch, rows, reduction), device=device).to(dtype)
+        weight = (
+            torch.randn((batch, columns, reduction), device=device)
+            .to(dtype)
+            .transpose(1, 2)
+        )
+        return (
+            activation,
+            weight,
+            torch.rand((batch, rows), device=device),
+            torch.rand((batch, columns), device=device),
+        )
     activation = torch.randint(
         -128, 128, (batch, rows, reduction), device=device, dtype=dtype
     )
@@ -76,8 +89,41 @@ def channel_int8_bmm(
     return flag_gems.bmm_w8a8(activation, weight, activation_scale, weight_scale)
 
 
+def is_hopper_channel_fp8_bmm() -> bool:
+    return (
+        flag_gems.vendor_name == "nvidia"
+        and "bmm_w8a8" in vars(flag_gems)
+        and flag_gems.bmm_w8a8.__module__.endswith("hopper.ops.bmm_w8a8")
+    )
+
+
+def native_fp8_bmm(
+    activation: torch.Tensor,
+    weight: torch.Tensor,
+    activation_scale: torch.Tensor,
+    weight_scale: torch.Tensor,
+    baseline_activation: torch.Tensor,
+    baseline_weight: torch.Tensor,
+) -> torch.Tensor:
+    # Clone unaligned scale slices when B > 1 and M % 4 != 0 for cuBLASLt 16B alignment.
+    clone_scales = activation.shape[0] > 1 and activation.shape[1] % 4 != 0
+    parts = [
+        torch._scaled_mm(
+            activation[idx],
+            weight[idx],
+            (activation_scale[idx].clone() if clone_scales else activation_scale[idx])[
+                :, None
+            ],
+            (weight_scale[idx].clone() if clone_scales else weight_scale[idx])[None, :],
+            out_dtype=torch.bfloat16,
+        )
+        for idx in range(activation.shape[0])
+    ]
+    return parts[0].unsqueeze(0) if len(parts) == 1 else torch.stack(parts)
+
+
 class ChannelInt8BmmBenchmark(ParallelBenchmarkMixin, base.Benchmark):
-    """Time BMM on prepared INT8 and BF16 inputs with the shared timer."""
+    """Time BMM on prepared INT8/FP8 and BF16 inputs with the shared timer."""
 
     RECORD_PARALLEL_RESULTS = True
     DEFAULT_SHAPE_DESC = "B, M, N, K"
@@ -85,9 +131,15 @@ class ChannelInt8BmmBenchmark(ParallelBenchmarkMixin, base.Benchmark):
 
     def get_input_iter(self, dtype):
         for shape in self.shapes:
+            # cuBLASLt torch._scaled_mm requires N and K to be multiples of 16.
+            if dtype.is_floating_point and (shape[2] % 16 != 0 or shape[3] % 16 != 0):
+                continue
             activation, weight, activation_scale, weight_scale = (
                 make_channel_int8_bmm_inputs(shape, self.device, dtype)
             )
+            if dtype.is_floating_point:
+                yield activation, weight, activation_scale, weight_scale, None, None
+                continue
             # Both timed APIs receive prepared inputs; conversion stays outside timing.
             baseline_activation = (
                 activation.float() * activation_scale[:, :, None]
@@ -105,23 +157,36 @@ class ChannelInt8BmmBenchmark(ParallelBenchmarkMixin, base.Benchmark):
             )
 
     def should_forward_parallel_dtype(self, dtype_name):
-        # Workers select their INT8 default without extending the shared CLI choices.
+        # Workers select their backend default without extending shared CLI choices.
         return False
 
 
 @pytest.mark.bmm_w8a8
 @pytest.mark.parametrize(
     "baseline",
-    ["bf16", "native_int8"] if "bmm_w8a8_int8" in vars(flag_gems) else ["bf16"],
+    (
+        ["native_fp8"]
+        if is_hopper_channel_fp8_bmm()
+        else (
+            ["bf16", "native_int8"] if "bmm_w8a8_int8" in vars(flag_gems) else ["bf16"]
+        )
+    ),
 )
 @pytest.mark.skipif(
     "bmm_w8a8" not in vars(flag_gems),
-    reason="backend does not export channel-wise INT8 BMM",
+    reason="backend does not export channel-wise W8A8 BMM",
 )
 def test_perf_bmm_w8a8(baseline):
-    torch_op = native_int8_bmm if baseline == "native_int8" else bf16_bmm
+    is_fp8 = baseline == "native_fp8"
+    torch_op = (
+        native_fp8_bmm
+        if is_fp8
+        else (native_int8_bmm if baseline == "native_int8" else bf16_bmm)
+    )
     bench = ChannelInt8BmmBenchmark(
-        op_name="bmm_w8a8", torch_op=torch_op, dtypes=[torch.int8]
+        op_name="bmm_w8a8",
+        torch_op=torch_op,
+        dtypes=[torch.float8_e4m3fn if is_fp8 else torch.int8],
     )
     bench.set_gems(channel_int8_bmm)
     bench.run()

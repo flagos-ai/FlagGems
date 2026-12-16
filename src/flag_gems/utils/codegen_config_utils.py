@@ -20,6 +20,7 @@ import triton
 from flag_gems.runtime import device
 from flag_gems.runtime.backend import _state
 from flag_gems.runtime.common import vendors
+from flag_gems.utils.triton_version_utils import _triton_version_at_least
 
 
 def default_heuristics_for_num_warps(tile_size):
@@ -79,6 +80,10 @@ def mthreads_heuristics_for_num_warps(tile_size):
         return 4
 
 
+def evas_heuristics_for_num_warps(tile_size):
+    return 1
+
+
 @dataclass
 class CodeGenConfig:
     max_tile_size: int
@@ -93,6 +98,11 @@ class CodeGenConfig:
 
     def __post_init__(self):
         if self.prefer_1d_tile:
+            self.prefer_block_pointer = False
+        # Triton >= 3.9 removed block pointers in favor of the tensor descriptor API:
+        # tl.make_block_ptr only raises NotImplementedError, so fall back to the
+        # masked-pointer codegen.
+        if self.prefer_block_pointer and _triton_version_at_least(3, 9):
             self.prefer_block_pointer = False
 
 
@@ -192,6 +202,13 @@ CODEGEN_COFIGS = {
         True,
         prefer_1d_tile=True,
     ),
+    vendors.EVAS: CodeGenConfig(
+        8192,
+        (65536, 65536, 65536),
+        1,
+        False,
+        prefer_1d_tile=True,
+    ),
 }
 
 HEURISTICS_CONFIG = {
@@ -203,6 +220,7 @@ HEURISTICS_CONFIG = {
     vendors.SUNRISE: sunrise_heuristics_for_num_warps,
     vendors.ENFLAME: enflame_heuristics_for_num_warps,
     vendors.MTHREADS: mthreads_heuristics_for_num_warps,
+    vendors.EVAS: evas_heuristics_for_num_warps,
 }
 
 
