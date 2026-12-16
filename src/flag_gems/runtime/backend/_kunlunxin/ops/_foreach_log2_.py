@@ -334,10 +334,10 @@ def run(self, *extra):
     return None
 
 
-_LOGGER = logging.getLogger("flag_gems.ops._foreach_unary")
+logger = logging.getLogger(__name__)
 
 
 def _foreach_log2_(self):
     """ATen in-place schema: mutate the TensorList in place and return None."""
-    _LOGGER.debug("GEMS _FOREACH_LOG2_")
+    logger.debug("GEMS_KUNLUNXIN _FOREACH_LOG2_")
     return run(self)
