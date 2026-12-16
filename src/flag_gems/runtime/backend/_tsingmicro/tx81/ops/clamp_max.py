@@ -30,10 +30,10 @@ def clamp_max_func(x, maxi):
 
 
 def clamp_max(A, max_value):
-    logger.debug("GEMS_TSINGMICRO CLAMP_MAX")
+    logger.debug("GEMS_TSINGMICRO_TX81 CLAMP_MAX")
     return clamp_max_func(A, max_value)
 
 
 def clamp_max_(A, max_value):
-    logger.debug("GEMS_TSINGMICRO CLAMP_MAX_")
+    logger.debug("GEMS_TSINGMICRO_TX81 CLAMP_MAX_")
     return clamp_max_func(A, max_value, out0=A)

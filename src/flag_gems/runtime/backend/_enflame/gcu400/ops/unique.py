@@ -360,7 +360,7 @@ def global_quick_unique_flat_kernel(
 def sorted_quick_unique_flat(
     sorted_data: torch.Tensor, return_counts: bool, nan_as_unique: bool = False
 ):
-    logger.debug("GEMS_ENFLAME SORTED_QUICK_UNIQUE_FLAT")
+    logger.debug("GEMS_ENFLAME_GCU400 SORTED_QUICK_UNIQUE_FLAT")
     num_tasks = sorted_data.numel()
     next_power_num_tasks = triton.next_power_of_2(num_tasks)
     tile_size = min(_quick_tile_cap(), next_power_num_tasks)
@@ -594,7 +594,7 @@ def sorted_indices_unique_flat(
     return_counts: bool,
     nan_as_unique: bool = False,
 ):
-    logger.debug("GEMS_ENFLAME SORTED_INDICES_UNIQUE_FLAT")
+    logger.debug("GEMS_ENFLAME_GCU400 SORTED_INDICES_UNIQUE_FLAT")
     num_tasks = sorted_data.numel()
     next_power_num_tasks = triton.next_power_of_2(num_tasks)
     # The inverse path scans every tile twice, so its tile wants to be small.
@@ -677,7 +677,7 @@ def simple_unique_flat(
     return_counts: bool,
     nan_as_unique: bool = False,
 ):
-    logger.debug("GEMS_ENFLAME SIMPLE_UNIQUE_FLAT")
+    logger.debug("GEMS_ENFLAME_GCU400 SIMPLE_UNIQUE_FLAT")
     num_tasks = sorted_data.numel()
     grid = (1, 1, 1)
 
@@ -778,7 +778,7 @@ def _unique2(
     return_inverse: bool = False,
     return_counts: bool = False,
 ):
-    logger.debug("GEMS_ENFLAME _UNIQUE2")
+    logger.debug("GEMS_ENFLAME_GCU400 _UNIQUE2")
     # Zero-size guard: the flat kernels build tile_size = next_power_of_2(numel)
     # and would launch tl.arange(0, 0) for an empty input. aten::_unique2 on an
     # empty tensor yields empty outputs, so short-circuit before touching Triton.
