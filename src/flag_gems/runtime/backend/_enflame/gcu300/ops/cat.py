@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.cat import _cat_graph, _needs_graph_op
+from flag_gems.utils.shape_utils import MemOverlap, has_internal_overlapping
 
 from .clone import clone
 from .copy import copy_
@@ -427,6 +428,21 @@ def cat_out(
     return _cat_out_forward(A, dim, out)
 
 
+def _cat_run_out_kernel(tensors, dim, out_shape, out):
+    if out.is_contiguous():
+        _cat_run_kernel(tensors, dim, out_shape, out)
+    else:
+        if has_internal_overlapping(out) == MemOverlap.Yes:
+            raise RuntimeError(
+                "unsupported operation: more than one element of the written-to "
+                "tensor refers to a single memory location"
+            )
+        # The cat kernels write contiguous offsets. Copy back using out's strides.
+        buffer = torch.empty(out_shape, dtype=out.dtype, device=out.device)
+        _cat_run_kernel(tensors, dim, out_shape, buffer)
+        copy_(out, buffer)
+
+
 def _cat_out_forward(A, dim, out):
     if _should_use_uint8_view_path(A):
         mode, payload, original_dtype = _cat_build_working_list_uint8_view(A, dim)
@@ -449,8 +465,7 @@ def _cat_out_forward(A, dim, out):
             )
         if list(out.shape) != out_shape:
             out.resize_(out_shape)
-        out_u8 = out.view(torch.uint8)
-        _cat_run_kernel(A_u8, dim, out_shape, out_u8)
+        _cat_run_out_kernel(A_u8, dim, out_shape, out.view(torch.uint8))
         return out
 
     mode, payload = _cat_build_working_list(A, dim)
@@ -460,12 +475,12 @@ def _cat_out_forward(A, dim, out):
             copy_(out, payload)
         return out
 
-    A, dim, out_shape, dtype, device = payload
+    A, dim, out_shape, dtype, _ = payload
     if out.dtype != dtype:
         raise RuntimeError(f"cat.out: expected out dtype {dtype}, got {out.dtype}")
     if list(out.shape) != out_shape:
         out.resize_(out_shape)
-    _cat_run_kernel(A, dim, out_shape, out)
+    _cat_run_out_kernel(A, dim, out_shape, out)
     return out
 
 
@@ -511,4 +526,8 @@ if not torch._C._dispatch_has_kernel_for_dispatch_key(
 ):
     _CAT_GRAPH_BACKEND = torch.library.Library("flag_gems", "IMPL", "PrivateUse1")
     _CAT_GRAPH_BACKEND.impl("_cat_out_graph_v1", _cat_out_forward)
+
+if not torch._C._dispatch_has_kernel_for_dispatch_key(
+    "flag_gems::_cat_graph_v1", "PrivateUse1"
+):
     _cat_graph.register_kernel("gcu", _cat_forward)

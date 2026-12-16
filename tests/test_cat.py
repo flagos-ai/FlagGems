@@ -123,6 +123,43 @@ def test_cat_out_matches_reference(dtype):
     utils.gems_assert_close(out, ref_out, dtype)
 
 
+@pytest.mark.cat_out
+@pytest.mark.skipif(
+    not flag_gems.cat_out.__module__.startswith("gcu300."),
+    reason="Exercises the GCU300 out kernels and graph registration",
+)
+@pytest.mark.parametrize("use_graph", [False, True])
+@pytest.mark.parametrize("as_float8", [False, True])
+def test_cat_out_gcu300_preserves_output_strides(use_graph, as_float8):
+    float8_dtype = getattr(torch, "float8_e8m0fnu", None)
+    if as_float8 and float8_dtype is None:
+        pytest.skip("PyTorch does not expose float8_e8m0fnu")
+    dtype = torch.uint8 if as_float8 else torch.float32
+    a = torch.arange(8, dtype=dtype).reshape(2, 4)
+    b = torch.arange(8, 20, dtype=dtype).reshape(2, 6)
+    expected_storage = torch.full((10, 4), 127, dtype=dtype)
+    expected_storage.T[::2].copy_(torch.cat((a, b), dim=-1))
+
+    a = a.to(flag_gems.device)
+    b = b.to(flag_gems.device)
+    storage = torch.full((10, 4), 127, dtype=dtype, device=flag_gems.device)
+    out = storage.T[::2]
+    if as_float8:
+        a = a.view(float8_dtype)
+        b = b.view(float8_dtype)
+        out = out.view(float8_dtype)
+    strides = out.stride()
+
+    if use_graph:
+        actual = torch.ops.flag_gems._cat_out_graph_v1.default([a, b], -1, out)
+    else:
+        actual = flag_gems.cat_out([a, b], -1, out=out)
+
+    assert actual is out
+    assert out.stride() == strides
+    utils.gems_assert_equal(storage, expected_storage)
+
+
 @pytest.mark.cat
 def test_cat_single_input_is_a_copy():
     """`torch.cat([x])` must return a fresh tensor, not alias the input."""
