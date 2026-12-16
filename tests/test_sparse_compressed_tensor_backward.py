@@ -174,7 +174,7 @@ def test_sparse_compressed_tensor_backward_dispatch_and_cpu_isolation(infer_size
     finally:
         lib._destroy()
     if not infer_size:
-        torch.testing.assert_close(actual.cpu(), expected)
+        utils.gems_assert_close(actual, expected, torch.float32)
 
 
 @pytest.mark.sparse_compressed_tensor
@@ -194,4 +194,4 @@ def test_sparse_compressed_tensor_infer_size_cpu_indices():
         values,
         layout=torch.sparse_csr,
     )
-    torch.testing.assert_close(result.to_dense().cpu(), expected.to_dense().cpu())
+    utils.gems_assert_close(result.to_dense(), expected.to_dense(), torch.float32)
