@@ -348,6 +348,7 @@ def special_airy_ai_func(x):
 
 def special_airy_ai(A):
     logger.debug("GEMS SPECIAL_AIRY_AI")
+    # Match ATen: this API does not construct an autograd graph.
     return special_airy_ai_func(A)
 
 

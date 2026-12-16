@@ -65,6 +65,7 @@ from flag_gems.ops._foreach_complex_math import (
     c_tan,
     c_tanh,
 )
+from flag_gems.ops._foreach_unary import _foreach_cosh as _generic_foreach_cosh
 from flag_gems.ops._foreach_unary import c_rsqrt
 from flag_gems.ops.atan import atan_kernel
 from flag_gems.ops.ceil import ceil_func
@@ -95,6 +96,7 @@ from flag_gems.utils.foreach import has_internal_overlap, is_flat_addressable, t
 
 from ..utils.foreach import foreach_unary, int_to_float, real_dtype_of, same_dtype
 from ._foreach_cosh_ import run as _foreach_cosh_fast_run
+from ._foreach_cosh_ import run_out as _foreach_cosh_out_fast_run
 
 # Shares the generic operator's logger name; only the GEMS prefix differs.
 logger = logging.getLogger(f"flag_gems.ops.{__name__.rsplit('.', 1)[-1]}")
@@ -362,8 +364,51 @@ def _foreach_cos_(self):
     return apply_unary("cos", self, inplace=True)
 
 
+# The generic out-of-place executor switches to its four-wide packed kernel at
+# this per-tensor element count (flag_gems/utils/foreach.py:_PACK_MIN_ELEMS):
+# one CTA per BLOCK-sized chunk, which on XPU measured 138 ms for sixteen
+# 4096x4096 tensors against 5-7 ms for one launch per tensor.  Below it the
+# single fused launch is the cheaper of the two, so the fast path deliberately
+# starts where the generic one degrades.  The same threshold also skips the
+# packed kernel's 16-bit path, which fails to lower on this backend
+# (TritonXPUDtypeConvert: "Cannot bitcast data-type of size 16 to ... 32").
+_COSH_OUT_FAST_MIN_ELEMS = 1 << 20
+
+
+def _cosh_out_fast_path(tensors) -> bool:
+    """Whether the list is the large contiguous real-float case.
+
+    Out-of-place only reads the inputs, so overlap and aliasing do not need to
+    be rejected here.  Integral promotion, complex, fp64, non-contiguous views
+    and mixed devices stay on the generic implementation, which keeps the
+    dtype, layout and error contract unchanged.
+    """
+    if not isinstance(tensors, (list, tuple)) or not tensors:
+        return False
+    device = None
+    max_numel = 0
+    for t in tensors:
+        if not isinstance(t, torch.Tensor):
+            return False
+        if not t.dtype.is_floating_point or t.dtype == torch.float64:
+            return False
+        if not t.is_contiguous():
+            return False
+        if device is None:
+            device = t.device
+        elif t.device != device:
+            return False
+        n = t.numel()
+        if n > max_numel:
+            max_numel = n
+    return max_numel >= _COSH_OUT_FAST_MIN_ELEMS
+
+
 def _foreach_cosh(self):
-    return apply_unary("cosh", self, inplace=False)
+    if _cosh_out_fast_path(self):
+        logger.debug("GEMS_KUNLUNXIN _FOREACH_COSH")
+        return _foreach_cosh_out_fast_run(self)
+    return _generic_foreach_cosh(self)
 
 
 def _cosh_inplace_fast_path(tensors) -> bool:

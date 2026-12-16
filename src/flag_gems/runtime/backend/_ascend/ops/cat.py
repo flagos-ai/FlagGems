@@ -6,7 +6,6 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.cat import _is_graph_tensor
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.memory_overlap import assert_no_overlap
@@ -158,11 +157,13 @@ def cat(
     ],
     dim: int = 0,
 ):
+    from flag_gems.ops.cat import _cat_graph, _needs_graph_op
+
+    if _needs_graph_op(tuple(A)):
+        return _cat_graph(list(A), dim)
     logger.debug("GEMS_ASCEND CAT")
-    # Fake, Meta, and functional tensors must use the shared graph registration.
     if any(
-        _is_graph_tensor(t)
-        or t.ndim == 0
+        t.ndim == 0
         or not t.is_contiguous()
         or t.numel() > 2**31 - 1
         or t.dtype != A[0].dtype
@@ -200,12 +201,13 @@ def cat_out(
     *,
     out: torch.Tensor,
 ):
+    from flag_gems.ops.cat import _needs_graph_op
+
     if (
-        _is_graph_tensor(out)
+        _needs_graph_op(list(A), out)
         or not out.is_contiguous()
         or any(
-            _is_graph_tensor(t)
-            or t.ndim == 0
+            t.ndim == 0
             or not t.is_contiguous()
             or t.numel() > 2**31 - 1
             or t.device != out.device
