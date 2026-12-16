@@ -262,6 +262,7 @@ from .min import min, min_dim
 from .mish import mish
 from .mish_ import mish_
 from .mode import mode
+from .msort_out import msort_out
 from .mul import mul, mul_
 from .multiply_ import multiply_
 from .mvlgamma import mvlgamma
@@ -615,6 +616,7 @@ __all__ = [
     "mish",
     "mish_",
     "mode",
+    "msort_out",
     "mul",
     "mul_",
     "multiply_",
