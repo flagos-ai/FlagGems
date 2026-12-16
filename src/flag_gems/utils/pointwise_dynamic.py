@@ -14,7 +14,7 @@
 
 import importlib
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum, auto
 from typing import Any, Callable, Iterable, List, Mapping, Optional, Sequence, Tuple
 
@@ -39,6 +39,7 @@ from flag_gems.utils.shape_utils import (
     has_internal_overlapping,
 )
 from flag_gems.utils.tensor_wrapper import StridedBuffer
+from flag_gems.utils.triton_version_utils import has_triton_block_ptr
 from flag_gems.utils.type_utils import ELEMENTWISE_TYPE_PROMOTION_KIND, type_promotion
 
 
@@ -1346,7 +1347,10 @@ class PointwiseDynamicFunction:
         self._scalar_fn_cache_key = scalar_fn.cache_key
         self.pid = os.getpid()
 
-        self.config: CodeGenConfig = config or get_codegen_config()
+        base_config: CodeGenConfig = config or get_codegen_config()
+        if base_config.prefer_block_pointer and not has_triton_block_ptr():
+            base_config = replace(base_config, prefer_block_pointer=False)
+        self.config: CodeGenConfig = base_config
 
         # instantiated & cached overloads
         self.overloads: Mapping[str, Callable] = {}

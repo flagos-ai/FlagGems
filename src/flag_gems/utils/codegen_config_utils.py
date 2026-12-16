@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Tuple
 
 import triton
@@ -20,7 +20,7 @@ import triton
 from flag_gems.runtime import device
 from flag_gems.runtime.backend import _state
 from flag_gems.runtime.common import vendors
-from flag_gems.utils.triton_version_utils import _triton_version_at_least
+from flag_gems.utils.triton_version_utils import has_triton_block_ptr
 
 
 def default_heuristics_for_num_warps(tile_size):
@@ -99,10 +99,11 @@ class CodeGenConfig:
     def __post_init__(self):
         if self.prefer_1d_tile:
             self.prefer_block_pointer = False
-        # Triton >= 3.9 removed block pointers in favor of the tensor descriptor API:
-        # tl.make_block_ptr only raises NotImplementedError, so fall back to the
-        # masked-pointer codegen.
-        if self.prefer_block_pointer and _triton_version_at_least(3, 9):
+        # Newer Triton builds removed block pointers in favor of the tensor
+        # descriptor API, keeping tl.make_block_ptr as a stub that raises
+        # NotImplementedError. Fall back to the masked-pointer codegen whenever
+        # block pointers are unavailable.
+        if self.prefer_block_pointer and not has_triton_block_ptr():
             self.prefer_block_pointer = False
 
 
@@ -226,8 +227,16 @@ HEURISTICS_CONFIG = {
 
 def get_codegen_config():
     if device.vendor not in CODEGEN_COFIGS:
-        return CODEGEN_COFIGS.get(vendors.NVIDIA)
-    return CODEGEN_COFIGS.get(device.vendor)
+        config = CODEGEN_COFIGS.get(vendors.NVIDIA)
+    else:
+        config = CODEGEN_COFIGS.get(device.vendor)
+    if (
+        config is not None
+        and config.prefer_block_pointer
+        and not has_triton_block_ptr()
+    ):
+        return replace(config, prefer_block_pointer=False)
+    return config
 
 
 def get_heuristics_for_num_warps_fn():
