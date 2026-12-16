@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 MAX_DIM = (
     8  # max dims handled by the fast int32 kernel (row loop over dims 0..MAX_DIM-1)
@@ -357,6 +361,7 @@ def _constant_pad_nd_1d(
 
 
 def constant_pad_nd(self, pad_list, value=0):
+    logger.debug("GEMS_ILUVATAR CONSTANT_PAD_ND")
     if isinstance(pad_list, torch.Tensor):
         pad_list = pad_list.tolist()
     pad = [int(p) for p in pad_list]

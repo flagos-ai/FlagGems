@@ -33,11 +33,11 @@ def tan_func(x):
 
 
 def tan(A):
-    logger.debug("GEMS_TSINGMICRO TAN")
+    logger.debug("GEMS_TSINGMICRO_TX82 TAN")
     return tan_func(A)
 
 
 def tan_(A):
-    logger.debug("GEMS_TSINGMICRO TAN_")
+    logger.debug("GEMS_TSINGMICRO_TX82 TAN_")
     tan_func(A, out0=A)
     return A
