@@ -86,3 +86,24 @@ def test_accuracy_vectornorm(shape, ord, dim, keepdim, dtype):
     utils.gems_assert_close(
         res_out, ref_out, dtype, reduce_dim=_get_reduce_dim(shape, dim), atol=atol
     )
+
+
+@pytest.mark.vector_norm
+@pytest.mark.linalg_vector_norm
+@pytest.mark.parametrize("dim", [None, 1])
+@pytest.mark.parametrize("ord", [2, float("inf"), -float("inf"), 0, -2.1])
+def test_vector_norm_fp64_precision(dim, ord):
+    if torch.float64 not in utils.ALL_FLOAT_DTYPES:
+        pytest.skip("FP64 is not supported on this device")
+
+    values = 1 + torch.arange(64, dtype=torch.float64, device="cpu") * 2**-30
+    cpu_input = values.reshape(2, 32)
+    if ord == 0:
+        cpu_input *= 2**-200
+
+    expected = torch.linalg.vector_norm(cpu_input, ord, dim, keepdim=True)
+    gems_dim = [dim] if dim is not None else None
+    actual = flag_gems.vector_norm(
+        cpu_input.to(flag_gems.device), ord, gems_dim, keepdim=True
+    )
+    torch.testing.assert_close(actual.cpu(), expected, rtol=1e-12, atol=0)
