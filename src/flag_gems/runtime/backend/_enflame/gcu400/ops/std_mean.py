@@ -2051,17 +2051,17 @@ def std_mean(inp, unbiased=True):
 
 
 def std_mean_dim(inp, dim, unbiased=True, keepdim=False):
-    logger.debug("GEMS_ENFLAME STD_MEAN.DIM")
+    logger.debug("GEMS_ENFLAME_GCU400 STD_MEAN.DIM")
     return _std_mean_impl(inp, dim, 1.0 if unbiased else 0.0, keepdim)
 
 
 def std_mean_correction(inp, dim=None, *, correction=None, keepdim=False):
-    logger.debug("GEMS_ENFLAME STD_MEAN.CORRECTION")
+    logger.debug("GEMS_ENFLAME_GCU400 STD_MEAN.CORRECTION")
     return _std_mean_impl(inp, dim, correction, keepdim)
 
 
 def std_mean_names_dim(inp, dim, unbiased=True, keepdim=False):
-    logger.debug("GEMS_ENFLAME STD_MEAN.NAMES_DIM")
+    logger.debug("GEMS_ENFLAME_GCU400 STD_MEAN.NAMES_DIM")
     return _std_mean_impl(
         inp,
         dim,
@@ -2072,7 +2072,7 @@ def std_mean_names_dim(inp, dim, unbiased=True, keepdim=False):
 
 
 def std_mean_correction_names(inp, dim, *, correction=None, keepdim=False):
-    logger.debug("GEMS_ENFLAME STD_MEAN.CORRECTION_NAMES")
+    logger.debug("GEMS_ENFLAME_GCU400 STD_MEAN.CORRECTION_NAMES")
     return _std_mean_impl(
         inp,
         dim,
@@ -2091,7 +2091,7 @@ def std_mean_correction_out(
     out0,
     out1,
 ):
-    logger.debug("GEMS_ENFLAME STD_MEAN.CORRECTION_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 STD_MEAN.CORRECTION_OUT")
     return _std_mean_impl(
         inp,
         dim,

@@ -166,7 +166,7 @@ def special_modified_bessel_k1(A):
 
 
 def special_modified_bessel_k1_out(A, out):
-    logger.debug("GEMS_ENFLAME SPECIAL_MODIFIED_BESSEL_K1_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_MODIFIED_BESSEL_K1_OUT")
     # The kernel promotes integral inputs to float32, so a floating-point out
     # buffer is valid -- but an integral out buffer would truncate the result,
     # matching native "result type Float can't be cast to the desired output

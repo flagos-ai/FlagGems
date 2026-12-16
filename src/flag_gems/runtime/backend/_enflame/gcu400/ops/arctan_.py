@@ -177,7 +177,7 @@ def _arctan(A):
 
 
 def arctan(A):
-    logger.debug("GEMS_ENFLAME ARCTAN")
+    logger.debug("GEMS_ENFLAME_GCU400 ARCTAN")
     return _arctan(A)
 
 

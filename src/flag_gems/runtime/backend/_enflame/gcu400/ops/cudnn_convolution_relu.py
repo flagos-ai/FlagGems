@@ -870,7 +870,7 @@ def cudnn_convolution_relu_out(
     Args mirror ``cudnn_convolution_relu``; ``out`` must have the conv output
     shape (N, C_out, *out_spatial_dims) and is returned.
     """
-    logger.debug("GEMS_ENFLAME CUDNN_CONVOLUTION_RELU_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 CUDNN_CONVOLUTION_RELU_OUT")
     _check_dtype(input)
 
     ndim = input.ndim - 2
