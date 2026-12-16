@@ -424,6 +424,7 @@ def min_kernel_1(
     M,
     BLOCK_SIZE: tl.constexpr,
     NEED_MASK: tl.constexpr,
+    IS_FP: tl.constexpr,
 ):
     pid = ext.program_id(0)
 
@@ -434,6 +435,16 @@ def min_kernel_1(
         inp_val = tl.load(inp_ptrs, mask=mask, other=float("inf"))
     else:
         inp_val = tl.load(inp_ptrs)
+    if IS_FP:
+        # Map NaN to the reduction identity so the minimum always ignores NaN,
+        # independent of the backend build's tl.min NaN combine semantics.
+        # 16-bit inputs are upcast first: the XPU compiler mismatches vector
+        # widths for a predicate on the narrow value otherwise.
+        if inp_val.dtype == tl.float16 or inp_val.dtype == tl.bfloat16:
+            acc = inp_val.to(tl.float32)
+        else:
+            acc = inp_val
+        inp_val = tl.where(acc != acc, float("inf"), acc)
     min_val = tl.min(inp_val)
     mid_ptr = mid + pid
     tl.store(mid_ptr, min_val)
@@ -556,6 +567,7 @@ def _reduce_to_scalar(src, out):
     limitation; see the module note)."""
     block = _FULL_REDUCTION_BLOCK_SIZE
     n = src.numel()
+    is_fp = src.dtype.is_floating_point
     data = src
     while n > block:
         n_pad = triton.cdiv(n, block) * block
@@ -569,6 +581,7 @@ def _reduce_to_scalar(src, out):
             n,
             block,
             False,
+            IS_FP=is_fp,
             buffer_size_limit=2048,
         )
         data = mid
@@ -581,6 +594,7 @@ def _reduce_to_scalar(src, out):
         n,
         block,
         False,
+        IS_FP=is_fp,
         buffer_size_limit=2048,
     )
 
@@ -599,9 +613,12 @@ def _min_flat(inp, out, device):
     flat = inp.reshape(-1)
     numel = flat.numel()
     pad_val = _pad_value(inp.dtype)
+    is_fp = inp.dtype.is_floating_point
     if numel == 0:
         buf = torch.full((block,), pad_val, dtype=inp.dtype, device=device)
-        min_kernel_1[(1, 1)](buf, out, 0, block, False, buffer_size_limit=2048)
+        min_kernel_1[(1, 1)](
+            buf, out, 0, block, False, IS_FP=is_fp, buffer_size_limit=2048
+        )
         return
     if numel <= block:
         buf = torch.full((block,), pad_val, dtype=inp.dtype, device=device)
@@ -612,6 +629,7 @@ def _min_flat(inp, out, device):
             numel,
             block,
             False,
+            IS_FP=is_fp,
             buffer_size_limit=2048,
         )
         return
@@ -625,6 +643,7 @@ def _min_flat(inp, out, device):
             numel,
             block,
             False,
+            IS_FP=is_fp,
             buffer_size_limit=2048,
         )
         if res:
@@ -636,6 +655,7 @@ def _min_flat(inp, out, device):
                 res,
                 block,
                 False,
+                IS_FP=is_fp,
                 buffer_size_limit=2048,
             )
         _reduce_to_scalar(mid, out)
