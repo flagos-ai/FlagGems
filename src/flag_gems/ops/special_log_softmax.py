@@ -37,8 +37,8 @@ def small_n_log_softmax_kernel(
     stride_m,
     BLOCK_N: tl.constexpr,
 ):
-    """Kernel for small N (N <= 1024): single warp, single pass scan."""
-    row_id = tl.program_id(0)
+    """Kernel for contiguous innermost dimension with small N (K == 1, N <= 1024)."""
+    row_id = tle.program_id(0)
     col_offsets = tl.arange(0, BLOCK_N)
     mask = col_offsets < N
 
@@ -62,7 +62,7 @@ def small_n_log_softmax_kernel(
 @libentry()
 @triton.autotune(
     configs=runtime.get_tuned_config("log_softmax"),
-    key=["M", "N"],
+    key=["M", "N", "K"],
 )
 @triton.jit
 def large_n_log_softmax_kernel(
@@ -74,16 +74,17 @@ def large_n_log_softmax_kernel(
     BLOCK_M: tl.constexpr = 8,
     BLOCK_N: tl.constexpr = 256,
 ):
-    """Kernel for large N (N > 1024): two-pass online softmax algorithm."""
-    pid_m = tle.program_id(0)
-    pid_k = tle.program_id(1)
+    """Kernel for large N (N > 1024) or non-inner dimensions (K > 1): two-pass online softmax."""
+    pid = tle.program_id(0)
+    pid_m = pid // K
+    pid_k = pid % K
     m_offset = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
 
     # First pass: compute max and sum of exp
     m = tl.full([BLOCK_M, BLOCK_N], value=float("-inf"), dtype=tl.float32)
     z = tl.full([BLOCK_M, BLOCK_N], value=0.0, dtype=tl.float32)
     for start_n in range(0, N, BLOCK_N):
-        n_offset = start_n + tl.arange(0, BLOCK_N)
+        n_offset = (start_n + tl.arange(0, BLOCK_N)).to(tl.int64)
         offset = m_offset[:, None] * N * K + n_offset[None, :] * K + pid_k
         mask = (m_offset[:, None] < M) & (n_offset[None, :] < N)
         input_ptrs = input_ptr + offset
@@ -99,7 +100,7 @@ def large_n_log_softmax_kernel(
 
     # Second pass: compute and store output
     for start_n in range(0, N, BLOCK_N):
-        n_offset = start_n + tl.arange(0, BLOCK_N)
+        n_offset = (start_n + tl.arange(0, BLOCK_N)).to(tl.int64)
         offset = m_offset[:, None] * N * K + n_offset[None, :] * K + pid_k
         mask = (m_offset[:, None] < M) & (n_offset[None, :] < N)
         input_ptrs = input_ptr + offset
@@ -111,13 +112,18 @@ def large_n_log_softmax_kernel(
 def special_log_softmax(self, dim, dtype=None):
     logger.debug("GEMS SPECIAL_LOG_SOFTMAX")
 
+    if self.ndim == 0:
+        assert dim in (-1, 0), "Invalid dim"
+        inp = self.contiguous()
+        if dtype is not None and dtype != inp.dtype:
+            inp = inp.to(dtype)
+        out = torch.empty_like(inp)
+        with torch_device_fn.device(inp.device):
+            small_n_log_softmax_kernel[(1,)](out, inp, 1, 1, 1, BLOCK_N=1)
+        return out
+
     assert dim >= -self.ndim and dim < self.ndim, "Invalid dim"
     dim = dim % self.ndim
-
-    M = 1
-    N = self.shape[dim]
-    for i in range(dim):
-        M *= self.shape[i]
 
     inp = self.contiguous()
 
@@ -125,36 +131,31 @@ def special_log_softmax(self, dim, dtype=None):
     if dtype is not None and dtype != inp.dtype:
         inp = inp.to(dtype)
 
-    dtype = inp.dtype
-    out = torch.empty_like(inp, dtype=dtype)
+    out = torch.empty_like(inp)
+    if inp.numel() == 0:
+        return out
+
+    M = 1
+    N = inp.shape[dim]
+    for i in range(dim):
+        M *= inp.shape[i]
     K = inp.numel() // M // N
 
-    # Dual-path: small N uses single-warp kernel, large N uses two-pass kernel
+    # Dual-path: small inner N uses single-pass kernel, non-inner (K > 1) or large N uses two-pass kernel
     with torch_device_fn.device(inp.device):
-        if N <= 1024:
-            # Small N: single warp kernel
-            # For dim=1 (most common case with contiguous tensor), stride is stride(0)
-            # For dim=0, stride is stride(1) which is the full row stride
+        if K == 1 and N <= 1024:
             BLOCK_N = triton.next_power_of_2(N)
-            grid = (M * K,)
-            # Get the stride of dimension that's one step after the reduction dim
-            # For contiguous tensor, this is inp.stride(dim - 1) when dim > 0
-            # For dim=1, this is inp.stride(0) = shape[1]
-            row_stride = inp.stride(dim - 1) if dim > 0 else inp.stride(inp.ndim - 1)
+            grid = (M,)
             small_n_log_softmax_kernel[grid](
                 out,
                 inp,
                 M,
                 N,
-                row_stride,
+                N,
                 BLOCK_N=BLOCK_N,
             )
         else:
-            # Large N: two-pass online softmax kernel with autotune
-            grid = lambda meta: (
-                triton.cdiv(M, meta["BLOCK_M"]),
-                K,
-            )
+            grid = lambda meta: (triton.cdiv(M, meta["BLOCK_M"]) * K,)
             large_n_log_softmax_kernel[grid](
                 out,
                 inp,
