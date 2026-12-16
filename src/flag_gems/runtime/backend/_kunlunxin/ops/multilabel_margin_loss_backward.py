@@ -77,10 +77,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.multilabel_margin_loss_backward import (
-    _check_inputs,
-    _strides2d,
-)
+from flag_gems.ops.multilabel_margin_loss_backward import _check_inputs, _strides2d
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
