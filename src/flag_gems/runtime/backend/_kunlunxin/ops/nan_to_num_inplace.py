@@ -19,241 +19,148 @@ import logging
 import torch
 import triton
 import triton.language as tl
+from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import libentry
 
+from ..utils.pointwise_dynamic import pointwise_dynamic
 from .nan_to_num import nan_to_num_ as _strided_nan_to_num
 
 logger = logging.getLogger(__name__)
 
+# The 1-D codegen path keeps the block-DMA load/store (the scalar bf16 ALU on
+# this backend is emulated and slower in hand-written kernels), and
+# isCloseVectorization must stay False: the min/max clamp measures ~27x slower
+# with it enabled (same-body A/B on 16.7M fp32).
+_PW_CONFIG = CodeGenConfig(
+    512,
+    (65536, 65536, 65536),
+    32,
+    True,
+    prefer_1d_tile=True,
+    buffer_size_limit=4096,
+    isCloseVectorization=False,
+    unroll_num=8,
+    kunlunAutoGrid=True,
+)
+
+
+@pointwise_dynamic(
+    is_tensor=[True, False, False, False],
+    promotion_methods=[(0, "DEFAULT")],
+    config=_PW_CONFIG,
+)
+@triton.jit
+def _nan_to_num_clamp_func(x, nan, posinf, neginf):
+    # Exact when the fills are the dtype extremes: finite values are unchanged
+    # (including subnormals and signed zero) and +/-inf clamp to +/-max.
+    # Widen to fp32 because fp16/bf16 min/max with float literals fails codegen
+    # or is emulated slowly; the narrowing store is fused by the codegen path.
+    xf = x.to(tl.float32)
+    y = tl.minimum(tl.maximum(xf, neginf), posinf)
+    return tl.where(xf == xf, y, nan).to(x.dtype)
+
+
+@pointwise_dynamic(
+    is_tensor=[True, False, False, False],
+    promotion_methods=[(0, "DEFAULT")],
+    config=_PW_CONFIG,
+)
+@triton.jit
+def _nan_to_num_select_func(x, nan, posinf, neginf):
+    xf = x.to(tl.float32)
+    y = tl.where(xf == xf, xf, nan)
+    y = tl.where(xf == float("inf"), posinf, y)
+    y = tl.where(xf == -float("inf"), neginf, y)
+    return y.to(x.dtype)
+
 
 @triton.jit
-def _classify(x, nan_v, posinf_v, neginf_v, IS_F64: tl.constexpr, CLAMP: tl.constexpr):
-    if CLAMP:
-        y = tl.minimum(tl.maximum(x, neginf_v), posinf_v)
-        return tl.where(x == x, y, nan_v)
-    elif IS_F64:
-        y = tl.where(x == x, x, nan_v)
-        y = tl.where(x == float("inf"), posinf_v, y)
-        y = tl.where(x == -float("inf"), neginf_v, y)
-        return y
-    else:
-        xf = x.to(tl.float32)
-        y = tl.where(xf == xf, xf, nan_v)
-        y = tl.where(xf == float("inf"), posinf_v, y)
-        y = tl.where(xf == -float("inf"), neginf_v, y)
-        return y.to(x.dtype)
-
-
-@libentry()
-@triton.jit
-def _nan_to_num_wide(
-    X,
-    nan_v,
-    posinf_v,
-    neginf_v,
-    IS_F64: tl.constexpr,
-    CLAMP: tl.constexpr,
-    U: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    offs = (
-        pid * (U * BLOCK)
-        + tl.arange(0, U)[:, None] * BLOCK
-        + tl.arange(0, BLOCK)[None, :]
-    )
-    x = tl.load(X + offs)
-    tl.store(X + offs, _classify(x, nan_v, posinf_v, neginf_v, IS_F64, CLAMP))
-
-
-@libentry()
-@triton.jit
-def _nan_to_num_tile(
-    X,
-    nan_v,
-    posinf_v,
-    neginf_v,
-    IS_F64: tl.constexpr,
-    CLAMP: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    pid = tl.program_id(0)
+def _nan_to_num_f64_kernel(X, N, nan_v, posinf_v, neginf_v, BLOCK: tl.constexpr):
+    pid = tl.program_id(0).to(tl.int64)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
-    x = tl.load(X + offs)
-    tl.store(X + offs, _classify(x, nan_v, posinf_v, neginf_v, IS_F64, CLAMP))
+    mask = offs < N
+    x = tl.load(X + offs, mask=mask, other=0)
+    y = tl.where(x == x, x, nan_v)
+    y = tl.where(x == float("inf"), posinf_v, y)
+    y = tl.where(x == -float("inf"), neginf_v, y)
+    tl.store(X + offs, y, mask=mask)
 
 
-@libentry()
-@triton.jit
-def _nan_to_num_masked(
-    X,
-    N,
-    nan_v,
-    posinf_v,
-    neginf_v,
-    IS_F64: tl.constexpr,
-    CLAMP: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    step = tl.num_programs(0) * BLOCK
-    r = tl.arange(0, BLOCK)
-    for start in range(pid * BLOCK, N, step):
-        offs = start + r
-        mask = offs < N
-        x = tl.load(X + offs, mask=mask, other=0)
-        tl.store(
-            X + offs, _classify(x, nan_v, posinf_v, neginf_v, IS_F64, CLAMP), mask=mask
-        )
+def _run_f64(A, nan, posinf, neginf):
+    if not A.numel():
+        return A
+    numel = A.numel()
+    block = 2048
+    _nan_to_num_f64_kernel[(triton.cdiv(numel, block),)](
+        A,
+        numel,
+        float(nan),
+        float(posinf),
+        float(neginf),
+        BLOCK=block,
+        num_warps=4,
+    )
+    return A
 
 
-_U = 4
-_MIN_PROGRAMS = 16
-
-# dtype -> (BLOCK, span = U*BLOCK, IS_F64, default posinf, default neginf)
-_SPEC = {
-    torch.float16: (1024, _U * 1024, False, 65504.0, -65504.0),
+_DTYPE_EXTREMES = {
+    torch.float16: (65504.0, -65504.0),
     torch.bfloat16: (
-        1024,
-        _U * 1024,
-        False,
         3.3895313892515355e38,
         -3.3895313892515355e38,
     ),
     torch.float32: (
-        512,
-        _U * 512,
-        False,
         3.4028234663852886e38,
         -3.4028234663852886e38,
     ),
-    torch.float64: (
-        256,
-        _U * 256,
-        True,
-        1.7976931348623157e308,
-        -1.7976931348623157e308,
-    ),
 }
+
+
+def _run_real(A, nan=None, posinf=None, neginf=None):
+    if not A.numel():
+        return A
+    if A.dtype == torch.float64:
+        nan_v = 0.0 if nan is None else float(nan)
+        posinf_v = torch.finfo(A.dtype).max if posinf is None else float(posinf)
+        neginf_v = torch.finfo(A.dtype).min if neginf is None else float(neginf)
+        return _run_f64(A, nan_v, posinf_v, neginf_v)
+
+    if A.dtype in _DTYPE_EXTREMES:
+        dmax, dmin = _DTYPE_EXTREMES[A.dtype]
+        nan_v = 0.0 if nan is None else float(nan)
+        posinf_v = dmax if posinf is None else float(posinf)
+        neginf_v = dmin if neginf is None else float(neginf)
+        clamp = (posinf_v == dmax) and (neginf_v == dmin)
+        if clamp:
+            _nan_to_num_clamp_func(A, nan_v, posinf_v, neginf_v, out0=A)
+        else:
+            _nan_to_num_select_func(A, nan_v, posinf_v, neginf_v, out0=A)
+        return A
+
+    # Other floating dtypes (e.g. float8): reuse the select form.
+    nan_v = 0.0 if nan is None else float(nan)
+    posinf_v = torch.finfo(A.dtype).max if posinf is None else float(posinf)
+    neginf_v = torch.finfo(A.dtype).min if neginf is None else float(neginf)
+    _nan_to_num_select_func(A, nan_v, posinf_v, neginf_v, out0=A)
+    return A
 
 
 def _run_generic(A, nan, posinf, neginf):
     """Cold path: complex (viewed as its real components) or other float dtypes."""
     orig = A
     if A.dtype.is_complex:
-        real_dtype = torch.float64 if A.dtype == torch.complex128 else torch.float32
+        if A.dtype == torch.complex128:
+            real_dtype = torch.float64
+        elif A.dtype == getattr(torch, "complex32", None):
+            real_dtype = torch.float16
+        else:
+            real_dtype = torch.float32
         A = A.view(real_dtype)
     if not A.dtype.is_floating_point:
         return orig
-    numel = A.numel()
-    if numel == 0:
-        return orig
-    if nan is None:
-        nan = 0.0
-    if posinf is None:
-        posinf = torch.finfo(A.dtype).max
-    if neginf is None:
-        neginf = torch.finfo(A.dtype).min
-    block = 2048 // A.element_size()
-    if block < 128:
-        block = 128
-    n_tiles = -(-numel // block)
-    _nan_to_num_masked[(min(4096, n_tiles),)](
-        A,
-        numel,
-        float(nan),
-        float(posinf),
-        float(neginf),
-        IS_F64=(A.dtype == torch.float64),
-        CLAMP=False,
-        BLOCK=block,
-        num_warps=4,
-    )
+    _run_real(A, nan, posinf, neginf)
     return orig
-
-
-def _run_contiguous(A, nan=None, posinf=None, neginf=None):
-    spec = _SPEC.get(A.dtype)
-    if spec is None:
-        return _run_generic(A, nan, posinf, neginf)
-
-    block = spec[0]
-    span = spec[1]
-    is_f64 = spec[2]
-    dmax = spec[3]
-    dmin = spec[4]
-    numel = A.numel()
-    if not numel:
-        return A
-
-    if nan is None:
-        nan_v = 0.0
-    else:
-        nan_v = float(nan)
-    if posinf is None:
-        posinf_v = dmax
-    else:
-        posinf_v = float(posinf)
-    if neginf is None:
-        neginf_v = dmin
-    else:
-        neginf_v = float(neginf)
-
-    # The clamp form is exact exactly when the fills are the dtype extremes.
-    clamp = (posinf_v == dmax) and (neginf_v == dmin) and not is_f64
-
-    groups = numel // span
-    if groups * span == numel and groups >= _MIN_PROGRAMS:
-        _nan_to_num_wide[(groups,)](
-            A,
-            nan_v,
-            posinf_v,
-            neginf_v,
-            IS_F64=is_f64,
-            CLAMP=clamp,
-            U=_U,
-            BLOCK=block,
-            num_warps=4,
-            isCloseMemoryAsync=False,
-            unroll_num=8,
-            isCloseDtypeConvert=True,
-            isCloseClusterLoopGrid=True,
-        )
-    elif numel % block == 0:
-        _nan_to_num_tile[(numel // block,)](
-            A,
-            nan_v,
-            posinf_v,
-            neginf_v,
-            IS_F64=is_f64,
-            CLAMP=clamp,
-            BLOCK=block,
-            num_warps=4,
-            isCloseMemoryAsync=False,
-            unroll_num=8,
-            isCloseDtypeConvert=True,
-            isCloseClusterLoopGrid=True,
-        )
-    else:
-        n_tiles = -(-numel // block)
-        _nan_to_num_masked[(min(4096, n_tiles),)](
-            A,
-            numel,
-            nan_v,
-            posinf_v,
-            neginf_v,
-            IS_F64=is_f64,
-            CLAMP=clamp,
-            BLOCK=block,
-            num_warps=4,
-            isCloseMemoryAsync=False,
-            unroll_num=8,
-            isCloseDtypeConvert=True,
-            isCloseClusterLoopGrid=True,
-        )
-    return A
 
 
 def nan_to_num_(A, nan=None, posinf=None, neginf=None):
@@ -263,4 +170,8 @@ def nan_to_num_(A, nan=None, posinf=None, neginf=None):
     with torch_device_fn.device(A.device):
         if not A.is_contiguous():
             return _strided_nan_to_num(A, nan, posinf, neginf)
-        return _run_contiguous(A, nan, posinf, neginf)
+        if A.dtype.is_complex or A.dtype not in _DTYPE_EXTREMES:
+            return _run_generic(A, nan, posinf, neginf)
+        if not A.numel():
+            return A
+        return _run_real(A, nan, posinf, neginf)
