@@ -182,7 +182,10 @@ def test_registered_forward_backward(op):
         torch.testing.assert_close(a, b, rtol=3e-05, atol=2e-06)
 
 
-_test_sort_edges_DTYPES = list(dict.fromkeys([*utils.FLOAT_DTYPES, torch.float64]))
+_test_sort_edges_DTYPES = [
+    *dict.fromkeys(utils.FLOAT_DTYPES),
+    pytest.param(torch.float64, marks=utils._SKIP_FP64),
+]
 
 
 def close(a, b, dtype):
