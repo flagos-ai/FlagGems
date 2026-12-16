@@ -119,7 +119,7 @@ def test_sparse_mask_backward_uncoalesced_sparse_self(monkeypatch):
     grad = torch.randn(2, 3, device=device)
     actual = torch.autograd.grad(result.to_dense(), inp, grad)[0]
     expected = torch.autograd.grad(ref.to_dense(), ref_inp, grad)[0]
-    torch.testing.assert_close(actual.to_dense(), expected.to_dense())
+    utils.gems_assert_close(actual.to_dense(), expected.to_dense(), torch.float32)
 
 
 @pytest.mark.sparse_mask_backward
@@ -174,5 +174,5 @@ def test_sparse_mask_dispatch_gradient(monkeypatch, sparse_self, duplicate, empt
     assert calls, "torch API did not enter the FlagGems autograd function"
     assert result.requires_grad
     actual = torch.autograd.grad(result.to_dense(), target, grad)[0]
-    torch.testing.assert_close(result.to_dense(), ref.to_dense())
-    torch.testing.assert_close(actual, expected)
+    utils.gems_assert_close(result.to_dense(), ref.to_dense(), torch.float32)
+    utils.gems_assert_close(actual.to_dense(), expected.to_dense(), torch.float32)
