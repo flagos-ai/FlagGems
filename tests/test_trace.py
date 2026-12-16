@@ -66,14 +66,12 @@ def test_trace(shape, dtype):
         torch.bool,
     ]:
         ref_out = torch.sum(torch.diagonal(ref_inp))
-        # Upstream leaves ``res_out`` unbound on this branch; bind it for
-        # backends whose device trace path is exercised here.
-        if flag_gems.vendor_name in ("enflame", "metax"):
-            res_out = flag_gems.trace(inp)
     else:
         ref_out = torch.trace(ref_inp)
 
-        res_out = flag_gems.trace(inp)
+    # The candidate always runs on the device; only the reference moves to CPU
+    # under --ref cpu.
+    res_out = flag_gems.trace(inp)
 
     if dtype in FLOAT_DTYPES:
         utils.gems_assert_close(res_out, ref_out, dtype)
