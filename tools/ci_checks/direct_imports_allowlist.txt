@@ -28,7 +28,6 @@ tests/test_foreach_ops.py::BINARY_OPS
 tests/test_foreach_ops.py::registered_wrappers
 tests/test_foreach_unary.py::UNARY_OPS
 tests/test_index_add.py::_assert_index_in_bounds
-tests/test_index_put.py::generate_code
 tests/test_lu_with_info.py::_lu_info_kernel
 tests/test_nested_from_padded_tensor.py::_SUM_S_CACHE
 tests/test_quantize_per_tensor.py::_quantize_per_tensor_impl
