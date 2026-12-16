@@ -188,7 +188,12 @@ def test_subtract_alpha_params(shape, alpha, dtype):
     ref_inp1 = utils.to_reference(inp1, True)
     ref_inp2 = utils.to_reference(inp2, True)
 
-    ref_out = torch.subtract(ref_inp1, ref_inp2, alpha=float(alpha))
+    if isinstance(alpha, bool):
+        # ATen rejects a bool alpha unless the result dtype is bool.
+        with pytest.raises(RuntimeError):
+            flag_gems.subtract(inp1, inp2, alpha=alpha)
+        return
+    ref_out = torch.subtract(ref_inp1, ref_inp2, alpha=alpha)
     res_out = flag_gems.subtract(inp1, inp2, alpha=alpha)
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
@@ -210,7 +215,12 @@ def test_subtract__alpha_params(shape, alpha, dtype):
     ref_inp1 = utils.to_reference(inp1.clone(), True)
     ref_inp2 = utils.to_reference(inp2, True)
 
-    ref_out = ref_inp1.subtract_(ref_inp2, alpha=float(alpha))
+    if isinstance(alpha, bool):
+        # ATen rejects a bool alpha unless the result dtype is bool.
+        with pytest.raises(RuntimeError):
+            flag_gems.subtract_(inp1, inp2, alpha=alpha)
+        return
+    ref_out = ref_inp1.subtract_(ref_inp2, alpha=alpha)
     res_out = flag_gems.subtract_(inp1, inp2, alpha=alpha)
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
     utils.gems_assert_close(inp1, ref_inp1, dtype, equal_nan=True)
