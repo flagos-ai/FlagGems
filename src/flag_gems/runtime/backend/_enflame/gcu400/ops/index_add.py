@@ -610,12 +610,12 @@ class _IndexAddOpFunction(torch.autograd.Function):
 
 
 def index_add(inp, dim, index, src, alpha=1):
-    logger.debug("GEMS_ENFLAME INDEX_ADD")
+    logger.debug("GEMS_ENFLAME_GCU400 INDEX_ADD")
     return _IndexAddOpFunction.apply(inp, dim, index, src, alpha)
 
 
 def index_add_(inp, dim, index, src, alpha=1):
-    logger.debug("GEMS_ENFLAME INDEX_ADD_")
+    logger.debug("GEMS_ENFLAME_GCU400 INDEX_ADD_")
     _check_args(inp, dim, index, src)
     _index_add_impl(inp, index, src, dim, alpha)
     return inp

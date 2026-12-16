@@ -30,9 +30,13 @@ Two kernels:
   * _ldexp_gen  : correctness path for non-contiguous self / broadcast exponent
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_DIMS = 8
 
@@ -202,11 +206,12 @@ def _launch_config(numel):
 
 
 def ldexp_(self, other):
+    logger.debug("GEMS_METAX LDEXP_")
     if not isinstance(self, torch.Tensor):
         raise TypeError("ldexp_(): argument 'self' must be Tensor")
     if not isinstance(other, torch.Tensor):
         raise TypeError("ldexp_(): argument 'other' must be Tensor")
-    if not self.is_floating_point():
+    if not (self.is_floating_point() or self.is_complex()):
         raise RuntimeError(
             "result type Float can't be cast to the desired output type "
             + _INT_DTYPE_NAMES.get(self.dtype, "Int")
@@ -234,109 +239,40 @@ def ldexp_(self, other):
     if numel == 0:
         return self
 
-    nsrc = other
-    if nsrc.dtype == torch.bool:
-        nsrc = nsrc.view(torch.uint8)
+    # torch validates the promoted result dtype against the in-place destination
+    # before computing (e.g. a complex exponent cannot be written into a real
+    # self). flag_gems.copy_ would otherwise coerce it.
+    from flag_gems.ops.ldexp import _copy_result, _ldexp_impl, _result_dtype
 
-    is_fp64 = self.dtype == torch.float64
-    x_contig = self.is_contiguous()
-    block, warps = _launch_config(numel)
-    grid = (triton.cdiv(numel, block),)
-
-    if numel == 1:
-        _ldexp_flat[(1,)](self, nsrc, 1, _N_ZERO, is_fp64, BLOCK=64, num_warps=1)
-        return self
-
-    if x_contig and nsrc.numel() == 1:
-        _ldexp_flat[grid](
-            self, nsrc, numel, _N_ZERO, is_fp64, BLOCK=block, num_warps=warps
+    result_dtype = _result_dtype(self, other)
+    if not torch.can_cast(result_dtype, self.dtype):
+        raise RuntimeError(
+            f"result type {result_dtype} can't be cast to the desired output "
+            f"type {self.dtype}"
         )
-        return self
 
-    if x_contig and nsrc.is_contiguous() and nsrc.shape == self_shape:
-        _ldexp_flat[grid](
-            self, nsrc, numel, _N_FLAT, is_fp64, BLOCK=block, num_warps=warps
-        )
-        return self
-
-    # general path: arbitrary self strides and/or broadcast exponent
-    nd = self.ndim
-    ss = list(self.shape)
-    xs = list(self.stride())
-    pad = nd - nsrc.ndim
-    nst = [0] * pad + list(nsrc.stride())
-    nsh = [1] * pad + list(nsrc.shape)
-    nst = [0 if nsh[i] == 1 else nst[i] for i in range(nd)]
-
-    keep = [i for i in range(nd) if ss[i] != 1]
-    ss = [ss[i] for i in keep]
-    xs = [xs[i] for i in keep]
-    nst = [nst[i] for i in keep]
-    if not ss:
-        ss, xs, nst = [1], [0], [0]
-
-    cs, cx, cn = [ss[0]], [xs[0]], [nst[0]]
-    for d in range(1, len(ss)):
-        if cx[-1] == xs[d] * ss[d] and (
-            cn[-1] == nst[d] * ss[d] or (cn[-1] == 0 and nst[d] == 0)
-        ):
-            cs[-1] *= ss[d]
-            cx[-1] = xs[d]
-            cn[-1] = nst[d]
-        else:
-            cs.append(ss[d])
-            cx.append(xs[d])
-            cn.append(nst[d])
-
-    rank = len(cs)
-    if rank > _MAX_DIMS:
-        raise RuntimeError("ldexp_: tensor rank too large after collapse")
-
-    # kernel dim 0 is the innermost (fastest varying) dimension
-    cs.reverse()
-    cx.reverse()
-    cn.reverse()
-    if x_contig:
-        ls = [1] * rank
-        for i in range(1, rank):
-            ls[i] = ls[i - 1] * cs[i - 1]
-        cx = ls
-
-    scal = cs + [1] * (_MAX_DIMS - rank)
-    xscal = cx + [0] * (_MAX_DIMS - rank)
-    nscal = cn + [0] * (_MAX_DIMS - rank)
-
-    _ldexp_gen[grid](
-        self,
-        nsrc,
-        numel,
-        scal[0],
-        scal[1],
-        scal[2],
-        scal[3],
-        scal[4],
-        scal[5],
-        scal[6],
-        scal[7],
-        xscal[0],
-        xscal[1],
-        xscal[2],
-        xscal[3],
-        xscal[4],
-        xscal[5],
-        xscal[6],
-        xscal[7],
-        nscal[0],
-        nscal[1],
-        nscal[2],
-        nscal[3],
-        nscal[4],
-        nscal[5],
-        nscal[6],
-        nscal[7],
-        RANK=rank,
-        IS_FP64=is_fp64,
-        BLOCK=block,
-        num_warps=warps,
-    )
-    return self
+    # The kernels in this module approximate ldexp as `x * 2**e` saturated in
+    # the operand dtype: 2**e overflows for e beyond the dtype's exponent range
+    # even when x*2**e is finite, and ldexp(0, inf) becomes 0 instead of NaN.
+    # Evaluate the functional implementation instead (true exponent adjustment,
+    # complex operands supported) and copy the result back. Its out= overload is
+    # deliberately not used: it rejects the partial self/other overlap that
+    # in-place ldexp permits, and the zero-stride check above already enforces
+    # torch's in-place aliasing rule.
+    if (
+        self.is_floating_point()
+        and other.is_floating_point()
+        and not self.is_complex()
+        and not other.is_complex()
+        and (self.dtype != result_dtype or other.dtype != result_dtype)
+    ):
+        # Mixed float dtypes make the promoted pointwise kernel hit a MACA
+        # compiler failure (PassManager). Evaluate the same arithmetic with
+        # both operands in the promoted dtype instead, and round the result
+        # back on the source side: the metax pointwise copy kernel also fails
+        # to compile for a mixed-precision cast.
+        result = _ldexp_impl(self.to(result_dtype), other.to(result_dtype))
+        result = result.to(self.dtype)
+    else:
+        result = _ldexp_impl(self, other)
+    return _copy_result(self, result)

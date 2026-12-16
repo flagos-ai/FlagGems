@@ -228,7 +228,7 @@ def _flat_path_ok(tensor: torch.Tensor) -> bool:
 
 
 def _conj_copy(input: torch.Tensor) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME _CONJ_COPY")
+    logger.debug("GEMS_ENFLAME_GCU400 _CONJ_COPY")
     if not input.is_complex():
         raise RuntimeError("_conj_copy only supports complex tensors")
 
@@ -253,7 +253,7 @@ def _conj_copy(input: torch.Tensor) -> torch.Tensor:
 
 
 def _conj_copy_out(input: torch.Tensor, *, out: torch.Tensor) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME _CONJ_COPY_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 _CONJ_COPY_OUT")
     if not input.is_complex():
         raise RuntimeError("_conj_copy only supports complex tensors")
     if out.dtype != input.dtype:
