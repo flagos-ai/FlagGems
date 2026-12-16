@@ -502,6 +502,7 @@ from .diagonal_scatter_backward import diagonal_scatter_backward
 from .diff import diff
 from .digamma import digamma
 from .digamma_ import digamma_
+from .digamma_backward import digamma_backward
 from .dist import dist
 from .div import (
     div_mode,
@@ -1709,6 +1710,7 @@ __all__ = [
     "diff",
     "digamma",
     "digamma_",
+    "digamma_backward",
     "dist",
     "div_backward",
     "div_mode",
