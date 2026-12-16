@@ -212,6 +212,7 @@ from .geometric import geometric, geometric_
 from .greater_ import greater_
 from .grid_sampler_3d import grid_sampler_3d
 from .grid_sampler_3d_backward import grid_sampler_3d_backward
+from .hardsigmoid_backward import hardsigmoid_backward
 from .hardtanh_backward import hardtanh_backward
 from .histc import histc
 from .hspmm import hspmm
@@ -551,6 +552,7 @@ __all__ = [
     "greater_",
     "grid_sampler_3d",
     "grid_sampler_3d_backward",
+    "hardsigmoid_backward",
     "hardtanh_backward",
     "histc",
     "hspmm",
