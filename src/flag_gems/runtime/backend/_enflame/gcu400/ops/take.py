@@ -92,7 +92,7 @@ def take(input, index):
 
 
 def take_out(input, index, *, out):
-    logger.debug("GEMS_ENFLAME TAKE_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 TAKE_OUT")
     if not (input.device == index.device == out.device):
         raise RuntimeError("input, index and out must be on the same device")
     if out.dtype != input.dtype:

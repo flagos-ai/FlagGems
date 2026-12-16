@@ -167,7 +167,7 @@ def rad2deg_backward_kernel(
 
 def rad2deg_backward(grad_output: torch.Tensor, x: torch.Tensor = None):
     """Gradient of ``rad2deg``: ``grad_output * (180 / pi)``."""
-    logger.debug("GEMS_ENFLAME RAD2DEG_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 RAD2DEG_BACKWARD")
     grad_input = torch.empty(
         grad_output.shape, dtype=grad_output.dtype, device=grad_output.device
     )

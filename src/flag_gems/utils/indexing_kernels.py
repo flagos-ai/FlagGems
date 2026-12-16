@@ -20,7 +20,7 @@ import importlib.util
 import torch
 import triton
 
-from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
 
@@ -60,8 +60,19 @@ def normalize_indices(inp, indices):
                 idx = idx.unsqueeze(0)
             if tuple(idx.shape) != tuple(inp.shape[axis : axis + idx.ndim]):
                 raise IndexError("boolean mask shape does not match indexed dimensions")
-            nz = nonzero(idx)
-            normalized.extend(nz.select(1, d) for d in range(idx.ndim))
+            if idx.device.type == "npu":
+                # Let the Ascend backend write split coordinate buffers when
+                # possible. Its generic mask path can still return interleaved
+                # columns, including singletons with a nonzero storage offset.
+                from flag_gems import nonzero_numpy
+
+                for coord in nonzero_numpy(idx):
+                    if coord.storage_offset() or not coord.is_contiguous():
+                        coord = coord.clone(memory_format=torch.contiguous_format)
+                    normalized.append(coord)
+            else:
+                nz = nonzero(idx)
+                normalized.extend(nz.select(1, d) for d in range(idx.ndim))
         else:
             normalized.append(idx)
     if len(normalized) > inp.ndim:
@@ -78,7 +89,7 @@ def normalize_indices(inp, indices):
     return inp, axes, tensors, shape
 
 
-def _kernel_source(rank, axes, index_rank, mode, negative):
+def _kernel_source(rank, axes, index_rank, mode, negative, *, kunlun=False):
     out_rank = rank - len(axes) + index_rank
     _, order, before = selection_layout([1] * rank, axes, [1] * index_rank)
     sizes = [f"size{d}" for d in range(rank)]
@@ -132,9 +143,10 @@ def _kernel_source(rank, axes, index_rank, mode, negative):
                         f"idx{i} = tl.where(idx{i} < 0, idx{i} + size{axis}, idx{i})"
                     )
                 code.writeline(f"ok{i} = (idx{i} >= 0) & (idx{i} < size{axis})")
-                code.writeline(
-                    f"tl.device_assert((~active) | ok{i}, 'index out of bounds')"
-                )
+                if not kunlun:
+                    code.writeline(
+                        f"tl.device_assert((~active) | ok{i}, 'index out of bounds')"
+                    )
                 code.writeline(f"valid &= ok{i}")
                 code.writeline(f"base_offset += idx{i} * stride{axis}")
             expr = (
@@ -154,8 +166,11 @@ def _kernel_source(rank, axes, index_rank, mode, negative):
                     "tl.store(other + other_offset, value | previous, active)"
                 )
             else:
-                code.writeline("value = tl.load(other + other_offset, valid, 0)")
-                if mode == "add":
+                if mode in ("put_scalar", "add_scalar"):
+                    code.writeline("value = tl.load(other)")
+                else:
+                    code.writeline("value = tl.load(other + other_offset, valid, 0)")
+                if mode in ("add", "add_scalar"):
                     code.writeline(
                         "tl.atomic_add(base + base_offset, value, valid, sem='relaxed')"
                     )
@@ -165,9 +180,11 @@ def _kernel_source(rank, axes, index_rank, mode, negative):
 
 
 @functools.lru_cache(maxsize=128)
-def _index_kernel(rank, axes, index_rank, mode, negative):
-    code = _kernel_source(rank, axes, index_rank, mode, negative)
+def _index_kernel(rank, axes, index_rank, mode, negative, *, kunlun=False):
+    code = _kernel_source(rank, axes, index_rank, mode, negative, kunlun=kunlun)
     key = f"{rank}_{'_'.join(map(str, axes))}_{index_rank}_{mode}_{int(negative)}"
+    if kunlun:
+        key += "_kunlun"
     path = code_cache_dir() / f"logical_index_v1_{key}.py"
     write_atomic(path, code)
     spec = importlib.util.spec_from_file_location(f"logical_index_v1_{key}", path)
@@ -176,12 +193,34 @@ def _index_kernel(rank, axes, index_rank, mode, negative):
     return module.kernel
 
 
+def _check_kunlun_indices(base, axes, indices, negative):
+    # XPU cannot link the Triton device assertion. Check the same bounds
+    # before writing through the backend's existing scalar assertion path.
+    import flag_gems
+
+    for axis, index in zip(axes, indices):
+        size = base.shape[axis]
+        lower = -size if negative else 0
+        if index.dtype == torch.int32 and size > torch.iinfo(torch.int32).max:
+            index = index.to(torch.int64)
+        valid = flag_gems.logical_and(
+            flag_gems.ge_scalar(index, lower), flag_gems.lt_scalar(index, size)
+        )
+        flag_gems._assert_async(flag_gems.all(valid), "index out of bounds")
+
+
 def launch_index(base, axes, indices, other, mode="gather", negative=True):
     n = other.numel()
     if n == 0:
         return other
     rank = indices[0].ndim if indices else 0
-    kernel = _index_kernel(base.ndim, tuple(axes), rank, mode, negative)
+    kunlun = bool(axes) and device.vendor_name == "kunlunxin"
+    if kunlun:
+        _check_kunlun_indices(base, axes, indices, negative)
+    if base.device.type == "npu" and mode in ("put", "add") and not any(other.stride()):
+        # Read a broadcast scalar once instead of issuing a zero-stride gather.
+        mode += "_scalar"
+    kernel = _index_kernel(base.ndim, tuple(axes), rank, mode, negative, kunlun=kunlun)
     args = [
         base,
         other,

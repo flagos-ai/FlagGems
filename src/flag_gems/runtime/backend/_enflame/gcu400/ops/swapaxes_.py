@@ -30,7 +30,7 @@ def swapaxes_(self: torch.Tensor, axis0: int, axis1: int) -> torch.Tensor:
 
     Like the out-of-place ``swapaxes``/``transpose`` ops this is a zero-copy
     metadata operation -- no element is read or written -- so it is delegated
-    logger.debug("GEMS_ENFLAME SWAPAXES_")
+    logger.debug("GEMS_ENFLAME_GCU400 SWAPAXES_")
     to ATen's own in-place transpose metadata rename (``Tensor.transpose_``),
     which is exactly ``swapaxes_``'s definition. That preserves the storage
     and storage offset, keeps an existing view's ``_base``, and reproduces the
