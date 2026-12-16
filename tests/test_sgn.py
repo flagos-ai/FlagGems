@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import json
 import warnings
 
 import pytest
@@ -662,31 +661,45 @@ def test_sgn_backward_single_kernel(tmp_path):
     out = flag_gems.sgn(inp)
 
     if flag_gems.vendor_name == "ascend":
-        # Triton's optional KernelMonitor may be absent. Count device tasks
-        # across the entire backward call, including any unexpected copies.
+        import sqlite3
+        from contextlib import closing
+
         from torch_npu import profiler
 
-        path = tmp_path / "sgn_backward.json"
-        activity = profiler.ProfilerActivity
+        # Finish the active step before stopping. Read device tasks directly
+        # without relying on a host timeline or Triton's optional KernelMonitor.
         torch.npu.synchronize()
-        with profiler.profile(activities=[activity.CPU, activity.NPU]) as prof:
+        with profiler.profile(
+            activities=[profiler.ProfilerActivity.NPU],
+            schedule=profiler.schedule(wait=0, warmup=1, active=1, repeat=1),
+            on_trace_ready=profiler.tensorboard_trace_handler(str(tmp_path)),
+            experimental_config=profiler._ExperimentalConfig(
+                export_type=profiler.ExportType.Db
+            ),
+        ) as prof:
+            prof.step()  # End warmup before the only backward call.
             torch.autograd.grad(out, inp, grad)
             torch.npu.synchronize()
-        prof.export_chrome_trace(str(path))
-        events = json.loads(path.read_text())
-        if isinstance(events, dict):
-            events = events["traceEvents"]
-        tasks = [
-            event
-            for event in events
-            if event.get("ph") == "X"
-            and "Task Type" in event.get("args", {})
-            and event["args"]["Task Type"]
-            not in ("PROFILING_ENABLE", "PROFILING_DISABLE")
-        ]
+            prof.step()
+
+        databases = list(tmp_path.rglob("ascend_pytorch_profiler*.db"))
+        assert len(databases) == 1, databases
+        # Keep every TASK row, including copies without compute metadata.
+        with closing(
+            sqlite3.connect(databases[0].as_uri() + "?mode=ro", uri=True)
+        ) as db:
+            tasks = db.execute("""
+                SELECT kind.value, name.value, t.endNs - t.startNs
+                FROM TASK AS t
+                LEFT JOIN STRING_IDS AS kind ON kind.id = t.taskType
+                LEFT JOIN COMPUTE_TASK_INFO AS c ON c.globalTaskId = t.globalTaskId
+                LEFT JOIN STRING_IDS AS name ON name.id = c.name
+                """).fetchall()
         assert len(tasks) == 1, tasks
-        assert "sgn_backward" in tasks[0]["name"].lower(), tasks
-        assert tasks[0]["dur"] > 0, tasks
+        kind, name, duration_ns = tasks[0]
+        assert kind == "KERNEL_AIVEC", tasks
+        assert name and "sgn_backward" in name.lower(), tasks
+        assert duration_ns > 0, tasks
         return
 
     with profile(activities=[ProfilerActivity.CUDA]) as prof:
