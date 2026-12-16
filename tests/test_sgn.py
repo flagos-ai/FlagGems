@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import warnings
 
 import pytest
@@ -646,7 +647,7 @@ def test_sgn_backward_zero_complex():
 
 
 @pytest.mark.sgn_backward
-def test_sgn_backward_single_kernel():
+def test_sgn_backward_single_kernel(tmp_path):
     from torch.profiler import ProfilerActivity, profile
 
     if flag_gems.vendor_name == "enflame":
@@ -661,20 +662,31 @@ def test_sgn_backward_single_kernel():
     out = flag_gems.sgn(inp)
 
     if flag_gems.vendor_name == "ascend":
-        # The CUDA profiler does not see NPU launches. Count all device
-        # kernels during the same backward call using the Ascend monitor.
-        from triton.backends.ascend.testing import KernelMonitor
+        # Triton's optional KernelMonitor may be absent. Count device tasks
+        # across the entire backward call, including any unexpected copies.
+        from torch_npu import profiler
 
-        names = []
-        monitor = KernelMonitor()
-        flag_gems.runtime.torch_device_fn.synchronize()
-        monitor.start(lambda event: names.append(event.name))
-        try:
+        path = tmp_path / "sgn_backward.json"
+        activity = profiler.ProfilerActivity
+        torch.npu.synchronize()
+        with profiler.profile(activities=[activity.CPU, activity.NPU]) as prof:
             torch.autograd.grad(out, inp, grad)
-            flag_gems.runtime.torch_device_fn.synchronize()
-        finally:
-            monitor.stop()
-        assert len(names) == 1 and "sgn_backward" in names[0].lower(), names
+            torch.npu.synchronize()
+        prof.export_chrome_trace(str(path))
+        events = json.loads(path.read_text())
+        if isinstance(events, dict):
+            events = events["traceEvents"]
+        tasks = [
+            event
+            for event in events
+            if event.get("ph") == "X"
+            and "Task Type" in event.get("args", {})
+            and event["args"]["Task Type"]
+            not in ("PROFILING_ENABLE", "PROFILING_DISABLE")
+        ]
+        assert len(tasks) == 1, tasks
+        assert "sgn_backward" in tasks[0]["name"].lower(), tasks
+        assert tasks[0]["dur"] > 0, tasks
         return
 
     with profile(activities=[ProfilerActivity.CUDA]) as prof:
