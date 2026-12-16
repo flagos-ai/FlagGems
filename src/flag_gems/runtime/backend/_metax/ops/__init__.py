@@ -280,6 +280,7 @@ from .special_hermite_polynomial_h import special_hermite_polynomial_h
 from .special_hermite_polynomial_he import special_hermite_polynomial_he
 from .special_legendre_polynomial_p import special_legendre_polynomial_p
 from .special_multigammaln import special_multigammaln
+from .special_ndtri import special_ndtri
 from .special_round import special_round
 from .special_round_out import special_round_out
 from .special_scaled_modified_bessel_k0 import special_scaled_modified_bessel_k0
@@ -594,6 +595,7 @@ __all__ = [
     "special_hermite_polynomial_he",
     "special_legendre_polynomial_p",
     "special_multigammaln",
+    "special_ndtri",
     "special_round",
     "special_round_out",
     "special_scaled_modified_bessel_k0",
