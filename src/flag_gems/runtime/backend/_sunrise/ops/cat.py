@@ -363,6 +363,7 @@ def cat_out(
 def cat(
     A: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]], dim: int = 0
 ) -> torch.Tensor:
+    print(1)
     logger.debug("GEMS_SUNRISE CAT")
     A = list(A)
     if _should_use_uint8_view_path(A):
