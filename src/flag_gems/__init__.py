@@ -19,6 +19,7 @@ import torch
 from packaging.version import parse as _parse_version
 
 from flag_gems import deprecated as _deprecated
+from flag_gems import ops as _ops
 from flag_gems import testing  # noqa: F401
 from flag_gems import runtime
 from flag_gems.config import aten_patch_list, resolve_user_setting
@@ -1145,7 +1146,16 @@ _FULL_CONFIG = (
     ("addmm.dtype_out", addmm_dtype_out),
     ("addmm.out", addmm_out),
     ("addmm_", addmm_),
-    ("addmv", addmv),
+    (
+        "addmv",
+        addmv,
+        None,
+        (
+            ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if addmv is _ops.addmv
+            else ()
+        ),
+    ),
     ("addmv.out", addmv_out),
     ("addmv_", addmv_),
     (
