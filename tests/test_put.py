@@ -245,7 +245,7 @@ def test_put_index_out_of_range(numel, bad_offset, negative, accumulate):
         flag_gems.put(inp, index[:1], source[:1], accumulate=accumulate)
 
         out = flag_gems.put(inp, index, source, accumulate=accumulate)
-        torch.cuda.synchronize()
+        flag_gems.runtime.torch_device_fn.synchronize()
         print("NO_ERROR")
         """)
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
