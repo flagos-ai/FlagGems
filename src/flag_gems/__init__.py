@@ -1866,7 +1866,7 @@ _FULL_CONFIG = (
         "igamma",
         igamma,
         None,
-        (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("igamma_", igamma_),
     (
@@ -1938,7 +1938,7 @@ _FULL_CONFIG = (
         "kthvalue",
         kthvalue,
         None,
-        (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("l1_loss", l1_loss),
     ("lcm", lcm),
