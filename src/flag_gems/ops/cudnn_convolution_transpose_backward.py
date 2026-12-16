@@ -259,9 +259,10 @@ def _conv_transpose2d_input_grad_kernel(
 # walks the rest), so every config is numerically equivalent and only the
 # spatial tiling / warp count varies.  The autotune keys are the values that
 # fix the grid shape and the per-program MMA extent (batch, spatial and channel
-# sizes), plus PREC, which selects between the fp32 3xTF32 dot and the native
-# low-precision dot.  BLOCK_K/BLOCK_KT are derived from the shape, not from a
-# config, so they are not tunable and do not appear in the key.
+# sizes), plus PREC, which selects the dot precision: exact fp32 ("ieee"), the
+# fp32 3xTF32 emulation ("tf32x3", only when the caller allows TF32), or the
+# native low-precision dot.  BLOCK_K/BLOCK_KT are derived from the shape, not
+# from a config, so they are not tunable and do not appear in the key.
 _KEY = ["N", "Cin_g", "Hi", "Wi", "Cg_g", "PREC"]
 
 
@@ -387,6 +388,13 @@ def cudnn_convolution_transpose_backward(
     ``backward`` calls this helper for the ``grad_input`` half, with
     ``torch.nn.grad.conv2d_weight`` supplying ``grad_weight``. It also remains
     directly callable as ``flag_gems.cudnn_convolution_transpose_backward``.
+
+    ``allow_tf32`` follows the aten flag's meaning: it only affects fp32, and
+    only permits the tensor-core path. With ``allow_tf32=False`` an fp32
+    contraction runs in "ieee" mode, matching the forward kernel, which dots
+    with ``allow_tf32=False`` unconditionally. ``benchmark``/``deterministic``
+    only tune the cuDNN engine selection of the ATen op this helper stands in
+    for; the Triton kernel has no engine choice, so they are ignored.
     """
     logger.debug("GEMS CUDNN_CONVOLUTION_TRANSPOSE_BACKWARD")
     groups = int(groups)
@@ -406,10 +414,18 @@ def cudnn_convolution_transpose_backward(
 
     m_total = n_batch * hi * wi
     block_n, block_k, block_kt = _plan_tiles(cin_g, cg_g, kw)
-    # The reference runs cuDNN with allow_tf32=False, so fp32 must stay exact.
-    # "tf32x3" recovers fp32-level accuracy on tensor cores instead of falling
-    # back to the much slower plain-FMA "ieee" lowering.
-    prec = "tf32x3" if input.dtype == torch.float32 else "ieee"
+    # ``allow_tf32`` reaches the dot: an fp32 input may run on the tensor cores
+    # only when the caller allows TF32. "tf32x3" is the 3-pass emulation, so it
+    # recovers fp32-level accuracy instead of the plain-FMA "ieee" lowering, but
+    # it still issues TF32 MMAs. When the caller pins ``allow_tf32=False`` the
+    # contraction has to stay in "ieee" so the result is bit-stable fp32, matching
+    # the forward kernel (which dots with ``allow_tf32=False`` unconditionally).
+    # Low-precision inputs already use their native tensor-core dot and ignore
+    # the fp32-only precision switch.
+    if input.dtype == torch.float32 and allow_tf32:
+        prec = "tf32x3"
+    else:
+        prec = "ieee"
 
     # grad_input is (N, C_in, H, W) and indexed as flat int32, so its element
     # count has to fit. Reject rather than silently truncate addresses.

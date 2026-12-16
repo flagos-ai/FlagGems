@@ -374,3 +374,64 @@ def test_cudnn_convolution_transpose_backward_wide_channels(cin, cout):
         dtype,
         reduce_dim=_grad_input_reduction_dim(weight.shape, groups),
     )
+
+
+@pytest.mark.cudnn_convolution_transpose_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "cambricon", reason="Issue #5254: Not supported"
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("allow_tf32", [False, True])
+def test_cudnn_convolution_transpose_backward_honours_allow_tf32(
+    dtype, allow_tf32, monkeypatch
+):
+    """``allow_tf32`` has to select the dot precision, not just be accepted.
+
+    The kernel used to pick "tf32x3" for every fp32 input, which still issues
+    TF32 MMAs. With ``allow_tf32=False`` the contraction must stay in "ieee"
+    so fp32 results do not silently lose mantissa bits; only fp32 with TF32
+    allowed may use the 3xTF32 emulation. Sub-fp32 inputs dot natively and are
+    unaffected by the fp32-only switch.
+    """
+    backward_mod = importlib.import_module(
+        "flag_gems.ops.cudnn_convolution_transpose_backward"
+    )
+
+    inp = torch.randn((1, 2, 5, 5), dtype=dtype, device=flag_gems.device)
+    weight = torch.randn((2, 2, 3, 3), dtype=dtype, device=flag_gems.device)
+    grad_output = torch.randn((1, 2, 9, 9), dtype=dtype, device=flag_gems.device)
+
+    seen = []
+    autotuned = backward_mod._k_main
+
+    class _PrecSpy:
+        """Records the PREC the wrapper selects, then launches for real."""
+
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                seen.append(kwargs["PREC"])
+                return autotuned[grid](*args, **kwargs)
+
+            return launch
+
+    monkeypatch.setattr(backward_mod, "_k_main", _PrecSpy())
+    res = flag_gems.cudnn_convolution_transpose_backward(
+        grad_output,
+        inp,
+        weight,
+        padding=(1, 1),
+        output_padding=(0, 0),
+        stride=(2, 2),
+        dilation=(1, 1),
+        groups=1,
+        benchmark=False,
+        deterministic=False,
+        allow_tf32=allow_tf32,
+    )
+
+    assert res.shape == inp.shape
+    expected = "tf32x3" if (dtype == torch.float32 and allow_tf32) else "ieee"
+    assert seen == [expected], (
+        f"dtype={dtype} allow_tf32={allow_tf32} selected PREC={seen}, "
+        f"expected {expected}"
+    )
