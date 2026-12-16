@@ -67,7 +67,7 @@ def test_topk_softmax(
     device = flag_gems.device
 
     gating_output = torch.randn(
-        num_tokens, num_experts, dtype=torch.float32, device=device
+        num_tokens, num_experts, dtype=input_dtype, device=device
     )
 
     vllm_weights = torch.empty(num_tokens, topk, device=device, dtype=torch.float32)
@@ -97,9 +97,7 @@ def test_topk_softmax(
     assert torch.allclose(
         gems_weights, vllm_weights, atol=1e-5
     ), "topk_weights mismatch"
-    assert torch.equal(
-        gems_indices.cpu(), vllm_indices.cpu()
-    ), "topk_indices mismatch (fp32)"
+    assert torch.equal(gems_indices.cpu(), vllm_indices.cpu()), "topk_indices mismatch"
     assert torch.equal(
         gems_token_expert.cpu(), vllm_token_expert.cpu()
     ), "token_expert_indices mismatch"
