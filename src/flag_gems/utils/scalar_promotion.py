@@ -52,6 +52,19 @@ FP8_STORAGE_DTYPES = (
 
 
 def promoted_dtypes(*operands, kind="DEFAULT", allow_fp8_storage=False):
+    # Weak Python real scalars cannot widen a lone real floating tensor.
+    # Keep ATen promotion for mixed tensors, subclasses and other kinds.
+    if (
+        operands
+        and kind in ("DEFAULT", "INT_TO_FLOAT")
+        and type(operands[0]) is torch.Tensor
+        and operands[0].dtype
+        in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+        and all(type(x) in (bool, int, float) for x in operands[1:])
+    ):
+        result = operands[0].dtype
+        compute = torch.float32 if result in (torch.float16, torch.bfloat16) else result
+        return compute, result
     compute, result = elementwise_dtypes(
         *operands, type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND[kind]
     )
@@ -111,6 +124,10 @@ def cast_operand(value, DTYPE: tl.constexpr, IS_BITS: tl.constexpr):
 
 def pointwise_output(operands, dtype, out=None, *, resize=False):
     tensors = [x for x in operands if isinstance(x, torch.Tensor)]
+    # Scalar arguments add no broadcast dimensions. The existing allocation
+    # below is exactly empty_like for one tensor without an explicit output.
+    if out is None and len(tensors) == 1 and type(tensors[0]) is torch.Tensor:
+        return torch.empty_like(tensors[0], dtype=dtype)
     shape = torch.broadcast_shapes(*(x.shape for x in tensors))
     device = tensors[0].device
     if any(x.device != device for x in tensors):
