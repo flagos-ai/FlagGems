@@ -84,7 +84,11 @@ def mm_kernel(
     C,
     M,
     N,
-    K,
+    # K is constexpr: this Triton build miscompiles the masked K-tail when the
+    # loop trip count is a runtime value (non-multiple-of-BLOCK_K K gave wrong
+    # results regardless of BLOCK_K). The autotuner already keys on K, so the
+    # per-K specialization costs no extra kernels.
+    K: tl.constexpr,
     stride_am,
     stride_ak,
     stride_bk,
