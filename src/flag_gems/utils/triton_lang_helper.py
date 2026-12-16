@@ -1455,7 +1455,18 @@ def _fallback_ffs(x):
     return tl.where(x == 0, zero, n + 1).to(tl.int32)
 
 
+@triton.jit
+def _fallback_atanh(x):
+    a = tl.abs(x)
+    # The odd Taylor series avoids cancellation near zero.
+    z = x * x
+    small = x + x * z * (1.0 / 3.0 + z * (1.0 / 5.0 + z / 7.0))
+    large = 0.5 * tl.log((1.0 + a) / (1.0 - a))
+    return tl.where(a < 0.125, small, tl.where(x < 0, -large, large))
+
+
 _FALLBACK_SYMBOLS = {
+    "atanh": _fallback_atanh,
     "pow": _fallback_pow,
     "asin": _fallback_asin,
     "div_rn": _fallback_div_rn,
@@ -1527,6 +1538,7 @@ tl_extra_shim = _patch_missing_symbols(
         "acos",
         "asin",
         "atan",
+        "atanh",
         "j0",
         "j1",
         "atan2",
