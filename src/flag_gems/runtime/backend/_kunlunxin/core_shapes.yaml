@@ -582,3 +582,25 @@ channel_shuffle_backward:
     - [16, 64, 64, 64]
     - [4, 96, 128, 128]
   shape_desc: "backward input shape"
+
+# Top-K MoE load-balancing loss shapes; order matches
+# benchmark/test_moe_load_balance_loss.py get_input_iter unpack (T, N_e, K).
+moe_load_balance_loss:
+  shapes:
+    - [256, 8, 2]
+    - [1024, 8, 2]
+    - [4096, 16, 2]
+    - [4096, 64, 4]
+    - [16384, 64, 4]
+    - [32768, 128, 8]
+  shape_desc: "T, N_e, K"
+
+moe_load_balance_loss_mask:
+  shapes:
+    - [256, 8, 2]
+    - [1024, 8, 2]
+    - [4096, 16, 2]
+    - [4096, 64, 4]
+    - [16384, 64, 4]
+    - [32768, 128, 8]
+  shape_desc: "T, N_e, K"

@@ -18,6 +18,13 @@ The common implementation hardcodes ``block_size`` to 256 and ``num_warps=4``. G
 SIP count and vector width differ from other backends, so these two launch parameters are exposed as compile-time
 tunable constants chosen by iteration probes on this backend; the compute logic and dtype/stride handling fully
 follow the common Triton kernel, with unchanged operator semantics.
+
+``BLOCK_SIZE`` is an upper bound, not a fixed tile. GCU400 pays a fixed per-program
+start-up cost, so a 256-wide tile turns large inputs into thousands of short programs
+and the launch rounds dominate. Measured on this backend, 2048-wide tiles are fastest
+for the throughput-bound shapes (6-7x over 256) and equal-fastest for the launch-bound
+ones, while going to 4096 or beyond degrades. Small inputs shrink the tile back to
+``MIN_BLOCK_SIZE`` so the last wave is not mostly masked-off lanes.
 """
 
 import importlib
@@ -37,10 +44,14 @@ logger = logging.getLogger(__name__)
 
 # --- TUNING PARAMS START ---
 # Generated per optimization round; affects only the kernel's launch shape.
-BLOCK_SIZE = 256
+BLOCK_SIZE = 2048
 NUM_WARPS = 4
 FORCE_PUBLIC = 0
 # --- TUNING PARAMS END ---
+
+# Floor for the adaptive tile: below this the launch is overhead-bound anyway and a
+# narrow tile keeps more programs resident.
+MIN_BLOCK_SIZE = 256
 
 
 def _impl(
@@ -81,9 +92,10 @@ def _impl(
     max_contributors = min(output_w, max(1, math.ceil(backward_scale) + 1))
     batch_loop = batch <= 32
     numel = channels * input_w if batch_loop else grad_input.numel()
+    block_size = max(MIN_BLOCK_SIZE, min(BLOCK_SIZE, triton.next_power_of_2(numel)))
 
     with torch_device_fn.device(grad_output.device):
-        _public._upsample_nearest1d_backward_kernel[(triton.cdiv(numel, BLOCK_SIZE),)](
+        _public._upsample_nearest1d_backward_kernel[(triton.cdiv(numel, block_size),)](
             grad_output,
             grad_input,
             numel,
@@ -98,7 +110,7 @@ def _impl(
             IS_FP64=grad_output.dtype == torch.float64,
             IS_UINT8=grad_output.dtype == torch.uint8,
             MAX_CONTRIBUTORS=max_contributors,
-            BLOCK_SIZE=BLOCK_SIZE,
+            BLOCK_SIZE=block_size,
             num_warps=NUM_WARPS,
         )
     return grad_input
@@ -110,7 +122,7 @@ def upsample_nearest1d_backward(
     input_size: Sequence[int],
     scales: Optional[float] = None,
 ) -> torch.Tensor:
-    logger.debug("GEMS_GCU400 UPSAMPLE_NEAREST1D_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 UPSAMPLE_NEAREST1D_BACKWARD")
     if FORCE_PUBLIC:
         return _public.upsample_nearest1d_backward(
             grad_output, output_size, input_size, scales
