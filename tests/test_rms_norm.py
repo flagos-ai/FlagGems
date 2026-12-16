@@ -12,13 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import hashlib
+import json
 import math
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
+import triton
 
 import flag_gems
+from flag_gems import runtime
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
@@ -297,3 +305,231 @@ def test_rms_norm_ascend_review_weight_gradient(dtype, shape, normalized_shape):
     torch.testing.assert_close(
         x.grad.cpu().float(), x_cpu.grad.float(), rtol=1e-2, atol=3e-5
     )
+
+
+def _wide_bf16_repro_inputs(device, M=128, N=8192):
+    """Build a synthetic, in-bounds BF16 input where tiling changes rounding.
+
+    Column 0 carries a large in-bounds value (128..255) whose FP32 square has
+    ULP >= 2^-9, while the remaining columns carry 2^-5 (square 2^-10) plus
+    consecutive BF16 probe values in [1.0, 4.0). Different ``TILE_N`` loop
+    strides change how many small squares are absorbed into lane 0 before the
+    final reduction, shifting ``rrms`` across BF16 half-ULP rounding boundaries.
+    """
+    x = torch.full((M, N), 2.0**-5, dtype=torch.bfloat16)
+    x[:, 0] = torch.linspace(128.0, 255.0, M, dtype=torch.bfloat16)
+    bf16_probes = torch.arange(0x3F80, 0x3F80 + 256, dtype=torch.int16).view(
+        torch.bfloat16
+    )
+    x[:, 1:257] = bf16_probes.unsqueeze(0)
+    weight = torch.ones((N,), dtype=torch.bfloat16)
+    return x.to(device=device), weight.to(device=device)
+
+
+def _torch_bf16_rms_norm_ref(x, weight, eps=1e-5):
+    xf = x.to(torch.float32)
+    rrms = torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)
+    return (xf * rrms).to(x.dtype) * weight
+
+
+def _tensor_raw_sha256(tensor):
+    t = tensor.detach().cpu().contiguous()
+    if t.dtype == torch.bfloat16:
+        raw = t.view(torch.uint16).numpy().tobytes()
+    else:
+        raw = t.numpy().tobytes()
+    return hashlib.sha256(raw).hexdigest()
+
+
+@pytest.mark.rms_norm
+def test_rms_norm_deterministic_config_selection_portable():
+    mod_globals = flag_gems.rms_norm.__globals__
+    select_cfg = mod_globals.get("get_deterministic_rms_norm_loop_config")
+    if select_cfg is None:
+        pytest.skip("Backend overrides rms_norm without loop-config selector")
+
+    c_large = triton.Config({"TILE_N": 8192}, num_warps=16, num_stages=2)
+    c_mid = triton.Config({"TILE_N": 2048}, num_warps=8, num_stages=2)
+    c_small_w8 = triton.Config({"TILE_N": 1024}, num_warps=8, num_stages=2)
+    c_small_w4 = triton.Config({"TILE_N": 1024}, num_warps=4, num_stages=2)
+
+    chosen_a = select_cfg([c_large, c_mid, c_small_w8, c_small_w4])
+    chosen_b = select_cfg([c_small_w4, c_large, c_small_w8, c_mid])
+    assert chosen_a.all_kwargs() == c_small_w4.all_kwargs()
+    assert chosen_b.all_kwargs() == c_small_w4.all_kwargs()
+
+    fallback = select_cfg([])
+    assert fallback.kwargs["TILE_N"] == 1024
+    assert fallback.num_warps == 4
+
+
+@pytest.mark.rms_norm
+def test_rms_norm_wide_bf16_tiling_divergence():
+    if torch.bfloat16 not in utils.FLOAT_DTYPES:
+        pytest.skip("BF16 not enabled on this backend")
+    mod_globals = flag_gems.rms_norm.__globals__
+    loop_kernel = mod_globals.get("rms_norm_loop_kernel")
+    select_cfg = mod_globals.get("get_deterministic_rms_norm_loop_config")
+    if loop_kernel is None or select_cfg is None:
+        pytest.skip("Backend does not use generic rms_norm_loop_kernel")
+
+    configs = runtime.get_tuned_config("rms_norm_loop")
+    distinct_tiles = {c.kwargs.get("TILE_N") for c in configs}
+    if len(distinct_tiles) < 2:
+        pytest.skip("Backend has fewer than two distinct rms_norm_loop tilings")
+
+    x, weight = _wide_bf16_repro_inputs(flag_gems.device)
+    M, N = x.shape
+    eps = 1e-5
+    ref_y = _torch_bf16_rms_norm_ref(
+        utils.to_reference(x), utils.to_reference(weight), eps=eps
+    )
+
+    det_cfg = select_cfg(configs)
+    jit_fn = loop_kernel.jit_function
+
+    def _run_cfg(cfg_item):
+        y = torch.empty_like(x)
+        inv_rms = torch.empty((M,), device=x.device, dtype=torch.float32)
+        jit_fn[(M,)](y, inv_rms, x, weight, N, eps, **cfg_item.all_kwargs())
+        return y, inv_rms
+
+    y_det, inv_det = _run_cfg(det_cfg)
+    utils.gems_assert_close(y_det, ref_y, torch.bfloat16, reduce_dim=N)
+
+    # Compare against supported tilings with a different TILE_N.
+    alt_configs = [
+        c for c in configs if c.kwargs.get("TILE_N") != det_cfg.kwargs.get("TILE_N")
+    ]
+    y_diverged = False
+    inv_diverged = False
+    for alt_cfg in alt_configs:
+        y_alt, inv_alt = _run_cfg(alt_cfg)
+        utils.gems_assert_close(y_alt, ref_y, torch.bfloat16, reduce_dim=N)
+        if not torch.equal(inv_det, inv_alt):
+            inv_diverged = True
+        if not torch.equal(y_det, y_alt):
+            y_diverged = True
+            break
+    assert (
+        y_diverged or inv_diverged
+    ), "Expected distinct supported tilings to change FP32/BF16 rounding"
+    assert y_diverged, "Expected distinct supported tilings to change BF16 output bits"
+
+
+@pytest.mark.rms_norm
+def test_rms_norm_wide_bf16_deterministic_opt_in_and_restart_repeatability(
+    monkeypatch, tmp_path
+):
+    if torch.bfloat16 not in utils.FLOAT_DTYPES:
+        pytest.skip("BF16 not enabled on this backend")
+    mod_globals = flag_gems.rms_norm.__globals__
+    if "rms_norm_loop_deterministic_kernel" not in mod_globals:
+        pytest.skip("Backend does not use generic rms_norm_loop_deterministic_kernel")
+
+    x, weight = _wide_bf16_repro_inputs(flag_gems.device)
+    M, N = x.shape
+    eps = 1e-5
+    ref_y = _torch_bf16_rms_norm_ref(
+        utils.to_reference(x), utils.to_reference(weight), eps=eps
+    )
+
+    auto_rec = _GridRecorder(mod_globals["rms_norm_loop_kernel"])
+    det_rec = _GridRecorder(mod_globals["rms_norm_loop_deterministic_kernel"])
+    monkeypatch.setitem(mod_globals, "rms_norm_loop_kernel", auto_rec)
+    monkeypatch.setitem(mod_globals, "rms_norm_loop_deterministic_kernel", det_rec)
+    monkeypatch.delenv("FLAGGEMS_RMS_NORM_DETERMINISTIC", raising=False)
+
+    prev_det = torch.are_deterministic_algorithms_enabled()
+    prev_warn = torch.is_deterministic_algorithms_warn_only_enabled()
+    try:
+        # Default path retains autotuning.
+        torch.use_deterministic_algorithms(False)
+        y_auto, _ = mod_globals["rms_norm_forward"](x, [N], weight, eps=eps)
+        utils.gems_assert_close(y_auto, ref_y, torch.bfloat16, reduce_dim=N)
+        assert auto_rec.grids == [(M,)]
+        assert det_rec.grids == []
+
+        # Opt-in via torch.use_deterministic_algorithms(True).
+        torch.use_deterministic_algorithms(True)
+        y_det_torch, inv_det_torch = mod_globals["rms_norm_forward"](
+            x, [N], weight, eps=eps
+        )
+        utils.gems_assert_close(y_det_torch, ref_y, torch.bfloat16, reduce_dim=N)
+        assert auto_rec.grids == [(M,)]
+        assert det_rec.grids == [(M,)]
+
+        # Opt-in via FLAGGEMS_RMS_NORM_DETERMINISTIC=1 without global torch flag.
+        torch.use_deterministic_algorithms(False)
+        monkeypatch.setenv("FLAGGEMS_RMS_NORM_DETERMINISTIC", "1")
+        y_det_env, inv_det_env = mod_globals["rms_norm_forward"](
+            x, [N], weight, eps=eps
+        )
+        assert auto_rec.grids == [(M,)]
+        assert det_rec.grids == [(M,), (M,)]
+        assert torch.equal(y_det_env, y_det_torch)
+        assert torch.equal(inv_det_env, inv_det_torch)
+
+        # Public rms_norm / rms_norm_out wrappers inherit deterministic dispatch.
+        y_wrap = flag_gems.rms_norm(x, [N], weight, eps=eps)
+        assert torch.equal(y_wrap, y_det_torch)
+        y_out = torch.empty_like(x)
+        mod_globals["rms_norm_out"](y_out, x, [N], weight, eps=eps)
+        assert torch.equal(y_out, y_det_torch)
+    finally:
+        torch.use_deterministic_algorithms(prev_det, warn_only=prev_warn)
+
+    # Check bitwise repeatability across fresh restarted worker processes.
+    input_path = tmp_path / "wide_bf16_rms_norm_inputs.pt"
+    torch.save({"x": x.cpu(), "weight": weight.cpu(), "eps": eps}, input_path)
+
+    worker_code = (
+        "import hashlib, json, os, sys, torch, flag_gems\n"
+        "payload = torch.load(sys.argv[1], map_location='cpu', weights_only=True)\n"
+        "if sys.argv[2] == 'torch':\n"
+        "    torch.use_deterministic_algorithms(True)\n"
+        "x = payload['x'].to(device=flag_gems.device)\n"
+        "w = payload['weight'].to(device=flag_gems.device)\n"
+        "y, inv = flag_gems.rms_norm.__globals__['rms_norm_forward'](\n"
+        "    x, [x.shape[-1]], w, eps=payload['eps']\n"
+        ")\n"
+        "y_bytes = y.detach().cpu().contiguous().view(torch.uint16).numpy().tobytes()\n"
+        "inv_bytes = inv.detach().cpu().contiguous().numpy().tobytes()\n"
+        "print(json.dumps({\n"
+        "    'y': hashlib.sha256(y_bytes).hexdigest(),\n"
+        "    'inv': hashlib.sha256(inv_bytes).hexdigest(),\n"
+        "}))\n"
+    )
+
+    src_dir = str(Path(flag_gems.__file__).resolve().parent.parent)
+
+    def _run_worker(mode):
+        env = os.environ.copy()
+        existing_pp = env.get("PYTHONPATH")
+        env["PYTHONPATH"] = (
+            f"{src_dir}{os.pathsep}{existing_pp}" if existing_pp else src_dir
+        )
+        if mode == "env":
+            env["FLAGGEMS_RMS_NORM_DETERMINISTIC"] = "1"
+        else:
+            env.pop("FLAGGEMS_RMS_NORM_DETERMINISTIC", None)
+        proc = subprocess.run(
+            [sys.executable, "-c", worker_code, str(input_path), mode],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return proc.stdout.strip().splitlines()[-1]
+
+    expected_y_sha = _tensor_raw_sha256(y_det_torch)
+    expected_inv_sha = _tensor_raw_sha256(inv_det_torch)
+
+    w1 = json.loads(_run_worker("env"))
+    w2 = json.loads(_run_worker("env"))
+    w3 = json.loads(_run_worker("torch"))
+
+    assert w1["y"] == expected_y_sha
+    assert w1["inv"] == expected_inv_sha
+    assert w2 == w1
+    assert w3 == w1

@@ -14,6 +14,7 @@
 
 import logging
 import math
+import os
 
 import torch
 import triton
@@ -299,6 +300,45 @@ def rms_norm_grad_dw_kernel(
     )
 
 
+def get_deterministic_rms_norm_loop_config(configs=None):
+    """Select a single deterministic tiling config for ``rms_norm_loop_kernel``.
+
+    Picks deterministically from the backend's supported ``rms_norm_loop``
+    configs by minimum ``(TILE_N, num_warps, num_stages)`` so replicated
+    workers and restarted processes always execute the same FP32 reduction
+    order without rank-local autotuning.
+    """
+    if configs is None:
+        configs = runtime.get_tuned_config("rms_norm_loop")
+    if not configs:
+        return triton.Config({"TILE_N": 1024}, num_warps=4, num_stages=2)
+    return min(
+        configs,
+        key=lambda cfg: (
+            cfg.kwargs.get("TILE_N", 1024),
+            getattr(cfg, "num_warps", 4),
+            getattr(cfg, "num_stages", 2),
+        ),
+    )
+
+
+def _use_deterministic_rms_norm_loop() -> bool:
+    if (
+        torch.are_deterministic_algorithms_enabled()  # allow-torch-compute: reads a runtime flag
+    ):
+        return True
+    return os.environ.get("FLAGGEMS_RMS_NORM_DETERMINISTIC", "0").lower() in (
+        "1",
+        "true",
+        "on",
+    )
+
+
+rms_norm_loop_deterministic_kernel = libentry()(rms_norm_loop_kernel.jit_function)
+_DETERMINISTIC_RMS_NORM_LOOP_CONFIG = get_deterministic_rms_norm_loop_config()
+_DETERMINISTIC_RMS_NORM_LOOP_KWARGS = _DETERMINISTIC_RMS_NORM_LOOP_CONFIG.all_kwargs()
+
+
 def rms_norm_out(result, x, normalized_shape, weight, eps=1e-5):
     y, _ = rms_norm_forward(x, normalized_shape, weight, eps=eps)
     result.copy_(y)
@@ -320,6 +360,10 @@ def rms_norm_forward(x, normalized_shape, weight, eps=1e-5):
         if N <= 4096:
             BLOCK_SIZE = triton.next_power_of_2(N)
             rms_norm_kernel[M,](y, inv_rms, x, weight, N, 1, N, 1, N, eps, BLOCK_SIZE)
+        elif _use_deterministic_rms_norm_loop():
+            rms_norm_loop_deterministic_kernel[M,](
+                y, inv_rms, x, weight, N, eps, **_DETERMINISTIC_RMS_NORM_LOOP_KWARGS
+            )
         else:
             rms_norm_loop_kernel[M,](y, inv_rms, x, weight, N, eps)
 
