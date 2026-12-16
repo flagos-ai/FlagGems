@@ -12688,6 +12688,18 @@ ops:
   - LinearAlg
   stages:
   - alpha: '5.4'
+- id: linalg_cross_backward
+  description: |
+    Computes both input gradients of the cross product, including broadcast reductions.
+  for:
+    - linalg_cross
+  labels:
+    - aten
+    - KernelGen
+  kind:
+    - LinearAlg
+  stages:
+    - alpha: '5.6'
 - id: linalg_cross_out
   description: A variant of `linalg_cross` that allows the output to be assigned to
     `out`.
