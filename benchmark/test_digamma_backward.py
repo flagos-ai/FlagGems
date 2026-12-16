@@ -15,7 +15,7 @@
 import pytest
 import torch
 
-from flag_gems.ops.digamma_backward import DigammaFunction  # noqa: flag_gems_dispatch
+from flag_gems.ops.digamma_backward import DigammaFunction
 
 from . import base, consts
 
