@@ -28,4 +28,4 @@ jobs:
     if: github.repository == 'flagos-ai/FlagGems'
     uses: flagos-ai/build-infra/.github/workflows/mirror-to-gitlink.yaml@main
     secrets:
-      GITLINK_SSH_KEY: ${{ secrets.GITCODE_SSH_KEY }}
+      GITLINK_SSH_KEY: ${{ secrets.GITLINK_SSH_KEY }}
