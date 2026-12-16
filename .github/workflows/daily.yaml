@@ -4,31 +4,7 @@ on: workflow_dispatch
 permissions:
   contents: read
 jobs:
-  source:
-    name: Package verified daily source
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: aa32cd100758d3a8182612680fcb368f9c53d011
-          fetch-depth: 1
-          persist-credentials: false
-      - name: Package only the tested Git commit and its tree
-        shell: bash
-        run: |
-          set -eo pipefail
-          test "$(git rev-parse HEAD)" = aa32cd100758d3a8182612680fcb368f9c53d011
-          mkdir -p "$RUNNER_TEMP/source-pack"
-          git rev-list --objects --no-object-names HEAD | git pack-objects --stdout > "$RUNNER_TEMP/source-pack/source.pack"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: source-aa32cd10
-          path: ${{ runner.temp }}/source-pack/source.pack
-          compression-level: 0
-          retention-days: 1
   test:
-    needs: source
     name: triton-test (6) / test on 4.38
     runs-on:
       group: FlagCICD
@@ -43,19 +19,18 @@ jobs:
     steps:
       - name: Verify assigned runner
         run: test "$RUNNER_NAME" = bm-baai-dx-zone1-d-a100-40g-4-38
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        timeout-minutes: 10
-        with:
-          name: source-aa32cd10
-          path: ${{ runner.temp }}/daily-source-pack
-      - name: Restore the exact Git commit
+      - name: Fetch the verified source SHA from the public GitLink mirror
+        timeout-minutes: 6
+        env:
+          GIT_TERMINAL_PROMPT: '0'
         run: |
+          set -eu
           mkdir "daily-$GITHUB_RUN_ID"
           cd "daily-$GITHUB_RUN_ID"
           git init
-          git index-pack --stdin < "$RUNNER_TEMP/daily-source-pack/source.pack"
-          echo aa32cd100758d3a8182612680fcb368f9c53d011 > .git/shallow
-          git -c advice.detachedHead=false checkout --detach aa32cd100758d3a8182612680fcb368f9c53d011
+          git -c credential.helper= -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=60 fetch --depth=1 --no-tags https://www.gitlink.org.cn/flagos-ai/FlagGems.git aa32cd100758d3a8182612680fcb368f9c53d011
+          test "$(git rev-parse FETCH_HEAD)" = aa32cd100758d3a8182612680fcb368f9c53d011
+          git checkout --detach FETCH_HEAD
       - name: Verify source and select one free GPU
         working-directory: daily-${{ github.run_id }}
         run: |
