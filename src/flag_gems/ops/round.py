@@ -84,7 +84,7 @@ def round_kernel(
             scaled = tl.div_rn(x.to(tl.float32), scale)
         else:
             scaled = x.to(tl.float32) * scale
-        rounded = round_half_to_even_impl(scaled.to(x.dtype).to(tl.float32))
+        rounded = libdevice.rint(scaled.to(x.dtype).to(tl.float32))
         if decimals < 0:
             out = (rounded * scale).to(x.dtype)
         else:

@@ -157,7 +157,8 @@ def cat(
     dim: int = 0,
 ):
     logger.debug("GEMS_ASCEND CAT")
-    from flag_gems.ops.cat import _needs_graph_op, cat as _generic_cat
+    from flag_gems.ops.cat import _needs_graph_op
+    from flag_gems.ops.cat import cat as _generic_cat
 
     if _needs_graph_op(tuple(A)):
         return _generic_cat(A, dim)
@@ -190,7 +191,8 @@ def cat_out(
     *,
     out: torch.Tensor,
 ):
-    from flag_gems.ops.cat import _needs_graph_op, cat_out as _generic_cat_out
+    from flag_gems.ops.cat import _needs_graph_op
+    from flag_gems.ops.cat import cat_out as _generic_cat_out
 
     if _needs_graph_op(list(A), out):
         return _generic_cat_out(A, dim, out=out)

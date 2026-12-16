@@ -40,9 +40,6 @@ def lgamma_func(x):
     # subnormal handling in _foreach_unary._approx_lgamma_func.
     tiny = (tl.abs(xf) < 1e-8) & (xf != 0.0)
     approx = -tl.log(tl.abs(xf)) - 0.5772156649015329 * xf
-    # lgamma(x) overflows fp32 for x above ~4.085e36; libdevice returns NaN
-    # there instead of +inf, so clamp explicitly to match ATen.
-    y = tl.where(xf > 4.085e36, float("inf"), y)
     return tl.where(tiny, approx, y)
 
 

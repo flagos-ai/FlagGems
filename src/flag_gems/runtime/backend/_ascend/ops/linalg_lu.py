@@ -349,7 +349,11 @@ class _LinalgLuBackward(torch.autograd.Function):
 def linalg_lu(input, *, pivot=True):
     logger.debug("GEMS_ASCEND LINALG_LU")
     _linalg_lu_check(input, pivot)
-    if torch.is_grad_enabled() and isinstance(input, torch.Tensor) and input.requires_grad:
+    if (
+        torch.is_grad_enabled()
+        and isinstance(input, torch.Tensor)
+        and input.requires_grad
+    ):
         return LinalgLUResult(*_LinalgLuBackward.apply(input, pivot))
     return _linalg_lu_impl(input, pivot=pivot)
 

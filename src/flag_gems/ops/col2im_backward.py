@@ -107,65 +107,64 @@ def _tile_kernel(
     I64: tl.constexpr,
     NUM_W: tl.constexpr,  # cdiv(OW, BOW)
     NUM_H: tl.constexpr,  # cdiv(OH, BOH)
-    TOTAL_PROGS,
 ):
-    # Everything is folded into one persistent grid-x axis, which keeps the launch
-    # under Ascend's 65535 coreDim cap while retaining coalescing. Programs stride
-    # over all (ow tile, oh tile, row) work items.
-    nprog = tl.num_programs(0)
-    for pid in range(tl.program_id(0), TOTAL_PROGS, nprog):
-        pid_w = pid % NUM_W  # constexpr divisor -> strength reduced
-        pid_h = (pid // NUM_W) % NUM_H  # constexpr
-        row = pid // (NUM_W * NUM_H)  # (n*C + c)*KK + kk, scalar
+    # Everything is folded into the single grid-x axis, which allows 2**31-1
+    # programs; gridDim.z (and .y) cap at 65535, too small for the row count of an
+    # ordinary large problem (N=32, C=256, 3x3 -> 73728 rows). ow varies fastest so
+    # consecutive programs still share an oh/row and keep the stores coalesced.
+    pid = tl.program_id(0)
+    pid_w = pid % NUM_W  # constexpr divisor -> strength reduced
+    pid_h = (pid // NUM_W) % NUM_H  # constexpr
+    row = pid // (NUM_W * NUM_H)  # (n*C + c)*KK + kk, scalar
 
-        ow = pid_w * BOW + tl.arange(0, BOW)
-        oh = pid_h * BOH + tl.arange(0, BOH)
+    ow = pid_w * BOW + tl.arange(0, BOW)
+    oh = pid_h * BOH + tl.arange(0, BOH)
 
-        # the whole row decomposition is scalar per program: one division by a constexpr
-        kk = row % KK
-        nc = row // KK
-        c = nc % C
-        n = nc // C
-        kh = kk // KW
-        kw = kk - kh * KW
+    # the whole row decomposition is scalar per program: one division by a constexpr
+    kk = row % KK
+    nc = row // KK
+    c = nc % C
+    n = nc // C
+    kh = kk // KW
+    kw = kk - kh * KW
 
-        ih = (oh * stH - pH + kh * dH)[:, None]
-        iw = (ow * stW - pW + kw * dW)[None, :]
+    ih = (oh * stH - pH + kh * dH)[:, None]
+    iw = (ow * stW - pW + kw * dW)[None, :]
 
-        if I64:
-            # address arithmetic in int64 so >2**31 elements do not overflow
-            src = (
-                n.to(tl.int64) * sN
-                + c.to(tl.int64) * sC
-                + ih.to(tl.int64) * sH
-                + iw.to(tl.int64) * sW
-            )
-        else:
-            src = n * sN + c * sC + ih * sH + iw * sW
+    if I64:
+        # address arithmetic in int64 so >2**31 elements do not overflow
+        src = (
+            n.to(tl.int64) * sN
+            + c.to(tl.int64) * sC
+            + ih.to(tl.int64) * sH
+            + iw.to(tl.int64) * sW
+        )
+    else:
+        src = n * sN + c * sC + ih * sH + iw * sW
 
-        # store mask: which output cells this tile owns. Padded cells ARE owned, so they
-        # must be written -- with the zero produced by other=0 below.
-        if TAILH:
-            store_m = (oh < OH)[:, None] & tl.full((1, BOW), 1, tl.int1)
-        else:
-            store_m = tl.full((BOH, 1), 1, tl.int1) & tl.full((1, BOW), 1, tl.int1)
-        if TAILW:
-            store_m = store_m & (ow < OW)[None, :]
+    # store mask: which output cells this tile owns. Padded cells ARE owned, so they
+    # must be written -- with the zero produced by other=0 below.
+    if TAILH:
+        store_m = (oh < OH)[:, None] & tl.full((1, BOW), 1, tl.int1)
+    else:
+        store_m = tl.full((BOH, 1), 1, tl.int1) & tl.full((1, BOW), 1, tl.int1)
+    if TAILW:
+        store_m = store_m & (ow < OW)[None, :]
 
-        # load mask: only cells whose source position is inside grad_output are read.
-        if BND:
-            load_m = store_m & (ih >= 0) & (ih < SH) & (iw >= 0) & (iw < SW)
-        else:
-            load_m = store_m
+    # load mask: only cells whose source position is inside grad_output are read.
+    if BND:
+        load_m = store_m & (ih >= 0) & (ih < SH) & (iw >= 0) & (iw < SW)
+    else:
+        load_m = store_m
 
-        val = tl.load(grad_ptr + src, mask=load_m, other=0)
+    val = tl.load(grad_ptr + src, mask=load_m, other=0)
 
-        if I64:
-            out_off = row.to(tl.int64) * L + oh[:, None].to(tl.int64) * OW
-            out_off = out_off + ow[None, :].to(tl.int64)
-        else:
-            out_off = row * L + oh[:, None] * OW + ow[None, :]
-        tl.store(out_ptr + out_off, val, mask=store_m)
+    if I64:
+        out_off = row.to(tl.int64) * L + oh[:, None].to(tl.int64) * OW
+        out_off = out_off + ow[None, :].to(tl.int64)
+    else:
+        out_off = row * L + oh[:, None] * OW + ow[None, :]
+    tl.store(out_ptr + out_off, val, mask=store_m)
 
 
 @libentry()
@@ -196,48 +195,45 @@ def _im2col_kernel(
     BND: tl.constexpr,
     TAIL: tl.constexpr,
 ):
-    nprog = tl.num_programs(0)
-    nblocks = tl.cdiv(TOTAL, BLOCK)
-    for block_id in range(tl.program_id(0), nblocks, nprog):
-        idx = block_id * BLOCK + tl.arange(0, BLOCK)
+    idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
 
-        pos = idx % L  # constexpr divisor -> strength reduced
-        row = idx // L
-        kk = row % KK  # constexpr
-        nc = row // KK
-        c = nc % C  # constexpr
-        n = nc // C
-        kh = kk // KW  # constexpr
-        kw = kk - kh * KW
+    pos = idx % L  # constexpr divisor -> strength reduced
+    row = idx // L
+    kk = row % KK  # constexpr
+    nc = row // KK
+    c = nc % C  # constexpr
+    n = nc // C
+    kh = kk // KW  # constexpr
+    kw = kk - kh * KW
 
-        oh = pos // OW  # constexpr divisor -> strength reduced
-        ow = pos - oh * OW
+    oh = pos // OW  # constexpr divisor -> strength reduced
+    ow = pos - oh * OW
 
-        h = oh * stH - pH + kh * dH
-        w = ow * stW - pW + kw * dW
+    h = oh * stH - pH + kh * dH
+    w = ow * stW - pW + kw * dW
 
-        if I64:
-            src = n.to(tl.int64) * sN + c.to(tl.int64) * sC
-            src = src + h.to(tl.int64) * sH + w.to(tl.int64) * sW
-        else:
-            src = n * sN + c * sC + h * sH + w * sW
+    if I64:
+        src = n.to(tl.int64) * sN + c.to(tl.int64) * sC
+        src = src + h.to(tl.int64) * sH + w.to(tl.int64) * sW
+    else:
+        src = n * sN + c * sC + h * sH + w * sW
 
-        if BND:
-            ok = (h >= 0) & (h < SH) & (w >= 0) & (w < SW)
-            if TAIL:
-                val = tl.load(grad_ptr + src, mask=ok & (idx < TOTAL), other=0)
-            else:
-                val = tl.load(grad_ptr + src, mask=ok, other=0)
-        else:
-            if TAIL:
-                val = tl.load(grad_ptr + src, mask=idx < TOTAL, other=0)
-            else:
-                val = tl.load(grad_ptr + src)
-
+    if BND:
+        ok = (h >= 0) & (h < SH) & (w >= 0) & (w < SW)
         if TAIL:
-            tl.store(out_ptr + idx, val, mask=idx < TOTAL)
+            val = tl.load(grad_ptr + src, mask=ok & (idx < TOTAL), other=0)
         else:
-            tl.store(out_ptr + idx, val)
+            val = tl.load(grad_ptr + src, mask=ok, other=0)
+    else:
+        if TAIL:
+            val = tl.load(grad_ptr + src, mask=idx < TOTAL, other=0)
+        else:
+            val = tl.load(grad_ptr + src)
+
+    if TAIL:
+        tl.store(out_ptr + idx, val, mask=idx < TOTAL)
+    else:
+        tl.store(out_ptr + idx, val)
 
 
 def _pair(v):
@@ -335,9 +331,8 @@ def col2im_backward(
         BOH = min(max(1, _TILE // BOW), _pow2(OH))
         num_w = triton.cdiv(OW, BOW)
         num_h = triton.cdiv(OH, BOH)
-        total_progs = num_w * num_h * N * C * KK
         with torch_device_fn.device(gd.device):
-            _tile_kernel[(min(total_progs, 65535),)](
+            _tile_kernel[(num_w * num_h * N * C * KK,)](
                 gd,
                 out,
                 SH,
@@ -366,7 +361,6 @@ def col2im_backward(
                 I64=total >= 2**31,
                 NUM_W=num_w,
                 NUM_H=num_h,
-                TOTAL_PROGS=total_progs,
                 num_warps=_TILE_WARPS,
                 num_stages=1,
             )
@@ -389,7 +383,7 @@ def col2im_backward(
         num_warps = max(1, min(4, BLOCK // 128))
 
     with torch_device_fn.device(gd.device):
-        _im2col_kernel[(min(-(-total // BLOCK), 65535),)](
+        _im2col_kernel[(-(-total // BLOCK),)](
             gd,
             out,
             total,

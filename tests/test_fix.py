@@ -37,7 +37,9 @@ def test_fix(shape, dtype):
 def test_fix_byte(shape, dtype):
     # ATen fix accepts integer dtypes and leaves them unchanged.
     inp = utils.randint_in_range(shape, dtype).to(flag_gems.device)
-    ref_inp = utils.to_reference(inp).cpu()
+    ref_inp = utils.to_reference(inp)
+    if flag_gems.vendor_name == "ascend":
+        ref_inp = ref_inp.cpu()
 
     ref_out = torch.fix(ref_inp)
     res_out = flag_gems.fix(inp)

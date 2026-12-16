@@ -23,10 +23,10 @@ fp32 and rounded once at the store, matching ATen's opmath behaviour.
 import logging
 
 import torch
-
-from flag_gems.ops.true_divide import true_divide as _generic_true_divide
 import triton
 import triton.language as tl
+
+from flag_gems.ops.true_divide import true_divide as _generic_true_divide
 
 logger = logging.getLogger(__name__)
 

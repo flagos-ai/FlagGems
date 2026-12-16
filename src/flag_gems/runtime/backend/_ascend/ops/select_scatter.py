@@ -14,10 +14,6 @@
 
 import logging
 
-import torch
-
-from flag_gems.utils.shape_utils import has_internal_overlapping
-
 logger = logging.getLogger(__name__)
 
 

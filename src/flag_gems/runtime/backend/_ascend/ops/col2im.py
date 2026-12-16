@@ -206,7 +206,7 @@ class Col2ImFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        from flag_gems.ops.col2im_backward import col2im_backward
+        from .col2im_backward import col2im_backward
 
         return (col2im_backward(grad_output, ctx.saved_meta, *ctx.bwd_args),) + (
             None,

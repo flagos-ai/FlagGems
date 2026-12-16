@@ -294,7 +294,9 @@ def group_norm_backward(
     grad_out, input, mean, rstd, weight, N, C, HxW, group, output_mask
 ):
     logger.debug("GEMS_ASCEND GROUP_NORM_BACKWARD")
-    from flag_gems.ops.groupnorm import group_norm_backward as _generic_group_norm_backward
+    from flag_gems.ops.groupnorm import (
+        group_norm_backward as _generic_group_norm_backward,
+    )
 
     return _generic_group_norm_backward(
         grad_out, input, mean, rstd, weight, N, C, HxW, group, output_mask

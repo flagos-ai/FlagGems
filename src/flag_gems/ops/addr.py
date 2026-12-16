@@ -26,8 +26,8 @@ logger = logging.getLogger(__name__)
 
 # Shared square tiles let the elementwise input gradient and both vector
 # reductions coexist in one backward launch without excessive registers.
-BACKWARD_BLOCK_M = 32
-BACKWARD_BLOCK_N = 32
+BACKWARD_BLOCK_M = 64
+BACKWARD_BLOCK_N = 64
 
 
 @libentry()

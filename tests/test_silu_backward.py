@@ -445,8 +445,9 @@ def test_native_out(op, dtype, target_dtype, layout):
         equal_nan=False,
     )
     if result.dtype == torch.float64:
+        actual_result = result.cpu() if flag_gems.vendor_name == "ascend" else result
         torch.testing.assert_close(
-            result.cpu(), expected, rtol=TOL[dtype][0], atol=TOL[dtype][1]
+            actual_result, expected, rtol=TOL[dtype][0], atol=TOL[dtype][1]
         )
 
 

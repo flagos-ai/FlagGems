@@ -541,9 +541,7 @@ def _launch_addmm(bias, mat1, mat2, out, alpha, beta):
             )
             if alpha == 1 and beta == 1:
                 grid_size = min(triton.cdiv(M * N, 8192), MAX_CORE_DIM)
-                _addmm_small_add[(grid_size,)](
-                    partial, bias, out, N
-                )
+                _addmm_small_add[(grid_size,)](partial, bias, out, N)
             else:
                 grid_size = min(triton.cdiv(M * N, 8192), MAX_CORE_DIM)
                 _addmm_small_finish[(grid_size,)](
@@ -555,7 +553,7 @@ def _launch_addmm(bias, mat1, mat2, out, alpha, beta):
                     N,
                     UNIT=False,
                     BETA_IS_ZERO=beta == 0,
-                    )
+                )
         return out
 
     # Align B row pitch when large NN GEMMs amortize the packing cost.

@@ -14,12 +14,10 @@
 
 import logging
 
-import torch
 import triton
 
 from flag_gems.utils.codegen_config_utils import CodeGenConfig
 from flag_gems.utils.pointwise_dynamic import pointwise_dynamic
-from flag_gems.utils.shape_utils import has_internal_overlapping
 
 logger = logging.getLogger(__name__)
 
