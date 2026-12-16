@@ -36,19 +36,46 @@ def full_like(
     memory_format=None,
 ):
     logger.debug("GEMS_ASCEND FULL_LIKE")
-    if device is None:
-        device = x.device
-    if dtype is None:
-        dtype = x.dtype
-    fill_value = check_dtype(fill_value, dtype, device)
+    options = {
+        "device": x.device if device is None else device,
+        "dtype": x.dtype if dtype is None else dtype,
+    }
+    if layout is not None:
+        options["layout"] = layout
+    if pin_memory is not None:
+        options["pin_memory"] = pin_memory
+    if memory_format is not None:
+        options["memory_format"] = memory_format
+
+    fill_value = check_dtype(fill_value, options["dtype"], options["device"])
     if isinstance(fill_value, torch.Tensor):
         fill_value = fill_value.item()
-    out = torch.empty_like(x, device=device, dtype=dtype)
-    N = x.numel()
+
+    if torch.device(options["device"]).type == "cpu":
+        out = torch.empty_like(x, **options)
+        if out.numel() == 0:
+            return out
+        return out.fill_(fill_value)
+
+    if memory_format is not None and layout in (None, torch.strided):
+        # Resolve the requested strides via metadata allocation so
+        # contiguous_format, preserve_format, and channels_last match PyTorch.
+        template = torch.empty_like(x, device="meta", memory_format=memory_format)
+        out = torch.empty_strided(
+            template.shape,
+            template.stride(),
+            **{key: value for key, value in options.items() if key != "memory_format"},
+        )
+    else:
+        out = torch.empty_like(x, **options)
+
+    N = out.numel()
+    if N == 0:
+        return out
     BLOCK_SIZE = min(triton.next_power_of_2(math.ceil(math.sqrt(N))), 2048)
     SUBBLOCK_SIZE = min(8192, BLOCK_SIZE)
     grid_fn = lambda meta: (triton.cdiv(N, meta["BLOCK_SIZE"]),)
-    with torch_device_fn.device(x.device):
+    with torch_device_fn.device(out.device):
         full_kernel[grid_fn](
             out,
             N,
