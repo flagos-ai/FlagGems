@@ -33,6 +33,7 @@ from .avg_pool1d import avg_pool1d
 from .avg_pool3d_backward import avg_pool3d_backward
 from .batch_norm_no_update import run as _batch_norm_no_update
 from .batch_norm_with_update_functional import _batch_norm_with_update_functional
+from .cholesky_inverse import cholesky_inverse
 from .cholesky_solve import cholesky_solve, cholesky_solve_out
 from .cholesky_solve_helper import run as _cholesky_solve_helper
 from .column_stack import column_stack
@@ -193,6 +194,7 @@ __all__ = [
     "as_strided_scatter",
     "avg_pool1d",
     "avg_pool3d_backward",
+    "cholesky_inverse",
     "cholesky_solve",
     "cholesky_solve_out",
     "column_stack",
