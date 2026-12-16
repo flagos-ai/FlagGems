@@ -377,11 +377,17 @@ def test_trunc_value_ranges_fp8(shape, rng, dtype):
     hi = min(hi, 4.0)  # keep the fp32->fp8 cast lossless
     if lo >= hi:
         lo, hi = -1.0, 1.0
-    inp = (
-        torch.empty(shape, dtype=torch.float32, device=flag_gems.device)
-        .uniform_(lo, hi)
-        .to(dtype)
+    inp = torch.empty(shape, dtype=torch.float32, device=flag_gems.device).uniform_(
+        lo, hi
     )
+    if flag_gems.vendor_name == "ascend":
+        # The 910B copy kernel cannot cast FP32 to FP8. Keep the random draw
+        # and transfer its quantized bytes without converting on the device.
+        encoded = inp.cpu().to(dtype).view(torch.uint8)
+        inp = encoded.to(inp.device).view(dtype)
+        utils.gems_assert_equal(inp.cpu().view(torch.uint8), encoded)
+    else:
+        inp = inp.to(dtype)
 
     ref_out = torch.trunc(inp.cpu().float()).to(dtype)
     res_out = flag_gems.trunc(inp)

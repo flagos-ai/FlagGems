@@ -36,8 +36,27 @@ from ._trunc_inplace import (
 logger = logging.getLogger(__name__)
 
 
+@triton.jit
+def _truncate_fp8(value, mantissa: tl.constexpr):
+    # E4M3FN and E5M2 share a sign bit. Below one only that bit
+    # survives. For larger magnitudes clear the fractional bits.
+    bias: tl.constexpr = (1 << (6 - mantissa)) - 1
+    bits = value.to(tl.int32)
+    exponent = ((bits & 127) >> mantissa) - bias
+    result = tl.where(exponent < 0, bits & 128, bits)
+    for power in tl.static_range(mantissa):
+        mask = -(1 << (mantissa - power))
+        result = tl.where(exponent == power, bits & mask, result)
+    if mantissa == 2:
+        # FP32 to E5M2 canonicalizes NaN payloads, preserving the sign.
+        result = tl.where((bits & 127) > 124, bits | 3, result)
+    return result.to(tl.uint8)
+
+
 @triton.jit(do_not_specialize=["numel", "sizes", "strides"])
-def _trunc_out(x, y, numel, sizes, strides, block: tl.constexpr):
+def _trunc_out(
+    x, y, numel, sizes, strides, block: tl.constexpr, mantissa: tl.constexpr
+):
     # Map contiguous output lanes to the input, including dense transposes,
     # views with holes and broadcasts.
     pid = tl.program_id(0)
@@ -56,12 +75,14 @@ def _trunc_out(x, y, numel, sizes, strides, block: tl.constexpr):
                 source += (remaining % size) * stride
                 remaining = remaining // size
         value = tl.load(x + source, valid, other=0)
-        if not value.dtype.is_int():
+        if mantissa:
+            value = _truncate_fp8(value, mantissa)
+        elif not value.dtype.is_int():
             value = _truncate(value)
         tl.store(y + index, value, valid)
 
 
-def _indexed_out(x, n, cores):
+def _indexed_out(x, n, cores, mantissa=0):
     out = torch.empty_like(x, memory_format=torch.contiguous_format)
     if x.is_contiguous():
         sizes, strides = (), ()
@@ -72,13 +93,23 @@ def _indexed_out(x, n, cores):
     block = 1024
     grid = (min(cores, triton.cdiv(n, block)),)
     with torch_device_fn.device(x.device):
-        _trunc_out[grid](x, out, n, sizes, strides, block)
+        _trunc_out[grid](x, out, n, sizes, strides, block, mantissa)
     return out
 
 
 def _forward(x):
     if x.dtype not in _PAIR_BLOCKS and x.dtype not in _INT_DTYPES:
-        raise RuntimeError(f"trunc is not implemented for {x.dtype} on Ascend")
+        if x.dtype not in (torch.float8_e4m3fn, torch.float8_e5m2):
+            raise RuntimeError(f"trunc is not implemented for {x.dtype} on Ascend")
+        if not x.numel():
+            return torch.empty_like(x)
+        # Gather bytes directly, including strided inputs, without a device cast.
+        cores, _ = _device_limits(x.device)
+        mantissa = 3 if x.dtype == torch.float8_e4m3fn else 2
+        physical = x._neg_view() if x.is_neg() else x
+        raw = physical.view(torch.uint8)
+        out = _indexed_out(raw, x.numel(), cores, mantissa).view(x.dtype)
+        return out._neg_view() if x.is_neg() else out
     n = x.numel()
     if not n:
         return torch.empty_like(x)
