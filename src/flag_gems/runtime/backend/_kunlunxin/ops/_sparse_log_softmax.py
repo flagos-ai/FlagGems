@@ -91,7 +91,7 @@ def _coalesce_sum_kernel(
 
 
 @triton.jit
-def _dense_fwd_pow2(V, O, RED: tl.constexpr, BR: tl.constexpr):
+def _dense_fwd_pow2(V, OUT, RED: tl.constexpr, BR: tl.constexpr):
     pid = tl.program_id(0)
     rows = pid * BR + tl.arange(0, BR)
     r = tl.arange(0, RED)
@@ -100,12 +100,12 @@ def _dense_fwd_pow2(V, O, RED: tl.constexpr, BR: tl.constexpr):
     mx = tl.max(x, axis=1)
     s = tl.sum(tl.exp(x - mx[:, None]), axis=1)
     ls = tl.log(s)
-    tl.store(O + ptr, ((x - mx[:, None]) - ls[:, None]).to(O.dtype.element_ty))
+    tl.store(OUT + ptr, ((x - mx[:, None]) - ls[:, None]).to(OUT.dtype.element_ty))
 
 
 @triton.jit
 def _dense_fwd_win(
-    V, O, RED: tl.constexpr, BR: tl.constexpr, W: tl.constexpr, OFF: tl.constexpr
+    V, OUT, RED: tl.constexpr, BR: tl.constexpr, W: tl.constexpr, OFF: tl.constexpr
 ):
     pid = tl.program_id(0)
     rows = pid * BR + tl.arange(0, BR)
@@ -120,12 +120,12 @@ def _dense_fwd_win(
     sA = tl.sum(tl.where(own0[None, :], tl.exp(xA - mx[:, None]), 0.0), axis=1)
     sB = tl.sum(tl.exp(xB - mx[:, None]), axis=1)
     ls = tl.log(sA + sB)
-    tl.store(O + ptrA, ((xA - mx[:, None]) - ls[:, None]).to(O.dtype.element_ty))
-    tl.store(O + ptrB, ((xB - mx[:, None]) - ls[:, None]).to(O.dtype.element_ty))
+    tl.store(OUT + ptrA, ((xA - mx[:, None]) - ls[:, None]).to(OUT.dtype.element_ty))
+    tl.store(OUT + ptrB, ((xB - mx[:, None]) - ls[:, None]).to(OUT.dtype.element_ty))
 
 
 @triton.jit(do_not_specialize=["start_row", "n_rows", "red"])
-def _dense_fwd_rows(V, O, start_row, n_rows, red, BRED: tl.constexpr):
+def _dense_fwd_rows(V, OUT, start_row, n_rows, red, BRED: tl.constexpr):
     row = start_row + tl.program_id(0)
     r = tl.arange(0, BRED)
     rm = r < red
@@ -135,11 +135,11 @@ def _dense_fwd_rows(V, O, start_row, n_rows, red, BRED: tl.constexpr):
     mx = tl.max(tl.where(rm, x, float("-inf")), axis=0)
     s = tl.sum(tl.where(rm, tl.exp(xr - mx), 0.0), axis=0)
     ls = tl.log(s)
-    tl.store(O + row * red + r, ((xr - mx) - ls).to(O.dtype.element_ty), mask=rm)
+    tl.store(OUT + row * red + r, ((xr - mx) - ls).to(OUT.dtype.element_ty), mask=rm)
 
 
 @triton.jit(do_not_specialize=["nnz", "red", "inner", "oi"])
-def _dense_fwd_general(V, O, nnz, red, inner, oi, BCI: tl.constexpr):
+def _dense_fwd_general(V, OUT, nnz, red, inner, oi, BCI: tl.constexpr):
     row = tl.program_id(0)
     blk = tl.program_id(1)
     oi_idx = blk * BCI + tl.arange(0, BCI)
@@ -161,7 +161,7 @@ def _dense_fwd_general(V, O, nnz, red, inner, oi, BCI: tl.constexpr):
     for r in range(0, red):
         x = tl.load(V + base + r * inner).to(tl.float32)
         y = (x - mx) - ls
-        tl.store(O + base + r * inner, y.to(O.dtype.element_ty), mask=m)
+        tl.store(OUT + base + r * inner, y.to(OUT.dtype.element_ty), mask=m)
 
 
 @triton.jit
@@ -334,7 +334,7 @@ def _compact_flat(PAD, OUT, RED: tl.constexpr, W: tl.constexpr, BLOCK: tl.conste
 
 
 @triton.jit(do_not_specialize=["SLAB"])
-def _poolB_static(V, O, SLAB, S: tl.constexpr, BLOCK: tl.constexpr):
+def _poolB_static(V, OUT, SLAB, S: tl.constexpr, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mx = tl.full([BLOCK], float("-inf"), tl.float32)
@@ -348,11 +348,11 @@ def _poolB_static(V, O, SLAB, S: tl.constexpr, BLOCK: tl.constexpr):
     ls = tl.log(s)
     for j in tl.static_range(S):
         x = tl.load(V + j * SLAB + offs).to(tl.float32)
-        tl.store(O + j * SLAB + offs, ((x - mx) - ls).to(O.dtype.element_ty))
+        tl.store(OUT + j * SLAB + offs, ((x - mx) - ls).to(OUT.dtype.element_ty))
 
 
 @triton.jit(do_not_specialize=["S", "SLAB"])
-def _poolB_dynamic(V, O, S, SLAB, BLOCK: tl.constexpr):
+def _poolB_dynamic(V, OUT, S, SLAB, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mx = tl.full([BLOCK], float("-inf"), tl.float32)
@@ -366,7 +366,7 @@ def _poolB_dynamic(V, O, S, SLAB, BLOCK: tl.constexpr):
     ls = tl.log(s)
     for j in tl.range(0, S, loop_unroll_factor=1):
         x = tl.load(V + j * SLAB + offs).to(tl.float32)
-        tl.store(O + j * SLAB + offs, ((x - mx) - ls).to(O.dtype.element_ty))
+        tl.store(OUT + j * SLAB + offs, ((x - mx) - ls).to(OUT.dtype.element_ty))
 
 
 @triton.jit(do_not_specialize=["SLAB"])
@@ -404,7 +404,7 @@ def _poolB_bwd_dynamic(DY, OV, DO, S, SLAB, BLOCK: tl.constexpr):
 @triton.jit
 def _poolA2_fwd(
     V,
-    O,
+    OUT,
     S: tl.constexpr,
     D: tl.constexpr,
     W: tl.constexpr,
@@ -421,8 +421,8 @@ def _poolA2_fwd(
     s = tl.sum(tl.exp(xA - mx[:, None]), axis=1)
     ls = tl.log(s)
     tl.store(
-        O + ptrA,
-        ((xA - mx[:, None]) - ls[:, None]).to(O.dtype.element_ty),
+        OUT + ptrA,
+        ((xA - mx[:, None]) - ls[:, None]).to(OUT.dtype.element_ty),
     )
     if TWO:
         ptrB = base + (OFF + r)[:, None] + j[None, :] * D
@@ -431,8 +431,8 @@ def _poolA2_fwd(
         sB = tl.sum(tl.exp(xB - mxB[:, None]), axis=1)
         lsB = tl.log(sB)
         tl.store(
-            O + ptrB,
-            ((xB - mxB[:, None]) - lsB[:, None]).to(O.dtype.element_ty),
+            OUT + ptrB,
+            ((xB - mxB[:, None]) - lsB[:, None]).to(OUT.dtype.element_ty),
         )
 
 
@@ -471,7 +471,7 @@ def _poolA2_bwd(
 
 
 @triton.jit(do_not_specialize=["n"])
-def _pool_fb_fwd(V, O, START, PERM, D: tl.constexpr, W: tl.constexpr):
+def _pool_fb_fwd(V, OUT, START, PERM, D: tl.constexpr, W: tl.constexpr):
     g = tl.program_id(0)
     lo = tl.load(START + g)
     hi = tl.load(START + g + 1)
@@ -493,8 +493,8 @@ def _pool_fb_fwd(V, O, START, PERM, D: tl.constexpr, W: tl.constexpr):
         mem = tl.load(PERM + p).to(tl.int32)
         x = tl.load(V + mem * D + rs).to(tl.float32)
         tl.store(
-            O + mem * D + r,
-            ((x - mx) - ls).to(O.dtype.element_ty),
+            OUT + mem * D + r,
+            ((x - mx) - ls).to(OUT.dtype.element_ty),
             mask=m,
         )
 
