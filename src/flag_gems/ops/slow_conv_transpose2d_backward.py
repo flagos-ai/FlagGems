@@ -74,16 +74,14 @@ def slow_conv_transpose2d_backward(
     )
     g_pad[:, :, pad_h : pad_h + ho, pad_w : pad_w + wo] = grad_output
 
-    gi = torch.zeros(n, ci, h, w, dtype=grad_output.dtype, device=grad_output.device)
-    gw5 = torch.zeros(
-        n, ci, kh, kw, co, dtype=grad_output.dtype, device=grad_output.device
-    )
-
     acc_dtype = (
         torch.float32
         if grad_output.dtype in (torch.float16, torch.bfloat16)
         else grad_output.dtype
     )
+    gi = torch.zeros(n, ci, h, w, dtype=acc_dtype, device=grad_output.device)
+    gw5 = torch.zeros(n, ci, kh, kw, co, dtype=acc_dtype, device=grad_output.device)
+
     x_flat = input.reshape(n, ci, h * w).to(acc_dtype)
 
     for i in range(kh):
@@ -100,14 +98,10 @@ def slow_conv_transpose2d_backward(
             gtap_f = gtap.reshape(n, co, h * w).to(acc_dtype)
             # grad_input: sum over (co, kh, kw) of w[ci, co, kh, kw] * gtap
             w_slice = weight[:, :, i, j].to(acc_dtype)  # (ci, co)
-            gi += (
-                (w_slice.unsqueeze(0).expand(n, ci, co) @ gtap_f)
-                .to(gi.dtype)
-                .view(n, ci, h, w)
-            )
+            gi += (w_slice.unsqueeze(0).expand(n, ci, co) @ gtap_f).view(n, ci, h, w)
             # grad_weight: sum over (n, ih, iw) of x[ci, ih, iw] * gtap[co, ih, iw]
             # (n, ci, h*w) @ (n, h*w, co) -> (n, ci, co)
             gw5[:, :, i, j] = (x_flat @ gtap_f.transpose(1, 2)).sum(0)
 
     gw = gw5.sum(0).permute(0, 3, 1, 2).contiguous()
-    return gi, gw
+    return gi.to(grad_output.dtype), gw.to(weight.dtype)
