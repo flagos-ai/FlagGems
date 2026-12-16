@@ -2091,7 +2091,12 @@ _FULL_CONFIG = (
     ("linalg_pinv.atol_rtol_float_out", linalg_pinv_out),
     ("linalg_pinv.atol_rtol_tensor", linalg_pinv),
     ("linalg_pinv.atol_rtol_tensor_out", linalg_pinv_out),
-    ("linalg_polar", linalg_polar),
+    (
+        "linalg_polar",
+        linalg_polar,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("linalg_polar.out", linalg_polar_out),
     (
         "linalg_qr",
