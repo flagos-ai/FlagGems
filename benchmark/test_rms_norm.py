@@ -56,17 +56,17 @@ class RmsNormPitchedBenchmark(base.Benchmark):
 
 @pytest.mark.rms_norm
 def test_rms_norm_pitched_rows():
-    from flag_gems.ops.rms_norm import rms_norm
-
+    # Baseline intentionally reproduces the old FlagGems path, including the
+    # compact copy. Using the same operator isolates the cost of that copy.
     def compact_then_normalize(x, normalized_shape, weight):
-        return rms_norm(x.contiguous(), normalized_shape, weight)
+        return flag_gems.rms_norm(x.contiguous(), normalized_shape, weight)
 
     bench = RmsNormPitchedBenchmark(
         op_name="rms_norm",
         torch_op=compact_then_normalize,
         dtypes=[torch.bfloat16],
     )
-    bench.set_gems(rms_norm)
+    bench.set_gems(flag_gems.rms_norm)
     bench.run()
 
 

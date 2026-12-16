@@ -330,6 +330,8 @@ def rms_norm_forward(x, normalized_shape, weight, eps=1e-5):
     weight = weight.contiguous()
     y = torch.empty_like(x, memory_format=torch.contiguous_format)
     inv_rms = torch.empty((M,), device=x.device, dtype=torch.float32)
+    if M == 0:
+        return y, inv_rms
 
     with torch_device_fn.device(x.device):
         if N <= 4096:
@@ -353,6 +355,8 @@ def rms_norm_backward(dy, x, inv_rms, normalized_shape, weight, eps=1e-5):
     dy = dy.contiguous()
     weight = weight.contiguous()
     dx = torch.empty_like(x)
+    if M == 0:
+        return dx, torch.zeros_like(weight)
 
     with torch_device_fn.device(x.device):
         if N <= 4096:
