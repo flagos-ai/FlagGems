@@ -18,10 +18,10 @@
 Gradient of ``Tensor.zero_``: the forward discards the input, so the VJP w.r.t.
 that input is identically zero.
 
-ATen has no standalone schema for this gradient, so the end-to-end cases drive
-it through ``torch.zero_`` on a differentiable tensor and compare against native
-autograd. The direct cases check the kernel called through
-``flag_gems.zero_backward``.
+ATen has no standalone schema for this gradient, so the end-to-end cases
+register ``zero_`` in a throwaway ``aten`` library and drive it through torch
+dispatch, comparing against native autograd. The direct cases check the kernel
+called through ``flag_gems.zero_backward``.
 """
 
 import pytest
@@ -40,18 +40,57 @@ SHAPES = [(1,), (17,), (4, 7), (33, 17), (8, 3, 5)]
 @pytest.mark.parametrize("shape", SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_zero_backward_end_to_end(shape, dtype):
-    """Drive the gradient through the autograd of the forward ``zero_``."""
+    """Dispatch ``Tensor.zero_`` to FlagGems and check the zero input grad.
+
+    Isolation matters here: ``zero_backward`` has no ``aten::*_backward``
+    schema, so it can only run when the *forward* ``zero_`` is dispatched to
+    FlagGems, whose ``ZeroFunction`` bridge calls it. This registers ``zero_``
+    into a throwaway ``aten`` IMPL library, asserts the forward really built the
+    FlagGems autograd node (``grad_fn`` is ``ZeroFunctionBackward``, not ATen's
+    ``ZeroBackward0``), and only then checks the gradient. Calling
+    ``flag_gems.zero_`` directly would bypass the ``_FULL_CONFIG`` wiring and
+    pass even when that wiring is broken. The library is destroyed in
+    ``finally``.
+    """
+    import sys
+
+    zbmod = sys.modules["flag_gems.ops.zero_backward"]
+    calls = []
+    real_zb = zbmod.zero_backward
+
+    def _spy(grad_output, self=None):
+        calls.append(grad_output.shape)
+        return real_zb(grad_output, self)
+
     x = torch.randn(shape, dtype=dtype, device=flag_gems.device).requires_grad_()
     out_grad = torch.randn(shape, dtype=dtype, device=flag_gems.device)
 
+    # The reference is native autograd, taken *before* isolation so it does not
+    # accidentally pick the FlagGems path.
     ref_x = utils.to_reference(x.detach()).requires_grad_()
     ref_grad = utils.to_reference(out_grad)
-
-    # ``zero_`` needs a non-leaf: a leaf that requires grad cannot be mutated
-    # in place. Multiplying by one keeps the value and adds the node.
-    (res_in_grad,) = torch.autograd.grad(flag_gems.zero_(x * 1.0), x, out_grad)
     (ref_in_grad,) = torch.autograd.grad((ref_x * 1.0).zero_(), ref_x, ref_grad)
 
+    zbmod.zero_backward = _spy
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
+    try:
+        flag_gems.only_enable(lib=lib, include=["zero_"])
+        leaf = x.detach().clone().requires_grad_(True)
+        # ``zero_`` needs a non-leaf: a leaf that requires grad cannot be
+        # mutated in place. Multiplying by one keeps the value and adds the node.
+        out = (leaf * 1.0).zero_()
+        assert type(out.grad_fn).__name__ == "ZeroFunctionBackward", type(
+            out.grad_fn
+        ).__name__
+        (res_in_grad,) = torch.autograd.grad(out, leaf, out_grad)
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
+        zbmod.zero_backward = real_zb
+
+    # The candidate must actually have been called on the backward.
+    assert calls, "FlagGems zero_backward was not invoked by the bridge"
     assert res_in_grad.shape == x.shape
     assert res_in_grad.dtype == x.dtype
     utils.gems_assert_equal(res_in_grad, ref_in_grad)
@@ -197,6 +236,56 @@ def test_zero_backward_version_increments_exactly_once(shape, dtype):
         f"{ref_delta}"
     )
     assert delta == 1, delta
+
+
+@pytest.mark.zero_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_zero_backward_grid_capped_at_program_limit(monkeypatch, dtype):
+    """The zero-fill launch stays inside the backend program budget (#8848).
+
+    A raw ``cdiv`` over the byte view would hand a large gradient a gridX
+    beyond the vendor limit, which backends such as Hygon reject once it
+    reaches 2**24. Force a tiny budget on a tensor spanning several tiles: the
+    launch must be capped, and the kernel's grid-stride loop must still cover
+    every element.
+    """
+    import sys
+    import types
+
+    zbmod = sys.modules["flag_gems.ops.zero_backward"]
+    # ``_zeros_grid`` lives in ``zeros.py`` and resolves the budget there, so the
+    # patch has to land on that module, not on ``zero_backward``'s namespace.
+    zeros_mod = sys.modules["flag_gems.ops.zeros"]
+    max_programs = 2
+    monkeypatch.setattr(
+        zeros_mod,
+        "get_codegen_config",
+        lambda: types.SimpleNamespace(max_grid_size=(max_programs, 1, 1)),
+    )
+
+    launches = []
+    real_kernel = zbmod.zeros_kernel
+
+    class CaptureKernel:
+        def __getitem__(self, grid):
+            def capture(out, n_elements, **meta):
+                launches.append(grid(meta) if callable(grid) else grid)
+                return real_kernel[grid](out, n_elements, **meta)
+
+            return capture
+
+    monkeypatch.setattr(zbmod, "zeros_kernel", CaptureKernel())
+    grad = torch.randn(
+        9 * zbmod._BLOCK_SIZE + 257, dtype=dtype, device=flag_gems.device
+    )
+    res = zbmod.zero_backward(grad)
+
+    assert launches, "zero_backward never launched the zeroing kernel"
+    for grid in launches:
+        assert grid == (max_programs,), (grid, max_programs)
+    # The capped grid must still have zeroed the whole buffer.
+    utils.gems_assert_equal(res, torch.zeros_like(utils.to_reference(grad)))
+    assert torch.count_nonzero(res) == 0
 
 
 @pytest.mark.zero_backward

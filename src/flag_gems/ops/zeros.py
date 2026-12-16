@@ -156,7 +156,10 @@ def _zero_impl(x: torch.Tensor) -> torch.Tensor:
 
 def zero_(x: torch.Tensor) -> torch.Tensor:
     logger.debug("GEMS ZERO_")
-    if torch.is_grad_enabled() and x.requires_grad:
+    # Launch-planning tests call this with a metadata-only stand-in exposing
+    # only dtype/device/numel/is_contiguous, so probe for ``requires_grad``
+    # instead of assuming a real Tensor. A stand-in is never differentiable.
+    if torch.is_grad_enabled() and getattr(x, "requires_grad", False):
         # Reject the calls native rejects *before* the kernel writes, so a
         # rejected call leaves the data bit-identical.  This Function is
         # registered at the Autograd key, so ADInplaceOrView does not run and
@@ -176,7 +179,9 @@ def zero_(x: torch.Tensor) -> torch.Tensor:
     # version counter itself.  The device-key registration means
     # ADInplaceOrView does not do it for us either, and bumping here is what
     # keeps the delta at native's +1 instead of the +2 that ``mark_dirty`` plus
-    # an ``ADInplaceOrView`` bump produced.
+    # an ``ADInplaceOrView`` bump produced.  Same probe as above: a
+    # metadata-only stand-in has no version counter.
     _zero_impl(x)
-    torch.autograd.graph.increment_version(x)
+    if isinstance(x, torch.Tensor):
+        torch.autograd.graph.increment_version(x)
     return x
