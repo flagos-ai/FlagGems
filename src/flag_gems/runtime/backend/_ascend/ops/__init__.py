@@ -97,6 +97,7 @@ from .chunk_cat import chunk_cat
 from .clamp_max import clamp_max
 from .clamp_max_ import clamp_max_
 from .clip_ import clip_
+from .clone import clone
 from .col2im import col2im
 from .column_stack_out import column_stack_out
 from .concat import concat
@@ -586,6 +587,7 @@ __all__ = [
     "clamp_max",
     "clamp_max_",
     "clip_",
+    "clone",
     "col2im",
     "column_stack_out",
     "concat",
