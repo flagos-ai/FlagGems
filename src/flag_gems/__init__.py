@@ -19,6 +19,7 @@ import torch
 from packaging.version import parse as _parse_version
 
 from flag_gems import deprecated as _deprecated
+from flag_gems import ops as _ops
 from flag_gems import testing  # noqa: F401
 from flag_gems import runtime
 from flag_gems.config import aten_patch_list, resolve_user_setting
@@ -2612,8 +2613,26 @@ _FULL_CONFIG = (
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("rsqrt_", rsqrt_),
-    ("rsub.Scalar", rsub_scalar),
-    ("rsub.Tensor", rsub_tensor),
+    (
+        "rsub.Scalar",
+        rsub_scalar,
+        None,
+        (
+            ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if rsub_scalar is _ops.rsub_scalar
+            else ()
+        ),
+    ),
+    (
+        "rsub.Tensor",
+        rsub_tensor,
+        None,
+        (
+            ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if rsub_tensor is _ops.rsub_tensor
+            else ()
+        ),
+    ),
     ("scalar_tensor", scalar_tensor),
     ("scatter.reduce", scatter),
     ("scatter.src", scatter),
