@@ -101,6 +101,13 @@ class SparseLogSoftmaxBackwardBenchmark(OperatorBenchmark):
         super().set_shapes(shape_file_path, default_shapes=SPARSE_SHAPES)
 
 
+@pytest.mark.skip_native(
+    vendors=["kunlunxin"],
+    reason=(
+        "the P800 native SparseCUDA transform fails with "
+        "cudaErrorInvalidDeviceFunction, so there is no native baseline"
+    ),
+)
 @pytest.mark.sparse_log_softmax_backward
 def test__sparse_log_softmax_backward():
     bench = SparseLogSoftmaxBackwardBenchmark(

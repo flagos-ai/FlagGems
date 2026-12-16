@@ -60,18 +60,6 @@ _NAMES = {
 # ---------------------------------------------------------------------------
 
 
-
-
-
-
-
-
-
-
-
-
-
-
 @triton.jit(do_not_specialize=["n_dup", "dnumel"])
 def _coalesce_sum_kernel(
     VALS,
@@ -129,17 +117,11 @@ def _dense_fwd_win(
     xB = tl.load(V + ptrB).to(tl.float32)
     mx = tl.maximum(tl.max(xA, axis=1), tl.max(xB, axis=1))
     own0 = r < OFF
-    sA = tl.sum(
-        tl.where(own0[None, :], tl.exp(xA - mx[:, None]), 0.0), axis=1
-    )
+    sA = tl.sum(tl.where(own0[None, :], tl.exp(xA - mx[:, None]), 0.0), axis=1)
     sB = tl.sum(tl.exp(xB - mx[:, None]), axis=1)
     ls = tl.log(sA + sB)
-    tl.store(
-        O + ptrA, ((xA - mx[:, None]) - ls[:, None]).to(O.dtype.element_ty)
-    )
-    tl.store(
-        O + ptrB, ((xB - mx[:, None]) - ls[:, None]).to(O.dtype.element_ty)
-    )
+    tl.store(O + ptrA, ((xA - mx[:, None]) - ls[:, None]).to(O.dtype.element_ty))
+    tl.store(O + ptrB, ((xB - mx[:, None]) - ls[:, None]).to(O.dtype.element_ty))
 
 
 @triton.jit(do_not_specialize=["start_row", "n_rows", "red"])
@@ -210,9 +192,7 @@ def _dense_bwd_win(
     dyA = tl.load(DY + ptrA).to(tl.float32)
     dyB = tl.load(DY + ptrB).to(tl.float32)
     own0 = r < OFF
-    acc = tl.sum(tl.where(own0[None, :], dyA, 0.0), axis=1) + tl.sum(
-        dyB, axis=1
-    )
+    acc = tl.sum(tl.where(own0[None, :], dyA, 0.0), axis=1) + tl.sum(dyB, axis=1)
     ovA = tl.load(OV + ptrA).to(tl.float32)
     ovB = tl.load(OV + ptrB).to(tl.float32)
     tl.store(
@@ -262,10 +242,27 @@ def _dense_bwd_general(DY, OV, DO, red, inner, oi, BCI: tl.constexpr):
         )
 
 
+@triton.jit(do_not_specialize=["D", "nblk"])
+def _join_copy_kernel(GV, SRC, DY, D, nblk, BD: tl.constexpr):
+    """Copy joined upstream rows onto the output support; -1 rows become 0."""
+    pid = tl.program_id(0)
+    row = pid // nblk
+    blk = pid - row * nblk
+    col = blk * BD + tl.arange(0, BD)
+    m = col < D
+    cs = tl.minimum(col, D - 1)
+    src = tl.load(SRC + row)
+    ok = src >= 0
+    rs = tl.where(ok, src, 0)
+    v = tl.load(GV + rs * D + cs, mask=m, other=0.0)
+    v = tl.where(ok, v, 0.0)
+    tl.store(DY + row * D + col, v.to(DY.dtype.element_ty), mask=m)
 
 
 @triton.jit(do_not_specialize=["TOT", "M"])
-def _dense_fwd_pad(V, PAD, M, TOT, RED: tl.constexpr, BR: tl.constexpr, W: tl.constexpr):
+def _dense_fwd_pad(
+    V, PAD, M, TOT, RED: tl.constexpr, BR: tl.constexpr, W: tl.constexpr
+):
     pid = tl.program_id(0)
     rows = pid * BR + tl.arange(0, BR)
     r = tl.arange(0, W)
@@ -373,9 +370,7 @@ def _poolB_dynamic(V, O, S, SLAB, BLOCK: tl.constexpr):
 
 
 @triton.jit(do_not_specialize=["SLAB"])
-def _poolB_bwd_static(
-    DY, OV, DO, SLAB, S: tl.constexpr, BLOCK: tl.constexpr
-):
+def _poolB_bwd_static(DY, OV, DO, SLAB, S: tl.constexpr, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     acc = tl.zeros([BLOCK], tl.float32)
@@ -404,7 +399,6 @@ def _poolB_bwd_dynamic(DY, OV, DO, S, SLAB, BLOCK: tl.constexpr):
             DO + j * SLAB + offs,
             (dy - tl.exp(ov) * acc).to(DO.dtype.element_ty),
         )
-
 
 
 @triton.jit
@@ -474,10 +468,6 @@ def _poolA2_bwd(
             DO + ptrB,
             (dyB - tl.exp(ovB) * accB[:, None]).to(DO.dtype.element_ty),
         )
-
-
-
-
 
 
 @triton.jit(do_not_specialize=["n"])
@@ -566,8 +556,6 @@ def _strides(sizes, skip=-1):
     return w
 
 
-
-
 def _next_pow2(n):
     n = int(n)
     return 1 if n <= 1 else 1 << (n - 1).bit_length()
@@ -624,9 +612,7 @@ def _coalesce_values(values, plan):
     n_dup = int(values.shape[0])
     nnz = plan.ctotal
     dnumel = plan.dnumel
-    out = torch.empty(
-        (nnz, dnumel), dtype=values.dtype, device=values.device
-    )
+    out = torch.empty((nnz, dnumel), dtype=values.dtype, device=values.device)
     if nnz == 0:
         return out
     if not values.is_contiguous():
@@ -842,10 +828,7 @@ def _get_plan(self, dim, out_dtype, idx, coalesced):
         and coalesced == _CACHE_COAL
     ):
         try:
-            if (
-                idx.data_ptr() == _CACHE_IDX_PTR
-                and idx._version == _CACHE_IDX_VER
-            ):
+            if idx.data_ptr() == _CACHE_IDX_PTR and idx._version == _CACHE_IDX_VER:
                 return _CACHE_PLAN
             cached_idx = _CACHE_PLAN.indices
             if cached_idx is not None:
@@ -1090,7 +1073,6 @@ def _launch_bwd(plan, dy, oval, do):
         )
 
 
-
 def _out_geometry(plan):
     n = plan.nnz * plan.dnumel
     if getattr(plan, "padded_out", False):
@@ -1117,13 +1099,9 @@ def _pad_scratch(plan):
     if plan.kind == "dense_rows":
         n, npad = _out_geometry(plan)
         rows_need = (npad + plan.pad_red - 1) // plan.pad_red
-        grid_rows = (
-            (plan.pad_M + plan.pad_BR - 1) // plan.pad_BR
-        ) * plan.pad_BR
+        grid_rows = ((plan.pad_M + plan.pad_BR - 1) // plan.pad_BR) * plan.pad_BR
         rows = max(rows_need, grid_rows)
-        buf = torch.empty(
-            (rows, plan.pad_W), dtype=plan.out_dtype, device=plan.device
-        )
+        buf = torch.empty((rows, plan.pad_W), dtype=plan.out_dtype, device=plan.device)
     else:
         buf = torch.empty(
             (plan.nnz, plan.Ap_W),
@@ -1132,6 +1110,60 @@ def _pad_scratch(plan):
         )
     plan.pad_buf = buf
     return buf
+
+
+def _join_grad(plan, grad_out):
+    """Upstream gradient joined to the coalesced output support (2D rows)."""
+    device = plan.device
+    nnz = plan.nnz
+    dnumel = plan.dnumel
+    gvals = grad_out._values()
+    gdtype = gvals.dtype
+    if nnz == 0 or dnumel == 0:
+        return torch.empty((nnz, dnumel), dtype=gdtype, device=device)
+    if grad_out.is_coalesced():
+        gidx = grad_out._indices()
+        gn = int(gvals.shape[0])
+        gvals = gvals.contiguous().reshape(gn, dnumel)
+    else:
+        gidx_raw = grad_out._indices()
+        gvals_raw = grad_out._values()
+        n_dup = int(gvals_raw.shape[0])
+        gidx, perm, gstart, uniq, gn = _coalesce_indices(
+            gidx_raw.contiguous(), n_dup, plan.sd, plan.size[: plan.sd], device
+        )
+        tmp = _Plan()
+        tmp.ctotal = gn
+        tmp.cperm = perm
+        tmp.cgstart = gstart
+        tmp.dnumel = dnumel
+        gvals = _coalesce_values(gvals_raw, tmp).contiguous()
+    if not gidx.is_contiguous():
+        gidx = gidx.contiguous()
+    sd = plan.sd
+    if sd == 0:
+        dy = torch.zeros((nnz, dnumel), dtype=gdtype, device=device)
+        if gn > 0:
+            dy[0:1] = gvals[:1]
+        return dy
+    weights = _strides(plan.size[:sd])
+    ykeys = getattr(plan, "ykeys", None)
+    if ykeys is None:
+        ykeys = _keys_from_indices(plan.indices, sd, weights)
+        plan.ykeys = ykeys
+    if gn == 0:
+        return torch.zeros((nnz, dnumel), dtype=gdtype, device=device)
+    gkeys = _keys_from_indices(gidx, sd, weights)
+    pos = {k: j for j, k in enumerate(gkeys)}
+    src_list = [pos.get(k, -1) for k in ykeys]
+    if gn == nnz and all(src_list[i] == i for i in range(nnz)):
+        return gvals
+    src = torch.tensor(src_list, dtype=torch.int32, device=device)
+    dy = torch.empty((nnz, dnumel), dtype=gdtype, device=device)
+    BD = 1024
+    nblk = (dnumel + BD - 1) // BD
+    _join_copy_kernel[(nnz * nblk,)](gvals, src, dy, dnumel, nblk, BD=BD)
+    return dy
 
 
 def _forward_plan(self, plan):
@@ -1204,35 +1236,11 @@ class _SparseLogSoftmaxFn(torch.autograd.Function):
         (oval,) = ctx.saved_tensors
         nnz = plan.nnz
         dnumel = plan.dnumel
-        if nnz == 0:
-            do = torch.empty(
-                (0, dnumel), dtype=plan.in_dtype, device=plan.device
-            )
+        if nnz == 0 or dnumel == 0:
+            do = torch.empty((nnz, dnumel), dtype=plan.in_dtype, device=plan.device)
         else:
-            if grad_out.is_coalesced():
-                dy = grad_out._values()
-            else:
-                gidx = grad_out._indices()
-                gvals = grad_out._values()
-                n_dup = int(gvals.shape[0])
-                cidx, perm, gstart, uniq, total = _coalesce_indices(
-                    gidx,
-                    n_dup,
-                    plan.sd,
-                    plan.size[: plan.sd],
-                    plan.device,
-                )
-                tmp = _Plan()
-                tmp.ctotal = total
-                tmp.cperm = perm
-                tmp.cgstart = gstart
-                tmp.dnumel = dnumel
-                dy = _coalesce_values(gvals, tmp)
-            if not dy.is_contiguous():
-                dy = dy.contiguous()
-            do = torch.empty(
-                (nnz, dnumel), dtype=plan.in_dtype, device=plan.device
-            )
+            dy = _join_grad(plan, grad_out)
+            do = torch.empty((nnz, dnumel), dtype=plan.in_dtype, device=plan.device)
             _launch_bwd(plan, dy, oval, do)
         grads = torch.sparse_coo_tensor(
             plan.indices,
@@ -1251,13 +1259,11 @@ def _resolve_dtype(self, dtype):
     target = dtype if isinstance(dtype, torch.dtype) else torch.dtype(dtype)
     if target not in (torch.float32, torch.float64):
         raise RuntimeError(
-            '"log_softmax" not implemented for \'%s\''
-            % _NAMES.get(target, str(target))
+            "\"log_softmax\" not implemented for '%s'" % _NAMES.get(target, str(target))
         )
     if self.dtype == torch.float16 and target == torch.float32:
         raise RuntimeError(
-            "log_softmax: with half to float conversion is not supported "
-            "on cuda:0"
+            "log_softmax: with half to float conversion is not supported " "on cuda:0"
         )
     return target
 
@@ -1271,8 +1277,7 @@ def _sparse_log_softmax(self, dim, half_to_float=False, dtype=None, out=None):
         )
     if half_to_float:
         raise RuntimeError(
-            "log_softmax: with half to float conversion is not supported "
-            "on cuda:0"
+            "log_softmax: with half to float conversion is not supported " "on cuda:0"
         )
     if not isinstance(dim, int):
         raise TypeError("dim must be an int")
@@ -1286,7 +1291,7 @@ def _sparse_log_softmax(self, dim, half_to_float=False, dtype=None, out=None):
         dim = dim % ndim
     if dtype is None and self.dtype not in (torch.float32, torch.float64):
         raise RuntimeError(
-            '"log_softmax" not implemented for \'%s\''
+            "\"log_softmax\" not implemented for '%s'"
             % _NAMES.get(self.dtype, str(self.dtype))
         )
     target = _resolve_dtype(self, dtype)
@@ -1308,6 +1313,4 @@ def _sparse_log_softmax_int(self, dim, dtype=None):
 
 
 def _sparse_log_softmax_out(self, dim, half_to_float, out=None):
-    return _sparse_log_softmax(
-        self, dim, half_to_float=half_to_float, out=out
-    )
+    return _sparse_log_softmax(self, dim, half_to_float=half_to_float, out=out)
