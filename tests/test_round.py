@@ -184,9 +184,9 @@ def test_round_backward_noncontiguous(dtype):
 
 @pytest.mark.round_backward
 @pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
+    flag_gems.vendor_name in ("enflame", "kunlunxin"),
     reason=(
-        "enflame GCU torch.profiler does not populate device_time_total, "
+        "torch.profiler does not populate device_time_total on enflame/kunlunxin, "
         "so kernel launch counts cannot be observed on this backend"
     ),
 )
@@ -211,3 +211,33 @@ def test_round_backward_single_kernel():
     kernels = [item for item in launches if "round_backward" in item[0].lower()]
     assert len(kernels) == 1 and kernels[0][1] == 1, launches
     assert sum(count for _, count in launches) == 1, launches
+
+
+@pytest.mark.round
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("decimals", [5, 8, 20])
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin-specific aten::round.decimals override (Issue #8305)",
+)
+def test_round_decimals_aten_overload(dtype, decimals):
+    inp = torch.tensor(
+        [1.23456789, -12345.6789, 0.1, 123.456], dtype=dtype, device=flag_gems.device
+    )
+    ref = torch.round(inp.cpu(), decimals=decimals)
+
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
+    try:
+        flag_gems.only_enable(lib=lib, include=["round", "round_out", "round_"])
+        res = torch.round(inp, decimals=decimals)
+        res_out = torch.empty_like(inp)
+        torch.round(inp, decimals=decimals, out=res_out)
+        res_inplace = inp.clone().round_(decimals=decimals)
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
+
+    utils.gems_assert_equal(res, ref)
+    utils.gems_assert_equal(res_out, ref)
+    utils.gems_assert_equal(res_inplace, ref)
