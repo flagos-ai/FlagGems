@@ -19,8 +19,10 @@ def bce_backward_kernel_no_weight(grad_output, self, target, reduction):
     p = self.to(tl.float32)
     y = target.to(tl.float32)
     denom = p * (1.0 - p)
-    # Clamp denominator to avoid division by zero near p=0 or p=1
-    denom = tl.where(denom < 1e-6, 1e-6, denom)
+    # ATen clamps the denominator at EPSILON=1e-12 (see
+    # aten::binary_cross_entropy_backward); the numerator keeps the raw
+    # probability so boundary values match (e.g. p=1, target=0 -> ~1e12).
+    denom = tl.maximum(denom, 1e-12)
     grad = grad_output * ((p - y) / denom)
     return grad
 
@@ -36,7 +38,7 @@ def bce_backward_kernel_weight(grad_output, self, target, weight, reduction):
     p = self.to(tl.float32)
     y = target.to(tl.float32)
     denom = p * (1.0 - p)
-    denom = tl.where(denom < 1e-6, 1e-6, denom)
+    denom = tl.maximum(denom, 1e-12)
     grad = grad_output * weight * ((p - y) / denom)
     return grad
 
