@@ -38,6 +38,7 @@ from flag_gems.patches import *  # noqa: F403
 from flag_gems.patches import patch_empty_vllm  # noqa: F401
 from flag_gems.runtime import flagtune
 from flag_gems.runtime.backend import SpecOpRegistrar
+from flag_gems.runtime.is_same_size_compile import _scope_is_same_size_rule
 from flag_gems.runtime.op_registrar import GeneralOpRegistrar
 
 try:
@@ -1715,7 +1716,12 @@ _FULL_CONFIG = (
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("fmax.out", fmax_out),
-    ("fmin", fmin),
+    (
+        "fmin",
+        fmin,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("fmin.out", fmin_out),
     (
         "fmod.Scalar",
@@ -1766,7 +1772,12 @@ _FULL_CONFIG = (
     ("gelu_backward", gelu_backward),
     ("geometric", geometric),
     ("geometric_", geometric_),
-    ("geqrf", geqrf),
+    (
+        "geqrf",
+        geqrf,
+        None,
+        ((f"Autograd{backend_info.dispatch_key}", torch.library.fallthrough_kernel),),
+    ),
     ("ger", ger),
     ("glu", glu),
     ("glu_backward", glu_backward),
@@ -2668,6 +2679,8 @@ _FULL_CONFIG = (
         None,
         (SPARSE_CSR_DISPATCH_KEY,),
     ),
+    # Route grad-requiring special_airy_ai calls through the FlagGems wrappers:
+    # ATen's native Autograd kernel would otherwise bypass their custom Function.
     ("special_airy_ai", special_airy_ai),
     ("special_airy_ai.out", special_airy_ai_out),
     ("special_bessel_j0", special_bessel_j0),
@@ -2754,7 +2767,14 @@ _FULL_CONFIG = (
     ("special_sinc", special_sinc),
     ("special_softmax", special_softmax),
     ("special_spherical_bessel_j0", special_spherical_bessel_j0),
-    ("special_xlog1py", special_xlog1py),
+    # Route grad-requiring special_xlog1py calls through the FlagGems wrappers:
+    # ATen's native Autograd kernel would otherwise bypass their custom Function.
+    (
+        "special_xlog1py",
+        special_xlog1py,
+        None,
+        ((f"Autograd{backend_info.dispatch_key}", torch.library.fallthrough_kernel),),
+    ),
     ("special_xlogy", special_xlogy),
     ("special_zeta", special_zeta),
     ("special_zeta.other_scalar", special_zeta_tensor_scalar),
@@ -3091,6 +3111,10 @@ class use_gems:
     """
     The 'include' parameter has higher priority than 'exclude'.
     When 'include' is not None, use_gems will not process 'exclude'.
+
+    ATen registration and the is_same_size Dynamo handler are process-wide.
+    Do not overlap use_gems scopes in different threads. Same-thread nesting
+    can temporarily exclude is_same_size and restores the outer trace rule.
     """
 
     def __init__(self, exclude=None, include=None, record=False, once=False, path=None):
@@ -3121,9 +3145,18 @@ class use_gems:
                 once=self.once,
                 path=self.path,
             )
+        registrar = current_work_registrar
+        enabled = (
+            registrar is not None
+            and registrar.lib is self.lib
+            and "is_same_size" in registrar.get_all_keys()
+        )
+        self._is_same_size_scope = _scope_is_same_size_rule(enabled)
+        self._is_same_size_scope.__enter__()
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         global current_work_registrar
+        self._is_same_size_scope.__exit__(exc_type, exc_val, exc_tb)
         if torch.__version__ >= "2.5":
             self.lib._destroy()
         del self.lib
@@ -3168,16 +3201,21 @@ __all__ = [
     "all_registered_ops",
     "enable",
     "flagtune",
+    "geqrf_backward",
     "linalg_eigh_backward",
     "linalg_svd_backward",
     "logaddexp2_backward",
     "maximum_backward",
     "minimum_backward",
     "native_batch_norm_legit_no_training_backward",
+    "nested_from_padded_backward",
     "nested_from_padded_tensor_backward",
     "only_enable",
+    "pdist_backward",
     "slow_conv2d_forward_backward",
+    "softmax_backward",
     "sparse_addmm_backward",
     "sparse_coo_tensor_with_dims_and_tensors_backward",
+    "sparse_log_softmax_backward",
     "use_gems",
 ]
