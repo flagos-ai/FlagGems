@@ -718,7 +718,7 @@ def flash_attention_backward(
     window_size_left=None,
     window_size_right=None,
 ):
-    logger.debug("GEMS COREX FLASH_ATTENTION_BACKWARD")
+    logger.debug("GEMS_ILUVATAR FLASH_ATTENTION_BACKWARD")
     # Validate metadata without reading device values or synchronizing the stream.
     varlen = query.ndim == 3
     rank = 3 if varlen else 4
