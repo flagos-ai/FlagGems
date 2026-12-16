@@ -64,6 +64,7 @@ from .greater_ import greater_
 from .grid_sampler_3d import grid_sampler_3d
 from .gru import gru, gru_data
 from .hadamard_transform import hadamard_transform  # noqa: F401
+from .hardsigmoid_backward import hardsigmoid_backward
 from .histc import histc
 from .igamma import igamma
 from .igamma_ import igamma_
@@ -221,6 +222,7 @@ __all__ = [
     "gru",
     "gru_data",
     "hadamard_transform",
+    "hardsigmoid_backward",
     "histc",
     "igamma",
     "igamma_",
