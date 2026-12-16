@@ -19,6 +19,8 @@ import triton
 import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
+from flag_gems.ops.neg import _needs_graph_op, _neg_graph
+
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
@@ -79,6 +81,8 @@ class _Neg(torch.autograd.Function):
 
 
 def neg(A):
+    if _needs_graph_op(A):
+        return _neg_graph(A)
     logger.debug("GEMS_KUNLUNXIN NEG")
     if torch.is_grad_enabled() and A.requires_grad:
         return _Neg.apply(A)
@@ -86,5 +90,7 @@ def neg(A):
 
 
 def neg_(A):
+    if _needs_graph_op(A):
+        return torch.ops.flag_gems._neg_inplace_graph_v1.default(A)
     logger.debug("GEMS_KUNLUNXIN NEG_")
     return _neg_forward(A, inplace=True)
