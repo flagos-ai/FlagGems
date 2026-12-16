@@ -3205,6 +3205,7 @@ __all__ = [
     "nested_from_padded_backward",
     "nested_from_padded_tensor_backward",
     "only_enable",
+    "pdist_backward",
     "slow_conv2d_forward_backward",
     "sparse_addmm_backward",
     "sparse_coo_tensor_with_dims_and_tensors_backward",
