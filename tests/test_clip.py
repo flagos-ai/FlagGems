@@ -40,6 +40,14 @@ def _reference_input(inp, mini, maxi):
     return to_reference(inp)
 
 
+def _byte_reference(inp):
+    # MUSA's native clamp_scalar rejects 8-bit integer tensors
+    # ("ClampScalar Unsupported tensor dtype: Char"); use the CPU reference.
+    if flag_gems.vendor_name == "mthreads":
+        return inp.cpu()
+    return inp
+
+
 @pytest.mark.clip
 @pytest.mark.parametrize("shape", POINTWISE_SHAPES)
 @pytest.mark.parametrize("maxi", SCALARS)
@@ -106,7 +114,7 @@ def test_accuracy_clip_low_precision(shape, maxi, mini, isnone, dtype):
     if maxi is not None:
         maxi = min(max(int(maxi * 100), lo), hi)
 
-    ref_inp = to_reference(inp.clone())
+    ref_inp = _byte_reference(to_reference(inp.clone()))
     ref_out = torch.clip(ref_inp, min=mini, max=maxi)
     res_out = flag_gems.clip(inp, mini=mini, maxi=maxi)
 
@@ -136,7 +144,7 @@ def test_accuracy_clip__low_precision(shape, maxi, mini, isnone, dtype):
     if maxi is not None:
         maxi = min(max(int(maxi * 100), lo), hi)
 
-    ref_inp = to_reference(inp.clone())
+    ref_inp = _byte_reference(to_reference(inp.clone()))
     ref_out = torch.clip_(ref_inp, min=mini, max=maxi)
     res_out = flag_gems.clip_(inp, mini=mini, maxi=maxi)
 
@@ -264,7 +272,7 @@ def test_accuracy_clip_value_ranges_byte(shape, dtype):
     )
 
     clamp_lo, clamp_hi = max(lo, -10), min(hi, 10)
-    ref_inp = to_reference(inp.clone())
+    ref_inp = _byte_reference(to_reference(inp.clone()))
     ref_out = torch.clip(ref_inp, min=clamp_lo, max=clamp_hi)
     res_out = flag_gems.clip(inp, mini=clamp_lo, maxi=clamp_hi)
 
