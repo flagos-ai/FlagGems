@@ -193,12 +193,12 @@ def test_roll_backward_noncontiguous(dtype):
 
 
 @pytest.mark.roll_backward
-def test_roll_backward_single_kernel():
+def test_roll_backward_single_kernel(tmp_path):
     if flag_gems.vendor_name == "enflame":
         pytest.skip(
-            "enflame GCU profiler warms up for several seconds before tracing and "
-            "reports device_time_total=0 for every kernel activity, so this "
-            "single-launch assertion cannot observe the backward kernel"
+            "torch profiler reports device_time_total=0 for every kernel activity "
+            "on this backend, so the single-launch assertion cannot observe the "
+            "backward kernel"
         )
     from torch.profiler import ProfilerActivity, profile
 
@@ -209,18 +209,44 @@ def test_roll_backward_single_kernel():
     out = flag_gems.roll(inp, (3, -5), (0, 1))
 
     if flag_gems.vendor_name == "ascend":
-        # CUDA profiler activities cannot observe NPU kernel launches.
-        from triton.backends.ascend.testing import KernelMonitor
+        import sqlite3
+        from contextlib import closing
 
-        launches = []
-        monitor = KernelMonitor()
-        flag_gems.runtime.torch_device_fn.synchronize()
-        monitor.start(lambda event: launches.append((event.name, 1)))
-        try:
+        from torch_npu import profiler
+
+        # torch.profiler cannot see NPU launches. Capture one complete NPU
+        # step without depending on Triton's optional MSPTI monitor.
+        torch.npu.synchronize()
+        with profiler.profile(
+            activities=[profiler.ProfilerActivity.NPU],
+            schedule=profiler.schedule(wait=0, warmup=1, active=1, repeat=1),
+            on_trace_ready=profiler.tensorboard_trace_handler(str(tmp_path)),
+            experimental_config=profiler._ExperimentalConfig(
+                export_type=profiler.ExportType.Db
+            ),
+        ) as prof:
+            prof.step()  # Finish warmup before the only backward call.
             torch.autograd.grad(out, inp, grad)
-            flag_gems.runtime.torch_device_fn.synchronize()
-        finally:
-            monitor.stop()
+            torch.npu.synchronize()
+            prof.step()
+
+        traces = list(tmp_path.rglob("ascend_pytorch_profiler*.db"))
+        assert len(traces) == 1, traces
+        # Count the entire step. A copy or an unnamed task must also fail.
+        with closing(sqlite3.connect(traces[0].as_uri() + "?mode=ro", uri=True)) as db:
+            tasks = db.execute("""
+                SELECT kind.value, kernel.value, task.endNs - task.startNs
+                FROM TASK AS task
+                LEFT JOIN STRING_IDS AS kind ON kind.id = task.taskType
+                LEFT JOIN COMPUTE_TASK_INFO AS info
+                    ON info.globalTaskId = task.globalTaskId
+                LEFT JOIN STRING_IDS AS kernel ON kernel.id = info.name
+                """).fetchall()
+        assert len(tasks) == 1, tasks
+        kind, name, duration = tasks[0]
+        assert kind == "KERNEL_AIVEC" and duration > 0, tasks
+        assert name and "_roll_dense" in name.lower(), tasks
+        launches = [(name, 1)]
     else:
         with profile(activities=[ProfilerActivity.CUDA]) as prof:
             torch.autograd.grad(out, inp, grad)

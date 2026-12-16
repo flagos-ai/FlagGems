@@ -46,7 +46,7 @@ def _clamp_max_scalar_kernel(A_ptr, out_ptr, m, numel, BLOCK: tl.constexpr):
         offs = off0 + tl.arange(0, BLOCK)
         mask = offs < numel
         a = tl.load(A_ptr + offs, mask=mask)
-        out = tl.minimum(a, m)
+        out = tl.minimum(a, m, propagate_nan=tl.PropagateNan.ALL)
         tl.store(out_ptr + offs, out, mask=mask)
 
 
@@ -61,7 +61,7 @@ def _clamp_max_tensor_kernel(A_ptr, M_ptr, out_ptr, numel, BLOCK: tl.constexpr):
         mask = offs < numel
         a = tl.load(A_ptr + offs, mask=mask)
         m = tl.load(M_ptr + offs, mask=mask)
-        out = tl.minimum(a, m)
+        out = tl.minimum(a, m, propagate_nan=tl.PropagateNan.ALL)
         tl.store(out_ptr + offs, out, mask=mask)
 
 
