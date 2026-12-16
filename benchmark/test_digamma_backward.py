@@ -28,7 +28,7 @@ def test_digamma_backward():
     bench = base.UnaryPointwiseBenchmark(
         op_name="digamma_backward",
         torch_op=torch.digamma,
-        gems_op=flag_gems.DigammaFunction.apply,
+        gems_op=flag_gems.digamma,
         dtypes=consts.FLOAT_DTYPES,
         is_backward=True,
     )

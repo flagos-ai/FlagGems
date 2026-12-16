@@ -110,6 +110,7 @@ from .clamp_max_ import clamp_max_
 from .clamp_tensor import clamp_tensor
 from .clamp_tensor_ import clamp_tensor_
 from .clip_ import clip_
+from .clone import clone
 from .col2im import col2im
 from .column_stack_out import column_stack_out
 from .concat import concat
@@ -673,6 +674,7 @@ __all__ = [
     "clamp_tensor",
     "clamp_tensor_",
     "clip_",
+    "clone",
     "col2im",
     "column_stack_out",
     "concat",
