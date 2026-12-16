@@ -145,6 +145,27 @@ def _lgamma_kernel(
     tl.store(A_ptr + offs, y.to(x.dtype), mask=mask)
 
 
+@triton.jit
+def _lgamma_out_kernel(
+    A_ptr,
+    Out_ptr,
+    n_elements,
+    F64: tl.constexpr,
+    LOWP: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n_elements
+    x = tl.load(A_ptr + offs, mask=mask)
+    if F64:
+        xf = x.to(tl.float64)
+    else:
+        xf = x.to(tl.float32)
+    y = _lgamma_core(xf, F64, LOWP)
+    tl.store(Out_ptr + offs, y.to(x.dtype), mask=mask)
+
+
 def lgamma_(A):
     logger.debug("GEMS_METAX LGAMMA_")
     n = A.numel()
@@ -160,5 +181,19 @@ def lgamma_(A):
 
 
 def lgamma(A):
-    logging.debug("GEMS LGAMMA")
-    return torch.lgamma(A)
+    logger.debug("GEMS_METAX LGAMMA")
+    # The out-of-place variant must not call torch.lgamma: under
+    # flag_gems.use_gems (the perf harness' candidate dispatch) that call
+    # resolves back to this implementation and recurses until the stack
+    # overflows. Evaluate the same kernel into a fresh buffer instead.
+    out = torch.empty_like(A)
+    n = A.numel()
+    if n == 0:
+        return out
+    dtype = A.dtype
+    f64 = dtype == torch.float64
+    lowp = (dtype == torch.float16) or (dtype == torch.bfloat16)
+    BLOCK = 1024
+    grid = (triton.cdiv(n, BLOCK),)
+    _lgamma_out_kernel[grid](A, out, n, F64=f64, LOWP=lowp, BLOCK=BLOCK)
+    return out

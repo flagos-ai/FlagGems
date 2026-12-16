@@ -93,6 +93,7 @@ NO_QUICK_CPU_TESTS=(
 # device kernel on any path (e.g. metadata-only ops returning the input
 # tensor), so no kernel launch can ever be observed
 NO_KERNEL_CHECK_TESTS=(
+  "benchmark/test_is_same_size.py" # Native is_same_size only compares shapes.
   "benchmark/test_rms_norm_w8a16_fp8.py"
   "benchmark/test_pin_memory.py" # Pinning and its copy run on the host.
 )
@@ -402,7 +403,6 @@ for marker in "${OPS_MARKERS[@]}"; do
 done
 
 for item in "${KERNEL_CHECK_EXTRAS[@]}"; do
-  # Skip vendor-specific/hardware-specific benchmark tests
   skip_kernel_check=0
   for skip_test in "${NO_KERNEL_CHECK_TESTS[@]}"; do
     if [[ "$item" == "$skip_test" ]]; then
@@ -412,7 +412,7 @@ for item in "${KERNEL_CHECK_EXTRAS[@]}"; do
   done
 
   if [[ $skip_kernel_check -eq 1 ]]; then
-    echo "Skipping kernel-check for ${item} (vendor-specific test)"
+    echo "Skipping kernel-check for ${item}"
     continue
   fi
 
