@@ -118,10 +118,6 @@ def test_linalg_eig_backward():
         torch_op=torch.linalg.eig,
         gems_op=flag_gems.linalg_eig,
         # CUDA eig supports float32; the forward QR iteration uses fp32.
-        # CUDA eig supports float32; the forward QR iteration uses fp32.
-        # CUDA eig supports float32; the forward QR iteration uses fp32.
-        # CUDA eig supports float32; the forward QR iteration uses fp32.
-        # CUDA eig supports float32; the forward QR iteration uses fp32.
         dtypes=[torch.float32],
         is_backward=True,
     )
