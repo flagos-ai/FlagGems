@@ -1,18 +1,4 @@
 ops:
-- id: apply_repetition_penalties
-  description: 'Modifies logit tensors in place to penalize tokens that have already
-    appeared in the generated sequence.
-
-    '
-  for:
-  - _C.apply_repetition_penalties_
-  labels:
-  - fused
-  - vLLM
-  kind:
-  - NeuralNetwork
-  stages:
-  - stable: '5.0'
 - id: apply_rotary_pos_emb
   description: 'A method to incorporate positional information into the Transformer
     architecture.
@@ -105,18 +91,6 @@ ops:
   - Quantization
   stages:
   - beta: '5.3'
-- id: cutlass_scaled_mm
-  description: Multiplies quantized matrices with input scaling and optional bias,
-    writing the result into the provided output tensor.
-  for:
-  - cutlass_scaled_mm_sm_90
-  labels:
-  - fused
-  - vLLM
-  kind:
-  - LinearAlg
-  stages:
-  - beta: '5.0'
 - id: dequantize_and_gather_k_cache
   description: 'Dequantizes FP8 K-cache entries and gathers them into a BF16 tensor
     for DeepSeekV4 attention.
@@ -418,40 +392,6 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.3'
-- id: get_scheduler_metadata
-  description: 'Computes scheduling metadata for attention work partitioning so that
-
-    CPU computations can be routed to ISA-specific kernel implmentations.
-
-    The metadata is stored in a tensor.
-
-    '
-  for:
-  - get_scheduler_metadata
-  labels:
-  - NoCPU
-  - vLLM
-  kind:
-  - Attention
-  stages:
-  - stable: '4.0'
-- id: grouped_topk
-  description: 'A specialized routing mechanism used in Mixture-of-Experts (MoE) models
-    (like DeepSeek-V3/R1)
-
-    to select top-k experts by first grouping them, rather than selecting globally.
-
-    '
-  for:
-  - _moe_C.grouped_topk
-  labels:
-  - fused
-  - NoCPU
-  - vLLM
-  kind:
-  - MoE
-  stages:
-  - stable: '5.0'
 - id: hc_head_fused_kernel
   description: 'The head fusion kernel for MHC (Manifold-Constrained Hyper-Connections).
 
@@ -613,25 +553,6 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.3'
-- id: per_token_group_quant_fp8
-  description: 'Function to perform per-token-group quantization on an input tensor
-    `x`.
-
-    It converts the tensor values into signed float8 values and returns the
-
-    quantized tensor along with the scaling factor used for quantization.
-
-    '
-  for:
-  - _C.per_token_group_fp8_quant
-  labels:
-  - NoCPU
-  - vLLM
-  kind:
-  - Quantization
-  stages:
-  - alpha: '4.2'
-  - beta: '5.3'
 - id: reshape_and_cache
   description: Store the key/value token states into the pre-allcated kv_cache buffers
     of paged attention.
@@ -644,18 +565,6 @@ ops:
   - Attention
   stages:
   - stable: '3.0'
-- id: silu_and_mul
-  description: A custom operator in vLLM as activation function for SwiGLU.
-  for:
-  - silu_and_mul
-  labels:
-  - fused
-  - pointwise
-  - vLLM
-  kind:
-  - Activation
-  stages:
-  - stable: '2.0'
 - id: silu_and_mul_out
   description: A variant of `silu_and_mul` with an extra `out` argument.
   for:
@@ -692,23 +601,6 @@ ops:
   - Activation
   stages:
   - stable: '5.3'
-- id: skip_layer_norm
-  description: 'An optimized operation used in Transformer models to improve performance
-
-    by combining residual connection (skip connection) addition and Layer Normalization
-
-    (LayerNorm) into a single kernel.
-
-    '
-  for:
-  - skip_layer_norm
-  labels:
-  - fused
-  - Transformer
-  kind:
-  - NeuralNetwork
-  stages:
-  - stable: '2.0'
 - id: sparse_attn_triton
   description: Sparse attention with attention-sink.
   for:
@@ -769,22 +661,6 @@ ops:
   - NeuralNetwork
   stages:
   - beta: '5.3'
-- id: topk_softmax
-  description: 'Selects the k most likely next-token candicates, sets all others to
-    zero,
-
-    and renormalize the prbabilities of these top candidates.
-
-    '
-  for:
-  - _moe_C.topk_softmax
-  labels:
-  - fused
-  - vLLM
-  kind:
-  - MoE
-  stages:
-  - stable: '4.0'
 - id: topk_softplus_sqrt
   description: 'Fused softplus + sqrt + top-k selection and optional renormalization
 
