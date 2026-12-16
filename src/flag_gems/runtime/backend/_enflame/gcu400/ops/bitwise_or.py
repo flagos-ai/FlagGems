@@ -441,7 +441,7 @@ def _or_scalar_impl(tensor, scalar, out=None):
 
 
 def bitwise_or_tensor(A, B):
-    logger.debug("GEMS_ENFLAME BITWISE_OR")
+    logger.debug("GEMS_ENFLAME_GCU400 BITWISE_OR")
     if (
         _fast_tensor(A)
         and _fast_tensor(B)
@@ -468,7 +468,7 @@ def bitwise_or_tensor(A, B):
 
 
 def bitwise_or_tensor_(A, B):
-    logger.debug("GEMS_ENFLAME BITWISE_OR_")
+    logger.debug("GEMS_ENFLAME_GCU400 BITWISE_OR_")
     if (
         _fast_tensor(A)
         and _fast_tensor(B)
@@ -501,7 +501,7 @@ def bitwise_or_func_scalar(x, y):
 
 
 def bitwise_or_scalar(A, B):
-    logger.debug("GEMS_ENFLAME BITWISE_OR_SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU400 BITWISE_OR_SCALAR")
     out = _or_scalar_impl(A, B)
     if out is not None:
         return out
@@ -509,7 +509,7 @@ def bitwise_or_scalar(A, B):
 
 
 def bitwise_or_scalar_(A, B):
-    logger.debug("GEMS_ENFLAME BITWISE_OR_SCALAR_")
+    logger.debug("GEMS_ENFLAME_GCU400 BITWISE_OR_SCALAR_")
     if isinstance(A, torch.Tensor) and _is_python_scalar(B):
         if A.dtype == torch.bool and not isinstance(B, bool):
             # torch raises for the (bool, int) in-place promotion; the generic
@@ -524,7 +524,7 @@ def bitwise_or_scalar_(A, B):
 
 
 def bitwise_or_scalar_tensor(A, B):
-    logger.debug("GEMS_ENFLAME BITWISE_OR_SCALAR_TENSOR")
+    logger.debug("GEMS_ENFLAME_GCU400 BITWISE_OR_SCALAR_TENSOR")
     # OR commutes, so (scalar, tensor) reuses the (tensor, scalar) path.
     if _is_python_scalar(A):
         out = _or_scalar_impl(B, A)

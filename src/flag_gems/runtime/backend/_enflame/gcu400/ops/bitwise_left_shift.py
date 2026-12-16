@@ -266,7 +266,7 @@ def bitwise_left_shift_out(A, B, out):
     int64 narrowing workaround (P17) is repeated here because ``out`` shares
     the receiver's physical layout.
     """
-    logger.debug("GEMS_ENFLAME BITWISE_LEFT_SHIFT_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 BITWISE_LEFT_SHIFT_OUT")
     if isinstance(B, torch.Tensor):
         if A.dtype == torch.int64 and B.dtype == torch.int64 and _int64_narrowed(A):
             a32 = _narrowed_i32_alias(A)

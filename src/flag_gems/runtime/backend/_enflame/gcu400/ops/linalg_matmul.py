@@ -456,7 +456,7 @@ def _empty_matmul_out(shape, dtype, device, fold_first, fold_last):
 
 
 def _linalg_matmul_forward(input, other):
-    logger.debug("GEMS_ENFLAME LINALG_MATMUL")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_MATMUL")
 
     # Fold 1D inputs into 2D per torch.matmul semantics:
     # (K,) @ (K, N) -> (N,) and (M, K) @ (K,) -> (M,), (K,) @ (K,) -> scalar

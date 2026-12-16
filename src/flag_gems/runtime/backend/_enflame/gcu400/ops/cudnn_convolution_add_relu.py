@@ -570,7 +570,7 @@ def cudnn_convolution_add_relu_out(
     out,
 ):
     """Out variant of ``cudnn_convolution_add_relu``; writes into ``out`` and returns it."""
-    logger.debug("GEMS_ENFLAME CUDNN_CONVOLUTION_ADD_RELU_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 CUDNN_CONVOLUTION_ADD_RELU_OUT")
     return _conv_add_relu(
         input, weight, z, alpha, bias, stride, padding, dilation, groups, out
     )

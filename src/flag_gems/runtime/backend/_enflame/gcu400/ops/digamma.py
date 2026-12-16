@@ -150,7 +150,7 @@ def digamma(A):
 
 
 def digamma_out(A, out):
-    logger.debug("GEMS_ENFLAME DIGAMMA_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 DIGAMMA_OUT")
     x_contig = A.to(out.dtype).contiguous()
     if out.is_contiguous():
         _launch(x_contig, out)
