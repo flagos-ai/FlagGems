@@ -736,6 +736,7 @@ from flag_gems.ops.col_indices import col_indices
 from flag_gems.ops.col_indices_copy import col_indices_copy, col_indices_copy_out
 from flag_gems.ops.column_stack import column_stack, column_stack_out
 from flag_gems.ops.combinations import combinations
+from flag_gems.ops.complex_backward import complex_backward
 from flag_gems.ops.concat import concat
 from flag_gems.ops.concatenate import concatenate
 from flag_gems.ops.conj import conj
@@ -1095,13 +1096,18 @@ from flag_gems.ops.igammac_ import igammac_
 from flag_gems.ops.im2col import im2col, im2col_backward
 from flag_gems.ops.index import index
 from flag_gems.ops.index_add import index_add, index_add_, index_add_backward
-from flag_gems.ops.index_copy_ import index_copy, index_copy_
+from flag_gems.ops.index_copy_ import index_copy, index_copy_, index_copy_backward
 from flag_gems.ops.index_fill import (  # noqa: F401
     index_fill,
     index_fill_,
     index_fill_backward,
 )
-from flag_gems.ops.index_put import _index_put_impl_, index_put, index_put_
+from flag_gems.ops.index_put import (
+    _index_put_impl_,
+    index_put,
+    index_put_,
+    index_put_backward,
+)
 from flag_gems.ops.index_put_impl_backward_ import index_put_impl_backward_
 from flag_gems.ops.index_reduce import (  # noqa: F401
     index_reduce,
@@ -1837,8 +1843,10 @@ from flag_gems.ops.threshold_ import threshold_
 from flag_gems.ops.tile import tile
 from flag_gems.ops.to import to_copy
 from flag_gems.ops.to_dense_backward import to_dense_backward
+from flag_gems.ops.to_sparse_backward import to_sparse_backward
 from flag_gems.ops.to_sparse_semi_structured import to_sparse_semi_structured
 from flag_gems.ops.topk import topk
+from flag_gems.ops.topk_backward import topk_backward
 from flag_gems.ops.topk_w8a16_fp8 import topk_w8a16_fp8  # noqa: F401
 from flag_gems.ops.trace import trace
 from flag_gems.ops.trace_backward import trace_backward
@@ -2590,6 +2598,7 @@ __all__ = [
     "column_stack",
     "column_stack_out",
     "combinations",
+    "complex_backward",
     "concat",
     "concatenate",
     "conj",
@@ -2941,11 +2950,13 @@ __all__ = [
     "index_add_backward",
     "index_copy",
     "index_copy_",
+    "index_copy_backward",
     "index_fill",
     "index_fill_",
     "index_fill_backward",
     "index_put",
     "index_put_",
+    "index_put_backward",
     "index_put_impl_backward_",
     "index_reduce",
     "index_reduce_",
@@ -3707,8 +3718,10 @@ __all__ = [
     "tile",
     "to_copy",
     "to_dense_backward",
+    "to_sparse_backward",
     "to_sparse_semi_structured",
     "topk",
+    "topk_backward",
     "topk_w8a16_fp8",
     "trace",
     "trace_backward",
