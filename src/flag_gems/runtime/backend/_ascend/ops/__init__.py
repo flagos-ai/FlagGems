@@ -83,6 +83,7 @@ from .batch_norm_backward_elemt import batch_norm_backward_elemt
 from .beam_search_score_ import beam_search_score_
 from .bilinear import bilinear
 from .binary_cross_entropy_with_logits import binary_cross_entropy_with_logits
+from .bitwise_and_tensor import bitwise_and_tensor
 from .bitwise_or_scalar import bitwise_or_scalar
 from .bitwise_or_scalar_ import bitwise_or_scalar_
 from .bitwise_or_tensor import bitwise_or_tensor
@@ -271,6 +272,7 @@ from .greater_equal import greater_equal
 from .greater_equal_ import greater_equal_
 from .greater_out import greater_out
 from .greater_scalar import greater_scalar
+from .greater_scalar_out import greater_scalar_out
 from .grid_sampler_2d import grid_sampler_2d
 from .grouped_gemm_w8a8 import grouped_gemm_w8a8
 from .grouped_matmul import grouped_matmul
@@ -324,6 +326,7 @@ from .lerp_tensor import lerp_tensor
 from .less_ import less_
 from .less_equal import less_equal
 from .less_equal_ import less_equal_
+from .less_equal_scalar import less_equal_scalar
 from .less_equal_scalar_ import less_equal_scalar_
 from .less_scalar_ import less_scalar_
 from .linalg_cholesky import linalg_cholesky
@@ -638,6 +641,7 @@ __all__ = [
     "beam_search_score_",
     "bilinear",
     "binary_cross_entropy_with_logits",
+    "bitwise_and_tensor",
     "bitwise_or_scalar",
     "bitwise_or_scalar_",
     "bitwise_or_tensor",
@@ -828,6 +832,7 @@ __all__ = [
     "greater_equal_",
     "greater_out",
     "greater_scalar",
+    "greater_scalar_out",
     "grid_sampler_2d",
     "group_norm",
     "group_norm_backward",
@@ -889,6 +894,7 @@ __all__ = [
     "less_",
     "less_equal",
     "less_equal_",
+    "less_equal_scalar",
     "less_equal_scalar_",
     "less_scalar_",
     "linalg_cholesky",

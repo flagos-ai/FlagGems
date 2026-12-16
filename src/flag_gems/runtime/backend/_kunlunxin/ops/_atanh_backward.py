@@ -18,8 +18,6 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 from torch.autograd.graph import increment_version
 
-from flag_gems.utils._atanh_autograd import check_inplace
-
 _MAXDIM = 8
 
 _BIG_BLOCK = 4096
@@ -121,6 +119,30 @@ def _atanh_bwd_mul_strided(
     g_ptr,
     y_ptr,
     n,
+    d0,
+    d1,
+    d2,
+    d3,
+    d4,
+    d5,
+    d6,
+    d7,
+    n0,
+    n1,
+    n2,
+    n3,
+    n4,
+    n5,
+    n6,
+    n7,
+    t0,
+    t1,
+    t2,
+    t3,
+    t4,
+    t5,
+    t6,
+    t7,
     e0,
     e1,
     e2,
@@ -145,12 +167,41 @@ def _atanh_bwd_mul_strided(
     u5,
     u6,
     u7,
-    NDIM: tl.constexpr,
+    NDIM_I: tl.constexpr,
+    NDIM_G: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0)
     i = pid * BLOCK + tl.arange(0, BLOCK)
     mask = i < n
+    ioff = _lin_off(
+        i,
+        d0,
+        d1,
+        d2,
+        d3,
+        d4,
+        d5,
+        d6,
+        d7,
+        n0,
+        n1,
+        n2,
+        n3,
+        n4,
+        n5,
+        n6,
+        n7,
+        t0,
+        t1,
+        t2,
+        t3,
+        t4,
+        t5,
+        t6,
+        t7,
+        NDIM_I,
+    )
     goff = _lin_off(
         i,
         e0,
@@ -177,9 +228,9 @@ def _atanh_bwd_mul_strided(
         u5,
         u6,
         u7,
-        NDIM,
+        NDIM_G,
     )
-    inv = tl.load(inv_ptr + i, mask=mask, other=0.0)
+    inv = tl.load(inv_ptr + ioff, mask=mask, other=0.0)
     g = tl.load(g_ptr + goff, mask=mask, other=0.0)
     r = g.to(tl.float32) * inv
     tl.store(y_ptr + i, r.to(y_ptr.dtype.element_ty), mask=mask)
@@ -669,12 +720,21 @@ def _atanh_forward_inplace(x):
     return inv
 
 
-def _atanh_backward_mul_gstrided(inv, g):
+def _atanh_backward_mul_strided(inv, g):
     out = torch.empty(g.shape, dtype=g.dtype, device=g.device)
     n = out.numel()
-    ndim, gtri = _layout(g)
-    kw = _kw(gtri, "e", "m", "u")
-    kw.update({"NDIM": ndim, "BLOCK": _SBLOCK, "num_warps": _SWARPS})
+    ndim_i, itri = _layout(inv)
+    ndim_g, gtri = _layout(g)
+    kw = _kw(itri, "d", "n", "t")
+    kw.update(_kw(gtri, "e", "m", "u"))
+    kw.update(
+        {
+            "NDIM_I": ndim_i,
+            "NDIM_G": ndim_g,
+            "BLOCK": _SBLOCK,
+            "num_warps": _SWARPS,
+        }
+    )
     _atanh_bwd_mul_strided[(max(1, triton.cdiv(n, _SBLOCK)),)](inv, g, out, n, **kw)
     return out
 
@@ -693,7 +753,7 @@ class _AtanhFn(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out):
         x, inv = ctx.saved_tensors
-        if inv is not None and grad_out.is_contiguous():
+        if inv is not None and inv.is_contiguous() and grad_out.is_contiguous():
             return _atanh_backward_mul(inv, grad_out)
         return _atanh_backward(x, grad_out)
 
@@ -712,9 +772,25 @@ class _AtanhInplaceFn(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad_out):
         inv = ctx.saved_tensors[0]
-        if grad_out.is_contiguous():
+        if inv.is_contiguous() and grad_out.is_contiguous():
             return _atanh_backward_mul(inv, grad_out)
-        return _atanh_backward_mul_gstrided(inv, grad_out)
+        return _atanh_backward_mul_strided(inv, grad_out)
+
+
+def check_inplace(x):
+    if torch.is_grad_enabled() and x.requires_grad:
+        if x.is_leaf:
+            raise RuntimeError(
+                "a leaf Variable that requires grad is being used in an in-place operation."
+            )
+        if x._base is not None and x._base.is_leaf and x._base.requires_grad:
+            raise RuntimeError(
+                "a view of a leaf Variable that requires grad is being used in an in-place operation."
+            )
+    if any((size > 1 and stride == 0 for (size, stride) in zip(x.shape, x.stride()))):
+        raise RuntimeError(
+            "unsupported operation: more than one element of the written-to tensor refers to a single memory location"
+        )
 
 
 def run_inplace(x, forward):
