@@ -34,7 +34,7 @@ def accumulate_atol(dtype):
 
 
 def gen_input(shape, dtype, device):
-    return torch.randn(shape, dtype=dtype, device=device, requires_grad=False)
+    return utils.randn(shape, dtype=dtype, device=device, requires_grad=False)
 
 
 def gen_index_and_source(inp, dtype, device, accumulate, count=None):
@@ -50,7 +50,7 @@ def gen_index_and_source(inp, dtype, device, accumulate, count=None):
     replace = bool(accumulate)
     index = np.random.choice(np.arange(numel), size=count, replace=replace)
     index = torch.tensor(index, dtype=torch.int64, device=device)
-    source = torch.randn(count, dtype=dtype, device=device, requires_grad=False)
+    source = utils.randn(count, dtype=dtype, device=device, requires_grad=False)
     return index, source
 
 
@@ -260,10 +260,7 @@ def _gen_typed(shape, dtype, device):
     if dtype.is_complex:
         if flag_gems.vendor_name == "kunlunxin" and dtype == torch.complex128:
             pytest.skip("Kunlunxin target storage does not retain complex128 dtype")
-        factory_device = "cpu" if flag_gems.vendor_name == "kunlunxin" else device
-        real = torch.randn(shape, device=factory_device)
-        imag = torch.randn(shape, device=factory_device)
-        return (real + 1j * imag).to(dtype).to(device)
+        return utils.randn(shape, dtype=dtype, device=device)
     if dtype.is_floating_point:
         return torch.randn(shape, dtype=dtype, device=device)
     info = torch.iinfo(dtype)
