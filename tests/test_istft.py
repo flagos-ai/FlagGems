@@ -29,6 +29,9 @@ FLOAT_DTYPES = [
     torch.float32,
     pytest.param(torch.float64, marks=_SKIP_FP64),
 ]
+if flag_gems.vendor_name == "iluvatar":
+    # ixFFT (corex) rejects Half transforms.
+    FLOAT_DTYPES = [d for d in FLOAT_DTYPES if d is not torch.float16]
 
 # torch computes the fp16/complex32 inverse transform in half precision, and
 # the Triton overlap-add/envelope buffers are fp16 as well. Four hann frames
