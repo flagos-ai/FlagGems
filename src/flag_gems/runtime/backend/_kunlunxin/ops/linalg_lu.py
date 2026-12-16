@@ -62,7 +62,21 @@ _B8 = 8
 
 
 @triton.jit(do_not_specialize=["K0"])
-def _panel_kernel(W, LRAW, PR, ACTIVE, POS, K0, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, PN: tl.constexpr, KL: tl.constexpr, Kpad: tl.constexpr, BM: tl.constexpr):
+def _panel_kernel(
+    W,
+    LRAW,
+    PR,
+    ACTIVE,
+    POS,
+    K0,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    PN: tl.constexpr,
+    KL: tl.constexpr,
+    Kpad: tl.constexpr,
+    BM: tl.constexpr,
+):
     pid = tl.program_id(0)
     baseW = pid * M * PN
     baseL = pid * M * KL
@@ -155,8 +169,23 @@ def _panel_kernel(W, LRAW, PR, ACTIVE, POS, K0, M: tl.constexpr, N: tl.constexpr
     tl.store(POS + baseA + rows, pos_vec, mask=rmask)
     tl.store(PR + basePR + rows, pr_vec, mask=rmask)
 
+
 @triton.jit(do_not_specialize=["K0"])
-def _panel_g_kernel(W, LRAW, PR, ACTIVE, POS, K0, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, PN: tl.constexpr, KL: tl.constexpr, Kpad: tl.constexpr, G: tl.constexpr):
+def _panel_g_kernel(
+    W,
+    LRAW,
+    PR,
+    ACTIVE,
+    POS,
+    K0,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    PN: tl.constexpr,
+    KL: tl.constexpr,
+    Kpad: tl.constexpr,
+    G: tl.constexpr,
+):
     pid = tl.program_id(0)
     gidx = pid * G + tl.arange(0, G)
     rows = tl.arange(0, M)
@@ -246,8 +275,23 @@ def _panel_g_kernel(W, LRAW, PR, ACTIVE, POS, K0, M: tl.constexpr, N: tl.constex
     tl.store(POS + baseA, pos_vec)
     tl.store(PR + baseA, pr_vec)
 
+
 @triton.jit(do_not_specialize=["K0"])
-def _solve_kernel(W, LRAW, PR, UWORK, K0, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, PN: tl.constexpr, KL: tl.constexpr, Kpad: tl.constexpr, BLK: tl.constexpr, NTOT: tl.constexpr):
+def _solve_kernel(
+    W,
+    LRAW,
+    PR,
+    UWORK,
+    K0,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    PN: tl.constexpr,
+    KL: tl.constexpr,
+    Kpad: tl.constexpr,
+    BLK: tl.constexpr,
+    NTOT: tl.constexpr,
+):
     pid = tl.program_id(0)
     idx = pid * BLK + tl.arange(0, BLK)
     valid = idx < NTOT
@@ -281,8 +325,21 @@ def _solve_kernel(W, LRAW, PR, UWORK, K0, M: tl.constexpr, N: tl.constexpr, K: t
     tl.store(UWORK + baseU + (K0 + 2) * PN + col, u2, mask=cm)
     tl.store(UWORK + baseU + (K0 + 3) * PN + col, u3, mask=cm)
 
+
 @triton.jit(do_not_specialize=["K0"])
-def _solve1_kernel(W, LRAW, PR, UWORK, K0, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, PN: tl.constexpr, KL: tl.constexpr, Kpad: tl.constexpr):
+def _solve1_kernel(
+    W,
+    LRAW,
+    PR,
+    UWORK,
+    K0,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    PN: tl.constexpr,
+    KL: tl.constexpr,
+    Kpad: tl.constexpr,
+):
     g = tl.program_id(0)
     cols = tl.arange(0, N)
     cm = cols < N
@@ -313,8 +370,25 @@ def _solve1_kernel(W, LRAW, PR, UWORK, K0, M: tl.constexpr, N: tl.constexpr, K: 
     tl.store(UWORK + baseU + (K0 + 2) * PN + cols, u2, mask=cm)
     tl.store(UWORK + baseU + (K0 + 3) * PN + cols, u3, mask=cm)
 
+
 @triton.jit(do_not_specialize=["K0"])
-def _update_kernel(W, LRAW, UWORK, ACTIVE, K0, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, PN: tl.constexpr, KL: tl.constexpr, Kpad: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, PADK: tl.constexpr, B: tl.constexpr):
+def _update_kernel(
+    W,
+    LRAW,
+    UWORK,
+    ACTIVE,
+    K0,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    PN: tl.constexpr,
+    KL: tl.constexpr,
+    Kpad: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    PADK: tl.constexpr,
+    B: tl.constexpr,
+):
     pid_b = tl.program_id(0)
     pid_r = tl.program_id(1)
     pid_c = tl.program_id(2)
@@ -327,13 +401,26 @@ def _update_kernel(W, LRAW, UWORK, ACTIVE, K0, M: tl.constexpr, N: tl.constexpr,
     baseA = pid_b * M
     rmask = rows < M
     cmask = cols < PN
-    L = tl.load(LRAW + baseL + rows[:, None] * KL + (K0 + lk)[None, :], mask=rmask[:, None] & (lk[None, :] < PADK))
-    U = tl.load(UWORK + baseU + (K0 + lk)[:, None] * PN + cols[None, :], mask=(lk[:, None] < PADK) & cmask[None, :])
-    cur = tl.load(W + baseW + rows[:, None] * PN + cols[None, :], mask=rmask[:, None] & cmask[None, :])
+    L = tl.load(
+        LRAW + baseL + rows[:, None] * KL + (K0 + lk)[None, :],
+        mask=rmask[:, None] & (lk[None, :] < PADK),
+    )
+    U = tl.load(
+        UWORK + baseU + (K0 + lk)[:, None] * PN + cols[None, :],
+        mask=(lk[:, None] < PADK) & cmask[None, :],
+    )
+    cur = tl.load(
+        W + baseW + rows[:, None] * PN + cols[None, :],
+        mask=rmask[:, None] & cmask[None, :],
+    )
     act = tl.load(ACTIVE + baseA + rows, mask=rmask)
     upd = tl.dot(L, U, input_precision="ieee")
     out = cur - act[:, None] * upd
-    tl.store(W + baseW + rows[:, None] * PN + cols[None, :], out, mask=rmask[:, None] & cmask[None, :])
+    tl.store(
+        W + baseW + rows[:, None] * PN + cols[None, :],
+        out,
+        mask=rmask[:, None] & cmask[None, :],
+    )
 
 
 @triton.jit
@@ -344,8 +431,11 @@ def _init_meta_kernel(ACTIVE, POS, M: tl.constexpr, BM: tl.constexpr):
     tl.store(ACTIVE + pid * M + rows, tl.full((BM,), 1.0, tl.float32), mask=rm)
     tl.store(POS + pid * M + rows, tl.full((BM,), -1.0, tl.float32), mask=rm)
 
+
 @triton.jit
-def _init_copy_kernel(A, W, M: tl.constexpr, N: tl.constexpr, PN: tl.constexpr, TR: tl.constexpr):
+def _init_copy_kernel(
+    A, W, M: tl.constexpr, N: tl.constexpr, PN: tl.constexpr, TR: tl.constexpr
+):
     pid = tl.program_id(0)
     pid_r = tl.program_id(1)
     TILE: tl.constexpr = TR * N
@@ -359,7 +449,20 @@ def _init_copy_kernel(A, W, M: tl.constexpr, N: tl.constexpr, PN: tl.constexpr, 
 
 
 @triton.jit(do_not_specialize=["K0"])
-def _panel8_kernel(W, LRAW, PR, ACTIVE, POS, K0, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, PN: tl.constexpr, KL: tl.constexpr, Kpad: tl.constexpr):
+def _panel8_kernel(
+    W,
+    LRAW,
+    PR,
+    ACTIVE,
+    POS,
+    K0,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    PN: tl.constexpr,
+    KL: tl.constexpr,
+    Kpad: tl.constexpr,
+):
     pid = tl.program_id(0)
     baseW = pid * M * PN
     baseL = pid * M * KL
@@ -559,8 +662,23 @@ def _panel8_kernel(W, LRAW, PR, ACTIVE, POS, K0, M: tl.constexpr, N: tl.constexp
     tl.store(POS + baseA + rows, pos_vec)
     tl.store(PR + basePR + rows, pr_vec)
 
+
 @triton.jit(do_not_specialize=["K0"])
-def _panel_g8_kernel(W, LRAW, PR, ACTIVE, POS, K0, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, PN: tl.constexpr, KL: tl.constexpr, Kpad: tl.constexpr, G: tl.constexpr):
+def _panel_g8_kernel(
+    W,
+    LRAW,
+    PR,
+    ACTIVE,
+    POS,
+    K0,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    PN: tl.constexpr,
+    KL: tl.constexpr,
+    Kpad: tl.constexpr,
+    G: tl.constexpr,
+):
     pid = tl.program_id(0)
     gidx = pid * G + tl.arange(0, G)
     rows = tl.arange(0, M)
@@ -758,8 +876,23 @@ def _panel_g8_kernel(W, LRAW, PR, ACTIVE, POS, K0, M: tl.constexpr, N: tl.conste
     tl.store(POS + baseA, pos_vec)
     tl.store(PR + baseA, pr_vec)
 
+
 @triton.jit(do_not_specialize=["K0"])
-def _solve8_kernel(W, LRAW, PR, UWORK, K0, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, PN: tl.constexpr, KL: tl.constexpr, Kpad: tl.constexpr, BLK: tl.constexpr, NTOT: tl.constexpr):
+def _solve8_kernel(
+    W,
+    LRAW,
+    PR,
+    UWORK,
+    K0,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    PN: tl.constexpr,
+    KL: tl.constexpr,
+    Kpad: tl.constexpr,
+    BLK: tl.constexpr,
+    NTOT: tl.constexpr,
+):
     pid = tl.program_id(0)
     idx = pid * BLK + tl.arange(0, BLK)
     valid = idx < NTOT
@@ -831,8 +964,21 @@ def _solve8_kernel(W, LRAW, PR, UWORK, K0, M: tl.constexpr, N: tl.constexpr, K: 
     tl.store(UWORK + baseU + (K0 + 6) * PN + col, u6, mask=cm)
     tl.store(UWORK + baseU + (K0 + 7) * PN + col, u7, mask=cm)
 
+
 @triton.jit(do_not_specialize=["K0"])
-def _solve1_8_kernel(W, LRAW, PR, UWORK, K0, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, PN: tl.constexpr, KL: tl.constexpr, Kpad: tl.constexpr):
+def _solve1_8_kernel(
+    W,
+    LRAW,
+    PR,
+    UWORK,
+    K0,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    PN: tl.constexpr,
+    KL: tl.constexpr,
+    Kpad: tl.constexpr,
+):
     g = tl.program_id(0)
     cols = tl.arange(0, N)
     cm = cols < N
@@ -901,8 +1047,18 @@ def _solve1_8_kernel(W, LRAW, PR, UWORK, K0, M: tl.constexpr, N: tl.constexpr, K
     tl.store(UWORK + baseU + (K0 + 6) * PN + cols, u6, mask=cm)
     tl.store(UWORK + baseU + (K0 + 7) * PN + cols, u7, mask=cm)
 
+
 @triton.jit
-def _unpack_l_kernel(LRAW, L, PR, M: tl.constexpr, K: tl.constexpr, KL: tl.constexpr, BLK: tl.constexpr, NTOT: tl.constexpr):
+def _unpack_l_kernel(
+    LRAW,
+    L,
+    PR,
+    M: tl.constexpr,
+    K: tl.constexpr,
+    KL: tl.constexpr,
+    BLK: tl.constexpr,
+    NTOT: tl.constexpr,
+):
     pid = tl.program_id(0)
     pid_b = tl.program_id(1)
     idx = pid_b * BLK + tl.arange(0, BLK)
@@ -914,8 +1070,11 @@ def _unpack_l_kernel(LRAW, L, PR, M: tl.constexpr, K: tl.constexpr, KL: tl.const
     lv = tl.where(col == p, 1.0, lv)
     tl.store(L + pid * M * K + idx, lv, mask=valid)
 
+
 @triton.jit
-def _unpack_l_row_kernel(LRAW, L, POS2, M: tl.constexpr, K: tl.constexpr, KL: tl.constexpr):
+def _unpack_l_row_kernel(
+    LRAW, L, POS2, M: tl.constexpr, K: tl.constexpr, KL: tl.constexpr
+):
     pid = tl.program_id(0)
     r = tl.program_id(1)
     cols = tl.arange(0, K)
@@ -926,8 +1085,22 @@ def _unpack_l_row_kernel(LRAW, L, POS2, M: tl.constexpr, K: tl.constexpr, KL: tl
     lv = tl.where(cols.to(tl.float32) == pf, 1.0, lv)
     tl.store(L + pid * M * K + pos.to(tl.int32) * K + cols, lv, mask=cm)
 
+
 @triton.jit
-def _unpack_u_kernel(W, UWORK, U, PR, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, PN: tl.constexpr, Kpad: tl.constexpr, PE: tl.constexpr, BLK: tl.constexpr, NTOT: tl.constexpr):
+def _unpack_u_kernel(
+    W,
+    UWORK,
+    U,
+    PR,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    PN: tl.constexpr,
+    Kpad: tl.constexpr,
+    PE: tl.constexpr,
+    BLK: tl.constexpr,
+    NTOT: tl.constexpr,
+):
     pid = tl.program_id(0)
     pid_b = tl.program_id(1)
     idx = pid_b * BLK + tl.arange(0, BLK)
@@ -951,6 +1124,7 @@ def _scan_init_kernel(POS, F, M: tl.constexpr):
     pos = tl.load(POS + pid * M + rows, mask=rm)
     tl.store(F + pid * M + rows, tl.where(pos < 0.0, 1.0, 0.0), mask=rm)
 
+
 @triton.jit
 def _scan_step_kernel(F, F2, M: tl.constexpr, SHIFT: tl.constexpr):
     pid = tl.program_id(0)
@@ -962,6 +1136,7 @@ def _scan_step_kernel(F, F2, M: tl.constexpr, SHIFT: tl.constexpr):
     p = tl.where(rows >= SHIFT, p, 0.0)
     tl.store(F2 + pid * M + rows, v + p, mask=rm)
 
+
 @triton.jit
 def _scan_fin_kernel(POS, POS2, F, M: tl.constexpr, K: tl.constexpr):
     pid = tl.program_id(0)
@@ -971,6 +1146,7 @@ def _scan_fin_kernel(POS, POS2, F, M: tl.constexpr, K: tl.constexpr):
     f = tl.load(F + pid * M + rows, mask=rm)
     newp = tl.where(pos < 0.0, K + (f - 1.0), pos)
     tl.store(POS2 + pid * M + rows, newp, mask=rm)
+
 
 @triton.jit
 def _p_direct_kernel(P, POS2, M: tl.constexpr, BLK: tl.constexpr, NTOT: tl.constexpr):
@@ -983,6 +1159,7 @@ def _p_direct_kernel(P, POS2, M: tl.constexpr, BLK: tl.constexpr, NTOT: tl.const
     pos = tl.load(POS2 + pid * M + row, mask=valid, other=0).to(tl.int32)
     v = tl.where(col == pos, 1.0, 0.0)
     tl.store(P + pid * M * M + idx, v, mask=valid)
+
 
 _RUNNERS = {}
 _RUNNER_LIMIT = 2048
@@ -1020,7 +1197,13 @@ def _get_runner(fn, sample_args, ckw, num_warps):
     tsig = _tensor_sig(sample_args)
     if not all(s[2] for s in tsig):
         return None
-    key = (id(fn), num_warps, _scalar_sig(sample_args), tsig, tuple(sorted(ckw.items())))
+    key = (
+        id(fn),
+        num_warps,
+        _scalar_sig(sample_args),
+        tsig,
+        tuple(sorted(ckw.items())),
+    )
     ent = _RUNNERS.get(key)
     if ent is not None:
         return ent
@@ -1133,8 +1316,14 @@ def _linalg_lu_fast(x, P, L, U):
             ntot_s = batch * n
             blk_s = min(512, _np2(ntot_s))
             solve_ckw = dict(
-                M=m, N=n, K=k, PN=PN, KL=KL, Kpad=Kpad,
-                BLK=blk_s, NTOT=ntot_s,
+                M=m,
+                N=n,
+                K=k,
+                PN=PN,
+                KL=KL,
+                Kpad=Kpad,
+                BLK=blk_s,
+                NTOT=ntot_s,
             )
             solve_ent = _get_runner(
                 _solve8_kernel, [W, LRAW, PR, UWORK, 0], solve_ckw, 4
@@ -1172,8 +1361,14 @@ def _linalg_lu_fast(x, P, L, U):
             ntot_s = batch * n
             blk_s = min(512, _np2(ntot_s))
             solve_ckw = dict(
-                M=m, N=n, K=k, PN=PN, KL=KL, Kpad=Kpad,
-                BLK=blk_s, NTOT=ntot_s,
+                M=m,
+                N=n,
+                K=k,
+                PN=PN,
+                KL=KL,
+                Kpad=Kpad,
+                BLK=blk_s,
+                NTOT=ntot_s,
             )
             solve_ent = _get_runner(
                 _solve_kernel, [W, LRAW, PR, UWORK, 0], solve_ckw, 4
@@ -1182,9 +1377,7 @@ def _linalg_lu_fast(x, P, L, U):
     upd_ckw = dict(
         M=m, N=n, K=k, PN=PN, KL=KL, Kpad=Kpad, BM=BMu, BN=BNu, PADK=PADK, B=B
     )
-    upd_ent = _get_runner(
-        _update_kernel, [W, LRAW, UWORK, ACTIVE, 0], upd_ckw, 4
-    )
+    upd_ent = _get_runner(_update_kernel, [W, LRAW, UWORK, ACTIVE, 0], upd_ckw, 4)
     for k0 in range(0, k, B):
         go(panel_fn, panel_ent, panel_grid, [W, LRAW, PR, ACTIVE, POS, k0], ckw)
         trail = k0 + B
