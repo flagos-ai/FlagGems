@@ -112,14 +112,14 @@ def test_sinc_spec_fp8(shape, dtype, value_range):
     # kernel, so the reference is the fp32 upcast compared at fp8 resolution.
     _, low, high = value_range
     inp = spec_float_input(dtype, shape, low, high, pin_zero=True)
+    ref_inp = utils.to_reference(inp)
     res_out = flag_gems.sinc(inp)
-    ref_out = torch.sinc(inp.float()).to(dtype)
+    ref_out = torch.sinc(ref_inp.float()).to(dtype)
 
-    torch.testing.assert_close(
-        res_out.float(),
-        ref_out.float(),
-        rtol=torch.finfo(dtype).eps,
-        atol=1e-4,
+    utils.gems_assert_close(
+        res_out,
+        ref_out,
+        dtype,
         equal_nan=True,
     )
 

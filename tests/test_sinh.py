@@ -143,14 +143,14 @@ def test_sinh_spec_fp8(shape, dtype, value_range):
     if value_range[0] in ("[0,max]", "[min,0]"):
         return
     inp = spec_float_input(dtype, shape, low, high)
+    ref_inp = utils.to_reference(inp)
     res_out = flag_gems.sinh(inp)
-    ref_out = torch.sinh(inp.float()).to(dtype)
+    ref_out = torch.sinh(ref_inp.float()).to(dtype)
 
-    torch.testing.assert_close(
-        res_out.float(),
-        ref_out.float(),
-        rtol=torch.finfo(dtype).eps,
-        atol=1e-4,
+    utils.gems_assert_close(
+        res_out,
+        ref_out,
+        dtype,
         equal_nan=True,
     )
 
