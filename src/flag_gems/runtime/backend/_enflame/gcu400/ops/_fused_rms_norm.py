@@ -191,7 +191,7 @@ def _fused_rms_norm_forward(x, normalized_shape, weight=None, eps=1e-5):
     Returns:
         tuple: (output, inv_rms) where inv_rms is 1/sqrt(mean(x^2) + eps)
     """
-    logger.debug("GEMS_ENFLAME _FUSED_RMS_NORM_FORWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 _FUSED_RMS_NORM_FORWARD")
     dim = x.ndim - len(normalized_shape)
     M = math.prod(x.shape[:dim])
     N = math.prod(normalized_shape)
@@ -566,7 +566,7 @@ def _fused_rms_norm_backward(
         when not requested by ``output_mask`` (``dw`` is also ``None`` when
         ``weight`` is ``None``).
     """
-    logger.debug("GEMS_ENFLAME _FUSED_RMS_NORM_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 _FUSED_RMS_NORM_BACKWARD")
 
     if len(output_mask) != 2:
         raise ValueError("output_mask must contain two booleans")
@@ -751,7 +751,7 @@ def _fused_rms_norm(x, normalized_shape, weight=None, eps=1e-5):
             - inv_rms: Inverse RMS tensor of shape (M,) where
               M = prod(x.shape[:-len(normalized_shape)])
     """
-    logger.debug("GEMS_ENFLAME _FUSED_RMS_NORM")
+    logger.debug("GEMS_ENFLAME_GCU400 _FUSED_RMS_NORM")
     assert x.dtype in (
         torch.float16,
         torch.bfloat16,

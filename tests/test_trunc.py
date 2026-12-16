@@ -165,3 +165,182 @@ def test_trunc_empty(dtype):
     assert res_out.shape == (0,)
     assert res_out.dtype == dtype
     utils.gems_assert_equal(res_out, ref_out)
+
+
+# ---------------------------------------------------------------------------
+# Extended coverage: value-range grid x shape x dtype, scalar params, broadcast.
+# ---------------------------------------------------------------------------
+
+# Five value ranges per the coverage spec, over [-1, 1] plus the dtype edges.
+TRUNC_VALUE_RANGES = [
+    ("[-1,1]", -1.0, 1.0),
+    ("[0,1]", 0.0, 1.0),
+    ("[-1,0]", -1.0, 0.0),
+    ("[0,max]", 0.0, None),
+    ("[min,0]", None, 0.0),
+]
+
+
+def _make_trunc_input(shape, dtype, lo, hi):
+    """Build a float tensor in [lo, hi] on the active device (None = dtype edge)."""
+    if lo is None or hi is None:
+        info = torch.finfo(dtype)
+        lo = info.min if lo is None else lo
+        hi = info.max if hi is None else hi
+    return torch.empty(shape, dtype=dtype, device=flag_gems.device).uniform_(lo, hi)
+
+
+@pytest.mark.trunc
+@pytest.mark.parametrize("rng", TRUNC_VALUE_RANGES, ids=lambda r: r[0])
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_trunc_value_ranges(shape, rng, dtype):
+    _, lo, hi = rng
+    inp = _make_trunc_input(shape, dtype, lo, hi)
+
+    ref_out = torch.trunc(utils.to_reference(inp))
+    res_out = flag_gems.trunc(inp)
+
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.trunc_
+@pytest.mark.parametrize("rng", TRUNC_VALUE_RANGES, ids=lambda r: r[0])
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_trunc__value_ranges(shape, rng, dtype):
+    _, lo, hi = rng
+    inp = _make_trunc_input(shape, dtype, lo, hi)
+    ref_inp = utils.to_reference(inp.clone())
+
+    ref_out = ref_inp.trunc_()
+    res_out = flag_gems.trunc_(inp)
+
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.trunc
+@pytest.mark.parametrize("rng", TRUNC_VALUE_RANGES, ids=lambda r: r[0])
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
+def test_trunc_value_ranges_byte(shape, rng, dtype):
+    # Integer trunc is the identity, but the kernel's fp32 round-trip must not
+    # perturb values at the int8/uint8 edges; the grid spans each dtype's own
+    # representable range (the float ranges above don't map onto uint8).
+    info = torch.iinfo(dtype)
+    lo = int(info.min) if rng[1] is None else int(rng[1] * info.max)
+    hi = int(info.max) if rng[2] is None else int(rng[2] * info.max)
+    lo, hi = max(lo, int(info.min)), min(hi, int(info.max))
+    if lo >= hi:
+        lo, hi = int(info.min), int(info.max)
+    inp = (
+        torch.randint(lo, hi + 1, shape, dtype=torch.int32, device="cpu")
+        .to(dtype)
+        .to(flag_gems.device)
+    )
+
+    ref_out = torch.trunc(utils.to_reference(inp))
+    res_out = flag_gems.trunc(inp)
+
+    assert res_out.dtype == dtype
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.trunc
+@pytest.mark.parametrize("rng", TRUNC_VALUE_RANGES, ids=lambda r: r[0])
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
+def test_trunc_value_ranges_fp8(shape, rng, dtype):
+    # ATen trunc is not implemented for float8; the reference runs through fp32.
+    info = torch.finfo(dtype)
+    lo = -1.0 if rng[1] is None else rng[1]
+    hi = info.max if rng[2] is None else rng[2]
+    hi = min(hi, 4.0)  # keep the fp32->fp8 cast lossless
+    if lo >= hi:
+        lo, hi = -1.0, 1.0
+    inp = (
+        torch.empty(shape, dtype=torch.float32, device=flag_gems.device)
+        .uniform_(lo, hi)
+        .to(dtype)
+    )
+
+    ref_out = torch.trunc(inp.cpu().float()).to(dtype)
+    res_out = flag_gems.trunc(inp)
+
+    utils.gems_assert_equal(res_out.view(torch.uint8), ref_out.view(torch.uint8))
+
+
+# Scalar-param sweep: values that exercise the truncation boundary per dtype.
+TRUNC_PARAMS = [
+    True,
+    False,
+    0,
+    1,
+    -1,
+    255,
+    -255,
+    2**15 - 1,
+    -(2**15),
+    0.0,
+    -0.0,
+    0.5,
+    -0.5,
+    1.0,
+    -1.0,
+    1.5,
+    -1.5,
+    float("inf"),
+    float("-inf"),
+    float("nan"),
+]
+
+
+@pytest.mark.trunc
+@pytest.mark.parametrize("val", TRUNC_PARAMS)
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_trunc_params(shape, val, dtype):
+    inp = torch.full(shape, float(val), dtype=dtype, device=flag_gems.device)
+
+    ref_out = torch.trunc(utils.to_reference(inp))
+    res_out = flag_gems.trunc(inp)
+
+    utils.gems_assert_equal(res_out, ref_out, equal_nan=True)
+
+
+@pytest.mark.trunc
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_trunc_dtype_extremes(dtype):
+    """The dtype's own min/max/tiny values must survive the fp32 round-trip."""
+    info = torch.finfo(dtype)
+    values = [info.min, info.max, info.tiny, -info.tiny, info.smallest_normal]
+    inp = torch.tensor(values, dtype=dtype, device=flag_gems.device)
+
+    ref_out = torch.trunc(utils.to_reference(inp))
+    res_out = flag_gems.trunc(inp)
+
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+# Broadcast shapes: stride-0 expanded views against the 4D base.
+TRUNC_BROADCAST_CASES = [
+    ((16, 128, 64, 60), (60,)),
+    ((16, 128, 64, 60), (1, 60)),
+    ((16, 128, 64, 60), (1, 1, 64, 60)),
+    ((16, 128, 64, 60), (16, 1, 1, 1)),
+]
+
+
+@pytest.mark.trunc
+@pytest.mark.parametrize("shapes", TRUNC_BROADCAST_CASES, ids=lambda c: str(c))
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_trunc_broadcast(shapes, dtype):
+    # Unary op, so "broadcast" means feeding a stride-0 expanded view.
+    shape, other_shape = shapes
+    inp = torch.randn(other_shape, dtype=dtype, device=flag_gems.device)
+    expanded = inp.expand(shape)
+
+    ref_out = torch.trunc(utils.to_reference(expanded))
+    res_out = flag_gems.trunc(expanded)
+
+    utils.gems_assert_equal(res_out, ref_out)
