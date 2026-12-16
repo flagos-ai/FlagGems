@@ -22,6 +22,7 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import broadcastable_to, libentry, libtuner, tl_extra_shim
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.device_info import get_max_shared_memory
 
 tanh = tl_extra_shim.tanh
 pow = tl_extra_shim.pow
@@ -29,11 +30,48 @@ pow = tl_extra_shim.pow
 logger = logging.getLogger(__name__)
 
 
+def _config_smem_bytes(config, elem_size):
+    bm = config.kwargs["BLOCK_SIZE_M"]
+    bn = config.kwargs["BLOCK_SIZE_N"]
+    bk = config.kwargs["BLOCK_SIZE_K"]
+    return (bm * bk + bk * bn) * elem_size * config.num_stages
+
+
+def _prune_oversized_configs(configs, named_args, **kwargs):
+    """Drop autotune configs whose pipelined tiles cannot fit in shared memory.
+
+    The tuning space is shared across backends, and a 256x128x128 fp32 config
+    at two stages needs 384 KB -- fine on Hopper, but a hard launch failure on
+    the 64 KB devices (Hygon). Removing them before the first launch keeps the
+    tuner from aborting the whole operator on the first oversized candidate.
+    """
+    limit = get_max_shared_memory()
+    if not limit:
+        return configs
+    args = {**named_args, **kwargs}
+    elem_size = 8 if args.get("IS_FP64", False) else 4
+    kept = [c for c in configs if _config_smem_bytes(c, elem_size) <= limit]
+    if kept:
+        return kept
+    # Nothing in the backend's tuning space fits (the shipped space is tuned
+    # for parts with 160-227 KB; an fp64 launch on a 64 KB device needs a
+    # smaller tile than any of them). Synthesize the smallest legal tile rather
+    # than handing the launcher an oversized one and failing on every call.
+    return [
+        triton.Config(
+            {"BLOCK_SIZE_M": 32, "BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 16},
+            num_warps=4,
+            num_stages=1,
+        )
+    ]
+
+
 @libentry()
 @libtuner(
     configs=runtime.get_tuned_config("addmm"),
     key=["M", "N", "K"],
     strategy=["align32", "align32", "align32"],
+    prune_configs_by={"early_config_prune": _prune_oversized_configs},
     warmup=5,
     rep=10,
     flagtune_op_name="addmm",
