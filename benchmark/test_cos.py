@@ -37,10 +37,15 @@ def test_cos_inplace():
 
 
 @pytest.mark.cos_backward
+@pytest.mark.skipif(
+    not getattr(flag_gems.cos, "attaches_autograd", False),
+    reason="cos is a forward-only backend override here; ATen owns the backward",
+)
 def test_cos_backward():
     # ``is_backward=True`` times ``torch.autograd.grad(out, xs, dout)``, so the
     # reference (torch.cos's autograd) and the candidate (flag_gems.cos's
-    # CosFunction) each run their own backward.
+    # CosFunction) each run their own backward. The Triton backward kernel only
+    # exists on the generic path, hence the skip for forward-only overrides.
     bench = base.UnaryPointwiseBenchmark(
         op_name="cos",
         torch_op=torch.cos,

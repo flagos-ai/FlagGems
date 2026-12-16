@@ -20,6 +20,27 @@ import flag_gems
 from . import accuracy_utils as utils
 
 
+def _generic_impl_attaches_autograd():
+    """Whether the resolved ``cos`` is the generic wrapper-owned implementation.
+
+    ``_FULL_CONFIG`` registers an Autograd fallthrough for ``cos`` so that
+    ``torch.cos`` runs ``CosFunction`` (and with it the Triton backward
+    kernel). A backend that only overrides the forward -- ``_kunlunxin``,
+    ``_cambricon``, ``_spacemit``, ``_sunrise``, ``_enflame``, ``_tsingmicro``
+    -- keeps ATen's ``CosBackward0`` instead, so the FlagGems node and kernel
+    assertions below do not describe that path.
+    """
+    return bool(getattr(flag_gems.cos, "attaches_autograd", False))
+
+
+# Assertions that only hold when ``CosFunction`` owns the differentiable path:
+# the ``grad_fn`` is the FlagGems node and the Triton backward kernel launches.
+needs_generic_autograd = pytest.mark.skipif(
+    not _generic_impl_attaches_autograd(),
+    reason="cos is a forward-only backend override here; ATen owns the backward",
+)
+
+
 @pytest.mark.cos
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
@@ -47,6 +68,7 @@ def test_cos_(shape, dtype):
 
 
 @pytest.mark.cos_backward
+@needs_generic_autograd
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_cos_backward(shape, dtype):
@@ -64,6 +86,7 @@ def test_cos_backward(shape, dtype):
 
 
 @pytest.mark.cos_backward
+@needs_generic_autograd
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_cos_backward_expanded_grad(dtype):
     """An expanded upstream gradient is non-contiguous and must not be read linearly."""
@@ -77,6 +100,7 @@ def test_cos_backward_expanded_grad(dtype):
 
 
 @pytest.mark.cos_backward
+@needs_generic_autograd
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_cos_backward_noncontiguous_input(dtype):
     x = torch.randn((7, 13), dtype=dtype, device=flag_gems.device).t().requires_grad_()
@@ -89,6 +113,7 @@ def test_cos_backward_noncontiguous_input(dtype):
 
 
 @pytest.mark.cos_backward
+@needs_generic_autograd
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_cos_backward_broadcast_grad(dtype):
     """A broadcast upstream gradient (1, N) against (M, N) must expand correctly."""
@@ -102,6 +127,7 @@ def test_cos_backward_broadcast_grad(dtype):
 
 
 @pytest.mark.cos_backward
+@needs_generic_autograd
 @pytest.mark.parametrize("shape", [(0,), (4, 0), (2, 0, 3)])
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_cos_backward_empty(shape, dtype):
@@ -142,7 +168,9 @@ def test_cos_backward_fp64_keeps_double_precision():
     assert res.dtype == torch.float64
     # fp64 keeps the full precision, so the gradient agrees with ATen to within
     # a couple of ulps (the reference may be evaluated by a different libm
-    # under --ref cpu, so this is not bit-exact).
+    # under --ref cpu, so this is not bit-exact). Kept as a raw check: the
+    # suite's fp64 resolution (1e-7) is far looser than that and would not see
+    # the eighth-significant-digit difference these values were chosen for.
     torch.testing.assert_close(res.cpu(), ref.cpu(), rtol=1e-14, atol=0)
     # ``16777217`` rounds to ``16777216`` in fp32 and ``-sin`` of that is
     # *positive*, so a silent downcast flips the sign. ATen returns ``-0.10583``.
@@ -171,15 +199,17 @@ def test_cos_backward_large_argument():
 
     # Pin the expected value so a future approximation cannot silently reappear
     # behind a loose tolerance.
-    torch.testing.assert_close(
-        res.cpu(), torch.tensor([0.3499935], dtype=torch.float32), rtol=1e-5, atol=1e-6
+    utils.gems_assert_close(
+        res,
+        torch.tensor([0.3499935], dtype=torch.float32, device=res.device),
+        torch.float32,
     )
     utils.gems_assert_close(res, ref, torch.float32)
 
 
 @pytest.mark.cos_backward
 def test_cos_backward_large_argument_noncontiguous():
-    """Same accuracy check on the non-contiguous path that uses ``_sin_f32``."""
+    """Same accuracy check on the non-contiguous path (the strided kernel)."""
     base = torch.tensor([[1e6, 1e6], [1e6, 1e6]], dtype=torch.float32)
     x = base.to(flag_gems.device).t()
     assert not x.is_contiguous()
@@ -192,16 +222,16 @@ def test_cos_backward_large_argument_noncontiguous():
         torch.cos(ref_x.requires_grad_()), (ref_x,), (ref_grad,)
     )
 
-    torch.testing.assert_close(
-        res.cpu(),
-        torch.full((2, 2), 0.3499935, dtype=torch.float32),
-        rtol=1e-5,
-        atol=1e-6,
+    utils.gems_assert_close(
+        res,
+        torch.full((2, 2), 0.3499935, dtype=torch.float32, device=res.device),
+        torch.float32,
     )
     utils.gems_assert_close(res, ref, torch.float32)
 
 
 @pytest.mark.cos_backward
+@needs_generic_autograd
 def test_cos_backward_large_argument_autograd():
     """End-to-end: ``torch.cos`` under the FlagGems registration, ``x = 1e6``."""
     x = torch.tensor([1e6], dtype=torch.float32, device=flag_gems.device)
@@ -223,13 +253,16 @@ def test_cos_backward_large_argument_autograd():
     finally:
         lib._destroy()
 
-    torch.testing.assert_close(
-        dx.cpu(), torch.tensor([0.3499935], dtype=torch.float32), rtol=1e-5, atol=1e-6
+    utils.gems_assert_close(
+        dx,
+        torch.tensor([0.3499935], dtype=torch.float32, device=dx.device),
+        torch.float32,
     )
     utils.gems_assert_close(dx, ref_dx, torch.float32)
 
 
 @pytest.mark.cos_backward
+@needs_generic_autograd
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_cos_backward_dispatch_uses_gems_kernel(dtype):
     """``torch.cos`` under ``only_enable`` must run the FlagGems backward kernel.
@@ -281,6 +314,7 @@ def test_cos_backward_dispatch_uses_gems_kernel(dtype):
 
 
 @pytest.mark.cos_backward
+@needs_generic_autograd
 def test_cos_backward_keeps_cpu_autograd():
     """Enabling one operator must not strip CPU autograd from unrelated ops.
 
@@ -301,3 +335,61 @@ def test_cos_backward_keeps_cpu_autograd():
         )
     finally:
         lib._destroy()
+
+
+@pytest.mark.cos_backward
+def test_cos_backward_forward_only_override_keeps_aten_autograd():
+    """A forward-only override must not inherit the Autograd fallthrough.
+
+    ``_FULL_CONFIG`` declares the fallthrough for the generic ``cos`` so that
+    ``CosFunction`` owns the differentiable path. Several backends
+    (``_kunlunxin``, ``_cambricon``, ``_spacemit``, ``_sunrise``, ``_enflame``,
+    ``_tsingmicro``) override only the forward and rely on ATen's
+    ``CosBackward0`` -- they publish no ``CosFunction``. Applying the
+    fallthrough to them dropped that formula, so ``torch.cos`` returned a
+    tensor with ``grad_fn=None`` and training silently lost the gradient.
+
+    The override is installed the way ``SpecOpRegistrar`` does it: the module
+    global ``flag_gems.cos`` is replaced while ``_FULL_CONFIG`` keeps the
+    generic entry, which is what ``_resolve_live_override`` resolves against.
+    """
+    import sys
+
+    generic_cos = flag_gems.cos
+    forward_only_impl = sys.modules["flag_gems.ops.cos"].cos_func
+
+    # A backend override is a plain function that launches the tuned kernel and
+    # builds no autograd node -- the shape of ``_kunlunxin/ops/cos.py``:
+    # ``def cos(A): return cos_func(A)``.
+    def cos(A):
+        return forward_only_impl(A)
+
+    x = torch.randn((16, 8), dtype=torch.float32, device=flag_gems.device)
+    grad = torch.randn_like(x)
+    ref_inp = utils.to_reference(x.detach().clone()).requires_grad_()
+    (ref_dx,) = torch.autograd.grad(
+        torch.cos(ref_inp), ref_inp, utils.to_reference(grad)
+    )
+
+    flag_gems.cos = cos
+    try:
+        lib = torch.library.Library("aten", "IMPL")
+        try:
+            flag_gems.only_enable(lib=lib, include=["cos"])
+            assert "cos" in flag_gems.current_work_registrar.get_all_keys(), (
+                "the forward-only override was not registered at all, so this "
+                "test would not exercise the fallthrough"
+            )
+            inp = x.detach().clone().requires_grad_()
+            out = torch.cos(inp)
+            assert type(out.grad_fn).__name__ == "CosBackward0", (
+                "the Autograd fallthrough leaked onto a forward-only override: "
+                f"grad_fn={out.grad_fn!r}"
+            )
+            (dx,) = torch.autograd.grad(out, inp, grad)
+        finally:
+            lib._destroy()
+    finally:
+        flag_gems.cos = generic_cos
+
+    utils.gems_assert_close(dx, ref_dx, torch.float32)
