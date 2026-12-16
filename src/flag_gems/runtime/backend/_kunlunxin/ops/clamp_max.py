@@ -47,11 +47,18 @@ def _clamp_max_stream(
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     if N % BLOCK == 0:
         x = tl.load(x_ptr + offs)
-        tl.store(out_ptr + offs, tl.minimum(x, bound.to(x.dtype)))
+        tl.store(
+            out_ptr + offs,
+            tl.minimum(bound.to(x.dtype), x, propagate_nan=tl.PropagateNan.ALL),
+        )
     else:
         mask = offs < N
         x = tl.load(x_ptr + offs, mask=mask)
-        tl.store(out_ptr + offs, tl.minimum(x, bound.to(x.dtype)), mask=mask)
+        tl.store(
+            out_ptr + offs,
+            tl.minimum(bound.to(x.dtype), x, propagate_nan=tl.PropagateNan.ALL),
+            mask=mask,
+        )
 
 
 @triton.jit
@@ -67,7 +74,11 @@ def _clamp_max_vendor_tile(
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < N
     x = tl.load(x_ptr + offs, mask=mask).to(x_ptr.type.element_ty)
-    tl.store(out_ptr + offs, tl.minimum(bound, x), mask=mask)
+    tl.store(
+        out_ptr + offs,
+        tl.minimum(bound, x, propagate_nan=tl.PropagateNan.ALL),
+        mask=mask,
+    )
 
 
 @triton.jit
@@ -82,11 +93,18 @@ def _clamp_max_small(
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     if N % BLOCK == 0:
         x = tl.load(x_ptr + offs)
-        tl.store(out_ptr + offs, tl.minimum(x, bound.to(x.dtype)))
+        tl.store(
+            out_ptr + offs,
+            tl.minimum(bound.to(x.dtype), x, propagate_nan=tl.PropagateNan.ALL),
+        )
     else:
         mask = offs < N
         x = tl.load(x_ptr + offs, mask=mask)
-        tl.store(out_ptr + offs, tl.minimum(x, bound.to(x.dtype)), mask=mask)
+        tl.store(
+            out_ptr + offs,
+            tl.minimum(bound.to(x.dtype), x, propagate_nan=tl.PropagateNan.ALL),
+            mask=mask,
+        )
 
 
 @triton.jit
@@ -96,6 +114,7 @@ def _clamp_max_cast(
     n,
     bound,
     PROMOTE: tl.constexpr,
+    IS_FLOAT: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     """Integral input path: PROMOTE -> float32 output, else clamp in the dtype."""
@@ -104,7 +123,9 @@ def _clamp_max_cast(
     mask = offs < n
     x = tl.load(x_ptr + offs, mask=mask)
     if PROMOTE:
-        y = tl.minimum(x.to(tl.float32), bound)
+        y = tl.minimum(bound, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL)
+    elif IS_FLOAT:
+        y = tl.minimum(bound.to(x.dtype), x, propagate_nan=tl.PropagateNan.ALL)
     else:
         y = tl.minimum(x, bound.to(x.dtype))
     tl.store(out_ptr + offs, y, mask=mask)
@@ -121,6 +142,7 @@ def _clamp_max_strided(
     XSTR: tl.constexpr,
     OSTR: tl.constexpr,
     PROMOTE: tl.constexpr,
+    IS_FLOAT: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     """Non-contiguous input path (not exercised by the operator tests)."""
@@ -138,7 +160,9 @@ def _clamp_max_strided(
         rem = rem // d
     x = tl.load(x_ptr + src, mask=mask)
     if PROMOTE:
-        y = tl.minimum(x.to(tl.float32), bound)
+        y = tl.minimum(bound, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL)
+    elif IS_FLOAT:
+        y = tl.minimum(bound.to(x.dtype), x, propagate_nan=tl.PropagateNan.ALL)
     else:
         y = tl.minimum(x, bound.to(x.dtype))
     tl.store(out_ptr + dst, y, mask=mask)
@@ -175,6 +199,7 @@ def run(A, max_value):
             XSTR=tuple(A.stride()),
             OSTR=tuple(out.stride()),
             PROMOTE=promote,
+            IS_FLOAT=dtype.is_floating_point,
             BLOCK=_BLOCK_FALLBACK,
             num_warps=4,
         )
@@ -185,6 +210,7 @@ def run(A, max_value):
             n,
             bound,
             PROMOTE=promote,
+            IS_FLOAT=dtype.is_floating_point,
             BLOCK=_BLOCK_FALLBACK,
             num_warps=4,
         )
@@ -218,14 +244,12 @@ def run(A, max_value):
 def clamp_max(A, max_value):
     """Kunlunxin override entry point for ``aten::clamp_max`` (Scalar overload).
 
-    The tuning kernels above are the generated candidate.  This wrapper keeps the
-    public contract of the generic implementation: integral scalar bounds are
-    converted/validated against the tensor dtype (uint8 wraps negatives modulo
-    256; out-of-range values raise ``RuntimeError`` before any launch).  No
-    numerical work is done here -- the candidate ``run`` still produces the
-    result.
+    Keeps the public contract of the generic implementation: integral scalar
+    bounds are converted/validated against the tensor dtype (uint8 wraps
+    negatives modulo 256; out-of-range values raise ``RuntimeError`` before any
+    launch), and NaN propagates through the bound and the input as in ATen.
     """
-    logger.debug("GEMS_KUNLUNXIN CLAMP_MAX (candidate)")
+    logger.debug("GEMS_KUNLUNXIN CLAMP_MAX")
     if max_value is None:
         raise ValueError("max_value must not be None")
     from flag_gems.ops.clamp_max import _convert_scalar

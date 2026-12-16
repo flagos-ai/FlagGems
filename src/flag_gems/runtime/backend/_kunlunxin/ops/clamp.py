@@ -150,7 +150,7 @@ def clamp_func_max(x, maxi):
 )
 @triton.jit
 def clamp_max_func(x, maxi):
-    return tl.minimum(maxi, x)
+    return tl.minimum(maxi, x, propagate_nan=tl.PropagateNan.ALL)
 
 
 class ClampMaxFunction(torch.autograd.Function):
