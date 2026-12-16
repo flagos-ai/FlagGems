@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import ctypes
+import json
 import os
 import sys
 from contextlib import ExitStack, contextmanager
@@ -221,7 +222,16 @@ class ScaledMMBenchmark(base.Benchmark):
         return results
 
     def record_shapes(self, *args, **kwargs):
+        _, b_dtype, out_dtype, mode, has_bias = self.case
+        key = {
+            "shape": list(self.shape),
+            "b_dtype": str(b_dtype),
+            "out_dtype": None if out_dtype is None else str(out_dtype),
+            "mode": mode,
+            "has_bias": has_bias,
+        }
         return {
+            "baseline_key": json.dumps(key, sort_keys=True),
             "fp8_case": case_id(self.case),
             "M_N_K": self.shape,
         }
