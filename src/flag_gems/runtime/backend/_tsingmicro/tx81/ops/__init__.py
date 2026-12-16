@@ -150,7 +150,7 @@ from .log10 import log10, log10_, log10_out
 from .log_normal_ import log_normal_
 from .log_sigmoid import log_sigmoid
 from .logaddexp import logaddexp, logaddexp_out
-from .logaddexp2 import logaddexp2, logaddexp2_out
+from .logaddexp2 import logaddexp2, logaddexp2_backward, logaddexp2_out
 from .logical_and import logical_and, logical_and_
 from .logical_not import logical_not, logical_not_
 from .logical_or import logical_or, logical_or_
@@ -472,6 +472,7 @@ __all__ = [
     "log_sigmoid",
     "logaddexp",
     "logaddexp2",
+    "logaddexp2_backward",
     "logaddexp2_out",
     "logaddexp_out",
     "logical_and",
