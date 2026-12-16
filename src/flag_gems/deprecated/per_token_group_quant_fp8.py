@@ -19,10 +19,21 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.device_info import get_device_capability
 
-if torch_device_fn.is_available() and get_device_capability() >= (9, 0):
+# get_device_capability() is an NVIDIA compute capability. Other vendors report
+# unrelated numbers - GCU reports (4, 1) and MetaX C550 reports (8, 0) - so the
+# Hopper threshold silently degrades this op into the float32 pseudo-quant mode
+# on hardware that does support fp8. Consult the vendor's declared fp8 support
+# there, and keep the threshold for NVIDIA.
+if runtime_device.vendor_name == "nvidia":
+    HAS_NATIVE_FP8 = get_device_capability() >= (9, 0)
+else:
+    HAS_NATIVE_FP8 = runtime_device.support_fp8
+
+if torch_device_fn.is_available() and HAS_NATIVE_FP8:
     SUPPORTED_FP8_DTYPE = torch.float8_e4m3fn
 else:
     SUPPORTED_FP8_DTYPE = torch.float32
