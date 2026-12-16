@@ -1334,6 +1334,7 @@ from flag_gems.ops.mkldnn_reorder_conv2d_weight import (
 )
 from flag_gems.ops.mkldnn_rnn_layer import mkldnn_rnn_layer
 from flag_gems.ops.mm import mm, mm_out, router_gemm
+from flag_gems.ops.mm_w8a8_int8 import mm_w8a8_int8, mm_w8a8_int8_out
 from flag_gems.ops.mode import mode
 from flag_gems.ops.moveaxis import moveaxis
 from flag_gems.ops.movedim import movedim
@@ -3193,6 +3194,8 @@ __all__ = [
     "mkldnn_rnn_layer",
     "mm",
     "mm_out",
+    "mm_w8a8_int8",
+    "mm_w8a8_int8_out",
     "mode",
     "moveaxis",
     "movedim",

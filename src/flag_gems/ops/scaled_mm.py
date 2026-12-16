@@ -22,6 +22,7 @@ from flag_gems.deprecated.cutlass_scaled_mm import (
     _scaled_mm_fp8_kernel as scaled_mm_kernel,
 )
 from flag_gems.deprecated.cutlass_scaled_mm import cutlass_scaled_mm_fp8 as _csmm
+from flag_gems.ops.mm_w8a8_int8 import mm_w8a8_int8, mm_w8a8_int8_out
 from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
@@ -137,6 +138,26 @@ def _prepare_scaled_mm(
 
 
 def _scaled_mm_impl(self, mat2, scale_a, scale_b, bias, scale_result, out_dtype, out):
+    if self.dtype == torch.int8 and mat2.dtype == torch.int8:
+        # Compressed-Tensors supplies channel scales as [N, 1].
+        if (
+            isinstance(scale_b, torch.Tensor)
+            and scale_b.ndim == 2
+            and scale_b.shape[1] == 1
+        ):
+            scale_b = scale_b.t()
+        if scale_result is not None:
+            if scale_result.device != self.device:
+                raise RuntimeError("All tensors must be on the same device")
+            if scale_result.numel() != 1 or scale_result.dtype != torch.float32:
+                raise RuntimeError("scale_result must be a float scalar")
+        if out is not None:
+            if out_dtype is not None and out_dtype != out.dtype:
+                raise RuntimeError("out_dtype must match output matrix type")
+            return mm_w8a8_int8_out(self, mat2, scale_a, scale_b, out=out, bias=bias)
+        dtype = torch.bfloat16 if out_dtype is None else out_dtype
+        return mm_w8a8_int8(self, mat2, scale_a, scale_b, dtype, bias)
+
     scale_a, scale_b, bias, out, row_a, row_b = _prepare_scaled_mm(
         self, mat2, scale_a, scale_b, bias, scale_result, out_dtype, out
     )
