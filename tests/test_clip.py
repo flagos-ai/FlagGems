@@ -27,6 +27,19 @@ from .accuracy_utils import (
 )
 
 
+def _reference_input(inp, mini, maxi):
+    # MUSA's native clamp applies min last for inverted bounds, so compare
+    # against PyTorch's CPU (aten) ordering on MThreads.
+    if (
+        flag_gems.vendor_name == "mthreads"
+        and mini is not None
+        and maxi is not None
+        and mini > maxi
+    ):
+        return inp.cpu()
+    return to_reference(inp)
+
+
 @pytest.mark.clip
 @pytest.mark.parametrize("shape", POINTWISE_SHAPES)
 @pytest.mark.parametrize("maxi", SCALARS)
@@ -39,7 +52,7 @@ def test_accuracy_clip(shape, maxi, mini, isnone, dtype):
         mini = None
     elif isnone == "max":
         maxi = None
-    ref_inp = to_reference(inp)
+    ref_inp = _reference_input(inp, mini, maxi)
 
     ref_out = torch.clip(ref_inp, min=mini, max=maxi)
     res_out = flag_gems.clip(inp, mini=mini, maxi=maxi)
@@ -59,7 +72,7 @@ def test_accuracy_clip_(shape, maxi, mini, isnone, dtype):
         mini = None
     elif isnone == "max":
         maxi = None
-    ref_inp = to_reference(inp.clone())
+    ref_inp = _reference_input(inp.clone(), mini, maxi)
 
     ref_out = torch.clip_(ref_inp, min=mini, max=maxi)
     res_out = flag_gems.clip_(inp, mini=mini, maxi=maxi)
