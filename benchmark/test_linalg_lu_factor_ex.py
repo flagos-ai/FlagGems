@@ -235,9 +235,13 @@ class LinalgLuFactorExBenchmark(base.Benchmark):
 )
 @pytest.mark.linalg_lu_factor_ex
 def test_linalg_lu_factor_ex():
+    if VENDOR in ("ascend", "enflame"):
+        torch_op = None
+    else:
+        torch_op = _torch_lu_factor_ex
     bench = LinalgLuFactorExBenchmark(
         op_name="linalg_lu_factor_ex",
-        torch_op=_torch_lu_factor_ex,
+        torch_op=torch_op,
         gems_op=flag_gems.linalg_lu_factor_ex,
         dtypes=_TEST_DTYPES,
     )
@@ -296,9 +300,13 @@ class LinalgLuFactorExOutBenchmark(base.Benchmark):
 )
 @pytest.mark.linalg_lu_factor_ex_out
 def test_linalg_lu_factor_ex_out():
+    if VENDOR in ("ascend", "enflame"):
+        torch_op = None
+    else:
+        torch_op = _torch_lu_factor_ex
     bench = LinalgLuFactorExOutBenchmark(
         op_name="linalg_lu_factor_ex_out",
-        torch_op=_torch_lu_factor_ex,
+        torch_op=torch_op,
         dtypes=_TEST_DTYPES,
     )
     if VENDOR == "ascend":

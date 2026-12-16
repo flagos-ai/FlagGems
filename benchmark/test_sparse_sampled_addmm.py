@@ -41,28 +41,9 @@ def _torch_sampled_addmm(input, mat1, mat2, *, alpha=1.0, beta=1.0, out=None):
         and flag_gems.vendor_name in ("nvidia", "metax", "hygon")
     )
     if not native_ok:
-        dense = getattr(input, "_dense_twin", None)
-        mask = getattr(input, "_dense_mask", None)
-        flat_idx = getattr(input, "_dense_flat_idx", None)
-        if dense is None or mask is None or flat_idx is None:
-            dense = input.cpu().to_dense().to(input.device)
-            mask = dense != 0
-            flat_idx = mask.reshape(-1).nonzero(as_tuple=False).reshape(-1)
-        res = alpha * (mat1 @ mat2) * mask + beta * dense
-
-        sampled = (
-            res.reshape(-1).index_select(0, flat_idx).reshape(input.values().shape)
-        )
-        if out is not None:
-            out.values().copy_(sampled)
-            return out
-        return torch.sparse_csr_tensor(
-            input.crow_indices(),
-            input.col_indices(),
-            sampled,
-            size=input.shape,
-            dtype=input.dtype,
-            device=input.device,
+        raise RuntimeError(
+            "torch.sparse.sampled_addmm has no native kernel on this vendor; "
+            "the benchmark must skip the native baseline"
         )
     if mat1.dtype not in (torch.float16, torch.bfloat16):
         return torch.sparse.sampled_addmm(
@@ -124,10 +105,18 @@ class SparseSampledAddmmBenchmark(base.BlasBenchmark):
 
 @pytest.mark.sparse_sampled_addmm
 def test_sparse_sampled_addmm(monkeypatch):
+    native_ok = flag_gems.device == "cpu" or (
+        flag_gems.device == "cuda"
+        and flag_gems.vendor_name in ("nvidia", "metax", "hygon")
+    )
+    if not native_ok:
+        torch_op = None
+    else:
+        torch_op = _torch_sampled_addmm
     bench = SparseSampledAddmmBenchmark(
         op_name="sparse_sampled_addmm",
         input_fn=_input_fn,
-        torch_op=_torch_sampled_addmm,
+        torch_op=torch_op,
         gems_op=flag_gems.sparse_sampled_addmm,
         dtypes=consts.FLOAT_DTYPES,
     )
@@ -154,10 +143,18 @@ def _input_fn_out(b, m, n, k, dtype, device, b_column_major, sparsity=0.9):
 
 @pytest.mark.sparse_sampled_addmm_out
 def test_sparse_sampled_addmm_out(monkeypatch):
+    native_ok = flag_gems.device == "cpu" or (
+        flag_gems.device == "cuda"
+        and flag_gems.vendor_name in ("nvidia", "metax", "hygon")
+    )
+    if not native_ok:
+        torch_op = None
+    else:
+        torch_op = _torch_sampled_addmm
     bench = SparseSampledAddmmBenchmark(
         op_name="sparse_sampled_addmm_out",
         input_fn=_input_fn_out,
-        torch_op=_torch_sampled_addmm,
+        torch_op=torch_op,
         gems_op=flag_gems.sparse_sampled_addmm_out,
         dtypes=consts.FLOAT_DTYPES,
     )

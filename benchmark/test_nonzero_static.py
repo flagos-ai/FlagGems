@@ -86,10 +86,15 @@ def _make_input(shape, dtype, nnz_ratio, device):
     return x
 
 
+_NO_NATIVE_BASELINE_VENDORS = ("ascend", "hygon", "iluvatar")
+
+
 def _get_baseline_nonzero_static():
-    # Nonzero_static is not supported for cuda <= 11.4
-    if flag_gems.vendor_name in ("ascend", "hygon", "iluvatar"):
-        return _composed_nonzero_static_baseline
+    # Nonzero_static is not supported for cuda <= 11.4; these vendors have no
+    # native kernel either. Do not pass a composed torch reference: leave
+    # torch_op=None and use --base-data for compared_speedup.
+    if flag_gems.vendor_name in _NO_NATIVE_BASELINE_VENDORS:
+        return None
     return torch.nonzero_static
 
 
@@ -142,18 +147,23 @@ def _input_fn_out(case, dtype, device):
 @pytest.mark.nonzero_static_out
 def test_perf_nonzero_static_out():
     baseline_nonzero_static = _get_baseline_nonzero_static()
+    if baseline_nonzero_static is None:
+        torch_op = None
+    else:
 
-    def baseline_out(input, *, size, fill_value=-1, out=None):
-        # The aten baseline has no out overload; write into the caller's out.
-        result = baseline_nonzero_static(input, size=size, fill_value=fill_value)
-        if out is not None:
-            out.copy_(result)
-            return out
-        return result
+        def baseline_out(input, *, size, fill_value=-1, out=None):
+            # The aten baseline has no out overload; write into the caller's out.
+            result = baseline_nonzero_static(input, size=size, fill_value=fill_value)
+            if out is not None:
+                out.copy_(result)
+                return out
+            return result
+
+        torch_op = baseline_out
 
     bench = NonzeroStaticBenchmark(
         op_name="nonzero_static_out",
-        torch_op=baseline_out,
+        torch_op=torch_op,
         gems_op=flag_gems.nonzero_static_out,
         input_fn=_input_fn_out,
         dtypes=BENCH_DTYPES,
