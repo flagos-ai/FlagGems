@@ -59,7 +59,7 @@ def _convolution_mode(input, weight, bias, stride, padding, dilation, groups):
     padding is applied with the FlagGems :func:`constant_pad_nd` op and the
     kernel then runs with zero padding.
     """
-    logger.debug("GEMS_ENFLAME _CONVOLUTION_MODE")
+    logger.debug("GEMS_ENFLAME_GCU400 _CONVOLUTION_MODE")
     if padding == "same":
         if any(s != 1 for s in stride):
             raise ValueError("padding='same' is not supported for strided convolutions")

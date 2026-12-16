@@ -59,3 +59,20 @@ def test_arccosh_out(shape, dtype):
     res_out = torch.empty_like(inp)
     flag_gems.arccosh_out(inp, out=res_out)
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.arccosh
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
+def test_arccosh_byte_promote(shape, dtype):
+    # ATen promotes integer inputs to float32 (INT_TO_FLOAT); arccosh's domain
+    # is [1, inf), so shift byte values into the valid range first.
+    inp = utils.randint_in_range(shape, dtype).to(flag_gems.device)
+    inp = (inp % 8 + 1).to(dtype)  # values 1..8 keep log() finite
+    ref_inp = utils.to_reference(inp, True)
+
+    ref_out = torch.arccosh(ref_inp)
+    res_out = flag_gems.arccosh(inp)
+
+    assert res_out.dtype == torch.float32
+    utils.gems_assert_close(res_out, ref_out, torch.float32, equal_nan=True)
