@@ -1256,7 +1256,7 @@ class _SparseLogSoftmaxFn(torch.autograd.Function):
 def _resolve_dtype(self, dtype):
     if dtype is None:
         return self.dtype
-    target = dtype if isinstance(dtype, torch.dtype) else torch.dtype(dtype)
+    target = dtype
     if target not in (torch.float32, torch.float64):
         raise RuntimeError(
             "\"log_softmax\" not implemented for '%s'" % _NAMES.get(target, str(target))
