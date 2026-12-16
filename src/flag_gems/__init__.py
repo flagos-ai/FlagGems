@@ -2127,7 +2127,12 @@ _FULL_CONFIG = (
     ("linear", linear),
     ("linear_backward", linear_backward),
     ("linspace", linspace),
-    ("log", log),
+    (
+        "log",
+        log,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("log10", log10),
     ("log10.out", log10_out),
     ("log10_", log10_),
