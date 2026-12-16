@@ -211,3 +211,122 @@ def test_round_backward_single_kernel():
     kernels = [item for item in launches if "round_backward" in item[0].lower()]
     assert len(kernels) == 1 and kernels[0][1] == 1, launches
     assert sum(count for _, count in launches) == 1, launches
+
+
+@pytest.mark.round
+@pytest.mark.skipif(
+    not utils.fp64_is_supported, reason="float64 not supported on this device"
+)
+@pytest.mark.parametrize("decimals", [-320, -2, -1, 0, 1, 2, 320])
+def test_round_fp64(decimals):
+    edge = torch.tensor(
+        [
+            -25.0,
+            -5.0,
+            -2.7,
+            -1.5,
+            -0.5,
+            -0.0,
+            0.0,
+            0.5,
+            1.24,
+            1.25,
+            1.26,
+            1.5,
+            2.0,
+            2.5,
+            2.7,
+            24.0,
+            25.0,
+            26.0,
+            float(2**51) + 0.5,
+            float(2**52) - 0.5,
+            1e20,
+            -1e20,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+        ],
+        dtype=torch.float64,
+        device=flag_gems.device,
+    )
+    rand = torch.randn((128,), dtype=torch.float64, device=flag_gems.device) * 100.0
+    inp = torch.cat([edge, rand])
+
+    ref_out = torch.round(inp, decimals=decimals).to("cpu")
+    res_out = flag_gems.round(inp, decimals=decimals).to("cpu")
+
+    assert res_out.dtype == torch.float64
+    assert torch.equal(torch.isnan(res_out), torch.isnan(ref_out))
+    non_nan = ~torch.isnan(ref_out)
+    assert torch.equal(
+        res_out[non_nan].view(torch.int64), ref_out[non_nan].view(torch.int64)
+    )
+
+
+@pytest.mark.round_
+@pytest.mark.skipif(
+    not utils.fp64_is_supported, reason="float64 not supported on this device"
+)
+@pytest.mark.parametrize("decimals", [-1, 0, 1])
+def test_round_fp64_inplace(decimals):
+    inp = torch.tensor(
+        [-2.7, -1.5, -0.5, 0.5, 1.25, 1.5, 2.7, 25.0],
+        dtype=torch.float64,
+        device=flag_gems.device,
+    )
+    ref_out = torch.round(inp.clone(), decimals=decimals).to("cpu")
+    res_out = flag_gems.round_(inp, decimals=decimals)
+
+    assert res_out is inp
+    assert torch.equal(res_out.to("cpu").view(torch.int64), ref_out.view(torch.int64))
+
+
+@pytest.mark.round_out
+@pytest.mark.skipif(
+    not utils.fp64_is_supported, reason="float64 not supported on this device"
+)
+@pytest.mark.parametrize("decimals", [-1, 0, 1])
+def test_round_fp64_out(decimals):
+    inp = torch.tensor(
+        [-2.7, -1.5, -0.5, 0.5, 1.25, 1.5, 2.7, 25.0],
+        dtype=torch.float64,
+        device=flag_gems.device,
+    )
+    out = torch.empty_like(inp)
+    ref_out = torch.round(inp, decimals=decimals).to("cpu")
+    res_out = flag_gems.round_out(inp, decimals=decimals, out=out)
+
+    assert res_out is out
+    assert torch.equal(out.to("cpu").view(torch.int64), ref_out.view(torch.int64))
+
+
+@pytest.mark.round_backward
+@pytest.mark.skipif(
+    not utils.fp64_is_supported, reason="float64 not supported on this device"
+)
+@pytest.mark.parametrize("decimals", [0, 2])
+def test_round_fp64_backward(decimals):
+    inp = torch.randn((4, 8), dtype=torch.float64, device=flag_gems.device)
+    grad = torch.randn((4, 8), dtype=torch.float64, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp.detach()).requires_grad_()
+    res_inp = inp.detach().requires_grad_()
+
+    ref_out = torch.round(ref_inp, decimals=decimals)
+    res_out = flag_gems.round(res_inp, decimals=decimals)
+    (ref_grad,) = torch.autograd.grad(ref_out, ref_inp, utils.to_reference(grad))
+    (res_grad,) = torch.autograd.grad(res_out, res_inp, grad)
+
+    utils.gems_assert_equal(res_grad, ref_grad)
+
+
+@pytest.mark.round
+def test_round_unsupported_dtype_raises():
+    inp = torch.tensor([True, False], dtype=torch.bool, device=flag_gems.device)
+    with pytest.raises(NotImplementedError):
+        flag_gems.round(inp)
+    with pytest.raises(NotImplementedError):
+        flag_gems.round_(inp)
+    out = torch.empty_like(inp)
+    with pytest.raises(NotImplementedError):
+        flag_gems.round_out(inp, out=out)
