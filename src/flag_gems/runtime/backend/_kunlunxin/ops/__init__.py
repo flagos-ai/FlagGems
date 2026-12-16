@@ -515,6 +515,7 @@ from .dot import dot
 from .dropout import dropout, dropout_backward  # noqa: F401
 from .dropout_ import dropout_  # noqa: F401
 from .dstack import dstack  # noqa: F401
+from .einsum import einsum
 from .elu import elu, elu_, elu_backward
 from .embedding import embedding, embedding_backward, embedding_dense_backward
 from .embedding_bag import _embedding_bag, _embedding_bag_forward_only, embedding_bag
@@ -680,6 +681,7 @@ from .index_select_backward import index_select_backward
 from .inverse import inverse
 from .ior_scalar import ior_scalar
 from .ior_tensor import ior_tensor
+from .is_same_size import is_same_size  # noqa: F401
 from .isclose import allclose, isclose
 from .isfinite import isfinite
 from .isin import isin
@@ -1704,6 +1706,7 @@ __all__ = [
     "dropout",
     "dstack",
     "efficient_attention_backward",
+    "einsum",
     "elu",
     "elu_",
     "elu_backward",
@@ -1859,6 +1862,7 @@ __all__ = [
     "inverse",
     "ior_scalar",
     "ior_tensor",
+    "is_same_size",
     "isclose",
     "isfinite",
     "isin",
