@@ -121,3 +121,15 @@ def test_cumsum_out(shape, dtype):
     flag_gems.cumsum_out(inp, dim=dim, out=out)
 
     utils.gems_assert_close(out, ref_out_buf, dtype, reduce_dim=shape[dim])
+
+
+@pytest.mark.cumsum
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.int32])
+@pytest.mark.parametrize("dim", [0, -1])
+def test_cumsum_scalar(dtype, dim):
+    inp = torch.tensor(3, dtype=dtype, device=flag_gems.device)
+    ref = torch.cumsum(inp.cpu(), dim=dim)
+    out = flag_gems.cumsum(inp, dim=dim)
+    assert out.shape == ref.shape
+    assert out.dtype == ref.dtype
+    utils.gems_assert_close(out, ref, out.dtype)
