@@ -56,6 +56,13 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 
 from .copy import copy_
+from .div import true_divide
+from .eq import eq
+from .index_select import index_select
+from .ones_like import ones_like
+from .scatter_add_ import scatter_add
+from .where import where_self
+from .zeros_like import zeros_like
 
 logger = logging.getLogger(__name__)
 
@@ -247,23 +254,11 @@ def _ir_gather_strided(
     selfv = tl.load(self_ptr + off_self, mask=m2, other=0)
     if ACC_INT:
         accty = tl.int64
-        NEG = -4611686018427387904
-        POS = 4611686018427387904
     else:
         accty = tl.float32
-        NEG = float("-inf")
-        POS = float("inf")
     base = selfv.to(accty)
-    if REDUCE == 0:
-        if INC_SELF:
-            acc = base
-        else:
-            acc = tl.full([BC, BJ], NEG, accty)
-    elif REDUCE == 1:
-        if INC_SELF:
-            acc = base
-        else:
-            acc = tl.full([BC, BJ], POS, accty)
+    if REDUCE == 0 or REDUCE == 1:
+        acc = base
     elif REDUCE == 2:
         if INC_SELF:
             acc = base
@@ -286,9 +281,19 @@ def _ir_gather_strided(
         m = m2 & (jj[None, :] == iv)
         sv = svec[:, None]
         if REDUCE == 0:
-            acc = tl.where(m, tl.maximum(acc, sv), acc)
+            if INC_SELF:
+                acc = tl.where(m, tl.maximum(acc, sv), acc)
+            else:
+                acc = tl.where(
+                    m & (cnt == 0), sv, tl.where(m, tl.maximum(acc, sv), acc)
+                )
         elif REDUCE == 1:
-            acc = tl.where(m, tl.minimum(acc, sv), acc)
+            if INC_SELF:
+                acc = tl.where(m, tl.minimum(acc, sv), acc)
+            else:
+                acc = tl.where(
+                    m & (cnt == 0), sv, tl.where(m, tl.minimum(acc, sv), acc)
+                )
         elif REDUCE == 2:
             acc = tl.where(m, acc * sv, acc)
         else:
@@ -361,8 +366,185 @@ _COUNT_BLOCK = 256
 
 def index_reduce(self, dim, index, source, reduce, include_self=True):
     logger.debug("GEMS_KUNLUNXIN INDEX_REDUCE")
-    with torch_device_fn.device(self.device):
-        return _index_reduce(self, dim, index, source, reduce, include_self)
+    return _IndexReduceOpFunction.apply(self, dim, index, source, reduce, include_self)
+
+
+class _IndexReduceOpFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, dim, index, source, reduce, include_self):
+        ctx.dim = dim
+        ctx.reduce = reduce
+        ctx.include_self = include_self
+        ctx.index = index
+        with torch_device_fn.device(inp.device):
+            out = _index_reduce(inp, dim, index, source, reduce, include_self)
+        ctx.save_for_backward(inp, source, out)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        inp, source, out = ctx.saved_tensors
+        grad_inp, grad_source = index_reduce_backward(
+            grad_out,
+            out,
+            inp,
+            source,
+            ctx.dim,
+            ctx.index.to(torch.int64),
+            ctx.reduce,
+            ctx.include_self,
+        )
+        return grad_inp, None, None, grad_source, None, None
+
+
+def _axis_view(v, ndim, d):
+    shape = [1] * ndim
+    shape[d] = v.numel()
+    return v.view(shape)
+
+
+def index_reduce_backward(grad_out, out, inp, source, dim, index, reduce, include_self):
+    """Backward of ``index_reduce`` for prod / mean / amax / amin.
+
+    Same autograd formula as the generic implementation, but the internal prod
+    reduction uses this backend's atomic-free implementation instead of the
+    generic CAS kernel, which does not compile on Kunlunxin.
+    """
+    logger.debug("GEMS_KUNLUNXIN INDEX_REDUCE_BACKWARD")
+    ndim = inp.ndim
+    d = dim % ndim
+    M = inp.size(d)
+    N = index.numel()
+    device = inp.device
+    index = index.to(torch.int64)
+    with torch_device_fn.device(device):
+        src_count = scatter_add(
+            torch.zeros(M, dtype=torch.float32, device=device),
+            0,
+            index,
+            ones_like(index).to(torch.float32),
+        )
+        contrib = src_count + (1.0 if include_self else 0.0)
+        no_contrib = eq(contrib, zeros_like(contrib))
+        safe_contrib = where_self(no_contrib, ones_like(contrib), contrib)
+
+        at_index = index_select(grad_out, d, index)
+        out_at_index = index_select(out, d, index)
+
+        if reduce == "mean":
+            contrib_at_index = index_select(
+                _axis_view(safe_contrib, grad_out.ndim, d), d, index
+            )
+            grad_source = true_divide(at_index, contrib_at_index)
+            if include_self:
+                grad_inp = true_divide(
+                    grad_out, _axis_view(safe_contrib, grad_out.ndim, d)
+                )
+            else:
+                grad_inp = where_self(
+                    _axis_view(no_contrib, grad_out.ndim, d),
+                    grad_out,
+                    zeros_like(grad_out),
+                )
+        elif reduce == "prod":
+            masked_source = where_self(
+                eq(source, zeros_like(source)), ones_like(source), source
+            ).to(torch.float32)
+            unit = torch.ones(M, dtype=torch.float32, device=device)
+            prod_masked_src = _index_reduce(
+                _axis_view(unit, ndim, d).expand(inp.shape).contiguous(),
+                d,
+                index,
+                masked_source,
+                "prod",
+                False,
+            )
+            idx_shape = [1] * source.ndim
+            idx_shape[d] = N
+            idx_expanded = index.view(idx_shape).expand_as(source)
+            zero_src_count = scatter_add(
+                _axis_view(torch.zeros(M, dtype=torch.float32, device=device), ndim, d)
+                .expand(inp.shape)
+                .contiguous(),
+                d,
+                idx_expanded,
+                eq(source, zeros_like(source)).to(torch.float32),
+            )
+            self_zero = eq(inp, zeros_like(inp)).to(torch.float32)
+            if include_self:
+                zero_count = zero_src_count + self_zero
+                masked_self = where_self(
+                    eq(inp, zeros_like(inp)), ones_like(inp), inp
+                ).to(torch.float32)
+                total_masked = masked_self * prod_masked_src
+            else:
+                zero_count = zero_src_count
+                total_masked = prod_masked_src
+            zero_count_at_index = index_select(zero_count, d, index)
+            single_zero = eq(zero_count_at_index, ones_like(zero_count_at_index))
+            total_masked_at_index = index_select(total_masked, d, index)
+
+            grad_source = where_self(
+                eq(source, zeros_like(source)),
+                where_self(
+                    single_zero,
+                    at_index * total_masked_at_index,
+                    zeros_like(at_index),
+                ),
+                at_index * true_divide(out_at_index, source),
+            )
+            if include_self:
+                grad_inp = where_self(
+                    eq(inp, zeros_like(inp)),
+                    where_self(
+                        eq(zero_count, ones_like(zero_count)),
+                        grad_out * total_masked,
+                        zeros_like(grad_out),
+                    ),
+                    grad_out * true_divide(out, inp),
+                )
+            else:
+                grad_inp = where_self(
+                    _axis_view(no_contrib, grad_out.ndim, d),
+                    grad_out,
+                    zeros_like(grad_out),
+                )
+        else:  # amax / amin
+            tied_src = eq(source, out_at_index)
+            idx_shape = [1] * source.ndim
+            idx_shape[d] = N
+            idx_expanded = index.view(idx_shape).expand_as(source)
+            tied_src_count = scatter_add(
+                _axis_view(torch.zeros(M, dtype=torch.float32, device=device), ndim, d)
+                .expand(inp.shape)
+                .contiguous(),
+                d,
+                idx_expanded,
+                tied_src.to(torch.float32),
+            )
+            tie_count = tied_src_count + eq(inp, out).to(torch.float32)
+            tie_count_safe = where_self(
+                eq(tie_count, zeros_like(tie_count)),
+                ones_like(tie_count),
+                tie_count,
+            )
+            tie_count_at_index = index_select(tie_count_safe, d, index)
+            grad_source = true_divide(at_index, tie_count_at_index)
+            grad_source = where_self(tied_src, grad_source, zeros_like(grad_source))
+            if include_self:
+                grad_inp = where_self(
+                    eq(inp, out),
+                    true_divide(grad_out, tie_count_safe),
+                    zeros_like(grad_out),
+                )
+            else:
+                grad_inp = where_self(
+                    _axis_view(no_contrib, grad_out.ndim, d),
+                    grad_out,
+                    zeros_like(grad_out),
+                )
+
+    return grad_inp, grad_source
 
 
 def _index_reduce(self, dim, index, source, reduce, include_self):
@@ -434,13 +616,16 @@ def _index_reduce(self, dim, index, source, reduce, include_self):
         bc, nw = _col_cfg(C, inner)
         if stage:
             acc = torch.empty(numel, dtype=torch.float32, device=self.device)
-            rinv = out
             if rid == 3:
                 dpad = _cdiv(D, _CNT_BLOCK) * _CNT_BLOCK
                 cnt = torch.empty(dpad, dtype=torch.int32, device=self.device)
                 rinv = torch.empty(dpad, dtype=torch.float32, device=self.device)
                 _ir_count[(D,)](index, cnt, S, istride, _COUNT_BLOCK)
                 _ir_rinv[(_cdiv(D, _CNT_BLOCK),)](cnt, rinv, D, _CNT_BLOCK)
+            else:
+                # _ir_final keeps the reciprocal buffer argument; DIVIDE=False
+                # ignores it.
+                rinv = out
             _ir_copy[grid1](self, acc, numel, blk)
             if S > 0:
                 _ir_scatter_col[(_cdiv(C, bc),)](

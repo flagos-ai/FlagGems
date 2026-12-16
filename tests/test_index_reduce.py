@@ -402,7 +402,9 @@ def test_index_reduce_out_strided_buffer(reduce):
     result = flag_gems.index_reduce_out(inp, 1, index, source, reduce, out=out)
     assert result is out
     assert result.stride() == strides
-    torch.testing.assert_close(result.cpu(), reference)
+    utils.gems_assert_close(
+        result.cpu(), reference, dtype=torch.float32, reduce_dim=source.size(1)
+    )
 
 
 @pytest.mark.index_reduce_out
