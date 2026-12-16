@@ -46,6 +46,9 @@ def _prune_addbmm_configs(configs, named_args, **kwargs):
     configs=runtime.get_tuned_config("addbmm"),
     prune_configs_by={"early_config_prune": _prune_addbmm_configs},
     key=["M", "N", "K"],
+    # The in-place caller passes bias_ptr and out_ptr aliasing the same buffer,
+    # so autotune trial runs must restore bias_ptr between iterations.
+    restore_value=["bias_ptr"],
 )
 @triton.jit(do_not_specialize=["alpha", "beta"])
 def addbmm_kernel(
@@ -134,7 +137,7 @@ def addbmm_kernel(
 
 
 def _addbmm_impl(bias, batch1, batch2, beta=1.0, alpha=1.0):
-    logger.debug("GEMS_ENFLAME ADDBMM")
+    logger.debug("GEMS_ENFLAME_GCU400 ADDBMM")
 
     assert batch1.ndim == 3 and batch2.ndim == 3, "batch1 and batch2 must be 3D"
     assert bias.ndim == 2, "bias must be 2D"
@@ -185,7 +188,7 @@ def _addbmm_impl(bias, batch1, batch2, beta=1.0, alpha=1.0):
 
 
 def addbmm_(bias, batch1, batch2, beta=1.0, alpha=1.0):
-    logger.debug("GEMS_ENFLAME ADDBMM_")
+    logger.debug("GEMS_ENFLAME_GCU400 ADDBMM_")
 
     assert batch1.ndim == 3 and batch2.ndim == 3, "batch1 and batch2 must be 3D"
     assert bias.ndim == 2, "bias must be 2D"
@@ -249,7 +252,7 @@ def addbmm_(bias, batch1, batch2, beta=1.0, alpha=1.0):
 
 @libentry()
 @triton.autotune(
-    configs=runtime.get_tuned_config("addbmm"),
+    configs=runtime.get_tuned_config("addbmm_backward"),
     prune_configs_by={"early_config_prune": _prune_addbmm_configs},
     key=["B", "M", "N", "K"],
 )
@@ -400,7 +403,7 @@ def addbmm_backward(
     alpha=1.0,
     needs_input_grad=(True, True, True),
 ):
-    logger.debug("GEMS_ENFLAME ADDBMM_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 ADDBMM_BACKWARD")
     if grad_output.device != batch1.device or grad_output.device != batch2.device:
         raise ValueError("addbmm_backward inputs must be on one device")
     if grad_output.dtype != batch1.dtype or grad_output.dtype != batch2.dtype:
@@ -502,6 +505,7 @@ class AddbmmFunction(torch.autograd.Function):
 
 
 def addbmm(bias, batch1, batch2, beta=1.0, alpha=1.0):
+    logger.debug("GEMS_ENFLAME_GCU400 ADDBMM")
     if torch.is_grad_enabled() and (
         bias.requires_grad or batch1.requires_grad or batch2.requires_grad
     ):
