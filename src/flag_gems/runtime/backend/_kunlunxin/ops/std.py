@@ -20,6 +20,8 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
+from flag_gems.utils.reduction_helpers import normalize_dims
+from flag_gems.utils.variance import check_variance_dtype
 
 logger = logging.getLogger(__name__)
 
@@ -164,11 +166,12 @@ def _launch_std_flat(x, out, N, correction):
 
 def std(x, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS_KUNLUNXIN STD")
+    check_variance_dtype(x.dtype, "std")
     effective_correction = 1.0 if correction is None else float(correction)
     original_shape = x.shape
     input_ndim = x.ndim
 
-    if dim is None:
+    if dim is None or dim == [] or dim == ():
         N = x.numel()
         if N == 0 or N - effective_correction <= 0:
             return torch.full([], float("nan"), device=x.device, dtype=x.dtype)
@@ -180,11 +183,7 @@ def std(x, dim=None, *, correction=None, keepdim=False):
         _launch_std_flat(x.contiguous(), out, N, effective_correction)
         return out.view([1] * input_ndim) if keepdim else out
 
-    if isinstance(dim, int):
-        dim_list = [dim]
-    else:
-        dim_list = list(dim)
-    dim_list_normalized = [d % input_ndim for d in dim_list]
+    dim_list_normalized = normalize_dims(x, dim)
 
     # Route EVERY dim reduction (single-dim AND multi-dim) through dim_compress so
     # the reduced dims land on the trailing axis => it is always a contiguous

@@ -39,6 +39,8 @@ import triton.language as tl
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry, libtuner
+from flag_gems.utils.reduction_helpers import normalize_dims
+from flag_gems.utils.variance import check_variance_dtype
 
 logger = logging.getLogger(__name__)
 
@@ -295,18 +297,12 @@ def _std_dim_non_inner_kernel(
 
 def std(x, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS_ENFLAME_GCU300 STD")
+    check_variance_dtype(x.dtype, "std")
     effective_correction = 1.0 if correction is None else float(correction)
     original_shape = x.shape
     input_ndim = x.ndim
 
-    if dim is None:
-        dim_list = list(range(input_ndim))
-    else:
-        if isinstance(dim, int):
-            dim_list = [dim]
-        else:
-            dim_list = list(dim)
-        dim_list = [d % input_ndim for d in dim_list]
+    dim_list = normalize_dims(x, dim)
 
     # === Full reduction (dim is None or all dims) ===
     if len(dim_list) == input_ndim:
