@@ -235,3 +235,19 @@ def test_only_enable_default(tmp_path, monkeypatch, caplog):
     assert found_ops.issubset(
         set(include_ops)
     ), f"Found unexpected ops via default include: {found_ops - set(include_ops)}"
+
+
+@pytest.mark.parametrize(
+    "op_name",
+    [
+        pytest.param("igamma", marks=pytest.mark.igamma),
+        pytest.param("index_copy", marks=pytest.mark.index_copy),
+        pytest.param("kthvalue", marks=pytest.mark.kthvalue),
+    ],
+)
+def test_strict_dispatch_registration(op_name):
+    entry = next(item for item in flag_gems._FULL_CONFIG if item[0] == op_name)
+    with torch.library._scoped_library("aten", "IMPL") as lib:
+        registrar = flag_gems.GeneralOpRegistrar((), lib=lib)
+        # Register directly so the normal warning handler cannot hide a failure.
+        registrar.register_impl(*registrar._normalized_config(entry))
