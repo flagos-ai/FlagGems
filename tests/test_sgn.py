@@ -560,6 +560,28 @@ def test_sgn_backward_complex(shape, dtype):
 
 
 @pytest.mark.sgn_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name not in ("ascend", "nvidia"),
+    reason="Complex-half unit recomputation on Ascend and NVIDIA",
+)
+def test_sgn_backward_complex_half_cancellation():
+    # A radial gradient should vanish. Rounding the unit vector to complex
+    # half before squaring it leaves a residual amplified by 1 / abs(x).
+    dtype = torch.complex32
+    values = torch.tensor([1 + 1j, 1 - 1j, -1 + 1j, 0j], dtype=torch.complex64)
+    inp = (values / 64).to(dtype).to(flag_gems.device).requires_grad_()
+    grad = torch.tensor([1 + 1j, 1 - 1j, -1 + 1.001j, 1j], dtype=dtype).to(inp.device)
+    ref = _to_reference(inp.detach()).requires_grad_()
+    (expected,) = torch.autograd.grad(torch.sgn(ref), ref, _to_reference(grad))
+
+    result = flag_gems.sgn(inp)
+    (actual,) = torch.autograd.grad(result, inp, grad)
+    direct = flag_gems.sgn_backward(inp.detach(), grad, result.detach())
+    utils.gems_assert_close(actual, expected, dtype, atol=1e-3)
+    utils.gems_assert_close(direct, expected, dtype, atol=1e-3)
+
+
+@pytest.mark.sgn_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES + COMPLEX_DTYPES)
 def test_sgn_backward_registered_dispatch(dtype):
     if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:

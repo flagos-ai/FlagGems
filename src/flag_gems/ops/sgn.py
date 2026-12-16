@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.codegen_config_utils import get_codegen_config
 from flag_gems.utils.shape_utils import MemOverlap, has_internal_overlapping
@@ -367,7 +368,9 @@ def sgn_backward(
                 torch.complex64: torch.float32,
                 torch.complex128: torch.float64,
             }[x.dtype]
-            half_view = ascend and x.dtype == torch.complex32
+            recompute_unit = x.dtype == torch.complex32 and (
+                ascend or runtime_device.vendor_name == "nvidia"
+            )
 
             def components(tensor):
                 if ascend:
@@ -380,7 +383,7 @@ def sgn_backward(
 
             x_ri = components(x)
             grad_ri = components(grad_output)
-            result_ri = None if half_view else components(result)
+            result_ri = None if recompute_unit else components(result)
             out_ri = out.view(real_dtype).view(-1)
             sgn_backward_kernel[grid](
                 x_ri,
@@ -392,8 +395,8 @@ def sgn_backward(
                 BLOCK_SIZE=256 if ascend else 1024,
                 GRID_STRIDE=ascend,
                 IS_COMPLEX=True,
-                RECOMPUTE_UNIT=half_view,
-                CONJ_UNIT=ascend and (x if half_view else result).is_conj(),
+                RECOMPUTE_UNIT=recompute_unit,
+                CONJ_UNIT=ascend and (x if recompute_unit else result).is_conj(),
                 NEG_GRAD=ascend and grad_output.is_neg(),
                 CONJ_GRAD=ascend and grad_output.is_conj(),
                 COMPUTE_IN_FP32=x.dtype in (torch.complex32, torch.complex64),
