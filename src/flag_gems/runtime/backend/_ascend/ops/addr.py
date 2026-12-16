@@ -180,7 +180,7 @@ def addr_backward_kernel(
 
 def addr_backward(grad_output, vec1, vec2, beta=1.0, alpha=1.0):
     """Compute all addr input gradients with one tiled Triton launch."""
-    logger.debug("GEMS ADDR_BACKWARD")
+    logger.debug("GEMS_ASCEND ADDR_BACKWARD")
     M, N = grad_output.shape
     grad_input = torch.empty_like(grad_output)
     grad_vec1 = torch.empty_like(vec1)
@@ -282,7 +282,7 @@ def _addr_impl(input, vec1, vec2, beta, alpha):
 
 
 def addr(input, vec1, vec2, *, beta=1, alpha=1):
-    logger.debug("GEMS ADDR")
+    logger.debug("GEMS_ASCEND ADDR")
     if vec1.dim() != 1 or vec2.dim() != 1:
         raise ValueError("addr: expected 1-D vectors")
 

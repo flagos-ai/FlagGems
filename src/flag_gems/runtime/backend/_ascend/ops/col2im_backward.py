@@ -263,7 +263,7 @@ _TILE_WARPS = 4
 def col2im_backward(
     grad_output, self, output_size, kernel_size, dilation, padding, stride
 ):
-    logger.debug("GEMS COL2IM_BACKWARD")
+    logger.debug("GEMS_ASCEND COL2IM_BACKWARD")
     gd = grad_output
     KH, KW = _pair(kernel_size)
     dH, dW = _pair(dilation)

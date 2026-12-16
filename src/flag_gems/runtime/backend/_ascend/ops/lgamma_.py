@@ -48,7 +48,7 @@ def lgamma_func(x):
 
 def lgamma_backward(grad_output, A):
     """Backward of ``lgamma``: ``d/dx lgamma(x) = digamma(x)``."""
-    logger.debug("GEMS LGAMMA_BACKWARD")
+    logger.debug("GEMS_ASCEND LGAMMA_BACKWARD")
     return digamma(A) * grad_output
 
 
@@ -65,7 +65,7 @@ class LgammaFunction(torch.autograd.Function):
 
 
 def lgamma(A):
-    logger.debug("GEMS LGAMMA")
+    logger.debug("GEMS_ASCEND LGAMMA")
     return LgammaFunction.apply(A)
 
 
@@ -74,7 +74,7 @@ def _lgamma_forward(A):
 
 
 def lgamma_(A):
-    logger.debug("GEMS LGAMMA_")
+    logger.debug("GEMS_ASCEND LGAMMA_")
     # The kernel promotes integral inputs to float32, so the in-place variant
     # cannot write the result back -- matching native "result type Float
     # can't be cast to the desired output type Int".
