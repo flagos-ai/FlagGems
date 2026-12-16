@@ -1537,7 +1537,7 @@ from flag_gems.ops.reflection_pad3d import (  # noqa: F401
     reflection_pad3d_out,
 )
 from flag_gems.ops.reflection_pad3d_backward import reflection_pad3d_backward
-from flag_gems.ops.relu import relu, relu_
+from flag_gems.ops.relu import relu, relu_, relu_backward
 from flag_gems.ops.relu6 import relu6
 from flag_gems.ops.relu6_ import relu6_
 from flag_gems.ops.remainder import remainder, remainder_
@@ -3411,6 +3411,7 @@ __all__ = [
     "relu6",
     "relu6_",
     "relu_",
+    "relu_backward",
     "remainder",
     "remainder_",
     "renorm",
