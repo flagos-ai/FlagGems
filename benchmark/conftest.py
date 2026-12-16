@@ -999,3 +999,57 @@ def pytest_collection_modifyitems(session, config, items):
 
     # Skip all tests
     items.clear()
+
+
+# ---------------------------------------------------------------------------
+# Build-capability skips, mirroring tests/conftest.py.
+#
+# Benchmark tests can also hit vendor kernels that are stubs in this ATen build
+# (cuDNN, mem-efficient attention, MKL-DNN, CUTLASS, cuSOLVER, QuantizedCUDA,
+# ROCm grouped GEMM, vLLM fa3, ...). Turn exactly the backend's own build
+# messages into skips; any other exception still fails, and a host that ships
+# the kernel never raises.
+_BACKEND_UNAVAILABLE_MESSAGES = (
+    "not compiled with cuDNN support",
+    "PyTorch was not compiled with cuDNN Flash Attention enabled",
+    "USE_MEM_EFF_ATTENTION was not enabled for build",
+    "MKL-DNN build is disabled",
+    "CUTLASS not supported",
+    "_sparse_semi_structured_tile: not supported",
+    "_sparse_semi_structured_apply: not supported",
+    "_sparse_semi_structured_apply_dense: not supported",
+    "hipFFT doesn't support transforms of type",
+    "is only supported on AMD gpu arch greater than or equal to CDNA2",
+    "requires compiling PyTorch with cuSOLVER",
+    "Could not run 'quantized::linear_prepack' with arguments from the "
+    "'QuantizedCUDA' backend",
+    "grouped gemm is not supported on ROCM",
+    "hipSPARSELt not supported",
+)
+_BACKEND_MISSING_MODULES = ("No module named 'triton.language.extra.cuda'",)
+_BACKEND_MISSING_ATTRS = ("object has no attribute 'get_scheduler_metadata'",)
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_call(item):
+    try:
+        return (yield)
+    except (
+        RuntimeError,
+        ModuleNotFoundError,
+        AttributeError,
+        pytest.fail.Exception,
+    ) as exc:
+        message = str(exc)
+        unavailable = any(phrase in message for phrase in _BACKEND_UNAVAILABLE_MESSAGES)
+        if isinstance(exc, ModuleNotFoundError):
+            unavailable = unavailable or any(
+                phrase in message for phrase in _BACKEND_MISSING_MODULES
+            )
+        if isinstance(exc, AttributeError):
+            unavailable = unavailable or any(
+                phrase in message for phrase in _BACKEND_MISSING_ATTRS
+            )
+        if unavailable:
+            pytest.skip("backend capability unavailable: " + message.splitlines()[0])
+        raise
