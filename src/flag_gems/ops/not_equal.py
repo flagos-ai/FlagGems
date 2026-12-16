@@ -29,13 +29,33 @@ device = device.name
 @pointwise_dynamic(promotion_methods=[(0, 1, "ALWAYS_BOOL")])
 @triton.jit
 def not_equal_func(x, y):
-    return x.to(tl.float32) != y.to(tl.float32)
+    # Same float32 relay as ne_func in ne.py: Triton's store path rejects
+    # int1 -> fp8 casts, so the boolean result is widened to float32 (where
+    # 0.0/1.0 round-trip exactly through every destination dtype) to keep the
+    # in-place not_equal_ working when the self tensor is a float8 tensor.
+    # The comparison itself stays in an exact type per operand class: fp32
+    # rounds integers above 2**24 and truncates fp64.
+    if x.dtype.is_fp64() or y.dtype.is_fp64():
+        result = x.to(tl.float64) != y.to(tl.float64)
+    elif x.dtype.is_floating() or y.dtype.is_floating():
+        result = x.to(tl.float32) != y.to(tl.float32)
+    else:
+        result = x.to(tl.int64) != y.to(tl.int64)
+    return result.to(tl.float32)
 
 
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "ALWAYS_BOOL")])
 @triton.jit
 def not_equal_func_scalar(x, y):
-    return x.to(tl.float32) != y.to(tl.float32)
+    # See not_equal_func: exact comparison per operand class, widened to
+    # float32 so the result stores cleanly into a float8 self tensor.
+    if x.dtype.is_fp64() or y.dtype.is_fp64():
+        result = x.to(tl.float64) != y.to(tl.float64)
+    elif x.dtype.is_floating() or y.dtype.is_floating():
+        result = x.to(tl.float32) != y.to(tl.float32)
+    else:
+        result = x.to(tl.int64) != y.to(tl.int64)
+    return result.to(tl.float32)
 
 
 # Code for the comparison dtype used inside the kernels.
