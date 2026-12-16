@@ -375,14 +375,15 @@ def test_grouped_gemm_w8a8_changing_expert_rows(
     if BLOCK_SCALED_FP8:
         lengths, n = [m // 4] * 4, 192
         args, storage = grouped_gemm_inputs(lengths, n, k, strided=True)
-        stream = torch.cuda.Stream()
-        stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
-            grouped_gemm_operator(*args)
-        torch.cuda.current_stream().wait_stream(stream)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            grouped_gemm_operator(*args)
+        if flag_gems.vendor_name == "nvidia":
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                grouped_gemm_operator(*args)
+            torch.cuda.current_stream().wait_stream(stream)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                grouped_gemm_operator(*args)
         cases = [
             (lengths, n, k)
             for lengths in ([0, m - 1, 0, 1], [m // 2, 0, m // 2, 0], [0, 0, 0, m])
@@ -407,13 +408,29 @@ def test_grouped_gemm_w8a8_changing_expert_rows(
                 )
             )
             args[4].fill_(float("nan"))
-            graph.replay()
+            if flag_gems.vendor_name == "nvidia":
+                graph.replay()
+            else:
+                grouped_gemm_operator(*args)
         else:
             args, storage = grouped_gemm_inputs(lengths, n, k)
             grouped_gemm_operator(*args)
         assert_grouped_gemm_result(
             args, lengths, block_scaled=BLOCK_SCALED_FP8, storage=storage
         )
+
+
+@pytest.mark.grouped_gemm_w8a8
+@pytest.mark.skipif(
+    not BLOCK_SCALED_FP8, reason="requires block-scaled FP8 grouped GEMM"
+)
+def test_grouped_gemm_w8a8_fp8_partial_n_tile(
+    grouped_gemm_operator, grouped_gemm_inputs
+):
+    lengths = [385]
+    args, storage = grouped_gemm_inputs(lengths, 256, 128)
+    grouped_gemm_operator(*args)
+    assert_grouped_gemm_result(args, lengths, block_scaled=True, storage=storage)
 
 
 @pytest.mark.skipif(
