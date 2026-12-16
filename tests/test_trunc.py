@@ -210,14 +210,27 @@ def test_trunc_always_rounds_towards_zero(dtype):
     assert not torch.signbit(res_out[3]).item()
 
 
+def _integer_trunc_outputs(inp):
+    # Ascend aclnnTrunc accepts only floating-point tensors. Keep the
+    # integer reference exact, including values outside the FP32 range.
+    ascend = flag_gems.vendor_name == "ascend"
+    ref_inp = inp.cpu() if ascend else utils.to_reference(inp)
+    ref_out = torch.trunc(ref_inp)
+    res_out = flag_gems.trunc(inp)
+    if ascend:
+        assert res_out.device == inp.device
+        assert res_out.data_ptr() != inp.data_ptr()
+        utils.gems_assert_equal(inp.cpu(), ref_inp)
+    return ref_out, res_out
+
+
 @pytest.mark.trunc
 @pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES)
 def test_trunc_integer_input(dtype):
     """Integer inputs are already integral, so they come back unchanged."""
     inp = torch.randint(-100, 100, (32, 17), dtype=dtype, device=flag_gems.device)
 
-    ref_out = torch.trunc(utils.to_reference(inp))
-    res_out = flag_gems.trunc(inp)
+    ref_out, res_out = _integer_trunc_outputs(inp)
 
     assert res_out.dtype == dtype
     utils.gems_assert_equal(res_out, ref_out)
@@ -231,8 +244,7 @@ def test_trunc_small_int_input(dtype):
         -100, 100, (32, 17), dtype=torch.int32, device=flag_gems.device
     ).to(dtype)
 
-    ref_out = torch.trunc(utils.to_reference(inp))
-    res_out = flag_gems.trunc(inp)
+    ref_out, res_out = _integer_trunc_outputs(inp)
 
     assert res_out.dtype == dtype
     utils.gems_assert_equal(res_out, ref_out)
@@ -358,8 +370,7 @@ def test_trunc_value_ranges_byte(shape, rng, dtype):
         .to(flag_gems.device)
     )
 
-    ref_out = torch.trunc(utils.to_reference(inp))
-    res_out = flag_gems.trunc(inp)
+    ref_out, res_out = _integer_trunc_outputs(inp)
 
     assert res_out.dtype == dtype
     utils.gems_assert_equal(res_out, ref_out)
