@@ -290,11 +290,9 @@ def test_metax_silu_public_path_record(tmp_path):
     assert noncontiguous_out.shape == noncontiguous.shape
     assert record_path.exists()
     log_content = record_path.read_text()
-    assert log_content.count("GEMS_METAX SILU FORWARD") == 1
-    assert log_content.count("GEMS SILU FORWARD") == 1
-    assert log_content.index("GEMS_METAX SILU FORWARD") < log_content.index(
-        "GEMS SILU FORWARD"
-    )
+    assert log_content.count("GEMS_METAX SILU") == 1
+    assert log_content.count("GEMS SILU_FORWARD") == 1
+    assert log_content.index("GEMS_METAX SILU") < log_content.index("GEMS SILU_FORWARD")
 
 
 @pytest.mark.silu_
