@@ -90,10 +90,10 @@ def _lu_solve_impl(B, LU_data, LU_pivots, out):
 
 
 def lu_solve(B, LU_data, LU_pivots, *, out=None):
-    logger.debug("GEMS LU_SOLVE")
+    logger.debug("GEMS_KUNLUNXIN LU_SOLVE")
     return _lu_solve_impl(B, LU_data, LU_pivots, out)
 
 
 def lu_solve_out(B, LU_data, LU_pivots, *, out):
-    logger.debug("GEMS LU_SOLVE_OUT")
+    logger.debug("GEMS_KUNLUNXIN LU_SOLVE_OUT")
     return _lu_solve_impl(B, LU_data, LU_pivots, out)
