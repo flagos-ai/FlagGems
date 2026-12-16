@@ -5,17 +5,6 @@ import flag_gems
 
 from .accuracy_utils import gems_assert_close
 
-# The ltm input is built with device-side int64 torch.tril, which aborts on
-# enflame GCU (TOPSATEN_STATUS_BAD_PARAM) before the kernel is reached, so the
-# whole module is skipped on that backend only.
-pytestmark = pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason=(
-        "aten int64 tril aborts on GCU (TOPSATEN_STATUS_BAD_PARAM); the ltm "
-        "input cannot be built on the device"
-    ),
-)
-
 
 # The registry id is ``underscore_sobol_engine_scramble_`` (the aten name starts
 # with an underscore, naming Rule 2). CI derives the pytest marker from the
@@ -34,9 +23,15 @@ def test_sobol_engine_scramble_(dimension):
     sobolstate = torch.randint(
         0, 2, (dimension, MAXBIT), dtype=torch.long, device=flag_gems.device
     )
-    ltm = torch.randint(
+    ltm_source = torch.randint(
         0, 2, (dimension, MAXBIT, MAXBIT), dtype=torch.long, device=flag_gems.device
-    ).tril()
+    )
+    if flag_gems.vendor_name == "enflame":
+        # aten int64 tril aborts the GCU process (TOPSATEN_STATUS_NOT_SUPPORT),
+        # so the lower-triangular mask is built on CPU and copied to the device.
+        ltm = torch.tril(ltm_source.cpu()).to(flag_gems.device)
+    else:
+        ltm = ltm_source.tril()
 
     # The reference (aten) implementation has no CUDA kernel, so run it on CPU.
     # to_reference() would upcast the integer state to float64, which aten's

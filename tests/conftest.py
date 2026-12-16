@@ -32,6 +32,7 @@ from flag_gems.testing.reference import validate_ref_as_candidate_options
 
 BUILTIN_MARKS = {
     "filterwarnings",
+    "op_timeout",
     "parametrize",
     "skip",
     "skipif",
@@ -54,6 +55,73 @@ device = flag_gems.device
 
 TIMESTAMP = datetime.now().strftime("%Y%m%d_%H%M%S")
 REPORT_FILE = "accuracy_result.json"
+
+# Some CPU reference implementations need PyTorch built with LAPACK/BLAS; a
+# backend image whose CPU torch lacks them fails those references with a
+# fixed RuntimeError instead of a numeric mismatch. Probe once, lazily.
+_CPU_LAPACK_AVAILABLE = None
+_LAPACK_REFERENCE_ERRORS = (
+    "requires compiling PyTorch with LAPACK",
+    "requires compiling PyTorch with BLAS",
+    "LAPACK library not found",
+)
+
+
+def cpu_lapack_available():
+    """Whether the CPU torch can run the LAPACK/BLAS-backed references."""
+    global _CPU_LAPACK_AVAILABLE
+    if _CPU_LAPACK_AVAILABLE is None:
+        try:
+            torch.linalg.svd(torch.eye(2))
+            torch.linalg.qr(torch.eye(2))
+            _CPU_LAPACK_AVAILABLE = True
+        except RuntimeError:
+            _CPU_LAPACK_AVAILABLE = False
+    return _CPU_LAPACK_AVAILABLE
+
+
+def _cpu_lapack_reference_error(report):
+    """The LAPACK/BLAS build error a reference raised, if that is the cause."""
+    if not getattr(report, "failed", False):
+        return None
+    try:
+        message = report.longrepr.reprcrash.message
+    except AttributeError:
+        return None
+    for marker in _LAPACK_REFERENCE_ERRORS:
+        if marker in message:
+            return message
+    return None
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    """Skip a case whose only failure is a CPU reference needing LAPACK/BLAS.
+
+    Narrow by construction: the architecture probe must fail, the exception
+    must be the exact LAPACK/BLAS build error, and only a raised RuntimeError
+    is converted. A failed assertion (a numeric mismatch) is never skipped.
+    """
+    outcome = yield
+    report = outcome.get_result()
+    if call.excinfo is None or not issubclass(call.excinfo.type, RuntimeError):
+        return
+    if cpu_lapack_available():
+        return
+    if _cpu_lapack_reference_error(report) is None:
+        return
+    report.outcome = "skipped"
+    # pytest's status reporting keys on hasattr(report, "wasxfail"), so the
+    # attribute has to be absent (setting it to None still reports XFAIL).
+    if hasattr(report, "wasxfail"):
+        del report.wasxfail
+    report.longrepr = (
+        "tests/conftest.py",
+        0,
+        "CPU reference needs a PyTorch LAPACK/BLAS build; this image's CPU "
+        "torch has none (probed via torch.linalg.svd/qr). Environment gap, "
+        "not an operator defect.",
+    )
 
 
 def pytest_addoption(parser):
@@ -347,6 +415,40 @@ def _float64_available():
     )
 
 
+_PROFILER_KERNEL_TIME = None
+
+
+def _profiler_reports_kernel_time():
+    """Whether device profiler events carry a nonzero kernel time.
+
+    Launch-count checks select events with ``device_time_total > 0``.  Some XPU
+    stacks expose the profiler API (so ``_profiler_available`` is true) but
+    never populate CUPTI-equivalent device times, leaving every event at zero
+    even for native aten kernels.  Probe that capability with a native kernel
+    instead of treating the empty event list as a kernel-count failure.
+    """
+    global _PROFILER_KERNEL_TIME
+    if _PROFILER_KERNEL_TIME is None:
+        _PROFILER_KERNEL_TIME = False
+        if _profiler_available():
+            import torch
+
+            try:
+                with torch.profiler.profile(
+                    activities=[torch.profiler.ProfilerActivity.CUDA]
+                ) as prof:
+                    inp = torch.ones(4096, device=flag_gems.device)
+                    (inp * 2).sum().item()
+                    flag_gems.runtime.torch_device_fn.synchronize()
+            except RuntimeError:
+                pass
+            else:
+                _PROFILER_KERNEL_TIME = any(
+                    event.device_time_total > 0 for event in prof.key_averages()
+                )
+    return _PROFILER_KERNEL_TIME
+
+
 def _skip_unmeasurable_launch_count_tests(items):
     """Skip the launch-count cases whose measuring tool is missing here."""
     for item in items:
@@ -361,6 +463,16 @@ def _skip_unmeasurable_launch_count_tests(items):
             if not _float64_available():
                 item.add_marker(
                     pytest.mark.skip(reason="float64 is not supported on this platform")
+                )
+        elif getattr(item, "originalname", item.name) == (
+            "test_abs_backward_fused_kernel_count"
+        ):
+            if not _profiler_reports_kernel_time():
+                item.add_marker(
+                    pytest.mark.skip(
+                        reason="device profiler reports no kernel device time on "
+                        "this platform"
+                    )
                 )
 
 

@@ -42,21 +42,17 @@ from .consts import (
     BenchmarkMetrics,
     BenchmarkResult,
     OperationAttribute,
+    lookup_base_record_ex,
+    lookup_scaling_factor,
     model_shapes,
 )
 from .gemm_shapes import blas_cases, gemm_layouts, input_metadata
+from .mm_w8a8_fp8_utils import (
+    prepare_cuda_scaled_mm_inputs,
+    record_cuda_scaled_mm_geometry,
+)
 from .test_baddbmm import baddbmm_input_fn
 from .test_mv import mv_input_fn
-
-try:
-    from vllm.model_executor.layers.quantization.utils.fp8_utils import (
-        w8a8_triton_block_scaled_mm as vllm_w8a8_triton_block_scaled_mm,
-    )
-
-    VLLM_W8A8_BLOCK_FP8_AVAILABLE = True
-except Exception:
-    vllm_w8a8_triton_block_scaled_mm = None
-    VLLM_W8A8_BLOCK_FP8_AVAILABLE = False
 
 try:
     from flag_gems.runtime.backend._mthreads.sparse_attention import (
@@ -68,25 +64,10 @@ except Exception:
     sparse_attention_mthreads_baseline = None
     SPARSE_ATTENTION_MTHREADS_BASELINE_AVAILABLE = False
 
-try:
-    from vllm.utils.deep_gemm import (
-        fp8_gemm_nt,
-        is_deep_gemm_supported,
-        transform_sf_into_required_layout,
-    )
-
-    DEEPGEMM_AVAILABLE = is_deep_gemm_supported()
-except Exception:
-    fp8_gemm_nt = None
-    transform_sf_into_required_layout = None
-    DEEPGEMM_AVAILABLE = False
-
 
 PARALLEL_WORKER_ENV = "FLAGGEMS_BENCH_PARALLEL_WORKER"
 PARALLEL_RESULT_FILE_ENV = "FLAGGEMS_BENCH_RESULT_FILE"
 torch_device_object = flag_gems.runtime.backend.gen_torch_device_object()
-DEEPGEMM_N_MULTIPLE = 64
-DEEPGEMM_K_MULTIPLE = 128
 
 
 MUL_DEFAULT_SHAPES = [
@@ -399,81 +380,6 @@ def router_gemm_input_fn(b, m, n, k, cur_dtype, device, b_column_major):
 
 
 # ============================================================================
-# FP8 utilities (from test_blas_perf.py)
-# ============================================================================
-
-W8A8_BLOCK_FP8_MNK_SHAPES = [
-    (64, 128, 128),
-    (128, 256, 512),
-    (1, 4096, 7168),
-    (16, 4096, 7168),
-    (64, 4096, 7168),
-    (83, 7748, 3884),
-    (84, 7168, 3884),
-]
-W8A8_BLOCK_FP8_BLOCK_SIZE = [128, 128]
-
-
-def rand_fp8_tensor(shape, device, dtype):
-    finfo = torch.finfo(dtype)
-    return (
-        torch.randn(shape, device=device, dtype=torch.float32)
-        .clamp(min=finfo.min, max=finfo.max)
-        .to(dtype)
-    )
-
-
-class W8A8BlockFP8MatmulBenchmark(Benchmark):
-    """
-    Benchmark for w8a8_block_fp8_matmul.
-    """
-
-    DEFAULT_METRICS = DEFAULT_METRICS[:] + ["tflops"]
-
-    def __init__(self, *args, block_size=None, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.block_size = (
-            W8A8_BLOCK_FP8_BLOCK_SIZE[:] if block_size is None else list(block_size)
-        )
-        self.shape_desc = "M, N, K"
-
-    def set_shapes(self, shape_file_path=None):
-        self.shapes = W8A8_BLOCK_FP8_MNK_SHAPES[:]
-        self.shape_desc = "M, N, K"
-
-    def get_input_iter(self, cur_dtype) -> Generator:
-        block_n, block_k = self.block_size
-        for m, n, k in self.shapes:
-            num_k_groups = (k + block_k - 1) // block_k
-            num_n_groups = (n + block_n - 1) // block_n
-
-            A = rand_fp8_tensor((m, k), self.device, cur_dtype).contiguous()
-            B = rand_fp8_tensor((n, k), self.device, cur_dtype).contiguous()
-            As = (
-                0.01
-                * torch.rand((m, num_k_groups), dtype=torch.float32, device=self.device)
-                + 0.005
-            ).contiguous()
-            Bs = (
-                0.01
-                * torch.rand(
-                    (num_n_groups, num_k_groups),
-                    dtype=torch.float32,
-                    device=self.device,
-                )
-                + 0.005
-            ).contiguous()
-
-            yield A, B, As, Bs, self.block_size[:], torch.float16
-
-    def get_tflops(self, op, *args, **kwargs):
-        A, B = args[0], args[1]
-        m, k = A.shape
-        n = B.shape[0]
-        return 2 * m * n * k
-
-
-# ============================================================================
 # Parallel benchmark infrastructure
 # ============================================================================
 
@@ -656,21 +562,14 @@ class ParallelBenchmarkMixin:
             if self.gems_op:
                 metric.latency = self.get_latency(self.gems_op, *args, **kwargs)
             else:
-                if self.op_name == "zero_":
-                    with flag_gems.use_gems():
-                        metric.latency = self.get_latency(
-                            self.torch_op, *args, **kwargs
-                        )
-                elif self.op_name in ("mm", "mm_out"):
-                    with flag_gems.use_gems(include=[self.op_name]):
-                        metric.latency = self.get_latency(
-                            self.torch_op, *args, **kwargs
-                        )
+                if self.op_name in ("mm", "mm_out"):
+                    dispatch = flag_gems.use_gems(include=[self.op_name])
                 else:
-                    with flag_gems.use_gems(exclude=["zero_"]):
-                        metric.latency = self.get_latency(
-                            self.torch_op, *args, **kwargs
-                        )
+                    dispatch = flag_gems.use_gems(
+                        exclude=self._cache_flush_exclusions()
+                    )
+                with dispatch:
+                    metric.latency = self.get_latency(self.torch_op, *args, **kwargs)
         if "speedup" in self.to_bench_metrics:
             metric.speedup = metric.latency_base / metric.latency
         if "gbps" in self.to_bench_metrics:
@@ -696,12 +595,47 @@ class ParallelBenchmarkMixin:
             current_shape = next(expected_shapes, None)
             metric = BenchmarkMetrics()
             try:
-                args, kwargs = self.unpack_to_args_kwargs(
-                    self._baseline_input(input_item)
-                )
-                context = self._capture_external_baseline(args, kwargs)
                 metric = self._build_metric_from_input(input_item)
-                self._apply_external_baseline(metric, dtype, context)
+                if Config.base_data is not None and metric.latency:
+                    base_rec, miss_reason = lookup_base_record_ex(
+                        Config.base_data,
+                        self.op_name,
+                        dtype,
+                        metric.shape_detail,
+                        self.base_variant,
+                    )
+                    base_ms = base_rec.get("latency_ms") if base_rec else None
+                    if base_ms is not None:
+                        # Both baseline (latency_ms) and metric.latency are in
+                        # milliseconds, so the raw ratio is dimensionless.
+                        speedup = base_ms / metric.latency
+                        # Normalize away the hardware peak gap: divide by this
+                        # vendor's scaling factor for the baseline's bottleneck
+                        # resource. factor = vendor_peak / H800_peak, so a
+                        # weaker chip (factor<1) is credited accordingly; the
+                        # result is "achievement vs the chip's due share",
+                        # 1.0 meaning it hits its hardware potential. Missing
+                        # factor -> keep the raw ratio.
+                        factor = lookup_scaling_factor(
+                            Config.base_data,
+                            flag_gems.vendor_name,
+                            base_rec.get("bottle_neck_unit"),
+                            dtype,
+                        )
+                        if factor:
+                            speedup /= factor
+                        metric.compared_speedup = speedup
+                        print(
+                            f"[vs Base] {self.op_name} shape={metric.shape_detail} "
+                            f"base={base_ms:.6f}ms gems={metric.latency:.6f}ms "
+                            f"factor={factor} vs_base={speedup:.3f}"
+                        )
+                    else:
+                        # No baseline match: record and print the precise
+                        # reason (op / shape / dtype missing) so it can be
+                        # aggregated later.
+                        metric.base_miss_reason = miss_reason
+                        print(f"[vs Base][MISS] {miss_reason}")
             except Exception as e:
                 metric.error_msg = str(e)
                 self._record_failed_shape(current_shape)
@@ -886,8 +820,8 @@ class ParallelBenchmarkMixin:
             "--shape_file",
             tmp_shape_path,
         ]
-        if Config.base_data is not None:
-            cmd.extend(["--base-data", str(Path(Config.base_data.source).resolve())])
+        if Config.base_data is not None and Config.base_data_path:
+            cmd.extend(["--base-data", str(Path(Config.base_data_path).resolve())])
         if self.should_forward_parallel_dtype(dtype_name):
             cmd.extend(["--dtypes", dtype_name])
         if Config.user_desired_metrics:
@@ -1008,6 +942,8 @@ class ParallelBenchmarkMixin:
         return [metric for _, _, metric in merged_metrics]
 
     def run(self):
+        if getattr(Config, "kernel_check", False):
+            return super().run()
         if Config.query:
             self.init_default_config()
             attri = OperationAttribute(
@@ -1123,8 +1059,17 @@ class ParallelMmW8A8Fp8Benchmark(ParallelBlasBenchmark):
     def get_parallel_metric_group_size(self, shape):
         return 1
 
+    def _build_metric_from_input(self, input_item):
+        metric = super()._build_metric_from_input(input_item)
+        if flag_gems.vendor_name == "nvidia":
+            record_cuda_scaled_mm_geometry(metric, input_item)
+        return metric
+
     def get_latency(self, op, *args, **kwargs):
-        if op is not self.torch_op:
+        if op is self.torch_op:
+            if flag_gems.vendor_name == "nvidia":
+                args = prepare_cuda_scaled_mm_inputs(*args)
+        else:
             # Populate descriptor, output, and autotune caches
             # before CUDA Graph capture so replay measures the FP8 GEMM only.
             for _ in range(2):
@@ -1232,7 +1177,12 @@ class ParallelMulBenchmark(ParallelBenchmarkMixin, Benchmark):
 
 class ParallelRouterGemmBenchmark(ParallelBenchmarkMixin, RouterGemmBenchmark):
     # NVIDIA and Cambricon report through the dedicated Router GEMM benchmark.
-    RECORD_PARALLEL_RESULTS = flag_gems.vendor_name == "thead"
+    RECORD_PARALLEL_RESULTS = flag_gems.vendor_name in (
+        "thead",
+        "mthreads",
+        "ascend",
+        "hygon",
+    )
 
     def get_parallel_metric_group_size(self, shape):
         return len(
@@ -1280,174 +1230,6 @@ class ParallelRouterGemmBenchmark(ParallelBenchmarkMixin, RouterGemmBenchmark):
 
         self.shapes = normalized_shapes
         self.shape_desc = "M, N, K"
-
-
-class ParallelW8A8BlockFP8MatmulBenchmark(
-    ParallelBenchmarkMixin, W8A8BlockFP8MatmulBenchmark
-):
-    SHAPE_CONFIG_KEYS = ("w8a8_block_fp8_matmul", "BlasBenchmark")
-
-    def set_more_shapes(self):
-        if os.environ.get(PARALLEL_WORKER_ENV):
-            return []
-        return BlasBenchmark.set_more_shapes(self)
-
-    def should_forward_parallel_dtype(self, dtype_name):
-        if Config.user_desired_dtypes is None and dtype_name.startswith("fp8"):
-            return False
-        return True
-
-    def set_shapes(self, shape_file_path=None):
-        if not os.path.isfile(shape_file_path):
-            raise FileNotFoundError(f"Shape file '{shape_file_path}' does not exist.")
-
-        with open(shape_file_path, "r") as shape_file:
-            yaml_config = yaml.safe_load(shape_file) or {}
-
-        for shape_key in self._get_shape_config_keys():
-            if shape_key in yaml_config:
-                self.shapes = yaml_config[shape_key].get(
-                    "shapes", Benchmark.DEFAULT_SHAPES
-                )
-                break
-        else:
-            self.shapes = Benchmark.DEFAULT_SHAPES
-
-        self.shapes = [tuple(shape) for shape in self.shapes]
-        if (
-            Config.bench_level == BenchLevel.COMPREHENSIVE
-            and not Config.query
-            and not os.environ.get(PARALLEL_WORKER_ENV)
-        ):
-            additional_shapes = self.set_more_shapes()
-            if additional_shapes:
-                self.shapes = list(dict.fromkeys(self.shapes + additional_shapes))
-
-        normalized_shapes = []
-        for shape in self.shapes:
-            if len(shape) == 4:
-                _, m, n, k = shape
-                normalized_shapes.append((m, n, k))
-            elif len(shape) == 3:
-                normalized_shapes.append(shape)
-            else:
-                raise ValueError(
-                    "w8a8_block_fp8_matmul benchmark expects shapes in (M, N, K) "
-                    "or (B, M, N, K) format."
-                )
-
-        self.shapes = normalized_shapes
-        self.shape_desc = "M, N, K"
-
-
-def _deepgemm_block_scaled_mm(A, B, As_dg, Bs_dg, output):
-    fp8_gemm_nt((A, As_dg), (B, Bs_dg), output)
-    return output
-
-
-class ParallelW8A8BlockFP8DeepGemmBenchmark(ParallelW8A8BlockFP8MatmulBenchmark):
-    def __init__(self, *args, output_dtype=torch.bfloat16, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.output_dtype = output_dtype
-
-    def set_shapes(self, shape_file_path=None):
-        super().set_shapes(shape_file_path)
-        self.shapes = [
-            (m, n, k)
-            for m, n, k in self.shapes
-            if n % DEEPGEMM_N_MULTIPLE == 0 and k % DEEPGEMM_K_MULTIPLE == 0
-        ]
-
-    def get_input_iter(self, cur_dtype):
-        block_n, block_k = self.block_size
-        recipe = (1, 128, 128)
-
-        for m, n, k in self.shapes:
-            num_k_groups = (k + block_k - 1) // block_k
-            num_n_groups = (n + block_n - 1) // block_n
-
-            A = rand_fp8_tensor((m, k), self.device, cur_dtype).contiguous()
-            B = rand_fp8_tensor((n, k), self.device, cur_dtype).contiguous()
-            As = (
-                0.01
-                * torch.rand((m, num_k_groups), dtype=torch.float32, device=self.device)
-                + 0.005
-            ).contiguous()
-            Bs = (
-                0.01
-                * torch.rand(
-                    (num_n_groups, num_k_groups),
-                    dtype=torch.float32,
-                    device=self.device,
-                )
-                + 0.005
-            ).contiguous()
-
-            As_dg = transform_sf_into_required_layout(
-                sf=As.unsqueeze(0),
-                mn=m,
-                k=k,
-                recipe=recipe,
-                num_groups=1,
-                is_sfa=True,
-            ).squeeze(0)
-            Bs_dg = transform_sf_into_required_layout(
-                sf=Bs.unsqueeze(0),
-                mn=n,
-                k=k,
-                recipe=recipe,
-                num_groups=1,
-                is_sfa=False,
-            ).squeeze(0)
-            output = torch.empty((m, n), dtype=self.output_dtype, device=self.device)
-
-            yield (
-                A,
-                B,
-                As_dg,
-                Bs_dg,
-                output,
-            ), (
-                A,
-                B,
-                As,
-                Bs,
-                self.block_size[:],
-                self.output_dtype,
-            )
-
-    def _baseline_input(self, input_item):
-        dg_input, _ = input_item
-        return dg_input
-
-    def _build_metric_from_input(self, input_item):
-        dg_input, gems_input = input_item
-        metric = BenchmarkMetrics()
-
-        dg_args, dg_kwargs = self.unpack_to_args_kwargs(dg_input)
-        gems_args, gems_kwargs = self.unpack_to_args_kwargs(gems_input)
-        metric.shape_detail = self.record_shapes(*gems_args, **gems_kwargs)
-
-        if "latency_base" in self.to_bench_metrics:
-            metric.latency_base = self.get_latency(self.torch_op, *dg_args, **dg_kwargs)
-        if "latency" in self.to_bench_metrics:
-            metric.latency = self.get_latency(self.gems_op, *gems_args, **gems_kwargs)
-        if "speedup" in self.to_bench_metrics:
-            metric.speedup = metric.latency_base / metric.latency
-        if "tflops" in self.to_bench_metrics:
-            metric.tflops = (
-                self.get_tflops(self.torch_op, *dg_args, **dg_kwargs)
-                / metric.latency
-                / 1e12
-                * 1e3
-            )
-        return metric
-
-    def get_tflops(self, op, *args, **kwargs):
-        A, B = args[0], args[1]
-        m, k = A.shape
-        n = B.shape[0]
-        return 2 * m * n * k
 
 
 #
@@ -1598,6 +1380,7 @@ def test_blas_benchmark(op_name, torch_op, input_fn, bench_cls):
     bench = bench_cls(
         input_fn=input_fn,
         op_name=op_name,
+        hygon_native_cache_flush=op_name in ("addmm", "bmm", "baddbmm"),
         torch_op=torch_op,
         dtypes=consts.FP16_BF16_DTYPES,
     )
@@ -1634,43 +1417,6 @@ def test_mm_w8a8_fp8():
         ),
     )
     bench.set_gems(_mm_w8a8_fp8_out_cached)
-    bench.run()
-
-
-@pytest.mark.w8a8_block_fp8_matmul
-def test_perf_w8a8_block_fp8_matmul():
-    if not VLLM_W8A8_BLOCK_FP8_AVAILABLE:
-        pytest.skip("w8a8_block_fp8_matmul benchmark requires vLLM baseline operator")
-    if len(consts.FP8_DTYPES) == 0:
-        pytest.skip(
-            "w8a8_block_fp8_matmul benchmark requires CUDA device with FP8 support"
-        )
-
-    bench = ParallelW8A8BlockFP8MatmulBenchmark(
-        op_name="w8a8_block_fp8_matmul",
-        torch_op=vllm_w8a8_triton_block_scaled_mm,
-        dtypes=consts.FP8_DTYPES,
-    )
-    bench.set_gems(flag_gems.w8a8_block_fp8_matmul)
-    bench.run()
-
-
-@pytest.mark.w8a8_block_fp8_matmul_deepgemm
-def test_perf_w8a8_block_fp8_matmul_deepgemm():
-    if not DEEPGEMM_AVAILABLE:
-        pytest.skip("DeepGEMM is not available on this platform")
-    if len(consts.FP8_DTYPES) == 0:
-        pytest.skip(
-            "w8a8_block_fp8_matmul benchmark requires CUDA device with FP8 support"
-        )
-
-    bench = ParallelW8A8BlockFP8DeepGemmBenchmark(
-        op_name="w8a8_block_fp8_matmul_deepgemm",
-        torch_op=_deepgemm_block_scaled_mm,
-        dtypes=consts.FP8_DTYPES,
-        output_dtype=torch.bfloat16,
-    )
-    bench.set_gems(flag_gems.w8a8_block_fp8_matmul)
     bench.run()
 
 
