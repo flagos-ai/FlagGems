@@ -131,7 +131,7 @@ def sigmoid_backward_kernel(
 
 
 def sigmoid(self):
-    logger.debug("GEMS_SPACEMIT SIGMOID_FORWARD")
+    logger.debug("GEMS_SPACEMIT SIGMOID")
     A = self.contiguous()
     out = torch.empty_like(A)
     n_elements = A.numel()
@@ -154,7 +154,7 @@ def sigmoid_backward(grad_output, output):
 
 
 def sigmoid_(A):
-    logger.debug("GEMS_SPACEMIT SIGMOID__FORWARD")
+    logger.debug("GEMS_SPACEMIT SIGMOID_")
     A_contig = A.contiguous()
     n_elements = A_contig.numel()
     with torch_device_fn.device(A.device):
