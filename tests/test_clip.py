@@ -174,6 +174,10 @@ def test_accuracy_clip_fp8(shape, maxi, mini, isnone, dtype):
     ref_out = torch.clip(ref_inp, min=mini, max=maxi).to(dtype)
     res_out = flag_gems.clip(inp, mini=mini, maxi=maxi)
 
+    if flag_gems.vendor_name == "mthreads":
+        # MUSA cannot compare float8 tensors directly (assert_close raises).
+        res_out = res_out.float()
+        ref_out = ref_out.float()
     gems_assert_equal(res_out, ref_out)
 
 
@@ -198,6 +202,10 @@ def test_accuracy_clip__fp8(shape, maxi, mini, isnone, dtype):
     ref_out = torch.clip_(ref_inp.clone(), min=mini, max=maxi).to(dtype)
     res_out = flag_gems.clip_(inp.clone(), mini=mini, maxi=maxi)
 
+    if flag_gems.vendor_name == "mthreads":
+        # MUSA cannot compare float8 tensors directly (assert_close raises).
+        res_out = res_out.float()
+        ref_out = ref_out.float()
     gems_assert_equal(res_out, ref_out)
 
 
