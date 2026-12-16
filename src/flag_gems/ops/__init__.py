@@ -322,7 +322,10 @@ from flag_gems.ops._native_batch_norm_legit_no_training import (
 )
 from flag_gems.ops._native_multi_head_attention import _native_multi_head_attention
 from flag_gems.ops._neg_view_copy import _neg_view_copy, _neg_view_copy_out
-from flag_gems.ops._nested_from_padded import _nested_from_padded
+from flag_gems.ops._nested_from_padded import (
+    _nested_from_padded,
+    nested_from_padded_backward,
+)
 from flag_gems.ops._nested_from_padded_and_nested_example import (
     _nested_from_padded_and_nested_example,
 )
@@ -415,6 +418,7 @@ from flag_gems.ops._sparse_log_softmax import (
     _sparse_log_softmax,
     _sparse_log_softmax_int,
     _sparse_log_softmax_out,
+    sparse_log_softmax_backward,
 )
 from flag_gems.ops._sparse_log_softmax_backward_data import (
     _sparse_log_softmax_backward_data,
@@ -1006,7 +1010,7 @@ from flag_gems.ops.ge import ge, ge_scalar
 from flag_gems.ops.ge_ import ge_scalar_, ge_tensor_
 from flag_gems.ops.gelu import gelu, gelu_, gelu_backward
 from flag_gems.ops.geometric import geometric, geometric_
-from flag_gems.ops.geqrf import geqrf
+from flag_gems.ops.geqrf import geqrf, geqrf_backward
 from flag_gems.ops.ger import run as ger
 from flag_gems.ops.glu import glu, glu_backward
 from flag_gems.ops.glu_backward_jvp import glu_backward_jvp
@@ -1435,7 +1439,7 @@ from flag_gems.ops.pad import constant_pad_nd, pad
 from flag_gems.ops.pad_sequence import pad_sequence
 from flag_gems.ops.padded_dense_to_jagged_forward import _padded_dense_to_jagged_forward
 from flag_gems.ops.pairwise_distance import pairwise_distance
-from flag_gems.ops.pdist import pdist
+from flag_gems.ops.pdist import pdist, pdist_backward
 from flag_gems.ops.permute_copy import permute_copy
 from flag_gems.ops.pin_memory import pin_memory
 from flag_gems.ops.pinverse import pinverse
@@ -2840,6 +2844,7 @@ __all__ = [
     "geometric",
     "geometric_",
     "geqrf",
+    "geqrf_backward",
     "ger",
     "glu",
     "glu_backward",
@@ -3249,6 +3254,7 @@ __all__ = [
     "negative",
     "negative_",
     "nested_compute_contiguous_strides_offsets",
+    "nested_from_padded_backward",
     "nested_from_padded_tensor_backward",
     "nested_tensor_storage_offsets",
     "nested_to_padded_tensor",
@@ -3298,6 +3304,7 @@ __all__ = [
     "pad_sequence",
     "pairwise_distance",
     "pdist",
+    "pdist_backward",
     "permute_copy",
     "pin_memory",
     "pinverse",
@@ -3541,6 +3548,7 @@ __all__ = [
     "sparse_csr_tensor",
     "sparse_csr_tensor_unsafe",
     "sparse_dim",
+    "sparse_log_softmax_backward",
     "sparse_mask",
     "sparse_mask_out",
     "sparse_resize_",

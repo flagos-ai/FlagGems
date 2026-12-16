@@ -31,6 +31,7 @@ _NVIDIA_NAN_SEMANTICS = tl.constexpr(runtime_device.vendor_name == "nvidia")
 # path ("Cannot bitcast data-type of size 32 to data-type of size 16"). Flip
 # the bf16 sign bit at fp32 register width instead, which is exact for bf16.
 _XPU_WIDENS_BF16 = tl.constexpr(runtime_device.vendor_name == "kunlunxin")
+_MTHREADS_BF16_NEG = tl.constexpr(runtime_device.vendor_name == "mthreads")
 
 
 @triton.jit
@@ -69,13 +70,17 @@ def _negative_value(x):
         return _flip_sign_bit(x, tl.uint64, 64)
     elif x.dtype == tl.float32:
         return _flip_sign_bit(x, tl.uint32, 32)
-    elif x.dtype == tl.float16:
-        return _flip_sign_bit(x, tl.uint16, 16)
+    elif x.dtype == tl.bfloat16 and _MTHREADS_BF16_NEG:
+        # MUSA LLVM on mp_31 cannot select scalar bf16 fneg, and it folds the
+        # sign-bit XOR into fneg even on the non-NaN path (#11955). bf16 is
+        # exactly representable in fp32, so negate there and narrow back;
+        # this keeps signed zeros and the native NaN behavior intact.
+        return _flip_sign_bit(x.to(tl.float32), tl.uint32, 32).to(tl.bfloat16)
     elif x.dtype == tl.bfloat16 and _XPU_WIDENS_BF16:
         wide = x.to(tl.float32).to(tl.uint32, bitcast=True)
         wide = wide ^ (tl.full((), 1, tl.uint32) << 31)
         return wide.to(tl.float32, bitcast=True).to(tl.bfloat16)
-    elif x.dtype == tl.bfloat16:
+    elif x.dtype == tl.float16 or x.dtype == tl.bfloat16:
         return _flip_sign_bit(x, tl.uint16, 16)
     else:
         return -x
