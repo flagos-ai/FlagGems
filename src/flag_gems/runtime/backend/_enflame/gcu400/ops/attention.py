@@ -1025,10 +1025,16 @@ def _attn_bwd_dkdv(
         do = tl.load(
             do_ptrs, mask=offs_m_mask[:, None] & hd_mask[None, :], other=0.0
         )  # (BLOCK_M1, BLOCK_DMODEL)
+        # Fully masked q tiles can still load NaN instead of other=0.0; zero them so 0*NaN does not poison dV.
+        do = tl.where(offs_m_mask[:, None] & hd_mask[None, :], do, 0.0)
         # do = tl.load(do_ptrs, mask=offs_m_mask[:, None], other=0.0) # (BLOCK_M1, BLOCK_DMODEL)
 
         # Compute dV.
-        dv += tl.dot(pT, do.to(tl.float32))  # (BLOCK_N1, BLOCK_DMODEL)
+        # GCU fp32 tl.dot miscomputes this dot; a hi+lo 16-bit pair restores fp32-level precision.
+        pT_hi = pT.to(do.dtype)
+        pT_lo = (pT - pT_hi.to(tl.float32)).to(do.dtype)
+        dv += tl.dot(pT_hi, do)  # (BLOCK_N1, BLOCK_DMODEL)
+        dv += tl.dot(pT_lo, do)
         # D (= delta) is pre-divided by ds_scale.
         Di = tl.load(D + offs_m, mask=offs_m_mask, other=0.0)  # (BLOCK_M1, )
 
@@ -1111,10 +1117,11 @@ def _attn_bwd_dq(
         dp = tl.dot(do, vT).to(tl.float32)
         ds = p * (dp - Di[:, None])
         ds = tl.where(mask, ds, 0.0)
-        # Compute dQ.
-        # The dot product here is fp32 (same as dv): rounding dS to fp16 would add a 2^-11
-        # quantization error, and after a long-sequence accumulation the near-zero dq elements hit atol.
-        dq += tl.dot(ds, tl.trans(kT).to(tl.float32))
+        # GCU fp32 tl.dot miscomputes this dot; a hi+lo 16-bit pair restores fp32-level precision.
+        ds_hi = ds.to(kT.dtype)
+        ds_lo = (ds - ds_hi.to(tl.float32)).to(kT.dtype)
+        dq += tl.dot(ds_hi, tl.trans(kT))
+        dq += tl.dot(ds_lo, tl.trans(kT))
         # Increment pointers.
         curr_n += step_n
     return dq
