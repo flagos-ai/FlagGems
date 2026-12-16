@@ -854,3 +854,25 @@ def test_index_put__half_accumulate_duplicates(op_name, dtype):
 
     out = getattr(flag_gems, op_name)(inp, [index], values, True)
     utils.gems_assert_close(out, ref_inp, dtype)
+
+
+@pytest.mark.index_put
+@pytest.mark.index_put_
+@pytest.mark.parametrize("size", [63, 100, 129])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_index_put_mask_overwrite_partial_tile(size, dtype):
+    # Keep both interior and last-vector lanes live with distinct sources.
+    x = torch.arange(size, dtype=dtype)
+    mask = torch.arange(size) % 3 == 1
+    mask[-2:] = True
+    values = -torch.arange(1, int(mask.sum()) + 1, dtype=x.dtype)
+    expected = torch.index_put(x, (mask,), values, False)
+    dst = x.to(flag_gems.device).clone()
+    indices = [mask.to(flag_gems.device)]
+    src = values.to(flag_gems.device)
+    actual = flag_gems.index_put(dst, indices, src, False)
+    utils.gems_assert_equal(actual.cpu(), expected)
+    utils.gems_assert_equal(dst.cpu(), x)
+    result = flag_gems.index_put_(dst, indices, src, False)
+    assert result is dst
+    utils.gems_assert_equal(result.cpu(), expected)
