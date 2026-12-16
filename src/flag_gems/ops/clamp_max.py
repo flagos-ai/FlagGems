@@ -18,8 +18,12 @@ import logging
 import torch
 
 from flag_gems.ops.clamp import _clamp_impl
+from flag_gems.utils.type_utils import convert_scalar_to_dtype
 
 logger = logging.getLogger(__name__)
+
+# The Ascend backend imports this compatibility name.
+_convert_scalar = convert_scalar_to_dtype
 
 
 class ClampMaxFunction(torch.autograd.Function):
