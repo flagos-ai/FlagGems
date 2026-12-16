@@ -106,12 +106,12 @@ def _erfinv_out(A):
 
 
 def erfinv(x):
-    logger.debug("GEMS_ENFLAME ERFINV")
+    logger.debug("GEMS_ENFLAME_GCU400 ERFINV")
     return _erfinv_out(x)
 
 
 def erfinv_(x):
-    logger.debug("GEMS_ENFLAME ERFINV_")
+    logger.debug("GEMS_ENFLAME_GCU400 ERFINV_")
     if not x.is_contiguous():
         x.copy_(_erfinv_out(x))
         return x

@@ -201,7 +201,7 @@ def _scan_config(M):
 
 
 def mode(inp, dim=-1, keepdim=False):
-    logger.debug("GEMS_ENFLAME MODE")
+    logger.debug("GEMS_ENFLAME_GCU400 MODE")
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
 
     shape = list(inp.shape)

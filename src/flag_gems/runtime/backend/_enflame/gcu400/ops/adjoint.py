@@ -43,7 +43,7 @@ def adjoint(self: torch.Tensor) -> torch.Tensor:
     operators (verified: registering only ``adjoint`` cannot re-enter this
     implementation), and for 1-D inputs they raise the same
     "matrices or batches of matrices" ``RuntimeError`` as native ``adjoint``.
-    logger.debug("GEMS_ENFLAME ADJOINT")
+    logger.debug("GEMS_ENFLAME_GCU400 ADJOINT")
 
     Perf note (gcu400 local copy): this op is a pure host-side metadata
     view with zero device work, so its cost is Python call overhead only.
@@ -59,6 +59,7 @@ def adjoint(self: torch.Tensor) -> torch.Tensor:
     only, visible in operator/wrapper modes where we already beat native
     (1.09 vs 1.35us median across dtypes).
     """
+    logger.debug("GEMS_ENFLAME_GCU400 ADJOINT")
     ndim = self.dim()
     if ndim == 0:
         # 0-D: native adjoint() emits a deprecation warning and degrades to

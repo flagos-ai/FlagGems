@@ -29,9 +29,13 @@ fused into a single kernel launch (per-program tensor selection by cumulative
 block count); noncontiguous tensors use a row/stride-decomposition kernel.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _FLAT_BLOCK = 1024
 _FLAT_WARPS = 4
@@ -401,6 +405,7 @@ def _run_dual(tensors, others):
 
 
 def foreach_clamp_min_scalar(self, scalar):
+    logger.debug("GEMS_METAX FOREACH_CLAMP_MIN_SCALAR")
     tensors = self
     if isinstance(tensors, torch.Tensor):
         tensors = (tensors,)

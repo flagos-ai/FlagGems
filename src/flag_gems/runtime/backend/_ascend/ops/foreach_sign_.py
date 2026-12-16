@@ -25,9 +25,13 @@ tensor index, because a launch on this platform costs far more than the element
 work of a small tensor.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # element math
@@ -357,6 +361,7 @@ def _is_flat(t):
 
 
 def foreach_sign_(self):
+    logger.debug("GEMS_ASCEND FOREACH_SIGN_")
     tensors = self
     if not isinstance(tensors, (list, tuple)):
         raise TypeError("argument 'self' must be tuple of Tensors")
