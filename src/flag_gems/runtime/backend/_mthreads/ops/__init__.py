@@ -241,6 +241,7 @@ from .linalg_inv_ex import linalg_inv_ex
 from .linalg_ldl_factor_ex import ldl_factor_ex
 from .linalg_ldl_solve import linalg_ldl_solve
 from .linalg_multi_dot import linalg_multi_dot
+from .linalg_multi_dot_out import linalg_multi_dot_out
 from .linalg_tensorinv import linalg_tensorinv
 from .log import log
 from .log2_ import log2_
@@ -588,6 +589,7 @@ __all__ = [
     "linalg_inv_ex",
     "linalg_ldl_solve",
     "linalg_multi_dot",
+    "linalg_multi_dot_out",
     "linalg_tensorinv",
     "log",
     "log10",
