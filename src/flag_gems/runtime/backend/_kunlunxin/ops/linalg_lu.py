@@ -1486,7 +1486,7 @@ def linalg_lu(input, *, pivot=True):
         return LinalgLUResult(P, L, U)
     with torch_device_fn.device(input.device):
         lu, pivots = _linalg_lu_factor(input, pivot)
-        P, L, U = lu_unpack(lu, pivots, unpack_data=True, unpack_pivots=True)
+        P, L, U = lu_unpack(lu, pivots, unpack_data=True, unpack_pivots=pivot)
     return LinalgLUResult(P, L, U)
 
 
@@ -1537,7 +1537,7 @@ def linalg_lu_out(input, *, pivot=True, P=None, L=None, U=None, out=None):
     with torch_device_fn.device(input.device):
         lu, pivots = _linalg_lu_factor(input, pivot)
         P_res, L_res, U_res = lu_unpack(
-            lu, pivots, unpack_data=True, unpack_pivots=True
+            lu, pivots, unpack_data=True, unpack_pivots=pivot
         )
 
     if P_res.numel() > 0:
