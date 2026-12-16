@@ -19,6 +19,7 @@ import torch
 from packaging.version import parse as _parse_version
 
 from flag_gems import deprecated as _deprecated
+from flag_gems import ops as _ops
 from flag_gems import testing  # noqa: F401
 from flag_gems import runtime
 from flag_gems.config import aten_patch_list, resolve_user_setting
@@ -2582,7 +2583,16 @@ _FULL_CONFIG = (
         None,
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
-    ("rot90", rot90),
+    (
+        "rot90",
+        rot90,
+        None,
+        (
+            ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if rot90 is _ops.rot90
+            else ()
+        ),
+    ),
     (
         "round",
         round,
