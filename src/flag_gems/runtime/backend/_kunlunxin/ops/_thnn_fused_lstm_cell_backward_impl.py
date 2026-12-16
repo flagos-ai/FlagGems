@@ -20,6 +20,14 @@ _tanh = tl_extra_shim.tanh
 _BIAS_PAD = 256
 
 
+@triton.jit
+def _masked_load(ptr, mask, USE_OTHER: tl.constexpr):
+    if USE_OTHER:
+        return tl.load(ptr, mask=mask, other=0.0)
+    else:
+        return tl.load(ptr, mask=mask)
+
+
 @libentry()
 @triton.jit(do_not_specialize=["N"])
 def _lstm_cell_bwd_kernel(
@@ -33,6 +41,7 @@ def _lstm_cell_bwd_kernel(
     N,
     H: tl.constexpr,
     BLOCK: tl.constexpr,
+    USE_OTHER: tl.constexpr,
 ):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
@@ -41,20 +50,20 @@ def _lstm_cell_bwd_kernel(
     h = offs % H
     ws_row = b * (4 * H)
 
-    i_gate = tl.load(workspace_ptr + ws_row + h, mask=mask, other=0.0).to(tl.float32)
-    f_gate = tl.load(workspace_ptr + ws_row + H + h, mask=mask, other=0.0).to(
+    i_gate = _masked_load(workspace_ptr + ws_row + h, mask, USE_OTHER).to(tl.float32)
+    f_gate = _masked_load(workspace_ptr + ws_row + H + h, mask, USE_OTHER).to(
         tl.float32
     )
-    g_gate = tl.load(workspace_ptr + ws_row + 2 * H + h, mask=mask, other=0.0).to(
+    g_gate = _masked_load(workspace_ptr + ws_row + 2 * H + h, mask, USE_OTHER).to(
         tl.float32
     )
-    o_gate = tl.load(workspace_ptr + ws_row + 3 * H + h, mask=mask, other=0.0).to(
+    o_gate = _masked_load(workspace_ptr + ws_row + 3 * H + h, mask, USE_OTHER).to(
         tl.float32
     )
-    ghy = tl.load(grad_hy_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    gcy = tl.load(grad_cy_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    cxv = tl.load(cx_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    cyv = tl.load(cy_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    ghy = _masked_load(grad_hy_ptr + offs, mask, USE_OTHER).to(tl.float32)
+    gcy = _masked_load(grad_cy_ptr + offs, mask, USE_OTHER).to(tl.float32)
+    cxv = _masked_load(cx_ptr + offs, mask, USE_OTHER).to(tl.float32)
+    cyv = _masked_load(cy_ptr + offs, mask, USE_OTHER).to(tl.float32)
 
     tanh_cy = _tanh(cyv)
     d_cy = ghy * o_gate * (1.0 - tanh_cy * tanh_cy) + gcy
@@ -127,13 +136,14 @@ def _bias_grad_kernel(
     B: tl.constexpr,
     M,
     BLOCK_M: tl.constexpr,
+    USE_OTHER: tl.constexpr,
 ):
     pid = tl.program_id(0)
     offs = pid * BLOCK_M + tl.arange(0, BLOCK_M)
     m_mask = offs < M
     acc = tl.zeros((BLOCK_M,), dtype=tl.float32)
     for b in tl.static_range(B):
-        acc += tl.load(grad_gates_ptr + b * M + offs, mask=m_mask, other=0.0)
+        acc += _masked_load(grad_gates_ptr + b * M + offs, m_mask, USE_OTHER)
     tl.store(
         grad_biases_ptr + offs,
         acc.to(grad_biases_ptr.dtype.element_ty),
@@ -209,20 +219,21 @@ def _lstm_cell_bwd_b1_kernel(
     N,
     H: tl.constexpr,
     BLOCK: tl.constexpr,
+    USE_OTHER: tl.constexpr,
 ):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < N
     h = offs
 
-    i_gate = tl.load(workspace_ptr + h, mask=mask, other=0.0).to(tl.float32)
-    f_gate = tl.load(workspace_ptr + H + h, mask=mask, other=0.0).to(tl.float32)
-    g_gate = tl.load(workspace_ptr + 2 * H + h, mask=mask, other=0.0).to(tl.float32)
-    o_gate = tl.load(workspace_ptr + 3 * H + h, mask=mask, other=0.0).to(tl.float32)
-    ghy = tl.load(grad_hy_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    gcy = tl.load(grad_cy_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    cxv = tl.load(cx_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    cyv = tl.load(cy_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    i_gate = _masked_load(workspace_ptr + h, mask, USE_OTHER).to(tl.float32)
+    f_gate = _masked_load(workspace_ptr + H + h, mask, USE_OTHER).to(tl.float32)
+    g_gate = _masked_load(workspace_ptr + 2 * H + h, mask, USE_OTHER).to(tl.float32)
+    o_gate = _masked_load(workspace_ptr + 3 * H + h, mask, USE_OTHER).to(tl.float32)
+    ghy = _masked_load(grad_hy_ptr + offs, mask, USE_OTHER).to(tl.float32)
+    gcy = _masked_load(grad_cy_ptr + offs, mask, USE_OTHER).to(tl.float32)
+    cxv = _masked_load(cx_ptr + offs, mask, USE_OTHER).to(tl.float32)
+    cyv = _masked_load(cy_ptr + offs, mask, USE_OTHER).to(tl.float32)
 
     tanh_cy = _tanh(cyv)
     d_cy = ghy * o_gate * (1.0 - tanh_cy * tanh_cy) + gcy
@@ -275,7 +286,10 @@ def _thnn_fused_lstm_cell_backward_impl(
     bias_width = 4 * hidden_size
     # For batch_size == 1 the bias is just grad_input_gates row 0, so the
     # per-element backward and the bias copy share one launch (saves a launch).
-    fuse_b1 = has_bias and batch_size == 1 and N < 256
+    fuse_b1 = has_bias and batch_size == 1
+    # fp32 masked loads skip the `other=0.0` fill (bit-identical outputs);
+    # 16-bit keeps the zero fill, which is what the earlier validation covered.
+    use_other = cx.dtype != torch.float32
     # The padded reduce only pays once the batch chain is long enough to dominate
     # the width penalty; at batch 8 the two measured within noise of each other
     # (and one shape regressed), so it is kept for batch 16 and up.
@@ -334,6 +348,7 @@ def _thnn_fused_lstm_cell_backward_impl(
                     N,
                     hidden_size,
                     BLOCK,
+                    use_other,
                     num_warps=4,
                 )
             elif 256 <= N <= 2048 and (N & (N - 1)) == 0:
@@ -366,6 +381,7 @@ def _thnn_fused_lstm_cell_backward_impl(
                     N,
                     hidden_size,
                     BLOCK,
+                    use_other,
                     num_warps=4 if BLOCK == 128 else 2,
                 )
         # batch_size == 0 still needs grad_biases filled (ATen returns zeros);
@@ -416,6 +432,7 @@ def _thnn_fused_lstm_cell_backward_impl(
                     batch_size,
                     bias_width,
                     BLOCK_M,
+                    use_other,
                     num_warps=2,
                 )
 
