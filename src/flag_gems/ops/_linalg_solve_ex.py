@@ -52,24 +52,24 @@ _DEVICE_KEYSET = torch._C.DispatchKeySet(
 _CAN_CAPTURE_NATIVE_KERNELS = hasattr(torch.library, "get_kernel")
 
 if _CAN_CAPTURE_NATIVE_KERNELS:
-    _NATIVE_LU_FACTOR_EX = {
-        key: torch.library.get_kernel(torch.ops.aten.linalg_lu_factor_ex.default, key)
-        for key in (runtime.device.dispatch_key, "CPU")
-    }
-    _NATIVE_SOLVE_TRIANGULAR = {
-        key: torch.library.get_kernel(
-            torch.ops.aten.linalg_solve_triangular.default, key
-        )
-        for key in (runtime.device.dispatch_key, "CPU")
-    }
-    _NATIVE_GATHER = {
-        key: torch.library.get_kernel(torch.ops.aten.gather.default, key)
-        for key in (runtime.device.dispatch_key, "CPU")
-    }
-    _NATIVE_SCATTER = {
-        key: torch.library.get_kernel(torch.ops.aten.scatter.src, key)
-        for key in (runtime.device.dispatch_key, "CPU")
-    }
+
+    def _capture_native_kernels(op):
+        kernels = {}
+        for key in (runtime.device.dispatch_key, "CPU"):
+            try:
+                kernels[key] = torch.library.get_kernel(op, key)
+            except RuntimeError:
+                pass
+        return kernels
+
+    _NATIVE_LU_FACTOR_EX = _capture_native_kernels(
+        torch.ops.aten.linalg_lu_factor_ex.default
+    )
+    _NATIVE_SOLVE_TRIANGULAR = _capture_native_kernels(
+        torch.ops.aten.linalg_solve_triangular.default
+    )
+    _NATIVE_GATHER = _capture_native_kernels(torch.ops.aten.gather.default)
+    _NATIVE_SCATTER = _capture_native_kernels(torch.ops.aten.scatter.src)
 
 
 @libentry()
