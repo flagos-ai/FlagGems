@@ -83,3 +83,74 @@ def test_sort_stable(batch_size, hiddensize, descending, dtype, dim):
 
     utils.gems_assert_close(res_value, ref_value, dtype)
     utils.gems_assert_equal(res_index, ref_index)
+
+
+@pytest.mark.sort
+@pytest.mark.sort_stable
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend",
+    reason="Ascend UB-safe radix sort regression tests",
+)
+@pytest.mark.parametrize("size", [0, 1, 129, 512, 2048])
+@pytest.mark.parametrize("descending", [False, True])
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        torch.float32,
+        torch.float16,
+        torch.bfloat16,
+        torch.int32,
+        torch.int64,
+        torch.bool,
+    ],
+)
+def test_ascend_sort_no_recursive_fallback_and_stable(
+    size, descending, dtype, monkeypatch
+):
+    import importlib.util
+    import pathlib
+    import sys
+
+    ascend_sort = sys.modules.get("_ascend_sort_ut")
+    if ascend_sort is None:
+        sort_path = (
+            pathlib.Path(flag_gems.__file__).resolve().parent
+            / "runtime"
+            / "backend"
+            / "_ascend"
+            / "ops"
+            / "sort.py"
+        )
+        spec = importlib.util.spec_from_file_location("_ascend_sort_ut", sort_path)
+        ascend_sort = importlib.util.module_from_spec(spec)
+        sys.modules["_ascend_sort_ut"] = ascend_sort
+        spec.loader.exec_module(ascend_sort)
+
+    if dtype == torch.bool:
+        inp = torch.randint(0, 2, (3, size), dtype=dtype, device=flag_gems.device)
+    elif dtype in (torch.int32, torch.int64):
+        inp = torch.randint(-8, 8, (3, size), dtype=dtype, device=flag_gems.device)
+    else:
+        inp = torch.randn((3, size), dtype=dtype, device=flag_gems.device)
+        if size >= 4:
+            inp[:, 1] = inp[:, 0]
+
+    ref_val, ref_idx = torch.sort(
+        utils.to_reference(inp), dim=-1, stable=True, descending=descending
+    )
+
+    def _forbid_torch_sort(*args, **kwargs):
+        raise AssertionError("Ascend sort must not recursively call torch.sort")
+
+    monkeypatch.setattr(torch, "sort", _forbid_torch_sort)
+    res_val, res_idx = ascend_sort.sort(inp, dim=-1, descending=descending)
+    res_sval, res_sidx = ascend_sort.sort_stable(
+        inp, stable=True, dim=-1, descending=descending
+    )
+    monkeypatch.undo()
+
+    assert res_val.data_ptr() != inp.data_ptr() or size == 0
+    utils.gems_assert_close(res_val, ref_val, dtype)
+    utils.gems_assert_equal(res_idx, ref_idx)
+    utils.gems_assert_close(res_sval, ref_val, dtype)
+    utils.gems_assert_equal(res_sidx, ref_idx)
