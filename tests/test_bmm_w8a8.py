@@ -146,8 +146,14 @@ def test_bmm_w8a8(out_dtype, shape, transpose):
     sa = (torch.rand(batch, m * 2, device=device) * 0.005)[:, ::2]
     sb = (torch.rand(batch, n * 2, device=device) * 0.005)[:, ::2]
     out = torch.empty(batch, n, m, device=device, dtype=out_dtype).transpose(1, 2)
-    expected = (torch.bmm(a.double(), b.double()) * sa[:, :, None] * sb[:, None, :]).to(
-        out_dtype
+    expected = (
+        (
+            torch.bmm(a.cpu().double(), b.cpu().double())
+            * sa.cpu()[:, :, None]
+            * sb.cpu()[:, None, :]
+        )
+        .to(out_dtype)
+        .to(flag_gems.device)
     )
     actual = flag_gems.bmm_w8a8(
         a, b, sa[:, :, None], sb[:, None, :], out_dtype=out_dtype, out=out
@@ -183,8 +189,14 @@ def test_bmm_w8a8_aligned(shape):
     sa = torch.rand(batch, m, device=flag_gems.device) * 0.001
     sb = torch.rand(batch, n, device=flag_gems.device) * 0.001
     expected = (
-        torch.bmm(a.double(), b.double()) * sa[:, :, None] * sb[:, None, :]
-    ).bfloat16()
+        (
+            torch.bmm(a.cpu().double(), b.cpu().double())
+            * sa.cpu()[:, :, None]
+            * sb.cpu()[:, None, :]
+        )
+        .bfloat16()
+        .to(flag_gems.device)
+    )
     actual = flag_gems.bmm_w8a8(a, b, sa, sb)
     torch.testing.assert_close(actual, expected, atol=1e-5, rtol=0.01)
 
@@ -218,8 +230,14 @@ def test_bmm_w8a8_graph_replay():
         graph.replay()
         torch.cuda.synchronize()
         expected = (
-            torch.bmm(a.double(), b.double()) * sa[:, :, None] * sb[:, None, :]
-        ).bfloat16()
+            (
+                torch.bmm(a.cpu().double(), b.cpu().double())
+                * sa.cpu()[:, :, None]
+                * sb.cpu()[:, None, :]
+            )
+            .bfloat16()
+            .to(flag_gems.device)
+        )
         torch.testing.assert_close(out, expected, atol=1e-5, rtol=0.01)
 
 
@@ -365,8 +383,14 @@ def test_bmm_w8a8_einsum_graph_full_range(m):
         graph.replay()
         torch.cuda.synchronize()
         expected = (
-            torch.bmm(a.double(), b.double()) * sa[:, :, None] * sb[:, None, :]
-        ).bfloat16()
+            (
+                torch.bmm(a.cpu().double(), b.cpu().double())
+                * sa.cpu()[:, :, None]
+                * sb.cpu()[:, None, :]
+            )
+            .bfloat16()
+            .to(flag_gems.device)
+        )
         torch.testing.assert_close(out, expected, atol=1e-5, rtol=0.01)
 
 
@@ -409,10 +433,14 @@ def test_channel_int8_bmm_output_arguments(out_dtype, call_style):
             out=out,
         )
     expected = (
-        torch.bmm(activation.double(), weight.double())
-        * activation_scale[:, :, None]
-        * weight_scale[:, None, :]
-    ).to(out_dtype)
+        (
+            torch.bmm(activation.cpu().double(), weight.cpu().double())
+            * activation_scale.cpu()[:, :, None]
+            * weight_scale.cpu()[:, None, :]
+        )
+        .to(out_dtype)
+        .to(flag_gems.device)
+    )
     assert actual is out
     torch.testing.assert_close(
         actual, expected, atol=1e-5, rtol=0.002 if out_dtype == torch.float16 else 0.01
@@ -438,10 +466,14 @@ def test_channel_int8_bmm_keyword_config(out_dtype):
         config=(16, 32, 32, 4, 1, 1),
     )
     expected = (
-        torch.bmm(activation.double(), weight.double())
-        * activation_scale[:, :, None]
-        * weight_scale[:, None, :]
-    ).to(out_dtype)
+        (
+            torch.bmm(activation.cpu().double(), weight.cpu().double())
+            * activation_scale.cpu()[:, :, None]
+            * weight_scale.cpu()[:, None, :]
+        )
+        .to(out_dtype)
+        .to(flag_gems.device)
+    )
     assert actual is out
     torch.testing.assert_close(
         actual, expected, atol=1e-5, rtol=0.002 if out_dtype == torch.float16 else 0.01
