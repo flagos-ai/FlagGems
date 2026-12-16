@@ -425,6 +425,8 @@ def _flash_attn_bwd_dq_fused(
             # residual instead.
             ds_hi = ds.to(q.dtype)
             ds_lo = (ds - ds_hi.to(tl.float32)).to(q.dtype)
+            # GCU race: fence the derived cast operands before the consuming dots.
+            tl.debug_barrier()
             dq = dq + tl.dot(ds_hi, k) + tl.dot(ds_lo, k)
 
         if DO_BIAS_GRAD:
@@ -512,6 +514,7 @@ def _flash_attn_bwd_dkv(
     HAS_ALIBI: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     HEAD_DIM_PAD: tl.constexpr,
+    DV_SPLIT: tl.constexpr,
 ):
     start_n = tl.program_id(0)
     batch_idx = tl.program_id(1)
@@ -662,13 +665,17 @@ def _flash_attn_bwd_dkv(
             p = tl.where(drop_mask, p * drop_scale, 0.0)
 
         ds = p * (dp - Di[:, None]) * sm_scale
-        # dK compensates the ds fp16 residual; dV uses the plain probability
-        # cast because the reference dV accumulates that single-term product.
+        # dK compensates the ds fp16 residual; DV_SPLIT adds the matching p
+        # residual for dV, left off where the native dV is a single-term cast.
         ds_hi = ds.to(q.dtype)
         ds_lo = (ds - ds_hi.to(tl.float32)).to(q.dtype)
         p_hi = p.to(q.dtype)
         dk = dk + tl.dot(tl.trans(ds_hi), q) + tl.dot(tl.trans(ds_lo), q)
-        dv = dv + tl.dot(tl.trans(p_hi), do)
+        if DV_SPLIT:
+            p_lo = (p - p_hi.to(tl.float32)).to(q.dtype)
+            dv = dv + tl.dot(tl.trans(p_hi), do) + tl.dot(tl.trans(p_lo), do)
+        else:
+            dv = dv + tl.dot(tl.trans(p_hi), do)
 
     tl.store(
         dK + k_base + offs_n[:, None] * stride_km + offs_d[None, :] * stride_kd,
@@ -1191,6 +1198,16 @@ def _get_bias_strides_varlen(bias):
     return bias.stride(0), bias.stride(1), bias.stride(2)
 
 
+def _is_varlen(cu_seq_q, cu_seq_k):
+    # Empty cum_seq placeholders (as the cuDNN forward emits) encode dense inputs.
+    return (
+        cu_seq_q is not None
+        and cu_seq_k is not None
+        and cu_seq_q.numel() > 0
+        and cu_seq_k.numel() > 0
+    )
+
+
 def flash_attn_backward(
     dOut,
     Q,
@@ -1214,6 +1231,7 @@ def flash_attn_backward(
     bias_requires_grad=False,
     head_major=False,
     top_left_causal=False,
+    dv_split=False,
 ):
     if is_dropout and dropout_p > 0.0 and rng_state is None:
         raise ValueError("rng_state is required when dropout is enabled")
@@ -1222,7 +1240,7 @@ def flash_attn_backward(
     # entries (cudnn/efficient) use torch's top-left convention instead.
     align_bottom_right = 0 if top_left_causal else 1
 
-    is_varlen = (cu_seq_q is not None) and (cu_seq_k is not None)
+    is_varlen = _is_varlen(cu_seq_q, cu_seq_k)
 
     if is_varlen:
         Total_Q, H_q, Head_Dim = Q.shape
@@ -1542,6 +1560,7 @@ def flash_attn_backward(
                 HAS_WINDOW=has_window,
                 HAS_ALIBI=has_alibi,
                 HAS_BIAS=has_bias,
+                DV_SPLIT=dv_split,
             )
 
     return dQ, dK, dV, dBias
@@ -1615,7 +1634,7 @@ def scaled_dot_product_flash_attention_backward(
     logger.debug("GEMS_ENFLAME_GCU400 SCALED_DOT_PRODUCT_FLASH_ATTENTION_BACKWARD")
     is_dropout = dropout_p > 0.0
     rng_tuple = _parse_philox(philox_seed, philox_offset) if is_dropout else None
-    use_varlen = (cum_seq_q is not None) and (cum_seq_k is not None)
+    use_varlen = _is_varlen(cum_seq_q, cum_seq_k)
     # The opaque ATen entry and the flash backward kernels share the
     # (B, S, H, D) layout; tensors pass straight through. The log-sum-exp
     # arrives from the ATen forward in (B, H, S) already, so no transpose is
@@ -1681,7 +1700,7 @@ def scaled_dot_product_cudnn_attention_backward(
 
     is_dropout = dropout_p > 0.0
     rng_tuple = _parse_philox(philox_seed, philox_offset) if is_dropout else None
-    use_varlen = (cum_seq_q is not None) and (cum_seq_k is not None)
+    use_varlen = _is_varlen(cum_seq_q, cum_seq_k)
 
     # The dense kernels address every operand through explicit strides, so the
     # (B, H, S, D) operands are fed straight in and their gradients come back in
@@ -1735,6 +1754,7 @@ def scaled_dot_product_cudnn_attention_backward(
         bias_requires_grad=bias_requires_grad,
         head_major=True,
         top_left_causal=True,
+        dv_split=True,
     )
 
     return dQ, dK, dV
@@ -1780,7 +1800,7 @@ def efficient_attention_backward(
 
     is_dropout = dropout_p > 0.0
     rng_tuple = _parse_philox(philox_seed, philox_offset) if is_dropout else None
-    use_varlen = (cu_seqlens_q is not None) and (cu_seqlens_k is not None)
+    use_varlen = _is_varlen(cu_seqlens_q, cu_seqlens_k)
     return flash_attn_backward(
         grad_out_,
         query,
