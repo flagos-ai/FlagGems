@@ -665,7 +665,8 @@ conv2d_backward_weight:
 
 im2col:
 - META:
-    BLOCK_SIZE_C: 256
+    BLOCK_M: 64
+    BLOCK_N: 128
 
 kron:
 - gen: true

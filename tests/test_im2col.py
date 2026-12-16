@@ -29,6 +29,18 @@ IM2COL_CONFIGS = [
 ]
 
 
+@pytest.mark.im2col
+@pytest.mark.skipif(flag_gems.vendor_name != "spacemit", reason="SpacemiT grid limit")
+@pytest.mark.parametrize("shape", [(1, 3, 241, 272), (3, 2, 144, 152)])
+def test_im2col_spacemit_grid_stride(shape):
+    # The generic 64x128 grid has 1x513 and 3x171 programs respectively.
+    n, c, h, w = shape
+    x = torch.arange(n * c * h * w * 2, dtype=torch.float32, device=flag_gems.device)
+    x = x.view(n, c, h, w * 2)[..., 1::2]
+    actual = flag_gems.ops.im2col(x, 3, padding=1)
+    utils.gems_assert_equal(actual, torch.nn.functional.unfold(x, 3, padding=1))
+
+
 @pytest.mark.skipif(
     flag_gems.runtime.device.device_count == 0,
     reason="No accelerator device is available",

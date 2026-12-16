@@ -12,6 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
+
+from flag_gems import ops, runtime
+
 from .abs import abs, abs_  # noqa: F401
 from .add import add, add_  # noqa: F401
 from .addmm import addmm  # noqa: F401
@@ -56,6 +60,7 @@ except ImportError:
 from .ge import ge, ge_scalar  # noqa: F401
 from .gelu import gelu  # noqa: F401
 from .gt import gt, gt_scalar  # noqa: F401
+from .im2col import col2im, im2col, im2col_backward  # noqa: F401
 from .isinf import isinf  # noqa: F401
 from .isnan import isnan  # noqa: F401
 from .le import le, le_scalar  # noqa: F401
@@ -82,6 +87,15 @@ from .sum import sum as sum  # noqa: F401
 from .sum import sum_dim, sum_dim_out  # noqa: F401
 from .tanh import tanh, tanh_  # noqa: F401
 from .triu import triu  # noqa: F401
+
+# SpecOpRegistrar only replaces top-level names. Direct calls through the ops
+# package or its submodules must not launch the unbounded generic grids.
+if runtime.device.vendor_name == "spacemit":
+    _unfold = importlib.import_module("flag_gems.ops.im2col")
+    _fold = importlib.import_module("flag_gems.ops.col2im")
+    ops.im2col = _unfold.im2col = im2col
+    ops.im2col_backward = _unfold.im2col_backward = im2col_backward
+    ops.col2im = _fold.col2im = col2im
 
 __all__ = [
     "abs",
@@ -111,6 +125,7 @@ __all__ = [
     "clamp_",
     "clamp_tensor",
     "clamp_tensor_",
+    "col2im",
     "conv2d",
     "cos",
     "cos_",
@@ -125,6 +140,8 @@ __all__ = [
     "gelu",
     "gt",
     "gt_scalar",
+    "im2col",
+    "im2col_backward",
     "isinf",
     "isnan",
     "le",
