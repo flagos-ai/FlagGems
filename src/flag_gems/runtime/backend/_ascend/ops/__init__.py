@@ -85,6 +85,7 @@ from .beam_search_score_ import beam_search_score_
 from .bilinear import bilinear
 from .binary_cross_entropy_with_logits import binary_cross_entropy_with_logits
 from .bitwise_and_tensor import bitwise_and_tensor
+from .bitwise_and_tensor_ import bitwise_and_tensor_
 from .bitwise_or_scalar import bitwise_or_scalar
 from .bitwise_or_scalar_ import bitwise_or_scalar_
 from .bitwise_or_tensor import bitwise_or_tensor
@@ -651,6 +652,7 @@ __all__ = [
     "bilinear",
     "binary_cross_entropy_with_logits",
     "bitwise_and_tensor",
+    "bitwise_and_tensor_",
     "bitwise_or_scalar",
     "bitwise_or_scalar_",
     "bitwise_or_tensor",
