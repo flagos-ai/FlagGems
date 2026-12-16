@@ -152,6 +152,11 @@ def _assert_outputs_close(result, reference, dtype, batch_size, device):
 @pytest.mark.parametrize("shape", SHAPES)
 @pytest.mark.parametrize("has_bias", [False, True])
 def test_thnn_fused_gru_cell_backward(dtype, shape, has_bias):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame: aten::_thnn_fused_gru_cell_backward has no GCU kernel; "
+            "torch_gcu falls back to CPU, where PyTorch ships no CPU kernel"
+        )
     batch_size, hidden_size = shape
     workspace = _make_workspace(batch_size, hidden_size, dtype)
     grad_hy = torch.randn(batch_size, hidden_size, device=flag_gems.device, dtype=dtype)
@@ -165,6 +170,11 @@ def test_thnn_fused_gru_cell_backward(dtype, shape, has_bias):
 @pytest.mark.thnn_fused_gru_cell_backward
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_thnn_fused_gru_cell_backward_noncontiguous(dtype):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame: aten::_thnn_fused_gru_cell_backward has no GCU kernel; "
+            "torch_gcu falls back to CPU, where PyTorch ships no CPU kernel"
+        )
     batch_size, hidden_size = 5, 19
     grad_hy = torch.randn(
         hidden_size, batch_size, device=flag_gems.device, dtype=dtype
@@ -188,6 +198,11 @@ def test_thnn_fused_gru_cell_backward_noncontiguous(dtype):
 @pytest.mark.thnn_fused_gru_cell_backward
 @pytest.mark.parametrize("shape", [(0, 8), (2, 0)])
 def test_thnn_fused_gru_cell_backward_empty(shape):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame: aten::_thnn_fused_gru_cell_backward has no GCU kernel; "
+            "torch_gcu falls back to CPU, where PyTorch ships no CPU kernel"
+        )
     batch_size, hidden_size = shape
     grad_hy = torch.empty(shape, device=flag_gems.device)
     workspace = torch.empty(batch_size, 5 * hidden_size, device=flag_gems.device)
@@ -220,6 +235,11 @@ def _make_noncontiguous_outputs(batch_size, hidden_size, dtype):
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("shape", SHAPES)
 def test_thnn_fused_gru_cell_backward_out(dtype, shape):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame: aten::_thnn_fused_gru_cell_backward has no GCU kernel; "
+            "torch_gcu falls back to CPU, where PyTorch ships no CPU kernel"
+        )
     batch_size, hidden_size = shape
     workspace = _make_workspace(batch_size, hidden_size, dtype)
     grad_hy = torch.randn(batch_size, hidden_size, device=flag_gems.device, dtype=dtype)

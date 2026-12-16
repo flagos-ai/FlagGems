@@ -57,7 +57,9 @@ def _round(value, ROUND_DTYPE: tl.constexpr, ACC_DTYPE: tl.constexpr):
     if ROUND_DTYPE == ACC_DTYPE:
         return value
     else:
-        return value.to(ROUND_DTYPE).to(ACC_DTYPE)
+        # The transpose pair works around a GCU cast-folding error on 16x128
+        # blocked tiles that leaves an invalid same-type arith.extf.
+        return tl.trans(tl.trans(value).to(ROUND_DTYPE).to(ACC_DTYPE))
 
 
 @triton.jit
