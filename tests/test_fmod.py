@@ -23,10 +23,33 @@ from .accuracy_utils import (
     POINTWISE_SHAPES,
     SCALARS,
     gems_assert_close,
+    gems_assert_equal,
     randint_in_range,
     ref_fmod,
     to_reference,
 )
+
+
+def _scalar_fmod_reference(inp, scalar, *, inplace=False):
+    ref = to_reference(inp)
+    if (
+        flag_gems.vendor_name == "mthreads"
+        and ref.device.type == "cpu"
+        and ref.dtype in (torch.float16, torch.bfloat16)
+    ):
+        import torch_musa
+
+        if torch_musa.__version__.split("+", 1)[0] == "2.9.1":
+            # MUSA 2.9.1 keeps Python scalars in FP32. CPU half and bfloat16
+            # fmod round the divisor first, so reproduce MUSA opmath on CPU
+            # and independently check it against the native device operator.
+            expected = ref_fmod(ref.float(), scalar).to(ref.dtype)
+            native = inp.clone().fmod_(scalar) if inplace else torch.fmod(inp, scalar)
+            native = to_reference(native)
+            assert native.dtype == expected.dtype
+            gems_assert_equal(native.view(torch.int16), expected.view(torch.int16))
+            return expected
+    return ref_fmod(ref, scalar)
 
 
 @pytest.mark.fmod
@@ -71,9 +94,7 @@ def test_fmod_tensor_byte(shape, dtype):
 def test_fmod_scalar(shape, scalar, dtype):
     inp1 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     inp2 = scalar if scalar != 0 else 1.0
-    # The input dtype determines how PyTorch converts the scalar.
-    ref_inp1 = to_reference(inp1)
-    ref_out = ref_fmod(ref_inp1, inp2)
+    ref_out = _scalar_fmod_reference(inp1, inp2)
     res_out = flag_gems.fmod_scalar(inp1, inp2)
     atol = 1e-3 if abs(scalar) < 0.01 else 1e-4
     gems_assert_close(res_out, ref_out, dtype, atol=atol)
@@ -100,8 +121,7 @@ def test_fmod_tensor_inplace(shape, dtype):
 def test_fmod_scalar_inplace(shape, scalar, dtype):
     inp1 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     inp2 = scalar if scalar != 0 else 1.0
-    ref_inp1 = to_reference(inp1.clone())
-    ref_out = ref_fmod(ref_inp1, inp2)
+    ref_out = _scalar_fmod_reference(inp1.clone(), inp2, inplace=True)
     res_out = flag_gems.fmod_scalar_(inp1, inp2)
     atol = 1e-3 if abs(scalar) < 0.01 else 1e-4
     gems_assert_close(res_out, ref_out, dtype, atol=atol)
