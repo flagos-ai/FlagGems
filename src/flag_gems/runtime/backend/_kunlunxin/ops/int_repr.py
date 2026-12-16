@@ -91,18 +91,21 @@ def _int_repr_stride2_words_kernel(w_ptr, out16_ptr, nwords, BLOCK: tl.constexpr
     tl.store(out16_ptr + offs, packed, mask=mask)
 
 
-def _is_stride2_interleaved(shape, strides):
+def _is_stride2_interleaved(shape, strides, numel):
     """True for ``base[..., ::2]``-style views of a contiguous storage.
 
     The last dimension strides by 2 bytes, every other dimension walks a dense
     span of ``2 * inner`` bytes, and the byte offset is 4-aligned so the words
-    line up with the extracted bytes.
+    line up with the extracted bytes.  The words kernel packs two target
+    elements per int16, so an even element count is required regardless of the
+    inner dimension's parity (e.g. ``(4, 6, 8, 10)[..., ::2]`` has shape
+    ``(4, 6, 8, 5)`` and ``numel == 960``).
     """
     if not shape or strides[-1] != 2:
         return False
-    inner = shape[-1]
-    if inner % 2:
+    if numel % 2:
         return False
+    inner = shape[-1]
     expect = 2 * inner
     for n, s in sorted(zip(shape[:-1], strides[:-1]), key=lambda p: p[1]):
         if n <= 1:
@@ -146,10 +149,16 @@ def int_repr(self, out=None):
         in_view.element_size() == 1
         and not dense
         and not in_view.is_contiguous()
-        and _is_stride2_interleaved(shape, stride)
+        and _is_stride2_interleaved(shape, stride, numel)
         and (self.storage_offset() % 4) == 0
         and 2 * numel <= self.untyped_storage().size() - self.storage_offset()
-        and (out is None or out.is_contiguous())
+        and (
+            out is None
+            or (
+                out.is_contiguous()
+                and (out.storage_offset() * out.element_size()) % 2 == 0
+            )
+        )
     ):
         if out is None:
             out = torch.empty(shape, dtype=out_dtype, device=self.device)
@@ -173,8 +182,16 @@ def int_repr(self, out=None):
                 (1,),
             )
             # The result is packed two bytes per int16, written contiguously.
+            # The alias must start at out's byte offset: the fast-path gate
+            # above guarantees it is 2-aligned, so the int16 view lands on the
+            # exact region the caller's buffer spans.
             out16 = torch.empty(0, dtype=torch.int16, device=self.device)
-            out16.set_(out.untyped_storage(), 0, (nwords,), (1,))
+            out16.set_(
+                out.untyped_storage(),
+                (out.storage_offset() * out.element_size()) // 2,
+                (nwords,),
+                (1,),
+            )
             _int_repr_stride2_words_kernel[(triton.cdiv(nwords, _FLAT_BLOCK),)](
                 w32, out16, nwords, BLOCK=_FLAT_BLOCK, num_warps=_FLAT_WARPS
             )
@@ -207,9 +224,13 @@ def int_repr(self, out=None):
 
     if stride == out.stride():
         # 1-byte contiguous copies move four elements per int32 word (one
-        # load/store instead of four); measured at native-copy parity.
+        # load/store instead of four); measured at native-copy parity.  Only
+        # dense inputs qualify: a non-dense layout (e.g. a stride-2 view) with
+        # a caller-provided out of the same strides would read/write the gaps
+        # instead of the strided elements.
         if (
-            in_view.element_size() == 1
+            dense
+            and in_view.element_size() == 1
             and numel % 4 == 0
             and in_view.storage_offset() % 4 == 0
             and out.storage_offset() % 4 == 0

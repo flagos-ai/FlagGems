@@ -270,9 +270,10 @@ _ENFLAME_UNBUILDABLE_LAYOUTS = frozenset({"transposed", "expanded"})
 # transposed/strided/expanded clone raises ``CUDA error: invalid device
 # function`` and channels_last raises ``as_strided_view_update`` NOT
 # IMPLEMENTED), so the reference oracle can never be built for them.
-_KUNLUNXIN_UNBUILDABLE_LAYOUTS = frozenset(
-    {"transposed", "strided_last", "expanded", "channels_last"}
-)
+# strided_last is NOT skipped: the kunlunxin stride-2 words kernel needs its
+# accuracy coverage, and its oracle is built from the contiguous base's native
+# codes (see _apply_layout_ref_codes) instead of cloning the view.
+_KUNLUNXIN_UNBUILDABLE_LAYOUTS = frozenset({"transposed", "expanded", "channels_last"})
 
 
 def _skip_unbuildable_layout(layout):
@@ -334,7 +335,10 @@ DEGENERATE_ROWS = [
     (shape, qdtype) for shape in DEGENERATE_SHAPES for qdtype in QUANTIZED_DTYPES
 ]
 
-# Views whose stored codes must read exactly like a compact clone.
+# Views whose stored codes must read exactly like a compact clone.  The
+# (4, 6, 8, 10) row's strided_last view has odd inner width (4, 6, 8, 5) with
+# an even numel, exercising the kunlunxin stride-2 words kernel with an
+# odd-width input.
 LAYOUT_ROWS = [
     (layout, shape, qdtype)
     for shape in ((6, 7, 8), (4, 6, 8, 10))
@@ -488,14 +492,76 @@ def test_int_repr_out_writes_through_strided_buffer(qdtype):
     utils.gems_assert_equal(torch.ops.aten.int_repr(inp), before, equal_nan=True)
 
 
+@pytest.mark.int_repr_out
+@pytest.mark.parametrize("qdtype", QUANTIZED_DTYPES)
+def test_int_repr_out_writes_into_shifted_buffer(qdtype):
+    """A non-zero-offset contiguous out buffer receives the codes at its own
+    region.
+
+    The kunlunxin stride-2 words kernel aliases the out storage through an
+    int16 view; that alias must start at the buffer's byte offset (the kernel
+    packs two codes per int16, so the byte offset has to be 2-aligned for the
+    fast path).  A shifted contiguous view (``flat[2:].view(shape)``) would
+    otherwise be written at offset 0, corrupting the pad and leaving the
+    buffer's region uninitialized.
+    """
+    base = _quantized_input((2, 3, 4), qdtype, ["-1", "1"])
+    inp = _apply_layout(base, "strided_last")
+    out_dtype = _QUANTIZED_TO_INT[qdtype]
+    sentinel = _sentinel(out_dtype)
+    before = int_repr_snapshot(inp)
+
+    if flag_gems.vendor_name == "kunlunxin":
+        # Cannot clone the strided quantized view; oracle from the contiguous
+        # base's native codes with the same view applied.
+        ref_out = _apply_layout(
+            torch.ops.aten.int_repr(to_reference(base)), "strided_last"
+        )
+    else:
+        ref_out = torch.ops.aten.int_repr(to_reference(inp))
+
+    flat = torch.full(
+        (2 + inp.numel(),), sentinel, dtype=out_dtype, device=flag_gems.device
+    )
+    # The pad oracle lives on the reference device (CPU under --ref cpu), so
+    # gems_assert_equal moves the device pad to it for the comparison.
+    ref_flat = torch.full(
+        (2 + inp.numel(),),
+        sentinel,
+        dtype=out_dtype,
+        device=to_reference(base).device,
+    )
+    buf = flat[2:].view(inp.shape)
+    assert buf.storage_offset() == 2
+    res_out = flag_gems.int_repr(inp, out=buf)
+
+    assert res_out is buf
+    utils.gems_assert_equal(res_out, ref_out, equal_nan=True)
+    # The pad bytes stay untouched.
+    utils.gems_assert_equal(flat[:2], ref_flat[:2], equal_nan=True)
+    utils.gems_assert_equal(torch.ops.aten.int_repr(inp), before, equal_nan=True)
+
+
 @pytest.mark.int_repr
 @pytest.mark.parametrize("layout,shape,qdtype", LAYOUT_ROWS)
 def test_int_repr_reads_layout(layout, shape, qdtype):
     _skip_unbuildable_layout(layout)
-    inp = _apply_layout(_quantized_input(shape, qdtype, ["-1", "1"]), layout)
-    ref_inp = to_reference(inp)
+    base = _quantized_input(shape, qdtype, ["-1", "1"])
+    inp = _apply_layout(base, layout)
+    if flag_gems.vendor_name == "kunlunxin" and layout in (
+        "strided_last",
+        "offset_slice",
+    ):
+        # The device cannot clone a non-dense quantized view (the clone raises
+        # ``CUDA error: invalid device function``), so build the oracle from
+        # the contiguous base's native codes and apply the same view: int_repr
+        # reads the storage bytes, so the view of the codes equals the codes of
+        # the view.
+        ref_out = _apply_layout(torch.ops.aten.int_repr(to_reference(base)), layout)
+    else:
+        ref_inp = to_reference(inp)
+        ref_out = torch.ops.aten.int_repr(ref_inp)
 
-    ref_out = torch.ops.aten.int_repr(ref_inp)
     res_out = flag_gems.int_repr(inp)
 
     utils.gems_assert_equal(res_out, ref_out, equal_nan=True)
