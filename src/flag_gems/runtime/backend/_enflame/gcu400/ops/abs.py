@@ -145,7 +145,7 @@ def _flat_path_ok(A):
 
 
 def abs(A):
-    logger.debug("GEMS_ENFLAME ABS")
+    logger.debug("GEMS_ENFLAME_GCU400 ABS")
     # The tuned flat kernel is inference only: it cannot attach an autograd
     # node. Differentiable calls must go through the AbsFunction so the
     # result carries grad_fn and abs_backward receives the saved input.
@@ -161,7 +161,7 @@ def abs(A):
 
 
 def abs_(A):
-    logger.debug("GEMS_ENFLAME ABS_")
+    logger.debug("GEMS_ENFLAME_GCU400 ABS_")
     if not _flat_path_ok(A):
         from flag_gems.ops.abs import abs_ as _public
 
@@ -207,7 +207,7 @@ def _launch_abs_backward(grad_output, x, out):
             if attempt == 2:
                 raise
             logger.warning(
-                "GEMS_ENFLAME abs_backward flat kernel launch failed (attempt %d): %s",
+                "GEMS_ENFLAME_GCU400 abs_backward flat kernel launch failed (attempt %d): %s",
                 attempt + 1,
                 exc,
             )
@@ -215,7 +215,7 @@ def _launch_abs_backward(grad_output, x, out):
 
 def abs_backward(grad_output, input):
     """Fused gradient of real abs: ``grad_output * sign(input)``."""
-    logger.debug("GEMS_ENFLAME ABS_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 ABS_BACKWARD")
     if grad_output.device != input.device:
         raise ValueError("abs_backward: grad_output and input must be on one device")
     if grad_output.shape != input.shape:

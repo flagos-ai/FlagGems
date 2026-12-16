@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 def randn_like(
     x, *, dtype=None, layout=None, device=None, pin_memory=None, memory_format=None
 ):
-    logger.debug("GEMS_TSINGMICRO RANDN_LIKE (tle.dsa.tsingmicro.randn)")
+    logger.debug("GEMS_TSINGMICRO_TX82 RANDN_LIKE (tle.dsa.tsingmicro.randn)")
     if device is None:
         device = x.device
     if dtype is None:
@@ -46,11 +46,11 @@ def randn_like(
 
     # float64: DSA randn is float32-only; keep CPU for correctness.
     if dtype is torch.float64:
-        logger.debug("GEMS_TSINGMICRO RANDN_LIKE f64 → CPU")
+        logger.debug("GEMS_TSINGMICRO_TX82 RANDN_LIKE f64 → CPU")
         return _native_cpu_randn(x.shape, dtype, device)
 
     if _should_cpu_fallback(N, device):
-        logger.debug("GEMS_TSINGMICRO RANDN_LIKE cpu fallback N=%s", N)
+        logger.debug("GEMS_TSINGMICRO_TX82 RANDN_LIKE cpu fallback N=%s", N)
         return _native_cpu_randn(x.shape, dtype, device)
 
     # Prefer torch.empty over empty_like: empty_like is disproportionately

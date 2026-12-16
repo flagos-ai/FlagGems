@@ -19,7 +19,6 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
-from flag_gems.runtime.backend._enflame.gcu400.ops.sum import sum as _backend_sum
 from flag_gems.utils import libentry
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
@@ -407,7 +406,7 @@ def _fill_tensor_flat(out, value):
 
 
 def _fill_scalar_impl(input, value):
-    logger.debug("GEMS_ENFLAME FILL")
+    logger.debug("GEMS_ENFLAME_GCU400 FILL")
     out = torch.empty_like(input)
     if _fill_scalar_flat_eligible_fresh(input, out):
         _fill_scalar_flat(out, value)
@@ -419,7 +418,7 @@ def _fill_scalar_impl(input, value):
 def _fill_tensor_impl(input, value):
     if not value.is_cuda:
         return _fill_scalar_impl(input, value.item())
-    logger.debug("GEMS_ENFLAME FILL")
+    logger.debug("GEMS_ENFLAME_GCU400 FILL")
     if value.ndim != 0:
         raise RuntimeError(
             f"fill_ only supports 0-dimension value tensor but got tensor with {value.ndim} dimensions."
@@ -433,7 +432,7 @@ def _fill_tensor_impl(input, value):
 
 
 def fill_scalar_out(input, value, *, out=None):
-    logger.debug("GEMS_ENFLAME FILL_SCALAR_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 FILL_SCALAR_OUT")
     if out is None:
         return fill_scalar(input, value)
     if _fill_scalar_flat_eligible_into(input, out):
@@ -447,7 +446,7 @@ def fill_scalar_out(input, value, *, out=None):
 
 
 def fill_tensor_out(input, value, *, out=None):
-    logger.debug("GEMS_ENFLAME FILL_TENSOR_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 FILL_TENSOR_OUT")
     if out is None:
         return fill_tensor(input, value)
     if not value.is_cuda:
@@ -495,7 +494,7 @@ def _fill_scalar_inplace(self, value=0):
 
 
 def fill_tensor_(self, value):
-    logger.debug("GEMS_ENFLAME FILL_TENSOR_")
+    logger.debug("GEMS_ENFLAME_GCU400 FILL_TENSOR_")
     if value.ndim != 0:
         raise RuntimeError(
             f"fill_ only supports 0-dimension value tensor but got tensor with {value.ndim} dimensions."
@@ -514,7 +513,7 @@ def fill_tensor_(self, value):
 
 
 def fill_scalar_(self, value=0):
-    logger.debug("GEMS_ENFLAME FILL_SCALAR_")
+    logger.debug("GEMS_ENFLAME_GCU400 FILL_SCALAR_")
     if torch.is_grad_enabled() and self.requires_grad:
         return _FillScalarInplace.apply(self, value)
     _fill_scalar_inplace(self, value)
@@ -532,6 +531,9 @@ def fill_scalar_(self, value=0):
 # is what the native formula produces.  Both halves are produced by this
 # backend: the zero gradient by the tuned flat write kernel below, and the
 # value gradient by the backend ``sum`` kernel instead of the shared one.
+from flag_gems.runtime.backend._enflame.gcu400.ops.sum import (  # noqa: E402
+    sum as _backend_sum,
+)
 
 
 def _zero_grad(input):
@@ -647,14 +649,14 @@ class _FillTensor(torch.autograd.Function):
 
 
 def fill_scalar(input, value):
-    logger.debug("GEMS_ENFLAME FILL")
+    logger.debug("GEMS_ENFLAME_GCU400 FILL")
     if torch.is_grad_enabled() and input.requires_grad:
         return _FillScalar.apply(input, value)
     return _fill_scalar_impl(input, value)
 
 
 def fill_tensor(input, value):
-    logger.debug("GEMS_ENFLAME FILL")
+    logger.debug("GEMS_ENFLAME_GCU400 FILL")
     if value.ndim != 0:
         raise RuntimeError(
             f"fill_ only supports 0-dimension value tensor but got tensor with {value.ndim} dimensions."

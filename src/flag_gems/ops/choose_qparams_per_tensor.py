@@ -67,7 +67,9 @@ size tried, so the finalize stays its own launch.
 """
 
 import logging
+import math
 
+import numpy as np
 import torch
 import triton
 import triton.language as tl
@@ -87,12 +89,10 @@ _INT32_LIMIT = tl.constexpr(2147483648.0)
 _BLOCK = 2048
 _MAX_PROGS = 256
 _NUM_WARPS = 8
-_FIN_WARPS = 4
 _STRIDED_BLOCK = 1024
 
 # Packed fp64 device scratch holding the three partial arrays.
 _SCRATCH_LEN = 3 * _MAX_PROGS
-_OUT_LEN = 3
 
 _ALLOWED_DTYPES = frozenset(
     (
@@ -109,29 +109,18 @@ _ALLOWED_DTYPES = frozenset(
     )
 )
 
-# Pinned host staging for the 3-word result and the device scratch that holds
-# the three partial arrays, one pair per device. Neither carries result state:
-# the partial kernel rewrites the whole live prefix of the scratch and the
-# finalize kernel rewrites all three result words, including the validity word,
-# on every call, so no returned value can depend on a previous invocation.
-# Reusing them removes the per-call allocation traffic (~2.7 us of a ~33 us
-# call on this target) that the cost-attribution probes identified.
-_HOST_OUT = {}
+# Device scratch holding the three fp32 partial arrays, one per device. The
+# partial kernel rewrites the whole live prefix on every call, so no returned
+# value can depend on a previous invocation. fp32 is used deliberately: some
+# targets (e.g. Iluvatar BI-V150) provide no usable fp64 in Triton kernels, so
+# the double-precision folding runs on the host instead (see _fold_partials).
 _SCRATCH = {}
-
-
-def _host_out_for(dev):
-    out = _HOST_OUT.get(dev)
-    if out is None:
-        out = torch.empty(_OUT_LEN, dtype=torch.float64, pin_memory=True)
-        _HOST_OUT[dev] = out
-    return out
 
 
 def _scratch_for(dev):
     scratch = _SCRATCH.get(dev)
     if scratch is None:
-        scratch = torch.empty(_SCRATCH_LEN, dtype=torch.float64, device=dev)
+        scratch = torch.empty(_SCRATCH_LEN, dtype=torch.float32, device=dev)
         _SCRATCH[dev] = scratch
     return scratch
 
@@ -207,94 +196,86 @@ def _strided_minmax_kernel(
     tl.store(scratch_ptr + 2 * MAXP + pid, tl.max(vnan, axis=0))
 
 
-@triton.jit
-def _finalize_kernel(
-    scratch_ptr,
-    out_ptr,
-    n_partials,
-    MAXP: tl.constexpr,
-    QMAX: tl.constexpr,
-):
-    """Fold the partials and write [scale, zero_point, bad] to the output.
+# Exact double value of the reference minimum-scale constant float(6.1e-5).
+_SCALE_FLOOR = float.fromhex("0x1.ffb4800000000p-15")
+_INT32_MIN = -2147483648
+_INT32_LIMIT = 2147483648.0
 
-    ``out_ptr`` may point at pinned host memory: the three words are produced
-    entirely on the device and the host reads them after synchronising.
+
+def _f32(x):
+    """Round a Python float to the nearest IEEE binary32 value."""
+    return float(np.float32(x))
+
+
+def _f32_div(a, b):
+    """IEEE fp32 division with fp32 overflow, as the reference's 1.0f/x."""
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        return float(np.float32(np.float32(a) / np.float32(b)))
+
+
+def _fold_partials(pmin, pmax, pnan, qmax):
+    """Fold fp32 min/max/NaN partials into (scale, zero_point).
+
+    Runs on the host in Python double arithmetic because this target's Triton
+    has no usable fp64. The rules mirror aten::_choose_qparams_per_tensor:
+    widen the range to contain zero, narrow the raw scale to fp32 to detect a
+    subnormal scale, raise it to the fp32 floor below 6.1e-5 (rescaling the
+    endpoints in fp32), pick the error-minimising zero point with half-to-even
+    rounding, and clamp it to [0, qmax]. NaN input is rejected by the caller.
     """
-    offs = tl.arange(0, MAXP)
-    mask = offs < n_partials
-    pmin = tl.load(scratch_ptr + offs, mask=mask, other=float("inf")).to(tl.float32)
-    pmax = tl.load(scratch_ptr + MAXP + offs, mask=mask, other=float("-inf")).to(
-        tl.float32
-    )
-    pnan = tl.load(scratch_ptr + 2 * MAXP + offs, mask=mask, other=0.0)
+    fmin = min(pmin)
+    fmax = max(pmax)
+    nan_any = max(pnan) if pnan else 0.0
+    if not (fmin <= fmax) or nan_any > 0.0:
+        return None
 
-    fmin = tl.min(pmin, axis=0).to(tl.float64)
-    fmax = tl.max(pmax, axis=0).to(tl.float64)
-    nan_any = tl.max(pnan, axis=0)
+    mn_c = min(fmin, 0.0)
+    mx_c = max(fmax, 0.0)
+    raw = (mx_c - mn_c) / qmax
 
-    # The reference asserts min <= max; only NaN can violate it.
-    bad = tl.maximum(
-        tl.where(fmin <= fmax, 0.0, 1.0), tl.where(nan_any > 0.0, 1.0, 0.0)
-    )
-
-    mn_c = tl.minimum(fmin, 0.0)
-    mx_c = tl.maximum(fmax, 0.0)
-
-    qmaxd = tl.full((), QMAX, tl.float64)
-    qmind = tl.full((), 0.0, tl.float64)
-    raw = (mx_c - mn_c) / qmaxd
-
-    # The reference narrows the raw scale to fp32 and probes its reciprocal.
-    # A subnormal raw scale makes that fp32 reciprocal overflow to +inf, which
-    # selects the fixed 0.1 scale. Otherwise a raw scale below the fp32 floor is
-    # raised to the floor and the range endpoints are rescaled by the fp32
-    # amplifier before the zero point is derived; that rescaling decides
-    # half-integer zero points. Both rules are observable in the reference
-    # output, so neither collapses into a plain max() with the raw scale.
-    sf32 = raw.to(tl.float32)
-    one32 = tl.full((), 1.0, tl.float32)
-    recip32 = tl.math.div_rn(one32, sf32)
-    is_tiny = (sf32 == 0.0) | (recip32 == float("inf"))
+    sf32 = _f32(raw)
+    recip32 = _f32_div(1.0, sf32) if sf32 != 0.0 else float("inf")
+    is_tiny = sf32 == 0.0 or recip32 == float("inf")
     use_floor = raw < _SCALE_FLOOR
-    floor32 = tl.full((), _SCALE_FLOOR, tl.float32)
-    amp32 = tl.math.div_rn(floor32, sf32)
-    # The tiny branch would form 0 * inf; it is never selected, but keep the
-    # amplifier finite so no NaN flows into the adjustment.
-    amp32 = tl.where(is_tiny, one32, amp32)
-    mn_adj = (mn_c.to(tl.float32) * amp32).to(tl.float64)
-    mx_adj = (mx_c.to(tl.float32) * amp32).to(tl.float64)
 
-    mn_used = tl.where(is_tiny, mn_c, tl.where(use_floor, mn_adj, mn_c))
-    mx_used = tl.where(is_tiny, mx_c, tl.where(use_floor, mx_adj, mx_c))
-    scale = tl.where(is_tiny, 0.1, tl.where(use_floor, _SCALE_FLOOR, raw))
+    if is_tiny:
+        amp32 = 1.0
+    else:
+        amp32 = _f32_div(_SCALE_FLOOR, sf32)
+    mn_adj = _f32(_f32(mn_c) * amp32)
+    mx_adj = _f32(_f32(mx_c) * amp32)
 
-    # Error-minimising selection between the two zero-point candidates.
-    z_min = qmind - mn_used / scale
-    z_max = qmaxd - mx_used / scale
-    e_min = qmind - tl.abs(mn_used / scale)
-    e_max = qmaxd - tl.abs(mx_used / scale)
-    zp = tl.where(e_min < e_max, z_min, z_max)
+    mn_used = mn_c if is_tiny else (mn_adj if use_floor else mn_c)
+    mx_used = mx_c if is_tiny else (mx_adj if use_floor else mx_c)
+    scale = 0.1 if is_tiny else (_SCALE_FLOOR if use_floor else raw)
 
-    # nearbyint: round half to even.
-    fl = tl.floor(zp)
-    frac = zp - fl
-    up = fl + 1.0
-    even_rem = fl - 2.0 * tl.floor(fl * 0.5)  # fl mod 2, valid for negative fl
-    tie = fl + tl.where(even_rem == 1.0, 1.0, 0.0)
-    r = tl.where(frac > 0.5, up, tl.where(frac < 0.5, fl, tie))
+    z_min = -mn_used / scale
+    z_max = qmax - mx_used / scale
+    e_min = -abs(mn_used / scale)
+    e_max = qmax - abs(mx_used / scale)
+    zp = z_min if e_min < e_max else z_max
 
-    # std::max(r, 0) then std::min(r, qmax): NaN survives both comparisons.
-    r = tl.where(r < 0.0, 0.0, r)
-    r = tl.where(qmaxd < r, qmaxd, r)
-    # double -> int32 conversion: NaN and out-of-range saturate to INT32_MIN.
-    r = tl.where(r != r, _INT32_MIN, r)
-    r = tl.where(r >= _INT32_LIMIT, _INT32_MIN, r)
-    r = tl.where(r < _INT32_MIN, _INT32_MIN, r)
-    r = tl.where(raw == 0.0, 0.0, r)
+    # nearbyint: round half to even; infinities clamp below, NaN survives.
+    if math.isnan(zp):
+        r = zp
+    elif zp == float("inf"):
+        r = float(qmax)
+    elif zp == float("-inf"):
+        r = 0.0
+    else:
+        r = float(round(zp))
 
-    tl.store(out_ptr, scale)
-    tl.store(out_ptr + 1, r)
-    tl.store(out_ptr + 2, bad)
+    if r < 0.0:
+        r = 0.0
+    if qmax < r:
+        r = qmax
+    if r != r or r >= _INT32_LIMIT or r < _INT32_MIN:
+        zp_i = _INT32_MIN
+    else:
+        zp_i = int(r)
+    if raw == 0.0:
+        zp_i = 0
+    return float(scale), zp_i
 
 
 def choose_qparams_per_tensor(self, reduce_range=False):
@@ -351,23 +332,17 @@ def choose_qparams_per_tensor(self, reduce_range=False):
             num_warps=_NUM_WARPS,
         )
 
-    host_out = _host_out_for(dev)
-
-    _finalize_kernel[(1,)](
-        scratch,
-        host_out,
-        n_prog,
-        MAXP=_MAX_PROGS,
-        QMAX=qmax,
-        num_warps=_FIN_WARPS,
-    )
-
-    # The result words are already in host-visible memory; one synchronise
-    # makes them valid and the read itself needs no device transfer.
+    # One synchronise makes the fp32 partials valid; the fold itself runs in
+    # Python double precision on the host (no fp64 device support required).
     torch.cuda.synchronize()
-    scale, zero_point, bad = host_out.tolist()
-    if bad != 0.0:
+    host_partials = scratch.cpu().tolist()
+    pmin = host_partials[:_MAX_PROGS][:n_prog]
+    pmax = host_partials[_MAX_PROGS : 2 * _MAX_PROGS][:n_prog]
+    pnan = host_partials[2 * _MAX_PROGS : 3 * _MAX_PROGS][:n_prog]
+
+    folded = _fold_partials(pmin, pmax, pnan, qmax)
+    if folded is None:
         raise RuntimeError(
             "In ChooseQuantizationParams, min should be less than or equal to max"
         )
-    return (float(scale), int(zero_point))
+    return folded
