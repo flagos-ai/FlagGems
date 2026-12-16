@@ -144,6 +144,7 @@ from .special_modified_bessel_k1 import (
     special_modified_bessel_k1_out,
 )
 from .special_multigammaln import run as special_multigammaln
+from .special_ndtri import special_ndtri
 from .special_round import special_round
 from .special_round_out import special_round_out
 from .special_shifted_chebyshev_polynomial_t import (
@@ -304,6 +305,7 @@ __all__ = [
     "special_modified_bessel_k1",
     "special_modified_bessel_k1_out",
     "special_multigammaln",
+    "special_ndtri",
     "special_round",
     "special_round_out",
     "special_shifted_chebyshev_polynomial_t",
