@@ -228,3 +228,41 @@ def test_topk_ascend_dsa(m, n, k):
         x.gather(1, res_index.to(torch.int64)),
         utils.to_reference(res_value.to(torch.float32)),
     )
+
+
+@pytest.mark.topk
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend overrides flag_gems.topk with the DSA-only op (no largest/dim/sorted); see test_topk_ascend_dsa",
+)
+@pytest.mark.parametrize(
+    "shape, k",
+    [
+        ((2, 3), 3),
+        ((2, 64), 4),
+        ((2, 256), 8),
+        ((2, 4096), 4),
+        ((2, 4097), 4),
+        ((2, 5000), 4),
+    ],
+)
+@pytest.mark.parametrize("largest", [True, False])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_topk_nan_handling(shape, k, largest, dtype):
+    torch.manual_seed(0)
+    x = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    x[0, 1] = float("nan")
+    if shape[1] > 5:
+        x[0, 5] = float("nan")
+        x[1, shape[1] - 1] = float("nan")
+
+    ref_val, ref_idx = torch.topk(utils.to_reference(x), k=k, largest=largest)
+    res_val, res_idx = flag_gems.topk(x, k=k, largest=largest)
+
+    assert torch.equal(res_val.isnan().cpu(), ref_val.isnan().cpu())
+    valid = ~ref_val.isnan().cpu()
+    utils.gems_assert_close(res_val.cpu()[valid], ref_val.cpu()[valid], dtype)
+    # Every returned value must match x at the returned index (including NaNs).
+    gathered = x.gather(-1, res_idx).cpu()
+    assert torch.equal(gathered.isnan(), res_val.cpu().isnan())
+    assert torch.equal(gathered[valid], res_val.cpu()[valid])
