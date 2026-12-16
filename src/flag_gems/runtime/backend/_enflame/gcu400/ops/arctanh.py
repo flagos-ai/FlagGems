@@ -110,7 +110,7 @@ def arctanh(x: torch.Tensor):
 
 
 def arctanh_out(x: torch.Tensor, out: torch.Tensor):
-    logger.debug("GEMS_ENFLAME ARCTANH_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 ARCTANH_OUT")
     assert x.shape == out.shape, "Input and output shapes must match"
 
     # Compute in x's own precision; the kernel casts to out.dtype at the store

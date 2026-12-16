@@ -1157,7 +1157,7 @@ def linalg_solve_triangular(A, B, *, upper, left=True, unitriangular=False, out=
 def linalg_solve_triangular_out(
     A, B, *, upper, left=True, unitriangular=False, out=None
 ):
-    logger.debug("GEMS_ENFLAME LINALG_SOLVE_TRIANGULAR_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_SOLVE_TRIANGULAR_OUT")
     return linalg_solve_triangular(
         A, B, upper=upper, left=left, unitriangular=unitriangular, out=out
     )
