@@ -1264,7 +1264,10 @@ def test_flash_attention_backward_native_dropout(
             assert torch.equal(before, device_api.get_rng_state(q.device))
             assert torch.isfinite(state.lse).all()
             for first, second in zip(expected, repeated):
-                utils.gems_assert_close(first, second, dtype)
+                # ``_reference`` moves ``expected`` to CPU under --ref=cpu via
+                # to_reference; compare both sides on CPU like
+                # ``_assert_flash_gradients`` does.
+                utils.gems_assert_close(first.cpu(), second.cpu(), dtype)
             if causal and not packed:
                 assert all(
                     torch.count_nonzero(g[:, q_lengths[0] :]) == 0 for g in expected[1:]
