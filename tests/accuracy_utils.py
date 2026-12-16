@@ -581,15 +581,22 @@ def gems_log_prefix(fn):
        injection: ``<arch>.ops.<op>`` with a bare arch name such as ``gcu300``,
        ``hopper``, ``rdna4``, or ``tx81``, outside the ``flag_gems.*`` namespace.
 
-    Cases 2 and 3 map to ``GEMS_<VENDOR>``. Both are matched on whole path
-    segments, so a module that merely shares a prefix with the vendor or arch
-    name (e.g. ``_<vendor>_extra``) stays ``GEMS``.
+    Vendor-level modules map to ``GEMS_<VENDOR>``. Arch-specific modules carry
+    the arch segment as a suffix so the hardware target is visible in the log:
+    ``_enflame/gcu400/ops`` -> ``GEMS_ENFLAME_GCU400`` and
+    ``_enflame/gcu300/ops`` -> ``GEMS_ENFLAME_GCU300``. Segments are matched on
+    whole path segments, so a module that merely shares a prefix with the
+    vendor or arch name (e.g. ``_<vendor>_extra``) stays ``GEMS``.
     """
     module_parts = fn.__module__.split(".")
-    vendor_prefix = f"GEMS_{flag_gems.vendor_name.upper()}"
-    if f"_{flag_gems.vendor_name}" in module_parts:
-        return vendor_prefix
-    if module_parts[0] in _vendor_arch_names():
+    vendor = flag_gems.vendor_name
+    vendor_prefix = f"GEMS_{vendor.upper()}"
+    arch_names = _vendor_arch_names()
+    if f"_{vendor}" in module_parts or module_parts[0] in arch_names:
+        if "deprecated" not in module_parts:
+            for part in module_parts:
+                if part in arch_names:
+                    return f"{vendor_prefix}_{part.upper()}"
         return vendor_prefix
     return "GEMS"
 
