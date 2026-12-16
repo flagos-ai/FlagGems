@@ -97,6 +97,7 @@ def _cudnn_attn_bwd_dq_dual_dim(
     stride_bn,
     seqlen_q,
     seqlen_k,
+    causal_diag,
     dim_qk,
     dim_v,
     BLOCK_M: tl.constexpr,
@@ -167,7 +168,7 @@ def _cudnn_attn_bwd_dq_dual_dim(
     if IS_CAUSAL:
         start_n_max = tl.minimum(
             start_n_max,
-            ((start_m + 1) * BLOCK_M - 1 + BLOCK_N) // BLOCK_N,
+            ((start_m + 1) * BLOCK_M - 1 - causal_diag + BLOCK_N) // BLOCK_N,
         )
 
     dq = tl.zeros([BLOCK_M, HEAD_DIM_QK], dtype=tl.float32)
@@ -210,7 +211,7 @@ def _cudnn_attn_bwd_dq_dual_dim(
         dist = offs_m[:, None] - offs_n_c[None, :]
         mask_s = mask_m[:, None] & mask_n[None, :]
         if IS_CAUSAL:
-            mask_s = mask_s & (dist >= 0)
+            mask_s = mask_s & (dist >= causal_diag)
         if HAS_WINDOW:
             mask_s = mask_s & (dist <= window_size_left) & (dist >= -window_size_right)
         if HAS_ALIBI:
@@ -275,6 +276,7 @@ def _cudnn_attn_bwd_dkv_dual_dim(
     stride_bn,
     seqlen_q,
     seqlen_k,
+    causal_diag,
     dim_qk,
     dim_v,
     BLOCK_M: tl.constexpr,
@@ -302,7 +304,7 @@ def _cudnn_attn_bwd_dkv_dual_dim(
     v_base = batch_idx * stride_vb + head_k_idx * stride_vh
 
     if IS_CAUSAL:
-        if start_n * BLOCK_N >= seqlen_q:
+        if start_n * BLOCK_N >= seqlen_q - causal_diag:
             dk_zero = tl.zeros([BLOCK_N, HEAD_DIM_QK], dtype=tl.float32)
             dv_zero = tl.zeros([BLOCK_N, HEAD_DIM_V], dtype=tl.float32)
             k_tmp = tl.load(
@@ -362,7 +364,9 @@ def _cudnn_attn_bwd_dkv_dual_dim(
         )
 
     if IS_CAUSAL:
-        global_m_min = tl.maximum(global_m_min, (start_n * BLOCK_N) // BLOCK_M)
+        global_m_min = tl.maximum(
+            global_m_min, (start_n * BLOCK_N + causal_diag) // BLOCK_M
+        )
 
     valid_tiles_m = global_m_max - global_m_min
     if valid_tiles_m <= 0:
@@ -425,7 +429,7 @@ def _cudnn_attn_bwd_dkv_dual_dim(
         dist = offs_m_c[:, None] - offs_n[None, :]
         mask_s = mask_m[:, None] & mask_n[None, :]
         if IS_CAUSAL:
-            mask_s = mask_s & (dist >= 0)
+            mask_s = mask_s & (dist >= causal_diag)
         if HAS_WINDOW:
             mask_s = mask_s & (dist <= window_size_left) & (dist >= -window_size_right)
         if HAS_ALIBI:
@@ -494,6 +498,7 @@ def _flash_attn_backward_bhsd(
     softmax_scale=None,
     attn_bias=None,
     bias_requires_grad=False,
+    causal_diag=None,
 ):
     """Two-kernel flash_attn_backward optimized for BHSD layout.
 
@@ -506,6 +511,9 @@ def _flash_attn_backward_bhsd(
         raise ValueError("dropout requires rng_state")
 
     is_varlen = (cu_seq_q is not None) and (cu_seq_k is not None)
+    causal_diag = 0 if causal_diag is None else int(causal_diag)
+    if is_varlen and causal_diag != 0:
+        raise ValueError("causal_diag is not supported on the varlen path")
 
     if is_varlen:
         Total_Q, H_q, Head_Dim = Q.shape
@@ -748,6 +756,7 @@ def _flash_attn_backward_bhsd(
             sb_n,
             SeqLen_q,
             SeqLen_k,
+            causal_diag,
             HEAD_DIM=Head_Dim,
             IS_CAUSAL=is_causal,
             IS_DROPOUT=use_dropout,
@@ -809,6 +818,7 @@ def _flash_attn_backward_bhsd(
             sb_n,
             SeqLen_q,
             SeqLen_k,
+            causal_diag,
             HEAD_DIM=Head_Dim,
             IS_CAUSAL=is_causal,
             IS_DROPOUT=use_dropout,
@@ -835,6 +845,7 @@ def _flash_attn_backward_bhsd_dual_dim(
     alibi_slopes=None,
     softmax_scale=None,
     attn_bias=None,
+    causal_diag=None,
 ):
     """Dense no-dropout backward with independent q/k and value head dims.
 
@@ -847,6 +858,7 @@ def _flash_attn_backward_bhsd_dual_dim(
     Batch, H_q, SeqLen_q, Head_Dim_qk = Q.shape
     _, H_k, SeqLen_k, _ = K.shape
     Head_Dim_v = V.shape[-1]
+    causal_diag = 0 if causal_diag is None else int(causal_diag)
 
     if H_q % H_k != 0:
         raise ValueError(f"H_q ({H_q}) must be a multiple of H_k ({H_k})")
@@ -932,6 +944,7 @@ def _flash_attn_backward_bhsd_dual_dim(
         sb_n,
         SeqLen_q,
         SeqLen_k,
+        causal_diag,
         Head_Dim_qk,
         Head_Dim_v,
         HEAD_DIM_QK=head_dim_qk,
@@ -986,6 +999,7 @@ def _flash_attn_backward_bhsd_dual_dim(
         sb_n,
         SeqLen_q,
         SeqLen_k,
+        causal_diag,
         Head_Dim_qk,
         Head_Dim_v,
         HEAD_DIM_QK=head_dim_qk,
@@ -1068,6 +1082,7 @@ def cudnn_attention_backward(
             is_causal=is_causal,
             softmax_scale=scale,
             attn_bias=attn_bias,
+            causal_diag=(query.shape[-2] - key.shape[-2] if is_causal else 0),
         )
         return dQ, dK, dV
 
@@ -1087,5 +1102,6 @@ def cudnn_attention_backward(
         softmax_scale=scale,
         attn_bias=attn_bias,
         bias_requires_grad=False,
+        causal_diag=query.shape[-2] - key.shape[-2] if is_causal else 0,
     )
     return dQ, dK, dV
