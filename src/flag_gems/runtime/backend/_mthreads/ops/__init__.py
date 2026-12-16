@@ -275,6 +275,7 @@ from .normal import normal_
 from .one_hot import one_hot
 from .ones import ones
 from .ones_like import ones_like
+from .orgqr import orgqr
 from .ormqr import ormqr
 from .pad import constant_pad_nd, pad
 from .permute_copy import permute_copy
@@ -636,6 +637,7 @@ __all__ = [
     "one_hot",
     "ones",
     "ones_like",
+    "orgqr",
     "ormqr",
     "pad",
     "permute_copy",
