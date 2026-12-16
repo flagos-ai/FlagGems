@@ -39,7 +39,7 @@ _FALLBACK_KEYSET = torch._C.DispatchKeySet(
 
 
 def cast_Double(self, non_blocking=False):
-    logger.debug("GEMS_ENFLAME CAST_DOUBLE")
+    logger.debug("GEMS_ENFLAME_GCU400 CAST_DOUBLE")
     if self.dtype == torch.float64:
         return self
     if self.is_complex() and self.device.type == "gcu":

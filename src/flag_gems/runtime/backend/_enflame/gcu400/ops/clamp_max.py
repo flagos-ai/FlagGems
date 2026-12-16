@@ -182,9 +182,24 @@ def _convert_integral_max(A, max_value):
     )
 
 
-def clamp_max(A, max_value):
-    logger.debug("GEMS_ENFLAME CLAMP_MAX")
-    max_value = _convert_integral_max(A, max_value)
+class ClampMaxFunction(torch.autograd.Function):
+    """Restore the autograd graph the flat kernel path bypasses."""
+
+    @staticmethod
+    def forward(ctx, A, max_value):
+        ctx.save_for_backward(A)
+        ctx.max_value = max_value
+        return _clamp_max_forward(A, max_value)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (A,) = ctx.saved_tensors
+        from .clamp_max_backward import clamp_max_backward
+
+        return clamp_max_backward(grad_output, A, ctx.max_value), None
+
+
+def _clamp_max_forward(A, max_value):
     if (
         not A.is_contiguous()
         or not A.dtype.is_floating_point
@@ -204,8 +219,16 @@ def clamp_max(A, max_value):
     return out
 
 
+def clamp_max(A, max_value):
+    logger.debug("GEMS_ENFLAME_GCU400 CLAMP_MAX")
+    max_value = _convert_integral_max(A, max_value)
+    if torch.is_grad_enabled() and A.requires_grad:
+        return ClampMaxFunction.apply(A, max_value)
+    return _clamp_max_forward(A, max_value)
+
+
 def clamp_max_(A, max_value):
-    logger.debug("GEMS_ENFLAME CLAMP_MAX_")
+    logger.debug("GEMS_ENFLAME_GCU400 CLAMP_MAX_")
     max_value = _convert_integral_max(A, max_value)
     if (
         not A.is_contiguous()
