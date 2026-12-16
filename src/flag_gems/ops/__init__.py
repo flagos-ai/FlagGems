@@ -1266,7 +1266,10 @@ from flag_gems.ops.log_sigmoid_backward import (
     log_sigmoid_backward,
     log_sigmoid_backward_out,
 )
-from flag_gems.ops.log_sigmoid_forward import log_sigmoid_forward
+from flag_gems.ops.log_sigmoid_forward import (
+    log_sigmoid_forward,
+    log_sigmoid_forward_backward,
+)
 from flag_gems.ops.log_softmax import (
     log_softmax,
     log_softmax_backward,
@@ -3127,6 +3130,7 @@ __all__ = [
     "log_sigmoid_backward",
     "log_sigmoid_backward_out",
     "log_sigmoid_forward",
+    "log_sigmoid_forward_backward",
     "log_softmax",
     "log_softmax_backward",
     "log_softmax_backward_out",
