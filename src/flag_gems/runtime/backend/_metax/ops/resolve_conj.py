@@ -26,13 +26,15 @@ def resolve_conj(A: torch.Tensor):
     # A has the conj bit set: logical value = conj(storage).
     # resolve_conj materializes this into a contiguous tensor without the conj bit.
     #
-    # We cannot use A.real / A.imag because those trigger operator dispatch back
-    # into _conj → resolve_conj, causing infinite recursion.
-    #
-    # torch.clone() on a conjugated tensor physically resolves the conjugation
-    # at the C++ aten::clone level (copies data with conj applied) and returns
-    # a new tensor without the conj bit. This does not recurse through resolve_conj.
-    #
-    # The shared empty.py skips the triton kernel for complex dtypes,
-    # so clone() → _to_copy → empty no longer fails with KeyError on complex64.
-    return A.clone()
+    # The previous clone-based path recursed under flag_gems.use_gems (the perf
+    # harness' candidate dispatch): flag_gems.clone -> _clone_impl -> the complex
+    # branch calls inp.resolve_conj() -> this function -> clone -> ... Instead,
+    # call the native composite implementation with the CUDA dispatch key
+    # excluded, so neither the aten::resolve_conj nor the nested clone/copy_
+    # dispatches can land back on the FlagGems registrations.
+    with torch._C._ExcludeDispatchKeyGuard(
+        torch._C.DispatchKeySet(torch._C.DispatchKey.CUDA)
+    ):
+        # Deliberately call the native composite with CUDA dispatch excluded:
+        # the FlagGems clone/copy_ registrations are what recurse here.
+        return torch.ops.aten.resolve_conj.default(A)  # allow-torch-compute

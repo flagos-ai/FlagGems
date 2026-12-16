@@ -29,6 +29,9 @@ FLOAT_DTYPES = [
     torch.float32,
     pytest.param(torch.float64, marks=_SKIP_FP64),
 ]
+if flag_gems.vendor_name == "iluvatar":
+    # ixFFT (corex) rejects Half transforms.
+    FLOAT_DTYPES = [d for d in FLOAT_DTYPES if d is not torch.float16]
 
 # torch computes the fp16/complex32 inverse transform in half precision, and
 # the Triton overlap-add/envelope buffers are fp16 as well. Four hann frames
@@ -98,7 +101,15 @@ def _build_case(
         window = torch.hann_window(win_length, dtype=dtype, device=device)
     shape = (signal_len,) if batch == 0 else (batch, signal_len)
     signal = torch.randn(shape, dtype=dtype, device=device)
-    spec = _stft(signal, n_fft, hop_length, win_length, window, **kwargs)
+    try:
+        spec = _stft(signal, n_fft, hop_length, win_length, window, **kwargs)
+    except RuntimeError as exc:
+        # Some builds have no native stft for every dtype (measured: fp16 on
+        # MACA raises "cuFFT error: CUFFT_NOT_IMPLEMENTED"), so the harness
+        # cannot even build the spectrogram the candidate consumes.
+        if "CUFFT_NOT_IMPLEMENTED" in str(exc):
+            pytest.skip(f"native stft unavailable for input dtype: {exc}")
+        raise
 
     ref_signal = utils.to_reference(signal, upcast=True)
     ref_window = utils.to_reference(window, upcast=True)
