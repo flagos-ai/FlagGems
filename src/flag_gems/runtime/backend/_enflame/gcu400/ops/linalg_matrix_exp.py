@@ -426,7 +426,7 @@ def linalg_matrix_exp(A):
 
 
 def linalg_matrix_exp_out(A, *, out=None):
-    logger.debug("GEMS_ENFLAME LINALG_MATRIX_EXP_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_MATRIX_EXP_OUT")
     if out is None:
         raise TypeError("linalg_matrix_exp(): out must be provided for out variant")
     if out.dtype != A.dtype:
