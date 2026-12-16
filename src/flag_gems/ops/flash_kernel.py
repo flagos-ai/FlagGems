@@ -1145,13 +1145,17 @@ def flash_fwd_splitkv_combine_kernel(
     )
     max_lse = tl.max(lse_splits, 1)
 
-    # Sum exp(lse(i) - max_lse) over all split i to obtain Z=sumexp(QK) up to a scaled factor exp(-max_lse)
-    Zi_scaled = tl.exp(lse_splits - max_lse[:, None])
+    # Sum exp(lse(i) - max_lse) over all split i to obtain Z=sumexp(QK) up to a scaled factor exp(-max_lse).
+    # Guard rows where every split is empty (max_lse == -inf) to avoid (-inf) - (-inf) = NaN and 0 / 0 = NaN.
+    all_neg_inf = max_lse == float("-inf")
+    safe_max_lse = tl.where(all_neg_inf, 0.0, max_lse)
+    Zi_scaled = tl.exp(lse_splits - safe_max_lse[:, None])
     Z_scaled = tl.sum(Zi_scaled, 1)
-    Zi_Z = Zi_scaled / Z_scaled[:, None]
+    safe_Z_scaled = tl.where(all_neg_inf, 1.0, Z_scaled)
+    Zi_Z = Zi_scaled / safe_Z_scaled[:, None]
 
     # Write back LSE
-    lse = tl.log(Z_scaled) + max_lse
+    lse = tl.where(all_neg_inf, float("-inf"), tl.log(safe_Z_scaled) + max_lse)
     out_mask = pid * BLOCK_M + tl.arange(0, BLOCK_M) < q_total
     tl.store(lse_ptr + tl.arange(0, BLOCK_M), lse, mask=out_mask)
 
@@ -1169,6 +1173,7 @@ def flash_fwd_splitkv_combine_kernel(
         out_splits_ptr + out_split_offset, mask=out_split_mask, other=0.0
     )
     out = tl.sum(Zi_Z[:, :, None] * out_splits, 1)
+    out = tl.where(all_neg_inf[:, None], 0.0, out)
     out = out.to(out_ptr.type.element_ty)
 
     # Write back output.
