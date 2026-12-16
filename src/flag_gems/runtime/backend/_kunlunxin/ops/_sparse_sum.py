@@ -260,7 +260,11 @@ def _two_sum(a, b):
     # The residual is NaN once an operand is infinite (the two subtractions
     # above are inf-inf).  Drop it there so an infinite input still yields the
     # IEEE sum instead of NaN; finite operands give an exact, non-NaN residual.
-    err = tl.where(err == err, err, tl.zeros_like(err))
+    # Detect NaN from the integer bit pattern instead of a float compare: the
+    # XPU backend cannot select a vector float compare, and a bitwise AND in
+    # the reduction region trips TritonXPUUnrollControl.
+    bits = tl.abs(err).to(tl.int32, bitcast=True)
+    err = tl.where(bits > 0x7F800000, tl.zeros_like(err), err)
     return s, err
 
 
