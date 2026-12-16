@@ -559,8 +559,19 @@ def tle_copy(src: torch.Tensor, dst: torch.Tensor) -> bool:
         if src_v.data_ptr() % 16 != 0 or dst_v.data_ptr() % 16 != 0:
             return False
         block = LM_BYTES_PER_CORE // src_v.element_size() * CORE_NUM
-        _tile_launch(src_v, dst_v, numel, src_v.dtype, block)
-        return True
+        # _tle_tile_copy_kernel faults (-714) on partial tail blocks where
+        # numel % block != 0 on Kunlunxin XPU; launch the tile path only for
+        # full blocks and let any remaining tail fall through to the DSA row
+        # copy path (which clamps extents explicitly via `sizes`).
+        full = (numel // block) * block
+        if full:
+            _tile_launch(
+                src_v.view(-1)[:full], dst_v.view(-1)[:full], full, src_v.dtype, block
+            )
+        if full == numel:
+            return True
+        src_v = src_v.view(-1)[full:]
+        dst_v = dst_v.view(-1)[full:]
 
     if convert:
         src_ty = _DSA_BUF_DTYPE.get(src_v.dtype)
