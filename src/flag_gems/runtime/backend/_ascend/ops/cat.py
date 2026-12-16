@@ -162,8 +162,12 @@ def cat(
     if _needs_graph_op(tuple(A)):
         return _cat_graph(list(A), dim)
     logger.debug("GEMS_ASCEND CAT")
+    # The raw Triton copy has no autograd history. Reuse the shared CatFunction
+    # for gradient-tracked inputs and keep the tuned copy path for inference.
+    grad_enabled = torch.is_grad_enabled()
     if any(
-        t.ndim == 0
+        (grad_enabled and t.requires_grad)
+        or t.ndim == 0
         or not t.is_contiguous()
         or t.numel() > 2**31 - 1
         or t.dtype != A[0].dtype
