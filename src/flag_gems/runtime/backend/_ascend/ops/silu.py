@@ -14,7 +14,6 @@
 
 import logging
 
-import torch
 import triton
 import triton.language as tl
 
@@ -42,15 +41,16 @@ def silu_forward(x):
 
 
 def silu(self):
-    logger.debug("GEMS_ASCEND SILU_FORWARD")
-    if self.is_contiguous():
-        return silu_forward(self)
-    # Ascend empty_like may not preserve a transposed input's strides. Providing
-    # the output explicitly keeps pointwise_dynamic on its strided indexing path.
-    output = torch.empty(self.shape, dtype=self.dtype, device=self.device)
-    return silu_forward(self, out0=output)
+    logger.debug("GEMS_ASCEND SILU")
+    import importlib
+
+    generic = importlib.import_module("flag_gems.ops.silu")
+    return generic.silu(self)
 
 
 def silu_(self):
-    logger.debug("GEMS_ASCEND SILU__FORWARD")
-    return silu_forward(self, out0=self)
+    logger.debug("GEMS_ASCEND SILU_")
+    import importlib
+
+    generic = importlib.import_module("flag_gems.ops.silu")
+    return generic.silu_(self)

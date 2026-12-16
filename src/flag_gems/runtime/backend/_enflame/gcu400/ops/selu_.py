@@ -75,7 +75,7 @@ def _choose_block(N_total, itemsize):
 
 
 def selu_(*args, **kwargs):
-    logger.debug("GEMS_ENFLAME SELU_")
+    logger.debug("GEMS_ENFLAME_GCU400 SELU_")
     x = None
     if len(args) > 0 and torch.is_tensor(args[0]):
         x = args[0]

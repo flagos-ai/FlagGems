@@ -17,22 +17,6 @@ import torch
 
 import flag_gems
 
-# ``max_unpool2d_backward`` is no longer exported by this source tree's public
-# ops, which makes the whole module uncollectable and turns the run's exit code
-# into 1. Skip the module on the enflame backend with the real cause instead of
-# failing collection for every operator of the run.
-try:
-    from flag_gems.ops.max_unpool2d import max_unpool2d_backward
-except ImportError as missing_op_error:
-    if flag_gems.vendor_name == "enflame":
-        pytest.skip(
-            "enflame GCU: flag_gems.ops.max_unpool2d does not export "
-            f"max_unpool2d_backward in this source tree ({missing_op_error}); "
-            "test and public ops are out of sync, not a GCU limitation",
-            allow_module_level=True,
-        )
-    raise
-
 from . import accuracy_utils as utils
 
 # Shapes for max_unpool2d: (N, C, H, W) input sizes covering even/odd dims
@@ -202,7 +186,7 @@ def test_max_unpool2d_backward_public_entry(dtype):
         device=flag_gems.device,
     )
 
-    res_grad = max_unpool2d_backward(out_grad, pooled, indices, output_size)
+    res_grad = flag_gems.max_unpool2d_backward(out_grad, pooled, indices, output_size)
 
     ref_pooled = utils.to_reference(pooled, True).detach().requires_grad_(True)
     ref_out = torch.ops.aten.max_unpool2d(
@@ -318,7 +302,9 @@ def test_max_unpool2d_backward_dispatch(monkeypatch):
     assert "MaxUnpool2dFunction" in type(out.grad_fn).__name__
     grad_output = torch.randn_like(out)
     (grad,) = torch.autograd.grad(out, pooled, grad_output)
-    expected = max_unpool2d_backward(grad_output, pooled.detach(), indices, [6, 10])
+    expected = flag_gems.max_unpool2d_backward(
+        grad_output, pooled.detach(), indices, [6, 10]
+    )
     torch.testing.assert_close(grad, expected, rtol=0, atol=0)
 
 

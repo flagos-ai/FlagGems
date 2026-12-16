@@ -244,6 +244,7 @@ def _side_stream():
 
 
 def linear_backward(input, grad_output, weight, output_mask):
+    logger.debug("GEMS_METAX LINEAR_BACKWARD")
     mask = tuple(bool(m) for m in output_mask)
 
     in_features = input.shape[-1]

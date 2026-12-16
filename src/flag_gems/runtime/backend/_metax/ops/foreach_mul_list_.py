@@ -12,9 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 2048
 _SBLOCK = 1024
@@ -270,6 +274,7 @@ def _scalar_pair(a, s):
 
 
 def foreach_mul_list_(self, other):
+    logger.debug("GEMS_METAX FOREACH_MUL_LIST_")
     if isinstance(self, torch.Tensor):
         a_list = [self]
     else:

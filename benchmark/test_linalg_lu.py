@@ -194,6 +194,14 @@ class LinalgLuBenchmark(base.Benchmark):
     DEFAULT_SHAPE_DESC = "input shape, pivot"
     DEFAULT_DTYPES = _TEST_DTYPES
 
+    def record_shapes(self, inp, *, pivot=True):
+        dims = "x".join(str(size) for size in inp.shape)
+        return {
+            "shape": list(inp.shape),
+            "pivot": pivot,
+            "baseline_key": f"{dims}_pivot{pivot}",
+        }
+
     def set_shapes(self, shape_file_path=None):
         self.shapes = LU_SHAPES
 

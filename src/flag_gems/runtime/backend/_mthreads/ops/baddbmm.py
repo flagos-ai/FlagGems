@@ -640,6 +640,7 @@ def baddbmm_out(bias, A, B, *, beta=1.0, alpha=1.0, out):
 
 
 def baddbmm(bias, A, B, beta=1.0, alpha=1.0):
+    logger.debug("GEMS_MTHREADS BADDBMM")
     return BaddbmmFunction.apply(
         bias,
         A,

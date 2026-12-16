@@ -108,7 +108,7 @@ def _launch(inp, out):
 
 
 def isinf(A):
-    logger.debug("GEMS_ENFLAME ISINF")
+    logger.debug("GEMS_ENFLAME_GCU400 ISINF")
     inp = A if A.is_contiguous() else A.contiguous()
     out = torch.empty(inp.shape, dtype=torch.bool, device=inp.device)
     _launch(inp, out)
