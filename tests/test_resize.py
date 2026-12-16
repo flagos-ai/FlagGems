@@ -51,3 +51,39 @@ def test_resize_(src_shape, dst_shape, dtype):
     flag_gems.resize_(inp, dst_shape)
 
     utils.gems_assert_close(inp, ref_inp, dtype)
+
+
+@pytest.mark.resize_
+@pytest.mark.skipif(
+    flag_gems.resize_.__module__ != "flag_gems.ops.resize", reason="Generic resize_"
+)
+@pytest.mark.parametrize(
+    "size, memory_format",
+    [
+        ((3,), None),
+        ((1, 3), None),
+        ((0,), None),
+        ((4, 3), None),
+        ((3,), torch.contiguous_format),
+        ((1, 2, 2, 2), torch.channels_last),
+        ((1, 2, 1, 2, 2), torch.channels_last_3d),
+    ],
+)
+def test_resize_view_preserves_storage_offset(size, memory_format):
+    reference = torch.arange(12, dtype=torch.float32)
+    backing = reference.to(flag_gems.device, copy=True)
+    expected = reference[2::4]
+    view = backing[2::4]
+    expected.resize_(size, memory_format=memory_format)
+    result = flag_gems.resize_(view, size, memory_format=memory_format)
+
+    assert result is view
+    assert view.shape == expected.shape
+    assert view.stride() == expected.stride()
+    assert view.storage_offset() == expected.storage_offset()
+    # A write through the resized view must still touch the same backing
+    # elements. Do not compare uninitialized values after storage growth.
+    expected.fill_(-1)
+    view.fill_(-1)
+    utils.gems_assert_equal(backing, reference)
+    utils.gems_assert_equal(view, expected)
