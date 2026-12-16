@@ -92,6 +92,10 @@ def upsample_nearest2d(
     assert len(output_size) == 2, "The len of output_size must be 2"
     OH, OW = output_size
     N, C, IH, IW = input.shape
+    # allocate output
+    output = torch.empty((N, C, OH, OW), device=input.device, dtype=input.dtype)
+    if output.numel() == 0:
+        return output
     if scales_h is not None:
         reciprocal_scale_h = 1 / scales_h
     else:
@@ -100,8 +104,6 @@ def upsample_nearest2d(
         reciprocal_scale_w = 1 / scales_w
     else:
         reciprocal_scale_w = IW / OW
-    # allocate output
-    output = torch.empty((N, C, OH, OW), device=input.device, dtype=input.dtype)
     total_threads = OH * OW
     grid = lambda META: (
         triton.cdiv(total_threads, META["BLOCK_SIZE"]),

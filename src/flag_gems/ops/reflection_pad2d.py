@@ -148,6 +148,9 @@ def launch_reflection_pad2d(input: torch.Tensor, padding, out: torch.Tensor = No
             raise ValueError("out must be on the same device as input")
         out = out.contiguous()
 
+    if out.numel() == 0:
+        return out
+
     # No padding: just copy
     if pad_left == 0 and pad_right == 0 and pad_top == 0 and pad_bottom == 0:
         BLOCK_HW = 256

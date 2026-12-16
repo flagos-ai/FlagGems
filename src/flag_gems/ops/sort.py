@@ -611,6 +611,8 @@ def _sort_stable_forward_impl(inp, *, stable, dim=-1, descending=False):
     logger.debug("GEMS SORT.STABLE")
     _ = stable
     sort_elem_cnt = inp.shape[dim]
+    if sort_elem_cnt == 0 or inp.numel() == 0:
+        return (inp, torch.empty_like(inp, dtype=torch.int64))
     if sort_elem_cnt == 1:
         return (inp, torch.zeros_like(inp, dtype=torch.int64))
     if dim < 0:

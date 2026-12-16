@@ -556,7 +556,6 @@ def cummin(
     for i in range(dim):
         M *= shape[i]
     input = input.contiguous()
-    K = input.numel() // M // N
 
     dtype = input.dtype
     if dtype is torch.bool:
@@ -567,6 +566,11 @@ def cummin(
     compute_dtype = out.dtype
     if input.dtype == torch.float16 or input.dtype == torch.bfloat16:
         compute_dtype = torch.float32
+
+    if input.numel() == 0:
+        return out, out_indices
+
+    K = input.numel() // M // N
 
     if M == 1 and K == 1:
         scan_then_fan_col(input, out, out_indices, N, compute_dtype)

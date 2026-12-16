@@ -90,6 +90,8 @@ def slice_backward(
     start = max(0, min(start, dim_size))
 
     numel = grad_output.numel()
+    if numel == 0 or grad_input.numel() == 0:
+        return grad_input
 
     BLOCK = 1024
 

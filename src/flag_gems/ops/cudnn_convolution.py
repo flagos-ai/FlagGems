@@ -319,6 +319,8 @@ def _depthwise_conv(input, weight, padding, stride, dilation, ndim):
     OW = _output_size(W, KW, SW, PW, DW)
 
     output = torch.empty((N, OC, OD, OH, OW), device=input.device, dtype=input.dtype)
+    if output.numel() == 0:
+        return output
 
     in_s = input.stride()
     w_s = weight.stride()
@@ -462,6 +464,8 @@ def _pointwise_conv(input, weight, ndim):
     weight = weight.contiguous()
 
     output = torch.empty((N, OC, spatial), device=input.device, dtype=input.dtype)
+    if output.numel() == 0:
+        return output
 
     in_s = input.stride()
     w_s = weight.stride()
@@ -610,6 +614,8 @@ def _direct_conv2d(input, weight, padding, stride, dilation, groups):
     OW = _output_size(W, KW, SW, PW, DW)
 
     output = torch.empty((N, OC, OH, OW), device=input.device, dtype=input.dtype)
+    if output.numel() == 0:
+        return output
 
     in_s = input.stride()
     w_s = weight.stride()
@@ -788,6 +794,8 @@ def _direct_conv3d(input, weight, padding, stride, dilation, groups):
     OW = _output_size(W, KW, SW, PW, DW)
 
     output = torch.empty((N, OC, OD, OH, OW), device=input.device, dtype=input.dtype)
+    if output.numel() == 0:
+        return output
 
     in_s = input.stride()
     w_s = weight.stride()

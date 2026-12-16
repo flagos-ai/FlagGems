@@ -141,16 +141,19 @@ def var(x, dim=None, *, correction=None, keepdim=False):
         dim = list(range(x.ndim))
         shape = [1] * x.ndim
         N = x.numel()
-        var = torch.empty(shape, dtype=x.dtype, device=x.device)
-        BLOCK_N = 1024
-        BLOCK_NUM = triton.cdiv(N, BLOCK_N)
-        acc = torch.empty([BLOCK_NUM], dtype=x.dtype, device=x.device)
-        average = torch.empty([BLOCK_NUM], dtype=x.dtype, device=x.device)
-        count = torch.empty([BLOCK_NUM], dtype=x.dtype, device=x.device)
+        if N == 0:
+            var = torch.full(shape, float("nan"), dtype=x.dtype, device=x.device)
+        else:
+            var = torch.empty(shape, dtype=x.dtype, device=x.device)
+            BLOCK_N = 1024
+            BLOCK_NUM = triton.cdiv(N, BLOCK_N)
+            acc = torch.empty([BLOCK_NUM], dtype=x.dtype, device=x.device)
+            average = torch.empty([BLOCK_NUM], dtype=x.dtype, device=x.device)
+            count = torch.empty([BLOCK_NUM], dtype=x.dtype, device=x.device)
 
-        with torch_device_fn.device(x.device):
-            var_kernel_1[(BLOCK_NUM,)](x, acc, average, count, N, BLOCK_N=BLOCK_N)
-            var_kernel_2[(1,)](acc, average, count, var, N, correction, BLOCK_NUM)
+            with torch_device_fn.device(x.device):
+                var_kernel_1[(BLOCK_NUM,)](x, acc, average, count, N, BLOCK_N=BLOCK_N)
+                var_kernel_2[(1,)](acc, average, count, var, N, correction, BLOCK_NUM)
     else:
         shape = list(x.shape)
         dim = [d % x.ndim for d in dim]
@@ -160,12 +163,15 @@ def var(x, dim=None, *, correction=None, keepdim=False):
             N *= shape[i]
             shape[i] = 1
         M = x.numel() // N
-        var = torch.empty(shape, dtype=x.dtype, device=x.device)
-
-        BLOCK_N = 1024
-        grid = (M,)
-        with torch_device_fn.device(x.device):
-            var_welford_kernel[grid](x, var, M, N, correction, BLOCK_N=BLOCK_N)
+        if N == 0:
+            var = torch.full(shape, float("nan"), dtype=x.dtype, device=x.device)
+        else:
+            var = torch.empty(shape, dtype=x.dtype, device=x.device)
+            if M > 0:
+                BLOCK_N = 1024
+                grid = (M,)
+                with torch_device_fn.device(x.device):
+                    var_welford_kernel[grid](x, var, M, N, correction, BLOCK_N=BLOCK_N)
 
     if not keepdim:
         var = var.squeeze(dim=dim)

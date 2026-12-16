@@ -214,6 +214,8 @@ def chunk_backward(grads, dim=0):
     out_shape = list(shape)
     out_shape[d] = D
     out = torch.empty(out_shape, dtype=g0.dtype, device=g0.device)
+    if out.numel() == 0:
+        return out
 
     dst_slab = D * inner
     use_i64 = (outer * D * inner) >= (1 << 31)

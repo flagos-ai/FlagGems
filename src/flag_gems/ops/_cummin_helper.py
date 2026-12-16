@@ -70,6 +70,8 @@ def _cummin_helper(
     for i in range(dim):
         M *= shape[i]
     input = input.contiguous()
+    if input.numel() == 0:
+        return None
     K = input.numel() // M // N
 
     compute_dtype = values.dtype

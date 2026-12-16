@@ -586,6 +586,12 @@ def topk(x, k, dim=-1, largest=True, sorted=True):
         descending = False
 
     topk_elem_cnt = x.shape[dim]
+    out_shape = x.shape[:-1] + (k,)
+    if x.numel() == 0:
+        return (
+            torch.empty(out_shape, device=x.device, dtype=x.dtype),
+            torch.empty(out_shape, device=x.device, dtype=torch.int64),
+        )
     batch_size = math.prod(x.shape) // topk_elem_cnt
 
     if (

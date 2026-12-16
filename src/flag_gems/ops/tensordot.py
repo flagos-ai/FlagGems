@@ -125,6 +125,8 @@ def _matmul_2d(a, b, out=None):
     c_dtype = get_higher_dtype(a.dtype, b.dtype)
     if out is None:
         out = torch.empty((M, N), device=a.device, dtype=c_dtype)
+    if out.numel() == 0:
+        return out
 
     grid = lambda META: (
         triton.cdiv(M, META["BLOCK_M"]) * triton.cdiv(N, META["BLOCK_N"]),
@@ -291,6 +293,12 @@ def _tensordot_impl(self, other, dims_self, dims_other, out=None):
     b2d = other.permute(dims_other + free_other).contiguous().reshape(K, N)
 
     result_shape = free_self_sizes + free_other_sizes
+
+    if M == 0 or N == 0:
+        res = torch.empty(result_shape, dtype=self.dtype, device=self.device)
+        if out is not None:
+            return _copy_tensordot_out(res, out)
+        return res
 
     if K == 0:
         # An empty contraction sums over no terms: the result is all zeros.

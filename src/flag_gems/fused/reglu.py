@@ -166,6 +166,8 @@ def dreglu(
         raise ValueError(
             f"Shape mismatch: input {shape} vs grad_output {grad_output.shape}"
         )
+    if input_tensor.numel() == 0 or grad_output.numel() == 0:
+        return torch.empty_like(input_tensor)
     M = grad_output.numel() // grad_output.shape[-1]
     N = grad_output.shape[-1]
     grad_output_2d = grad_output.contiguous().view(M, N)

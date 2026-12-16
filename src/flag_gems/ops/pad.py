@@ -160,7 +160,10 @@ def generate_destination_passing_padding_wrapper(
             'BLOCK_SIZE = pad_configs[0].kwargs.get("BLOCK_SIZE", 256) '
             "if pad_configs else 256"
         )
-        code.writeline("if 0 < out0.numel() < BLOCK_SIZE:")
+        code.writeline("if out0.numel() == 0:")
+        with code.indent():
+            code.writeline("return out0")
+        code.writeline("if out0.numel() < BLOCK_SIZE:")
         with code.indent():
             code.writeline("BLOCK_SIZE = triton.next_power_of_2(out0.numel())")
         code.writeline("grid = (triton.cdiv(out0.numel(), BLOCK_SIZE), 1, 1)")

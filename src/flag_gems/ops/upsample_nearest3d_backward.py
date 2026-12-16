@@ -138,17 +138,19 @@ def _upsample_nearest3d_backward_impl(
         f"expected shape (N={N}, C={C}, OD={OD}, OH={OH}, OW={OW})"
     )
 
-    # Reciprocal scales: prefer explicit scales, otherwise derive from sizes.
-    reciprocal_scale_d = 1.0 / scales_d if scales_d is not None else ID / OD
-    reciprocal_scale_h = 1.0 / scales_h if scales_h is not None else IH / OH
-    reciprocal_scale_w = 1.0 / scales_w if scales_w is not None else IW / OW
-
     grad_output = grad_output.contiguous()
 
     if grad_input is None:
         grad_input = torch.empty(
             (N, C, ID, IH, IW), device=grad_output.device, dtype=grad_output.dtype
         )
+    if grad_input.numel() == 0 or grad_output.numel() == 0:
+        return grad_input
+
+    # Reciprocal scales: prefer explicit scales, otherwise derive from sizes.
+    reciprocal_scale_d = 1.0 / scales_d if scales_d is not None else ID / OD
+    reciprocal_scale_h = 1.0 / scales_h if scales_h is not None else IH / OH
+    reciprocal_scale_w = 1.0 / scales_w if scales_w is not None else IW / OW
 
     # Upper bound on the number of output voxels that map to a single input
     # voxel along each dimension (roughly the up-scaling factor). A small pad
