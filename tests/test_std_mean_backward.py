@@ -145,8 +145,8 @@ def test_std_mean_backward_mean_only_nonfinite_std(value, dim):
     grad = torch.randn_like(res[1])
     actual = torch.autograd.grad(res[1], inp, grad)[0]
     expected = torch.autograd.grad(ref[1], ref_inp, utils.to_reference(grad, True))[0]
-    torch.testing.assert_close(
-        actual.cpu(), expected.to(dtype=actual.dtype).cpu(), rtol=2e-4, atol=2e-5
+    utils.gems_assert_close(
+        actual, expected.to(dtype=actual.dtype), actual.dtype, atol=2e-5
     )
 
 
@@ -172,8 +172,8 @@ def test_std_mean_backward_complex(dtype, output, dim):
     expected = torch.autograd.grad(
         refs, ref_inp, tuple(utils.to_reference(g, True) for g in grads)
     )[0]
-    torch.testing.assert_close(
-        actual.cpu(), expected.to(dtype=actual.dtype).cpu(), rtol=2e-4, atol=2e-5
+    utils.gems_assert_close(
+        actual, expected.to(dtype=actual.dtype), dtype, atol=2e-5
     )
 
 
