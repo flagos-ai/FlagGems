@@ -219,7 +219,7 @@ def index_put_impl_backward_(
         ``(grad_self, grad_values)`` where ``grad_self`` has the shape of
         ``self`` and ``grad_values`` has the shape of ``values``.
     """
-    logger.debug("GEMS_ENFLAME INDEX_PUT_IMPL_BACKWARD_")
+    logger.debug("GEMS_ENFLAME_GCU400 INDEX_PUT_IMPL_BACKWARD_")
 
     indices = list(indices)
     grad_output = grad_output.contiguous()

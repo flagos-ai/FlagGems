@@ -668,11 +668,12 @@ def _triton_inverse(A_flat, batch_size, n):
 def _compute_svd_cond(A, batch_size, m, n, p_mode):
     """Compute condition number via SVD (eigenvalues of A^T A).
 
-    Uses the Householder-tridiagonalization + implicit-QL eigensolver from
-    linalg_eigvalsh: O(n^3) work instead of the cyclic-Jacobi kernel's
-    O(n^2 * sweeps) serial rotations, which dominated at n >= 8. The Gram
-    matrix is built row-major and handed to the HQL kernel (its own triangle
-    reconstruction removes the column-major/mirror-store bookkeeping).
+    Up to an 8-wide Gram matrix this uses the Householder-tridiagonalization +
+    implicit-QL eigensolver from linalg_eigvalsh: O(n^3) work instead of the
+    cyclic-Jacobi kernel's O(n^2 * sweeps) serial rotations. Above that the
+    HQL kernel's statically unrolled tile passes take the backend compiler
+    superlinear, so the cyclic Jacobi kernel takes over; see the dispatch
+    below for the measurements.
     p_mode: 0=p2, 1=p-2
     """
     device = A.device
@@ -722,17 +723,33 @@ def _compute_svd_cond(A, batch_size, m, n, p_mode):
         )
         return out
 
-    # Row-major, padded so the tiled gram writes stay in bounds; the HQL
-    # kernel reads only the leading gram_n block and rebuilds from UPLO="L".
-    G = torch.empty(
-        batch_size, BLOCK_N_J, BLOCK_N_J, dtype=torch.float32, device=device
-    )
     BLOCK_N_G = min(64, BLOCK_N_J)
     grid = (
         batch_size,
         triton.cdiv(BLOCK_N_J, BLOCK_N_G),
         triton.cdiv(BLOCK_N_J, BLOCK_N_G),
     )
+
+    # The HQL kernel unrolls its Householder phase (NP - 2) times and its QL
+    # phase NP times over whole [N, N] tiles, and this backend's TTGIR
+    # pipeline goes superlinear in that unrolled tile count: measured compile
+    # time is 0.8 s at N = 8 but 139 s at N = 16, and 32x32 does not finish at
+    # all. The cyclic Jacobi kernel keeps both of its loops dynamic, so its IR
+    # stays small (cold compile 1.7 s at 16, 0.9 s at 32) while its 1-4 ms
+    # steady state is the same order as HQL's. It is also the solver the 'nuc'
+    # path already runs at these sizes, so above an 8-wide tile this swaps in
+    # an already-exercised eigensolver instead of introducing new numerics.
+    use_jacobi = BLOCK_N_J >= 16
+
+    # Jacobi reads whole columns, so it wants logical G[i, j] at
+    # i * s1 + j * s2 with s1 == 1 (a transposed view of the padded
+    # allocation); HQL reconstructs the full matrix from the row-major
+    # triangle. Either way the gram tile covers every padded entry, so the
+    # padding stays exactly zero.
+    Gt = torch.empty(
+        batch_size, BLOCK_N_J, BLOCK_N_J, dtype=torch.float32, device=device
+    )
+    G = Gt.transpose(1, 2) if use_jacobi else Gt
     _gram_matrix_kernel[grid](
         A_flat,
         G,
@@ -748,18 +765,34 @@ def _compute_svd_cond(A, batch_size, m, n, p_mode):
     )
 
     eigvals = torch.empty(batch_size, gram_n, dtype=torch.float32, device=device)
-    _eigvalsh_hql_kernel[(batch_size,)](
-        G,
-        eigvals,
-        G.stride(0),
-        G.stride(1),
-        G.stride(2),
-        eigvals.stride(0),
-        NP=gram_n,
-        N=BLOCK_N_J,
-        UPLO_L=True,
-        num_warps=1,
-    )
+    if use_jacobi:
+        _jacobi_eigenvalues_kernel[(batch_size,)](
+            G,
+            eigvals,
+            G.stride(0),
+            G.stride(1),
+            G.stride(2),
+            eigvals.stride(0),
+            eigvals.stride(1),
+            N=gram_n,
+            BLOCK_N=BLOCK_N_J,
+            MAX_ITER=max(30, gram_n * 3),
+            num_warps=1,
+        )
+    else:
+        # HQL reads only the leading gram_n block and rebuilds from UPLO="L".
+        _eigvalsh_hql_kernel[(batch_size,)](
+            G,
+            eigvals,
+            G.stride(0),
+            G.stride(1),
+            G.stride(2),
+            eigvals.stride(0),
+            NP=gram_n,
+            N=BLOCK_N_J,
+            UPLO_L=True,
+            num_warps=1,
+        )
 
     out = torch.empty(batch_size, dtype=torch.float32, device=device)
     _cond_from_eigvals_kernel[(batch_size,)](
@@ -939,7 +972,7 @@ def linalg_cond(A, p=None):
     Returns:
         Tensor containing the condition number(s).
     """
-    logger.debug("GEMS_ENFLAME LINALG_COND")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_COND")
 
     assert A.dtype == torch.float32, f"linalg_cond only supports float32, got {A.dtype}"
 
