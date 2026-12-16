@@ -1052,7 +1052,7 @@ def _amin_backward_strided(grad_output, inp, output, I, K, J):  # noqa: E741
 
 
 def amin_backward(grad_output, inp, output, dim=None, keepdim=False):
-    logger.debug("GEMS_ENFLAME AMIN_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 AMIN_BACKWARD")
     fast = (
         inp.is_floating_point()
         and grad_output.is_contiguous()
@@ -1103,14 +1103,14 @@ class AminFunction(torch.autograd.Function):
 
 
 def amin(inp, dim=None, keepdim=False):
-    logger.debug("GEMS_ENFLAMEAMIN")
+    logger.debug("GEMS_ENFLAME_GCU400 AMIN")
     if torch.is_grad_enabled() and inp.requires_grad and inp.is_floating_point():
         return AminFunction.apply(inp, dim, keepdim)
     return _amin_forward(inp, dim=dim, keepdim=keepdim)
 
 
 def amin_(inp, dim=None, keepdim=False):
-    logger.debug("GEMS_ENFLAME AMIN_")
+    logger.debug("GEMS_ENFLAME_GCU400 AMIN_")
     assert inp.dtype in AMIN_SUPPORTED_DTYPES, "amin_ supports float and int dtypes"
     kind, reduced, out_shape, plan = _amin_classify(inp, dim)
     if kind == "full":

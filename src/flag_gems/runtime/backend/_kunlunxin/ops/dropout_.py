@@ -127,7 +127,7 @@ def dropout_(input, p=0.5, train=True):
     avoiding the XPU tail-store bug where fully out-of-range sibling loads
     cause the partially-masked tail store to be dropped.
     """
-    logger.debug("GEMS DROPOUT_")
+    logger.debug("GEMS_KUNLUNXIN DROPOUT_")
     if not train or p == 0.0:
         return input
     if p == 1.0:

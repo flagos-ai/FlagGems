@@ -173,7 +173,10 @@ def _tile_shape(M, N, row_contig, elem_size):
             block_m = 1 if M >= 1024 else 2
         else:
             block_n = min(np2(N), 256)
-            block_m = min(np2(M), 4)
+            # 8 rows, not 4: measured faster on (4096,256) 0.129ms vs 0.261ms at
+            # 2 rows, and 4 rows is exactly the height that fails to link (see
+            # the guarded block below).
+            block_m = min(np2(M), 8)
     else:
         # Row-contiguous (M coalesced): wider M tiles, moderate N.
         block_m = min(np2(M), 128)
@@ -185,6 +188,12 @@ def _tile_shape(M, N, row_contig, elem_size):
     # and then shrink BLOCK_N to fit the tile budget.
     need_m = np2(max(1, (M + 65534) // 65535))
     block_m = max(block_m, need_m)
+    # gcu400: a 4-row tile lowers the axis-1 uint64 xor reduce to a call of
+    # tops_redxor_v*_ui64 (ICALL) whose relocation ld.lld rejects with
+    # R_DTU_ADDR16_LO_ICALL, so the kernel fails to link.  1, 2, 8, 16, ... rows
+    # link, so lift 4 to 8.  Checked across BLOCK_N 64..512 and num_warps 1..16.
+    if block_m == 4:
+        block_m = 8
     tile_budget = 32768
     if block_m * block_n > tile_budget:
         block_n = np2(max(1, tile_budget // block_m))
@@ -203,7 +212,7 @@ def hash_tensor(x, dim, keepdim=False, mode=0):
     Returns:
         Tensor with dtype uint64 containing XOR hash values
     """
-    logger.debug("GEMS_ENFLAME HASH_TENSOR")
+    logger.debug("GEMS_ENFLAME_GCU400 HASH_TENSOR")
 
     dtype = x.dtype
     device = x.device

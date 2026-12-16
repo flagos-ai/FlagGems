@@ -163,6 +163,7 @@ from .atan2 import atan2
 from .atan2_ import atan2_
 from .avg_pool2d import avg_pool2d_backward
 from .batch_norm import batch_norm, batch_norm_backward
+from .bf16_sort import sort_stable
 from .bucketize import bucketize
 from .celu import celu
 from .channel_shuffle import channel_shuffle
@@ -175,7 +176,10 @@ from .conv1d import conv1d
 from .conv2d import conv2d
 from .conv_tbc import conv_tbc
 from .conv_tbc_backward import conv_tbc_backward
-from .conv_transpose1d import conv_transpose1d, conv_transpose1d_output_size
+from .conv_transpose1d import (  # noqa: F401
+    conv_transpose1d,
+    conv_transpose1d_output_size,
+)
 from .conv_transpose2d import conv_transpose2d
 from .convolution_backward import convolution_backward, convolution_backward_out
 from .convolution_overrideable import convolution_overrideable
@@ -185,7 +189,7 @@ from .cummaxmin_backward import cummaxmin_backward
 from .deg2rad_ import deg2rad_
 from .diagonal_scatter import diagonal_scatter
 from .div import div_mode, div_mode_, floor_divide, floor_divide_, true_divide_out
-from .dropout import dropout, dropout_backward
+from .dropout import dropout, dropout_backward  # noqa: F401
 from .einsum import einsum
 from .embedding_bag import _embedding_bag, _embedding_bag_forward_only
 from .embedding_bag_backward import _embedding_bag_backward
@@ -225,7 +229,7 @@ from .isin import isin
 from .kaiser_window import kaiser_window, kaiser_window_beta, kaiser_window_periodic
 from .kl_div import kl_div
 from .kthvalue import kthvalue
-from .layernorm import layer_norm_backward
+from .layernorm import layer_norm, layer_norm_backward, native_layer_norm
 from .lcm import lcm
 from .lcm_ import lcm_
 from .ldexp_ import ldexp_
@@ -293,13 +297,14 @@ from .replication_pad2d import replication_pad2d
 from .replication_pad2d_out import replication_pad2d_out
 from .replication_pad3d_backward import replication_pad3d_backward
 from .resolve_conj import resolve_conj
-from .rms_norm_w8a16_fp8 import rms_norm_w8a16_fp8
+from .rms_norm_w8a16_fp8 import rms_norm_w8a16_fp8  # noqa: F401
 from .round_ import round_
+from .router_gemm import router_gemm
 from .scaled_grouped_mm import scaled_grouped_mm
 from .scatter_reduce import scatter_reduce, scatter_reduce_, scatter_reduce_out
 from .silu_backward import silu_backward
 from .softplus_backward import softplus_backward
-from .sort import sort, sort_stable
+from .sort import sort
 from .special_bessel_j0 import special_bessel_j0
 from .special_bessel_j1 import special_bessel_j1
 from .special_bessel_y0 import special_bessel_y0
@@ -318,7 +323,7 @@ from .special_round import special_round
 from .special_round_out import special_round_out
 from .square_ import square_
 from .tile import tile
-from .topk_w8a16_fp8 import topk_w8a16_fp8
+from .topk_w8a16_fp8 import topk_w8a16_fp8  # noqa: F401
 from .triangular_solve import triangular_solve, triangular_solve_out
 from .true_divide import true_divide
 from .true_divide_ import true_divide_
@@ -509,7 +514,6 @@ __all__ = [
     "conv_tbc",
     "conv_tbc_backward",
     "conv_transpose1d",
-    "conv_transpose1d_output_size",
     "conv_transpose2d",
     "convolution_backward",
     "convolution_backward_out",
@@ -522,7 +526,6 @@ __all__ = [
     "div_mode",
     "div_mode_",
     "dropout",
-    "dropout_backward",
     "einsum",
     "erfinv",
     "erfinv_",
@@ -570,6 +573,7 @@ __all__ = [
     "kaiser_window_periodic",
     "kl_div",
     "kthvalue",
+    "layer_norm",
     "layer_norm_backward",
     "lcm",
     "lcm_",
@@ -613,6 +617,7 @@ __all__ = [
     "nanmedian_dim",
     "nanmedian_dim_values",
     "nanmedian_out",
+    "native_layer_norm",
     "new_zeros",
     "nll_loss2d",
     "nonzero_numpy",
@@ -650,6 +655,7 @@ __all__ = [
     "resolve_conj",
     "rms_norm_w8a16_fp8",
     "round_",
+    "router_gemm",
     "scaled_grouped_mm",
     "scatter_reduce",
     "scatter_reduce_",
@@ -796,9 +802,10 @@ if get_device_capability(current_device())[0] >= 3:
         )
 
 if _HAS_TENSOR_DESCRIPTOR and get_device_capability(current_device()) >= (3, 1):
+    from .bmm_w8a8_fp8 import bmm_w8a8_fp8  # noqa: F401
     from .mm_w8a8_fp8 import mm_w8a8_fp8, mm_w8a8_fp8_out  # noqa: F401
 
-    __all__.extend(["mm_w8a8_fp8", "mm_w8a8_fp8_out"])
+    __all__.extend(["bmm_w8a8_fp8", "mm_w8a8_fp8", "mm_w8a8_fp8_out"])
 
 
 if _HAS_TENSOR_DESCRIPTOR:
