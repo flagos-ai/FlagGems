@@ -228,6 +228,83 @@ def argmax_kernel(
         tl.store(out_index_ptrs, argmax_values, mask=mask1)
 
 
+@triton.jit
+def _first_max(values, AXIS: tl.constexpr):
+    # Indexed max on Ascend prefers +0 over -0. Keep equal zeros tied.
+    if values.dtype == tl.bfloat16:
+        values = values.to(tl.float32)
+    values = tl.where(values == 0, tl.full((), 0, values.dtype), values)
+    return tl.argmax(values, AXIS, tie_break_left=True)
+
+
+@triton.jit
+def _group_max(inp, start, B: tl.constexpr, G: tl.constexpr):
+    x = tl.load(inp + start + tl.arange(0, B))
+    if x.dtype == tl.bfloat16:
+        x = x.to(tl.float32)
+    return tl.reduce(tl.reshape(x, (B // G, G)), 1, argmax_maximum_nan)
+
+
+@libentry()
+@triton.jit
+def _argmax_groups_kernel(
+    inp, partial, SIZE: tl.constexpr, B: tl.constexpr, G: tl.constexpr
+):
+    for pid in range(tl.program_id(0), SIZE // B, tl.num_programs(0)):
+        values = _group_max(inp, pid * B, B, G)
+        tl.store(partial + pid * (B // G) + tl.arange(0, B // G), values)
+
+
+@libentry()
+@triton.jit
+def _argmax_grouped_rows_kernel(
+    inp,
+    partial,
+    out,
+    N: tl.constexpr,
+    R: tl.constexpr,
+    G: tl.constexpr,
+    SPLIT: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    # Groups and lanes are contiguous. The first winning group contains
+    # the first winning lane, including for ties between propagated NaNs.
+    if SPLIT:
+        maxima = tl.load(partial + pid * (N // G) + tl.arange(0, N // G))
+        start = _first_max(maxima, 0) * G
+        x = tl.load(inp + pid * N + start + tl.arange(0, G))
+        tl.store(out + pid, start + _first_max(x, 0))
+    else:
+        maxima = _group_max(inp, pid * R * N, R * N, G)
+        groups = tl.reshape(maxima, (R, N // G))
+        starts = _first_max(groups, 1) * G
+        rows = pid * R + tl.arange(0, R)
+        x = tl.load(
+            inp + rows[:, None] * N + starts[:, None] + tl.arange(0, G)[None, :]
+        )
+        tl.store(out + rows, starts + _first_max(x, 1))
+
+
+def _argmax_grouped_rows(inp, out, rows, n):
+    # A full tile stays in UB. Longer rows spill just one maximum per group.
+    block = 32768 if inp.dtype == torch.float16 else 16384
+    split = n >= block
+    group = 512 if split else (128 if inp.dtype == torch.float16 else 256)
+    batch = max(1, block // n)
+    partial = None
+    if split:
+        partial = torch.empty(
+            (rows, n // group),
+            device=inp.device,
+            dtype=torch.float16 if inp.dtype == torch.float16 else torch.float32,
+        )
+        programs = min(32768, inp.numel() // block)
+        _argmax_groups_kernel[(programs,)](inp, partial, inp.numel(), block, group)
+    _argmax_grouped_rows_kernel[(rows // batch,)](
+        inp, partial, out, n, batch, group, split
+    )
+
+
 @libentry()
 @triton.jit
 def argmax_row_kernel(
@@ -248,10 +325,7 @@ def argmax_row_kernel(
             get_dtype_min(dtype),
         )
         if dtype == tl.float16:
-            # Ascend's indexed max propagates NaNs but ranks +0 above -0.
-            # Canonicalize zeros so the first lane wins all equal-value ties.
-            values = tl.where(values == 0, 0.0, values).to(tl.float16)
-            idx = tl.argmax(values, 1, tie_break_left=True)
+            idx = _first_max(values, 1)
         else:
             _, idx = argmax_reduce(values, cols[None, :], 1)
         tl.store(out + rows, idx.to(tl.int64), rows < M)
@@ -442,7 +516,17 @@ def argmax(inp, dim=None, keepdim=False, *, dtype=None):
                     out_index, out_index.numel(), 1024
                 )
             elif K == 1:
-                if N <= 4096:
+                if (
+                    2048 <= N <= 1048576
+                    and N & (N - 1) == 0
+                    and 64 <= M <= 65535
+                    and inp.numel() <= 2**31
+                    and inp.numel() % (32768 if inp.dtype == torch.float16 else 16384)
+                    == 0
+                    and inp.dtype in (torch.float16, torch.bfloat16, torch.float32)
+                ):
+                    _argmax_grouped_rows(inp, out_index, M, N)
+                elif N <= 4096:
                     block_n = triton.next_power_of_2(N)
                     budget = 16384 if inp.dtype == torch.float16 else 4096
                     block_m = min(16, max(1, budget // block_n))
@@ -460,6 +544,14 @@ def argmax(inp, dim=None, keepdim=False, *, dtype=None):
                     triton.next_power_of_2(N),
                 )
                 block_k = min(64, 8192 // block_n, triton.next_power_of_2(K))
+                # Wide inner dimensions benefit from longer contiguous reads.
+                # Trade reduction lanes for columns at the same UB footprint.
+                if (
+                    N >= 128
+                    and K >= 256
+                    and inp.dtype in (torch.float16, torch.bfloat16, torch.float32)
+                ):
+                    block_n, block_k = 32, 256
                 argmax_strided_kernel[(min(65535, M * triton.cdiv(K, block_k)),)](
                     inp, out_index, M, N, K, block_n, block_k
                 )
