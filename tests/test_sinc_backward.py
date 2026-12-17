@@ -44,6 +44,14 @@ def value(shape, dtype, strided):
     return x[..., 1] if strided else x
 
 
+def _check_tolerance(actual, expected, **tolerances):
+    if not tolerances:
+        utils.gems_assert_equal(actual, utils.to_reference(expected))
+        return
+    matched = torch.isclose(actual, expected, **tolerances)
+    utils.gems_assert_equal(matched, utils.to_reference(torch.ones_like(matched)))
+
+
 def check(op, x, g, **kw):
     xref = x.detach().requires_grad_()
     expected = torch.autograd.grad(native("sinc", xref, **kw), xref, g)[0]
@@ -56,14 +64,14 @@ def check(op, x, g, **kw):
         equal_nan=True,
     )
     if actual.dtype == torch.float64:
-        torch.testing.assert_close(
+        _check_tolerance(
             actual, expected, rtol=TOL[x.dtype][0], atol=TOL[x.dtype][1], equal_nan=True
         )
     cpu = x.detach().cpu().requires_grad_()
     expected_cpu = torch.autograd.grad(native("sinc", cpu, **kw), cpu, g.cpu())[0]
     # Keep the original cross-backend tolerance: native CPU and CUDA sinc
     # differ near cancellation. The project helper above checks native CUDA.
-    torch.testing.assert_close(
+    _check_tolerance(
         actual.cpu(),
         expected_cpu,
         rtol=TOL[x.dtype][0],
@@ -87,12 +95,12 @@ def test_vjp(op, dtype, shape, strided):
         x, utils.to_reference(before[0]), x.dtype, atol=1e-5, equal_nan=False
     )
     if x.dtype == torch.float64:
-        torch.testing.assert_close(x, before[0])
+        _check_tolerance(x, before[0])
     utils.gems_assert_close(
         g, utils.to_reference(before[1]), g.dtype, atol=1e-5, equal_nan=False
     )
     if g.dtype == torch.float64:
-        torch.testing.assert_close(g, before[1])
+        _check_tolerance(g, before[1])
 
 
 @pytest.mark.sinc
@@ -129,7 +137,7 @@ def test_backward_input_device_guard():
             equal_nan=False,
         )
         if actual.dtype == torch.float64:
-            torch.testing.assert_close(actual, expected)
+            _check_tolerance(actual, expected)
         assert torch_device_fn.current_device() == 0
 
 
@@ -181,8 +189,7 @@ def test_registered_forward_backward(op):
     grad = torch.randn_like(expected)
     want = torch.autograd.grad(expected, refs, grad)
     included = "sinc"
-    lib = torch.library.Library("aten", "IMPL")
-    try:
+    with torch.library._scoped_library("aten", "IMPL") as lib:
         flag_gems.only_enable(lib=lib, include=[included])
         actual = invoke()
         assert type(actual.grad_fn).__name__ in (
@@ -191,14 +198,12 @@ def test_registered_forward_backward(op):
         )
         with NoNativeCompute():
             got = torch.autograd.grad(actual, xs, grad)
-    finally:
-        lib._destroy()
     for a, b in zip(got, want):
         utils.gems_assert_close(
             a, utils.to_reference(b), a.dtype, atol=2e-06, equal_nan=False
         )
         if a.dtype == torch.float64:
-            torch.testing.assert_close(a, b, rtol=3e-05, atol=2e-06)
+            _check_tolerance(a, b, rtol=3e-05, atol=2e-06)
 
 
 def make_tensor(shape, dtype, device, strided=False):
@@ -224,7 +229,7 @@ def test_pointwise_autograd(op, dtype, strided):
         y, utils.to_reference(expected), y.dtype, atol=TOL[dtype][1], equal_nan=False
     )
     if y.dtype == torch.float64:
-        torch.testing.assert_close(y, expected, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+        _check_tolerance(y, expected, rtol=TOL[dtype][0], atol=TOL[dtype][1])
     g = make_tensor(y.shape, dtype, flag_gems.device, strided)
     want = torch.autograd.grad(expected, ref, g)[0]
     with NoNativeCompute():
@@ -233,7 +238,7 @@ def test_pointwise_autograd(op, dtype, strided):
         got, utils.to_reference(want), got.dtype, atol=TOL[dtype][1], equal_nan=False
     )
     if got.dtype == torch.float64:
-        torch.testing.assert_close(got, want, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+        _check_tolerance(got, want, rtol=TOL[dtype][0], atol=TOL[dtype][1])
 
 
 _MISSING_REGISTRAR = object()
@@ -284,3 +289,13 @@ def test_sinc_half_large_input():
     actual = torch.autograd.grad(flag_gems.sinc(x), x, torch.ones_like(x))[0]
     expected = torch.autograd.grad(torch.sinc(ref), ref, torch.ones_like(ref))[0]
     utils.gems_assert_close(actual, utils.to_reference(expected.half()), x.dtype)
+
+
+@pytest.mark.sinc_backward
+def test_mixed_layout_rounding():
+    x = torch.full((64,), 0.01, device=flag_gems.device, dtype=torch.float16)
+    grad = torch.ones(32, device=x.device, dtype=torch.float32)
+    dense = flag_gems.sinc_backward(grad, x[:32])
+    strided = flag_gems.sinc_backward(grad, x[::2])
+    assert dense.dtype == strided.dtype == torch.float32
+    utils.gems_assert_equal(dense, utils.to_reference(strided))
