@@ -35,6 +35,42 @@ logger = logging.getLogger(
 
 
 @triton.jit
+def _load_linear_tile(
+    x_ptrs,
+    w_ptrs,
+    offs_m,
+    offs_n,
+    offs_k,
+    M,
+    N,
+    K,
+    k,
+    BLOCK_K: tl.constexpr,
+    EVEN_M: tl.constexpr,
+    EVEN_N: tl.constexpr,
+    EVEN_K: tl.constexpr,
+    X_CG: tl.constexpr,
+):
+    if EVEN_K:
+        if EVEN_M:
+            if X_CG:
+                x = tl.load(x_ptrs, cache_modifier=".cg")
+            else:
+                x = tl.load(x_ptrs)
+        else:
+            x = tl.load(x_ptrs, mask=offs_m[:, None] < M, other=0.0)
+        if EVEN_N:
+            w = tl.load(w_ptrs)
+        else:
+            w = tl.load(w_ptrs, mask=offs_n[None, :] < N, other=0.0)
+    else:
+        kmask = (k * BLOCK_K + offs_k) < K
+        x = tl.load(x_ptrs, mask=(offs_m[:, None] < M) & kmask[None, :], other=0.0)
+        w = tl.load(w_ptrs, mask=(offs_n[None, :] < N) & kmask[:, None], other=0.0)
+    return x, w
+
+
+@triton.jit
 def _linear_kernel(
     x_ptr,
     w_ptr,
@@ -79,32 +115,64 @@ def _linear_kernel(
     w_ptrs = w_ptr + offs_k[:, None] * stride_wk + offs_n[None, :] * stride_wn
 
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    for k in range(0, tl.cdiv(K, BLOCK_K)):
-        if EVEN_K:
-            if EVEN_M:
-                if X_CG:
-                    x = tl.load(x_ptrs, cache_modifier=".cg")
-                else:
-                    x = tl.load(x_ptrs)
-            else:
-                x = tl.load(x_ptrs, mask=offs_m[:, None] < M, other=0.0)
-            if EVEN_N:
-                w = tl.load(w_ptrs)
-            else:
-                w = tl.load(w_ptrs, mask=offs_n[None, :] < N, other=0.0)
-        else:
-            kmask = (k * BLOCK_K + offs_k) < K
-            x = tl.load(x_ptrs, mask=(offs_m[:, None] < M) & kmask[None, :], other=0.0)
-            w = tl.load(w_ptrs, mask=(offs_n[None, :] < N) & kmask[:, None], other=0.0)
+    k_tiles = tl.cdiv(K, BLOCK_K)
+
+    # Software pipeline the K loop with an explicit one-tile lookahead.
+    # The next A/B tile is loaded before the current tile's dot product so
+    # the loads can overlap the MMA instead of waiting for it to finish.
+    x_cur, w_cur = _load_linear_tile(
+        x_ptrs,
+        w_ptrs,
+        offs_m,
+        offs_n,
+        offs_k,
+        M,
+        N,
+        K,
+        0,
+        BLOCK_K,
+        EVEN_M,
+        EVEN_N,
+        EVEN_K,
+        X_CG,
+    )
+    x_ptrs += BLOCK_K * stride_xk
+    w_ptrs += BLOCK_K * stride_wk
+    for k in range(1, k_tiles):
+        x_next, w_next = _load_linear_tile(
+            x_ptrs,
+            w_ptrs,
+            offs_m,
+            offs_n,
+            offs_k,
+            M,
+            N,
+            K,
+            k,
+            BLOCK_K,
+            EVEN_M,
+            EVEN_N,
+            EVEN_K,
+            X_CG,
+        )
         if FP32_INPUT:
             if USE_TF32:
-                acc = tl.dot(x, w, acc, input_precision="tf32")
+                acc = tl.dot(x_cur, w_cur, acc, input_precision="tf32")
             else:
-                acc = tl.dot(x, w, acc, input_precision="ieee")
+                acc = tl.dot(x_cur, w_cur, acc, input_precision="ieee")
         else:
-            acc = tl.dot(x, w, acc)
+            acc = tl.dot(x_cur, w_cur, acc)
+        x_cur = x_next
+        w_cur = w_next
         x_ptrs += BLOCK_K * stride_xk
         w_ptrs += BLOCK_K * stride_wk
+    if FP32_INPUT:
+        if USE_TF32:
+            acc = tl.dot(x_cur, w_cur, acc, input_precision="tf32")
+        else:
+            acc = tl.dot(x_cur, w_cur, acc, input_precision="ieee")
+    else:
+        acc = tl.dot(x_cur, w_cur, acc)
 
     if EVEN_N:
         bias = tl.load(b_ptr + offs_n)
