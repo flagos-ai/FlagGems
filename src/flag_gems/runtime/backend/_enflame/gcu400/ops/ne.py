@@ -133,7 +133,7 @@ def _ne_cmp_run(A, B, out):
 
 
 def ne(A, B):
-    logger.debug("GEMS_ENFLAME NE")
+    logger.debug("GEMS_ENFLAME_GCU400 NE")
     if (
         A.dtype == B.dtype
         and A.dtype in _FLOAT_DTYPES
@@ -167,7 +167,7 @@ def _ne_scalar_tier(dtype, n):
 
 
 def ne_scalar(A, B):
-    logger.debug("GEMS_ENFLAME NE_SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU400 NE_SCALAR")
     if isinstance(B, (int, float)) and A.dtype in _FLOAT_DTYPES and A.is_contiguous():
         n = A.numel()
         if 0 < n < _SMALL_N:
