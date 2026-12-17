@@ -980,7 +980,7 @@ from flag_gems.ops.foreach_maximum_backward import (  # noqa: F401
     foreach_maximum_backward,
 )
 from flag_gems.ops.foreach_norm_backward import foreach_norm_backward
-from flag_gems.ops.foreach_pow_backward import (
+from flag_gems.ops.foreach_pow_backward import (  # noqa: F401
     ForeachPowFunction,
     ForeachPowScalarAndTensorFunction,
     ForeachPowScalarListFunction,
@@ -2820,9 +2820,9 @@ __all__ = [
     "foreach_pow_scalar_and_tensor_backward",
     "foreach_pow_scalar_list_backward",
     "ForeachMaximumFunction",
-    "ForeachPowFunction",
-    "ForeachPowScalarAndTensorFunction",
-    "ForeachPowScalarListFunction",
+    "fp8_matmul",
+    "fp8_mqa_logits",
+    "fp8_paged_mqa_logits",
     "frac",
     "frac_",
     "fractional_max_pool2d",

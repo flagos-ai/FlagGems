@@ -16,12 +16,12 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.foreach_pow_backward import (
+
+# Wiring tests: these two drive the explicit autograd bridges, which are not
+# part of the dispatch surface -- deliberate deep-path imports.
+from flag_gems.ops.foreach_pow_backward import (  # noqa: flag_gems_dispatch
     ForeachPowFunction,
     ForeachPowScalarListFunction,
-    foreach_pow_backward,
-    foreach_pow_scalar_and_tensor_backward,
-    foreach_pow_scalar_list_backward,
 )
 
 from . import accuracy_utils as utils
@@ -57,7 +57,7 @@ def test_foreach_pow_backward_list(shape, dtype):
     grads = torch.autograd.grad(ref_out, ref_self + ref_exp, ref_grad + ref_grad)
     ref_gs, ref_ge = grads[:1], grads[1:]
 
-    res_gs, res_ge = foreach_pow_backward(
+    res_gs, res_ge = flag_gems.foreach_pow_backward(
         grad_list, self_list, exp_list, [ref_out[0].detach().to(flag_gems.device)]
     )
     # The pow backward inherits the libm-vs-CUDA powf 1-ulp tail (documented
@@ -89,7 +89,7 @@ def test_foreach_pow_backward_list_multi(dtype):
     grads = torch.autograd.grad(ref_out, ref_self + ref_exp, ref_grad + ref_grad)
     ref_gs, ref_ge = grads[:3], grads[3:]
 
-    res_gs, res_ge = foreach_pow_backward(
+    res_gs, res_ge = flag_gems.foreach_pow_backward(
         grad_list,
         self_list,
         exp_list,
@@ -101,6 +101,7 @@ def test_foreach_pow_backward_list_multi(dtype):
 
 
 @pytest.mark.foreach_pow_backward
+@pytest.mark.foreach_pow_scalar_list_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_foreach_pow_backward_scalar_list(dtype):
     """``.ScalarList``: one full-precision exponent per tensor, no exponent grad."""
@@ -113,13 +114,14 @@ def test_foreach_pow_backward_scalar_list(dtype):
     ref_out = torch.ops.aten._foreach_pow.ScalarList(ref_self, exponents)
     ref_gs = torch.autograd.grad(ref_out, ref_self, ref_grad)
 
-    res_gs = foreach_pow_scalar_list_backward(grad_list, self_list, exponents)
+    res_gs = flag_gems.foreach_pow_scalar_list_backward(grad_list, self_list, exponents)
     for i in range(len(shapes)):
         utils.gems_assert_close(res_gs[i], ref_gs[i], dtype, equal_nan=True)
         assert res_gs[i].shape == shapes[i]
 
 
 @pytest.mark.foreach_pow_backward
+@pytest.mark.foreach_pow_scalar_list_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_foreach_pow_backward_scalar_list_exp_zero(dtype):
     """A zero exponent zeroes the gradient of its tensor (exact zeros)."""
@@ -132,12 +134,13 @@ def test_foreach_pow_backward_scalar_list_exp_zero(dtype):
     ref_out = torch.ops.aten._foreach_pow.ScalarList(ref_self, exponents)
     ref_gs = torch.autograd.grad(ref_out, ref_self, ref_grad)
 
-    res_gs = foreach_pow_scalar_list_backward(grad_list, self_list, exponents)
+    res_gs = flag_gems.foreach_pow_scalar_list_backward(grad_list, self_list, exponents)
     assert torch.all(res_gs[0] == 0).item()
     utils.gems_assert_close(res_gs[1], ref_gs[1], dtype)
 
 
 @pytest.mark.foreach_pow_backward
+@pytest.mark.foreach_pow_scalar_and_tensor_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_foreach_pow_backward_scalar_and_tensor(dtype):
     """``.ScalarAndTensor``: grad * (result * log(base)), right-associated."""
@@ -150,7 +153,7 @@ def test_foreach_pow_backward_scalar_and_tensor(dtype):
     ref_out = torch.ops.aten._foreach_pow.ScalarAndTensor(base, ref_exp)
     ref_ge = torch.autograd.grad(ref_out, ref_exp, ref_grad)
 
-    res_ge = foreach_pow_scalar_and_tensor_backward(
+    res_ge = flag_gems.foreach_pow_scalar_and_tensor_backward(
         grad_list,
         [r.detach().to(flag_gems.device) for r in ref_out],
         exp_list,
@@ -161,6 +164,7 @@ def test_foreach_pow_backward_scalar_and_tensor(dtype):
 
 
 @pytest.mark.foreach_pow_backward
+@pytest.mark.foreach_pow_scalar_and_tensor_backward
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
 def test_foreach_pow_backward_scalar_precision(dtype):
     """The scalar never rounds to the storage dtype (unlike foreach_maximum).
@@ -180,7 +184,7 @@ def test_foreach_pow_backward_scalar_precision(dtype):
     out = torch.ops.aten._foreach_pow.ScalarList([ref_x], [exp])[0]
     (ref_grad,) = torch.autograd.grad(out, ref_x, utils.to_reference(go))
 
-    res_grad = foreach_pow_scalar_list_backward([go], [x], [exp])[0]
+    res_grad = flag_gems.foreach_pow_scalar_list_backward([go], [x], [exp])[0]
     utils.gems_assert_close(res_grad, ref_grad, dtype)
 
 
@@ -199,7 +203,7 @@ def test_foreach_pow_backward_nan_propagation():
     grads = torch.autograd.grad(ref_out, ref_self + ref_exp, ref_grad + ref_grad)
     ref_gs, ref_ge = grads[:1], grads[1:]
 
-    res_gs, res_ge = foreach_pow_backward(
+    res_gs, res_ge = flag_gems.foreach_pow_backward(
         grad_list,
         self_list,
         exp_list,
@@ -233,7 +237,7 @@ def test_foreach_pow_backward_non_contiguous(dtype):
     out = torch.ops.aten._foreach_pow.List([ref_x], [ref_e])
     ref_gs, ref_ge = torch.autograd.grad(out, [ref_x, ref_e], [ref_go, ref_go])
 
-    res_gs, res_ge = foreach_pow_backward(
+    res_gs, res_ge = flag_gems.foreach_pow_backward(
         [go], [x], [exp], [out[0].detach().to(flag_gems.device)]
     )
     utils.gems_assert_close(res_gs[0], ref_gs, dtype)
@@ -248,7 +252,9 @@ def test_foreach_pow_backward_empty(dtype):
     self_list = [torch.empty(0, dtype=dtype, device=flag_gems.device)]
     exp_list = [torch.empty(0, dtype=dtype, device=flag_gems.device)]
     grad_list = [torch.empty(0, dtype=dtype, device=flag_gems.device)]
-    res_gs, res_ge = foreach_pow_backward(grad_list, self_list, exp_list, grad_list)
+    res_gs, res_ge = flag_gems.foreach_pow_backward(
+        grad_list, self_list, exp_list, grad_list
+    )
     assert res_gs[0].shape == (0,)
     assert res_ge[0].shape == (0,)
 
@@ -267,7 +273,7 @@ def test_foreach_pow_backward_zero_dim(shape):
     ref_gs, ref_ge = torch.autograd.grad(
         ref_out, ref_self + ref_exp, ref_grad + ref_grad
     )
-    res_gs, res_ge = foreach_pow_backward(
+    res_gs, res_ge = flag_gems.foreach_pow_backward(
         grad_list, self_list, exp_list, [ref_out[0].detach().to(flag_gems.device)]
     )
     utils.gems_assert_close(res_gs[0], ref_gs, dtype)
@@ -324,7 +330,7 @@ def test_foreach_pow_backward_length_mismatch_rejected():
     e = [torch.rand(4, device=flag_gems.device) + 0.5 for _ in range(2)]
     g = [torch.randn(4, device=flag_gems.device) for _ in range(3)]
     with pytest.raises(RuntimeError):
-        foreach_pow_backward(g, x, e, g)
+        flag_gems.foreach_pow_backward(g, x, e, g)
 
 
 @pytest.mark.foreach_pow_backward
@@ -334,4 +340,4 @@ def test_foreach_pow_backward_rejects_non_float():
     e = torch.ones(2, dtype=torch.int32, device=flag_gems.device)
     g = torch.ones(2, device=flag_gems.device)
     with pytest.raises(RuntimeError):
-        foreach_pow_backward([g], [x], [e], [g])
+        flag_gems.foreach_pow_backward([g], [x], [e], [g])

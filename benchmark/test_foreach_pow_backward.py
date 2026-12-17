@@ -18,11 +18,7 @@ from typing import Callable, Tuple
 import pytest
 import torch
 
-from flag_gems.ops.foreach_pow_backward import (
-    foreach_pow_backward,
-    foreach_pow_scalar_and_tensor_backward,
-    foreach_pow_scalar_list_backward,
-)
+import flag_gems
 
 from . import base, consts
 
@@ -133,18 +129,18 @@ def test_foreach_pow_backward():
     bench = ForeachPowBackwardBenchmark(
         op_name="foreach_pow_backward",
         torch_op=_aten_pow_list_backward,
-        gems_op=foreach_pow_backward,
+        gems_op=flag_gems.foreach_pow_backward,
         dtypes=consts.FLOAT_DTYPES,
         is_backward=False,
     )
-    bench.set_gems(foreach_pow_backward)
+    bench.set_gems(flag_gems.foreach_pow_backward)
     bench.run()
 
 
 @pytest.mark.foreach_pow_backward
 def test_foreach_pow_scalar_list_backward():
     def _gems(grad_list, self_list):
-        return foreach_pow_scalar_list_backward(grad_list, self_list, [0.5])
+        return flag_gems.foreach_pow_scalar_list_backward(grad_list, self_list, [0.5])
 
     bench = ForeachPowScalarBackwardBenchmark(
         op_name="foreach_pow_scalar_list_backward",
@@ -160,7 +156,7 @@ def test_foreach_pow_scalar_list_backward():
 @pytest.mark.foreach_pow_backward
 def test_foreach_pow_scalar_and_tensor_backward():
     def _gems(grad_list, exp_list):
-        return foreach_pow_scalar_and_tensor_backward(
+        return flag_gems.foreach_pow_scalar_and_tensor_backward(
             grad_list, exp_list, exp_list, 2.0
         )
 

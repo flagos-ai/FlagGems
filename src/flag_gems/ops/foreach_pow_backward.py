@@ -577,7 +577,7 @@ def foreach_pow_backward(
     (``grads[i], self[i], exponent[i]``) with the grad list first, matching
     the ``div_backward`` entry point convention.
     """
-    logger.debug("GEMS _FOREACH_POW_BACKWARD")
+    logger.debug("GEMS FOREACH_POW_BACKWARD")
     grad_list = list(check_tensor_list(grad_output))
     self_list = list(check_tensor_list(self_))
     exponent_list = list(check_tensor_list(exponent))
