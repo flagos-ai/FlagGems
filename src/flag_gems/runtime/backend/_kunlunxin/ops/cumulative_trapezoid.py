@@ -55,12 +55,26 @@ _MM_LOOP_BUDGET = 98_304
 _MM_U_CACHE = {}
 
 
+@triton.jit
+def _tri_u_kernel(u_ptr, G: tl.constexpr, BLOCK: tl.constexpr):
+    """Write the upper-triangular (jj <= kk) ones matrix used by the dot scan."""
+    pid = tl.program_id(0)
+    idx = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = idx < G * G
+    r = idx // G
+    c = idx % G
+    val = tl.where(r <= c, 1.0, 0.0)
+    tl.store(u_ptr + idx, val, mask=mask)
+
+
 def _mm_tri_u(G, dev):
     """Upper-triangular ones, cached per (width, device)."""
     key = (G, dev)
     u = _MM_U_CACHE.get(key)
     if u is None:
-        u = torch.triu(torch.ones(G, G, dtype=torch.float32, device=dev))
+        u = torch.empty((G, G), dtype=torch.float32, device=dev)
+        blk = min(1024, triton.next_power_of_2(G * G))
+        _tri_u_kernel[(triton.cdiv(G * G, blk),)](u, G=G, BLOCK=blk)
         _MM_U_CACHE[key] = u
     return u
 
@@ -271,7 +285,7 @@ def _mm_run_into(yv, outv, M, N, dtype):
 
 
 def cumulative_trapezoid(y, *, dx=1, dim=-1):
-    logger.debug("GEMS CUMULATIVE_TRAPEZOID")
+    logger.debug("GEMS_KUNLUNXIN CUMULATIVE_TRAPEZOID")
     assert y.dtype in (
         torch.float16,
         torch.bfloat16,
