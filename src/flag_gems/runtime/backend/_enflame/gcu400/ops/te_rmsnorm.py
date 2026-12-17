@@ -162,7 +162,7 @@ def te_rmsnorm_bwd(
     sm_margin: int = 0,
     zero_centered_gamma: bool = False,
 ):
-    logger.debug("GEMS_ENFLAME TE_RMSNORM_BWD")
+    logger.debug("GEMS_ENFLAME_GCU400 TE_RMSNORM_BWD")
     if zero_centered_gamma and x.dtype == torch.float32:
         gamma = gamma + 1.0
         zero_centered_gamma = False

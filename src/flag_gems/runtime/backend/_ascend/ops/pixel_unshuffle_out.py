@@ -58,11 +58,15 @@ the backend lowers to the same GM<->UB DMA; the fallback is limited to those
 transfers and no hand-rolled buffering is used.
 """
 
+import logging
+
 import torch
 import torch_npu  # noqa: F401  (must precede the triton import here)
 import triton
 import triton.experimental.tle as tle  # noqa: F401  (TLE entry point import)
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -166,6 +170,7 @@ def _pick_bw(w_out, r):
 
 
 def pixel_unshuffle_out(input, downscale_factor, out):
+    logger.debug("GEMS_ASCEND PIXEL_UNSHUFFLE_OUT")
     x = input
     if not x.is_contiguous():
         x = x.contiguous()

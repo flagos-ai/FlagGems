@@ -735,7 +735,7 @@ def _launch_conv2d_implicit_gemm(
 class Conv2d(torch.autograd.Function):
     @staticmethod
     def forward(ctx, input, weight, bias, stride, padding, dilation, groups):
-        logger.debug("GEMS_ENFLAME CONV2D")
+        logger.debug("GEMS_ENFLAME_GCU400 CONV2D")
         assert weight.ndim == 4, "Weights must be 4D, received shape {weight.shape}"
         assert (
             bias is None or bias.ndim == 1
@@ -833,7 +833,7 @@ class Conv2d(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, out_grad):
-        logger.debug("GEMS_ENFLAME CONV2D_VJP")
+        logger.debug("GEMS_ENFLAME_GCU400 CONV2D_VJP")
         weight, input, bias = ctx.saved_tensors
         # (out_c equals origin cout divide groups)
         out_c, weight_c, weight_height, weight_width = ctx.weight_info
@@ -1009,7 +1009,7 @@ class Conv2d(torch.autograd.Function):
 
 # todo test SymInt[2] of stride or padding
 def conv2d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
-    logger.debug("GEMS_ENFLAME CONV2D")
+    logger.debug("GEMS_ENFLAME_GCU400 CONV2D")
     if isinstance(padding, str):
         if padding == "same":
             assert stride == 1, "Doesn't support any stride values other than 1 \

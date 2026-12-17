@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 
 def hardsigmoid_(*args, **kwargs):
-    logger.debug("GEMS_ENFLAME HARDSIGMOID_")
+    logger.debug("GEMS_ENFLAME_GCU400 HARDSIGMOID_")
     from .hardsigmoid import _flat_path_ok, _launch_hardsigmoid
 
     if len(args) >= 1:

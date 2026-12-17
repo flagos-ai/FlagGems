@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 
 from flag_gems.ops.mm import router_gemm as generic_router_gemm
@@ -27,9 +29,12 @@ from .mm import (
     mm_tme_narrow,
 )
 
+logger = logging.getLogger(__name__)
+
 
 def router_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """Compute x @ weight.T with a directly stored FP32 result."""
+    logger.debug("GEMS_MTHREADS ROUTER_GEMM")
     # The GEMM kernels read physical storage. Strip each lazy bit from the
     # view before applying its negation in Triton, including for the fallback.
     if x.is_neg():

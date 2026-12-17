@@ -195,7 +195,7 @@ def _pick_tiled_rows(M, N):
 
 def fused_add_rms_norm(x, residual, normalized_shape, weight, eps=1e-5):
     logger.debug(
-        "GEMS_ENFLAME FUSED_ADD_RMS_NORM, [input shape]: %s, [residual shape]: %s, [weight shape]: %s",
+        "GEMS_ENFLAME_GCU400 FUSED_ADD_RMS_NORM, [input shape]: %s, [residual shape]: %s, [weight shape]: %s",
         x.size(),
         residual.size(),
         weight.size(),
