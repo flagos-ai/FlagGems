@@ -306,11 +306,7 @@ def linalg_slogdet_backward(grad_logabsdet, A):
     if batch_size == 0 or n == 0:
         return grad_A
     A_work = A if A.is_contiguous() else A.contiguous()
-    grad = (
-        grad_logabsdet
-        if grad_logabsdet.is_contiguous()
-        else grad_logabsdet.contiguous()
-    )
+    grad = grad_logabsdet.contiguous().reshape(-1)
     with torch_device_fn.device(A.device):
         _slogdet_backward_kernel[(batch_size,)](
             A_work,
@@ -318,7 +314,7 @@ def linalg_slogdet_backward(grad_logabsdet, A):
             grad_A,
             n,
             n * n,
-            grad.stride(-1) if grad.dim() > 0 else 0,
+            1 if grad_logabsdet.dim() > 0 else 0,
             _slogdet_backward_block(n),
             num_warps=_SLOGDET_BACKWARD_WARPS,
         )

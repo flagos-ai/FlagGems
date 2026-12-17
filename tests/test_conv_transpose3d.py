@@ -235,3 +235,42 @@ def test_conv_transpose3d_output_padding(dtype):
         dtype,
         reduce_dim=kernel_volume * max(in_channels, out_channels),
     )
+
+
+@pytest.mark.conv_transpose3d
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="kunlunxin-specific fp16 path"
+)
+def test_conv_transpose3d_fp16_input_weight_same_shape():
+    dtype = torch.float16
+    shape = (1, 1, 3, 3, 3)
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    weight = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp, True)
+    ref_weight = utils.to_reference(weight, True)
+
+    ref_out = torch.nn.functional.conv_transpose3d(ref_inp, ref_weight)
+    res_out = flag_gems.conv_transpose3d(inp, weight)
+
+    utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=27)
+
+
+@pytest.mark.conv_transpose3d
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin", reason="kunlunxin-specific fp16 path"
+)
+def test_conv_transpose3d_fp16_unaligned_input():
+    dtype = torch.float16
+    warmup = torch.randn((1, 1, 3, 3, 3), dtype=dtype, device=flag_gems.device)
+    warmup_w = torch.randn((1, 1, 3, 3, 3), dtype=dtype, device=flag_gems.device)
+    flag_gems.conv_transpose3d(warmup, warmup_w)
+    base = torch.randn((2, 1, 3, 3, 3), dtype=dtype, device=flag_gems.device)
+    inp = base.narrow(0, 1, 1)
+    weight = torch.randn((1, 1, 3, 3, 3), dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp, True)
+    ref_weight = utils.to_reference(weight, True)
+
+    ref_out = torch.nn.functional.conv_transpose3d(ref_inp, ref_weight)
+    res_out = flag_gems.conv_transpose3d(inp, weight)
+
+    utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=27)

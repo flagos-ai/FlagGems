@@ -44,9 +44,13 @@ All numerical output is produced by Triton device kernels; the wrapper only
 performs dispatch / grid / scalar bookkeeping.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK_BIG_16 = 6144  # fp16 / bf16 large tiles (largest that fits UB with natural base)
 _BLOCK_BIG_32 = 4096  # fp32 / fp64 large tiles
@@ -187,6 +191,7 @@ def _config(dtype, n):
 
 
 def logaddexp2_out(self, other, out):
+    logger.debug("GEMS_ASCEND LOGADDEXP2_OUT")
     n = out.numel()
     if n == 0:
         return out

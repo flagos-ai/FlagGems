@@ -274,7 +274,7 @@ def log_softmax_out(self, dim, half_to_float=False, *, out):
     (4096^2 598.8us vs 173.3us); but for K>1 (non-inner-dim reduction) the shared non-inner
     kernel is 7.6~14x faster instead, so this tiers by K rather than making one blanket choice.
     """
-    logger.debug("GEMS_ENFLAME LOG_SOFTMAX_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 LOG_SOFTMAX_OUT")
     assert dim >= -self.ndim and dim < self.ndim, "Invalid dim"
     dim = dim % self.ndim
     M = 1
@@ -324,7 +324,7 @@ def log_softmax_out(self, dim, half_to_float=False, *, out):
 
 
 def log_softmax(self, dim, half_to_float=False):
-    logger.debug("GEMS_ENFLAME LOG_SOFTMAX")
+    logger.debug("GEMS_ENFLAME_GCU400 LOG_SOFTMAX")
 
     assert dim >= -self.ndim and dim < self.ndim, "Invalid dim"
     dim = dim % self.ndim
@@ -397,15 +397,16 @@ def select_fused_launch(N):
 
 def select_twopass_launch(N, dtype):
     """Picks the two-pass kernel row/column tile and warp count from reduction width and dtype."""
+    block_n = triton.next_power_of_2(N)
     if dtype == torch.float32:
-        return 8, min(triton.next_power_of_2(N), 8192), 4
-    # A 16-row column tile of fp16/bf16 reaches 131072 elements at N > 8192 and the
-    # compiler spills straight into 320KB of local memory (localTotalSize=327680),
-    # measuring 0.684x at N=65536. Capping the column tile at 4096 and raising
-    # num_warps to 8 gives 0.751x; N <= 8192 keeps the original setting so the
-    # already validated small widths are unaffected.
-    cap = 4096 if N > 8192 else 8192
-    return 16, min(triton.next_power_of_2(N), cap), 8
+        return 8, min(block_n, 4096), 8
+    # 16-bit rows up to 4096 wide: a tall row tile keeps the program count near the
+    # 48-SIP topology with no register spill.
+    if N <= 4096:
+        return 128, min(block_n, 512), 8
+    # A 16-row tile wider than 8192 elements spills to local memory; an 8-row tile
+    # with an 8192-wide column and num_warps=2 stays resident.
+    return 8, min(block_n, 8192), 2
 
 
 def select_forward_fused_launch(N, dtype):
@@ -440,7 +441,7 @@ def _copy_back_if_needed(out, kernel_out):
 
 
 def log_softmax_backward_out(grad_output, output, dim, input_dtype, *, out):
-    logger.debug("GEMS_ENFLAME LOG_SOFTMAX_BACKWARD_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 LOG_SOFTMAX_BACKWARD_OUT")
     assert dim >= -output.ndim and dim < output.ndim, "Invalid dim"
     dim = dim % output.ndim
     M = 1
@@ -480,11 +481,10 @@ def log_softmax_backward_out(grad_output, output, dim, input_dtype, *, out):
             )
         return _copy_back_if_needed(out, kernel_out)
 
-    # Single-pass fused path for rows that fit one tile (N <= 4096).
-    # Saves one full grad_output read: 4 global accesses -> 3.
-    # Tile size is chosen per N: small rows want more rows per program and
-    # fewer warps, wide rows want fewer rows to keep the tile in registers.
-    if K == 1 and N <= 4096:
+    # Single-pass fused path for rows that fit one tile: saves one full grad_output
+    # read (4 global accesses -> 3). For 16-bit rows wider than 1024 the register tile
+    # spills, so those go to the two-pass kernel instead; fp32 keeps the fused tile.
+    if K == 1 and N <= 4096 and (N <= 1024 or output.dtype == torch.float32):
         block_m, num_warps, block_n = select_fused_launch(N)
         grid = (triton.cdiv(M, block_m), K)
         with torch_device_fn.device(out.device):
@@ -544,6 +544,6 @@ def log_softmax_backward_out(grad_output, output, dim, input_dtype, *, out):
 
 
 def log_softmax_backward(grad_output, output, dim, input_dtype):
-    logger.debug("GEMS_ENFLAME LOG_SOFTMAX_VJP")
+    logger.debug("GEMS_ENFLAME_GCU400 LOG_SOFTMAX_VJP")
     in_grad = torch.empty_like(output, dtype=input_dtype)
     return log_softmax_backward_out(grad_output, output, dim, input_dtype, out=in_grad)

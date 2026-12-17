@@ -63,13 +63,17 @@ def _reference_grad(grad_logabsdet, A, dtype):
     result is cast back to ``dtype`` for the tolerance helper. The float64 step
     is what keeps the reference itself accurate.
     """
-    ref_A = utils.to_reference(A)
-    ref_grad = utils.to_reference(grad_logabsdet)
+    if not utils.fp64_is_supported:
+        ref_A = A.detach().cpu()
+        ref_grad = grad_logabsdet.detach().cpu()
+    else:
+        ref_A = utils.to_reference(A)
+        ref_grad = utils.to_reference(grad_logabsdet)
     result = (
         ref_grad.to(torch.float64)[..., None, None]
         * torch.linalg.inv(ref_A.to(torch.float64)).mH
     )
-    return result.to(dtype=dtype)
+    return utils.to_reference(result.to(dtype=dtype))
 
 
 @contextlib.contextmanager
@@ -326,3 +330,20 @@ def test_linalg_slogdet_backward_singular(dtype):
     # path silently masked the singularity.
     assert not torch.isfinite(res_grad).all()
     assert not torch.isfinite(ref_grad).all()
+
+
+
+@pytest.mark.linalg_slogdet_backward
+def test_linalg_slogdet_backward_size1_trailing_batch_stride():
+    """Contiguous grad with size-1 trailing dim and stride 0 must index each batch."""
+    device = flag_gems.device
+    eye = torch.eye(2, dtype=torch.float32, device=device)
+    A = eye.expand(2, 1, 2, 2).contiguous().requires_grad_(True)
+    base_grad = torch.tensor([1.0, 3.0], dtype=torch.float32, device=device)
+    grad_logabsdet = base_grad.as_strided((2, 1), (1, 0))
+    assert grad_logabsdet.is_contiguous()
+
+    _, logabsdet, _, _ = flag_gems.ops._linalg_slogdet(A)
+    (res_grad,) = torch.autograd.grad(logabsdet, A, grad_logabsdet)
+    expected = torch.stack([eye.unsqueeze(0), (3.0 * eye).unsqueeze(0)], dim=0)
+    utils.gems_assert_close(res_grad, utils.to_reference(expected), torch.float32)
