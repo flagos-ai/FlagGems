@@ -20,8 +20,9 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as flag_gems_device
 from flag_gems.runtime import device as runtime_device
-from flag_gems.runtime import device as flag_gems_device, torch_device_fn
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as tle
 
@@ -662,7 +663,10 @@ class _LinalgDetFunction(torch.autograd.Function):
         # below takes its plain (non-recursive) implementation path.
         result, LU, pivots = _linalg_det(A)
         ctx.use_lu_128 = (
-            A.ndim == 2 and A.shape == (128, 128) and A.dtype == torch.float32 and flag_gems_device.support_fp64
+            A.ndim == 2
+            and A.shape == (128, 128)
+            and A.dtype == torch.float32
+            and flag_gems_device.support_fp64
         )
         if ctx.use_lu_128:
             ctx.save_for_backward(A, result, LU, pivots)
