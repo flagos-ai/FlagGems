@@ -16,12 +16,8 @@ import importlib
 
 import pytest
 import torch
-import triton
-import triton.language as tl
 
 import flag_gems
-from flag_gems.ops.rand import _uint_to_uniform_float_for_dtype, rand_kernel
-from flag_gems.runtime import torch_device_fn
 
 from . import accuracy_utils as utils
 
@@ -112,42 +108,30 @@ def test_uniform_distribution_controls(dtype, op):
     assert abs(float(sample.var(unbiased=False)) - 1 / 12) < 0.003
 
 
-@triton.jit
-def _convert_extreme_words(words, out, N: tl.constexpr, BLOCK: tl.constexpr):
-    offsets = tl.arange(0, BLOCK)
-    value = tl.load(words + offsets, offsets < N, other=0).to(tl.uint32)
-    result = _uint_to_uniform_float_for_dtype(value, out.dtype.element_ty)
-    tl.store(out + offsets, result, offsets < N)
-
-
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_uniform_conversion_excluded_endpoint(dtype):
-    words = torch.tensor(
-        [0, 1, 2**32 - 2, 2**32 - 1], dtype=torch.int64, device=flag_gems.device
-    )
-    out = torch.empty((4,), dtype=dtype, device=flag_gems.device)
-    with torch_device_fn.device(out.device):
-        _convert_extreme_words[(1,)](words, out, N=4, BLOCK=32)
-    _assert_range(out, (4,), dtype)
+@pytest.mark.parametrize("op", ["rand", "rand_like"])
+def test_uniform_conversion_excluded_endpoint(dtype, op):
+    torch.manual_seed(20261120)
+    shape = (262144,)
+    out = _draw(op, shape, dtype)
+    _assert_range(out, shape, dtype)
     actual = out.cpu()
-    assert actual[0].item() == 0.0
     upper = torch.nextafter(
         torch.tensor(1.0, dtype=dtype), torch.tensor(0.0, dtype=dtype)
     )
-    utils.gems_assert_equal(actual[-2:], upper.expand(2))
+    utils.gems_assert_equal(actual.min(), torch.zeros((), dtype=dtype))
+    utils.gems_assert_equal(actual.max(), upper)
 
 
 @pytest.mark.parametrize("dtype", utils.ALL_FLOAT_DTYPES)
 @pytest.mark.parametrize("seed, offset", [(1, 0), (2**40 + 3, 2**40)])
-def test_rand_kernel_explicit_philox_state(dtype, seed, offset):
-    outputs = [
-        torch.empty((1025,), dtype=dtype, device=flag_gems.device) for _ in range(3)
-    ]
-    grid = lambda meta: (triton.cdiv(1025, meta["BLOCK"] * 4),)
-    with torch_device_fn.device(outputs[0].device):
-        rand_kernel[grid](outputs[0], 1025, seed, offset)
-        rand_kernel[grid](outputs[1], 1025, seed, offset)
-        rand_kernel[grid](outputs[2], 1025, seed, offset + 4096)
+def test_rand_explicit_philox_state(monkeypatch, dtype, seed, offset):
+    module = importlib.import_module("flag_gems.ops.rand")
+    offsets = iter((offset, offset, offset + 4096))
+    monkeypatch.setattr(
+        module, "philox_backend_seed_offset", lambda increment: (seed, next(offsets))
+    )
+    outputs = [_draw("rand", (1025,), dtype) for _ in range(3)]
     for out in outputs:
         _assert_range(out, (1025,), dtype)
     assert torch.equal(outputs[0].cpu(), outputs[1].cpu())
