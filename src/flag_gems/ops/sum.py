@@ -311,13 +311,21 @@ def sum_dim_comm(inp, dim=None, keepdim=False, *, dtype=None, out=None):
                     K,
                 )
             else:
-                grid = (M, 1, 1)
-                sum_dim_kernel_inner[grid](
-                    out,
-                    inp,
-                    M,
-                    N,
-                )
+                if N <= 256:
+                    # Small inner reductions (e.g. the N=8 MoE top-k weight
+                    # normalization) hit a Triton tl.sum tree order that differs
+                    # from torch by ~1 ULP; on Radeon this flips borderline logits.
+                    # Use a fixed serial order (cumsum last) that matches torch.
+                    red = inp.reshape(M, N).to(torch.float32).cumsum(dim=1)[:, N - 1]
+                    out.copy_(red.to(out.dtype).reshape(out.shape))
+                else:
+                    grid = (M, 1, 1)
+                    sum_dim_kernel_inner[grid](
+                        out,
+                        inp,
+                        M,
+                        N,
+                    )
         if not keepdim and not _out_provided:
             out = out.squeeze(dim=dim)
         return out
