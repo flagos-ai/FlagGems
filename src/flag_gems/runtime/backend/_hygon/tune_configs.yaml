@@ -1934,7 +1934,7 @@ gru:
 
 
 # FP8 w8a8 GEMM (Hygon BW1101 / gfx938).
-# GROUP_M is a first-class tuning axis: it decides how many M-tiles share
+# For generic tiled kernels, GROUP_M controls CTA ordering: it decides how many M-tiles share
 # one N-tile column and therefore the L2 reuse for the GEMM shapes.
 # num_stages=1 entries are intentional -- on gfx938 both operands stage
 # through a 16 KiB LDS region and deeper pipelining only adds LDS traffic.
@@ -1953,7 +1953,7 @@ mm_w8a8_fp8:
       FAMILY: family
     num_warps: warps
     num_stages: stages
-  family: [0]
+  family: [DEFAULT]
   block_m: [16]
   block_n: [16]
   block_k: [128]
@@ -1963,7 +1963,7 @@ mm_w8a8_fp8:
   stages: [1, 2]
 - gen: true
   param_map: *fp8_pipeline_params
-  family: [0]
+  family: [DEFAULT]
   block_m: [16]
   block_n: [32]
   block_k: [256, 512]
@@ -1973,7 +1973,7 @@ mm_w8a8_fp8:
   stages: [1]
 - gen: true
   param_map: *fp8_pipeline_params
-  family: [0]
+  family: [DEFAULT]
   block_m: [16]
   block_n: [64]
   block_k: [64, 256, 512]
@@ -1983,7 +1983,7 @@ mm_w8a8_fp8:
   stages: [1]
 - gen: true
   param_map: *fp8_pipeline_params
-  family: [0]
+  family: [DEFAULT]
   block_m: [16, 32]
   block_n: [256]
   block_k: [64, 128]
@@ -1993,7 +1993,7 @@ mm_w8a8_fp8:
   stages: [1]
 - gen: true
   param_map: *fp8_pipeline_params
-  family: [0]
+  family: [DEFAULT]
   block_m: [32]
   block_n: [32]
   block_k: [256, 512]
@@ -2003,7 +2003,7 @@ mm_w8a8_fp8:
   stages: [1, 2]
 - gen: true
   param_map: *fp8_pipeline_params
-  family: [0]
+  family: [DEFAULT]
   block_m: [32]
   block_n: [64]
   block_k: [256, 512]
@@ -2013,7 +2013,7 @@ mm_w8a8_fp8:
   stages: [1]
 - gen: true
   param_map: *fp8_pipeline_params
-  family: [0]
+  family: [DEFAULT]
   block_m: [64]
   block_n: [64, 128]
   block_k: [128, 256]
@@ -2023,7 +2023,7 @@ mm_w8a8_fp8:
   stages: [1]
 - gen: true
   param_map: *fp8_pipeline_params
-  family: [0]
+  family: [DEFAULT]
   block_m: [64]
   block_n: [64]
   block_k: [512]
@@ -2033,7 +2033,7 @@ mm_w8a8_fp8:
   stages: [1]
 - gen: true
   param_map: *fp8_pipeline_params
-  family: [0]
+  family: [DEFAULT]
   block_m: [128]
   block_n: [128]
   block_k: [128, 256]
@@ -2043,7 +2043,7 @@ mm_w8a8_fp8:
   stages: [1, 2]
 - gen: true
   param_map: *fp8_pipeline_params
-  family: [0]
+  family: [DEFAULT]
   block_m: [256]
   block_n: [128]
   block_k: [128]
@@ -2053,7 +2053,7 @@ mm_w8a8_fp8:
   stages: [1]
 - gen: true
   param_map: *fp8_pipeline_params
-  family: [0]
+  family: [DEFAULT]
   block_m: [256]
   block_n: [256]
   block_k: [64]
@@ -2063,7 +2063,7 @@ mm_w8a8_fp8:
   stages: [2]
 - gen: true
   param_map: *fp8_pipeline_params
-  family: [0]
+  family: [DEFAULT]
   block_m: [16, 32]
   block_n: [128]
   block_k: [128]
@@ -2073,7 +2073,7 @@ mm_w8a8_fp8:
   stages: [1]
 - gen: true
   param_map: *fp8_pipeline_params
-  family: [0]
+  family: [DEFAULT]
   block_m: [16, 32, 128]
   block_n: [64]
   block_k: [256]
@@ -2083,7 +2083,7 @@ mm_w8a8_fp8:
   stages: [1]
 - gen: true
   param_map: *fp8_pipeline_params
-  family: [0]
+  family: [DEFAULT]
   block_m: [16]
   block_n: [256]
   block_k: [128]
@@ -2093,7 +2093,7 @@ mm_w8a8_fp8:
   stages: [1]
 - gen: true
   param_map: *fp8_pipeline_params
-  family: [0]
+  family: [DEFAULT]
   block_m: [128]
   block_n: [128]
   block_k: [128]
@@ -2103,7 +2103,7 @@ mm_w8a8_fp8:
   stages: [1]
 - gen: true
   param_map: *fp8_pipeline_params
-  family: [0]
+  family: [DEFAULT]
   block_m: [128]
   block_n: [128]
   block_k: [256]
@@ -2114,7 +2114,7 @@ mm_w8a8_fp8:
 # The small-M swapped stream kernel also supports four waves for this tile.
 - gen: true
   param_map: *fp8_pipeline_params
-  family: [0]
+  family: [DEFAULT]
   block_m: [16]
   block_n: [32]
   block_k: [256]
@@ -2126,7 +2126,7 @@ mm_w8a8_fp8:
 # Adjacent split count validated for small M / narrow N.
 - gen: true
   param_map: *fp8_pipeline_params
-  family: [0]
+  family: [DEFAULT]
   block_m: [16]
   block_n: [64]
   block_k: [256]
@@ -2137,7 +2137,7 @@ mm_w8a8_fp8:
 # Compete with the swapped stream kernel using the complete tiled pipeline.
 - gen: true
   param_map: *fp8_pipeline_params
-  family: [1]
+  family: [TILED]
   block_m: [16]
   block_n: [32]
   block_k: [256]
@@ -2146,201 +2146,279 @@ mm_w8a8_fp8:
   warps: [1]
   stages: [2]
 
-# Opt-in laboratory K11 schedule for two validated gfx938 shapes.
-mm_w8a8_fp8_k11_lab:
+# Per-launch HCU staging hints. 1 = synchronous, 2 = single slot, 3 = double.
+# Added to both Default and Expanded only on compatible gfx938 compilers.
+mm_w8a8_fp8_buffered:
 - gen: true
-  param_map: *fp8_pipeline_params
-  family: [2]
-  block_m: [128]
-  block_n: [256]
-  block_k: [128]
-  group_m: [8]
-  split_k: [1]
-  warps: [8]
-  stages: [1]
-
-# gfx938 scalar assembly schedule for the validated K12 shape.
-mm_w8a8_fp8_k12:
-- gen: true
-  param_map: *fp8_pipeline_params
-  family: [3]
-  block_m: [192]
-  block_n: [256]
-  block_k: [128]
-  group_m: [8]
-  split_k: [1]
-  warps: [10]
-  stages: [1]
-
-# gfx938 scalar assembly schedule for the validated K13 shapes.
-mm_w8a8_fp8_k13:
-- gen: true
-  param_map: *fp8_pipeline_params
-  family: [4]
-  block_m: [256]
-  block_n: [256]
-  block_k: [128]
-  group_m: [1]
-  split_k: [1]
-  warps: [12]
-  stages: [1]
-
-# K02 and K09 use different operand layouts and workgroup schedules.
-mm_w8a8_fp8_k02:
-- gen: true
-  param_map: *fp8_pipeline_params
-  family: [5]
-  block_m: [192]
-  block_n: [256]
-  block_k: [128]
-  group_m: [8]
-  split_k: [1]
-  warps: [12]
-  stages: [1]
-
-mm_w8a8_fp8_k09:
-- gen: true
-  param_map: *fp8_pipeline_params
-  family: [6]
-  block_m: [256]
-  block_n: [192]
-  block_k: [128]
-  group_m: [8]
-  split_k: [1]
-  warps: [12]
-  stages: [1]
-
-# Compare both validated writeback policies on the current device.
-mm_w8a8_fp8_k14:
-- gen: true
-  param_map: *fp8_pipeline_params
-  family: [7, 8]
-  block_m: [256]
-  block_n: [256]
-  block_k: [128]
-  group_m: [5]
-  split_k: [1]
-  warps: [12]
-  stages: [1]
-
-# K16 combines the four K partials inside the workgroup.
-mm_w8a8_fp8_k16:
-- gen: true
-  param_map: *fp8_pipeline_params
-  family: [9]
+  param_map: &fp8_buffer_params
+    META:
+      BLOCK_M: block_m
+      BLOCK_N: block_n
+      BLOCK_K: block_k
+      GROUP_M: group_m
+      SPLIT_K: split_k
+      FAMILY: family
+      BUFFER_MODE: buffer_mode
+    num_warps: warps
+    num_stages: stages
+  family: [BUFFERED]
+  buffer_mode: [1, 2, 3]
   block_m: [16]
   block_n: [32]
   block_k: [256]
   group_m: [1]
   split_k: [1]
-  warps: [4]
-  stages: [1]
-
-# K17 uses four K waves with a 32-row tile and in-workgroup reduction.
-mm_w8a8_fp8_k17:
+  warps: [1]
+  stages: [2]
 - gen: true
-  param_map: *fp8_pipeline_params
-  family: [10]
-  block_m: [32]
-  block_n: [32]
-  block_k: [256]
-  group_m: [1]
-  split_k: [1]
-  warps: [4]
-  stages: [1]
-
-# K24 uses a four-wave in-workgroup K split and three output waves.
-mm_w8a8_fp8_k24:
-- gen: true
-  param_map: *fp8_pipeline_params
-  family: [11]
+  param_map: *fp8_buffer_params
+  family: [BUFFERED]
+  buffer_mode: [1, 2, 3]
   block_m: [16]
-  block_n: [96]
+  block_n: [64]
   block_k: [256]
   group_m: [1]
   split_k: [1]
   warps: [4]
-  stages: [1]
-
-# K25 output-projection schedule for the validated gfx938 shape.
-mm_w8a8_fp8_k25:
+  stages: [2]
 - gen: true
-  param_map: *fp8_pipeline_params
-  family: [12]
-  block_m: [32]
-  block_n: [96]
-  block_k: [128]
-  group_m: [1]
-  split_k: [1]
-  warps: [4]
-  stages: [1]
-
-# K23 output-projection schedule for the validated gfx938 shape.
-mm_w8a8_fp8_k23:
-- gen: true
-  param_map: *fp8_pipeline_params
-  family: [13]
-  block_m: [128]
-  block_n: [96]
-  block_k: [256]
-  group_m: [1]
-  split_k: [1]
-  warps: [12]
-  stages: [1]
-
-# K07 output-projection schedule for the validated gfx938 shape.
-mm_w8a8_fp8_k07:
-- gen: true
-  param_map: *fp8_pipeline_params
-  family: [14]
-  block_m: [128]
-  block_n: [192]
-  block_k: [128]
-  group_m: [1]
-  split_k: [1]
-  warps: [8]
-  stages: [1]
-
-mm_w8a8_fp8_k10:
-- gen: true
-  param_map: *fp8_pipeline_params
-  family: [15]
-  block_m: [128]
-  block_n: [256]
-  block_k: [128]
-  group_m: [1]
-  split_k: [1]
-  warps: [8]
-  stages: [1]
-
-mm_w8a8_fp8_k05:
-- gen: true
-  param_map: *fp8_pipeline_params
-  family: [16]
-  block_m: [64]
-  block_n: [128]
-  block_k: [256]
-  group_m: [1]
-  split_k: [1]
-  warps: [8]
-  stages: [1]
-
-mm_w8a8_fp8_k22:
-- gen: true
-  param_map: *fp8_pipeline_params
-  family: [17]
+  param_map: *fp8_buffer_params
+  family: [BUFFERED]
+  buffer_mode: [1, 2, 3]
   block_m: [64]
   block_n: [64]
   block_k: [128]
-  group_m: [8]
+  group_m: [1]
+  split_k: [1]
+  warps: [4]
+  stages: [2]
+- gen: true
+  param_map: *fp8_buffer_params
+  family: [BUFFERED]
+  buffer_mode: [1, 2, 3]
+  block_m: [128]
+  block_n: [128]
+  block_k: [128]
+  group_m: [1]
+  split_k: [1]
+  warps: [8]
+  stages: [2]
+
+mm_w8a8_fp8_ws_panels:
+
+# WS_PANEL, 4 compute waves. BM controls the accumulator count.
+- gen: true
+  param_map: &fp8_asm_params
+    META: {BLOCK_M: block_m, BLOCK_N: block_n, BLOCK_K: block_k, SPLIT_K: split_k, FAMILY: family}
+    num_warps: warps
+    num_stages: stages
+  family: [WS_PANEL]
+  block_m: [64, 128]
+  block_n: [256]
+  block_k: [128]
+  split_k: [1]
+  warps: [8]
+  stages: [1]
+# WS_DEEP, 16 rows per compute wave plus four producers.
+- gen: true
+  param_map: *fp8_asm_params
+  family: [WS_DEEP]
+  block_m: [64]
+  block_n: [128]
+  block_k: [256]
+  split_k: [1]
+  warps: [8]
+  stages: [1]
+- gen: true
+  param_map: *fp8_asm_params
+  family: [WS_DEEP]
+  block_m: [128]
+  block_n: [128]
+  block_k: [256]
+  split_k: [1]
+  warps: [12]
+  stages: [1]
+# WS_RECT
+- gen: true
+  param_map: *fp8_asm_params
+  family: [WS_RECT]
+  block_m: [128]
+  block_n: [192]
+  block_k: [128]
+  split_k: [1]
+  warps: [8]
+  stages: [1]
+- gen: true
+  param_map: *fp8_asm_params
+  family: [WS_RECT]
+  block_m: [256]
+  block_n: [192]
+  block_k: [128]
+  split_k: [1]
+  warps: [12]
+  stages: [1]
+- gen: true
+  param_map: *fp8_asm_params
+  family: [WS_DEEP]
+  block_m: [128]
+  block_n: [96]
+  block_k: [256]
+  split_k: [1]
+  warps: [12]
+  stages: [1]
+# WS_TRANSPOSED swaps the register and LDS operands.
+- gen: true
+  param_map: *fp8_asm_params
+  family: [WS_TRANSPOSED]
+  block_m: [192]
+  block_n: [256]
+  block_k: [128]
+  split_k: [1]
+  warps: [12]
+  stages: [1]
+
+mm_w8a8_fp8_ws_wide:
+# WS_WIDE
+- gen: true
+  param_map: *fp8_asm_params
+  family: [WS_WIDE]
+  block_m: [128]
+  block_n: [256]
+  block_k: [128]
+  split_k: [1]
+  warps: [8]
+  stages: [1]
+- gen: true
+  param_map: *fp8_asm_params
+  family: [WS_WIDE]
+  block_m: [192]
+  block_n: [256]
+  block_k: [128]
+  split_k: [1]
+  warps: [10]
+  stages: [1]
+- gen: true
+  param_map: *fp8_asm_params
+  family: [WS_WIDE]
+  block_m: [256]
+  block_n: [256]
+  block_k: [128]
+  split_k: [1]
+  warps: [12]
+  stages: [1]
+# Cached and standard writeback share geometry.
+- gen: true
+  param_map:
+    META: {BLOCK_M: block_m, BLOCK_N: block_n, BLOCK_K: block_k, SPLIT_K: split_k, FAMILY: family, CACHE_WRITEBACK: cache_writeback, LONG_K: long_k}
+    num_warps: warps
+    num_stages: stages
+  family: [WS_WIDE]
+  long_k: [1]
+  cache_writeback: [0, 1]
+  block_m: [256]
+  block_n: [256]
+  block_k: [128]
+  split_k: [1]
+  warps: [12]
+  stages: [1]
+
+mm_w8a8_fp8_direct:
+- gen: true
+  param_map: *fp8_asm_params
+  family: [DIRECT_LDS]
+  block_m: [64]
+  block_n: [64]
+  block_k: [128]
+  split_k: [1]
+  warps: [4]
+  stages: [1]
+- gen: true
+  param_map: *fp8_asm_params
+  family: [DIRECT_LDS]
+  block_m: [128]
+  block_n: [128]
+  block_k: [64]
+  split_k: [1]
+  warps: [4]
+  stages: [1]
+- gen: true
+  param_map: *fp8_asm_params
+  family: [DIRECT_LDS]
+  block_m: [192]
+  block_n: [128]
+  block_k: [64]
+  split_k: [1]
+  warps: [4]
+  stages: [1]
+- gen: true
+  param_map: *fp8_asm_params
+  family: [DIRECT_LDS_SMALL_M]
+  block_m: [32]
+  block_n: [96]
+  block_k: [128]
   split_k: [1]
   warps: [4]
   stages: [1]
 
-mm_w8a8_fp8_indexer_small:
+mm_w8a8_fp8_local_reduce:
+# Four waves split K across one or two 16-row panels.
 - gen: true
-  param_map: *fp8_pipeline_params
-  family: [18, 19]
+  param_map: *fp8_asm_params
+  family: [LOCAL_SPLIT_K]
+  block_m: [32, 16]
+  block_n: [32]
+  block_k: [256]
+  split_k: [1]
+  warps: [4]
+  stages: [1]
+# LOCAL_SPLIT_WIDE
+- gen: true
+  param_map: *fp8_asm_params
+  family: [LOCAL_SPLIT_K_WIDE]
+  block_m: [16]
+  block_n: [96]
+  block_k: [256]
+  split_k: [1]
+  warps: [4]
+  stages: [1]
+# Indexer
+- gen: true
+  param_map: *fp8_asm_params
+  family: [LOCAL_SPLIT_K]
+  block_m: [16]
+  block_n: [64]
+  block_k: [256]
+  split_k: [1]
+  warps: [4]
+  stages: [1]
+
+mm_w8a8_fp8_indexer_compact:
+- gen: true
+  param_map: &fp8_index_params
+    META:
+      BLOCK_M: block_m
+      BLOCK_N: block_n
+      BLOCK_K: block_k
+      GROUP_M: group_m
+      SPLIT_K: split_k
+      FAMILY: family
+      LOOP_UNROLL: loop_unroll
+      SCALE_ASM: scale_asm
+      WAVE_PRIORITY: wave_priority
+      FORCE_LAYOUT: force_layout
+      FIXED_INDEXER_NK: fixed_indexer_nk
+      PAD_M_LOAD: pad_m_load
+      SINGLE_M_TILE: single_m_tile
+    num_warps: warps
+    num_stages: stages
+  family: [INDEXER]
+  loop_unroll: [2]
+  scale_asm: [0, 1]
+  wave_priority: [0]
+  force_layout: [0]
+  fixed_indexer_nk: [0]
+  pad_m_load: [0]
+  single_m_tile: [0]
   block_m: [16]
   block_n: [16]
   block_k: [128]
@@ -2351,8 +2429,15 @@ mm_w8a8_fp8_indexer_small:
 
 mm_w8a8_fp8_indexer_large:
 - gen: true
-  param_map: *fp8_pipeline_params
-  family: [20, 21]
+  param_map: *fp8_index_params
+  family: [INDEXER]
+  loop_unroll: [0]
+  scale_asm: [0]
+  wave_priority: [0, 1]
+  force_layout: [1]
+  fixed_indexer_nk: [0]
+  pad_m_load: [0]
+  single_m_tile: [0]
   block_m: [128]
   block_n: [128]
   block_k: [128]
@@ -2361,22 +2446,17 @@ mm_w8a8_fp8_indexer_large:
   warps: [8]
   stages: [2]
 
-mm_w8a8_fp8_k04:
+mm_w8a8_fp8_indexer_unrolled:
 - gen: true
-  param_map: *fp8_pipeline_params
-  family: [22]
-  block_m: [128]
-  block_n: [128]
-  block_k: [64]
-  group_m: [8]
-  split_k: [1]
-  warps: [4]
-  stages: [1]
-
-mm_w8a8_fp8_indexer_unroll:
-- gen: true
-  param_map: *fp8_pipeline_params
-  family: [30]
+  param_map: *fp8_index_params
+  family: [INDEXER]
+  loop_unroll: [2]
+  scale_asm: [0]
+  wave_priority: [0]
+  force_layout: [0]
+  fixed_indexer_nk: [1]
+  pad_m_load: [0]
+  single_m_tile: [0]
   block_m: [16]
   block_n: [32]
   block_k: [256]
@@ -2385,10 +2465,55 @@ mm_w8a8_fp8_indexer_unroll:
   warps: [1]
   stages: [1]
 
+mm_w8a8_fp8_indexer_vector:
+- gen: true
+  param_map: *fp8_index_params
+  family: [INDEXER]
+  loop_unroll: [5]
+  scale_asm: [0]
+  wave_priority: [0]
+  force_layout: [0]
+  fixed_indexer_nk: [1]
+  pad_m_load: [1]
+  single_m_tile: [0]
+  block_m: [16]
+  block_n: [32]
+  block_k: [256]
+  group_m: [8]
+  split_k: [1]
+  warps: [1]
+  stages: [1]
+
+mm_w8a8_fp8_indexer_single_tile:
+- gen: true
+  param_map: *fp8_index_params
+  family: [INDEXER]
+  loop_unroll: [5]
+  scale_asm: [0]
+  wave_priority: [0]
+  force_layout: [0]
+  fixed_indexer_nk: [1]
+  pad_m_load: [1]
+  single_m_tile: [1]
+  block_m: [32]
+  block_n: [64]
+  block_k: [128]
+  group_m: [8]
+  split_k: [1]
+  warps: [4]
+  stages: [2]
+
 mm_w8a8_fp8_indexer_masked:
 - gen: true
-  param_map: *fp8_pipeline_params
-  family: [31]
+  param_map: *fp8_index_params
+  family: [INDEXER]
+  loop_unroll: [0]
+  scale_asm: [0]
+  wave_priority: [0]
+  force_layout: [0]
+  fixed_indexer_nk: [1]
+  pad_m_load: [1]
+  single_m_tile: [0]
   block_m: [64]
   block_n: [64]
   block_k: [256]
@@ -2399,8 +2524,15 @@ mm_w8a8_fp8_indexer_masked:
 
 mm_w8a8_fp8_indexer_priority:
 - gen: true
-  param_map: *fp8_pipeline_params
-  family: [32]
+  param_map: *fp8_index_params
+  family: [INDEXER]
+  loop_unroll: [0]
+  scale_asm: [0]
+  wave_priority: [1]
+  force_layout: [1]
+  fixed_indexer_nk: [1]
+  pad_m_load: [0]
+  single_m_tile: [0]
   block_m: [64]
   block_n: [128]
   block_k: [256]
@@ -2411,8 +2543,15 @@ mm_w8a8_fp8_indexer_priority:
 
 mm_w8a8_fp8_indexer_tail:
 - gen: true
-  param_map: *fp8_pipeline_params
-  family: [33]
+  param_map: *fp8_index_params
+  family: [INDEXER]
+  loop_unroll: [0]
+  scale_asm: [0]
+  wave_priority: [0]
+  force_layout: [0]
+  fixed_indexer_nk: [1]
+  pad_m_load: [1]
+  single_m_tile: [0]
   block_m: [128]
   block_n: [128]
   block_k: [128]

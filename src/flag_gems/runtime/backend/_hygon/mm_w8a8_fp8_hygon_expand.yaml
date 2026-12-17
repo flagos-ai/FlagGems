@@ -11,7 +11,7 @@ mm_w8a8_fp8:
       FAMILY: family
     num_warps: warps
     num_stages: stages
-  family: [0]
+  family: [DEFAULT]
   block_m: [16]
   block_n: [16]
   block_k: [128]
@@ -21,7 +21,7 @@ mm_w8a8_fp8:
   stages: [1, 2]
 - gen: true
   param_map: *fp8_pipeline_params
-  family: [0]
+  family: [DEFAULT]
   block_m: [16]
   block_n: [32]
   block_k: [256, 512]
@@ -31,7 +31,7 @@ mm_w8a8_fp8:
   stages: [1]
 - gen: true
   param_map: *fp8_pipeline_params
-  family: [0]
+  family: [DEFAULT]
   block_m: [16]
   block_n: [64]
   block_k: [64, 256, 512]
@@ -41,7 +41,7 @@ mm_w8a8_fp8:
   stages: [1]
 - gen: true
   param_map: *fp8_pipeline_params
-  family: [0]
+  family: [DEFAULT]
   block_m: [16, 32]
   block_n: [256]
   block_k: [64, 128]
@@ -51,7 +51,7 @@ mm_w8a8_fp8:
   stages: [1]
 - gen: true
   param_map: *fp8_pipeline_params
-  family: [0]
+  family: [DEFAULT]
   block_m: [32]
   block_n: [32]
   block_k: [256, 512]
@@ -61,7 +61,7 @@ mm_w8a8_fp8:
   stages: [1, 2]
 - gen: true
   param_map: *fp8_pipeline_params
-  family: [0]
+  family: [DEFAULT]
   block_m: [32]
   block_n: [64]
   block_k: [256, 512]
@@ -71,7 +71,7 @@ mm_w8a8_fp8:
   stages: [1]
 - gen: true
   param_map: *fp8_pipeline_params
-  family: [0]
+  family: [DEFAULT]
   block_m: [64]
   block_n: [64, 128]
   block_k: [128, 256]
@@ -81,7 +81,7 @@ mm_w8a8_fp8:
   stages: [1]
 - gen: true
   param_map: *fp8_pipeline_params
-  family: [0]
+  family: [DEFAULT]
   block_m: [64]
   block_n: [64]
   block_k: [512]
@@ -91,7 +91,7 @@ mm_w8a8_fp8:
   stages: [1]
 - gen: true
   param_map: *fp8_pipeline_params
-  family: [0]
+  family: [DEFAULT]
   block_m: [128]
   block_n: [128]
   block_k: [128, 256]
@@ -101,7 +101,7 @@ mm_w8a8_fp8:
   stages: [1, 2]
 - gen: true
   param_map: *fp8_pipeline_params
-  family: [0]
+  family: [DEFAULT]
   block_m: [256]
   block_n: [128]
   block_k: [128]
@@ -111,7 +111,7 @@ mm_w8a8_fp8:
   stages: [1]
 - gen: true
   param_map: *fp8_pipeline_params
-  family: [0]
+  family: [DEFAULT]
   block_m: [256]
   block_n: [256]
   block_k: [64]
@@ -121,7 +121,7 @@ mm_w8a8_fp8:
   stages: [2]
 - gen: true
   param_map: *fp8_pipeline_params
-  family: [0]
+  family: [DEFAULT]
   block_m: [16, 32]
   block_n: [128]
   block_k: [128]
@@ -131,7 +131,7 @@ mm_w8a8_fp8:
   stages: [1]
 - gen: true
   param_map: *fp8_pipeline_params
-  family: [0]
+  family: [DEFAULT]
   block_m: [16, 32, 128]
   block_n: [64]
   block_k: [256]
@@ -141,7 +141,7 @@ mm_w8a8_fp8:
   stages: [1]
 - gen: true
   param_map: *fp8_pipeline_params
-  family: [0]
+  family: [DEFAULT]
   block_m: [16]
   block_n: [256]
   block_k: [128]
@@ -151,7 +151,7 @@ mm_w8a8_fp8:
   stages: [1]
 - gen: true
   param_map: *fp8_pipeline_params
-  family: [0]
+  family: [DEFAULT]
   block_m: [128]
   block_n: [128]
   block_k: [128]
@@ -161,7 +161,7 @@ mm_w8a8_fp8:
   stages: [1]
 - gen: true
   param_map: *fp8_pipeline_params
-  family: [0]
+  family: [DEFAULT]
   block_m: [128]
   block_n: [128]
   block_k: [256]
@@ -172,7 +172,7 @@ mm_w8a8_fp8:
 # The small-M swapped stream kernel also supports four waves for this tile.
 - gen: true
   param_map: *fp8_pipeline_params
-  family: [0]
+  family: [DEFAULT]
   block_m: [16]
   block_n: [32]
   block_k: [256]
@@ -184,7 +184,7 @@ mm_w8a8_fp8:
 # Adjacent split count validated for small M / narrow N.
 - gen: true
   param_map: *fp8_pipeline_params
-  family: [0]
+  family: [DEFAULT]
   block_m: [16]
   block_n: [64]
   block_k: [256]
@@ -195,7 +195,7 @@ mm_w8a8_fp8:
 # Compete with the swapped stream kernel using the complete tiled pipeline.
 - gen: true
   param_map: *fp8_pipeline_params
-  family: [1]
+  family: [TILED]
   block_m: [16]
   block_n: [32]
   block_k: [256]

@@ -17,9 +17,9 @@
 
 Read _run -> _get_tuner -> _prune -> _pipeline for dispatch. Generic tiled,
 stream and split-K kernels support the full validated input contract. For
-eligible gfx938 tensors the tuner also compares a fixed assembly schedule
-or indexer specialization. YAML selects candidates, not arbitrary changes
-to assembly tile sizes. K numbers identify schedules, FAMILY values are
+eligible gfx938 tensors the tuner also compares compatible assembly schedules
+and indexer specializations. YAML selects candidates, not arbitrary changes
+to assembly tile sizes. FAMILY values are
 persistent tuning IDs. The assembly ABI is shared by _build_asm_constraints
 and _asm_gemm. Scales are applied after the K reduction."""
 
@@ -27,6 +27,7 @@ import hashlib
 import os
 import re
 import threading
+from copy import deepcopy
 from enum import IntEnum
 from functools import cached_property, lru_cache
 from pathlib import Path
@@ -36,6 +37,7 @@ import torch
 import triton
 import triton.experimental.tle.language as tle
 import triton.language as tl
+import yaml
 from triton.language.extra.hip import libdevice as hcu_libdevice
 
 from flag_gems import runtime
@@ -49,118 +51,325 @@ _FP8 = (torch.float8_e4m3fn, torch.float8_e5m2)
 # ---- Family IDs and fixed schedule contracts ----
 
 
-class _Family(IntEnum):
+class _Algorithm(IntEnum):
+    """Dense FlagTune wire IDs. YAML refers to names only."""
+
     DEFAULT = 0
     TILED = 1
-    K11 = 2
-    K12 = 3
-    K13 = 4
-    K02 = 5
-    K09 = 6
-    K14 = 7
-    K14_CACHE = 8
-    K16 = 9
-    K17 = 10
-    K24 = 11
-    K25 = 12
-    K23 = 13
-    K07 = 14
-    K10 = 15
-    K05 = 16
-    K22 = 17
-    INDEX_SMALL = 18
-    INDEX_SCALE = 19
-    INDEX_LARGE = 20
-    INDEX_PRIORITY = 21
-    K04 = 22
-    INDEX_UNROLL = 30
-    INDEX_MASKED = 31
-    INDEX_WAVE = 32
-    INDEX_TAIL = 33
+    BUFFERED = 2
+    INDEXER = 3
+    DIRECT_LDS = 4
+    DIRECT_LDS_SMALL_M = 5
+    LOCAL_SPLIT_K = 6
+    LOCAL_SPLIT_K_WIDE = 7
+    WS_PANEL = 8
+    WS_DEEP = 9
+    WS_WIDE = 10
+    WS_RECT = 11
+    WS_TRANSPOSED = 12
 
 
-class _KernelSpec(NamedTuple):
-    config: str
-    tile: tuple
-    group_m: int
+def _resolve_configs(configs):
+    """Do not mutate the runtime's shared YAML configuration objects."""
+    result = deepcopy(configs)
+    for cfg in result:
+        name = cfg.kwargs["FAMILY"]
+        cfg.kwargs["FAMILY"] = int(
+            _Algorithm[name] if isinstance(name, str) else _Algorithm(name)
+        )
+    return result
+
+
+def _tuned(name):
+    return _resolve_configs(runtime.get_tuned_config(name))
+
+
+class _Geometry(NamedTuple):
+    bm: int
+    bn: int
+    bk: int
+    group: int
     waves: int
+    stages: int
 
 
-# Insertion order is dispatch priority. Both K14 variants come from one
-# YAML entry. Only the first is needed when finding a candidate group.
-_SPECS = {
-    _Family.K04: _KernelSpec("mm_w8a8_fp8_k04", (128, 128, 64), 8, 4),
-    _Family.K10: _KernelSpec("mm_w8a8_fp8_k10", (128, 256, 128), 1, 8),
-    _Family.K05: _KernelSpec("mm_w8a8_fp8_k05", (64, 128, 256), 1, 8),
-    _Family.K22: _KernelSpec("mm_w8a8_fp8_k22", (64, 64, 128), 8, 4),
-    _Family.K11: _KernelSpec("mm_w8a8_fp8_k11_lab", (128, 256, 128), 8, 8),
-    _Family.K12: _KernelSpec("mm_w8a8_fp8_k12", (192, 256, 128), 8, 10),
-    _Family.K13: _KernelSpec("mm_w8a8_fp8_k13", (256, 256, 128), 1, 12),
-    _Family.K02: _KernelSpec("mm_w8a8_fp8_k02", (192, 256, 128), 8, 12),
-    _Family.K09: _KernelSpec("mm_w8a8_fp8_k09", (256, 192, 128), 8, 12),
-    _Family.K14: _KernelSpec("mm_w8a8_fp8_k14", (256, 256, 128), 5, 12),
-    _Family.K14_CACHE: _KernelSpec("mm_w8a8_fp8_k14", (256, 256, 128), 5, 12),
-    _Family.K16: _KernelSpec("mm_w8a8_fp8_k16", (16, 32, 256), 1, 4),
-    _Family.K17: _KernelSpec("mm_w8a8_fp8_k17", (32, 32, 256), 1, 4),
-    _Family.K25: _KernelSpec("mm_w8a8_fp8_k25", (32, 96, 128), 1, 4),
-    _Family.K23: _KernelSpec("mm_w8a8_fp8_k23", (128, 96, 256), 1, 12),
-    _Family.K07: _KernelSpec("mm_w8a8_fp8_k07", (128, 192, 128), 1, 8),
-    _Family.K24: _KernelSpec("mm_w8a8_fp8_k24", (16, 96, 256), 1, 4),
-}
-_ASM_CONFIG_NAMES = {
-    int(f): spec.config for f, spec in _SPECS.items() if f != _Family.K14_CACHE
-}
-_PANEL_FAMILIES = (_Family.K09, _Family.K23, _Family.K07)
-_SMALL_M_FAMILIES = (_Family.K16, _Family.K17, _Family.K24, _Family.K25)
-_WIDE_FAMILIES = (_Family.K11, _Family.K12, _Family.K13, _Family.K14)
-_SHORT_OUTPUTS = {_Family.K05: 32, _Family.K22: 16, _Family.K04: 64}
-
-_K11_SHAPES = ((256, 5120, 2304), (128, 25600, 6144))
-_K12_SHAPE = (1024, 4608, 5120)
-_K13_SHAPES = (
-    (1024, 4096, 1280),
-    (256, 32768, 1280),
-    (512, 32768, 1280),
-    (1024, 32768, 1280),
-)
+def _geometry(cfg):
+    p = cfg.kwargs
+    return _Geometry(
+        p["BLOCK_M"],
+        p["BLOCK_N"],
+        p["BLOCK_K"],
+        p["GROUP_M"],
+        cfg.num_warps,
+        cfg.num_stages,
+    )
 
 
-_WQKV_ASM_SHAPES = {
-    _Family.K04: (512, 1792, 5120),
-    _Family.K10: (1024, 1792, 5120),
-    _Family.K05: (256, 1792, 5120),
-    _Family.K22: (128, 1792, 5120),
-}
+class _Plan(NamedTuple):
+    """Tile identity shared by tuning, eligibility checks and ISA generation.
+
+    BK and wave counts are fixed by each assembly ABI and checked at registration.
+    Generic kernels and the Indexer group their configurations by algorithm.
+    """
+
+    algorithm: _Algorithm
+    bm: int = 0
+    bn: int = 0
+    # LONG_K is the grouped WS_WIDE addressing variant, not a runtime K threshold.
+    long_k: bool = False
+
+    @property
+    def producers(self):
+        return (
+            4
+            if self.algorithm
+            in (
+                _Algorithm.WS_WIDE,
+                _Algorithm.WS_PANEL,
+                _Algorithm.WS_RECT,
+                _Algorithm.WS_DEEP,
+                _Algorithm.WS_TRANSPOSED,
+            )
+            else 0
+        )
+
+    @property
+    def consumers(self):
+        if self.algorithm == _Algorithm.WS_DEEP:
+            return self.bm // 16
+        if self.algorithm == _Algorithm.WS_TRANSPOSED:
+            return self.bn // 32
+        if self.algorithm in (_Algorithm.WS_WIDE, _Algorithm.WS_RECT):
+            return self.bm // 32
+        # Non-assembly groups have no fixed wave count.
+        return 4 if self.bm else 0
+
+    @property
+    def strips(self):
+        # 32 columns per strip for BK128, 16 for BK256. Transposed swaps M/N.
+        if self.algorithm == _Algorithm.WS_TRANSPOSED:
+            return self.bm // 32
+        return self.bn // (16 if self.algorithm == _Algorithm.WS_DEEP else 32)
+
+    @property
+    def narrow_deep(self):
+        return self.algorithm == _Algorithm.WS_DEEP and self.bn == 96
+
+    @property
+    def packed_deep(self):
+        return self.algorithm == _Algorithm.WS_DEEP and self.bn == 128
+
+    @property
+    def panel_output(self):
+        return self.algorithm == _Algorithm.WS_RECT or self.narrow_deep
+
+    @property
+    def short_outputs(self):
+        if self.packed_deep:
+            return 32
+        if self.algorithm == _Algorithm.DIRECT_LDS:
+            return self.bm * self.bn // (4 * 64)
+        return 0
+
+    @property
+    def small_m(self):
+        return self.algorithm in (
+            _Algorithm.LOCAL_SPLIT_K,
+            _Algorithm.LOCAL_SPLIT_K_WIDE,
+            _Algorithm.DIRECT_LDS_SMALL_M,
+        )
+
+    def group_rows(self, m, k):
+        a = self.algorithm
+        grouped = (
+            (a == _Algorithm.WS_WIDE and (self.bm < 256 or self.long_k))
+            or a == _Algorithm.WS_TRANSPOSED
+            or (a == _Algorithm.WS_RECT and self.bm == 256)
+            or (a == _Algorithm.WS_PANEL and self.bm == 128 and k == 8192)
+        )
+        return triton.cdiv(m, self.bm) if grouped else 0
+
+    def descriptor_stride(self, k):
+        if self.algorithm == _Algorithm.WS_WIDE and self.bm == 256:
+            return k if k == 8192 and not self.long_k else 1024
+        return 1 << (k.bit_length() - 1)
+
+    def compiler_store(self, m, n, k, writeback):
+        if self.algorithm != _Algorithm.WS_WIDE:
+            return False
+        if self.bm == 192:
+            return m % 32 == 0
+        if m % self.bm:
+            return False
+        if self.long_k:
+            return writeback
+        return self.bm == 128 or _in_domain("SQUARE_VECTOR_STORE", m, n, k)
 
 
-_ADDITIONAL_ASM_SHAPES = {
-    _Family.K02: tuple((m, 5120, k) for m in (512, 1024) for k in (2304, 8192)),
-    _Family.K09: ((512, 4608, 5120),),
-    _Family.K14: tuple((m, 25600, 6144) for m in (256, 512, 1024)),
-}
+def _plan(algorithm, bm, bn, long_k=0):
+    a = _Algorithm(algorithm)
+    if long_k not in (0, 1) or (long_k and (a != _Algorithm.WS_WIDE or bm != 256)):
+        raise ValueError("LONG_K requires a 256-row WS_WIDE tile")
+    if a in (
+        _Algorithm.DEFAULT,
+        _Algorithm.TILED,
+        _Algorithm.BUFFERED,
+        _Algorithm.INDEXER,
+    ):
+        return _Plan(a)
+    return _Plan(a, bm, bn, bool(long_k))
 
-# ((min M, max M), BM, BN, BK, GROUP_M, waves, stages).
-_INDEXER_TILED = {
-    _Family.INDEX_SMALL: ((8, 8), 16, 16, 128, 8, 1, 2),
-    _Family.INDEX_SCALE: ((8, 8), 16, 16, 128, 8, 1, 2),
-    _Family.INDEX_LARGE: ((512, 512), 128, 128, 128, 1, 8, 2),
-    _Family.INDEX_PRIORITY: ((512, 512), 128, 128, 128, 1, 8, 2),
-    _Family.INDEX_UNROLL: ((16, 32), 16, 32, 256, 8, 1, 1),
-    _Family.INDEX_MASKED: ((119, 128), 64, 64, 256, 8, 4, 1),
-    _Family.INDEX_WAVE: ((226, 256), 64, 128, 256, 8, 4, 1),
-    _Family.INDEX_TAIL: ((888, 1023), 128, 128, 128, 8, 4, 1),
-}
-_INDEXER_CONFIG_NAMES = {
-    _Family.INDEX_SMALL: "mm_w8a8_fp8_indexer_small",
-    _Family.INDEX_LARGE: "mm_w8a8_fp8_indexer_large",
-    _Family.INDEX_UNROLL: "mm_w8a8_fp8_indexer_unroll",
-    _Family.INDEX_MASKED: "mm_w8a8_fp8_indexer_masked",
-    _Family.INDEX_WAVE: "mm_w8a8_fp8_indexer_priority",
-    _Family.INDEX_TAIL: "mm_w8a8_fp8_indexer_tail",
-}
+
+def _config_plan(cfg):
+    p = cfg.kwargs
+    return _plan(p["FAMILY"], p["BLOCK_M"], p["BLOCK_N"], p.get("LONG_K", 0))
+
+
+_POLICY_PATH = Path(__file__).resolve().parents[1] / "mm_w8a8_fp8_policy.yaml"
+
+
+@lru_cache(maxsize=1)
+def _policy():
+    with _POLICY_PATH.open(encoding="utf-8") as src:
+        policy = yaml.safe_load(src)
+    allowed = {
+        "m",
+        "n",
+        "k",
+        "m_multiple",
+        "n_multiple",
+        "k_multiple",
+        "m_values",
+        "exclude_m",
+    }
+    # Bind performance windows to tile parameters, independently of ABI checks.
+    tiles = {}
+    for name, variants in policy["tiles"].items():
+        for item in variants:
+            if item.keys() - {"bm", "bn", "long_k", "shapes"}:
+                raise ValueError(f"Invalid FP8 tile fields: {item}")
+            plan = _plan(
+                _Algorithm[name], item["bm"], item["bn"], item.get("long_k", 0)
+            )
+            if plan in tiles or not item["shapes"]:
+                raise ValueError(f"Duplicate or empty FP8 tile policy: {plan}")
+            tiles[plan] = item["shapes"]
+    policy["tiles"] = tiles
+    for rules in (
+        *policy["domains"].values(),
+        *tiles.values(),
+        policy["indexer"].values(),
+    ):
+        for rule in rules:
+            if not rule or rule.keys() - allowed:
+                raise ValueError(f"Invalid FP8 dispatch rule: {rule}")
+    return policy
+
+
+def _matches_domain(m, n, k, rule):
+    """All dimensions in a rule must match. Endpoints are inclusive."""
+    for axis, value in zip("mnk", (m, n, k)):
+        bound = rule.get(axis)
+        if isinstance(bound, list):
+            lo, hi = bound
+            if value < lo or (hi is not None and value > hi):
+                return False
+        elif bound is not None and value != bound:
+            return False
+        if value % rule.get(axis + "_multiple", 1):
+            return False
+    return ("m_values" not in rule or m in rule["m_values"]) and m not in rule.get(
+        "exclude_m", ()
+    )
+
+
+@lru_cache(maxsize=8192)
+def _in_domain(name, m, n, k):
+    return any(_matches_domain(m, n, k, rule) for rule in _policy()["domains"][name])
+
+
+# Shape-specialized candidates share the validated K-contiguous BF16 contract.
+# BUFFER_MODE requests a policy. A masked tile may retain two slots.
+_BUFFER_MODES = {1: "sync", 2: "single", 3: "double"}
+
+
+@lru_cache(maxsize=1)
+def _supports_buffer_mode():
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler.compiler import make_backend
+
+    backend = make_backend(GPUTarget("hip", "gfx938", 64))
+    try:
+        options = backend.parse_options({"gemm_buffer_mode": "single"})
+    except (AssertionError, TypeError, ValueError):
+        return False
+    return getattr(options, "gemm_buffer_mode", None) == "single"
+
+
+def _buffer_domain(m, n, k):
+    return _in_domain("BUFFERED", m, n, k)
+
+
+def _indexer_sync_domain(m, n, k):
+    # Older HCU backends only have a global async-copy switch.
+    return _in_domain("SYNC_FALLBACK", m, n, k) and (
+        _supports_buffer_mode() or not triton.knobs.hcu.use_async_copy
+    )
+
+
+def _buffer_candidate(m, n, k, bm, bn, bk, waves, mode):
+    buffer = _policy()["buffer"]
+    if n % bn or k % bk:
+        return False
+    if _buffer_domain(m, n, k) and _supports_buffer_mode():
+        return (
+            _in_domain("SMALL_BUFFER", m, n, k) == (bm == buffer["small_bm"])
+        ) and not (_in_domain("SKIP_SINGLE", m, n, k) and mode == 2)
+    return (
+        _indexer_sync_domain(m, n, k)
+        and [bm, bn, bk, waves, mode] == buffer["sync_fallback"]
+    )
 
 
 # ---- Generic Triton kernels ----
+
+
+@triton.jit
+def _buffered_gemm(
+    A,
+    B,
+    SA,
+    SB,
+    C,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+):
+    # Keep offsets affine so HCU can fold the lane swizzle into the source address.
+    tl.static_assert(N % BN == 0 and K % BK == 0)
+    pid = tl.program_id(0)
+    i = pid // (N // BN) * BM + tl.arange(0, BM)
+    j = pid % (N // BN) * BN + tl.arange(0, BN)
+    acc = tl.full((BM, BN), 0.0, tl.float32)
+    for t in range(K // BK):
+        k = tl.arange(0, BK) + BK * t
+        ap = A + i[:, None] * K + k[None, :]
+        if M % BM == 0:
+            a = tl.load(ap)
+        else:
+            a = tl.load(ap, i[:, None] < M, 0.0)
+        b = tl.load(B + j[None, :] * K + k[:, None])
+        acc = tl.dot(a, b, acc)
+    cp = C + N * i[:, None] + j[None, :]
+    if M % BM == 0:
+        acc = acc * tl.load(SA + i)[:, None] * tl.load(SB + j)[None, :]
+        tl.store(cp, acc.to(tl.bfloat16))
+    else:
+        acc = acc * tl.load(SA + i, i < M, 0.0)[:, None] * tl.load(SB + j)[None, :]
+        tl.store(cp, acc.to(tl.bfloat16), i[:, None] < M)
 
 
 @triton.jit
@@ -292,6 +501,7 @@ def _mm_w8a8_fp8_kernel(
     WAVE_PRIORITY: tl.constexpr = False,
     FIXED_INDEXER_NK: tl.constexpr = False,
     PAD_M_LOAD: tl.constexpr = False,
+    SINGLE_M_TILE: tl.constexpr = False,
 ):
     if FIXED_INDEXER_NK:
         N, K = 4096, 1280
@@ -299,16 +509,21 @@ def _mm_w8a8_fp8_kernel(
         stride_bn, stride_bk = 1280, 1
         stride_cm, stride_cn = 4096, 1
     pid = tl.program_id(axis=0)
-    num_pid_m = tl.cdiv(M, BLOCK_M)
-    num_pid_n = tl.cdiv(N, BLOCK_N)
+    if SINGLE_M_TILE:
+        # All CTAs cover the same rows. Only the column tile varies.
+        pid_m = 0
+        pid_n = pid
+    else:
+        num_pid_m = tl.cdiv(M, BLOCK_M)
+        num_pid_n = tl.cdiv(N, BLOCK_N)
 
-    # grouped ordering: adjacent workgroups share a B tile in L2
-    num_pid_in_group = GROUP_M * num_pid_n
-    group_id = pid // num_pid_in_group
-    first_pid_m = group_id * GROUP_M
-    group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
-    pid_m = first_pid_m + (pid % group_size_m)
-    pid_n = (pid % num_pid_in_group) // group_size_m
+        # grouped ordering: adjacent workgroups share a B tile in L2
+        num_pid_in_group = GROUP_M * num_pid_n
+        group_id = pid // num_pid_in_group
+        first_pid_m = group_id * GROUP_M
+        group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
+        pid_m = first_pid_m + (pid % group_size_m)
+        pid_n = (pid % num_pid_in_group) // group_size_m
 
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -572,11 +787,6 @@ def _ws_advance(desc, step, *, bounded=False):
         yield f"s_sub_u32 s{desc + 2}, s{desc + 2}, s{step}"
 
 
-def _descriptor_stride(k, family=None):
-    # K13/K14 use a fixed stride. Keep the launch offsets and SGPR bits in sync.
-    return 1024 if family in (_Family.K13, _Family.K14) else 1 << (k.bit_length() - 1)
-
-
 def _stride_flags(stride):
     return 0x40000000 | (stride << 16)
 
@@ -601,7 +811,7 @@ s_barrier
 s_endpgm"""
 
 
-# K11/K12 and K13/K14 share a 4-wave loader and a 32-row consumer wave.
+# WS_WIDE uses four producer waves and one consumer per 32 rows.
 # Keep the original A descriptor stride and the consumer barrier phases.
 _WIDE_PIPELINE = r"""
 s_mov_b32 m0, 0x10000
@@ -619,15 +829,15 @@ s_cbranch_scc1 {compute_wave}
 @ws_ready 12 50
 s_and_b32 s70, {last_wave}, s73
 s_cmp_ge_u32 s70, {phase}
-@ws_phases 13 {compute_even} {compute_odd} {write_output}
+@ws_phases {compute_even} {compute_odd} {write_output}
 """
 
 
-def _wide_schedule(rows, stride):
+def _wide_schedule(plan, stride):
     return _WIDE_PIPELINE.format(
         a_flags=_stride_flags(stride),
-        last_wave=rows // 32 - 1,
-        phase=4 if rows == 256 else 2,
+        last_wave=plan.consumers - 1,
+        phase=4 if plan.consumers == 8 else 2,
         compute_wave=".Lcompute_wave${:uid}",
         producer=_ws_producer(
             ".Lprefetch_b${:uid}", "@direct_to_lds 224 8 8", 8, 7, bounded=False
@@ -638,8 +848,8 @@ def _wide_schedule(rows, stride):
     )
 
 
-# K02 gfx938 producer/consumer schedule derived from the matching hipBLASLt kernel.
-_K02_PIPELINE = (
+# WS_TRANSPOSED gfx938 producer/consumer schedule derived from the matching hipBLASLt kernel.
+_WS_TRANSPOSED_PIPELINE = (
     r"""
 s_mov_b32 m0, 0x10000
 v_readfirstlane_b32 s73, v0
@@ -652,32 +862,36 @@ s_and_b32 s70, 3, s73
 s_mul_i32 s60, s70, 0x20400
 s_mov_b32 s5, @iterations@
 s_cmp_le_i32 s73, 7
-s_cbranch_scc1 .Lk02_compute${:uid}
+s_cbranch_scc1 .Lws_transposed_compute${:uid}
 """
-    + _ws_producer(".Lk02_prefetch${:uid}", "@direct_to_lds 224 12 6", 12, 50)
+    + _ws_producer(".Lws_transposed_prefetch${:uid}", "@direct_to_lds 224 12 6", 12, 50)
     + """
-.Lk02_compute${:uid}:
+.Lws_transposed_compute${:uid}:
 @zero_vgprs 96
 @indexed_panel 192 232 8
 @ws_ready 8 7
 s_and_b32 s70, 7, s73
 s_cmp_ge_u32 s70, 4
-@ws_phases 2 .Lk02_even${:uid} .Lk02_odd${:uid} .Lk02_store${:uid}
-.Lk02_store${:uid}:
+@ws_phases .Lws_transposed_even${:uid} .Lws_transposed_odd${:uid} .Lws_transposed_store${:uid}
+.Lws_transposed_store${:uid}:
 """
 )
 
 
-# K05/K07/K09/K10/K23 use four loader waves and indexed A loads.
-# Only the two accepted K sizes (5120 and 8192) reach these schedules.
-def _ws_inputs(family):
-    # Feed read-only addresses directly to the physical registers used by
-    # the producer and consumer waves. The other inputs reuse accumulators.
-    deep = family in (_Family.K23, _Family.K05)
-    strips = 6 if family in (_Family.K02, _Family.K09, _Family.K23, _Family.K07) else 8
+# WS_DEEP/WS_RECT/WS_RECT_LARGE/WS_PANEL/WS_DEEP_NARROW use four loader waves and indexed A loads.
+# WS_DEEP_LARGE and WS_DEEP also accept five BK256 steps for the Indexer.
+def _ws_inputs(plan):
+    # Feed read-only addresses into the physical producer and consumer VGPRs.
+    deep = plan.algorithm == _Algorithm.WS_DEEP
+    strips = plan.strips
     producer, consumer = (128, 184) if deep else (224, 232)
     lds = (142, 144, 150, 149) if deep else (242, 244, 247, 249)
-    return (*lds, *range(producer, producer + strips), *range(consumer, consumer + 8))
+    count = 4 if plan.algorithm == _Algorithm.WS_PANEL and plan.bm == 64 else 8
+    return (
+        *lds,
+        *range(producer, producer + strips),
+        *range(consumer, consumer + count),
+    )
 
 
 def _lds_read128(dest, addr, offset=0, explicit_zero=False):
@@ -693,12 +907,13 @@ def _emit_direct_to_lds(first, descriptor, strips, m0_base=60, flags=""):
         yield f"buffer_load_dwordx4 v{first + strip}, s[{descriptor}:{descriptor + 3}], 0 offen{flags} lds"
 
 
-def _panel_prefetch(bn, bk, k, waves, accumulators):
+def _panel_prefetch(plan, bk, k, accumulators, parts=4):
     # With aligned K, only the live descriptors are needed. B is bounded
     # in bytes (including the last N tile), A in rows plus a stride residual.
     deep = bk == 256
-    stride = _descriptor_stride(k)
-    strips = bk * bn // 4096
+    waves = plan.consumers
+    stride = plan.descriptor_stride(k)
+    strips = plan.strips
     m0_base = 100 if deep else 60
     first = 128 if deep else 224
     index = 184 if deep else 232
@@ -723,25 +938,22 @@ s_cbranch_scc1 .Lpanel_compute${{:uid}}
 .Lpanel_compute${{:uid}}:
 @setup_output_descriptors
 @zero_vgprs {accumulators}
-@indexed_panel {96 if deep else 192} {index} 12
+@indexed_panel {96 if deep else 192} {index} 12 {parts}
 @ws_ready 12 50
 s_and_b32 s64, {waves - 1}, s73
 s_cmp_ge_u32 s64, {waves // 2}
 """
 
 
-_K09_PIPELINE = (
-    _panel_prefetch(192, 128, 5120, 8, 96)
-    + """
-@ws_phases 9 .Lk09_even${:uid} .Lk09_odd${:uid} .Lout${:uid}
+_WS_RECT_LARGE_PIPELINE = """
+@ws_phases .Lws_rect_large_even${:uid} .Lws_rect_large_odd${:uid} .Lout${:uid}
 """
-)
 
 
 # ---- Small M and workgroup-local reductions ----
 
 
-# K16 and K17 split K across four waves for 16x32 and 32x32 output tiles.
+# LOCAL_SPLIT_K splits K across four waves for 16x32 and 32x32 output tiles.
 def _split_inputs(block_n):
     # One M tile. Both linear byte ranges fit in 32 bits, including the
     # 16-byte descriptor bias. Keep the true N extent on the last tile.
@@ -757,6 +969,54 @@ def _split_inputs(block_n):
         "s_mov_b32 s15, 0x20000",
         "s_mov_b32 s7, 0x100",
     ]
+
+
+def _local_split_index_program(m, plan):
+    # Reuse the local split scalar and register ABI with four output fragments.
+    # Five K256 tiles. Four waves split each tile into K64 slices.
+    # Each 20 KiB slot contains four B panels and a zero-padded A panel.
+    code = _scalar_initialization(m, 4096, 1280, plan, False)
+    code.extend(
+        (
+            "s_waitcnt lgkmcnt(0)",
+            *_split_inputs(64),
+            "v_lshrrev_b32_e32 v16, 6, v88",
+            "v_readfirstlane_b32 s96, v16",
+            "v_lshlrev_b32_e32 v48, 4, v88",
+            "v_readfirstlane_b32 s100, v48",
+            "s_lshl_b32 s64, s96, 16",
+            "s_or_b32 s100, s100, s64",
+        )
+    )
+    for i in range(1, 4):
+        code.append(f"v_add_u32_e32 v{50+i}, {16*1280*i}, v50")
+
+    def stage(tile):
+        for i in range(5):
+            desc, reg = (8, 50 + i) if i < 4 else (12, 50)
+            offset = 20480 * (tile % 3) + 4096 * i
+            yield f"s_add_u32 m0, s100, {offset}"
+            yield f"buffer_load_dwordx4 v{reg}, s[{desc}:{desc+3}], 0 offen glc slc lds"
+        for desc in (8, 12):
+            yield from _ws_advance(desc, 7, bounded=True)
+
+    for tile in range(3):
+        code.extend(stage(tile))
+    code.extend(_expand_asm_schedule("@zero_vgprs 16"))
+    for tile in range(5):
+        # Leave two younger slots in flight until the drain.
+        code.extend((f"s_waitcnt vmcnt({5*min(4-tile,2)})", "s_barrier"))
+        for i in range(5):
+            code.append(_lds_read128(16 + 4 * i, 86, 20480 * (tile % 3) + 4096 * i))
+        code.append("s_waitcnt lgkmcnt(0)")
+        if tile < 2:
+            code.append("s_barrier")
+            code.extend(stage(tile + 3))
+        for step in (0, 2):
+            code.extend(_wo_b_emit_dot(f"@dot 4 0 {16+step} {32+step} 4 4 0"))
+    # Same four-fragment reduction and accumulator ABI as LOCAL_SPLIT.
+    code.extend(_small_m_asm_epilogue(32, 88))
+    return _build_asm_constraints(code, plan, False)
 
 
 def _split_lds_read(panels, stage):
@@ -775,7 +1035,7 @@ def _small_m_loop_back(label, step, remaining):
 
 
 def _small_m_ring(panels, phase_wave=None):
-    # K16/K17 split K across waves. K25 assigns waves to output panels,
+    # LOCAL_SPLIT_SMALL/LOCAL_SPLIT split K across waves. DIRECT_SMALL assigns waves to output panels,
     # with eight LDS reads but only four global loads per slot.
     split = phase_wave is not None
     reads = 2 + panels if split else 8
@@ -784,10 +1044,12 @@ def _small_m_ring(panels, phase_wave=None):
     def stage(slot):
         if split:
             return (f"@split_stage {panels} {slot}", "@update_a_and_b_extents")
-        return (f"@k25_stage {slot}",)
+        return (f"@direct_small_stage {slot}",)
 
     def read(slot):
-        return _split_lds_read(panels, slot) if split else (f"@k25_read {slot}",)
+        return (
+            _split_lds_read(panels, slot) if split else (f"@direct_small_read {slot}",)
+        )
 
     def cycle(drain=False, early=False):
         for slot in range(4):
@@ -802,7 +1064,9 @@ def _small_m_ring(panels, phase_wave=None):
             if split:
                 dot = f"@split_dot {panels} {16 + 4 * (slot % 2)}"
             else:
-                dot = "@k25_dot 36 68" if slot % 2 else "@k25_dot 12 60"
+                dot = (
+                    "@direct_small_dot 36 68" if slot % 2 else "@direct_small_dot 12 60"
+                )
             if not early:
                 yield dot
             if not drain or slot < 2:
@@ -823,7 +1087,7 @@ def _small_m_ring(panels, phase_wave=None):
     if split:
         yield f"s_cmp_lt_u32 s{phase_wave}, 2"
         yield "s_cbranch_scc1 .Lsplit_early${:uid}"
-    labels = (".Lsplit_late", ".Lsplit_early") if split else (".Lk25_loop",)
+    labels = (".Lsplit_late", ".Lsplit_early") if split else (".Ldirect_small_loop",)
     for early, name in enumerate(labels):
         label = name + "${:uid}"
         yield label + ":"
@@ -837,7 +1101,7 @@ def _small_m_ring(panels, phase_wave=None):
 
 
 def _split_32_schedule(panels):
-    # K16/K17 use K=5120. Prime four slots, then process four groups
+    # LOCAL_SPLIT_SMALL/LOCAL_SPLIT use K=5120. Prime four slots, then process four groups
     # of four K tiles. Both paths finish at slot zero with four tiles left.
     tid, wave, base = (88, 96, 100) if panels == 1 else (88, 100, 93)
     code = """
@@ -865,10 +1129,6 @@ v_mov_b32_e32 v52, v50
     code.extend(_small_m_ring(panels, wave))
     code.append("@reduce")
     return "\n".join(code)
-
-
-_K16_PIPELINE = _split_32_schedule(1)
-_K17_PIPELINE = _split_32_schedule(2)
 
 
 def _publish_partials(addr, fragments):
@@ -911,9 +1171,9 @@ def _small_m_asm_epilogue(block_m, workitem):
     return code + [f"{done}:"]
 
 
-# K24 uses four K waves and three output waves, one per 32 columns.
-def _k24_schedule():
-    # K24 stages six B panels and one A panel through VGPRs. Preserve
+# LOCAL_SPLIT_WIDE uses four K waves and three output waves, one per 32 columns.
+def _local_split_wide_schedule():
+    # LOCAL_SPLIT_WIDE stages six B panels and one A panel through VGPRs. Preserve
     # the interleaved wait/write/refill order in the two-slot pipeline.
     code = """
 s_waitcnt lgkmcnt(0)
@@ -953,7 +1213,9 @@ s_setprio 0
     code.extend(stores)
     code.extend(toggle[:2])
     code.extend(loads)
-    code.extend(("s_waitcnt lgkmcnt(0)", "s_barrier", ".Lk24_next${:uid}:"))
+    code.extend(
+        ("s_waitcnt lgkmcnt(0)", "s_barrier", ".Llocal_split_wide_next${:uid}:")
+    )
     for refill in (True, False):
         code.extend(read)
         code.append("@update_a_and_b_extents")
@@ -966,25 +1228,22 @@ s_setprio 0
         code.extend(("s_waitcnt lgkmcnt(0)", "s_barrier"))
         code.extend(dot)
         if refill:
-            code.extend(_small_m_loop_back(".Lk24_next${:uid}", 1, 2))
+            code.extend(_small_m_loop_back(".Llocal_split_wide_next${:uid}", 1, 2))
     code.extend(read)
     code.append("s_waitcnt lgkmcnt(0)")
     code.extend(dot)
-    code.extend(
-        """
+    code.extend("""
 v_lshrrev_b32_e32 v88, 6, v94
 s_mov_b32 s76, 0x600
 v_mul_lo_u32 v88, s76, v88
 v_and_b32_e32 v89, 63, v94
 v_lshlrev_b32_e32 v89, 2, v89
 v_add_lshl_u32 v95, v89, v88, 2
-""".strip().splitlines()
-    )
+""".strip().splitlines())
     code.extend(_publish_partials(95, 6))
-    code.extend(
-        """
+    code.extend("""
 s_cmp_eq_u32 s94, 3
-s_cbranch_scc1 .Lk24_done${:uid}
+s_cbranch_scc1 .Llocal_split_wide_done${:uid}
 v_lshrrev_b32_e32 v88, 6, v94
 v_lshlrev_b32_e32 v88, 9, v88
 v_and_b32_e32 v89, 63, v94
@@ -996,18 +1255,17 @@ s_waitcnt lgkmcnt(0)
 @read_lds128 4 64 96 1024 6144
 s_waitcnt lgkmcnt(0)
 @split_sum 4
-.Lk24_done${:uid}:
-""".strip().splitlines()
-    )
+.Llocal_split_wide_done${:uid}:
+""".strip().splitlines())
     return "\n".join(code)
 
 
-_K24_PIPELINE = _k24_schedule()
+_LOCAL_SPLIT_WIDE_PIPELINE = _local_split_wide_schedule()
 
 
-# K25 uses four 16 KiB slots for 64 complete K tiles. Each slot has
+# DIRECT_SMALL uses four 16 KiB slots for 64 complete K tiles. Each slot has
 # three B panels followed by A. The final N tile has one valid panel.
-_K25_PIPELINE = """
+_DIRECT_SMALL_PIPELINE = """
 s_mov_b32 m0, 0x10000
 s_waitcnt lgkmcnt(0)
 v_readfirstlane_b32 s95, v0
@@ -1026,13 +1284,11 @@ s_mov_b32 s15, 0x20000
 s_mov_b32 s7, 0x80
 s_add_u32 s96, s95, 0x3000
 s_mov_b32 s5, 64
-""" + "\n".join(
-    _small_m_ring(3)
-)
+""" + "\n".join(_small_m_ring(3))
 
 
-def _k25_stage(slot):
-    yield from _expand_asm_schedule(f"@stage_k25 {slot * 16384}")
+def _direct_small_stage(slot):
+    yield from _expand_asm_schedule(f"@stage_direct_small {slot * 16384}")
     # B bounds count indexed rows. A bounds count bytes remaining.
     for reg in (8, 12):
         yield f"s_add_u32 s{reg}, s{reg}, s7"
@@ -1040,7 +1296,7 @@ def _k25_stage(slot):
     yield "s_sub_u32 s14, s14, s7"
 
 
-def _k25_read(slot):
+def _direct_small_read(slot):
     for half in range(2):
         offset = 16384 * slot + 64 * half
         first = 12 + 24 * (slot % 2) + 12 * half
@@ -1053,36 +1309,36 @@ def _k25_read(slot):
 
 # ---- Panel and projection schedules ----
 
-# K23 is only dispatched for K=8192, with no partial K tile.
-_K23_PIPELINE = (
-    _panel_prefetch(96, 256, 8192, 8, 24)
-    + """
-@ws_phases 23 .Lk23_phase0${:uid} .Lk23_phase1${:uid} .Lk23_store${:uid}
-.Lk23_store${:uid}:
-@write23
+# WS_DEEP_NARROW uses complete K tiles and a bounded N tail.
+_WS_DEEP_NARROW_PHASES = """
+@ws_phases .Lws_deep_narrow_phase0${:uid} .Lws_deep_narrow_phase1${:uid} .Lws_deep_narrow_store${:uid}
+.Lws_deep_narrow_store${:uid}:
+@write_deep
 """
-)
 
 
-_K07_PIPELINE = (
-    _panel_prefetch(192, 128, 8192, 4, 96)
-    + """
-@ws_phases 7 .Lk07_even${:uid} .Lk07_odd${:uid} .Lk07_store${:uid}
-.Lk07_store${:uid}:
-@write07
+_WS_RECT_PIPELINE = """
+@ws_phases .Lws_rect_even${:uid} .Lws_rect_odd${:uid} .Lws_rect_store${:uid}
+.Lws_rect_store${:uid}:
+@write_rect
 """
-)
 
 
-def _panel_scale_loads(n, block_n, *, k23):
+def _panel_scale_loads(n, block_n, *, ws_deep_narrow, tail_m=0):
     # Each column scale covers a 16-column group for this lane.
-    if k23:
+    if ws_deep_narrow:
         rows, row_base, col_base, addr = 4, 104, 108, 232
         wait, target = "2", "2f"
     else:
         rows, row_base, col_base, addr = 8, 108, 96, 250
-        wait = target = ".Lk07_wait_scales${:uid}"
+        wait = target = ".Lws_rect_wait_scales${:uid}"
+    if tail_m:
+        yield "s_mov_b64 s[12:13], s[94:95]"
+        yield f"s_mov_b32 s14, {4 * tail_m}"
     for row in range(rows):
+        if tail_m:
+            yield f"buffer_load_dword v{row_base + row}, v{addr + 1}, s[12:15], 0 offen offset:{16 * row}"
+            continue
         yield f"global_load_dword v{row_base + row}, v{addr + 1}, s[94:95] offset:{16 * row}"
     tail_groups = (n % block_n or block_n) // 16
     for col in range(block_n // 16):
@@ -1094,29 +1350,23 @@ def _panel_scale_loads(n, block_n, *, k23):
     yield "s_waitcnt vmcnt(0)"
 
 
-_K10_PIPELINE = (
-    _panel_prefetch(256, 128, 5120, 4, 128)
-    + """
-@ws_phases 10 .Lk10_even${:uid} .Lk10_odd${:uid} .Lk10_store${:uid}
-.Lk10_store${:uid}:
+_WS_PANEL_PHASES = """
+@ws_phases .Lws_panel_even${:uid} .Lws_panel_odd${:uid} .Lws_panel_store${:uid}
+.Lws_panel_store${:uid}:
 @projection_scale_load
 """
-)
 
 
-_K05_PIPELINE = (
-    _panel_prefetch(128, 256, 5120, 4, 32)
-    + """
-@ws_phases 5 .Lk05_even${:uid} .Lk05_odd${:uid} .Lk05_store${:uid}
-.Lk05_store${:uid}:
+_WS_DEEP_PHASES = """
+@ws_phases .Lws_deep_even${:uid} .Lws_deep_odd${:uid} .Lws_deep_store${:uid}
+.Lws_deep_store${:uid}:
 @projection_scale_load
 """
-)
 
 
-# K22 and K04 target aligned 1792x5120 projections. Both have a four-slot
-# LDS ring and two register banks. K22 uses a linear B descriptor, while
-# K04 uses indexed addressing on both operands.
+# DIRECT_LINEAR and DIRECT_INDEXED target aligned 1792x5120 projections. Both have a four-slot
+# LDS ring and two register banks. DIRECT_LINEAR uses a linear B descriptor, while
+# DIRECT_INDEXED uses indexed addressing on both operands.
 def _projection_ring(wide):
     bk = 64 if wide else 128
     banks = ((64, 80), (128, 144)) if wide else ((16, 80), (102, 118))
@@ -1124,7 +1374,7 @@ def _projection_ring(wide):
     def stage(slot):
         offset = slot * 16384
         if wide:
-            yield f"@stage_k04 {offset}"
+            yield f"@stage_direct_indexed {offset}"
         else:
             for base, src, desc, mode in (
                 (60, "70", 8, ""),
@@ -1135,12 +1385,12 @@ def _projection_ring(wide):
                 yield f"s_add_u32 m0, s{base}, {hex(offset) if offset else 0}"
                 yield f"buffer_load_dwordx4 v{src}, s[{desc}:{desc + 3}], 0 {mode}offen glc slc lds"
         if wide:
-            # K04 uses indexed descriptors. Advancing K never changes the row limits.
+            # DIRECT_INDEXED uses indexed descriptors. Advancing K never changes the row limits.
             for ptr in (8, 12):
                 yield f"s_add_u32 s{ptr}, s{ptr}, 64"
                 yield f"s_addc_u32 s{ptr + 1}, s{ptr + 1}, 0"
         else:
-            # Only K22 B is byte-addressed. Its limit shrinks by BK bytes.
+            # Only DIRECT_LINEAR B is byte-addressed. Its limit shrinks by BK bytes.
             for ptr in (8, 12):
                 yield f"s_add_u32 s{ptr}, s{ptr}, 128"
                 yield f"s_addc_u32 s{ptr + 1}, s{ptr + 1}, 0"
@@ -1150,7 +1400,7 @@ def _projection_ring(wide):
         a, b = banks[slot % 2]
         offset = slot * 16384
         if wide:
-            yield f"@read_k04_tile {a} 108 109 126 127 {offset}"
+            yield f"@read_direct_indexed_tile {a} 108 109 126 127 {offset}"
             return
         for half in range(2):
             for base, addr, shift in ((a, 64, 65), (b, 67, 68)):
@@ -1162,7 +1412,7 @@ def _projection_ring(wide):
     def consume(slot):
         a, b = banks[slot % 2]
         if wide:
-            yield f"@k04_mmac_burst {a} {b} {a + 2} {b + 2}"
+            yield f"@direct_indexed_mmac_burst {a} {b} {a + 2} {b + 2}"
         else:
             yield f"@dot_2x2 {a} {b} 1"
             yield "s_setprio 0"
@@ -1201,20 +1451,24 @@ def _projection_ring(wide):
             yield "s_barrier"
 
 
-def _packed_scales(family):
+def _packed_scales(plan):
     # (column VGPR, row VGPR, product scratch, columns, rows) per lane.
-    col, row, tmp, cols, rows = {
-        22: (84, 92, 110, 4, 16),  # K04
-        17: (34, 38, 46, 2, 8),  # K22
-        16: (208, 224, 228, 8, 4),  # K05
-        15: (136, 168, 180, 16, 8),  # K10
-    }[family]
-    square = family in (_Family.K22, _Family.K04)
-    col_addr, row_addr = (162, 161) if square else (253, 252)
+    direct_pair = plan.algorithm == _Algorithm.DIRECT_LDS
+    if direct_pair:
+        col, row, tmp, cols, rows = {
+            64: (34, 38, 46, 2, 8),
+            128: (84, 92, 110, 4, 16),
+            192: (176, 184, 208, 4, 24),
+        }[plan.bm]
+    elif plan.packed_deep:
+        col, row, tmp, cols, rows = 208, 224, 228, 8, 4
+    else:
+        col, row, tmp, cols, rows = 136, 168, 180, 16, plan.bm // 16
+    col_addr, row_addr = (162, 161) if direct_pair else (253, 252)
     for j in range(cols):
-        if square:
+        if direct_pair:
             offset = 256 * (j // 2) + 64 * (j % 2)
-        elif family == _Family.K05:
+        elif plan.packed_deep:
             offset = 64 * j
         else:
             offset = 512 * (j // 8) + 4 * (j % 8)
@@ -1244,8 +1498,69 @@ def _packed_scales(family):
 
 # The LDS skew wraps at lane%16 + lane//16 >= 16 or >= 12
 # for the two shifted loads, gated by the corresponding wave coordinate.
-def _projection_schedule(wide):
-    # K04 indexes both panels by row. K22 advances a byte-addressed B.
+def _dd_ring():
+    # Three 20 KiB slots each hold 128 B rows and 192 A rows of 64 bytes.
+    # The 256 lanes move two B and three A vectors per step. v138/139
+    # already include the 8 KiB displacement of A. Two register banks
+    # and three LDS slots repeat every six steps (80 = 13 * 6 + 2).
+    def stage(i):
+        for base, ptr, count in [(70, 8, 2), (71, 12, 3)]:
+            yield f"s_add_u32 m0, s{base}, {(i%3)*20480}"
+            for j in range(count):
+                if j:
+                    yield "s_add_u32 m0, m0, 0x1000"
+                yield f"buffer_load_dwordx4 v[{164+j*2}:{165+j*2}], s[{ptr}:{ptr+3}], 0 idxen offen lds"
+            yield f"s_add_u32 s{ptr}, s{ptr}, 64"
+            yield f"s_addc_u32 s{ptr+1}, s{ptr+1}, 0"
+
+    def read(i):
+        base = 96 if i % 2 == 0 else 176
+        for j in range(10):
+            idx = (136 if j < 4 else 138) + (j % 2)
+            yield _lds_read128(
+                base + 4 * j,
+                idx,
+                (i % 3) * 20480 + ((j if j < 4 else j - 4) // 2) * 4096 + (j % 2) * 256,
+            )
+
+    def dot(i):
+        base = 96 if i % 2 == 0 else 176
+        yield f"@mmac {base} {base+16} 0 1"
+        yield "s_setprio 1"
+        yield f"@mmac {base} {base+16} 1 23"
+        yield f"@mmac {base+2} {base+18} 0 24"
+        yield "s_setprio 0"
+
+    yield from stage(0)
+    yield from stage(1)
+    yield "@setup_output_descriptors"
+    yield "@zero_vgprs 96"
+    yield "s_mov_b32 s5, 13"
+    yield "s_waitcnt vmcnt(5)"
+    yield "s_barrier"
+    yield from read(0)
+    yield ".Lddloop${:uid}:"
+    for i in range(6):
+        yield from stage(i + 2)
+        yield "s_waitcnt vmcnt(5)"
+        yield "s_barrier"
+        yield from read(i + 1)
+        yield "s_waitcnt lgkmcnt(10)"
+        yield from dot(i)
+    yield "s_sub_u32 s5, s5, 1"
+    yield "s_cmp_eq_i32 s5, 0"
+    yield "s_cbranch_scc0 .Lddloop${:uid}"
+    yield "s_waitcnt vmcnt(0)"
+    yield "s_barrier"
+    yield from read(1)
+    yield "s_waitcnt lgkmcnt(10)"
+    yield from dot(0)
+    yield "s_waitcnt lgkmcnt(0)"
+    yield from dot(1)
+
+
+def _projection_schedule(wide, direct_large=False):
+    # DIRECT_INDEXED indexes both panels by row. DIRECT_LINEAR advances a byte-addressed B.
     code = [
         "s_mov_b32 m0, 0x10000",
         "v_readfirstlane_b32 s73, v0",
@@ -1271,7 +1586,7 @@ def _projection_schedule(wide):
             "s_add_u32 s61, s60, 0x2000",
             "s_add_u32 s71, s61, 0x41000",
         ]
-    code.extend(_projection_ring(wide))
+    code.extend(_dd_ring() if direct_large else _projection_ring(wide))
     if not wide:
         code.append("s_barrier")
     code.append("@projection_scale_load")
@@ -1280,7 +1595,7 @@ def _projection_schedule(wide):
     return "\n".join(code)
 
 
-_K22_PIPELINE = _projection_schedule(False)
+_DIRECT_LINEAR_PIPELINE = _projection_schedule(False)
 
 
 _ASSEMBLY_FRAGMENTS = {
@@ -1310,8 +1625,8 @@ s_mov_b32 s19, 0x20000
 }
 
 
-def _emit_indexed_panel(first, index, descriptor):
-    for part in range(4):
+def _emit_indexed_panel(first, index, descriptor, parts=4):
+    for part in range(parts):
         dest = _asm_vgprs(first + 4 * part, 4)
         addr = _asm_vgprs(index + 2 * part, 2)
         yield f"buffer_load_dwordx4 {dest}, {addr}, s[{descriptor}:{descriptor + 3}], 0 idxen offen"
@@ -1335,20 +1650,26 @@ def _ws_deep_dot(slot, burst, strips):
         yield f"@dot {strips} 0 {b} {a + delta} 4 4 0"
 
 
-def _ws_consume(kernel, barrier_first, repeat, done):
-    # Kernel numbers here identify the schedule, not the YAML FAMILY.
-    # K11-K14 use K13. K02 swaps the direct and shared operands.
-    assert kernel in (2, 5, 7, 9, 10, 13, 23)
-    swapped = kernel == 2
+def _ws_consume(plan, barrier_first, repeat, done):
+    swapped = plan.algorithm == _Algorithm.WS_TRANSPOSED
     desc, step = (8, 7) if swapped else (12, 50)
-    deep = kernel in (5, 23)
-    strips = 6 if kernel in (2, 7, 9, 23) else 8
+    deep = plan.algorithm == _Algorithm.WS_DEEP
+    strips = plan.strips
+    half_panel = plan.algorithm == _Algorithm.WS_PANEL and plan.bm == 64
+
     for slot in range(2):
         for burst in range(2):
             if deep:
                 yield from _ws_deep_reads(slot, burst, strips)
             else:
-                yield from _ws_panel_reads(slot, burst, 2 * strips, desc, kernel == 9)
+                yield from _ws_panel_reads(
+                    slot,
+                    burst,
+                    2 * strips,
+                    desc,
+                    plan.algorithm == _Algorithm.WS_RECT and plan.bm == 256,
+                    half_panel,
+                )
             if burst:
                 yield from _ws_advance(desc, step)
                 yield "s_cmp_le_i32 s5, 2"
@@ -1360,7 +1681,13 @@ def _ws_consume(kernel, barrier_first, repeat, done):
             if deep:
                 yield from _ws_deep_dot(slot, burst, strips)
             else:
-                yield from _ws_panel_dot(slot, burst, 2 * strips, swapped)
+                yield from _ws_panel_dot(
+                    slot,
+                    burst,
+                    2 * strips,
+                    swapped,
+                    1 if half_panel else 2,
+                )
             yield "s_setprio 0"
             if not barrier_first:
                 yield "s_barrier"
@@ -1373,7 +1700,7 @@ def _ws_consume(kernel, barrier_first, repeat, done):
 # ---- Expand schedule directives into AMDGCN ----
 
 
-def _expand_asm_schedule(schedule):
+def _expand_asm_schedule(schedule, plan=None):
     """Expand repeated MMAC, LDS, and writeback operations in schedule order.
 
     These are host-side emitters. The compiler sees the same unrolled AMDGCN
@@ -1385,11 +1712,11 @@ def _expand_asm_schedule(schedule):
         directive, _, args = line.partition(" ")
         if directive in _ASSEMBLY_FRAGMENTS:
             yield from _ASSEMBLY_FRAGMENTS[directive]
-        elif directive == "@k25_stage":
-            yield from _k25_stage(int(args))
-        elif directive == "@k25_read":
-            yield from _k25_read(int(args))
-        elif directive == "@k25_dot":
+        elif directive == "@direct_small_stage":
+            yield from _direct_small_stage(int(args))
+        elif directive == "@direct_small_read":
+            yield from _direct_small_read(int(args))
+        elif directive == "@direct_small_dot":
             # Three column fragments, each consuming four successive K fragments.
             a_reg, b_reg = map(int, args.split())
             for k_part in range(4):
@@ -1433,17 +1760,19 @@ def _expand_asm_schedule(schedule):
             yield "s_barrier"
             yield from _ws_advance(*map(int, args.split()))
         elif directive == "@ws_phases":
-            tag, even, odd, done = args.split()
-            kernel = int(tag)
+            even, odd, done = args.split()
             yield f"s_cbranch_scc1 {odd}"
             for phase, repeat in enumerate((even, odd)):
                 yield f"{repeat}:"
-                for inst in _ws_consume(kernel, phase == 1, repeat, done):
+                for inst in _ws_consume(plan, phase == 1, repeat, done):
                     yield from _expand_asm_schedule(inst)
-                # K07/K23 retain their explicit odd-phase exit branch.
-                if not phase or kernel in (7, 23):
+                if (
+                    not phase
+                    or plan.narrow_deep
+                    or (plan.algorithm == _Algorithm.WS_RECT and plan.bm == 128)
+                ):
                     yield f"s_branch {done}"
-        elif directive == "@k04_mmac_burst":
+        elif directive == "@direct_indexed_mmac_burst":
             a, b, a_next, b_next = map(int, args.split())
             yield f"@mmac {a} {b} 0 1"
             yield "s_setprio 1"
@@ -1483,10 +1812,10 @@ def _expand_asm_schedule(schedule):
             count, dest, addr, offset, stride = map(int, args.split())
             for i in range(count):
                 yield _lds_read128(dest + 4 * i, addr, offset + i * stride)
-        elif directive in ("@stage_k04", "@stage_k25"):
+        elif directive in ("@stage_direct_indexed", "@stage_direct_small"):
             offset = int(args)
             immediate = f"{offset:#x}" if offset else "0"
-            if directive == "@stage_k04":
+            if directive == "@stage_direct_indexed":
                 operands = ((70, 8, 164, 2, True), (71, 12, 164, 2, True))
             else:
                 operands = ((95, 8, 94, 3, True), (96, 12, 120, 1, False))
@@ -1499,7 +1828,7 @@ def _expand_asm_schedule(schedule):
                     addr = _asm_vgprs(first + 2 * i, 2) if indexed else f"v{first}"
                     idxen = "idxen " if indexed else ""
                     yield f"buffer_load_dwordx4 {addr}, {rsrc}, 0 {idxen}offen glc slc lds"
-        elif directive == "@read_k04_tile":
+        elif directive == "@read_direct_indexed_tile":
             dest, base_a, odd_a, base_b, odd_b, tile_offset = map(int, args.split())
             # Each operand repeats the same 2x2 offsets within its LDS panel.
             for even, odd in ((base_a, odd_a), (base_b, odd_b)):
@@ -1516,7 +1845,8 @@ def _expand_asm_schedule(schedule):
             yield line
 
 
-_K04_PIPELINE = _projection_schedule(True)
+_DIRECT_INDEXED_PIPELINE = _projection_schedule(True)
+_DIRECT_LARGE_PIPELINE = _projection_schedule(True, direct_large=True)
 
 
 def _asm_vgprs(start, width):
@@ -1535,11 +1865,11 @@ def _wo_b_emit_dot(line):
         yield f"v_mmac_f32_16x16x32_fp8_fp8 {dest}, {left}, {right}, {dest}"
 
 
-def _ws_panel_dot(slot, burst, fragments, swapped):
+def _ws_panel_dot(slot, burst, fragments, swapped, rows):
     # Two K32 steps use the same accumulator grid and adjacent VGPR pairs.
     base = 192 + 16 * slot + 4 * burst
     for step in range(2):
-        for tile in range(2 * fragments):
+        for tile in range(rows * fragments):
             row, col = divmod(tile, fragments)
             acc = _asm_vgprs(4 * tile, 4)
             shared = _asm_vgprs(128 + 4 * col + 2 * step, 2)
@@ -1560,12 +1890,12 @@ def _ws_read(index, fragments=16, explicit_zero=False):
     return _lds_read128(128 + 4 * frag, addr, offset, explicit_zero)
 
 
-def _ws_panel_reads(slot, half, fragments, desc, explicit_zero=False):
+def _ws_panel_reads(slot, half, fragments, desc, explicit_zero, narrow):
     # The second half overlaps the next panel load with the remaining reads.
     start = (2 * slot + half) * fragments
     for frag in range(fragments):
         if half and frag == fragments // 2:
-            yield f"@indexed_panel {208 - 16 * slot} 232 {desc}"
+            yield f"@indexed_panel {208 - 16 * slot} 232 {desc} {2 if narrow else 4}"
         yield _ws_read(start + frag, fragments, explicit_zero)
 
 
@@ -1574,7 +1904,7 @@ def _bounded_row_scales(ptr):
     return (f"s_mov_b64 s[12:13], s[{ptr}:{ptr + 1}]", "s_lshl_b32 s14, s47, 2")
 
 
-def _k02_epilogue():
+def _ws_transposed_epilogue():
     code = [
         ".Lout${:uid}:",
         "global_load_dword v136, v250, s[96:97]",
@@ -1589,7 +1919,7 @@ def _k02_epilogue():
     return "\n".join(code)
 
 
-def _k09_epilogue():
+def _ws_rect_large_epilogue():
     code = [".Lout${:uid}:"]
     for q in range(12):
         code.append(f"global_load_dword v{136+q}, v250, s[96:97] offset:{64*q}")
@@ -1602,7 +1932,7 @@ def _k09_epilogue():
 def _asm_epilogue(block_m, writeback_flags, compiler_store=False):
     code = [".Lout${:uid}:"]
     if block_m == 192:
-        # All K12 live waves own complete 32-row tiles.
+        # All WS_WIDE_PARTIAL live waves own complete 32-row tiles.
         code += [
             "s_mul_i32 s61, s3, 192",
             "s_lshl_b32 s60, s73, 5",
@@ -1653,7 +1983,7 @@ def _asm_epilogue(block_m, writeback_flags, compiler_store=False):
                 code.append(
                     f"v_lshl_or_b32 v{168 + j}, v{161 + j * 2}, 16, v{160 + j * 2}"
                 )
-            # K13 uses the cache flags from the aligned hipBLASLt writeback.
+            # WS_SQUARE uses the cache flags from the aligned hipBLASLt writeback.
             flags = " glc slc" if writeback_flags and (t, h) != (5, 0) else ""
             code.append(
                 f"buffer_store_dwordx4 v[168:171], v252, s[16:19], 0 offen offset:{h * 256}{flags}"
@@ -1664,7 +1994,7 @@ def _asm_epilogue(block_m, writeback_flags, compiler_store=False):
     return "\n".join(code)
 
 
-def _k04_emit_run(line):
+def _direct_indexed_emit_run(line):
     directive, *args = line.split()
     *bases, first, count = map(int, args)
     assert directive == "@mmac"
@@ -1683,82 +2013,97 @@ def _k04_emit_run(line):
 
 
 @lru_cache(maxsize=18)
-def _asm_program(m, n, k, family, writeback_flags=False, compiler_store=False):
-    """Build one complete program with matching inline assembly constraints."""
-    block_m, block_n, _ = _SPECS[family].tile
-    if compiler_store and family == _Family.K12 and m % 32:
-        raise ValueError("K12 vector stores require complete 32-row waves")
-    if family == _Family.K25 and (m not in (24, 32) or (n, k) != (5120, 8192)):
-        raise ValueError("K25 requires M=24/32, N=5120 and K=8192")
-    if family == _Family.K23 and k % 256:
-        raise ValueError("K23 requires complete K tiles")
-    schedule = _select_schedule(k, family, block_m)
-    code = _scalar_initialization(m, n, k, family, compiler_store)
-    _expand_mainloop(code, schedule, family, block_m, block_n, n)
-    _append_epilogue(code, family, block_m, writeback_flags, compiler_store)
-    return _build_asm_constraints(code, family, block_m, compiler_store)
+def _asm_program(m, n, k, plan, writeback_flags=False):
+    """Build the program and its register constraints from the same tile plan."""
+    a, bm, bn, _ = plan
+    if not _shape_supported(plan, m, n, k):
+        raise ValueError("Unsupported FP8 assembly tile or tail")
+    if a == _Algorithm.LOCAL_SPLIT_K and bn == 64:
+        return _local_split_index_program(m, plan)
+    compiler_store = plan.compiler_store(m, n, k, writeback_flags)
+    schedule = _select_schedule(k, plan)
+    code = _scalar_initialization(m, n, k, plan, compiler_store)
+    bounded = m % bm and (
+        plan.short_outputs
+        or a == _Algorithm.WS_PANEL
+        or plan.narrow_deep
+        or (a == _Algorithm.WS_RECT and bm == 128)
+    )
+    if bounded:
+        code.append("s_mov_b32 s47, s14")
+    _expand_mainloop(code, schedule, plan, n, m)
+    if bounded:
+        code.append(f"s_mul_i32 s18, s47, {2*n}")
+    if a == _Algorithm.WS_TRANSPOSED:
+        code.append(_ws_transposed_epilogue())
+    elif a == _Algorithm.WS_RECT and bm == 256:
+        code.append(_ws_rect_large_epilogue())
+    elif a == _Algorithm.WS_WIDE:
+        cached = (bm == 256 and not plan.long_k) or writeback_flags
+        code.append(_asm_epilogue(bm, cached, compiler_store))
+    return _build_asm_constraints(code, plan, compiler_store)
 
 
-def _select_schedule(k, family, block_m):
-    # K11/K12 use the largest power-of-two stride up to K.
-    stride = _descriptor_stride(k, family)
-    schedule = {
-        _Family.K04: _K04_PIPELINE,
-        _Family.K10: _K10_PIPELINE,
-        _Family.K05: _K05_PIPELINE,
-        _Family.K22: _K22_PIPELINE,
-        _Family.K11: None,
-        _Family.K12: None,
-        _Family.K13: None,
-        _Family.K02: _K02_PIPELINE,
-        _Family.K09: _K09_PIPELINE,
-        _Family.K14: None,
-        _Family.K16: _K16_PIPELINE,
-        _Family.K17: _K17_PIPELINE,
-        _Family.K25: _K25_PIPELINE,
-        _Family.K23: _K23_PIPELINE,
-        _Family.K07: _K07_PIPELINE,
-        _Family.K24: _K24_PIPELINE,
-    }[family]
-    if schedule is None:
-        schedule = _wide_schedule(block_m, stride)
-    if family == _Family.K02:
-        # K02 uses the largest power-of-two descriptor stride up to K.
-        stride = _descriptor_stride(k)
+def _select_schedule(k, plan):
+    a, bm, bn, _ = plan
+    if a == _Algorithm.WS_PANEL:
+        return _panel_prefetch(plan, 128, k, bm, bm // 32) + _WS_PANEL_PHASES
+    if a == _Algorithm.WS_DEEP:
+        phases = _WS_DEEP_NARROW_PHASES if plan.narrow_deep else _WS_DEEP_PHASES
+        return _panel_prefetch(plan, 256, k, bn // 4) + phases
+    if a == _Algorithm.WS_WIDE:
+        return _wide_schedule(plan, plan.descriptor_stride(k))
+    if a == _Algorithm.WS_RECT:
+        phases = _WS_RECT_LARGE_PIPELINE if bm == 256 else _WS_RECT_PIPELINE
+        return _panel_prefetch(plan, 128, k, 96) + phases
+    if a == _Algorithm.DIRECT_LDS:
+        return {
+            64: _DIRECT_LINEAR_PIPELINE,
+            128: _DIRECT_INDEXED_PIPELINE,
+            192: _DIRECT_LARGE_PIPELINE,
+        }[bm]
+    if a == _Algorithm.LOCAL_SPLIT_K:
+        return _split_32_schedule(bm // 16)
+    if a == _Algorithm.DIRECT_LDS_SMALL_M:
+        return _DIRECT_SMALL_PIPELINE
+    if a == _Algorithm.LOCAL_SPLIT_K_WIDE:
+        return _LOCAL_SPLIT_WIDE_PIPELINE
+    if a == _Algorithm.WS_TRANSPOSED:
+        schedule = _WS_TRANSPOSED_PIPELINE
+        stride = plan.descriptor_stride(k)
         for key, value in (
             ("iterations", k // 128),
             ("stride_flags", hex(_stride_flags(stride))),
         ):
             schedule = schedule.replace(f"@{key}@", str(value))
 
-    return schedule
+        return schedule
+    raise ValueError(f"No assembly emitter for {plan}")
 
 
-def _scalar_initialization(m, n, k, family, compiler_store):
+def _scalar_initialization(m, n, k, plan, compiler_store):
     # Triton computes the tile bases and actual tail extents.
-    constants = {24: n * k, 26: m * k, 38: n, 42: k, 46: n, 47: m}
-    if family in _WIDE_FAMILIES:
+    a = plan.algorithm
+    constants = {}
+    if a == _Algorithm.WS_WIDE:
         constants = {5: k // 128, 7: 128, 11: 0x20000, 15: 0x20000, 50: 128}
         if not compiler_store:
             constants[46] = n
-        if not compiler_store or family == _Family.K12:
+        if not compiler_store or plan.bm == 192:
             constants[47] = m
-    elif family == _Family.K02:
+    elif a == _Algorithm.WS_TRANSPOSED:
         constants = {47: m}
-    elif family in (_Family.K09, _Family.K23, _Family.K07, _Family.K10, _Family.K05):
-        constants = {}
-    elif family == _Family.K25:
+    elif a == _Algorithm.DIRECT_LDS_SMALL_M:
         constants = {26: m * k, 46: n}
-    elif family in (_Family.K16, _Family.K17, _Family.K24):
+    elif plan.small_m:
         constants = {24: n * k, 26: m * k, 42: k}
-    elif family in (_Family.K22, _Family.K04):
-        constants = {}
     return [f"s_mov_b32 s{r}, 0x{v:x}" for r, v in constants.items()]
 
 
-def _expand_mainloop(code, schedule, family, block_m, block_n, n):
-    scale_base = 96 if family == _Family.K05 else 92
-    for line in _expand_asm_schedule(schedule):
+def _expand_mainloop(code, schedule, plan, n, m):
+    a, block_m, block_n, _ = plan
+    scale_base = 96 if plan.packed_deep else 92
+    for line in _expand_asm_schedule(schedule, plan):
         if line == "@scale_base":
             for desc, ptr, width in (
                 (8, scale_base, block_n),
@@ -1767,136 +2112,111 @@ def _expand_mainloop(code, schedule, family, block_m, block_n, n):
                 code.extend(
                     (
                         f"s_mov_b64 s[{desc}:{desc+1}], s[{ptr}:{ptr+1}]",
-                        f"s_mov_b32 s{desc+2}, {width*4}",
+                        (
+                            "s_lshl_b32 s14, s47, 2"
+                            if desc == 12 and m % block_m
+                            else f"s_mov_b32 s{desc+2}, {width*4}"
+                        ),
                     )
                 )
         elif line in ("@load_column_scale", "@load_row_scale"):
             column = line == "@load_column_scale"
-            addr = (
-                160
-                if family in (_Family.K22, _Family.K04)
-                else (250 if column else 251)
-            )
+            addr = 160 if a == _Algorithm.DIRECT_LDS else (250 if column else 251)
             desc = 8 if column else 12
             code.append(
                 f"buffer_load_dword v{addr}, s[{desc}:{desc+3}], 0 offen glc slc lds"
             )
         elif line == "@packed_scales":
-            code.extend(_packed_scales(family))
+            code.extend(_packed_scales(plan))
         elif not line.startswith("@"):
             code.append(line)
-        elif family == _Family.K04:
-            code.extend(_k04_emit_run(line))
+        elif a == _Algorithm.DIRECT_LDS and block_m >= 128:
+            code.extend(_direct_indexed_emit_run(line))
         elif line.startswith("@dot "):
             code.extend(_wo_b_emit_dot(line))
-        elif line in ("@write23", "@write07"):
-            code.extend(_panel_scale_loads(n, block_n, k23=line == "@write23"))
-        elif family in (_Family.K16, _Family.K17):
+        elif line in ("@write_deep", "@write_rect"):
+            code.extend(
+                _panel_scale_loads(
+                    n,
+                    block_n,
+                    ws_deep_narrow=line == "@write_deep",
+                    tail_m=m if m % block_m else 0,
+                )
+            )
+        elif a == _Algorithm.LOCAL_SPLIT_K:
             assert line == "@reduce"
             code.extend(_small_m_asm_epilogue(block_m, 88))
         else:
             raise ValueError(f"Unknown assembly directive: {line}")
 
 
-def _append_epilogue(code, family, block_m, writeback_flags, compiler_store):
-    if family == _Family.K02:
-        code.append(_k02_epilogue())
-    elif family == _Family.K09:
-        code.append(_k09_epilogue())
-    elif family not in (
-        _Family.K16,
-        _Family.K17,
-        _Family.K24,
-        _Family.K25,
-        _Family.K23,
-        _Family.K07,
-        _Family.K10,
-        _Family.K05,
-        _Family.K22,
-        _Family.K04,
-    ):
-        code.append(
-            _asm_epilogue(
-                block_m, family == _Family.K13 or writeback_flags, compiler_store
-            )
-        )
-
-
-def _build_asm_constraints(code, family, block_m, compiler_store):
-    """Tie the 15 scalar inputs to SGPR outputs, then append the per-lane ABI.
-
-    The returned register order must match the values tuple in the TLE
-    epilogue. Read-only address inputs must stay out of the clobber list.
-    """
-    scale_regs = (
-        (96, 97, 98, 99)
-        if family in (_Family.K02, _Family.K09, _Family.K24, _Family.K05)
-        else (92, 93, 94, 95)
-    )
-    vgpr_count = {13: 241, 16: 256, 17: 164, 22: 168}.get(
-        family,
-        (
-            256
-            if family
-            in (_Family.K16, _Family.K17, _Family.K24, _Family.K25, _Family.K23)
-            else 255
-        ),
-    )
-    if family in (_Family.K16, _Family.K17, _Family.K25):
+def _build_asm_constraints(code, plan, compiler_store):
+    """Tie the 15 scalar inputs to SGPR outputs, then append the per-lane ABI."""
+    a, block_m, block_n, _ = plan
+    large_rect = a == _Algorithm.WS_RECT and block_m == 256
+    direct = a == _Algorithm.DIRECT_LDS
+    ws = bool(plan.producers)
+    if a in (_Algorithm.LOCAL_SPLIT_K, _Algorithm.DIRECT_LDS_SMALL_M):
         scale_regs = (88, 89, 90, 91)
-    ws = family in (
-        _Family.K11,
-        _Family.K12,
-        _Family.K13,
-        _Family.K02,
-        _Family.K09,
-        _Family.K14,
-        _Family.K23,
-        _Family.K07,
-        _Family.K10,
-        _Family.K05,
-    )
-    descriptors = (
-        (10, 14, 8, 9, 12, 13)
-        if ws or family in (_Family.K22, _Family.K04)
-        else (30, 31, 32, 33, 34, 35)
-    )
+    elif (
+        a in (_Algorithm.WS_TRANSPOSED, _Algorithm.LOCAL_SPLIT_K_WIDE)
+        or large_rect
+        or plan.packed_deep
+    ):
+        scale_regs = (96, 97, 98, 99)
+    else:
+        scale_regs = (92, 93, 94, 95)
+    vgpr_count = 255
+    if direct:
+        vgpr_count = {64: 164, 128: 168, 192: 224}[block_m]
+    elif a == _Algorithm.WS_DEEP:
+        vgpr_count = 241 if plan.narrow_deep else 256
+    descriptors = (10, 14, 8, 9, 12, 13) if ws or direct else (30, 31, 32, 33, 34, 35)
     fixed = [0, 2, 3, 28, 29, *descriptors, *scale_regs]
     # Scalar operands 0..14 carry the fixed ABI, then each schedule
     # exports its live VGPRs and optional output descriptor.
-    returned = ()
+    offset_regs = scales = ()
     returned_sgprs = ()
     vector_inputs = []
     readonly = ()
-    if compiler_store and family in _WIDE_FAMILIES:
-        returned = (*range(128), 252, *range(136, 160))
-    elif family == _Family.K25:
+    if compiler_store and a == _Algorithm.WS_WIDE:
+        accumulators = 128
+        offset_regs = (252,)
+        scales = tuple(range(136, 160))
+    elif a == _Algorithm.DIRECT_LDS_SMALL_M:
         # One lane holds four rows for each of three columns. K is aligned.
-        returned = range(12)
+        accumulators = 12
         readonly = (104, 105, 107, 108, 94, 95, 120)
         vector_inputs = [f"{{v{r}}}" for r in readonly] + [str(len(fixed))]
         vgpr_count = 121
-    elif family == _Family.K23:
-        returned = (*range(24), 234, *range(108, 114), *range(104, 108))
+    elif plan.narrow_deep:
+        accumulators = 24
+        offset_regs = (234,)
+        scales = (*range(108, 114), *range(104, 108))
         returned_sgprs = (16, 17, 18, 19)
-    elif family in (_Family.K09, _Family.K07):
-        # K09 and K07 own the same 8x12 fragment with distinct scale registers.
-        returned = (
-            (*range(96), 252, *range(136, 148), *range(152, 160))
-            if family == _Family.K09
-            else (*range(96), 252, *range(96, 116))
+    elif a == _Algorithm.WS_RECT:
+        # WS_RECT_LARGE and WS_RECT own the same 8x12 fragment with distinct scale registers.
+        accumulators = 96
+        offset_regs = (252,)
+        scales = (
+            (*range(136, 148), *range(152, 160))
+            if large_rect
+            else tuple(range(96, 116))
         )
         returned_sgprs = (16, 17, 18, 19)
-    elif family in _SHORT_OUTPUTS:
-        count = _SHORT_OUTPUTS[family]
-        returned = (*range(count), 254 if family == _Family.K05 else 163)
-        if family in (_Family.K22, _Family.K04):
+    elif plan.short_outputs:
+        count = plan.short_outputs
+        accumulators = count
+        offset_regs = (254 if plan.packed_deep else 163,)
+        if direct:
             # LDS offsets, global panel offsets, then scale addresses.
             panel = (
                 (64, 65, 66, 67, 68, 69, 70, 140, 141)
-                if family == _Family.K22
+                if block_m == 64
                 else (108, 109, 126, 127, 164, 165, 166, 167)
             )
+            if block_m == 192:
+                panel = (136, 137, 138, 139, 164, 165, 166, 167, 168, 169)
             readonly = (*panel, 160, 161, 162)
             vector_inputs = [
                 str(len(fixed)),
@@ -1904,34 +2224,41 @@ def _build_asm_constraints(code, family, block_m, compiler_store):
                 str(len(fixed) + count),
             ]
         returned_sgprs = (16, 17, 18, 19)
-    elif family == _Family.K10:
-        returned = (*range(128), 254)
+    elif a == _Algorithm.WS_PANEL:
+        accumulators = block_m
+        offset_regs = (254,)
         returned_sgprs = (16, 17, 18, 19)
-    elif family == _Family.K02:
-        returned = (*range(96), 252, 136, 137, *range(144, 192))
-    elif family in (_Family.K16, _Family.K17, _Family.K24):
+    elif a == _Algorithm.WS_TRANSPOSED:
+        accumulators = 96
+        offset_regs = (252,)
+        scales = (136, 137, *range(144, 192))
+    elif plan.small_m:
         # The ABI returns four FP32 accumulators per 16×16 output fragment.
-        num_accumulators = block_m // 2
-        returned = range(num_accumulators)
-        vgpr_count = 97 if family == _Family.K24 else 90
-        if family == _Family.K24:
+        accumulators = 16 if block_n == 64 else block_m // 2
+        vgpr_count = 97 if a == _Algorithm.LOCAL_SPLIT_K_WIDE else 90
+        if a == _Algorithm.LOCAL_SPLIT_K_WIDE:
             readonly = (94, 54)
             vector_inputs = ["{v94}", "v", "v", "{v54}"]
         else:
             readonly = (88, 86, 50, 89)
             vector_inputs = [f"{{v{r}}}" for r in readonly]
+    elif ws:
+        # Assembly writeback keeps v0 and the offset tied to input operands.
+        accumulators, offset_regs = 1, (252,)
+    else:
+        raise ValueError(f"Unknown assembly ABI for {plan}")
+
+    returned = (*range(accumulators), *offset_regs, *scales)
     if ws:
-        readonly = _ws_inputs(family)
-        if not returned:
-            returned = (0, 252)
-        vector_inputs = ["15"] + [f"{{v{r}}}" for r in readonly]
-        if family in (_Family.K10, _Family.K05):
+        readonly = _ws_inputs(plan)
+        vector_inputs = [str(len(fixed))] + [f"{{v{r}}}" for r in readonly]
+        if a == _Algorithm.WS_PANEL or plan.packed_deep:
             readonly += (250, 251, 252, 253)
             vector_inputs[5:5] = [f"{{v{r}}}" for r in range(250, 254)] + [
                 str(len(fixed) + returned.index(254))
             ]
         else:
-            col = 232 if family == _Family.K23 else 250
+            col = 232 if plan.narrow_deep else 250
             readonly += (col, col + 1)
             vector_inputs += [
                 f"{{v{col}}}",
@@ -1970,7 +2297,16 @@ def _build_asm_constraints(code, family, block_m, compiler_store):
     if "%addr" in asm:
         first = 2 * len(fixed) + len(returned) + len(returned_sgprs)
         asm = re.sub(r"%addr(\d+)", lambda m: f"${first + int(m[1])}", asm)
-    return asm, ",".join(con)
+    # Each output group determines both the operand order and the TLE result types.
+    abi = (
+        len(fixed),
+        accumulators,
+        len(offset_regs),
+        len(scales),
+        len(returned_sgprs),
+        len(vector_inputs),
+    )
+    return asm, ",".join(con), abi
 
 
 # ---- FlagTree writeback and TLE kernel ----
@@ -1978,17 +2314,17 @@ def _build_asm_constraints(code, family, block_m, compiler_store):
 
 @triton.jit
 def _pack_output_vector(
-    values, row: tl.constexpr, half: tl.constexpr, scaled: tl.constexpr
+    values, scales, row: tl.constexpr, half: tl.constexpr, scaled: tl.constexpr
 ):
-    # Eight BF16 outputs per 16-byte store. K10 already applied both scales.
-    start: tl.constexpr = 15 + 64 * (row // 4) + row % 4 + 32 * half
+    # Eight BF16 outputs per 16-byte store. WS_PANEL already applied both scales.
+    start: tl.constexpr = 64 * (row // 4) + row % 4 + 32 * half
     packed = ()
     for pair in tl.static_range(4):
         low = values[start + 8 * pair]
         high = values[start + 8 * pair + 4]
         if not scaled:
-            low = low * (values[144 + 8 * half + 2 * pair] * values[160 + row])
-            high = high * (values[145 + 8 * half + 2 * pair] * values[160 + row])
+            low = low * (scales[8 * half + 2 * pair] * scales[16 + row])
+            high = high * (scales[1 + 8 * half + 2 * pair] * scales[16 + row])
         lo = low.to(tl.bfloat16).to(tl.uint16, bitcast=True).to(tl.uint32)
         hi = high.to(tl.bfloat16).to(tl.uint16, bitcast=True).to(tl.uint32)
         packed += (lo | (hi << 16),)
@@ -1997,40 +2333,27 @@ def _pack_output_vector(
 
 @triton.jit
 def _store_panel(
-    operands,
-    ASM: tl.constexpr,
-    CON: tl.constexpr,
+    values,
+    byte_offset,
+    scales,
+    descriptor,
     PANEL_N: tl.constexpr,
     PANEL_BN: tl.constexpr,
     pid_n,
 ):
     # The fixed VGPR tuple is [accumulators, byte offset, column
     # scales, row scales], followed by four descriptor SGPRs.
-    # K23 returns 4x6 values per lane, K07/K09 return 8x12. Each
+    # WS_DEEP_NARROW returns 4x6 values per lane, WS_RECT/WS_RECT_LARGE return 8x12. Each
     # fragment spans four rows and 16 lanes own adjacent columns.
     nr: tl.constexpr = 4 if PANEL_BN == 96 else 8
     nc: tl.constexpr = PANEL_BN // 16
-    end: tl.constexpr = 15 + nr * nc
-    desc: tl.constexpr = end + 1 + nc + nr
-    values = tl.inline_asm_elementwise(
-        ASM,
-        CON,
-        operands,
-        dtype=(tl.uint32,) * 15
-        + (tl.float32,) * (nr * nc)
-        + (tl.uint32,)
-        + (tl.float32,) * (nr + nc)
-        + (tl.uint32,) * 4,
-        is_pure=False,
-        pack=1,
-    )
     for row in tl.static_range(nr):
         for col in tl.static_range(nc):
-            scale = values[end + 1 + nc + row] * values[end + 1 + col]
-            value = (values[15 + 4 * nc * (row // 4) + 4 * col + row % 4] * scale).to(
+            scale = scales[nc + row] * scales[col]
+            value = (values[4 * nc * (row // 4) + 4 * col + row % 4] * scale).to(
                 tl.bfloat16
             )
-            offset = values[end] + 8 * PANEL_N * row
+            offset = byte_offset + 8 * PANEL_N * row
             # The last N tile skips entire groups of 16 columns.
             if PANEL_N % PANEL_BN and col >= (PANEL_N % PANEL_BN) // 16:
                 if pid_n < PANEL_N // PANEL_BN:
@@ -2041,7 +2364,7 @@ def _store_panel(
                             value.to(tl.uint16, bitcast=True).to(tl.uint32),
                             offset + 32 * col,
                         )
-                        + values[desc : desc + 4],
+                        + descriptor,
                         dtype=tl.uint32,
                         is_pure=False,
                         pack=1,
@@ -2065,7 +2388,7 @@ def _store_panel(
                     )[col],
                     "=v,v,v,{s16},{s17},{s18},{s19},~{memory}",
                     (value.to(tl.uint16, bitcast=True).to(tl.uint32), offset)
-                    + values[desc : desc + 4],
+                    + descriptor,
                     dtype=tl.uint32,
                     is_pure=False,
                     pack=1,
@@ -2073,9 +2396,11 @@ def _store_panel(
 
 
 @triton.jit
-def _store_packed(values, SHORTS: tl.constexpr, SHORT_N: tl.constexpr):
+def _store_packed(
+    values, byte_offset, descriptor, SHORTS: tl.constexpr, SHORT_N: tl.constexpr
+):
     for i in tl.static_range(SHORTS):
-        value = values[15 + i].to(tl.bfloat16)
+        value = values[i].to(tl.bfloat16)
         if SHORTS == 32:
             delta = 32 * (i // 4)
         elif SHORTS == 16:
@@ -2086,12 +2411,11 @@ def _store_packed(values, SHORTS: tl.constexpr, SHORT_N: tl.constexpr):
                 + 128 * ((i // 8) % 2)
                 + SHORT_N * (32 * ((i // 16) % 2) + 128 * (i // 32))
             )
-        offset = values[15 + SHORTS] + 8 * SHORT_N * (i % 4) + delta
+        offset = byte_offset + 8 * SHORT_N * (i % 4) + delta
         tl.inline_asm_elementwise(
             "buffer_store_short $1, $2, s[16:19], 0 offen",
             "=v,v,v,{s16},{s17},{s18},{s19},~{memory}",
-            (value.to(tl.uint16, bitcast=True).to(tl.uint32), offset)
-            + values[16 + SHORTS : 20 + SHORTS],
+            (value.to(tl.uint16, bitcast=True).to(tl.uint32), offset) + descriptor,
             dtype=tl.uint32,
             is_pure=False,
             pack=1,
@@ -2099,12 +2423,13 @@ def _store_packed(values, SHORTS: tl.constexpr, SHORT_N: tl.constexpr):
 
 
 @triton.jit
-def _store_k10(values, K10_N: tl.constexpr):
-    descriptor = values[144:148]
-    for row in tl.static_range(8):
+def _store_ws_panel(
+    values, byte_offset, descriptor, WS_PANEL_N: tl.constexpr, BM: tl.constexpr
+):
+    for row in tl.static_range(BM // 16):
         for half in tl.static_range(2):
-            packed = _pack_output_vector(values, row, half, True)
-            offset = values[143] + 8 * K10_N * row + 256 * half
+            packed = _pack_output_vector(values, (), row, half, True)
+            offset = byte_offset + 8 * WS_PANEL_N * row + 256 * half
             tl.inline_asm_elementwise(
                 "buffer_store_dwordx4 v[240:243], $5, s[16:19], 0 offen"
                 + ("" if row == 5 and half == 0 else " glc slc"),
@@ -2117,14 +2442,20 @@ def _store_k10(values, K10_N: tl.constexpr):
 
 
 @triton.jit
-def _store_k02(values, K02_M: tl.constexpr, K02_N: tl.constexpr, c):
+def _store_ws_transposed(
+    values,
+    byte_offset,
+    scales,
+    WS_TRANSPOSED_M: tl.constexpr,
+    WS_TRANSPOSED_N: tl.constexpr,
+    c,
+):
     # The assembly returns the first byte offset and 2 column / 48 row scales.
     for row_slot in tl.static_range(48):
         for half in tl.static_range(2):
-            offset = values[111] + 2 * (4 * row_slot * K02_N + 16 * half)
+            offset = byte_offset + 2 * (4 * row_slot * WS_TRANSPOSED_N + 16 * half)
             value = (
-                (values[114 + row_slot] * values[112 + half])
-                * values[15 + row_slot + 48 * half]
+                (scales[2 + row_slot] * scales[half]) * values[row_slot + 48 * half]
             ).to(tl.bfloat16)
             # Preserve hardware tail checks using a bounded output descriptor.
             tl.inline_asm_elementwise(
@@ -2135,7 +2466,7 @@ def _store_k02(values, K02_M: tl.constexpr, K02_N: tl.constexpr, c):
                     offset,
                     c.to(tl.uint32),
                     (c >> 32).to(tl.uint32),
-                    K02_M * K02_N * 2,
+                    WS_TRANSPOSED_M * WS_TRANSPOSED_N * 2,
                     0x20000,
                 ),
                 dtype=tl.uint32,
@@ -2145,12 +2476,12 @@ def _store_k02(values, K02_M: tl.constexpr, K02_N: tl.constexpr, c):
 
 
 @triton.jit
-def _store_wide(values, WIDE_N: tl.constexpr, c):
+def _store_wide(values, byte_offset, scales, WIDE_N: tl.constexpr, c):
     # Each compute lane owns eight rows and two groups of eight columns.
     for row in tl.static_range(8):
         for half in tl.static_range(2):
-            packed = _pack_output_vector(values, row, half, False)
-            addr = c + values[143] + 2 * (4 * row * WIDE_N + half * 128)
+            packed = _pack_output_vector(values, scales, row, half, False)
+            addr = c + byte_offset + 2 * (4 * row * WIDE_N + half * 128)
             tl.inline_asm_elementwise(
                 "global_store_dwordx4 $5, v[248:251], off glc slc",
                 "=v,{v248},{v249},{v250},{v251},v,~{memory}",
@@ -2162,10 +2493,10 @@ def _store_wide(values, WIDE_N: tl.constexpr, c):
 
 
 @triton.jit
-def _store_k25(
+def _store_direct_small(
     values, SA, SB, C, SMALL_M_ROWS: tl.constexpr, SMALL_M_N: tl.constexpr, tid
 ):
-    # K25 assigns two waves per 16 rows. Clamp scale reads for
+    # DIRECT_SMALL assigns two waves per 16 rows. Clamp scale reads for
     # M=24 and the last 32 columns, then mask every output.
     row = 16 * (tid // 128) + (tid % 64) // 16
     col = tl.program_id(0) * 96 + 16 * ((tid // 64) % 2) + tid % 16
@@ -2179,14 +2510,14 @@ def _store_k25(
         for j in tl.static_range(3):
             offset = (row + 4 * i) * SMALL_M_N + col + 32 * j
             valid = (row + 4 * i < SMALL_M_ROWS) & (col + 32 * j < SMALL_M_N)
-            tl.store(C + offset, values[15 + 4 * j + i] * (rows[i] * cols[j]), valid)
+            tl.store(C + offset, values[4 * j + i] * (rows[i] * cols[j]), valid)
 
 
 @triton.jit
 def _tile_coordinates(SHORTS: tl.constexpr, GROUP_ROWS: tl.constexpr):
     pid_n = tl.program_id(0)
     pid_m = tl.program_id(1)
-    if SHORTS == 64 or SHORTS == 16:
+    if SHORTS == 16 or SHORTS == 64 or SHORTS == 96:
         linear = pid_m * tl.num_programs(0) + pid_n
         pid_m = linear % tl.num_programs(1)
         pid_n = linear // tl.num_programs(1)
@@ -2203,17 +2534,19 @@ def _descriptor_limits(
     cols_left,
     TILE_K: tl.constexpr,
     DESC_STRIDE: tl.constexpr,
-    K02_M: tl.constexpr,
+    WS_TRANSPOSED_M: tl.constexpr,
     PANEL_N: tl.constexpr,
-    K10_N: tl.constexpr,
+    WS_PANEL_N: tl.constexpr,
     SHORTS: tl.constexpr,
 ):
     # Indexed descriptors count rows. Byte limits include the 16-byte base bias.
-    if K02_M:
+    if WS_TRANSPOSED_M:
         b_limit = cols_left
         a_limit = rows_left * TILE_K + 16
-    elif PANEL_N or K10_N or SHORTS:
-        b_limit = cols_left if SHORTS == 64 else cols_left * TILE_K + 16
+    elif PANEL_N or WS_PANEL_N or SHORTS:
+        b_limit = (
+            cols_left if (SHORTS == 64 or SHORTS == 96) else cols_left * TILE_K + 16
+        )
         a_limit = rows_left
     else:
         b_limit = 256 * TILE_K + 16
@@ -2230,6 +2563,12 @@ def _asm_gemm(
     SB,
     ASM: tl.constexpr,
     CON: tl.constexpr,
+    FIXED: tl.constexpr,
+    ACC: tl.constexpr,
+    OFFSET: tl.constexpr,
+    SCALES: tl.constexpr,
+    DESC: tl.constexpr,
+    INPUTS: tl.constexpr,
     SMALL_M_ROWS: tl.constexpr = 0,
     SMALL_M_N: tl.constexpr = 0,
     SMALL_M_BLOCK_N: tl.constexpr = 0,
@@ -2237,9 +2576,9 @@ def _asm_gemm(
     PANEL_N: tl.constexpr = 0,
     PANEL_BN: tl.constexpr = 0,
     SHORT_N: tl.constexpr = 0,
-    K10_N: tl.constexpr = 0,
-    K02_M: tl.constexpr = 0,
-    K02_N: tl.constexpr = 0,
+    WS_PANEL_N: tl.constexpr = 0,
+    WS_TRANSPOSED_M: tl.constexpr = 0,
+    WS_TRANSPOSED_N: tl.constexpr = 0,
     WIDE_N: tl.constexpr = 0,
     OUTPUT_M: tl.constexpr = 0,
     OUTPUT_N: tl.constexpr = 0,
@@ -2261,10 +2600,10 @@ def _asm_gemm(
     sa = SA.to(tl.uint64)
     sb = SB.to(tl.uint64)
     pid_m, pid_n = _tile_coordinates(SHORTS, GROUP_ROWS)
-    if SHORTS == 64 or SHORTS == 16:
-        # K04 and K22 each have a single M group for their fixed shape.
-        side: tl.constexpr = 128 if SHORTS == 64 else 64
-        a = a + pid_m * (side * 5120) - 16
+    if SHORTS == 16 or SHORTS == 64 or SHORTS == 96:
+        # DIRECT_INDEXED, DIRECT_LINEAR and DIRECT_LARGE advance the A and B panels independently.
+        side: tl.constexpr = 128 if (SHORTS == 64 or SHORTS == 96) else 64
+        a = a + pid_m * (TILE_M * 5120) - 16
         b = b + pid_n * (side * 5120) - 16
     elif SMALL_M_ROWS:
         a = a - 16
@@ -2272,18 +2611,25 @@ def _asm_gemm(
     elif TILE_K:
         a = a + pid_m * (TILE_M * TILE_K) - 16
         b = b + pid_n * (TILE_N * TILE_K) - 16
-    if K10_N or SHORTS:
+    if WS_PANEL_N or SHORTS:
         sa += pid_m * (TILE_M * 4)
         sb += pid_n * (TILE_N * 4)
-    # K02 indexes B by row and A by byte. Other pipelines index A
+    # WS_TRANSPOSED indexes B by row and A by byte. Other pipelines index A
     # by descriptor stride and B by byte, with a 16-byte base adjustment.
     if WS8 or PHYSICAL or SHORTS:
         rows_left = OUTPUT_M - pid_m * TILE_M
         cols_left = OUTPUT_N - pid_n * TILE_N
         b_limit, a_limit = _descriptor_limits(
-            rows_left, cols_left, TILE_K, DESC_STRIDE, K02_M, PANEL_N, K10_N, SHORTS
+            rows_left,
+            cols_left,
+            TILE_K,
+            DESC_STRIDE,
+            WS_TRANSPOSED_M,
+            PANEL_N,
+            WS_PANEL_N,
+            SHORTS,
         )
-        if PANEL_N or K10_N or SHORTS:
+        if PANEL_N or WS_PANEL_N or SHORTS:
             c += pid_m * (TILE_M * OUTPUT_N * 2)
     else:
         b_limit = c.to(tl.uint32)
@@ -2328,11 +2674,14 @@ def _asm_gemm(
         )
         for j in tl.static_range(5):
             operands += [addr_args[j].to(tl.float32, bitcast=True)]
-        if K10_N or SHORTS == 32:
+        if WS_PANEL_N or SHORTS == 32:
             # The output descriptor already includes the M tile offset.
-            row8 = (index // 64 % 4) * (TILE_M // 4) + lane // 16
-            col8 = (lane % 16) * (8 if K10_N else 1)
-            pitch8: tl.constexpr = K10_N if K10_N else SHORT_N
+            compute_waves: tl.constexpr = 8 if PHYSICAL else 4
+            row8 = (index // 64 % compute_waves) * (
+                TILE_M // compute_waves
+            ) + lane // 16
+            col8 = (lane % 16) * (8 if WS_PANEL_N else 1)
+            pitch8: tl.constexpr = WS_PANEL_N if WS_PANEL_N else SHORT_N
             out8 = 2 * (row8 * pitch8 + pid_n * TILE_N + col8)
             scale_args = (
                 (index % TILE_N) * 4,
@@ -2343,10 +2692,10 @@ def _asm_gemm(
             )
             for j in tl.static_range(5):
                 operands += [scale_args[j].to(tl.uint32)]
-        # Producer wave packets contain 4 KiB each. K02 exchanges A and B.
-        strips: tl.constexpr = 6 if K02_M or PANEL_N else 8
+        # Producer wave packets contain 4 KiB each. WS_TRANSPOSED exchanges A and B.
+        strips: tl.constexpr = 6 if WS_TRANSPOSED_M or PANEL_N else 8
         deep: tl.constexpr = SHORTS == 32 or PANEL_BN == 96
-        wide: tl.constexpr = not K02_M and TILE_N == 256
+        wide: tl.constexpr = not WS_TRANSPOSED_M and TILE_N == 256
         width: tl.constexpr = 16 if deep else 8
         wave_id = index // 64
         if wide:
@@ -2360,8 +2709,9 @@ def _asm_gemm(
                 row_offset = first + (256 // width) * j
             linear_addr = row_offset * TILE_K + (lane % width + 1) * 16
             operands += [linear_addr.to(tl.float32, bitcast=True)]
-        for j in tl.static_range(4):
-            row_idx = (16 if deep else 32) * wave_id + lane % 16
+        ws_panel_small: tl.constexpr = WS_PANEL_N != 0 and TILE_M == 64
+        for j in tl.static_range(2 if ws_panel_small else 4):
+            row_idx = (16 if deep or ws_panel_small else 32) * wave_id + lane % 16
             if not deep:
                 row_idx += (j // 2) * 16
             k_byte = (lane // 16 + 1) * 16 + (j if deep else j % 2) * 64
@@ -2373,12 +2723,14 @@ def _asm_gemm(
                 pair[0].to(tl.float32, bitcast=True),
                 pair[1].to(tl.float32, bitcast=True),
             ]
-        if not (K10_N or SHORTS == 32):
-            # K02 maps waves along N. Panel stores already include the M base.
-            local_row = lane // 16 + (0 if K02_M else wave_id * (16 if deep else 32))
+        if not (WS_PANEL_N or SHORTS == 32):
+            # WS_TRANSPOSED maps waves along N. Panel stores already include the M base.
+            local_row = lane // 16 + (
+                0 if WS_TRANSPOSED_M else wave_id * (16 if deep else 32)
+            )
             row = pid_m * TILE_M + local_row
             col = pid_n * TILE_N + (lane % 16) * (8 if wide else 1)
-            if K02_M:
+            if WS_TRANSPOSED_M:
                 col += wave_id * 32
             store_row = local_row if PANEL_N else row
             offsets = (4 * col, 4 * row, 2 * (store_row * OUTPUT_N + col))
@@ -2387,16 +2739,14 @@ def _asm_gemm(
                 offsets[1].to(tl.uint32),
                 offsets[2].to(tl.uint32),
             ]
-    if PANEL_N:
-        _store_panel(operands, ASM, CON, PANEL_N, PANEL_BN, pid_n)
-    elif SHORTS:
-        if SHORTS == 16 or SHORTS == 64:
+    if SHORTS:
+        if SHORTS == 16 or SHORTS == 64 or SHORTS == 96:
             layout: tl.constexpr = tle.gpu.BlockEncoding([1], [64], [4], [0])
             tid = tle.gpu.set_layout(tl.arange(0, 256), layout)
             lane = tid % 64
             wave = tid // 64
         if SHORTS == 16:
-            # K22 has two shifted LDS reads for each operand.
+            # DIRECT_LINEAR has two shifted LDS reads for each operand.
             base = (lane % 8) * 1040 + ((lane // 8) % 2) * 128 + (lane // 16) * 16
             skew = lane % 16 + lane // 16
             idx = wave + (lane // 8) * 8
@@ -2411,7 +2761,7 @@ def _asm_gemm(
                     off - tl.where((half == 1) & (skew >= 12), 1024, 0),
                 ]
             operands += [idx * 5120 + byte, idx, idx * 1024 + byte]
-        elif SHORTS == 64:
+        elif SHORTS == 64 or SHORTS == 96:
             base = (
                 (lane % 2) * 64
                 + ((lane // 2) % 4) * 1040
@@ -2431,60 +2781,36 @@ def _asm_gemm(
             idx = (lane // 8) * 8 + wave * 2 + (lane // 4) % 2
             byte = idx * 1024 + (lane % 4) * 16 + 16
             operands += [idx, byte, idx + 64, byte + 65536]
-        if SHORTS == 16 or SHORTS == 64:
+            if SHORTS == 96:
+                operands += [idx + 128, byte + 131072]
+        if SHORTS == 16 or SHORTS == 64 or SHORTS == 96:
             row = (lane // 16) + (wave // 2) * 32
             col = (lane % 16) + (wave % 2) * 32
             out = 2 * (row * SHORT_N + pid_n * side + col)
-            operands += [(tid % side) * 4, 4096 + row * 4, col * 4, out.to(tl.uint32)]
-        # K05/K22/K04 retain packed scaling and return the byte offset
-        # followed by the four words of the output descriptor.
-        values = tl.inline_asm_elementwise(
-            ASM,
-            CON,
-            operands,
-            dtype=(tl.uint32,) * 15 + (tl.float32,) * SHORTS + (tl.uint32,) * 5,
-            is_pure=False,
-            pack=1,
-        )
-        _store_packed(values, SHORTS, SHORT_N)
-    elif K10_N:
-        # K10 keeps its original cache flags, including the unflagged
-        # first half of row 5. All outputs are complete 16-byte vectors.
-        values = tl.inline_asm_elementwise(
-            ASM,
-            CON,
-            operands,
-            dtype=(tl.uint32,) * 15 + (tl.float32,) * 128 + (tl.uint32,) * 5,
-            is_pure=False,
-            pack=1,
-        )
-        _store_k10(values, K10_N)
-    elif K02_M:
-        values = tl.inline_asm_elementwise(
-            ASM,
-            CON,
-            operands,
-            dtype=(tl.uint32,) * 15
-            + (tl.float32,) * 96
-            + (tl.uint32,)
-            + (tl.float32,) * 50,
-            is_pure=False,
-            pack=1,
-        )
-        _store_k02(values, K02_M, K02_N, c)
-    elif WIDE_N:
-        values = tl.inline_asm_elementwise(
-            ASM,
-            CON,
-            operands,
-            dtype=(tl.uint32,) * 15
-            + (tl.float32,) * 128
-            + (tl.uint32,)
-            + (tl.float32,) * 24,
-            is_pure=False,
-            pack=1,
-        )
-        _store_wide(values, WIDE_N, c)
+            scale_tid = tid if SHORTS == 96 else tid % side
+            operands += [scale_tid * 4, 4096 + row * 4, col * 4, out.to(tl.uint32)]
+    elif SMALL_M_BLOCK_N == 64:
+        layout: tl.constexpr = tle.gpu.BlockEncoding([1], [64], [4], [0])
+        tid = tle.gpu.set_layout(tl.arange(0, 256), layout)
+        wave, lane = tid // 64, tid % 64
+        col = tl.program_id(0) * 64 + lane % 16
+        row = lane // 16
+        c, r = lane % 16, row
+        base = 1040 * (c % 4) + 256 * (c // 4) + 16 * r + 64 * wave
+        read = base - tl.where((wave == 3) & (c + r >= 16), 1024, 0)
+        offset = (wave + 4 * r) * 1280 + 16 * (c + 1)
+        partial = lane * 16 + wave * 4096
+        operands += [tid, read, offset, partial]
+        sc = ()
+        sbv = ()
+        for j in tl.static_range((SMALL_M_ROWS + 3) // 4):
+            sc += (
+                tl.load(
+                    SA + row + 4 * j, (wave == 0) & (row + 4 * j < SMALL_M_ROWS), 0.0
+                ),
+            )
+        for i in tl.static_range(4):
+            sbv += (tl.load(SB + col + 16 * i, wave == 0, 0.0),)
     elif SMALL_M_BLOCK_N == 96 and SMALL_M_ROWS > 16:
         layout: tl.constexpr = tle.gpu.BlockEncoding([1], [64], [4], [0])
         tid = tle.gpu.set_layout(tl.arange(0, 256), layout)
@@ -2507,15 +2833,6 @@ def _asm_gemm(
         )
         for j in tl.static_range(8):
             operands += [addr_args[j].to(tl.float32, bitcast=True)]
-        values = tl.inline_asm_elementwise(
-            ASM,
-            CON,
-            operands,
-            dtype=(tl.uint32,) * 15 + (tl.float32,) * 12,
-            is_pure=False,
-            pack=1,
-        )
-        _store_k25(values, SA, SB, C, SMALL_M_ROWS, SMALL_M_N, tid)
     elif SMALL_M_ROWS:
         layout: tl.constexpr = tle.gpu.BlockEncoding([1], [64], [4], [0])
         tid = tle.gpu.set_layout(tl.arange(0, 256), layout)
@@ -2534,11 +2851,10 @@ def _asm_gemm(
         row_scales = ()
         for j in tl.static_range(SMALL_M_ROWS // 4):
             row_scales += (tl.load(SA + row + 4 * j, active, 0.0),)
-        num_accumulators: tl.constexpr = 8 if SMALL_M_ROWS <= 16 else 16
         wave = tid // 64
         lane = tid % 64
         if SMALL_M_BLOCK_N == 96:
-            # K24 transposes 16-byte vectors in a padded 16x16 panel.
+            # LOCAL_SPLIT_WIDE transposes 16-byte vectors in a padded 16x16 panel.
             q, r = tid // 16, tid % 16
             operands += [
                 tid,
@@ -2553,35 +2869,67 @@ def _asm_gemm(
             offset = (wave + 4 * r) * 5120 + 16 * (c + 1)
             partial = lane * 16 + wave * (2048 if SMALL_M_ROWS <= 16 else 4096)
             operands += [tid, read, offset, partial]
-        values = tl.inline_asm_elementwise(
-            ASM,
-            CON,
-            operands,
-            dtype=(tl.uint32,) * 15 + (tl.float32,) * num_accumulators,
-            is_pure=False,
-            pack=1,
+
+    # The host derives all counts from the same groups used for the constraints.
+    tl.static_assert(len(operands) == FIXED + INPUTS)
+    result = tl.inline_asm_elementwise(
+        ASM,
+        CON,
+        operands,
+        dtype=(tl.uint32,) * FIXED
+        + (tl.float32,) * ACC
+        + (tl.uint32,) * OFFSET
+        + (tl.float32,) * SCALES
+        + (tl.uint32,) * DESC,
+        is_pure=False,
+        pack=1,
+    )
+    end: tl.constexpr = FIXED + ACC
+    scale_start: tl.constexpr = end + OFFSET
+    desc_start: tl.constexpr = scale_start + SCALES
+    values = result[FIXED:end]
+    if OFFSET:
+        byte_offset = result[end]
+    if SCALES:
+        scales = result[scale_start:desc_start]
+    if DESC:
+        descriptor = result[desc_start : desc_start + DESC]
+
+    if PANEL_N:
+        _store_panel(values, byte_offset, scales, descriptor, PANEL_N, PANEL_BN, pid_n)
+    elif SHORTS:
+        _store_packed(values, byte_offset, descriptor, SHORTS, SHORT_N)
+    elif WS_PANEL_N:
+        _store_ws_panel(values, byte_offset, descriptor, WS_PANEL_N, TILE_M)
+    elif WS_TRANSPOSED_M:
+        _store_ws_transposed(
+            values, byte_offset, scales, WS_TRANSPOSED_M, WS_TRANSPOSED_N, c
         )
+    elif WIDE_N:
+        _store_wide(values, byte_offset, scales, WIDE_N, c)
+    elif SMALL_M_BLOCK_N == 64:
+        for i in tl.static_range(4):
+            for j in tl.static_range((SMALL_M_ROWS + 3) // 4):
+                tl.store(
+                    C + (row + 4 * j) * 4096 + col + 16 * i,
+                    values[4 * i + j] * (sc[j] * sbv[i]),
+                    (wave == 0) & (row + 4 * j < SMALL_M_ROWS),
+                )
+    elif SMALL_M_BLOCK_N == 96 and SMALL_M_ROWS > 16:
+        _store_direct_small(values, SA, SB, C, SMALL_M_ROWS, SMALL_M_N, tid)
+    elif SMALL_M_ROWS:
         for j in tl.static_range(SMALL_M_ROWS // 4):
             offset = (row + 4 * j) * SMALL_M_N + col
             tl.store(
                 C + offset,
-                values[15 + (j // 4) * 8 + j % 4] * (col_scale0 * row_scales[j]),
+                values[(j // 4) * 8 + j % 4] * (col_scale0 * row_scales[j]),
                 active,
             )
             tl.store(
                 C + offset + 16,
-                values[19 + (j // 4) * 8 + j % 4] * (col_scale1 * row_scales[j]),
+                values[4 + (j // 4) * 8 + j % 4] * (col_scale1 * row_scales[j]),
                 active,
             )
-    else:
-        tl.inline_asm_elementwise(
-            ASM,
-            CON,
-            operands,
-            dtype=(tl.uint32,) * 15 + (tl.float32, tl.uint32),
-            is_pure=False,
-            pack=1,
-        )
 
 
 # ---- Hardware and tensor eligibility, specialized launches ----
@@ -2614,10 +2962,6 @@ def _asm_eligible(a, b, sa, sb, c):
     return arch.split(":")[0] == "gfx938"
 
 
-def _k11_eligible(a, b, sa, sb, c):
-    return _asm_family_eligible(_Family.K11, a, b, sa, sb, c)
-
-
 @lru_cache(maxsize=2)
 def _supports_asm_launch(num_warps):
     from triton.backends.compiler import GPUTarget
@@ -2636,109 +2980,182 @@ def _supports_asm_launch(num_warps):
     )
 
 
-def _k12_eligible(a, b, sa, sb, c):
-    return _asm_family_eligible(_Family.K12, a, b, sa, sb, c)
-
-
-def _k13_eligible(a, b, sa, sb, c):
-    return _asm_family_eligible(_Family.K13, a, b, sa, sb, c)
-
-
-def _matches_shape(family, m, n, k):
-    shape = (m, n, k)
-    if family == _Family.K11:
-        return shape in _K11_SHAPES
-    if family == _Family.K12:
-        return shape == _K12_SHAPE
-    if family == _Family.K13:
-        return shape in _K13_SHAPES or (
-            (n, k) == (32768, 1280) and 232 <= m <= 1024 and m % 8 == 0
-        )
-    if family in _WQKV_ASM_SHAPES:
-        return shape == _WQKV_ASM_SHAPES[family]
-    if family in _SMALL_M_FAMILIES:
-        nk = (1792, 5120) if family in (_Family.K16, _Family.K17) else (5120, 8192)
-        return (n, k) == nk and m in (
-            (8, 16) if family in (_Family.K16, _Family.K24) else (24, 32)
-        )
-    if family == _Family.K23:
-        return shape == (128, 5120, 8192)
-    if family == _Family.K07:
-        return shape == (256, 5120, 8192)
-    aligned_rows = m % 8 == 0
-    # K07 and K11 retain their existing precise-shape routes.
-    wo_tail = (
-        family == _Family.K02
-        and (n, k) == (5120, 8192)
-        and 232 <= m <= 1024
-        and m != 256
-    )
-    engram_tail = (
-        family in (_Family.K14, _Family.K14_CACHE)
-        and (n, k) == (25600, 6144)
-        and 120 <= m <= 1024
-        and m != 128
-    )
-    return shape in _ADDITIONAL_ASM_SHAPES[
-        _Family.K14 if family == _Family.K14_CACHE else family
-    ] or (aligned_rows and (wo_tail or engram_tail))
-
-
-def _asm_family_eligible(family, a, b, sa, sb, c):
-    m, k = a.shape
-    if not _matches_shape(family, m, b.shape[1], k) or not _asm_eligible(
-        a, b, sa, sb, c
-    ):
+def _asm_geometry_ok(plan, g):
+    """Validate the physical ABI once when registering YAML candidates."""
+    a, bm, bn, _ = plan
+    if (g.bm, g.bn) != (bm, bn) or g.stages != 1 or g.group != 1:
         return False
-    waves = _SPECS[family].waves
+    if g.waves != plan.producers + plan.consumers:
+        return False
+    if a == _Algorithm.WS_WIDE:
+        return bm in (128, 192, 256) and bn == 256 and g.bk == 128
+    if a == _Algorithm.WS_DEEP:
+        return g.bk == 256 and (
+            (bn == 128 and bm in (64, 128)) or (bn == 96 and bm == 128)
+        )
+    if a == _Algorithm.WS_PANEL:
+        return bm in (64, 128) and bn == 256 and g.bk == 128
+    if a == _Algorithm.WS_RECT:
+        return bm in (128, 256) and bn == 192 and g.bk == 128
+    if a == _Algorithm.WS_TRANSPOSED:
+        return bm == 192 and bn == 256 and g.bk == 128
+    if a == _Algorithm.LOCAL_SPLIT_K:
+        return g.bk == 256 and (
+            (bn == 32 and bm in (16, 32)) or (bn == 64 and bm == 16)
+        )
+    if a == _Algorithm.LOCAL_SPLIT_K_WIDE:
+        return bm == 16 and bn == 96 and g.bk == 256
+    if a == _Algorithm.DIRECT_LDS_SMALL_M:
+        return bm == 32 and bn == 96 and g.bk == 128
+    return (
+        a == _Algorithm.DIRECT_LDS
+        and bn * g.bk == 8192
+        and ((bm == 64 and bn == 64) or (bm in (128, 192) and bn == 128))
+    )
+
+
+_INDEX_OPTIONS = (
+    "LOOP_UNROLL",
+    "SCALE_ASM",
+    "WAVE_PRIORITY",
+    "FORCE_LAYOUT",
+    "FIXED_INDEXER_NK",
+    "PAD_M_LOAD",
+    "SINGLE_M_TILE",
+)
+
+
+def _index_options(meta):
+    return tuple(meta[key] for key in _INDEX_OPTIONS)
+
+
+@lru_cache(maxsize=1)
+def _catalog():
+    plans = {}
+    index_rules = {}
+    for group in ("ws_panels", "ws_wide", "direct", "local_reduce"):
+        for cfg in _tuned("mm_w8a8_fp8_" + group):
+            cfg.kwargs["GROUP_M"] = 1  # Schema placeholder, never tuned for assembly.
+            f = _config_plan(cfg)
+            cache = cfg.kwargs.get("CACHE_WRITEBACK", 0)
+            if (
+                not _asm_geometry_ok(f, _geometry(cfg))
+                or cfg.kwargs["SPLIT_K"] != 1
+                or cache not in (0, 1)
+                or (cache and not f.long_k)
+            ):
+                raise ValueError(f"Invalid gfx938 FP8 configuration for {f}: {cfg}")
+            plans.setdefault(f, []).append(cfg)
+    for name, rule in _policy()["indexer"].items():
+        configs = _tuned("mm_w8a8_fp8_indexer_" + name)
+        if not configs:
+            raise ValueError(f"Missing Indexer configurations for {name}")
+        for cfg in configs:
+            g = _geometry(cfg)
+            if (
+                cfg.kwargs["FAMILY"] != _Algorithm.INDEXER
+                or cfg.kwargs["SPLIT_K"] != 1
+                or min(g) <= 0
+                or 4096 % g.bn
+                or 1280 % g.bk
+            ):
+                raise ValueError(f"Invalid Indexer geometry: {cfg}")
+            index_rules.setdefault((g, _index_options(cfg.kwargs)), []).append(rule)
+            plans.setdefault(_Plan(_Algorithm.INDEXER), []).append(cfg)
+    if plans.keys() - {_Plan(_Algorithm.INDEXER)} != _policy()["tiles"].keys():
+        raise ValueError("FP8 assembly configurations and policy tiles disagree")
+    return plans, index_rules
+
+
+def _specializations():
+    return _catalog()[0]
+
+
+def _shape_supported(plan, m, n, k):
+    """Safety bounds for descriptor arithmetic, fixed K loops and stores."""
+    if not (0 < m <= 1024 and 0 < n <= 32768 and 0 < k <= 8192):
+        return False
+    a, bm, bn, _ = plan
+    if plan.small_m:
+        if bn == 64:
+            return m <= 16 and (n, k) == (4096, 1280)
+        return (
+            n % 32 == 0
+            and m % 4 == 0
+            and bm - 16 < m <= bm
+            and k == (5120 if bn == 32 else 8192)
+        )
+    if k % 256:
+        return False
+    if a == _Algorithm.WS_RECT and bm == 256:
+        return m % bm == 0 and n % bn == 0 and k == 5120
+    if n % 256:
+        return False
+    if a == _Algorithm.WS_RECT:
+        return k == 8192
+    if a == _Algorithm.WS_DEEP:
+        return k in ((5120, 8192) if plan.narrow_deep else (1280, 5120))
+    if a == _Algorithm.WS_WIDE:
+        return bm != 192 or m % 32 == 0
+    if a == _Algorithm.WS_PANEL:
+        return k == 5120 or (bm == 128 and k == 8192)
+    if a == _Algorithm.DIRECT_LDS:
+        return k == 5120
+    return a == _Algorithm.WS_TRANSPOSED
+
+
+@lru_cache(maxsize=8192)
+def _matches_shape(plan, m, n, k):
+    if plan.algorithm == _Algorithm.INDEXER:
+        return (n, k) == (4096, 1280) and _in_domain("INDEXER", m, n, k)
+    return _shape_supported(plan, m, n, k) and any(
+        _matches_domain(m, n, k, rule) for rule in _policy()["tiles"].get(plan, ())
+    )
+
+
+def _can_launch(waves):
     return waves not in (10, 12) or _supports_asm_launch(waves)
 
 
-def _k11_launch(a, b, sa, sb, c):
-    m, k = a.shape
-    n = b.shape[1]
-    if not _k11_eligible(a, b, sa, sb, c):
-        raise ValueError("unsupported K11 tensor contract")
-    asm, con = _asm_program(m, n, k, _Family.K11, compiler_store=True)
-    return _asm_gemm[(n // 256, m // 128, 1)](
-        a,
-        b,
-        c,
-        sa,
-        sb,
-        asm,
-        con,
-        WIDE_N=n,
-        OUTPUT_M=m,
-        OUTPUT_N=n,
-        DESC_STRIDE=_descriptor_stride(k),
-        WS8=True,
-        TILE_M=128,
-        TILE_K=k,
-        GROUP_ROWS=m // 128,
-        num_warps=8,
-        num_stages=1,
-    )
+def _eligible_variants(f, m, n, k):
+    return tuple(c for c in _matching_variants(f, m, n, k) if _can_launch(c.num_warps))
 
 
-def _asm_launch(a, b, sa, sb, c, family, writeback_flags):
-    m, k = a.shape
-    n = b.shape[1]
-    spec = _SPECS[family]
-    block_m, block_n, _ = spec.tile
-    num_warps = spec.waves
-    # K12 exits invalid 32-row waves after the last barrier. Other vector
-    # stores require full M tiles.
-    wide = (
-        family == _Family.K12
-        or (family == _Family.K13 and (m, n, k) in _K13_SHAPES)
-        or (
-            family == _Family.K14
-            and writeback_flags
-            and (m, n, k) in _ADDITIONAL_ASM_SHAPES[_Family.K14]
+@lru_cache(maxsize=8192)
+def _matching_variants(f, m, n, k):
+    if not _matches_shape(f, m, n, k):
+        return ()
+    return tuple(
+        cfg
+        for cfg in _specializations().get(f, ())
+        if (
+            f.algorithm != _Algorithm.INDEXER
+            or _index_allowed(m, n, k, _geometry(cfg), _index_options(cfg.kwargs))
         )
     )
-    asm, con = _asm_program(m, n, k, family, writeback_flags, compiler_store=wide)
+
+
+def _index_allowed(m, n, k, g, options):
+    if options[_INDEX_OPTIONS.index("SINGLE_M_TILE")] and m > g.bm:
+        return False
+    rules = _catalog()[1].get((g, options), ())
+    return any(_matches_domain(m, n, k, r) for r in rules)
+
+
+def _asm_plan_eligible(plan, a, b, sa, sb, c):
+    return _asm_eligible(a, b, sa, sb, c) and bool(
+        _eligible_variants(plan, a.shape[0], b.shape[1], a.shape[1])
+    )
+
+
+def _asm_launch(a, b, sa, sb, c, plan, writeback_flags):
+    m, k = a.shape
+    n = b.shape[1]
+    algorithm, block_m, block_n, _ = plan
+    num_warps = plan.producers + plan.consumers
+    wide = plan.compiler_store(m, n, k, writeback_flags)
+    asm, con, abi = _asm_program(m, n, k, plan, writeback_flags)
+    short_outputs = plan.short_outputs
     options = {"enable_scalar_asm_workgroup": True} if num_warps in (10, 12) else {}
     return _asm_gemm[(triton.cdiv(n, block_n), triton.cdiv(m, block_m), 1)](
         a,
@@ -2748,30 +3165,27 @@ def _asm_launch(a, b, sa, sb, c, family, writeback_flags):
         sb,
         asm,
         con,
-        PANEL_N=n if family in _PANEL_FAMILIES else 0,
-        PANEL_BN=block_n if family in _PANEL_FAMILIES else 0,
-        SHORT_N=n if family in _SHORT_OUTPUTS else 0,
-        SHORTS=_SHORT_OUTPUTS.get(family, 0),
-        K10_N=n if family == _Family.K10 else 0,
-        K02_M=m if family == _Family.K02 else 0,
-        K02_N=n if family == _Family.K02 else 0,
+        *abi,
+        PANEL_N=n if plan.panel_output else 0,
+        PANEL_BN=block_n if plan.panel_output else 0,
+        SHORT_N=n if short_outputs else 0,
+        SHORTS=short_outputs,
+        WS_PANEL_N=(n if algorithm == _Algorithm.WS_PANEL else 0),
+        WS_TRANSPOSED_M=m if algorithm == _Algorithm.WS_TRANSPOSED else 0,
+        WS_TRANSPOSED_N=n if algorithm == _Algorithm.WS_TRANSPOSED else 0,
         WIDE_N=n if wide else 0,
         OUTPUT_M=m,
         OUTPUT_N=n,
         TILE_K=k,
         TILE_N=block_n,
-        WS8=family in (_Family.K07, _Family.K10, _Family.K05),
+        WS8=num_warps == 8,
         PHYSICAL=num_warps in (10, 12),
-        DESC_STRIDE=_descriptor_stride(k, family),
+        DESC_STRIDE=plan.descriptor_stride(k),
         TILE_M=block_m,
-        GROUP_ROWS=(
-            triton.cdiv(m, block_m)
-            if family in (_Family.K12, _Family.K02, _Family.K09, _Family.K14)
-            else 0
-        ),
-        SMALL_M_ROWS=m if family in _SMALL_M_FAMILIES else 0,
-        SMALL_M_N=n if family in _SMALL_M_FAMILIES else 0,
-        SMALL_M_BLOCK_N=block_n if family in _SMALL_M_FAMILIES else 0,
+        GROUP_ROWS=plan.group_rows(m, k),
+        SMALL_M_ROWS=m if plan.small_m else 0,
+        SMALL_M_N=n if plan.small_m else 0,
+        SMALL_M_BLOCK_N=block_n if plan.small_m else 0,
         num_warps=num_warps,
         num_stages=1,
         **options,
@@ -2810,16 +3224,7 @@ _LOCK = threading.RLock()
 
 
 def _use_stream(m, n, k):
-    return m <= 8 and n <= 1024 and k >= 4096
-
-
-def _indexer_tiled_eligible(family, a, b, sa, sb, c):
-    (first_m, last_m), *_ = _INDEXER_TILED[family]
-    return (
-        first_m <= a.shape[0] <= last_m
-        and (b.shape[1], a.shape[1]) == (4096, 1280)
-        and _asm_eligible(a, b, sa, sb, c)
-    )
+    return _in_domain("STREAM", m, n, k)
 
 
 def _pipeline(
@@ -2842,67 +3247,76 @@ def _pipeline(
     num_warps,
     num_stages,
     FAMILY=0,
-    **unused,
+    BUFFER_MODE=0,
+    CACHE_WRITEBACK=0,
+    LONG_K=0,
+    **options,
 ):
-    if FAMILY == _Family.K11:
-        _k11_launch(A, B, SA, SB, C)
-        return C
-    if FAMILY in _SPECS:
-        spec = _SPECS[FAMILY]
-        if (
-            (BLOCK_M, BLOCK_N, BLOCK_K) != spec.tile
-            or (GROUP_M, num_warps, SPLIT_K, num_stages)
-            != (spec.group_m, spec.waves, 1, 1)
-            or not _asm_family_eligible(FAMILY, A, B, SA, SB, C)
-        ):
-            raise ValueError(
-                "unsupported FP8 assembly configuration or tensor contract"
+    if FAMILY == _Algorithm.BUFFERED:
+        if not (
+            _buffer_candidate(
+                M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, num_warps, BUFFER_MODE
             )
-        _asm_launch(
+            and _asm_eligible(A, B, SA, SB, C)
+            and (GROUP_M, SPLIT_K, num_stages) == (1, 1, 2)
+            and BUFFER_MODE in _BUFFER_MODES
+        ):
+            raise ValueError("unsupported FP8 staging configuration or tensor contract")
+        grid = (triton.cdiv(M, BLOCK_M) * (N // BLOCK_N),)
+        options = {}
+        if _supports_buffer_mode():
+            options["gemm_buffer_mode"] = _BUFFER_MODES[BUFFER_MODE]
+        _buffered_gemm[grid](
             A,
             B,
             SA,
             SB,
             C,
-            int(_Family.K14) if FAMILY == _Family.K14_CACHE else FAMILY,
-            FAMILY == _Family.K14_CACHE,
+            M,
+            N,
+            K,
+            BLOCK_M,
+            BLOCK_N,
+            BLOCK_K,
+            num_warps=num_warps,
+            num_stages=num_stages,
+            kpack=2,
+            **options,
         )
         return C
     kernel_options = {}
-    if FAMILY in _INDEXER_TILED:
-        _, *geometry = _INDEXER_TILED[FAMILY]
-        if (
-            (BLOCK_M, BLOCK_N, BLOCK_K, GROUP_M, num_warps, num_stages)
-            != tuple(geometry)
-            or SPLIT_K != 1
-            or not _indexer_tiled_eligible(FAMILY, A, B, SA, SB, C)
+    if FAMILY not in (_Algorithm.DEFAULT, _Algorithm.TILED):
+        geometry = _Geometry(BLOCK_M, BLOCK_N, BLOCK_K, GROUP_M, num_warps, num_stages)
+        plan = _plan(FAMILY, BLOCK_M, BLOCK_N, LONG_K)
+        if SPLIT_K != 1 or not _registered_geometry(plan, geometry):
+            raise ValueError("Invalid FP8 plan geometry")
+        if not (
+            _asm_eligible(A, B, SA, SB, C)
+            and _matches_shape(plan, M, N, K)
+            and _can_launch(num_warps)
         ):
-            raise ValueError("unsupported FP8 indexer configuration or tensor contract")
+            raise ValueError("Unsupported FP8 tensor, shape or device")
+        if plan.algorithm != _Algorithm.INDEXER:
+            if CACHE_WRITEBACK not in (0, 1) or (CACHE_WRITEBACK and not plan.long_k):
+                raise ValueError("Unsupported writeback policy")
+            _asm_launch(A, B, SA, SB, C, plan, bool(CACHE_WRITEBACK))
+            return C
+        if not _index_allowed(M, N, K, geometry, _index_options(options)):
+            raise ValueError("Unsupported Indexer configuration")
         kernel_options.update(CHAIN_DOT=True)
-        if FAMILY in (_Family.INDEX_SMALL, _Family.INDEX_SCALE, _Family.INDEX_UNROLL):
-            kernel_options.update(
-                LOOP_UNROLL=2, SCALE_ASM=FAMILY == _Family.INDEX_SCALE
-            )
-        if FAMILY in (_Family.INDEX_LARGE, _Family.INDEX_PRIORITY, _Family.INDEX_WAVE):
-            kernel_options.update(
-                mmac_layout_force=1,
-                WAVE_PRIORITY=FAMILY in (_Family.INDEX_PRIORITY, _Family.INDEX_WAVE),
-            )
-        if FAMILY in (
-            _Family.INDEX_UNROLL,
-            _Family.INDEX_MASKED,
-            _Family.INDEX_WAVE,
-            _Family.INDEX_TAIL,
-        ):
-            kernel_options.update(
-                FIXED_INDEXER_NK=True,
-                PAD_M_LOAD=FAMILY in (_Family.INDEX_MASKED, _Family.INDEX_TAIL),
-            )
-    elif FAMILY not in (_Family.DEFAULT, _Family.TILED):
-        raise ValueError("unsupported FP8 kernel family")
-    # FAMILY=0 retains the existing routing; FAMILY=1 competes with it
+        if options["LOOP_UNROLL"]:
+            kernel_options["LOOP_UNROLL"] = options["LOOP_UNROLL"]
+        if options["FORCE_LAYOUT"]:
+            kernel_options["mmac_layout_force"] = 1
+        for key in ("SCALE_ASM", "WAVE_PRIORITY", "FIXED_INDEXER_NK", "SINGLE_M_TILE"):
+            if options[key]:
+                kernel_options[key] = True
+        if options["PAD_M_LOAD"]:
+            kernel_options["PAD_M_LOAD"] = not options["SINGLE_M_TILE"] or M < BLOCK_M
+
+    # DEFAULT retains the existing routing; TILED competes with it
     # using tiled GEMM in the narrow-N domain.
-    stream = FAMILY == _Family.DEFAULT and _use_stream(M, N, K)
+    stream = FAMILY == _Algorithm.DEFAULT and _use_stream(M, N, K)
     tiles = triton.cdiv(M, BLOCK_M) * triton.cdiv(N, BLOCK_N)
     params = dict(
         BLOCK_M=BLOCK_M,
@@ -2995,6 +3409,15 @@ class _Pipeline:
     run = staticmethod(_pipeline)
 
 
+def _variant_key(cfg):
+    meta = cfg.kwargs
+    return (
+        _geometry(cfg),
+        meta.get("CACHE_WRITEBACK", 0),
+        _index_options(meta) if meta["FAMILY"] == _Algorithm.INDEXER else (),
+    )
+
+
 def _prune(configs, named_args, **kwargs):
     args = {**named_args, **kwargs}
     m, n, k = (args[key] for key in ("M", "N", "K"))
@@ -3002,31 +3425,65 @@ def _prune(configs, named_args, **kwargs):
     tensors = tuple(args.get(name) for name in ("A", "B", "SA", "SB", "C"))
     has_tensors = all(tensor is not None for tensor in tensors)
     seen_stream = set()
+    policy = _policy()["pruning"]
+    compatible = has_tensors and _asm_eligible(*tensors)
+    eligible = {}
     legal = []
+    inefficient = []
+    cus = (
+        torch.cuda.get_device_properties(tensors[0].device).multi_processor_count
+        if compatible
+        else 0
+    )
     for config in configs:
         meta = config.kwargs
         family = meta.get("FAMILY", 0)
-        if family in _INDEXER_TILED:
-            if has_tensors and _indexer_tiled_eligible(family, *tensors):
+        if family == _Algorithm.BUFFERED:
+            if compatible and _buffer_candidate(
+                m,
+                n,
+                k,
+                meta["BLOCK_M"],
+                meta["BLOCK_N"],
+                meta["BLOCK_K"],
+                config.num_warps,
+                meta["BUFFER_MODE"],
+            ):
                 legal.append(config)
             continue
-        if family in _SPECS:
-            if has_tensors and _asm_family_eligible(family, *tensors):
+        if family not in (_Algorithm.DEFAULT, _Algorithm.TILED):
+            plan = _config_plan(config)
+            if not compatible or meta.get("SPLIT_K") != 1:
+                continue
+            if plan not in eligible:
+                eligible[plan] = {
+                    _variant_key(z) for z in _eligible_variants(plan, m, n, k)
+                }
+            if _variant_key(config) in eligible[plan]:
                 legal.append(config)
             continue
-        if family not in (_Family.DEFAULT, _Family.TILED) or (
-            family == _Family.TILED and not narrow
-        ):
+
+        if family == _Algorithm.TILED and not narrow:
             continue
-        stream = family == _Family.DEFAULT and narrow
+        stream = family == _Algorithm.DEFAULT and narrow
         bm, bn, bk, sk = (
             meta[key] for key in ("BLOCK_M", "BLOCK_N", "BLOCK_K", "SPLIT_K")
         )
-        if not stream and bm * bn < 256 * config.num_warps:
+        if (
+            not stream
+            and bm * bn < policy["min_elements_per_lane"] * 64 * config.num_warps
+        ):
             continue
-        if bm > max(16, triton.next_power_of_2(m)) * 2:
+        if (
+            bm
+            > max(policy["min_m_tile"], triton.next_power_of_2(m))
+            * policy["max_m_tile_factor"]
+        ):
             continue
-        if sk > 1 and (sk > triton.cdiv(k, bk) or sk * m * n * 4 > 64 * 1024**2):
+        if sk > 1 and (
+            sk > triton.cdiv(k, bk)
+            or sk * m * n * 4 > policy["workspace_mib"] * 1024**2
+        ):
             continue
         if stream:
             # The swapped kernel has a fixed 16-row fragment and no GROUP_M.
@@ -3034,23 +3491,43 @@ def _prune(configs, named_args, **kwargs):
             if signature in seen_stream:
                 continue
             seen_stream.add(signature)
+        else:
+            rows, cols = triton.cdiv(m, bm), triton.cdiv(n, bn)
+            tiles = rows * cols
+            if (
+                tiles * sk < cus * policy["min_grid_coverage"]
+                and m * n < tiles * bm * bn * policy["min_tile_efficiency"]
+            ):
+                inefficient.append(config)
+                continue
         legal.append(config)
+    if inefficient and not any(
+        c.kwargs.get("FAMILY", 0) in (_Algorithm.DEFAULT, _Algorithm.TILED)
+        for c in legal
+    ):
+        legal.extend(inefficient)
     return legal
 
 
-def _asm_configs(family):
-    return runtime.get_tuned_config(_ASM_CONFIG_NAMES[family]) if family else []
+@lru_cache(maxsize=128)
+def _registered_geometry(plan, geometry):
+    return any(_geometry(cfg) == geometry for cfg in _specializations().get(plan, ()))
 
 
-def _extra_configs(family):
-    if family in _INDEXER_CONFIG_NAMES:
-        return runtime.get_tuned_config(_INDEXER_CONFIG_NAMES[family])
-    return _asm_configs(family)
+def _extra_configs(families, buffered=False):
+    catalog = _specializations()
+    configs = [
+        cfg for f in families for cfg in catalog[f] if _can_launch(cfg.num_warps)
+    ]
+    if buffered:
+        configs.extend(_tuned("mm_w8a8_fp8_buffered"))
+    return configs
 
 
 class _PipelineTuner(LibTuner.get("flagtune")):
-    def __init__(self, *args, asm_family=0, **kwargs):
-        self.asm_family = asm_family
+    def __init__(self, *args, families=(), buffered=False, **kwargs):
+        self.buffered = buffered
+        self.families = families
         super().__init__(*args, **kwargs)
 
     @cached_property
@@ -3058,6 +3535,7 @@ class _PipelineTuner(LibTuner.get("flagtune")):
         backend = Path(__file__).parent.parent
         files = (
             Path(__file__),
+            _POLICY_PATH,
             backend / "tune_configs.yaml",
             backend / "mm_w8a8_fp8_hygon_expand.yaml",
         )
@@ -3068,16 +3546,24 @@ class _PipelineTuner(LibTuner.get("flagtune")):
         if mode is runtime.TuningMode.EXPANDED:
             configs = [
                 *configs,
-                *_extra_configs(self.asm_family),
+                *_extra_configs(self.families, self.buffered),
             ]
+        # ConfigCache stores a fixed set of columns for each search space.
+        fields = sorted(set().union(*(cfg.kwargs for cfg in configs)))
+        defaults = dict.fromkeys(fields, 0)
+        defaults["GROUP_M"] = 1
+        configs = _resolve_configs(configs)
+        for cfg in configs:
+            cfg.kwargs = {**defaults, **cfg.kwargs}
+
         return configs, strategy
 
 
-@lru_cache(maxsize=len(_ASM_CONFIG_NAMES) + len(_INDEXER_CONFIG_NAMES) + 1)
-def _get_tuner(asm_family=0):
+@lru_cache(maxsize=64)
+def _get_tuner(families=(), buffered=False):
     configs = [
-        *runtime.get_tuned_config("mm_w8a8_fp8"),
-        *_extra_configs(asm_family),
+        *_tuned("mm_w8a8_fp8"),
+        *_extra_configs(families, buffered),
     ]
     tuner = _PipelineTuner(
         _Pipeline(),
@@ -3093,9 +3579,35 @@ def _get_tuner(asm_family=0):
         use_cuda_graph=True,
         flagtune_op_name="mm_w8a8_fp8",
         flagtune_expand_op_name="mm_w8a8_fp8_hygon",
-        asm_family=asm_family,
+        families=families,
+        buffered=buffered,
     )
     return tuner
+
+
+def _candidate_groups(a, b, sa, sb, out):
+    m, k = a.shape
+    n = b.shape[1]
+    if not _asm_eligible(a, b, sa, sb, out):
+        return (), False
+    groups = [
+        f
+        for f in _specializations()
+        if _eligible_variants(f, m, n, k)
+        and (
+            f.algorithm != _Algorithm.WS_WIDE
+            or f.bm != 128
+            or os.getenv(
+                "FLAGGEMS_HYGON_FP8_WS_WIDE",
+                os.getenv("FLAGGEMS_HYGON_FP8_K11_LAB", "1"),
+            )
+            == "1"
+        )
+    ]
+
+    return tuple(groups), _indexer_sync_domain(m, n, k) or (
+        _buffer_domain(m, n, k) and _supports_buffer_mode()
+    )
 
 
 def _run(a, b, scale_a, scale_b, out, m, n, k):
@@ -3103,22 +3615,8 @@ def _run(a, b, scale_a, scale_b, out, m, n, k):
         return out
     sa, sb = scale_a.reshape(-1), scale_b.reshape(-1)
     with torch_device_fn.device(a.device), _LOCK:
-        family = 0
-        for candidate in _ASM_CONFIG_NAMES:
-            if (
-                candidate == _Family.K11
-                and os.getenv("FLAGGEMS_HYGON_FP8_K11_LAB", "1") != "1"
-            ):
-                continue
-            if _asm_family_eligible(candidate, a, b, sa, sb, out):
-                family = candidate
-                break
-        if not family:
-            for candidate in _INDEXER_CONFIG_NAMES:
-                if _indexer_tiled_eligible(candidate, a, b, sa, sb, out):
-                    family = candidate
-                    break
-        tuner = _get_tuner(family)
+        families, buffered = _candidate_groups(a, b, sa, sb, out)
+        tuner = _get_tuner(families, buffered)
         tuner.apply_flagtune()
         tuner.run(
             a, b, sa, sb, out, m, n, k, sa.numel() == 1, sb.numel() == 1, str(a.device)
