@@ -719,7 +719,6 @@ def test_sparse_softmax_backward_coalesce_fallback_dtypes(dtype):
     utils.gems_assert_equal(result_v, utils.to_reference(ref.values()))
 
 
-
 @pytest.mark.sparse_softmax_backward_data
 def test_sparse_softmax_backward_uncoalesced_strided_values():
     """Uncoalesced COO with duplicate coords and strided values must coalesce accurately."""
@@ -740,8 +739,8 @@ def test_sparse_softmax_backward_uncoalesced_strided_values():
     ref = torch.ops.aten._sparse_softmax_backward_data(
         grad, out, -1, placeholder
     ).coalesce()
-    res = flag_gems._sparse_softmax_backward_data(
-        grad, out, -1, placeholder
-    ).coalesce()
+    res = flag_gems._sparse_softmax_backward_data(grad, out, -1, placeholder).coalesce()
     utils.gems_assert_equal(res.indices(), utils.to_reference(ref.indices()))
-    utils.gems_assert_close(res.values(), utils.to_reference(ref.values()), torch.float32)
+    utils.gems_assert_close(
+        res.values(), utils.to_reference(ref.values()), torch.float32
+    )
