@@ -671,7 +671,7 @@ def _launch_flat(jitfn, key, grid, block, a, b, n, *extra):
                     md = None
                 else:
                     md = k.launch_metadata((g0, 1, 1), stream, a, b, n, block, *extra)
-                k.greater_(
+                k.run(
                     g0,
                     1,
                     1,

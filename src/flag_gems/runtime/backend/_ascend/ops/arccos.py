@@ -51,6 +51,8 @@ def _num_vectorcore():
 
 def arccos(x):
     logger.debug("GEMS_ASCEND ARCCOS")
+    if not x.dtype.is_floating_point:
+        x = x.to(torch.get_default_dtype())
     numel = x.numel()
     out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
     if numel == 0:
