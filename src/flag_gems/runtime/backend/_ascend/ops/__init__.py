@@ -118,6 +118,7 @@ from .concat import concat
 from .concatenate import concatenate
 from .conv2d import conv2d
 from .conv_tbc import conv_tbc, conv_tbc_out
+from .convolution import convolution
 from .convolution_backward import convolution_backward, convolution_backward_out
 from .copy import copy, copy_
 from .corrcoef import corrcoef
@@ -684,6 +685,7 @@ __all__ = [
     "conv2d",
     "conv_tbc",
     "conv_tbc_out",
+    "convolution",
     "convolution_backward",
     "convolution_backward_out",
     "copy",
