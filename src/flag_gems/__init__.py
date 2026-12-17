@@ -2523,7 +2523,7 @@ _FULL_CONFIG = (
         relu,
         None,
         (
-            ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
             if relu is _ops.relu
             else ()
         ),

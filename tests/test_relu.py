@@ -51,6 +51,10 @@ def test_relu_(shape, dtype):
 @pytest.mark.relu_backward
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.relu is not flag_gems.ops.relu,
+    reason="requires the generic relu implementation",
+)
 def test_relu_backward(shape, dtype):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     grad = torch.randn(shape, dtype=dtype, device=flag_gems.device)
@@ -80,6 +84,10 @@ def test_relu_backward_boundary(dtype):
 
 @pytest.mark.relu_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.relu is not flag_gems.ops.relu,
+    reason="requires the generic relu implementation",
+)
 def test_relu_backward_noncontiguous(dtype):
     inp = torch.randn((47, 31), dtype=dtype, device=flag_gems.device).t()
     grad = torch.randn((47, 31), dtype=dtype, device=flag_gems.device).t()
@@ -94,6 +102,10 @@ def test_relu_backward_noncontiguous(dtype):
 
 
 @pytest.mark.relu_backward
+@pytest.mark.skipif(
+    flag_gems.relu is not flag_gems.ops.relu,
+    reason="requires the generic relu implementation",
+)
 def test_relu_backward_registered_fallthrough():
     inp = torch.randn((7, 11), device=flag_gems.device, requires_grad=True)
     grad = torch.randn_like(inp)
@@ -102,33 +114,45 @@ def test_relu_backward_registered_fallthrough():
         torch.relu(ref_inp), ref_inp, utils.to_reference(grad)
     )
 
-    lib = torch.library.Library("aten", "IMPL")
-    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
+    missing = object()
+    previous_registrar = getattr(flag_gems, "current_work_registrar", missing)
     try:
-        with patch.object(lib, "impl", wraps=lib.impl) as register:
-            flag_gems.only_enable(lib=lib, include=["relu"])
-        register.assert_any_call(
-            "relu", torch.library.fallthrough_kernel, flag_gems.AUTOGRAD_DISPATCH_KEY
-        )
-        out = torch.relu(inp)
-        if flag_gems.relu is flag_gems.ops.relu:
-            assert "ReluFunction" in type(out.grad_fn).__name__
-        (result,) = torch.autograd.grad(out, inp, grad)
+        with torch.library._scoped_library("aten", "IMPL") as lib:
+            with patch.object(lib, "impl", wraps=lib.impl) as register:
+                flag_gems.only_enable(lib=lib, include=["relu"])
+            register.assert_any_call(
+                "relu",
+                torch.library.fallthrough_kernel,
+                flag_gems.AUTOGRAD_BACKEND_DISPATCH_KEY,
+            )
+            out = torch.relu(inp)
+            if flag_gems.relu is flag_gems.ops.relu:
+                assert "ReluFunction" in type(out.grad_fn).__name__
+            (result,) = torch.autograd.grad(out, inp, grad)
+
+            cpu_input = torch.tensor([-1.0, 2.0], device="cpu", requires_grad=True)
+            (cpu_grad,) = torch.autograd.grad(torch.relu(cpu_input).sum(), cpu_input)
+            utils.gems_assert_equal(cpu_grad, torch.tensor([0.0, 1.0], device="cpu"))
     finally:
-        lib._destroy()
-        flag_gems.current_work_registrar = previous_registrar
+        if previous_registrar is missing:
+            del flag_gems.current_work_registrar
+        else:
+            flag_gems.current_work_registrar = previous_registrar
 
     utils.gems_assert_equal(result, expected)
 
 
 @pytest.mark.relu_backward
+@pytest.mark.skipif(
+    flag_gems.relu is not flag_gems.ops.relu,
+    reason="requires the generic relu implementation",
+)
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia",
+    reason="ProfilerActivity.CUDA is only available on NVIDIA hardware",
+)
 def test_relu_backward_single_kernel():
     from torch.profiler import ProfilerActivity, profile
-
-    if flag_gems.vendor_name == "enflame":
-        pytest.skip(
-            "torch.profiler does not populate GCU device_time_total on enflame backend"
-        )
 
     inp = torch.randn(
         (64, 129), dtype=torch.float32, device=flag_gems.device, requires_grad=True
@@ -160,4 +184,4 @@ def test_relu_backward_nan_result():
     grad = torch.tensor([2.0, 3.0, 4.0], device=device)
     expected = torch.ops.aten.threshold_backward(grad, result, 0)
     actual = flag_gems.relu_backward(grad, result)
-    torch.testing.assert_close(actual, expected)
+    utils.gems_assert_equal(actual, utils.to_reference(expected))
