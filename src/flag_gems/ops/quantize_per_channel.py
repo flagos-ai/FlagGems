@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
 
@@ -235,7 +236,7 @@ def _check_zero_points_on_host(zero_points, q_min, q_max, use_float_zero_point):
     reports "below lower bound".
     """
     scheme = "float_qparams" if use_float_zero_point else "affine"
-    prefix = f"quantize_tensor_per_channel_{scheme}_cuda"
+    prefix = f"quantize_tensor_per_channel_{scheme}_{runtime_device.name}"
     if zero_points.numel() == 0:
         return
     zp_min = zero_points.min().item()
