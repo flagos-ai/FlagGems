@@ -122,16 +122,13 @@ def test_backward_real_dispatch(name):
     reference = call(lambda x: unary_reference(name, x), refs)
     grad = torch.randn_like(reference)
     expected = torch.autograd.grad(reference, refs, grad)
-    lib = torch.library.Library("aten", "IMPL")
-    try:
+    with torch.library._scoped_library("aten", "IMPL") as lib:
         flag_gems.only_enable(lib=lib, include=[name])
         target = getattr(torch.ops.aten, name)
         out = call(target, inputs)
         assert out.grad_fn is not None
         assert not type(out.grad_fn).__name__.endswith("Backward0")
         actual = torch.autograd.grad(out, inputs, grad)
-    finally:
-        lib._destroy()
     for got, want in zip(actual, expected):
         utils.gems_assert_close(got, utils.to_reference(want), got.dtype)
 
