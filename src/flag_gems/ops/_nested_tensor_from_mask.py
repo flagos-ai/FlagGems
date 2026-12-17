@@ -123,6 +123,7 @@ def _nested_tensor_from_mask_unpack_kernel(
     lengths,
     offsets,
     grad_t,
+    num_tiles,
     L: tl.constexpr,
     D: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -144,11 +145,12 @@ def _nested_tensor_from_mask_unpack_kernel(
     64-bit arithmetic: a padded tensor may exceed 2**31 elements even when every
     component is small.
     """
-    n = tle.program_id(0)
-    tile = tle.program_id(1)
+    pid = tle.program_id(0)
+    n = pid // num_tiles
+    tile = pid % num_tiles
     count = tl.load(lengths + n).to(tl.int64) * D
     src_base = tl.load(offsets + n).to(tl.int64)
-    idx = tile * BLOCK + tl.arange(0, BLOCK)
+    idx = tile.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     v = tl.load(grad_values + src_base + idx, mask=idx < count, other=0)
     dst_base = n.to(tl.int64) * (L * D)
     dst = grad_t + dst_base + idx
@@ -214,8 +216,10 @@ class NestedTensorFromMaskFunction(torch.autograd.Function):
         ctx.dense_shape = (N, L, D)
         span = L * D
         block = 1024 if span >= 1024 else 1 << (span - 1).bit_length()
+        num_tiles = (span + block - 1) // block
         ctx.launch = (
-            (N, (span + block - 1) // block),
+            (N * num_tiles,),
+            num_tiles,
             block,
             span % block != 0,
             N * span == 0,
@@ -330,13 +334,15 @@ def _nested_tensor_from_mask_dense_grad(
     if launch is None:
         span = L * D
         block = min(1024, triton.next_power_of_2(max(span, 1)))
+        num_tiles = triton.cdiv(span, block)
         launch = (
-            (N, triton.cdiv(span, block)),
+            (N * num_tiles,),
+            num_tiles,
             block,
             span % block != 0,
             N * span == 0,
         )
-    grid, block, masked, empty = launch
+    grid, num_tiles, block, masked, empty = launch
     grad_t = torch.empty((N, L, D), dtype=grad_values.dtype, device=grad_values.device)
     if not empty:
         with torch_device_fn.device(grad_t.device):
@@ -345,6 +351,7 @@ def _nested_tensor_from_mask_dense_grad(
                 lengths,
                 storage_offsets,
                 grad_t,
+                num_tiles,
                 L,
                 D,
                 block,

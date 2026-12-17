@@ -368,3 +368,25 @@ def test_nested_tensor_from_mask_backward_all_empty(dtype):
     )
     assert res_grad.shape == (N, L, D)
     assert torch.count_nonzero(res_grad) == 0
+
+
+
+@pytest.mark.nested_tensor_from_mask_backward
+def test_nested_tensor_from_mask_backward_large_tile_count():
+    """Dense shapes with > 65535 tiles per component must not overflow grid.y."""
+    N, L, D = 1, 16384, 4096
+    dtype = torch.float16
+    t = torch.randn((N, L, D), dtype=dtype, device=flag_gems.device, requires_grad=True)
+    mask = torch.zeros((N, L), dtype=torch.bool, device=flag_gems.device)
+    mask[0, :3] = True
+
+    res_out = flag_gems._nested_tensor_from_mask(t, mask, mask_check=True)
+    values = torch.randn_like(res_out.values())
+    grad_out = _matching_grad_out(res_out, values, t.device)
+    (res_grad,) = torch.autograd.grad(res_out, (t,), grad_out)
+
+    assert res_grad.shape == (N, L, D)
+    utils.gems_assert_close(
+        res_grad[0, :3], utils.to_reference(values.reshape(3, D)), dtype
+    )
+    assert torch.count_nonzero(res_grad[0, 3:]) == 0
