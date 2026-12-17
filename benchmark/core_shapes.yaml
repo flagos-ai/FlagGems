@@ -719,6 +719,37 @@ IntMMBenchmark:
     - [256, 2048, 2048]
   shape_desc: "M, N, K"
 
+HygonMmW8A8Int8CoreBenchmark:
+  # GLM-5.2 W8A8 INT8 NT traces (0773f8e4), combined across three scenarios.
+  # Allocate max(1, round(24 * call share)) slots per (N, K) and select M
+  # at the midpoint of each equal-mass interval of its call-count CDF.
+  shapes:
+    - [1, 64, 128, 6144]
+    - [1, 8, 256, 6144]
+    - [1, 48, 256, 6144]
+    - [1, 88, 256, 6144]
+    - [1, 3840, 256, 6144]
+    - [1, 8, 1024, 2048]
+    - [1, 48, 1024, 2048]
+    - [1, 88, 1024, 2048]
+    - [1, 3840, 1024, 2048]
+    - [1, 64, 1536, 6144]
+    - [1, 8, 2624, 6144]
+    - [1, 48, 2624, 6144]
+    - [1, 88, 2624, 6144]
+    - [1, 3840, 2624, 6144]
+    - [1, 64, 4096, 2048]
+    - [1, 8, 6144, 128]
+    - [1, 48, 6144, 128]
+    - [1, 88, 6144, 128]
+    - [1, 3840, 6144, 128]
+    - [1, 64, 6144, 768]
+    - [1, 8, 6144, 1024]
+    - [1, 48, 6144, 1024]
+    - [1, 88, 6144, 1024]
+    - [1, 3840, 6144, 1024]
+  shape_desc: "B, M, N, K"
+
 BlasBenchmark:
   shapes:
     - [2, 384, 384, 384]
