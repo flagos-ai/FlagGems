@@ -241,7 +241,7 @@ def _pointwise_flat(
     i = tl.program_id(0) * B + tl.arange(0, B)
     live = i < N
     g = tl.load(G + i, live, other=0).to(O.dtype.element_ty)
-    x = tl.load(X + i, live, other=0).to(O.dtype.element_ty)
+    x = tl.load(X + i, live, other=0)
     value = _sinh_value(g, x)
     tl.store(O + i, value, live)
 
