@@ -24,7 +24,7 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.tensor_wrapper import StridedBuffer
 
-from .argsort import _MAX_BATCH_PROGRAMS, _argsort_impl, _paired_sort_jit
+from .argsort import _MAX_BATCH_PROGRAMS, _argsort_impl
 
 logger = logging.getLogger(__name__)
 
@@ -117,38 +117,7 @@ def _sort_rows_kernel(
         tl.store(indices_out + offsets, permutation.to(tl.int64), valid)
 
 
-# Reuse argsort's scoped paired-sort lowering to obtain native stable indices.
-@_paired_sort_jit
-def _sort_paired_rows_kernel(
-    X,
-    Y,
-    indices_out,
-    N: tl.constexpr,
-    R: tl.constexpr,
-    DESC: tl.constexpr,
-):
-    # Each row is sorted independently. Keep enough rows per program to
-    # amortize the per-tile work on short contiguous axes.
-    offsets = tl.program_id(0).to(tl.int64) * R * N + tl.arange(0, R * N)
-    original = tl.reshape(tl.load(X + offsets), (R, N))
-    x = original.to(tl.float32)
-    normalized = tl.where(x != x, float("nan"), x)
-    value = al.sort(normalized, dim=1, descending=DESC)
-    permutation = value.to(tl.int32, bitcast=True)
-    if original.dtype.primitive_bitwidth == 16:
-        raw = original.to(tl.int16, bitcast=True).to(tl.float32)
-        restored = (
-            tl.gather(raw, permutation, axis=1)
-            .to(tl.int16)
-            .to(original.dtype, bitcast=True)
-        )
-    else:
-        restored = tl.gather(original, permutation, axis=1)
-    tl.store(Y + offsets, tl.reshape(restored, (R * N,)))
-    tl.store(indices_out + offsets, tl.reshape(permutation, (R * N,)).to(tl.int64))
-
-
-@_paired_sort_jit
+@triton.jit
 def _sort_tiles_kernel(X, Keys, Indices, N, B: tl.constexpr, DESC: tl.constexpr):
     task = tl.program_id(0)
     tiles = tl.cdiv(N, B)
@@ -162,11 +131,21 @@ def _sort_tiles_kernel(X, Keys, Indices, N, B: tl.constexpr, DESC: tl.constexpr)
     mag = raw & 0x7FFFFFFF
     raw = tl.where(mag == 0, 0, raw)
     raw = tl.where(mag > 0x7F800000, 0x7FC00000, raw)
-    value = tl.where(valid, raw, -0x00800000 if DESC else 0x7FC00000).to(
-        tl.float32, bitcast=True
-    )
-    ordered = al.sort(value, descending=DESC)
-    perm = ordered.to(tl.int32, bitcast=True)
+    bits = tl.where(valid, raw, -0x00800000 if DESC else 0x7FC00000)
+    # A 16-bit digit and the lane fit in the finite positive FP32 bit range.
+    # Sorting the low digit first makes each high-digit tie stable.
+    key = bits ^ tl.where(bits < 0, -1, -2147483648)
+    if DESC:
+        key = key ^ -1
+    low = (key & 65535).to(tl.int32) * B + lane
+    first = al.sort((low + 8388608).to(tl.float32, bitcast=True))
+    perm = first.to(tl.int32, bitcast=True) & (B - 1)
+    high = tl.gather(((key >> 16) & 65535).to(tl.float32), perm, 0)
+    code = high.to(tl.int32) * B + lane
+    second = al.sort((code + 8388608).to(tl.float32, bitcast=True))
+    order = second.to(tl.int32, bitcast=True) & (B - 1)
+    perm = tl.gather(perm.to(tl.float32), order, 0).to(tl.int32)
+    ordered = tl.gather(bits.to(tl.float32, bitcast=True), perm, 0)
     tl.store(Keys + offset, ordered, valid)
     tl.store(Indices + offset, start + perm, valid)
 
@@ -205,7 +184,7 @@ def _sort_partition_kernel(K, C, N, RUN, B: tl.constexpr, DESC: tl.constexpr):
     tl.store(C + task, lo)
 
 
-@_paired_sort_jit
+@triton.jit
 def _sort_merge_kernel(
     K,
     indices_in,
@@ -260,13 +239,21 @@ def _sort_merge_kernel(
         tl.gather(bi.to(tl.float32, bitcast=True), shifted, 0),
     )
     valid = lane < count
-    key = tl.where(valid, key, -0x00800000 if DESC else 0x7FC00000).to(
-        tl.float32, bitcast=True
-    )
-    # Equal keys from the earlier run precede those in the later one.
-    ordered = al.sort(key, descending=DESC)
-    perm = ordered.to(tl.int32, bitcast=True)
-    ordered = tl.gather(key, perm, 0)
+    bits = tl.where(valid, key, -0x00800000 if DESC else 0x7FC00000)
+    # Use the same two stable digits as the initial tiles. Keep this inline
+    # because CANN 9.0 cannot lower a helper returning the permutation tensor.
+    key = bits ^ tl.where(bits < 0, -1, -2147483648)
+    if DESC:
+        key = key ^ -1
+    low = (key & 65535).to(tl.int32) * B + lane
+    first = al.sort((low + 8388608).to(tl.float32, bitcast=True))
+    perm = first.to(tl.int32, bitcast=True) & (B - 1)
+    high = tl.gather(((key >> 16) & 65535).to(tl.float32), perm, 0)
+    code = high.to(tl.int32) * B + lane
+    second = al.sort((code + 8388608).to(tl.float32, bitcast=True))
+    order = second.to(tl.int32, bitcast=True) & (B - 1)
+    perm = tl.gather(perm.to(tl.float32), order, 0).to(tl.int32)
+    ordered = tl.gather(bits.to(tl.float32, bitcast=True), perm, 0)
     original = tl.gather(index, perm, 0).to(tl.int32, bitcast=True)
     dest = base + start + lane
     if FINAL:
@@ -358,6 +345,13 @@ def _tle_long_sort():
 
         if Version(get_cann_version(module="CANN")) < Version("9.2.1"):
             return None
+        import triton.experimental.tle as tle_api
+
+        if not tle_api.is_tle_supported(
+            ("dsa.alloc", "dsa.copy", "dsa.subview", "dsa.to_tensor")
+        ):
+            return None
+
         from ._sort_tle import sort_long_rows
 
         return sort_long_rows
@@ -386,14 +380,17 @@ def sort_stable(inp, *, stable, dim=-1, descending=False):
     n = inp.shape[dim] if rank else 1
     if (
         inp.numel() > 0
-        and 4096 < n <= 262144
+        and 2048 < n <= 262144
         and dim == rank - 1
         and inp.is_contiguous()
         and inp.dtype in (torch.float16, torch.bfloat16, torch.float32)
     ):
         with torch_device_fn.device(inp.device):
-            sort_rows = _tle_long_sort() or _sort_long_rows
-            return sort_rows(inp, descending)
+            if n > 4096:
+                tle_sort = _tle_long_sort()
+                if tle_sort is not None:
+                    return tle_sort(inp, descending)
+            return _sort_long_rows(inp, descending)
     out = torch.empty(inp.shape, dtype=inp.dtype, device=inp.device)
     if inp.numel() == 0:
         return out, torch.empty(inp.shape, dtype=torch.int64, device=inp.device)
@@ -422,35 +419,7 @@ def sort_stable(inp, *, stable, dim=-1, descending=False):
             )
         return out, indices
     if (
-        32 <= n <= 4096
-        and n & (n - 1) == 0
-        and dim == rank - 1
-        and inp.is_contiguous()
-        and inp.numel() // n <= 32768
-        and inp.dtype in (torch.float16, torch.bfloat16, torch.float32)
-    ):
-        indices = torch.empty(inp.shape, dtype=torch.int64, device=inp.device)
-        rows = inp.numel() // n
-        with torch_device_fn.device(inp.device):
-            batch = min(
-                8 if 128 <= n <= 256 else 4,
-                4096 // n,
-                max(1, triton.next_power_of_2(rows) // 16),
-                rows & -rows,
-            )
-            _sort_paired_rows_kernel[(rows // batch,)](
-                inp,
-                out,
-                indices,
-                n,
-                batch,
-                descending,
-                num_warps=4,
-                num_stages=1,
-            )
-        return out, indices
-    if (
-        2 <= n <= 1024
+        2 <= n <= 2048
         and dim == rank - 1
         and inp.is_contiguous()
         and inp.dtype
@@ -459,8 +428,10 @@ def sort_stable(inp, *, stable, dim=-1, descending=False):
         indices = torch.empty(inp.shape, dtype=torch.int64, device=inp.device)
         rows = inp.numel() // n
         block = max(32, triton.next_power_of_2(n))
+        batch = min(8, 2048 // block, max(1, rows // 16))
+        batch = 1 << (batch.bit_length() - 1)
         with torch_device_fn.device(inp.device):
-            _sort_rows_kernel[(min(rows, 32768),)](
+            _sort_rows_kernel[(min(triton.cdiv(rows, batch), 32768),)](
                 inp,
                 out,
                 indices,
@@ -473,7 +444,7 @@ def sort_stable(inp, *, stable, dim=-1, descending=False):
                 1,
                 block,
                 block.bit_length() - 1,
-                1,
+                batch,
                 descending,
                 num_warps=4,
                 num_stages=1,
@@ -501,7 +472,7 @@ def sort_stable(inp, *, stable, dim=-1, descending=False):
 def _sort_long_rows(x, descending):
     n = x.shape[-1]
     rows = x.numel() // n
-    block = 4096
+    block = 2048
     tiles = triton.cdiv(n, block)
     batch = min(
         rows, max(1, _MAX_BATCH_PROGRAMS // triton.cdiv(triton.next_power_of_2(n), 256))
