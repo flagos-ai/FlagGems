@@ -24,9 +24,8 @@ The depthwise weight has shape ``(C, 1, kD, kH, kW)``. ATen's forward accepts
 any ``C`` that equals the input channel count, but its autograd backward only
 implements ``input.shape[1] == 1``: with ``in_channels > 1`` the forward
 succeeds and the backward raises "expected input[...] to have 1 channels".
-Consequently the *native autograd reference* is only available for ``C == 1``;
-for ``C > 1`` the reference is a grouped ``conv3d`` with ``groups == C``, which
-is the same mathematical operator and whose grads ATen does implement.
+Multi-channel cases and CPU references use the equivalent grouped ``conv3d``
+with ``groups == C``. Devices without FP64 support use the CPU reference.
 """
 
 import pytest
@@ -69,52 +68,78 @@ def _kernel_volume(weight_shape):
     return volume
 
 
-def _reference_forward(inp, weight, bias, kernel, stride, padding, dilation):
-    """Reference depthwise 3D convolution in float64.
-
-    ATen's ``aten::conv_depthwise3d`` autograd only supports one input channel,
-    so multi-channel cases go through the equivalent grouped convolution.
-    """
-    channels = inp.shape[1]
-    if channels == 1:
-        return torch.ops.aten.conv_depthwise3d(
-            inp, weight, kernel, bias, stride, padding, dilation
-        )
-    return torch.nn.functional.conv3d(
-        inp,
-        weight,
-        bias,
-        stride=tuple(stride),
-        padding=tuple(padding),
-        dilation=tuple(dilation),
-        groups=channels,
-    )
+def _to_reference(tensor):
+    # Move first so backends without double support never see an FP64 tensor.
+    if not utils.fp64_is_supported:
+        return tensor.cpu().double()
+    return utils.to_reference(tensor, upcast=True)
 
 
 def _reference_grads(
-    inp, weight, bias, kernel, stride, padding, dilation, grad_output, dtype
+    inp, weight, bias, kernel, stride, padding, dilation, grad_output=None
 ):
-    """ATen autograd gradients of the reference forward, in ``dtype``."""
-    ref_inp = inp.detach().to(dtype=torch.float64).requires_grad_(True)
-    ref_weight = weight.detach().to(dtype=torch.float64).requires_grad_(True)
+    """Return the upstream gradient in the tested dtype and its reference grads."""
+    ref_inp = _to_reference(inp.detach()).requires_grad_(True)
+    ref_weight = _to_reference(weight.detach()).requires_grad_(True)
     ref_inputs = [ref_inp, ref_weight]
     ref_bias = None
     if bias is not None:
-        ref_bias = bias.detach().to(dtype=torch.float64).requires_grad_(True)
+        ref_bias = _to_reference(bias.detach()).requires_grad_(True)
         ref_inputs.append(ref_bias)
-    ref_out = _reference_forward(
-        ref_inp, ref_weight, ref_bias, kernel, stride, padding, dilation
-    )
-    grads = torch.autograd.grad(
-        ref_out, tuple(ref_inputs), grad_output.to(torch.float64)
-    )
-    return grads
+
+    # aten::conv_depthwise3d has no CPU kernel and its backward only supports C=1.
+    channels = inp.shape[1]
+    if ref_inp.device.type != "cpu" and channels == 1:
+        ref_out = torch.ops.aten.conv_depthwise3d(
+            ref_inp, ref_weight, kernel, ref_bias, stride, padding, dilation
+        )
+    else:
+        ref_out = torch.nn.functional.conv3d(
+            ref_inp, ref_weight, ref_bias, stride, padding, dilation, groups=channels
+        )
+
+    # Both paths must consume the same quantised upstream gradient.
+    if grad_output is None:
+        grad_output = torch.randn(ref_out.shape, device=inp.device, dtype=inp.dtype)
+    grads = torch.autograd.grad(ref_out, ref_inputs, _to_reference(grad_output))
+    return grad_output, grads
 
 
 def _call_backward(grad_output, inp, weight, kernel, stride, padding, dilation, bias):
     return flag_gems.conv_depthwise3d_backward(
         grad_output, inp, weight, kernel, stride, padding, dilation, bias=bias
     )
+
+
+@pytest.mark.conv_depthwise3d_backward
+def test_conv_depthwise3d_backward_cpu_reference(monkeypatch):
+    """Even a single channel needs grouped conv3d when device FP64 is unavailable."""
+    monkeypatch.setattr(utils, "fp64_is_supported", False)
+    inp = torch.randn((1, 1, 3, 3, 3), device=flag_gems.device)
+    weight = torch.randn((1, 1, 2, 2, 2), device=inp.device)
+    bias = torch.randn(1, device=inp.device)
+    grad, refs = _reference_grads(
+        inp, weight, bias, [2, 2, 2], [1, 1, 1], [0, 0, 0], [1, 1, 1]
+    )
+    assert grad.device == inp.device and grad.dtype == inp.dtype
+    assert all(ref.device.type == "cpu" and ref.dtype == torch.float64 for ref in refs)
+
+
+@pytest.mark.conv_depthwise3d_backward
+def test_conv_depthwise3d_backward_large_window():
+    """65,536 splits exceed the CUDA grid.y limit for both parameter gradients."""
+    inp = torch.ones(
+        (2, 1, 256, 256, 256), device=flag_gems.device, dtype=torch.float32
+    )
+    weight = torch.ones((1, 1, 1, 1, 1), device=inp.device, dtype=inp.dtype)
+    bias = torch.zeros(1, device=inp.device, dtype=inp.dtype)
+    ones = [1, 1, 1]
+    grad_input, grad_weight, grad_bias = _call_backward(
+        inp, inp, weight, ones, ones, [0, 0, 0], ones, bias
+    )
+    assert torch.equal(grad_input, inp)
+    assert grad_weight.item() == inp.numel()
+    assert grad_bias.item() == inp.numel()
 
 
 @pytest.mark.conv_depthwise3d_backward
@@ -136,29 +161,11 @@ def test_conv_depthwise3d_backward(
     if needs != "no_bias":
         bias = torch.randn(weight_shape[0], dtype=dtype, device=flag_gems.device)
 
-    # aten::conv_depthwise3d has no CPU implementation, so the reference stays
-    # on the device even under --ref cpu; gems_assert_close moves both tensors
-    # to the CPU before comparing.
-    out_shape = _reference_forward(
-        inp.to(torch.float64),
-        weight.to(torch.float64),
-        None if bias is None else bias.to(torch.float64),
-        kernel,
-        stride,
-        padding,
-        dilation,
-    ).shape
-    out_grad = torch.randn(out_shape, dtype=torch.float64, device=inp.device)
-    # The kernel is handed ``out_grad`` cast to ``dtype``, so the reference must
-    # consume that quantised gradient too: a full-float64 upstream gradient
-    # charges the kernel for an upstream rounding difference it never sees.
-    out_grad_q = out_grad.to(dtype)
-    ref_grads = _reference_grads(
-        inp, weight, bias, kernel, stride, padding, dilation, out_grad_q, dtype
+    out_grad, ref_grads = _reference_grads(
+        inp, weight, bias, kernel, stride, padding, dilation
     )
-
     res_in_grad, res_weight_grad, res_bias_grad = _call_backward(
-        out_grad_q, inp, weight, kernel, stride, padding, dilation, bias
+        out_grad, inp, weight, kernel, stride, padding, dilation, bias
     )
 
     assert res_in_grad.shape == inp.shape
@@ -205,20 +212,9 @@ def test_conv_depthwise3d_backward_multi_channel(
     bias = torch.randn(weight_shape[0], dtype=dtype, device=flag_gems.device)
     kernel = list(weight_shape[2:])
 
-    out_shape = torch.nn.functional.conv3d(
-        inp.to(torch.float64),
-        weight.to(torch.float64),
-        bias.to(torch.float64),
-        stride=tuple(stride),
-        padding=tuple(padding),
-        dilation=tuple(dilation),
-        groups=shape[1],
-    ).shape
-    out_grad = torch.randn(out_shape, dtype=torch.float64, device=inp.device).to(dtype)
-    ref_in_grad, ref_weight_grad, ref_bias_grad = _reference_grads(
-        inp, weight, bias, kernel, stride, padding, dilation, out_grad, dtype
+    out_grad, (ref_in_grad, ref_weight_grad, ref_bias_grad) = _reference_grads(
+        inp, weight, bias, kernel, stride, padding, dilation
     )
-
     res_in_grad, res_weight_grad, res_bias_grad = _call_backward(
         out_grad, inp, weight, kernel, stride, padding, dilation, bias
     )
@@ -245,12 +241,8 @@ def test_conv_depthwise3d_backward_every_channel_written(dtype):
     torch.manual_seed(0)
     inp = torch.randn((2, 3, 5, 6, 7), dtype=dtype, device=flag_gems.device)
     weight = torch.randn((3, 1, 2, 3, 2), dtype=dtype, device=flag_gems.device)
-    out_grad = torch.randn((2, 3, 5, 6, 7), dtype=dtype, device=flag_gems.device)
-
-    out_shape = torch.ops.aten.conv_depthwise3d(
-        inp, weight, [2, 3, 2], None, [1, 1, 1], [1, 1, 1], [1, 1, 1]
-    ).shape
-    out_grad = torch.randn(out_shape, dtype=dtype, device=flag_gems.device)
+    # With padding 1 and kernel (2, 3, 2), depth and width each grow by one.
+    out_grad = torch.randn((2, 3, 6, 6, 8), dtype=dtype, device=inp.device)
 
     res_in_grad, res_weight_grad, res_bias_grad = _call_backward(
         out_grad, inp, weight, [2, 3, 2], [1, 1, 1], [1, 1, 1], [1, 1, 1], None
@@ -342,15 +334,12 @@ def test_conv_depthwise3d_backward_noncontiguous_grad(dtype):
     weight = torch.randn((2, 1, 3, 3, 3), dtype=dtype, device=flag_gems.device)
     ones = [1, 1, 1]
     kernel = [3, 3, 3]
-    out_shape = torch.nn.functional.conv3d(inp, weight, None, padding=1, groups=2).shape
-    assert out_shape == inp.shape
-
-    base_grad = torch.randn((1, 1, *out_shape[2:]), dtype=dtype, device=inp.device)
-    out_grad = base_grad.expand(out_shape)
+    base_grad = torch.randn((1, 1, *inp.shape[2:]), dtype=dtype, device=inp.device)
+    out_grad = base_grad.expand(inp.shape)
     assert not out_grad.is_contiguous()
 
-    ref_in_grad, ref_weight_grad = _reference_grads(
-        inp, weight, None, kernel, ones, ones, ones, out_grad, dtype
+    _, (ref_in_grad, ref_weight_grad) = _reference_grads(
+        inp, weight, None, kernel, ones, ones, ones, out_grad
     )
 
     res_in_grad, res_weight_grad, _ = _call_backward(
@@ -374,11 +363,8 @@ def test_conv_depthwise3d_backward_fp64(dtype):
     weight = torch.randn((2, 1, 3, 3, 3), dtype=dtype, device=flag_gems.device)
     bias = torch.randn(2, dtype=dtype, device=flag_gems.device)
     ones = [1, 1, 1]
-    out_shape = torch.nn.functional.conv3d(inp, weight, bias, padding=1, groups=2).shape
-    out_grad = torch.randn(out_shape, dtype=dtype, device=inp.device)
-
-    ref_in_grad, ref_weight_grad, ref_bias_grad = _reference_grads(
-        inp, weight, bias, [3, 3, 3], ones, ones, ones, out_grad, dtype
+    out_grad, (ref_in_grad, ref_weight_grad, ref_bias_grad) = _reference_grads(
+        inp, weight, bias, [3, 3, 3], ones, ones, ones
     )
 
     res_in_grad, res_weight_grad, res_bias_grad = _call_backward(
@@ -426,13 +412,7 @@ class _SpyBackward:
 def test_conv_depthwise3d_backward_autograd_path(
     shape, weight_shape, stride, padding, dilation, dtype
 ):
-    """The real ``torch.ops.aten.conv_depthwise3d`` derivative runs our kernels.
-
-    Registering into the ATen *device* key does not displace PyTorch's Autograd
-    kernel, so the fallthrough entry is what makes ``ConvDepthwise3DFunction``
-    own the differentiable path. Assert both the ``grad_fn`` identity and that
-    the Triton helper was actually entered.
-    """
+    """Only the generic forward routes ATen autograd through the Triton helper."""
     # ``flag_gems.ops.conv_depthwise3d_backward`` names both the submodule and
     # the exported function, so the package attribute resolves to the function;
     # reach the module through ``sys.modules`` to patch what the autograd node
@@ -447,6 +427,10 @@ def test_conv_depthwise3d_backward_autograd_path(
     bias = torch.randn(weight_shape[0], dtype=dtype, device=flag_gems.device)
     kernel = list(weight_shape[2:])
 
+    out_grad, ref_grads = _reference_grads(
+        inp, weight, bias, kernel, stride, padding, dilation
+    )
+    uses_custom_backward = flag_gems.conv_depthwise3d is flag_gems.ops.conv_depthwise3d
     lib = torch.library.Library("aten", "IMPL")
     previous_registrar = getattr(flag_gems, "current_work_registrar", None)
     spy = _SpyBackward()
@@ -461,20 +445,10 @@ def test_conv_depthwise3d_backward_autograd_path(
         res_out = torch.ops.aten.conv_depthwise3d(
             res_inp, res_weight, kernel, res_bias, stride, padding, dilation
         )
-        assert "ConvDepthwise3DFunctionBackward" in type(res_out.grad_fn).__name__
+        assert res_out.grad_fn is not None
+        if uses_custom_backward:
+            assert "ConvDepthwise3DFunctionBackward" in type(res_out.grad_fn).__name__
 
-        ref_out = _reference_forward(
-            inp.detach().to(torch.float64),
-            weight.detach().to(torch.float64),
-            bias.detach().to(torch.float64),
-            kernel,
-            stride,
-            padding,
-            dilation,
-        )
-        out_grad = torch.randn(
-            ref_out.shape, dtype=torch.float64, device=inp.device
-        ).to(dtype)
         res_in_grad, res_weight_grad, res_bias_grad = torch.autograd.grad(
             res_out, (res_inp, res_weight, res_bias), out_grad
         )
@@ -483,12 +457,7 @@ def test_conv_depthwise3d_backward_autograd_path(
         lib._destroy()
         flag_gems.current_work_registrar = previous_registrar
 
-    # The custom node ran exactly once, through the real ATen entry point.
-    assert spy.calls == 1
-
-    ref_grads = _reference_grads(
-        inp, weight, bias, kernel, stride, padding, dilation, out_grad, dtype
-    )
+    assert spy.calls == int(uses_custom_backward)
     reduce_dim = _kernel_volume(weight_shape)
     utils.gems_assert_close(
         res_in_grad, ref_grads[0].cpu(), dtype, reduce_dim=reduce_dim
@@ -513,12 +482,8 @@ def test_conv_depthwise3d_backward_partial_grad_request(dtype):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     weight = torch.randn(weight_shape, dtype=dtype, device=flag_gems.device)
     bias = torch.randn(weight_shape[0], dtype=dtype, device=flag_gems.device)
-    out_grad = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-
+    out_grad, ref_grads = _reference_grads(inp, weight, bias, kernel, ones, ones, ones)
     all_grads = _call_backward(out_grad, inp, weight, kernel, ones, ones, ones, bias)
-    ref_grads = _reference_grads(
-        inp, weight, bias, kernel, ones, ones, ones, out_grad, dtype
-    )
     reduce_dim = _kernel_volume(weight_shape)
 
     lib = torch.library.Library("aten", "IMPL")
