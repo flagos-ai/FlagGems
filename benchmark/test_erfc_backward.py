@@ -15,7 +15,7 @@
 import pytest
 import torch
 
-from flag_gems.ops.erfc_backward import ErfcFunction
+import flag_gems
 
 from . import base, consts
 
@@ -28,7 +28,7 @@ def test_erfc_backward():
     bench = base.UnaryPointwiseBenchmark(
         op_name="erfc_backward",
         torch_op=torch.erfc,
-        gems_op=ErfcFunction.apply,
+        gems_op=flag_gems.erfc,
         dtypes=consts.FLOAT_DTYPES,
         is_backward=True,
     )
