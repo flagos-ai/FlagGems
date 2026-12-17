@@ -463,11 +463,11 @@ class ExpandFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, size):
-        from flag_gems.ops.expand import expand
+        from flag_gems.ops.expand import _expand_view
 
         ctx.input_shape = tuple(x.shape)
         ctx.input_dtype = x.dtype
-        return expand(x, size)
+        return _expand_view(x, size)
 
     @staticmethod
     def backward(ctx, grad_output):

@@ -48,7 +48,7 @@ def test_expand_backward():
     # ``aten::expand`` keeps its own ExpandBackward0 node (a sum_to_size), so
     # drive the gradient through the FlagGems autograd bridge explicitly --
     # otherwise this would time the native sum chain, not this kernel.
-    from flag_gems.ops.expand_backward import ExpandFunction
+    from flag_gems.ops.expand_backward import ExpandFunction  # noqa: flag_gems_dispatch
 
     bench = ExpandBackwardBenchmark(
         op_name="expand_backward",

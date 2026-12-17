@@ -21,19 +21,8 @@ import torch
 logger = logging.getLogger(__name__)
 
 
-def expand(inp: torch.Tensor, size: Sequence[int]) -> torch.Tensor:
-    """Expand tensor to specified size.
-
-    This is a zero-copy view operation that broadcasts dimensions with size 1
-    by setting their stride to 0.
-    """
-    logger.debug("GEMS EXPAND")
-
-    if isinstance(inp, torch.Tensor) and inp.requires_grad and torch.is_grad_enabled():
-        from flag_gems.ops.expand_backward import ExpandFunction
-
-        return ExpandFunction.apply(inp, size)
-
+def _expand_view(inp: torch.Tensor, size: Sequence[int]) -> torch.Tensor:
+    """Zero-copy broadcast view of ``inp`` at ``size`` (no autograd branching)."""
     # Normalize sizes to be a list
     input_shape = list(inp.shape)
     original_input_ndim = len(input_shape)
@@ -88,6 +77,17 @@ def expand(inp: torch.Tensor, size: Sequence[int]) -> torch.Tensor:
     # Use as_strided to create a view with the new shape and strides
     # This is a meta-information operation, no actual data is copied
     return torch.as_strided(inp, size, strides)
+
+
+def expand(inp: torch.Tensor, size: Sequence[int]) -> torch.Tensor:
+    """Expand tensor to specified size.
+
+    This is a zero-copy view operation that broadcasts dimensions with size 1
+    by setting their stride to 0.
+    """
+    logger.debug("GEMS EXPAND")
+
+    return _expand_view(inp, size)
 
 
 def expand_(inp: torch.Tensor, size: Sequence[int]) -> torch.Tensor:

@@ -55,7 +55,7 @@ def test_expand_backward(input_shape, size, dtype):
 def test_expand_backward_autograd(input_shape, size, dtype):
     """``aten::expand`` keeps ATen's own ExpandBackward0 node, so the gradient
     must be driven through the FlagGems autograd bridge explicitly."""
-    from flag_gems.ops.expand_backward import ExpandFunction
+    from flag_gems.ops.expand_backward import ExpandFunction  # noqa: flag_gems_dispatch
 
     torch.manual_seed(0)
     inp = torch.randn(
@@ -112,7 +112,7 @@ def test_expand_backward_empty(dtype):
 @pytest.mark.expand_backward
 def test_expand_backward_dispatch():
     """The bridge is reachable from the dispatched FlagGems ``expand`` forward."""
-    from flag_gems.ops.expand_backward import ExpandFunction
+    from flag_gems.ops.expand_backward import ExpandFunction  # noqa: flag_gems_dispatch
 
     torch.manual_seed(0)
     size = (4, 8)
