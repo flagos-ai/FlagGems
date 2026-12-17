@@ -370,7 +370,6 @@ def test_nested_tensor_from_mask_backward_all_empty(dtype):
     assert torch.count_nonzero(res_grad) == 0
 
 
-
 @pytest.mark.nested_tensor_from_mask_backward
 def test_nested_tensor_from_mask_backward_large_tile_count():
     """Dense shapes with > 65535 tiles per component must not overflow grid.y."""
