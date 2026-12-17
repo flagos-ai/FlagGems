@@ -2128,9 +2128,10 @@ def _aten_flash_backward(
     scale_log2 = None
     lse_scale = math.log2(math.e)
     if device.vendor_name == "iluvatar":
-        # CoreX 4.4's head-dimension kernels save either -ln or -log2 LSE.
-        # This mapping is validated for every multiple of 8 through D=256.
-        lse_scale = -math.log2(math.e) if dim in (32, 96, 160, 192, 256) else -1.0
+        # CoreX saves LSE as -log2(sum(exp(scores))) for every head dim
+        # (measured on BI-V150 across D=8..256, including the former
+        # D=32/96/160/192/256 special cases).
+        lse_scale = -1.0
     launch_options = {"FULL_PRECISION": True} if _full_precision else {}
     cuda_flash_arithmetic = device.vendor_name in ("nvidia", "thead")
     if cuda_flash_arithmetic or device.vendor_name == "iluvatar":
