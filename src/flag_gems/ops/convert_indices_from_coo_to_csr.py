@@ -75,12 +75,20 @@ def _coo_to_csr_lower_bound_kernel(
     for _ in range(steps):
         mid = (lo + hi) >> 1
         m = mid < n
-        v = tl.load(idx_ptr + mid * stride, mask=m, other=0)
+        # Clamped load + select: an all-false masked load feeds the search
+        # on some backends and poisons ``lo`` (an empty index vector then
+        # produced garbage pointers instead of zeros).
+        safe_mid = tl.minimum(mid, tl.maximum(n - 1, 0))
+        v = tl.load(idx_ptr + safe_mid * stride)
+        v = tl.where(m, v, tl.zeros((BLOCK_K,), v.dtype))
         c = m & (v.to(tl.int32) < k)
         lo = tl.where(c, mid + 1, lo)
         hi = tl.where(c, hi, mid)
 
-    tl.store(out_ptr + k, lo.to(out_ptr.dtype.element_ty), mask=k <= size)
+    # Unmasked store: the host sizes the buffer to the whole grid, and a
+    # partially-active masked store spills lanes past its mask on some
+    # backends (it wrote into the sentinel around the caller's out view).
+    tl.store(out_ptr + k, lo.to(out_ptr.dtype.element_ty))
 
 
 def _check_size(size):
@@ -147,18 +155,20 @@ def _convert_indices_from_coo_to_csr(self, size, *, out_int32=False, out=None):
         if out.numel() != size + 1:
             out.resize_(size + 1)
 
-    # A non-contiguous out buffer is written through a contiguous staging
-    # buffer: the kernel addresses the output linearly, and the native kernel
-    # silently ignores out strides, whereas the schema promises a correct write.
-    target = out
-    staging = None
-    if not out.is_contiguous():
-        staging = torch.empty(size + 1, dtype=out_dtype, device=inp.device)
-        target = staging
+    # The kernel stores unmasked into a whole grid of padded slots, so the
+    # exact out buffer is filled by a copy afterwards (also covering a
+    # non-contiguous or offset out view).
+    n_out = size + 1
+    n_pad = triton.cdiv(n_out, _BLOCK_K) * _BLOCK_K
+    staging = torch.empty(n_pad, dtype=out_dtype, device=inp.device)
+    target = staging
 
     grid = (triton.cdiv(size + 1, _BLOCK_K),)
+    # With no indices the clamped search address is never used, but it still
+    # has to point at valid memory; the output buffer is a safe stand-in.
+    idx_arg = inp if n > 0 else target
     _coo_to_csr_lower_bound_kernel[grid](
-        inp,
+        idx_arg,
         target,
         n,
         size,
@@ -167,8 +177,7 @@ def _convert_indices_from_coo_to_csr(self, size, *, out_int32=False, out=None):
         BLOCK_K=_BLOCK_K,
         num_warps=_NUM_WARPS,
     )
-    if staging is not None:
-        out.copy_(staging)
+    out.copy_(staging[:n_out])
     return out
 
 
