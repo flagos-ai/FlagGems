@@ -12,13 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
 import math
 
 import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops._native_batch_norm_legit import _bn_legit_bwd_run
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
@@ -413,6 +413,9 @@ def test_native_batch_norm_legit_backward_output_mask(dtype, mask):
     # grad_weight/grad_bias are undivided channel sums, so the tolerance follows
     # the number of reduced elements (same rule as test_batch_norm_backward).
     reduction = math.prod(shape) // channels
+    _bn_legit_bwd_run = importlib.import_module(
+        "flag_gems.ops._native_batch_norm_legit"
+    )._bn_legit_bwd_run
     res = _bn_legit_bwd_run(
         grad,
         inp,
