@@ -1107,6 +1107,7 @@ from .sspaddmm import sspaddmm, sspaddmm_out  # noqa: F401
 from .stack import stack
 from .std import std
 from .std_mean import std_mean_correction  # noqa: F401
+from .stft import stft, stft_center  # noqa: F401
 from .sub import sub, sub_, subtract, subtract_
 from .sum import sum, sum_dim, sum_dim_out, sum_out
 from .t_copy import t_copy, t_copy_out
@@ -2335,6 +2336,8 @@ __all__ = [
     "stack",
     "std",
     "std_mean_correction",
+    "stft",
+    "stft_center",
     "sub",
     "sub_",
     "subtract",
@@ -2683,3 +2686,12 @@ def _patch_cumsum_backward_ops_module():
 
 
 _patch_cumsum_backward_ops_module()
+
+
+# Kunlunxin has no vendor FFT library, so point the STFT path at the Triton
+# direct-DFT engine.  Imported and executed here (not at package import) so the
+# shared flag_gems.ops.stft module, when already imported, can be patched too.
+from ..stft_fft import install as _install_kunlunxin_fft  # noqa: E402
+
+_install_kunlunxin_fft()
+del _install_kunlunxin_fft
