@@ -33,6 +33,12 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+COMPLEX_DTYPES = []
+if utils.complex_is_supported:
+    COMPLEX_DTYPES.append(torch.complex64)
+    if utils.fp64_is_supported:
+        COMPLEX_DTYPES.append(torch.complex128)
+
 # Unique COO indices, generated in lexicographic order so ``coalesce()`` is a
 # no-op and the value buffer keeps its order; the view's VJP is then a copy.
 SPARSE_CASES = [
@@ -110,7 +116,7 @@ def test_values_backward_direct(shape, k, dtype):
 
 @pytest.mark.values_backward
 @pytest.mark.parametrize("shape,k", SPARSE_CASES)
-@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES + COMPLEX_DTYPES)
 def test_values_backward_end_to_end(shape, k, dtype):
     """Drive the gradient through the real ``Tensor.values()`` dispatch.
 
@@ -178,7 +184,7 @@ def test_values_backward_bridge_wired(values_autograd, dtype):
 
 
 @pytest.mark.values_backward
-@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES + COMPLEX_DTYPES)
 def test_values_backward_sparse_seed_cotangent(values_autograd, dtype):
     """The VJP w.r.t. the sparse input reuses its indices and carries the grad."""
     del values_autograd
@@ -189,6 +195,9 @@ def test_values_backward_sparse_seed_cotangent(values_autograd, dtype):
     ).coalesce()
     out = sparse.values()
     grad = torch.randn(3, dtype=dtype, device=flag_gems.device)
+
+    if grad.is_complex():
+        grad = grad.conj()  # Exercise a lazy conjugate view.
 
     (grad_sparse,) = torch.autograd.grad(out, sparse, grad, retain_graph=True)
     assert grad_sparse.layout == torch.sparse_coo
@@ -210,13 +219,12 @@ def test_values_backward_sparse_seed_cotangent(values_autograd, dtype):
     [
         lambda n, dt: torch.randn(n, 4, dtype=dt, device=flag_gems.device)[:, 1],
         lambda n, dt: torch.tensor([2.0], dtype=dt, device=flag_gems.device).expand(n),
-        lambda n, dt: torch.randn(n, dtype=dt, device=flag_gems.device).flip(0),
     ],
-    ids=["strided", "expanded", "negative-stride"],
+    ids=["strided", "expanded"],
 )
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_values_backward_noncontiguous_grad(values_autograd, make_grad, dtype):
-    """A non-contiguous / stride-0 / negative-stride upstream gradient."""
+    """A gapped or expanded upstream gradient stays unchanged."""
     del values_autograd
     indices = torch.tensor([[0, 1, 1], [2, 0, 2]], device=flag_gems.device)
     values = torch.randn(3, dtype=dtype, device=flag_gems.device).requires_grad_()
@@ -225,6 +233,7 @@ def test_values_backward_noncontiguous_grad(values_autograd, make_grad, dtype):
     ).coalesce()
     out = sparse.values()
     grad = make_grad(3, dtype)
+    assert not grad.is_contiguous()
     grad_before = grad.clone()
 
     (res_grad,) = torch.autograd.grad(out, values, grad)
@@ -234,12 +243,13 @@ def test_values_backward_noncontiguous_grad(values_autograd, make_grad, dtype):
 
     # Direct call: same guarantee on the standalone helper.
     res_direct = flag_gems.values_backward(grad, sparse)
+    assert res_direct.values().is_contiguous()
     utils.gems_assert_equal(res_direct.values(), utils.to_reference(grad))
     utils.gems_assert_equal(grad, utils.to_reference(grad_before))
 
 
 @pytest.mark.values_backward
-@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES + COMPLEX_DTYPES)
 def test_values_backward_hybrid_dense_dims(dtype):
     """A hybrid COO tensor (trailing dense dims) copies the whole value block."""
     indices = torch.tensor([[0, 2], [1, 0]], device=flag_gems.device)
@@ -252,7 +262,15 @@ def test_values_backward_hybrid_dense_dims(dtype):
     # Rank-3 upstream gradient with non-standard strides.
     grad = torch.randn(2, 4, 3, dtype=dtype, device=flag_gems.device).transpose(1, 2)
     assert not grad.is_contiguous()
-    res_grad = flag_gems.values_backward(grad, sparse)
+    # A transposed dense view used to trigger a second copy via contiguous().
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CPU]
+    ) as prof:
+        res_grad = flag_gems.values_backward(grad, sparse)
+    events = {event.key for event in prof.key_averages()}
+    assert events.isdisjoint({"aten::clone", "aten::copy_", "aten::_to_copy"}), events
+    assert res_grad.values().is_contiguous()
+    assert res_grad.values().data_ptr() != grad.data_ptr()
     assert res_grad.layout == torch.sparse_coo
     assert res_grad.dense_dim() == sparse.dense_dim()
     utils.gems_assert_equal(res_grad.values(), utils.to_reference(grad))

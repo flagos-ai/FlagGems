@@ -40,6 +40,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.flip import copy_func
+from flag_gems.ops.neg import neg_
 
 logger = logging.getLogger(__name__)
 
@@ -90,20 +91,25 @@ def values_backward(grad_output: torch.Tensor, self: torch.Tensor) -> torch.Tens
 def _copy_to_contiguous(src: torch.Tensor) -> torch.Tensor:
     """Return a fresh contiguous copy of ``src``.
 
-    The flat kernel walks offsets ``0..numel-1`` from the data pointer and
-    ignores strides, so it is only sound on a compact source.  An expanded
-    (stride-0) or gapped view covers a larger logical element count than its
-    reachable span and falls back to the generic pointwise identity
-    ``flip.copy_func``, which is rank- and stride-agnostic -- so the
-    ≤4-collapsed-dim limit of the old dedicated strided kernel no longer
-    applies.
+    The flat kernel ignores strides. For expanded, gapped or transposed
+    views, the generic pointwise copy writes directly into a contiguous buffer.
     """
+    if src.is_complex():
+        # Triton copies real/imaginary pairs. Clear a lazy conjugate bit before
+        # view_as_real and apply its sign only to the fresh copy.
+        physical = src.conj() if src.is_conj() else src
+        parts = _copy_to_contiguous(torch.view_as_real(physical))
+        if src.is_conj() and parts.numel():
+            neg_(parts[..., 1])
+        return torch.view_as_complex(parts)
+
     n_elem = src.numel()
     out = torch.empty_like(src, memory_format=torch.contiguous_format)
     if n_elem == 0:
         return out
     if not src.is_contiguous():
-        return copy_func(src).contiguous()
+        copy_func(src, out0=out)
+        return out
 
     if n_elem <= 2048:
         # Small buffers: the launch is latency-bound, so a 1024-wide tile with
