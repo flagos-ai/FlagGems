@@ -44,6 +44,32 @@ def fp8_is_supported():
         return False
 
 
+def fp8_dtype_is_supported(dtype):
+    """Whether ``dtype`` lowers to a Triton kernel on this backend.
+
+    The device can construct fp8 tensors while the Triton compiler rejects an
+    individual encoding. The T-Head PPU Triton backend only supports fp8e4b15
+    and fp8e5, so torch.float8_e4m3fn (MLIR fp8e4nv) raises
+    ``type fp8e4nv not supported in this architecture``; float8_e5m2 (fp8e5)
+    compiles.
+    """
+    if not fp8_is_supported():
+        return False
+    if flag_gems.vendor_name == "thead" and dtype == torch.float8_e4m3fn:
+        return False
+    return True
+
+
+def fp8_fp64_conversion_is_supported():
+    """Whether Triton lowers fp8 -> float64 conversion kernels here.
+
+    The T-Head PPU backend fails the ``tt.fp_to_fp`` f8E5M2 -> f64 lowering in
+    ConvertTritonGPUToLLVMPPU with ``RuntimeError: PassManager::run failed``;
+    fp8 conversions to float32 still compile.
+    """
+    return fp8_is_supported() and flag_gems.vendor_name != "thead"
+
+
 # ---------------------------------------------------------------------------
 # Mode selection
 # ---------------------------------------------------------------------------
