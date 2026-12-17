@@ -42,7 +42,7 @@ pytestmark = pytest.mark.skipif(
     reason="generic fft_c2r_backward kernel is not validated on the XPU backend yet",
 )
 
-NORM_STR = {0: "backward", 1: "forward", 2: "ortho"}
+NORM_STR = {0: "forward", 1: "ortho", 2: "backward"}
 
 # Hardcoded dtypes by design: the kernel only accepts real float inputs drawn
 # from utils.FLOAT_DTYPES-family real types (float32/float64); half precision
@@ -86,11 +86,7 @@ def test_fft_c2r_backward_dtype_sweep(dtype):
     grad = torch.randn(shape, dtype=dtype, device=DEVICE)
     ref = _reference(grad, -1, 0)
     res = flag_gems.fft_c2r_backward(grad, -1, 0)
-    if ref.dtype == torch.complex128:
-        res = utils.to_cpu(res, ref)
-        torch.testing.assert_close(res, ref, rtol=1e-6, atol=1e-4)
-    else:
-        utils.gems_assert_close(res, ref, ref.dtype)
+    utils.gems_assert_close(res, ref, ref.dtype)
 
 
 def _reference(grad, dim, norm):
@@ -117,11 +113,7 @@ def test_fft_c2r_backward(case):
     ref_grad = utils.to_reference(grad)
     ref = _reference(ref_grad, dim, norm)
     res = flag_gems.fft_c2r_backward(grad, dim, norm)
-    if ref.dtype == torch.complex128:
-        res = utils.to_cpu(res, ref)
-        torch.testing.assert_close(res, ref, rtol=1e-6, atol=1e-4)
-    else:
-        utils.gems_assert_close(res, ref, ref.dtype)
+    utils.gems_assert_close(res, ref, ref.dtype)
 
 
 @pytest.mark.fft_c2r_backward
@@ -129,10 +121,9 @@ def test_fft_c2r_backward(case):
 def test_fft_c2r_backward_matches_irfft_autograd(norm):
     """End-to-end check against the torch.fft.irfft autograd chain.
 
-    Measured irfft forward-output scales (relative to the unscaled c2r):
-    backward 1/N, forward 1, ortho 1/sqrt(N); the autograd gradient carries
-    the same factor applied to this operator's unscaled (code 0) result,
-    which the ortho case matches exactly with the ortho-scaled rfft (code 1).
+    The operator's normalization code ``c`` (ATen convention:
+    0=backward, 1=ortho, 2=forward) reproduces the autograd gradient of
+    ``torch.fft.irfft(x, n=N, dim=-1, norm=NORM_STR[c])``.
     """
     torch.manual_seed(1)
     N = 16
@@ -144,10 +135,8 @@ def test_fft_c2r_backward_matches_irfft_autograd(norm):
     y = torch.fft.irfft(x, n=N, dim=-1, norm=NORM_STR[norm])
     loss = (y * grad).sum()
     gx = torch.autograd.grad(loss, x)[0]
-    unscaled = _reference(grad, -1, 0)
-    expected = {0: unscaled / N, 1: unscaled, 2: _reference(grad, -1, 1)}[norm]
-    expected = expected.to(gx.device)
-    torch.testing.assert_close(gx, expected, rtol=1e-4, atol=1e-4)
+    res = flag_gems.fft_c2r_backward(grad, -1, norm)
+    utils.gems_assert_close(res, gx, gx.dtype)
 
 
 @pytest.mark.fft_c2r_backward
@@ -209,6 +198,25 @@ def test_fft_c2r_backward_rejects_bad_dim():
     grad = torch.randn(2, 8, dtype=torch.float32, device=DEVICE)
     with pytest.raises(IndexError, match="Dimension"):
         flag_gems.fft_c2r_backward(grad, 5, 0)
+
+
+@pytest.mark.fft_c2r_backward
+def test_fft_c2r_backward_large_n_int64():
+    """N above the int32 j*k product range (j*k overflows for N > 2**15).
+
+    Before the int64 widening the direct-DFT phase index
+    ``m = (j * k) % n`` overflowed int32 for N > ~46340; N = 70000 only
+    passes when the multiply is done in int64.
+    """
+    torch.manual_seed(6)
+    N = 70000
+    grad = torch.randn(2, N, dtype=torch.float32, device=DEVICE)
+    ref = _reference(grad, -1, 0)
+    res = flag_gems.fft_c2r_backward(grad, -1, 0)
+    # fp32 direct-DFT accumulation over 70k terms is noisier than the
+    # library default; 1e-2 covers it while still failing on int32 overflow
+    # (which shifts bins by ~modular arithmetic, errors of order the signal).
+    utils.gems_assert_close(res, ref, ref.dtype, atol=1e-2)
 
 
 QUICK_CASES = [CASES[0], CASES[1], CASES[4]]

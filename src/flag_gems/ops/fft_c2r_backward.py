@@ -93,7 +93,7 @@ def _rfft_kernel(
         j = j0 + tl.arange(0, BLOCK_J)
         jmask = j < nj
         xj = tl.load(x_ptr + (off_in + j), mask=jmask, other=0.0)
-        m = (j[None, :] * keff[:, None]) % n
+        m = (j.to(tl.int64)[None, :] * keff.to(tl.int64)[:, None]) % n
         if IS_F64:
             ang = m.to(tl.float64) * step
         else:
@@ -166,7 +166,7 @@ def _rfft_dbl_kernel(
         j = j0 + tl.arange(0, BLOCK_J)
         jmask = j < nj
         xj = tl.load(x_ptr + (off_in + j), mask=jmask, other=0.0)
-        m = (j[None, :] * keff[:, None]) % n
+        m = (j.to(tl.int64)[None, :] * keff.to(tl.int64)[:, None]) % n
         if IS_F64:
             ang = m.to(tl.float64) * step
         else:
