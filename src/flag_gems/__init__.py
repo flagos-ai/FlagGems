@@ -2943,7 +2943,14 @@ _FULL_CONFIG = (
     ("sspaddmm", sspaddmm, None, (SPARSE_DISPATCH_KEY,)),
     ("sspaddmm.out", sspaddmm_out, None, (SPARSE_DISPATCH_KEY,)),
     ("stack", stack),
-    ("std.correction", std),
+    # Route grad-requiring std/std_mean calls through the FlagGems wrappers:
+    # ATen's native Autograd kernel would otherwise bypass their custom Function.
+    (
+        "std.correction",
+        std,
+        None,
+        (("Autograd" + backend_info.dispatch_key, torch.library.fallthrough_kernel),),
+    ),
     (
         "std_mean",
         std_mean,
