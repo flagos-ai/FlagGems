@@ -201,7 +201,7 @@ def _flat_launch(A, out):
 
 
 def acos(A):
-    logger.debug("GEMS_ENFLAME ACOS")
+    logger.debug("GEMS_ENFLAME_GCU400 ACOS")
     if _flat_ready(A):
         out = torch.empty_like(A)
         _flat_launch(A, out)

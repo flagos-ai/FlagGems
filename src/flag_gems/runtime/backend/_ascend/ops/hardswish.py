@@ -35,11 +35,15 @@ The fp32 evaluation is kept (16-bit math drifts past the 1e-4 tolerance near
 x = -3) while multibuffering and a 2x wider tile absorb the extra UB footprint.
 """
 
+import logging
+
 import torch
 import torch_npu  # noqa: F401
 import triton
 import triton.language as tl
 from triton.language.extra.cann import libdevice as _ld
+
+logger = logging.getLogger(__name__)
 
 _STREAM = {}
 _PLANS = {}
@@ -372,4 +376,5 @@ def _strict_rand(*shape, **kwargs):
 # FlagGems entry points
 # --------------------------------------------------------------------------- #
 def hardswish(*args, **kwargs):
+    logger.debug("GEMS_ASCEND HARDSWISH")
     return run(*args, **kwargs)

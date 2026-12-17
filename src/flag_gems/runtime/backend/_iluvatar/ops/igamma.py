@@ -29,9 +29,13 @@ and two evaluation regions that compute the same P(a, x):
 sharing one exp(a*log(x) - x - lgamma(a)) prefactor.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 try:  # Triton >= 3.0 exposes lgamma in tl.math
     _lgamma = tl.math.lgamma
@@ -254,6 +258,7 @@ def _padded_strides(t, out_shape):
 
 
 def igamma(self, other):
+    logger.debug("GEMS_ILUVATAR IGAMMA")
     a = self
     x = other
     out_shape = torch.broadcast_shapes(a.shape, x.shape)
