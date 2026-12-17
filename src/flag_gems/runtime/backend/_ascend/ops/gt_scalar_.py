@@ -45,10 +45,6 @@ def _num_vectorcore():
     global _NUM_VCORE
     if _NUM_VCORE is None:
         try:
-            from triton.backends.compiler import GPUTarget  # noqa: F401
-        except Exception:
-            pass
-        try:
             import triton.runtime.driver as _drv
 
             props = _drv.driver.active.utils.get_device_properties(
