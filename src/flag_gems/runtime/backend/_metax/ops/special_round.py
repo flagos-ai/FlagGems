@@ -39,10 +39,13 @@ import triton.language as tl
 logger = logging.getLogger(__name__)
 
 
+@triton.jit
 def _exact_div(a, b, IS_F64: tl.constexpr):
     if IS_F64:
         return a / b
-    return tl.extra.cuda.libdevice.div_rn(a, b)
+    # tl.math.div_rn is IEEE round-to-nearest; the backend's plain `/`
+    # lowers to an approximate reciprocal-multiply sequence.
+    return tl.math.div_rn(a, b)
 
 
 @triton.jit

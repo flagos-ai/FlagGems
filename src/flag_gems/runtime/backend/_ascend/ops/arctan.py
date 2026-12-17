@@ -61,6 +61,8 @@ def _arctan_kernel(A_ptr, out_ptr, numel, LOWP: tl.constexpr, BLOCK: tl.constexp
 
 def arctan(A):
     logger.debug("GEMS_ASCEND ARCTAN")
+    if not A.dtype.is_floating_point:
+        A = A.to(torch.get_default_dtype())
     out = torch.empty_like(A)
     numel = A.numel()
     if numel == 0:
