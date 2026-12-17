@@ -205,6 +205,14 @@ def _cudnn_attn_fwd_gems(
     ),
 )
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "thead",
+    reason=(
+        "T-Head ACDNN cuDNN Frontend rejects aten::_cudnn_attention_forward "
+        "(CUDNN_ATTR_TENSOR_IS_BY_VALUE ACDNN_STATUS_BAD_PARAM; bias mask not "
+        "supported below cudnn 8.9.6), so no baseline exists on this vendor"
+    ),
+)
 @pytest.mark.cudnn_attention_forward
 def test_perf_cudnn_attention_forward():
     bench = CudnnAttentionForwardBenchmark(
