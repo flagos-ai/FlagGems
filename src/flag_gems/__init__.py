@@ -1910,8 +1910,8 @@ _FULL_CONFIG = (
     ("gt.Tensor", gt),
     # Route grad-requiring in-place comparisons through the FlagGems wrappers:
     # ATen's native Autograd kernel would otherwise bypass their custom Function.
-    ("gt_.Scalar", gt_scalar_, None, (f"Autograd{backend_info.dispatch_key}",)),
-    ("gt_.Tensor", gt_tensor_, None, (f"Autograd{backend_info.dispatch_key}",)),
+    ("gt_.Scalar", gt_scalar_, None, (AUTOGRAD_BACKEND_DISPATCH_KEY,)),
+    ("gt_.Tensor", gt_tensor_, None, (AUTOGRAD_BACKEND_DISPATCH_KEY,)),
     ("hamming_window", hamming_window),
     ("hamming_window.periodic", hamming_window_periodic),
     ("hamming_window.periodic_alpha", hamming_window_periodic_alpha),
@@ -3327,6 +3327,11 @@ def only_enable(
           known ops, the function warns and returns without registering.
     """
     include_ops = resolve_user_setting(include, "include")
+    # ATen builds gt_backward_ through the two gt_ forward overloads.
+    if "gt_backward_" in include_ops:
+        forwards = ("gt_scalar_", "gt_tensor_")
+        include_ops = [name for name in include_ops if name != "gt_backward_"]
+        include_ops.extend(name for name in forwards if name not in include_ops)
     if not include_ops:
         warnings.warn(
             "only_enable failed: No include entries resolved from list or yaml."

@@ -26,7 +26,11 @@ logger = logging.getLogger(__name__)
 
 
 def gt_backward_(grad_output, other_shape=None, *, other_dtype=None, need_self=True):
-    """Return zero gradients for gt_. Omit other_shape for a scalar or frozen operand."""
+    """Compute the zero derivatives of the in-place ATen gt_ comparison.
+
+    The receiver uses the output shape. A broadcast tensor needs a gradient
+    in its original shape and dtype. A scalar or frozen operand gets None.
+    """
     logger.debug("GEMS GT_BACKWARD_")
     return comparison_backward(grad_output, other_shape, other_dtype, need_self)
 
@@ -44,6 +48,7 @@ class _GtInplace(torch.autograd.Function):
         ctx.mark_dirty(receiver)
         if receiver.numel():
             write(receiver, other)
+        # The derivatives are constant, so backward needs no saved input values.
         ctx.other_shape = other.shape if ctx.needs_input_grad[1] else None
         ctx.other_dtype = other.dtype if ctx.needs_input_grad[1] else None
         return receiver

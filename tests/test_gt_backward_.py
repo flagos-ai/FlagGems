@@ -12,12 +12,53 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from unittest.mock import patch
+
 import pytest
 import torch
 
 import flag_gems
 
 from . import accuracy_utils as utils
+
+
+@pytest.mark.gt_backward_
+@pytest.mark.parametrize("overload", ["Tensor", "Scalar"])
+@pytest.mark.parametrize("include", [["gt_backward_"], ["gt_backward_", "gt_tensor_"]])
+def test_aten_dispatch_for_gt_backward_(overload, include):
+    op = getattr(torch.ops.aten.gt_, overload)
+    x = torch.randn(3, 5, device=flag_gems.device, requires_grad=True)
+    if overload == "Tensor":
+        other = torch.randn(5, dtype=torch.float16, device=x.device, requires_grad=True)
+        targets = (x, other)
+    else:
+        other = 0.5
+        targets = (x,)
+    grad = torch.randn_like(x)
+    reference = op(x.clone(), other)
+    expected = torch.autograd.grad(reference, targets, grad)
+
+    # Register only after computing the native reference and restore it
+    # before checking results. Both implementations return zero gradients.
+    lib = torch.library.Library("aten", "IMPL")
+    previous = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=lib, include=include)
+        keys = flag_gems.current_work_registrar.get_all_keys()
+        assert sorted(keys) == ["gt_.Scalar", "gt_.Tensor"]
+        receiver = x.clone()
+        version = receiver._version
+        out = op(receiver, other)
+        assert out is receiver and out._version == version + 1
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous
+
+    with patch("flag_gems.ops.gt_.gt_backward_", wraps=flag_gems.gt_backward_) as call:
+        actual = torch.autograd.grad(out, targets, grad)
+        call.assert_called_once()
+    torch.testing.assert_close(out, reference)
+    torch.testing.assert_close(actual, expected)
 
 
 @pytest.mark.gt_backward_
