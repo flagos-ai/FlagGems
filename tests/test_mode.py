@@ -16,7 +16,6 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.mode import mode_backward
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
@@ -298,8 +297,8 @@ def test_mode_ascend_dispatch(dtype):
 # scatters the upstream gradient onto the int64 mode indices the forward
 # returned and zeroes the rest. `indices` is an integer output and carries no
 # gradient. The tests below cover that contract through the public
-# `flag_gems.mode` autograd entry and through the `mode_backward` helper, with
-# the `mode_backward` marker.
+# `flag_gems.mode` autograd entry and through the `flag_gems.mode_backward` helper, with
+# the `flag_gems.mode_backward` marker.
 # ---------------------------------------------------------------------------
 
 
@@ -368,13 +367,13 @@ def test_mode_backward_autograd(dtype, dim, keepdim):
 @pytest.mark.parametrize("keepdim", KEEPDIM)
 @pytest.mark.parametrize("dim", [0, 1, 2])
 def test_mode_backward_matches_value_selecting_helper(dtype, dim, keepdim):
-    """`mode_backward` is exactly `aten::value_selecting_reduction_backward`."""
+    """`flag_gems.mode_backward` is exactly `aten::value_selecting_reduction_backward`."""
     shape = (9, 200, 2560) if not cfg.QUICK_MODE else (2, 3, 5)
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     values, indices = flag_gems.mode(inp, dim=dim, keepdim=keepdim)
     out_grad = torch.randn_like(values)
 
-    res_grad = mode_backward(out_grad, dim, indices, list(shape), keepdim)
+    res_grad = flag_gems.mode_backward(out_grad, dim, indices, list(shape), keepdim)
     ref_grad = torch.ops.aten.value_selecting_reduction_backward(
         out_grad, dim, indices, list(shape), keepdim
     )
@@ -412,7 +411,7 @@ def test_mode_backward_repeated_values(dtype):
     inp = torch.tensor(data, dtype=dtype, device=flag_gems.device)
     values, indices = flag_gems.mode(inp, dim=1)
     out_grad = torch.randn_like(values)
-    grad = mode_backward(out_grad, 1, indices, list(inp.shape), False)
+    grad = flag_gems.mode_backward(out_grad, 1, indices, list(inp.shape), False)
 
     # The candidate gradient places `out_grad` exactly at the reported index.
     expected = torch.zeros_like(inp).scatter(
@@ -469,7 +468,9 @@ def test_mode_backward_empty_rows(dtype):
     """Zero outer elements produce an empty gradient of the input shape."""
     inp = torch.randn((0, 5), dtype=dtype, device=flag_gems.device).requires_grad_(True)
     values, indices = flag_gems.mode(inp, dim=1)
-    grad = mode_backward(torch.randn_like(values), 1, indices, list(inp.shape), False)
+    grad = flag_gems.mode_backward(
+        torch.randn_like(values), 1, indices, list(inp.shape), False
+    )
     assert grad.shape == inp.shape
     assert grad.dtype == dtype
     assert grad.numel() == 0
@@ -481,6 +482,6 @@ def test_mode_backward_large_tile_grid():
     sizes = (1, 8192, 8192)
     grad = torch.ones((8192, 8192), dtype=torch.float16, device=flag_gems.device)
     indices = torch.zeros((8192, 8192), dtype=torch.int64, device=flag_gems.device)
-    out = mode_backward(grad, 0, indices, list(sizes), False)
+    out = flag_gems.mode_backward(grad, 0, indices, list(sizes), False)
     assert out.shape == sizes
     utils.gems_assert_close(out[0], utils.to_reference(grad), torch.float16)
