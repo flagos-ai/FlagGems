@@ -84,7 +84,7 @@ def _fast_path_allowed(A):
     )
 
 
-@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
+@pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
 @triton.jit
 def special_sinc_func(x):
     # Compute normalized special_sinc: sin(pi * x) / (pi * x)
@@ -98,7 +98,7 @@ def special_sinc_func(x):
 
 
 def special_sinc(A):
-    logger.debug("GEMS_ENFLAME SPECIAL_SINC")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_SINC")
     if _fast_path_allowed(A):
         out = torch.empty_like(A)
         numel = A.numel()

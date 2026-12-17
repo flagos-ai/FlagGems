@@ -26,6 +26,7 @@ On heterogeneous AI accelerators, the optimal launch configurations and tiling s
 
 - **[Huawei Ascend NPU Optimization](ascend/)**: AI Core memory and compute paths (Cube vs. Vector), on-chip buffer budgeting (L0/L1/UB), Triton-Ascend compiler parameters, and common bottleneck troubleshooting.
 - **[Hygon DCU Optimization](hygon/)**: DCU/HIP memory hierarchy, Wavefront occupancy limits, DUMMA hardware matrix instruction shapes, and grouped scheduling for L2 reuse.
+- **[MetaX GPU Optimization](metax/)**: MACA warp-width constraints (64-lane warp, 512-thread block limit), GEMM pipeline modes, `num_warps` heuristics, quantization format support (FP8/FP4/E5M6), and MoE routing patterns.
 
 > [!TIP]
 > The configurations and tuning suggestions in these guides represent empirical baselines. Always verify both numerical precision and end-to-end latency on the physical target device with your installed compiler toolchain before adopting them in production.

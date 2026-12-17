@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import itertools
+import os
 from dataclasses import asdict, dataclass, fields
 from enum import Enum
 from typing import List, Optional, Tuple
@@ -130,18 +131,13 @@ class BenchmarkMetrics:
     utilization: Optional[float] = None
     # Speedup compared to base data
     compared_speedup: Optional[float] = None
-    # External comparison provenance; native latency/speedup remain unchanged.
-    base_raw_speedup: Optional[float] = None
-    base_data_source: Optional[str] = None
-    base_shape_key: Optional[str] = None
-    base_latency_ms: Optional[float] = None
-    base_scaling_factor: Optional[float] = None
+    # Why the baseline comparison was skipped (op/shape/dtype missing).
+    # None means "matched" or "--base-data not enabled". Excluded from metrics.
     base_miss_reason: Optional[str] = None
-    # Describes what `speedup` holds: "origin" when the native on-machine
-    # gems-vs-torch ratio was measured, or None when no reference ran here.
-    # `speedup` is never substituted with `compared_speedup`; preferring one
-    # ratio over the other is the consumer's job (optest relabels this field).
-    speedup_source: Optional[str] = None
+    # Set when the reference baseline itself recorded this shape as out of
+    # scope (e.g. the NV native skips RoPE for padded rows). Such a shape is
+    # reported as SKIPPED and is not scored. Excluded from metrics.
+    unsupported_reason: Optional[str] = None
     # GPU time share from model profiling YAML (--model-profile).
     # Format: {"prefill": {"pct": 2.60, "calls": 4696}, "decode": {...}}
     # None when --model-profile is not provided.
@@ -157,13 +153,8 @@ ALL_AVAILABLE_METRICS = set(map(lambda x: x.name, fields(BenchmarkMetrics))) - {
     "case_metadata",
     "legacy_shape",
     "shape_detail",
-    "base_raw_speedup",
-    "base_data_source",
-    "base_shape_key",
-    "base_latency_ms",
-    "base_scaling_factor",
     "base_miss_reason",
-    "speedup_source",
+    "unsupported_reason",
     "time_share",
 }
 
@@ -253,6 +244,426 @@ def custom_json_encoder(obj):
     raise TypeError(f"Object of type {obj.__class__.__name__} is not JSON serializable")
 
 
+_DTYPE_TO_SF_KEY = {
+    "torch.bfloat16": "bf16",
+    "torch.float16": "fp16",
+    "torch.float32": "fp32",
+    "torch.float64": "fp64",
+    "torch.int8": "int8",
+    "torch.float8_e4m3fn": "fp8",
+    "torch.float8_e5m2": "fp8",
+}
+
+# baseline bottleneck unit -> scaling-factor resource group. mem is
+# dtype-independent (memory bandwidth); tensor/cuda pick a per-dtype compute
+# factor (Tensor Core vs CUDA Core/vector).
+_BOTTLENECK_TO_SF = {"mem": "bandwidth_gbps", "tensor": "tensor", "cuda": "vector"}
+
+
+def _first_tensor_shape(shape_detail):
+    """Return the first tensor shape found in a record_shapes() result as a
+    plain list of ints, or None if there is no tensor shape.
+
+    record_shapes() encodes tensors as torch.Size and may nest them inside
+    lists/tuples/dicts (and wrap args+kwargs in a top-level tuple), so walk the
+    structure depth-first and return the first torch.Size we hit.
+    """
+    stack = [shape_detail]
+    while stack:
+        item = stack.pop(0)
+        if isinstance(item, torch.Size):
+            return list(item)
+        if isinstance(item, dict):
+            stack[:0] = list(item.values())
+        elif isinstance(item, (list, tuple)):
+            stack[:0] = list(item)
+    return None
+
+
+def _all_tensor_shapes_from_record(shape_detail):
+    """Collect every tensor shape from a record_shapes() result as a sorted tuple.
+
+    Unlike _first_tensor_shape, this walks the whole structure (args+kwargs
+    nested lists/tuples/dicts) and records every torch.Size. The multiset of
+    tensor shapes almost always identifies one collection point, so it can be
+    used as a signature even when the baseline key_shape is a semantic composite
+    key that differs from the first tensor shape (see lookup_base_record_ex).
+    """
+    shapes = []
+    stack = [shape_detail]
+    while stack:
+        item = stack.pop(0)
+        if isinstance(item, torch.Size):
+            shapes.append(tuple(item))
+        elif isinstance(item, dict):
+            stack[:0] = list(item.values())
+        elif isinstance(item, (list, tuple)):
+            stack[:0] = list(item)
+    return tuple(sorted(shapes))
+
+
+def _all_scalars_from_record(shape_detail):
+    """Collect scalars (int/float/str/bool) from record_shapes() as a sorted tuple.
+
+    Used only as a tie-breaker when several records share a tensor signature
+    (for example per_token_group_quant_fp8's use_ue8m0 or persistent_topk's
+    max_seq_len). torch.Size is handled above; this only collects loose
+    scalars. Check bool before int because isinstance(True, int) is true.
+    """
+    scalars = []
+    stack = [shape_detail]
+    while stack:
+        item = stack.pop(0)
+        if isinstance(item, torch.Size):
+            continue
+        if isinstance(item, dict):
+            stack[:0] = list(item.values())
+        elif isinstance(item, (list, tuple)):
+            stack[:0] = list(item)
+        elif isinstance(item, bool):
+            scalars.append(repr(item))
+        elif isinstance(item, (int, float, str)):
+            scalars.append(repr(item))
+    return tuple(sorted(scalars))
+
+
+def _base_shapes_from_config(cfg):
+    """Collect all tensor shapes from a baseline record's config.inputs.
+
+    Symmetric with _all_tensor_shapes_from_record: the collector writes each
+    input tensor as {"shape": [...]} and each scalar as {"scalar": v}. Returns
+    None when config/inputs is missing, meaning the record cannot be matched by
+    signature and only its raw key can be used.
+    """
+    if not isinstance(cfg, dict):
+        return None
+    inputs = cfg.get("inputs")
+    if not isinstance(inputs, dict):
+        return None
+    shapes = []
+    for v in inputs.values():
+        if isinstance(v, dict) and isinstance(v.get("shape"), list):
+            shapes.append(tuple(v["shape"]))
+    return tuple(sorted(shapes))
+
+
+def _base_scalars_from_config(cfg):
+    """Collect scalar values from config.inputs as a sorted tuple, symmetric with the record side."""
+    scalars = []
+    inputs = (cfg or {}).get("inputs", {})
+    if isinstance(inputs, dict):
+        for v in inputs.values():
+            if isinstance(v, dict) and "scalar" in v:
+                scalars.append(repr(v["scalar"]))
+    return tuple(sorted(scalars))
+
+
+# Per (base_data, op_name) cache of {tensor signature -> shape key}, keyed by
+# base_data id so each collection point does not rebuild it.
+# Value: {dtype: {tensor_sig: [shape_key, ...]}}.
+_SIG_INDEX_CACHE = {}
+
+
+def _resolve_op_entry(base_data, op_name, variant=None):
+    """Return the baseline entry for ``op_name``.
+
+    A kanban operator may merge several weight precisions under one name (e.g.
+    fused_marlin_moe_w4a16 = INT4 + MXFP4). Their shapes and tensor signatures
+    are identical, so the entry keeps one sub-entry per precision under
+    ``variants`` and the benchmark selects it with ``variant``.
+    """
+    op_entry = base_data.get(op_name)
+    if variant is not None and isinstance(op_entry, dict) and "variants" in op_entry:
+        return op_entry["variants"].get(variant)
+    return op_entry
+
+
+def _build_signature_index(base_data, op_name, variant=None):
+    """Build a cached {dtype: {tensor_sig: [shape_key, ...]}} index for an operator."""
+    cache_key = (id(base_data), op_name, variant)
+    cached = _SIG_INDEX_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    index = {}
+    op_entry = _resolve_op_entry(base_data, op_name, variant) or {}
+    for shape_key, per_dtype in op_entry.get("shapes", {}).items():
+        if not isinstance(per_dtype, dict):
+            continue
+        for dtype_str, rec in per_dtype.items():
+            if not isinstance(rec, dict):
+                continue
+            sig = _base_shapes_from_config(rec.get("config"))
+            if not sig:
+                continue
+            index.setdefault(dtype_str, {}).setdefault(sig, []).append(shape_key)
+    _SIG_INDEX_CACHE[cache_key] = index
+    return index
+
+
+def _match_by_signature(base_data, op_name, dtype, shape_detail, variant=None):
+    """Tensor-signature fallback: return (record, matched_shape_key) or (None, None).
+
+    Called when direct lookup by str(first_shape) misses. Searches within this
+    (op, dtype) using the multiset of all tensor shapes; if several shape keys
+    share the same tensor signature (rare), breaks the tie with the scalar set.
+    If the match is still not unique, returns None and lets the caller report a
+    miss rather than guessing.
+    """
+    index = _build_signature_index(base_data, op_name, variant)
+    per_dtype = index.get(str(dtype))
+    if not per_dtype:
+        return None, None
+    sig = _all_tensor_shapes_from_record(shape_detail)
+    keys = per_dtype.get(sig)
+    if not keys:
+        return None, None
+    op_shapes = _resolve_op_entry(base_data, op_name, variant)["shapes"]
+    if len(keys) == 1:
+        return op_shapes[keys[0]].get(str(dtype)), keys[0]
+    # Tensor-signature collision: break the tie with the scalar set.
+    rec_scalars = _all_scalars_from_record(shape_detail)
+    for k in keys:
+        rec = op_shapes[k].get(str(dtype))
+        if rec is None:
+            continue
+        base_scalars = _base_scalars_from_config(rec.get("config"))
+        # Baseline scalars should be a subset of the record scalars (records
+        # often carry extra scattered ints such as strides).
+        if base_scalars and set(base_scalars) <= set(rec_scalars):
+            return rec, k
+    return None, None
+
+
+def _unsupported_baseline_reason(rec):
+    """Return the recorded reason when a baseline row is explicitly unsupported."""
+    if isinstance(rec, dict) and rec.get("status") == "unsupported":
+        return rec.get("reason") or "no reason recorded"
+    return None
+
+
+def lookup_base_record_ex(base_data, op_name, dtype, shape_detail, variant=None):
+    """Look up the NVIDIA baseline record, three levels deep:
+    op_name -> shape -> dtype. Returns a (record, miss_reason) tuple:
+
+    - (record_dict, None)  when every level matched;
+    - (None, reason_str)   when any level is missing, where reason_str names
+                           exactly which level failed so callers can print a
+                           precise diagnostic and persist it.
+
+    Never raises: an unmatched entry just yields a reason. Baseline layout
+    (see tools/collect_baseline_nvidia.py):
+        base_data[op_name]["shapes"][str([d0, d1, ...])][str(dtype)]
+    A shape_detail dictionary may provide baseline_key to match the collector's
+    semantic key_shape directly. Otherwise use the first tensor's dimensions,
+    then fall back to the complete tensor-shape signature in config.inputs.
+    """
+    try:
+        op_entry = _resolve_op_entry(base_data, op_name, variant)
+        if not op_entry:
+            return None, f"operator '{op_name}' not found in baseline"
+        shapes = op_entry.get("shapes", {})
+        # Complex workloads may expose an explicit semantic key shared with
+        # baseline.key_shape(), preserving cache/chunk/sequence distinctions.
+        if isinstance(shape_detail, dict) and "baseline_key" in shape_detail:
+            key = str(shape_detail["baseline_key"])
+            per_dtype = shapes.get(key)
+            if per_dtype is None:
+                return (
+                    None,
+                    f"operator '{op_name}' shape key {key!r} not found in baseline",
+                )
+            rec = per_dtype.get(str(dtype))
+            if rec is None:
+                return (
+                    None,
+                    f"operator '{op_name}' shape key {key!r} has no matching dtype {dtype}",
+                )
+            return rec, None
+        first_shape = _first_tensor_shape(shape_detail)
+        if first_shape is None:
+            return None, (
+                f"operator '{op_name}' shape cannot be expressed as tensor "
+                f"dims (shape_detail={shape_detail})"
+            )
+        # Prefer the raw key str(first tensor shape): simple operators use that
+        # as key_shape, so the hit rate is high and unambiguous.
+        per_dtype = shapes.get(str(first_shape))
+        if per_dtype:
+            rec = per_dtype.get(str(dtype))
+            if rec is not None:
+                reason = _unsupported_baseline_reason(rec)
+                if reason:
+                    return None, f"baseline row is marked unsupported: {reason}"
+                return rec, None
+        # Direct lookup missed: most complex operators use a semantic composite
+        # key (for example flash_mla's [B,S_q,H_q,D,seqlen]) or a string key
+        # (for example t1_e8_h4096...), which differs from the first tensor
+        # shape. Fall back to the multiset of all tensor shapes, symmetric with
+        # the collector's config.inputs.
+        rec, matched_key = _match_by_signature(
+            base_data, op_name, dtype, shape_detail, variant
+        )
+        if rec is not None:
+            reason = _unsupported_baseline_reason(rec)
+            if reason:
+                return None, f"baseline row is marked unsupported: {reason}"
+            return rec, None
+        # Still no match: distinguish "shape signature absent from baseline"
+        # from "shape present but dtype missing" for a precise diagnostic.
+        if (
+            str(first_shape) in shapes
+            and shapes[str(first_shape)].get(str(dtype)) is None
+        ):
+            return None, (
+                f"operator '{op_name}' shape {first_shape} has no matching "
+                f"dtype {dtype} in baseline"
+            )
+        return None, (
+            f"operator '{op_name}' has no matching shape in baseline "
+            f"(first tensor={first_shape}, tensor-signature fallback tried)"
+        )
+    except (AttributeError, TypeError) as e:
+        return None, f"error looking up '{op_name}' in baseline: {e}"
+
+
+def lookup_base_record(base_data, op_name, dtype, shape_detail, variant=None):
+    """Backward-compatible wrapper: returns just the record dict, or None.
+
+    Prefer lookup_base_record_ex when the miss reason is needed.
+    """
+    rec, _ = lookup_base_record_ex(base_data, op_name, dtype, shape_detail, variant)
+    return rec
+
+
+def _normalized_chip_name(name):
+    """Lowercase, separator-free chip/device name ("MTT-S5000" -> "mtts5000")."""
+    return "".join(ch for ch in str(name or "").lower() if ch.isalnum())
+
+
+def _detect_self_chip():
+    """Best-effort name of the chip this benchmark runs on, e.g. "NVIDIA H800".
+
+    Used to pick the right scaling factor when one vendor has several chips
+    (H800 vs H100) and to recognize when we're running on the baseline's own
+    reference chip. Every torch device namespace a vendor backend may own is
+    tried -- NVIDIA/MetaX/Hygon patch ``torch.cuda``, MUSA adds ``torch.musa``,
+    Ascend adds ``torch.npu``, Kunlunxin ``torch.xpu`` -- because
+    ``torch.cuda.get_device_name()`` raises on a backend that does not patch it
+    (``"Invalid device id"`` on MUSA). Returns "" when no namespace answers;
+    callers then fall back to vendor-only matching.
+    """
+    for backend in ("cuda", "musa", "npu", "xpu"):
+        getter = getattr(getattr(torch, backend, None), "get_device_name", None)
+        if getter is None:
+            continue
+        try:
+            name = getter()
+        except TypeError:
+            try:
+                name = getter(0)
+            except Exception:
+                continue
+        except Exception:
+            continue
+        if name:
+            return name
+    return ""
+
+
+# Device-level achievable bandwidth ratio vs the baseline reference, measured
+# with the same 512 MiB copy kernel on both chips (do_bench, 2026-11-20):
+# C550 1396.4 GB/s, H800-class H100 3001.4 GB/s.  The peak-to-peak ratio
+# (0.4725) describes the memory system's theoretical gap; this one describes
+# what a streaming workload actually reaches, and wins for mem records.
+_ACHIEVABLE_BW_RATIO = {"metax C550": 0.46525}
+
+
+# Cache the device name once; it doesn't change within a run.
+_SELF_CHIP = _detect_self_chip()
+
+
+def _chip_matches(chip_name, device_name):
+    """True if a spec's chip name (e.g. "H800") identifies this device
+    (e.g. "NVIDIA H800 80GB").
+
+    Case- and separator-insensitive substring match: spec files spell SKUs like
+    "MTT-S5000" while the device reports "MTT S5000", and the match must survive
+    that difference as well as the vendor prefix / memory suffix that
+    get_device_name() adds.
+    """
+    if not chip_name or not device_name:
+        return False
+    if flag_gems.vendor_name == "hygon" and device_name.strip().upper() == "BW":
+        # Some DTK versions expose only the family name, even on BW1000.
+        model = os.getenv("HYGON_CHIP_MODEL", "").strip()
+        return chip_name.casefold() == model.casefold()
+    chip = _normalized_chip_name(chip_name)
+    return bool(chip) and chip in _normalized_chip_name(device_name)
+
+
+def chip_scaling_factor(chip, bottle_neck_unit, dtype):
+    """Read the bottleneck-specific factor from an already selected chip record."""
+    resource = _BOTTLENECK_TO_SF.get(bottle_neck_unit)
+    if not resource:
+        return None
+    for prefer in ("achievable", "measured", "nominal"):
+        block = chip.get(prefer)
+        if not block:
+            continue
+        if resource == "bandwidth_gbps":
+            val = block.get("bandwidth_gbps")
+        else:
+            val = block.get(resource, {}).get(_DTYPE_TO_SF_KEY.get(str(dtype)))
+        if val:
+            return val
+    return None
+
+
+def lookup_scaling_factor(base_data, vendor, bottle_neck_unit, dtype, self_chip=None):
+    """Return this chip's hardware scaling factor (chip_peak / reference_peak)
+    for the resource that bottlenecks the baseline record, or None.
+
+    Factor comes from base_data["_scaling_factors"] (written by the collector
+    into the same file as the latencies). Matching is by vendor AND concrete
+    chip model, so that e.g. nvidia H800 and H100 don't collide. Prefers
+    measured-achievable over nominal. A chip entry may also carry an
+    ``achievable`` block with device-level measurements (e.g. a copy
+    kernel's streaming bandwidth), which is consulted first. Returns None when the vendor / chip / resource /
+    dtype isn't covered, so the caller falls back to the raw latency ratio.
+
+    The reference chip (e.g. the H800 the baseline was collected on) is itself
+    listed under "chips" with all factors equal to 1.0, so it matches by model
+    like any other chip.
+    """
+    try:
+        sf = base_data.get("_scaling_factors")
+        if not sf:
+            return None
+        if self_chip is None:
+            self_chip = _SELF_CHIP
+        candidates = [c for c in sf.get("chips", []) if c.get("vendor") == vendor]
+        if not candidates:
+            return None
+        # Prefer the candidate whose chip model matches this device; only when a
+        # single vendor chip exists do we accept it without a model match.
+        chip = next(
+            (c for c in candidates if _chip_matches(c.get("chip"), self_chip)), None
+        )
+        if chip is None:
+            chip = candidates[0] if len(candidates) == 1 else None
+        if chip is None:
+            return None
+        # This calibration was measured relative to the H800 reference. A
+        # collection normalized to H100 carries its own bandwidth ratios.
+        if bottle_neck_unit == "mem" and sf.get("reference_chip", "H800") == "H800":
+            key = f"{chip.get('vendor')} {chip.get('chip')}"
+            if key in _ACHIEVABLE_BW_RATIO:
+                return _ACHIEVABLE_BW_RATIO[key]
+        return chip_scaling_factor(chip, bottle_neck_unit, dtype)
+    except (AttributeError, TypeError):
+        return None
+
+
 @dataclass
 class BenchmarkResult:
     """Record the benchmark result for each operator."""
@@ -281,8 +692,10 @@ class BenchmarkResult:
             f"{'Gems Latency (ms)':>20}",
             f"{'Gems Speedup':>20}",
         ]
-        show_base = any(metric.compared_speedup is not None for metric in self.result)
-        if show_base:
+        # Only surface the baseline column when baseline data was actually
+        # matched for this op; otherwise the output stays identical to before.
+        show_vs_base = any(m.compared_speedup is not None for m in self.result)
+        if show_vs_base:
             col_names.append(f"{'vs Base':>20}")
         if self.result[0].tflops and self.result[0].tflops != 0.0:
             col_names.append(f"{'TFLOPS':>20}")
@@ -299,12 +712,16 @@ class BenchmarkResult:
         header = header_title + header_col_names + header_break
 
         metrics_lines = "".join(
-            self._format_metrics(ele, show_base, show_time_share) for ele in self.result
+            self._format_metrics(ele, show_vs_base, show_time_share)
+            for ele in self.result
         )
         return header + metrics_lines
 
     def _format_metrics(
-        self, metrics: BenchmarkMetrics, show_base=False, show_time_share=False
+        self,
+        metrics: BenchmarkMetrics,
+        show_vs_base: bool = False,
+        show_time_share: bool = False,
     ) -> str:
         # self.gen_legacy_shape(metrics)
         # legacy_shape_str = (
@@ -315,6 +732,11 @@ class BenchmarkResult:
         )
         latency_str = f"{metrics.latency:.6f}" if metrics.latency is not None else "N/A"
         speedup_str = f"{metrics.speedup:.3f}" if metrics.speedup is not None else "N/A"
+        compared_speedup_str = (
+            f"{metrics.compared_speedup:.3f}"
+            if metrics.compared_speedup is not None
+            else "N/A"
+        )
         torch_gbps_str = (
             f"{metrics.gbps_base:.3f}" if metrics.gbps_base is not None else "N/A"
         )
@@ -326,20 +748,20 @@ class BenchmarkResult:
         shape_detail_str = (
             metrics.shape_detail if metrics.shape_detail is not None else "N/A"
         )
-        status = "SUCCESS" if metrics.error_msg is None else "FAILED"
+        if metrics.error_msg is not None:
+            status = "FAILED"
+        elif getattr(metrics, "unsupported_reason", None) is not None:
+            status = "SKIPPED"
+        else:
+            status = "SUCCESS"
         data_line = (
             f"{status:<10}"
             f"{latency_base_str:>20}"
             f"{latency_str:>20}"
             f"{speedup_str:>20}"
         )
-        if show_base:
-            compared = (
-                f"{metrics.compared_speedup:.3f}"
-                if metrics.compared_speedup is not None
-                else "N/A"
-            )
-            data_line += f"{compared:>20}"
+        if show_vs_base:
+            data_line += f"{compared_speedup_str:>20}"
         if metrics.tflops and metrics.tflops != 0.0:
             data_line += f"{tflops_str:>20}"
         if metrics.gbps is not None:
