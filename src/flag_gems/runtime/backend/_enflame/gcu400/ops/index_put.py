@@ -643,7 +643,7 @@ def index_put_(inp, indices, values, accumulate=False):
 
 
 def _index_put_impl_(inp, indices, values, accumulate=False, unsafe=False):
-    logger.debug("GEMS_ENFLAME _INDEX_PUT_IMPL_")
+    logger.debug("GEMS_ENFLAME_GCU400 _INDEX_PUT_IMPL_")
 
     # The `unsafe` parameter is a hint to PyTorch for bounds checking.
     # Our implementation always performs bounds checking, so we ignore this parameter.
