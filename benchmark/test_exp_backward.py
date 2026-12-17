@@ -15,7 +15,7 @@
 import pytest
 import torch
 
-from flag_gems.ops.exp_backward import ExpFunction
+from flag_gems.ops.exp_backward import ExpFunction  # noqa: flag_gems_dispatch
 
 from . import base, consts
 
