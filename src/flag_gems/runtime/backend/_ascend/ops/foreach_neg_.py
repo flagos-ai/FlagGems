@@ -444,3 +444,9 @@ def foreach_neg_(self):
     for dtype, pairs in groups.items():
         _launch_flat(pairs, _ELEMENT_SIZE[dtype])
     return None
+
+
+# The aten entry point is registered under the leading-underscore name
+# (``_foreach_neg_``); expose that alias so the backend registrar selects this
+# Ascend kernel for flag_gems._foreach_neg_ and the dispatcher.
+_foreach_neg_ = foreach_neg_
