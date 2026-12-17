@@ -21,7 +21,13 @@ import torch
 
 import flag_gems
 
-from .accuracy_utils import FLOAT_DTYPES, QUICK_MODE, gems_assert_close, to_reference
+from .accuracy_utils import (
+    _SKIP_COMPLEX,
+    FLOAT_DTYPES,
+    QUICK_MODE,
+    gems_assert_close,
+    to_reference,
+)
 from .conftest import TO_CPU
 
 GATES = 3
@@ -221,6 +227,7 @@ def test_accuracy_gru_cell_invalid_input():
 
 
 @pytest.mark.gru_cell
+@_SKIP_COMPLEX
 def test_accuracy_gru_cell_complex_rejected():
     """Complex input is rejected, as it is by ATen."""
     batch, input_size, hidden_size = 4, 8, 8

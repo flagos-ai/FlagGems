@@ -578,6 +578,15 @@ class _LogSumExp(torch.autograd.Function):
 def logsumexp_backward(grad_out, inp, out, dim, keepdim=False):
     """Return the input gradient using the logsumexp value saved by the forward."""
     dims = tuple(dim) if isinstance(dim, (list, tuple)) else (dim,)
+    if inp.ndim == 0:
+        normalized = []
+        for axis in dims:
+            if axis not in (0, -1):
+                raise IndexError(f"Dimension out of range: {axis}")
+            if 0 in normalized:
+                raise RuntimeError("dim 0 appears multiple times")
+            normalized.append(0)
+        return grad_out.to(dtype=inp.dtype).clone()
     normalized = []
     for axis in dims:
         if not -inp.ndim <= axis < inp.ndim:

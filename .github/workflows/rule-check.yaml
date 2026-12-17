@@ -74,11 +74,15 @@ jobs:
           key: pre-commit-${{ runner.os }}-${{ hashFiles('.pre-commit-config.yaml') }}
           restore-keys: pre-commit-${{ runner.os }}-
 
-      # Pinned so a new pre-commit/pyyaml release can't silently change hook
+      # Pinned so new tool releases can't silently change hook or test
       # behavior or break on a cache miss; bump deliberately when needed.
-      - name: Install pre-commit and pyyaml
+      - name: Install pre-commit and test dependencies
         if: github.event_name != 'merge_group'
-        run: pip install "pre-commit==4.2.0" "pyyaml==6.0.2"
+        run: pip install "pre-commit==4.2.0" "pyyaml==6.0.2" "pytest==9.0.3" "coverage==7.15.2"
+
+      - name: Test PR test selection and coverage guards
+        if: github.event_name != 'merge_group'
+        run: python -m pytest tools/ci_checks/tests/test_pr_test_selection.py -q
 
       # On PRs lint only the files the PR touched; hooks with pass_filenames:
       # false still run when a file matching their `files:` regex changed. The
@@ -114,13 +118,20 @@ jobs:
         continue-on-error: true
         run: |
           python3 tools/ci_checks/check_operators_yaml.py \
-            --operators '${{ steps.derive.outputs.changed_operators }}'
+            --operators '${{ steps.derive.outputs.changed_operators }}' \
+            --base "${{ github.event.pull_request.base.sha }}"
 
       - name: Check __init__.py exports and registry
         id: check-init-exports
         if: github.event_name == 'pull_request'
         continue-on-error: true
         run: python3 tools/ci_checks/check_init_exports.py
+
+      - name: Check exported symbols are declared in operator yaml
+        id: check-exported-symbols
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        run: python3 tools/ci_checks/check_exported_symbols.py
 
       # Runs on every PR (not only operator changes): renaming or removing a
       # shared symbol in utils/, runtime/ or ops/ can break vendor backends
@@ -131,13 +142,27 @@ jobs:
         continue-on-error: true
         run: python3 tools/ci_checks/check_backend_imports.py
 
+      # Tests and benchmarks must reach dispatchable ops via flag_gems.<name> so
+      # vendor overrides are not bypassed. Opt out per line with
+      # '# noqa: flag_gems_dispatch'.
+      - name: Check tests and benchmarks for direct ops imports
+        id: check-direct-ops-imports
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        run: python3 tools/ci_checks/check_direct_ops_imports.py --benchmark-dir benchmark
+
       - name: Check changed test files for use_gems
         id: check-kernelgen-tests
         if: github.event_name == 'pull_request' && steps.derive.outputs.has_changes == 'true'
         continue-on-error: true
         run: |
+          # The changed-file list can exceed the 128 KiB single-argument limit
+          # on large PRs, so hand it over as a file.
+          cat > "$RUNNER_TEMP/changed_files.json" <<'CHANGED_FILES_EOF'
+          ${{ steps.derive.outputs.changed_files }}
+          CHANGED_FILES_EOF
           python3 tools/ci_checks/check_kernelgen_tests.py \
-            --changed-files '${{ steps.derive.outputs.changed_files }}' \
+            --changed-files-file "$RUNNER_TEMP/changed_files.json" \
             --base "${{ github.event.pull_request.base.sha }}" \
             --head "${{ github.event.pull_request.head.sha }}"
 
@@ -174,13 +199,21 @@ jobs:
             --base "${{ github.event.pull_request.base.sha }}" \
             --head "${{ github.event.pull_request.head.sha }}" $files
 
-      # --- Warning-only checks (emit ::warning annotations, always exit 0) ---
-
+      # Only the function named after an id in conf/operators.yaml or
+      # conf/deprecated_operators.yaml, and only if the PR touches it, must
+      # log; legacy operators without a GEMS debug log are not flagged.
       - name: Check API logging convention
+        id: check-api-logs
         if: github.event_name == 'pull_request' && steps.derive.outputs.has_changes == 'true'
+        continue-on-error: true
         run: |
           python3 tools/ci_checks/check_api_logs.py \
-            --operators '${{ steps.derive.outputs.changed_operators }}'
+            --operators '${{ steps.derive.outputs.changed_operators }}' \
+            --base "${{ github.event.pull_request.base.sha }}" \
+            --head "${{ github.event.pull_request.head.sha }}"
+
+      # --- Warning-only checks (emit ::warning annotations, always exit 0) ---
+
 
       - name: Check benchmark coverage
         if: github.event_name == 'pull_request' && steps.derive.outputs.has_changes == 'true'
@@ -190,8 +223,20 @@ jobs:
 
       - name: Verify required checks passed
         if: always() && github.event_name == 'pull_request'
+        # Pass only each step's outcome, not toJSON(steps): that would also embed
+        # the (potentially huge) derive outputs and overflow the environment on
+        # large PRs.
         env:
-          STEPS_JSON: ${{ toJSON(steps) }}
+          OUTCOME_check_operators_yaml: ${{ steps.check-operators-yaml.outcome }}
+          OUTCOME_check_init_exports: ${{ steps.check-init-exports.outcome }}
+          OUTCOME_check_exported_symbols: ${{ steps.check-exported-symbols.outcome }}
+          OUTCOME_check_backend_imports: ${{ steps.check-backend-imports.outcome }}
+          OUTCOME_check_direct_ops_imports: ${{ steps.check-direct-ops-imports.outcome }}
+          OUTCOME_check_kernelgen_tests: ${{ steps.check-kernelgen-tests.outcome }}
+          OUTCOME_check_operator_markers: ${{ steps.check-operator-markers.outcome }}
+          OUTCOME_check_aten_operators: ${{ steps.check-aten-operators.outcome }}
+          OUTCOME_check_no_torch_fallback: ${{ steps.check-no-torch-fallback.outcome }}
+          OUTCOME_check_api_logs: ${{ steps.check-api-logs.outcome }}
         run: |
           failed=0
           # Each entry is "step-id|Step name" — the name must match the `name:` field
@@ -200,16 +245,20 @@ jobs:
           checks=(
             "check-operators-yaml|Check operators.yaml"
             "check-init-exports|Check __init__.py exports and registry"
+            "check-exported-symbols|Check exported symbols are declared in operator yaml"
             "check-backend-imports|Check vendor backend imports against shared code"
+            "check-direct-ops-imports|Check tests and benchmarks for direct ops imports"
             "check-kernelgen-tests|Check changed test files for use_gems"
             "check-operator-markers|Check operator test files and markers"
             "check-aten-operators|Check aten operator names"
             "check-no-torch-fallback|Check no torch compute calls in operator code"
+            "check-api-logs|Check API logging convention"
           )
           for entry in "${checks[@]}"; do
             step_id="${entry%%|*}"
             step_name="${entry##*|}"
-            result=$(echo "$STEPS_JSON" | jq -r --arg id "$step_id" '.[$id].outcome // "skipped"')
+            var="OUTCOME_${step_id//-/_}"
+            result="${!var:-skipped}"
             echo "$step_name: $result"
             if [ "$result" = "failure" ]; then
               failed=1

@@ -95,6 +95,19 @@ def test_public_logsumexp_backward(dim):
     )
 
 
+@pytest.mark.logsumexp_backward
+@pytest.mark.parametrize("dim", [0, -1])
+def test_public_logsumexp_backward_scalar(dim):
+    x = torch.tensor(2.0, device=flag_gems.device)
+    ref_x = utils.to_reference(x).requires_grad_()
+    output = torch.logsumexp(ref_x, dim)
+    grad_output = torch.tensor(3.0, device=x.device)
+    args = (x, output.detach().to(x.device), dim)
+    _check_backward(
+        _public_backward("logsumexp_backward"), args, output, ref_x, grad_output
+    )
+
+
 @pytest.mark.logcumsumexp_backward
 def test_public_logcumsumexp_backward():
     x = torch.randn((5, 7), device=flag_gems.device)
