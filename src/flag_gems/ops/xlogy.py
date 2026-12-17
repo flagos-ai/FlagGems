@@ -56,9 +56,9 @@ def xlogy_func_scalar_tensor(x, y):
 class XlogyFunction(torch.autograd.Function):
     """Autograd node for ``torch.xlogy(self, other)``.
 
-    ATen implements this backward as ``XlogyBackward0``: ``grad * log(other)``
-    for ``self`` and ``grad * self / other`` for ``other``, each reduced to its
-    operand's shape and returned in its *own* operand's dtype. There is no
+    ATen masks ``xlogy(grad, other)`` to zero where ``self == 0`` and
+    ``other <= 0``. The other gradient is ``grad * self / other``. Each is
+    reduced to its operand's shape and dtype. There is no
     ``aten::xlogy_backward`` schema, so the formula lives in
     ``flag_gems.ops.xlogy_backward`` and runs as Triton kernels. The
     ``("xlogy.Tensor", ..., Autograd fallthrough)`` entry in ``_FULL_CONFIG`` is

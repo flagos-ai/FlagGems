@@ -19,7 +19,7 @@
 ``torch.xlogy(self, other)`` is ``self * log(other)``, with ``0 * log(0) = 0``.
 ATen's ``XlogyBackward0`` node produces
 
-    grad_self  = grad * log(other)
+    grad_self  = xlogy(grad, other).masked_fill((self == 0) & (other <= 0), 0)
     grad_other = grad * self / other
 
 each *reduced back to its own operand's shape* (``xlogy`` broadcasts) and each
@@ -70,13 +70,12 @@ def _xlogy_bwd_kernel(
     fcount: tl.constexpr,  # multiplicity per output dim (1 = not reduced)
     ORDER: tl.constexpr,  # output dims, innermost contiguous gradient axis first
     fsize,  # int: product of fcount, i.e. the reduction length
-    GRAD_SELF: tl.constexpr,  # 1 -> grad * log(other); 0 -> grad * self / other
+    GRAD_SELF: tl.constexpr,  # select the operand to differentiate
     PDIM: tl.constexpr,
     ODIM: tl.constexpr,
     LEAD: tl.constexpr,
     ACC64: tl.constexpr,  # accumulate in fp64 (fp64 inputs only)
     LEN: tl.constexpr,
-    ROUNDS: tl.constexpr,
     LANES: tl.constexpr,
 ):
     """One partial of ``xlogy``, reduced to one operand's shape and dtype.
@@ -117,8 +116,8 @@ def _xlogy_bwd_kernel(
     acc = tl.zeros([LANES], dtype=acc_dtype)
 
     vec = tl.arange(0, LEN)
-    for r in tl.static_range(ROUNDS):
-        fidx = r * LEN + vec
+    for start in tl.range(0, fsize, LEN):
+        fidx = start + vec
         fmask = fidx < fsize
         rem_f = fidx[None, :]
 
@@ -141,17 +140,12 @@ def _xlogy_bwd_kernel(
         s = tl.load(s_ptr + s_off, mask=mask, other=0.0).to(acc_dtype)
         o = tl.load(o_ptr + p_off, mask=mask, other=1.0).to(acc_dtype)
         if GRAD_SELF:
-            # ATen: ``grad * log(other)``. The one discontinuity is where both
-            # operands are 0: the forward takes the ``0 * log(0) = 0`` branch
-            # there, so the partial is 0 rather than ``0 * -inf`` = NaN.
-            val = g * tl.log(o)
+            # xlogy propagates NaN in other even when grad is zero.
+            zero = (g == 0.0) | ((s == 0.0) & (o <= 0.0))
+            val = tl.where(zero, 0.0, g * tl.log(o))
+            val = tl.where(o != o, o, val)
         else:
             val = g * s / o
-        # ``self == 0 and other == 0`` is the ``0 * log(0) = 0`` branch of the
-        # forward, and ATen returns exactly 0 for the partial there instead of
-        # the ``0 * -inf`` NaN. The guard sits on the tile, before the sum.
-        if GRAD_SELF:
-            val = tl.where((s == 0.0) & (o == 0.0), 0.0, val)
         acc += tl.sum(tl.where(mask, val, 0.0).to(acc_dtype), axis=1)
 
     tl.store(out_ptr + out_off, acc.to(out_ptr.dtype.element_ty), mask=valid)
@@ -221,7 +215,6 @@ def _operand_grad(grad_output, self_t, other, oshape, grad_self):
         return torch.zeros(oshape, dtype=dtype, device=grad_output.device)
 
     tile = min(triton.next_power_of_2(fsize), _MAX_LEN)
-    rounds = triton.cdiv(fsize, tile)
     lanes = max(min(_MAX_BLOCK // tile, triton.next_power_of_2(n_out)), 1)
     # fp64 inputs need a fp64 accumulator; everything else is fp32, which is
     # what ATen's opmath uses and what the kernel already computes in.
@@ -249,7 +242,6 @@ def _operand_grad(grad_output, self_t, other, oshape, grad_self):
             LEAD=lead,
             ACC64=acc64,
             LEN=tile,
-            ROUNDS=rounds,
             LANES=lanes,
             num_warps=4,
         )
