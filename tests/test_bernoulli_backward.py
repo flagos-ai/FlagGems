@@ -57,8 +57,8 @@ def check_unary(name, dtype, shape, strided, expanded_grad):
     actual = torch.autograd.grad(actual_out, root, grad)[0]
     expected = torch.autograd.grad(expected_out, ref_root, grad)[0]
     utils.gems_assert_close(actual, utils.to_reference(expected), dtype, equal_nan=True)
-    torch.testing.assert_close(actual, torch.zeros_like(actual), atol=0, rtol=0)
-    torch.testing.assert_close(root.detach(), before, atol=0, rtol=0)
+    utils.gems_assert_equal(actual, utils.to_reference(torch.zeros_like(actual)))
+    utils.gems_assert_equal(root.detach(), utils.to_reference(before))
 
 
 CUSTOM_BACKWARD = flag_gems.bernoulli.__module__ == "flag_gems.ops.bernoulli"
@@ -108,8 +108,7 @@ def test_backward_real_dispatch(name):
     reference = call(getattr(torch, name), refs)
     grad = torch.randn_like(reference)
     expected = torch.autograd.grad(reference, refs, grad)
-    lib = torch.library.Library("aten", "IMPL")
-    try:
+    with torch.library._scoped_library("aten", "IMPL") as lib:
         flag_gems.only_enable(lib=lib, include=[name])
         target = getattr(torch.ops.aten, name)
         out = call(target, inputs)
@@ -119,10 +118,8 @@ def test_backward_real_dispatch(name):
         else:
             assert type(out.grad_fn) is type(reference.grad_fn)
         actual = torch.autograd.grad(out, inputs, grad)
-    finally:
-        lib._destroy()
     for got, want in zip(actual, expected):
-        torch.testing.assert_close(got, want, atol=1e-05, rtol=0.0001)
+        utils.gems_assert_close(got, utils.to_reference(want), got.dtype)
 
 
 class RecordCompute(TorchDispatchMode):
