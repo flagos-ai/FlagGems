@@ -251,6 +251,11 @@ index_add_seg_block_c = 64
 # integer segment paths use a narrower strip.
 index_add_seg_int_block_s = 4
 
+# The chunked int64 loop reduction faults in the XPU compiler (error 719) when
+# the 4-slot strip runs several active int64 segments in one program; use one
+# segment per program for that path.
+index_add_seg_int64_loop_block_s = 1
+
 # Fixed tiles reused by the non-atomic fast kernel when invoked without
 # heuristics (bounded, mirrors the index_add heuristics caps).
 index_add_fast_block_m = 8
@@ -463,6 +468,9 @@ def index_add(inp, dim, index, src, alpha=1):
                 if src.dtype.is_floating_point:
                     block_s = index_add_seg_block_s
                     int_sum = False
+                elif src.dtype == torch.int64:
+                    block_s = index_add_seg_int64_loop_block_s
+                    int_sum = True
                 else:
                     block_s = index_add_seg_int_block_s
                     int_sum = True
@@ -575,6 +583,9 @@ def index_add_(inp, dim, index, src, alpha=1):
                 if src.dtype.is_floating_point:
                     block_s = index_add_seg_block_s
                     int_sum = False
+                elif src.dtype == torch.int64:
+                    block_s = index_add_seg_int64_loop_block_s
+                    int_sum = True
                 else:
                     block_s = index_add_seg_int_block_s
                     int_sum = True

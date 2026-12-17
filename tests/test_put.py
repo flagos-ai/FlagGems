@@ -141,7 +141,15 @@ def test_put_dtypes(shape, dtype, accumulate):
 
 @pytest.mark.put
 @pytest.mark.parametrize(
-    "dtype", [torch.float32, torch.int32, torch.int8, torch.uint8, torch.bool]
+    "dtype",
+    [
+        torch.float32,
+        torch.int32,
+        torch.int64,
+        torch.int8,
+        torch.uint8,
+        torch.bool,
+    ],
 )
 def test_put_accumulate_duplicates(dtype):
     # Every slot is written many times over: a plain store would silently keep one
@@ -163,6 +171,35 @@ def test_put_accumulate_duplicates(dtype):
     res_out = flag_gems.put(inp, index, source, accumulate=True)
 
     assert_put_close(res_out, ref_out, dtype, accumulate=True)
+
+    if dtype == torch.int64:
+        # The Kunlunxin duplicate path reduces int64 segments through
+        # `_sum_int64`: 64 contributions stay in the single-tile segment kernel,
+        # 65 take the chunked loop kernel. Include values above 2**32 and
+        # negative values so the 16-bit field split and sign reconstruction are
+        # both exercised.
+        values = [
+            (1 << 33) + 3,
+            -((1 << 32) + 5),
+            (1 << 40) + 7,
+            -(1 << 35) - 11,
+        ]
+        for count in (64, 65):
+            inp = gen_input((3,), dtype, flag_gems.device)
+            index = torch.zeros(count, dtype=torch.int64, device=flag_gems.device)
+            source = torch.tensor(
+                [values[i % len(values)] for i in range(count)],
+                dtype=dtype,
+                device=flag_gems.device,
+            )
+            ref_out = torch.put(
+                utils.to_reference(inp),
+                utils.to_reference(index),
+                utils.to_reference(source),
+                accumulate=True,
+            )
+            res_out = flag_gems.put(inp, index, source, accumulate=True)
+            utils.gems_assert_equal(res_out, ref_out)
 
 
 @pytest.mark.put
@@ -446,7 +483,9 @@ def test_put_does_not_mutate_self(dtype, accumulate):
         flag_gems.put(inp, index, source, accumulate=accumulate)
         if flag_gems.vendor_name == "kunlunxin" and inp.is_complex():
             # Native KLX equal supports the real and imaginary components.
-            assert torch.equal(torch.view_as_real(inp), torch.view_as_real(snapshot))
+            utils.gems_assert_equal(
+                torch.view_as_real(inp).cpu(), torch.view_as_real(snapshot).cpu()
+            )
         else:
             assert torch.equal(inp, snapshot)
 

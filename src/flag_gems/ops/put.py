@@ -80,16 +80,7 @@ def _type_name(dtype):
     return _TYPE_NAME_NAMES.get(dtype, str(dtype))
 
 
-_VENDOR_NAME = runtime.device.vendor_name
-_TRAP_AMDGCN = tl.constexpr(_VENDOR_NAME == "amd")
-# The Triton XPU backend has no PTX assembler -- inline PTX fails to compile --
-# and lowers ``tl.device_assert`` to a no-op, so kunlunxin has no device-side
-# trap form. There the bounds check rejects an out-of-range index by clamping
-# its address instead of trapping.
-_HAS_DEVICE_TRAP = tl.constexpr(_VENDOR_NAME != "kunlunxin")
-# The XPU backend drops store predicates -- every lane writes -- so kunlunxin
-# uses the unmasked, idempotent-store kernels below instead of masked stores.
-_NO_MASKED_STORE = tl.constexpr(_VENDOR_NAME == "kunlunxin")
+_TRAP_AMDGCN = tl.constexpr(runtime.device.vendor_name == "amd")
 
 
 @triton.jit
@@ -111,7 +102,7 @@ def _trap_if(cond):
             is_pure=False,
             pack=1,
         )
-    elif _HAS_DEVICE_TRAP:
+    else:
         tl.inline_asm_elementwise(
             asm="{ .reg .pred p; setp.ne.b32 p, $1, 0; @p trap; mov.u32 $0, 0; }",
             constraints="=r,r",
@@ -159,158 +150,26 @@ def put_scatter_kernel(
     compiled out unless ``TRITON_DEBUG=1``), and it happens on the device so the
     success path never pays a host round trip. Such an element is skipped rather
     than clamped, so a bad index can never write outside ``out``.
-
-    The XPU backend drops store predicates and has no trap form, so on
-    kunlunxin the store is unmasked instead: every lane writes an in-range
-    address, and the lanes past ``N`` replay flat slot 0 -- same input load,
-    same decoded address, same value -- an idempotent duplicate of the first
-    lane's write. Other backends keep the masked form.
     """
     pid = tl.program_id(0)
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    if _NO_MASKED_STORE:
-        # Full tiles take plain vector loads; only the one tile that crosses
-        # ``N`` needs clamped addresses (a per-lane ``where``/``minimum`` on a
-        # contiguous address defeats the XPU vectorizer: measured ~2 GB/s vs
-        # ~600 GB/s). Each arm stores, because the XPU lowering rejects an if
-        # whose result is a tensor.
-        if IS_CONTIGUOUS:
-            if (pid + 1) * BLOCK_SIZE <= N:
-                _put_scatter_tile(
-                    out_ptr,
-                    index_ptr,
-                    source_ptr,
-                    layout_ptr,
-                    out_numel,
-                    N,
-                    offsets,
-                    RANK=RANK,
-                    IS_ACCUMULATE=IS_ACCUMULATE,
-                    IS_CONTIGUOUS=True,
-                    ELEMS_PER_SLOT=ELEMS_PER_SLOT,
-                    HAS_TAIL=False,
-                    BLOCK_SIZE=BLOCK_SIZE,
-                )
-            else:
-                _put_scatter_tile(
-                    out_ptr,
-                    index_ptr,
-                    source_ptr,
-                    layout_ptr,
-                    out_numel,
-                    N,
-                    offsets,
-                    RANK=RANK,
-                    IS_ACCUMULATE=IS_ACCUMULATE,
-                    IS_CONTIGUOUS=True,
-                    ELEMS_PER_SLOT=ELEMS_PER_SLOT,
-                    HAS_TAIL=True,
-                    BLOCK_SIZE=BLOCK_SIZE,
-                )
-        else:
-            # The decode loop inside a runtime branch trips the XPU memory-cache
-            # pass; a non-contiguous ``out`` is rare, so always take the clamped
-            # path here.
-            _put_scatter_tile(
-                out_ptr,
-                index_ptr,
-                source_ptr,
-                layout_ptr,
-                out_numel,
-                N,
-                offsets,
-                RANK=RANK,
-                IS_ACCUMULATE=IS_ACCUMULATE,
-                IS_CONTIGUOUS=False,
-                ELEMS_PER_SLOT=ELEMS_PER_SLOT,
-                HAS_TAIL=True,
-                BLOCK_SIZE=BLOCK_SIZE,
-            )
-    else:
-        mask = offsets < N
+    mask = offsets < N
 
-        raw_index = tl.load(index_ptr + offsets, mask=mask, other=0).to(tl.int64)
-        # A negative index counts back from the end of the flattened tensor.
-        cur_index = tl.where(raw_index < 0, raw_index + out_numel, raw_index)
-        index_valid = (cur_index >= 0) & (cur_index < out_numel)
-        # Fail on the device (rather than silently ignoring) for an index ATen
-        # would reject, and without making the success path synchronize: a single
-        # bitmask-wide reduction decides whether any lane is out of range.
-        oob = tl.max((mask & (~index_valid)).to(tl.int32)) > 0
-        _trap_if(oob)
-        final_mask = mask & index_valid
-
-        if IS_CONTIGUOUS:
-            out_offsets = cur_index
-        else:
-            cur = cur_index
-            out_offsets = tl.zeros((BLOCK_SIZE,), dtype=tl.int64)
-            for i in tl.static_range(RANK - 1, -1, -1):
-                dim_size = tl.load(layout_ptr + i).to(tl.int64)
-                dim_stride = tl.load(layout_ptr + RANK + i).to(tl.int64)
-                out_offsets += (cur % dim_size) * dim_stride
-                cur = cur // dim_size
-
-        if ELEMS_PER_SLOT == 1:
-            value = tl.load(source_ptr + offsets, mask=final_mask, other=0)
-            if IS_ACCUMULATE:
-                tl.atomic_add(
-                    out_ptr + out_offsets, value, mask=final_mask, sem="relaxed"
-                )
-            else:
-                tl.store(out_ptr + out_offsets, value, mask=final_mask)
-        else:
-            # Complex: `out_ptr` and `source_ptr` address the real views, so
-            # complex element k occupies real slots 2k (real) and 2k + 1 (imag).
-            real = tl.load(source_ptr + 2 * offsets, mask=final_mask, other=0)
-            imag = tl.load(source_ptr + 2 * offsets + 1, mask=final_mask, other=0)
-            real_off = 2 * out_offsets
-            if IS_ACCUMULATE:
-                tl.atomic_add(out_ptr + real_off, real, mask=final_mask, sem="relaxed")
-                tl.atomic_add(
-                    out_ptr + real_off + 1, imag, mask=final_mask, sem="relaxed"
-                )
-            else:
-                tl.store(out_ptr + real_off, real, mask=final_mask)
-                tl.store(out_ptr + real_off + 1, imag, mask=final_mask)
-
-
-@triton.jit
-def _put_scatter_tile(
-    out_ptr,
-    index_ptr,
-    source_ptr,
-    layout_ptr,
-    out_numel,
-    N,
-    offsets,
-    RANK: tl.constexpr,
-    IS_ACCUMULATE: tl.constexpr,
-    IS_CONTIGUOUS: tl.constexpr,
-    ELEMS_PER_SLOT: tl.constexpr,
-    HAS_TAIL: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-):
-    """Kunlunxin scatter tile. See ``put_scatter_kernel``."""
-    # Lanes past ``N`` (only possible when HAS_TAIL) replay flat slot 0, which
-    # makes their whole computation identical to the first lane's and their
-    # write an idempotent duplicate.
-    if HAS_TAIL:
-        src_off = tl.where(offsets < N, offsets, 0)
-    else:
-        src_off = offsets
-    raw_index = tl.load(index_ptr + src_off).to(tl.int64)
+    raw_index = tl.load(index_ptr + offsets, mask=mask, other=0).to(tl.int64)
     # A negative index counts back from the end of the flattened tensor.
     cur_index = tl.where(raw_index < 0, raw_index + out_numel, raw_index)
-    in_range = (cur_index >= 0) & (cur_index < out_numel)
-    # An out-of-range index is dropped: its address folds to 0, which is in
-    # range, and the backends this path serves have no device-side trap.
-    decode_index = tl.where(in_range, cur_index, 0)
+    index_valid = (cur_index >= 0) & (cur_index < out_numel)
+    # Fail on the device (rather than silently ignoring) for an index ATen would
+    # reject, and without making the success path synchronize: a single
+    # bitmask-wide reduction decides whether any lane is out of range.
+    oob = tl.max((mask & (~index_valid)).to(tl.int32)) > 0
+    _trap_if(oob)
+    final_mask = mask & index_valid
 
     if IS_CONTIGUOUS:
-        out_offsets = decode_index
+        out_offsets = cur_index
     else:
-        cur = decode_index
+        cur = cur_index
         out_offsets = tl.zeros((BLOCK_SIZE,), dtype=tl.int64)
         for i in tl.static_range(RANK - 1, -1, -1):
             dim_size = tl.load(layout_ptr + i).to(tl.int64)
@@ -319,54 +178,34 @@ def _put_scatter_tile(
             cur = cur // dim_size
 
     if ELEMS_PER_SLOT == 1:
-        value = tl.load(source_ptr + src_off)
+        value = tl.load(source_ptr + offsets, mask=final_mask, other=0)
         if IS_ACCUMULATE:
-            # An out-of-range index and a tail lane must add nothing.
-            if HAS_TAIL:
-                addend = tl.where(offsets < N, tl.where(in_range, value, 0), 0)
-            else:
-                addend = tl.where(in_range, value, 0)
-            tl.atomic_add(out_ptr + out_offsets, addend)
+            tl.atomic_add(out_ptr + out_offsets, value, mask=final_mask, sem="relaxed")
         else:
-            tl.store(out_ptr + out_offsets, value)
+            tl.store(out_ptr + out_offsets, value, mask=final_mask)
     else:
-        # Complex: `out_ptr` and `source_ptr` address the real views, so
-        # complex element k occupies real slots 2k (real) and 2k + 1 (imag).
-        real = tl.load(source_ptr + 2 * src_off)
-        imag = tl.load(source_ptr + 2 * src_off + 1)
+        # Complex: `out_ptr` and `source_ptr` address the real views, so complex
+        # element k occupies real slots 2k (real part) and 2k + 1 (imaginary).
+        real = tl.load(source_ptr + 2 * offsets, mask=final_mask, other=0)
+        imag = tl.load(source_ptr + 2 * offsets + 1, mask=final_mask, other=0)
         real_off = 2 * out_offsets
         if IS_ACCUMULATE:
-            if HAS_TAIL:
-                real = tl.where(offsets < N, tl.where(in_range, real, 0), 0)
-                imag = tl.where(offsets < N, tl.where(in_range, imag, 0), 0)
-            else:
-                real = tl.where(in_range, real, 0)
-                imag = tl.where(in_range, imag, 0)
-            tl.atomic_add(out_ptr + real_off, real)
-            tl.atomic_add(out_ptr + real_off + 1, imag)
+            tl.atomic_add(out_ptr + real_off, real, mask=final_mask, sem="relaxed")
+            tl.atomic_add(out_ptr + real_off + 1, imag, mask=final_mask, sem="relaxed")
         else:
-            tl.store(out_ptr + real_off, real)
-            tl.store(out_ptr + real_off + 1, imag)
+            tl.store(out_ptr + real_off, real, mask=final_mask)
+            tl.store(out_ptr + real_off + 1, imag, mask=final_mask)
 
 
 @libentry()
 @triton.jit(do_not_specialize=["N"])
 def put_flat_copy_kernel(dst_ptr, src_ptr, N, BLOCK_SIZE: tl.constexpr):
-    """Element-wise copy of ``N`` elements between two identically strided buffers.
-
-    Kunlunxin drops store predicates, so there the copy is unmasked and the tail
-    lanes re-copy slot 0 (an idempotent duplicate of the first lane's write).
-    """
+    """Element-wise copy of ``N`` elements between two identically strided buffers."""
     pid = tl.program_id(0)
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    if _NO_MASKED_STORE:
-        safe = tl.where(offsets < N, offsets, 0)
-        value = tl.load(src_ptr + safe)
-        tl.store(dst_ptr + safe, value)
-    else:
-        mask = offsets < N
-        value = tl.load(src_ptr + offsets, mask=mask, other=0)
-        tl.store(dst_ptr + offsets, value, mask=mask)
+    mask = offsets < N
+    value = tl.load(src_ptr + offsets, mask=mask, other=0)
+    tl.store(dst_ptr + offsets, value, mask=mask)
 
 
 @libentry()
@@ -383,21 +222,12 @@ def put_narrow_cast_kernel(
     """
     pid = tl.program_id(0)
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    if _NO_MASKED_STORE:
-        # Unmasked store: tail lanes re-narrow slot 0 (see put_flat_copy_kernel).
-        safe = tl.where(offsets < N, offsets, 0)
-        value = tl.load(src_ptr + safe)
-        if TO_BOOL:
-            tl.store(dst_ptr + safe, value != 0)
-        else:
-            tl.store(dst_ptr + safe, value)
+    mask = offsets < N
+    value = tl.load(src_ptr + offsets, mask=mask, other=0)
+    if TO_BOOL:
+        tl.store(dst_ptr + offsets, value != 0, mask=mask)
     else:
-        mask = offsets < N
-        value = tl.load(src_ptr + offsets, mask=mask, other=0)
-        if TO_BOOL:
-            tl.store(dst_ptr + offsets, value != 0, mask=mask)
-        else:
-            tl.store(dst_ptr + offsets, value, mask=mask)
+        tl.store(dst_ptr + offsets, value, mask=mask)
 
 
 def _put_block_config(N):
@@ -438,13 +268,6 @@ def _flat_copy(dst, src):
     if N == 0:
         return dst
     if _is_dense(dst) and _is_dense(src) and dst.stride() == src.stride():
-        if _VENDOR_NAME == "kunlunxin":
-            from flag_gems.runtime.backend._kunlunxin.ops.copy import copy_
-
-            if src.is_complex():
-                copy_(torch.view_as_real(dst), torch.view_as_real(src))
-                return dst
-            return copy_(dst, src)
         # Triton has no complex dtype; copying the interleaved real views moves the
         # same bytes because both views are dense with matching strides.
         flat_dst, flat_src = dst, src
@@ -462,79 +285,12 @@ def _flat_copy(dst, src):
     return copy_(dst, src)
 
 
-@libentry()
-@triton.jit(do_not_specialize=["N", "numel"])
-def put_wrap_index_kernel(dst_ptr, src_ptr, numel, N, BLOCK_SIZE: tl.constexpr):
-    """Write ``index`` with negative entries wrapped by ``numel``.
-
-    The native scatter-add rejects negative indices, while ``put`` wraps them.
-    A dedicated launch (instead of a dispatched ``torch.where``, measured at
-    ~220 us for 2K elements under the gems pointwise wrapper) keeps the small
-    accumulate case inside its launch-overhead budget. Tail lanes replay slot 0,
-    an idempotent duplicate of the first lane's write.
-    """
-    pid = tl.program_id(0)
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    if (pid + 1) * BLOCK_SIZE <= N:
-        value = tl.load(src_ptr + offsets)
-        tl.store(dst_ptr + offsets, tl.where(value < 0, value + numel, value))
-    else:
-        safe = tl.where(offsets < N, offsets, 0)
-        value = tl.load(src_ptr + safe)
-        tl.store(dst_ptr + safe, tl.where(value < 0, value + numel, value))
-
-
-def _klx_accumulate(meta, data, index, source, elems_per_slot):
-    """Wrap flat indices, then use the KLX duplicate-safe indexed reduction."""
-    from flag_gems.runtime.backend._kunlunxin.ops.index_add import index_add_
-
-    # `index_add_` rejects negative entries, while `put` wraps them by numel.
-    # Normalising unconditionally avoids a host round trip to detect them.
-    numel = meta.numel()
-    wrapped = torch.empty_like(index)
-    BLOCK_SIZE = 1024
-    put_wrap_index_kernel[(triton.cdiv(index.numel(), BLOCK_SIZE),)](
-        wrapped,
-        index,
-        numel,
-        index.numel(),
-        BLOCK_SIZE=BLOCK_SIZE,
-        num_warps=4,
-    )
-    index = wrapped
-
-    if elems_per_slot == 2:
-        # Complex: accumulate the interleaved real and imaginary parts
-        # separately; the flat index names the same complex element for both.
-        for part in (0, 1):
-            cur = data[..., part]
-            add = source[..., part].contiguous().reshape(-1)
-            buf = cur.contiguous().reshape(-1)
-            index_add_(buf, 0, index, add)
-            cur.copy_(buf.reshape(cur.shape))
-        return
-
-    if data.is_contiguous():
-        index_add_(data.reshape(-1), 0, index, source)
-        return
-
-    # Row-major gather, accumulate, scatter back through the real strides. The
-    # native kernel takes a 1-D destination.
-    flat = data.contiguous().reshape(-1)
-    index_add_(flat, 0, index, source)
-    data.copy_(flat.reshape(data.shape))
-
-
 def _launch_scatter(meta, data, index, source, accumulate, elems_per_slot):
     """Launch the scatter. ``meta`` supplies the layout, ``data`` the storage.
 
     The two differ only for complex tensors, where ``data`` is the interleaved real
     view of ``meta``.
     """
-    if accumulate and _VENDOR_NAME == "kunlunxin":
-        _klx_accumulate(meta, data, index, source, elems_per_slot)
-        return
-
     N = index.numel()
     BLOCK_SIZE, num_warps = _put_block_config(N)
     grid = (triton.cdiv(N, BLOCK_SIZE),)
@@ -586,23 +342,11 @@ def _put_scatter(out, index, source, accumulate):
         # Triton path cannot represent complex32 either. Reject it explicitly so
         # the failure matches ATen instead of silently routing through the FP16
         # real-view path.
-        # KLX's native dispatcher uses the CPU implementation for this dtype.
-        name = "take_put_cpu" if _VENDOR_NAME == "kunlunxin" else "put_cuda"
         raise NotImplementedError(
-            f'"{name}" not implemented for ' f"'{_scalar_type_name(torch.complex32)}'"
+            '"put_cuda" not implemented for ' f"'{_scalar_type_name(torch.complex32)}'"
         )
 
-    if _VENDOR_NAME == "kunlunxin" and out.dtype == torch.complex64 and not accumulate:
-        # Scatter each complex number as one complete 64-bit element.
-        _launch_scatter(
-            out,
-            torch.view_as_real(out).view(torch.int64),
-            index,
-            torch.view_as_real(source).view(torch.int64),
-            False,
-            elems_per_slot=1,
-        )
-    elif out.is_complex():
+    if out.is_complex():
         # Triton has no complex dtype; scatter the interleaved real views. The
         # complex tensor still supplies shape/stride (see `put_scatter_kernel`).
         _launch_scatter(
@@ -662,37 +406,11 @@ def _validate_put_args(out, index, source):
         )
 
 
-@triton.jit
-def _put_bounds_kernel(INDEX, INVALID, N, NUMEL, BLOCK: tl.constexpr):
-    off = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    valid = off < N
-    # XPU masked loads can still issue the tail address and `other=` is not a
-    # dependable cure there; clamp the read and ignore clamped lanes via
-    # `valid` so no lane ever dereferences past the index buffer.
-    safe = tl.where(valid, off, 0)
-    pos = tl.load(INDEX + safe)
-    if tl.max((valid & ((pos < -NUMEL) | (pos >= NUMEL))).to(tl.int32), axis=0):
-        tl.store(INVALID, 1)
-
-
-def _check_klx_put_bounds(tensor, index):
-    # KLX native put reports a synchronous IndexError. A device-side Triton
-    # assert is a no-op on this compiler. Transfer only the validation flag.
-    if _VENDOR_NAME != "kunlunxin" or not tensor.numel() or not index.numel():
-        return
-    flat = index.contiguous().reshape(-1)
-    invalid = torch.zeros((), dtype=torch.int32, device=tensor.device)
-    _put_bounds_kernel[(triton.cdiv(flat.numel(), 1024),)](
-        flat, invalid, flat.numel(), tensor.numel(), BLOCK=1024
-    )
-    if invalid.item():
-        raise IndexError("put: index out of range")
-
-
 def put_impl(out, index, source, accumulate):
     # Validated up front so the GEMS path raises the same errors (and the same
     # exception types) as native instead of silently casting or racing on bad
     # inputs.
+    _validate_put_args(out, index, source)
 
     # `index` and `source` are read in row-major flatten order, so flatten them to
     # 1-D contiguous buffers (copying only when they are not already) and the
@@ -725,8 +443,6 @@ def _check_same_device(self, index, source, out=None):
 def put(self, index, source, accumulate=False):
     logger.debug("GEMS PUT")
     _check_same_device(self, index, source)
-    _validate_put_args(self, index, source)
-    _check_klx_put_bounds(self, index)
 
     # `empty_like` mirrors `self`'s layout when `self` is dense and falls back to
     # row-major otherwise, which is exactly what ATen's `put` returns in each case.
@@ -760,8 +476,6 @@ def put_out(self, index, source, accumulate=False, *, out=None):
     assert (
         has_internal_overlapping(out) != MemOverlap.Yes
     ), "Unsupported operation: trying to inplace write to an internally overlapping tensor."
-
-    _check_klx_put_bounds(self, index)
 
     # `out` must match `self`; copy self into out first if they are different.
     if out is not self:
