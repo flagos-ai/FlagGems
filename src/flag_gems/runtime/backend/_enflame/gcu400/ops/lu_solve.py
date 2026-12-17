@@ -101,5 +101,5 @@ def lu_solve(B, LU_data, LU_pivots, *, out=None):
 
 
 def lu_solve_out(B, LU_data, LU_pivots, *, out):
-    logger.debug("GEMS_ENFLAME LU_SOLVE_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 LU_SOLVE_OUT")
     return _lu_solve_impl(B, LU_data, LU_pivots, out)

@@ -1721,7 +1721,7 @@ def upsample_bilinear2d_backward_grad_input(
     *,
     grad_input,
 ):
-    logger.debug("GEMS_ENFLAME UPSAMPLE_BILINEAR2D_BACKWARD_GRAD_INPUT")
+    logger.debug("GEMS_ENFLAME_GCU400 UPSAMPLE_BILINEAR2D_BACKWARD_GRAD_INPUT")
     return upsample_bilinear2d_backward(
         grad_output,
         output_size,

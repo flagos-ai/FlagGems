@@ -41,6 +41,6 @@ def threshold(self, threshold, value):
 
 
 def threshold_backward(grad_output, self, threshold):
-    logger.debug("GEMS_ENFLAME THRESHOLD_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU300 THRESHOLD_BACKWARD")
     grad_input = threshold_backward_kernel(grad_output, self, threshold)
     return grad_input
