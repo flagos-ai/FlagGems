@@ -180,6 +180,20 @@ def test_skip_native_can_use_external_data_and_a_miss_keeps_na():
     assert missing.speedup is None and not hasattr(missing, "compared_speedup")
 
 
+def test_latency_only_summary_preserves_details_without_claiming_a_speedup(tmp_path):
+    item = {
+        "dtype": DTYPE,
+        "result": [{"shape_detail": [4], "latency": 2, "speedup": None}],
+    }
+    path = tmp_path / "result.json"
+    path.write_text(json.dumps({"reduce": {"result": "passed", "details": [item]}}))
+    result = parse_perf_data("reduce", path)["data"]["fp32"]
+    assert result["result"] == "Unknown"
+    assert result["speedup"] is None
+    assert result["details"]["[4]"]["gems"] == 2
+    assert result["details"]["[4]"]["speedup_source"] is None
+
+
 @pytest.mark.parametrize("skip_native", [False, True])
 def test_real_summary_prefers_external_per_case_and_preserves_fallback(
     tmp_path, skip_native
@@ -210,6 +224,7 @@ def test_real_summary_prefers_external_per_case_and_preserves_fallback(
     path = tmp_path / "result.json"
     path.write_text(json.dumps({"reduce": {"result": "passed", "details": [item]}}))
     result = parse_perf_data("reduce", path)["data"]["fp32"]
+    assert result["result"] == "OK"
     assert result["speedup"] == (4 if skip_native else 3)
     assert result["details"]["[4]"]["native_speedup"] == 3
     assert result["details"]["[8]"]["base_miss_reason"] == "shape_or_dtype_missing"

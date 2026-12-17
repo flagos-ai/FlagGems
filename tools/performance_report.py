@@ -152,14 +152,12 @@ def parse_perf_data(op, result_file, *, speedup_source="nv_baseline"):
                 speedup_counts[dtype] = speedup_counts.get(dtype, 0) + 1
                 speedup_totals[dtype] = speedup_totals.get(dtype, 0.0) + speedup
 
-        if details:
-            dtype_result["result"] = "OK"
-
     for dtype, dtype_result in bench_res.items():
+        # Latency-only rows retain their details and the initial Unknown status.
         count = speedup_counts.get(dtype, 0)
-        dtype_result["speedup"] = (
-            speedup_totals.get(dtype, 0.0) / count if count else None
-        )
+        if count:
+            dtype_result["result"] = "OK"
+            dtype_result["speedup"] = speedup_totals[dtype] / count
 
     parsed_result = {
         "status": result.title(),
