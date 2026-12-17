@@ -435,6 +435,10 @@ def _reference_solve_ex_backward(grad_result, result, A, LU, pivots, left):
     vector_case = result.dim() == A.dim() - 1
     gX = grad_result.unsqueeze(-1) if vector_case else grad_result
     X = result.unsqueeze(-1) if vector_case else result
+    if not utils.fp64_is_supported:
+        gX = gX.detach().cpu()
+        X = X.detach().cpu()
+        A = A.detach().cpu()
     gX64 = gX.to(torch.float64)
     X64 = X.to(torch.float64)
     A64 = A.to(torch.float64)
@@ -598,9 +602,13 @@ def test__linalg_solve_ex_backward_formula(dtype):
     # side and report a spurious device mismatch under --ref cpu.
     # The reference is float64 by construction, so compare the candidate in the
     # same precision; the tolerance reflects what float32 forward data can carry.
-    rtol, atol = (1e-5, 1e-5) if dtype == torch.float32 else (1e-12, 1e-12)
-    torch.testing.assert_close(res_gA.to(torch.float64), ref_gA, rtol=rtol, atol=atol)
-    torch.testing.assert_close(res_gB.to(torch.float64), ref_gB, rtol=rtol, atol=atol)
+    atol = 1e-5 if dtype == torch.float32 else 1e-12
+    utils.gems_assert_close(
+        res_gA, utils.to_reference(ref_gA.to(dtype)), dtype, atol=atol
+    )
+    utils.gems_assert_close(
+        res_gB, utils.to_reference(ref_gB.to(dtype)), dtype, atol=atol
+    )
 
 
 @pytest.mark.linalg_solve_ex_backward
@@ -745,3 +753,54 @@ def test__linalg_solve_ex_backward_non_contiguous(dtype):
 
     utils.gems_assert_close(res_gA, utils.to_reference(ref_gA), dtype, reduce_dim=n)
     utils.gems_assert_close(res_gB, utils.to_reference(ref_gB), dtype, reduce_dim=n)
+
+
+
+@pytest.mark.linalg_solve_ex_backward
+def test__linalg_solve_ex_backward_right_solve_two_swaps():
+    """left=False must apply P (not P^T) for multi-swap pivot sequences."""
+    device = flag_gems.device
+    A = torch.tensor(
+        [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        dtype=torch.float32,
+        device=device,
+        requires_grad=True,
+    )
+    B = torch.tensor([[3.0, 4.0, 5.0]], dtype=torch.float32, device=device, requires_grad=True)
+    grad_out = torch.tensor([[1.0, 2.0, 3.0]], dtype=torch.float32, device=device)
+
+    out, _, _, _ = flag_gems._linalg_solve_ex(A, B, left=False)
+    res_gA, res_gB = torch.autograd.grad(out, (A, B), grad_out)
+
+    ref_A = utils.to_reference(A.detach()).requires_grad_(True)
+    ref_B = utils.to_reference(B.detach()).requires_grad_(True)
+    ref_out, _, _, _ = torch._linalg_solve_ex(ref_A, ref_B, left=False)
+    ref_gA, ref_gB = torch.autograd.grad(
+        ref_out, (ref_A, ref_B), utils.to_reference(grad_out)
+    )
+    utils.gems_assert_close(res_gA, ref_gA, torch.float32)
+    utils.gems_assert_close(res_gB, ref_gB, torch.float32)
+
+
+@pytest.mark.linalg_solve_ex_backward
+def test__linalg_solve_ex_backward_rank4_broadcast():
+    """Broadcast batches with rank > 3 must preserve per-axis strides."""
+    device = flag_gems.device
+    eye = torch.eye(2, dtype=torch.float32, device=device)
+    A = torch.stack([eye, 2.0 * eye], dim=0).reshape(2, 1, 1, 1, 2, 2).contiguous()
+    B = torch.ones((2, 2, 1, 1, 2, 1), dtype=torch.float32, device=device)
+    A.requires_grad_(True)
+    B.requires_grad_(True)
+    grad_out = torch.ones((2, 2, 1, 1, 2, 1), dtype=torch.float32, device=device)
+
+    out, _, _, _ = flag_gems._linalg_solve_ex(A, B)
+    res_gA, res_gB = torch.autograd.grad(out, (A, B), grad_out)
+
+    ref_A = utils.to_reference(A.detach()).requires_grad_(True)
+    ref_B = utils.to_reference(B.detach()).requires_grad_(True)
+    ref_out, _, _, _ = torch._linalg_solve_ex(ref_A, ref_B)
+    ref_gA, ref_gB = torch.autograd.grad(
+        ref_out, (ref_A, ref_B), utils.to_reference(grad_out)
+    )
+    utils.gems_assert_close(res_gA, ref_gA, torch.float32)
+    utils.gems_assert_close(res_gB, ref_gB, torch.float32)

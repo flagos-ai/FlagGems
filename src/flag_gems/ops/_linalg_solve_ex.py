@@ -612,19 +612,13 @@ def _perm(PIV, TRANS: tl.constexpr, N: tl.constexpr, BLOCK_N: tl.constexpr):
     of the register tile would need per pivot.
     """
     idx = tl.arange(0, BLOCK_N)
-    if TRANS:
-        # Descending over the swap chain, composed in reverse.
-        for t in tl.static_range(0, N):
-            k = N - 1 - t
-            p = tl.load(PIV + k).to(tl.int32) - 1
-            if p != k:
-                idx = tl.where(idx == k, p, tl.where(idx == p, k, idx))
-    else:
-        # Ascending, applied in the natural forward order.
-        for k in tl.static_range(0, N):
-            p = tl.load(PIV + k).to(tl.int32) - 1
-            if p != k:
-                idx = tl.where(idx == k, p, tl.where(idx == p, k, idx))
+    # Descending label swaps yield P: destination indices for TRANS=True and
+    # source gather indices for TRANS=False (both require P, not P^T).
+    for t in tl.static_range(0, N):
+        k = N - 1 - t
+        p = tl.load(PIV + k).to(tl.int32) - 1
+        if p != k:
+            idx = tl.where(idx == k, p, tl.where(idx == p, k, idx))
     return idx
 
 
@@ -905,6 +899,22 @@ def _linalg_solve_ex_backward_run(grad_result, result, A, LU, pivots, left, vect
     # Number of right-hand sides: gX is (n, k) for a left solve and (k, n) for
     # a right one, so the k axis is the *second to last* dimension there.
     nrhs = gX.shape[-1] if left else gX.shape[-2]
+
+    if len(batch) > 3:
+        total_b = 1
+        for d in batch:
+            total_b *= d
+        LU_flat = LU.expand(batch + (n, n)).contiguous().reshape(total_b, n, n)
+        piv_flat = pivots.expand(batch + (n,)).contiguous().reshape(total_b, n)
+        gX_flat = gX.expand(batch + gX.shape[-2:]).contiguous().reshape(total_b, *gX.shape[-2:])
+        X_flat = X.expand(batch + X.shape[-2:]).contiguous().reshape(total_b, *X.shape[-2:])
+        A_flat = A.expand(batch + (n, n)).reshape(total_b, n, n)
+        ga_flat, gb_flat = _linalg_solve_ex_backward_run(
+            gX_flat, X_flat, A_flat, LU_flat, piv_flat, left, False
+        )
+        ga = ga_flat.reshape(batch + (n, n))
+        gb = gb_flat.reshape(batch + gb_flat.shape[-2:])
+        return ga, gb
 
     dtype = A.dtype
     device = A.device
