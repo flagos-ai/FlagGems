@@ -167,6 +167,8 @@ def scatter_set_kernel(
 
 
 def scatter_forward(self, dim, index, src):
+    if not -self.ndim <= dim < self.ndim:
+        raise IndexError("scatter dimension out of range")
     dim %= self.ndim
     out = copy_tensor(self)
     if index.numel():
@@ -333,6 +335,9 @@ class IndexBackwardFunction(torch.autograd.Function):
         if torch.is_grad_enabled():
             return _once_backward(ctx, grad, *unused)
         tensors = ctx.saved_tensors
+        if not ctx.needs_input_grad[2]:
+            p = _unpack(ctx.packed, tensors)
+            return None, clear(grad, p["dim"], p["index"]), None
         if ctx.prepared is not None:
             result = ctx.prepared(tensors, grad)
             if result is not None:
