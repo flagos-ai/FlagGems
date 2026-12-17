@@ -123,31 +123,28 @@ def _sort_paired_rows_kernel(
     Y,
     indices_out,
     N: tl.constexpr,
-    ROWS: tl.constexpr,
-    B: tl.constexpr,
+    R: tl.constexpr,
     DESC: tl.constexpr,
 ):
-    row = tl.program_id(0)
-    lane = tl.arange(0, B)
-    valid = lane < N
-    base = row.to(tl.int64) * N
-    original = tl.load(X + base + lane, valid, other=0)
+    # Each row is sorted independently. Keep enough rows per program to
+    # amortize the per-tile work on short contiguous axes.
+    offsets = tl.program_id(0).to(tl.int64) * R * N + tl.arange(0, R * N)
+    original = tl.reshape(tl.load(X + offsets), (R, N))
     x = original.to(tl.float32)
     normalized = tl.where(x != x, float("nan"), x)
-    normalized = tl.where(valid, normalized, float("-inf") if DESC else float("nan"))
-    value = al.sort(normalized, descending=DESC)
+    value = al.sort(normalized, dim=1, descending=DESC)
     permutation = value.to(tl.int32, bitcast=True)
     if original.dtype.primitive_bitwidth == 16:
         raw = original.to(tl.int16, bitcast=True).to(tl.float32)
         restored = (
-            tl.gather(raw, permutation, axis=0)
+            tl.gather(raw, permutation, axis=1)
             .to(tl.int16)
             .to(original.dtype, bitcast=True)
         )
     else:
-        restored = tl.gather(original, permutation, axis=0)
-    tl.store(Y + base + lane, restored, valid)
-    tl.store(indices_out + base + lane, permutation.to(tl.int64), valid)
+        restored = tl.gather(original, permutation, axis=1)
+    tl.store(Y + offsets, tl.reshape(restored, (R * N,)))
+    tl.store(indices_out + offsets, tl.reshape(permutation, (R * N,)).to(tl.int64))
 
 
 @_paired_sort_jit
@@ -182,45 +179,29 @@ def _ordered_bits(value):
 
 @libentry()
 @triton.jit
-def _sort_partition_kernel(
-    K,
-    C,
-    N,
-    ROWS,
-    RUN,
-    STEPS,
-    B: tl.constexpr,
-    P: tl.constexpr,
-    DESC: tl.constexpr,
-):
-    TILES = tl.cdiv(N, B)
-    # Search cuts for adjacent rows together when one row has few tiles.
-    offset = tl.program_id(0) * P + tl.arange(0, P)
-    row = offset // TILES
-    tile = offset % TILES
-    valid = offset < ROWS * TILES
-    start = tl.minimum(tile * B, N)
-    pair = start // (2 * RUN) * (2 * RUN)
-    alen = tl.minimum(RUN, N - pair)
-    bs = pair + RUN
-    blen = tl.maximum(0, tl.minimum(RUN, N - bs))
-    diag = start - pair
-    low = tl.maximum(0, diag - blen).to(tl.int32)
-    high = tl.minimum(diag, alen).to(tl.int32)
-    base = row * N
-    for _ in range(STEPS):
-        mid = ((low + high) // 2).to(tl.int32)
-        j = diag - mid
-        active = valid & (low < high)
-        av = tl.load(K + base + pair + mid, active & (mid < alen), other=0)
-        bv = tl.load(K + base + bs + j - 1, active & (j > 0), other=0)
+def _sort_partition_kernel(K, C, N, RUN, B: tl.constexpr, DESC: tl.constexpr):
+    task = tl.program_id(0)
+    tiles = tl.cdiv(N, B)
+    start = task % tiles * B
+    diag = start % (2 * RUN)
+    pair = start - diag
+    base = task // tiles * N + pair
+    size = tl.maximum(0, tl.minimum(RUN, N - pair - RUN))
+    lo = tl.maximum(0, diag - size)
+    hi = tl.minimum(diag, RUN)
+    # The scalar search reads only the two boundary keys. Ties prefer
+    # the left run so equal values retain their original order.
+    while lo < hi:
+        m = (lo + hi) // 2
+        a = tl.load(K + base + m)
+        b = tl.load(K + base + RUN + diag - m - 1)
         if DESC:
-            take = _ordered_bits(av) >= _ordered_bits(bv)
+            take = _ordered_bits(a) >= _ordered_bits(b)
         else:
-            take = _ordered_bits(av) <= _ordered_bits(bv)
-        low = tl.where(active & take, mid + 1, low)
-        high = tl.where(active & ~take, mid, high)
-    tl.store(C + offset, low, valid)
+            take = _ordered_bits(a) <= _ordered_bits(b)
+        lo = tl.where(take, m + 1, lo)
+        hi = tl.where(take, hi, m)
+    tl.store(C + task, lo)
 
 
 @_paired_sort_jit
@@ -271,8 +252,11 @@ def _sort_merge_kernel(
         ak.to(tl.int32, bitcast=True),
         tl.gather(bk, shifted, 0).to(tl.int32, bitcast=True),
     )
+    # Gather indices as raw words so they survive without numeric conversions.
     index = tl.where(
-        lane < na, ai.to(tl.float32), tl.gather(bi.to(tl.float32), shifted, 0)
+        lane < na,
+        ai.to(tl.float32, bitcast=True),
+        tl.gather(bi.to(tl.float32, bitcast=True), shifted, 0),
     )
     valid = lane < count
     key = tl.where(valid, key, -0x00800000 if DESC else 0x7FC00000).to(
@@ -282,7 +266,7 @@ def _sort_merge_kernel(
     ordered = al.sort(key, descending=DESC)
     perm = ordered.to(tl.int32, bitcast=True)
     ordered = tl.gather(key, perm, 0)
-    original = tl.gather(index, perm, 0).to(tl.int32)
+    original = tl.gather(index, perm, 0).to(tl.int32, bitcast=True)
     dest = base + start + lane
     if FINAL:
         converted = ordered.to(X.dtype.element_ty).to(KO.dtype.element_ty, bitcast=True)
@@ -346,16 +330,21 @@ def _sort_singleton_kernel(
 ):
     start = tl.program_id(0) * BLOCK
     offsets = start + tl.arange(0, BLOCK)
-    remaining = offsets.to(tl.int64)
-    source = tl.full((BLOCK,), 0, tl.int64)
-    for axis in tl.static_range(len(SHAPE) - 1, -1, -1):
-        source += remaining % SHAPE[axis] * STRIDES[axis]
-        remaining = remaining // SHAPE[axis]
-    value = tl.load(X + source, offsets < TOTAL, other=0)
-    tl.store(Y + offsets, value, offsets < TOTAL)
     # Write both halves of each zero INT64 index contiguously.
     words = 2 * start + tl.arange(0, 2 * BLOCK)
-    tl.store(I + words, 0, words < 2 * TOTAL)
+    if len(SHAPE) == 0 and TOTAL % BLOCK == 0:
+        value = tl.load(X + offsets)
+        tl.store(I + words, 0)
+        tl.store(Y + offsets, value)
+    else:
+        remaining = offsets.to(tl.int64)
+        source = tl.full((BLOCK,), 0, tl.int64)
+        for axis in tl.static_range(len(SHAPE) - 1, -1, -1):
+            source += remaining % SHAPE[axis] * STRIDES[axis]
+            remaining = remaining // SHAPE[axis]
+        value = tl.load(X + source, offsets < TOTAL, other=0)
+        tl.store(Y + offsets, value, offsets < TOTAL)
+        tl.store(I + words, 0, words < 2 * TOTAL)
 
 
 def sort(inp, dim=-1, descending=False):
@@ -383,8 +372,11 @@ def sort_stable(inp, *, stable, dim=-1, descending=False):
         return out, torch.empty(inp.shape, dtype=torch.int64, device=inp.device)
     if n == 1 and inp.numel() <= 32768 * 1024:
         indices = torch.empty(inp.shape, dtype=torch.int64, device=inp.device)
-        # A small copy must still expose enough programs to the Vector cores.
-        block = 64 if inp.numel() <= 4096 else 1024
+        # An aligned contiguous copy needs no coordinate reconstruction.
+        block = 512 if inp.numel() <= 4096 else 1024
+        flat = inp.is_contiguous() and inp.numel() % block == 0
+        if not flat and inp.numel() <= 4096:
+            block = 64
         with torch_device_fn.device(inp.device):
             _sort_singleton_kernel[(triton.cdiv(inp.numel(), block),)](
                 inp,
@@ -396,7 +388,7 @@ def sort_stable(inp, *, stable, dim=-1, descending=False):
                     dtype=torch.int32,
                 ),
                 inp.numel(),
-                tuple(inp.shape),
+                () if flat else tuple(inp.shape),
                 tuple(inp.stride()),
                 block,
                 num_warps=4,
@@ -413,13 +405,18 @@ def sort_stable(inp, *, stable, dim=-1, descending=False):
         indices = torch.empty(inp.shape, dtype=torch.int64, device=inp.device)
         rows = inp.numel() // n
         with torch_device_fn.device(inp.device):
-            _sort_paired_rows_kernel[(rows,)](
+            batch = min(
+                8 if 128 <= n <= 256 else 4,
+                4096 // n,
+                max(1, triton.next_power_of_2(rows) // 16),
+                rows & -rows,
+            )
+            _sort_paired_rows_kernel[(rows // batch,)](
                 inp,
                 out,
                 indices,
                 n,
-                rows,
-                n,
+                batch,
                 descending,
                 num_warps=4,
                 num_stages=1,
@@ -504,18 +501,8 @@ def _sort_long_rows(x, descending):
         run = block
         while run < n:
             final = 2 * run >= n
-            _sort_partition_kernel[(triton.cdiv(size * tiles, 8),)](
-                keys[0],
-                cuts,
-                n,
-                size,
-                run,
-                run.bit_length(),
-                block,
-                8,
-                descending,
-                num_warps=4,
-                num_stages=1,
+            _sort_partition_kernel[grid](
+                keys[0], cuts, n, run, block, descending, num_warps=4, num_stages=1
             )
             outputs = (
                 (dst.view(torch.int16 if x.element_size() == 2 else torch.int32), out)
