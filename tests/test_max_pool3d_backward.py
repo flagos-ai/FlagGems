@@ -241,3 +241,50 @@ def test_accuracy_max_pool3d_with_indices_backward_entry(dtype):
         out_grad, other, *params, res_indices
     )
     gems_assert_close(res_grad, to_reference(res_grad_other), dtype)
+
+
+
+@pytest.mark.max_pool3d_backward
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_accuracy_max_pool3d_backward_large_half_scatter(dtype):
+    """Exercise the Hopper 16-bit scatter path (total_in > 1_200_000)."""
+    shape = (2, 8, 34, 48, 48)
+    params = (3, 2, 1, 1, False)
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device, requires_grad=True)
+    out_grad = torch.randn(
+        _pooled_shape(shape, params), dtype=dtype, device=flag_gems.device
+    )
+
+    res_out = flag_gems.max_pool3d(inp, *params)
+    (res_grad,) = torch.autograd.grad(res_out, inp, out_grad)
+    ref_grad = _native_grad(inp, out_grad, params)
+    # Up to 8 overlapping 3x3x3 stride-2 windows can atomic-add into one voxel
+    # in the 16-bit scatter path, matching native half/bf16 scatter rounding.
+    gems_assert_close(
+        res_grad,
+        ref_grad,
+        dtype,
+        reduce_dim=8,
+        atol=max(1e-4, 2 * torch.finfo(dtype).eps),
+    )
+
+
+@pytest.mark.max_pool3d_backward
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_accuracy_max_pool3d_backward_public_entry(dtype):
+    """Directly test the exported flag_gems.max_pool3d_backward entry point."""
+    shape = (2, 4, 6, 9, 11)
+    params = (3, 2, 1, 1, False)
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    ref_inp = to_reference(inp, upcast=True).detach().requires_grad_(True)
+    ref_out, _ = torch.nn.functional.max_pool3d(ref_inp, *params, return_indices=True)
+    out_grad = torch.randn(ref_out.shape, dtype=dtype, device=flag_gems.device)
+
+    res_indices = torch.ops.aten.max_pool3d_with_indices(
+        inp, [3, 3, 3], [2, 2, 2], [1, 1, 1], [1, 1, 1], False
+    )[1]
+    res_grad = flag_gems.max_pool3d_backward(out_grad, inp, *params, res_indices)
+    (ref_grad,) = torch.autograd.grad(
+        ref_out, ref_inp, to_reference(out_grad, upcast=True)
+    )
+    gems_assert_close(res_grad, ref_grad, dtype)
