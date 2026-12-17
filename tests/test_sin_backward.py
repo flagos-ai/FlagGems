@@ -45,6 +45,12 @@ def value(shape, dtype, strided):
     return x[..., 1] if strided else x
 
 
+def _check_double(actual, expected, **tolerances):
+    # The shared dtype tolerance is looser than these FP64 regression limits.
+    matched = torch.isclose(actual, expected, **tolerances)
+    utils.gems_assert_equal(matched, utils.to_reference(torch.ones_like(matched)))
+
+
 def check(op, x, g, **kw):
     xref = x.detach().requires_grad_()
     expected = torch.autograd.grad(native("sin", xref, **kw), xref, g)[0]
@@ -57,7 +63,7 @@ def check(op, x, g, **kw):
         equal_nan=True,
     )
     if actual.dtype == torch.float64:
-        torch.testing.assert_close(
+        _check_double(
             actual, expected, rtol=TOL[x.dtype][0], atol=TOL[x.dtype][1], equal_nan=True
         )
     cpu = x.detach().cpu().requires_grad_()
@@ -70,7 +76,7 @@ def check(op, x, g, **kw):
         equal_nan=True,
     )
     if actual.cpu().dtype == torch.float64:
-        torch.testing.assert_close(
+        _check_double(
             actual.cpu(),
             expected_cpu,
             rtol=TOL[x.dtype][0],
@@ -94,12 +100,12 @@ def test_vjp(op, dtype, shape, strided):
         x, utils.to_reference(before[0]), x.dtype, atol=1e-5, equal_nan=False
     )
     if x.dtype == torch.float64:
-        torch.testing.assert_close(x, before[0])
+        utils.gems_assert_equal(x, utils.to_reference(before[0]))
     utils.gems_assert_close(
         g, utils.to_reference(before[1]), g.dtype, atol=1e-5, equal_nan=False
     )
     if g.dtype == torch.float64:
-        torch.testing.assert_close(g, before[1])
+        utils.gems_assert_equal(g, utils.to_reference(before[1]))
 
 
 @pytest.mark.sin
@@ -124,7 +130,7 @@ def test_backward_input_device_guard():
             equal_nan=False,
         )
         if actual.dtype == torch.float64:
-            torch.testing.assert_close(actual, expected)
+            utils.gems_assert_equal(actual, utils.to_reference(expected))
         assert torch_device_fn.current_device() == 0
 
 
@@ -190,7 +196,7 @@ def test_registered_forward_backward(op):
             a, utils.to_reference(b), a.dtype, atol=2e-06, equal_nan=False
         )
         if a.dtype == torch.float64:
-            torch.testing.assert_close(a, b, rtol=3e-05, atol=2e-06)
+            _check_double(a, b, rtol=3e-05, atol=2e-06)
 
 
 def make_tensor(shape, dtype, device, strided=False):
@@ -219,7 +225,7 @@ def test_pointwise_autograd(op, dtype, strided):
         y, utils.to_reference(expected), y.dtype, atol=TOL[dtype][1], equal_nan=False
     )
     if y.dtype == torch.float64:
-        torch.testing.assert_close(y, expected, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+        _check_double(y, expected, rtol=TOL[dtype][0], atol=TOL[dtype][1])
     g = make_tensor(y.shape, dtype, flag_gems.device, strided)
     want = torch.autograd.grad(expected, ref, g)[0]
     with NoNativeCompute():
@@ -228,7 +234,7 @@ def test_pointwise_autograd(op, dtype, strided):
         got, utils.to_reference(want), got.dtype, atol=TOL[dtype][1], equal_nan=False
     )
     if got.dtype == torch.float64:
-        torch.testing.assert_close(got, want, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+        _check_double(got, want, rtol=TOL[dtype][0], atol=TOL[dtype][1])
 
 
 OPS = ["sin"]
@@ -267,7 +273,7 @@ def test_prepared_fresh_gradients(op, dtype, variant, layout):
                 a, utils.to_reference(b), a.dtype, atol=TOL[dtype][1], equal_nan=False
             )
             if a.dtype == torch.float64:
-                torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+                _check_double(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
 
 
 @pytest.mark.sin
@@ -301,7 +307,7 @@ def test_prepared_current_stream_and_hooks(op, monkeypatch):
                 equal_nan=False,
             )
             if a.dtype == torch.float64:
-                torch.testing.assert_close(
+                _check_double(
                     a, b, rtol=TOL[torch.float32][0], atol=TOL[torch.float32][1]
                 )
     assert len(events) >= 3
@@ -335,7 +341,7 @@ def test_prepared_saved_tensor_hook_layout(op, dtype):
             a, utils.to_reference(b), a.dtype, atol=TOL[dtype][1], equal_nan=False
         )
         if a.dtype == torch.float64:
-            torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+            _check_double(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
 
 
 @pytest.mark.sin
@@ -424,7 +430,7 @@ def test_recursive_higher_derivatives_match_native(dtype, strided, inplace):
     for order in range(1, 4):
         utils.gems_assert_close(got, utils.to_reference(want), dtype)
         if dtype == torch.float64:
-            torch.testing.assert_close(got, want, atol=1e-11, rtol=1e-10)
+            _check_double(got, want, atol=1e-11, rtol=1e-10)
         if order < 3:
             got = torch.autograd.grad(got, x, torch.ones_like(got), create_graph=True)[
                 0
@@ -432,3 +438,13 @@ def test_recursive_higher_derivatives_match_native(dtype, strided, inplace):
             want = torch.autograd.grad(
                 want, ref, torch.ones_like(want), create_graph=True
             )[0]
+
+
+@pytest.mark.sin_backward
+def test_mixed_layout_rounding():
+    x = torch.full((64,), 1.0, device=flag_gems.device, dtype=torch.float16)
+    grad = torch.ones(32, device=x.device, dtype=torch.float32)
+    dense = flag_gems.sin_backward(grad, x[:32])
+    strided = flag_gems.sin_backward(grad, x[::2])
+    assert dense.dtype == strided.dtype == torch.float32
+    utils.gems_assert_equal(dense, utils.to_reference(strided))
