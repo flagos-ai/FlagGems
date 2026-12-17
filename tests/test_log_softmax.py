@@ -245,3 +245,14 @@ def test_log_softmax_backward_expanded_grad(dtype):
         reduce_dim=shape[dim],
         atol=max(1e-4, 2 * torch.finfo(dtype).eps),
     )
+
+
+
+@pytest.mark.log_softmax_backward
+@pytest.mark.parametrize("bad_dim", [-3, 2])
+def test_log_softmax_backward_invalid_dim(bad_dim):
+    inp = torch.randn((4, 8), dtype=torch.float32, device=flag_gems.device)
+    output = flag_gems.log_softmax(inp, dim=-1)
+    grad_output = torch.randn_like(inp)
+    with pytest.raises((AssertionError, IndexError)):
+        flag_gems.log_softmax_backward(grad_output, output, bad_dim, torch.float32)

@@ -473,6 +473,7 @@ def _launch(grad_output, output, grad_input, N, inner, rows):
 
 def log_softmax_backward_optimized(grad_output, output, dim, input_dtype):
     ndim = output.ndim
+    assert -ndim <= dim < ndim, "Invalid dim"
     if dim < 0:
         dim += ndim
     shape = output.shape
