@@ -29,7 +29,19 @@ from flag_gems.utils.indexing import indexed
 from flag_gems.utils.kernel_utils import PreparedLaunch as Launch
 
 
+def _device_indices(inp, indices):
+    return [
+        (
+            index.to(inp.device)
+            if index is not None and index.device != inp.device
+            else index
+        )
+        for index in indices
+    ]
+
+
 def unsafe_index_put_backward(grad_output, self, indices, values, accumulate=False):
+    indices = _device_indices(self, indices)
     dx = grad_output if accumulate else indexed(grad_output, self, indices, 2)
     dv = indexed(grad_output, self, indices, 0)
     return (dx, reduce_values(dv, values.shape))
@@ -71,7 +83,7 @@ def prepare_index(inputs, p, slots):
             dx = torch.empty(shape, dtype=dtype, device=device)
             dv = torch.empty(vshape, dtype=dtype, device=device)
             if n:
-                launch(grad, saved[slot], dx, dv)
+                launch(grad, saved[slot].to(device), dx, dv)
             return (dx, dv)
 
     else:
@@ -338,14 +350,7 @@ def unsafe_index_put_impl(inp, indices, values, accumulate=False):
     if not indices:
         raise ValueError("At least one index tensor is required")
 
-    indices = [
-        (
-            index.to(inp.device)
-            if index is not None and index.device != inp.device
-            else index
-        )
-        for index in indices
-    ]
+    indices = _device_indices(inp, indices)
     # step 1: index preprocessing
     processed_indices = []
     for idx in indices:

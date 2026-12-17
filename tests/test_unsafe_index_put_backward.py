@@ -373,3 +373,21 @@ def _restore_registrar_state():
             delattr(flag_gems, "current_work_registrar")
     else:
         flag_gems.current_work_registrar = previous
+
+
+@pytest.mark.unsafe_index_put_backward
+@pytest.mark.parametrize("accumulate", [False, True])
+def test_cpu_column_indices(accumulate):
+    x = torch.randn(2, 3, device=flag_gems.device, requires_grad=True)
+    v = torch.randn(2, 2, device=x.device, requires_grad=True)
+    idx = [None, torch.tensor([0, 2], device="cpu")]
+    grad = torch.randn_like(x)
+    y = flag_gems.unsafe_index_put(x, idx, v, accumulate)
+    ref = torch.ops.aten._unsafe_index_put(x, idx, v, accumulate)
+    expected = torch.autograd.grad(ref, (x, v), grad)
+    for result in (
+        torch.autograd.grad(y, (x, v), grad),
+        flag_gems.unsafe_index_put_backward(grad, x, idx, v, accumulate),
+    ):
+        for got, want in zip(result, expected):
+            utils.gems_assert_equal(got, utils.to_reference(want))
