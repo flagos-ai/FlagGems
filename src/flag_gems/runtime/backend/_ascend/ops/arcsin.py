@@ -84,6 +84,8 @@ _BLOCK_MAX = 5120
 
 def arcsin(x, *, out=None):
     logger.debug("GEMS_ASCEND ARCSIN")
+    if not x.dtype.is_floating_point and out is None:
+        x = x.to(torch.get_default_dtype())
     if out is None:
         out = torch.empty_like(x)
     n_elements = x.numel()
