@@ -482,4 +482,4 @@ def test_fused_moving_avg_obs_fq_helper_backward_fp64_full_precision(per_channel
     q = torch.round(x / sc) + zp
     mask = (q >= 0) & (q <= 255)
     ref_grad = go * mask.to(torch.float64)
-    utils.gems_assert_equal(res_grad, ref_grad)
+    utils.gems_assert_equal(res_grad.cpu(), ref_grad.cpu())
