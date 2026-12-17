@@ -123,16 +123,17 @@ from importlib import metadata
 from multiprocessing import Process, Queue
 from pathlib import Path
 
-# When this module is imported (e.g. `from tools import run_tests`) Python does
-# not add the script's own directory to sys.path, so sibling modules like
-# `consts` would be invisible.  Insert it explicitly before any local imports.
-sys.path.insert(0, str(Path(__file__).parent))
-
-import consts
 import distro
 import yaml
 
 import flag_gems
+
+try:
+    # Imported as a module (e.g. `from tools import run_tests`).
+    from . import consts
+except ImportError:
+    # Run as a script (`python tools/run_tests.py`): tools/ is on sys.path.
+    import consts
 
 getcontext().prec = 18
 RED = "\033[31m"
