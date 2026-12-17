@@ -101,7 +101,7 @@ def _gen_fwd2d_kernel(
             wv = tl.load(w_ptr + w_off).to(tl.float32)
             acc += xv * wv * v_ok.to(tl.float32)
 
-    tl.store(y_ptr + row * Wout + ow, acc, mask=w_ok_row)
+    tl.store(y_ptr + row * Wout + ow, acc.to(y_ptr.dtype.element_ty), mask=w_ok_row)
 
 
 @triton.jit
@@ -168,7 +168,7 @@ def _gen_tr2d_kernel(
             wv = tl.load(w_ptr + w_off).to(tl.float32)
             acc += zv * wv * vw.to(tl.float32)
 
-    tl.store(y_ptr + row * Wo + ow, acc, mask=w_ok_row)
+    tl.store(y_ptr + row * Wo + ow, acc.to(y_ptr.dtype.element_ty), mask=w_ok_row)
 
 
 @triton.jit
@@ -238,7 +238,7 @@ def _gen_gw2d_kernel(
             bv = tl.load(b_ptr + b_off).to(tl.float32)
             acc += av * bv * v_ok.to(tl.float32)
 
-    tl.store(gw_ptr + idx, tl.sum(acc, axis=0))
+    tl.store(gw_ptr + idx, tl.sum(acc, axis=0).to(gw_ptr.dtype.element_ty))
 
 
 @triton.jit
@@ -268,7 +268,7 @@ def _gen_add_bcast_bias_kernel(
     if HAS_BIAS:
         c = (safe // HW) % C
         acc += tl.load(bias_ptr + c).to(tl.float32)
-    tl.store(out_ptr + idx, acc, mask=ok)
+    tl.store(out_ptr + idx, acc.to(out_ptr.dtype.element_ty), mask=ok)
 
 
 def _gen_fwd2d(x, w, sh, sw, ph, pw, dh, dw, G):
@@ -277,7 +277,7 @@ def _gen_fwd2d(x, w, sh, sw, ph, pw, dh, dw, G):
     Cout_g = Cout // G
     Hout = (H + 2 * ph - dh * (KH - 1) - 1) // sh + 1
     Wout = (W + 2 * pw - dw * (KW - 1) - 1) // sw + 1
-    y = torch.empty((N, Cout, Hout, Wout), device=x.device, dtype=torch.float32)
+    y = torch.empty((N, Cout, Hout, Wout), device=x.device, dtype=x.dtype)
     if y.numel() == 0:
         return y
     bw = 64 if Wout >= 32 else 16
@@ -314,7 +314,7 @@ def _gen_tr2d(z, w, sh, sw, ph, pw, dh, dw, oph, opw, G):
     Co_g, KH, KW = w.shape[1], w.shape[2], w.shape[3]
     Ho = (Hz - 1) * sh - 2 * ph + dh * (KH - 1) + 1 + oph
     Wo = (Wz - 1) * sw - 2 * pw + dw * (KW - 1) + 1 + opw
-    y = torch.empty((N, G * Co_g, Ho, Wo), device=z.device, dtype=torch.float32)
+    y = torch.empty((N, G * Co_g, Ho, Wo), device=z.device, dtype=z.dtype)
     if y.numel() == 0:
         return y
     bw = 64 if Wo >= 32 else 16
@@ -350,7 +350,7 @@ def _gen_gw2d(a, b, wshape, sh, sw, ph, pw, dh, dw, G):
     Cout_g = Cout // G
     N, _, H, W = a.shape
     Hout, Wout = b.shape[2], b.shape[3]
-    gw = torch.empty(wshape, device=a.device, dtype=torch.float32)
+    gw = torch.empty(wshape, device=a.device, dtype=a.dtype)
     tot = gw.numel()
     if tot == 0:
         return gw
@@ -383,10 +383,10 @@ def _gen_gw2d(a, b, wshape, sh, sw, ph, pw, dh, dw, G):
 
 
 def _gen_combine_ggo(a, b, ggb, N, C, H, W, dtype, device):
-    out = torch.empty((N, C, H, W), device=device, dtype=torch.float32)
+    out = torch.empty((N, C, H, W), device=device, dtype=dtype)
     tot = out.numel()
     if tot == 0:
-        return out.to(dtype)
+        return out
     dummy = a if a is not None else (b if b is not None else ggb)
     _gen_add_bcast_bias_kernel[(triton.cdiv(tot, 256),)](
         a if a is not None else dummy,
@@ -401,7 +401,7 @@ def _gen_combine_ggo(a, b, ggb, N, C, H, W, dtype, device):
         ggb is not None,
         256,
     )
-    return out.to(dtype)
+    return out
 
 
 # ------------------------------------------------------------------
@@ -609,7 +609,11 @@ def _unpack_gw_fp32_kernel(sm_ptr, gw_ptr, G, KK, Co_g, Ci_g, BLOCK: tl.constexp
     co = t % Co_g
     g = t // Co_g
     src = ((g * KK + ks) * Co_g + co) * Ci_g + ci
-    tl.store(gw_ptr + idx, tl.load(sm_ptr + src), mask=ok)
+    tl.store(
+        gw_ptr + idx,
+        tl.load(sm_ptr + src).to(gw_ptr.dtype.element_ty),
+        mask=ok,
+    )
 
 
 @triton.jit
@@ -622,6 +626,15 @@ def _splitk_sum_flat_kernel(
     for sp in range(SPLIT):
         acc += tl.load(part_ptr + sp * stride_sp + idx)
     tl.store(out_ptr + idx, acc)
+
+
+@triton.jit
+def _cast_kernel(src_ptr, dst_ptr, n, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    idx = pid * BLOCK + tl.arange(0, BLOCK)
+    ok = idx < n
+    v = tl.load(src_ptr + idx, mask=ok, other=0.0)
+    tl.store(dst_ptr + idx, v.to(dst_ptr.dtype.element_ty), mask=ok)
 
 
 @triton.jit
@@ -760,23 +773,29 @@ def _gw1d_direct_parity_kernel(
     s_start = sp * chunk
     s_end = tl.minimum(total, s_start + chunk)
     acc = tl.zeros((BM, BN), dtype=tl.float32)
-    for s in range(s_start, s_end):
-        n = s // n_chunks
-        c = s % n_chunks
-        ol = c * BK + rk
-        a = tl.load(
-            dy_ptr + ((n * G + g) * Cout_g + rm[:, None]) * Lout_pad + ol[None, :]
-        )
-        b = tl.load(
-            xp_ptr
-            + par_base
-            + ((n * G + g) * Cin_g + rn[:, None]) * Lp
-            + (ol + off)[None, :]
-        )
-        if IEEE:
-            acc += tl.dot(a, tl.trans(b), input_precision="ieee", out_dtype=tl.float32)
-        else:
-            acc += tl.dot(a, tl.trans(b), out_dtype=tl.float32)
+    # Guard the split loop: an empty range (s_start >= s_end) must leave the
+    # accumulator at zero, but the XPU compiler can execute one iteration of a
+    # dot-containing loop with empty bounds.
+    if s_start < s_end:
+        for s in range(s_start, s_end):
+            n = s // n_chunks
+            c = s % n_chunks
+            ol = c * BK + rk
+            a = tl.load(
+                dy_ptr + ((n * G + g) * Cout_g + rm[:, None]) * Lout_pad + ol[None, :]
+            )
+            b = tl.load(
+                xp_ptr
+                + par_base
+                + ((n * G + g) * Cin_g + rn[:, None]) * Lp
+                + (ol + off)[None, :]
+            )
+            if IEEE:
+                acc += tl.dot(
+                    a, tl.trans(b), input_precision="ieee", out_dtype=tl.float32
+                )
+            else:
+                acc += tl.dot(a, tl.trans(b), out_dtype=tl.float32)
     tl.store(
         part_ptr
         + sp * stride_sp
@@ -949,30 +968,34 @@ def _gw2d_direct_parity_kernel(
     s_start = sp * chunk
     s_end = tl.minimum(total, s_start + chunk)
     acc = tl.zeros((BM, BN), dtype=tl.float32)
-    for s in range(s_start, s_end):
-        wb = s % w_chunks
-        r = s // w_chunks
-        n = r // Hout
-        oh = r % Hout
-        ih = oh * sh + kh * dh
-        ow = wb * BK + rk
-        a = tl.load(
-            dy_ptr
-            + ((n * G + g) * Cout_g + rm[:, None]) * HWout
-            + oh * Wout_pad
-            + ow[None, :]
-        )
-        b = tl.load(
-            xp_ptr
-            + par_base
-            + ((n * G + g) * Cin_g + rn[:, None]) * HWp
-            + ih * Wp
-            + (ow + w_off)[None, :]
-        )
-        if IEEE:
-            acc += tl.dot(a, tl.trans(b), input_precision="ieee", out_dtype=tl.float32)
-        else:
-            acc += tl.dot(a, tl.trans(b), out_dtype=tl.float32)
+    # See _gw1d_direct_parity_kernel: guard empty split ranges explicitly.
+    if s_start < s_end:
+        for s in range(s_start, s_end):
+            wb = s % w_chunks
+            r = s // w_chunks
+            n = r // Hout
+            oh = r % Hout
+            ih = oh * sh + kh * dh
+            ow = wb * BK + rk
+            a = tl.load(
+                dy_ptr
+                + ((n * G + g) * Cout_g + rm[:, None]) * HWout
+                + oh * Wout_pad
+                + ow[None, :]
+            )
+            b = tl.load(
+                xp_ptr
+                + par_base
+                + ((n * G + g) * Cin_g + rn[:, None]) * HWp
+                + ih * Wp
+                + (ow + w_off)[None, :]
+            )
+            if IEEE:
+                acc += tl.dot(
+                    a, tl.trans(b), input_precision="ieee", out_dtype=tl.float32
+                )
+            else:
+                acc += tl.dot(a, tl.trans(b), out_dtype=tl.float32)
     tl.store(
         part_ptr
         + sp * stride_sp
@@ -980,169 +1003,6 @@ def _gw2d_direct_parity_kernel(
         + rn[None, :],
         acc,
     )
-
-
-@triton.jit
-def _gw2d_s1_k3_all9_kernel(
-    dy_ptr,
-    xp_ptr,
-    part_ptr,
-    stride_sp,
-    N,
-    G,
-    Cin_g,
-    Cout_g,
-    Hout,
-    Wout_pad,
-    Hp,
-    Wp,
-    sh,
-    dh,
-    dw,
-    SPLIT_R: tl.constexpr,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
-    BK: tl.constexpr,
-    IEEE: tl.constexpr,
-):
-    pid_mg = tl.program_id(0)
-    pid_n = tl.program_id(1)
-    sp = tl.program_id(2)
-    m_per_g = Cout_g // BM
-    g = pid_mg // m_per_g
-    pm = pid_mg % m_per_g
-    rm = pm * BM + tl.arange(0, BM)
-    rn = pid_n * BN + tl.arange(0, BN)
-    rk = tl.arange(0, BK)
-    w_chunks = Wout_pad // BK
-    total = N * Hout * w_chunks
-    chunk = (total + SPLIT_R - 1) // SPLIT_R
-    s_start = sp * chunk
-    s_end = tl.minimum(total, s_start + chunk)
-    HWout = Hout * Wout_pad
-    HWp = Hp * Wp
-    d01 = dw
-    d02 = 2 * dw
-    d10 = dh * Wp
-    d11 = dh * Wp + dw
-    d12 = dh * Wp + 2 * dw
-    d20 = 2 * dh * Wp
-    d21 = 2 * dh * Wp + dw
-    d22 = 2 * dh * Wp + 2 * dw
-    acc00 = tl.zeros((BM, BN), dtype=tl.float32)
-    acc01 = tl.zeros((BM, BN), dtype=tl.float32)
-    acc02 = tl.zeros((BM, BN), dtype=tl.float32)
-    acc10 = tl.zeros((BM, BN), dtype=tl.float32)
-    acc11 = tl.zeros((BM, BN), dtype=tl.float32)
-    acc12 = tl.zeros((BM, BN), dtype=tl.float32)
-    acc20 = tl.zeros((BM, BN), dtype=tl.float32)
-    acc21 = tl.zeros((BM, BN), dtype=tl.float32)
-    acc22 = tl.zeros((BM, BN), dtype=tl.float32)
-    for s in range(s_start, s_end):
-        wb = s % w_chunks
-        r = s // w_chunks
-        n = r // Hout
-        oh = r % Hout
-        ow = wb * BK + rk
-        ih = oh * sh
-        dy_off = (
-            ((n * G + g) * Cout_g + rm[:, None]) * HWout + oh * Wout_pad + ow[None, :]
-        )
-        xb = ((n * G + g) * Cin_g + rn[:, None]) * HWp + ih * Wp + ow[None, :]
-        a = tl.load(dy_ptr + dy_off)
-        if IEEE:
-            acc00 += tl.dot(
-                a,
-                tl.trans(tl.load(xp_ptr + xb)),
-                input_precision="ieee",
-                out_dtype=tl.float32,
-            )
-            acc01 += tl.dot(
-                a,
-                tl.trans(tl.load(xp_ptr + xb + d01)),
-                input_precision="ieee",
-                out_dtype=tl.float32,
-            )
-            acc02 += tl.dot(
-                a,
-                tl.trans(tl.load(xp_ptr + xb + d02)),
-                input_precision="ieee",
-                out_dtype=tl.float32,
-            )
-            acc10 += tl.dot(
-                a,
-                tl.trans(tl.load(xp_ptr + xb + d10)),
-                input_precision="ieee",
-                out_dtype=tl.float32,
-            )
-            acc11 += tl.dot(
-                a,
-                tl.trans(tl.load(xp_ptr + xb + d11)),
-                input_precision="ieee",
-                out_dtype=tl.float32,
-            )
-            acc12 += tl.dot(
-                a,
-                tl.trans(tl.load(xp_ptr + xb + d12)),
-                input_precision="ieee",
-                out_dtype=tl.float32,
-            )
-            acc20 += tl.dot(
-                a,
-                tl.trans(tl.load(xp_ptr + xb + d20)),
-                input_precision="ieee",
-                out_dtype=tl.float32,
-            )
-            acc21 += tl.dot(
-                a,
-                tl.trans(tl.load(xp_ptr + xb + d21)),
-                input_precision="ieee",
-                out_dtype=tl.float32,
-            )
-            acc22 += tl.dot(
-                a,
-                tl.trans(tl.load(xp_ptr + xb + d22)),
-                input_precision="ieee",
-                out_dtype=tl.float32,
-            )
-        else:
-            acc00 += tl.dot(a, tl.trans(tl.load(xp_ptr + xb)), out_dtype=tl.float32)
-            acc01 += tl.dot(
-                a, tl.trans(tl.load(xp_ptr + xb + d01)), out_dtype=tl.float32
-            )
-            acc02 += tl.dot(
-                a, tl.trans(tl.load(xp_ptr + xb + d02)), out_dtype=tl.float32
-            )
-            acc10 += tl.dot(
-                a, tl.trans(tl.load(xp_ptr + xb + d10)), out_dtype=tl.float32
-            )
-            acc11 += tl.dot(
-                a, tl.trans(tl.load(xp_ptr + xb + d11)), out_dtype=tl.float32
-            )
-            acc12 += tl.dot(
-                a, tl.trans(tl.load(xp_ptr + xb + d12)), out_dtype=tl.float32
-            )
-            acc20 += tl.dot(
-                a, tl.trans(tl.load(xp_ptr + xb + d20)), out_dtype=tl.float32
-            )
-            acc21 += tl.dot(
-                a, tl.trans(tl.load(xp_ptr + xb + d21)), out_dtype=tl.float32
-            )
-            acc22 += tl.dot(
-                a, tl.trans(tl.load(xp_ptr + xb + d22)), out_dtype=tl.float32
-            )
-    base = sp * stride_sp + g * 9 * Cout_g * Cin_g
-    CC = Cout_g * Cin_g
-    out_off = rm[:, None] * Cin_g + rn[None, :]
-    tl.store(part_ptr + base + 0 * CC + out_off, acc00)
-    tl.store(part_ptr + base + 1 * CC + out_off, acc01)
-    tl.store(part_ptr + base + 2 * CC + out_off, acc02)
-    tl.store(part_ptr + base + 3 * CC + out_off, acc10)
-    tl.store(part_ptr + base + 4 * CC + out_off, acc11)
-    tl.store(part_ptr + base + 5 * CC + out_off, acc12)
-    tl.store(part_ptr + base + 6 * CC + out_off, acc20)
-    tl.store(part_ptr + base + 7 * CC + out_off, acc21)
-    tl.store(part_ptr + base + 8 * CC + out_off, acc22)
 
 
 # ------------------------------------------------------------------
@@ -1200,6 +1060,18 @@ def _slice2d_fast(x, Ho, Wo):
     return y
 
 
+def _cast_fast(x, dtype):
+    if x is None or x.dtype == dtype:
+        return x
+    out = torch.empty(x.shape, device=x.device, dtype=dtype)
+    n = x.numel()
+    if n == 0:
+        return out
+    BLOCK = 1024
+    _cast_kernel[(triton.cdiv(n, BLOCK),)](x.contiguous(), out, n, BLOCK)
+    return out
+
+
 def _pack_w_fwd(w, G):
     Cout, Cin_g = w.shape[0], w.shape[1]
     Cout_g = Cout // G
@@ -1255,11 +1127,11 @@ def _unpack_gw(sm, wshape, G, dtype):
     KK = 1
     for d in wshape[2:]:
         KK *= d
-    gw_f = torch.empty(wshape, device=sm.device, dtype=torch.float32)
-    _unpack_gw_fp32_kernel[(triton.cdiv(gw_f.numel(), 256),)](
-        sm, gw_f, G, KK, Cout_g, Cin_g, 256
+    gw = torch.empty(wshape, device=sm.device, dtype=dtype)
+    _unpack_gw_fp32_kernel[(triton.cdiv(gw.numel(), 256),)](
+        sm, gw, G, KK, Cout_g, Cin_g, 256
     )
-    return gw_f.to(dtype)
+    return gw
 
 
 def _merge_4par_fast(p00, p01, p10, p11):
@@ -1311,6 +1183,12 @@ def _can_fast_1d(x, weight, gO, sl, pl, dl, transposed, G):
     KL = weight.shape[2]
     if KL < 1:
         return False
+    # The fast weight-gradient path uses the reversed padding
+    # p_t = (KL - 1) * dl - pl, which must stay non-negative: the pad kernel
+    # stores at ``c + p`` without a lower-bound mask, so a negative padding
+    # would write out of bounds. Fall back to the generic path otherwise.
+    if pl > (KL - 1) * dl:
+        return False
     N, Cin, Lin = x.shape
     Cout = gO.shape[1]
     Lout = gO.shape[2]
@@ -1325,17 +1203,7 @@ def _can_fast_1d(x, weight, gO, sl, pl, dl, transposed, G):
         return False
     if Lin < 128 or Lout < 128:
         return False
-    if sl == 2 and transposed:
-        # Check sub-grid taps exist and min_sh >= 0 for both parities
-        for par in (0, 1):
-            taps = [
-                (par + pl - kl * dl) // 2
-                for kl in range(KL)
-                if (par + pl - kl * dl) % 2 == 0
-            ]
-            if not taps or min(taps) < 0:
-                return False
-    if sl == 2 and (not transposed):
+    if sl == 2:
         for par in (0, 1):
             taps = [
                 (par + pl - kl * dl) // 2
@@ -1395,11 +1263,11 @@ def _run_tr1d_s2(z1, w1, z2, w2, bias, Lo, pl, dl, G, ieee):
     KL = w_ref.shape[2]
     use_i = ieee
     if (not ieee) and (Co_g < 32 or Cz_g < 32):
-        z1 = z1.float() if z1 is not None else None
-        z2 = z2.float() if z2 is not None else None
-        w1 = w1.float() if w1 is not None else None
-        w2 = w2.float() if w2 is not None else None
-        bias = bias.float() if bias is not None else None
+        z1 = _cast_fast(z1, torch.float32)
+        z2 = _cast_fast(z2, torch.float32)
+        w1 = _cast_fast(w1, torch.float32)
+        w2 = _cast_fast(w2, torch.float32)
+        bias = _cast_fast(bias, torch.float32)
         z = z1 if z1 is not None else z2
         w_ref = w1 if w1 is not None else w2
         use_i = True
@@ -1419,6 +1287,11 @@ def _run_tr1d_s2(z1, w1, z2, w2, bias, Lo, pl, dl, G, ieee):
         if (z2 is not None and Lzp != Lz)
         else (z2.contiguous() if z2 is not None else z)
     )
+    # z2 (the activation input) only contributes when its weight w2 is also
+    # present; a missing ggW must not make the activation tensor a second
+    # convolution input.
+    has1 = z1 is not None
+    has2 = (z2 is not None) and (w2 is not None)
     outs = []
     for par in (0, 1):
         kl_valid = [kl for kl in range(KL) if (par + pl - kl * dl) % 2 == 0]
@@ -1452,8 +1325,8 @@ def _run_tr1d_s2(z1, w1, z2, w2, bias, Lo, pl, dl, G, ieee):
             n_kw,
             1,
             1,
-            z1 is not None,
-            z2 is not None,
+            has1,
+            has2,
             bias is not None,
             BM,
             BN,
@@ -1481,7 +1354,7 @@ def _run_tr1d_s2(z1, w1, z2, w2, bias, Lo, pl, dl, G, ieee):
             BL,
         )
     res = _slice1d_fast(out_full, Lo)
-    return res.to(dt_orig) if res.dtype != dt_orig else res
+    return _cast_fast(res, dt_orig)
 
 
 def _run_gw1d(xp, Lp, b, wshape, sl, dl, G, ieee):
@@ -1497,8 +1370,8 @@ def _run_gw1d(xp, Lp, b, wshape, sl, dl, G, ieee):
     dt_orig = b.dtype
     use_i = ieee
     if (not ieee) and (Cout_g < 32 or Cin_g < 32):
-        dy = dy.float()
-        xp = xp.float()
+        dy = _cast_fast(dy, torch.float32)
+        xp = _cast_fast(xp, torch.float32)
         use_i = True
     SP = 16
     tot = G * KL * Cout_g * Cin_g
@@ -1561,15 +1434,15 @@ def _cdb_1d_fast(ggI, ggW, ggb, gO, weight, x, sl, pl, dl, transposed, opad, G):
             use_i = ieee
             x1_u, x2_u, w1_u, w2_u, b_u = xp1, xp2, w1, w2, ggb
             if (not ieee) and (Cout_g < 32 or Cin_g < 32):
-                x1_u = xp1.float() if xp1 is not None else None
-                x2_u = xp2.float() if xp2 is not None else None
-                w1_u = w1.float() if w1 is not None else None
-                w2_u = w2.float() if w2 is not None else None
-                b_u = ggb.float() if ggb is not None else None
+                x1_u = _cast_fast(xp1, torch.float32)
+                x2_u = _cast_fast(xp2, torch.float32)
+                w1_u = _cast_fast(w1, torch.float32)
+                w2_u = _cast_fast(w2, torch.float32)
+                b_u = _cast_fast(ggb, torch.float32)
                 use_i = True
             ref_t = x1_u if x1_u is not None else x2_u
             w_ref = w1_u if w1_u is not None else w2_u
-            y = torch.empty((N, Cout, Lout_pad), device=x.device, dtype=ref_t.dtype)
+            y = torch.empty((N, Cout, Lout_pad), device=x.device, dtype=dt_orig)
             BM = min(64, Cout_g)
             BK = min(64, Cin_g)
             _fwd1d_direct_parity_kernel[(G * (Cout_g // BM), N * (Lout_pad // BN))](
@@ -1596,7 +1469,7 @@ def _cdb_1d_fast(ggI, ggW, ggb, gO, weight, x, sl, pl, dl, transposed, opad, G):
                 BK,
                 use_i,
             )
-            grad_ggO = _slice1d_fast(y, Lout).to(dt_orig)
+            grad_ggO = _slice1d_fast(y, Lout)
         elif ggb is not None:
             grad_ggO = _gen_combine_ggo(
                 None, None, ggb, N, Cout, 1, Lout, dt_orig, x.device
@@ -1611,8 +1484,10 @@ def _cdb_1d_fast(ggI, ggW, ggb, gO, weight, x, sl, pl, dl, transposed, opad, G):
                 wt_k = _pack_w_flip_t(ggW, G)
                 zu, wu, ui = z_xp, wt_k, ieee
                 if (not ieee) and (Cin_g < 32 or Cout_g < 32):
-                    zu, wu, ui = z_xp.float(), wt_k.float(), True
-                gs = torch.empty((N, Cin, Lin_pad), device=x.device, dtype=zu.dtype)
+                    zu = _cast_fast(z_xp, torch.float32)
+                    wu = _cast_fast(wt_k, torch.float32)
+                    ui = True
+                gs = torch.empty((N, Cin, Lin_pad), device=x.device, dtype=dt_orig)
                 BMs = min(64, Cin_g)
                 BKs = min(64, Cout_g)
                 _fwd1d_direct_parity_kernel[(G * (Cin_g // BMs), N * (Lin_pad // BNs))](
@@ -1639,7 +1514,7 @@ def _cdb_1d_fast(ggI, ggW, ggb, gO, weight, x, sl, pl, dl, transposed, opad, G):
                     BKs,
                     ui,
                 )
-                grad_self = _slice1d_fast(gs, Lin).to(dt_orig)
+                grad_self = _slice1d_fast(gs, Lin)
             else:
                 grad_self = _run_tr1d_s2(
                     gO, ggW, None, None, None, Lin, pl, dl, G, ieee
@@ -1670,15 +1545,15 @@ def _cdb_1d_fast(ggI, ggW, ggb, gO, weight, x, sl, pl, dl, transposed, opad, G):
                 use_i = ieee
                 x1_u, x2_u, w1_u, w2_u, b_u = xp1, xp2, w1, w2, ggb
                 if (not ieee) and (Cout_g < 32 or Cin_g < 32):
-                    x1_u = xp1.float() if xp1 is not None else None
-                    x2_u = xp2.float() if xp2 is not None else None
-                    w1_u = w1.float() if w1 is not None else None
-                    w2_u = w2.float() if w2 is not None else None
-                    b_u = ggb.float() if ggb is not None else None
+                    x1_u = _cast_fast(xp1, torch.float32)
+                    x2_u = _cast_fast(xp2, torch.float32)
+                    w1_u = _cast_fast(w1, torch.float32)
+                    w2_u = _cast_fast(w2, torch.float32)
+                    b_u = _cast_fast(ggb, torch.float32)
                     use_i = True
                 ref_t = x1_u if x1_u is not None else x2_u
                 w_ref = w1_u if w1_u is not None else w2_u
-                y = torch.empty((N, Cout, Lout_pad), device=x.device, dtype=ref_t.dtype)
+                y = torch.empty((N, Cout, Lout_pad), device=x.device, dtype=dt_orig)
                 BM = min(64, Cout_g)
                 BK = min(64, Cin_g)
                 _fwd1d_direct_parity_kernel[(G * (Cout_g // BM), N * (Lout_pad // BN))](
@@ -1705,7 +1580,7 @@ def _cdb_1d_fast(ggI, ggW, ggb, gO, weight, x, sl, pl, dl, transposed, opad, G):
                     BK,
                     use_i,
                 )
-                grad_ggO = _slice1d_fast(y, Lout).to(dt_orig)
+                grad_ggO = _slice1d_fast(y, Lout)
             else:
                 grad_ggO = _run_tr1d_s2(ggI, weight, x, ggW, ggb, Lout, pl, dl, G, ieee)
         elif ggb is not None:
@@ -1723,8 +1598,10 @@ def _cdb_1d_fast(ggI, ggW, ggb, gO, weight, x, sl, pl, dl, transposed, opad, G):
             wk = _pack_w_fwd(ggW, G)
             zu, wu, ui = gO_xp, wk, ieee
             if (not ieee) and (Cin_g < 32 or Cout_g < 32):
-                zu, wu, ui = gO_xp.float(), wk.float(), True
-            gs = torch.empty((N, Cin, Lin_pad), device=x.device, dtype=zu.dtype)
+                zu = _cast_fast(gO_xp, torch.float32)
+                wu = _cast_fast(wk, torch.float32)
+                ui = True
+            gs = torch.empty((N, Cin, Lin_pad), device=x.device, dtype=dt_orig)
             BMs = min(64, Cin_g)
             BKs = min(64, Cout_g)
             _fwd1d_direct_parity_kernel[(G * (Cin_g // BMs), N * (Lin_pad // BNs))](
@@ -1751,7 +1628,7 @@ def _cdb_1d_fast(ggI, ggW, ggb, gO, weight, x, sl, pl, dl, transposed, opad, G):
                 BKs,
                 ui,
             )
-            grad_self = _slice1d_fast(gs, Lin).to(dt_orig)
+            grad_self = _slice1d_fast(gs, Lin)
         if ggI is not None:
             grad_weight = _run_gw1d(gO_xp, Lp, ggI, weight.shape, sl, dl, G, ieee)
         return grad_ggO, grad_self, grad_weight
@@ -1767,6 +1644,11 @@ def _can_fast_2d(x, weight, gO, sh, sw, ph, pw, dh, dw, transposed, G):
         return False
     KH, KW = weight.shape[2], weight.shape[3]
     if KH < 1 or KW < 1:
+        return False
+    # See _can_fast_1d: the fast weight-gradient path reverses the padding
+    # (pt = (K - 1) * d - p), and the pad kernel has no lower-bound mask, so a
+    # negative reversed padding would write out of bounds.
+    if ph > (KH - 1) * dh or pw > (KW - 1) * dw:
         return False
     N, Cin, H, W = x.shape
     Cout, Hout, Wout = gO.shape[1], gO.shape[2], gO.shape[3]
@@ -1848,11 +1730,11 @@ def _run_tr2d_s2(z1, w1, z2, w2, bias, Ho, Wo, ph, pw, dh, dw, G, ieee):
     BK = min(64, Cz_g)
     use_i = ieee
     if (not ieee) and (Co_g < 32 or Cz_g < 32 or BN < 32):
-        z1 = z1.float() if z1 is not None else None
-        z2 = z2.float() if z2 is not None else None
-        w1 = w1.float() if w1 is not None else None
-        w2 = w2.float() if w2 is not None else None
-        bias = bias.float() if bias is not None else None
+        z1 = _cast_fast(z1, torch.float32)
+        z2 = _cast_fast(z2, torch.float32)
+        w1 = _cast_fast(w1, torch.float32)
+        w2 = _cast_fast(w2, torch.float32)
+        bias = _cast_fast(bias, torch.float32)
         z = z1 if z1 is not None else z2
         w_ref = w1 if w1 is not None else w2
         use_i = True
@@ -1860,6 +1742,8 @@ def _run_tr2d_s2(z1, w1, z2, w2, bias, Ho, Wo, ph, pw, dh, dw, G, ieee):
     Wzp = max(Wz, Wh_pad + (KW // 2) + 2)
     zp1 = _pad2d_fast(z1, 0, 0, Hzp, Wzp) if z1 is not None else z
     zp2 = _pad2d_fast(z2, 0, 0, Hzp, Wzp) if z2 is not None else z
+    has1 = z1 is not None
+    has2 = (z2 is not None) and (w2 is not None)
     pars = {}
     for par_h in (0, 1):
         kh_v = [kh for kh in range(KH) if (par_h + ph - kh * dh) % 2 == 0]
@@ -1901,8 +1785,8 @@ def _run_tr2d_s2(z1, w1, z2, w2, bias, Ho, Wo, ph, pw, dh, dw, G, ieee):
                 1,
                 1,
                 1,
-                z1 is not None,
-                z2 is not None,
+                has1,
+                has2,
                 bias is not None,
                 BM,
                 BN,
@@ -1912,7 +1796,7 @@ def _run_tr2d_s2(z1, w1, z2, w2, bias, Ho, Wo, ph, pw, dh, dw, G, ieee):
             pars[(par_h, par_w)] = y_p
     out_full = _merge_4par_fast(pars[(0, 0)], pars[(0, 1)], pars[(1, 0)], pars[(1, 1)])
     res = _slice2d_fast(out_full, Ho, Wo)
-    return res.to(dt_orig) if res.dtype != dt_orig else res
+    return _cast_fast(res, dt_orig)
 
 
 def _run_gw2d(xp, Hp, Wp, b, wshape, sh, sw, dh, dw, G, ieee):
@@ -1927,64 +1811,38 @@ def _run_gw2d(xp, Hp, Wp, b, wshape, sh, sw, dh, dw, G, ieee):
     dt_orig = b.dtype
     use_i = ieee
     if (not ieee) and (Cout_g < 32 or Cin_g < 32 or BK < 32):
-        dy = dy.float()
-        xp = xp.float()
+        dy = _cast_fast(dy, torch.float32)
+        xp = _cast_fast(xp, torch.float32)
         use_i = True
     tot = G * KH * KW * Cout_g * Cin_g
     tot_pad = _ru(tot, 1024)
-    if sw == 1 and KH == 3 and KW == 3:
-        SP = 32 if Hout >= 64 else 16
-        part = torch.empty((SP, tot_pad), device=b.device, dtype=torch.float32)
-        _gw2d_s1_k3_all9_kernel[(G * (Cout_g // BM), Cin_g // BN, SP)](
-            dy,
-            xp,
-            part,
-            tot_pad,
-            N,
-            G,
-            Cin_g,
-            Cout_g,
-            Hout,
-            Wout_pad,
-            Hp,
-            Wp,
-            sh,
-            dh,
-            dw,
-            SP,
-            BM,
-            BN,
-            BK,
-            use_i,
-        )
-    else:
-        SP = 8
-        part = torch.empty((SP, tot_pad), device=b.device, dtype=torch.float32)
-        _gw2d_direct_parity_kernel[(G * (Cout_g // BM), Cin_g // BN, KH * KW * SP)](
-            dy,
-            xp,
-            part,
-            tot_pad,
-            N,
-            G,
-            Cin_g,
-            Cout_g,
-            Hout,
-            Wout_pad,
-            Hp,
-            Wp,
-            KH,
-            KW,
-            sh,
-            sw,
-            dh,
-            dw,
-            SP,
-            BM,
-            BN,
-            BK,
-            use_i,
-        )
+    SP = 8
+    part = torch.empty((SP, tot_pad), device=b.device, dtype=torch.float32)
+    _gw2d_direct_parity_kernel[(G * (Cout_g // BM), Cin_g // BN, KH * KW * SP)](
+        dy,
+        xp,
+        part,
+        tot_pad,
+        N,
+        G,
+        Cin_g,
+        Cout_g,
+        Hout,
+        Wout_pad,
+        Hp,
+        Wp,
+        KH,
+        KW,
+        sh,
+        sw,
+        dh,
+        dw,
+        SP,
+        BM,
+        BN,
+        BK,
+        use_i,
+    )
     sm = torch.empty((tot_pad,), device=b.device, dtype=torch.float32)
     _splitk_sum_flat_kernel[(tot_pad // 1024,)](part, sm, tot_pad, SP, 1024)
     return _unpack_gw(sm, wshape, G, dt_orig)
@@ -2029,17 +1887,15 @@ def _cdb_2d_fast(
             use_i = ieee
             x1_u, x2_u, w1_u, w2_u, b_u = xp1, xp2, w1, w2, ggb
             if (not ieee) and (Cout_g < 32 or Cin_g < 32 or BN < 32):
-                x1_u = xp1.float() if xp1 is not None else None
-                x2_u = xp2.float() if xp2 is not None else None
-                w1_u = w1.float() if w1 is not None else None
-                w2_u = w2.float() if w2 is not None else None
-                b_u = ggb.float() if ggb is not None else None
+                x1_u = _cast_fast(xp1, torch.float32)
+                x2_u = _cast_fast(xp2, torch.float32)
+                w1_u = _cast_fast(w1, torch.float32)
+                w2_u = _cast_fast(w2, torch.float32)
+                b_u = _cast_fast(ggb, torch.float32)
                 use_i = True
             ref_t = x1_u if x1_u is not None else x2_u
             w_ref = w1_u if w1_u is not None else w2_u
-            y = torch.empty(
-                (N, Cout, Hout, Wout_pad), device=x.device, dtype=ref_t.dtype
-            )
+            y = torch.empty((N, Cout, Hout, Wout_pad), device=x.device, dtype=dt_orig)
             _fwd2d_direct_parity_kernel[
                 (G * (Cout_g // BM), N * Hout * (Wout_pad // BN))
             ](
@@ -2071,7 +1927,7 @@ def _cdb_2d_fast(
                 BK,
                 use_i,
             )
-            grad_ggO = _slice2d_fast(y, Hout, Wout).to(dt_orig)
+            grad_ggO = _slice2d_fast(y, Hout, Wout)
         elif ggb is not None:
             grad_ggO = _gen_combine_ggo(
                 None, None, ggb, N, Cout, Hout, Wout, dt_orig, x.device
@@ -2091,8 +1947,10 @@ def _cdb_2d_fast(
                 BKs = min(64, Cout_g)
                 zu, wu, ui = z_xp, wt_k, ieee
                 if (not ieee) and (Cin_g < 32 or Cout_g < 32 or BNs < 32):
-                    zu, wu, ui = z_xp.float(), wt_k.float(), True
-                gs = torch.empty((N, Cin, H, W_pad), device=x.device, dtype=zu.dtype)
+                    zu = _cast_fast(z_xp, torch.float32)
+                    wu = _cast_fast(wt_k, torch.float32)
+                    ui = True
+                gs = torch.empty((N, Cin, H, W_pad), device=x.device, dtype=dt_orig)
                 _fwd2d_direct_parity_kernel[
                     (G * (Cin_g // BMs), N * H * (W_pad // BNs))
                 ](
@@ -2124,7 +1982,7 @@ def _cdb_2d_fast(
                     BKs,
                     ui,
                 )
-                grad_self = _slice2d_fast(gs, H, W).to(dt_orig)
+                grad_self = _slice2d_fast(gs, H, W)
             else:
                 grad_self = _run_tr2d_s2(
                     gO, ggW, None, None, None, H, W, ph, pw, dh, dw, G, ieee
@@ -2165,16 +2023,16 @@ def _cdb_2d_fast(
                 use_i = ieee
                 x1_u, x2_u, w1_u, w2_u, b_u = xp1, xp2, w1, w2, ggb
                 if (not ieee) and (Cout_g < 32 or Cin_g < 32 or BN < 32):
-                    x1_u = xp1.float() if xp1 is not None else None
-                    x2_u = xp2.float() if xp2 is not None else None
-                    w1_u = w1.float() if w1 is not None else None
-                    w2_u = w2.float() if w2 is not None else None
-                    b_u = ggb.float() if ggb is not None else None
+                    x1_u = _cast_fast(xp1, torch.float32)
+                    x2_u = _cast_fast(xp2, torch.float32)
+                    w1_u = _cast_fast(w1, torch.float32)
+                    w2_u = _cast_fast(w2, torch.float32)
+                    b_u = _cast_fast(ggb, torch.float32)
                     use_i = True
                 ref_t = x1_u if x1_u is not None else x2_u
                 w_ref = w1_u if w1_u is not None else w2_u
                 y = torch.empty(
-                    (N, Cout, Hout, Wout_pad), device=x.device, dtype=ref_t.dtype
+                    (N, Cout, Hout, Wout_pad), device=x.device, dtype=dt_orig
                 )
                 _fwd2d_direct_parity_kernel[
                     (G * (Cout_g // BM), N * Hout * (Wout_pad // BN))
@@ -2207,7 +2065,7 @@ def _cdb_2d_fast(
                     BK,
                     use_i,
                 )
-                grad_ggO = _slice2d_fast(y, Hout, Wout).to(dt_orig)
+                grad_ggO = _slice2d_fast(y, Hout, Wout)
             else:
                 grad_ggO = _run_tr2d_s2(
                     ggI, weight, x, ggW, ggb, Hout, Wout, ph, pw, dh, dw, G, ieee
@@ -2229,8 +2087,10 @@ def _cdb_2d_fast(
             BKs = min(64, Cout_g)
             zu, wu, ui = gO_xp, wk, ieee
             if (not ieee) and (Cin_g < 32 or Cout_g < 32 or BNs < 32):
-                zu, wu, ui = gO_xp.float(), wk.float(), True
-            gs = torch.empty((N, Cin, H, W_pad), device=x.device, dtype=zu.dtype)
+                zu = _cast_fast(gO_xp, torch.float32)
+                wu = _cast_fast(wk, torch.float32)
+                ui = True
+            gs = torch.empty((N, Cin, H, W_pad), device=x.device, dtype=dt_orig)
             _fwd2d_direct_parity_kernel[(G * (Cin_g // BMs), N * H * (W_pad // BNs))](
                 zu,
                 wu,
@@ -2260,7 +2120,7 @@ def _cdb_2d_fast(
                 BKs,
                 ui,
             )
-            grad_self = _slice2d_fast(gs, H, W).to(dt_orig)
+            grad_self = _slice2d_fast(gs, H, W)
         if ggI is not None:
             grad_weight = _run_gw2d(
                 gO_xp, Hp, Wp, ggI, weight.shape, sh, sw, dh, dw, G, ieee
@@ -2301,20 +2161,16 @@ def _cdb_2d_generic(
         if not transposed:
             op_h = H - ((Hout - 1) * sh - 2 * ph + dh * (kH - 1) + 1)
             op_w = W - ((Wout - 1) * sw - 2 * pw + dw * (kW - 1) + 1)
-            grad_self = _gen_tr2d(gO, ggW, sh, sw, ph, pw, dh, dw, op_h, op_w, G).to(dt)
+            grad_self = _gen_tr2d(gO, ggW, sh, sw, ph, pw, dh, dw, op_h, op_w, G)
         else:
-            grad_self = _gen_fwd2d(gO, ggW, sh, sw, ph, pw, dh, dw, G).to(dt)
+            grad_self = _gen_fwd2d(gO, ggW, sh, sw, ph, pw, dh, dw, G)
 
     grad_weight = None
     if ggI is not None:
         if not transposed:
-            grad_weight = _gen_gw2d(
-                ggI, gO, weight.shape, sh, sw, ph, pw, dh, dw, G
-            ).to(dt)
+            grad_weight = _gen_gw2d(ggI, gO, weight.shape, sh, sw, ph, pw, dh, dw, G)
         else:
-            grad_weight = _gen_gw2d(
-                gO, ggI, weight.shape, sh, sw, ph, pw, dh, dw, G
-            ).to(dt)
+            grad_weight = _gen_gw2d(gO, ggI, weight.shape, sh, sw, ph, pw, dh, dw, G)
 
     return grad_ggO, grad_self, grad_weight
 
