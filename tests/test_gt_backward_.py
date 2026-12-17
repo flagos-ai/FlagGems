@@ -54,7 +54,7 @@ def test_aten_dispatch_for_gt_backward_(overload, include):
         lib._destroy()
         flag_gems.current_work_registrar = previous
 
-    with patch("flag_gems.ops.gt_.gt_backward_", wraps=flag_gems.gt_backward_) as call:
+    with patch("flag_gems.ops.gt.gt_backward_", wraps=flag_gems.gt_backward_) as call:
         actual = torch.autograd.grad(out, targets, grad)
         call.assert_called_once()
     torch.testing.assert_close(out, reference)

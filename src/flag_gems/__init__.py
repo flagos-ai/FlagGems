@@ -77,6 +77,16 @@ _generic_cholesky_solve = cholesky_solve
 # Register all ops in the current backend with SpecOpRegistrar to support architecture-specialized implementations
 SpecOpRegistrar(registry=globals(), vendor=vendor_name).apply()
 
+# Forward-only gt_ overrides still need the generic autograd and version checks.
+# Ascend's tensor overload already delegates to the generic implementation.
+if vendor_name in ("ascend", "metax"):
+    from flag_gems.ops.gt import _with_gt_autograd
+
+    if gt_scalar_ is not _ops.gt_scalar_:
+        gt_scalar_ = _with_gt_autograd(gt_scalar_, scalar=True)
+    if vendor_name == "metax" and gt_tensor_ is not _ops.gt_tensor_:
+        gt_tensor_ = _with_gt_autograd(gt_tensor_, scalar=False)
+
 registrar = GeneralOpRegistrar
 current_work_registrar = None
 AUTOGRAD_DISPATCH_KEY = torch._C.DispatchKey.Autograd.name

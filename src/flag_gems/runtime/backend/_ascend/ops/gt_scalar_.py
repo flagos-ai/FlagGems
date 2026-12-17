@@ -45,6 +45,10 @@ def _num_vectorcore():
     global _NUM_VCORE
     if _NUM_VCORE is None:
         try:
+            from triton.backends.compiler import GPUTarget  # noqa: F401
+        except Exception:
+            pass
+        try:
             import triton.runtime.driver as _drv
 
             props = _drv.driver.active.utils.get_device_properties(
@@ -56,8 +60,20 @@ def _num_vectorcore():
     return _NUM_VCORE
 
 
-def _write_scalar(A, b):
+def gt_scalar_(A, B):
+    # In-place greater-than-scalar: A = A.gt_(B); returns A (aliased).
+    logger.debug("GEMS_ASCEND GT_SCALAR_")
+    if isinstance(B, torch.Tensor):
+        b = B.item()
+    else:
+        b = B
+
     N = A.numel()
+    if N == 0:
+        return A
+
+    a_flat = A.view(-1) if A.is_contiguous() else A.contiguous().view(-1)
+
     BLOCK = 8192
     nblocks = triton.cdiv(N, BLOCK)
 
@@ -69,11 +85,10 @@ def _write_scalar(A, b):
     else:
         grid_cap = _MAX_GRID
     grid = (min(nblocks, grid_cap),)
-    _gt_scalar_kernel[grid](A, N, b, BLOCK=BLOCK)
+    _gt_scalar_kernel[grid](a_flat, N, b, BLOCK=BLOCK)
 
+    # If A was non-contiguous we computed into a contiguous copy; write back.
+    if not A.is_contiguous():
+        A.copy_(a_flat.view_as(A))
 
-def gt_scalar_(A, B):
-    logger.debug("GEMS_ASCEND GT_SCALAR_")
-    from flag_gems.ops.gt_ import _gt_inplace
-
-    return _gt_inplace(A, B, scalar=True, write=_write_scalar)
+    return A

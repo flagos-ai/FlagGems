@@ -14,6 +14,7 @@
 
 import logging
 
+import torch
 import triton
 import triton.language as tl
 
@@ -51,21 +52,24 @@ def _gt_inplace_nd_func(x, y):
     return tl.where(cond, 1.0, 0.0)
 
 
-def _write_tensor(A, B):
+def gt_tensor_(A, B):
+    logger.debug("GEMS_METAX GT_TENSOR_")
     n_elements = A.numel()
+    if n_elements == 0:
+        return A
+    if A.dtype in (torch.float8_e4m3fn, torch.float8_e5m2) or (
+        torch.is_grad_enabled() and (A.requires_grad or B.requires_grad)
+    ):
+        from flag_gems.ops.gt import gt_tensor_ as generic_gt_tensor_
+
+        return generic_gt_tensor_(A, B)
     if (
         tuple(A.shape) != tuple(B.shape)
         or not A.is_contiguous()
         or not B.is_contiguous()
     ):
         _gt_inplace_nd_func(A, B, out0=A)
-        return
+        return A
     grid = (triton.cdiv(n_elements, 1024),)
     _gt_inplace_kernel[grid](A, B, n_elements, BLOCK_SIZE=1024)
-
-
-def gt_tensor_(A, B):
-    logger.debug("GEMS_METAX GT_TENSOR_")
-    from flag_gems.ops.gt_ import _gt_inplace
-
-    return _gt_inplace(A, B, scalar=False, write=_write_tensor)
+    return A

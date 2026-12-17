@@ -18,6 +18,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.scalar_utils import wrap_scalar_to_dtype
+
 logger = logging.getLogger(__name__)
 
 
@@ -36,8 +38,16 @@ def _gt_scalar_kernel(
     tl.store(A_ptr + offsets, res, mask=mask)
 
 
-def _write_scalar(A, b):
+def gt_scalar_(A, B):
+    logger.debug("GEMS_METAX GT_SCALAR_")
+    if hasattr(B, "item"):
+        B = B.item()
+    # ATen converts an integral Python scalar to the tensor's dtype before the
+    # comparison (out-of-range values wrap modulo 2**bits); mirror that here.
+    b = wrap_scalar_to_dtype(B, A.dtype)
     numel = A.numel()
+    if numel == 0:
+        return A
     BLOCK_SIZE = 1024
     # Metax C550: max 512 threads/CTA (64-thread warps). fp32 reaches the HBM
     # bandwidth plateau with 512 threads (2 elems/thread); fp16/bf16 saturate at
@@ -52,10 +62,4 @@ def _write_scalar(A, b):
         USE_I64=numel >= (1 << 31),
         num_warps=num_warps,
     )
-
-
-def gt_scalar_(A, B):
-    logger.debug("GEMS_METAX GT_SCALAR_")
-    from flag_gems.ops.gt_ import _gt_inplace
-
-    return _gt_inplace(A, B, scalar=True, write=_write_scalar)
+    return A
