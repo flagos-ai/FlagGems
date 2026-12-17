@@ -22,7 +22,6 @@ import flag_gems
 from . import accuracy_utils as utils
 from .conftest import QUICK_MODE
 
-
 # Shapes are hand-picked rather than taken from a shared constant: the sparse
 # path needs (a) tiny sizes to exercise launch-bound and single-element cases,
 # (b) a single-row CSR, and (c) a zero-size case that no generic shape table

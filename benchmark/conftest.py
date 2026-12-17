@@ -246,7 +246,7 @@ def pytest_addoption(parser):
         "--base-data-mode",
         choices=("kernelgen", "dashboard"),
         default="kernelgen",
-        help="Match exact KernelGen inputs (default) or use dashboard rules where no operator-specific baseline is required.",
+        help="Match exact KernelGen inputs or use dashboard rules for operators without custom baselines.",
     )
     parser.addoption(
         "--base-data",

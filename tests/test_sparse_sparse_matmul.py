@@ -22,7 +22,6 @@ import flag_gems
 from . import accuracy_utils as utils
 from .conftest import QUICK_MODE
 
-
 # Shapes exercise square/rectangular cases, tiny launch-bound sizes, a
 # non-power-of-two pair and the zero-dimension boundaries (the op supports
 # empty operand dimensions like the aten kernel). QUICK_MODE keeps a single
