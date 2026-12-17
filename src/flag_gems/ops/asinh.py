@@ -154,6 +154,7 @@ class _HigherProduct(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad):
+        grad = grad.resolve_neg()
         a, b = ctx.saved_tensors
         return (
             _HigherProduct.apply(grad, b) if ctx.needs_input_grad[0] else None,
@@ -213,6 +214,7 @@ class _AsinhAD(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad):
+        grad = grad.resolve_neg()
         x, result = ctx.saved_tensors
         if ctx.op == "add":
             value = grad
@@ -271,6 +273,7 @@ class _AsinhInplaceFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad):
+        grad = grad.resolve_neg()
         if torch.is_grad_enabled():
             return _asinh_inplace_once_backward(ctx, grad)
         return ctx.prepared(ctx.saved_tensors[0], grad), None
@@ -328,6 +331,7 @@ class AsinhFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
+        grad_output = grad_output.resolve_neg()
         if torch.is_grad_enabled():
             (saved,) = ctx.saved_tensors
             return _asinh_graph_backward(saved, grad_output)

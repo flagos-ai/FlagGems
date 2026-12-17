@@ -54,7 +54,6 @@ def asinh_kernel_(
 
 
 def _asinh_inplace_forward(*args, **kwargs):
-    logger.debug("GEMS ASINH_")
     x = None
     if len(args) > 0 and isinstance(args[0], torch.Tensor):
         x = args[0]
@@ -96,4 +95,5 @@ def _asinh_inplace_forward(*args, **kwargs):
 
 
 def asinh_(A):
+    logger.debug("GEMS ASINH_")
     return _asinh_inplace_autograd(A, _asinh_inplace_forward)

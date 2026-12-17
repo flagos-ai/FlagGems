@@ -251,8 +251,7 @@ def test_asinh_backward_registered_dispatch(monkeypatch):
     grad = torch.randn_like(inp)
     ref = inp.detach().clone().requires_grad_(True)
     expected = torch.autograd.grad(torch.asinh(ref), ref, grad)[0]
-    lib = torch.library.Library("aten", "IMPL")
-    try:
+    with torch.library._scoped_library("aten", "IMPL") as lib:
         flag_gems.only_enable(lib=lib, include=["asinh"])
         out = torch.ops.aten.asinh.default(inp)
         assert type(out.grad_fn).__name__ == "AsinhFunctionBackward"
@@ -263,8 +262,6 @@ def test_asinh_backward_registered_dispatch(monkeypatch):
         torch.testing.assert_close(
             torch.autograd.grad(cpu_out, cpu)[0], torch.tensor([0.89442719])
         )
-    finally:
-        lib._destroy()
     assert calls == [True]
     utils.gems_assert_close(actual, utils.to_reference(expected), inp.dtype)
 
@@ -360,16 +357,13 @@ def test_backward_real_dispatch(name):
         reference = call(getattr(torch, name), refs)
     grad = torch.randn_like(reference)
     expected = torch.autograd.grad(reference, refs, grad)
-    lib = torch.library.Library("aten", "IMPL")
-    try:
+    with torch.library._scoped_library("aten", "IMPL") as lib:
         flag_gems.only_enable(lib=lib, include=[name])
         target = getattr(torch.ops.aten, name)
         out = call(target, inputs)
         assert out.grad_fn is not None
         assert not type(out.grad_fn).__name__.endswith("Backward0")
         actual = torch.autograd.grad(out, inputs, grad)
-    finally:
-        lib._destroy()
     for got, want in zip(actual, expected):
         torch.testing.assert_close(got, want, atol=1e-05, rtol=0.0001)
 
@@ -558,3 +552,25 @@ def test_recursive_higher_derivatives_match_native(dtype, strided):
             want = torch.autograd.grad(
                 want, ref, torch.ones_like(want), create_graph=True
             )[0]
+
+
+@pytest.mark.asinh_backward
+@pytest.mark.asinh_backward_
+@pytest.mark.parametrize("inplace", [False, True])
+def test_conjugate_imaginary_loss(inplace):
+    x = torch.tensor([0.5], device=flag_gems.device, requires_grad=True)
+    y = flag_gems.asinh_(x.clone()) if inplace else flag_gems.asinh(x)
+
+    def loss(value):
+        z = torch.complex(torch.ones_like(value), value)
+        return (z.conj() - 1j).abs().square().mean()
+
+    got = torch.autograd.grad(loss(y), x, create_graph=not inplace)[0]
+    want = torch.autograd.grad(loss(torch.asinh(x)), x, create_graph=not inplace)[0]
+    utils.gems_assert_close(got, utils.to_reference(want), x.dtype)
+    if not inplace:
+        utils.gems_assert_close(
+            torch.autograd.grad(got.sum(), x)[0],
+            utils.to_reference(torch.autograd.grad(want.sum(), x)[0]),
+            x.dtype,
+        )
