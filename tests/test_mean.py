@@ -425,7 +425,6 @@ def test_mean_dim_none_keepdim(keepdim):
     utils.gems_assert_close(res_out, ref_out, inp.dtype)
 
 
-
 @pytest.mark.mean_backward
 def test_mean_backward_large_rows_grid_y():
     """Rows > 65535 must not overflow CUDA's grid.y limit."""
@@ -443,7 +442,9 @@ def test_mean_backward_large_rows_grid_y():
 @pytest.mark.skipif(not utils.fp64_is_supported, reason="FP64 not supported")
 def test_mean_backward_fp64_large_grad():
     """FP64 upstream gradient > FP32 max must not overflow to inf."""
-    inp = torch.zeros((2,), dtype=torch.float64, device=flag_gems.device, requires_grad=True)
+    inp = torch.zeros(
+        (2,), dtype=torch.float64, device=flag_gems.device, requires_grad=True
+    )
     out = flag_gems.mean(inp)
     grad_out = torch.tensor(1e40, dtype=torch.float64, device=flag_gems.device)
     (res,) = torch.autograd.grad(out, inp, grad_out)
