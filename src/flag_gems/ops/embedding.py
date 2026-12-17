@@ -161,6 +161,9 @@ def embedding_backward(
     logger.debug("GEMS EMBEDDING_BACKWARD")
     assert not sparse, "Currently do not support sparse format"
 
+    grad_outputs = grad_outputs.contiguous()
+    indices = indices.contiguous()
+
     M = indices.numel()
     N = grad_outputs.shape[-1]
 

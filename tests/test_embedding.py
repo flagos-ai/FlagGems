@@ -107,6 +107,34 @@ def test_embedding_backward(
     utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
 
 
+@pytest.mark.embedding_backward
+@pytest.mark.parametrize("scale_grad_by_freq", [False, True])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_embedding_backward_non_contiguous(scale_grad_by_freq, dtype):
+    num_weights = 32
+    B, M, N = 4, 8, 64
+
+    # Expanded (stride=0) grad_outputs with non-contiguous strided indices view.
+    base_grad = torch.randn((1, 1, N), device=flag_gems.device, dtype=dtype)
+    res_grad = base_grad.expand(B, M, N)
+    indices_full = torch.randint(0, num_weights, (B, M * 2), device=flag_gems.device)
+    res_indices = indices_full[:, ::2]
+
+    ref_grad = utils.to_reference(res_grad)
+    ref_indices = utils.to_reference(res_indices)
+    if flag_gems.vendor_name == "enflame":
+        ref_indices = ref_indices.to(torch.int32)
+
+    ref_in_grad = torch.ops.aten.embedding_backward(
+        ref_grad, ref_indices, num_weights, -1, scale_grad_by_freq, False
+    )
+    res_in_grad = flag_gems.embedding_backward(
+        res_grad, res_indices, num_weights, -1, scale_grad_by_freq, False
+    )
+
+    utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
+
+
 @pytest.mark.embedding_dense_backward
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 @pytest.mark.skipif(cfg.TO_CPU, reason="Unsupported in CPU mode")
