@@ -20,6 +20,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device
+
 logger = logging.getLogger(__name__)
 
 
@@ -53,24 +55,31 @@ def _copy_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
 
 
 def _launch_fix_kernel(x: torch.Tensor, out: torch.Tensor, block_size: int = 1024):
-    assert x.is_cuda and out.is_cuda, "Input and output must be on CUDA device"
+    assert (
+        x.device.type == device.name and out.device.type == device.name
+    ), f"Input and output must be on the {device.name} device"
     assert (
         x.numel() == out.numel()
     ), "Input and output must have the same number of elements"
     assert x.device == out.device, "Input and output must be on the same device"
-    assert (
-        x.is_contiguous() and out.is_contiguous()
-    ), "Only contiguous tensors are supported"
 
     n_elements = x.numel()
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
 
+    # The kernels index with a flat offset, so a sliced or transposed input
+    # must be materialized into a dense copy first.
+    x_contig = x.contiguous()
+    out_contig = out if out.is_contiguous() else out.contiguous()
+
     # For floating point types, perform truncation toward zero.
     # For non-floating types, it's effectively a no-op (copy).
     if x.is_floating_point():
-        _fix_trunc_kernel[grid](x, out, n_elements, BLOCK_SIZE=block_size)
+        _fix_trunc_kernel[grid](x_contig, out_contig, n_elements, BLOCK_SIZE=block_size)
     else:
-        _copy_kernel[grid](x, out, n_elements, BLOCK_SIZE=block_size)
+        _copy_kernel[grid](x_contig, out_contig, n_elements, BLOCK_SIZE=block_size)
+
+    if not out.is_contiguous():
+        out.copy_(out_contig)
 
 
 def fix(self: torch.Tensor):

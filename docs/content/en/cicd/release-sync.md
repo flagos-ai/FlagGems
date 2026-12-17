@@ -26,20 +26,21 @@ weight: 30
 **Trigger:** `push` of a tag matching `v[0-9]+.[0-9]+.[0-9]+` (stable
 releases only; dev, rc, and other pre-release tags do not match).
 
-- `build-wheels` builds the Python wheel inside the `manylinux_2_28_x86_64`
+- `build-wheels` builds the Python 3.10 wheel inside the `manylinux_2_28_x86_64`
   container and uploads it as a workflow artifact.
-- `publish` downloads that artifact and publishes it to PyPI using
+- `publish` downloads that artifact and publishes it to PyPI from the `pypi` environment using
   [Trusted Publishing](https://docs.pypi.org/trusted-publishers/) (OIDC via
   `id-token: write`, no stored PyPI token).
 
-See [Versioning](/FlagGems/release/versioning/) for the tag-naming rules
+See [Versioning](../release/versioning.md) for the tag-naming rules
 that determine what triggers this workflow, and
-[Packaging](/FlagGems/release/packaging/) for build details.
+[Packaging](../release/packaging.md) for build details.
 
 ## `hugo-site.yaml` — build and publish documentation
 
 **Trigger:** `push` to `gh-pages`; `workflow_run` after `coverage`
-completes; also `workflow_call` and manual `workflow_dispatch`.
+completes; also manual `workflow_dispatch`. It declares `workflow_call`, but
+no workflow in this repository calls it.
 
 Builds the Hugo site from `docs/` and publishes it to GitHub Pages.
 `concurrency` is set to serialize deployments (`cancel-in-progress: false`)
@@ -47,7 +48,8 @@ so publishes don't race each other.
 
 ## `sync-docs.yaml` — rebase docs branch onto master
 
-**Trigger:** `workflow_call` only (invoked by `unittest.yaml`).
+**Trigger:** `workflow_call` only (invoked by the `build-doc` job in
+`unittest.yaml` when a merged PR carries the `documentation` label).
 
 Rebases the `gh-pages` branch onto the latest `master` and force-pushes,
 keeping documentation content in sync with code changes without waiting
@@ -64,23 +66,22 @@ project stays available on domestic Git hosting mirrors.
 
 ## `build-deb.yml` and `build-rpm.yml` — distribution packages
 
-**Trigger:** `push` of a `v*` tag; `pull_request` against `master` that
-touches `packaging/debian/**` (or `packaging/rpm/**`), the shared
-`packaging/verify-installed-package.py`, or the corresponding workflow file
-(`.github/workflows/build-deb.yml` or `.github/workflows/build-rpm.yml`);
-also manual `workflow_dispatch`.
+**Trigger:** `pull_request` against `master` that touches
+`packaging/debian/**` (or `packaging/rpm/**`),
+`packaging/verify-installed-package.py`, or the workflow file itself; also manual `workflow_dispatch`.
 
-Unlike `release.yaml`, these use the broad `v*` tag pattern, so pre-release
-tags build packages too (they are not published, only attached as
-artifacts). The `pull_request` path filter is deliberate: a source-only PR
-has no consumer for a `.deb` or `.rpm`, so those changes are covered by the
-repository's own tests instead.
+These workflows only verify that the packaging definition still builds and
+installs; they are not a release path. Packages published to the FlagOS
+repositories are built and uploaded by `flagos-ai/build-infra` from a pinned
+ref, so no tag triggers a build here. The `pull_request` path filter is
+deliberate: a source-only PR has no consumer for a `.deb` or `.rpm`, so
+those changes are covered by the repository's own tests instead.
 
-The DEB workflow builds its wheel and package in `ubuntu:22.04` containers;
-the RPM workflow uses a `fedora:43` builder by default. Each then installs
-its package into a clean `ubuntu:22.04` (`.deb`) or `fedora:43` (`.rpm`) image
-and runs `packaging/verify-installed-package.py`.
-That step exists because a package
+Each workflow builds its package with Docker Buildx
+(`packaging/debian/build-helpers/build-flaggems.sh` on `ubuntu:22.04`, or
+`packaging/rpm/build-flag-gems-rpm.sh` on Fedora 43), then smoke-tests the result by installing it into a clean `ubuntu:22.04`
+(`.deb`) or `fedora:43` (`.rpm`) image and running
+`packaging/verify-installed-package.py`. That step exists because a package
 can install cleanly and still be broken: a bare `Depends:`/`Requires:` can
 resolve to a too-old distro version, and a subpackage missing an
 `__init__.py` is silently dropped by `find_packages()`. Both only surface at
@@ -89,21 +90,10 @@ import time, long after `dpkg -l` or `rpm -q` reports success.
 Artifacts are uploaded as `flag-gems-amd64-packages` and
 `flag-gems-amd64-rpm-packages` (7-day retention).
 
-## `upload-nexus.yml` — upload release artifacts to Nexus
-
-**Trigger:** `push` of a `v*` tag; also manual `workflow_dispatch` with an
-optional `run_id` input (blank uses the latest successful run).
-
-A thin caller for the shared workflow at
-`flagos-ai/build-infra/.github/workflows/upload-nexus.yml@main`; the upload
-logic lives there. This exact file, with no per-repo edits, is placed in
-every FlagOS component repository, and org-level secrets reach it through
-`secrets: inherit`.
-
 ## Other operational workflows
 
-The manually dispatched tools — `probe-node.yaml`, `random-test.yaml`, and
-`review-stats.yaml` — are documented in
-[Scheduled and on-demand testing](/FlagGems/cicd/scheduled/).
-The comment-triggered `command.yaml` and `fix-sort.yaml` are documented in
-[Pull request checks](/FlagGems/cicd/pull-request/).
+The manually dispatched tools that do not touch releases — `probe-node.yaml`,
+`random-test.yaml`, `review-stats.yaml`, plus the comment-triggered
+`fix-sort.yaml` — are documented in
+[Scheduled and on-demand testing](scheduled.md), which owns
+everything you start by hand.

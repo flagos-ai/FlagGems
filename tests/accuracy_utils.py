@@ -15,19 +15,42 @@
 import importlib
 import itertools
 import random
+from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 
 import flag_gems
 
 from .conftest import QUICK_MODE, TO_CPU
+from .kernelgen_test_utils import fp8_is_supported as _fp8_compiles_on_device
 
 fp64_is_supported = flag_gems.runtime.device.support_fp64
 bf16_is_supported = flag_gems.runtime.device.support_bf16
 int64_is_supported = flag_gems.runtime.device.support_int64
 fp8_is_supported = flag_gems.runtime.device.support_fp8
 complex_is_supported = flag_gems.runtime.device.support_complex
+
+# The vendor flag says fp8 is advertised, not that the device can compile the
+# kernel: Triton's CUDA backend only lowers fp8e4nv pointers on sm89+, so the
+# shared KernelGen helper adds that arch check on NVIDIA and trusts the vendor
+# flag elsewhere. ``fp8_is_supported`` above stays the plain vendor bool that
+# other test files read directly.
+FP8_DTYPES = (
+    [torch.float8_e4m3fn, torch.float8_e5m2] if _fp8_compiles_on_device() else []
+)
+
+_SKIP_FP64 = pytest.mark.skipif(
+    not fp64_is_supported, reason="FP64 is not supported on this backend"
+)
+_SKIP_COMPLEX = pytest.mark.skipif(
+    not complex_is_supported, reason="Complex tensors are not supported on this backend"
+)
+_SKIP_CUDA_PROFILER_ON_NPU = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="CUDA profiler cannot measure NPU kernel launches",
+)
 
 
 def TestForwardOnly():
@@ -88,6 +111,15 @@ SPECIAL_SHAPES = (
     if QUICK_MODE
     else [(1,), (1024, 1024), (20, 320, 15), (16, 128, 64, 1280), (16, 7, 57, 32, 29)]
 )
+
+# Shapes that ``x.repeat(2, *[1] * (x.ndim - 1))[::2]`` can actually make
+# non-contiguous: a 0-dim tensor has no stride to perturb, and doubling then
+# striding a dim of size 1 collapses back to stride 1. Quick mode shrinks
+# POINTWISE_SHAPES to a single already-suitable entry, so the filtered list
+# stays non-empty there instead of skipping the whole test function.
+POINTWISE_NONCONTIG_SHAPES = [
+    s for s in POINTWISE_SHAPES if s and all(d != 1 for d in s)
+] or [(2, 19, 7)]
 
 FP8_QUANT_SHAPES = {
     "DTYPES": [torch.bfloat16],
@@ -271,12 +303,21 @@ FLOAT_DTYPES = (
 ALL_FLOAT_DTYPES = FLOAT_DTYPES + [torch.float64] if fp64_is_supported else FLOAT_DTYPES
 INT_DTYPES = [torch.int32] if QUICK_MODE else [torch.int16, torch.int32]
 ALL_INT_DTYPES = INT_DTYPES + [torch.int64] if int64_is_supported else INT_DTYPES
+# Sub-32-bit integer dtypes. ATen implements the math/bitwise pointwise ops for
+# these on CPU and CUDA, so operators that accept integer inputs must cover them
+# explicitly; the 16/32/64-bit list above misses both.
+SMALL_INT_DTYPES = [torch.int8, torch.uint8]
 BOOL_TYPES = [torch.bool]
 COMPLEX_DTYPES = (
     ([torch.complex64] if QUICK_MODE else [torch.complex32, torch.complex64])
     if complex_is_supported
     else []
 )
+
+# Low-precision dtypes: int8/uint8 are always available; float8 only where the
+# device exposes it (see FP8_DTYPES at the top of this module, arch-gated via
+# kernelgen_test_utils.fp8_is_supported).
+BYTE_DTYPES = [torch.int8, torch.uint8]
 
 SCALARS = [0.001, -0.999, 100.001, -111.999]
 STACK_DIM_LIST = [-1, 0] if QUICK_MODE else [-2, -1, 0, 1]
@@ -288,6 +329,111 @@ GLU_SHAPES = (
     if QUICK_MODE
     else [(2,), (128, 256), (20, 32, 16), (16, 128, 64, 60), (16, 7, 57, 32, 30)]
 )
+
+
+def randint_in_range(shape, dtype, low=-0x7FFF, high=0x7FFF):
+    """Build an integer tensor on CPU, clamped to the dtype's own value range.
+
+    torch.randint rejects bounds outside the target dtype, so the default
+    signed 16-bit window has to shrink for uint8, whose range starts at 0.
+    """
+    if dtype is torch.uint8:
+        low, high = max(low, 0), min(high, 0xFF)
+    elif dtype is torch.int8:
+        low, high = max(low, -0x80), min(high, 0x7F)
+    return torch.randint(low, high, shape, dtype=dtype, device="cpu")
+
+
+# The five standard value ranges for accuracy sweeps. Two-element tuples are
+# inclusive/exclusive like torch.randint; the "dtype_max"/"dtype_min" strings
+# split the dtype's range at zero so signed and unsigned types both stay valid.
+VALUE_RANGES = [
+    (-1, 1),
+    (0, 1),
+    (-1, 0),
+    ("dtype_max",),  # [0, dtype_max]
+    ("dtype_min",),  # [dtype_min, 0)
+]
+
+
+def make_range_input(shape, dtype, value_range):
+    """Build an input on the active device inside the requested value range.
+
+    Supports the five VALUE_RANGES entries for float, int and fp8 dtypes.
+    Float values are drawn in float64 and biased away from the exact range
+    endpoints so fp16 does not overflow to inf; fp8 values are drawn in fp32
+    the same way and encoded afterwards. Integer ranges are clamped to the
+    dtype's own bounds, so ("dtype_max",) covers [0, dtype_max] for both
+    signed and unsigned types.
+    """
+    if dtype in BOOL_TYPES:
+        return torch.randint(0, 2, shape, dtype=dtype, device="cpu").to(
+            flag_gems.device
+        )
+
+    if dtype.is_floating_point:
+        info = torch.finfo(dtype)
+        lo, hi = info.min, info.max
+    else:
+        info = torch.iinfo(dtype)
+        lo, hi = int(info.min), int(info.max)
+
+    if len(value_range) == 2:
+        low, high = value_range
+        low, high = max(low, lo), min(high, hi)
+    elif value_range[0] == "dtype_max":
+        low, high = max(0, lo), hi
+    else:  # "dtype_min": [dtype_min, 0)
+        low, high = lo, max(0, lo) + 1
+
+    if low >= high:
+        high = low + 1
+
+    if dtype.is_floating_point:
+        span = torch.empty(shape, dtype=torch.float64, device="cpu").uniform_()
+        vals = (low + span * (high - low)).to(dtype)
+        return vals.to(flag_gems.device)
+    return torch.randint(low, high, shape, dtype=dtype, device="cpu").to(
+        flag_gems.device
+    )
+
+
+def promoted_float_dtype(dtype, op):
+    """Return the dtype ATen produces for a float-valued op applied to `dtype`.
+
+    Integer inputs are promoted to the default float dtype; float inputs keep
+    their own dtype. Querying the real op rather than hard-coding float32 keeps
+    the expectation correct when the process default dtype is not float32.
+    """
+    if dtype.is_floating_point or dtype.is_complex:
+        return dtype
+    probe = torch.zeros(1, dtype=dtype)
+    op_name = {
+        "acosh": torch.acosh,
+        "asin": torch.asin,
+        "atanh": torch.atanh,
+        "atan2": lambda t: torch.atan2(t, t),
+        "arctan2": lambda t: torch.arctan2(t, t),
+    }[op]
+    return op_name(probe).dtype
+
+
+def make_reduction_input(shape, dtype):
+    """Build a reduction input on the active device for float, int or bool dtype.
+
+    GPU random init has no integer or bool implementation, so those are built on
+    CPU and moved over; the values are dense enough that a reduction over any
+    dimension still sees several distinct inputs.
+    """
+    if dtype in BOOL_TYPES:
+        return torch.randint(0, 2, shape, dtype=torch.bool, device="cpu").to(
+            flag_gems.device
+        )
+    if dtype.is_complex:
+        return torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    if dtype.is_floating_point:
+        return torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    return randint_in_range(shape, dtype).to(flag_gems.device)
 
 
 def to_reference(inp, upcast=False):
@@ -344,10 +490,31 @@ def ref_div_rounding(a, b, rounding_mode):
     return ref
 
 
+def ref_fmod(a, b):
+    # Kunlunxin eager fmod is not exact on lanes whose quotient is within one
+    # ulp of an integer: it returns ~0 there instead of the correct remainder
+    # (~|y|), so the reference is computed in float64 on CPU there. The kernel
+    # follows the exact remainder, which is what this reference produces.
+    # Other backends keep the on-device reference (their eager implementation
+    # matches it).
+    if flag_gems.vendor_name != "kunlunxin":
+        return torch.fmod(a, b)
+    a_cpu = a.cpu().to(torch.float64) if isinstance(a, torch.Tensor) else a
+    b_cpu = b.cpu().to(torch.float64) if isinstance(b, torch.Tensor) else b
+    ref = torch.fmod(a_cpu, b_cpu)
+    if not TO_CPU:
+        # assert_close casts the reference to the result dtype anyway; casting
+        # here lets the reference travel back to a device without fp64 support.
+        ref = ref.to(a.dtype).to(a.device)
+    return ref
+
+
 def to_cpu(res, ref):
-    if TO_CPU and isinstance(res, torch.Tensor) and isinstance(ref, torch.Tensor):
-        res = res.to("cpu")
-        assert ref.device == torch.device("cpu")
+    # Compare on the CPU whenever the reference is there (e.g. a CPU-only
+    # eager op on a backend without fp64); the result tensor follows it.
+    if isinstance(res, torch.Tensor) and isinstance(ref, torch.Tensor):
+        if TO_CPU or ref.device.type == "cpu":
+            res = res.to("cpu")
     return res
 
 
@@ -383,30 +550,64 @@ def init_seed(seed):
         torch.cuda.manual_seed_all(seed)
 
 
-def gems_log_prefix(fn):
-    """Derive the expected log prefix from the resolved function module.
+def _vendor_arch_names():
+    """Return the arch directory names of the current vendor backend.
 
-    The generic implementation logs with the ``"GEMS"`` prefix, while
-    vendor-specific overrides log with ``"GEMS_<VENDOR>"``. Detect the
-    ``_<vendor>`` path component so this works for both short imported module
-    names and fully qualified backend module names.
+    ``BackendArchEvent`` treats every sub-directory of ``_<vendor>`` other than
+    ``ops``/``fused`` and private ones as an arch (e.g. ``hopper``, ``gcu300``).
+    """
+    backend_dir = Path(flag_gems.__file__).parent / "runtime" / "backend"
+    vendor_dir = backend_dir / f"_{flag_gems.vendor_name}"
+    if not vendor_dir.is_dir():
+        return set()
+    excluded = ("ops", "deprecated")
+    return {
+        p.name
+        for p in vendor_dir.iterdir()
+        if p.is_dir() and p.name not in excluded and not p.name.startswith("_")
+    }
+
+
+def gems_log_prefix(fn):
+    """Return the expected log prefix for an operator implementation.
+
+    Three module naming conventions exist across backends:
+
+    1. Generic ops: ``flag_gems.ops.<op>`` -> prefix ``GEMS``
+    2. Vendor override loaded via ``import_vendor_extra_lib``:
+       ``_<vendor>.ops.<op>``, or a fully qualified
+       ``flag_gems.runtime.backend._<vendor>.ops.<op>``.
+    3. Arch-specific ops loaded by ``BackendArchEvent`` via ``sys.path``
+       injection: ``<arch>.ops.<op>`` with a bare arch name such as ``gcu300``,
+       ``hopper``, ``rdna4``, or ``tx81``, outside the ``flag_gems.*`` namespace.
+
+    Vendor-level modules map to ``GEMS_<VENDOR>``. Arch-specific modules carry
+    the arch segment as a suffix so the hardware target is visible in the log:
+    ``_enflame/gcu400/ops`` -> ``GEMS_ENFLAME_GCU400`` and
+    ``_enflame/gcu300/ops`` -> ``GEMS_ENFLAME_GCU300``. Segments are matched on
+    whole path segments, so a module that merely shares a prefix with the
+    vendor or arch name (e.g. ``_<vendor>_extra``) stays ``GEMS``.
     """
     module_parts = fn.__module__.split(".")
-    if f"_{flag_gems.vendor_name}" in module_parts:
-        return f"GEMS_{flag_gems.vendor_name.upper()}"
+    vendor = flag_gems.vendor_name
+    vendor_prefix = f"GEMS_{vendor.upper()}"
+    arch_names = _vendor_arch_names()
+    if f"_{vendor}" in module_parts or module_parts[0] in arch_names:
+        if "deprecated" not in module_parts:
+            for part in module_parts:
+                if part in arch_names:
+                    return f"{vendor_prefix}_{part.upper()}"
+        return vendor_prefix
     return "GEMS"
 
 
 def gems_log_logger(fn):
-    """Return the module-based logger name for normalized implementations.
+    """Return the logger name used by an operator implementation.
 
-    With ``logging.getLogger(__name__)``, the logger name is the resolved
-    function's module: ``flag_gems.ops.<operator>``
+    Operator modules log with ``logging.getLogger(__name__)``, so the logger
+    name is just the resolved function's module: ``flag_gems.ops.<operator>``
     for the generic implementation, or the vendor module's own dotted path
     (e.g. ``_kunlunxin.ops.<operator>``) for vendor overrides, since backend
     packages are imported under their short name.
-
-    Legacy explicit logger aliases must be migrated with their capture sites
-    before adopting this helper; it does not inspect those aliases.
     """
     return fn.__module__

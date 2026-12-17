@@ -129,6 +129,8 @@ def argmax(inp, dim=None, keepdim=False, *, dtype=None):
                 block_size,
             )
             argmax_kernel_2[(1, 1, 1)](mid_value, mid_index, out, mid_size, block_mid)
+        if keepdim:
+            out = out.reshape([1] * inp.ndim)
         return out
     else:
         assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"

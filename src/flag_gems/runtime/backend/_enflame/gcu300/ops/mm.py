@@ -52,6 +52,10 @@ def mm_kernel(
     GROUP_M: tl.constexpr,
     SPLIT_K: tl.constexpr,
     EVEN_K: tl.constexpr,
+    # Vendor-level heuristics ("mm" in heuristics_config_utils.py) inject
+    # K_BLOCKS for gcu400's unrolled-K workaround; gcu300 keeps the dynamic
+    # K loop, so the parameter is accepted here but unused.
+    K_BLOCKS: tl.constexpr,
     MAX_GRID_DIM: tl.constexpr,
     num_warps: tl.constexpr,
 ):
@@ -119,7 +123,7 @@ def get_higher_dtype(a, b):
 
 
 def mm(a, b):
-    logger.debug("GEMS_ENFLAME MM")
+    logger.debug("GEMS_ENFLAME_GCU300 MM")
     device = a.device
     # handle non-contiguous inputs if necessary
     if a.stride(0) > 1 and a.stride(1) > 1:
@@ -164,7 +168,7 @@ def mm(a, b):
 
 def router_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """bf16 x bf16 -> fp32 GEMM for MoE router gate. weight shape: (N, K)."""
-    logger.debug("GEMS_ENFLAME ROUTER_GEMM")
+    logger.debug("GEMS_ENFLAME_GCU300 ROUTER_GEMM")
     if x.stride(0) > 1 and x.stride(1) > 1:
         x = x.contiguous()
     M, K = x.shape
@@ -201,7 +205,7 @@ def router_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
 
 
 def mm_out(a, b, *, out):
-    logger.debug("GEMS_ENFLAME MM_OUT")
+    logger.debug("GEMS_ENFLAME_GCU300 MM_OUT")
     # handle non-contiguous inputs if necessary
     if a.stride(0) > 1 and a.stride(1) > 1:
         a = a.contiguous()

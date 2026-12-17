@@ -47,8 +47,7 @@ def test_accuracy_masked_scatter(shape, dtype, threshold):
     ref_mask = utils.to_reference(mask)
     ref_src = utils.to_reference(src)
     ref_out = torch.masked_scatter(ref_inp, ref_mask, ref_src)
-    with flag_gems.use_gems():
-        res_out = torch.masked_scatter(inp, mask, src)
+    res_out = flag_gems.masked_scatter(inp, mask, src)
 
     utils.gems_assert_equal(res_out, ref_out)
 
@@ -66,7 +65,114 @@ def test_accuracy_masked_scatter_(shape, dtype, threshold):
     ref_mask = utils.to_reference(mask)
     ref_src = utils.to_reference(src)
     ref_inp.masked_scatter_(ref_mask, ref_src)
-    with flag_gems.use_gems():
-        inp.masked_scatter_(mask, src)
+    flag_gems.masked_scatter_(inp, mask, src)
 
     utils.gems_assert_equal(inp, ref_inp)
+
+
+# Zero-element inputs have nothing to scatter and must return without building a
+# kernel: ``triton.next_power_of_2(0)`` is 0, so the single-pass block size used
+# to become ``tl.arange(0, 0)``, which fails to compile. The mask is all-False
+# and the source empty; ``((0, 8), (1, 8))`` also covers mask broadcasting.
+EMPTY_CASES = [
+    ((0,), (0,)),
+    ((0, 8), (0, 8)),
+    ((2, 0, 8), (2, 0, 8)),
+    ((0, 8), (1, 8)),
+]
+
+
+@pytest.mark.masked_scatter
+@pytest.mark.parametrize("shape, mask_shape", EMPTY_CASES)
+def test_accuracy_masked_scatter_empty(shape, mask_shape):
+    inp = torch.empty(shape, dtype=torch.float32, device=flag_gems.device)
+    mask = torch.zeros(mask_shape, dtype=torch.bool, device=flag_gems.device)
+    src = torch.empty((0,), dtype=torch.float32, device=flag_gems.device)
+
+    ref_out = torch.masked_scatter(
+        utils.to_reference(inp), utils.to_reference(mask), utils.to_reference(src)
+    )
+    res_out = flag_gems.masked_scatter(inp, mask, src)
+
+    utils.gems_assert_equal(res_out, ref_out)
+    assert res_out.shape == inp.shape
+
+
+@pytest.mark.masked_scatter_
+@pytest.mark.parametrize("shape, mask_shape", EMPTY_CASES)
+def test_accuracy_masked_scatter_empty_(shape, mask_shape):
+    inp = torch.empty(shape, dtype=torch.float32, device=flag_gems.device)
+    mask = torch.zeros(mask_shape, dtype=torch.bool, device=flag_gems.device)
+    src = torch.empty((0,), dtype=torch.float32, device=flag_gems.device)
+
+    ref_inp = utils.to_reference(inp)
+    ref_mask = utils.to_reference(mask)
+    ref_src = utils.to_reference(src)
+    ref_inp.masked_scatter_(ref_mask, ref_src)
+    flag_gems.masked_scatter_(inp, mask, src)
+
+    utils.gems_assert_equal(inp, ref_inp)
+
+
+# --- Ascend non-contiguous in-place destination regression (Issue #11885) ---
+_ASCEND_ONLY = pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend",
+    reason="Ascend-specific non-contiguous masked_scatter_ regression (Issue #11885)",
+)
+
+
+@pytest.mark.masked_scatter_
+@_ASCEND_ONLY
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_accuracy_masked_scatter_non_contiguous_(dtype):
+    # Issue #11885 minimal repro: sliced strided view base[:, ::2]
+    base = torch.zeros((2, 4), dtype=dtype, device=flag_gems.device)
+    ref_base = utils.to_reference(base.clone())
+    mask = torch.tensor([[True, False], [False, True]], device=flag_gems.device)
+    src = torch.tensor([1.0, 2.0], dtype=dtype, device=flag_gems.device)
+
+    view = base[:, ::2]
+    assert not view.is_contiguous()
+    ref_base[:, ::2].masked_scatter_(utils.to_reference(mask), utils.to_reference(src))
+    flag_gems.masked_scatter_(view, mask, src)
+    utils.gems_assert_equal(base, ref_base)
+
+    # Sliced strided view with non-zero storage_offset: base[:, 1::2]
+    base_off = torch.zeros((2, 4), dtype=dtype, device=flag_gems.device)
+    ref_base_off = utils.to_reference(base_off.clone())
+    ref_base_off[:, 1::2].masked_scatter_(
+        utils.to_reference(mask), utils.to_reference(src)
+    )
+    flag_gems.masked_scatter_(base_off[:, 1::2], mask, src)
+    utils.gems_assert_equal(base_off, ref_base_off)
+
+    # Transposed view with N > 4096 multi-block path.
+    large_base = torch.randn((128, 64), dtype=dtype, device=flag_gems.device)
+    ref_large_base = utils.to_reference(large_base.clone())
+    large_view = large_base.t()
+    assert not large_view.is_contiguous()
+    large_mask = (
+        torch.randn((64, 128), dtype=torch.float32, device=flag_gems.device) < 0.4
+    )
+    large_src = torch.randn(
+        (int(large_mask.sum().item()),), dtype=dtype, device=flag_gems.device
+    )
+
+    ref_large_base.t().masked_scatter_(
+        utils.to_reference(large_mask), utils.to_reference(large_src)
+    )
+    flag_gems.masked_scatter_(large_view, large_mask, large_src)
+    utils.gems_assert_equal(large_base, ref_large_base)
+
+
+@pytest.mark.masked_scatter_
+@_ASCEND_ONLY
+def test_accuracy_masked_scatter_non_contiguous_empty_():
+    base = torch.zeros((0, 4), dtype=torch.float32, device=flag_gems.device)
+    ref_base = utils.to_reference(base.clone())
+    mask = torch.zeros((0, 2), dtype=torch.bool, device=flag_gems.device)
+    src = torch.empty((0,), dtype=torch.float32, device=flag_gems.device)
+
+    ref_base[:, ::2].masked_scatter_(utils.to_reference(mask), utils.to_reference(src))
+    flag_gems.masked_scatter_(base[:, ::2], mask, src)
+    utils.gems_assert_equal(base, ref_base)

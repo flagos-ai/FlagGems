@@ -5,7 +5,7 @@ import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic
 
-logger = logging.getLogger("flag_gems." + __name__)
+logger = logging.getLogger(__name__)
 
 
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
@@ -21,5 +21,5 @@ def arccosh_func(x):
 
 
 def arccosh_(A):
-    logger.debug("ILUVATAR GEMS ARCCOSH_")
+    logger.debug("GEMS_ILUVATAR ARCCOSH_")
     return arccosh_func(A, out0=A)

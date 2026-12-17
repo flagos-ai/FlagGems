@@ -4,14 +4,15 @@ import logging
 import torch
 import triton
 import triton.language as tl
-import triton.language.extra.libdevice as libdevice
+
+from flag_gems.utils import tl_extra_shim
 
 logger = logging.getLogger(__name__)
 
 
 @triton.jit
 def _ctz(x):
-    return libdevice.ffs(x) - 1
+    return tl_extra_shim.ffs(x) - 1
 
 
 @triton.jit
@@ -100,7 +101,7 @@ def lcm_kernel_i64(x_ptr, y_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):
 
 
 def _kernel_meta(dtype):
-    if dtype in (torch.int8, torch.int16, torch.int32):
+    if dtype in (torch.int8, torch.uint8, torch.int16, torch.int32):
         return lcm_kernel_i32, 512, 4
     if dtype == torch.int64:
         return lcm_kernel_i64, 256, 4

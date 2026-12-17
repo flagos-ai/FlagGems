@@ -108,6 +108,9 @@ def ctc_loss_build_inputs_fn(plan, dtype, device):
 
 
 class CtcLossBenchmark(base.GenericBenchmark):
+    # T, N, C, S includes the maximum target length. The log-probability
+    # tensor has only T * N * C elements, so multiplying all four overcounts.
+    MAX_BACKWARD_ELEMENTS = None
     DEFAULT_SHAPES = [
         (64, 4, 32, 16),
         (256, 16, 64, 48),
