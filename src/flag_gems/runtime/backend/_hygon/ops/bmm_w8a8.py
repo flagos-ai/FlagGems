@@ -329,19 +329,167 @@ def bmm_channel_int8_kernel(
         )
 
 
+@libentry()
+@triton.jit
+def bmm_channel_int8_persist_swap_kernel(
+    W,
+    A,
+    WS,
+    AS,
+    O,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    NUM_CTAS: tl.constexpr,
+    ALIGNED_M: tl.constexpr,
+    ALIGNED_N: tl.constexpr,
+    ROW_OFF: tl.constexpr,
+):
+    # Persistent 160-CTA (2 CTAs/CU on 80-CU BW1000) N-pinned swapped GEMM for
+    # batch=1 narrow-N shapes keeps 4 MiB weights L2-resident across M tiles
+    # and removes wave-boundary stalls while keeping VGPRs <= 198 (32 KiB LDS).
+    pid = tl.program_id(0)
+    nm: tl.constexpr = triton.cdiv(M, 128)
+    nn: tl.constexpr = triton.cdiv(N, 128)
+    total_tiles: tl.constexpr = nm * nn
+    rk = tl.max_contiguous(tl.multiple_of(tl.arange(0, 128), 128), 128)
+
+    tile_id = pid
+    while tile_id < total_tiles:
+        pn = tile_id % nn
+        pm = tile_id // nn
+        rn = pn * 128 + tl.arange(0, 128)
+        rm = pm * 128 + tl.arange(0, 128)
+        am = (
+            tl.max_contiguous(tl.multiple_of(rn, 128), 128)
+            if ALIGNED_N
+            else tl.where(rn < N, rn, 0)
+        )
+        bn = (
+            tl.max_contiguous(tl.multiple_of(rm, 128), 128)
+            if ALIGNED_M
+            else tl.where(rm < M, rm, 0)
+        ) + ROW_OFF
+        pw = W + am[:, None].to(tl.int64) * K + rk[None, :]
+        pa = A + bn[None, :].to(tl.int64) * K + rk[:, None]
+        acc = tl.zeros((128, 128), dtype=tl.int32)
+        for _ in tl.range(0, K // 128, num_stages=2):
+            w = tl.load(pw)
+            a = tl.load(pa)
+            acc = tl.dot(w, a, acc, out_dtype=tl.int32)
+            pw += 128
+            pa += 128
+
+        rm_g = rm + ROW_OFF
+        w_scale = (
+            tl.load(WS + rn) if ALIGNED_N else tl.load(WS + rn, rn < N, other=0.0)
+        )
+        a_scale = (
+            tl.load(AS + rm_g) if ALIGNED_M else tl.load(AS + rm_g, rm < M, other=0.0)
+        )
+        val = (acc.to(tl.float32) * a_scale[None, :] * w_scale[:, None]).to(
+            O.dtype.element_ty
+        )
+        rn_h = tl.max_contiguous(tl.multiple_of(rn, 128), 128) if ALIGNED_N else rn
+        if ALIGNED_M and ALIGNED_N:
+            tl.store(O + rm_g[None, :].to(tl.int64) * N + rn_h[:, None], val)
+        else:
+            tl.store(
+                O + rm_g[None, :].to(tl.int64) * N + rn[:, None],
+                val,
+                (rn[:, None] < N) & (rm[None, :] < M),
+            )
+        tile_id += NUM_CTAS
+
+
+@libentry()
+@triton.jit
+def bmm_channel_int8_swap_kernel(
+    W,
+    A,
+    WS,
+    AS,
+    O,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    GROUP_M: tl.constexpr,
+    ALIGNED_M: tl.constexpr,
+    ALIGNED_N: tl.constexpr,
+    ROW_OFF: tl.constexpr,
+):
+    # Swapped 128x128x128 batch=1 kernel with zero-cost INT32 accumulator
+    # transpose aligns MFMA output fragments horizontally along N for vectorized
+    # stores on short-K wide-N shapes (e.g. 16384x7168x1024, 14429x7168x1024).
+    pid = tl.program_id(0)
+    nm: tl.constexpr = triton.cdiv(M, 128)
+    nn: tl.constexpr = triton.cdiv(N, 128)
+    group = pid // (GROUP_M * nn)
+    first_m = group * GROUP_M
+    size_m = tl.minimum(nm - first_m, GROUP_M)
+    local = pid % (GROUP_M * nn)
+    pm = first_m + local % size_m
+    pn = local // size_m
+
+    rn = pn * 128 + tl.arange(0, 128)
+    rm = pm * 128 + tl.arange(0, 128)
+    rk = tl.max_contiguous(tl.multiple_of(tl.arange(0, 128), 128), 128)
+    am = (
+        tl.max_contiguous(tl.multiple_of(rn, 128), 128)
+        if ALIGNED_N
+        else tl.where(rn < N, rn, 0)
+    )
+    bn = (
+        tl.max_contiguous(tl.multiple_of(rm, 128), 128)
+        if ALIGNED_M
+        else tl.where(rm < M, rm, 0)
+    ) + ROW_OFF
+    pw = W + am[:, None].to(tl.int64) * K + rk[None, :]
+    pa = A + bn[None, :].to(tl.int64) * K + rk[:, None]
+    acc = tl.zeros((128, 128), dtype=tl.int32)
+    for _ in tl.range(0, K // 128, num_stages=2):
+        w = tl.load(pw)
+        a = tl.load(pa)
+        acc = tl.dot(w, a, acc, out_dtype=tl.int32)
+        pw += 128
+        pa += 128
+
+    acc_t = tl.trans(acc)
+    rm_g = rm + ROW_OFF
+    a_scale = (
+        tl.load(AS + rm_g) if ALIGNED_M else tl.load(AS + rm_g, rm < M, other=0.0)
+    )
+    w_scale = (
+        tl.load(WS + rn) if ALIGNED_N else tl.load(WS + rn, rn < N, other=0.0)
+    )
+    val = (acc_t.to(tl.float32) * a_scale[:, None] * w_scale[None, :]).to(
+        O.dtype.element_ty
+    )
+    rn_h = tl.max_contiguous(tl.multiple_of(rn, 128), 128) if ALIGNED_N else rn
+    if ALIGNED_M and ALIGNED_N:
+        tl.store(O + rm_g[:, None].to(tl.int64) * N + rn_h[None, :], val)
+    else:
+        tl.store(
+            O + rm_g[:, None].to(tl.int64) * N + rn[None, :],
+            val,
+            (rm[:, None] < M) & (rn[None, :] < N),
+        )
+
+
 def _select_splitk_config(batch: int, rows: int, columns: int, reduction: int):
     """Return (BM, BN, BK, split_k, warps, stages, group_m, dual, kpack, pingpong)."""
     if reduction < 256:
         return None
-    if columns == 1024 and reduction == 4096 and batch == 1 and rows <= 352:
-        # BK=256 with 4 warps and single accumulator stays <= 32 KiB LDS so two
-        # CTAs share each CU in block ping-pong while halving K-loop barriers.
+    if columns == 1024 and reduction == 4096 and batch == 1 and rows <= 368:
+        # BK=256/512 with 4 warps and single accumulator stays <= 32 KiB LDS so
+        # two CTAs share each CU in block ping-pong while minimizing K barriers.
         if rows <= 16:
             return (16, 64, 256, 8, 4, 2, 1, True, 2, True)
-        if rows <= 48:
+        if rows <= 32:
             return (32, 32, 256, 4, 4, 2, 1, False, 2, True)
         if rows <= 64:
-            return (32, 64, 256, 4, 4, 2, 1, False, 2, True)
+            # 32x32x512 sk=2 maps M=40..64 to 128 CTAs (0.80 wave) in 4 K-iters.
+            return (32, 32, 512, 2, 4, 2, 1, False, 2, True)
         if rows <= 128:
             return (64, 64, 256, 4, 4, 2, 1, False, 2, True)
         if rows <= 192:
@@ -371,8 +519,8 @@ def _select_large_config(batch: int, rows: int, columns: int, reduction: int):
             return (64, 64, 256, 4, 2, 4, 2, True)
         if batch == 1 and 3500 <= rows <= 5120:
             # 256x128x64 fits in 24 KiB LDS (2 CTAs/CU ping-pong) and maps
-            # M=3805..4100 into a single 120..136-CTA wave on 80-CU BW1000.
-            return (256, 128, 64, 4, 2, 8, 2, True)
+            # M=4100 into a single 136-CTA wave on 80-CU BW1000 with group_m=4.
+            return (256, 128, 64, 4, 2, 4, 2, True)
         if batch == 1 and rows < 1536:
             return (64, 128, 128, 4, 2, 8, 2, True)
         return (128, 128, 128, 4, 2, 8, 2, True)
@@ -389,6 +537,72 @@ def _select_large_config(batch: int, rows: int, columns: int, reduction: int):
     if reduction >= 1024 and columns >= 512:
         return (128, 128, 128, 4, 2, 8, 2, True)
     return (64, 64, default_bk, 4, 2, 4, kp, use_pp)
+
+
+def _launch_persist_swap_gemm(
+    activation: torch.Tensor,
+    weight: torch.Tensor,
+    activation_scale: torch.Tensor,
+    weight_scale: torch.Tensor,
+    out: torch.Tensor,
+    rows: int,
+    columns: int,
+    reduction: int,
+    row_off: int,
+) -> None:
+    with _block_pingpong_scope(True):
+        bmm_channel_int8_persist_swap_kernel[(160,)](
+            weight,
+            activation,
+            weight_scale,
+            activation_scale,
+            out,
+            rows,
+            columns,
+            reduction,
+            160,
+            rows % 128 == 0,
+            columns % 128 == 0,
+            row_off,
+            num_warps=4,
+            num_stages=2,
+            kpack=2,
+            enable_fp_fusion=False,
+        )
+
+
+def _launch_swap_gemm(
+    activation: torch.Tensor,
+    weight: torch.Tensor,
+    activation_scale: torch.Tensor,
+    weight_scale: torch.Tensor,
+    out: torch.Tensor,
+    rows: int,
+    columns: int,
+    reduction: int,
+    group_m: int,
+    row_off: int,
+) -> None:
+    tiles = triton.cdiv(rows, 128) * triton.cdiv(columns, 128)
+    with _block_pingpong_scope(True):
+        bmm_channel_int8_swap_kernel[(tiles,)](
+            weight,
+            activation,
+            weight_scale,
+            activation_scale,
+            out,
+            rows,
+            columns,
+            reduction,
+            group_m,
+            rows % 128 == 0,
+            columns % 128 == 0,
+            row_off,
+            num_warps=4,
+            num_stages=2,
+            kpack=2,
+            enable_fp_fusion=False,
+        )
 
 
 def _launch_channel_gemm(
@@ -572,28 +786,41 @@ def _dispatch_hygon_bmm(
         and wave_rows >= 5120
         and 0 < tail_rows <= 512
     ):
-        _launch_channel_gemm(
-            activation,
-            weight,
-            activation_scale,
-            weight_scale,
-            out,
-            1,
-            wave_rows,
-            columns,
-            reduction,
-            128,
-            128,
-            128,
-            4,
-            2,
-            8,
-            2,
-            True,
-            0,
-            rows,
-            use_int64,
-        )
+        if reduction % 128 == 0:
+            _launch_persist_swap_gemm(
+                activation,
+                weight,
+                activation_scale,
+                weight_scale,
+                out,
+                wave_rows,
+                columns,
+                reduction,
+                0,
+            )
+        else:
+            _launch_channel_gemm(
+                activation,
+                weight,
+                activation_scale,
+                weight_scale,
+                out,
+                1,
+                wave_rows,
+                columns,
+                reduction,
+                128,
+                128,
+                128,
+                4,
+                2,
+                8,
+                2,
+                True,
+                0,
+                rows,
+                use_int64,
+            )
         _launch_splitk_gemm(
             activation,
             weight,
@@ -618,6 +845,77 @@ def _dispatch_hygon_bmm(
             rows,
             use_int64,
         )
+        return out
+
+    # Persistent 160-CTA N-pinned swapped GEMM keeps 4 MiB narrow-N weights
+    # L2-resident across M tiles on large N=1024 shapes (e.g. 3805, 16384).
+    if (
+        batch == 1
+        and columns == 1024
+        and reduction >= 4096
+        and reduction % 128 == 0
+        and (rows >= 15360 or 3500 <= rows <= 3968)
+    ):
+        _launch_persist_swap_gemm(
+            activation,
+            weight,
+            activation_scale,
+            weight_scale,
+            out,
+            rows,
+            columns,
+            reduction,
+            0,
+        )
+        return out
+
+    # Short-K wide-N shapes (e.g. 16384x7168x1024, 14429x7168x1024) are
+    # epilogue-bandwidth heavy; swapped 128x128x128 with INT32 MFMA transpose
+    # emits vectorized horizontal stores, splitting unaligned M into an aligned
+    # main body plus a small tail so the main kernel avoids predicated stores.
+    if (
+        batch == 1
+        and rows >= 8192
+        and columns >= 4096
+        and reduction == 1024
+    ):
+        main_rows_wide = (rows // 128) * 128
+        rem_rows_wide = rows - main_rows_wide
+        _launch_swap_gemm(
+            activation,
+            weight,
+            activation_scale,
+            weight_scale,
+            out,
+            main_rows_wide,
+            columns,
+            reduction,
+            8,
+            0,
+        )
+        if rem_rows_wide > 0:
+            _launch_channel_gemm(
+                activation,
+                weight,
+                activation_scale,
+                weight_scale,
+                out,
+                1,
+                rem_rows_wide,
+                columns,
+                reduction,
+                64,
+                128,
+                128,
+                4,
+                2,
+                4,
+                2,
+                True,
+                main_rows_wide,
+                rows,
+                use_int64,
+            )
         return out
 
     # Wave-aligned Split-Wave for wide-N large-K shapes whose unaligned row
