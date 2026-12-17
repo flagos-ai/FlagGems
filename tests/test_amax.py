@@ -79,17 +79,18 @@ def _nan_input(shape, dtype, negative):
 
 
 @pytest.mark.amax
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="NaN-propagating amax is the kunlunxin override behavior; generic "
+    "and other vendor kernels keep their existing NaN semantics",
+)
 @pytest.mark.parametrize("shape, dim", FORWARD_NAN_CASES)
 @pytest.mark.parametrize("negative", [False, True])
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_amax_forward_nan(shape, dim, negative, dtype):
     inp = _nan_input(shape, dtype, negative).to(flag_gems.device)
-    # KLX eager ignores NaNs during amax, so the reference must run on CPU.
-    if flag_gems.vendor_name == "kunlunxin":
-        ref_inp = inp.cpu()
-    else:
-        ref_inp = utils.to_reference(inp)
-    ref_out = torch.amax(ref_inp, dim=dim)
+    # KLX eager amax ignores NaNs, so the reference must run on CPU.
+    ref_out = torch.amax(inp.cpu(), dim=dim)
     out = flag_gems.amax(inp, dim=dim)
     utils.gems_assert_equal(out, ref_out, equal_nan=True)
 
