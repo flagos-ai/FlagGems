@@ -17,6 +17,7 @@ import pytest
 import torch
 
 import flag_gems
+from flag_gems.runtime import torch_device_fn
 
 from . import accuracy_utils as utils
 
@@ -161,9 +162,13 @@ def test_triu_backward_plan_uses_queried_sm_count():
     import sys
 
     tb = sys.modules["flag_gems.ops.triu_backward"]
-    real_sm = torch.cuda.get_device_properties(0).multi_processor_count
+    device = torch.empty(0, device=flag_gems.device).device
+    try:
+        real_sm = torch_device_fn.get_device_properties(device).multi_processor_count
+    except (AttributeError, NotImplementedError, RuntimeError, TypeError):
+        pytest.skip("Device does not expose a multiprocessor count")
 
-    assert tb._num_sm(torch.device("cuda", 0)) == real_sm
+    assert tb._num_sm(device) == real_sm
     # The plan has to react to the count: a small device needs more rows per
     # program to stay a few waves wide, a huge one needs fewer.
     tiny = tb._plan(1 << 20, 1024, 1024, 1)
@@ -311,3 +316,19 @@ def test_triu_backward_large_row_block_launch(shape, diagonal):
     ref_grad = utils.to_reference(grad)
     res_grad = flag_gems.triu_backward(grad, None, diagonal)
     utils.gems_assert_close(res_grad, torch.triu(ref_grad, diagonal), torch.float32)
+
+
+@pytest.mark.triu_backward
+def test_triu_backward_wide_noncontiguous_launch(monkeypatch):
+    """Launch more than 65535 column blocks with a partial last block."""
+    import sys
+
+    tb = sys.modules["flag_gems.ops.triu_backward"]
+    # Use small tiles to exercise the grid limit with only a few MiB of data.
+    block_n = 16
+    monkeypatch.setattr(tb, "_plan", lambda *args: (block_n, 1, 1))
+    width = 65535 * block_n + 1
+    grad = torch.randn((width, 2), device=flag_gems.device, dtype=torch.float32).t()
+    expected = torch.triu(utils.to_reference(grad), 1)
+    result = flag_gems.triu_backward(grad, None, 1)
+    utils.gems_assert_equal(result, expected)

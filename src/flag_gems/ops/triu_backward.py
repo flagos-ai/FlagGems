@@ -149,13 +149,17 @@ def _triu_bwd_strided_kernel(
     ST6,
     NDIM: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    NUM_C: tl.constexpr,
 ):
     """General strided fallback.  pid_r enumerates the flattened
     (leading dims, M) index space; the leading-dim offset is resolved once per
     program from the scalar program id, so per-element work stays one strided
     load plus one contiguous store into the dense output."""
-    pid_r = tl.program_id(0).to(tl.int64)
-    pid_c = tl.program_id(1)
+    # Fold column blocks into grid.x to avoid the 65535 limit on grid.y.
+    pid = tl.program_id(0)
+    pid_r = (pid // NUM_C).to(tl.int64)
+    # Even a small view can span more than 2**31 elements with a large SCOL.
+    pid_c = (pid % NUM_C).to(tl.int64)
 
     i = pid_r % M
     rem = pid_r // M
@@ -274,8 +278,9 @@ def triu_backward(
     shp = _pad7(shape[:-2], 1)
     std = _pad7(stride[:-2], 0)
     block_n, _, warps = _plan(n_elem, N, R, n_sm)
+    num_c = triton.cdiv(N, block_n)
     with torch_device_fn.device(g.device):
-        _triu_bwd_strided_kernel[(R, triton.cdiv(N, block_n))](
+        _triu_bwd_strided_kernel[(R * num_c,)](
             g,
             out,
             M,
@@ -287,6 +292,7 @@ def triu_backward(
             *std,
             NDIM=len(shape),
             BLOCK_N=block_n,
+            NUM_C=num_c,
             num_warps=warps,
             num_stages=1,
         )
