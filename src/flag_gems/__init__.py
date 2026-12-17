@@ -2527,7 +2527,7 @@ _FULL_CONFIG = (
         remainder,
         None,
         (
-            ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
             if remainder is _ops.remainder
             else ()
         ),
@@ -2538,7 +2538,7 @@ _FULL_CONFIG = (
         remainder,
         None,
         (
-            ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
             if remainder is _ops.remainder
             else ()
         ),

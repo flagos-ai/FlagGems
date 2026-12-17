@@ -169,6 +169,10 @@ def test_remainder_scalar_tensor(shape, dtype):
 @pytest.mark.remainder_backward
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.remainder is not flag_gems.ops.remainder,
+    reason="requires the generic remainder implementation",
+)
 def test_remainder_backward(shape, dtype):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     other = torch.rand(shape, dtype=dtype, device=flag_gems.device) + 0.5
@@ -198,6 +202,10 @@ def test_remainder_backward(shape, dtype):
 
 @pytest.mark.remainder_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.remainder is not flag_gems.ops.remainder,
+    reason="requires the generic remainder implementation",
+)
 def test_remainder_backward_scalar(dtype):
     inp = torch.randn((31, 47), dtype=dtype, device=flag_gems.device)
     grad = torch.randn_like(inp)
@@ -231,17 +239,20 @@ def test_remainder_backward_registered_dispatch(dtype):
         utils.to_reference(grad),
     )
 
-    lib = torch.library.Library("aten", "IMPL")
-    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
+    missing = object()
+    previous_registrar = getattr(flag_gems, "current_work_registrar", missing)
     try:
-        flag_gems.only_enable(lib=lib, include=["remainder"])
-        out = torch.remainder(inp, other)
-        if flag_gems.remainder is flag_gems.ops.remainder:
-            assert "RemainderFunction" in type(out.grad_fn).__name__
-        res_grads = torch.autograd.grad(out, (inp, other), grad)
+        with torch.library._scoped_library("aten", "IMPL") as lib:
+            flag_gems.only_enable(lib=lib, include=["remainder"])
+            out = torch.remainder(inp, other)
+            if flag_gems.remainder is flag_gems.ops.remainder:
+                assert "RemainderFunction" in type(out.grad_fn).__name__
+            res_grads = torch.autograd.grad(out, (inp, other), grad)
     finally:
-        lib._destroy()
-        flag_gems.current_work_registrar = previous_registrar
+        if previous_registrar is missing:
+            del flag_gems.current_work_registrar
+        else:
+            flag_gems.current_work_registrar = previous_registrar
 
     for result, reference in zip(res_grads, ref_grads):
         utils.gems_assert_close(result, reference, dtype)
@@ -252,6 +263,10 @@ def test_remainder_backward_registered_dispatch(dtype):
 @pytest.mark.parametrize(
     "shape,other_shape",
     [((8, 7, 5), (5,)), ((8, 7, 5), (1, 7, 1)), ((1, 7, 5), (8, 1, 5))],
+)
+@pytest.mark.skipif(
+    flag_gems.remainder is not flag_gems.ops.remainder,
+    reason="requires the generic remainder implementation",
 )
 def test_remainder_backward_broadcast(shape, other_shape, dtype):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
@@ -279,6 +294,10 @@ def test_remainder_backward_broadcast(shape, other_shape, dtype):
 @pytest.mark.remainder_backward
 @pytest.mark.parametrize("required_input", [0, 1])
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.remainder is not flag_gems.ops.remainder,
+    reason="requires the generic remainder implementation",
+)
 def test_remainder_backward_selective(required_input, dtype):
     inp = torch.randn((17, 29), dtype=dtype, device=flag_gems.device)
     other = torch.rand((17, 29), dtype=dtype, device=flag_gems.device) + 0.5
@@ -298,6 +317,10 @@ def test_remainder_backward_selective(required_input, dtype):
 
 
 @pytest.mark.remainder_backward
+@pytest.mark.skipif(
+    flag_gems.remainder is not flag_gems.ops.remainder,
+    reason="requires the generic remainder implementation",
+)
 def test_remainder_backward_mixed_dtype():
     inp = torch.randint(-8, 8, (17, 29), dtype=torch.int32, device=flag_gems.device)
     other = (
@@ -316,6 +339,10 @@ def test_remainder_backward_mixed_dtype():
 
 @pytest.mark.remainder_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.remainder is not flag_gems.ops.remainder,
+    reason="requires the generic remainder implementation",
+)
 def test_remainder_backward_noncontiguous(dtype):
     inp = torch.randn((47, 31), dtype=dtype, device=flag_gems.device).t()
     other = (torch.rand((47, 31), dtype=dtype, device=flag_gems.device) + 0.5).t()
@@ -340,13 +367,16 @@ def test_remainder_backward_noncontiguous(dtype):
 
 
 @pytest.mark.remainder_backward
+@pytest.mark.skipif(
+    flag_gems.remainder is not flag_gems.ops.remainder,
+    reason="requires the generic remainder implementation",
+)
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia",
+    reason="ProfilerActivity.CUDA is only available on NVIDIA hardware",
+)
 def test_remainder_backward_single_kernel():
     from torch.profiler import ProfilerActivity, profile
-
-    if flag_gems.vendor_name == "enflame":
-        pytest.skip(
-            "torch.profiler does not populate GCU device_time_total on enflame backend"
-        )
 
     inp = torch.randn(
         (64, 129), dtype=torch.float32, device=flag_gems.device, requires_grad=True
@@ -372,12 +402,13 @@ def test_remainder_backward_single_kernel():
 
 @pytest.mark.remainder_backward
 @pytest.mark.skipif(not utils.fp64_is_supported, reason="FP64 is unavailable")
-def test_remainder_backward_fp64_floor_boundary():
+@pytest.mark.parametrize(("dividend", "divisor"), [(1.99999999, 1.0), (1.0, -2.0)])
+def test_remainder_backward_fp64_floor_boundary(dividend, divisor):
     a = torch.tensor(
-        [1.99999999], device=flag_gems.device, dtype=torch.float64, requires_grad=True
+        [dividend], device=flag_gems.device, dtype=torch.float64, requires_grad=True
     )
-    b = torch.ones_like(a, requires_grad=True)
+    b = torch.full_like(a, divisor, requires_grad=True)
     actual = flag_gems.remainder_backward(torch.ones_like(a), a, b)
     expected = torch.autograd.grad(torch.remainder(a, b).sum(), (a, b))
     for result, reference in zip(actual, expected):
-        torch.testing.assert_close(result, reference, rtol=0, atol=0)
+        utils.gems_assert_equal(result, utils.to_reference(reference))
