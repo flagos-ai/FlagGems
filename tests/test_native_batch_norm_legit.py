@@ -262,6 +262,7 @@ def _backward_reference(shape, dtype, training, affine, device):
 
 
 @pytest.mark.native_batch_norm_legit_backward
+@pytest.mark.underscore_native_batch_norm_legit
 @pytest.mark.parametrize("shape", SHAPES)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 @pytest.mark.parametrize("affine", [True, False])
@@ -339,6 +340,7 @@ def test_native_batch_norm_legit_backward(shape, dtype, affine, training):
 
 
 @pytest.mark.native_batch_norm_legit_backward
+@pytest.mark.underscore_native_batch_norm_legit
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_native_batch_norm_legit_backward_noncontiguous(dtype):
     shape = (8, 8, 6, 10)
