@@ -103,6 +103,7 @@ from .column_stack_out import column_stack_out
 from .concat import concat
 from .concatenate import concatenate
 from .conv_tbc import conv_tbc, conv_tbc_out
+from .convolution import convolution
 from .convolution_backward import convolution_backward, convolution_backward_out
 from .copy import copy, copy_
 from .corrcoef import corrcoef
@@ -594,6 +595,7 @@ __all__ = [
     "concatenate",
     "conv_tbc",
     "conv_tbc_out",
+    "convolution",
     "convolution_backward",
     "convolution_backward_out",
     "copy",
