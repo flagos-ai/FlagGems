@@ -78,9 +78,10 @@ def broadcast_build_inputs_fn(plan, dtype, device):
 
 
 def torch_op(grad, condition, self_t, other):
-    del self_t, other
     zero = torch.zeros((), dtype=grad.dtype, device=grad.device)
-    return torch.where(condition, grad, zero), torch.where(condition, zero, grad)
+    grad_self = torch.where(condition, grad, zero)
+    grad_other = torch.where(condition, zero, grad)
+    return grad_self.sum_to_size(self_t.shape), grad_other.sum_to_size(other.shape)
 
 
 class WhereBackwardBenchmark(base.GenericBenchmark):

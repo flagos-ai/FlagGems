@@ -102,6 +102,23 @@ def test_where_backward_broadcast(cond_shape, self_shape, other_shape, dtype):
 
 
 @pytest.mark.where_backward
+@pytest.mark.parametrize("shape", [(1025, 3), (4096, 4096)])
+def test_where_backward_large_reduction(shape):
+    """Cover a partial last tile and a broadcast spanning 16,384 tiles."""
+    condition = torch.rand(shape, device=flag_gems.device) > 0.5
+    grad = torch.ones(shape, dtype=torch.float32, device=flag_gems.device)
+    self_t = torch.empty((1,), dtype=grad.dtype, device=grad.device)
+    other = torch.empty((), dtype=grad.dtype, device=grad.device)
+    _, ref_sg, ref_og = _native_where(
+        condition, self_t.shape, other.shape, grad.dtype, grad=grad
+    )
+
+    grad_self, grad_other = flag_gems.where_backward(grad, condition, self_t, other)
+    utils.gems_assert_equal(grad_self, ref_sg)
+    utils.gems_assert_equal(grad_other, ref_og)
+
+
+@pytest.mark.where_backward
 @pytest.mark.parametrize("shape", WHERE_BACKWARD_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_where_backward(shape, dtype):
@@ -281,9 +298,15 @@ def test_where_forward_only_condition_has_no_grad(dtype):
     condition = torch.rand((4, 7), device=flag_gems.device) > 0.5
     self_t = torch.randn((1, 7), dtype=dtype, device=flag_gems.device)
     other = torch.randn((7,), dtype=dtype, device=flag_gems.device)
-    out = torch.where(condition, self_t, other)
+    expected = torch.where(
+        utils.to_reference(condition),
+        utils.to_reference(self_t),
+        utils.to_reference(other),
+    )
+    out = flag_gems.where_self(condition, self_t, other)
     assert out.shape == (4, 7)
     assert out.grad_fn is None
+    utils.gems_assert_equal(out, expected)
 
 
 @pytest.mark.where_backward
@@ -297,6 +320,7 @@ def test_where_backward_keeps_cpu_autograd():
     (``AutogradCUDA`` on NVIDIA). Regression guard for exactly that.
     """
     lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
     try:
         flag_gems.only_enable(lib=lib, include=["where_self"])
         cpu_leaf = torch.randn(8, requires_grad=True)
@@ -307,6 +331,7 @@ def test_where_backward_keeps_cpu_autograd():
         )
     finally:
         lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
 
 
 @pytest.mark.where_backward

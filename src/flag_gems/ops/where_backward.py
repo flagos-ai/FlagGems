@@ -76,7 +76,6 @@ def _where_bwd_kernel(
     LEAD: tl.constexpr,
     SWAP: tl.constexpr,
     LEN: tl.constexpr,
-    ROUNDS: tl.constexpr,
     LANES: tl.constexpr,
 ):
     """One operand's reduced gradient.
@@ -101,8 +100,9 @@ def _where_bwd_kernel(
     whole tile of its own row, so the reduction is a single pass per block.
     Out-of-range lanes and out-of-tile elements are masked out, never read.
     """
-    pid = tl.program_id(0)
-    lane = tl.arange(0, LANES)
+    # Widen before multiplication, including for flat indices past 2**31.
+    pid = tl.program_id(0).to(tl.int64)
+    lane = tl.arange(0, LANES).to(tl.int64)
     oid = pid * LANES + lane
     valid = oid < n_out
 
@@ -134,8 +134,9 @@ def _where_bwd_kernel(
         lane_g += lcoord * gstep[LEAD + PDIM - 1 - d]
         lane_c += lcoord * cstep[LEAD + PDIM - 1 - d]
 
-    vec = tl.arange(0, LEN)
-    for r in tl.static_range(ROUNDS):
+    vec = tl.arange(0, LEN).to(tl.int64)
+    # Large broadcasts can span thousands of tiles. Keep the loop dynamic.
+    for start in range(0, tl.cast(fsize, tl.int64), LEN):
         # ``fidx`` enumerates only the *reduced* sub-space: its extents are the
         # per-dim multiplicities ``fcount``, so the product is the reduction
         # length. Peeling it in ORDER (the reduced dims interleaved with the
@@ -143,7 +144,7 @@ def _where_bwd_kernel(
         # gives the reduced coordinates; the kept coordinates come from the
         # lane, which is why no output-sized buffer is ever built for an operand
         # that is much smaller than the output.
-        fidx = r * LEN + vec
+        fidx = start + vec
         fmask = fidx < fsize
         rem_f = fidx[None, :]
         g_off = tl.broadcast_to(lane_g[:, None], [LANES, LEN])
@@ -232,7 +233,6 @@ def _operand_grad(grad_output, condition, operand, swap):
         return torch.zeros(oshape, dtype=operand.dtype, device=operand.device)
 
     tile = min(triton.next_power_of_2(fsize), _MAX_LEN)
-    rounds = triton.cdiv(fsize, tile)
     # Spend the block budget on the reduction tile first, then on output lanes,
     # and never ask for more lanes than there are output elements (the surplus
     # would only be masked off).
@@ -257,7 +257,6 @@ def _operand_grad(grad_output, condition, operand, swap):
             LEAD=lead,
             SWAP=1 if swap else 0,
             LEN=tile,
-            ROUNDS=rounds,
             LANES=lanes,
             num_warps=4,
         )
