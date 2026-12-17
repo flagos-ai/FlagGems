@@ -410,6 +410,10 @@ def _check_case(
 
 
 @pytest.mark.convolution_double_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="fast-path coverage for the kunlunxin _convolution_double_backward override",
+)
 @pytest.mark.parametrize(
     "shape, weight_shape, groups, stride, padding, dilation, transposed, output_padding",
     CONV_FAST_CASES,
@@ -465,6 +469,10 @@ def test_convolution_double_backward_fast_path(
 
 
 @pytest.mark.convolution_double_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="fast-path coverage for the kunlunxin _convolution_double_backward override",
+)
 @pytest.mark.parametrize(
     "shape, weight_shape, groups, stride, padding, dilation, transposed, output_padding",
     CONV_FAST_CASES,
@@ -524,6 +532,10 @@ def test_convolution_double_backward_fast_path_presence(
 
 
 @pytest.mark.convolution_double_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="negative-padding guard of the kunlunxin _convolution_double_backward override",
+)
 @pytest.mark.parametrize(
     "shape, weight_shape, groups, stride, padding, dilation, transposed, output_padding",
     CONV_NEG_PAD_CASES,
