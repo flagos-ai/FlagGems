@@ -12,6 +12,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+asinh_backward:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: input shape
+
+asinh_backward_:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: backward input shape
+
 single_dim_shapes: &single_dim_shapes
   shapes:
     - [64]
@@ -132,6 +154,18 @@ exponential:
     - [1073741824]
   shape_desc: "input shape"
 
+cholesky_inverse_backward:
+  shapes:
+  - - 1
+    - 4
+  - - 2
+    - 16
+  - - 4
+    - 32
+  - - 2
+    - 64
+  shape_desc: backward input shape
+
 svd:
   shapes:
     - [4096, 2, 2]
@@ -146,6 +180,17 @@ svd:
     - [17, 17]
     - [256, 256]
   shape_desc: "(*B), M, N"
+
+bernoulli_backward:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: backward input shape
 
 linalg_qr:
   shapes:
@@ -245,6 +290,19 @@ gelu_backward:
     - [4096, 4096]
     - [64, 512, 512]
     - [256, 1024, 1024]
+
+block_diag_backward:
+  shapes:
+  - - 1
+    - 1
+  - - 32
+    - 16
+  - - 256
+    - 128
+  - - 1024
+    - 512
+  shape_desc: backward input shape
+
 
 erfinv_backward:
   # The default 1 GiB-element case makes the eager `torch.erfinv` autograd
@@ -447,6 +505,17 @@ softmax_backward_data:
     - [4096, 4096]
     - [64, 512, 512]
     - [1024, 1024, 1024]
+
+nan_to_num_backward:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: Frozen backward30 pointwise input shape
 
 smooth_l1_loss:
   shapes:
@@ -658,6 +727,14 @@ BlasBenchmark:
     - [16, 2048, 2048, 2048]
     - [16, 4096, 4096, 4096]
   shape_desc: "B, M, N, K"   # shapes are defined as (B, M, N, K)
+
+addcdiv_backward:
+  # Three sizes expose launch-bound, mid-sized and bandwidth-bound backward paths.
+  shapes:
+    - [4096]
+    - [1048576]
+    - [16777216]
+  shape_desc: "N"
 
 addcmul_backward:
   # Three sizes expose launch-bound, mid-sized and bandwidth-bound backward paths.
@@ -1709,6 +1786,15 @@ pixel_unshuffle:
     - [4, 16, 64, 48, 4]
   shape_desc: "N, C, H, W, downscale_factor"
 
+trilinear_backward:
+  shapes:
+    - [2, 32]
+    - [32, 32]
+    - [256, 256]
+    - [1024, 1024]
+    - [64, 64, 256]
+  shape_desc: "M, N, K"
+
 repeat:
   shapes:
     - [536870912]  # 2^29, repeat [2] -> 2^30 < 2^31
@@ -1726,6 +1812,15 @@ topk_w8a16:
     - [32, 8192, 64]
     - [16, 16384, 128]
     - [8, 32768, 256]
+  shape_desc: "M, N, K"
+
+to_copy_backward:
+  shapes:
+    - [64]
+    - [1024]
+    - [65536]
+    - [1024, 1024]
+    - [64, 64, 256]
   shape_desc: "M, N, K"
 
 tile:
@@ -1924,6 +2019,14 @@ addmm:
   shape_desc: B, M, N, K
   accuracy_shapes: *id002
   quick_shapes: *id003
+addmv_backward:
+  # Aligned, rectangular and tail tiles cover both fused backward regions.
+  shapes:
+  - [64, 64]
+  - [65, 129]
+  - [256, 192]
+  - [1024, 1024]
+  shape_desc: M, N
 addr_backward:
   # Aligned, rectangular and tail tiles cover all three fused gradient regions.
   shapes:
@@ -1987,6 +2090,13 @@ mv:
   - [1, 2048]
   - [64, 4096]
   - [127, 2047]
+mv_backward:
+  shapes:
+  - [1, 2048]
+  - [16, 2048]
+  - [64, 2048]
+  - [127, 2047]
+  shape_desc: N, K
 router_gemm:
   shapes:
   - [1, 1, 64, 4096]
