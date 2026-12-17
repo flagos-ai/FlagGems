@@ -16,7 +16,6 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.foreach_div_backward import foreach_div_backward
 
 from . import accuracy_utils as utils
 
@@ -91,7 +90,7 @@ def test_foreach_div_backward_lists(shapes, dtype):
     ref = torch.autograd.grad(out, inputs, ref_grads)
     ref_self, ref_other = ref[::2], ref[1::2]
 
-    res_self, res_other = foreach_div_backward(
+    res_self, res_other = flag_gems.foreach_div_backward(
         grad_list, [t.detach() for t in self_list], [t.detach() for t in other_list]
     )
     for got, want in zip(res_self + res_other, ref_self + ref_other):
@@ -117,7 +116,7 @@ def test_foreach_div_backward_single(dtype):
         [ref_grad],
     )
 
-    res_self, res_other = foreach_div_backward(
+    res_self, res_other = flag_gems.foreach_div_backward(
         [grad], [t.detach() for t in self_list], [t.detach() for t in other_list]
     )
     utils.gems_assert_close(res_self[0], ref_gs, dtype)
@@ -133,7 +132,7 @@ def test_foreach_div_backward_bit_exact_fp32():
     out = torch._foreach_div([a], [b])
     grad = torch.randn((64, 64), device=device)
     ref_gs, ref_go = torch.autograd.grad(out, [a, b], [grad])
-    gs, go = foreach_div_backward([grad], [a.detach()], [b.detach()])
+    gs, go = flag_gems.foreach_div_backward([grad], [a.detach()], [b.detach()])
     assert torch.equal(gs[0], ref_gs)
     assert torch.equal(go[0], ref_go)
 
@@ -149,7 +148,7 @@ def test_foreach_div_backward_per_op_rounding(dtype):
     out = torch._foreach_div([a], [b])
     grad = torch.randn((4096,), device=device, dtype=dtype)
     ref_gs, ref_go = torch.autograd.grad(out, [a, b], [grad])
-    gs, go = foreach_div_backward([grad], [a.detach()], [b.detach()])
+    gs, go = flag_gems.foreach_div_backward([grad], [a.detach()], [b.detach()])
     assert torch.equal(gs[0], ref_gs)
     assert torch.equal(go[0], ref_go)
 
@@ -166,7 +165,7 @@ def test_foreach_div_backward_complex(dtype):
     out = torch._foreach_div([a], [b])
     grad = torch.randn((64,), device=device, dtype=dtype)
     ref_gs, ref_go = torch.autograd.grad(out, [a, b], [grad])
-    gs, go = foreach_div_backward([grad], [a.detach()], [b.detach()])
+    gs, go = flag_gems.foreach_div_backward([grad], [a.detach()], [b.detach()])
     utils.gems_assert_close(gs[0], utils.to_reference(ref_gs), dtype)
     utils.gems_assert_close(go[0], utils.to_reference(ref_go), dtype)
 
@@ -185,7 +184,7 @@ def test_foreach_div_backward_mixed_dtypes():
     ones0 = torch.ones((64,), device=device)
     ones1 = torch.ones((64,), device=device, dtype=torch.float16)
     ref = torch.autograd.grad(out, [a0, a1, b0, b1], [g0, g1, ones0, ones1])
-    gs, go = foreach_div_backward(
+    gs, go = flag_gems.foreach_div_backward(
         [g0, g1], [a0.detach(), a1.detach()], [b0.detach(), b1.detach()]
     )
     assert torch.equal(gs[0], ref[0])
@@ -204,7 +203,7 @@ def test_foreach_div_backward_non_contiguous():
     out = torch._foreach_div([a], [b])
     grad = torch.randn((48, 64), device=device)
     ref = torch.autograd.grad(out, [a, b], [grad])
-    gs, go = foreach_div_backward([grad], [a.detach()], [b.detach()])
+    gs, go = flag_gems.foreach_div_backward([grad], [a.detach()], [b.detach()])
     assert torch.equal(gs[0], ref[0])
     assert torch.equal(go[0], ref[1])
 
@@ -218,7 +217,7 @@ def test_foreach_div_backward_zero_denominator():
     out = torch._foreach_div([a], [b])
     grad = torch.randn((16,), device=device)
     ref_gs, ref_go = torch.autograd.grad(out, [a, b], [grad])
-    gs, go = foreach_div_backward([grad], [a.detach()], [b.detach()])
+    gs, go = flag_gems.foreach_div_backward([grad], [a.detach()], [b.detach()])
     assert torch.equal(torch.isinf(gs[0]), torch.isinf(ref_gs))
     assert torch.equal(torch.isnan(go[0]), torch.isnan(ref_go))
 
@@ -238,7 +237,7 @@ def test_foreach_div_backward_sixteen():
     grads = [torch.randn((32, 32), device=device) for _ in range(n)]
     inputs = [t for pair in zip(self_list, other_list) for t in pair]
     ref = torch.autograd.grad(out, inputs, grads)
-    gs, go = foreach_div_backward(
+    gs, go = flag_gems.foreach_div_backward(
         grads, [t.detach() for t in self_list], [t.detach() for t in other_list]
     )
     for i in range(n):
@@ -250,7 +249,7 @@ def test_foreach_div_backward_sixteen():
 def test_foreach_div_backward_empty_and_errors():
     """Empty tensors pass through; list-length and dtype refusals match ATen."""
     device = flag_gems.device
-    gs, go = foreach_div_backward(
+    gs, go = flag_gems.foreach_div_backward(
         [torch.empty(0, device=device)],
         [torch.empty(0, device=device)],
         [torch.empty(0, device=device)],
@@ -258,13 +257,13 @@ def test_foreach_div_backward_empty_and_errors():
     assert gs[0].shape == (0,) and go[0].shape == (0,)
 
     with pytest.raises(RuntimeError):
-        foreach_div_backward(
+        flag_gems.foreach_div_backward(
             [torch.randn(4, device=device)],
             [torch.randn(4, device=device), torch.randn(4, device=device)],
             [torch.randn(4, device=device)],
         )
     with pytest.raises(RuntimeError):
-        foreach_div_backward(
+        flag_gems.foreach_div_backward(
             [torch.randn(4, device=device)],
             [torch.ones(4, device=device, dtype=torch.int32)],
             [torch.randn(4, device=device)],
@@ -275,4 +274,4 @@ def test_foreach_div_backward_empty_and_errors():
 def test_foreach_div_backward_dispatch_entry():
     """``flag_gems.foreach_div_backward`` is exported from the package root."""
     assert hasattr(flag_gems, "foreach_div_backward")
-    assert flag_gems.foreach_div_backward is foreach_div_backward
+    assert callable(flag_gems.foreach_div_backward)

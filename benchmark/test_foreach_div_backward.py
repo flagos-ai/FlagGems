@@ -17,7 +17,7 @@ from typing import Callable, Generator, Tuple
 import pytest
 import torch
 
-from flag_gems.ops.foreach_div_backward import foreach_div_backward
+import flag_gems
 
 from . import base, consts
 
@@ -79,9 +79,9 @@ def test_foreach_div_backward():
     bench = ForeachDivBackwardBenchmark(
         op_name="foreach_div_backward",
         torch_op=_aten_div_backward,
-        gems_op=foreach_div_backward,
+        gems_op=flag_gems.foreach_div_backward,
         dtypes=consts.FLOAT_DTYPES,
         is_backward=False,
     )
-    bench.set_gems(foreach_div_backward)
+    bench.set_gems(flag_gems.foreach_div_backward)
     bench.run()
