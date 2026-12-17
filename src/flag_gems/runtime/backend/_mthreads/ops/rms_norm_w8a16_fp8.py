@@ -131,6 +131,28 @@ def rms_norm_w8a16_fp8_loop_kernel(
         tl.store(Y + row * N + offsets, y, mask)
 
 
+@libentry()
+@triton.jit(do_not_specialize=["eps"])
+def _rms_norm_wide_row(
+    X, W, S, Y, eps, N: tl.constexpr, BLOCK: tl.constexpr, GROUP: tl.constexpr
+):
+    # Accumulate four segments per lane before reducing across warps. Keeping
+    # the inner reduction smaller avoids spilling wide vectors on MP31.
+    row = tl.program_id(0)
+    cols = tl.arange(0, BLOCK)
+    acc = tl.full((BLOCK,), 0.0, tl.float32)
+    for part in tl.static_range(N // BLOCK):
+        x = tl.load(X + row * N + part * BLOCK + cols).to(tl.float32)
+        acc += x * x
+    inv = tl.rsqrt(tl.sum(acc, 0) / N + eps)
+    for part in tl.static_range(N // BLOCK):
+        offsets = part * BLOCK + cols
+        x_out = tl.load(X + row * N + offsets).to(tl.float32)
+        weight = tl.load(W + offsets).to(tl.float32)
+        scale = tl.load(S + offsets // GROUP).to(tl.float32)
+        tl.store(Y + row * N + offsets, (x_out * inv) * (weight * scale))
+
+
 def rms_norm_w8a16_fp8(
     x, normalized_shape, weight_fp8, weight_scale, eps=1e-5, group_size=128
 ):
@@ -172,6 +194,17 @@ def rms_norm_w8a16_fp8(
                 triton.next_power_of_2(n),
                 1024,
                 num_warps=16,
+            )
+        elif (
+            n == 32768
+            and 16 <= m <= 128
+            and x.dtype == torch.bfloat16
+            and weight_fp8.is_contiguous()
+            and weight_scale.is_contiguous()
+            and group_size == 128
+        ):
+            _rms_norm_wide_row[(m,)](
+                x, weight_fp8, weight_scale, y, eps, n, 8192, group_size, num_warps=32
             )
         elif n <= 65536:
             block_m = 1
