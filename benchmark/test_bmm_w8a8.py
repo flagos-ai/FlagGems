@@ -98,6 +98,14 @@ def uses_channel_fp8_bmm() -> bool:
     return flag_gems.vendor_name == "nvidia" and module.endswith("hopper.ops.bmm_w8a8")
 
 
+def is_ascend_channel_int8_bmm() -> bool:
+    return (
+        flag_gems.vendor_name == "ascend"
+        and "bmm_w8a8" in vars(flag_gems)
+        and flag_gems.bmm_w8a8.__module__.endswith("_ascend.ops.bmm_w8a8_int8")
+    )
+
+
 def native_fp8_bmm(
     activation: torch.Tensor,
     weight: torch.Tensor,
@@ -168,9 +176,7 @@ class ChannelInt8BmmBenchmark(ParallelBenchmarkMixin, base.Benchmark):
     (
         ["native_fp8"]
         if uses_channel_fp8_bmm()
-        else (
-            ["bf16", "native_int8"] if "bmm_w8a8_int8" in vars(flag_gems) else ["bf16"]
-        )
+        else (["native_int8"] if is_ascend_channel_int8_bmm() else ["bf16"])
     ),
 )
 @pytest.mark.skipif(

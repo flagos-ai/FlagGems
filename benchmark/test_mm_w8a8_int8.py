@@ -42,6 +42,19 @@ class ParallelMmW8A8Int8Benchmark(ParallelBlasBenchmark):
     SHAPE_CONFIG_KEYS = ("mm_w8a8_int8", "BlasBenchmark")
     RECORD_PARALLEL_RESULTS = True
 
+    def set_shapes(self, shape_file_path=None):
+        super().set_shapes(shape_file_path)
+        seen = set()
+        unique_shapes = []
+        for shape in self.shapes:
+            # 2D mm discards the leading batch placeholder in BlasBenchmark shapes.
+            key = tuple(shape[1:4]) if len(shape) >= 4 else tuple(shape)
+            if key in seen:
+                continue
+            seen.add(key)
+            unique_shapes.append(shape)
+        self.shapes = unique_shapes
+
     def prepare_call(self, op, a, b):
         if op is self.torch_op:
             a_bf16, b_bf16 = a.to(torch.bfloat16), b.to(torch.bfloat16)
@@ -181,7 +194,7 @@ class AscendMmW8A8Int8Benchmark(ParallelMmW8A8Int8Benchmark):
 @pytest.mark.mm_w8a8
 @pytest.mark.parametrize(
     "baseline",
-    ["bf16", "native_int8"] if flag_gems.vendor_name == "ascend" else ["bf16"],
+    ["native_int8"] if flag_gems.vendor_name == "ascend" else ["bf16"],
 )
 def test_mm_w8a8_int8(baseline):
     if flag_gems.vendor_name == "thead" or not hasattr(flag_gems, "mm_w8a8_int8_out"):
