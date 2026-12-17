@@ -19,6 +19,7 @@ import torch
 from packaging.version import parse as _parse_version
 
 from flag_gems import deprecated as _deprecated
+from flag_gems import ops as _ops
 from flag_gems import testing  # noqa: F401
 from flag_gems import runtime
 from flag_gems.config import aten_patch_list, resolve_user_setting
@@ -983,6 +984,11 @@ _FULL_CONFIG = (
         "_to_copy",
         to_copy,
         lambda: _parse_version(torch.__version__) >= _parse_version("2.4"),
+        (
+            ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if vendor_name == "nvidia"
+            else ()
+        ),
     ),
     ("_to_sparse_semi_structured", to_sparse_semi_structured),
     ("_transform_bias_rescale_qkv", _transform_bias_rescale_qkv),
@@ -1092,7 +1098,16 @@ _FULL_CONFIG = (
         None,
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
-    ("acosh_", acosh_),
+    (
+        "acosh_",
+        acosh_,
+        None,
+        (
+            ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if acosh_ is _ops.acosh_
+            else ()
+        ),
+    ),
     ("adaptive_avg_pool1d", adaptive_avg_pool1d),
     # adaptive_avg_pool3d is CompositeImplicitAutograd in ATen with no dedicated
     # Autograd kernel, so the device-key override below would drop its autograd
@@ -1129,7 +1144,16 @@ _FULL_CONFIG = (
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("addbmm_", addbmm_),
-    ("addcdiv", addcdiv),
+    (
+        "addcdiv",
+        addcdiv,
+        None,
+        (
+            ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if addcdiv is _ops.addcdiv
+            else ()
+        ),
+    ),
     ("addcdiv.out", addcdiv_out),
     ("addcdiv_", addcdiv_),
     (
@@ -1145,7 +1169,16 @@ _FULL_CONFIG = (
     ("addmm.dtype_out", addmm_dtype_out),
     ("addmm.out", addmm_out),
     ("addmm_", addmm_),
-    ("addmv", addmv),
+    (
+        "addmv",
+        addmv,
+        None,
+        (
+            ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if addmv is _ops.addmv
+            else ()
+        ),
+    ),
     ("addmv.out", addmv_out),
     ("addmv_", addmv_),
     (
@@ -1320,7 +1353,16 @@ _FULL_CONFIG = (
     ("bitwise_xor_.Tensor", bitwise_xor_tensor_),
     ("blackman_window", blackman_window),
     ("blackman_window.periodic", blackman_window_periodic),
-    ("block_diag", block_diag),
+    (
+        "block_diag",
+        block_diag,
+        None,
+        (
+            (f"Autograd{backend_info.dispatch_key}",)
+            if block_diag.__module__ == "flag_gems.ops.block_diag"
+            else ()
+        ),
+    ),
     ("bmm", bmm, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("bmm.out", bmm_out),
     ("bucketize.Tensor", bucketize),
@@ -1866,7 +1908,7 @@ _FULL_CONFIG = (
         "igamma",
         igamma,
         None,
-        (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("igamma_", igamma_),
     (
@@ -1895,7 +1937,7 @@ _FULL_CONFIG = (
         "index_copy",
         index_copy,
         None,
-        (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("index_copy_", index_copy_),
     ("index_fill.int_Scalar", index_fill),
@@ -1943,7 +1985,7 @@ _FULL_CONFIG = (
         "kthvalue",
         kthvalue,
         None,
-        (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("l1_loss", l1_loss),
     ("lcm", lcm),
@@ -2844,11 +2886,13 @@ _FULL_CONFIG = (
         "std_mean",
         std_mean,
         lambda: torch_has_aten_overload("std_mean", "default"),
+        (("Autograd" + backend_info.dispatch_key, torch.library.fallthrough_kernel),),
     ),
     (
         "std_mean.correction",
         std_mean_correction,
         lambda: torch_has_aten_overload("std_mean", "correction"),
+        (("Autograd" + backend_info.dispatch_key, torch.library.fallthrough_kernel),),
     ),
     (
         "std_mean.correction_names",
@@ -2864,6 +2908,7 @@ _FULL_CONFIG = (
         "std_mean.dim",
         std_mean_dim,
         lambda: torch_has_aten_overload("std_mean", "dim"),
+        (("Autograd" + backend_info.dispatch_key, torch.library.fallthrough_kernel),),
     ),
     (
         "std_mean.names_dim",
@@ -2894,13 +2939,27 @@ _FULL_CONFIG = (
     ("sym_size.int", sym_size_int),
     ("t_copy", t_copy),
     ("t_copy.out", t_copy_out),
-    ("take", take),
+    # Route grad-requiring take calls through the FlagGems wrappers:
+    # ATen's native Autograd kernel would otherwise bypass their custom Function.
+    (
+        "take",
+        take,
+        None,
+        ((f"Autograd{backend_info.dispatch_key}", torch.library.fallthrough_kernel),),
+    ),
     ("take.out", take_out),
     ("take_along_dim", take_along_dim),
     ("take_along_dim.out", take_along_dim_out),
     ("tan", tan),
     ("tan_", tan_),
-    ("tanh", tanh),
+    # Route grad-requiring tanh calls through the FlagGems wrapper; ATen's
+    # native Autograd kernel would otherwise bypass the custom Function.
+    (
+        "tanh",
+        tanh,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("tanh_", tanh_),
     ("tanh_backward", tanh_backward),
     ("tensordot", tensordot),
