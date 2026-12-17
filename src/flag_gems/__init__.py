@@ -2588,7 +2588,7 @@ _FULL_CONFIG = (
         rot90,
         None,
         (
-            ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
             if rot90 is _ops.rot90
             else ()
         ),

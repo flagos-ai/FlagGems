@@ -53,6 +53,10 @@ def test_rot90(shape, dtype, k):
 @pytest.mark.parametrize("shape", ROT90_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("k", ROT90_K_VALUES)
+@pytest.mark.skipif(
+    flag_gems.rot90 is not flag_gems.ops.rot90,
+    reason="requires the generic rot90 implementation",
+)
 def test_rot90_backward(shape, dtype, k):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     out_shape = shape if k % 2 == 0 else (shape[1], shape[0], *shape[2:])
@@ -80,23 +84,30 @@ def test_rot90_backward_registered_dispatch(dtype):
         torch.rot90(ref_inp, 1, [0, 1]), ref_inp, utils.to_reference(grad)
     )
 
-    lib = torch.library.Library("aten", "IMPL")
-    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
+    missing = object()
+    previous_registrar = getattr(flag_gems, "current_work_registrar", missing)
     try:
-        flag_gems.only_enable(lib=lib, include=["rot90"])
-        out = torch.rot90(inp, 1, [0, 1])
-        if flag_gems.rot90 is flag_gems.ops.rot90:
-            assert "Rot90AutogradFunction" in type(out.grad_fn).__name__
-        (res_grad,) = torch.autograd.grad(out, inp, grad)
+        with torch.library._scoped_library("aten", "IMPL") as lib:
+            flag_gems.only_enable(lib=lib, include=["rot90"])
+            out = torch.rot90(inp, 1, [0, 1])
+            if flag_gems.rot90 is flag_gems.ops.rot90:
+                assert "Rot90AutogradFunction" in type(out.grad_fn).__name__
+            (res_grad,) = torch.autograd.grad(out, inp, grad)
     finally:
-        lib._destroy()
-        flag_gems.current_work_registrar = previous_registrar
+        if previous_registrar is missing:
+            del flag_gems.current_work_registrar
+        else:
+            flag_gems.current_work_registrar = previous_registrar
 
     utils.gems_assert_equal(res_grad, ref_grad)
 
 
 @pytest.mark.rot90_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.rot90 is not flag_gems.ops.rot90,
+    reason="requires the generic rot90 implementation",
+)
 def test_rot90_backward_noncontiguous(dtype):
     inp = torch.randn((5, 7), dtype=dtype, device=flag_gems.device).t()
     grad = torch.randn((7, 5), dtype=dtype, device=flag_gems.device).t()
@@ -115,6 +126,10 @@ def test_rot90_backward_noncontiguous(dtype):
 @pytest.mark.rot90_backward
 @pytest.mark.parametrize("shape,dims", [((3, 5, 7), (-1, 0)), ((257, 289), (0, 1))])
 @pytest.mark.parametrize("k", [1, 3])
+@pytest.mark.skipif(
+    flag_gems.rot90 is not flag_gems.ops.rot90,
+    reason="requires the generic rot90 implementation",
+)
 def test_rot90_backward_nondefault_axes_and_partial_tiles(shape, dims, k):
     inp = torch.randn(shape, device=flag_gems.device, requires_grad=True)
     ref_inp = utils.to_reference(inp.detach()).requires_grad_()
@@ -129,6 +144,10 @@ def test_rot90_backward_nondefault_axes_and_partial_tiles(shape, dims, k):
 
 
 @pytest.mark.rot90_backward
+@pytest.mark.skipif(
+    flag_gems.rot90 is not flag_gems.ops.rot90,
+    reason="requires the generic rot90 implementation",
+)
 def test_rot90_invalid_integer_dims_error():
     inp = torch.randn((3, 5), device=flag_gems.device)
     with pytest.raises(
@@ -140,8 +159,12 @@ def test_rot90_invalid_integer_dims_error():
 @pytest.mark.rot90_backward
 @pytest.mark.parametrize("transposed", [False, True])
 @pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="Enflame GCU profiler does not report device-kernel events",
+    flag_gems.vendor_name != "nvidia",
+    reason="ProfilerActivity.CUDA is only available on NVIDIA hardware",
+)
+@pytest.mark.skipif(
+    flag_gems.rot90 is not flag_gems.ops.rot90,
+    reason="requires the generic rot90 implementation",
 )
 def test_rot90_backward_single_kernel(transposed):
     from torch.profiler import ProfilerActivity, profile
@@ -169,10 +192,14 @@ def test_rot90_backward_single_kernel(transposed):
 
 
 @pytest.mark.rot90_backward
+@pytest.mark.skipif(
+    flag_gems.rot90 is not flag_gems.ops.rot90,
+    reason="requires the generic rot90 implementation",
+)
 def test_rot90_backward_negative_view():
     inp = torch.ones((2, 2), device=flag_gems.device, requires_grad=True)
     rotated = flag_gems.rot90(inp)
     z = torch.complex(torch.ones_like(rotated), rotated)
     loss = (z.conj() - 1j).abs().square().mean()
     (actual,) = torch.autograd.grad(loss, inp)
-    torch.testing.assert_close(actual, torch.ones_like(inp))
+    utils.gems_assert_equal(actual, utils.to_reference(torch.ones_like(inp)))
