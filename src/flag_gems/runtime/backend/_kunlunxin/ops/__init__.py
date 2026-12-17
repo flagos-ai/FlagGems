@@ -470,6 +470,7 @@ from .cudnn_batch_norm import cudnn_batch_norm  # noqa: F401
 from .cudnn_batch_norm_backward import cudnn_batch_norm_backward  # noqa: F401
 from .cudnn_convolution import cudnn_convolution  # noqa: F401
 from .cudnn_convolution_transpose import cudnn_convolution_transpose  # noqa: F401
+from .cudnn_ctc_loss import cudnn_ctc_loss  # noqa: F401
 from .cudnn_grid_sampler_backward import (  # noqa: F401
     cudnn_grid_sampler_backward,
     cudnn_grid_sampler_backward_out,
@@ -1672,6 +1673,7 @@ __all__ = [
     "cos_",
     "count_nonzero",
     "cov",
+    "cudnn_ctc_loss",
     "cudnn_grid_sampler_backward",
     "cudnn_grid_sampler_backward_out",
     "cummax",
