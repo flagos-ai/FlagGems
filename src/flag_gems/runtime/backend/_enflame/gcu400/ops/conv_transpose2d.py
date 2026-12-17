@@ -1085,8 +1085,8 @@ def _conv_transpose2d_scatter_no_overlap_kernel(
             other=0.0,
         )
         accum += tl.dot(
-            input_block,
-            weight_block,
+            input_block.to(tl.float32),
+            weight_block.to(tl.float32),
             input_precision=_DOT_PRECISION,
         )
 
