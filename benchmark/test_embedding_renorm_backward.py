@@ -35,7 +35,7 @@ def _embedding_renorm_backward_ref(g, weight, indices, max_norm, norm_type):
         max_norm / (n + 1e-7).pow(2) * n.pow(1.0 - norm_type),
         torch.zeros_like(n),
     )
-    t = (g * ax.pow(norm_type - 1.0) * x.sign()).sum(dim=1)
+    t = (g * x).sum(dim=1)
     grad = (
         c[:, None] * g - coef[:, None] * t[:, None] * ax.pow(norm_type - 1.0) * x.sign()
     )

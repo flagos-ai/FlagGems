@@ -33,9 +33,12 @@ EMBEDDING_RENORM_BACKWARD_MAX_NORM_LIST = [1.0] if QUICK_MODE else [0.5, 1.0, 2.
 
 
 def _renorm_vjp_reference(g, x, indices, max_norm, norm_type, eps=1e-7):
-    """Eager VJP of the row renormalization (float64, against native autograd)."""
-    x64 = utils.to_reference(x).to(torch.float64)
-    g64 = utils.to_reference(g).to(torch.float64)
+    """Eager VJP of the row renormalization (upcast per utils policy)."""
+    # utils.to_reference(..., upcast=True) picks float64 when the backend
+    # supports it (or the reference runs on CPU) and float32 otherwise, so
+    # backends without double support still get a usable oracle.
+    x64 = utils.to_reference(x, True)
+    g64 = utils.to_reference(g, True)
     ax = x64.abs()
     n = ax.pow(norm_type).sum(dim=1).pow(1.0 / norm_type)
     rescaled = n > max_norm
@@ -178,3 +181,92 @@ def test_embedding_renorm_backward_renorm_bridge():
         2.0,
     )
     utils.gems_assert_close(res_grad, ref_grad, torch.float32)
+
+
+@pytest.mark.embedding_renorm_backward
+@pytest.mark.parametrize("fused", [False, True])
+def test_embedding_renorm_backward_fused_threshold_and_noncontiguous(fused):
+    """End-to-end coverage on both sides of the ``n_idx * D >= 1e6`` fused
+    threshold: selected-but-not-rescaled rows, a zero-norm row and duplicated
+    indices exercise the flag-array path, and a broadcast (stride-0) /
+    transposed grad_output checks the contiguous materialization.
+    """
+    torch.manual_seed(0)
+    if fused:
+        V, D = 2048, 1024  # n_idx * D = 1024 * 1024 >= 1e6 -> fused kernel
+        if QUICK_MODE:
+            V, D = 1024, 1024  # keep the fused side reachable in quick runs too
+    else:
+        V, D = 256, 512  # 128 * 512 < 1e6 -> per-index row kernel
+    num_indices = V // 2
+
+    weight = torch.randn(V, D, dtype=torch.float32, device=flag_gems.device) * 1.5
+    # A selected-but-not-rescaled row and a zero-norm row.
+    weight[0] = 1e-3
+    weight[1] = 0.0
+    # Duplicated indices: the flag scatter must be idempotent under repeats.
+    base_idx = torch.randint(0, V // 2, (num_indices // 2,), device=flag_gems.device)
+    indices = torch.cat([base_idx, base_idx])
+
+    grad_output = torch.randn(V, D, dtype=torch.float32, device=flag_gems.device)
+    # Broadcast grad_output: rows share one buffer (stride 0). The kernels use
+    # flat offsets, so this only matches the contiguous result if the entry
+    # materializes its inputs.
+    grad_output = grad_output[0].expand(V, D)
+    weight_c = weight.contiguous()
+    grad_c = grad_output.contiguous()
+
+    res_grad = flag_gems.embedding_renorm_backward(
+        grad_output, weight, indices, 1.0, 2.0
+    )
+    ref_grad = _renorm_vjp_reference(
+        utils.to_reference(grad_c, True),
+        utils.to_reference(weight_c, True),
+        utils.to_reference(indices),
+        1.0,
+        2.0,
+    )
+    utils.gems_assert_close(res_grad, ref_grad, torch.float32)
+    # The result itself must come back contiguous regardless of input strides.
+    assert res_grad.is_contiguous()
+
+    # Transposed grad_output: empty_like would preserve the non-contiguous
+    # strides while the kernels write flat.
+    grad_t = torch.randn(D, V, dtype=torch.float32, device=flag_gems.device).t()
+    res_t = flag_gems.embedding_renorm_backward(grad_t, weight, indices, 1.0, 2.0)
+    ref_t = _renorm_vjp_reference(
+        utils.to_reference(grad_t.contiguous(), True),
+        utils.to_reference(weight_c, True),
+        utils.to_reference(indices),
+        1.0,
+        2.0,
+    )
+    utils.gems_assert_close(res_t, ref_t, torch.float32)
+    assert res_t.is_contiguous()
+
+
+@pytest.mark.embedding_renorm_backward
+def test_embedding_renorm_backward_autograd_bridge_threshold():
+    """``out.sum().backward()`` through the forward wrapper on both sides of
+    the fused threshold (the reviewer's end-to-end scenario).
+    """
+    torch.manual_seed(0)
+    for V, D in ((256, 512), (1024, 1024)):  # below / above the 1e6 threshold
+        weight = torch.randn(V, D, dtype=torch.float32, device=flag_gems.device) * 1.5
+        indices = torch.randint(0, V, (V // 2,), device=flag_gems.device)
+        weight_pre = weight.detach().clone()
+
+        weight = weight.requires_grad_(True)
+        out = flag_gems.embedding_renorm_(weight, indices, 1.0, 2.0)
+        out.sum().backward()
+        assert weight.grad is not None
+        assert weight.grad.is_contiguous()
+
+        ref_grad = _renorm_vjp_reference(
+            utils.to_reference(torch.ones_like(weight_pre), True),
+            utils.to_reference(weight_pre, True),
+            utils.to_reference(indices),
+            1.0,
+            2.0,
+        )
+        utils.gems_assert_close(weight.grad, ref_grad, torch.float32)

@@ -6448,7 +6448,7 @@ ops:
     `aten::embedding_renorm_`: the VJP of the per-row scaling map
     `y = c * x` with `c = max_norm/(norm+eps)` for rows whose
     norm_type-norm exceeds max_norm and `c = 1` otherwise, i.e.
-    `grad_weight = c * g - C * (sum_j g_j |x_j|^(p-1) sign(x_j)) * x` with
+    `grad_weight = c * g - C * (sum_j g_j x_j) * |x|^(p-1) sign(x)` with
     `C = max_norm/(norm+eps)^2 * norm^(1-p)` for rescaled rows and
     `grad_weight = g` for unselected rows. Exposed as an explicit entry
     point because `aten::embedding_renorm_` is non-differentiable (this

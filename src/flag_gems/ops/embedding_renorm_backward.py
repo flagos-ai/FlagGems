@@ -251,6 +251,14 @@ def embedding_renorm_backward(grad_output, weight, indices, max_norm, norm_type)
 
 
 def _embedding_renorm_backward_impl(grad_output, weight, indices, max_norm, norm_type):
+    # The copy/row/fused kernels address grad_output and weight with flat
+    # row-major offsets and indices with flat element offsets, so every input
+    # must be materialized contiguous first: autograd can hand us a grad_output
+    # with broadcast (stride-0) or transposed strides, and empty_like would
+    # otherwise preserve those strides while the kernels write flat.
+    grad_output = grad_output.contiguous()
+    weight = weight.contiguous()
+    indices = indices.contiguous()
     out = torch.empty_like(grad_output)
     V, D = weight.shape
     n_idx = indices.numel()
