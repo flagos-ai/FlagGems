@@ -89,3 +89,25 @@ def test_arctanh_byte_promote(shape, dtype):
     # sides (ATen and the FlagGems kernel both return NaN there), so the
     # comparison must ignore NaNs.
     utils.gems_assert_close(res_out, ref_out, torch.float32, equal_nan=True)
+
+
+@pytest.mark.arctanh
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_arctanh_cudagraph():
+    # Warmup on default stream to populate _LAUNCH_STATE.
+    w = torch.full((4096,), 0.5, dtype=torch.float32, device=flag_gems.device)
+    flag_gems.arctanh(w)
+    torch.cuda.synchronize()
+
+    inp = torch.full((4096,), 0.25, dtype=torch.float32, device=flag_gems.device)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        out = flag_gems.arctanh(inp)
+    torch.cuda.synchronize()
+
+    inp.fill_(0.75)
+    g.replay()
+    torch.cuda.synchronize()
+
+    expected = torch.arctanh(inp)
+    utils.gems_assert_close(out, expected, torch.float32)
