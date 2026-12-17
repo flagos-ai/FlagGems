@@ -293,9 +293,9 @@ def test_round_backward_noncontiguous(dtype):
 
 @pytest.mark.round_backward
 @pytest.mark.skipif(
-    flag_gems.vendor_name in ("enflame", "kunlunxin"),
+    flag_gems.vendor_name in ("enflame", "ascend", "kunlunxin"),
     reason=(
-        "torch.profiler does not populate device_time_total on enflame/kunlunxin, "
+        "torch.profiler does not populate device_time_total on enflame/ascend/kunlunxin, "
         "so kernel launch counts cannot be observed on this backend"
     ),
 )

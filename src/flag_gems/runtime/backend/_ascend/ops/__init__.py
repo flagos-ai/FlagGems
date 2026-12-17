@@ -42,6 +42,7 @@ from .add_relu_ import add_relu_
 from .addbmm import addbmm
 from .addcdiv_ import addcdiv_
 from .addmm import addmm, addmm_dtype, addmm_dtype_out, addmm_out
+from .addr import addr
 from .affine_grid_generator import affine_grid_generator
 from .all import all, all_dim, all_dims
 from .alpha_dropout import alpha_dropout
@@ -84,6 +85,7 @@ from .beam_search_score_ import beam_search_score_
 from .bilinear import bilinear
 from .binary_cross_entropy_with_logits import binary_cross_entropy_with_logits
 from .bitwise_and_tensor import bitwise_and_tensor
+from .bitwise_and_tensor_ import bitwise_and_tensor_
 from .bitwise_or_scalar import bitwise_or_scalar
 from .bitwise_or_scalar_ import bitwise_or_scalar_
 from .bitwise_or_tensor import bitwise_or_tensor
@@ -330,13 +332,18 @@ from .less_equal_ import less_equal_
 from .less_equal_scalar import less_equal_scalar
 from .less_equal_scalar_ import less_equal_scalar_
 from .less_scalar_ import less_scalar_
+from .lgamma_ import lgamma, lgamma_, lgamma_backward
 from .linalg_cholesky import linalg_cholesky
 from .linalg_cross import linalg_cross, linalg_cross_out
 from .linalg_det import linalg_det, linalg_det_out
 from .linalg_lstsq import linalg_lstsq
 from .linalg_lu import linalg_lu, linalg_lu_out
 from .linalg_lu_factor import linalg_lu_factor, linalg_lu_factor_out
-from .linalg_lu_factor_ex import linalg_lu_factor_ex, linalg_lu_factor_ex_out
+from .linalg_lu_factor_ex import (
+    linalg_lu_factor_ex,
+    linalg_lu_factor_ex_backward,
+    linalg_lu_factor_ex_out,
+)
 from .linalg_matrix_exp import linalg_matrix_exp, linalg_matrix_exp_out
 from .linalg_matrix_norm import linalg_matrix_norm, linalg_matrix_norm_out
 from .linalg_matrix_power import linalg_matrix_power, linalg_matrix_power_out
@@ -464,6 +471,7 @@ from .rms_norm_w8a16_int8 import rms_norm_w8a16_int8  # noqa: F401
 from .rnn_relu_cell import rnn_relu_cell  # noqa: F401
 from .rnn_tanh import rnn_tanh, rnn_tanh_data
 from .rnn_tanh_cell import rnn_tanh_cell  # noqa: F401
+from .round import round, round_, round_backward
 from .round_out import round_out
 from .router_gemm import router_gemm
 from .row_indices_copy_out import row_indices_copy_out
@@ -606,6 +614,7 @@ __all__ = [
     "addmm_dtype",
     "addmm_dtype_out",
     "addmm_out",
+    "addr",
     "affine_grid_generator",
     "all",
     "all_dim",
@@ -643,6 +652,7 @@ __all__ = [
     "bilinear",
     "binary_cross_entropy_with_logits",
     "bitwise_and_tensor",
+    "bitwise_and_tensor_",
     "bitwise_or_scalar",
     "bitwise_or_scalar_",
     "bitwise_or_tensor",
@@ -899,6 +909,9 @@ __all__ = [
     "less_equal_scalar",
     "less_equal_scalar_",
     "less_scalar_",
+    "lgamma",
+    "lgamma_",
+    "lgamma_backward",
     "linalg_cholesky",
     "linalg_cross",
     "linalg_cross_out",
@@ -908,6 +921,7 @@ __all__ = [
     "linalg_lu",
     "linalg_lu_factor",
     "linalg_lu_factor_ex",
+    "linalg_lu_factor_ex_backward",
     "linalg_lu_factor_ex_out",
     "linalg_lu_factor_out",
     "linalg_lu_out",
@@ -1052,6 +1066,9 @@ __all__ = [
     "rms_norm_w8a16_int8",
     "rnn_tanh",
     "rnn_tanh_data",
+    "round",
+    "round_",
+    "round_backward",
     "round_out",
     "router_gemm",
     "row_indices_copy_out",
