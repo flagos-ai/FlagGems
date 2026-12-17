@@ -220,7 +220,8 @@ def test_vdot_backward_rejects_non_scalar_grad(dtype):
 
 @pytest.mark.vdot_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
-def test_vdot_forward_backward_reaches_gems(dtype):
+@pytest.mark.parametrize("stride", [1, 2])
+def test_vdot_forward_backward_reaches_gems(dtype, stride):
     """``torch.vdot`` on the device must build our autograd node.
 
     This is the wiring check: with the ``vdot`` Autograd fallthrough registered,
@@ -228,7 +229,7 @@ def test_vdot_forward_backward_reaches_gems(dtype):
     node would appear and the Triton backward would never run.
     """
     n = 64
-    self_t, other = _make_operands(n, dtype)
+    self_t, other = _make_operands(n, dtype, stride=stride)
     grad = _grad(dtype)
     ref_grads = _native_vdot_grads(self_t, other, grad)
 
@@ -236,8 +237,9 @@ def test_vdot_forward_backward_reaches_gems(dtype):
     previous_registrar = getattr(flag_gems, "current_work_registrar", None)
     try:
         flag_gems.only_enable(lib=lib, include=["vdot"])
-        res_self = self_t.detach().clone().requires_grad_(True)
-        res_other = other.detach().clone().requires_grad_(True)
+        res_self = self_t.detach().requires_grad_(True)
+        res_other = other.detach().requires_grad_(True)
+        assert res_self.stride(0) == res_other.stride(0) == stride
         out = torch.vdot(res_self, res_other)
         assert type(out.grad_fn).__name__ == "VdotFunctionBackward", type(
             out.grad_fn
@@ -265,8 +267,9 @@ def test_vdot_forward_backward_complex_reaches_gems(dtype, stride):
     previous_registrar = getattr(flag_gems, "current_work_registrar", None)
     try:
         flag_gems.only_enable(lib=lib, include=["vdot"])
-        res_self = self_t.detach().clone().requires_grad_(True)
-        res_other = other.detach().clone().requires_grad_(True)
+        res_self = self_t.detach().requires_grad_(True)
+        res_other = other.detach().requires_grad_(True)
+        assert res_self.stride(0) == res_other.stride(0) == stride
         out = torch.vdot(res_self, res_other)
         assert type(out.grad_fn).__name__ == "VdotFunctionBackward"
         res_grads = torch.autograd.grad(out, (res_self, res_other), grad)
