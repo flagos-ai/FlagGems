@@ -524,15 +524,25 @@ def bmm_int8_triton_kernel(
 
     rm = pm * BM + tl.arange(0, BM)
     rn = pn * BN + tl.arange(0, BN)
-    am = rm if (M % BM == 0) else tl.where(rm < M, rm, 0)
-    bn = rn if (N % BN == 0) else tl.where(rn < N, rn, 0)
+    ALIGNED_M: tl.constexpr = M % BM == 0
+    ALIGNED_N: tl.constexpr = N % BN == 0
+    am = (
+        tl.max_contiguous(tl.multiple_of(rm, BM), BM)
+        if ALIGNED_M
+        else tl.where(rm < M, rm, 0)
+    )
+    bn = (
+        tl.max_contiguous(tl.multiple_of(rn, BN), BN)
+        if ALIGNED_N
+        else tl.where(rn < N, rn, 0)
+    )
     if USE_INT64:
         am = am.to(tl.int64)
         bn = bn.to(tl.int64)
 
     CHUNK: tl.constexpr = triton.cdiv(triton.cdiv(K, BK), SPLIT_K) * BK
     k_start = split * CHUNK
-    rk = tl.arange(0, BK)
+    rk = tl.max_contiguous(tl.multiple_of(tl.arange(0, BK), BK), BK)
     TOT_M: tl.constexpr = OUT_M if OUT_M > 0 else (N if TRANSPOSED_OUT else M)
     TOT_N: tl.constexpr = OUT_N if OUT_N > 0 else (M if TRANSPOSED_OUT else N)
     if TRANSPOSED_OUT:
@@ -564,95 +574,106 @@ def bmm_int8_triton_kernel(
         pa += BK
         pb += BK
 
-    if SPLIT_K == 1:
-        if TRANSPOSED_OUT:
-            sa = tl.load(SA + batch * TOT_N + (rm + N_OFF), rm < M, other=0.0)
-            sb = tl.load(SB + batch * TOT_M + (rn + M_OFF), rn < N, other=0.0)
-            val = (acc.to(tl.float32) * sb[None, :] * sa[:, None]).to(
-                Out.dtype.element_ty
+    ALIGNED_OUT: tl.constexpr = ALIGNED_M and ALIGNED_N
+    if SPLIT_K == 1 and TRANSPOSED_OUT and BM == 256 and BN == 256:
+        # Split raw INT32 accumulator along axis 1 (M) before FP32 scaling
+        # and transpose each (256, 64) slice to (64, 256) so stores issue
+        # coalesced 512-byte rows with zero register spills.
+        base = Out + batch * (TOT_M * TOT_N)
+        sa = (
+            tl.load(SA + batch * TOT_N + (rm + N_OFF))
+            if ALIGNED_M
+            else tl.load(SA + batch * TOT_N + (rm + N_OFF), rm < M, other=0.0)
+        )
+        a01, a23 = tl.split(tl.permute(tl.reshape(acc, (256, 2, 128)), (0, 2, 1)))
+        a0, a1 = tl.split(tl.permute(tl.reshape(a01, (256, 2, 64)), (0, 2, 1)))
+        a2, a3 = tl.split(tl.permute(tl.reshape(a23, (256, 2, 64)), (0, 2, 1)))
+        rm_h = (
+            tl.max_contiguous(tl.multiple_of(rm + N_OFF, 256), 256)
+            if (ALIGNED_M and (N_OFF % 256 == 0))
+            else (rm + N_OFF)
+        )
+        rr0 = pn * 256 + tl.arange(0, 64)
+        for ci in tl.static_range(4):
+            ap = a0 if ci == 0 else (a1 if ci == 1 else (a2 if ci == 2 else a3))
+            rr = rr0 + ci * 64
+            sb_c = (
+                tl.load(SB + batch * TOT_M + (rr + M_OFF))
+                if ALIGNED_N
+                else tl.load(SB + batch * TOT_M + (rr + M_OFF), rr < N, other=0.0)
             )
-            base = Out + batch * (TOT_M * TOT_N)
-            if BM == 256 and BN == 256:
-                # 4-way split store keeps 256x256 BF16/FP16 epilogue at zero
-                # register spills on C550 (2-way split spills 103 VGPRs).
-                v01, v23 = tl.split(
-                    tl.permute(tl.reshape(val, (2, 128, 256)), (1, 2, 0))
+            vc = tl.trans(
+                (ap.to(tl.float32) * sb_c[None, :] * sa[:, None]).to(
+                    Out.dtype.element_ty
                 )
-                v0, v1 = tl.split(tl.permute(tl.reshape(v01, (2, 64, 256)), (1, 2, 0)))
-                v2, v3 = tl.split(tl.permute(tl.reshape(v23, (2, 64, 256)), (1, 2, 0)))
-                rr = pm * 256 + tl.arange(0, 64)
-                tl.store(
-                    base + (rn[None, :] + M_OFF).to(tl.int64) * TOT_N + (rr[:, None] + N_OFF),
-                    v0,
-                    (rr[:, None] < M) & (rn[None, :] < N),
-                )
-                rr += 64
-                tl.store(
-                    base + (rn[None, :] + M_OFF).to(tl.int64) * TOT_N + (rr[:, None] + N_OFF),
-                    v1,
-                    (rr[:, None] < M) & (rn[None, :] < N),
-                )
-                rr += 64
-                tl.store(
-                    base + (rn[None, :] + M_OFF).to(tl.int64) * TOT_N + (rr[:, None] + N_OFF),
-                    v2,
-                    (rr[:, None] < M) & (rn[None, :] < N),
-                )
-                rr += 64
-                tl.store(
-                    base + (rn[None, :] + M_OFF).to(tl.int64) * TOT_N + (rr[:, None] + N_OFF),
-                    v3,
-                    (rr[:, None] < M) & (rn[None, :] < N),
-                )
+            )
+            ptr = base + (rr[:, None] + M_OFF).to(tl.int64) * TOT_N + rm_h[None, :]
+            if ALIGNED_OUT:
+                tl.store(ptr, vc, eviction_policy="evict_first")
             else:
                 tl.store(
-                    base + (rn[None, :] + M_OFF).to(tl.int64) * TOT_N + (rm[:, None] + N_OFF),
-                    val,
-                    (rm[:, None] < M) & (rn[None, :] < N),
+                    ptr,
+                    vc,
+                    (rr[:, None] < N) & (rm[None, :] < M),
+                    eviction_policy="evict_first",
                 )
-        else:
-            sa = tl.load(SA + batch * TOT_M + (rm + M_OFF), rm < M, other=0.0)
-            sb = tl.load(SB + batch * TOT_N + (rn + N_OFF), rn < N, other=0.0)
-            val = (acc.to(tl.float32) * sa[:, None] * sb[None, :]).to(
+    elif SPLIT_K == 1 and TRANSPOSED_OUT:
+        base = Out + batch * (TOT_M * TOT_N)
+        sa = tl.load(SA + batch * TOT_N + (rm + N_OFF), rm < M, other=0.0)
+        sb = tl.load(SB + batch * TOT_M + (rn + M_OFF), rn < N, other=0.0)
+        val = (acc.to(tl.float32) * sb[None, :] * sa[:, None]).to(Out.dtype.element_ty)
+        tl.store(
+            base + (rn[None, :] + M_OFF).to(tl.int64) * TOT_N + (rm[:, None] + N_OFF),
+            val,
+            (rm[:, None] < M) & (rn[None, :] < N),
+        )
+    elif SPLIT_K == 1 and BM == 256 and BN == 256:
+        base = Out + batch * (TOT_M * TOT_N)
+        sb = (
+            tl.load(SB + batch * TOT_N + (rn + N_OFF))
+            if ALIGNED_N
+            else tl.load(SB + batch * TOT_N + (rn + N_OFF), rn < N, other=0.0)
+        )
+        a01, a23 = tl.split(tl.permute(tl.reshape(acc, (2, 128, 256)), (1, 2, 0)))
+        a0, a1 = tl.split(tl.permute(tl.reshape(a01, (2, 64, 256)), (1, 2, 0)))
+        a2, a3 = tl.split(tl.permute(tl.reshape(a23, (2, 64, 256)), (1, 2, 0)))
+        rn_h = (
+            tl.max_contiguous(tl.multiple_of(rn + N_OFF, 256), 256)
+            if (ALIGNED_N and (N_OFF % 256 == 0))
+            else (rn + N_OFF)
+        )
+        rr0 = pm * 256 + tl.arange(0, 64)
+        for ci in tl.static_range(4):
+            ap = a0 if ci == 0 else (a1 if ci == 1 else (a2 if ci == 2 else a3))
+            rr = rr0 + ci * 64
+            sa_c = (
+                tl.load(SA + batch * TOT_M + (rr + M_OFF))
+                if ALIGNED_M
+                else tl.load(SA + batch * TOT_M + (rr + M_OFF), rr < M, other=0.0)
+            )
+            vc = (ap.to(tl.float32) * sa_c[:, None] * sb[None, :]).to(
                 Out.dtype.element_ty
             )
-            base = Out + batch * (TOT_M * TOT_N)
-            if BM == 256 and BN == 256:
-                v01, v23 = tl.split(
-                    tl.permute(tl.reshape(val, (2, 128, 256)), (1, 2, 0))
-                )
-                v0, v1 = tl.split(tl.permute(tl.reshape(v01, (2, 64, 256)), (1, 2, 0)))
-                v2, v3 = tl.split(tl.permute(tl.reshape(v23, (2, 64, 256)), (1, 2, 0)))
-                rr = pm * 256 + tl.arange(0, 64)
-                tl.store(
-                    base + (rr[:, None] + M_OFF).to(tl.int64) * TOT_N + (rn[None, :] + N_OFF),
-                    v0,
-                    (rr[:, None] < M) & (rn[None, :] < N),
-                )
-                rr += 64
-                tl.store(
-                    base + (rr[:, None] + M_OFF).to(tl.int64) * TOT_N + (rn[None, :] + N_OFF),
-                    v1,
-                    (rr[:, None] < M) & (rn[None, :] < N),
-                )
-                rr += 64
-                tl.store(
-                    base + (rr[:, None] + M_OFF).to(tl.int64) * TOT_N + (rn[None, :] + N_OFF),
-                    v2,
-                    (rr[:, None] < M) & (rn[None, :] < N),
-                )
-                rr += 64
-                tl.store(
-                    base + (rr[:, None] + M_OFF).to(tl.int64) * TOT_N + (rn[None, :] + N_OFF),
-                    v3,
-                    (rr[:, None] < M) & (rn[None, :] < N),
-                )
+            ptr = base + (rr[:, None] + M_OFF).to(tl.int64) * TOT_N + rn_h[None, :]
+            if ALIGNED_OUT:
+                tl.store(ptr, vc, eviction_policy="evict_first")
             else:
                 tl.store(
-                    base + (rm[:, None] + M_OFF).to(tl.int64) * TOT_N + (rn[None, :] + N_OFF),
-                    val,
-                    (rm[:, None] < M) & (rn[None, :] < N),
+                    ptr,
+                    vc,
+                    (rr[:, None] < M) & (rn[None, :] < N),
+                    eviction_policy="evict_first",
                 )
+    elif SPLIT_K == 1:
+        base = Out + batch * (TOT_M * TOT_N)
+        sa = tl.load(SA + batch * TOT_M + (rm + M_OFF), rm < M, other=0.0)
+        sb = tl.load(SB + batch * TOT_N + (rn + N_OFF), rn < N, other=0.0)
+        val = (acc.to(tl.float32) * sa[:, None] * sb[None, :]).to(Out.dtype.element_ty)
+        tl.store(
+            base + (rm[:, None] + M_OFF).to(tl.int64) * TOT_N + (rn[None, :] + N_OFF),
+            val,
+            (rm[:, None] < M) & (rn[None, :] < N),
+        )
     else:
         base = Out + ((batch * SPLIT_K + split).to(tl.int64) * (M * N))
         if SPLIT_STORE:
@@ -727,8 +748,8 @@ def _select_tle_config(batch: int, rows: int, cols: int, k: int):
         if rows <= 96:
             return (32, 32, 128, 4, 2, True, 2, 2, 1, False, False)
         if rows <= 128:
-            return (64, 64, 128, 3, 3, True, 2, 2, 2, False, False)
-        if rows <= 160:
+            return (64, 64, 128, 4, 3, True, 2, 2, 2, False, False)
+        if rows <= 152:
             return (64, 64, 128, 2, 4, False, 2, 2, 1, False, True)
         if rows <= 192:
             return (64, 64, 128, 3, 2, True, 2, 2, 1, False, False)
@@ -1069,7 +1090,7 @@ def _run_c550_fast(
             m1,
             M,
             use_int64,
-            4,
+            1,
         )
         return out
 
@@ -1158,11 +1179,53 @@ def _run_c550_fast(
                 use_int64,
                 1,
             )
-            tail_cfg = (
-                (64, 64, 128, 2, 1, False, 2, 2, 4, False, True)
-                if m2 <= 512
-                else (64, 128, 128, 2, 1, False, 2, 4, 4, False, True)
-            )
+            if m2 <= 512:
+                tiles_t = triton.cdiv(m2, 128) * triton.cdiv(N, 128)
+                partial_t, _ = _get_splitk_workspace(A.device, 3 * m2 * N, 1)
+                bmm_int8_triton_kernel[(tiles_t, 3, 1)](
+                    A,
+                    B,
+                    A_scale,
+                    B_scale,
+                    partial_t,
+                    m2,
+                    N,
+                    K,
+                    128,
+                    128,
+                    128,
+                    3,
+                    1,
+                    False,
+                    True,
+                    m1,
+                    M,
+                    0,
+                    0,
+                    use_int64,
+                    0,
+                    1,
+                    num_warps=8,
+                    num_stages=2,
+                    pipeline="basic",
+                    scenario="storeCoalesce",
+                    enable_fp_fusion=False,
+                )
+                sa_tail = A_scale.reshape(1, M)[:, m1:M]
+                bmm_int8_reduce_split_kernel[(triton.cdiv(m2 * N, 1024), 1)](
+                    partial_t,
+                    sa_tail,
+                    B_scale,
+                    out[:, m1:M, :],
+                    m2,
+                    N,
+                    3,
+                    1024,
+                    num_warps=4,
+                    enable_fp_fusion=False,
+                )
+                return out
+            tail_cfg = (64, 64, 128, 2, 1, False, 2, 2, 1, False, True)
             _launch_tle_slice(
                 A, B, A_scale, B_scale, out, 1, m2, N, K, tail_cfg, m1, M, use_int64
             )
