@@ -506,6 +506,178 @@ def _geqrf_pack_lower_kernel(
         )
 
 
+@libentry()
+@triton.jit
+def _geqrf_nd_copy_kernel(
+    X,
+    Y,
+    NUMEL: tl.constexpr,
+    SHAPE: tl.constexpr,
+    STRIDES: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # Flat grid copy honouring arbitrary input strides (non-contiguous views).
+    pid = tl.program_id(0)
+    npids = tl.num_programs(0)
+    nblocks = tl.cdiv(NUMEL, BLOCK)
+    for blk in tl.range(pid, nblocks, npids):
+        idx = blk * BLOCK + tl.arange(0, BLOCK)
+        mask = idx < NUMEL
+        rem = idx
+        offset = tl.full((BLOCK,), 0, tl.int64)
+        for axis in tl.static_range(len(SHAPE) - 1, -1, -1):
+            offset += (rem % SHAPE[axis]) * STRIDES[axis]
+            rem = rem // SHAPE[axis]
+        tl.store(Y + idx, tl.load(X + offset, mask=mask, other=0), mask=mask)
+
+
+def _geqrf_copy_strided(X):
+    Y = torch.empty(X.shape, dtype=X.dtype, device=X.device)
+    numel = X.numel()
+    if numel:
+        grid = (min(triton.cdiv(numel, 256), _MAX_GRID_X),)
+        _geqrf_nd_copy_kernel[grid](X, Y, numel, tuple(X.shape), tuple(X.stride()), 256)
+    return Y
+
+
+def _geqrf_contiguous_nd(X):
+    if X.is_contiguous():
+        return X
+    return _geqrf_copy_strided(X)
+
+
+@libentry()
+@triton.jit(do_not_specialize=["J"])
+def _geqrf_reverse_columns(
+    W,
+    T,
+    G,
+    V,
+    S,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    J,
+    BM: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    nr = N - J - 1
+    b = pid // nr
+    c = J + 1 + pid - b * nr
+    r = tl.arange(0, BM)
+    mask = (r >= J) & (r < M)
+    packed = tl.load(W + b * M * N + r * N + J, r < M, other=0)
+    v = tl.where(r == J, 1.0, tl.where(r > J, packed, 0.0))
+    tau = tl.load(T + b * K + J)
+    y = tl.load(W + b * M * N + r * N + c, mask, other=0)
+    g = tl.load(G + b * M * N + r * N + c, mask, other=0)
+    # H is its own inverse: recover the input column without forward replay.
+    x = y - tau * v * tl.sum(v * y, 0)
+    s = tl.sum(v * x, 0)
+    vg = tl.sum(v * g, 0)
+    tl.store(V + b * M * N + r * N + c, -tau * (g * s + x * vg), mask)
+    tl.store(S + b * N + c, -vg * s)
+    tl.store(W + b * M * N + r * N + c, x, mask)
+    tl.store(G + b * M * N + r * N + c, g - tau * v * vg, mask)
+
+
+@libentry()
+@triton.jit(do_not_specialize=["J"])
+def _geqrf_reduce_v(V, GV, M: tl.constexpr, N: tl.constexpr, J, BN: tl.constexpr):
+    pid = tl.program_id(0)
+    nr = M - J - 1
+    b = pid // nr
+    r = J + 1 + pid - b * nr
+    c = tl.arange(0, BN)
+    values = tl.load(V + b * M * N + r * N + c, (c > J) & (c < N), other=0)
+    tl.store(GV + b * M + r, tl.sum(values, 0))
+
+
+@libentry()
+@triton.jit(do_not_specialize=["J"])
+def _geqrf_reverse_vector(
+    W,
+    T,
+    G,
+    GT,
+    GV,
+    S,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    J,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+):
+    b = tl.program_id(0)
+    r = tl.arange(0, BM)
+    c = tl.arange(0, BN)
+    tail = (r > J) & (r < M)
+    p = tl.load(W + b * M * N + r * N + J, r < M, other=0)
+    beta = tl.sum(tl.where(r == J, p, 0), 0)
+    tau = tl.load(T + b * K + J)
+    safe = tau != 0
+    denom = tl.where(safe, -beta * tau, 1.0)
+    alpha = beta * (1.0 - tau)
+    x = tl.where(r == J, alpha, tl.where(tail, p * denom, 0.0))
+    gp = tl.load(G + b * M * N + r * N + J, r < M, other=0)
+    gv = tl.load(GV + b * M + r, tail & (J + 1 < N), other=0)
+    dr = tl.where(tail, gp + gv, 0.0)
+    gd = tl.where(safe, -tl.sum(dr * p, 0) / denom, 0.0)
+    st = tl.load(S + b * N + c, (c > J) & (c < N), other=0)
+    gtau = tl.load(GT + b * K + J) + tl.sum(st, 0)
+    gb = tl.sum(tl.where(r == J, gp, 0), 0) - gd
+    beta_safe = tl.where(safe, beta, 1.0)
+    gb += tl.where(safe, gtau * alpha / (beta_safe * beta_safe), 0.0)
+    ga = gd - tl.where(safe, gtau / beta_safe, 0.0)
+    # d beta / d x = x / beta for the fixed-sign Householder branch.
+    gx = tl.where(tail, dr / denom + tl.where(safe, gb * x / beta_safe, 0.0), 0.0)
+    ga += tl.where(safe, gb * alpha / beta_safe, gb)
+    gx = tl.where(r == J, ga, gx)
+    tl.store(G + b * M * N + r * N + J, gx, (r >= J) & (r < M))
+    tl.store(W + b * M * N + r * N + J, x, (r >= J) & (r < M))
+
+
+def geqrf_backward(grad_a, grad_tau, a, tau):
+    """First-order real packed-QR adjoint, an extension absent from native ATen.
+
+    Invert one Householder step at a time in Triton and propagate its adjoint.
+    Workspace is O(batch*m*n); no Python tensor arithmetic or device-to-host
+    scalar decisions are used. The tau=0 branch follows the forward convention.
+    """
+    m, n = a.shape[-2:]
+    k = min(m, n)
+    batches = tau.numel() // k if k else 0
+    g = torch.empty(a.shape, dtype=a.dtype, device=a.device)
+    if not a.numel():
+        return g
+    # Private copies: reverse steps modify both the packed state and its adjoint.
+    w = _geqrf_copy_strided(a)
+    if grad_a is None:
+        g = torch.zeros(a.shape, dtype=a.dtype, device=a.device)
+    else:
+        g = _geqrf_copy_strided(grad_a)
+    gt = (
+        torch.zeros(tau.shape, dtype=tau.dtype, device=tau.device)
+        if grad_tau is None
+        else _geqrf_copy_strided(grad_tau)
+    )
+    tau = _geqrf_copy_strided(tau)
+    v = torch.empty(a.shape, dtype=a.dtype, device=a.device)
+    gv = torch.empty((batches, m), dtype=a.dtype, device=a.device)
+    s = torch.empty((batches, n), dtype=a.dtype, device=a.device)
+    bm, bn = triton.next_power_of_2(m), triton.next_power_of_2(n)
+    for j in range(k - 1, -1, -1):
+        if j + 1 < n:
+            _geqrf_reverse_columns[(batches * (n - j - 1),)](
+                w, tau, g, v, s, m, n, k, j, bm
+            )
+            if j + 1 < m:
+                _geqrf_reduce_v[(batches * (m - j - 1),)](v, gv, m, n, j, bn)
+        _geqrf_reverse_vector[(batches,)](w, tau, g, gt, gv, s, m, n, k, j, bm, bn)
+    return g
+
+
 def _launch_panel(W, V, tau, m, k, kk, ib_active, B, num_warps=4):
     """Single-CTA transposed-tile panel factorisation (geqrf's own kernel)."""
     M = m - kk
@@ -569,18 +741,8 @@ def _launch_trailing(V, Tp, C, m_rows, p, ib, B):
     )
 
 
-def geqrf(A):
-    """Packed Householder QR factorisation (LAPACK GEQRF).
-
-    Args:
-        A: (..., m, n) float32/float64 tensor.
-
-    Returns:
-        (a, tau): ``a`` is (..., m, n) with R in the upper triangle and the
-        Householder vectors packed below the diagonal of the first
-        k = min(m, n) columns; ``tau`` is (..., k).
-    """
-    logger.debug("GEMS_ENFLAME_GCU400 GEQRF")
+def _geqrf_forward_gcu(A):
+    """Packed Householder QR factorisation core (LAPACK GEQRF)."""
     if A.dim() < 2:
         raise RuntimeError("geqrf: input must have at least 2 dimensions")
     if A.dtype not in (torch.float32, torch.float64):
@@ -589,6 +751,7 @@ def geqrf(A):
             f"got dtype={A.dtype}"
         )
 
+    A = _geqrf_contiguous_nd(A)
     shape = A.shape
     m, n = shape[-2], shape[-1]
     k = m if m < n else n
@@ -734,3 +897,32 @@ def geqrf(A):
             num_warps=4,
         )
     return a.reshape(*shape[:-2], m, n), tau.reshape(*shape[:-2], k)
+
+
+class _Geqrf(torch.autograd.Function):
+    """First-order differentiable packed QR; native geqrf has no derivative."""
+
+    @staticmethod
+    def forward(ctx, A):
+        a, tau = _geqrf_forward_gcu(A)
+        ctx.set_materialize_grads(False)
+        ctx.save_for_backward(a, tau)
+        return a, tau
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad_a, grad_tau):
+        a, tau = ctx.saved_tensors
+        return geqrf_backward(grad_a, grad_tau, a, tau)
+
+
+def geqrf(A):
+    """Real packed Householder QR with a first-order autograd extension.
+
+    Native PyTorch geqrf does not implement a derivative. FlagGems differentiates
+    the packed reflector convention for float32/float64 away from branch changes.
+    """
+    logger.debug("GEMS_ENFLAME_GCU400 GEQRF")
+    if torch.is_grad_enabled() and A.requires_grad:
+        return _Geqrf.apply(A)
+    return _geqrf_forward_gcu(A)
