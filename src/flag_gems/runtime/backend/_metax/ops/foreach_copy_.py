@@ -29,9 +29,13 @@ Architecture: pairs are classified on the host into
   launch per pair using an int64 descriptor table.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 MAX_DIMS = 8
 META = 32
@@ -410,6 +414,7 @@ def _is_two_step(dd, sd):
 # entry point
 # ---------------------------------------------------------------------------
 def foreach_copy_(self, src, non_blocking=False):
+    logger.debug("GEMS_METAX FOREACH_COPY_")
     if type(self) is list:
         dsts = self
     elif isinstance(self, torch.Tensor):

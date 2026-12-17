@@ -43,6 +43,8 @@ Kernel shape: vec-explicit.
                     tl.load, which is correct but runs on the scalar unit.
 """
 
+import logging
+
 import torch
 
 try:  # torch_npu must be imported before triton on this target
@@ -53,6 +55,8 @@ except Exception:  # pragma: no cover
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 def _parse_2tuple(x, name):
@@ -322,7 +326,8 @@ def _padded_input(x, pH, pW, nvec):
     return xp
 
 
-def im2col(input, kernel_size, dilation=1, padding=0, stride=1):
+def _im2col_impl(input, kernel_size, dilation=1, padding=0, stride=1):
+    logger.debug("GEMS_ASCEND IM2COL")
     x = input
     if x.ndim == 3:
         x = x.unsqueeze(0)
@@ -429,3 +434,42 @@ def im2col(input, kernel_size, dilation=1, padding=0, stride=1):
         LOAD_MODE=load_mode,
     )
     return out if input.ndim == 4 else out.squeeze(0)
+
+
+class Im2colFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, input, kernel_size, dilation, padding, stride):
+        if input.ndim not in (3, 4):
+            raise ValueError("im2col expects input of shape (N, C, H, W) or (C, H, W)")
+        ctx.input_size = (input.shape[-2], input.shape[-1])
+        ctx.kernel_size = _parse_2tuple(kernel_size, "kernel_size")
+        ctx.dilation = _parse_2tuple(dilation, "dilation")
+        ctx.padding = _parse_2tuple(padding, "padding")
+        ctx.stride = _parse_2tuple(stride, "stride")
+        return _im2col_impl(input, kernel_size, dilation, padding, stride)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        from flag_gems.ops.im2col import im2col_backward
+
+        return (
+            im2col_backward(
+                grad_output,
+                ctx.input_size,
+                ctx.kernel_size,
+                ctx.dilation,
+                ctx.padding,
+                ctx.stride,
+            ),
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+def im2col(input, kernel_size, dilation=1, padding=0, stride=1):
+    logger.debug("GEMS_ASCEND IM2COL")
+    if torch.is_grad_enabled() and input.requires_grad:
+        return Im2colFunction.apply(input, kernel_size, dilation, padding, stride)
+    return _im2col_impl(input, kernel_size, dilation, padding, stride)

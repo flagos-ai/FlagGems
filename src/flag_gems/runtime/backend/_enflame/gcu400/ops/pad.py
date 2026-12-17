@@ -483,7 +483,7 @@ _pad_func = PadFunction()
 
 
 def pad(self, pad, mode="constant", value=None):
-    logger.debug("GEMS_ENFLAME CONSTANT_PAD_ND")
+    logger.debug("GEMS_ENFLAME_GCU400 PAD")
 
     ndim = self.ndim
 
