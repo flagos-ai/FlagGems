@@ -13505,6 +13505,18 @@ ops:
   - LinearAlg
   stages:
   - alpha: '5.5'
+- id: linalg_pinv_backward
+  description: |
+    Computes input gradients of the Moore-Penrose pseudoinverse through the linalg_pinv autograd wrapper.
+  for:
+    - linalg_pinv
+  labels:
+    - aten
+    - KernelGen
+  kind:
+    - LinearAlg
+  stages:
+    - alpha: '5.6'
 - id: linalg_polar
   description: Computes the right polar decomposition A = U @ H.
   for:
