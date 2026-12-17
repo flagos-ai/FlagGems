@@ -221,6 +221,16 @@ def test_clamp_max__value_ranges(shape, rng, dtype):
     utils.gems_assert_close(res_out, ref_out, dtype)
 
 
+# torch_xpu's native scalar clamp_max / clamp_max_ returns the input unchanged
+# when the bound is NaN, while ATen CPU and torch_xpu's tensor overload
+# propagate NaN.  Compare the Gems scalar path against an independent CPU ATen
+# reference for KLX NaN scalar bounds.
+def _klx_nan_scalar_reference(ref_inp, max):
+    if flag_gems.vendor_name == "kunlunxin" and isinstance(max, float) and max != max:
+        return ref_inp.cpu()
+    return ref_inp
+
+
 # Scalar params sweep: bool, int boundaries, float boundaries incl. inf/nan.
 # The nan scalar is included now that the kernel propagates NaN like ATen
 # (propagate_nan=ALL); previously it was dropped because tl.minimum returned
@@ -260,7 +270,7 @@ def test_clamp_max_params(shape, max, dtype):
         if not -(2**15) <= max <= 2**15 - 1:
             pytest.skip("int64-range scalar overflows fp16 in ATen")
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp)
+    ref_inp = _klx_nan_scalar_reference(utils.to_reference(inp), max)
 
     ref_out = torch.clamp_max(ref_inp, max)
     res_out = flag_gems.clamp_max(inp, max)
@@ -276,7 +286,7 @@ def test_clamp_max__params(shape, max, dtype):
         if not -(2**15) <= max <= 2**15 - 1:
             pytest.skip("int64-range scalar overflows fp16 in ATen")
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp.clone())
+    ref_inp = _klx_nan_scalar_reference(utils.to_reference(inp.clone()), max)
 
     ref_out = ref_inp.clamp_max_(max)
     res_out = flag_gems.clamp_max_(inp, max)
@@ -293,6 +303,32 @@ CLAMP_BROADCAST_CASES = [
     ((16, 128, 64, 60), (1, 1, 64, 60)),
     ((16, 128, 64, 60), (16, 1, 1, 1)),
 ]
+
+
+@pytest.mark.clamp_max
+@pytest.mark.parametrize("other_shape", [(), (8,)])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_clamp_max_tensor_nan_bound(other_shape, dtype):
+    inp = torch.randn((4, 8), dtype=dtype, device=flag_gems.device)
+    other = torch.full(other_shape, float("nan"), dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp)
+    ref_other = utils.to_reference(other)
+    ref_out = torch.clamp_max(ref_inp, ref_other)
+    res_out = flag_gems.clamp_tensor(inp, mini=None, maxi=other)
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+
+
+@pytest.mark.clamp_max
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_clamp_max_tensor_nan_input(dtype):
+    inp = torch.randn((4, 8), dtype=dtype, device=flag_gems.device)
+    inp[0, 0] = float("nan")
+    other = torch.full((8,), 0.5, dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp)
+    ref_other = utils.to_reference(other)
+    ref_out = torch.clamp_max(ref_inp, ref_other)
+    res_out = flag_gems.clamp_tensor(inp, mini=None, maxi=other)
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
 
 @pytest.mark.clamp_max

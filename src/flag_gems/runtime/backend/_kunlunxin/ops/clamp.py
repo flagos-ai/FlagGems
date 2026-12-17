@@ -75,7 +75,15 @@ def clamp_func_min_tensor(x, mini):
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")], config=clamp_tensor_config)
 @triton.jit
 def clamp_func_max_tensor(x, maxi):
-    return tl.minimum(maxi, x)
+    # Evaluate in fp32 and select NaN operands explicitly: on the bf16
+    # lowering even the fp32 cast + propagate_nan drops a NaN from the second
+    # operand (min(nan, bound) returned bound).
+    xf = x.to(tl.float32)
+    mf = maxi.to(tl.float32)
+    r = tl.minimum(mf, xf)
+    r = tl.where(xf == xf, r, xf)
+    r = tl.where(mf == mf, r, mf)
+    return r
 
 
 def _clamp_out_alloc_ok(a, *others):
