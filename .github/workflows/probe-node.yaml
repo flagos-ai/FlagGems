@@ -1,77 +1,40 @@
-# Copyright 2026 FlagOS Contributors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
-name: "probe node"
-
-# Manually probe a self-hosted runner's environment (driver / CUDA / OS) so we
-# can pick the correct backend profile for it (e.g. nvidia-cuda133 vs
-# nvidia-cuda128). Needs only bash on the runner.
-
+name: A100 PyPI packaging check
+run-name: A100 Pod to PyPI – packaging
 on:
   workflow_dispatch:
-    inputs:
-      runner:
-        description: "Self-hosted runner label to probe (e.g. h100, a100, h20)"
-        required: true
-        default: "h100"
-
-permissions:
-  contents: read
-
+permissions: {}
 jobs:
-  probe:
-    runs-on: ${{ inputs.runner }}
+  packaging:
+    runs-on: nvidia-a100-0
+    timeout-minutes: 12
+    container:
+      image: nvcr.m.daocloud.io/nvidia/pytorch:26.03-py3
+      options: --gpus all --shm-size=256g --ulimit memlock=-1 --ulimit stack=67108864
     steps:
-      - name: Probe node environment
+      - name: Check PyPI from the examples container
         shell: bash
+        env:
+          RUNNER_ID: ${{ runner.name }}
         run: |
-          {
-            echo "## Node probe: \`${{ inputs.runner }}\`"
-            echo '```'
-            echo "uname:   $(uname -a)"
-            echo "python3: $(python3 --version 2>&1)"
-            echo
-
-            echo "=== container / virtualization ==="
-            if [ -f /.dockerenv ]; then
-              echo "container: yes (/.dockerenv present)"
-            elif grep -qaE 'docker|containerd|kubepods|lxc' /proc/1/cgroup 2>/dev/null; then
-              echo "container: yes (cgroup: $(grep -aE 'docker|containerd|kubepods|lxc' /proc/1/cgroup | head -1))"
-            else
-              echo "container: no / undetected"
-            fi
-            echo "systemd-detect-virt: $(systemd-detect-virt 2>/dev/null || echo 'n/a')"
-            echo "pid1: $(cat /proc/1/comm 2>/dev/null || echo '?')"
-            echo
-
-            echo "=== host memory / cgroup limit ==="
-            free -h 2>/dev/null || echo "free: not found"
-            for f in /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory/memory.limit_in_bytes; do
-              [ -r "$f" ] && echo "cgroup mem limit ($f): $(cat "$f")"
-            done
-            echo
-
-            echo "=== nvidia-smi ==="
-            nvidia-smi 2>&1 || echo "nvidia-smi: not found"
-            echo
-            echo "=== GPU memory (total / used / free, MiB) ==="
-            nvidia-smi --query-gpu=index,name,memory.total,memory.used,memory.free \
-              --format=csv,noheader 2>&1 || echo "nvidia-smi query: not found"
-            echo
-            echo "=== nvcc --version ==="
-            nvcc --version 2>&1 || echo "nvcc: not found"
-            echo
-            echo "=== /usr/local/cuda* ==="
-            ls -d /usr/local/cuda* 2>/dev/null || echo "no /usr/local/cuda*"
-          } | tee -a "$GITHUB_STEP_SUMMARY"
+          set -uo pipefail
+          stamp() { TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S %z'; }
+          echo "runner=$RUNNER_ID pod_hostname=$(hostname) start=$(stamp)"
+          python - <<'PY'
+          import os
+          from urllib.request import getproxies, proxy_bypass
+          proxies = getproxies()
+          print("https_proxy_configured=", bool(proxies.get("https") or proxies.get("all")))
+          print("pypi_bypasses_proxy=", proxy_bypass("pypi.org"))
+          PY
+          url=https://pypi.org/simple/packaging/
+          echo "index GET start=$(stamp) url=$url"
+          curl --silent --show-error --fail --connect-timeout 100 --max-time 130 \
+            --output /dev/null --write-out 'connect_status=%{http_connect} http=%{http_code} dns_s=%{time_namelookup} tcp_s=%{time_connect} tls_s=%{time_appconnect} first_byte_s=%{time_starttransfer} total_s=%{time_total} bytes=%{size_download}\n' "$url" && get_rc=0 || get_rc=$?
+          echo "index GET end=$(stamp) exit=$get_rc"
+          dest=$(mktemp -d)
+          echo "pip download start=$(stamp)"
+          python -m pip --disable-pip-version-check download --no-deps --only-binary=:all: \
+            --no-cache-dir --index-url https://pypi.org/simple --timeout 100 --retries 0 \
+            --dest "$dest" 'packaging>=24.0' && pip_rc=0 || pip_rc=$?
+          echo "pip download end=$(stamp) exit=$pip_rc"
+          (( get_rc == 0 && pip_rc == 0 ))
