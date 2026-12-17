@@ -488,3 +488,26 @@ def test_ldexp_backward_float_exponent(dtype):
     res_d, res_o = flag_gems.ldexp_backward(out_grad, self.detach(), other.detach())
     utils.gems_assert_close(res_d, ref_dself, dtype)
     utils.gems_assert_close(res_o, ref_dother, dtype)
+
+
+@pytest.mark.parametrize(
+    "op_name",
+    [
+        pytest.param("igammac", marks=pytest.mark.igammac),
+        pytest.param("im2col", marks=pytest.mark.im2col),
+        pytest.param("index_add", marks=pytest.mark.index_add),
+        pytest.param("ldexp.Tensor", marks=pytest.mark.ldexp),
+        pytest.param("lgamma", marks=pytest.mark.lgamma),
+        pytest.param("rad2deg", marks=pytest.mark.rad2deg),
+    ],
+)
+def test_autograd_fallthrough_dispatch_registration(op_name):
+    _, kernel, _, dispatch_keys = next(
+        item for item in flag_gems._FULL_CONFIG if item[0] == op_name
+    )
+    with torch.library._scoped_library("aten", "IMPL") as lib:
+        op_registrar = flag_gems.GeneralOpRegistrar((), lib=lib)
+        op_registrar.register_impl(op_name, kernel, dispatch_keys)
+        assert dispatch_keys == (
+            (f"Autograd{op_registrar.reg_key}", torch.library.fallthrough_kernel),
+        )
