@@ -475,7 +475,6 @@ def test_mode_backward_empty_rows(dtype):
     assert grad.numel() == 0
 
 
-
 @pytest.mark.mode_backward
 def test_mode_backward_large_tile_grid():
     """Tile counts exceeding CUDA's 65535 grid.y limit must succeed."""
