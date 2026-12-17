@@ -30,7 +30,7 @@ from flag_gems import (
     std_mean_names_dim,
 )
 
-from . import base
+from . import base, consts
 
 pytestmark = pytest.mark.skipif(
     flag_gems.vendor_name == "ascend"
@@ -49,6 +49,10 @@ _ENFLAME_NAMED_API_MISSING = (
     flag_gems.vendor_name == "enflame" and not _NAMED_TENSOR_API
 )
 _NAMED_VARIANTS = {"std_mean_names_dim", "std_mean_correction_names"}
+_requires_named_tensors = pytest.mark.skipif(
+    not _NAMED_TENSOR_API and not _ENFLAME_NAMED_API_MISSING,
+    reason="this torch build does not expose named tensor APIs",
+)
 
 _STD_MEAN_OVERLOADS = {
     "std_mean": "default",
@@ -350,12 +354,14 @@ def test_std_mean_correction(dtype):
 
 
 @pytest.mark.std_mean_names_dim
+@_requires_named_tensors
 @pytest.mark.parametrize("dtype", STD_MEAN_DTYPES["std_mean_names_dim"])
 def test_std_mean_names_dim(dtype):
     StdMeanBenchmark("std_mean_names_dim", dtype).run()
 
 
 @pytest.mark.std_mean_correction_names
+@_requires_named_tensors
 @pytest.mark.parametrize("dtype", STD_MEAN_DTYPES["std_mean_correction_names"])
 def test_std_mean_correction_names(dtype):
     StdMeanBenchmark("std_mean_correction_names", dtype).run()
@@ -365,3 +371,21 @@ def test_std_mean_correction_names(dtype):
 @pytest.mark.parametrize("dtype", STD_MEAN_DTYPES["std_mean_correction_out"])
 def test_std_mean_correction_out(dtype):
     StdMeanBenchmark("std_mean_correction_out", dtype).run()
+
+
+@pytest.mark.std_mean_backward
+def test_std_mean_backward():
+    # The harness times a single-output autograd call, so time the std output's
+    # backward (the mean backward shares the same chain).
+    # UnaryReductionBenchmark passes (inp, dim) for multi-dim shapes, so the
+    # callables must accept the dim argument.
+    bench = base.UnaryReductionBenchmark(
+        op_name="std_mean",
+        torch_op=lambda inp, dim=None: torch.std_mean(inp, dim=dim, keepdim=False)[0],
+        gems_op=lambda inp, dim=None: flag_gems.std_mean_correction(
+            inp, dim=dim, keepdim=False
+        )[0],
+        dtypes=consts.FLOAT_DTYPES,
+        is_backward=True,
+    )
+    bench.run()

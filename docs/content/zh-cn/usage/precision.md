@@ -19,35 +19,14 @@ weight: 46
  limitations under the License.
  -->
 
-
-<!--
-# Precision Checking (Experimental)
--->
 # 精度检查（实验性功能）
 
-<!--
-FlagGems provides an experimental precision-checking mechanism that
-automatically compares the output of FlagGems operators against native
-PyTorch (CPU) results, and logs any discrepancies to a file.
-This is useful for verifying numerical correctness during development.
--->
 *FlagGems* 提供了一个实验性的精度检查机制，能够自动将 FlagGems 算子的输出
 与原生 PyTorch（CPU）的计算结果进行对比，并将精度不一致的情况记录到日志文件中。
 这对于开发过程中验证数值正确性非常有用。
 
-<!--
-## How to Enable
--->
 ## 如何启用
 
-<!--
-Enabling precision checking requires two steps:
-1. Call `enable_precision_check()` from `flag_gems.logging_utils` to
-   configure the precision logger.
-2. Pass `PrecisionCheckRegister` as the `registrar` parameter to
-   `enable()` or `only_enable()`, so that operators are wrapped with
-   precision-checking logic.
--->
 启用精度检查需要两步：
 
 1. 从 `flag_gems.logging_utils` 中调用 `enable_precision_check()` 配置精度日志。
@@ -69,9 +48,6 @@ flag_gems.enable(registrar=PrecisionCheckRegister)
 output = model(input)
 ```
 
-<!--
-You can also use it with `only_enable()` to check specific operators:
--->
 也可以配合 `only_enable()` 仅对特定算子进行精度检查：
 
 ```python
@@ -85,26 +61,10 @@ flag_gems.only_enable(
 )
 ```
 
-<!--
-## Configuration
--->
 ## 配置参数
 
-<!--
-You can customize the precision checking behavior by passing parameters
-to `enable_precision_check()`.
--->
 您可以通过向 `enable_precision_check()` 传递参数来自定义精度检查的行为。
 
-<!--
-| Parameter      | Type        | Default                        | Description                                         |
-| -------------- | ----------- | ------------------------------ | --------------------------------------------------- |
-| `rtol`         | `float`     | `1e-4`                         | Relative tolerance                                  |
-| `atol`         | `float`     | `1e-5`                         | Absolute tolerance                                  |
-| `max_checks`   | `int`       | `10`                           | Max checks per operator before skipping             |
-| `log_once`     | `bool`      | `True`                         | Only log the first failure per operator             |
-| `path`         | `str`       | `~/.flaggems/precision.log`    | Log file path                                       |
--->
 | 参数名称       | 数据类型    | 默认值                         | 描述                                                   |
 | -------------- | ----------- | ------------------------------ | ------------------------------------------------------ |
 | `rtol`         | `float`     | `1e-4`                         | 相对误差容忍度                                         |
@@ -124,14 +84,8 @@ enable_precision_check(
 )
 ```
 
-<!--
-## Disabling
--->
 ## 关闭精度检查
 
-<!--
-To disable precision checking at runtime:
--->
 如需在运行时关闭精度检查：
 
 ```python
@@ -140,21 +94,11 @@ from flag_gems.logging_utils import disable_precision_check
 disable_precision_check()
 ```
 
-<!--
-## Log Output
--->
 ## 日志输出
 
-<!--
-Precision check results are written to `~/.flaggems/precision.log` by default.
-Only operators that fail the tolerance check will be logged.
--->
 精度检查的结果默认写入 `~/.flaggems/precision.log` 文件。
 只有未通过容忍度检查的算子才会被记录。
 
-<!--
-Sample log content:
--->
 日志输出示例：
 
 ```shell
@@ -162,26 +106,10 @@ $ cat ~/.flaggems/precision.log
 2025-05-19 10:00:01 [WARNING] Op: add.Tensor | FAIL | in: [(2, 3):torch.float16] | out: (2, 3):torch.float16 | max_abs: 1.200000e-03 | max_rel: 2.500000e-02 | rtol=0.01, atol=0.01
 ```
 
-<!--
-## Behavior Details
--->
 ## 行为细节
 
-<!--
-The precision checker has several built-in safeguards to minimize
-performance impact:
--->
 精度检查器内置了多项保护措施以尽量减少对性能的影响：
 
-<!--
-- Only the first N calls per operator are checked (controlled by `max_checks`)
-- Tensors larger than 1M elements are skipped to avoid copy overhead
-- Once an operator logs a failure, it will not be checked again
-- Pure layout/memory ops (clone, view, copy_, etc.) are automatically skipped
-- Random sampling ops (uniform_, normal_, etc.) are automatically skipped
-- `.out` variant operators are skipped
-- For float16/bfloat16 inputs, tolerance is automatically relaxed to at least 1e-2
--->
 - 每个算子仅检查前 N 次调用（由 `max_checks` 控制）
 - 超过 100 万元素的张量会被跳过，以避免大张量拷贝的开销
 - 一旦某个算子记录了一次失败，后续不再对其进行检查
@@ -190,19 +118,8 @@ performance impact:
 - `.out` 变体的算子也会被跳过
 - 对于 `float16` / `bfloat16` 类型的输入，容忍度会自动放宽到至少 `1e-2`
 
-<!--
-## How It Works
--->
 ## 工作原理
 
-<!--
-When `PrecisionCheckRegister` is used as the registrar, each operator
-is wrapped with a precision-checking decorator. The wrapper:
-1. Executes the FlagGems (GPU) implementation normally.
-2. Copies inputs to CPU and runs the native `aten` operator as reference.
-3. Compares the two results using the configured tolerance.
-4. Logs a warning if the results diverge beyond tolerance.
--->
 当使用 `PrecisionCheckRegister` 作为注册器时，每个算子会被包装上
 一个精度检查装饰器。该装饰器的工作流程为：
 
