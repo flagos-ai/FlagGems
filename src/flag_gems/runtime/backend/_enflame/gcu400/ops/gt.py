@@ -76,6 +76,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.scalar_utils import wrap_scalar_to_dtype
+
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
@@ -533,6 +535,7 @@ def gt_tensor_(A, B):
 
 def gt_scalar_(A, B):
     logger.debug("GEMS_ENFLAME_GCU400 GT_SCALAR_ ")
+    B = wrap_scalar_to_dtype(B, A.dtype)
     grad_enabled = torch.is_grad_enabled()
     if grad_enabled:
         _gt_check_inplace_leaf(A)

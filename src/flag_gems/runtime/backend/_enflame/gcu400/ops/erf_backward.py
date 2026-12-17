@@ -80,6 +80,11 @@ class ErfFunction(torch.autograd.Function):
         return erf_backward(grad_output, x)
 
 
+# Shared ErfFunction.backward resolves erf_backward from its own module globals.
+_shared_module = sys.modules.get("flag_gems.ops.erf_backward")
+if _shared_module is not None and _shared_module is not sys.modules[__name__]:
+    _shared_module.erf_backward = erf_backward
+
 # The shared erf() forward and the accuracy/perf tests bind ErfFunction from
 # this generic module path at import time, so publish the backend module there
 # (same pattern as conj_physical.py) to keep them on this kernel.
