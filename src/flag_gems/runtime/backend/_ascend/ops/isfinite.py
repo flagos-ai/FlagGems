@@ -28,8 +28,17 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.codegen_config_utils import get_codegen_config
 
 logger = logging.getLogger(__name__)
+
+# 4096 elements = 16 KB for fp32 inputs, well within the 192 KB UB.
+_BLOCK = 4096
+
+
+def _max_programs() -> int:
+    """Persistent program cap: Ascend's ``max_grid_size`` is the vector-core count."""
+    return get_codegen_config().max_grid_size[0]
 
 
 @triton.jit
@@ -38,14 +47,21 @@ def _isfinite_kernel(
     out_ptr,
     n_elements,
     BLOCK: tl.constexpr,
+    WIDE_OFFSETS: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_elements
-    x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    # IEEE identity: x - x == 0 iff x is finite; NaN/±inf give NaN != 0.
-    result = (x - x) == 0.0
-    tl.store(out_ptr + offs, result, mask=mask)
+    step = tl.num_programs(0)
+    num_tiles = tl.cdiv(n_elements, BLOCK)
+    for tile in range(pid, num_tiles, step):
+        if WIDE_OFFSETS:
+            offs = tile.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        else:
+            offs = tile * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n_elements
+        x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        # IEEE identity: x - x == 0 iff x is finite; NaN/±inf give NaN != 0.
+        result = (x - x) == 0.0
+        tl.store(out_ptr + offs, result, mask=mask)
 
 
 def isfinite(A: torch.Tensor) -> torch.Tensor:
@@ -63,9 +79,11 @@ def isfinite(A: torch.Tensor) -> torch.Tensor:
     a_flat = A.contiguous().reshape(-1)
     out_flat = out.reshape(-1)
 
-    BLOCK = 1024
-    grid = (triton.cdiv(n, BLOCK),)
+    block = _BLOCK
+    tiles = triton.cdiv(n, block)
+    grid = (min(tiles, _max_programs()),)
+    wide = n + block > 2**31 - 1
     with torch_device_fn.device(A.device):
-        _isfinite_kernel[grid](a_flat, out_flat, n, BLOCK=BLOCK)
+        _isfinite_kernel[grid](a_flat, out_flat, n, BLOCK=block, WIDE_OFFSETS=wide)
 
     return out
