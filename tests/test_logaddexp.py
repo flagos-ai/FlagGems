@@ -287,7 +287,6 @@ def test_logaddexp_backward_rejects_complex():
         flag_gems.logaddexp(y, x)
 
 
-
 @pytest.mark.logaddexp_backward
 def test_logaddexp_backward_empty_broadcast():
     """Broadcasting a non-empty tensor with an empty tensor yields zero/empty grads."""
