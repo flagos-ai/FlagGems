@@ -100,9 +100,9 @@ def _gradient(
     selected = (i < N * C * D) & (target != IGNORE) & (cls == target)
     if RED == 0:
         goff = row if GC else linear_offset(row, SH, GS)
+        g = tl.load(G + goff, selected, other=0).to(tl.float32)
     else:
-        goff = tl.full((B,), 0, tl.int32)
-    g = tl.load(G + goff, selected, other=0).to(tl.float32)
+        g = tl.load(G).to(tl.float32)
     if HAS_WEIGHT:
         weight = tl.load(W + target * WS, selected, other=0).to(tl.float32)
     else:
@@ -497,31 +497,9 @@ def nll_loss2d_backward(
     ignore_index=-100,
     total_weight=None,
 ):
-    logger.debug("GEMS NLL_LOSS2D_BWD")
-    N, C, D1, D2 = self.shape
-    D = D1 * D2
-    grad_output = grad_output.contiguous()
-    target = target.contiguous()
-    weight = None if weight is None else weight.contiguous()
-
-    grad_input = torch.zeros_like(self).contiguous()
-
-    grid = lambda meta: (triton.cdiv(N * D, meta["BLOCK_ND"]),)
-    with torch_device_fn.device(self.device):
-        nll_loss2d_backward_kernel[grid](
-            grad_output,
-            target,
-            weight,
-            grad_input,
-            ignore_index,
-            total_weight,
-            N,
-            C,
-            D,
-            reduction,
-        )
-
-    return grad_input
+    return make_nll_plan(self, spatial=True)(
+        grad_output, target, weight, reduction, ignore_index, total_weight
+    )
 
 
 class NllLossForwardFunction(torch.autograd.Function):

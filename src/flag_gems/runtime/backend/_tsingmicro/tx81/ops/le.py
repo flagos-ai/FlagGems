@@ -29,7 +29,7 @@ def le_func(x, y):
 
 
 def le(A, B):
-    logger.debug("GEMS_TSINGMICRO LE")
+    logger.debug("GEMS_TSINGMICRO_TX81 LE")
     return le_func(A, B)
 
 

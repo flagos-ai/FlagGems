@@ -30,6 +30,7 @@ allocates outputs, computes a few scalars and launches the kernel.
 """
 
 import logging
+import sys
 
 import torch
 import triton
@@ -124,10 +125,10 @@ def _cholesky_ex_kernel(
 _MAX_N = 64
 
 
-def linalg_cholesky_ex(self, upper=False, check_errors=False):
+def _linalg_cholesky_ex_forward(self, upper=False, check_errors=False):
     # ``aten::linalg_cholesky_ex`` defaults both flags, so they default here as
     # well; otherwise ``torch.linalg.cholesky_ex(A)`` cannot bind.
-    logger.debug("GEMS_ENFLAME LINALG_CHOLESKY_EX")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_CHOLESKY_EX")
     a = self
     if a.dim() < 2:
         raise RuntimeError(
@@ -201,6 +202,33 @@ def linalg_cholesky_ex(self, upper=False, check_errors=False):
             )
 
     return torch.return_types.linalg_cholesky_ex((out, info))
+
+
+class _CholeskyExBackward(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, self, upper, check_errors):
+        L, info = _linalg_cholesky_ex_forward(
+            self, upper=upper, check_errors=check_errors
+        )
+        ctx.save_for_backward(L)
+        ctx.upper = bool(upper)
+        return L, info
+
+    @staticmethod
+    def backward(ctx, grad_L, grad_info):
+        (L,) = ctx.saved_tensors
+        if grad_L is None:
+            return None, None, None
+        # Resolve the shared backward per call so wrappers on the shared module apply.
+        shared = sys.modules["flag_gems.ops.linalg_cholesky_ex"]
+        return shared.linalg_cholesky_ex_backward(grad_L, L, ctx.upper), None, None
+
+
+def linalg_cholesky_ex(self, upper=False, check_errors=False):
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_CHOLESKY_EX")
+    if torch.is_grad_enabled() and self.requires_grad and self.is_floating_point():
+        return _CholeskyExBackward.apply(self, bool(upper), bool(check_errors))
+    return _linalg_cholesky_ex_forward(self, upper=upper, check_errors=check_errors)
 
 
 __all__ = ["linalg_cholesky_ex"]

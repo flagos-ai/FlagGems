@@ -73,79 +73,86 @@ def col2im_kernel(
     BLOCK_H: tl.constexpr,
     BLOCK_W: tl.constexpr,
 ):
-    # Each program handles one (batch, channel) slice and a block of output positions
-    pid_nc = tl.program_id(0)
-    pid_hw = tl.program_id(1)
-
+    # Ascend folds a multi-dimensional grid into one coreDim capped at 65535.
+    # Keep a single persistent grid and stride over all (n, c, hw) work items.
     num_w_blocks = tl.cdiv(out_w, BLOCK_W)
-    h_block_idx = pid_hw // num_w_blocks
-    w_block_idx = pid_hw % num_w_blocks
+    num_h_blocks = tl.cdiv(out_h, BLOCK_H)
+    num_hw = num_w_blocks * num_h_blocks
+    total = batch_size * channels * num_hw
+    start = tl.program_id(0)
+    nprog = tl.num_programs(0)
+    for work in range(start, total, nprog):
+        pid_nc = work // num_hw
+        pid_hw = work % num_hw
+        h_block_idx = pid_hw // num_w_blocks
+        w_block_idx = pid_hw % num_w_blocks
 
-    n_idx = pid_nc // channels
-    c_idx = pid_nc % channels
+        n_idx = pid_nc // channels
+        c_idx = pid_nc % channels
 
-    h_out_offsets = h_block_idx * BLOCK_H + tl.arange(0, BLOCK_H)
-    w_out_offsets = w_block_idx * BLOCK_W + tl.arange(0, BLOCK_W)
+        h_out_offsets = h_block_idx * BLOCK_H + tl.arange(0, BLOCK_H)
+        w_out_offsets = w_block_idx * BLOCK_W + tl.arange(0, BLOCK_W)
 
-    # Accumulator for output values
-    sum_acc = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.float32)
+        # Accumulator for output values
+        sum_acc = tl.zeros((BLOCK_H, BLOCK_W), dtype=tl.float32)
 
-    # Base pointer to input for this batch
-    input_base_ptr = input_ptr + n_idx * in_stride_n
+        # Base pointer to input for this batch
+        input_base_ptr = input_ptr + n_idx * in_stride_n
 
-    # Iterate over kernel positions
-    for kh in tl.static_range(0, kernel_h):
-        for kw in tl.static_range(0, kernel_w):
-            # Compute the numerators for l_h and l_w
-            # l_h * stride_h = h + padding_h - kh * dilation_h
-            # l_w * stride_w = w + padding_w - kw * dilation_w
-            h_num = h_out_offsets[:, None] + padding_h - kh * dilation_h
-            w_num = w_out_offsets[None, :] + padding_w - kw * dilation_w
+        # Iterate over kernel positions
+        for kh in tl.static_range(0, kernel_h):
+            for kw in tl.static_range(0, kernel_w):
+                # Compute the numerators for l_h and l_w
+                # l_h * stride_h = h + padding_h - kh * dilation_h
+                # l_w * stride_w = w + padding_w - kw * dilation_w
+                h_num = h_out_offsets[:, None] + padding_h - kh * dilation_h
+                w_num = w_out_offsets[None, :] + padding_w - kw * dilation_w
 
-            # Check divisibility by stride
-            h_valid = (h_num % stride_h) == 0
-            w_valid = (w_num % stride_w) == 0
+                # Check divisibility by stride
+                h_valid = (h_num % stride_h) == 0
+                w_valid = (w_num % stride_w) == 0
 
-            # Compute l_h and l_w
-            l_h = h_num // stride_h
-            l_w = w_num // stride_w
+                # Compute l_h and l_w
+                l_h = h_num // stride_h
+                l_w = w_num // stride_w
 
-            # Check bounds for l_h and l_w
-            l_h_valid = (l_h >= 0) & (l_h < L_h)
-            l_w_valid = (l_w >= 0) & (l_w < L_w)
+                # Check bounds for l_h and l_w
+                l_h_valid = (l_h >= 0) & (l_h < L_h)
+                l_w_valid = (l_w >= 0) & (l_w < L_w)
 
-            # Combined mask
-            valid_mask = h_valid & w_valid & l_h_valid & l_w_valid
+                # Combined mask
+                valid_mask = h_valid & w_valid & l_h_valid & l_w_valid
 
-            # Compute input index
-            # c_k = c * kernel_h * kernel_w + kh * kernel_w + kw
-            c_k = c_idx * kernel_h * kernel_w + kh * kernel_w + kw
-            # l = l_h * L_w + l_w
-            l_idx = l_h * L_w + l_w
+                # Compute input index
+                # c_k = c * kernel_h * kernel_w + kh * kernel_w + kw
+                c_k = c_idx * kernel_h * kernel_w + kh * kernel_w + kw
+                # l = l_h * L_w + l_w
+                l_idx = l_h * L_w + l_w
 
-            # Compute input offset
-            input_offset = c_k * in_stride_ck + l_idx * in_stride_l
+                # Compute input offset
+                input_offset = c_k * in_stride_ck + l_idx * in_stride_l
 
-            # Load input value (use 0 for invalid positions)
-            input_val = tl.load(
-                input_base_ptr + input_offset, mask=valid_mask, other=0.0
-            )
+                # Load input value (use 0 for invalid positions)
+                input_val = tl.load(
+                    input_base_ptr + input_offset, mask=valid_mask, other=0.0
+                )
 
-            # Accumulate
-            sum_acc += input_val
+                # Accumulate
+                sum_acc += input_val
 
-    # Store output
-    out_base_ptr = output_ptr + n_idx * out_stride_n + c_idx * out_stride_c
-    out_offset = (
-        h_out_offsets[:, None] * out_stride_h + w_out_offsets[None, :] * out_stride_w
-    )
+        # Store output
+        out_base_ptr = output_ptr + n_idx * out_stride_n + c_idx * out_stride_c
+        out_offset = (
+            h_out_offsets[:, None] * out_stride_h
+            + w_out_offsets[None, :] * out_stride_w
+        )
 
-    out_mask = (h_out_offsets[:, None] < out_h) & (w_out_offsets[None, :] < out_w)
-    tl.store(
-        out_base_ptr + out_offset,
-        sum_acc.to(output_ptr.type.element_ty),
-        mask=out_mask,
-    )
+        out_mask = (h_out_offsets[:, None] < out_h) & (w_out_offsets[None, :] < out_w)
+        tl.store(
+            out_base_ptr + out_offset,
+            sum_acc.to(output_ptr.type.element_ty),
+            mask=out_mask,
+        )
 
 
 def _parse_col2im_params(output_size, kernel_size, dilation, padding, stride):
@@ -187,7 +194,43 @@ def _parse_col2im_params(output_size, kernel_size, dilation, padding, stride):
     )
 
 
+class Col2ImFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, input, output_size, kernel_size, dilation, padding, stride):
+        # The VJP never reads the forward input, only its shape and dtype, so a
+        # meta placeholder avoids both saving the tensor and the spurious
+        # in-place-version error that save_for_backward(input) would introduce.
+        ctx.saved_meta = torch.empty(input.shape, dtype=input.dtype, device="meta")
+        ctx.bwd_args = (output_size, kernel_size, dilation, padding, stride)
+        return _col2im_impl(input, output_size, kernel_size, dilation, padding, stride)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        from .col2im_backward import col2im_backward
+
+        return (col2im_backward(grad_output, ctx.saved_meta, *ctx.bwd_args),) + (
+            None,
+        ) * 5
+
+
 def col2im(
+    input: torch.Tensor,
+    output_size: List[int],
+    kernel_size: List[int],
+    dilation: List[int],
+    padding: List[int],
+    stride: List[int],
+) -> torch.Tensor:
+    """Combines an array of sliding local blocks into a large containing tensor."""
+    logger.debug("GEMS_ASCEND COL2IM")
+    if torch.is_grad_enabled() and input.requires_grad:
+        return Col2ImFunction.apply(
+            input, output_size, kernel_size, dilation, padding, stride
+        )
+    return _col2im_impl(input, output_size, kernel_size, dilation, padding, stride)
+
+
+def _col2im_impl(
     input: torch.Tensor,
     output_size: List[int],
     kernel_size: List[int],
@@ -212,7 +255,6 @@ def col2im(
     Returns:
         Output tensor of shape (N, C, output_h, output_w).
     """
-    logger.debug("GEMS COL2IM")
 
     # Parse parameters
     (
@@ -266,10 +308,15 @@ def col2im(
     if output.numel() == 0:
         return output
 
-    # Launch kernel
+    # Launch kernel (single persistent grid, capped at Ascend's 65535 coreDim)
     grid = lambda meta: (
-        batch_size * channels,
-        triton.cdiv(out_h, meta["BLOCK_H"]) * triton.cdiv(out_w, meta["BLOCK_W"]),
+        min(
+            batch_size
+            * channels
+            * triton.cdiv(out_h, meta["BLOCK_H"])
+            * triton.cdiv(out_w, meta["BLOCK_W"]),
+            65535,
+        ),
     )
 
     col2im_kernel.run(

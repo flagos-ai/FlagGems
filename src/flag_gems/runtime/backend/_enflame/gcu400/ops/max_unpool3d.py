@@ -113,7 +113,7 @@ def max_unpool3d(
     padding=0,
     output_size=None,
 ):
-    logger.debug("GEMS_ENFLAME MAX_UNPOOL3D")
+    logger.debug("GEMS_ENFLAME_GCU400 MAX_UNPOOL3D")
     if torch.is_grad_enabled() and input.requires_grad:
         return MaxUnpool3dFunction.apply(
             input, indices, kernel_size, stride, padding, output_size
@@ -361,7 +361,7 @@ def max_unpool3d_backward(grad_output: torch.Tensor, indices: torch.Tensor):
     ``(out_d, out_h, out_w)`` plane of ``grad_output`` driven by ``indices``.
     This function reproduces that mapping with Triton kernels.
     """
-    logger.debug("GEMS_ENFLAME MAX_UNPOOL3D_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 MAX_UNPOOL3D_BACKWARD")
     if grad_output.dim() != indices.dim():
         raise ValueError(
             "max_unpool3d_backward expects grad_output and indices to have the "

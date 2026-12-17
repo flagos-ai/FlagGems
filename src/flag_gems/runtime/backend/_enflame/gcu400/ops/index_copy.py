@@ -95,16 +95,43 @@ def _scatter(out, dim, index, src):
     )
 
 
+def index_copy_backward(grad_output, dim, index):
+    """Backward of ``index_copy``.
+
+    The copied rows are removed from the ``inp`` gradient, and the ``src``
+    gradient gathers the output gradient at ``index``.
+    """
+    logger.debug("GEMS_ENFLAME_GCU400 INDEX_COPY_BACKWARD")
+    from .index_fill import index_fill
+    from .index_select import index_select
+
+    grad_input = index_fill(grad_output, dim, index, 0)
+    grad_src = index_select(grad_output, dim, index)
+    return grad_input, grad_src
+
+
+class IndexCopyOpFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, dim, index, src):
+        ctx.dim = _check(inp, dim, index, src)
+        ctx.index = index
+        out = inp.clone()
+        _scatter(out, ctx.dim, index, src)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        grad_input, grad_src = index_copy_backward(grad_output, ctx.dim, ctx.index)
+        return grad_input, None, None, grad_src
+
+
 def index_copy(inp, dim, index, src):
-    logger.debug("GEMS_ENFLAME INDEX_COPY")
-    dim = _check(inp, dim, index, src)
-    out = inp.clone()
-    _scatter(out, dim, index, src)
-    return out
+    logger.debug("GEMS_ENFLAME_GCU400 INDEX_COPY")
+    return IndexCopyOpFunction.apply(inp, dim, index, src)
 
 
 def index_copy_(inp, dim, index, src):
-    logger.debug("GEMS_ENFLAME INDEX_COPY_")
+    logger.debug("GEMS_ENFLAME_GCU400 INDEX_COPY_")
     dim = _check(inp, dim, index, src)
     _scatter(inp, dim, index, src)
     return inp
