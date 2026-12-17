@@ -26,11 +26,11 @@ weight: 40
 
 The `flag_gems` accelerated operators library from the *FlagGems* project can be used on multiple backends.
 If you are a chip vendor and wish to contribute backend-specific optimizations for your hardware,
-you can use this documentation to integrate the optimizations into *FlagGems*..
+you can use this documentation to integrate the optimizations into *FlagGems*.
 
 ## 2. Create a backend directory
 
-All vendor-specific optimization code reside in the `src/flag_gems/runtime/backend` directory.
+All vendor-specific optimization code resides in the `src/flag_gems/runtime/backend` directory.
 You can start by creating a folder for identification under this directory,
 following the naming pattern `<_vendor-name>`. As an example, all NVIDIA-specific customization
 can be found at `src/flag_gems/runtime/backend/_nvidia`.
@@ -38,7 +38,7 @@ can be found at `src/flag_gems/runtime/backend/_nvidia`.
 ## 3. Initialize the directory
 
 Create the necessary files, including but not limited to the `__init__.py` file,
-the `heuristics_config_utils.py` file, the `tune_configs.yaml` file , as well as a folder named  `ops`.
+the `heuristics_config_utils.py` file, the `tune_configs.yaml` file, as well as a folder named `ops`.
 The expected directory layout is shown in the following example:
 
 ```none
@@ -54,7 +54,7 @@ The expected directory layout is shown in the following example:
 
 ### 3.1 About `__init__.py` file
 
-An easy way to to create this file is to copy one from existing vendors
+An easy way to create this file is to copy one from existing vendors
 (say `src/flag_gems/runtime/backend/_nvidia/__init__.py`).
 After having created your `__init__.py` file, the **only change** you need to make is
 to configure the properties for the `VendorDescriptor` class:
@@ -210,6 +210,11 @@ to use for this backend:
 Set `"enabled": false` while hardware runners are not yet available in CI; flip it to
 `true` once a runner is provisioned. For containerized runners, add a `"container"` block
 following the pattern of existing entries such as `hygon-dtk2604`.
+
+An entry can also hold only container configuration. For example, `nvidia-a100` has
+`"enabled": false` and no `label`, so it is never a `backend-tests` target. The shared
+`triton-test.yaml` workflow reads its `container` block (`runs_on_default`, `image`,
+`options`) to run the `triton-test` job.
 
 ### 4.6 `.github/labeler.yml` — PR label rule
 

@@ -239,14 +239,14 @@ def _sparse_sparse_matmul(self, other):
 
     # ``a`` / ``b`` are coalesced above, so their index and value tensors are
     # already contiguous — no extra copies on the hot path (review P1-2).
-    a_idx = a._indices()
-    b_idx = b._indices()
+    a_idx = a._indices().contiguous()
+    b_idx = b._indices().contiguous()
     arow = a_idx[0]
     acol = a_idx[1]
-    aval = a._values()
+    aval = a._values().contiguous()
     brow = b_idx[0]
     bcol = b_idx[1]
-    bval = b._values()
+    bval = b._values().contiguous()
 
     MN = M * N
     acc_dtype = torch.float64 if dt == torch.float64 else torch.float32
