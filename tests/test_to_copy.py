@@ -194,6 +194,26 @@ def test_to_copy_float_to_uint8(shape, src_dtype):
 
 
 @pytest.mark.to_copy
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia", reason="Out-of-range casts are backend-dependent"
+)
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.int8, torch.int16])
+@pytest.mark.parametrize("negative", [False, True])
+def test_to_copy_float_to_narrow_int(dtype, negative):
+    x = torch.tensor(
+        [[-32769.5, -129.25, -1.5, 0.75], [128.75, 256.5, 32768.0, 2**31 + 17.5]],
+        dtype=torch.float64,
+        device=flag_gems.device,
+    ).T
+    if negative:
+        x = torch._neg_view(x)
+    ref = torch.ops.aten._to_copy(x, dtype=dtype)
+    out = flag_gems.to_copy(x, dtype=dtype)
+    assert out.stride() == ref.stride()
+    utils.gems_assert_equal(out, utils.to_reference(ref))
+
+
+@pytest.mark.to_copy
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dst_dtype", utils.ALL_FLOAT_DTYPES)
 @pytest.mark.skipif(
