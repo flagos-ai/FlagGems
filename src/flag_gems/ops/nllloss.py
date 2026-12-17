@@ -350,10 +350,8 @@ def nll_loss2d_forward_kernel(
     offset_d = offset_nd % D
     offset_n = offset_nd // D
     mask_block = offset_nd < N * D
-    tgt = (
-        tl.load(tgt_ptr + offset_n * D + offset_d, mask=mask_block, other=0)
-        .to(tl.int64)
-        .to(tl.int64)
+    tgt = tl.load(tgt_ptr + offset_n * D + offset_d, mask=mask_block, other=0).to(
+        tl.int64
     )
     ignore_mask = (tgt != ignore_index) & mask_block
     tgt_safe = tl.where(ignore_mask, tgt, 0)
