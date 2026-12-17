@@ -584,7 +584,7 @@ def _index_add_forward(inp, dim, index, src, alpha):
 
 def index_add_backward(grad_output, dim, index, alpha=1):
     """Source gradient: gather the output gradient at the scattered indices, scaled by alpha."""
-    logger.debug("GEMS_ENFLAME INDEX_ADD_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 INDEX_ADD_BACKWARD")
     grad_src = index_select(grad_output, dim, index)
     if alpha == 1:
         return grad_src

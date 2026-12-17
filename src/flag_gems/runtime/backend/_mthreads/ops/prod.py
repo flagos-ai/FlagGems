@@ -20,6 +20,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.prod import prod as generic_prod
+from flag_gems.ops.prod import prod_dim as generic_prod_dim
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
@@ -273,11 +275,9 @@ def prod_kernel_dim(
 
 
 def prod(inp, *, dtype=None):
-    if inp.requires_grad and inp.is_floating_point():
-        from flag_gems.ops.prod import _ProdFunction
-
-        return _ProdFunction.apply(inp, None, False, dtype)
     logger.debug("GEMS_MTHREADS PROD")
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return generic_prod(inp, dtype=dtype)
     if inp.is_complex() or (dtype is not None and dtype.is_complex):
         return complex_reduction(inp, None, False, dtype=dtype, operation="prod")
     dtype = reduction_dtype(inp, dtype)
@@ -301,11 +301,9 @@ def prod(inp, *, dtype=None):
 
 
 def prod_dim(inp, dim=None, keepdim=False, *, dtype=None):
-    if inp.requires_grad and inp.is_floating_point():
-        from flag_gems.ops.prod import _ProdFunction
-
-        return _ProdFunction.apply(inp, dim, keepdim, dtype)
     logger.debug("GEMS_MTHREADS PROD_DIM")
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return generic_prod_dim(inp, dim, keepdim, dtype=dtype)
     dims = normalize_dims(inp, dim)
     if inp.ndim == 0 or dim is None:
         return prod(inp, dtype=dtype)

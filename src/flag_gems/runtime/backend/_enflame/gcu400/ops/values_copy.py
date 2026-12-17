@@ -699,7 +699,7 @@ def values_copy(self: torch.Tensor, *, out: torch.Tensor = None) -> torch.Tensor
 
 def values_copy_out(self: torch.Tensor, *, out: torch.Tensor) -> torch.Tensor:
     """``aten::values_copy.out``: write the values copy into ``out``."""
-    logger.debug("GEMS_ENFLAME VALUES_COPY_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 VALUES_COPY_OUT")
     return _values_copy_impl(self, out)
 
 

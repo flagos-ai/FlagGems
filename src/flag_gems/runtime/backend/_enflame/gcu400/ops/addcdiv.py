@@ -39,7 +39,7 @@ def addcdiv(inp, tensor1, tensor2, value=1.0):
 
 
 def addcdiv_out(inp, tensor1, tensor2, *, value=1.0, out):
-    logger.debug("GEMS_ENFLAME ADDCDIV_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 ADDCDIV_OUT")
     addcdiv_kernel(inp, tensor1, tensor2, value, out0=out)
     return out
 
