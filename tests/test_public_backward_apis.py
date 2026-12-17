@@ -18,14 +18,13 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems import ops
 
 from . import accuracy_utils as utils
 
 
 def _public_backward(name: str) -> Callable:
     assert name in flag_gems.__all__
-    assert name in ops.__all__
+    assert name in flag_gems.ops.__all__
     implementation = getattr(flag_gems, name)
     assert callable(implementation)
     return implementation
