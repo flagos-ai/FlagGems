@@ -174,6 +174,7 @@ from .fill_tensor_out import fill_tensor_out
 from .fix import fix
 from .flash_api import mha_fwd, mha_varlan_fwd, mha_varlan_fwd_opt  # noqa: F401
 from .flash_attention_backward import flash_attention_backward
+from .flatten_dense_tensors import flatten_dense_tensors
 from .flip import flip
 from .float_power_scalar_tensor_out import float_power_scalar_tensor_out
 from .floor import floor
@@ -743,6 +744,7 @@ __all__ = [
     "flash_attention_forward",
     "flash_attn_varlen_func",
     "flash_attn_varlen_opt_func",
+    "flatten_dense_tensors",
     "flip",
     "float_power_scalar_tensor_out",
     "floor",
