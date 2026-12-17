@@ -27,8 +27,6 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import triton_lang_extension as ext
 
 from .atan2_fast import run as _atan2_fast_run
-from .sum import sum as _klx_sum
-from .sum import sum_dim as _klx_sum_dim
 
 logger = logging.getLogger(__name__)
 
@@ -375,21 +373,67 @@ def _launch_flat_backward(x, y, grad, gx, gy, need_x, need_y):
     )
 
 
-def _row_sum(perm, rows, cols):
-    out = torch.empty(rows, dtype=perm.dtype, device=perm.device)
-    block_n = min(triton.next_power_of_2(cols), _MAX_ROW_TILE)
-    block_m = max(1, _MAX_ROW_TILE // block_n)
-    _row_sum_kernel[(triton.cdiv(rows, block_m),)](
+@triton.jit
+def _row_sum_partial_kernel(X, mid, M, R, CHUNKS, BM: tl.constexpr, BN: tl.constexpr):
+    """Partial row sums for a contiguous [M, R] input with R > `_MAX_ROW_TILE`.
+
+    One program reduces a single [BM, BN] tile (<= 8192 lanes, the reliable
+    single-shot shape) and stores the fp32 partial at `mid[m, pid_n]`.
+    """
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    rows = pid_m * BM + tl.arange(0, BM)[:, None]
+    cols = pid_n * BN + tl.arange(0, BN)[None, :]
+    mask = (rows < M) & (cols < R)
+    value = tl.load(X + rows * R + cols, mask=mask, other=0.0).to(tl.float32)
+    total = tl.sum(value, axis=1)
+    out_rows = pid_m * BM + tl.arange(0, BM)
+    tl.store(mid + out_rows * CHUNKS + pid_n, total, out_rows < M)
+
+
+def _reduce_rows(perm, rows, cols, out_dtype=None):
+    """Row-wise fp32 reduction of a contiguous [rows, cols] matrix to one value/row.
+
+    Wide rows are split into <= 8192-lane column chunks and their fp32 partials
+    are reduced again, so no launch ever exceeds the backend's exact tile width
+    (see `_MAX_ROW_TILE`).  The final store uses `_round_to_dtype`, keeping bf16
+    round-to-nearest-even.
+    """
+    dtype = perm.dtype if out_dtype is None else out_dtype
+    if cols <= _MAX_ROW_TILE:
+        out = torch.empty(rows, dtype=dtype, device=perm.device)
+        block_n = min(triton.next_power_of_2(cols), _MAX_ROW_TILE)
+        # Bound the row block by the actual row count: a raw 8192-row tile for
+        # a narrow (BN=1) reduce overflows the XPU vectorization budget.
+        block_m = min(
+            triton.next_power_of_2(rows), max(1, _MAX_ROW_TILE // block_n), 128
+        )
+        _row_sum_kernel[(triton.cdiv(rows, block_m),)](
+            perm,
+            out,
+            rows,
+            cols,
+            BM=block_m,
+            BN=block_n,
+            num_warps=4,
+            buffer_size_limit=2048,
+        )
+        return out
+    block_n = _MAX_ROW_TILE
+    chunks = triton.cdiv(cols, block_n)
+    mid = torch.empty((rows, chunks), dtype=torch.float32, device=perm.device)
+    _row_sum_partial_kernel[(rows, chunks)](
         perm,
-        out,
+        mid,
         rows,
         cols,
-        BM=block_m,
+        chunks,
+        BM=1,
         BN=block_n,
         num_warps=4,
         buffer_size_limit=2048,
     )
-    return out
+    return _reduce_rows(mid, rows, chunks, out_dtype=dtype)
 
 
 def _sum_to_size(inp, shape):
@@ -406,22 +450,23 @@ def _sum_to_size(inp, shape):
     reduce, fp32 accumulate) is stable and exact.
 
     Reductions are therefore permuted so the reduced axes are trailing, then
-    summed row-wise.  A scalar target uses the backend's exact flat ``sum``.
+    summed row-wise by `_reduce_rows`, which chunks wide rows into the exact
+    <= 8192-lane tile width (the backend flat `sum`/`sum_dim` paths are not
+    used: both hit the same unstable TLE/pointer reductions on these shapes).
     """
     target_shape = tuple(shape)
     if tuple(inp.shape) == target_shape:
         return inp
+    if inp.numel() == 0:
+        return torch.zeros(target_shape, dtype=inp.dtype, device=inp.device)
     target_numel = 1
     for size in target_shape:
         target_numel *= size
     if target_numel <= 1:
         # torch's broadcast reduction accumulates in float32 for 16-bit inputs
-        # and rounds once to the input dtype; the one-shot row kernel (or the
-        # backend flat sum for bigger inputs) does the same.
+        # and rounds once to the input dtype; `_reduce_rows` does the same.
         n = inp.numel()
-        if 0 < n <= _MAX_ROW_TILE:
-            return _row_sum(inp.contiguous().view(1, n), 1, n).reshape(target_shape)
-        return _klx_sum(inp).reshape(target_shape)
+        return _reduce_rows(inp.contiguous().view(1, n), 1, n).reshape(target_shape)
     leading_dims = inp.ndim - len(target_shape)
     reduce_dims = list(range(leading_dims))
     for i in range(leading_dims, inp.ndim):
@@ -429,10 +474,6 @@ def _sum_to_size(inp, shape):
             reduce_dims.append(i)
     if not reduce_dims:
         return inp.reshape(target_shape)
-    if target_numel > 1 and inp.numel() // target_numel > _MAX_ROW_TILE:
-        # Out of the one-shot tile's range; the backend's tuned reduction is
-        # the only general path left.
-        return _klx_sum_dim(inp, reduce_dims, keepdim=True).reshape(target_shape)
     kept_dims = [i for i in range(inp.ndim) if i not in reduce_dims]
     rows = 1
     for i in kept_dims:
@@ -442,7 +483,7 @@ def _sum_to_size(inp, shape):
     if order != list(range(inp.ndim)):
         inp = inp.permute(order)
     perm = inp.contiguous().view(rows, cols)
-    return _row_sum(perm, rows, cols).reshape(target_shape)
+    return _reduce_rows(perm, rows, cols).reshape(target_shape)
 
 
 class Atan2Function(_GenericAtan2Function):

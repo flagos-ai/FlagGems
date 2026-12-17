@@ -105,6 +105,56 @@ def test_atan2_backward_singular(dtype):
     assert torch.isnan(gx).all() and torch.isnan(gy).all()
 
 
+@pytest.mark.atan2_backward
+@pytest.mark.atan2
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin flat backward tile coverage",
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("shape", [(256, 256), (512, 512), (1024, 1024), (4096, 4096)])
+def test_atan2_backward_large_contiguous(dtype, shape):
+    # Exercise every EVEN=True tile branch of the Kunlunxin flat backward
+    # kernel (16384-lane, 32768-lane/8-warp and 32768-lane/32-warp tiles).
+    values = [
+        torch.randn(shape, device=flag_gems.device, dtype=dtype).requires_grad_(True)
+        for _ in range(2)
+    ]
+    refs = [x.detach().clone().requires_grad_(True) for x in values]
+    result = flag_gems.atan2(*values)
+    reference = torch.atan2(*refs)
+    compare_gradients(result, reference, values, refs, dtype)
+
+
+@pytest.mark.atan2_backward
+@pytest.mark.atan2
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin broadcast reduction coverage",
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "shapes",
+    [
+        ((1,), (100, 100)),
+        ((3, 5), (1, 3, 5)),
+        ((1, 2), (10000, 2)),
+        ((2, 1), (2, 10000)),
+    ],
+)
+def test_atan2_backward_broadcast_reduction(dtype, shapes):
+    # Cover scalar target reduction > 8192, leading-dim broadcast with a
+    # BN=1 row tile, and target-wise reductions wider than one exact tile.
+    values = [
+        torch.randn(shape, device=flag_gems.device, dtype=dtype).requires_grad_(True)
+        for shape in shapes
+    ]
+    refs = [x.detach().clone().requires_grad_(True) for x in values]
+    result = flag_gems.atan2(*values)
+    reference = torch.atan2(*refs)
+    compare_gradients(result, reference, values, refs, dtype)
+
+
 OPERATORS = ["atan2"]
 
 

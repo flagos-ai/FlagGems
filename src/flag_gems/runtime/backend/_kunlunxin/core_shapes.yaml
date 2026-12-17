@@ -344,6 +344,7 @@ atan2_backward:
     - [257]
     - [64, 64]
     - [1024, 1024]
+    - [4096, 4096]
 
 # the default shapes info
 Benchmark:
