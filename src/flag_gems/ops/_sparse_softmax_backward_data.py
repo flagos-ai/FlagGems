@@ -278,7 +278,7 @@ def _ssbd_coalesce(tensor, shared_meta=None):
         return triton_coalesce(tensor)
     device = tensor.device
     src = tensor._indices().contiguous()
-    vals = tensor._values().reshape(nnz, dnumel)
+    vals = tensor._values().contiguous().reshape(nnz, dnumel)
     if shared_meta is None:
         sizes = torch.tensor(list(size[:sd]), dtype=torch.int64, device=device)
         weights = torch.tensor(
