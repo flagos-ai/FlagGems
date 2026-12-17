@@ -18,11 +18,11 @@ import pytest
 import torch
 
 import flag_gems
-from .accuracy_utils import gems_assert_close, to_reference
 from flag_gems.ops._native_batch_norm_legit import _bn_legit_bwd_run
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
+from .accuracy_utils import gems_assert_close, to_reference
 
 if cfg.QUICK_MODE:
     FLOAT_DTYPES = [torch.float32]
@@ -449,7 +449,6 @@ def test_native_batch_norm_legit_backward_output_mask(dtype, mask):
             )
 
 
-
 @pytest.mark.native_batch_norm_legit_backward
 def test_native_batch_norm_legit_backward_mixed_precision_bias_dtype():
     """Mixed-precision FP16 input with FP32 params must preserve FP32 param grads."""
@@ -504,7 +503,9 @@ def test_native_batch_norm_legit_backward_strided_weight():
 
 
 @pytest.mark.native_batch_norm_legit_backward
-@pytest.mark.skipif(not flag_gems.runtime.device.support_fp64, reason="FP64 not supported")
+@pytest.mark.skipif(
+    not flag_gems.runtime.device.support_fp64, reason="FP64 not supported"
+)
 def test_native_batch_norm_legit_backward_fp64():
     """FP64 inputs must retain FP64 precision rather than downcasting to FP32."""
     device = flag_gems.device

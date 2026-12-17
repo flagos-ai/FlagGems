@@ -18,11 +18,10 @@ import logging
 import torch
 import triton
 import triton.language as tl
-
-from flag_gems.runtime import device as flag_gems_device
 from torch import Tensor
 
 from flag_gems.ops.batch_norm import batch_norm
+from flag_gems.runtime import device as flag_gems_device
 
 logger = logging.getLogger(__name__)
 
@@ -457,7 +456,9 @@ def _make_plan(shape, dt, train, has_w, gw_mask, gb_mask, gi_mask):
     # pure fp32 tree is sufficient for every narrow channel (N <= 16384) at fp32
     # output precision, and insufficient only for the 1.3M element wide channel.
     # fp16/bf16 outputs round at ~1e-3 relative, so they never need fp64.
-    acc64 = flag_gems_device.support_fp64 and (dt == torch.float64 or (dt == torch.float32 and n > FUSED_LIMIT))
+    acc64 = flag_gems_device.support_fp64 and (
+        dt == torch.float64 or (dt == torch.float32 and n > FUSED_LIMIT)
+    )
     mode = (
         (_M_TRAIN if train else 0)
         | (0 if train else _M_USEVAR)
