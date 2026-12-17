@@ -57,6 +57,7 @@ from .arccos import arccos
 from .arccos_ import arccos_
 from .arccosh_ import arccosh_
 from .arcsin import arcsin
+from .arcsin_ import arcsin_
 from .arctan import arctan
 from .arctan_ import arctan_
 from .arctanh import arctanh
@@ -634,6 +635,7 @@ __all__ = [
     "arccos_",
     "arccosh_",
     "arcsin",
+    "arcsin_",
     "arctan",
     "arctan_",
     "arctanh",
