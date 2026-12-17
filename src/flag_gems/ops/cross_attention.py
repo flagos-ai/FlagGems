@@ -22,8 +22,11 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.device_info import get_max_shared_memory
+from flag_gems.utils.dot_precision import dot_input_precision
 
 logger = logging.getLogger(__name__)
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
@@ -298,6 +301,7 @@ def cross_attention_fwd_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     PIPELINE_NS: tl.constexpr,
+    FP32_PRECISION: tl.constexpr,
 ):
     query_tile = tl.program_id(0)
     batch_head = tl.program_id(1)
@@ -361,7 +365,7 @@ def cross_attention_fwd_kernel(
             # precision on the tensor cores (verified: maxabs ~1.5e-5, on par
             # with ieee) while running 3xTF32 MMA instead of slow FFMA. This
             # lifts fp32 throughput far above the pure-FMA path (10.9 TFLOPS).
-            scores = tl.dot(query, key, input_precision="tf32x3")
+            scores = tl.dot(query, key, input_precision=FP32_PRECISION)
         else:
             # fp16/bf16: keep the native low-precision operands so tl.dot
             # lowers to Tensor Core HMMA instructions (the accumulator stays in
@@ -404,7 +408,7 @@ def cross_attention_fwd_kernel(
                 probabilities,
                 value,
                 accumulator,
-                input_precision="tf32x3",
+                input_precision=FP32_PRECISION,
             )
         else:
             # fp16/bf16: cast the softmax probabilities back to the value dtype
@@ -461,6 +465,27 @@ def cross_attention(query, key, value, attn_mask=None, scale=None):
         batch,
         query_heads,
     )
+    if runtime.device.vendor_name == "mthreads" and block_m == 128 and num_warps == 4:
+        # MUSA's Triton backend miscompiles the 128x128 4-warp tile (rows near
+        # the end of each query tile come out wrong); 8 warps compute it
+        # correctly at the same tile size.
+        num_warps = 8
+    # The tiling table is tuned on a 227 KB-smem part; a 128-wide K/V tile at
+    # two pipeline stages needs 128-147 KB, which a 64 KB device (Hygon)
+    # rejects at launch. Keep the Q/V operand tiles, then shrink the pipelined
+    # loop: first its stage count, then BLOCK_N, until the block fits.
+    smem_limit = get_max_shared_memory()
+    if smem_limit:
+        elem_size = query.element_size()
+        fixed = (block_m * qk_block + block_m * value_block) * elem_size
+
+        def _loop_bytes(ns):
+            return (block_n * qk_block + block_n * value_block) * elem_size * ns
+
+        while pipeline_ns > 1 and fixed + _loop_bytes(pipeline_ns) > smem_limit:
+            pipeline_ns -= 1
+        while block_n > 16 and fixed + _loop_bytes(pipeline_ns) > smem_limit:
+            block_n //= 2
     grid = (
         triton.cdiv(query_len, block_m),
         batch * query_heads,
@@ -491,6 +516,7 @@ def cross_attention(query, key, value, attn_mask=None, scale=None):
             BLOCK_M=block_m,
             BLOCK_N=block_n,
             PIPELINE_NS=pipeline_ns,
+            FP32_PRECISION=dot_input_precision("tf32x3"),
             num_stages=2,
             num_warps=num_warps,
         )

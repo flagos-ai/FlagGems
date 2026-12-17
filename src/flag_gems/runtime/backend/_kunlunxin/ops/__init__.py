@@ -167,6 +167,7 @@ from ._foreach_ternary_scalar import (  # noqa: F401
 from ._foreach_unary import (  # noqa: F401
     _foreach_cos,
     _foreach_cos_,
+    _foreach_cosh,
     _foreach_cosh_,
     _foreach_exp,
     _foreach_log10,
@@ -185,6 +186,7 @@ from ._functional_sym_constrain_range_for_size import (
 from ._fused_adagrad_ import _fused_adagrad_  # noqa: F401
 from ._fused_adam import _fused_adam, _fused_adam_
 from ._fused_rms_norm import _fused_rms_norm, _fused_rms_norm_backward  # noqa: F401
+from ._fused_sgd_ import _fused_sgd_, _fused_sgd__tensor_lr  # noqa: F401
 from ._is_all_true import _is_all_true
 from ._jagged_to_padded_dense_forward import (  # noqa: F401
     _jagged_to_padded_dense_forward,
@@ -199,6 +201,7 @@ from ._native_batch_norm_legit import (
     _native_batch_norm_legit_out,
 )
 from ._native_batch_norm_legit_no_training import _native_batch_norm_legit_no_training
+from ._neg_view_copy import _neg_view_copy, _neg_view_copy_out
 from ._nested_tensor_from_mask_left_aligned import (  # noqa: F401
     _nested_tensor_from_mask_left_aligned,
 )
@@ -278,7 +281,7 @@ from ._wrapped_quantized_linear_prepacked import (  # noqa: F401
 from .abs import abs, abs_, abs_backward
 from .absolute import absolute, absolute_
 from .acos import acos, acos_
-from .acosh import acosh, acosh_  # noqa: F401
+from .acosh import acosh, acosh_, acosh_backward  # noqa: F401
 from .adaptive_avg_pool1d import adaptive_avg_pool1d
 from .adaptive_avg_pool2d import adaptive_avg_pool2d, adaptive_avg_pool2d_out
 from .adaptive_avg_pool2d_backward import _adaptive_avg_pool2d_backward
@@ -431,7 +434,7 @@ from .clamp import (
 from .clip import clip, clip_
 from .clone import clone  # noqa: F401
 from .col2im import col2im
-from .col_indices_copy import col_indices_copy
+from .col_indices_copy import col_indices_copy, col_indices_copy_out
 from .column_stack import column_stack, column_stack_out
 from .concatenate import concatenate
 from .conj_physical import conj_physical
@@ -457,6 +460,7 @@ from .copy import copy, copy_
 from .copy_sparse_to_sparse_ import copy_sparse_to_sparse_
 from .copysign import copysign, copysign_out
 from .copysign_ import copysign_
+from .copysign_backward_klx import copysign_backward
 from .corrcoef import corrcoef
 from .cos import cos, cos_
 from .cosh import cosh, cosh_, cosh_out  # noqa: F401
@@ -477,6 +481,7 @@ from .cumprod import cumprod, cumprod_
 from .cumprod_backward import cumprod_backward
 from .cumsum import cumsum, cumsum_out, normed_cumsum
 from .cumsum_ import cumsum_
+from .cumsum_backward import cumsum_backward
 from .deg2rad import deg2rad, deg2rad_, deg2rad_out
 from .dequantize import dequantize
 from .det import det
@@ -511,6 +516,7 @@ from .dot import dot
 from .dropout import dropout, dropout_backward  # noqa: F401
 from .dropout_ import dropout_  # noqa: F401
 from .dstack import dstack  # noqa: F401
+from .einsum import einsum
 from .elu import elu, elu_, elu_backward
 from .embedding import embedding, embedding_backward, embedding_dense_backward
 from .embedding_bag import _embedding_bag, _embedding_bag_forward_only, embedding_bag
@@ -676,6 +682,7 @@ from .index_select_backward import index_select_backward
 from .inverse import inverse
 from .ior_scalar import ior_scalar
 from .ior_tensor import ior_tensor
+from .is_same_size import is_same_size  # noqa: F401
 from .isclose import allclose, isclose
 from .isfinite import isfinite
 from .isin import isin
@@ -778,7 +785,7 @@ from .matmuladd import matmuladd
 from .matrix_exp_backward import matrix_exp_backward
 from .matrix_power import matrix_power, matrix_power_out
 from .max import max, max_dim
-from .max_pool1d_with_indices import max_pool1d_with_indices  # noqa: F401
+from .max_pool1d_with_indices import max_pool1d, max_pool1d_with_indices  # noqa: F401
 from .max_pool2d_with_indices import (
     max_pool2d_backward,
     max_pool2d_with_indices,
@@ -1135,6 +1142,7 @@ from .unique import _unique2
 from .unique_consecutive import unique_consecutive
 from .unique_dim import unique_dim
 from .unique_dim_consecutive import unique_dim_consecutive
+from .unsafe_index import unsafe_index
 from .upsample_bicubic2d_aa import _upsample_bicubic2d_aa
 from .upsample_bicubic2d_aa_backward import _upsample_bicubic2d_aa_backward
 from .upsample_bilinear2d import upsample_bilinear2d  # noqa: F401
@@ -1413,6 +1421,8 @@ __all__ = [
     "_fused_adagrad_",
     "_fused_adam",
     "_fused_adam_",
+    "_fused_sgd_",
+    "_fused_sgd__tensor_lr",
     "_histogramdd_from_bin_cts",
     "_histogramdd_from_bin_cts_out",
     "_index_put_impl_",
@@ -1426,6 +1436,8 @@ __all__ = [
     "_native_batch_norm_legit_no_stats_out",
     "_native_batch_norm_legit_no_training",
     "_native_batch_norm_legit_out",
+    "_neg_view_copy",
+    "_neg_view_copy_out",
     "_nested_tensor_from_mask",
     "_nested_tensor_from_mask_left_aligned",
     "_nested_view_from_buffer_copy",
@@ -1632,6 +1644,7 @@ __all__ = [
     "clone",
     "col2im",
     "col_indices_copy",
+    "col_indices_copy_out",
     "column_stack",
     "column_stack_out",
     "concatenate",
@@ -1653,6 +1666,7 @@ __all__ = [
     "copy_sparse_to_sparse_",
     "copysign",
     "copysign_",
+    "copysign_backward",
     "copysign_out",
     "corrcoef",
     "cos",
@@ -1669,6 +1683,7 @@ __all__ = [
     "cumprod_backward",
     "cumsum",
     "cumsum_",
+    "cumsum_backward",
     "cumsum_out",
     "deg2rad",
     "deg2rad_",
@@ -1695,6 +1710,7 @@ __all__ = [
     "dropout",
     "dstack",
     "efficient_attention_backward",
+    "einsum",
     "elu",
     "elu_",
     "elu_backward",
@@ -1850,6 +1866,7 @@ __all__ = [
     "inverse",
     "ior_scalar",
     "ior_tensor",
+    "is_same_size",
     "isclose",
     "isfinite",
     "isin",
@@ -1987,6 +2004,7 @@ __all__ = [
     "matrix_power_out",
     "max",
     "max_dim",
+    "max_pool1d",
     "max_pool1d_with_indices",
     "max_pool2d_backward",
     "max_pool2d_with_indices",
@@ -2367,6 +2385,7 @@ __all__ = [
     "unique_consecutive",
     "unique_dim",
     "unique_dim_consecutive",
+    "unsafe_index",
     "upsample_bilinear2d",
     "upsample_linear1d",
     "upsample_linear1d_backward",
@@ -2627,3 +2646,41 @@ def _patch_div_backward_ops_module():
 
 
 _patch_div_backward_ops_module()
+
+
+# --- Route flag_gems.ops.cumsum_backward.cumsum_backward to the vendor kernel ----
+# ``aten::cumsum`` has no dedicated backward op, so the gradient comes from the
+# ``CumsumFunction`` autograd node in ``flag_gems.ops.cumsum_backward``, which
+# resolves ``cumsum_backward`` through its own module globals.  SpecOpRegistrar
+# only swaps the top-level ``flag_gems.cumsum_backward``, so
+# ``tests/test_cumsum_backward.py`` and ``benchmark/test_cumsum_backward.py``
+# would otherwise keep the common kernel (whose 2D axis-0 ``tl.cumsum``
+# mis-computes on this backend).  Same pattern as the gcu400 backend.
+_cumsum_backward_ops_patched = False
+
+
+def _patch_cumsum_backward_ops_module():
+    global _cumsum_backward_ops_patched
+    if _cumsum_backward_ops_patched:
+        return
+    _cumsum_backward_ops_patched = True
+
+    import importlib
+
+    try:
+        # ``flag_gems.ops`` re-exports the *function* under the same name, which
+        # shadows the submodule attribute (``import flag_gems.ops.cumsum_backward
+        # as m`` would bind the function), so resolve the module through
+        # ``sys.modules`` instead.
+        _cumsum_backward_module = importlib.import_module(
+            "flag_gems.ops.cumsum_backward"
+        )
+    except ImportError:
+        # ``flag_gems.ops`` is not bound yet when a backend is imported
+        # directly as a package; the SpecOpRegistrar top-level swap still
+        # applies in that case.
+        return
+    _cumsum_backward_module.cumsum_backward = cumsum_backward
+
+
+_patch_cumsum_backward_ops_module()
