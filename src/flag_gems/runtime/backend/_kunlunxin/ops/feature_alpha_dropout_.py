@@ -31,6 +31,8 @@ from flag_gems.utils.random_utils import (
     uint_to_uniform_float,
 )
 
+from .feature_alpha_dropout import _fad_zero_p_one_launch
+
 logger = logging.getLogger(__name__)
 
 _ALPHA = 1.7580993408473766
@@ -93,7 +95,12 @@ def feature_alpha_dropout_(input, p=0.5, train=True):
     if p == 0.0 or not train or input.numel() == 0:
         return input
     if p == 1.0:
-        return input.mul_(0)
+        # Same kernel as the out-of-place operator, with the input buffer bound
+        # to both pointers: every logical element is read and written exactly
+        # once, in stride order, so a non-contiguous view needs neither a
+        # contiguous copy nor a temporary.
+        _fad_zero_p_one_launch(input, input)
+        return input
     if input.ndim < 2:
         raise RuntimeError(
             "Feature dropout requires at least 2 dimensions in the input"
