@@ -109,6 +109,7 @@ def gather_kernel(
     GS: tl.constexpr,
     XS: tl.constexpr,
     DIM: tl.constexpr,
+    SIZE: tl.constexpr,
     CLEAR: tl.constexpr,
     B: tl.constexpr,
 ):
@@ -120,6 +121,7 @@ def gather_kernel(
         coords = (rem % SHAPE[d],) + coords
         rem = rem // SHAPE[d]
     index = tl.load(I + offset(i, SHAPE, IS), live, other=0).to(tl.int64)
+    valid = live & (index >= 0) & (index < SIZE)
     address = tl.full((B,), 0, tl.int64)
     for d in tl.static_range(len(SHAPE)):
         c = index if d == DIM else coords[d]
@@ -128,9 +130,9 @@ def gather_kernel(
         else:
             address += c * GS[d]
     if CLEAR:
-        tl.store(O + address, 0, live)
+        tl.store(O + address, 0, valid)
     else:
-        value = tl.load(G + address, live, other=0)
+        value = tl.load(G + address, valid, other=0)
         tl.store(O + i, value, live)
 
 
@@ -273,10 +275,11 @@ def reduce_src(
     target = tl.full((B,), 0, tl.int64)
     for d in tl.static_range(len(SSHAPE)):
         target += (index if d == DIM else coords[d]) * XCS[d]
-    dist = tl.load(A + target, live, other=0).to(XTYPE)
+    valid = live & (index >= 0) & (index < XSHAPE[DIM])
+    dist = tl.load(A + target, valid, other=0).to(XTYPE)
     if REDUCE == "prod":
-        zero_count = tl.load(A + 2 * NX + target, live, other=0)
-        exclusive = tl.load(A + NX + target, live, other=0).to(XTYPE)
+        zero_count = tl.load(A + 2 * NX + target, valid, other=0)
+        exclusive = tl.load(A + NX + target, valid, other=0).to(XTYPE)
         value = tl.load(S + offset(i, SSHAPE, SS), live, other=1).to(XTYPE)
         result = tl.where(
             (value == 0) & (zero_count == 1),
@@ -285,11 +288,11 @@ def reduce_src(
         )
     elif REDUCE == "amax" or REDUCE == "amin":
         value = tl.load(S + offset(i, SSHAPE, SS), live, other=0).to(XTYPE)
-        result_value = tl.load(R + offset(target, XSHAPE, RS), live, other=0).to(XTYPE)
+        result_value = tl.load(R + offset(target, XSHAPE, RS), valid, other=0).to(XTYPE)
         result = (value == result_value).to(XTYPE) * dist
     else:
         result = dist
-    tl.store(DS + i, result, live)
+    tl.store(DS + i, tl.where(valid, result, 0), live)
 
 
 @triton.jit
@@ -386,14 +389,22 @@ def _finish_scatter_counts(
     tl.store(A + i, distributed, live)
 
 
-def scatter_reduction(grad, self, dim, index, src, reduce, include_self, result):
+def scatter_reduction(
+    grad, self, dim, index, src, reduce, include_self, result, need_src=True
+):
+    if not need_src:
+        if reduce == "sum" and include_self:
+            return grad, None
+        src = src[tuple(slice(0, n) for n in index.shape)]
     if reduce not in ("sum", "mean", "prod", "amax", "amin"):
         raise ValueError("unsupported scatter reducer")
     if index.shape != src.shape:
         raise RuntimeError("scatter backward requires src.shape == index.shape")
     dim %= self.ndim
     dx = torch.empty(self.shape, dtype=self.dtype, device=self.device)
-    ds = torch.empty(src.shape, dtype=src.dtype, device=src.device)
+    ds = (
+        torch.empty(src.shape, dtype=src.dtype, device=src.device) if need_src else None
+    )
     wide = (
         reduce == "prod"
         and self.dtype in (torch.float16, torch.bfloat16)
@@ -478,7 +489,7 @@ def scatter_reduction(grad, self, dim, index, src, reduce, include_self, result)
             min(256, triton.next_power_of_2(max(1, src.shape[dim]))),
             enable_fp_fusion=False,
         )
-    if src.numel():
+    if need_src and src.numel():
         reduce_src[triton.cdiv(src.numel(), 256),](
             index,
             src,
@@ -554,7 +565,9 @@ def _reduce_small_rows(
     d = tl.arange(0, BD)
     k = tl.arange(0, BK)
     idx = tl.load(I + row * IS0 + k * IS1, k < K, other=0).to(tl.int32)
-    count = tl.histogram(idx, BD, mask=k < K)
+    valid = (k < K) & (idx >= 0) & (idx < D)
+    idx = tl.where(valid, idx, 0)
+    count = tl.histogram(idx, BD, mask=valid)
     dtype: tl.constexpr = tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
     g = tl.load(G + row * D + d, d < D, other=0).to(dtype)
     x = tl.load(X + row * XS0 + d * XS1, d < D, other=0).to(dtype)
@@ -568,7 +581,7 @@ def _reduce_small_rows(
         ds = tl.gather(distributed, idx, 0)
     else:
         result_src = tl.gather(result, idx, 0)
-        winners = tl.histogram(idx, BD, mask=(k < K) & (src == result_src))
+        winners = tl.histogram(idx, BD, mask=valid & (src == result_src))
         distributed = (
             (g / (winners + (x == result).to(tl.int32)))
             .to(X.dtype.element_ty)
@@ -579,13 +592,15 @@ def _reduce_small_rows(
     if not INCLUDE:
         dx = tl.where(count > 0, 0, dx)
     tl.store(DX + row * D + d, dx, d < D)
-    tl.store(DS + row * K + k, ds, k < K)
+    tl.store(DS + row * K + k, tl.where(valid, ds, 0), k < K)
 
 
 def prepare_index(inputs, p, slots):
     """Return a guarded fast plan or keep the existing general implementation."""
     x = inputs[0]
     shape, dtype, device, n = (tuple(x.shape), x.dtype, x.device, x.numel())
+    if not p.get("need_src", True):
+        return None
     if p["reduce"] == "sum":
         index, src = (p["index"], inputs[1])
         if src.shape != index.shape:
@@ -629,6 +644,7 @@ def prepare_index(inputs, p, slots):
                 contiguous_strides(shape),
                 contiguous_strides(shape),
                 dim,
+                shape[dim],
                 False,
                 256,
             )
@@ -694,6 +710,18 @@ def _invoke(raw, inputs, p):
 
 
 def _vjp(grad, inputs, p):
+    if not p.get("need_src", True):
+        return scatter_reduction(
+            grad,
+            inputs[0],
+            p["dim"],
+            p["index"],
+            inputs[1],
+            p["reduce"],
+            p["include_self"],
+            p["result"],
+            need_src=False,
+        )
     return scatter_reduce_backward(
         grad,
         inputs[0],
@@ -754,6 +782,7 @@ def _scatter_autograd(raw, inputs, p):
             raw = scalar_reduce_fp64_forward
         result = _invoke(raw, tuple((scalar_to_vector(t) for t in inputs)), params)
         return vector_to_scalar(result) if inputs[0].ndim == 0 else result
+    p = dict(p, need_src=inputs[1].requires_grad)
     return index_autograd(
         inputs, p, partial(_invoke, raw), prepare_index, _vjp, save_result=True
     )
