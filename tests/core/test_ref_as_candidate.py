@@ -291,7 +291,6 @@ def test_actual_benchmark_methods_require_reference_invocation(contract, timer_c
             "_candidate_call",
             "_measure_input",
             "_usable_latency",
-            "_dashboard_baseline",
         }
     ]
     namespace = {
@@ -303,7 +302,6 @@ def test_actual_benchmark_methods_require_reference_invocation(contract, timer_c
         ),
         "os": __import__("os"),
         "math": __import__("math"),
-        "BaselineData": type("BaselineData", (), {}),
         "vendor_name": "nvidia",
         "BenchmarkMetrics": lambda **kw: SimpleNamespace(**kw),
         "ReferenceContractError": contract.ReferenceContractError,

@@ -160,6 +160,32 @@ def test_dashboard_vendor_speedup_keeps_native_source(monkeypatch):
     assert _case_record(asdict(metric), "nv_baseline")["speedup_source"] == "origin"
 
 
+def test_dashboard_uses_runner_dtype_with_legacy_timer(monkeypatch):
+    class LegacyBenchmark(base.Benchmark):
+        def _measure_input(self, input, case_id=None):
+            return super()._measure_input(input, case_id)
+
+    config = conftest.BenchConfig()
+    config.base_data_mode = "dashboard"
+    config.base_data = BaselineData(
+        {"example": {"shapes": {"[4, 8]": {"torch.float32": {"latency_ms": 8.0}}}}},
+        "synthetic.json",
+    )
+    monkeypatch.setattr(base, "Config", config)
+    monkeypatch.setattr(base, "vendor_name", "nvidia")
+    bench = LegacyBenchmark("example", torch_op=torch.abs, gems_op=torch.abs)
+    bench.to_bench_metrics = ["latency_base", "latency", "speedup"]
+    monkeypatch.setattr(
+        bench, "_candidate_call", lambda: (torch.abs, nullcontext(), False)
+    )
+    monkeypatch.setattr(bench, "get_latency", lambda *a, **kw: 2)
+    metric = bench._measure_with_external_baseline(
+        (torch.ones(4, 8),), dtype=torch.float32, case_id="example-0"
+    )
+    assert metric.case_id == "example-0"
+    assert metric.compared_speedup == 4
+
+
 def test_dashboard_keeps_operator_specific_baseline_validation(monkeypatch):
     config = conftest.BenchConfig()
     config.base_data_mode = "dashboard"
@@ -218,6 +244,18 @@ def test_pytest_option_loads_baseline_and_can_reset_to_disabled(tmp_path, monkey
             assert conftest.Config.base_data_mode == options.base_data_mode
         else:
             assert conftest.Config.base_data is None
+
+
+def test_scheduler_resolves_base_data_before_changing_directory(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    tools = repo / "tools"
+    tools.mkdir(parents=True)
+    monkeypatch.setattr(run_tests, "ROOT", repo)
+    monkeypatch.chdir(tmp_path)
+    for root in (tools, repo, tmp_path):
+        path = root / "baseline.json"
+        path.write_text("{}")
+        assert run_tests.resolve_base_data_path("baseline.json") == str(path.resolve())
 
 
 def test_scheduler_passes_absolute_baseline_path_as_one_shell_argument(

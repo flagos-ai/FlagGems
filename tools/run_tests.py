@@ -183,12 +183,13 @@ def resolve_base_data_path(path):
     if candidate.is_absolute():
         return str(candidate)
 
-    for root in (ROOT, ROOT / "tools"):
+    # Resolve before switching the pytest subprocess to benchmark/.
+    for root in (Path.cwd(), ROOT, ROOT / "tools", ROOT / "benchmark"):
         resolved = root / candidate
         if resolved.is_file():
-            return str(resolved)
+            return str(resolved.resolve())
 
-    return path
+    return str(candidate.resolve())
 
 
 def ensure_dir(p):

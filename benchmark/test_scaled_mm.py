@@ -176,7 +176,7 @@ class ScaledMMBenchmark(base.Benchmark):
                 if reason:
                     patch.setattr(config, "skip_native", True)
                     patch.setattr(config, "native_baseline_skip_reason", reason)
-            return self._measure_input(inputs, dtype=dtype)
+            return self._measure_with_external_baseline(inputs, dtype=dtype)
 
     def _run_legacy(self):
         # Keep one table per A dtype and report failures after the remaining rows.
