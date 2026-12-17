@@ -114,6 +114,7 @@ def test_values_backward_direct(shape, k, dtype):
     assert res_grad.values().data_ptr() != grad.data_ptr(), "result aliases grad"
 
 
+@pytest.mark.values_coo
 @pytest.mark.values_backward
 @pytest.mark.parametrize("shape,k", SPARSE_CASES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES + COMPLEX_DTYPES)
