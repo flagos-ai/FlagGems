@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.amax import _contiguous_strides, _logical_offset
 from flag_gems.ops.amax import amax_backward as _generic_amax_backward
 from flag_gems.runtime import torch_device_fn
 
@@ -93,6 +94,36 @@ def amax_backward_kernel_2d(
         tl.store(grad_input + base + cols, result)
 
 
+@triton.jit
+def amax_backward_single_kernel(
+    grad_output,
+    inp,
+    grad_input,
+    M,
+    BATCH_SHAPES: tl.constexpr,
+    BATCH_INPUT_STRIDES: tl.constexpr,
+    BATCH_GRAD_STRIDES: tl.constexpr,
+    BATCH_OUTPUT_STRIDES: tl.constexpr,
+):
+    """XPU N == 1 fast path: no reduction, hence no tie counting.
+
+    Every reduced axis has size 1, so the reduction contributes no offset and
+    the gradient is `grad_output` broadcast back to the input layout, NaN
+    preserved (PyTorch's scale_grad_by_count yields NaN for a NaN maximum).
+    Keeping this branch reduction-free also avoids the XPU one-lane
+    masked-reduce miscompile that zeroes the tie count.
+    """
+    row = tl.program_id(0)
+    row_mask = row < M
+    input_offset = _logical_offset(row, BATCH_SHAPES, BATCH_INPUT_STRIDES)
+    grad_offset = _logical_offset(row, BATCH_SHAPES, BATCH_GRAD_STRIDES)
+    output_offset = _logical_offset(row, BATCH_SHAPES, BATCH_OUTPUT_STRIDES)
+    grad = tl.load(grad_output + grad_offset, mask=row_mask).to(tl.float32)
+    value = tl.load(inp + input_offset, mask=row_mask)
+    result = tl.where(value != value, float("nan"), grad)
+    tl.store(grad_input + output_offset, result, mask=row_mask)
+
+
 def _permuted_contiguous(inp, batch_dims, reduce_dims):
     """Move the reduced axes innermost and return (contiguous view, inverse order).
 
@@ -115,8 +146,9 @@ def amax_backward(grad_output, inp, output, dim=None, keepdim=False):
     """Tie-aware amax input gradient.
 
     Fast path: a single [BLOCK_M, BLOCK_N] tile per program over a contiguous
-    reduction row (the P800 1-D reduce is very slow). Anything the fast path
-    cannot represent (N == 1, N > 1024, non-contiguous grad/output) falls back
+    reduction row (the P800 1-D reduce is very slow). Single-element reduction
+    groups (N == 1) use a separate reduction-free kernel. Anything the fast
+    paths cannot represent (N > 1024, non-contiguous grad/output) falls back
     to the generic one-program-per-row kernel.
     """
     logger.debug("GEMS_KUNLUNXIN AMAX_BACKWARD")
@@ -135,9 +167,34 @@ def amax_backward(grad_output, inp, output, dim=None, keepdim=False):
     for axis in batch_dims:
         M *= inp.shape[axis]
 
+    if N == 1:
+        batch_shapes = tuple(inp.shape[axis] for axis in batch_dims)
+        contiguous_strides = _contiguous_strides(inp.shape)
+        batch_input_strides = tuple(inp.stride(axis) for axis in batch_dims)
+        batch_output_strides = tuple(contiguous_strides[axis] for axis in batch_dims)
+        if keepdim:
+            batch_grad_strides = tuple(grad_output.stride(axis) for axis in batch_dims)
+        else:
+            batch_grad_strides = tuple(
+                grad_output.stride(axis) for axis in range(len(batch_dims))
+            )
+        grad_input = torch.empty(inp.shape, dtype=inp.dtype, device=inp.device)
+        with torch_device_fn.device(inp.device):
+            amax_backward_single_kernel[(M,)](
+                grad_output,
+                inp,
+                grad_input,
+                M,
+                BATCH_SHAPES=batch_shapes,
+                BATCH_INPUT_STRIDES=batch_input_strides,
+                BATCH_GRAD_STRIDES=batch_grad_strides,
+                BATCH_OUTPUT_STRIDES=batch_output_strides,
+                num_warps=4,
+            )
+        return grad_input
+
     fast_ok = (
         inp.ndim > 0
-        and N > 1
         and N <= _BLOCK_N_MAX
         and output.is_contiguous()
         and grad_output.is_contiguous()
