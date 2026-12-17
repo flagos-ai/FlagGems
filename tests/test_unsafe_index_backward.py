@@ -187,8 +187,7 @@ def test_registered_forward_backward(op):
     grad = torch.randn_like(expected)
     want = torch.autograd.grad(expected, refs, grad)
     included = "unsafe_index"
-    lib = torch.library.Library("aten", "IMPL")
-    try:
+    with torch.library._scoped_library("aten", "IMPL") as lib:
         flag_gems.only_enable(lib=lib, include=[included])
         actual = invoke()
         assert type(actual.grad_fn).__name__ in (
@@ -197,8 +196,6 @@ def test_registered_forward_backward(op):
         )
         with NoNativeCompute():
             got = torch.autograd.grad(actual, xs, grad)
-    finally:
-        lib._destroy()
     for a, b in zip(got, want):
         utils.gems_assert_close(
             a, utils.to_reference(b), a.dtype, atol=2e-06, equal_nan=False
@@ -304,3 +301,19 @@ def test_backward_bounds_atomic_writes():
     utils.gems_assert_equal(
         actual, utils.to_reference(torch.tensor([1.0, 0.0, 6.0], device=x.device))
     )
+
+
+@pytest.mark.unsafe_index_backward
+def test_cpu_index_and_input_version():
+    x = torch.randn(3, device=flag_gems.device, requires_grad=True)
+    index = torch.tensor([0, 2], device="cpu")
+    y = flag_gems.unsafe_index(x, [index])
+    with torch.no_grad():
+        x.add_(1)
+    utils.gems_assert_equal(
+        torch.autograd.grad(y.sum(), x)[0], utils.to_reference(x.new_tensor([1, 0, 1]))
+    )
+    y = flag_gems.unsafe_index(x, [index])
+    index.add_(0)
+    with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+        torch.autograd.grad(y.sum(), x)

@@ -34,22 +34,24 @@ def unsafe_index_backward(grad_output, self, indices):
     # Preserve Python negative indices while bounding every atomic address.
     if self.numel() == 0:
         return torch.empty_like(self)
-    return indexed(grad_output, self, indices, 1, clamp=1)
+    return indexed(grad_output, self, _check_indices(self, indices), 1, clamp=1)
 
 
 class IndexBackwardFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, indices):
         ctx.indexed_axes = tuple(index is not None for index in indices)
-        ctx.save_for_backward(x, *(index for index in indices if index is not None))
+        ctx.input_spec = (tuple(x.shape), x.dtype, x.device)
+        ctx.save_for_backward(*(index for index in indices if index is not None))
         return _unsafe_index_forward_impl(x, indices)
 
     @staticmethod
     def backward(ctx, grad, *unused):
         if torch.is_grad_enabled():
             return _once_backward(ctx, grad, *unused)
-        x, *saved = ctx.saved_tensors
-        saved = iter(saved)
+        shape, dtype, device = ctx.input_spec
+        x = torch.empty_strided(shape, (0,) * len(shape), dtype=dtype, device=device)
+        saved = iter(ctx.saved_tensors)
         indices = [
             next(saved) if indexed_axis else None for indexed_axis in ctx.indexed_axes
         ]
