@@ -192,6 +192,41 @@ def test_roll_backward_noncontiguous(dtype):
     utils.gems_assert_equal(res_grad, ref_grad)
 
 
+def _msprof_env(root):
+    import ctypes
+    import os
+    from pathlib import Path
+
+    # Some CANN builds link msprof_analysis against the development name.
+    # A runtime-only image may provide just the SQLite 3 soname.
+    try:
+        ctypes.CDLL("libsqlite3.so")
+        return None
+    except OSError:
+        pass
+
+    # Python can bundle SQLite statically. Resolve the system library
+    # explicitly and identify its mapped file by the address of its symbol.
+    runtime = ctypes.CDLL("libsqlite3.so.0")
+    address = ctypes.cast(runtime.sqlite3_libversion, ctypes.c_void_p).value
+    with open("/proc/self/maps") as mappings:
+        for line in mappings:
+            region = line.split(maxsplit=1)[0]
+            start, end = region.split("-")
+            if int(start, 16) <= address < int(end, 16):
+                path = line.rstrip().split(maxsplit=5)[5]
+                library = Path(path).resolve(strict=True)
+                break
+        else:
+            raise RuntimeError("Cannot locate the mapped SQLite 3 runtime")
+
+    (Path(root) / "libsqlite3.so").symlink_to(library)
+    env = os.environ.copy()
+    search = env.get("LD_LIBRARY_PATH")
+    env["LD_LIBRARY_PATH"] = root + os.pathsep + search if search else root
+    return env
+
+
 def _ascend_roll_backward_tasks(out, inp, grad):
     import sqlite3
     import subprocess
@@ -222,14 +257,21 @@ def _ascend_roll_backward_tasks(out, inp, grad):
         assert len(captures) == 1, f"Expected one CANN capture, got {captures}"
         export = subprocess.run(
             ["msprof", "--export=on", "--type=db", f"--output={captures[0]}"],
+            env=_msprof_env(root),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
             timeout=120,
         )
-        assert export.returncode == 0, f"msprof export failed: {export.stdout}"
+        # msprof can report success even when its Python worker fails.
+        failed = "Traceback (" in export.stdout or "ImportError:" in export.stdout
+        assert (
+            export.returncode == 0 and not failed
+        ), f"msprof export failed: {export.stdout}"
         traces = list(captures[0].glob("msprof_*.db"))
-        assert len(traces) == 1, (traces, export.stdout)
+        assert (
+            len(traces) == 1
+        ), f"Expected one msprof DB, got {traces}: {export.stdout}"
         # Count the entire step. A copy or an unnamed task must also fail.
         with closing(sqlite3.connect(traces[0].as_uri() + "?mode=ro", uri=True)) as db:
             return db.execute("""
