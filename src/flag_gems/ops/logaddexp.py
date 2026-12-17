@@ -62,9 +62,14 @@ def _logaddexp_backward_flat_kernel(
     """
     offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
 
-    grad = tl.load(grad_ptr + offsets).to(tl.float32)
-    x = tl.load(x_ptr + offsets).to(tl.float32)
-    y = tl.load(y_ptr + offsets).to(tl.float32)
+    if grad_ptr.dtype.element_ty == tl.float64:
+        grad = tl.load(grad_ptr + offsets).to(tl.float64)
+        x = tl.load(x_ptr + offsets).to(tl.float64)
+        y = tl.load(y_ptr + offsets).to(tl.float64)
+    else:
+        grad = tl.load(grad_ptr + offsets).to(tl.float32)
+        x = tl.load(x_ptr + offsets).to(tl.float32)
+        y = tl.load(y_ptr + offsets).to(tl.float32)
 
     grad_x, grad_y = _logaddexp_grads(grad, x, y)
 
@@ -92,9 +97,14 @@ def _logaddexp_backward_tail_kernel(
     offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
 
-    grad = tl.load(grad_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
-    x = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
-    y = tl.load(y_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    if grad_ptr.dtype.element_ty == tl.float64:
+        grad = tl.load(grad_ptr + offsets, mask=mask, other=0.0).to(tl.float64)
+        x = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float64)
+        y = tl.load(y_ptr + offsets, mask=mask, other=0.0).to(tl.float64)
+    else:
+        grad = tl.load(grad_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+        x = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+        y = tl.load(y_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
 
     grad_x, grad_y = _logaddexp_grads(grad, x, y)
 
@@ -133,6 +143,14 @@ def logaddexp_func(x, y):
 def logaddexp_backward_func(grad_output, x, y):
     # Broadcast-, stride- and dtype-aware variant used by the autograd wrapper
     # whenever the dense flat kernel does not apply.
+    if (
+        grad_output.dtype == tl.float64
+        or x.dtype == tl.float64
+        or y.dtype == tl.float64
+    ):
+        return _logaddexp_grads(
+            grad_output.to(tl.float64), x.to(tl.float64), y.to(tl.float64)
+        )
     return _logaddexp_grads(
         grad_output.to(tl.float32), x.to(tl.float32), y.to(tl.float32)
     )
@@ -140,13 +158,16 @@ def logaddexp_backward_func(grad_output, x, y):
 
 def _reduce_to_shape(grad, shape):
     """Sum a broadcasted gradient back to the shape of its input."""
-    if tuple(grad.shape) == tuple(shape):
+    shape = tuple(shape)
+    if tuple(grad.shape) == shape:
         return grad
+    if grad.numel() == 0:
+        return torch.zeros(shape, dtype=grad.dtype, device=grad.device)
     # Imported lazily to keep the op module import graph small and avoid a
     # hard dependency on the reduction kernel for the common same-shape path.
     from flag_gems.ops.sum_to_size import sum_to_size
 
-    return sum_to_size(grad, tuple(shape))
+    return sum_to_size(grad, shape)
 
 
 def _flat_backward_supported(grad_output, x, y):

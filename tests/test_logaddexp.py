@@ -285,3 +285,34 @@ def test_logaddexp_backward_rejects_complex():
     )
     with pytest.raises(NotImplementedError, match="complex"):
         flag_gems.logaddexp(y, x)
+
+
+
+@pytest.mark.logaddexp_backward
+def test_logaddexp_backward_empty_broadcast():
+    """Broadcasting a non-empty tensor with an empty tensor yields zero/empty grads."""
+    x = torch.tensor([1.0], device=flag_gems.device, requires_grad=True)
+    y = torch.empty((0,), device=flag_gems.device, requires_grad=True)
+    out = flag_gems.logaddexp(x, y)
+    grad_out = torch.empty_like(out)
+    gx, gy = torch.autograd.grad(out, (x, y), grad_out)
+    assert gx.shape == (1,)
+    assert gy.shape == (0,)
+    utils.gems_assert_equal(gx, torch.zeros((1,), dtype=x.dtype, device=x.device))
+
+
+@pytest.mark.logaddexp_backward
+@pytest.mark.skipif(not utils.fp64_is_supported, reason="FP64 not supported")
+def test_logaddexp_backward_fp64_precision():
+    """FP64 backward must not cast inputs to FP32 before subtraction."""
+    x = torch.tensor([16777217.0], dtype=torch.float64, device=flag_gems.device)
+    y = torch.tensor([16777216.0], dtype=torch.float64, device=flag_gems.device)
+    grad_out = torch.ones_like(x)
+    gx, gy = flag_gems.logaddexp_backward(grad_out, x, y)
+    ref_x = utils.to_reference(x).requires_grad_()
+    ref_y = utils.to_reference(y).requires_grad_()
+    ref_gx, ref_gy = torch.autograd.grad(
+        torch.logaddexp(ref_x, ref_y), (ref_x, ref_y), utils.to_reference(grad_out)
+    )
+    utils.gems_assert_close(gx, ref_gx, torch.float64)
+    utils.gems_assert_close(gy, ref_gy, torch.float64)
