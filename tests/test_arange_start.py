@@ -119,3 +119,66 @@ def test_arange_start_float_args_follow_default_dtype():
         )
     else:
         utils.gems_assert_equal(res_out, ref_out)
+
+
+# Large `arange(0, n, 1)` constant-run fast paths (kunlunxin fp16/bf16).
+#
+# The reference is built on CPU with `torch.arange` in float64 and a single
+# cast to the output dtype: CPU half-precision `torch.arange` in the pinned
+# torch build rounds the base of each vectorized lane block to the half dtype
+# before adding the lane offsets, which is one ulp off at run boundaries (e.g.
+# fp16 index 32785 yields 32768 instead of 32800).  Device `torch.arange` and
+# the kernel round once from the exact integer value, so the float64 CPU
+# arange + cast is the bitwise oracle.  Sizes cover both the fill and the
+# non-multiple tail paths, the bf16 run-boundary ties, and the bf16 fallback
+# above the 2^24 constant-run limit.
+_CONST_RUN_CASES = (
+    pytest.param(torch.float16, 1 << 19, id="fp16-2p19"),
+    pytest.param(torch.float16, (1 << 19) + 1, id="fp16-2p19-plus1"),
+    pytest.param(torch.float16, (1 << 19) + 4096, id="fp16-2p19-plus4096"),
+    pytest.param(torch.float16, 1 << 20, id="fp16-2p20"),
+    pytest.param(torch.bfloat16, 1 << 21, id="bf16-2p21"),
+    pytest.param(torch.bfloat16, (1 << 21) + 1, id="bf16-2p21-plus1"),
+    pytest.param(torch.bfloat16, (1 << 21) + 4096, id="bf16-2p21-plus4096"),
+    pytest.param(torch.bfloat16, 1 << 22, id="bf16-2p22"),
+    pytest.param(
+        torch.bfloat16,
+        (1 << 24) + 1,
+        id="bf16-2p24-plus1-fallback",
+    ),
+)
+
+
+@pytest.mark.arange_start
+@pytest.mark.arange_start_step
+@pytest.mark.parametrize("dtype,size", _CONST_RUN_CASES)
+def test_arange_start_const_runs_bitwise(dtype, size):
+    if dtype is torch.bfloat16 and not utils.bf16_is_supported:
+        pytest.skip("bfloat16 is not supported on this backend")
+
+    res_out = flag_gems.arange_start(0, size, 1, dtype=dtype, device=flag_gems.device)
+    assert res_out.dtype == dtype
+    assert res_out.shape == (size,)
+
+    ref_out = torch.arange(0, size, 1, dtype=torch.float64, device="cpu").to(dtype)
+
+    res_bits = res_out.cpu().view(torch.int16)
+    ref_bits = ref_out.view(torch.int16)
+    assert torch.equal(res_bits, ref_bits)
+
+    if dtype is torch.bfloat16:
+        # Run-boundary ties of each bf16 segment: odd multiples of half the run
+        # length inside [2^b, 2^(b+1)), the positions rewritten by
+        # arange_bf16_tie with round-half-to-even.
+        for b in range(20, 25):
+            if (1 << b) >= size:
+                break
+            run_half = (1 << b) >> 8
+            first = (1 << b) + run_half
+            if first >= size:
+                continue
+            ties = torch.arange(
+                first, min(size, 1 << (b + 1)), 2 * run_half, dtype=torch.int64
+            )
+            assert ties.numel() > 0
+            assert torch.equal(res_bits[ties], ref_bits[ties])
