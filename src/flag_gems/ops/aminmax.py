@@ -321,6 +321,29 @@ def _contiguous_strides(shape):
     return tuple(strides)
 
 
+def _backward_metadata(
+    inp, min_output, max_output, grad_min, grad_max, batch_dims, reduce_dims, keepdim
+):
+    output_strides = _contiguous_strides(inp.shape)
+    layout = []
+    for index, axis in enumerate(batch_dims):
+        slot = axis if keepdim else index
+        layout.extend(
+            (
+                inp.size(axis),
+                inp.stride(axis),
+                min_output.stride(slot),
+                max_output.stride(slot),
+                grad_min.stride(slot),
+                grad_max.stride(slot),
+                output_strides[axis],
+            )
+        )
+    for axis in reduce_dims:
+        layout.extend((inp.size(axis), inp.stride(axis), output_strides[axis]))
+    return torch.tensor(layout or [1], dtype=torch.int64, device=inp.device)
+
+
 def aminmax_backward(
     grad_min,
     grad_max,
@@ -342,51 +365,8 @@ def aminmax_backward(
     batch_dims = tuple(axis for axis in range(inp.ndim) if axis not in reduce_dims)
     batch_shapes = tuple(inp.shape[axis] for axis in batch_dims)
     reduce_shapes = tuple(inp.shape[axis] for axis in reduce_dims)
-    contiguous_strides = _contiguous_strides(inp.shape)
-    batch_input_strides = tuple(inp.stride(axis) for axis in batch_dims)
-    reduce_input_strides = tuple(inp.stride(axis) for axis in reduce_dims)
-    batch_output_strides = tuple(contiguous_strides[axis] for axis in batch_dims)
-    reduce_output_strides = tuple(contiguous_strides[axis] for axis in reduce_dims)
-    if keepdim:
-        batch_min_result_strides = tuple(min_output.stride(axis) for axis in batch_dims)
-        batch_max_result_strides = tuple(max_output.stride(axis) for axis in batch_dims)
-        batch_min_grad_strides = tuple(grad_min.stride(axis) for axis in batch_dims)
-        batch_max_grad_strides = tuple(grad_max.stride(axis) for axis in batch_dims)
-    else:
-        reduced_rank = range(len(batch_dims))
-        batch_min_result_strides = tuple(
-            min_output.stride(axis) for axis in reduced_rank
-        )
-        batch_max_result_strides = tuple(
-            max_output.stride(axis) for axis in range(len(batch_dims))
-        )
-        batch_min_grad_strides = tuple(
-            grad_min.stride(axis) for axis in range(len(batch_dims))
-        )
-        batch_max_grad_strides = tuple(
-            grad_max.stride(axis) for axis in range(len(batch_dims))
-        )
-
     M = math.prod(batch_shapes)
     N = math.prod(reduce_shapes)
-    layout = [
-        value
-        for axis in zip(
-            batch_shapes,
-            batch_input_strides,
-            batch_min_result_strides,
-            batch_max_result_strides,
-            batch_min_grad_strides,
-            batch_max_grad_strides,
-            batch_output_strides,
-        )
-        for value in axis
-    ]
-    layout.extend(
-        value
-        for axis in zip(reduce_shapes, reduce_input_strides, reduce_output_strides)
-        for value in axis
-    )
     grad_input = torch.empty(inp.shape, dtype=inp.dtype, device=inp.device)
     if not M or not N:
         return grad_input
@@ -397,8 +377,7 @@ def aminmax_backward(
     # Process adjacent columns together; no per-element metadata divisions.
     axes = sorted(reduce_dims)
     dense = (
-        runtime.device.vendor_name == "ascend"
-        and axes
+        axes
         and axes[-1] - axes[0] + 1 == len(axes)
         and all(
             t.is_contiguous() for t in (inp, min_output, max_output, grad_min, grad_max)
@@ -412,7 +391,16 @@ def aminmax_backward(
         metadata = inp
     else:
         inner, block_i, tiles = 1, 0, M
-        metadata = torch.tensor(layout or [1], dtype=torch.int64, device=inp.device)
+        metadata = _backward_metadata(
+            inp,
+            min_output,
+            max_output,
+            grad_min,
+            grad_max,
+            batch_dims,
+            reduce_dims,
+            keepdim,
+        )
     # Triton loads raw storage. Match extrema in the input storage's
     # sign convention, leaving the per-element scan unchanged. The upper
     # bits encode the two independent upstream gradient signs.

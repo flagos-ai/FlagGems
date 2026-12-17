@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import csv
+import subprocess
 from collections import Counter
 
 import pytest
@@ -530,7 +531,7 @@ def test_aminmax_ascend_strided_out():
 @pytest.mark.skipif(
     flag_gems.vendor_name != "ascend", reason="Ascend reduction coverage"
 )
-@pytest.mark.parametrize("step", [2, 3, 4, 5])
+@pytest.mark.parametrize("step", [2, 3, 4, 5, 7, 8, 9])
 def test_aminmax_ascend_sampled_rows(step):
     base = torch.randn((41, 1031 * step + 2), device=flag_gems.device)
     inp = base[:, 1:-1:step]
@@ -705,6 +706,22 @@ def test_aminmax_ascend_grid_stride(dim):
     actual = flag_gems.aminmax(inp, dim=dim)
     for result, value in zip(actual, expected):
         utils.gems_assert_equal(result, value)
+
+
+@pytest.mark.aminmax
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend reduction coverage"
+)
+@pytest.mark.parametrize("rows", [15, 17, 31, 33, 63, 65])
+def test_aminmax_ascend_column_tail(rows):
+    inp = torch.randn((2, rows, 768), device=flag_gems.device)
+    inp[0, 0, 0] = -float("inf")
+    inp[0, -1, -1] = float("inf")
+    inp[1, -2, 1] = float("nan")
+    expected = torch.aminmax(utils.to_reference(inp), dim=1)
+    actual = flag_gems.aminmax(inp, dim=1)
+    for result, reference in zip(actual, expected):
+        utils.gems_assert_equal(result, reference, equal_nan=True)
 
 
 @pytest.mark.aminmax
@@ -1029,19 +1046,22 @@ def test_aminmax_backward_noncontiguous_and_nan():
 
 
 def _ascend_kernel_launches(trace_dir):
-    # KernelViewParser projects "Op Name" to "Name" without aggregating rows.
-    # If timeline parsing failed, use the same device records from CANN directly.
-    for pattern, column in (
-        ("kernel_details.csv", "Name"),
-        ("mindstudio_profiler_output/op_summary_*.csv", "Op Name"),
-    ):
-        events = Counter()
-        for trace in trace_dir.rglob(pattern):
-            with trace.open(encoding="utf-8-sig", newline="") as stream:
-                events.update(row[column] for row in csv.DictReader(stream))
-        if events:
-            return list(events.items())
-    pytest.fail(f"No Ascend kernel events in kernel_details or op_summary: {trace_dir}")
+    # Export the active step directly. The torch_npu timeline parser can fail
+    # before it creates kernel_details.csv, even on a successful launch.
+    captures = list(trace_dir.glob("*/PROF_*"))
+    assert len(captures) == 1, captures
+    capture = captures[0]
+    subprocess.run(
+        ["msprof", "--export=on", "--type=text", f"--output={capture}"],
+        check=True,
+        timeout=120,
+    )
+    events = Counter()
+    for trace in capture.glob("mindstudio_profiler_output/op_summary_*.csv"):
+        with trace.open(encoding="utf-8-sig", newline="") as stream:
+            events.update(row["Op Name"] for row in csv.DictReader(stream))
+    assert events, f"No Ascend kernel events in CANN op_summary: {capture}"
+    return list(events.items())
 
 
 @pytest.mark.aminmax_backward
@@ -1071,7 +1091,9 @@ def test_aminmax_backward_single_kernel(tmp_path):
             activities=[profiler.ProfilerActivity.CPU, profiler.ProfilerActivity.NPU],
             schedule=profiler.schedule(wait=0, warmup=1, active=1, repeat=1),
             experimental_config=config,
-            on_trace_ready=profiler.tensorboard_trace_handler(str(tmp_path)),
+            on_trace_ready=profiler.tensorboard_trace_handler(
+                str(tmp_path), worker_name="aminmax", analyse_flag=False
+            ),
         ) as prof:
             for _ in range(2):
                 launch()

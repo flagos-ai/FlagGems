@@ -91,7 +91,7 @@ def _reduce_tile(
     step,
     BR: tl.constexpr,
     DENSE: tl.constexpr,
-    GATHER: tl.constexpr,
+    GATHER_SPAN: tl.constexpr,
     ROW_MAJOR: tl.constexpr,
     STRIDED: tl.constexpr,
     MERGE: tl.constexpr,
@@ -115,13 +115,14 @@ def _reduce_tile(
             value = -value
         value = _widen(value)
         return value, value
-    elif GATHER:
+    elif GATHER_SPAN:
         # Load a contiguous span, then select the sampled lanes in UB.
         dtype: tl.constexpr = X.dtype.element_ty
-        span = tl.arange(0, BR * 4)
+        span = tl.arange(0, GATHER_SPAN)
+        last = tl.minimum(reduced - 1 - begin, BR - 1)
         values = tl.load(
             X + base + begin * step + span,
-            span <= (reduced - 1 - begin) * step,
+            span <= last * step,
             other=0,
         )
         data = tl.gather(values, lanes * step, 0)
@@ -190,7 +191,7 @@ def _aminmax_reduce(
     step,
     DENSE: tl.constexpr,
     SINGLE: tl.constexpr,
-    GATHER: tl.constexpr,
+    GATHER_SPAN: tl.constexpr,
     BM: tl.constexpr,
     BR: tl.constexpr,
     ROW_MAJOR: tl.constexpr,
@@ -214,7 +215,7 @@ def _aminmax_reduce(
         if ROW_MAJOR:
             out = tile * BM + lanes
             out_valid = out < outer
-            if GATHER:
+            if GATHER_SPAN:
                 base = tile * pitch
             elif STRIDED:
                 base = _runtime_offset(out, Meta, kept_rank, 2, 1)
@@ -249,7 +250,7 @@ def _aminmax_reduce(
             step,
             BR,
             DENSE,
-            GATHER,
+            GATHER_SPAN,
             ROW_MAJOR,
             STRIDED,
             MERGE,
@@ -272,7 +273,7 @@ def _aminmax_reduce(
                     step,
                     BR,
                     DENSE,
-                    GATHER,
+                    GATHER_SPAN,
                     ROW_MAJOR,
                     STRIDED,
                     MERGE,
@@ -398,20 +399,26 @@ def _forward(inp, dim, keepdim, out=None):
     src = _storage_view(inp)
     meta = src
     kept_rank = reduce_rank = 0
-    # Small positive strides can use contiguous DMA followed by UB gather.
+    # For samples at most one DMA block apart, load a contiguous window.
+    # Bound its footprint in UB and fit the sample tile inside that window.
     gather = (
         strided
         and inp.ndim == 2
         and len(axes) == 1
-        and 1 <= inp.stride(axes[0]) <= 4
+        and 0 < inp.stride(axes[0]) * inp.element_size() <= 32
         and inp.dtype in (torch.float16, torch.bfloat16, torch.float32)
     )
     pitch = inp.stride(1 - axes[0]) if gather else 0
     step = inp.stride(axes[0]) if gather else 0
+    gather_span = 0
     if row_major:
         br = min(triton.next_power_of_2(reduced), 512 if strided else capacity)
         bm = min(triton.next_power_of_2(triton.cdiv(outer, cores)), 32, capacity // br)
         if gather:
+            # Reserve half the tile budget for the input window. The stride
+            # remains a runtime value, including in the last partial tile.
+            gather_span = capacity // 2
+            br = min(br, gather_span // triton.next_power_of_2(step))
             bm = 1
         elif strided:
             kept = tuple(axis for axis in range(inp.ndim) if axis not in axes)
@@ -436,19 +443,19 @@ def _forward(inp, dim, keepdim, out=None):
             br = 2 * capacity
         elif outer > bm * cores and reduced <= br:
             bm *= 2
-    # Keep ragged panels on one masked layout. A single contiguous
-    # row can slide its final read instead.
+    # A full column panel can slide the final reduction tile back, just
+    # like a single dense row. No output lane may cross the inner boundary.
     dense = (
         narrow
         and reduced >= br
-        and ((row_major and bm == 1) or reduced % br == 0)
+        and (not row_major or bm == 1 or reduced % br == 0)
         and (outer if row_major else inner) % bm == 0
     )
     if dense and row_major and outer > cores and reduced > br:
         # Two rows per tile fit when both extrema share a dense load.
         # More than half a wave of tiles keeps each row on one core.
         bm = 2
-    if dense and not row_major and reduced % (2 * br) == 0:
+    if dense and not row_major and reduced >= 2 * br:
         br *= 2
     if row_major:
         tiles = triton.cdiv(outer, bm)
@@ -462,7 +469,7 @@ def _forward(inp, dim, keepdim, out=None):
     parts = triton.cdiv(reduce_tiles, tiles_per_part)
     tasks = parts * tiles
     use_i64 = inp.numel() >= 2**31 - 2 * capacity or (
-        gather and (outer - 1) * pitch + reduced * step >= 2**31 - 4 * br
+        gather and (outer - 1) * pitch + reduced * step >= 2**31 - gather_span
     )
     fp64 = inp.dtype == torch.float64
     if parts == 1:
@@ -491,7 +498,7 @@ def _forward(inp, dim, keepdim, out=None):
             step,
             dense,
             tiles_per_part == 1,
-            gather,
+            gather_span,
             bm,
             br,
             row_major,
@@ -529,7 +536,7 @@ def _forward(inp, dim, keepdim, out=None):
                 0,
                 False,
                 True,
-                False,
+                0,
                 width,
                 bp,
                 False,
