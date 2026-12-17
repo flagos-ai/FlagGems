@@ -24,7 +24,10 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, pointwise_dynamic
 from flag_gems.utils import triton_lang_extension as ext
-from flag_gems.utils.layer_norm_backward import prev_multiple_of
+from flag_gems.utils.layer_norm_backward import (
+    legacy_layer_norm_backward,
+    prev_multiple_of,
+)
 
 
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
@@ -146,7 +149,12 @@ def _flatten_1d(t):
     s = strides[-1]
     for i in range(t.dim() - 1):
         if strides[i] != strides[i + 1] * sizes[i + 1]:
-            return (1, copy_tensor(t))
+            return (
+                1,
+                copy_tensor(
+                    t, out0=torch.empty_like(t, memory_format=torch.contiguous_format)
+                ),
+            )
     return (s, t)
 
 
@@ -164,7 +172,11 @@ def _flatten_strides(t, M, N):
     if chain:
         row_stride = N * s
         return (row_stride, s, t)
-    return (N, 1, copy_tensor(t))
+    return (
+        N,
+        1,
+        copy_tensor(t, out0=torch.empty_like(t, memory_format=torch.contiguous_format)),
+    )
 
 
 @libentry()
@@ -737,6 +749,16 @@ def layer_norm_backward(
     output_mask=None,
 ):
     with torch_device_fn.device(input.device):
+        input = input.resolve_neg()
+        grad_out = grad_out.resolve_neg()
+        mean = mean.resolve_neg()
+        rstd = rstd.resolve_neg()
+        if weight is not None:
+            weight = weight.resolve_neg()
+        if runtime.device.vendor_name == "thead" and input.numel():
+            return legacy_layer_norm_backward(
+                grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask
+            )
         return _native_layer_norm_native_layer_norm_layer_norm_backward(
             grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask
         )

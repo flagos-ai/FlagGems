@@ -20,6 +20,7 @@ MThreads still use these kernels, so keep their definitions in one place.
 """
 
 import functools
+import math
 
 import torch
 import triton
@@ -432,3 +433,67 @@ def weight_bias_backward_kernel(
     if dB:
         db = tl.sum(accB, axis=0)
         tl.store(dB + pid, db, mask=col_mask)
+
+
+def legacy_layer_norm_backward(
+    grad_out,
+    input,
+    normalized_shape,
+    mean,
+    rstd,
+    weight=None,
+    bias=None,
+    output_mask=None,
+):
+    if output_mask is None:
+        output_mask = (True, weight is not None, bias is not None)
+
+    grad_out = grad_out if grad_out.is_contiguous() else grad_out.contiguous()
+    input = input if input.is_contiguous() else input.contiguous()
+    mean = mean if mean.is_contiguous() else mean.contiguous()
+    rstd = rstd if rstd.is_contiguous() else rstd.contiguous()
+    if weight is not None and not weight.is_contiguous():
+        weight = weight.contiguous()
+    if bias is not None and not bias.is_contiguous():
+        bias = bias.contiguous()
+
+    # LayerNorm flattens all leading dimensions into M and normalizes over N.
+    N = math.prod(normalized_shape)
+    M = input.numel() // N
+
+    # Unsupported shapes or backends without heuristics keep the upstream path.
+    fused_grads = _launch_fused_layer_norm_backward(
+        grad_out,
+        input,
+        mean,
+        rstd,
+        weight,
+        bias,
+        output_mask,
+        M,
+        N,
+    )
+    if fused_grads is not None:
+        return fused_grads
+
+    if output_mask[0]:
+        in_grad = torch.empty_like(input)
+        grid = lambda meta: (triton.cdiv(M, meta["BLOCK_ROW_SIZE"]), 1, 1)
+        with torch_device_fn.device(input.device):
+            layer_norm_backward_kernel[grid](
+                grad_out, input, weight, mean, rstd, in_grad, M, N
+            )
+    else:
+        in_grad = None
+
+    if output_mask[1] is False and output_mask[2] is False:
+        return in_grad, None, None
+
+    weight_grad = torch.empty_like(weight) if output_mask[1] else None
+    bias_grad = torch.empty_like(bias) if output_mask[2] else None
+    with torch_device_fn.device(input.device):
+        grid = lambda meta: (triton.cdiv(N, meta["BLOCK_COL_SIZE"]), 1, 1)
+        weight_bias_backward_kernel[grid](
+            grad_out, input, mean, rstd, weight_grad, bias_grad, M, N
+        )
+    return in_grad, weight_grad, bias_grad
