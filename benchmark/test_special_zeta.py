@@ -19,7 +19,7 @@ import torch
 
 import flag_gems
 
-from . import base, consts
+from . import base
 
 _ZETA_DTYPES = [torch.float32]
 if flag_gems.runtime.device.support_fp64:
