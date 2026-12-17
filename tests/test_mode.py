@@ -473,3 +473,15 @@ def test_mode_backward_empty_rows(dtype):
     assert grad.shape == inp.shape
     assert grad.dtype == dtype
     assert grad.numel() == 0
+
+
+
+@pytest.mark.mode_backward
+def test_mode_backward_large_tile_grid():
+    """Tile counts exceeding CUDA's 65535 grid.y limit must succeed."""
+    sizes = (1, 8192, 8192)
+    grad = torch.ones((8192, 8192), dtype=torch.float16, device=flag_gems.device)
+    indices = torch.zeros((8192, 8192), dtype=torch.int64, device=flag_gems.device)
+    out = mode_backward(grad, 0, indices, list(sizes), False)
+    assert out.shape == sizes
+    utils.gems_assert_close(out[0], utils.to_reference(grad), torch.float16)

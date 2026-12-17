@@ -519,6 +519,7 @@ def mode_backward_lastdim_kernel(
     index_ptr,
     out_ptr,
     N,
+    tiles,
     BLOCK: tl.constexpr,
 ):
     """Write the gradient slab for a reduction over the innermost dimension.
@@ -529,8 +530,10 @@ def mode_backward_lastdim_kernel(
     the whole slab is produced in a single pass. ``o`` is the first grid axis
     because the row count easily exceeds the 65535 limit of a CUDA y dimension.
     """
-    row = tle.program_id(0)
-    offsets = tle.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    pid = tle.program_id(0)
+    row = pid // tiles
+    tile = pid % tiles
+    offsets = tile.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < N
     grad = tl.load(grad_ptr + row)
     index = tl.load(index_ptr + row)
@@ -545,6 +548,7 @@ def mode_backward_lastdim_even_kernel(
     index_ptr,
     out_ptr,
     N,
+    tiles,
     BLOCK: tl.constexpr,
 ):
     """Same writer, specialised for a reduction axis that ``BLOCK`` divides.
@@ -555,8 +559,10 @@ def mode_backward_lastdim_even_kernel(
     ``reduction % BLOCK == 0``, so every program writes exactly ``BLOCK`` live
     elements and the whole slab is still covered.
     """
-    row = tl.program_id(0)
-    offsets = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    pid = tle.program_id(0)
+    row = pid // tiles
+    tile = pid % tiles
+    offsets = tile.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     grad = tl.load(grad_ptr + row)
     index = tl.load(index_ptr + row)
     value = tl.where(offsets == index, grad, tl.zeros_like(grad))
@@ -572,6 +578,7 @@ def mode_backward_tile_kernel(
     reduction,
     inner,
     chunk,
+    tiles,
     BJ: tl.constexpr,
     BR: tl.constexpr,
 ):
@@ -584,9 +591,10 @@ def mode_backward_tile_kernel(
     re-read at every reduction step. Program ``0`` is the plane index so it is
     not limited to the 65535 entries of a CUDA y dimension.
     """
-    outer = tle.program_id(0)
-    pid_j = tle.program_id(1)
-    pid_r = tle.program_id(2)
+    pid_oj = tle.program_id(0)
+    outer = pid_oj // tiles
+    pid_j = pid_oj % tiles
+    pid_r = tle.program_id(1)
     column = pid_j * BJ + tl.arange(0, BJ)
     column_mask = column < inner
     flat = outer.to(tl.int64) * inner + column
@@ -662,13 +670,16 @@ def mode_backward(grad, dim, indices, sizes, keepdim):
             block = 4096 // out.element_size()
             if block > reduction:
                 block = 1 << (reduction - 1).bit_length()
-            grid = (outer, triton.cdiv(reduction, block))
+            tiles = triton.cdiv(reduction, block)
+            grid = (outer * tiles,)
             if reduction % block == 0:
                 mode_backward_lastdim_even_kernel[grid](
-                    grad, index, out, reduction, block
+                    grad, index, out, reduction, tiles, block
                 )
             else:
-                mode_backward_lastdim_kernel[grid](grad, index, out, reduction, block)
+                mode_backward_lastdim_kernel[grid](
+                    grad, index, out, reduction, tiles, block
+                )
         else:
             columns = min(_MODE_BACKWARD_COLUMNS, triton.next_power_of_2(inner))
             lanes = max(1, _MODE_BACKWARD_COLUMNS // columns)
@@ -677,13 +688,14 @@ def mode_backward(grad, dim, indices, sizes, keepdim):
             splits = min(triton.cdiv(reduction, lanes), budget)
             chunk = triton.cdiv(reduction, splits)
             splits = triton.cdiv(reduction, chunk)
-            mode_backward_tile_kernel[(outer, tiles, splits)](
+            mode_backward_tile_kernel[(outer * tiles, splits)](
                 grad,
                 index,
                 out,
                 reduction,
                 inner,
                 chunk,
+                tiles,
                 columns,
                 lanes,
             )
