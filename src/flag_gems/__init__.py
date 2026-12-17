@@ -2618,7 +2618,7 @@ _FULL_CONFIG = (
         rsub_scalar,
         None,
         (
-            ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
             if rsub_scalar is _ops.rsub_scalar
             else ()
         ),
@@ -2628,7 +2628,7 @@ _FULL_CONFIG = (
         rsub_tensor,
         None,
         (
-            ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
             if rsub_tensor is _ops.rsub_tensor
             else ()
         ),

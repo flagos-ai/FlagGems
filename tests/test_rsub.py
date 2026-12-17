@@ -21,6 +21,7 @@ from .accuracy_utils import (
     FLOAT_DTYPES,
     POINTWISE_SHAPES,
     gems_assert_close,
+    gems_assert_equal,
     to_reference,
 )
 
@@ -60,6 +61,10 @@ def test_rsub_scalar(shape, dtype):
 @pytest.mark.parametrize("shape", POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 @pytest.mark.parametrize("alpha", [0.5, 2.0])
+@pytest.mark.skipif(
+    flag_gems.rsub_tensor is not flag_gems.ops.rsub_tensor,
+    reason="requires the generic rsub_tensor implementation",
+)
 def test_rsub_backward_tensor(shape, dtype, alpha):
     inp1 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     inp2 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
@@ -83,6 +88,10 @@ def test_rsub_backward_tensor(shape, dtype, alpha):
 @pytest.mark.rsub_backward
 @pytest.mark.parametrize("shape", POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.rsub_scalar is not flag_gems.ops.rsub_scalar,
+    reason="requires the generic rsub_scalar implementation",
+)
 def test_rsub_backward_scalar(shape, dtype):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     grad = torch.randn(shape, dtype=dtype, device=flag_gems.device)
@@ -115,17 +124,20 @@ def test_rsub_backward_registered_dispatch(dtype):
         to_reference(grad),
     )
 
-    lib = torch.library.Library("aten", "IMPL")
-    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
+    missing = object()
+    previous_registrar = getattr(flag_gems, "current_work_registrar", missing)
     try:
-        flag_gems.only_enable(lib=lib, include=["rsub_tensor"])
-        out = torch.rsub(inp1, inp2, alpha=0.5)
-        if flag_gems.rsub_tensor is flag_gems.ops.rsub_tensor:
-            assert "RsubTensorAutogradFunction" in type(out.grad_fn).__name__
-        res_grads = torch.autograd.grad(out, (inp1, inp2), grad)
+        with torch.library._scoped_library("aten", "IMPL") as lib:
+            flag_gems.only_enable(lib=lib, include=["rsub_tensor"])
+            out = torch.rsub(inp1, inp2, alpha=0.5)
+            if flag_gems.rsub_tensor is flag_gems.ops.rsub_tensor:
+                assert "RsubTensorAutogradFunction" in type(out.grad_fn).__name__
+            res_grads = torch.autograd.grad(out, (inp1, inp2), grad)
     finally:
-        lib._destroy()
-        flag_gems.current_work_registrar = previous_registrar
+        if previous_registrar is missing:
+            del flag_gems.current_work_registrar
+        else:
+            flag_gems.current_work_registrar = previous_registrar
 
     for res_grad, ref_grad in zip(res_grads, ref_grads):
         gems_assert_close(res_grad, ref_grad, dtype)
@@ -133,6 +145,10 @@ def test_rsub_backward_registered_dispatch(dtype):
 
 @pytest.mark.rsub_backward
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.rsub_tensor is not flag_gems.ops.rsub_tensor,
+    reason="requires the generic rsub_tensor implementation",
+)
 def test_rsub_backward_noncontiguous(dtype):
     inp1 = torch.randn((5, 7), dtype=dtype, device=flag_gems.device).t()
     inp2 = torch.randn((5, 7), dtype=dtype, device=flag_gems.device).t()
@@ -169,6 +185,10 @@ def test_rsub_backward_noncontiguous(dtype):
         (torch.float32, torch.float16),
     ],
 )
+@pytest.mark.skipif(
+    flag_gems.rsub_tensor is not flag_gems.ops.rsub_tensor,
+    reason="requires the generic rsub_tensor implementation",
+)
 def test_rsub_backward_single_kernel(dtypes):
     from torch.profiler import ProfilerActivity, profile
 
@@ -204,6 +224,10 @@ def test_rsub_backward_single_kernel(dtypes):
 
 @pytest.mark.rsub_backward
 @pytest.mark.parametrize("values", [(2049.0, -2048.0), (70000.0, -69999.0)])
+@pytest.mark.skipif(
+    flag_gems.rsub_tensor is not flag_gems.ops.rsub_tensor,
+    reason="requires the generic rsub_tensor implementation",
+)
 def test_rsub_backward_mixed_dtype_broadcast(values):
     device = flag_gems.device
     inp = torch.zeros(1, dtype=torch.float16, device=device, requires_grad=True)
@@ -213,4 +237,4 @@ def test_rsub_backward_mixed_dtype_broadcast(values):
     expected = torch.autograd.grad(torch.rsub(*inputs), inputs, grad)
     actual = torch.autograd.grad(flag_gems.rsub_tensor(*inputs), inputs, grad)
     for actual_grad, expected_grad in zip(actual, expected):
-        torch.testing.assert_close(actual_grad, expected_grad, rtol=0, atol=0)
+        gems_assert_equal(actual_grad, to_reference(expected_grad))
