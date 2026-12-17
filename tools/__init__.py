@@ -12,10 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Repository tools package.
+"""FlagGems repository tools and independently importable report helpers.
 
-Keeping an explicit package marker ensures ``tools.*`` (for example
-``tools.ci_checks.pytest_required_tests`` loaded by ``pytest -p`` in CI)
-resolves to this checkout instead of a same-named regular package under
-site-packages, which otherwise takes precedence over a namespace portion.
+This stays a regular package so repository ``tools.*`` modules (for example
+``tools.ci_checks.pytest_required_tests`` loaded via ``pytest -p``) resolve to
+this checkout instead of a same-named package in site-packages.
 """
