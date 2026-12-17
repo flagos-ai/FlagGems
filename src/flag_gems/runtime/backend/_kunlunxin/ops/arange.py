@@ -22,6 +22,7 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.arange import _prepare_arange_args
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
 
@@ -268,22 +269,7 @@ def arange_start(
     start, end, step=1, *, dtype=None, layout=None, device=None, pin_memory=None
 ):
     logger.debug("GEMS_KUNLUNXIN ARANGE")
-    if dtype is None:
-        if all(_is_integral_scalar(x) for x in (start, end, step)):
-            dtype = torch.int64
-        else:
-            dtype = torch.float32
-    if dtype is torch.int64:
-        start = int(start)
-        end = int(end)
-        step = int(step)
-        if step == 0:
-            raise RuntimeError("step must be nonzero")
-        sgn = (step > 0) - (step < 0)
-        size = (end - start + step - sgn) // step
-    else:
-        size = math.ceil((end - start) / step)
-    size = int(size)
+    start, end, step, size, dtype = _prepare_arange_args(start, end, step, dtype)
 
     if pin_memory is None:
         pin_memory = False
@@ -308,6 +294,8 @@ def arange_start(
     grid = triton.cdiv(size, BLOCK_SIZE)
 
     result = torch.empty((size,), device=device, dtype=dtype, pin_memory=pin_memory)
+    if size == 0:
+        return result
 
     # Large fp32/fp16 store-only arange -> hand-written SIMD tle.raw (near-BW).
     if (
