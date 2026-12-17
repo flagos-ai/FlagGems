@@ -544,11 +544,8 @@ def _make_empty_hybrid_out(shape, dense_shape, dtype, device):
 @pytest.mark.underscore_coalesce
 @pytest.mark.parametrize("shape,dense_shape,dtype", _HYBRID_CASES)
 def test__coalesce_dense_dims(shape, dense_shape, dtype):
-    if dtype is torch.float64 and flag_gems.vendor_name == "kunlunxin":
-        pytest.skip(
-            "kunlunxin has no float64 storage: XPU tensor requests silently "
-            "narrow float64 to float32"
-        )
+    if dtype == torch.float64 and not utils.fp64_is_supported:
+        pytest.skip("FP64 is not supported on this backend")
     inp = _make_hybrid_sparse_input(shape, dense_shape, 80, dtype)
     assert not inp.is_coalesced()
     ref_inp = _reference_input(inp)
@@ -564,11 +561,8 @@ def test__coalesce_dense_dims(shape, dense_shape, dtype):
 @pytest.mark.underscore_coalesce_out
 @pytest.mark.parametrize("shape,dense_shape,dtype", _HYBRID_CASES)
 def test__coalesce_out_dense_dims(shape, dense_shape, dtype):
-    if dtype is torch.float64 and flag_gems.vendor_name == "kunlunxin":
-        pytest.skip(
-            "kunlunxin has no float64 storage: XPU tensor requests silently "
-            "narrow float64 to float32"
-        )
+    if dtype == torch.float64 and not utils.fp64_is_supported:
+        pytest.skip("FP64 is not supported on this backend")
     inp = _make_hybrid_sparse_input(shape, dense_shape, 80, dtype)
     assert not inp.is_coalesced()
     ref_inp = _reference_input(inp)
@@ -593,10 +587,10 @@ def test__coalesce_rejects_coalesced_input():
 @pytest.mark.underscore_coalesce_out
 def test__coalesce_out_rejects_wrong_dtype_and_shape():
     inp = _make_sparse_input((8, 8), 40, torch.float32)
-    # Kunlunxin XPU narrows float64 tensor requests to float32, so use another
-    # device-supported dtype there to keep exercising the dtype rejection.
-    bad_dtype = torch.float16 if flag_gems.vendor_name == "kunlunxin" else torch.float64
-    out_bad_dtype = _make_empty_out((8, 8), bad_dtype, flag_gems.device)
+    # FP64 out tensors are silently coerced on backends without FP64 support,
+    # which would hide the dtype mismatch; use another supported wrong dtype.
+    wrong_dtype = torch.float64 if utils.fp64_is_supported else torch.int32
+    out_bad_dtype = _make_empty_out((8, 8), wrong_dtype, flag_gems.device)
     with pytest.raises(RuntimeError, match="dtype"):
         flag_gems._coalesce(inp, out=out_bad_dtype)
     out_bad_shape = _make_empty_out((9, 8), torch.float32, flag_gems.device)
@@ -625,6 +619,11 @@ def test__coalesce_rejects_csr_input():
 
 @pytest.mark.underscore_coalesce
 def test__coalesce_rejects_fp8_input():
+    # Kunlunxin cannot zero-fill float8 on device, but the identical rejection
+    # input can be prepared on CPU and moved over, so keep exercising the
+    # rejection contract there. Other backends without float8 support skip.
+    if not utils.fp8_is_supported and flag_gems.vendor_name != "kunlunxin":
+        pytest.skip("device backend does not support float8 tensors")
     indices = torch.zeros((1, 3), dtype=torch.long, device=flag_gems.device)
     if flag_gems.vendor_name == "kunlunxin":
         # Kunlunxin's device zero-fill has no fp8 path; prepare the same
