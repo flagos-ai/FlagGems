@@ -57,7 +57,12 @@ def _view_forward(x, size):
     # set_ binds storage without creating a differentiable view of x. Native
     # _unsafe_view has an independent version counter and permits output writes.
     out = torch.empty(0, dtype=x.dtype, device=x.device)
-    return out.set_(x.untyped_storage(), x.storage_offset(), tuple(size), strides)
+    out.set_(x.untyped_storage(), x.storage_offset(), tuple(size), strides)
+    if x.is_conj():
+        out = out.conj()
+    if x.is_neg():
+        out = out._neg_view()
+    return out
 
 
 class IndexBackwardFunction(torch.autograd.Function):
