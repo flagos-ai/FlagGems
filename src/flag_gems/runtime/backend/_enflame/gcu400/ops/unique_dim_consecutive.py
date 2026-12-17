@@ -21,14 +21,11 @@ import triton.language as tl
 from flag_gems.ops.unique_dim import (
     _UNIQUE_DIM_COMPARE_BLOCK_SIZE,
     _UNIQUE_DIM_GATHER_BLOCK_SIZE,
-    _UNIQUE_DIM_HASH_MIN_ROW_LEN,
     _triton_num_warps,
     _unique_dim_counts_kernel,
     _unique_dim_gather_output,
-    _unique_dim_row_chunk_diff_hash_kernel,
     _unique_dim_row_chunk_diff_kernel,
     _unique_dim_row_diff_reduce_kernel,
-    _unique_dim_row_hash,
 )
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import triton_lang_extension as ext
@@ -84,38 +81,23 @@ def _unique_dim_consecutive_first_mask(flat: torch.Tensor) -> torch.Tensor:
 
     # Wide rows: compare in column chunks (reusing the sorted-diff kernels with
     # the identity permutation, which degenerates them to adjacent-row diffs).
+    # int64 hash tl.sum (tops_redsum_v2_si64) fails to link here -> int32 chunk-diff.
     sorted_indices = torch.arange(num_rows, dtype=torch.int64, device=flat.device)
     row_chunk_diff = torch.empty(
         (num_rows, num_chunks), dtype=torch.int32, device=flat.device
     )
     grid = (num_rows, num_chunks, 1)
-    row_hash = (
-        _unique_dim_row_hash(flat) if row_len >= _UNIQUE_DIM_HASH_MIN_ROW_LEN else None
-    )
     with torch_device_fn.device(flat.device.index):
-        if row_hash is None:
-            _unique_dim_row_chunk_diff_kernel[grid](
-                flat,
-                sorted_indices,
-                row_chunk_diff,
-                num_rows,
-                row_len,
-                num_chunks,
-                BLOCK_SIZE=block_size,
-                num_warps=_triton_num_warps(block_size),
-            )
-        else:
-            _unique_dim_row_chunk_diff_hash_kernel[grid](
-                flat,
-                sorted_indices,
-                row_hash,
-                row_chunk_diff,
-                num_rows,
-                row_len,
-                num_chunks,
-                BLOCK_SIZE=block_size,
-                num_warps=_triton_num_warps(block_size),
-            )
+        _unique_dim_row_chunk_diff_kernel[grid](
+            flat,
+            sorted_indices,
+            row_chunk_diff,
+            num_rows,
+            row_len,
+            num_chunks,
+            BLOCK_SIZE=block_size,
+            num_warps=_triton_num_warps(block_size),
+        )
         _unique_dim_row_diff_reduce_kernel[(num_rows, 1, 1)](
             row_chunk_diff,
             is_first,
@@ -140,7 +122,7 @@ def unique_dim_consecutive(
     ``unique_dim`` no sorting is performed; unlike ``unique_consecutive`` the
     ``dim`` argument is mandatory (mirroring the aten signature).
     """
-    logger.debug("GEMS_ENFLAME UNIQUE_DIM_CONSECUTIVE")
+    logger.debug("GEMS_ENFLAME_GCU400 UNIQUE_DIM_CONSECUTIVE")
 
     ndim = input.ndim
     if ndim == 0:
