@@ -603,11 +603,12 @@ def test_masked_fill_complex_aliasing_device_scalar_is_snapshotted(value_view):
     utils.gems_assert_equal(actual_base, expected_base)
 
 
-
 @pytest.mark.masked_fill_backward
 def test_masked_fill_backward_mutual_broadcast():
     """Functional masked_fill supports mutual broadcast and reduces grad_input."""
-    inp = torch.randn((1, 3), dtype=torch.float32, device=flag_gems.device, requires_grad=True)
+    inp = torch.randn(
+        (1, 3), dtype=torch.float32, device=flag_gems.device, requires_grad=True
+    )
     mask = torch.tensor([[True], [False]], device=flag_gems.device)
     out = flag_gems.masked_fill(inp, mask, 0.0)
     assert out.shape == (2, 3)
@@ -627,9 +628,13 @@ def test_masked_fill_backward_fp64_value_grad():
     """FP64 value gradient reduction must not downcast to FP32."""
     inp = torch.zeros((2,), dtype=torch.float64, device=flag_gems.device)
     mask = torch.tensor([True, True], device=flag_gems.device)
-    val = torch.tensor(0.0, dtype=torch.float64, device=flag_gems.device, requires_grad=True)
+    val = torch.tensor(
+        0.0, dtype=torch.float64, device=flag_gems.device, requires_grad=True
+    )
     out = flag_gems.masked_fill(inp, mask, val)
-    grad_out = torch.tensor([16777217.0, -16777216.0], dtype=torch.float64, device=flag_gems.device)
+    grad_out = torch.tensor(
+        [16777217.0, -16777216.0], dtype=torch.float64, device=flag_gems.device
+    )
     (res_gv,) = torch.autograd.grad(out, val, grad_out)
     expected = torch.tensor(1.0, dtype=torch.float64, device=flag_gems.device)
     utils.gems_assert_close(res_gv, utils.to_reference(expected), torch.float64)
