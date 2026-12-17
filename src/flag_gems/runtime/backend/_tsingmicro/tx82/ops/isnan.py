@@ -33,5 +33,5 @@ def isnan_func(x):
 
 
 def isnan(A):
-    logger.debug("GEMS_TSINGMICRO ISNAN")
+    logger.debug("GEMS_TSINGMICRO_TX82 ISNAN")
     return isnan_func(A)

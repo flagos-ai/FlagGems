@@ -365,6 +365,41 @@ def test_index_int32_offset_overflow():
     utils.gems_assert_close(out_t, ref_out_t, torch.int8)
 
 
+INDEX_BACKWARD_CASES = [
+    ((2**24,), ((2**16,),)),
+    ((32, 32), ((8,), (8,))),
+    ((512, 512, 512), ((2, 128),)),
+    ((64, 64, 64), ((2, 8), (2, 8))),
+]
+
+
+@pytest.mark.index_backward
+@pytest.mark.parametrize("input_shape, indices_shape", INDEX_BACKWARD_CASES)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_index_backward(input_shape, indices_shape, dtype):
+    inp = torch.randn(
+        input_shape, dtype=dtype, device=flag_gems.device, requires_grad=True
+    )
+    indices = gen_indices(input_shape, indices_shape, True)
+
+    res_out = flag_gems.index(inp, indices)
+    ref_indices = [utils.to_reference(index, False) for index in indices]
+    ref_inp = utils.to_reference(inp, True)
+
+    ref_out = torch.ops.aten.index(ref_inp, ref_indices)
+
+    out_grad = torch.randn_like(res_out)
+    ref_out_grad = utils.to_reference(out_grad, True)
+
+    (res_dx,) = torch.autograd.grad(res_out, inp, out_grad)
+    (ref_dx,) = torch.autograd.grad(ref_out, ref_inp, ref_out_grad)
+    utils.gems_assert_close(res_dx, ref_dx, dtype)
+
+    # The public backward primitive scatters the gradient with accumulation.
+    res_direct = flag_gems.index_backward(out_grad, indices, input_shape)
+    utils.gems_assert_close(res_direct, ref_dx, dtype)
+
+
 @pytest.mark.index
 @pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("use_graph", [False, True])
@@ -464,7 +499,8 @@ def test_index_noncontiguous_leading(dtype, layout, mode):
 
 @pytest.mark.index
 @pytest.mark.skipif(
-    flag_gems.vendor_name != "ascend", reason="Ascend strided negative indexing"
+    flag_gems.vendor_name not in ("ascend", "enflame"),
+    reason="strided negative indexing regression",
 )
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("layout", ["transpose", "slice"])
@@ -543,7 +579,8 @@ def test_index_mask_coordinate_order(payload_dtype, mask_dtype, pattern):
 
 @pytest.mark.index
 @pytest.mark.skipif(
-    flag_gems.vendor_name != "ascend", reason="Ascend advanced indexing metadata"
+    flag_gems.vendor_name not in ("ascend", "enflame"),
+    reason="advanced indexing metadata regression",
 )
 @pytest.mark.parametrize("dtype", [torch.float32, torch.int64])
 @pytest.mark.parametrize("mode", ["scalar", "nonleading", "nonadjacent", "broadcast"])
@@ -633,7 +670,8 @@ def test_index_out_of_bounds_block_tail(count, bad):
 
 @pytest.mark.index
 @pytest.mark.skipif(
-    flag_gems.vendor_name != "ascend", reason="Ascend strided negative indexing"
+    flag_gems.vendor_name not in ("ascend", "enflame"),
+    reason="strided negative indexing regression",
 )
 @pytest.mark.parametrize("dtype", [torch.float32, torch.int64])
 @pytest.mark.parametrize("layout", ["transpose", "slice"])
@@ -658,7 +696,8 @@ def test_index_noncontiguous_suffix_tail(dtype, layout, paired):
 
 @pytest.mark.index
 @pytest.mark.skipif(
-    flag_gems.vendor_name != "ascend", reason="Ascend sparse strided indexing"
+    flag_gems.vendor_name not in ("ascend", "enflame"),
+    reason="sparse strided indexing regression",
 )
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("extent", [1025, 4097])
