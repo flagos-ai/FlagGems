@@ -15,11 +15,11 @@
 import pytest
 import torch
 
-from . import base, utils
+from . import base
 
 
 def _input_fn(shape, dtype, device):
-    x = utils.randn(size=shape, dtype=dtype, device=device)
+    x = torch.randn(size=shape, dtype=dtype, device=device)
     yield x.conj(),
 
 
