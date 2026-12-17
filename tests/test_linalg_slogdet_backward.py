@@ -31,7 +31,6 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops._linalg_slogdet import linalg_slogdet_backward
 
 from . import accuracy_utils as utils
 
@@ -142,7 +141,7 @@ def test_linalg_slogdet_backward_entry(shape, dtype):
     A = _well_conditioned(shape, dtype)
     grad_logabsdet = _grad_logabsdet(shape, dtype)
 
-    res_grad = linalg_slogdet_backward(grad_logabsdet, A)
+    res_grad = flag_gems.linalg_slogdet_backward(grad_logabsdet, A)
     expected = _reference_grad(grad_logabsdet, A, dtype)
 
     assert res_grad.shape == A.shape
