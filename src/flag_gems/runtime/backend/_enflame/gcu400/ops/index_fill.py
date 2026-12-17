@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.full import full
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
@@ -49,6 +50,12 @@ _ROWPAR_BLOCK_M_MAX = 16
 _ROWPAR_TARGET_PROGRAMS = 512
 _LASTDIM_INDEX_MIN = 128
 _LASTDIM_INDEX_CAP = 4096
+
+# Value-gradient reduction: a flat masked sum over the output gradient, split
+# into a fixed number of programs plus a one-program merge. The tile is capped
+# so the fp32 accumulator stays inside the DSM budget.
+_VALUE_GRAD_BLOCK = 4096
+_VALUE_GRAD_GRID = 1024
 
 _FALLBACK_KEYSET = torch._C.DispatchKeySet(
     torch._C.DispatchKey.CompositeExplicitAutograd
@@ -501,6 +508,154 @@ def _prepare_tensor_value(inp, value):
     return True, value
 
 
+class IndexFillOpFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, dim, index, value):
+        ctx.dim = dim
+        ctx.index = index
+        ctx.value_is_tensor = isinstance(value, torch.Tensor)
+        ctx.save_for_backward(index)
+        return _index_fill_forward(inp, dim, index, value)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (index,) = ctx.saved_tensors
+        grad_input, grad_value = index_fill_backward(
+            grad_output, ctx.dim, index, ctx.value_is_tensor
+        )
+        return grad_input, None, None, grad_value
+
+
+@libentry()
+@triton.jit
+def index_fill_bwd_value_kernel(
+    grad,
+    positions,
+    partial,
+    N,
+    shape_0,
+    shape_1,
+    shape_2,
+    shape_3,
+    shape_4,
+    shape_5,
+    shape_6,
+    shape_7,
+    stride_0,
+    stride_1,
+    stride_2,
+    stride_3,
+    stride_4,
+    stride_5,
+    stride_6,
+    stride_7,
+    DIM: tl.constexpr,
+    RANK: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    # Sum of grad_output over the positions marked in `positions` (a 0/1 mask
+    # along DIM). Marking a position is idempotent, so duplicated entries in
+    # `index` contribute once -- which is what aten's index_fill backward does,
+    # and what summing grad_output[index] would get wrong.
+    # grad may be non-contiguous, so its linear index is rebuilt from the shape
+    # and stride slots while the tile index stays contiguous.
+    pid = tl.program_id(axis=0)
+    num_programs = tl.num_programs(axis=0)
+    tile_count = (N + BLOCK_SIZE - 1) // BLOCK_SIZE
+    shapes = (shape_0, shape_1, shape_2, shape_3, shape_4, shape_5, shape_6, shape_7)
+    strides = (
+        stride_0,
+        stride_1,
+        stride_2,
+        stride_3,
+        stride_4,
+        stride_5,
+        stride_6,
+        stride_7,
+    )
+    acc = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
+    for tile in tl.range(pid, tile_count, num_programs):
+        offsets = tile.to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < N
+        linear = offsets
+        grad_offsets = tl.zeros((BLOCK_SIZE,), dtype=tl.int64)
+        hit = tl.zeros((BLOCK_SIZE,), dtype=tl.int1)
+        for i in tl.static_range(RANK):
+            coord = linear % shapes[i]
+            linear = linear // shapes[i]
+            if i == DIM:
+                hit = tl.load(positions + coord, mask=mask, other=0) != 0
+            grad_offsets += coord * strides[i]
+        value = tl.load(grad + grad_offsets, mask=mask & hit, other=0.0).to(tl.float32)
+        acc += value
+    tl.store(partial + pid, tl.sum(acc, axis=0))
+
+
+@libentry()
+@triton.jit
+def index_fill_bwd_value_merge_kernel(partial, out, num_partial, BLOCK: tl.constexpr):
+    offsets = tl.arange(0, BLOCK)
+    values = tl.load(partial + offsets, mask=offsets < num_partial, other=0.0)
+    tl.store(out, tl.sum(values, axis=0).to(out.dtype.element_ty))
+
+
+def _value_grad(grad_output, dim, index):
+    # aten counts each written position once: with `index=[1, 1]` the gradient
+    # of the scalar `value` is grad_output[1], not 2 * grad_output[1]. Build the
+    # set of touched positions on the device (the fill writes are idempotent)
+    # and reduce against that mask instead of over the index multiset.
+    device = grad_output.device
+    dim_size = grad_output.size(dim)
+    positions = full((dim_size,), 0, dtype=torch.int32, device=device)
+    positions = _index_fill_forward(positions, 0, index, 1)
+    shapes = list(grad_output.shape)
+    strides = list(grad_output.stride())
+    while len(shapes) < _MAX_RANK:
+        shapes.append(1)
+        strides.append(0)
+    N = grad_output.numel()
+    block = triton.next_power_of_2(min(max(N, 1), _VALUE_GRAD_BLOCK))
+    grid = min(triton.cdiv(N, block), _VALUE_GRAD_GRID)
+    partial = torch.empty((grid,), dtype=torch.float32, device=device)
+    grad_value = torch.empty((), dtype=grad_output.dtype, device=device)
+    with torch_device_fn.device(device):
+        index_fill_bwd_value_kernel[(grid,)](
+            grad_output,
+            positions,
+            partial,
+            N,
+            *shapes,
+            *strides,
+            DIM=dim,
+            RANK=grad_output.ndim,
+            BLOCK_SIZE=block,
+        )
+        merge_block = triton.next_power_of_2(grid)
+        index_fill_bwd_value_merge_kernel[(1,)](
+            partial, grad_value, grid, BLOCK=merge_block
+        )
+    return grad_value
+
+
+def index_fill_backward(grad_output, dim, index, value_is_tensor):
+    """Backward of ``index_fill``.
+
+    The filled positions are cut out of the ``inp`` gradient, and the ``value``
+    gradient sums the output gradient over the filled positions.
+    """
+    logger.debug("GEMS_ENFLAME_GCU400 INDEX_FILL_BACKWARD")
+    if index.numel() == 0:
+        grad_value = None
+        if value_is_tensor:
+            grad_value = full((), 0, dtype=grad_output.dtype, device=grad_output.device)
+        return grad_output, grad_value
+    grad_input = index_fill(grad_output, dim, index, 0)
+    grad_value = None
+    if value_is_tensor:
+        grad_value = _value_grad(grad_output, dim, index)
+    return grad_input, grad_value
+
+
 def _index_fill_copy_launch(out, inp):
     # Adaptive flat-copy block: gcu400 needs 8K-32K-wide blocks to stream near
     # peak (1024-wide blocks plateau at ~80 GB/s); the block is additionally
@@ -514,11 +669,11 @@ def _index_fill_copy_launch(out, inp):
     index_fill_copy_kernel[grid](out, inp, n, BLOCK_SIZE=block, num_warps=4)
 
 
-def index_fill(inp, dim, index, value):
+def _index_fill_forward(inp, dim, index, value):
     # Entry for both `index_fill.int_Scalar` and `index_fill.int_Tensor`: the
     # dispatcher routes by value type, so a 0-dimensional tensor value arrives
     # as a Tensor and a plain number as a Python scalar.
-    logger.debug("GEMS_ENFLAME INDEX_FILL")
+    logger.debug("GEMS_ENFLAME_GCU400 INDEX_FILL")
     dim, index = _prepare_index(inp, dim, index)
     if isinstance(value, torch.Tensor):
         value_is_tensor, value = _prepare_tensor_value(inp, value)
@@ -538,9 +693,15 @@ def index_fill(inp, dim, index, value):
     return _index_fill_impl(out, dim, index, value, value_is_tensor)
 
 
+def index_fill(inp, dim, index, value):
+    logger.debug("GEMS_ENFLAME_GCU400 INDEX_FILL")
+    # Functional entry; the autograd.Function supplies the inp/value backward.
+    return IndexFillOpFunction.apply(inp, dim, index, value)
+
+
 def index_fill_(inp, dim, index, value):
     # Entry for both `index_fill_.int_Scalar` and `index_fill_.int_Tensor`.
-    logger.debug("GEMS_ENFLAME INDEX_FILL_")
+    logger.debug("GEMS_ENFLAME_GCU400 INDEX_FILL_")
     dim, index = _prepare_index(inp, dim, index)
     if isinstance(value, torch.Tensor):
         value_is_tensor, value = _prepare_tensor_value(inp, value)

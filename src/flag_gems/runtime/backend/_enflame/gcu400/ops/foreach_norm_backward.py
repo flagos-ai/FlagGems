@@ -246,7 +246,7 @@ def foreach_norm_backward(
     ord=2,
 ) -> List[torch.Tensor]:
     """Gradients of ``torch.ops.aten._foreach_norm.Scalar(self, ord)``."""
-    logger.debug("GEMS_ENFLAME _FOREACH_NORM_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 FOREACH_NORM_BACKWARD")
     grad_list = list(check_tensor_list(grad_output))
     self_list = list(check_tensor_list(self_))
     if len(grad_list) != len(self_list):

@@ -29,7 +29,7 @@ def lt_func(x, y):
 
 
 def lt(A, B):
-    logger.debug("GEMS_TSINGMICRO LT")
+    logger.debug("GEMS_TSINGMICRO_TX82 LT")
     return lt_func(A, B)
 
 
