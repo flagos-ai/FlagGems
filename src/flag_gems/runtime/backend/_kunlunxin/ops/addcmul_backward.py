@@ -58,8 +58,11 @@ config_ = CodeGenConfig(
 )
 @triton.jit
 def addcmul_backward_kernel(grad_output, tensor1, tensor2, value):
-    scaled_tensor2 = (tensor2.to(tl.float32) * value).to(tensor2.dtype)
-    scaled_tensor1 = (tensor1.to(tl.float32) * value).to(tensor1.dtype)
+    # Keep the scaled operands in fp32: rounding them back to the input dtype
+    # would truncate integer tensor2 * fractional value and reintroduce an
+    # intermediate low-precision step before multiplying by grad_output.
+    scaled_tensor2 = tensor2.to(tl.float32) * value
+    scaled_tensor1 = tensor1.to(tl.float32) * value
     grad_tensor1 = grad_output * scaled_tensor2
     grad_tensor2 = grad_output * scaled_tensor1
     return grad_tensor1, grad_tensor2
@@ -145,10 +148,18 @@ def _cached_launch(grad_output, tensor1, tensor2, value, grad_tensor1, grad_tens
     device_index = grad_output.device.index
     if device_index is not None and device_index != torch_device_fn.current_device():
         return False
+    # val0 is compiled with the scalar's type, so an int value and a float
+    # value need separate plans. Keep the value itself for int/bool so
+    # specialized integer constants cannot be reused.
+    scalar_key = (
+        type(value),
+        value if isinstance(value, (bool, int)) else None,
+    )
     key = (
         numel,
         grad_output.dtype,
         device_index,
+        scalar_key,
         (
             grad_output.data_ptr() % 16,
             tensor1.data_ptr() % 16,
@@ -187,6 +198,9 @@ def _cached_launch(grad_output, tensor1, tensor2, value, grad_tensor1, grad_tens
                 False,
                 False,
             )
+            # LibEntry.run(..., warmup=False) already launched the kernel on
+            # this cache miss, so return after caching the plan instead of
+            # invoking the runner a second time.
             kernel, _ = libentry.run(
                 *args,
                 grid=(num_ctas, 1, 1),
@@ -198,6 +212,7 @@ def _cached_launch(grad_output, tensor1, tensor2, value, grad_tensor1, grad_tens
             )
             plan = (kernel[(num_ctas, 1, 1)], args[6:])
             _FAST_PLANS[key] = plan
+            return True
         except Exception:
             # Fall back to the generated wrapper if the Triton/LibEntry launch
             # internals change; the wrapper is the reference path.

@@ -63,30 +63,6 @@ def _addcmul_impl(inp, tensor1, tensor2, value=1.0):
     return out
 
 
-def _sum_to_shape(grad, shape):
-    """Reduce a broadcast-shaped gradient back to an input's shape.
-
-    ``addcmul`` broadcasts its three inputs, but ``torch.autograd.Function``
-    requires backward to return gradients that already match each input. Sum
-    over the leading and size-1 dimensions that the input did not have.
-    """
-    shape = tuple(shape)
-    if tuple(grad.shape) == shape:
-        return grad
-    # Reduce all broadcast dimensions together so intermediate sums do not
-    # round to bf16/fp16 before the final cast.
-    lead = grad.ndim - len(shape)
-    axes = list(range(lead)) + [
-        lead + i
-        for i, size in enumerate(shape)
-        if size == 1 and grad.shape[lead + i] != 1
-    ]
-    dtype = (
-        torch.float32 if grad.dtype in (torch.bfloat16, torch.float16) else grad.dtype
-    )
-    return grad.sum(dim=axes, dtype=dtype).reshape(shape).to(grad.dtype)
-
-
 _BACKWARD_OP = None
 
 
@@ -111,7 +87,6 @@ class AddcmulFunction(torch.autograd.Function):
     def forward(ctx, inp, tensor1, tensor2, value):
         ctx.save_for_backward(tensor1, tensor2)
         ctx.value = value
-        ctx.input_shapes = (inp.shape, tensor1.shape, tensor2.shape)
         return _addcmul_impl(inp, tensor1, tensor2, value=value)
 
     @staticmethod
@@ -122,19 +97,9 @@ class AddcmulFunction(torch.autograd.Function):
             ctx.saved_tensors[1],
             value=ctx.value,
         )
-        shapes = ctx.input_shapes
-        if (
-            grad_output.shape == shapes[0]
-            and grad_tensor1.shape == shapes[1]
-            and grad_tensor2.shape == shapes[2]
-        ):
-            return grad_self, grad_tensor1, grad_tensor2, None
-        return (
-            _sum_to_shape(grad_self, shapes[0]),
-            _sum_to_shape(grad_tensor1, shapes[1]),
-            _sum_to_shape(grad_tensor2, shapes[2]),
-            None,
-        )
+        # Backward returns full broadcast-shaped gradients; autograd reduces
+        # each one to its input shape without calling a host-side torch sum.
+        return grad_self, grad_tensor1, grad_tensor2, None
 
 
 def addcmul(inp, tensor1, tensor2, *, value=1.0, out=None):
