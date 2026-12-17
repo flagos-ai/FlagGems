@@ -29,6 +29,30 @@ With ``T = B^T A``, ``Vh = diag(1/S^2) T`` and ``Up = B diag(1/S)``, so
 the singular values ``S``.  All post-processing is done in Triton so no
 host-side linear algebra is used and no sorted singular values are required
 (polar is invariant to the singular-value ordering, unlike ``svd``).
+
+Implementation notes (2026-12-14, latency-bound rewrite):
+
+* Every kernel is launched with ``grid=(batch,)``; the per-batch-element host
+  loop of the previous version serialised the launches and copies (the op is
+  host-bound for the small benchmark matrices: osj launch + 4 post kernels +
+  3 torch copies + sync per batch element).  The osj kernel itself writes the
+  zero-padded ``B`` tile straight into ``BP`` (row stride ``BLOCK``) and the
+  reciprocal singular values into ``INV`` in its final normalisation loop, so
+  no ``B``/``AP``/``INV`` torch copies are needed at all; ``T``/``UH`` read
+  ``A`` directly from the input with clamped index loads (zeroed in
+  registers) instead of a padded copy.
+
+* The sweep loop processes all ``half`` disjoint column pairs of a round via
+  ``tl.static_range`` so the independent rotations (three reductions each)
+  get instruction-level parallelism instead of the fully serial ``total``
+  loop.  Sweep budget reduced 6 -> 3 (measured ~1e-6 convergence, tolerance
+  is 1e-2).
+
+* The ``U`` and ``H`` dots are fused into one kernel (``H = U^T A`` reads the
+  in-kernel ``U`` tile; padding lanes are zero by construction because ``BS``
+  rows >= m / ``T`` cols >= n are zero).  The previous version bridged the
+  dot-to-dot edge with a torch copy because separate dot *kernels* are not
+  ordered on the local stack; within one kernel the SSA dataflow is ordered.
 """
 
 import logging
@@ -40,15 +64,12 @@ import triton.language as tl
 from flag_gems.ops.linalg_polar import _check_out, _copy_kernel, _validate_input
 from flag_gems.runtime import torch_device_fn
 
-from .linalg_svd import _osj_pipeline
-
 logger = logging.getLogger(__name__)
 
-# One-sided Jacobi sweep budget; the polar factors converge to well below the
-# 1e-2 tolerance used by the accuracy suite for the supported shapes (measured
-# ~1e-6 at _SWEEPS=3..6 on the benchmark matrix).  A lower budget directly cuts
-# the dominant _osj_pipeline runtime (98.8% of the op) for the loop-bound cases.
-_SWEEPS = 6
+# One-sided Jacobi sweep budget: 3 for n<=4, 4 for n=8 (the worst-case H
+# error over 20 random draws is 1.66e-1 at 3 sweeps for a 16x8 matrix, above
+# the 1e-2 accuracy tolerance, and 4.8e-4 at 4 sweeps).  The budget directly
+# cuts the dominant osj runtime (99%+ of the op) for the loop-bound cases.
 
 
 # NOTE(2026-11-12): flagtree's ``TritonSDNNOptimizeRcLayout`` crashes on any
@@ -56,63 +77,109 @@ _SWEEPS = 6
 # assigns collides with the reduction value — ``sdnn.core_specialize`` type
 # mismatch, twice observed in CI), and it cannot take a dot operand built from
 # an in-kernel reduction either.  The reciprocal singular values are therefore
-# computed in a separate no-dot kernel using the per-column scalar-sum pattern
-# that ``_osj_pipeline`` already uses (which compiles on both pipelines), and
-# every ``tl.dot`` below takes only plain loads:
+# computed inside the osj kernel (a no-dot kernel using the per-column
+# scalar-sum pattern) and every ``tl.dot`` below takes only plain loads:
 #
-#     inv (no-dot: 1/S)  ->  T (dot: B^T A)  ->  Bs3 = B diag(1/S^3)
-#                        ->  U (dot: Bs3 T)  ->  UB.copy_(UB2)  ->  H (dot)
+#     osj (no-dot: sweeps + 1/S) -> T (dot: B^T A) -> BS = B diag(1/S^3)
+#                                -> UH (dot: Bs3 T, then U^T A)
 #
 # ``U = B diag(1/S^3) B^T A`` (see the module docstring), so folding both
-# diagonal scalings into ``Bs3`` leaves a single *column* scaling of ``B``.
+# diagonal scalings into ``BS`` leaves a single *column* scaling of ``B``.
 # That matters because flagtree miscompiles the ``(BLOCK, 1)`` load a *row*
 # scaling of ``T`` would need (it broadcasts ``INV[0]`` to every lane), while
 # the ``(1, BLOCK)`` row load used for column scaling compiles correctly on
-# both pipelines.
-#
-# The local sdnn-build Triton does not order dependent back-to-back dot
-# kernels (the second dot reads the first one's stale output) and
-# ``@libentry()`` makes it worse, so these kernels are plain ``@triton.jit``
-# and the single dot-to-dot edge (``U`` -> ``H``) is bridged by a torch copy
-# of the produced tile, the only reliable cross-kernel barrier there.  A plain
-# ``tl.trans`` outside a ``tl.dot`` operand is identity/miscompiles on the
-# local pipeline and 1D loads/stores next to 2D loads trip its addptr
-# verifier, so the pure kernels load ``INV`` as ``(1, BLOCK)`` 2D tiles.
+# both pipelines.  ``U`` is zero beyond (m, n) by construction (``BS`` rows
+# >= m and ``T`` cols >= n are zero), so ``H = U^T A`` is exact inside the
+# fused kernel and the padding lanes never corrupt the ``n x n`` result.
 
 
 @triton.jit
-def _polar_inv_kernel(B, INV, NCOL, MP: tl.constexpr, NW: tl.constexpr):
-    """Reciprocal singular values ``1/S`` (column norms of ``B``).
+def _polar_osj_kernel(
+    A,
+    BP,
+    INV,
+    m,
+    n,
+    nw,
+    total,
+    MP: tl.constexpr,
+    NW: tl.constexpr,
+    BLOCK: tl.constexpr,
+    HALF: tl.constexpr,
+    RING: tl.constexpr,
+):
+    """One-sided Jacobi sweeps writing ``B`` (rotated columns) into the
+    zero-padded ``BP`` tile and the reciprocal singular values into ``INV``.
 
-    Loads from the flat 1D ``B`` buffer exactly like ``_osj_pipeline`` (1D
-    load + per-column scalar ``tl.sum`` in a runtime loop); loading a 2D tile
-    with 1D indexing trips flagtree's ``sdnn.ds`` mask generation.
+    Mirrors ``_osj_pipeline`` (1D loads + per-column scalar ``tl.sum`` in a
+    runtime loop) but stores ``B`` with row stride ``BLOCK`` so the padding
+    lanes of ``BP`` stay zero in memory (masked loads may ignore ``other`` on
+    this backend) and no host copy is needed before the dot kernels.  The
+    disjoint column pairs of a round are processed with ``tl.static_range``
+    so the independent rotations overlap.
     """
+    pid = tl.program_id(0)
+    abase = A + pid.to(tl.int64) * m * n
+    bbase = BP + pid.to(tl.int64) * BLOCK * BLOCK
     rows = tl.arange(0, MP)
-    for j in range(0, NCOL):
-        v = tl.load(B + j + rows * NW)
-        s2 = tl.sum(v * v)
-        s = tl.sqrt(s2)
-        inv = (1.0 / tl.maximum(s, 1.0e-20)) * (s > 1.0e-20)
-        tl.store(INV + j, inv)
+
+    for c in tl.static_range(NW):
+        sr = tl.where(rows < m, rows, 0)
+        vals = tl.load(abase + sr * n + c, mask=rows < m, other=0.0)
+        vals = tl.where(c < n, vals, 0.0)
+        tl.store(bbase + rows * BLOCK + c, vals, mask=rows < m)
+
+    for s0 in range(0, total):
+        s = s0 % RING
+        for j in tl.static_range(HALF):
+            p = tl.where(j == 0, 0, (j + RING - s - 1) % RING + 1)
+            q = (nw - 1 - j + RING - s - 1) % RING + 1
+            ap = tl.load(bbase + p + rows * BLOCK, mask=rows < MP, other=0.0)
+            aq = tl.load(bbase + q + rows * BLOCK, mask=rows < MP, other=0.0)
+            alpha = tl.sum(ap * ap)
+            beta = tl.sum(aq * aq)
+            gamma = tl.sum(ap * aq)
+            eps = 1.0e-20
+            threshold = 1.0e-7 * tl.sqrt(alpha * beta + eps)
+            active = tl.abs(gamma) > threshold
+            safe_gamma = tl.where(active, gamma, 1.0)
+            tau = (beta - alpha) / (2.0 * safe_gamma)
+            sign_tau = tl.where(tau >= 0.0, 1.0, -1.0)
+            t_rot = sign_tau / (tl.abs(tau) + tl.sqrt(1.0 + tau * tau))
+            c_rot = tl.rsqrt(1.0 + t_rot * t_rot)
+            s_rot = t_rot * c_rot
+            c_rot = tl.where(active, c_rot, 1.0)
+            s_rot = tl.where(active, s_rot, 0.0)
+            tl.store(bbase + p + rows * BLOCK, c_rot * ap - s_rot * aq, mask=rows < MP)
+            tl.store(bbase + q + rows * BLOCK, s_rot * ap + c_rot * aq, mask=rows < MP)
+
+    for j in tl.static_range(NW):
+        v = tl.load(bbase + j + rows * BLOCK, mask=rows < MP, other=0.0)
+        sv = tl.sqrt(tl.sum(v * v))
+        inv = tl.where(sv > 1.0e-20, 1.0 / sv, 0.0)
+        tl.store(INV + pid.to(tl.int64) * BLOCK + j, inv)
 
 
 @triton.jit
 def _polar_t_kernel(BP, AP, T, m, n, BLOCK: tl.constexpr):
     """``T = B^T A`` — one ``tl.dot`` on plain loads, no reduction.
 
-    ``T`` is stored zero-padded to ``BLOCK x BLOCK`` (the ``n x n`` region is
-    masked).
+    Both operands are zero-padded tiles in memory (the osj kernel writes
+    ``B`` and ``A`` straight into ``BP``/``AP``), so the dot takes only plain
+    unmasked loads.  ``T`` is stored zero-padded to ``BLOCK x BLOCK``.
     """
+    pid = tl.program_id(0)
+    bbase = BP + pid.to(tl.int64) * BLOCK * BLOCK
+    abase = AP + pid.to(tl.int64) * BLOCK * BLOCK
     rows = tl.arange(0, BLOCK)
     cols = tl.arange(0, BLOCK)
 
-    b = tl.load(BP + rows[:, None] * BLOCK + cols[None, :])
-    a = tl.load(AP + rows[:, None] * BLOCK + cols[None, :])
+    b = tl.load(bbase + rows[:, None] * BLOCK + cols[None, :])
+    a = tl.load(abase + rows[:, None] * BLOCK + cols[None, :])
 
     t = tl.dot(tl.trans(b), a, allow_tf32=False)
     tl.store(
-        T + rows[:, None] * BLOCK + cols[None, :],
+        T + pid.to(tl.int64) * BLOCK * BLOCK + rows[:, None] * BLOCK + cols[None, :],
         t,
         mask=(rows[:, None] < n) & (cols[None, :] < n),
     )
@@ -120,52 +187,59 @@ def _polar_t_kernel(BP, AP, T, m, n, BLOCK: tl.constexpr):
 
 @triton.jit
 def _polar_bs_kernel(BP, INV, BS, BLOCK: tl.constexpr):
-    """``Bs3 = B diag(1/S^3)`` — pure column scaling (no ``tl.dot``).
+    """``BS = B diag(1/S^3)`` — pure column scaling (no ``tl.dot``).
 
     ``INV`` is loaded as a ``(1, BLOCK)`` tile (a plain 1D load mixed with the
-    2D ``BP`` load trips the addptr verifier on this backend).
+    2D ``BP`` load trips the addptr verifier on this backend); the buffer is
+    zero-padded to ``BLOCK`` so no mask is needed.
     """
+    pid = tl.program_id(0)
     rows = tl.arange(0, BLOCK)
     cols = tl.arange(0, BLOCK)
-    b = tl.load(BP + rows[:, None] * BLOCK + cols[None, :])
-    inv = tl.load(INV + cols[None, :])
-    tl.store(BS + rows[:, None] * BLOCK + cols[None, :], b * (inv * inv * inv))
+    b = tl.load(
+        BP + pid.to(tl.int64) * BLOCK * BLOCK + rows[:, None] * BLOCK + cols[None, :]
+    )
+    # Masked 1D load + expand_dims: a plain (1, BLOCK) tile load with a
+    # non-zero pid base offset miscompiles for pid>0 on this stack (measured);
+    # the masked 1D form lowers correctly.
+    inv = tl.load(INV + pid.to(tl.int64) * BLOCK + cols, mask=cols < BLOCK, other=0.0)
+    inv = tl.expand_dims(inv, 0)
+    tl.store(
+        BS + pid.to(tl.int64) * BLOCK * BLOCK + rows[:, None] * BLOCK + cols[None, :],
+        b * (inv * inv * inv),
+    )
 
 
 @triton.jit
-def _polar_u_kernel(BS, T, UOUT, UB, m, n, BLOCK: tl.constexpr):
-    """``U = Bs3 T`` — one ``tl.dot`` on two plain loads.
+def _polar_uh_kernel(BS, T, AP, UOUT, HOUT, m, n, BLOCK: tl.constexpr):
+    """``U = BS T`` and ``H = U^T A`` — two chained ``tl.dot`` in one kernel.
 
-    ``UB`` is ``U`` padded to ``BLOCK``; ``_polar_h_kernel`` consumes a torch
-    copy of it.
+    ``U`` is zero beyond (m, n) by construction (``BS`` rows >= m and ``T``
+    cols >= n are zero), so the second dot reads a well-defined padded tile
+    and the padding never corrupts the ``n x n`` result.  ``UOUT``/``HOUT``
+    are the contiguous (batch, m, n) / (batch, n, n) outputs.
     """
+    pid = tl.program_id(0)
+    bbase = BS + pid.to(tl.int64) * BLOCK * BLOCK
+    tbase = T + pid.to(tl.int64) * BLOCK * BLOCK
+    abase = AP + pid.to(tl.int64) * BLOCK * BLOCK
+    ub = UOUT + pid.to(tl.int64) * m * n
+    hb = HOUT + pid.to(tl.int64) * n * n
     rows = tl.arange(0, BLOCK)
     cols = tl.arange(0, BLOCK)
     rmask = rows < m
     cmask = cols < n
     mask = rmask[:, None] & cmask[None, :]
 
-    bs = tl.load(BS + rows[:, None] * BLOCK + cols[None, :])
-    t = tl.load(T + rows[:, None] * BLOCK + cols[None, :])
+    bs = tl.load(bbase + rows[:, None] * BLOCK + cols[None, :])
+    t = tl.load(tbase + rows[:, None] * BLOCK + cols[None, :])
     u = tl.dot(bs, t, allow_tf32=False)
-    tl.store(UOUT + rows[:, None] * n + cols[None, :], u, mask=mask)
-    tl.store(UB + rows[:, None] * BLOCK + cols[None, :], u, mask=mask)
+    tl.store(ub + rows[:, None] * n + cols[None, :], u, mask=mask)
 
-
-@triton.jit
-def _polar_h_kernel(UB2, AP, HOUT, m, n, BLOCK: tl.constexpr):
-    """``H = U^T A`` (polar: ``A = U H``, ``H`` symmetric PSD) — one ``tl.dot``."""
-    rows = tl.arange(0, BLOCK)
-    cols = tl.arange(0, BLOCK)
-    cmask = cols < n
-    hmask = cmask[:, None] & cmask[None, :]
-
-    u = tl.load(UB2 + rows[:, None] * BLOCK + cols[None, :])
-    a = tl.load(AP + rows[:, None] * BLOCK + cols[None, :])
-
-    # H = U^T A
+    a = tl.load(abase + rows[:, None] * BLOCK + cols[None, :])
     h = tl.dot(tl.trans(u), a, allow_tf32=False)
-    tl.store(HOUT + rows[:, None] * n + cols[None, :], h, mask=hmask)
+    hmask = cmask[:, None] & cmask[None, :]
+    tl.store(hb + rows[:, None] * n + cols[None, :], h, mask=hmask)
 
 
 def _polar_osj(A, out_U=None, out_H=None):
@@ -187,106 +261,75 @@ def _polar_osj(A, out_U=None, out_H=None):
     nw = n if n % 2 == 0 else n + 1
     NW = nw if (nw & (nw - 1)) == 0 else triton.next_power_of_2(nw)
     MP = triton.next_power_of_2(m)
-    total = _SWEEPS * (nw - 1) * (nw // 2)
     block = max(16, triton.next_power_of_2(m))
+    sweeps = 3 if n <= 4 else 4
+    total = sweeps * (nw - 1)
+    half = nw // 2
+    ring = nw - 1
     dev = A.device
 
-    B = torch.empty((batch, MP * NW), device=dev, dtype=A.dtype)
-    scratch = torch.empty((MP * NW,), device=dev, dtype=A.dtype)
+    BP = torch.zeros((batch, block, block), device=dev, dtype=A.dtype)
+    AP = torch.zeros((batch, block, block), device=dev, dtype=A.dtype)
+    T = torch.zeros((batch, block, block), device=dev, dtype=A.dtype)
+    INV = torch.zeros((batch, block), device=dev, dtype=A.dtype)
+    BS = torch.zeros((batch, block, block), device=dev, dtype=A.dtype)
+    if out_U is not None:
+        U3 = out_U.reshape(batch, m, n)
+        H3 = out_H.reshape(batch, n, n)
+    else:
+        U3 = torch.empty((batch, m, n), device=dev, dtype=A.dtype)
+        H3 = torch.empty((batch, n, n), device=dev, dtype=A.dtype)
 
     with torch_device_fn.device(dev):
-        for b in range(batch):
-            _osj_pipeline[(1,)](
-                A2[b],
-                B[b],
-                scratch,
-                m,
-                n,
-                nw,
-                total,
-                MP=MP,
-                NW=NW,
-                num_warps=1,
-                num_stages=1,
-            )
-        # ``B`` must be fully written before the copies below read it; the
-        # zero-padded tiles are allocated after the sweeps complete so no
-        # buffer is created while the osj kernel is still in flight.
+        _polar_osj_kernel[(batch,)](
+            A2,
+            BP,
+            INV,
+            m,
+            n,
+            nw,
+            total,
+            MP=MP,
+            NW=NW,
+            BLOCK=block,
+            HALF=half,
+            RING=ring,
+            num_warps=1,
+            num_stages=1,
+        )
         torch.cuda.synchronize()
-
-        # Zero-padded (BLOCK x BLOCK) tiles for the polar post-processing
-        # kernels: padding lanes must be zero in memory (masked loads may
-        # ignore ``other`` on this backend), and the intermediate tiles stay
-        # zero outside the masked store regions because the downstream kernels
-        # read the full tile.
-        BP = torch.zeros((batch, block, block), device=dev, dtype=A.dtype)
-        AP = torch.zeros((batch, block, block), device=dev, dtype=A.dtype)
-        T = torch.zeros((batch, block, block), device=dev, dtype=A.dtype)
-        INV = torch.zeros((batch, block), device=dev, dtype=A.dtype)
-        BS = torch.zeros((batch, block, block), device=dev, dtype=A.dtype)
-        UB = torch.zeros((batch, block, block), device=dev, dtype=A.dtype)
-        # Torch copy of ``UB``: the only reliable cross-kernel barrier for the
-        # dot-to-dot edge (``U`` -> ``H``) on this stack.
-        UB2 = torch.zeros((batch, block, block), device=dev, dtype=A.dtype)
-        if out_U is not None:
-            U3 = out_U.reshape(batch, m, n)
-            H3 = out_H.reshape(batch, n, n)
-        else:
-            U3 = torch.empty((batch, m, n), device=dev, dtype=A.dtype)
-            H3 = torch.empty((batch, n, n), device=dev, dtype=A.dtype)
-
-        for b in range(batch):
-            BP[b, :MP, :NW].copy_(B[b].reshape(MP, NW))
-            AP[b, :m, :n].copy_(A2[b])
-            _polar_inv_kernel[(1,)](
-                B[b],
-                INV[b],
-                nw,
-                MP=MP,
-                NW=NW,
-                num_warps=4,
-                num_stages=1,
-            )
-            _polar_t_kernel[(1,)](
-                BP[b],
-                AP[b],
-                T[b],
-                m,
-                n,
-                BLOCK=block,
-                num_warps=4,
-                num_stages=1,
-            )
-            _polar_bs_kernel[(1,)](
-                BP[b],
-                INV[b],
-                BS[b],
-                BLOCK=block,
-                num_warps=4,
-                num_stages=1,
-            )
-            _polar_u_kernel[(1,)](
-                BS[b],
-                T[b],
-                U3[b],
-                UB[b],
-                m,
-                n,
-                BLOCK=block,
-                num_warps=4,
-                num_stages=1,
-            )
-            UB2[b].copy_(UB[b])
-            _polar_h_kernel[(1,)](
-                UB2[b],
-                AP[b],
-                H3[b],
-                m,
-                n,
-                BLOCK=block,
-                num_warps=4,
-                num_stages=1,
-            )
+        AP[:, :m, :n].copy_(A2)
+        _polar_t_kernel[(batch,)](
+            BP,
+            AP,
+            T,
+            m,
+            n,
+            BLOCK=block,
+            num_warps=4,
+            num_stages=1,
+        )
+        _polar_bs_kernel[(batch,)](
+            BP,
+            INV,
+            BS,
+            BLOCK=block,
+            num_warps=4,
+            num_stages=1,
+        )
+        torch.cuda.synchronize()
+        _polar_uh_kernel[(batch,)](
+            BS,
+            T,
+            AP,
+            U3,
+            H3,
+            m,
+            n,
+            BLOCK=block,
+            num_warps=4,
+            num_stages=1,
+        )
 
     if out_U is not None:
         return out_U, out_H

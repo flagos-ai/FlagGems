@@ -33,9 +33,11 @@ def atanh_func(x):
 
 
 def atanh(A):
+    logger.debug("GEMS_KUNLUNXIN ATANH")
     return _atanh_autograd_run(A)
 
 
 def atanh_(A):
+    logger.debug("GEMS_KUNLUNXIN ATANH_")
     atanh_func(A, out0=A)
     return A

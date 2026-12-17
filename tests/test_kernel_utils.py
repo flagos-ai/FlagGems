@@ -55,8 +55,9 @@ def test_copy_logical_layout(dtype, layout, zero):
 
 
 def test_copy_dtype_and_invalid_reshape():
+    source_dtype = torch.float64 if utils.fp64_is_supported else torch.int64
     source = (
-        torch.arange(15, dtype=torch.float64, device=flag_gems.device).reshape(3, 5).T
+        torch.arange(15, dtype=source_dtype, device=flag_gems.device).reshape(3, 5).T
     )
     got = copy_tensor(source, dtype=torch.float32)
     assert got.dtype == torch.float32

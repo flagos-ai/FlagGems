@@ -47,7 +47,7 @@ def dense_dim(self: torch.Tensor) -> int:
       independent of the sparse/dense classification, so ``dense_dim == 0``
       for every compressed layout (verified on H20: a batched CSR tensor
       with shape [B, M, N] reports ``dense_dim() == 0`` natively).
-    logger.debug("GEMS_ENFLAME DENSE_DIM")
+    logger.debug("GEMS_ENFLAME_GCU400 DENSE_DIM")
 
     Enflame-local hot-path deviation (gcu400 copy): the operator has no
     device kernel, so its whole cost is host-side Python -- the strided
@@ -70,6 +70,7 @@ def dense_dim(self: torch.Tensor) -> int:
     same), so this gain is visible only in wall-clock timeit / OPERATOR
     mode, not in the event-based kernel-mode record.
     """
+    logger.debug("GEMS_ENFLAME_GCU400 DENSE_DIM")
     if self.layout is _STRIDED:
         return self.ndim
     if self.layout is _SPARSE_COO:

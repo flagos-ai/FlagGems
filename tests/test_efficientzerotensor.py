@@ -27,8 +27,12 @@ from . import accuracy_utils as utils
 # (data_ptr != 0, non-zero strides) instead of a ZeroTensor, so it cannot act as
 # the metadata reference and the "reject a ZeroTensor out" path never triggers.
 # Tests that rely on it are skipped there rather than compared against a wrong
-# reference.
-_BACKEND_HAS_ZEROTENSOR_REFERENCE = flag_gems.vendor_name != "enflame"
+# reference.  Ascend's native aten::_efficientzerotensor likewise returns a
+# materialised tensor with a non-zero data_ptr (measured: res.data_ptr() == 0
+# for the FlagGems ZeroTensor vs 20616935636992 for the native reference), so
+# the same metadata and rejection checks have no native ZeroTensor to compare
+# against.
+_BACKEND_HAS_ZEROTENSOR_REFERENCE = flag_gems.vendor_name not in ("enflame", "ascend")
 _skip_without_zerotensor_reference = pytest.mark.skipif(
     not _BACKEND_HAS_ZEROTENSOR_REFERENCE,
     reason="aten::_efficientzerotensor does not build a real ZeroTensor "
@@ -151,16 +155,12 @@ def _device_supports_dtype(dtype):
 def _device_ones(shape, dtype):
     """Build a ones buffer of ``dtype`` on the device.
 
-    The Kunlunxin device fill kernel cannot produce complex or float8 values
-    (it raises NOT IMPLEMENTED), so those buffers are built on CPU and moved;
-    dtype, shape, values and final device are unchanged.
+    Device fill kernels do not accept every dtype: Kunlunxin's fill cannot
+    produce complex or float8 values (it raises NOT IMPLEMENTED), and Ascend's
+    aclnnInplaceOne rejects complex and float8 dtypes. Build on CPU and copy
+    instead; dtype, shape, values and final device are unchanged.
     """
-    if flag_gems.vendor_name == "kunlunxin":
-        try:
-            return torch.ones(shape, dtype=dtype, device=flag_gems.device)
-        except RuntimeError:
-            return torch.ones(shape, dtype=dtype).to(flag_gems.device)
-    return torch.ones(shape, dtype=dtype, device=flag_gems.device)
+    return torch.ones(shape, dtype=dtype).to(flag_gems.device)
 
 
 # enflame GCU cannot fill float8 tensors: building the ``out`` buffer for them
@@ -249,6 +249,8 @@ def _complex_to_cpu(tensor):
 def test_efficientzerotensor_out_dtype_matrix(dtype):
     # Every dtype native aten::_efficientzerotensor.out supports must fill:
     # byte-wise fallback covers complex and float8 pointers Triton cannot use.
+    # Build the ones on CPU then copy: Ascend's aclnnInplaceOne and Kunlunxin's
+    # fill do not accept complex or float8 dtypes, while the device copy does.
     out = _device_ones((2, 3), dtype)
     res = flag_gems._efficientzerotensor_out((2, 3), out=out)
     assert res is out
@@ -303,6 +305,7 @@ def test_efficientzerotensor_out_transposed_view():
 @pytest.mark.underscore_efficientzerotensor
 @_skip_without_complex
 def test_efficientzerotensor_out_complex_gapped():
+    # Ascend aclnnInplaceOne has no complex kernel; materialise on CPU then copy.
     base = _device_ones((4, 6), torch.complex64)
     out = base[::2]
     assert out.stride() == (12, 1)
@@ -588,6 +591,7 @@ def test_efficientzerotensor_downstream_dispatch(enable_gems_dispatch):
 
 @pytest.mark.efficientzerotensor
 @pytest.mark.underscore_efficientzerotensor
+@_skip_without_zerotensor_reference
 def test_efficientzerotensor_inplace_view_rejected(enable_gems_dispatch):
     # Immutability must survive a view: the ZeroTensor key is propagated by
     # view ops, so writes through the view raise the native error.
