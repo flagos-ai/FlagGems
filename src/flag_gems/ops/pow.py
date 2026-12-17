@@ -92,14 +92,15 @@ def sum_to_shape(grad, shape):
 @triton.jit
 def tensor_tensor_gradient(x, exponent, result, g):
     dtype: tl.constexpr = g.dtype
-    a, e = (x.to(tl.float32), exponent.to(tl.float32))
-    em1 = (e - 1).to(dtype).to(tl.float32)
-    power = libdevice.pow(a, em1).to(dtype).to(tl.float32)
-    scale = (e * power).to(dtype).to(tl.float32)
-    dx = tl.where(e == 0, 0, g.to(tl.float32) * scale).to(dtype)
-    logx = libdevice.log(a).to(dtype).to(tl.float32)
-    logscale = (result.to(tl.float32) * logx).to(dtype).to(tl.float32)
-    de = g.to(tl.float32) * tl.where((a == 0) & (e >= 0), 0, logscale)
+    compute: tl.constexpr = tl.float64 if dtype == tl.float64 else tl.float32
+    a, e = (x.to(compute), exponent.to(compute))
+    em1 = (e - 1).to(dtype).to(compute)
+    power = libdevice.pow(a, em1).to(dtype).to(compute)
+    scale = (e * power).to(dtype).to(compute)
+    dx = tl.where(e == 0, 0, g.to(compute) * scale).to(dtype)
+    logx = libdevice.log(a).to(dtype).to(compute)
+    logscale = (result.to(compute) * logx).to(dtype).to(compute)
+    de = g.to(compute) * tl.where((a == 0) & (e >= 0), 0, logscale)
     return (dx, de.to(dtype))
 
 
@@ -107,21 +108,23 @@ def tensor_tensor_gradient(x, exponent, result, g):
 @triton.jit
 def tensor_tensor_base_gradient(x, exponent, g):
     dtype: tl.constexpr = g.dtype
-    a, e = x.to(tl.float32), exponent.to(tl.float32)
-    em1 = (e - 1).to(dtype).to(tl.float32)
-    power = libdevice.pow(a, em1).to(dtype).to(tl.float32)
-    scale = (e * power).to(dtype).to(tl.float32)
-    return tl.where(e == 0, 0, g.to(tl.float32) * scale).to(dtype)
+    compute: tl.constexpr = tl.float64 if dtype == tl.float64 else tl.float32
+    a, e = x.to(compute), exponent.to(compute)
+    em1 = (e - 1).to(dtype).to(compute)
+    power = libdevice.pow(a, em1).to(dtype).to(compute)
+    scale = (e * power).to(dtype).to(compute)
+    return tl.where(e == 0, 0, g.to(compute) * scale).to(dtype)
 
 
 @pointwise_dynamic(promotion_methods=[(0, 1, 2, 3, "BOOL_TO_LONG")])
 @triton.jit
 def tensor_tensor_exponent_gradient(x, exponent, result, g):
     dtype: tl.constexpr = g.dtype
-    a, e = x.to(tl.float32), exponent.to(tl.float32)
-    logx = libdevice.log(a).to(dtype).to(tl.float32)
-    scale = (result.to(tl.float32) * logx).to(dtype).to(tl.float32)
-    return (g.to(tl.float32) * tl.where((a == 0) & (e >= 0), 0, scale)).to(dtype)
+    compute: tl.constexpr = tl.float64 if dtype == tl.float64 else tl.float32
+    a, e = x.to(compute), exponent.to(compute)
+    logx = libdevice.log(a).to(dtype).to(compute)
+    scale = (result.to(compute) * logx).to(dtype).to(compute)
+    return (g.to(compute) * tl.where((a == 0) & (e >= 0), 0, scale)).to(dtype)
 
 
 @pointwise_dynamic(
@@ -130,14 +133,15 @@ def tensor_tensor_exponent_gradient(x, exponent, result, g):
 @triton.jit
 def tensor_scalar_gradient(x, exponent, g):
     dtype: tl.constexpr = g.dtype
-    a = x.to(tl.float32)
+    compute: tl.constexpr = tl.float64 if dtype == tl.float64 else tl.float32
+    a = x.to(compute)
     power = (
-        libdevice.pow(a, (exponent.to(tl.float32) - 1).to(dtype).to(tl.float32))
+        libdevice.pow(a, (exponent.to(compute) - 1).to(dtype).to(compute))
         .to(dtype)
-        .to(tl.float32)
+        .to(compute)
     )
-    scale = (exponent.to(tl.float32) * power).to(dtype).to(tl.float32)
-    return tl.where(exponent == 0, 0, g.to(tl.float32) * scale).to(dtype)
+    scale = (exponent.to(compute) * power).to(dtype).to(compute)
+    return tl.where(exponent == 0, 0, g.to(compute) * scale).to(dtype)
 
 
 @pointwise_dynamic(
@@ -148,9 +152,9 @@ def scalar_tensor_gradient(base, exponent, result, g):
     dtype: tl.constexpr = g.dtype
     compute: tl.constexpr = tl.float64 if dtype == tl.float64 else tl.float32
     logbase = libdevice.log(base.to(compute))
-    scale = (result.to(compute) * logbase).to(dtype).to(tl.float32)
+    scale = (result.to(compute) * logbase).to(dtype).to(compute)
     scale = tl.where((base == 0) & (exponent >= 0), 0, scale)
-    return (g.to(tl.float32) * scale).to(dtype)
+    return (g.to(compute) * scale).to(dtype)
 
 
 _pow = tl_extra_shim.pow
