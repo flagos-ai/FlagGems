@@ -266,6 +266,11 @@ def test_softmax_backward_half_to_float(dtype):
         pytest.skip(
             "half_to_float widening is only accepted by ATen for float16 input_dtype"
         )
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "aten::_softmax_backward_data aborts on GCU for the mixed float32 "
+            "grad_output / float16 input_dtype descriptor"
+        )
     shape = (32, 512)
     res_grad = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     res_out = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
@@ -292,6 +297,10 @@ def test_softmax_backward_half_to_float(dtype):
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_softmax_backward_kernel_attribution(dtype):
     """The row-dominant core shape must run the split kernels, not one CTA/row."""
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "GCU torch.profiler does not report device_time_total for kernel events"
+        )
     from torch.profiler import ProfilerActivity, profile
 
     shape = (1048576,)
