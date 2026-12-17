@@ -16,6 +16,7 @@ import logging
 import torch
 import triton
 
+from flag_gems.ops.alias import alias as _common_alias
 from flag_gems.ops.alias import alias_backward as _common_alias_backward
 from flag_gems.runtime import torch_device_fn
 
@@ -70,8 +71,13 @@ def _launch_medium(src, dst, n_elements):
         )
 
 
+def alias(self):
+    logger.debug("GEMS_ENFLAME_GCU400 ALIAS")
+    return _common_alias(self)
+
+
 def alias_backward(grad_output: torch.Tensor):
-    logger.debug("GEMS_ENFLAME ALIAS_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 ALIAS_BACKWARD")
     if not grad_output.is_contiguous():
         return _common_alias_backward(grad_output)
     out = torch.empty_like(grad_output)
