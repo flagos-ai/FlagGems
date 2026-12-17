@@ -28,7 +28,7 @@ if flag_gems.vendor_name == "mthreads":
 
 _CANN_SIZE_RATIO = False
 if flag_gems.vendor_name == "ascend":
-    from torch_npu.npu.utils import get_cann_version
+    from flag_gems.utils.cann_version import get_cann_version
 
     _CANN_SIZE_RATIO = get_cann_version() in ("8.5.0", "9.0.0")
 
@@ -97,8 +97,10 @@ def _make_grad(case, dtype):
 
 def _reference_grad(grad, input_size=None, output_size=None):
     # This exact TorchMUSA release dispatches native bilinear backward to nearest.
+    # Ascend native backward also applies explicit scales on identity shapes across
+    # CANN releases (including 9.1.1), while PyTorch CPU/CUDA and FlagGems copy.
     if _MUSA_NATIVE_BUG or (
-        _CANN_SIZE_RATIO
+        flag_gems.vendor_name == "ascend"
         and input_size is not None
         and tuple(input_size[-2:]) == tuple(output_size)
     ):
