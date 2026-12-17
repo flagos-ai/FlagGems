@@ -19,15 +19,13 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
-pytestmark = pytest.mark.gt_
-
 
 @pytest.mark.gt_backward_
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
-@pytest.mark.parametrize("overload", ["tensor", "scalar"])
+@pytest.mark.parametrize("overload", ["gt_.Tensor", "gt_.Scalar"])
 @pytest.mark.parametrize("shape", [(0,), (7, 9), (3, 4, 5)])
 @pytest.mark.parametrize("strided", [False, True])
-def test_gt_inplace_backward(dtype, overload, shape, strided):
+def test_gt_backward_(dtype, overload, shape, strided):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     if strided and len(shape) > 1:
         inp = inp.transpose(0, -1)
@@ -39,17 +37,19 @@ def test_gt_inplace_backward(dtype, overload, shape, strided):
         rhs = utils.to_reference(other) if reference else other
         base = data.detach().clone().requires_grad_()
         receiver = base * 2
-        operand = rhs.detach().clone().requires_grad_() if overload == "tensor" else 0.5
+        operand = (
+            rhs.detach().clone().requires_grad_() if overload == "gt_.Tensor" else 0.5
+        )
         original_version = receiver._version
         if reference:
             out = receiver.gt_(operand)
-        elif overload == "tensor":
+        elif overload == "gt_.Tensor":
             out = flag_gems.gt_tensor_(receiver, operand)
         else:
             out = flag_gems.gt_scalar_(receiver, operand)
         assert out is receiver
         assert receiver._version == original_version + 1
-        targets = (base, operand) if overload == "tensor" else (base,)
+        targets = (base, operand) if overload == "gt_.Tensor" else (base,)
         grad = utils.to_reference(gradient) if reference else gradient
         grads = torch.autograd.grad(out, targets, grad)
         return out.detach(), grads
@@ -62,16 +62,16 @@ def test_gt_inplace_backward(dtype, overload, shape, strided):
 
 
 @pytest.mark.gt_backward_
-@pytest.mark.parametrize("overload", ["tensor", "scalar"])
+@pytest.mark.parametrize("overload", ["gt_.Tensor", "gt_.Scalar"])
 @pytest.mark.parametrize("requires_grad", [False, True])
-def test_gt_inplace_version_invalidates_saved_tensor(overload, requires_grad):
+def test_saved_tensor_invalidation_for_gt_backward_(overload, requires_grad):
     base = torch.randn((3, 4), device=flag_gems.device, requires_grad=True)
     receiver = base * 2 if requires_grad else base.detach().clone()
     multiplier = torch.randn_like(receiver, requires_grad=True)
     saved = (receiver * multiplier).sum()
     old_version = receiver._version
     with torch.no_grad():
-        if overload == "tensor":
+        if overload == "gt_.Tensor":
             out = flag_gems.gt_tensor_(
                 receiver, torch.zeros((4,), device=flag_gems.device)
             )
@@ -84,16 +84,16 @@ def test_gt_inplace_version_invalidates_saved_tensor(overload, requires_grad):
 
 
 @pytest.mark.gt_backward_
-@pytest.mark.parametrize("overload", ["tensor", "scalar"])
+@pytest.mark.parametrize("overload", ["gt_.Tensor", "gt_.Scalar"])
 @pytest.mark.parametrize("view", [False, True])
-def test_gt_inplace_rejects_grad_leaf(overload, view):
+def test_leaf_rejection_for_gt_backward_(overload, view):
     receiver = torch.randn((3, 4), device=flag_gems.device, requires_grad=True)
     if view:
         receiver = receiver.T
     version = receiver._version
     values = receiver.detach().clone()
-    operand = torch.zeros_like(receiver) if overload == "tensor" else 0
-    op = flag_gems.gt_tensor_ if overload == "tensor" else flag_gems.gt_scalar_
+    operand = torch.zeros_like(receiver) if overload == "gt_.Tensor" else 0
+    op = flag_gems.gt_tensor_ if overload == "gt_.Tensor" else flag_gems.gt_scalar_
     with pytest.raises(RuntimeError, match="leaf Variable that requires grad"):
         op(receiver, operand)
     assert receiver._version == version
@@ -101,7 +101,7 @@ def test_gt_inplace_rejects_grad_leaf(overload, view):
 
 
 @pytest.mark.gt_backward_
-def test_gt_inplace_tensor_other_only_grad_broadcast():
+def test_broadcast_operand_gradient_for_gt_backward_():
     receiver = torch.randn((3, 4), device=flag_gems.device)
     operand = torch.randn((4,), device=flag_gems.device, requires_grad=True)
     ref_receiver = utils.to_reference(receiver).detach().clone()
@@ -116,7 +116,7 @@ def test_gt_inplace_tensor_other_only_grad_broadcast():
 
 
 @pytest.mark.gt_backward_
-def test_gt_inplace_version_of_non_grad_receiver():
+def test_version_without_grad_for_gt_backward_():
     receiver = torch.randn((3, 4), device=flag_gems.device)
     version = receiver._version
     assert flag_gems.gt_scalar_(receiver, 0) is receiver
@@ -126,7 +126,7 @@ def test_gt_inplace_version_of_non_grad_receiver():
 @pytest.mark.gt_backward_
 @pytest.mark.parametrize("other_shape", [(4,), (1, 0, 3)])
 @pytest.mark.parametrize("requires_grad", [False, True])
-def test_gt_inplace_empty_rejects_invalid_broadcast(other_shape, requires_grad):
+def test_invalid_empty_broadcast_for_gt_backward_(other_shape, requires_grad):
     x = torch.empty((0, 3), device=flag_gems.device, requires_grad=requires_grad) * 2
     y = torch.empty(other_shape, device=x.device)
     version = x._version
@@ -136,7 +136,7 @@ def test_gt_inplace_empty_rejects_invalid_broadcast(other_shape, requires_grad):
 
 
 @pytest.mark.gt_backward_
-def test_gt_inplace_illegal_view_does_not_overwrite_storage():
+def test_restricted_view_for_gt_backward_():
     x = torch.full((4,), 3.0, device=flag_gems.device, requires_grad=True)
     for base in (x, x * 2):
         view = base.chunk(2)[0]
@@ -149,7 +149,7 @@ def test_gt_inplace_illegal_view_does_not_overwrite_storage():
 
 @pytest.mark.gt_backward_
 @pytest.mark.parametrize("shape", [(0, 3), (7, 3), (349, 3)])
-def test_gt_inplace_backward_public_api(shape):
+def test_public_api_for_gt_backward_(shape):
     grad = torch.randn(shape[::-1], device=flag_gems.device).T
     dx, dy = flag_gems.gt_backward_(grad, (3,), other_dtype=torch.float16)
     torch.testing.assert_close(dx, torch.zeros_like(grad))

@@ -31,7 +31,7 @@ def gt_backward_(grad_output, other_shape=None, *, other_dtype=None, need_self=T
     return comparison_backward(grad_output, other_shape, other_dtype, need_self)
 
 
-def _write_gt(receiver, other):
+def _write_inplace(receiver, other):
     kernel = gt_func if isinstance(other, torch.Tensor) else gt_func_scalar
     kernel(receiver, other, out0=receiver)
 
@@ -59,7 +59,7 @@ class _GtInplace(torch.autograd.Function):
         return dx, dy, None
 
 
-def _gt_inplace(receiver, other, *, scalar, write=_write_gt):
+def _gt_inplace(receiver, other, *, scalar, write=_write_inplace):
     """Keep validation, autograd and versioning independent of the device writer."""
     if receiver.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
         raise NotImplementedError("gt_ is not implemented for fp8 inputs")
@@ -69,7 +69,7 @@ def _gt_inplace(receiver, other, *, scalar, write=_write_gt):
         other = wrap_scalar_to_dtype(other, receiver.dtype)
         # Backend scalar kernels use flat offsets. Use indexed writes for views.
         if not receiver.is_contiguous():
-            write = _write_gt
+            write = _write_inplace
     check_comparison_write(receiver, other)
     if torch.is_grad_enabled() and (
         receiver.requires_grad or (not scalar and other.requires_grad)
