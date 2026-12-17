@@ -51,7 +51,8 @@ from .amax import amax
 from .amin import amin
 from .amin_ import amin_
 from .angle import angle
-from .any import any, any_dim, any_dims
+from .any import any, any_dim
+from .any_dims import any_dims
 from .arange import arange, arange_start
 from .arccos import arccos
 from .arccos_ import arccos_
