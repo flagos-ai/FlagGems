@@ -1969,6 +1969,12 @@ _FULL_CONFIG = (
     ),
     ("index_add_", index_add_),
     (
+        "index_backward",
+        index_backward,
+        None,
+        (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
+    ),
+    (
         "index_copy",
         index_copy,
         None,
