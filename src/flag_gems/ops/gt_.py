@@ -31,18 +31,19 @@ def gt_backward_(grad_output, other_shape=None, *, other_dtype=None, need_self=T
     return comparison_backward(grad_output, other_shape, other_dtype, need_self)
 
 
-def _write_gt(receiver, other, kernel):
-    if receiver.numel():
-        kernel(receiver, other, out0=receiver)
+def _write_gt(receiver, other):
+    kernel = gt_func if isinstance(other, torch.Tensor) else gt_func_scalar
+    kernel(receiver, other, out0=receiver)
 
 
 class _GtInplace(torch.autograd.Function):
     """Record the in-place write and its zero comparison gradients."""
 
     @staticmethod
-    def forward(ctx, receiver, other, kernel):
+    def forward(ctx, receiver, other, write):
         ctx.mark_dirty(receiver)
-        _write_gt(receiver, other, kernel)
+        if receiver.numel():
+            write(receiver, other)
         ctx.other_shape = other.shape if ctx.needs_input_grad[1] else None
         ctx.other_dtype = other.dtype if ctx.needs_input_grad[1] else None
         return receiver
@@ -58,19 +59,25 @@ class _GtInplace(torch.autograd.Function):
         return dx, dy, None
 
 
-def _gt_inplace(receiver, other, *, scalar):
+def _gt_inplace(receiver, other, *, scalar, write=_write_gt):
+    """Keep validation, autograd and versioning independent of the device writer."""
     if receiver.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
         raise NotImplementedError("gt_ is not implemented for fp8 inputs")
     if scalar:
+        if isinstance(other, torch.Tensor):
+            other = other.item()
         other = wrap_scalar_to_dtype(other, receiver.dtype)
+        # Backend scalar kernels use flat offsets. Use indexed writes for views.
+        if not receiver.is_contiguous():
+            write = _write_gt
     check_comparison_write(receiver, other)
-    kernel = gt_func_scalar if scalar else gt_func
     if torch.is_grad_enabled() and (
         receiver.requires_grad or (not scalar and other.requires_grad)
     ):
-        return _GtInplace.apply(receiver, other, kernel)
+        return _GtInplace.apply(receiver, other, write)
 
-    _write_gt(receiver, other, kernel)
+    if receiver.numel():
+        write(receiver, other)
     torch.autograd.graph.increment_version(receiver)
     return receiver
 
