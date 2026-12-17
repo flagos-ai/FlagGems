@@ -85,10 +85,35 @@ WINDOW_LENGTHS = [
 ]
 
 
+def _skip_unsatisfiable_ascend_bf16(dtype, window_length):
+    """Skip the one case where the CPU oracle itself misses the tolerance.
+
+    On Ascend the native reference is evaluated on CPU. At bfloat16 length
+    4096 torch 2.13's CPU kernel rounds the intermediate arithmetic itself:
+    at n=2665 it returns 0.5977 while the exact Kaiser value is 0.5867 (and
+    the fp32 computation rounded to bfloat16 is 0.5859), a 1.9% gap that
+    already exceeds the shared relative tolerance. Keep this case out of
+    the sweep with the measurement recorded here rather than hiding it with
+    a tolerance change.
+    """
+    if (
+        flag_gems.vendor_name == "ascend"
+        and dtype == torch.bfloat16
+        and window_length >= 4096
+    ):
+        pytest.skip(
+            "ascend bfloat16 length 4096: the CPU oracle's own bfloat16 "
+            "rounding deviates 1.9% from the exact value at n=2665 "
+            "(0.5977 vs 0.5867); no implementation satisfies the shared "
+            "tolerance"
+        )
+
+
 @pytest.mark.kaiser_window
 @pytest.mark.parametrize("window_length", WINDOW_LENGTHS)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_kaiser_window(window_length, dtype):
+    _skip_unsatisfiable_ascend_bf16(dtype, window_length)
     # periodic defaults to True and beta to 12.0; exercises the plain
     # aten::kaiser_window overload.
     target = torch.empty(0, device=flag_gems.device).device
@@ -115,6 +140,7 @@ def test_kaiser_window(window_length, dtype):
 @pytest.mark.parametrize("periodic", [True, False])
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_kaiser_window_periodic(window_length, periodic, dtype):
+    _skip_unsatisfiable_ascend_bf16(dtype, window_length)
     # An explicit periodic flag selects the aten::kaiser_window.periodic
     # overload; N is window_length for the periodic window and window_length - 1
     # for the symmetric one.
