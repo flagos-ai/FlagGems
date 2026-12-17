@@ -34,7 +34,7 @@ from . import accuracy_utils as utils
 
 
 def _reference_input(tensor):
-    if flag_gems.vendor_name == "mthreads" and tensor is not None:
+    if flag_gems.vendor_name in ("ascend", "mthreads") and tensor is not None:
         return tensor.cpu()
     return utils.to_reference(tensor)
 

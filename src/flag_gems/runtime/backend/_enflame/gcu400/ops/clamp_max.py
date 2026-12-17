@@ -30,7 +30,7 @@ NUM_SIPS = 24
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def clamp_max_func(x, maxi):
-    return tl.minimum(maxi, x.to(tl.float32))
+    return tl.minimum(maxi, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL)
 
 
 # GCU400 override of the generic pointwise_dynamic implementation: the generic
@@ -61,20 +61,33 @@ def clamp_max_flat_kernel(
         if EVEN:
             if BODY == 2:
                 x = tl.load(x_ptr + off).to(tl.float32)
-                tl.store(out_ptr + off, tl.minimum(maxi, x))
+                tl.store(
+                    out_ptr + off,
+                    tl.minimum(maxi, x, propagate_nan=tl.PropagateNan.ALL),
+                )
             else:
                 x = tl.load(x_ptr + off)
                 m = maxi.to(x_ptr.dtype.element_ty)
-                tl.store(out_ptr + off, tl.minimum(m, x))
+                tl.store(
+                    out_ptr + off, tl.minimum(m, x, propagate_nan=tl.PropagateNan.ALL)
+                )
         else:
             mask = off < N_total
             if BODY == 2:
                 x = tl.load(x_ptr + off, mask=mask).to(tl.float32)
-                tl.store(out_ptr + off, tl.minimum(maxi, x), mask=mask)
+                tl.store(
+                    out_ptr + off,
+                    tl.minimum(maxi, x, propagate_nan=tl.PropagateNan.ALL),
+                    mask=mask,
+                )
             else:
                 x = tl.load(x_ptr + off, mask=mask)
                 m = maxi.to(x_ptr.dtype.element_ty)
-                tl.store(out_ptr + off, tl.minimum(m, x), mask=mask)
+                tl.store(
+                    out_ptr + off,
+                    tl.minimum(m, x, propagate_nan=tl.PropagateNan.ALL),
+                    mask=mask,
+                )
 
 
 def _choose_cfg(n_total, dtype):
@@ -182,9 +195,24 @@ def _convert_integral_max(A, max_value):
     )
 
 
-def clamp_max(A, max_value):
-    logger.debug("GEMS_ENFLAME CLAMP_MAX")
-    max_value = _convert_integral_max(A, max_value)
+class ClampMaxFunction(torch.autograd.Function):
+    """Restore the autograd graph the flat kernel path bypasses."""
+
+    @staticmethod
+    def forward(ctx, A, max_value):
+        ctx.save_for_backward(A)
+        ctx.max_value = max_value
+        return _clamp_max_forward(A, max_value)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (A,) = ctx.saved_tensors
+        from .clamp_max_backward import clamp_max_backward
+
+        return clamp_max_backward(grad_output, A, ctx.max_value), None
+
+
+def _clamp_max_forward(A, max_value):
     if (
         not A.is_contiguous()
         or not A.dtype.is_floating_point
@@ -204,8 +232,16 @@ def clamp_max(A, max_value):
     return out
 
 
+def clamp_max(A, max_value):
+    logger.debug("GEMS_ENFLAME_GCU400 CLAMP_MAX")
+    max_value = _convert_integral_max(A, max_value)
+    if torch.is_grad_enabled() and A.requires_grad:
+        return ClampMaxFunction.apply(A, max_value)
+    return _clamp_max_forward(A, max_value)
+
+
 def clamp_max_(A, max_value):
-    logger.debug("GEMS_ENFLAME CLAMP_MAX_")
+    logger.debug("GEMS_ENFLAME_GCU400 CLAMP_MAX_")
     max_value = _convert_integral_max(A, max_value)
     if (
         not A.is_contiguous()

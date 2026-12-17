@@ -28,11 +28,15 @@ Paths:
   * non-contiguous A -> in-kernel stride reconstruction (correctness only).
 """
 
+import logging
+
 import torch
 import torch_npu  # noqa: F401  (must be imported before triton on this backend)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # Largest tile used on the hot path (elements).  Multiple of 256 -> 512 B bursts
 # for fp16/bf16.  8192 keeps 16 KB (fp16) / 32 KB (fp32) per pipeline stage, so a
@@ -146,6 +150,7 @@ def _gt_strided(
 
 
 def gt_scalar(A, B):
+    logger.debug("GEMS_ASCEND GT_SCALAR")
     if isinstance(B, torch.Tensor):
         B = B.item()
     out = torch.empty(A.shape, dtype=torch.bool, device=A.device)
