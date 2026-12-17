@@ -332,21 +332,22 @@ def test_fused_moving_avg_obs_fq_helper_backward_boundary():
     dtype = torch.float32
     shape = (1 << 16,)
     go = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    # Exact quantization-boundary values: q == qmin and q == qmax both belong
-    # to the mask (inclusive range).
-    x = (torch.arange(16, dtype=torch.float32, device=flag_gems.device) - 8.0)[
-        torch.randint(0, 16, shape, device=flag_gems.device)
-    ]
-    ref_grad, _ = _native_autograd_ref(
-        x, go, observer_on=0, fake_quant_on=1, qmin=-8, qmax=7
-    )
-
     # qparams the native forward recomputes from rmin=-0.5/rmax=0.5:
     # scale = 1/15 (rounded by the device), zero_point = 0.
     scale = torch.full(
         (1,), 0.06666667014360428, dtype=torch.float32, device=flag_gems.device
     )
     zero_point = torch.full((1,), 0, dtype=torch.int32, device=flag_gems.device)
+    # Exact quantization-boundary values built *from the quantization grid*
+    # (`x = (q - zero_point) * scale`): q == qmin and q == qmax both belong
+    # to the mask (inclusive range), and q one step outside each endpoint
+    # does not.
+    grid = torch.tensor([-9.0, -8.0, 7.0, 8.0], dtype=dtype, device=flag_gems.device)
+    x = (grid[torch.randint(0, grid.numel(), shape, device=flag_gems.device)]) * scale
+    ref_grad, _ = _native_autograd_ref(
+        x, go, observer_on=0, fake_quant_on=1, qmin=-8, qmax=7
+    )
+
     res_grad, _ = flag_gems.fused_moving_avg_obs_fq_helper_backward(
         go, x, scale, zero_point, -8, 7, True, True
     )
@@ -436,6 +437,10 @@ def _native_fwd_final(x, obs, fq, running_min, running_max, scale, zero_point):
 
 
 @pytest.mark.fused_moving_avg_obs_fq_helper_backward
+@pytest.mark.skipif(
+    not utils.fp64_is_supported,
+    reason="FP64 is not supported on this backend",
+)
 @pytest.mark.parametrize("per_channel", [False, True])
 def test_fused_moving_avg_obs_fq_helper_backward_fp64_full_precision(per_channel):
     """fp64 gradients keep fp64 mask math (no fp32 round-trip).
@@ -477,4 +482,4 @@ def test_fused_moving_avg_obs_fq_helper_backward_fp64_full_precision(per_channel
     q = torch.round(x / sc) + zp
     mask = (q >= 0) & (q <= 255)
     ref_grad = go * mask.to(torch.float64)
-    assert torch.equal(res_grad, ref_grad)
+    utils.gems_assert_equal(res_grad, ref_grad)
