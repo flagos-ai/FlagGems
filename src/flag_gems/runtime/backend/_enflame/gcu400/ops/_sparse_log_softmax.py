@@ -37,6 +37,7 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice as _ld
 
+from flag_gems.ops._sparse_log_softmax import _bwd_fast_backward
 from flag_gems.ops.sort import sort
 
 logger = logging.getLogger(__name__)
@@ -934,41 +935,25 @@ class _SparseLogSoftmax(torch.autograd.Function):
         oval = ctx.saved_tensors[0]
         nnz = oval.shape[0]
         if grad_out.is_coalesced():
-            dy = grad_out._values().reshape(nnz, ctx.dnumel)
+            g_idx = grad_out._indices().contiguous()
+            g_vals = grad_out._values()
+            g_nnz = grad_out._nnz()
         else:
-            _, g_vals, total = triton_coalesce(grad_out)
-            dy = g_vals.reshape(total, ctx.dnumel)
-        do = torch.empty_like(dy)
-        dnumel = ctx.dnumel
-        f64 = ctx.in_dtype == torch.float64
-        if nnz > 0:
-            if ctx.dim >= ctx.sparse_dim:
-                a = ctx.dim - ctx.sparse_dim
-                outer = 1
-                for s in ctx.dense_shape[:a]:
-                    outer *= s
-                red = ctx.dense_shape[a]
-                inner = 1
-                for s in ctx.dense_shape[a + 1 :]:
-                    inner *= s
-                oi = outer * inner
-                _bwd_dense[(nnz, triton.cdiv(oi, _BLOCK_CI))](
-                    dy, oval, do, red, inner, oi, f64, BLOCK_CI=_BLOCK_CI
-                )
-            else:
-                gstart, order = ctx.ginfo
-                ng = gstart.numel() - 1
-                adt = torch.float64 if f64 else do.dtype
-                acc = torch.empty(ng * dnumel, dtype=adt, device=oval.device)
-                _bwd_gseq[(ng, triton.cdiv(dnumel, _BLOCK_D))](
-                    dy, gstart, order, acc, dnumel, f64, BLOCK_D=_BLOCK_D
-                )
-                _bwd_gwrite[(ng, triton.cdiv(dnumel, _BLOCK_D))](
-                    dy, oval, gstart, order, acc, do, dnumel, f64, BLOCK_D=_BLOCK_D
-                )
+            g_idx, g_vals, g_nnz = triton_coalesce(grad_out)
+        do = _bwd_fast_backward(
+            ctx.dim,
+            ctx.sparse_dim,
+            ctx.size,
+            ctx.dense_shape,
+            oval,
+            ctx.indices,
+            g_idx,
+            g_vals.reshape(g_nnz, ctx.dnumel),
+            ctx.ginfo,
+        )
         grads = torch.sparse_coo_tensor(
             ctx.indices,
-            do.reshape((nnz,) + ctx.dense_shape),
+            do.reshape((nnz,) + tuple(ctx.dense_shape)),
             ctx.size,
             dtype=ctx.in_dtype,
             device=ctx.indices.device,

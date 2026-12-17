@@ -54,6 +54,14 @@ logger = logging.getLogger(__name__)
 #     value makes the backend scalarize the store path through local memory
 #     and corrupts every 16-lane vector past the first one for bf16 inputs,
 #     whereas min/max produces bit-exact results on all dtypes).
+#   * This mask cannot see the sign of zero: the multiply that forms -x*S
+#     flushes -0.0*S to +0.0 (probed), and w(0) is the polynomial residual
+#     (~1e-5), so arcsin(+-0) would come out as +-1e-5.  asin must keep the
+#     sign of zero (asin(-0.0) = -0.0), so one compare + select overrides
+#     those lanes with the input itself: r = tl.where(x == 0.0, x, r).  It
+#     only fires on exact zeros; every other lane is unchanged.  Measured
+#     cost at n = 16.7M: +~15-45us depending on dtype (still well above the
+#     0.8x bar); exact +-0 output.
 #   * sqrt is computed as t*rsqrt(t+1e-30): xpu.rsqrt lowers to the inline
 #     SFU op (~0.67x the cost of the software-expanded tl.sqrt chain); the
 #     +1e-30 bias keeps s = 0 exactly at t = 0 (x = +-1), so
@@ -108,6 +116,10 @@ def arcsin_kernel(
     # sign via min/max (no select; see the header comment): m = (x < 0) ? 1 : 0
     m = tl.minimum(1.0, tl.maximum(0.0, -x * 8.50705917e37))
     r = w * (1.0 - 2.0 * m)
+    # The mask cannot see the sign bit of -0 (the -x*S multiply flushes it to
+    # +0) and w(0) is the polynomial residual, so restore exact +-0 with the
+    # input itself.  Fires only on x == 0; all other lanes are unchanged.
+    r = tl.where(x == 0.0, x, r)
     tl.store(out_ptr + offset, r.to(out_ptr.dtype.element_ty), mask=mask)
 
 
@@ -131,6 +143,7 @@ def arcsin_kernel_unmasked(
     w = 1.5707964 - v
     m = tl.minimum(1.0, tl.maximum(0.0, -x * 8.50705917e37))
     r = w * (1.0 - 2.0 * m)
+    r = tl.where(x == 0.0, x, r)  # exact +-0 (see arcsin_kernel)
     tl.store(out_ptr + offset, r.to(out_ptr.dtype.element_ty))
 
 
