@@ -238,6 +238,42 @@ def test_add_backward_broadcast(shape, other_shape, dtype):
 
 
 @pytest.mark.add_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin add override has a dedicated autograd backward path",
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "shape,other_shape,expected_second",
+    [((4, 5), (4, 5), 8.0), ((4, 5), (5,), 32.0)],
+)
+def test_add_backward_create_graph(shape, other_shape, dtype, expected_second):
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    other = torch.randn(other_shape, dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp.detach()).requires_grad_()
+    ref_other = utils.to_reference(other.detach()).requires_grad_()
+    res_inp = inp.detach()
+    res_other = other.detach().requires_grad_()
+
+    ref_out = torch.add(ref_inp, ref_other, alpha=2)
+    res_out = flag_gems.add(res_inp, res_other, alpha=2)
+    ref_first = torch.autograd.grad(
+        ref_out.square().sum(), ref_other, create_graph=True
+    )[0]
+    res_first = torch.autograd.grad(
+        res_out.square().sum(), res_other, create_graph=True
+    )[0]
+    assert res_first.requires_grad
+    utils.gems_assert_close(res_first, ref_first, dtype)
+
+    ref_second = torch.autograd.grad(ref_first.sum(), ref_other)[0]
+    res_second = torch.autograd.grad(res_first.sum(), res_other)[0]
+    utils.gems_assert_close(res_second, ref_second, dtype)
+    expected = torch.full(other_shape, expected_second, dtype=torch.float32)
+    utils.gems_assert_close(res_second, utils.to_reference(expected), dtype)
+
+
+@pytest.mark.add_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_add_backward_registered_dispatch(dtype):
     inp = torch.randn((64, 64), dtype=dtype, device=flag_gems.device).requires_grad_()

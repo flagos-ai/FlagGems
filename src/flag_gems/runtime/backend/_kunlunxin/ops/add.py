@@ -266,20 +266,29 @@ def _add_backward_scale_kernel(X, OUT, n, alpha, BLOCK: tl.constexpr):
     tl.store(OUT + offs, tl.load(X + offs, mask=mask) * alpha, mask=mask)
 
 
-def _add_backward_scaled(grad_output, alpha):
+def _add_backward_scaled(grad_output, alpha, out_dtype=None):
     """Allocate and fill grad_output * alpha with one tuned launch."""
-    dtype = grad_output.dtype
-    grad_other = torch.empty_like(grad_output)
+    if out_dtype is None:
+        out_dtype = grad_output.dtype
+    if out_dtype == grad_output.dtype:
+        grad_other = torch.empty_like(grad_output)
+    else:
+        grad_other = torch.empty(
+            grad_output.shape, dtype=out_dtype, device=grad_output.device
+        )
     n = grad_output.numel()
     if n == 0:
         return grad_other
-    max_block = _ADD_BWD_MAX_BLOCK.get(dtype, 65536)
+    if not grad_output.is_contiguous():
+        grad_output = grad_output.contiguous()
+    dtype = grad_output.dtype
+    max_block = _ADD_BWD_MAX_BLOCK.get(dtype, _ADD_BWD_MAX_BLOCK.get(out_dtype, 65536))
     block = max_block if n >= max_block else max(1024, triton.next_power_of_2(n))
     grid = ((n + block - 1) // block,)
     # Use the ordinary JIT cache for a small launch. Changing the BF16 store
     # lowering costs more host time than it saves on a single tile.
-    if dtype == torch.bfloat16 and n > block:
-        with bf16_fast_store(dtype):
+    if out_dtype == torch.bfloat16 and n > block:
+        with bf16_fast_store(out_dtype):
             _add_backward_scale_kernel[grid](
                 grad_output,
                 grad_other,
@@ -302,6 +311,32 @@ def _add_backward_scaled(grad_output, alpha):
     return grad_other
 
 
+class _AddBackwardScale(torch.autograd.Function):
+    """Autograd wrapper for the Triton gradient scaling kernel.
+
+    Inside ``AddFunction.backward`` with ``create_graph=True`` the returned
+    gradient must stay connected to ``grad_output``; a bare kernel launch
+    produces a fresh tensor without a ``grad_fn``. This node differentiates the
+    linear scale (and any dtype cast) for higher-order gradients.
+    """
+
+    @staticmethod
+    def forward(ctx, grad_output, alpha, out_dtype):
+        ctx.alpha = alpha
+        ctx.input_dtype = grad_output.dtype
+        return _add_backward_scaled(grad_output, alpha, out_dtype)
+
+    @staticmethod
+    def backward(ctx, grad_grad):
+        return _scale_add_grad(grad_grad, ctx.alpha, ctx.input_dtype), None, None
+
+
+def _scale_add_grad(grad_output, alpha, out_dtype=None):
+    if torch.is_grad_enabled() and grad_output.requires_grad:
+        return _AddBackwardScale.apply(grad_output, alpha, out_dtype)
+    return _add_backward_scaled(grad_output, alpha, out_dtype)
+
+
 def _add_backward_lean(grad_output, alpha, needs_self, needs_other):
     """Same-dtype real backward: alias the self grad and scale the other."""
     if not needs_self and not needs_other:
@@ -309,7 +344,7 @@ def _add_backward_lean(grad_output, alpha, needs_self, needs_other):
     if not grad_output.is_contiguous():
         grad_output = grad_output.contiguous()
     grad_self = grad_output if needs_self else None
-    grad_other = _add_backward_scaled(grad_output, alpha) if needs_other else None
+    grad_other = _scale_add_grad(grad_output, alpha) if needs_other else None
     return grad_self, grad_other
 
 
@@ -330,11 +365,10 @@ class AddFunction(torch.autograd.Function):
         self_bcast = needs_self and tuple(grad_output.shape) != tuple(ctx.self_shape)
         other_bcast = needs_other and tuple(grad_output.shape) != tuple(ctx.other_shape)
         # The autograd engine reduces broadcasted inputs itself (torch's native
-        # sum_to_size), so return the full-shape gradient. For that shape the
-        # scaled gradient is built with torch's elementwise multiply: the fp32
-        # product is rounded to the input dtype once, which matches torch and
-        # keeps the reduction within tolerance (a Triton bf16 store truncates
-        # on the default lowering, drifting past the bf16 tolerance).
+        # sum_to_size), so return the full-shape gradient. The scaled gradient
+        # goes through the same differentiable Triton scale path as the
+        # same-shape case; with create_graph=True the wrapper node keeps the
+        # graph connected instead of returning a bare kernel allocation.
         if (self_bcast or other_bcast) and not grad_output.is_complex():
             grad_self = None
             if needs_self:
@@ -343,9 +377,7 @@ class AddFunction(torch.autograd.Function):
                     grad_self = grad_self.to(ctx.self_dtype)
             grad_other = None
             if needs_other:
-                grad_other = (grad_output.to(torch.float32) * ctx.alpha).to(
-                    ctx.other_dtype
-                )
+                grad_other = _scale_add_grad(grad_output, ctx.alpha, ctx.other_dtype)
             return grad_self, grad_other, None
 
         if (
@@ -355,6 +387,24 @@ class AddFunction(torch.autograd.Function):
         ):
             grad_self, grad_other = _add_backward_lean(
                 grad_output, ctx.alpha, needs_self, needs_other
+            )
+            return grad_self, grad_other, None
+
+        if (
+            torch.is_grad_enabled()
+            and not grad_output.is_complex()
+            and not ctx.self_dtype.is_complex
+            and not ctx.other_dtype.is_complex
+        ):
+            grad_self = None
+            if needs_self:
+                grad_self = grad_output
+                if ctx.self_dtype != grad_output.dtype:
+                    grad_self = grad_self.to(ctx.self_dtype)
+            grad_other = (
+                _scale_add_grad(grad_output, ctx.alpha, ctx.other_dtype)
+                if needs_other
+                else None
             )
             return grad_self, grad_other, None
 
