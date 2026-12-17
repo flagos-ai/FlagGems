@@ -2198,6 +2198,30 @@ ops:
   stages:
   - beta: '5.0'
   - stable: '5.3'
+- id: asinh_backward
+  description: First-order gradient of asinh through autograd, computed by a fused
+    Triton kernel. There is no separate aten::asinh_backward operator.
+  for:
+  - asinh
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
+- id: asinh_backward_
+  description: Extended first-order gradient for asinh_; validated against the out-of-place
+    PyTorch operation.
+  for:
+  - asinh_
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: assert_async
   description: 'A utility used to perform data-dependent assertions on GPU tensors
 
@@ -2758,6 +2782,18 @@ ops:
   - Tensor
   stages:
   - beta: '5.3'
+- id: bernoulli_backward
+  description: First-order autograd rule for bernoulli implemented with Triton kernels
+    or zero-copy gradient views.
+  for:
+  - bernoulli
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: bf16_paged_mqa_logits
   description: 'Compute multi-head weighted ReLU attention logits on paged BF16
 
@@ -3722,6 +3758,18 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: cholesky_inverse_backward
+  description: First-order autograd rule for cholesky_inverse implemented with Triton
+    kernels or zero-copy gradient views.
+  for:
+  - cholesky_inverse
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: cholesky_solve
   description: 'Solves a system of linear equations with a symmetric positive-definite
     matrix
@@ -3735,6 +3783,19 @@ ops:
   - BLAS
   stages:
   - alpha: '5.4'
+- id: cholesky_solve_backward
+  description: The backward computation of `cholesky_solve()`, computing the gradients
+    of the solution with respect to the right-hand side and to the Cholesky factor.
+    Exercised through the autograd of the forward operator.
+  for:
+  - cholesky_solve
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - BLAS
+  stages:
+  - alpha: '5.6'
 - id: cholesky_solve_helper
   description: 'Solves a positive-definite linear system using its lower- or upper-triangular
 
@@ -3843,6 +3904,21 @@ ops:
   - Math
   stages:
   - stable: '2.2'
+- id: clamp_backward
+  description: The backward computation of `clamp()`, exercised through the autograd
+    of the forward operator. ATen has no `clamp_backward` schema, so this is reached
+    via `ClampFunction.backward` in `flag_gems.ops.clamp` rather than a standalone
+    dispatch entry.
+  for:
+  - clamp
+  labels:
+  - aten
+  - pointwise
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6.0'
 - id: clamp_max
   description: 'Clamps all elements in `input` to be smaller or equal `max`.
 
@@ -11581,6 +11657,18 @@ ops:
   - Tensor
   stages:
   - alpha: '5.6'
+- id: index_backward
+  description: Backward of index. Accumulates the output gradient at the indexed positions into the
+    input gradient.
+  for:
+  - index
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Reduction
+  stages:
+  - alpha: '5.6'
 - id: index_copy
   description: 'Copies the elements from `source` into `input` at the positions specified
     by
@@ -13457,6 +13545,18 @@ ops:
   - LinearAlg
   stages:
   - alpha: '5.5'
+- id: linalg_pinv_backward
+  description: |
+    Computes input gradients of the Moore-Penrose pseudoinverse through the linalg_pinv autograd wrapper.
+  for:
+    - linalg_pinv
+  labels:
+    - aten
+    - KernelGen
+  kind:
+    - LinearAlg
+  stages:
+    - alpha: '5.6'
 - id: linalg_polar
   description: Computes the right polar decomposition A = U @ H.
   for:
@@ -13735,6 +13835,20 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.5'
+- id: linalg_vector_norm_backward
+  description: |
+    The backward computation of the vector norm, exercised through autograd and implemented with Triton kernels.
+  for:
+    - linalg_vector_norm
+  labels:
+    - aten
+    - KernelGen
+    - Reduction
+  kind:
+    - LinearAlg
+    - NeuralNetwork
+  stages:
+    - alpha: '5.6'
 - id: linear
   description: 'Applies a linear transformation to the incoming data: y = x @ W^T
     + b.
@@ -15901,6 +16015,19 @@ ops:
   - BLAS
   stages:
   - stable: '2.0'
+- id: mv_backward
+  description: Computes both input gradients of matrix-vector multiplication with
+    one fused Triton kernel.
+  for:
+  - mv
+  labels:
+  - aten
+  - KernelGen
+  - linalg
+  kind:
+  - BLAS
+  stages:
+  - alpha: '5.6'
 - id: mvlgamma
   description: 'Computes the multivariate log-gamma function element-wise (out-of-place).
 
@@ -15957,6 +16084,17 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: nan_to_num_backward
+  description: Triton backward implementation and autograd contract for nan_to_num.
+  for:
+  - nan_to_num
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: nanmean
   description: 'Computes the mean of all non-`NaN` elements along the specified dimensions,
 
@@ -18096,6 +18234,18 @@ ops:
   - Math
   stages:
   - alpha: '5.5'
+- id: put_backward
+  description: Computes the input and source gradients of put through the
+    autograd of the forward operator.
+  for:
+  - put
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.6'
 - id: put_out
   description: 'A variant of `put()` that writes the result into the `out` tensor.
 
@@ -23204,6 +23354,18 @@ ops:
   - Math
   stages:
   - alpha: '5.5'
+- id: special_zeta_backward
+  description: Backward of special.zeta through autograd. The derivative with
+    respect to s is not implemented; d/dq zeta(s, q) = -s * zeta(s+1, q).
+  for:
+  - special_zeta
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: special_zeta_out
   description: Tensor/tensor variant of `special_zeta` that writes to `out`.
   for:
@@ -23520,6 +23682,18 @@ ops:
   - Reduction
   stages:
   - stable: '4.0'
+- id: std_backward
+  description: Backward of std through autograd; d/dx = grad * (x - mean) /
+    ((N - correction) * std), broadcast back to the input shape.
+  for:
+  - std
+  labels:
+  - aten
+  - reduction
+  kind:
+  - Reduction
+  stages:
+  - alpha: '5.6'
 - id: std_mean
   description: Calculates the standard deviation and mean over all input elements.
   for:
@@ -24557,6 +24731,18 @@ ops:
   - Math
   stages:
   - alpha: '5.5'
+- id: trilinear_backward
+  description: Computes the three input gradients of `_trilinear` in one fused
+    Triton kernel.
+  for:
+  - _trilinear
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: trilinear_out
   description: A variant of `_trilinear()` that explicitly assigns the output to the
     `out` parameter.
