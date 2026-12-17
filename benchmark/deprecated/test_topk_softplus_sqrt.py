@@ -21,12 +21,15 @@ from flag_gems import topk_softplus_sqrt
 from .. import base
 
 try:
-    from vllm._custom_ops import topk_hash_softplus_sqrt as _vllm_topk_softplus_sqrt
+    from vllm._custom_ops import topk_hash_softplus_sqrt as _vllm_imported
 
-    HAS_VLLM = True
-except ImportError:
+    # The wrapper binds lazily; check the underlying op attribute, because a
+    # _moe_C built without topk_softplus_sqrt still imports.
+    HAS_VLLM = hasattr(torch.ops._moe_C, "topk_softplus_sqrt")
+except (ImportError, AttributeError):
+    _vllm_imported = None
     HAS_VLLM = False
-    _vllm_topk_softplus_sqrt = None
+_vllm_topk_softplus_sqrt = _vllm_imported if HAS_VLLM else None
 
 
 def _vllm_topk_softplus_sqrt_wrapper(
