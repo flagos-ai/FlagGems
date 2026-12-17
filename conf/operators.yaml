@@ -23882,6 +23882,18 @@ ops:
   - Tensor
   stages:
   - alpha: '5.5'
+- id: take_backward
+  description: Backward of take through autograd; the input gradient is the upstream
+    gradient scatter-added into the flattened input at the index positions.
+  for:
+  - take
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: take_out
   description: 'Out-variant of take. Writes the gathered elements into the `out` tensor,
 
