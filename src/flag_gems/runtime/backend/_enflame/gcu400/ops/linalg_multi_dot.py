@@ -607,7 +607,7 @@ def linalg_multi_dot(tensors):
 
 
 def linalg_multi_dot_out(tensors, *, out):
-    logger.debug("GEMS_ENFLAME LINALG_MULTI_DOT_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_MULTI_DOT_OUT")
     if len(tensors) == 4:
         fast = _four_dot_fast(tensors, out)
         if fast is not None:
