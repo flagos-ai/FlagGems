@@ -151,16 +151,19 @@ def _lstm_cell_backward_bias_kernel(
     grad_bias_ptr,
     n_rows,
     C: tl.constexpr,
+    IS_FP64: tl.constexpr,
     BLOCK_C: tl.constexpr,
 ):
     pid = tl.program_id(0)
     offs = pid * BLOCK_C + tl.arange(0, BLOCK_C)
     mask = offs < C
-    acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
+    acc = tl.zeros((BLOCK_C,), dtype=tl.float64 if IS_FP64 else tl.float32)
     for r in range(n_rows):
-        acc += tl.load(grad_gates_ptr + r * C + offs, mask=mask, other=0.0).to(
-            tl.float32
-        )
+        vals = tl.load(grad_gates_ptr + r * C + offs, mask=mask, other=0.0)
+        if IS_FP64:
+            acc += vals.to(tl.float64)
+        else:
+            acc += vals.to(tl.float32)
     tl.store(
         grad_bias_ptr + offs,
         acc.to(grad_bias_ptr.dtype.element_ty),
@@ -255,7 +258,8 @@ def _compute_fused_lstm_cell_backward(grad_hy, grad_cy, cx, cy, workspace, has_b
                     grad_bias,
                     rows,
                     gate_width,
-                    block_c,
+                    IS_FP64=is_fp64,
+                    BLOCK_C=block_c,
                     num_warps=4,
                 )
         else:
