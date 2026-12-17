@@ -3786,6 +3786,19 @@ ops:
   - BLAS
   stages:
   - alpha: '5.4'
+- id: cholesky_solve_backward
+  description: The backward computation of `cholesky_solve()`, computing the gradients
+    of the solution with respect to the right-hand side and to the Cholesky factor.
+    Exercised through the autograd of the forward operator.
+  for:
+  - cholesky_solve
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - BLAS
+  stages:
+  - alpha: '5.6'
 - id: cholesky_solve_helper
   description: 'Solves a positive-definite linear system using its lower- or upper-triangular
 
@@ -3894,6 +3907,21 @@ ops:
   - Math
   stages:
   - stable: '2.2'
+- id: clamp_backward
+  description: The backward computation of `clamp()`, exercised through the autograd
+    of the forward operator. ATen has no `clamp_backward` schema, so this is reached
+    via `ClampFunction.backward` in `flag_gems.ops.clamp` rather than a standalone
+    dispatch entry.
+  for:
+  - clamp
+  labels:
+  - aten
+  - pointwise
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6.0'
 - id: clamp_max
   description: 'Clamps all elements in `input` to be smaller or equal `max`.
 

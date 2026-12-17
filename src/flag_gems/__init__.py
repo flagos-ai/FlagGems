@@ -70,6 +70,10 @@ vendor_name = runtime.device.vendor_name
 backend_info = runtime.device
 aten_lib = torch.library.Library("aten", "IMPL")
 
+# Keep the implementation that owns CholeskySolveFunction before backend
+# registration can replace it with a forward-only kernel.
+_generic_cholesky_solve = cholesky_solve
+
 # Register all ops in the current backend with SpecOpRegistrar to support architecture-specialized implementations
 SpecOpRegistrar(registry=globals(), vendor=vendor_name).apply()
 
@@ -89,6 +93,13 @@ SPARSE_CSR_DISPATCH_KEY = "SparseCsr" + backend_info.dispatch_key
 SPARSE_CUDA_DISPATCH_KEY = torch._C.DispatchKey.SparseCUDA.name
 SPARSE_DISPATCH_KEY = "Sparse" + backend_info.dispatch_key
 QUANTIZED_DISPATCH_KEY = "Quantized" + backend_info.dispatch_key
+# ``QuantizedCUDA`` is the fixed NVIDIA key; vendor builds that rename the
+# PrivateUse1 backend (musa) dispatch quantized tensors through their own
+# ``Quantized<backend>`` key instead, so cover both (deduplicated: they are the
+# same string on NVIDIA).
+QUANTIZED_KEYS = tuple(
+    dict.fromkeys((QUANTIZED_DISPATCH_KEY, QUANTIZED_CUDA_DISPATCH_KEY))
+)
 
 
 def torch_ge(v):
@@ -1437,7 +1448,17 @@ _FULL_CONFIG = (
             else ()
         ),
     ),
-    ("cholesky_solve", cholesky_solve, None, (CONJUGATE_DISPATCH_KEY,)),
+    # Only the generic implementation supplies its own backward. The registrar
+    # keeps ATen autograd when a forward-only backend replaces it.
+    (
+        "cholesky_solve",
+        _generic_cholesky_solve,
+        None,
+        (
+            CONJUGATE_DISPATCH_KEY,
+            (AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),
+        ),
+    ),
     ("cholesky_solve.out", cholesky_solve_out, None, (CONJUGATE_DISPATCH_KEY,)),
     ("choose_qparams_optimized", choose_qparams_optimized),
     # chunk_backward has no aten schema of its own: chunk's VJP is ATen's
@@ -2558,13 +2579,13 @@ _FULL_CONFIG = (
         "quantized_batch_norm",
         quantized_batch_norm,
         None,
-        (QUANTIZED_CUDA_DISPATCH_KEY,),
+        QUANTIZED_KEYS,
     ),
     (
         "quantized_batch_norm.out",
         quantized_batch_norm_out,
         None,
-        (QUANTIZED_CUDA_DISPATCH_KEY,),
+        QUANTIZED_KEYS,
     ),
     ("quantized_gru.data", quantized_gru_data),
     ("quantized_gru.input", quantized_gru_input),
