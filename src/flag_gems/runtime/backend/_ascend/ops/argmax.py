@@ -247,7 +247,13 @@ def argmax_row_kernel(
             (rows[:, None] < M) & (cols[None, :] < N),
             get_dtype_min(dtype),
         )
-        _, idx = argmax_reduce(values, cols[None, :], 1)
+        if dtype == tl.float16:
+            # Ascend's indexed max propagates NaNs but ranks +0 above -0.
+            # Canonicalize zeros so the first lane wins all equal-value ties.
+            values = tl.where(values == 0, 0.0, values).to(tl.float16)
+            idx = tl.argmax(values, 1, tie_break_left=True)
+        else:
+            _, idx = argmax_reduce(values, cols[None, :], 1)
         tl.store(out + rows, idx.to(tl.int64), rows < M)
 
 
@@ -438,7 +444,7 @@ def argmax(inp, dim=None, keepdim=False, *, dtype=None):
             elif K == 1:
                 if N <= 4096:
                     block_n = triton.next_power_of_2(N)
-                    budget = 8192 if inp.dtype == torch.float16 else 4096
+                    budget = 16384 if inp.dtype == torch.float16 else 4096
                     block_m = min(16, max(1, budget // block_n))
                     argmax_row_kernel[(min(65535, triton.cdiv(M, block_m)),)](
                         inp, out_index, M, N, block_m, block_n
