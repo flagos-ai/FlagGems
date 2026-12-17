@@ -128,6 +128,15 @@ def make_symmetric_matrix(shape, dtype, device, symmetric_only=True):
     When ``symmetric_only`` is False the matrix is made asymmetric so that the
     UPLO selection (which triangle is used) is actually exercised.
     """
+    if dtype.is_complex and flag_gems.vendor_name == "kunlunxin":
+        # This backend has complex tensors but its eager wrapper rejects the
+        # complex/real scalar division below; build the same Hermitian values
+        # on the host and move the finished tensor across.
+        A = torch.randn(shape, dtype=dtype)
+        A = (A + A.mH) / 2
+        if not symmetric_only and A.shape[-1] >= 2:
+            A = A + torch.triu(0.1 * torch.randn_like(A), diagonal=1)
+        return A.to(device)
     A = torch.randn(shape, dtype=dtype, device=device)
     if A.is_complex():
         A = (A + A.mH) / 2
@@ -182,6 +191,9 @@ def symmetrise(inp, UPLO):
         tri_mask = idx[None, :] >= idx[:, None]
     else:
         tri_mask = idx[None, :] <= idx[:, None]
+    if inp.is_complex() and flag_gems.vendor_name == "kunlunxin":
+        # No bool -> complex cast in the kunlunxin eager wrapper.
+        tri_mask = tri_mask.to(inp.real.dtype)
     tri = inp * tri_mask
     sym = tri + (tri.mH if inp.is_complex() else tri.transpose(-2, -1))
     sym = sym.clone()
@@ -197,6 +209,25 @@ def check_eigh_decomposition(A, eigenvalues, eigenvectors, atol=1e-3):
     eigenbasis reconstructs A and is orthonormal, regardless of per-vector sign
     choices. Works for all Triton paths.
     """
+    if flag_gems.vendor_name == "kunlunxin" and (
+        A.is_complex() or eigenvalues.is_complex() or eigenvectors.is_complex()
+    ):
+        # The kunlunxin eager wrapper has no complex matmul, so the
+        # reconstruction/orthonormality checks run on the host after
+        # preserving the candidate's device, dtype and shape contract.
+        assert eigenvectors.device == A.device
+        assert eigenvalues.device == A.device
+        assert eigenvectors.dtype == A.dtype
+        assert eigenvectors.shape == A.shape
+        assert eigenvalues.shape == A.shape[:-1]
+        assert eigenvalues.dtype == A.real.dtype
+        w_cpu = eigenvalues.cpu()
+        v_cpu = eigenvectors.cpu()
+        reconstructed = v_cpu @ torch.diag_embed(w_cpu).to(v_cpu.dtype) @ v_cpu.mH
+        ref_A = utils.to_reference(A, False).cpu()
+        assert_close(reconstructed, ref_A, reconstructed.dtype, atol=atol)
+        _assert_orthonormal(v_cpu)
+        return
     with ieee_float32_matmul():
         v_t = (
             eigenvectors.mH
@@ -1202,7 +1233,13 @@ def test_linalg_eigh_backward_requires_grad_mode(dtype):
 def test_linalg_eigh_backward_complex_not_implemented():
     """The complex eigenvector gradient is phase-ambiguous; both sides refuse."""
     inp = _make_eigh_input((4, 4), torch.complex64)
-    ref_inp = utils.to_reference(inp).requires_grad_()
+    ref_inp = utils.to_reference(inp)
+    if flag_gems.vendor_name == "kunlunxin" and ref_inp.device.type != "cpu":
+        # Native complex backward needs a complex matmul, which the kunlunxin
+        # device does not support; evaluate the reference contract check on the
+        # host from the same values.
+        ref_inp = ref_inp.cpu()
+    ref_inp = ref_inp.requires_grad_()
     inp = inp.clone().requires_grad_()
     ref_w, ref_v = torch.linalg.eigh(ref_inp)
     torch.manual_seed(6)

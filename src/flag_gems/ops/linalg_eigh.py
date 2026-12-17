@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
 
@@ -530,7 +531,11 @@ def _symmetrise_by_uplo(A, UPLO):
     else:
         tri_mask = idx[None, :] <= idx[:, None]  # lower triangle incl. diagonal
 
-    tri = A * tri_mask  # bool mask broadcast; elementwise mul, no kernel override issue
+    if A.is_complex() and runtime.device.vendor_name == "kunlunxin":
+        # The kunlunxin eager wrapper rejects bool -> complex casts; a real
+        # 0/1 mask multiplies complex identically and stays on device.
+        tri_mask = tri_mask.to(A.real.dtype)
+    tri = A * tri_mask  # mask broadcast; elementwise mul, no kernel override issue
     if A.is_complex():
         sym = tri + tri.mH
     else:

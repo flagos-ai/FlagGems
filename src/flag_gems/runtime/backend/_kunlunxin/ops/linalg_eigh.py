@@ -26,10 +26,10 @@ double-buffered Jacobi that reads and writes whole matrices element-by-element.
 In addition, the flat Jacobi update handles odd orders safely: the dummy pair
 of a round-robin step is masked out before any load.
 
-Everything not specific to this backend (shape checks, triangle symmetrisation,
-2x2 kernel, trivial orders, complex embedding/recovery, sorting, the tiled
-backward matmul and padding helpers) is shared with
-:mod:`flag_gems.ops.linalg_eigh`.
+Shared with :mod:`flag_gems.ops.linalg_eigh` are the shape checks, triangle
+symmetrisation, 2x2 kernel, trivial orders, complex real embedding and the
+tiled backward matmul.  The complex recovery, sorting, and V / grad_v padding
+also have backend-specific implementations here for the limits above.
 """
 
 import logging
@@ -45,11 +45,9 @@ from flag_gems.ops.linalg_eigh import (
     _EIGH_BWD_TILE,
     _as_2d,
     _as_3d,
-    _complex_eigh_pick_kernel,
     _complex_to_real_embedding_kernel,
     _eigh_bwd_mm_kernel,
     _jacobi_eigh_extract_diag_kernel,
-    _jacobi_eigh_sort_kernel,
     _symmetrise_by_uplo,
 )
 from flag_gems.ops.linalg_eigh import linalg_eigh as _common_linalg_eigh
@@ -261,6 +259,44 @@ def _eigh_flat_vrot_kernel(
     tl.store(VOUT + base + o, aj * v0 + bj * v1, mask=m)
 
 
+@libentry()
+@triton.jit
+def _eigh_flat_sort_kernel(
+    W_IN,
+    V_IN,
+    W_OUT,
+    V_OUT,
+    N: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Sort eigenvalues ascending and permute eigenvector columns to match.
+
+    Same rank permutation as the generic sort kernel, but the rank loop is a
+    runtime loop: fully unrolling BLOCK_N=128 scalar loads spills the ELF
+    stack past the backend limit on large (n=128) orders.
+    """
+    batch = tl.program_id(0)
+    col = tl.program_id(1)
+    rows = tl.arange(0, BLOCK_N)
+    row_mask = rows < N
+
+    eval_col = tl.load(W_IN + batch * N + col)
+    rank = tl.full((), 0, dtype=tl.int32)
+    for other in range(BLOCK_N):
+        eval_other = tl.where(other < N, tl.load(W_IN + batch * N + other), 1.0e38)
+        rank += (
+            (eval_other < eval_col) | ((eval_other == eval_col) & (other < col))
+        ).to(tl.int32)
+
+    vec = tl.load(
+        V_IN + batch * N * N + rows * N + col,
+        mask=row_mask,
+        other=0.0,
+    )
+    tl.store(W_OUT + batch * N + rank, eval_col)
+    tl.store(V_OUT + batch * N * N + rows * N + rank, vec, mask=row_mask)
+
+
 def _jacobi_eigh_real_flat(A, n, compute_v=True):
     batch = A.shape[0]
     block_n = triton.next_power_of_2(n)
@@ -321,10 +357,70 @@ def _jacobi_eigh_real_flat(A, n, compute_v=True):
         )
 
     if compute_v:
+        # The accumulated rotations leave the eigenvector matrix slightly
+        # non-orthogonal (~7e-6 over long sweeps), which perturbs the Rayleigh
+        # quotient and the eigenvalues by ~5e-5.  One Newton-Schulz step
+        # restores orthogonality to ~4e-7 and the Rayleigh quotient recovers
+        # the eigenvalues to ~3e-6.  The matmuls use the one-dot backward
+        # kernel on 16-padded copies because the generic torch matmul is not
+        # allowed as an op fallback here.
+        block = _EIGH_BWD_TILE[f32]
+        dim = n if n % block == 0 else triton.cdiv(n, block) * block
+        if dim == n:
+            v_mat = cur_v
+            a_mat = A if A.dtype == f32 else A.to(f32)
+        else:
+            v_mat = torch.zeros((batch, dim, dim), dtype=f32, device=A.device)
+            v_mat[:, :n, :n] = cur_v
+            a_mat = torch.zeros((batch, dim, dim), dtype=f32, device=A.device)
+            a_mat[:, :n, :n] = A if A.dtype == f32 else A.to(f32)
+        grid = (batch, dim // block, dim // block)
+        gram = torch.empty((batch, dim, dim), dtype=f32, device=A.device)
+        vg = torch.empty_like(gram)
+        av = torch.empty_like(gram)
+        with torch_device_fn.device(A.device):
+            _eigh_bwd_mm_kernel[grid](
+                v_mat,
+                v_mat,
+                gram,
+                dim,
+                TRANS_A=True,
+                TRANS_B=False,
+                IS_F64=False,
+                BLOCK=block,
+            )
+            _eigh_bwd_mm_kernel[grid](
+                v_mat,
+                gram,
+                vg,
+                dim,
+                TRANS_A=False,
+                TRANS_B=False,
+                IS_F64=False,
+                BLOCK=block,
+            )
+            v_ortho = 1.5 * v_mat - 0.5 * vg
+            _eigh_bwd_mm_kernel[grid](
+                a_mat,
+                v_ortho,
+                av,
+                dim,
+                TRANS_A=False,
+                TRANS_B=False,
+                IS_F64=False,
+                BLOCK=block,
+            )
+        W_ray = (v_ortho * av).sum(dim=-2)
+        if dim != n:
+            cur_v = v_ortho[:, :n, :n].contiguous()
+            W_out = W_ray[:, :n].contiguous()
+        else:
+            cur_v = v_ortho
+            W_out = W_ray
         V_sorted = torch.empty_like(cur_v)
         W_sorted = torch.empty_like(W_out)
         with torch_device_fn.device(A.device):
-            _jacobi_eigh_sort_kernel[(batch, n)](
+            _eigh_flat_sort_kernel[(batch, n)](
                 W_out, cur_v, W_sorted, V_sorted, N=n, BLOCK_N=block_n, num_warps=1
             )
         return W_sorted, V_sorted
@@ -360,24 +456,54 @@ def _jacobi_eigh_complex(A, n, compute_v=True):
         V_dummy = torch.empty((0,), dtype=A.dtype, device=A.device)
         return W, V_dummy
 
-    # Pick writes float32 real/imag regardless of input complex width; collect
-    # into a complex64 buffer and cast to the target dtype at the return.
-    V_f32 = torch.empty((batch, n, n), dtype=torch.complex64, device=A.device)
-    v_ri = torch.view_as_real(V_f32.contiguous()).reshape(batch, n, n, 2)
-    block_n = triton.next_power_of_2(n)
-    with torch_device_fn.device(A.device):
-        _complex_eigh_pick_kernel[(batch,)](
-            W_real,
-            V_real,
-            W,
-            v_ri,
-            N=n,
-            REAL_N=real_n,
-            BLOCK_N=block_n,
-            num_warps=1,
-        )
-    V = V_f32.to(A.dtype)
+    # Pick writes float32 real/imag; recover the complex eigenvectors from the
+    # real embedding's columns 0, 2, ..., 2n-2 with real float32 tensor ops.
+    # The shared pick Triton kernel does not compile on this backend (2-D
+    # masked tile + reductions inside a while loop fails core tiling with a
+    # 0/0 uni_sram resource), and complex matmul is unsupported by the eager
+    # wrapper, so re-orthonormalise the picked columns in real arithmetic.
+    V = _recover_complex_eigenvectors(V_real, n).to(A.dtype)
     return W, V
+
+
+def _recover_complex_eigenvectors(V_real, n):
+    """Map the real embedding's eigenvectors to complex (x + i y) columns.
+
+    The real symmetric embedding has every eigenvalue twice; columns
+    0, 2, ..., 2n-2 give one eigenvector each and its top/bottom halves are
+    the real/imaginary parts. Re-orthonormalise those columns with complex
+    Gram-Schmidt expressed through real float32 operations.
+    """
+    even = V_real[:, :, 0::2]  # (batch, 2n, n)
+    x = even[:, :n, :].contiguous()
+    y = even[:, n:, :].contiguous()
+    vx = torch.empty((V_real.shape[0], n, n), dtype=torch.float32, device=V_real.device)
+    vy = torch.empty_like(vx)
+    for c in range(n):
+        v = x[:, :, c]
+        w = y[:, :, c]
+        if c:
+            px = vx[:, :, :c]
+            py = vy[:, :, :c]
+            # <u_p, z> = (px . v + py . w) + i (px . w - py . v)
+            coeff_r = (px * v.unsqueeze(-1)).sum(dim=1) + (py * w.unsqueeze(-1)).sum(
+                dim=1
+            )
+            coeff_i = (px * w.unsqueeze(-1)).sum(dim=1) - (py * v.unsqueeze(-1)).sum(
+                dim=1
+            )
+            v = v - (px * coeff_r.unsqueeze(1) - py * coeff_i.unsqueeze(1)).sum(dim=-1)
+            w = w - (px * coeff_i.unsqueeze(1) + py * coeff_r.unsqueeze(1)).sum(dim=-1)
+        norm_sq = (v * v + w * w).sum(dim=1, keepdim=True)
+        inv_norm = norm_sq.clamp(min=1e-20).rsqrt()
+        vx[:, :, c].copy_(v * inv_norm)
+        vy[:, :, c].copy_(w * inv_norm)
+    complex_ri = torch.empty(
+        (V_real.shape[0], n, n, 2), dtype=torch.float32, device=V_real.device
+    )
+    complex_ri[..., 0].copy_(vx)
+    complex_ri[..., 1].copy_(vy)
+    return torch.view_as_complex(complex_ri)
 
 
 # Y = diag(grad_w) + F * (X - X^T) / 2, where X = V^T grad_v is precomputed by a
@@ -406,7 +532,6 @@ def _eigh_bwd_y_kernel(
     Y,
     N: tl.constexpr,
     REAL_N: tl.constexpr,
-    W_STRIDE: tl.constexpr,
     BLOCK_ELEMS: tl.constexpr,
     IS_F64: tl.constexpr,
     HAS_GV: tl.constexpr,
@@ -420,29 +545,28 @@ def _eigh_bwd_y_kernel(
     i = o // N
     j = o % N
     # The order is padded up to a whole tile; the padded band is written as
-    # zero so that it is inert in the following products.
+    # zero so that it is inert in the following products.  W / grad_w stay
+    # unpadded, so their row index is clamped before loading.
     valid = (i < REAL_N) & (j < REAL_N)
+    i_w = tl.where(valid, i, 0)
+    j_w = tl.where(valid, j, 0)
     y = tl.zeros((BLOCK_ELEMS,), dtype=acc)
     if HAS_GV:
         x_ij = tl.load(X + base + o).to(acc)
         x_ji = tl.load(X + base + j * N + i).to(acc)
-        w_i = tl.load(W + pid_b * W_STRIDE + i).to(acc)
-        w_j = tl.load(W + pid_b * W_STRIDE + j).to(acc)
+        w_i = tl.load(W + pid_b * REAL_N + i_w).to(acc)
+        w_j = tl.load(W + pid_b * REAL_N + j_w).to(acc)
         # The diagonal has no partner; guard the reciprocal before forming it.
         guard = valid & (i != j)
         gap = w_j - w_i
         f = tl.where(guard, 1.0 / tl.where(guard, gap, 1.0), 0.0)
         y = tl.where(valid, 0.5 * f * (x_ij - x_ji), 0.0)
     if HAS_GW:
-        gw = tl.load(GW + pid_b * W_STRIDE + i).to(acc)
+        gw = tl.load(GW + pid_b * REAL_N + i_w).to(acc)
         y += tl.where((i == j) & valid, gw, 0.0)
     tl.store(Y + base + o, y)
 
 
-# Place the real n x n block of V / grad_v (2-D) and the first n entries of
-# W / grad_w (1-D) into the padded scratch buffer used by the one-dot plan.
-# A single buffer holds all four regions, so the whole padding pass is two
-# launches instead of a chain of torch allocations and copies.
 @libentry()
 @triton.jit
 def _eigh_bwd_pad2d_kernel(
@@ -461,8 +585,6 @@ def _eigh_bwd_pad2d_kernel(
     lim = ORDER * ORDER
     i = o // ORDER
     j = o % ORDER
-    # Masked loads with ``other`` are unreliable on this backend, so the source
-    # index is clamped in range and padded lanes are multiplied by zero.
     ok = (i < REAL_N) & (j < REAL_N)
     si = tl.where(ok, i, 0)
     sj = tl.where(ok, j, 0)
@@ -475,30 +597,10 @@ def _eigh_bwd_pad2d_kernel(
     tl.store(DST + BATCH * lim + dst, gv)
 
 
-@libentry()
-@triton.jit
-def _eigh_bwd_pad1d_kernel(
-    SW,
-    SGW,
-    DST,
-    N: tl.constexpr,
-    ORDER: tl.constexpr,
-    REAL_N: tl.constexpr,
-    BATCH: tl.constexpr,
-    BLOCK_W: tl.constexpr,
-):
-    b = tl.program_id(0)
-    r = tl.arange(0, BLOCK_W)
-    ok = r < REAL_N
-    sr = tl.where(ok, r, 0)
-    f = tl.where(ok, 1.0, 0.0)
-    w = tl.load(SW + b * REAL_N + sr) * f
-    gw = tl.load(SGW + b * REAL_N + sr) * f
-    base = b * BLOCK_W + r
-    tl.store(DST + 2 * BATCH * ORDER * ORDER + base, w)
-    tl.store(DST + 2 * BATCH * ORDER * ORDER + BATCH * BLOCK_W + base, gw)
-
-
+# V / grad_v are zero-padded to the padded order with torch tensor ops (the
+# Triton pad kernels dropped lanes on this backend); the padding band is inert
+# in the products below.  W / grad_w need no padding: the Y kernel clamps its
+# row index.
 def _eigh_backward_launch(grad_w, grad_v, w, v):
     """Launch the one-dot backward kernels and return ``grad_A`` in ``v``'s dtype.
 
@@ -520,6 +622,10 @@ def _eigh_backward_launch(grad_w, grad_v, w, v):
     # guard costs ~0.15us, so the guards pay for themselves at these sizes.
     flat_v = v.reshape(batch, n, n) if v.shape != (batch, n, n) else v
     flat_w = w.reshape(batch, n) if w.shape != (batch, n) else w
+    if not flat_v.is_contiguous():
+        flat_v = flat_v.contiguous()
+    if not flat_w.is_contiguous():
+        flat_w = flat_w.contiguous()
 
     # Pad the order up to a whole number of tiles so no tile is partial: masked
     # 2-D tiles silently drop their mask on this toolchain, so padding is a
@@ -539,22 +645,12 @@ def _eigh_backward_launch(grad_w, grad_v, w, v):
     if grad_v_use is not None and grad_v_use.dtype != work:
         grad_v_use = grad_v_use.to(work)
     if order != n:
-        # One scratch buffer holds V | grad_v | W | grad_w, zero padded, and
-        # two launches fill it.  The padded band is inert: V and grad_v are
-        # zero there, and the Y kernel writes zeros outside the real block,
-        # so no pad eigenvalue ever enters the reciprocal.
+        # Zero-padded copies of V / grad_v.  The padded band is inert: V and
+        # grad_v are zero there, and the Y kernel writes zeros outside the real
+        # block, so no pad eigenvalue enters the reciprocal.
         src_v = work_v
-        src_w = work_w
         nn = order * order
-        w_block = triton.next_power_of_2(order)
-        total = 2 * batch * nn + 2 * batch * w_block
-        buf = torch.empty((total,), dtype=work, device=v.device)
-        work_v = buf[: batch * nn].view(batch, order, order)
-        gv_pad = buf[batch * nn : 2 * batch * nn].view(batch, order, order)
-        work_w = buf[2 * batch * nn : 2 * batch * nn + batch * w_block].view(
-            batch, w_block
-        )
-        gw_pad = buf[2 * batch * nn + batch * w_block :].view(batch, w_block)
+        buf = torch.empty((2 * batch * nn,), dtype=work, device=v.device)
         _eigh_bwd_pad2d_kernel[(batch, (nn + 255) // 256)](
             src_v,
             grad_v_use if grad_v_use is not None else src_v,
@@ -565,20 +661,9 @@ def _eigh_backward_launch(grad_w, grad_v, w, v):
             BATCH=batch,
             BLOCK=256,
         )
-        _eigh_bwd_pad1d_kernel[(batch,)](
-            src_w,
-            grad_w_use if grad_w_use is not None else src_w,
-            buf,
-            N=n,
-            ORDER=order,
-            REAL_N=n,
-            BATCH=batch,
-            BLOCK_W=w_block,
-        )
+        work_v = buf[: batch * nn].view(batch, order, order)
         if grad_v_use is not None:
-            grad_v_use = gv_pad
-        if grad_w_use is not None:
-            grad_w_use = gw_pad
+            grad_v_use = buf[batch * nn :].view(batch, order, order)
 
     tiles = order // block
     grid = (batch, tiles, tiles)
@@ -600,7 +685,6 @@ def _eigh_backward_launch(grad_w, grad_v, w, v):
         )
     inner = torch.empty_like(mid)
     elems = _EIGH_BWD_ELEMS
-    w_stride = triton.next_power_of_2(order) if order != n else order
     _eigh_bwd_y_kernel[(batch, (order * order) // elems)](
         x if x is not None else inner,
         work_w,
@@ -608,7 +692,6 @@ def _eigh_backward_launch(grad_w, grad_v, w, v):
         inner,
         N=order,
         REAL_N=n,
-        W_STRIDE=w_stride,
         BLOCK_ELEMS=elems,
         IS_F64=is_f64,
         HAS_GV=grad_v_use is not None,
