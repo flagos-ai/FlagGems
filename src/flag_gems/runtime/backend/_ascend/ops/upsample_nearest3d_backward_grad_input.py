@@ -37,10 +37,14 @@ Two device paths:
   * general: lo/hi recovered per lane by an exact branchless inversion.
 """
 
+import logging
+
 import numpy as np
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_GRID = 65535
 
@@ -387,6 +391,7 @@ def upsample_nearest3d_backward_grad_input(
     grad_input=None,
     out=None,
 ):
+    logger.debug("GEMS_ASCEND UPSAMPLE_NEAREST3D_BACKWARD_GRAD_INPUT")
     if grad_input is None:
         grad_input = out
 

@@ -209,6 +209,7 @@ def test_as_strided_scatter_backward_noncontiguous_grad():
 
 
 @pytest.mark.as_strided_scatter_backward
+@utils._SKIP_CUDA_PROFILER_ON_NPU
 def test_as_strided_scatter_backward_single_kernel():
     if flag_gems.vendor_name == "enflame":
         pytest.skip(

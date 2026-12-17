@@ -53,7 +53,7 @@ if [[ "$CHANGED_FILES" == "__ALL__" ]]; then
   FULL_RUN=true
   # Replace "__ALL__" with all tests; skip deprecated/ (those ops have
   # migrated to FlagGems-vllm and are retained only for backward compatibility).
-  CHANGED_FILES=$(find tests -name "test*.py" -not -path "tests/deprecated/*")
+  CHANGED_FILES=$(find tests -name "test*.py" -not -path "tests/deprecated/*" | LC_ALL=C sort)
   # add options to generate summary report
   EXTRA_OPTS="--md-report"
   EXTRA_OPTS+=" --md-report-verbose=1"
@@ -88,26 +88,40 @@ NO_QUICK_CPU_TESTS=(
   "tests/test_cudnn_convolution_transpose.py"
 )
 
-# Benchmark test cases that should not run on generic NVIDIA/CPU environments
-# (vendor-specific or hardware-specific tests)
+# Benchmark test cases that should not run --kernel-check: vendor-specific or
+# hardware-specific tests, and operators whose implementation launches no
+# device kernel on any path (e.g. metadata-only ops returning the input
+# tensor), so no kernel launch can ever be observed
 NO_KERNEL_CHECK_TESTS=(
+  "benchmark/test_is_same_size.py" # Native is_same_size only compares shapes.
   "benchmark/test_rms_norm_w8a16_fp8.py"
+  "benchmark/test_pin_memory.py" # Pinning and its copy run on the host.
 )
 
 # Extract test cases from CHANGED_FILES
 TEST_CASES=()
 PERF_TEST_CASES=()
 TEST_CASES_CPU=()
-# Operator implementation files (generic ops/ or a backend's ops/) that changed
-# but bring no test file of their own. We still want to exercise them, selected
-# by pytest marker below.
+# Operator implementation files (generic ops/ or a backend's ops/) that changed.
+# Validate their selected tests individually, including when tests also changed.
 OPS_IMPL_FILES=()
-declare -A DAILY_PYTHON_OP_BLACKLIST=()
-if $FULL_RUN && [[ "${DAILY_PYTHON_OP:-}" == "1" ]]; then
+SHARED_SMOKE=0
+# Fixed, bounded coverage of registration, kernel caching, pointwise codegen,
+# and tensor layout helpers. Do not use the full pointwise suite here: it also
+# contains multi-GiB indexing tests and multiprocessing stress tests.
+SHARED_SMOKE_TESTS=(
+  tests/test_enable_api.py::test_enable
+  tests/test_libentry_cached_binding.py
+  tests/test_pointwise_dynamic.py::test_dynamic_function_without_non_tensor_args
+  tests/test_shape_utils.py
+  tests/test_tensor_wrapper.py
+)
+declare -A DAILY_TRITON_TEST_BLACKLIST=()
+if $FULL_RUN && [[ "${DAILY_TRITON_TEST:-}" == "1" ]]; then
   while read -r test_file _reason; do
     [[ -z "$test_file" || "$test_file" == \#* ]] && continue
-    DAILY_PYTHON_OP_BLACKLIST["$test_file"]=1
-  done < "$(dirname "${BASH_SOURCE[0]}")/daily-python-op-blacklist.txt"
+    DAILY_TRITON_TEST_BLACKLIST["$test_file"]=1
+  done < "$(dirname "${BASH_SOURCE[0]}")/daily-triton-test-blacklist.txt"
 fi
 declare -A ASCEND_DAILY_OP_BLACKLIST=()
 if $FULL_RUN && [[ "${BACKEND:-}" == *ascend* ]]; then
@@ -117,8 +131,13 @@ if $FULL_RUN && [[ "${BACKEND:-}" == *ascend* ]]; then
   done < "$(dirname "${BASH_SOURCE[0]}")/ascend-daily-op-blacklist.txt"
 fi
 for item in $CHANGED_FILES; do
-  if [[ -n "${DAILY_PYTHON_OP_BLACKLIST[$item]:-}" ]]; then
-    echo "Skipping daily python-op blacklist: $item"
+  case "$item" in
+    src/flag_gems/runtime/backend/_*/*) ;; # Vendor-local code has backend CI.
+    src/flag_gems/runtime/* | src/flag_gems/utils/* | src/flag_gems/__init__.py | src/flag_gems/ops/__init__.py)
+      SHARED_SMOKE=1 ;;
+  esac
+  if [[ -n "${DAILY_TRITON_TEST_BLACKLIST[$item]:-}" ]]; then
+    echo "Skipping daily triton-test blacklist: $item"
     continue
   fi
   if [[ -n "${ASCEND_DAILY_OP_BLACKLIST[$item]:-}" ]]; then
@@ -166,35 +185,22 @@ for item in $CHANGED_FILES; do
   fi
 done
 
-# Derive pytest markers for changed implementation files that carry no test
-# file of their own, so we can select their tests by marker. Without this a PR
+# Derive pytest markers for changed implementation files. Without this a PR
 # that only touches e.g. src/flag_gems/runtime/backend/_kunlunxin/ops/foo.py
 # runs no tests at all and passes vacuously. The derive script applies the
 # #6359 marker convention (e.g. _pad_enum -> pad_enum), so the markers here
 # match those declared in the test files.
 OPS_MARKERS=()
 if [[ ${#OPS_IMPL_FILES[@]} -gt 0 ]]; then
-  mapfile -t DERIVED_MARKERS < <(
-    python3 tools/ci_checks/derive_changed_operators.py \
-      --ops-only --changed-files "${OPS_IMPL_FILES[*]}" 2>/dev/null
-  )
-  # Drop markers whose test file (tests/test_<marker>.py) is already being run
-  # directly via TEST_CASES, so the same file is not executed twice. The marker
-  # already has the leading underscore stripped, so this matches the test file
-  # naming (marker pad_enum -> tests/test_pad_enum.py).
-  for marker in "${DERIVED_MARKERS[@]}"; do
-    [[ -z "$marker" ]] && continue
-    already=0
-    for tc in "${TEST_CASES[@]}"; do
-      if [[ "$tc" == "tests/test_${marker}.py" ]]; then
-        already=1
-        break
-      fi
-    done
-    if (( already == 0 )); then
-      OPS_MARKERS+=("$marker")
-    fi
-  done
+  # Capture status explicitly: process substitution hides derivation failures.
+  if ! derived_markers=$(python3 tools/ci_checks/derive_changed_operators.py \
+      --ops-only --require-generic-tests --changed-files "${OPS_IMPL_FILES[*]}"); then
+    echo "::error::Cannot derive tests for changed operator implementations"
+    exit 1
+  fi
+  if [[ -n "$derived_markers" ]]; then
+    mapfile -t OPS_MARKERS <<< "$derived_markers"
+  fi
 fi
 
 # Sharding: when TOTAL_SHARDS and SHARD_INDEX are set (e.g. by the daily
@@ -219,7 +225,7 @@ if [[ -n "${TOTAL_SHARDS:-}" && -n "${SHARD_INDEX:-}" ]]; then
 fi
 
 # Skip tests only when there is nothing at all to run.
-if [[ ${#TEST_CASES[@]} -eq 0 && ${#PERF_TEST_CASES[@]} -eq 0 && ${#OPS_MARKERS[@]} -eq 0 ]]; then
+if [[ ${#TEST_CASES[@]} -eq 0 && ${#PERF_TEST_CASES[@]} -eq 0 && ${#OPS_MARKERS[@]} -eq 0 && $SHARED_SMOKE -eq 0 ]]; then
   exit 0
 fi
 
@@ -266,6 +272,10 @@ run_batch() {
 }
 
 FAILURES=()
+if ! $FULL_RUN && [[ $SHARED_SMOKE -eq 1 ]]; then
+  run_batch "shared runtime/utils smoke tests" "-" "-v" "${SHARED_SMOKE_TESTS[@]}"
+  if [[ ${#FAILURES[@]} -gt 0 ]] && $FAIL_FAST; then exit 1; fi
+fi
 _BATCH_IDX=0
 if $FULL_RUN && [[ ${#TEST_CASES[@]} -gt 0 ]]; then
   # Full-range daily run: batch files so each pytest process covers many files.
@@ -304,15 +314,17 @@ else
   done
 fi
 
-# Run marker-selected tests for changed operator implementations that have no
-# test file of their own. Markers follow the #6359 convention, so this reaches
+# Run marker-selected tests for changed operator implementations.
+# Markers follow the #6359 convention, so this reaches
 # the right tests even when the implementation file name differs from the test
 # file name (e.g. _pad_enum -> marker pad_enum -> tests/test_pad_enum.py).
 if [[ ${#OPS_MARKERS[@]} -gt 0 ]]; then
+  REQUIRED_MARKER_ARGS=()
   # Build an "m1 or m2 or ..." marker expression.
   MARKER_EXPR=""
   for marker in "${OPS_MARKERS[@]}"; do
     [[ -z "$marker" ]] && continue
+    REQUIRED_MARKER_ARGS+=("--require-op-marker=$marker")
     if [[ -z "$MARKER_EXPR" ]]; then
       MARKER_EXPR="$marker"
     else
@@ -322,23 +334,19 @@ if [[ ${#OPS_MARKERS[@]} -gt 0 ]]; then
 
   if [[ -n "$MARKER_EXPR" ]]; then
     echo "Running marker-selected tests for changed operators: ${MARKER_EXPR}"
-    # Run and capture output. When a marker matches no test, pytest DESELECTS
-    # all tests and still exits 0 (it exits 5 only for a truly empty
-    # collection), so the exit code alone cannot tell "passed" from "ran
-    # nothing". We therefore also inspect the summary line: a run that executed
-    # zero tests (all deselected / no tests ran) is reported as a warning rather
-    # than a silent pass, while genuine collection errors keep pytest's non-zero
-    # exit and are recorded as failures.
+    # Validate each operator after collection/filtering. One covered operator
+    # must not hide another operator with zero selected tests.
     marker_log="marker-run-${GITHUB_SHA::7}.log"
     # `| tee` would mask pytest's exit status, so read it from PIPESTATUS.
-    coverage run -m pytest -s ${EXTRA_OPTS} tests/ -m "${MARKER_EXPR}" \
+    # Import ci_checks directly: an installed regular package named tools can
+    # shadow the repository's tools namespace package, even on PYTHONPATH.
+    marker_plugin_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+    PYTHONPATH="${marker_plugin_dir}${PYTHONPATH:+:${PYTHONPATH}}" \
+      coverage run -m pytest -p ci_checks.pytest_required_tests \
+        "${REQUIRED_MARKER_ARGS[@]}" -s ${EXTRA_OPTS} tests/ -m "${MARKER_EXPR}" \
         2>&1 | tee "${marker_log}"
     rc=${PIPESTATUS[0]}
     if [[ $rc -eq 0 ]]; then
-      if grep -qE "no tests ran|[0-9]+ deselected" "${marker_log}" \
-          && ! grep -qE "[0-9]+ (passed|failed|error)" "${marker_log}"; then
-        echo "::warning::No tests matched markers for changed operators (${MARKER_EXPR}); nothing ran."
-      fi
       rm -f "${marker_log}"
     else
       rm -f "${marker_log}"
@@ -377,7 +385,7 @@ done
 # This ensures that a PR adding/modifying an operator implementation or its
 # unit tests still gets a kernel-check even when the PR does not touch the
 # benchmark file itself.
-# kernel-check is opt-in: set RUN_KERNEL_CHECK=1 to enable (e.g. python-op /
+# kernel-check is opt-in: set RUN_KERNEL_CHECK=1 to enable (e.g. triton-test /
 # NVIDIA CI). Backend jobs leave it unset and skip this block entirely.
 if [[ "$RUN_KERNEL_CHECK" == "1" ]]; then
 KERNEL_CHECK_EXTRAS=()
@@ -399,7 +407,6 @@ for marker in "${OPS_MARKERS[@]}"; do
 done
 
 for item in "${KERNEL_CHECK_EXTRAS[@]}"; do
-  # Skip vendor-specific/hardware-specific benchmark tests
   skip_kernel_check=0
   for skip_test in "${NO_KERNEL_CHECK_TESTS[@]}"; do
     if [[ "$item" == "$skip_test" ]]; then
@@ -409,7 +416,7 @@ for item in "${KERNEL_CHECK_EXTRAS[@]}"; do
   done
 
   if [[ $skip_kernel_check -eq 1 ]]; then
-    echo "Skipping kernel-check for ${item} (vendor-specific test)"
+    echo "Skipping kernel-check for ${item}"
     continue
   fi
 
@@ -425,7 +432,20 @@ fi
 # Coverage data HTML dumped to `htmlcov/` by default
 if [ -n "$COLLECT_COVERAGE" ]; then
   coverage combine
-  coverage html
+  # Keep the HTML report small: GitHub Pages rejects artifacts over 10GB and
+  # every per-file page of the vendor backends that never run in this job is
+  # pure 0% noise. Only report the backend directory this job exercises.
+  ACTIVE_BACKEND_DIR="_nvidia"
+  if [[ "${BACKEND:-}" == *ascend* ]]; then
+    ACTIVE_BACKEND_DIR="_ascend"
+  fi
+  COV_OMIT=""
+  for backend_dir in src/flag_gems/runtime/backend/_*/; do
+    backend_dir=$(basename "$backend_dir")
+    [[ "$backend_dir" == "$ACTIVE_BACKEND_DIR" ]] && continue
+    COV_OMIT+="*/flag_gems/runtime/backend/${backend_dir}/*,"
+  done
+  coverage html --skip-empty --omit="${COV_OMIT%,}"
   rm -fr coverage
   mkdir coverage
   mv htmlcov coverage/

@@ -177,12 +177,12 @@ def _arctan(A):
 
 
 def arctan(A):
-    logger.debug("GEMS_ENFLAME ARCTAN")
+    logger.debug("GEMS_ENFLAME_GCU400 ARCTAN")
     return _arctan(A)
 
 
 def arctan_(A):
-    logger.debug("GEMS_ENFLAME ARCTAN_")
+    logger.debug("GEMS_ENFLAME_GCU400 ARCTAN_")
     if not A.is_contiguous():
         A.copy_(_arctan(A))
         return A

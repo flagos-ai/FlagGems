@@ -178,7 +178,7 @@ def test_standard_gamma_native_autograd_contract():
     assert sample.grad_fn is not None
     (grad_alpha,) = torch.autograd.grad(sample, alpha, grad_output)
     expected = grad_output * torch._standard_gamma_grad(alpha.detach(), sample.detach())
-    torch.testing.assert_close(grad_alpha, expected)
+    utils.gems_assert_close(grad_alpha, utils.to_reference(expected), alpha.dtype)
     assert torch.isfinite(grad_alpha).all()
     assert torch.any(grad_alpha != 0)
 

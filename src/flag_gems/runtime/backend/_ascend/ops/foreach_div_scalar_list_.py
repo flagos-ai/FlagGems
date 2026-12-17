@@ -27,9 +27,13 @@ pointer/scalar/size selection inside the kernel).  Falls back to one launch per
 tensor for strided tensors, mixed dtypes and overlapping storages.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MISSING = object()
 
@@ -281,6 +285,7 @@ def _run_strided(plan):
 
 
 def foreach_div_scalar_list_(self, scalars=_MISSING, other=_MISSING):
+    logger.debug("GEMS_ASCEND FOREACH_DIV_SCALAR_LIST_")
     if scalars is _MISSING:
         scalars = other
     if scalars is _MISSING:

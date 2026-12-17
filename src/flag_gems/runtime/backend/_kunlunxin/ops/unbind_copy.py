@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 from typing import List
 
 import torch
@@ -19,6 +20,8 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import libentry
+
+logger = logging.getLogger(__name__)
 
 # Maximum number of (merged) output dimensions supported by the strided
 # kernel. Adjacent contiguous dims are merged on the host, so real layouts
@@ -193,6 +196,7 @@ def _empty_outputs(output_shape, num_slices, dtype, device):
 
 
 def unbind_copy(input: torch.Tensor, dim: int = 0) -> List[torch.Tensor]:
+    logger.debug("GEMS_KUNLUNXIN UNBIND_COPY")
     if dim < 0:
         dim += input.ndim
     if dim < 0 or dim >= input.ndim:

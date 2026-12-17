@@ -159,7 +159,11 @@ def _cudnn_rnn_ref(
     forward (upcast to fp32) for bfloat16.  Returns a 5-tuple matching the
     ``aten::_cudnn_rnn`` layout.
     """
-    if inp.dtype != torch.bfloat16:
+    # Iluvatar's IXDNN-backed aten::_cudnn_rnn rejects projection and is not a
+    # trustworthy numeric oracle for fp16; the native nn.{LSTM,GRU,RNN} path
+    # below is device-independent and is used there for every dtype.
+    use_native = inp.dtype == torch.bfloat16 or flag_gems.vendor_name == "iluvatar"
+    if not use_native:
         return torch.ops.aten._cudnn_rnn(
             inp,
             weights,
@@ -180,6 +184,9 @@ def _cudnn_rnn_ref(
         )
 
     has_bias = ws in (4, 5)
+    # nn.LSTM/GRU/RNN on CUDA dispatches to cuDNN, which rejects projection and
+    # is not a trusted oracle on Iluvatar; compute this reference on the CPU.
+    native_device = "cpu" if flag_gems.vendor_name == "iluvatar" else inp.device
     inp32 = inp.to(torch.float32)
     hx32 = hx.to(torch.float32)
     cx32 = cx.to(torch.float32) if cx is not None else None
@@ -193,11 +200,15 @@ def _cudnn_rnn_ref(
         mode,
         proj_size=proj_size,
         bias=has_bias,
-    ).to(device=inp.device, dtype=torch.float32)
+    ).to(device=native_device, dtype=torch.float32)
     rnn.batch_first = batch_first
     with torch.no_grad():
         for p, w32 in zip(rnn._flat_weights, weights32):
             p.copy_(w32)
+    if native_device != inp.device:
+        inp32 = inp32.cpu()
+        hx32 = hx32.cpu()
+        cx32 = cx32.cpu() if cx32 is not None else None
     rnn.flatten_parameters()
 
     if mode == LSTM:
@@ -206,11 +217,49 @@ def _cudnn_rnn_ref(
         out, hy = rnn(inp32, hx32)
         cy = None
     return (
-        out.to(inp.dtype),
-        hy.to(inp.dtype),
-        cy.to(inp.dtype) if cy is not None else None,
+        out.to(device=inp.device, dtype=inp.dtype),
+        hy.to(device=inp.device, dtype=inp.dtype),
+        cy.to(device=inp.device, dtype=inp.dtype) if cy is not None else None,
         None,
         None,
+    )
+
+
+def _cudnn_rnn_ref_with_buf(
+    inp,
+    weights,
+    ws,
+    weight_buf,
+    hx,
+    cx,
+    mode,
+    hidden_size,
+    proj_size,
+    num_layers,
+    batch_first,
+    dropout,
+    train,
+    bidirectional,
+    batch_sizes,
+    dropout_state,
+):
+    """Reference for callers that pass an explicit (usually None) weight_buf."""
+    return _cudnn_rnn_ref(
+        inp,
+        weights,
+        ws,
+        hx,
+        cx,
+        mode,
+        hidden_size,
+        proj_size,
+        num_layers,
+        batch_first,
+        dropout,
+        train,
+        bidirectional,
+        batch_sizes,
+        dropout_state,
     )
 
 
@@ -284,7 +333,7 @@ def test_cudnn_rnn_accuracy(
         device,
     )
 
-    ref_result = torch.ops.aten._cudnn_rnn(
+    ref_result = _cudnn_rnn_ref_with_buf(
         inp.to(device),
         weights,
         ws,
@@ -1017,6 +1066,10 @@ def test_cudnn_rnn_packed(mode, mode_name, dtype):
     """Test packed variable-length sequences."""
     if TO_CPU:
         pytest.skip("_cudnn_rnn is CUDA-only")
+    if flag_gems.vendor_name == "iluvatar" and dtype == torch.float16 and mode == LSTM:
+        # The IXDNN-backed aten::_cudnn_rnn returns NaN for this packed fp16
+        # LSTM case; the FlagGems result matches the CPU nn.LSTM reference.
+        pytest.skip("Iluvatar aten::_cudnn_rnn returns NaN for packed fp16 LSTM")
 
     device = flag_gems.device
     input_size, hidden_size = 8, 8
