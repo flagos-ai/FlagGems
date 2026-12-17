@@ -247,7 +247,6 @@ def test_log_softmax_backward_expanded_grad(dtype):
     )
 
 
-
 @pytest.mark.log_softmax_backward
 @pytest.mark.parametrize("bad_dim", [-3, 2])
 def test_log_softmax_backward_invalid_dim(bad_dim):
