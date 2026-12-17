@@ -137,7 +137,7 @@ def _tile_plan(M, N, element_size):
 
 def add_rms_norm(x1, x2, normalized_shape, weight, eps=1e-5):
     logger.debug(
-        "GEMS ADD_RMS_NORM FORWARD (gcu400), [input1 shape]: %s, [input2 shape]: %s, [weight shape]: %s",
+        "GEMS_ENFLAME_GCU400 ADD_RMS_NORM FORWARD (gcu400), [input1 shape]: %s, [input2 shape]: %s, [weight shape]: %s",
         x1.size(),
         x2.size(),
         weight.size() if weight is not None else None,
