@@ -672,6 +672,14 @@ BlasBenchmark:
     - [16, 4096, 4096, 4096]
   shape_desc: "B, M, N, K"   # shapes are defined as (B, M, N, K)
 
+addcdiv_backward:
+  # Three sizes expose launch-bound, mid-sized and bandwidth-bound backward paths.
+  shapes:
+    - [4096]
+    - [1048576]
+    - [16777216]
+  shape_desc: "N"
+
 addcmul_backward:
   # Three sizes expose launch-bound, mid-sized and bandwidth-bound backward paths.
   shapes:
@@ -1741,6 +1749,15 @@ topk_w8a16:
     - [8, 32768, 256]
   shape_desc: "M, N, K"
 
+to_copy_backward:
+  shapes:
+    - [64]
+    - [1024]
+    - [65536]
+    - [1024, 1024]
+    - [64, 64, 256]
+  shape_desc: "M, N, K"
+
 tile:
   shapes:
     - [536870912]  # 2^29, tile [2] -> 2^30 < 2^31
@@ -1937,6 +1954,14 @@ addmm:
   shape_desc: B, M, N, K
   accuracy_shapes: *id002
   quick_shapes: *id003
+addmv_backward:
+  # Aligned, rectangular and tail tiles cover both fused backward regions.
+  shapes:
+  - [64, 64]
+  - [65, 129]
+  - [256, 192]
+  - [1024, 1024]
+  shape_desc: M, N
 addr_backward:
   # Aligned, rectangular and tail tiles cover all three fused gradient regions.
   shapes:
