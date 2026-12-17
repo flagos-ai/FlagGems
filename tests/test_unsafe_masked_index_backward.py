@@ -172,8 +172,7 @@ def test_registered_forward_backward(op):
     grad = torch.randn_like(expected)
     want = torch.autograd.grad(expected, refs, grad)
     included = "_unsafe_masked_index"
-    lib = torch.library.Library("aten", "IMPL")
-    try:
+    with torch.library._scoped_library("aten", "IMPL") as lib:
         flag_gems.only_enable(lib=lib, include=[included])
         actual = invoke()
         assert type(actual.grad_fn).__name__ in (
@@ -182,8 +181,6 @@ def test_registered_forward_backward(op):
         )
         with NoNativeCompute():
             got = torch.autograd.grad(actual, xs, grad)
-    finally:
-        lib._destroy()
     for a, b in zip(got, want):
         utils.gems_assert_close(a, utils.to_reference(b), a.dtype)
 
@@ -302,3 +299,18 @@ def test_masked_index_does_not_save_input_values(dtype):
     got = torch.autograd.grad(y, x, torch.ones_like(y))[0]
     assert got.is_contiguous()
     utils.gems_assert_equal(got, utils.to_reference(expected))
+
+
+@pytest.mark.unsafe_masked_index_backward
+def test_broadcast_singleton_and_empty_fill():
+    x = torch.tensor([[1.0], [3.0]], device=flag_gems.device, requires_grad=True)
+    idx = [torch.arange(2, device=x.device)]
+    mask = torch.ones((2, 3), device=x.device, dtype=torch.bool)
+    y = flag_gems._unsafe_masked_index(x, mask, idx, 7)
+    utils.gems_assert_equal(y, utils.to_reference(x.expand(2, 3)))
+    utils.gems_assert_equal(
+        torch.autograd.grad(y.sum(), x)[0], utils.to_reference(torch.full_like(x, 3))
+    )
+    empty = x.new_empty(0)
+    out = flag_gems._unsafe_masked_index(empty, mask[:, 0].logical_not(), idx, 7)
+    utils.gems_assert_equal(out, utils.to_reference(x.new_full((2,), 7)))

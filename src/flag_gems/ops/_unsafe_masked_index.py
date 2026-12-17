@@ -15,12 +15,35 @@
 
 
 import torch
+import triton
+import triton.language as tl
 
-from flag_gems.utils.indexing import indexed
+from flag_gems.ops._unsafe_masked_index_put_accumulate import reduce_values
+from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.indexing import index_plan, indexed
+
+
+@triton.jit
+def _fill_empty(out, n, fill, BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    tl.store(out + i, fill, i < n)
+
+
+def _broadcast_source(x, mask, indices):
+    # Only unindexed axes participate in expansion of the source itself.
+    if 1 not in x.shape:
+        return x
+    query, _, _, mapping, _, _ = index_plan(x, indices, mask.shape)
+    shape = tuple(
+        query[axis] if axis >= 0 else x.shape[d] for d, axis in enumerate(mapping)
+    )
+    return x.expand(shape) if shape != tuple(x.shape) else x
 
 
 def unsafe_masked_index_backward(grad_output, self, mask, indices):
-    return indexed(grad_output, self, indices, 1, mask, clamp=1)
+    expanded = _broadcast_source(self, mask, indices)
+    grad = indexed(grad_output, expanded, indices, 1, mask, clamp=1)
+    return reduce_values(grad, self.shape)
 
 
 class IndexBackwardFunction(torch.autograd.Function):
@@ -54,7 +77,17 @@ def _once_backward(ctx, grad, *unused):
 
 def _masked_index_forward(self, mask, indices, fill):
     fill = fill.item() if isinstance(fill, torch.Tensor) else fill
-    return indexed(self, self, indices, 0, mask, clamp=1, fill=fill)
+    if not self.numel():
+        query = index_plan(self, indices, mask.shape)[0]
+        out = torch.empty(query, device=self.device, dtype=self.dtype)
+        if out.numel():
+            with torch_device_fn.device(self.device):
+                _fill_empty[(triton.cdiv(out.numel(), 256),)](
+                    out, out.numel(), fill, 256
+                )
+        return out
+    expanded = _broadcast_source(self, mask, indices)
+    return indexed(expanded, expanded, indices, 0, mask, clamp=1, fill=fill)
 
 
 def _unsafe_masked_index(self, mask, indices, fill):
