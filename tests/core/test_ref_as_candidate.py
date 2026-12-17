@@ -286,7 +286,13 @@ def test_actual_benchmark_methods_require_reference_invocation(contract, timer_c
         for n in cls.body
         if isinstance(n, ast.FunctionDef)
         and n.name
-        in {"__init__", "_candidate_call", "_measure_input", "_usable_latency"}
+        in {
+            "__init__",
+            "_candidate_call",
+            "_measure_input",
+            "_usable_latency",
+            "_dashboard_baseline",
+        }
     ]
     namespace = {
         "Config": SimpleNamespace(

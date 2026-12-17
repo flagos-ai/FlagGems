@@ -16,7 +16,6 @@ import importlib
 import json
 import logging
 import os
-from functools import lru_cache
 from pathlib import Path
 
 import pytest
@@ -145,45 +144,11 @@ class BenchConfig:
         self.skip_native = False
         self.native_baseline_skip_reason = None
         self.base_data = None
-        self.base_data_path = None
+        self.base_data_mode = "kernelgen"
         # Model profiling YAML loaded from --model-profile; None means disabled.
         # When set, each op's profiling.prefill/decode metadata is attached to
         # BenchmarkMetrics.time_share so it appears as an extra column.
         self.model_profile = None
-
-
-@lru_cache(maxsize=None)
-def read_baseline(path):
-    with open(path, encoding="utf-8") as stream:
-        data = json.load(stream)
-    if not isinstance(data, dict):
-        raise ValueError(f"Expected a baseline JSON object in {path}")
-    return data
-
-
-@lru_cache(maxsize=None)
-def _load_base_data(path):
-    """Load the NVIDIA baseline JSON for the optional 'vs Base' column.
-
-    Returns the parsed dict, or None when no path is given or the file cannot
-    be read/parsed. Never raises: a missing or malformed baseline must not
-    break the benchmark run (silent degradation to N/A).
-    """
-    if not path:
-        print("[base-data] --base-data not specified; 'vs Base' column disabled.")
-        return None
-    try:
-        data = read_baseline(path)
-        n_ops = sum(1 for k in data if not k.startswith("_"))
-        has_sf = "_scaling_factors" in data
-        print(
-            f"[base-data] Loaded baseline {path}: "
-            f"{n_ops} operators, _scaling_factors={'yes' if has_sf else 'no'}."
-        )
-        return data
-    except (OSError, ValueError) as e:
-        print(f"[base-data] Failed to load {path}: {e}; 'vs Base' column disabled.")
-        return None
 
 
 def _load_model_profile(path):
@@ -281,7 +246,7 @@ def pytest_addoption(parser):
         "--base-data-mode",
         choices=("kernelgen", "dashboard"),
         default="kernelgen",
-        help="Match exact KernelGen inputs (default) or use dashboard baseline rules.",
+        help="Match exact KernelGen inputs (default) or use dashboard rules where no operator-specific baseline is required.",
     )
     parser.addoption(
         "--base-data",
@@ -297,7 +262,7 @@ def pytest_addoption(parser):
         "--reference-only",
         action="store_true",
         default=False,
-        help="Run original benchmark baseline only; no candidate or timing.",
+        help="Measure the original benchmark baseline without running a candidate.",
     )
     parser.addoption(
         (
@@ -583,13 +548,8 @@ def pytest_configure(config):
 
     shape_file_str = config.getoption("--shape_file")
     Config.shape_file = shape_file_str
-    Config.base_data_path = config.getoption("--base-data")
-    # KernelGen requires exact input matching. The upstream dashboard also
-    # accepts shape-only rows, named variants and vendor-native comparisons.
-    if config.getoption("--base-data-mode") == "dashboard":
-        Config.base_data = _load_base_data(Config.base_data_path)
-    else:
-        Config.base_data = BaselineData.load(Config.base_data_path)
+    Config.base_data_mode = config.getoption("--base-data-mode")
+    Config.base_data = BaselineData.load(config.getoption("--base-data"))
 
     # --model-profile: load profiling YAML and force --shape_file to it so
     # only the ops/shapes defined there are benchmarked.

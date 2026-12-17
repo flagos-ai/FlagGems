@@ -986,12 +986,16 @@ class Benchmark:
                 "status": "failed",
             }
             Config.kernel_check_records.append(record)
+            args = kwargs = None
             try:
                 args, kwargs = self.unpack_to_args_kwargs(self.build_inputs(case))
                 subject, subject_kind = self._kernel_check_subject()
                 record["subject"] = subject_kind
                 fn, _ = self._benchmark_callable(subject, *args, **kwargs)
                 record["invoked_kernel"] = self._profile_invokes_kernel(fn)
+            except pytest.skip.Exception as exc:
+                record.update(status="skipped", reason=str(exc))
+                continue
             except Exception as exc:
                 record["error"] = str(exc)
                 raise
@@ -1075,6 +1079,19 @@ class Benchmark:
         )
         return None
 
+    def _dashboard_baseline(self):
+        """Operator-specific capture and validation take priority over dashboard lookup."""
+        if getattr(Config, "base_data_mode", "kernelgen") != "dashboard":
+            return None
+        if (
+            type(self)._capture_external_baseline
+            is not Benchmark._capture_external_baseline
+            or type(self)._apply_external_baseline
+            is not Benchmark._apply_external_baseline
+        ):
+            return None
+        return Config.base_data.data if Config.base_data is not None else None
+
     def _capture_external_baseline(self, args, kwargs):
         """Capture reference inputs before timing can mutate them."""
         base_data = getattr(Config, "base_data", None)
@@ -1116,7 +1133,10 @@ class Benchmark:
     def _measure_with_external_baseline(self, input, dtype, case_id=None):
         """Apply an optional baseline around the existing measurement override."""
         context = None
-        if isinstance(getattr(Config, "base_data", None), BaselineData):
+        if (
+            isinstance(getattr(Config, "base_data", None), BaselineData)
+            and self._dashboard_baseline() is None
+        ):
             try:
                 args, kwargs = self.unpack_to_args_kwargs(input)
                 context = self._capture_external_baseline(args, kwargs)
@@ -1223,9 +1243,10 @@ class Benchmark:
                 "nv",
                 "h100",
             )
+            dashboard = self._dashboard_baseline()
             _vendor_baseline = (
                 not _force_nv_ruler
-                and not isinstance(Config.base_data, BaselineData)
+                and dashboard is not None
                 and metric.latency_base is not None
                 and metric.latency
                 and vendor_name != "nvidia"
@@ -1233,6 +1254,7 @@ class Benchmark:
             if _vendor_baseline:
                 speedup = metric.latency_base / metric.latency
                 metric.compared_speedup = speedup
+                metric.base_data_source = "vendor-native"
                 print(
                     f"[vs Base] {self.op_name} "
                     f"shape={metric.shape_detail} "
@@ -1241,13 +1263,9 @@ class Benchmark:
                     f"factor=1.0 vs_base={speedup:.3f} "
                     f"source=vendor-native"
                 )
-            if (
-                not _vendor_baseline
-                and isinstance(Config.base_data, dict)
-                and metric.latency
-            ):
+            if not _vendor_baseline and dashboard is not None and metric.latency:
                 base_rec, miss_reason = lookup_base_record_ex(
-                    Config.base_data,
+                    dashboard,
                     self.op_name,
                     dtype,
                     metric.shape_detail,
@@ -1265,7 +1283,7 @@ class Benchmark:
                     # ratio.
                     speedup = base_ms / metric.latency
                     factor = lookup_scaling_factor(
-                        Config.base_data,
+                        dashboard,
                         vendor_name,
                         base_rec.get("bottle_neck_unit"),
                         self.scaling_dtype or dtype,

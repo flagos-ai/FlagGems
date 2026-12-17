@@ -601,12 +601,16 @@ class ParallelBenchmarkMixin:
     def _run_inputs(self, input_items, dtype=None):
         metrics = []
         expected_shapes = self._iter_expected_shapes()
+        dashboard = self._dashboard_baseline()
         for input_item in input_items:
             current_shape = next(expected_shapes, None)
             metric = BenchmarkMetrics()
             try:
                 context = None
-                if isinstance(getattr(Config, "base_data", None), BaselineData):
+                if (
+                    isinstance(getattr(Config, "base_data", None), BaselineData)
+                    and dashboard is None
+                ):
                     try:
                         args, kwargs = self.unpack_to_args_kwargs(
                             self._baseline_input(input_item)
@@ -622,9 +626,9 @@ class ParallelBenchmarkMixin:
                             context[1]
                         )
                     self._apply_external_baseline(metric, dtype, context)
-                elif isinstance(Config.base_data, dict) and metric.latency:
+                elif dashboard is not None and metric.latency:
                     base_rec, miss_reason = lookup_base_record_ex(
-                        Config.base_data,
+                        dashboard,
                         self.op_name,
                         dtype,
                         metric.shape_detail,
@@ -643,7 +647,7 @@ class ParallelBenchmarkMixin:
                         # 1.0 meaning it hits its hardware potential. Missing
                         # factor -> keep the raw ratio.
                         factor = lookup_scaling_factor(
-                            Config.base_data,
+                            dashboard,
                             flag_gems.vendor_name,
                             base_rec.get("bottle_neck_unit"),
                             dtype,
@@ -848,9 +852,8 @@ class ParallelBenchmarkMixin:
         ]
         if isinstance(Config.base_data, BaselineData):
             cmd.extend(["--base-data", str(Path(Config.base_data.source).resolve())])
-        elif Config.base_data is not None and Config.base_data_path:
-            cmd.extend(["--base-data-mode", "dashboard"])
-            cmd.extend(["--base-data", str(Path(Config.base_data_path).resolve())])
+            if self._dashboard_baseline() is not None:
+                cmd.extend(["--base-data-mode", "dashboard"])
         if self.should_forward_parallel_dtype(dtype_name):
             cmd.extend(["--dtypes", dtype_name])
         if Config.user_desired_metrics:
@@ -991,7 +994,10 @@ class ParallelBenchmarkMixin:
             else:
                 metrics = self._run_inputs(self.get_input_iter(dtype), dtype=dtype)
 
-            external = isinstance(Config.base_data, BaselineData)
+            external = (
+                isinstance(Config.base_data, BaselineData)
+                and self._dashboard_baseline() is None
+            )
             result = self._emit_result(
                 dtype,
                 metrics,

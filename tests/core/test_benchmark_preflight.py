@@ -429,6 +429,39 @@ def kc_runner(monkeypatch, runner):
     return bench, config, events
 
 
+@pytest.mark.parametrize("skip_all", [False, True])
+def test_kernel_check_skips_unavailable_inputs(monkeypatch, kc_runner, skip_all):
+    bench, config, _ = kc_runner
+
+    def build(case):
+        if skip_all or case.ordinal == 0:
+            pytest.skip("input unavailable")
+        return (case.ordinal,)
+
+    monkeypatch.setattr(bench, "build_inputs", build)
+    monkeypatch.setattr(bench, "_profile_invokes_kernel", lambda fn: True)
+    expected = [] if skip_all else ["case-1", "case-2"]
+    assert bench._run_kernel_check_cases() == expected
+    assert config.executed_case_ids == set(expected)
+    first = config.kernel_check_records[0]
+    assert first["status"] == "skipped"
+    assert first["reason"] == "input unavailable"
+    assert not first["invoked_kernel"]
+
+
+def test_kernel_check_preserves_input_error(monkeypatch, kc_runner):
+    bench, config, _ = kc_runner
+
+    def build(case):
+        raise ValueError("malformed input")
+
+    monkeypatch.setattr(bench, "build_inputs", build)
+    with pytest.raises(ValueError, match="malformed input"):
+        bench._run_kernel_check_cases()
+    assert config.kernel_check_records[0]["error"] == "malformed input"
+    assert not config.executed_case_ids
+
+
 def test_kernel_check_case_invokes_kernel_passes(monkeypatch, kc_runner):
     from torch.autograd import DeviceType
 

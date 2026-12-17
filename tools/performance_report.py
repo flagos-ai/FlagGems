@@ -26,16 +26,20 @@ def _case_record(result, speedup_source, default=None):
     """Use the same comparison priority and provenance in both report paths."""
     compared = result.get("compared_speedup")
     native = result.get("speedup")
-    external = compared is not None and (
+    use_compared = compared is not None and (
         speedup_source == "nv_baseline" or native is None
     )
+    speedup = compared if use_compared else native
+    source = None
+    if speedup is not None:
+        source = "origin"
+        if use_compared and result.get("base_data_source") != "vendor-native":
+            source = "nv_baseline"
     record = {
         "base": result.get("latency_base", default),
         "gems": result.get("latency", default),
-        "speedup": compared if external else native,
-        "speedup_source": (
-            "nv_baseline" if external else ("origin" if native is not None else None)
-        ),
+        "speedup": speedup,
+        "speedup_source": source,
     }
     if compared is not None:
         record["native_speedup"] = result.get("speedup")
