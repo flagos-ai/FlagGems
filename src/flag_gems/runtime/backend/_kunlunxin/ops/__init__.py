@@ -186,6 +186,7 @@ from ._functional_sym_constrain_range_for_size import (
 from ._fused_adagrad_ import _fused_adagrad_  # noqa: F401
 from ._fused_adam import _fused_adam, _fused_adam_
 from ._fused_rms_norm import _fused_rms_norm, _fused_rms_norm_backward  # noqa: F401
+from ._fused_sgd_ import _fused_sgd_, _fused_sgd__tensor_lr  # noqa: F401
 from ._is_all_true import _is_all_true
 from ._jagged_to_padded_dense_forward import (  # noqa: F401
     _jagged_to_padded_dense_forward,
@@ -681,6 +682,7 @@ from .index_select_backward import index_select_backward
 from .inverse import inverse
 from .ior_scalar import ior_scalar
 from .ior_tensor import ior_tensor
+from .is_same_size import is_same_size  # noqa: F401
 from .isclose import allclose, isclose
 from .isfinite import isfinite
 from .isin import isin
@@ -1140,6 +1142,7 @@ from .unique import _unique2
 from .unique_consecutive import unique_consecutive
 from .unique_dim import unique_dim
 from .unique_dim_consecutive import unique_dim_consecutive
+from .unsafe_index import unsafe_index
 from .upsample_bicubic2d_aa import _upsample_bicubic2d_aa
 from .upsample_bicubic2d_aa_backward import _upsample_bicubic2d_aa_backward
 from .upsample_bilinear2d import upsample_bilinear2d  # noqa: F401
@@ -1418,6 +1421,8 @@ __all__ = [
     "_fused_adagrad_",
     "_fused_adam",
     "_fused_adam_",
+    "_fused_sgd_",
+    "_fused_sgd__tensor_lr",
     "_histogramdd_from_bin_cts",
     "_histogramdd_from_bin_cts_out",
     "_index_put_impl_",
@@ -1861,6 +1866,7 @@ __all__ = [
     "inverse",
     "ior_scalar",
     "ior_tensor",
+    "is_same_size",
     "isclose",
     "isfinite",
     "isin",
@@ -2378,6 +2384,7 @@ __all__ = [
     "unique_consecutive",
     "unique_dim",
     "unique_dim_consecutive",
+    "unsafe_index",
     "upsample_bilinear2d",
     "upsample_linear1d",
     "upsample_linear1d_backward",
