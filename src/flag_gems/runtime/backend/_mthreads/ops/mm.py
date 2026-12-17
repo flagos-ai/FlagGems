@@ -3588,6 +3588,7 @@ def mm_large_half(a, b, M, N, K, trans_b, c=None):
 
 
 def mm(a, b):
+    logger.debug("GEMS_MTHREADS MM")
     return _mm_impl(a, b)
 
 

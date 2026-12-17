@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 from pathlib import Path
 
 import torch
@@ -37,6 +38,8 @@ from .mm import (
     mm_sqmma_ws_kernel,
     mm_stream_tme_kernel,
 )
+
+logger = logging.getLogger(__name__)
 
 _EXPAND = str(Path(__file__).resolve().parents[1] / "router_gemm_mthreads_expand.yaml")
 
@@ -172,6 +175,7 @@ def _select_route(x, weight, b):
 
 def router_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """Compute x @ weight.T with FP32 output and a router-specific tuner."""
+    logger.debug("GEMS_MTHREADS ROUTER_GEMM")
     if x.is_neg():
         x = neg_func(x._neg_view())
     if weight.is_neg():

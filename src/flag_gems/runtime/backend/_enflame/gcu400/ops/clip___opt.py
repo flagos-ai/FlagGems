@@ -25,7 +25,7 @@ __all__ = ["clip_"]
 
 
 def clip_(A, mini=None, maxi=None):
-    logger.debug("GEMS_ENFLAME CLIP_")
+    logger.debug("GEMS_ENFLAME_GCU400 CLIP_")
     if mini is None and maxi is None:
         raise ValueError("At least one of mini or maxi must not be None")
     if _flat_eligible(A, mini, maxi):

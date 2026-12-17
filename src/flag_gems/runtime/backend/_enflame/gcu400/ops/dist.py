@@ -530,7 +530,7 @@ def _launch_two_stage(input, other, out, p, n):
 
 
 def dist(input, other, p=2):
-    logger.debug("GEMS_ENFLAME DIST")
+    logger.debug("GEMS_ENFLAME_GCU400 DIST")
     if input.shape != other.shape:
         input, other = torch.broadcast_tensors(input, other)
     if not input.is_contiguous():

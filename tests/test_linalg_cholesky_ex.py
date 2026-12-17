@@ -303,9 +303,18 @@ def test_linalg_cholesky_ex_max_order_supported():
     assert int(res_info) == int(ref_info) == 0
 
 
-@pytest.mark.linalg_cholesky_ex
-def test_linalg_cholesky_ex_autograd_input_is_detached():
-    """A grad-requiring input is accepted; the forward kernel does not build a graph."""
+@pytest.mark.linalg_cholesky_ex_backward
+def test_linalg_cholesky_ex_autograd_input_builds_graph():
+    """A grad-requiring input enters the FlagGems autograd node; no_grad detaches.
+
+    The forward now pairs the Triton factorisation with a
+    ``torch.autograd.Function`` so the backward below runs in FlagGems; with
+    grad mode disabled the same call stays a plain forward.
+    """
     inp = _spd(4).requires_grad_(True)
     res_L, _ = flag_gems.linalg_cholesky_ex(inp)
-    assert not res_L.requires_grad
+    assert res_L.requires_grad
+    assert res_L.grad_fn is not None
+    with torch.no_grad():
+        detached_L, _ = flag_gems.linalg_cholesky_ex(inp)
+    assert not detached_L.requires_grad

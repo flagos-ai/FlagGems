@@ -292,6 +292,14 @@ def _tensordot_impl(self, other, dims_self, dims_other, out=None):
 
     result_shape = free_self_sizes + free_other_sizes
 
+    if K == 0:
+        # An empty contraction sums over no terms: the result is all zeros.
+        # The mm path reads uninitialised lanes for K == 0 on some backends.
+        res = torch.zeros(result_shape, dtype=self.dtype, device=self.device)
+        if out is not None:
+            return _copy_tensordot_out(res, out)
+        return res
+
     if out is not None:
         # Compute result and copy it into out without reshaping out itself, so a
         # non-contiguous out never creates a temporary tensor. resize_ + copy_
