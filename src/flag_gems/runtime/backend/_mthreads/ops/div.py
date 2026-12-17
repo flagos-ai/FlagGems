@@ -262,8 +262,11 @@ def floor_divide(A, B):
         return floor_div_func(A, B)
     elif isinstance(A, torch.Tensor):
         return floor_div_func_tensor_scalar(A, B)
-    else:
+    elif isinstance(B, torch.Tensor):
         return floor_div_func_scalar_tensor(A, B)
+    else:
+        # Both scalar (matches the generic implementation).
+        return torch.tensor(A // B)
 
 
 def floor_divide_(A, B):
