@@ -683,9 +683,12 @@ def test_sgn_backward_single_kernel(tmp_path):
     out = flag_gems.sgn(inp)
 
     if flag_gems.vendor_name == "ascend":
+        import os
         import sqlite3
         import subprocess
+        import sysconfig
         from contextlib import closing
+        from pathlib import Path
 
         from torch_npu import profiler
 
@@ -711,9 +714,23 @@ def test_sgn_backward_single_kernel(tmp_path):
         captures = list(tmp_path.rglob("PROF_*"))
         assert len(captures) == 1, captures
         capture = captures[0]
+        # CANN 9.1.1 links msprof_analysis against the unversioned SQLite
+        # name, which runtime-only images omit. Scope the alias to this export.
+        env = os.environ.copy()
+        multiarch = sysconfig.get_config_var("MULTIARCH") or ""
+        for libdir in (Path("/usr/lib") / multiarch, Path("/usr/lib64")):
+            runtime = libdir / "libsqlite3.so.0"
+            if runtime.is_file() and not (libdir / "libsqlite3.so").exists():
+                (tmp_path / "libsqlite3.so").symlink_to(runtime)
+                search = env.get("LD_LIBRARY_PATH")
+                env["LD_LIBRARY_PATH"] = (
+                    f"{search}{os.pathsep}{tmp_path}" if search else str(tmp_path)
+                )
+                break
         subprocess.run(
             ["msprof", "--export=on", "--type=db", f"--output={capture}"],
             check=True,
+            env=env,
         )
         databases = list(capture.glob("msprof_*.db"))
         assert len(databases) == 1, databases
