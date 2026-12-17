@@ -26,6 +26,10 @@ except ImportError:  # older triton / flagtree builds without knobs
     _autotuning_knobs = None
 
 from flag_gems import runtime
+from flag_gems.ops.linear_primitives import (
+    linear_gemv_untransposed_kernel,
+    linear_program_ids,
+)
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 
@@ -83,6 +87,8 @@ def linear_kernel(
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
+    ORDER: tl.constexpr = 0,
+    GROUP_M: tl.constexpr = 1,
 ):
     """
     Linear kernel: y = x @ W^T + b
@@ -91,8 +97,7 @@ def linear_kernel(
     - bias: (N,) optional
     - output: (M, N)
     """
-    pid_m = tl.program_id(0)
-    pid_n = tl.program_id(1)
+    pid_m, pid_n = linear_program_ids(M, N, BLOCK_SIZE_M, BLOCK_SIZE_N, ORDER, GROUP_M)
 
     offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
     offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
@@ -144,6 +149,21 @@ def linear_kernel(
     # Store result
     output = accumulator.to(output_ptr.dtype.element_ty)
     tl.store(output_ptrs, output, mask=output_mask)
+
+
+def _jit_launch_handle(kernel):
+    # Read the immutable JIT object; never replace a tuner or its defaults.
+    while not isinstance(kernel, triton.JITFunction):
+        kernel = kernel.fn
+    return kernel
+
+
+# Same dot tile selected by the pinned native implementation for this shape.
+# Only traversal changes: all N programs for an M tile are consecutive.
+_PREFILL_ORDER = dict(
+    BLOCK_SIZE_M=128, BLOCK_SIZE_N=128, BLOCK_SIZE_K=64, num_warps=8, num_stages=3
+)
+_ordered_linear_kernel = _jit_launch_handle(linear_kernel)
 
 
 @lru_cache(maxsize=1)
@@ -262,15 +282,7 @@ def linear(input, weight, bias=None):
     # Flatten input: (*, K) -> (M, K)
     input_flat = input.view(M, K)
 
-    entry = (
-        _small_fp32_entry()
-        if not single_1d and _use_small_fp32_entry(input, weight, bias, M)
-        else (
-            _small_bf16_entry()
-            if not single_1d and _use_small_bf16_entry(input, weight, bias, M)
-            else linear_kernel
-        )
-    )
+    original_weight = weight
     # Accept ordinary Parameter subclasses through the same public ATen API.
     # Keep the original Parameter and its loader metadata on the owning layer.
     if isinstance(weight, torch.nn.Parameter):
@@ -281,6 +293,71 @@ def linear(input, weight, bias=None):
     # Allocate output
     output = torch.empty((M, N), device=input.device, dtype=input.dtype)
 
+    qualified_shape = (M == 1 and K == 6144 and N == 384) or (
+        M == 8192 and N == 1024 and K == 6144
+    )
+    if (
+        qualified_shape
+        and bias is None
+        and input.dtype == weight.dtype == torch.bfloat16
+        and not (input.requires_grad or weight.requires_grad)
+        and input_flat.is_contiguous()
+    ):
+        if M == 1:
+            with torch_device_fn.device(input.device):
+                linear_gemv_untransposed_kernel[(M, N)](
+                    input_flat,
+                    weight,
+                    output,
+                    M,
+                    N,
+                    K,
+                    BM=1,
+                    BN=1,
+                    BK=512,
+                    num_warps=4,
+                    num_stages=1,
+                )
+            return (
+                output.view(*batch_dims, N).squeeze(0)
+                if single_1d
+                else output.view(*batch_dims, N)
+            )
+        if (M, N, K) == (8192, 1024, 6144):
+            with torch_device_fn.device(input.device):
+                _ordered_linear_kernel[(triton.cdiv(M, 128) * triton.cdiv(N, 128),)](
+                    input_flat,
+                    weight,
+                    weight,
+                    output,
+                    M,
+                    N,
+                    K,
+                    input_flat.stride(0),
+                    input_flat.stride(1),
+                    weight.stride(0),
+                    weight.stride(1),
+                    output.stride(0),
+                    output.stride(1),
+                    0,
+                    BIAS=False,
+                    ORDER=1,
+                    GROUP_M=1,
+                    **_PREFILL_ORDER,
+                )
+            return output.view(*batch_dims, N)
+
+    # Unqualified shapes/dtypes/bias/training keep the existing native path.
+    entry = linear_kernel
+    if not single_1d:
+        if input.dtype == torch.float32 and _use_small_fp32_entry(
+            input, original_weight, bias, M
+        ):
+            entry = _small_fp32_entry()
+        elif input.dtype == torch.bfloat16 and _use_small_bf16_entry(
+            input, original_weight, bias, M
+        ):
+            entry = _small_bf16_entry()
     # Launch kernel
     grid = lambda META: (
         triton.cdiv(M, META["BLOCK_SIZE_M"]),
