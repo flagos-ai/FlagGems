@@ -285,16 +285,29 @@ def test_actual_benchmark_methods_require_reference_invocation(contract, timer_c
         n
         for n in cls.body
         if isinstance(n, ast.FunctionDef)
-        and n.name in {"__init__", "_candidate_call", "_measure_input"}
+        and n.name
+        in {
+            "__init__",
+            "_candidate_call",
+            "_measure_input",
+            "_usable_latency",
+        }
     ]
     namespace = {
         "Config": SimpleNamespace(
-            ref_as_candidate=True, skip_native=False, override_registry=None
+            ref_as_candidate=True,
+            skip_native=False,
+            override_registry=None,
+            base_data=None,
         ),
+        "os": __import__("os"),
+        "math": __import__("math"),
+        "vendor_name": "nvidia",
         "BenchmarkMetrics": lambda **kw: SimpleNamespace(**kw),
         "ReferenceContractError": contract.ReferenceContractError,
         "reference_execution": contract.reference_execution,
         "select_candidate": contract.select_candidate,
+        "input_metadata": lambda op, args: {},
         "nullcontext": nullcontext,
         "gc": gc,
         "pytest": pytest,
@@ -315,8 +328,6 @@ def test_actual_benchmark_methods_require_reference_invocation(contract, timer_c
     bench.to_bench_metrics = ["latency_base", "latency"]
     bench.unpack_to_args_kwargs = lambda inputs: (inputs, {})
     bench.record_shapes = lambda *args, **kwargs: None
-    bench._capture_external_baseline = lambda *args, **kwargs: None
-    bench._apply_external_baseline = lambda *args, **kwargs: None
 
     def timer(op, *args, **kwargs):
         for _ in range(timer_calls):

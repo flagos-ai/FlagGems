@@ -151,6 +151,8 @@ def _argsort_before(a, ai, b, bi, DESC: tl.constexpr):
 
 @triton.jit
 def _argsort_row_offset(row, SHAPE: tl.constexpr, STRIDES: tl.constexpr):
+    if len(SHAPE) == 1:
+        return row.to(tl.int64) * STRIDES[0]
     offset = tl.full(row.shape, 0, tl.int64)
     for axis in tl.static_range(len(SHAPE) - 1, -1, -1):
         coord = row - row // SHAPE[axis] * SHAPE[axis]
@@ -206,13 +208,13 @@ def _argsort_pack_key(values, indices, INDEX_BITS: tl.constexpr, DESC: tl.conste
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["ROWS"])
 def _argsort_tiles(
     inp,
     values_out,
     indices_out,
     N: tl.constexpr,
-    ROWS: tl.constexpr,
+    ROWS,
     SHAPE: tl.constexpr,
     STRIDES: tl.constexpr,
     AXIS_STRIDE: tl.constexpr,
@@ -464,6 +466,16 @@ def _packed_merge(
         tl.store(next_keys + base + col, key, col < N)
 
 
+def _argsort_merge_buffers(out, rows, n, dtype, passes):
+    # The output is not observable before the final launch. Borrow its storage
+    # for one ping-pong buffer; choose parity so the final pass reads only the
+    # separate allocation before overwriting the output with int64 indices.
+    # The kernels flatten both buffers and address just rows * n elements.
+    output_scratch = out if out.dtype == dtype else out.view(dtype)
+    scratch = torch.empty((rows, n), dtype=dtype, device=out.device)
+    return (scratch, output_scratch) if passes % 2 else (output_scratch, scratch)
+
+
 def _argsort_merge_entry(inp, dim=-1, descending=False):
     """Stable indices using bounded tiles and launch-separated merge passes."""
     logger.debug("GEMS ARGSORT")
@@ -479,6 +491,10 @@ def _argsort_merge_entry(inp, dim=-1, descending=False):
         raise NotImplementedError("argsort supports fewer than 2**31 elements per row")
     rows = inp.numel() // n
     shape = tuple((s for i, s in enumerate(inp.shape) if i != dim))
+    # A single row dimension needs only its stride; its size must not create
+    # another compiled kernel for each batch size.
+    if len(shape) == 1:
+        shape = (1,)
     strides = tuple((s for i, s in enumerate(inp.stride()) if i != dim))
     out_strides = tuple((s for i, s in enumerate(out.stride()) if i != dim))
     axis_stride = inp.stride(dim) if rank else 1
@@ -507,6 +523,7 @@ def _argsort_merge_entry(inp, dim=-1, descending=False):
     merge_warps = 4
     packed_warps = 1 if device.vendor_name == "nvidia" else 4
     pair_merge_kernel = _argsort_merge
+    merge_passes = (triton.cdiv(n, block) - 1).bit_length()
     if inp.dtype == torch.int64 and device.vendor_name == "nvidia":
         tile_warps = 1
         merge_warps = INT64_MERGE_WARPS
@@ -536,8 +553,9 @@ def _argsort_merge_entry(inp, dim=-1, descending=False):
         elif use_packed:
             bits = inp.element_size() * 8 + index_bits
             key_dtype = torch.int32 if bits <= 32 else torch.int64
-            keys = torch.empty((rows, n), dtype=key_dtype, device=inp.device)
-            next_keys = torch.empty_like(keys)
+            keys, next_keys = _argsort_merge_buffers(
+                out, rows, n, key_dtype, merge_passes
+            )
             _argsort_tiles[rows * triton.cdiv(n, block),](
                 inp,
                 keys,
@@ -583,9 +601,10 @@ def _argsort_merge_entry(inp, dim=-1, descending=False):
                 keys, next_keys = (next_keys, keys)
                 run *= 2
         else:
-            values = torch.empty((rows, n), dtype=inp.dtype, device=inp.device)
+            values, values_tmp = _argsort_merge_buffers(
+                out, rows, n, inp.dtype, merge_passes
+            )
             indices = torch.empty((rows, n), dtype=torch.int32, device=inp.device)
-            values_tmp = torch.empty_like(values)
             indices_tmp = torch.empty_like(indices)
             _argsort_tiles[rows * triton.cdiv(n, block),](
                 inp,
@@ -986,6 +1005,10 @@ def _argsort_radix(inp, dim, descending):
     n = inp.shape[dim] if rank else 1
     rows = inp.numel() // n
     shape = tuple((s for i, s in enumerate(inp.shape) if i != dim))
+    # A single row dimension needs only its stride; its size must not create
+    # another compiled kernel for each batch size.
+    if len(shape) == 1:
+        shape = (1,)
     strides = tuple((s for i, s in enumerate(inp.stride()) if i != dim))
     out = torch.empty(inp.shape, dtype=torch.int64, device=inp.device)
     out_strides = tuple((s for i, s in enumerate(out.stride()) if i != dim))

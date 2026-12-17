@@ -106,7 +106,9 @@ def test_named_binding_handles_default_parameters(monkeypatch):
     assert metric.compared_speedup == 2
 
 
-def test_no_baseline_does_not_describe_inputs_or_query_device(monkeypatch):
+@pytest.mark.parametrize("vendor", ["nvidia", "ascend"])
+def test_no_baseline_does_not_describe_inputs_or_query_device(monkeypatch, vendor):
+    monkeypatch.setattr(base, "vendor_name", vendor)
     config = conftest.BenchConfig()
     monkeypatch.setattr(base, "Config", config)
 
@@ -130,6 +132,79 @@ def test_no_baseline_does_not_describe_inputs_or_query_device(monkeypatch):
     assert metric.speedup == pytest.approx(1) and metric.compared_speedup is None
 
 
+def test_dashboard_vendor_speedup_keeps_native_source(monkeypatch):
+    from dataclasses import asdict
+
+    from tools.performance_report import _case_record
+
+    config = conftest.BenchConfig()
+    config.base_data_mode = "dashboard"
+    config.base_data = BaselineData({}, "synthetic.json")
+    monkeypatch.setattr(base, "Config", config)
+    monkeypatch.setattr(base, "vendor_name", "ascend")
+    monkeypatch.delenv("FGV_BASELINE_SOURCE", raising=False)
+
+    def native(x):
+        return x
+
+    bench = base.Benchmark("example", torch_op=native, gems_op=native)
+    bench.to_bench_metrics = ["latency_base", "latency", "speedup"]
+    monkeypatch.setattr(
+        bench, "_candidate_call", lambda: (native, nullcontext(), False)
+    )
+    monkeypatch.setattr(bench, "get_latency", lambda *a, **kw: 2)
+    metric = bench._measure_with_external_baseline(
+        (torch.ones(4),), dtype=torch.float32
+    )
+    assert metric.compared_speedup == 1
+    assert _case_record(asdict(metric), "nv_baseline")["speedup_source"] == "origin"
+
+
+def test_dashboard_uses_runner_dtype_with_legacy_timer(monkeypatch):
+    class LegacyBenchmark(base.Benchmark):
+        def _measure_input(self, input, case_id=None):
+            return super()._measure_input(input, case_id)
+
+    config = conftest.BenchConfig()
+    config.base_data_mode = "dashboard"
+    config.base_data = BaselineData(
+        {"example": {"shapes": {"[4, 8]": {"torch.float32": {"latency_ms": 8.0}}}}},
+        "synthetic.json",
+    )
+    monkeypatch.setattr(base, "Config", config)
+    monkeypatch.setattr(base, "vendor_name", "nvidia")
+    bench = LegacyBenchmark("example", torch_op=torch.abs, gems_op=torch.abs)
+    bench.to_bench_metrics = ["latency_base", "latency", "speedup"]
+    monkeypatch.setattr(
+        bench, "_candidate_call", lambda: (torch.abs, nullcontext(), False)
+    )
+    monkeypatch.setattr(bench, "get_latency", lambda *a, **kw: 2)
+    metric = bench._measure_with_external_baseline(
+        (torch.ones(4, 8),), dtype=torch.float32, case_id="example-0"
+    )
+    assert metric.case_id == "example-0"
+    assert metric.compared_speedup == 4
+
+
+def test_dashboard_keeps_operator_specific_baseline_validation(monkeypatch):
+    config = conftest.BenchConfig()
+    config.base_data_mode = "dashboard"
+    config.base_data = BaselineData({"example": {}}, "source.json")
+    monkeypatch.setattr(base, "Config", config)
+
+    class StrictBenchmark(base.Benchmark):
+        def _apply_external_baseline(self, metric, dtype, context):
+            metric.base_data_source = context[0].source
+
+    bench = StrictBenchmark("example", torch_op=torch.abs, gems_op=torch.abs)
+    monkeypatch.setattr(bench, "_measure_input", lambda x: SimpleNamespace())
+    assert bench._dashboard_baseline() is None
+    metric = bench._measure_with_external_baseline(
+        (torch.ones(4),), dtype=torch.float32
+    )
+    assert metric.base_data_source == "source.json"
+
+
 def test_real_tensor_descriptors_keep_layout_nested_roles_and_mixed_dtypes():
     x = torch.ones(4, 8).t()
     call = describe_call(([x, torch.ones(2, dtype=torch.int64)],), {"dim": 0})
@@ -150,7 +225,11 @@ def test_pytest_option_loads_baseline_and_can_reset_to_disabled(tmp_path, monkey
     monkeypatch.setattr(conftest, "Config", conftest.Config)
     monkeypatch.setattr(conftest, "REPORT_FILE", conftest.REPORT_FILE)
     monkeypatch.setattr(conftest, "apply_overrides_from_args", lambda _: None)
-    for argv in [[f"--base-data={path}"], []]:
+    for argv in [
+        [f"--base-data={path}"],
+        [f"--base-data={path}", "--base-data-mode=dashboard"],
+        [],
+    ]:
         options = parser.parse(argv)
         config = SimpleNamespace(
             option=options,
@@ -162,8 +241,21 @@ def test_pytest_option_loads_baseline_and_can_reset_to_disabled(tmp_path, monkey
         conftest.pytest_configure(config)
         if argv:
             assert conftest.Config.base_data.source == str(path)
+            assert conftest.Config.base_data_mode == options.base_data_mode
         else:
             assert conftest.Config.base_data is None
+
+
+def test_scheduler_resolves_base_data_before_changing_directory(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    tools = repo / "tools"
+    tools.mkdir(parents=True)
+    monkeypatch.setattr(run_tests, "ROOT", repo)
+    monkeypatch.chdir(tmp_path)
+    for root in (tools, repo, tmp_path):
+        path = root / "baseline.json"
+        path.write_text("{}")
+        assert run_tests.resolve_base_data_path("baseline.json") == str(path.resolve())
 
 
 def test_scheduler_passes_absolute_baseline_path_as_one_shell_argument(
@@ -412,8 +504,15 @@ def test_blas_subprocess_forwards_baseline_and_preserves_worker_result(
 
 
 def test_blas_paired_inputs_match_native_abi_before_timing(monkeypatch, tmp_path):
-    blas, config, template, _ = _parallel_blas_fixture(monkeypatch, tmp_path, True)
-    bench = object.__new__(blas.ParallelW8A8BlockFP8DeepGemmBenchmark)
+    _, _, template, _ = _parallel_blas_fixture(monkeypatch, tmp_path, True)
+
+    # Paired-input benchmarks expose only the native half for matching.
+    class PairedBenchmark(type(template)):
+        def _baseline_input(self, input_item):
+            native, _ = input_item
+            return native
+
+    bench = object.__new__(PairedBenchmark)
     bench.__dict__.update(template.__dict__)
     native_inputs = next(template.get_input_iter(torch.float32))
     gems_inputs = (torch.ones(9),)
@@ -623,8 +722,8 @@ def test_parallel_blas_uses_public_candidate_without_dispatch_context(
 
     config = conftest.BenchConfig()
     monkeypatch.setattr(blas, "Config", config)
-    native = lambda a, b: None
-    candidate = lambda a, b: None
+    native = lambda *args: None
+    candidate = lambda *args: None
     monkeypatch.setattr(flag_gems, op_name, candidate, raising=False)
 
     def forbidden(*args, **kwargs):
@@ -639,6 +738,12 @@ def test_parallel_blas_uses_public_candidate_without_dispatch_context(
     monkeypatch.setattr(
         bench, "get_latency", lambda op, *a, **kw: calls.append(op) or 2.0
     )
-    metric = bench._build_metric_from_input((torch.ones(2, 3), torch.ones(3, 4)))
+    batch = (2,) if op_name in ("bmm", "baddbmm") else ()
+    inputs = (torch.ones(*batch, 2, 3), torch.ones(*batch, 3, 4))
+    if op_name in ("addmm", "baddbmm"):
+        inputs = (torch.ones(*batch, 2, 4), *inputs)
+    elif op_name == "mv":
+        inputs = (inputs[0], torch.ones(3))
+    metric = bench._build_metric_from_input(inputs)
     assert calls == [native, candidate]
     assert metric.speedup == 1.0

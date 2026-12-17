@@ -40,7 +40,7 @@ When n is an exact multiple of the launch BLOCK, maskless kernel variants are
 used so loads/stores become unconditional (all eval shapes qualify).
 
 The flaggems adapter correctness test asserts the op log marker
-'GEMS_THEAD SPECIAL_MULTIGAMMALN' in caplog.text, so run() emits it through the
+'GEMS SPECIAL_MULTIGAMMALN' in caplog.text, so run() emits it through the
 flag_gems logger namespace exactly like the reference op wrapper.
 """
 
@@ -51,6 +51,8 @@ import torch
 import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
+
+logger = logging.getLogger(__name__)
 
 _LG = logging.getLogger(__name__)
 _LG.setLevel(logging.DEBUG)
@@ -65,7 +67,7 @@ _GEMS_RECORD = logging.LogRecord(
     logging.DEBUG,
     __file__,
     0,
-    "GEMS_THEAD SPECIAL_MULTIGAMMALN",
+    "GEMS SPECIAL_MULTIGAMMALN",
     (),
     None,
 )
@@ -471,6 +473,7 @@ def special_multigammaln(self, p):
     # The flaggems pytest asserts the 'GEMS ...' marker in caplog.text; pytest's
     # caplog attaches its handler to the root logger, so only pay the ~0.4us
     # record-handling cost when a root handler can observe the marker.
+    logger.debug("GEMS_THEAD SPECIAL_MULTIGAMMALN")
     if logging.getLogger().handlers:
         _LG.handle(_GEMS_RECORD)
     if p < 1:

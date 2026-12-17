@@ -22,13 +22,24 @@ else:
     from consts import DTYPE_MAP
 
 
-def _case_record(result, default=None):
+def _case_record(result, speedup_source, default=None):
     """Use the same comparison priority and provenance in both report paths."""
     compared = result.get("compared_speedup")
+    native = result.get("speedup")
+    use_compared = compared is not None and (
+        speedup_source == "nv_baseline" or native is None
+    )
+    speedup = compared if use_compared else native
+    source = None
+    if speedup is not None:
+        source = "origin"
+        if use_compared and result.get("base_data_source") != "vendor-native":
+            source = "nv_baseline"
     record = {
         "base": result.get("latency_base", default),
         "gems": result.get("latency", default),
-        "speedup": compared if compared is not None else result.get("speedup", default),
+        "speedup": speedup,
+        "speedup_source": source,
     }
     if compared is not None:
         record["native_speedup"] = result.get("speedup")
@@ -67,7 +78,7 @@ def _unique_parallel_key(details, key, source):
     return candidate
 
 
-def parse_perf_data(op, result_file):
+def parse_perf_data(op, result_file, *, speedup_source="nv_baseline"):
     raw_data = {}
     try:
         with result_file.open("r") as f:
@@ -92,46 +103,21 @@ def parse_perf_data(op, result_file):
 
     bench_res = {}
     records = data.get("details", [])
+    # Preserve the last unlabelled record per dtype, but keep distinct
+    # parallel layouts and partial records with skipped native baselines.
     if not any(item.get("native_baseline_skip_reason") for item in records):
-        totals = {}
-        counts = {}
-        # Preserve the legacy last-record behavior for unlabelled benchmarks.
-        last_legacy = {
+        last = {
             DTYPE_MAP.get(item["dtype"], item["dtype"]): index
             for index, item in enumerate(records)
             if not item.get("benchmark_source")
         }
-        for index, item in enumerate(records):
-            dtype = DTYPE_MAP.get(item["dtype"], item["dtype"])
-            if not item.get("benchmark_source") and last_legacy[dtype] != index:
-                continue
-            dtype_result = bench_res.setdefault(
-                dtype, {"result": "Unknown", "details": {}, "speedup": 0}
-            )
-            for res in item.get("result", []):
-                shape = str(res.get("shape_detail", "Unknown")).replace(" ", "")
-                key = _benchmark_shape_key(
-                    shape, item.get("benchmark_source"), res.get("base_input_strides")
-                )
-                key = _unique_parallel_key(
-                    dtype_result["details"], key, item.get("benchmark_source")
-                )
-                record = _case_record(res, default=0.0)
-                dtype_result["details"][key] = record
-                totals[dtype] = totals.get(dtype, 0.0) + record["speedup"]
-                counts[dtype] = counts.get(dtype, 0) + 1
-            if dtype_result["details"]:
-                dtype_result["result"] = "OK"
-
-        for dtype, count in counts.items():
-            bench_res[dtype]["speedup"] = totals[dtype] / count
-
-        return {
-            "status": result.title(),
-            "data": bench_res,
-            "test_case": data.get("test_case", "Unknown"),
-        }
-
+        records = [
+            item
+            for index, item in enumerate(records)
+            if item.get("benchmark_source")
+            or last[DTYPE_MAP.get(item["dtype"], item["dtype"])] == index
+        ]
+    misses = []
     native_baseline_skip_reasons = []
     speedup_totals = {}
     speedup_counts = {}
@@ -156,27 +142,30 @@ def parse_perf_data(op, result_file):
                 shape, item.get("benchmark_source"), res.get("base_input_strides")
             )
             key = _unique_parallel_key(details, key, item.get("benchmark_source"))
-            record = _case_record(res)
+            record = _case_record(res, speedup_source)
+            miss = record.get("base_miss_reason")
+            if miss and miss not in misses:
+                misses.append(miss)
             details[key] = record
             speedup = record["speedup"]
             if isinstance(speedup, (int, float)):
                 speedup_counts[dtype] = speedup_counts.get(dtype, 0) + 1
                 speedup_totals[dtype] = speedup_totals.get(dtype, 0.0) + speedup
 
-        if details:
-            dtype_result["result"] = "OK"
-
     for dtype, dtype_result in bench_res.items():
+        # Latency-only rows retain their details and the initial Unknown status.
         count = speedup_counts.get(dtype, 0)
-        dtype_result["speedup"] = (
-            speedup_totals.get(dtype, 0.0) / count if count else None
-        )
+        if count:
+            dtype_result["result"] = "OK"
+            dtype_result["speedup"] = speedup_totals[dtype] / count
 
     parsed_result = {
         "status": result.title(),
         "data": bench_res,
         "test_case": data.get("test_case", "Unknown"),
     }
+    if misses:
+        parsed_result["base_miss_reasons"] = misses
     if native_baseline_skip_reasons:
         parsed_result["native_baseline_skip_reason"] = "; ".join(
             native_baseline_skip_reasons

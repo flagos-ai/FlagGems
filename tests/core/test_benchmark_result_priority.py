@@ -80,7 +80,13 @@ def test_result_priority_preserves_matching_provenance(recording, events, winner
         recording["pytest_runtest_logreport"](report(phase, outcome, index))
 
     expected = events[winner][1]
-    assert recording["TEST_RESULTS"]["op"] == {
+    result = recording["TEST_RESULTS"]["op"].copy()
+    assert result.pop("skipped_cases", []) == [
+        {"test_case": f"test-{i}", "phase": phase, "reason": f"reason-{i}"}
+        for i, (phase, outcome) in enumerate(events)
+        if outcome == "skipped"
+    ]
+    assert result == {
         "result": expected,
         "test_case": f"test-{winner}",
         "reason": None if expected == "passed" else f"reason-{winner}",
@@ -96,6 +102,9 @@ def test_operator_results_and_measurements_stay_independent(recording):
 
     assert recording["TEST_RESULTS"]["first"] == {
         "details": [{"latency": 1.0}],
+        "skipped_cases": [
+            {"test_case": "test-2", "phase": "call", "reason": "reason-2"}
+        ],
         "result": "failed",
         "test_case": "test-0",
         "reason": "reason-0",

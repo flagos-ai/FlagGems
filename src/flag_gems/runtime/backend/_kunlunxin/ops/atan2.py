@@ -17,8 +17,11 @@ import logging
 import torch
 import triton
 import triton.language as tl
+from _kunlunxin.utils.bf16_fast_store import bf16_fast_store
 
 from flag_gems.utils import triton_lang_extension as ext
+
+from .atan2_fast import run as _atan2_fast_run
 
 logger = logging.getLogger(__name__)
 
@@ -153,6 +156,14 @@ def atan2_kernel_unmasked(
 
 
 def _launch(x, y, out):
+    # bf16 outputs take the fast f32->bf16 store lowering for this launch only;
+    # see _kunlunxin.utils.bf16_fast_store for why it is scoped rather than set
+    # globally, and for the one-ULP tie-bias difference from the default path.
+    with bf16_fast_store(out.dtype):
+        return _launch_impl(x, y, out)
+
+
+def _launch_impl(x, y, out):
     n_elements = x.numel()
     if n_elements == 0:
         return
@@ -186,11 +197,10 @@ def _launch(x, y, out):
 
 def atan2(input, other):
     logger.debug("GEMS_KUNLUNXIN ATAN2")
-    input = input.contiguous()
-    other = other.contiguous()
-    out = torch.empty_like(input)
-    _launch(input, other, out)
-    return out
+    # The functional atan2 uses the repaired fast path (branch-free polynomial
+    # with exact signs and IEEE special-value handling). atan2_ and atan2_out
+    # keep the in-tree implementation below.
+    return _atan2_fast_run(input, other)
 
 
 def atan2_(input, other):
