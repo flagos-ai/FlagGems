@@ -1281,9 +1281,17 @@ _FULL_CONFIG = (
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("asin_", asin_),
-    ("asinh", asinh),
+    (
+        ("asinh", asinh, None, (f"Autograd{backend_info.dispatch_key}",))
+        if vendor_name == "nvidia"
+        else ("asinh", asinh)
+    ),
     ("asinh.out", asinh_out),
-    ("asinh_", asinh_),
+    (
+        ("asinh_", asinh_, None, (f"Autograd{backend_info.dispatch_key}",))
+        if vendor_name == "nvidia"
+        else ("asinh_", asinh_)
+    ),
     ("atan", atan, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("atan2", atan2, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("atan2.out", atan2_out),
