@@ -50,7 +50,7 @@ def swapdims(self: torch.Tensor, dim0: int, dim1: int) -> torch.Tensor:
             strides[dim0], strides[dim1] = strides[dim1], strides[dim0]
         return torch.as_strided(self, shape, strides)
 
-    logger.debug("GEMS_ENFLAME SWAPDIMS")
+    logger.debug("GEMS_ENFLAME_GCU400 SWAPDIMS")
 
     # Normalize negative dims with aten's convention. A 0D tensor accepts only
     # 0 and -1 (both denote the sole axis), so clamp the accepted range to

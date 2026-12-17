@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 from contextlib import nullcontext
 
 import torch
@@ -28,12 +29,15 @@ from flag_gems.ops.mul import (
     _mul_contiguous_tile,
     _next_power_of_2,
     _prune_contiguous_configs,
+    _widen_fp8,
     mul_broadcast_get_configs,
 )
 from flag_gems.ops.mul import mul_complex_broadcast_func as _mul_complex_broadcast_func
 from flag_gems.ops.mul import mul_kernel
 from flag_gems.runtime import flagtune_enabled, torch_device_fn
 from flag_gems.utils import libentry, libtuner
+
+logger = logging.getLogger(__name__)
 
 
 @libentry()
@@ -78,6 +82,8 @@ def mul_contiguous_kernel(
         mask = offsets < n_elements
         x = tl.load(x_ptr + offsets, mask=mask)
         y = tl.load(y_ptr + offsets, mask=mask)
+        x = _widen_fp8(x, x_ptr.dtype.element_ty)
+        y = _widen_fp8(y, y_ptr.dtype.element_ty)
         out = x & y if IS_BOOL else x * y
         tl.store(output_ptr + offsets, out, mask=mask)
 
@@ -365,11 +371,13 @@ def mul_scalar_kernel(
     # grids, so only the final partial tile requires a mask.
     if EVEN_SIZE:
         x = tl.load(x_ptr + offsets)
+        x = _widen_fp8(x, x_ptr.dtype.element_ty)
         value = x & scalar if IS_BOOL else x * scalar
         tl.store(output_ptr + offsets, value)
     else:
         mask = offsets < n_elements
         x = tl.load(x_ptr + offsets, mask=mask)
+        x = _widen_fp8(x, x_ptr.dtype.element_ty)
         value = x & scalar if IS_BOOL else x * scalar
         tl.store(output_ptr + offsets, value, mask=mask)
 
@@ -435,6 +443,8 @@ def mul_broadcast_2d_kernel(
     col = offsets - row * n_cols
     a = tl.load(a_ptr + row * a_s0 + col * a_s1, mask=mask)
     b = tl.load(b_ptr + row * b_s0 + col * b_s1, mask=mask)
+    a = _widen_fp8(a, a_ptr.dtype.element_ty)
+    b = _widen_fp8(b, b_ptr.dtype.element_ty)
     value = a & b if IS_BOOL else a * b
     tl.store(out_ptr + row * out_s0 + col * out_s1, value, mask=mask)
 
@@ -734,6 +744,7 @@ _REAL_LAUNCHERS = (
 
 
 def mul(A, B, *, out=None):
+    logger.debug("GEMS_HYGON MUL")
     return _mul(
         A,
         B,
@@ -745,6 +756,7 @@ def mul(A, B, *, out=None):
 
 
 def mul_(A, B):
+    logger.debug("GEMS_HYGON MUL_")
     return _mul_(
         A,
         B,

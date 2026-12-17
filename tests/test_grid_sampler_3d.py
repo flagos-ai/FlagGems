@@ -16,14 +16,8 @@ GRID_SAMPLER_3D_SHAPES = [
 
 
 def _reference_inputs(inp, grid, upcast):
-    """Reference inputs for the eager grid_sampler_3d.
-
-    On Kunlunxin the native grid_sampler_3d is not implemented for on-device
-    fp32 inputs (and crashes on extreme grid coordinates), so evaluate the
-    reference on CPU where the eager op is exact. Elsewhere keep the on-device
-    fp64 upcast of the inputs.
-    """
-    if flag_gems.vendor_name == "kunlunxin":
+    """Use CPU references where the native device implementation can crash."""
+    if flag_gems.vendor_name in ("ascend", "kunlunxin"):
         refs = (inp.cpu(), grid.cpu())
         if upcast:
             refs = tuple(r.double() for r in refs)

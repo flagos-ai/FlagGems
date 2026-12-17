@@ -41,6 +41,8 @@ import torch
 import triton
 import triton.language as tl
 
+import flag_gems
+
 logger = logging.getLogger(__name__)
 
 _BLOCK_FILL = 4096
@@ -255,6 +257,12 @@ def _fill_with_diagonal(out, src, n, m, base, sstride):
     (only for very small ``m``), in which case the caller falls back to the
     separate scatter launch.
     """
+    if flag_gems.vendor_name == "ascend":
+        # The fused kernel relies on tl.debug_barrier() ordering the zero
+        # store before the diagonal store inside one program. Ascend does not
+        # honour that ordering, leaving a large fraction of the diagonal at
+        # zero; the separate fill + scatter launches are race-free.
+        return False
     stride = m + 1
     if (m + 1 + _BLOCK_FILL) // stride + 1 > _BLOCK_DIAG:
         return False
