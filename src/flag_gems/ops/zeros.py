@@ -99,6 +99,8 @@ def zero_(x: torch.Tensor) -> torch.Tensor:
         _fill_scalar_(x, 0)
         return x
     N = x.numel()
+    if N == 0:
+        return x
     with torch_device_fn.device(x.device):
         zeros_kernel[_zeros_grid(N)](x, N, BLOCK_SIZE=_BLOCK_SIZE)
     return x
