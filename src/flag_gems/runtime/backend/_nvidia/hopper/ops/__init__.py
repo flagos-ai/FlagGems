@@ -19,17 +19,17 @@ from .flash_attention_backward import flash_attention_backward  # noqa: F401
 
 if triton.__version__ >= "3.4":
     from .bmm_w8a8 import bmm_w8a8  # noqa: F401
+    from .fill import fill_scalar_  # noqa: F401
     from .fill import (
         fill_scalar,
-        fill_scalar_,  # noqa: F401
         fill_scalar_out,
         fill_tensor,
         fill_tensor_,
         fill_tensor_out,
     )
     from .grouped_gemm_w8a8_fp8 import grouped_gemm_w8a8_fp8  # noqa: F401
+    from .max_pool3d_backward import max_pool3d  # noqa: F401
     from .max_pool3d_backward import (
-        max_pool3d,  # noqa: F401
         max_pool3d_backward,
         max_pool3d_with_indices_backward,
     )
