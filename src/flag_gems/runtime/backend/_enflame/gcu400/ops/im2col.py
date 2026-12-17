@@ -184,7 +184,7 @@ def im2col_backward(
     ``im2col`` (unfold) is linear in the input, so its adjoint is ``col2im``
     (fold) with the same kernel/dilation/padding/stride parameters.
     """
-    logger.debug("GEMS_ENFLAME IM2COL_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 IM2COL_BACKWARD")
     kH, kW = _parse_2tuple(kernel_size, "kernel_size")
     dH, dW = _parse_2tuple(dilation, "dilation")
     pH, pW = _parse_2tuple(padding, "padding")
@@ -242,7 +242,7 @@ class Im2colFunction(torch.autograd.Function):
 
 
 def im2col(input, kernel_size, dilation=1, padding=0, stride=1):
-    logger.debug("GEMS_ENFLAME IM2COL")
+    logger.debug("GEMS_ENFLAME_GCU400 IM2COL")
     return Im2colFunction.apply(input, kernel_size, dilation, padding, stride)
 
 

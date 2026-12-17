@@ -1025,10 +1025,16 @@ def _attn_bwd_dkdv(
         do = tl.load(
             do_ptrs, mask=offs_m_mask[:, None] & hd_mask[None, :], other=0.0
         )  # (BLOCK_M1, BLOCK_DMODEL)
+        # Fully masked q tiles can still load NaN instead of other=0.0; zero them so 0*NaN does not poison dV.
+        do = tl.where(offs_m_mask[:, None] & hd_mask[None, :], do, 0.0)
         # do = tl.load(do_ptrs, mask=offs_m_mask[:, None], other=0.0) # (BLOCK_M1, BLOCK_DMODEL)
 
         # Compute dV.
-        dv += tl.dot(pT, do.to(tl.float32))  # (BLOCK_N1, BLOCK_DMODEL)
+        # GCU fp32 tl.dot miscomputes this dot; a hi+lo 16-bit pair restores fp32-level precision.
+        pT_hi = pT.to(do.dtype)
+        pT_lo = (pT - pT_hi.to(tl.float32)).to(do.dtype)
+        dv += tl.dot(pT_hi, do)  # (BLOCK_N1, BLOCK_DMODEL)
+        dv += tl.dot(pT_lo, do)
         # D (= delta) is pre-divided by ds_scale.
         Di = tl.load(D + offs_m, mask=offs_m_mask, other=0.0)  # (BLOCK_M1, )
 
@@ -1111,10 +1117,11 @@ def _attn_bwd_dq(
         dp = tl.dot(do, vT).to(tl.float32)
         ds = p * (dp - Di[:, None])
         ds = tl.where(mask, ds, 0.0)
-        # Compute dQ.
-        # The dot product here is fp32 (same as dv): rounding dS to fp16 would add a 2^-11
-        # quantization error, and after a long-sequence accumulation the near-zero dq elements hit atol.
-        dq += tl.dot(ds, tl.trans(kT).to(tl.float32))
+        # GCU fp32 tl.dot miscomputes this dot; a hi+lo 16-bit pair restores fp32-level precision.
+        ds_hi = ds.to(kT.dtype)
+        ds_lo = (ds - ds_hi.to(tl.float32)).to(kT.dtype)
+        dq += tl.dot(ds_hi, tl.trans(kT))
+        dq += tl.dot(ds_lo, tl.trans(kT))
         # Increment pointers.
         curr_n += step_n
     return dq
@@ -1483,7 +1490,7 @@ def scaled_dot_product_attention_forward(
     ``LSE * ln2`` launch; the generic path falls back to an in-place host-side
     rescale so the returned value is identical either way.
     """
-    logger.debug("GEMS_ENFLAME SCALED_DOT_PRODUCT_ATTENTION_FORWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 SCALED_DOT_PRODUCT_ATTENTION_FORWARD")
     # shape constraints
     HEAD_DIM_Q, HEAD_DIM_K = query.shape[-1], key.shape[-1]
     # when v is in float8_e5m2 it is transposed.
@@ -1722,7 +1729,7 @@ def scaled_dot_product_attention_backward(
     scale=None,
     enable_gqa=False,
 ):
-    logger.debug("GEMS_ENFLAME SCALED_DOT_PRODUCT_ATTENTION_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 SCALED_DOT_PRODUCT_ATTENTION_BACKWARD")
     # shape constraints
     HEAD_DIM_Q, HEAD_DIM_K = query.shape[-1], key.shape[-1]
     # when v is in float8_e5m2 it is transposed.
@@ -1936,7 +1943,7 @@ def scaled_dot_product_attention(
     scale=None,
     enable_gqa=False,
 ):
-    logger.debug("GEMS_ENFLAME SCALED_DOT_PRODUCT_ATTENTION")
+    logger.debug("GEMS_ENFLAME_GCU400 SCALED_DOT_PRODUCT_ATTENTION")
     return ScaleDotProductAttention.apply(
         query,
         key,
@@ -2028,7 +2035,7 @@ def flash_attention_forward(
     alibi_slopes=None,
     disable_splitkv=False,
 ):
-    logger.debug("GEMS_ENFLAME FLASH_ATTENTION_FORWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 FLASH_ATTENTION_FORWARD")
     assert (
         cumulative_sequence_length_q is None and cumulative_sequence_length_k is None
     ), "varlen is not supported yet."
@@ -2363,7 +2370,7 @@ def flash_attn_varlen_func(
     if num_splits > 0:
         raise RuntimeError("num_splits > 0 is not implemented in GEMS.")
     if use_c_extension:
-        logger.debug("GEMS_ENFLAME FLASH_ATTN_VARLEN_FUNC")
+        logger.debug("GEMS_ENFLAME_GCU400 FLASH_ATTN_VARLEN_FUNC")
         with torch_device_fn.device(q.device):
             out_cpp, softmax_lse = torch.ops.flag_gems.flash_attn_varlen_func(
                 q,
@@ -2399,7 +2406,7 @@ def flash_attn_varlen_func(
             )
         return (out_cpp, softmax_lse) if return_softmax_lse else out_cpp
     else:
-        logger.debug("GEMS_ENFLAME FLASH_ATTN_VARLEN_FUNC")
+        logger.debug("GEMS_ENFLAME_GCU400 FLASH_ATTN_VARLEN_FUNC")
         assert (
             cu_seqlens_k is not None or seqused_k is not None
         ), "cu_seqlens_k or seqused_k must be provided"
@@ -2501,7 +2508,7 @@ def flash_attn_varlen_opt_func(
     if num_splits > 0:
         raise RuntimeError("num_splits > 0 is not implemented in GEMS.")
     if use_c_extension:
-        logger.debug("GEMS_ENFLAME FLASH_ATTN_VARLEN_OPT_FUNC(C EXTENSION)")
+        logger.debug("GEMS_ENFLAME_GCU400 FLASH_ATTN_VARLEN_OPT_FUNC(C EXTENSION)")
         with torch_device_fn.device(q.device):
             out_cpp, softmax_lse = torch.ops.flag_gems.flash_attn_varlen_func(
                 q,
@@ -2536,7 +2543,7 @@ def flash_attn_varlen_opt_func(
                 fa_version,
             )
         return (out_cpp, softmax_lse) if return_softmax_lse else out_cpp
-    logger.debug("GEMS_ENFLAME FLASH_ATTN_VARLEN_OPT_FUNC")
+    logger.debug("GEMS_ENFLAME_GCU400 FLASH_ATTN_VARLEN_OPT_FUNC")
     assert (
         cu_seqlens_k is not None or seqused_k is not None
     ), "cu_seqlens_k or seqused_k must be provided"

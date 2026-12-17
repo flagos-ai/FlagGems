@@ -977,6 +977,7 @@ def instance_norm(
     Returns:
         output tensor of shape :math:`(N, C, *)`
     """
+    logger.debug("GEMS_ENFLAME_GCU400 INSTANCE_NORM")
 
     return InstanceNorm.apply(
         input, weight, bias, running_mean, running_var, use_input_stats, momentum, eps

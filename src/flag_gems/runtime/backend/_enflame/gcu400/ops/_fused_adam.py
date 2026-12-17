@@ -130,7 +130,7 @@ def _fused_adam_(
     found_inf=None,
 ):
     """Update parameters, optimizer moments, and AMP gradients in place."""
-    logger.debug("GEMS_ENFLAME FUSED_ADAM_")
+    logger.debug("GEMS_ENFLAME_GCU400 FUSED_ADAM_")
 
     # Adam optimizer state must be float32
     for p in self:
@@ -208,7 +208,7 @@ def _fused_adam(
     found_inf=None,
 ):
     """Return updated copies of the mutable inputs to fused Adam."""
-    logger.debug("GEMS_ENFLAME FUSED_ADAM")
+    logger.debug("GEMS_ENFLAME_GCU400 FUSED_ADAM")
     outputs = tuple(
         [clone(tensor) for tensor in tensors]
         for tensors in (params, grads, exp_avgs, exp_avg_sqs, max_exp_avg_sqs)
