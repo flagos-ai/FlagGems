@@ -180,6 +180,24 @@ def digamma_backward_kernel(
     tl.store(o_ptr + offsets, grad_input, mask=mask)
 
 
+class DigammaFunction(torch.autograd.Function):
+    """``digamma`` forward paired with this backend's trigamma backward."""
+
+    @staticmethod
+    def forward(ctx, x):
+        from .digamma import digamma_func
+
+        ctx.save_for_backward(x)
+        return digamma_func(x)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (x,) = ctx.saved_tensors
+        if not ctx.needs_input_grad[0]:
+            return None
+        return digamma_backward(grad_output, x)
+
+
 def digamma_backward(grad_output: torch.Tensor, x: torch.Tensor):
     """``grad_output * polygamma(1, x)`` for the first-order digamma gradient."""
     logger.debug("GEMS_KUNLUNXIN DIGAMMA_BACKWARD")
