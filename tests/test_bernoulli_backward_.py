@@ -58,8 +58,8 @@ def check_unary(name, dtype, shape, strided, expanded_grad):
     actual = torch.autograd.grad(actual_out, root, grad)[0]
     expected = torch.autograd.grad(expected_out, ref_root, grad)[0]
     utils.gems_assert_close(actual, utils.to_reference(expected), dtype, equal_nan=True)
-    torch.testing.assert_close(actual, torch.zeros_like(actual), atol=0, rtol=0)
-    torch.testing.assert_close(root.detach(), before, atol=0, rtol=0)
+    utils.gems_assert_equal(actual, utils.to_reference(torch.zeros_like(actual)))
+    utils.gems_assert_equal(root.detach(), utils.to_reference(before))
 
 
 OPERATORS = ["bernoulli_"]
@@ -87,18 +87,15 @@ def test_backward_real_dispatch(name):
     reference = call(lambda x: unary_reference(name, x), refs)
     grad = torch.randn_like(reference)
     expected = torch.autograd.grad(reference, refs, grad)
-    lib = torch.library.Library("aten", "IMPL")
-    try:
+    with torch.library._scoped_library("aten", "IMPL") as lib:
         flag_gems.only_enable(lib=lib, include=[name])
         target = getattr(torch.ops.aten, name)
         out = call(target, inputs)
         assert out.grad_fn is not None
         assert not type(out.grad_fn).__name__.endswith("Backward0")
         actual = torch.autograd.grad(out, inputs, grad)
-    finally:
-        lib._destroy()
     for got, want in zip(actual, expected):
-        torch.testing.assert_close(got, want, atol=1e-05, rtol=0.0001)
+        utils.gems_assert_close(got, utils.to_reference(want), got.dtype)
 
 
 class RecordCompute(TorchDispatchMode):
@@ -147,14 +144,11 @@ def test_backward_uses_gems_compute(name):
 def test_bernoulli_tensor_real_dispatch():
     x = torch.ones(7, device=flag_gems.device, requires_grad=True)
     p = torch.full((7,), 0.5, device=flag_gems.device, requires_grad=True)
-    lib = torch.library.Library("aten", "IMPL")
-    try:
+    with torch.library._scoped_library("aten", "IMPL") as lib:
         flag_gems.only_enable(lib=lib, include=["bernoulli_"])
         out = torch.ops.aten.bernoulli_.Tensor(x.clone(), p)
         assert type(out.grad_fn).__name__ == "BernoulliTensorFunctionBackward"
         gx, gp = torch.autograd.grad(out, (x, p), torch.ones_like(out))
-    finally:
-        lib._destroy()
     assert torch.count_nonzero(gx) == 0
     assert torch.count_nonzero(gp) == 0
 
@@ -176,7 +170,7 @@ def test_bernoulli_backward__leaf_error_preserves_input():
     before = x.detach().clone()
     with pytest.raises(RuntimeError, match="leaf"):
         flag_gems.bernoulli_(x)
-    torch.testing.assert_close(x.detach(), before, atol=0, rtol=0)
+    utils.gems_assert_equal(x.detach(), utils.to_reference(before))
 
 
 @pytest.mark.bernoulli_backward_
@@ -198,7 +192,7 @@ def test_bernoulli_backward_tensor_probability(dtype, p_requires_grad):
     actual_grads = torch.autograd.grad(out, inputs, grad)
     expected_grads = torch.autograd.grad(expected, refs, grad)
     for actual, reference in zip(actual_grads, expected_grads):
-        torch.testing.assert_close(actual, reference, atol=0, rtol=0)
+        utils.gems_assert_equal(actual, utils.to_reference(reference))
     assert torch.all((out == 0) | (out == 1))
 
 
@@ -212,9 +206,9 @@ def test_bernoulli_backward_strided_storage():
     output = flag_gems.bernoulli_(view)
     mask = torch.ones(40, device=leaf.device, dtype=torch.bool)
     mask[1::3] = False
-    torch.testing.assert_close(storage[mask], before[mask], atol=0, rtol=0)
+    utils.gems_assert_equal(storage[mask], utils.to_reference(before[mask]))
     actual = torch.autograd.grad(output, leaf, torch.ones_like(output))[0]
-    torch.testing.assert_close(actual, torch.zeros_like(leaf), atol=0, rtol=0)
+    utils.gems_assert_equal(actual, utils.to_reference(torch.zeros_like(leaf)))
 
 
 NAMES = [
@@ -237,12 +231,12 @@ def test_zero_backward_results_are_independent(name, dtype, shape):
     first = torch.autograd.grad(
         output, leaf, torch.ones_like(output), retain_graph=True
     )[0]
-    torch.testing.assert_close(first, torch.zeros_like(first), atol=0, rtol=0)
+    utils.gems_assert_equal(first, utils.to_reference(torch.zeros_like(first)))
     assert first.is_contiguous()
     first.add_(7)
     incoming = torch.full_like(output, float("nan"))
     second = torch.autograd.grad(output, leaf, incoming)[0]
-    torch.testing.assert_close(second, torch.zeros_like(second), atol=0, rtol=0)
+    utils.gems_assert_equal(second, utils.to_reference(torch.zeros_like(second)))
 
 
 @pytest.mark.parametrize("name", NAMES)
@@ -254,7 +248,7 @@ def test_zero_backward_accumulates_into_existing_leaf_grad(name, dtype):
     leaf.grad = torch.ones_like(leaf)
     before = leaf.grad.clone()
     apply(name, leaf).sum().backward()
-    torch.testing.assert_close(leaf.grad, before, atol=0, rtol=0)
+    utils.gems_assert_equal(leaf.grad, utils.to_reference(before))
 
 
 @pytest.mark.parametrize("name", NAMES)
@@ -289,7 +283,7 @@ def test_zero_backward_cached_launch_uses_forward_stream(name, dtype, monkeypatc
     assert torch.cuda.current_stream() == caller
     stream.synchronize()
     assert launches and all((raw == stream.cuda_stream for (_, raw) in launches))
-    torch.testing.assert_close(actual, torch.zeros_like(actual), atol=0, rtol=0)
+    utils.gems_assert_equal(actual, utils.to_reference(torch.zeros_like(actual)))
 
 
 @pytest.mark.bernoulli_tensor_backward_
@@ -455,7 +449,7 @@ def test_zero_backward_active_backend_stream(dtype, monkeypatch):
     assert torch_device_fn.current_stream() == caller
     stream.synchronize()
     assert launches and all(raw == expected for raw in launches)
-    torch.testing.assert_close(actual, torch.zeros_like(actual), atol=0, rtol=0)
+    utils.gems_assert_equal(actual, utils.to_reference(torch.zeros_like(actual)))
 
 
 @pytest.mark.bernoulli_tensor_backward_
