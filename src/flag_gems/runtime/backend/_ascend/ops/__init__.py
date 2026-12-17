@@ -368,6 +368,7 @@ from .linspace import linspace
 from .log1p import log1p
 from .log2 import log2
 from .log2_ import log2_
+from .log2_backward import log2_backward
 from .log10_out import log10_out
 from .log_ import log_
 from .log_normal import log_normal
@@ -950,6 +951,7 @@ __all__ = [
     "log1p",
     "log2",
     "log2_",
+    "log2_backward",
     "log_",
     "log_normal",
     "log_sigmoid_backward",
