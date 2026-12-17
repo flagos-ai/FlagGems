@@ -118,7 +118,7 @@ def moveaxis(self: torch.Tensor, source, destination) -> torch.Tensor:
     storage with the input. It is implemented as a zero-copy view via
     :func:`torch.as_strided`, matching the semantics of ``aten::moveaxis.int``
     / ``aten::moveaxis.intlist`` (``Tensor(a) -> Tensor(a)``).
-    logger.debug("GEMS_ENFLAME MOVEAXIS")
+    logger.debug("GEMS_ENFLAME_GCU400 MOVEAXIS")
 
     GCU hot path: ``moveaxis`` never launches a kernel, so the operator cost
     is pure host time. The two dominant call patterns -- plain-int operands

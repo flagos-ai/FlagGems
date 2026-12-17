@@ -246,6 +246,19 @@ gelu_backward:
     - [64, 512, 512]
     - [256, 1024, 1024]
 
+block_diag_backward:
+  shapes:
+  - - 1
+    - 1
+  - - 32
+    - 16
+  - - 256
+    - 128
+  - - 1024
+    - 512
+  shape_desc: backward input shape
+
+
 erfinv_backward:
   # The default 1 GiB-element case makes the eager `torch.erfinv` autograd
   # reference peak at ~32 GiB on fp32 (the autograd chain materialises
@@ -1023,6 +1036,17 @@ embedding_spmdm_grad_weighted:
     - [131072, 64, 2048, 16]
   shape_desc: "V, D, B, S"
 
+poisson_backward:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: Frozen backward30 pointwise input shape
+
 # [N, C, H, W]
 UpsampleBenchmark:
   shapes:
@@ -1488,6 +1512,18 @@ glu:
     - [4, 8, 3072, 128]
     - [4, 8, 4096, 128]
 
+select_scatter_backward:
+  shapes:
+  - - 4
+    - 16
+  - - 16
+    - 32
+  - - 64
+    - 64
+  - - 128
+    - 128
+  shape_desc: Fixed accepted backward input shape
+
 index:
   shapes:
     - [[268435456], [[65536]]]
@@ -1809,6 +1845,20 @@ batch_norm_elemt:
     - [128, 256, 32, 32]
     - [4, 32, 8, 8, 8]
   shape_desc: "N, C, *spatial"
+
+# FP8 BMM consumes four dimensions; the generic Benchmark shapes do not.
+bmm_w8a8_fp8:
+  shapes:
+    - [2, 16, 32, 64]
+    - [4, 64, 64, 128]
+    - [2, 128, 128, 256]
+    - [4, 256, 256, 512]
+    - [8, 512, 512, 1024]
+    - [8, 1024, 1024, 2048]
+    - [8, 2048, 2048, 4096]
+    - [4, 4096, 4096, 16384]
+    - [8, 4096, 4096, 16384]
+  shape_desc: "B, M, N, K"
 
 bmm_w8a8:
   shapes:

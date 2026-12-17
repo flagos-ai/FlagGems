@@ -242,7 +242,7 @@ def hardtanh(A, min_val=-1.0, max_val=1.0):
 
 
 def hardtanh_out(A, min_val=-1.0, max_val=1.0, *, out=None):
-    logger.debug("GEMS_ENFLAME HARDTANH_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 HARDTANH_OUT")
     if out is None:
         return hardtanh(A, min_val, max_val)
     if not isinstance(A, torch.Tensor) or not isinstance(out, torch.Tensor):

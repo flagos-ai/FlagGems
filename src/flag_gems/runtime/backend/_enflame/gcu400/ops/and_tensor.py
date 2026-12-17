@@ -25,9 +25,9 @@ from flag_gems.utils import libentry
 # The fallback import is relative on purpose: an absolute
 # ``flag_gems.ops.bitwise_and`` import would bind to the generic pointwise
 # implementation and bypass the enflame-local flat ladder (ilshift / or_tensor
-# precedent).  The log prefix stays ``GEMS_ENFLAME`` because the arch package
+# precedent).  The log prefix stays ``GEMS_ENFLAME_GCU400`` because the arch package
 # is imported under its short top-level name (``gcu400.ops...``), so
-# tests/accuracy_utils.gems_log_prefix derives ``GEMS_ENFLAME`` here.
+# tests/accuracy_utils.gems_log_prefix derives ``GEMS_ENFLAME_GCU400`` here.
 from .bitwise_and import bitwise_and_tensor
 
 logger = logging.getLogger(__name__)
