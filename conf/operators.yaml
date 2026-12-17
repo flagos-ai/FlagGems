@@ -6897,9 +6897,11 @@ ops:
     (ratio @ x2)[i, d] (and the transposed form for grad_x2), where ratio =
     grad / dist with zero-distance pairs contributing zero. The distance
     matrix is rebuilt with the same padded-GEMM structure ATen uses
-    (x1_ = [-2*x1 | sq1 | 1], x2_ = [x2 | 1 | sq2], one K = D + 2 matmul with
-    RNE-TF32-rounded operands for the large branch, direct difference
-    accumulation for the small branch).'
+    (x1_ = [-2*x1 | sq1 | 1], x2_ = [x2 | 1 | sq2], one K = D + 2 matmul).
+    Explicit entry point only: this PR adds no ATen bridge, so
+    torch._euclidean_dist(...).backward() keeps using ATen''s native
+    EuclideanDistBackward0 and the helper is reachable by direct call
+    (flag_gems.euclidean_dist_backward), like deg2rad_backward.'
   for:
   - euclidean_dist_backward
   labels:

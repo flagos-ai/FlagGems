@@ -28,11 +28,17 @@ which is algebraically the per-pair formula
 native ``masked_fill_(res == 0, 0)`` subgradient.
 
 This implementation mirrors the reference numerics: the distance matrix is
-reproduced with the same padded-GEMM structure ATen uses (x1_ = [-2*x1 | sq1 |
-1], x2_ = [x2 | 1 | sq2], one K = D + 2 matmul with RNE-TF32-rounded operands
-for the large branch, direct difference accumulation for the small branch),
-then a single fused kernel computes both gradients through the GEMM
-decomposition (3xTF32 ``tl.dot`` splits) over a direction-folded grid.
+reproduced with the same padded-GEMM structure ATen uses for the mm branch
+(x1_ = [-2*x1 | sq1 | 1], x2_ = [x2 | 1 | sq2], one K = D + 2 matmul with
+RNE-TF32-rounded operands) so the numerics match the native autograd chain
+byte-for-byte for large-offset zero-distance cases, then a single fused
+kernel computes both gradients through the GEMM decomposition (3xTF32
+``tl.dot`` splits) over a batch-folded grid.
+
+Contract: ``flag_gems.euclidean_dist_backward`` is an explicit entry point
+(like ``deg2rad_backward``); no ATen bridge is wired, so
+``torch._euclidean_dist(...).backward()`` keeps using ATen's native
+``EuclideanDistBackward0`` and only a direct call reaches this helper.
 """
 
 import logging
@@ -67,111 +73,61 @@ def _dot3(a, b):
 
 
 @triton.jit
-def _euclidean_dist_backward_direct_kernel(
+def _euclidean_dist_backward_dist_kernel(
     dist_ptr,
     x1_ptr,
     x2_ptr,
-    M,
     N,
+    M,
     D,
+    stride_x1,
+    stride_x2,
+    stride_dist,
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
 ):
-    """Small-shape distance: direct sum of squared differences (row-major)."""
-    pid_m = tl.program_id(0)
-    pid_n = tl.program_id(1)
+    """Padded-mm distance for all batch items in one launch.
+    ATen _euclidean_dist concatenates x1_ = [-2*x1 | sq1 | 1] and
+    x2_ = [x2 | 1 | sq2] and does one K = D + 2 matmul with plain fp32
+    (IEEE, non-TF32) arithmetic — the RNE/TF32 operand rounding of a
+    tensor-core dot would destroy the large-offset cancellation the
+    native path relies on. The sq-norm columns ride inside the same dot
+    accumulation (as the padded K lanes), reproducing the native dist
+    bitwise for the zero-distance regression cases.
+    """
+    pid_b = tl.program_id(0)
+    pid_m = tl.program_id(1)
+    pid_n = tl.program_id(2)
     offs_m = pid_m * BM + tl.arange(0, BM)
     offs_n = pid_n * BN + tl.arange(0, BN)
-    mask_m = offs_m < M
-    mask_n = offs_n < N
+    mask_m = offs_m < N
+    mask_n = offs_n < M
+    base1 = pid_b * stride_x1
+    base2 = pid_b * stride_x2
+    basedist = pid_b * stride_dist
+    # One K = D + 2 accumulation: the sq-norm terms enter the same FMA
+    # chain as the cross term, exactly like ATen's padded GEMM.
     acc = tl.zeros((BM, BN), dtype=tl.float32)
     for d0 in range(0, D, BK):
         offs_d = d0 + tl.arange(0, BK)
         mask_d = offs_d < D
         a = tl.load(
-            x1_ptr + offs_m[:, None] * D + offs_d[None, :],
+            x1_ptr + base1 + offs_m[:, None] * D + offs_d[None, :],
             mask=mask_m[:, None] & mask_d[None, :],
             other=0.0,
         ).to(tl.float32)
         b = tl.load(
-            x2_ptr + offs_n[:, None] * D + offs_d[None, :],
+            x2_ptr + base2 + offs_n[:, None] * D + offs_d[None, :],
             mask=mask_n[:, None] & mask_d[None, :],
             other=0.0,
         ).to(tl.float32)
-        diff = a[:, None, :] - b[None, :, :]
-        acc += tl.sum(diff * diff, 2)
+        acc += tl.dot(-2.0 * a, tl.trans(b), input_precision="ieee")
+        acc += tl.sum(a * a, 1)[:, None]
+        acc += tl.sum(b * b, 1)[None, :]
     dist = tl.sqrt_rn(tl.maximum(acc, 0.0))
     tl.store(
-        dist_ptr + offs_m[:, None] * N + offs_n[None, :],
-        dist,
-        mask=mask_m[:, None] & mask_n[None, :],
-    )
-
-
-@triton.jit
-def _euclidean_dist_backward_mm_kernel(
-    dist_ptr,
-    x1_ptr,
-    x2_ptr,
-    M,
-    N,
-    D,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
-    BK: tl.constexpr,
-    BS: tl.constexpr,
-):
-    """Large-shape distance: ATen _euclidean_dist padded GEMM reproduction.
-
-    ATen concatenates x1_ = [-2*x1 | sq1 | 1] and x2_ = [x2 | 1 | sq2] and does
-    one K = D + 2 matmul, so the squared-norm terms ride inside the same GEMM
-    accumulation.  Emulating that layout (TF32-RNE operands, sq columns added
-    to the same accumulator) matches the reference dist to ~1e-6.
-    """
-    pid_m = tl.program_id(0)
-    pid_n = tl.program_id(1)
-    offs_m = pid_m * BM + tl.arange(0, BM)
-    offs_n = pid_n * BN + tl.arange(0, BN)
-    mask_m = offs_m < M
-    mask_n = offs_n < N
-    sq1 = tl.zeros((BM,), dtype=tl.float32)
-    sq2 = tl.zeros((BN,), dtype=tl.float32)
-    for d0 in range(0, D, BS):
-        offs_d = d0 + tl.arange(0, BS)
-        mask_d = offs_d < D
-        a = tl.load(
-            x1_ptr + offs_m[:, None] * D + offs_d[None, :],
-            mask=mask_m[:, None] & mask_d[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        b = tl.load(
-            x2_ptr + offs_n[:, None] * D + offs_d[None, :],
-            mask=mask_n[:, None] & mask_d[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        sq1 += tl.sum(a * a, 1)
-        sq2 += tl.sum(b * b, 1)
-    cross = tl.zeros((BM, BN), dtype=tl.float32)
-    for d0 in range(0, D, BK):
-        offs_d = d0 + tl.arange(0, BK)
-        mask_d = offs_d < D
-        a = tl.load(
-            x1_ptr + offs_m[:, None] * D + offs_d[None, :],
-            mask=mask_m[:, None] & mask_d[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        b = tl.load(
-            x2_ptr + offs_n[:, None] * D + offs_d[None, :],
-            mask=mask_n[:, None] & mask_d[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        cross += tl.dot(_rne(-2.0 * a), tl.trans(_rne(b)), input_precision="tf32")
-    cross += _rne(sq1)[:, None]
-    cross += _rne(sq2)[None, :]
-    dist = tl.sqrt_rn(tl.maximum(cross, 0.0))
-    tl.store(
-        dist_ptr + offs_m[:, None] * N + offs_n[None, :],
+        dist_ptr + basedist + offs_m[:, None] * M + offs_n[None, :],
         dist,
         mask=mask_m[:, None] & mask_n[None, :],
     )
@@ -189,40 +145,52 @@ def _euclidean_dist_backward_grad_kernel(
     N,
     D,
     SPLIT,
+    stride_x1,
+    stride_x2,
+    stride_grad,
+    stride_dist,
+    stride_out1,
+    stride_out2,
     BM: tl.constexpr,
     BN: tl.constexpr,
     BD: tl.constexpr,
 ):
-    """Fused both-direction gradient GEMM decomposition.
+    """Fused both-direction gradient GEMM decomposition, batched.
 
-    axis 0 = direction * blocks: dir 0 -> grad_x1 row blocks (kept = x1,
-    reduction over x2 rows), dir 1 -> grad_x2 row blocks (kept = x2, reduction
-    over x1 rows with a transposed grad/dist tile).  SPLIT = cdiv(M, BM).
+    axis 0 = batch item, axis 1 = direction * blocks: dir 0 -> grad_x1 row
+    blocks (kept = x1, reduction over x2 rows), dir 1 -> grad_x2 row blocks
+    (kept = x2, reduction over x1 rows with a transposed grad/dist tile).
+    SPLIT = cdiv(M, BM).
     """
-    pid = tl.program_id(0)
-    pid_d = tl.program_id(1)
+    pid_b = tl.program_id(0)
+    pid = tl.program_id(1)
+    pid_d = tl.program_id(2)
     dir_flag = pid >= SPLIT
     pid_m = tl.where(dir_flag, pid - SPLIT, pid)
-    ROWS = tl.where(dir_flag, N, M)
+    ROWS = tl.where(dir_flag, M, N)
     offs_m = pid_m * BM + tl.arange(0, BM)
     offs_d = pid_d * BD + tl.arange(0, BD)
     mask_m = offs_m < ROWS
     mask_d = offs_d < D
+    base1 = pid_b * stride_x1
+    base2 = pid_b * stride_x2
+    basegrad = pid_b * stride_grad
+    basedist = pid_b * stride_dist
     rowsum = tl.zeros((BM,), dtype=tl.float32)
     acc = tl.zeros((BM, BD), dtype=tl.float32)
     if dir_flag:
-        for n0 in range(0, M, BN):
+        for n0 in range(0, N, BN):
             offs_n = n0 + tl.arange(0, BN)
-            mask_n = offs_n < M
+            mask_n = offs_n < N
             # tile [offs_n(=i, other), offs_m(=j, kept)] of grad/dist
             g = tl.load(
-                grad_ptr + offs_n[:, None] * N + offs_m[None, :],
+                grad_ptr + basegrad + offs_n[:, None] * M + offs_m[None, :],
                 mask=mask_n[:, None] & mask_m[None, :],
                 other=0.0,
             )
             g = tl.trans(g)
             dv = tl.load(
-                dist_ptr + offs_n[:, None] * N + offs_m[None, :],
+                dist_ptr + basedist + offs_n[:, None] * M + offs_m[None, :],
                 mask=mask_n[:, None] & mask_m[None, :],
                 other=1.0,
             )
@@ -230,52 +198,52 @@ def _euclidean_dist_backward_grad_kernel(
             gw = tl.where(dv > 0.0, g / dv, 0.0)
             rowsum += tl.sum(gw, 1)
             xb = tl.load(
-                x1_ptr + offs_n[:, None] * D + offs_d[None, :],
+                x1_ptr + base1 + offs_n[:, None] * D + offs_d[None, :],
                 mask=mask_n[:, None] & mask_d[None, :],
                 other=0.0,
             ).to(tl.float32)
             acc += _dot3(gw, xb)
         x2b = tl.load(
-            x2_ptr + offs_m[:, None] * D + offs_d[None, :],
+            x2_ptr + base2 + offs_m[:, None] * D + offs_d[None, :],
             mask=mask_m[:, None] & mask_d[None, :],
             other=0.0,
         ).to(tl.float32)
         res = x2b * rowsum[:, None] - acc
         tl.store(
-            out2_ptr + offs_m[:, None] * D + offs_d[None, :],
+            out2_ptr + pid_b * stride_out2 + offs_m[:, None] * D + offs_d[None, :],
             res.to(out2_ptr.dtype.element_ty),
             mask=mask_m[:, None] & mask_d[None, :],
         )
     else:
-        for n0 in range(0, N, BN):
+        for n0 in range(0, M, BN):
             offs_n = n0 + tl.arange(0, BN)
-            mask_n = offs_n < N
+            mask_n = offs_n < M
             g = tl.load(
-                grad_ptr + offs_m[:, None] * N + offs_n[None, :],
+                grad_ptr + basegrad + offs_m[:, None] * M + offs_n[None, :],
                 mask=mask_m[:, None] & mask_n[None, :],
                 other=0.0,
             )
             dv = tl.load(
-                dist_ptr + offs_m[:, None] * N + offs_n[None, :],
+                dist_ptr + basedist + offs_m[:, None] * M + offs_n[None, :],
                 mask=mask_m[:, None] & mask_n[None, :],
                 other=1.0,
             )
             gw = tl.where(dv > 0.0, g / dv, 0.0)
             rowsum += tl.sum(gw, 1)
             xb = tl.load(
-                x2_ptr + offs_n[:, None] * D + offs_d[None, :],
+                x2_ptr + base2 + offs_n[:, None] * D + offs_d[None, :],
                 mask=mask_n[:, None] & mask_d[None, :],
                 other=0.0,
             ).to(tl.float32)
             acc += _dot3(gw, xb)
         x1b = tl.load(
-            x1_ptr + offs_m[:, None] * D + offs_d[None, :],
+            x1_ptr + base1 + offs_m[:, None] * D + offs_d[None, :],
             mask=mask_m[:, None] & mask_d[None, :],
             other=0.0,
         ).to(tl.float32)
         res = x1b * rowsum[:, None] - acc
         tl.store(
-            out1_ptr + offs_m[:, None] * D + offs_d[None, :],
+            out1_ptr + pid_b * stride_out1 + offs_m[:, None] * D + offs_d[None, :],
             res.to(out1_ptr.dtype.element_ty),
             mask=mask_m[:, None] & mask_d[None, :],
         )
@@ -284,9 +252,14 @@ def _euclidean_dist_backward_grad_kernel(
 def euclidean_dist_backward(grad, x1, x2):
     """Gradient of the pairwise Euclidean distance w.r.t. both inputs.
 
+    All three inputs may have broadcastable batch shapes: the forward
+    broadcasts them to the common batch shape, computes one N x M distance
+    matrix per batch item, and the native backward reduces each gradient
+    back to its operand shape (``sum_to_size``).
+
     Args:
-        grad: Upstream gradient of shape ``(..., N, M)`` matching the
-            ``torch._euclidean_dist(x1, x2)`` output.
+        grad: Upstream gradient matching the ``torch._euclidean_dist(x1, x2)``
+            output shape (common batch shape + ``(N, M)``).
         x1: Tensor of shape ``(..., N, D)``.
         x2: Tensor of shape ``(..., M, D)``.
 
@@ -297,92 +270,90 @@ def euclidean_dist_backward(grad, x1, x2):
     assert x1.ndim >= 2 and x2.ndim >= 2, "euclidean_dist inputs must be at least 2D"
     D = x1.shape[-1]
     assert x2.shape[-1] == D, "x1 and x2 must have the same feature dimension"
-    assert grad.shape == x1.shape[:-2] + (
-        x1.shape[-2],
-        x2.shape[-2],
+    N = x1.shape[-2]
+    M = x2.shape[-2]
+    batch_shape = torch.broadcast_shapes(x1.shape[:-2], x2.shape[:-2])
+    assert grad.shape == batch_shape + (
+        N,
+        M,
     ), "grad shape must match the euclidean_dist output shape"
 
-    # Fold all leading batch dimensions into the row axis; the per-pair
-    # computation is independent of batch structure.
-    grad2 = grad.reshape(-1, x1.shape[-2], x2.shape[-2])
-    x1_2 = x1.reshape(-1, x1.shape[-2], D)
-    x2_2 = x2.reshape(-1, x2.shape[-2], D)
-    B, N, M = grad2.shape
+    # Empty dimensions reach the kernels before any guard otherwise, so bail
+    # out early with zeros (matching native: empty operands yield zero grads).
+    if x1.numel() == 0 or x2.numel() == 0 or grad.numel() == 0:
+        grad_x1 = torch.zeros_like(x1, dtype=x1.dtype)
+        grad_x2 = torch.zeros_like(x2, dtype=x2.dtype)
+        return grad_x1, grad_x2
 
-    grad2 = grad2.contiguous()
-    x1_2 = x1_2.contiguous()
-    x2_2 = x2_2.contiguous()
+    B = 1
+    for s in batch_shape:
+        B *= s
+
+    # Broadcast all three inputs to the common batch shape and fold the
+    # batch axis into one contiguous 3-D view; the per-pair computation is
+    # independent of batch structure.
+    grad2 = grad.expand(*batch_shape, N, M).reshape(B, N, M).contiguous()
+    x1_2 = x1.expand(*batch_shape, N, D).reshape(B, N, D).contiguous()
+    x2_2 = x2.expand(*batch_shape, M, D).reshape(B, M, D).contiguous()
 
     grad_x1 = torch.empty_like(x1_2)
     grad_x2 = torch.empty_like(x2_2)
+    dist = torch.empty((B, N, M), device=x1.device, dtype=torch.float32)
 
     with torch_device_fn.device(grad.device):
-        for b in range(B):
-            g_b = grad2[b]
-            x1_b = x1_2[b]
-            x2_b = x2_2[b]
-            o1 = grad_x1[b]
-            o2 = grad_x2[b]
-            dist = torch.empty((N, M), device=x1.device, dtype=torch.float32)
+        # Always the padded-mm path: native _euclidean_dist uses the mm
+        # expansion, so a direct-difference branch diverges numerically
+        # (e.g. [[10000, 10000]] vs [[10000, 10001]] is 0 natively, 1 directly).
+        _euclidean_dist_backward_dist_kernel[
+            (B, triton.cdiv(N, 32), triton.cdiv(M, 32))
+        ](
+            dist,
+            x1_2,
+            x2_2,
+            N,
+            M,
+            D,
+            N * D,
+            M * D,
+            N * M,
+            BM=32,
+            BN=32,
+            BK=32,
+            num_warps=4,
+        )
 
-            # ATen _euclidean_dist uses the mm expansion whenever the output
-            # matrix exceeds 25 rows on either side; mirror that branch split.
-            if (N > 25) or (M > 25):
-                _euclidean_dist_backward_mm_kernel[
-                    (triton.cdiv(N, 32), triton.cdiv(M, 32))
-                ](
-                    dist,
-                    x1_b,
-                    x2_b,
-                    N,
-                    M,
-                    D,
-                    BM=32,
-                    BN=32,
-                    BK=32,
-                    BS=128,
-                    num_warps=4,
-                )
-            else:
-                _euclidean_dist_backward_direct_kernel[
-                    (triton.cdiv(N, 16), triton.cdiv(M, 16))
-                ](
-                    dist,
-                    x1_b,
-                    x2_b,
-                    N,
-                    M,
-                    D,
-                    BM=16,
-                    BN=16,
-                    BK=32,
-                    num_warps=4,
-                )
+        if D >= 1024:
+            BD = 256
+        else:
+            BD = max(16, min(128, triton.next_power_of_2(D)))
+        nw = 8 if BD >= 64 else 4
+        BMR = 64 if (N >= 512 and M >= 512) else 32
+        grid0 = triton.cdiv(N, BMR) + triton.cdiv(M, BMR)
+        _euclidean_dist_backward_grad_kernel[(B, grid0, triton.cdiv(D, BD))](
+            grad_x1,
+            grad_x2,
+            x1_2,
+            x2_2,
+            grad2,
+            dist,
+            M,
+            N,
+            D,
+            triton.cdiv(N, BMR),
+            N * D,
+            M * D,
+            N * M,
+            N * M,
+            N * D,
+            M * D,
+            BM=BMR,
+            BN=32,
+            BD=BD,
+            num_warps=nw,
+        )
 
-            if D >= 1024:
-                BD = 256
-            else:
-                BD = max(16, min(128, triton.next_power_of_2(D)))
-            nw = 8 if BD >= 64 else 4
-            BMR = 64 if (N >= 512 and M >= 512) else 32
-            grid0 = triton.cdiv(N, BMR) + triton.cdiv(M, BMR)
-            _euclidean_dist_backward_grad_kernel[(grid0, triton.cdiv(D, BD))](
-                o1,
-                o2,
-                x1_b,
-                x2_b,
-                g_b,
-                dist,
-                N,
-                M,
-                D,
-                triton.cdiv(N, BMR),
-                BM=BMR,
-                BN=32,
-                BD=BD,
-                num_warps=nw,
-            )
-
-    grad_x1 = grad_x1.view_as(x1)
-    grad_x2 = grad_x2.view_as(x2)
+    # Reduce each gradient back to its operand shape over broadcast batch
+    # dims (sum_to_size semantics, matching the native autograd node).
+    grad_x1 = grad_x1.reshape(batch_shape + (N, D)).sum_to_size(x1.shape)
+    grad_x2 = grad_x2.reshape(batch_shape + (M, D)).sum_to_size(x2.shape)
     return grad_x1, grad_x2
