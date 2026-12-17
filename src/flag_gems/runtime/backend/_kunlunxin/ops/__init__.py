@@ -14,6 +14,7 @@
 
 from .__iand__ import __iand___scalar, __iand___tensor  # noqa: F401
 from .__irshift__ import __irshift__  # noqa: F401
+from .__lshift__ import __lshift__  # noqa: F401
 from .__rshift__ import __rshift__  # noqa: F401
 from ._amp_foreach_non_finite_check_and_unscale_ import (
     _amp_foreach_non_finite_check_and_unscale_,
@@ -1279,6 +1280,7 @@ __all__ = [
     "__iand___scalar",
     "__iand___tensor",
     "__irshift__",
+    "__lshift__",
     "__rshift__",
     "_adaptive_avg_pool2d_backward",
     "_adaptive_avg_pool3d_backward",
