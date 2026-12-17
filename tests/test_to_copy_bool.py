@@ -18,7 +18,6 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.to import to_copy
 
 from . import accuracy_utils as utils
 
@@ -85,7 +84,7 @@ def _view(dtype, shape, stride, offset):
 
 def _check(cpu, device, storage, device_storage, memory_format):
     expected = cpu.to(dtype=torch.bool, copy=True, memory_format=memory_format)
-    actual = to_copy(device, dtype=torch.bool, memory_format=memory_format)
+    actual = flag_gems.to_copy(device, dtype=torch.bool, memory_format=memory_format)
     assert actual is not device
     assert actual.dtype == torch.bool and actual.device == device.device
     assert actual.shape == expected.shape and actual.stride() == expected.stride()
@@ -117,7 +116,7 @@ def test_to_copy_bool_scalar_and_empty(dtype, shape):
         values[0].clone().reshape(()) if not shape else torch.empty(shape, dtype=dtype)
     )
     device = cpu.to(flag_gems.device)
-    actual = to_copy(device, dtype=torch.bool)
+    actual = flag_gems.to_copy(device, dtype=torch.bool)
     expected = cpu.to(dtype=torch.bool, copy=True)
     assert actual is not device and actual.shape == expected.shape
     utils.gems_assert_equal(actual, expected)
@@ -140,7 +139,7 @@ def test_to_copy_bool_requested_memory_format(dtype, memory_format, shape):
 def test_to_copy_other_destination_controls(dtype):
     cpu = torch.tensor([-2, -1, 0, 1, 2, 3], dtype=torch.float32)
     device = cpu.to(flag_gems.device)
-    actual = to_copy(device, dtype=dtype)
+    actual = flag_gems.to_copy(device, dtype=dtype)
     assert actual is not device and actual.dtype == dtype
     utils.gems_assert_close(
         actual.cpu().view(torch.uint8),
@@ -157,9 +156,11 @@ def test_to_copy_bool_device_transfer_controls(direction):
         [-0.5, -0.125, -0.0, 0.0, 0.125, 0.5, float("nan"), float("inf")]
     )
     if direction == "cpu_to_device":
-        actual = to_copy(cpu, dtype=torch.bool, device=flag_gems.device)
+        actual = flag_gems.to_copy(cpu, dtype=torch.bool, device=flag_gems.device)
     elif direction == "device_to_cpu":
-        actual = to_copy(cpu.to(flag_gems.device), dtype=torch.bool, device="cpu")
+        actual = flag_gems.to_copy(
+            cpu.to(flag_gems.device), dtype=torch.bool, device="cpu"
+        )
     else:
-        actual = to_copy(cpu, dtype=torch.bool, device="cpu")
+        actual = flag_gems.to_copy(cpu, dtype=torch.bool, device="cpu")
     utils.gems_assert_close(actual.cpu(), cpu.to(torch.bool), torch.bool, atol=0)
