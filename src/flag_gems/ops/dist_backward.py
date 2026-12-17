@@ -52,6 +52,13 @@ logger = logging.getLogger(__name__)
 # naturally kills p >= 1, and the ``where(diff == 0, 0, ...)`` guard keeps
 # ``|diff|**(p - 1)`` from blowing up for p < 1.
 #
+# When the forward distance itself is zero -- equal inputs, or a difference
+# that underflows the dtype, e.g. fp32 x=[1e-30, 2e-30] at p=2 -- ATen's
+# ``norm_backward`` masks out the division path (``masked_fill_(norm == 0,
+# 0)``), so the gradient is 0 there too.  The p == 2 and general-p branches
+# guard on ``dist == 0`` accordingly; the p = 1 and +/-inf branches never
+# divide by ``dist``, so they need no guard.
+#
 # The p = +/-inf gradient splits the upstream scalar over the GLOBAL tie
 # count, so the count is computed by a dedicated reduction kernel
 # (``_dist_backward_count_kernel``) before the elementwise kernel divides
@@ -139,7 +146,10 @@ def _dist_backward_kernel(
     elif p == 1.0:
         val = g * sgn
     elif p == 2.0:
-        val = tl.where(abs_diff == 0.0, 0.0, g * diff / dist)
+        # ATen norm_backward p==2: grad * (diff / norm).masked_fill_(norm == 0,
+        # 0).  When the forward distance underflows to zero, the quotient
+        # would be +/-inf (diff is nonzero there), so mask it to 0.
+        val = tl.where(dist == 0.0, 0.0, g * diff / dist)
     else:
         # |x| ** q is decomposed as exp2(q * log2(|x|)): tl_extra_shim.pow is too
         # heavy for an elementwise inner loop.
@@ -147,6 +157,7 @@ def _dist_backward_kernel(
         mag = tl_extra_shim.exp2(q * tl_extra_shim.log2(abs_diff))
         denom = tl_extra_shim.exp2(q * tl_extra_shim.log2(dist))
         val = tl.where(diff == 0.0, 0.0, g * sgn * mag / denom)
+        val = tl.where(dist == 0.0, 0.0, val)
 
     val = val.to(grad_self_ptr.dtype.element_ty)
     tl.store(grad_self_ptr + offs, val, mask=mask)

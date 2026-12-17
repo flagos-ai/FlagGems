@@ -18,6 +18,7 @@ import torch
 import flag_gems
 
 from . import accuracy_utils as utils
+from .accuracy_utils import _SKIP_FP64
 
 # One case per code path: equal-shape contiguous (Triton kernel), zero-size
 # and the +/-inf global tie path (ties inside one block and across blocks).
@@ -64,6 +65,7 @@ def test_dist_backward(shape, other_shape, p, dtype):
 
 
 @pytest.mark.dist_backward
+@_SKIP_FP64
 @pytest.mark.parametrize("p", P_LIST)
 def test_dist_backward_p_values(p, dtype=torch.float64):
     """Every p the forward supports has a defined gradient (p = 0 excepted)."""
@@ -80,6 +82,7 @@ def test_dist_backward_p_values(p, dtype=torch.float64):
 
 
 @pytest.mark.dist_backward
+@_SKIP_FP64
 @pytest.mark.parametrize("p", [0, 1, 2, 3, 0.5, float("inf")])
 def test_dist_backward_zero_diff(p, dtype=torch.float64):
     """Identical inputs: dist == 0 and the gradient collapses to zero."""
@@ -140,6 +143,7 @@ def test_dist_backward_use_gems_entry(dtype=torch.float32):
 
 
 @pytest.mark.dist_backward
+@_SKIP_FP64
 def test_dist_backward_not_differentiable_at_p_zero(dtype=torch.float64):
     """p = 0 is a counting norm: no gradient, matching the ATen error."""
     inp = torch.randn(16, dtype=dtype, device=flag_gems.device)
@@ -153,6 +157,7 @@ def test_dist_backward_not_differentiable_at_p_zero(dtype=torch.float64):
 
 
 @pytest.mark.dist_backward
+@_SKIP_FP64
 @pytest.mark.parametrize("p", [float("inf"), float("-inf"), 2, 1])
 def test_dist_backward_global_tie_across_blocks(p, dtype=torch.float64):
     """p = +/-inf ties spanning multiple 1024-element blocks share the
@@ -181,6 +186,7 @@ def test_dist_backward_global_tie_across_blocks(p, dtype=torch.float64):
 
 
 @pytest.mark.dist_backward
+@_SKIP_FP64
 def test_dist_backward_broadcast_not_supported(dtype=torch.float64):
     """Broadcasting / non-contiguous inputs degrade to ATen with a clear
     NotImplementedError (same policy as the fbgemm_pack_* family)."""
