@@ -13795,6 +13795,20 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.5'
+- id: linalg_vector_norm_backward
+  description: |
+    The backward computation of the vector norm, exercised through autograd and implemented with Triton kernels.
+  for:
+    - linalg_vector_norm
+  labels:
+    - aten
+    - KernelGen
+    - Reduction
+  kind:
+    - LinearAlg
+    - NeuralNetwork
+  stages:
+    - alpha: '5.6'
 - id: linear
   description: 'Applies a linear transformation to the incoming data: y = x @ W^T
     + b.
