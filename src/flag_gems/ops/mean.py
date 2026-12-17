@@ -97,7 +97,13 @@ def _mean_backward_fill_kernel(
         offs = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     else:
         offs = pid * BLOCK + tl.arange(0, BLOCK)
-    val = tl.load(grad_ptr).to(tl.float32) * inv_n
+    if (
+        grad_ptr.dtype.element_ty == tl.float64
+        or out_ptr.dtype.element_ty == tl.float64
+    ):
+        val = tl.load(grad_ptr).to(tl.float64) * inv_n
+    else:
+        val = tl.load(grad_ptr).to(tl.float32) * inv_n
     result = val.to(out_ptr.dtype.element_ty)
     if EVEN:
         tl.store(out_ptr + offs, result)
@@ -127,7 +133,13 @@ def _mean_backward_row_kernel(
         grad = tl.load(grad_ptr + offs // N)
     else:
         grad = tl.load(grad_ptr + offs // N, mask=offs < numel, other=0.0)
-    result = (grad.to(tl.float32) * inv_n).to(out_ptr.dtype.element_ty)
+    if (
+        grad_ptr.dtype.element_ty == tl.float64
+        or out_ptr.dtype.element_ty == tl.float64
+    ):
+        result = (grad.to(tl.float64) * inv_n).to(out_ptr.dtype.element_ty)
+    else:
+        result = (grad.to(tl.float32) * inv_n).to(out_ptr.dtype.element_ty)
     if EVEN:
         tl.store(out_ptr + offs, result)
     else:
@@ -170,7 +182,13 @@ def _mean_backward_dim_kernel(
         grad = tl.load(grad_ptr + grad_offs)
     else:
         grad = tl.load(grad_ptr + grad_offs, mask=k_offs < K, other=0.0)
-    value = (grad.to(tl.float32) * inv_n).to(out_ptr.dtype.element_ty)
+    if (
+        grad_ptr.dtype.element_ty == tl.float64
+        or out_ptr.dtype.element_ty == tl.float64
+    ):
+        value = (grad.to(tl.float64) * inv_n).to(out_ptr.dtype.element_ty)
+    else:
+        value = (grad.to(tl.float32) * inv_n).to(out_ptr.dtype.element_ty)
     tile = tl.broadcast_to(value[None, :], (ROWS, BLOCK_K))
     if EVEN_N and EVEN_K:
         tl.store(out_ptr + out_offs, tile)
@@ -223,7 +241,13 @@ def _mean_backward_bcast_kernel(
         grad = tl.load(grad_ptr + src)
     else:
         grad = tl.load(grad_ptr + src, mask=offs < numel, other=0.0)
-    result = (grad.to(tl.float32) * inv_n).to(out_ptr.dtype.element_ty)
+    if (
+        grad_ptr.dtype.element_ty == tl.float64
+        or out_ptr.dtype.element_ty == tl.float64
+    ):
+        result = (grad.to(tl.float64) * inv_n).to(out_ptr.dtype.element_ty)
+    else:
+        result = (grad.to(tl.float32) * inv_n).to(out_ptr.dtype.element_ty)
     if EVEN:
         tl.store(out_ptr + offs, result)
     else:
@@ -685,21 +709,23 @@ def _mean_bwd_plan(shape, grad_numel, dim):
             )
         block_k = min(4096, _mean_bwd_pow2(inner))
         tile_rows = min(max(1, 8192 // block_k), _mean_bwd_pow2(n_reduced))
-        return (
-            _mean_backward_dim_kernel,
-            (triton.cdiv(n_reduced, tile_rows), rows, triton.cdiv(inner, block_k)),
-            (
-                inv_n,
-                n_reduced,
-                inner,
-                tile_rows,
-                block_k,
-                block_k == inner,
-                n_reduced % tile_rows == 0,
-                i64,
-            ),
-            8 if tile_rows * block_k >= 4096 else 4,
-        )
+        grid_z = triton.cdiv(inner, block_k)
+        if rows <= 65535 and grid_z <= 65535:
+            return (
+                _mean_backward_dim_kernel,
+                (triton.cdiv(n_reduced, tile_rows), rows, grid_z),
+                (
+                    inv_n,
+                    n_reduced,
+                    inner,
+                    tile_rows,
+                    block_k,
+                    block_k == inner,
+                    n_reduced % tile_rows == 0,
+                    i64,
+                ),
+                8 if tile_rows * block_k >= 4096 else 4,
+            )
 
     # Generic broadcast: the source strides come from the input shape, so this
     # plan is one kernel over the flat output and is also cached by signature.
