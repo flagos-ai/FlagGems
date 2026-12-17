@@ -171,7 +171,11 @@ fi
 # manifest entirely.
 printf "Installing Python ${PYTHON_VERSION} ..."
 _NJU_BASE="https://mirror.nju.edu.cn/github-release/astral-sh/python-build-standalone"
-_ARCH="x86_64-unknown-linux-gnu"
+case "$(uname -m)" in
+  x86_64|amd64)   _ARCH="x86_64-unknown-linux-gnu";  _UV_ARCH="x86_64"  ;;
+  aarch64|arm64)  _ARCH="aarch64-unknown-linux-gnu"; _UV_ARCH="aarch64" ;;
+  *) echo " Unsupported architecture: $(uname -m) [FAILED]"; exit 1 ;;
+esac
 
 # Discover the exact patch version available on the mirror for the
 # requested minor version and build date.
@@ -189,7 +193,7 @@ if [ -n "${_CPY_FILENAME}" ]; then
   _CPY_URL="${_NJU_BASE}/${UV_PYTHON_BUILD_DATE}/${_CPY_FILENAME}"
   _CPY_TAR="/tmp/${_CPY_FILENAME}"
   _CPY_VERSION=$(echo "${_CPY_FILENAME}" | sed 's/cpython-//;s/+.*//')
-  _UV_PYTHON_DIR="${HOME}/.local/share/uv/python/cpython-${_CPY_VERSION}-linux-x86_64-gnu"
+  _UV_PYTHON_DIR="${HOME}/.local/share/uv/python/cpython-${_CPY_VERSION}-linux-${_UV_ARCH}-gnu"
   if [ ! -d "${_UV_PYTHON_DIR}" ]; then
     curl -sSf --connect-timeout 10 --max-time 1800 --retry 3 --retry-delay 5 --retry-all-errors \
       -C - "${_CPY_URL}" -o "${_CPY_TAR}" || fail
