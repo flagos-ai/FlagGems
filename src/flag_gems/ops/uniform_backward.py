@@ -29,16 +29,11 @@ differentiable path.
 import logging
 
 import torch
-import triton
 
-from flag_gems.ops.zeros import zeros_kernel
+from flag_gems.ops.zeros import _BLOCK_SIZE, _zeros_grid, zeros_kernel
 from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
-
-# A 1024-element tile amortises launch overhead for this memory-bound kernel
-# while still providing enough blocks to saturate large NVIDIA GPUs.
-_BLOCK_SIZE = 1024
 
 
 def uniform_backward(
@@ -73,7 +68,6 @@ def uniform_backward(
     flat = out.reshape(-1)
     view = flat.view(torch.int32) if n_bytes % 4 == 0 else flat.view(torch.uint8)
     n_elements = view.numel()
-    grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
     with torch_device_fn.device(out.device):
-        zeros_kernel[grid](view, n_elements, BLOCK_SIZE=_BLOCK_SIZE)
+        zeros_kernel[_zeros_grid(n_elements)](view, n_elements, BLOCK_SIZE=_BLOCK_SIZE)
     return out

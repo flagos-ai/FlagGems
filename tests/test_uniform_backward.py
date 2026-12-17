@@ -23,6 +23,9 @@ it through the real forward operator and compare against native autograd; the
 direct cases call the kernel through ``flag_gems.uniform_backward``.
 """
 
+from contextlib import contextmanager
+from unittest.mock import patch
+
 import pytest
 import torch
 
@@ -33,6 +36,18 @@ from . import accuracy_utils as utils
 # Small/medium/large shapes so the cases cross both the launch-latency and the
 # bandwidth-bound regimes.
 SHAPES = [(1,), (17,), (4, 7), (33, 17), (8, 3, 5)]
+
+
+@contextmanager
+def _isolated_uniform():
+    previous_registrar = flag_gems.current_work_registrar
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["uniform_"])
+        yield
+    finally:
+        flag_gems.current_work_registrar = previous_registrar
+        lib._destroy()
 
 
 @pytest.mark.uniform_backward
@@ -95,11 +110,7 @@ def test_uniform_backward_end_to_end(dtype):
         (ref_x * 1.0).uniform_(), ref_x, utils.to_reference(grad)
     )
 
-    ubmod.uniform_backward = _spy
-    lib = torch.library.Library("aten", "IMPL")
-    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
-    try:
-        flag_gems.only_enable(lib=lib, include=["uniform_"])
+    with _isolated_uniform(), patch.object(ubmod, "uniform_backward", _spy):
         leaf = x.detach().clone().requires_grad_(True)
         # ``uniform_`` needs a non-leaf: a leaf that requires grad cannot be
         # mutated in place. Multiplying by one keeps the value and adds the node.
@@ -108,10 +119,6 @@ def test_uniform_backward_end_to_end(dtype):
             out.grad_fn
         ).__name__
         (res_in_grad,) = torch.autograd.grad(out, leaf, grad)
-    finally:
-        lib._destroy()
-        flag_gems.current_work_registrar = previous_registrar
-        ubmod.uniform_backward = real_ub
 
     # The candidate must actually have been called on the backward.
     assert calls, "FlagGems uniform_backward was not invoked by the bridge"
@@ -207,12 +214,8 @@ def test_uniform_backward_rng_contract(dtype):
             target = x * 1.0
         else:
             target = x
-        lib = torch.library.Library("aten", "IMPL")
-        try:
-            flag_gems.only_enable(lib=lib, include=["uniform_"])
+        with _isolated_uniform():
             out = target.uniform_(generator=gen)
-        finally:
-            lib._destroy()
         return out.detach().clone(), gen.get_state().clone()
 
     def _spy_forward(ctx, self, from_, to, generator):
@@ -258,18 +261,12 @@ def test_uniform_backward_version_counter(dtype):
     target = x * 1.0
     saved = (target * target).sum()  # saves ``target`` for later backward
 
-    lib = torch.library.Library("aten", "IMPL")
-    try:
-        # Only the bridge bumps the counter itself; isolate it so this asserts
-        # the FlagGems behaviour rather than ATen's.
-        flag_gems.only_enable(lib=lib, include=["uniform_"])
+    with _isolated_uniform():
         version_before = target._version
         out = target.uniform_()
         assert type(out.grad_fn).__name__ == "_UniformInplaceBackward", type(
             out.grad_fn
         ).__name__
-    finally:
-        lib._destroy()
     assert target._version == version_before + 1, (
         f"uniform_ advanced _version by {target._version - version_before} "
         "where native advances by exactly one"
@@ -283,13 +280,9 @@ def test_uniform_backward_version_counter(dtype):
     # keep that guard rather than silently writing through it. Isolate so the
     # guard is the FlagGems path's, not native's.
     leaf = torch.randn((5, 3), dtype=dtype, device=flag_gems.device).requires_grad_()
-    lib = torch.library.Library("aten", "IMPL")
-    try:
-        flag_gems.only_enable(lib=lib, include=["uniform_"])
+    with _isolated_uniform():
         with pytest.raises(RuntimeError, match="leaf Variable"):
             leaf.uniform_()
-    finally:
-        lib._destroy()
 
 
 @pytest.mark.uniform_backward
@@ -311,16 +304,12 @@ def test_uniform_backward_kernel_ran(dtype):
     x = torch.randn((4096,), dtype=dtype, device=flag_gems.device).requires_grad_()
     grad = torch.randn((4096,), dtype=dtype, device=flag_gems.device)
 
-    lib = torch.library.Library("aten", "IMPL")
-    try:
-        flag_gems.only_enable(lib=lib, include=["uniform_"])
+    with _isolated_uniform():
         target = (x * 1.0).uniform_()
         assert type(target.grad_fn).__name__ == "_UniformInplaceBackward"
         with profile(activities=[ProfilerActivity.CUDA]) as prof:
             (dx,) = torch.autograd.grad(target, x, grad)
             flag_gems.runtime.torch_device_fn.synchronize()
-    finally:
-        lib._destroy()
 
     launches = [
         (event.key, event.count)
@@ -355,13 +344,9 @@ def test_uniform_backward_rejected_call_preserves_data(make_receiver):
     receiver = make_receiver()
     before = receiver.detach().clone()
 
-    lib = torch.library.Library("aten", "IMPL")
-    try:
-        flag_gems.only_enable(lib=lib, include=["uniform_"])
+    with _isolated_uniform():
         with pytest.raises(RuntimeError, match="leaf Variable that requires grad"):
             receiver.uniform_()
-    finally:
-        lib._destroy()
 
     assert torch.equal(receiver.detach(), before), (
         f"rejected uniform_ mutated the data: before={before.tolist()} "
@@ -381,26 +366,27 @@ def test_uniform_backward_rejected_call_does_not_advance_rng(shape, dtype):
     Native rejects a grad-requiring leaf before it draws any random numbers, so
     the global generator is left untouched. The buggy wiring sampled inside the
     forward and rejected in ``ADInplaceOrView`` afterwards, advancing the
-    stream. Check both the global CUDA generator and an explicit ``generator=``.
+    stream. Check the explicit generator and, when available, the device's
+    global RNG state.
     """
     before = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     receiver = before.clone().requires_grad_()
-    rng_before = torch.cuda.get_rng_state().clone()
+    get_rng_state = getattr(flag_gems.runtime.torch_device_fn, "get_rng_state", None)
+    rng_before = get_rng_state().clone() if get_rng_state is not None else None
     gen = torch.Generator(device=flag_gems.device)
     gen.manual_seed(2024)
     gen_before = gen.get_state().clone()
 
-    lib = torch.library.Library("aten", "IMPL")
-    try:
-        flag_gems.only_enable(lib=lib, include=["uniform_"])
+    with _isolated_uniform():
+        with pytest.raises(RuntimeError, match="leaf Variable that requires grad"):
+            receiver.uniform_()
         with pytest.raises(RuntimeError, match="leaf Variable that requires grad"):
             receiver.uniform_(generator=gen)
-    finally:
-        lib._destroy()
 
-    assert torch.equal(
-        torch.cuda.get_rng_state(), rng_before
-    ), "rejected uniform_ advanced the global CUDA RNG state"
+    if get_rng_state is not None:
+        assert torch.equal(
+            get_rng_state(), rng_before
+        ), "rejected uniform_ advanced the global RNG state"
     assert torch.equal(
         gen.get_state(), gen_before
     ), "rejected uniform_ advanced the explicit generator's state"
@@ -427,9 +413,7 @@ def test_uniform_backward_version_increments_exactly_once(shape, dtype):
 
     leaf = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     leaf.requires_grad_(True)
-    lib = torch.library.Library("aten", "IMPL")
-    try:
-        flag_gems.only_enable(lib=lib, include=["uniform_"])
+    with _isolated_uniform():
         receiver = leaf * 1.0
         before = receiver._version
         out = receiver.uniform_()
@@ -437,8 +421,6 @@ def test_uniform_backward_version_increments_exactly_once(shape, dtype):
             out.grad_fn
         ).__name__
         delta = receiver._version - before
-    finally:
-        lib._destroy()
 
     assert delta == ref_delta, (
         f"FlagGems uniform_ advanced _version by {delta}, native advances by "
