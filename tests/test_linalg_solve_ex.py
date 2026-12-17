@@ -755,7 +755,6 @@ def test__linalg_solve_ex_backward_non_contiguous(dtype):
     utils.gems_assert_close(res_gB, utils.to_reference(ref_gB), dtype, reduce_dim=n)
 
 
-
 @pytest.mark.linalg_solve_ex_backward
 def test__linalg_solve_ex_backward_right_solve_two_swaps():
     """left=False must apply P (not P^T) for multi-swap pivot sequences."""
@@ -766,7 +765,9 @@ def test__linalg_solve_ex_backward_right_solve_two_swaps():
         device=device,
         requires_grad=True,
     )
-    B = torch.tensor([[3.0, 4.0, 5.0]], dtype=torch.float32, device=device, requires_grad=True)
+    B = torch.tensor(
+        [[3.0, 4.0, 5.0]], dtype=torch.float32, device=device, requires_grad=True
+    )
     grad_out = torch.tensor([[1.0, 2.0, 3.0]], dtype=torch.float32, device=device)
 
     out, _, _, _ = flag_gems._linalg_solve_ex(A, B, left=False)

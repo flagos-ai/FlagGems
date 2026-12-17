@@ -906,8 +906,14 @@ def _linalg_solve_ex_backward_run(grad_result, result, A, LU, pivots, left, vect
             total_b *= d
         LU_flat = LU.expand(batch + (n, n)).contiguous().reshape(total_b, n, n)
         piv_flat = pivots.expand(batch + (n,)).contiguous().reshape(total_b, n)
-        gX_flat = gX.expand(batch + gX.shape[-2:]).contiguous().reshape(total_b, *gX.shape[-2:])
-        X_flat = X.expand(batch + X.shape[-2:]).contiguous().reshape(total_b, *X.shape[-2:])
+        gX_flat = (
+            gX.expand(batch + gX.shape[-2:])
+            .contiguous()
+            .reshape(total_b, *gX.shape[-2:])
+        )
+        X_flat = (
+            X.expand(batch + X.shape[-2:]).contiguous().reshape(total_b, *X.shape[-2:])
+        )
         A_flat = A.expand(batch + (n, n)).reshape(total_b, n, n)
         ga_flat, gb_flat = _linalg_solve_ex_backward_run(
             gX_flat, X_flat, A_flat, LU_flat, piv_flat, left, False
