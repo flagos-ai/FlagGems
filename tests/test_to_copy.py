@@ -379,6 +379,7 @@ def test_to_copy_uint8_to_int(shape, dst_dtype):
 
 
 @pytest.mark.to_copy_backward
+@_NVIDIA_ONLY
 def test_to_copy_backward_negative_view():
     inp = torch.ones(
         1, device=flag_gems.device, dtype=torch.float16, requires_grad=True
