@@ -192,8 +192,58 @@ def test_roll_backward_noncontiguous(dtype):
     utils.gems_assert_equal(res_grad, ref_grad)
 
 
+def _ascend_roll_backward_tasks(out, inp, grad):
+    import sqlite3
+    import subprocess
+    from contextlib import closing
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    from torch_npu import profiler
+
+    # Keep the capture path short even under long pytest and runner paths.
+    # Read CANN tasks directly: torch_npu's optional post-processing can
+    # fail after export and leave no merged PyTorch database.
+    with TemporaryDirectory() as root:
+        torch.npu.synchronize()
+        with profiler.profile(
+            activities=[profiler.ProfilerActivity.NPU],
+            schedule=profiler.schedule(wait=0, warmup=1, active=1, repeat=1),
+            on_trace_ready=profiler.tensorboard_trace_handler(
+                root, worker_name="roll", analyse_flag=False
+            ),
+        ) as prof:
+            prof.step()  # Finish warmup before the only backward call.
+            torch.autograd.grad(out, inp, grad)
+            torch.npu.synchronize()
+            prof.step()
+
+        captures = list(Path(root).glob("*_ascend_pt/PROF_*"))
+        assert len(captures) == 1, f"Expected one CANN capture, got {captures}"
+        export = subprocess.run(
+            ["msprof", "--export=on", "--type=db", f"--output={captures[0]}"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=120,
+        )
+        assert export.returncode == 0, f"msprof export failed: {export.stdout}"
+        traces = list(captures[0].glob("msprof_*.db"))
+        assert len(traces) == 1, (traces, export.stdout)
+        # Count the entire step. A copy or an unnamed task must also fail.
+        with closing(sqlite3.connect(traces[0].as_uri() + "?mode=ro", uri=True)) as db:
+            return db.execute("""
+                SELECT kind.value, kernel.value, task.endNs - task.startNs
+                FROM TASK AS task
+                LEFT JOIN STRING_IDS AS kind ON kind.id = task.taskType
+                LEFT JOIN COMPUTE_TASK_INFO AS info
+                    ON info.globalTaskId = task.globalTaskId
+                LEFT JOIN STRING_IDS AS kernel ON kernel.id = info.name
+                """).fetchall()
+
+
 @pytest.mark.roll_backward
-def test_roll_backward_single_kernel(tmp_path):
+def test_roll_backward_single_kernel():
     if flag_gems.vendor_name == "enflame":
         pytest.skip(
             "torch profiler reports device_time_total=0 for every kernel activity "
@@ -209,39 +259,7 @@ def test_roll_backward_single_kernel(tmp_path):
     out = flag_gems.roll(inp, (3, -5), (0, 1))
 
     if flag_gems.vendor_name == "ascend":
-        import sqlite3
-        from contextlib import closing
-
-        from torch_npu import profiler
-
-        # torch.profiler cannot see NPU launches. Capture one complete NPU
-        # step without depending on Triton's optional MSPTI monitor.
-        torch.npu.synchronize()
-        with profiler.profile(
-            activities=[profiler.ProfilerActivity.NPU],
-            schedule=profiler.schedule(wait=0, warmup=1, active=1, repeat=1),
-            on_trace_ready=profiler.tensorboard_trace_handler(str(tmp_path)),
-            experimental_config=profiler._ExperimentalConfig(
-                export_type=profiler.ExportType.Db
-            ),
-        ) as prof:
-            prof.step()  # Finish warmup before the only backward call.
-            torch.autograd.grad(out, inp, grad)
-            torch.npu.synchronize()
-            prof.step()
-
-        traces = list(tmp_path.rglob("ascend_pytorch_profiler*.db"))
-        assert len(traces) == 1, traces
-        # Count the entire step. A copy or an unnamed task must also fail.
-        with closing(sqlite3.connect(traces[0].as_uri() + "?mode=ro", uri=True)) as db:
-            tasks = db.execute("""
-                SELECT kind.value, kernel.value, task.endNs - task.startNs
-                FROM TASK AS task
-                LEFT JOIN STRING_IDS AS kind ON kind.id = task.taskType
-                LEFT JOIN COMPUTE_TASK_INFO AS info
-                    ON info.globalTaskId = task.globalTaskId
-                LEFT JOIN STRING_IDS AS kernel ON kernel.id = info.name
-                """).fetchall()
+        tasks = _ascend_roll_backward_tasks(out, inp, grad)
         assert len(tasks) == 1, tasks
         kind, name, duration = tasks[0]
         assert kind == "KERNEL_AIVEC" and duration > 0, tasks
