@@ -133,6 +133,11 @@ def _install_complex_isclose_shim():
                     else other
                 )
                 return current(input_fp32, other_fp32, *args, **kwargs).to(target)
+            # topsaten isclose aborts the process on uint64 operands.
+            if input.dtype == torch.uint64:
+                target = input.device
+                other_cpu = other.cpu() if isinstance(other, torch.Tensor) else other
+                return current(input.cpu(), other_cpu, *args, **kwargs).to(target)
         return current(input, other, *args, **kwargs)
 
     _complex_safe_isclose._flaggems_gcu_complex_safe = True

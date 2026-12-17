@@ -68,7 +68,17 @@ def test_workflow_routes_source_changes(path, required):
         (["covered"], ["-k", "nothing_matches"], 4),
     ],
 )
-def test_required_markers_fail_individually(tmp_path, required, extra, code):
+@pytest.mark.parametrize("shadow_tools", [False, True])
+def test_required_markers_fail_individually(
+    tmp_path, required, extra, code, shadow_tools
+):
+    pythonpath = [str(ROOT / "tools")]
+    if shadow_tools:
+        # Reproduce container images with an unrelated regular tools package.
+        package = tmp_path / "installed" / "tools"
+        package.mkdir(parents=True)
+        (package / "__init__.py").write_text("")
+        pythonpath.append(str(package.parent))
     (tmp_path / "test_example.py").write_text(
         "import pytest\n@pytest.mark.covered\ndef test_example(): pass\n"
     )
@@ -76,9 +86,14 @@ def test_required_markers_fail_individually(tmp_path, required, extra, code):
         [
             sys.executable,
             "-m",
+            "coverage",
+            "run",
+            "--data-file",
+            str(tmp_path / ".coverage"),
+            "-m",
             "pytest",
             "-p",
-            "tools.ci_checks.pytest_required_tests",
+            "ci_checks.pytest_required_tests",
             *[f"--require-op-marker={marker}" for marker in required],
             *extra,
             "-q",
@@ -86,7 +101,7 @@ def test_required_markers_fail_individually(tmp_path, required, extra, code):
         cwd=tmp_path,
         env={
             **os.environ,
-            "PYTHONPATH": str(ROOT),
+            "PYTHONPATH": os.pathsep.join(pythonpath),
             "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
         },
         capture_output=True,
@@ -138,7 +153,9 @@ def test_shell_test_selection(tmp_path, path, smoke, derive_fails):
             'else\n  [[ "${DERIVE_FAIL:-}" == "1" ]] && exit 1\n'
             "  echo conv_transpose2d\nfi\n"
         ),
-        "coverage": '#!/bin/bash\nprintf "%s\\n" "$*" >> "$RUN_LOG"\n',
+        "coverage": (
+            '#!/bin/bash\nprintf "%s\\n" "PYTHONPATH=$PYTHONPATH $*" ' '>> "$RUN_LOG"\n'
+        ),
         "timeout": '#!/bin/bash\nshift\nexec "$@"\n',
     }.items():
         target = scripts / name
@@ -171,4 +188,5 @@ def test_shell_test_selection(tmp_path, path, smoke, derive_fails):
         assert "test_dynamic_function_without_non_tensor_args" in commands
     if path == "src/flag_gems/ops/conv_transpose2d.py":
         assert "--require-op-marker=conv_transpose2d" in commands
-        assert "-p tools.ci_checks.pytest_required_tests" in commands
+        assert "-p ci_checks.pytest_required_tests" in commands
+        assert f"PYTHONPATH={ROOT / 'tools'}" in commands
