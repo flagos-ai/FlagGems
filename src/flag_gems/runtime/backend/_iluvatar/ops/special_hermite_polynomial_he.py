@@ -9,7 +9,7 @@ from flag_gems.utils import pointwise_dynamic, tl_extra_shim  # noqa: F401
 logger = logging.getLogger(__name__)
 
 
-@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
+@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def special_hermite_polynomial_he_func(x, n):
     # Probabilists' Hermite polynomial He_n(x)
@@ -20,7 +20,7 @@ def special_hermite_polynomial_he_func(x, n):
 
     n_int = n.to(tl.int32)
     # Compute in float32; output dtype follows from pointwise_dynamic promotion
-    # of arg0 (x), so the result is stored back into an fp64 buffer for fp64 x.
+    # of both operands, so an fp64 n tensor promotes the result to fp64.
     x_f32 = x.to(tl.float32)
     x2 = x_f32 * x_f32
     x3 = x2 * x_f32
@@ -72,13 +72,13 @@ def special_hermite_polynomial_he_func(x, n):
     return result
 
 
-@pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, "DEFAULT")])
+@pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def special_hermite_polynomial_he_func_tensor_scalar(x, n):
     # Same as above but for tensor-scalar case
     n_int = n.to(tl.int32)
     # Compute in float32; output dtype follows from pointwise_dynamic promotion
-    # of arg0 (x), so the result is stored back into an fp64 buffer for fp64 x.
+    # of both operands, so an fp64 n tensor promotes the result to fp64.
     x_f32 = x.to(tl.float32)
     x2 = x_f32 * x_f32
     x3 = x2 * x_f32
@@ -130,13 +130,13 @@ def special_hermite_polynomial_he_func_tensor_scalar(x, n):
     return result
 
 
-@pointwise_dynamic(is_tensor=[False, True], promotion_methods=[(0, "DEFAULT")])
+@pointwise_dynamic(is_tensor=[False, True], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def special_hermite_polynomial_he_func_scalar_tensor(x, n):
     # Scalar x, tensor n - less common but handle it
     n_int = n.to(tl.int32)
     # Compute in float32; output dtype follows from pointwise_dynamic promotion
-    # of arg0 (x), so the result is stored back into an fp64 buffer for fp64 x.
+    # of both operands, so an fp64 n tensor promotes the result to fp64.
     x_f32 = x.to(tl.float32)
     x2 = x_f32 * x_f32
     x3 = x2 * x_f32
