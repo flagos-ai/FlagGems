@@ -46,9 +46,8 @@ def _reference_backward(shape, dtype, affine, seed=0, eps=1e-5):
 
 
 def _upcast(tensor):
-    if tensor is None:
-        return None
-    return tensor.detach().to("cpu", torch.float64)
+    """Upcast a native tensor for the CPU reference, through the shared helper."""
+    return utils.to_reference(tensor, upcast=True)
 
 
 # Shapes reuse the sibling batch_norm test coverage: 2D (C last of 2), 3D,
@@ -253,9 +252,10 @@ def test_batch_norm_no_update_backward_requires_running_stats():
 def test_batch_norm_no_update_backward_via_autograd(dtype):
     """End-to-end autograd chain: forward + autograd.grad through FlagGems ops.
 
-    Wraps the FlagGems eval-mode forward in an autograd.Function whose backward
-    launches this Triton kernel, then checks the gradients of
-    ``torch.autograd.grad`` against ATen's engine-derived formula.
+    Wraps the FlagGems eval-mode forward (``flag_gems._batch_norm_no_update``)
+    in an autograd.Function whose backward launches this Triton kernel, then
+    checks the gradients of ``torch.autograd.grad`` against ATen's
+    engine-derived formula.
     """
     # Small plane: exercises the reduction path with a few spatial elements.
     shape = (8, 16, 33)
@@ -267,14 +267,15 @@ def test_batch_norm_no_update_backward_via_autograd(dtype):
     class _BNNoUpdateFunction(torch.autograd.Function):
         @staticmethod
         def forward(ctx, inp, weight, bias, running_mean, running_var):
-            out = torch.nn.functional.batch_norm(
+            # The production FlagGems forward, not the native ATen op.
+            out, _, _, _ = flag_gems._batch_norm_no_update(
                 inp,
-                running_mean,
-                running_var,
                 weight,
                 bias,
-                training=False,
-                eps=1e-5,
+                running_mean,
+                running_var,
+                0.1,
+                1e-5,
             )
             ctx.save_for_backward(inp, running_mean, running_var)
             ctx.weight = weight
@@ -330,3 +331,221 @@ def test_batch_norm_no_update_backward_via_autograd(dtype):
     reduce_dim = shape[0] * shape[2]
     for ref_grad, res_grad in zip(ref_grads, res_grads):
         utils.gems_assert_close(res_grad, ref_grad, dtype, reduce_dim=reduce_dim)
+
+
+@pytest.mark.batch_norm_no_update_backward
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_batch_norm_no_update_backward_mixed_dtype(dtype):
+    """Mixed dtype contract: fp16 activations with fp32 params/stats.
+
+    ATen returns the input gradient in the activation dtype and the
+    parameter gradients in the parameter/stat dtype, so with fp16
+    activations and fp32 weight/running stats the parameter gradients
+    must come back fp32.
+    """
+    shape = (2, 3, 4)
+    inp, _, _, _, _, grad_out = _reference_backward(shape, dtype, True)
+    weight = torch.randn(3, generator=torch.Generator().manual_seed(0)).to(
+        torch.float32
+    )
+    running_mean = torch.randn(3, generator=torch.Generator().manual_seed(1)).to(
+        torch.float32
+    )
+    running_var = (
+        torch.rand(3, generator=torch.Generator().manual_seed(2)).to(torch.float32)
+        + 0.1
+    )
+    device = flag_gems.device
+
+    res_grad_input, res_grad_weight, res_grad_bias = (
+        flag_gems.batch_norm_no_update_backward(
+            grad_out.to(device),
+            inp.to(device),
+            weight.to(device),
+            running_mean.to(device),
+            running_var.to(device),
+            1e-5,
+            output_mask=(True, True, True),
+        )
+    )
+
+    ref_grads = torch.ops.aten.native_batch_norm_backward.default(
+        _upcast(grad_out),
+        _upcast(inp),
+        _upcast(weight),
+        _upcast(running_mean),
+        _upcast(running_var),
+        None,
+        None,
+        False,
+        1e-5,
+        [True, True, True],
+    )
+    assert res_grad_input.dtype == dtype
+    assert res_grad_weight.dtype == torch.float32
+    assert res_grad_bias.dtype == torch.float32
+    reduce_dim = shape[0] * shape[2]
+    utils.gems_assert_close(res_grad_input, ref_grads[0], dtype, reduce_dim=reduce_dim)
+    # Parameter gradients follow the parameter/stat dtype (fp32), so the
+    # comparison dtype is the param dtype, not the activation dtype.
+    if ref_grads[1] is not None:
+        utils.gems_assert_close(
+            res_grad_weight, ref_grads[1], torch.float32, reduce_dim=reduce_dim
+        )
+    if ref_grads[2] is not None:
+        utils.gems_assert_close(
+            res_grad_bias, ref_grads[2], torch.float32, reduce_dim=reduce_dim
+        )
+
+
+@pytest.mark.batch_norm_no_update_backward
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_batch_norm_no_update_backward_chunked_mask(dtype):
+    """Wide spatial planes split into chunks: fp32 params/stats must not overflow.
+
+    With (1, 2, 65536), all-ones upstream and fp32 params/stats, the bias
+    gradient is 65536 per channel - the fp16 chunked path would produce inf,
+    the fp32 path the exact value.
+    """
+    shape = (1, 2, 65536)
+    inp, _, _, _, _, grad_out = _reference_backward(shape, dtype, True)
+    weight = torch.ones(2, dtype=torch.float32)
+    running_mean = torch.zeros(2, dtype=torch.float32)
+    running_var = torch.ones(2, dtype=torch.float32)
+    device = flag_gems.device
+
+    res_grad_input, res_grad_weight, res_grad_bias = (
+        flag_gems.batch_norm_no_update_backward(
+            grad_out.to(device),
+            inp.to(device),
+            weight.to(device),
+            running_mean.to(device),
+            running_var.to(device),
+            1e-5,
+            output_mask=(True, True, True),
+        )
+    )
+
+    ref_grads = torch.ops.aten.native_batch_norm_backward.default(
+        _upcast(grad_out),
+        _upcast(inp),
+        _upcast(weight),
+        _upcast(running_mean),
+        _upcast(running_var),
+        None,
+        None,
+        False,
+        1e-5,
+        [True, True, True],
+    )
+    assert res_grad_weight.dtype == torch.float32
+    assert res_grad_bias.dtype == torch.float32
+    reduce_dim = shape[0] * shape[2]
+    utils.gems_assert_close(res_grad_input, ref_grads[0], dtype, reduce_dim=reduce_dim)
+    if ref_grads[1] is not None:
+        utils.gems_assert_close(
+            res_grad_weight, ref_grads[1], torch.float32, reduce_dim=reduce_dim
+        )
+    if ref_grads[2] is not None:
+        utils.gems_assert_close(
+            res_grad_bias, ref_grads[2], torch.float32, reduce_dim=reduce_dim
+        )
+
+
+@pytest.mark.batch_norm_no_update_backward
+@pytest.mark.skipif(
+    not utils.fp64_is_supported, reason="FP64 is not supported on this backend"
+)
+def test_batch_norm_no_update_backward_fp64():
+    """fp64 inputs accumulate in fp64, keeping the ATen precision/range.
+
+    The accumulation dtype follows ATen's per-dtype accumulate type: fp64
+    inputs reduce in fp64, so high-magnitude inputs keep full double
+    precision instead of collapsing through an fp32 accumulator.
+    """
+    shape = (2, 3, 4)
+    scale = 1e5
+    inp, weight, _, running_mean, running_var, grad_out = _reference_backward(
+        shape, torch.float64, True
+    )
+    inp = inp * scale
+    grad_out = grad_out * scale
+    device = flag_gems.device
+
+    res_grad_input, res_grad_weight, res_grad_bias = (
+        flag_gems.batch_norm_no_update_backward(
+            grad_out.to(device),
+            inp.to(device),
+            weight.to(device),
+            running_mean.to(device),
+            running_var.to(device),
+            1e-5,
+            output_mask=(True, True, True),
+        )
+    )
+
+    ref_grads = torch.ops.aten.native_batch_norm_backward.default(
+        _upcast(grad_out),
+        _upcast(inp),
+        _upcast(weight),
+        _upcast(running_mean),
+        _upcast(running_var),
+        None,
+        None,
+        False,
+        1e-5,
+        [True, True, True],
+    )
+    assert res_grad_input.dtype == torch.float64
+    assert res_grad_weight.dtype == torch.float64
+    assert res_grad_bias.dtype == torch.float64
+    reduce_dim = shape[0] * shape[2]
+    for ref_grad, res_grad in zip(
+        ref_grads, (res_grad_input, res_grad_weight, res_grad_bias)
+    ):
+        if ref_grad is None:
+            continue
+        utils.gems_assert_close(
+            res_grad, ref_grad, torch.float64, reduce_dim=reduce_dim
+        )
+
+
+@pytest.mark.batch_norm_no_update_backward
+def test_batch_norm_no_update_backward_empty_dimension():
+    """Empty batch plane: the reduction degenerates to zero gradients.
+
+    ATen's ``native_batch_norm_backward`` crashes (SIGFPE) on a 3D empty
+    batch, so like the sibling ``test_batch_norm_impl_index_backward_empty``
+    this only checks the shape and zero-value contract, not the reference.
+    """
+    shape = (0, 3, 4)
+    channel_count = shape[1]
+    inp = torch.randn(shape, dtype=torch.float32)
+    weight = torch.randn(channel_count, dtype=torch.float32)
+    running_mean = torch.randn(channel_count, dtype=torch.float32)
+    running_var = torch.rand(channel_count, dtype=torch.float32) + 0.1
+    grad_out = torch.randn(shape, dtype=torch.float32)
+    device = flag_gems.device
+
+    res_grad_input, res_grad_weight, res_grad_bias = (
+        flag_gems.batch_norm_no_update_backward(
+            grad_out.to(device),
+            inp.to(device),
+            weight.to(device),
+            running_mean.to(device),
+            running_var.to(device),
+            1e-5,
+            output_mask=(True, True, True),
+        )
+    )
+
+    assert res_grad_input.shape == inp.shape
+    assert res_grad_input.dtype == inp.dtype
+    assert res_grad_weight.shape == weight.shape
+    assert res_grad_weight.dtype == weight.dtype
+    assert res_grad_bias.shape == weight.shape
+    assert res_grad_bias.dtype == weight.dtype
+    # The reduction over an empty plane contributes nothing.
+    assert (res_grad_input == 0).all()
+    assert (res_grad_weight == 0).all()
+    assert (res_grad_bias == 0).all()

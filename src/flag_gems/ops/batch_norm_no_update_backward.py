@@ -82,6 +82,7 @@ def batch_norm_no_update_backward_kernel(
     weight_grad_mask: tl.constexpr,
     bias_grad_mask: tl.constexpr,
     finalize: tl.constexpr,
+    acc_dtype: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
@@ -103,12 +104,10 @@ def batch_norm_no_update_backward_kernel(
     feat_pid = tl.program_id(axis=0)
     chunk_pid = tl.program_id(axis=1)
 
-    running_mean = tl.load(feat_pid + running_mean_pointer).to(tl.float32)
-    inv_std = 1.0 / tl.sqrt(
-        tl.load(feat_pid + running_var_pointer).to(tl.float32) + eps
-    )
+    running_mean = tl.load(feat_pid + running_mean_pointer).to(acc_dtype)
+    inv_std = 1.0 / tl.sqrt(tl.load(feat_pid + running_var_pointer).to(acc_dtype) + eps)
     if weight_pointer:
-        weight = tl.load(feat_pid + weight_pointer).to(tl.float32)
+        weight = tl.load(feat_pid + weight_pointer).to(acc_dtype)
         scale = weight * inv_std
     else:
         scale = inv_std
@@ -125,8 +124,8 @@ def batch_norm_no_update_backward_kernel(
     # correction term; it has no dependency on the completed reductions.
     # term1 = sum((input - mean) * inv_std * grad_output)
     # term2 = sum(grad_output)
-    term1 = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
-    term2 = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+    term1 = tl.zeros([BLOCK_M, BLOCK_N], dtype=acc_dtype)
+    term2 = tl.zeros([BLOCK_M, BLOCK_N], dtype=acc_dtype)
 
     for m_step in range(0, tl.cdiv(batch_dim, BLOCK_M)):
         for n_step in range(0, tl.cdiv(chunk_len, BLOCK_N)):
@@ -157,10 +156,10 @@ def batch_norm_no_update_backward_kernel(
                 + input_grad_spatial_stride * spatial_offset[None, :]
             )
 
-            curr_input = tl.load(curr_input_pointer, mask=mask).to(tl.float32)
+            curr_input = tl.load(curr_input_pointer, mask=mask).to(acc_dtype)
             curr_pre_lin = (curr_input - running_mean) * inv_std
             curr_grad_output = tl.load(curr_grad_output_pointer, mask=mask).to(
-                tl.float32
+                acc_dtype
             )
 
             term1 += curr_pre_lin * curr_grad_output
@@ -191,7 +190,7 @@ def batch_norm_no_update_backward_kernel(
                 term2.to(bias_grad_pointer.dtype.element_ty),
             )
     else:
-        # Chunked: park the raw fp64 partials in the scratch row; the finalize
+        # Chunked: park the raw partials in the scratch row; the finalize
         # kernel folds them and casts exactly once per channel.
         if weight_grad_mask:
             tl.store(
@@ -268,6 +267,8 @@ def batch_norm_no_update_backward(
             "batch_norm_no_update_backward requires both running_mean and running_var"
         )
 
+    param_dtype = weight.dtype if weight is not None else running_mean.dtype
+
     if output_mask[0]:
         input_grad = torch.empty_like(input_3d)
     else:
@@ -277,13 +278,13 @@ def batch_norm_no_update_backward(
         # dead-code-eliminates every store into it.
         input_grad = torch.empty((1,), dtype=input.dtype, device=input.device)
     if output_mask[1]:
-        weight_grad = torch.empty((feat_dim,), dtype=input.dtype, device=input.device)
+        weight_grad = torch.empty((feat_dim,), dtype=param_dtype, device=input.device)
     else:
-        weight_grad = torch.empty((1,), dtype=input.dtype, device=input.device)
+        weight_grad = torch.empty((1,), dtype=param_dtype, device=input.device)
     if output_mask[2]:
-        bias_grad = torch.empty((feat_dim,), dtype=input.dtype, device=input.device)
+        bias_grad = torch.empty((feat_dim,), dtype=param_dtype, device=input.device)
     else:
-        bias_grad = torch.empty((1,), dtype=input.dtype, device=input.device)
+        bias_grad = torch.empty((1,), dtype=param_dtype, device=input.device)
 
     if output_mask[0]:
         input_grad_strides = input_grad.stride()
@@ -298,6 +299,29 @@ def batch_norm_no_update_backward(
     # scratch row; a finalize pass folds the chunks per channel.
     nchunk = max(1, -(-spatial_dim // _CHUNK_SPATIAL_TARGET))
     chunk_size = -(-spatial_dim // nchunk)
+
+    # ATen accumulates parameter gradients in the input dtype's accumulate
+    # type: fp32 for fp16/bf16, and fp64 for fp64 inputs (no promotion on
+    # CUDA).  Forcing fp32 for fp64 inputs silently loses range/precision,
+    # so the accumulator dtype is a constexpr chosen here.  For fp16/bf16
+    # activations the chunked scratch stays fp32 (like ATen's fp32
+    # accumulate type); for fp64 inputs it stays fp64.
+    if input.dtype in (torch.float16, torch.bfloat16):
+        acc_dtype = tl.float32
+    else:
+        acc_dtype = tl.float64 if input.dtype == torch.float64 else tl.float32
+
+    # An empty batch or spatial axis has no elements to reduce. The kernel
+    # is guarded, so the parameter gradients stay zero-initialized and
+    # the input gradient stays whatever ATen returns (also zero-filled).
+    if input_3d.numel() == 0:
+        if output_mask[0]:
+            input_grad.zero_()
+        if output_mask[1]:
+            weight_grad.zero_()
+        if output_mask[2]:
+            bias_grad.zero_()
+        return (input_grad.view_as(input), weight_grad, bias_grad)
 
     if needs_reduce and nchunk > 1:
         w_partial = torch.empty(
@@ -335,6 +359,7 @@ def batch_norm_no_update_backward(
             weight_grad_mask=bool(output_mask[1]),
             bias_grad_mask=bool(output_mask[2]),
             finalize=nchunk == 1,
+            acc_dtype=acc_dtype,
         )
 
     if needs_reduce and nchunk > 1:
