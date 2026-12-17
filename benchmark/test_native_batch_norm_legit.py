@@ -206,5 +206,5 @@ def test_native_batch_norm_legit_backward():
         dtypes=consts.FLOAT_DTYPES,
         is_backward=True,
     )
-    bench.set_gems(_native_batch_norm_legit)
+    bench.set_gems(flag_gems._native_batch_norm_legit)
     bench.run()
