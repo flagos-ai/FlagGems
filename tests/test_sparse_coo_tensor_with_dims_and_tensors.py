@@ -46,6 +46,16 @@ def _native(
     )
 
 
+def _sparse_to_dense_for_check(tensor):
+    """Densify a COO result for value comparison, keeping KLX checks on CPU."""
+    if flag_gems.vendor_name == "kunlunxin" and utils.TO_CPU:
+        # Kunlunxin has no native sparse-to-dense kernel; the comparison runs
+        # on the host after the contract assertions below have checked the
+        # candidate tensor on its original device.
+        return tensor.cpu().coalesce().to_dense()
+    return tensor.coalesce().to_dense()
+
+
 def _assert_coo_close(res_out, ref_out):
     assert res_out.layout == torch.sparse_coo
     assert ref_out.layout == torch.sparse_coo
@@ -55,8 +65,8 @@ def _assert_coo_close(res_out, ref_out):
     assert res_out.dtype == ref_out.dtype
     assert res_out._nnz() == ref_out._nnz()
 
-    res_dense = res_out.coalesce().to_dense()
-    ref_dense = ref_out.coalesce().to_dense()
+    res_dense = _sparse_to_dense_for_check(res_out)
+    ref_dense = _sparse_to_dense_for_check(ref_out)
     if not utils.TO_CPU:
         ref_dense = ref_dense.to(flag_gems.device)
     utils.gems_assert_close(res_dense, ref_dense, ref_out.dtype)
@@ -103,7 +113,8 @@ def test_sparse_coo_tensor_redispatches_to_payload_device(on_cpu):
     expected = _native(2, 0, [4, 4], indices, values, values.dtype)
     assert result.device == values.device
     torch.testing.assert_close(
-        result.coalesce().to_dense(), expected.coalesce().to_dense()
+        _sparse_to_dense_for_check(result),
+        _sparse_to_dense_for_check(expected),
     )
 
 
