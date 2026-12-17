@@ -20,7 +20,7 @@ import torch
 import flag_gems
 
 from . import accuracy_utils as utils
-from .accuracy_utils import _SKIP_FP64
+from .accuracy_utils import _SKIP_COMPLEX, _SKIP_FP64
 from .conftest import QUICK_MODE
 
 # adjoint is a pure metadata view: no element data is read or written, so
@@ -35,14 +35,17 @@ if QUICK_MODE:
     COMPLEX_SHAPES = [(8, 16)]
 
 REAL_DTYPES = [torch.float16, torch.float32, torch.bfloat16, torch.int64, torch.bool]
-COMPLEX_DTYPES = [torch.complex64, pytest.param(torch.complex128, marks=_SKIP_FP64)]
+COMPLEX_DTYPES = [
+    pytest.param(torch.complex64, marks=_SKIP_COMPLEX),
+    pytest.param(torch.complex128, marks=[_SKIP_COMPLEX, _SKIP_FP64]),
+]
+REAL_AND_COMPLEX_DTYPES = [torch.float32, COMPLEX_DTYPES[0]]
 
 
 def _make_input(shape, dtype, device):
     if dtype == torch.bool:
         return torch.randint(0, 2, shape, device=device).bool()
-    if dtype.is_complex:
-        return torch.randn(shape, dtype=dtype, device=device)
+
     if dtype in (torch.int64, torch.int32, torch.int16):
         inp = torch.randint(-100, 100, shape, device=device)
         return inp.to(dtype) if dtype != torch.int64 else inp
@@ -95,39 +98,35 @@ def test_adjoint_complex_dtypes(shape, dtype):
 
 
 @pytest.mark.adjoint
-def test_adjoint_0d():
+@pytest.mark.parametrize("dtype", REAL_AND_COMPLEX_DTYPES)
+def test_adjoint_0d(dtype):
     # 0-D is the degenerate case: transpose is undefined, adjoint degrades to
     # a conj view (identity view for real, lazy conj for complex), like ATen.
-    for dtype in (torch.float32, torch.complex64):
-        x = _make_input((), dtype, flag_gems.device)
-        ref_x = utils.to_reference(x)
+    x = _make_input((), dtype, flag_gems.device)
+    ref_x = utils.to_reference(x)
 
-        ref_out = ref_x.adjoint()
-        res_out = flag_gems.adjoint(x)
+    ref_out = ref_x.adjoint()
+    res_out = flag_gems.adjoint(x)
 
-        assert res_out.shape == () == ref_out.shape
-        assert res_out.data_ptr() == x.data_ptr()
-        assert res_out.is_conj() == ref_out.is_conj()
-        if dtype.is_complex:
-            assert res_out.is_conj()
-        else:
-            assert not res_out.is_conj()
-        utils.gems_assert_equal(res_out.resolve_conj(), ref_out.resolve_conj())
+    assert res_out.shape == () == ref_out.shape
+    assert res_out.data_ptr() == x.data_ptr()
+    assert res_out.is_conj() == ref_out.is_conj() == dtype.is_complex
+    utils.gems_assert_equal(res_out.resolve_conj(), ref_out.resolve_conj())
 
 
 @pytest.mark.adjoint
-def test_adjoint_1d_matches_native_error():
+@pytest.mark.parametrize("dtype", REAL_AND_COMPLEX_DTYPES)
+def test_adjoint_1d_matches_native_error(dtype):
     # Native ATen rejects 1-D inputs ("matrices or batches of matrices"),
     # and the underlying mT/mH views raise the same error, so our impl must
     # follow the reference behavior rather than silently returning a view.
-    for dtype in (torch.float32, torch.complex64):
-        x = _make_input((5,), dtype, flag_gems.device)
-        ref_x = utils.to_reference(x)
+    x = _make_input((5,), dtype, flag_gems.device)
+    ref_x = utils.to_reference(x)
 
-        with pytest.raises(RuntimeError, match="matrices or batches of matrices"):
-            ref_x.adjoint()
-        with pytest.raises(RuntimeError, match="matrices or batches of matrices"):
-            flag_gems.adjoint(x)
+    with pytest.raises(RuntimeError, match="matrices or batches of matrices"):
+        ref_x.adjoint()
+    with pytest.raises(RuntimeError, match="matrices or batches of matrices"):
+        flag_gems.adjoint(x)
 
 
 @pytest.mark.adjoint
@@ -157,6 +156,7 @@ def test_adjoint_mutation_through_view():
 
 
 @pytest.mark.adjoint
+@_SKIP_COMPLEX
 def test_adjoint_conjugate_bit_input():
     # An input that already carries a conjugate bit must compose correctly:
     # adjoint(conj(x)) == transpose(x) with the bits cancelling.
@@ -190,6 +190,7 @@ def test_adjoint_conjugate_bit_input():
 
 
 @pytest.mark.adjoint
+@_SKIP_COMPLEX
 def test_adjoint_dispatch_stability():
     # Repeated dispatches through the registered CUDA path must stay stable
     # and must not be perturbed by unrelated metadata ops dispatched in

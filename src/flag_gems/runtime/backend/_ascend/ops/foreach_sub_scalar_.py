@@ -29,9 +29,13 @@ is chosen as the largest power of two (up to 16384 elements) that divides every
 length in the group, and non-divisible groups fall back to a masked 8192 tile.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 8192
 _BLOCK_STRIDED = 1024
@@ -398,6 +402,7 @@ def _launch_one(t, sv, is_ts, native):
 
 
 def foreach_sub_scalar_(self, scalar):
+    logger.debug("GEMS_ASCEND FOREACH_SUB_SCALAR_")
     if isinstance(self, torch.Tensor):
         tensors = [self]
     elif isinstance(self, (list, tuple)):

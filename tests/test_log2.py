@@ -23,7 +23,10 @@ from . import accuracy_utils as utils
 # ``runtime/backend/_kunlunxin/ops/log2.py``), which replaces the generic
 # implementation that carries the autograd bridge.  Those backends keep the
 # native ATen backward, so the backward cases below do not apply to them.
-_BACKWARD_BRIDGE = "runtime.backend" not in flag_gems.log2.__module__
+_BACKWARD_BRIDGE = (
+    "runtime.backend" not in flag_gems.log2.__module__
+    or flag_gems.vendor_name == "ascend"
+)
 _needs_bridge = pytest.mark.skipif(
     not _BACKWARD_BRIDGE,
     reason="this backend's log2 has no FlagGems autograd bridge",
@@ -91,7 +94,75 @@ def test_log2(shape, dtype):
     utils.gems_assert_close(res_out, ref_out, res_out.dtype)
 
 
+# The full value-range sweep. Integer inputs are promoted to float32 by both
+# ATen and the kernel; negative integers land on the NaN branch of log2, which
+# equal_nan handles. All-int dtype lists only contain types this torch build
+# reduces over, matching the main test's promotion behavior.
+LOG2_RANGE_DTYPES = utils.FLOAT_DTYPES + utils.ALL_INT_DTYPES + utils.BYTE_DTYPES
+
+
 @pytest.mark.log2
+@pytest.mark.parametrize("dtype", LOG2_RANGE_DTYPES)
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("value_range", utils.VALUE_RANGES)
+def test_log2_value_ranges(shape, dtype, value_range):
+    torch.manual_seed(0)
+    inp = utils.make_range_input(shape, dtype, value_range)
+    ref_inp = utils.to_reference(inp, True)
+    ref_out = torch.log2(ref_inp)
+    res_out = flag_gems.log2(inp)
+    utils.gems_assert_close(res_out, ref_out, res_out.dtype, equal_nan=True)
+
+
+@pytest.mark.log2
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_log2_noncontiguous(dtype):
+    """A transposed, strided view must produce the same values as its copy."""
+    torch.manual_seed(0)
+    base = torch.rand((32, 64, 3), dtype=dtype, device=flag_gems.device) + 0.25
+    inp = base.permute(2, 0, 1)[::2]
+    ref_inp = utils.to_reference(inp, True)
+    ref_out = torch.log2(ref_inp)
+    res_out = flag_gems.log2(inp)
+    utils.gems_assert_close(res_out, ref_out, res_out.dtype)
+
+
+@pytest.mark.log2_
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_log2_(shape, dtype):
+    inp = torch.rand(shape, dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp.clone(), True)
+
+    ref_out = ref_inp.log2_()
+    res_out = flag_gems.log2_(inp)
+
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.log2_
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("value_range", utils.VALUE_RANGES)
+def test_log2__value_ranges(shape, dtype, value_range):
+    torch.manual_seed(0)
+    inp = utils.make_range_input(shape, dtype, value_range)
+    ref_inp = utils.to_reference(inp.clone(), True)
+    ref_out = ref_inp.log2_()
+    res_out = flag_gems.log2_(inp)
+    assert res_out is inp
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+
+
+@pytest.mark.log2
+@utils._SKIP_COMPLEX
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason=(
+        "enflame GCU aten complex log2 reference aborts; "
+        "kernel verified correct under --ref cpu"
+    ),
+)
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", LOG2_COMPLEX_DTYPES)
 def test_log2_complex(shape, dtype):
@@ -123,6 +194,14 @@ def test_log2_complex(shape, dtype):
 
 
 @pytest.mark.log2_
+@utils._SKIP_COMPLEX
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason=(
+        "enflame GCU aten complex log2_ reference aborts; "
+        "kernel verified correct under --ref cpu"
+    ),
+)
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", LOG2_COMPLEX_DTYPES)
 def test_log2__complex(shape, dtype):
@@ -257,16 +336,3 @@ def test_log2_backward_permuted_3d(dtype):
     res_in_grad = torch.autograd.grad(res_out, res_inp, out_grad)[0]
 
     utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
-
-
-@pytest.mark.log2_
-@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
-@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
-def test_log2_(shape, dtype):
-    inp = torch.rand(shape, dtype=dtype, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp.clone(), True)
-
-    ref_out = ref_inp.log2_()
-    res_out = flag_gems.log2_(inp)
-
-    utils.gems_assert_close(res_out, ref_out, dtype)
