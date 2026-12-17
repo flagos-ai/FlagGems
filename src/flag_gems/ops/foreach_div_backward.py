@@ -387,7 +387,7 @@ def foreach_div_backward(
     (``grads[i], self[i], other[i]``) with the grad list first, matching the
     ``div_backward`` entry point convention.
     """
-    logger.debug("GEMS _FOREACH_DIV_BACKWARD")
+    logger.debug("GEMS FOREACH_DIV_BACKWARD")
     grad_list = list(check_tensor_list(grad_output))
     self_list = list(check_tensor_list(self_))
     other_list = list(check_tensor_list(other))
