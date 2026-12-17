@@ -16,7 +16,6 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.digamma_backward import DigammaFunction  # noqa: flag_gems_dispatch
 
 from . import accuracy_utils as utils
 
@@ -40,7 +39,7 @@ def test_digamma_backward(shape, dtype):
     (ref_grad_in,) = torch.autograd.grad(ref_out, ref_inp, ref_grad)
 
     res_inp = inp.clone().requires_grad_(True)
-    res_out = DigammaFunction.apply(res_inp)
+    res_out = flag_gems.digamma(res_inp)
     assert res_out.grad_fn is not None
     assert "DigammaFunction" in type(res_out.grad_fn).__name__
     (res_grad,) = torch.autograd.grad(res_out, res_inp, grad_out)
@@ -83,17 +82,13 @@ def test_digamma_backward_non_contiguous(dtype):
     (ref_grad_in,) = torch.autograd.grad(torch.digamma(ref_inp), ref_inp, ref_grad)
 
     res_inp = x.clone().requires_grad_(True)
-    res_out = DigammaFunction.apply(res_inp)
+    res_out = flag_gems.digamma(res_inp)
     (res_grad,) = torch.autograd.grad(res_out, res_inp, grad)
 
     utils.gems_assert_close(res_grad, ref_grad_in, dtype)
 
 
 @pytest.mark.digamma_backward
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "kunlunxin",
-    reason="Kunlunxin Triton trigamma differs from ATen bit-exact CUDA kernel near poles",
-)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_digamma_backward_negative_input(dtype):
     """Negative inputs exercise the reflection branch, x in (-3, -0.5).
@@ -165,7 +160,7 @@ def test_digamma_backward_use_gems_entry():
         lib._destroy()
 
     res_inp = x.clone().requires_grad_(True)
-    res_out = DigammaFunction.apply(res_inp)
+    res_out = flag_gems.digamma(res_inp)
     (res_grad,) = torch.autograd.grad(res_out, res_inp, grad)
 
     # Compare on the CPU explicitly. Under ``--ref cpu`` ``utils.to_cpu`` moves
