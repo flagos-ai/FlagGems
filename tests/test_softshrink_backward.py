@@ -16,7 +16,6 @@
 import pytest
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
-from triton import knobs
 
 import flag_gems
 from flag_gems.runtime import torch_device_fn
@@ -30,11 +29,6 @@ TOL = {
     torch.float32: (3e-05, 2e-06),
     torch.float64: (2e-12, 2e-13),
 }
-CASES = [
-    pytest.param(
-        "softshrink", marks=[pytest.mark.softshrink, pytest.mark.softshrink_backward]
-    )
-]
 
 
 def native(op, x, **kw):
@@ -52,7 +46,7 @@ def value(shape, dtype, strided):
 def check(op, x, g, **kw):
     xref = x.detach().requires_grad_()
     expected = torch.autograd.grad(native("softshrink", xref, **kw), xref, g)[0]
-    actual = getattr(flag_gems, "softshrink_backward")(g, x, **kw)
+    actual = flag_gems.softshrink_backward(g, x, **kw)
     torch.testing.assert_close(
         actual, expected, rtol=TOL[x.dtype][0], atol=TOL[x.dtype][1], equal_nan=True
     )
@@ -67,10 +61,25 @@ def check(op, x, g, **kw):
     )
 
 
-@pytest.mark.softshrink_backward_out
-@pytest.mark.softshrink
 @pytest.mark.softshrink_backward
-@pytest.mark.parametrize("op", CASES)
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("lambd", [0.5, 1.0, 0.0])
+def test_softshrink_backward(shape, dtype, lambd):
+    res_inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    res_grad = torch.randn_like(res_inp)
+
+    ref_inp = utils.to_reference(res_inp, True)
+    ref_grad = utils.to_reference(res_grad, True)
+
+    ref_in_grad = torch.ops.aten.softshrink_backward(ref_grad, ref_inp, lambd)
+    res_in_grad = flag_gems.softshrink_backward(res_grad, res_inp, lambd)
+
+    utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
+
+
+@pytest.mark.softshrink_backward
+@pytest.mark.parametrize("op", ["softshrink"])
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("shape", [(), (0,), (257,), (3, 7), (2, 17, 31)])
 @pytest.mark.parametrize("strided", [False, True])
@@ -83,13 +92,11 @@ def test_vjp(op, dtype, shape, strided):
     torch.manual_seed(20261123)
     x, g = (value(shape, dtype, strided), value(shape, dtype, strided))
     before = (x.clone(), g.clone())
-    check("softshrink", x, g)
+    check("softshrink", x, g, lambd=0.5)
     torch.testing.assert_close(x, before[0])
     torch.testing.assert_close(g, before[1])
 
 
-@pytest.mark.softshrink_backward_out
-@pytest.mark.softshrink
 @pytest.mark.softshrink_backward
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("lambd", [0.0, 0.5, 2.0])
@@ -107,8 +114,6 @@ def test_softshrink_boundaries(dtype, lambd):
     check("softshrink", x, torch.ones_like(x), lambd=lambd)
 
 
-@pytest.mark.softshrink_backward_out
-@pytest.mark.softshrink
 @pytest.mark.softshrink_backward
 @pytest.mark.skipif(
     torch_device_fn.device_count() < 2, reason="requires two visible devices"
@@ -126,13 +131,17 @@ def test_backward_input_device_guard():
         assert torch_device_fn.current_device() == 0
 
 
-@pytest.mark.softshrink
-@pytest.mark.softshrink_backward
-@pytest.mark.softshrink_backward_out
 @pytest.mark.parametrize("grad_dtype", [*utils.FLOAT_DTYPES, torch.float64])
 @pytest.mark.parametrize("saved_dtype", [*utils.FLOAT_DTYPES, torch.float64])
 @pytest.mark.parametrize(
-    "destination", [None, torch.float16, torch.bfloat16, torch.float32, torch.float64]
+    "destination",
+    [
+        pytest.param(None, marks=pytest.mark.softshrink_backward),
+        pytest.param(torch.float16, marks=pytest.mark.softshrink_backward_out),
+        pytest.param(torch.bfloat16, marks=pytest.mark.softshrink_backward_out),
+        pytest.param(torch.float32, marks=pytest.mark.softshrink_backward_out),
+        pytest.param(torch.float64, marks=pytest.mark.softshrink_backward_out),
+    ],
 )
 @pytest.mark.parametrize("layout", ["contiguous", "strided", "broadcast"])
 def test_backward_mixed_dtype_contract(grad_dtype, saved_dtype, destination, layout):
@@ -174,9 +183,6 @@ def test_backward_mixed_dtype_contract(grad_dtype, saved_dtype, destination, lay
     utils.gems_assert_close(actual, utils.to_reference(expected), expected.dtype)
 
 
-@pytest.mark.softshrink
-@pytest.mark.softshrink_backward
-@pytest.mark.softshrink_backward_out
 @pytest.mark.parametrize(
     "pair",
     [(torch.int32, dtype) for dtype in utils.FLOAT_DTYPES]
@@ -187,7 +193,14 @@ def test_backward_mixed_dtype_contract(grad_dtype, saved_dtype, destination, lay
         (torch.int64, torch.int64),
     ],
 )
-@pytest.mark.parametrize("destination", [None, torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "destination",
+    [
+        pytest.param(None, marks=pytest.mark.softshrink_backward),
+        pytest.param(torch.float32, marks=pytest.mark.softshrink_backward_out),
+        pytest.param(torch.float64, marks=pytest.mark.softshrink_backward_out),
+    ],
+)
 @pytest.mark.parametrize("layout", ["contiguous", "strided", "broadcast"])
 def test_backward_integral_promotion(pair, destination, layout):
     grad_dtype, saved_dtype = pair
@@ -234,15 +247,18 @@ def test_backward_integral_promotion(pair, destination, layout):
     utils.gems_assert_close(actual, utils.to_reference(expected), expected.dtype)
 
 
-@pytest.mark.softshrink
-@pytest.mark.softshrink_backward
-@pytest.mark.softshrink_backward_out
 @pytest.mark.parametrize("dtype", [*utils.FLOAT_DTYPES, torch.float64])
 @pytest.mark.parametrize("parameter", [0.9999, 1.0001, 1.23456789012345])
 @pytest.mark.parametrize(
     "layout,target_dtype",
-    [("contiguous", None), ("strided", None)]
-    + [("strided_out", target) for target in [*utils.FLOAT_DTYPES, torch.float64]],
+    [
+        pytest.param("contiguous", None, marks=pytest.mark.softshrink_backward),
+        pytest.param("strided", None, marks=pytest.mark.softshrink_backward),
+    ]
+    + [
+        pytest.param("strided_out", target, marks=pytest.mark.softshrink_backward_out)
+        for target in [*utils.FLOAT_DTYPES, torch.float64]
+    ],
 )
 def test_backward_scalar_precision(dtype, parameter, layout, target_dtype):
     if flag_gems.vendor_name == "enflame" and (
@@ -315,13 +331,8 @@ class NoNativeCompute(TorchDispatchMode):
         return func(*args, **kwargs or {})
 
 
-OPS = ["softshrink"]
-
-
-@pytest.mark.softshrink_backward_out
-@pytest.mark.softshrink
-@pytest.mark.softshrink_backward
-@pytest.mark.parametrize("op", ("softshrink",) + ())
+@pytest.mark.softshrink_backward_integration
+@pytest.mark.parametrize("op", ("softshrink",))
 def test_registered_forward_backward(op):
     xs = [torch.randn(7, 13, device=flag_gems.device, requires_grad=True)]
     refs = [xs[0].detach().requires_grad_()]
@@ -349,12 +360,12 @@ def test_registered_forward_backward(op):
         torch.testing.assert_close(a, b, rtol=3e-05, atol=2e-06)
 
 
-@pytest.mark.softshrink_backward_out
-@pytest.mark.softshrink
-@pytest.mark.softshrink_backward
+@pytest.mark.softshrink_backward_integration
 @pytest.mark.parametrize("op", ("softshrink",))
 @pytest.mark.parametrize("out", [False, True])
 def test_registered_backward_schema(op, out, monkeypatch):
+    from triton import knobs
+
     g = torch.randn(57, device=flag_gems.device)
     x = torch.randn_like(g)
     extra = [0.5]
@@ -383,8 +394,6 @@ def test_registered_backward_schema(op, out, monkeypatch):
     torch.testing.assert_close(actual, want, rtol=TOL[g.dtype][0], atol=TOL[g.dtype][1])
 
 
-@pytest.mark.softshrink
-@pytest.mark.softshrink_backward
 @pytest.mark.softshrink_backward_out
 @pytest.mark.parametrize("op", ["softshrink"])
 def test_out_partial_overlap(op):
@@ -403,7 +412,7 @@ def test_out_partial_overlap(op):
             g, x, *extra, grad_input=target
         )
     with pytest.raises(RuntimeError):
-        getattr(flag_gems, "softshrink_backward_out")(g, x, *extra, grad_input=target)
+        flag_gems.softshrink_backward_out(g, x, *extra, grad_input=target)
 
 
 def make_tensor(shape, dtype, device, strided=False):
@@ -412,16 +421,8 @@ def make_tensor(shape, dtype, device, strided=False):
     return torch.randn(shape, dtype=dtype, device=device)
 
 
-@pytest.mark.softshrink_backward_out
-@pytest.mark.softshrink
-@pytest.mark.softshrink_backward
-@pytest.mark.parametrize(
-    "op",
-    [
-        pytest.param("softshrink", marks=getattr(pytest.mark, "softshrink_backward"))
-        for op in OPS
-    ],
-)
+@pytest.mark.softshrink_backward_integration
+@pytest.mark.parametrize("op", ["softshrink"])
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("strided", [False, True])
 def test_pointwise_autograd(op, dtype, strided):
@@ -438,8 +439,6 @@ def test_pointwise_autograd(op, dtype, strided):
 
 
 @pytest.mark.softshrink_backward_out
-@pytest.mark.softshrink
-@pytest.mark.softshrink_backward
 @pytest.mark.parametrize("op", ["softshrink"])
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("target_dtype", utils.FLOAT_DTYPES)
@@ -457,7 +456,7 @@ def test_native_out(op, dtype, target_dtype, layout):
     getattr(torch.ops.aten, "softshrink_backward").grad_input(
         *args, grad_input=expected
     )
-    result = getattr(flag_gems, "softshrink_backward_out")(*args, grad_input=target)
+    result = flag_gems.softshrink_backward_out(*args, grad_input=target)
     assert result is target
     torch.testing.assert_close(result, expected, rtol=TOL[dtype][0], atol=TOL[dtype][1])
 

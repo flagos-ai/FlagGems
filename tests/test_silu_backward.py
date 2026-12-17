@@ -16,7 +16,6 @@
 import pytest
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
-from triton import knobs
 
 import flag_gems
 from flag_gems.runtime import torch_device_fn
@@ -30,7 +29,6 @@ TOL = {
     torch.float32: (3e-05, 2e-06),
     torch.float64: (2e-12, 2e-13),
 }
-CASES = [pytest.param("silu", marks=pytest.mark.silu_backward)]
 
 
 def native(op, x, **kw):
@@ -48,7 +46,7 @@ def value(shape, dtype, strided):
 def check(op, x, g, **kw):
     xref = x.detach().requires_grad_()
     expected = torch.autograd.grad(native("silu", xref, **kw), xref, g)[0]
-    actual = getattr(flag_gems, "silu_backward")(g, x, **kw)
+    actual = flag_gems.silu_backward(g, x, **kw)
     utils.gems_assert_close(
         actual,
         utils.to_reference(expected),
@@ -79,9 +77,8 @@ def check(op, x, g, **kw):
         )
 
 
-@pytest.mark.silu_backward_out
 @pytest.mark.silu_backward
-@pytest.mark.parametrize("op", CASES)
+@pytest.mark.parametrize("op", ["silu"])
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("shape", [(), (0,), (257,), (3, 7), (2, 17, 31)])
 @pytest.mark.parametrize("strided", [False, True])
@@ -104,7 +101,6 @@ def test_vjp(op, dtype, shape, strided):
         torch.testing.assert_close(g, before[1])
 
 
-@pytest.mark.silu_backward_out
 @pytest.mark.silu_backward
 @pytest.mark.skipif(
     torch_device_fn.device_count() < 2, reason="requires two visible devices"
@@ -130,12 +126,17 @@ def test_backward_input_device_guard():
         assert torch_device_fn.current_device() == 0
 
 
-@pytest.mark.silu_backward
-@pytest.mark.silu_backward_out
 @pytest.mark.parametrize("grad_dtype", [*utils.FLOAT_DTYPES, torch.float64])
 @pytest.mark.parametrize("saved_dtype", [*utils.FLOAT_DTYPES, torch.float64])
 @pytest.mark.parametrize(
-    "destination", [None, torch.float16, torch.bfloat16, torch.float32, torch.float64]
+    "destination",
+    [
+        pytest.param(None, marks=pytest.mark.silu_backward),
+        pytest.param(torch.float16, marks=pytest.mark.silu_backward_out),
+        pytest.param(torch.bfloat16, marks=pytest.mark.silu_backward_out),
+        pytest.param(torch.float32, marks=pytest.mark.silu_backward_out),
+        pytest.param(torch.float64, marks=pytest.mark.silu_backward_out),
+    ],
 )
 @pytest.mark.parametrize("layout", ["contiguous", "strided", "broadcast"])
 def test_backward_mixed_dtype_contract(grad_dtype, saved_dtype, destination, layout):
@@ -180,8 +181,6 @@ def test_backward_mixed_dtype_contract(grad_dtype, saved_dtype, destination, lay
     utils.gems_assert_close(actual, utils.to_reference(expected), expected.dtype)
 
 
-@pytest.mark.silu_backward
-@pytest.mark.silu_backward_out
 @pytest.mark.parametrize(
     "pair",
     [(torch.int32, dtype) for dtype in utils.FLOAT_DTYPES]
@@ -192,7 +191,14 @@ def test_backward_mixed_dtype_contract(grad_dtype, saved_dtype, destination, lay
         (torch.int64, torch.int64),
     ],
 )
-@pytest.mark.parametrize("destination", [None, torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "destination",
+    [
+        pytest.param(None, marks=pytest.mark.silu_backward),
+        pytest.param(torch.float32, marks=pytest.mark.silu_backward_out),
+        pytest.param(torch.float64, marks=pytest.mark.silu_backward_out),
+    ],
+)
 @pytest.mark.parametrize("layout", ["contiguous", "strided", "broadcast"])
 def test_backward_integral_promotion(pair, destination, layout):
     if flag_gems.vendor_name == "enflame":
@@ -269,12 +275,8 @@ class NoNativeCompute(TorchDispatchMode):
         return func(*args, **kwargs or {})
 
 
-OPS = ["silu"]
-
-
-@pytest.mark.silu_backward_out
-@pytest.mark.silu_backward
-@pytest.mark.parametrize("op", ("silu",) + ())
+@pytest.mark.silu_backward_integration
+@pytest.mark.parametrize("op", ("silu",))
 def test_registered_forward_backward(op):
     xs = [torch.randn(7, 13, device=flag_gems.device, requires_grad=True)]
     refs = [xs[0].detach().requires_grad_()]
@@ -306,11 +308,12 @@ def test_registered_forward_backward(op):
             torch.testing.assert_close(a, b, rtol=3e-05, atol=2e-06)
 
 
-@pytest.mark.silu_backward_out
-@pytest.mark.silu_backward
+@pytest.mark.silu_backward_integration
 @pytest.mark.parametrize("op", ("silu",))
 @pytest.mark.parametrize("out", [False, True])
 def test_registered_backward_schema(op, out, monkeypatch):
+    from triton import knobs
+
     g = torch.randn(57, device=flag_gems.device)
     x = torch.randn_like(g)
     extra = []
@@ -349,7 +352,6 @@ def test_registered_backward_schema(op, out, monkeypatch):
         )
 
 
-@pytest.mark.silu_backward
 @pytest.mark.silu_backward_out
 @pytest.mark.parametrize("op", ["silu"])
 def test_out_partial_overlap(op):
@@ -363,7 +365,7 @@ def test_out_partial_overlap(op):
             g, x, *extra, grad_input=target
         )
     with pytest.raises(RuntimeError):
-        getattr(flag_gems, "silu_backward_out")(g, x, *extra, grad_input=target)
+        flag_gems.silu_backward_out(g, x, *extra, grad_input=target)
 
 
 def make_tensor(shape, dtype, device, strided=False):
@@ -372,12 +374,8 @@ def make_tensor(shape, dtype, device, strided=False):
     return torch.randn(shape, dtype=dtype, device=device)
 
 
-@pytest.mark.silu_backward_out
-@pytest.mark.silu_backward
-@pytest.mark.parametrize(
-    "op",
-    [pytest.param("silu", marks=getattr(pytest.mark, "silu_backward")) for op in OPS],
-)
+@pytest.mark.silu_backward_integration
+@pytest.mark.parametrize("op", ["silu"])
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("strided", [False, True])
 def test_pointwise_autograd(op, dtype, strided):
@@ -402,7 +400,6 @@ def test_pointwise_autograd(op, dtype, strided):
 
 
 @pytest.mark.silu_backward_out
-@pytest.mark.silu_backward
 @pytest.mark.parametrize("op", ["silu"])
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("target_dtype", utils.FLOAT_DTYPES)
@@ -426,7 +423,7 @@ def test_native_out(op, dtype, target_dtype, layout):
         ref_args = args
     expected = torch.empty(31, device=ref_args[0].device, dtype=target_dtype)
     getattr(torch.ops.aten, "silu_backward").grad_input(*ref_args, grad_input=expected)
-    result = getattr(flag_gems, "silu_backward_out")(*args, grad_input=target)
+    result = flag_gems.silu_backward_out(*args, grad_input=target)
     assert result is target
     utils.gems_assert_close(
         result,
@@ -456,7 +453,7 @@ def _restore_registrar_state():
         flag_gems.current_work_registrar = previous
 
 
-@pytest.mark.silu_backward
+@pytest.mark.silu_backward_integration
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("strided", [False, True])
 def test_second_derivatives_input_and_incoming_gradient(dtype, strided):
@@ -494,7 +491,7 @@ def test_second_derivatives_input_and_incoming_gradient(dtype, strided):
             )
 
 
-@pytest.mark.silu_backward
+@pytest.mark.silu_backward_integration
 def test_double_precision_gradcheck_and_gradgradcheck():
     if flag_gems.vendor_name != "nvidia":
         pytest.skip("double-precision numerical differentiation is checked on NVIDIA")
