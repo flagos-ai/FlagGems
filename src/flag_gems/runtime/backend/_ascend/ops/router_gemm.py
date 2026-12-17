@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 from pathlib import Path
 
 import torch
@@ -26,6 +27,8 @@ from .bmm import cube_tile_fits_910b, gemm_default_config
 EXPAND_CONFIG_FILENAME = str(
     Path(__file__).resolve().parent.parent / "router_gemm_ascend_expand.yaml"
 )
+
+logger = logging.getLogger(__name__)
 
 
 @libentry()
@@ -273,6 +276,7 @@ router_cube_tuned = libentry()(
 
 def router_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """Compute router scores with FP32 accumulation and output."""
+    logger.debug("GEMS_ASCEND ROUTER_GEMM")
     if x.ndim != 2 or weight.ndim != 2 or x.shape[1] != weight.shape[1]:
         raise ValueError("router_gemm expects x[M, K] and weight[N, K]")
     if x.device != weight.device or x.dtype != weight.dtype:

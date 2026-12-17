@@ -191,7 +191,7 @@ def normal_tt_fused_kernel(
 
 
 def normal_(self, mean=0, std=1, *, generator=None):
-    logger.debug("GEMS_ENFLAME NORMAL_")
+    logger.debug("GEMS_ENFLAME_GCU400 NORMAL_")
     shape = self.shape
     device = self.device
     N = volume(shape)
@@ -230,7 +230,7 @@ def normal_(self, mean=0, std=1, *, generator=None):
 
 
 def normal_tensor_tensor(mean, std, *, generator=None):
-    logger.debug("GEMS_ENFLAME NORMAL_TENSOR_TENSOR")
+    logger.debug("GEMS_ENFLAME_GCU400 NORMAL_TENSOR_TENSOR")
     shape = broadcast_shapes([mean.shape, std.shape])
     device = mean.device
     N = volume(shape)
@@ -315,7 +315,7 @@ def normal_tf_fused_kernel(
 
 
 def normal_tensor_float(mean, std, *, generator=None):
-    logger.debug("GEMS_ENFLAME NORMAL_TENSOR_FLOAT")
+    logger.debug("GEMS_ENFLAME_GCU400 NORMAL_TENSOR_FLOAT")
     shape = mean.shape
     device = mean.device
     N = volume(shape)
@@ -395,7 +395,7 @@ def normal_ft_fused_kernel(
 
 
 def normal_float_tensor(mean, std, *, generator=None):
-    logger.debug("GEMS_ENFLAME NORMAL_FLOAT_TENSOR")
+    logger.debug("GEMS_ENFLAME_GCU400 NORMAL_FLOAT_TENSOR")
     shape = std.shape
     device = std.device
     N = volume(shape)

@@ -419,7 +419,6 @@ def _launch_addmm_gemm(bias, mat1, mat2, out, alpha, beta):
             out.stride(1),
             dot_out_dtype=dot_out_dtype,
             GROUP_M=8,
-            enable_auto_blockify=True,
             BIAS_IS_VECTOR=bias_is_vector,
             BIAS_IS_SCALAR=bias_is_scalar,
             BETA_IS_ZERO=beta == 0,
@@ -513,15 +512,12 @@ def _launch_small_square_addmm(bias, mat1, mat2, out, alpha, beta):
             partial,
             N,
             bm,
-            enable_auto_blockify=True,
             num_warps=4,
             num_stages=2,
         )
         grid_size = min(triton.cdiv(M * N, 8192), 65535)
         if alpha == 1 and beta == 1:
-            _addmm_small_add[(grid_size,)](
-                partial, bias, out, N, enable_auto_blockify=True
-            )
+            _addmm_small_add[(grid_size,)](partial, bias, out, N)
         else:
             _addmm_small_finish[(grid_size,)](
                 partial,
@@ -532,7 +528,6 @@ def _launch_small_square_addmm(bias, mat1, mat2, out, alpha, beta):
                 N,
                 UNIT=False,
                 BETA_IS_ZERO=beta == 0,
-                enable_auto_blockify=True,
             )
     return out
 

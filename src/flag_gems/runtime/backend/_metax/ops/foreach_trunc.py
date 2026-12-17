@@ -35,9 +35,13 @@ only three runtime arguments and no constexpr keywords: the per-call host cost
 is now the dominant term on small and mid-size workloads.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 1024  # flat kernel tile (module constant, no launch kwarg)
 _BLOCK2 = 4096  # 2-byte flat tile: 16B per lane instead of 8B at 1024
@@ -465,6 +469,7 @@ def _launch_single(t, o, n, kind):
 
 
 def foreach_trunc(self):
+    logger.debug("GEMS_METAX FOREACH_TRUNC")
     tensors = self if isinstance(self, (list, tuple)) else [self]
     n_t = len(tensors)
     if n_t == 0:
