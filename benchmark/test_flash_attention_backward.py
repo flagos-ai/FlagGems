@@ -733,7 +733,8 @@ def _sdp_flash_attn_bwd_aten(
     scale=None,
 ):
     inputs = (dOut_bshd, Q_bshd, K_bshd, V_bshd, out_bshd)
-    if _NATIVE_SDPA_BHSD:
+    if _NATIVE_SDPA_BHSD or flag_gems.vendor_name == "enflame":
+        # GCU aten SDPA flash backward expects the canonical BHSD layout.
         inputs = tuple(tensor.transpose(1, 2) for tensor in inputs)
     return torch.ops.aten._scaled_dot_product_flash_attention_backward(
         *inputs,
@@ -787,10 +788,6 @@ def _sdp_flash_attn_bwd_gems(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="aten and cpu dosenot support",
-)
 @pytest.mark.scaled_dot_product_flash_attention_backward
 @pytest.mark.parametrize("is_causal", [False, True])
 def test_perf_scaled_dot_product_flash_attention_backward(is_causal):
