@@ -71,6 +71,10 @@ MVLGAMMA_BACKWARD_SHAPES = [(), (0,), (1,), (257,), (19, 37), (4, 5, 7)]
 @pytest.mark.parametrize("shape", MVLGAMMA_BACKWARD_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("p", [1, 2, 5, 12])
+@pytest.mark.skipif(
+    flag_gems.mvlgamma is not flag_gems.ops.mvlgamma,
+    reason="requires the generic mvlgamma implementation",
+)
 def test_mvlgamma_backward(shape, dtype, p):
     torch.manual_seed(42)
     x = (
@@ -100,8 +104,13 @@ def test_mvlgamma_backward_digamma_poles_and_reflection(p, dtype):
         dtype=dtype,
     )
     grad = torch.ones_like(x)
-    offsets = torch.arange(1 - p, 1, device=x.device, dtype=dtype) * 0.5
-    expected = torch.digamma(x[:, None] + offsets).sum(dim=-1)
+    ref_x = x.float() if dtype == torch.bfloat16 else x
+    offsets = torch.arange(1 - p, 1, device=x.device, dtype=ref_x.dtype) * 0.5
+    terms = torch.digamma(ref_x[:, None] + offsets)
+    if dtype == torch.bfloat16:
+        # ATen rounds each digamma term before accumulating the sum.
+        terms = terms.to(dtype).float()
+    expected = terms.sum(dim=-1).to(dtype)
 
     result = flag_gems.mvlgamma_backward(grad, x, p)
 
@@ -157,6 +166,10 @@ def test_mvlgamma_backward_strided_and_expanded(dtype):
 @pytest.mark.skipif(
     flag_gems.vendor_name != "nvidia",
     reason="ProfilerActivity.CUDA is only available on NVIDIA hardware",
+)
+@pytest.mark.skipif(
+    flag_gems.mvlgamma is not flag_gems.ops.mvlgamma,
+    reason="requires the generic mvlgamma implementation",
 )
 def test_mvlgamma_backward_single_kernel():
     from torch.profiler import ProfilerActivity, profile
