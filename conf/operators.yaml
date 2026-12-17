@@ -1067,6 +1067,18 @@ ops:
   - Math
   stages:
   - alpha: '5.1'
+- id: addcdiv_backward
+  description: Computes all three addcdiv input gradients in one fused Triton launch.
+  for:
+  - addcdiv
+  labels:
+  - aten
+  - KernelGen
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: addcdiv_out
   description: 'A variant of `addcdiv()` that assigns the output to the given `out`
     parameter..
@@ -1291,6 +1303,18 @@ ops:
   - BLAS
   stages:
   - alpha: '5.4'
+- id: addmv_backward
+  description: Computes all three addmv input gradients in one fused tiled Triton launch.
+  for:
+  - addmv
+  labels:
+  - aten
+  - KernelGen
+  - BLAS
+  kind:
+  - BLAS
+  stages:
+  - alpha: '5.6'
 - id: addmv_out
   description: 'Performs a matrix-vector product of the matrix `mat` and the vector
     `vec`.
@@ -23519,6 +23543,19 @@ ops:
   - Reduction
   stages:
   - alpha: '5.5'
+- id: std_mean_backward
+  description: Backward of std_mean through autograd; the std gradient is
+    grad * (x - mean) / ((N - correction) * std) and the mean gradient is
+    grad / N, each reduced over the reduced dims.
+  for:
+  - std_mean
+  labels:
+  - aten
+  - reduction
+  kind:
+  - Reduction
+  stages:
+  - alpha: '5.6'
 - id: std_mean_correction
   description: 'Calculates the standard deviation and mean over selected dimensions,
     using an optional degrees-of-freedom correction.
@@ -23894,6 +23931,18 @@ ops:
   - Tensor
   stages:
   - alpha: '5.5'
+- id: take_backward
+  description: Backward of take through autograd; the input gradient is the upstream
+    gradient scatter-added into the flattened input at the index positions.
+  for:
+  - take
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: take_out
   description: 'Out-variant of take. Writes the gathered elements into the `out` tensor,
 
@@ -24229,6 +24278,18 @@ ops:
   stages:
   - beta: '4.1'
   - stable: '5.3'
+- id: to_copy_backward
+  description: Casts the output gradient back to the dtype of the original `_to_copy`
+    input.
+  for:
+  - _to_copy
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.6'
 - id: to_dense_backward
   description: Converts grad into the scalar type and sparse layout carried by input,
     implementing the backward of to_dense.
