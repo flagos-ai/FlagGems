@@ -55,7 +55,7 @@ def test_addcdiv_out(dtype):
     ref_inp = utils.to_reference(inp, True)
     ref_t1 = utils.to_reference(t1, True)
     ref_t2 = utils.to_reference(t2, True)
-    ref_out = torch.empty(shape, dtype=dtype, device=ref_inp.device)
+    ref_out = torch.empty_like(ref_inp)
     torch.ops.aten.addcdiv.out(ref_inp, ref_t1, ref_t2, value=value, out=ref_out)
 
     out = torch.empty(shape, dtype=dtype, device=flag_gems.device)

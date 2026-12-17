@@ -2765,6 +2765,7 @@ def cluster_remote_mm(a, b, c, M, N, K):
 
 
 def mm(a, b):
+    logger.debug("GEMS_NVIDIA_HOPPER MM")
     if torch.is_grad_enabled() and (a.requires_grad or b.requires_grad):
         return MmFunction.apply(a, b)
     device = a.device

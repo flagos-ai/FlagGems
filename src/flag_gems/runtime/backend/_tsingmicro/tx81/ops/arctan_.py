@@ -38,6 +38,6 @@ def arctan(A):
 
 
 def arctan_(A):
-    logger.debug("GEMS_TSINGMICRO ARCTAN_")
+    logger.debug("GEMS_TSINGMICRO_TX81 ARCTAN_")
     arctan_func(A, out0=A)
     return A

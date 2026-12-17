@@ -70,7 +70,7 @@ def _launch(x, y, out):
 
 
 def logaddexp(self, other):
-    logger.debug("GEMS_ENFLAME LOGADDEXP")
+    logger.debug("GEMS_ENFLAME_GCU400 LOGADDEXP")
     x = self if self.is_contiguous() else self.contiguous()
     y = other if other.is_contiguous() else other.contiguous()
     out = torch.empty_like(x)
@@ -79,7 +79,7 @@ def logaddexp(self, other):
 
 
 def logaddexp_out(self, other, out):
-    logger.debug("GEMS_ENFLAME LOGADDEXP_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 LOGADDEXP_OUT")
     x = self if self.is_contiguous() else self.contiguous()
     y = other if other.is_contiguous() else other.contiguous()
     _launch(x, y, out)
