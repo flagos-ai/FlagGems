@@ -79,7 +79,7 @@ def test_batch_norm_with_update_backward():
         dtypes=consts.FLOAT_DTYPES,
     )
 
-    from flag_gems.ops.batch_norm_with_update_backward import (
+    from flag_gems.ops.batch_norm_with_update_backward import (  # noqa: flag_gems_dispatch
         batch_norm_with_update_backward as gems_bn_bwd,
     )
 
