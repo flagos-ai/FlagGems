@@ -13,8 +13,12 @@
 # limitations under the License.
 
 import csv
+import os
 import subprocess
+import sysconfig
 from collections import Counter
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 import torch
@@ -1045,17 +1049,39 @@ def test_aminmax_backward_noncontiguous_and_nan():
     utils.gems_assert_close(result, expected, dtype, equal_nan=True)
 
 
+def _msprof_env(lib_dir):
+    # CANN's analysis module needs the unversioned SQLite name, which
+    # runtime-only Linux images may omit. Scope the alias to this export.
+    search = os.environ.get("LD_LIBRARY_PATH", "")
+    dirs = [Path(p) for p in search.split(os.pathsep) if p]
+    multiarch = sysconfig.get_config_var("MULTIARCH")
+    if multiarch:
+        dirs.extend([Path("/usr/lib") / multiarch, Path("/lib") / multiarch])
+    dirs.extend(map(Path, ("/usr/lib64", "/lib64", "/usr/lib", "/lib")))
+    if any((d / "libsqlite3.so").is_file() for d in dirs):
+        return None
+    for directory in dirs:
+        runtime = directory / "libsqlite3.so.0"
+        if runtime.is_file():
+            (lib_dir / "libsqlite3.so").symlink_to(runtime.resolve())
+            path = str(lib_dir) + (os.pathsep + search if search else "")
+            return dict(os.environ, LD_LIBRARY_PATH=path)
+    return None
+
+
 def _ascend_kernel_launches(trace_dir):
     # Export the active step directly. The torch_npu timeline parser can fail
     # before it creates kernel_details.csv, even on a successful launch.
     captures = list(trace_dir.glob("*/PROF_*"))
     assert len(captures) == 1, captures
     capture = captures[0]
-    subprocess.run(
-        ["msprof", "--export=on", "--type=text", f"--output={capture}"],
-        check=True,
-        timeout=120,
-    )
+    with TemporaryDirectory(dir=trace_dir) as lib_dir:
+        subprocess.run(
+            ["msprof", "--export=on", "--type=text", f"--output={capture}"],
+            env=_msprof_env(Path(lib_dir)),
+            check=True,
+            timeout=120,
+        )
     events = Counter()
     for trace in capture.glob("mindstudio_profiler_output/op_summary_*.csv"):
         with trace.open(encoding="utf-8-sig", newline="") as stream:
