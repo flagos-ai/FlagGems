@@ -166,7 +166,7 @@ def _eq_inplace_run(A, B):
 
 
 def eq_(A, B):
-    logger.debug("GEMS_ENFLAME EQ_")
+    logger.debug("GEMS_ENFLAME_GCU400 EQ_")
     if A.device != B.device:
         B = B.to(A.device)
     if (
@@ -182,7 +182,7 @@ def eq_(A, B):
 
 
 def eq_scalar_(A, B):
-    logger.debug("GEMS_ENFLAME EQ_SCALAR_")
+    logger.debug("GEMS_ENFLAME_GCU400 EQ_SCALAR_")
     if isinstance(B, (int, float)) and A.dtype in _FLOAT_DTYPES and A.is_contiguous():
         try:
             y = float(B)

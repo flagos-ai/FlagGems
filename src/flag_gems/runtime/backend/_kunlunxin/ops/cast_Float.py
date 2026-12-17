@@ -46,9 +46,13 @@ dense permutation such as a transposed square), otherwise a row-tiled kernel
 sequential stores), and a fully general gather/scatter kernel as fallback.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # Flat kernels: small tiles for tiny tensors, wide tiles for throughput.
 _BLOCK_SMALL = 2048
@@ -754,6 +758,7 @@ class _CastFn(torch.autograd.Function):
 
 
 def cast_Float(self, non_blocking=False):
+    logger.debug("GEMS_KUNLUNXIN CAST_FLOAT")
     if non_blocking is not False and non_blocking is not True:
         raise TypeError(
             "_cast_Float(): argument 'non_blocking' must be bool, not %s"

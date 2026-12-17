@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.linalg_solve_triangular import _linalg_solve_triangular_grad_a
 from flag_gems.utils import libentry
 from flag_gems.utils.triton_version_utils import HAS_TLE as _HAS_TLE_UPSTREAM
 
@@ -936,8 +937,10 @@ def _tri_walk_ainv(
             tl.debug_barrier()
 
 
-def linalg_solve_triangular(A, B, *, upper, left=True, unitriangular=False, out=None):
-    logger.debug("GEMS_ENFLAME LINALG_SOLVE_TRIANGULAR")
+def _linalg_solve_triangular_impl(
+    A, B, *, upper, left=True, unitriangular=False, out=None
+):
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_SOLVE_TRIANGULAR")
     if A.dtype not in (torch.float32, torch.float64):
         raise ValueError("linalg_solve_triangular only supports float32 and float64")
     if B.dtype != A.dtype:
@@ -959,7 +962,7 @@ def linalg_solve_triangular(A, B, *, upper, left=True, unitriangular=False, out=
     if not left:
         if A.shape[-1] != B.shape[-1]:
             raise ValueError("Shape mismatch for XA=B")
-        result = linalg_solve_triangular(
+        result = _linalg_solve_triangular_impl(
             A.mT.contiguous(),
             B.mT.contiguous(),
             upper=not upper,
@@ -1154,10 +1157,79 @@ def linalg_solve_triangular(A, B, *, upper, left=True, unitriangular=False, out=
     return X
 
 
+def linalg_solve_triangular_backward(
+    grad_output,
+    A,
+    solution,
+    *,
+    upper,
+    left=True,
+    unitriangular=False,
+    needs_input_grad=(True, True),
+):
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_SOLVE_TRIANGULAR_BACKWARD")
+    need_A, need_B = needs_input_grad
+    if grad_output is None or not (need_A or need_B):
+        return None, None
+    grad_B = _linalg_solve_triangular_impl(
+        A.mT,
+        grad_output.contiguous(),
+        upper=not upper,
+        left=left,
+        unitriangular=unitriangular,
+    )
+    grad_A = None
+    if need_A:
+        grad_A = _linalg_solve_triangular_grad_a(
+            grad_B, solution, A, upper, left, unitriangular
+        )
+    return grad_A, grad_B if need_B else None
+
+
+class LinalgSolveTriangularFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, A, B, upper, left, unitriangular):
+        solution = _linalg_solve_triangular_impl(
+            A, B, upper=upper, left=left, unitriangular=unitriangular
+        )
+        ctx.save_for_backward(A, solution)
+        ctx.upper = upper
+        ctx.left = left
+        ctx.unitriangular = unitriangular
+        return solution
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        A, solution = ctx.saved_tensors
+        grad_A, grad_B = linalg_solve_triangular_backward(
+            grad_output,
+            A,
+            solution,
+            upper=ctx.upper,
+            left=ctx.left,
+            unitriangular=ctx.unitriangular,
+            needs_input_grad=ctx.needs_input_grad[:2],
+        )
+        return grad_A, grad_B, None, None, None
+
+
+def linalg_solve_triangular(A, B, *, upper, left=True, unitriangular=False, out=None):
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_SOLVE_TRIANGULAR")
+    if out is not None:
+        return _linalg_solve_triangular_impl(
+            A, B, upper=upper, left=left, unitriangular=unitriangular, out=out
+        )
+    if torch.is_grad_enabled() and (A.requires_grad or B.requires_grad):
+        return LinalgSolveTriangularFunction.apply(A, B, upper, left, unitriangular)
+    return _linalg_solve_triangular_impl(
+        A, B, upper=upper, left=left, unitriangular=unitriangular
+    )
+
+
 def linalg_solve_triangular_out(
     A, B, *, upper, left=True, unitriangular=False, out=None
 ):
-    logger.debug("GEMS_ENFLAME LINALG_SOLVE_TRIANGULAR_OUT")
-    return linalg_solve_triangular(
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_SOLVE_TRIANGULAR_OUT")
+    return _linalg_solve_triangular_impl(
         A, B, upper=upper, left=left, unitriangular=unitriangular, out=out
     )

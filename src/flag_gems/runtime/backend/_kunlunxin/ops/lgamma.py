@@ -88,6 +88,7 @@ def _lgamma_kernel(A_ptr, O_ptr, n_elements, BLOCK: tl.constexpr):
 
 
 def lgamma(A):
+    logger.debug("GEMS_KUNLUNXIN LGAMMA")
     with torch_device_fn.device(A.device):
         out = torch.empty_like(A, memory_format=torch.contiguous_format)
         n = A.numel()
