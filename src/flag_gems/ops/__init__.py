@@ -717,6 +717,7 @@ from flag_gems.ops.channel_shuffle import channel_shuffle
 from flag_gems.ops.cholesky import cholesky
 from flag_gems.ops.cholesky_inverse import cholesky_inverse
 from flag_gems.ops.cholesky_solve import cholesky_solve, cholesky_solve_out
+from flag_gems.ops.cholesky_solve_backward import cholesky_solve_backward
 from flag_gems.ops.choose_qparams_optimized import choose_qparams_optimized
 from flag_gems.ops.choose_qparams_per_tensor import choose_qparams_per_tensor
 from flag_gems.ops.chunk import chunk
@@ -729,6 +730,7 @@ from flag_gems.ops.clamp import (
     clamp_tensor,
     clamp_tensor_,
 )
+from flag_gems.ops.clamp_backward import clamp_backward
 from flag_gems.ops.clamp_max import clamp_max, clamp_max_  # noqa: F401
 from flag_gems.ops.clamp_max_backward import clamp_max_backward
 from flag_gems.ops.clamp_min_backward import clamp_min_backward
@@ -1099,7 +1101,7 @@ from flag_gems.ops.igamma_ import igamma_
 from flag_gems.ops.igammac import igammac, igammac_backward, igammac_out
 from flag_gems.ops.igammac_ import igammac_
 from flag_gems.ops.im2col import im2col, im2col_backward
-from flag_gems.ops.index import index
+from flag_gems.ops.index import index, index_backward
 from flag_gems.ops.index_add import index_add, index_add_, index_add_backward
 from flag_gems.ops.index_copy_ import index_copy, index_copy_, index_copy_backward
 from flag_gems.ops.index_fill import (  # noqa: F401
@@ -1241,7 +1243,7 @@ from flag_gems.ops.linalg_matrix_sqrth import (
 )
 from flag_gems.ops.linalg_multi_dot import linalg_multi_dot, linalg_multi_dot_out
 from flag_gems.ops.linalg_norm import linalg_norm
-from flag_gems.ops.linalg_pinv import linalg_pinv, linalg_pinv_out
+from flag_gems.ops.linalg_pinv import linalg_pinv, linalg_pinv_backward, linalg_pinv_out
 from flag_gems.ops.linalg_polar import (
     linalg_polar,
     linalg_polar_backward,
@@ -1945,7 +1947,11 @@ from flag_gems.ops.vander import vander
 from flag_gems.ops.var import var, var_correction, var_dim
 from flag_gems.ops.var_mean import var_mean
 from flag_gems.ops.vdot import vdot
-from flag_gems.ops.vector_norm import vector_norm
+from flag_gems.ops.vector_norm import (
+    linalg_vector_norm,
+    linalg_vector_norm_backward,
+    vector_norm,
+)
 from flag_gems.ops.version import version
 from flag_gems.ops.view_as_complex_copy import view_as_complex_copy
 from flag_gems.ops.view_as_real_copy import view_as_real_copy
@@ -2597,6 +2603,7 @@ __all__ = [
     "cholesky",
     "cholesky_inverse",
     "cholesky_solve",
+    "cholesky_solve_backward",
     "cholesky_solve_out",
     "choose_qparams_optimized",
     "choose_qparams_per_tensor",
@@ -2604,6 +2611,7 @@ __all__ = [
     "chunk_backward",
     "clamp",
     "clamp_",
+    "clamp_backward",
     "clamp_max",
     "clamp_max_",
     "clamp_max_backward",
@@ -2974,6 +2982,7 @@ __all__ = [
     "index_add",
     "index_add_",
     "index_add_backward",
+    "index_backward",
     "index_copy",
     "index_copy_",
     "index_copy_backward",
@@ -3110,6 +3119,7 @@ __all__ = [
     "linalg_multi_dot_out",
     "linalg_norm",
     "linalg_pinv",
+    "linalg_pinv_backward",
     "linalg_pinv_out",
     "linalg_polar",
     "linalg_polar_backward",
@@ -3132,6 +3142,8 @@ __all__ = [
     "linalg_vander",
     "linalg_vecdot",
     "linalg_vecdot_out",
+    "linalg_vector_norm",
+    "linalg_vector_norm_backward",
     "linear",
     "linear_backward",
     "linspace",

@@ -12,6 +12,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+asinh_backward:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: input shape
+
+asinh_backward_:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: backward input shape
+
 single_dim_shapes: &single_dim_shapes
   shapes:
     - [64]
@@ -132,6 +154,18 @@ exponential:
     - [1073741824]
   shape_desc: "input shape"
 
+cholesky_inverse_backward:
+  shapes:
+  - - 1
+    - 4
+  - - 2
+    - 16
+  - - 4
+    - 32
+  - - 2
+    - 64
+  shape_desc: backward input shape
+
 svd:
   shapes:
     - [4096, 2, 2]
@@ -146,6 +180,17 @@ svd:
     - [17, 17]
     - [256, 256]
   shape_desc: "(*B), M, N"
+
+bernoulli_backward:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: backward input shape
 
 linalg_qr:
   shapes:
@@ -460,6 +505,17 @@ softmax_backward_data:
     - [4096, 4096]
     - [64, 512, 512]
     - [1024, 1024, 1024]
+
+nan_to_num_backward:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: Frozen backward30 pointwise input shape
 
 smooth_l1_loss:
   shapes:
