@@ -702,6 +702,7 @@ class BaddbmmFunction(torch.autograd.Function):
 
 
 def baddbmm(bias, A, B, beta=1.0, alpha=1.0):
+    logger.debug("GEMS BADDBMM")
     return BaddbmmFunction.apply(
         bias,
         A,

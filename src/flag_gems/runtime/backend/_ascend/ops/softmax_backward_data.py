@@ -55,11 +55,15 @@ per-block dispatch/prologue cost, not bytes, sets this kernel's latency at these
 sizes, so fewer fatter blocks win until the per-block transfer term grows.
 """
 
+import logging
+
 import torch
 import torch_npu  # noqa: F401  (must be imported before triton in this env)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -295,6 +299,7 @@ def _rows_per_prog(M, blk_n, itemsize):
 def softmax_backward_data(
     grad_output, output, dim, input_dtype=None, *, grad_input=None, out=None
 ):
+    logger.debug("GEMS_ASCEND SOFTMAX_BACKWARD_DATA")
     if input_dtype is None:
         input_dtype = output.dtype
     elif isinstance(input_dtype, int):

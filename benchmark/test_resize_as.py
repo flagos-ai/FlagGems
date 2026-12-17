@@ -28,9 +28,17 @@ def test_resize_as():
     bench.run()
 
 
+class ResizeAsInPlaceBenchmark(base.GenericBenchmark):
+    # resize_as_ is a pure host-side metadata op: aten resize_ reallocates the
+    # storage view without launching a device kernel, and the FlagGems
+    # candidate (which calls self.resize_()) does the same, so --kernel-check
+    # has nothing to profile for either side. Same situation as atleast_2d.
+    kernel_check_exempt = True
+
+
 @pytest.mark.resize_as_
 def test_resize_as_():
-    bench = base.GenericBenchmark(
+    bench = ResizeAsInPlaceBenchmark(
         input_fn=_resize_as_input_fn,
         op_name="resize_as_",
         torch_op=torch.ops.aten.resize_as_.default,
