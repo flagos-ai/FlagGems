@@ -47,9 +47,13 @@ Tiles: a tile whose element count divides the tensor exactly takes the
 ``EVEN`` branch, which issues a static-length DMA with no mask or pad value.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _SUPPORTED_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 _MAX_DIMS = 8
@@ -479,6 +483,7 @@ def foreach_exp_(self=None):
     # Fast path: one contiguous supported tensor, the shape every timed
     # workload of a single-tensor list takes.  Skips the grouping pass so the
     # per-call host cost stays as low as possible.
+    logger.debug("GEMS_ASCEND FOREACH_EXP_")
     if type(self) is list and len(self) == 1:
         t = self[0]
         if (

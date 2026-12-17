@@ -34,9 +34,13 @@ semantics:
     (``(neg_log_likelihood, log_alpha)``).
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 try:
     from triton.language.extra import libdevice as _ld
@@ -1000,6 +1004,7 @@ def _ctc_loss(
     ``_ctc_loss`` form is used and ``(neg_log_likelihood, log_alpha)`` is
     returned.
     """
+    logger.debug("GEMS_ILUVATAR _CTC_LOSS")
     native = reduction is None or isinstance(reduction, bool)
     if native:
         if isinstance(reduction, bool):

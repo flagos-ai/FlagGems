@@ -320,6 +320,11 @@ def test_convolution_depthwise():
 )
 def test_convolution_transposed(stride, output_padding):
     """The transposed path with and without output padding."""
+    if flag_gems.vendor_name == "enflame" and tuple(output_padding) == (1, 1):
+        pytest.skip(
+            "aten::convolution transposed with stride=2/output_padding=1 aborts "
+            "on GCU (TOPSOP fail); the reference leg is unavailable"
+        )
     inp = _t(_X)
     weight = _t((3, 4, 3, 3), seed=1)
     bias = _t((4,), seed=2)

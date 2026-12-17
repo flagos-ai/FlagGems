@@ -81,7 +81,7 @@ def logcumsumexp_chunk_kernel(
 def logcumsumexp_out(inp, dim=1, *, dtype=None, out):
     """GCU400-specific implementation: reshape input to (M, N, K) by dimension, doing blocked prefix log-sum-exp
     along N."""
-    logger.debug("GEMS_ENFLAME LOGCUMSUMEXP_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 LOGCUMSUMEXP_OUT")
     dim = dim % inp.ndim
     shape = inp.shape
     M = 1

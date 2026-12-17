@@ -358,7 +358,7 @@ def value_selecting_reduction_backward(grad, dim, indices, sizes, keepdim):
     used because the kernel writes *every* element of ``out`` (zeros plus the
     scattered rows), so no zero-initialised allocation is required.
     """
-    logger.debug("GEMS VALUE_SELECTING_REDUCTION_BACKWARD")
+    logger.debug("GEMS_ASCEND VALUE_SELECTING_REDUCTION_BACKWARD")
     if grad.dtype not in _SUPPORTED_DTYPES:
         from flag_gems.ops.value_selecting_reduction_backward import (
             value_selecting_reduction_backward as _generic,
