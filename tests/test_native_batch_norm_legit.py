@@ -18,6 +18,7 @@ import pytest
 import torch
 
 import flag_gems
+from .accuracy_utils import gems_assert_close, to_reference
 from flag_gems.ops._native_batch_norm_legit import _bn_legit_bwd_run
 
 from . import accuracy_utils as utils
@@ -446,3 +447,95 @@ def test_native_batch_norm_legit_backward_output_mask(dtype, mask):
                 reduce_dim=reduction,
                 atol=1e-2,
             )
+
+
+
+@pytest.mark.native_batch_norm_legit_backward
+def test_native_batch_norm_legit_backward_mixed_precision_bias_dtype():
+    """Mixed-precision FP16 input with FP32 params must preserve FP32 param grads."""
+    device = flag_gems.device
+    x = torch.randn((1, 2, 65536), dtype=torch.float16, device=device)
+    w = torch.ones((2,), dtype=torch.float32, device=device)
+    b = torch.zeros((2,), dtype=torch.float32, device=device, requires_grad=True)
+    rm = torch.zeros((2,), dtype=torch.float32, device=device)
+    rv = torch.ones((2,), dtype=torch.float32, device=device)
+    grad_out = torch.ones((1, 2, 65536), dtype=torch.float16, device=device)
+
+    out, _, _ = flag_gems._native_batch_norm_legit(
+        x, w, b, rm.clone(), rv.clone(), False, 0.1, 1e-5
+    )
+    (gb,) = torch.autograd.grad(out, b, grad_out)
+    assert gb.dtype == torch.float32
+    expected = torch.tensor([65536.0, 65536.0], dtype=torch.float32, device=device)
+    gems_assert_close(gb, to_reference(expected), torch.float32)
+
+
+@pytest.mark.native_batch_norm_legit_backward
+def test_native_batch_norm_legit_backward_strided_weight():
+    """Non-contiguous weight must use logical channel values in backward."""
+    device = flag_gems.device
+    x = torch.randn((2, 2, 8), dtype=torch.float32, device=device, requires_grad=True)
+    w_buf = torch.tensor([2.0, 77.0, 3.0, 88.0], dtype=torch.float32, device=device)
+    w = w_buf[::2]
+    assert w.stride(0) == 2
+    b = torch.zeros((2,), dtype=torch.float32, device=device)
+    rm = torch.zeros((2,), dtype=torch.float32, device=device)
+    rv = torch.ones((2,), dtype=torch.float32, device=device)
+    grad_out = torch.randn_like(x)
+
+    out, _, _ = flag_gems._native_batch_norm_legit(
+        x, w, b, rm.clone(), rv.clone(), False, 0.1, 1e-5
+    )
+    (res_gx,) = torch.autograd.grad(out, x, grad_out)
+
+    ref_x = to_reference(x.detach()).requires_grad_(True)
+    ref_out, _, _ = torch.ops.aten._native_batch_norm_legit(
+        ref_x,
+        to_reference(w),
+        to_reference(b),
+        to_reference(rm.clone()),
+        to_reference(rv.clone()),
+        False,
+        0.1,
+        1e-5,
+    )
+    (ref_gx,) = torch.autograd.grad(ref_out, ref_x, to_reference(grad_out))
+    gems_assert_close(res_gx, ref_gx, torch.float32)
+
+
+@pytest.mark.native_batch_norm_legit_backward
+@pytest.mark.skipif(not flag_gems.runtime.device.support_fp64, reason="FP64 not supported")
+def test_native_batch_norm_legit_backward_fp64():
+    """FP64 inputs must retain FP64 precision rather than downcasting to FP32."""
+    device = flag_gems.device
+    x = torch.randn((2, 3, 16), dtype=torch.float64, device=device, requires_grad=True)
+    w = torch.randn((3,), dtype=torch.float64, device=device, requires_grad=True)
+    b = torch.randn((3,), dtype=torch.float64, device=device, requires_grad=True)
+    rm = torch.zeros((3,), dtype=torch.float64, device=device)
+    rv = torch.ones((3,), dtype=torch.float64, device=device)
+    grad_out = torch.randn_like(x)
+
+    out, _, _ = flag_gems._native_batch_norm_legit(
+        x, w, b, rm.clone(), rv.clone(), True, 0.1, 1e-5
+    )
+    res_gx, res_gw, res_gb = torch.autograd.grad(out, (x, w, b), grad_out)
+
+    ref_x = to_reference(x.detach()).requires_grad_(True)
+    ref_w = to_reference(w.detach()).requires_grad_(True)
+    ref_b = to_reference(b.detach()).requires_grad_(True)
+    ref_out, _, _ = torch.ops.aten._native_batch_norm_legit(
+        ref_x,
+        ref_w,
+        ref_b,
+        to_reference(rm.clone()),
+        to_reference(rv.clone()),
+        True,
+        0.1,
+        1e-5,
+    )
+    ref_gx, ref_gw, ref_gb = torch.autograd.grad(
+        ref_out, (ref_x, ref_w, ref_b), to_reference(grad_out)
+    )
+    gems_assert_close(res_gx, ref_gx, torch.float64)
+    gems_assert_close(res_gw, ref_gw, torch.float64)
+    gems_assert_close(res_gb, ref_gb, torch.float64)

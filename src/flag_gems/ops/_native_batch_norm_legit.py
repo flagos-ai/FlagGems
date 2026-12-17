@@ -18,6 +18,8 @@ import logging
 import torch
 import triton
 import triton.language as tl
+
+from flag_gems.runtime import device as flag_gems_device
 from torch import Tensor
 
 from flag_gems.ops.batch_norm import batch_norm
@@ -228,28 +230,25 @@ def _bn_fused(
     # b = f // S with S constexpr is strength-reduced, not a true integer divide.
     off = c * S + f + (f // S) * (S * (C - 1))
 
-    mu = tl.load(mu_p + c).to(tl.float32)
-    vm = tl.load(vm_p + c).to(tl.float32)
+    is_fp64: tl.constexpr = x_p.dtype.element_ty == tl.float64
+    comp_dt: tl.constexpr = tl.float64 if is_fp64 else tl.float32
+    mu = tl.load(mu_p + c).to(comp_dt)
+    vm = tl.load(vm_p + c).to(comp_dt)
     if usevar:
         istd = 1.0 / tl.sqrt(vm + eps)
     else:
         istd = vm
     if hasw:
-        w = tl.load(w_p + c).to(tl.float32)
+        w = tl.load(w_p + c).to(comp_dt)
     else:
-        w = 1.0
+        w = tl.full((), 1.0, comp_dt)
 
-    g = tl.load(go_p + off, mask=mk, other=0.0).to(tl.float32)
+    g = tl.load(go_p + off, mask=mk, other=0.0).to(comp_dt)
     if ndx:
-        xv = tl.load(x_p + off, mask=mk, other=0.0).to(tl.float32)
+        xv = tl.load(x_p + off, mask=mk, other=0.0).to(comp_dt)
         xh = (xv - mu) * istd
     else:
         xh = g
-    # Declared unconditionally: a name bound only inside a constexpr-guarded
-    # branch is unbound once that branch is unrolled away.  ACC64 is only needed
-    # when the output dtype can resolve fp64 precision: a fp16/bf16 result
-    # rounds at ~1e-3 relative, so the plain fp32 tree is already exact enough
-    # and the fp64 converts/adds (a cut-down pipe on this target) are wasted.
     if acc64:
         sdx = tl.zeros((1,), dtype=tl.float64)
         sdy = tl.zeros((1,), dtype=tl.float64)
@@ -257,11 +256,11 @@ def _bn_fused(
             sdy += tl.sum(tl.sum(g, 1).to(tl.float64), 0)
         if ndx:
             sdx += tl.sum(tl.sum(g * xh, 1).to(tl.float64), 0)
-        sdxf = tl.sum(sdx, 0).to(tl.float32)
-        sdyf = tl.sum(sdy, 0).to(tl.float32)
+        sdxf = tl.sum(sdx, 0).to(comp_dt)
+        sdyf = tl.sum(sdy, 0).to(comp_dt)
     else:
-        sdxf = 0.0
-        sdyf = 0.0
+        sdxf = tl.full((), 0.0, comp_dt)
+        sdyf = tl.full((), 0.0, comp_dt)
         if ndy:
             sdyf = tl.sum(tl.sum(g, 1), 0)
         if ndx:
@@ -317,35 +316,33 @@ def _bn_red(
     mk = t * TS + r * ROW + col < S
     off = base + r * ROW + col
 
-    g = tl.load(go_p + off, mask=mk, other=0.0).to(tl.float32)
-    # Derived unconditionally: a value bound only inside a constexpr-guarded
-    # branch is not visible after the branch is unrolled away.
-    mu = tl.load(mu_p + c).to(tl.float32)
-    vm = tl.load(vm_p + c).to(tl.float32)
+    is_fp64: tl.constexpr = x_p.dtype.element_ty == tl.float64
+    comp_dt: tl.constexpr = tl.float64 if is_fp64 else tl.float32
+    g = tl.load(go_p + off, mask=mk, other=0.0).to(comp_dt)
+    mu = tl.load(mu_p + c).to(comp_dt)
+    vm = tl.load(vm_p + c).to(comp_dt)
     if usevar:
         istd = 1.0 / tl.sqrt(vm + eps)
     else:
         istd = vm
     if fgi:
         if hasw:
-            w = tl.load(w_p + c).to(tl.float32)
+            w = tl.load(w_p + c).to(comp_dt)
         else:
-            w = 1.0
+            w = tl.full((), 1.0, comp_dt)
         tl.store(gi_p + off, g * (istd * w), mask=mk)
     if ndy:
-        # The partial buffers are fp64, so only the in-tile tree width varies:
-        # a fp16/bf16 output cannot resolve fp64 precision, so it keeps fp32.
         if acc64:
             tl.store(pdy_p + slot, tl.sum(tl.sum(g, 1).to(tl.float64), 0))
         else:
-            tl.store(pdy_p + slot, tl.sum(tl.sum(g, 1), 0).to(tl.float64))
+            tl.store(pdy_p + slot, tl.sum(tl.sum(g, 1), 0))
     if ndx:
-        xv = tl.load(x_p + off, mask=mk, other=0.0).to(tl.float32)
+        xv = tl.load(x_p + off, mask=mk, other=0.0).to(comp_dt)
         px = g * ((xv - mu) * istd)
         if acc64:
             tl.store(pdx_p + slot, tl.sum(tl.sum(px, 1).to(tl.float64), 0))
         else:
-            tl.store(pdx_p + slot, tl.sum(tl.sum(px, 1), 0).to(tl.float64))
+            tl.store(pdx_p + slot, tl.sum(tl.sum(px, 1), 0))
 
 
 @triton.jit
@@ -379,15 +376,17 @@ def _bn_apply(
     c = tl.program_id(0)
     p = tl.program_id(1)
 
-    sdx = 0.0
-    sdy = 0.0
+    is_fp64: tl.constexpr = x_p.dtype.element_ty == tl.float64
+    comp_dt: tl.constexpr = tl.float64 if is_fp64 else tl.float32
+    sdx = tl.full((), 0.0, comp_dt)
+    sdy = tl.full((), 0.0, comp_dt)
     if ndx or ndy:
         slots = c * NT + tl.arange(0, PB)
         pm = tl.arange(0, PB) < NT
         if ndx:
-            sdx = tl.sum(tl.load(pdx_p + slots, mask=pm, other=0.0), 0).to(tl.float32)
+            sdx = tl.sum(tl.load(pdx_p + slots, mask=pm, other=0.0), 0).to(comp_dt)
         if ndy:
-            sdy = tl.sum(tl.load(pdy_p + slots, mask=pm, other=0.0), 0).to(tl.float32)
+            sdy = tl.sum(tl.load(pdy_p + slots, mask=pm, other=0.0), 0).to(comp_dt)
         if p == 0:
             if gwm:
                 tl.store(gw_p + c, sdx)
@@ -397,16 +396,16 @@ def _bn_apply(
     if gim:
         b = p // NS
         t = p - b * NS
-        mu = tl.load(mu_p + c).to(tl.float32)
-        istd = tl.load(vm_p + c).to(tl.float32)
+        mu = tl.load(mu_p + c).to(comp_dt)
+        istd = tl.load(vm_p + c).to(comp_dt)
         if hasw:
-            w = tl.load(w_p + c).to(tl.float32)
+            w = tl.load(w_p + c).to(comp_dt)
         else:
-            w = 1.0
+            w = tl.full((), 1.0, comp_dt)
         off = b * (C * S) + c * S + t * TS + tl.arange(0, TS)
         mk = t * TS + tl.arange(0, TS) < S
-        g = tl.load(go_p + off, mask=mk, other=0.0).to(tl.float32)
-        xv = tl.load(x_p + off, mask=mk, other=0.0).to(tl.float32)
+        g = tl.load(go_p + off, mask=mk, other=0.0).to(comp_dt)
+        xv = tl.load(x_p + off, mask=mk, other=0.0).to(comp_dt)
         res = (istd * w) * (g - (sdx * ((xv - mu) * istd) + sdy) * INVN)
         tl.store(gi_p + off, res, mask=mk)
 
@@ -429,12 +428,16 @@ def _bn_fin(
     if gwm:
         tl.store(
             gw_p + c,
-            tl.sum(tl.load(pdx_p + slots, mask=pm, other=0.0), 0).to(tl.float32),
+            tl.sum(tl.load(pdx_p + slots, mask=pm, other=0.0), 0).to(
+                gw_p.dtype.element_ty
+            ),
         )
     if gbm:
         tl.store(
             gb_p + c,
-            tl.sum(tl.load(pdy_p + slots, mask=pm, other=0.0), 0).to(tl.float32),
+            tl.sum(tl.load(pdy_p + slots, mask=pm, other=0.0), 0).to(
+                gb_p.dtype.element_ty
+            ),
         )
 
 
@@ -454,7 +457,7 @@ def _make_plan(shape, dt, train, has_w, gw_mask, gb_mask, gi_mask):
     # pure fp32 tree is sufficient for every narrow channel (N <= 16384) at fp32
     # output precision, and insufficient only for the 1.3M element wide channel.
     # fp16/bf16 outputs round at ~1e-3 relative, so they never need fp64.
-    acc64 = (dt == torch.float32) and (n > FUSED_LIMIT)
+    acc64 = flag_gems_device.support_fp64 and (dt == torch.float64 or (dt == torch.float32 and n > FUSED_LIMIT))
     mode = (
         (_M_TRAIN if train else 0)
         | (0 if train else _M_USEVAR)
@@ -519,6 +522,7 @@ def _bn_legit_bwd_run(
     training,
     eps,
     output_mask=None,
+    bias_dtype=None,
 ):
     if output_mask is None:
         output_mask = (True, weight is not None, True)
@@ -536,28 +540,45 @@ def _bn_legit_bwd_run(
         input = input.contiguous()
     if not grad_output.is_contiguous():
         grad_output = grad_output.contiguous()
-
-    shape = input.shape
-    key = (shape, input.dtype, train, has_w, gw_mask, gb_mask, gi_mask)
-    plan = _PLANS.get(key)
-    if plan is None:
-        plan = _make_plan(shape, input.dtype, train, has_w, gw_mask, gb_mask, gi_mask)
-        _PLANS[key] = plan
-    kind, g0, g1, nw, rconsts, aconsts = plan
-
-    dev = input.device
-    dt = input.dtype
-    c_dim = shape[1]
-    gw = torch.empty(c_dim, dtype=dt, device=dev) if gw_mask else None
-    gb = torch.empty(c_dim, dtype=dt, device=dev) if gb_mask else None
-    # ATen allocates the input gradient in the input's dense memory format, so a
-    # channels-last input keeps its channels-last gradient.
-    # The kernels address a contiguous [B, C, S] plane, so a non-row-major caller
-    # layout is computed in a contiguous buffer and copied into place below.
-    gi = torch.empty_like(input) if gi_mask else None
+    if has_w and not weight.is_contiguous():
+        weight = weight.contiguous()
 
     mu = save_mean if train else running_mean
     vm = save_invstd if train else running_var
+    if mu is not None and not mu.is_contiguous():
+        mu = mu.contiguous()
+    if vm is not None and not vm.is_contiguous():
+        vm = vm.contiguous()
+
+    dev = input.device
+    dt = input.dtype
+    gw_dtype = weight.dtype if has_w else dt
+    gb_dtype = bias_dtype if bias_dtype is not None else (weight.dtype if has_w else dt)
+
+    shape = input.shape
+    key = (
+        shape,
+        dt,
+        gw_dtype,
+        gb_dtype,
+        train,
+        has_w,
+        gw_mask,
+        gb_mask,
+        gi_mask,
+        flag_gems_device.support_fp64,
+    )
+    plan = _PLANS.get(key)
+    if plan is None:
+        plan = _make_plan(shape, dt, train, has_w, gw_mask, gb_mask, gi_mask)
+        _PLANS[key] = plan
+    kind, g0, g1, nw, rconsts, aconsts = plan
+
+    c_dim = shape[1]
+    gw = torch.empty(c_dim, dtype=gw_dtype, device=dev) if gw_mask else None
+    gb = torch.empty(c_dim, dtype=gb_dtype, device=dev) if gb_mask else None
+    gi = torch.empty_like(input) if gi_mask else None
+
     ph = mu  # harmless placeholder pointer for masked-off arguments
     wp = weight if has_w else ph
     gwp = gw if gw is not None else ph
@@ -570,8 +591,10 @@ def _bn_legit_bwd_run(
         )
         return _restore_layout(gi, out_layout), gw, gb
 
-    pdy = torch.empty(c_dim * g1, dtype=torch.float64, device=dev)
-    pdx = torch.empty(c_dim * g1, dtype=torch.float64, device=dev)
+    acc64 = bool(rconsts[5] & _M_ACC64)
+    p_dtype = torch.float64 if acc64 else torch.float32
+    pdy = torch.empty(c_dim * g1, dtype=p_dtype, device=dev)
+    pdx = torch.empty(c_dim * g1, dtype=p_dtype, device=dev)
     _bn_red[(g0, g1)](
         grad_output, input, mu, vm, wp, pdy, pdx, gip, eps, *rconsts, num_warps=nw
     )
@@ -629,6 +652,7 @@ class _NativeBatchNormLegitBackward(torch.autograd.Function):
         )
         ctx.training = training
         ctx.eps = eps
+        ctx.bias_dtype = bias.dtype if bias is not None else None
         ctx.mark_non_differentiable(save_mean, save_invstd)
         return output, save_mean, save_invstd
 
@@ -648,5 +672,6 @@ class _NativeBatchNormLegitBackward(torch.autograd.Function):
             ctx.training,
             ctx.eps,
             [needs_input, needs_weight, needs_bias],
+            bias_dtype=ctx.bias_dtype,
         )
         return input_grad, weight_grad, bias_grad, None, None, None, None, None
