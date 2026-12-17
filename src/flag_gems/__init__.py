@@ -74,6 +74,13 @@ SpecOpRegistrar(registry=globals(), vendor=vendor_name).apply()
 registrar = GeneralOpRegistrar
 current_work_registrar = None
 AUTOGRAD_DISPATCH_KEY = torch._C.DispatchKey.Autograd.name
+# The backend-specific Autograd key (AutogradCUDA on NVIDIA, AutogradNPU on
+# Ascend, ...). A *generic* `Autograd` kernel is a catch-all that every
+# backend hits, so a fallthrough there also replaces AutogradCPU's formula and
+# CPU tensors silently lose their autograd node -- e.g. `torch.sin(cpu_leaf)`
+# returns `grad_fn is None`. An op that only overrides one backend's device
+# key must register its Autograd fallthrough on this key instead.
+AUTOGRAD_BACKEND_DISPATCH_KEY = "Autograd" + backend_info.dispatch_key
 CONJUGATE_DISPATCH_KEY = torch._C.DispatchKey.Conjugate.name
 QUANTIZED_CUDA_DISPATCH_KEY = torch._C.DispatchKey.QuantizedCUDA.name
 SPARSE_CSR_DISPATCH_KEY = "SparseCsr" + backend_info.dispatch_key
@@ -1617,7 +1624,16 @@ _FULL_CONFIG = (
     ("erfinv_", erfinv_),
     ("exp", exp),
     ("exp.out", exp_out),
-    ("exp2", exp2),
+    # Autograd fallthrough: the Exp2Function wrapper owns the differentiable
+    # path. Without it the device-key override drops ATen's autograd formula
+    # and torch.exp2() takes the native backward instead of the fused Triton
+    # kernel in ops/exp2_backward.py.
+    (
+        "exp2",
+        exp2,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("exp2_", exp2_),
     ("exp_", exp_),
     ("expand_copy", expand_copy),

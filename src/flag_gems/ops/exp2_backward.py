@@ -27,12 +27,15 @@ the gradient multiply) into a single launch while keeping ATen's
 per-op rounding boundaries: the recomputed ``exp2(x)`` is rounded to
 the storage dtype before the multiply, and the product is rounded
 again on store, so fp32/fp16/bf16 gradients are bit-exact against
-native autograd.
+native autograd. fp64 inputs keep the whole chain in double
+precision instead: rounding them through fp32 overflows (with
+``x=0`` and ``grad_output=1e40`` ATen returns ~6.93e39 where an fp32
+recompute yields ``inf``).
 
-The launch passes ``enable_reflect_ftz=False`` so Triton keeps denormal
-support in the compiled libdevice call: the default (FTZ on) flushes
-``exp2(x)`` subnormals below ``2**-126`` to zero, which diverges from ATen
-by up to 1 ULP on inputs below ``-126``.
+On NVIDIA the launch passes ``enable_reflect_ftz=False`` so Triton
+keeps denormal support in the compiled libdevice call: the default
+(FTZ on) flushes ``exp2(x)`` subnormals below ``2**-126`` to zero,
+which diverges from ATen by up to 1 ULP on inputs below ``-126``.
 """
 
 import logging
@@ -40,12 +43,24 @@ import logging
 import torch
 import triton
 import triton.language as tl
-import triton.language.extra.libdevice as libdevice
 
+from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import libentry
+from flag_gems.utils import libentry, tl_extra_shim
 
 logger = logging.getLogger(__name__)
+
+# The portable libdevice selected by the backend (triton_lang_helper); on
+# NVIDIA this is triton.language.extra.cuda.libdevice, whose exp2 matches
+# ATen's exp2f for every storage dtype.
+libdevice = tl_extra_shim
+
+# ``enable_reflect_ftz`` is a CUDA-backend Triton launch option; other
+# backends' Triton builds reject unknown launch kwargs, so pass it only where
+# it exists.
+_KEEP_DENORMALS = (
+    {"enable_reflect_ftz": False} if runtime_device.vendor_name == "nvidia" else {}
+)
 
 # d/dx exp2(x) = exp2(x) * ln(2)
 _M_LN2 = 0.6931471805599453
@@ -105,6 +120,30 @@ def _exp2_backward_kernel(
     tl.store(grad_input_ptr + offsets, result, mask=mask)
 
 
+@libentry()
+@triton.jit
+def _exp2_backward_fp64_kernel(
+    grad_output_ptr,
+    x_ptr,
+    grad_input_ptr,
+    n_elements,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(axis=0)
+    offsets = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < n_elements
+
+    grad = tl.load(grad_output_ptr + offsets, mask=mask, other=0.0)
+    x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
+
+    # fp64 stays in double precision end to end: rounding it through fp32
+    # overflows (grad_output=1e40 with x=0 becomes inf instead of ATen's
+    # ~6.93e39) and loses fp64-range exponents.
+    y = libdevice.exp2(x)
+    result = grad * y * 0.6931471805599453
+    tl.store(grad_input_ptr + offsets, result, mask=mask)
+
+
 def _lowp_code(dtype: torch.dtype) -> int:
     if dtype == torch.float16:
         return 1
@@ -138,16 +177,27 @@ def exp2_backward(grad_output: torch.Tensor, x: torch.Tensor):
     block = _SMALL_BLOCK if n_elements <= _SMALL_NUMEL else _LARGE_BLOCK
     grid = ((n_elements + block - 1) // block,)
     with torch_device_fn.device(grad_output.device):
-        _exp2_backward_kernel[grid](
-            grad_contig,
-            x_contig,
-            grad_input,
-            n_elements,
-            BLOCK=block,
-            LOWP=_lowp_code(x.dtype),
-            num_warps=_NUM_WARPS,
-            enable_reflect_ftz=False,
-        )
+        if x.dtype == torch.float64:
+            _exp2_backward_fp64_kernel[grid](
+                grad_contig,
+                x_contig,
+                grad_input,
+                n_elements,
+                BLOCK=block,
+                num_warps=_NUM_WARPS,
+                **_KEEP_DENORMALS,
+            )
+        else:
+            _exp2_backward_kernel[grid](
+                grad_contig,
+                x_contig,
+                grad_input,
+                n_elements,
+                BLOCK=block,
+                LOWP=_lowp_code(x.dtype),
+                num_warps=_NUM_WARPS,
+                **_KEEP_DENORMALS,
+            )
     return grad_input
 
 

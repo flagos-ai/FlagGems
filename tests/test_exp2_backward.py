@@ -99,6 +99,32 @@ def test_exp2_backward_non_contiguous(dtype):
 
 
 @pytest.mark.exp2_backward
+@pytest.mark.skipif(
+    not utils.fp64_is_supported, reason="FP64 is not supported on this backend"
+)
+@pytest.mark.parametrize("shape", [(2, 19, 7), (1024,)])
+def test_exp2_backward_fp64(shape):
+    """fp64 keeps the whole backward chain in double precision.
+
+    The low-precision kernel computes in fp32; with ``x=0`` and
+    ``grad_output=1e40`` that cast overflows to ``inf`` while ATen (and this
+    fp64 path) return ``grad * exp2(0) * ln(2)`` exactly.
+    """
+    torch.manual_seed(0)
+    grad_output = torch.randn(shape, dtype=torch.float64, device=flag_gems.device)
+    x = torch.randn(shape, dtype=torch.float64, device=flag_gems.device)
+    # Force an extreme magnitude so an fp32 recompute would overflow.
+    grad_output.view(-1)[0] = 1e40
+    x.view(-1)[0] = 0.0
+
+    ref_grad = _exp2_backward_reference(grad_output, x)
+    res_grad = flag_gems.exp2_backward(grad_output, x)
+
+    assert res_grad.dtype == torch.float64
+    utils.gems_assert_equal(utils.to_reference(res_grad), utils.to_reference(ref_grad))
+
+
+@pytest.mark.exp2_backward
 def test_exp2_backward_dispatch():
     """The registered forward and the bridge share one gradient.
 
@@ -121,7 +147,12 @@ def test_exp2_backward_dispatch():
         # leaves the native ``torch.exp2`` measured above untouched elsewhere.
         flag_gems.only_enable(lib=lib, include=["exp2"])
         inp = x.clone().requires_grad_(True)
-        out = flag_gems.Exp2Function.apply(inp)
+        # Drive the public entry point: the device-key registration must be
+        # paired with an Autograd fallthrough for ``torch.exp2`` to keep the
+        # FlagGems node; calling ``Exp2Function.apply`` directly would bypass
+        # the dispatcher and hide a dead bridge.
+        out = torch.exp2(inp)
+        assert type(out.grad_fn).__name__ == "Exp2FunctionBackward"
         (res_grad,) = torch.autograd.grad(out, (inp,), (grad_output,))
     finally:
         lib._destroy()
