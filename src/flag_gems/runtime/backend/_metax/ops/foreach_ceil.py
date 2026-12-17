@@ -38,9 +38,13 @@ the list, a dict-based dtype classification and direct JITFunction.run launches
 (no per-call grid-subscript closure, no cdiv call).
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 _BLOCK_SHIFT = 10  # log2(_BLOCK)
@@ -379,6 +383,7 @@ def _launch_group(xs, ys, ns, start, cnt, mode, blk, shift):
 
 
 def foreach_ceil(self):
+    logger.debug("GEMS_METAX FOREACH_CEIL")
     tensors = self
     if not isinstance(tensors, (list, tuple)) or isinstance(tensors, torch.Tensor):
         raise TypeError(

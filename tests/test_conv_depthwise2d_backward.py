@@ -127,15 +127,17 @@ def test_conv_depthwise2d_backward_non_contiguous(dtype):
     n, c, h, w, kh, kw = 2, 4, 10, 12, 3, 3
     out_h = (h + 2 - kh) + 1  # stride=1, padding=1, dilation=1
     out_w = (w + 2 - kw) + 1
-    # Channels-last storage: same logical shapes as NCHW but a strided layout.
-    x = torch.randn((n, c, h, w), dtype=dtype, device=flag_gems.device).to(
-        memory_format=torch.channels_last
+    x = torch.randn((n, h, w, c), dtype=dtype, device=flag_gems.device).permute(
+        0, 3, 1, 2
     )
-    assert not x.is_contiguous()
+    assert x.is_contiguous(memory_format=torch.channels_last) and not x.is_contiguous()
     grad_out = torch.randn(
-        (n, c, out_h, out_w), dtype=dtype, device=flag_gems.device
-    ).to(memory_format=torch.channels_last)
-    assert not grad_out.is_contiguous()
+        (n, out_h, out_w, c), dtype=dtype, device=flag_gems.device
+    ).permute(0, 3, 1, 2)
+    assert (
+        grad_out.is_contiguous(memory_format=torch.channels_last)
+        and not grad_out.is_contiguous()
+    )
 
     weight = torch.randn((c, 1, kh, kw), dtype=dtype, device=flag_gems.device)
     ref_grad_input, ref_grad_weight = _depthwise_conv2d_input_grad(
