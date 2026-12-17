@@ -155,7 +155,7 @@ def bf16_paged_mqa_logits(
     logits_dtype=torch.float32,
 ):
     """BF16 paged MQA logits on the GCU400 backend (see module docstring)."""
-    logger.debug("GEMS_ENFLAME BF16_PAGED_MQA_LOGITS")
+    logger.debug("GEMS_ENFLAME_GCU400 BF16_PAGED_MQA_LOGITS")
 
     B, next_n, H, D = q.shape
     total_tokens = B * next_n

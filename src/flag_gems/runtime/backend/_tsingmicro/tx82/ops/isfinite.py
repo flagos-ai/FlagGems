@@ -39,7 +39,7 @@ def isfinite_func(x):
 def isfinite(
     A: torch.Tensor,
 ) -> torch.Tensor:
-    logger.debug("GEMS_TSINGMICRO ISFINITE")
+    logger.debug("GEMS_TSINGMICRO_TX82 ISFINITE")
     if A.is_floating_point():
         return isfinite_func(A)
     else:
