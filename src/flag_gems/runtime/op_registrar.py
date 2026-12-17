@@ -266,12 +266,14 @@ class GeneralOpRegistrar:
             try:
                 self.lib.impl(key, device_fn, device_key)
             except RuntimeError as err:
-                # Kunlunxin vendors may ship a persistent Python shim for an
-                # op that their torch lacks (e.g. aten::cudnn_batch_norm).
-                # use_gems()/only_enable() must still be able to take over
-                # while the context is active.
+                # The Kunlunxin vendor torch ships a persistent Python shim
+                # only for aten::cudnn_batch_norm (which its torch lacks);
+                # use_gems()/only_enable() must still be able to take it over
+                # while the context is active.  Other registrations keep the
+                # normal duplicate-kernel error.
                 if (
                     self.device.vendor == common.vendors.KUNLUNXIN
+                    and key == "cudnn_batch_norm"
                     and "already a kernel registered from python" in str(err)
                 ):
                     self.lib.impl(key, device_fn, device_key, allow_override=True)

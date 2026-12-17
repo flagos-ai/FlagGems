@@ -5,11 +5,14 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.cudnn_batch_norm import _cudnn_batch_norm_impl, _validate
+from flag_gems.runtime import torch_device_fn
 
+from .clone import clone
 from .copy import copy_
 from .cudnn_batch_norm_backward import cudnn_batch_norm_backward
 from .isfinite import isfinite
 from .native_batch_norm import native_batch_norm
+from .to import to_copy
 from .where import where_self
 
 logger = logging.getLogger(__name__)
@@ -27,9 +30,9 @@ def _match_input_stride(output, input):
     if output.stride() == input.stride():
         return output
     if input.ndim == 4 and input.is_contiguous(memory_format=torch.channels_last):
-        output = output.contiguous(memory_format=torch.channels_last)
+        output = clone(output, memory_format=torch.channels_last)
     elif input.ndim == 5 and input.is_contiguous(memory_format=torch.channels_last_3d):
-        output = output.contiguous(memory_format=torch.channels_last_3d)
+        output = clone(output, memory_format=torch.channels_last_3d)
     if output.stride() == input.stride():
         return output
     if all(
@@ -38,6 +41,13 @@ def _match_input_stride(output, input):
     ):
         return output.as_strided(input.shape, input.stride())
     return output
+
+
+def _cast_dtype(tensor, dtype):
+    """Cast via the Kunlunxin kernel; a same-dtype request is a no-op."""
+    if tensor.dtype == dtype:
+        return tensor
+    return to_copy(tensor, dtype=dtype)
 
 
 def _channel_anchor(input):
@@ -98,6 +108,132 @@ def _single_row_train(
         tl.store(RV + channel * SV, (1.0 - FACTOR) * old + FACTOR * var * (N / (N - 1)))
 
 
+def _is_channels_last(input):
+    return (
+        input.ndim == 4 and input.is_contiguous(memory_format=torch.channels_last)
+    ) or (input.ndim == 5 and input.is_contiguous(memory_format=torch.channels_last_3d))
+
+
+@triton.jit
+def _shift_contiguous_kernel(X, Anchor, Y, C, S, AS, BLOCK: tl.constexpr):
+    nc = tl.program_id(0)
+    anchor = tl.load(Anchor + (nc % C) * AS).to(tl.float32)
+    off = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = off < S
+    x = tl.load(X + nc * S + off, mask=mask, other=0.0).to(tl.float32)
+    tl.store(Y + nc * S + off, (x - anchor).to(Y.dtype.element_ty), mask=mask)
+
+
+@triton.jit
+def _shift_channels_last_kernel(X, Anchor, Y, Total, C, AS, BLOCK: tl.constexpr):
+    off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = off < Total
+    c = off % C
+    anchor = tl.load(Anchor + c * AS, mask=mask, other=0.0).to(tl.float32)
+    x = tl.load(X + off, mask=mask, other=0.0).to(tl.float32)
+    tl.store(Y + off, (x - anchor).to(Y.dtype.element_ty), mask=mask)
+
+
+def _shift_by_anchor(input, anchor):
+    channels = input.shape[1]
+    anchor_stride = anchor.stride(0)
+    with torch_device_fn.device(input.device):
+        if _is_channels_last(input):
+            if input.ndim == 4:
+                centered = torch.empty_like(input, memory_format=torch.channels_last)
+            else:
+                centered = torch.empty_like(input, memory_format=torch.channels_last_3d)
+            block = 2048
+            _shift_channels_last_kernel[(triton.cdiv(input.numel(), block),)](
+                input,
+                anchor,
+                centered,
+                input.numel(),
+                channels,
+                anchor_stride,
+                BLOCK=block,
+            )
+        else:
+            centered = torch.empty(input.shape, dtype=input.dtype, device=input.device)
+            s = input.numel() // (input.shape[0] * channels)
+            block = min(max(64, triton.next_power_of_2(s)), 4096)
+            _shift_contiguous_kernel[
+                (input.shape[0] * channels, triton.cdiv(s, block))
+            ](
+                input,
+                anchor,
+                centered,
+                channels,
+                s,
+                anchor_stride,
+                BLOCK=block,
+            )
+    return centered
+
+
+@triton.jit
+def _train_epilogue_kernel(
+    Mean,
+    Inv,
+    Anchor,
+    RM,
+    RV,
+    Bad,
+    C,
+    Factor,
+    AS,
+    HAS_ANCHOR: tl.constexpr,
+    UPDATE_RM: tl.constexpr,
+    UPDATE_RV: tl.constexpr,
+    SINGLE_SAMPLE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = idx < C
+    mean = tl.load(Mean + idx, mask=mask, other=0.0).to(tl.float32)
+    if HAS_ANCHOR:
+        mean = mean + tl.load(Anchor + idx * AS, mask=mask, other=0.0).to(tl.float32)
+    finite = tl.abs(mean) < float("inf")
+    inv = tl.load(Inv + idx, mask=mask, other=0.0).to(tl.float32)
+    inv = tl.where(finite, inv, float("nan"))
+    tl.store(Mean + idx, mean.to(Mean.dtype.element_ty), mask=mask)
+    tl.store(Inv + idx, inv.to(Inv.dtype.element_ty), mask=mask)
+    tl.store(Bad + idx, tl.where(finite, 0, 1).to(tl.uint8), mask=mask)
+    if UPDATE_RM:
+        old_mean = tl.load(RM + idx, mask=mask, other=0.0).to(tl.float32)
+        new_mean = (1.0 - Factor) * old_mean + Factor * mean
+        tl.store(RM + idx, new_mean.to(RM.dtype.element_ty), mask=mask)
+    if UPDATE_RV:
+        if SINGLE_SAMPLE:
+            nan_var = tl.full([BLOCK], float("nan"), tl.float32)
+            tl.store(RV + idx, nan_var.to(RV.dtype.element_ty), mask=mask)
+        else:
+            old_var = tl.load(RV + idx, mask=mask, other=0.0).to(tl.float32)
+            new_var = tl.where(finite, old_var, float("nan"))
+            tl.store(RV + idx, new_var.to(RV.dtype.element_ty), mask=mask)
+
+
+@triton.jit
+def _mask_bad_channels_contiguous_kernel(Y, Bad, C, S, BLOCK: tl.constexpr):
+    nc = tl.program_id(0)
+    bad = tl.load(Bad + nc % C)
+    if bad != 0:
+        off = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+        nan = tl.full([BLOCK], float("nan"), Y.dtype.element_ty)
+        tl.store(Y + nc * S + off, nan, mask=off < S)
+
+
+@triton.jit
+def _mask_bad_channels_channels_last_kernel(Y, Bad, Total, C, BLOCK: tl.constexpr):
+    off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = off < Total
+    c = off % C
+    bad = tl.load(Bad + c, mask=mask, other=0)
+    y = tl.load(Y + off, mask=mask, other=0.0)
+    nan = tl.full([BLOCK], float("nan"), Y.dtype.element_ty)
+    tl.store(Y + off, tl.where(bad != 0, nan, y), mask=mask)
+
+
 def _cudnn_batch_norm_forward(
     input,
     weight,
@@ -155,18 +291,25 @@ def _cudnn_batch_norm_forward(
 
     anchor = None
     centered = input
+    count = input.numel() // channels
     if training and input.dtype == torch.float32:
         anchor = _channel_anchor(input)
-        anchor_view = anchor.reshape((1, channels) + (1,) * (input.ndim - 2))
-        centered = input - anchor_view
+        centered = _shift_by_anchor(input, anchor)
 
-    # Inference reads the running statistics; training updates them below
-    # (the vendor kernel's update is biased and must not mutate tensors an
-    # autograd node may still reference).
+    # Inference reads the running statistics.  Training updates running_var
+    # inside the kernel from the variance directly (the variance is invariant
+    # under the per-channel mean shift), while running_mean is updated below
+    # after the shifted mean is restored.  A single sample has no unbiased
+    # variance, so its running_var is set to NaN below instead.
     eager_running_mean = None if training else running_mean_flat
-    eager_running_var = None if training else running_var_flat
+    if training:
+        eager_running_var = (
+            running_var_flat if running_var_flat is not None and count > 1 else None
+        )
+    else:
+        eager_running_var = running_var_flat
     out, save_mean, save_invstd = native_batch_norm(
-        centered.to(weight_flat.dtype),
+        _cast_dtype(centered, weight_flat.dtype),
         weight_flat,
         bias_flat,
         eager_running_mean,
@@ -175,45 +318,48 @@ def _cudnn_batch_norm_forward(
         exponential_average_factor,
         epsilon,
     )
-    out = _match_input_stride(out.to(input.dtype), input)
+    out = _match_input_stride(_cast_dtype(out, input.dtype), input)
 
     if training:
         save_mean = save_mean.reshape(-1)
         save_invstd = save_invstd.reshape(-1)
-        if anchor is not None:
-            save_mean = save_mean + anchor
-        # The vendor variance reduction drops NaN/Inf, but its mean reduction
-        # propagates them.  A non-finite channel mean therefore signals that
-        # the true statistics are non-finite: force that channel's inverse
-        # std and output to NaN (device-side, no host synchronisation).
-        bad_channel = ~isfinite(save_mean)
-        save_invstd = save_invstd.masked_fill(bad_channel, float("nan"))
-        out = out.masked_fill(
-            bad_channel.reshape((1, channels) + (1,) * (input.ndim - 2)),
-            float("nan"),
+        bad_channel = torch.empty(channels, device=input.device, dtype=torch.uint8)
+        block_c = min(max(64, triton.next_power_of_2(channels)), 1024)
+        with torch_device_fn.device(input.device):
+            _train_epilogue_kernel[(triton.cdiv(channels, block_c),)](
+                save_mean,
+                save_invstd,
+                save_mean if anchor is None else anchor,
+                save_mean if running_mean_flat is None else running_mean_flat,
+                save_invstd if running_var_flat is None else running_var_flat,
+                bad_channel,
+                channels,
+                exponential_average_factor,
+                0 if anchor is None else anchor.stride(0),
+                HAS_ANCHOR=anchor is not None,
+                UPDATE_RM=running_mean_flat is not None,
+                UPDATE_RV=running_var_flat is not None,
+                SINGLE_SAMPLE=count <= 1,
+                BLOCK=block_c,
+            )
+        is_channels_last = (
+            input.ndim == 4 and input.is_contiguous(memory_format=torch.channels_last)
+        ) or (
+            input.ndim == 5
+            and input.is_contiguous(memory_format=torch.channels_last_3d)
         )
-        # masked_fill may canonicalise the layout; restore the caller's
-        # strides (no-op for the contiguous case).
-        out = _match_input_stride(out, input)
-        count = input.numel() // channels
-        if running_mean_flat is not None:
-            running_mean_flat.copy_(
-                (1 - exponential_average_factor) * running_mean_flat
-                + exponential_average_factor * save_mean
-            )
-        if running_var_flat is not None:
-            batch_var = (1.0 / (save_invstd * save_invstd) - epsilon).to(
-                running_var_flat.dtype
-            )
-            if count > 1:
-                unbiased = batch_var * count / (count - 1)
+        with torch_device_fn.device(input.device):
+            if is_channels_last:
+                block = 2048
+                _mask_bad_channels_channels_last_kernel[
+                    (triton.cdiv(out.numel(), block),)
+                ](out, bad_channel, out.numel(), channels, BLOCK=block)
             else:
-                # Unbiased variance of a single sample is 0 / 0.
-                unbiased = torch.full_like(batch_var, float("nan"))
-            running_var_flat.copy_(
-                (1 - exponential_average_factor) * running_var_flat
-                + exponential_average_factor * unbiased
-            )
+                s = input.numel() // (input.shape[0] * channels)
+                block = min(max(64, triton.next_power_of_2(s)), 4096)
+                _mask_bad_channels_contiguous_kernel[
+                    (input.shape[0] * channels, triton.cdiv(s, block))
+                ](out, bad_channel, channels, s, BLOCK=block)
     else:
         save_mean = torch.empty(0, device=input.device, dtype=weight.dtype)
         save_invstd = torch.empty_like(save_mean)
@@ -256,15 +402,16 @@ def cudnn_batch_norm(
       including ``cudnn_batch_norm_backward``, treats it as
       ``1/sqrt(var+eps)``), which is ``native_batch_norm``'s ``save_invstd``.
     * Inference returns empty saved statistics and an empty ``uint8`` reserve.
-    * This vendor's kernel updates ``running_var`` with the *biased* batch
-      variance; cuDNN (and PyTorch) use the unbiased one, so the update is
-      performed here.
+    * ``running_var`` is updated by ``native_batch_norm`` directly from the
+      biased batch variance with its unbiased ``var_correction``; the
+      wrapper only repairs non-finite channels and the single-sample case
+      (whose unbiased variance is ``0/0``).
     * For float32 training the input is mean-shifted per channel so the
       reduction stays accurate for constant/large-offset inputs; the shifted
       statistics are shifted back before they are returned.
-    * Non-finite batches are repaired from the channel mean the vendor kernel
-      does propagate: those channels get NaN inverse std and output instead of
-      the vendor's finite variance, matching IEEE semantics.
+    * Non-finite batches are repaired from the channel mean: those channels
+      get NaN inverse std, output and updated running statistics, matching
+      IEEE semantics.
     """
     logger.debug("GEMS_KUNLUNXIN CUDNN_BATCH_NORM")
     training = bool(training)
