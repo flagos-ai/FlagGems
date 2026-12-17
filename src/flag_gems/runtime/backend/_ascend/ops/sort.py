@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+from functools import lru_cache
 
 import torch
 import triton
@@ -347,6 +348,31 @@ def _sort_singleton_kernel(
         tl.store(I + words, 0, words < 2 * TOTAL)
 
 
+@lru_cache(maxsize=1)
+def _tle_long_sort():
+    # CANN 9.0 can import the TLE package but cannot lower hivm.hir.custom.
+    # Load the optional kernels only on a compatible stack.
+    try:
+        from packaging.version import Version
+        from torch_npu.utils import get_cann_version
+
+        if Version(get_cann_version(module="CANN")) < Version("9.2.1"):
+            return None
+        from ._sort_tle import sort_long_rows
+
+        return sort_long_rows
+    except (
+        ImportError,
+        AttributeError,
+        OSError,
+        RuntimeError,
+        TypeError,
+        ValueError,
+    ) as exc:
+        logger.debug("Ascend TLE sort unavailable: %s", exc)
+        return None
+
+
 def sort(inp, dim=-1, descending=False):
     return sort_stable(inp, stable=False, dim=dim, descending=descending)
 
@@ -366,7 +392,8 @@ def sort_stable(inp, *, stable, dim=-1, descending=False):
         and inp.dtype in (torch.float16, torch.bfloat16, torch.float32)
     ):
         with torch_device_fn.device(inp.device):
-            return _sort_long_rows(inp, descending)
+            sort_rows = _tle_long_sort() or _sort_long_rows
+            return sort_rows(inp, descending)
     out = torch.empty(inp.shape, dtype=inp.dtype, device=inp.device)
     if inp.numel() == 0:
         return out, torch.empty(inp.shape, dtype=torch.int64, device=inp.device)
