@@ -129,6 +129,7 @@ def test_upsample_nearest1d_backward_half_scale(shape, dtype):
     ref_grad_output = utils.to_reference(grad_output)
     output_size = (output_w,)
     input_size = (batch, channels, input_w)
+    expected_abi = (grad_output.device, grad_output.dtype, input_size)
 
     reference = torch.ops.aten.upsample_nearest1d_backward.default(
         ref_grad_output, output_size, input_size, scale
@@ -137,6 +138,7 @@ def test_upsample_nearest1d_backward_half_scale(shape, dtype):
         grad_output, output_size, input_size, scale
     )
 
+    _assert_result_abi(result, expected_abi)
     utils.gems_assert_close(result, reference, dtype)
 
 

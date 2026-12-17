@@ -598,7 +598,7 @@ def batch_norm(
     momentum=0.1,
     eps=1e-05,
 ):
-    logger.debug("GEMS_ENFLAME BATCHNORM_FORWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 BATCH_NORM")
 
     input_3d = make_3d_for_bn(input)
 
@@ -675,7 +675,7 @@ def batch_norm_backward(
     eps=1e-05,
     output_mask=None,
 ):
-    logger.debug("GEMS_ENFLAME BATCHNORM_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 BATCHNORM_BACKWARD")
     if output_mask is None:
         output_mask = (True, True, True)
     input_3d = make_3d_for_bn(input)
@@ -941,7 +941,7 @@ def _batch_norm_backward_eval(
     deviation) instead of a variance. All gradients are accumulated in float32,
     so wide inputs do not need a float64 partial buffer.
     """
-    logger.debug("GEMS_ENFLAME BATCHNORM_BACKWARD_EVAL")
+    logger.debug("GEMS_ENFLAME_GCU400 BATCHNORM_BACKWARD_EVAL")
 
     n_batch, n_chan, spatial = input_3d.shape
     dt = input.dtype

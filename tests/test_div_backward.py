@@ -18,7 +18,6 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.div_backward import DivFunction
 
 from . import accuracy_utils as utils
 
@@ -70,7 +69,7 @@ def test_div_backward(shape, dtype):
 
     res_a = a.clone().requires_grad_(True)
     res_b = b.clone().requires_grad_(True)
-    res_out = DivFunction.apply(res_a, res_b)
+    res_out = flag_gems.DivFunction.apply(res_a, res_b)
     assert res_out.grad_fn is not None
     assert "DivFunction" in type(res_out.grad_fn).__name__
     res_grad_a, res_grad_b = torch.autograd.grad(res_out, (res_a, res_b), grad)
@@ -244,7 +243,7 @@ def test_div_backward_use_gems_entry(caplog):
 
     res_a = a.clone().requires_grad_(True)
     res_b = b.clone().requires_grad_(True)
-    res_out = DivFunction.apply(res_a, res_b)
+    res_out = flag_gems.DivFunction.apply(res_a, res_b)
     res_grad_a, res_grad_b = torch.autograd.grad(res_out, (res_a, res_b), grad)
 
     # Mirror the reference side onto the same device as the result. Under

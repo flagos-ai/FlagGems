@@ -518,6 +518,32 @@ bmm:
       GROUP_M: 2
     num_warps: 4
     num_stages: 3
+log_normal:
+  - META:
+      BLOCK: 256
+    num_warps: 8
+    num_stages: 2
+  - META:
+      BLOCK: 512
+    num_warps: 4
+    num_stages: 2
+  - META:
+      BLOCK: 512
+    num_warps: 8
+    num_stages: 3
+  - META:
+      BLOCK: 1024
+    num_warps: 4
+    num_stages: 2
+  - META:
+      BLOCK: 1024
+    num_warps: 8
+    num_stages: 3
+  - META:
+      BLOCK: 1024
+    num_warps: 8
+    num_stages: 4
+
 log_softmax:
   - META:
       BLOCK_M: 8
