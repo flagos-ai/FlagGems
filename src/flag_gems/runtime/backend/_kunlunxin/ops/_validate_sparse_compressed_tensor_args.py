@@ -38,48 +38,7 @@ _SEG_BLOCK = 1024
 _ENTRY_BLOCK = 1024
 _PACK = 16777216  # 2**24: a tile can never report more descents than lanes
 
-# Scratch flag buffers and pinned staging buffers reused across calls: the
-# validator runs once per descriptor and is dominated by launch plus
-# device-to-host latency, so avoid one allocation per invocation. Every launch
-# stores into each of its flag slots before the host reads them, so a reused
-# buffer never carries a stale verdict.
-_FLAG_BUFFERS = {}
-_PINNED_STAGE = {}
-_PINNED_OK = True
-
 logger = logging.getLogger("flag_gems.ops._validate_sparse_compressed_tensor_args")
-
-
-def _flag_buffer(n, device):
-    key = (device, n)
-    buf = _FLAG_BUFFERS.get(key)
-    if buf is None:
-        buf = _EMPTY(n, dtype=_I32, device=device)
-        _FLAG_BUFFERS[key] = buf
-    return buf
-
-
-def _read_flags(flag):
-    """Read the per-program verdicts back to the host.
-
-    Staged through a reused pinned buffer on XPU: for a few bytes the D2H copy
-    is latency-bound and a pinned destination avoids the extra staging a
-    pageable read needs. Any failure falls back to the plain pageable read.
-    """
-    global _PINNED_OK
-    if _PINNED_OK:
-        key = (flag.device, flag.numel())
-        dst = _PINNED_STAGE.get(key)
-        try:
-            if dst is None:
-                dst = torch.empty(flag.numel(), dtype=_I32, pin_memory=True)
-                _PINNED_STAGE[key] = dst
-            dst.copy_(flag, non_blocking=True)
-            torch.cuda.current_stream(flag.device).synchronize()
-            return dst.tolist()
-        except Exception:
-            _PINNED_OK = False
-    return flag.tolist()
 
 
 @triton.jit
@@ -234,7 +193,7 @@ def _check_indices(is_crow, compressed_idx, plain_idx, cdim, dim, nnz):
     nentry = nnz * count
     seg_programs = (nseg + _SEG_BLOCK - 1) // _SEG_BLOCK if nseg else 0
     entry_programs = (nentry + _ENTRY_BLOCK - 1) // _ENTRY_BLOCK if nentry else 0
-    flag = _flag_buffer(seg_programs + entry_programs, plain_idx.device)
+    flag = _EMPTY(seg_programs + entry_programs, dtype=_I32, device=plain_idx.device)
     if seg_programs:
         # An empty stored-entry array has no valid base pointer, so the
         # compressed index tensor is used as a harmless stand-in: the clamped
@@ -267,7 +226,7 @@ def _check_indices(is_crow, compressed_idx, plain_idx, cdim, dim, nnz):
             BLOCK=_ENTRY_BLOCK,
             num_warps=2,
         )
-    verdict = _read_flags(flag)
+    verdict = flag.tolist()
     # Segment programs add their start descents, entry programs subtract all of
     # theirs, and every program adds a 2**24 violation bit that no count can
     # cancel, so one sum decides the descriptor.

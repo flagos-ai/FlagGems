@@ -18,6 +18,8 @@ import inspect
 import os
 import subprocess
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -313,6 +315,71 @@ def test_validate_sparse_bsr_tensor_args_metadata_parity(case):
     ):
         with pytest.raises(RuntimeError):
             function(comp, plain, values, size, check_pinning=False)
+
+
+@pytest.mark.validate_sparse_bsr_tensor_args
+@pytest.mark.underscore_validate_sparse_bsr_tensor_args
+@pytest.mark.parametrize("index_dtype", _INDEX_DTYPES)
+def test_validate_sparse_bsr_tensor_args_concurrent_valid_invalid(index_dtype):
+    # Both descriptors have the same shape and dtype, so any scratch buffer
+    # shared by device/size between calls would collide. Concurrent valid and
+    # invalid validations must each observe their own verdict.
+    comp = torch.tensor([0, 2, 3], dtype=index_dtype, device=flag_gems.device)
+    valid_plain = torch.tensor([0, 1, 0], dtype=index_dtype, device=flag_gems.device)
+    invalid_plain = torch.tensor([0, 2, 0], dtype=index_dtype, device=flag_gems.device)
+    values = torch.zeros((3, 2, 3), device=flag_gems.device)
+    size = (4, 6)
+
+    def validate_valid():
+        assert (
+            flag_gems._validate_sparse_bsr_tensor_args(
+                comp, valid_plain, values, size, check_pinning=False
+            )
+            is None
+        )
+
+    def validate_invalid():
+        with pytest.raises(RuntimeError):
+            flag_gems._validate_sparse_bsr_tensor_args(
+                comp, invalid_plain, values, size, check_pinning=False
+            )
+
+    # Compile both paths before making competing calls.
+    validate_valid()
+    validate_invalid()
+
+    device = torch.device(flag_gems.device)
+    streams = (
+        [torch.cuda.Stream(device=device) for _ in range(2)]
+        if device.type == "cuda"
+        else [None, None]
+    )
+    barrier = threading.Barrier(2)
+    failures = []
+
+    def run(stream, validate):
+        barrier.wait(timeout=30)
+        try:
+            if stream is None:
+                validate()
+            else:
+                with torch.cuda.stream(stream):
+                    validate()
+        except BaseException as exc:
+            failures.append(exc)
+
+    for _ in range(20):
+        failures.clear()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [
+                pool.submit(run, streams[0], validate_valid),
+                pool.submit(run, streams[1], validate_invalid),
+            ]
+            for future in futures:
+                future.result()
+        assert not failures, failures
+    if device.type == "cuda":
+        torch.cuda.synchronize()
 
 
 @pytest.mark.validate_sparse_bsr_tensor_args
