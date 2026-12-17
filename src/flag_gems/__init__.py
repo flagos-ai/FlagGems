@@ -19,6 +19,7 @@ import torch
 from packaging.version import parse as _parse_version
 
 from flag_gems import deprecated as _deprecated
+from flag_gems import ops as _ops
 from flag_gems import testing  # noqa: F401
 from flag_gems import runtime
 from flag_gems.config import aten_patch_list, resolve_user_setting
@@ -1092,7 +1093,16 @@ _FULL_CONFIG = (
         None,
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
-    ("acosh_", acosh_),
+    (
+        "acosh_",
+        acosh_,
+        None,
+        (
+            ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if acosh_ is _ops.acosh_
+            else ()
+        ),
+    ),
     ("adaptive_avg_pool1d", adaptive_avg_pool1d),
     # adaptive_avg_pool3d is CompositeImplicitAutograd in ATen with no dedicated
     # Autograd kernel, so the device-key override below would drop its autograd
@@ -1320,7 +1330,16 @@ _FULL_CONFIG = (
     ("bitwise_xor_.Tensor", bitwise_xor_tensor_),
     ("blackman_window", blackman_window),
     ("blackman_window.periodic", blackman_window_periodic),
-    ("block_diag", block_diag),
+    (
+        "block_diag",
+        block_diag,
+        None,
+        (
+            (f"Autograd{backend_info.dispatch_key}",)
+            if block_diag.__module__ == "flag_gems.ops.block_diag"
+            else ()
+        ),
+    ),
     ("bmm", bmm, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("bmm.out", bmm_out),
     ("bucketize.Tensor", bucketize),
@@ -1866,7 +1885,7 @@ _FULL_CONFIG = (
         "igamma",
         igamma,
         None,
-        (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("igamma_", igamma_),
     (
@@ -1895,7 +1914,7 @@ _FULL_CONFIG = (
         "index_copy",
         index_copy,
         None,
-        (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("index_copy_", index_copy_),
     ("index_fill.int_Scalar", index_fill),
@@ -1943,7 +1962,7 @@ _FULL_CONFIG = (
         "kthvalue",
         kthvalue,
         None,
-        (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("l1_loss", l1_loss),
     ("lcm", lcm),
@@ -2402,7 +2421,7 @@ _FULL_CONFIG = (
     ("pixel_shuffle", pixel_shuffle),
     ("pixel_unshuffle", pixel_unshuffle),
     ("pixel_unshuffle.out", pixel_unshuffle_out),
-    ("poisson", poisson),
+    ("poisson", poisson, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("poisson_nll_loss", poisson_nll_loss),
     ("polar", polar),
     ("polygamma", polygamma, None, (f"Autograd{backend_info.dispatch_key}",)),
