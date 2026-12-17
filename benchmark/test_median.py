@@ -159,13 +159,14 @@ class _ForwardShapeBenchmark:
         if op_name.endswith("_backward"):
             self.op_name = op_name[: -len("_backward")]
         try:
-            if flag_gems.vendor_name == "enflame" and self.is_backward:
+            if self.is_backward:
                 # `Benchmark.set_shapes` applies its backward VRAM filter with
                 # `math.prod()` over every core-shape entry. `median_dim` also
                 # ships argument tuples such as `[[32, 384, 128], 1, false]`,
-                # where `math.prod()` raises TypeError before any kernel runs.
-                # Load without that filter, then apply it to the shape part of
-                # each entry so the memory budget is still honoured.
+                # where `math.prod()` raises TypeError before any kernel runs,
+                # on every vendor. Load without that filter, then apply it to
+                # the shape part of each entry so the memory budget is still
+                # honoured.
                 self.is_backward = False
                 try:
                     super().set_shapes(shape_file_path)

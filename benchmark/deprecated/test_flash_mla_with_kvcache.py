@@ -37,9 +37,6 @@ except ImportError:
     HAS_CUDA_FLASHMLA = False
 
 from flag_gems import flash_mla_with_kvcache as triton_flash_mla
-from flag_gems.deprecated.flash_mla_with_kvcache import (
-    get_mla_metadata as triton_get_mla_metadata,
-)
 
 FP8_MAX = 448.0
 
@@ -176,7 +173,7 @@ def _cuda_wrapper(q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs):
 
 
 def _triton_wrapper(q, k_cache, block_table, cache_seqlens, head_dim_v, **kwargs):
-    meta, _ = triton_get_mla_metadata()
+    meta, _ = flag_gems.get_mla_metadata()
     return triton_flash_mla(
         q, k_cache, block_table, cache_seqlens, head_dim_v, meta, **kwargs
     )

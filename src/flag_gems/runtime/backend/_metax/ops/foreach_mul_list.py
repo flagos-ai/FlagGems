@@ -24,11 +24,14 @@ launch (grid = (blocks_per_pair, num_pairs)); the paired pointers travel as
 ordinary kernel arguments so no host-to-device pointer table is needed.
 """
 
+import logging
 import numbers
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_RANK = 8
 _MAX_FUSE = 4
@@ -471,6 +474,7 @@ def _is_seq(obj):
 
 
 def foreach_mul_list(self, other):
+    logger.debug("GEMS_METAX FOREACH_MUL_LIST")
     if isinstance(self, torch.Tensor):
         if isinstance(other, torch.Tensor) or isinstance(other, numbers.Number):
             return _pair(self, other)
