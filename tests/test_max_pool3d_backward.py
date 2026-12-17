@@ -243,7 +243,6 @@ def test_accuracy_max_pool3d_with_indices_backward_entry(dtype):
     gems_assert_close(res_grad, to_reference(res_grad_other), dtype)
 
 
-
 @pytest.mark.max_pool3d_backward
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_accuracy_max_pool3d_backward_large_half_scatter(dtype):
