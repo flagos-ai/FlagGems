@@ -48,7 +48,7 @@ def _native(
 
 def _sparse_to_dense_for_check(tensor):
     """Densify a COO result for value comparison, keeping KLX checks on CPU."""
-    if flag_gems.vendor_name == "kunlunxin" and utils.TO_CPU:
+    if flag_gems.vendor_name == "kunlunxin":
         # Kunlunxin has no native sparse-to-dense kernel; the comparison runs
         # on the host after the contract assertions below have checked the
         # candidate tensor on its original device.
@@ -59,6 +59,7 @@ def _sparse_to_dense_for_check(tensor):
 def _assert_coo_close(res_out, ref_out):
     assert res_out.layout == torch.sparse_coo
     assert ref_out.layout == torch.sparse_coo
+    assert res_out.device.type == torch.device(flag_gems.device).type
     assert res_out.shape == ref_out.shape
     assert res_out.sparse_dim() == ref_out.sparse_dim()
     assert res_out.dense_dim() == ref_out.dense_dim()
@@ -67,7 +68,7 @@ def _assert_coo_close(res_out, ref_out):
 
     res_dense = _sparse_to_dense_for_check(res_out)
     ref_dense = _sparse_to_dense_for_check(ref_out)
-    if not utils.TO_CPU:
+    if not utils.TO_CPU and flag_gems.vendor_name != "kunlunxin":
         ref_dense = ref_dense.to(flag_gems.device)
     utils.gems_assert_close(res_dense, ref_dense, ref_out.dtype)
 
@@ -227,8 +228,17 @@ def _coo_payload(size, sparse_dim, dtype, device, nnz, seed):
 
 def _native_backward(sparse_dim, dense_dim, size, indices, values, dtype, grad):
     """ATen reference: run the same constructor and take the values gradient."""
-    ref_values = utils.to_reference(values.detach()).requires_grad_(True)
-    ref_indices = utils.to_reference(indices)
+    if flag_gems.vendor_name == "kunlunxin" and grad.layout == torch.sparse_coo:
+        # Native sparse COO backward of a sparse upstream gradient goes through
+        # sparse_mask, which has no KLX device kernel; build an independent CPU
+        # graph with the same payload and upstream gradient values.
+        ref_values = values.detach().cpu().requires_grad_(True)
+        ref_indices = indices.cpu()
+        ref_grad_output = grad.cpu()
+    else:
+        ref_values = utils.to_reference(values.detach()).requires_grad_(True)
+        ref_indices = utils.to_reference(indices)
+        ref_grad_output = utils.to_reference(grad)
     ref_out = torch.ops.aten._sparse_coo_tensor_with_dims_and_tensors(
         sparse_dim,
         dense_dim,
@@ -239,7 +249,7 @@ def _native_backward(sparse_dim, dense_dim, size, indices, values, dtype, grad):
         layout=torch.sparse_coo,
         device=ref_indices.device,
     )
-    (ref_grad,) = torch.autograd.grad(ref_out, ref_values, utils.to_reference(grad))
+    (ref_grad,) = torch.autograd.grad(ref_out, ref_values, ref_grad_output)
     return ref_grad
 
 
