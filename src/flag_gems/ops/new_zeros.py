@@ -40,6 +40,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as runtime_device
+
 logger = logging.getLogger(__name__)
 
 # 8192 bytes per program: 128 threads (4 warps) issue 64 B each, i.e. four
@@ -164,13 +166,13 @@ def _fill_any(t):
     """Zero one dense strided buffer ``t`` (device or UVA-mapped pinned)."""
     if t.numel() == 0 or t.device.type == "meta":
         return
-    if t.device.type == "cuda" or t.is_pinned():
+    if t.device.type == runtime_device.name or t.is_pinned():
         _fill_device(t)
     else:
-        # Pageable host storage cannot be addressed by a CUDA kernel.  The
+        # Pageable host storage cannot be addressed by an accelerator kernel. The
         # zeros are still produced by the device kernel; this is only the
         # transport of an already-computed zero buffer into the host result.
-        scratch = torch.empty(tuple(t.shape), dtype=t.dtype, device="cuda")
+        scratch = torch.empty(tuple(t.shape), dtype=t.dtype, device=runtime_device.name)
         _fill_device(scratch)
         t.copy_(scratch)
 

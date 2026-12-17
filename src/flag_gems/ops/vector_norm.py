@@ -295,6 +295,7 @@ def v_norm_kernel(X, Out, M, N, ord, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexp
         acc_dtype = tl.float64
     else:
         acc_dtype = tl.float32
+    ord_f = ord.to(acc_dtype)
     _sum = tl.zeros([BLOCK_M, BLOCK_N], dtype=acc_dtype)
     for off in range(0, N, BLOCK_N):
         cols = off + tl.arange(0, BLOCK_N)[None, :]
@@ -304,9 +305,9 @@ def v_norm_kernel(X, Out, M, N, ord, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexp
         a = tl.load(X + cols, mask, other=0.0).to(acc_dtype)
         # Masked lanes load as 0.0; for negative orders pow(0, ord) is +inf
         # and would corrupt the reduction (issue #4600), so exclude them.
-        _sum += tl.where(mask, pow(tl.abs(a), ord), 0.0)
+        _sum += tl.where(mask, pow(tl.abs(a), ord_f), 0.0)
     sum = tl.sum(_sum, axis=1)
-    out = pow(sum, 1 / ord)[:, None]
+    out = pow(sum, (1 / ord).to(acc_dtype))[:, None]
     tl.store(Out, out, row_mask)
 
 
@@ -327,7 +328,7 @@ def l1_norm_kernel_1(X, Mid, ord, M, BLOCK_SIZE: tl.constexpr):
     x = tl.load(X, mask=mask, other=0.0).to(acc_dtype)
     # Masked lanes load as 0.0; for negative orders pow(0, ord) is +inf
     # and would corrupt the reduction (issue #4600), so exclude them.
-    mid = tl.sum(tl.where(mask, pow(tl.abs(x), ord), 0.0))
+    mid = tl.sum(tl.where(mask, pow(tl.abs(x), ord.to(acc_dtype)), 0.0))
     tl.store(Mid, mid)
 
 
@@ -343,7 +344,7 @@ def l1_norm_kernel_2(Mid, Out, ord, MID_SIZE, BLOCK_MID: tl.constexpr):
     else:
         acc_dtype = tl.float32
     mid = tl.load(Mid, mask=mask, other=0.0).to(acc_dtype)
-    out = pow(tl.sum(mid), 1 / ord)
+    out = pow(tl.sum(mid), (1 / ord).to(acc_dtype))
     tl.store(Out, out)
 
 

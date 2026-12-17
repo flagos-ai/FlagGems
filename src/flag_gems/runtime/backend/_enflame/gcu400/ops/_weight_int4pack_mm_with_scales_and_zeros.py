@@ -438,6 +438,10 @@ def _pick_config(M, N, K, qGroupSize):
         BLOCK_N = 16
     elif N <= 32:
         BLOCK_N = 32
+        # A single M-block leaves one program for N<=32; halving BLOCK_N splits
+        # the dot across two GCU400 SPs instead of leaving one SP underfilled.
+        if triton.cdiv(M, BLOCK_M) == 1:
+            BLOCK_N = 16
     elif N <= 64:
         BLOCK_N = 64
     elif N <= 128:
@@ -504,7 +508,7 @@ def _weight_int4pack_mm_with_scales_and_zeros(
     Returns:
         Output tensor of shape (M, N), dtype matching A.
     """
-    logger.debug("GEMS_ENFLAME _WEIGHT_INT4PACK_MM_WITH_SCALES_AND_ZEROS")
+    logger.debug("GEMS_ENFLAME_GCU400 _WEIGHT_INT4PACK_MM_WITH_SCALES_AND_ZEROS")
 
     M, K = A.shape
     N = mat2.shape[0]

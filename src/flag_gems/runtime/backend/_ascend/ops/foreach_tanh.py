@@ -19,7 +19,11 @@
 shared ``c_tanh`` body.  The fp32 body is libdevice's accurate ``tanh``.
 """
 
+import logging
+
 from ._foreach_unary_fused import OP_TANH, _run, _Spec
+
+logger = logging.getLogger(__name__)
 
 _SPEC = _Spec(
     OP_TANH,
@@ -32,6 +36,7 @@ _SPEC = _Spec(
 
 
 def foreach_tanh(self):
+    logger.debug("GEMS_ASCEND FOREACH_TANH")
     return _run(_SPEC, self, inplace=False)
 
 

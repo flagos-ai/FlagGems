@@ -392,10 +392,10 @@ def _matrix_rank_rank1_kernel(
         else:
             rtol = tl.load(RTOL + batch)
     threshold = tl.maximum(atol, rtol * singular_value)
-    rank = (singular_value > threshold).to(tl.int64)
+    rank = (singular_value > threshold).to(tl.int32)
     if FIXUP:
         negative = (atol < 0.0) & (rtol < 0.0) & (abs_max > 0.0)
-        rank = tl.where(negative, tl.full((), 1, tl.int64), rank)
+        rank = tl.where(negative, tl.full((), 1, tl.int32), rank)
     tl.store(OUT + batch, rank)
 
 
@@ -484,7 +484,7 @@ def _matrix_rank_rank2_kernel(
     if FIXUP:
         negative = (atol < 0.0) & (rtol < 0.0) & (abs_max > 0.0)
         rank = tl.where(negative, tl.full((), 2, tl.int32), rank)
-    tl.store(OUT + batch, rank.to(tl.int64))
+    tl.store(OUT + batch, rank.to(tl.int32))
 
 
 @libentry()
@@ -775,7 +775,7 @@ def _matrix_rank_fused_jacobi_kernel(
         if INLINE_SCALE:
             negative = (atol < 0.0) & (rtol < 0.0) & (abs_max > 0.0)
             rank = tl.where(negative, tl.full((), K, tl.int32), rank)
-    tl.store(OUT + batch, rank.to(tl.int64))
+    tl.store(OUT + batch, rank.to(tl.int32))
 
 
 @triton.jit
@@ -976,7 +976,7 @@ def _matrix_rank_sturm_rank_kernel(
 
     if hi == 0.0:
         # The tridiagonal (and hence the matrix) is exactly zero.
-        tl.store(OUT + batch, tl.zeros((), dtype=tl.int64))
+        tl.store(OUT + batch, tl.zeros((), dtype=tl.int32))
     else:
         if GK:
             # Zero diagonal (Golub-Kahan form): the largest |e| is a lower
@@ -1042,7 +1042,7 @@ def _matrix_rank_sturm_rank_kernel(
                 rank = (K - cnt) + _sturm_count_less(
                     D, E2H, E2L, base, K, -tol, STRICT=True
                 )
-        tl.store(OUT + batch, rank.to(tl.int64))
+        tl.store(OUT + batch, rank.to(tl.int32))
 
 
 # ===========================================================================
@@ -1142,7 +1142,7 @@ def _matrix_rank_sturm32_tridiag_bracket_kernel(
     if hi == 0.0:
         # Zero matrix. TOL2 must still be written: the final kernel runs
         # unconditionally and reads it.
-        tl.store(OUT + batch, tl.zeros((), dtype=tl.int64))
+        tl.store(OUT + batch, tl.zeros((), dtype=tl.int32))
         tl.store(TOL2 + batch, 0.0)
     else:
         tol_lo = tl.maximum(atol, rtol * dmax)
@@ -1172,7 +1172,7 @@ def _matrix_rank_sturm32_tridiag_bracket_kernel(
                 it += 1
             lmax = 0.5 * (lo + hi_p)
             tol2 = tl.maximum(atol, rtol * lmax)
-        tl.store(OUT + batch, rank_lo.to(tl.int64))
+        tl.store(OUT + batch, rank_lo.to(tl.int32))
         tl.store(TOL2 + batch, tol2)
 
 
@@ -1226,7 +1226,7 @@ def _matrix_rank_sturm32_tridiag_final_kernel(D, E, TOL2, OUT, K):
         neg2 += ((q2h < 0.0) | ((q2h == 0.0) & (q2l < 0.0))).to(tl.int32)
         i += 1
     rank = (K - neg1) + neg2
-    tl.store(OUT + batch, rank.to(tl.int64))
+    tl.store(OUT + batch, rank.to(tl.int32))
 
 
 @libentry()
@@ -1285,7 +1285,7 @@ def _matrix_rank_sturm32_bidiag_bracket_kernel(
     if hi == 0.0:
         # Zero matrix: rank 0. TOL2 must still be written: the final
         # double-single kernel runs unconditionally and reads it.
-        tl.store(OUT + batch, tl.zeros((), dtype=tl.int64))
+        tl.store(OUT + batch, tl.zeros((), dtype=tl.int32))
         tl.store(TOL2 + batch, 0.0)
     else:
         sigma_lo = tl.sqrt(tl.maximum(dmax, 0.0))
@@ -1316,7 +1316,7 @@ def _matrix_rank_sturm32_bidiag_bracket_kernel(
             sigma_max = tl.sqrt(lmax)
             tol2 = tl.maximum(atol, rtol * sigma_max)
             tol2 = tol2 * tol2
-        tl.store(OUT + batch, rank.to(tl.int64))
+        tl.store(OUT + batch, rank.to(tl.int32))
         tl.store(TOL2 + batch, tol2)
 
 
@@ -1361,7 +1361,7 @@ def _matrix_rank_sturm32_bidiag_final_kernel(D, E, TOL2, OUT, K):
         neg += ((q_h < 0.0) | ((q_h == 0.0) & (q_l < 0.0))).to(tl.int32)
         dprev = di
         i += 1
-    rank_b = (K - neg).to(tl.int64)
+    rank_b = (K - neg).to(tl.int32)
     tl.store(OUT + batch, rank_b)
 
 
@@ -1503,7 +1503,7 @@ def _check_input(input, hermitian):
 
 
 def _empty_matrix_rank(input, output_shape):
-    out = torch.empty(output_shape, dtype=torch.int64, device=input.device)
+    out = torch.empty(output_shape, dtype=torch.int32, device=input.device)
     output_size = out.numel()
     if output_size:
         block_size = min(256, triton.next_power_of_2(output_size))
@@ -2061,7 +2061,7 @@ def _herm_tridiag_workspace(
             dtype=torch.promote_types(atol_tensor.dtype, work_dtype),
             device=device,
         ),
-        "rank": torch.empty((batch_count,), dtype=torch.int64, device=device),
+        "rank": torch.empty((batch_count,), dtype=torch.int32, device=device),
     }
     return ws
 
@@ -2626,7 +2626,7 @@ def _bidiag_workspace(
             dtype=torch.promote_types(atol_tensor.dtype, work_dtype),
             device=device,
         ),
-        "rank": torch.empty((batch_count,), dtype=torch.int64, device=device),
+        "rank": torch.empty((batch_count,), dtype=torch.int32, device=device),
     }
     if ds32:
         # B^T B tridiagonal (size k, fp32) built from the raw bidiagonal for
@@ -2991,7 +2991,7 @@ def _launch_matrix_rank(
     result = (
         out
         if out is not None
-        else torch.empty(output_shape, dtype=torch.int64, device=input.device)
+        else torch.empty(output_shape, dtype=torch.int32, device=input.device)
     )
     if small_path:
         # Small paths normalize inside the kernel; SCALE is only a placeholder.
@@ -3267,8 +3267,8 @@ def _matrix_rank_neg_tol_fixup_kernel(
     else:
         rtol = rtol_s
     negative_pair = (atol < 0.0) & (rtol < 0.0) & (acc > 0.0)
-    rank = tl.load(RES + pid)
-    tl.store(RES + pid, tl.where(negative_pair, K, rank))
+    rank = tl.load(RES + pid).to(tl.int32)
+    tl.store(RES + pid, tl.where(negative_pair, K, rank).to(tl.int32))
 
 
 def _correct_negative_tolerance_rank(input, result, atol, rtol, hermitian):
@@ -3362,24 +3362,35 @@ def _matrix_rank_impl(input, atol, rtol, hermitian, out):
     if input.numel() == 0:
         _prepare_tolerances(input, atol, rtol)
         result = _empty_matrix_rank(input, output_shape)
-        return result if out is None else _copy_rank_to_out(input, result, out)
+        return _widen_rank(input, result, out)
     result, atol_val, rtol_val, fixup_done = _launch_matrix_rank(
         input,
         atol,
         rtol,
         hermitian,
-        out,
+        None,
     )
     if not fixup_done and _needs_negative_tolerance_fixup(atol, rtol):
         result = _correct_negative_tolerance_rank(
             input, result, atol_val, rtol_val, hermitian
         )
-    return result
+    return _widen_rank(input, result, out)
+
+
+def _widen_rank(input, result, out):
+    # Rank kernels count into an int32 buffer and the result is widened here.
+    # On this backend the element stride of an int64 pointer is computed as 4
+    # bytes, so an int64 store lands on OUT + 2 * batch instead of OUT + batch
+    # (observed with two batches: [3, 1] came back as [3, 0], and every odd
+    # batch index was lost on both backends).  int32 stores are addressed
+    # correctly, so the tolerance/out paths only see a plain widening cast.
+    result = result.to(torch.int64)
+    return result if out is None else _copy_rank_to_out(input, result, out)
 
 
 def linalg_matrix_rank(input, *, atol=None, rtol=None, hermitian=False):
     """Computes numerical matrix rank using shape-specialized Triton kernels."""
-    logger.debug("GEMS_ENFLAME LINALG_MATRIX_RANK")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_MATRIX_RANK")
     return _matrix_rank_impl(input, atol, rtol, hermitian, None)
 
 
@@ -3412,7 +3423,7 @@ def _validate_out(input, out):
 
 def linalg_matrix_rank_tol(input, tol, hermitian=False):
     """NumPy-compatible legacy overload where tol is an absolute tolerance."""
-    logger.debug("GEMS_ENFLAME LINALG_MATRIX_RANK_TOL")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_MATRIX_RANK_TOL")
     return linalg_matrix_rank(input, atol=tol, rtol=0.0, hermitian=hermitian)
 
 
@@ -3445,17 +3456,16 @@ def _copy_rank_to_out(input, result, out):
 
 
 def linalg_matrix_rank_out(input, *, atol=None, rtol=None, hermitian=False, out=None):
-    logger.debug("GEMS_ENFLAME LINALG_MATRIX_RANK_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_MATRIX_RANK_OUT")
     _check_input(input, hermitian)
     out = _validate_out(input, out)
-    direct = out.is_contiguous() and out.dtype == torch.int64
-    result = _matrix_rank_impl(input, atol, rtol, hermitian, out if direct else None)
-    if direct:
-        return out
+    # Always count into an internal int32 buffer and cast into ``out``: the
+    # kernels cannot store into an int64 buffer correctly (see _widen_rank).
+    result = _matrix_rank_impl(input, atol, rtol, hermitian, None)
     return _copy_rank_to_out(input, result, out)
 
 
 def linalg_matrix_rank_tol_out(input, tol, hermitian=False, *, out=None):
-    logger.debug("GEMS_ENFLAME LINALG_MATRIX_RANK_TOL_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_MATRIX_RANK_TOL_OUT")
     result = linalg_matrix_rank_tol(input, tol, hermitian)
     return _copy_rank_to_out(input, result, out)

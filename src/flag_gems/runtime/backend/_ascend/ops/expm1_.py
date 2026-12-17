@@ -25,11 +25,15 @@ Architecture (vec-explicit TLE):
   * mutates A in place and returns the same object (aliasing contract)
 """
 
+import logging
+
 import torch
 import torch_npu  # noqa: F401  (must precede triton import in this environment)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _TILE_BYTES = 32768  # every dtype gets the same 32 KB tile (same bytes in flight)
 _TILE_MAX = 16384  # element cap for the tile (keeps the fp32 compute temp in UB)
@@ -133,6 +137,7 @@ def _expm1_strided_kernel(x_ptr, n, shape_ptr, stride_ptr, ndim, BLOCK: tl.const
 
 
 def expm1_(A, *args, **kwargs):
+    logger.debug("GEMS_ASCEND EXPM1_")
     n = A.numel()
     if n == 0:
         return A

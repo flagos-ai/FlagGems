@@ -280,7 +280,7 @@ def _launch_tile(x, out, numel, C, HW, cpg, groups, batch, elem_size):
 
 
 def native_channel_shuffle(input: torch.Tensor, groups: int) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME NATIVE_CHANNEL_SHUFFLE")
+    logger.debug("GEMS_ENFLAME_GCU400 NATIVE_CHANNEL_SHUFFLE")
     x = input
     if not x.is_contiguous():
         x = x.contiguous()

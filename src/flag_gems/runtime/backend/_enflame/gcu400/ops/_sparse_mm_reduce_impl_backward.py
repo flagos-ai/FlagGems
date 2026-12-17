@@ -61,7 +61,7 @@ def _sparse_mm_reduce_impl_backward(
     kernel launch to the generic implementation.  Non-CSR inputs keep the
     generic error paths.
     """
-    logger.debug("GEMS_ENFLAME _SPARSE_MM_REDUCE_IMPL_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 _SPARSE_MM_REDUCE_IMPL_BACKWARD")
 
     if self.layout == torch.sparse_csr and self.dim() == 2 and self.dense_dim() == 0:
         self = _to_int32_indices(self)
