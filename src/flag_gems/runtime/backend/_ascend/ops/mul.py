@@ -23,6 +23,7 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.mul import _mul_launch_for_output
 from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
@@ -786,24 +787,30 @@ def _launch_contiguous_tensor_tensor(a_t, b_t, output, dtype):
         grid = compute_grid
 
         with torch_device_fn.device(output.device):
-            mul_contiguous_full_kernel[grid](
+            kernel, launch = _mul_launch_for_output(
+                mul_contiguous_full_kernel, output, a_t, b_t
+            )
+            kernel[grid](
                 a_t,
                 b_t,
                 output,
                 n_elements,
                 dtype=_dtype_name(dtype),
                 IS_BOOL=_is_bool_dtype(dtype),
+                **launch,
             )
         return output
     grid = lambda meta: (min(triton.cdiv(n_elements, meta["BLOCK_SIZE"]), 65535),)
     with torch_device_fn.device(output.device):
-        mul_kernel[grid](
+        kernel, launch = _mul_launch_for_output(mul_kernel, output, a_t, b_t)
+        kernel[grid](
             a_t,
             b_t,
             output,
             n_elements,
             dtype=_dtype_name(dtype),
             IS_BOOL=_is_bool_dtype(dtype),
+            **launch,
         )
     return output
 
@@ -829,13 +836,15 @@ def _launch_scalar(tensor, scalar, output, dtype):
         return (grid_size,)
 
     with torch_device_fn.device(output.device):
-        mul_scalar_kernel[compute_grid](
+        kernel, launch = _mul_launch_for_output(mul_scalar_kernel, output, tensor)
+        kernel[compute_grid](
             tensor,
             output,
             scalar,
             n_elements,
             dtype=_dtype_name(dtype),
             IS_BOOL=_is_bool_dtype(dtype),
+            **launch,
         )
     return output
 
@@ -1089,7 +1098,10 @@ def _launch_2d_broadcast(
         min(triton.cdiv(n_elements, meta["BLOCK_SIZE"]), _MUL_MAX_GRID),
     )
     with torch_device_fn.device(output.device):
-        mul_broadcast_2d_kernel[grid](
+        kernel, launch = _mul_launch_for_output(
+            mul_broadcast_2d_kernel, output, a_t, b_t
+        )
+        kernel[grid](
             a_t,
             b_t,
             output,
@@ -1103,6 +1115,7 @@ def _launch_2d_broadcast(
             out_s1=out_stride[1],
             dtype=_dtype_name(dtype),
             IS_BOOL=_is_bool_dtype(dtype),
+            **launch,
         )
     return output
 
@@ -1137,7 +1150,10 @@ def _launch_generic(a_t, b_t, output, out_shape, a_stride, b_stride, out_stride,
             dtype=torch.int64,
         )
         with torch_device_fn.device(output.device):
-            mul_generic_nd_runtime_meta_kernel[grid](
+            kernel, launch = _mul_launch_for_output(
+                mul_generic_nd_runtime_meta_kernel, output, a_t, b_t
+            )
+            kernel[grid](
                 a_t,
                 b_t,
                 output,
@@ -1146,11 +1162,13 @@ def _launch_generic(a_t, b_t, output, out_shape, a_stride, b_stride, out_stride,
                 NDIM=ndim,
                 dtype=_dtype_name(dtype),
                 IS_BOOL=_is_bool_dtype(dtype),
+                **launch,
             )
         return output
 
     with torch_device_fn.device(output.device):
-        mul_generic_nd_kernel[grid](
+        kernel, launch = _mul_launch_for_output(mul_generic_nd_kernel, output, a_t, b_t)
+        kernel[grid](
             a_t,
             b_t,
             output,
@@ -1162,6 +1180,7 @@ def _launch_generic(a_t, b_t, output, out_shape, a_stride, b_stride, out_stride,
             NDIM=ndim,
             dtype=_dtype_name(dtype),
             IS_BOOL=_is_bool_dtype(dtype),
+            **launch,
         )
     return output
 
@@ -1281,7 +1300,10 @@ def _launch_complex_generic(
             dtype=torch.int64,
         )
         with torch_device_fn.device(output.device):
-            mul_complex_generic_nd_runtime_meta_kernel[grid](
+            kernel, launch = _mul_launch_for_output(
+                mul_complex_generic_nd_runtime_meta_kernel, output, ar, ai, br, bi
+            )
+            kernel[grid](
                 ar,
                 ai,
                 br,
@@ -1292,11 +1314,15 @@ def _launch_complex_generic(
                 n_elements,
                 NDIM=ndim,
                 dtype=_dtype_name(dtype),
+                **launch,
             )
         return output
 
     with torch_device_fn.device(output.device):
-        mul_complex_generic_nd_kernel[grid](
+        kernel, launch = _mul_launch_for_output(
+            mul_complex_generic_nd_kernel, output, ar, ai, br, bi
+        )
+        kernel[grid](
             ar,
             ai,
             br,
@@ -1313,6 +1339,7 @@ def _launch_complex_generic(
             OUT_I_STRIDE=out_i_stride,
             NDIM=ndim,
             dtype=_dtype_name(dtype),
+            **launch,
         )
     return output
 
