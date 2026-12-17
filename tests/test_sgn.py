@@ -684,17 +684,19 @@ def test_sgn_backward_single_kernel(tmp_path):
 
     if flag_gems.vendor_name == "ascend":
         import sqlite3
+        import subprocess
         from contextlib import closing
 
         from torch_npu import profiler
 
-        # Finish the active step before stopping. Read device tasks directly
-        # without relying on a host timeline or Triton's optional KernelMonitor.
+        # Capture one step without running torch_npu's timeline parsers.
         torch.npu.synchronize()
         with profiler.profile(
             activities=[profiler.ProfilerActivity.NPU],
             schedule=profiler.schedule(wait=0, warmup=1, active=1, repeat=1),
-            on_trace_ready=profiler.tensorboard_trace_handler(str(tmp_path)),
+            on_trace_ready=profiler.tensorboard_trace_handler(
+                str(tmp_path), analyse_flag=False
+            ),
             experimental_config=profiler._ExperimentalConfig(
                 export_type=profiler.ExportType.Db
             ),
@@ -704,7 +706,16 @@ def test_sgn_backward_single_kernel(tmp_path):
             torch.npu.synchronize()
             prof.step()
 
-        databases = list(tmp_path.rglob("ascend_pytorch_profiler*.db"))
+        # Export the CANN device database directly. A failed host timeline
+        # analysis can otherwise prevent the merged PyTorch DB from appearing.
+        captures = list(tmp_path.rglob("PROF_*"))
+        assert len(captures) == 1, captures
+        capture = captures[0]
+        subprocess.run(
+            ["msprof", "--export=on", "--type=db", f"--output={capture}"],
+            check=True,
+        )
+        databases = list(capture.glob("msprof_*.db"))
         assert len(databases) == 1, databases
         # Keep every TASK row, including copies without compute metadata.
         with closing(
