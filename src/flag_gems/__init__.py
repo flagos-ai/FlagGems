@@ -68,6 +68,10 @@ vendor_name = runtime.device.vendor_name
 backend_info = runtime.device
 aten_lib = torch.library.Library("aten", "IMPL")
 
+# Keep the implementation that owns CholeskySolveFunction before backend
+# registration can replace it with a forward-only kernel.
+_generic_cholesky_solve = cholesky_solve
+
 # Register all ops in the current backend with SpecOpRegistrar to support architecture-specialized implementations
 SpecOpRegistrar(registry=globals(), vendor=vendor_name).apply()
 
@@ -1359,17 +1363,14 @@ _FULL_CONFIG = (
     ),
     ("cholesky", cholesky),
     ("cholesky_inverse", cholesky_inverse),
-    # Autograd fallthrough: CholeskySolveFunction owns the differentiable path.
-    # Without it the device-key override keeps ATen's ``CholeskySolveBackward0``
-    # node, which calls ``grad.cholesky_solve`` and so re-enters this operator;
-    # the cached kernels still run, but the Function -- and the factor gradient
-    # it provides -- is bypassed. Same pattern as ``clamp`` below.
+    # Only the generic implementation supplies its own backward. The registrar
+    # keeps ATen autograd when a forward-only backend replaces it.
     (
         "cholesky_solve",
-        cholesky_solve,
+        _generic_cholesky_solve,
         None,
         (
-            (CONJUGATE_DISPATCH_KEY, cholesky_solve),
+            CONJUGATE_DISPATCH_KEY,
             (AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),
         ),
     ),

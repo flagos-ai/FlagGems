@@ -2746,6 +2746,10 @@ def cholesky_solve(B, L, upper=False, *, _out=None):
     return cholesky_solve_impl(B, L, upper, _out=_out)
 
 
+# Only this wrapper builds the autograd node needed for a fallthrough.
+cholesky_solve.attaches_autograd = True
+
+
 def cholesky_solve_impl(B, L, upper=False, *, _out=None):
     logger.debug("GEMS CHOLESKY_SOLVE")
     assert L.dtype in (
