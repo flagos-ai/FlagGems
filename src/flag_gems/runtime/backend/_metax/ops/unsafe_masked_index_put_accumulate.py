@@ -21,6 +21,7 @@ import triton.language as tl
 logger = logging.getLogger(__name__)
 
 
+@triton.jit
 def _copy_kernel(inp_ptr, out_ptr, numel, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
