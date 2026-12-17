@@ -24,8 +24,8 @@ from . import accuracy_utils as utils
 #
 # Value ranges follow the operator-test spec: [-1,1], [0,1], [-1,0], [0,max],
 # [min,0]. Shapes are the spec's REQUIRED_SHAPES (0-5 dims). gt_scalar_ accepts
-# float and integer inputs and writes the result in the receiver dtype.
-# The in-place implementation in src/flag_gems/ops/gt_.py rejects fp8.
+# float and integer inputs and produces a bool tensor; fp8 is rejected by the
+# kernel itself (see src/flag_gems/ops/gt.py), so it is not swept here.
 #
 # Scalar params cover the spec's type-5 grid: bool true/false, int
 # (positive/negative/zero, incl. dtype-boundary values), and float
