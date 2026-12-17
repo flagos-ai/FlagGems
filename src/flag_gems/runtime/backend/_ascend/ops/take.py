@@ -268,7 +268,7 @@ def _launch_take(input, index, out_flat):
 
 
 def take(input, index):
-    logger.debug("GEMS TAKE")
+    logger.debug("GEMS_ASCEND TAKE")
     if input.device != index.device:
         raise RuntimeError("input and index must be on the same device")
     out_flat = torch.empty(index.numel(), device=input.device, dtype=input.dtype)

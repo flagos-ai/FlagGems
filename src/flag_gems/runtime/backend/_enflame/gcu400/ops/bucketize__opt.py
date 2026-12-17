@@ -203,7 +203,7 @@ def _pick_block(n):
 
 
 def bucketize(input, boundaries, *, out_int32=False, right=False):
-    logger.debug("GEMS_ENFLAME BUCKETIZE")
+    logger.debug("GEMS_ENFLAME_GCU400 BUCKETIZE")
     nb = boundaries.numel()
     n = input.numel()
     # Explicit contiguous conversion: avoids the production implementation writing uninitialized memory on
