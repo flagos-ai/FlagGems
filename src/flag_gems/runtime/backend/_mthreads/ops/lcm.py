@@ -47,7 +47,10 @@ def fill_table_kernel(tab_ptr, BLOCK: tl.constexpr):
     # lcm(98,99)=9702 < 32767).  Index 0..9999; unused pairs are 0.
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < 10000
+    # The table is padded to a multiple of BLOCK and filled unmasked: a masked
+    # store of this computed value miscompiles to zeros on MUSA (measured for
+    # BLOCK=256; unmasked is exact), and the extra padded entries are never
+    # indexed because the gather clamps to 9999.
     a = offs // 100
     b = offs % 100
     # binary gcd of small non-negative values
@@ -68,7 +71,7 @@ def fill_table_kernel(tab_ptr, BLOCK: tl.constexpr):
     g = u << shift
     gs = tl.where(g == 0, 1, g)
     res = (a // gs) * b
-    tl.store(tab_ptr + offs, res.to(tl.int16), mask=mask)
+    tl.store(tab_ptr + offs, res.to(tl.int16))
 
 
 @triton.jit
@@ -185,8 +188,9 @@ def lcm(a: torch.Tensor, b: torch.Tensor):
             dev = str(a_t.device)
             tab = _TABLE.get(dev)
             if tab is None:
-                tab = torch.empty(10000, dtype=torch.int16, device=a_t.device)
-                fill_table_kernel[(triton.cdiv(10000, BLOCK),)](tab, BLOCK=BLOCK)
+                tab_len = triton.cdiv(10000, BLOCK) * BLOCK
+                tab = torch.empty(tab_len, dtype=torch.int16, device=a_t.device)
+                fill_table_kernel[(triton.cdiv(tab_len, BLOCK),)](tab, BLOCK=BLOCK)
                 _TABLE[dev] = tab
             grid = (triton.cdiv(n, BLOCK),)
             lcm_table_kernel[grid](a_t, b_t, out, tab, n, BLOCK=BLOCK, num_warps=2)
