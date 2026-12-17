@@ -379,6 +379,11 @@ def main():
         "already have the file list but not the base/head SHAs.",
     )
     parser.add_argument(
+        "--require-generic-tests",
+        action="store_true",
+        help="Keep unresolved generic operator markers so missing tests fail CI.",
+    )
+    parser.add_argument(
         "--ops-only",
         action="store_true",
         help="Print only the derived pytest markers (one per line) to stdout, "
@@ -406,9 +411,17 @@ def main():
         # _kunlunxin/ops/fused_moe_kernel.py) has no marker of its own, and
         # emitting one would make the caller's pytest run deselect everything.
         declared = declared_markers()
+        generic_ops = set()
+        if args.require_generic_tests:
+            for path in changed_files:
+                match = OPS_FILE_RE.match(path)
+                if match:
+                    generic_ops.update(
+                        resolve_impl_operators(match.group(1), path, all_operators)
+                    )
         for op in changed_ops:
             marker = expected_marker(op, all_op_ids)
-            if op in all_op_ids or marker in declared:
+            if op in all_op_ids or marker in declared or op in generic_ops:
                 print(marker)
         return
 
