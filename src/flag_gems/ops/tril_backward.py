@@ -30,6 +30,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import torch_device_fn
+
 logger = logging.getLogger(__name__)
 
 
@@ -60,6 +62,8 @@ def _tril_backward_kernel(
     srow,
     scol,
     sbatch,
+    BATCH_SHAPE: tl.constexpr,
+    BATCH_STRIDES: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     WIDE: tl.constexpr,
@@ -89,20 +93,29 @@ def _tril_backward_kernel(
     interior = (r0 + BLOCK_M <= M) & (c0 + BLOCK_N <= N)
 
     if WIDE:
-        b64 = pb.to(tl.int64)
-        r64 = rows[:, None].to(tl.int64)
-        c64 = cols[None, :].to(tl.int64)
-        dst = (b64 * M + r64) * N + c64
-        if CONTIG:
-            src = dst
-        else:
-            src = b64 * sbatch + r64 * srow + c64 * scol
+        dst = (pb.to(tl.int64) * M + rows[:, None]) * N + cols[None, :]
     else:
         dst = (pb * M + rows[:, None]) * N + cols[None, :]
-        if CONTIG:
-            src = dst
+
+    if CONTIG:
+        src = dst
+    else:
+        # The output is dense, but a permuted or broadcast input can have
+        # independent strides for each batch dimension.
+        if len(BATCH_SHAPE) == 0:
+            offset = pb.to(tl.int64) * sbatch
         else:
-            src = pb * sbatch + rows[:, None] * srow + cols[None, :] * scol
+            batch = pb
+            offset = tl.full((), 0, tl.int64)
+            for i in tl.static_range(len(BATCH_SHAPE) - 1, -1, -1):
+                coord = batch % BATCH_SHAPE[i]
+                offset += coord.to(tl.int64) * BATCH_STRIDES[i]
+                batch = batch // BATCH_SHAPE[i]
+        src = (
+            offset
+            + rows[:, None].to(tl.int64) * srow
+            + cols[None, :].to(tl.int64) * scol
+        )
 
     rmask = rows < M
     cmask = cols < N
@@ -141,17 +154,6 @@ def _batch_uniform(grad):
     return True
 
 
-def _launch(g, o, M, N, diag, B, srow, scol, sbatch, wide, contig):
-    # Batch is folded into grid x (see the kernel header): gridDim.y/.z cap at
-    # 65535, while .x allows 2**31-1 programs. The kernel recovers (pid_n,
-    # pid_m, pb) by dividing out the N and M block counts.
-    _tril_backward_kernel[
-        lambda meta: (
-            triton.cdiv(N, meta["BLOCK_N"]) * triton.cdiv(M, meta["BLOCK_M"]) * B,
-        )
-    ](g, o, M, N, diag, srow, scol, sbatch, WIDE=wide, CONTIG=contig)
-
-
 def tril_backward(
     grad_output: torch.Tensor, self: torch.Tensor, diagonal: int = 0
 ) -> torch.Tensor:
@@ -167,34 +169,34 @@ def tril_backward(
     if grad.numel() == 0:
         return out
 
-    d = grad.dim()
-    M = grad.size(-2)
-    N = grad.size(-1)
-    diag = int(diagonal)
-    srow = grad.stride(-2)
-    scol = grad.stride(-1)
-    sbatch = grad.stride(-3) if d > 2 else 0
-
-    B = 1
-    for s in grad.shape[:-2]:
-        B *= int(s)
-
-    wide = (M * N * B) >= (1 << 31)
+    M, N = grad.shape[-2:]
+    B = grad.numel() // (M * N)
     contig = grad.is_contiguous()
-    oflat = out.reshape(-1)
+    batch_shape = batch_strides = ()
+    sbatch = 0
+    if not contig and grad.ndim > 2:
+        if _batch_uniform(grad):
+            sbatch = grad.stride(-3)
+        else:
+            batch_shape = tuple(grad.shape[:-2])
+            batch_strides = grad.stride()[:-2]
 
-    if _batch_uniform(grad):
-        _launch(grad, oflat, M, N, diag, B, srow, scol, sbatch, wide, contig)
-    else:
-        dims = list(grad.shape[:-2])
-        for b in range(B):
-            gb = grad
-            rem = b
-            idx = [0] * len(dims)
-            for k in range(len(dims) - 1, -1, -1):
-                idx[k] = rem % dims[k]
-                rem //= dims[k]
-            for k in range(len(dims)):
-                gb = gb[idx[k]]
-            _launch(gb, oflat[b * M * N :], M, N, diag, 1, srow, scol, 0, wide, contig)
+    def grid(meta):
+        return (triton.cdiv(N, meta["BLOCK_N"]) * triton.cdiv(M, meta["BLOCK_M"]) * B,)
+
+    with torch_device_fn.device(grad.device):
+        _tril_backward_kernel[grid](
+            grad,
+            out,
+            M,
+            N,
+            int(diagonal),
+            grad.stride(-2),
+            grad.stride(-1),
+            sbatch,
+            BATCH_SHAPE=batch_shape,
+            BATCH_STRIDES=batch_strides,
+            WIDE=grad.numel() >= (1 << 31),
+            CONTIG=contig,
+        )
     return out

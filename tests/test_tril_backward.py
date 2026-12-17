@@ -1,7 +1,11 @@
+import sys
+from unittest.mock import patch
+
 import pytest
 import torch
 
 import flag_gems
+from flag_gems.runtime import torch_device_fn
 
 from . import accuracy_utils as utils
 
@@ -37,6 +41,44 @@ def test_tril_backward_noncontiguous(dtype):
     )
     res_grad = flag_gems.tril_backward(grad, x, 1)
     utils.gems_assert_close(res_grad, ref_grad, dtype)
+
+
+@pytest.mark.tril_backward
+@pytest.mark.parametrize("layout", ["permuted", "sliced", "expanded"])
+def test_tril_backward_strided_batch_single_launch(layout):
+    grad = torch.randn((3, 4, 33, 17), device=flag_gems.device)
+    if layout == "permuted":
+        grad = grad.transpose(0, 1)
+    elif layout == "sliced":
+        grad = grad[::2]
+    else:
+        grad = grad[:, :1].expand(-1, 4, -1, -1)
+
+    expected = torch.tril(utils.to_reference(grad), -1)
+    kernel = sys.modules["flag_gems.ops.tril_backward"]._tril_backward_kernel
+    with patch.object(kernel, "run", wraps=kernel.run) as launch:
+        actual = flag_gems.tril_backward(grad, None, -1)
+    launch.assert_called_once()
+    utils.gems_assert_equal(actual, expected)
+
+
+@pytest.mark.tril_backward
+@pytest.mark.skipif(
+    torch_device_fn.device_count() < 2, reason="requires two visible devices"
+)
+@pytest.mark.parametrize("permuted", [False, True])
+def test_tril_backward_non_current_device(permuted):
+    kind = torch.device(flag_gems.device).type
+    target = torch.device(kind, 1)
+    with torch_device_fn.device(torch.device(kind, 0)):
+        grad = torch.randn((3, 4, 33, 17), device=target)
+        if permuted:
+            grad = grad.transpose(0, 1)
+        expected = torch.tril(utils.to_reference(grad), 1)
+        actual = flag_gems.tril_backward(grad, None, 1)
+        assert torch_device_fn.current_device() == 0
+        assert actual.device == target
+        utils.gems_assert_equal(actual, expected)
 
 
 @pytest.mark.tril_backward
@@ -77,8 +119,6 @@ def test_tril_backward_wired_into_autograd():
     ``TrilBackward0`` when the wiring is missing) and a launch counter on the
     Triton kernel itself.
     """
-    import sys
-
     tb = sys.modules["flag_gems.ops.tril_backward"]
     launches = []
 
@@ -129,8 +169,6 @@ def test_tril_backward_wired_into_autograd():
 @pytest.mark.parametrize("diagonal", [-3, -1, 0, 2, 5])
 def test_tril_backward_wired_into_autograd_diagonal(diagonal):
     """The wired backward must see the forward's ``diagonal`` argument."""
-    import sys
-
     tb = sys.modules["flag_gems.ops.tril_backward"]
     launches = []
 
@@ -230,7 +268,7 @@ def test_tril_backward_grid_decomposition(M, N, BLOCK_M, BLOCK_N, B):
 
 
 @pytest.mark.tril_backward
-@pytest.mark.parametrize("shape", [(65536, 1, 1), (70000, 2, 3)])
+@pytest.mark.parametrize("shape", [(65536, 1, 1), (65536, 2, 2), (70000, 2, 3)])
 def test_tril_backward_large_batch_launch(shape):
     """A real launch whose batch count exceeds the 65535 grid.y/.z cap.
 
