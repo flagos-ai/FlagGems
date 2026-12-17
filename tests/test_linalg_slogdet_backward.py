@@ -332,7 +332,6 @@ def test_linalg_slogdet_backward_singular(dtype):
     assert not torch.isfinite(ref_grad).all()
 
 
-
 @pytest.mark.linalg_slogdet_backward
 def test_linalg_slogdet_backward_size1_trailing_batch_stride():
     """Contiguous grad with size-1 trailing dim and stride 0 must index each batch."""
