@@ -17,6 +17,7 @@ import logging
 
 import triton
 import triton.language as tl
+import triton.language.extra.libdevice as libdevice
 
 from flag_gems.utils import pointwise_dynamic
 
@@ -26,9 +27,13 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
 @triton.jit
 def sinh_kernel(x):
-    # sinh(x) = (exp(x) - exp(-x)) / 2
+    # libdevice.sinh is the same primitive ATen's ::sinh(a) lowers to, and it
+    # stays exact up to the fp32 overflow boundary (x ~ 89.4). The naive
+    # (exp(x) - exp(-x)) / 2 saturates earlier: exp(x) overflows fp32 at
+    # x > 88.7, so sinh(89) — whose true value 2.24e38 still fits fp32 —
+    # came out as inf where ATen returns the finite result.
     x_f32 = x.to(tl.float32)
-    return (tl.exp(x_f32) - tl.exp(-x_f32)) * 0.5
+    return libdevice.sinh(x_f32)
 
 
 def sinh(A):
