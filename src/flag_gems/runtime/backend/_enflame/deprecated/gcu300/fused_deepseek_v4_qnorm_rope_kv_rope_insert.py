@@ -175,7 +175,7 @@ def fused_deepseek_v4_qnorm_rope_kv_rope_insert(
         eps: RMSNorm epsilon (default 1e-6).
         cache_block_size: KV cache page size (default 16).
     """
-    logger.debug("GEMS_ENFLAME FUSED_DEEPSEEK_V4_QNORM_ROPE_KV_ROPE_INSERT")
+    logger.debug("GEMS_ENFLAME_GCU300 FUSED_DEEPSEEK_V4_QNORM_ROPE_KV_ROPE_INSERT")
 
     # GCU300: int64_enabled=False. vLLM/upper layers pass slot_mapping and
     # position_ids as int64; the kernel reads them via int64 pointer args, which

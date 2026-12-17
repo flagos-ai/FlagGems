@@ -13,11 +13,14 @@
 # limitations under the License.
 
 import logging
+import math
+import struct
 
 import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.clone import clone
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import broadcastable_to, pointwise_dynamic
 
@@ -35,11 +38,269 @@ _MID_MAX_NUMEL = 1 << 28
 _INT32_MAX = 1 << 31
 
 
-@pointwise_dynamic(is_tensor=[True, True, False], promotion_methods=[(0, "NO_OPMATH")])
+@pointwise_dynamic(
+    is_tensor=[True, True, False, False],
+    dtypes=[None, None, None, tl.constexpr],
+    promotion_methods=[(0, "NO_OPMATH")],
+)
 @triton.jit
-def masked_fill_kernel(inp, expand_mask, value):
-    inp = tl.where(expand_mask == 1, value, inp)
-    return inp
+def masked_fill_kernel(inp, mask, value, VALUE_IS_FP64_BITS: tl.constexpr):
+    if VALUE_IS_FP64_BITS:
+        value = tl.cast(value, tl.int64).to(tl.float64, bitcast=True)
+    return tl.where(mask, tl.cast(value, inp.dtype), inp)
+
+
+@pointwise_dynamic(is_tensor=[True, True, True], promotion_methods=[(0, "NO_OPMATH")])
+@triton.jit
+def masked_fill_tensor_kernel(inp, mask, value):
+    # Convert the fill before selection so untouched int64 elements never pass
+    # through a floating-point common type. The value remains on the device.
+    return tl.where(mask, tl.cast(value, inp.dtype), inp)
+
+
+@pointwise_dynamic(
+    is_tensor=[True, True, True, False, False, False, False, False],
+    dtypes=[None, None, None, None, None, tl.constexpr, tl.constexpr, tl.constexpr],
+    num_outputs=2,
+    promotion_methods=[(0, "NO_OPMATH"), (1, "NO_OPMATH")],
+)
+@triton.jit
+def masked_fill_complex_scalar_kernel(
+    real,
+    imag,
+    mask,
+    value_real,
+    value_imag,
+    VALUE_IS_FP64_BITS: tl.constexpr,
+    NEGATE_REAL: tl.constexpr,
+    NEGATE_IMAG: tl.constexpr,
+):
+    if NEGATE_REAL:
+        real = -real
+    if NEGATE_IMAG:
+        imag = -imag
+    if VALUE_IS_FP64_BITS:
+        value_real = tl.cast(value_real, tl.int64).to(tl.float64, bitcast=True)
+        value_imag = tl.cast(value_imag, tl.int64).to(tl.float64, bitcast=True)
+    return (
+        tl.where(mask, tl.cast(value_real, real.dtype), real),
+        tl.where(mask, tl.cast(value_imag, imag.dtype), imag),
+    )
+
+
+@pointwise_dynamic(
+    is_tensor=[True, True, True, True, True, False, False, False, False, False],
+    dtypes=[None, None, None, None, None] + [tl.constexpr] * 5,
+    num_outputs=2,
+    promotion_methods=[(0, "NO_OPMATH"), (1, "NO_OPMATH")],
+)
+@triton.jit
+def masked_fill_complex_tensor_kernel(
+    real,
+    imag,
+    mask,
+    value_real,
+    value_imag,
+    VALUE_IS_COMPLEX: tl.constexpr,
+    NEGATE_REAL: tl.constexpr,
+    NEGATE_IMAG: tl.constexpr,
+    NEGATE_VALUE_REAL: tl.constexpr,
+    NEGATE_VALUE_IMAG: tl.constexpr,
+):
+    if NEGATE_REAL:
+        real = -real
+    if NEGATE_IMAG:
+        imag = -imag
+    filled_real = tl.cast(value_real, real.dtype)
+    filled_imag = (
+        tl.cast(value_imag, imag.dtype)
+        if VALUE_IS_COMPLEX
+        else tl.cast(0.0, imag.dtype)
+    )
+    if NEGATE_VALUE_REAL:
+        filled_real = -filled_real
+    if NEGATE_VALUE_IMAG:
+        filled_imag = -filled_imag
+    return (
+        tl.where(mask, filled_real, real),
+        tl.where(mask, filled_imag, imag),
+    )
+
+
+def _scalar_payload(value, dtype):
+    if not isinstance(value, (bool, int, float, complex)):
+        raise TypeError("masked_fill requires a scalar or a scalar tensor")
+    if dtype == torch.bool:
+        return bool(value), False
+    if isinstance(value, complex):
+        if value.imag != 0:
+            raise RuntimeError("a complex value cannot fill a real tensor")
+        value = value.real
+    if not dtype.is_floating_point:
+        info = torch.iinfo(dtype)
+        if isinstance(value, float) and not math.isfinite(value):
+            raise RuntimeError(f"value cannot be converted to {dtype} without overflow")
+        minimum = (
+            -info.max if dtype == torch.uint8 and isinstance(value, int) else info.min
+        )
+        if value < minimum or value > info.max:
+            raise RuntimeError(f"value cannot be converted to {dtype} without overflow")
+        return (int(value) % 256 if dtype == torch.uint8 else int(value)), False
+    if math.isfinite(value) and abs(value) > torch.finfo(dtype).max:
+        raise RuntimeError(f"value cannot be converted to {dtype} without overflow")
+    if dtype == torch.float64:
+        # The ordinary Python-float kernel ABI is FP32. Send the original bits
+        # as an integer argument instead of allocating a scalar device tensor.
+        return struct.unpack("q", struct.pack("d", float(value)))[0], True
+    return value, False
+
+
+def _device_scalar_needs_checked_conversion(source, target):
+    """Return whether a tensor's values can exceed Scalar conversion's range."""
+    if source == target or source == torch.bool:
+        return False
+    if source.is_complex:
+        if not target.is_complex:
+            # A zero imaginary part is legal, so dtype alone cannot reject it.
+            return True
+        source = torch.float32 if source == torch.complex64 else torch.float64
+    if target == torch.bool:
+        return False
+    if target.is_complex:
+        target = torch.float32 if target == torch.complex64 else torch.float64
+    if target.is_floating_point:
+        maximum = torch.finfo(target).max
+        if source.is_floating_point:
+            return torch.finfo(source).max > maximum
+        info = torch.iinfo(source)
+        return max(abs(info.min), info.max) > maximum
+    if source.is_floating_point:
+        # Includes NaN/Inf and negative floating values for unsigned outputs.
+        return True
+    source_info, target_info = torch.iinfo(source), torch.iinfo(target)
+    minimum = -target_info.max if target == torch.uint8 else target_info.min
+    return source_info.min < minimum or source_info.max > target_info.max
+
+
+def _masked_fill(inp, mask, value, *, out=None):
+    if mask.dtype != torch.bool:
+        raise RuntimeError("masked_fill only supports boolean masks")
+    if mask.device != inp.device:
+        raise RuntimeError("masked_fill requires input and mask on the same device")
+    if out is not None and not broadcastable_to(mask.shape, inp.shape):
+        raise RuntimeError("masked_fill_ cannot expand the input shape")
+    out_args = {} if out is None else {"out0": out}
+    if isinstance(value, torch.Tensor):
+        if value.ndim != 0:
+            raise RuntimeError("masked_fill only supports a 0-dimensional value tensor")
+        if value.device.type == "cpu" or _device_scalar_needs_checked_conversion(
+            value.dtype, inp.dtype
+        ):
+            # ATen's Tensor overload converts through Scalar. Only source
+            # dtypes whose entire range is safe may skip that checked path.
+            # This synchronization is necessary for narrowing conversions in
+            # eager mode; that value-dependent path is not graph-capturable.
+            if value.device.type != "cpu":
+                is_capturing = getattr(
+                    torch_device_fn, "is_current_stream_capturing", None
+                )
+                with torch_device_fn.device(inp.device):
+                    if is_capturing is not None and is_capturing():
+                        raise RuntimeError(
+                            "masked_fill checked device-scalar conversion is not "
+                            "supported during graph capture; use a scalar tensor "
+                            "whose dtype range is contained in the input dtype"
+                        )
+            value = value.item()
+        else:
+            if value.device != inp.device:
+                value = value.to(inp.device, non_blocking=True)
+            if inp.is_complex():
+                return _masked_fill_complex(inp, mask, value, out=out)
+            return masked_fill_tensor_kernel(inp, mask, value, **out_args)
+    if inp.is_complex():
+        return _masked_fill_complex(inp, mask, value, out=out)
+    payload, bits = _scalar_payload(value, inp.dtype)
+    return masked_fill_kernel(inp, mask, payload, bits, **out_args)
+
+
+def _physical_view(tensor):
+    # Clear flags on a new metadata-only view, never on the caller's object.
+    # Do not call conj/resolve_conj: those may be registered compute operators.
+    conjugate, negative = tensor.is_conj(), tensor.is_neg()
+    if conjugate or negative:
+        tensor = tensor.as_strided(
+            tensor.shape, tensor.stride(), tensor.storage_offset()
+        )
+        torch._C._set_conj(tensor, False)
+        torch._C._set_neg(tensor, False)
+    return tensor, conjugate, negative
+
+
+def _masked_fill_complex(inp, mask, value, *, out=None):
+    shape = torch.broadcast_shapes(inp.shape, mask.shape)
+    if out is None:
+        out = torch.empty(shape, dtype=inp.dtype, device=inp.device)
+    result = out
+    inp, inp_conj, inp_neg = _physical_view(inp)
+    out, out_conj, out_neg = _physical_view(out)
+    # Untouched in-place elements keep their physical bits without two negations.
+    negate_real = inp_neg != out_neg
+    negate_imag = (inp_conj != inp_neg) != (out_conj != out_neg)
+    real_inp, real_out = torch.view_as_real(inp), torch.view_as_real(out)
+    real, imag = real_inp[..., 0], real_inp[..., 1]
+    out_real, out_imag = real_out[..., 0], real_out[..., 1]
+    if isinstance(value, torch.Tensor):
+        value, value_conj, value_neg = _physical_view(value)
+        is_complex = value.is_complex()
+        aliases_output = torch._C._is_alias_of(out, value)
+        if is_complex:
+            parts = torch.view_as_real(value)
+            if aliases_output:
+                # ATen reads the Tensor overload through Scalar before writes.
+                # Snapshot physical components once, before any output CTA.
+                parts = clone(parts)
+            value_real, value_imag = parts[0], parts[1]
+        else:
+            if aliases_output:
+                value = clone(value)
+            value_real = value_imag = value
+        masked_fill_complex_tensor_kernel(
+            real,
+            imag,
+            mask,
+            value_real,
+            value_imag,
+            is_complex,
+            negate_real,
+            negate_imag,
+            value_neg != out_neg,
+            ((value_conj != value_neg) if is_complex else False)
+            != (out_conj != out_neg),
+            out0=out_real,
+            out1=out_imag,
+        )
+    else:
+        value = complex(value)
+        if out_conj:
+            value = value.conjugate()
+        if out_neg:
+            value = -value
+        payload_real, bits = _scalar_payload(value.real, real.dtype)
+        payload_imag, _ = _scalar_payload(value.imag, real.dtype)
+        masked_fill_complex_scalar_kernel(
+            real,
+            imag,
+            mask,
+            payload_real,
+            payload_imag,
+            bits,
+            negate_real,
+            negate_imag,
+            out0=out_real,
+            out1=out_imag,
+        )
+    return result
 
 
 @pointwise_dynamic(is_tensor=[True, True, True], promotion_methods=[(0, "NO_OPMATH")])
@@ -150,7 +411,10 @@ def masked_fill_backward_sum_flat_kernel(
     in_bounds = offs < n_elements
     grad = tl.load(grad_ptr + offs, mask=in_bounds, other=0.0)
     keep = tl.load(mask_ptr + offs, mask=in_bounds, other=0)
-    values = tl.where(keep, grad.to(tl.float32), 0.0)
+    if grad_ptr.dtype.element_ty == tl.float64:
+        values = tl.where(keep, grad.to(tl.float64), 0.0)
+    else:
+        values = tl.where(keep, grad.to(tl.float32), 0.0)
     tl.store(part_ptr + tl.program_id(0), tl.sum(values))
 
 
@@ -172,7 +436,10 @@ def masked_fill_backward_sum_wrap_kernel(
     in_bounds = offs < n_elements
     grad = tl.load(grad_ptr + offs, mask=in_bounds, other=0.0)
     keep = tl.load(mask_ptr + (offs % MASK_N), mask=in_bounds, other=0)
-    values = tl.where(keep, grad.to(tl.float32), 0.0)
+    if grad_ptr.dtype.element_ty == tl.float64:
+        values = tl.where(keep, grad.to(tl.float64), 0.0)
+    else:
+        values = tl.where(keep, grad.to(tl.float32), 0.0)
     tl.store(part_ptr + tl.program_id(0), tl.sum(values))
 
 
@@ -181,33 +448,10 @@ def masked_fill(inp, mask, value):
     if torch.is_grad_enabled() and (
         inp.requires_grad or (torch.is_tensor(value) and value.requires_grad)
     ):
-        _validate_masked_fill_args(inp, mask, value, "masked_fill")
         return MaskedFillFunction.apply(inp, mask, value)
-    if torch.is_tensor(value) and value.ndim == 0 and value.device == inp.device:
-        _validate_masked_fill_args(inp, mask, value, "masked_fill")
-        return _masked_fill_tensor_value_kernel(inp, mask.expand(inp.shape), value)
-    assert (
-        (torch.is_tensor(value) and value.ndim == 0)
-        or isinstance(value, int)
-        or isinstance(value, float)
-    ), "masked_fill_ only supports a 0-dimensional value tensor"
-    if torch.is_tensor(value):
-        # Value can be a tensor or a scalar
-        value = value.item()
-    assert broadcastable_to(
-        mask.shape, inp.shape
-    ), "The shape of mask must be broadcastable with the shape of the underlying tensor"
-
-    if inp.ndim == 0:
-        # inp is a single-value
-        return (
-            torch.tensor(value, dtype=inp.dtype, device=inp.device)
-            if mask.item()
-            else inp.clone()
-        )
-
-    expand_mask = mask.expand(inp.shape)
-    return masked_fill_kernel(inp, expand_mask, value)
+    # pointwise_dynamic performs the mutual broadcast; functional masked_fill
+    # may expand the input, unlike the inplace entry.
+    return _masked_fill(inp, mask, value)
 
 
 def _validate_masked_fill_args(inp, mask, value, name):
@@ -222,17 +466,10 @@ def _validate_masked_fill_args(inp, mask, value, name):
 
 
 def _masked_fill_forward(inp, mask, value):
-    """Keep the tensor value on the device inside the autograd forward."""
-    expand_mask = mask.expand(inp.shape)
-    if torch.is_tensor(value):
-        if value.device == inp.device:
-            return _masked_fill_tensor_value_kernel(inp, expand_mask, value)
-        if value.device.type != "cpu":
-            raise RuntimeError(
-                "masked_fill(): value must be on the input device or CPU"
-            )
-        value = value.item()  # Only a host-resident scalar reaches this branch.
-    return masked_fill_kernel(inp, expand_mask, value)
+    """Reuse the shared functional forward (including mutual broadcasting)."""
+    return _masked_fill(
+        inp.detach(), mask, value.detach() if torch.is_tensor(value) else value
+    )
 
 
 def _flat_run_length(grad_shape, mask_shape):
@@ -341,7 +578,10 @@ def _masked_fill_value_grad(grad_output, mask):
     if wrap is not None and numel > 0:
         block, warps = _flat_tile(numel)
         num_parts = triton.cdiv(numel, block)
-        parts = torch.empty(num_parts, dtype=torch.float32, device=grad_output.device)
+        acc_dtype = (
+            torch.float64 if grad_output.dtype == torch.float64 else torch.float32
+        )
+        parts = torch.empty(num_parts, dtype=acc_dtype, device=grad_output.device)
         int64 = numel >= _INT32_MAX
         logger.debug("GEMS MASKED_FILL_VALUE_BACKWARD")
         if wrap == 0:
@@ -362,7 +602,8 @@ def _masked_fill_value_grad(grad_output, mask):
     masked_grad = masked_fill_value_grad_kernel(
         grad_output, mask.expand(grad_output.shape), 0
     )
-    return _sum(masked_grad, dtype=torch.float32)
+    acc_dtype = torch.float64 if grad_output.dtype == torch.float64 else torch.float32
+    return _sum(masked_grad, dtype=acc_dtype)
 
 
 class MaskedFillFunction(torch.autograd.Function):
@@ -385,6 +626,7 @@ class MaskedFillFunction(torch.autograd.Function):
     def forward(ctx, inp, mask, value):
         logger.debug("GEMS MASKED_FILL_FORWARD")
         ctx.save_for_backward(mask)
+        ctx.inp_shape = tuple(inp.shape)
         ctx.value_dtype = value.dtype if torch.is_tensor(value) else None
         return _masked_fill_forward(inp, mask, value)
 
@@ -396,6 +638,15 @@ class MaskedFillFunction(torch.autograd.Function):
         grad_inp = None
         if ctx.needs_input_grad[0]:
             grad_inp = _masked_fill_input_grad(grad_output, mask)
+            if tuple(grad_inp.shape) != ctx.inp_shape:
+                if grad_inp.numel() == 0:
+                    grad_inp = torch.zeros(
+                        ctx.inp_shape, dtype=grad_inp.dtype, device=grad_inp.device
+                    )
+                else:
+                    from flag_gems.ops.sum_to_size import sum_to_size
+
+                    grad_inp = sum_to_size(grad_inp, ctx.inp_shape)
 
         grad_value = None
         if ctx.needs_input_grad[2]:
@@ -407,27 +658,8 @@ class MaskedFillFunction(torch.autograd.Function):
 
 
 def masked_fill_(inp, mask, value):
-    logger.debug("GEMS MASKED_FILL")
-    assert (
-        (torch.is_tensor(value) and value.ndim == 0)
-        or isinstance(value, int)
-        or isinstance(value, float)
-    ), "masked_fill_ only supports a 0-dimensional value tensor"
-    if torch.is_tensor(value):
-        # Value can be a tensor or a scalar
-        value = value.item()
-    assert broadcastable_to(
-        mask.shape, inp.shape
-    ), "The shape of mask must be broadcastable with the shape of the underlying tensor"
-
-    if inp.ndim == 0:
-        # inp is a single-value
-        if mask.item():
-            inp[()] = value
-        return inp
-
-    expand_mask = mask.expand(inp.shape)
-    return masked_fill_kernel(inp, expand_mask, value, out0=inp)
+    logger.debug("GEMS MASKED_FILL_")
+    return _masked_fill(inp, mask, value, out=inp)
 
 
 def masked_fill_backward(

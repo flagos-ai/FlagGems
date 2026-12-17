@@ -183,7 +183,7 @@ def _launch(out, tensors, dim, dim_prod_post):
 def stack(
     tensors: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]], dim: int = 0
 ) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME STACK")
+    logger.debug("GEMS_ENFLAME_GCU300 STACK")
 
     if len(tensors) == 0:
         raise RuntimeError("stack expected a non-empty TensorList")

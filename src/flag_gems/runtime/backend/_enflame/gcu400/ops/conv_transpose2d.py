@@ -1085,8 +1085,8 @@ def _conv_transpose2d_scatter_no_overlap_kernel(
             other=0.0,
         )
         accum += tl.dot(
-            input_block,
-            weight_block,
+            input_block.to(tl.float32),
+            weight_block.to(tl.float32),
             input_precision=_DOT_PRECISION,
         )
 
@@ -1366,7 +1366,7 @@ def conv_transpose2d(
     groups=1,
     dilation=1,
 ):
-    logger.debug("GEMS_ENFLAME CONV_TRANSPOSE2D")
+    logger.debug("GEMS_ENFLAME_GCU400 CONV_TRANSPOSE2D")
 
     stride_h, stride_w = _pair(stride)
     padding_h, padding_w = _pair(padding)

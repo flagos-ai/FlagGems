@@ -788,7 +788,7 @@ def _sparse_sampled_addmm_impl(input, mat1, mat2, *, beta=1.0, alpha=1.0, out=No
 
 
 def sparse_sampled_addmm(input, mat1, mat2, *, beta=1.0, alpha=1.0):
-    logger.debug("GEMS_ENFLAMESPARSE_SAMPLED_ADDMM")
+    logger.debug("GEMS_ENFLAME_GCU400 SPARSE_SAMPLED_ADDMM")
     return _sparse_sampled_addmm_impl(input, mat1, mat2, beta=beta, alpha=alpha)
 
 
