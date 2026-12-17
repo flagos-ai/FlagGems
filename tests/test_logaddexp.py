@@ -297,7 +297,9 @@ def test_logaddexp_backward_empty_broadcast():
     gx, gy = torch.autograd.grad(out, (x, y), grad_out)
     assert gx.shape == (1,)
     assert gy.shape == (0,)
-    utils.gems_assert_equal(gx, torch.zeros((1,), dtype=x.dtype, device=x.device))
+    utils.gems_assert_equal(
+        gx, utils.to_reference(torch.zeros((1,), dtype=x.dtype, device=x.device))
+    )
 
 
 @pytest.mark.logaddexp_backward
