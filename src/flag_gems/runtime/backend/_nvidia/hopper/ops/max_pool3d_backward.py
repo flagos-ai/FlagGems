@@ -243,7 +243,7 @@ def max_pool3d_with_indices_backward(
     Dtype and layout follow the native contract: the result has ``self``'s dtype
     and is NCDHW-contiguous, like the generic FlagGems wrapper.
     """
-    logger.debug("GEMS MAX_POOL3D_WITH_INDICES_BACKWARD (HOPPER)")
+    logger.debug("GEMS_NVIDIA_HOPPER MAX_POOL3D_WITH_INDICES_BACKWARD")
     kd, kh, kw, sd, sh, sw, pd, ph, pw, dd, dh, dw = _parse_pool3d_params(
         kernel_size, stride, padding, dilation
     )
@@ -337,7 +337,7 @@ def max_pool3d_backward(
     mirrors ``max_pool2d_backward`` for callers that have the values forward and
     its saved indices.
     """
-    logger.debug("GEMS MAX_POOL3D_BACKWARD (HOPPER)")
+    logger.debug("GEMS_NVIDIA_HOPPER MAX_POOL3D_BACKWARD")
     return max_pool3d_with_indices_backward(
         grad_output,
         self,
@@ -395,7 +395,7 @@ def max_pool3d(
     forward; only the autograd node is specialized so that
     ``torch.autograd.grad`` reaches the scatter kernel above.
     """
-    logger.debug("GEMS MAX_POOL3D (HOPPER)")
+    logger.debug("GEMS_NVIDIA_HOPPER MAX_POOL3D")
     return _MaxPool3DBackwardFunction.apply(
         input, kernel_size, stride, padding, dilation, ceil_mode
     )
