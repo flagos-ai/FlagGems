@@ -13,8 +13,6 @@
 # limitations under the License.
 
 import logging
-import math
-import operator
 import os
 
 import torch
@@ -65,17 +63,6 @@ except Exception:  # pragma: no cover - tle.raw not available on this build
 # sweet spot on this part.
 _ARANGE_RAW_MIN = 1 << 20
 _ARANGE_RAW_NPID = 12
-
-
-def _is_integral_scalar(x):
-    """True for scalars that behave as integers (int/bool/numpy ints)."""
-    if isinstance(x, (int, bool)):
-        return True
-    try:
-        operator.index(x)
-        return True
-    except TypeError:
-        return False
 
 
 @libentry()
