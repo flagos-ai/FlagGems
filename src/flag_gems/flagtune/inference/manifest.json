@@ -38,6 +38,10 @@
         "1.0.1": {
           "sha256": "f3f1b19e2639b7a8a6816924bf86a8f4f153bbf6b8691e5a773a42f8018d763e",
           "url": "https://baai-cp-web.ks3-cn-beijing.ksyuncs.com/trans/flagtune-xgb-mthreads-s5000_v1.0.1.tar.gz"
+        },
+        "1.0.3": {
+          "sha256": "05309acf51937b887ad24b0466d30e36f6da0f9c4f25fd9b5282bfaa73af893f",
+          "url": "https://baai-cp-web.ks3-cn-beijing.ksyuncs.com/trans/flagtune-xgb-mthreads-s5000_v1.0.3.tar.gz"
         }
       }
     },
