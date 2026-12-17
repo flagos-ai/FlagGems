@@ -1009,3 +1009,46 @@ def cholesky_solve(B, L, upper=False, *, _out=None):
 def cholesky_solve_out(B, L, upper=False, *, out):
     _generic._check_cholesky_solve_out(B, out)
     return cholesky_solve(B, L, upper=upper, _out=out)
+
+
+def cholesky_solve_backward(grad_output, self, input2=None, upper=False):
+    """Gradient of ``cholesky_solve`` with respect to the right-hand side.
+
+    The vector-Jacobian product is ``A^{-1} grad_output`` with the same factor
+    and ``upper`` flag as the forward solve, so it reuses the validated vendor
+    forward path instead of the generic ``tl.gather``-based kernel, which the
+    XPU compiler rejects.
+    """
+    logger.debug("GEMS_KUNLUNXIN CHOLESKY_SOLVE_BACKWARD")
+    g = grad_output
+    if torch.is_tensor(input2):
+        factor = input2
+    else:
+        factor = self
+        if isinstance(input2, bool):
+            upper = input2
+        elif input2 is not None:
+            upper = bool(input2)
+    upper = bool(upper)
+
+    n = int(factor.shape[-1])
+    if int(factor.shape[-2]) != n:
+        raise ValueError("cholesky_solve_backward: factor must be a square matrix")
+    if int(g.shape[-2]) != n:
+        raise ValueError(
+            f"cholesky_solve_backward: grad rows ({int(g.shape[-2])}) must equal "
+            f"the factor order ({n})"
+        )
+    if g.dtype != factor.dtype:
+        raise ValueError(
+            "cholesky_solve_backward: grad_output and factor must share a dtype"
+        )
+    if g.device != factor.device:
+        raise ValueError(
+            "cholesky_solve_backward: grad_output and factor must be on one device"
+        )
+    k = int(g.shape[-1])
+    if n == 0 or k == 0 or g.numel() == 0 or factor.numel() == 0:
+        bs = torch.broadcast_shapes(tuple(g.shape[:-2]), tuple(factor.shape[:-2]))
+        return torch.empty(bs + (n, k), dtype=g.dtype, device=g.device)
+    return cholesky_solve(g, factor, upper=upper)
