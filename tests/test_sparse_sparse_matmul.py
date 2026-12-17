@@ -638,7 +638,6 @@ def test_sparse_sparse_matmul_backward_structural_zeros():
     assert torch.equal(ref_g._values(), g._values())
 
 
-
 @pytest.mark.sparse_sparse_matmul_backward
 def test_sparse_sparse_matmul_backward_coalesced_strided_grad():
     """Coalesced grad_output with non-unit value stride must be read accurately."""
