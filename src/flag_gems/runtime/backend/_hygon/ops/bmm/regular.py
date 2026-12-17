@@ -26,9 +26,9 @@ def _native_dot(
     A,
     B,
     C,
-    M: tl.constexpr,
-    N: tl.constexpr,
-    K: tl.constexpr,
+    M,
+    N,
+    K,
     GROUP: tl.constexpr,
     TM: tl.constexpr,
     TN: tl.constexpr,
@@ -88,74 +88,56 @@ def _native_dot(
 
 
 @libentry(cache_binding=True)
-@triton.jit
-def regular_2_128_128_16_2_2(
-    A, B, C, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, GROUP: tl.constexpr
-):
+@triton.jit(do_not_specialize=("M", "N", "K"))
+def regular_2_128_128_16_2_2(A, B, C, M, N, K, GROUP: tl.constexpr):
     _native_dot(A, B, C, M, N, K, GROUP, 128, 128, 16, 2)
 
 
 @libentry(cache_binding=True)
-@triton.jit
-def regular_2_64_64_128_2_2(
-    A, B, C, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, GROUP: tl.constexpr
-):
+@triton.jit(do_not_specialize=("M", "N", "K"))
+def regular_2_64_64_128_2_2(A, B, C, M, N, K, GROUP: tl.constexpr):
     _native_dot(A, B, C, M, N, K, GROUP, 64, 64, 128, 1)
 
 
 @libentry(cache_binding=True)
-@triton.jit
-def regular_0_64_64_128_2_2(
-    A, B, C, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, GROUP: tl.constexpr
-):
+@triton.jit(do_not_specialize=("M", "N", "K"))
+def regular_0_64_64_128_2_2(A, B, C, M, N, K, GROUP: tl.constexpr):
     _native_dot(A, B, C, M, N, K, GROUP, 64, 64, 128, 1)
 
 
 @libentry(cache_binding=True)
-@triton.jit
-def regular_1_32_64_128_2_2(
-    A, B, C, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, GROUP: tl.constexpr
-):
+@triton.jit(do_not_specialize=("M", "N", "K"))
+def regular_1_32_64_128_2_2(A, B, C, M, N, K, GROUP: tl.constexpr):
     _native_dot(A, B, C, M, N, K, GROUP, 32, 64, 128, 1)
 
 
 @libentry(cache_binding=True)
-@triton.jit
-def regular_0_64_64_32_2_2(
-    A, B, C, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, GROUP: tl.constexpr
-):
+@triton.jit(do_not_specialize=("M", "N", "K"))
+def regular_0_64_64_32_2_2(A, B, C, M, N, K, GROUP: tl.constexpr):
     _native_dot(A, B, C, M, N, K, GROUP, 64, 64, 32, 2)
 
 
 @libentry(cache_binding=True)
-@triton.jit
-def regular_1_64_64_32_2_2(
-    A, B, C, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, GROUP: tl.constexpr
-):
+@triton.jit(do_not_specialize=("M", "N", "K"))
+def regular_1_64_64_32_2_2(A, B, C, M, N, K, GROUP: tl.constexpr):
     _native_dot(A, B, C, M, N, K, GROUP, 64, 64, 32, 2)
 
 
 @libentry(cache_binding=True)
-@triton.jit
-def regular_0_128_128_32_2_2(
-    A, B, C, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, GROUP: tl.constexpr
-):
+@triton.jit(do_not_specialize=("M", "N", "K"))
+def regular_0_128_128_32_2_2(A, B, C, M, N, K, GROUP: tl.constexpr):
     _native_dot(A, B, C, M, N, K, GROUP, 128, 128, 32, 2)
 
 
 @libentry(cache_binding=True)
-@triton.jit
-def regular_1_128_128_32_2_2(
-    A, B, C, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, GROUP: tl.constexpr
-):
+@triton.jit(do_not_specialize=("M", "N", "K"))
+def regular_1_128_128_32_2_2(A, B, C, M, N, K, GROUP: tl.constexpr):
     _native_dot(A, B, C, M, N, K, GROUP, 128, 128, 32, 2)
 
 
 @libentry(cache_binding=True)
-@triton.jit
-def regular_2_64_64_16_2_2(
-    A, B, C, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr, GROUP: tl.constexpr
-):
+@triton.jit(do_not_specialize=("M", "N", "K"))
+def regular_2_64_64_16_2_2(A, B, C, M, N, K, GROUP: tl.constexpr):
     _native_dot(A, B, C, M, N, K, GROUP, 64, 64, 16, 2)
 
 
