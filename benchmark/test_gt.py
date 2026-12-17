@@ -58,7 +58,7 @@ def _backward_tensor_input_fn(shape, dtype, device):
 @pytest.mark.gt_backward_
 def test_gt_scalar_backward_():
     bench = base.GenericBenchmark(
-        op_name="gt_scalar_",
+        op_name="gt_scalar_backward_",
         input_fn=_backward_scalar_input_fn,
         torch_op=lambda x, scalar: x.clone().gt_(scalar),
         gems_op=lambda x, scalar: flag_gems.gt_scalar_(x.clone(), scalar),
@@ -71,7 +71,7 @@ def test_gt_scalar_backward_():
 @pytest.mark.gt_backward_
 def test_gt_tensor_backward_():
     bench = base.GenericBenchmark(
-        op_name="gt_tensor_",
+        op_name="gt_backward_",
         input_fn=_backward_tensor_input_fn,
         torch_op=lambda x, y: x.clone().gt_(y),
         gems_op=lambda x, y: flag_gems.gt_tensor_(x.clone(), y),

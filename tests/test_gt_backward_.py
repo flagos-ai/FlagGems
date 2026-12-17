@@ -33,11 +33,11 @@ def test_gt_inplace_backward(dtype, overload, shape, strided):
     gradient = torch.randn_like(inp)
 
     def run(reference):
-        base = inp.detach().clone().requires_grad_()
+        data = utils.to_reference(inp) if reference else inp
+        rhs = utils.to_reference(other) if reference else other
+        base = data.detach().clone().requires_grad_()
         receiver = base * 2
-        operand = (
-            other.detach().clone().requires_grad_() if overload == "tensor" else 0.5
-        )
+        operand = rhs.detach().clone().requires_grad_() if overload == "tensor" else 0.5
         original_version = receiver._version
         if reference:
             out = receiver.gt_(operand)
@@ -48,14 +48,15 @@ def test_gt_inplace_backward(dtype, overload, shape, strided):
         assert out is receiver
         assert receiver._version == original_version + 1
         targets = (base, operand) if overload == "tensor" else (base,)
-        grads = torch.autograd.grad(out, targets, gradient)
+        grad = utils.to_reference(gradient) if reference else gradient
+        grads = torch.autograd.grad(out, targets, grad)
         return out.detach(), grads
 
     ref_out, ref_grads = run(True)
     out, grads = run(False)
-    utils.gems_assert_equal(out, utils.to_reference(ref_out))
+    utils.gems_assert_equal(out, ref_out)
     for grad, ref_grad in zip(grads, ref_grads):
-        utils.gems_assert_equal(grad, utils.to_reference(ref_grad))
+        utils.gems_assert_equal(grad, ref_grad)
 
 
 @pytest.mark.gt_backward_
@@ -101,15 +102,15 @@ def test_gt_inplace_rejects_grad_leaf(overload, view):
 def test_gt_inplace_tensor_other_only_grad_broadcast():
     receiver = torch.randn((3, 4), device=flag_gems.device)
     operand = torch.randn((4,), device=flag_gems.device, requires_grad=True)
-    ref_receiver = receiver.detach().clone()
-    ref_operand = operand.detach().clone().requires_grad_()
+    ref_receiver = utils.to_reference(receiver).detach().clone()
+    ref_operand = utils.to_reference(operand).detach().clone().requires_grad_()
     ref = ref_receiver.gt_(ref_operand)
     out = flag_gems.gt_tensor_(receiver, operand)
-    utils.gems_assert_equal(out, utils.to_reference(ref))
+    utils.gems_assert_equal(out, ref)
     grad = torch.randn_like(out)
-    (ref_grad,) = torch.autograd.grad(ref, ref_operand, grad)
+    (ref_grad,) = torch.autograd.grad(ref, ref_operand, utils.to_reference(grad))
     (actual_grad,) = torch.autograd.grad(out, operand, grad)
-    utils.gems_assert_equal(actual_grad, utils.to_reference(ref_grad))
+    utils.gems_assert_equal(actual_grad, ref_grad)
 
 
 @pytest.mark.gt_backward_
@@ -118,3 +119,43 @@ def test_gt_inplace_version_of_non_grad_receiver():
     version = receiver._version
     assert flag_gems.gt_scalar_(receiver, 0) is receiver
     assert receiver._version == version + 1
+
+
+@pytest.mark.gt_backward_
+@pytest.mark.parametrize("other_shape", [(4,), (1, 0, 3)])
+@pytest.mark.parametrize("requires_grad", [False, True])
+def test_gt_empty_rejects_invalid_broadcast(other_shape, requires_grad):
+    x = torch.empty((0, 3), device=flag_gems.device, requires_grad=requires_grad) * 2
+    y = torch.empty(other_shape, device=x.device)
+    version = x._version
+    with pytest.raises(RuntimeError):
+        flag_gems.gt_tensor_(x, y)
+    assert x._version == version
+
+
+@pytest.mark.gt_backward_
+def test_gt_illegal_view_does_not_overwrite_storage():
+    x = torch.full((4,), 3.0, device=flag_gems.device, requires_grad=True)
+    for base in (x, x * 2):
+        view = base.chunk(2)[0]
+        original, version = base.detach().clone(), base._version
+        with pytest.raises(RuntimeError):
+            flag_gems.gt_scalar_(view, 0.0)
+        assert base._version == version
+        torch.testing.assert_close(base, original)
+
+
+@pytest.mark.gt_backward_
+@pytest.mark.parametrize("shape", [(0, 3), (7, 3), (349, 3)])
+def test_gt_backward_public_api(shape):
+    grad = torch.randn(shape[::-1], device=flag_gems.device).T
+    dx, dy = flag_gems.gt_backward_(grad, (3,), other_dtype=torch.float16)
+    torch.testing.assert_close(dx, torch.zeros_like(grad))
+    torch.testing.assert_close(
+        dy, torch.zeros(3, dtype=torch.float16, device=grad.device)
+    )
+    dx, dy = flag_gems.gt_backward_(grad, (), need_self=False)
+    assert dx is None
+    torch.testing.assert_close(
+        dy, torch.zeros((), device=grad.device, dtype=grad.dtype)
+    )

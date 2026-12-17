@@ -19,6 +19,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.comparison import check_comparison_write, comparison_backward
 from flag_gems.utils.scalar_utils import wrap_scalar_to_dtype
 
 logger = logging.getLogger(__name__)
@@ -78,6 +79,11 @@ def _is_fp8(t):
     return t.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
 
 
+def gt_backward_(grad_output, other_shape=None, *, other_dtype=None, need_self=True):
+    """Return zero gradients for gt_. Omit other_shape for a scalar or frozen operand."""
+    return comparison_backward(grad_output, other_shape, other_dtype, need_self)
+
+
 class _GtInplace(torch.autograd.Function):
     """Record the in-place write and its zero comparison gradients."""
 
@@ -89,42 +95,26 @@ class _GtInplace(torch.autograd.Function):
                 gt_func_scalar(receiver, other, out0=receiver)
             else:
                 gt_func(receiver, other, out0=receiver)
-        if not scalar:
-            ctx.other_shape = other.shape
-            ctx.other_dtype = other.dtype
-            ctx.other_device = other.device
+        ctx.other_shape = other.shape if ctx.needs_input_grad[1] else None
+        ctx.other_dtype = other.dtype if ctx.needs_input_grad[1] else None
         return receiver
 
     @staticmethod
     def backward(ctx, grad_output):
-        grad_receiver = (
-            torch.zeros_like(grad_output) if ctx.needs_input_grad[0] else None
+        dx, dy = gt_backward_(
+            grad_output,
+            ctx.other_shape,
+            other_dtype=ctx.other_dtype,
+            need_self=ctx.needs_input_grad[0],
         )
-        grad_other = (
-            torch.zeros(ctx.other_shape, device=ctx.other_device, dtype=ctx.other_dtype)
-            if ctx.needs_input_grad[1]
-            else None
-        )
-        return grad_receiver, grad_other, None
+        return dx, dy, None
 
 
 def _gt_inplace(receiver, other, scalar):
+    check_comparison_write(receiver, other)
     if torch.is_grad_enabled() and (
         receiver.requires_grad or (not scalar and other.requires_grad)
     ):
-        # Reject leaves (and views of leaves) before writing, as native gt_ does.
-        if receiver.requires_grad and receiver.is_leaf:
-            raise RuntimeError(
-                "a leaf Variable that requires grad is being used in an in-place operation."
-            )
-        if (
-            receiver.requires_grad
-            and receiver._base is not None
-            and receiver._base.is_leaf
-        ):
-            raise RuntimeError(
-                "a view of a leaf Variable that requires grad is being used in an in-place operation."
-            )
         return _GtInplace.apply(receiver, other, scalar)
 
     if receiver.numel():
