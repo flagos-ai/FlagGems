@@ -85,7 +85,11 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(promotion_methods=[(0, 1, "INT_TO_FLOAT")])
 @triton.jit
 def atan2_kernel(x, y):
-    return _atan2(x.to(tl.float32), y.to(tl.float32))
+    if x.dtype == tl.float64 or y.dtype == tl.float64:
+        result = _atan2(x.to(tl.float64), y.to(tl.float64))
+    else:
+        result = _atan2(x.to(tl.float32), y.to(tl.float32))
+    return result
 
 
 def atan2(input, other):
