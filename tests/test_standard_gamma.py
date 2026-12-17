@@ -184,6 +184,7 @@ def test_standard_gamma_native_autograd_contract():
 
 
 @pytest.mark.standard_gamma_backward
+@pytest.mark.underscore_standard_gamma
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_standard_gamma_backward(shape, dtype):
