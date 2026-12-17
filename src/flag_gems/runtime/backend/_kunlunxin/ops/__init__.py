@@ -281,7 +281,7 @@ from ._wrapped_quantized_linear_prepacked import (  # noqa: F401
 from .abs import abs, abs_, abs_backward
 from .absolute import absolute, absolute_
 from .acos import acos, acos_
-from .acosh import acosh, acosh_  # noqa: F401
+from .acosh import acosh, acosh_, acosh_backward  # noqa: F401
 from .adaptive_avg_pool1d import adaptive_avg_pool1d
 from .adaptive_avg_pool2d import adaptive_avg_pool2d, adaptive_avg_pool2d_out
 from .adaptive_avg_pool2d_backward import _adaptive_avg_pool2d_backward
@@ -785,7 +785,7 @@ from .matmuladd import matmuladd
 from .matrix_exp_backward import matrix_exp_backward
 from .matrix_power import matrix_power, matrix_power_out
 from .max import max, max_dim
-from .max_pool1d_with_indices import max_pool1d_with_indices  # noqa: F401
+from .max_pool1d_with_indices import max_pool1d, max_pool1d_with_indices  # noqa: F401
 from .max_pool2d_with_indices import (
     max_pool2d_backward,
     max_pool2d_with_indices,
@@ -2004,6 +2004,7 @@ __all__ = [
     "matrix_power_out",
     "max",
     "max_dim",
+    "max_pool1d",
     "max_pool1d_with_indices",
     "max_pool2d_backward",
     "max_pool2d_with_indices",
