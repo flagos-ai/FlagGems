@@ -21,9 +21,7 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
-from flag_gems.utils.tensor_wrapper import StridedBuffer
 
-from .cat import copy_func
 from .topk import _get_finfo_val, _get_iinfo_val, argsort
 
 logger = logging.getLogger(__name__)
@@ -79,24 +77,33 @@ def int_to_uint(x, descending: tl.constexpr = False):
 @triton.jit
 def floating_to_uint(x, descending: tl.constexpr = False):
     num_bits: tl.constexpr = x.dtype.primitive_bitwidth
-    sdtype = get_int_t(num_bits, True)
     udtype = get_int_t(num_bits, False)
-    sx = x.to(sdtype, bitcast=True)
     ux = x.to(udtype, bitcast=True)
+
+    # torch's sort treats -0.0 and +0.0 as equal, so both must map to the same
+    # radix key. Canonicalise the negative-zero bit pattern with a bitwise
+    # comparison: a float comparison cannot be used because the backend
+    # miscompiles `-0.0 == 0`.
+    neg_zero = tl.full((), value=one_zeros(num_bits), dtype=udtype)
+    ux = tl.where(ux == neg_zero, tl.full((), value=0, dtype=udtype), ux)
 
     sign_bit_mask_v: tl.constexpr = one_zeros(num_bits)
     sign_bit_mask = tl.full((), value=sign_bit_mask_v, dtype=udtype)
-    # mind the dtype, right_shift for signed is arithmetic right shift
-    # Fix for triton 3.1 or else `sx >> rshift_bits` is promoted to int32
-    rshift_bits = tl.full((), value=num_bits - 1, dtype=sdtype)
-    mask = sign_bit_mask | (sx >> rshift_bits).to(udtype, bitcast=True)
-    tl.static_assert(mask.dtype == udtype, "type mismatch")
-    # 1000000000...0 for positive
-    # 1111111111...1 for negative
+    rshift_bits = tl.full((), value=num_bits - 1, dtype=udtype)
+    all_ones = ~tl.full((), value=0, dtype=udtype)
+    mask = tl.where((ux >> rshift_bits) != 0, all_ones, sign_bit_mask)
     if descending:
         out = ux ^ (~mask)
     else:
         out = ux ^ mask
+    # All NaNs compare equal in torch's sort and are placed after every number
+    # ascending (before every number descending), so they need one extreme key
+    # regardless of their sign bit.
+    is_nan = x != x
+    if descending:
+        out = tl.where(is_nan, tl.full((), value=0, dtype=udtype), out)
+    else:
+        out = tl.where(is_nan, all_ones, out)
     return out.to(udtype, bitcast=True)
 
 
@@ -343,16 +350,123 @@ def radix_sort_low_mem(arr, k_bits=4, descending=False):
     return arr_in.reshape(original_shape), idx_in.reshape(original_shape)
 
 
-def _copy_bitview(t):
-    # NOTE(kunlunxin): the tuned copy codegen hits an illegal memory access for
-    # int32 on the strided-read path at some shapes (deterministic repro:
-    # permute-read of a (65536, 4) / (32768, 8) int32 tensor, i.e.
-    # M * N = 256 Ki; smaller shapes are clean).  int32 and float32 share
-    # itemsize, so bit-cast both sides and reuse the proven fp32 copy path;
-    # the copy is bit-exact.  Same workaround as the cat family.
-    if t.dtype == torch.int32:
-        return t.view(torch.float32)
-    return t
+# Elements per program along a copied row.
+_COPY_BLOCK = 1024
+# Cap on row programs; larger row counts are walked in a grid-stride loop.
+_MAX_COPY_ROWS = 65536
+
+
+def _copy_grid(shape):
+    n = shape[-1]
+    rows = 1
+    for size in shape[:-1]:
+        rows *= size
+    grid_rows = min(rows, _MAX_COPY_ROWS)
+    return n, rows, grid_rows, (grid_rows, triton.cdiv(n, _COPY_BLOCK))
+
+
+@libentry()
+@triton.jit
+def _strided_copy_kernel(
+    src_ptr,
+    dst_ptr,
+    N,
+    M,
+    GRID_ROWS,
+    OUTER_SHAPE: tl.constexpr,
+    OUTER_STRIDES: tl.constexpr,
+    INNER_STRIDE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Copy `src` into a contiguous `dst`, reading through `OUTER_STRIDES`.
+
+    Each program processes whole logical rows: a flat offset vector decoded
+    with `%`/`//` was miscompiled on XPU at row boundaries (the lanes of the
+    chunk crossing the boundary loaded from wrong addresses), while the
+    monotonic addresses inside one row are handled correctly.
+    """
+    pid = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    col = pid_n * BLOCK + tl.arange(0, BLOCK)
+    mask = col < N
+    col_safe = tl.minimum(col, N - 1)
+    for row in range(pid, M, GRID_ROWS):
+        rem = row
+        base = tl.zeros((), tl.int32)
+        for axis in tl.static_range(len(OUTER_SHAPE) - 1, -1, -1):
+            coord = rem % OUTER_SHAPE[axis]
+            rem = rem // OUTER_SHAPE[axis]
+            base += coord * OUTER_STRIDES[axis]
+        value = tl.load(src_ptr + base + col_safe * INNER_STRIDE)
+        tl.store(dst_ptr + row * N + col, value, mask=mask)
+
+
+@libentry()
+@triton.jit
+def _strided_store_kernel(
+    src_ptr,
+    dst_ptr,
+    N,
+    M,
+    GRID_ROWS,
+    OUTER_SHAPE: tl.constexpr,
+    OUTER_STRIDES: tl.constexpr,
+    INNER_STRIDE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Copy a contiguous `src` into `dst`, writing through `OUTER_STRIDES`."""
+    pid = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    col = pid_n * BLOCK + tl.arange(0, BLOCK)
+    mask = col < N
+    col_safe = tl.minimum(col, N - 1)
+    for row in range(pid, M, GRID_ROWS):
+        rem = row
+        base = tl.zeros((), tl.int32)
+        for axis in tl.static_range(len(OUTER_SHAPE) - 1, -1, -1):
+            coord = rem % OUTER_SHAPE[axis]
+            rem = rem // OUTER_SHAPE[axis]
+            base += coord * OUTER_STRIDES[axis]
+        value = tl.load(src_ptr + row * N + col_safe)
+        tl.store(dst_ptr + base + col_safe * INNER_STRIDE, value, mask=mask)
+
+
+def _strided_copy(src, dst, shape, strides):
+    if dst.numel() == 0:
+        return dst
+    n, m, grid_rows, grid = _copy_grid(shape)
+    with torch_device_fn.device(src.device):
+        _strided_copy_kernel[grid](
+            src,
+            dst,
+            n,
+            m,
+            grid_rows,
+            tuple(shape[:-1]),
+            tuple(strides[:-1]),
+            strides[-1],
+            BLOCK=_COPY_BLOCK,
+        )
+    return dst
+
+
+def _strided_store(src, dst, shape, strides):
+    if src.numel() == 0:
+        return dst
+    n, m, grid_rows, grid = _copy_grid(shape)
+    with torch_device_fn.device(src.device):
+        _strided_store_kernel[grid](
+            src,
+            dst,
+            n,
+            m,
+            grid_rows,
+            tuple(shape[:-1]),
+            tuple(strides[:-1]),
+            strides[-1],
+            BLOCK=_COPY_BLOCK,
+        )
+    return dst
 
 
 def _permute_copy_to_last(inp, dim):
@@ -361,11 +475,7 @@ def _permute_copy_to_last(inp, dim):
     shape = tuple(inp.shape[i] for i in order)
     strides = tuple(inp.stride()[i] for i in order)
     out = torch.empty(shape, dtype=inp.dtype, device=inp.device)
-    src = _copy_bitview(inp)
-    dst = _copy_bitview(out)
-    in_view = StridedBuffer(src, shape, strides)
-    out_view = StridedBuffer(dst, shape, dst.stride())
-    copy_func.instantiate(inp.ndim)(in_view, out0=out_view)
+    _strided_copy(inp, out, shape, strides)
     return out, order
 
 
@@ -374,11 +484,7 @@ def _permute_copy_from_last(inp, out_shape, order):
     out = torch.empty(out_shape, dtype=inp.dtype, device=inp.device)
     shape = tuple(out_shape[i] for i in order)
     strides = tuple(out.stride()[i] for i in order)
-    src = _copy_bitview(inp)
-    dst = _copy_bitview(out)
-    in_view = StridedBuffer(src, shape, src.stride())
-    out_view = StridedBuffer(dst, shape, strides)
-    copy_func.instantiate(len(order))(in_view, out0=out_view)
+    _strided_store(inp, out, shape, strides)
     return out
 
 
@@ -436,6 +542,13 @@ def sort(inp, dim=-1, descending=False):
 
 def sort_stable(inp, *, stable, dim=-1, descending=False):
     logger.debug("GEMS_KUNLUNXIN SORT_STABLE")
+    # Validate the axis before any early return: a 0-dim input or an empty
+    # row still has to reject an out-of-range dim like ATen does.
+    rank = max(inp.ndim, 1)
+    if dim < -rank or dim >= rank:
+        raise IndexError(
+            f"Dimension out of range (expected to be in range of [{-rank}, {rank - 1}], but got {dim})"
+        )
     # We only implement stable radix sort here
     _ = stable
     if inp.ndim == 0:
