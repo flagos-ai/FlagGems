@@ -322,6 +322,15 @@ def test_validate_sparse_bsr_tensor_args_metadata_parity(case):
 
 @pytest.mark.validate_sparse_bsr_tensor_args
 @pytest.mark.underscore_validate_sparse_bsr_tensor_args
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason=(
+        "per-call scratch buffer isolation is specific to the Kunlunxin "
+        "host-readback validator; the generic path raises via an asynchronous "
+        "device_assert that invalidates the CUDA context and is covered by the "
+        "subprocess invalid-index test"
+    ),
+)
 @pytest.mark.parametrize("index_dtype", _INDEX_DTYPES)
 def test_validate_sparse_bsr_tensor_args_concurrent_valid_invalid(index_dtype):
     # Both descriptors have the same shape and dtype, so any scratch buffer
