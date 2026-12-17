@@ -47,6 +47,7 @@ jobs:
       pr_id: ${{ steps.get-pr-id.outputs.PR_ID }}
       labels: ${{ fromJSON(steps.get-labels.outputs.result) }}
       backend_matrix: ${{ steps.build-backend-matrix.outputs.matrix }}
+      requires_triton_tests: ${{ steps.test-requirements.outputs.required }}
     steps:
       - id: changed-files
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
@@ -70,6 +71,21 @@ jobs:
               files = (data.files || []).map(f => f.filename);
             }
             core.setOutput('all_changed_files', files.join(' '));
+      - id: test-requirements
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
+        env:
+          CHANGED_FILES: ${{ steps.changed-files.outputs.all_changed_files }}
+        with:
+          script: |
+            const files = (process.env.CHANGED_FILES || '').split(/\s+/).filter(Boolean);
+            const required = files.some(file =>
+              /^(tests|benchmark|tools)\//.test(file) ||
+              /^src\/flag_gems\/(ops|utils)\//.test(file) ||
+              file === 'src/flag_gems/__init__.py' ||
+              (/^src\/flag_gems\/runtime\//.test(file) &&
+                !/^src\/flag_gems\/runtime\/backend\/_[^/]+\//.test(file))
+            );
+            core.setOutput('required', String(required));
       - id: get-pr-id
         shell: bash
         run: |
@@ -188,7 +204,7 @@ jobs:
 
   triton-test:
     needs: preprocess
-    if: contains(needs.preprocess.outputs.labels, 'tests')
+    if: needs.preprocess.outputs.requires_triton_tests == 'true' || contains(needs.preprocess.outputs.labels, 'tests')
     uses: ./.github/workflows/triton-test.yaml
     with:
       run_tag: ${{ needs.preprocess.outputs.pr_id }}
