@@ -310,7 +310,7 @@ def _ge_scalar_launch(A, out, n, scalar):
 
 
 def ge(A, B):
-    logger.debug("GEMS_ENFLAME GE")
+    logger.debug("GEMS_ENFLAME_GCU400 GE")
     if (
         A.dtype == B.dtype
         and A.dtype in _FLOAT_DTYPES
@@ -325,7 +325,7 @@ def ge(A, B):
 
 
 def ge_scalar(A, B):
-    logger.debug("GEMS_ENFLAME GE_SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU400 GE_SCALAR")
     if isinstance(B, (int, float)) and A.dtype in _FLOAT_DTYPES and A.is_contiguous():
         out = torch.empty_like(A, dtype=torch.bool)
         if _ge_scalar_launch(A, out, A.numel(), float(B)):

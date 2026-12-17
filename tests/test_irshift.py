@@ -16,7 +16,7 @@ INPLACE_BITWISE_SHAPES = [
 
 @pytest.mark.irshift
 @pytest.mark.parametrize("shapes", INPLACE_BITWISE_SHAPES)
-@pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES + [torch.uint8])
+@pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES + utils.BYTE_DTYPES)
 def test_irshift(shapes, dtype):
     shape_a, shape_b = shapes
 
@@ -75,7 +75,9 @@ def test_irshift(shapes, dtype):
 
 
 @pytest.mark.irshift
-@pytest.mark.parametrize("dtype", [torch.int8, torch.int16, torch.int32, torch.int64])
+@pytest.mark.parametrize(
+    "dtype", utils.BYTE_DTYPES + [torch.int16, torch.int32, torch.int64]
+)
 def test_irshift_edge_cases(dtype):
     # Signed values cover negative-number right shift behavior.
     # Shift values cover zero shift and relatively large shifts.
