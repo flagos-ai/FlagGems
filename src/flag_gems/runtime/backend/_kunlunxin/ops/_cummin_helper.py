@@ -16,7 +16,7 @@ import logging
 
 import torch
 
-from .cummin import scan_then_fan, scan_then_fan_col, scan_then_fan_loop
+from flag_gems.ops.cummin import scan_then_fan, scan_then_fan_col, scan_then_fan_loop
 
 logger = logging.getLogger(__name__)
 
