@@ -61,5 +61,5 @@ def gt_tensor_(A, B):
     logger.debug("GEMS_ASCEND GT_TENSOR_")
     import importlib
 
-    generic = importlib.import_module("flag_gems.ops.gt")
+    generic = importlib.import_module("flag_gems.ops.gt_")
     return generic.gt_tensor_(A, B)

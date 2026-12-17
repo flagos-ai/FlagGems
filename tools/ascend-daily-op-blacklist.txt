@@ -368,7 +368,7 @@ tests/test_foreach_maximum_backward.py  # BiSheng rejects double-to-BF16 casts; 
 tests/test_frac.py  # Ascend frac forward does not attach the expected autograd graph
 tests/test_geometric.py  # In-place RNG disagrees with native gradient, version, and generator behavior
 tests/test_grouped_mm_backward.py  # Ascend Triton lowering rejects the -1 offset in the grouped gradient kernel
-tests/test_gt_backward_.py  # In-place comparison fails autograd and tensor version semantics
+tests/test_gt_.py  # In-place comparison fails autograd and tensor version semantics
 tests/test_hypot_backward.py  # BiSheng cannot lower float-to-double casts in the backward kernel
 tests/test_index_reduce.py  # BF16 amax gradients differ from native ATen
 tests/test_lerp.py  # Ascend lerp forward does not attach the expected autograd graph

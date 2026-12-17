@@ -19,6 +19,8 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+pytestmark = pytest.mark.gt_
+
 
 @pytest.mark.gt_backward_
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
@@ -124,7 +126,7 @@ def test_gt_inplace_version_of_non_grad_receiver():
 @pytest.mark.gt_backward_
 @pytest.mark.parametrize("other_shape", [(4,), (1, 0, 3)])
 @pytest.mark.parametrize("requires_grad", [False, True])
-def test_gt_empty_rejects_invalid_broadcast(other_shape, requires_grad):
+def test_gt_inplace_empty_rejects_invalid_broadcast(other_shape, requires_grad):
     x = torch.empty((0, 3), device=flag_gems.device, requires_grad=requires_grad) * 2
     y = torch.empty(other_shape, device=x.device)
     version = x._version
@@ -134,7 +136,7 @@ def test_gt_empty_rejects_invalid_broadcast(other_shape, requires_grad):
 
 
 @pytest.mark.gt_backward_
-def test_gt_illegal_view_does_not_overwrite_storage():
+def test_gt_inplace_illegal_view_does_not_overwrite_storage():
     x = torch.full((4,), 3.0, device=flag_gems.device, requires_grad=True)
     for base in (x, x * 2):
         view = base.chunk(2)[0]
@@ -147,7 +149,7 @@ def test_gt_illegal_view_does_not_overwrite_storage():
 
 @pytest.mark.gt_backward_
 @pytest.mark.parametrize("shape", [(0, 3), (7, 3), (349, 3)])
-def test_gt_backward_public_api(shape):
+def test_gt_inplace_backward_public_api(shape):
     grad = torch.randn(shape[::-1], device=flag_gems.device).T
     dx, dy = flag_gems.gt_backward_(grad, (3,), other_dtype=torch.float16)
     torch.testing.assert_close(dx, torch.zeros_like(grad))

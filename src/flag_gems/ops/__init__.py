@@ -1050,7 +1050,8 @@ from flag_gems.ops.grouped_mm_backward import grouped_mm_backward
 from flag_gems.ops.groupnorm import group_norm, group_norm_backward
 from flag_gems.ops.gru import gru, gru_data
 from flag_gems.ops.gru_cell import gru_cell
-from flag_gems.ops.gt import gt, gt_backward_, gt_scalar, gt_scalar_, gt_tensor_
+from flag_gems.ops.gt import gt, gt_scalar
+from flag_gems.ops.gt_ import gt_backward_, gt_scalar_, gt_tensor_
 from flag_gems.ops.hadamard_transform import (  # noqa: F401
     hadamard_transform,
     hadamard_transform_12N,

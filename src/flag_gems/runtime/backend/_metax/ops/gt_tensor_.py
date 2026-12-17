@@ -60,7 +60,7 @@ def gt_tensor_(A, B):
     if A.dtype in (torch.float8_e4m3fn, torch.float8_e5m2) or (
         torch.is_grad_enabled() and (A.requires_grad or B.requires_grad)
     ):
-        from flag_gems.ops.gt import gt_tensor_ as generic_gt_tensor_
+        from flag_gems.ops.gt_ import gt_tensor_ as generic_gt_tensor_
 
         return generic_gt_tensor_(A, B)
     if (
