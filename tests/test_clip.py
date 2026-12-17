@@ -170,7 +170,7 @@ def test_accuracy_clip_fp8(shape, maxi, mini, isnone, dtype):
     elif isnone == "max":
         maxi = None
 
-    ref_inp = to_reference(inp.float())
+    ref_inp = _reference_input(inp.float(), mini, maxi)
     ref_out = torch.clip(ref_inp, min=mini, max=maxi).to(dtype)
     res_out = flag_gems.clip(inp, mini=mini, maxi=maxi)
 
@@ -198,7 +198,7 @@ def test_accuracy_clip__fp8(shape, maxi, mini, isnone, dtype):
     elif isnone == "max":
         maxi = None
 
-    ref_inp = to_reference(inp.float())
+    ref_inp = _reference_input(inp.float(), mini, maxi)
     ref_out = torch.clip_(ref_inp.clone(), min=mini, max=maxi).to(dtype)
     res_out = flag_gems.clip_(inp.clone(), mini=mini, maxi=maxi)
 
