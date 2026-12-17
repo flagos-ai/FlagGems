@@ -401,6 +401,7 @@
 | tests/test_mul.py                                                | test_mul_complex_grid_stride_review                                    |      1 |      0 |       0 |        1 |
 | tests/test_mul.py                                                | test_mul_noncontiguous_scalar_allocates_one_output                     |      1 |      0 |       0 |        1 |
 | tests/test_mul.py                                                | test_mul_runtime_layouts_and_strided_output                            |      1 |      0 |       0 |        1 |
+| tests/test_mul.py                                                | test_mul_inplace_strided_broadcast_once                                |      1 |      0 |       0 |        1 |
 | tests/test_nan_to_num_.py                                        | test_nan_to_num_                                                       |      1 |      0 |       0 |        1 |
 | tests/test_nan_to_num_.py                                        | test_nan_to_num__low_precision                                         |      1 |      0 |       0 |        1 |
 | tests/test_ne_.py                                                | test_ne_                                                               |      1 |      0 |       0 |        1 |
@@ -460,34 +461,33 @@
 | tests/test_sign.py                                               | test_sign_out_rejects_mismatched_dtype                                 |      1 |      0 |       0 |        1 |
 | tests/test_sign.py                                               | test_sign_empty                                                        |      1 |      0 |       0 |        1 |
 | tests/test_sign.py                                               | test_sign_rejects_complex                                              |      1 |      0 |       0 |        1 |
-| tests/test_slice_scatter.py                                      | test_slice_scatter                                                     |      1 |      0 |       0 |        1 |
-| tests/test_slice_scatter.py                                      | testslice_scatter_with_self_overlapping_input                          |      1 |      0 |       0 |        1 |
-| tests/test_slow_conv_transpose3d.py                              | test_slow_conv_transpose3d                                             |      1 |      0 |       0 |        1 |
-| tests/test_slow_conv_transpose3d.py                              | test_slow_conv_transpose3d_bias                                        |      1 |      0 |       0 |        1 |
-| tests/test_slow_conv_transpose3d.py                              | test_slow_conv_transpose3d_strided_bias                                |      1 |      0 |       0 |        1 |
-| tests/test_slow_conv_transpose3d.py                              | test_slow_conv_transpose3d_output_padding_dilation                     |      1 |      0 |       0 |        1 |
-| tests/test_slow_conv_transpose3d.py                              | test_slow_conv_transpose3d_scalar_stride                               |      1 |      0 |       0 |        1 |
-| tests/test_sort.py                                               | test_sort                                                              |      1 |      0 |       0 |        1 |
-| tests/test_sort.py                                               | test_sort_stable                                                       |      1 |      0 |       0 |        1 |
 | tests/test_sparse_compressed_tensor_with_dims.py                 | test_sparse_compressed_tensor_with_dims                                |      1 |      0 |       0 |        1 |
 | tests/test_sparse_compressed_tensor_with_dims.py                 | test_sparse_compressed_tensor_with_dims_zero_nnz                       |      1 |      0 |       0 |        1 |
-| tests/test_sparse_compressed_tensor_with_dims.py                 | test_sparse_compressed_tensor_with_dims_fill_matches_validated         |      1 |      0 |       0 |        1 |
-| tests/test_spdiags.py                                            | test_spdiags_single_diagonal                                           |      1 |      0 |       0 |        1 |
-| tests/test_spdiags.py                                            | test_spdiags_multiple_diagonals                                        |      1 |      0 |       0 |        1 |
-| tests/test_spdiags.py                                            | test_spdiags_various_offsets                                           |      1 |      0 |       0 |        1 |
-| tests/test_spdiags.py                                            | test_spdiags_non_square                                                |      1 |      0 |       0 |        1 |
 | tests/test_spdiags.py                                            | test_spdiags_empty                                                     |      1 |      0 |       0 |        1 |
-| tests/test_spdiags.py                                            | test_spdiags_layouts                                                   |      1 |      0 |       0 |        1 |
-| tests/test_spdiags.py                                            | test_spdiags_1d_scalar_promotion                                       |      1 |      0 |       0 |        1 |
-| tests/test_spdiags.py                                            | test_spdiags_offsets_dtype                                             |      1 |      0 |       0 |        1 |
-| tests/test_spdiags.py                                            | test_spdiags_duplicate_offsets                                         |      1 |      0 |       0 |        1 |
-| tests/test_special_chebyshev_polynomial_w.py                     | test_special_chebyshev_polynomial_w                                    |      1 |      0 |       0 |        1 |
-| tests/test_special_chebyshev_polynomial_w.py                     | test_special_chebyshev_polynomial_w_out_of_domain                      |      1 |      0 |       0 |        1 |
-| tests/test_special_chebyshev_polynomial_w.py                     | test_special_chebyshev_polynomial_w_out                                |      1 |      0 |       0 |        1 |
-| tests/test_special_i0.py                                         | test_special_i0                                                        |      1 |      0 |       0 |        1 |
-| tests/test_special_i0.py                                         | test_special_i0_out                                                    |      1 |      0 |       0 |        1 |
-| tests/test_mul.py                                                | test_mul_inplace_strided_broadcast_once                                |      0 |      1 |       0 |        1 |
-| TOTAL                                                            |                                                                        |    373 |      1 |     113 |      487 |
+| tests/test_slice_scatter.py                                      | test_slice_scatter                                                     |      0 |      1 |       0 |        1 |
+| tests/test_slice_scatter.py                                      | testslice_scatter_with_self_overlapping_input                          |      0 |      1 |       0 |        1 |
+| tests/test_slow_conv_transpose3d.py                              | test_slow_conv_transpose3d                                             |      0 |      1 |       0 |        1 |
+| tests/test_slow_conv_transpose3d.py                              | test_slow_conv_transpose3d_bias                                        |      0 |      1 |       0 |        1 |
+| tests/test_slow_conv_transpose3d.py                              | test_slow_conv_transpose3d_strided_bias                                |      0 |      1 |       0 |        1 |
+| tests/test_slow_conv_transpose3d.py                              | test_slow_conv_transpose3d_output_padding_dilation                     |      0 |      1 |       0 |        1 |
+| tests/test_slow_conv_transpose3d.py                              | test_slow_conv_transpose3d_scalar_stride                               |      0 |      1 |       0 |        1 |
+| tests/test_sort.py                                               | test_sort                                                              |      0 |      1 |       0 |        1 |
+| tests/test_sort.py                                               | test_sort_stable                                                       |      0 |      1 |       0 |        1 |
+| tests/test_sparse_compressed_tensor_with_dims.py                 | test_sparse_compressed_tensor_with_dims_fill_matches_validated         |      0 |      1 |       0 |        1 |
+| tests/test_spdiags.py                                            | test_spdiags_single_diagonal                                           |      0 |      1 |       0 |        1 |
+| tests/test_spdiags.py                                            | test_spdiags_multiple_diagonals                                        |      0 |      1 |       0 |        1 |
+| tests/test_spdiags.py                                            | test_spdiags_various_offsets                                           |      0 |      1 |       0 |        1 |
+| tests/test_spdiags.py                                            | test_spdiags_non_square                                                |      0 |      1 |       0 |        1 |
+| tests/test_spdiags.py                                            | test_spdiags_layouts                                                   |      0 |      1 |       0 |        1 |
+| tests/test_spdiags.py                                            | test_spdiags_1d_scalar_promotion                                       |      0 |      1 |       0 |        1 |
+| tests/test_spdiags.py                                            | test_spdiags_offsets_dtype                                             |      0 |      1 |       0 |        1 |
+| tests/test_spdiags.py                                            | test_spdiags_duplicate_offsets                                         |      0 |      1 |       0 |        1 |
+| tests/test_special_chebyshev_polynomial_w.py                     | test_special_chebyshev_polynomial_w                                    |      0 |      1 |       0 |        1 |
+| tests/test_special_chebyshev_polynomial_w.py                     | test_special_chebyshev_polynomial_w_out_of_domain                      |      0 |      1 |       0 |        1 |
+| tests/test_special_chebyshev_polynomial_w.py                     | test_special_chebyshev_polynomial_w_out                                |      0 |      1 |       0 |        1 |
+| tests/test_special_i0.py                                         | test_special_i0                                                        |      0 |      1 |       0 |        1 |
+| tests/test_special_i0.py                                         | test_special_i0_out                                                    |      0 |      1 |       0 |        1 |
+| TOTAL                                                            |                                                                        |    351 |     23 |     113 |      487 |
 |                    filepath                     |                                function                                | passed | skipped | SUBTOTAL |
 | ----------------------------------------------- | ---------------------------------------------------------------------- | -----: | ------: | -------: |
 | tests/test_special_log_softmax.py               | test_special_log_softmax                                               |      1 |       0 |        1 |

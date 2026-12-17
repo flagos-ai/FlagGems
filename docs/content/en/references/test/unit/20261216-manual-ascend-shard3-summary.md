@@ -371,27 +371,27 @@
 | tests/test_multiply.py                                           | test_multiply                                                           |      1 |      0 |       0 |        1 |
 | tests/test_multiply.py                                           | test_multiply_scalar                                                    |      1 |      0 |       0 |        1 |
 | tests/test_multiply.py                                           | test_multiply_low_precision                                             |      1 |      0 |       0 |        1 |
-| tests/test_nansum.py                                             | test_nansum_dim                                                         |      1 |      0 |       0 |        1 |
+| tests/test_nansum.py                                             | test_nansum                                                             |      1 |      0 |       0 |        1 |
 | tests/test_nansum.py                                             | test_nansum_dim_out                                                     |      1 |      0 |       0 |        1 |
 | tests/test_nansum.py                                             | test_nansum_out                                                         |      1 |      0 |       0 |        1 |
 | tests/test_nansum.py                                             | test_nansum_edge                                                        |      1 |      0 |       0 |        1 |
 | tests/test_neg_backward.py                                       | test_backward                                                           |      1 |      0 |       0 |        1 |
 | tests/test_neg_backward.py                                       | test_dispatch_and_compute                                               |      1 |      0 |       0 |        1 |
 | tests/test_neg_backward.py                                       | test_saved_hooks_and_fresh_data                                         |      1 |      0 |       0 |        1 |
+| tests/test_neg_backward.py                                       | test_negative_contiguous_gradients_with_storage_offsets                 |      1 |      0 |       0 |        1 |
 | tests/test_neg_backward.py                                       | test_forward_and_backward_match_native_zero_sign_and_nan_bits           |      1 |      0 |       0 |        1 |
 | tests/test_neg_backward.py                                       | test_backward_has_gradient_with_respect_to_incoming_gradient            |      1 |      0 |       0 |        1 |
 | tests/test_neg_backward.py                                       | test_neg_fake_tensor_never_reads_storage                                |      1 |      0 |       0 |        1 |
 | tests/test_neg_backward.py                                       | test_neg_direct_meta_metadata_and_gradient                              |      1 |      0 |       0 |        1 |
 | tests/test_neg_backward.py                                       | test_neg_without_block_pointer_api                                      |      1 |      0 |       0 |        1 |
+| tests/test_new_zeros_with_same_feature_meta.py                   | test_new_zeros_with_same_feature_meta                                   |      1 |      0 |       0 |        1 |
 | tests/test_new_zeros_with_same_feature_meta.py                   | test_new_zeros_with_same_feature_meta_invalid_batch_dims                |      1 |      0 |       0 |        1 |
-| tests/test_nonzero.py                                            | test_nonzero                                                            |      1 |      0 |       0 |        1 |
 | tests/test_normed_cumsum.py                                      | test_normed_cumsum                                                      |      1 |      0 |       0 |        1 |
 | tests/test_normed_cumsum.py                                      | test_normed_cumsum_output_is_normalized                                 |      1 |      0 |       0 |        1 |
 | tests/test_ones_like.py                                          | test_ones_like                                                          |      1 |      0 |       0 |        1 |
 | tests/test_pad_sequence.py                                       | test_pad_sequence_correctness                                           |      1 |      0 |       0 |        1 |
 | tests/test_pad_sequence.py                                       | test_pad_sequence_padding_value                                         |      1 |      0 |       0 |        1 |
 | tests/test_pad_sequence.py                                       | test_pad_sequence_empty_error                                           |      1 |      0 |       0 |        1 |
-| tests/test_pad_sequence.py                                       | test_pad_sequence_large_batch_correctness                               |      1 |      0 |       0 |        1 |
 | tests/test_pad_sequence.py                                       | test_pad_sequence_invalid_shape                                         |      1 |      0 |       0 |        1 |
 | tests/test_pad_sequence.py                                       | test_pad_sequence_scalar_error                                          |      1 |      0 |       0 |        1 |
 | tests/test_pad_sequence.py                                       | test_pad_sequence_noncontiguous_boundary                                |      1 |      0 |       0 |        1 |
@@ -416,12 +416,10 @@
 | tests/test_rms_norm_w8a16_int8.py                                | test_rms_norm_w8a16_int8_ragged_shapes                                  |      1 |      0 |       0 |        1 |
 | tests/test_row_indices_copy.py                                   | test_row_indices_copy_wrong_layout                                      |      1 |      0 |       0 |        1 |
 | tests/test_row_indices_copy.py                                   | test_row_indices_copy_out_dtype_mismatch_raises                         |      1 |      0 |       0 |        1 |
-| tests/test_rsqrt.py                                              | test_rsqrt                                                              |      1 |      0 |       0 |        1 |
 | tests/test_rsqrt.py                                              | test_rsqrt_                                                             |      1 |      0 |       0 |        1 |
 | tests/test_rsqrt.py                                              | test_rsqrt_backward                                                     |      1 |      0 |       0 |        1 |
 | tests/test_rsqrt.py                                              | test_rsqrt_backward_registered_dispatch                                 |      1 |      0 |       0 |        1 |
 | tests/test_rsqrt.py                                              | test_rsqrt_backward_noncontiguous                                       |      1 |      0 |       0 |        1 |
-| tests/test_scaled_dot_product_attention_math.py                  | test_scaled_dot_product_attention_math                                  |      1 |      0 |       0 |        1 |
 | tests/test_scaled_dot_product_attention_math.py                  | test_scaled_dot_product_attention_math_gqa                              |      1 |      0 |       0 |        1 |
 | tests/test_scaled_dot_product_attention_math.py                  | test_scaled_dot_product_attention_math_empty_heads                      |      1 |      0 |       0 |        1 |
 | tests/test_scaled_dot_product_attention_math.py                  | test_scaled_dot_product_attention_math_empty_heads_invalid_broadcast    |      1 |      0 |       0 |        1 |
@@ -438,6 +436,7 @@
 | tests/test_sparse_addmm_backward.py                              | test_sparse_addmm_backward_matches_native_autograd                      |      1 |      0 |       0 |        1 |
 | tests/test_sparse_addmm_backward.py                              | test_sparse_addmm_backward_needs_input_grad                             |      1 |      0 |       0 |        1 |
 | tests/test_sparse_addmm_backward.py                              | test_sparse_addmm_backward_dispatch                                     |      1 |      0 |       0 |        1 |
+| tests/test_sparse_addmm_backward.py                              | test_sparse_addmm_backward_empty_pattern                                |      1 |      0 |       0 |        1 |
 | tests/test_sparse_csc_tensor_unsafe.py                           | test_sparse_csc_tensor_unsafe                                           |      1 |      0 |       0 |        1 |
 | tests/test_sparse_csc_tensor_unsafe.py                           | test_sparse_csc_tensor_unsafe_hybrid                                    |      1 |      0 |       0 |        1 |
 | tests/test_sparse_csc_tensor_unsafe.py                           | test_sparse_csc_tensor_unsafe_skips_index_validation                    |      1 |      0 |       0 |        1 |
@@ -595,17 +594,17 @@
 | tests/test_mode.py                                               | test_mode_large_radix_launch_boundary                                   |      0 |      1 |       0 |        1 |
 | tests/test_mode.py                                               | test_mode_ascend_dispatch                                               |      0 |      1 |       0 |        1 |
 | tests/test_multiply.py                                           | test_multiply_scalar_low_precision                                      |      0 |      1 |       0 |        1 |
-| tests/test_nansum.py                                             | test_nansum                                                             |      0 |      1 |       0 |        1 |
-| tests/test_neg_backward.py                                       | test_negative_contiguous_gradients_with_storage_offsets                 |      0 |      1 |       0 |        1 |
+| tests/test_nansum.py                                             | test_nansum_dim                                                         |      0 |      1 |       0 |        1 |
 | tests/test_neg_backward.py                                       | test_neg_compile_forward_and_backward                                   |      0 |      1 |       0 |        1 |
 | tests/test_neg_backward.py                                       | test_neg_functionalization_preserves_inplace_update                     |      0 |      1 |       0 |        1 |
 | tests/test_neg_backward.py                                       | test_neg_compile_inplace_preserves_values_and_gradient                  |      0 |      1 |       0 |        1 |
 | tests/test_neg_backward.py                                       | test_neg_graph_keeps_higher_order_gradient                              |      0 |      1 |       0 |        1 |
 | tests/test_nested_tensor_from_tensor_list.py                     | test_nested_tensor_from_tensor_list                                     |      0 |      1 |       0 |        1 |
 | tests/test_nested_tensor_from_tensor_list.py                     | test_dispatch_reaches_gems_impl                                         |      0 |      1 |       0 |        1 |
-| tests/test_new_zeros_with_same_feature_meta.py                   | test_new_zeros_with_same_feature_meta                                   |      0 |      1 |       0 |        1 |
+| tests/test_nonzero.py                                            | test_nonzero                                                            |      0 |      1 |       0 |        1 |
 | tests/test_ones_like.py                                          | test_ones_like_empty                                                    |      0 |      1 |       0 |        1 |
 | tests/test_pad_sequence.py                                       | test_pad_sequence_high_rank_boundary                                    |      0 |      1 |       0 |        1 |
+| tests/test_pad_sequence.py                                       | test_pad_sequence_large_batch_correctness                               |      0 |      1 |       0 |        1 |
 | tests/test_pad_sequence.py                                       | test_pad_sequence_mixed_dtype                                           |      0 |      1 |       0 |        1 |
 | tests/test_reflection_pad2d_backward.py                          | test_reflection_pad2d_backward                                          |      0 |      1 |       0 |        1 |
 | tests/test_reflection_pad2d_backward.py                          | test_reflection_pad2d_backward_3d                                       |      0 |      1 |       0 |        1 |
@@ -615,6 +614,8 @@
 | tests/test_row_indices_copy.py                                   | test_row_indices_copy_out                                               |      0 |      1 |       0 |        1 |
 | tests/test_row_indices_copy.py                                   | test_row_indices_copy_out_non_contiguous                                |      0 |      1 |       0 |        1 |
 | tests/test_row_indices_copy.py                                   | test_row_indices_copy_out_resize                                        |      0 |      1 |       0 |        1 |
+| tests/test_rsqrt.py                                              | test_rsqrt                                                              |      0 |      1 |       0 |        1 |
+| tests/test_scaled_dot_product_attention_math.py                  | test_scaled_dot_product_attention_math                                  |      0 |      1 |       0 |        1 |
 | tests/test_scaled_dot_product_attention_math.py                  | test_scaled_dot_product_attention_math_positional_dropout_mask_gqa      |      0 |      1 |       0 |        1 |
 | tests/test_scaled_dot_product_attention_math.py                  | test_scaled_dot_product_attention_math_broadcast_heads                  |      0 |      1 |       0 |        1 |
 | tests/test_scaled_dot_product_attention_math.py                  | test_scaled_dot_product_attention_math_legacy_positional_scale          |      0 |      1 |       0 |        1 |
@@ -634,9 +635,8 @@
 | tests/test_slogdet.py                                            | test_slogdet_identity                                                   |      0 |      1 |       0 |        1 |
 | tests/test_sparse_addmm_backward.py                              | test_sparse_addmm_backward_broadcast                                    |      0 |      1 |       0 |        1 |
 | tests/test_sparse_addmm_backward.py                              | test_sparse_addmm_backward_zero_scalars                                 |      0 |      1 |       0 |        1 |
-| tests/test_sparse_addmm_backward.py                              | test_sparse_addmm_backward_empty_pattern                                |      0 |      1 |       0 |        1 |
 | tests/test_sparse_addmm_backward.py                              | test_sparse_addmm_backward_inference_unchanged                          |      0 |      1 |       0 |        1 |
-| TOTAL                                                            |                                                                         |    446 |     65 |     125 |      636 |
+| TOTAL                                                            |                                                                         |    445 |     66 |     125 |      636 |
 |                       filepath                       |                          function                          | passed | skipped | SUBTOTAL |
 | ---------------------------------------------------- | ---------------------------------------------------------- | -----: | ------: | -------: |
 | tests/test_special_logsumexp.py                      | test_special_logsumexp                                     |      1 |       0 |        1 |

@@ -55,8 +55,8 @@
         </aside>
         <h2>
             <span class="text">861 statements &nbsp;</span>
-            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">120<span class="text"> run</span></button>
-            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">741<span class="text"> missing</span></button>
+            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">117<span class="text"> run</span></button>
+            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">744<span class="text"> missing</span></button>
             <button type="button" class="exc show_exc button_toggle_exc" value="exc" data-shortcut="x" title="Toggle lines excluded">0<span class="text"> excluded</span></button>
         </h2>
         <p class="text">
@@ -65,7 +65,7 @@
             <a id="nextFileLink" class="nav" href="z_9da6d0618c696fa0_flash_kernel_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.15.2">coverage.py v7.15.2</a>,
-            created at 2026-12-16 22:26 +0800
+            created at 2026-12-17 02:27 +0800
         </p>
         <aside class="hidden">
             <button type="button" class="button_next_chunk" data-shortcut="j"></button>
@@ -427,16 +427,16 @@
     <p class="pln"><span class="n"><a id="t345" href="#t345">345</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t346" href="#t346">346</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t347" href="#t347">347</a></span><span class="t"><span class="key">def</span> <span class="nam">_prune_dense_dkv_configs</span><span class="op">(</span><span class="nam">configs</span><span class="op">,</span> <span class="nam">named_args</span><span class="op">,</span> <span class="op">**</span><span class="nam">kwargs</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t348" href="#t348">348</a></span><span class="t">    <span class="key">if</span> <span class="nam">kwargs</span><span class="op">.</span><span class="nam">get</span><span class="op">(</span><span class="str">"S5000"</span><span class="op">,</span> <span class="key">False</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t348" href="#t348">348</a></span><span class="t">    <span class="key">if</span> <span class="nam">kwargs</span><span class="op">.</span><span class="nam">get</span><span class="op">(</span><span class="str">"S5000"</span><span class="op">,</span> <span class="key">False</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t349" href="#t349">349</a></span><span class="t">        <span class="com"># Multi-stage MUSA lowering can corrupt dK and dV on the S5000.</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis show_mis"><span class="n"><a id="t350" href="#t350">350</a></span><span class="t">        <span class="key">return</span> <span class="op">[</span><span class="nam">cfg</span> <span class="key">for</span> <span class="nam">cfg</span> <span class="key">in</span> <span class="nam">configs</span> <span class="key">if</span> <span class="nam">cfg</span><span class="op">.</span><span class="nam">num_stages</span> <span class="op">==</span> <span class="num">1</span><span class="op">]</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t351" href="#t351">351</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t352" href="#t352">352</a></span><span class="t">    <span class="nam">split_dv</span> <span class="op">=</span> <span class="op">(</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t353" href="#t353">353</a></span><span class="t">        <span class="nam">kwargs</span><span class="op">.</span><span class="nam">get</span><span class="op">(</span><span class="str">"DV_PRECISION"</span><span class="op">)</span> <span class="op">==</span> <span class="str">"split"</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t354" href="#t354">354</a></span><span class="t">        <span class="key">and</span> <span class="nam">device</span><span class="op">.</span><span class="nam">vendor_name</span> <span class="op">==</span> <span class="str">"metax"</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t355" href="#t355">355</a></span><span class="t">        <span class="key">and</span> <span class="nam">kwargs</span><span class="op">[</span><span class="str">"HEAD_DIM"</span><span class="op">]</span> <span class="op">==</span> <span class="num">128</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t356" href="#t356">356</a></span><span class="t">    <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t357" href="#t357">357</a></span><span class="t">    <span class="key">return</span> <span class="op">[</span><span class="nam">cfg</span> <span class="key">for</span> <span class="nam">cfg</span> <span class="key">in</span> <span class="nam">configs</span> <span class="key">if</span> <span class="nam">cfg</span> <span class="op">!=</span> <span class="nam">_SINGLE_STAGE_DENSE_CONFIG</span> <span class="key">or</span> <span class="nam">split_dv</span><span class="op">]</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t352" href="#t352">352</a></span><span class="t">    <span class="nam">split_dv</span> <span class="op">=</span> <span class="op">(</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t353" href="#t353">353</a></span><span class="t">        <span class="nam">kwargs</span><span class="op">.</span><span class="nam">get</span><span class="op">(</span><span class="str">"DV_PRECISION"</span><span class="op">)</span> <span class="op">==</span> <span class="str">"split"</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t354" href="#t354">354</a></span><span class="t">        <span class="key">and</span> <span class="nam">device</span><span class="op">.</span><span class="nam">vendor_name</span> <span class="op">==</span> <span class="str">"metax"</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t355" href="#t355">355</a></span><span class="t">        <span class="key">and</span> <span class="nam">kwargs</span><span class="op">[</span><span class="str">"HEAD_DIM"</span><span class="op">]</span> <span class="op">==</span> <span class="num">128</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t356" href="#t356">356</a></span><span class="t">    <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t357" href="#t357">357</a></span><span class="t">    <span class="key">return</span> <span class="op">[</span><span class="nam">cfg</span> <span class="key">for</span> <span class="nam">cfg</span> <span class="key">in</span> <span class="nam">configs</span> <span class="key">if</span> <span class="nam">cfg</span> <span class="op">!=</span> <span class="nam">_SINGLE_STAGE_DENSE_CONFIG</span> <span class="key">or</span> <span class="nam">split_dv</span><span class="op">]</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t358" href="#t358">358</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t359" href="#t359">359</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t360" href="#t360">360</a></span><span class="t"><span class="op">@</span><span class="nam">libtuner</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
@@ -2731,7 +2731,7 @@
             <a class="nav" href="z_9da6d0618c696fa0_flash_kernel_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.15.2">coverage.py v7.15.2</a>,
-            created at 2026-12-16 22:26 +0800
+            created at 2026-12-17 02:27 +0800
         </p>
     </div>
 </footer>
