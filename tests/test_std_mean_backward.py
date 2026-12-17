@@ -172,9 +172,7 @@ def test_std_mean_backward_complex(dtype, output, dim):
     expected = torch.autograd.grad(
         refs, ref_inp, tuple(utils.to_reference(g, True) for g in grads)
     )[0]
-    utils.gems_assert_close(
-        actual, expected.to(dtype=actual.dtype), dtype, atol=2e-5
-    )
+    utils.gems_assert_close(actual, expected.to(dtype=actual.dtype), dtype, atol=2e-5)
 
 
 @pytest.mark.std_mean_backward
