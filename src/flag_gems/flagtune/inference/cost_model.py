@@ -326,7 +326,16 @@ def run_proposer(
             config.pre_hook = getattr(tuner, "_flagtune_pre_hook", None)
         return config
 
-    adapter = make_bench_adapter(bench_fn, checked_config)
+    # A proposer may benchmark its shortlist before returning it. Reuse those
+    # samples for final selection without querying the persistent cache twice.
+    samples = {}
+
+    def bench_once(config):
+        if config not in samples:
+            samples[config] = bench_fn(config)
+        return samples[config]
+
+    adapter = make_bench_adapter(bench_once, checked_config)
     meta = {
         "op_id": model_identity.op_id,
         "variant": model_identity.variant,
@@ -342,7 +351,7 @@ def run_proposer(
     best_latency = float("inf")
     for result in result_dicts:
         config = checked_config(result)
-        latency = float(benchmark_config(bench_fn, config)[0])
+        latency = float(benchmark_config(bench_once, config)[0])
         timings[config] = latency
         if latency < best_latency:
             best_latency = latency

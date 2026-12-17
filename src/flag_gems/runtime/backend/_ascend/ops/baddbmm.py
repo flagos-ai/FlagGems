@@ -470,15 +470,12 @@ class BaddbmmFunction(torch.autograd.Function):
 
 
 def compute_bias_grad(d_output, beta, bias):
-    grad_bias = mul(d_output, beta)
-    if grad_bias.shape != bias.shape:
-        # Sum over broadcasted dimensions
-        while grad_bias.dim() > bias.dim():
-            grad_bias = grad_bias.sum(dim=0)
-        for i in range(bias.dim()):
-            if bias.shape[i] == 1 and grad_bias.shape[i] > 1:
-                grad_bias = grad_bias.sum(dim=i, keepdim=True)
-    return grad_bias.view(bias.shape)
+    if d_output.shape == bias.shape:
+        return mul(d_output, beta)
+    # Round only once after reducing all broadcast dimensions.
+    if d_output.dtype in (torch.float16, torch.bfloat16):
+        d_output = d_output.float()
+    return mul(d_output.sum_to_size(bias.shape), beta).to(bias.dtype)
 
 
 def compute_A_grad(d_output, B, alpha):
