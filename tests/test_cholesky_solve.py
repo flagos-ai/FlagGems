@@ -1036,8 +1036,12 @@ def test_cholesky_solve_forward_only_override_keeps_autograd(monkeypatch, grad_f
     rhs = torch.tensor([[2.0], [3.0]], device=flag_gems.device, requires_grad=True)
     factor = torch.eye(2, device=rhs.device, requires_grad=grad_factor)
     inputs = (rhs, factor) if grad_factor else (rhs,)
-    ref = torch.cholesky_solve(rhs, factor)
-    ref_grads = torch.autograd.grad(ref.sum(), inputs)
+
+    ref_rhs = utils.to_reference(rhs.detach()).requires_grad_(True)
+    ref_factor = utils.to_reference(factor.detach()).requires_grad_(grad_factor)
+    ref_inputs = (ref_rhs, ref_factor) if grad_factor else (ref_rhs,)
+    ref = _reference_cholesky_solve(ref_rhs, ref_factor)
+    ref_grads = torch.autograd.grad(ref.sum(), ref_inputs)
 
     monkeypatch.setattr(flag_gems, "cholesky_solve", cholesky_solve)
     with _registered_cholesky_solve():
