@@ -27,11 +27,15 @@
 消化额外 UB 占用。
 """
 
+import logging
+
 import torch
 import torch_npu  # noqa: F401
 import triton
 import triton.language as tl
 from triton.language.extra.cann import libdevice as _ld
+
+logger = logging.getLogger(__name__)
 
 _STREAM = {}
 _PLANS = {}
@@ -367,4 +371,5 @@ def _strict_rand(*shape, **kwargs):
 # FlagGems entry points
 # --------------------------------------------------------------------------- #
 def hardswish_out(*args, **kwargs):
+    logger.debug("GEMS_ASCEND HARDSWISH_OUT")
     return run(*args, **kwargs)

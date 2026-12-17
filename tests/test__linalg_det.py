@@ -159,7 +159,9 @@ def test_accuracy_linalg_det(shape, dtype):
         (2, 2, 4, 4),
     ],
 )
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
+)
 def test_accuracy_linalg_det_backward(shape, dtype):
     torch.manual_seed(20261119)
     n = shape[-1]
@@ -226,7 +228,9 @@ def test_accuracy_linalg_det_backward(shape, dtype):
 
 
 @pytest.mark.linalg_det_backward
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
+)
 def test_accuracy_linalg_det_backward_noncontiguous(dtype):
     torch.manual_seed(7)
     n = 6
@@ -250,7 +254,9 @@ def test_accuracy_linalg_det_backward_noncontiguous(dtype):
 
 
 @pytest.mark.linalg_det_backward
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
+)
 @pytest.mark.parametrize(
     "matrix, cofactors",
     [
@@ -282,7 +288,7 @@ def test_accuracy_linalg_det_backward_singular(dtype, matrix, cofactors):
         [identity, 0.75 * torch.tensor(cofactors, dtype=dtype, device=dev)]
     )
 
-    torch.testing.assert_close(got, expected, atol=1e-6, rtol=1e-6)
+    gems_assert_close(got, to_reference(expected, False), dtype, atol=1e-6)
 
 
 @pytest.mark.linalg_det_backward
@@ -317,7 +323,7 @@ def test_linalg_det_backward_128_special_cases(case):
     else:
         expected = torch.linalg.det(cpu) * torch.linalg.inv(cpu).t()
     atol = 1e-36 if case == "underflow" else 1e-6
-    torch.testing.assert_close(actual.cpu().double(), expected, atol=atol, rtol=1e-4)
+    gems_assert_close(actual.cpu().double(), expected, torch.float64, atol=atol)
 
     # Verify the exported LU really reconstructs P @ A after later pivot swaps.
     permuted = inp.detach().cpu().clone()
@@ -327,4 +333,4 @@ def test_linalg_det_backward_128_special_cases(case):
     lu_cpu = lu.cpu()
     lower = torch.tril(lu_cpu, diagonal=-1) + torch.eye(n)
     upper = torch.triu(lu_cpu)
-    torch.testing.assert_close(lower @ upper, permuted, atol=1e-5, rtol=1e-5)
+    gems_assert_close(lower @ upper, permuted, torch.float32, atol=1e-5)

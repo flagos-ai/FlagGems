@@ -573,7 +573,7 @@ def _launch_tile(tensors, out, outer, seg, element_size) -> bool:
 def _stack(
     tensors: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]], dim: int = 0
 ) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME _STACK")
+    logger.debug("GEMS_ENFLAME_GCU400 _STACK")
 
     if len(tensors) == 0:
         raise RuntimeError("stack expected a non-empty TensorList")

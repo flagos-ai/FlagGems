@@ -21,7 +21,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import device as runtime_device
-from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime import device as flag_gems_device, torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as tle
 
@@ -402,8 +402,14 @@ def _linalg_det(A):
         panel_kwargs = {"PANEL": 32, "BLOCK": 64, "num_warps": 4}
 
     grid = (batch_count,)
+    # Same Iluvatar constraint as ``linalg_det``: the global-memory LU
+    # kernels (panel/blocked) return inf/NaN for n > 64 on BI-V150, while the
+    # register-resident kernel is correct (verified n=65..256).
+    register_only = (
+        A.dtype == torch.float32 and runtime_device.vendor_name == "iluvatar"
+    )
     with torch_device_fn.device(A.device):
-        if A.dtype == torch.float32 and n <= _DET_BLOCK_MAX:
+        if A.dtype == torch.float32 and (n <= _DET_BLOCK_MAX or register_only):
             block_n = max(16, triton.next_power_of_2(n))
             num_warps = min(8, max(1, (block_n * block_n * 4) // 4096))
             _det_register_kernel[grid](
@@ -656,7 +662,7 @@ class _LinalgDetFunction(torch.autograd.Function):
         # below takes its plain (non-recursive) implementation path.
         result, LU, pivots = _linalg_det(A)
         ctx.use_lu_128 = (
-            A.ndim == 2 and A.shape == (128, 128) and A.dtype == torch.float32
+            A.ndim == 2 and A.shape == (128, 128) and A.dtype == torch.float32 and flag_gems_device.support_fp64
         )
         if ctx.use_lu_128:
             ctx.save_for_backward(A, result, LU, pivots)
