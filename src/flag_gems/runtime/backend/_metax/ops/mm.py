@@ -1319,7 +1319,7 @@ def _launch_mm_gemm(a, b, out, tuned, split_k):
 
 
 def mm(a, b, *, out=None):
-    logger.debug("GEMS METAX MM")
+    logger.debug("GEMS_METAX MM")
     assert a.shape[1] == b.shape[0], "incompatible dimensions"
     m, k = a.shape
     n = b.shape[1]

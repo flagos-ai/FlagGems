@@ -72,7 +72,7 @@ jobs:
       - name: Install FlagGems and test dependencies
         shell: bash
         # Keep the image's torch/triton; the base and [test] extras do not pin them.
-        run: pip install -e ".[test]"
+        run: pip install -e ".[test,example]"
 
       - shell: bash
         env:
