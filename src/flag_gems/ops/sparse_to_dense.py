@@ -12,11 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -62,6 +66,7 @@ def _copy_coo_accumulator(src, dst, count, BLOCK: tl.constexpr):
 
 def sparse_to_dense(self, dtype=None, masked_grad=None):
     """Densify a sparse COO tensor, accumulating duplicate coordinates."""
+    logger.debug("GEMS SPARSE_TO_DENSE")
     if dtype is not None:
         raise RuntimeError("dtype argument is not supported by sparse_to_dense")
     if self.layout != torch.sparse_coo:
