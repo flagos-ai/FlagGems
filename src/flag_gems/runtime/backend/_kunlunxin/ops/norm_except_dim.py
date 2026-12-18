@@ -136,6 +136,32 @@ def norm_except_dim(v, pow=2, dim=0):
         acc = torch.zeros(out_shape, device=v.device, dtype=v.dtype)
         return acc.reshape(()) if full_norm else acc
 
+    # pow == 2 is a plain L2 reduction over the kept-out dims, so hand it to
+    # vector_norm: a kept dim 0 over a contiguous input becomes the trailing-dim
+    # row-reduce, and the full-tensor (dim == -1) case becomes the flat L2.
+    # Everything else (pow != 2, rank 1, float64) keeps the fused kernel below.
+    if float(pow) == 2.0 and v.dtype in (
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+    ):
+        from .vector_norm import _TLE_FLAT_SINGLE_MAX, _l2_flat, vector_norm
+
+        if full_norm:
+            # Small whole-tensor norms stay on the pure pointer kernel: the
+            # TLE single-program flat path uses a one-lane row tile, which is
+            # not usable on every runtime revision. `_l2_flat` is the same
+            # legacy fallback vector_norm itself uses.
+            if numel <= _TLE_FLAT_SINGLE_MAX:
+                out = torch.empty(1, device=v.device, dtype=v.dtype)
+                _l2_flat(v.reshape(-1), out)
+                return out.reshape(())
+            out = vector_norm(v, 2, dim=None, keepdim=False)
+            return out.reshape(())
+        red = [k for k in range(ndim) if k != d]
+        if red:
+            return vector_norm(v, 2, dim=red, keepdim=True)
+
     # Reduction tile: next power of two of the inner block, clamped to keep
     # the register file small (16 lanes is the minimum useful vector).
     BLOCK = min(1024, max(16, 1 << (max(1, inner) - 1).bit_length()))
