@@ -2791,8 +2791,26 @@ _FULL_CONFIG = (
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("rsqrt_", rsqrt_),
-    ("rsub.Scalar", rsub_scalar),
-    ("rsub.Tensor", rsub_tensor),
+    (
+        "rsub.Scalar",
+        rsub_scalar,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if rsub_scalar is _ops.rsub_scalar
+            else ()
+        ),
+    ),
+    (
+        "rsub.Tensor",
+        rsub_tensor,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if rsub_tensor is _ops.rsub_tensor
+            else ()
+        ),
+    ),
     ("scalar_tensor", scalar_tensor),
     ("scatter.reduce", scatter),
     ("scatter.src", scatter),
