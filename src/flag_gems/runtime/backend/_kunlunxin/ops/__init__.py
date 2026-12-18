@@ -906,6 +906,8 @@ from .pow import (
 )
 from .prelu import prelu
 from .prod import prod, prod_dim
+from .put import put, put_out  # noqa: F401
+from .put_ import put_  # noqa: F401
 from .quantile import quantile
 from .quantized_lstm import quantized_lstm
 from .quantized_max_pool3d import quantized_max_pool3d, quantized_max_pool3d_out
@@ -2136,6 +2138,9 @@ __all__ = [
     "prelu",
     "prod",
     "prod_dim",
+    "put",
+    "put_",
+    "put_out",
     "quantile",
     "quantized_lstm",
     "quantized_max_pool3d",
