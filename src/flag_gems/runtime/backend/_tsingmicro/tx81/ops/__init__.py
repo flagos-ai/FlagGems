@@ -32,7 +32,10 @@ from .arctan_ import arctan, arctan_
 from .argmax import argmax
 from .argmin import argmin
 from .as_strided_copy import as_strided_copy, as_strided_copy_out
-from .asin import asin, asin_
+
+# asin_backward is specialised as well: the shared implementation's
+# tl_extra_shim.mul_rn extern cannot be bufferized by the txda compiler.
+from .asin import asin, asin_, asin_backward
 from .asinh import asinh, asinh_out
 from .atan import atan, atan_
 from .atan2 import atan2, atan2_out
@@ -103,8 +106,8 @@ from .eq import eq, eq_scalar, equal
 from .erf import erf, erf_
 from .erfinv_ import erfinv, erfinv_
 from .exp import exp, exp_, exp_out
-from .expand_copy import expand_copy
 from .exp2 import exp2, exp2_
+from .expand_copy import expand_copy
 from .expm1 import expm1, expm1_, expm1_out
 from .exponential_ import exponential_
 from .fill import (
@@ -313,6 +316,7 @@ __all__ = [
     "as_strided_copy_out",
     "asin",
     "asin_",
+    "asin_backward",
     "asinh",
     "asinh_out",
     "atan",
@@ -393,11 +397,11 @@ __all__ = [
     "erfinv",
     "erfinv_",
     "exp",
-    "expand_copy",
     "exp2",
     "exp2_",
     "exp_",
     "exp_out",
+    "expand_copy",
     "expm1",
     "expm1_",
     "expm1_out",
@@ -476,10 +480,10 @@ __all__ = [
     "log_normal_",
     "log_sigmoid",
     "logaddexp",
-    "logaddexp_backward",
     "logaddexp2",
     "logaddexp2_backward",
     "logaddexp2_out",
+    "logaddexp_backward",
     "logaddexp_out",
     "logical_and",
     "logical_and_",
