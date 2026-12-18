@@ -166,22 +166,11 @@ def test_sparse_sampled_addmm_out(monkeypatch):
 
 
 def sampled_addmm_backward_input_fn(shape, dtype, device):
-    # sparse_sampled_addmm requires the CSR input to share mat1/mat2's batch
-    # dimensions; use the last two entries as the sparse matrix size and make
-    # the sparse operand batched to match. Also skip fp16/bf16: the native
-    # sampled_addmm baseline is not implemented for Half (it would only print
-    # a BASELINE FAILED warning, but the forward itself stays on fp32 there).
-    if dtype in (torch.float16, torch.bfloat16):
-        pytest.skip("native sampled_addmm baseline is not implemented for Half")
-    m, n = shape[-2], shape[-1]
-    batch = shape[:-2]
-    dense = torch.eye(m, n, dtype=dtype, device=device)
-    if batch:
-        dense = dense.expand(*batch, m, n).contiguous()
-    s = dense.to_sparse_csr()
-    s.requires_grad_()
-    mat1 = torch.randn((*batch, m, n), dtype=dtype, device=device, requires_grad=True)
-    mat2 = torch.randn((*batch, n, n), dtype=dtype, device=device, requires_grad=True)
+    m, n = shape
+    k = min(m, n)
+    s = torch.eye(m, n, dtype=dtype, device=device).to_sparse_csr()
+    mat1 = torch.randn((m, k), dtype=dtype, device=device)
+    mat2 = torch.randn((k, n), dtype=dtype, device=device)
     yield s, mat1, mat2
 
 
@@ -193,12 +182,13 @@ def test_sparse_sampled_addmm_backward():
     def gems_op(s, mat1, mat2):
         return flag_gems.sparse_sampled_addmm(s, mat1, mat2).to_dense()
 
-    bench = base.GenericBenchmark(
+    # Native sampled_addmm backward requires matrices and does not support Half.
+    bench = base.GenericBenchmark2DOnly(
         input_fn=sampled_addmm_backward_input_fn,
         op_name="sparse_sampled_addmm_backward",
         torch_op=torch_op,
         gems_op=gems_op,
-        dtypes=consts.FLOAT_DTYPES,
+        dtypes=[torch.float32],
         is_backward=True,
     )
     bench.run()
