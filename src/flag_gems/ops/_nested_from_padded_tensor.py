@@ -192,9 +192,10 @@ def _nested_from_padded_tensor_backward_kernel(
 
     Inverse of the forward packing kernel: ``grad_padded`` is viewed as
     ``[B, IB, T, IN]`` and one program handles a single ``(b, ib)`` pair for one
-    tile of the ``T * IN`` dense span. Elements whose ragged index is beyond the
-    component length are written as zeros, matching ATen's
-    ``grad.to_padded_tensor(0.0, padded.sizes())``.
+    tile of the ``T * IN`` dense span. ``grad_padded`` is zero-initialised by
+    the caller, so this kernel only copies the real (non-padding) prefix of
+    each component; the padding lanes are left at the zero fill, matching
+    ATen's ``grad.to_padded_tensor(0.0, padded.sizes())``.
     """
     tile = tle.program_id(axis=0)
     pid = tle.program_id(axis=1)
@@ -207,13 +208,16 @@ def _nested_from_padded_tensor_backward_kernel(
     length = end - start
 
     idx = tile.to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE).to(tl.int64)
-    mask = idx < TOTAL
-    in_range = idx < length * IN
+    # One predicate for both the load and the store. Do not conjoin predicates
+    # (``idx < TOTAL & idx < length * IN``): this Triton XPU backend drops the
+    # second comparison from a conjoined load mask, which reads neighbouring
+    # components (and out of bounds for the last one) instead of zero fill.
+    real = idx < length * IN
 
     src = (ib * S + start) * IN + idx
     dst = pid.to(tl.int64) * TOTAL + idx
-    value = tl.load(grad_values + src, mask=mask & in_range, other=0.0)
-    tl.store(grad_padded + dst, value, mask=mask)
+    value = tl.load(grad_values + src, mask=real)
+    tl.store(grad_padded + dst, value, mask=real)
 
 
 # ``(padded_shape, ragged_idx) -> (shape, IB, IN, TOTAL, BLOCK_SIZE, grid,
@@ -261,9 +265,10 @@ def _launch_plan(padded_shape, ragged_idx):
         IN *= d
 
     total = T * IN
-    # A 2048-element tile saturates bandwidth for narrow rows while 4096 avoids
-    # extra tile scheduling once the dense span is wide.
-    block_size = 4096 if total >= 8192 else 2048
+    # One program covers the whole dense row when it fits; wider tiles keep the
+    # number of masked lanes per CTA low for the big shapes. 8192 measured best
+    # for wide rows (2 CTAs per component) and 4096 for the narrow ones.
+    block_size = 8192 if total >= 8192 else 4096
     nb = padded_shape[0] * IB
     # Axis 0 is scheduled first, so the tile index goes there: consecutive CTAs
     # then cover consecutive bytes of ``grad_padded`` instead of 16 KB chunks
@@ -348,7 +353,11 @@ def _nested_from_padded_tensor_backward(grad_values, offsets, padded_shape, ragg
         ragged_idx += len(padded_shape)
     plan = _launch_plan(padded_shape, ragged_idx)
 
-    grad_padded = torch.empty(
+    # Zero-initialise the dense gradient: the copy kernel below writes only the
+    # real (non-padding) prefix of every component, so the padding positions
+    # keep ATen's exact zero fill. A plain ``torch.empty`` plus masked zero
+    # stores was slower than this fill plus an unmasked-prefix copy on XPU.
+    grad_padded = torch.zeros(
         padded_shape, dtype=grad_values.dtype, device=grad_values.device
     )
     if not plan[6]:
