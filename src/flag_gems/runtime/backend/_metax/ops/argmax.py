@@ -92,9 +92,9 @@ def argmax_small_non_inner_kernel(
                 tl.where(n_offset[:, None] < N, n_offset[:, None], index_max),
                 (TILE_N, TILE_K),
             ).to(tl.int32)
-            local_value, local_index = tl.reduce((values, indices), 0, argmax_pair)
+            tile_value, tile_index = tl.reduce((values, indices), 0, argmax_pair)
             max_values, max_indices = argmax_pair(
-                max_values, max_indices, local_value, start_n + local_index
+                max_values, max_indices, tile_value, tile_index
             )
         tl.store(out + pid_m * K + k_offset, max_indices, mask=k_mask)
 

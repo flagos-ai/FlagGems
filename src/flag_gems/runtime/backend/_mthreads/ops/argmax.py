@@ -30,8 +30,6 @@ logger = logging.getLogger(__name__)
 
 _SUPPORTED_DTYPES = (torch.float16, torch.float32, torch.bfloat16)
 _FP32_MAX = tl.constexpr(3.4028234663852886e38)
-_FP16_MAX = tl.constexpr(65504.0)
-_BF16_MAX = tl.constexpr(3.3895313892515355e38)
 
 
 def _flatten_dim(shape, dim):
@@ -177,12 +175,12 @@ def _argmax_block_native_kernel(
         mask = row_mask[:, None] & (n_offset[None, :] < N)
         inp_ptrs = base_ptr[:, None] + n_offset[None, :] * STRIDE_REDUCE
         inp_vals = tl.load(inp_ptrs, mask=mask, other=min_value)
-        if dtype is tl.float16:
-            finite_max = tl.full((), _FP16_MAX, tl.float16)
-        else:
-            finite_max = tl.full((), _BF16_MAX, tl.bfloat16)
-        inp_vals = tl.where(inp_vals == float("inf"), finite_max, inp_vals)
-        inp_vals = tl.where(inp_vals != inp_vals, float("inf"), inp_vals)
+        if dtype is tl.float16 or dtype is tl.bfloat16:
+            inp_vals = inp_vals.to(tl.float32)
+            # All half-precision finite values are below fp32 max. Encode +inf
+            # below NaN so a single max reduction preserves first-NaN ordering.
+            inp_vals = tl.where(inp_vals == float("inf"), _FP32_MAX, inp_vals)
+            inp_vals = tl.where(inp_vals != inp_vals, float("inf"), inp_vals)
         local_max, local_argmax = tl.max(
             inp_vals,
             axis=1,
