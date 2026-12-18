@@ -133,9 +133,13 @@ def blackman_window(
     # occupancy and register pressure for this elementwise window fill.
     BLOCK_SIZE = 1024
     num_blocks = triton.cdiv(window_length, BLOCK_SIZE)
-    # Backends cap the program count (65535 on Ascend); the kernel walks the
-    # blocks grid-stride, so long windows need only the capped launcher grid.
-    grid = (min(num_blocks, 65535),)
+    grid = (num_blocks,)
+    if runtime.device.vendor_name == "ascend":
+        # Ascend maps the grid onto coreDim; cap the launch at the device's
+        # vector core count and let the kernel walk the blocks grid-stride.
+        device_index = out.device.index if out.device.index is not None else 0
+        props = triton.runtime.driver.active.utils.get_device_properties(device_index)
+        grid = (min(num_blocks, int(props["num_vectorcore"])),)
     blackman_window_kernel[grid](
         out,
         window_length,
