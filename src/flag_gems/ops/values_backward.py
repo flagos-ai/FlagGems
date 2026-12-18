@@ -40,7 +40,8 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.flip import copy_func
-from flag_gems.ops.neg import neg_
+from flag_gems.ops.neg import neg_, neg_func
+from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
 
@@ -107,18 +108,18 @@ def _copy_to_contiguous(src: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(src, memory_format=torch.contiguous_format)
     if n_elem == 0:
         return out
+    # Triton reads physical storage. view_as_real preserves the negative bit,
+    # so a single negating copy handles both real and complex gradients.
+    if src.is_neg():
+        neg_func(src, out0=out)
+        return out
     if not src.is_contiguous():
         copy_func(src, out0=out)
         return out
 
-    if n_elem <= 2048:
-        # Small buffers: the launch is latency-bound, so a 1024-wide tile with
-        # 4 warps beats a grid that is mostly idle at 2048.
-        BLOCK = 1024
-        grid = (triton.cdiv(n_elem, BLOCK),)
-        _copy_flat_kernel[grid](src, out, n_elem, BLOCK=BLOCK, num_warps=4)
-        return out
-    BLOCK = 2048
-    grid = (triton.cdiv(n_elem, BLOCK),)
-    _copy_flat_kernel[grid](src, out, n_elem, BLOCK=BLOCK, num_warps=8)
+    # Small buffers are latency-bound and benefit from a narrower tile.
+    block, num_warps = (1024, 4) if n_elem <= 2048 else (2048, 8)
+    grid = (triton.cdiv(n_elem, block),)
+    with torch_device_fn.device(src.device):
+        _copy_flat_kernel[grid](src, out, n_elem, BLOCK=block, num_warps=num_warps)
     return out

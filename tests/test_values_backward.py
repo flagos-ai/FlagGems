@@ -162,6 +162,47 @@ def test_values_backward_end_to_end(shape, k, dtype):
     utils.gems_assert_equal(res_grad, ref_grad)
 
 
+@pytest.mark.values_coo
+@pytest.mark.values_backward
+@pytest.mark.skipif(
+    not utils.complex_is_supported, reason="requires complex operations"
+)
+@pytest.mark.parametrize("nnz", [1, 2])
+def test_values_backward_lazy_negative(request, nnz):
+    # The imaginary gradient has stride 2, which is contiguous only for nnz=1.
+    def backward(dense, *, check_bridge=False):
+        sparse = dense.to_sparse().detach().requires_grad_()
+        v = sparse.values()
+        if check_bridge:
+            assert "ValuesFunction" in type(v.grad_fn).__name__
+        loss = (torch.complex(torch.ones_like(v), v).conj() - 1j).abs().square().mean()
+        return torch.autograd.grad(loss, sparse)[0].to_dense()
+
+    dense = torch.ones(nnz, device=flag_gems.device)
+    expected = backward(utils.to_reference(dense))
+    request.getfixturevalue("values_autograd")
+    utils.gems_assert_equal(backward(dense, check_bridge=True), expected)
+
+
+@pytest.mark.values_backward
+@pytest.mark.parametrize("dtype", COMPLEX_DTYPES)
+@pytest.mark.parametrize("conjugate", [False, True])
+@pytest.mark.parametrize("step", [1, 2])
+def test_values_backward_complex_negative_view(dtype, conjugate, step):
+    values = torch.randn(3, dtype=dtype, device=flag_gems.device)
+    sparse = _sorted_sparse((3,), 3, values.device, values)
+    base = torch.randn(3 * step, dtype=dtype, device=values.device)[::step]
+    grad = torch._neg_view(base)
+    if conjugate:
+        grad = grad.conj()
+    assert grad.is_neg() and grad.is_conj() == conjugate
+    expected = grad.clone()
+    result = flag_gems.values_backward(grad, sparse).values()
+    assert result.is_contiguous()
+    utils.gems_assert_equal(result, utils.to_reference(expected))
+    utils.gems_assert_equal(grad, utils.to_reference(expected))
+
+
 @pytest.mark.values_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_values_backward_bridge_wired(values_autograd, dtype):
