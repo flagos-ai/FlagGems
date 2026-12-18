@@ -407,17 +407,6 @@ for marker in "${OPS_MARKERS[@]}"; do
 done
 
 for item in "${KERNEL_CHECK_EXTRAS[@]}"; do
-  # The NVIDIA FP8 MM implementation is Hopper-only. On A100 the benchmark
-  # skips, leaving --kernel-check with no launch to inspect.
-  if [[ "$item" == "benchmark/test_mm_w8a8_fp8.py" ]] && python3 -c '
-import torch
-is_sm80 = torch.version.cuda is not None and torch.cuda.get_device_capability() == (8, 0)
-raise SystemExit(not is_sm80)
-'; then
-    echo "Skipping kernel-check for ${item} (SM80 lacks FP8 MM)"
-    continue
-  fi
-
   skip_kernel_check=0
   for skip_test in "${NO_KERNEL_CHECK_TESTS[@]}"; do
     if [[ "$item" == "$skip_test" ]]; then
