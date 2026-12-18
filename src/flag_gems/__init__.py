@@ -3107,14 +3107,11 @@ _FULL_CONFIG = (
         ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("triangular_solve.X", triangular_solve_out),
-    # Autograd fallthrough: ``aten::tril`` has no standalone ``tril_backward``
-    # schema, so the gradient is owned by ``TrilFunction`` in
-    # ``flag_gems.ops.tril``. Without the fallthrough the Autograd key wins over
-    # the device key and ``torch.tril(...).backward()`` re-enters ATen's
-    # ``TrilBackward0`` instead of the Triton ``tril_backward`` kernel.
+    # Bind the implementation that owns TrilFunction so the registrar can
+    # drop its fallthrough when a forward-only backend replaces it.
     (
         "tril",
-        tril,
+        _ops.tril,
         None,
         ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),

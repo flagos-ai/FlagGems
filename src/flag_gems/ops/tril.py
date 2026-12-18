@@ -873,6 +873,9 @@ def tril(input: torch.Tensor, diagonal: int = 0):
     return _tril_impl(input, diagonal)
 
 
+tril.attaches_autograd = True
+
+
 def tril_(input: torch.Tensor, diagonal: int = 0):
     logger.debug("GEMS TRIL_")
     _check_input(input)

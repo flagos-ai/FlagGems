@@ -109,16 +109,33 @@ def test_tril_backward_rejects_low_rank(shape):
 
 
 @pytest.mark.tril_backward
-def test_tril_backward_wired_into_autograd():
-    """``torch.tril(...).backward()`` must reach the FlagGems Triton kernel.
+def test_tril_backward_forward_only_override(monkeypatch):
+    forward = flag_gems.tril
+    calls = []
 
-    ``aten::tril`` has no ``tril_backward`` schema, so the only way the new
-    kernel can run for a real user call is through the autograd fallthrough
-    registration plus the ``TrilFunction`` wrapper in ``flag_gems.ops.tril``.
-    Two forms of proof are asserted: the ``grad_fn`` name (which is
-    ``TrilBackward0`` when the wiring is missing) and a launch counter on the
-    Triton kernel itself.
-    """
+    def forward_only(input, diagonal=0):
+        calls.append(diagonal)
+        return forward(input.detach(), diagonal)
+
+    x = torch.randn((4, 6), device=flag_gems.device, requires_grad=True)
+    expected = torch.tril(torch.ones_like(utils.to_reference(x)), diagonal=1)
+    monkeypatch.setattr(flag_gems, "tril", forward_only)
+    monkeypatch.setattr(flag_gems, "current_work_registrar", None)
+    lib = torch.library.Library("aten", "IMPL")
+    try:
+        flag_gems.only_enable(lib=lib, include=["tril"])
+        out = torch.tril(x, diagonal=1)
+        assert calls == [1]
+        out.sum().backward()
+    finally:
+        lib._destroy()
+
+    utils.gems_assert_equal(x.grad, expected)
+
+
+@pytest.mark.tril_backward
+def test_tril_backward_wired_into_autograd():
+    """All backends must differentiate tril. The generic path uses TrilFunction."""
     tb = sys.modules["flag_gems.ops.tril_backward"]
     launches = []
 
@@ -133,9 +150,6 @@ def test_tril_backward_wired_into_autograd():
 
     x = torch.randn((32, 48), dtype=torch.float32, device=flag_gems.device)
     grad = torch.randn_like(x)
-    # The reference has to be taken *before* ``only_enable``: that call
-    # registers the kernel for the CPU key as well, so a CPU ``torch.tril``
-    # inside the block would no longer have an autograd formula.
     ref_x = utils.to_reference(x.detach().clone()).requires_grad_()
     (ref_dx,) = torch.autograd.grad(
         torch.tril(ref_x, 1), (ref_x,), (utils.to_reference(grad),)
@@ -149,16 +163,16 @@ def test_tril_backward_wired_into_autograd():
             flag_gems.only_enable(lib=lib, include=["tril"])
             inp = x.clone().requires_grad_()
             out = torch.tril(inp, 1)
-            assert type(out.grad_fn).__name__ == "TrilFunctionBackward", type(
-                out.grad_fn
-            ).__name__
+            if flag_gems.tril is flag_gems.ops.tril:
+                assert type(out.grad_fn).__name__ == "TrilFunctionBackward"
             (dx,) = torch.autograd.grad(out, (inp,), (grad,))
         finally:
             lib._destroy()
     finally:
         tb._tril_backward_kernel = real
 
-    assert launches, "tril_backward Triton kernel was never launched"
+    if flag_gems.tril is flag_gems.ops.tril:
+        assert launches, "tril_backward Triton kernel was never launched"
     assert dx.dtype == torch.float32
     assert dx.shape == x.shape
     assert dx.device == x.device
@@ -201,7 +215,8 @@ def test_tril_backward_wired_into_autograd_diagonal(diagonal):
     finally:
         tb._tril_backward_kernel = real
 
-    assert launches, "tril_backward Triton kernel was never launched"
+    if flag_gems.tril is flag_gems.ops.tril:
+        assert launches, "tril_backward Triton kernel was never launched"
     utils.gems_assert_close(dx, ref_dx, torch.float32)
 
 
