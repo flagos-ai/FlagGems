@@ -50,6 +50,7 @@ from .alpha_dropout_ import alpha_dropout_
 from .amax import amax
 from .amin import amin
 from .amin_ import amin_
+from .aminmax import _aminmax, _aminmax_out, aminmax
 from .angle import angle
 from .any import any, any_dim, any_dims
 from .arange import arange, arange_start
@@ -582,6 +583,8 @@ __all__ = [
     "__ilshift__",
     "_adaptive_avg_pool3d_backward",
     "_add_relu",
+    "_aminmax",
+    "_aminmax_out",
     "_conj_copy",
     "_conj_copy_out",
     "_dyn_quant_matmul_4bit",
@@ -634,6 +637,7 @@ __all__ = [
     "amax",
     "amin",
     "amin_",
+    "aminmax",
     "angle",
     "any",
     "any_dim",
