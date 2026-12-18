@@ -232,6 +232,21 @@ fi
 # Clear existing coverage data if any
 coverage erase
 
+# Bound every test phase using the same configurable timeout.
+# Preserve pytest's exit status and terminate hung subprocesses after a grace period.
+run_test_with_timeout() {
+  local label="$1"; shift
+  local timeout_s="${TEST_BATCH_TIMEOUT:-3600}"
+  PYTHONUNBUFFERED=1 timeout --kill-after=30s "$timeout_s" "$@"
+  local rc=$?
+  if [[ $rc -eq 124 ]]; then
+    echo "::error::${label} timed out after ${timeout_s}s" >&2
+  elif [[ $rc -eq 137 ]]; then
+    echo "::error::${label} was killed (possibly after timeout)" >&2
+  fi
+  return "$rc"
+}
+
 # Run a batch of test files inside a single pytest process. Batching amortizes
 # the per-process startup cost of importing flag_gems (hundreds of submodules,
 # ~125s on the CI runner) across many files, cutting process startups from
@@ -251,7 +266,6 @@ run_batch() {
   local label="$1"; shift
   local report_file="$1"; shift
   local flags="$1"; shift
-  local timeout_s="${TEST_BATCH_TIMEOUT:-3600}"
   local extra_flags=""
   if [[ "$report_file" != "-" ]]; then
     extra_flags="--md-report-output=${report_file}"
@@ -259,12 +273,13 @@ run_batch() {
   fi
   echo "Running ${label} for batch of $# files:"
   printf '  %s\n' "$@"
-  timeout "$timeout_s" coverage run -m pytest -s $flags $extra_flags "$@"
+  run_test_with_timeout "${label} batch" coverage run -m pytest -s $flags $extra_flags "$@"
   local rc=$?
   if [[ $rc -ne 0 ]]; then
     if [[ $rc -eq 124 ]]; then
-      echo "::error::${label} batch timed out after ${timeout_s}s"
       FAILURES+=("${label} batch (timeout, $# files): $*")
+    elif [[ $rc -eq 137 ]]; then
+      FAILURES+=("${label} batch (killed, $# files): $*")
     else
       FAILURES+=("${label} batch ($# files): $*")
     fi
@@ -342,8 +357,9 @@ if [[ ${#OPS_MARKERS[@]} -gt 0 ]]; then
     # shadow the repository's tools namespace package, even on PYTHONPATH.
     marker_plugin_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
     PYTHONPATH="${marker_plugin_dir}${PYTHONPATH:+:${PYTHONPATH}}" \
-      coverage run -m pytest -p ci_checks.pytest_required_tests \
-        "${REQUIRED_MARKER_ARGS[@]}" -s ${EXTRA_OPTS} tests/ -m "${MARKER_EXPR}" \
+      run_test_with_timeout "operator markers: ${MARKER_EXPR}" \
+        coverage run -m pytest -p ci_checks.pytest_required_tests \
+        "${REQUIRED_MARKER_ARGS[@]}" -s -v ${EXTRA_OPTS} tests/ -m "${MARKER_EXPR}" \
         2>&1 | tee "${marker_log}"
     rc=${PIPESTATUS[0]}
     if [[ $rc -eq 0 ]]; then
@@ -363,7 +379,8 @@ fi
 if ! $FULL_RUN; then
   for item in "${TEST_CASES_CPU[@]}"; do
     echo "Running quick-cpu mode unit tests for ${item}"
-    if ! coverage run -m pytest -s ${EXTRA_OPTS} ${item} --ref=cpu --quick; then
+    if ! run_test_with_timeout "${item} (quick-cpu)" \
+        coverage run -m pytest -s -v ${EXTRA_OPTS} "${item}" --ref=cpu --quick; then
       if $FAIL_FAST; then exit 1; fi
       FAILURES+=("${item} (quick-cpu)")
     fi
@@ -374,7 +391,8 @@ fi
 for item in "${PERF_TEST_CASES[@]}"; do
   echo "Running benchmark tests for ${item}"
   echo "pytest -s ${item} --level core --record log"
-  if ! pytest -s ${item} --level core --record log; then
+  if ! run_test_with_timeout "${item} (benchmark)" \
+      pytest -s -v "${item}" --level core --record log; then
     if $FAIL_FAST; then exit 1; fi
     FAILURES+=("${item} (benchmark)")
   fi
@@ -421,7 +439,8 @@ for item in "${KERNEL_CHECK_EXTRAS[@]}"; do
   fi
 
   echo "Running kernel-check for ${item} (derived from changed operator)"
-  if ! pytest -s ${item} --kernel-check; then
+  if ! run_test_with_timeout "${item} (kernel-check)" \
+      pytest -s -v "${item}" --kernel-check; then
     if $FAIL_FAST; then exit 1; fi
     FAILURES+=("${item} (kernel-check)")
   fi
