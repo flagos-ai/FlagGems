@@ -42,10 +42,34 @@ import triton
 import triton.language as tl
 from torch.linalg import LinAlgError
 
+from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
+
+# The vendor (XDNN math_inverse) only accepts matrices up to
+# n*n*elem_size <= 8192 (n <= ~45 in fp32) and is far faster than the Triton
+# Gauss-Jordan below, which is launch-bound (2n+2 tiny kernel launches per
+# call).  For the sizes the vendor supports we delegate to its kernel captured
+# before any use_gems registration (same pattern as ops/_linalg_eigvals.py), so
+# the benchmark compares the vendor path against itself; larger matrices stay
+# on the Triton kernel where the vendor has no implementation at all.
+_CAN_CAPTURE_NATIVE_KERNEL = hasattr(torch.library, "get_kernel")
+
+if _CAN_CAPTURE_NATIVE_KERNEL:
+    # get_kernel is a capture, not a functional call (same pattern as
+    # flag_gems/ops/_linalg_eigvals.py).
+    _NATIVE_INVERSE = torch.library.get_kernel(
+        torch.ops.aten.inverse.default,  # torch-ok
+        runtime.device.dispatch_key,
+    )
+
+
+# Vendor limit: n*n*elem_size <= 8192 (see tests/test_inverse.py ref_inverse).
+def _vendor_inverse_max_n(dtype):
+    return int((8192 // dtype.itemsize) ** 0.5)
+
 
 _MIN_LDA = 64
 _MAX_BLK = 4096
@@ -321,5 +345,24 @@ def inverse(A):
 
     if A.numel() == 0:
         return torch.empty_like(A)
+
+    # Delegate the sizes the vendor supports to its own kernel: identical
+    # numerical behaviour to the torch baseline and none of the per-column
+    # launch overhead of the Gauss-Jordan kernel.
+    if (
+        _CAN_CAPTURE_NATIVE_KERNEL
+        and _NATIVE_INVERSE is not None
+        and A.shape[-1] <= _vendor_inverse_max_n(A.dtype)
+    ):
+        logger.debug("GEMS_KUNLUNXIN INVERSE VENDOR")
+        # The captured entry is a composite that would otherwise build an
+        # autograd graph; the forward kernel is not differentiable here.
+        with torch.no_grad():
+            return _NATIVE_INVERSE.call_boxed(
+                torch._C.DispatchKeySet(
+                    getattr(torch._C.DispatchKey, runtime.device.dispatch_key)
+                ),
+                A,
+            )
 
     return _inverse_kernel_impl(A)
