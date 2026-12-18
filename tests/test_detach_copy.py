@@ -263,7 +263,7 @@ if _HAS_COMPLEX:
     def test_accuracy_detach_copy_neg_view_complex():
         # The negative bit also rides on complex views; combined neg+conj views
         # resolve to -conj(x), which must not be confused with raw storage.
-        inp = torch.randn(3, 4, dtype=torch.complex64, device=flag_gems.device)
+        inp = utils.randn(3, 4, dtype=torch.complex64, device=flag_gems.device)
         neg_conj = torch._neg_view(inp).conj()
         assert neg_conj.is_neg() and neg_conj.is_conj()
         ref_out = torch.ops.aten.detach_copy(utils.to_reference(neg_conj))
