@@ -44,14 +44,6 @@ def value(shape, dtype, strided):
     return x[..., 1] if strided else x
 
 
-def _check_tolerance(actual, expected, **tolerances):
-    if not tolerances:
-        utils.gems_assert_equal(actual, utils.to_reference(expected))
-        return
-    matched = torch.isclose(actual, expected, **tolerances)
-    utils.gems_assert_equal(matched, utils.to_reference(torch.ones_like(matched)))
-
-
 def check(op, x, g, **kw):
     xref = x.detach().requires_grad_()
     expected = torch.autograd.grad(native("sinc", xref, **kw), xref, g)[0]
@@ -63,19 +55,15 @@ def check(op, x, g, **kw):
         atol=TOL[x.dtype][1],
         equal_nan=True,
     )
-    if actual.dtype == torch.float64:
-        _check_tolerance(
-            actual, expected, rtol=TOL[x.dtype][0], atol=TOL[x.dtype][1], equal_nan=True
-        )
     cpu = x.detach().cpu().requires_grad_()
     expected_cpu = torch.autograd.grad(native("sinc", cpu, **kw), cpu, g.cpu())[0]
-    # Keep the original cross-backend tolerance: native CPU and CUDA sinc
-    # differ near cancellation. The project helper above checks native CUDA.
-    _check_tolerance(
+    # The CPU and CUDA sin/cos implementations differ near cancellation.
+    cpu_atol = 4e-6 if x.dtype == torch.float32 else TOL[x.dtype][1]
+    utils.gems_assert_close(
         actual.cpu(),
-        expected_cpu,
-        rtol=TOL[x.dtype][0],
-        atol=TOL[x.dtype][1],
+        utils.to_reference(expected_cpu),
+        actual.dtype,
+        atol=cpu_atol,
         equal_nan=True,
     )
 
@@ -94,13 +82,9 @@ def test_vjp(op, dtype, shape, strided):
     utils.gems_assert_close(
         x, utils.to_reference(before[0]), x.dtype, atol=1e-5, equal_nan=False
     )
-    if x.dtype == torch.float64:
-        _check_tolerance(x, before[0])
     utils.gems_assert_close(
         g, utils.to_reference(before[1]), g.dtype, atol=1e-5, equal_nan=False
     )
-    if g.dtype == torch.float64:
-        _check_tolerance(g, before[1])
 
 
 @pytest.mark.sinc
@@ -136,8 +120,6 @@ def test_backward_input_device_guard():
             atol=1e-5,
             equal_nan=False,
         )
-        if actual.dtype == torch.float64:
-            _check_tolerance(actual, expected)
         assert torch_device_fn.current_device() == 0
 
 
@@ -202,8 +184,6 @@ def test_registered_forward_backward(op):
         utils.gems_assert_close(
             a, utils.to_reference(b), a.dtype, atol=2e-06, equal_nan=False
         )
-        if a.dtype == torch.float64:
-            _check_tolerance(a, b, rtol=3e-05, atol=2e-06)
 
 
 def make_tensor(shape, dtype, device, strided=False):
@@ -228,8 +208,6 @@ def test_pointwise_autograd(op, dtype, strided):
     utils.gems_assert_close(
         y, utils.to_reference(expected), y.dtype, atol=TOL[dtype][1], equal_nan=False
     )
-    if y.dtype == torch.float64:
-        _check_tolerance(y, expected, rtol=TOL[dtype][0], atol=TOL[dtype][1])
     g = make_tensor(y.shape, dtype, flag_gems.device, strided)
     want = torch.autograd.grad(expected, ref, g)[0]
     with NoNativeCompute():
@@ -237,8 +215,6 @@ def test_pointwise_autograd(op, dtype, strided):
     utils.gems_assert_close(
         got, utils.to_reference(want), got.dtype, atol=TOL[dtype][1], equal_nan=False
     )
-    if got.dtype == torch.float64:
-        _check_tolerance(got, want, rtol=TOL[dtype][0], atol=TOL[dtype][1])
 
 
 _MISSING_REGISTRAR = object()

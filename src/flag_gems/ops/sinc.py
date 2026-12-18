@@ -213,7 +213,7 @@ def sinc_func(x):
     dtype: tl.constexpr = tl.float64 if x.dtype == tl.float64 else tl.float32
     px = math.pi * x.to(dtype)
     value = sin(px) if x.dtype == tl.float64 else tl.sin(px)
-    return tl.where(x == 0.0, 1.0, value / px)
+    return tl.where(x.to(dtype) == 0.0, 1.0, value / px)
 
 
 def sinc(A):
