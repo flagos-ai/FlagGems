@@ -22068,6 +22068,17 @@ ops:
   - Tensor
   stages:
   - alpha: '5.5'
+- id: sparse_mask_backward
+  description: Scatter sparse-mask gradients to dense inputs or the unique stored COO coordinates.
+  for:
+  - sparse_mask
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.6'
 - id: sparse_mask_projection
   description: 'Projects the stored entries of a sparse COO tensor onto the support
     of a boolean mask COO tensor; with accumulate_matches the values are multiplied
