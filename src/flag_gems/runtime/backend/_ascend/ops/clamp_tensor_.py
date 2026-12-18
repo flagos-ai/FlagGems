@@ -42,11 +42,15 @@ ascend toolchain produced uninitialised elements intermittently for the kernel
 shape that allocates a single bound buffer.
 """
 
+import logging
+
 import torch
 import torch_npu  # noqa: F401  (must be imported before triton in this runtime)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # kernel
@@ -94,6 +98,30 @@ def _clamp_tile_kernel(
     # though the operands were bf16/fp16.  Casting back is exact: the selected
     # element is always one of the original operands.
     tl.store(A + offsets, x.to(dtype))
+
+
+@triton.jit
+def _clamp_small_kernel(
+    A,
+    LO,
+    HI,
+    n,
+    BLOCK: tl.constexpr,
+    HAS_LO: tl.constexpr,
+    HAS_HI: tl.constexpr,
+):
+    """Masked fallback for tiny inputs, where TLE dsa.copy tiles of < 2 fail."""
+    offs = tl.arange(0, BLOCK)
+    mask = offs < n
+    dtype = A.dtype.element_ty
+    x = tl.load(A + offs, mask=mask)
+    if HAS_LO:
+        lo = tl.load(LO + offs, mask=mask)
+        x = tl.where(x < lo, lo, x)
+    if HAS_HI:
+        hi = tl.load(HI + offs, mask=mask)
+        x = tl.where(x > hi, hi, x)
+    tl.store(A + offs, x.to(dtype), mask=mask)
 
 
 # ---------------------------------------------------------------------------
@@ -149,6 +177,7 @@ def _pick_block(n, itemsize):
 
 def clamp_tensor_(A, mini=None, maxi=None, **kwargs):
     # tolerate torch's own keyword names (min= / max=) as well as mini= / maxi=
+    logger.debug("GEMS_ASCEND CLAMP_TENSOR_")
     if mini is None and "min" in kwargs:
         mini = kwargs.pop("min")
     if maxi is None and "max" in kwargs:
@@ -161,6 +190,21 @@ def clamp_tensor_(A, mini=None, maxi=None, **kwargs):
     has_hi = maxi is not None
     lo = _flat_bound(_as_tensor(mini, A), A) if has_lo else A
     hi = _flat_bound(_as_tensor(maxi, A), A) if has_hi else A
+
+    if n < 1024:
+        # TLE dsa.copy cannot lower tiny (especially 1-element) tiles.
+        block = max(2, triton.next_power_of_2(n))
+        grid = (min((n + block - 1) // block, 65535),)
+        _clamp_small_kernel[grid](
+            A,
+            lo,
+            hi,
+            n,
+            BLOCK=block,
+            HAS_LO=has_lo,
+            HAS_HI=has_hi,
+        )
+        return A
 
     block = _pick_block(n, A.element_size())
     grid = (n + block - 1) // block

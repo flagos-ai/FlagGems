@@ -35,11 +35,14 @@ multiple of 16 and every data pointer 16-byte aligned); otherwise the normal
 ``kernel[grid](...)`` launch is used.
 """
 
+import logging
 import struct
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 _NUM_WARPS = 4
@@ -341,6 +344,7 @@ def _launch_fused(ts, numel, svals, mode, blocks, fast):
 
 
 def foreach_clamp_min_scalar_list_(self, scalars):
+    logger.debug("GEMS_METAX FOREACH_CLAMP_MIN_SCALAR_LIST_")
     tensors = list(self)
     if not tensors:
         return None

@@ -75,7 +75,7 @@ def _not_equal_scalar_flat_kernel(
 
 
 def not_equal_scalar(A, B):
-    logger.debug("GEMS_ENFLAME NOT_EQUAL_SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU400 NOT_EQUAL_SCALAR")
     if (
         isinstance(B, (int, float))
         and A.device.type == device

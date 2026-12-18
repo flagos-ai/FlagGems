@@ -575,7 +575,7 @@ def view_as_real_copy(self: torch.Tensor) -> torch.Tensor:
     Lazy conjugate/negative bits are resolved in-register by the ``FLIP``
     lanes on every fast path (see ``_raw_real_view``).
     """
-    logger.debug("GEMS_ENFLAME VIEW_AS_REAL_COPY")
+    logger.debug("GEMS_ENFLAME_GCU400 VIEW_AS_REAL_COPY")
 
     real_dtype = _REAL_DTYPE.get(self.dtype)
     if real_dtype is None:
