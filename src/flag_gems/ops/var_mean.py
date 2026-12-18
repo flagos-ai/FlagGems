@@ -162,12 +162,7 @@ class VarMeanFunction(torch.autograd.Function):
         from flag_gems.ops.var_mean_backward import var_mean_backward
 
         (x,) = ctx.saved_tensors
-        # ``unbiased=True`` means ``correction=1``; the forward normalises any
-        # other value already, and an unused output arrives as None.
-        if grad_var is None:
-            grad_var = torch.zeros((), dtype=x.dtype, device=x.device)
-        if grad_mean is None:
-            grad_mean = torch.zeros((), dtype=x.dtype, device=x.device)
+        # Autograd materializes unused gradients with the reduced output shape.
         return (
             var_mean_backward(
                 grad_var, grad_mean, x, ctx.dim, ctx.correction, ctx.keepdim
@@ -180,15 +175,14 @@ class VarMeanFunction(torch.autograd.Function):
 
 def var_mean(x, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS VAR_MEAN")
+    if correction is None:
+        correction = 1.0
     if torch.is_grad_enabled() and x.requires_grad:
         return VarMeanFunction.apply(x, dim, correction, keepdim)
     return _var_mean_forward(x, dim, correction=correction, keepdim=keepdim)
 
 
-def _var_mean_forward(x, dim=None, *, correction=None, keepdim=False):
-    if correction is None:
-        correction = 1.0
-
+def _var_mean_forward(x, dim, *, correction, keepdim):
     # ``dim`` arrives as an int from the ``var_mean.dim`` overload and as a list
     # from ``var_mean.correction``; normalise so the extent check is uniform.
     if isinstance(dim, int):

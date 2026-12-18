@@ -70,6 +70,17 @@ _ROW_CONFIGS = [
 ]
 
 
+@triton.jit
+def _vm_bwd_coefficients(gv, gm, N, correction: tl.constexpr, ACC64: tl.constexpr):
+    # An untyped Python float argument would round correction to fp32 at launch.
+    dtype: tl.constexpr = tl.float64 if ACC64 else tl.float32
+    gv = gv.to(dtype)
+    gm = gm.to(dtype)
+    n = tl.full((), N, dtype)
+    dof = n - tl.full((), correction, dtype)
+    return gv, (2.0 * gv) / dof, gm / n
+
+
 @triton.autotune(configs=_ROW_CONFIGS, key=["N"])
 @triton.jit
 def _vm_bwd_row_kernel(
@@ -78,7 +89,7 @@ def _vm_bwd_row_kernel(
     gv_ptr,
     gm_ptr,
     N,
-    correction,
+    correction: tl.constexpr,
     BLOCK_K: tl.constexpr,
     EXACT: tl.constexpr,
     I64: tl.constexpr,
@@ -101,19 +112,9 @@ def _vm_bwd_row_kernel(
     else:
         base = row * N
 
-    gv = tl.load(gv_ptr + row)
-    gm = tl.load(gm_ptr + row)
-    # fp64 inputs keep fp64 throughout; fp16/bf16/fp32 accumulate in fp32.
-    if ACC64:
-        gv = gv.to(tl.float64)
-        gm = gm.to(tl.float64)
-    else:
-        gv = gv.to(tl.float32)
-        gm = gm.to(tl.float32)
-    # Divisions (not reciprocals) keep the fp64 path at full precision, and a
-    # zero denominator yields the ATen inf/nan result through IEEE arithmetic.
-    a = (2.0 * gv) / (N - correction)
-    c0 = gm / N
+    gv, a, c0 = _vm_bwd_coefficients(
+        tl.load(gv_ptr + row), tl.load(gm_ptr + row), N, correction, ACC64
+    )
 
     if EXACT:
         cols = tl.arange(0, BLOCK_K)
@@ -154,7 +155,7 @@ def _vm_bwd_gen_kernel(
     gv_ptr,
     gm_ptr,
     N,
-    correction,
+    correction: tl.constexpr,
     BLOCK_K: tl.constexpr,
     NKEEP: tl.constexpr,
     NRED: tl.constexpr,
@@ -169,16 +170,9 @@ def _vm_bwd_gen_kernel(
     j = tl.program_id(0)
     et = out_ptr.dtype.element_ty
 
-    gv = tl.load(gv_ptr + j)
-    gm = tl.load(gm_ptr + j)
-    if ACC64:
-        gv = gv.to(tl.float64)
-        gm = gm.to(tl.float64)
-    else:
-        gv = gv.to(tl.float32)
-        gm = gm.to(tl.float32)
-    a = (2.0 * gv) / (N - correction)
-    c0 = gm / N
+    gv, a, c0 = _vm_bwd_coefficients(
+        tl.load(gv_ptr + j), tl.load(gm_ptr + j), N, correction, ACC64
+    )
 
     # Flat offset of this group's first element. KEEP_SHAPE/KEEP_STRIDE are
     # supplied reversed (last kept axis first) so this row-major decode picks
