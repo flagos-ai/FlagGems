@@ -234,9 +234,12 @@ def _reference_output(inp, weight, padding, stride, dilation, groups, dtype):
     except RuntimeError:
         # MUDNN rejects some grouped convolutions on musa (e.g. groups=2 with
         # a 3x3 kernel, failing in mudnnGetConvolutionForwardWorkspaceSize).
+        # Kunlunxin's on-device conv3d reference rejects some configurations
+        # (e.g. a 1x1x1 kernel with padding, failing with
+        # CUDNN_STATUS_EXECUTION_FAILED).
         # Compute those references on CPU rather than failing the operator test
         # over a vendor gap. --ref cpu already takes this path for every case.
-        if vendor_name != "mthreads" or ref_inp.device.type == "cpu":
+        if vendor_name not in ("mthreads", "kunlunxin") or ref_inp.device.type == "cpu":
             raise
         out = _CONV_REF_FN[ndim](
             ref_inp.to("cpu"),
