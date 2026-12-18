@@ -84,13 +84,28 @@ MAX_UNPOOL3D_BACKWARD_CASES = [
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_max_unpool3d_backward(shape, kernel_size, stride, padding, dtype):
     input = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    pool = torch.nn.MaxPool3d(
-        kernel_size=kernel_size,
-        stride=stride,
-        padding=padding,
-        return_indices=True,
-    )
-    pooled_ref, indices = pool(input)
+
+    if flag_gems.vendor_name == "kunlunxin":
+        # XPU (torch_xmlir) native MaxPool3d(return_indices=True) returns an
+        # all-zero index stub; pool on the CPU to obtain correct indices
+        # (KernelGen test vendor-gated pattern).
+        pool = torch.nn.MaxPool3d(
+            kernel_size=kernel_size,
+            stride=stride,
+            padding=padding,
+            return_indices=True,
+        )
+        pooled_ref, indices = pool(input.cpu())
+        pooled_ref = pooled_ref.to(flag_gems.device)
+        indices = indices.to(flag_gems.device)
+    else:
+        pool = torch.nn.MaxPool3d(
+            kernel_size=kernel_size,
+            stride=stride,
+            padding=padding,
+            return_indices=True,
+        )
+        pooled_ref, indices = pool(input)
     assert indices.dtype == torch.int64
     assert not indices.requires_grad
 
