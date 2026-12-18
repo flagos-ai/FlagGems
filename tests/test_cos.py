@@ -165,13 +165,9 @@ def test_cos_backward_fp64_keeps_double_precision():
         torch.cos(ref_x), (ref_x,), (utils.to_reference(grad),)
     )
 
-    assert res.dtype == torch.float64
-    # fp64 keeps the full precision, so the gradient agrees with ATen to within
-    # a couple of ulps (the reference may be evaluated by a different libm
-    # under --ref cpu, so this is not bit-exact). Kept as a raw check: the
-    # suite's fp64 resolution (1e-7) is far looser than that and would not see
-    # the eighth-significant-digit difference these values were chosen for.
-    torch.testing.assert_close(res.cpu(), ref.cpu(), rtol=1e-14, atol=0)
+    utils.gems_assert_close(res, ref, torch.float64, atol=0)
+    # The default fp64 rtol (1e-7) can hide a downcast in the last few digits.
+    assert res.tolist() == pytest.approx(ref.tolist(), rel=1e-14, abs=0)
     # ``16777217`` rounds to ``16777216`` in fp32 and ``-sin`` of that is
     # *positive*, so a silent downcast flips the sign. ATen returns ``-0.10583``.
     assert res[0].item() < 0
@@ -199,11 +195,8 @@ def test_cos_backward_large_argument():
 
     # Pin the expected value so a future approximation cannot silently reappear
     # behind a loose tolerance.
-    utils.gems_assert_close(
-        res,
-        torch.tensor([0.3499935], dtype=torch.float32, device=res.device),
-        torch.float32,
-    )
+    expected = utils.to_reference(torch.full_like(x, 0.3499935))
+    utils.gems_assert_close(res, expected, torch.float32)
     utils.gems_assert_close(res, ref, torch.float32)
 
 
@@ -222,11 +215,8 @@ def test_cos_backward_large_argument_noncontiguous():
         torch.cos(ref_x.requires_grad_()), (ref_x,), (ref_grad,)
     )
 
-    utils.gems_assert_close(
-        res,
-        torch.full((2, 2), 0.3499935, dtype=torch.float32, device=res.device),
-        torch.float32,
-    )
+    expected = utils.to_reference(torch.full_like(x, 0.3499935))
+    utils.gems_assert_close(res, expected, torch.float32)
     utils.gems_assert_close(res, ref, torch.float32)
 
 
@@ -253,11 +243,8 @@ def test_cos_backward_large_argument_autograd():
     finally:
         lib._destroy()
 
-    utils.gems_assert_close(
-        dx,
-        torch.tensor([0.3499935], dtype=torch.float32, device=dx.device),
-        torch.float32,
-    )
+    expected = utils.to_reference(torch.full_like(x, 0.3499935))
+    utils.gems_assert_close(dx, expected, torch.float32)
     utils.gems_assert_close(dx, ref_dx, torch.float32)
 
 
