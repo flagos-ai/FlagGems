@@ -182,7 +182,10 @@ def test_registered_forward_backward(op):
         torch.testing.assert_close(a, b, rtol=3e-05, atol=2e-06)
 
 
-_test_sort_edges_DTYPES = list(dict.fromkeys([*utils.FLOAT_DTYPES, torch.float64]))
+_test_sort_edges_DTYPES = [
+    *dict.fromkeys(utils.FLOAT_DTYPES),
+    pytest.param(torch.float64, marks=utils._SKIP_FP64),
+]
 
 
 def close(a, b, dtype):
@@ -296,6 +299,8 @@ def test_prepared_fresh_gradients(op, dtype, variant, layout):
     ],
 )
 def test_prepared_current_stream_and_hooks(op, monkeypatch):
+    if flag_gems.vendor_name != "nvidia" or not torch.cuda.is_available():
+        pytest.skip("stream launcher test requires NVIDIA CUDA")
     xs, refs, y, expected = _graph("sort", torch.float32, 0)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
