@@ -471,6 +471,39 @@ def test_sparse_sum_dim_keeps_structural_zeros(dtype):
 
 @pytest.mark.sparse_sum
 @pytest.mark.parametrize("dtype", DTYPES)
+def test_sparse_sum_dim_isolates_keys(dtype):
+    """Each kept key's reduction is independent of other keys' values.
+
+    A large value in one key must not cancel a small sum in a later key, and a
+    NaN in one key must not poison another key's result.
+    """
+    device = flag_gems.device
+    indices = torch.tensor([[0, 1], [0, 0]], dtype=torch.int64, device=device)
+
+    values = torch.tensor([16777216.0, 1.0], dtype=torch.float32, device=device)
+    values = values.to(dtype)
+    sparse = torch.sparse_coo_tensor(indices, values, (2, 1), device=device).coalesce()
+    ref = torch.ops.aten._sparse_sum.dim(_ref_input(sparse), [1])
+    result = flag_gems._sparse_sum_dim(sparse, [1])
+    _compare(result, ref, dtype)
+    assert result.coalesce()._values()[1].item() == 1.0
+
+    nan_values = torch.tensor([float("nan"), 2.0], dtype=torch.float32, device=device)
+    nan_values = nan_values.to(dtype)
+    sparse_nan = torch.sparse_coo_tensor(
+        indices, nan_values, (2, 1), device=device
+    ).coalesce()
+    ref_nan = torch.ops.aten._sparse_sum.dim(_ref_input(sparse_nan), [1]).coalesce()
+    result_nan = flag_gems._sparse_sum_dim(sparse_nan, [1]).coalesce()
+    assert torch.equal(result_nan._indices().cpu(), ref_nan._indices().cpu())
+    got = result_nan._values().cpu().to(torch.float64)
+    expected = ref_nan._values().cpu().to(torch.float64)
+    assert torch.isnan(got[0]) and torch.isnan(expected[0])
+    assert got[1].item() == 2.0 and expected[1].item() == 2.0
+
+
+@pytest.mark.sparse_sum
+@pytest.mark.parametrize("dtype", DTYPES)
 def test_sparse_sum_hybrid_dense_dims(dtype):
     """Hybrid COO tensors reduce their stored dense blocks correctly."""
     device = flag_gems.device

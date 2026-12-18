@@ -22,7 +22,7 @@ Two properties of this target drive the design:
   program even when the loop body is trivial, while a loop-free vector kernel
   over the same grid is tens of microseconds in total.
 
-The projection is therefore rebuilt as a uniform, loop-free prefix-sum
+The projection is therefore rebuilt as a uniform, loop-free segmented reduction
 pipeline.  For a stored-entry axis ordered by the kept-coordinate key:
 
 1. ``_ssum_keys`` computes, per entry, the rank of its kept sparse coordinates
@@ -31,12 +31,16 @@ pipeline.  For a stored-entry axis ordered by the kept-coordinate key:
    the kunlunxin ``sort`` kernel and one ``index_select`` permutes the values.
 2. ``nonzero`` on the key-change mask yields the compact run offsets
    (``run_start``), so each output position is one contiguous key run.
-3. ``_ssum_scan_blocks`` / ``_ssum_scan_offsets`` / ``_ssum_scan_prefix``
-   build the inclusive prefix sum of the value buffer (hierarchical scan,
-   block sums -> one-program offset scan -> in-block ``cumsum`` plus offset).
-4. ``_ssum_emit_prefix`` gathers ``prefix[end-1] - prefix[start-1]`` for each
-   run and decodes the run's key back into the kept coordinates.  Every load
-   and store is a vector operation; there is no per-run loop and no scatter.
+3. ``_ssum_seg_scan_blocks`` builds an inclusive *segmented* sum per value
+   block, resetting the accumulator on every key change so each key's running
+   sum is independent (no cross-key prefix subtraction: a large or non-finite
+   value in one key cannot cancel or poison another key).  The remaining
+   cross-block carry of a run is summarised per block by
+   ``_ssum_block_prefix_local`` and propagated across chunks when needed.
+4. ``_ssum_emit_seg`` gathers the run-end segmented sum, adds the carry of the
+   previous same-key block if the run crosses a block boundary, and decodes the
+   run's key back into the kept coordinates.  Every load and store is a vector
+   operation; there is no per-run loop and no scatter.
 
 A kept dense dim makes the values ``(nnz, dense_num)``.  A strided vector
 access (``offs * DENSE_NUM + j``) is miscompiled by this target, so such cases
@@ -86,6 +90,8 @@ _ACC_I64 = tl.constexpr(2)
 
 _F32_ACC_DTYPES = {torch.float16, torch.bfloat16, torch.float32}
 _BLOCK = 1024
+# ``tl.associative_scan`` lowers on XPU only for tiles up to 512 lanes.
+_SCAN_BLOCK = 512
 # The projection stride table only depends on the per-dim rank strides; keep
 # one device copy per distinct tuple instead of rebuilding it on every call.
 _STRIDE_TABLES = {}
@@ -137,78 +143,184 @@ def _ssum_keys(
     tl.store(keys_ptr + offs, key, mask=mask)
 
 
-@triton.jit(do_not_specialize=["nnz", "nblocks"])
-def _ssum_scan_blocks(
+@triton.jit
+def _ssum_seg_add(left_key, left_val, right_key, right_val):
+    # Segmented sum over a monotonically non-decreasing key sequence: reset
+    # the accumulator on a key change so each key's sum is independent.
+    same = left_key == right_key
+    return right_key, right_val + tl.where(same, left_val, 0)
+
+
+@triton.jit(do_not_specialize=["nnz"])
+def _ssum_seg_scan_blocks(
     val_ptr,
-    sums_ptr,
+    key_ptr,
+    seg_ptr,
+    first_key_ptr,
+    last_key_ptr,
+    tail_ptr,
     nnz,
-    nblocks,
     MODE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    # Per-block sum of a value column.
+    # Inclusive per-key segmented sum inside one entry block.  The last lane
+    # of the block also reports the block-local trailing-run sum and the keys
+    # at both block boundaries for the cross-block carry pass.
     pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    block_start = pid * BLOCK
+    offs = block_start + tl.arange(0, BLOCK)
     mask = offs < nnz
     val = tl.load(val_ptr + offs, mask=mask, other=0)
-    if MODE == 0:
-        acc = tl.sum(val.to(tl.float32), axis=0)
-    else:
-        acc = tl.sum(val.to(tl.int64), axis=0)
-    tl.store(sums_ptr + pid, acc)
-
-
-@triton.jit(do_not_specialize=["nblocks"])
-def _ssum_scan_offsets(
-    sums_ptr,
-    base_ptr,
-    nblocks,
-    MODE: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    # Exclusive prefix sum over the per-block sums.  One program (the block
-    # count is nnz / BLOCK) so the dynamic loop is a single sequential pass.
-    offs0 = tl.arange(0, BLOCK)
-    if MODE == 0:
-        running = tl.zeros((), dtype=tl.float32)
-    else:
-        running = tl.zeros((), dtype=tl.int64)
-    for start in range(0, nblocks, BLOCK):
-        offs = start + offs0
-        mask = offs < nblocks
-        vals = tl.load(sums_ptr + offs, mask=mask, other=0)
-        inclusive = tl.cumsum(vals, axis=0)
-        tl.store(base_ptr + offs, inclusive - vals + running, mask=mask)
-        running += tl.sum(vals, axis=0)
-
-
-@triton.jit(do_not_specialize=["nnz", "nblocks"])
-def _ssum_scan_prefix(
-    val_ptr,
-    base_ptr,
-    prefix_ptr,
-    nnz,
-    nblocks,
-    MODE: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < nnz
-    val = tl.load(val_ptr + offs, mask=mask, other=0)
+    key = tl.load(key_ptr + offs, mask=mask, other=-1).to(tl.int32)
     if MODE == 0:
         val = val.to(tl.float32)
     else:
         val = val.to(tl.int64)
-    base = tl.load(base_ptr + pid)
-    tl.store(prefix_ptr + offs, tl.cumsum(val, axis=0) + base, mask=mask)
+    _, seg = tl.associative_scan((key, val), 0, _ssum_seg_add)
+    tl.store(seg_ptr + offs, seg, mask=mask)
+
+    # Select the boundary lanes from the loaded vectors instead of scalar
+    # pointer loads: a scalar GM load in a per-block program stalls the whole
+    # vector pipeline on this backend.
+    lane = tl.arange(0, BLOCK)
+    first_key = tl.sum(tl.where(lane == 0, key, 0), axis=0)
+    last_lane = tl.minimum(BLOCK, nnz - block_start) - 1
+    last_sel = lane == last_lane
+    last_key = tl.sum(tl.where(last_sel, key, 0), axis=0)
+    tail = tl.sum(tl.where(last_sel, seg, 0), axis=0)
+    tl.store(first_key_ptr + pid, first_key)
+    tl.store(last_key_ptr + pid, last_key)
+    tl.store(tail_ptr + pid, tail)
+
+
+@triton.jit
+def _ssum_block_prefix_combine(af, al, ae, bf, bl, be):
+    # Concatenate two sorted key runs: the left trailing sum extends into the
+    # right aggregate only when the boundary keys match and the whole right
+    # part is that single key (uniform).
+    same = al == bf
+    uniform = bf == bl
+    return af, bl, tl.where(same & uniform, ae + be, be)
+
+
+@triton.jit(do_not_specialize=["nblocks"])
+def _ssum_block_prefix_local(
+    first_key_ptr,
+    last_key_ptr,
+    tail_ptr,
+    pref_last_ptr,
+    pref_end_ptr,
+    chunk_first_ptr,
+    chunk_last_ptr,
+    chunk_end_ptr,
+    nblocks,
+    MODE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # Per-chunk prefix of block summaries.  ``pref_last[i]`` is the last key
+    # at the end of block i and ``pref_end[i]`` is the sum of its trailing key
+    # run (local to the chunk; chunk-level carry is applied separately).
+    pid = tl.program_id(0)
+    start = pid * BLOCK
+    lanes = tl.arange(0, BLOCK)
+    idx = start + lanes
+    mask = idx < nblocks
+    fk = tl.load(first_key_ptr + idx, mask=mask, other=-1).to(tl.int32)
+    lk = tl.load(last_key_ptr + idx, mask=mask, other=-1).to(tl.int32)
+    end = tl.load(tail_ptr + idx, mask=mask, other=0)
+    if MODE == 0:
+        end = end.to(tl.float32)
+    else:
+        end = end.to(tl.int64)
+    pf, pl, pe = tl.associative_scan((fk, lk, end), 0, _ssum_block_prefix_combine)
+    tl.store(pref_last_ptr + idx, pl, mask=mask)
+    tl.store(pref_end_ptr + idx, pe, mask=mask)
+
+    last_lane = tl.minimum(BLOCK, nblocks - start) - 1
+    sel = lanes == last_lane
+    chunk_first = tl.sum(tl.where(sel, pf, 0), axis=0)
+    chunk_last = tl.sum(tl.where(sel, pl, 0), axis=0)
+    chunk_end = tl.sum(tl.where(sel, pe, 0), axis=0)
+    tl.store(chunk_first_ptr + pid, chunk_first)
+    tl.store(chunk_last_ptr + pid, chunk_last)
+    tl.store(chunk_end_ptr + pid, chunk_end)
+
+
+@triton.jit(do_not_specialize=["nchunks"])
+def _ssum_chunk_carry(
+    chunk_first_ptr,
+    chunk_last_ptr,
+    chunk_end_ptr,
+    prev_last_ptr,
+    prev_end_ptr,
+    nchunks,
+    MODE: tl.constexpr,
+):
+    # Sequential carry across the (few) block-prefix chunks.  Stores the global
+    # prefix aggregate at the end of the previous chunk for each chunk.
+    if MODE == 0:
+        prev_end = tl.zeros((), dtype=tl.float32)
+    else:
+        prev_end = tl.zeros((), dtype=tl.int64)
+    prev_last = tl.zeros((), dtype=tl.int32) - 1
+    for c in range(0, nchunks):
+        cf = tl.load(chunk_first_ptr + c).to(tl.int32)
+        cl = tl.load(chunk_last_ptr + c).to(tl.int32)
+        ce = tl.load(chunk_end_ptr + c)
+        if MODE == 0:
+            ce = ce.to(tl.float32)
+        else:
+            ce = ce.to(tl.int64)
+        tl.store(prev_last_ptr + c, prev_last)
+        tl.store(prev_end_ptr + c, prev_end)
+        same = (prev_last == cf) & (cf == cl)
+        end_total = tl.where(same, prev_end + ce, ce)
+        prev_last = cl
+        prev_end = end_total
+
+
+@triton.jit(do_not_specialize=["nblocks"])
+def _ssum_block_prefix_adjust(
+    pref_last_ptr,
+    pref_end_ptr,
+    chunk_first_ptr,
+    prev_last_ptr,
+    prev_end_ptr,
+    nblocks,
+    MODE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # Fold the previous chunk's global prefix into this chunk's local prefixes.
+    pid = tl.program_id(0)
+    lanes = tl.arange(0, BLOCK)
+    idx = pid * BLOCK + lanes
+    mask = idx < nblocks
+    chunk_first = tl.load(chunk_first_ptr + pid).to(tl.int32)
+    prev_last = tl.load(prev_last_ptr + pid).to(tl.int32)
+    prev_end = tl.load(prev_end_ptr + pid)
+    if MODE == 0:
+        prev_end = prev_end.to(tl.float32)
+    else:
+        prev_end = prev_end.to(tl.int64)
+    last = tl.load(pref_last_ptr + idx, mask=mask, other=-1).to(tl.int32)
+    end = tl.load(pref_end_ptr + idx, mask=mask, other=0)
+    if MODE == 0:
+        end = end.to(tl.float32)
+    else:
+        end = end.to(tl.int64)
+    # A local prefix is uniform iff its first key equals its last key.
+    cont = (prev_last == chunk_first) & (last == chunk_first)
+    end = end + tl.where(cont, prev_end, 0)
+    tl.store(pref_end_ptr + idx, end, mask=mask)
 
 
 @triton.jit(do_not_specialize=["out_nnz", "nnz"])
-def _ssum_emit_prefix(
+def _ssum_emit_seg(
     keys_ptr,
-    prefix_ptr,
+    seg_ptr,
     run_start_ptr,
+    pref_last_ptr,
+    pref_end_ptr,
     out_idx_ptr,
     out_val_ptr,
     stride_ptr,
@@ -217,9 +329,11 @@ def _ssum_emit_prefix(
     KEEP_MASK: tl.constexpr,
     SPARSE_DIM: tl.constexpr,
     BLOCK: tl.constexpr,
+    SCAN_BLOCK: tl.constexpr,
 ):
-    # One vector of output positions per program: gather the run's prefix
-    # difference and decode its key.  All accesses are vector loads/stores.
+    # One vector of output positions per program: gather each run's segmented
+    # sum at its last entry, add the previous-block carry when the run started
+    # before the block, and decode the run's key.
     #
     # ``run_start[p+1]`` stores the *change* position (the index just before a
     # run starts) produced by ``torch.nonzero``; run p is therefore entries
@@ -233,12 +347,19 @@ def _ssum_emit_prefix(
     start = tl.where(p > 0, raw_start + 1, 0)
     end = tl.where(p + 1 < out_nnz, raw_end + 1, nnz)
     last = tl.maximum(end - 1, 0)
-    first = tl.maximum(start - 1, 0)
-    has_first = start > 0
-    hi = tl.load(prefix_ptr + last, mask=mask, other=0)
-    lo = tl.load(prefix_ptr + first, mask=mask, other=0)
-    lo = tl.where(has_first, lo, 0)
-    tl.store(out_val_ptr + p, hi - lo, mask=mask)
+    last_safe = tl.where(mask, last, 0)
+    run_sum = tl.load(seg_ptr + last_safe, mask=mask, other=0)
+    key_last = tl.load(keys_ptr + last_safe, mask=mask, other=0).to(tl.int32)
+
+    blk = last_safe // SCAN_BLOCK
+    has_prev = mask & (blk > 0)
+    prev_blk = tl.maximum(blk - 1, 0)
+    prev_last = tl.load(pref_last_ptr + prev_blk, mask=has_prev, other=-1)
+    prev_end = tl.load(pref_end_ptr + prev_blk, mask=has_prev, other=0)
+    cont = has_prev & (key_last == prev_last)
+    run_sum = run_sum + tl.where(cont, prev_end, 0)
+    tl.store(out_val_ptr + p, run_sum, mask=mask)
+
     key = tl.load(keys_ptr + tl.maximum(start, 0), mask=mask, other=0)
     remain = key
     row = 0
@@ -557,7 +678,7 @@ def _project(self, dims, dtype, op_name):
         if not sorted_keys:
             # Order the entries by key: a streaming sort plus one gather is far
             # cheaper than per-lane atomics on this target.  Equal keys become
-            # adjacent runs, which is all the prefix scan needs.
+            # adjacent runs, which is all the segmented reduction needs.
             keys, perm = sort(keys)
             values = index_select(values, 0, perm)
         change = keys[1:] != keys[:-1]
@@ -574,39 +695,82 @@ def _project(self, dims, dtype, op_name):
     out_indices = torch.empty(
         len(keep_sparse), out_nnz, dtype=torch.int64, device=device
     )
-    # Dense elements are scanned one column at a time: the block scan kernels
+    # Dense elements are reduced one column at a time: the block scan kernels
     # compile unreliably with a multi-column static loop, and the column-major
     # buffers also avoid the target's miscompiled strided vector accesses.
     out_values_cm = torch.empty(dense_num, out_nnz, dtype=acc_dtype, device=device)
     if out_nnz:
-        nblocks = triton.cdiv(nnz, _BLOCK)
+        nblocks = triton.cdiv(nnz, _SCAN_BLOCK)
+        nchunks = triton.cdiv(nblocks, _SCAN_BLOCK)
         if dense_num == 1:
             values_cm = values.view(1, nnz)
         else:
             values_cm = values.reshape(nnz, dense_num).transpose(0, 1).contiguous()
-        prefix_cm = torch.empty(dense_num, nnz, dtype=acc_dtype, device=device)
-        sums = torch.empty(nblocks, dtype=acc_dtype, device=device)
-        base = torch.empty(nblocks, dtype=acc_dtype, device=device)
+        seg_buf = torch.empty(nnz, dtype=acc_dtype, device=device)
+        first_keys = torch.empty(nblocks, dtype=torch.int32, device=device)
+        last_keys = torch.empty(nblocks, dtype=torch.int32, device=device)
+        tails = torch.empty(nblocks, dtype=acc_dtype, device=device)
+        pref_last = torch.empty(nblocks, dtype=torch.int32, device=device)
+        pref_end = torch.empty(nblocks, dtype=acc_dtype, device=device)
+        chunk_first = torch.empty(nchunks, dtype=torch.int32, device=device)
+        chunk_last = torch.empty(nchunks, dtype=torch.int32, device=device)
+        chunk_end = torch.empty(nchunks, dtype=acc_dtype, device=device)
+        if nchunks > 1:
+            chunk_prev_last = torch.empty(nchunks, dtype=torch.int32, device=device)
+            chunk_prev_end = torch.empty(nchunks, dtype=acc_dtype, device=device)
         with torch_device_fn.device(device):
             for j in range(dense_num):
                 val_j = values_cm[j]
-                _ssum_scan_blocks[(nblocks,)](
-                    val_j, sums, nnz, nblocks, MODE=mode, BLOCK=_BLOCK
-                )
-                _ssum_scan_offsets[(1,)](sums, base, nblocks, MODE=mode, BLOCK=_BLOCK)
-                _ssum_scan_prefix[(nblocks,)](
+                _ssum_seg_scan_blocks[(nblocks,)](
                     val_j,
-                    base,
-                    prefix_cm[j],
+                    keys,
+                    seg_buf,
+                    first_keys,
+                    last_keys,
+                    tails,
                     nnz,
+                    MODE=mode,
+                    BLOCK=_SCAN_BLOCK,
+                )
+                _ssum_block_prefix_local[(nchunks,)](
+                    first_keys,
+                    last_keys,
+                    tails,
+                    pref_last,
+                    pref_end,
+                    chunk_first,
+                    chunk_last,
+                    chunk_end,
                     nblocks,
                     MODE=mode,
-                    BLOCK=_BLOCK,
+                    BLOCK=_SCAN_BLOCK,
                 )
-                _ssum_emit_prefix[(triton.cdiv(out_nnz, _BLOCK),)](
+                if nchunks > 1:
+                    _ssum_chunk_carry[(1,)](
+                        chunk_first,
+                        chunk_last,
+                        chunk_end,
+                        chunk_prev_last,
+                        chunk_prev_end,
+                        nchunks,
+                        MODE=mode,
+                    )
+                    _ssum_block_prefix_adjust[(nchunks,)](
+                        pref_last,
+                        pref_end,
+                        chunk_first,
+                        chunk_prev_last,
+                        chunk_prev_end,
+                        nblocks,
+                        MODE=mode,
+                        BLOCK=_SCAN_BLOCK,
+                    )
+                _ssum_emit_seg[(triton.cdiv(out_nnz, _BLOCK),)](
                     keys,
-                    prefix_cm[j],
+                    seg_buf,
                     run_start,
+                    pref_last,
+                    pref_end,
                     out_indices,
                     out_values_cm[j],
                     stride_table,
@@ -615,6 +779,7 @@ def _project(self, dims, dtype, op_name):
                     KEEP_MASK=keep_mask,
                     SPARSE_DIM=sparse_dim,
                     BLOCK=_BLOCK,
+                    SCAN_BLOCK=_SCAN_BLOCK,
                 )
     if dense_num == 1:
         out_values = out_values_cm.reshape(-1).to(result_dtype)
