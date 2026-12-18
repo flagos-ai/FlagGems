@@ -25,12 +25,17 @@ class ConvolutionOverrideableBenchmark(base.GenericBenchmark):
     while the gems path exercises the FlagGems Triton implementation.
     """
 
-    def set_shapes(self, shape_file_path=None):
-        self.shapes = DEFAULT_SHAPES
-        self.shape_desc = "N, CI, H, W, CO, KH, KW, stride, padding, dilation, groups"
+    DEFAULT_SHAPES = DEFAULT_SHAPES
+
+    def set_more_shapes(self):
+        return []
+
+    def get_input_iter(self, dtype):
+        for shape in self.DEFAULT_SHAPES:
+            yield from self.input_fn(shape, dtype, self.device)
 
 
-def _case_fn(shape, dtype):
+def _input_fn(shape, dtype, device):
     (
         batch,
         input_c,
@@ -44,31 +49,22 @@ def _case_fn(shape, dtype):
         dilation,
         groups,
     ) = shape
-    yield base.BenchmarkCasePlan(
-        shape={
-            "input": [batch, input_c, input_h, input_w],
-            "weight": [out_c, input_c // groups, kernel_h, kernel_w],
-        },
-        params={
-            "bias": None,
-            "stride": [stride, stride],
-            "padding": [padding, padding],
-            "dilation": [dilation, dilation],
-            "transposed": False,
-            "output_padding": [0, 0],
-            "groups": groups,
-        },
-    )
+    input_shape = (batch, input_c, input_h, input_w)
+    weight_shape = (out_c, input_c // groups, kernel_h, kernel_w)
+    input = torch.randn(size=input_shape, device=device, dtype=dtype)
+    weight = torch.randn(size=weight_shape, device=device, dtype=dtype)
 
-
-def _build_inputs(plan, dtype, device):
-    return (
-        {
-            "input": torch.randn(plan.shape["input"], device=device, dtype=dtype),
-            "weight": torch.randn(plan.shape["weight"], device=device, dtype=dtype),
-            **plan.params,
-        },
-    )
+    yield {
+        "input": input,
+        "weight": weight,
+        "bias": None,
+        "stride": [stride, stride],
+        "padding": [padding, padding],
+        "dilation": [dilation, dilation],
+        "transposed": False,
+        "output_padding": [0, 0],
+        "groups": groups,
+    },
 
 
 @pytest.mark.convolution_overrideable
@@ -82,8 +78,7 @@ def test_convolution_overrideable(monkeypatch):
 
     torch.backends.cudnn.allow_tf32 = False
     bench = ConvolutionOverrideableBenchmark(
-        case_fn=_case_fn,
-        build_inputs_fn=_build_inputs,
+        input_fn=_input_fn,
         op_name="convolution_overrideable",
         torch_op=torch.ops.aten.convolution,
         dtypes=consts.FLOAT_DTYPES,
@@ -93,26 +88,26 @@ def test_convolution_overrideable(monkeypatch):
     bench.run()
 
 
-def _build_inputs_out(plan, dtype, device):
-    (kwargs,) = _build_inputs(plan, dtype, device)
-    inp, weight = kwargs["input"], kwargs["weight"]
-    output_spatial = [
-        (
-            inp.shape[axis + 2]
-            + 2 * kwargs["padding"][axis]
-            - kwargs["dilation"][axis] * (weight.shape[axis + 2] - 1)
-            - 1
+def _input_fn_out(shape, dtype, device):
+    for (kwargs,) in _input_fn(shape, dtype, device):
+        inp, weight = kwargs["input"], kwargs["weight"]
+        output_spatial = [
+            (
+                inp.shape[axis + 2]
+                + 2 * kwargs["padding"][axis]
+                - kwargs["dilation"][axis] * (weight.shape[axis + 2] - 1)
+                - 1
+            )
+            // kwargs["stride"][axis]
+            + 1
+            for axis in range(2)
+        ]
+        kwargs["out"] = torch.empty(
+            (inp.shape[0], weight.shape[0], *output_spatial),
+            device=device,
+            dtype=dtype,
         )
-        // kwargs["stride"][axis]
-        + 1
-        for axis in range(2)
-    ]
-    kwargs["out"] = torch.empty(
-        (inp.shape[0], weight.shape[0], *output_spatial),
-        device=device,
-        dtype=dtype,
-    )
-    return (kwargs,)
+        yield (kwargs,)
 
 
 @pytest.mark.convolution_overrideable_out
@@ -129,8 +124,7 @@ def test_convolution_overrideable_out(monkeypatch):
         return flag_gems.convolution_overrideable_out(*args, **kwargs)
 
     bench = ConvolutionOverrideableBenchmark(
-        case_fn=_case_fn,
-        build_inputs_fn=_build_inputs_out,
+        input_fn=_input_fn_out,
         op_name="convolution_overrideable_out",
         torch_op=torch.ops.aten.convolution.out,
         dtypes=consts.FLOAT_DTYPES,

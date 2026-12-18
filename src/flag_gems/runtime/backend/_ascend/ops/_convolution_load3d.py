@@ -30,30 +30,23 @@ from triton.language.extra.cann import extension as al
 from flag_gems.utils import libentry
 from flag_gems.utils.code_cache import code_cache_dir
 
-_FILTER_TILE = 32
-_L1_BYTES = 512 * 1024
-_HALF_L0A_BYTES = 32 * 1024
-_LAUNCHERS = {}
-_LAUNCH_LOCK = threading.Lock()
+_FILTER_TILE, _L1_BYTES, _HALF_L0A_BYTES = 32, 512 * 1024, 32 * 1024
+_LAUNCHERS, _LAUNCH_LOCK = {}, threading.Lock()
 
 
-def _register(suffix):
+def _register(suffix, core=al.CORE.CUBE):
     name = f"{__name__.replace('.', '_')}_{suffix}"
-    return al.register_custom_op(
-        type(
-            name,
-            (),
-            {
-                "name": name,
-                "symbol": f"convolution_load3d_{suffix}",
-                "core": al.CORE.CUBE,
-                "pipe": al.PIPE.PIPE_ALL,
-                "mode": al.MODE.SIMD,
-            },
-        )
-    )
+    spec = {
+        "name": name,
+        "symbol": f"convolution_load3d_{suffix}",
+        "core": core,
+        "pipe": al.PIPE.PIPE_ALL,
+        "mode": al.MODE.SIMD,
+    }
+    return al.register_custom_op(type(name, (), spec))
 
 
+_WAIT_OP = _register("wait", al.CORE.VECTOR)
 _OPERATORS = {
     torch.float16: _register("f16"),
     torch.bfloat16: _register("bf16"),
@@ -106,7 +99,7 @@ def _pack(
                 (C0, SPAN),
                 (1, 0),
             )
-            input_dst = tl.make_block_ptr(
+            dst = tl.make_block_ptr(
                 PackedX + group * C0 * plane,
                 (plane, C0),
                 (C0, 1),
@@ -114,23 +107,19 @@ def _pack(
                 (BLOCK, C0),
                 (1, 0),
             )
-            input_values = tl.load(src, boundary_check=(0, 1), padding_option="zero")
+            vals = tl.load(src, boundary_check=(0, 1), padding_option="zero")
             if SPAN > BLOCK:
-                pick = tl.broadcast_to(
-                    (tl.arange(0, BLOCK) * step)[None, :], (C0, BLOCK)
-                )
-                input_values = tl.gather(input_values, pick, axis=1)
-            tl.store(input_dst, tl.trans(input_values), boundary_check=(0,))
+                pick = (tl.arange(0, BLOCK) * step)[None, :]
+                vals = tl.gather(vals, tl.broadcast_to(pick, (C0, BLOCK)), axis=1)
+            tl.store(dst, tl.trans(vals), boundary_check=(0,))
         else:
             index = (program - input_tiles).to(tl.int32)
-            # Padding the output dimension to a Cube tile also reserves whole
-            # groups of GATHER_ROWS for the last physical filter block.
+            # Padding output channels to a Cube tile reserves whole GATHER_ROWS blocks.
             channel_group = index % channel_groups
             weight_channels = tl.minimum(C0, channels - channel_group * C0)
-            filter_group = index // channel_groups
-            first_filter = filter_group * GATHER_ROWS
+            first_filter = (index // channel_groups) * GATHER_ROWS
             lane = tl.arange(0, PADDED_TAPS * C0)
-            weight_ptr = tl.make_block_ptr(
+            wptr = tl.make_block_ptr(
                 W + channel_group * C0 * taps,
                 (filters, weight_channels * taps),
                 (channels * taps, 1),
@@ -138,16 +127,13 @@ def _pack(
                 (GATHER_ROWS, PADDED_TAPS * C0),
                 (1, 0),
             )
-            values = tl.load(weight_ptr, boundary_check=(0, 1), padding_option="zero")
-            indices = tl.broadcast_to(
-                (lane % C0 * taps + tl.minimum(lane // C0, taps - 1))[None, :],
-                (GATHER_ROWS, PADDED_TAPS * C0),
-            )
-            packed = tl.gather(values, indices, axis=1).reshape(
-                (GATHER_ROWS, PADDED_TAPS, C0)
-            )
+            values = tl.load(wptr, boundary_check=(0, 1), padding_option="zero")
+            idx = (lane % C0 * taps + tl.minimum(lane // C0, taps - 1))[None, :]
+            packed = tl.gather(
+                values, tl.broadcast_to(idx, (GATHER_ROWS, PADDED_TAPS * C0)), axis=1
+            ).reshape((GATHER_ROWS, PADDED_TAPS, C0))
             block = first_filter // FILTER_TILE * channel_groups + channel_group
-            weight_dst = tl.make_block_ptr(
+            wdst = tl.make_block_ptr(
                 PackedW + block.to(tl.int64) * taps * FILTER_TILE * C0,
                 (taps, FILTER_TILE * C0),
                 (FILTER_TILE * C0, 1),
@@ -156,7 +142,7 @@ def _pack(
                 (1, 0),
             )
             rows = packed.permute((1, 0, 2)).reshape((PADDED_TAPS, GATHER_ROWS * C0))
-            tl.store(weight_dst, rows, boundary_check=(0,))
+            tl.store(wdst, rows, boundary_check=(0,))
 
 
 @triton.jit(
@@ -184,6 +170,7 @@ def _convolve(
     POINTS: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     OP: tl.constexpr,
+    WAIT_OP: tl.constexpr,
     BITCODE_ID: tl.constexpr,
 ):
     program = tl.program_id(0)
@@ -214,7 +201,7 @@ def _convolve(
         row_blocks = tl.cdiv(out_h, rows)
         filter_groups = tl.cdiv(filters, FILTER_TILE)
         for tile in range(program.to(tl.int64), tiles.to(tl.int64), programs):
-            al.sync_block_wait("cube", "vector", 5)
+            al.custom(WAIT_OP, 5)
             first_row = (tile % row_blocks).to(tl.int32) * rows
             first_filter = (tile // row_blocks % filter_groups).to(
                 tl.int32
@@ -253,45 +240,40 @@ def _convolve(
 
 @functools.lru_cache(maxsize=1)
 def _bitcode():
-    """Build the packaged Cube entry with the active CANN compiler."""
+    """Build packaged Cube and Vector bitcodes with the active CANN compiler."""
     source = Path(__file__).with_suffix(".cpp")
-    flags = [
-        "-O2",
-        "-x",
-        "cce",
-        "-emit-llvm",
-        "-c",
-        "--cce-auto-sync=off",
-        "--cce-aicore-only",
-        "--cce-generic-addrspace=off",
-        "-mllvm",
-        "-disable-llvm-optzns",
-        "--cce-aicore-arch=dav-c220-cube",
-        "-std=c++17",
-    ]
-    version = subprocess.check_output(["bisheng", "--version"])
-    key = hashlib.sha256(
-        source.read_bytes() + version + repr(flags).encode()
-    ).hexdigest()
-    path = code_cache_dir().resolve() / f"convolution-{key}.aic.bc"
-    if not path.is_file():
-        with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
-            artifact = Path(tmp) / path.name
-            subprocess.run(
-                ["bisheng", *flags, source.name, "-o", artifact],
-                cwd=source.parent,
-                check=True,
-            )
-            artifact.replace(path)
-    return path, key
+    base = (
+        "-O2 -x cce -emit-llvm -c --cce-auto-sync=off --cce-aicore-only "
+        "--cce-generic-addrspace=off -mllvm -disable-llvm-optzns -std=c++17"
+    ).split()
+    ver = subprocess.check_output(["bisheng", "--version"])
+    key = hashlib.sha256(source.read_bytes() + ver + repr(base).encode()).hexdigest()
+    paths = []
+    for ext, arch in (("aic", "dav-c220-cube"), ("aiv", "dav-c220-vec")):
+        path = code_cache_dir().resolve() / f"convolution-{key}.{ext}.bc"
+        if not path.is_file():
+            with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+                out_bc = Path(tmp) / path.name
+                cmd = [
+                    "bisheng",
+                    *base,
+                    f"--cce-aicore-arch={arch}",
+                    source.name,
+                    "-o",
+                    out_bc,
+                ]
+                subprocess.run(cmd, cwd=source.parent, check=True)
+                out_bc.replace(path)
+        paths.append(path)
+    return paths[0], paths[1], key
 
 
-def _compiled(path, op, args, programs):
-    key = (args[0].device, *args[-4:])
+def _compiled(cube_path, vec_path, op, args, programs):
+    key = (args[0].device, *args[-5:])
     with _LAUNCH_LOCK:
         if key in _LAUNCHERS:
             return _LAUNCHERS[key]
-        op.bitcode = str(path)
+        op.bitcode, _WAIT_OP.bitcode = str(cube_path), str(vec_path)
         kernel = _convolve.warmup(
             *args,
             grid=(programs,),
@@ -349,24 +331,22 @@ def convolution_load3d(input, weight, stride, shape, properties, bias, out):
     rows = out_h if out_h <= rows_limit else 1 << (rows_limit.bit_length() - 1)
     tile_capacity = max(16, triton.next_power_of_2(rows * out_w))
     output_tiles = n * filter_groups * triton.cdiv(out_h, rows)
-    path, identity = _bitcode()
+    cube_path, vec_path, identity = _bitcode()
     op = _OPERATORS[input.dtype]
     programs = min(output_tiles, properties.cube_core_num)
     # Packing reads both operands before any direct store, even for aliased out.
     direct = (
         out is not None
         and bias is None
-        and out.shape == shape
-        and out.device == input.device
-        and out.dtype == input.dtype
+        and (out.shape, out.device, out.dtype) == (shape, input.device, input.dtype)
         and out.is_contiguous()
     )
     output = out if direct else input.new_empty(shape)
     packed_input = input.new_empty((n * packed_channels * h * w,))
     packed_weight = input.new_empty((filter_groups * weight_tile,))
+    tiled_dtype = torch.float32 if bias is not None else input.dtype
     tiled = input.new_empty(
-        (output_tiles * tile_capacity * _FILTER_TILE,),
-        dtype=torch.float32 if bias is not None else input.dtype,
+        (output_tiles * tile_capacity * _FILTER_TILE,), dtype=tiled_dtype
     )
     args = (
         packed_input,
@@ -390,14 +370,16 @@ def convolution_load3d(input, weight, stride, shape, properties, bias, out):
         tile_capacity,
         bias is not None,
         op.name,
+        _WAIT_OP.name,
         identity,
     )
-    kernel = _compiled(path, op, args, programs)
-    # Small C0 planes use 16 KiB tiles to expose more parallel packing.
-    # A strided span needs scratch for gather indices as well as the values.
-    span = 512 if h * w * 32 <= 32 * 1024 else (1024 if bytes_per_value == 4 else 2048)
-    if step > 1:
-        span = 1024
+    kernel = _compiled(cube_path, vec_path, op, args, programs)
+    # Small C0 planes use 16 KiB tiles; strided spans reserve scratch for gather indices.
+    span = (
+        1024
+        if step > 1 or (h * w * 32 > 32 * 1024 and bytes_per_value == 4)
+        else (512 if h * w * 32 <= 32 * 1024 else 2048)
+    )
     input_block = span // triton.next_power_of_2(step)
     pack_tiles = n * channel_groups * triton.cdiv(h * w, input_block)
     pack_tiles += channel_groups * filter_groups * (_FILTER_TILE // gather_rows)

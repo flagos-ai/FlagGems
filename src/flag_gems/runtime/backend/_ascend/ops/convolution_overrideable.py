@@ -186,13 +186,14 @@ def _convolution(input, weight, bias, params, *, out):
     ci = channels // groups
     if transposed:
         co = weight.shape[1] * groups
-        if (
+        bad = (
             channels != weight.shape[0]
             or channels % groups
             or min(oph, opw) < 0
             or oph >= max(sh, dh)
             or opw >= max(sw, dw)
-        ):
+        )
+        if bad:
             raise ValueError(
                 "invalid transposed convolution channels or output padding"
             )
