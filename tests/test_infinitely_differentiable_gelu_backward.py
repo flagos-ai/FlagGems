@@ -19,6 +19,8 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
 
 @pytest.mark.infinitely_differentiable_gelu_backward
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
@@ -27,8 +29,12 @@ def test_infinitely_differentiable_gelu_backward(shape, dtype):
     grad = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     self_input = torch.randn(shape, dtype=dtype, device=flag_gems.device)
 
-    ref_grad = utils.to_reference(grad, True)
-    ref_self = utils.to_reference(self_input, True)
+    if IS_KUNLUNXIN:
+        ref_grad = utils.to_reference(grad, True).cpu().to(torch.float64)
+        ref_self = utils.to_reference(self_input, True).cpu().to(torch.float64)
+    else:
+        ref_grad = utils.to_reference(grad, True)
+        ref_self = utils.to_reference(self_input, True)
 
     ref_out = torch.ops.aten.infinitely_differentiable_gelu_backward(ref_grad, ref_self)
     # Call the FlagGems implementation directly. The KernelGen gate forbids
