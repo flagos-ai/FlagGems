@@ -55,3 +55,16 @@ def test_count_nonzero(shape, dtype):
     res_out = flag_gems.count_nonzero(inp, dim)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.count_nonzero
+@pytest.mark.parametrize("shape,dim", [((0,), None), ((2, 0), 1), ((2, 0), -1)])
+def test_count_nonzero_empty(shape, dim):
+    inp = torch.empty(shape, dtype=torch.float32, device=flag_gems.device)
+    ref = torch.count_nonzero(inp.cpu(), dim)
+    out = flag_gems.count_nonzero(inp, dim)
+    assert out.shape == ref.shape
+    assert out.dtype == ref.dtype
+    assert out.numel() == ref.numel()
+    if out.numel():
+        assert torch.equal(out.cpu(), ref)

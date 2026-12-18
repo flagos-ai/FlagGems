@@ -97,6 +97,10 @@ def count_nonzero(x, dim=None):
         assert dim >= -x.ndim and dim < x.ndim, "Invalid dim"
         dim = dim % x.ndim
         shape = x.shape
+        if x.numel() == 0:
+            out_shape = list(shape)
+            del out_shape[dim]
+            return torch.zeros(out_shape, dtype=torch.int64, device=x.device)
         BLOCK_SIZE = 2048
         numel = x.numel()
         x = dim_compress(x, dim)
@@ -125,6 +129,8 @@ def count_nonzero(x, dim=None):
         count_nonzero_kernel[grid](x, out, shape[dim], numel)
         return out
     else:
+        if x.numel() == 0:
+            return torch.zeros((), dtype=torch.int64, device=x.device)
         x = x.contiguous().flatten()
         numel = x.numel()
 
