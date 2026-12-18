@@ -19,6 +19,8 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
 HARDTANH_MIN_MAX = [(-1.0, 1.0), (0.0, 1.0), (-0.5, 0.5), (-2.0, 0.5)]
 
 # Byte dtypes are supported natively and by the gems kernel; uint8 cannot take
@@ -59,7 +61,10 @@ def test_hardtanh_(shape, dtype):
     # Default limits [-1, 1] would be rejected for uint8; use a non-negative
     # range there and the default elsewhere.
     min_val, max_val = (0.0, 100.0) if dtype is torch.uint8 else (-1.0, 1.0)
-    ref_inp = utils.to_reference(inp.clone())
+    if IS_KUNLUNXIN:
+        ref_inp = utils.to_reference(inp.clone()).cpu()
+    else:
+        ref_inp = utils.to_reference(inp.clone())
 
     ref_out = torch.ops.aten.hardtanh_(ref_inp, min_val, max_val)
     res_out = flag_gems.hardtanh_(inp, min_val, max_val)
@@ -86,7 +91,10 @@ def test_hardtanh__explicit(shape, dtype, min_max):
     if dtype is torch.uint8 and min_val < 0:
         pytest.skip("ATen rejects hardtanh on unsigned types with negative limits")
     inp = _hardtanh_input(shape, dtype)
-    ref_inp = utils.to_reference(inp.clone())
+    if IS_KUNLUNXIN:
+        ref_inp = utils.to_reference(inp.clone()).cpu()
+    else:
+        ref_inp = utils.to_reference(inp.clone())
 
     ref_out = torch.ops.aten.hardtanh_(ref_inp, min_val, max_val)
     res_out = flag_gems.hardtanh_(inp, min_val, max_val)
@@ -112,7 +120,10 @@ def test_hardtanh__special_values(dtype):
         -2.0,
     ]
     inp = torch.tensor(values, dtype=dtype, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp.clone())
+    if IS_KUNLUNXIN:
+        ref_inp = utils.to_reference(inp.clone()).cpu()
+    else:
+        ref_inp = utils.to_reference(inp.clone())
 
     ref_out = torch.ops.aten.hardtanh_(ref_inp)
     res_out = flag_gems.hardtanh_(inp)
