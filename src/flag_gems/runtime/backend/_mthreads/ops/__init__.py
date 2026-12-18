@@ -328,6 +328,7 @@ from .special_ndtri import special_ndtri
 from .special_round import special_round
 from .special_round_out import special_round_out
 from .square_ import square_
+from .sub import sub, sub_
 from .tile import tile
 from .topk_w8a16_fp8 import topk_w8a16_fp8  # noqa: F401
 from .triangular_solve import triangular_solve, triangular_solve_out
@@ -694,6 +695,8 @@ __all__ = [
     "special_round",
     "special_round_out",
     "square_",
+    "sub",
+    "sub_",
     "tile",
     "topk_w8a16_fp8",
     "triangular_solve",
