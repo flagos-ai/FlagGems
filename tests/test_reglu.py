@@ -72,3 +72,18 @@ def test_reglu(shape, dtype):
     res_out = flag_gems.reglu(input_tensor)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.reglu
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("step", [1, 2])
+def test_reglu_sliced_projection(dtype, step):
+    # Use a nonzero storage offset, padded rows, and a partial output tile.
+    projection = torch.randn((65, 1088), dtype=dtype, device=flag_gems.device)
+    input_tensor = projection[:, 8 : 8 + 514 * step : step]
+    expected = _reference_reglu(input_tensor.cpu()).to(dtype)
+
+    result = flag_gems.reglu(input_tensor)
+
+    assert result.is_contiguous()
+    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
