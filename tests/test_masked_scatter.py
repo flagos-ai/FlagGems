@@ -130,14 +130,16 @@ def _generic_masked_scatter(inplace):
 
 @pytest.mark.masked_scatter
 @pytest.mark.parametrize("input_shape,mask_shape", EMPTY_BROADCAST_SHAPES)
-def test_masked_scatter_empty_broadcast(input_shape, mask_shape):
+def test_masked_scatter_empty_broadcast(input_shape, mask_shape, caplog):
     op = _generic_masked_scatter(inplace=False)
     inp = torch.ones(input_shape, dtype=torch.float32, device=flag_gems.device)
     mask = torch.ones(mask_shape, dtype=torch.bool, device=flag_gems.device)
     src = torch.empty(0, dtype=inp.dtype, device=inp.device)
 
     expected = torch.masked_scatter(inp.cpu(), mask.cpu(), src.cpu())
-    actual = op(inp, mask, src)
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(op)):
+        actual = op(inp, mask, src)
+    assert f"{utils.gems_log_prefix(op)} MASKED_SCATTER" in caplog.text
 
     assert actual.shape == expected.shape
     assert actual.stride() == expected.stride()
@@ -146,7 +148,9 @@ def test_masked_scatter_empty_broadcast(input_shape, mask_shape):
 
 @pytest.mark.masked_scatter_
 @pytest.mark.parametrize("input_shape,mask_shape", EMPTY_BROADCAST_SHAPES)
-def test_masked_scatter_inplace_empty_rejects_shape_change(input_shape, mask_shape):
+def test_masked_scatter_inplace_empty_rejects_shape_change(
+    input_shape, mask_shape, caplog
+):
     op = _generic_masked_scatter(inplace=True)
     inp = torch.ones(input_shape, dtype=torch.float32, device=flag_gems.device)
     mask = torch.ones(mask_shape, dtype=torch.bool, device=flag_gems.device)
@@ -155,8 +159,10 @@ def test_masked_scatter_inplace_empty_rejects_shape_change(input_shape, mask_sha
 
     with pytest.raises(RuntimeError, match="expand|broadcast"):
         inp.cpu().masked_scatter_(mask.cpu(), src.cpu())
-    with pytest.raises(RuntimeError, match="expand|broadcast"):
-        op(inp, mask, src)
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(op)):
+        with pytest.raises(RuntimeError, match="expand|broadcast"):
+            op(inp, mask, src)
+    assert f"{utils.gems_log_prefix(op)} MASKED_SCATTER_" in caplog.text
 
     assert inp.shape == original.shape
     assert inp.dtype == original.dtype
@@ -178,7 +184,7 @@ def test_masked_scatter_inplace_empty_rejects_shape_change(input_shape, mask_sha
     ids=["invalid_mask_dtype", "mismatched_source_dtype"],
 )
 def test_masked_scatter_empty_rejects_invalid_dtype(
-    inplace, mask_dtype, source_dtype, error
+    inplace, mask_dtype, source_dtype, error, caplog
 ):
     op = _generic_masked_scatter(inplace)
     inp = torch.empty((1, 0), dtype=torch.float32, device=flag_gems.device)
@@ -188,15 +194,18 @@ def test_masked_scatter_empty_rejects_invalid_dtype(
 
     with pytest.raises(RuntimeError, match=error):
         native(inp.cpu(), mask.cpu(), src.cpu())
-    with pytest.raises(RuntimeError, match=error):
-        op(inp, mask, src)
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(op)):
+        with pytest.raises(RuntimeError, match=error):
+            op(inp, mask, src)
+    expected_log = "MASKED_SCATTER_" if inplace else "MASKED_SCATTER"
+    assert f"{utils.gems_log_prefix(op)} {expected_log}" in caplog.text
 
 
 @pytest.mark.masked_scatter
 @pytest.mark.masked_scatter_
 @pytest.mark.parametrize("inplace", [False, True])
 @pytest.mark.parametrize("cpu_arg", ["mask", "source"])
-def test_masked_scatter_empty_rejects_mixed_devices(inplace, cpu_arg):
+def test_masked_scatter_empty_rejects_mixed_devices(inplace, cpu_arg, caplog):
     op = _generic_masked_scatter(inplace)
     inp = torch.empty((1, 0), dtype=torch.float32, device=flag_gems.device)
     mask = torch.empty_like(inp, dtype=torch.bool)
@@ -211,8 +220,11 @@ def test_masked_scatter_empty_rejects_mixed_devices(inplace, cpu_arg):
 
     with pytest.raises(RuntimeError, match="device"):
         native(inp, mask, src)
-    with pytest.raises(RuntimeError, match="same device"):
-        op(inp, mask, src)
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(op)):
+        with pytest.raises(RuntimeError, match="same device"):
+            op(inp, mask, src)
+    expected_log = "MASKED_SCATTER_" if inplace else "MASKED_SCATTER"
+    assert f"{utils.gems_log_prefix(op)} {expected_log}" in caplog.text
 
 
 # --- Ascend non-contiguous in-place destination regression (Issue #11885) ---
