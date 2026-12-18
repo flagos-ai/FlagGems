@@ -21,7 +21,7 @@ import torch
 
 import flag_gems
 
-from . import base, consts
+from . import base, consts, utils
 
 # mH is a zero-copy view op (last-two-dim conjugate transpose), so the measured
 # cost is host dispatch plus the one-program rank-guard launch, independent of
@@ -46,7 +46,7 @@ class MhBenchmark(base.Benchmark):
 
     def get_input_iter(self, cur_dtype) -> Generator:
         for shape in self.shapes:
-            inp = torch.randn(shape, dtype=cur_dtype, device=self.device)
+            inp = utils.randn(shape, dtype=cur_dtype, device=self.device)
             yield (inp,)
 
 

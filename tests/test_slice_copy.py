@@ -740,7 +740,8 @@ def test_slice_copy_int64_index():
         assert res_out.numel() == n
         # every element copied: the tail sums to 36, the rest are ones
         expected = (n - 8) + 36
-        assert res_out.to(torch.int64).sum().item() == expected
+        # Accumulate directly in int64 without materializing a ~16 GiB cast.
+        assert res_out.sum(dtype=torch.int64).item() == expected
     finally:
         del inp
         torch.cuda.empty_cache() if flag_gems.device != "cpu" else None

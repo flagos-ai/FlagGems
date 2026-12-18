@@ -23,7 +23,7 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.runtime.backend._ascend import heuristics_config_utils as _hcu
 from flag_gems.utils import libentry
-from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.gemm_contract import matrix_contract
 
 logger = logging.getLogger(__name__)
 
@@ -105,90 +105,102 @@ def bmm_kernel(
     DIVISIBLE_N: tl.constexpr,
     DIVISIBLE_K: tl.constexpr,
 ):
-    # batch offsets
-    pid_b = ext.program_id(2)
-    A += pid_b * M * K
-    B += pid_b * K * N
-    O += pid_b * M * N
+    # Persistent flattened grid: Ascend caps coreDim at 65535, so fold the
+    # (batch, M-tile, N-tile) launch into one grid axis and stride over it.
+    gridx = tl.cdiv(M, TILE_M)
+    gridy = tl.cdiv(N, TILE_N)
+    num_mn = gridx * gridy
+    total_tiles = num_mn * BATCH
+    start_pid = tl.program_id(0)
+    nprog = tl.num_programs(0)
+    for flat_pid in range(start_pid, total_tiles, nprog):
+        pid_b = (flat_pid // num_mn).to(tl.int64)
+        tile_pid = flat_pid % num_mn
+        A_b = A + pid_b * M * K
+        B_b = B + pid_b * K * N
+        O_b = O + pid_b * M * N
 
-    pidx = ext.program_id(0)
-    pidy = ext.program_id(1)
-    if GROUP_M == 1:
-        pid_m, pid_n = pidx, pidy
-    else:
-        # reorder CTAs
-        gridx = ext.num_programs(0)
-        gridy = ext.num_programs(1)
-        pid = pidx + pidy * gridx
-
-        num_CTA_per_group = gridy * GROUP_M
-
-        group_id = pid // num_CTA_per_group
-        inner_group_id = pid % num_CTA_per_group
-        GROUP_SIZE = tl.where(
-            (group_id * GROUP_M + GROUP_M) > gridx, gridx % GROUP_M, GROUP_M
-        )
-        pid_m = group_id * GROUP_M + inner_group_id % GROUP_SIZE
-        pid_n = inner_group_id // GROUP_SIZE
-
-    offs_m = pid_m * TILE_M + tl.arange(0, TILE_M)
-    offs_n = pid_n * TILE_N + tl.arange(0, TILE_N)
-    offs_k = tl.arange(0, TILE_K)
-
-    a_ptrs = A + offs_m[:, None] * K + offs_k[None, :]
-    b_ptrs = B + offs_k[:, None] * N + offs_n[None, :]
-    o_ptrs = O + offs_m[:, None] * N + offs_n[None, :]
-
-    if not DIVISIBLE_M:
-        mask_m = offs_m < M
-    if not DIVISIBLE_N:
-        mask_n = offs_n < N
-
-    num_iters = tl.cdiv(K, TILE_K)
-    o = tl.zeros((TILE_M, TILE_N), dtype=tl.float32)
-    for i in range(num_iters):
-        if DIVISIBLE_K:
-            mask_a = None if DIVISIBLE_M else mask_m[:, None]
-            mask_b = None if DIVISIBLE_N else mask_n[None, :]
+        pidx = tile_pid % gridx
+        pidy = tile_pid // gridx
+        if GROUP_M == 1:
+            pid_m, pid_n = pidx, pidy
         else:
-            mask_k = offs_k < K - i * TILE_K
-            mask_a = (
-                mask_k[None, :] if DIVISIBLE_M else mask_m[:, None] & mask_k[None, :]
+            # reorder CTAs
+            pid = pidx + pidy * gridx
+
+            num_CTA_per_group = gridy * GROUP_M
+
+            group_id = pid // num_CTA_per_group
+            inner_group_id = pid % num_CTA_per_group
+            GROUP_SIZE = tl.where(
+                (group_id * GROUP_M + GROUP_M) > gridx, gridx % GROUP_M, GROUP_M
             )
-            mask_b = (
-                mask_k[:, None] if DIVISIBLE_N else mask_k[:, None] & mask_n[None, :]
-            )
-        if DIVISIBLE_K and DIVISIBLE_M:
-            a = tl.load(a_ptrs)
+            pid_m = group_id * GROUP_M + inner_group_id % GROUP_SIZE
+            pid_n = inner_group_id // GROUP_SIZE
+
+        offs_m = pid_m * TILE_M + tl.arange(0, TILE_M)
+        offs_n = pid_n * TILE_N + tl.arange(0, TILE_N)
+        offs_k = tl.arange(0, TILE_K)
+
+        a_ptrs = A_b + offs_m[:, None] * K + offs_k[None, :]
+        b_ptrs = B_b + offs_k[:, None] * N + offs_n[None, :]
+        o_ptrs = O_b + offs_m[:, None] * N + offs_n[None, :]
+
+        if not DIVISIBLE_M:
+            mask_m = offs_m < M
+        if not DIVISIBLE_N:
+            mask_n = offs_n < N
+
+        num_iters = tl.cdiv(K, TILE_K)
+        o = tl.zeros((TILE_M, TILE_N), dtype=tl.float32)
+        for i in range(num_iters):
+            if DIVISIBLE_K:
+                mask_a = None if DIVISIBLE_M else mask_m[:, None]
+                mask_b = None if DIVISIBLE_N else mask_n[None, :]
+            else:
+                mask_k = offs_k < K - i * TILE_K
+                mask_a = (
+                    mask_k[None, :]
+                    if DIVISIBLE_M
+                    else mask_m[:, None] & mask_k[None, :]
+                )
+                mask_b = (
+                    mask_k[:, None]
+                    if DIVISIBLE_N
+                    else mask_k[:, None] & mask_n[None, :]
+                )
+            if DIVISIBLE_K and DIVISIBLE_M:
+                a = tl.load(a_ptrs)
+            else:
+                a = tl.load(a_ptrs, mask=mask_a, other=0.0)
+            if DIVISIBLE_K and DIVISIBLE_N:
+                b = tl.load(b_ptrs)
+            else:
+                b = tl.load(b_ptrs, mask=mask_b, other=0.0)
+
+            a_ptrs += TILE_K
+            b_ptrs += TILE_K * N
+
+            if DOT_PAD_ONLY_K:
+                extension.compile_hint(a, "dot_pad_only_k")
+                extension.compile_hint(b, "dot_pad_only_k")
+            o += tl.dot(a, b, allow_tf32=False)
+
+        if DIVISIBLE_M and DIVISIBLE_N:
+            mask_c = None
+        elif DIVISIBLE_M:
+            mask_c = mask_n[None, :]
+        elif DIVISIBLE_N:
+            mask_c = mask_m[:, None]
         else:
-            a = tl.load(a_ptrs, mask=mask_a, other=0.0)
-        if DIVISIBLE_K and DIVISIBLE_N:
-            b = tl.load(b_ptrs)
+            mask_c = mask_m[:, None] & mask_n[None, :]
+        if DIVISIBLE_M and DIVISIBLE_N:
+            tl.store(o_ptrs, o)
         else:
-            b = tl.load(b_ptrs, mask=mask_b, other=0.0)
-
-        a_ptrs += TILE_K
-        b_ptrs += TILE_K * N
-
-        if DOT_PAD_ONLY_K:
-            extension.compile_hint(a, "dot_pad_only_k")
-            extension.compile_hint(b, "dot_pad_only_k")
-        o += tl.dot(a, b, allow_tf32=False)
-
-    if DIVISIBLE_M and DIVISIBLE_N:
-        mask_c = None
-    elif DIVISIBLE_M:
-        mask_c = mask_n[None, :]
-    elif DIVISIBLE_N:
-        mask_c = mask_m[:, None]
-    else:
-        mask_c = mask_m[:, None] & mask_n[None, :]
-    if DIVISIBLE_M and DIVISIBLE_N:
-        tl.store(o_ptrs, o)
-    else:
-        tl.store(o_ptrs, o, mask_c)
+            tl.store(o_ptrs, o, mask_c)
 
 
+@matrix_contract(3, handle_empty=False)
 def bmm(A, B):
     logger.debug("GEMS_ASCEND BMM")
     assert A.ndim == 3 and B.ndim == 3, "Both the tensors must be 3-D"
@@ -222,9 +234,12 @@ def bmm(A, B):
     )
 
     grid_fn = lambda meta: (
-        triton.cdiv(meta["M"], meta["TILE_M"]),
-        triton.cdiv(meta["N"], meta["TILE_N"]),
-        batch,
+        min(
+            triton.cdiv(meta["M"], meta["TILE_M"])
+            * triton.cdiv(meta["N"], meta["TILE_N"])
+            * batch,
+            65535,
+        ),
     )
 
     with torch_device_fn.device(A.device):
@@ -237,7 +252,6 @@ def bmm(A, B):
             K,
             BATCH=batch,
             DOT_PAD_ONLY_K=dot_pad_only_k,
-            enable_auto_blockify=True,
         )
     return out
 
@@ -419,7 +433,6 @@ def _launch_tiled_gemm(a, b, out, tile, bias=None):
             multibuffer=True,
             unit_flag=True,
             sync_solver=False,
-            enable_auto_blockify=True,
         )
         if split > 1:
             _finish_split_gemm[(triton.cdiv(total, 256),)](
