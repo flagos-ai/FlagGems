@@ -169,10 +169,19 @@ SMALL_HEAD_DIM_CONFIGS = [
 configs += SMALL_HEAD_DIM_CONFIGS
 
 
+def _prune_attn_fwd_configs(configs, nargs, **kwargs):
+    head_dim = nargs.get("HEAD_DIM", kwargs.get("HEAD_DIM"))
+    if head_dim is None:
+        return configs
+    pruned = [cfg for cfg in configs if cfg.kwargs.get("BLOCK_N", 0) <= head_dim]
+    return pruned if pruned else configs
+
+
 @libentry()
 @libtuner(
     configs=list(filter(partial(keep, must_keep=SMALL_HEAD_DIM_CONFIGS), configs)),
     key=["KV_CTX", "HEAD_DIM"],
+    prune_configs_by={"early_config_prune": _prune_attn_fwd_configs},
 )
 @triton.jit
 def _attn_fwd(
@@ -904,12 +913,13 @@ def scaled_dot_product_attention_forward(
     else:
         sm_scale = scale
 
-    # Triton kernels require HEAD_DIM (constexpr block size) to be a power of 2.
-    # We pass HEAD_DIM = next_power_of_2(HEAD_DIM_K) as the SRAM block size and
+    # Triton kernels require HEAD_DIM (constexpr block size) to be a power of 2
+    # and at least 16 for tl.dot / BLOCK_N <= HEAD_DIM.
+    # We pass HEAD_DIM = max(16, next_power_of_2(HEAD_DIM_K)) as the SRAM block size and
     # HEAD_DIM_ACTUAL = HEAD_DIM_K as the real dimension, then mask inside the kernel.
     # No tensor padding needed.
     HEAD_DIM_ACTUAL = HEAD_DIM_K
-    HEAD_DIM_K = triton.next_power_of_2(HEAD_DIM_K)
+    HEAD_DIM_K = max(16, triton.next_power_of_2(HEAD_DIM_K))
 
     q_head_num = query.shape[1]
     kv_head_num = key.shape[1]
@@ -1033,11 +1043,11 @@ def scaled_dot_product_attention_backward(
     assert query.stride() == o.stride() == do.stride()
     assert key.stride() == value.stride()
 
-    # Triton kernels require BLOCK_DMODEL to be a power of 2.
-    # Pass BLOCK_DMODEL = next_power_of_2(HEAD_DIM_K) as the SRAM block size and
+    # Triton kernels require BLOCK_DMODEL to be a power of 2 and at least 16 for tl.dot.
+    # Pass BLOCK_DMODEL = max(16, next_power_of_2(HEAD_DIM_K)) as the SRAM block size and
     # BLOCK_DMODEL_ACTUAL = HEAD_DIM_K as the real dimension, masking inside kernels.
     BLOCK_DMODEL_ACTUAL = HEAD_DIM_K
-    BLOCK_DMODEL = triton.next_power_of_2(HEAD_DIM_K)
+    BLOCK_DMODEL = max(16, triton.next_power_of_2(HEAD_DIM_K))
     BATCH, Q_HEAD, Q_CTX = query.shape[:3]
     _, KV_HEAD, KV_CTX = key.shape[:3]
     group_head = Q_HEAD // KV_HEAD
