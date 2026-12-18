@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
-    <title>Coverage for src/flag_gems/ops/conv2d.py: 35%</title>
+    <title>Coverage for src/flag_gems/ops/conv2d.py: 32%</title>
     <link rel="icon" sizes="32x32" href="favicon_32_cb_c827f16f.png">
     <link rel="stylesheet" href="style_cb_4667309f.css" type="text/css">
     <script src="coverage_html_cb_dd2e7eb5.js" defer></script>
@@ -12,7 +12,7 @@
     <div class="content">
         <h1>
             <span class="text">Coverage for </span><b>src<span class="sep">/</span>flag_gems<span class="sep">/</span>ops<span class="sep">/</span>conv2d.py</b>:
-            <span class="pc_cov">35%</span>
+            <span class="pc_cov">32%</span>
         </h1>
         <aside id="help_panel_wrapper">
             <input id="help_panel_state" type="checkbox">
@@ -55,8 +55,8 @@
         </aside>
         <h2>
             <span class="text">209 statements &nbsp;</span>
-            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">74<span class="text"> run</span></button>
-            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">135<span class="text"> missing</span></button>
+            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">66<span class="text"> run</span></button>
+            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">143<span class="text"> missing</span></button>
             <button type="button" class="exc show_exc button_toggle_exc" value="exc" data-shortcut="x" title="Toggle lines excluded">0<span class="text"> excluded</span></button>
         </h2>
         <p class="text">
@@ -65,7 +65,7 @@
             <a id="nextFileLink" class="nav" href="z_9da6d0618c696fa0_conv3d_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.15.2">coverage.py v7.15.2</a>,
-            created at 2026-12-17 07:49 +0000
+            created at 2026-12-18 02:39 +0000
         </p>
         <aside class="hidden">
             <button type="button" class="button_next_chunk" data-shortcut="j"></button>
@@ -487,20 +487,20 @@
     <p class="pln"><span class="n"><a id="t405" href="#t405">405</a></span><span class="t">        <span class="com"># which violates the K >= 16 constraint. Pad input/weight channels to 16.</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t406" href="#t406">406</a></span><span class="t">        <span class="nam">_MIN_DOT_K</span> <span class="op">=</span> <span class="num">16</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t407" href="#t407">407</a></span><span class="t">        <span class="key">if</span> <span class="nam">weight_c</span> <span class="op">&lt;</span> <span class="nam">_MIN_DOT_K</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t408" href="#t408">408</a></span><span class="t">            <span class="nam">pad_c</span> <span class="op">=</span> <span class="nam">_MIN_DOT_K</span> <span class="op">-</span> <span class="nam">weight_c</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t409" href="#t409">409</a></span><span class="t">            <span class="key">if</span> <span class="nam">groups</span> <span class="op">==</span> <span class="num">1</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t408" href="#t408">408</a></span><span class="t">            <span class="nam">pad_c</span> <span class="op">=</span> <span class="nam">_MIN_DOT_K</span> <span class="op">-</span> <span class="nam">weight_c</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t409" href="#t409">409</a></span><span class="t">            <span class="key">if</span> <span class="nam">groups</span> <span class="op">==</span> <span class="num">1</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t410" href="#t410">410</a></span><span class="t">                <span class="com"># Simple case: pad channel dim at the end</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis show_mis"><span class="n"><a id="t411" href="#t411">411</a></span><span class="t">                <span class="nam">input</span> <span class="op">=</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">nn</span><span class="op">.</span><span class="nam">functional</span><span class="op">.</span><span class="nam">pad</span><span class="op">(</span><span class="nam">input</span><span class="op">,</span> <span class="op">(</span><span class="num">0</span><span class="op">,</span> <span class="num">0</span><span class="op">,</span> <span class="num">0</span><span class="op">,</span> <span class="num">0</span><span class="op">,</span> <span class="num">0</span><span class="op">,</span> <span class="nam">pad_c</span><span class="op">)</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t412" href="#t412">412</a></span><span class="t">            <span class="key">else</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t413" href="#t413">413</a></span><span class="t">                <span class="com"># For grouped conv, must pad each group's channels independently.</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t414" href="#t414">414</a></span><span class="t">                <span class="com"># Reshape to (N, groups, weight_c, H, W), pad weight_c dim, reshape back.</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t415" href="#t415">415</a></span><span class="t">                <span class="nam">N</span><span class="op">,</span> <span class="nam">C</span><span class="op">,</span> <span class="nam">H</span><span class="op">,</span> <span class="nam">W</span> <span class="op">=</span> <span class="nam">input</span><span class="op">.</span><span class="nam">shape</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t416" href="#t416">416</a></span><span class="t">                <span class="nam">input</span> <span class="op">=</span> <span class="nam">input</span><span class="op">.</span><span class="nam">reshape</span><span class="op">(</span><span class="nam">N</span><span class="op">,</span> <span class="nam">groups</span><span class="op">,</span> <span class="nam">weight_c</span><span class="op">,</span> <span class="nam">H</span><span class="op">,</span> <span class="nam">W</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t417" href="#t417">417</a></span><span class="t">                <span class="nam">input</span> <span class="op">=</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">nn</span><span class="op">.</span><span class="nam">functional</span><span class="op">.</span><span class="nam">pad</span><span class="op">(</span><span class="nam">input</span><span class="op">,</span> <span class="op">(</span><span class="num">0</span><span class="op">,</span> <span class="num">0</span><span class="op">,</span> <span class="num">0</span><span class="op">,</span> <span class="num">0</span><span class="op">,</span> <span class="num">0</span><span class="op">,</span> <span class="nam">pad_c</span><span class="op">)</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t418" href="#t418">418</a></span><span class="t">                <span class="nam">input</span> <span class="op">=</span> <span class="nam">input</span><span class="op">.</span><span class="nam">reshape</span><span class="op">(</span><span class="nam">N</span><span class="op">,</span> <span class="nam">groups</span> <span class="op">*</span> <span class="op">(</span><span class="nam">weight_c</span> <span class="op">+</span> <span class="nam">pad_c</span><span class="op">)</span><span class="op">,</span> <span class="nam">H</span><span class="op">,</span> <span class="nam">W</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t415" href="#t415">415</a></span><span class="t">                <span class="nam">N</span><span class="op">,</span> <span class="nam">C</span><span class="op">,</span> <span class="nam">H</span><span class="op">,</span> <span class="nam">W</span> <span class="op">=</span> <span class="nam">input</span><span class="op">.</span><span class="nam">shape</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t416" href="#t416">416</a></span><span class="t">                <span class="nam">input</span> <span class="op">=</span> <span class="nam">input</span><span class="op">.</span><span class="nam">reshape</span><span class="op">(</span><span class="nam">N</span><span class="op">,</span> <span class="nam">groups</span><span class="op">,</span> <span class="nam">weight_c</span><span class="op">,</span> <span class="nam">H</span><span class="op">,</span> <span class="nam">W</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t417" href="#t417">417</a></span><span class="t">                <span class="nam">input</span> <span class="op">=</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">nn</span><span class="op">.</span><span class="nam">functional</span><span class="op">.</span><span class="nam">pad</span><span class="op">(</span><span class="nam">input</span><span class="op">,</span> <span class="op">(</span><span class="num">0</span><span class="op">,</span> <span class="num">0</span><span class="op">,</span> <span class="num">0</span><span class="op">,</span> <span class="num">0</span><span class="op">,</span> <span class="num">0</span><span class="op">,</span> <span class="nam">pad_c</span><span class="op">)</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t418" href="#t418">418</a></span><span class="t">                <span class="nam">input</span> <span class="op">=</span> <span class="nam">input</span><span class="op">.</span><span class="nam">reshape</span><span class="op">(</span><span class="nam">N</span><span class="op">,</span> <span class="nam">groups</span> <span class="op">*</span> <span class="op">(</span><span class="nam">weight_c</span> <span class="op">+</span> <span class="nam">pad_c</span><span class="op">)</span><span class="op">,</span> <span class="nam">H</span><span class="op">,</span> <span class="nam">W</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t419" href="#t419">419</a></span><span class="t">            <span class="com"># Pad weight: (out_c, weight_c, kH, kW) -> (out_c, weight_c+pad_c, kH, kW)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t420" href="#t420">420</a></span><span class="t">            <span class="nam">weight</span> <span class="op">=</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">nn</span><span class="op">.</span><span class="nam">functional</span><span class="op">.</span><span class="nam">pad</span><span class="op">(</span><span class="nam">weight</span><span class="op">,</span> <span class="op">(</span><span class="num">0</span><span class="op">,</span> <span class="num">0</span><span class="op">,</span> <span class="num">0</span><span class="op">,</span> <span class="num">0</span><span class="op">,</span> <span class="num">0</span><span class="op">,</span> <span class="nam">pad_c</span><span class="op">)</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t421" href="#t421">421</a></span><span class="t">            <span class="nam">weight_c</span> <span class="op">=</span> <span class="nam">weight_c</span> <span class="op">+</span> <span class="nam">pad_c</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t420" href="#t420">420</a></span><span class="t">            <span class="nam">weight</span> <span class="op">=</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">nn</span><span class="op">.</span><span class="nam">functional</span><span class="op">.</span><span class="nam">pad</span><span class="op">(</span><span class="nam">weight</span><span class="op">,</span> <span class="op">(</span><span class="num">0</span><span class="op">,</span> <span class="num">0</span><span class="op">,</span> <span class="num">0</span><span class="op">,</span> <span class="num">0</span><span class="op">,</span> <span class="num">0</span><span class="op">,</span> <span class="nam">pad_c</span><span class="op">)</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t421" href="#t421">421</a></span><span class="t">            <span class="nam">weight_c</span> <span class="op">=</span> <span class="nam">weight_c</span> <span class="op">+</span> <span class="nam">pad_c</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t422" href="#t422">422</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t423" href="#t423">423</a></span><span class="t">        <span class="nam">out_height</span> <span class="op">=</span> <span class="nam">conv2d_output_size</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
     <p class="run run2"><span class="n"><a id="t424" href="#t424">424</a></span><span class="t">            <span class="nam">input_height</span><span class="op">,</span> <span class="nam">weight_height</span><span class="op">,</span> <span class="nam">stride_height</span><span class="op">,</span> <span class="nam">padding_height</span><span class="op">,</span> <span class="nam">dilation_height</span>&nbsp;</span><span class="r"></span></p>
@@ -814,7 +814,7 @@
             <a class="nav" href="z_9da6d0618c696fa0_conv3d_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.15.2">coverage.py v7.15.2</a>,
-            created at 2026-12-17 07:49 +0000
+            created at 2026-12-18 02:39 +0000
         </p>
     </div>
 </footer>

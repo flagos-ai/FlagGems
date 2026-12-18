@@ -65,7 +65,7 @@
             <a id="nextFileLink" class="nav" href="z_f542f26356a1113a___init___py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.15.2">coverage.py v7.15.2</a>,
-            created at 2026-12-17 08:32 +0000
+            created at 2026-12-17 18:36 +0000
         </p>
         <aside class="hidden">
             <button type="button" class="button_next_chunk" data-shortcut="j"></button>
@@ -358,10 +358,10 @@
     <p class="run"><span class="n"><a id="t276" href="#t276">276</a></span><span class="t">    <span class="nam">tile_size</span> <span class="op">=</span> <span class="nam">args</span><span class="op">[</span><span class="str">"TILE_N"</span><span class="op">]</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t277" href="#t277">277</a></span><span class="t">    <span class="key">if</span> <span class="nam">tile_size</span> <span class="op">&lt;</span> <span class="num">2048</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t278" href="#t278">278</a></span><span class="t">        <span class="key">return</span> <span class="num">4</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t279" href="#t279">279</a></span><span class="t">    <span class="key">elif</span> <span class="nam">tile_size</span> <span class="op">&lt;</span> <span class="num">4096</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t279" href="#t279">279</a></span><span class="t">    <span class="key">elif</span> <span class="nam">tile_size</span> <span class="op">&lt;</span> <span class="num">4096</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis show_mis"><span class="n"><a id="t280" href="#t280">280</a></span><span class="t">        <span class="key">return</span> <span class="num">8</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t281" href="#t281">281</a></span><span class="t">    <span class="key">else</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t282" href="#t282">282</a></span><span class="t">        <span class="key">return</span> <span class="num">16</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t282" href="#t282">282</a></span><span class="t">        <span class="key">return</span> <span class="num">16</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t283" href="#t283">283</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t284" href="#t284">284</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t285" href="#t285">285</a></span><span class="t"><span class="key">def</span> <span class="nam">softmax_heur_tile_n_bwd_non_inner</span><span class="op">(</span><span class="nam">args</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
@@ -393,11 +393,11 @@
     <p class="pln"><span class="n"><a id="t311" href="#t311">311</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t312" href="#t312">312</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t313" href="#t313">313</a></span><span class="t"><span class="key">def</span> <span class="nam">upsample_nearest1d_SAME_L</span><span class="op">(</span><span class="nam">args</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t314" href="#t314">314</a></span><span class="t">    <span class="key">return</span> <span class="nam">args</span><span class="op">[</span><span class="str">"OL"</span><span class="op">]</span> <span class="op">==</span> <span class="nam">args</span><span class="op">[</span><span class="str">"IL"</span><span class="op">]</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t314" href="#t314">314</a></span><span class="t">    <span class="key">return</span> <span class="nam">args</span><span class="op">[</span><span class="str">"OL"</span><span class="op">]</span> <span class="op">==</span> <span class="nam">args</span><span class="op">[</span><span class="str">"IL"</span><span class="op">]</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t315" href="#t315">315</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t316" href="#t316">316</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t317" href="#t317">317</a></span><span class="t"><span class="key">def</span> <span class="nam">upsample_nearest1d_USE_INT32_IDX</span><span class="op">(</span><span class="nam">args</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t318" href="#t318">318</a></span><span class="t">    <span class="key">return</span> <span class="nam">args</span><span class="op">[</span><span class="str">"N"</span><span class="op">]</span> <span class="op">*</span> <span class="nam">args</span><span class="op">[</span><span class="str">"C"</span><span class="op">]</span> <span class="op">*</span> <span class="nam">args</span><span class="op">[</span><span class="str">"OL"</span><span class="op">]</span> <span class="op">&lt;=</span> <span class="op">(</span><span class="num">2</span><span class="op">**</span><span class="num">31</span> <span class="op">-</span> <span class="num">1</span><span class="op">)</span>  <span class="com"># INT32 MAX</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t318" href="#t318">318</a></span><span class="t">    <span class="key">return</span> <span class="nam">args</span><span class="op">[</span><span class="str">"N"</span><span class="op">]</span> <span class="op">*</span> <span class="nam">args</span><span class="op">[</span><span class="str">"C"</span><span class="op">]</span> <span class="op">*</span> <span class="nam">args</span><span class="op">[</span><span class="str">"OL"</span><span class="op">]</span> <span class="op">&lt;=</span> <span class="op">(</span><span class="num">2</span><span class="op">**</span><span class="num">31</span> <span class="op">-</span> <span class="num">1</span><span class="op">)</span>  <span class="com"># INT32 MAX</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t319" href="#t319">319</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t320" href="#t320">320</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t321" href="#t321">321</a></span><span class="t"><span class="key">def</span> <span class="nam">upsample_nearest2d_SAME_H</span><span class="op">(</span><span class="nam">args</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
@@ -653,7 +653,7 @@
             <a class="nav" href="z_f542f26356a1113a___init___py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.15.2">coverage.py v7.15.2</a>,
-            created at 2026-12-17 08:32 +0000
+            created at 2026-12-17 18:36 +0000
         </p>
     </div>
 </footer>

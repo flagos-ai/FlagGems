@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
-    <title>Coverage for src/flag_gems/ops/topk.py: 14%</title>
+    <title>Coverage for src/flag_gems/ops/topk.py: 17%</title>
     <link rel="icon" sizes="32x32" href="favicon_32_cb_c827f16f.png">
     <link rel="stylesheet" href="style_cb_4667309f.css" type="text/css">
     <script src="coverage_html_cb_dd2e7eb5.js" defer></script>
@@ -12,7 +12,7 @@
     <div class="content">
         <h1>
             <span class="text">Coverage for </span><b>src<span class="sep">/</span>flag_gems<span class="sep">/</span>ops<span class="sep">/</span>topk.py</b>:
-            <span class="pc_cov">14%</span>
+            <span class="pc_cov">17%</span>
         </h1>
         <aside id="help_panel_wrapper">
             <input id="help_panel_state" type="checkbox">
@@ -55,8 +55,8 @@
         </aside>
         <h2>
             <span class="text">384 statements &nbsp;</span>
-            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">54<span class="text"> run</span></button>
-            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">330<span class="text"> missing</span></button>
+            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">64<span class="text"> run</span></button>
+            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">320<span class="text"> missing</span></button>
             <button type="button" class="exc show_exc button_toggle_exc" value="exc" data-shortcut="x" title="Toggle lines excluded">0<span class="text"> excluded</span></button>
         </h2>
         <p class="text">
@@ -65,7 +65,7 @@
             <a id="nextFileLink" class="nav" href="z_9da6d0618c696fa0_topk_backward_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.15.2">coverage.py v7.15.2</a>,
-            created at 2026-12-17 13:00 +0800
+            created at 2026-12-18 02:14 +0800
         </p>
         <aside class="hidden">
             <button type="button" class="button_next_chunk" data-shortcut="j"></button>
@@ -624,18 +624,18 @@
     <p class="pln"><span class="n"><a id="t542" href="#t542">542</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t543" href="#t543">543</a></span><span class="t"><span class="key">def</span> <span class="nam">_get_topk_radix_tle_config</span><span class="op">(</span><span class="nam">x_dtype</span><span class="op">,</span> <span class="nam">topk_elem_cnt</span><span class="op">,</span> <span class="nam">k</span><span class="op">,</span> <span class="nam">k_pad</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t544" href="#t544">544</a></span><span class="t">    <span class="com"># Base heuristic, used when no measured override applies.</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t545" href="#t545">545</a></span><span class="t">    <span class="nam">block_n_radix</span> <span class="op">=</span> <span class="nam">max</span><span class="op">(</span><span class="nam">k_pad</span><span class="op">,</span> <span class="nam">min</span><span class="op">(</span><span class="num">512</span><span class="op">,</span> <span class="nam">triton</span><span class="op">.</span><span class="nam">next_power_of_2</span><span class="op">(</span><span class="nam">topk_elem_cnt</span><span class="op">)</span><span class="op">)</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t546" href="#t546">546</a></span><span class="t">    <span class="nam">block_n_radix</span> <span class="op">=</span> <span class="nam">min</span><span class="op">(</span><span class="nam">block_n_radix</span><span class="op">,</span> <span class="num">1024</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t547" href="#t547">547</a></span><span class="t">    <span class="nam">radix_bits</span> <span class="op">=</span> <span class="num">4</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t548" href="#t548">548</a></span><span class="t">    <span class="nam">num_warps</span> <span class="op">=</span> <span class="num">4</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t545" href="#t545">545</a></span><span class="t">    <span class="nam">block_n_radix</span> <span class="op">=</span> <span class="nam">max</span><span class="op">(</span><span class="nam">k_pad</span><span class="op">,</span> <span class="nam">min</span><span class="op">(</span><span class="num">512</span><span class="op">,</span> <span class="nam">triton</span><span class="op">.</span><span class="nam">next_power_of_2</span><span class="op">(</span><span class="nam">topk_elem_cnt</span><span class="op">)</span><span class="op">)</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t546" href="#t546">546</a></span><span class="t">    <span class="nam">block_n_radix</span> <span class="op">=</span> <span class="nam">min</span><span class="op">(</span><span class="nam">block_n_radix</span><span class="op">,</span> <span class="num">1024</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t547" href="#t547">547</a></span><span class="t">    <span class="nam">radix_bits</span> <span class="op">=</span> <span class="num">4</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t548" href="#t548">548</a></span><span class="t">    <span class="nam">num_warps</span> <span class="op">=</span> <span class="num">4</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t549" href="#t549">549</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t550" href="#t550">550</a></span><span class="t">    <span class="nam">best_min</span> <span class="op">=</span> <span class="op">-</span><span class="num">1</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t551" href="#t551">551</a></span><span class="t">    <span class="key">for</span> <span class="nam">min_elem</span><span class="op">,</span> <span class="nam">config</span> <span class="key">in</span> <span class="nam">_TOPK_RADIX_TLE_TUNED_CONFIGS</span><span class="op">.</span><span class="nam">get</span><span class="op">(</span><span class="op">(</span><span class="nam">x_dtype</span><span class="op">,</span> <span class="nam">k</span><span class="op">)</span><span class="op">,</span> <span class="op">(</span><span class="op">)</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t552" href="#t552">552</a></span><span class="t">        <span class="key">if</span> <span class="nam">min_elem</span> <span class="op">&lt;=</span> <span class="nam">topk_elem_cnt</span> <span class="key">and</span> <span class="nam">min_elem</span> <span class="op">></span> <span class="nam">best_min</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t553" href="#t553">553</a></span><span class="t">            <span class="nam">best_min</span> <span class="op">=</span> <span class="nam">min_elem</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t554" href="#t554">554</a></span><span class="t">            <span class="nam">block_n_radix</span><span class="op">,</span> <span class="nam">radix_bits</span><span class="op">,</span> <span class="nam">num_warps</span> <span class="op">=</span> <span class="nam">config</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t550" href="#t550">550</a></span><span class="t">    <span class="nam">best_min</span> <span class="op">=</span> <span class="op">-</span><span class="num">1</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t551" href="#t551">551</a></span><span class="t">    <span class="key">for</span> <span class="nam">min_elem</span><span class="op">,</span> <span class="nam">config</span> <span class="key">in</span> <span class="nam">_TOPK_RADIX_TLE_TUNED_CONFIGS</span><span class="op">.</span><span class="nam">get</span><span class="op">(</span><span class="op">(</span><span class="nam">x_dtype</span><span class="op">,</span> <span class="nam">k</span><span class="op">)</span><span class="op">,</span> <span class="op">(</span><span class="op">)</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t552" href="#t552">552</a></span><span class="t">        <span class="key">if</span> <span class="nam">min_elem</span> <span class="op">&lt;=</span> <span class="nam">topk_elem_cnt</span> <span class="key">and</span> <span class="nam">min_elem</span> <span class="op">></span> <span class="nam">best_min</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t553" href="#t553">553</a></span><span class="t">            <span class="nam">best_min</span> <span class="op">=</span> <span class="nam">min_elem</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t554" href="#t554">554</a></span><span class="t">            <span class="nam">block_n_radix</span><span class="op">,</span> <span class="nam">radix_bits</span><span class="op">,</span> <span class="nam">num_warps</span> <span class="op">=</span> <span class="nam">config</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t555" href="#t555">555</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t556" href="#t556">556</a></span><span class="t">    <span class="key">return</span> <span class="nam">block_n_radix</span><span class="op">,</span> <span class="nam">radix_bits</span><span class="op">,</span> <span class="nam">num_warps</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t556" href="#t556">556</a></span><span class="t">    <span class="key">return</span> <span class="nam">block_n_radix</span><span class="op">,</span> <span class="nam">radix_bits</span><span class="op">,</span> <span class="nam">num_warps</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t557" href="#t557">557</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t558" href="#t558">558</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t559" href="#t559">559</a></span><span class="t"><span class="key">def</span> <span class="nam">topk</span><span class="op">(</span><span class="nam">x</span><span class="op">,</span> <span class="nam">k</span><span class="op">,</span> <span class="nam">dim</span><span class="op">=</span><span class="op">-</span><span class="num">1</span><span class="op">,</span> <span class="nam">largest</span><span class="op">=</span><span class="key">True</span><span class="op">,</span> <span class="nam">sorted</span><span class="op">=</span><span class="key">True</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
@@ -789,7 +789,7 @@
             <a class="nav" href="z_9da6d0618c696fa0_topk_backward_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.15.2">coverage.py v7.15.2</a>,
-            created at 2026-12-17 13:00 +0800
+            created at 2026-12-18 02:14 +0800
         </p>
     </div>
 </footer>

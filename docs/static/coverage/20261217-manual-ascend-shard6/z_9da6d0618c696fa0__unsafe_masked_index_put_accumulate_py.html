@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
-    <title>Coverage for src/flag_gems/ops/_unsafe_masked_index_put_accumulate.py: 26%</title>
+    <title>Coverage for src/flag_gems/ops/_unsafe_masked_index_put_accumulate.py: 30%</title>
     <link rel="icon" sizes="32x32" href="favicon_32_cb_c827f16f.png">
     <link rel="stylesheet" href="style_cb_4667309f.css" type="text/css">
     <script src="coverage_html_cb_dd2e7eb5.js" defer></script>
@@ -12,7 +12,7 @@
     <div class="content">
         <h1>
             <span class="text">Coverage for </span><b>src<span class="sep">/</span>flag_gems<span class="sep">/</span>ops<span class="sep">/</span>_unsafe_masked_index_put_accumulate.py</b>:
-            <span class="pc_cov">26%</span>
+            <span class="pc_cov">30%</span>
         </h1>
         <aside id="help_panel_wrapper">
             <input id="help_panel_state" type="checkbox">
@@ -55,8 +55,8 @@
         </aside>
         <h2>
             <span class="text">112 statements &nbsp;</span>
-            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">29<span class="text"> run</span></button>
-            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">83<span class="text"> missing</span></button>
+            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">34<span class="text"> run</span></button>
+            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">78<span class="text"> missing</span></button>
             <button type="button" class="exc show_exc button_toggle_exc" value="exc" data-shortcut="x" title="Toggle lines excluded">0<span class="text"> excluded</span></button>
         </h2>
         <p class="text">
@@ -65,7 +65,7 @@
             <a id="nextFileLink" class="nav" href="z_9da6d0618c696fa0__upsample_bilinear2d_aa_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.15.2">coverage.py v7.15.2</a>,
-            created at 2026-12-17 13:05 +0800
+            created at 2026-12-18 02:22 +0800
         </p>
         <aside class="hidden">
             <button type="button" class="button_next_chunk" data-shortcut="j"></button>
@@ -247,10 +247,10 @@
     <p class="pln"><span class="n"><a id="t165" href="#t165">165</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t166" href="#t166">166</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t167" href="#t167">167</a></span><span class="t"><span class="key">def</span> <span class="nam">_invoke</span><span class="op">(</span><span class="nam">inputs</span><span class="op">,</span> <span class="nam">p</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t168" href="#t168">168</a></span><span class="t">    <span class="nam">x</span> <span class="op">=</span> <span class="nam">inputs</span><span class="op">[</span><span class="num">0</span><span class="op">]</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t169" href="#t169">169</a></span><span class="t">    <span class="key">return</span> <span class="nam">indexed</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t170" href="#t170">170</a></span><span class="t">        <span class="nam">inputs</span><span class="op">[</span><span class="num">1</span><span class="op">]</span><span class="op">,</span> <span class="nam">x</span><span class="op">,</span> <span class="nam">p</span><span class="op">[</span><span class="str">"indices"</span><span class="op">]</span><span class="op">,</span> <span class="num">1</span><span class="op">,</span> <span class="nam">p</span><span class="op">[</span><span class="str">"mask"</span><span class="op">]</span><span class="op">,</span> <span class="nam">clamp</span><span class="op">=</span><span class="nam">_INDEX_CLAMP</span><span class="op">,</span> <span class="nam">initial</span><span class="op">=</span><span class="nam">x</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t171" href="#t171">171</a></span><span class="t">    <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t168" href="#t168">168</a></span><span class="t">    <span class="nam">x</span> <span class="op">=</span> <span class="nam">inputs</span><span class="op">[</span><span class="num">0</span><span class="op">]</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t169" href="#t169">169</a></span><span class="t">    <span class="key">return</span> <span class="nam">indexed</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t170" href="#t170">170</a></span><span class="t">        <span class="nam">inputs</span><span class="op">[</span><span class="num">1</span><span class="op">]</span><span class="op">,</span> <span class="nam">x</span><span class="op">,</span> <span class="nam">p</span><span class="op">[</span><span class="str">"indices"</span><span class="op">]</span><span class="op">,</span> <span class="num">1</span><span class="op">,</span> <span class="nam">p</span><span class="op">[</span><span class="str">"mask"</span><span class="op">]</span><span class="op">,</span> <span class="nam">clamp</span><span class="op">=</span><span class="nam">_INDEX_CLAMP</span><span class="op">,</span> <span class="nam">initial</span><span class="op">=</span><span class="nam">x</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t171" href="#t171">171</a></span><span class="t">    <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t172" href="#t172">172</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t173" href="#t173">173</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t174" href="#t174">174</a></span><span class="t"><span class="key">class</span> <span class="nam">IndexBackwardFunction</span><span class="op">(</span><span class="nam">torch</span><span class="op">.</span><span class="nam">autograd</span><span class="op">.</span><span class="nam">Function</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
@@ -285,9 +285,9 @@
     <p class="pln"><span class="n"><a id="t203" href="#t203">203</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t204" href="#t204">204</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t205" href="#t205">205</a></span><span class="t"><span class="key">def</span> <span class="nam">index_autograd</span><span class="op">(</span><span class="nam">inputs</span><span class="op">,</span> <span class="nam">p</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t206" href="#t206">206</a></span><span class="t">    <span class="key">if</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">is_grad_enabled</span><span class="op">(</span><span class="op">)</span> <span class="key">and</span> <span class="nam">any</span><span class="op">(</span><span class="op">(</span><span class="nam">t</span><span class="op">.</span><span class="nam">requires_grad</span> <span class="key">for</span> <span class="nam">t</span> <span class="key">in</span> <span class="nam">inputs</span><span class="op">)</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t206" href="#t206">206</a></span><span class="t">    <span class="key">if</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">is_grad_enabled</span><span class="op">(</span><span class="op">)</span> <span class="key">and</span> <span class="nam">any</span><span class="op">(</span><span class="op">(</span><span class="nam">t</span><span class="op">.</span><span class="nam">requires_grad</span> <span class="key">for</span> <span class="nam">t</span> <span class="key">in</span> <span class="nam">inputs</span><span class="op">)</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis show_mis"><span class="n"><a id="t207" href="#t207">207</a></span><span class="t">        <span class="key">return</span> <span class="nam">IndexBackwardFunction</span><span class="op">.</span><span class="nam">apply</span><span class="op">(</span><span class="nam">p</span><span class="op">,</span> <span class="op">*</span><span class="nam">inputs</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t208" href="#t208">208</a></span><span class="t">    <span class="key">return</span> <span class="nam">_invoke</span><span class="op">(</span><span class="nam">inputs</span><span class="op">,</span> <span class="nam">p</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t208" href="#t208">208</a></span><span class="t">    <span class="key">return</span> <span class="nam">_invoke</span><span class="op">(</span><span class="nam">inputs</span><span class="op">,</span> <span class="nam">p</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t209" href="#t209">209</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t210" href="#t210">210</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t211" href="#t211">211</a></span><span class="t"><span class="op">@</span><span class="nam">torch</span><span class="op">.</span><span class="nam">autograd</span><span class="op">.</span><span class="nam">function</span><span class="op">.</span><span class="nam">once_differentiable</span>&nbsp;</span><span class="r"></span></p>
@@ -296,7 +296,7 @@
     <p class="pln"><span class="n"><a id="t214" href="#t214">214</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t215" href="#t215">215</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t216" href="#t216">216</a></span><span class="t"><span class="key">def</span> <span class="nam">_unsafe_masked_index_put_accumulate</span><span class="op">(</span><span class="nam">inp</span><span class="op">,</span> <span class="nam">mask</span><span class="op">,</span> <span class="nam">indices</span><span class="op">,</span> <span class="nam">values</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t217" href="#t217">217</a></span><span class="t">    <span class="key">return</span> <span class="nam">index_autograd</span><span class="op">(</span><span class="op">[</span><span class="nam">inp</span><span class="op">,</span> <span class="nam">values</span><span class="op">]</span><span class="op">,</span> <span class="op">{</span><span class="str">"mask"</span><span class="op">:</span> <span class="nam">mask</span><span class="op">,</span> <span class="str">"indices"</span><span class="op">:</span> <span class="nam">indices</span><span class="op">}</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t217" href="#t217">217</a></span><span class="t">    <span class="key">return</span> <span class="nam">index_autograd</span><span class="op">(</span><span class="op">[</span><span class="nam">inp</span><span class="op">,</span> <span class="nam">values</span><span class="op">]</span><span class="op">,</span> <span class="op">{</span><span class="str">"mask"</span><span class="op">:</span> <span class="nam">mask</span><span class="op">,</span> <span class="str">"indices"</span><span class="op">:</span> <span class="nam">indices</span><span class="op">}</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t218" href="#t218">218</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t219" href="#t219">219</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t220" href="#t220">220</a></span><span class="t"><span class="nam">__all__</span> <span class="op">=</span> <span class="op">[</span>&nbsp;</span><span class="r"></span></p>
@@ -312,7 +312,7 @@
             <a class="nav" href="z_9da6d0618c696fa0__upsample_bilinear2d_aa_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.15.2">coverage.py v7.15.2</a>,
-            created at 2026-12-17 13:05 +0800
+            created at 2026-12-18 02:22 +0800
         </p>
     </div>
 </footer>

@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
-    <title>Coverage for src/flag_gems/ops/linalg_qr.py: 11%</title>
+    <title>Coverage for src/flag_gems/ops/linalg_qr.py: 12%</title>
     <link rel="icon" sizes="32x32" href="favicon_32_cb_c827f16f.png">
     <link rel="stylesheet" href="style_cb_4667309f.css" type="text/css">
     <script src="coverage_html_cb_dd2e7eb5.js" defer></script>
@@ -12,7 +12,7 @@
     <div class="content">
         <h1>
             <span class="text">Coverage for </span><b>src<span class="sep">/</span>flag_gems<span class="sep">/</span>ops<span class="sep">/</span>linalg_qr.py</b>:
-            <span class="pc_cov">11%</span>
+            <span class="pc_cov">12%</span>
         </h1>
         <aside id="help_panel_wrapper">
             <input id="help_panel_state" type="checkbox">
@@ -55,8 +55,8 @@
         </aside>
         <h2>
             <span class="text">1342 statements &nbsp;</span>
-            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">150<span class="text"> run</span></button>
-            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">1192<span class="text"> missing</span></button>
+            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">160<span class="text"> run</span></button>
+            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">1182<span class="text"> missing</span></button>
             <button type="button" class="exc show_exc button_toggle_exc" value="exc" data-shortcut="x" title="Toggle lines excluded">0<span class="text"> excluded</span></button>
         </h2>
         <p class="text">
@@ -65,7 +65,7 @@
             <a id="nextFileLink" class="nav" href="z_9da6d0618c696fa0_linalg_slogdet_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.15.2">coverage.py v7.15.2</a>,
-            created at 2026-12-17 13:05 +0800
+            created at 2026-12-18 02:22 +0800
         </p>
         <aside class="hidden">
             <button type="button" class="button_next_chunk" data-shortcut="j"></button>
@@ -3092,10 +3092,10 @@
     <p class="pln"><span class="n"><a id="t3010" href="#t3010">3010</a></span><span class="t"><span class="com"># Public op</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t3011" href="#t3011">3011</a></span><span class="t"><span class="com"># ===========================================================================</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t3012" href="#t3012">3012</a></span><span class="t"><span class="key">def</span> <span class="nam">_validate_mode</span><span class="op">(</span><span class="nam">mode</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t3013" href="#t3013">3013</a></span><span class="t">    <span class="key">if</span> <span class="nam">mode</span> <span class="key">not</span> <span class="key">in</span> <span class="op">(</span><span class="str">"reduced"</span><span class="op">,</span> <span class="str">"complete"</span><span class="op">,</span> <span class="str">"r"</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t3014" href="#t3014">3014</a></span><span class="t">        <span class="key">raise</span> <span class="nam">ValueError</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t3015" href="#t3015">3015</a></span><span class="t">            <span class="str">f"linalg_qr: mode must be one of 'reduced', 'complete', 'r', got {mode!r}"</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t3016" href="#t3016">3016</a></span><span class="t">        <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t3013" href="#t3013">3013</a></span><span class="t">    <span class="key">if</span> <span class="nam">mode</span> <span class="key">not</span> <span class="key">in</span> <span class="op">(</span><span class="str">"reduced"</span><span class="op">,</span> <span class="str">"complete"</span><span class="op">,</span> <span class="str">"r"</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t3014" href="#t3014">3014</a></span><span class="t">        <span class="key">raise</span> <span class="nam">ValueError</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t3015" href="#t3015">3015</a></span><span class="t">            <span class="str">f"linalg_qr: mode must be one of 'reduced', 'complete', 'r', got {mode!r}"</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t3016" href="#t3016">3016</a></span><span class="t">        <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t3017" href="#t3017">3017</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t3018" href="#t3018">3018</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t3019" href="#t3019">3019</a></span><span class="t"><span class="key">def</span> <span class="nam">_validate_out</span><span class="op">(</span><span class="nam">out</span><span class="op">,</span> <span class="nam">dtype</span><span class="op">,</span> <span class="nam">batch_shape</span><span class="op">,</span> <span class="nam">m</span><span class="op">,</span> <span class="nam">n</span><span class="op">,</span> <span class="nam">mode</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
@@ -3105,20 +3105,20 @@
     <p class="pln"><span class="n"><a id="t3023" href="#t3023">3023</a></span><span class="t"><span class="str">    (deprecated), so a hard error here is the future-proof behaviour -- and</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t3024" href="#t3024">3024</a></span><span class="t"><span class="str">    it catches wrong-but-reshapeable shapes that would silently pass.</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t3025" href="#t3025">3025</a></span><span class="t"><span class="str">    """</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t3026" href="#t3026">3026</a></span><span class="t">    <span class="nam">k</span> <span class="op">=</span> <span class="nam">min</span><span class="op">(</span><span class="nam">m</span><span class="op">,</span> <span class="nam">n</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t3027" href="#t3027">3027</a></span><span class="t">    <span class="key">if</span> <span class="nam">mode</span> <span class="op">==</span> <span class="str">"r"</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t3026" href="#t3026">3026</a></span><span class="t">    <span class="nam">k</span> <span class="op">=</span> <span class="nam">min</span><span class="op">(</span><span class="nam">m</span><span class="op">,</span> <span class="nam">n</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t3027" href="#t3027">3027</a></span><span class="t">    <span class="key">if</span> <span class="nam">mode</span> <span class="op">==</span> <span class="str">"r"</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis show_mis"><span class="n"><a id="t3028" href="#t3028">3028</a></span><span class="t">        <span class="nam">q_shape</span><span class="op">,</span> <span class="nam">r_shape</span> <span class="op">=</span> <span class="op">(</span><span class="num">0</span><span class="op">,</span><span class="op">)</span><span class="op">,</span> <span class="op">(</span><span class="op">*</span><span class="nam">batch_shape</span><span class="op">,</span> <span class="nam">k</span><span class="op">,</span> <span class="nam">n</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t3029" href="#t3029">3029</a></span><span class="t">    <span class="key">elif</span> <span class="nam">mode</span> <span class="op">==</span> <span class="str">"reduced"</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t3029" href="#t3029">3029</a></span><span class="t">    <span class="key">elif</span> <span class="nam">mode</span> <span class="op">==</span> <span class="str">"reduced"</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis show_mis"><span class="n"><a id="t3030" href="#t3030">3030</a></span><span class="t">        <span class="nam">q_shape</span><span class="op">,</span> <span class="nam">r_shape</span> <span class="op">=</span> <span class="op">(</span><span class="op">*</span><span class="nam">batch_shape</span><span class="op">,</span> <span class="nam">m</span><span class="op">,</span> <span class="nam">k</span><span class="op">)</span><span class="op">,</span> <span class="op">(</span><span class="op">*</span><span class="nam">batch_shape</span><span class="op">,</span> <span class="nam">k</span><span class="op">,</span> <span class="nam">n</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t3031" href="#t3031">3031</a></span><span class="t">    <span class="key">else</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t3032" href="#t3032">3032</a></span><span class="t">        <span class="nam">q_shape</span><span class="op">,</span> <span class="nam">r_shape</span> <span class="op">=</span> <span class="op">(</span><span class="op">*</span><span class="nam">batch_shape</span><span class="op">,</span> <span class="nam">m</span><span class="op">,</span> <span class="nam">m</span><span class="op">)</span><span class="op">,</span> <span class="op">(</span><span class="op">*</span><span class="nam">batch_shape</span><span class="op">,</span> <span class="nam">m</span><span class="op">,</span> <span class="nam">n</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t3033" href="#t3033">3033</a></span><span class="t">    <span class="key">for</span> <span class="nam">name</span><span class="op">,</span> <span class="nam">t</span><span class="op">,</span> <span class="nam">shape</span> <span class="key">in</span> <span class="op">(</span><span class="op">(</span><span class="str">"Q"</span><span class="op">,</span> <span class="nam">out</span><span class="op">[</span><span class="num">0</span><span class="op">]</span><span class="op">,</span> <span class="nam">q_shape</span><span class="op">)</span><span class="op">,</span> <span class="op">(</span><span class="str">"R"</span><span class="op">,</span> <span class="nam">out</span><span class="op">[</span><span class="num">1</span><span class="op">]</span><span class="op">,</span> <span class="nam">r_shape</span><span class="op">)</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t3034" href="#t3034">3034</a></span><span class="t">        <span class="key">if</span> <span class="nam">t</span><span class="op">.</span><span class="nam">dtype</span> <span class="op">!=</span> <span class="nam">dtype</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t3035" href="#t3035">3035</a></span><span class="t">            <span class="key">raise</span> <span class="nam">RuntimeError</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t3036" href="#t3036">3036</a></span><span class="t">                <span class="str">f"linalg_qr: expected out tensor {name} to have dtype {dtype}, "</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t3037" href="#t3037">3037</a></span><span class="t">                <span class="str">f"but got {t.dtype}"</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t3038" href="#t3038">3038</a></span><span class="t">            <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t3039" href="#t3039">3039</a></span><span class="t">        <span class="key">if</span> <span class="nam">tuple</span><span class="op">(</span><span class="nam">t</span><span class="op">.</span><span class="nam">shape</span><span class="op">)</span> <span class="op">!=</span> <span class="nam">tuple</span><span class="op">(</span><span class="nam">shape</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t3032" href="#t3032">3032</a></span><span class="t">        <span class="nam">q_shape</span><span class="op">,</span> <span class="nam">r_shape</span> <span class="op">=</span> <span class="op">(</span><span class="op">*</span><span class="nam">batch_shape</span><span class="op">,</span> <span class="nam">m</span><span class="op">,</span> <span class="nam">m</span><span class="op">)</span><span class="op">,</span> <span class="op">(</span><span class="op">*</span><span class="nam">batch_shape</span><span class="op">,</span> <span class="nam">m</span><span class="op">,</span> <span class="nam">n</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t3033" href="#t3033">3033</a></span><span class="t">    <span class="key">for</span> <span class="nam">name</span><span class="op">,</span> <span class="nam">t</span><span class="op">,</span> <span class="nam">shape</span> <span class="key">in</span> <span class="op">(</span><span class="op">(</span><span class="str">"Q"</span><span class="op">,</span> <span class="nam">out</span><span class="op">[</span><span class="num">0</span><span class="op">]</span><span class="op">,</span> <span class="nam">q_shape</span><span class="op">)</span><span class="op">,</span> <span class="op">(</span><span class="str">"R"</span><span class="op">,</span> <span class="nam">out</span><span class="op">[</span><span class="num">1</span><span class="op">]</span><span class="op">,</span> <span class="nam">r_shape</span><span class="op">)</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t3034" href="#t3034">3034</a></span><span class="t">        <span class="key">if</span> <span class="nam">t</span><span class="op">.</span><span class="nam">dtype</span> <span class="op">!=</span> <span class="nam">dtype</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t3035" href="#t3035">3035</a></span><span class="t">            <span class="key">raise</span> <span class="nam">RuntimeError</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t3036" href="#t3036">3036</a></span><span class="t">                <span class="str">f"linalg_qr: expected out tensor {name} to have dtype {dtype}, "</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t3037" href="#t3037">3037</a></span><span class="t">                <span class="str">f"but got {t.dtype}"</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t3038" href="#t3038">3038</a></span><span class="t">            <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t3039" href="#t3039">3039</a></span><span class="t">        <span class="key">if</span> <span class="nam">tuple</span><span class="op">(</span><span class="nam">t</span><span class="op">.</span><span class="nam">shape</span><span class="op">)</span> <span class="op">!=</span> <span class="nam">tuple</span><span class="op">(</span><span class="nam">shape</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis show_mis"><span class="n"><a id="t3040" href="#t3040">3040</a></span><span class="t">            <span class="key">raise</span> <span class="nam">RuntimeError</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis mis2 show_mis"><span class="n"><a id="t3041" href="#t3041">3041</a></span><span class="t">                <span class="str">f"linalg_qr: out tensor {name} has shape {tuple(t.shape)}, "</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis mis2 show_mis"><span class="n"><a id="t3042" href="#t3042">3042</a></span><span class="t">                <span class="str">f"expected {tuple(shape)}"</span>&nbsp;</span><span class="r"></span></p>
@@ -3292,7 +3292,7 @@
             <a class="nav" href="z_9da6d0618c696fa0_linalg_slogdet_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.15.2">coverage.py v7.15.2</a>,
-            created at 2026-12-17 13:05 +0800
+            created at 2026-12-18 02:22 +0800
         </p>
     </div>
 </footer>

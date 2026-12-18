@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
-    <title>Coverage for src/flag_gems/ops/add.py: 30%</title>
+    <title>Coverage for src/flag_gems/ops/add.py: 35%</title>
     <link rel="icon" sizes="32x32" href="favicon_32_cb_c827f16f.png">
     <link rel="stylesheet" href="style_cb_4667309f.css" type="text/css">
     <script src="coverage_html_cb_dd2e7eb5.js" defer></script>
@@ -12,7 +12,7 @@
     <div class="content">
         <h1>
             <span class="text">Coverage for </span><b>src<span class="sep">/</span>flag_gems<span class="sep">/</span>ops<span class="sep">/</span>add.py</b>:
-            <span class="pc_cov">30%</span>
+            <span class="pc_cov">35%</span>
         </h1>
         <aside id="help_panel_wrapper">
             <input id="help_panel_state" type="checkbox">
@@ -55,8 +55,8 @@
         </aside>
         <h2>
             <span class="text">150 statements &nbsp;</span>
-            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">45<span class="text"> run</span></button>
-            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">105<span class="text"> missing</span></button>
+            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">52<span class="text"> run</span></button>
+            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">98<span class="text"> missing</span></button>
             <button type="button" class="exc show_exc button_toggle_exc" value="exc" data-shortcut="x" title="Toggle lines excluded">0<span class="text"> excluded</span></button>
         </h2>
         <p class="text">
@@ -65,7 +65,7 @@
             <a id="nextFileLink" class="nav" href="z_9da6d0618c696fa0_addbmm_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.15.2">coverage.py v7.15.2</a>,
-            created at 2026-12-17 08:32 +0000
+            created at 2026-12-17 18:36 +0000
         </p>
         <aside class="hidden">
             <button type="button" class="button_next_chunk" data-shortcut="j"></button>
@@ -314,13 +314,13 @@
     <p class="run run2"><span class="n"><a id="t232" href="#t232">232</a></span><span class="t">        <span class="nam">B</span><span class="op">,</span> <span class="nam">complex</span>&nbsp;</span><span class="r"></span></p>
     <p class="run run2"><span class="n"><a id="t233" href="#t233">233</a></span><span class="t">    <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t234" href="#t234">234</a></span><span class="t">    <span class="key">if</span> <span class="nam">A_is_complex</span> <span class="key">or</span> <span class="nam">B_is_complex</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t235" href="#t235">235</a></span><span class="t">        <span class="key">if</span> <span class="nam">A_is_complex</span> <span class="key">and</span> <span class="nam">B_is_complex</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t236" href="#t236">236</a></span><span class="t">            <span class="nam">Ar</span> <span class="op">=</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">view_as_real</span><span class="op">(</span><span class="nam">A</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t237" href="#t237">237</a></span><span class="t">            <span class="nam">Br</span> <span class="op">=</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">view_as_real</span><span class="op">(</span><span class="nam">B</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t238" href="#t238">238</a></span><span class="t">            <span class="nam">common_dtype</span> <span class="op">=</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">promote_types</span><span class="op">(</span><span class="nam">Ar</span><span class="op">.</span><span class="nam">dtype</span><span class="op">,</span> <span class="nam">Br</span><span class="op">.</span><span class="nam">dtype</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t239" href="#t239">239</a></span><span class="t">            <span class="nam">Ar</span><span class="op">,</span> <span class="nam">Br</span> <span class="op">=</span> <span class="nam">Ar</span><span class="op">.</span><span class="nam">to</span><span class="op">(</span><span class="nam">common_dtype</span><span class="op">)</span><span class="op">,</span> <span class="nam">Br</span><span class="op">.</span><span class="nam">to</span><span class="op">(</span><span class="nam">common_dtype</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t240" href="#t240">240</a></span><span class="t">            <span class="nam">out_real</span> <span class="op">=</span> <span class="nam">add_func</span><span class="op">(</span><span class="nam">Ar</span><span class="op">,</span> <span class="nam">Br</span><span class="op">,</span> <span class="nam">alpha</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t241" href="#t241">241</a></span><span class="t">            <span class="key">return</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">view_as_complex</span><span class="op">(</span><span class="nam">out_real</span><span class="op">)</span><span class="op">.</span><span class="nam">to</span><span class="op">(</span><span class="nam">torch</span><span class="op">.</span><span class="nam">result_type</span><span class="op">(</span><span class="nam">A</span><span class="op">,</span> <span class="nam">B</span><span class="op">)</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t235" href="#t235">235</a></span><span class="t">        <span class="key">if</span> <span class="nam">A_is_complex</span> <span class="key">and</span> <span class="nam">B_is_complex</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t236" href="#t236">236</a></span><span class="t">            <span class="nam">Ar</span> <span class="op">=</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">view_as_real</span><span class="op">(</span><span class="nam">A</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t237" href="#t237">237</a></span><span class="t">            <span class="nam">Br</span> <span class="op">=</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">view_as_real</span><span class="op">(</span><span class="nam">B</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t238" href="#t238">238</a></span><span class="t">            <span class="nam">common_dtype</span> <span class="op">=</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">promote_types</span><span class="op">(</span><span class="nam">Ar</span><span class="op">.</span><span class="nam">dtype</span><span class="op">,</span> <span class="nam">Br</span><span class="op">.</span><span class="nam">dtype</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t239" href="#t239">239</a></span><span class="t">            <span class="nam">Ar</span><span class="op">,</span> <span class="nam">Br</span> <span class="op">=</span> <span class="nam">Ar</span><span class="op">.</span><span class="nam">to</span><span class="op">(</span><span class="nam">common_dtype</span><span class="op">)</span><span class="op">,</span> <span class="nam">Br</span><span class="op">.</span><span class="nam">to</span><span class="op">(</span><span class="nam">common_dtype</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t240" href="#t240">240</a></span><span class="t">            <span class="nam">out_real</span> <span class="op">=</span> <span class="nam">add_func</span><span class="op">(</span><span class="nam">Ar</span><span class="op">,</span> <span class="nam">Br</span><span class="op">,</span> <span class="nam">alpha</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t241" href="#t241">241</a></span><span class="t">            <span class="key">return</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">view_as_complex</span><span class="op">(</span><span class="nam">out_real</span><span class="op">)</span><span class="op">.</span><span class="nam">to</span><span class="op">(</span><span class="nam">torch</span><span class="op">.</span><span class="nam">result_type</span><span class="op">(</span><span class="nam">A</span><span class="op">,</span> <span class="nam">B</span><span class="op">)</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis show_mis"><span class="n"><a id="t242" href="#t242">242</a></span><span class="t">        <span class="key">elif</span> <span class="nam">A_is_complex</span> <span class="key">and</span> <span class="key">not</span> <span class="nam">B_is_complex</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis show_mis"><span class="n"><a id="t243" href="#t243">243</a></span><span class="t">            <span class="nam">Ar</span> <span class="op">=</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">view_as_real</span><span class="op">(</span><span class="nam">A</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis show_mis"><span class="n"><a id="t244" href="#t244">244</a></span><span class="t">            <span class="key">if</span> <span class="nam">isinstance</span><span class="op">(</span><span class="nam">B</span><span class="op">,</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">Tensor</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
@@ -396,7 +396,7 @@
             <a class="nav" href="z_9da6d0618c696fa0_addbmm_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.15.2">coverage.py v7.15.2</a>,
-            created at 2026-12-17 08:32 +0000
+            created at 2026-12-17 18:36 +0000
         </p>
     </div>
 </footer>

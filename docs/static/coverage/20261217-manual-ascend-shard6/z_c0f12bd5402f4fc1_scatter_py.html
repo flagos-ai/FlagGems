@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
-    <title>Coverage for src/flag_gems/runtime/backend/_ascend/ops/scatter.py: 15%</title>
+    <title>Coverage for src/flag_gems/runtime/backend/_ascend/ops/scatter.py: 13%</title>
     <link rel="icon" sizes="32x32" href="favicon_32_cb_c827f16f.png">
     <link rel="stylesheet" href="style_cb_4667309f.css" type="text/css">
     <script src="coverage_html_cb_dd2e7eb5.js" defer></script>
@@ -12,7 +12,7 @@
     <div class="content">
         <h1>
             <span class="text">Coverage for </span><b>src<span class="sep">/</span>flag_gems<span class="sep">/</span>runtime<span class="sep">/</span>backend<span class="sep">/</span>_ascend<span class="sep">/</span>ops<span class="sep">/</span>scatter.py</b>:
-            <span class="pc_cov">15%</span>
+            <span class="pc_cov">13%</span>
         </h1>
         <aside id="help_panel_wrapper">
             <input id="help_panel_state" type="checkbox">
@@ -55,8 +55,8 @@
         </aside>
         <h2>
             <span class="text">422 statements &nbsp;</span>
-            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">63<span class="text"> run</span></button>
-            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">359<span class="text"> missing</span></button>
+            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">54<span class="text"> run</span></button>
+            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">368<span class="text"> missing</span></button>
             <button type="button" class="exc show_exc button_toggle_exc" value="exc" data-shortcut="x" title="Toggle lines excluded">0<span class="text"> excluded</span></button>
         </h2>
         <p class="text">
@@ -65,7 +65,7 @@
             <a id="nextFileLink" class="nav" href="z_c0f12bd5402f4fc1_scatter_add_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.15.2">coverage.py v7.15.2</a>,
-            created at 2026-12-17 13:05 +0800
+            created at 2026-12-18 02:22 +0800
         </p>
         <aside class="hidden">
             <button type="button" class="button_next_chunk" data-shortcut="j"></button>
@@ -798,11 +798,11 @@
     <p class="pln"><span class="n"><a id="t716" href="#t716">716</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t717" href="#t717">717</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t718" href="#t718">718</a></span><span class="t"><span class="key">def</span> <span class="nam">scatter</span><span class="op">(</span><span class="nam">inp</span><span class="op">,</span> <span class="nam">dim</span><span class="op">,</span> <span class="nam">index</span><span class="op">,</span> <span class="nam">src</span><span class="op">,</span> <span class="nam">reduce</span><span class="op">=</span><span class="key">None</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t719" href="#t719">719</a></span><span class="t">    <span class="nam">logger</span><span class="op">.</span><span class="nam">debug</span><span class="op">(</span><span class="str">"GEMS_ASCEND SCATTER"</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t720" href="#t720">720</a></span><span class="t">    <span class="key">if</span> <span class="nam">reduce</span> <span class="key">in</span> <span class="nam">LEGACY_REDUCTIONS</span> <span class="key">and</span> <span class="nam">inp</span><span class="op">.</span><span class="nam">dtype</span> <span class="key">in</span> <span class="nam">_SCATTER_REDUCE_DTYPES</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t721" href="#t721">721</a></span><span class="t">        <span class="key">return</span> <span class="nam">_scatter_reduce_with_segments</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t722" href="#t722">722</a></span><span class="t">            <span class="nam">inp</span><span class="op">,</span> <span class="nam">dim</span><span class="op">,</span> <span class="nam">index</span><span class="op">,</span> <span class="nam">src</span><span class="op">,</span> <span class="nam">LEGACY_REDUCTIONS</span><span class="op">[</span><span class="nam">reduce</span><span class="op">]</span><span class="op">,</span> <span class="nam">include_self</span><span class="op">=</span><span class="key">True</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t723" href="#t723">723</a></span><span class="t">        <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t719" href="#t719">719</a></span><span class="t">    <span class="nam">logger</span><span class="op">.</span><span class="nam">debug</span><span class="op">(</span><span class="str">"GEMS_ASCEND SCATTER"</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t720" href="#t720">720</a></span><span class="t">    <span class="key">if</span> <span class="nam">reduce</span> <span class="key">in</span> <span class="nam">LEGACY_REDUCTIONS</span> <span class="key">and</span> <span class="nam">inp</span><span class="op">.</span><span class="nam">dtype</span> <span class="key">in</span> <span class="nam">_SCATTER_REDUCE_DTYPES</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t721" href="#t721">721</a></span><span class="t">        <span class="key">return</span> <span class="nam">_scatter_reduce_with_segments</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t722" href="#t722">722</a></span><span class="t">            <span class="nam">inp</span><span class="op">,</span> <span class="nam">dim</span><span class="op">,</span> <span class="nam">index</span><span class="op">,</span> <span class="nam">src</span><span class="op">,</span> <span class="nam">LEGACY_REDUCTIONS</span><span class="op">[</span><span class="nam">reduce</span><span class="op">]</span><span class="op">,</span> <span class="nam">include_self</span><span class="op">=</span><span class="key">True</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t723" href="#t723">723</a></span><span class="t">        <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis show_mis"><span class="n"><a id="t724" href="#t724">724</a></span><span class="t">    <span class="key">if</span> <span class="nam">reduce</span> <span class="key">is</span> <span class="key">not</span> <span class="key">None</span> <span class="key">and</span> <span class="nam">inp</span><span class="op">.</span><span class="nam">dtype</span> <span class="op">==</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">bfloat16</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis show_mis"><span class="n"><a id="t725" href="#t725">725</a></span><span class="t">        <span class="key">return</span> <span class="nam">_scatter_reduce_bf16</span><span class="op">(</span><span class="nam">inp</span><span class="op">,</span> <span class="nam">dim</span><span class="op">,</span> <span class="nam">index</span><span class="op">,</span> <span class="nam">src</span><span class="op">,</span> <span class="nam">reduce</span><span class="op">,</span> <span class="nam">inplace</span><span class="op">=</span><span class="key">False</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t726" href="#t726">726</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
@@ -819,16 +819,16 @@
     <p class="pln"><span class="n"><a id="t737" href="#t737">737</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t738" href="#t738">738</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t739" href="#t739">739</a></span><span class="t"><span class="key">def</span> <span class="nam">scatter_</span><span class="op">(</span><span class="nam">inp</span><span class="op">,</span> <span class="nam">dim</span><span class="op">,</span> <span class="nam">index</span><span class="op">,</span> <span class="nam">src</span><span class="op">,</span> <span class="nam">reduce</span><span class="op">=</span><span class="key">None</span><span class="op">)</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t740" href="#t740">740</a></span><span class="t">    <span class="nam">logger</span><span class="op">.</span><span class="nam">debug</span><span class="op">(</span><span class="str">"GEMS_ASCEND SCATTER_"</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t741" href="#t741">741</a></span><span class="t">    <span class="nam">out_contiguous</span> <span class="op">=</span> <span class="nam">inp</span><span class="op">.</span><span class="nam">is_contiguous</span><span class="op">(</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t742" href="#t742">742</a></span><span class="t">    <span class="key">if</span> <span class="key">not</span> <span class="nam">out_contiguous</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t740" href="#t740">740</a></span><span class="t">    <span class="nam">logger</span><span class="op">.</span><span class="nam">debug</span><span class="op">(</span><span class="str">"GEMS_ASCEND SCATTER_"</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t741" href="#t741">741</a></span><span class="t">    <span class="nam">out_contiguous</span> <span class="op">=</span> <span class="nam">inp</span><span class="op">.</span><span class="nam">is_contiguous</span><span class="op">(</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t742" href="#t742">742</a></span><span class="t">    <span class="key">if</span> <span class="key">not</span> <span class="nam">out_contiguous</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis show_mis"><span class="n"><a id="t743" href="#t743">743</a></span><span class="t">        <span class="key">assert</span> <span class="op">(</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis mis2 show_mis"><span class="n"><a id="t744" href="#t744">744</a></span><span class="t">            <span class="nam">has_internal_overlapping</span><span class="op">(</span><span class="nam">inp</span><span class="op">)</span> <span class="op">!=</span> <span class="nam">MemOverlap</span><span class="op">.</span><span class="nam">Yes</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis mis2 show_mis"><span class="n"><a id="t745" href="#t745">745</a></span><span class="t">        <span class="op">)</span><span class="op">,</span> <span class="str">"Unsupported operation: trying to inplace write to an internally overlapping tensor."</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t746" href="#t746">746</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t747" href="#t747">747</a></span><span class="t">    <span class="key">if</span> <span class="nam">reduce</span> <span class="key">in</span> <span class="nam">LEGACY_REDUCTIONS</span> <span class="key">and</span> <span class="nam">inp</span><span class="op">.</span><span class="nam">dtype</span> <span class="key">in</span> <span class="nam">_SCATTER_REDUCE_DTYPES</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t748" href="#t748">748</a></span><span class="t">        <span class="nam">inp</span><span class="op">.</span><span class="nam">copy_</span><span class="op">(</span><span class="nam">scatter</span><span class="op">(</span><span class="nam">inp</span><span class="op">,</span> <span class="nam">dim</span><span class="op">,</span> <span class="nam">index</span><span class="op">,</span> <span class="nam">src</span><span class="op">,</span> <span class="nam">reduce</span><span class="op">)</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t749" href="#t749">749</a></span><span class="t">        <span class="key">return</span> <span class="nam">inp</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t747" href="#t747">747</a></span><span class="t">    <span class="key">if</span> <span class="nam">reduce</span> <span class="key">in</span> <span class="nam">LEGACY_REDUCTIONS</span> <span class="key">and</span> <span class="nam">inp</span><span class="op">.</span><span class="nam">dtype</span> <span class="key">in</span> <span class="nam">_SCATTER_REDUCE_DTYPES</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t748" href="#t748">748</a></span><span class="t">        <span class="nam">inp</span><span class="op">.</span><span class="nam">copy_</span><span class="op">(</span><span class="nam">scatter</span><span class="op">(</span><span class="nam">inp</span><span class="op">,</span> <span class="nam">dim</span><span class="op">,</span> <span class="nam">index</span><span class="op">,</span> <span class="nam">src</span><span class="op">,</span> <span class="nam">reduce</span><span class="op">)</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t749" href="#t749">749</a></span><span class="t">        <span class="key">return</span> <span class="nam">inp</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis show_mis"><span class="n"><a id="t750" href="#t750">750</a></span><span class="t">    <span class="key">if</span> <span class="nam">reduce</span> <span class="key">is</span> <span class="key">not</span> <span class="key">None</span> <span class="key">and</span> <span class="nam">inp</span><span class="op">.</span><span class="nam">dtype</span> <span class="op">==</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">bfloat16</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="mis show_mis"><span class="n"><a id="t751" href="#t751">751</a></span><span class="t">        <span class="key">return</span> <span class="nam">_scatter_reduce_bf16</span><span class="op">(</span><span class="nam">inp</span><span class="op">,</span> <span class="nam">dim</span><span class="op">,</span> <span class="nam">index</span><span class="op">,</span> <span class="nam">src</span><span class="op">,</span> <span class="nam">reduce</span><span class="op">,</span> <span class="nam">inplace</span><span class="op">=</span><span class="key">True</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t752" href="#t752">752</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
@@ -845,7 +845,7 @@
             <a class="nav" href="z_c0f12bd5402f4fc1_scatter_add_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.15.2">coverage.py v7.15.2</a>,
-            created at 2026-12-17 13:05 +0800
+            created at 2026-12-18 02:22 +0800
         </p>
     </div>
 </footer>
