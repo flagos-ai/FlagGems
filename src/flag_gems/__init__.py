@@ -2831,7 +2831,11 @@ _FULL_CONFIG = (
         "scatter_reduce.two",
         scatter_reduce,
         None,
-        (f"Autograd{backend_info.dispatch_key}",),
+        (
+            (f"Autograd{backend_info.dispatch_key}",)
+            if scatter_reduce.__module__ == "flag_gems.ops.scatter_reduce"
+            else ()
+        ),
     ),
     ("scatter_reduce.two_out", scatter_reduce_out),
     ("scatter_reduce_.two", scatter_reduce_),

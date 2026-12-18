@@ -192,11 +192,15 @@ def test_registered_forward_backward(op):
     with torch.library._scoped_library("aten", "IMPL") as lib:
         flag_gems.only_enable(lib=lib, include=[included])
         actual = invoke()
-        assert type(actual.grad_fn).__name__ in (
-            "PointwiseBackwardFunctionBackward",
-            "IndexBackwardFunctionBackward",
-        )
-        with NoNativeCompute():
+        if flag_gems.scatter_reduce.__module__ == "flag_gems.ops.scatter_reduce":
+            assert type(actual.grad_fn).__name__ in (
+                "PointwiseBackwardFunctionBackward",
+                "IndexBackwardFunctionBackward",
+            )
+            with NoNativeCompute():
+                got = torch.autograd.grad(actual, xs, grad)
+        else:
+            assert type(actual.grad_fn) is type(expected.grad_fn)
             got = torch.autograd.grad(actual, xs, grad)
     for a, b in zip(got, want):
         utils.gems_assert_close(
@@ -677,3 +681,24 @@ def test_backward_invalid_column():
     src = torch.ones_like(index, dtype=x.dtype)
     _, ds = flag_gems.scatter_reduce_backward(x, x, 1, index, src, "sum", True, x)
     utils.gems_assert_equal(ds, utils.to_reference(torch.zeros_like(src)))
+
+
+@pytest.mark.scatter_reduce
+@pytest.mark.scatter_reduce_backward
+def test_registered_scatter_reduce_gradient():
+    x = torch.randn(3, 2, device=flag_gems.device, requires_grad=True)
+    src = torch.randn_like(x, requires_grad=True)
+    index = torch.tensor([[0, 1], [0, 2], [1, 2]], device=x.device)
+    grad = torch.ones_like(x)
+    expected = torch.autograd.grad(
+        torch.scatter_reduce(x, 0, index, src, "sum", include_self=True), (x, src), grad
+    )
+    with torch.library._scoped_library("aten", "IMPL") as lib:
+        flag_gems.only_enable(lib=lib, include=["scatter_reduce"])
+        actual = torch.autograd.grad(
+            torch.scatter_reduce(x, 0, index, src, "sum", include_self=True),
+            (x, src),
+            grad,
+        )
+    for got, want in zip(actual, expected):
+        utils.gems_assert_equal(got, utils.to_reference(want))
