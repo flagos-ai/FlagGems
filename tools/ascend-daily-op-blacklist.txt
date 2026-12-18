@@ -2,7 +2,7 @@
 # Only applied during full-range (daily) Ascend backend runs; PR CI runs
 # (CHANGED_FILES != '__ALL__') are not affected.
 #
-# Format: <test_path>  # <reason>
+# Format: <test_path or pytest node-ID prefix>  # <reason>
 # Lines starting with '#' and blank lines are ignored.
 #
 # TODO: remove each entry once the underlying issue is resolved.
@@ -400,3 +400,8 @@ tests/test_triangular_solve.py  # Ascend triangular_solve autograd broadcast fai
 tests/test_triangular_solve_backward.py  # Ascend triangular_solve backward/transpose accuracy failures
 tests/test_unsafe_masked_index_put_accumulate_backward.py  # Ascend masked index_put_accumulate backward stream/hook failure
 tests/test_polygamma_backward.py  # Ascend polygamma forward drops autograd graph; test also requires fp64 logspace unsupported on NPU
+
+# --- Failures reproduced from daily run 50121173192 ---
+tests/test_cholesky_inverse_backward.py  # Forward kernel cannot compile on Ascend; cholesky_inverse forward is already excluded
+tests/test_cholesky_solve.py::test_cholesky_solve_backward_alternating_broadcast  # Native factor-gradient matmul rejects rank-7 operands
+tests/test_linalg_polar_backward.py  # Forward requires native Triton SVD, which does not support Ascend
