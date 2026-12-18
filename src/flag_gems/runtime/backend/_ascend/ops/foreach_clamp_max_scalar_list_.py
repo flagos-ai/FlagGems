@@ -16,6 +16,8 @@
 
 Disjoint dense tensors may be traversed in storage order. Repeated storage
 is processed in list order, and sparse views use a separate stride walker.
+All three dynamic kernels use direct pointer arguments (avoiding device-side
+int64-to-pointer casts that break CANN 9.2.1 bishengir-opt bytecode parsing).
 """
 
 import logging
@@ -32,16 +34,18 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.codegen_config_utils import get_codegen_config
-from flag_gems.utils.foreach import _device_meta, is_flat_addressable
+from flag_gems.utils.foreach import is_flat_addressable
 from flag_gems.utils.foreach_clamp import clamp_max_inplace
 
 logger = logging.getLogger(__name__)
 
 _MAX_SLOTS = 16
 _MAX_DIMS = 8
-_STREAM_TILE = 4096
-_SHORT_TILE = _STREAM_TILE // 4
 _INT32_MAX = (1 << 31) - 1
+
+# Hardware working-set byte thresholds (L2 residency & HBM streaming inflection)
+_SMALL_L2_BYTES = 4_500_000
+_MEDIUM_L2_BYTES = 20_000_000
 
 _INT_LIMITS = {
     torch.uint8: (0, 255),
@@ -54,13 +58,18 @@ _INT_LIMITS = {
 _IS_CONTIGUOUS = torch.Tensor.is_contiguous
 _NUMEL = torch.Tensor.numel
 
-_HOMO_DNS = [f"{name}{i}" for name in ("p", "s") for i in range(_MAX_SLOTS)] + [
+_HOMO_DNS = [f"s{i}" for i in range(_MAX_SLOTS)] + [
     "n",
     "tiles_per_tensor",
     "num_groups",
 ]
+_MULTI_DNS = (
+    [f"s{i}" for i in range(_MAX_SLOTS)]
+    + [f"n{i}" for i in range(_MAX_SLOTS)]
+    + [f"c{i}" for i in range(1, _MAX_SLOTS + 1)]
+)
 _STRIDED_DNS = (
-    ["s", "batch", "total_rows", "inner_len", "inner_st", "n_col_tiles", "outer_nd"]
+    ["s", "total_rows", "inner_len", "inner_st", "n_col_tiles", "outer_nd"]
     + [f"d{i}" for i in range(7)]
     + [f"t{i}" for i in range(7)]
 )
@@ -80,7 +89,7 @@ def _num_vector_cores(device):
 
 
 # ---------------------------------------------------------------------------
-# Device helpers & 3 unified dynamic kernels
+# Device helpers & 3 unified dynamic kernels (zero pointer_cast, CANN 9.2.1)
 # ---------------------------------------------------------------------------
 
 
@@ -146,20 +155,18 @@ def _pingpong8_body(
     n,
     t_lo,
     t_hi,
+    tiles_per_tensor,
     BLOCK: tl.constexpr,
-    ADJACENT: tl.constexpr,
     I64: tl.constexpr,
 ):
     dt = p0.dtype.element_ty
     v0, v1, v2, v3 = s0.to(dt), s1.to(dt), s2.to(dt), s3.to(dt)
     v4, v5, v6, v7 = s4.to(dt), s5.to(dt), s6.to(dt), s7.to(dt)
     base = tl.arange(0, BLOCK).to(tl.int64) if I64 else tl.arange(0, BLOCK)
-    # A single stream interleaves adjacent blocks. Its remainder runs on
-    # separate workers. Lists interleave one block per tensor instead.
-    full_end = t_hi if ADJACENT else tl.minimum(t_hi, n // BLOCK)
+    full_end = tl.where((n % BLOCK) == 0, t_hi, tl.minimum(t_hi, tiles_per_tensor - 1))
     for t_idx in range(t_lo, full_end):
         ti = t_idx.to(tl.int64) if I64 else t_idx
-        offs = ti * (8 * BLOCK if ADJACENT else BLOCK) + base
+        offs = ti * BLOCK + base
         x0 = tl.load(p0 + offs)
         x1 = tl.load(p1 + offs)
         tl.store(p0 + offs, _clamp_op(x0, v0, False))
@@ -176,8 +183,6 @@ def _pingpong8_body(
         x7 = tl.load(p7 + offs)
         tl.store(p6 + offs, _clamp_op(x6, v6, False))
         tl.store(p7 + offs, _clamp_op(x7, v7, False))
-    if ADJACENT:
-        return
     if full_end < t_hi:
         ti = full_end.to(tl.int64) if I64 else full_end
         offs = ti * BLOCK + base
@@ -240,8 +245,9 @@ def _clamp_homo_pingpong_kernel(
         total_work = total_work.to(tl.int64)
     lo_g = (pid * total_work) // num_progs
     hi_g = ((pid + 1) * total_work) // num_progs
-    # Grid size never exceeds total work. Worker ranges are nonempty.
-    a = lo_g
+    if lo_g >= hi_g:
+        return
+    a = tl.maximum(lo_g, 0)
     b = tl.minimum(hi_g, tiles_per_tensor)
     if a < b:
         _pingpong8_body(
@@ -264,13 +270,13 @@ def _clamp_homo_pingpong_kernel(
             n,
             a,
             b,
+            tiles_per_tensor,
             BLOCK,
-            False,
             I64,
         )
     if num_groups > 1:
         a = tl.maximum(lo_g, tiles_per_tensor)
-        b = hi_g
+        b = tl.minimum(hi_g, 2 * tiles_per_tensor)
         if a < b:
             _pingpong8_body(
                 p8,
@@ -292,107 +298,195 @@ def _clamp_homo_pingpong_kernel(
                 n,
                 a - tiles_per_tensor,
                 b - tiles_per_tensor,
+                tiles_per_tensor,
                 BLOCK,
-                False,
                 I64,
             )
 
 
-@libentry(cache_binding=True)
-@triton.jit(do_not_specialize=["exemplar", "meta", "count", "p1", "p2", "p3"])
-def _clamp_packed_kernel(
-    exemplar,
-    meta,
-    count,
+# ---- Kernel 2: General 1..16-slot flat persistent 2-tile kernel ----
+
+
+@triton.jit
+def _flat_slot_run(
+    p,
+    s,
+    n,
+    c_start,
+    c_end,
+    lo_g,
+    hi_g,
     BLOCK: tl.constexpr,
     STRICT_ZERO: tl.constexpr,
+    I64: tl.constexpr,
     IS_FP64_BITS: tl.constexpr,
-    p1=None,
-    p2=None,
-    p3=None,
 ):
-    """Process disjoint spans described by one scalar or by a device table."""
-    # A single scalar describes a long, uniform span. A pointer describes
-    # a list of potentially unequal spans and individual clamp bounds.
-    if tl.constexpr(not meta.dtype.is_ptr()):
-        # Four independent pointer arguments let Ascend pipeline loads and
-        # stores. All four denote the same base. The spans are disjoint.
-        pid = tl.program_id(0)
-        grid = tl.num_programs(0)
-        tiles = count // (8 * BLOCK)
-        _pingpong8_body(
-            exemplar,
-            p1 + BLOCK,
-            p2 + 2 * BLOCK,
-            p3 + 3 * BLOCK,
-            exemplar + 4 * BLOCK,
-            p1 + 5 * BLOCK,
-            p2 + 6 * BLOCK,
-            p3 + 7 * BLOCK,
-            meta,
-            meta,
-            meta,
-            meta,
-            meta,
-            meta,
-            meta,
-            meta,
-            count,
-            pid * tiles // grid,
-            (pid + 1) * tiles // grid,
-            BLOCK,
-            True,
-            tl.constexpr(count.dtype == tl.int64),
-        )
-        # Distribute up to seven whole blocks and one partial block.
-        lane = tl.arange(0, BLOCK)
-        for j in range(tiles * 8 + pid, (count - 1) // BLOCK + 1, grid):
-            extra = j * BLOCK + lane
-            x = tl.load(exemplar + extra, mask=extra < count)
-            sv = meta.to(exemplar.dtype.element_ty)
-            tl.store(exemplar + extra, _clamp_op(x, sv, False), mask=extra < count)
-    else:
-        lanes = tl.arange(0, BLOCK)
-        for i in range(tl.program_id(0), count, tl.num_programs(0)):
-            addr = tl.load(meta + 3 * i)
-            length = tl.load(meta + 3 * i + 1).to(tl.int32)
-            bits = tl.load(meta + 3 * i + 2)
-            ptr = addr.to(tl.pointer_type(exemplar.dtype.element_ty))
-            if tl.constexpr(exemplar.dtype.element_ty.is_floating()):
-                sv = (
-                    bits.to(tl.int32)
-                    .to(tl.float32, bitcast=True)
-                    .to(exemplar.dtype.element_ty)
-                )
+    a = tl.maximum(lo_g, c_start)
+    b = tl.minimum(hi_g, c_end)
+    if a < b:
+        sv = s.to(p.dtype.element_ty)
+        base = tl.arange(0, BLOCK).to(tl.int64) if I64 else tl.arange(0, BLOCK)
+        t_lo = a - c_start
+        t_hi = b - c_start
+        n_tiles = c_end - c_start
+        full_end = tl.where((n % BLOCK) == 0, t_hi, tl.minimum(t_hi, n_tiles - 1))
+        n_full = tl.maximum(full_end - t_lo, 0)
+        n_pairs = n_full // 2
+        for k in range(0, n_pairs):
+            t = t_lo + 2 * k
+            t0 = t.to(tl.int64) if I64 else t
+            t1 = (t + 1).to(tl.int64) if I64 else (t + 1)
+            o0 = t0 * BLOCK + base
+            o1 = t1 * BLOCK + base
+            x0 = tl.load(p + o0)
+            x1 = tl.load(p + o1)
+            tl.store(p + o0, _clamp_op(x0, sv, False, IS_FP64_BITS))
+            tl.store(p + o1, _clamp_op(x1, sv, False, IS_FP64_BITS))
+        rem = t_lo + 2 * n_pairs
+        if rem < full_end:
+            t0 = rem.to(tl.int64) if I64 else rem
+            o0 = t0 * BLOCK + base
+            tl.store(p + o0, _clamp_op(tl.load(p + o0), sv, False, IS_FP64_BITS))
+        if full_end < t_hi:
+            t0 = full_end.to(tl.int64) if I64 else full_end
+            o0 = t0 * BLOCK + base
+            m = o0 < n
+            x0 = tl.load(p + o0, mask=m)
+            if STRICT_ZERO:
+                width: tl.constexpr = 256 // p.dtype.element_ty.primitive_bitwidth
+                tail = o0 >= n - n % width
+                out = _clamp_op(x0, sv, STRICT_ZERO, IS_FP64_BITS, tail)
             else:
-                sv = bits.to(exemplar.dtype.element_ty)
-            full = length // BLOCK
-            for j in range(0, full // 2):
-                a = (2 * j) * BLOCK + lanes
-                b = a + BLOCK
-                x = tl.load(ptr + a)
-                y = tl.load(ptr + b)
-                tl.store(ptr + a, _clamp_op(x, sv, False, IS_FP64_BITS))
-                tl.store(ptr + b, _clamp_op(y, sv, False, IS_FP64_BITS))
-            if full % 2 != 0:
-                off = (full - 1) * BLOCK + lanes
-                x = tl.load(ptr + off)
-                tl.store(ptr + off, _clamp_op(x, sv, False, IS_FP64_BITS))
-            if length % BLOCK != 0:
-                off = full * BLOCK + lanes
-                mask = off < length
-                x = tl.load(ptr + off, mask=mask)
-                if STRICT_ZERO:
-                    # All interior splits are aligned. Only the last incomplete
-                    # 32-byte vector of a dense tensor uses ATen scalar semantics.
-                    width: tl.constexpr = (
-                        256 // exemplar.dtype.element_ty.primitive_bitwidth
-                    )
-                    tail = off >= length - length % width
-                    out = _clamp_op(x, sv, STRICT_ZERO, IS_FP64_BITS, tail)
-                else:
-                    out = _clamp_op(x, sv, STRICT_ZERO, IS_FP64_BITS)
-                tl.store(ptr + off, out, mask=mask)
+                out = _clamp_op(x0, sv, False, IS_FP64_BITS)
+            tl.store(p + o0, out, mask=m)
+
+
+@libentry(cache_binding=True)
+@triton.jit(do_not_specialize=_MULTI_DNS)
+def _clamp_flat_multi_kernel(
+    p0,
+    p1,
+    p2,
+    p3,
+    p4,
+    p5,
+    p6,
+    p7,
+    p8,
+    p9,
+    p10,
+    p11,
+    p12,
+    p13,
+    p14,
+    p15,
+    s0,
+    s1,
+    s2,
+    s3,
+    s4,
+    s5,
+    s6,
+    s7,
+    s8,
+    s9,
+    s10,
+    s11,
+    s12,
+    s13,
+    s14,
+    s15,
+    n0,
+    n1,
+    n2,
+    n3,
+    n4,
+    n5,
+    n6,
+    n7,
+    n8,
+    n9,
+    n10,
+    n11,
+    n12,
+    n13,
+    n14,
+    n15,
+    c1,
+    c2,
+    c3,
+    c4,
+    c5,
+    c6,
+    c7,
+    c8,
+    c9,
+    c10,
+    c11,
+    c12,
+    c13,
+    c14,
+    c15,
+    c16,
+    BLOCK: tl.constexpr,
+    STRICT_ZERO: tl.constexpr,
+    I64: tl.constexpr,
+    IS_FP64_BITS: tl.constexpr = False,
+):
+    """Single launch over 1..16 arbitrary-shaped flat tensors (unused: c_start == c_end)."""
+    pid = tl.program_id(0)
+    num_progs = tl.num_programs(0)
+    total_tiles = c16
+    lo_g = (pid * total_tiles) // num_progs
+    hi_g = ((pid + 1) * total_tiles) // num_progs
+    if lo_g >= hi_g:
+        return
+    _flat_slot_run(p0, s0, n0, 0, c1, lo_g, hi_g, BLOCK, STRICT_ZERO, I64, IS_FP64_BITS)
+    _flat_slot_run(
+        p1, s1, n1, c1, c2, lo_g, hi_g, BLOCK, STRICT_ZERO, I64, IS_FP64_BITS
+    )
+    _flat_slot_run(
+        p2, s2, n2, c2, c3, lo_g, hi_g, BLOCK, STRICT_ZERO, I64, IS_FP64_BITS
+    )
+    _flat_slot_run(
+        p3, s3, n3, c3, c4, lo_g, hi_g, BLOCK, STRICT_ZERO, I64, IS_FP64_BITS
+    )
+    _flat_slot_run(
+        p4, s4, n4, c4, c5, lo_g, hi_g, BLOCK, STRICT_ZERO, I64, IS_FP64_BITS
+    )
+    _flat_slot_run(
+        p5, s5, n5, c5, c6, lo_g, hi_g, BLOCK, STRICT_ZERO, I64, IS_FP64_BITS
+    )
+    _flat_slot_run(
+        p6, s6, n6, c6, c7, lo_g, hi_g, BLOCK, STRICT_ZERO, I64, IS_FP64_BITS
+    )
+    _flat_slot_run(
+        p7, s7, n7, c7, c8, lo_g, hi_g, BLOCK, STRICT_ZERO, I64, IS_FP64_BITS
+    )
+    _flat_slot_run(
+        p8, s8, n8, c8, c9, lo_g, hi_g, BLOCK, STRICT_ZERO, I64, IS_FP64_BITS
+    )
+    _flat_slot_run(
+        p9, s9, n9, c9, c10, lo_g, hi_g, BLOCK, STRICT_ZERO, I64, IS_FP64_BITS
+    )
+    _flat_slot_run(
+        p10, s10, n10, c10, c11, lo_g, hi_g, BLOCK, STRICT_ZERO, I64, IS_FP64_BITS
+    )
+    _flat_slot_run(
+        p11, s11, n11, c11, c12, lo_g, hi_g, BLOCK, STRICT_ZERO, I64, IS_FP64_BITS
+    )
+    _flat_slot_run(
+        p12, s12, n12, c12, c13, lo_g, hi_g, BLOCK, STRICT_ZERO, I64, IS_FP64_BITS
+    )
+    _flat_slot_run(
+        p13, s13, n13, c13, c14, lo_g, hi_g, BLOCK, STRICT_ZERO, I64, IS_FP64_BITS
+    )
+    _flat_slot_run(
+        p14, s14, n14, c14, c15, lo_g, hi_g, BLOCK, STRICT_ZERO, I64, IS_FP64_BITS
+    )
+    _flat_slot_run(
+        p15, s15, n15, c15, c16, lo_g, hi_g, BLOCK, STRICT_ZERO, I64, IS_FP64_BITS
+    )
 
 
 # ---- Kernel 3: Unified persistent strided kernel (1D / 2D / N-D) ----
@@ -401,10 +495,8 @@ def _clamp_packed_kernel(
 @libentry(cache_binding=True)
 @triton.jit(do_not_specialize=_STRIDED_DNS)
 def _clamp_strided_persist_kernel(
-    exemplar,
-    addresses,
+    p,
     s,
-    batch,
     total_rows,
     inner_len,
     inner_st,
@@ -433,76 +525,67 @@ def _clamp_strided_persist_kernel(
     """Unified persistent kernel for arbitrary non-contiguous strided views."""
     pid = tl.program_id(0)
     num_progs = tl.num_programs(0)
-    sv = s.to(exemplar.dtype.element_ty)
-    per_tensor = total_rows.to(tl.int64) * n_col_tiles
-    total_work = per_tensor * batch
+    total_work = total_rows * n_col_tiles
     w_lo = (pid * total_work) // num_progs
     w_hi = ((pid + 1) * total_work) // num_progs
     if w_lo >= w_hi:
         return
+    sv = s.to(p.dtype.element_ty)
     col_base_i32 = tl.arange(0, BLOCK)
-
     st_i64 = inner_st.to(tl.int64)
     span_pow2_sel = (col_base_i32 & (inner_st - 1)) == 0
     is_pow2_st = (inner_st & (inner_st - 1)) == 0
-    first = w_lo // per_tensor
-    last = (w_hi - 1) // per_tensor
-    for index in range(first, last + 1):
-        p = tl.load(addresses + index).to(tl.pointer_type(exemplar.dtype.element_ty))
-        shift = index * per_tensor
-        lo = tl.maximum(w_lo - shift, 0)
-        hi = tl.minimum(w_hi - shift, per_tensor)
-        for w in range(lo, hi):
-            r = w // n_col_tiles
-            ct = w % n_col_tiles
-            rem = r.to(tl.int64)
-            row_off = tl.zeros((), dtype=tl.int64)
-            if outer_nd > 0:
-                row_off += (rem % d0) * t0
-                rem = rem // d0
-            if outer_nd > 1:
-                row_off += (rem % d1) * t1
-                rem = rem // d1
-            if outer_nd > 2:
-                row_off += (rem % d2) * t2
-                rem = rem // d2
-            if outer_nd > 3:
-                row_off += (rem % d3) * t3
-                rem = rem // d3
-            if outer_nd > 4:
-                row_off += (rem % d4) * t4
-                rem = rem // d4
-            if outer_nd > 5:
-                row_off += (rem % d5) * t5
-                rem = rem // d5
-            if outer_nd > 6:
-                row_off += (rem % d6) * t6
-            start = ct.to(tl.int64) * BLOCK
-            m = col_base_i32 < tl.minimum(inner_len - start, BLOCK).to(tl.int32)
-            if CONTIG_INNER:
-                ptr = p + row_off + start + col_base_i32
-                x = tl.load(ptr, mask=m)
-                if STRICT_ZERO:
-                    width: tl.constexpr = 256 // p.dtype.element_ty.primitive_bitwidth
-                    tail = start + col_base_i32 >= inner_len - inner_len % width
-                    out = _clamp_op(x, sv, STRICT_ZERO, IS_FP64_BITS, tail)
-                else:
-                    out = _clamp_op(x, sv, STRICT_ZERO, IS_FP64_BITS)
-                tl.store(ptr, out, mask=m)
-            elif SPAN_DMA:
-                ptr = p + row_off + start + col_base_i32
-                if is_pow2_st:
-                    sel = span_pow2_sel
-                else:
-                    cols_i32 = ct.to(tl.int32) * BLOCK + col_base_i32
-                    sel = (cols_i32 - (cols_i32 // inner_st) * inner_st) == 0
-                x = tl.load(ptr, mask=m)
-                clamped = _clamp_op(x, sv, STRICT_ZERO, IS_FP64_BITS)
-                tl.store(ptr, tl.where(sel, clamped, x), mask=m)
+    for w in range(w_lo, w_hi):
+        r = w // n_col_tiles
+        ct = w % n_col_tiles
+        rem = r.to(tl.int64)
+        row_off = tl.zeros((), dtype=tl.int64)
+        if outer_nd > 0:
+            row_off += (rem % d0) * t0
+            rem = rem // d0
+        if outer_nd > 1:
+            row_off += (rem % d1) * t1
+            rem = rem // d1
+        if outer_nd > 2:
+            row_off += (rem % d2) * t2
+            rem = rem // d2
+        if outer_nd > 3:
+            row_off += (rem % d3) * t3
+            rem = rem // d3
+        if outer_nd > 4:
+            row_off += (rem % d4) * t4
+            rem = rem // d4
+        if outer_nd > 5:
+            row_off += (rem % d5) * t5
+            rem = rem // d5
+        if outer_nd > 6:
+            row_off += (rem % d6) * t6
+        start = ct.to(tl.int64) * BLOCK
+        m = col_base_i32 < tl.minimum(inner_len - start, BLOCK).to(tl.int32)
+        if CONTIG_INNER:
+            ptr = p + row_off + start + col_base_i32
+            x = tl.load(ptr, mask=m)
+            if STRICT_ZERO:
+                width: tl.constexpr = 256 // p.dtype.element_ty.primitive_bitwidth
+                tail = start + col_base_i32 >= inner_len - inner_len % width
+                out = _clamp_op(x, sv, STRICT_ZERO, IS_FP64_BITS, tail)
             else:
-                ptr = p + row_off + (start + col_base_i32) * st_i64
-                x = tl.load(ptr, mask=m)
-                tl.store(ptr, _clamp_op(x, sv, STRICT_ZERO, IS_FP64_BITS), mask=m)
+                out = _clamp_op(x, sv, False, IS_FP64_BITS)
+            tl.store(ptr, out, mask=m)
+        elif SPAN_DMA:
+            ptr = p + row_off + start + col_base_i32
+            if is_pow2_st:
+                sel = span_pow2_sel
+            else:
+                cols_i32 = ct.to(tl.int32) * BLOCK + col_base_i32
+                sel = (cols_i32 - (cols_i32 // inner_st) * inner_st) == 0
+            x = tl.load(ptr, mask=m)
+            clamped = _clamp_op(x, sv, STRICT_ZERO, IS_FP64_BITS)
+            tl.store(ptr, tl.where(sel, clamped, x), mask=m)
+        else:
+            ptr = p + row_off + (start + col_base_i32) * st_i64
+            x = tl.load(ptr, mask=m)
+            tl.store(ptr, _clamp_op(x, sv, STRICT_ZERO, IS_FP64_BITS), mask=m)
 
 
 # ---------------------------------------------------------------------------
@@ -553,35 +636,30 @@ def _validate_and_wrap_scalar(value, dtype):
         raise RuntimeError("\"foreach\" not implemented for 'Bool'")
     if isinstance(value, torch.Tensor):
         value = bool(value.item()) if value.dtype is torch.bool else value.item()
-
     if dtype.is_complex:
         raise RuntimeError("clamp_max is not implemented for complex tensors")
     if dtype.is_floating_point:
         v = float(value)
         if math.isinf(v):
-            res = (v, v > 0.0)
-        elif dtype is torch.float16:
-            res = (_to_fp16(v), False)
-        elif dtype is torch.bfloat16:
-            res = (_to_bf16(v), False)
-        elif dtype is torch.float32:
-            res = (_to_fp32(v), False)
-        else:
-            res = (v, False)
-    else:
-        if isinstance(value, float):
-            raise RuntimeError(
-                f"result type Float can't be cast to the desired output type {dtype}"
-            )
-        iv = int(value)
-        lo, hi = _INT_LIMITS[dtype]
-        if iv < lo or iv > hi:
-            raise RuntimeError(
-                f"value cannot be converted to type {dtype} without overflow"
-            )
-        res = (iv, iv == hi)
-
-    return res
+            return (v, v > 0.0)
+        if dtype is torch.float16:
+            return (_to_fp16(v), False)
+        if dtype is torch.bfloat16:
+            return (_to_bf16(v), False)
+        if dtype is torch.float32:
+            return (_to_fp32(v), False)
+        return (v, False)
+    if isinstance(value, float):
+        raise RuntimeError(
+            f"result type Float can't be cast to the desired output type {dtype}"
+        )
+    iv = int(value)
+    lo, hi = _INT_LIMITS[dtype]
+    if iv < lo or iv > hi:
+        raise RuntimeError(
+            f"value cannot be converted to type {dtype} without overflow"
+        )
+    return (iv, iv == hi)
 
 
 def _scalar_list(scalars, count):
@@ -639,11 +717,25 @@ def _launch_homo_pingpong(ts, ss, num_cores):
     """Persistent 8-way ping-pong launch for 8 or 16 equal-sized flat tensors."""
     t0 = ts[0]
     n = _NUMEL(t0)
+    dtype = t0.dtype
+    itemsize = dtype.itemsize
     i64 = n > _INT32_MAX
-    num_groups = len(ts) // 8
-    # The short pipeline is selected only for complete small tiles.
-    # Long streams can end in a partial tile and keep their mask.
-    blk = _SHORT_TILE if n <= _STREAM_TILE else _STREAM_TILE
+    num_groups = 2 if len(ts) == _MAX_SLOTS else 1
+    total_bytes = len(ts) * n * itemsize
+
+    if total_bytes <= _SMALL_L2_BYTES:
+        blk = 8192 if n >= 8192 else _next_pow2(n, lo=256, hi=8192)
+        if itemsize == 8 and blk > 4096:
+            blk = 4096
+    elif total_bytes <= _MEDIUM_L2_BYTES:
+        if itemsize <= 4 and n >= 16384:
+            blk = 16384
+        elif itemsize == 8:
+            blk = 2048
+        else:
+            blk = 8192
+    else:
+        blk = 2048 if itemsize == 8 else 4096
 
     tpt = -(-n // blk)
     grid = (min(num_groups * tpt, num_cores),)
@@ -662,107 +754,58 @@ def _launch_homo_pingpong(ts, ss, num_cores):
         )
 
 
-@lru_cache(maxsize=8)
-def _packed_descriptors(dtype, block, num_cores, addrs, sizes, ss):
-    """Memoize only immutable host fields, never a tensor or compiled kernel."""
-    total = sum(sizes)
-    itemsize = dtype.itemsize
-    fp64 = dtype is torch.float64
-    rows = []
-    # If one uniform span per tensor leaves some workers idle, but two
-    # require a second wave, cut the concatenated work at equal intervals.
-    # Keep zero-sensitive and integer descriptors independently aligned.
-    uniform = min(sizes) == max(sizes)
-    stripe = (
-        num_cores // 2 < len(sizes) < num_cores
-        and block == 16384
-        and block <= min(sizes) <= (1 << 30)
-        and uniform
-    )
-    # A rounded-down worker share can give a large tensor an oversized
-    # span. Cap unequal spans at one worker's mean load, in whole blocks.
-    budget = -(-total // (num_cores * block)) * block
-    max_span = (1 << 30) if uniform else min(1 << 30, budget)
-    for i, (addr, n, s) in enumerate(zip(addrs, sizes, ss)):
-        if fp64:
-            bits = _fp64_to_i64(s)
-        elif dtype.is_floating_point:
-            bits = struct.unpack("i", struct.pack("f", s))[0]
-        else:
-            bits = s
-        if stripe:
-            # Round cuts relative to each tensor. Carrying the previous
-            # tensor's odd tail into the next address misaligns its DMA.
-            align = block // 4
-            first = i * num_cores // len(sizes)
-            last = (i + 1) * num_cores // len(sizes)
-            cursor = 0
-            for j in range(first + 1, last + 1):
-                target = total * j // num_cores - i * n
-                cut = (target + align // 2) // align * align
-                if cursor < cut < n:
-                    rows.append((addr + cursor * itemsize, cut - cursor, bits))
-                    cursor = cut
-            rows.append((addr + cursor * itemsize, n - cursor, bits))
-            continue
-        bias = 0 if uniform else total // 2
-        parts = max(1, (n * num_cores + bias) // total)
-        # Align split points to a DMA boundary, keep local offsets signed i32.
-        align = block if n >= parts * block else 128
-        step = min(-(-n // (parts * align)) * align, max_span)
-        for offset in range(0, n, step):
-            rows.append((addr + offset * itemsize, min(n - offset, step), bits))
-    if len(rows) > num_cores:
-        rows.sort(key=lambda r: -r[1])
-        # Pair the shortest spans with the busiest workers in successive waves.
-        if len(rows) < 2 * num_cores:
-            rows[:num_cores] = reversed(rows[:num_cores])
-        else:
-            for start in range(num_cores, len(rows), 2 * num_cores):
-                rows[start : start + num_cores] = reversed(
-                    rows[start : start + num_cores]
-                )
-    return tuple(v for row in rows for v in row)
-
-
-def _launch_packed(ts, ss, num_cores):
-    """Split large tensors between workers and balance short tails across them."""
+def _launch_flat_multi(ts, ss, num_cores):
+    """Fuse 1..16 arbitrary-shaped flat tensors of the same dtype into one launch."""
     t0 = ts[0]
     dtype = t0.dtype
+    is_fp64 = dtype is torch.float64
     itemsize = dtype.itemsize
-    fp64 = dtype is torch.float64
     strict = dtype.is_floating_point and 0.0 in ss
-    block = 16384 if itemsize <= 4 else 1024
+    numels = list(map(_NUMEL, ts))
+    max_n = max(numels)
+    total_n = sum(numels)
+    i64 = max_n > _INT32_MAX
+
+    max_blk = 16384 if itemsize <= 2 else (8192 if itemsize == 4 else 2048)
     if strict or not dtype.is_floating_point:
-        block = min(block, 2048)
-    # Read addresses and extents again on every call. Float equality in
-    # Python conflates signed zeros, so those descriptors must be built fresh.
-    build = _packed_descriptors.__wrapped__ if strict else _packed_descriptors
-    fields = build(
-        dtype,
-        block,
-        num_cores,
-        tuple(t.data_ptr() for t in ts),
-        tuple(map(_NUMEL, ts)),
-        tuple(ss),
-    )
-    count = len(fields) // 3
+        max_blk = min(max_blk, 2048)
+    if total_n <= max_blk * num_cores:
+        blk = _next_pow2(max(total_n // num_cores, 256), lo=256, hi=max_blk)
+    else:
+        blk = max_blk
+
+    cum = []
+    acc = 0
+    for n in numels:
+        acc += (n + blk - 1) // blk
+        cum.append(acc)
+    total_tiles = acc
+
+    t_list = [t.view(torch.int64) for t in ts] if is_fp64 else list(ts)
+    s_list = [_fp64_to_i64(s) for s in ss] if is_fp64 else list(ss)
+    pad = _MAX_SLOTS - len(ts)
+    p_args = t_list + [t_list[0]] * pad
+    s_args = s_list + [s_list[0]] * pad
+    n_args = numels + [0] * pad
+    c_args = cum + [total_tiles] * pad
+
+    grid = (min(total_tiles, num_cores),)
     with _device_guard(t0.device):
-        meta = _device_meta(fields, t0.device)
-        _clamp_packed_kernel[(min(count, num_cores),)](
-            t0.view(torch.int64) if fp64 else t0,
-            meta,
-            count,
-            BLOCK=block,
+        _clamp_flat_multi_kernel[grid](
+            *p_args,
+            *s_args,
+            *n_args,
+            *c_args,
+            BLOCK=blk,
             STRICT_ZERO=strict,
-            IS_FP64_BITS=fp64,
-            multibuffer=False,
+            I64=i64,
+            IS_FP64_BITS=is_fp64,
+            multibuffer=(itemsize <= 4 and not strict),
         )
 
 
-def _launch_strided(ts, s, num_cores):
+def _launch_strided_single(t, s, num_cores):
     """Unified non-contiguous strided launcher supporting arbitrary rank and size."""
-    t = ts[0]
     n = _NUMEL(t)
     if n == 0:
         return
@@ -771,10 +814,13 @@ def _launch_strided(ts, s, num_cores):
     is_fp64 = dtype is torch.float64
     dims = _collapse_strided_dims(t.shape, t.stride())
     nd = len(dims)
+    if nd == 1 and dims[0][1] == 1:
+        _launch_flat_multi([t], [s], num_cores)
+        return
 
     if nd > _MAX_DIMS:
         for idx in range(t.shape[0]):
-            _launch_strided([x[idx] for x in ts], s, num_cores)
+            _launch_strided_single(t[idx], s, num_cores)
         return
 
     inner_sz, inner_st = dims[0]
@@ -794,8 +840,8 @@ def _launch_strided(ts, s, num_cores):
         and span_len_cand <= _INT32_MAX
     )
     if span_dma:
-        # Include holes in each lower-dimensional span. Two outer strides
-        # may both exceed a row yet differ by just one element.
+        # Include holes in each lower-dimensional span so interleaved rows
+        # never overwrite neighboring lanes via contiguous span DMA.
         covered = span_len_cand
         for size, stride in outer:
             if stride < covered:
@@ -815,7 +861,11 @@ def _launch_strided(ts, s, num_cores):
         blk = 1024 if itemsize <= 4 else 512
 
     n_col_tiles = -(-inner_len // blk)
-    total_work = total_rows * n_col_tiles * len(ts)
+    total_work = total_rows * n_col_tiles
+    if total_work > _INT32_MAX:
+        for idx in range(t.shape[0]):
+            _launch_strided_single(t[idx], s, num_cores)
+        return
 
     d = [sz for sz, _ in outer] + [1] * (7 - outer_nd)
     st = [stride for _, stride in outer] + [0] * (7 - outer_nd)
@@ -823,12 +873,9 @@ def _launch_strided(ts, s, num_cores):
     s_arg = _fp64_to_i64(s) if is_fp64 else s
     grid = (min(total_work, num_cores),)
     with _device_guard(t.device):
-        addresses = _device_meta([x.data_ptr() for x in ts], t.device)
         _clamp_strided_persist_kernel[grid](
             t_arg,
-            addresses,
             s_arg,
-            len(ts),
             total_rows,
             inner_len,
             inner_st,
@@ -846,38 +893,30 @@ def _launch_strided(ts, s, num_cores):
 
 
 def _dispatch_flat_group(ts, ss, num_cores):
-    # A ping-pong round moves eight 4096-element streams per worker.
-    # Amortize the pipeline setup over six rounds for fp32 or eight for half.
-    rounds = 6 if ts[0].dtype is torch.float32 else 8
-    # Equal spans use floor(cores / streams) workers each. Compare the
-    # busiest span against the crossover, even when a wave is incomplete.
-    # One full group needs two extra rounds to amortize its masked tail.
-    if len(ts) == 8:
-        rounds += 2
-    workers = max(1, num_cores // len(ts))
-    n = _NUMEL(ts[0])
-    if (
-        len(ts) in (1, 8, _MAX_SLOTS)
-        and (
-            # Short streams only amortize eight loads when all tiles are
-            # full. Route ragged tails to the descriptor kernel instead.
-            (len(ts) >= 8 and n <= _STREAM_TILE and n % _SHORT_TILE == 0)
-            or n > workers * rounds * 8 * _STREAM_TILE
-        )
-        and ts[0].dtype in (torch.float16, torch.bfloat16, torch.float32)
-        and 0.0 not in ss
-        and all(_NUMEL(t) == n for t in ts[1:])
-    ):
-        if len(ts) == 1:
-            t = ts[0]
-            with _device_guard(t.device):
-                _clamp_packed_kernel[(num_cores,)](
-                    t, ss[0], n, _STREAM_TILE, False, False, t, t, t, multibuffer=False
-                )
-        else:
-            _launch_homo_pingpong(ts, ss, num_cores)
-    else:
-        _launch_packed(ts, ss, num_cores)
+    """Dispatch flat-addressable, non-aliased, same-(device, dtype) tensors."""
+    count = len(ts)
+    if count == 0:
+        return
+    dtype = ts[0].dtype
+    is_fp64 = dtype is torch.float64
+    i = 0
+    while i < count:
+        rem = count - i
+        if not is_fp64 and rem >= 8:
+            batch_len = _MAX_SLOTS if rem >= _MAX_SLOTS else (8 if rem == 8 else 0)
+            if batch_len:
+                batch_ts = ts[i : i + batch_len]
+                batch_ss = ss[i : i + batch_len]
+                n0 = _NUMEL(batch_ts[0])
+                if not (dtype.is_floating_point and 0.0 in batch_ss) and all(
+                    _NUMEL(t) == n0 for t in batch_ts[1:]
+                ):
+                    _launch_homo_pingpong(batch_ts, batch_ss, num_cores)
+                    i += batch_len
+                    continue
+        j = min(i + _MAX_SLOTS, count)
+        _launch_flat_multi(ts[i:j], ss[i:j], num_cores)
+        i = j
 
 
 @lru_cache(maxsize=128, typed=True)
@@ -897,7 +936,7 @@ def _launch_all(tensors, scalars):
         t = tensors[0]
         wrapped, is_noop = _wrap_scalar(scalars[0], t.dtype)
         if not is_noop and _NUMEL(t):
-            _dispatch_flat_group(tensors, [wrapped], _num_vector_cores(t.device))
+            _launch_flat_multi(tensors, [wrapped], _num_vector_cores(t.device))
         return
 
     active = []
@@ -959,13 +998,13 @@ def _launch_all(tensors, scalars):
         for t, s, is_flat in active:
             num_cores = _num_vector_cores(t.device)
             if is_flat:
-                _launch_packed([t], [s], num_cores)
+                _launch_flat_multi([t], [s], num_cores)
             else:
-                _launch_strided([t], s, num_cores)
+                _launch_strided_single(t, s, num_cores)
         return
 
     flat_groups = {}
-    strided_groups = {}
+    strided_items = []
     for t, s, is_flat in active:
         if is_flat:
             key = (t.device, t.dtype)
@@ -976,17 +1015,13 @@ def _launch_all(tensors, scalars):
                 grp[0].append(t)
                 grp[1].append(s)
         else:
-            # Equal views may share the stride walker. Keep signed zeros
-            # distinct, since Python scalar equality merges their keys.
-            sign = math.copysign(1.0, s) if s == 0 else None
-            key = (t.device, t.dtype, t.shape, t.stride(), s, sign)
-            strided_groups.setdefault(key, []).append(t)
+            strided_items.append((t, s))
 
     for (dev, _dtype), (g_ts, g_ss) in flat_groups.items():
         _dispatch_flat_group(g_ts, g_ss, _num_vector_cores(dev))
 
-    for (dev, _, _, _, s, _), views in strided_groups.items():
-        _launch_strided(views, s, _num_vector_cores(dev))
+    for t, s in strided_items:
+        _launch_strided_single(t, s, _num_vector_cores(t.device))
 
 
 def foreach_clamp_max_scalar_list_(self, scalars):

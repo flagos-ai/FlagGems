@@ -86,9 +86,9 @@ def test_foreach_clamp_max_scalar_list_special(dtype):
     assert flag_gems._foreach_clamp_max__ScalarList(tensors, scalars) is None
     for x, ref in zip(tensors, refs):
         utils.gems_assert_equal(x, ref, equal_nan=True)
-        zeros = ref == 0
+        zeros = ref.cpu() == 0
         utils.gems_assert_equal(
-            torch.signbit(x).to(ref.device)[zeros], torch.signbit(ref)[zeros]
+            torch.signbit(x.cpu())[zeros], torch.signbit(ref.cpu())[zeros]
         )
 
 
@@ -123,7 +123,7 @@ def test_foreach_clamp_max_scalar_list_zero_tails(dtype):
     assert flag_gems._foreach_clamp_max__ScalarList(tensors, [-0.0, 0.0]) is None
     for x, ref in zip(tensors, refs):
         utils.gems_assert_equal(x, ref)
-        utils.gems_assert_equal(torch.signbit(x), torch.signbit(ref))
+        utils.gems_assert_equal(torch.signbit(x.cpu()), torch.signbit(ref.cpu()))
 
 
 @pytest.mark.foreach_clamp_max_scalar_list_
@@ -159,7 +159,7 @@ def test_foreach_clamp_max_scalar_list_batched_views(dtype):
     assert flag_gems._foreach_clamp_max__ScalarList(views(tensors), scalars) is None
     for x, ref in zip(tensors, refs):
         utils.gems_assert_equal(x, ref)
-        utils.gems_assert_equal(torch.signbit(x), torch.signbit(ref))
+        utils.gems_assert_equal(torch.signbit(x.cpu()), torch.signbit(ref.cpu()))
 
 
 @pytest.mark.foreach_clamp_max_scalar_list_
@@ -196,7 +196,7 @@ def test_foreach_clamp_max_scalar_list_preflight(kind):
             view = y
         items = [x, view]
         versions = [t._version for t in items]
-        before = [t.detach().clone() for t in items]
+        before = [utils.to_reference(t.detach().clone()) for t in items]
         with pytest.raises(RuntimeError):
             op(items, [-1.0, -0.0])
         assert versions == [t._version for t in items]
