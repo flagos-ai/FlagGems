@@ -14,10 +14,16 @@
 
 import concurrent.futures
 import multiprocessing
+import os
+import subprocess
+import sys
+import warnings
+from pathlib import Path
 
 import pytest
 import torch
 import triton
+import triton.language as tl
 
 import flag_gems
 from flag_gems.utils import get_device_properties
@@ -1267,3 +1273,210 @@ def test_complex_real_inputs_bypass(dtype):
     alpha = 1.0
     out = add_func(a, b, alpha)
     torch.testing.assert_close(out, a + b * alpha)
+
+
+def test_has_triton_block_ptr_detection(monkeypatch):
+    from triton.language.core import builtin
+
+    from flag_gems.utils.codegen_config_utils import (
+        CODEGEN_COFIGS,
+        get_codegen_config,
+    )
+    from flag_gems.utils.triton_version_utils import has_triton_block_ptr
+
+    @builtin
+    def removed_block_ptr(
+        base, shape, strides, offsets, block_shape, order, _semantic=None
+    ):
+        raise NotImplementedError(
+            "Block pointers have been removed in favor of the tensor descriptor API"
+        )
+
+    @builtin
+    def working_block_ptr(
+        base, shape, strides, offsets, block_shape, order, _semantic=None
+    ):
+        warnings.warn("tl.make_block_ptr is deprecated.")
+        return _semantic.make_block_ptr(
+            base, shape, strides, offsets, block_shape, order
+        )
+
+    vendor_cfg = CODEGEN_COFIGS.get(flag_gems.runtime.device.vendor)
+    orig_vendor_prefer = (
+        vendor_cfg.prefer_block_pointer if vendor_cfg is not None else None
+    )
+
+    # Pre-3.9 Triton build where make_block_ptr still exists as a raising stub
+    monkeypatch.setattr(triton, "__version__", "3.8.0+git9debefe4")
+    monkeypatch.setattr(tl, "make_block_ptr", removed_block_ptr)
+    assert has_triton_block_ptr() is False
+    cfg = CodeGenConfig(
+        max_tile_size=512,
+        max_grid_size=MAX_GRID_SIZES,
+        max_num_warps_per_cta=32,
+        prefer_block_pointer=True,
+        prefer_1d_tile=False,
+    )
+    assert cfg.prefer_block_pointer is False
+    assert get_codegen_config().prefer_block_pointer is False
+
+    # Missing symbol entirely
+    monkeypatch.delattr(tl, "make_block_ptr")
+    assert has_triton_block_ptr() is False
+
+    # Working Triton <= 3.8.0 implementation (must not leak deprecation warning)
+    monkeypatch.setattr(triton, "__version__", "3.8.0")
+    monkeypatch.setattr(tl, "make_block_ptr", working_block_ptr, raising=False)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert has_triton_block_ptr() is True
+    assert not caught
+    cfg_ok = CodeGenConfig(
+        max_tile_size=512,
+        max_grid_size=MAX_GRID_SIZES,
+        max_num_warps_per_cta=32,
+        prefer_block_pointer=True,
+        prefer_1d_tile=False,
+    )
+    assert cfg_ok.prefer_block_pointer is True
+
+    # Triton >= 3.9 version gate
+    monkeypatch.setattr(triton, "__version__", "3.9.0")
+    assert has_triton_block_ptr() is False
+
+    # Global vendor config table was not mutated during monkeypatching
+    if vendor_cfg is not None:
+        assert vendor_cfg.prefer_block_pointer == orig_vendor_prefer
+
+
+def test_pointwise_dynamic_falls_back_when_block_ptr_removed(monkeypatch):
+    from triton.language.core import builtin
+
+    from flag_gems.utils.triton_version_utils import has_triton_block_ptr
+
+    @builtin
+    def removed_block_ptr(
+        base, shape, strides, offsets, block_shape, order, _semantic=None
+    ):
+        raise NotImplementedError(
+            "Block pointers have been removed in favor of the tensor descriptor API"
+        )
+
+    prebuilt_cfg = CodeGenConfig(
+        max_tile_size=512,
+        max_grid_size=MAX_GRID_SIZES,
+        max_num_warps_per_cta=32,
+        prefer_block_pointer=True,
+        prefer_1d_tile=False,
+    )
+
+    monkeypatch.setattr(triton, "__version__", "3.8.0+git9debefe4")
+    monkeypatch.setattr(tl, "make_block_ptr", removed_block_ptr)
+
+    explicit_cfg = CodeGenConfig(
+        max_tile_size=512,
+        max_grid_size=MAX_GRID_SIZES,
+        max_num_warps_per_cta=32,
+        prefer_block_pointer=True,
+        prefer_1d_tile=False,
+    )
+    assert explicit_cfg.prefer_block_pointer is False
+
+    @pointwise_dynamic(
+        num_inputs=1, promotion_methods=[(0, "DEFAULT")], config=explicit_cfg
+    )
+    @triton.jit
+    def add_one_explicit(x):
+        return x + 1
+
+    @pointwise_dynamic(
+        num_inputs=1, promotion_methods=[(0, "DEFAULT")], config=prebuilt_cfg
+    )
+    @triton.jit
+    def add_one_prebuilt(x):
+        return x + 1
+
+    @pointwise_dynamic(num_inputs=1, promotion_methods=[(0, "DEFAULT")])
+    @triton.jit
+    def add_one_default(x):
+        return x + 1
+
+    x = torch.randn((16, 32), device=flag_gems.device)[:, ::2]
+    for fn in (add_one_explicit, add_one_prebuilt, add_one_default):
+        assert fn.config.prefer_block_pointer is False
+        out = fn(x)
+        torch.testing.assert_close(out, x + 1)
+        kernel_src = Path(fn.get_kernel_info(2).file_path).read_text()
+        assert "tl.make_block_ptr" not in kernel_src
+
+    monkeypatch.undo()
+    if has_triton_block_ptr():
+        normal_cfg = CodeGenConfig(
+            max_tile_size=512,
+            max_grid_size=MAX_GRID_SIZES,
+            max_num_warps_per_cta=32,
+            prefer_block_pointer=True,
+            prefer_1d_tile=False,
+        )
+        assert normal_cfg.prefer_block_pointer is True
+
+        @pointwise_dynamic(
+            num_inputs=1, promotion_methods=[(0, "DEFAULT")], config=normal_cfg
+        )
+        @triton.jit
+        def add_one_normal(x):
+            return x + 1
+
+        out_normal = add_one_normal(x)
+        torch.testing.assert_close(out_normal, x + 1)
+
+
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason="sparse COO tensor not supported on this device",
+)
+def test_sparse_coo_tensor_without_block_ptr_api(tmp_path):
+    program = """
+import sys
+import torch
+import triton
+import triton.language as tl
+from triton.language.core import builtin
+
+triton.__version__ = "3.8.0+git9debefe4"
+
+@builtin
+def removed_block_ptr(base, shape, strides, offsets, block_shape, order, _semantic=None):
+    raise NotImplementedError(
+        "Block pointers have been removed in favor of the tensor descriptor API"
+    )
+
+tl.make_block_ptr = removed_block_ptr
+
+import flag_gems
+from flag_gems.utils.codegen_config_utils import get_codegen_config
+
+assert get_codegen_config().prefer_block_pointer is False
+
+device = sys.argv[1]
+indices = torch.randint(0, 13, (2, 74), device=device).to(torch.int32)[:, ::2]
+values = torch.randn((37, 3), device=device)
+ref = torch.sparse_coo_tensor(indices, values)
+res = flag_gems.sparse_coo_tensor(indices, values)
+torch.testing.assert_close(res._indices(), ref._indices())
+torch.testing.assert_close(res._values(), ref._values())
+"""
+    env = os.environ.copy()
+    source = str(Path(flag_gems.__file__).resolve().parent.parent)
+    env["PYTHONPATH"] = source + os.pathsep + env.get("PYTHONPATH", "")
+    env["FLAGGEMS_CACHE_DIR"] = str(tmp_path / "flaggems")
+    env["TRITON_CACHE_DIR"] = str(tmp_path / "triton")
+    result = subprocess.run(
+        [sys.executable, "-c", program, flag_gems.device],
+        check=False,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
