@@ -3120,7 +3120,14 @@ def _argsort_impl(inp, dim, descending, *, allow_ascendc):
         and n > 1
         and inp.stride(dim) != 1
     )
-    if rows_count > max_rows or strided_byte:
+    # The FP32 row kernel composes a full padded row of indices. Strided
+    # INT64 stores can exceed the 192 KiB UB even at a width of 1025.
+    strided_fp32 = (
+        inp.dtype == torch.float32
+        and 1024 < n <= 4096
+        and any(size > 1 for size in inp.shape[dim % rank + 1 :])
+    )
+    if rows_count > max_rows or strided_byte or strided_fp32:
         axis = dim % rank
         moved = inp.movedim(axis, -1)
         rows = moved.contiguous().reshape(-1, n)
