@@ -68,6 +68,7 @@ from .as_strided_scatter import as_strided_scatter
 from .asin import asin
 from .asin_ import asin_
 from .atan2_ import atan2_
+from .atanh_ import atanh_
 from .attention import (  # noqa: F401
     ScaleDotProductAttention,
     _flash_attention_forward,
@@ -655,6 +656,7 @@ __all__ = [
     "asin",
     "asin_",
     "atan2_",
+    "atanh_",
     "avg_pool3d_backward",
     "baddbmm",
     "batch_norm_backward_elemt",
