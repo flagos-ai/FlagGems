@@ -19,45 +19,57 @@ import flag_gems
 
 from . import base, consts
 
-# Source shapes chosen to cover small, mid, and large compressed grids; the
-# benchmark path supplies an explicit size, which is the timed fast path.
-SPARSE_COMPRESSED_TENSOR_SHAPES = [
-    (256, 256),
-    (512, 128),
-    (1024, 1024),
-]
 
-
-def _make_csr(shape, dtype, device, density=0.3):
-    """Build a compressed sparse row tensor on the target device."""
-    x = torch.randn(shape, dtype=dtype, device=device)
-    mask = torch.rand(shape, device=device) < density
-    return (x * mask).to_sparse(layout=torch.sparse_csr)
-
-
-class SparseCompressedTensorBenchmark(base.Benchmark):
-    def set_shapes(self, shape_file_path=None):
-        self.shapes = SPARSE_COMPRESSED_TENSOR_SHAPES
-        self.shape_desc = "M, N (CSR)"
-
-    def get_input_iter(self, cur_dtype):
-        for shape in self.shapes:
-            sp = _make_csr(shape, cur_dtype, self.device)
-            yield (
-                sp.crow_indices(),
-                sp.col_indices(),
-                sp.values(),
-                shape,
-                {"dtype": cur_dtype, "layout": torch.sparse_csr},
-            )
+def compressed_input_fn(shape, dtype, device):
+    n = shape[0]
+    crow = torch.tensor([0, n], dtype=torch.int64, device=device)
+    col = torch.arange(n, dtype=torch.int64, device=device)
+    values = torch.randn(n, dtype=dtype, device=device)
+    yield crow, col, values
 
 
 @pytest.mark.sparse_compressed_tensor
 def test_sparse_compressed_tensor():
-    bench = SparseCompressedTensorBenchmark(
+    def torch_op(ci, pi, v):
+        return torch.sparse_compressed_tensor(
+            ci, pi, v, (len(ci) - 1, len(pi)), layout=torch.sparse_csr
+        )
+
+    def gems_op(ci, pi, v):
+        return flag_gems.sparse_compressed_tensor(
+            ci, pi, v, (len(ci) - 1, len(pi)), layout=torch.sparse_csr
+        )
+
+    bench = base.GenericBenchmark(
+        input_fn=compressed_input_fn,
         op_name="sparse_compressed_tensor",
-        torch_op=torch.sparse_csr_tensor,
-        gems_op=flag_gems.sparse_compressed_tensor,
+        torch_op=torch_op,
+        gems_op=gems_op,
         dtypes=consts.FLOAT_DTYPES,
+    )
+    bench.run()
+
+
+@pytest.mark.sparse_compressed_tensor_backward
+def test_sparse_compressed_tensor_backward():
+    def torch_op(ci, pi, v):
+        out = torch.sparse_compressed_tensor(
+            ci, pi, v, (len(ci) - 1, len(pi)), layout=torch.sparse_csr
+        )
+        return out.to_dense()
+
+    def gems_op(ci, pi, v):
+        out = flag_gems.sparse_compressed_tensor(
+            ci, pi, v, (len(ci) - 1, len(pi)), layout=torch.sparse_csr
+        )
+        return out.to_dense()
+
+    bench = base.GenericBenchmark(
+        input_fn=compressed_input_fn,
+        op_name="sparse_compressed_tensor_backward",
+        torch_op=torch_op,
+        gems_op=gems_op,
+        dtypes=consts.FLOAT_DTYPES,
+        is_backward=True,
     )
     bench.run()
