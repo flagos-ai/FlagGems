@@ -15,7 +15,11 @@
 import pytest
 import torch
 
+import flag_gems
+
 from . import base
+
+_IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
 
 # ``indices`` and ``_indices`` are metadata-only accessors: they return a
 # zero-copy view of the sparse coordinate buffer and never launch a device
@@ -50,9 +54,18 @@ def _make_coo(nnz, size, device):
     perm = torch.arange(nnz)
     for d in reversed(range(nnd)):
         perm = perm[torch.argsort(indices[d][perm], stable=True)]
-    indices = indices[:, perm].contiguous().to(device)
-    values = torch.randn(nnz, device=device)
-    return torch.sparse_coo_tensor(indices, values, size).coalesce()
+    if _IS_KUNLUNXIN:
+        return (
+            torch.sparse_coo_tensor(
+                indices[:, perm].contiguous(), torch.randn(nnz), size
+            )
+            .coalesce()
+            .to(device)
+        )
+    else:
+        indices = indices[:, perm].contiguous().to(device)
+        values = torch.randn(nnz, device=device)
+        return torch.sparse_coo_tensor(indices, values, size).coalesce()
 
 
 class IndicesBenchmark(base.Benchmark):
