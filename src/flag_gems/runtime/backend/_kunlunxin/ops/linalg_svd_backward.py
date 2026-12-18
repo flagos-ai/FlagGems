@@ -563,6 +563,7 @@ def _linalg_svd(A, full_matrices=False, compute_uv=True, *, driver=None):
 
 def linalg_svd_backward(grad_U, grad_S, grad_Vh, U, S, Vh):
     """Return the first-order input gradient from real float32 SVD factors."""
+    logger.debug("GEMS_KUNLUNXIN LINALG_SVD_BACKWARD")
     if any(
         t is not None and t.dtype != torch.float32
         for t in (grad_U, grad_S, grad_Vh, U, S, Vh)
