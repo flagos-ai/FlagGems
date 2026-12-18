@@ -35,8 +35,12 @@ def test_aten_dispatch_for_gt_backward_(overload, include):
         other = 0.5
         targets = (x,)
     grad = torch.randn_like(x)
-    reference = op(x.clone(), other)
-    expected = torch.autograd.grad(reference, targets, grad)
+    ref_targets = tuple(
+        utils.to_reference(t.detach()).requires_grad_() for t in targets
+    )
+    ref_other = ref_targets[1] if overload == "Tensor" else other
+    reference = op(ref_targets[0].clone(), ref_other)
+    expected = torch.autograd.grad(reference, ref_targets, utils.to_reference(grad))
 
     # Register only after computing the native reference and restore it
     # before checking results. Both implementations return zero gradients.
@@ -57,8 +61,9 @@ def test_aten_dispatch_for_gt_backward_(overload, include):
     with patch("flag_gems.ops.gt.gt_backward_", wraps=flag_gems.gt_backward_) as call:
         actual = torch.autograd.grad(out, targets, grad)
         call.assert_called_once()
-    torch.testing.assert_close(out, reference)
-    torch.testing.assert_close(actual, expected)
+    utils.gems_assert_close(out, reference, x.dtype, atol=0)
+    for actual_grad, expected_grad in zip(actual, expected, strict=True):
+        utils.gems_assert_close(actual_grad, expected_grad, expected_grad.dtype, atol=0)
 
 
 @pytest.mark.gt_backward_
@@ -185,20 +190,19 @@ def test_restricted_view_for_gt_backward_():
         with pytest.raises(RuntimeError):
             flag_gems.gt_scalar_(view, 0.0)
         assert base._version == version
-        torch.testing.assert_close(base, original)
+        utils.gems_assert_close(base, utils.to_reference(original), base.dtype, atol=0)
 
 
 @pytest.mark.gt_backward_
 @pytest.mark.parametrize("shape", [(0, 3), (7, 3), (349, 3)])
 def test_public_api_for_gt_backward_(shape):
     grad = torch.randn(shape[::-1], device=flag_gems.device).T
+    ref_grad = utils.to_reference(grad)
     dx, dy = flag_gems.gt_backward_(grad, (3,), other_dtype=torch.float16)
-    torch.testing.assert_close(dx, torch.zeros_like(grad))
-    torch.testing.assert_close(
-        dy, torch.zeros(3, dtype=torch.float16, device=grad.device)
+    utils.gems_assert_close(dx, torch.zeros_like(ref_grad), grad.dtype, atol=0)
+    utils.gems_assert_close(
+        dy, ref_grad.new_zeros((3,), dtype=torch.float16), torch.float16, atol=0
     )
     dx, dy = flag_gems.gt_backward_(grad, (), need_self=False)
     assert dx is None
-    torch.testing.assert_close(
-        dy, torch.zeros((), device=grad.device, dtype=grad.dtype)
-    )
+    utils.gems_assert_close(dy, ref_grad.new_zeros(()), grad.dtype, atol=0)
