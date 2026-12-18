@@ -204,6 +204,10 @@ def close(a, b, dtype):
 @pytest.mark.sort
 @pytest.mark.unsafe_view_backward
 @pytest.mark.sort_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend native random and sort operators support at most 8 dimensions",
+)
 @pytest.mark.parametrize("dtype", _test_sort_edges_DTYPES)
 def test_rank9_and_scalar_view(dtype):
     if flag_gems.vendor_name == "enflame":
