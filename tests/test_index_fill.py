@@ -351,3 +351,37 @@ def test_index_fill_backward(shape, dim, dtype):
     )
     utils.gems_assert_close(res_dinp_direct, ref_dinp, dtype)
     utils.gems_assert_close(res_dval_direct, ref_dval, dtype)
+
+
+@pytest.mark.index_fill
+def test_index_fill_strided_index():
+    inp = torch.zeros(4, 6, dtype=torch.float32, device=flag_gems.device)
+    index_base = torch.tensor(
+        [0, 9, 3, 9, 1], dtype=torch.long, device=flag_gems.device
+    )
+    index = index_base[::2]
+    assert not index.is_contiguous()
+
+    ref_inp = to_reference(inp.clone(), False)
+    ref_index = to_reference(index, False)
+    ref_out = ref_inp.index_fill(1, ref_index, 5.0)
+
+    res_out = flag_gems.index_fill(inp, 1, index, 5.0)
+
+    gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.index_fill_
+def test_index_fill__strided_index():
+    inp = torch.zeros(4, 6, dtype=torch.float32, device=flag_gems.device)
+    ref_inp = to_reference(inp.clone(), False)
+    index_base = torch.tensor(
+        [0, 9, 3, 9, 1], dtype=torch.long, device=flag_gems.device
+    )
+    index = index_base[::2]
+    ref_index = to_reference(index, False)
+    ref_inp.index_fill_(1, ref_index, 5.0)
+
+    flag_gems.index_fill_(inp, 1, index, 5.0)
+
+    gems_assert_equal(inp, ref_inp)
