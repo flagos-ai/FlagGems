@@ -2961,16 +2961,17 @@ _FULL_CONFIG = (
     ("tril_", tril_),
     ("tril_indices", tril_indices),
     ("triplet_margin_loss", triplet_margin_loss),
-    # Autograd fallthrough: ``aten::triu`` has no standalone ``triu_backward``
-    # schema, so the gradient is owned by ``TriuFunction`` in
-    # ``flag_gems/ops/triu.py``. Without it the Autograd key wins over the
-    # device key and ``torch.triu(...).backward()`` re-enters ATen's
-    # ``TriuBackward0`` instead of the Triton ``triu_backward`` kernel.
+    # Only the generic triu uses TriuFunction. Forward-only backend
+    # overrides need ATen's native autograd formula.
     (
         "triu",
         triu,
         None,
-        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if triu is _ops.triu
+            else ()
+        ),
     ),
     ("triu_", triu_),
     ("triu_indices", triu_indices),
