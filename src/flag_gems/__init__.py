@@ -3106,7 +3106,14 @@ _FULL_CONFIG = (
         None,
         ("Autograd" + backend_info.dispatch_key,),
     ),
-    ("sub.Tensor", sub),
+    # The backend-scoped Autograd fallthrough lets _Sub own differentiation
+    # instead of dispatching to ATen's generated native SubBackward node.
+    (
+        "sub.Tensor",
+        sub,
+        None,
+        ((f"Autograd{backend_info.dispatch_key}", torch.library.fallthrough_kernel),),
+    ),
     ("sub_.Tensor", sub_),
     ("subtract.Tensor", subtract),
     ("subtract_.Tensor", subtract_),
