@@ -53,6 +53,8 @@ from flag_gems.ops._foreach_reduction import (
 from flag_gems.utils import tl_extra_shim
 from flag_gems.utils.foreach import _device_meta, check_tensor_list, tl_dtype
 
+from ._foreach_direct import _select_ptr
+
 logger = logging.getLogger(__name__)
 
 
@@ -413,6 +415,254 @@ def _norm_group(
     return out
 
 
+# ---------------------------------------------------------------------------
+# Direct-pointer L2 fast path
+#
+# The generic two-stage norm kernel fetches each tensor's pointer from a
+# device-side metadata buffer (``tl.load(meta_ptr + t)``) and masks every load
+# with a runtime ``idx < n_elements`` guard.  Both block the backend's
+# block-DMA lowering -- the same ~840 GB/s vs ~1780 GB/s gap documented in
+# ``_foreach_direct`` -- and the 1024-lane stage-one tile is far too small for
+# this memory-bound reduction: on 16 x (4096, 4096) the generic path measures
+# ~15 ms against ~0.38 ms for the vendor's fused norm.
+#
+# Here the pointers are passed directly and selected with the
+# ``_select_ptr`` chain, the load is unmasked (the fast path only accepts
+# element counts that are an exact multiple of the tile), and the tile is
+# sized to ~1 MiB per program.  A 1-D unmasked ``tl.sum`` of that width was
+# verified exact against a float64 reference on the P800 (fp16 max rel
+# 9.5e-5, fp32 1.4e-7 -- the fp16 figure is the output cast), including the
+# 524288-lane tile that the "only 32768 lanes are safe" note in the XPU
+# vector_norm refers to for *2-D/masked* tiles.
+#
+# Only ``ord == 2`` with a homogeneous (same device/dtype/numel, contiguous)
+# list of at most 16 tensors takes this path; everything else keeps the
+# generic implementation above, so all other orders, dtypes and layouts are
+# byte-for-byte the previous behaviour.
+_NORM_DIRECT_MAX_TENSORS = 16
+
+# Largest tile first: 524288 fp16/bf16 and 262144 fp32 lanes are 1 MiB per
+# program, the size that maximised read bandwidth in the on-device sweep
+# (P800, 16 x 4096x4096, do_bench median):
+#   fp16: 262144/32w 661us, 524288/64w 594us, 1048576/128w 607us
+#   fp32: 131072/32w 1018us, 262144/64w 918us, 524288/64w 946us
+_NORM_DIRECT_LADDER = tuple(1 << p for p in range(19, 6, -1))
+_NORM_DIRECT_BLOCKS = {
+    torch.float16: _NORM_DIRECT_LADDER,
+    torch.bfloat16: _NORM_DIRECT_LADDER,
+    torch.float32: _NORM_DIRECT_LADDER[1:],
+}
+
+
+def _norm_direct_warps(block: int) -> int:
+    """Thread count for a direct-path tile; large tiles want many warps."""
+    if block >= 262144:
+        return 64
+    if block >= 65536:
+        return 32
+    if block >= 16384:
+        return 16
+    if block >= 4096:
+        return 8
+    return 4
+
+
+_NORM_DIRECT_OPTS = {
+    "unroll_num": 16,
+    "buffer_size_limit": 8192,
+    "isCloseMemoryAsync": False,
+}
+
+
+@triton.jit
+def _norm_direct_stage1_kernel(
+    p0,
+    p1,
+    p2,
+    p3,
+    p4,
+    p5,
+    p6,
+    p7,
+    p8,
+    p9,
+    p10,
+    p11,
+    p12,
+    p13,
+    p14,
+    p15,
+    part_ptr,
+    IN_DT: tl.constexpr,
+    BLOCK: tl.constexpr,
+    G: tl.constexpr,
+):
+    """One partial power sum per ``(tensor, chunk)``, unmasked and fp32."""
+    t = tl.program_id(0)
+    g = tl.program_id(1)
+    p = _select_ptr(
+        t, p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15
+    ).to(tl.pointer_type(IN_DT))
+    idx = g * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(p + idx).to(tl.float32)
+    tl.store(part_ptr + t * G + g, tl.sum(x * x))
+
+
+@triton.jit
+def _norm_direct_final_kernel(
+    p0,
+    p1,
+    p2,
+    p3,
+    p4,
+    p5,
+    p6,
+    p7,
+    p8,
+    p9,
+    p10,
+    p11,
+    p12,
+    p13,
+    p14,
+    p15,
+    o0,
+    o1,
+    o2,
+    o3,
+    o4,
+    o5,
+    o6,
+    o7,
+    o8,
+    o9,
+    o10,
+    o11,
+    o12,
+    o13,
+    o14,
+    o15,
+    IN_DT: tl.constexpr,
+    OUT_DT: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Single-chunk tensors: reduce and sqrt in the one stage-one launch."""
+    t = tl.program_id(0)
+    p = _select_ptr(
+        t, p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15
+    ).to(tl.pointer_type(IN_DT))
+    o = _select_ptr(
+        t, o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15
+    ).to(tl.pointer_type(OUT_DT))
+    idx = tl.arange(0, BLOCK)
+    x = tl.load(p + idx).to(tl.float32)
+    tl.store(o, tl.sqrt(tl.sum(x * x)))
+
+
+@triton.jit
+def _norm_direct_finish_kernel(
+    part_ptr,
+    o0,
+    o1,
+    o2,
+    o3,
+    o4,
+    o5,
+    o6,
+    o7,
+    o8,
+    o9,
+    o10,
+    o11,
+    o12,
+    o13,
+    o14,
+    o15,
+    G: tl.constexpr,
+    OUT_DT: tl.constexpr,
+    BLOCK_P: tl.constexpr,
+):
+    """Combine the ``G`` fp32 partials of tensor ``t`` and take the root."""
+    t = tl.program_id(0)
+    o = _select_ptr(
+        t, o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15
+    ).to(tl.pointer_type(OUT_DT))
+    idx = tl.arange(0, BLOCK_P)
+    partial = tl.load(part_ptr + t * G + idx, mask=idx < G, other=0.0)
+    tl.store(o, tl.sqrt(tl.sum(partial)))
+
+
+def _norm_direct(
+    tensors: List[torch.Tensor],
+    numels: List[int],
+    device: torch.device,
+    in_dtype: torch.dtype,
+) -> Optional[List[torch.Tensor]]:
+    """L2 norm of a homogeneous list via the unmasked direct-pointer kernels.
+
+    Returns ``None`` when the list does not fit the fast path (more than 16
+    tensors, unequal element counts, a dtype without a tile ladder, fewer than
+    128 elements, or a size no tile divides); the caller then uses the
+    generic implementation.
+    """
+    nt = len(tensors)
+    if nt > _NORM_DIRECT_MAX_TENSORS:
+        return None
+    ladder = _NORM_DIRECT_BLOCKS.get(in_dtype)
+    if ladder is None:
+        return None
+    n = numels[0]
+    if n < 128 or any(m != n for m in numels):
+        return None
+    block = next((b for b in ladder if n % b == 0), None)
+    if block is None:
+        return None
+
+    ptrs = [t.data_ptr() for t in tensors]
+    ptrs += [ptrs[0]] * (_NORM_DIRECT_MAX_TENSORS - nt)
+    # One 0-dim tensor per result: ATen returns independent scalars, and on
+    # the host-bound small shapes this is measurably cheaper than slicing a
+    # shared buffer (16 C++ selects) -- 7.5us vs 8.6us for a 16 x 4096 list.
+    outs = [torch.empty((), dtype=in_dtype, device=device) for _ in range(nt)]
+    out_ptrs = [o.data_ptr() for o in outs]
+    out_ptrs += [out_ptrs[0]] * (_NORM_DIRECT_MAX_TENSORS - nt)
+
+    in_dt = tl_dtype(in_dtype)
+    chunks = n // block
+    warps = _norm_direct_warps(block)
+    if chunks == 1:
+        _norm_direct_final_kernel[(nt, 1)](
+            *ptrs,
+            *out_ptrs,
+            in_dt,
+            in_dt,
+            block,
+            num_warps=warps,
+            **_NORM_DIRECT_OPTS,
+        )
+        return outs
+
+    partial = torch.empty(nt * chunks, dtype=torch.float32, device=device)
+    _norm_direct_stage1_kernel[(nt, chunks)](
+        *ptrs,
+        partial,
+        in_dt,
+        block,
+        chunks,
+        num_warps=warps,
+        **_NORM_DIRECT_OPTS,
+    )
+    _norm_direct_finish_kernel[(nt,)](
+        partial,
+        *out_ptrs,
+        chunks,
+        in_dt,
+        triton.next_power_of_2(chunks),
+        num_warps=4,
+    )
+    return outs
+
+
 def _pow_sum_list(
     tensors: List[torch.Tensor], ord_: Any, dtype: Optional[torch.dtype]
 ) -> List[torch.Tensor]:
@@ -440,6 +690,13 @@ def _pow_sum_list(
                 device = tensors[0].device
                 numels = [t.numel() for t in tensors]
                 if 0 not in numels:
+                    # L2 over a homogeneous list: unmasked direct-pointer
+                    # tiles (see _norm_direct); every other order keeps the
+                    # generic two-stage path.
+                    if ord_f == 2.0:
+                        direct = _norm_direct(tensors, numels, device, in_dtype)
+                        if direct is not None:
+                            return direct
                     out = _norm_group(
                         tensors, numels, device, in_dtype, ord_key, root, inf_mode
                     )
