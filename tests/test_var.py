@@ -156,3 +156,28 @@ def test_accuracy_var_correction(shape, dim, correction, keepdim, dtype):
     ref_out = torch.var(ref_inp, dim=dim, correction=correction, keepdim=keepdim)
 
     _assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.var
+@pytest.mark.var_correction
+@pytest.mark.parametrize("values", [[1.0, 2.0], [1.0, 1.0], [0.3, 0.3]])
+@pytest.mark.parametrize("dim", [None, [-1]])
+@pytest.mark.parametrize("correction", [2, 3, 3.0])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+)
+def test_var_correction_ge_n(values, dim, correction, dtype):
+    inp = torch.tensor(values, dtype=dtype, device=flag_gems.device)
+    if dim is not None:
+        inp = inp.unsqueeze(0)
+    ref_inp = utils.to_reference(inp)
+    if IS_KUNLUNXIN:
+        ref_inp = ref_inp.cpu()
+
+    res_out = flag_gems.var(inp, dim=dim, correction=correction)
+    ref_out = torch.var(ref_inp, dim=dim, correction=correction)
+
+    if IS_KUNLUNXIN:
+        res_out, ref_out = res_out.cpu(), ref_out.cpu()
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
