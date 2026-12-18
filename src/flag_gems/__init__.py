@@ -3502,6 +3502,7 @@ __all__ = [
     "flagtune",
     "geqrf_backward",
     "linalg_eigh_backward",
+    "linalg_solve_ex_backward",
     "linalg_svd_backward",
     "logaddexp2_backward",
     "maximum_backward",
