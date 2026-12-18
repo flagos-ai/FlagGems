@@ -484,7 +484,10 @@ from flag_gems.ops._thnn_fused_lstm_cell_backward_impl import (
 from flag_gems.ops._transform_bias_rescale_qkv import _transform_bias_rescale_qkv
 from flag_gems.ops._transformer_encoder_layer_fwd import _transformer_encoder_layer_fwd
 from flag_gems.ops._unpack_dual import _unpack_dual
-from flag_gems.ops._unsafe_masked_index import _unsafe_masked_index
+from flag_gems.ops._unsafe_masked_index import (
+    _unsafe_masked_index,
+    unsafe_masked_index_backward,
+)
 from flag_gems.ops._unsafe_masked_index_put_accumulate import (
     _unsafe_masked_index_put_accumulate,
     unsafe_masked_index_put_accumulate_backward,
@@ -717,6 +720,7 @@ from flag_gems.ops.channel_shuffle import channel_shuffle
 from flag_gems.ops.cholesky import cholesky
 from flag_gems.ops.cholesky_inverse import cholesky_inverse
 from flag_gems.ops.cholesky_solve import cholesky_solve, cholesky_solve_out
+from flag_gems.ops.cholesky_solve_backward import cholesky_solve_backward
 from flag_gems.ops.choose_qparams_optimized import choose_qparams_optimized
 from flag_gems.ops.choose_qparams_per_tensor import choose_qparams_per_tensor
 from flag_gems.ops.chunk import chunk
@@ -729,6 +733,7 @@ from flag_gems.ops.clamp import (
     clamp_tensor,
     clamp_tensor_,
 )
+from flag_gems.ops.clamp_backward import clamp_backward
 from flag_gems.ops.clamp_max import clamp_max, clamp_max_  # noqa: F401
 from flag_gems.ops.clamp_max_backward import clamp_max_backward
 from flag_gems.ops.clamp_min_backward import clamp_min_backward
@@ -1100,7 +1105,7 @@ from flag_gems.ops.igamma_ import igamma_
 from flag_gems.ops.igammac import igammac, igammac_backward, igammac_out
 from flag_gems.ops.igammac_ import igammac_
 from flag_gems.ops.im2col import im2col, im2col_backward
-from flag_gems.ops.index import index
+from flag_gems.ops.index import index, index_backward
 from flag_gems.ops.index_add import index_add, index_add_, index_add_backward
 from flag_gems.ops.index_copy_ import index_copy, index_copy_, index_copy_backward
 from flag_gems.ops.index_fill import (  # noqa: F401
@@ -1196,7 +1201,7 @@ from flag_gems.ops.linalg_cross import (
     linalg_cross_out,
 )
 from flag_gems.ops.linalg_det import linalg_det, linalg_det_out
-from flag_gems.ops.linalg_eig import linalg_eig
+from flag_gems.ops.linalg_eig import linalg_eig, linalg_eig_backward
 from flag_gems.ops.linalg_eigh import linalg_eigh, linalg_eigh_backward
 from flag_gems.ops.linalg_eigvals import linalg_eigvals, linalg_eigvals_out
 from flag_gems.ops.linalg_eigvalsh import linalg_eigvalsh, linalg_eigvalsh_out
@@ -1242,7 +1247,7 @@ from flag_gems.ops.linalg_matrix_sqrth import (
 )
 from flag_gems.ops.linalg_multi_dot import linalg_multi_dot, linalg_multi_dot_out
 from flag_gems.ops.linalg_norm import linalg_norm
-from flag_gems.ops.linalg_pinv import linalg_pinv, linalg_pinv_out
+from flag_gems.ops.linalg_pinv import linalg_pinv, linalg_pinv_backward, linalg_pinv_out
 from flag_gems.ops.linalg_polar import (
     linalg_polar,
     linalg_polar_backward,
@@ -1390,7 +1395,7 @@ from flag_gems.ops.multilabel_margin_loss_forward import (
 from flag_gems.ops.multinomial import multinomial
 from flag_gems.ops.multiply import multiply
 from flag_gems.ops.multiply_ import multiply_
-from flag_gems.ops.mv import mv
+from flag_gems.ops.mv import mv, mv_backward
 from flag_gems.ops.mvlgamma import mvlgamma
 from flag_gems.ops.mvlgamma_ import mvlgamma_
 from flag_gems.ops.nan_to_num import nan_to_num
@@ -1485,7 +1490,7 @@ from flag_gems.ops.pow import (
 )
 from flag_gems.ops.prelu import prelu
 from flag_gems.ops.prod import prod, prod_dim
-from flag_gems.ops.put import put, put_out
+from flag_gems.ops.put import put, put_backward, put_out
 from flag_gems.ops.put_ import put_
 from flag_gems.ops.quantile import quantile
 from flag_gems.ops.quantize_per_channel import (
@@ -1882,7 +1887,7 @@ from flag_gems.ops.triangular_indices import tril_indices, triu_indices
 from flag_gems.ops.triangular_solve import triangular_solve, triangular_solve_out
 from flag_gems.ops.triangular_solve_backward import triangular_solve_backward
 from flag_gems.ops.tril import tril, tril_, tril_out
-from flag_gems.ops.trilinear import _trilinear, _trilinear_out
+from flag_gems.ops.trilinear import _trilinear, _trilinear_out, trilinear_backward
 from flag_gems.ops.triplet_margin_loss import triplet_margin_loss
 from flag_gems.ops.triu import triu, triu_
 from flag_gems.ops.true_divide import true_divide, true_divide_tensor
@@ -1946,7 +1951,11 @@ from flag_gems.ops.vander import vander
 from flag_gems.ops.var import var, var_correction, var_dim
 from flag_gems.ops.var_mean import var_mean
 from flag_gems.ops.vdot import vdot
-from flag_gems.ops.vector_norm import vector_norm
+from flag_gems.ops.vector_norm import (
+    linalg_vector_norm,
+    linalg_vector_norm_backward,
+    vector_norm,
+)
 from flag_gems.ops.version import version
 from flag_gems.ops.view_as_complex_copy import view_as_complex_copy
 from flag_gems.ops.view_as_real_copy import view_as_real_copy
@@ -2598,6 +2607,7 @@ __all__ = [
     "cholesky",
     "cholesky_inverse",
     "cholesky_solve",
+    "cholesky_solve_backward",
     "cholesky_solve_out",
     "choose_qparams_optimized",
     "choose_qparams_per_tensor",
@@ -2605,6 +2615,7 @@ __all__ = [
     "chunk_backward",
     "clamp",
     "clamp_",
+    "clamp_backward",
     "clamp_max",
     "clamp_max_",
     "clamp_max_backward",
@@ -2976,6 +2987,7 @@ __all__ = [
     "index_add",
     "index_add_",
     "index_add_backward",
+    "index_backward",
     "index_copy",
     "index_copy_",
     "index_copy_backward",
@@ -3069,6 +3081,7 @@ __all__ = [
     "linalg_det",
     "linalg_det_out",
     "linalg_eig",
+    "linalg_eig_backward",
     "linalg_eigh",
     "linalg_eigh_backward",
     "linalg_eigvals",
@@ -3112,6 +3125,7 @@ __all__ = [
     "linalg_multi_dot_out",
     "linalg_norm",
     "linalg_pinv",
+    "linalg_pinv_backward",
     "linalg_pinv_out",
     "linalg_polar",
     "linalg_polar_backward",
@@ -3134,6 +3148,8 @@ __all__ = [
     "linalg_vander",
     "linalg_vecdot",
     "linalg_vecdot_out",
+    "linalg_vector_norm",
+    "linalg_vector_norm_backward",
     "linear",
     "linear_backward",
     "linspace",
@@ -3269,6 +3285,7 @@ __all__ = [
     "multiply",
     "multiply_",
     "mv",
+    "mv_backward",
     "mvlgamma",
     "mvlgamma_",
     "nan_to_num",
@@ -3375,6 +3392,7 @@ __all__ = [
     "prod_dim",
     "put",
     "put_",
+    "put_backward",
     "put_out",
     "quantile",
     "quantize_per_channel",
@@ -3776,6 +3794,7 @@ __all__ = [
     "tril_",
     "tril_indices",
     "tril_out",
+    "trilinear_backward",
     "triplet_margin_loss",
     "triu",
     "triu_",
@@ -3801,6 +3820,7 @@ __all__ = [
     "unpack_linear_weight",
     "unsafe_index",
     "unsafe_index_put",
+    "unsafe_masked_index_backward",
     "unsafe_masked_index_put_accumulate_backward",
     "upsample_bicubic2d",
     "upsample_bicubic2d_backward",
