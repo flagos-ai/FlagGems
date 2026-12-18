@@ -232,6 +232,10 @@ from ._sobol_engine_ff_ import _sobol_engine_ff_  # noqa: F401
 from ._sparse_mm_reduce_impl import _sparse_mm_reduce_impl  # noqa: F401
 from ._sparse_semi_structured_linear import _sparse_semi_structured_linear  # noqa: F401
 from ._sparse_semi_structured_mm import _sparse_semi_structured_mm  # noqa: F401
+from ._sparse_softmax_backward_data import (  # noqa: F401
+    _sparse_softmax_backward_data,
+    _sparse_softmax_backward_data_out,
+)
 from ._sparse_sparse_matmul import (  # noqa: F401
     _sparse_sparse_matmul,
     _sparse_sparse_matmul_out,
@@ -1467,6 +1471,8 @@ __all__ = [
     "_slow_conv2d_forward",
     "_sparse_mm_reduce_impl",
     "_sparse_semi_structured_linear",
+    "_sparse_softmax_backward_data",
+    "_sparse_softmax_backward_data_out",
     "_sparse_sparse_matmul",
     "_sparse_sparse_matmul_out",
     "_sparse_sum_backward",
