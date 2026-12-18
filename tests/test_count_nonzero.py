@@ -121,4 +121,4 @@ def test_count_nonzero_negative_dim(dim):
     pos_out = flag_gems.count_nonzero(inp, dim=dim % inp.ndim)
 
     utils.gems_assert_equal(res_out, ref_out)
-    utils.gems_assert_equal(res_out, pos_out)
+    utils.gems_assert_equal(res_out, utils.to_reference(pos_out, False))
