@@ -124,6 +124,7 @@ class BenchConfig:
         self.current_nodeid = None
         self.available_case_ids = set()
         self.executed_case_ids = set()
+        self.skipped_case_ids = set()
         self.parallel = 0
         self.mm_layout = None
         self.profile_only = False
