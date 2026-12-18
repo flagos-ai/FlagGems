@@ -74,3 +74,20 @@ def test_special_chebyshev_polynomial_w_out(shape, dtype):
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
     # Verify output is the same tensor as `out`
     assert res_out.data_ptr() == out.data_ptr()
+
+
+@pytest.mark.special_chebyshev_polynomial_w
+@pytest.mark.parametrize("dtype", [torch.float32])
+def test_special_chebyshev_polynomial_w_strided(dtype):
+    # Non-contiguous x runs the strided kernel; its dimension loop must unroll
+    # so the runtime dims/stride tuples can be indexed at compile time.
+    x = (torch.rand((4, 8), dtype=dtype, device=flag_gems.device) * 2 - 1)[:, ::2]
+    n = torch.randint(0, 5, (4, 4), device=flag_gems.device)
+    assert not x.is_contiguous()
+
+    ref_x = utils.to_reference(x)
+    ref_n = utils.to_reference(n)
+    ref_out = torch.special.chebyshev_polynomial_w(ref_x, ref_n)
+    res_out = flag_gems.special_chebyshev_polynomial_w(x, n)
+
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
