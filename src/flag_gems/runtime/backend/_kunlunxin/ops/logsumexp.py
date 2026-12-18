@@ -715,6 +715,12 @@ def logsumexp(inp, dim, keepdim=False):
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
     dim = dim % inp.ndim
 
+    if inp.numel() == 0:
+        shape = list(inp.shape)
+        shape[dim] = 1
+        out = inp.new_full(shape, float("-inf"))
+        return out if keepdim else out.squeeze(dim)
+
     N = inp.shape[dim]
     K = 1
     for i in range(dim + 1, inp.ndim):

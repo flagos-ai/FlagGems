@@ -259,6 +259,61 @@ def test_logsumexp_backward_no_grad_input():
     assert not out.requires_grad and out.grad_fn is None
 
 
+EMPTY_CASES = [
+    # Empty output tail (K == 0): must not launch inner kernel over empty storage.
+    ((2, 4, 0), 1, False),
+    ((2, 4, 0), 1, True),
+    ((2, 4, 0), 0, False),
+    ((2, 4, 0), 2, False),
+    ((2, 4, 0), 2, True),
+    # Multi-dim reductions on empty tensors.
+    ((2, 4, 0), (1, 2), False),
+    ((2, 4, 0), (0, 1), False),
+    ((2, 4, 0), (1, 2), True),
+    # Empty outer (M == 0) and empty reduction (N == 0) axes.
+    ((0, 4), 0, False),
+    ((0, 4), 1, False),
+    ((2, 0), 0, False),
+    ((2, 0), 1, False),
+    ((0, 4, 3), 1, False),
+    ((2, 0, 3), 1, False),
+]
+
+
+@pytest.mark.logsumexp
+@pytest.mark.parametrize("shape,dim,keepdim", EMPTY_CASES)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_accuracy_logsumexp_empty(shape, dtype, dim, keepdim):
+    inp = torch.empty(shape, dtype=dtype, device=flag_gems.device)
+    ref_inp = to_reference(inp)
+
+    ref_out = torch.logsumexp(ref_inp, dim=dim, keepdim=keepdim)
+    res_out = flag_gems.logsumexp(inp, dim=dim, keepdim=keepdim)
+
+    assert res_out.shape == ref_out.shape
+    assert res_out.dtype == ref_out.dtype
+    gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.logsumexp_backward
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.parametrize("keepdim", [True, False])
+def test_accuracy_logsumexp_backward_empty_output_tail(dtype, keepdim):
+    inp = torch.empty(
+        (2, 4, 0), dtype=dtype, device=flag_gems.device, requires_grad=True
+    )
+    ref_inp = to_reference(inp.detach().clone().requires_grad_(True))
+
+    ref_out = torch.logsumexp(ref_inp, dim=1, keepdim=keepdim)
+    res_out = flag_gems.logsumexp(inp, dim=1, keepdim=keepdim)
+
+    assert res_out.shape == ref_out.shape
+    assert res_out.requires_grad
+    (ref_grad,) = torch.autograd.grad(ref_out, (ref_inp,), (torch.ones_like(ref_out),))
+    (res_grad,) = torch.autograd.grad(res_out, (inp,), (torch.ones_like(res_out),))
+    assert res_grad.shape == ref_grad.shape and res_grad.numel() == 0
+
+
 @pytest.mark.logsumexp
 @pytest.mark.parametrize("shape", REDUCTION_SHAPES)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)

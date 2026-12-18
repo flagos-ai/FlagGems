@@ -306,9 +306,10 @@ def logsumexp(inp, dim, keepdim=False):
     for i in range(dim):
         M *= inp.shape[i]
     inp = inp.contiguous()
-    if M == 0 or N == 0:
-        # Empty reduction axis: ATen returns -inf for every output element and
-        # the historical code divided by N right here.
+    if inp.numel() == 0:
+        # Empty tensor (M == 0, N == 0, or K == 0): ATen returns -inf for
+        # every output element (empty when M == 0 or K == 0) and we must not
+        # divide by M/N or launch an inner kernel on zero-capacity storage.
         empty_shape = list(inp.shape)
         if keepdim:
             empty_shape[dim] = 1
