@@ -16,8 +16,8 @@ import logging
 
 import torch
 import triton
+import triton.experimental.tle as tle
 import triton.language as tl
-from triton.language.extra.cann import extension
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import get_device_properties, libentry
@@ -256,32 +256,73 @@ def _transpose_channels(
 
 
 @triton.jit
-def _packed_corner(
+def _packed_x(
     Vol,
     Acc,
-    v,
-    n,
-    d,
-    h,
+    pitch,
+    yz,
     w,
     ix,
-    iy,
-    iz,
     c,
     u,
     weight,
     scatter: tl.constexpr,
     gather: tl.constexpr,
-    index_type: tl.constexpr,
 ):
     value = tl.full(c.shape, 0.0, tl.float32)
-    if (ix >= 0) & (ix < w) & (iy >= 0) & (iy < h) & (iz >= 0) & (iz < d):
-        base = (((n.to(index_type) * d + iz) * h + iy) * w + ix) * v + c
+    if (ix >= 0) & (ix < w):
+        base = (yz + ix) * pitch + c
         if scatter:
             tl.atomic_add(Acc + base, u * weight, sem="relaxed")
         if gather:
             value = tl.load(Vol + base).to(tl.float32)
     return value
+
+
+@triton.jit
+def _packed_z_slice(
+    Vol,
+    Acc,
+    pitch,
+    n_d,
+    d,
+    h,
+    w,
+    x,
+    y,
+    iz,
+    c,
+    u,
+    tx,
+    ty,
+    wz,
+    scatter: tl.constexpr,
+    gather: tl.constexpr,
+):
+    wx, wy = 1.0 - tx, 1.0 - ty
+    v00 = tl.full(c.shape, 0.0, tl.float32)
+    v10 = tl.full(c.shape, 0.0, tl.float32)
+    v01 = tl.full(c.shape, 0.0, tl.float32)
+    v11 = tl.full(c.shape, 0.0, tl.float32)
+    if (iz >= 0) & (iz < d):
+        z_base = (n_d + iz) * h
+        if (y >= 0) & (y < h):
+            yz = (z_base + y) * w
+            v00 = _packed_x(
+                Vol, Acc, pitch, yz, w, x, c, u, wx * wy * wz, scatter, gather
+            )
+            v10 = _packed_x(
+                Vol, Acc, pitch, yz, w, x + 1, c, u, tx * wy * wz, scatter, gather
+            )
+        if (y + 1 >= 0) & (y + 1 < h):
+            yz = (z_base + y + 1) * w
+            v01 = _packed_x(
+                Vol, Acc, pitch, yz, w, x, c, u, wx * ty * wz, scatter, gather
+            )
+            v11 = _packed_x(
+                Vol, Acc, pitch, yz, w, x + 1, c, u, tx * ty * wz, scatter, gather
+            )
+    return v00, v10, v01, v11
 
 
 @libentry()
@@ -368,30 +409,16 @@ def _packed_backward(
             xs = _nearest_axis(gx, w, align, padding)
             ys = _nearest_axis(gy, h, align, padding)
             zs = _nearest_axis(gz, d, align, padding)
+            n_d = n.to(index_type) * d
             for k in range(tl.minimum(block, points - start)):
-                x = extension.get_element(xs, (k,))
-                y = extension.get_element(ys, (k,))
-                z = extension.get_element(zs, (k,))
+                x = tle.dsa.extract_element(xs, (k,))
+                y = tle.dsa.extract_element(ys, (k,))
+                z = tle.dsa.extract_element(zs, (k,))
                 p_global = n.to(index_type) * points + start + k
                 u = tl.load(Upstream + p_global * pitch + ch).to(tl.float32)
-                _packed_corner(
-                    Volume,
-                    Accum,
-                    pitch,
-                    n,
-                    d,
-                    h,
-                    w,
-                    x,
-                    y,
-                    z,
-                    ch,
-                    u,
-                    1.0,
-                    True,
-                    False,
-                    index_type,
-                )
+                if (y >= 0) & (y < h) & (z >= 0) & (z < d):
+                    yz = ((n_d + z) * h + y) * w
+                    _packed_x(Volume, Accum, pitch, yz, w, x, ch, u, 1.0, True, False)
         else:
             x0, fx, mx = _linear_axis(gx, w, align, padding)
             y0, fy, my = _linear_axis(gy, h, align, padding)
@@ -399,21 +426,22 @@ def _packed_backward(
             rx = tl.full((block,), 0.0, tl.float32)
             ry = tl.full((block,), 0.0, tl.float32)
             rz = tl.full((block,), 0.0, tl.float32)
+            n_d = n.to(index_type) * d
             for k in range(tl.minimum(block, points - start)):
-                x = extension.get_element(x0, (k,))
-                y = extension.get_element(y0, (k,))
-                z = extension.get_element(z0, (k,))
-                tx = extension.get_element(fx, (k,))
-                ty = extension.get_element(fy, (k,))
-                tz = extension.get_element(fz, (k,))
-                wx, wy, wz = 1 - tx, 1 - ty, 1 - tz
+                x = tle.dsa.extract_element(x0, (k,))
+                y = tle.dsa.extract_element(y0, (k,))
+                z = tle.dsa.extract_element(z0, (k,))
+                tx = tle.dsa.extract_element(fx, (k,))
+                ty = tle.dsa.extract_element(fy, (k,))
+                tz = tle.dsa.extract_element(fz, (k,))
+                wz = 1.0 - tz
                 p_global = n.to(index_type) * points + start + k
                 u = tl.load(Upstream + p_global * pitch + ch).to(tl.float32)
-                v000 = _packed_corner(
+                v000, v100, v010, v110 = _packed_z_slice(
                     Volume,
                     Accum,
                     pitch,
-                    n,
+                    n_d,
                     d,
                     h,
                     w,
@@ -422,70 +450,17 @@ def _packed_backward(
                     z,
                     ch,
                     u,
-                    wx * wy * wz,
+                    tx,
+                    ty,
+                    wz,
                     scatter,
                     gather,
-                    index_type,
                 )
-                v100 = _packed_corner(
+                v001, v101, v011, v111 = _packed_z_slice(
                     Volume,
                     Accum,
                     pitch,
-                    n,
-                    d,
-                    h,
-                    w,
-                    x + 1,
-                    y,
-                    z,
-                    ch,
-                    u,
-                    tx * wy * wz,
-                    scatter,
-                    gather,
-                    index_type,
-                )
-                v010 = _packed_corner(
-                    Volume,
-                    Accum,
-                    pitch,
-                    n,
-                    d,
-                    h,
-                    w,
-                    x,
-                    y + 1,
-                    z,
-                    ch,
-                    u,
-                    wx * ty * wz,
-                    scatter,
-                    gather,
-                    index_type,
-                )
-                v110 = _packed_corner(
-                    Volume,
-                    Accum,
-                    pitch,
-                    n,
-                    d,
-                    h,
-                    w,
-                    x + 1,
-                    y + 1,
-                    z,
-                    ch,
-                    u,
-                    tx * ty * wz,
-                    scatter,
-                    gather,
-                    index_type,
-                )
-                v001 = _packed_corner(
-                    Volume,
-                    Accum,
-                    pitch,
-                    n,
+                    n_d,
                     d,
                     h,
                     w,
@@ -494,64 +469,11 @@ def _packed_backward(
                     z + 1,
                     ch,
                     u,
-                    wx * wy * tz,
+                    tx,
+                    ty,
+                    tz,
                     scatter,
                     gather,
-                    index_type,
-                )
-                v101 = _packed_corner(
-                    Volume,
-                    Accum,
-                    pitch,
-                    n,
-                    d,
-                    h,
-                    w,
-                    x + 1,
-                    y,
-                    z + 1,
-                    ch,
-                    u,
-                    tx * wy * tz,
-                    scatter,
-                    gather,
-                    index_type,
-                )
-                v011 = _packed_corner(
-                    Volume,
-                    Accum,
-                    pitch,
-                    n,
-                    d,
-                    h,
-                    w,
-                    x,
-                    y + 1,
-                    z + 1,
-                    ch,
-                    u,
-                    wx * ty * tz,
-                    scatter,
-                    gather,
-                    index_type,
-                )
-                v111 = _packed_corner(
-                    Volume,
-                    Accum,
-                    pitch,
-                    n,
-                    d,
-                    h,
-                    w,
-                    x + 1,
-                    y + 1,
-                    z + 1,
-                    ch,
-                    u,
-                    tx * ty * tz,
-                    scatter,
-                    gather,
-                    index_type,
                 )
                 if gather:
                     x_lo = _blend(v100 - v000, v110 - v010, ty)
@@ -563,13 +485,13 @@ def _packed_backward(
                     dx = tl.sum(u * _blend(x_lo, x_hi, tz), 0)
                     dy = tl.sum(u * _blend(y_lo, y_hi, tz), 0)
                     dz = tl.sum(u * _blend(z_lo, z_hi, ty), 0)
-                    rx = extension.insert_slice(
+                    rx = tle.dsa.insert_slice(
                         rx, tl.full((1,), 0.0, tl.float32) + dx, (k,), (1,), (1,)
                     )
-                    ry = extension.insert_slice(
+                    ry = tle.dsa.insert_slice(
                         ry, tl.full((1,), 0.0, tl.float32) + dy, (k,), (1,), (1,)
                     )
-                    rz = extension.insert_slice(
+                    rz = tle.dsa.insert_slice(
                         rz, tl.full((1,), 0.0, tl.float32) + dz, (k,), (1,), (1,)
                     )
             if gather:
@@ -627,7 +549,8 @@ def _max_offset(tensor):
     )
 
 
-def _layout(source, target, dense, pitch, block_c, cores, reverse, fp64, index_type):
+def _layout(source, target, pitch, block_c, cores, reverse, fp64, index_type):
+    dense = target if reverse else source
     batch, channels, depth, height, width = dense.shape
     volume = depth * height * width
     # The FP64 software conversion keeps both words and their bitfields in UB.
@@ -767,47 +690,27 @@ def grid_sampler_3d_backward(
         # Use smaller spatial tiles when a 16-point tile cannot fill one wave.
         block_p = 4 if n * channel_tiles * triton.cdiv(points, 16) < cores else 16
         tiles = n * channel_tiles * triton.cdiv(points, block_p)
+
+        def pack(src, dst, reverse=False, p=pitch, bc=block_c, is_f64=fp64):
+            _layout(src, dst, p, bc, cores, reverse, is_f64, index_type)
+
         packed_input = torch.empty((n, volume, pitch), **options) if gather else None
         packed_upstream = torch.empty((n, points, pitch), **options)
         if gather:
-            _layout(
-                input,
-                packed_input,
-                input,
-                pitch,
-                block_c,
-                cores,
-                False,
-                fp64,
-                index_type,
-            )
-        _layout(
-            grad_output,
-            packed_upstream,
-            grad_output,
-            pitch,
-            block_c,
-            cores,
-            False,
-            fp64,
-            index_type,
-        )
+            pack(input, packed_input)
+        pack(grad_output, packed_upstream)
         grid_input = grid
         if fp64:
             # Keep FP64 word conversion outside the interpolation kernel.
             coordinate_pitch = 32 // packed_element_size
             grid_input = torch.empty((*grid.shape[:-1], coordinate_pitch), **options)
             grid_ncdhw = grid.permute(0, 4, 1, 2, 3)
-            _layout(
+            pack(
                 grid_ncdhw,
                 grid_input,
-                grid_ncdhw,
-                coordinate_pitch,
-                coordinate_pitch,
-                cores,
-                False,
-                True,
-                index_type,
+                p=coordinate_pitch,
+                bc=coordinate_pitch,
+                is_f64=True,
             )
         accum = (
             torch.zeros((n, volume, pitch), device=input.device, dtype=torch.float32)
@@ -867,17 +770,7 @@ def grid_sampler_3d_backward(
             )
         if need_input:
             grad_input = torch.empty(input.shape, **output_options)
-            _layout(
-                accum,
-                grad_input,
-                grad_input,
-                pitch,
-                block_c,
-                cores,
-                True,
-                fp64,
-                index_type,
-            )
+            pack(accum, grad_input, reverse=True)
         else:
             grad_input = torch.zeros(input.shape, **output_options)
     return grad_input, grad_grid
