@@ -307,14 +307,15 @@ def test_prepared_fresh_gradients(op, dtype, variant, layout):
 )
 def test_prepared_current_stream_and_hooks(op, monkeypatch):
     xs, refs, y, expected = _graph("sort", torch.float32, 0)
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
+    device_api = torch.npu if flag_gems.vendor_name == "ascend" else torch.cuda
+    stream = device_api.Stream()
+    stream.wait_stream(device_api.current_stream())
     events = []
     monkeypatch.setattr(
         knobs.runtime, "launch_enter_hook", lambda metadata: events.append(metadata)
     )
     for value in (2.0, -3.0, 0.5):
-        with torch.cuda.stream(stream):
+        with device_api.stream(stream):
             g = torch.full_like(y, value)
             got = torch.autograd.grad(y, xs, g, retain_graph=True)
             want = torch.autograd.grad(expected, refs, g, retain_graph=True)
