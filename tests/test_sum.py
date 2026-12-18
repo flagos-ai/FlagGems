@@ -108,8 +108,17 @@ if flag_gems.runtime.device.support_int64:
 if flag_gems.runtime.device.support_fp64:
     SCALAR_DTYPES.append(torch.float64)
 
+_GENERIC_SCALAR_SUM = (
+    flag_gems.sum_dim.__module__ == "flag_gems.ops.sum"
+    and flag_gems.sum_dim_out.__module__ == "flag_gems.ops.sum"
+)
+
 
 @pytest.mark.sum_dim
+@pytest.mark.skipif(
+    not _GENERIC_SCALAR_SUM,
+    reason="Regression targets the generic scalar sum path",
+)
 @pytest.mark.parametrize("dim", [0, -1, [0], [-1], (0,), (-1,), None, [], ()])
 @pytest.mark.parametrize("keepdim", [False, True])
 @pytest.mark.parametrize("dtype", SCALAR_DTYPES)
@@ -131,6 +140,10 @@ def test_sum_dim_scalar(dim, keepdim, dtype, output_dtype, caplog):
 
 
 @pytest.mark.sum_dim_out
+@pytest.mark.skipif(
+    not _GENERIC_SCALAR_SUM,
+    reason="Regression targets the generic scalar sum path",
+)
 @pytest.mark.parametrize("dim", [0, -1, [0], [-1], None, []])
 @pytest.mark.parametrize("keepdim", [False, True])
 @pytest.mark.parametrize("dtype", SCALAR_DTYPES)
@@ -157,6 +170,10 @@ def test_sum_dim_out_scalar(dim, keepdim, dtype, explicit_dtype, out_shape, capl
 
 @pytest.mark.sum_dim
 @pytest.mark.sum_dim_out
+@pytest.mark.skipif(
+    not _GENERIC_SCALAR_SUM,
+    reason="Regression targets the generic scalar sum path",
+)
 @pytest.mark.parametrize("dim", [1, -2, [1], [-2], [0, 1], [0, 0], [0, -1]])
 @pytest.mark.parametrize("use_out", [False, True])
 def test_sum_scalar_invalid_dim(dim, use_out):
@@ -174,6 +191,10 @@ def test_sum_scalar_invalid_dim(dim, use_out):
 
 
 @pytest.mark.sum_dim_out
+@pytest.mark.skipif(
+    not _GENERIC_SCALAR_SUM,
+    reason="Regression targets the generic scalar sum path",
+)
 @pytest.mark.parametrize("dim", [[0], None])
 def test_sum_dim_out_scalar_dtype_mismatch(dim):
     inp_cpu = torch.tensor(3.0)
