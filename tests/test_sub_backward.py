@@ -275,4 +275,4 @@ def test_sub_backward_cpu_isolation_while_enabled(monkeypatch):
         flag_gems.current_work_registrar = previous_registrar
         lib._destroy()
     for actual_grad, expected_grad in zip(actual, expected):
-        torch.testing.assert_close(actual_grad, expected_grad)
+        utils.gems_assert_close(actual_grad, expected_grad, expected_grad.dtype)

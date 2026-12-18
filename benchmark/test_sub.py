@@ -67,7 +67,7 @@ def test_sub_backward():
 )
 def test_sub_backward_complex():
     bench = base.BinaryPointwiseBenchmark(
-        op_name="sub_backward_complex",
+        op_name="sub_backward",
         torch_op=torch.sub,
         gems_op=flag_gems.sub,
         dtypes=consts.COMPLEX_DTYPES,
@@ -77,13 +77,13 @@ def test_sub_backward_complex():
 
 
 @pytest.mark.sub_backward
-@pytest.mark.parametrize("scalar_first", [False, True])
+@pytest.mark.parametrize(
+    "scalar_first", [False, True], ids=["tensor_scalar", "scalar_tensor"]
+)
 def test_sub_backward_scalar(scalar_first):
     # ScalarBinaryPointwiseBenchmark supplies the same scalar/tensor workload
     # to both implementations. The framework sets requires_grad on the tensor
     # and passes the differentiable inputs as grad_to_none in graph benchmarks.
-    variant = "scalar_tensor" if scalar_first else "tensor_scalar"
-
     def torch_op(a, b):
         return (
             torch.sub(a, b, alpha=0.5) if scalar_first else torch.sub(b, a, alpha=0.5)
@@ -97,7 +97,7 @@ def test_sub_backward_scalar(scalar_first):
         )
 
     bench = base.ScalarBinaryPointwiseBenchmark(
-        op_name=f"sub_backward_scalar_{variant}",
+        op_name="sub_backward",
         torch_op=torch_op,
         gems_op=gems_op,
         dtypes=consts.FLOAT_DTYPES,
