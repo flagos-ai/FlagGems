@@ -132,6 +132,40 @@ def test_conv2d(
         utils.gems_assert_close(res_bias_grad, ref_bias_grad, dtype)
 
 
+@pytest.mark.conv2d
+@pytest.mark.parametrize(
+    "shape,kernel",
+    [
+        # Small channel/batch dims: AABS may shrink a dot tile below K=16.
+        ((1, 2, 5, 5), (1, 2, 3, 3)),
+        # Large channels: MetaX backward-weight autotune tiles must fit 4 KiB.
+        ((1, 128, 4, 4), (128, 128, 3, 3)),
+    ],
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_conv2d_small_tiles_regression(shape, kernel, dtype):
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device, requires_grad=True)
+    weight = torch.randn(
+        kernel, dtype=dtype, device=flag_gems.device, requires_grad=True
+    )
+    ref_inp = utils.to_reference(inp, True)
+    ref_weight = utils.to_reference(weight, True)
+    ref_out = torch.nn.functional.conv2d(ref_inp, ref_weight).to(dtype)
+    res_out = flag_gems.conv2d(inp, weight)
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+    out_grad = torch.randn_like(ref_out).to(flag_gems.device)
+    ref_grad = utils.to_reference(out_grad, True)
+    ref_in_grad, ref_weight_grad = torch.autograd.grad(
+        ref_out, (ref_inp, ref_weight), ref_grad
+    )
+    res_in_grad, res_weight_grad = torch.autograd.grad(res_out, (inp, weight), out_grad)
+    utils.gems_assert_close(res_in_grad, ref_in_grad, dtype)
+    utils.gems_assert_close(
+        res_weight_grad, ref_weight_grad, dtype, reduce_dim=kernel[0]
+    )
+
+
 @pytest.mark.conv2d_padding
 @pytest.mark.skipif(vendor_name == "hygon", reason="Issue #2802: operator doesn't work")
 @pytest.mark.parametrize("shape, kernel,groups", SHAPE_CONV2D)
