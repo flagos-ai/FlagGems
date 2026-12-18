@@ -72,3 +72,38 @@ def test_batch_norm_update_stats(shape, dtype, has_running):
 
     for ref_val, res_val in zip(ref_out, res_out):
         utils.gems_assert_close(res_val, ref_val, torch.float32)
+
+
+@pytest.mark.batch_norm_update_stats
+def test_batch_norm_update_stats_strided_running_stats():
+    shape = (4, 6, 8)
+    C = shape[1]
+    input_t = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+
+    # The running stats are every second element of a larger buffer, so they
+    # are non-contiguous views.
+    running_mean_buf = torch.randn(C * 2, dtype=torch.float32, device=flag_gems.device)
+    running_var_buf = (
+        torch.rand(C * 2, dtype=torch.float32, device=flag_gems.device) + 0.1
+    )
+    running_mean = running_mean_buf[::2]
+    running_var = running_var_buf[::2]
+    gap_mean = running_mean_buf[1::2].clone()
+    gap_var = running_var_buf[1::2].clone()
+    assert not running_mean.is_contiguous()
+
+    ref_input = utils.to_reference(input_t).to(torch.float32)
+    ref_running_mean = utils.to_reference(running_mean.clone())
+    ref_running_var = utils.to_reference(running_var.clone())
+    ref_out = torch.batch_norm_update_stats(
+        ref_input, ref_running_mean, ref_running_var, 0.1
+    )
+
+    res_out = flag_gems.batch_norm_update_stats(input_t, running_mean, running_var, 0.1)
+
+    for ref_val, res_val in zip(ref_out, res_out):
+        utils.gems_assert_close(res_val, ref_val, torch.float32)
+    utils.gems_assert_close(running_mean, ref_running_mean, torch.float32)
+    utils.gems_assert_close(running_var, ref_running_var, torch.float32)
+    utils.gems_assert_equal(running_mean_buf[1::2], gap_mean)
+    utils.gems_assert_equal(running_var_buf[1::2], gap_var)
