@@ -202,7 +202,9 @@ from .randn_like import randn_like
 from .reciprocal import reciprocal, reciprocal_
 from .relu import relu, relu_
 from .remainder import remainder, remainder_
-from .repeat import repeat
+# repeat_backward is specialised as well: the shared implementation's constexpr
+# grad-stride tuple and tl.constexpr branch are kept in the backend kernel.
+from .repeat import repeat, repeat_backward
 from .repeat_interleave import (
     repeat_interleave_self_int,
     repeat_interleave_self_tensor,
@@ -548,6 +550,7 @@ __all__ = [
     "remainder",
     "remainder_",
     "repeat",
+    "repeat_backward",
     "repeat_interleave_self_int",
     "repeat_interleave_self_tensor",
     "repeat_interleave_tensor",
