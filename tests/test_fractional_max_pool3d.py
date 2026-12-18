@@ -48,7 +48,10 @@ FRACTIONAL_MAXPOOL3D_CONFIGS = [
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_accuracy_fractional_max_pool3d(shape, kernel_size, output_size, dtype):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device, requires_grad=True)
-    ref_inp = utils.to_reference(inp, True)
+    # Ascend follows ATen's dtype-dependent selection of the pooling windows.
+    # Widening the tensor and samples before computing the windows can change
+    # which inputs participate in the maximum.
+    ref_inp = utils.to_reference(inp, upcast=flag_gems.vendor_name != "ascend")
 
     # Use the same random_samples for both to ensure identical pooling regions;
     # cast to the input dtype first so both sides start from the same values
@@ -87,9 +90,154 @@ def test_accuracy_fractional_max_pool3d(shape, kernel_size, output_size, dtype):
         for s, k, o in zip(inp.shape[2:], k_sizes, o_sizes)
     )
     skip_index_assert = (
-        flag_gems.vendor_name != "kunlunxin"
+        flag_gems.vendor_name not in ("ascend", "kunlunxin")
         and dtype == torch.float16
         and not exact_alpha
     )
     if not skip_index_assert:
-        torch.testing.assert_close(res_indices.to(ref_indices.device), ref_indices)
+        utils.gems_assert_equal(res_indices, ref_indices)
+
+
+@pytest.mark.fractional_max_pool3d
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend coverage")
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_fractional_max_pool3d_strided(dtype, caplog):
+    # An unbatched non-contiguous view and samples with a non-unit axis stride.
+    inp = torch.full((2, 8, 9, 8), -float("inf"), dtype=dtype).transpose(-1, -2)
+    inp[0, -1, -1, -1] = float("nan")
+    inp[0, -2, -2, -2] = float("nan")
+    inp[1, :, :, :2] = -0.0
+    inp[1, :, :, 2:4] = 0.0
+    samples = torch.tensor(
+        [[[0.0, 0.499, 0.998], [0.984, 0.5, 0.0]], [[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]]],
+        dtype=dtype,
+    ).repeat_interleave(2, dim=-1)[..., ::2]
+    kernel_size = (3, 2, 3)
+    output_size = (4, 1, 4)
+    ref_out, ref_idx = torch.ops.aten.fractional_max_pool3d(
+        inp, kernel_size, output_size, samples
+    )
+
+    device = flag_gems.device
+    inp = inp.transpose(-1, -2).to(device).transpose(-1, -2)
+    samples = samples.repeat_interleave(2, dim=-1).to(device)[..., ::2]
+    with caplog.at_level(
+        "DEBUG", logger=utils.gems_log_logger(flag_gems.fractional_max_pool3d)
+    ):
+        out, idx = flag_gems.fractional_max_pool3d(
+            inp, kernel_size, output_size, _random_samples=samples
+        )
+    assert (
+        f"{utils.gems_log_prefix(flag_gems.fractional_max_pool3d)} FRACTIONAL_MAX_POOL3D"
+        in caplog.text
+    )
+    assert out.device == idx.device == inp.device
+    assert ref_out.device == ref_idx.device == torch.device("cpu")
+    utils.gems_assert_equal(out, ref_out, equal_nan=True)
+    utils.gems_assert_equal(idx, ref_idx)
+    utils.gems_assert_equal(torch.signbit(out.cpu()), torch.signbit(ref_out))
+
+    value_only = flag_gems.fractional_max_pool3d(
+        inp,
+        kernel_size,
+        output_ratio=(0.5, 0.125, 0.5),
+        _random_samples=samples,
+        return_indices=False,
+    )
+    utils.gems_assert_equal(value_only, ref_out, equal_nan=True)
+
+
+@pytest.mark.fractional_max_pool3d
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend coverage")
+def test_fractional_max_pool3d_empty_batch():
+    inp = torch.empty((0, 2, 4, 5, 6), device=flag_gems.device)
+    out, idx = flag_gems.fractional_max_pool3d(inp, 2, (2, 2, 2))
+    assert out.shape == idx.shape == (0, 2, 2, 2, 2)
+    assert out.dtype == inp.dtype
+    assert idx.dtype == torch.int64
+
+
+@pytest.mark.fractional_max_pool3d
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend interval rounding"
+)
+def test_fractional_max_pool3d_bfloat16_interval_rounding():
+    axis = torch.arange(8, dtype=torch.bfloat16)
+    spatial = 8 * (axis[:, None, None] + axis[None, :, None]) + axis[None, None, :]
+    sample = torch.tensor(
+        [0.19921875, 0.3984375, 0.79296875, 0.80078125, 0.9921875, 0.99609375, 1.0],
+        dtype=torch.bfloat16,
+    )
+    samples = torch.stack((sample, sample.roll(1), sample.roll(2)), dim=-1)[None]
+    inp = spatial.expand(1, sample.numel(), 8, 8, 8).contiguous()
+    size = (4, 4, 4)
+    reference, indices = torch.ops.aten.fractional_max_pool3d(
+        inp, (3, 3, 3), size, samples
+    )
+    actual, actual_indices = flag_gems.fractional_max_pool3d(
+        inp.to(flag_gems.device), 3, size, _random_samples=samples.to(flag_gems.device)
+    )
+    utils.gems_assert_equal(actual, reference)
+    utils.gems_assert_equal(actual_indices, indices)
+
+
+@pytest.mark.fractional_max_pool3d
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend interval rounding"
+)
+def test_fractional_max_pool3d_float16_interval_rounding():
+    sample = torch.tensor(
+        [0.052734375, 0.053466796875, 0.375, 0.625], dtype=torch.float16
+    )
+    samples = sample[:, None].repeat(1, 3)[None]
+    inp = torch.arange(56, dtype=torch.float16).expand(1, 4, 4, 4, 56).contiguous()
+    kernel, size = (2, 2, 2), (1, 1, 14)
+    reference, indices = torch.ops.aten.fractional_max_pool3d(
+        inp, kernel, size, samples
+    )
+    actual, actual_indices = flag_gems.fractional_max_pool3d(
+        inp.to(flag_gems.device),
+        kernel,
+        size,
+        _random_samples=samples.to(flag_gems.device),
+    )
+    utils.gems_assert_equal(actual, reference)
+    utils.gems_assert_equal(actual_indices, indices)
+
+
+@pytest.mark.fractional_max_pool3d
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend coverage")
+def test_fractional_max_pool3d_aten_boundary():
+    inp = torch.randn((1, 2, 4, 4, 4), device=flag_gems.device)
+    samples = torch.rand((1, 2, 3), device=inp.device)
+    # PyTorch 2.10 rejects equality, even though the direct API permits it.
+    with pytest.raises(RuntimeError, match="too large"):
+        torch.ops.aten.fractional_max_pool3d.default(
+            inp.cpu(), (2, 2, 2), (2, 2, 3), samples.cpu()
+        )
+    with pytest.raises(ValueError, match="invalid kernel or output size"):
+        flag_gems.fractional_max_pool3d(inp, (2, 2, 2), (2, 2, 3), samples)
+
+
+@pytest.mark.fractional_max_pool3d
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend coverage")
+def test_fractional_max_pool3d_negative_views():
+    inp = torch.randn((2, 3, 6, 9, 14), device=flag_gems.device)[..., ::2]
+    inp[0].zero_()
+    inp = inp._neg_view()
+    samples = torch.full((2, 3, 6), -0.25, device=inp.device)[..., ::2]._neg_view()
+    # These binary-exact samples and integral intervals also permit fp64.
+    ref = utils.to_reference(inp, True)
+    ref_samples = samples.to(device=ref.device, dtype=ref.dtype)
+    expected = torch.nn.functional.fractional_max_pool3d(
+        ref, 2, (3, 2, 2), _random_samples=ref_samples
+    )
+    actual = flag_gems.fractional_max_pool3d(
+        inp, 2, (3, 2, 2), return_indices=False, _random_samples=samples
+    )
+    assert actual.device == inp.device
+    assert expected.device == ref.device
+    utils.gems_assert_close(actual, expected, inp.dtype)
+    utils.gems_assert_equal(
+        torch.signbit(actual[0].cpu()), torch.signbit(expected[0].cpu())
+    )
