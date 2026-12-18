@@ -75,10 +75,10 @@ def test_add_alpha_one(shape, dtype, caplog):
     "other_type", ["complex", "float_tensor", "int_tensor", "int_scalar"]
 )
 def test_add_complex(shape, complex_dtype, other_type, caplog):
-    inp1 = torch.randn(shape, dtype=complex_dtype, device=flag_gems.device)
+    inp1 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
 
     if other_type == "complex":
-        inp2 = torch.randn(shape, dtype=complex_dtype, device=flag_gems.device)
+        inp2 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
     elif other_type == "float_tensor":
         if complex_dtype == torch.complex64:
             float_dtype = torch.float32

@@ -392,8 +392,14 @@ def _linalg_det(A):
         panel_kwargs = {"PANEL": 32, "BLOCK": 64, "num_warps": 4}
 
     grid = (batch_count,)
+    # Same Iluvatar constraint as ``linalg_det``: the global-memory LU
+    # kernels (panel/blocked) return inf/NaN for n > 64 on BI-V150, while the
+    # register-resident kernel is correct (verified n=65..256).
+    register_only = (
+        A.dtype == torch.float32 and runtime_device.vendor_name == "iluvatar"
+    )
     with torch_device_fn.device(A.device):
-        if A.dtype == torch.float32 and n <= _DET_BLOCK_MAX:
+        if A.dtype == torch.float32 and (n <= _DET_BLOCK_MAX or register_only):
             block_n = max(16, triton.next_power_of_2(n))
             num_warps = min(8, max(1, (block_n * block_n * 4) // 4096))
             _det_register_kernel[grid](
