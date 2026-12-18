@@ -5,6 +5,8 @@ pruning:
   min_elements_per_lane: 4
   max_m_tile_factor: 2
   workspace_mib: 64
+  # Default mode only. Zero disables shortlisting.
+  generic_top_k: 8
   # Only reject a generic tile if BOTH coverage and useful area are low.
   min_grid_coverage: 0.25
   min_tile_efficiency: 0.125
@@ -15,6 +17,16 @@ buffer:
   sync_fallback: [16, 32, 256, 1, 1]
 
 domains:
+  # Prefill ranges covered by tuning data. Unseen projections, small M
+  # and calls without a legal specialization retain all generic candidates.
+  SHORTLIST:
+    - {m: [120, 1024], n: 1792, k: 5120}
+    - {m: [120, 1024], n: 4096, k: 1280}
+    - {m: [120, 1024], n: 4608, k: 5120}
+    - {m: [120, 1024], n: 5120, k: 2304}
+    - {m: [120, 1024], n: 5120, k: 8192}
+    - {m: [120, 1024], n: 25600, k: 6144}
+    - {m: [120, 1024], n: 32768, k: 1280}
   SQUARE_VECTOR_STORE:
     - {k: 1280}
   STREAM:
@@ -117,11 +129,15 @@ tiles:
       bn: 96
       shapes:
         - {m: [8, 16], m_multiple: 8, n: [4096, 6144], k: 8192}
+        - {m: [8, 16], m_multiple: 8, n: 4608, k: 5120}
+        - {m: [8, 16], m_multiple: 8, n: 5120, k: 2304}
   DIRECT_LDS_SMALL_M:
     - bm: 32
       bn: 96
       shapes:
         - {m: [17, 32], m_multiple: 8, n: [4096, 6144], k: 8192}
+        - {m: [17, 32], m_multiple: 8, n: 4608, k: 5120}
+        - {m: [17, 32], m_multiple: 8, n: 5120, k: 2304}
   DIRECT_LDS:
     - bm: 64
       bn: 64

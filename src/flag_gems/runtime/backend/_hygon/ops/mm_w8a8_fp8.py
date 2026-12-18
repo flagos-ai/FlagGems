@@ -26,8 +26,12 @@ and _asm_gemm. Scales are applied after the K reduction."""
 import hashlib
 import os
 import re
+import sys
 import threading
+import weakref
+from collections import OrderedDict
 from copy import deepcopy
+from dataclasses import dataclass
 from enum import IntEnum
 from functools import cached_property, lru_cache
 from pathlib import Path
@@ -42,7 +46,8 @@ from triton.language.extra.hip import libdevice as hcu_libdevice
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils.libentry import LibTuner
+from flag_gems.runtime.flagtune import _flagtune_state_key
+from flag_gems.utils.libentry import LibTuner, LibTunerRunMode, libentry
 
 _FLOATS = (torch.float16, torch.bfloat16, torch.float32)
 _FP8 = (torch.float8_e4m3fn, torch.float8_e5m2)
@@ -1034,7 +1039,9 @@ def _small_m_loop_back(label, step, remaining):
     )
 
 
-def _small_m_ring(panels, phase_wave=None):
+def _small_m_ring(panels, phase_wave=None, extra=0):
+    if extra not in (0, 2) or (extra and phase_wave is not None):
+        raise ValueError("Invalid partial cycle for small-M LDS ring")
     # LOCAL_SPLIT_SMALL/LOCAL_SPLIT split K across waves. DIRECT_SMALL assigns waves to output panels,
     # with eight LDS reads but only four global loads per slot.
     split = phase_wave is not None
@@ -1051,9 +1058,10 @@ def _small_m_ring(panels, phase_wave=None):
             _split_lds_read(panels, slot) if split else (f"@direct_small_read {slot}",)
         )
 
-    def cycle(drain=False, early=False):
-        for slot in range(4):
-            last = drain and slot == 3
+    def cycle(drain=False, early=False, count=4):
+        for pos in range(count):
+            slot = (pos + extra) % 4 if drain else pos
+            last = drain and pos == 3
             if not last:
                 yield from read((slot + 1) % 4)
             if not drain:
@@ -1069,8 +1077,8 @@ def _small_m_ring(panels, phase_wave=None):
                 )
             if not early:
                 yield dot
-            if not drain or slot < 2:
-                pending = loads * (1 - slot if drain else 2)
+            if not drain or pos < 2:
+                pending = loads * (1 - pos if drain else 2)
                 yield f"s_waitcnt vmcnt({pending})"
                 yield "s_barrier"
             if early:
@@ -1097,6 +1105,10 @@ def _small_m_ring(panels, phase_wave=None):
             yield "s_branch .Lsplit_drain${:uid}"
     if split:
         yield ".Lsplit_drain${:uid}:"
+    # Consume the partial cycle before draining the four live slots. The
+    # drain starts at the oldest slot, while waits count remaining loads.
+    if extra:
+        yield from cycle(count=extra)
     yield from cycle(drain=True)
 
 
@@ -1172,7 +1184,7 @@ def _small_m_asm_epilogue(block_m, workitem):
 
 
 # LOCAL_SPLIT_WIDE uses four K waves and three output waves, one per 32 columns.
-def _local_split_wide_schedule():
+def _local_split_wide_schedule(k):
     # LOCAL_SPLIT_WIDE stages six B panels and one A panel through VGPRs. Preserve
     # the interleaved wait/write/refill order in the two-slot pipeline.
     code = """
@@ -1186,9 +1198,9 @@ v_add_u32_e32 v53, 0x6800, v52
 v_mov_b32_e32 v60, v54
 """.strip().splitlines()
     for panel in range(1, 6):
-        code.append(f"v_add_u32_e32 v{54 + panel}, {panel * 131072}, v54")
+        code.append(f"v_add_u32_e32 v{54 + panel}, {panel * 16 * k}, v54")
     code.extend(_split_inputs(96))
-    code.append("s_mov_b32 s5, 32")
+    code.append(f"s_mov_b32 s5, {k // 256}")
     loads, stores = [], []
     for slot in range(7):
         start = 64 + slot * 4
@@ -1260,12 +1272,11 @@ s_waitcnt lgkmcnt(0)
     return "\n".join(code)
 
 
-_LOCAL_SPLIT_WIDE_PIPELINE = _local_split_wide_schedule()
-
-
-# DIRECT_SMALL uses four 16 KiB slots for 64 complete K tiles. Each slot has
-# three B panels followed by A. The final N tile has one valid panel.
-_DIRECT_SMALL_PIPELINE = """
+# DIRECT_SMALL uses four 16 KiB slots for full K tiles. Each slot has
+# three B panels followed by A. N can end with a partial tile.
+def _direct_small_schedule(k):
+    cycles, extra = divmod(k // 128, 4)
+    return f"""
 s_mov_b32 m0, 0x10000
 s_waitcnt lgkmcnt(0)
 v_readfirstlane_b32 s95, v0
@@ -1277,14 +1288,14 @@ s_mul_i32 s64, s2, 96
 s_sub_u32 s10, s46, s64
 s_mov_b64 s[8:9], s[32:33]
 s_mov_b32 s11, 0x20000
-s_or_b32 s9, s9, 0x60000000
+s_or_b32 s9, s9, {_stride_flags(k):#x}
 s_mov_b64 s[12:13], s[34:35]
 s_add_u32 s14, s26, 16
 s_mov_b32 s15, 0x20000
 s_mov_b32 s7, 0x80
 s_add_u32 s96, s95, 0x3000
-s_mov_b32 s5, 64
-""" + "\n".join(_small_m_ring(3))
+s_mov_b32 s5, {cycles * 4}
+""" + "\n".join(_small_m_ring(3, extra=extra))
 
 
 def _direct_small_stage(slot):
@@ -2012,7 +2023,10 @@ def _direct_indexed_emit_run(line):
 # ---- Assembly program and register ABI ----
 
 
-@lru_cache(maxsize=18)
+_PLAN_LIMIT = 64
+
+
+@lru_cache(maxsize=_PLAN_LIMIT)
 def _asm_program(m, n, k, plan, writeback_flags=False):
     """Build the program and its register constraints from the same tile plan."""
     a, bm, bn, _ = plan
@@ -2065,9 +2079,9 @@ def _select_schedule(k, plan):
     if a == _Algorithm.LOCAL_SPLIT_K:
         return _split_32_schedule(bm // 16)
     if a == _Algorithm.DIRECT_LDS_SMALL_M:
-        return _DIRECT_SMALL_PIPELINE
+        return _direct_small_schedule(k)
     if a == _Algorithm.LOCAL_SPLIT_K_WIDE:
-        return _LOCAL_SPLIT_WIDE_PIPELINE
+        return _local_split_wide_schedule(k)
     if a == _Algorithm.WS_TRANSPOSED:
         schedule = _WS_TRANSPOSED_PIPELINE
         stride = plan.descriptor_stride(k)
@@ -2828,7 +2842,7 @@ def _asm_gemm(
             y - skew * (wave // 2),
             idx,
             byte,
-            idx * 8192 + byte,
+            idx * TILE_K + byte,
             wave * 0x10400,
         )
         for j in tl.static_range(8):
@@ -2860,7 +2874,7 @@ def _asm_gemm(
                 tid,
                 272 * r + 16 * q,
                 272 * q + 16 * r,
-                q * 8192 + 16 * r + 16,
+                q * TILE_K + 16 * r + 16,
             ]
         else:
             c, r = lane % 16, lane // 16
@@ -2935,6 +2949,12 @@ def _asm_gemm(
 # ---- Hardware and tensor eligibility, specialized launches ----
 
 
+@lru_cache(maxsize=16)
+def _is_gfx938(device):
+    arch = getattr(torch.cuda.get_device_properties(device), "gcnArchName", "")
+    return arch.split(":")[0] == "gfx938"
+
+
 def _asm_eligible(a, b, sa, sb, c):
     m, k = a.shape
     kb, n = b.shape
@@ -2954,12 +2974,12 @@ def _asm_eligible(a, b, sa, sb, c):
         or not sa.is_contiguous()
         or not sb.is_contiguous()
         or not a.is_cuda
-        or any(t.device != a.device for t in (b, c, sa, sb))
-        or any(t.data_ptr() % 16 for t in (a, b, c, sa, sb))
+        or not (a.device == b.device == c.device == sa.device == sb.device)
+        or (a.data_ptr() | b.data_ptr() | c.data_ptr() | sa.data_ptr() | sb.data_ptr())
+        % 16
     ):
         return False
-    arch = getattr(torch.cuda.get_device_properties(a.device), "gcnArchName", "")
-    return arch.split(":")[0] == "gfx938"
+    return _is_gfx938(a.device)
 
 
 @lru_cache(maxsize=2)
@@ -3079,12 +3099,10 @@ def _shape_supported(plan, m, n, k):
     if plan.small_m:
         if bn == 64:
             return m <= 16 and (n, k) == (4096, 1280)
-        return (
-            n % 32 == 0
-            and m % 4 == 0
-            and bm - 16 < m <= bm
-            and k == (5120 if bn == 32 else 8192)
-        )
+        # BN32 has a fixed K loop. BN96 needs complete 256-byte panels
+        # or pairs of 128-byte panels, with at least one refill and drain.
+        valid_k = k == 5120 if bn == 32 else k >= 1024 and k % 256 == 0
+        return n % 32 == 0 and m % 4 == 0 and bm - 16 < m <= bm and valid_k
     if k % 256:
         return False
     if a == _Algorithm.WS_RECT and bm == 256:
@@ -3148,7 +3166,7 @@ def _asm_plan_eligible(plan, a, b, sa, sb, c):
     )
 
 
-def _asm_launch(a, b, sa, sb, c, plan, writeback_flags):
+def _asm_launch(a, b, sa, sb, c, plan, writeback_flags, record=None):
     m, k = a.shape
     n = b.shape[1]
     algorithm, block_m, block_n, _ = plan
@@ -3157,15 +3175,9 @@ def _asm_launch(a, b, sa, sb, c, plan, writeback_flags):
     asm, con, abi = _asm_program(m, n, k, plan, writeback_flags)
     short_outputs = plan.short_outputs
     options = {"enable_scalar_asm_workgroup": True} if num_warps in (10, 12) else {}
-    return _asm_gemm[(triton.cdiv(n, block_n), triton.cdiv(m, block_m), 1)](
-        a,
-        b,
-        c,
-        sa,
-        sb,
-        asm,
-        con,
-        *abi,
+    grid = (triton.cdiv(n, block_n), triton.cdiv(m, block_m), 1)
+    constants = (asm, con, *abi)
+    kwargs = dict(
         PANEL_N=n if plan.panel_output else 0,
         PANEL_BN=block_n if plan.panel_output else 0,
         SHORT_N=n if short_outputs else 0,
@@ -3190,6 +3202,10 @@ def _asm_launch(a, b, sa, sb, c, plan, writeback_flags):
         num_stages=1,
         **options,
     )
+    kernel = _asm_gemm[grid](a, b, c, sa, sb, *constants, **kwargs)
+    if record is not None:
+        record.launch = (_asm_gemm, grid, constants, kwargs)
+    return kernel
 
 
 # ---- FlagTune candidates, validation and execution ----
@@ -3250,6 +3266,7 @@ def _pipeline(
     BUFFER_MODE=0,
     CACHE_WRITEBACK=0,
     LONG_K=0,
+    _record=None,
     **options,
 ):
     if FAMILY == _Algorithm.BUFFERED:
@@ -3299,7 +3316,7 @@ def _pipeline(
         if plan.algorithm != _Algorithm.INDEXER:
             if CACHE_WRITEBACK not in (0, 1) or (CACHE_WRITEBACK and not plan.long_k):
                 raise ValueError("Unsupported writeback policy")
-            _asm_launch(A, B, SA, SB, C, plan, bool(CACHE_WRITEBACK))
+            _asm_launch(A, B, SA, SB, C, plan, bool(CACHE_WRITEBACK), _record)
             return C
         if not _index_allowed(M, N, K, geometry, _index_options(options)):
             raise ValueError("Unsupported Indexer configuration")
@@ -3367,21 +3384,14 @@ def _pipeline(
                 partial, C, M * N, SK=SPLIT_K, BLOCK=1024, num_warps=4
             )
     elif SPLIT_K == 1:
-        _mm_w8a8_fp8_kernel[(tiles,)](
-            A,
-            B,
-            SA,
-            SB,
-            C,
-            M,
-            N,
-            K,
-            *strides,
-            *C.stride(),
-            **params,
-            **scales,
-            **kernel_options,
-        )
+        grid = (tiles,)
+        # These are runtime scalar arguments, fixed for the plan's exact
+        # dimensions and layout. Never capture tensors or workspace.
+        scalars = (M, N, K, *strides, *C.stride())
+        options = {**params, **scales, **kernel_options}
+        _mm_w8a8_fp8_kernel[grid](A, B, SA, SB, C, *scalars, **options)
+        if _record is not None and FAMILY == _Algorithm.DEFAULT:
+            _record.launch = (_mm_w8a8_fp8_kernel, grid, scalars, options)
     else:
         _splitk_kernel[(tiles * SPLIT_K,)](
             A, B, partial, M, N, K, *strides, SPLIT_K=SPLIT_K, **params
@@ -3406,7 +3416,13 @@ def _pipeline(
 class _Pipeline:
     fn = staticmethod(_pipeline)
     arg_names = _ARGS
-    run = staticmethod(_pipeline)
+    launch = None
+
+    def run(self, *args, **kwargs):
+        # A resource retry may choose another algorithm. Record only the
+        # final successful launch, never the inputs or an autotune workspace.
+        self.launch = None
+        return _pipeline(*args, **kwargs, _record=self)
 
 
 def _variant_key(cfg):
@@ -3524,11 +3540,53 @@ def _extra_configs(families, buffered=False):
     return configs
 
 
+def _shortlist(configs, m, n, k, cus):
+    """Rank generic tiles on a cache miss. Keep every legal specialization."""
+    limit = _policy()["pruning"]["generic_top_k"]
+    if limit <= 0 or not _in_domain("SHORTLIST", m, n, k):
+        return configs
+    generic = [c for c in configs if c.kwargs["FAMILY"] == _Algorithm.DEFAULT]
+    if len(generic) <= limit or len(generic) == len(configs):
+        return configs
+
+    def cost(cfg):
+        bm, bn, bk, group, waves, stages = _geometry(cfg)
+        sk = cfg.kwargs["SPLIT_K"]
+        tiles = triton.cdiv(m, bm) * triton.cdiv(n, bn)
+        # Approximate padded FP8 traffic and FP32 partial writes + reads.
+        depth = triton.cdiv(k, bk * sk) * bk
+        traffic = (bm + bn) * depth + (8 * bm * bn if sk > 1 else 0)
+        # Penalize underfilled grids. Prefer shallow pipelines on equal traffic.
+        return (max(tiles * sk, cus) * traffic, stages, waves, -group, -bk)
+
+    selected = set(sorted(generic, key=cost)[:limit])
+    return [
+        c for c in configs if c.kwargs["FAMILY"] != _Algorithm.DEFAULT or c in selected
+    ]
+
+
 class _PipelineTuner(LibTuner.get("flagtune")):
     def __init__(self, *args, families=(), buffered=False, **kwargs):
         self.buffered = buffered
         self.families = families
         super().__init__(*args, **kwargs)
+
+    def _make_config_table_name(self):
+        # Winner domains differ even when both loaders return identical configs.
+        # Exact per-config benchmark timings remain reusable across modes.
+        return f"{super()._make_config_table_name()}_{self._flagtune_mode.value}"
+
+    def prune_configs(self, kwargs):
+        legal = super().prune_configs(kwargs)
+        if (
+            self._flagtune_mode != runtime.TuningMode.DEFAULT
+            or self._run_mode == LibTunerRunMode.EXHAUSTIVE_COLLECTION
+            or not (self.families or self.buffered)
+        ):
+            return legal
+        args = {**self.nargs, **kwargs}
+        cus = torch.cuda.get_device_properties(args["A"].device).multi_processor_count
+        return _shortlist(legal, args["M"], args["N"], args["K"], cus)
 
     @cached_property
     def cache_key(self):
@@ -3537,7 +3595,6 @@ class _PipelineTuner(LibTuner.get("flagtune")):
             Path(__file__),
             _POLICY_PATH,
             backend / "tune_configs.yaml",
-            backend / "mm_w8a8_fp8_hygon_expand.yaml",
         )
         return hashlib.sha256(b"".join(path.read_bytes() for path in files)).hexdigest()
 
@@ -3585,11 +3642,185 @@ def _get_tuner(families=(), buffered=False):
     return tuner
 
 
+# FlagTune owns selection, pruning, retries and persistence. Only replay exact
+# single-kernel recipes. A pipeline may otherwise allocate a split-K workspace
+# or launch a separate reduction and cannot itself be wrapped by LibEntry.
+_LAUNCHES = OrderedDict()
+_LAUNCH_MODE = os.getenv("FLAGGEMS_HYGON_FP8_LAUNCH_MODE", "compiled")
+
+
+def _launch_key(a, b, sa, sb, out, m, n, k):
+    if _LAUNCH_MODE not in ("plan", "compiled"):
+        return None
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    knobs = getattr(triton, "knobs", None)
+    if knobs is None or not hasattr(knobs, "hcu"):
+        return None
+    if (
+        knobs.runtime.debug
+        or knobs.compilation.instrumentation_mode
+        or os.environ.get("FLAGTREE_LITE_DIST")
+    ):
+        return None
+    prism = sys.modules.get("flagtree._flagprism")
+    if prism is not None and getattr(prism, "_components", True):
+        return None
+    # Use JIT binding for nonstandard extensions. HCU specializes on the
+    # size of the underlying allocation, not just the visible tensor shape.
+    if knobs.hcu.use_buffer_ops:
+        sizes = tuple(x.untyped_storage().nbytes() < 2**31 for x in (a, b, out, sa, sb))
+    else:
+        sizes = ()
+    return (
+        os.getpid(),
+        a.device.index,
+        m,
+        n,
+        k,
+        sizes,
+        # Only singleton dimensions permit noncanonical contiguous strides.
+        (out.stride(), sa.stride(0), sb.stride(0)) if m == 1 or n == 1 else (),
+        _asm_gemm,
+        _mm_w8a8_fp8_kernel,
+        _LAUNCH_MODE,
+        os.environ.get("FLAGGEMS_HYGON_FP8_WS_WIDE"),
+        os.environ.get("FLAGGEMS_HYGON_FP8_K11_LAB"),
+        _flagtune_state_key(),
+    )
+
+
+@dataclass
+class _LaunchPlan:
+    tuner: object
+    cache: object
+    configs: object
+    config: object
+    jit: object
+    grid: tuple
+    static_args: tuple
+    options: dict
+    entry: object = None
+    launch: object = None
+
+    def valid(self):
+        t = self.tuner
+        return (
+            not getattr(self.jit, "pre_run_hooks", True)
+            and not getattr(self.jit, "debug", False)
+            and _get_tuner(t.families, t.buffered) is t
+            and not getattr(t, "strict_early_config_prune", False)
+            and t.cache is self.cache
+            and t.configs is self.configs
+            and t._run_mode is LibTunerRunMode.NORMAL
+            and t._flagtune_mode is runtime.TuningMode.DEFAULT
+            and self.config.pre_hook is None
+            and getattr(t, "shared_config_pre_hook", None) is None
+            and not getattr(t, "_flagtune_op_id", None)
+        )
+
+    def submit(self, a, b, sa, sb, out, m, n, k):
+        # Mirror LibTuner's per-call benchmark bookkeeping on a warm hit.
+        t = self.tuner
+        t.best_config = self.config
+        t.benchmark_success_count = t.benchmark_cache_hit_count = 0
+        t._last_benchmark_args = (
+            weakref.ref(a),
+            weakref.ref(b),
+            weakref.ref(sa),
+            weakref.ref(sb),
+            weakref.ref(out),
+            m,
+            n,
+            k,
+            m == 1,
+            n == 1,
+            str(a.device),
+        )
+        t._last_benchmark_meta = {}
+        if self.launch is not None:
+            if self.jit is _mm_w8a8_fp8_kernel:
+                self.launch(a, b, sa, sb, out, *self.static_args)
+            else:
+                self.launch(a, b, out, sa, sb, *self.static_args)
+            return
+        tensors = (
+            (a, b, sa, sb, out)
+            if self.jit is _mm_w8a8_fp8_kernel
+            else (a, b, out, sa, sb)
+        )
+        self._bind_and_submit(tensors)
+
+    def _bind_and_submit(self, tensors):
+        # Bind only the selected leaf, outside tuning. LibEntry.run launches
+        # exactly once and returns the compiled kernel and constexpr defaults.
+        if self.entry is None:
+            self.entry = libentry(cache_binding=True)(self.jit)
+        kernel, defaults = self.entry.run(
+            *tensors, *self.static_args, grid=self.grid, warmup=False, **self.options
+        )
+        if (
+            _LAUNCH_MODE != "compiled"
+            or kernel is None
+            or getattr(kernel.metadata, "tle_node_buffer_bindings", "")
+        ):
+            return
+        # An exact plan fixes all arguments except the five live pointers.
+        # Retain LibEntry for any ABI that cannot be bound this way.
+        remaining = self.jit.params[len(tensors) + len(self.static_args) :]
+        if not all(
+            p.is_constexpr and (p.name in self.options or p.name in defaults)
+            for p in remaining
+        ):
+            return
+        constants = tuple(
+            self.options[p.name] if p.name in self.options else defaults[p.name]
+            for p in remaining
+        )
+        self.launch = kernel[(self.grid + (1, 1))[:3]]
+        self.static_args += constants
+        self.entry = None
+        self.options = {}
+
+
+def _remember_launch(key, tuner):
+    recorded = tuner.fn.launch
+    tuner.fn.launch = None
+    config = tuner.best_config
+    if recorded is None:
+        return
+    jit, grid, static_args, opts = recorded
+    family = config.kwargs.get("FAMILY", _Algorithm.DEFAULT)
+    if jit is _mm_w8a8_fp8_kernel:
+        if family != _Algorithm.DEFAULT or config.kwargs["SPLIT_K"] != 1:
+            return
+    elif jit is not _asm_gemm or family not in (
+        _Algorithm.DIRECT_LDS,
+        _Algorithm.WS_PANEL,
+        _Algorithm.WS_DEEP,
+        _Algorithm.WS_WIDE,
+        _Algorithm.WS_RECT,
+        _Algorithm.WS_TRANSPOSED,
+    ):
+        return
+    plan = _LaunchPlan(
+        tuner, tuner.cache, tuner.configs, config, jit, grid, static_args, opts
+    )
+    if plan.valid():
+        _LAUNCHES[key] = plan
+        if len(_LAUNCHES) > _PLAN_LIMIT:
+            _LAUNCHES.popitem(last=False)
+
+
 def _candidate_groups(a, b, sa, sb, out):
     m, k = a.shape
     n = b.shape[1]
     if not _asm_eligible(a, b, sa, sb, out):
         return (), False
+    return _shape_groups(m, n, k)
+
+
+def _shape_groups(m, n, k):
     groups = [
         f
         for f in _specializations()
@@ -3610,17 +3841,48 @@ def _candidate_groups(a, b, sa, sb, out):
     )
 
 
-def _run(a, b, scale_a, scale_b, out, m, n, k):
+def _run(a, b, scale_a, scale_b, out, m, n, k, *, eligible=None):
     if m == 0 or n == 0:
         return out
-    sa, sb = scale_a.reshape(-1), scale_b.reshape(-1)
-    with torch_device_fn.device(a.device), _LOCK:
-        families, buffered = _candidate_groups(a, b, sa, sb, out)
+    if eligible is None:
+        sa, sb = scale_a.reshape(-1), scale_b.reshape(-1)
+        eligible = _asm_eligible(a, b, sa, sb, out)
+        if not all(
+            type(x) in (torch.Tensor, torch.nn.Parameter) for x in (a, b, out, sa, sb)
+        ):
+            with torch_device_fn.device(a.device):
+                return _dispatch(a, b, sa, sb, out, m, n, k, eligible, cacheable=False)
+    else:
+        sa, sb = scale_a, scale_b
+    if a.device.index == torch.cuda.current_device():
+        return _dispatch(a, b, sa, sb, out, m, n, k, eligible)
+    with torch_device_fn.device(a.device):
+        return _dispatch(a, b, sa, sb, out, m, n, k, eligible)
+
+
+def _dispatch(a, b, sa, sb, out, m, n, k, eligible, cacheable=True):
+    with _LOCK:
+        key = (
+            _launch_key(a, b, sa, sb, out, m, n, k) if eligible and cacheable else None
+        )
+        if key is not None:
+            plan = _LAUNCHES.get(key)
+            if plan is not None:
+                if plan.valid():
+                    _LAUNCHES.move_to_end(key)
+                    plan.submit(a, b, sa, sb, out, m, n, k)
+                    return out
+                del _LAUNCHES[key]
+        families, buffered = _shape_groups(m, n, k) if eligible else ((), False)
         tuner = _get_tuner(families, buffered)
         tuner.apply_flagtune()
         tuner.run(
             a, b, sa, sb, out, m, n, k, sa.numel() == 1, sb.numel() == 1, str(a.device)
         )
+        if key is not None:
+            _remember_launch(key, tuner)
+        else:
+            tuner.fn.launch = None
     return out
 
 
@@ -3643,6 +3905,25 @@ def mm_w8a8_fp8(a, b, scale_a, scale_b, out_dtype=torch.bfloat16):
 
 def mm_w8a8_fp8_out(a, b, scale_a, scale_b, *, out):
     """``torch._scaled_mm.out``-compatible variant with a caller-owned output."""
+    # The stricter launch-cache tensor contract subsumes the general validation.
+    # Only flatten contiguous scales here. The generic path handles strided
+    # scales and retains the public API's errors for malformed inputs.
+    if (
+        _LAUNCH_MODE != "off"
+        and all(
+            type(x) in (torch.Tensor, torch.nn.Parameter)
+            for x in (a, b, scale_a, scale_b, out)
+        )
+        and a.ndim == b.ndim == 2
+        and a.is_cuda
+        and scale_a.is_contiguous()
+        and scale_b.is_contiguous()
+    ):
+        sa, sb = scale_a.view(-1), scale_b.view(-1)
+        if _asm_eligible(a, b, sa, sb, out):
+            return _run(
+                a, b, sa, sb, out, a.shape[0], b.shape[1], a.shape[1], eligible=True
+            )
     m, n, k = _validate(a, b, scale_a, scale_b)
     if not isinstance(out, torch.Tensor) or out.dtype not in _FLOATS:
         raise TypeError("out must be an FP16/BF16/FP32 tensor")

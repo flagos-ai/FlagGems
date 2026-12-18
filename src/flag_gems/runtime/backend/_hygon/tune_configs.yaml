@@ -2067,8 +2067,8 @@ router_gemm_hygon_narrow_matrix:
 # one N-tile column and therefore the L2 reuse for the GEMM shapes.
 # num_stages=1 entries are intentional -- on gfx938 both operands stage
 # through a 16 KiB LDS region and deeper pipelining only adds LDS traffic.
-# Frozen validated FP8 search space: Default and Expanded must enumerate the same candidates.
-# Keep this entry synchronized with mm_w8a8_fp8_hygon_expand.yaml; regression tests enforce it.
+# Shared FP8 candidate pool. Default may shortlist generic tiles after legality
+# checks. Expanded benchmarks the entire legal pool.
 # gfx938 candidates for tiled GEMM and the full split-K pipeline.
 mm_w8a8_fp8:
 - gen: true

@@ -1075,6 +1075,14 @@ def test_mm_w8a8_fp8_hygon_additional_assembly_dispatch(shape, family):
     "shape,block_m,family",
     [
         ((512, 1792, 5120), 128, ("DIRECT_LDS", 128, 128)),
+        ((8, 4608, 5120), 16, ("LOCAL_SPLIT_K_WIDE", 16, 96)),
+        ((16, 4608, 5120), 16, ("LOCAL_SPLIT_K_WIDE", 16, 96)),
+        ((24, 4608, 5120), 32, ("DIRECT_LDS_SMALL_M", 32, 96)),
+        ((32, 4608, 5120), 32, ("DIRECT_LDS_SMALL_M", 32, 96)),
+        ((8, 5120, 2304), 16, ("LOCAL_SPLIT_K_WIDE", 16, 96)),
+        ((16, 5120, 2304), 16, ("LOCAL_SPLIT_K_WIDE", 16, 96)),
+        ((24, 5120, 2304), 32, ("DIRECT_LDS_SMALL_M", 32, 96)),
+        ((32, 5120, 2304), 32, ("DIRECT_LDS_SMALL_M", 32, 96)),
         ((24, 5120, 8192), 32, ("DIRECT_LDS_SMALL_M", 32, 96)),
         ((1016, 5120, 8192), 192, ("WS_TRANSPOSED", 192, 256)),
         ((1016, 25600, 6144), 256, ("WS_WIDE", 256, 256, True)),
@@ -1109,6 +1117,7 @@ def test_mm_w8a8_fp8_hygon_extended_assembly_graph(shape, block_m, family):
     assert eligible == (
         family
         in (
+            op._Plan(op._Algorithm.LOCAL_SPLIT_K_WIDE, 16, 96),
             op._Plan(op._Algorithm.DIRECT_LDS_SMALL_M, 32, 96),
             op._Plan(op._Algorithm.DIRECT_LDS, 128, 128),
         )
@@ -1455,6 +1464,52 @@ def test_mm_w8a8_fp8_hygon_geometry_pruning():
 
 @pytest.mark.mm_w8a8
 @pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+def test_mm_w8a8_fp8_hygon_search_modes(monkeypatch):
+    op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
+    monkeypatch.setattr(op, "_supports_asm_launch", lambda waves: True)
+    m, n, k = 560, 1792, 5120
+    a = torch.empty((m, k), device="cuda", dtype=torch.float8_e4m3fn)
+    b = torch.empty((n, k), device=a.device, dtype=a.dtype).T
+    sa, sb = torch.ones(m, device=a.device), torch.ones(n, device=a.device)
+    c = torch.empty((m, n), device=a.device, dtype=torch.bfloat16)
+    if not op._asm_eligible(a, b, sa, sb, c):
+        pytest.skip("gfx938 specialization required")
+    groups, buffered = op._candidate_groups(a, b, sa, sb, c)
+    # Use a private instance so changing modes cannot affect other tests.
+    tuner = op._get_tuner.__wrapped__(groups, buffered)
+    tuner.nargs = dict(A=a, B=b, SA=sa, SB=sb, C=c, M=m, N=n, K=k)
+
+    def signatures(configs):
+        return {tuple(sorted(c.all_kwargs().items())) for c in configs}
+
+    monkeypatch.setenv("USE_FLAGTUNE", "0")
+    tuner.apply_flagtune()
+    default_table = tuner.config_table_name
+    benchmark_table = tuner.benchmark_table_name
+    short = tuner.prune_configs({})
+    assert sum(c.kwargs["FAMILY"] == 0 for c in short) == 8
+    with tuner.use_run_mode("exhaustive_collection"):
+        full = tuner.prune_configs({})
+    assert signatures(short) < signatures(full)
+    assert all(c in short for c in full if c.kwargs["FAMILY"])
+    generic = [c for c in full if not c.kwargs["FAMILY"]]
+    assert op._shortlist(generic, m, n, k, 64) == generic
+    assert op._shortlist(full, 16, n, k, 64) == full
+    assert op._shortlist(full, m, n + 256, k, 64) == full
+
+    monkeypatch.setenv("USE_FLAGTUNE", "1")
+    tuner.apply_flagtune()
+    assert tuner.config_table_name != default_table
+    assert tuner.benchmark_table_name == benchmark_table
+    assert signatures(tuner.prune_configs({})) == signatures(full)
+    monkeypatch.setenv("USE_FLAGTUNE", "0")
+    tuner.apply_flagtune()
+    assert tuner.config_table_name == default_table
+    assert signatures(tuner.prune_configs({})) == signatures(short)
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
 def test_mm_w8a8_fp8_hygon_derived_plans(monkeypatch):
     op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
     monkeypatch.setattr(op, "_supports_asm_launch", lambda waves: True)
@@ -1482,3 +1537,102 @@ def test_mm_w8a8_fp8_hygon_derived_plans(monkeypatch):
         op._plan(op._Algorithm.WS_PANEL, 128, 256, 1)
     panels = [op._plan(op._Algorithm.WS_PANEL, bm, 256) for bm in (64, 128)]
     assert all(op._eligible_variants(p, 560, 1792, 5120) for p in panels)
+
+
+@pytest.mark.mm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon FP8 backend")
+@pytest.mark.parametrize("mode", ["plan", "compiled"])
+@pytest.mark.parametrize(
+    "family_name,m,n,k",
+    [
+        ("DEFAULT", 1000, 4608, 5120),
+        ("WS_PANEL", 1024, 1792, 5120),
+        ("DIRECT_LDS", 504, 1792, 5120),
+    ],
+)
+def test_mm_w8a8_fp8_hygon_launch_cache(monkeypatch, mode, family_name, m, n, k):
+    op = importlib.import_module("flag_gems.runtime.backend._hygon.ops.mm_w8a8_fp8")
+    monkeypatch.setattr(op, "_LAUNCH_MODE", mode)
+    monkeypatch.setattr(op, "_LAUNCHES", type(op._LAUNCHES)())
+    monkeypatch.setenv("USE_FLAGTUNE", "0")
+    default_sk1 = family_name == "DEFAULT"
+    a = torch.randn((m, k), device=flag_gems.device).to(torch.float8_e4m3fn)
+    b = torch.randn((n, k), device=a.device).to(a.dtype).T
+    sa = torch.ones((m, 1), device=a.device)
+    sb = torch.ones((n, 1), device=a.device)
+    out = torch.empty((m, n), device=a.device, dtype=torch.bfloat16)
+    args = (a, b, sa.view(-1), sb.view(-1), out)
+    if not op._asm_eligible(*args) or op._launch_key(*args, m, n, k) is None:
+        pytest.skip("Hygon launch cache unavailable")
+    tuner = op._get_tuner(*op._candidate_groups(*args))
+    tuner.apply_flagtune()
+    family = op._Algorithm[family_name]
+    cfg = next(
+        (
+            c
+            for c in tuner.configs
+            if c.kwargs["FAMILY"] == family
+            and c.kwargs["SPLIT_K"] == 1
+            and (
+                not default_sk1
+                or (c.kwargs["BLOCK_M"], c.kwargs["BLOCK_N"], c.kwargs["BLOCK_K"])
+                == (128, 128, 128)
+            )
+        ),
+        None,
+    )
+    if cfg is None:
+        pytest.fail("Missing expected single-launch configuration")
+    key = tuner.get_key(
+        dict(zip(op._ARGS, (*args, m, n, k, False, False, str(a.device))))
+    )
+    monkeypatch.setattr(tuner, "cache", {key: cfg})
+    op.mm_w8a8_fp8_out(a, b, sa, sb, out=out)
+    assert len(op._LAUNCHES) == 1
+    plan = next(iter(op._LAUNCHES.values()))
+    assert plan.valid()
+    assert not any(torch.is_tensor(x) for x in plan.static_args)
+    assert plan.jit is (op._mm_w8a8_fp8_kernel if default_sk1 else op._asm_gemm)
+
+    def unexpected_tuning(*args, **kwargs):
+        pytest.fail("A compatible warm launch re-entered FlagTune")
+
+    with monkeypatch.context() as hot:
+        hot.setattr(tuner, "run", unexpected_tuning)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            updated = torch.randn_like(a.float()).to(a.dtype)
+            result = torch.empty_like(out)
+            for _ in range(3):
+                result.fill_(float("nan"))
+                op.mm_w8a8_fp8_out(updated, b, sa, sb, out=result)
+                torch.testing.assert_close(
+                    result,
+                    _scaled_fp8_reference(updated, b, sa, sb).to(result.dtype),
+                    rtol=0.01,
+                    atol=0.01,
+                )
+                sa.mul_(0.5)
+            assert (plan.launch is not None) == (mode == "compiled")
+            assert (plan.entry is not None) == (mode == "plan")
+            assert not any(torch.is_tensor(x) for x in plan.static_args)
+        torch.cuda.current_stream().wait_stream(stream)
+    with monkeypatch.context() as strict:
+        strict.setattr(tuner, "strict_early_config_prune", True, raising=False)
+        assert not plan.valid()
+    with monkeypatch.context() as hooks:
+        hooks.setattr(plan.jit, "pre_run_hooks", [lambda *_: None])
+        assert not plan.valid()
+    with tuner.use_run_mode("force_policy"):
+        assert not plan.valid()
+    with monkeypatch.context() as changed:
+        changed.setattr(tuner, "cache", object())
+        assert not plan.valid()
+    with monkeypatch.context() as hook:
+        hook.setattr(cfg, "pre_hook", lambda _: None)
+        assert not plan.valid()
+    monkeypatch.setenv("USE_FLAGTUNE", "1")
+    assert op._launch_key(*args, m, n, k) not in op._LAUNCHES
+    with pytest.raises(ValueError):
+        op.mm_w8a8_fp8_out(a, b, sa, sb, out=out.T)

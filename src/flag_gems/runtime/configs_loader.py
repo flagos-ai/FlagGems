@@ -1102,7 +1102,9 @@ class TunedConfigLoader(object):
             ),
             "mm_w8a8_fp8_hygon": self._build_single_expand_spec(
                 "mm_w8a8_fp8_hygon",
-                expand_yaml_path=self._get_expand_config_path("mm_w8a8_fp8"),
+                expand_yaml_path=os.path.join(
+                    os.path.dirname(__file__), "backend", "_hygon", "tune_configs.yaml"
+                ),
                 yaml_op_name="mm_w8a8_fp8",
             ),
             "bmm_hygon": self._build_single_expand_spec(
