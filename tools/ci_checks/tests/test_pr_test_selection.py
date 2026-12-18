@@ -130,6 +130,45 @@ def test_unknown_generic_operator_is_not_dropped():
     assert result.stdout.strip() == "ci_missing_operator"
 
 
+def _run_shell_selection(tmp_path, path, *args, derive_fails=False):
+    scripts = tmp_path / "bin"
+    scripts.mkdir()
+    # Only substitute the test runner: exercise the real shell selection logic.
+    for name, content in {
+        "python3": (
+            '#!/bin/bash\nif [[ "$2" == *sysconfig* ]]; then\n'
+            f'  printf "%s\\n" "{scripts}"\n'
+            f'elif [[ "$1" == "-c" ]]; then exec "{sys.executable}" "$@"\n'
+            'else\n  [[ "${DERIVE_FAIL:-}" == "1" ]] && exit 1\n'
+            "  echo conv_transpose2d\nfi\n"
+        ),
+        "coverage": (
+            '#!/bin/bash\nprintf "%s\\n" "PYTHONPATH=$PYTHONPATH $*" ' '>> "$RUN_LOG"\n'
+        ),
+        "pytest": '#!/bin/bash\nprintf "%s\\n" "$*" >> "$RUN_LOG"\n',
+        "timeout": '#!/bin/bash\nshift\nexec "$@"\n',
+    }.items():
+        target = scripts / name
+        target.write_text(content)
+        target.chmod(0o755)
+    log = tmp_path / "commands.log"
+    result = subprocess.run(
+        ["bash", str(ROOT / "tools/test-op.sh"), "ci-selection-test", *args],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PATH": str(scripts) + os.pathsep + os.environ["PATH"],
+            "CHANGED_FILES": path,
+            "GITHUB_SHA": "1234567890",
+            "RUN_LOG": str(log),
+            "DERIVE_FAIL": "1" if derive_fails else "0",
+        },
+        capture_output=True,
+        text=True,
+    )
+    return result, log.read_text() if log.exists() else ""
+
+
 @pytest.mark.parametrize(
     "path,smoke,derive_fails",
     [
@@ -143,45 +182,12 @@ def test_unknown_generic_operator_is_not_dropped():
     ],
 )
 def test_shell_test_selection(tmp_path, path, smoke, derive_fails):
-    scripts = tmp_path / "bin"
-    scripts.mkdir()
-    # Only substitute the test runner: exercise the real shell selection logic.
-    for name, content in {
-        "python3": (
-            '#!/bin/bash\nif [[ "$1" == "-c" ]]; then\n'
-            f'  printf "%s\\n" "{scripts}"\n'
-            'else\n  [[ "${DERIVE_FAIL:-}" == "1" ]] && exit 1\n'
-            "  echo conv_transpose2d\nfi\n"
-        ),
-        "coverage": (
-            '#!/bin/bash\nprintf "%s\\n" "PYTHONPATH=$PYTHONPATH $*" ' '>> "$RUN_LOG"\n'
-        ),
-        "timeout": '#!/bin/bash\nshift\nexec "$@"\n',
-    }.items():
-        target = scripts / name
-        target.write_text(content)
-        target.chmod(0o755)
-    log = tmp_path / "commands.log"
-    result = subprocess.run(
-        ["bash", str(ROOT / "tools/test-op.sh"), "ci-selection-test"],
-        cwd=tmp_path,
-        env={
-            **os.environ,
-            "PATH": str(scripts) + os.pathsep + os.environ["PATH"],
-            "CHANGED_FILES": path,
-            "GITHUB_SHA": "1234567890",
-            "RUN_LOG": str(log),
-            "DERIVE_FAIL": "1" if derive_fails else "0",
-        },
-        capture_output=True,
-        text=True,
-    )
+    result, commands = _run_shell_selection(tmp_path, path, derive_fails=derive_fails)
     if derive_fails:
         assert result.returncode == 1
         assert "Cannot derive tests" in result.stdout
         return
     assert result.returncode == 0, result.stdout + result.stderr
-    commands = log.read_text() if log.exists() else ""
     assert ("test_enable_api.py::test_enable" in commands) == smoke
     if smoke:
         assert "test_libentry_cached_binding.py" in commands
@@ -190,3 +196,29 @@ def test_shell_test_selection(tmp_path, path, smoke, derive_fails):
         assert "--require-op-marker=conv_transpose2d" in commands
         assert "-p ci_checks.pytest_required_tests" in commands
         assert f"PYTHONPATH={ROOT / 'tools'}" in commands
+
+
+@pytest.mark.parametrize(
+    "capability,check_fp8",
+    [((8, 0), False), ((9, 0), True), (None, True)],
+)
+def test_fp8_mm_kernel_check(tmp_path, capability, check_fp8):
+    (tmp_path / "torch.py").write_text(
+        'class version:\n    cuda = "12.8"\n'
+        "class cuda:\n"
+        "    def get_device_capability():\n"
+        f"        capability = {capability!r}\n"
+        "        if capability is None: raise RuntimeError('device probe failed')\n"
+        "        return capability\n"
+    )
+    bench = tmp_path / "benchmark"
+    bench.mkdir()
+    for name in ("mm_w8a8_fp8", "mm"):
+        (bench / f"test_{name}.py").touch()
+    result, commands = _run_shell_selection(
+        tmp_path, "tests/test_mm_w8a8_fp8.py tests/test_mm.py", "--kernel-check"
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert commands.count("tests/test_mm_w8a8_fp8.py") == 2
+    assert "benchmark/test_mm.py --kernel-check" in commands
+    assert ("benchmark/test_mm_w8a8_fp8.py --kernel-check" in commands) == check_fp8
