@@ -113,7 +113,11 @@ def test_heuristics_for_num_warps():
         assert shape_utils.heuristics_for_num_warps(1024) == 1
         assert shape_utils.heuristics_for_num_warps(2048) == 1
         assert shape_utils.heuristics_for_num_warps(4096) == 1
-    elif device.vendor_name == "enflame":
+    elif device.vendor_name == "metax":
+        assert shape_utils.heuristics_for_num_warps(1024) == 4
+        assert shape_utils.heuristics_for_num_warps(2048) == 8
+        assert shape_utils.heuristics_for_num_warps(4096) == 8
+    elif device.vendor_name in ("enflame", "mthreads"):
         assert shape_utils.heuristics_for_num_warps(1024) == 4
         assert shape_utils.heuristics_for_num_warps(2048) == 4
         assert shape_utils.heuristics_for_num_warps(4096) == 4
@@ -166,9 +170,14 @@ def test_compute_stride_matches_torch_view():
     for oldshape, oldstride in cases:
         for newshape in [(24,), (6, 4), (2, 12), (4, 6), (1, 24), (24, 1)]:
             stride = shape_utils.computeStride(oldshape, oldstride, newshape)
-            probe = torch.empty_strided(oldshape, oldstride)
+            # computeStride describes a storage-sharing view. Some vendor
+            # view implementations also accept reshapes by making a copy.
+            probe = torch.empty_strided(oldshape, oldstride, device="cpu")
             try:
-                expected = probe.view(newshape).stride()
+                view = probe.view(newshape)
+                expected = (
+                    view.stride() if view.data_ptr() == probe.data_ptr() else None
+                )
             except RuntimeError:
                 expected = None
             assert (stride is None) == (expected is None), (oldshape, newshape)
