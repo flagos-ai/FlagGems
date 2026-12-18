@@ -489,7 +489,9 @@ def _make_launcher(kernel, grid, mid, cxs):
     hook chains are empty, in which case they could do nothing anyway and the
     per-call launch-metadata dict is not built.
     """
-    launcher = kernel.renorm_
+    # CompiledKernel exposes the backend launcher as ``run``; the generated C
+    # launch function is ``run.launch`` (there is no per-kernel-name attribute).
+    launcher = kernel.run
     c_launch = launcher.launch
     fn = kernel.function
     pm = kernel.packed_metadata
