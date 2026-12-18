@@ -6,6 +6,7 @@ import torch
 
 import flag_gems
 
+from . import accuracy_utils as utils
 from .test_float_power import _assert_result, _tensor_tensor_cpu
 
 pytestmark = [
@@ -28,8 +29,8 @@ def test_dynamic_broadcast_tail(size):
     assert result.shape == golden.shape
     assert result.untyped_storage().data_ptr() != base.untyped_storage().data_ptr()
     assert result.untyped_storage().data_ptr() != exponent.untyped_storage().data_ptr()
-    torch.testing.assert_close(device_base.cpu(), cpu_base, atol=0, rtol=0)
-    torch.testing.assert_close(device_exponent.cpu(), cpu_exponent, atol=0, rtol=0)
+    utils.gems_assert_equal(device_base.cpu(), cpu_base)
+    utils.gems_assert_equal(device_exponent.cpu(), cpu_exponent)
 
 
 @pytest.mark.parametrize("layout", ["transpose", "channels_last", "scalar"])
@@ -110,18 +111,18 @@ def test_special_values_and_wide_exponents():
     actual = _tensor_tensor_cpu(flag_gems.float_power_tensor_tensor(base[:, None], exp))
     expected = torch.float_power(cpu_base[:, None], cpu_exp)
     _assert_result(actual, expected)
-    assert torch.equal(actual == 0, expected == 0)
-    assert torch.equal(actual.isinf(), expected.isinf())
+    utils.gems_assert_equal(actual == 0, expected == 0)
+    utils.gems_assert_equal(actual.isinf(), expected.isinf())
     significant_sign = (expected == 0) | expected.isinf()
-    assert torch.equal(
+    utils.gems_assert_equal(
         torch.signbit(actual[significant_sign]),
         torch.signbit(expected[significant_sign]),
     )
     subnormal = (expected.abs() <= torch.finfo(torch.float64).tiny) & (expected != 0)
-    torch.testing.assert_close(
+    utils.gems_assert_close(
         actual[subnormal],
         expected[subnormal],
-        rtol=1e-7,
+        torch.float64,
         atol=torch.finfo(torch.float64).smallest_normal * 2**-52,
     )
 
@@ -144,8 +145,6 @@ def test_bounded_exponent_guard(outside):
 @pytest.mark.parametrize("complex_base", [True, False])
 def test_complex_broadcast(complex_base):
     """Test principal powers, mixed dtype promotion and lazy conjugation."""
-    from . import accuracy_utils as utils
-
     rng = torch.Generator().manual_seed(3611)
     base = torch.randn(
         (19, 1),
@@ -209,7 +208,7 @@ def test_float_power_broadcast_grad(sides, dtype):
     )
     for x, y in zip(got, ref):
         assert x.device == actual.device and y.device.type == "cpu"
-        torch.testing.assert_close(_tensor_tensor_cpu(x), y, rtol=2e-6, atol=1e-7)
+        utils.gems_assert_close(_tensor_tensor_cpu(x), y, dtype, atol=1e-7)
 
 
 def test_float_power_negative_view_grad():
@@ -225,7 +224,7 @@ def test_float_power_negative_view_grad():
     )
     for u, v in zip(got, ref):
         assert u.device == a.device == b.device and v.device.type == "cpu"
-        torch.testing.assert_close(_tensor_tensor_cpu(u), v, rtol=2e-6, atol=1e-7)
+        utils.gems_assert_close(_tensor_tensor_cpu(u), v, torch.float32, atol=1e-7)
 
 
 def test_float_power_gradient_across_double_overflow():
@@ -239,6 +238,6 @@ def test_float_power_gradient_across_double_overflow():
     got = torch.autograd.grad(z, (a, b), _device_input(g))
     for u, v in zip(got, expect):
         assert u.device == a.device == b.device and v.device.type == "cpu"
-        torch.testing.assert_close(
-            _tensor_tensor_cpu(u), v, rtol=2e-6, atol=0, equal_nan=True
+        utils.gems_assert_close(
+            _tensor_tensor_cpu(u), v, torch.float64, equal_nan=True, atol=0
         )

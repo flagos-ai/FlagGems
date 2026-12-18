@@ -72,8 +72,20 @@ def _scatter(result, out):
         )
 
 
+def _shares_storage(lhs, rhs):
+    # Check backing storage byte-range overlap via public storage APIs so out=
+    # calls detect view/storage aliases without relying on private internals.
+    lhs_storage = lhs.untyped_storage()
+    rhs_storage = rhs.untyped_storage()
+    lhs_start = lhs_storage.data_ptr()
+    rhs_start = rhs_storage.data_ptr()
+    lhs_end = lhs_start + lhs_storage.nbytes()
+    rhs_end = rhs_start + rhs_storage.nbytes()
+    return lhs_start < rhs_end and rhs_start < lhs_end
+
+
 def _check_overlap(out, source):
-    if not torch._C._is_alias_of(source, out) or not source.numel() or not out.numel():
+    if not source.numel() or not out.numel() or not _shares_storage(source, out):
         return False
     # TensorIterator checks dense inputs after type promotion. Other aliases
     # must read the original data before writing any part of the destination.

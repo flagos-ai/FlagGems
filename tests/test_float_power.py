@@ -145,7 +145,7 @@ def test_float_power_tensor_scalar_alternating_views():
                 result.untyped_storage().data_ptr() != base.untyped_storage().data_ptr()
             )
             _assert_result(_out_raw_cpu(result), expected)
-            torch.testing.assert_close(source.cpu(), snapshot, atol=0, rtol=0)
+            utils.gems_assert_equal(source.cpu(), snapshot)
 
 
 @pytest.mark.float_power
@@ -192,7 +192,7 @@ def test_float_power_tensor_scalar_dynamic_layout(layout, exponent):
     _assert_result(_out_raw_cpu(result), torch.float_power(snapshot, exponent))
     assert result.shape == base.shape
     assert result.untyped_storage().data_ptr() != base.untyped_storage().data_ptr()
-    torch.testing.assert_close(base.cpu(), snapshot, atol=0, rtol=0)
+    utils.gems_assert_equal(base.cpu(), snapshot)
 
 
 @pytest.mark.float_power
@@ -225,7 +225,7 @@ def test_float_power_tensor_scalar_special_values(exponent):
     expected = torch.float_power(cpu, exponent)
     _assert_result(result, expected)
     zeros_or_inf = (expected == 0) | expected.isinf()
-    assert torch.equal(
+    utils.gems_assert_equal(
         torch.signbit(result[zeros_or_inf]), torch.signbit(expected[zeros_or_inf])
     )
 
@@ -243,8 +243,8 @@ def test_float_power_tensor_scalar_double_input(exponent):
     actual = _out_raw_cpu(flag_gems.float_power_tensor_scalar(device, exponent))
     expected = torch.float_power(cpu.T, exponent)
     _assert_result(actual, expected)
-    assert torch.equal(actual == 0, expected == 0)
-    assert torch.equal(actual.isinf(), expected.isinf())
+    utils.gems_assert_equal(actual == 0, expected == 0)
+    utils.gems_assert_equal(actual.isinf(), expected.isinf())
 
 
 @pytest.mark.float_power
@@ -381,7 +381,7 @@ def test_float_power_scalar_tensor_dynamic_layout(kind, base):
     snapshot = exponent.cpu().clone()
     result = flag_gems.float_power_scalar_tensor(base, exponent)
     _assert_result(_out_raw_cpu(result), torch.float_power(base, snapshot))
-    torch.testing.assert_close(exponent.cpu(), snapshot, atol=0, rtol=0)
+    utils.gems_assert_equal(exponent.cpu(), snapshot)
 
 
 @pytest.mark.float_power
@@ -432,13 +432,11 @@ def test_float_power_scalar_tensor_real_special_values(base):
     actual = _out_raw_cpu(flag_gems.float_power_scalar_tensor(base, exponent))
     expected = torch.float_power(base, cpu)
     _assert_result(actual, expected)
-    torch.testing.assert_close(
-        actual[expected == 0], expected[expected == 0], atol=0, rtol=0
-    )
-    assert torch.equal(
+    utils.gems_assert_equal(actual[expected == 0], expected[expected == 0])
+    utils.gems_assert_equal(
         torch.signbit(actual[expected == 0]), torch.signbit(expected[expected == 0])
     )
-    assert torch.equal(
+    utils.gems_assert_equal(
         actual[expected.abs() <= torch.finfo(torch.float64).tiny],
         expected[expected.abs() <= torch.finfo(torch.float64).tiny],
     )
@@ -518,7 +516,7 @@ def test_float_power_scalar_tensor_negative_view(dtype):
     assert result.untyped_storage().data_ptr() != source.untyped_storage().data_ptr()
     assert exponent.is_neg()
     _assert_result(_out_raw_cpu(result), expected)
-    torch.testing.assert_close(_out_raw_cpu(source), cpu, atol=0, rtol=0)
+    utils.gems_assert_equal(_out_raw_cpu(source), cpu)
 
 
 @pytest.mark.float_power
@@ -542,8 +540,8 @@ def test_float_power_scalar_tensor_double_endpoints():
         flag_gems.float_power_scalar_tensor(2.0, exponents.to(flag_gems.device))
     )
     expected = torch.float_power(2.0, exponents)
-    torch.testing.assert_close(actual, expected, rtol=1e-7, atol=0)
-    assert torch.equal(actual[3:], expected[3:])
+    utils.gems_assert_close(actual, expected, torch.float64, atol=0)
+    utils.gems_assert_equal(actual[3:], expected[3:])
 
 
 def _out_needs_cpu_reference(operator):
@@ -681,7 +679,7 @@ def _call_out_and_assert(operator, args, out, reference):
         after_bytes = torch.empty(0, dtype=torch.uint8, device="cpu").set_(
             after_storage, 0, (after_storage.nbytes(),), (1,)
         )
-        assert torch.equal(after_bytes[unused], original_bytes[unused])
+        utils.gems_assert_equal(after_bytes[unused], original_bytes[unused])
     else:
         assert tuple(result.stride()) == tuple(
             torch.empty(reference.shape, device="cpu").stride()
@@ -816,7 +814,7 @@ def test_tensor_scalar_backward(exponent):
     (expected,) = torch.autograd.grad(ref, base, grad)
     (result,) = torch.autograd.grad(actual, x, upstream)
     assert result.device == x.device and expected.device.type == "cpu"
-    torch.testing.assert_close(_out_raw_cpu(result), expected, rtol=1e-6, atol=0)
+    utils.gems_assert_close(_out_raw_cpu(result), expected, torch.float64, atol=0)
 
 
 @pytest.mark.float_power
@@ -837,7 +835,7 @@ def test_scalar_tensor_backward(base):
     (expected,) = torch.autograd.grad(ref, exponent, grad)
     (result,) = torch.autograd.grad(actual, x, upstream)
     assert result.device == x.device and expected.device.type == "cpu"
-    torch.testing.assert_close(_out_raw_cpu(result), expected, rtol=1e-6, atol=0)
+    utils.gems_assert_close(_out_raw_cpu(result), expected, torch.float64, atol=0)
 
 
 @pytest.mark.float_power
@@ -864,23 +862,38 @@ def test_float_power_out_storage_and_errors(tensor_exponent):
     assert call(base, exponent, out=negative) is negative
     assert negative.is_neg() and negative.device == base.device
     assert out._version == version + 1 and ref.device.type == "cpu"
-    torch.testing.assert_close(_out_raw_cpu(out), -ref, rtol=1e-7, atol=1e-12)
+    utils.gems_assert_close(_out_raw_cpu(out), -ref, torch.float64, atol=1e-12)
 
     vector = storage[:6].reshape(2, 3)
     call(base, exponent, out=vector)
     partial = storage[1:7].reshape(2, 3)
+    transposed = storage[:6].reshape(3, 2).T
     before = _out_input_snapshot((storage,))
     with pytest.raises(RuntimeError, match="single memory location"):
         call(vector, exponent, out=partial)
     with pytest.raises(RuntimeError, match="single memory location"):
+        call(vector, exponent, out=transposed)
+    with pytest.raises(RuntimeError, match="single memory location"):
         call(base, exponent, out=vector[:1].expand_as(base))
     _assert_out_inputs_unchanged(before)
+    disjoint = storage[8:14].reshape(2, 3)
     expected = _out_reference(op, vector, exponent)
+    vector_snapshot = _out_input_snapshot((vector,))
+    assert call(vector, exponent, out=disjoint) is disjoint
+    _assert_out_inputs_unchanged(vector_snapshot)
+    utils.gems_assert_close(_out_raw_cpu(disjoint), expected, torch.float64, atol=1e-12)
     version = vector._version
     assert call(vector, exponent, out=vector) is vector
     assert vector._version == version + 1 and vector.device == base.device
     assert expected.device.type == "cpu"
-    torch.testing.assert_close(_out_raw_cpu(vector), expected, rtol=1e-7, atol=1e-12)
+    utils.gems_assert_close(_out_raw_cpu(vector), expected, torch.float64, atol=1e-12)
+    alias_f32 = storage.view(torch.float32)[:6].reshape(2, 3)
+    alias_f32.copy_(base)
+    expected_alias = _out_reference(op, alias_f32, exponent)
+    assert call(alias_f32, exponent, out=vector) is vector
+    utils.gems_assert_close(
+        _out_raw_cpu(vector), expected_alias, torch.float64, atol=1e-12
+    )
 
     empty = _out_buffer(op, (0,))
     version = empty._version
@@ -924,4 +937,4 @@ def test_float_power_out_inference_mode(tensor_exponent, resize):
         assert call(base, exponent, out=out) is out
     assert out.device == base.device and out.dtype == torch.float64
     assert expected.device.type == "cpu" and torch.is_inference(out)
-    torch.testing.assert_close(_out_raw_cpu(out), expected, rtol=1e-7, atol=1e-12)
+    utils.gems_assert_close(_out_raw_cpu(out), expected, torch.float64, atol=1e-12)
