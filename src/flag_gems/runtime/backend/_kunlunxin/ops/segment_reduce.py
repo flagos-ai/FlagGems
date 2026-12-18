@@ -703,21 +703,21 @@ def _segment_reduce_forward_kernel(
         for pos in range(segment_start, segment_end, BLOCK_SIZE):
             segment_offsets = pos + tl.arange(0, BLOCK_SIZE)
             mask = segment_offsets < segment_end
+            # Clamp addresses and load unmasked: on this backend a masked load
+            # with a dynamic mask/`other` returns live out-of-range memory for
+            # the masked lanes (empty segments produced garbage or 0 instead
+            # of the identity value).
+            safe_offsets = tl.minimum(segment_offsets, data_size_axis - 1)
             data_offsets = (
                 outer_idx * data_size_axis * inner_size
-                + segment_offsets * inner_size
+                + safe_offsets * inner_size
                 + inner_idx
             )
+            values = tl.load(data + data_offsets).to(compute_dtype)
 
             if IS_SUM or IS_MEAN:
-                values = tl.load(data + data_offsets, mask=mask, other=0.0).to(
-                    compute_dtype
-                )
                 acc += tl.sum(tl.where(mask, values, 0.0), axis=0)
             elif IS_MAX:
-                values = tl.load(
-                    data + data_offsets, mask=mask, other=float("-inf")
-                ).to(compute_dtype)
                 nan_mask = (values != values) & mask
                 has_nan = tl.sum(nan_mask.to(tl.int32), axis=0) > 0
                 nan_value = tl.sum(tl.where(nan_mask, values, 0.0), axis=0)
@@ -727,9 +727,6 @@ def _segment_reduce_forward_kernel(
                 chunk = tl.where(has_nan, nan_value, chunk)
                 acc = tl.where(has_nan, chunk, tl.maximum(acc, chunk))
             elif IS_MIN:
-                values = tl.load(data + data_offsets, mask=mask, other=float("inf")).to(
-                    compute_dtype
-                )
                 nan_mask = (values != values) & mask
                 has_nan = tl.sum(nan_mask.to(tl.int32), axis=0) > 0
                 nan_value = tl.sum(tl.where(nan_mask, values, 0.0), axis=0)
@@ -1005,6 +1002,16 @@ def segment_reduce(
     inner_size = _prod(data_contig.shape[axis + 1 :])
     data_size_axis = data_contig.shape[axis]
     has_initial, initial_value = _make_initial(reduce, initial)
+    if data_contig.numel() == 0:
+        # The kernel clamps segment offsets into `data`, which is not possible
+        # for a zero-element tensor; every segment is empty here.
+        if reduce == "mean" and not has_initial:
+            fill_value = float("nan")
+        else:
+            fill_value = initial_value
+        return torch.full(
+            output_shape, fill_value, dtype=data.dtype, device=data.device
+        )
     grid = (output.numel(),)
 
     with torch_device_fn.device(data.device):
