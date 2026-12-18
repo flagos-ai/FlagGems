@@ -226,6 +226,7 @@ from ._scaled_dot_product_efficient_attention import (
 from ._scaled_dot_product_fused_attention_overrideable import (
     _scaled_dot_product_fused_attention_overrideable,
 )
+from ._slow_conv2d_backward import _slow_conv2d_backward  # noqa: F401
 from ._slow_conv2d_forward import _slow_conv2d_forward  # noqa: F401
 from ._sobol_engine_ff_ import _sobol_engine_ff_  # noqa: F401
 from ._sparse_mm_reduce_impl import _sparse_mm_reduce_impl  # noqa: F401
@@ -1461,6 +1462,7 @@ __all__ = [
     "_scaled_dot_product_fused_attention_overrideable",
     "_segment_reduce_backward",
     "_segment_reduce_backward_out",
+    "_slow_conv2d_backward",
     "_slow_conv2d_forward",
     "_sparse_mm_reduce_impl",
     "_sparse_semi_structured_linear",
