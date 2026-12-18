@@ -121,9 +121,20 @@ def _pow_special_f32(x, y, ax, y_int, y_odd):
     inf = float("inf")
     y_inf = tl.abs(y) == inf
     neg = x.to(tl.int32, bitcast=True) < 0
-    r_yinf = tl.where(ax == 1.0, 1.0, tl.where((ax < 1.0) == (y > 0.0), 0.0, inf))
-    r_zero_inf = tl.where((ax == 0.0) == (y < 0.0), inf, 0.0)
-    r = tl.where(y_inf, r_yinf, r_zero_inf)
+    # Spell the special cases out with nested selects instead of comparing
+    # two booleans with ``==``, so every backend lowers the same branch tree.
+    r_yinf = tl.where(
+        ax == 1.0,
+        1.0,
+        tl.where(
+            ax < 1.0,
+            tl.where(y > 0.0, 0.0, inf),
+            tl.where(y > 0.0, inf, 0.0),
+        ),
+    )
+    r_zero = tl.where(y < 0.0, inf, 0.0)
+    r_other = tl.where(y < 0.0, 0.0, inf)
+    r = tl.where(y_inf, r_yinf, tl.where(ax == 0.0, r_zero, r_other))
     r = tl.where(neg & y_odd & ~y_inf, -r, r)
     r = tl.where((x < 0.0) & ~y_int & (ax < inf), float("nan"), r)
     r = tl.where((x != x) | (y != y), float("nan"), r)
