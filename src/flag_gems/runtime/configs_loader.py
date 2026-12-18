@@ -24,6 +24,21 @@ from . import backend, common
 from .backend.device_finder import DeviceDetector
 
 _HYGON_BLAS_META_FIELDS = {
+    "small_splitk_hygon": {"TM": "M", "TN": "N", "TK": "K"},
+    "mm_hygon": {"BLOCK_M": "BM", "BLOCK_N": "BN", "BLOCK_K": "BK", "GROUP_M": "GM"},
+    "compact_gemm_hygon": {
+        "BLOCK_M": "BM",
+        "BLOCK_N": "BN",
+        "BLOCK_K": "BK",
+        "GROUP_M": "GM",
+    },
+    "addmm_hygon_short_k": {"BN": "BN"},
+    "addmm_hygon_tiled": {
+        "BLOCK_SIZE_M": "BM",
+        "BLOCK_SIZE_N": "BN",
+        "BLOCK_SIZE_K": "BK",
+        "GROUP_SIZE_M": "GM",
+    },
     "addmm_hygon": {
         "BLOCK_SIZE_M": "BLOCK_M",
         "BLOCK_SIZE_N": "BLOCK_N",
@@ -70,6 +85,8 @@ _HYGON_BLAS_META_FIELDS = {
         "matrix_instr_nonkdim": "MATRIX_INSTR_NONKDIM",
         "kpack": "KPACK",
     },
+    "router_gemm_hygon_vector": {"BN": "BN", "BK": "BK"},
+    "router_gemm_hygon_shared_vector": {"BM": "BM", "BN": "BN", "BK": "BK"},
     "router_gemm_hygon_narrow_matrix": {"BM": "BM", "BN": "BN", "BK": "BK"},
 }
 
@@ -1091,6 +1108,20 @@ class TunedConfigLoader(object):
             "addmm": self._build_single_expand_spec(
                 "addmm", expand_yaml_path=self._get_expand_config_path("addmm")
             ),
+            **{
+                name: self._build_single_expand_spec(
+                    name, expand_yaml_path=self._get_expand_config_path(source)
+                )
+                for name, source in (
+                    # Legacy callers without a public op use the BMM copy.
+                    # Shared tuners supply their own operator's YAML path.
+                    ("small_splitk_hygon", "bmm"),
+                    ("compact_gemm_hygon", "bmm"),
+                    ("mm_hygon", "mm"),
+                    ("addmm_hygon_short_k", "addmm"),
+                    ("addmm_hygon_tiled", "addmm"),
+                )
+            },
             "addmm_hygon": self._build_single_expand_spec(
                 "addmm_hygon",
                 expand_yaml_path=self._get_expand_config_path("addmm"),
