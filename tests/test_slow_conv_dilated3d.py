@@ -42,6 +42,8 @@ from . import accuracy_utils as utils
 from .accuracy_utils import _SKIP_FP64
 from .conftest import QUICK_MODE
 
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
 # (input shape, weight shape, kernel_size, stride, padding, dilation)
 SHAPES = [
     ((1, 2, 5, 5, 5), (4, 2, 3, 3, 3), 3, 1, 0, 1),  # (a) tiny spatial
@@ -392,3 +394,38 @@ def test_slow_conv_dilated3d_invalid_arguments():
             1,
             out=torch.empty(1, 3, 2, 2, 3, device=flag_gems.device),
         )
+
+
+if IS_KUNLUNXIN:
+
+    @pytest.mark.slow_conv_dilated3d
+    def test_slow_conv_dilated3d_weight_dtype_mismatch():
+        inp = _make((1, 2, 5, 5, 5), torch.float32, seed=24)
+        weight = _make((3, 2, 3, 3, 3), torch.float16, seed=25)
+        with pytest.raises(RuntimeError, match="expected scalar type"):
+            flag_gems.slow_conv_dilated3d(inp, weight, 3)
+
+    @pytest.mark.slow_conv_dilated3d
+    def test_slow_conv_dilated3d_operand_device_mismatch():
+        inp = _make((1, 2, 5, 5, 5), torch.float32, seed=26)
+        weight = _make((3, 2, 3, 3, 3), torch.float32, seed=27)
+        bias = _make((3,), torch.float32, seed=28)
+        with pytest.raises(RuntimeError, match="same device"):
+            flag_gems.slow_conv_dilated3d(inp, weight.cpu(), 3, bias)
+        with pytest.raises(RuntimeError, match="same device"):
+            flag_gems.slow_conv_dilated3d(inp, weight, 3, bias.cpu())
+
+    @pytest.mark.slow_conv_dilated3d
+    @pytest.mark.parametrize("bias_on", [False, True])
+    def test_slow_conv_dilated3d_empty_spatial_padding(bias_on):
+        inp = torch.empty((1, 2, 0, 4, 4), dtype=torch.float32, device=flag_gems.device)
+        weight = _make((3, 2, 3, 3, 3), torch.float32, seed=29)
+        bias = _make((3,), torch.float32, seed=30) if bias_on else None
+        res_out = flag_gems.slow_conv_dilated3d(inp, weight, 3, bias, 1, 2, 1)
+        assert res_out.shape == (1, 3, 2, 6, 6)
+        expected = (
+            bias.reshape(1, 3, 1, 1, 1).expand_as(res_out)
+            if bias_on
+            else torch.zeros_like(res_out)
+        )
+        assert torch.equal(res_out, expected)
