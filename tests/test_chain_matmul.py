@@ -323,7 +323,11 @@ def test_chain_matmul_out(shapes, value_range, dtype):
     )
 
     torch.ops.aten.chain_matmul.out(ref_inp, out=ref_out)
-    res_ret = flag_gems.chain_matmul(inp, out=out)
+    # Exercise the out interface itself (repo convention for *_out markers,
+    # e.g. linalg_multi_dot_out); the plain entry with out= is the same
+    # callable on every non-kunlunxin backend, but a vendor may specialize
+    # the out overload separately.
+    res_ret = flag_gems.chain_matmul_out(inp, out=out)
 
     # The .out overload must write into and return the caller's buffer.
     assert res_ret is out
@@ -458,7 +462,16 @@ def test_chain_matmul_rejects_int_dtype():
             "aten::chain_matmul with int32 inputs aborts the process on enflame"
         )
     # On the accelerator the integer addmm is not implemented.
-    with pytest.raises(RuntimeError):
+    # The exception class comes from the backend's matmul dispatcher:
+    # TritonXPU's common_matmul rejects integer inputs with ValueError while
+    # CUDA raises RuntimeError. The operator contract tested here is only that
+    # integer inputs are rejected, so accept either on kunlunxin.
+    not_implemented = (
+        (RuntimeError, ValueError)
+        if flag_gems.vendor_name == "kunlunxin"
+        else RuntimeError
+    )
+    with pytest.raises(not_implemented):
         torch.ops.aten.chain_matmul(inp)
     with pytest.raises((TypeError, ValueError, RuntimeError)):
         flag_gems.chain_matmul(inp)
@@ -475,4 +488,4 @@ def test_chain_matmul_out_rejects_wrong_dtype():
     with pytest.raises(RuntimeError):
         torch.ops.aten.chain_matmul.out(ref_inp, out=ref_bad)
     with pytest.raises((TypeError, ValueError, RuntimeError)):
-        flag_gems.chain_matmul(inp, out=res_bad)
+        flag_gems.chain_matmul_out(inp, out=res_bad)
