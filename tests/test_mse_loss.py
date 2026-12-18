@@ -59,3 +59,70 @@ def test_mse_loss(shape, dtype, reduction):
     utils.gems_assert_close(
         res_out, ref_out, dtype, equal_nan=True, reduce_dim=shape[dim]
     )
+
+
+@pytest.mark.mse_loss
+@pytest.mark.parametrize(
+    "inp_shape, target_shape",
+    [
+        ((64, 64), (1, 64)),
+        ((1, 64), (64, 64)),
+        ((64, 1), (1, 64)),
+        ((2, 1, 8), (3, 8)),
+        ((), (4, 4)),
+    ],
+)
+@pytest.mark.parametrize("reduction", [0, 1, 2])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_mse_loss_broadcast(inp_shape, target_shape, reduction, dtype):
+    inp_numel = int(torch.Size(inp_shape).numel())
+    target_numel = int(torch.Size(target_shape).numel())
+    inp = (
+        torch.arange(inp_numel, dtype=dtype, device=flag_gems.device).reshape(inp_shape)
+        / max(inp_numel, 1)
+        + 1.0
+    )
+    target = (
+        torch.arange(target_numel, dtype=dtype, device=flag_gems.device).reshape(
+            target_shape
+        )
+        / max(target_numel, 1)
+        + 1.5
+    )
+
+    ref_inp = utils.to_reference(inp, True)
+    ref_target = utils.to_reference(target, True)
+
+    ref_out = torch.ops.aten.mse_loss(ref_inp, ref_target, reduction)
+    res_out = flag_gems.mse_loss(inp, target, reduction=reduction)
+
+    broadcast_shape = torch.broadcast_shapes(inp_shape, target_shape)
+    reduce_dim = max(broadcast_shape) if broadcast_shape else 1
+    utils.gems_assert_close(
+        res_out, ref_out, dtype, equal_nan=True, reduce_dim=reduce_dim
+    )
+
+
+@pytest.mark.mse_loss
+@pytest.mark.parametrize(
+    "inp_shape, target_shape",
+    [
+        ((0,), (0,)),
+        ((0, 4), (0, 4)),
+        ((4,), (0, 4)),
+        ((0, 4), (1, 4)),
+    ],
+)
+@pytest.mark.parametrize("reduction", [0, 1, 2])
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_mse_loss_empty(inp_shape, target_shape, reduction, dtype):
+    inp = torch.empty(inp_shape, dtype=dtype, device=flag_gems.device)
+    target = torch.empty(target_shape, dtype=dtype, device=flag_gems.device)
+
+    ref_inp = utils.to_reference(inp, True)
+    ref_target = utils.to_reference(target, True)
+
+    ref_out = torch.ops.aten.mse_loss(ref_inp, ref_target, reduction)
+    res_out = flag_gems.mse_loss(inp, target, reduction=reduction)
+
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
