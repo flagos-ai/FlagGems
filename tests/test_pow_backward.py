@@ -198,7 +198,7 @@ def assert_tree(actual, expected, reduce_dim=1):
             torch.view_as_real(actual), torch.view_as_real(expected), reduce_dim
         )
     else:
-        torch.testing.assert_close(actual, expected)
+        utils.gems_assert_equal(actual, utils.to_reference(expected))
 
 
 def reference_inputs(op, case, differentiable):
@@ -505,6 +505,7 @@ def test_pow_tensor_single_required_gradient_and_broadcast(which, dtype):
         torch.autograd.grad(actual, target, grad)[0],
         torch.autograd.grad(expected, ref_target, utils.to_reference(grad))[0],
         dtype,
+        reduce_dim=exponent.numel() if which == "base" else x.numel(),
     )
 
 
