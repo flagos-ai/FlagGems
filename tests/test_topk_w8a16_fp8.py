@@ -386,6 +386,23 @@ def test_topk_fp8_partition_tails(n, k, largest):
 
 @E4M3_ONLY
 @pytest.mark.topk_w8a16
+@pytest.mark.parametrize("largest", [True, False])
+def test_topk_fp8_partition_cutoff_ties(largest):
+    # The last, partial partition has the winner. All earlier partitions tie at K.
+    k, stride = 256, 16
+    n = k * stride + 1
+    x = torch.zeros((1, n))
+    x[:, ::stride] = 1 if largest else -1
+    x[:, -1] *= 2
+    q = x.to(device=flag_gems.device, dtype=torch.float8_e4m3fn)
+    scale = torch.ones((1, (n + FP8_GROUP_SIZE - 1) // FP8_GROUP_SIZE), device=q.device)
+    _, indices = flag_gems.topk_w8a16_fp8(q, scale, k, largest=largest)
+    expected = torch.cat((torch.tensor([n - 1]), torch.arange(k - 1) * stride))
+    utils.gems_assert_equal(indices[0], expected)
+
+
+@E4M3_ONLY
+@pytest.mark.topk_w8a16
 @pytest.mark.parametrize(
     "scale_value",
     [1.0, -1.0, 0.0, float("nan"), float("inf"), 1e-35, 1e35, 0.03125, 100.0],
