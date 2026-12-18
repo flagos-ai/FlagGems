@@ -77,11 +77,13 @@ MAIN_RANGE = MML_RANGES[0]
 _EXTREME_RANGES = {("0", "max"), ("min", "0")}
 
 
-def _skip_extreme_on_cpu(value_range):
-    if utils.TO_CPU and tuple(value_range) in _EXTREME_RANGES:
+def _skip_extreme_on_cpu(value_range, dtype=None):
+    if tuple(value_range) in _EXTREME_RANGES and (
+        utils.TO_CPU or (dtype is not None and _needs_cpu_bf16_ref(dtype))
+    ):
         pytest.skip(
-            "extreme range: the CPU reference upcasts to fp64 while the "
-            "device kernel accumulates in fp32; not comparable on --ref cpu"
+            "extreme range: the CPU reference accumulates wider than the "
+            "device kernel's fp32; not comparable"
         )
 
 
@@ -403,15 +405,54 @@ def _special_input(dtype, shape, scenario, layout):
     return inp
 
 
+def _needs_cpu_bf16_ref(dtype):
+    """KLX device aten has no bfloat16 reference kernel for this op.
+
+    Use the CPU reference (in fp32, the precision the KLX kernel accumulates
+    in) only when the harness would otherwise run the reference on the KLX
+    device. Other vendors and the --ref cpu path are unchanged.
+    """
+    return (
+        flag_gems.vendor_name == "kunlunxin"
+        and not utils.TO_CPU
+        and dtype == torch.bfloat16
+    )
+
+
 def _ref_input(inp):
     """Reference-side copy of a score tensor.
 
     The reference is upcast only when it runs on CPU, where this op has no fp16
     or bf16 forward kernel. On device it keeps the input dtype, so the
     reference saturates exactly where the kernel does and the extreme value
-    ranges stay meaningful.
+    ranges stay meaningful. On kunlunxin the device aten reference also lacks a
+    bfloat16 kernel, so bfloat16 references fall back to CPU fp32 there.
     """
+    if _needs_cpu_bf16_ref(inp.dtype):
+        return inp.detach().to("cpu", dtype=torch.float32)
     return utils.to_reference(inp, utils.TO_CPU)
+
+
+def _aten_ref_inputs(ref_inp, ref_target):
+    if ref_inp.device.type == "cpu" and ref_target.device.type != "cpu":
+        # The CPU reference kernel does not honour strided views; to("cpu")
+        # materialises the logical values exactly as the --ref cpu path does.
+        ref_target = ref_target.detach().to("cpu")
+    return ref_inp, ref_target
+
+
+def _aten_ref(ref_inp, ref_target, reduction=None):
+    ref_inp, ref_target = _aten_ref_inputs(ref_inp, ref_target)
+    if reduction is None:
+        return _ATEN_OP(ref_inp, ref_target)
+    return _ATEN_OP(ref_inp, ref_target, reduction)
+
+
+def _aten_ref_out(ref_inp, ref_target, reduction, out):
+    ref_inp, ref_target = _aten_ref_inputs(ref_inp, ref_target)
+    return torch.ops.aten.multilabel_margin_loss.out(
+        ref_inp, ref_target, reduction, out=out
+    )
 
 
 def _reduce_dim(shape, reduction):
@@ -457,8 +498,12 @@ def _grad_oracle(inp, target, reduction, seed=None):
     # The oracle is the reference side, so it has to live wherever the harness
     # puts references: under --ref cpu, gems_assert_close requires a CPU
     # reference, and this oracle does not go through to_reference on the way in.
-    x = utils.to_reference(inp.detach()).reshape(rows, classes)
-    t = utils.to_reference(target.detach()).reshape(rows, classes)
+    if _needs_cpu_bf16_ref(inp.dtype):
+        x = inp.detach().to("cpu").reshape(rows, classes)
+        t = target.detach().to("cpu").reshape(rows, classes)
+    else:
+        x = utils.to_reference(inp.detach()).reshape(rows, classes)
+        t = utils.to_reference(target.detach()).reshape(rows, classes)
     # The hinge is evaluated in the *input* dtype, as the kernel and the native
     # op both do, rather than upcast. The counts it produces are integers, so a
     # term sitting exactly on 1 - x[d] + x[k] == 0 that flips sign between two
@@ -506,7 +551,12 @@ def _grad_oracle(inp, target, reduction, seed=None):
     if reduction == 1:
         g = g / rows
     if seed is not None:
-        s = utils.to_reference(seed.detach()).to(acc).reshape(-1)
+        seed_ref = (
+            seed.detach().to("cpu")
+            if _needs_cpu_bf16_ref(seed.dtype)
+            else utils.to_reference(seed.detach())
+        )
+        s = seed_ref.to(acc).reshape(-1)
         g = g * (s[:, None] if s.numel() == rows else s.reshape(()))
     return g.reshape(inp.shape).to(inp.dtype)
 
@@ -517,13 +567,13 @@ def _grad_oracle(inp, target, reduction, seed=None):
 @pytest.mark.parametrize("reduction", MML_REDUCTIONS)
 @pytest.mark.parametrize("dtype", MML_DTYPES)
 def test_multilabel_margin_loss(shape, value_range, reduction, dtype):
-    _skip_extreme_on_cpu(value_range)
+    _skip_extreme_on_cpu(value_range, dtype)
     inp = _make_input(dtype, shape, value_range)
     target = _make_target(shape)
     ref_inp = _ref_input(inp)
     ref_target = utils.to_reference(target)
 
-    ref_out = _ATEN_OP(ref_inp, ref_target, reduction)
+    ref_out = _aten_ref(ref_inp, ref_target, reduction)
     res_out = flag_gems.multilabel_margin_loss(inp, target, reduction)
 
     assert res_out.shape == ref_out.shape
@@ -536,14 +586,14 @@ def test_multilabel_margin_loss(shape, value_range, reduction, dtype):
 @pytest.mark.parametrize("reduction", MML_REDUCTIONS)
 @pytest.mark.parametrize("dtype", MML_DTYPES)
 def test_multilabel_margin_loss_target_patterns(pattern, value_range, reduction, dtype):
-    _skip_extreme_on_cpu(value_range)
+    _skip_extreme_on_cpu(value_range, dtype)
     shape = MML_MAIN_SHAPE
     inp = _make_input(dtype, shape, value_range)
     target = _make_target(shape, pattern)
     ref_inp = _ref_input(inp)
     ref_target = utils.to_reference(target)
 
-    ref_out = _ATEN_OP(ref_inp, ref_target, reduction)
+    ref_out = _aten_ref(ref_inp, ref_target, reduction)
     res_out = flag_gems.multilabel_margin_loss(inp, target, reduction)
 
     _assert_close(res_out, ref_out, shape, reduction)
@@ -554,7 +604,7 @@ def test_multilabel_margin_loss_target_patterns(pattern, value_range, reduction,
 @pytest.mark.parametrize("value_range", MML_RANGES)
 @pytest.mark.parametrize("dtype", MML_DTYPES)
 def test_multilabel_margin_loss_default_reduction(shape, value_range, dtype):
-    _skip_extreme_on_cpu(value_range)
+    _skip_extreme_on_cpu(value_range, dtype)
     # Omitting reduction exercises the schema default ("mean"), which has to
     # produce a 0-dim result.
     inp = _make_input(dtype, shape, value_range)
@@ -562,7 +612,7 @@ def test_multilabel_margin_loss_default_reduction(shape, value_range, dtype):
     ref_inp = _ref_input(inp)
     ref_target = utils.to_reference(target)
 
-    ref_out = _ATEN_OP(ref_inp, ref_target)
+    ref_out = _aten_ref(ref_inp, ref_target)
     res_out = flag_gems.multilabel_margin_loss(inp, target)
 
     assert res_out.shape == ()
@@ -580,7 +630,7 @@ def test_multilabel_margin_loss_extra_reduction_values(reduction, dtype):
     ref_inp = _ref_input(inp)
     ref_target = utils.to_reference(target)
 
-    ref_out = _ATEN_OP(ref_inp, ref_target, reduction)
+    ref_out = _aten_ref(ref_inp, ref_target, reduction)
     res_out = flag_gems.multilabel_margin_loss(inp, target, reduction)
 
     _assert_close(res_out, ref_out, shape, 2)
@@ -605,9 +655,7 @@ def test_multilabel_margin_loss_out(reduction, out_layout, dtype):
     # from the result dtype when the reference is upcast on CPU.
     ref_buf = _out_buffer(out_shape, span, out_layout, ref_inp.dtype, ref_inp.device)
 
-    ref_out = torch.ops.aten.multilabel_margin_loss.out(
-        ref_inp, ref_target, reduction, out=ref_buf
-    )
+    ref_out = _aten_ref_out(ref_inp, ref_target, reduction, ref_buf)
     res_out = flag_gems.multilabel_margin_loss(inp, target, reduction, out=res_buf)
 
     assert res_out is res_buf
@@ -630,7 +678,7 @@ def test_multilabel_margin_loss_noncontiguous(in_layout, tgt_layout, reduction, 
     ref_inp = _ref_input(inp)
     ref_target = utils.to_reference(target)
 
-    ref_out = _ATEN_OP(ref_inp, ref_target, reduction)
+    ref_out = _aten_ref(ref_inp, ref_target, reduction)
     res_out = flag_gems.multilabel_margin_loss(inp, target, reduction)
 
     _assert_close(res_out, ref_out, shape, reduction)
@@ -651,7 +699,7 @@ def test_multilabel_margin_loss_backward(in_layout, tgt_layout, reduction, dtype
     ref_inp = _ref_input(values)
     ref_target = utils.to_reference(target)
 
-    ref_out = _ATEN_OP(ref_inp, ref_target, reduction)
+    ref_out = _aten_ref(ref_inp, ref_target, reduction)
     res_out = flag_gems.multilabel_margin_loss(res_inp, target, reduction)
 
     _assert_close(res_out, ref_out, shape, reduction)
@@ -680,7 +728,7 @@ def test_multilabel_margin_loss_backward_duplicate_targets(
     # is [-4/3, 2/3, 2/3], twice the single-entry value. An implementation that
     # drops the multiplicity factor on the target side still matches the forward
     # loss, so only a backward comparison over a duplicated prefix catches it.
-    _skip_extreme_on_cpu(value_range)
+    _skip_extreme_on_cpu(value_range, dtype)
     shape = MML_MAIN_SHAPE
     values = _make_input(dtype, shape, value_range)
     res_inp = values.clone().requires_grad_(True)
@@ -688,7 +736,7 @@ def test_multilabel_margin_loss_backward_duplicate_targets(
     ref_inp = _ref_input(values)
     ref_target = utils.to_reference(target)
 
-    ref_out = _ATEN_OP(ref_inp, ref_target, reduction)
+    ref_out = _aten_ref(ref_inp, ref_target, reduction)
     res_out = flag_gems.multilabel_margin_loss(res_inp, target, reduction)
 
     _assert_close(res_out, ref_out, shape, reduction)
@@ -770,10 +818,13 @@ def test_multilabel_margin_loss_empty_batch(dtype, reduction):
 
     assert res_out.shape == (0,)
 
-    if reduction != 0 and utils.TO_CPU:
-        pytest.skip("aten CPU returns uninitialised memory for this case")
+    if reduction != 0 and (utils.TO_CPU or flag_gems.vendor_name == "kunlunxin"):
+        # The CPU reference and the kunlunxin device aten reference both
+        # return a 0-dim (uninitialised) scalar for the empty-batch scalar
+        # reductions, not the (0,) shape the device contract requires.
+        pytest.skip("aten reference returns a 0-dim uninitialised scalar")
 
-    ref_out = _ATEN_OP(_ref_input(inp), utils.to_reference(target), reduction)
+    ref_out = _aten_ref(_ref_input(inp), utils.to_reference(target), reduction)
     assert res_out.shape == ref_out.shape
     _assert_close(res_out, ref_out, shape, reduction)
 
@@ -781,14 +832,14 @@ def test_multilabel_margin_loss_empty_batch(dtype, reduction):
 @pytest.mark.multilabel_margin_loss
 @pytest.mark.parametrize("n_classes, dtype, value_range", MML_CLASS_COUNT_CASES)
 def test_multilabel_margin_loss_class_count(n_classes, dtype, value_range):
-    _skip_extreme_on_cpu(value_range)
+    _skip_extreme_on_cpu(value_range, dtype)
     shape = (4, n_classes)
     inp = _make_input(dtype, shape, value_range)
     target = _make_target(shape)
     ref_inp = _ref_input(inp)
     ref_target = utils.to_reference(target)
 
-    ref_out = _ATEN_OP(ref_inp, ref_target, 1)
+    ref_out = _aten_ref(ref_inp, ref_target, 1)
     res_out = flag_gems.multilabel_margin_loss(inp, target, 1)
 
     _assert_close(res_out, ref_out, shape, 1)
@@ -806,7 +857,7 @@ def test_multilabel_margin_loss_class_split_path(n_classes, reduction):
     ref_inp = _ref_input(inp)
     ref_target = utils.to_reference(target)
 
-    ref_out = _ATEN_OP(ref_inp, ref_target, reduction)
+    ref_out = _aten_ref(ref_inp, ref_target, reduction)
     res_out = flag_gems.multilabel_margin_loss(inp, target, reduction)
 
     assert res_out.shape == ref_out.shape
@@ -823,7 +874,7 @@ def test_multilabel_margin_loss_special_values(dtype, special, layout):
     ref_inp = _ref_input(inp)
     ref_target = utils.to_reference(target)
 
-    ref_out = _ATEN_OP(ref_inp, ref_target, 1)
+    ref_out = _aten_ref(ref_inp, ref_target, 1)
     res_out = flag_gems.multilabel_margin_loss(inp, target, 1)
 
     _assert_close(res_out, ref_out, shape, 1)
@@ -875,9 +926,7 @@ def test_multilabel_margin_loss_out_dtype(out_dtype):
     # reference input's dtype, which is upcast on the CPU reference path.
     ref_buf = torch.full((), OUT_FILL, dtype=ref_inp.dtype, device=ref_inp.device)
 
-    ref_out = torch.ops.aten.multilabel_margin_loss.out(
-        ref_inp, ref_target, 1, out=ref_buf
-    )
+    ref_out = _aten_ref_out(ref_inp, ref_target, 1, ref_buf)
     res_out = flag_gems.multilabel_margin_loss(inp, target, 1, out=res_buf)
 
     assert res_out is res_buf
