@@ -350,3 +350,175 @@ def test_softmax_backward_out_and_strided_grad(dtype):
     )
     assert result.data_ptr() == out.data_ptr()
     utils.gems_assert_close(result, ref, dtype, reduce_dim=shape[1], equal_nan=True)
+
+
+@pytest.mark.softmax
+@pytest.mark.parametrize("n", _WIDE_INNER_ROWS)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.parametrize("neg_inf", [True, False])
+def test_softmax_wide_inner_row(n, dtype, neg_inf):
+    inp = torch.randn((2, n), dtype=dtype, device=flag_gems.device)
+    if neg_inf:
+        inp = torch.where(inp < 0.0, float("-inf"), inp)
+    ref_inp = utils.to_reference(inp, True)
+
+    ref_out = torch.nn.functional.softmax(ref_inp, dim=-1)
+    res_out = flag_gems.softmax(inp, -1)
+
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+
+
+# Issue 2852: This fails at (1, 2) (200, 40999, 3)
+@pytest.mark.softmax
+@pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.parametrize("dim", DIM_LIST)
+@pytest.mark.parametrize("neg_inf", [True, False])
+def test_softmax(shape, dtype, dim, neg_inf):
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    if neg_inf:
+        inp = torch.where(inp < 0.0, float("-inf"), inp)
+    ref_inp = utils.to_reference(inp, True)
+
+    ref_out = torch.nn.functional.softmax(ref_inp, dim=dim)
+    res_out = flag_gems.softmax(inp, dim)
+
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+
+
+@pytest.mark.softmax_out
+@pytest.mark.parametrize(
+    "shape",
+    (
+        [(1, 256)]
+        if cfg.QUICK_MODE
+        else [(1, 256), (4096, 256), (200, 2560, 3), (1, 0, 128, 512)]
+    ),
+)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.parametrize("dim", DIM_LIST)
+@pytest.mark.parametrize("neg_inf", [True, False])
+def test_softmax_out(shape, dtype, dim, neg_inf):
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    if neg_inf:
+        inp = torch.where(inp < 0.0, float("-inf"), inp)
+    ref_inp = utils.to_reference(inp, True)
+
+    ref_out = torch.empty(shape, dtype=ref_inp.dtype, device=ref_inp.device)
+    torch.ops.aten._softmax.out(ref_inp, dim, False, out=ref_out)
+
+    res_out = torch.empty(shape, dtype=dtype, device=flag_gems.device)
+    flag_gems.softmax_out(inp, dim, False, out=res_out)
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+
+
+@pytest.mark.softmax_backward_out
+@pytest.mark.parametrize(
+    "shape", [(1, 256)] if cfg.QUICK_MODE else [(1, 256), (4096, 256), (200, 2560, 3)]
+)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.parametrize("dim", DIM_LIST)
+@pytest.mark.parametrize("neg_inf", [True, False])
+def test_softmax_backward_out(shape, dtype, dim, neg_inf):
+    if shape[dim] == 1 and flag_gems.vendor_name == "kunlunxin":
+        pytest.skip(
+            "Issue #2851 _softmax_backward_data short-circuits to zero when reduction dim "
+            "is 1, while the Triton kernel computes normally with synthetic inputs, "
+            "causing a mismatch that does not reflect a real correctness issue."
+        )
+    res_grad = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    if neg_inf:
+        res_grad = torch.where(res_grad < 0.0, float("-inf"), res_grad)
+    res_out = torch.randn_like(res_grad)
+
+    ref_grad = utils.to_reference(res_grad, True)
+    ref_out = utils.to_reference(res_out, True)
+
+    ref_in_grad = torch.empty(shape, dtype=ref_grad.dtype, device=ref_grad.device)
+    torch.ops.aten._softmax_backward_data.out(
+        ref_grad, ref_out, dim, ref_grad.dtype, grad_input=ref_in_grad
+    )
+
+    res_in_grad = torch.empty(shape, dtype=dtype, device=flag_gems.device)
+    flag_gems.softmax_backward_out(
+        res_grad, res_out, dim, dtype, grad_input=res_in_grad
+    )
+    utils.gems_assert_close(
+        res_in_grad, ref_in_grad, dtype, reduce_dim=shape[dim], equal_nan=True
+    )
+
+
+@pytest.mark.softmax_backward
+@pytest.mark.softmax_backward_data
+@pytest.mark.parametrize("shape", BACKWARD_SHAPES)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.parametrize("dim", DIM_LIST)
+@pytest.mark.parametrize("neg_inf", [True, False])
+def test_softmax_backward(shape, dtype, dim, neg_inf):
+    res_grad = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    if neg_inf:
+        res_grad = torch.where(res_grad < 0.0, float("-inf"), res_grad)
+    res_out = torch.randn_like(res_grad)
+
+    ref_grad = utils.to_reference(res_grad, True)
+    ref_out = utils.to_reference(res_out, True)
+
+    ref_in_grad = torch.ops.aten._softmax_backward_data(
+        ref_grad, ref_out, dim, ref_grad.dtype
+    )
+    res_in_grad = flag_gems.softmax_backward(res_grad, res_out, dim, dtype)
+
+    utils.gems_assert_close(
+        res_in_grad, ref_in_grad, dtype, reduce_dim=shape[dim], equal_nan=True
+    )
+
+
+@pytest.mark.softmax
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_softmax_non_contiguous_input(dtype):
+    torch.manual_seed(42)
+    inp = torch.randn((4, 8), dtype=dtype, device=flag_gems.device).t()
+    assert not inp.is_contiguous()
+    ref_out = torch.nn.functional.softmax(utils.to_reference(inp, True), dim=-1)
+    res_out = flag_gems.softmax(inp, -1)
+    utils.gems_assert_close(res_out, ref_out, dtype)
+    assert res_out.is_contiguous()
+
+
+@pytest.mark.softmax_out
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_softmax_out_non_contiguous(dtype):
+    torch.manual_seed(42)
+    inp = torch.randn((4, 8), dtype=dtype, device=flag_gems.device).t()
+    ref_out = torch.nn.functional.softmax(utils.to_reference(inp, True), dim=-1)
+    res_out = torch.empty((4, 8), dtype=dtype, device=flag_gems.device).t()
+    assert not res_out.is_contiguous()
+    flag_gems.softmax_out(inp, -1, False, out=res_out)
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.softmax_backward
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_softmax_backward_non_contiguous(dtype):
+    torch.manual_seed(42)
+    out = torch.randn((4, 8), dtype=dtype, device=flag_gems.device).t()
+    grad = torch.randn_like(out)
+    ref_in_grad = torch.ops.aten._softmax_backward_data(grad, out, -1, out.dtype)
+    res_in_grad = flag_gems.softmax_backward(grad, out, -1, dtype)
+    utils.gems_assert_close(res_in_grad, ref_in_grad, dtype, reduce_dim=out.shape[-1])
+
+
+@pytest.mark.softmax_backward_out
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_softmax_backward_out_non_contiguous(dtype):
+    torch.manual_seed(42)
+    out = torch.randn((4, 8), dtype=dtype, device=flag_gems.device).t()
+    grad = torch.randn_like(out)
+    ref_in_grad = torch.empty(out.shape, dtype=out.dtype, device=flag_gems.device)
+    torch.ops.aten._softmax_backward_data.out(
+        grad, out, -1, out.dtype, grad_input=ref_in_grad
+    )
+    res_in_grad = torch.empty((4, 8), dtype=dtype, device=flag_gems.device).t()
+    assert not res_in_grad.is_contiguous()
+    flag_gems.softmax_backward_out(grad, out, -1, dtype, grad_input=res_in_grad)
+    utils.gems_assert_close(res_in_grad, ref_in_grad, dtype, reduce_dim=out.shape[-1])
