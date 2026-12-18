@@ -1413,7 +1413,23 @@ _FULL_CONFIG = (
     ("cat", cat, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("cat.out", cat_out),
     ("cauchy", cauchy),
-    ("cauchy_", cauchy_, None, (f"Autograd{backend_info.dispatch_key}",)),
+    (
+        "cauchy_",
+        cauchy_,
+        None,
+        (
+            (f"Autograd{backend_info.dispatch_key}",)
+            if (
+                cauchy_.__module__ == "flag_gems.ops.cauchy"
+                or cauchy_.__module__
+                in (
+                    "hopper.ops.cauchy",
+                    "flag_gems.runtime.backend._nvidia.hopper.ops.cauchy",
+                )
+            )
+            else ()
+        ),
+    ),
     ("ccol_indices", ccol_indices, None, (AUTOGRAD_DISPATCH_KEY,)),
     (
         "ccol_indices_copy",

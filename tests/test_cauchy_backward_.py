@@ -127,7 +127,17 @@ def test_backward_real_dispatch(name):
         target = getattr(torch.ops.aten, name)
         out = call(target, inputs)
         assert out.grad_fn is not None
-        assert not type(out.grad_fn).__name__.endswith("Backward0")
+        if (
+            flag_gems.cauchy_.__module__ == "flag_gems.ops.cauchy"
+            or flag_gems.cauchy_.__module__
+            in (
+                "hopper.ops.cauchy",
+                "flag_gems.runtime.backend._nvidia.hopper.ops.cauchy",
+            )
+        ):
+            assert not type(out.grad_fn).__name__.endswith("Backward0")
+        else:
+            assert type(out.grad_fn) is type(reference.grad_fn)
         actual = torch.autograd.grad(out, inputs, grad)
     for got, want in zip(actual, expected):
         utils.gems_assert_close(got, utils.to_reference(want), got.dtype)
@@ -303,3 +313,19 @@ def test_zero_backward_active_backend_stream(dtype, monkeypatch):
     stream.synchronize()
     assert launches and all(raw == expected for raw in launches)
     utils.gems_assert_equal(actual, utils.to_reference(torch.zeros_like(actual)))
+
+
+@pytest.mark.cauchy_
+@pytest.mark.cauchy_backward_
+def test_registered_cauchy__gradient():
+    x = torch.ones(3, device=flag_gems.device, requires_grad=True)
+    before = x.detach().clone()
+    grad = torch.tensor([1.0, 2.0, 3.0], device=x.device)
+    with torch.library._scoped_library("aten", "IMPL") as lib:
+        flag_gems.only_enable(lib=lib, include=["cauchy_"])
+        with pytest.raises(RuntimeError, match="leaf"):
+            x.cauchy_()
+        y = x.clone().cauchy_()
+        got = torch.autograd.grad(y, x, grad)[0]
+    utils.gems_assert_equal(x, utils.to_reference(before))
+    utils.gems_assert_equal(got, utils.to_reference(torch.zeros_like(x)))
