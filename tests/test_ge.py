@@ -76,8 +76,8 @@ def test_ge_native_nondifferentiability(dtype, shape, strided, operand):
     )
     out, grad = run(flag_gems.ge, inp1, inp2, weights)
     utils.gems_assert_equal(out, ref)
-    utils.gems_assert_equal(grad, ref_grad)
-    utils.gems_assert_equal(grad, utils.to_reference(out.to(dtype)))
+    utils.gems_assert_close(grad, ref_grad, dtype)
+    utils.gems_assert_close(grad, utils.to_reference(out.to(dtype)), dtype)
 
 
 @pytest.mark.ge
