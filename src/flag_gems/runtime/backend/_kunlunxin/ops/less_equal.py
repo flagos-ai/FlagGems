@@ -12,6 +12,7 @@ from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
 from flag_gems.ops.less_equal_ import less_equal_ as _generic_less_equal_
 from flag_gems.runtime import device
+from flag_gems.utils.scalar_utils import wrap_scalar_to_dtype
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
@@ -81,6 +82,18 @@ def less_equal(A, B):
                 A, B, numel, _less_equal_tensor_adaptive_tile(numel)
             )
         return _less_equal_tensor_large(A, B, numel)
+    if (
+        A.dtype in (torch.int8, torch.uint8)
+        and A.dtype == B.dtype
+        and A.is_contiguous()
+        and B.is_contiguous()
+        and A.shape == B.shape
+        and 0 < numel
+    ):
+        # Byte dtypes go through a dedicated int32-widened compare: widening
+        # preserves signed/unsigned order and keeps the compare inside a masked
+        # tile.
+        return _less_equal_tensor_native_byte(A, B, numel)
     if not _IS_FLAGTREE:
         os.environ["TRITONXPU_COMPARE_FUSION"] = "1"
     os.environ["TRITONXPU_FP16_FAST"] = "1"
@@ -173,6 +186,29 @@ def less_equal_tensor_native_masked_kernel(
     tid_c = tl.minimum(tid, numel - 1)
     r = (tl.load(x_ptr + tid_c) <= tl.load(y_ptr + tid_c)) & mask
     tl.store(out_ptr + tid, r.to(tl.int8), mask=mask)
+
+
+@triton.jit
+def less_equal_byte_native_kernel(out_ptr, x_ptr, y_ptr, numel, TILE: tl.constexpr):
+    # Byte (int8/uint8) compare widened to int32; one bool byte per element.
+    pid = tl.program_id(0)
+    tid = pid * TILE + tl.arange(0, TILE)
+    mask = tid < numel
+    tid_c = tl.minimum(tid, numel - 1)
+    lhs = tl.load(x_ptr + tid_c).to(tl.int32)
+    rhs = tl.load(y_ptr + tid_c).to(tl.int32)
+    res = (lhs <= rhs) & mask
+    tl.store(out_ptr + tid, res.to(tl.int8), mask=mask)
+
+
+def _less_equal_tensor_native_byte(A, B, numel):
+    out = torch.empty_like(A, dtype=torch.bool)
+    x = A.reshape(-1)
+    y = B.reshape(-1)
+    tile = _LESS_EQUAL_TENSOR_MASKED_TILE_MAX
+    grid = (math.ceil(numel / tile),)
+    less_equal_byte_native_kernel[grid](out, x, y, numel, TILE=tile, num_warps=4)
+    return out
 
 
 def _less_equal_tensor_native(A, B, numel, tile=_LESS_EQUAL_TENSOR_FAST_TILE):
@@ -297,6 +333,10 @@ def less_equal_func_scalar(x, y):
 
 def less_equal_scalar(A, B):
     logger.debug("GEMS_KUNLUNXIN LESS_EQUAL_SCALAR")
+    # A Python scalar is a wrapped number: convert it to the tensor dtype
+    # before comparing (ATen semantics, e.g. a uint8 tensor against -3
+    # compares against 253). The generic entry point already does this.
+    B = wrap_scalar_to_dtype(B, A.dtype)
     # Fast paths below (same two-stage recipe as the closed le_scalar family:
     # saturating fp32 store + vendor fp32->bool conversion, no i1 ever
     # materialized). Generic path otherwise, unchanged behavior.
