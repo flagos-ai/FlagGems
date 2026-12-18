@@ -49,6 +49,8 @@ _COPY_BLOCK = 16384
 # have power-of-two components, so 8192 keeps one to a few tiles per component
 # while staying inside the XPU timer limits.
 _SCATTER_BLOCK = 8192
+# Scalar-component kernel tile (each program writes up to this many 0-D views).
+_SCALAR_BLOCK = 1024
 # Below this many component metadata entries the packed-start table is built in
 # Python (about 2 us for a two-component table) instead of with a chain of
 # small tensor ops (about 20 us of dispatch overhead).
@@ -125,6 +127,28 @@ def _scatter_contig_kernel(
     m = jj < (end - start)
     v = tl.load(src_ptr + start + jj, mask=m, other=0)
     tl.store(dst_ptr + off + jj, v, mask=m)
+
+
+@triton.jit
+def _scalar_scatter_kernel(
+    src_ptr,
+    dst_ptr,
+    offsets_ptr,
+    count,
+    BLOCK: tl.constexpr,
+):
+    """Write packed scalar gradients ``src[c]`` to ``dst[offsets[c]]``.
+
+    0-D components (``D == 0``) have one element per component at the storage
+    offset of that component.  The single predicate drives both the load and
+    the store, as required by the XPU backend.
+    """
+    pid = tl.program_id(0)
+    c = pid * BLOCK + tl.arange(0, BLOCK)
+    m = c < count
+    off = tl.load(offsets_ptr + c, mask=m, other=0)
+    v = tl.load(src_ptr + c, mask=m, other=0)
+    tl.store(dst_ptr + off, v, mask=m)
 
 
 @triton.jit
@@ -282,19 +306,39 @@ def _nested_view_from_buffer_backward(
     C = int(nested_size.shape[0])
     D = int(nested_size.shape[1])
     total = int(grad_output.numel())
-    if C <= 0 or D <= 0 or total <= 0:
+    if C <= 0 or total <= 0:
         return torch.zeros(self_.shape, dtype=self_.dtype, device=self_.device)
     if not grad_output.is_contiguous():
         grad_output = grad_output.contiguous()
-
-    starts, numels, plan_total, all_contig, identity, sizes, strides, offs = _plan(
-        nested_size, nested_strides, offsets, D
-    )
 
     device = self_.device
     n = int(self_.numel())
     if n <= 0:
         return torch.zeros(self_.shape, dtype=self_.dtype, device=device)
+
+    # 0-D components: every component is a scalar view at offsets[c], so its
+    # single packed gradient element belongs directly at that offset.  This is
+    # a live layout, distinct from the empty (C == 0) input handled above.
+    if D == 0:
+        out = torch.zeros(self_.shape, dtype=self_.dtype, device=device)
+        dst = out.view(-1)
+        count = min(C, total)
+        offs_dev = _metadata_cpu(offsets).to(device, non_blocking=True)
+        grid = (max(1, triton.cdiv(count, _SCALAR_BLOCK)),)
+        _scalar_scatter_kernel[grid](
+            grad_output,
+            dst,
+            offs_dev,
+            count,
+            BLOCK=_SCALAR_BLOCK,
+            num_warps=4,
+        )
+        return out
+
+    starts, numels, plan_total, all_contig, identity, sizes, strides, offs = _plan(
+        nested_size, nested_strides, offsets, D
+    )
+
     idx64 = max(total, n) >= 2**31 - 1
 
     # Fully packed layout: the restore is one vector copy into the buffer; a

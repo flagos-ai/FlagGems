@@ -132,6 +132,44 @@ def test_nested_view_from_buffer_backward_empty(dtype):
 
 
 @pytest.mark.nested_view_from_buffer_backward
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_nested_view_from_buffer_backward_scalar_components(dtype):
+    # D == 0: components are 0-D scalar views into the buffer.  Each packed
+    # gradient element belongs at the component's storage offset, so a
+    # two-element buffer with offsets [0, 1] must restore [1, 1].
+    buffer = torch.zeros(2, dtype=dtype, device=flag_gems.device)
+    sizes = torch.empty((2, 0), dtype=torch.int64)
+    strides = torch.empty((2, 0), dtype=torch.int64)
+    offsets = torch.tensor([0, 1], dtype=torch.int64)
+    grad_output = torch.ones(2, dtype=dtype, device=flag_gems.device)
+
+    ref_grad, ref_buffer = _reference_operands(grad_output, buffer)
+    ref_out = _eager_reference(ref_grad, ref_buffer, sizes, strides, offsets)
+
+    ref_leaf = ref_buffer.detach().requires_grad_(True)
+    ref_nt = torch.ops.aten._nested_view_from_buffer.default(
+        ref_leaf, sizes, strides, offsets
+    )
+    ref_c0, ref_c1 = ref_nt.unbind()
+    (native_out,) = torch.autograd.grad(
+        ref_c0.sum() + ref_c1.sum(),
+        ref_leaf,
+        torch.ones((), dtype=dtype, device=ref_leaf.device),
+    )
+    utils.gems_assert_close(ref_out, native_out, dtype)
+
+    res_out = flag_gems._nested_view_from_buffer_backward(
+        grad_output, buffer, sizes, strides, offsets
+    )
+    assert res_out.shape == buffer.shape
+    assert res_out.dtype == dtype
+    assert res_out.device == buffer.device
+    utils.gems_assert_close(res_out, ref_out, dtype)
+    utils.gems_assert_close(res_out, native_out, dtype)
+    assert res_out.cpu().tolist() == [1.0, 1.0]
+
+
+@pytest.mark.nested_view_from_buffer_backward
 # float32 only: the autograd chain exercises metadata/autograd mechanics, not dtype
 # coverage, which the parametrized direct tests above already provide.
 @pytest.mark.parametrize("dtype", [torch.float32])
