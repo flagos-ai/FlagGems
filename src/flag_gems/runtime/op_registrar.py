@@ -153,7 +153,7 @@ class GeneralOpRegistrar:
         #
         # The dispatch key alone is ambiguous for naming purposes: several
         # overloads of one op (e.g. "_softmax" and "_softmax.out") share a
-        # dispatch-key prefix but are bound to distinct functions (softmax
+        # dispatch-key prefix but are bound to distinct functions (_softmax
         # vs. softmax_out). To avoid colliding those onto the same module
         # attribute, look the key up in the authoritative _FULL_CONFIG to
         # find its originally-bound function, and resolve by *that*

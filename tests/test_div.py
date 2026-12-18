@@ -157,15 +157,22 @@ DIV_MODE_FLOAT_CASES = (
 @pytest.mark.div_tensor_mode
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("rounding_mode,dtype", DIV_MODE_FLOAT_CASES)
-def test_div_tensor_mode_float(shape, rounding_mode, dtype):
+def test_div_tensor_mode_float(shape, rounding_mode, dtype, caplog):
     inp1 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     inp2 = _make_nonzero_float_tensor(shape, dtype)
     ref_inp1 = utils.to_reference(inp1, False)
     ref_inp2 = utils.to_reference(inp2, False)
 
     ref_out = utils.ref_div_rounding(ref_inp1, ref_inp2, rounding_mode)
-    res_out = flag_gems.div_mode(inp1, inp2, rounding_mode=rounding_mode)
+    with caplog.at_level(
+        "DEBUG", logger=utils.gems_log_logger(flag_gems.div_tensor_mode)
+    ):
+        res_out = flag_gems.div_tensor_mode(inp1, inp2, rounding_mode=rounding_mode)
 
+    assert (
+        f"{utils.gems_log_prefix(flag_gems.div_tensor_mode)} DIV_TENSOR_MODE"
+        in caplog.text
+    )
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
 
@@ -173,7 +180,7 @@ def test_div_tensor_mode_float(shape, rounding_mode, dtype):
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("rounding_mode", ["trunc", "floor"])
 @pytest.mark.parametrize("dtype", utils.INT_DTYPES)
-def test_div_tensor_mode_int(shape, rounding_mode, dtype):
+def test_div_tensor_mode_int(shape, rounding_mode, dtype, caplog):
     inp1 = torch.randint(-100, 100, shape, dtype=dtype, device="cpu").to(
         flag_gems.device
     )
@@ -182,8 +189,15 @@ def test_div_tensor_mode_int(shape, rounding_mode, dtype):
     ref_inp2 = utils.to_reference(inp2, False)
 
     ref_out = utils.ref_div_rounding(ref_inp1, ref_inp2, rounding_mode)
-    res_out = flag_gems.div_mode(inp1, inp2, rounding_mode=rounding_mode)
+    with caplog.at_level(
+        "DEBUG", logger=utils.gems_log_logger(flag_gems.div_tensor_mode)
+    ):
+        res_out = flag_gems.div_tensor_mode(inp1, inp2, rounding_mode=rounding_mode)
 
+    assert (
+        f"{utils.gems_log_prefix(flag_gems.div_tensor_mode)} DIV_TENSOR_MODE"
+        in caplog.text
+    )
     utils.gems_assert_equal(res_out, ref_out)
 
 
@@ -191,15 +205,22 @@ def test_div_tensor_mode_int(shape, rounding_mode, dtype):
 @pytest.mark.div_tensor_mode_
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("rounding_mode,dtype", DIV_MODE_FLOAT_CASES)
-def test_div_tensor_mode_float_(shape, rounding_mode, dtype):
+def test_div_tensor_mode_float_(shape, rounding_mode, dtype, caplog):
     inp1 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     inp2 = _make_nonzero_float_tensor(shape, dtype)
     ref_inp1 = utils.to_reference(inp1.clone(), False)
     ref_inp2 = utils.to_reference(inp2, False)
 
     ref_out = utils.ref_div_rounding(ref_inp1, ref_inp2, rounding_mode)
-    res_out = flag_gems.div_mode_(inp1, inp2, rounding_mode=rounding_mode)
+    with caplog.at_level(
+        "DEBUG", logger=utils.gems_log_logger(flag_gems.div_tensor_mode_)
+    ):
+        res_out = flag_gems.div_tensor_mode_(inp1, inp2, rounding_mode=rounding_mode)
 
+    assert (
+        f"{utils.gems_log_prefix(flag_gems.div_tensor_mode_)} DIV_TENSOR_MODE_"
+        in caplog.text
+    )
     assert res_out is inp1
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
@@ -208,7 +229,7 @@ def test_div_tensor_mode_float_(shape, rounding_mode, dtype):
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("rounding_mode", ["trunc", "floor"])
 @pytest.mark.parametrize("dtype", utils.INT_DTYPES)
-def test_div_tensor_mode_int_(shape, rounding_mode, dtype):
+def test_div_tensor_mode_int_(shape, rounding_mode, dtype, caplog):
     inp1 = torch.randint(-100, 100, shape, dtype=dtype, device="cpu").to(
         flag_gems.device
     )
@@ -217,8 +238,15 @@ def test_div_tensor_mode_int_(shape, rounding_mode, dtype):
     ref_inp2 = utils.to_reference(inp2, False)
 
     ref_out = utils.ref_div_rounding(ref_inp1, ref_inp2, rounding_mode)
-    res_out = flag_gems.div_mode_(inp1, inp2, rounding_mode=rounding_mode)
+    with caplog.at_level(
+        "DEBUG", logger=utils.gems_log_logger(flag_gems.div_tensor_mode_)
+    ):
+        res_out = flag_gems.div_tensor_mode_(inp1, inp2, rounding_mode=rounding_mode)
 
+    assert (
+        f"{utils.gems_log_prefix(flag_gems.div_tensor_mode_)} DIV_TENSOR_MODE_"
+        in caplog.text
+    )
     assert res_out is inp1
     utils.gems_assert_equal(res_out, ref_out)
 
@@ -227,14 +255,21 @@ def test_div_tensor_mode_int_(shape, rounding_mode, dtype):
 @pytest.mark.div_scalar_mode
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("rounding_mode,dtype", DIV_MODE_FLOAT_CASES)
-def test_div_scalar_mode_float(shape, rounding_mode, dtype):
+def test_div_scalar_mode_float(shape, rounding_mode, dtype, caplog):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     scalar = -2.5
     ref_inp = utils.to_reference(inp, False)
 
     ref_out = utils.ref_div_rounding(ref_inp, scalar, rounding_mode)
-    res_out = flag_gems.div_mode(inp, scalar, rounding_mode=rounding_mode)
+    with caplog.at_level(
+        "DEBUG", logger=utils.gems_log_logger(flag_gems.div_scalar_mode)
+    ):
+        res_out = flag_gems.div_scalar_mode(inp, scalar, rounding_mode=rounding_mode)
 
+    assert (
+        f"{utils.gems_log_prefix(flag_gems.div_scalar_mode)} DIV_SCALAR_MODE"
+        in caplog.text
+    )
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
 
@@ -242,7 +277,7 @@ def test_div_scalar_mode_float(shape, rounding_mode, dtype):
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("rounding_mode", ["trunc", "floor"])
 @pytest.mark.parametrize("dtype", utils.INT_DTYPES)
-def test_div_scalar_mode_int(shape, rounding_mode, dtype):
+def test_div_scalar_mode_int(shape, rounding_mode, dtype, caplog):
     inp = torch.randint(-100, 100, shape, dtype=dtype, device="cpu").to(
         flag_gems.device
     )
@@ -250,8 +285,15 @@ def test_div_scalar_mode_int(shape, rounding_mode, dtype):
     ref_inp = utils.to_reference(inp, False)
 
     ref_out = utils.ref_div_rounding(ref_inp, scalar, rounding_mode)
-    res_out = flag_gems.div_mode(inp, scalar, rounding_mode=rounding_mode)
+    with caplog.at_level(
+        "DEBUG", logger=utils.gems_log_logger(flag_gems.div_scalar_mode)
+    ):
+        res_out = flag_gems.div_scalar_mode(inp, scalar, rounding_mode=rounding_mode)
 
+    assert (
+        f"{utils.gems_log_prefix(flag_gems.div_scalar_mode)} DIV_SCALAR_MODE"
+        in caplog.text
+    )
     utils.gems_assert_equal(res_out, ref_out)
 
 
@@ -259,14 +301,21 @@ def test_div_scalar_mode_int(shape, rounding_mode, dtype):
 @pytest.mark.div_scalar_mode_
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("rounding_mode,dtype", DIV_MODE_FLOAT_CASES)
-def test_div_scalar_mode_float_(shape, rounding_mode, dtype):
+def test_div_scalar_mode_float_(shape, rounding_mode, dtype, caplog):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     scalar = -2.5
     ref_inp = utils.to_reference(inp.clone(), False)
 
     ref_out = utils.ref_div_rounding(ref_inp, scalar, rounding_mode)
-    res_out = flag_gems.div_mode_(inp, scalar, rounding_mode=rounding_mode)
+    with caplog.at_level(
+        "DEBUG", logger=utils.gems_log_logger(flag_gems.div_scalar_mode_)
+    ):
+        res_out = flag_gems.div_scalar_mode_(inp, scalar, rounding_mode=rounding_mode)
 
+    assert (
+        f"{utils.gems_log_prefix(flag_gems.div_scalar_mode_)} DIV_SCALAR_MODE_"
+        in caplog.text
+    )
     assert res_out is inp
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
@@ -275,7 +324,7 @@ def test_div_scalar_mode_float_(shape, rounding_mode, dtype):
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("rounding_mode", ["trunc", "floor"])
 @pytest.mark.parametrize("dtype", utils.INT_DTYPES)
-def test_div_scalar_mode_int_(shape, rounding_mode, dtype):
+def test_div_scalar_mode_int_(shape, rounding_mode, dtype, caplog):
     inp = torch.randint(-100, 100, shape, dtype=dtype, device="cpu").to(
         flag_gems.device
     )
@@ -283,8 +332,15 @@ def test_div_scalar_mode_int_(shape, rounding_mode, dtype):
     ref_inp = utils.to_reference(inp.clone(), False)
 
     ref_out = utils.ref_div_rounding(ref_inp, scalar, rounding_mode)
-    res_out = flag_gems.div_mode_(inp, scalar, rounding_mode=rounding_mode)
+    with caplog.at_level(
+        "DEBUG", logger=utils.gems_log_logger(flag_gems.div_scalar_mode_)
+    ):
+        res_out = flag_gems.div_scalar_mode_(inp, scalar, rounding_mode=rounding_mode)
 
+    assert (
+        f"{utils.gems_log_prefix(flag_gems.div_scalar_mode_)} DIV_SCALAR_MODE_"
+        in caplog.text
+    )
     assert res_out is inp
     utils.gems_assert_equal(res_out, ref_out)
 
