@@ -33,13 +33,32 @@ class ReshapeFromTensorBenchmark(base.Benchmark):
             (1048576, True),
         ]
 
+    def _inputs(self, size, transpose, dtype):
+        inp = torch.randn((size // 16, 16), dtype=dtype, device=self.device)
+        if transpose:
+            inp = inp.t()
+        shape = torch.tensor([size], dtype=torch.int64)
+        return inp, shape
+
+    def get_case_iter(self, dtype):
+        for ordinal, (size, transpose) in enumerate(self.shapes):
+            yield self._case_from_plan(
+                dtype,
+                ordinal,
+                base.BenchmarkCasePlan(
+                    shape={"input": [size // 16, 16], "transpose": transpose},
+                    params={"transpose": transpose},
+                    builder_args=(size, transpose),
+                ),
+            )
+
+    def build_inputs(self, case):
+        size, transpose = case.builder_args[0].builder_args
+        return self._inputs(size, transpose, case.dtype)
+
     def get_input_iter(self, dtype):
         for size, transpose in self.shapes:
-            inp = torch.randn((size // 16, 16), dtype=dtype, device=self.device)
-            if transpose:
-                inp = inp.t()
-            shape = torch.tensor([size], dtype=torch.int64)
-            yield inp, shape
+            yield self._inputs(size, transpose, dtype)
 
 
 @pytest.mark.reshape_from_tensor
