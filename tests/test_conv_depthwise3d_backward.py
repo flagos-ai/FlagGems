@@ -48,6 +48,8 @@ DEPTHWISE3D_BACKWARD_CASES = [
 # Multi-channel cases. ATen's depthwise backward rejects ``C > 1``, so these
 # are validated against ``conv3d(groups=C)``.
 MULTI_CHANNEL_CASES = [
+    # N * C = 65,536 exceeds CUDA's grid.z limit for the input gradient.
+    ((256, 256, 1, 1, 1), (256, 1, 1, 1, 1), (1, 1, 1), (0, 0, 0), (1, 1, 1)),
     ((2, 2, 6, 6, 6), (2, 1, 3, 3, 3), (1, 1, 1), (1, 1, 1), (1, 1, 1)),
     ((2, 3, 5, 9, 7), (3, 1, 3, 2, 3), (2, 1, 1), (0, 1, 1), (1, 2, 1)),
     ((1, 4, 7, 5, 6), (4, 1, 2, 2, 2), (1, 2, 1), (1, 0, 0), (1, 1, 2)),

@@ -111,16 +111,15 @@ def _dw3d_gi_kernel(
 ):
     """``grad_input``: one program covers a ``(ROWS, BW)`` tile of an input plane.
 
-    Program ``(hwb, d, nc)`` decodes ``nc`` into ``(n, c)`` and ``hwb`` into a
-    column block plus the row block(s) it carries (``RROW`` row blocks per
-    program, so a wide plane does not need a third grid axis). The channel
-    index scales the grad_output / weight / grad_input addresses, so every
-    channel writes to and reads from its own storage instead of aliasing
-    channel 0.
+    Flatten (batch, channel, depth, tile) onto grid.x so neither N * C
+    nor the input depth is constrained by CUDA's grid.y/grid.z limit.
     """
-    hwb = tl.program_id(0)
-    d = tl.program_id(1)
-    nc = tl.program_id(2)
+    pid = tl.program_id(0)
+    tiles_per_plane = tl.cdiv(iH, ROWS) * NCB
+    plane = pid // tiles_per_plane
+    hwb = pid % tiles_per_plane
+    nc = plane // iD
+    d = plane % iD
     n = nc // NC
     c = nc - n * NC
     hb = hwb // NCB
@@ -548,11 +547,7 @@ def conv_depthwise3d_backward(
     BW = min(iW_pow2, _MAX_TILE_ELEMS)
     NCB = triton.cdiv(iW_pow2, BW)
     _dw3d_gi_autotuned[
-        lambda meta: (
-            triton.cdiv(iH, meta["ROWS"]) * NCB,
-            iD,
-            N * n_c,
-        )
+        lambda meta: (N * n_c * iD * triton.cdiv(iH, meta["ROWS"]) * NCB,)
     ](
         go,
         w,
