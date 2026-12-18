@@ -35,6 +35,9 @@ import triton.language as tl
 from flag_gems.ops.convolution_overrideable import (
     convolution_overrideable as default_convolution_overrideable,
 )
+from flag_gems.ops.convolution_overrideable import (
+    convolution_overrideable_out as default_convolution_overrideable_out,
+)
 from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(
@@ -731,6 +734,51 @@ def convolution_overrideable(
             output_padding,
             groups,
             out,
+        )
+
+    with torch_device_fn.device(input.device):
+        return _launch_conv_overrideable(
+            input,
+            weight,
+            bias,
+            stride,
+            padding,
+            dilation,
+            transposed,
+            output_padding,
+            groups,
+            out,
+        )
+
+
+def convolution_overrideable_out(
+    input,
+    weight,
+    bias,
+    stride,
+    padding,
+    dilation,
+    transposed,
+    output_padding,
+    groups,
+    *,
+    out,
+):
+    """Out variant mirroring ``aten::convolution_overrideable.out``."""
+    logger.debug("GEMS_MTHREADS CONVOLUTION_OVERRIDEABLE_OUT")
+
+    if not _use_triton_kernel(input) or not _use_triton_kernel(weight):
+        return default_convolution_overrideable_out(
+            input,
+            weight,
+            bias,
+            stride,
+            padding,
+            dilation,
+            transposed,
+            output_padding,
+            groups,
+            out=out,
         )
 
     with torch_device_fn.device(input.device):
