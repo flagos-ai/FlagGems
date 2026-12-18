@@ -368,11 +368,16 @@ def _tle_long_sort():
 
 
 def sort(inp, dim=-1, descending=False):
-    return sort_stable(inp, stable=False, dim=dim, descending=descending)
+    logger.debug("GEMS_ASCEND SORT")
+    return _sort_impl(inp, dim, descending)
 
 
 def sort_stable(inp, *, stable, dim=-1, descending=False):
-    logger.debug("GEMS_ASCEND SORT")
+    logger.debug("GEMS_ASCEND SORT_STABLE")
+    return _sort_impl(inp, dim, descending)
+
+
+def _sort_impl(inp, dim, descending):
     rank = inp.ndim
     if dim < -max(rank, 1) or dim >= max(rank, 1):
         raise IndexError("Dimension out of range")
