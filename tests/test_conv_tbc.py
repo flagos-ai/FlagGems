@@ -69,3 +69,36 @@ def test_conv_tbc_out(shape, dtype):
     if dtype == torch.bfloat16:
         reduce_dim = Cin * kW * 20
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=reduce_dim)
+
+
+@pytest.mark.conv_tbc_out
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_conv_tbc_out_non_contiguous(dtype):
+    T, B, Cin, Cout, kW, pad = 7, 3, 8, 8, 4, 1
+    inp = torch.randn((T, B, Cin), dtype=dtype, device=flag_gems.device)
+    weight = torch.randn((kW, Cin, Cout), dtype=dtype, device=flag_gems.device)
+    bias = torch.randn((Cout,), dtype=dtype, device=flag_gems.device)
+    Tout = T + 2 * pad - kW + 1
+
+    ref_inp = utils.to_reference(inp, True)
+    ref_weight = utils.to_reference(weight, True)
+    ref_bias = utils.to_reference(bias, True)
+    ref_out = torch.conv_tbc(ref_inp, ref_weight, ref_bias, pad)
+
+    # out is every second channel of a larger buffer; the skipped channels must
+    # keep their original values.
+    out_buf = torch.full(
+        (Tout, B, Cout * 2), -7.0, dtype=dtype, device=flag_gems.device
+    )
+    out_view = out_buf[:, :, ::2]
+    res_out = flag_gems.conv_tbc_out(inp, weight, bias, pad, out=out_view)
+
+    assert res_out is out_view
+    reduce_dim = Cin * kW * 10
+    if dtype == torch.bfloat16:
+        reduce_dim = Cin * kW * 20
+    utils.gems_assert_close(out_view, ref_out, dtype, reduce_dim=reduce_dim)
+    utils.gems_assert_equal(
+        out_buf[:, :, 1::2],
+        torch.full_like(out_buf[:, :, 1::2], -7.0),
+    )

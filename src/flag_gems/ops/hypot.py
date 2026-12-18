@@ -196,5 +196,12 @@ def hypot_out(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor):
     x = a.expand(target_shape).contiguous()
     y = b.expand(target_shape).contiguous()
 
-    _launch_hypot_kernel(x, y, out)
+    if out.is_contiguous():
+        _launch_hypot_kernel(x, y, out)
+    else:
+        # Linear offsets cannot address a strided out; compute into a
+        # contiguous scratch buffer and copy the result into out's layout.
+        tmp = torch.empty(target_shape, dtype=out.dtype, device=out.device)
+        _launch_hypot_kernel(x, y, tmp)
+        out.copy_(tmp)
     return out

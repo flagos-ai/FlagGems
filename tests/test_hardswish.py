@@ -87,3 +87,24 @@ def test_hardswish_special_values(dtype):
     res_out = flag_gems.hardswish(inp)
 
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+
+
+@pytest.mark.hardswish_out
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_hardswish_out_non_contiguous(dtype):
+    inp = torch.randn((4, 8), dtype=dtype, device=flag_gems.device) * 3.0
+    ref_inp = utils.to_reference(inp, True)
+    ref_out = torch.nn.functional.hardswish(ref_inp)
+
+    # out is every second column of a larger buffer; the skipped columns must
+    # keep their original values.
+    out_buf = torch.full((4, 16), -7.0, dtype=dtype, device=flag_gems.device)
+    out_view = out_buf[:, ::2]
+    res_out = flag_gems.hardswish_out(inp, out=out_view)
+
+    assert res_out is out_view
+    utils.gems_assert_close(out_view, ref_out, dtype)
+    utils.gems_assert_equal(
+        out_buf[:, 1::2],
+        torch.full_like(out_buf[:, 1::2], -7.0),
+    )

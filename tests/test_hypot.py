@@ -51,3 +51,26 @@ def test_hypot_out(shape, dtype):
     res_out = flag_gems.hypot_out(inp1, inp2, out=res_out_buf)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.hypot_out
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_hypot_out_non_contiguous(dtype):
+    inp1 = torch.randn((4, 8), dtype=dtype, device=flag_gems.device)
+    inp2 = torch.randn((4, 8), dtype=dtype, device=flag_gems.device)
+    ref_inp1 = utils.to_reference(inp1, True)
+    ref_inp2 = utils.to_reference(inp2, True)
+    ref_out = torch.hypot(ref_inp1, ref_inp2)
+
+    # out is every second column of a larger buffer; the skipped columns must
+    # keep their original values.
+    out_buf = torch.full((4, 16), -7.0, dtype=dtype, device=flag_gems.device)
+    out_view = out_buf[:, ::2]
+    res_out = flag_gems.hypot_out(inp1, inp2, out=out_view)
+
+    assert res_out is out_view
+    utils.gems_assert_close(out_view, ref_out, dtype)
+    utils.gems_assert_equal(
+        out_buf[:, 1::2],
+        torch.full_like(out_buf[:, 1::2], -7.0),
+    )

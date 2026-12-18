@@ -60,5 +60,12 @@ def hardswish_out(x: torch.Tensor, out: torch.Tensor):
     n_elements = out.numel()
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
     with torch_device_fn.device(x_contig.device):
-        hardswish_kernel[grid](x_contig, out, n_elements, BLOCK_SIZE=1024)
+        if out.is_contiguous():
+            hardswish_kernel[grid](x_contig, out, n_elements, BLOCK_SIZE=1024)
+        else:
+            # Linear offsets cannot address a strided out; compute into a
+            # contiguous scratch buffer and copy the result into out's layout.
+            tmp = torch.empty(x_contig.shape, dtype=out.dtype, device=out.device)
+            hardswish_kernel[grid](x_contig, tmp, n_elements, BLOCK_SIZE=1024)
+            out.copy_(tmp)
     return out
