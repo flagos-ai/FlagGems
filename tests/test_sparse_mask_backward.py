@@ -49,6 +49,7 @@ def test_sparse_mask_backward(dtype):
 
 
 @pytest.mark.sparse_mask_backward
+@_SKIP_FP64
 def test_sparse_mask_backward_non_contiguous(dtype=torch.float64):
     # Non-contiguous (transposed) dense input must produce the same gradients
     # as its contiguous counterpart.
@@ -56,7 +57,7 @@ def test_sparse_mask_backward_non_contiguous(dtype=torch.float64):
     inp_nc = inp.t().requires_grad_()  # (4, 4) non-contiguous
     mask = torch.eye(4, dtype=dtype, device=flag_gems.device).to_sparse()
 
-    ref_inp = utils.to_reference(inp_nc, True)
+    ref_inp = utils.to_reference(inp_nc, True).contiguous()
     ref_mask = utils.to_reference(mask, True)
     ref_out = torch.ops.aten.sparse_mask(ref_inp, ref_mask)
     res_out = flag_gems.sparse_mask(inp_nc, mask)
@@ -104,10 +105,9 @@ def test_sparse_mask_backward_uncoalesced_sparse_self(monkeypatch):
     mask = torch.sparse_coo_tensor(
         indices, torch.zeros(indices.shape[1], device=device), (2, 3)
     )
-    ref_inp = torch.sparse_coo_tensor(
-        indices, inp._values().detach().clone(), inp.shape
-    ).requires_grad_()
-    ref = torch.ops.aten.sparse_mask(ref_inp, mask)
+    ref_inp = utils.to_reference(inp.detach()).clone().requires_grad_()
+    assert not ref_inp.is_coalesced()
+    ref = torch.ops.aten.sparse_mask(ref_inp, utils.to_reference(mask))
     lib = torch.library.Library("aten", "IMPL")
     try:
         flag_gems.only_enable(lib=lib, include=["sparse_mask"])
@@ -115,11 +115,12 @@ def test_sparse_mask_backward_uncoalesced_sparse_self(monkeypatch):
     finally:
         lib._destroy()
     assert calls, "torch API did not enter the sparse-self FlagGems function"
-    torch.testing.assert_close(result.to_dense(), ref.to_dense())
+    utils.gems_assert_close(result.to_dense(), ref.to_dense(), inp.dtype)
     grad = torch.randn(2, 3, device=device)
+    ref_grad = utils.to_reference(grad)
     actual = torch.autograd.grad(result.to_dense(), inp, grad)[0]
-    expected = torch.autograd.grad(ref.to_dense(), ref_inp, grad)[0]
-    utils.gems_assert_close(actual.to_dense(), expected.to_dense(), torch.float32)
+    expected = torch.autograd.grad(ref.to_dense(), ref_inp, ref_grad)[0]
+    utils.gems_assert_close(actual.to_dense(), expected.to_dense(), inp.dtype)
 
 
 @pytest.mark.sparse_mask_backward
@@ -154,17 +155,19 @@ def test_sparse_mask_dispatch_gradient(monkeypatch, sparse_self, duplicate, empt
     mask = torch.sparse_coo_tensor(
         indices, torch.zeros(indices.shape[1], device=device), (2, 3)
     )
-    ref_values = values.detach().clone().requires_grad_()
-    ref_inp = (
-        torch.sparse_coo_tensor(inp._indices(), ref_values, inp.shape)
-        if sparse_self
-        else inp.detach().clone().requires_grad_()
-    )
-    ref = ref_inp.sparse_mask(mask)
-    grad = torch.randn(2, 3, device=device)
     target = values if sparse_self else inp
-    ref_target = ref_values if sparse_self else ref_inp
-    expected = torch.autograd.grad(ref.to_dense(), ref_target, grad)[0]
+    ref_target = utils.to_reference(target.detach()).clone().requires_grad_()
+    ref_inp = (
+        torch.sparse_coo_tensor(
+            utils.to_reference(inp._indices()), ref_target, inp.shape
+        )
+        if sparse_self
+        else ref_target
+    )
+    ref = ref_inp.sparse_mask(utils.to_reference(mask))
+    grad = torch.randn(2, 3, device=device)
+    ref_grad = utils.to_reference(grad)
+    expected = torch.autograd.grad(ref.to_dense(), ref_target, ref_grad)[0]
     lib = torch.library.Library("aten", "IMPL")
     try:
         flag_gems.only_enable(lib=lib, include=["sparse_mask"])
@@ -174,5 +177,5 @@ def test_sparse_mask_dispatch_gradient(monkeypatch, sparse_self, duplicate, empt
     assert calls, "torch API did not enter the FlagGems autograd function"
     assert result.requires_grad
     actual = torch.autograd.grad(result.to_dense(), target, grad)[0]
-    utils.gems_assert_close(result.to_dense(), ref.to_dense(), torch.float32)
-    utils.gems_assert_close(actual.to_dense(), expected.to_dense(), torch.float32)
+    utils.gems_assert_close(result.to_dense(), ref.to_dense(), inp.dtype)
+    utils.gems_assert_close(actual, expected, target.dtype)
