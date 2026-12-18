@@ -38,13 +38,20 @@ _BENCH_DTYPES = [
 ]
 
 
+class _CloneBackwardBenchmark(base.UnaryPointwiseBenchmark):
+    # torch.clone's CopyBackwards is a pass-through with no device work, so the
+    # baseline never launches a kernel; --kernel-check must verify the FlagGems
+    # candidate instead.
+    cpu_only_baseline = True
+
+
 @pytest.mark.clone_backward
 def test_clone_backward():
     # ``is_backward=True`` makes the harness time
     # ``torch.autograd.grad(out, xs, dout)`` on the forward graph, so the
     # reference (torch.clone's CopyBackwards) and the candidate
     # (flag_gems.clone's _CloneFunction) each exercise their own backward.
-    bench = base.UnaryPointwiseBenchmark(
+    bench = _CloneBackwardBenchmark(
         op_name="clone",
         torch_op=torch.clone,
         dtypes=_BENCH_DTYPES,
