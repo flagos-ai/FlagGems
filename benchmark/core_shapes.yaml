@@ -12,6 +12,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+asinh_backward:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: input shape
+
+asinh_backward_:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: backward input shape
+
 single_dim_shapes: &single_dim_shapes
   shapes:
     - [64]
@@ -132,6 +154,18 @@ exponential:
     - [1073741824]
   shape_desc: "input shape"
 
+cholesky_inverse_backward:
+  shapes:
+  - - 1
+    - 4
+  - - 2
+    - 16
+  - - 4
+    - 32
+  - - 2
+    - 64
+  shape_desc: backward input shape
+
 svd:
   shapes:
     - [4096, 2, 2]
@@ -146,6 +180,17 @@ svd:
     - [17, 17]
     - [256, 256]
   shape_desc: "(*B), M, N"
+
+bernoulli_backward:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: backward input shape
 
 linalg_qr:
   shapes:
@@ -461,6 +506,17 @@ softmax_backward_data:
     - [64, 512, 512]
     - [1024, 1024, 1024]
 
+nan_to_num_backward:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: Frozen backward30 pointwise input shape
+
 smooth_l1_loss:
   shapes:
     - [262144]
@@ -656,6 +712,17 @@ ForeachUnaryListLengthBenchmark:
     - [65536]
   shape_desc: "N (per tensor, list of 1/16/128)"
 
+ne_backward_:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: Frozen backward30 pointwise input shape
+
 IntMMBenchmark:
   shapes:
     - [32, 256, 256]
@@ -671,6 +738,14 @@ BlasBenchmark:
     - [16, 2048, 2048, 2048]
     - [16, 4096, 4096, 4096]
   shape_desc: "B, M, N, K"   # shapes are defined as (B, M, N, K)
+
+addcdiv_backward:
+  # Three sizes expose launch-bound, mid-sized and bandwidth-bound backward paths.
+  shapes:
+    - [4096]
+    - [1048576]
+    - [16777216]
+  shape_desc: "N"
 
 addcmul_backward:
   # Three sizes expose launch-bound, mid-sized and bandwidth-bound backward paths.
@@ -796,6 +871,26 @@ grouped_mm:
     - [64, 2048, 128]
   shape_desc: "Groups, N, K"   # shapes are defined as (Groups, N, K)
 
+nll_loss2d_forward_backward:
+  shapes:
+  - - 2
+    - 7
+    - 3
+    - 5
+  - - 4
+    - 16
+    - 16
+    - 16
+  - - 8
+    - 64
+    - 32
+    - 32
+  - - 8
+    - 128
+    - 64
+    - 64
+  shape_desc: Frozen backward30 nll2d input shape
+
 grouped_mm_backward:
   shapes:
     - [16, 512, 2048]
@@ -832,6 +927,17 @@ sparse_mm_reduce_impl_backward:
     - [2, 4096, 1024, 4096]
     - [8, 4096, 256, 4096]
   shape_desc: "B, M, N, K"   # shapes are defined as (B, M, N, K); B is ignored
+
+normal_backward_:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: Frozen backward30 pointwise input shape
 
 sparse_addmm:
   shapes:
@@ -925,6 +1031,17 @@ mm_self_transpose:
     - [8192, 2048]
     - [10240, 4096]
   shape_desc: "M, K"
+
+polar_backward:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: Frozen backward30 pointwise input shape
 
 # NORM shapes can be either 3D or 4D:
 # - 3D shapes are represented as [batch_size, channels, hidden_size]
@@ -1154,6 +1271,18 @@ log_softmax:
     - [64, 64]
     - [256, 256]
     - [1024, 1024]
+
+unsafe_masked_index_backward:
+  shapes:
+  - - 4
+    - 16
+  - - 16
+    - 32
+  - - 64
+    - 64
+  - - 128
+    - 128
+  shape_desc: Fixed accepted backward input shape
 
 GenericBenchmarkExcluse1D:
   shapes:
@@ -1730,6 +1859,15 @@ pixel_unshuffle:
     - [4, 16, 64, 48, 4]
   shape_desc: "N, C, H, W, downscale_factor"
 
+trilinear_backward:
+  shapes:
+    - [2, 32]
+    - [32, 32]
+    - [256, 256]
+    - [1024, 1024]
+    - [64, 64, 256]
+  shape_desc: "M, N, K"
+
 repeat:
   shapes:
     - [536870912]  # 2^29, repeat [2] -> 2^30 < 2^31
@@ -1747,6 +1885,15 @@ topk_w8a16:
     - [32, 8192, 64]
     - [16, 16384, 128]
     - [8, 32768, 256]
+  shape_desc: "M, N, K"
+
+to_copy_backward:
+  shapes:
+    - [64]
+    - [1024]
+    - [65536]
+    - [1024, 1024]
+    - [64, 64, 256]
   shape_desc: "M, N, K"
 
 tile:
@@ -1945,6 +2092,14 @@ addmm:
   shape_desc: B, M, N, K
   accuracy_shapes: *id002
   quick_shapes: *id003
+addmv_backward:
+  # Aligned, rectangular and tail tiles cover both fused backward regions.
+  shapes:
+  - [64, 64]
+  - [65, 129]
+  - [256, 192]
+  - [1024, 1024]
+  shape_desc: M, N
 addr_backward:
   # Aligned, rectangular and tail tiles cover all three fused gradient regions.
   shapes:
@@ -2008,6 +2163,13 @@ mv:
   - [1, 2048]
   - [64, 4096]
   - [127, 2047]
+mv_backward:
+  shapes:
+  - [1, 2048]
+  - [16, 2048]
+  - [64, 2048]
+  - [127, 2047]
+  shape_desc: N, K
 router_gemm:
   shapes:
   - [1, 1, 64, 4096]
@@ -2159,6 +2321,22 @@ atanh_backward_:
   - - 4096
     - 4096
   shape_desc: backward input shape
+
+ormqr_backward:
+  shapes:
+  - - 8
+    - 4
+    - 3
+  - - 32
+    - 16
+    - 16
+  - - 64
+    - 32
+    - 32
+  - - 128
+    - 64
+    - 64
+  shape_desc: Frozen backward30 ormqr input shape
 
 norm_backward:
   shapes:
