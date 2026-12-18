@@ -173,8 +173,39 @@ _TRUE_DIV_FLAT_DTYPES = (torch.float16, torch.bfloat16)
 _TRUNC_FLAT_DTYPES = (torch.float16, torch.float32, torch.bfloat16)
 
 
+def _is_fp8(value):
+    return (
+        isinstance(value, torch.Tensor)
+        and value.dtype.is_floating_point
+        and value.dtype.itemsize == 1
+    )
+
+
+def _promote_int_tensor_scalar(A, B):
+    # gcu400 Triton rejects `/` on integer operands of differing signedness;
+    # ATen promotes int tensor/scalar division to fp32.
+    if (
+        isinstance(A, torch.Tensor)
+        and not A.is_floating_point()
+        and not A.is_complex()
+        and isinstance(B, (bool, int, float))
+    ):
+        return A.to(torch.float32), float(B)
+    return A, B
+
+
 def true_divide(A, B):
     logger.debug("GEMS_ENFLAME_GCU400 TRUE_DIVIDE")
+    # gcu400 has no linkable fp8 division builtin; fp32 upcast matches ATen.
+    if _is_fp8(A):
+        A = A.to(torch.float32)
+    if _is_fp8(B):
+        B = B.to(torch.float32)
+    # gcu400: pointwise_dynamic's block_ptr store mis-addresses non-dense stride orders.
+    if isinstance(A, torch.Tensor) and not A.is_contiguous():
+        A = A.contiguous()
+    if isinstance(B, torch.Tensor) and not B.is_contiguous():
+        B = B.contiguous()
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
         flat = _try_flat_tensor(
             A,
@@ -188,6 +219,7 @@ def true_divide(A, B):
             return flat
         return true_div_func(A, B)
     elif isinstance(A, torch.Tensor):
+        A, B = _promote_int_tensor_scalar(A, B)
         return true_div_func_tensor_scalar(A, B)
     elif isinstance(B, torch.Tensor):
         return true_div_func_scalar_tensor(A, B)
@@ -198,6 +230,10 @@ def true_divide(A, B):
 
 def true_divide_(A, B):
     logger.debug("GEMS_ENFLAME_GCU400 TRUE_DIVIDE_")
+    if isinstance(A, torch.Tensor) and not A.is_contiguous():
+        # gcu400: non-dense destination stores are corrupted by the block_ptr path.
+        A.copy_(true_divide(A, B))
+        return A
     if isinstance(B, torch.Tensor):
         flat = _try_flat_tensor(
             A,
@@ -211,6 +247,7 @@ def true_divide_(A, B):
             return flat
         return true_div_func(A, B, out0=A)
     else:
+        A, B = _promote_int_tensor_scalar(A, B)
         return true_div_func_tensor_scalar(A, B, out0=A)
 
 

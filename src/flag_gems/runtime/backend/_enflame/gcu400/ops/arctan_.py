@@ -162,7 +162,7 @@ def _launch(inp, out):
             inp,
             out,
             N,
-            SEL16=inp.element_size() <= 2,
+            SEL16=out.element_size() <= 2,
             POLY=_choose_poly(inp.dtype),
             BLOCK=BLOCK,
             EVEN=N % BLOCK == 0,
@@ -173,7 +173,9 @@ def _launch(inp, out):
 
 def _arctan(A):
     inp = A if A.is_contiguous() else A.contiguous()
-    return _launch(inp, torch.empty_like(inp))
+    out_dtype = A.dtype if A.dtype.is_floating_point else torch.float32
+    out = torch.empty(A.shape, dtype=out_dtype, device=A.device)
+    return _launch(inp, out)
 
 
 def arctan(A):
@@ -183,6 +185,10 @@ def arctan(A):
 
 def arctan_(A):
     logger.debug("GEMS_ENFLAME_GCU400 ARCTAN_")
+    if not A.dtype.is_floating_point:
+        raise RuntimeError(
+            "result type Float can't be cast to the desired output type " f"{A.dtype}"
+        )
     if not A.is_contiguous():
         A.copy_(_arctan(A))
         return A

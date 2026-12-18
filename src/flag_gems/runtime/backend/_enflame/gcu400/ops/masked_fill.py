@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import math
 
 import torch
 import triton
@@ -37,6 +38,23 @@ MIN_BLOCK = 1024
 # No device guard is needed in a single-card environment (each device-context switch costs ~3us, one of the main
 # overheads for small tensors).
 _NEED_DEVICE_GUARD = runtime_device.device_count > 1
+
+# fp64/complex have no GCU400 Triton pointer lanes; those dtypes route to the narrowed path.
+_FLAT_SAFE_DTYPES = (
+    torch.float16,
+    torch.bfloat16,
+    torch.float32,
+    torch.int8,
+    torch.int16,
+    torch.int32,
+    torch.int64,
+    torch.uint8,
+    torch.bool,
+)
+_WIDE_TO_NARROW = {
+    torch.float64: torch.float32,
+    torch.complex128: torch.complex64,
+}
 
 
 @libentry()
@@ -88,78 +106,157 @@ def _launch_flat(inp, mask, out, value):
         )
 
 
-def _can_use_flat_path(inp, mask):
-    """Fast-path condition: mask matches inp in shape (no broadcast) and both are contiguous."""
+def _can_use_flat_path(inp, mask, value):
+    """Flat path needs a scalar fill, same-shape contiguous mask, and a flat-safe dtype."""
     return (
-        mask.dtype == torch.bool
+        type(value) in (int, float, bool)
+        and mask.dtype == torch.bool
         and mask.shape == inp.shape
         and inp.numel() > 0
         and inp.is_contiguous()
         and mask.is_contiguous()
+        and inp.dtype in _FLAT_SAFE_DTYPES
+        and not inp.is_conj()
+        and not inp.is_neg()
     )
 
 
-def _as_python_value(value):
-    assert (
-        (torch.is_tensor(value) and value.ndim == 0)
-        or isinstance(value, int)
-        or isinstance(value, float)
-    ), "masked_fill_ only supports a 0-dimensional value tensor"
-    if torch.is_tensor(value):
-        # Value can be a tensor or a scalar
-        value = value.item()
-    return value
+def _scalar_payload(value, dtype):
+    if not isinstance(value, (bool, int, float, complex)):
+        raise TypeError("masked_fill requires a scalar or a scalar tensor")
+    if dtype == torch.bool:
+        return bool(value), False
+    if isinstance(value, complex):
+        if value.imag != 0:
+            raise RuntimeError("a complex value cannot fill a real tensor")
+        value = value.real
+    if not dtype.is_floating_point:
+        info = torch.iinfo(dtype)
+        if isinstance(value, float) and not math.isfinite(value):
+            raise RuntimeError(f"value cannot be converted to {dtype} without overflow")
+        minimum = (
+            -info.max if dtype == torch.uint8 and isinstance(value, int) else info.min
+        )
+        if value < minimum or value > info.max:
+            raise RuntimeError(f"value cannot be converted to {dtype} without overflow")
+        return (int(value) % 256 if dtype == torch.uint8 else int(value)), False
+    if math.isfinite(value) and abs(value) > torch.finfo(dtype).max:
+        raise RuntimeError(f"value cannot be converted to {dtype} without overflow")
+    return value, False
+
+
+def _physical_view(tensor):
+    conjugate, negative = tensor.is_conj(), tensor.is_neg()
+    if conjugate or negative:
+        tensor = tensor.as_strided(
+            tensor.shape, tensor.stride(), tensor.storage_offset()
+        )
+        torch._C._set_conj(tensor, False)
+        torch._C._set_neg(tensor, False)
+    return tensor, conjugate, negative
+
+
+def _logical_scalar(value):
+    """GCU400 item() ignores lazy conj/neg, so apply flags after clearing them on a view."""
+    physical, conjugate, negative = _physical_view(value)
+    scalar = physical.item()
+    if isinstance(scalar, complex):
+        if conjugate:
+            scalar = scalar.conjugate()
+        if negative:
+            scalar = -scalar
+    elif negative:
+        scalar = -scalar
+    return scalar
 
 
 @pointwise_dynamic(is_tensor=[True, True, False], promotion_methods=[(0, "NO_OPMATH")])
 @triton.jit
 def masked_fill_kernel(inp, expand_mask, value):
-    inp = tl.where(expand_mask == 1, value, inp)
-    return inp
+    return tl.where(expand_mask == 1, value.to(inp.dtype), inp)
+
+
+def _masked_fill_complex(inp, mask, value, *, out=None):
+    shape = torch.broadcast_shapes(inp.shape, mask.shape)
+    if out is None:
+        out = torch.empty(shape, dtype=inp.dtype, device=inp.device)
+        out_phys = out
+        out_conj, out_neg = inp.is_conj(), inp.is_neg()
+        mirror_flags = True
+    else:
+        out_phys, out_conj, out_neg = _physical_view(out)
+        mirror_flags = False
+    inp_phys, _, _ = _physical_view(inp)
+    value = complex(value)
+    if out_conj:
+        value = value.conjugate()
+    if out_neg:
+        value = -value
+    real_dtype = torch.float32 if inp.dtype == torch.complex64 else torch.float64
+    payload_real, _ = _scalar_payload(value.real, real_dtype)
+    payload_imag, _ = _scalar_payload(value.imag, real_dtype)
+    real_in = torch.view_as_real(inp_phys)
+    real_out = torch.view_as_real(out_phys)
+    masked_fill_kernel(real_in[..., 0], mask, payload_real, out0=real_out[..., 0])
+    masked_fill_kernel(real_in[..., 1], mask, payload_imag, out0=real_out[..., 1])
+    if mirror_flags:
+        if out_conj:
+            torch._C._set_conj(out, True)
+        if out_neg:
+            torch._C._set_neg(out, True)
+    return out
+
+
+def _masked_fill(inp, mask, value, *, out=None):
+    if mask.dtype != torch.bool:
+        raise RuntimeError("masked_fill only supports boolean masks")
+    if mask.device != inp.device:
+        raise RuntimeError("masked_fill requires input and mask on the same device")
+    if out is not None and not broadcastable_to(mask.shape, inp.shape):
+        raise RuntimeError("masked_fill_ cannot expand the input shape")
+    out_args = {} if out is None else {"out0": out}
+    if isinstance(value, torch.Tensor):
+        if value.ndim != 0:
+            raise RuntimeError("masked_fill only supports a 0-dimensional value tensor")
+        value = _logical_scalar(value)
+    if inp.is_complex():
+        return _masked_fill_complex(inp, mask, value, out=out)
+    payload, _ = _scalar_payload(value, inp.dtype)
+    return masked_fill_kernel(inp, mask, payload, **out_args)
+
+
+def _narrowed_masked_fill(inp, mask, value, *, inplace):
+    narrow = _WIDE_TO_NARROW[inp.dtype]
+    inp_narrow = inp.to(narrow)
+    if isinstance(value, torch.Tensor) and value.dtype in _WIDE_TO_NARROW:
+        value = value.to(_WIDE_TO_NARROW[value.dtype])
+    if inplace:
+        _masked_fill(inp_narrow, mask, value, out=inp_narrow)
+        inp.copy_(inp_narrow)
+        return inp
+    return _masked_fill(inp_narrow, mask, value).to(inp.dtype)
 
 
 def masked_fill(inp, mask, value):
-    # Check the fast path first: for small tensors the host-side cost is the whole cost, and extra checks directly
-    # increase latency.
-    value_type = type(value)
-    if value_type is not int and value_type is not float and value_type is not bool:
-        value = _as_python_value(value)
-    if _can_use_flat_path(inp, mask):
+    if _can_use_flat_path(inp, mask, value):
+        payload, _ = _scalar_payload(value, inp.dtype)
         out = torch.empty_like(inp)
-        _launch_flat(inp, mask, out, value)
+        _launch_flat(inp, mask, out, payload)
         return out
 
     logger.debug("GEMS_ENFLAME_GCU400 MASKED_FILL")
-    if inp.ndim == 0:
-        # inp is a single-value
-        return (
-            torch.tensor(value, dtype=inp.dtype, device=inp.device)
-            if mask.item()
-            else inp.clone()
-        )
-    assert broadcastable_to(
-        mask.shape, inp.shape
-    ), "The shape of mask must be broadcastable with the shape of the underlying tensor"
-    expand_mask = mask.expand(inp.shape)
-    return masked_fill_kernel(inp, expand_mask, value)
+    if inp.dtype in _WIDE_TO_NARROW and not runtime_device.support_fp64:
+        return _narrowed_masked_fill(inp, mask, value, inplace=False)
+    return _masked_fill(inp, mask, value)
 
 
 def masked_fill_(inp, mask, value):
-    value_type = type(value)
-    if value_type is not int and value_type is not float and value_type is not bool:
-        value = _as_python_value(value)
-    if _can_use_flat_path(inp, mask):
-        _launch_flat(inp, mask, inp, value)
+    if _can_use_flat_path(inp, mask, value):
+        payload, _ = _scalar_payload(value, inp.dtype)
+        _launch_flat(inp, mask, inp, payload)
         return inp
 
     logger.debug("GEMS_ENFLAME_GCU400 MASKED_FILL_")
-    if inp.ndim == 0:
-        # inp is a single-value
-        if mask.item():
-            inp[()] = value
-        return inp
-    assert broadcastable_to(
-        mask.shape, inp.shape
-    ), "The shape of mask must be broadcastable with the shape of the underlying tensor"
-    expand_mask = mask.expand(inp.shape)
-    return masked_fill_kernel(inp, expand_mask, value, out0=inp)
+    if inp.dtype in _WIDE_TO_NARROW and not runtime_device.support_fp64:
+        return _narrowed_masked_fill(inp, mask, value, inplace=True)
+    return _masked_fill(inp, mask, value, out=inp)

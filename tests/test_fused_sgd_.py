@@ -68,6 +68,19 @@ def _skip_if_untrusted_cpu_ref(*shapes, dtype=None):
     so the CPU reference is untrustworthy for exactly that half-precision set
     and every other row keeps a real CPU reference.
     """
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        if dtype not in (torch.float16, torch.bfloat16):
+            return
+        for shape in shapes:
+            numel = 1
+            for dim in shape:
+                numel *= dim
+            if numel >= 16:
+                pytest.skip(
+                    "enflame GCU device-side aten::_fused_sgd_ mis-updates "
+                    "half-precision tensors with numel >= 16"
+                )
+        return
     if not utils.TO_CPU or flag_gems.vendor_name == "kunlunxin":
         return
     if dtype not in (torch.float16, torch.bfloat16):

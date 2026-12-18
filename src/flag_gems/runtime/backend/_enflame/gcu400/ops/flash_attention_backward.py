@@ -1396,10 +1396,14 @@ def flash_attn_backward(
         )
 
         grid_dkv = lambda META: (triton.cdiv(SeqLen_k, META["BLOCK_N"]), Batch, H_k)
+        dkv_tile = _pinned_tile(_PINNED_DKV_TILES, is_causal, head_dim_pad)
+        if use_dropout and dkv_tile == (128, 128, 2, 2):
+            # GCU400: the 128x128 varlen dkv tile faults when dropout is compiled in.
+            dkv_tile = (64, 128, 2, 2)
         _launch_pinned(
             _flash_attn_bwd_varlen_dkv,
             grid_dkv,
-            _pinned_tile(_PINNED_DKV_TILES, is_causal, head_dim_pad),
+            dkv_tile,
             Q,
             K,
             V,

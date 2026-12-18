@@ -118,7 +118,16 @@ def eq_func(x, y):
     # is NOT injective for integers: 2**24 and 2**24+1 collapse to one fp32
     # value and distinct int32/int64 ids compared equal (test_eq_integer_precision,
     # test_equal_integer_precision).
-    return x == y
+    # fp8 stores cannot lower an int1 -> fp8 cast to a callable symbol on this
+    # backend; select 1.0/0.0 in fp32 so the store goes through fp32 -> fp8.
+    if (
+        x.dtype == tl.float8e4nv
+        or x.dtype == tl.float8e5
+        or y.dtype == tl.float8e4nv
+        or y.dtype == tl.float8e5
+    ):
+        return tl.where(x.to(tl.float32) == y.to(tl.float32), 1.0, 0.0)
+    return (x == y).to(tl.float32)
 
 
 # The fp32 up-cast above is lossless for same-dtype floats but not for wide
@@ -331,7 +340,17 @@ def eq(A, B):
 def eq_func_scalar(x, y):
     # Native-dtype compare (see eq_func): an fp32 up-cast collapses integer
     # ids above 2**24, so eq(x, 2**24+1) reported True for x == 2**24.
-    return x == y
+    # Triton cannot promote an fp8 tensor against an int32 scalar, and its
+    # int1 -> fp8 store cast is unavailable on this backend; compare in fp32
+    # and select 1.0/0.0 there as in eq_func.  The two fp8 dtypes must be
+    # separate elif arms: an `or` predicate is not folded statically when the
+    # scalar is do_not_specialize, so both branches would still be typed.
+    if x.dtype == tl.float8e4nv:
+        return tl.where(x.to(tl.float32) == y.to(tl.float32), 1.0, 0.0)
+    elif x.dtype == tl.float8e5:
+        return tl.where(x.to(tl.float32) == y.to(tl.float32), 1.0, 0.0)
+    else:
+        return (x == y).to(tl.float32)
 
 
 # Integer-precision companion of `eq_func_scalar`: a Python int scalar must be

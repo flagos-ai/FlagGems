@@ -252,6 +252,7 @@ from .diag_embed import diag_embed
 from .diag_embed_backward import diag_embed_backward
 from .diagonal import diagonal_backward
 from .digamma import digamma, digamma_out  # noqa: F401
+from .digamma_backward import digamma_backward
 from .digamma_ import digamma_
 from .div import (
     div_mode,
@@ -301,6 +302,7 @@ from .floor__opt import floor
 from .floor_out__opt import floor_out
 from .fmax import fmax, fmax_out
 from .fmin import fmin, fmin_out
+from .fmin import fmin_backward
 from .fmod import fmod_, fmod_scalar, fmod_scalar_, fmod_tensor, fmod_tensor_
 from .frac_ import frac, frac_
 from .fractional_max_pool2d import fractional_max_pool2d, fractional_max_pool2d_backward
@@ -389,6 +391,7 @@ from .linalg_polar import linalg_polar
 from .linear import linear
 from .linspace import linspace
 from .log import log
+from .log import log_backward
 from .log1p import log1p_, log1p_backward, log1p_out
 from .log1p__opt import log1p
 from .log2 import log2, log2_
@@ -462,6 +465,7 @@ from .normal import (
     normal_tensor_tensor,
 )
 from .not_equal__opt import not_equal
+from .not_equal_ import not_equal_, not_equal_scalar_
 from .not_equal_scalar__opt import not_equal_scalar
 from .one_hot import one_hot
 from .ones import ones
@@ -1104,6 +1108,7 @@ from .clamp_min_backward import clamp_min_backward
 from .clone import clone
 from .coalesce import coalesce
 from .col2im import col2im
+from .col2im_backward import col2im_backward
 from .col_indices import col_indices
 from .col_indices_copy import col_indices_copy, col_indices_copy_out
 from .column_stack import column_stack, column_stack_out
@@ -1320,6 +1325,7 @@ from .isposinf import isposinf
 from .istft import istft
 from .kl_div import kl_div
 from .kthvalue import kthvalue
+from .kthvalue import kthvalue_backward
 from .l1_loss import l1_loss
 from .lcm import lcm, lcm_
 from .ldexp import ldexp, ldexp_backward, ldexp_out  # noqa: F401
@@ -1341,6 +1347,7 @@ from .linalg_eigvalsh import linalg_eigvalsh, linalg_eigvalsh_out
 from .linalg_householder_product import linalg_householder_product
 from .linalg_inv import linalg_inv
 from .linalg_lstsq import linalg_lstsq
+from .linalg_lstsq import linalg_lstsq_backward
 from .linalg_lu import linalg_lu, linalg_lu_out
 from .linalg_lu_factor import linalg_lu_factor, linalg_lu_factor_out
 from .linalg_lu_factor_ex import linalg_lu_factor_ex, linalg_lu_factor_ex_out
@@ -1356,6 +1363,7 @@ from .linalg_matrix_sqrth import linalg_matrix_sqrth, linalg_matrix_sqrth_out
 from .linalg_multi_dot import linalg_multi_dot, linalg_multi_dot_out
 from .linalg_pinv import linalg_pinv, linalg_pinv_out
 from .linalg_polar import linalg_polar_out
+from .linalg_polar import linalg_polar_backward
 from .linalg_qr import linalg_qr, linalg_qr_out
 from .linalg_slogdet import linalg_slogdet
 from .linalg_solve import linalg_solve
@@ -1372,6 +1380,7 @@ from .linalg_vecdot import linalg_vecdot, linalg_vecdot_out
 from .linear_backward import linear_backward
 from .log_ import log_
 from .log_normal import log_normal
+from .log_normal import log_normal_backward_
 from .log_normal_ import log_normal_
 from .log_sigmoid_backward import log_sigmoid_backward, log_sigmoid_backward_out
 from .log_sigmoid_forward import log_sigmoid_forward
@@ -2411,6 +2420,7 @@ __all__ = [
     "clone",
     "coalesce",
     "col2im",
+    "col2im_backward",
     "col_indices",
     "col_indices_copy",
     "col_indices_copy_out",
@@ -2526,6 +2536,7 @@ __all__ = [
     "diff",
     "digamma",
     "digamma_",
+    "digamma_backward",
     "dim",
     "dim_arange",
     "dimV",
@@ -2629,6 +2640,7 @@ __all__ = [
     "fmax",
     "fmax_out",
     "fmin",
+    "fmin_backward",
     "fmin_out",
     "fmod_",
     "fmod_scalar",
@@ -2805,6 +2817,7 @@ __all__ = [
     "kl_div",
     "kron",
     "kthvalue",
+    "kthvalue_backward",
     "l1_loss",
     "layer_norm",
     "layer_norm_backward",
@@ -2859,6 +2872,7 @@ __all__ = [
     "linalg_ldl_factor",
     "linalg_ldl_solve",
     "linalg_lstsq",
+    "linalg_lstsq_backward",
     "linalg_lu",
     "linalg_lu_factor",
     "linalg_lu_factor_ex",
@@ -2885,6 +2899,7 @@ __all__ = [
     "linalg_pinv",
     "linalg_pinv_out",
     "linalg_polar",
+    "linalg_polar_backward",
     "linalg_polar_out",
     "linalg_qr",
     "linalg_qr_out",
@@ -2915,8 +2930,10 @@ __all__ = [
     "log2",
     "log2_",
     "log_",
+    "log_backward",
     "log_normal",
     "log_normal_",
+    "log_normal_backward_",
     "log_sigmoid",
     "log_sigmoid_backward",
     "log_sigmoid_backward_out",
@@ -3100,7 +3117,9 @@ __all__ = [
     "normal_tensor_tensor",
     "normed_cumsum",
     "not_equal",
+    "not_equal_",
     "not_equal_scalar",
+    "not_equal_scalar_",
     "nuclear_norm",
     "numpy_T",
     "one_hot",
