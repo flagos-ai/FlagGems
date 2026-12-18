@@ -156,7 +156,7 @@ def test_shell_test_selection(tmp_path, path, smoke, derive_fails):
         "coverage": (
             '#!/bin/bash\nprintf "%s\\n" "PYTHONPATH=$PYTHONPATH $*" ' '>> "$RUN_LOG"\n'
         ),
-        "timeout": '#!/bin/bash\nshift\nexec "$@"\n',
+        "timeout": '#!/bin/bash\n[[ "$1" == --kill-after=* ]] && shift\nshift\nexec "$@"\n',
     }.items():
         target = scripts / name
         target.write_text(content)
@@ -190,3 +190,46 @@ def test_shell_test_selection(tmp_path, path, smoke, derive_fails):
         assert "--require-op-marker=conv_transpose2d" in commands
         assert "-p ci_checks.pytest_required_tests" in commands
         assert f"PYTHONPATH={ROOT / 'tools'}" in commands
+
+
+@pytest.mark.parametrize("quick_cpu_exit", ["success", "failure", "hang"])
+def test_quick_cpu_test_reports_failure_without_hanging(tmp_path, quick_cpu_exit):
+    scripts = tmp_path / "bin"
+    scripts.mkdir()
+    coverage = scripts / "coverage"
+    coverage.write_text(
+        "#!/bin/bash\n"
+        'if [[ "$*" == *"--ref=cpu --quick"* ]]; then\n'
+        '  case "$QUICK_CPU_EXIT" in\n'
+        "    failure) exit 2 ;;\n"
+        "    hang) sleep 10 ;;\n"
+        "  esac\n"
+        "fi\n"
+    )
+    coverage.chmod(0o755)
+    # The script prepends Python's scripts directory to PATH; place the fake
+    # coverage in that directory for this test.
+    python = scripts / "python3"
+    python.write_text(f'#!/bin/bash\nprintf "%s\\n" "{scripts}"\n')
+    python.chmod(0o755)
+
+    result = subprocess.run(
+        ["bash", str(ROOT / "tools/test-op.sh"), "ci-timeout-test"],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PATH": str(scripts) + os.pathsep + os.environ["PATH"],
+            "CHANGED_FILES": "tests/test_layernorm.py",
+            "GITHUB_SHA": "1234567890",
+            "TEST_BATCH_TIMEOUT": "0.2",
+            "QUICK_CPU_EXIT": quick_cpu_exit,
+        },
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert result.returncode == (0 if quick_cpu_exit == "success" else 1)
+    if quick_cpu_exit == "hang":
+        assert (
+            "tests/test_layernorm.py (quick-cpu) timed out after 0.2s" in result.stderr
+        )
