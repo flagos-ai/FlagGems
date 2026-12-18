@@ -194,7 +194,8 @@ def resolve_multi_op_impl(filepath: str, all_operators: dict) -> list[str]:
     an operator id.  The ops ``__init__.py`` re-exports each of them as
     ``from ._module import (name, ...)``, and each ``name`` is an
     ``operators.yaml`` ``for`` value with ``.`` replaced by ``_``, so names can
-    be resolved back to operator ids.
+    be resolved back to operator ids. Some exports already use the operator
+    id directly, such as to_copy and to_copy_backward.
 
     Return the resolved ids, or [] when the file is not a multi-op impl (or
     nothing can be resolved).
@@ -235,7 +236,7 @@ def resolve_multi_op_impl(filepath: str, all_operators: dict) -> list[str]:
         name = token.split("#")[0].strip()
         if not name:
             continue
-        op_id = rev.get(name)
+        op_id = name if name in all_operators else rev.get(name)
         if op_id is None:
             candidates = base.get(name, [])
             op_id = candidates[0] if len(candidates) == 1 else None

@@ -91,7 +91,7 @@ def _check(cpu, device, storage, device_storage, memory_format):
     if device.numel():
         assert not torch._C._is_alias_of(actual, device)
     utils.gems_assert_equal(actual, expected)
-    assert torch.equal(
+    utils.gems_assert_equal(
         device_storage.cpu().view(torch.uint8), storage.view(torch.uint8)
     )
 
