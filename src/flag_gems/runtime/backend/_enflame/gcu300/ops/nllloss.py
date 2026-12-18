@@ -64,9 +64,9 @@ def nll_loss_forward_kernel(
         total_wgt = tl.sum(wgt_tgt)
         tl.atomic_add(out_ptr, total_out, sem="relaxed")  # output
         tl.atomic_add(out_ptr + 1, total_wgt, sem="relaxed")  # weight
-        tl.atomic_add(out_ptr + 2, 1, sem="release")  # counter
-        counter = tl.load(out_ptr + 2)
-        if counter == tl.num_programs(0):
+        # Publish both sums and elect one finalizer using the old count.
+        ticket = tl.atomic_add(out_ptr + 2, 1, sem="acq_rel")
+        if ticket == tl.num_programs(0) - 1:
             total_out = tl.load(out_ptr)
             total_wgt = tl.load(out_ptr + 1)
             tl.store(out_ptr + 3, total_out / total_wgt)
@@ -163,9 +163,9 @@ def nll_loss2d_forward_kernel(
         total_wgt = tl.sum(wgt_tgt)
         tl.atomic_add(out_ptr, total_out, sem="relaxed")  # output
         tl.atomic_add(out_ptr + 1, total_wgt, sem="relaxed")  # weight
-        tl.atomic_add(out_ptr + 2, 1, sem="release")  # counter
-        counter = tl.load(out_ptr + 2)
-        if counter == tl.num_programs(0):
+        # Publish both sums and elect one finalizer using the old count.
+        ticket = tl.atomic_add(out_ptr + 2, 1, sem="acq_rel")
+        if ticket == tl.num_programs(0) - 1:
             total_out = tl.load(out_ptr)
             total_wgt = tl.load(out_ptr + 1)
             tl.store(out_ptr + 3, total_out / total_wgt)
