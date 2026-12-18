@@ -76,7 +76,7 @@ runner 标签、命令别名、编译器选择、GPU 检查、容器镜像、设
 
 ```bash
 node --test .github/scripts/resolve_backend_tests.test.cjs
-bash -n .github/scripts/backend-*.sh
+for script in .github/scripts/backend-*.sh; do bash -n "$script" || exit 1; done
 ```
 
 这些检查验证调度行为和 shell 语法。设备环境准备、精度/性能测试、覆盖率上传和

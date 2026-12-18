@@ -90,7 +90,7 @@ CPU-only routing checks can be run with:
 
 ```bash
 node --test .github/scripts/resolve_backend_tests.test.cjs
-bash -n .github/scripts/backend-*.sh
+for script in .github/scripts/backend-*.sh; do bash -n "$script" || exit 1; done
 ```
 
 These validate scheduling and shell syntax. Device setup, accuracy tests,
