@@ -3110,8 +3110,20 @@ _FULL_CONFIG = (
     ("sub_.Tensor", sub_),
     ("subtract.Tensor", subtract),
     ("subtract_.Tensor", subtract_),
-    ("sum", sum),
-    ("sum.dim_IntList", sum_dim),
+    # Route grad-requiring sum calls through the FlagGems wrappers:
+    # ATen's native Autograd kernel would otherwise bypass their custom Function.
+    (
+        "sum",
+        sum,
+        None,
+        (("Autograd" + backend_info.dispatch_key, torch.library.fallthrough_kernel),),
+    ),
+    (
+        "sum.dim_IntList",
+        sum_dim,
+        None,
+        (("Autograd" + backend_info.dispatch_key, torch.library.fallthrough_kernel),),
+    ),
     ("sum.IntList_out", sum_dim_out),
     ("sum.out", sum_out),
     ("sum_to_size", sum_to_size),
