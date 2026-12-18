@@ -169,6 +169,7 @@ _SM_TARGET_PROGRAMS = 64
 def _searchsorted_sm_staged_kernel(
     seq_desc,
     values_ptr,
+    val_desc,
     out_desc,
     n_rows,
     q_per_row,
@@ -219,6 +220,8 @@ def _searchsorted_sm_staged_kernel(
     rend = tl.minimum(rstart + rpp, n_rows)
 
     sbuf = tle.gpu.alloc([RP, L], dtype=TY, layout=None, scope=tle.gpu.smem)
+    if not WIDEN:
+        vbuf = tle.gpu.alloc([RP, RQ], dtype=TY, layout=None, scope=tle.gpu.lmem)
     obuf = tle.gpu.alloc([RP, RQ], dtype=OTY, layout=None, scope=tle.gpu.lmem)
     if WIDEN:
         # bf16 rides here. A bf16 value read out of `addrspace(2)` has no ISel
@@ -233,6 +236,8 @@ def _searchsorted_sm_staged_kernel(
     for b in range(0, nb):
         rb = rstart + b * RP
         tle.gpu.copy(seq_desc, sbuf, [RP, L], [rb, 0])
+        if not WIDEN:
+            tle.gpu.copy(val_desc, vbuf, [RP, RQ], [rb, pq * RQ])
         if WIDEN:
             wr = tl.broadcast_to(tl.arange(0, RP)[:, None], (RP, L))
             wc = tl.broadcast_to(tl.arange(0, L)[None, :], (RP, L))
@@ -244,12 +249,16 @@ def _searchsorted_sm_staged_kernel(
 
         rows = tl.broadcast_to(tl.arange(0, RP)[:, None], (RP, RQ))
         cols = tl.broadcast_to(tl.arange(0, RQ)[None, :], (RP, RQ))
-        qidx = (rb + rows) * q_per_row + pq * RQ + cols
         if WIDEN:
+            # Staging bf16 (int16-bit-view) values through a TLE descriptor
+            # buffer raised a device kernel exception on the P800 for the
+            # widen path; keep the global load there and stage only the
+            # directly comparable dtypes.
+            qidx = (rb + rows) * q_per_row + pq * RQ + cols
             vbits = tl.load(values_ptr + qidx).to(tl.int32)
             v = (vbits << 16).to(tl.float32, bitcast=True)
         else:
-            v = tl.load(values_ptr + qidx)
+            v = tl.load(tle.gpu.local_ptr(vbuf, (rows, cols)))
 
         # `L` is a power of two on this path (`_sm_staged_supported` guarantees
         # it), which makes the top round and both per-round guards redundant:
@@ -431,7 +440,7 @@ def _sm_staged_supported(sorted_sequence, values, out):
             pitch = t.stride(-2)
         return (pitch * t.element_size()) % 16 == 0
 
-    if not _pitch_ok(sorted_sequence) or not _pitch_ok(out):
+    if not _pitch_ok(sorted_sequence) or not _pitch_ok(values) or not _pitch_ok(out):
         return None
     n_rows = sorted_sequence.shape[0] if sorted_sequence.dim() != 1 else 1
     if values.numel() != n_rows * q_per_row:
@@ -453,11 +462,13 @@ def _sm_staged_launch(seq2, val2, out2, n_rows, q_per_row, right, ty, widen):
         n_rows, q_per_row, L, seq2.element_size()
     )
     seq_desc = TensorDescriptor.from_tensor(seq2, [rp, L])
+    val_desc = TensorDescriptor.from_tensor(val2, [rp, rq])
     out_desc = TensorDescriptor.from_tensor(out2, [rp, rq])
     with torch_device_fn.device(seq2.device):
         _searchsorted_sm_staged_kernel[(grid_rows, grid_q)](
             seq_desc,
             val2,
+            val_desc,
             out_desc,
             n_rows,
             q_per_row,
