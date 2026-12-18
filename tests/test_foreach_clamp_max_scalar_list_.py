@@ -29,7 +29,7 @@ def test_foreach_clamp_max_scalar_list_independent_views(dtype):
     """Check writeback, untouched gaps and argument order on every backend."""
     x = torch.arange(77, dtype=dtype, device=flag_gems.device).reshape(7, 11)
     bases = [x.clone() for _ in range(6)]
-    refs = [t.cpu().clone() for t in bases]
+    refs = [utils.to_reference(t.clone()) for t in bases]
     ptrs = [t.data_ptr() for t in bases]
 
     def views(xs):
@@ -59,8 +59,7 @@ def test_foreach_clamp_max_scalar_list_views(dtype, caplog):
 
     x = torch.arange(77, dtype=dtype, device=flag_gems.device).reshape(7, 11)
     ptr = x.data_ptr()
-    # The CPU reference applies the overlapping views in list order.
-    ref = utils.to_reference(x.clone()).cpu()
+    ref = utils.to_reference(x.clone())
     scalars = [61, 41, 13, 17, 1, -1]
     assert torch.ops.aten._foreach_clamp_max_.ScalarList(views(ref), scalars) is None
     with caplog.at_level(logging.DEBUG, logger=utils.gems_log_logger(op)):
@@ -82,14 +81,14 @@ def test_foreach_clamp_max_scalar_list_special(dtype):
     tensors = [
         torch.tensor(values, device=flag_gems.device, dtype=dtype) for _ in scalars
     ]
-    refs = [utils.to_reference(t.clone()).cpu() for t in tensors]
+    refs = [utils.to_reference(t.clone()) for t in tensors]
     assert torch.ops.aten._foreach_clamp_max_.ScalarList(refs, scalars) is None
     assert flag_gems._foreach_clamp_max__ScalarList(tensors, scalars) is None
     for x, ref in zip(tensors, refs):
         utils.gems_assert_equal(x, ref, equal_nan=True)
         zeros = ref == 0
         utils.gems_assert_equal(
-            torch.signbit(x.cpu()[zeros]), torch.signbit(ref[zeros])
+            torch.signbit(x).to(ref.device)[zeros], torch.signbit(ref)[zeros]
         )
 
 
@@ -104,7 +103,7 @@ def test_foreach_clamp_max_scalar_list_rejected():
     ]:
         with pytest.raises(RuntimeError):
             torch.ops.aten._foreach_clamp_max_.ScalarList(
-                [utils.to_reference(x.clone()).cpu().expand(t.shape) for t in tensors],
+                [utils.to_reference(x.clone()).expand(t.shape) for t in tensors],
                 scalars,
             )
         with pytest.raises(RuntimeError):
@@ -119,12 +118,12 @@ def test_foreach_clamp_max_scalar_list_zero_tails(dtype):
     tensors = [
         torch.tensor(values, dtype=dtype, device=flag_gems.device) for _ in range(2)
     ]
-    refs = [utils.to_reference(t.clone()).cpu() for t in tensors]
+    refs = [utils.to_reference(t.clone()) for t in tensors]
     assert torch.ops.aten._foreach_clamp_max_.ScalarList(refs, [-0.0, 0.0]) is None
     assert flag_gems._foreach_clamp_max__ScalarList(tensors, [-0.0, 0.0]) is None
     for x, ref in zip(tensors, refs):
         utils.gems_assert_equal(x, ref)
-        utils.gems_assert_equal(torch.signbit(x.cpu()), torch.signbit(ref))
+        utils.gems_assert_equal(torch.signbit(x), torch.signbit(ref))
 
 
 @pytest.mark.foreach_clamp_max_scalar_list_
@@ -132,7 +131,7 @@ def test_foreach_clamp_max_scalar_list_zero_tails(dtype):
 def test_foreach_clamp_max_scalar_list_interleaved_rows(dtype):
     # Two rows occupy the odd and even lanes of the same address interval.
     x = torch.full((200,), 4.0, dtype=dtype, device=flag_gems.device)
-    ref = utils.to_reference(x.clone()).cpu()
+    ref = utils.to_reference(x.clone())
 
     def view(t):
         return t.as_strided((2, 2, 20), (50, 51, 2))
@@ -150,7 +149,7 @@ def test_foreach_clamp_max_scalar_list_batched_views(dtype):
         torch.full((23, 83), float(i), dtype=dtype, device=flag_gems.device)
         for i in range(7)
     ]
-    refs = [utils.to_reference(x.clone()).cpu() for x in tensors]
+    refs = [utils.to_reference(x.clone()) for x in tensors]
     scalars = [-0.0, 0.0, -0.0, 0.0, 0.5, 0.5, 0.5]
 
     def views(xs):
@@ -160,7 +159,7 @@ def test_foreach_clamp_max_scalar_list_batched_views(dtype):
     assert flag_gems._foreach_clamp_max__ScalarList(views(tensors), scalars) is None
     for x, ref in zip(tensors, refs):
         utils.gems_assert_equal(x, ref)
-        utils.gems_assert_equal(torch.signbit(x.cpu()), torch.signbit(ref))
+        utils.gems_assert_equal(torch.signbit(x), torch.signbit(ref))
 
 
 @pytest.mark.foreach_clamp_max_scalar_list_
@@ -168,7 +167,7 @@ def test_foreach_clamp_max_scalar_list_batched_views(dtype):
 def test_foreach_clamp_max_scalar_list_long_view(dtype):
     # An offset dense view has both an incomplete tile and a residual span.
     base = torch.randn(4099 * 4097 + 2, device=flag_gems.device, dtype=dtype)
-    ref = utils.to_reference(base.clone()).cpu()
+    ref = utils.to_reference(base.clone())
     x = base[1:-1]
     ptr = x.data_ptr()
     for cap in (0.75, -0.25):
@@ -197,17 +196,17 @@ def test_foreach_clamp_max_scalar_list_preflight(kind):
             view = y
         items = [x, view]
         versions = [t._version for t in items]
-        before = [t.detach().clone().cpu() for t in items]
+        before = [t.detach().clone() for t in items]
         with pytest.raises(RuntimeError):
             op(items, [-1.0, -0.0])
         assert versions == [t._version for t in items]
         for t, ref in zip(items, before):
-            utils.gems_assert_equal(t.detach().cpu(), ref)
+            utils.gems_assert_equal(t.detach(), ref)
 
     x = torch.arange(8, dtype=torch.float32, device=flag_gems.device)
     check(
         torch.ops.aten._foreach_clamp_max_.ScalarList,
-        utils.to_reference(x.clone()).cpu(),
+        utils.to_reference(x.clone()),
     )
     check(flag_gems._foreach_clamp_max__ScalarList, x)
 
@@ -218,7 +217,7 @@ def test_foreach_clamp_max_scalar_list_partial_update():
     x = torch.arange(8, device=flag_gems.device, dtype=torch.float32)
     y = torch.ones(3, device=x.device, dtype=torch.int32)
     items = [x, x[1::2], y, x]
-    refs = [utils.to_reference(t.clone()).cpu() for t in (x, y)]
+    refs = [utils.to_reference(t.clone()) for t in (x, y)]
     versions = (x._version, y._version)
     bounds = [4.0, 2.0, 0.5, -1.0]
     with pytest.raises(RuntimeError):
@@ -228,7 +227,7 @@ def test_foreach_clamp_max_scalar_list_partial_update():
     with pytest.raises(RuntimeError):
         flag_gems._foreach_clamp_max__ScalarList(items, bounds)
     for actual, ref, version in zip((x, y), refs, versions):
-        utils.gems_assert_equal(actual.cpu(), ref)
+        utils.gems_assert_equal(actual, ref)
         assert actual._version - version == ref._version
 
 
@@ -244,12 +243,12 @@ def test_foreach_clamp_max_scalar_list_grad(repeat):
         assert op(items, bounds) is None
         assert y._version == version + len(items)
         y.sum().backward()
-        return y.detach().cpu(), x.grad.cpu()
+        return y.detach(), x.grad
 
     x = torch.arange(10, dtype=torch.float32, device=flag_gems.device)
     refs = run(
         torch.ops.aten._foreach_clamp_max_.ScalarList,
-        utils.to_reference(x.clone()).cpu(),
+        utils.to_reference(x.clone()),
     )
     actual = run(flag_gems._foreach_clamp_max__ScalarList, x)
     for result, ref in zip(actual, refs):
