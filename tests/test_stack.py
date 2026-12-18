@@ -44,6 +44,9 @@ def _private_stack_reference(inputs, dim):
     # Public CPU stack is checked against native NPU _stack on this contract.
     if flag_gems.vendor_name == "ascend" and utils.TO_CPU:
         return torch.stack(inputs, dim)
+    if flag_gems.vendor_name == "kunlunxin":
+        # The native device path does not implement complex cat.
+        return torch._stack([t.cpu() for t in inputs], dim)
     return torch._stack(inputs, dim)
 
 
