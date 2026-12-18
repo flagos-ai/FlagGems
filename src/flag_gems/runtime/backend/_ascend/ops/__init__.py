@@ -176,6 +176,7 @@ from .fix import fix
 from .flash_api import mha_fwd, mha_varlan_fwd, mha_varlan_fwd_opt  # noqa: F401
 from .flash_attention_backward import flash_attention_backward
 from .flip import flip
+from .float_power_ import float_power_tensor_scalar_, float_power_tensor_tensor_
 from .float_power_scalar_tensor_out import float_power_scalar_tensor_out
 from .floor import floor
 from .floor_out import floor_out
@@ -756,6 +757,8 @@ __all__ = [
     "flash_attn_varlen_opt_func",
     "flip",
     "float_power_scalar_tensor_out",
+    "float_power_tensor_scalar_",
+    "float_power_tensor_tensor_",
     "floor",
     "floor_out",
     "foreach_abs",
