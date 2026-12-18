@@ -77,7 +77,7 @@ if QUICK_MODE:
 def _make_hpd(shape, dtype, device):
     if 0 in shape:
         return torch.empty(shape, dtype=dtype, device=device)
-    matrix = torch.randn(shape, dtype=dtype, device=device)
+    matrix = utils.randn(shape, dtype=dtype, device=device)
     n = shape[-1]
     return matrix @ matrix.mH + 0.5 * torch.eye(n, dtype=dtype, device=device)
 
@@ -126,7 +126,7 @@ def test_linalg_matrix_sqrth(dtype, shape):
 def test_linalg_matrix_sqrth_noncontiguous_and_lower_triangle(dtype):
     inp = _make_hpd((2, 8, 8), dtype, flag_gems.device).mH
     assert not inp.is_contiguous()
-    upper_noise = torch.randn_like(inp)
+    upper_noise = utils.randn_like(inp)
     inp = torch.tril(inp) + torch.triu(upper_noise, diagonal=1)
     reference = _reference(inp)
 
@@ -141,7 +141,7 @@ def test_linalg_matrix_sqrth_noncontiguous_and_lower_triangle(dtype):
     [((4,), torch.float32), ((3, 4), torch.float32), ((4, 4), torch.float16)],
 )
 def test_linalg_matrix_sqrth_invalid_input(shape, dtype):
-    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    inp = utils.randn(shape, dtype=dtype, device=flag_gems.device)
     with pytest.raises(RuntimeError):
         flag_gems.linalg_matrix_sqrth(inp)
 
