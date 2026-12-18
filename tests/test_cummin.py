@@ -97,6 +97,10 @@ def test_cummin_with_nan(shape, dtype, nan_ratio):
 
 
 @pytest.mark.cummin
+@pytest.mark.skipif(
+    flag_gems.cummin.__module__ != "flag_gems.ops.cummin",
+    reason="Regression targets the generic cummin wrapper",
+)
 @pytest.mark.parametrize(
     "shape,dim",
     [
@@ -125,6 +129,10 @@ def test_cummin_empty(shape, dim, dtype, caplog):
 
 
 @pytest.mark.cummin
+@pytest.mark.skipif(
+    flag_gems.cummin.__module__ != "flag_gems.ops.cummin",
+    reason="Regression targets the generic cummin wrapper",
+)
 @pytest.mark.parametrize(
     "shape,dim",
     [

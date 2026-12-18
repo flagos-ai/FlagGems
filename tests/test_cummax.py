@@ -87,6 +87,10 @@ def test_cummax_with_nan(shape, dtype, nan_ratio):
 
 
 @pytest.mark.cummax
+@pytest.mark.skipif(
+    flag_gems.cummax.__module__ != "flag_gems.ops.cummax",
+    reason="Regression targets the generic cummax wrapper",
+)
 @pytest.mark.parametrize(
     "shape,dim",
     [
@@ -115,6 +119,10 @@ def test_cummax_empty(shape, dim, dtype, caplog):
 
 
 @pytest.mark.cummax
+@pytest.mark.skipif(
+    flag_gems.cummax.__module__ != "flag_gems.ops.cummax",
+    reason="Regression targets the generic cummax wrapper",
+)
 @pytest.mark.parametrize(
     "shape,dim",
     [
