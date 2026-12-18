@@ -368,6 +368,7 @@ from .linalg_solve_triangular import (
     linalg_solve_triangular,
     linalg_solve_triangular_out,
 )
+from .linalg_svd import _linalg_svd, linalg_svd
 from .linalg_tensorinv import linalg_tensorinv
 from .linear import linear
 from .linspace import linspace
@@ -595,6 +596,7 @@ __all__ = [
     "_foreach_sub_List",
     "_functional_sym_constrain_range",
     "_functional_sym_constrain_range_for_size",
+    "_linalg_svd",
     "_nested_sum_backward",
     "_pad_enum",
     "_safe_softmax",
@@ -954,6 +956,7 @@ __all__ = [
     "linalg_slogdet",
     "linalg_solve_triangular",
     "linalg_solve_triangular_out",
+    "linalg_svd",
     "linalg_tensorinv",
     "linear",
     "linspace",
