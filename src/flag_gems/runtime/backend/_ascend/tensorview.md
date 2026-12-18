@@ -257,6 +257,53 @@ reader 从 v6 解出的逐行相同。这是 FlagTree 侧的适配（`backends/a
 | index_copy | rows=4096 width=256 idx=512 | 0.283 ms | 0.293 ms | 0.97x |
 | embedding | vocab=32000 dim=256 tokens=512 | 0.161 ms | 0.204 ms | 0.79x |
 
+> **2026-12-07 更正：上表 `index_add` 的两行已作废，该算子的快路径也已删除。**
+>
+> 那两行的「通用」列不是现在的通用 kernel。`_index_add__generic` 走的是
+> `_run_contiguous_suffix_path`（contiguous suffix 上的 atomic_add 分解），
+> 同一台 910B4-1 上复测这两个形状：
+>
+> | 形状 | 本表的「通用」 | 当日的 `index_add_` | 改发射配置后 | 本表的 TensorView |
+> |---|---|---|---|---|
+> | rows=16384 width=512 idx=4096 fp32 | 11.632 ms | 0.288 ms | 0.042 ms | 0.297 ms |
+> | rows=4096 width=256 idx=512 fp32 | 1.160 ms | 0.073 ms | 0.017 ms | 0.259 ms |
+>
+> 即通用 kernel 本身先快了 40 倍和 16 倍（上游 `b6f0bc265` #4670 的 contiguous
+> suffix 分解），当天又因为下面那条发射配置的修复再快 6.9 倍和 4.3 倍，现在比本表
+> 记的快路径快 7 倍和 15 倍。
+> 2026-12-07 `ops/index_add.py` 的 TV 支路已移除，`index_add` / `index_add_` 直接
+> 绑到通用实现；原处留了注释说明理由。其余五个算子（`embedding`、`rms_norm`、
+> `index_select`、`index_copy_`、`index_put`）复测仍然快 1.8x–270x，保持不变。
+>
+> **移除的理由当天先写错过一次，在此更正。** 当时的测法是把
+> `_launch_index_add_tv` 和 `_index_add__generic` 对比，得出「TV kernel 与通用
+> kernel 持平（0.974x–1.039x）、亏在 `has_no_duplicates` 闸门」。但这两个函数
+> **都**调用 `_assert_index_in_bounds`，而它当时把整个下标扫描发到 grid (1,)，
+> 一个核上要 258.8 us —— 比两边的 kernel 本身都大一个量级，所谓「持平」是被这个
+> 公共常数压出来的。单独量 kernel（`tv_debug/probe_ia_rootcause.py`、
+> `probe_ia_floor.py`、`probe_ia_attrib.py`）的结果是：
+>
+> | 65536x128 fp16 / 32768x1024 fp32 / 151936x4096 fp16, idx 4096 | 设备核时间 |
+> |---|---|
+> | 当时发射的通用 kernel | 26.2 / 54.8 / 198.5 us |
+> | TV：GatherScatterView 读-改-写 | 32.9 / 42.8 / 56.9 us |
+> | TV：PartitionView 读 src + atomic_add 落盘 | 25.4 / 30.7 / 36.8 us |
+> | 同上但 src 用普通二维 `tl.load`（无 TV） | 25.6 / 30.8 / 36.9 us |
+> | 通用 kernel 只改发射配置（`BLOCK_N` 取整行） | 25.5 / 32.0 / 35.1 us |
+>
+> 结论变了三处。一是 TV 对这个算子**不是零收益也不是负收益，而是无关**：带 TV
+> 和不带 TV 的同一个 kernel 差 1% 以内，因为瓶颈在散落的 atomic 写回，视图只管
+> 读侧。二是第二种 TV 形式天然容忍重复下标，根本不需要 `has_no_duplicates` 那道
+> 闸门，所以「闸门拖死快路径」这个因果也站不住。三是真正拖慢 index_add 的是通用
+> kernel 自己的发射配置（`BLOCK_N` 封顶 512，以及整行扫描挤在一个核上），改掉之后
+> 生产口径 151936x4096 fp16 idx4096 从 458.9 us 降到 48.3 us、32768x768 fp16 从
+> 15991.8 us 降到 84.2 us，详见 `ops/index_add.py` 里
+> `_contiguous_suffix_block_config` / `_assert_index_in_bounds` 的注释。
+> 移除 TV 支路的结论不变，但理由是「这个算子用不上 TV」，不是「TV 在这里更慢」。
+>
+> 本表其余各行同样是对当时的通用基线测的，引用前先确认对应的通用实现没有被上游
+> 优化过。
+
 最值得注意的规律：**快路径耗时几乎不随规模变化**。`index_select` 从 4096 行涨到
 32000 行，通用实现 1.388 ms → 14.467 ms（约 10 倍），快路径 0.209 ms → 0.221 ms
 基本不动。gather/scatter 搬运在 DMA 引擎上按 tile 流水，开销被摊掉；通用实现按
@@ -1042,7 +1089,7 @@ tile 下标寻址。另外该算子的**通用实现在本机也编译不过**�
 在此之前，默认环境下跑 FlagGems 测试会**静默走通用实现**——结果正确、测试全绿，
 但完全没有验证 TensorView。跑之前先确认 `tv._state`。`export.sh` 保持原样未改动。
 
-**`index_add` 的快路径是否还要保留（需要决定）。**
+**`index_add` 的快路径是否还要保留（2026-12-07 已决定：不保留，走下面第 1 条）。**
 
 0.16（7）的数据是明确的：生产口径下 0.54x~0.66x，10 组形状无 crossover，合并检查
 与零成本检查两个方向都算过，都赢不回来。原因是上游 `63e7f9d71` 把通用实现提速了
@@ -1058,6 +1105,17 @@ tile 下标寻址。另外该算子的**通用实现在本机也编译不过**�
 
 这是缩减移植范围的决定，按约定留给你定；在此之前文件保持现状（已修的越界断言
 是独立的正确性修复，与这个决定无关，无论怎么选都该留着）。
+
+2026-12-07 用户确认走第 1 条。`ops/index_add.py` 里 `index_add_tv_kernel`、
+`_launch_index_add_tv`、`_index_add_tensorview`、`_index_add__tensorview`、
+`_tv_eligible` 以及 tensorview / `triton.experimental.tle` 的 import 都已删除，
+`index_add` / `index_add_` 直接绑到 `_index_add_generic` / `_index_add__generic`
+（即撤销前那条回退路径，语义不变），原处留了一段注释记下理由。复测口径与数据见
+`log/20261207_ascendTensorview_sixOpAbPerf.log`：TV kernel 0.974x–1.039x 持平，
+闸门 108–356 us，全程 0.47x–0.74x。另外 A/B 过程中发现并修掉了通用
+`_index_add_contiguous_suffix_kernel` 的一个既有越界（负行坐标算出未映射的 GM
+标量基址，报 507035），与 TensorView 无关，见
+`log/20261207_indexAdd_genericSuffixNegRowGm507035.log`。
 
 另外两条待处理（都不在 TensorView 范围内）：
 

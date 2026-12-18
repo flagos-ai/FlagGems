@@ -1123,8 +1123,8 @@ def _median_dim_impl(inp, dim, keepdim, out=None):
         return MedianResult(values=values, indices=indices)
 
     if out is None:
-        # The select kernels always emit flat ``(M,)`` rows, so stage the
-        # result in keepdim layout and squeeze afterwards when keepdim=False.
+        # The select kernels emit flat (M,) rows, so stage in keepdim layout
+        # and squeeze afterwards when keepdim=False.
         values = torch.empty(keepdim_shape, dtype=inp.dtype, device=inp.device)
         indices = torch.empty(keepdim_shape, dtype=torch.long, device=inp.device)
     else:
@@ -1143,10 +1143,11 @@ def _median_dim_impl(inp, dim, keepdim, out=None):
     with torch_device_fn.device(inp.device):
         rows = _reduction_rows(inp, dim, M, N)
         out_values, out_indices = _median_key_select(rows, N)
-        # The select kernels emit flat ``(M,)`` rows.  Reshape them to the
-        # destination buffer before copying: ``aten._copy_from`` broadcasts
-        # right-aligned, so a flat ``(M,)`` source cannot fill a keepdim
-        # ``(M, 1)`` buffer ("expanded size ... does not match").
+        # The select kernels emit flat (M,) rows; reshape to the destination
+        # buffer shape before the Triton copy so keepdim outputs (e.g. (9, 1))
+        # do not rely on right-aligned broadcasting, which aten._copy_from
+        # rejects.  The buffer is keepdim_shape when out is None and
+        # output_shape otherwise, so reshape to values.shape in both cases.
         _gems_copy_(values, out_values.reshape(values.shape))
         _gems_copy_(indices, out_indices.reshape(indices.shape))
 
