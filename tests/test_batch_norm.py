@@ -308,3 +308,32 @@ def test_native_batch_norm_mismatched_running_stats(missing):
             0.1,
             1e-5,
         )
+
+
+@pytest.mark.native_batch_norm
+def test_batch_norm_running_stats_across_calls():
+    # Start with distinct nonzero statistics so each update depends on
+    # the previous one. The final evaluation must only read them.
+    mean = torch.linspace(-2, 2, 32)
+    var = torch.linspace(1, 3, 32)
+    running_mean = mean.to(flag_gems.device).clone()
+    running_var = var.to(flag_gems.device).clone()
+    base = torch.arange(16 * 32 * 16, dtype=torch.float32).reshape(16, 32, 16)
+    for training, shift in [(True, -2.0), (True, 3.0), (False, 0.0)]:
+        x = base.remainder(13) + shift
+        expected = torch.ops.aten.native_batch_norm.default(
+            x, None, None, mean, var, training, 0.25, 1e-5
+        )[0]
+        actual = flag_gems.native_batch_norm(
+            x.to(flag_gems.device),
+            None,
+            None,
+            running_mean,
+            running_var,
+            training,
+            0.25,
+            1e-5,
+        )[0]
+        torch.testing.assert_close(actual.cpu(), expected, rtol=1e-4, atol=1e-5)
+        torch.testing.assert_close(running_mean.cpu(), mean)
+        torch.testing.assert_close(running_var.cpu(), var)
