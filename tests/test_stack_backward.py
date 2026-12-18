@@ -30,11 +30,10 @@ def test_stack_backward(num_tensors, dim, shape, dtype):
         torch.randn(shape, dtype=dtype, device=flag_gems.device).requires_grad_()
         for _ in range(num_tensors)
     ]
-    ref_tensors = [utils.to_reference(t, True) for t in tensors]
-
-    # Exercise non-contiguous inputs: narrow a contiguous batch along the
-    # stacked dim to get strided views.
-    tensors = [t.unsqueeze(0).expand(2, *t.shape)[0] for t in tensors]
+    # Use transposed matrices alongside the contiguous and empty inputs.
+    if len(shape) == 2:
+        tensors = [t.t() for t in tensors]
+        assert all(not t.is_contiguous() for t in tensors)
     ref_tensors = [utils.to_reference(t, True) for t in tensors]
 
     ref_out = torch.stack(ref_tensors, dim=dim)
@@ -93,12 +92,12 @@ def test_torch_stack_dispatches_to_gems(dim, monkeypatch):
         assert len(calls[0]) == len(tensors)
         assert all(got is want for got, want in zip(calls[0], tensors))
         assert actual.grad_fn is not None
-        torch.testing.assert_close(actual.cpu(), expected)
+        utils.gems_assert_close(actual, expected, expected.dtype)
         grad = torch.randn_like(actual)
         actual_grads = torch.autograd.grad(actual, tensors, grad)
         expected_grads = torch.autograd.grad(expected, refs, grad.cpu())
         for actual_grad, expected_grad in zip(actual_grads, expected_grads):
-            torch.testing.assert_close(actual_grad.cpu(), expected_grad)
+            utils.gems_assert_close(actual_grad, expected_grad, expected_grad.dtype)
     finally:
         flag_gems.current_work_registrar = previous
         lib._destroy()
@@ -136,6 +135,6 @@ def test_torch_stack_cpu_autograd_isolated(monkeypatch):
         lib._destroy()
 
     assert calls == []
-    torch.testing.assert_close(actual, expected_out)
+    utils.gems_assert_close(actual, expected_out, expected_out.dtype)
     for actual_grad, expected_grad in zip(actual_grads, expected_grads):
-        torch.testing.assert_close(actual_grad, expected_grad)
+        utils.gems_assert_close(actual_grad, expected_grad, expected_grad.dtype)
