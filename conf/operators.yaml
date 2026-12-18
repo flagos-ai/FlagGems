@@ -21694,6 +21694,20 @@ ops:
   - Tensor
   stages:
   - alpha: '5.5'
+- id: sparse_compressed_tensor_backward
+  description: Backward of sparse_compressed_tensor through autograd; the values tensor
+    receives the gradient of the output's values and the integer index tensors are
+    non-differentiable, matching ATen.
+  for:
+  - sparse_compressed_tensor.comp_plain_value
+  - sparse_compressed_tensor.comp_plain_value_size
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: sparse_compressed_tensor_unsafe
   description: 'Assembles a sparse compressed (CSR/CSC/BSR/BSC) tensor from its stored
     components without validating the compressed indices; the payload dtype conversion
