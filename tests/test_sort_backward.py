@@ -19,7 +19,6 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from triton import knobs
 
 import flag_gems
-from flag_gems.runtime import torch_device_fn
 
 from . import accuracy_utils as utils
 
@@ -70,9 +69,6 @@ def to_cpu(value):
 
 
 DTYPES = list(dict.fromkeys([*utils.FLOAT_DTYPES, torch.float64]))
-if flag_gems.vendor_name == "ascend" and not utils.fp64_is_supported:
-    # The native NPU sort used for the reference rejects double inputs.
-    DTYPES = utils.FLOAT_DTYPES
 TOL = {
     torch.float16: (0.002, 0.0005),
     torch.bfloat16: (0.016, 0.003),
@@ -186,7 +182,7 @@ def test_registered_forward_backward(op):
         torch.testing.assert_close(a, b, rtol=3e-05, atol=2e-06)
 
 
-_test_sort_edges_DTYPES = DTYPES
+_test_sort_edges_DTYPES = list(dict.fromkeys([*utils.FLOAT_DTYPES, torch.float64]))
 
 
 def close(a, b, dtype):
@@ -209,20 +205,15 @@ def test_rank9_and_scalar_view(dtype):
             "native torch.sort aborts on rank-9 enflame tensors; reference unavailable"
         )
     shape = (2, 1, 2, 1, 2, 1, 2, 1, 2)
-    # Ascend's native random and sort operators are limited to eight axes.
-    # Keep the reference on CPU there and exercise all nine axes in backward.
-    on_ascend = flag_gems.vendor_name == "ascend"
-    device = "cpu" if on_ascend else flag_gems.device
-    x = torch.randn(shape, device=device, dtype=dtype, requires_grad=True)
+    g = torch.randn(4, 8, 2, device=flag_gems.device, dtype=dtype)[..., 1]
+    x = torch.randn(shape, device=g.device, dtype=dtype, requires_grad=True)
     y, index = torch.sort(x, dim=4)
     grad = torch.randn_like(y)
-    expected = torch.autograd.grad(y, x, grad)[0]
-    if on_ascend:
-        grad = grad.flatten().to(flag_gems.device).view(shape)
-        index = index.flatten().to(flag_gems.device).view(shape)
-    actual = flag_gems.sort_backward(grad, index, 4)
-    assert actual.shape == expected.shape
-    close(actual.flatten(), expected.flatten(), dtype)
+    close(
+        flag_gems.sort_backward(grad, index, 4),
+        torch.autograd.grad(y, x, grad)[0],
+        dtype,
+    )
 
 
 @pytest.mark.sort
@@ -253,7 +244,7 @@ def test_index_autograd(op, dtype, strided):
 
 
 _test_sort_prepared_OPS = ["sort"]
-_test_sort_prepared_DTYPES = DTYPES
+_test_sort_prepared_DTYPES = list(dict.fromkeys([*utils.FLOAT_DTYPES, torch.float64]))
 
 
 def _graph(op, dtype, variant):
@@ -306,14 +297,14 @@ def test_prepared_fresh_gradients(op, dtype, variant, layout):
 )
 def test_prepared_current_stream_and_hooks(op, monkeypatch):
     xs, refs, y, expected = _graph("sort", torch.float32, 0)
-    stream = torch_device_fn.Stream()
-    stream.wait_stream(torch_device_fn.current_stream())
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
     events = []
     monkeypatch.setattr(
         knobs.runtime, "launch_enter_hook", lambda metadata: events.append(metadata)
     )
     for value in (2.0, -3.0, 0.5):
-        with torch_device_fn.stream(stream):
+        with torch.cuda.stream(stream):
             g = torch.full_like(y, value)
             got = torch.autograd.grad(y, xs, g, retain_graph=True)
             want = torch.autograd.grad(expected, refs, g, retain_graph=True)
