@@ -714,6 +714,7 @@ from .lift_fresh_copy import lift_fresh_copy
 from .linalg_cholesky import linalg_cholesky
 from .linalg_cross import linalg_cross, linalg_cross_out
 from .linalg_det import linalg_det, linalg_det_out
+from .linalg_eigh import _linalg_eigh, linalg_eigh
 from .linalg_householder_product import linalg_householder_product
 from .linalg_inv import linalg_inv
 from .linalg_inv_ex import linalg_inv_ex
@@ -1434,6 +1435,7 @@ __all__ = [
     "_index_put_impl_",
     "_is_all_true",
     "_is_any_true",
+    "_linalg_eigh",
     "_logcumsumexp",
     "_logcumsumexp_out",
     "_lu_with_info",
@@ -1925,6 +1927,7 @@ __all__ = [
     "linalg_cross_out",
     "linalg_det",
     "linalg_det_out",
+    "linalg_eigh",
     "linalg_householder_product",
     "linalg_inv",
     "linalg_inv_ex",
