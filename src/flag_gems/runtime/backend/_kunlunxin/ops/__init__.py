@@ -235,6 +235,13 @@ from ._sparse_sparse_matmul import (  # noqa: F401
     _sparse_sparse_matmul,
     _sparse_sparse_matmul_out,
 )
+from ._sparse_sum import (  # noqa: F401
+    _sparse_sum,
+    _sparse_sum_dim,
+    _sparse_sum_dim_dtype,
+    _sparse_sum_dim_out,
+    _sparse_sum_dtype,
+)
 from ._sparse_sum_backward import (  # noqa: F401
     _sparse_sum_backward,
     _sparse_sum_backward_out,
@@ -497,6 +504,7 @@ from .diagonal_scatter_backward import diagonal_scatter_backward
 from .diff import diff
 from .digamma import digamma
 from .digamma_ import digamma_
+from .digamma_backward import digamma_backward
 from .dist import dist
 from .div import (
     div_mode,
@@ -1466,8 +1474,13 @@ __all__ = [
     "_sparse_semi_structured_linear",
     "_sparse_sparse_matmul",
     "_sparse_sparse_matmul_out",
+    "_sparse_sum",
     "_sparse_sum_backward",
     "_sparse_sum_backward_out",
+    "_sparse_sum_dim",
+    "_sparse_sum_dim_dtype",
+    "_sparse_sum_dim_out",
+    "_sparse_sum_dtype",
     "_thnn_fused_gru_cell",
     "_thnn_fused_gru_cell_backward",
     "_thnn_fused_gru_cell_backward_out",
@@ -1705,6 +1718,7 @@ __all__ = [
     "diff",
     "digamma",
     "digamma_",
+    "digamma_backward",
     "dist",
     "div_backward",
     "div_mode",
