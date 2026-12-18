@@ -3189,14 +3189,17 @@ _FULL_CONFIG = (
     ("xlogy.OutTensor", xlogy_out),
     ("xlogy.Scalar_Other", xlogy_tensor_scalar),
     ("xlogy.Scalar_Self", xlogy_scalar_tensor),
-    # Autograd fallthrough so XlogyFunction owns the differentiable path: the
-    # device-key override would otherwise drop ATen's xlogy backward, and there
-    # is no aten::xlogy_backward schema to register a kernel under.
+    # Only the generic forward installs XlogyFunction. Forward-only backend
+    # overrides still need ATen's autograd kernel.
     (
         "xlogy.Tensor",
         xlogy,
         None,
-        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if xlogy is _ops.xlogy
+            else ()
+        ),
     ),
     ("xlogy_.Scalar_Other", xlogy_tensor_scalar_),
     ("xlogy_.Tensor", xlogy_),

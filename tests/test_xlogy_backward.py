@@ -292,17 +292,13 @@ def test_xlogy_backward_empty(dtype):
 
 @pytest.mark.xlogy_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
-def test_xlogy_forward_backward_reaches_gems(dtype):
-    """``torch.xlogy`` on the device must build our autograd node.
-
-    This is the wiring check: with the ``xlogy.Tensor`` Autograd fallthrough
-    registered, the forward returns an ``XlogyFunctionBackward`` node. Without
-    it, ATen's own ``XlogyBackward0`` would appear and the Triton backward would
-    never run.
-    """
+def test_xlogy_backward_registered_dispatch(dtype):
+    """Only the generic forward installs XlogyFunctionBackward."""
     self_shape, other_shape = (4, 7), (1, 7)
     base_self, base_other, grad = _make_operands(self_shape, other_shape, dtype)
-    ref_grads = _native_xlogy(base_self, base_other, grad)
+    is_generic = flag_gems.xlogy is flag_gems.ops.xlogy
+    # Native backward rounds low-precision partials before broadcast reduction.
+    ref_grads = _native_xlogy(base_self, base_other, grad, upcast=is_generic)
 
     # Feed the wrapped kernel fresh clones of exactly the values the reference
     # was built from. The reference must be computed BEFORE ``only_enable``:
@@ -316,9 +312,8 @@ def test_xlogy_forward_backward_reaches_gems(dtype):
     try:
         flag_gems.only_enable(lib=lib, include=["xlogy"])
         out = torch.xlogy(self_t, other)
-        assert type(out.grad_fn).__name__ == "XlogyFunctionBackward", type(
-            out.grad_fn
-        ).__name__
+        if is_generic:
+            assert type(out.grad_fn).__name__ == "XlogyFunctionBackward"
         res_sg, res_og = torch.autograd.grad(out, (self_t, other), grad)
     finally:
         lib._destroy()
@@ -331,6 +326,19 @@ def test_xlogy_forward_backward_reaches_gems(dtype):
     utils.gems_assert_close(
         res_og, ref_grads[1], dtype, reduce_dim=_reduce_len(other_shape, grad.shape)
     )
+
+
+@pytest.mark.xlogy_backward
+def test_xlogy_backward_unit_grad():
+    """Forward-only overrides must retain native autograd for positive inputs."""
+    x = torch.tensor([1.0, 2.0, 3.0], device=flag_gems.device, requires_grad=True)
+    y = torch.tensor([0.5, 1.0, 2.0], device=flag_gems.device)
+    with flag_gems.use_gems(include=["xlogy"]):
+        out = torch.xlogy(x, y)
+        assert out.grad_fn is not None
+        (dx,) = torch.autograd.grad(out, x, torch.ones_like(out))
+
+    utils.gems_assert_close(dx, torch.log(utils.to_reference(y, True)), x.dtype)
 
 
 @pytest.mark.xlogy_backward
