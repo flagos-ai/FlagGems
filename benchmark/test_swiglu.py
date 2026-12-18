@@ -55,6 +55,12 @@ except RuntimeError as te_import_error:
     GEMS_OP = None
 
 
+try:
+    from lightop.activation import silu_and_mul_opt as LIGHTOP_SILU_AND_MUL_OPT
+except ImportError:
+    LIGHTOP_SILU_AND_MUL_OPT = None
+
+
 def _te_swiglu(inp, fp8_meta_tensor=None):
     """TE swiglu; kunlunxin TE requires an explicit otype (DType)."""
     if flag_gems.vendor_name == "kunlunxin":
@@ -96,6 +102,21 @@ def test_swiglu():
             gems_op=flag_gems.swiglu,
             dtypes=consts.FLOAT_DTYPES,
         )
+    elif flag_gems.vendor_name == "hygon":
+        # Hygon: prefer vllm-plugin-das / lightop fused kernel when installed;
+        # fall back gracefully to pure PyTorch on clean CI / kanban images.
+        hygon_ref = (
+            lightop_swiglu_golden
+            if LIGHTOP_SILU_AND_MUL_OPT is not None
+            else torch_swiglu_golden
+        )
+        bench = SwigluBenchmark(
+            op_name="swiglu",
+            input_fn=utils.unary_input_fn,
+            torch_op=hygon_ref,
+            gems_op=flag_gems.swiglu,
+            dtypes=consts.FLOAT_DTYPES,
+        )
     else:
         pytest.skip(
             "neither TransformerEngine 'swiglu' nor torch_npu.npu_swiglu is available"
@@ -113,6 +134,22 @@ def enflame_swiglu_golden(input_tensor: torch.Tensor, quantizer=None) -> torch.T
     """Eager torch SwiGLU: silu on the gate half times the shift half."""
     gate, shift = input_tensor.chunk(2, dim=-1)
     return torch.nn.functional.silu(gate) * shift
+
+
+def lightop_swiglu_golden(input_tensor: torch.Tensor) -> torch.Tensor:
+    out = torch.empty(
+        (*input_tensor.shape[:-1], input_tensor.shape[-1] // 2),
+        dtype=input_tensor.dtype,
+        device=input_tensor.device,
+    )
+    LIGHTOP_SILU_AND_MUL_OPT(out, input_tensor)
+    return out
+
+
+def torch_swiglu_golden(input_tensor: torch.Tensor) -> torch.Tensor:
+    x1, x2 = input_tensor.float().chunk(2, dim=-1)
+    out = torch.nn.functional.silu(x1) * x2
+    return out if input_tensor.dtype == torch.float32 else out.to(input_tensor.dtype)
 
 
 class SwigluBenchmark(base.GenericBenchmark):
