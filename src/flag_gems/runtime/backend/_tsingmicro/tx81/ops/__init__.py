@@ -20,7 +20,7 @@ from .acos import acos
 from .acosh import acosh, acosh_
 from .add import add, add_
 from .addcdiv import addcdiv, addcdiv_, addcdiv_out
-from .addcmul import addcmul, addcmul_, addcmul_out
+from .addcmul import addcmul, addcmul_, addcmul_backward, addcmul_out
 from .all import all, all_dim, all_dims
 from .aminmax import aminmax, aminmax_backward
 from .angle import angle
@@ -290,6 +290,7 @@ __all__ = [
     "addcdiv_out",
     "addcmul",
     "addcmul_",
+    "addcmul_backward",
     "addcmul_out",
     "all",
     "all_dim",
