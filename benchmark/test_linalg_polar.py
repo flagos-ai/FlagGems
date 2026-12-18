@@ -34,9 +34,28 @@ def _reference_linalg_polar_out(inp, *, U, H):
     return U, H
 
 
+def _device_linalg_polar(inp, iters=10):
+    scale = torch.sqrt((inp * inp).sum(dim=(-2, -1), keepdim=True))
+    x = inp / scale
+    for _ in range(iters):
+        x = 1.5 * x - 0.5 * (x @ (x.mT @ x))
+    polar_H = x.mT @ inp
+    return x, 0.5 * (polar_H + polar_H.mH)
+
+
+def _device_linalg_polar_out(inp, *, U, H):
+    result_U, result_H = _device_linalg_polar(inp)
+    U.resize_as_(result_U).copy_(result_U)
+    H.resize_as_(result_H).copy_(result_H)
+    return U, H
+
+
 if hasattr(torch.ops.aten, "linalg_polar"):
     TORCH_LINALG_POLAR = torch.ops.aten.linalg_polar.default
     TORCH_LINALG_POLAR_OUT = torch.ops.aten.linalg_polar.out
+elif flag_gems.vendor_name == "kunlunxin":
+    TORCH_LINALG_POLAR = _device_linalg_polar
+    TORCH_LINALG_POLAR_OUT = _device_linalg_polar_out
 else:
     TORCH_LINALG_POLAR = _reference_linalg_polar
     TORCH_LINALG_POLAR_OUT = _reference_linalg_polar_out
