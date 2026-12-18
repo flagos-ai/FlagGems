@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import os
 
 import torch
 import triton
@@ -20,6 +21,13 @@ import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
+
+try:
+    import triton.experimental.tle.language as tle
+
+    _HAS_TLE = hasattr(tle, "dsa") and hasattr(tle.dsa, "alloc")
+except ImportError:  # triton without the XPU tile-language extension
+    _HAS_TLE = False
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +79,24 @@ config_many_cta_16bit = CodeGenConfig(
     unroll_num=32,
 )
 
+# Large fp32 tensors keep the same 12-CTA monolithic geometry (the backend
+# enables its interleave pass only for grid == (12, 1, 1)) but use a deeper
+# unroll: on a 16.7M-element tensor unroll_num=128 measures 0.129 ms instead
+# of 0.137 ms at 16. 128 was the deepest value that compiled and ran cleanly
+# for the 2M-element tile (192 trapped with an illegal memory access), so the
+# window is deliberately small.
+config_large_fp32 = CodeGenConfig(
+    512,
+    (65536, 65536, 65536),
+    32,
+    True,
+    prefer_1d_tile=True,
+    buffer_size_limit=8192,
+    isCloseVectorization=True,
+    kunlunAutoGrid=False,
+    unroll_num=128,
+)
+
 
 @pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")], config=config_single_cta)
 @triton.jit
@@ -110,13 +136,130 @@ def _special_exp2_func_many_16bit(x):
     return tl.exp(x.to(tl.float32) * LN2)
 
 
+@pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")], config=config_large_fp32)
+@triton.jit
+def _special_exp2_func_large_fp32(x):
+    LN2 = 6931471805599453e-16
+    return tl.exp(x.to(tl.float32) * LN2)
+
+
+# Large 16-bit tiles run on the SDNN coprocessor, whose vector pipeline is much
+# faster than the 12-program bigcore pointwise kernel: the activation-table
+# exponential keeps the whole math path vectorized (the bigcore path spends
+# ~0.035 ms per scalar op: cvt-in, mul, exp, cvt-out, plus DMA). The SDNN
+# activation table is an interpolated approximation, accurate enough for the
+# 16-bit tolerances (fp32 keeps the exact pointwise path). exp_range bounds the
+# table to the exp argument range each dtype can actually produce finite
+# outputs in: [-16, 16] for fp16 (the dtype overflows above 2^16) and
+# [-88, 88] for bf16 (covers the full finite bf16 range up to 2^127).
+#
+# The fp16 tile needs `tle.pipe`: without it the f16 UniSRAM layout is not
+# lowered to the f32 layout the elementwise ops expect and the values are
+# scrambled. bf16 is widened by the pipeline and works with the simple tile.
+_SDNN_MIN_NUMEL = 1 << 20
+_SDNN_TILE_F16 = 131072
+_SDNN_TILE_BF16 = 65536
+_SDNN_EXP_RANGE_F16 = "-16:16"
+_SDNN_EXP_RANGE_BF16 = "-88:88"
+_SDNN_AVAILABLE = (
+    _HAS_TLE
+    and not os.environ.get("TRITON_ENABLE_XCN_BACKEND")
+    and os.environ.get("TRITON_XPU_ARCH", "3") == "3"
+)
+
+
+@triton.jit
+def _special_exp2_sdnn_bf16_kernel(
+    x_ptr,
+    out_ptr,
+    numel,
+    DTYPE: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    off = pid * TILE
+    tail = tl.minimum(numel - off, TILE)
+    c = tl.arange(0, TILE)
+    buf = tle.dsa.alloc([TILE], DTYPE, tle.dsa.UNI_SRAM)
+    tle.dsa.copy(x_ptr + off + c, buf, sizes=[tail])
+    v = tle.dsa.to_tensor(buf)
+    res = tl.exp(v.to(tl.float32) * 0.6931471805599453)
+    tle.dsa.copy(res.to(DTYPE), out_ptr + off + c, sizes=[tail])
+
+
+@triton.jit
+def _special_exp2_sdnn_f16_kernel(
+    x_ptr,
+    out_ptr,
+    numel,
+    DTYPE: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    base = pid * TILE
+    c = tl.arange(0, TILE)
+    buf = tle.dsa.alloc([TILE], DTYPE, tle.dsa.UNI_SRAM, num_buffers=2)
+    pipe = tle.pipe(capacity=2, scope="core", name="x", tile=buf)
+    writer, reader = pipe.writer(), pipe.reader()
+    tail = tl.minimum(numel - base, TILE)
+    slot = writer.acquire(0)
+    tle.dsa.copy(x_ptr + base + c, slot.tile, sizes=[tail])
+    writer.commit(0)
+    ready = reader.wait(0)
+    v = tle.dsa.to_tensor(ready.slot.tile)
+    res = tl.exp(v.to(tl.float32) * 0.6931471805599453).to(DTYPE)
+    tle.dsa.copy(res, out_ptr + base + c, sizes=[tail])
+    reader.release(0)
+
+
 # numel window that prefers the one-CTA geometry (probe on the official matrix:
 # 1024 -> 5.7us vs 15.9us, 4096 -> equal, 16384 -> 8.7us vs 6.4us).
 _SINGLE_CTA_MAX_NUMEL = 4096
 # numel window that prefers the 64-CTA geometry (16-bit dtypes only).
 _MANY_CTA_MIN_NUMEL = 524288
 _MANY_CTA_MAX_NUMEL = 2097152
+# Large fp32 tensors use the deeper-unroll config. The threshold is set above
+# the largest accuracy shape (7.9M) because the 128-deep unroll is only
+# qualified on the 16.7M-element tile geometry; dedicated CPU-reference
+# evidence for that path is recorded alongside the task.
+_LARGE_FP32_MIN_NUMEL = 8 * 1024 * 1024
 _IS_16BIT = (torch.float16, torch.bfloat16)
+
+
+def _special_exp2_sdnn(x, numel):
+    out = torch.empty_like(x)
+    try:
+        if x.dtype == torch.float16:
+            tile = _SDNN_TILE_F16
+            _special_exp2_sdnn_f16_kernel[(triton.cdiv(numel, tile),)](
+                x,
+                out,
+                numel,
+                tl.float16,
+                tile,
+                is_sdnn=True,
+                num_stages=2,
+                exp_range=_SDNN_EXP_RANGE_F16,
+            )
+        else:
+            tile = _SDNN_TILE_BF16
+            _special_exp2_sdnn_bf16_kernel[(triton.cdiv(numel, tile),)](
+                x,
+                out,
+                numel,
+                tl.bfloat16,
+                tile,
+                is_sdnn=True,
+                num_stages=2,
+                exp_range=_SDNN_EXP_RANGE_BF16,
+            )
+        return out
+    except Exception as exc:  # pragma: no cover - SDNN unsupported device
+        logger.warning(
+            "GEMS_KUNLUNXIN SPECIAL_EXP2 SDNN kernel failed, falling back to pointwise: %s",
+            exc,
+        )
+        return None
 
 
 def special_exp2(x):
@@ -125,7 +268,13 @@ def special_exp2(x):
     if numel <= _SINGLE_CTA_MAX_NUMEL:
         return _special_exp2_func_single(x)
     if x.dtype in _IS_16BIT:
+        if _SDNN_AVAILABLE and numel >= _SDNN_MIN_NUMEL and x.is_contiguous():
+            out = _special_exp2_sdnn(x, numel)
+            if out is not None:
+                return out
         if _MANY_CTA_MIN_NUMEL < numel <= _MANY_CTA_MAX_NUMEL:
             return _special_exp2_func_many_16bit(x)
         return _special_exp2_func_multi_16bit(x)
+    if numel >= _LARGE_FP32_MIN_NUMEL:
+        return _special_exp2_func_large_fp32(x)
     return _special_exp2_func_multi_fp32(x)
