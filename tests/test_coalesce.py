@@ -201,6 +201,42 @@ def _make_special_values(nnz, dtype, scenario):
     return base.repeat((nnz + base.numel() - 1) // base.numel())[:nnz]
 
 
+_NATIVE_INT_DTYPES = (
+    torch.bool,
+    torch.int8,
+    torch.uint8,
+    torch.int16,
+    torch.int32,
+    torch.int64,
+)
+
+
+def _reference_input(inp):
+    """Return the reference input for coalesce tests.
+
+    Under ``--ref cpu`` ``utils.to_reference`` already moves the input to CPU.
+    In the default device-reference mode Kunlunxin's native ``coalesce`` has no
+    kernel for integer/bool values and raises ``ValueError`` (code 4) before
+    the candidate is reached; its native ``_coalesce`` also miscomputes one
+    value slot for hybrid tensors with dense dimensions. For those inputs
+    build an equivalent, independent CPU copy (indices, values, shape and
+    coalesced flag preserved) and run the reference there; the candidate still
+    executes on its device and all sparse index/value assertions are unchanged.
+    """
+    if (
+        flag_gems.vendor_name == "kunlunxin"
+        and not utils.TO_CPU
+        and (inp.dtype in _NATIVE_INT_DTYPES or inp.dense_dim() != 0)
+    ):
+        return torch.sparse_coo_tensor(
+            inp._indices().to("cpu").clone(),
+            inp._values().to("cpu").clone(),
+            inp.shape,
+            is_coalesced=inp.is_coalesced(),
+        )
+    return utils.to_reference(inp)
+
+
 def _assert_coalesced(res_out, ref_out, dtype, *, equal_nan=False):
     assert res_out.layout == torch.sparse_coo
     assert res_out.shape == ref_out.shape
@@ -224,7 +260,7 @@ def test_coalesce(case, dtype):
     shape, nnz = case
     inp = _make_sparse_input(shape, nnz, dtype)
     assert not inp.is_coalesced()
-    ref_inp = utils.to_reference(inp)
+    ref_inp = _reference_input(inp)
 
     ref_out = torch.ops.aten.coalesce(ref_inp)
     # Call the Gems implementation directly: `import flag_gems` does not install
@@ -255,7 +291,7 @@ def test_coalesce_large_key_space(case, dtype):
     shape, nnz = case
     inp = _make_sparse_input(shape, nnz, dtype)
     assert not inp.is_coalesced()
-    ref_inp = utils.to_reference(inp)
+    ref_inp = _reference_input(inp)
 
     ref_out = torch.ops.aten.coalesce(ref_inp)
     # Call the Gems implementation directly: aten dispatch is not enabled by
@@ -268,14 +304,29 @@ def test_coalesce_large_key_space(case, dtype):
     assert not inp.is_coalesced()
 
 
+def _make_coalesced_input(shape, nnz, dtype):
+    """Build the already-coalesced fixture input.
+
+    This is fixture setup, not the operator under test.  Kunlunxin's native
+    ``coalesce`` has no integer value kernel, so coalescing such an input there
+    fails before the candidate is reached.  Build the same tensor on CPU for
+    that backend and move the finished coalesced COO tensor to the device
+    (values, dtype, shape, layout and the ``is_coalesced`` flag are preserved).
+    """
+    inp = _make_sparse_input(shape, nnz, dtype)
+    if flag_gems.vendor_name == "kunlunxin":
+        return inp.to("cpu").coalesce().to(flag_gems.device)
+    return inp.coalesce()
+
+
 @pytest.mark.coalesce
 @pytest.mark.parametrize("case", _COALESCED_CASES)
 @pytest.mark.parametrize("dtype", _COALESCE_DTYPES)
 def test_coalesce_coalesced_input(case, dtype):
     shape, nnz = case
-    inp = _make_sparse_input(shape, nnz, dtype).coalesce()
+    inp = _make_coalesced_input(shape, nnz, dtype)
     assert inp.is_coalesced()
-    ref_inp = utils.to_reference(inp)
+    ref_inp = _reference_input(inp)
 
     ref_out = torch.ops.aten.coalesce(ref_inp)
     res_out = flag_gems.coalesce(inp)
@@ -292,7 +343,7 @@ def test_coalesce_value_ranges(value_range, dtype, case):
     shape, nnz = case
     inp = _make_sparse_input(shape, nnz, dtype, value_range=value_range)
     assert not inp.is_coalesced()
-    ref_inp = utils.to_reference(inp)
+    ref_inp = _reference_input(inp)
 
     ref_out = torch.ops.aten.coalesce(ref_inp)
     res_out = flag_gems.coalesce(inp)
@@ -316,7 +367,7 @@ def test_coalesce_nan_inf(case, dtype, scenario):
         device=flag_gems.device,
     )
     assert not inp.is_coalesced()
-    ref_inp = utils.to_reference(inp)
+    ref_inp = _reference_input(inp)
 
     ref_out = torch.ops.aten.coalesce(ref_inp)
     res_out = flag_gems.coalesce(inp)
@@ -348,9 +399,19 @@ def test_coalesce_rejects_csr_input():
 @pytest.mark.coalesce
 def test_coalesce_rejects_fp8_input():
     indices = torch.zeros((1, 3), dtype=torch.long, device=flag_gems.device)
-    values = torch.zeros(3, dtype=torch.float8_e4m3fn, device=flag_gems.device)
+    if flag_gems.vendor_name == "kunlunxin":
+        # Kunlunxin's device zero-fill has no fp8 path, so build the identical
+        # fp8 payload on CPU and move it over. This only prepares the rejection
+        # input; the operator calls below still run on the device.
+        values = torch.zeros(3, dtype=torch.float8_e4m3fn).to(flag_gems.device)
+        native_errors = (RuntimeError, ValueError)
+    else:
+        values = torch.zeros(3, dtype=torch.float8_e4m3fn, device=flag_gems.device)
+        native_errors = RuntimeError
     inp = torch.sparse_coo_tensor(indices, values, (4,), device=flag_gems.device)
-    with pytest.raises(RuntimeError):
+    # XPU's native sparse coalesce reports the missing fp8 kernel as
+    # ValueError rather than RuntimeError; either way it must reject the input.
+    with pytest.raises(native_errors):
         torch.ops.aten.coalesce(inp)
     with pytest.raises((NotImplementedError, RuntimeError, TypeError)):
         flag_gems.coalesce(inp)
@@ -369,7 +430,7 @@ def test__coalesce(case, dtype):
     shape, nnz = case
     inp = _make_sparse_input(shape, nnz, dtype)
     assert not inp.is_coalesced()
-    ref_inp = utils.to_reference(inp)
+    ref_inp = _reference_input(inp)
 
     ref_out = torch.ops.aten._coalesce(ref_inp)
     res_out = flag_gems._coalesce(inp)
@@ -386,7 +447,7 @@ def test__coalesce_value_ranges(value_range, dtype, case):
     shape, nnz = case
     inp = _make_sparse_input(shape, nnz, dtype, value_range=value_range)
     assert not inp.is_coalesced()
-    ref_inp = utils.to_reference(inp)
+    ref_inp = _reference_input(inp)
 
     ref_out = torch.ops.aten._coalesce(ref_inp)
     res_out = flag_gems._coalesce(inp)
@@ -410,7 +471,7 @@ def test__coalesce_nan_inf(case, dtype, scenario):
         device=flag_gems.device,
     )
     assert not inp.is_coalesced()
-    ref_inp = utils.to_reference(inp)
+    ref_inp = _reference_input(inp)
 
     ref_out = torch.ops.aten._coalesce(ref_inp)
     res_out = flag_gems._coalesce(inp)
@@ -427,7 +488,7 @@ def test__coalesce_out(case, dtype):
     shape, nnz = case
     inp = _make_sparse_input(shape, nnz, dtype)
     assert not inp.is_coalesced()
-    ref_inp = utils.to_reference(inp)
+    ref_inp = _reference_input(inp)
     out = _make_empty_out(shape, dtype, flag_gems.device)
     ref_out = _make_empty_out(shape, dtype, ref_inp.device)
 
@@ -487,7 +548,7 @@ def test__coalesce_dense_dims(shape, dense_shape, dtype):
         pytest.skip("FP64 is not supported on this backend")
     inp = _make_hybrid_sparse_input(shape, dense_shape, 80, dtype)
     assert not inp.is_coalesced()
-    ref_inp = utils.to_reference(inp)
+    ref_inp = _reference_input(inp)
 
     ref_out = torch.ops.aten._coalesce(ref_inp)
     res_out = flag_gems._coalesce(inp)
@@ -504,7 +565,7 @@ def test__coalesce_out_dense_dims(shape, dense_shape, dtype):
         pytest.skip("FP64 is not supported on this backend")
     inp = _make_hybrid_sparse_input(shape, dense_shape, 80, dtype)
     assert not inp.is_coalesced()
-    ref_inp = utils.to_reference(inp)
+    ref_inp = _reference_input(inp)
     out = _make_empty_hybrid_out(shape, dense_shape, dtype, flag_gems.device)
     ref_out = _make_empty_hybrid_out(shape, dense_shape, dtype, ref_inp.device)
 
@@ -558,15 +619,25 @@ def test__coalesce_rejects_csr_input():
 
 @pytest.mark.underscore_coalesce
 def test__coalesce_rejects_fp8_input():
-    if not utils.fp8_is_supported:
-        # The backend has no device float8 support at all (XPU zero_/copy of
-        # float8 is NOT IMPLEMENTED), so an FP8 sparse COO input cannot be
-        # constructed to exercise the rejection path.
+    # Kunlunxin cannot zero-fill float8 on device, but the identical rejection
+    # input can be prepared on CPU and moved over, so keep exercising the
+    # rejection contract there. Other backends without float8 support skip.
+    if not utils.fp8_is_supported and flag_gems.vendor_name != "kunlunxin":
         pytest.skip("device backend does not support float8 tensors")
     indices = torch.zeros((1, 3), dtype=torch.long, device=flag_gems.device)
-    values = torch.zeros(3, dtype=torch.float8_e4m3fn, device=flag_gems.device)
+    if flag_gems.vendor_name == "kunlunxin":
+        # Kunlunxin's device zero-fill has no fp8 path; prepare the same
+        # rejection input on CPU and move it over before the device calls.
+        values = torch.zeros(3, dtype=torch.float8_e4m3fn).to(flag_gems.device)
+    else:
+        values = torch.zeros(3, dtype=torch.float8_e4m3fn, device=flag_gems.device)
     inp = torch.sparse_coo_tensor(indices, values, (4,), device=flag_gems.device)
-    with pytest.raises(RuntimeError):
+    native_errors = (
+        (RuntimeError, ValueError)
+        if flag_gems.vendor_name == "kunlunxin"
+        else RuntimeError
+    )
+    with pytest.raises(native_errors):
         torch.ops.aten._coalesce(inp)
     with pytest.raises((RuntimeError, NotImplementedError)):
         flag_gems._coalesce(inp)
