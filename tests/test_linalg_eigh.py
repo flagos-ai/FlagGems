@@ -132,12 +132,12 @@ def make_symmetric_matrix(shape, dtype, device, symmetric_only=True):
         # This backend has complex tensors but its eager wrapper rejects the
         # complex/real scalar division below; build the same Hermitian values
         # on the host and move the finished tensor across.
-        A = torch.randn(shape, dtype=dtype)
+        A = utils.randn(shape, dtype=dtype)
         A = (A + A.mH) / 2
         if not symmetric_only and A.shape[-1] >= 2:
-            A = A + torch.triu(0.1 * torch.randn_like(A), diagonal=1)
+            A = A + torch.triu(0.1 * utils.randn_like(A), diagonal=1)
         return A.to(device)
-    A = torch.randn(shape, dtype=dtype, device=device)
+    A = utils.randn(shape, dtype=dtype, device=device)
     if A.is_complex():
         A = (A + A.mH) / 2
     else:
@@ -145,7 +145,7 @@ def make_symmetric_matrix(shape, dtype, device, symmetric_only=True):
     if not symmetric_only and A.shape[-1] >= 2:
         # Perturb the upper triangle only; UPLO="L" must ignore it, "U" must
         # use it. The reference is built with the matching UPLO below.
-        A = A + torch.triu(0.1 * torch.randn_like(A), diagonal=1)
+        A = A + torch.triu(0.1 * utils.randn_like(A), diagonal=1)
     return A
 
 
@@ -623,7 +623,7 @@ def test_linalg_eigh_ascending_order(dtype):
 @pytest.mark.linalg_eigh
 def test_linalg_eigh_nonsquare_raises():
     """A non-square input must raise ValueError on the Gems path."""
-    A = torch.randn(3, 5, dtype=torch.float32, device=flag_gems.device)
+    A = utils.randn(3, 5, dtype=torch.float32, device=flag_gems.device)
     with pytest.raises(ValueError):
         flag_gems.linalg_eigh(A)
 
@@ -876,9 +876,9 @@ def reconstruction_loss(w, v, target, coef):
 def _loss_data(shape, dtype, device, seed):
     """Reconstruction target and eigenvalue coefficients on ``device``."""
     torch.manual_seed(seed)
-    target = torch.randn(shape, dtype=dtype, device=device)
+    target = utils.randn(shape, dtype=dtype, device=device)
     target = (target + target.transpose(-2, -1)) / 2
-    coef = torch.randn(shape[-1], dtype=dtype, device=device)
+    coef = utils.randn(shape[-1], dtype=dtype, device=device)
     return target, coef
 
 
@@ -890,15 +890,15 @@ def _make_eigh_input(shape, dtype, seed=0, asymmetric=False):
         # "scalar type of (self, ret): (kcomplex64, kfloat32) combined is
         # unsupported". Build the same values on the host and move the finished
         # (still complex64) tensor across, preserving value, dtype and shape.
-        a = torch.randn(shape, dtype=dtype)
+        a = utils.randn(shape, dtype=dtype)
         a = (a + a.transpose(-2, -1)) / 2
         if asymmetric:
-            a = a + torch.triu(0.1 * torch.randn_like(a), diagonal=1)
+            a = a + torch.triu(0.1 * utils.randn_like(a), diagonal=1)
         return a.to(flag_gems.device)
-    a = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    a = utils.randn(shape, dtype=dtype, device=flag_gems.device)
     a = (a + a.transpose(-2, -1)) / 2
     if asymmetric:
-        a = a + torch.triu(0.1 * torch.randn_like(a), diagonal=1)
+        a = a + torch.triu(0.1 * utils.randn_like(a), diagonal=1)
     return a
 
 
@@ -987,8 +987,8 @@ def test_linalg_eigh_backward_matches_closed_form_exactly(shape, dtype):
     inp = _make_eigh_input(shape, dtype).requires_grad_()
     w, v = flag_gems.linalg_eigh(inp)
     torch.manual_seed(8)
-    grad_w = torch.randn_like(w)
-    grad_v = torch.randn_like(v)
+    grad_w = utils.randn_like(w)
+    grad_v = utils.randn_like(v)
     (grad,) = torch.autograd.grad((w, v), (inp,), (grad_w, grad_v))
     with ieee_float32_matmul():
         expected = eigh_backward_closed_form(grad_w, grad_v, w.detach(), v.detach())
@@ -1020,8 +1020,8 @@ def test_linalg_eigh_backward_tiled_path_matches_fused(dtype):
     inp = _make_eigh_input((40, 40), dtype).requires_grad_()
     w, v = flag_gems.linalg_eigh(inp)
     torch.manual_seed(9)
-    grad_w = torch.randn_like(w)
-    grad_v = torch.randn_like(v)
+    grad_w = utils.randn_like(w)
+    grad_v = utils.randn_like(v)
     (grad,) = torch.autograd.grad((w, v), (inp,), (grad_w, grad_v))
     with ieee_float32_matmul():
         expected = eigh_backward_closed_form(grad_w, grad_v, w.detach(), v.detach())
@@ -1057,8 +1057,8 @@ def test_linalg_eigh_backward_closed_form(dtype):
     inp = inp.clone().requires_grad_()
     w, v = flag_gems.linalg_eigh(inp)
     torch.manual_seed(2)
-    grad_w = torch.randn_like(w)
-    grad_v = torch.randn_like(v)
+    grad_w = utils.randn_like(w)
+    grad_v = utils.randn_like(v)
     (grad,) = torch.autograd.grad((w, v), (inp,), (grad_w, grad_v))
 
     with ieee_float32_matmul():
@@ -1163,7 +1163,7 @@ def test_linalg_eigh_backward_uplo(dtype, uplo):
         # Seed locally so both sides get identical coefficients regardless of
         # any RNG the other side's forward consumed.
         generator = torch.Generator(device="cpu").manual_seed(5)
-        coef = torch.randn(n, dtype=dtype, generator=generator).to(device)
+        coef = utils.randn(n, dtype=dtype, generator=generator).to(device)
         return target, coef
 
     ref_target, ref_coef = loss_parts(ref_inp.device)
@@ -1243,8 +1243,8 @@ def test_linalg_eigh_backward_complex_not_implemented():
     inp = inp.clone().requires_grad_()
     ref_w, ref_v = torch.linalg.eigh(ref_inp)
     torch.manual_seed(6)
-    grad_w = torch.randn_like(ref_w)
-    grad_v = torch.randn_like(ref_v)
+    grad_w = utils.randn_like(ref_w)
+    grad_v = utils.randn_like(ref_v)
     with pytest.raises(RuntimeError, match="ill-defined"):
         torch.autograd.grad((ref_w, ref_v), (ref_inp,), (grad_w, grad_v))
     # Gems reports the same ambiguity when the differentiable input is seen,
@@ -1326,7 +1326,7 @@ def test_linalg_eigh_backward_expanded_grad(dtype):
     inp = _make_eigh_input((n, n), dtype)
     inp = inp.clone().requires_grad_()
     w, v = flag_gems.linalg_eigh(inp)
-    base = torch.randn(1, dtype=dtype, device=inp.device)
+    base = utils.randn(1, dtype=dtype, device=inp.device)
     grad_w = base.expand(w.shape)
     grad_v = torch.zeros_like(v)
     (grad,) = torch.autograd.grad((w, v), (inp,), (grad_w, grad_v))
