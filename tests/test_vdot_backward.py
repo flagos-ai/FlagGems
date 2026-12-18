@@ -221,16 +221,12 @@ def test_vdot_backward_rejects_non_scalar_grad(dtype):
 @pytest.mark.vdot_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("stride", [1, 2])
-def test_vdot_forward_backward_reaches_gems(dtype, stride):
-    """``torch.vdot`` on the device must build our autograd node.
-
-    This is the wiring check: with the ``vdot`` Autograd fallthrough registered,
-    the forward returns a ``VdotFunctionBackward`` node. Without it ATen's own
-    node would appear and the Triton backward would never run.
-    """
+@pytest.mark.parametrize("unit_grad", [False, True])
+def test_vdot_forward_backward_reaches_gems(dtype, stride, unit_grad):
+    """Both generic and backend-specific forwards must preserve gradients."""
     n = 64
     self_t, other = _make_operands(n, dtype, stride=stride)
-    grad = _grad(dtype)
+    grad = self_t.new_ones(()) if unit_grad else _grad(dtype)
     ref_grads = _native_vdot_grads(self_t, other, grad)
 
     lib = torch.library.Library("aten", "IMPL")
@@ -241,9 +237,8 @@ def test_vdot_forward_backward_reaches_gems(dtype, stride):
         res_other = other.detach().requires_grad_(True)
         assert res_self.stride(0) == res_other.stride(0) == stride
         out = torch.vdot(res_self, res_other)
-        assert type(out.grad_fn).__name__ == "VdotFunctionBackward", type(
-            out.grad_fn
-        ).__name__
+        if flag_gems.vdot is flag_gems.ops.vdot:
+            assert type(out.grad_fn).__name__ == "VdotFunctionBackward"
         res_grads = torch.autograd.grad(out, (res_self, res_other), grad)
     finally:
         lib._destroy()
@@ -251,6 +246,8 @@ def test_vdot_forward_backward_reaches_gems(dtype, stride):
 
     utils.gems_assert_close(res_grads[0], ref_grads[0], dtype)
     utils.gems_assert_close(res_grads[1], ref_grads[1], dtype)
+    if unit_grad:
+        utils.gems_assert_close(res_grads[0], utils.to_reference(other), dtype)
 
 
 @pytest.mark.vdot_backward
@@ -271,7 +268,8 @@ def test_vdot_forward_backward_complex_reaches_gems(dtype, stride):
         res_other = other.detach().requires_grad_(True)
         assert res_self.stride(0) == res_other.stride(0) == stride
         out = torch.vdot(res_self, res_other)
-        assert type(out.grad_fn).__name__ == "VdotFunctionBackward"
+        if flag_gems.vdot is flag_gems.ops.vdot:
+            assert type(out.grad_fn).__name__ == "VdotFunctionBackward"
         res_grads = torch.autograd.grad(out, (res_self, res_other), grad)
     finally:
         lib._destroy()
@@ -292,6 +290,7 @@ def test_vdot_backward_keeps_cpu_autograd():
     (``AutogradCUDA`` on NVIDIA). Regression guard for exactly that.
     """
     lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
     try:
         flag_gems.only_enable(lib=lib, include=["vdot"])
         cpu_leaf = torch.randn(8, requires_grad=True)
@@ -302,3 +301,4 @@ def test_vdot_backward_keeps_cpu_autograd():
         )
     finally:
         lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar

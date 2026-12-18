@@ -3177,14 +3177,17 @@ _FULL_CONFIG = (
     ("var.correction", var_correction),
     ("var.dim", var_dim),
     ("var_mean.correction", var_mean),
-    # Autograd fallthrough so VdotFunction owns the differentiable path: the
-    # device-key override would otherwise drop ATen's vdot backward, and there
-    # is no aten::vdot_backward schema to register a kernel under.
+    # Only the generic vdot builds VdotFunction. Forward-only backend
+    # overrides need ATen's autograd formula.
     (
         "vdot",
         vdot,
         None,
-        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if vdot is _ops.vdot
+            else ()
+        ),
     ),
     ("view_as_complex_copy", view_as_complex_copy),
     ("view_as_real_copy", view_as_real_copy),
