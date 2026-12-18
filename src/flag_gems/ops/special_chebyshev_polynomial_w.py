@@ -181,7 +181,7 @@ def _w_strided_kernel(
         rem = offs
         xoff = tl.zeros((BLOCK,), tl.int32)
         noff = tl.zeros((BLOCK,), tl.int32)
-        for i in range(7, -1, -1):
+        for i in tl.static_range(7, -1, -1):
             d = tl.where(dims[i] > 0, dims[i], 1)
             cc = rem % d
             rem = rem // d
