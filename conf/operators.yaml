@@ -10614,7 +10614,7 @@ ops:
   - stable: '3.0'
 - id: grouped_gemm_w8a8
   description: 'Grouped NT GEMM with unpadded expert rows, FP32 scales and caller-owned
-    BF16 output. Supports per-row/per-channel INT8 scales on Ascend, PPU, and
+    BF16 output. Supports per-row/per-channel INT8 scales on Ascend, Hygon, PPU, and
     MetaX, E4M3FN/FNUZ per-row/per-channel scales on MetaX, and E4M3FN block
     scales on NVIDIA Hopper and MThreads through grouped_gemm_w8a8_fp8.'
   for:
@@ -12889,6 +12889,18 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: linalg_eig_backward
+  description: |
+    Computes input gradients of the eigenvalue decomposition through the linalg_eig autograd wrapper.
+  for:
+    - linalg_eig
+  labels:
+    - aten
+    - KernelGen
+  kind:
+    - Math
+  stages:
+    - beta: '5.6'
 - id: linalg_eigh
   description: 'Computes the eigenvalue decomposition of a symmetric (or Hermitian)
     matrix or a batch of matrices.
@@ -16531,6 +16543,18 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: ne_backward_
+  description: Triton backward implementation and autograd contract for ne_.
+  for:
+  - ne_.Tensor
+  - ne_.Scalar
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: ne_scalar
   description: The scalar version of `ne()`.
   for:
@@ -17120,6 +17144,17 @@ ops:
   - NeuralNetwork
   stages:
   - stable: '2.2'
+- id: nll_loss2d_forward_backward
+  description: Triton backward implementation and autograd contract for nll_loss2d_forward.
+  for:
+  - nll_loss2d_forward
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: nll_loss_backward
   description: Compute the negative log likelihood loss. This is the backward case.
   for:
@@ -17363,6 +17398,17 @@ ops:
   - Tensor
   stages:
   - alpha: '5.3'
+- id: normal_backward_
+  description: Triton backward implementation and autograd contract for normal_.
+  for:
+  - normal_
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: normal_float_float_
   description: 'Returns a tensor of random numbers drawn from separate normal distributions
 
@@ -17646,6 +17692,17 @@ ops:
   - LinearAlg
   stages:
   - alpha: '5.4'
+- id: ormqr_backward
+  description: Triton backward implementation and autograd contract for ormqr.
+  for:
+  - ormqr
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: outer
   description: 'Computes outer product of self and the input vector.
 
@@ -17987,6 +18044,17 @@ ops:
   - Math
   stages:
   - stable: '3.0'
+- id: polar_backward
+  description: Triton backward implementation and autograd contract for polar.
+  for:
+  - polar
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: polygamma
   description: 'Computes the n-th derivative of the digamma function of the input
     (the polygamma function),
@@ -25105,6 +25173,17 @@ ops:
   - Math
   stages:
   - alpha: '5.4'
+- id: unsafe_masked_index_backward
+  description: First-order backward of unsafe_masked_index, using saved forward state.
+  for:
+  - _unsafe_masked_index
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - alpha: 5.6.0
 - id: unsafe_masked_index_put_accumulate
   description: 'Reads values and indices tensors, performs masked scatter accumulation
     on
