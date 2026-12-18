@@ -1037,5 +1037,5 @@ def linalg_cond(A, p=None):
 
 def linalg_cond_p_str(A, p: str):
     """Dispatch wrapper for aten::linalg_cond.p_str (string p values like 'fro', 'nuc')."""
-    logger.debug("GEMS_ENFLAME LINALG_COND_P_STR")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_COND_P_STR")
     return linalg_cond(A, p)
