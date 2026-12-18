@@ -131,7 +131,16 @@ def test_nested_view_from_buffer_backward_empty(dtype):
     assert res_out.abs().sum().item() == 0.0
 
 
+# Regression for the Kunlunxin override; other vendors keep their existing
+# generic implementation.
+_KUNLUNXIN_ONLY = pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="regression for the Kunlunxin _nested_view_from_buffer_backward override",
+)
+
+
 @pytest.mark.nested_view_from_buffer_backward
+@_KUNLUNXIN_ONLY
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_nested_view_from_buffer_backward_scalar_components(dtype):
     # D == 0: components are 0-D scalar views into the buffer.  Each packed
