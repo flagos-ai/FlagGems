@@ -157,6 +157,7 @@ def test_angle_backward_noncontiguous():
 
 
 @pytest.mark.angle_backward
+@utils._SKIP_CUDA_PROFILER_ON_NPU
 def test_angle_backward_single_kernel():
     if flag_gems.vendor_name == "enflame":
         pytest.skip("torch.profiler reports no device_time_total for GCU kernel events")

@@ -140,6 +140,7 @@ def test_repeat_backward_noncontiguous(dtype):
         "count cannot be measured on this backend"
     ),
 )
+@utils._SKIP_CUDA_PROFILER_ON_NPU
 def test_repeat_backward_single_kernel():
     from torch.profiler import ProfilerActivity, profile
 
