@@ -18,9 +18,13 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.copy import copy_
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import broadcastable_to, libentry
 from flag_gems.utils import triton_lang_extension as ext
+
+from .add import add
+from .mm import mm
 
 logger = logging.getLogger(__name__)
 
@@ -220,34 +224,51 @@ def matmuladd_kernel(
     tl.store(c_ptrs, accumulator, mask=c_mask)
 
 
-def matmuladd(input, other, bias):
-    """
-    Matrix multiplication with addition: output = matmul(input, other) + bias
-
-    Vendor kernel with the same GEMM structure as the kunlunxin addmm, but a
-    dtype/shape-adaptive tile (see _tile_config above) that is measurably faster
-    than addmm's fixed square tile on the P800/XPU3 core shapes.
-
-    The bias is materialised to a contiguous (M, N) tensor first: a bias that
-    broadcasts along M (e.g. the 1-D [N] bias used by the official benchmark)
-    reaches the kernel with stride_im == 0, and that broadcast-along-M epilogue
-    load runs ~1.2-1.4x slower than a plain 2-D load on this backend. For an
-    already-contiguous (M, N) bias the broadcast/contiguous is a no-op.
-    """
-    logger.debug("GEMS_KUNLUNXIN MATMULADD")
+def _matmuladd(input, other, bias):
     assert input.shape[1] == other.shape[0], "Incompatible dimensions"
     assert broadcastable_to(
         bias.shape, (input.shape[0], other.shape[1])
     ), "Incompatible input shape"
     M, K = input.shape
     _, N = other.shape
+    out = torch.empty((M, N), device=input.device, dtype=input.dtype)
+    if out.numel() == 0:
+        return out
+
+    if K == 0:
+        # matmul over an empty reduction is zero, leaving just the bias.
+        copy_(out, bias.broadcast_to((M, N)))
+        return out
+
+    # Bias stays a broadcast view: when its inner stride is 1 (the 1-D [N] /
+    # row-broadcast case has stride_im == 0, a contiguous 2-D bias has stride
+    # (N, 1)) the kernel reads it directly through its real stride pair. Any
+    # other layout (column broadcast, transposed, step-2, scalar) is gathered
+    # into contiguous (M, N) storage by the device gather kernel.
+    bias = bias.broadcast_to((M, N))
+    if bias.stride(1) != 1:
+        bias = _materialise_contiguous_2d(bias)
+
+    # Large regular GEMMs use the vendor mm kernel plus a broadcast add.
+    large_regular = (
+        M >= 2048
+        and N >= 2048
+        and K >= 64
+        and M % 64 == 0
+        and N % 64 == 0
+        and K % 64 == 0
+        and input.is_contiguous()
+        and other.is_contiguous()
+        and bias.dtype == input.dtype
+        and other.dtype == input.dtype
+    )
+    if large_regular:
+        return add(mm(input, other), bias)
 
     if _lacks_unit_inner_stride(input):
         input = _materialise_contiguous_2d(input)
     if _lacks_unit_inner_stride(other):
         other = _materialise_contiguous_2d(other)
-    out = torch.empty((M, N), device=input.device, dtype=input.dtype)
-    bias = bias.broadcast_to((M, N)).contiguous()
 
     bm, bn, bk, warps = _tile_config(M, N, input.dtype)
     grid = (triton.cdiv(M, bm) * triton.cdiv(N, bn),)
@@ -280,3 +301,21 @@ def matmuladd(input, other, bias):
             num_stages=3,
         )
     return out
+
+
+def matmuladd(input, other, bias):
+    """
+    Matrix multiplication with addition: output = matmul(input, other) + bias
+
+    Vendor kernel with the same GEMM structure as the kunlunxin addmm, but a
+    dtype/shape-adaptive tile (see _tile_config above) that is measurably faster
+    than addmm's fixed square tile on the P800/XPU3 core shapes.
+
+    The bias is read directly by the kernel through its (stride_im, stride_in)
+    pair when its inner stride is 1 (a 1-D or row-broadcast bias carries
+    stride_im == 0), so no host-side materialisation of the broadcast is
+    needed; other bias layouts are gathered on device. Large regular contiguous
+    GEMMs go through the vendor mm kernel plus a FlagGems broadcast add.
+    """
+    logger.debug("GEMS_KUNLUNXIN MATMULADD")
+    return _matmuladd(input, other, bias)
