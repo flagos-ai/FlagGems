@@ -20,6 +20,7 @@ import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
+from .clamp_max import clamp_max as _clamp_max_forward
 from .clamp_max_backward import clamp_max_backward
 from .clamp_min_backward import clamp_min_backward
 
@@ -74,7 +75,15 @@ def clamp_func_min_tensor(x, mini):
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")], config=clamp_tensor_config)
 @triton.jit
 def clamp_func_max_tensor(x, maxi):
-    return tl.minimum(maxi, x)
+    # Evaluate in fp32 and select NaN operands explicitly: on the bf16
+    # lowering even the fp32 cast + propagate_nan drops a NaN from the second
+    # operand (min(nan, bound) returned bound).
+    xf = x.to(tl.float32)
+    mf = maxi.to(tl.float32)
+    r = tl.minimum(mf, xf)
+    r = tl.where(xf == xf, r, xf)
+    r = tl.where(mf == mf, r, mf)
+    return r
 
 
 def _clamp_out_alloc_ok(a, *others):
@@ -149,7 +158,7 @@ def clamp_func_max(x, maxi):
 )
 @triton.jit
 def clamp_max_func(x, maxi):
-    return tl.minimum(maxi, x)
+    return tl.minimum(maxi, x, propagate_nan=tl.PropagateNan.ALL)
 
 
 class ClampMaxFunction(torch.autograd.Function):
@@ -176,9 +185,7 @@ class ClampMaxFunction(torch.autograd.Function):
             if A.is_floating_point() and type(max_value) in (int, float)
             else None
         )
-        if A.is_floating_point() and type(max_value) in (int, float):
-            return clamp_max_func(A, max_value, out0=torch.empty_like(A))
-        return clamp_max_func(A, max_value)
+        return _clamp_max_forward(A, max_value)
 
     @staticmethod
     def backward(ctx, grad_output):
@@ -195,9 +202,7 @@ def clamp_max(A, max_value):
     # plain kernel launch and does not pay for autograd bookkeeping.
     if torch.is_grad_enabled() and A.requires_grad and not torch.is_tensor(max_value):
         return ClampMaxFunction.apply(A, max_value)
-    if A.is_floating_point() and type(max_value) in (int, float):
-        return clamp_max_func(A, max_value, out0=torch.empty_like(A))
-    return clamp_max_func(A, max_value)
+    return _clamp_max_forward(A, max_value)
 
 
 def clamp_max_(A, max_value):
