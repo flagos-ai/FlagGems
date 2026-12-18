@@ -202,3 +202,16 @@ def test_special_logit_out_inf_input(dtype):
     assert torch.equal(
         ref_nan_mask.cpu(), res_nan_mask.cpu()
     ), f"NaN mask mismatch: ref_nan at {ref_nan_mask}, res_nan at {res_nan_mask}"
+
+
+@pytest.mark.special_logit
+@pytest.mark.special_logit_out
+def test_special_logit_strided():
+    x = torch.rand(3, 8, device=flag_gems.device)[:, ::2]
+    ref = torch.special.logit(utils.to_reference(x), eps=0.01)
+    storage = torch.full((3, 8), -10.0, device=x.device)
+    out = storage[:, ::2]
+    utils.gems_assert_close(flag_gems.special_logit(x, eps=0.01), ref, x.dtype)
+    assert flag_gems.special_logit_out(x, eps=0.01, out=out) is out
+    utils.gems_assert_close(out, ref, x.dtype)
+    assert (storage[:, 1::2] == -10).all()
