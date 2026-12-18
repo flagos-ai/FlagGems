@@ -149,8 +149,17 @@ def log_normal_(self, mean=1.0, std=2.0, *, generator=None):
     device = self.device
     dtype = self.dtype
 
+    # The kernel writes linearly from the base pointer, so a strided self
+    # (e.g. base[:, ::2]) cannot be its destination. Sample into a contiguous
+    # buffer and copy the values into self's layout.
+    out = self
+    if not self.is_contiguous():
+        out = torch.empty(shape, dtype=dtype, device=device)
+
     # Generate log-normal distribution in-place
     log_normal_distribution(
-        shape, device, dtype, mean, std, generator=generator, out=self
+        shape, device, dtype, mean, std, generator=generator, out=out
     )
+    if out is not self:
+        self.copy_(out)
     return self

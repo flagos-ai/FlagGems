@@ -28,3 +28,15 @@ def test_uniform_(shape, dtype):
     flag_gems.uniform_(x, -3, 3)
     assert (x <= 3.0).all()
     assert (x >= -3.0).all()
+
+
+@pytest.mark.uniform_
+def test_uniform__strided_self_keeps_gaps():
+    buf = torch.full((8, 16), -777.0, dtype=torch.float32, device=flag_gems.device)
+    view = buf[:, ::2]
+
+    flag_gems.uniform_(view, -3.0, 3.0)
+
+    assert (view <= 3.0).all()
+    assert (view >= -3.0).all()
+    assert (buf[:, 1::2] == -777.0).all()

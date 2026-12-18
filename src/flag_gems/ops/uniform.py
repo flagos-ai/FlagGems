@@ -127,8 +127,16 @@ def uniform_(self, from_=0.0, to=1.0, *, generator=None):
     philox_seed, philox_offset = philox_backend_seed_offset(
         increment, generator=generator
     )
+    # The kernel writes linearly from the base pointer, so a strided self
+    # (e.g. base[:, ::2]) cannot be its destination. Sample into a contiguous
+    # buffer and copy the values into self's layout.
+    out = self
+    if not self.is_contiguous():
+        out = torch.empty(self.shape, dtype=self.dtype, device=self.device)
     with torch_device_fn.device(self.device):
-        uniform_kernel[grid_fn](self, N, philox_seed, philox_offset, from_, to)
+        uniform_kernel[grid_fn](out, N, philox_seed, philox_offset, from_, to)
+    if out is not self:
+        self.copy_(out)
     return self
 
 
