@@ -42,19 +42,28 @@ def hardsigmoid_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
 
 def hardsigmoid(x: torch.Tensor):
     logger.debug("GEMS HARDSIGMOID")
-    out = torch.empty_like(x)
-    n_elements = x.numel()
+    x_contig = x.contiguous()
+    out = torch.empty_like(x_contig)
+    n_elements = x_contig.numel()
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
-    with torch_device_fn.device(x.device):
-        hardsigmoid_kernel[grid](x, out, n_elements, BLOCK_SIZE=1024)
+    with torch_device_fn.device(x_contig.device):
+        hardsigmoid_kernel[grid](x_contig, out, n_elements, BLOCK_SIZE=1024)
     return out
 
 
 def hardsigmoid_out(x: torch.Tensor, out: torch.Tensor):
     logger.debug("GEMS HARDSIGMOID_OUT")
     assert x.numel() == out.numel()
-    n_elements = x.numel()
+    x_contig = x.contiguous()
+    n_elements = x_contig.numel()
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
-    with torch_device_fn.device(x.device):
-        hardsigmoid_kernel[grid](x, out, n_elements, BLOCK_SIZE=1024)
+    with torch_device_fn.device(x_contig.device):
+        if out.is_contiguous():
+            hardsigmoid_kernel[grid](x_contig, out, n_elements, BLOCK_SIZE=1024)
+        else:
+            # Linear offsets cannot address a strided out; compute into a
+            # contiguous scratch buffer and copy the result into out's layout.
+            tmp = torch.empty(x_contig.shape, dtype=out.dtype, device=out.device)
+            hardsigmoid_kernel[grid](x_contig, tmp, n_elements, BLOCK_SIZE=1024)
+            out.copy_(tmp)
     return out
