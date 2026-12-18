@@ -92,7 +92,10 @@ def test_backward_real_dispatch(name):
         target = getattr(torch.ops.aten, name)
         out = call(target, inputs)
         assert out.grad_fn is not None
-        assert not type(out.grad_fn).__name__.endswith("Backward0")
+        if flag_gems.bernoulli_.__module__ == "flag_gems.ops.bernoulli_":
+            assert not type(out.grad_fn).__name__.endswith("Backward0")
+        else:
+            assert type(out.grad_fn) is type(reference.grad_fn)
         actual = torch.autograd.grad(out, inputs, grad)
     for got, want in zip(actual, expected):
         utils.gems_assert_close(got, utils.to_reference(want), got.dtype)
@@ -144,10 +147,14 @@ def test_backward_uses_gems_compute(name):
 def test_bernoulli_tensor_real_dispatch():
     x = torch.ones(7, device=flag_gems.device, requires_grad=True)
     p = torch.full((7,), 0.5, device=flag_gems.device, requires_grad=True)
+    reference = x.clone().bernoulli_(p)
     with torch.library._scoped_library("aten", "IMPL") as lib:
         flag_gems.only_enable(lib=lib, include=["bernoulli_"])
         out = torch.ops.aten.bernoulli_.Tensor(x.clone(), p)
-        assert type(out.grad_fn).__name__ == "BernoulliTensorFunctionBackward"
+        if flag_gems.bernoulli_.__module__ == "flag_gems.ops.bernoulli_":
+            assert type(out.grad_fn).__name__ == "BernoulliTensorFunctionBackward"
+        else:
+            assert type(out.grad_fn) is type(reference.grad_fn)
         gx, gp = torch.autograd.grad(out, (x, p), torch.ones_like(out))
     assert torch.count_nonzero(gx) == 0
     assert torch.count_nonzero(gp) == 0
@@ -523,3 +530,22 @@ def test_tensor_probability_double(requires_grad):
         for grad in torch.autograd.grad(y, (x, p), torch.ones_like(y)):
             grad.add_(1)
             utils.gems_assert_equal(grad, utils.to_reference(torch.ones_like(grad)))
+
+
+@pytest.mark.bernoulli_
+@pytest.mark.bernoulli_backward_
+def test_registered_bernoulli__gradient():
+    x = torch.ones(3, device=flag_gems.device, requires_grad=True)
+    before = x.detach().clone()
+    grad = torch.tensor([1.0, 2.0, 3.0], device=x.device)
+    with torch.library._scoped_library("aten", "IMPL") as lib:
+        flag_gems.only_enable(lib=lib, include=["bernoulli_"])
+        with pytest.raises(RuntimeError, match="leaf"):
+            x.bernoulli_(0.5)
+        y = x.clone().bernoulli_(0.5)
+        got = torch.autograd.grad(y, x, grad)[0]
+        probs = torch.tensor([0.0, 1.0, 0.0], device=x.device)
+        result = x.clone().bernoulli_(probs)
+        utils.gems_assert_equal(result, utils.to_reference(probs))
+    utils.gems_assert_equal(x, utils.to_reference(before))
+    utils.gems_assert_equal(got, utils.to_reference(torch.zeros_like(x)))
