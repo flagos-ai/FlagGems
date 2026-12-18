@@ -21,6 +21,12 @@ on:
       changed_files:
         type: string
         default: ''
+      ascend_changed_files:
+        type: string
+        default: ''
+      ascend_operator_markers:
+        type: string
+        default: ''
       ops:
         type: string
         default: ''
@@ -85,7 +91,8 @@ jobs:
     with:
       target: ${{ toJSON(matrix) }}
       test_mode: ${{ inputs.test_mode }}
-      changed_files: ${{ inputs.changed_files }}
+      changed_files: ${{ matrix.backend == 'ascend-cann900' && inputs.ascend_changed_files || inputs.changed_files }}
+      operator_markers: ${{ matrix.backend == 'ascend-cann900' && inputs.ascend_operator_markers || '' }}
       ops: ${{ inputs.ops }}
       run_tag: ${{ inputs.run_tag }}
       checkout_ref: ${{ inputs.checkout_ref }}

@@ -185,12 +185,13 @@ for item in $CHANGED_FILES; do
   fi
 done
 
+read -r -a OPS_MARKERS <<< "${OPERATOR_MARKERS:-}"
+
 # Derive pytest markers for changed implementation files. Without this a PR
 # that only touches e.g. src/flag_gems/runtime/backend/_kunlunxin/ops/foo.py
 # runs no tests at all and passes vacuously. The derive script applies the
 # #6359 marker convention (e.g. _pad_enum -> pad_enum), so the markers here
 # match those declared in the test files.
-OPS_MARKERS=()
 if [[ ${#OPS_IMPL_FILES[@]} -gt 0 ]]; then
   # Capture status explicitly: process substitution hides derivation failures.
   if ! derived_markers=$(python3 tools/ci_checks/derive_changed_operators.py \
@@ -199,7 +200,8 @@ if [[ ${#OPS_IMPL_FILES[@]} -gt 0 ]]; then
     exit 1
   fi
   if [[ -n "$derived_markers" ]]; then
-    mapfile -t OPS_MARKERS <<< "$derived_markers"
+    mapfile -t derived_marker_list <<< "$derived_markers"
+    OPS_MARKERS+=("${derived_marker_list[@]}")
   fi
 fi
 
@@ -320,10 +322,12 @@ fi
 # file name (e.g. _pad_enum -> marker pad_enum -> tests/test_pad_enum.py).
 if [[ ${#OPS_MARKERS[@]} -gt 0 ]]; then
   REQUIRED_MARKER_ARGS=()
+  declare -A SEEN_MARKERS=()
   # Build an "m1 or m2 or ..." marker expression.
   MARKER_EXPR=""
   for marker in "${OPS_MARKERS[@]}"; do
-    [[ -z "$marker" ]] && continue
+    [[ -z "$marker" || -n "${SEEN_MARKERS[$marker]:-}" ]] && continue
+    SEEN_MARKERS["$marker"]=1
     REQUIRED_MARKER_ARGS+=("--require-op-marker=$marker")
     if [[ -z "$MARKER_EXPR" ]]; then
       MARKER_EXPR="$marker"

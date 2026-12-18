@@ -46,6 +46,8 @@ jobs:
       pr_id: ${{ steps.get-pr-id.outputs.PR_ID }}
       labels: ${{ fromJSON(steps.get-labels.outputs.result) }}
       requires_triton_tests: ${{ steps.test-requirements.outputs.required }}
+      ascend_files: ${{ steps.ascend-selection.outputs.files }}
+      ascend_markers: ${{ steps.ascend-selection.outputs.markers }}
     steps:
       - id: changed-files
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
@@ -137,6 +139,27 @@ jobs:
             console.log('Labels:', names);
             return JSON.stringify(names);
 
+      - id: ascend-checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        if: >-
+          github.event_name == 'pull_request' && (
+            contains(steps.changed-files.outputs.all_changed_files, 'src/flag_gems/ops/') ||
+            contains(steps.changed-files.outputs.all_changed_files, 'src/flag_gems/__init__.py') ||
+            contains(steps.changed-files.outputs.all_changed_files, 'src/flag_gems/runtime/op_registrar.py') ||
+            contains(steps.changed-files.outputs.all_changed_files, 'tests/test_'))
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: ascend-selection
+        if: steps.ascend-checkout.outcome == 'success'
+        env:
+          CHANGED_FILES: ${{ steps.changed-files.outputs.all_changed_files }}
+          ASCEND_LABELED: ${{ contains(fromJSON(steps.get-labels.outputs.result), 'vendor/Ascend') }}
+        run: |
+          python3 -m pip install pyyaml==6.0.2
+          python3 tools/ci_checks/derive_changed_operators.py --ascend-pr \
+            --base 'HEAD^1' --changed-files "$CHANGED_FILES"
+
   build-doc:
     needs: preprocess
     if: (contains(needs.preprocess.outputs.labels, 'documentation') &&
@@ -169,11 +192,14 @@ jobs:
 
   backend-tests:
     needs: preprocess
-    if: contains(needs.preprocess.outputs.labels, 'vendor/')
+    if: needs.preprocess.outputs.ascend_files != '' || contains(needs.preprocess.outputs.labels, 'vendor/')
     uses: ./.github/workflows/backend-test-matrix.yaml
     with:
+      targets: ${{ needs.preprocess.outputs.ascend_files != '' && '[{"backend":"ascend-cann900"}]' || '[]' }}
       labels: ${{ needs.preprocess.outputs.labels || '[]' }}
       changed_files: ${{ needs.preprocess.outputs.changed_files }}
+      ascend_changed_files: ${{ needs.preprocess.outputs.ascend_files }}
+      ascend_operator_markers: ${{ needs.preprocess.outputs.ascend_markers }}
       run_tag: ${{ needs.preprocess.outputs.pr_id }}
 
   alpha-ops:
@@ -209,7 +235,14 @@ jobs:
             apt-get update && apt-get install -y jq
           fi
       - name: Verify required jobs passed
+        env:
+          ASCEND_FILES: ${{ needs.preprocess.outputs.ascend_files }}
+          BACKEND_RESULT: ${{ needs.backend-tests.result }}
         run: |
+          if [[ -n "$ASCEND_FILES" && "$BACKEND_RESULT" != success ]]; then
+            echo "::error::Targeted Ascend regression did not pass"
+            exit 1
+          fi
           echo '${{ toJSON(needs) }}' | jq .
           failed=$(echo '${{ toJSON(needs) }}' | jq -r \
             '[.[] | select(.result != "success" and .result != "skipped")] | length')
