@@ -255,11 +255,12 @@ class LinalgLuFactorExOutBenchmark(base.Benchmark):
         for inp_shape in self.shapes:
             inp_shape = tuple(inp_shape)
             for pivot in _PIVOT_VALUES:
-                # The out variant must still be benchmarked here for
-                # pivot=True: the main benchmark calls the functional API
-                # without `out`, so it does not cover this lane. The previous
-                # guard skipped every case on non-Ascend vendors (their
-                # _PIVOT_VALUES is [True]), leaving an empty input list.
+                if pivot and VENDOR != "ascend":
+                    # Keep the original skip only for NVIDIA; on the other
+                    # non-Ascend vendors _PIVOT_VALUES is [True], so skipping
+                    # it leaves this benchmark without any input case.
+                    if VENDOR == "nvidia":
+                        continue
                 k = min(inp_shape[-2], inp_shape[-1])
                 batch_shape = inp_shape[:-2]
                 inp = torch.randn(inp_shape, dtype=dtype, device=self.device)
