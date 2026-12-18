@@ -556,6 +556,11 @@ def cummax(
     for i in range(dim):
         M *= shape[i]
     input = input.contiguous()
+    if input.numel() == 0:
+        return (
+            torch.empty_like(input),
+            torch.empty_like(input, dtype=torch.int64),
+        )
     K = input.numel() // M // N
 
     dtype = input.dtype
@@ -574,6 +579,8 @@ def cummax(
         scan_then_fan(input, out, out_indices, M, N, K, compute_dtype)
     else:
         scan_then_fan_loop(input, out, out_indices, M, N, K, compute_dtype)
+    if input.dtype is torch.bool:
+        out = out.to(torch.bool)
     return out, out_indices
 
 
