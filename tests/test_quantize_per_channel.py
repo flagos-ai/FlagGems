@@ -458,12 +458,12 @@ def test_quantize_per_channel_out_matches_aten_out(dtype):
         )
         assert res_r is gems_out
         assert ref_r is aten_out_cpu
-        assert torch.equal(res_r.int_repr().cpu(), ref_r.int_repr())
-        assert torch.equal(
-            res_r.q_per_channel_scales().cpu(), ref_r.q_per_channel_scales()
+        utils.gems_assert_equal(res_r.int_repr(), ref_r.int_repr())
+        utils.gems_assert_equal(
+            res_r.q_per_channel_scales(), ref_r.q_per_channel_scales()
         )
-        assert torch.equal(
-            res_r.q_per_channel_zero_points().cpu(), ref_r.q_per_channel_zero_points()
+        utils.gems_assert_equal(
+            res_r.q_per_channel_zero_points(), ref_r.q_per_channel_zero_points()
         )
         assert res_r.q_per_channel_axis() == ref_r.q_per_channel_axis()
         assert res_r.qscheme() == ref_r.qscheme()
