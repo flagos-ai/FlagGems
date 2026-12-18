@@ -93,12 +93,22 @@ def count_nonzero(x, dim=None):
     if x.is_sparse:
         x = x.to_dense()
 
+    if dim is not None and x.ndim == 0:
+        assert dim in (-1, 0), "Invalid dim"
+        dim = None
+
     if dim is not None:
         assert dim >= -x.ndim and dim < x.ndim, "Invalid dim"
         dim = dim % x.ndim
         shape = x.shape
-        BLOCK_SIZE = 2048
         numel = x.numel()
+        if numel == 0:
+            out_shape = list(shape)
+            del out_shape[dim]
+            if 0 in out_shape:
+                return torch.empty(out_shape, dtype=torch.int64, device=x.device)
+            return torch.zeros(out_shape, dtype=torch.int64, device=x.device)
+        BLOCK_SIZE = 2048
         x = dim_compress(x, dim)
         x = x.contiguous().flatten()
         combin_shape = list(shape)
@@ -127,6 +137,8 @@ def count_nonzero(x, dim=None):
     else:
         x = x.contiguous().flatten()
         numel = x.numel()
+        if numel == 0:
+            return torch.zeros((), dtype=torch.int64, device=x.device)
 
         out = torch.zeros(1, dtype=torch.int64, device=x.device)
 
