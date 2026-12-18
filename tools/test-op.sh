@@ -338,7 +338,11 @@ if [[ ${#OPS_MARKERS[@]} -gt 0 ]]; then
     # must not hide another operator with zero selected tests.
     marker_log="marker-run-${GITHUB_SHA::7}.log"
     # `| tee` would mask pytest's exit status, so read it from PIPESTATUS.
-    coverage run -m pytest -p tools.ci_checks.pytest_required_tests \
+    # Import ci_checks directly: an installed regular package named tools can
+    # shadow the repository's tools namespace package, even on PYTHONPATH.
+    marker_plugin_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+    PYTHONPATH="${marker_plugin_dir}${PYTHONPATH:+:${PYTHONPATH}}" \
+      coverage run -m pytest -p ci_checks.pytest_required_tests \
         "${REQUIRED_MARKER_ARGS[@]}" -s ${EXTRA_OPTS} tests/ -m "${MARKER_EXPR}" \
         2>&1 | tee "${marker_log}"
     rc=${PIPESTATUS[0]}
