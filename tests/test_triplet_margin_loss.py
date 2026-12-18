@@ -202,3 +202,38 @@ def test_triplet_margin_loss_broadcast_and_promotion():
     assert res_out.dtype == torch.float64
     assert res_out.device == anchor.device
     utils.gems_assert_close(res_out, ref_out, torch.float64, atol=1e-6)
+
+
+@pytest.mark.triplet_margin_loss
+@pytest.mark.parametrize("shape", [(1, 1), (1, 3), (4, 17), (1, 65537), (256, 300)])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize("reduction", [0, 1, 2])
+def test_triplet_margin_loss_pinf_unaligned_cols(shape, dtype, swap, reduction):
+    # Regression test for p=+inf when C % BLOCK_C != 0: unmasked padding lanes
+    # must not clamp |a - p + eps|, |a - n + eps|, or |p - n + eps| from below
+    # at |eps| in either the rows or split-cols kernels.
+    eps = 0.125
+    anchor = torch.zeros(shape, dtype=dtype, device=flag_gems.device)
+    if swap:
+        positive = torch.full(shape, 0.5, dtype=dtype, device=flag_gems.device)
+        negative = torch.full(shape, 0.625, dtype=dtype, device=flag_gems.device)
+    else:
+        positive = torch.full(shape, 0.125, dtype=dtype, device=flag_gems.device)
+        negative = torch.full(shape, 0.5, dtype=dtype, device=flag_gems.device)
+        if shape[0] >= 2:
+            # Also exercise |a - n + eps| == 0 < |eps| without cancelling in mean/sum.
+            positive[1::4] = 0.5
+            negative[1::4] = 0.125
+
+    ref_anchor = utils.to_reference(anchor, upcast=True)
+    ref_positive = utils.to_reference(positive, upcast=True)
+    ref_negative = utils.to_reference(negative, upcast=True)
+
+    ref_out = torch.ops.aten.triplet_margin_loss(
+        ref_anchor, ref_positive, ref_negative, 1.0, float("inf"), eps, swap, reduction
+    )
+    res_out = flag_gems.triplet_margin_loss(
+        anchor, positive, negative, 1.0, float("inf"), eps, swap, reduction
+    )
+    utils.gems_assert_close(res_out, ref_out, dtype, atol=1e-4)
