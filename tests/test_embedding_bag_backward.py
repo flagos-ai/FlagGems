@@ -39,6 +39,20 @@ from .test_embedding_bag import (
 )
 
 
+def _oracle_grad_cpu(grad):
+    if (
+        flag_gems.vendor_name == "kunlunxin"
+        and grad.device.type != "cpu"
+        and not grad.is_contiguous()
+        and grad.ndim == 2
+        and grad.t().is_contiguous()
+    ):
+        # P800 hangs on a non-contiguous device->host copy; the transposed
+        # contiguous view carries the same values into the same CPU layout.
+        return grad.t().cpu().t()
+    return grad.cpu()
+
+
 def _backward_oracle(
     grad,
     indices,
@@ -53,7 +67,7 @@ def _backward_oracle(
     psw=None,
 ):
     dtype = grad.dtype
-    grad = grad.cpu().double()
+    grad = _oracle_grad_cpu(grad).double()
     rows = indices.cpu().tolist()
     mapping = mapping.cpu().tolist()
     sizes = sizes.cpu().tolist()
