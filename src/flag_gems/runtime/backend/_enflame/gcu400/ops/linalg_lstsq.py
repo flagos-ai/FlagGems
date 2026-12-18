@@ -2078,6 +2078,7 @@ class _LinalgLstsq(torch.autograd.Function):
 
 
 def linalg_lstsq(A, b, rcond=None, driver=None):
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_LSTSQ")
     if (
         torch.is_grad_enabled()
         and (A.requires_grad or b.requires_grad)

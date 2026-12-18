@@ -544,6 +544,7 @@ class BlockDiagFunction(torch.autograd.Function):
 
 
 def block_diag(*tensors):
+    logger.debug("GEMS_ENFLAME_GCU400 BLOCK_DIAG")
     if len(tensors) == 1 and isinstance(tensors[0], (list, tuple)):
         tensors = tuple(tensors[0])
     if torch.is_grad_enabled() and any(x.requires_grad for x in tensors):

@@ -581,6 +581,7 @@ def col2im(
     stride: List[int],
 ) -> torch.Tensor:
     """Combines an array of sliding local blocks into a large containing tensor."""
+    logger.debug("GEMS_ENFLAME_GCU400 COL2IM")
     if torch.is_grad_enabled() and input.requires_grad:
         return Col2ImFunction.apply(
             input, output_size, kernel_size, dilation, padding, stride
