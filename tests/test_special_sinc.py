@@ -51,8 +51,8 @@ def test_special_sinc_float8(dtype):
     res_out = flag_gems.special_sinc(inp)
 
     assert res_out.dtype == dtype
-    # Reference: compute in fp32, then re-encode as fp8.
-    ref_out = torch.special.sinc(inp.cpu().float()).to(dtype)
+    ref_inp = utils.to_reference(inp)
+    ref_out = torch.special.sinc(ref_inp.float()).to(dtype)
     utils.gems_assert_equal(res_out.view(torch.uint8), ref_out.view(torch.uint8))
 
 
@@ -139,7 +139,8 @@ def test_special_sinc_fp8_grid(shape, dtype):
     res_out = flag_gems.special_sinc(inp)
 
     assert res_out.dtype == dtype
-    ref_out = torch.special.sinc(inp.cpu().float()).to(dtype)
+    ref_inp = utils.to_reference(inp)
+    ref_out = torch.special.sinc(ref_inp.float()).to(dtype)
     utils.gems_assert_equal(res_out.view(torch.uint8), ref_out.view(torch.uint8))
 
 

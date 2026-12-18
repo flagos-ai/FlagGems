@@ -32,8 +32,8 @@ def test_special_log1p_float8(dtype):
     res_out = flag_gems.special_log1p(inp)
 
     assert res_out.dtype == dtype
-    # Reference: compute in fp32, then re-encode as fp8.
-    ref_out = torch.special.log1p(inp.cpu().float()).to(dtype)
+    ref_inp = utils.to_reference(inp)
+    ref_out = torch.special.log1p(ref_inp.float()).to(dtype)
     utils.gems_assert_equal(res_out.view(torch.uint8), ref_out.view(torch.uint8))
 
 
@@ -166,7 +166,8 @@ def test_special_log1p_out_float8(dtype):
     flag_gems.special_log1p_out(inp, out)
 
     assert out.dtype == dtype
-    ref_out = torch.special.log1p(inp.cpu().float()).to(dtype)
+    ref_inp = utils.to_reference(inp)
+    ref_out = torch.special.log1p(ref_inp.float()).to(dtype)
     utils.gems_assert_equal(out.view(torch.uint8), ref_out.view(torch.uint8))
 
 

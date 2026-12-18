@@ -177,7 +177,8 @@ def test_special_modified_bessel_k1_float8(dtype):
     res_out = flag_gems.special_modified_bessel_k1(inp)
 
     assert res_out.dtype == dtype
-    ref_out = torch.ops.aten.special_modified_bessel_k1(inp.cpu().float())
+    ref_inp = utils.to_reference(inp)
+    ref_out = torch.ops.aten.special_modified_bessel_k1(ref_inp.float())
     # fp8 quantization amplifies the kernel's ~4% relative error: worst
     # measured max abs diff over 20 seeds is 0.08 (e4m3) / 0.13 (e5m2),
     # so atol=0.25 leaves ~2x headroom. gems_assert_close upcasts fp8 to
@@ -221,7 +222,8 @@ def test_special_modified_bessel_k1_out_zero_pole():
     inp = torch.tensor(
         [0.0, -0.0, -1.0, 0.5], dtype=torch.float32, device=flag_gems.device
     )
-    ref_out = torch.ops.aten.special_modified_bessel_k1(inp.cpu())
+    ref_inp = utils.to_reference(inp)
+    ref_out = torch.ops.aten.special_modified_bessel_k1(ref_inp)
     out = torch.empty_like(inp)
     flag_gems.special_modified_bessel_k1_out(inp, out)
 

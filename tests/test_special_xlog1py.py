@@ -196,7 +196,9 @@ def test_special_xlog1py_fp8_grid(shape, dtype):
     res_out = flag_gems.special_xlog1py(x, y)
 
     assert res_out.dtype == dtype
-    ref_out = torch.ops.aten.special_xlog1py(x.cpu().float(), y.cpu().float()).to(dtype)
+    ref_x = utils.to_reference(x)
+    ref_y = utils.to_reference(y)
+    ref_out = torch.ops.aten.special_xlog1py(ref_x.float(), ref_y.float()).to(dtype)
     utils.gems_assert_equal(res_out.view(torch.uint8), ref_out.view(torch.uint8))
 
 
