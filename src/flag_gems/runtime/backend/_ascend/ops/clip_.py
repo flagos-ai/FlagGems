@@ -19,6 +19,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.type_utils import convert_scalar_to_dtype
+
 logger = logging.getLogger(__name__)
 
 
@@ -58,9 +60,9 @@ def _clip_kernel(
     # (UNROLL=4 x fp32 x BLOCK=4096 overflows: 1577216 vs 1572864 bits).
     dtype = A_ptr.dtype.element_ty
     if HAS_MIN:
-        mini_v = tl.full((BLOCK,), mini, dtype)
+        mini_v = tl.zeros((BLOCK,), dtype) + mini.to(dtype)
     if HAS_MAX:
-        maxi_v = tl.full((BLOCK,), maxi, dtype)
+        maxi_v = tl.zeros((BLOCK,), dtype) + maxi.to(dtype)
 
     pid = tl.program_id(0)
     nprog = tl.num_programs(0)
@@ -84,15 +86,15 @@ def _clip_kernel(
                 v2 = tl.load(A_ptr + offs2, mask=m2)
                 v3 = tl.load(A_ptr + offs3, mask=m3)
                 if HAS_MIN:
-                    v0 = tl.maximum(mini_v, v0)
-                    v1 = tl.maximum(mini_v, v1)
-                    v2 = tl.maximum(mini_v, v2)
-                    v3 = tl.maximum(mini_v, v3)
+                    v0 = tl.maximum(mini_v, v0, propagate_nan=tl.PropagateNan.ALL)
+                    v1 = tl.maximum(mini_v, v1, propagate_nan=tl.PropagateNan.ALL)
+                    v2 = tl.maximum(mini_v, v2, propagate_nan=tl.PropagateNan.ALL)
+                    v3 = tl.maximum(mini_v, v3, propagate_nan=tl.PropagateNan.ALL)
                 if HAS_MAX:
-                    v0 = tl.minimum(maxi_v, v0)
-                    v1 = tl.minimum(maxi_v, v1)
-                    v2 = tl.minimum(maxi_v, v2)
-                    v3 = tl.minimum(maxi_v, v3)
+                    v0 = tl.minimum(maxi_v, v0, propagate_nan=tl.PropagateNan.ALL)
+                    v1 = tl.minimum(maxi_v, v1, propagate_nan=tl.PropagateNan.ALL)
+                    v2 = tl.minimum(maxi_v, v2, propagate_nan=tl.PropagateNan.ALL)
+                    v3 = tl.minimum(maxi_v, v3, propagate_nan=tl.PropagateNan.ALL)
                 tl.store(A_ptr + offs0, v0)
                 tl.store(A_ptr + offs1, v1, mask=m1)
                 tl.store(A_ptr + offs2, v2, mask=m2)
@@ -108,13 +110,13 @@ def _clip_kernel(
                 v1 = tl.load(A_ptr + offs1, mask=m1)
                 v2 = tl.load(A_ptr + offs2, mask=m2)
                 if HAS_MIN:
-                    v0 = tl.maximum(mini_v, v0)
-                    v1 = tl.maximum(mini_v, v1)
-                    v2 = tl.maximum(mini_v, v2)
+                    v0 = tl.maximum(mini_v, v0, propagate_nan=tl.PropagateNan.ALL)
+                    v1 = tl.maximum(mini_v, v1, propagate_nan=tl.PropagateNan.ALL)
+                    v2 = tl.maximum(mini_v, v2, propagate_nan=tl.PropagateNan.ALL)
                 if HAS_MAX:
-                    v0 = tl.minimum(maxi_v, v0)
-                    v1 = tl.minimum(maxi_v, v1)
-                    v2 = tl.minimum(maxi_v, v2)
+                    v0 = tl.minimum(maxi_v, v0, propagate_nan=tl.PropagateNan.ALL)
+                    v1 = tl.minimum(maxi_v, v1, propagate_nan=tl.PropagateNan.ALL)
+                    v2 = tl.minimum(maxi_v, v2, propagate_nan=tl.PropagateNan.ALL)
                 tl.store(A_ptr + offs0, v0)
                 tl.store(A_ptr + offs1, v1, mask=m1)
                 tl.store(A_ptr + offs2, v2, mask=m2)
@@ -127,11 +129,11 @@ def _clip_kernel(
                 v0 = tl.load(A_ptr + offs0)
                 v1 = tl.load(A_ptr + offs1, mask=m1)
                 if HAS_MIN:
-                    v0 = tl.maximum(mini_v, v0)
-                    v1 = tl.maximum(mini_v, v1)
+                    v0 = tl.maximum(mini_v, v0, propagate_nan=tl.PropagateNan.ALL)
+                    v1 = tl.maximum(mini_v, v1, propagate_nan=tl.PropagateNan.ALL)
                 if HAS_MAX:
-                    v0 = tl.minimum(maxi_v, v0)
-                    v1 = tl.minimum(maxi_v, v1)
+                    v0 = tl.minimum(maxi_v, v0, propagate_nan=tl.PropagateNan.ALL)
+                    v1 = tl.minimum(maxi_v, v1, propagate_nan=tl.PropagateNan.ALL)
                 tl.store(A_ptr + offs0, v0)
                 tl.store(A_ptr + offs1, v1, mask=m1)
     else:
@@ -142,9 +144,9 @@ def _clip_kernel(
             mask = offs < N
             v = tl.load(A_ptr + offs, mask=mask)
             if HAS_MIN:
-                v = tl.maximum(mini_v, v)
+                v = tl.maximum(mini_v, v, propagate_nan=tl.PropagateNan.ALL)
             if HAS_MAX:
-                v = tl.minimum(maxi_v, v)
+                v = tl.minimum(maxi_v, v, propagate_nan=tl.PropagateNan.ALL)
             tl.store(A_ptr + offs, v, mask=mask)
 
 
@@ -229,6 +231,11 @@ def clip_(A, mini=None, maxi=None):
     logger.debug("GEMS_ASCEND CLIP_")
     if mini is None and maxi is None:
         raise ValueError("At least one of 'mini' or 'maxi' must not be None")
+    if not A.dtype.is_floating_point:
+        import importlib
+
+        generic = importlib.import_module("flag_gems.ops.clip")
+        return generic.clip_(A, mini=mini, maxi=maxi)
 
     N = A.numel()
     if N == 0:
@@ -236,8 +243,16 @@ def clip_(A, mini=None, maxi=None):
 
     has_min = mini is not None
     has_max = maxi is not None
-    mini_v = float(mini) if has_min else 0.0
-    maxi_v = float(maxi) if has_max else 0.0
+    if has_min:
+        mini = convert_scalar_to_dtype(mini, A.dtype)
+    if has_max:
+        maxi = convert_scalar_to_dtype(maxi, A.dtype)
+    if A.dtype.is_floating_point:
+        mini_v = float(mini) if has_min else 0.0
+        maxi_v = float(maxi) if has_max else 0.0
+    else:
+        mini_v = int(mini) if has_min else 0
+        maxi_v = int(maxi) if has_max else 0
 
     if A.is_contiguous():
         A_flat = A.view(-1)
