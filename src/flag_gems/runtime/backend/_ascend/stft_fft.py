@@ -21,6 +21,7 @@ from packaging.version import Version
 
 from flag_gems.ops.stft import _frame_args, _load_pair, _pad_index
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.cann_version import get_cann_version
 
 _LOCK = threading.RLock()
 _PLANS = OrderedDict()
@@ -363,7 +364,7 @@ def _fused_stft_supported():
     """Enable the fused path for the CANN 9 / Triton 3.5 release families."""
     try:
         return Version(triton.__version__).release[:2] == (3, 5) and all(
-            Version(torch_npu.utils.get_cann_version(component)).major == 9
+            Version(get_cann_version(component)).major == 9
             for component in ("CANN", "RUNTIME", "COMPILER", "TOOLKIT")
         )
     except Exception:
