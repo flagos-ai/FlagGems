@@ -214,3 +214,33 @@ def test_bf16_paged_mqa_logits_variable_ctx():
             rtol=rtol,
             atol=atol,
         )
+
+
+@pytest.mark.bf16_paged_mqa_logits
+def test_bf16_paged_mqa_logits_strided_block_table():
+    B, next_n, H, ctx_len = 4, 1, 32, 256
+    q, kv_cache, weights, context_lens, block_table, schedule_meta = _make_inputs(
+        B, next_n, H, ctx_len
+    )
+    max_blocks = block_table.shape[1]
+
+    # Every second column is a decoy zero: the kernel must use the logical
+    # block_table columns, not the skipped slots.
+    padded = torch.zeros((B, max_blocks * 2), device=device, dtype=torch.int32)
+    padded[:, ::2] = block_table
+    strided_bt = padded[:, ::2]
+    assert not strided_bt.is_contiguous()
+
+    kwargs = {
+        "q": q,
+        "kv_cache": kv_cache,
+        "weights": weights,
+        "context_lens": context_lens,
+        "schedule_metadata": schedule_meta,
+        "max_context_len": ctx_len,
+        "clean_logits": False,
+    }
+    expected = bf16_paged_mqa_logits(block_table=block_table, **kwargs)
+    actual = bf16_paged_mqa_logits(block_table=strided_bt, **kwargs)
+
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
