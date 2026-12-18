@@ -55,8 +55,8 @@
         </aside>
         <h2>
             <span class="text">1105 statements &nbsp;</span>
-            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">770<span class="text"> run</span></button>
-            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">335<span class="text"> missing</span></button>
+            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">772<span class="text"> run</span></button>
+            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">333<span class="text"> missing</span></button>
             <button type="button" class="exc show_exc button_toggle_exc" value="exc" data-shortcut="x" title="Toggle lines excluded">0<span class="text"> excluded</span></button>
         </h2>
         <p class="text">
@@ -65,7 +65,7 @@
             <a id="nextFileLink" class="nav" href="z_af8271e8e08e3b10_pointwise_dynamic_backup_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.15.2">coverage.py v7.15.2</a>,
-            created at 2026-12-17 09:01 +0000
+            created at 2026-12-18 03:33 +0000
         </p>
         <aside class="hidden">
             <button type="button" class="button_next_chunk" data-shortcut="j"></button>
@@ -1545,7 +1545,7 @@
     <p class="pln"><span class="n"><a id="t1463" href="#t1463">1463</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t1464" href="#t1464">1464</a></span><span class="t">        <span class="key">if</span> <span class="nam">like_tensor</span> <span class="key">is</span> <span class="key">not</span> <span class="key">None</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t1465" href="#t1465">1465</a></span><span class="t">            <span class="key">return</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">empty_like</span><span class="op">(</span><span class="nam">like_tensor</span><span class="op">,</span> <span class="nam">dtype</span><span class="op">=</span><span class="nam">dtype</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t1466" href="#t1466">1466</a></span><span class="t">        <span class="key">return</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">empty</span><span class="op">(</span><span class="nam">shape</span><span class="op">,</span> <span class="nam">dtype</span><span class="op">=</span><span class="nam">dtype</span><span class="op">,</span> <span class="nam">device</span><span class="op">=</span><span class="nam">device</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t1466" href="#t1466">1466</a></span><span class="t">        <span class="key">return</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">empty</span><span class="op">(</span><span class="nam">shape</span><span class="op">,</span> <span class="nam">dtype</span><span class="op">=</span><span class="nam">dtype</span><span class="op">,</span> <span class="nam">device</span><span class="op">=</span><span class="nam">device</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t1467" href="#t1467">1467</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t1468" href="#t1468">1468</a></span><span class="t">    <span class="key">def</span> <span class="nam">_record_output_buffer</span><span class="op">(</span><span class="nam">self</span><span class="op">,</span> <span class="nam">tensor</span><span class="op">:</span> <span class="nam">torch</span><span class="op">.</span><span class="nam">Tensor</span><span class="op">)</span> <span class="op">-></span> <span class="key">None</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t1469" href="#t1469">1469</a></span><span class="t">        <span class="str">"""Cache *tensor* so that a later graph-capture run can reuse it."""</span>&nbsp;</span><span class="r"></span></p>
@@ -1832,10 +1832,10 @@
     <p class="run run2"><span class="n"><a id="t1750" href="#t1750">1750</a></span><span class="t">                        <span class="key">for</span> <span class="nam">dtype</span> <span class="key">in</span> <span class="nam">outputs_dtypes_for_allocation</span>&nbsp;</span><span class="r"></span></p>
     <p class="run run2"><span class="n"><a id="t1751" href="#t1751">1751</a></span><span class="t">                    <span class="op">]</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t1752" href="#t1752">1752</a></span><span class="t">                <span class="key">else</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis show_mis"><span class="n"><a id="t1753" href="#t1753">1753</a></span><span class="t">                    <span class="nam">allocated_outputs</span> <span class="op">=</span> <span class="op">[</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t1754" href="#t1754">1754</a></span><span class="t">                        <span class="nam">self</span><span class="op">.</span><span class="nam">_alloc_output</span><span class="op">(</span><span class="nam">task_shape</span><span class="op">,</span> <span class="nam">dtype</span><span class="op">,</span> <span class="nam">tensors</span><span class="op">[</span><span class="num">0</span><span class="op">]</span><span class="op">.</span><span class="nam">device</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t1755" href="#t1755">1755</a></span><span class="t">                        <span class="key">for</span> <span class="nam">dtype</span> <span class="key">in</span> <span class="nam">outputs_dtypes_for_allocation</span>&nbsp;</span><span class="r"></span></p>
-    <p class="mis mis2 show_mis"><span class="n"><a id="t1756" href="#t1756">1756</a></span><span class="t">                    <span class="op">]</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run"><span class="n"><a id="t1753" href="#t1753">1753</a></span><span class="t">                    <span class="nam">allocated_outputs</span> <span class="op">=</span> <span class="op">[</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t1754" href="#t1754">1754</a></span><span class="t">                        <span class="nam">self</span><span class="op">.</span><span class="nam">_alloc_output</span><span class="op">(</span><span class="nam">task_shape</span><span class="op">,</span> <span class="nam">dtype</span><span class="op">,</span> <span class="nam">tensors</span><span class="op">[</span><span class="num">0</span><span class="op">]</span><span class="op">.</span><span class="nam">device</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t1755" href="#t1755">1755</a></span><span class="t">                        <span class="key">for</span> <span class="nam">dtype</span> <span class="key">in</span> <span class="nam">outputs_dtypes_for_allocation</span>&nbsp;</span><span class="r"></span></p>
+    <p class="run run2"><span class="n"><a id="t1756" href="#t1756">1756</a></span><span class="t">                    <span class="op">]</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t1757" href="#t1757">1757</a></span><span class="t">            <span class="nam">args</span> <span class="op">=</span> <span class="nam">tuple</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
     <p class="run run2"><span class="n"><a id="t1758" href="#t1758">1758</a></span><span class="t">                <span class="op">(</span>&nbsp;</span><span class="r"></span></p>
     <p class="run run2"><span class="n"><a id="t1759" href="#t1759">1759</a></span><span class="t">                    <span class="nam">StridedBuffer</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
@@ -2070,7 +2070,7 @@
             <a class="nav" href="z_af8271e8e08e3b10_pointwise_dynamic_backup_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.15.2">coverage.py v7.15.2</a>,
-            created at 2026-12-17 09:01 +0000
+            created at 2026-12-18 03:33 +0000
         </p>
     </div>
 </footer>
