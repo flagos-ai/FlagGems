@@ -115,7 +115,7 @@ def _reference_bf16_paged_mqa_logits(
 @pytest.mark.parametrize(
     "B, next_n, H, ctx_len",
     TEST_SHAPES,
-    ids=[f"B{b}_N{n}_H{h}_L{l}" for b, n, h, l in TEST_SHAPES],
+    ids=[f"B{b}_N{n}_H{h}_L{seq_len}" for b, n, h, seq_len in TEST_SHAPES],
 )
 def test_bf16_paged_mqa_logits(B, next_n, H, ctx_len):
     q, kv_cache, weights, context_lens, block_table, schedule_meta = _make_inputs(
@@ -214,3 +214,59 @@ def test_bf16_paged_mqa_logits_variable_ctx():
             rtol=rtol,
             atol=atol,
         )
+
+
+@pytest.mark.bf16_paged_mqa_logits
+@pytest.mark.parametrize("H", [32, 64])
+@pytest.mark.parametrize("layout", ["col_slice", "transposed"])
+def test_bf16_paged_mqa_logits_strided_block_table(H, layout):
+    """Strided 2D block_table views (stride(1) != 1) must not read OOB blocks."""
+    torch.manual_seed(0)
+    B, next_n, num_blocks, max_ctx = 2, 1, 8, 128
+    q = torch.randn(B, next_n, H, HEAD_DIM, device=device, dtype=torch.bfloat16)
+    kv_cache = torch.randn(
+        num_blocks, BLOCK_SIZE, 1, HEAD_DIM, device=device, dtype=torch.bfloat16
+    )
+    weights = torch.rand(B * next_n, H, device=device, dtype=torch.float32)
+    context_lens = torch.tensor([[96], [96]], device=device, dtype=torch.int32)
+    sched = torch.zeros((32, 8), device=device, dtype=torch.int32)
+
+    if layout == "col_slice":
+        # Unindexed odd columns carry out-of-range block IDs (999) so any
+        # kernel assuming stride(1) == 1 reads OOB from kv_cache.
+        bt_raw = torch.tensor(
+            [[0, 999, 1, 999], [2, 999, 3, 999]], device=device, dtype=torch.int32
+        )
+        block_table = bt_raw[:, ::2]
+    else:
+        bt_t = torch.tensor([[0, 2], [1, 3]], device=device, dtype=torch.int32)
+        block_table = bt_t.t()
+
+    assert block_table.stride(1) != 1
+
+    triton_out = bf16_paged_mqa_logits(
+        q=q,
+        kv_cache=kv_cache,
+        weights=weights,
+        context_lens=context_lens,
+        block_table=block_table,
+        schedule_metadata=sched,
+        max_context_len=max_ctx,
+        clean_logits=True,
+    )
+    ref_out = _reference_bf16_paged_mqa_logits(
+        q, kv_cache, weights, context_lens, block_table, max_ctx
+    )
+
+    atol = 1e-4 * HEAD_DIM * math.sqrt(H)
+    rtol = 1.6e-2
+    for b in range(B):
+        cl = int(context_lens[b, 0].item())
+        torch.testing.assert_close(
+            triton_out[b, :cl],
+            ref_out[b, :cl],
+            rtol=rtol,
+            atol=atol,
+        )
+        assert bool(torch.isinf(triton_out[b, cl:]).all())
+        assert bool((triton_out[b, cl:] < 0).all())

@@ -148,6 +148,54 @@ def test_geqrf(shape, dtype):
 
 
 @pytest.mark.geqrf
+@pytest.mark.parametrize(
+    "case",
+    ["col_slice", "size1_batch_small", "size1_batch_large"],
+)
+def test_geqrf_strided_views(case):
+    torch.manual_seed(0)
+    if case == "col_slice":
+        # Column-sliced 2D strided view: stride=(8, 2).
+        raw = torch.randn(4, 8, dtype=torch.float32, device=DEVICE)
+        raw[:, ::2].add_(4.0 * torch.eye(4, 4, dtype=torch.float32, device=DEVICE))
+        A = raw[:, ::2]
+        assert not A.is_contiguous()
+    elif case == "size1_batch_small":
+        # Contiguous tensor whose size-1 batch dim carries a non-canonical stride (32 != 16).
+        raw = _well_conditioned((2, 4, 4), torch.float32, DEVICE)
+        A = raw.unsqueeze(0).transpose(0, 1)
+        assert A.is_contiguous() and A.stride(-3) != 4 * 4
+    else:
+        # Large blocked path with the same size-1 non-canonical batch stride.
+        raw = _well_conditioned((2, 200, 100), torch.float32, DEVICE)
+        A = raw.unsqueeze(0).transpose(0, 1)
+        assert A.is_contiguous() and A.stride(-3) != 200 * 100
+
+    ref_A = utils.to_reference(A)
+    ref_a, ref_tau = _reference_geqrf(ref_A)
+    res_a, res_tau = flag_gems.geqrf(A)
+
+    assert res_a.shape == ref_a.shape
+    assert res_tau.shape == ref_tau.shape
+    max_rel = _reconstruction(res_a, res_tau, A)
+    assert max_rel <= 2e-2, f"reconstruction max_rel={max_rel:.3e}"
+
+    ref_R = torch.triu(ref_a.to("cpu").to(torch.float64))
+    res_R = torch.triu(utils.to_cpu(res_a, ref_a).to("cpu").to(torch.float64))
+    k = min(A.shape[-2], A.shape[-1])
+    sgn = torch.sign(res_R.diagonal(dim1=-2, dim2=-1))
+    sgn = torch.where(sgn == 0, torch.ones_like(sgn), sgn)
+    ref_sgn = torch.sign(ref_R.diagonal(dim1=-2, dim2=-1))
+    ref_sgn = torch.where(ref_sgn == 0, torch.ones_like(ref_sgn), ref_sgn)
+    utils.gems_assert_close(
+        res_R[..., :k] * sgn.unsqueeze(-2),
+        ref_R[..., :k] * ref_sgn.unsqueeze(-2),
+        torch.float64,
+        atol=1e-3,
+    )
+
+
+@pytest.mark.geqrf
 def test_geqrf_non_contiguous():
     # transposed (non-contiguous) input must still produce the QR of the
     # logical matrix

@@ -183,6 +183,9 @@ def _geqrf_small_kernel(
     sAb,
     sAm,
     sAn,
+    sab,
+    sam,
+    san,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
@@ -214,7 +217,7 @@ def _geqrf_small_kernel(
         A2 = tl.where((r1[:, None] > j) & (c1[None, :] == j), rpack[:, None], A2)
         A2 = tl.where((r1[:, None] == j) & (c1[None, :] == j), beta, A2)
         tl.store(tau_ptr + b * k + j, tauj)
-    tl.store(a_ptr + b * sAb + rows * sAm + cols * sAn, A2, mask=lmask)
+    tl.store(a_ptr + b * sab + rows * sam + cols * san, A2, mask=lmask)
 
 
 def _geqrf_forward(A):
@@ -237,19 +240,22 @@ def _geqrf_forward(A):
         B *= d
     tau = torch.empty((*shape[:-2], k), dtype=A.dtype, device=A.device)
     if B == 0 or k == 0:
-        return torch.empty_like(A), tau, None
-    sAb = A.stride(-3) if A.dim() > 2 else m * n
-    sAm = A.stride(-2)
-    sAn = A.stride(-1)
+        return torch.empty(shape, dtype=A.dtype, device=A.device), tau, None
+    # A is C-contiguous after _geqrf_contiguous(A). Derive canonical dense
+    # strides from (m, n) rather than A.stride(), because size-1 dimensions can
+    # carry arbitrary strides even when A.is_contiguous() is True.
+    sAb = m * n
+    sAm = n
+    sAn = 1
 
     BM = triton.next_power_of_2(m)
     BN = triton.next_power_of_2(n)
     small_elems = _SMALL_ELEMS_BYTES // A.element_size()
     if BM * BN <= small_elems:
-        a = torch.empty_like(A)
+        a = torch.empty(shape, dtype=A.dtype, device=A.device)
         nw = 8 if BM * BN >= 8192 else (4 if BM * BN >= 2048 else 2)
         _geqrf_small_kernel[(B,)](
-            A, a, tau, m, n, k, sAb, sAm, sAn, BM, BN, num_warps=nw
+            A, a, tau, m, n, k, sAb, sAm, sAn, m * n, n, 1, BM, BN, num_warps=nw
         )
         return a, tau, None
 
