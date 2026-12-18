@@ -21,6 +21,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import config
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as tle
@@ -367,6 +368,24 @@ def _prefix_is_contiguous(sizes: torch.Tensor, padded: torch.Tensor) -> bool:
     )
 
 
+def _try_wrap_packed_values(values, sizes, strides, offsets):
+    # The packed values are private to these two producers. Preserve the
+    # native view for autograd and for installations without the CUDA helper.
+    if config.use_c_extension and values.is_cuda and not values.requires_grad:
+        wrap = getattr(config.c_operators, "_nested_from_packed", None)
+        if (
+            wrap is not None
+            and sizes.ndim == 2
+            and sizes.shape[1] > 0
+            and all(
+                t.is_cpu and t.dtype == torch.int64 and t.is_contiguous()
+                for t in (sizes, strides, offsets)
+            )
+        ):
+            return wrap(values, sizes, strides, offsets)
+    return None
+
+
 def _nested_from_padded(
     padded: torch.Tensor,
     cpu_nested_shape_example: torch.Tensor,
@@ -499,6 +518,9 @@ def _nested_from_padded(
             ),
         )
 
+    result = _try_wrap_packed_values(values, sizes, nested_strides, out_starts)
+    if result is not None:
+        return result
     return torch.ops.aten._nested_view_from_buffer.default(
         values, sizes, nested_strides, out_starts
     )
