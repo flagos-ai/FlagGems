@@ -16,6 +16,7 @@
 
 import pytest
 import torch
+import triton
 
 import flag_gems
 
@@ -31,7 +32,7 @@ APPLY_CASES = [
     (128, 64),
 ]
 
-# Every case in this module compares against the native aten operator, and
+# Every case on GCU needs the native aten operator, and
 # `aten::_sparse_semi_structured_apply` has no CPU and no PrivateUse1 kernel in
 # this build (measured on GCU: `_dispatch_has_kernel_for_dispatch_key` is False
 # for both), so no reference value can be computed. The FlagGems kernel itself
@@ -45,9 +46,36 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-# aten has no CPU kernel for this op, so the CPU-reference (quick-cpu) mode
-# cannot compute a reference; the suite runs in normal mode only.
-@pytest.mark.skipif(cfg.TO_CPU, reason="Unsupported in CPU mode")
+# On KL3 the native op falls back to a missing CPU implementation even
+# for device inputs. Use the independent reference in both pytest modes.
+_KL3 = (
+    flag_gems.vendor_name == "kunlunxin"
+    and triton.runtime.driver.active.get_current_target().arch == 3
+)
+
+
+def _pack_reference(data, mask):
+    a, b, c, d = data.reshape(data.shape[0], -1, 4).unbind(-1)
+    p, q, r, s = mask.reshape(mask.shape[0], -1, 4).unbind(-1)
+    left = torch.where(r & s, c, torch.where(p, a, torch.where(q, b, 0)))
+    right = torch.where(s, d, torch.where(r, c, torch.where(p & q, b, 0)))
+    return torch.stack((left, right), -1).flatten(1)
+
+
+def _apply_reference(x, mask):
+    if not _KL3:
+        return torch.ops.aten._sparse_semi_structured_apply(x, mask)
+    x, mask = x.cpu(), mask.cpu()
+    rows, cols = mask.shape[:2]
+    shifts = torch.arange(8, dtype=torch.uint8, device="cpu")
+    bits = ((mask.unsqueeze(-1) >> shifts) & 1).bool()
+    # Each 8x8 tile contains four 4x4 quadrants in packed byte order.
+    tiles = bits.reshape(rows, cols, 2, 2, 4, 4)
+    keep = tiles.permute(0, 2, 4, 1, 3, 5).reshape(rows * 8, cols * 8)
+    return _pack_reference(x, keep), _pack_reference(x.T, keep.T)
+
+
+@pytest.mark.skipif(cfg.TO_CPU and not _KL3, reason="Unsupported in CPU mode")
 @pytest.mark.sparse_semi_structured_apply
 @pytest.mark.parametrize("M,K", APPLY_CASES)
 @pytest.mark.parametrize("dtype", APPLY_DTYPES)
@@ -58,7 +86,7 @@ def test__sparse_semi_structured_apply(M, K, dtype):
     )
     ref_x = utils.to_reference(x)
     ref_thread_masks = utils.to_reference(thread_masks)
-    ref0, ref1 = torch.ops.aten._sparse_semi_structured_apply(ref_x, ref_thread_masks)
+    ref0, ref1 = _apply_reference(ref_x, ref_thread_masks)
     res0, res1 = flag_gems._sparse_semi_structured_apply(x, thread_masks)
     assert res0.shape == ref0.shape
     assert res1.shape == ref1.shape
@@ -72,5 +100,5 @@ def test_sparse_semi_structured_apply_dispatch():
     x = torch.randn(32, 64, dtype=torch.float16, device=flag_gems.device)
     tm = torch.randint(0, 256, (4, 8, 8), dtype=torch.uint8, device=flag_gems.device)
     res0, res1 = flag_gems._sparse_semi_structured_apply(x, tm)
-    ref0, ref1 = torch.ops.aten._sparse_semi_structured_apply(x, tm)
+    ref0, ref1 = _apply_reference(x, tm)
     assert torch.equal(res0.cpu(), ref0.cpu()) and torch.equal(res1.cpu(), ref1.cpu())
