@@ -713,3 +713,35 @@ def test_index_large_sparse_noncontiguous(dtype, extent):
     actual = flag_gems.index(inp, [index])
     expected = cpu.transpose(0, 1)[torch.tensor([0, -1])]
     utils.gems_assert_equal(actual.cpu(), expected)
+
+
+@pytest.mark.index
+@pytest.mark.parametrize("dtype", [torch.float32])
+def test_index_adjacent_suffix_volume_block_size(dtype):
+    # Trailing slice volume 160 used to select a BLOCK_SIZE1=192 tune config,
+    # which crashed tl.arange(0, BLOCK_SIZE1) ("range must be a power of 2").
+    x = torch.randn((2, 16, 4, 40), dtype=dtype, device=flag_gems.device)
+    k0 = torch.tensor([0, 1], device=flag_gems.device)
+    k1 = torch.tensor([2, 3], device=flag_gems.device)
+
+    ref = torch.ops.aten.index.Tensor(
+        utils.to_reference(x, False), [k0.cpu(), k1.cpu()]
+    )
+    res = flag_gems.index(x, [k0, k1])
+
+    utils.gems_assert_close(res, ref, dtype)
+
+
+@pytest.mark.index
+@pytest.mark.parametrize("dtype", [torch.float32])
+def test_index_scalar_tensor_indices_transposed(dtype):
+    # 0-D tensor indices have no coordinates: the generated kernel must load
+    # indices0_ptr + 0 instead of emitting "indices0_ptr + ,".
+    cpu = torch.randn((2, 16, 64, 4), dtype=dtype).transpose(-2, -1)
+    idx = [torch.tensor(0), torch.tensor(1)]
+
+    expected = torch.ops.aten.index.Tensor(cpu, idx)
+    dev_idx = [item.to(flag_gems.device) for item in idx]
+    actual = flag_gems.index(cpu.to(flag_gems.device), dev_idx)
+
+    utils.gems_assert_close(actual.cpu(), expected, dtype)
