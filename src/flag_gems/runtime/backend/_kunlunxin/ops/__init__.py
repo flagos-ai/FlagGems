@@ -189,6 +189,7 @@ from ._fused_adam import _fused_adam, _fused_adam_
 from ._fused_rms_norm import _fused_rms_norm, _fused_rms_norm_backward  # noqa: F401
 from ._fused_sgd_ import _fused_sgd_, _fused_sgd__tensor_lr  # noqa: F401
 from ._is_all_true import _is_all_true
+from ._is_any_true import _is_any_true
 from ._jagged_to_padded_dense_forward import (  # noqa: F401
     _jagged_to_padded_dense_forward,
 )
@@ -732,6 +733,7 @@ from .linalg_multi_dot_kernel import linalg_multi_dot
 from .linalg_polar import linalg_polar, linalg_polar_out
 from .linalg_slogdet import linalg_slogdet
 from .linalg_solve import linalg_solve
+from .linalg_solve_ex import linalg_solve_ex
 from .linalg_solve_triangular import (
     linalg_solve_triangular,
     linalg_solve_triangular_out,
@@ -1432,6 +1434,7 @@ __all__ = [
     "_histogramdd_from_bin_cts_out",
     "_index_put_impl_",
     "_is_all_true",
+    "_is_any_true",
     "_linalg_eigh",
     "_logcumsumexp",
     "_logcumsumexp_out",
@@ -1947,6 +1950,7 @@ __all__ = [
     "linalg_polar_out",
     "linalg_slogdet",
     "linalg_solve",
+    "linalg_solve_ex",
     "linalg_solve_triangular",
     "linalg_solve_triangular_out",
     "linalg_svd",

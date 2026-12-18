@@ -220,6 +220,20 @@ def pytest_configure(config):
         except AttributeError:
             pass
 
+    # On MThreads, ATen conv runs with TF32 operands by default
+    # (torch.backends.mudnn.allow_tf32 is True), so the device reference
+    # carries ~1e-3 error while the kernels under test compute ieee fp32 --
+    # fp32 conv cases then fail at atol=1e-4 over a difference that lives
+    # entirely in the reference. benchmark/base.py already disables this for
+    # MUSA; disable it for the accuracy suite too.
+    if flag_gems.vendor_name == "mthreads":
+        import torch
+
+        try:
+            torch.backends.mudnn.allow_tf32 = False
+        except AttributeError:
+            pass
+
     if RECORD_JSON:
         report_file = config.getoption("--output")
         if report_file:
