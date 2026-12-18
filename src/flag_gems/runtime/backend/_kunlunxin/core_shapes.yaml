@@ -598,3 +598,21 @@ moe_load_balance_loss_mask:
     - [16384, 64, 4]
     - [32768, 128, 8]
   shape_desc: "T, N_e, K"
+
+multilabel_margin_loss_forward:
+  shapes:
+    - [64, 64]
+    - [256, 64]
+    - [64, 512]
+    - [256, 512]
+    - [64, 1024]
+  shape_desc: "N, C"
+
+multilabel_margin_loss_forward_backward:
+  shapes:
+    - [64, 64]
+    - [256, 64]
+    - [64, 512]
+    - [256, 512]
+    - [64, 1024]
+  shape_desc: "N, C"
