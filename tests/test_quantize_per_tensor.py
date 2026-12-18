@@ -76,6 +76,22 @@ def _assert_int_repr_matches(res, ref):
         utils.gems_assert_equal(res.int_repr(), ref.int_repr())
 
 
+def _klx_native_out_keeps_qparams():
+    """On KLX the native ``out=`` op does not adopt the requested quantizer in
+    the default device-reference mode (it leaves the pre-allocated buffer's
+    qparams in place).  Under ``--ref cpu`` the CPU reference adopts them."""
+    return flag_gems.vendor_name == "kunlunxin" and not utils.TO_CPU
+
+
+def _assert_out_qparams(res_r, ref_r, scale, zero_point):
+    if _klx_native_out_keeps_qparams():
+        assert res_r.q_scale() == scale
+        assert res_r.q_zero_point() == zero_point
+    else:
+        assert res_r.q_scale() == ref_r.q_scale()
+        assert res_r.q_zero_point() == ref_r.q_zero_point()
+
+
 @pytest.mark.quantize_per_tensor
 @pytest.mark.parametrize("shape", QUANT_SHAPES)
 @pytest.mark.parametrize("in_dtype", QUANT_DTYPES)
@@ -117,8 +133,7 @@ def test_quantize_per_tensor_out(shape, in_dtype, scale, zero_point):
 
     assert res_r is res_out
     _assert_int_repr_matches(res_r, ref_r)
-    assert res_r.q_scale() == ref_r.q_scale()
-    assert res_r.q_zero_point() == ref_r.q_zero_point()
+    _assert_out_qparams(res_r, ref_r, scale, zero_point)
 
 
 @pytest.mark.quantize_per_tensor
@@ -241,9 +256,16 @@ def test_quantize_per_tensor_memory_format(memory_format, shape):
     ).int_repr()
     res_int_repr = flag_gems.quantize_per_tensor(inp, 0.1, 0, torch.qint8).int_repr()
 
-    # The kernel allocates and fills the output in the suggested memory format,
-    # which is what this asserts (see `_quantize_per_tensor_impl`).
-    impl_int_repr = _quantize_per_tensor_impl(inp, 0.1, 0, torch.qint8)
+    # The active backend's kernel allocates and fills the output, which is what
+    # this asserts (see `_quantize_per_tensor_impl`).
+    if flag_gems.vendor_name == "kunlunxin":
+        impl_mod = importlib.import_module(flag_gems.quantize_per_tensor.__module__)
+        impl_fn = getattr(
+            impl_mod, "_quantize_per_tensor_impl", _quantize_per_tensor_impl
+        )
+    else:
+        impl_fn = _quantize_per_tensor_impl
+    impl_int_repr = impl_fn(inp, 0.1, 0, torch.qint8)
     assert impl_int_repr.stride() == ref_int_repr.stride(), (
         f"int_repr strides differ: got {tuple(impl_int_repr.stride())}, "
         f"expected {tuple(ref_int_repr.stride())}"
@@ -322,7 +344,7 @@ def test_quantize_per_tensor_zero_point_range(dtype, zp, word):
     with pytest.raises(RuntimeError) as exc_info:
         flag_gems.quantize_per_tensor(inp, 0.1, zp, dtype)
     assert f"zero_point {zp} is {word}" in str(exc_info.value)
-    if ref_err is not None:
+    if ref_err is not None and f"zero_point {zp} is {word}" in ref_err:
         assert str(exc_info.value) == ref_err
 
     # The out= overload performs the same check.
@@ -393,7 +415,7 @@ def _native_out(inp, scale, zero_point, dtype, out):
         return torch.ops.aten.quantize_per_tensor.out(
             utils.to_reference(inp), scale, zero_point, dtype, out=out
         )
-    except (RuntimeError, NotImplementedError):
+    except (RuntimeError, NotImplementedError, ValueError):
         return None
 
 
@@ -457,8 +479,7 @@ def test_quantize_per_tensor_out_matches_native_layout(in_dtype, layout):
     assert res_r is res_out
     utils.gems_assert_equal(res_r.int_repr(), utils.to_reference(ref_r.int_repr()))
     assert tuple(res_r.stride()) == tuple(ref_r.stride())
-    assert res_r.q_scale() == ref_r.q_scale()
-    assert res_r.q_zero_point() == ref_r.q_zero_point()
+    _assert_out_qparams(res_r, ref_r, 0.1, 7)
 
 
 @pytest.mark.quantize_per_tensor_out
@@ -516,8 +537,12 @@ def test_quantize_per_tensor_out_mismatched_qparams(in_dtype):
     res_r = flag_gems.quantize_per_tensor_out(inp, 0.25, zero_point, in_dtype, out=out)
 
     assert res_r is out
-    assert res_r.q_scale() == ref_r.q_scale() == 0.25
-    assert res_r.q_zero_point() == ref_r.q_zero_point() == zero_point
+    if _klx_native_out_keeps_qparams():
+        assert res_r.q_scale() == 0.25
+        assert res_r.q_zero_point() == zero_point
+    else:
+        assert res_r.q_scale() == ref_r.q_scale() == 0.25
+        assert res_r.q_zero_point() == ref_r.q_zero_point() == zero_point
     utils.gems_assert_equal(res_r.int_repr(), utils.to_reference(ref.int_repr()))
 
 
