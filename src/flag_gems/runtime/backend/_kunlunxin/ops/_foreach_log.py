@@ -182,7 +182,7 @@ def _fast_tiling(tensors, inplace):
 
 
 def _foreach_log(self):
-    logger.debug("GEMS _FOREACH_LOG")
+    logger.debug("GEMS_KUNLUNXIN _FOREACH_LOG")
     tensors = check_tensor_list(self)
     tiling = _fast_tiling(tensors, inplace=False)
     if tiling is not None:
@@ -205,7 +205,7 @@ def _foreach_log(self):
 
 
 def _foreach_log_(self):
-    logger.debug("GEMS _FOREACH_LOG_")
+    logger.debug("GEMS_KUNLUNXIN _FOREACH_LOG_")
     tensors = check_tensor_list(self)
     tiling = _fast_tiling(tensors, inplace=True)
     if tiling is not None:

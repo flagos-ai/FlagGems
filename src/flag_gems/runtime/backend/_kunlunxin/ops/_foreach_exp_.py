@@ -199,7 +199,7 @@ def _launch_fused(tensors):
 
 def _foreach_exp_(self):
     """In-place ``aten::_foreach_exp_`` over a TensorList."""
-    logger.debug("GEMS _FOREACH_EXP_")
+    logger.debug("GEMS_KUNLUNXIN _FOREACH_EXP_")
     tensors = check_tensor_list(self)
     if _is_fusable(tensors):
         _launch_fused(tensors)

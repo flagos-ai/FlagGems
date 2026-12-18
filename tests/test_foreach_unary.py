@@ -457,6 +457,34 @@ def test_accuracy_foreach_unary_inplace_writes_through_views(name):
 
 
 @pytest.mark.foreach_unary
+@pytest.mark.foreach_log2_
+@pytest.mark.skipif(
+    not IS_KUNLUNXIN,
+    reason="KLX fused in-place log2: >4-effective-dim non-contiguous view",
+)
+def test_accuracy_foreach_log2_inplace_high_rank_view():
+    """In-place log2 on a view that collapses to five effective strides.
+
+    The KLX fused kernel can flat-address at most four effective dims.  A view
+    with more must be routed through the executor; truncating to the last four
+    drops the outer stride and writes the wrong elements.  This is a regression
+    test for that case, scoped to the backend whose fused path introduced it.
+    """
+    storage = _sample((2, 3, 4, 5, 6), torch.float32, flag_gems.device, "log2")
+    view = storage.permute(0, 2, 4, 1, 3)
+    assert len(view.shape) == 5
+
+    ref_storage = to_reference(storage.clone())
+    ref_view = ref_storage.permute(0, 2, 4, 1, 3)
+
+    torch._foreach_log2_([ref_view])
+    ret = _gems_op("log2", inplace=True)([view])
+
+    del ret
+    gems_assert_close(storage, ref_storage, storage.dtype)
+
+
+@pytest.mark.foreach_unary
 def test_accuracy_foreach_unary_inplace_rejects_overlap():
     """``expand`` aliases one element many times; ATen refuses to write it."""
     src = torch.randn(1, 8, device=flag_gems.device).expand(4, 8)

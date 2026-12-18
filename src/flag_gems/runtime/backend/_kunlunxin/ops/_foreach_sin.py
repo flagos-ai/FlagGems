@@ -527,7 +527,7 @@ def _foreach_sin(self):
     complex kernel in the shared executor), fp64, and longer lists whose launch
     count must stay group-bounded -- goes through the existing executor.
     """
-    logger.debug("GEMS _FOREACH_SIN")
+    logger.debug("GEMS_KUNLUNXIN _FOREACH_SIN")
     tensors = check_tensor_list(self)
     if len(tensors) > _MAX_FUSED or any(t.dtype not in _FAST_DTYPES for t in tensors):
         return apply_unary("sin", tensors, inplace=False)
