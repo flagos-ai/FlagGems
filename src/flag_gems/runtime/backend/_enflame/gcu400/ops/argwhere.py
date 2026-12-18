@@ -539,7 +539,7 @@ def argwhere(input):
     4. Sparse inputs pay one extra counting pass for per-block counts plus
        the serial scan, then the compacting scatter runs as before.
     """
-    logger.debug("GEMS_ENFLAME ARGWHERE")
+    logger.debug("GEMS_ENFLAME_GCU400 ARGWHERE")
 
     inp_ndim = input.ndim
     input = input.contiguous()

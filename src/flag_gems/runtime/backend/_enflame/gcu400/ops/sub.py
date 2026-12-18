@@ -24,6 +24,7 @@ from ..utils.pointwise_dynamic import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
 
+
 # ---------------------------------------------------------------------------
 # Dense binary fast path (identical shape / dtype / contiguous).
 #
@@ -142,6 +143,29 @@ def sub_func_scalar_tensor(x, y, alpha):
 # ---------------------------------------------------------------------------
 
 
+_ALPHA_MUST_NOT_BE_FLOAT = (
+    "For integral input tensors, argument alpha must not be a floating point number."
+)
+
+
+def _check_float_alpha(alpha, a, b):
+    """Mirror aten's alpha contract for integral results.
+
+    ``sub_check`` in aten rejects *any* floating point alpha once the result
+    dtype is integral (``alpha=1.0``/``2.0`` included, not just fractional
+    ones), using this exact wording; the shared ``validate_alpha`` reports a
+    different message, so the backend restates the aten text here.  Bool is
+    skipped on purpose: the bool-operand NotImplementedError wins in aten even
+    when alpha is fractional, and ``validate_alpha`` raises it first.
+    """
+    if not isinstance(alpha, float):
+        return
+    dtype = torch.result_type(a, b)
+    if dtype.is_floating_point or dtype.is_complex or dtype == torch.bool:
+        return
+    raise RuntimeError(_ALPHA_MUST_NOT_BE_FLOAT)
+
+
 def _sub_complex(A, B, alpha):
     if isinstance(alpha, complex):
         raise NotImplementedError(
@@ -153,7 +177,15 @@ def _sub_complex(A, B, alpha):
 
 
 def sub(A, B, *, alpha=1):
-    logger.debug("GEMS_ENFLAME SUB")
+    logger.debug("GEMS_ENFLAME_GCU400 SUB")
+    from flag_gems.utils.arithmetic_contracts import (
+        normalize_binary_devices,
+        validate_alpha,
+    )
+
+    _check_float_alpha(alpha, A, B)
+    validate_alpha(A, B, alpha, subtract=True)
+    A, B = normalize_binary_devices(A, B)
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
         if A.is_complex() or B.is_complex():
             return _sub_complex(A, B, alpha)
@@ -174,7 +206,15 @@ def sub(A, B, *, alpha=1):
 
 
 def sub_(A, B, *, alpha=1):
-    logger.debug("GEMS_ENFLAME SUB_")
+    logger.debug("GEMS_ENFLAME_GCU400 SUB_")
+    from flag_gems.utils.arithmetic_contracts import (
+        normalize_binary_devices,
+        validate_alpha,
+    )
+
+    _check_float_alpha(alpha, A, B)
+    validate_alpha(A, B, alpha, inplace=True, subtract=True)
+    A, B = normalize_binary_devices(A, B, inplace=True)
     if isinstance(B, torch.Tensor):
         if A.is_complex() or B.is_complex():
             A.copy_(_sub_complex(A, B, alpha))

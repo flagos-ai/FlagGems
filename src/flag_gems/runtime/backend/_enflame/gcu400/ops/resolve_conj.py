@@ -212,7 +212,7 @@ def _raw_int32_view(t: torch.Tensor, words: int) -> torch.Tensor:
 
 
 def resolve_conj(A: torch.Tensor) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME RESOLVE_CONJ")
+    logger.debug("GEMS_ENFLAME_GCU400 RESOLVE_CONJ")
     if not A.is_conj():
         # ATen semantics: resolve_conj on a tensor without the bit returns
         # the input itself, no copy.
