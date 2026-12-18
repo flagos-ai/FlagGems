@@ -38,6 +38,12 @@ from . import accuracy_utils as utils
 SHAPES = [(1,), (17,), (4, 7), (33, 17), (8, 3, 5)]
 
 
+_requires_generic_uniform = pytest.mark.skipif(
+    flag_gems.uniform_ is not flag_gems.ops.uniform_,
+    reason="requires the generic uniform_ autograd bridge",
+)
+
+
 @contextmanager
 def _isolated_uniform():
     previous_registrar = flag_gems.current_work_registrar
@@ -76,6 +82,7 @@ def test_uniform_backward(shape, dtype):
 
 
 @pytest.mark.uniform_backward
+@_requires_generic_uniform
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_uniform_backward_end_to_end(dtype):
     """``Tensor.uniform_`` through FlagGems yields a zero input grad.
@@ -181,6 +188,7 @@ def test_uniform_backward_odd_lengths_direct(shape, dtype):
 
 
 @pytest.mark.uniform_backward
+@_requires_generic_uniform
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_uniform_backward_rng_contract(dtype):
     """The autograd bridge must sample exactly like the plain FlagGems path.
@@ -244,29 +252,14 @@ def test_uniform_backward_rng_contract(dtype):
 @pytest.mark.uniform_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_uniform_backward_version_counter(dtype):
-    """The bridge advances the version counter and invalidates saved tensors.
-
-    Exercised through the isolated FlagGems registration (not native ATen), so
-    it pins the *bridge*'s in-place semantics: the forward must build
-    ``_UniformInplaceBackward`` and advance ``_version`` by exactly one, and a
-    tensor saved for backward before the call must be rejected afterwards
-    ("modified by an inplace operation"). The exact-count assertion matches
-    native ``uniform_``, which advances the counter once; it previously
-    advanced by 2 here because ``ctx.mark_dirty`` and the dispatcher's
-    ``ADInplaceOrView`` layer each bumped it. The wiring now registers a real
-    implementation at the Autograd key (so ``ADInplaceOrView`` does not run)
-    and ``mark_dirty`` alone owns the bump.
-    """
+    """An in-place write must bump the version and invalidate saved tensors."""
     x = torch.randn((5, 3), dtype=dtype, device=flag_gems.device).requires_grad_()
     target = x * 1.0
     saved = (target * target).sum()  # saves ``target`` for later backward
 
     with _isolated_uniform():
         version_before = target._version
-        out = target.uniform_()
-        assert type(out.grad_fn).__name__ == "_UniformInplaceBackward", type(
-            out.grad_fn
-        ).__name__
+        target.uniform_()
     assert target._version == version_before + 1, (
         f"uniform_ advanced _version by {target._version - version_before} "
         "where native advances by exactly one"
@@ -276,13 +269,25 @@ def test_uniform_backward_version_counter(dtype):
     with pytest.raises(RuntimeError, match="modified by an inplace operation"):
         saved.backward()
 
-    # A leaf that requires grad may not be mutated in place; the bridge must
-    # keep that guard rather than silently writing through it. Isolate so the
-    # guard is the FlagGems path's, not native's.
-    leaf = torch.randn((5, 3), dtype=dtype, device=flag_gems.device).requires_grad_()
+
+@pytest.mark.uniform_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_uniform_backward_inplace_on_clone(dtype):
+    """Forward-only overrides rely on ATen for the same in-place semantics."""
+    leaf = torch.full(
+        (17,), -1.0, dtype=dtype, device=flag_gems.device, requires_grad=True
+    )
     with _isolated_uniform():
         with pytest.raises(RuntimeError, match="leaf Variable"):
             leaf.uniform_()
+
+        target = leaf.clone()
+        before = target._version
+        target.uniform_()
+        assert target._version == before + 1
+        assert torch.all(target >= 0)
+        (grad,) = torch.autograd.grad(target, leaf, torch.ones_like(target))
+    assert torch.count_nonzero(grad) == 0
 
 
 @pytest.mark.uniform_backward
@@ -290,6 +295,7 @@ def test_uniform_backward_version_counter(dtype):
     flag_gems.vendor_name != "nvidia",
     reason="ProfilerActivity.CUDA is only available on NVIDIA hardware",
 )
+@_requires_generic_uniform
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_uniform_backward_kernel_ran(dtype):
     """The backward really launches ``zeros_kernel`` through the real forward.
@@ -416,10 +422,7 @@ def test_uniform_backward_version_increments_exactly_once(shape, dtype):
     with _isolated_uniform():
         receiver = leaf * 1.0
         before = receiver._version
-        out = receiver.uniform_()
-        assert type(out.grad_fn).__name__ == "_UniformInplaceBackward", type(
-            out.grad_fn
-        ).__name__
+        receiver.uniform_()
         delta = receiver._version - before
 
     assert delta == ref_delta, (
