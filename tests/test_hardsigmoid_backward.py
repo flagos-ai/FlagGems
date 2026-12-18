@@ -36,3 +36,12 @@ def test_hardsigmoid_backward(shape, dtype):
     res_out = flag_gems.hardsigmoid_backward(grad_output, inp)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.hardsigmoid_backward
+def test_hardsigmoid_backward_collapsed_strides():
+    # Keep the backing storage large enough to expose a stale outer stride.
+    x = torch.zeros(32, device=flag_gems.device)[:8].view(2, 4)[:, ::2]
+    grad = torch.arange(16, device=x.device, dtype=x.dtype)[:4].view(2, 2)
+    actual = flag_gems.hardsigmoid_backward(grad, x)
+    utils.gems_assert_close(actual, utils.to_reference(grad) / 6, x.dtype)

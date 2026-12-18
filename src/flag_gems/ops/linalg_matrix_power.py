@@ -2531,6 +2531,9 @@ def linalg_matrix_power(
             f"got {A.device}"
         )
 
+    # The power kernels index each matrix as a packed row-major tile.
+    A = A.contiguous()
+
     # ---- negative n ----
     upcast = False
     if n < 0:
@@ -2584,15 +2587,9 @@ def linalg_matrix_power(
     batch_size = A_flat.shape[0]
     batch_stride = m * m
 
-    if out is not None:
-        if upcast:
-            # fp64 compute buffer (the kernels produce fp64); cast to fp32 out
-            # at the end.
-            out_flat = torch.empty(
-                batch_size, m, m, dtype=torch.float64, device=A.device
-            )
-        else:
-            out_flat = out.reshape(-1, m, m)
+    direct_out = out is not None and not upcast and out.is_contiguous()
+    if direct_out:
+        out_flat = out.view(-1, m, m)
     else:
         out_flat = torch.empty(batch_size, m, m, dtype=A.dtype, device=A.device)
 
@@ -2674,7 +2671,7 @@ def linalg_matrix_power(
         out_flat = out_flat.squeeze(0)
 
     if out is not None:
-        if upcast:
+        if not direct_out:
             out.copy_(out_flat)
         return out
     return out_flat

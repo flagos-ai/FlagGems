@@ -161,3 +161,11 @@ def test_linalg_vander_with_N_complex(shape, N, dtype):
     assert res_out.device == x.device
     assert res_out.dtype == x.dtype
     _assert_vander_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.linalg_vander
+def test_linalg_vander_strided():
+    x = torch.tensor([1.0, 99.0, 2.0, 99.0, 3.0], device=flag_gems.device)[::2]
+    utils.gems_assert_equal(
+        flag_gems.linalg_vander(x, N=3), torch.linalg.vander(utils.to_reference(x), N=3)
+    )

@@ -235,3 +235,15 @@ def test_invalid_shape_rejected(shape):
     )
     with pytest.raises(RuntimeError):
         torch.ops.aten.linalg_matrix_power(A, 2)
+
+
+@pytest.mark.linalg_matrix_power
+@pytest.mark.linalg_matrix_power_out
+def test_linalg_matrix_power_strided():
+    a = torch.arange(8, device=flag_gems.device, dtype=torch.float32).view(2, 4)[:, ::2]
+    ref = torch.linalg.matrix_power(utils.to_reference(a), 3)
+    storage = torch.full((2, 4), -1.0, device=a.device)
+    out = storage[:, ::2]
+    assert flag_gems.linalg_matrix_power(a, 3, out=out) is out
+    utils.gems_assert_close(out, ref, a.dtype)
+    assert (storage[:, 1::2] == -1).all()

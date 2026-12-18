@@ -73,7 +73,7 @@ def index_select_backward(grad, self_sizes, dim, index):
     if index.ndim == 0:
         index = index.unsqueeze(0)
 
-    index = index.to(torch.int64)
+    index = index.to(torch.int64).contiguous()
     index_len = index.numel()
 
     dim = dim if dim >= 0 else dim + len(self_sizes)
