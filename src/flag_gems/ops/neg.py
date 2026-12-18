@@ -38,10 +38,10 @@ def _negative_value(x):
     # Arithmetic 0-x may lose the sign of +0. Flip finite/inf sign bits
     # explicitly; keep the native, dtype-dependent arithmetic NaN behavior.
     if (
-        x.dtype == tl.float64
-        or x.dtype == tl.float32
-        or x.dtype == tl.float16
-        or x.dtype == tl.bfloat16
+        (x.dtype == tl.float64)
+        | (x.dtype == tl.float32)
+        | (x.dtype == tl.float16)
+        | (x.dtype == tl.bfloat16)
     ):
         width: tl.constexpr = x.dtype.primitive_bitwidth
         integer_type: tl.constexpr = (

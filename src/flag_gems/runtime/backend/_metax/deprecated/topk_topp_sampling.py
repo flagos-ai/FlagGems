@@ -981,11 +981,12 @@ def fl_fast_topp_gumbel_sample(
     out_flat = out.view(-1) if contig_out else torch.empty((B,), dtype=out.dtype, device=dev)
     if all_greedy:
         # Batch-wide greedy fast path: skip Top-P / Gumbel kernel launch and run pure argmax.
-        from flag_gems.ops.argmax import argmax as _fg_argmax
+        from flag_gems.ops.argmax import argmax_kernel_inner
 
-        _fg_argmax(logits, dim=-1, keepdim=False, out=out_flat)
+        with torch.cuda.device(dev):
+            argmax_kernel_inner[(B, 1, 1)](logits.contiguous(), out_flat, B, V)
         if not contig_out:
-            out.view(-1).copy_(out_flat)
+            out.copy_(out_flat.view(out.shape))
         return out
 
     has_topp = p is not None
@@ -1036,7 +1037,7 @@ def fl_fast_topp_gumbel_sample(
             num_stages=(3 if has_topp else 2),
         )
     if not contig_out:
-        out.view(-1).copy_(out_flat)
+        out.copy_(out_flat.view(out.shape))
     return out
 
 

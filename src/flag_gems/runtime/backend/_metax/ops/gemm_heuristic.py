@@ -19,7 +19,7 @@ Hardware First-Principles on MetaX C500 (`xcore1000`):
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import functools
 import math
 from typing import Any
@@ -239,13 +239,26 @@ def _pick_2stage_splitk(N: int, K: int, bk: int, nsg: int, num_sms: int) -> int:
 
 @functools.lru_cache(maxsize=512)
 def solve_w8a8_tuning_for_bucket(spec: LayerSpec, m_rep: int, topo: DeviceTopology | None = None) -> TuningSpec:
+    """Limit wide NT tiles on MetaX devices with a 64 KiB LDS budget."""
+    if topo is None:
+        topo = get_device_topology()
+    tile = _select_w8a8_tuning_for_bucket(spec, m_rep, topo)
+    if (
+        topo.smem_capacity_bytes <= 64 * 1024
+        and tile.kind == "nt"
+        and tile.bm == 256
+        and max(tile.bn0, tile.bn1) >= 128
+    ):
+        return replace(tile, bm=128)
+    return tile
+
+
+def _select_w8a8_tuning_for_bucket(spec: LayerSpec, m_rep: int, topo: DeviceTopology) -> TuningSpec:
     """Derive a wave-quantization-aware W8A8 `TuningSpec` for `(spec, m_rep)` on MetaX C500.
 
     Balances 104-CU wave efficiency, `8 MiB` L2 weight residency (`w_bytes` vs `l2`), and Split-K
     reduction cost across representative `log2(M)` buckets (`m_rep in {8, 16, 32, 64, 128, 256, 512, 1024, 2048}`).
     """
-    if topo is None:
-        topo = get_device_topology()
     N, K, C, l2 = spec.N, spec.K, topo.num_sms, topo.l2_cache_bytes
     nsg = spec.small_m_scale_groups if m_rep <= spec.small_m_group_max_m else spec.large_m_scale_groups
     w_bytes, bk_hi = N * K, (128 if (K % (max(1, nsg) * 128)) == 0 else 64)
