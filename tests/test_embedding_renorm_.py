@@ -50,9 +50,16 @@ def test_embedding_renorm_(shape, dtype, norm_type, max_norm):
         0, num_embeddings, (num_indices,), dtype=torch.long, device=flag_gems.device
     )
 
-    ref_inp = utils.to_reference(inp)
-    ref_indices = utils.to_reference(indices)
-
+    if flag_gems.vendor_name == "kunlunxin":
+        # P800 has no native embedding_renorm_. Use CPU opmath precision for
+        # the norm reduction, with the same tolerance for the result dtype.
+        ref_inp = inp.detach().to("cpu", copy=True)
+        if dtype in (torch.float16, torch.bfloat16):
+            ref_inp = ref_inp.float()
+        ref_indices = indices.cpu()
+    else:
+        ref_inp = utils.to_reference(inp)
+        ref_indices = utils.to_reference(indices)
     ref_out = torch.ops.aten.embedding_renorm_(
         ref_inp, ref_indices, max_norm, norm_type
     )
