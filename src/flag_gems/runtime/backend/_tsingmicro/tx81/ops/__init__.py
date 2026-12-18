@@ -212,7 +212,7 @@ from .repeat_interleave import (
 )
 from .rms_norm import rms_norm, rms_norm_backward, rms_norm_forward  # noqa: F401
 from .rrelu_with_noise_functional import rrelu_with_noise_functional
-from .rsqrt import rsqrt, rsqrt_
+from .rsqrt import rsqrt, rsqrt_, rsqrt_backward
 from .rsub import rsub_scalar, rsub_tensor
 from .select_scatter import select_scatter
 from .sgn import sgn, sgn_out
@@ -558,6 +558,7 @@ __all__ = [
     "rrelu_with_noise_functional",
     "rsqrt",
     "rsqrt_",
+    "rsqrt_backward",
     "rsub_scalar",
     "rsub_tensor",
     "scaled_dot_product_attention",
