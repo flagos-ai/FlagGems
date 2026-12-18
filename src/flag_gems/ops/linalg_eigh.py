@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
 
@@ -260,11 +261,19 @@ def _jacobi_eigh_global_cs_kernel(
     swap = p > q
     p2 = tl.where(swap, q, p)
     q2 = tl.where(swap, p, q)
+    # Odd orders add a dummy index equal to N, which the round-robin pairs with
+    # a real index.  Clamp the address so the dummy pair stays in bounds, then
+    # select neutral values in registers.
+    p_w = tl.where(p2 < N, p2, 0)
+    q_w = tl.where(q2 < N, q2, 0)
 
     w_base = WORK + batch * N * N
-    diag_p = tl.load(w_base + p2 * N + p2)
-    diag_q = tl.load(w_base + q2 * N + q2)
-    off = tl.load(w_base + p2 * N + q2)
+    diag_p_raw = tl.load(w_base + p_w * N + p_w)
+    diag_q_raw = tl.load(w_base + q_w * N + q_w)
+    off_raw = tl.load(w_base + p_w * N + q_w)
+    diag_p = tl.where(valid, diag_p_raw, 1.0)
+    diag_q = tl.where(valid, diag_q_raw, 1.0)
+    off = tl.where(valid, off_raw, 0.0)
     abs_off = tl.abs(off)
     eps = 1.0e-20
     threshold = 1.0e-7 * tl.sqrt(tl.abs(diag_p * diag_q) + eps)
@@ -522,7 +531,11 @@ def _symmetrise_by_uplo(A, UPLO):
     else:
         tri_mask = idx[None, :] <= idx[:, None]  # lower triangle incl. diagonal
 
-    tri = A * tri_mask  # bool mask broadcast; elementwise mul, no kernel override issue
+    if A.is_complex() and runtime.device.vendor_name == "kunlunxin":
+        # The kunlunxin eager wrapper rejects bool -> complex casts; a real
+        # 0/1 mask multiplies complex identically and stays on device.
+        tri_mask = tri_mask.to(A.real.dtype)
+    tri = A * tri_mask  # mask broadcast; elementwise mul, no kernel override issue
     if A.is_complex():
         sym = tri + tri.mH
     else:
@@ -1133,9 +1146,9 @@ def _eigh_backward_launch(grad_w, grad_v, w, v):
         grad_v_use = grad_v_use.to(work)
     if order != n:
         work_v = _eigh_bwd_pad(work_v, order)
-        # The pads must be far from the spectrum and pairwise distinct: equal
-        # pad eigenvalues would make their own gap zero, and that reciprocal
-        # would leak non-finite values into the padded block.
+        # The pads must be far from the spectrum and pairwise distinct:
+        # equal pad eigenvalues would make their own gap zero, and that
+        # reciprocal would leak non-finite values into the padded block.
         hi = work_w.max(dim=-1, keepdim=True).values
         span = hi - work_w.min(dim=-1, keepdim=True).values
         step = (span + 1.0) * torch.arange(
