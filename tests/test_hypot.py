@@ -51,3 +51,15 @@ def test_hypot_out(shape, dtype):
     res_out = flag_gems.hypot_out(inp1, inp2, out=res_out_buf)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.hypot_out
+def test_hypot_out_strided():
+    x = torch.randn(4, 4, device=flag_gems.device)
+    y = torch.randn_like(x)
+    ref = torch.hypot(utils.to_reference(x), utils.to_reference(y))
+    base = torch.full((*x.shape[:-1], 8), -777.0, device=x.device)
+    out = base[..., ::2]
+    assert flag_gems.hypot_out(x, y, out=out) is out
+    utils.gems_assert_close(out, ref, x.dtype)
+    assert (base[..., 1::2] == -777).all()

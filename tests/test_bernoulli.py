@@ -75,3 +75,12 @@ def test_bernoulli(shape, dtype):
     expected_mean = inp.float().mean().item()
     actual_mean = res_out.float().mean().item()
     assert abs(actual_mean - expected_mean) < 0.1
+
+
+@pytest.mark.bernoulli_
+def test_bernoulli_strided_destination():
+    base = torch.full((4, 8), -1.0, device=flag_gems.device)
+    view = base[:, 1::2]
+    assert flag_gems.bernoulli_(view) is view
+    assert (view >= 0).all()
+    assert (base[:, ::2] == -1).all()

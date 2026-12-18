@@ -196,5 +196,9 @@ def hypot_out(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor):
     x = a.expand(target_shape).contiguous()
     y = b.expand(target_shape).contiguous()
 
+    if not out.is_contiguous():
+        tmp = torch.empty(target_shape, dtype=out.dtype, device=out.device)
+        _launch_hypot_kernel(x, y, tmp)
+        return out.copy_(tmp)
     _launch_hypot_kernel(x, y, out)
     return out

@@ -72,3 +72,18 @@ def test_batch_norm_update_stats(shape, dtype, has_running):
 
     for ref_val, res_val in zip(ref_out, res_out):
         utils.gems_assert_close(res_val, ref_val, torch.float32)
+
+
+@pytest.mark.batch_norm_update_stats
+def test_batch_norm_update_stats_strided_running_stats():
+    x = torch.randn(2, 4, 8, device=flag_gems.device)
+    mean = torch.zeros(8, device=x.device)
+    var = torch.ones(12, device=x.device)
+    ref_mean = utils.to_reference(mean).clone()
+    ref_var = utils.to_reference(var).clone()
+    torch.batch_norm_update_stats(
+        utils.to_reference(x), ref_mean[::2], ref_var[::3], 0.1
+    )
+    flag_gems.batch_norm_update_stats(x, mean[::2], var[::3], 0.1)
+    utils.gems_assert_close(mean, ref_mean, x.dtype)
+    utils.gems_assert_close(var, ref_var, x.dtype)

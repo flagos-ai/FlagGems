@@ -48,3 +48,12 @@ def test_log_normal_(shape, dtype):
     # Tolerance: 15% of expected_mean to account for sampling variance
     mean_tol = 0.15 * expected_mean.item()
     utils.gems_assert_close(mean_res, expected_mean, torch.float32, atol=mean_tol)
+
+
+@pytest.mark.log_normal_
+def test_log_normal_strided_destination():
+    base = torch.full((4, 8), -1.0, device=flag_gems.device)
+    view = base[:, 1::2]
+    assert flag_gems.log_normal_(view) is view
+    assert (view >= 0).all()
+    assert (base[:, ::2] == -1).all()

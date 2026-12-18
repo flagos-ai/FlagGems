@@ -316,4 +316,6 @@ def conv_tbc(input, weight, bias, pad=0):
 
 def conv_tbc_out(input, weight, bias, pad=0, *, out):
     logger.debug("GEMS CONV_TBC_OUT")
+    if not out.is_contiguous():
+        return out.copy_(_conv_tbc(input, weight, bias, pad, None))
     return _conv_tbc(input, weight, bias, pad, out)
