@@ -139,9 +139,13 @@ def _launch_special_modified_bessel_k0(x: torch.Tensor, out: torch.Tensor):
     # BLOCK_SIZE 1024 provides good occupancy for element-wise kernels on H20
     BLOCK_SIZE = 1024
     num_blocks = triton.cdiv(n_elements, BLOCK_SIZE)
-    # Backends cap the program count (65535 on Ascend); the kernel walks the
-    # blocks grid-stride, so large tensors need only the capped launcher grid.
-    grid = (min(num_blocks, 65535),)
+    grid = (num_blocks,)
+    if flag_gems.vendor_name == "ascend":
+        # Cap the grid at the device's vector core count (Ascend grid guide);
+        # the kernel walks blocks grid-stride, so the whole tensor is covered.
+        device_index = x.device.index if x.device.index is not None else 0
+        props = triton.runtime.driver.active.utils.get_device_properties(device_index)
+        grid = (min(num_blocks, int(props["num_vectorcore"])),)
     with torch_device_fn.device(x.device):
         special_modified_bessel_k0_kernel[grid](
             x, out, n_elements, num_blocks, BLOCK_SIZE=BLOCK_SIZE
