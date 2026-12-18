@@ -196,7 +196,7 @@ from .pow import (
     pow_tensor_tensor,
     pow_tensor_tensor_,
 )
-from .rad2deg import rad2deg, rad2deg_
+from .rad2deg import rad2deg, rad2deg_, rad2deg_backward
 from .randn import randn
 from .randn_like import randn_like
 from .reciprocal import reciprocal, reciprocal_
@@ -538,6 +538,7 @@ __all__ = [
     "pow_tensor_tensor_",
     "rad2deg",
     "rad2deg_",
+    "rad2deg_backward",
     "randn",
     "randn_like",
     "reciprocal",
