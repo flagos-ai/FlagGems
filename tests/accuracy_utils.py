@@ -534,6 +534,16 @@ def ref_fmod(a, b):
     # follows the exact remainder, which is what this reference produces.
     # Other backends keep the on-device reference (their eager implementation
     # matches it).
+    #
+    # In quick-cpu mode the float reference is also computed in float64: the
+    # vectorized ATen CPU bf16 fmod_ path (n >= 32) returns NaN for pairs whose
+    # quotient overflows fp32, where the non-vectorized path, the fp64 path and
+    # the FlagGems kernel all return the correct signed remainder (fmod is an
+    # exact operation, so fp32, fp64 and the device results agree).
+    if TO_CPU and isinstance(a, torch.Tensor) and a.dtype.is_floating_point:
+        a_cpu = a.cpu().to(torch.float64)
+        b_cpu = b.cpu().to(torch.float64) if isinstance(b, torch.Tensor) else b
+        return torch.fmod(a_cpu, b_cpu)
     if flag_gems.vendor_name != "kunlunxin":
         return torch.fmod(a, b)
     a_cpu = a.cpu().to(torch.float64) if isinstance(a, torch.Tensor) else a
