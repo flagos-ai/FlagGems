@@ -81,10 +81,11 @@ def _type_name(dtype):
 
 
 _TRAP_AMDGCN = tl.constexpr(runtime.device.vendor_name == "amd")
-# MUSA's llc cannot allocate the inline-asm output register for the PTX trap
-# and its runtime has no target-side trap for invalid indices -- native MUSA
-# put drops them too, so the guard is compile-time absent there.
-_TRAP_PTX = tl.constexpr(runtime.device.vendor_name not in ("amd", "mthreads"))
+# MACA's lld rejects the PTX trap inline asm ("invalid instruction") and the
+# native put has no device trap on MetaX; MUSA's llc cannot allocate the
+# inline-asm output register and its runtime has no target-side trap either.
+# Skip the asm on those vendors while keeping the final out-of-range masking.
+_TRAP_PTX = tl.constexpr(runtime.device.vendor_name not in ("metax", "amd", "mthreads"))
 
 
 @triton.jit
