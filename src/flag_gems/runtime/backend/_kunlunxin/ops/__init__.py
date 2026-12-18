@@ -416,7 +416,7 @@ from .ceil import ceil, ceil_, ceil_out
 from .celu import celu, celu_
 from .channel_shuffle import channel_shuffle
 from .cholesky_inverse import cholesky_inverse
-from .cholesky_solve import cholesky_solve, cholesky_solve_out
+from .cholesky_solve import cholesky_solve, cholesky_solve_backward, cholesky_solve_out
 from .choose_qparams_optimized import choose_qparams_optimized
 from .choose_qparams_per_tensor import choose_qparams_per_tensor  # noqa: F401
 from .chunk_cat import chunk_cat  # noqa: F401
@@ -1631,6 +1631,7 @@ __all__ = [
     "channel_shuffle",
     "cholesky_inverse",
     "cholesky_solve",
+    "cholesky_solve_backward",
     "cholesky_solve_out",
     "choose_qparams_optimized",
     "chunk_cat",
@@ -2690,3 +2691,29 @@ def _patch_cumsum_backward_ops_module():
 
 
 _patch_cumsum_backward_ops_module()
+
+
+# --- Route flag_gems.ops.cholesky_solve_backward to the vendor kernel ----
+# ``CholeskySolveFunction.backward`` imports ``cholesky_solve_backward`` from
+# its defining module, and the generic kernel's ``tl.gather`` fails to lower
+# on XPU.  The vendor implementation delegates to the validated forward solve.
+# Same process-global, idempotent pattern as ``_patch_lu_unpack_ops_module``.
+_cholesky_solve_backward_ops_patched = False
+
+
+def _patch_cholesky_solve_backward_ops_module():
+    global _cholesky_solve_backward_ops_patched
+    if _cholesky_solve_backward_ops_patched:
+        return
+    _cholesky_solve_backward_ops_patched = True
+
+    import importlib
+
+    try:
+        _csb_module = importlib.import_module("flag_gems.ops.cholesky_solve_backward")
+    except ImportError:
+        return
+    _csb_module.cholesky_solve_backward = cholesky_solve_backward
+
+
+_patch_cholesky_solve_backward_ops_module()
