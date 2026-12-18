@@ -235,7 +235,9 @@ def resolve_multi_op_impl(filepath: str, all_operators: dict) -> list[str]:
         name = token.split("#")[0].strip()
         if not name:
             continue
-        op_id = rev.get(name)
+        # Some re-export names match the registered operator id rather
+        # than the ATen name (e.g. layer_norm -> native_layer_norm).
+        op_id = name if name in all_operators else rev.get(name)
         if op_id is None:
             candidates = base.get(name, [])
             op_id = candidates[0] if len(candidates) == 1 else None
