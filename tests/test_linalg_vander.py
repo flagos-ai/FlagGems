@@ -161,3 +161,19 @@ def test_linalg_vander_with_N_complex(shape, N, dtype):
     assert res_out.device == x.device
     assert res_out.dtype == x.dtype
     _assert_vander_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.linalg_vander
+@pytest.mark.parametrize("dtype", VANDER_DTYPES)
+def test_linalg_vander_strided_input(dtype):
+    raw = torch.tensor(
+        [1.0, 99.0, 2.0, 99.0, 3.0, 99.0], dtype=dtype, device=flag_gems.device
+    )
+    x = raw[::2]
+    assert not x.is_contiguous()
+
+    ref_x = utils.to_reference(x, False)
+    ref_out = torch.linalg.vander(ref_x, N=3)
+    res_out = flag_gems.linalg_vander(x, N=3)
+
+    utils.gems_assert_close(res_out, ref_out, dtype)
