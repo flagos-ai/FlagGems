@@ -67,6 +67,12 @@ def prod_kernel_result(mid, out, mid_size, BLOCK_MID: tl.constexpr):
 
 def prod(inp, *, dtype=None):
     logger.debug("GEMS PROD")
+    # The optimized Ascend tree multiplies in FP32. The shared kernels
+    # convert to the requested dtype first and promote integer inputs to int64.
+    if not inp.is_floating_point() or (dtype is not None and dtype != inp.dtype):
+        from flag_gems.ops.prod import prod as typed_prod
+
+        return typed_prod(inp, dtype=dtype)
     if dtype is None:
         dtype = inp.dtype
 
@@ -220,6 +226,10 @@ def prod_kernel(
 
 def prod_dim(inp, dim=None, keepdim=False, *, dtype=None):
     logger.debug("GEMS PROD_DIM")
+    if not inp.is_floating_point() or (dtype is not None and dtype != inp.dtype):
+        from flag_gems.ops.prod import prod_dim as typed_prod_dim
+
+        return typed_prod_dim(inp, dim, keepdim, dtype=dtype)
 
     if not (-inp.ndim <= dim < inp.ndim):
         raise IndexError(

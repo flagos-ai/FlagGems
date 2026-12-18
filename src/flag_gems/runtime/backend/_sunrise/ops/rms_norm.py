@@ -20,9 +20,11 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.rms_norm import rms_norm as default_rms_norm
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.normalization_helpers import rms_norm_parameters
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +56,7 @@ def rms_norm_kernel(
     else:
         cdtype = in_ptr.dtype.element_ty
 
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     out_ptr += pid * y_stride_r
     in_ptr += pid * x_stride_r
 
@@ -164,7 +166,7 @@ def rms_norm_2d_kernel(
     else:
         cdtype = in_ptr.dtype.element_ty
 
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     m_offsets = pid * TILE_M + tl.arange(0, TILE_M)
     m_mask = m_offsets < M
     cols = tl.arange(0, BLOCK_N)
@@ -204,7 +206,7 @@ def rms_norm_c_split_kernel(
     else:
         cdtype = in_ptr.dtype.element_ty
 
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     out_ptr += pid * y_stride_r
     in_ptr += pid * x_stride_r
 
@@ -292,8 +294,8 @@ def rms_norm_grad_dw_kernel(
     ROW_BLOCK_SIZE: tl.constexpr,
     COL_BLOCK_SIZE: tl.constexpr,
 ):
-    row_pid = tl.program_id(0)
-    col_pid = tl.program_id(1)
+    row_pid = tl.program_id(0).to(tl.int64)
+    col_pid = tl.program_id(1).to(tl.int64)
 
     row_start = row_pid * ROW_BLOCK_SIZE
     col_start = col_pid * COL_BLOCK_SIZE
@@ -437,5 +439,10 @@ class RmsNorm(torch.autograd.Function):
         return dx, None, dw, None
 
 
-def rms_norm(x, normalized_shape, weight, eps=1e-5):
+def rms_norm(x, normalized_shape, weight=None, eps=None):
+    if x.numel() == 0:
+        return default_rms_norm(x, normalized_shape, weight, eps)
+    normalized_shape, weight, eps = rms_norm_parameters(
+        x, normalized_shape, weight, eps
+    )
     return RmsNorm.apply(x, normalized_shape, weight, eps)
