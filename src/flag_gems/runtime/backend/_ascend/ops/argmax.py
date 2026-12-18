@@ -53,7 +53,7 @@ def argmax_kernel_1(
         val_cmp = (
             inp_val if tl.constexpr(dtype == tl.float64) else inp_val.to(tl.float32)
         )
-        is_nan = (val_cmp != val_cmp) & mask
+        is_nan = val_cmp != val_cmp  # noqa: PLR0124
         nan_idx = tl.min(tl.where(is_nan, local_offset, BLOCK_SIZE), axis=0)
         has_nan = nan_idx < BLOCK_SIZE
         if tl.constexpr(dtype == tl.float64):
@@ -89,7 +89,7 @@ def argmax_kernel_2(
         val_cmp = (
             mid_val if tl.constexpr(dtype == tl.float64) else mid_val.to(tl.float32)
         )
-        is_nan = (val_cmp != val_cmp) & mask
+        is_nan = val_cmp != val_cmp  # noqa: PLR0124
         nan_idx = tl.min(tl.where(is_nan, offset, BLOCK_MID), axis=0)
         index_val = tl.where(nan_idx < BLOCK_MID, nan_idx, index_val)
     mid_index_ptrs = mid_index + index_val
@@ -139,7 +139,7 @@ def argmax_kernel(
                 if tl.constexpr(dtype == tl.bfloat16)
                 else inp_vals
             )
-            is_nan = (val_cmp != val_cmp) & mask
+            is_nan = val_cmp != val_cmp  # noqa: PLR0124
             nan_idx = tl.min(tl.where(is_nan, local_n[None, :], BLOCK_N), axis=1)
             tile_has_nan = nan_idx < BLOCK_N
             not_seen_nan = seen_nan == 0
