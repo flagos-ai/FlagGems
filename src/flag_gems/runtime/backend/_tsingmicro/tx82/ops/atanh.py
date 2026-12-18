@@ -39,11 +39,11 @@ def atanh_func(x):
 
 
 def atanh(A):
-    logger.debug("GEMS_TSINGMICRO ATANH")
+    logger.debug("GEMS_TSINGMICRO_TX82 ATANH")
     return atanh_func(A)
 
 
 def atanh_(A):
-    logger.debug("GEMS_TSINGMICRO ATANH_")
+    logger.debug("GEMS_TSINGMICRO_TX82 ATANH_")
     atanh_func(A, out0=A)
     return A

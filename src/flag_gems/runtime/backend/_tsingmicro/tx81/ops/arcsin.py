@@ -34,7 +34,7 @@ def arcsin_kernel(x):
 
 
 def arcsin(x, *, out=None):
-    logger.debug("GEMS_TSINGMICRO ARCSIN")
+    logger.debug("GEMS_TSINGMICRO_TX81 ARCSIN")
     if out is None:
         return arcsin_kernel(x)
     # ATen rejects an integer or bool out buffer (the float result cannot be
@@ -48,7 +48,7 @@ def arcsin(x, *, out=None):
 
 
 def arcsin_(x):
-    logger.debug("GEMS_TSINGMICRO ARCSIN_")
+    logger.debug("GEMS_TSINGMICRO_TX81 ARCSIN_")
     # ATen rejects in-place arcsin on integer and bool inputs (the float result
     # cannot be cast back into the output buffer); mirror that instead of
     # silently truncating.

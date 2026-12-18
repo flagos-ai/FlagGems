@@ -37,6 +37,8 @@ import triton
 import triton.experimental.tle as tle
 import triton.language as tl
 
+logger = logging.getLogger(__name__)
+
 _FULL_BLOCK = 8192  # elements per staged tile (fp32: 32 KB in + 32 KB out)
 _SMALL_MAX = 8192  # below this the small dynamic-extent path is used
 _SMALL_BLOCK = 1024  # per-program tile in the small path
@@ -211,6 +213,7 @@ def _dispatch(x, out):
 
 
 def special_erf(x, out=None):
+    logger.debug("GEMS_ASCEND SPECIAL_ERF")
     _LOGGER.debug(_GEMS_RECORD)
     if not isinstance(x, torch.Tensor):
         x = torch.as_tensor(x)

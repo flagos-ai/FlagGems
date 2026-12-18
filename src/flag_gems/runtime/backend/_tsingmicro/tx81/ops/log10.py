@@ -86,14 +86,14 @@ class Log10Function(torch.autograd.Function):
 
 
 def log10(A):
-    logger.debug("GEMS_TSINGMICRO LOG10")
+    logger.debug("GEMS_TSINGMICRO_TX81 LOG10")
     if torch.is_grad_enabled() and A.requires_grad:
         return Log10Function.apply(A)
     return log10_func(A)
 
 
 def log10_(A):
-    logger.debug("GEMS_TSINGMICRO LOG10_")
+    logger.debug("GEMS_TSINGMICRO_TX81 LOG10_")
     return log10_func(A, out0=A)
 
 

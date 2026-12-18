@@ -840,7 +840,7 @@ def linalg_eigh(A, UPLO="L", compute_v=True):
     When compute_v is False, only eigenvalues are computed and eigenvectors
     are returned as an empty tensor.
     """
-    logger.debug("GEMS_ENFLAME LINALG_EIGH")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_EIGH")
 
     # First-order autograd: wrap this forward so the engine can reach the shared
     # backward kernels.  autograd.Function.forward runs with grad mode off, so

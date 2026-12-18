@@ -19,7 +19,11 @@
 rejects bool and complex, matching ATen.
 """
 
+import logging
+
 from ._foreach_unary_fused import OP_FLOOR, _run, _Spec
+
+logger = logging.getLogger(__name__)
 
 _SPEC = _Spec(
     OP_FLOOR,
@@ -32,6 +36,7 @@ _SPEC = _Spec(
 
 
 def foreach_floor_(self):
+    logger.debug("GEMS_ASCEND FOREACH_FLOOR_")
     return _run(_SPEC, self, inplace=True)
 
 

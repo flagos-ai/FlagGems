@@ -276,7 +276,7 @@ def mm_w8a8_fp8_out(
         store_target = out
         if not out.is_contiguous():
             store_target = torch.empty((m, n), device=a.device, dtype=out.dtype)
-        logger.debug("GEMS_ENFLAME MM_W8A8_FP8")
+        logger.debug("GEMS_ENFLAME_GCU400 MM_W8A8_FP8")
         _launch(a, b, sa, sb, bias, row_a, row_b, store_target, m, n, k)
         if store_target is not out:
             out.copy_(store_target)

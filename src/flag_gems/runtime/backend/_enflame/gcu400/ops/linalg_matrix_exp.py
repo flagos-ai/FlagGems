@@ -420,13 +420,39 @@ def _matrix_exp_square_kernel(
         tl.store(C_OUT + offs, acc, mask=mask)
 
 
+class LinalgMatrixExpFunction(torch.autograd.Function):
+    """Autograd wrapper for ``torch.linalg.matrix_exp`` on GCU400."""
+
+    @staticmethod
+    def forward(ctx, A):
+        ctx.save_for_backward(A)
+        return _linalg_matrix_exp_impl(A)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        logger.debug("GEMS_ENFLAME_GCU400 LINALG_MATRIX_EXP_BACKWARD")
+        if not ctx.needs_input_grad[0]:
+            return None
+        (A,) = ctx.saved_tensors
+        return linalg_matrix_exp_backward(A.contiguous(), grad_output.contiguous())
+
+
 def linalg_matrix_exp(A):
-    logger.debug("GEMS_ENFLAME LINALG_MATRIX_EXP")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_MATRIX_EXP")
+    if torch.is_grad_enabled() and A.requires_grad:
+        return LinalgMatrixExpFunction.apply(A)
     return _linalg_matrix_exp_impl(A)
 
 
+def linalg_matrix_exp_backward(A, grad):
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_MATRIX_EXP_BACKWARD")
+    from .matrix_exp_backward import matrix_exp_backward
+
+    return matrix_exp_backward(A, grad)
+
+
 def linalg_matrix_exp_out(A, *, out=None):
-    logger.debug("GEMS_ENFLAME LINALG_MATRIX_EXP_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_MATRIX_EXP_OUT")
     if out is None:
         raise TypeError("linalg_matrix_exp(): out must be provided for out variant")
     if out.dtype != A.dtype:

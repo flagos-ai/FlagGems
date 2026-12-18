@@ -9,6 +9,7 @@ from .alpha_dropout import alpha_dropout
 from .amax import amax
 from .arange import arange, arange_start
 from .arccosh_ import arccosh_
+from .argmax import argmax
 from .as_strided_scatter import as_strided_scatter
 from .avg_pool3d import avg_pool3d_backward
 from .baddbmm import baddbmm, baddbmm_out
@@ -19,7 +20,10 @@ from .cholesky_solve import cholesky_solve, cholesky_solve_out
 from .conv_depthwise2d import _conv_depthwise2d
 from .conv_tbc import conv_tbc
 from .conv_tbc_backward import conv_tbc_backward
-from .conv_transpose1d import conv_transpose1d, conv_transpose1d_output_size
+from .conv_transpose1d import (  # noqa: F401
+    conv_transpose1d,
+    conv_transpose1d_output_size,
+)
 from .convolution_double_backward import _convolution_double_backward
 from .cross_attention import cross_attention
 from .cumprod_backward import cumprod_backward
@@ -156,7 +160,8 @@ from .groupnorm import group_norm
 from .gru import gru, gru_data
 from .gt_scalar_ import gt_scalar_
 from .gt_tensor_ import gt_tensor_
-from .hadamard_transform import hadamard_transform
+from .hadamard_transform import hadamard_transform  # noqa: F401
+from .hardsigmoid_backward import hardsigmoid_backward
 from .hash_tensor import hash_tensor
 from .histc import histc
 from .index import index
@@ -195,19 +200,23 @@ from .logical_not_ import logical_not_
 from .logical_or import logical_or, logical_or_
 from .lt_ import lt_, lt_scalar_
 from .masked_fill import masked_fill, masked_fill_
-from .masked_scatter import masked_scatter, masked_scatter_, masked_scatter_impl
+from .masked_scatter import (  # noqa: F401
+    masked_scatter,
+    masked_scatter_,
+    masked_scatter_impl,
+)
 from .masked_scatter_backward import masked_scatter_backward
 from .masked_select_backward import masked_select_backward
-from .matmul_bf16 import matmul_bf16
+from .matmul_bf16 import matmul_bf16  # noqa: F401
 from .matmul_bias_activation import matmul_bias_activation
-from .matmul_int8 import matmul_int8
+from .matmul_int8 import matmul_int8  # noqa: F401
 from .max_pool3d_with_indices_backward import max_pool3d_with_indices_backward
 from .min import min, min_dim
 from .mixed_dtypes_linear import mixed_dtypes_linear
 from .mm import mm, mm_out
 
 try:
-    from .mm_w8a8_int8 import mm_w8a8_int8, mm_w8a8_int8_out
+    from .mm_w8a8_int8 import mm_w8a8_int8, mm_w8a8_int8_out  # noqa: F401
 except ImportError:
     # mm_w8a8_int8 is the only module in this package that requires the MetaX
     # triton backend (``triton.backends.metax`` / ``triton.experimental.tle``)
@@ -240,7 +249,7 @@ from .repeat import repeat
 from .repeat_interleave import repeat_interleave_self_tensor
 from .replication_pad3d_backward import replication_pad3d_backward
 from .resolve_conj import resolve_conj
-from .rms_norm_w8a16_fp8 import rms_norm_w8a16_fp8
+from .rms_norm_w8a16_fp8 import rms_norm_w8a16_fp8  # noqa: F401
 from .rnn_tanh import rnn_tanh
 from .router_gemm import router_gemm
 from .rsqrt import rsqrt, rsqrt_
@@ -255,9 +264,10 @@ from .scaled_dot_product_attention_math_for_mps import (
 from .segment_reduce import segment_reduce, segment_reduce_out
 from .sigmoid import sigmoid
 from .silu import silu
-from .special_bessel_j0 import special_bessel_j0, special_bessel_j0_out
+from .special_bessel_j0 import special_bessel_j0, special_bessel_j0_out  # noqa: F401
 from .special_bessel_y0 import special_bessel_y0
 from .special_chebyshev_polynomial_t import special_chebyshev_polynomial_t
+from .special_chebyshev_polynomial_t_out import special_chebyshev_polynomial_t_out
 from .special_chebyshev_polynomial_u import special_chebyshev_polynomial_u
 from .special_chebyshev_polynomial_v import special_chebyshev_polynomial_v
 from .special_chebyshev_polynomial_w import (
@@ -271,6 +281,7 @@ from .special_hermite_polynomial_h import special_hermite_polynomial_h
 from .special_hermite_polynomial_he import special_hermite_polynomial_he
 from .special_legendre_polynomial_p import special_legendre_polynomial_p
 from .special_multigammaln import special_multigammaln
+from .special_ndtri import special_ndtri
 from .special_round import special_round
 from .special_round_out import special_round_out
 from .special_scaled_modified_bessel_k0 import special_scaled_modified_bessel_k0
@@ -280,7 +291,7 @@ from .special_shifted_chebyshev_polynomial_w import (
 from .standard_gamma_grad import standard_gamma_grad
 from .tanh import tanh
 from .to_copy import to_copy
-from .topk_w8a16_fp8 import topk_w8a16_fp8
+from .topk_w8a16_fp8 import topk_w8a16_fp8  # noqa: F401
 from .triangular_solve import triangular_solve, triangular_solve_out
 from .triplet_margin_loss import triplet_margin_loss
 from .unique import _unique2
@@ -318,6 +329,7 @@ __all__ = [
     "arange",
     "arange_start",
     "arccosh_",
+    "argmax",
     "as_strided_scatter",
     "avg_pool3d_backward",
     "baddbmm",
@@ -331,7 +343,6 @@ __all__ = [
     "conv_tbc",
     "conv_tbc_backward",
     "conv_transpose1d",
-    "conv_transpose1d_output_size",
     "cross_attention",
     "cumprod_backward",
     "dequantize",
@@ -467,6 +478,7 @@ __all__ = [
     "gt_scalar_",
     "gt_tensor_",
     "hadamard_transform",
+    "hardsigmoid_backward",
     "hash_tensor",
     "histc",
     "index",
@@ -518,11 +530,8 @@ __all__ = [
     "masked_scatter",
     "masked_scatter_",
     "masked_scatter_backward",
-    "masked_scatter_impl",
     "masked_select_backward",
-    "matmul_bf16",
     "matmul_bias_activation",
-    "matmul_int8",
     "max_pool3d_with_indices_backward",
     "min",
     "min_dim",
@@ -574,9 +583,9 @@ __all__ = [
     "sigmoid",
     "silu",
     "special_bessel_j0",
-    "special_bessel_j0_out",
     "special_bessel_y0",
     "special_chebyshev_polynomial_t",
+    "special_chebyshev_polynomial_t_out",
     "special_chebyshev_polynomial_u",
     "special_chebyshev_polynomial_v",
     "special_chebyshev_polynomial_w",
@@ -588,6 +597,7 @@ __all__ = [
     "special_hermite_polynomial_he",
     "special_legendre_polynomial_p",
     "special_multigammaln",
+    "special_ndtri",
     "special_round",
     "special_round_out",
     "special_scaled_modified_bessel_k0",
