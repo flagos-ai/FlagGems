@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.where_backward import _operand_meta, _where_backward_from_meta
 from flag_gems.utils import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
@@ -96,47 +97,19 @@ class WhereFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, condition, self, other):
-        # ``condition`` is saved whole: the backward needs its shape *and*
-        # strides to broadcast it, and it is a bool mask rather than an operand.
-        # The two data operands are not needed for their values -- only for the
-        # shape each gradient must be reduced to -- so their metadata is kept
-        # instead of the tensors. Saving ``other`` here would be dead weight
-        # under the square bracket API, which never consumes it.
-        ctx.save_for_backward(condition, self, other)
+        # Only the mask's values are needed. Data operands may change in-place.
+        ctx.save_for_backward(condition)
+        ctx.self_meta = _operand_meta(self)
+        ctx.other_meta = _operand_meta(other)
         return where_self_out(condition, self, other)
 
     @staticmethod
     def backward(ctx, grad_output):
-        condition, self_t, other_t = ctx.saved_tensors
-        from flag_gems.ops.where_backward import where_backward
-
-        grad_self, grad_other = where_backward(grad_output, condition, self_t, other_t)
-        return (
-            None,
-            _match_operand(grad_self, self_t),
-            _match_operand(grad_other, other_t),
+        (condition,) = ctx.saved_tensors
+        grad_self, grad_other = _where_backward_from_meta(
+            grad_output, condition, ctx.self_meta, ctx.other_meta
         )
-
-
-def _match_operand(grad, operand):
-    """Return ``grad`` unchanged; the free layout-restoring view is unsound.
-
-    The reduction produces a contiguous result in the operand's shape, which is
-    exactly what native ``WhereBackward0`` also returns: checked against ATen,
-    ``.grad`` comes back contiguous for a transposed operand and for a stride-0
-    (broadcast) operand alike. There is therefore no layout to restore.
-
-    An earlier version re-viewed the contiguous grad through the operand's
-    strides with ``as_strided`` whenever the operand was *not*
-    non-overlapping-and-dense. That is never a pure permutation: any stride
-    vector other than the contiguous one -- a stride-0 broadcast axis, an
-    overlapping axis, even a plain axis permutation of a compact operand --
-    reinterprets the flat buffer under a different ordering, so the readback
-    duplicates or permutes elements instead of holding the computed gradient.
-    Returning ``grad`` unchanged is both correct and native-matching; the
-    ``operand`` argument is kept only to mirror the call sites.
-    """
-    return grad
+        return None, grad_self, grad_other
 
 
 def where_self(condition, self, other):

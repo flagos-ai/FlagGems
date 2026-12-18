@@ -20,11 +20,8 @@
 *reduces* each masked gradient over the axes that operand broadcast in, so both
 results keep their operand's own shape.
 
-Two things are checked:
-  * the helper itself, called directly with the broadcast shapes;
-  * that ``torch.where`` on the device actually reaches it -- once the
-    ``where.self`` Autograd fallthrough is in place, the forward must build a
-    ``WhereFunctionBackward`` node rather than ATen's ``WhereBackward0``.
+The generic implementation uses WhereFunctionBackward. Forward-only backend
+overrides keep native autograd and must produce the same gradients.
 """
 
 import pytest
@@ -248,16 +245,43 @@ def test_where_backward_rejects_non_bool_condition():
         flag_gems.where_backward(grad, bad_cond, operand, operand)
 
 
+def _check_where_grad_fn(out):
+    assert out.grad_fn is not None
+    if flag_gems.where_self is flag_gems.ops.where_self:
+        assert type(out.grad_fn).__name__ == "WhereFunctionBackward"
+
+
+@pytest.mark.where_backward
+@pytest.mark.parametrize("x_is_self", [True, False])
+def test_where_backward_inplace_operand(x_is_self):
+    """Changing either data operand after forward must not invalidate the mask."""
+    base = torch.tensor(
+        [-1.0, 2.0, -3.0, 4.0], device=flag_gems.device, requires_grad=True
+    )
+    x = base.clone()
+    ones = torch.ones_like(x)
+    left, right = (x, ones) if x_is_self else (ones, x)
+
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=lib, include=["where_self"])
+        out = torch.where(x > 0, left, right)
+        _check_where_grad_fn(out)
+        x.relu_()
+        (grad,) = torch.autograd.grad(out.sum(), base)
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
+
+    expected = [0, 1, 0, 1] if x_is_self else [1, 0, 1, 0]
+    utils.gems_assert_equal(grad, utils.to_reference(base.new_tensor(expected)))
+
+
 @pytest.mark.where_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_where_forward_backward_reaches_gems(dtype):
-    """``torch.where`` on the device must build our autograd node.
-
-    This is the wiring check: with the ``where.self`` Autograd fallthrough
-    registered, the forward returns a ``WhereFunctionBackward`` node. Without
-    it, ATen's own ``WhereBackward0`` would appear here and the Triton backward
-    would never run.
-    """
+    """Check registered dispatch and broadcast gradients on every backend."""
     condition = torch.rand((4, 7), device=flag_gems.device) > 0.5
     base_self = torch.randn((1, 7), dtype=dtype, device=flag_gems.device)
     base_other = torch.randn((7,), dtype=dtype, device=flag_gems.device)
@@ -278,9 +302,7 @@ def test_where_forward_backward_reaches_gems(dtype):
         self_t = base_self.detach().clone().requires_grad_(True)
         other = base_other.detach().clone().requires_grad_(True)
         out = torch.where(condition, self_t, other)
-        assert type(out.grad_fn).__name__ == "WhereFunctionBackward", type(
-            out.grad_fn
-        ).__name__
+        _check_where_grad_fn(out)
         res_sg, res_og = torch.autograd.grad(out, (self_t, other), grad)
     finally:
         lib._destroy()
@@ -377,9 +399,7 @@ def test_where_backward_same_shape_stride_zero_operand_values(dtype):
         leaf_obase = obase.detach().clone().requires_grad_(True)
         leaf_other = leaf_obase.expand(shape)
         out = torch.where(cond, leaf_self, leaf_other)
-        assert type(out.grad_fn).__name__ == "WhereFunctionBackward", type(
-            out.grad_fn
-        ).__name__
+        _check_where_grad_fn(out)
         # Ask for ``leaf_other`` itself so we read back exactly the tensor the
         # backward returned, not a further-reduced alias of it.
         res_self, res_other = torch.autograd.grad(out, (leaf_self, leaf_other), grad)
@@ -443,9 +463,7 @@ def test_where_backward_transposed_operand_values(dtype):
         leaf_self = self_t.detach().clone().requires_grad_(True)
         leaf_other = other.detach().clone().requires_grad_(True)
         out = torch.where(cond, leaf_self, leaf_other)
-        assert type(out.grad_fn).__name__ == "WhereFunctionBackward", type(
-            out.grad_fn
-        ).__name__
+        _check_where_grad_fn(out)
         res_self, res_other = torch.autograd.grad(out, (leaf_self, leaf_other), grad)
     finally:
         lib._destroy()

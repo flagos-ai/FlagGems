@@ -206,11 +206,15 @@ def _reduce_plan(oshape, tshape, gshape, gstride, cshape, cstride):
     return gstep, cstep, fcount, order, lead
 
 
-def _operand_grad(grad_output, condition, operand, swap):
-    """Reduce the masked upstream gradient to ``operand``'s shape."""
-    oshape = tuple(operand.shape)
-    n_out = operand.numel()
-    out = torch.empty(oshape, dtype=operand.dtype, device=operand.device)
+def _operand_meta(operand):
+    return tuple(operand.shape), operand.dtype, operand.device
+
+
+def _operand_grad(grad_output, condition, operand_meta, swap):
+    """Reduce the masked upstream gradient to the original operand shape."""
+    oshape, dtype, device = operand_meta
+    out = torch.empty(oshape, dtype=dtype, device=device)
+    n_out = out.numel()
     if n_out == 0:
         return out
 
@@ -230,7 +234,7 @@ def _operand_grad(grad_output, condition, operand, swap):
         # The operand is size 1 where the output is empty, so every reduced
         # element is an empty sum: zero. ``out`` was allocated with
         # ``torch.empty``, so it has to be filled rather than returned as-is.
-        return torch.zeros(oshape, dtype=operand.dtype, device=operand.device)
+        return torch.zeros(oshape, dtype=dtype, device=device)
 
     tile = min(triton.next_power_of_2(fsize), _MAX_LEN)
     # Spend the block budget on the reduction tile first, then on output lanes,
@@ -239,7 +243,7 @@ def _operand_grad(grad_output, condition, operand, swap):
     lanes = min(_MAX_BLOCK // tile, triton.next_power_of_2(n_out))
     lanes = max(lanes, 1)
     grid = (triton.cdiv(n_out, lanes),)
-    with torch_device_fn.device(operand.device):
+    with torch_device_fn.device(device):
         _where_bwd_kernel[grid](
             grad_output,
             condition,
@@ -290,6 +294,12 @@ def where_backward(
             f"where_backward expects a boolean condition, got {condition.dtype}"
         )
 
-    grad_self = _operand_grad(grad_output, condition, self, swap=False)
-    grad_other = _operand_grad(grad_output, condition, other, swap=True)
+    return _where_backward_from_meta(
+        grad_output, condition, _operand_meta(self), _operand_meta(other)
+    )
+
+
+def _where_backward_from_meta(grad_output, condition, self_meta, other_meta):
+    grad_self = _operand_grad(grad_output, condition, self_meta, swap=False)
+    grad_other = _operand_grad(grad_output, condition, other_meta, swap=True)
     return grad_self, grad_other
