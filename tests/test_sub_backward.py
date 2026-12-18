@@ -130,12 +130,31 @@ def test_sub_backward_real_scalar(scalar_first, alpha, shape):
 
 @pytest.mark.sub_backward
 @pytest.mark.parametrize("alpha", [1, 0.5, 0.5 + 0.25j])
-@pytest.mark.parametrize("requires_grad", [(True, True), (True, False), (False, True)])
+@pytest.mark.parametrize(
+    "dtype_a,dtype_b,requires_grad",
+    [
+        (torch.complex64, torch.complex64, (True, True)),
+        (torch.complex64, torch.complex64, (True, False)),
+        (torch.complex64, torch.complex64, (False, True)),
+        (torch.complex64, torch.float32, (True, True)),
+        (torch.complex64, torch.int64, (True, False)),
+        pytest.param(
+            torch.complex64, torch.float64, (True, True), marks=utils._SKIP_FP64
+        ),
+        pytest.param(
+            torch.complex128, torch.float32, (True, True), marks=utils._SKIP_FP64
+        ),
+    ],
+)
 @pytest.mark.parametrize("shape_a,shape_b", [((3, 4), (3, 4)), ((3, 1), (1, 4))])
-def test_sub_backward_complex_tensor_tensor(alpha, requires_grad, shape_a, shape_b):
-    dtype = torch.complex64
-    inp1 = torch.randn(shape_a, dtype=dtype, device=flag_gems.device)
-    inp2 = torch.randn(shape_b, dtype=dtype, device=flag_gems.device)
+def test_sub_backward_complex_tensor_tensor(
+    alpha, dtype_a, dtype_b, requires_grad, shape_a, shape_b
+):
+    inp1 = torch.randn(shape_a, dtype=dtype_a, device=flag_gems.device)
+    if dtype_b == torch.int64:
+        inp2 = torch.randint(-5, 5, shape_b, dtype=dtype_b, device=flag_gems.device)
+    else:
+        inp2 = torch.randn(shape_b, dtype=dtype_b, device=flag_gems.device)
     ref1 = utils.to_reference(inp1).requires_grad_(requires_grad[0])
     ref2 = utils.to_reference(inp2).requires_grad_(requires_grad[1])
     res1 = inp1.detach().requires_grad_(requires_grad[0])
@@ -144,7 +163,7 @@ def test_sub_backward_complex_tensor_tensor(alpha, requires_grad, shape_a, shape
     ref_out = torch.sub(ref1, ref2, alpha=alpha)
     res_out = flag_gems.sub(res1, res2, alpha=alpha)
     assert res_out.dtype == ref_out.dtype
-    utils.gems_assert_close(res_out, ref_out, dtype)
+    utils.gems_assert_close(res_out, ref_out, ref_out.dtype)
     grad = torch.randn_like(res_out)
     inputs = tuple(t for t in (ref1, ref2) if t.requires_grad)
     ref_grads = torch.autograd.grad(ref_out, inputs, utils.to_reference(grad))
@@ -152,13 +171,16 @@ def test_sub_backward_complex_tensor_tensor(alpha, requires_grad, shape_a, shape
         res_out, tuple(t for t in (res1, res2) if t.requires_grad), grad
     )
     for actual, expected in zip(res_grads, ref_grads):
-        utils.gems_assert_close(actual, expected, dtype)
+        utils.gems_assert_close(actual, expected, expected.dtype)
 
 
 @pytest.mark.sub_backward
 @pytest.mark.parametrize("scalar_first", [False, True])
 @pytest.mark.parametrize("alpha", [1, 0.5, 0.5 + 0.25j])
-@pytest.mark.parametrize("dtype", utils.COMPLEX_DTYPES)
+@pytest.mark.parametrize(
+    "dtype",
+    utils.COMPLEX_DTYPES + ([torch.complex128] if utils.fp64_is_supported else []),
+)
 def test_sub_backward_complex_scalar(scalar_first, alpha, dtype):
     if flag_gems.vendor_name == "ascend":
         pytest.skip("Ascend does not support complex32")

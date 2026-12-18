@@ -494,7 +494,7 @@ class Benchmark:
         for item in input_tuple:
             if (
                 isinstance(item, torch.Tensor)
-                or isinstance(item, (int, float, complex, str))
+                or isinstance(item, (int, float, str))
                 or item is None
                 or isinstance(item, (list, tuple))
                 or isinstance(item, torch.dtype)
@@ -515,7 +515,7 @@ class Benchmark:
             args = [
                 (
                     a.requires_grad_(True)
-                    if torch.is_tensor(a) and (a.is_floating_point() or a.is_complex())
+                    if torch.is_tensor(a) and torch.is_floating_point(a)
                     else a
                 )
                 for a in args
