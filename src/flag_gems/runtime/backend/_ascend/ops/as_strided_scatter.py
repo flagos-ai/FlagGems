@@ -26,6 +26,8 @@ Dispatch (runtime view signature):
                     followed by a per-rank scatter kernel.
 """
 
+import logging
+
 import torch
 
 try:  # pragma: no cover - torch_npu is present on the target
@@ -36,6 +38,8 @@ except Exception:  # pragma: no cover
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 _COPY_BLOCK = 4096
@@ -393,6 +397,7 @@ def _launch_scatter(src, out, size, stride, src_stride, numel, storage_offset, n
 # entry point
 # --------------------------------------------------------------------------
 def as_strided_scatter(self, src, size, stride, storage_offset=None):
+    logger.debug("GEMS_ASCEND AS_STRIDED_SCATTER")
     if self.device != src.device or self.dtype != src.dtype:
         raise RuntimeError("self and src must have the same device and dtype")
     if self.layout != torch.strided or src.layout != torch.strided:

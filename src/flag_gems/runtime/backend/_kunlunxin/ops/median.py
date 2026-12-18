@@ -1373,7 +1373,6 @@ def _median_dim_impl(inp, dim, keepdim, out=None):
     keepdim_shape = shape.copy()
     keepdim_shape[dim] = 1
     output_shape = keepdim_shape if keepdim else out_shape
-    compute_shape = output_shape if out is not None else keepdim_shape
 
     if N == 0:
         if M != 0:
@@ -1381,24 +1380,22 @@ def _median_dim_impl(inp, dim, keepdim, out=None):
                 f"median(): Expected reduction dim {dim} to have non-zero size."
             )
         if out is None:
-            values = torch.empty(compute_shape, dtype=inp.dtype, device=inp.device)
-            indices = torch.empty(compute_shape, dtype=torch.long, device=inp.device)
-            if not keepdim:
-                values = torch.squeeze(values, dim)
-                indices = torch.squeeze(indices, dim)
+            values = torch.empty(output_shape, dtype=inp.dtype, device=inp.device)
+            indices = torch.empty(output_shape, dtype=torch.long, device=inp.device)
         else:
             values, indices = out
         return MedianResult(values=values, indices=indices)
 
     if out is None:
-        values = torch.empty(compute_shape, dtype=inp.dtype, device=inp.device)
-        indices = torch.empty(compute_shape, dtype=torch.long, device=inp.device)
+        # Allocate in keepdim shape; the reduction kernels produce (M,) rows.
+        values = torch.empty(keepdim_shape, dtype=inp.dtype, device=inp.device)
+        indices = torch.empty(keepdim_shape, dtype=torch.long, device=inp.device)
     else:
         values, indices = out
-        if tuple(values.shape) != tuple(compute_shape):
-            values = values.resize_(compute_shape)
-        if tuple(indices.shape) != tuple(compute_shape):
-            indices = indices.resize_(compute_shape)
+        if tuple(values.shape) != tuple(output_shape):
+            values = values.resize_(output_shape)
+        if tuple(indices.shape) != tuple(output_shape):
+            indices = indices.resize_(output_shape)
 
     if M == 0:
         if out is None and not keepdim:
@@ -1409,17 +1406,13 @@ def _median_dim_impl(inp, dim, keepdim, out=None):
     with torch_device_fn.device(inp.device):
         rows = _reduction_rows(inp, dim, M, N)
         out_values, out_indices = _median_key_select(rows, N)
-        # The select kernels return flat (M,) results.  ``_copy_from`` expands
-        # the source to the destination shape, which fails whenever a trailing
-        # output dim is 1 and the reduction is not the last input dim (e.g.
-        # (19, 23) dim=1 -> (19, 1)).  Re-view the results in the allocated
-        # shape first; the element count is identical.
-        if tuple(out_values.shape) != tuple(compute_shape):
-            out_values = out_values.reshape(compute_shape)
-        if tuple(out_indices.shape) != tuple(compute_shape):
-            out_indices = out_indices.reshape(compute_shape)
-        torch.ops.aten._copy_from(out_values, values, False)
-        torch.ops.aten._copy_from(out_indices, indices, False)
+        # The select kernels emit flat (M,) rows; reshape to the destination
+        # buffer shape before the Triton copy so keepdim outputs (e.g. (9, 1))
+        # do not rely on right-aligned broadcasting, which aten._copy_from
+        # rejects.  The buffer is keepdim_shape when out is None and
+        # output_shape otherwise, so reshape to values.shape in both cases.
+        _gems_copy_(values, out_values.reshape(values.shape))
+        _gems_copy_(indices, out_indices.reshape(indices.shape))
 
     if out is None and not keepdim:
         values = torch.squeeze(values, dim)

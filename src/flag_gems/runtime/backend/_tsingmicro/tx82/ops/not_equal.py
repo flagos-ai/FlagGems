@@ -33,7 +33,7 @@ def not_equal_func(x, y):
 
 
 def not_equal(A, B):
-    logger.debug("GEMS_TSINGMICRO NOT_EQUAL")
+    logger.debug("GEMS_TSINGMICRO_TX82 NOT_EQUAL")
     if A.device != B.device:
         if A.device.type == device:
             B = B.to(A.device)

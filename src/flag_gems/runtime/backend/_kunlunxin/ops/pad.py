@@ -534,7 +534,7 @@ def _constant_pad_fast(self, pad, value):
 
 
 def pad(self, pad, mode="constant", value=None):
-    logger.debug("GEMS_KUNLUNXIN CONSTANT_PAD_ND")
+    logger.debug("GEMS_KUNLUNXIN PAD")
 
     ndim = self.ndim
 
