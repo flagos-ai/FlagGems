@@ -7,14 +7,11 @@ import pytest
 import torch
 
 import flag_gems
-from benchmark.test_bmm_w8a8 import (
-    is_hopper_channel_fp8_bmm,
-    make_channel_int8_bmm_inputs,
-)
+from benchmark.test_bmm_w8a8 import make_channel_int8_bmm_inputs, uses_channel_fp8_bmm
 
 from .accuracy_utils import gems_assert_close, gems_assert_equal, to_reference
 
-INPUT_DTYPE = torch.float8_e4m3fn if is_hopper_channel_fp8_bmm() else torch.int8
+INPUT_DTYPE = torch.float8_e4m3fn if uses_channel_fp8_bmm() else torch.int8
 
 CONTRACT_SHAPES = [
     (1, 1, 1, 1),
@@ -80,6 +77,8 @@ def test_channel_int8_bmm(shape, dtype, scale_rank, use_out):
         activation, weight, activation_scale, weight_scale, out_dtype=dtype, out=output
     )
     if INPUT_DTYPE.is_floating_point:
+        if use_out:
+            assert actual is output
         gems_assert_close(actual.cpu(), reference.to(dtype), dtype, reduce_dim=shape[3])
     else:
         gems_assert_close(actual.cpu(), reference.to(dtype), dtype, atol=0)
@@ -392,6 +391,35 @@ def test_bmm_w8a8_einsum_graph_full_range(m):
             .to(flag_gems.device)
         )
         torch.testing.assert_close(out, expected, atol=1e-5, rtol=0.01)
+
+
+@pytest.mark.bmm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="MThreads FP8 dispatch")
+def test_mthreads_bmm_w8a8_channel_dispatch():
+    if not flag_gems.bmm_w8a8_fp8.__module__.endswith("_mthreads.ops.bmm_w8a8_fp8"):
+        pytest.skip("MThreads FP8 BMM is unavailable on this device")
+    assert INPUT_DTYPE == torch.float8_e4m3fn
+    a, b, sa, sb = make_channel_int8_bmm_inputs(
+        (2, 33, 65, 129), flag_gems.device, INPUT_DTYPE
+    )
+    expected = flag_gems.bmm_w8a8_fp8(
+        a, b, sa.unsqueeze(-1), sb.unsqueeze(1), block_size=(1, 1, a.shape[-1])
+    )
+    actual = flag_gems.bmm_w8a8(a, b, sa, sb)
+    gems_assert_equal(actual.cpu(), expected.cpu())
+
+
+@pytest.mark.bmm_w8a8
+@pytest.mark.skipif(not uses_channel_fp8_bmm(), reason="Requires channel-wise FP8 BMM")
+@pytest.mark.parametrize("fp8_first", [True, False])
+def test_bmm_w8a8_rejects_mixed_fp8_int8(fp8_first):
+    a, b, sa, sb = make_channel_int8_bmm_inputs((1, 3, 16, 32), flag_gems.device)
+    if fp8_first:
+        a = a.float().to(torch.float8_e4m3fn)
+    else:
+        b = b.float().to(torch.float8_e4m3fn)
+    with pytest.raises(TypeError, match="FP8"):
+        flag_gems.bmm_w8a8(a, b, sa, sb)
 
 
 @pytest.mark.bmm_w8a8

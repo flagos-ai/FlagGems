@@ -186,6 +186,7 @@ from ._functional_sym_constrain_range_for_size import (
 from ._fused_adagrad_ import _fused_adagrad_  # noqa: F401
 from ._fused_adam import _fused_adam, _fused_adam_
 from ._fused_rms_norm import _fused_rms_norm, _fused_rms_norm_backward  # noqa: F401
+from ._fused_sgd_ import _fused_sgd_, _fused_sgd__tensor_lr  # noqa: F401
 from ._is_all_true import _is_all_true
 from ._jagged_to_padded_dense_forward import (  # noqa: F401
     _jagged_to_padded_dense_forward,
@@ -280,7 +281,7 @@ from ._wrapped_quantized_linear_prepacked import (  # noqa: F401
 from .abs import abs, abs_, abs_backward
 from .absolute import absolute, absolute_
 from .acos import acos, acos_
-from .acosh import acosh, acosh_  # noqa: F401
+from .acosh import acosh, acosh_, acosh_backward  # noqa: F401
 from .adaptive_avg_pool1d import adaptive_avg_pool1d
 from .adaptive_avg_pool2d import adaptive_avg_pool2d, adaptive_avg_pool2d_out
 from .adaptive_avg_pool2d_backward import _adaptive_avg_pool2d_backward
@@ -784,7 +785,7 @@ from .matmuladd import matmuladd
 from .matrix_exp_backward import matrix_exp_backward
 from .matrix_power import matrix_power, matrix_power_out
 from .max import max, max_dim
-from .max_pool1d_with_indices import max_pool1d_with_indices  # noqa: F401
+from .max_pool1d_with_indices import max_pool1d, max_pool1d_with_indices  # noqa: F401
 from .max_pool2d_with_indices import (
     max_pool2d_backward,
     max_pool2d_with_indices,
@@ -1141,6 +1142,7 @@ from .unique import _unique2
 from .unique_consecutive import unique_consecutive
 from .unique_dim import unique_dim
 from .unique_dim_consecutive import unique_dim_consecutive
+from .unsafe_index import unsafe_index
 from .upsample_bicubic2d_aa import _upsample_bicubic2d_aa
 from .upsample_bicubic2d_aa_backward import _upsample_bicubic2d_aa_backward
 from .upsample_bilinear2d import upsample_bilinear2d  # noqa: F401
@@ -1419,6 +1421,8 @@ __all__ = [
     "_fused_adagrad_",
     "_fused_adam",
     "_fused_adam_",
+    "_fused_sgd_",
+    "_fused_sgd__tensor_lr",
     "_histogramdd_from_bin_cts",
     "_histogramdd_from_bin_cts_out",
     "_index_put_impl_",
@@ -2000,6 +2004,7 @@ __all__ = [
     "matrix_power_out",
     "max",
     "max_dim",
+    "max_pool1d",
     "max_pool1d_with_indices",
     "max_pool2d_backward",
     "max_pool2d_with_indices",
@@ -2380,6 +2385,7 @@ __all__ = [
     "unique_consecutive",
     "unique_dim",
     "unique_dim_consecutive",
+    "unsafe_index",
     "upsample_bilinear2d",
     "upsample_linear1d",
     "upsample_linear1d_backward",
