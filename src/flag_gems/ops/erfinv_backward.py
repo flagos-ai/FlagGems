@@ -43,6 +43,7 @@ import triton
 import triton.language as tl
 import triton.language.extra.libdevice as libdevice
 
+import flag_gems
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
@@ -187,14 +188,18 @@ class ErfinvFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x):
-        from flag_gems.ops.erfinv_ import erfinv
-
         ctx.save_for_backward(x)
-        return erfinv(x)
+        # Resolve through the public registry so a backend-specific erfinv
+        # override (e.g. the tuned kunlunxin kernel) is the forward that this
+        # bridge pairs with, not the generic module-level import.
+        return flag_gems.erfinv(x)
 
     @staticmethod
     def backward(ctx, grad_output):
         (x,) = ctx.saved_tensors
         if not ctx.needs_input_grad[0]:
             return None
-        return erfinv_backward(grad_output, x)
+
+        # Same registry lookup for the fused backward kernel; on backends
+        # without an override this is the module-level function above.
+        return flag_gems.erfinv_backward(grad_output, x)
