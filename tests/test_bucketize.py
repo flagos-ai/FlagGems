@@ -125,3 +125,19 @@ def test_bucketize_noncontiguous_input(dtype):
         res_out = torch.bucketize(inp, boundaries)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.bucketize
+@pytest.mark.parametrize("right", [False, True])
+def test_bucketize_strided_input(right):
+    boundaries = torch.tensor([1.0, 3.0, 5.0, 7.0, 9.0], device=flag_gems.device)
+    raw = torch.randn((4, 16), dtype=torch.float32, device=flag_gems.device)
+    # Values in the skipped columns must not leak into the result.
+    raw[:, 1::2] = 999.0
+    inp = raw[:, ::2]
+    assert not inp.is_contiguous()
+
+    ref_out = _reference_bucketize(inp, boundaries, right=right)
+    res_out = flag_gems.bucketize(inp, boundaries, right=right)
+
+    utils.gems_assert_equal(res_out, ref_out)
