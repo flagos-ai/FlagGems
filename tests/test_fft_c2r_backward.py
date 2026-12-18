@@ -136,7 +136,7 @@ def test_fft_c2r_backward_matches_irfft_autograd(norm):
     loss = (y * grad).sum()
     gx = torch.autograd.grad(loss, x)[0]
     res = flag_gems.fft_c2r_backward(grad, -1, norm)
-    utils.gems_assert_close(res, gx, gx.dtype)
+    utils.gems_assert_close(res.cpu(), gx.cpu(), gx.dtype)
 
 
 @pytest.mark.fft_c2r_backward
