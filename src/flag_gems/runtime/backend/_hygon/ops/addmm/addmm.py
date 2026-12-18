@@ -40,6 +40,7 @@ from .kernels import (
     dense_addmm_small_fp32,
     short_k_addmm,
 )
+from .precision import launch_precise_vector, use_precise_vector
 
 logger = logging.getLogger(__name__)
 _VECTOR_BIAS_LAUNCHES = {}
@@ -443,6 +444,12 @@ def _select_addmm_kernel(bias, mat1, mat2):
 
 
 def _launch_addmm(bias, mat1, mat2, out, *, beta=1, alpha=1):
+    if (
+        not _scalar_eq(alpha, 0)
+        and bias.dtype == out.dtype == torch.float32
+        and use_precise_vector(mat1, mat2)
+    ):
+        return launch_precise_vector(bias, mat1, mat2, out, alpha, beta)
     m, k = mat1.shape
     n = mat2.shape[1]
     splits = small_splitk_count(1, m, n, k, mat1.dtype)
