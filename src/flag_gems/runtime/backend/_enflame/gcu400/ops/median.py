@@ -95,7 +95,7 @@ def _select_block_out(block):
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["total_outputs", "reduction_size", "inner_size"])
 def median_small_dim_kernel(
     inp,
     values,
@@ -160,11 +160,11 @@ def median_small_dim_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["WIDTH"])
 def median_small_flat_kernel(
     inp,
     value,
-    WIDTH: tl.constexpr,
+    WIDTH,
     BLOCK: tl.constexpr,
 ):
     offsets = tl.arange(0, BLOCK)
@@ -201,11 +201,11 @@ def median_small_flat_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["WIDTH"])
 def median_bool_count_kernel(
     inp,
     counts,
-    WIDTH: tl.constexpr,
+    WIDTH,
     BLOCK: tl.constexpr,
 ):
     block_id = tl.program_id(0)
@@ -217,12 +217,12 @@ def median_bool_count_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["WIDTH", "NUM_BLOCKS"])
 def median_bool_from_counts_kernel(
     counts,
     value,
-    WIDTH: tl.constexpr,
-    NUM_BLOCKS: tl.constexpr,
+    WIDTH,
+    NUM_BLOCKS,
     BLOCK: tl.constexpr,
 ):
     offsets = tl.arange(0, BLOCK)
@@ -236,11 +236,11 @@ def median_bool_from_counts_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["WIDTH"])
 def median_bool_reduce_counts_kernel(
     counts_in,
     counts_out,
-    WIDTH: tl.constexpr,
+    WIDTH,
     BLOCK: tl.constexpr,
 ):
     block_id = tl.program_id(0)
@@ -360,12 +360,12 @@ def median_bool_dim_finish_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["WIDTH"])
 def median_lastdim_sort_kernel(
     row_data,
     values,
     indices,
-    WIDTH: tl.constexpr,
+    WIDTH,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
@@ -699,12 +699,12 @@ def median_radix_gather_nan_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["WIDTH"])
 def median_f16_key_select_kernel(
     row_data,
     values,
     indices,
-    WIDTH: tl.constexpr,
+    WIDTH,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
@@ -767,12 +767,12 @@ def median_f16_key_select_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["WIDTH"])
 def median_fp32_key_select_kernel(
     row_data,
     values,
     indices,
-    WIDTH: tl.constexpr,
+    WIDTH,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
@@ -844,12 +844,12 @@ def median_fp32_key_select_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["WIDTH"])
 def median_fp64_key_select_kernel(
     row_data,
     values,
     indices,
-    WIDTH: tl.constexpr,
+    WIDTH,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0)
@@ -893,7 +893,7 @@ def median_fp64_key_select_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["total_outputs", "reduction_size", "inner_size"])
 def median_f16_strided_key_select_kernel(
     inp,
     values,
@@ -966,7 +966,7 @@ def median_f16_strided_key_select_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["total_outputs", "reduction_size", "inner_size"])
 def median_fp32_strided_key_select_kernel(
     inp,
     values,
@@ -1171,7 +1171,7 @@ def _median_small_flat(inp, out_values=None):
         median_small_flat_kernel[(1,)](
             inp.reshape(-1),
             value,
-            WIDTH=inp.numel(),
+            inp.numel(),
             BLOCK=block,
             num_warps=min(8, max(4, block // 32)),
         )
@@ -1188,7 +1188,7 @@ def _median_bool_flat(inp, out_values=None):
         median_bool_count_kernel[(num_blocks,)](
             inp.reshape(-1),
             counts,
-            WIDTH=width,
+            width,
             BLOCK=block,
             num_warps=4,
         )
@@ -1200,7 +1200,7 @@ def _median_bool_flat(inp, out_values=None):
             median_bool_reduce_counts_kernel[(reduced_blocks,)](
                 counts,
                 reduced,
-                WIDTH=counts.numel(),
+                counts.numel(),
                 BLOCK=_BOOL_COUNT_REDUCE_BLOCK,
                 num_warps=4,
             )
@@ -1209,8 +1209,8 @@ def _median_bool_flat(inp, out_values=None):
         median_bool_from_counts_kernel[(1,)](
             counts,
             value,
-            WIDTH=width,
-            NUM_BLOCKS=counts.numel(),
+            width,
+            counts.numel(),
             BLOCK=count_block,
             num_warps=min(8, max(1, count_block // 32)),
         )
@@ -1299,7 +1299,7 @@ def _median_lastdim_sort(row_data, output_shape, out_values=None):
             row_data.reshape(rows, width),
             values.reshape(rows),
             indices.reshape(rows),
-            WIDTH=width,
+            width,
             BLOCK=block,
             num_warps=num_warps,
         )
@@ -1426,7 +1426,7 @@ def _median_f16_key_select(row_data, output_shape, out_values=None):
                 row_data_2d[start:end],
                 values_1d[start:end],
                 indices_1d[start:end],
-                WIDTH=width,
+                width,
                 BLOCK=block,
                 num_warps=num_warps,
             )
@@ -1469,7 +1469,7 @@ def _median_fp32_key_select(row_data, output_shape, out_values=None):
             row_data.reshape(rows, width),
             values.reshape(rows),
             indices.reshape(rows),
-            WIDTH=width,
+            width,
             BLOCK=block,
             num_warps=num_warps,
         )
@@ -1488,7 +1488,7 @@ def _median_fp64_key_select(row_data, output_shape, out_values=None):
             row_data.reshape(rows, width),
             values.reshape(rows),
             indices.reshape(rows),
-            WIDTH=width,
+            width,
             BLOCK=block,
             num_warps=num_warps,
         )
@@ -1601,7 +1601,7 @@ _MEDIAN_BWD_LAUNCH_CACHE = {}
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["n_elements"])
 def median_backward_single_kernel(
     inp,
     grad_output,
@@ -1631,7 +1631,7 @@ def median_backward_single_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["n_elements"])
 def median_backward_count_kernel(
     inp,
     value,
@@ -1659,7 +1659,7 @@ def median_backward_count_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["n_elements"])
 def median_backward_write_kernel(
     inp,
     grad_output,
@@ -1688,7 +1688,7 @@ def median_backward_write_kernel(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["total_elements", "reduction_size", "inner_size"])
 def median_dim_backward_kernel(
     grad_values,
     indices,

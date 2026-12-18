@@ -373,6 +373,7 @@ from .leaky_relu import leaky_relu, leaky_relu_, leaky_relu_out
 from .lerp import lerp_scalar, lerp_scalar_, lerp_tensor, lerp_tensor_
 from .less_equal import less_equal, less_equal_scalar
 from .lgamma_ import lgamma, lgamma_
+from .lgamma_ import lgamma_backward
 from .lift_fresh_copy import lift_fresh_copy, lift_fresh_copy_out  # noqa: F401
 from .linalg_cholesky import linalg_cholesky
 
@@ -871,6 +872,7 @@ from ._linalg_eigh import _linalg_eigh
 from ._linalg_eigvals import _linalg_eigvals
 from ._linalg_slogdet import _linalg_slogdet
 from ._linalg_solve_ex import _linalg_solve_ex
+from ._linalg_solve_ex import linalg_solve_ex_backward
 from ._linalg_svd import _linalg_svd
 from ._list_to_tensor import _list_to_tensor
 from ._masked_scale import _masked_scale
@@ -891,6 +893,7 @@ from ._nested_view_from_buffer import _nested_view_from_buffer
 from ._nested_select_backward import _nested_select_backward
 from ._nested_sum_backward import _nested_sum_backward
 from ._nested_tensor_from_mask import _nested_tensor_from_mask
+from ._nested_tensor_from_mask import nested_tensor_from_mask_backward
 from ._nested_tensor_from_mask_left_aligned import _nested_tensor_from_mask_left_aligned
 from ._nested_tensor_from_tensor_list import _nested_tensor_from_tensor_list
 from ._nested_tensor_softmax_with_shape import _nested_tensor_softmax_with_shape
@@ -1718,6 +1721,7 @@ from .transpose_copy import transpose_copy
 from .trapezoid import trapezoid_x
 from .triangular_indices import tril_indices, triu_indices
 from .triangular_solve import triangular_solve, triangular_solve_out
+from .triangular_solve_backward import triangular_solve_backward
 from .trilinear import _trilinear, _trilinear_out
 from .triplet_margin_loss import triplet_margin_loss
 from .triu import triu, triu_
@@ -2850,6 +2854,7 @@ __all__ = [
     "less_scalar_",
     "lgamma",
     "lgamma_",
+    "lgamma_backward",
     "lift_fresh_copy",
     "linalg__powsum",
     "linalg_cholesky",
@@ -2906,6 +2911,7 @@ __all__ = [
     "linalg_slogdet",
     "linalg_solve",
     "linalg_solve_ex",
+    "linalg_solve_ex_backward",
     "linalg_solve_triangular",
     "linalg_solve_triangular_out",
     "linalg_svd",
@@ -3088,6 +3094,7 @@ __all__ = [
     "negative_",
     "nested_compute_contiguous_strides_offsets",
     "nested_from_padded_backward",
+    "nested_tensor_from_mask_backward",
     "nested_tensor_storage_offsets",
     "nested_to_padded_tensor",
     "new_full",
@@ -3541,6 +3548,7 @@ __all__ = [
     "trapezoid_x",
     "trapz",
     "triangular_solve",
+    "triangular_solve_backward",
     "triangular_solve_out",
     "tril",
     "tril_",
@@ -3892,3 +3900,19 @@ _flag_gems_fb_module = importlib.import_module("flag_gems.ops._foreach_binary")
 
 _flag_gems_fb_module._foreach_maximum_Scalar = _foreach_maximum_Scalar
 del _flag_gems_fb_module
+
+# The benchmark harness calls flag_gems.ops.<name> directly; bind the gcu400 entry.
+import flag_gems.ops as _flag_gems_ops_cudnn_attn  # noqa: E402
+
+_flag_gems_ops_cudnn_attn.cudnn_attention_forward = cudnn_attention_forward
+del _flag_gems_ops_cudnn_attn
+
+# ``TriangularSolveFunction.backward`` resolves ``triangular_solve_backward`` from its own module globals.
+import importlib  # noqa: E402
+
+_flag_gems_tsb_module = importlib.import_module(
+    "flag_gems.ops.triangular_solve_backward"
+)
+
+_flag_gems_tsb_module.triangular_solve_backward = triangular_solve_backward
+del _flag_gems_tsb_module

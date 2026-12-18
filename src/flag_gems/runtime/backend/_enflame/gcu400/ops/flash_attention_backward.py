@@ -122,6 +122,52 @@ _AUTOTUNE_CACHE_KWARGS = (
     else {}
 )
 
+_RUNTIME_SCALAR_ARGS = [
+    "group_size",
+    "window_size_left",
+    "window_size_right",
+    "dropout_p",
+    "drop_scale",
+    "seed",
+    "base_offset",
+    "drop_stride_b",
+    "drop_stride_h",
+    "drop_stride_m",
+    "stride_qb",
+    "stride_qm",
+    "stride_qh",
+    "stride_qd",
+    "stride_kb",
+    "stride_km",
+    "stride_kh",
+    "stride_kd",
+    "stride_vb",
+    "stride_vm",
+    "stride_vh",
+    "stride_vd",
+    "stride_ob",
+    "stride_om",
+    "stride_oh",
+    "stride_od",
+    "stride_lb",
+    "stride_lh",
+    "stride_db",
+    "stride_dh",
+    "stride_bb",
+    "stride_bh",
+    "stride_bm",
+    "stride_bn",
+    "seqlen_q",
+    "seqlen_k",
+    "align_bottom_right",
+    "max_seqlen_q",
+    "max_seqlen_k",
+    "H_q",
+    "total_q",
+    "sm_scale",
+    "HEAD_DIM",
+]
+
 
 # Cold-start compile budget. The autotune pools above are shared with the other
 # GCU400 backward entry points and reach 8-9 candidates per kernel, and Triton
@@ -200,7 +246,7 @@ def _launch_pinned(autotuner, grid, tile, *args, **meta):
     ],
     **_AUTOTUNE_CACHE_KWARGS,
 )
-@triton.jit
+@triton.jit(do_not_specialize=_RUNTIME_SCALAR_ARGS)
 def _flash_attn_bwd_dq_fused(
     Q,
     K,
@@ -253,7 +299,7 @@ def _flash_attn_bwd_dq_fused(
     align_bottom_right,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
-    HEAD_DIM: tl.constexpr,
+    HEAD_DIM,
     HEAD_DIM_PAD: tl.constexpr,
     IS_CAUSAL: tl.constexpr,
     IS_DROPOUT: tl.constexpr,
@@ -457,7 +503,7 @@ def _flash_attn_bwd_dq_fused(
     key=["seqlen_q", "seqlen_k", "HEAD_DIM", "HAS_BIAS", "IS_CAUSAL"],
     **_AUTOTUNE_CACHE_KWARGS,
 )
-@triton.jit
+@triton.jit(do_not_specialize=_RUNTIME_SCALAR_ARGS)
 def _flash_attn_bwd_dkv(
     Q,
     K,
@@ -507,7 +553,7 @@ def _flash_attn_bwd_dkv(
     align_bottom_right,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
-    HEAD_DIM: tl.constexpr,
+    HEAD_DIM,
     IS_CAUSAL: tl.constexpr,
     IS_DROPOUT: tl.constexpr,
     HAS_WINDOW: tl.constexpr,
@@ -703,7 +749,7 @@ def _flash_attn_bwd_dkv(
     ],
     **_AUTOTUNE_CACHE_KWARGS,
 )
-@triton.jit
+@triton.jit(do_not_specialize=_RUNTIME_SCALAR_ARGS)
 def _flash_attn_bwd_varlen_dq_fused(
     Q,
     K,
@@ -748,7 +794,7 @@ def _flash_attn_bwd_varlen_dq_fused(
     stride_bn,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
-    HEAD_DIM: tl.constexpr,
+    HEAD_DIM,
     HEAD_DIM_PAD: tl.constexpr,
     IS_CAUSAL: tl.constexpr,
     IS_DROPOUT: tl.constexpr,
@@ -941,7 +987,7 @@ def _flash_attn_bwd_varlen_dq_fused(
     key=["max_seqlen_q", "max_seqlen_k", "HEAD_DIM", "HAS_BIAS", "IS_CAUSAL"],
     **_AUTOTUNE_CACHE_KWARGS,
 )
-@triton.jit
+@triton.jit(do_not_specialize=_RUNTIME_SCALAR_ARGS)
 def _flash_attn_bwd_varlen_dkv(
     Q,
     K,
@@ -985,7 +1031,7 @@ def _flash_attn_bwd_varlen_dkv(
     stride_bn,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
-    HEAD_DIM: tl.constexpr,
+    HEAD_DIM,
     IS_CAUSAL: tl.constexpr,
     IS_DROPOUT: tl.constexpr,
     HAS_WINDOW: tl.constexpr,

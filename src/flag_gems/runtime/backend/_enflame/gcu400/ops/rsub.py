@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.rsub import RsubTensorAutogradFunction
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, pointwise_dynamic
 
@@ -96,6 +97,9 @@ def _rsub_flat_kernel_exact(X, Y, Out, num_tiles, alpha, BLOCK: tl.constexpr):
 
 def rsub_tensor(A, B, *, alpha=1):
     logger.debug("GEMS_ENFLAME_GCU400 RSUB_TENSOR_FLAT")
+    if torch.is_grad_enabled() and (A.requires_grad or B.requires_grad):
+        # Kernels have no autograd formula; grad inputs use the shared Function.
+        return RsubTensorAutogradFunction.apply(A, B, alpha)
     if (
         A.is_contiguous()
         and B.is_contiguous()

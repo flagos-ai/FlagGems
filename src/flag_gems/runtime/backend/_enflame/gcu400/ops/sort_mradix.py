@@ -134,7 +134,7 @@ if HAS_TLE_RAW:
         MASK: tl.constexpr,
         TOP: tl.constexpr,
         SHIFT: tl.constexpr,
-        ASC: tl.constexpr,
+        asc_mask,
     ):
         """Monotone uint32 sort key, in the digit domain the raw region walks.
 
@@ -144,10 +144,10 @@ if HAS_TLE_RAW:
         radix kernels); a signed integer maps to its pattern with the sign bit
         flipped; an unsigned value is already monotone.
 
-        ``ASC`` selects ascending output: the MRADIX pass emits descending key
-        order, so ascending rows are sorted as bitwise-inverted keys. Both the
-        fold and the inversion are bijections on the key width, so equal keys
-        stay equal and LSD stability is preserved.
+        ``asc_mask`` selects ascending output: the MRADIX pass emits descending
+        key order, so ascending rows are sorted as bitwise-inverted keys. Both
+        the fold and the inversion are bijections on the key width, so equal
+        keys stay equal and LSD stability is preserved.
         """
         # Widen to a 32-bit lane: the region counts 32-bit lanes, and a 16/8-bit
         # key only needs 4/2 of its digits (the zero-extended upper bits are
@@ -168,8 +168,7 @@ if HAS_TLE_RAW:
         else:
             hi = tl.full((1,), 0, tl.uint32)
         k = u ^ hi
-        if ASC:
-            k = k ^ tl.full((1,), MASK, tl.uint32)
+        k = k ^ asc_mask
         return k
 
     @triton.jit
@@ -179,12 +178,11 @@ if HAS_TLE_RAW:
         MASK: tl.constexpr,
         TOP: tl.constexpr,
         SHIFT: tl.constexpr,
-        ASC: tl.constexpr,
+        asc_mask,
         dtype: tl.constexpr,
     ):
         """Inverse of ``_to_sort_key``: back to the row's own dtype."""
-        if ASC:
-            k = k ^ tl.full((1,), MASK, tl.uint32)
+        k = k ^ asc_mask
         # hi is the sign bit for a key that came from a non-negative value and
         # all ones for one that came from a negative value: `TOP + (1 - sign) *
         # (MASK - TOP)`, the same fold as UT2VT written without a 0-1 wrap.
@@ -209,20 +207,20 @@ if HAS_TLE_RAW:
     # The Struct side of the pipeline: one launch per shape, one raw call per
     # row. The loop lives here (not in the region) because this side owns the
     # VDMEM windows and the row mapping is then plain Triton arithmetic.
-    @triton.jit(do_not_specialize=["M", "N"])
+    @triton.jit(do_not_specialize=["M", "N", "ASC_FLAG"])
     def sort_mradix_l1_launch(
         input_ptr,
         output_vals_ptr,
         output_idx_ptr,
         M,
         N,
+        ASC_FLAG,
         BLOCK_N: tl.constexpr,
         NVEC: tl.constexpr,
         KEY_BITS: tl.constexpr,
         MASK: tl.constexpr,
         TOP: tl.constexpr,
         SHIFT: tl.constexpr,
-        ASC: tl.constexpr,
         NDIGIT: tl.constexpr,
         SRC_IS_B: tl.constexpr,
         FULL_TILE: tl.constexpr,
@@ -257,13 +255,14 @@ if HAS_TLE_RAW:
         k_pad = tl.zeros((1,), dtype=tl.uint32)
         i_pad = tl.full((1,), 0xFFFFFFFF, dtype=tl.uint32)
         offs_u = offs.to(tl.uint32)
+        asc_mask = ASC_FLAG.to(tl.uint32) * tl.full((1,), MASK, tl.uint32)
         for r in range(0, nrows):
             row = row_base + r * row_stride
             # Key conversion (Struct): the row's own dtype -> monotone uint32
             # keys. Pad lanes take key 0, the last position of the descending
             # digit walk, and index 0xffffffff so a real key 0 outranks them.
             x = tl.load(input_ptr + row * N + offs, mask=mask, other=0)
-            k = _to_sort_key(x, KEY_BITS, MASK, TOP, SHIFT, ASC)
+            k = _to_sort_key(x, KEY_BITS, MASK, TOP, SHIFT, asc_mask)
             k = tl.where(mask, k, k_pad)
             iv = tl.where(mask, offs_u, i_pad)
             if SRC_IS_B:
@@ -305,7 +304,7 @@ if HAS_TLE_RAW:
             #     _IDX_IN_REGION_MIN_ELEMS); a 32-bit row keeps them here, where
             #     the pair of stores is free.
             kout = tl.load(tle.gpu.local_ptr(buf, (offs,)))
-            vals = _from_sort_key(kout, KEY_BITS, MASK, TOP, SHIFT, ASC, x.dtype)
+            vals = _from_sort_key(kout, KEY_BITS, MASK, TOP, SHIFT, asc_mask, x.dtype)
             if FULL_TILE:
                 tl.store(output_vals_ptr + row * N + offs, vals)
             else:
@@ -384,13 +383,13 @@ def sort_mradix(x, out_shape, descending, out_vals=None, out_idx32=None):
         out_idx32,
         n_rows,
         n_cols,
+        int(not descending),
         BLOCK_N=block_n,
         NVEC=block_n // VEC_LEN,
         KEY_BITS=key_bits,
         MASK=(1 << key_bits) - 1,
         TOP=1 << (key_bits - 1),
         SHIFT=key_bits - 1,
-        ASC=int(not descending),
         NDIGIT=ndigit,
         # An odd digit count starts in window B and an even one in window A,
         # so the last pass always lands in window A (see the raw region).

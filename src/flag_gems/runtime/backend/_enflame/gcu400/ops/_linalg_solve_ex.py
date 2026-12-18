@@ -26,8 +26,18 @@ import triton.language as tl
 
 import flag_gems
 from flag_gems import runtime
+from flag_gems.ops._linalg_solve_ex import (
+    _axes,
+    _linalg_solve_ex_backward_fast_kernel,
+    _linalg_solve_ex_backward_general_kernel,
+    _separate_solve_backward,
+    _tight,
+    _use_separate_solve_backward,
+)
 
 logger = logging.getLogger(__name__)
+
+__all__ = ["_linalg_solve_ex", "linalg_solve_ex_backward"]
 
 # The Triton kernel takes real float pointers; complex inputs take the CPU
 # route below instead.
@@ -168,7 +178,16 @@ def _install_solve_ex_packet_shim():
         # check_errors=True is routed too: the native singular-error path
         # terminates the process instead of raising (CPU raises the exact
         # LinAlgError ATen specifies), and it is never a hot path.
-        if check_errors or A.is_complex() or A.dim() < B.dim():
+        if (
+            check_errors
+            or A.is_complex()
+            or A.dim() < B.dim()
+            # torch_gcu P21: batch broadcast with >= 3 batch dims aborts in topsaten.
+            or (
+                tuple(A.shape[:-2]) != tuple(B.shape[:-2])
+                and max(A.dim(), B.dim()) - 2 >= 3
+            )
+        ):
             device = A.device
             if device.type == "gcu" and B.device.type == "gcu":
                 result, LU, pivots, info = current(
@@ -612,6 +631,215 @@ def _raise_singular(info):
     )
 
 
+_BACKWARD_LAUNCH_PLAN_CACHE = {}
+
+
+def _solve_ex_backward_run(grad_result, result, A, LU, pivots, left, vector):
+    """Backward kernel launch with the right-solve gradient stored in a
+    contiguous (n, nrhs) buffer and transposed on return.
+
+    On gcu400 a 2D store whose innermost pointer axis has a non-unit stride is
+    miscompiled (silent wrong values), so the left=False destination layout
+    keeps the innermost axis contiguous like the left=True case.
+    """
+    n = A.shape[-1]
+    gX = grad_result.unsqueeze(-1) if vector else grad_result
+    X = result.unsqueeze(-1) if vector else result
+
+    ab = A.shape[:-2]
+    xb = gX.shape[:-2]
+    same = ab == xb
+    batch = ab if same else torch.broadcast_shapes(ab, xb)  # allow-torch-compute
+    nrhs = gX.shape[-1] if left else gX.shape[-2]
+
+    if len(batch) > 3:
+        total_b = 1
+        for d in batch:
+            total_b *= d
+        LU_flat = LU.expand(batch + (n, n)).contiguous().reshape(total_b, n, n)
+        piv_flat = pivots.expand(batch + (n,)).contiguous().reshape(total_b, n)
+        gX_flat = (
+            gX.expand(batch + gX.shape[-2:])
+            .contiguous()
+            .reshape(total_b, *gX.shape[-2:])
+        )
+        X_flat = (
+            X.expand(batch + X.shape[-2:]).contiguous().reshape(total_b, *X.shape[-2:])
+        )
+        A_flat = A.expand(batch + (n, n)).reshape(total_b, n, n)
+        ga_flat, gb_flat = _solve_ex_backward_run(
+            gX_flat, X_flat, A_flat, LU_flat, piv_flat, left, False
+        )
+        ga = ga_flat.reshape(batch + (n, n))
+        gb = gb_flat.reshape(batch + gb_flat.shape[-2:])
+        return ga, gb
+
+    dtype = A.dtype
+    device = A.device
+    ga = torch.empty(batch + (n, n), dtype=dtype, device=device)
+    gb = torch.empty(batch + (n, nrhs), dtype=dtype, device=device)
+
+    key = (
+        n,
+        nrhs,
+        batch,
+        left,
+        same,
+        A.stride(),
+        LU.stride(),
+        pivots.stride(),
+        gX.stride(),
+        X.stride(),
+        ga.stride(),
+        gb.stride(),
+    )
+    plan = _BACKWARD_LAUNCH_PLAN_CACHE.get(key)
+    if plan is None:
+        nb = len(batch)
+        total = 1
+        for d in batch:
+            total *= d
+        d0 = batch[-1] if nb >= 1 else 1
+        d1 = batch[-2] if nb >= 2 else 1
+        block_n = max(triton.next_power_of_2(n), 1)
+        block_k = max(triton.next_power_of_2(nrhs), 1)
+
+        if left:
+            gx_r, gx_c = gX.stride(-2), gX.stride(-1)
+            xs_r, xs_c = X.stride(-2), X.stride(-1)
+        else:
+            gx_r, gx_c = gX.stride(-1), gX.stride(-2)
+            xs_r, xs_c = X.stride(-1), X.stride(-2)
+        gb_r, gb_c = gb.stride(-2), gb.stride(-1)
+
+        fast = (
+            same
+            and LU.stride(-1) in (1, n)
+            and pivots.is_contiguous()
+            and gX.is_contiguous()
+            and X.is_contiguous()
+        )
+        if fast:
+            nn = n * n
+            nk = n * nrhs
+            args = (
+                _tight(batch, nb, nn)[0],
+                LU.stride(-2),
+                LU.stride(-1),
+                _tight(batch, nb, n)[0],
+                _tight(batch, nb, nk)[0],
+                _tight(batch, nb, nk)[0],
+                _tight(batch, nb, nn)[0],
+                _tight(batch, nb, nk)[0],
+                gx_r,
+                gx_c,
+                xs_r,
+                xs_c,
+                ga.stride(-2),
+                ga.stride(-1),
+                gb_r,
+                gb_c,
+            )
+            meta = dict(TRANS=left, N=n, NRHS=nrhs, BLOCK_N=block_n, BLOCK_K=block_k)
+            plan = ("fast", total, d0, d1, args, meta)
+        else:
+            lu_s, lu_h = LU.stride(), LU.shape
+            pv_s, pv_h = pivots.stride(), pivots.shape
+            gx_s, gx_h = gX.stride(), gX.shape
+            xs_s, xs_h = X.stride(), X.shape
+            ga_s, ga_h = ga.stride(), ga.shape
+            gb_s, gb_h = gb.stride(), gb.shape
+            args = (
+                LU.stride(-2),
+                LU.stride(-1),
+                *_axes(lu_h, lu_s, LU.dim() - 2, nb),
+                gx_r,
+                gx_c,
+                *_axes(gx_h, gx_s, gX.dim() - 2, nb),
+                xs_r,
+                xs_c,
+                *_axes(xs_h, xs_s, X.dim() - 2, nb),
+                *_axes(pv_h, pv_s, pivots.dim() - 1, nb),
+                ga.stride(-2),
+                ga.stride(-1),
+                *_axes(ga_h, ga_s, ga.dim() - 2, nb),
+                gb_r,
+                gb_c,
+                *_axes(gb_h, gb_s, gb.dim() - 2, nb),
+                d0,
+                d1,
+            )
+            meta = dict(TRANS=left, N=n, NRHS=nrhs, BLOCK_N=block_n, BLOCK_K=block_k)
+            plan = ("general", total, d0, d1, args, meta)
+        _BACKWARD_LAUNCH_PLAN_CACHE[key] = plan
+
+    kind, total, d0, d1, args, meta = plan
+    if kind == "fast":
+        _linalg_solve_ex_backward_fast_kernel[(total,)](
+            LU, pivots, gX, X, ga, gb, d0, d1, *args, **meta, num_warps=1
+        )
+    else:
+        _linalg_solve_ex_backward_general_kernel[(total,)](
+            LU, pivots, gX, X, ga, gb, *args, **meta, num_warps=1
+        )
+
+    if not left:
+        gb = gb.transpose(-2, -1)
+    if vector:
+        gb = gb.squeeze(-1)
+    return ga, gb
+
+
+def _solve_ex_backward_impl(
+    grad_result, result, A, LU, pivots, left, needs_A, needs_B, vector_case
+):
+    if grad_result is None or LU.numel() == 0 or grad_result.numel() == 0:
+        grad_A = torch.zeros_like(A) if needs_A else None
+        grad_B = torch.zeros_like(result) if needs_B else None
+        return grad_A, grad_B
+
+    if _use_separate_solve_backward(A.device):
+        return _separate_solve_backward(
+            grad_result, result, A, left, vector_case, needs_A, needs_B
+        )
+    grad_A, grad_B = _solve_ex_backward_run(
+        grad_result, result, A, LU, pivots, left, vector_case
+    )
+    return (grad_A if needs_A else None), (grad_B if needs_B else None)
+
+
+class _LinalgSolveExFunction(torch.autograd.Function):
+    """Autograd wrapper pairing the fused forward with the fused backward."""
+
+    @staticmethod
+    def forward(ctx, A, B, left, check_errors):
+        with torch.no_grad():
+            result, LU, pivots, info = _linalg_solve_ex(
+                A, B, left=left, check_errors=check_errors
+            )
+        ctx.save_for_backward(A, LU, pivots, result)
+        ctx.left = left
+        ctx.vector_case = _is_vector_rhs(A, B)
+        ctx.mark_non_differentiable(LU, pivots, info)
+        return result, LU, pivots, info
+
+    @staticmethod
+    def backward(ctx, grad_result, grad_LU, grad_pivots, grad_info):
+        A, LU, pivots, result = ctx.saved_tensors
+        grad_A, grad_B = _solve_ex_backward_impl(
+            grad_result,
+            result,
+            A,
+            LU,
+            pivots,
+            ctx.left,
+            ctx.needs_input_grad[0],
+            ctx.needs_input_grad[1],
+            ctx.vector_case,
+        )
+        return grad_A, grad_B, None, None
+
+
 def _linalg_solve_ex(A, B, *, left=True, check_errors=False):
     """
     Solve the linear system AX = B (or XA = B when ``left=False``), returning
@@ -638,6 +866,12 @@ def _linalg_solve_ex(A, B, *, left=True, check_errors=False):
         - info: (*,) int32 tensor, 0 = success, >0 = singular at that pivot
     """
     logger.debug("GEMS_ENFLAME_GCU400 _LINALG_SOLVE_EX")
+    if (
+        A.dtype in _TRITON_DTYPES
+        and torch.is_grad_enabled()
+        and (A.requires_grad or B.requires_grad)
+    ):
+        return _LinalgSolveExFunction.apply(A, B, left, check_errors)
     vector_rhs, B_mat = _check_solve_ex_args(A, B, left)
 
     n = A.shape[-1]
@@ -768,3 +1002,26 @@ def _linalg_solve_ex(A, B, *, left=True, check_errors=False):
         info = info[(0,) * offset + index]
 
     return result, LU, pivots, info
+
+
+def linalg_solve_ex_backward(
+    grad_result, result, A, B, LU, pivots, *, left=True, needs_input_grad=(True, True)
+):
+    if A.dtype not in _TRITON_DTYPES:
+        raise TypeError("linalg_solve_ex_backward only supports float32 and float64")
+    needs_A, needs_B = needs_input_grad
+    if grad_result is None or not result.numel():
+        return torch.zeros_like(A) if needs_A else None, (
+            torch.zeros_like(B) if needs_B else None
+        )
+
+    from flag_gems.ops.sum_to_size import sum_to_size
+
+    grad_A, grad_B = _solve_ex_backward_impl(
+        grad_result, result, A, LU, pivots, left, needs_A, needs_B, _is_vector_rhs(A, B)
+    )
+    if grad_A is not None and grad_A.shape != A.shape:
+        grad_A = sum_to_size(grad_A, A.shape)
+    if grad_B is not None and grad_B.shape != B.shape:
+        grad_B = sum_to_size(grad_B, B.shape)
+    return grad_A, grad_B

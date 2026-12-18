@@ -26,6 +26,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.rsub import RsubScalarAutogradFunction
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
@@ -92,6 +93,9 @@ def _choose_launch(n_total, itemsize):
 
 def rsub_scalar(A, B, alpha=1):
     logger.debug("GEMS_ENFLAME_GCU400 RSUB_SCALAR")
+    if torch.is_grad_enabled() and A.requires_grad:
+        # Kernels have no autograd formula; grad inputs use the shared Function.
+        return RsubScalarAutogradFunction.apply(A, B, alpha)
     if not (
         isinstance(B, (int, float))
         and isinstance(alpha, (int, float))

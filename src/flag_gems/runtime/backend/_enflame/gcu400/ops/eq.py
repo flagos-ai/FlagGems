@@ -78,11 +78,14 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import device
+from flag_gems.utils.scalar_utils import wrap_scalar_to_dtype
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
 device = device.name
+
+_FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
 
 _NP2 = triton.next_power_of_2
 _NPROGS = 48
@@ -324,7 +327,7 @@ def eq(A, B):
         return eq_func_exact(A, B)
     if (
         A.dtype == B.dtype
-        and A.dtype not in (torch.bool, torch.complex64, torch.complex128)
+        and A.dtype not in (torch.bool, torch.complex64, torch.complex128, *_FP8_DTYPES)
         and A.shape == B.shape
         and A.is_contiguous()
         and B.is_contiguous()
@@ -365,6 +368,7 @@ def eq_func_scalar_exact(x, y):
 
 def eq_scalar(A, B):
     logger.debug("GEMS_ENFLAME_GCU400 EQ_SCALAR")
+    B = wrap_scalar_to_dtype(B, A.dtype)
     if (
         not A.dtype.is_floating_point
         and not A.dtype.is_complex
