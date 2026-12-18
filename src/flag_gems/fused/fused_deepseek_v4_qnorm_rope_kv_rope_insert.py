@@ -75,31 +75,30 @@ def _fused_qkv_kernel(
             x_normed = x * rsqrt_val
 
             # GPT-J RoPE: apply rotation to normed values in-register
+            # without reloading the Q tail from global memory.
             pos = tl.load(position_ids_ptr + tok_idx)
-            # HALF_ROPE_DIM=32 hardcoded (ROPE_DIM=64)
-            half_offs = tl.arange(0, 32)
-            cos = tl.load(cos_sin_cache_ptr + pos * stride_cos_sin_pos + half_offs)
-            sin = tl.load(cos_sin_cache_ptr + pos * stride_cos_sin_pos + 32 + half_offs)
+            # HALF_ROPE_DIM=32 hardcoded (ROPE_DIM=64, NOPE_DIM=448 -> 224 pairs)
+            pair_offs = tl.arange(0, 256)
+            is_rope = pair_offs >= 224
+            rope_idx = tl.where(is_rope, pair_offs - 224, 0)
+            cos = tl.load(
+                cos_sin_cache_ptr + pos * stride_cos_sin_pos + rope_idx,
+                mask=is_rope,
+                other=1.0,
+            )
+            sin = tl.load(
+                cos_sin_cache_ptr + pos * stride_cos_sin_pos + 32 + rope_idx,
+                mask=is_rope,
+                other=0.0,
+            )
 
-            # Build rope-applied output for last 64 dims in-register
-            # NOPE_DIM=448 hardcoded
-            rope_even = 448 + half_offs * 2
-            rope_odd = rope_even + 1
+            x_even, x_odd = tl.split(tl.reshape(x_normed, (256, 2)))
+            q_even = tl.where(is_rope, x_even * cos - x_odd * sin, x_even)
+            q_odd = tl.where(is_rope, x_even * sin + x_odd * cos, x_odd)
+            q_out = tl.reshape(tl.join(q_even, q_odd), (512,))
 
-            # Gather normed even/odd values from original input + multiply
-            # by rsqrt (avoids scatter issue with x_normed)
-            x_re = tl.load(q_ptr + base + rope_even).to(tl.float32) * rsqrt_val
-            x_ro = tl.load(q_ptr + base + rope_odd).to(tl.float32) * rsqrt_val
-
-            q_out_e = x_re * cos - x_ro * sin
-            q_out_o = x_re * sin + x_ro * cos
-
-            # Store: first 448 dims (normed, no RoPE) + rotated rope dims
-            # NOPE_DIM=448 hardcoded
-            nope_mask = offs < 448
-            tl.store(q_ptr + base + offs, x_normed.to(tl.bfloat16), mask=nope_mask)
-            tl.store(q_ptr + base + rope_even, q_out_e.to(tl.bfloat16))
-            tl.store(q_ptr + base + rope_odd, q_out_o.to(tl.bfloat16))
+            # Single contiguous store of all 512 dims (448 NoPE + 64 RoPE)
+            tl.store(q_ptr + base + offs, q_out.to(tl.bfloat16))
 
         else:
             # ═══ KV path: RoPE + bf16 paged cache insert ═══
