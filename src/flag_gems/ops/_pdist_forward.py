@@ -177,6 +177,48 @@ def _pdist_forward_inf_kernel(
 
 @libentry()
 @triton.jit
+def _pdist_forward_p0_kernel(
+    x_ptr,
+    out_ptr,
+    N: tl.constexpr,
+    M,
+    stride_x,
+    BLOCK_M: tl.constexpr,
+):
+    """Forward kernel for p=0 case (L0 distance)."""
+    pid = tle.program_id(0)
+
+    row_i = tl.full([], 0, dtype=tl.int64)
+    for i in range(N):
+        cum_before_i = i * N - i * (i + 1) // 2
+        row_i = tl.where(pid >= cum_before_i, i, row_i)
+
+    cum_before_row_i = row_i * N - row_i * (row_i + 1) // 2
+    col_offset = pid - cum_before_row_i
+    row_j = row_i + 1 + col_offset
+
+    i_offset = row_i * stride_x
+    j_offset = row_j * stride_x
+
+    sum_nonzero = 0.0
+    for m in range(0, M, BLOCK_M):
+        m_offsets = m + tl.arange(0, BLOCK_M)
+        m_mask = m_offsets < M
+
+        xi = tl.load(x_ptr + i_offset + m_offsets, mask=m_mask, other=0.0)
+        xj = tl.load(x_ptr + j_offset + m_offsets, mask=m_mask, other=0.0)
+
+        abs_diff = tl.abs(xi - xj)
+        count = tl.where(
+            abs_diff == 0.0, 0.0, tl.where(abs_diff > 0.0, 1.0, abs_diff.to(tl.float32))
+        )
+        sum_nonzero += tl.sum(count)
+
+    tl.store(out_ptr + pid, sum_nonzero)
+
+
+@libentry()
+@triton.jit
 def _pdist_forward_general_kernel(
     x_ptr,
     out_ptr,
@@ -247,6 +289,8 @@ def _pdist_forward(x, p=2.0):
 
     x = x.contiguous()
     n_pairs = N * (N - 1) // 2
+    if M == 0:
+        return torch.zeros((n_pairs,), dtype=x.dtype, device=x.device)
     out = torch.empty((n_pairs,), dtype=x.dtype, device=x.device)
 
     BLOCK_M = min(triton.next_power_of_2(M), 1024)
@@ -273,6 +317,15 @@ def _pdist_forward(x, p=2.0):
             )
         elif abs(p) == float("inf"):
             _pdist_forward_inf_kernel[grid](
+                x,
+                out,
+                N,
+                M,
+                x.stride(0),
+                BLOCK_M=BLOCK_M,
+            )
+        elif p == 0.0:
+            _pdist_forward_p0_kernel[grid](
                 x,
                 out,
                 N,
