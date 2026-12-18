@@ -238,6 +238,35 @@ baddbmm:
     GROUP_M: 1
   num_warps: 4
   num_stages: 1
+baddbmm_out:
+- META:
+    TILE_M: 32
+    TILE_N: 32
+    TILE_K: 128
+    GROUP_M: 1
+  num_warps: 4
+  num_stages: 1
+- META:
+    TILE_M: 64
+    TILE_N: 64
+    TILE_K: 32
+    GROUP_M: 1
+  num_warps: 4
+  num_stages: 1
+- META:
+    TILE_M: 64
+    TILE_N: 128
+    TILE_K: 64
+    GROUP_M: 1
+  num_warps: 8
+  num_stages: 1
+- META:
+    TILE_M: 64
+    TILE_N: 128
+    TILE_K: 128
+    GROUP_M: 1
+  num_warps: 8
+  num_stages: 1
 softmax_non_inner:
   - META:
       TILE_K: 32
