@@ -67,6 +67,9 @@ def test_sparse_coo_tensor_with_dims_and_tensors():
         gems_op=flag_gems.sparse_coo_tensor_with_dims_and_tensors,
         dtypes=consts.FLOAT_DTYPES,
     )
+    # Forward only binds existing indices and values into a sparse descriptor.
+    # Backward runs a data-gather kernel and retains the kernel check below.
+    bench.kernel_check_exempt = True
     bench.run()
 
 
