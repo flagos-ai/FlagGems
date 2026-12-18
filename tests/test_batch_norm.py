@@ -55,11 +55,18 @@ def test_native_batch_norm(shape, dtype, affine, caplog):
     running_mean = torch.zeros(channel_count, dtype=dtype, device=flag_gems.device)
     running_var = torch.ones(channel_count, dtype=dtype, device=flag_gems.device)
 
-    ref_inp = utils.to_reference(inp, True)
-    ref_weight = utils.to_reference(weight, True)
-    ref_bias = utils.to_reference(bias, True)
-    ref_running_mean = utils.to_reference(running_mean, True)
-    ref_running_var = utils.to_reference(running_var, True)
+    # KLX eager updates running_var with the biased variance. The PyTorch
+    # training contract uses the unbiased estimate for this in-place update.
+    def reference(t):
+        if t is not None and flag_gems.vendor_name == "kunlunxin":
+            return t.cpu().double()
+        return utils.to_reference(t, True)
+
+    ref_inp = reference(inp)
+    ref_weight = reference(weight)
+    ref_bias = reference(bias)
+    ref_running_mean = reference(running_mean)
+    ref_running_var = reference(running_var)
     ref_result = torch.ops.aten.native_batch_norm.default(
         ref_inp,
         ref_weight,

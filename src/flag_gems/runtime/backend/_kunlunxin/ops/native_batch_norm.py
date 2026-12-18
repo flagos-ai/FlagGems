@@ -366,12 +366,16 @@ _NBN_FUSED_MAX_NUMEL = 1 << 18  # (16,16,1024) still wins; 2 Mi elements does no
 # used, and raising NIT by one costs only 0.58 us -- so stay on measured ground.
 _NBN_FUSED_MAX_LANES = 1 << 17
 _NBN_FUSED_MAX_W = 2048  # W=4096 + bfloat16 wedges the card (noc idle timeout)
-# HARD GATE, do not relax: with bfloat16 a total unroll of NIT in {11,12,16,24}
-# silently miscomputes (NaN / errors of 5-8 ULP) and NIT=11 raises
+# HARD GATE for bfloat16, do not relax: with bfloat16 a total unroll of NIT in
+# {11,12,16,24} silently miscomputes (NaN / errors of 5-8 ULP) and NIT=11 raises
 # `kl3ChannelCheckErrors ... status=700` -> KL_XID_KERNEL_EXCEPTION, i.e. it
 # takes the card down.  The bad region is NOT monotone (NIT=32/48 are clean), so
-# it cannot be extrapolated away; every measured-best plan above has NIT <= 8.
-_NBN_FUSED_MAX_NIT = 8
+# it cannot be extrapolated away; every measured-best bfloat16 plan has NIT <= 8.
+# float32/float16 tolerate NIT=11 (the vendor batch_norm plan uses 11 for them),
+# which admits S=704: its exact-fit plan is W=64/R=11 and was previously left on
+# the ~145 us two-launch fallback (0.06-0.18x on the core shape (16,16,8,88)).
+_NBN_FUSED_MAX_NIT_BF16 = 8
+_NBN_FUSED_MAX_NIT = 11
 # A block narrower than the 64-lane execution width and carrying no `mask=` gets
 # executed at 64 lanes anyway, i.e. it stores out of bounds
 # (`memory-access-laws` 2b-4).  The wide traffic below is deliberately maskless,
@@ -390,14 +394,24 @@ def _is_pow2(value):
     return value > 0 and (value & (value - 1)) == 0
 
 
-def _nbn_fused_plan(batch_dim, feat_dim, spatial_dim):
+def _nbn_max_nit(dtype):
+    """Static-unroll budget for the fused plan, per dtype."""
+    if dtype == torch.bfloat16:
+        return _NBN_FUSED_MAX_NIT_BF16
+    return _NBN_FUSED_MAX_NIT
+
+
+def _nbn_fused_plan(batch_dim, feat_dim, spatial_dim, max_nit=None):
     """Pick (W, NB, IN, R) for the grid=(1,) fused kernel, or None if ineligible.
 
     Minimises NIT = (N/NB) * (S/W), tie-broken by the widest W (widest
     contiguous DMA run).  Requirements: W is a power-of-two divisor of S,
     W <= 2048, W >= 64 unless W == S, NB divides N, C is a power of two
-    (`tl.arange(0, C)`), 64 <= C*NB*W <= the lane budget, and NIT <= 8.
+    (`tl.arange(0, C)`), 64 <= C*NB*W <= the lane budget, and NIT <= max_nit
+    (defaults to the bfloat16-safe budget).
     """
+    if max_nit is None:
+        max_nit = _NBN_FUSED_MAX_NIT_BF16
     if not _is_pow2(feat_dim):
         return None
     if batch_dim * feat_dim * spatial_dim > _NBN_FUSED_MAX_NUMEL:
@@ -417,7 +431,7 @@ def _nbn_fused_plan(batch_dim, feat_dim, spatial_dim):
                 ):
                     inner = batch_dim // nb
                     nit = inner * r
-                    if nit <= _NBN_FUSED_MAX_NIT:
+                    if nit <= max_nit:
                         key = (nit, -w)
                         if best_key is None or key < best_key:
                             best_key = key
@@ -577,6 +591,10 @@ def native_batch_norm(
     training = bool(training)
     has_rm = running_mean is not None
     has_rv = running_var is not None
+    if has_rm != has_rv:
+        raise ValueError(
+            "running_mean and running_var must either both be None or neither be None"
+        )
     if not training and not (has_rm and has_rv):
         return output.view_as(input), save_mean, save_inv_std
     if count == 0 or n_slices == 0:
@@ -590,7 +608,13 @@ def native_batch_norm(
     has_bias = bias is not None
     var_correction = (count / (count - 1)) if count > 1 else 1.0
 
-    fused_plan = _nbn_fused_plan(batch_dim, feat_dim, spatial_dim) if training else None
+    fused_plan = (
+        _nbn_fused_plan(
+            batch_dim, feat_dim, spatial_dim, max_nit=_nbn_max_nit(input.dtype)
+        )
+        if training
+        else None
+    )
     if fused_plan is not None:
         fused_w, fused_nb, fused_in, fused_r = fused_plan
         with torch_device_fn.device(input.device):
