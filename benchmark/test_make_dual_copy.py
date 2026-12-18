@@ -21,12 +21,13 @@ from . import base, consts
 
 
 def _make_dual_copy_ref(primal, tangent, level):
-    # The native op only runs on inference tensors, so re-create the inputs
-    # inside the InferenceMode block before measuring the copy.
+    # ``primal``/``tangent`` are InferenceMode tensors built once by the input
+    # iterator (the native op only runs on inference tensors).  Only the copy
+    # itself is timed: re-creating the inputs inside the timed callable would
+    # count two clones that are not part of the operator, and those clones are
+    # dispatched differently on the Gems candidate side.
     with torch.inference_mode():
-        p = primal.clone(memory_format=torch.contiguous_format)
-        t = tangent.clone(memory_format=torch.contiguous_format)
-        return torch.ops.aten._make_dual_copy(p, t, level)
+        return torch.ops.aten._make_dual_copy(primal, tangent, level)
 
 
 def _make_dual_copy_out_ref(primal, tangent, level, out):
@@ -41,8 +42,13 @@ class MakeDualCopyBenchmark(base.UnaryPointwiseBenchmark):
 
     def get_input_iter(self, cur_dtype) -> Generator:
         for shape in self.shapes:
-            inp = base.generate_tensor_input(shape, cur_dtype, self.device)
-            tangent = base.generate_tensor_input(shape, cur_dtype, self.device)
+            # The op consumes InferenceMode tensors.  Build them here, outside
+            # the timed callable, so the benchmark measures the copy for both
+            # the native baseline and the Gems candidate instead of counting
+            # the input setup (whose clones dispatch differently per side).
+            with torch.inference_mode():
+                inp = base.generate_tensor_input(shape, cur_dtype, self.device)
+                tangent = base.generate_tensor_input(shape, cur_dtype, self.device)
             yield inp, tangent, 0
 
 
