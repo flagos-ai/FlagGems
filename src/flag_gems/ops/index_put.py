@@ -19,6 +19,9 @@ from typing import Any, Callable, List, Mapping, Tuple
 
 import torch
 
+from flag_gems.ops.cat import cat
+from flag_gems.ops.index_fill import index_fill
+from flag_gems.ops.index_select import index_select
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
 
@@ -160,6 +163,15 @@ def generate_index_put_kernel(
                     f"cur_index{i} = tl.load("
                     f"indices{i}_ptr + {' + '.join(comp)}, mask=mask0, other=0"
                     ").to(tl.int64)"
+                )
+                # PyTorch treats a negative index as an offset from the end of
+                # the dimension. Wrap it before the bounds mask below instead
+                # of dropping the write. The masked tail (mask0 == False) loads
+                # other=0, which is not negative, so it is left untouched.
+                # See Issue #7205.
+                code.writeline(
+                    f"cur_index{i} = tl.where(cur_index{i} < 0, "
+                    f"cur_index{i} + input_shape{i}, cur_index{i})"
                 )
             code.newline()
             index_mask = [
@@ -347,6 +359,22 @@ def index_put(inp, indices, values, accumulate=False):
     return index_put_(out, indices, values, accumulate)
 
 
+def index_put_backward(grad_output, indices, inp_size, accumulate=False):
+    """Backward of ``index_put`` with respect to ``inp`` and ``values``.
+
+    With accumulation the ``inp`` gradient is the output gradient unchanged
+    and the ``values`` gradient gathers it at the indices; without
+    accumulation the ``inp`` gradient zeroes the assigned positions first.
+    """
+    logger.debug("GEMS INDEX_PUT_BACKWARD")
+    if accumulate:
+        grad_inp = grad_output
+    else:
+        grad_inp = index_fill(grad_output, 0, cat(list(indices), dim=0), 0)
+    grad_values = index_select(grad_output, 0, cat(list(indices), dim=0))
+    return grad_inp, grad_values
+
+
 def index_put_(inp, indices, values, accumulate=False):
     logger.debug("GEMS INDEX_PUT_")
 
@@ -438,7 +466,28 @@ def index_put_(inp, indices, values, accumulate=False):
         # direct broadcast
         values = values.broadcast_to(target_shape)
 
-    _index_put_func(inp_view, tensors, values, accumulate)
+    # Empty selection: there is nothing to write. Some backends reject a
+    # zero-sized launch (Ascend requires coreDim != 0), so return before the
+    # kernel is built. The broadcast above already validated the value shape.
+    # See Issue #7205.
+    if inp_view.numel() == 0 or tensors[0].numel() == 0:
+        return inp
+
+    if accumulate and inp_view.dtype in (torch.float16, torch.bfloat16):
+        # In-place atomics on a half-precision destination round on every
+        # addition, and the atomic order is unspecified, so duplicate indices
+        # both drift from the reference and make the result run-dependent.
+        # Accumulate in fp32 and cast back once; the cast copy is itself a
+        # FlagGems kernel, and atomic_add casts the loaded values to the
+        # destination dtype (fp32 here). See Issue #7205.
+        from flag_gems.ops.copy import copy_ as _copy_
+
+        work = torch.empty(inp_view.shape, dtype=torch.float32, device=inp_view.device)
+        _copy_(work, inp_view)
+        _index_put_func(work, tensors, values, accumulate)
+        _copy_(inp_view, work)
+    else:
+        _index_put_func(inp_view, tensors, values, accumulate)
 
     return inp
 

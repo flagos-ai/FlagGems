@@ -520,6 +520,9 @@ def diff(x, n=1, dim=-1, prepend=None, append=None):
     if n_ == 0:
         return x.clone()
 
+    if x.dim() == 0:
+        raise RuntimeError("diff expects input to be at least one-dimensional")
+
     ndim = x.dim()
     dimn = int(dim) % ndim
     shape = list(x.shape)
