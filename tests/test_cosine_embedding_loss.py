@@ -55,3 +55,52 @@ def test_cosine_embedding_loss(shape, dtype, reduction, margin):
     res_out = flag_gems.cosine_embedding_loss(inp1, inp2, target, margin, reduction)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.cosine_embedding_loss
+@pytest.mark.parametrize("reduction", [0, 1, 2])
+@pytest.mark.parametrize("margin", [0.0, 0.5])
+def test_cosine_embedding_loss_small_norm(reduction, margin):
+    inp1 = torch.tensor(
+        [[1e-5, 0.0], [1e-6, 0.0], [0.0, 0.0], [1e-4, 0.0]],
+        dtype=torch.float32,
+        device=flag_gems.device,
+    )
+    inp2 = inp1.clone()
+    target = torch.tensor(
+        [1.0, 1.0, 1.0, -1.0], dtype=torch.float32, device=flag_gems.device
+    )
+
+    ref_out = torch.ops.aten.cosine_embedding_loss(
+        utils.to_reference(inp1),
+        utils.to_reference(inp2),
+        utils.to_reference(target),
+        margin,
+        reduction,
+    )
+    res_out = flag_gems.cosine_embedding_loss(inp1, inp2, target, margin, reduction)
+
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
+
+
+@pytest.mark.cosine_embedding_loss
+@pytest.mark.parametrize("reduction", [0, 2])
+def test_cosine_embedding_loss_large_row_offset(reduction):
+    # (n_rows - 1) * d == 2**31 triggers signed int32 row-offset overflow.
+    n_rows, d = 524289, 4096
+    try:
+        x = torch.ones((n_rows, d), dtype=torch.float16, device=flag_gems.device)
+    except RuntimeError:
+        pytest.skip("insufficient device memory for int32 row-offset overflow test")
+    x[-1].zero_()
+    target = torch.ones((n_rows,), dtype=torch.float16, device=flag_gems.device)
+
+    res_out = flag_gems.cosine_embedding_loss(x, x, target, 0.0, reduction)
+    del x, target
+
+    if reduction == 0:
+        ref_out = torch.zeros((n_rows,), dtype=torch.float16, device=flag_gems.device)
+        ref_out[-1] = 1.0
+    else:
+        ref_out = torch.tensor(1.0, dtype=torch.float16, device=flag_gems.device)
+    utils.gems_assert_close(res_out, utils.to_reference(ref_out), torch.float16)
