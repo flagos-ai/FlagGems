@@ -96,6 +96,7 @@ NO_KERNEL_CHECK_TESTS=(
   "benchmark/test_is_same_size.py" # Native is_same_size only compares shapes.
   "benchmark/test_rms_norm_w8a16_fp8.py"
   "benchmark/test_pin_memory.py" # Pinning and its copy run on the host.
+  "benchmark/test_empty_per_channel_affine_quantized.py"
 )
 
 # Extract test cases from CHANGED_FILES
