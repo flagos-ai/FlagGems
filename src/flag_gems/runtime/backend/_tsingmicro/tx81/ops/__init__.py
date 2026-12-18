@@ -74,7 +74,9 @@ from .cat import cat
 from .ceil import ceil, ceil_, ceil_out
 from .celu import celu, celu_
 from .clamp import clamp, clamp_, clamp_min, clamp_min_, clamp_tensor, clamp_tensor_
-from .clamp_max import clamp_max
+from .clamp_max import clamp_max, clamp_max_
+from .clamp_max_backward import clamp_max_backward
+from .clamp_min_backward import clamp_min_backward
 from .clip import clip, clip_
 from .contiguous import contiguous
 from .copy import copy, copy_
@@ -149,7 +151,7 @@ from .log2 import log2, log2_
 from .log10 import log10, log10_, log10_out
 from .log_normal_ import log_normal_
 from .log_sigmoid import log_sigmoid
-from .logaddexp import logaddexp, logaddexp_out
+from .logaddexp import logaddexp, logaddexp_backward, logaddexp_out
 from .logaddexp2 import logaddexp2, logaddexp2_backward, logaddexp2_out
 from .logical_and import logical_and, logical_and_
 from .logical_not import logical_not, logical_not_
@@ -163,9 +165,9 @@ from .masked_select import masked_select
 from .matmul_bf16 import matmul_bf16  # noqa: F401
 from .matmul_int8 import matmul_int8  # noqa: F401
 from .max import max, max_dim
-from .maximum import maximum
+from .maximum import maximum, maximum_backward
 from .mean import mean, mean_dim
-from .minimum import minimum
+from .minimum import minimum, minimum_backward
 from .mish import mish, mish_
 from .mm import mm, mm_out
 from .mode import mode
@@ -351,8 +353,11 @@ __all__ = [
     "clamp",
     "clamp_",
     "clamp_max",
+    "clamp_max_",
+    "clamp_max_backward",
     "clamp_min",
     "clamp_min_",
+    "clamp_min_backward",
     "clamp_tensor",
     "clamp_tensor_",
     "clip",
@@ -471,6 +476,7 @@ __all__ = [
     "log_normal_",
     "log_sigmoid",
     "logaddexp",
+    "logaddexp_backward",
     "logaddexp2",
     "logaddexp2_backward",
     "logaddexp2_out",
@@ -493,9 +499,11 @@ __all__ = [
     "max",
     "max_dim",
     "maximum",
+    "maximum_backward",
     "mean",
     "mean_dim",
     "minimum",
+    "minimum_backward",
     "mish",
     "mish_",
     "mm",
