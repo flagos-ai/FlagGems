@@ -480,6 +480,23 @@ def test_nnpack_spatial_convolution_backward(shape, out_channels, padding, strid
 
 
 @pytest.mark.nnpack_spatial_convolution
+@pytest.mark.parametrize("oc,h,w", [(4, 64, 64), (1, 33, 34)])
+def test_nnpack_spatial_convolution_weight_grad_cancellation(oc, h, w):
+    # For a 1x1 kernel and unit input, each weight gradient is the sum of
+    # its output channel. Accumulate positives first to stress FP32 rounding.
+    inp = torch.ones((1, 2, h, w), device=_CPU, dtype=torch.float32)
+    weight = torch.zeros(
+        (oc, 2, 1, 1), device=_CPU, dtype=torch.float32, requires_grad=True
+    )
+    out = flag_gems.nnpack_spatial_convolution(inp, weight, None, [0, 0], [1, 1])
+    upstream = torch.ones_like(out)
+    upstream.flatten(2)[:, :, h * w // 2 :] = -1.0 + 2**-16
+    (dw,) = torch.autograd.grad(out, weight, upstream)
+    expected = torch.full_like(weight, (h * w // 2) * 2**-16)
+    assert_result_close(dw, expected)
+
+
+@pytest.mark.nnpack_spatial_convolution
 @pytest.mark.parametrize(
     "dtype,scenario",
     # NNPACK implements float32 only, so the special-value matrix is
