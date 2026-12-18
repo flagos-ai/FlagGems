@@ -16,6 +16,83 @@ from ._embedding_bag_dense_backward import _embedding_bag_dense_backward
 from ._embedding_bag_per_sample_weights_backward import (
     _embedding_bag_per_sample_weights_backward,
 )
+from ._foreach_binary import (
+    _foreach_add__Scalar,
+    _foreach_add__ScalarList,
+    _foreach_add_Scalar,
+    _foreach_add_ScalarList,
+    _foreach_addcdiv__Scalar,
+    _foreach_addcdiv__ScalarList,
+    _foreach_addcdiv__Tensor,
+    _foreach_addcmul__Scalar,
+    _foreach_addcmul__ScalarList,
+    _foreach_addcmul__Tensor,
+    _foreach_clamp_max__Scalar,
+    _foreach_clamp_max__ScalarList,
+    _foreach_clamp_max_Scalar,
+    _foreach_clamp_max_ScalarList,
+    _foreach_clamp_min__Scalar,
+    _foreach_clamp_min_Scalar,
+    _foreach_clamp_min_ScalarList,
+    _foreach_div__Scalar,
+    _foreach_div__ScalarList,
+    _foreach_div__Tensor,
+    _foreach_div_Scalar,
+    _foreach_div_ScalarList,
+    _foreach_maximum__Scalar,
+    _foreach_maximum__ScalarList,
+    _foreach_maximum_Scalar,
+    _foreach_maximum_ScalarList,
+    _foreach_minimum__Scalar,
+    _foreach_minimum__ScalarList,
+    _foreach_minimum_Scalar,
+    _foreach_minimum_ScalarList,
+    _foreach_mul__Scalar,
+    _foreach_mul__ScalarList,
+    _foreach_mul__Tensor,
+    _foreach_mul_Scalar,
+    _foreach_mul_ScalarList,
+    _foreach_pow__List,
+    _foreach_pow__Scalar,
+    _foreach_pow__ScalarList,
+    _foreach_pow_List,
+    _foreach_pow_ScalarAndTensor,
+    _foreach_sub__Scalar,
+    _foreach_sub__ScalarList,
+    _foreach_sub_Scalar,
+    _foreach_sub_ScalarList,
+)
+from ._foreach_reduction import _foreach_norm, _foreach_norm_Scalar  # noqa: F401
+from ._foreach_unary import (
+    _foreach_abs,
+    _foreach_abs_,
+    _foreach_acos_,
+    _foreach_atan_,
+    _foreach_cos_,
+    _foreach_cosh_,
+    _foreach_erf_,
+    _foreach_exp_,
+    _foreach_expm1_,
+    _foreach_floor_,
+    _foreach_log1p_,
+    _foreach_log2_,
+    _foreach_log10_,
+    _foreach_neg_,
+    _foreach_reciprocal_,
+    _foreach_round_,
+    _foreach_rsqrt_,
+    _foreach_sigmoid_,
+    _foreach_sign,
+    _foreach_sign_,
+    _foreach_sin_,
+    _foreach_sinh_,
+    _foreach_sqrt_,
+    _foreach_tan_,
+    _foreach_tanh_,
+    _foreach_trunc,
+    _foreach_trunc_,
+)
+from ._foreach_unary_extra import _foreach_asin_, _foreach_erfc_
 from ._philox_uniform_ import _philox_uniform_
 from ._scaled_dot_product_flash_attention import _scaled_dot_product_flash_attention
 from ._stack import _stack
@@ -25,6 +102,7 @@ from ._thnn_differentiable_gru_cell_backward import (
 from ._unsafe_masked_index import _unsafe_masked_index
 from .abs import abs, abs_
 from .adaptive_max_pool2d_backward import adaptive_max_pool2d_backward
+from .adaptive_max_pool3d_backward import adaptive_max_pool3d_backward
 from .add import add, add_
 from .addmm import addmm
 from .addmv import addmv, addmv_out
@@ -36,7 +114,7 @@ from .arange import arange, arange_start
 from .argmax import argmax
 from .argmin import argmin
 from .as_strided_scatter import as_strided_scatter
-from .attention import (
+from .attention import (  # noqa: F401
     ScaleDotProductAttention,
     flash_attention_forward,
     flash_attn_varlen_func,
@@ -80,6 +158,7 @@ from .celu import celu, celu_
 from .clamp import clamp, clamp_, clamp_tensor, clamp_tensor_
 from .clamp_min import clamp_min, clamp_min_
 from .clip import clip, clip_
+from .clone import clone
 from .column_stack import column_stack, column_stack_out
 from .concatenate import concatenate
 from .conj_physical import conj_physical
@@ -137,8 +216,9 @@ from .fill import (
 )
 from .flip import flip
 from .flipud import flipud
-from .float_power_ import float_power_scalar_tensor_out
+from .float_power_ import float_power_scalar_tensor, float_power_scalar_tensor_out
 from .float_power_tensor_scalar import float_power_tensor_scalar
+from .float_power_tensor_tensor_out import float_power_tensor_tensor_out
 from .floor import floor, floor_, floor_out
 from .fmod import fmod_scalar, fmod_scalar_, fmod_tensor, fmod_tensor_
 from .fractional_max_pool2d import fractional_max_pool2d, fractional_max_pool2d_backward
@@ -169,8 +249,7 @@ from .kron import kron
 from .layernorm import layer_norm, layer_norm_backward
 from .le import le, le_scalar
 from .lerp import lerp_scalar, lerp_scalar_, lerp_tensor, lerp_tensor_
-from .lift_fresh import lift_fresh
-from .lift_fresh_copy import lift_fresh_copy, lift_fresh_copy_out
+from .lift_fresh_copy import lift_fresh_copy, lift_fresh_copy_out  # noqa: F401
 from .linear import linear
 from .linspace import linspace
 from .log import log
@@ -199,7 +278,10 @@ from .max_pool2d_with_indices import (
     max_pool2d_with_indices,
     max_pool2d_with_indices_backward,
 )
-from .max_pool3d_with_indices import max_pool3d_backward, max_pool3d_with_indices
+from .max_pool3d_with_indices import (  # noqa: F401
+    max_pool3d_backward,
+    max_pool3d_with_indices,
+)
 from .max_pool3d_with_indices_backward import max_pool3d_with_indices_backward
 from .max_unpool3d import max_unpool3d
 from .maximum import maximum
@@ -207,7 +289,7 @@ from .mean import mean, mean_dim
 from .median import median, median_dim, median_dim_values, median_out
 from .min import min, min_dim
 from .minimum import minimum
-from .mm import mm, router_gemm
+from .mm import mm, mm_out, router_gemm
 from .mul import mul, mul_
 from .multinomial import multinomial
 from .mv import mv
@@ -225,7 +307,11 @@ from .nllloss import (
 )
 from .nonzero import nonzero
 from .nonzero_numpy import nonzero_numpy
-from .nonzero_static import nonzero_static, nonzero_static_out, nonzero_static_ref
+from .nonzero_static import (  # noqa: F401
+    nonzero_static,
+    nonzero_static_out,
+    nonzero_static_ref,
+)
 from .normal import (
     normal_,
     normal_float_tensor,
@@ -237,7 +323,6 @@ from .ones import ones
 from .ones_like import ones_like
 from .outer import outer
 from .pad import constant_pad_nd, pad
-from .per_token_group_quant_fp8 import per_token_group_quant_fp8
 from .pixel_unshuffle import pixel_unshuffle, pixel_unshuffle_out
 from .poisson import poisson
 from .polar import polar
@@ -311,7 +396,11 @@ from .trace import trace
 from .tril import tril, tril_, tril_out
 from .triu import triu
 from .uniform import uniform_
-from .unique import _unique2, simple_unique_flat, sorted_indices_unique_flat
+from .unique import (  # noqa: F401
+    _unique2,
+    simple_unique_flat,
+    sorted_indices_unique_flat,
+)
 from .unique_consecutive import unique_consecutive
 from .unique_dim import unique_dim
 from .upsample_bicubic2d import upsample_bicubic2d
@@ -322,13 +411,92 @@ from .value_selecting_reduction_backward import value_selecting_reduction_backwa
 from .var_mean import var_mean
 from .vector_norm import vector_norm
 from .vstack import vstack
-from .where import where_scalar_other, where_scalar_self, where_self, where_self_out
+from .where import (  # noqa: F401
+    where_scalar_other,
+    where_scalar_self,
+    where_self,
+    where_self_out,
+)
 from .zeros import zero_, zeros
 from .zeros_like import zeros_like
 
 __all__ = [
     "_embedding_bag_dense_backward",
     "_embedding_bag_per_sample_weights_backward",
+    "_foreach_abs",
+    "_foreach_abs_",
+    "_foreach_acos_",
+    "_foreach_add__Scalar",
+    "_foreach_add__ScalarList",
+    "_foreach_add_Scalar",
+    "_foreach_add_ScalarList",
+    "_foreach_addcdiv__Scalar",
+    "_foreach_addcdiv__ScalarList",
+    "_foreach_addcdiv__Tensor",
+    "_foreach_addcmul__Scalar",
+    "_foreach_addcmul__ScalarList",
+    "_foreach_addcmul__Tensor",
+    "_foreach_asin_",
+    "_foreach_atan_",
+    "_foreach_clamp_max__Scalar",
+    "_foreach_clamp_max__ScalarList",
+    "_foreach_clamp_max_Scalar",
+    "_foreach_clamp_max_ScalarList",
+    "_foreach_clamp_min__Scalar",
+    "_foreach_clamp_min_Scalar",
+    "_foreach_clamp_min_ScalarList",
+    "_foreach_cos_",
+    "_foreach_cosh_",
+    "_foreach_div__Scalar",
+    "_foreach_div__ScalarList",
+    "_foreach_div__Tensor",
+    "_foreach_div_Scalar",
+    "_foreach_div_ScalarList",
+    "_foreach_erf_",
+    "_foreach_erfc_",
+    "_foreach_exp_",
+    "_foreach_expm1_",
+    "_foreach_floor_",
+    "_foreach_log10_",
+    "_foreach_log1p_",
+    "_foreach_log2_",
+    "_foreach_maximum__Scalar",
+    "_foreach_maximum__ScalarList",
+    "_foreach_maximum_Scalar",
+    "_foreach_maximum_ScalarList",
+    "_foreach_minimum__Scalar",
+    "_foreach_minimum__ScalarList",
+    "_foreach_minimum_Scalar",
+    "_foreach_minimum_ScalarList",
+    "_foreach_mul__Scalar",
+    "_foreach_mul__ScalarList",
+    "_foreach_mul__Tensor",
+    "_foreach_mul_Scalar",
+    "_foreach_mul_ScalarList",
+    "_foreach_neg_",
+    "_foreach_norm",
+    "_foreach_pow__List",
+    "_foreach_pow__Scalar",
+    "_foreach_pow__ScalarList",
+    "_foreach_pow_List",
+    "_foreach_pow_ScalarAndTensor",
+    "_foreach_reciprocal_",
+    "_foreach_round_",
+    "_foreach_rsqrt_",
+    "_foreach_sigmoid_",
+    "_foreach_sign",
+    "_foreach_sign_",
+    "_foreach_sin_",
+    "_foreach_sinh_",
+    "_foreach_sqrt_",
+    "_foreach_sub__Scalar",
+    "_foreach_sub__ScalarList",
+    "_foreach_sub_Scalar",
+    "_foreach_sub_ScalarList",
+    "_foreach_tan_",
+    "_foreach_tanh_",
+    "_foreach_trunc",
+    "_foreach_trunc_",
     "_index_put_impl_",
     "_philox_uniform_",
     "_scaled_dot_product_flash_attention",
@@ -340,6 +508,7 @@ __all__ = [
     "abs",
     "abs_",
     "adaptive_max_pool2d_backward",
+    "adaptive_max_pool3d_backward",
     "add",
     "add_",
     "addmm",
@@ -403,6 +572,7 @@ __all__ = [
     "clamp_tensor_",
     "clip",
     "clip_",
+    "clone",
     "column_stack",
     "column_stack_out",
     "concatenate",
@@ -468,8 +638,10 @@ __all__ = [
     "flash_attn_varlen_func",
     "flip",
     "flipud",
+    "float_power_scalar_tensor",
     "float_power_scalar_tensor_out",
     "float_power_tensor_scalar",
+    "float_power_tensor_tensor_out",
     "floor",
     "floor_",
     "floor_divide",
@@ -523,9 +695,7 @@ __all__ = [
     "lerp_scalar_",
     "lerp_tensor",
     "lerp_tensor_",
-    "lift_fresh",
     "lift_fresh_copy",
-    "lift_fresh_copy_out",
     "linear",
     "linspace",
     "log",
@@ -555,7 +725,6 @@ __all__ = [
     "max_pool2d_backward",
     "max_pool2d_with_indices",
     "max_pool2d_with_indices_backward",
-    "max_pool3d_backward",
     "max_pool3d_with_indices",
     "max_pool3d_with_indices_backward",
     "max_unpool3d",
@@ -570,6 +739,7 @@ __all__ = [
     "min_dim",
     "minimum",
     "mm",
+    "mm_out",
     "mul",
     "mul_",
     "multinomial",
@@ -593,7 +763,6 @@ __all__ = [
     "nonzero_numpy",
     "nonzero_static",
     "nonzero_static_out",
-    "nonzero_static_ref",
     "normal_",
     "normal_float_tensor",
     "normal_tensor_float",
@@ -605,7 +774,6 @@ __all__ = [
     "ones_like",
     "outer",
     "pad",
-    "per_token_group_quant_fp8",
     "pixel_unshuffle",
     "pixel_unshuffle_out",
     "poisson",
@@ -651,7 +819,6 @@ __all__ = [
     "scaled_dot_product_attention",
     "scaled_dot_product_attention_backward",
     "scaled_dot_product_attention_forward",
-    "ScaleDotProductAttention",
     "scatter",
     "scatter_",
     "scatter_add",
@@ -670,7 +837,6 @@ __all__ = [
     "silu",
     "silu_",
     "silu_backward",
-    "simple_unique_flat",
     "sin",
     "sin_",
     "slice_backward",
@@ -681,7 +847,6 @@ __all__ = [
     "softshrink_backward",
     "sort",
     "sort_stable",
-    "sorted_indices_unique_flat",
     "special_legendre_polynomial_p",
     "special_modified_bessel_k0",
     "special_modified_bessel_k0_out",

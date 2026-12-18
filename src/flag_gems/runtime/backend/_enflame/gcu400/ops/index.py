@@ -15,6 +15,7 @@
 import importlib
 import logging
 import os
+import types  # noqa: F401
 from typing import Any, Callable, Mapping, Tuple
 
 import torch
@@ -28,6 +29,14 @@ GCU_MAX_GRID_Y = 255
 # Row-copy fast path tile budget: keep the DSM tile at/below 128KB so wide
 # element types (fp64) do not blow the DSM limit (32768 fp32 elems verified).
 GCU_ROWCOPY_BLOCK_BYTES = 128 * 1024
+# General 2D-tile gather kernel: maximum BLOCK_SIZE1 (row width). Rows of
+# >=512 lanes in the 2D broadcast-mask gather lower through the
+# tops_cvt_v0_si8_to_v1_si8__4 intrinsic whose ICALL relocation is rejected
+# by ld.lld (P03 family), so any tile with BLOCK_SIZE1 >= 512 fails to link.
+# Measured safe region (fp32 + int64, leading/non-leading index, B0 8..64):
+# BLOCK_SIZE1 <= 256 always links; BLOCK_SIZE1 >= 512 fails on every probed
+# case family (with an erratic non-monotonic pass at 1024 for one shape).
+GCU_INDEX_MAX_BLOCK_N = 256
 
 
 def generate_imports(code: IndentedBuffer) -> IndentedBuffer:
@@ -64,6 +73,7 @@ def generate_index_kernel(
             "N,",
             "BLOCK_SIZE0: tl.constexpr,",
             "BLOCK_SIZE1: tl.constexpr,",
+            "INT64_OFFSET: tl.constexpr,",
             "GRID_Y_MAX: tl.constexpr = 255,",
         ]
         code.writelines(args)
@@ -101,10 +111,38 @@ def generate_index_kernel(
         code.newline()
         code.writeline("mask0 = offset0 < M")
         for i in range(indices_len):
-            comp = [f"indices_idx{j} * indices{i}_stride{j}" for j in range(index_rank)]
+            if index_rank == 0:
+                # A 0-d index tensor holds exactly one element, so every lane
+                # loads element 0: no stride term and no per-lane mask (the
+                # value is a scalar and broadcasts against offset0).
+                code.writeline(f"cur_index{i} = tl.load(indices{i}_ptr)")
+            else:
+                comp = [
+                    f"indices_idx{j} * indices{i}_stride{j}" for j in range(index_rank)
+                ]
+                code.writeline(
+                    f"cur_index{i} = tl.load("
+                    f"indices{i}_ptr + {' + '.join(comp)}, mask=mask0, other=0)"
+                )
+        code.newline()
+        # ATen semantics: a negative index counts from the end of its dimension
+        # (x[-1] is the last element). Normalize before the validity mask, or a
+        # negative index would simply be dropped and `out` -- allocated with
+        # torch.empty -- would keep uninitialized data (seen as garbage logprob
+        # values in the MTP path).
+        for i in range(indices_len):
             code.writeline(
-                f"cur_index{i} = tl.load(indices{i}_ptr + {' + '.join(comp)}, mask=mask0, other=0)"
+                f"cur_index{i} = tl.where(cur_index{i} < 0, "
+                f"cur_index{i} + input_shape{i}, cur_index{i})"
             )
+        code.newline()
+        # The offset product overflows int32 once a tensor spans more than
+        # INT32_MAX elements (issue #4153); widen the loaded index before the
+        # multiply in that case only.
+        code.writeline("if INT64_OFFSET:")
+        with code.indent():
+            for i in range(indices_len):
+                code.writeline(f"cur_index{i} = cur_index{i}.to(tl.int64)")
         code.newline()
         index_mask = [
             f"(cur_index{i} >= 0) & (cur_index{i} < input_shape{i})"
@@ -173,6 +211,7 @@ def generate_index_rowcopy_kernel(
             args += [f"indices{i}_stride{j}," for j in range(index_rank)]
         args += [
             "BLOCK_SIZE1: tl.constexpr,",
+            "INT64_OFFSET: tl.constexpr,",
             "GRID_Y_MAX: tl.constexpr = 255,",
         ]
         code.writelines(args)
@@ -202,12 +241,27 @@ def generate_index_rowcopy_kernel(
         # an out-of-range user index must not form an invalid pointer.
         code.writeline("row_base = input_ptr")
         for i in range(indices_len):
-            comp = [f"coord{j} * indices{i}_stride{j}" for j in range(index_rank)]
-            code.writeline(f"idxval{i} = tl.load(indices{i}_ptr + {' + '.join(comp)})")
+            if index_rank == 0:
+                # 0-d index tensor: the single element is the whole index.
+                src = f"indices{i}_ptr"
+            else:
+                comp = [f"coord{j} * indices{i}_stride{j}" for j in range(index_rank)]
+                src = f"indices{i}_ptr + {' + '.join(comp)}"
+            code.writeline(f"idxval{i} = tl.load({src})")
+            # ATen semantics: negative indices count from the end of the dim.
+            code.writeline(
+                f"idxval{i} = tl.where(idxval{i} < 0, "
+                f"idxval{i} + input_shape{i}, idxval{i})"
+            )
+            # Clamping keeps the addresses valid for out-of-range values; GCU
+            # validates addresses before the store mask is applied.
             code.writeline(
                 f"idxval{i} = tl.where(idxval{i} >= 0, "
                 f"tl.minimum(idxval{i}, input_shape{i} - 1), 0)"
             )
+            code.writeline("if INT64_OFFSET:")
+            with code.indent():
+                code.writeline(f"idxval{i} = idxval{i}.to(tl.int64)")
             code.writeline(f"row_base = row_base + idxval{i} * input_stride{i}")
         code.writeline("out_base = out_ptr + row * N")
         code.writeline("n = pid1 * BLOCK_SIZE1 + tl.arange(0, BLOCK_SIZE1)[None, :]")
@@ -240,6 +294,16 @@ def generate_index_wrapper(
         code.writeline("M = indices[0].numel()")
         code.writeline(f"N = volume(input_shape[{indices_len}: ])")
         code.newline()
+        # Widen the index arithmetic only when an element range can exceed
+        # int32; the common case keeps the cheaper int32 address math. The
+        # storage size is a conservative bound on every offset the kernel can
+        # form (all offsets start at the tensor's data_ptr), and costs one C
+        # call per tensor instead of a per-dimension stride walk.
+        terms = ["input", "out"] + [f"indices[{i}]" for i in range(indices_len)]
+        cond = " or ".join(
+            f"{t}.untyped_storage().nbytes() > {2**31 - 1}" for t in terms
+        )
+        code.writeline(f"_int64_offset = {cond}")
         # Row-copy fast path: applies when the indexed dims are leading and the
         # tail (dims indices_len..) is a contiguous span in both input and the
         # freshly allocated output, i.e. the gather is M row-copies of N
@@ -281,14 +345,18 @@ def generate_index_wrapper(
                     for i in range(indices_len):
                         args += [f"indices{i}_stride[{j}]," for j in range(index_rank)]
                     args += ["BLOCK_SIZE1=_RC_B1,"]
+                    args += ["INT64_OFFSET=_int64_offset,"]
                     args += ["num_warps=8,"]
                     code.writelines(args)
                 code.writeline(")")
                 code.writeline("return input")
         code.newline()
         # GCU400 measured (GATHER kernel; differs from index_put's scatter):
-        # - BLOCK_SIZE1 hugs the sliced width N (cap 2048). Wide-slice cases
-        #   blow the DSM budget with larger tiles.
+        # - BLOCK_SIZE1 hugs the sliced width N, capped at
+        #   GCU_INDEX_MAX_BLOCK_N (256): wider rows (>=512 lanes) lower the
+        #   gather mask through the ld.lld-broken si8 cvt intrinsic (P03
+        #   family) and fail to link. Wide-slice cases blow the DSM budget
+        #   with larger tiles anyway.
         # - BLOCK_SIZE0 targets ~128 CTAs along M (measured sweet spot: 1D
         #   full-gather keeps improving up to grid.x~128; tiny M stays at a
         #   floor of 8 lanes per CTA), then is clamped by the DSM tile budget
@@ -296,7 +364,10 @@ def generate_index_wrapper(
         # - BLOCK_SIZE0 is only enlarged beyond the above when the M grid
         #   (incl. y_rounds folding) approaches the hardware limit 65535, to
         #   avoid launch failure on huge gather volumes.
-        code.writeline("_BLOCK_SIZE1 = min(triton.next_power_of_2(max(N, 1)), 2048)")
+        code.writeline(
+            "_BLOCK_SIZE1 = min(triton.next_power_of_2(max(N, 1)), "
+            f"{GCU_INDEX_MAX_BLOCK_N})"
+        )
         code.writeline("_y_rounds = triton.cdiv(triton.cdiv(N, _BLOCK_SIZE1), 255)")
         code.writeline(
             "_BLOCK_SIZE0 = max(8, min(triton.next_power_of_2("
@@ -309,6 +380,11 @@ def generate_index_wrapper(
             "_BLOCK_SIZE0 = max(_BLOCK_SIZE0, triton.next_power_of_2("
             "triton.cdiv(M * max(_y_rounds, 1), 60000)))"
         )
+        if index_rank == 0:
+            # A 0-d index selects one element, so there is exactly one gather
+            # row; BLOCK_SIZE0 must stay 1 to match the (1, BLOCK_SIZE1) shape
+            # of the broadcast offsets and masks.
+            code.writeline("_BLOCK_SIZE0 = 1")
         code.newline()
         code.writeline("grid = lambda meta: (")
         with code.indent():
@@ -337,6 +413,7 @@ def generate_index_wrapper(
             ]
             args += ["M,", "N,"]
             args += ["BLOCK_SIZE0=_BLOCK_SIZE0,", "BLOCK_SIZE1=_BLOCK_SIZE1,"]
+            args += ["INT64_OFFSET=_int64_offset,"]
             args += ["num_warps=4,"]
             code.writelines(args)
         code.writeline(")")
@@ -426,7 +503,7 @@ _index_func = IndexFunction()
 
 
 def index(inp, indices):
-    logger.debug("GEMS_ENFLAME INDEX")
+    logger.debug("GEMS_ENFLAME_GCU400 INDEX")
     original_indices = list(indices)
     indices = list(indices)
 
@@ -545,29 +622,15 @@ def index(inp, indices):
                 replacement_shape = list(idx_item.shape)
 
     out_shape = before_shape + replacement_shape + after_shape
-    original_dtype = inp.dtype
-
-    if inp.dtype == torch.int64:
-        inp = inp.to(torch.int32)
 
     out = torch.empty(out_shape, dtype=inp.dtype, device=inp.device)
 
     if inp.numel() == 0:
-        if original_dtype == torch.int64:
-            out = out.to(torch.int64)
         return out.contiguous()
 
     tensor_indices = [idx for idx in indices if idx is not None]
     if not tensor_indices:
-        result = inp.view(*out_shape)
-        if original_dtype == torch.int64:
-            result = result.to(torch.int64)
-        return result.contiguous()
-
-    tensor_indices = [
-        idx.to(torch.int32) if idx.dtype == torch.int64 else idx
-        for idx in tensor_indices
-    ]
+        return inp.view(*out_shape).contiguous()
 
     _index_func(inp, tensor_indices, out)
 
@@ -582,6 +645,46 @@ def index(inp, indices):
         result.copy_(out)
         out = result
 
-    if original_dtype == torch.int64:
-        out = out.to(torch.int64)
     return out.contiguous()
+
+
+# ============================================================================
+# aten::index native bridge (torch_gcu topsatenIndex broadcast defect)
+# ============================================================================
+#
+# torch_gcu's native ``aten::index`` (topsatenIndex) hard-aborts the whole
+# process (CHECK terminate, not an exception) when the tensor indices need
+# broadcasting: the internal index expansion runs ``op_aten_repeat`` with a
+# dtype-mismatched output and dies in ``op_aten_repeat_base.h`` /
+# ``gcu_utils.cpp`` (TOPSATEN_STATUS_BAD_PARAM -> "Check failed: 0").  Any
+# caller of ``torch.ops.aten.index`` on GCU tensors -- in particular the
+# reference arm of the accuracy tests -- is killed before the FlagGems
+# candidate even runs.  Probes (fp32/int64, leading/non-leading, bool masks,
+# empty, k=0): every non-broadcast pattern works natively; only
+# shape-differing multi-index calls abort; handing the SAME native kernel
+# pre-broadcast same-shape index views computes correctly.
+#
+# This bridge therefore registers ``index.Tensor`` on the device dispatch key
+# (allow_override, cholesky/values_copy conventions): it pre-broadcasts the
+# indices with ``torch.broadcast_tensors`` -- a metadata-only view expansion,
+# semantically identical per aten::index broadcast rules -- and delegates to
+# the native kernel captured at import time via ``torch.library.get_kernel``
+# (``call_boxed`` bypasses the dispatcher, so it can never re-enter this
+# shim).  Non-broadcast calls are delegated unchanged, so the reference arm
+# keeps its native GCU semantics and never routes through FlagGems code.
+#
+# The captured handle and the Library live on a ``torch``-attached state
+# because this module is imported under several names at once (gcu400.ops...,
+# _enflame.gcu400..., flag_gems.runtime.backend...); a plain module global
+# would be duplicated per alias and re-capture after registration would
+# capture this shim itself, recursing forever.
+
+_INDEX_BRIDGE_FLAG = "_flag_gems_gcu400_index_native_bridge"
+
+
+def _index_needs_prebroadcast(indices):
+    tensor_indices = [t for t in indices if t is not None]
+    if len(tensor_indices) < 2:
+        return False
+    first = tensor_indices[0].shape
+    return any(t.shape != first for t in tensor_indices[1:])
