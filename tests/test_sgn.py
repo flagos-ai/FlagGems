@@ -80,8 +80,8 @@ def _to_reference(inp):
         if inp.dtype in _DEVICE_REF_UNSUPPORTED:
             return utils.to_reference(inp.cpu())
     if flag_gems.vendor_name == "kunlunxin" and inp.dtype in _DEVICE_REF_UNSUPPORTED:
-        return utils.to_reference(inp.cpu(), inp.dtype in utils.COMPLEX_DTYPES)
-    return utils.to_reference(inp, inp.dtype in utils.COMPLEX_DTYPES)
+        return utils.to_reference(inp.cpu(), upcast=inp.is_complex())
+    return utils.to_reference(inp, upcast=inp.is_complex())
 
 
 def _assert_sgn_equal(result, reference, dtype):
