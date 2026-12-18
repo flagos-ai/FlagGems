@@ -1003,6 +1003,7 @@ from .slow_conv_dilated2d import (  # noqa: F401
     slow_conv_dilated2d_out,
 )
 from .slow_conv_dilated3d import slow_conv_dilated3d, slow_conv_dilated3d_out
+from .slow_conv_transpose3d import slow_conv_transpose3d  # noqa: F401
 from .smooth_l1_loss import smooth_l1_loss, smooth_l1_loss_backward, smooth_l1_loss_out
 from .soft_margin_loss import soft_margin_loss, soft_margin_loss_out  # noqa: F401
 from .soft_margin_loss_backward import soft_margin_loss_backward
@@ -2249,6 +2250,7 @@ __all__ = [
     "slice_scatter",
     "slow_conv_dilated3d",
     "slow_conv_dilated3d_out",
+    "slow_conv_transpose3d",
     "smooth_l1_loss",
     "smooth_l1_loss_backward",
     "smooth_l1_loss_out",
