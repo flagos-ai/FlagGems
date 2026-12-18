@@ -28,14 +28,10 @@ logger = logging.getLogger(__name__)
 
 @triton.jit
 def _read(ptr, start, count, BLOCK: tl.constexpr):
+    # Use a single masked load path so BiShengHIR does not merge an explicit UB
+    # TLE buffer with a plain tl.load tensor across a runtime scf.if branch.
     lane = tl.arange(0, BLOCK)
-    if count >= BLOCK:
-        buf = tle.dsa.alloc([BLOCK], ptr.dtype.element_ty, tle.dsa.ascend.UB)
-        tle.dsa.copy(ptr + start + lane, buf, [BLOCK])
-        value = tle.dsa.to_tensor(buf)
-    else:
-        value = tl.load(ptr + start + lane, lane < count, other=0)
-    return value
+    return tl.load(ptr + start + lane, lane < count, other=0)
 
 
 @triton.jit(do_not_specialize=["p", "q", "planes", "rows"])
