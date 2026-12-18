@@ -338,3 +338,78 @@ def test_max_unpool2d_rejects_indices_shape_mismatch():
     indices = torch.zeros((1, 1, 2, 1), dtype=torch.int64, device=flag_gems.device)
     with pytest.raises(RuntimeError, match="same shape"):
         flag_gems.max_unpool2d(pooled, indices, [4, 4])
+
+
+@pytest.mark.max_unpool2d
+@pytest.mark.parametrize("idx_dtype", [torch.int64, torch.int32])
+def test_max_unpool2d_int16_and_int32_indices(idx_dtype):
+    """Verify full int16 value range and both int32/int64 index dtypes."""
+    pooled_cpu = torch.tensor(
+        [
+            [
+                [
+                    [utils.INT16_MIN, -1234, 0, 1],
+                    [42, -1, 16384, utils.INT16_MAX],
+                ]
+            ]
+        ],
+        dtype=torch.int16,
+    )
+    indices_cpu = torch.tensor(
+        [[[[0, 3, 5, 7], [8, 10, 13, 15]]]],
+        dtype=idx_dtype,
+    )
+    output_size = [4, 4]
+    ref = torch.zeros((1, 1, 16), dtype=torch.int16)
+    ref.scatter_(
+        2, indices_cpu.reshape(1, 1, -1).to(torch.int64), pooled_cpu.reshape(1, 1, -1)
+    )
+    ref = ref.reshape(1, 1, 4, 4)
+
+    res = flag_gems.max_unpool2d(
+        pooled_cpu.to(flag_gems.device),
+        indices_cpu.to(flag_gems.device),
+        output_size,
+    )
+    utils.gems_assert_equal(res, ref)
+
+
+@pytest.mark.max_unpool2d
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_max_unpool2d_special_values_and_bounds(dtype, caplog):
+    """Verify NaN/Inf/-0.0 preservation, out-of-bounds index masking, 3D & empty."""
+    pooled_cpu = torch.tensor(
+        [[[float("nan"), float("inf"), float("-inf")], [-0.0, 3.5, -7.25]]],
+        dtype=dtype,
+    )
+    indices_cpu = torch.tensor(
+        [[[0, 1, 2], [3, -1, (1 << 33)]]],
+        dtype=torch.int64,
+    )
+    output_size = [2, 3]
+    ref = torch.zeros((1, 2, 3), dtype=dtype)
+    ref[0, 0, 0] = float("nan")
+    ref[0, 0, 1] = float("inf")
+    ref[0, 0, 2] = float("-inf")
+    ref[0, 1, 0] = -0.0
+
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.max_unpool2d)):
+        res = flag_gems.max_unpool2d(
+            pooled_cpu.to(flag_gems.device),
+            indices_cpu.to(flag_gems.device),
+            output_size,
+        )
+    assert (
+        f"{utils.gems_log_prefix(flag_gems.max_unpool2d)} MAX_UNPOOL2D" in caplog.text
+    )
+    res_cpu = res.cpu()
+    assert torch.isnan(res_cpu[0, 0, 0])
+    assert torch.signbit(res_cpu[0, 1, 0])
+    utils.gems_assert_equal(res_cpu[0, 0, 1:], ref[0, 0, 1:])
+    utils.gems_assert_equal(res_cpu[0, 1, 1:], ref[0, 1, 1:])
+
+    empty_p = torch.empty((2, 0, 4, 4), dtype=dtype, device=flag_gems.device)
+    empty_i = torch.empty((2, 0, 4, 4), dtype=torch.int64, device=flag_gems.device)
+    empty_out = flag_gems.max_unpool2d(empty_p, empty_i, [8, 8])
+    assert tuple(empty_out.shape) == (2, 0, 8, 8)
+    assert empty_out.dtype == dtype
