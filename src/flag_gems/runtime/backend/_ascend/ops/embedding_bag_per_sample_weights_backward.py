@@ -1,6 +1,7 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
+import functools
 import logging
 
 import torch
@@ -9,14 +10,25 @@ import triton.language as tl
 from triton.runtime import driver
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime.backend._ascend.utils import CORE_NUM
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
 
-# Ascend runtime's single-axis launch limit.
-_MAX_GRID = 65535
 _DENSE_LAUNCHERS = {}
 _DENSE_POINTERS = ("grad", "weight", "indices", "offset2bag", "output")
+
+
+@functools.lru_cache(maxsize=None)
+def _num_vectorcore(device_index: int) -> int:
+    try:
+        props = driver.active.utils.get_device_properties(device_index)
+        num_cores = int(props.get("num_vectorcore", 0) or 0)
+        if num_cores > 0:
+            return num_cores
+    except Exception:
+        pass
+    return int(CORE_NUM)
 
 
 @libentry(cache_binding=True)
@@ -122,7 +134,7 @@ def _sample_weight_grad_row(
 
 
 @triton.jit(
-    do_not_specialize=("dim", "padding_idx"),
+    do_not_specialize=("num_samples", "dim", "padding_idx"),
     do_not_specialize_on_alignment=_DENSE_POINTERS,
 )
 def _sample_weight_grad_dense_row(
@@ -131,35 +143,41 @@ def _sample_weight_grad_dense_row(
     indices,
     offset2bag,
     output,
+    num_samples,
     dim,
     padding_idx,
     HAS_PADDING: tl.constexpr,
     CHUNKED: tl.constexpr,
+    GRID_STRIDE: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    sample = tl.program_id(0)
-    index = tl.load(indices + sample).to(tl.int32)
-    bag = tl.load(offset2bag + sample).to(tl.int32)
+    first = tl.program_id(0)
+    step = tl.num_programs(0)
+    waves = (num_samples - 1 - first) // step + 1 if GRID_STRIDE else 1
     lane = tl.arange(0, BLOCK_D)
-    active = True
-    if HAS_PADDING:
-        active = index != padding_idx
-    grad_row = grad + bag * dim
-    weight_row = weight + index * dim
-    if CHUNKED:
-        product = tl.full((BLOCK_D,), 0.0, tl.float32)
-        for begin in range(0, dim, BLOCK_D):
-            col = begin + lane
-            valid = active & (col < dim)
-            g = tl.load(grad_row + col, valid, other=0)
-            w = tl.load(weight_row + col, valid, other=0)
-            product += g.to(tl.float32) * w.to(tl.float32)
-    else:
-        valid = active & (lane < dim)
-        g = tl.load(grad_row + lane, valid, other=0)
-        w = tl.load(weight_row + lane, valid, other=0)
-        product = g.to(tl.float32) * w.to(tl.float32)
-    tl.store(output + sample, tl.sum(product, axis=0))
+    for wave in range(waves):
+        sample = first + wave * step
+        index = tl.load(indices + sample).to(tl.int32)
+        bag = tl.load(offset2bag + sample).to(tl.int32)
+        active = True
+        if HAS_PADDING:
+            active = index != padding_idx
+        grad_row = grad + bag * dim
+        weight_row = weight + index * dim
+        if CHUNKED:
+            product = tl.full((BLOCK_D,), 0.0, tl.float32)
+            for begin in range(0, dim, BLOCK_D):
+                col = begin + lane
+                valid = active & (col < dim)
+                g = tl.load(grad_row + col, valid, other=0)
+                w = tl.load(weight_row + col, valid, other=0)
+                product += g.to(tl.float32) * w.to(tl.float32)
+        else:
+            valid = active & (lane < dim)
+            g = tl.load(grad_row + lane, valid, other=0)
+            w = tl.load(weight_row + lane, valid, other=0)
+            product = g.to(tl.float32) * w.to(tl.float32)
+        tl.store(output + sample, tl.sum(product, axis=0))
 
 
 @triton.jit(
@@ -177,25 +195,32 @@ def _sample_weight_grad_tile(
     padding_idx,
     HAS_PADDING: tl.constexpr,
     ALIGNED_ROWS: tl.constexpr,
+    GRID_STRIDE: tl.constexpr,
     BLOCK_S: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    sample = tl.program_id(0) * BLOCK_S + tl.arange(0, BLOCK_S)
-    valid = sample < num_samples
-    index = tl.load(indices + sample, valid, other=0).to(tl.int32)
-    bag = tl.load(offset2bag + sample, valid, other=0).to(tl.int32)
-    if HAS_PADDING:
-        active = valid & (index != padding_idx)
-    else:
-        active = valid
+    first = tl.program_id(0)
+    step = tl.num_programs(0)
+    num_tiles = tl.cdiv(num_samples, BLOCK_S)
+    waves = (num_tiles - 1 - first) // step + 1 if GRID_STRIDE else 1
     if ALIGNED_ROWS:
         dim = tl.multiple_of(dim, 16)
+    row_offsets = tl.arange(0, BLOCK_S)
     col = tl.arange(0, BLOCK_D)
-    mask = active[:, None] & (col[None, :] < dim)
-    g = tl.load(grad + bag[:, None] * dim + col[None, :], mask, other=0)
-    w = tl.load(weight + index[:, None] * dim + col[None, :], mask, other=0)
-    result = tl.sum(g.to(tl.float32) * w.to(tl.float32), axis=1)
-    tl.store(output + sample, result, valid)
+    for wave in range(waves):
+        sample = (first + wave * step) * BLOCK_S + row_offsets
+        valid = sample < num_samples
+        index = tl.load(indices + sample, valid, other=0).to(tl.int32)
+        bag = tl.load(offset2bag + sample, valid, other=0).to(tl.int32)
+        if HAS_PADDING:
+            active = valid & (index != padding_idx)
+        else:
+            active = valid
+        mask = active[:, None] & (col[None, :] < dim)
+        g = tl.load(grad + bag[:, None] * dim + col[None, :], mask, other=0)
+        w = tl.load(weight + index[:, None] * dim + col[None, :], mask, other=0)
+        result = tl.sum(g.to(tl.float32) * w.to(tl.float32), axis=1)
+        tl.store(output + sample, result, valid)
 
 
 def _launch_dense(kernel, grid, args, device_index, specialization):
@@ -291,18 +316,10 @@ def _embedding_bag_per_sample_weights_backward(
     block_d = triton.next_power_of_2(min(dim, 1024))
     mapping = offset2bag if has_mapping else offsets
     negate_product = grad.is_neg() != weight.is_neg()
-    dense = (
-        not negate_product
-        and not indices.is_neg()
-        and not mapping.is_neg()
-        and has_mapping
-        and grad_dtype != torch.float64
-        and max(grad.numel(), weight.numel(), num_samples, dim + block_d) < (1 << 31)
-        and grad.is_contiguous()
-        and weight.is_contiguous()
-        and indices.is_contiguous()
-        and offset2bag.is_contiguous()
+    device_index = (
+        torch_device_fn.current_device() if device.index is None else device.index
     )
+    max_grid = _num_vectorcore(device_index)
     # Group enough rows to amortize program scheduling while keeping the
     # gathered tile small enough for the vector core's local buffers.
     if dim <= 32 and num_samples >= 24:
@@ -312,8 +329,28 @@ def _embedding_bag_per_sample_weights_backward(
         block_s = min(parallel_rows, 4096 // block_d)
     else:
         block_s = 1
-    grid = triton.cdiv(num_samples, block_s)
-    if dense and grid <= _MAX_GRID:
+    dense = (
+        not negate_product
+        and not indices.is_neg()
+        and not mapping.is_neg()
+        and has_mapping
+        and grad_dtype != torch.float64
+        and max(
+            grad.numel() + block_d,
+            weight.numel() + block_d,
+            num_samples + block_s,
+            dim + block_d,
+        )
+        < (1 << 31)
+        and grad.is_contiguous()
+        and weight.is_contiguous()
+        and indices.is_contiguous()
+        and offset2bag.is_contiguous()
+    )
+    if dense:
+        total_blocks = triton.cdiv(num_samples, block_s)
+        grid = min(total_blocks, max_grid)
+        grid_stride = total_blocks > max_grid
         dtypes = (grad_dtype, index_dtype, bag_dtype)
         chunked = dim > block_d
         if block_s > 1:
@@ -330,6 +367,7 @@ def _embedding_bag_per_sample_weights_backward(
                 padding_idx,
                 has_padding,
                 aligned_rows,
+                grid_stride,
                 block_s,
                 block_d,
             )
@@ -342,18 +380,28 @@ def _embedding_bag_per_sample_weights_backward(
                 indices,
                 offset2bag,
                 output,
+                num_samples,
                 dim,
                 padding_idx,
                 has_padding,
                 chunked,
+                grid_stride,
                 block_d,
             )
-        key = (dtypes, block_s, block_d, has_padding, aligned_rows, chunked)
-        if torch_device_fn.current_device() == device.index:
-            _launch_dense(kernel, grid, args, device.index, key)
+        key = (
+            dtypes,
+            block_s,
+            block_d,
+            has_padding,
+            aligned_rows,
+            chunked,
+            grid_stride,
+        )
+        if torch_device_fn.current_device() == device_index:
+            _launch_dense(kernel, grid, args, device_index, key)
         else:
             with torch_device_fn.device(device):
-                _launch_dense(kernel, grid, args, device.index, key)
+                _launch_dense(kernel, grid, args, device_index, key)
         return output
 
     with torch_device_fn.device(device):
@@ -364,7 +412,7 @@ def _embedding_bag_per_sample_weights_backward(
             else tl.int64
         )
         compute_type = tl.float64 if grad_dtype == torch.float64 else tl.float32
-        _sample_weight_grad_row[(min(num_samples, _MAX_GRID),)](
+        _sample_weight_grad_row[(min(num_samples, max_grid),)](
             grad,
             weight,
             indices,
@@ -388,7 +436,7 @@ def _embedding_bag_per_sample_weights_backward(
             HAS_MAPPING=has_mapping,
             HAS_PADDING=has_padding,
             CHUNKED=dim > block_d,
-            GRID_STRIDE=num_samples > _MAX_GRID,
+            GRID_STRIDE=num_samples > max_grid,
             BLOCK_D=block_d,
         )
     return output
