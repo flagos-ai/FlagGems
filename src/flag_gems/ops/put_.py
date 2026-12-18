@@ -141,7 +141,7 @@ def put_stage_widen_kernel(
     value = tl.load(src_ptr + src_offsets, mask=mask, other=0)
     if TO_BOOL:
         value = tl.where(value != 0, 1, 0)
-    tl.store(dst_ptr + offsets, value.to(tl.int32), mask=mask)
+    tl.store(dst_ptr + offsets, value.to(dst_ptr.dtype.element_ty), mask=mask)
 
 
 @libentry()
@@ -232,6 +232,10 @@ def put_stage_narrow_kernel(
 
 
 _TRAP_AMDGCN = tl.constexpr(runtime.device.vendor_name == "amd")
+# MACA's lld rejects the PTX trap inline asm ("invalid instruction") and the
+# native put_ has no device trap on MetaX (the out-of-range test skips there);
+# skip the asm on that vendor while keeping the final out-of-range masking.
+_TRAP_PTX = tl.constexpr(runtime.device.vendor_name != "metax")
 
 
 @triton.jit
@@ -253,7 +257,7 @@ def _trap_if(cond):
             is_pure=False,
             pack=1,
         )
-    else:
+    elif _TRAP_PTX:
         tl.inline_asm_elementwise(
             asm="{ .reg .pred p; setp.ne.b32 p, $1, 0; @p trap; mov.u32 $0, 0; }",
             constraints="=r,r",
@@ -568,15 +572,15 @@ def _stage_layout(src):
     return layout_arg, shape, stride, rank, has_precomputed, dyn_rank
 
 
-def _stage_to_int32(src, bool_normalize=False):
-    """Device-side widen of ``src`` into a contiguous int32 buffer.
+def _stage_to_int32(src, bool_normalize=False, out_dtype=torch.int32):
+    """Device-side widen of ``src`` into a contiguous staging buffer.
 
     The staging buffer holds ``src``'s values in row-major logical order, which
     is the order ``put_`` indexes ``self`` in. ``src`` may be a strided view, so
     the read decodes the flat offset against its real strides -- reading it as
     contiguous storage would pick up the wrong elements.
     """
-    out = torch.empty(src.numel(), dtype=torch.int32, device=src.device)
+    out = torch.empty(src.numel(), dtype=out_dtype, device=src.device)
     N = out.numel()
     if N == 0:
         return out
@@ -684,6 +688,23 @@ def _put_impl(inp, index, source, accumulate=False):
             staged, index_flat, _stage_to_int32(source_flat, bool_normalize=True), True
         )
         _stage_back(inp, staged, to_bool=True)
+        return inp
+
+    if (
+        accumulate
+        and runtime.device.vendor_name == "metax"
+        and dtype in (torch.float16, torch.bfloat16)
+    ):
+        # MACA's LLVM lowering rejects atomic_add on 16-bit floats; stage into
+        # an fp32 buffer, accumulate there, and narrow the result back.
+        staged = _stage_to_int32(inp, out_dtype=torch.float32)
+        _launch(
+            staged,
+            index_flat,
+            _stage_to_int32(source_flat, out_dtype=torch.float32),
+            True,
+        )
+        _stage_back(inp, staged)
         return inp
 
     _launch(inp, index_flat, source_flat, accumulate)

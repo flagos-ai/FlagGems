@@ -81,6 +81,10 @@ def _type_name(dtype):
 
 
 _TRAP_AMDGCN = tl.constexpr(runtime.device.vendor_name == "amd")
+# MACA's lld rejects the PTX trap inline asm ("invalid instruction") and the
+# native put has no device trap on MetaX (the out-of-range test skips there);
+# skip the asm on that vendor while keeping the final out-of-range masking.
+_TRAP_PTX = tl.constexpr(runtime.device.vendor_name != "metax")
 
 
 @triton.jit
@@ -102,7 +106,7 @@ def _trap_if(cond):
             is_pure=False,
             pack=1,
         )
-    else:
+    elif _TRAP_PTX:
         tl.inline_asm_elementwise(
             asm="{ .reg .pred p; setp.ne.b32 p, $1, 0; @p trap; mov.u32 $0, 0; }",
             constraints="=r,r",
