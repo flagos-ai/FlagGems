@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import tl_extra_shim
 
 logger = logging.getLogger(__name__)
 
@@ -34,10 +35,13 @@ def arccosh_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     mask = offsets < n_elements
 
     x = tl.load(x_ptr + offsets, mask=mask)
-    # arccosh(x) = log(x + sqrt(x * x - 1))
-    # Domain: [1, inf); returns NaN for x < 1 (x == 1 returns 0), matching PyTorch.
+    # Use CUDA's acoshf (libdevice), which is the numerically stable form
+    # ATen itself calls: log(x + sqrt(x*x - 1)) overflows fp32 for large
+    # positive x (x*x -> inf) and underflows for large negative x (finite
+    # x*x-1 rounds positive, sqrt finite, x + that = 0 -> log(0) = -inf).
+    # acoshf handles both cases natively and matches ATen bit-for-bit.
     x_f32 = x.to(tl.float32)
-    result = tl.log(x_f32 + tl.sqrt(x_f32 * x_f32 - 1.0))
+    result = tl_extra_shim.acosh(x_f32)
     # Cast to the *output* dtype: integer inputs are promoted to float32
     # (matching ATen's INT_TO_FLOAT promotion), so casting back to x.dtype
     # would truncate the result to an integer before it reaches the buffer.
