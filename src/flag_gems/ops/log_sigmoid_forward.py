@@ -80,11 +80,14 @@ def _log_sigmoid_forward_impl(A):
     A_contiguous = A if A.is_contiguous() else A.contiguous()
     output = torch.empty_like(A_contiguous)
     buffer = torch.empty_like(A_contiguous)
-    A_flat = A_contiguous.reshape(-1)
-    output_flat = output.reshape(-1)
-    buffer_flat = buffer.reshape(-1)
+    n_elements = A_contiguous.numel()
+    if n_elements == 0:
+        return output, buffer
 
-    n_elements = A_flat.numel()
+    A_flat = A_contiguous.view(-1)
+    output_flat = output.view(-1)
+    buffer_flat = buffer.view(-1)
+
     # 1024 provides good occupancy for element-wise log_sigmoid_forward kernel
     grid = (triton.cdiv(n_elements, _BLOCK_SIZE),)
 
