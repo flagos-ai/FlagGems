@@ -3873,6 +3873,16 @@ ops:
   - Math
   stages:
   - alpha: '5.5'
+- id: Exp2Function
+  description: Autograd function exported as flag_gems.Exp2Function.
+  for:
+  - Exp2Function
+  labels:
+  - non-aten
+  kind:
+  - Math
+  stages:
+  - alpha: '5.5'
 - id: fft
   description: Fast Fourier transform over the last dimension.
   for:
