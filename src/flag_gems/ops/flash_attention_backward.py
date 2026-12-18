@@ -105,7 +105,10 @@ _DQ_CONFIGS = [
 ]
 
 _DKV_CONFIGS = [
-    triton.Config({"BLOCK_M": 32, "BLOCK_N": 64}, num_warps=4, num_stages=2),
+    # No BLOCK_M=32 candidate here: BLOCK_M=32, BLOCK_N=64 (num_warps=4,
+    # num_stages=2) produced wrong dK/dV on H20/Hopper (sparse per-token
+    # errors for fp16/bf16 at 1024-2048 sequences), while every other config
+    # in this list matched the reference exactly.
     triton.Config({"BLOCK_M": 64, "BLOCK_N": 32}, num_warps=4, num_stages=2),
     triton.Config({"BLOCK_M": 64, "BLOCK_N": 64}, num_warps=4, num_stages=2),
     triton.Config({"BLOCK_M": 64, "BLOCK_N": 64}, num_warps=8, num_stages=2),
