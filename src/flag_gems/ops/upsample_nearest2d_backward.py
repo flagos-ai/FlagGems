@@ -18,6 +18,7 @@ import struct
 import warnings
 from functools import lru_cache
 
+import numpy as np
 import torch
 import triton
 import triton.language as tl
@@ -39,6 +40,12 @@ _CEIL_BACKWARD = runtime_device.vendor_name in (
     "thead",
     "metax",
 )
+
+# The XPU MLIR unroll pass miscompiles the dynamic while-loop inverse used by
+# the floor path.  Kunlunxin corrects a fixed number of steps instead; the
+# inverse is evaluated in float32, so it is at most two integers away from the
+# first output index whose rounded product reaches the source coordinate.
+_BOUNDED_INVERSE = runtime_device.vendor_name == "kunlunxin"
 
 
 # Cache the installed CANN version once. Direct aclnn calls in 8.5.0 ignore
@@ -176,6 +183,7 @@ def _nearest2d_backward_bound(
     OUTPUT: tl.constexpr,
     SCALE: tl.constexpr,
     CEIL_BACKWARD: tl.constexpr,
+    BOUNDED_INVERSE: tl.constexpr,
 ):
     if CEIL_BACKWARD:
         bound = tl.minimum(tl.ceil(index.to(tl.float32) * SCALE), OUTPUT).to(
@@ -193,17 +201,813 @@ def _nearest2d_backward_bound(
         bound = tl.minimum(tl.ceil(tl.div_rn(index.to(tl.float32), SCALE)), OUTPUT).to(
             index.dtype
         )
-        left = (bound > 0) & ((bound - 1).to(tl.float32) * SCALE >= index)
-        while tl.max(left.to(tl.int32), 0) != 0:
-            bound -= left.to(index.dtype)
-            left = (bound > 0) & ((bound - 1).to(tl.float32) * SCALE >= index)
-        right = (bound < OUTPUT) & (bound.to(tl.float32) * SCALE < index)
-        while tl.max(right.to(tl.int32), 0) != 0:
-            bound += right.to(index.dtype)
-            right = (bound < OUTPUT) & (bound.to(tl.float32) * SCALE < index)
+        if BOUNDED_INVERSE:
+            for _ in tl.static_range(2):
+                left = (bound > 0) & (
+                    (bound - 1).to(tl.float32) * SCALE >= index.to(tl.float32)
+                )
+                bound -= left.to(index.dtype)
+            for _ in tl.static_range(2):
+                right = (bound < OUTPUT) & (
+                    bound.to(tl.float32) * SCALE < index.to(tl.float32)
+                )
+                bound += right.to(index.dtype)
+        else:
+            left = (bound > 0) & (
+                (bound - 1).to(tl.float32) * SCALE >= index.to(tl.float32)
+            )
+            while tl.max(left.to(tl.int32), 0) != 0:
+                bound -= left.to(index.dtype)
+                left = (bound > 0) & (
+                    (bound - 1).to(tl.float32) * SCALE >= index.to(tl.float32)
+                )
+            right = (bound < OUTPUT) & (
+                bound.to(tl.float32) * SCALE < index.to(tl.float32)
+            )
+            while tl.max(right.to(tl.int32), 0) != 0:
+                bound += right.to(index.dtype)
+                right = (bound < OUTPUT) & (
+                    bound.to(tl.float32) * SCALE < index.to(tl.float32)
+                )
         # Forward clamps every remaining output pixel to the last input pixel.
         bound = tl.where(index == INPUT, OUTPUT, bound)
     return bound
+
+
+# ---------------------------------------------------------------------------
+# Kunlunxin fast paths
+#
+# On this backend the arithmetic and memory access pattern decide the speed by
+# more than an order of magnitude: affine block loads/stores run at full block
+# throughput, while a mask/select in the address expression (or a small vector
+# width) falls back to a scalar gather.  Every kernel below therefore keeps the
+# hot address expression affine in the flat lane index, runs full unmasked
+# tiles followed by a separate tail tile whose addresses are clamped to a valid
+# element (masked stores are not guaranteed to be honoured, so idle lanes
+# recompute the first element and write its own value again), and selects the
+# window structure from a cached host-side plan derived from the exact float32
+# boundary map.
+# ---------------------------------------------------------------------------
+
+_KLX_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.uint8)
+
+
+def _klx_simulate_bounds(input_len, output_len, scale_kernel):
+    i = np.arange(input_len + 1, dtype=np.int64)
+    if input_len == output_len:
+        return i.copy()
+    if output_len == 2 * input_len:
+        return 2 * i
+    if scale_kernel == 0:
+        return np.where(i == 0, 0, output_len).astype(np.int64)
+    f = i.astype(np.float32)
+    s = np.float32(scale_kernel)
+    b = np.minimum(np.ceil(f / s), output_len).astype(np.int64)
+    for _ in range(2):
+        left = (b > 0) & ((b - 1).astype(np.float32) * s >= f)
+        b = b - left.astype(np.int64)
+    for _ in range(2):
+        right = (b < output_len) & (b.astype(np.float32) * s < f)
+        b = b + right.astype(np.int64)
+    b[input_len] = output_len
+    return b
+
+
+@lru_cache(maxsize=4096)
+def _klx_axis_plan(input_len, output_len, scale_arg):
+    """Return (formula, min_span, max_span, uniform_k, scale_arg, scale_kernel).
+
+    formula: 0 identity, 1 exact 2x, 2 ceil(i*out/in), 3
+    ceil(fp32(i)*fp32(scale_arg)) capped at out, 4 exact float32 inversion.
+    """
+    if input_len == output_len:
+        return (0, 1, 1, 1, scale_arg, 0.0)
+    if output_len == 2 * input_len:
+        return (1, 2, 2, 2, scale_arg, 0.0)
+    scale_kernel = (
+        1.0 / scale_arg
+        if scale_arg is not None
+        else float(input_len) / float(output_len)
+    )
+    b = _klx_simulate_bounds(input_len, output_len, scale_kernel)
+    i = np.arange(input_len + 1, dtype=np.int64)
+    if scale_arg is None:
+        cand = (i * output_len + input_len - 1) // input_len
+        formula = 2 if np.array_equal(b, cand) else 4
+    else:
+        cand = np.minimum(
+            np.ceil(i.astype(np.float32) * np.float32(scale_arg)), output_len
+        ).astype(np.int64)
+        cand[input_len] = output_len
+        formula = 3 if np.array_equal(b, cand) else 4
+    if formula == 2 and max(input_len, output_len) > (1 << 14):
+        # Keep the integer product inside int32; the exact float path is safer
+        # for extreme shapes and is not performance relevant here.
+        formula = 4
+    d = np.diff(b)
+    if d.size:
+        mn = int(d.min())
+        mx = int(d.max())
+    else:
+        mn = mx = 0
+    if mn < 0:
+        formula = 4
+    uniform = mn if (mn == mx and mn >= 1) else 0
+    return (formula, mn, mx, uniform, scale_arg, scale_kernel)
+
+
+def _klx_order_factor(shape, strides):
+    """Detect a dense (possibly factor-strided) storage order.
+
+    Returns (order, factor) where ``order`` lists the dimensions with size > 1
+    from innermost (smallest stride) to outermost, and the offset of every
+    element is ``factor * dense_index_in_that_order``.  Returns None when the
+    layout is not dense or uses negative strides.
+    """
+    dims = [d for d in range(4) if shape[d] > 1]
+    if not dims:
+        return ((), 1)
+    order = sorted(dims, key=lambda d: strides[d])
+    factor = strides[order[0]]
+    if factor <= 0:
+        return None
+    p = 1
+    for d in order:
+        if strides[d] != factor * p:
+            return None
+        p *= int(shape[d])
+    return (tuple(order), int(factor))
+
+
+def _klx_match_order(order, shape):
+    """Return 'nchw', 'nhwc' or None for the dense order of a 4-D tensor."""
+    dims = tuple(d for d in range(4) if shape[d] > 1)
+    if order == tuple(sorted(dims, reverse=True)):
+        return "nchw"
+    if order == (1, 3, 2, 0) and len(dims) == 4:
+        return "nhwc"
+    return None
+
+
+@triton.jit
+def _klx_copy_kernel(
+    SRC,
+    DST,
+    TOTAL: tl.constexpr,
+    SRC_STEP: tl.constexpr,
+    DST_STEP: tl.constexpr,
+    BLOCK: tl.constexpr,
+    FULL: tl.constexpr,
+    START: tl.constexpr,
+):
+    off = START + tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    if FULL:
+        tl.store(DST + off * DST_STEP, tl.load(SRC + off * SRC_STEP))
+    else:
+        valid = off < TOTAL
+        safe = tl.where(valid, off, 0)
+        tl.store(
+            DST + safe * DST_STEP,
+            tl.load(SRC + safe * SRC_STEP),
+            mask=valid,
+        )
+
+
+@triton.jit
+def _klx_block_sum_kernel(
+    GO,
+    GI,
+    TOTAL_IN: tl.constexpr,
+    C: tl.constexpr,
+    IH: tl.constexpr,
+    IW: tl.constexpr,
+    OH: tl.constexpr,
+    OW: tl.constexpr,
+    KH: tl.constexpr,
+    KW: tl.constexpr,
+    GO_N: tl.constexpr,
+    GO_C: tl.constexpr,
+    GO_H: tl.constexpr,
+    GO_W: tl.constexpr,
+    GI_N: tl.constexpr,
+    GI_C: tl.constexpr,
+    GI_H: tl.constexpr,
+    GI_W: tl.constexpr,
+    GI_FLAT: tl.constexpr,
+    GI_STEP: tl.constexpr,
+    NHWC_DECODE: tl.constexpr,
+    BLOCK: tl.constexpr,
+    FULL: tl.constexpr,
+    START: tl.constexpr,
+):
+    idx = START + tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    if FULL:
+        in_idx = idx
+    else:
+        valid = idx < TOTAL_IN
+        in_idx = tl.where(valid, idx, 0)
+    if NHWC_DECODE:
+        c = in_idx % C
+        tmp = in_idx // C
+        iw = tmp % IW
+        tmp = tmp // IW
+        ih = tmp % IH
+        n = tmp // IH
+    else:
+        iw = in_idx % IW
+        tmp = in_idx // IW
+        ih = tmp % IH
+        tmp = tmp // IH
+        c = tmp % C
+        n = tmp // C
+    go_base = n * GO_N + c * GO_C + (ih * KH) * GO_H + (iw * KW) * GO_W
+    if GI_FLAT:
+        gi_off = in_idx * GI_STEP
+    else:
+        gi_off = n * GI_N + c * GI_C + ih * GI_H + iw * GI_W
+    if GI.dtype.element_ty == tl.uint8:
+        acc = tl.zeros((BLOCK,), dtype=tl.int32)
+    else:
+        acc = tl.zeros((BLOCK,), dtype=tl.float32)
+    for dy in tl.static_range(KH):
+        for dx in tl.static_range(KW):
+            value = tl.load(GO + go_base + dy * GO_H + dx * GO_W)
+            acc += value.to(acc.dtype)
+    if FULL:
+        tl.store(GI + gi_off, acc.to(GI.dtype.element_ty))
+    else:
+        tl.store(GI + gi_off, acc.to(GI.dtype.element_ty), mask=valid)
+
+
+@triton.jit
+def _klx_axis_bound(
+    i,
+    INPUT: tl.constexpr,
+    OUTPUT: tl.constexpr,
+    FORM: tl.constexpr,
+    SCALE: tl.constexpr,
+    SCALE_ARG: tl.constexpr,
+):
+    if FORM == 0:
+        return i.to(tl.int32)
+    elif FORM == 1:
+        return (i * 2).to(tl.int32)
+    elif FORM == 2:
+        return ((i * OUTPUT + INPUT - 1) // INPUT).to(tl.int32)
+    elif FORM == 3:
+        b = tl.minimum(tl.ceil(i.to(tl.float32) * SCALE_ARG), OUTPUT).to(tl.int32)
+        return tl.where(i == INPUT, OUTPUT, b)
+    else:
+        return _nearest2d_backward_bound(i, INPUT, OUTPUT, SCALE, False, True)
+
+
+@triton.jit
+def _klx_general_kernel(
+    GO,
+    GI,
+    TOTAL_IN: tl.constexpr,
+    C: tl.constexpr,
+    IH: tl.constexpr,
+    IW: tl.constexpr,
+    OH: tl.constexpr,
+    OW: tl.constexpr,
+    GO_N: tl.constexpr,
+    GO_C: tl.constexpr,
+    GO_H: tl.constexpr,
+    GO_W: tl.constexpr,
+    GI_N: tl.constexpr,
+    GI_C: tl.constexpr,
+    GI_H: tl.constexpr,
+    GI_W: tl.constexpr,
+    FORM_H: tl.constexpr,
+    FORM_W: tl.constexpr,
+    SCALE_H: tl.constexpr,
+    SCALE_W: tl.constexpr,
+    SCALE_ARG_H: tl.constexpr,
+    SCALE_ARG_W: tl.constexpr,
+    HMAX: tl.constexpr,
+    WMAX: tl.constexpr,
+    GI_FLAT: tl.constexpr,
+    GI_STEP: tl.constexpr,
+    NHWC_DECODE: tl.constexpr,
+    STATIC: tl.constexpr,
+    BLOCK: tl.constexpr,
+    FULL: tl.constexpr,
+    START: tl.constexpr,
+):
+    idx = START + tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    if FULL:
+        in_idx = idx
+    else:
+        valid = idx < TOTAL_IN
+        in_idx = tl.where(valid, idx, 0)
+    if NHWC_DECODE:
+        c = in_idx % C
+        tmp = in_idx // C
+        iw = tmp % IW
+        tmp = tmp // IW
+        ih = tmp % IH
+        n = tmp // IH
+    else:
+        iw = in_idx % IW
+        tmp = in_idx // IW
+        ih = tmp % IH
+        tmp = tmp // IH
+        c = tmp % C
+        n = tmp // C
+    h0 = _klx_axis_bound(ih, IH, OH, FORM_H, SCALE_H, SCALE_ARG_H)
+    h1 = _klx_axis_bound(ih + 1, IH, OH, FORM_H, SCALE_H, SCALE_ARG_H)
+    w0 = _klx_axis_bound(iw, IW, OW, FORM_W, SCALE_W, SCALE_ARG_W)
+    w1 = _klx_axis_bound(iw + 1, IW, OW, FORM_W, SCALE_W, SCALE_ARG_W)
+    if GI_FLAT:
+        gi_off = in_idx * GI_STEP
+    else:
+        gi_off = n * GI_N + c * GI_C + ih * GI_H + iw * GI_W
+    if GI.dtype.element_ty == tl.uint8:
+        acc = tl.zeros((BLOCK,), dtype=tl.int32)
+    else:
+        acc = tl.zeros((BLOCK,), dtype=tl.float32)
+    base = n * GO_N + c * GO_C
+    if STATIC:
+        for dy in tl.static_range(HMAX):
+            oy_raw = h0 + dy
+            oy = oy_raw % OH
+            hok = oy_raw < h1
+            row = base + oy * GO_H
+            for dx in tl.static_range(WMAX):
+                ox_raw = w0 + dx
+                ox = ox_raw % OW
+                if FULL:
+                    ok = hok & (ox_raw < w1)
+                else:
+                    ok = valid & hok & (ox_raw < w1)
+                value = tl.load(GO + row + ox * GO_W)
+                acc += tl.where(ok, value, 0).to(acc.dtype)
+    else:
+        if FULL:
+            h_count = tl.max(h1 - h0, 0)
+            w_count = tl.max(w1 - w0, 0)
+        else:
+            h_count = tl.max(tl.where(valid, h1 - h0, 0), 0)
+            w_count = tl.max(tl.where(valid, w1 - w0, 0), 0)
+        for dy in range(h_count):
+            oy_raw = h0 + dy
+            oy = oy_raw % OH
+            hok = oy_raw < h1
+            row = base + oy * GO_H
+            for dx in range(w_count):
+                ox_raw = w0 + dx
+                ox = ox_raw % OW
+                if FULL:
+                    ok = hok & (ox_raw < w1)
+                else:
+                    ok = valid & hok & (ox_raw < w1)
+                value = tl.load(GO + row + ox * GO_W)
+                acc += tl.where(ok, value, 0).to(acc.dtype)
+    if FULL:
+        tl.store(GI + gi_off, acc.to(GI.dtype.element_ty))
+    else:
+        tl.store(GI + gi_off, acc.to(GI.dtype.element_ty), mask=valid)
+
+
+@triton.jit
+def _klx_zero_kernel(
+    DST,
+    TOTAL: tl.constexpr,
+    BLOCK: tl.constexpr,
+    FULL: tl.constexpr,
+    START: tl.constexpr,
+):
+    off = START + tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    if FULL:
+        tl.store(DST + off, tl.zeros((BLOCK,), DST.dtype.element_ty))
+    else:
+        valid = off < TOTAL
+        safe = tl.where(valid, off, 0)
+        tl.store(
+            DST + safe,
+            tl.zeros((BLOCK,), DST.dtype.element_ty),
+            mask=valid,
+        )
+
+
+@triton.jit
+def _klx_scatter_kernel(
+    GO,
+    GI,
+    TOTAL_OUT: tl.constexpr,
+    C: tl.constexpr,
+    IH: tl.constexpr,
+    IW: tl.constexpr,
+    OH: tl.constexpr,
+    OW: tl.constexpr,
+    GI_N: tl.constexpr,
+    GI_C: tl.constexpr,
+    GI_H: tl.constexpr,
+    GI_W: tl.constexpr,
+    BLOCK: tl.constexpr,
+    FULL: tl.constexpr,
+    START: tl.constexpr,
+):
+    o = START + tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    if FULL:
+        idx = o
+    else:
+        valid = o < TOTAL_OUT
+        idx = tl.where(valid, o, 0)
+    ox = idx % OW
+    tmp = idx // OW
+    oy = tmp % OH
+    tmp = tmp // OH
+    c = tmp % C
+    n = tmp // C
+    ih = (oy * IH) // OH
+    iw = (ox * IW) // OW
+    dst = n * GI_N + c * GI_C + ih * GI_H + iw * GI_W
+    value = tl.load(GO + idx)
+    if FULL:
+        tl.store(GI + dst, value)
+    else:
+        tl.store(GI + dst, value, mask=valid)
+
+
+@triton.jit
+def _klx_reduce_plane_kernel(
+    GO,
+    GI,
+    C: tl.constexpr,
+    PLANE_N: tl.constexpr,
+    GO_N: tl.constexpr,
+    GO_C: tl.constexpr,
+    GI_N: tl.constexpr,
+    GI_C: tl.constexpr,
+    BLOCK: tl.constexpr,
+    CHUNKS: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    n = pid // C
+    c = pid - n * C
+    base = n * GO_N + c * GO_C
+    if GI.dtype.element_ty == tl.uint8:
+        acc = tl.zeros((), dtype=tl.int32)
+    else:
+        acc = tl.zeros((), dtype=tl.float32)
+    lanes = tl.arange(0, BLOCK)
+    for k in tl.static_range(CHUNKS):
+        offs = k * BLOCK + lanes
+        if CHUNKS == 1 and PLANE_N == BLOCK:
+            value = tl.load(GO + base + offs)
+        else:
+            valid = offs < PLANE_N
+            safe = tl.where(valid, offs, 0)
+            value = tl.where(valid, tl.load(GO + base + safe), 0)
+        acc += tl.sum(value.to(acc.dtype), 0)
+    tl.store(GI + n * GI_N + c * GI_C, acc.to(GI.dtype.element_ty))
+
+
+def _klx_pick_block(dtype, work=1, cap=4096):
+    esize = max(4, dtype.itemsize)
+    raw = 65536 // (esize * max(1, work))
+    block = 1
+    while block < raw and block < cap:
+        block <<= 1
+    block = max(64, min(block, cap))
+    if dtype == torch.bfloat16 and block == 1024:
+        block = 512 if cap < 2048 else 2048
+    return block
+
+
+def _klx_tail_block(total, base_block, dtype):
+    if total <= 0:
+        return base_block
+    block = min(base_block, max(32, triton.next_power_of_2(total)))
+    if block < 64:
+        block = 64
+    if dtype == torch.bfloat16 and block == 1024:
+        block = 512
+    return block
+
+
+def _klx_launch_tiled(kernel, grid_total, dtype, block, consts, full_prefix):
+    """Run full unmasked programs followed by one clamped tail program."""
+    fast = (grid_total // block) * block
+    if fast > 0:
+        kernel[(fast // block,)](**{**consts, "BLOCK": block, "FULL": True, "START": 0})
+    if fast < grid_total:
+        rem = grid_total - fast
+        tb = _klx_tail_block(rem, block, dtype)
+        kernel[(triton.cdiv(rem, tb),)](
+            **{**consts, "BLOCK": tb, "FULL": False, "START": fast}
+        )
+
+
+def _klx_try_wide_pair(src, dst, total, dtype):
+    elem = src.element_size()
+    for wide, block in ((torch.int64, 16384), (torch.int32, 8192)):
+        wb = wide.itemsize
+        if wb < elem or (total * elem) % wb != 0:
+            continue
+        if src.data_ptr() % wb != 0 or dst.data_ptr() % wb != 0:
+            continue
+        try:
+            s = src.detach().reshape(-1).view(wide)
+            d = dst.detach().reshape(-1).view(wide)
+        except (RuntimeError, ValueError):
+            continue
+        return s, d, wide, block
+    return None
+
+
+def _klx_dispatch_identity(grad_output, grad_input, n, c, ih, iw, dtype):
+    shape = (n, c, ih, iw)
+    total = n * c * ih * iw
+    go_of = _klx_order_factor(shape, grad_output.stride())
+    gi_of = _klx_order_factor(shape, grad_input.stride())
+    if go_of is not None and gi_of is not None and go_of[0] == gi_of[0]:
+        fgo, fgi = go_of[1], gi_of[1]
+        if (
+            fgo == 1
+            and fgi == 1
+            and grad_output.is_contiguous()
+            and grad_input.is_contiguous()
+        ):
+            wide = _klx_try_wide_pair(grad_output, grad_input, total, dtype)
+            if wide is not None:
+                src, dst, wide_dtype, block = wide
+                count = src.numel()
+                consts = {
+                    "SRC": src,
+                    "DST": dst,
+                    "TOTAL": count,
+                    "SRC_STEP": 1,
+                    "DST_STEP": 1,
+                }
+                _klx_launch_tiled(
+                    _klx_copy_kernel, count, wide_dtype, block, consts, None
+                )
+                return True
+        if dtype == torch.uint8:
+            # A full-width vectorized byte load with a stepped address crashes
+            # ConvertTritonXPUToLLVM on this backend; the coordinate block
+            # kernel is the same copy with 1x1 windows and lowers safely.
+            return _klx_dispatch_block(
+                grad_output, grad_input, n, c, ih, iw, ih, iw, 1, 1, dtype
+            )
+        block = _klx_pick_block(dtype, 1, 8192 if fgo == fgi == 1 else 4096)
+        consts = {
+            "SRC": grad_output,
+            "DST": grad_input,
+            "TOTAL": total,
+            "SRC_STEP": fgo,
+            "DST_STEP": fgi,
+        }
+        _klx_launch_tiled(_klx_copy_kernel, total, dtype, block, consts, None)
+        return True
+    return False
+
+
+def _klx_dispatch_block(grad_output, grad_input, n, c, ih, iw, oh, ow, kh, kw, dtype):
+    shape = (n, c, ih, iw)
+    total_in = n * c * ih * iw
+    gi_of = _klx_order_factor(shape, grad_input.stride())
+    go_of = _klx_order_factor((n, c, oh, ow), grad_output.stride())
+    nhwc_decode = False
+    gi_flat = False
+    gi_step = 1
+    if gi_of is not None:
+        mode = _klx_match_order(gi_of[0], shape)
+        if mode is not None:
+            nhwc_decode = mode == "nhwc"
+            gi_flat = True
+            gi_step = gi_of[1]
+    if not gi_flat:
+        if go_of is not None:
+            mode = _klx_match_order(go_of[0], (n, c, oh, ow))
+            if mode is not None:
+                nhwc_decode = mode == "nhwc"
+    cap = 2048 if nhwc_decode else 4096
+    if dtype == torch.uint8 and (
+        grad_output.stride(3) != 1 or grad_input.stride(3) != 1
+    ):
+        # Full-width vectorized byte loads/stores with a stepped address crash
+        # ConvertTritonXPUToLLVM above 2048 lanes.
+        cap = 2048
+    block = _klx_pick_block(dtype, kh * kw, cap)
+    consts = {
+        "GO": grad_output,
+        "GI": grad_input,
+        "TOTAL_IN": total_in,
+        "C": c,
+        "IH": ih,
+        "IW": iw,
+        "OH": oh,
+        "OW": ow,
+        "KH": kh,
+        "KW": kw,
+        "GO_N": grad_output.stride(0),
+        "GO_C": grad_output.stride(1),
+        "GO_H": grad_output.stride(2),
+        "GO_W": grad_output.stride(3),
+        "GI_N": grad_input.stride(0),
+        "GI_C": grad_input.stride(1),
+        "GI_H": grad_input.stride(2),
+        "GI_W": grad_input.stride(3),
+        "GI_FLAT": gi_flat,
+        "GI_STEP": gi_step,
+        "NHWC_DECODE": nhwc_decode,
+    }
+    _klx_launch_tiled(_klx_block_sum_kernel, total_in, dtype, block, consts, None)
+    return True
+
+
+def _klx_dispatch_general(
+    grad_output, grad_input, n, c, ih, iw, oh, ow, plan_h, plan_w, dtype
+):
+    shape = (n, c, ih, iw)
+    total_in = n * c * ih * iw
+    form_h, mn_h, mx_h, unif_h, sarg_h, skern_h = plan_h
+    form_w, mn_w, mx_w, unif_w, sarg_w, skern_w = plan_w
+    # Zero-fill + scatter is exact and fast when every input owns at most one
+    # output pixel and the inverse map is the integer ratio formula.
+    if (
+        mn_h == 0
+        and mx_h <= 1
+        and mn_w == 0
+        and mx_w <= 1
+        and form_h == 2
+        and form_w == 2
+        and grad_output.is_contiguous()
+        and grad_input.is_contiguous()
+        and max(ih, iw, oh, ow) <= (1 << 13)
+    ):
+        total_out = n * c * oh * ow
+        gi_block = _klx_pick_block(dtype, 1, 4096)
+        consts = {"DST": grad_input, "TOTAL": total_in}
+        _klx_launch_tiled(_klx_zero_kernel, total_in, dtype, gi_block, consts, None)
+        sc_block = _klx_pick_block(dtype, 1, 2048)
+        consts = {
+            "GO": grad_output,
+            "GI": grad_input,
+            "TOTAL_OUT": total_out,
+            "C": c,
+            "IH": ih,
+            "IW": iw,
+            "OH": oh,
+            "OW": ow,
+            "GI_N": grad_input.stride(0),
+            "GI_C": grad_input.stride(1),
+            "GI_H": grad_input.stride(2),
+            "GI_W": grad_input.stride(3),
+        }
+        _klx_launch_tiled(_klx_scatter_kernel, total_out, dtype, sc_block, consts, None)
+        return True
+    gi_of = _klx_order_factor(shape, grad_input.stride())
+    nhwc_decode = False
+    gi_flat = False
+    gi_step = 1
+    if gi_of is not None:
+        mode = _klx_match_order(gi_of[0], shape)
+        if mode is not None:
+            nhwc_decode = mode == "nhwc"
+            gi_flat = True
+            gi_step = gi_of[1]
+    if not gi_flat:
+        go_of = _klx_order_factor((n, c, oh, ow), grad_output.stride())
+        if go_of is not None:
+            mode = _klx_match_order(go_of[0], shape)
+            if mode is not None:
+                nhwc_decode = mode == "nhwc"
+    static = (mx_h * mx_w) <= 16
+    work = mx_h * mx_w if static else 4
+    block = _klx_pick_block(dtype, work, 2048)
+    consts = {
+        "GO": grad_output,
+        "GI": grad_input,
+        "TOTAL_IN": total_in,
+        "C": c,
+        "IH": ih,
+        "IW": iw,
+        "OH": oh,
+        "OW": ow,
+        "GO_N": grad_output.stride(0),
+        "GO_C": grad_output.stride(1),
+        "GO_H": grad_output.stride(2),
+        "GO_W": grad_output.stride(3),
+        "GI_N": grad_input.stride(0),
+        "GI_C": grad_input.stride(1),
+        "GI_H": grad_input.stride(2),
+        "GI_W": grad_input.stride(3),
+        "FORM_H": form_h,
+        "FORM_W": form_w,
+        "SCALE_H": skern_h,
+        "SCALE_W": skern_w,
+        "SCALE_ARG_H": 0.0 if sarg_h is None else sarg_h,
+        "SCALE_ARG_W": 0.0 if sarg_w is None else sarg_w,
+        "HMAX": max(mx_h, 1),
+        "WMAX": max(mx_w, 1),
+        "GI_FLAT": gi_flat,
+        "GI_STEP": gi_step,
+        "NHWC_DECODE": nhwc_decode,
+        "STATIC": static,
+    }
+    _klx_launch_tiled(_klx_general_kernel, total_in, dtype, block, consts, None)
+    return True
+
+
+def _klx_dispatch_reduce_plane(grad_output, grad_input, n, c, ih, iw, oh, ow, dtype):
+    if ih != 1 or iw != 1:
+        return False
+    if not (grad_output.is_contiguous() and grad_input.is_contiguous()):
+        return False
+    plane_n = oh * ow
+    if plane_n > 8192:
+        return False
+    block = max(64, triton.next_power_of_2(plane_n))
+    if dtype == torch.bfloat16 and block == 1024:
+        block = 512
+    chunks = triton.cdiv(plane_n, block)
+    if chunks > 8:
+        return False
+    consts = {
+        "GO": grad_output,
+        "GI": grad_input,
+        "C": c,
+        "PLANE_N": plane_n,
+        "GO_N": grad_output.stride(0),
+        "GO_C": grad_output.stride(1),
+        "GI_N": grad_input.stride(0),
+        "GI_C": grad_input.stride(1),
+        "BLOCK": block,
+        "CHUNKS": chunks,
+    }
+    _klx_reduce_plane_kernel[(n * c,)](
+        **consts,
+        num_warps=1,
+        buffer_size_limit=2048,
+    )
+    return True
+
+
+def _klx_upsample_nearest2d_backward(
+    grad_output,
+    grad_input,
+    n,
+    c,
+    ih,
+    iw,
+    oh,
+    ow,
+    scales_h,
+    scales_w,
+):
+    dtype = grad_output.dtype
+    if dtype not in _KLX_DTYPES:
+        return False
+    if n <= 0 or c <= 0:
+        return False
+    plan_h = _klx_axis_plan(ih, oh, scales_h)
+    plan_w = _klx_axis_plan(iw, ow, scales_w)
+    form_h, mn_h, mx_h, unif_h, _, _ = plan_h
+    form_w, mn_w, mx_w, unif_w, _, _ = plan_w
+    with torch_device_fn.device(grad_output.device):
+        if form_h == 0 and form_w == 0:
+            if _klx_dispatch_identity(grad_output, grad_input, n, c, ih, iw, dtype):
+                return True
+            return False
+        if _klx_dispatch_reduce_plane(
+            grad_output, grad_input, n, c, ih, iw, oh, ow, dtype
+        ):
+            return True
+        if unif_h >= 1 and unif_w >= 1 and unif_h * unif_w <= 16:
+            if _klx_dispatch_block(
+                grad_output,
+                grad_input,
+                n,
+                c,
+                ih,
+                iw,
+                oh,
+                ow,
+                unif_h,
+                unif_w,
+                dtype,
+            ):
+                return True
+        if _klx_dispatch_general(
+            grad_output,
+            grad_input,
+            n,
+            c,
+            ih,
+            iw,
+            oh,
+            ow,
+            plan_h,
+            plan_w,
+            dtype,
+        ):
+            return True
+    return False
 
 
 @libentry()
@@ -228,6 +1032,7 @@ def _upsample_nearest2d_backward_kernel(
     SCALE_H: tl.constexpr,
     SCALE_W: tl.constexpr,
     CEIL_BACKWARD: tl.constexpr,
+    BOUNDED_INVERSE: tl.constexpr,
     CHANNELS_LAST: tl.constexpr,
     IDENTITY: tl.constexpr,
     INT64_INDEX: tl.constexpr,
@@ -250,16 +1055,28 @@ def _upsample_nearest2d_backward_kernel(
         ih = index // IW % IH
         channel = index // (IW * IH) % C
         batch = index // (C * IW * IH)
+    if BOUNDED_INVERSE:
+        # Lanes past TOTAL still need an in-range address because the XPU
+        # backend ignores dense load predicates; their stores are masked.
+        batch = tl.minimum(batch, TOTAL // (C * IW * IH) - 1)
     output_offset = batch * GI_N + channel * GI_C + ih * GI_H + iw * GI_W
     input_base = batch * GO_N + channel * GO_C
     if IDENTITY:
         value = tl.load(GO + input_base + ih * GO_H + iw * GO_W, valid, other=0)
         tl.store(GI + output_offset, value, valid)
     else:
-        h0 = _nearest2d_backward_bound(ih, IH, OH, SCALE_H, CEIL_BACKWARD)
-        h1 = _nearest2d_backward_bound(ih + 1, IH, OH, SCALE_H, CEIL_BACKWARD)
-        w0 = _nearest2d_backward_bound(iw, IW, OW, SCALE_W, CEIL_BACKWARD)
-        w1 = _nearest2d_backward_bound(iw + 1, IW, OW, SCALE_W, CEIL_BACKWARD)
+        h0 = _nearest2d_backward_bound(
+            ih, IH, OH, SCALE_H, CEIL_BACKWARD, BOUNDED_INVERSE
+        )
+        h1 = _nearest2d_backward_bound(
+            ih + 1, IH, OH, SCALE_H, CEIL_BACKWARD, BOUNDED_INVERSE
+        )
+        w0 = _nearest2d_backward_bound(
+            iw, IW, OW, SCALE_W, CEIL_BACKWARD, BOUNDED_INVERSE
+        )
+        w1 = _nearest2d_backward_bound(
+            iw + 1, IW, OW, SCALE_W, CEIL_BACKWARD, BOUNDED_INVERSE
+        )
         if GI.dtype.element_ty == tl.float64:
             acc = tl.full((BLOCK,), 0, tl.float64)
         elif GI.dtype.element_ty == tl.uint8:
@@ -285,12 +1102,22 @@ def _upsample_nearest2d_backward_kernel(
                 oy = h0 + dy
                 for dx in range(w_count):
                     ox = w0 + dx
-                    value = tl.load(
-                        GO + input_base + oy * GO_H + ox * GO_W,
-                        valid & (oy < h1) & (ox < w1),
-                        other=0,
-                    )
-                    acc += value.to(acc.dtype)
+                    if BOUNDED_INVERSE:
+                        inside = valid & (oy < h1) & (ox < w1)
+                        value = tl.load(
+                            GO
+                            + input_base
+                            + tl.minimum(oy, OH - 1) * GO_H
+                            + tl.minimum(ox, OW - 1) * GO_W
+                        )
+                        acc += tl.where(inside, value, 0).to(acc.dtype)
+                    else:
+                        value = tl.load(
+                            GO + input_base + oy * GO_H + ox * GO_W,
+                            valid & (oy < h1) & (ox < w1),
+                            other=0,
+                        )
+                        acc += value.to(acc.dtype)
         tl.store(GI + output_offset, acc, valid)
 
 
@@ -329,10 +1156,10 @@ def _upsample_nearest2d_backward_scalar_kernel(
         if IDENTITY:
             value = tl.load(input_base + ih * GO_H + iw * GO_W)
         else:
-            h0 = _nearest2d_backward_bound(ih, IH, OH, SCALE_H, True)
-            h1 = _nearest2d_backward_bound(ih + 1, IH, OH, SCALE_H, True)
-            w0 = _nearest2d_backward_bound(iw, IW, OW, SCALE_W, True)
-            w1 = _nearest2d_backward_bound(iw + 1, IW, OW, SCALE_W, True)
+            h0 = _nearest2d_backward_bound(ih, IH, OH, SCALE_H, True, False)
+            h1 = _nearest2d_backward_bound(ih + 1, IH, OH, SCALE_H, True, False)
+            w0 = _nearest2d_backward_bound(iw, IW, OW, SCALE_W, True, False)
+            w1 = _nearest2d_backward_bound(iw + 1, IW, OW, SCALE_W, True, False)
             if GI.dtype.element_ty == tl.float64:
                 value = tl.full((), 0, tl.float64)
             elif GI.dtype.element_ty == tl.uint8:
@@ -427,6 +1254,20 @@ def _upsample_nearest2d_backward(
         for t in (grad_output, grad_input)
     )
     identity = (ih, iw) == (oh, ow)
+    if runtime_device.vendor_name == "kunlunxin" and not int64_index:
+        if _klx_upsample_nearest2d_backward(
+            grad_output,
+            grad_input,
+            n,
+            c,
+            ih,
+            iw,
+            oh,
+            ow,
+            scales_h,
+            scales_w,
+        ):
+            return grad_input
     if (
         runtime_device.vendor_name == "ascend"
         and not _ASCEND_SIZE_ONLY
@@ -661,6 +1502,7 @@ def _upsample_nearest2d_backward(
             scale_h,
             scale_w,
             _CEIL_BACKWARD,
+            _BOUNDED_INVERSE,
             grad_input.stride(1) == 1,
             identity,
             int64_index,
