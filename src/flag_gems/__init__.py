@@ -1021,7 +1021,11 @@ _FULL_CONFIG = (
         "_unsafe_index.Tensor",
         unsafe_index,
         None,
-        (f"Autograd{backend_info.dispatch_key}",),
+        (
+            (f"Autograd{backend_info.dispatch_key}",)
+            if unsafe_index.__module__ == "flag_gems.ops.unsafe_index"
+            else ()
+        ),
     ),
     ("_unsafe_index_put", unsafe_index_put),
     (

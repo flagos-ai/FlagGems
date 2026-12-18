@@ -190,11 +190,15 @@ def test_registered_forward_backward(op):
     with torch.library._scoped_library("aten", "IMPL") as lib:
         flag_gems.only_enable(lib=lib, include=[included])
         actual = invoke()
-        assert type(actual.grad_fn).__name__ in (
-            "PointwiseBackwardFunctionBackward",
-            "IndexBackwardFunctionBackward",
-        )
-        with NoNativeCompute():
+        if flag_gems.unsafe_index.__module__ == "flag_gems.ops.unsafe_index":
+            assert type(actual.grad_fn).__name__ in (
+                "PointwiseBackwardFunctionBackward",
+                "IndexBackwardFunctionBackward",
+            )
+            with NoNativeCompute():
+                got = torch.autograd.grad(actual, xs, grad)
+        else:
+            assert type(actual.grad_fn) is type(expected.grad_fn)
             got = torch.autograd.grad(actual, xs, grad)
     for a, b in zip(got, want):
         utils.gems_assert_close(
@@ -317,3 +321,15 @@ def test_cpu_index_and_input_version():
     index.add_(0)
     with pytest.raises(RuntimeError, match="modified by an inplace operation"):
         torch.autograd.grad(y.sum(), x)
+
+
+@pytest.mark.unsafe_index
+@pytest.mark.unsafe_index_backward
+def test_registered_unsafe_index_gradient():
+    x = torch.randn(3, 2, device=flag_gems.device, requires_grad=True)
+    rows = torch.tensor([0, 2], device=x.device)
+    with torch.library._scoped_library("aten", "IMPL") as lib:
+        flag_gems.only_enable(lib=lib, include=["unsafe_index"])
+        torch.ops.aten._unsafe_index.Tensor(x, [rows]).sum().backward()
+    expected = torch.tensor([[1.0, 1.0], [0.0, 0.0], [1.0, 1.0]], device=x.device)
+    utils.gems_assert_equal(x.grad, utils.to_reference(expected))
