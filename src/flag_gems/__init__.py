@@ -1019,7 +1019,12 @@ _FULL_CONFIG = (
     ("_unpack_dual", _unpack_dual, None, (AUTOGRAD_DISPATCH_KEY,)),
     ("_unsafe_index.Tensor", unsafe_index),
     ("_unsafe_index_put", unsafe_index_put),
-    ("_unsafe_masked_index", _unsafe_masked_index),
+    (
+        "_unsafe_masked_index",
+        _unsafe_masked_index,
+        None,
+        (f"Autograd{backend_info.dispatch_key}",),
+    ),
     (
         "_unsafe_masked_index_put_accumulate",
         _unsafe_masked_index_put_accumulate,
@@ -2118,7 +2123,12 @@ _FULL_CONFIG = (
     ("linalg_cross.out", linalg_cross_out),
     ("linalg_det", linalg_det),
     ("linalg_det.out", linalg_det_out),
-    ("linalg_eig", linalg_eig),
+    (
+        "linalg_eig",
+        linalg_eig,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("linalg_eigh", linalg_eigh),
     ("linalg_eigvals", linalg_eigvals),
     ("linalg_eigvals.out", linalg_eigvals_out),
@@ -2478,8 +2488,26 @@ _FULL_CONFIG = (
     ("native_norm", native_norm),
     ("ne.Scalar", ne_scalar),
     ("ne.Tensor", ne),
-    ("ne_.Scalar", ne_scalar_),
-    ("ne_.Tensor", ne_),
+    (
+        "ne_.Scalar",
+        ne_scalar_,
+        None,
+        (
+            (f"Autograd{backend_info.dispatch_key}",)
+            if ne_scalar_.__module__ == "flag_gems.ops.ne_"
+            else ()
+        ),
+    ),
+    (
+        "ne_.Tensor",
+        ne_,
+        None,
+        (
+            (f"Autograd{backend_info.dispatch_key}",)
+            if ne_.__module__ == "flag_gems.ops.ne_"
+            else ()
+        ),
+    ),
     ("neg", neg, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("neg_", neg_),
     ("negative", negative),
@@ -2521,7 +2549,7 @@ _FULL_CONFIG = (
     ("normal.float_Tensor", normal_float_tensor),
     ("normal.Tensor_float", normal_tensor_float),
     ("normal.Tensor_Tensor", normal_tensor_tensor),
-    ("normal_", normal_),
+    ("normal_", normal_, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("normal_functional", normal_functional),
     ("not_equal.Scalar", not_equal_scalar),
     ("not_equal.Tensor", not_equal),
@@ -2532,7 +2560,7 @@ _FULL_CONFIG = (
     ("ones_like", ones_like),
     ("orgqr", orgqr),
     ("orgqr.out", orgqr_out),
-    ("ormqr", ormqr),
+    ("ormqr", ormqr, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("outer", outer),
     ("pad", pad),
     ("pad_sequence", pad_sequence),
@@ -2546,7 +2574,7 @@ _FULL_CONFIG = (
     ("pixel_unshuffle.out", pixel_unshuffle_out),
     ("poisson", poisson, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("poisson_nll_loss", poisson_nll_loss),
-    ("polar", polar),
+    ("polar", polar, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("polygamma", polygamma, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("polygamma.out", polygamma_out),
     ("polygamma_", polygamma_),
