@@ -286,9 +286,15 @@ def test_thnn_fused_gru_cell_out_rejects_invalid_dtype(output_index):
         torch.empty((2, 7), dtype=torch.float32, device=flag_gems.device),
         torch.empty((2, 35), dtype=torch.float32, device=flag_gems.device),
     ]
-    outputs[output_index] = outputs[output_index].to(
-        torch.float16 if flag_gems.vendor_name == "kunlunxin" else torch.float64
+    # Use float16 where fp64 tensors cannot be materialised on the device
+    # (Kunlunxin downcasts; Ascend silently replaces float64 with float32, so
+    # the "wrong dtype" output would keep the input dtype and never raise).
+    bad_dtype = (
+        torch.float16
+        if flag_gems.vendor_name == "kunlunxin" or not utils.fp64_is_supported
+        else torch.float64
     )
+    outputs[output_index] = outputs[output_index].to(bad_dtype)
     with pytest.raises(RuntimeError):
         flag_gems._thnn_fused_gru_cell_out(
             input_gates,

@@ -454,8 +454,156 @@ def put_impl(out, index, source, accumulate):
     )
 
 
-def put(self, index, source, accumulate=False):
-    logger.debug("GEMS_KUNLUNXIN PUT")
+@libentry()
+@triton.jit(do_not_specialize=["N", "K"])
+def put_backward_kernel(
+    grad_ptr,
+    index_ptr,
+    grad_self_ptr,
+    grad_source_ptr,
+    N,
+    K,
+    WRITE_SELF: tl.constexpr,
+    NEED_SOURCE: tl.constexpr,
+    ELEMS_PER_SLOT: tl.constexpr,
+    GRAD_SHAPE: tl.constexpr,
+    GRAD_STRIDES: tl.constexpr,
+    GRAD_CONTIGUOUS: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Kunlunxin fused gradient of ``put`` for ``self`` and ``source``.
+
+    XPU drops store predicates and can issue tail addresses for masked loads,
+    so every lane works on an in-range canonical position: tail lanes replay
+    the last valid element of the tile/index, making their stores idempotent
+    duplicates of an active lane's write.
+    """
+    pid = tl.program_id(0)
+    tile_start = pid * BLOCK_SIZE
+    lanes = tl.arange(0, BLOCK_SIZE)
+    offsets = tile_start + lanes
+
+    if WRITE_SELF:
+        pos = tl.where(offsets < N, offsets, N - 1)
+        if GRAD_CONTIGUOUS:
+            grad_offsets = pos
+        else:
+            remaining = pos
+            grad_offsets = tl.zeros((BLOCK_SIZE,), dtype=tl.int64)
+            for dim in tl.static_range(len(GRAD_SHAPE) - 1, -1, -1):
+                grad_offsets += (remaining % GRAD_SHAPE[dim]) * GRAD_STRIDES[dim]
+                remaining = remaining // GRAD_SHAPE[dim]
+        overwritten = tl.zeros((BLOCK_SIZE,), dtype=tl.int32)
+        for k in range(0, K):
+            raw_index = tl.load(index_ptr + k)
+            index = tl.where(raw_index < 0, raw_index + N, raw_index)
+            overwritten += (pos == index).to(tl.int32)
+
+        is_overwritten = overwritten != 0
+        if ELEMS_PER_SLOT == 1:
+            grad = tl.load(grad_ptr + grad_offsets)
+            grad = tl.where(is_overwritten, 0.0, grad)
+            tl.store(grad_self_ptr + pos, grad)
+        else:
+            real = tl.load(grad_ptr + 2 * grad_offsets)
+            imag = tl.load(grad_ptr + 2 * grad_offsets + 1)
+            real = tl.where(is_overwritten, 0.0, real)
+            imag = tl.where(is_overwritten, 0.0, imag)
+            tl.store(grad_self_ptr + 2 * pos, real)
+            tl.store(grad_self_ptr + 2 * pos + 1, imag)
+
+    if NEED_SOURCE:
+        safe_offsets = tl.where(offsets < K, offsets, K - 1)
+        raw_index = tl.load(index_ptr + safe_offsets)
+        index = tl.where(raw_index < 0, raw_index + N, raw_index)
+        if GRAD_CONTIGUOUS:
+            source_grad_offsets = index
+        else:
+            remaining = index
+            source_grad_offsets = tl.zeros((BLOCK_SIZE,), dtype=tl.int64)
+            for dim in tl.static_range(len(GRAD_SHAPE) - 1, -1, -1):
+                source_grad_offsets += (remaining % GRAD_SHAPE[dim]) * GRAD_STRIDES[dim]
+                remaining = remaining // GRAD_SHAPE[dim]
+        if ELEMS_PER_SLOT == 1:
+            grad = tl.load(grad_ptr + source_grad_offsets)
+            tl.store(grad_source_ptr + safe_offsets, grad)
+        else:
+            real = tl.load(grad_ptr + 2 * source_grad_offsets)
+            imag = tl.load(grad_ptr + 2 * source_grad_offsets + 1)
+            tl.store(grad_source_ptr + 2 * safe_offsets, real)
+            tl.store(grad_source_ptr + 2 * safe_offsets + 1, imag)
+
+
+def put_backward(grad_output, index, source_shape, accumulate, needs_input_grad):
+    """Fused gradient of ``put`` for ``self`` and ``source``."""
+    logger.debug("GEMS_KUNLUNXIN PUT_BACKWARD")
+    need_self, need_source = needs_input_grad
+    if not need_self and not need_source:
+        return None, None
+
+    grad = grad_output
+    write_self = need_self and not accumulate
+    # ATen passes the upstream self gradient through in accumulate mode.
+    grad_self = grad if need_self and accumulate else None
+    if write_self:
+        grad_self = torch.empty(grad.shape, dtype=grad.dtype, device=grad.device)
+    grad_source = (
+        torch.empty(source_shape, dtype=grad.dtype, device=grad.device)
+        if need_source
+        else None
+    )
+    N = grad.numel()
+    K = index.numel()
+    work = max(N if write_self else 0, K if need_source else 0)
+    if work == 0:
+        return grad_self, grad_source
+
+    data = grad
+    self_data = grad_self if write_self else grad
+    source_data = grad_source if need_source else grad
+    elems_per_slot = 1
+    grad_strides = tuple(grad.stride())
+    grad_contiguous = grad.is_contiguous()
+    if grad.is_complex():
+        real_dtype = {
+            torch.complex32: torch.float16,
+            torch.complex64: torch.float32,
+            torch.complex128: torch.float64,
+        }[grad.dtype]
+        data = torch.view_as_real(grad).contiguous().view(real_dtype)
+        self_data = (
+            torch.view_as_real(grad_self).view(real_dtype) if write_self else data
+        )
+        source_data = (
+            torch.view_as_real(grad_source).view(real_dtype) if need_source else data
+        )
+        elems_per_slot = 2
+        grad_contiguous = True
+
+    index = index.contiguous().reshape(-1)
+    # The XPU unroll-control pass rejects this kernel above a 64-element tile.
+    block_size = 64
+    grid = (triton.cdiv(work, block_size),)
+    put_backward_kernel[grid](
+        data,
+        index,
+        self_data,
+        source_data,
+        N,
+        K,
+        write_self and N > 0,
+        need_source and K > 0,
+        elems_per_slot,
+        tuple(grad.shape),
+        grad_strides,
+        grad_contiguous,
+        block_size,
+        num_warps=4,
+    )
+    return grad_self, grad_source
+
+
+def _put_forward(self, index, source, accumulate=False):
     _check_same_device(self, index, source)
     _validate_put_args(self, index, source)
     _check_put_bounds(self, index)
@@ -467,6 +615,35 @@ def put(self, index, source, accumulate=False):
     _flat_copy(out, self)
 
     return put_impl(out, index, source, accumulate)
+
+
+class PutFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, self, index, source, accumulate=False):
+        flat_index = index.contiguous().reshape(-1)
+        ctx.save_for_backward(flat_index)
+        ctx.source_shape = tuple(source.shape)
+        ctx.accumulate = accumulate
+        return _put_forward(self, index, source, accumulate)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (index,) = ctx.saved_tensors
+        grad_self, grad_source = put_backward(
+            grad_output,
+            index,
+            ctx.source_shape,
+            ctx.accumulate,
+            (ctx.needs_input_grad[0], ctx.needs_input_grad[2]),
+        )
+        return grad_self, None, grad_source, None
+
+
+def put(self, index, source, accumulate=False):
+    logger.debug("GEMS_KUNLUNXIN PUT")
+    if torch.is_grad_enabled() and (self.requires_grad or source.requires_grad):
+        return PutFunction.apply(self, index, source, accumulate)
+    return _put_forward(self, index, source, accumulate)
 
 
 def put_out(self, index, source, accumulate=False, *, out=None):
