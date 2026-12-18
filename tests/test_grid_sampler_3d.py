@@ -1,5 +1,3 @@
-import platform
-
 import pytest
 import torch
 
@@ -170,6 +168,34 @@ def test_grid_sampler_3d_explicit_autograd_rejection():
 
 
 @pytest.mark.grid_sampler_3d
+@pytest.mark.parametrize("interpolation_mode", [0, 1])
+@pytest.mark.parametrize("align_corners", [False, True])
+def test_grid_sampler_3d_nan_coordinates(interpolation_mode, align_corners):
+    inp = torch.arange(1, 33, dtype=torch.float32, device=flag_gems.device).reshape(
+        1, 2, 2, 2, 4
+    )
+    grid = torch.tensor(
+        [[[[[-0.5, 0.25, 0.0], [float("nan"), 0.0, 0.0]]]]],
+        dtype=torch.float32,
+        device=flag_gems.device,
+    )
+    ref = torch.ops.aten.grid_sampler_3d(
+        *_reference_inputs(inp, grid, True), interpolation_mode, 0, align_corners
+    )
+    result = flag_gems.grid_sampler_3d(inp, grid, interpolation_mode, 0, align_corners)
+    _assert_output_abi(result, inp, grid)
+    nan_pos = torch.isnan(grid).any(dim=-1).unsqueeze(1).expand_as(result)
+    assert nan_pos.any() and not torch.isnan(result).any()
+    utils.gems_assert_equal(
+        result[nan_pos], torch.zeros_like(result[nan_pos], device=ref.device)
+    )
+    valid = ~nan_pos
+    utils.gems_assert_close(
+        result[valid], ref[valid.to(ref.device)], torch.float32, atol=1e-5
+    )
+
+
+@pytest.mark.grid_sampler_3d
 @pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend backend coverage")
 @pytest.mark.parametrize("interpolation_mode", [0, 1])
 @pytest.mark.parametrize("padding_mode", [0, 1, 2])
@@ -180,15 +206,13 @@ def test_grid_sampler_3d_ascend_strides_and_boundary(
     # A singleton axis, a strided volume, and a strided grid exercise address
     # calculation and the coordinate rules independently of the staged path.
     volume = torch.arange(1, 41, dtype=torch.float32).reshape(1, 2, 1, 4, 5)
-    # CPU ATen converts NaN coordinate indices differently on non-ARM hosts.
-    nan_coord = float("nan") if platform.machine() in {"aarch64", "arm64"} else 0.0
     coords = torch.tensor(
         [
             [-1.0, -1.0, 1.0],
             [1.0, 1.0, -1.0],
             [0.0, 0.0, 0.0],
             [-3.5, 2.75, 0.25],
-            [nan_coord, 0.0, 0.0],
+            [float("nan"), 0.0, 0.0],
             [float("inf"), 0.0, 0.0],
             [-float("inf"), 0.0, 0.0],
             [1.0e10, -1.0e10, 0.0],
@@ -210,7 +234,19 @@ def test_grid_sampler_3d_ascend_strides_and_boundary(
     )
     _assert_output_abi(result, inp, grid)
     assert result.is_contiguous()
-    utils.gems_assert_close(result, ref, torch.float32, equal_nan=True, atol=1e-5)
+    nan_pos = torch.isnan(grid).any(dim=-1).unsqueeze(1).expand_as(result)
+    assert nan_pos.any()
+    assert not torch.isnan(result).any()
+    if padding_mode == 0:
+        utils.gems_assert_equal(
+            result[nan_pos], torch.zeros_like(result[nan_pos], device=ref.device)
+        )
+        valid = ~nan_pos
+        utils.gems_assert_close(
+            result[valid], ref[valid.to(ref.device)], torch.float32, atol=1e-5
+        )
+    else:
+        utils.gems_assert_close(result, ref, torch.float32, atol=1e-5)
 
 
 @pytest.mark.grid_sampler_3d

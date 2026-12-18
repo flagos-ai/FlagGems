@@ -48,7 +48,6 @@ def _coordinate(g, size, align: tl.constexpr, pad: tl.constexpr):
     raw = tl.fma(folded, scale, center)
     if pad == 0:
         bounded = tl.where((raw >= -1.0) & (raw <= size), raw, -2.0)
-        bounded = tl.where(raw != raw, 0.0, bounded)
     else:
         bounded = tl.maximum(
             0.0, tl.minimum(tl.where(raw != raw, size - 1.0, raw), size - 1.0)
@@ -96,7 +95,6 @@ def _linear_axis(g, size, align: tl.constexpr, pad: tl.constexpr):
         fraction,
         (lower >= 0) & (lower < size),
         (upper >= 0) & (upper < size),
-        raw != raw,
     )
 
 
@@ -115,7 +113,15 @@ def _tap(source, offset, valid, staged: tl.constexpr, bf16: tl.constexpr):
 
 @triton.jit
 def _pair(
-    source, offset, x0, x1, m0, m1, frac, staged: tl.constexpr, bf16: tl.constexpr
+    source,
+    offset,
+    x0,
+    x1,
+    m0,
+    m1,
+    frac,
+    staged: tl.constexpr = False,
+    bf16: tl.constexpr = False,
 ):
     a = _tap(source, offset + x0, m0, staged, bf16)
     b = _tap(source, offset + x1, m1, staged, bf16)
@@ -141,66 +147,32 @@ def _interpolate(
     staged: tl.constexpr,
     bf16: tl.constexpr,
 ):
-    x0, x1, fx, mx0, mx1, nx = _linear_axis(gx, width, align, pad)
-    y0, y1, fy, my0, my1, ny = _linear_axis(gy, height, align, pad)
-    z0, z1, fz, mz0, mz1, nz = _linear_axis(gz, depth, align, pad)
+    x0, x1, fx, mx0, mx1 = _linear_axis(gx, width, align, pad)
+    y0, y1, fy, my0, my1 = _linear_axis(gy, height, align, pad)
+    z0, z1, fz, mz0, mz1 = _linear_axis(gz, depth, align, pad)
     x0 = x0.to(offset_dtype) * stride_w
     x1 = x1.to(offset_dtype) * stride_w
     y0 = y0.to(offset_dtype) * stride_h
     y1 = y1.to(offset_dtype) * stride_h
     z0 = z0.to(offset_dtype) * stride_d
     z1 = z1.to(offset_dtype) * stride_d
+    mz0 = active & mz0
+    mz1 = active & mz1
     v00 = _pair(
-        source,
-        z0 + y0,
-        x0,
-        x1,
-        active & mz0 & my0 & mx0,
-        active & mz0 & my0 & mx1,
-        fx,
-        staged,
-        bf16,
+        source, z0 + y0, x0, x1, mz0 & my0 & mx0, mz0 & my0 & mx1, fx, staged, bf16
     )
     v01 = _pair(
-        source,
-        z0 + y1,
-        x0,
-        x1,
-        active & mz0 & my1 & mx0,
-        active & mz0 & my1 & mx1,
-        fx,
-        staged,
-        bf16,
+        source, z0 + y1, x0, x1, mz0 & my1 & mx0, mz0 & my1 & mx1, fx, staged, bf16
     )
     v10 = _pair(
-        source,
-        z1 + y0,
-        x0,
-        x1,
-        active & mz1 & my0 & mx0,
-        active & mz1 & my0 & mx1,
-        fx,
-        staged,
-        bf16,
+        source, z1 + y0, x0, x1, mz1 & my0 & mx0, mz1 & my0 & mx1, fx, staged, bf16
     )
     v11 = _pair(
-        source,
-        z1 + y1,
-        x0,
-        x1,
-        active & mz1 & my1 & mx0,
-        active & mz1 & my1 & mx1,
-        fx,
-        staged,
-        bf16,
+        source, z1 + y1, x0, x1, mz1 & my1 & mx0, mz1 & my1 & mx1, fx, staged, bf16
     )
     v0 = v00 * (1.0 - fy) + v01 * fy
     v1 = v10 * (1.0 - fy) + v11 * fy
-    value = v0 * (1.0 - fz) + v1 * fz
-    if pad == 0:
-        supported = (mx0 | mx1) & (my0 | my1) & (mz0 | mz1)
-        value = tl.where(supported & (nx | ny | nz), float("nan"), value)
-    return value
+    return v0 * (1.0 - fz) + v1 * fz
 
 
 @triton.jit
@@ -399,10 +371,10 @@ def _prepare_grid(
         start = (tile % tiles) * point_block
         first = batch * points + start
         gx, gy, gz = _grid_xyz(grid, first, points - start, grid_step, point_block)
-        x0, _, fx, mx0, mx1, nx = _linear_axis(gx, w, align, 0)
-        y0, _, fy, my0, my1, ny = _linear_axis(gy, h, align, 0)
-        z0, _, fz, mz0, mz1, nz = _linear_axis(gz, d, align, 0)
-        # A validity bit per side of each axis. Reserve bit six for NaN.
+        x0, _, fx, mx0, mx1 = _linear_axis(gx, w, align, 0)
+        y0, _, fy, my0, my1 = _linear_axis(gy, h, align, 0)
+        z0, _, fz, mz0, mz1 = _linear_axis(gz, d, align, 0)
+        # A validity bit per side of each axis.
         flags = (
             mx0.to(tl.int32)
             | (mx1.to(tl.int32) << 1)
@@ -412,7 +384,7 @@ def _prepare_grid(
             | (mz1.to(tl.int32) << 5)
         )
         supported = (mx0 | mx1) & (my0 | my1) & (mz0 | mz1)
-        flags = tl.where(supported, tl.where(nx | ny | nz, 64, flags), 0)
+        flags = tl.where(supported, flags, 0)
         offsets = ((batch * d + z0) * h + y0) * w + x0
         lane = tl.arange(0, point_block)
         i = first + lane
@@ -542,43 +514,11 @@ def _transpose_channels(
 
 
 @triton.jit
-def _packed_value(base, flags, fx, fy, fz, stride_x, stride_y, stride_z):
-    v00 = _pair(
-        base, 0, 0, stride_x, (flags & 21) == 21, (flags & 22) == 22, fx, False, False
-    )
-    v01 = _pair(
-        base,
-        stride_y,
-        0,
-        stride_x,
-        (flags & 25) == 25,
-        (flags & 26) == 26,
-        fx,
-        False,
-        False,
-    )
-    v10 = _pair(
-        base,
-        stride_z,
-        0,
-        stride_x,
-        (flags & 37) == 37,
-        (flags & 38) == 38,
-        fx,
-        False,
-        False,
-    )
-    v11 = _pair(
-        base,
-        stride_z + stride_y,
-        0,
-        stride_x,
-        (flags & 41) == 41,
-        (flags & 42) == 42,
-        fx,
-        False,
-        False,
-    )
+def _packed_value(base, flags, fx, fy, fz, sx, sy, sz):
+    v00 = _pair(base, 0, 0, sx, (flags & 21) == 21, (flags & 22) == 22, fx)
+    v01 = _pair(base, sy, 0, sx, (flags & 25) == 25, (flags & 26) == 26, fx)
+    v10 = _pair(base, sz, 0, sx, (flags & 37) == 37, (flags & 38) == 38, fx)
+    v11 = _pair(base, sz + sy, 0, sx, (flags & 41) == 41, (flags & 42) == 42, fx)
     v0 = v00 * (1.0 - fy) + v01 * fy
     v1 = v10 * (1.0 - fy) + v11 * fy
     return v0 * (1.0 - fz) + v1 * fz
@@ -615,7 +555,6 @@ def _sample_packed_channels(
                 fx = tl.load(weights + point)
                 fy = tl.load(weights + total + point)
                 fz = tl.load(weights + 2 * total + point)
-                value = tl.full((channel_block,), float("nan"), tl.float32)
                 # Interior points need no per-tap masks.
                 if flag == 0b111111:
                     value = _packed_value(
@@ -628,7 +567,7 @@ def _sample_packed_channels(
                         stride_y,
                         stride_z,
                     )
-                elif flag != 64:
+                else:
                     value = _packed_value(
                         inp + offset * packed_channels + start + c,
                         flag,
