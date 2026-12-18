@@ -1112,6 +1112,7 @@ def mm_w8a8_fp8_kernel(
     SR_STRIDE: tl.constexpr,
     GROUP_M: tl.constexpr,
     PERSISTENT: tl.constexpr,
+    PRECISE_FP32: tl.constexpr,
 ):
     # Keep physical FP8 instruction tiles when FlagTree shrinks logical blocks.
     # This also lets masked loads cover sub-tile M/N and short K natively.
@@ -1151,7 +1152,11 @@ def mm_w8a8_fp8_kernel(
                     (rn[:, None] < N) & (k[None, :] < K),
                     0.0,
                 )
-            acc = tl.dot(a, tl.trans(bt), acc)
+            if PRECISE_FP32:
+                # Widen the FP8 operands exactly before the long FP32 reduction.
+                acc = tl.dot(a.to(tl.float16), tl.trans(bt.to(tl.float16)), acc)
+            else:
+                acc = tl.dot(a, tl.trans(bt), acc)
         if SA_STRIDE == 0:
             acc *= tl.load(SA)
         else:
@@ -2232,6 +2237,15 @@ def _launch(a, b, out, sa, sb, sa_stride, sb_stride, bias, sr, sr_stride):
     # cover unaligned and non-contiguous inputs without BF16 dequantization.
     descriptor = min(m, n) >= 16 and k >= 16 and _supports_tme_layout(a, b)
     split = _select_split_k(m, n, k, descriptor)
+    precise_fp32 = (
+        out.dtype == torch.float32
+        and a.dtype == b.dtype == torch.float8_e4m3fn
+        and k >= 8192
+    )
+    if precise_fp32 and not descriptor:
+        # Split long masked reductions without adding more than 8 MiB of partials.
+        budget = (8 * 1024 * 1024) // (4 * m * n)
+        split = max(split, min(32, triton.cdiv(k, 1024), budget))
     if (
         _HAS_WS
         and descriptor
@@ -2378,6 +2392,7 @@ def _launch(a, b, out, sa, sb, sa_stride, sb_stride, bias, sr, sr_stride):
     options = dict(
         SPLIT_K=split,
         DESCRIPTOR=descriptor,
+        PRECISE_FP32=precise_fp32,
         SA_STRIDE=sa_stride,
         SB_STRIDE=sb_stride,
         **epilogue,

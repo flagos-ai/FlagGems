@@ -170,6 +170,7 @@ def test_mm_w8a8_fp8_mthreads_repeated_outputs(M, N, K):
         (256, 256, 32768),
         (512, 1024, 8192),
         (192, 768, 8193),
+        (7, 33, 8193),
     ],
 )
 @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
