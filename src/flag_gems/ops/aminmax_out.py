@@ -19,6 +19,24 @@ import flag_gems
 logger = logging.getLogger(__name__)
 
 
+def _reject_bad_dim(inp, dim):
+    """Match ATen: a dim outside ``[-rank, rank)`` is an error.
+
+    ``dim=None`` reduces the whole tensor, including a scalar. A real dim on a
+    scalar, or any axis past the rank, is rejected here so the kernel is not
+    the first place the failure shows up.
+    """
+    if dim is None:
+        return
+    dims = [dim] if isinstance(dim, int) else list(dim)
+    rank = inp.ndim
+    if rank == 0 or any(axis < -rank or axis >= rank for axis in dims):
+        raise IndexError(
+            "Dimension out of range (expected to be in range of "
+            f"[{-rank}, {rank - 1}], but got {dim})"
+        )
+
+
 def _output_shape(inp, dim, keepdim):
     """Result shape of ``aminmax`` for ``dim`` / ``keepdim``.
 
@@ -27,8 +45,10 @@ def _output_shape(inp, dim, keepdim):
     unsqueezed layout and squeezes afterwards, so the wrapper views the
     caller's storage back to that layout.
     """
+    # ``dim=None`` reduces the whole tensor to a scalar. ATen ignores
+    # ``keepdim`` on that path; only a real ``dim`` keeps singleton axes.
     if dim is None:
-        return (1,) * inp.ndim if keepdim else ()
+        return ()
     dims = [dim] if isinstance(dim, int) else list(dim)
     rank = inp.ndim
     reduced = {d % rank for d in dims}
@@ -55,6 +75,7 @@ def aminmax_out(self, dim=None, keepdim=False, *, min, max):
     ``max`` are the schema names, so the dispatcher can pass them by keyword.
     """
     logger.debug("GEMS AMINMAX_OUT")
+    _reject_bad_dim(self, dim)
     if min.dtype != self.dtype or max.dtype != self.dtype:
         raise RuntimeError(
             f"aminmax.out: expected dtype {self.dtype}, got min {min.dtype}, max {max.dtype}"

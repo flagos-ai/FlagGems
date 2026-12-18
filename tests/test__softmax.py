@@ -62,6 +62,18 @@ def test_underscore_softmax(shape, dtype, dim, neg_inf, caplog):
 
 
 @pytest.mark.underscore_softmax
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.parametrize("dim", [0, -1])
+@pytest.mark.parametrize("neg_inf", [True, False])
+def test_underscore_softmax_1d(dtype, dim, neg_inf, caplog):
+    # The 2D/3D grid uses dim 0 and 1. Rank-1 only has dim 0 and -1.
+    inp = torch.randn((256,), dtype=dtype, device=flag_gems.device)
+    if neg_inf:
+        inp = torch.where(inp < 0.0, float("-inf"), inp)
+    _run_softmax(inp, dim, False, caplog)
+
+
+@pytest.mark.underscore_softmax
 @pytest.mark.skipif(not LOW_DTYPES, reason="half_to_float requires float16 or bfloat16")
 @pytest.mark.parametrize("dtype", LOW_DTYPES or [torch.float16])
 @pytest.mark.parametrize("neg_inf", [True, False])

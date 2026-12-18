@@ -21,7 +21,7 @@ from . import accuracy_utils as utils
 
 
 def _assert_mul_scalar(inp, scalar, dtype, caplog):
-    ref = torch.mul(utils.to_reference(inp, True), scalar)
+    ref = torch.mul(utils.to_reference(inp, dtype.is_floating_point), scalar)
     with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.mul_scalar)):
         res = flag_gems.mul_scalar(inp, scalar)
     assert f"{utils.gems_log_prefix(flag_gems.mul_scalar)} MUL_SCALAR" in caplog.text
@@ -34,7 +34,7 @@ def _assert_mul_scalar(inp, scalar, dtype, caplog):
 @pytest.mark.mul_scalar
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("scalar", utils.SCALARS)
-@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("dtype", utils.ALL_FLOAT_DTYPES)
 def test_mul_scalar_float(shape, scalar, dtype, caplog):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     _assert_mul_scalar(inp, scalar, dtype, caplog)
