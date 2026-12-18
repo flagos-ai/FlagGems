@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 import math
 from importlib.metadata import version
 
@@ -122,7 +123,7 @@ def sdp_flash_attn_forward_native(
 
     scale = softmax_scale if softmax_scale is not None else (1.0 / math.sqrt(D))
 
-    output, lse, rng_state, _, _ = torch.ops.aten._flash_attention_forward(
+    output, lse, rng_state, philox_offset, _ = torch.ops.aten._flash_attention_forward(
         Q_fa,
         K_fa,
         V_fa,
@@ -135,8 +136,11 @@ def sdp_flash_attn_forward_native(
         False,
         scale=scale,
     )
-    philox_seed = rng_state[0]
-    philox_offset = rng_state[1]
+    if flag_gems.vendor_name == "iluvatar" and rng_state.ndim == 0:
+        # CoreX returns the scalar seed and offset in separate slots.
+        philox_seed = rng_state
+    else:
+        philox_seed, philox_offset = rng_state[0], rng_state[1]
 
     out = output.transpose(1, 2).contiguous()
     return out, lse.float(), philox_seed, philox_offset
@@ -499,6 +503,81 @@ class FlashAttentionBackwardNativeFamilyBenchmark(_AttentionBackwardBenchmark):
         return None
 
 
+class _IxFlashBackwardBenchmark(FlashAttentionBackwardNativeFamilyBenchmark):
+    def get_input_iter(self, dtype):
+        # Each family node measures one input per dtype. The generator's
+        # temporary native setting is gone by the time _emit_result runs.
+        self._native_reason = None
+        for sample in super().get_input_iter(dtype):
+            self._native_reason = base.Config.native_baseline_skip_reason
+            yield sample
+
+    def _emit_result(self, dtype, metrics):
+        if not self._native_reason:
+            return super()._emit_result(dtype, metrics)
+        with pytest.MonkeyPatch.context() as local:
+            local.setattr(
+                base.Config, "native_baseline_skip_reason", self._native_reason
+            )
+            return super()._emit_result(dtype, metrics)
+
+
+if flag_gems.vendor_name == "iluvatar":
+    import triton
+    import triton.language as tl
+
+    from flag_gems.runtime.backend._iluvatar.ops.flash_attention_backward import (
+        _corex_flash_dropout,
+    )
+
+    @triton.jit
+    def _ix_local_dropout_mask(
+        seed, offset, dst, batch, sq, sk, heads: tl.constexpr, prob, inv_keep
+    ):
+        h = tl.program_id(0)
+        m = tl.program_id(1) * 32 + tl.arange(0, 32)
+        n = tl.program_id(2) * 32 + tl.arange(0, 32)
+        keep = _corex_flash_dropout(
+            seed, offset, batch, h, m, n, sk, heads, prob, inv_keep
+        )
+        tl.store(
+            dst + (h * sq + m[:, None]) * sk + n[None, :],
+            keep,
+            (m[:, None] < sq) & (n[None, :] < sk),
+        )
+
+
+def _ix_local_saved_state(q, k, v, q_lengths, k_lengths, left, right, dropout_p):
+    """Build unpadded local state on device when IxAttn rejects the window."""
+    seed = torch.tensor(12345, device=q.device, dtype=torch.int64)
+    offset = torch.zeros_like(seed)
+    heads, dim = q.shape[1:]
+    group = heads // k.shape[1]
+    outputs, stats = [], []
+    for b, (qb, kb, vb) in enumerate(
+        zip(q.split(q_lengths), k.split(k_lengths), v.split(k_lengths))
+    ):
+        sq, sk = qb.shape[0], kb.shape[0]
+        rows = torch.arange(sq, device=q.device)[:, None] + sk - sq
+        cols = torch.arange(sk, device=q.device)[None, :]
+        valid = (cols >= rows - left) & (cols <= rows + right)
+        keys = kb.transpose(0, 1).float().repeat_interleave(group, dim=0)
+        values = vb.transpose(0, 1).float().repeat_interleave(group, dim=0)
+        scores = (qb.transpose(0, 1).float() @ keys.transpose(1, 2)) * dim**-0.5
+        scores.masked_fill_(~valid, -torch.inf)
+        lse = torch.logsumexp(scores, dim=-1).masked_fill(~valid.any(-1), torch.inf)
+        probs = torch.exp(scores - lse.unsqueeze(-1))
+        if dropout_p:
+            mask = torch.empty_like(probs)
+            _ix_local_dropout_mask[(heads, triton.cdiv(sq, 32), triton.cdiv(sk, 32))](
+                seed, offset, mask, b, sq, sk, heads, dropout_p, 1.0 / (1.0 - dropout_p)
+            )
+            probs *= mask
+        outputs.append((probs @ values).transpose(0, 1).to(q.dtype))
+        stats.append(-lse * math.log2(math.e))
+    return torch.cat(outputs), torch.cat(stats, dim=1), seed, offset
+
+
 def flash_attention_backward_native_family_input_fn(config, dtype, device):
     layout, q_lengths, k_lengths, hq, hkv, dim, dropout_p, causal, left, right = config
     packed = layout == "varlen"
@@ -527,36 +606,60 @@ def flash_attention_backward_native_family_input_fn(config, dtype, device):
         kwargs["window_size_left"] = left
     if right is not None:
         kwargs["window_size_right"] = right
-    out, lse, rng_state, unused, _ = _flash_backward_saved_forward(
-        Q,
-        K,
-        V,
-        cu_q,
-        cu_k,
-        max(q_lengths),
-        max(k_lengths),
-        dropout_p,
-        causal,
-        False,
-        **kwargs,
-    )
-    yield (
-        dOut,
-        Q,
-        K,
-        V,
-        out,
-        lse,
-        cu_q,
-        cu_k,
-        max(q_lengths),
-        max(k_lengths),
-        dropout_p,
-        causal,
-        rng_state,
-        unused,
-        kwargs,
-    )
+    with pytest.MonkeyPatch.context() as local:
+        try:
+            out, lse, rng_state, unused, _ = _flash_backward_saved_forward(
+                Q,
+                K,
+                V,
+                cu_q,
+                cu_k,
+                max(q_lengths),
+                max(k_lengths),
+                dropout_p,
+                causal,
+                False,
+                **kwargs,
+            )
+        except RuntimeError as exc:
+            if not (
+                flag_gems.vendor_name == "iluvatar"
+                and packed
+                and not causal
+                and left is not None
+                and right is not None
+                and str(exc).startswith(
+                    "Ixattnbkd error,  when calling `ixAttnBkdFlashAttnForward("
+                )
+            ):
+                raise
+            torch_device_fn.synchronize()
+            local.setattr(base.Config, "skip_native", True)
+            reason = "IxAttn rejected unpadded local forward state"
+            local.setattr(base.Config, "native_baseline_skip_reason", reason)
+            logging.getLogger(__name__).warning(
+                "Native baseline N/A (%s): %s", dtype, reason
+            )
+            out, lse, rng_state, unused = _ix_local_saved_state(
+                Q, K, V, q_lengths, k_lengths, left, right, dropout_p
+            )
+        yield (
+            dOut,
+            Q,
+            K,
+            V,
+            out,
+            lse,
+            cu_q,
+            cu_k,
+            max(q_lengths),
+            max(k_lengths),
+            dropout_p,
+            causal,
+            rng_state,
+            unused,
+            kwargs,
+        )
 
 
 def _flash_family_param(family, index, case):
@@ -612,7 +715,12 @@ def test_perf_flash_attention_backward_native_families(family, case_index):
         and case_index == 1
     ):
         pytest.skip("CoreX 4.4 native unpadded FlashAttention rejects local windows")
-    bench = FlashAttentionBackwardNativeFamilyBenchmark(
+    benchmark_cls = (
+        _IxFlashBackwardBenchmark
+        if flag_gems.vendor_name == "iluvatar"
+        else FlashAttentionBackwardNativeFamilyBenchmark
+    )
+    bench = benchmark_cls(
         op_name="flash_attention_backward",
         input_fn=flash_attention_backward_native_family_input_fn,
         torch_op=torch.ops.aten._flash_attention_backward.default,

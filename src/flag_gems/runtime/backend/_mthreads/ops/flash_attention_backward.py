@@ -2478,17 +2478,16 @@ extern "C" __global__ void __launch_bounds__(640, 1) flashattn_bwd_ws_unsplit_ke
   int prev_stage_producer = 0;
   int prev_phase_producer = 0;
   int warprole = 0;
-  int producer_causal_offset = 0;
-  int producer_causal_q_local_start = 0;
-  int producer_causal_q_start = 0;
+  // The SDK route only accepts square sequences made of complete 128-key
+  // tiles. All three warp groups must start at the same diagonal query tile.
+  // Visit the shorter work items first for long causal sequences.
+  const int key_tile = seqlen_k >= 4096 ? int(gridDim.x) - 1 - int(blockIdx.x) : int(blockIdx.x);
+  const int diagonal = key_tile * 128;
   int stage_consumer1 = 0;
   int phase_consumer1 = 0;
   float dk_accum[64];
   float dq_accum[32];
   float dq_store_buffer[32];
-  int consumer1_causal_offset = 0;
-  int consumer1_causal_q_local_start = 0;
-  int consumer1_causal_q_start = 0;
   int local_q_start = 0;
   d128::Scalar dk_cast[64];
   int stage_consumer0 = 0;
@@ -2496,11 +2495,6 @@ extern "C" __global__ void __launch_bounds__(640, 1) flashattn_bwd_ws_unsplit_ke
   int prev_stage_consumer0 = 0;
   int prev_phase_consumer0 = 0;
   float dv_accum[64];
-  int consumer0_causal_offset = 0;
-  int consumer0_causal_q_local_start = 0;
-  int consumer0_causal_q_start = 0;
-  int consumer0_causal_q_local_mask_end = 0;
-  int consumer0_causal_q_mask_end = 0;
   d128::Scalar dv_cast[64];
   float lse_buffer[4];
   float delta_buffer[4];
@@ -2545,7 +2539,7 @@ extern "C" __global__ void __launch_bounds__(640, 1) flashattn_bwd_ws_unsplit_ke
   begin_seq_kv = (((int)blockIdx.z) * seqlen_k);
   end_seq_kv = (begin_seq_kv + seqlen_k);
   __syncthreads_lm();
-  if (((((int)blockIdx.x) * 128) + begin_seq_kv) < end_seq_kv) {
+  if (((key_tile * 128) + begin_seq_kv) < end_seq_kv) {
     if (512 <= ((int)threadIdx.x)) {
       stage_producer = 0;
       phase_producer = 0;
@@ -2554,40 +2548,31 @@ extern "C" __global__ void __launch_bounds__(640, 1) flashattn_bwd_ws_unsplit_ke
       warprole = ((((int)threadIdx.x) >> 5) - 16);
       if (((int)threadIdx.x) == 512) {
         __musa_async_add_trans(1, 32768);
-        d128::tma_load<d128::TmaGranularity::B32>(K_desc_0, 1, (&(((d128::Scalar*)K_shared)[0])), 0, kv_group, (((int)\
-blockIdx.x) * 128), ((int)blockIdx.z), 64, 1, 128, 1);
+        d128::tma_load<d128::TmaGranularity::B32>(K_desc_0, 1, (&(((d128::Scalar*)K_shared)[0])), 0, kv_group,\
+ diagonal, ((int)blockIdx.z), 64, 1, 128, 1);
         d128::tma_load<d128::TmaGranularity::B32>(K_desc_0, 1, (&(((d128::Scalar*)K_shared)[8192])), 64, kv_group,\
- (((int)blockIdx.x) * 128), ((int)blockIdx.z), 64, 1, 128, 1);
+ (key_tile * 128), ((int)blockIdx.z), 64, 1, 128, 1);
       }
       __musa_async_arrive(1);
       #pragma unroll
       for (int i = 0; i < 16; ++i) {
         d128::cp_async_gs_robust<16>((&(((d128::Scalar*)Kt_shared)[((((i * 1024) + ((((int)threadIdx.x) >> 4) * 128))\
  + (((((int)threadIdx.x) & 15) ^ (((i * 8) + (((int)threadIdx.x) >> 4)) & 15)) * 8)) - 4096)])), (&(K[(((((((int)\
-threadIdx.x) & 15) * 8) + (((int)blockIdx.z) * k_stride_b)) + (((((((int)blockIdx.x) * 128) + ((i >> 3) * 64))\
+threadIdx.x) & 15) * 8) + (((int)blockIdx.z) * k_stride_b)) + (((((key_tile * 128) + ((i >> 3) * 64))\
  + (((((int)threadIdx.x) & 127) >> 4) * 8)) + (i & 7)) * k_stride_s)) + (kv_group * k_stride_h))])), K_robust_desc_0);
       }
       #pragma unroll
       for (int i_1 = 0; i_1 < 16; ++i_1) {
         d128::cp_async_gs_robust<16>((&(((d128::Scalar*)Vt_shared)[((((i_1 * 1024) + ((((int)threadIdx.x) >> 4)\
  * 128)) + (((((int)threadIdx.x) & 15) ^ (((i_1 * 8) + (((int)threadIdx.x) >> 4)) & 15)) * 8)) - 4096)])),\
- (&(V[(((((((int)threadIdx.x) & 15) * 8) + (((int)blockIdx.z) * v_stride_b)) + (((((((int)blockIdx.x) * 128)\
+ (&(V[(((((((int)threadIdx.x) & 15) * 8) + (((int)blockIdx.z) * v_stride_b)) + (((((key_tile * 128)\
  + ((i_1 >> 3) * 64)) + (((((int)threadIdx.x) & 127) >> 4) * 8)) + (i_1 & 7)) * v_stride_s))\
  + (kv_group * v_stride_h))])), V_robust_desc_1);
       }
       d128::finish_robust_copies();
       __musa_async_arrive(2);
       __musa_async_arrive(3);
-      producer_causal_offset = (((end_seq_kv + begin_seq_q) - begin_seq_kv) - end_seq_q);
-      producer_causal_q_local_start = ((((int)blockIdx.x) * 128) - producer_causal_offset);
-      int condval;
-      if ((0 < producer_causal_q_local_start)) {
-        condval = producer_causal_q_local_start;
-      } else {
-        condval = 0;
-      }
-      producer_causal_q_local_start = condval;
-      producer_causal_q_start = (((producer_causal_q_local_start >> 6) * 64) + begin_seq_q);
+      const int producer_causal_q_start = begin_seq_q + diagonal;
       for (int _tmp = 0; _tmp < (((end_seq_q + 63) - producer_causal_q_start) >> 6); ++_tmp) {
         int q_start = ((_tmp * 64) + producer_causal_q_start);
         if (warprole == 0) {
@@ -2664,16 +2649,7 @@ Qb_shared)[4096])), 64, ((int)blockIdx.y), (q_start - begin_seq_q), ((int)blockI
         }
         phase_consumer1 = (phase_consumer1 ^ stage_consumer1);
         stage_consumer1 = (stage_consumer1 ^ 1);
-        consumer1_causal_offset = (((end_seq_kv + begin_seq_q) - begin_seq_kv) - end_seq_q);
-        consumer1_causal_q_local_start = ((((int)blockIdx.x) * 128) - consumer1_causal_offset);
-        int condval_1;
-        if ((0 < consumer1_causal_q_local_start)) {
-          condval_1 = consumer1_causal_q_local_start;
-        } else {
-          condval_1 = 0;
-        }
-        consumer1_causal_q_local_start = condval_1;
-        consumer1_causal_q_start = (((consumer1_causal_q_local_start >> 6) * 64) + begin_seq_q);
+        const int consumer1_causal_q_start = begin_seq_q + diagonal;
         int dq_loop_start = consumer1_causal_q_start;
         local_q_start = (dq_loop_start - begin_seq_q);
         for (int _tmp_1 = 0; _tmp_1 < (((end_seq_q - dq_loop_start) - 1) >> 6); ++_tmp_1) {
@@ -2717,13 +2693,13 @@ Qb_shared)[4096])), 64, ((int)blockIdx.y), (q_start - begin_seq_q), ((int)blockI
           ((d128::Packed4*)(&__1))[0] = d128::round_to_scalar4(((float4*)(&v_))[0]);
           *(d128::Vec4*)(dk_cast + (i_7 * 4)) = __1;
         }
-        if (end_seq_kv < (((((int)blockIdx.x) * 128) + begin_seq_kv) + 128)) {
+        if (end_seq_kv < (((key_tile * 128) + begin_seq_kv) + 128)) {
           #pragma unroll
           for (int i_8 = 0; i_8 < 64; ++i_8) {
-            if (((((((int)blockIdx.x) * 128) + ((i_8 >> 3) * 16)) + ((((int)threadIdx.x) & 127) >> 3)) + begin_seq_kv)\
+            if (((((key_tile * 128) + ((i_8 >> 3) * 16)) + ((((int)threadIdx.x) & 127) >> 3)) + begin_seq_kv)\
  < end_seq_kv) {
               dK[((((((((((int)threadIdx.x) >> 7) * 64) + ((i_8 & 7) * 8)) + (((int)blockIdx.z) * dk_stride_b))\
- + ((((((int)blockIdx.x) * 128) + ((i_8 >> 3) * 16)) + ((((int)threadIdx.x) & 127) >> 3)) * dk_stride_s)) + (((int)\
+ + ((((key_tile * 128) + ((i_8 >> 3) * 16)) + ((((int)threadIdx.x) & 127) >> 3)) * dk_stride_s)) + (((int)\
 blockIdx.y) * dk_stride_h)) + (((int)threadIdx.x) & 7)) - 128)] = dk_cast[i_8];
             }
           }
@@ -2731,7 +2707,7 @@ blockIdx.y) * dk_stride_h)) + (((int)threadIdx.x) & 7)) - 128)] = dk_cast[i_8];
           #pragma unroll
           for (int i_9 = 0; i_9 < 64; ++i_9) {
             dK[((((((((((int)threadIdx.x) >> 7) * 64) + ((i_9 & 7) * 8)) + (((int)blockIdx.z) * dk_stride_b))\
- + ((((((int)blockIdx.x) * 128) + ((i_9 >> 3) * 16)) + ((((int)threadIdx.x) & 127) >> 3)) * dk_stride_s)) + (((int)\
+ + ((((key_tile * 128) + ((i_9 >> 3) * 16)) + ((((int)threadIdx.x) & 127) >> 3)) * dk_stride_s)) + (((int)\
 blockIdx.y) * dk_stride_h)) + (((int)threadIdx.x) & 7)) - 128)] = dk_cast[i_9];
           }
         }
@@ -2750,32 +2726,7 @@ blockIdx.y) * dk_stride_h)) + (((int)threadIdx.x) & 7)) - 128)] = dk_cast[i_9];
           *(tl_f4*)(dv_accum + (i_10 * 4)) = (tl_f4{static_cast<float>(broadcast_var_1),\
  static_cast<float>(broadcast_var_1), static_cast<float>(broadcast_var_1), static_cast<float>(broadcast_var_1)});
         }
-        consumer0_causal_offset = (((end_seq_kv + begin_seq_q) - begin_seq_kv) - end_seq_q);
-        consumer0_causal_q_local_start = ((((int)blockIdx.x) * 128) - consumer0_causal_offset);
-        int condval_2;
-        if ((0 < consumer0_causal_q_local_start)) {
-          condval_2 = consumer0_causal_q_local_start;
-        } else {
-          condval_2 = 0;
-        }
-        consumer0_causal_q_local_start = condval_2;
-        consumer0_causal_q_start = (((consumer0_causal_q_local_start >> 6) * 64) + begin_seq_q);
-        consumer0_causal_q_local_mask_end = (((((int)blockIdx.x) * 128) + 128) - consumer0_causal_offset);
-        int condval_3;
-        if ((0 < consumer0_causal_q_local_mask_end)) {
-          condval_3 = consumer0_causal_q_local_mask_end;
-        } else {
-          condval_3 = 0;
-        }
-        consumer0_causal_q_local_mask_end = condval_3;
-        consumer0_causal_q_mask_end = ((((consumer0_causal_q_local_mask_end + 63) >> 6) * 64) + begin_seq_q);
-        int condval_4;
-        if ((consumer0_causal_q_mask_end < end_seq_q)) {
-          condval_4 = consumer0_causal_q_mask_end;
-        } else {
-          condval_4 = end_seq_q;
-        }
-        consumer0_causal_q_mask_end = condval_4;
+        const int consumer0_causal_q_start = begin_seq_q + diagonal;
         for (int _tmp_2 = 0; _tmp_2 < (((end_seq_q + 63) - consumer0_causal_q_start) >> 6); ++_tmp_2) {
           int q_start_1 = ((_tmp_2 * 64) + consumer0_causal_q_start);
           #pragma unroll
@@ -2787,40 +2738,18 @@ blockIdx.y) * dk_stride_h)) + (((int)threadIdx.x) & 7)) - 128)] = dk_cast[i_9];
             lse_buffer[i_11] = stats.x;
             delta_buffer[i_11] = stats.y;
           }
-          if (end_seq_kv < (((((int)blockIdx.x) * 128) + begin_seq_kv) + 128)) {
+          // Only the first two 64-query tiles intersect the diagonal.
+          // Each 128-thread squad owns a 64-column half of the K tile.
+          if (_tmp_2 < 2) {
             #pragma unroll
-            for (int i_14 = 0; i_14 < 32; ++i_14) {
-              float condval_6;
-              if (((((((((int)blockIdx.x) * 128) + ((((int)threadIdx.x) >> 7) * 64)) + ((((int)threadIdx.x) & 7) * 8))\
- + begin_seq_kv) + (i_14 & 7)) < end_seq_kv)) {
-                condval_6 = 0x0p+0f/*0.000000e+00*/;
-              } else {
-                condval_6 = -MUSART_INF_F;
-              }
-              accs_accum[i_14] = condval_6;
+            for (int i = 0; i < 32; ++i) {
+              const int row = _tmp_2 * 64 + (i >> 3) * 16 + ((int(threadIdx.x) & 127) >> 3);
+              const int col = (int(threadIdx.x) >> 7) * 64 + (int(threadIdx.x) & 7) * 8 + (i & 7);
+              accs_accum[i] = col <= row ? 0.0f : -MUSART_INF_F;
             }
           } else {
             #pragma unroll
-            for (int i_15 = 0; i_15 < 8; ++i_15) {
-              float broadcast_var_2 = 0x0p+0f/*0.000000e+00*/;
-              *(tl_f4*)(accs_accum + (i_15 * 4)) = (tl_f4{static_cast<float>(broadcast_var_2),\
- static_cast<float>(broadcast_var_2), static_cast<float>(broadcast_var_2), static_cast<float>(broadcast_var_2)});
-            }
-          }
-          if (q_start_1 < consumer0_causal_q_mask_end) {
-            #pragma unroll
-            for (int i_16 = 0; i_16 < 32; ++i_16) {
-              int q_idx = (((((i_16 >> 3) * 16) + ((((int)threadIdx.x) & 127) >> 3)) + q_start_1) - begin_seq_q);
-              bool valid = (((((((int)blockIdx.x) * 128) + ((((int)threadIdx.x) >> 7) * 64)) + ((((int)threadIdx.x)\
- & 7) * 8)) + (i_16 & 7)) <= (q_idx + consumer0_causal_offset));
-              float condval_7;
-              if (valid) {
-                condval_7 = accs_accum[i_16];
-              } else {
-                condval_7 = -MUSART_INF_F;
-              }
-              accs_accum[i_16] = condval_7;
-            }
+            for (int i = 0; i < 32; ++i) accs_accum[i] = 0.0f;
           }
           __musa_async_wait((stage_consumer0 + 4), phase_consumer0);
           d128::gemm<d128::Product::QK>((&(((d128::Scalar*)Pt_shared)[0])), (&(((d128::Scalar*)Kt_shared)[0])),\
@@ -2904,12 +2833,12 @@ blockIdx.y) * dk_stride_h)) + (((int)threadIdx.x) & 7)) - 128)] = dk_cast[i_9];
           ((d128::Packed4*)(&__4))[0] = d128::round_to_scalar4(((float4*)(&v__4))[0]);
           *(d128::Vec4*)(dv_cast + (i_28 * 4)) = __4;
         }
-        if (end_seq_kv < (((((int)blockIdx.x) * 128) + begin_seq_kv) + 128)) {
+        if (end_seq_kv < (((key_tile * 128) + begin_seq_kv) + 128)) {
           #pragma unroll
           for (int i_29 = 0; i_29 < 64; ++i_29) {
-            if ((((((((int)blockIdx.x) * 128) + ((((int)threadIdx.x) >> 7) * 64)) + ((i_29 >> 4) * 16)) + ((((int)\
+            if ((((((key_tile * 128) + ((((int)threadIdx.x) >> 7) * 64)) + ((i_29 >> 4) * 16)) + ((((int)\
 threadIdx.x) & 127) >> 3)) + begin_seq_kv) < end_seq_kv) {
-              dV[((((((i_29 & 15) * 8) + (((int)blockIdx.z) * dv_stride_b)) + (((((((int)blockIdx.x) * 128) + ((((int)\
+              dV[((((((i_29 & 15) * 8) + (((int)blockIdx.z) * dv_stride_b)) + (((((key_tile * 128) + ((((int)\
 threadIdx.x) >> 7) * 64)) + ((i_29 >> 4) * 16)) + ((((int)threadIdx.x) & 127) >> 3)) * dv_stride_s)) + (((int)\
 blockIdx.y) * dv_stride_h)) + (((int)threadIdx.x) & 7))] = dv_cast[i_29];
             }
@@ -2917,7 +2846,7 @@ blockIdx.y) * dv_stride_h)) + (((int)threadIdx.x) & 7))] = dv_cast[i_29];
         } else {
           #pragma unroll
           for (int i_30 = 0; i_30 < 64; ++i_30) {
-            dV[((((((i_30 & 15) * 8) + (((int)blockIdx.z) * dv_stride_b)) + (((((((int)blockIdx.x) * 128) + ((((int)\
+            dV[((((((i_30 & 15) * 8) + (((int)blockIdx.z) * dv_stride_b)) + (((((key_tile * 128) + ((((int)\
 threadIdx.x) >> 7) * 64)) + ((i_30 >> 4) * 16)) + ((((int)threadIdx.x) & 127) >> 3)) * dv_stride_s)) + (((int)\
 blockIdx.y) * dv_stride_h)) + (((int)threadIdx.x) & 7))] = dv_cast[i_30];
           }
