@@ -612,3 +612,14 @@ moe_load_balance_loss_mask:
     - [16384, 64, 4]
     - [32768, 128, 8]
   shape_desc: "T, N_e, K"
+
+# Same shapes as the generic benchmark/core_shapes.yaml entry.  The platform
+# file replaces, rather than extends, the generic config, so a missing entry
+# would silently fall back to consts.DEFAULT_SHAPES.
+narrow_copy_backward:
+  shapes:
+    - [5, 7]
+    - [64, 64]
+    - [1024, 1024]
+    - [4096, 4096]
+  shape_desc: "Frozen backward30 narrow input shape"
