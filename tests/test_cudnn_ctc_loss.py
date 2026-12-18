@@ -1,8 +1,10 @@
 from contextlib import contextmanager
+from importlib import import_module
 
 import pytest
 import torch
 import torch.nn.functional as F
+import triton
 
 import flag_gems
 
@@ -261,7 +263,7 @@ def test_cudnn_ctc_loss_empty_target():
             "aten::_cudnn_ctc_loss has no PrivateUse1 kernel on enflame GCU, "
             "so the native cuDNN reference cannot run here"
         )
-    if TO_CPU:
+    if TO_CPU and not _is_kl3():
         pytest.skip("_cudnn_ctc_loss is CUDA-only, cannot run in quick-cpu mode")
 
     device = flag_gems.device
@@ -279,36 +281,47 @@ def test_cudnn_ctc_loss_empty_target():
         log_probs, targets, input_lengths, target_lengths, 0, False, False
     )
 
-    # The reference is the native op: no other test in this file leaves a global
-    # registration behind (the dispatch test is scoped and tears its own down).
-    ref_loss, ref_grad = torch.ops.aten._cudnn_ctc_loss(
-        log_probs,
-        targets.to(device),
-        torch.tensor(input_lengths, dtype=torch.int32, device=device),
-        torch.tensor(target_lengths, dtype=torch.int32, device=device),
-        0,
-        False,
-        False,
-    )
+    # KL3 native CTC leaves the empty sample's gradient undefined.
+    # Check its entire seed below and the feasible sample against CPU CTC.
+    if _is_kl3():
+        valid_loss, valid_grad, _ = _reference(
+            log_probs[:, 1:].cpu(), targets, input_lengths[1:], target_lengths[1:]
+        )
+        utils.gems_assert_close(res_loss[1:], valid_loss, torch.float32)
+        utils.gems_assert_close(res_grad[:, 1:], valid_grad, torch.float32)
+    else:
+        # The reference is the native op: no other test in this file leaves a global
+        # registration behind (the dispatch test is scoped and tears its own down).
+        ref_loss, ref_grad = torch.ops.aten._cudnn_ctc_loss(
+            log_probs,
+            targets.to(device),
+            torch.tensor(input_lengths, dtype=torch.int32, device=device),
+            torch.tensor(target_lengths, dtype=torch.int32, device=device),
+            0,
+            False,
+            False,
+        )
 
+        utils.gems_assert_close(res_loss[1:], ref_loss[1:], torch.float32)
     assert res_loss[0].item() == 0.0
-    utils.gems_assert_close(res_loss[1:], ref_loss[1:], torch.float32)
     valid = input_lengths[0]
     # The empty-label gradient is the `exp(log_probs)` seed verbatim, not zeros.
-    utils.gems_assert_close(
-        res_grad[:valid, 0], log_probs[:valid, 0].exp(), torch.float32
-    )
-    # ...and it agrees with cuDNN on every column but the blank one.
-    utils.gems_assert_close(
-        res_grad[:valid, 0, 1:], ref_grad[:valid, 0, 1:], torch.float32
-    )
-    # Blank column: cuDNN's exact value here varies across versions, so only
-    # the difference from FlagGems is checked, not cuDNN's formula. This pins the
-    # split so the comparison above cannot silently start passing because the
-    # difference shrank.
-    assert (
-        res_grad[:valid, 0, 0] - ref_grad[:valid, 0, 0]
-    ).abs().max() > 1e-6, "blank column now matches cuDNN; collapse the split"
+    seed = log_probs[:valid, 0]
+    if TO_CPU:
+        seed = seed.cpu()
+    utils.gems_assert_close(res_grad[:valid, 0], seed.exp(), torch.float32)
+    if not _is_kl3():
+        # ...and it agrees with cuDNN on every column but the blank one.
+        utils.gems_assert_close(
+            res_grad[:valid, 0, 1:], ref_grad[:valid, 0, 1:], torch.float32
+        )
+        # Blank column: cuDNN's exact value here varies across versions, so only
+        # the difference from FlagGems is checked, not cuDNN's formula. This pins the
+        # split so the comparison above cannot silently start passing because the
+        # difference shrank.
+        assert (
+            res_grad[:valid, 0, 0] - ref_grad[:valid, 0, 0]
+        ).abs().max() > 1e-6, "blank column now matches cuDNN; collapse the split"
 
 
 @pytest.mark.cudnn_ctc_loss
@@ -692,7 +705,7 @@ def test_cudnn_ctc_loss_native_autograd_scales_by_batch(monkeypatch):
     indexing bug, so the weights here are non-uniform.
     """
 
-    if TO_CPU:
+    if TO_CPU and not _is_kl3():
         pytest.skip("_cudnn_ctc_loss is CUDA-only, cannot run in quick-cpu mode")
 
     device = flag_gems.device
@@ -704,17 +717,24 @@ def test_cudnn_ctc_loss_native_autograd_scales_by_batch(monkeypatch):
     target_lengths = [2, 1, 1]
     weights = [1.0, 0.0, -2.0]
 
-    ref_lp = log_probs.clone().requires_grad_(True)
-    # cuDNN requires the targets on the CPU.
-    ref_loss = torch.ops.aten._cudnn_ctc_loss(
-        ref_lp,
-        targets,
-        [t_steps] * batch,
-        target_lengths,
-        0,
-        True,
-        False,
-    )[0]
+    if _is_kl3():
+        # The KL3 native list overload cannot dispatch CPU targets.
+        ref_lp = log_probs.cpu().requires_grad_(True)
+        ref_loss = F.ctc_loss(
+            ref_lp, targets, [t_steps] * batch, target_lengths, reduction="none"
+        )
+    else:
+        ref_lp = log_probs.clone().requires_grad_(True)
+        # cuDNN requires the targets on the CPU.
+        ref_loss = torch.ops.aten._cudnn_ctc_loss(
+            ref_lp,
+            targets,
+            [t_steps] * batch,
+            target_lengths,
+            0,
+            True,
+            False,
+        )[0]
     ref_w = torch.tensor(weights, dtype=ref_lp.dtype, device=ref_lp.device)
     (ref_grad,) = torch.autograd.grad((ref_loss * ref_w).sum(), ref_lp)
 
@@ -747,7 +767,7 @@ def test_cudnn_ctc_loss_zero_infinity():
     cannot land silently.
     """
 
-    if TO_CPU:
+    if TO_CPU and not _is_kl3():
         pytest.skip("_cudnn_ctc_loss is CUDA-only, cannot run in quick-cpu mode")
 
     device = flag_gems.device
@@ -761,15 +781,22 @@ def test_cudnn_ctc_loss_zero_infinity():
     input_lengths = [2, 8]
     target_lengths = [3, 2]
 
-    ref = torch.ops.aten._cudnn_ctc_loss(
-        log_probs,
-        targets.to(device),
-        torch.tensor(input_lengths, dtype=torch.int32, device=device),
-        torch.tensor(target_lengths, dtype=torch.int32, device=device),
-        0,
-        True,
-        False,
-    )
+    if _is_kl3():
+        ref_loss, ref_grad = _kl3_alignment_reference(
+            log_probs, targets, input_lengths, target_lengths
+        )
+    else:
+        ref = torch.ops.aten._cudnn_ctc_loss(
+            log_probs,
+            targets.to(device),
+            torch.tensor(input_lengths, dtype=torch.int32, device=device),
+            torch.tensor(target_lengths, dtype=torch.int32, device=device),
+            0,
+            True,
+            False,
+        )
+
+        ref_loss = ref[0]
 
     for zero_infinity in (False, True):
         res_loss, res_grad = flag_gems.cudnn_ctc_loss(
@@ -785,7 +812,9 @@ def test_cudnn_ctc_loss_zero_infinity():
         assert res_loss[0].item() == 0.0
         assert res_grad[:, 0].count_nonzero().item() == 0
         assert not torch.isnan(res_grad).any()
-        utils.gems_assert_close(res_loss, ref[0], torch.float32)
+        utils.gems_assert_close(res_loss, ref_loss, torch.float32)
+        if _is_kl3():
+            utils.gems_assert_close(res_grad[:, 1], ref_grad[:, 1], torch.float32)
 
 
 @pytest.mark.cudnn_ctc_loss
@@ -811,7 +840,7 @@ def test_cudnn_ctc_loss_infeasible_alignment():
     still compared against cuDNN.
     """
 
-    if TO_CPU:
+    if TO_CPU and not _is_kl3():
         pytest.skip("_cudnn_ctc_loss is CUDA-only, cannot run in quick-cpu mode")
 
     device = flag_gems.device
@@ -827,11 +856,16 @@ def test_cudnn_ctc_loss_infeasible_alignment():
     ]
     for targets, input_lengths, target_lengths in cases:
         tgt = torch.tensor(targets, dtype=torch.int32)
-        inp_len = torch.tensor(input_lengths, dtype=torch.int32, device=device)
-        tgt_len = torch.tensor(target_lengths, dtype=torch.int32, device=device)
-        ref_loss, ref_grad = torch.ops.aten._cudnn_ctc_loss(
-            log_probs, tgt.to(device), inp_len, tgt_len, 0, True, False
-        )
+        if _is_kl3():
+            ref_loss, ref_grad = _kl3_alignment_reference(
+                log_probs, tgt, input_lengths, target_lengths
+            )
+        else:
+            inp_len = torch.tensor(input_lengths, dtype=torch.int32, device=device)
+            tgt_len = torch.tensor(target_lengths, dtype=torch.int32, device=device)
+            ref_loss, ref_grad = torch.ops.aten._cudnn_ctc_loss(
+                log_probs, tgt.to(device), inp_len, tgt_len, 0, True, False
+            )
 
         res_loss, res_grad = flag_gems.cudnn_ctc_loss(
             log_probs, tgt, input_lengths, target_lengths, 0, True, False
@@ -967,7 +1001,7 @@ def test_cudnn_ctc_loss_deterministic():
     labels to reproduce the race.
     """
 
-    if TO_CPU:
+    if TO_CPU and not _is_kl3():
         pytest.skip("_cudnn_ctc_loss is CUDA-only, cannot run in quick-cpu mode")
 
     device = flag_gems.device
@@ -994,7 +1028,143 @@ def test_cudnn_ctc_loss_deterministic():
         assert torch.equal(loss, first_loss)
         assert torch.equal(grad, first_grad)
 
-    # ...and it must still agree with the atomic path, not merely with itself.
-    atomic_loss, atomic_grad = run(False)
-    utils.gems_assert_close(first_loss, atomic_loss, torch.float32)
-    utils.gems_assert_close(first_grad, atomic_grad, torch.float32)
+    # The public Triton kernel uses register gathers unavailable on KL3.
+    if _is_kl3():
+        ref_loss, ref_grad, _ = _reference(
+            log_probs.cpu(), targets, input_lengths, target_lengths
+        )
+    else:
+        ref_loss, ref_grad = run(False)
+    utils.gems_assert_close(first_loss, ref_loss, torch.float32)
+    utils.gems_assert_close(first_grad, ref_grad, torch.float32)
+
+
+def _is_kl3():
+    return (
+        flag_gems.vendor_name == "kunlunxin"
+        and triton.runtime.driver.active.get_current_target().arch == 3
+    )
+
+
+@pytest.mark.cudnn_ctc_loss
+@pytest.mark.parametrize("tensor_lengths", [False, True])
+def test_cudnn_ctc_loss_kl3_registration(tensor_lengths, monkeypatch):
+    if not _is_kl3():
+        pytest.skip("KL3 dispatch regression")
+    # Keep the registration predicates intact. For one step, the posterior
+    # for the sole target is one, regardless of the input probabilities.
+    probs = torch.tensor([[[0.25, 0.75], [0.625, 0.375]]]).log()
+    x = probs.to(flag_gems.device)
+    labels = torch.ones(2, dtype=torch.int32)
+    lengths = [1, 1]
+    aten = torch.ops.aten._cudnn_ctc_loss
+    if tensor_lengths:
+        labels = labels.to(x.device)
+        lengths = torch.tensor(lengths, device=x.device, dtype=torch.int32)
+        aten = aten.Tensor
+    kl3 = import_module(flag_gems.cudnn_ctc_loss.__module__)
+    calls = []
+    real = kl3._run_ctc
+
+    def record(*args):
+        calls.append(True)
+        return real(*args)
+
+    monkeypatch.setattr(kl3, "_run_ctc", record)
+    with _registered_cudnn_ctc_loss():
+        assert {"_cudnn_ctc_loss", "_cudnn_ctc_loss.Tensor"} <= set(
+            flag_gems.all_registered_keys()
+        )
+        loss, grad = aten(x, labels, lengths, lengths, 0, False, False)
+    # The registrar records keys before attempting the actual installation.
+    # A native fallback would skip the Gems kernels.
+    assert calls == [True]
+    expected = probs.exp()
+    expected[:, :, 1] -= 1
+    torch.testing.assert_close(loss.cpu(), -probs[0, :, 1])
+    torch.testing.assert_close(grad.cpu(), expected)
+
+
+def _kl3_alignment_reference(log_probs, targets, input_lengths, target_lengths):
+    # Native KL3 returns infinity for impossible alignments. The raw
+    # FlagGems contract instead matches CPU CTC with zero_infinity enabled.
+    x = log_probs.detach().cpu().requires_grad_()
+    loss = F.ctc_loss(
+        x, targets, input_lengths, target_lengths, reduction="none", zero_infinity=True
+    )
+    return loss.detach(), torch.autograd.grad(loss.sum(), x)[0]
+
+
+@pytest.mark.cudnn_ctc_loss
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_cudnn_ctc_loss_kl3_repeated_labels(deterministic):
+    if not _is_kl3():
+        pytest.skip("KL3 state recurrence")
+    # Cross both a 64-state boundary and the final partial time tile.
+    probs = torch.randn(
+        73, 2, 6, generator=torch.Generator().manual_seed(0)
+    ).log_softmax(-1)
+    labels = torch.tensor([2] * 33 + [4, 4, 1], dtype=torch.int32)
+    lengths, sizes = [73, 9], [33, 3]
+    loss, grad = flag_gems.cudnn_ctc_loss(
+        probs.to(flag_gems.device), labels, lengths, sizes, 0, deterministic, False
+    )
+    ref_loss, ref_grad, _ = _reference(probs, labels, lengths, sizes)
+    utils.gems_assert_close(loss, ref_loss, torch.float32)
+    torch.testing.assert_close(grad.cpu(), ref_grad, rtol=1e-5, atol=2e-4)
+    assert not grad[9:, 1].cpu().count_nonzero()
+
+
+@pytest.mark.cudnn_ctc_loss
+@pytest.mark.parametrize("count", [0, 1])
+def test_cudnn_ctc_loss_kl3_empty_rows(count):
+    if not _is_kl3():
+        pytest.skip("KL3 empty rows")
+    # Inference tensors have no version counter for the host label cache.
+    with torch.inference_mode():
+        probs = torch.full((3, 3, 2), 0.5).log()
+        labels = torch.ones(count, dtype=torch.int32)
+        loss, grad = flag_gems.cudnn_ctc_loss(
+            probs.to(flag_gems.device), labels, [0, 0, 2], [0, count, 0]
+        )
+    middle = 0.0 if count else float("inf")
+    torch.testing.assert_close(loss.cpu(), torch.tensor([float("inf"), middle, 0.0]))
+    expected = torch.zeros_like(probs)
+    expected[:2, 2] = 0.5
+    torch.testing.assert_close(grad.cpu(), expected)
+
+
+@pytest.mark.cudnn_ctc_loss
+def test_cudnn_ctc_loss_kl3_target_views():
+    if not _is_kl3():
+        pytest.skip("KL3 label validation")
+    # The two views share their address, size and version, but only the
+    # strided view is valid for two classes.
+    labels = torch.tensor([1, 3, 1], dtype=torch.int32)
+    probs = torch.full((3, 1, 2), 0.5).log()
+    x = probs.to(flag_gems.device)
+    with pytest.raises(RuntimeError, match="range"):
+        flag_gems.cudnn_ctc_loss(x, labels[:2], [3], [2])
+    loss, grad = flag_gems.cudnn_ctc_loss(x, labels[::2], [3], [2])
+    ref_loss, ref_grad, _ = _reference(probs, labels[::2].contiguous(), [3], [2])
+    torch.testing.assert_close(loss.cpu(), ref_loss)
+    torch.testing.assert_close(grad.cpu(), ref_grad)
+
+
+@pytest.mark.cudnn_ctc_loss
+def test_cudnn_ctc_loss_kl3_transposed():
+    if not _is_kl3():
+        pytest.skip("KL3 strided log probabilities")
+    batch_major = torch.randn(
+        6, 17, 5, generator=torch.Generator().manual_seed(0)
+    ).log_softmax(-1)
+    x = batch_major.to(flag_gems.device).transpose(0, 1)
+    labels = torch.tensor([1, 2, 2, 3, 2, 1, 3, 1, 2] * 2, dtype=torch.int32)
+    lengths = [17, 16, 15, 14, 17, 16]
+    sizes = [4, 3, 2, 4, 3, 2]
+    loss, grad = flag_gems.cudnn_ctc_loss(x, labels, lengths, sizes)
+    ref_loss, ref_grad, _ = _reference(
+        batch_major.transpose(0, 1), labels, lengths, sizes
+    )
+    torch.testing.assert_close(loss.cpu(), ref_loss, rtol=1e-5, atol=1e-4)
+    torch.testing.assert_close(grad.cpu(), ref_grad, rtol=1e-5, atol=2e-4)
