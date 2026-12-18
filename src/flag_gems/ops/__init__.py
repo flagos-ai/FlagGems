@@ -924,6 +924,7 @@ from flag_gems.ops.eq_ import eq_, eq_scalar_
 from flag_gems.ops.erf import erf, erf_
 from flag_gems.ops.erf_backward import ErfFunction  # noqa: F401
 from flag_gems.ops.erf_backward import erf_backward
+from flag_gems.ops.erfc_backward import erfc_backward
 from flag_gems.ops.erfinv_ import erfinv, erfinv_
 from flag_gems.ops.erfinv_backward import ErfinvFunction  # noqa: F401
 from flag_gems.ops.erfinv_backward import erfinv_backward
@@ -2794,6 +2795,7 @@ __all__ = [
     "erf_backward",
     "erfc",
     "erfc_",
+    "erfc_backward",
     "ErfFunction",
     "erfinv",
     "erfinv_",
