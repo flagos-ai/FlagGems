@@ -19,6 +19,8 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
 # Per-tensor quantized max-pool operates on the integer representation of a
 # quantized tensor. The result is exact (no floating-point arithmetic), so the
 # tests compare integer representations with exact equality.
@@ -699,7 +701,23 @@ def test_quantized_max_pool3d_non_contiguous_input(layout):
             return q.permute(0, 1, 2, 4, 3)
         return q[:, :, :, :, ::2]
 
-    view_res, view_ref = as_layout(qx), as_layout(ref_inp)
+    if IS_KUNLUNXIN and layout == "channels_last_3d":
+        # The XPU runtime has no quantized ``contiguous(memory_format=)``
+        # kernel, so build the channels_last_3d input directly and fill it
+        # through its integer representation (a plain strided copy). The
+        # reference keeps the native path below.
+        view_res = torch._empty_affine_quantized(
+            tuple(qx.shape),
+            scale=float(qx.q_scale()),
+            zero_point=int(qx.q_zero_point()),
+            dtype=qx.dtype,
+            device=qx.device,
+            memory_format=torch.channels_last_3d,
+        )
+        view_res.int_repr().copy_(qx.int_repr())
+        view_ref = as_layout(ref_inp)
+    else:
+        view_res, view_ref = as_layout(qx), as_layout(ref_inp)
     args = _pool_args(2, 2, 0, 1, False)
 
     ref_out = torch.quantized_max_pool3d(view_ref, **args)
