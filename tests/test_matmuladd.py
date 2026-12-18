@@ -295,7 +295,9 @@ def test_matmuladd_bias_before_rounding():
     device = flag_gems.device
     a = torch.tensor([[1 + 2**-10]], dtype=torch.float16, device=device)
     bias = torch.tensor([-1 - 2**-9], dtype=torch.float16, device=device)
-    expected = torch.tensor([[2**-20]], dtype=torch.float16)
+    expected = utils.to_reference(
+        torch.tensor([[2**-20]], dtype=torch.float16, device=device)
+    )
     utils.gems_assert_equal(flag_gems.matmuladd(a, a, bias), expected)
 
 
@@ -316,10 +318,11 @@ def test_matmuladd_transposed_product_exact_bias():
     bias[0, 1] = float("inf")
     bias[0, 2] = -float("inf")
     bias[0, 3] = float("nan")
-    ref = a.cpu().double() @ b.cpu().double() + bias.cpu().double()
-    utils.gems_assert_equal(
-        flag_gems.matmuladd(a, b, bias), ref.to(dtype), equal_nan=True
-    )
+    ref_a = utils.to_reference(a, True)
+    ref_b = utils.to_reference(b, True)
+    ref_bias = utils.to_reference(bias, True)
+    ref = (ref_a @ ref_b + ref_bias).to(dtype)
+    utils.gems_assert_equal(flag_gems.matmuladd(a, b, bias), ref, equal_nan=True)
 
 
 @pytest.mark.matmuladd
@@ -352,7 +355,7 @@ def test_matmuladd_panel_rounding(m, n, k, transposed):
     bias[0] = float("inf")
     bias[1] = -float("inf")
     bias[2] = float("nan")
-    expected = bias.cpu().expand(m, n).clone()
+    expected = utils.to_reference(bias).expand(m, n).clone()
     expected[-1, -1] = 2**-20
     utils.gems_assert_equal(flag_gems.matmuladd(a, b, bias), expected, equal_nan=True)
 
@@ -383,7 +386,7 @@ def test_matmuladd_bias_after_cross_panel_cancellation(size, dtype, transposed):
     b[0, 0], b[-1, 0] = -32768, 32768
     b[0, 1], b[-1, 1] = 32768, -32768
     bias[:2] = 1
-    expected = bias.cpu()[None, :].expand(size, size)
+    expected = utils.to_reference(bias)[None, :].expand(size, size)
     utils.gems_assert_equal(flag_gems.matmuladd(a, b, bias), expected)
 
 
@@ -396,8 +399,10 @@ def test_matmuladd_empty_k_bias_zero_sign(dtype):
     mat1 = torch.empty((17, 0), dtype=dtype, device=device)
     mat2 = torch.empty((0, 3), dtype=dtype, device=device)
     bias = torch.tensor([-0.0, 0.0, 1.0], dtype=dtype, device=device)
-    actual = flag_gems.matmuladd(mat1, mat2, bias).cpu()
-    expected = torch.tensor([0.0, 0.0, 1.0], dtype=dtype).expand(17, 3)
+    actual = flag_gems.matmuladd(mat1, mat2, bias)
+    expected = utils.to_reference(
+        torch.tensor([0.0, 0.0, 1.0], dtype=dtype, device=device).expand(17, 3)
+    )
     utils.gems_assert_equal(actual, expected)
     utils.gems_assert_equal(torch.signbit(actual), torch.signbit(expected))
 

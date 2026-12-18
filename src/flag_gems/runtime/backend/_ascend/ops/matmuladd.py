@@ -750,10 +750,11 @@ def _launch_cube(args, cubes):
     sam, sak = a.stride()
     sbk, sbn = b.stride()
     args = (a, b, bias, out, m, n, k, sam, sak, sbk, sbn, scm, scn)
+    row_bias = scm == 0 and scn == 1
     bm, bn, bk = (16, 32, 64) if m <= 16 else (64, 64, 128)
     capacity = cubes
     reuse_b = False
-    if k == 1 and sbn == 1 and scm == 0 and scn == 1:
+    if k == 1 and sbn == 1 and row_bias:
         capacity = _device_cores(a.device)[1]
         # In one wave a small 2D panel amortizes the scalar loads. For
         # repeated waves partition by rows so each core keeps B resident.
@@ -761,16 +762,22 @@ def _launch_cube(args, cubes):
         reuse_b = m >= capacity * bm
         if not reuse_b:
             bn = min(bn, max(256, triton.next_power_of_2(n)))
-    elif m <= 16 and not column and k <= bk and triton.cdiv(n, 256) >= cubes:
+    elif (
+        row_bias and m <= 16 and not column and k <= bk and triton.cdiv(n, 256) >= cubes
+    ):
         bm, bn = 128, 128
     elif m > 16 and k <= 256:
-        if k > bk:
+        # A 2D strided bias epilogue materializes int64 offsets in UB,
+        # capping tile area to 8192 (fp16/bf16) or 4096 (fp32) elements.
+        if k > bk and (row_bias or itemsize == 2):
             bn, bk = 128, 256
         if column and k <= 128 and itemsize == 2:
             # The transposed product reads M along the contiguous axis.
             if m % 128 == 0 or triton.cdiv(m, 128) * triton.cdiv(n, 64) >= cubes:
                 bm = 128
-        elif not column and triton.cdiv(m, 64) * triton.cdiv(n, 64) > cubes:
+        elif (
+            row_bias and not column and triton.cdiv(m, 64) * triton.cdiv(n, 64) > cubes
+        ):
             bk = max(64, triton.next_power_of_2(k))
             if itemsize * bk * 256 <= 128 * 1024:
                 # Full K rows make square tiles cheaper at a partial N edge.
@@ -785,7 +792,7 @@ def _launch_cube(args, cubes):
         bk,
         column,
         k <= bk,
-        scm == 0 and scn == 1,
+        row_bias,
         reuse_b,
         num_stages=2,
     )
