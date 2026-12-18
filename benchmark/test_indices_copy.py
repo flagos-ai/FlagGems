@@ -15,7 +15,22 @@
 import pytest
 import torch
 
+import flag_gems
+
 from . import base, consts
+
+
+def _klx_gems_op(candidate):
+    """Route the timed candidate to the Gems kernel on kunlunxin only.
+
+    ``torch_op`` here is the equivalent baseline (``_indices()`` plus
+    ``clone``), not the target operator. Timing it under ``use_gems`` would
+    measure those auxiliary Gems kernels instead of ``indices_copy``, so pass
+    the Gems function explicitly on kunlunxin. Other vendors keep the upstream
+    dispatch path.
+    """
+    return candidate if flag_gems.vendor_name == "kunlunxin" else None
+
 
 # Sparse COO shapes for the indices_copy benchmark: (nnz, size). The op is a
 # flat copy of the (sparse_dim, nnz) index buffer, so nnz drives the workload;
@@ -85,6 +100,7 @@ def test_indices_copy():
         # Index copies are dtype-agnostic (int64 buffers); float32 only
         # drives the workload generator.
         dtypes=[torch.float32],
+        gems_op=_klx_gems_op(flag_gems.indices_copy),
     )
     bench.run()
 
