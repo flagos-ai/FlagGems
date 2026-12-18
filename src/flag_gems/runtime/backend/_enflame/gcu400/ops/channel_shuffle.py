@@ -149,7 +149,7 @@ class ChannelShuffleFunction(torch.autograd.Function):
 
 
 def channel_shuffle(input: torch.Tensor, groups: int) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME CHANNEL_SHUFFLE")
+    logger.debug("GEMS_ENFLAME_GCU400 CHANNEL_SHUFFLE")
     if torch.is_grad_enabled() and input.requires_grad:
         return ChannelShuffleFunction.apply(input, groups)
     return _channel_shuffle_permute(input, groups)

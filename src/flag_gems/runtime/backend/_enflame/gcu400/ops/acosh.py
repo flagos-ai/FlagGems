@@ -156,14 +156,14 @@ class AcoshFunction(torch.autograd.Function):
 
 
 def acosh(A):
-    logger.debug("GEMS_ENFLAME ACOSH")
+    logger.debug("GEMS_ENFLAME_GCU400 ACOSH")
     if torch.is_grad_enabled() and A.requires_grad and not A.is_complex():
         return AcoshFunction.apply(A)
     return _acosh_compute(A)
 
 
 def acosh_(A):
-    logger.debug("GEMS_ENFLAME ACOSH_")
+    logger.debug("GEMS_ENFLAME_GCU400 ACOSH_")
     # ATen rejects in-place acosh on integer/bool inputs (the float result
     # cannot be cast back into the output buffer), matching the generic op.
     if not A.dtype.is_floating_point:
