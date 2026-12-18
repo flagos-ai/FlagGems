@@ -20,9 +20,13 @@ one call that share a compute mode (float64 vs everything else) are fused into a
 single 2-D launch, so a list of N small tensors costs one launch instead of N.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _MAX_DIMS = 8
 _MAXT = 16
@@ -486,6 +490,7 @@ def _extract(args, kwargs):
 
 
 def foreach_erf(*args, **kwargs):
+    logger.debug("GEMS_METAX FOREACH_ERF")
     obj = _extract(args, kwargs)
     if isinstance(obj, torch.Tensor):
         return _apply([obj])

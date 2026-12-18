@@ -48,9 +48,13 @@ Ascend tuning notes (all measured with the level=core harness)
   4. *Drop the multiply for alpha == 1* (a constexpr flag): 4% at 2**30.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK_TINY = 512
 _BLOCK_SMALL = 2048
@@ -219,4 +223,5 @@ def run(A, B, *, alpha=1):
 # FlagGems entry points
 # --------------------------------------------------------------------------- #
 def subtract_(*args, **kwargs):
+    logger.debug("GEMS_ASCEND SUBTRACT_")
     return run(*args, **kwargs)

@@ -53,7 +53,7 @@ def masked_select_kernel(
 
 
 def masked_select(inp, mask):
-    logger.debug("GEMS_TSINGMICRO MASKED_SELECT")
+    logger.debug("GEMS_TSINGMICRO_TX81 MASKED_SELECT")
 
     inp_shape = tuple(inp.shape)
     mask_shape = tuple(mask.shape)

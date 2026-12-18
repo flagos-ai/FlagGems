@@ -219,14 +219,14 @@ class AsinFunction(torch.autograd.Function):
 
 
 def asin(A):
-    logger.debug("GEMS_ENFLAME ASIN")
+    logger.debug("GEMS_ENFLAME_GCU400 ASIN")
     if torch.is_grad_enabled() and A.requires_grad:
         return AsinFunction.apply(A)
     return _asin_dispatch(A)
 
 
 def asin_(x):
-    logger.debug("GEMS_ENFLAME ASIN_")
+    logger.debug("GEMS_ENFLAME_GCU400 ASIN_")
 
     if _flat_ready(x):
         if x.is_contiguous():
