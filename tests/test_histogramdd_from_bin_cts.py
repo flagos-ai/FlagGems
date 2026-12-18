@@ -616,7 +616,15 @@ def test_histogramdd_from_bin_cts_out_resize(dtype):
 def test_histogramdd_from_bin_cts_out_dtype_mismatch():
     """A dtype mismatch raises rather than being silently cast or re-bound."""
     inp = _make_input((64, 2), torch.float32, flag_gems.device)
-    out = torch.empty((3, 3), dtype=torch.float64, device=flag_gems.device)
+    if flag_gems.vendor_name == "kunlunxin":
+        # This backend silently materialises float64 storage as float32, so
+        # ``torch.empty(..., dtype=torch.float64, device=...)`` yields a float32
+        # tensor and no mismatch would exist to reject. Use a device-real dtype
+        # (float16) as the mismatched buffer instead; ATen rejects it the same
+        # way ("Expected out tensor to have dtype float, but got c10::Half").
+        out = torch.empty((3, 3), dtype=torch.float16, device=flag_gems.device)
+    else:
+        out = torch.empty((3, 3), dtype=torch.float64, device=flag_gems.device)
     with pytest.raises(RuntimeError, match="dtype"):
         flag_gems._histogramdd_from_bin_cts_out(
             inp, [3, 3], range=_range_for(2), out=out
