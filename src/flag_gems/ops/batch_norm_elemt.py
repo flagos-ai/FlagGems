@@ -52,6 +52,10 @@ def batch_norm_elemt_kernel(
     stride_n,
     stride_c,
     stride_hw,
+    stride_weight,
+    stride_bias,
+    stride_mean,
+    stride_invstd,
     BLOCK_HW: tl.constexpr,
 ):
     """Fused batch_norm_elemt kernel: output = (input - mean) * invstd * weight + bias
@@ -70,10 +74,10 @@ def batch_norm_elemt_kernel(
         c = pair % C
 
         # Load per-channel parameters in fp32 for numerical stability
-        mean_val = tl.load(mean_ptr + c).to(tl.float32)
-        invstd_val = tl.load(invstd_ptr + c).to(tl.float32)
-        weight_val = tl.load(weight_ptr + c).to(tl.float32)
-        bias_val = tl.load(bias_ptr + c).to(tl.float32)
+        mean_val = tl.load(mean_ptr + c * stride_mean).to(tl.float32)
+        invstd_val = tl.load(invstd_ptr + c * stride_invstd).to(tl.float32)
+        weight_val = tl.load(weight_ptr + c * stride_weight).to(tl.float32)
+        bias_val = tl.load(bias_ptr + c * stride_bias).to(tl.float32)
 
         base_offset = n * stride_n + c * stride_c
 
@@ -152,5 +156,9 @@ def batch_norm_elemt(input, weight, bias, mean, invstd, eps=0.0):
         stride_n,
         stride_c,
         stride_hw,
+        weight.stride(0),
+        bias.stride(0),
+        mean.stride(0),
+        invstd.stride(0),
     )
     return output.view(original_shape)

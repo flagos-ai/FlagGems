@@ -69,3 +69,18 @@ def test_conv_tbc_out(shape, dtype):
     if dtype == torch.bfloat16:
         reduce_dim = Cin * kW * 20
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=reduce_dim)
+
+
+@pytest.mark.conv_tbc_out
+def test_conv_tbc_out_strided():
+    x = torch.randn(4, 2, 4, device=flag_gems.device)
+    w = torch.randn(1, 4, 4, device=x.device)
+    b = torch.randn(4, device=x.device)
+    ref = torch.conv_tbc(
+        utils.to_reference(x), utils.to_reference(w), utils.to_reference(b)
+    )
+    base = torch.full((*x.shape[:-1], 8), -777.0, device=x.device)
+    out = base[..., ::2]
+    assert flag_gems.conv_tbc_out(x, w, b, out=out) is out
+    utils.gems_assert_close(out, ref, x.dtype)
+    assert (base[..., 1::2] == -777).all()

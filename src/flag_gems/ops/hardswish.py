@@ -56,6 +56,8 @@ def hardswish(x: torch.Tensor):
 def hardswish_out(x: torch.Tensor, out: torch.Tensor):
     logger.debug("GEMS HARDSWISH_OUT")
     assert x.numel() == out.numel()
+    if not out.is_contiguous():
+        return out.copy_(hardswish(x).view(out.shape))
     x_contig = x.contiguous()
     n_elements = out.numel()
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)

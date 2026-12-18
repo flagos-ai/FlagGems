@@ -120,6 +120,11 @@ UNROLL = 4
 
 def uniform_(self, from_=0.0, to=1.0, *, generator=None):
     logger.debug("GEMS UNIFORM_")
+    out = (
+        self
+        if self.is_contiguous()
+        else torch.empty_like(self, memory_format=torch.contiguous_format)
+    )
     N = volume(self.shape)
     grid_fn = lambda meta: (triton.cdiv(N, meta["BLOCK"] * UNROLL),)
 
@@ -128,7 +133,9 @@ def uniform_(self, from_=0.0, to=1.0, *, generator=None):
         increment, generator=generator
     )
     with torch_device_fn.device(self.device):
-        uniform_kernel[grid_fn](self, N, philox_seed, philox_offset, from_, to)
+        uniform_kernel[grid_fn](out, N, philox_seed, philox_offset, from_, to)
+    if out is not self:
+        self.copy_(out)
     return self
 
 
