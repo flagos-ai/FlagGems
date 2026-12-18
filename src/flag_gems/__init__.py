@@ -2822,7 +2822,7 @@ _FULL_CONFIG = (
     ),
     ("scalar_tensor", scalar_tensor),
     ("scatter.reduce", scatter),
-    ("scatter.src", scatter),
+    ("scatter.src", scatter, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("scatter_.reduce", scatter_),
     ("scatter_.src", scatter_),
     ("scatter_add", scatter_add),
