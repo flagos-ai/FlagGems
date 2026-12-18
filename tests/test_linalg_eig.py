@@ -38,6 +38,26 @@ def _reference_eigenvalues(inp):
     return torch.from_numpy(np.linalg.eigvals(inp.numpy()).astype(np.complex64))
 
 
+# The reconstruction invariant A @ V == V @ diag(w) needs complex matmul.
+# Kunlunxin's torch build implements neither complex 2-D mm (raises
+# "not supported type in common_matmul") nor complex bmm / diag (runs but
+# returns wrong values on device), so there the invariant is evaluated on the
+# CPU from the same complex64 outputs the kernel produced.  The eigenvalue
+# comparison is unaffected (gems_assert_close already compares on the CPU).
+_RECON_ON_CPU = flag_gems.vendor_name == "kunlunxin"
+
+
+def _reconstruction(lhs, eigenvalues, eigenvectors, diagonal):
+    """A @ V - V @ diag(w), computed where complex matmul is reliable."""
+    if _RECON_ON_CPU:
+        a_c = lhs.cpu().to(eigenvectors.dtype)
+        v_c = eigenvectors.cpu()
+        w_c = eigenvalues.cpu()
+        return a_c @ v_c - v_c @ diagonal(w_c)
+    a_c = lhs.to(eigenvectors.dtype)
+    return a_c @ eigenvectors - eigenvectors @ diagonal(eigenvalues)
+
+
 @pytest.mark.linalg_eig
 @pytest.mark.parametrize("shape", [(2, 2), (3, 3), (5, 5), (8, 8), (16, 16)])
 # linalg_eig computes a general (non-symmetric) eigendecomposition; the Triton
@@ -87,8 +107,7 @@ def test_linalg_eig(shape, dtype):
     )
 
     # reconstruction residual A @ V - V @ diag(w)
-    a_c = inp.to(res_v.dtype)
-    recon = a_c @ res_v - res_v @ torch.diag(res_w)
+    recon = _reconstruction(inp, res_w, res_v, torch.diag)
     assert torch.linalg.norm(recon).item() < 1e-2 * (shape[0] ** 0.5 + 1.0)
 
 
@@ -101,6 +120,5 @@ def test_linalg_eig_batched(batch, n, dtype):
 
     res_w, res_v = flag_gems.ops.linalg_eig(inp)
 
-    a_c = inp.to(res_v.dtype)
-    recon = a_c @ res_v - res_v @ torch.diag_embed(res_w)
+    recon = _reconstruction(inp, res_w, res_v, torch.diag_embed)
     assert torch.linalg.norm(recon).item() < 1e-2 * (batch * n) ** 0.5
