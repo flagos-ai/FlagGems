@@ -904,6 +904,13 @@ def linalg_eigh(A, UPLO="L", compute_v=True):
     """Eigen-decomposition of symmetric/Hermitian matrices on kunlunxin XPU."""
     logger.debug("GEMS_KUNLUNXIN LINALG_EIGH")
 
+    if isinstance(UPLO, str):
+        UPLO = UPLO.upper()
+    if UPLO not in ("L", "U"):
+        raise RuntimeError(
+            "Expected UPLO argument to be 'L' or 'U', but got " + str(UPLO)
+        )
+
     if A.ndim < 2 or A.shape[-1] != A.shape[-2]:
         raise ValueError(f"Input matrix must be square, got shape {A.shape}")
 

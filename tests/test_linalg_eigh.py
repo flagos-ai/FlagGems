@@ -522,6 +522,42 @@ def test_linalg_eigh_uplo_upper_complex(shape, dtype):
     _check_eigh_decomposition(_symmetrise(inp, "U"), res_out[0], res_out[1])
 
 
+@pytest.mark.linalg_eigh
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="UPLO case normalization and validation are checked on the kunlunxin path",
+)
+@pytest.mark.parametrize("shape", [(2, 2), (3, 3)], ids=["n2x2", "n3x3"])
+def test_linalg_eigh_uplo_case_insensitive(shape):
+    """Lowercase UPLO selects the same triangle as uppercase (ATen semantics)."""
+    inp = make_symmetric_matrix(
+        shape, torch.float32, flag_gems.device, symmetric_only=False
+    )
+    ref_inp = utils.to_reference(inp)
+    for uplo in ("L", "l", "U", "u"):
+        ref_out = torch.linalg.eigh(ref_inp, UPLO=uplo)
+        res_out = flag_gems.linalg_eigh(inp, UPLO=uplo)
+        utils.gems_assert_close(
+            res_out[0], ref_out[0], torch.float32, atol=EIG_EVAL_ATOL[torch.float32]
+        )
+        _check_eigh_decomposition(
+            _symmetrise(inp, uplo.upper()), res_out[0], res_out[1]
+        )
+
+
+@pytest.mark.linalg_eigh
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="UPLO validation is checked on the kunlunxin path",
+)
+@pytest.mark.parametrize("uplo", ["X", "", "LU"])
+def test_linalg_eigh_uplo_invalid_raises(uplo):
+    """Invalid UPLO values raise the same contract error as ATen."""
+    inp = make_symmetric_matrix((2, 2), torch.float32, flag_gems.device)
+    with pytest.raises(RuntimeError, match="Expected UPLO argument to be 'L' or 'U'"):
+        flag_gems.linalg_eigh(inp, UPLO=uplo)
+
+
 # ---------------------------------------------------------------------------
 # Global-memory round-robin path (n > 64 real, 2n > 128 complex): the large-n
 # Jacobi kernels. Verified by reconstruction + ascending order only; the
