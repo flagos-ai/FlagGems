@@ -316,6 +316,9 @@ from .index_put import index_put, index_put_
 from .index_reduce import index_reduce, index_reduce_, index_reduce_out
 from .index_select import index_select
 from .index_select_backward import index_select_backward
+from .infinitely_differentiable_gelu_backward import (
+    infinitely_differentiable_gelu_backward,
+)
 from .inner import inner
 from .int_mm import int_mm, int_mm_out
 from .inverse import inverse
@@ -897,6 +900,7 @@ __all__ = [
     "index_reduce_out",
     "index_select",
     "index_select_backward",
+    "infinitely_differentiable_gelu_backward",
     "inner",
     "int_mm",
     "int_mm_out",
