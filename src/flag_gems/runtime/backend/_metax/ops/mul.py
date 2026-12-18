@@ -114,7 +114,7 @@ def _broadcast_tiled(
     # Layout validation and launch parameters belong to the caller's backend.
     BLOCK_N: tl.constexpr = min(BLOCK_SIZE, TILE_COLS)
     BLOCK_M: tl.constexpr = max(1, BLOCK_SIZE // TILE_COLS)
-    COL_TILES: tl.constexpr = tl.cdiv(N, BLOCK_N)
+    COL_TILES: tl.constexpr = (N + BLOCK_N - 1) // BLOCK_N
     pid = tl.program_id(0)
     rows = (pid // COL_TILES) * BLOCK_M + tl.arange(0, BLOCK_M)
     cols = (pid % COL_TILES) * BLOCK_N + tl.arange(0, BLOCK_N)

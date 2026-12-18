@@ -64,11 +64,13 @@ def _fused_qk_rope_and_cache_kv_kernel(
     NUM_Q_HEADS: tl.constexpr = 16,
     NUM_KV_HEADS: tl.constexpr = 2,
     HEAD_DIM: tl.constexpr = 128,
+    CACHE_HEAD_STRIDE: tl.constexpr = 0,
 ):
     """Apply NeoX RoPE to Q/K, scatter K/V into paged cache, and optionally gather linear KV."""
     HALF_DIM: tl.constexpr = HEAD_DIM // 2
     Q_DIM: tl.constexpr = NUM_Q_HEADS * HEAD_DIM
     KV_DIM: tl.constexpr = NUM_KV_HEADS * HEAD_DIM
+    CACHE_HEAD_DIM: tl.constexpr = CACHE_HEAD_STRIDE if CACHE_HEAD_STRIDE else HEAD_DIM
     pid = tl.program_id(0).to(tl.int64)
     if SPLIT_TOKEN:
         # Small-M Decode fast path (M <= 64): 2 CTAs per token to double occupancy across CUs.
@@ -115,7 +117,7 @@ def _fused_qk_rope_and_cache_kv_kernel(
                 c_base = b_idx * tl.multiple_of(stride_cb, 16) + b_off * tl.multiple_of(
                     stride_cs, 16
                 )
-                c_off = c_base + h_kv * HEAD_DIM
+                c_off = c_base + h_kv * CACHE_HEAD_DIM
                 tl.store(k_cache_ptr + c_off + d_row, ok1)
                 tl.store(k_cache_ptr + c_off + HALF_DIM + d_row, ok2)
         else:
@@ -128,12 +130,14 @@ def _fused_qk_rope_and_cache_kv_kernel(
                 )
                 offs_v = tl.max_contiguous(tl.multiple_of(tl.arange(0, KV_DIM), 16), 16)
                 v_val = tl.load(v_ptr + t * tl.multiple_of(stride_vt, 16) + offs_v)
-                tl.store(v_cache_ptr + c_base + offs_v, v_val)
+                cache_offs_v = (offs_v // HEAD_DIM) * CACHE_HEAD_DIM + offs_v % HEAD_DIM
+                tl.store(v_cache_ptr + c_base + cache_offs_v, v_val)
         return
 
     # Single-launch prefix KV gather: extra CTAs (pid < n_prefix_pages) linearize cached
     # KV pages (BLOCK_SIZE * NUM_KV_HEADS * 128 elems/page) into k_contig/v_contig.
     if GATHER_CONTIG_KV:
+        tl.static_assert(CACHE_HEAD_DIM == HEAD_DIM)
         PAGE_ELEMS: tl.constexpr = BLOCK_SIZE * KV_DIM
         PAGE_CHUNKS: tl.constexpr = PAGE_ELEMS // 1024
         n_prefix_pages = (prefix_len + BLOCK_SIZE - 1) // BLOCK_SIZE
@@ -229,7 +233,7 @@ def _fused_qk_rope_and_cache_kv_kernel(
         c_base = b_idx * tl.multiple_of(stride_cb, 16) + b_off * tl.multiple_of(
             stride_cs, 16
         )
-        c_off = c_base + h_kv * HEAD_DIM
+        c_off = c_base + h_kv * CACHE_HEAD_DIM
         tl.store(k_cache_ptr + c_off + d_row, ok1)
         tl.store(k_cache_ptr + c_off + HALF_DIM + d_row, ok2)
 
@@ -238,7 +242,8 @@ def _fused_qk_rope_and_cache_kv_kernel(
             v_ptr + t * tl.multiple_of(stride_vt, 16) + offs_v,
             eviction_policy="evict_first",
         )
-        tl.store(v_cache_ptr + c_base + offs_v, v_val)
+        cache_offs_v = (offs_v // HEAD_DIM) * CACHE_HEAD_DIM + offs_v % HEAD_DIM
+        tl.store(v_cache_ptr + c_base + cache_offs_v, v_val)
 
         # Append current prefill chunk tokens directly after gathered prefix KV in linear buffer.
         if GATHER_CONTIG_KV:
@@ -287,6 +292,7 @@ def fused_qk_rope_and_cache_kv(
             BLOCK_SIZE=int(key_cache.shape[1]), BLOCK_H=block_h, WRITE_K_INPLACE=bool(write_k_inplace),
             GATHER_CONTIG_KV=False, SPLIT_TOKEN=split_tok,
             NUM_Q_HEADS=h_q, NUM_KV_HEADS=h_kv, HEAD_DIM=d_h,
+            CACHE_HEAD_STRIDE=key_cache.stride(2),
             num_warps=2 if h_kv <= 8 else 4,
         )
     return out
