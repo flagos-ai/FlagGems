@@ -36,6 +36,10 @@ def test_softplus(shape, dtype):
 
 
 @pytest.mark.softplus
+@pytest.mark.skipif(
+    flag_gems.softplus.__module__ != "flag_gems.ops.softplus",
+    reason="Regression targets the generic softplus implementation",
+)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_softplus_threshold_branch_overflow(dtype, caplog):
     # beta * x may overflow to +Inf for finite inputs when beta is huge.
