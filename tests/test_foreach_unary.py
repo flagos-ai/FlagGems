@@ -456,6 +456,85 @@ def test_accuracy_foreach_unary_inplace_writes_through_views(name):
     gems_assert_close(storage, ref_storage, storage.dtype)
 
 
+def _assert_trunc_special(got, want):
+    """Exact trunc result, including ``+-Inf``, NaN and the sign of zero.
+
+    NaN payload/sign is not part of the contract, so the sign-of-zero check
+    excludes NaN lanes; ``gems_assert_close(equal_nan=True)`` still requires NaN
+    to appear exactly where the reference has one.
+    """
+    got = got.detach().cpu().float()
+    want = want.detach().cpu().float()
+    gems_assert_close(got, want, got.dtype, equal_nan=True, atol=0)
+    not_nan = ~torch.isnan(want)
+    gems_assert_equal(torch.signbit(got)[not_nan], torch.signbit(want)[not_nan])
+
+
+@pytest.mark.foreach_trunc_
+def test_accuracy_foreach_unary_trunc_special_values_kunlunxin():
+    """trunc must preserve ``+-Inf``/NaN and the sign of ``-0.0``.
+
+    The generic bf16 body widens to fp32 and calls libdevice ``truncf``; on
+    Kunlunxin that mis-lowers a bf16-derived argument (``+Inf`` becomes
+    ``0x4eff0000`` = 2139095040.0, ``-Inf``/NaN become ``-2**31`` and ``-0.0``
+    loses its sign).  The vendor override must not inherit it, either on its
+    fused path (contiguous list) or on the any-layout bf16 path (a strided
+    view).  The defect is backend-specific, so the case is KLX-only and does not
+    add a platform assumption to the shared suite.
+    """
+    if not IS_KUNLUNXIN:
+        return
+    values = [
+        -3.7,
+        -0.5,
+        -0.0,
+        0.0,
+        0.5,
+        2.5,
+        1.5,
+        3.7,
+        -2.5,
+        float("inf"),
+        float("-inf"),
+        float("nan"),
+        2**23 + 1.5,
+        -(2**23) - 1.5,
+    ]
+    for dtype in FLOAT_DTYPES:
+        src = torch.tensor(values, dtype=torch.float32, device=flag_gems.device).to(
+            dtype
+        )
+        ref = to_reference(src.clone())
+        _torch_op("trunc", inplace=True)([ref])
+
+        inp = [src.clone()]
+        _gems_op("trunc", inplace=True)(inp)
+        _assert_trunc_special(inp[0], ref)
+
+    # A gappy bf16 view is not flat-addressable; the override must still use
+    # its corrected bf16 body (staging a dense copy and writing it back into
+    # the original storage without touching the gaps).
+    vals = torch.tensor(values, dtype=torch.float32, device=flag_gems.device).reshape(
+        len(values) // 2, 2
+    )
+    base = torch.zeros(
+        (len(values) // 2, 4), dtype=torch.bfloat16, device=flag_gems.device
+    )
+    base[:, ::2] = vals.to(torch.bfloat16)
+    src = base[:, ::2]
+    assert not src.is_contiguous()
+
+    ref_base = torch.zeros_like(base)
+    ref_base[:, ::2] = vals.to(torch.bfloat16)
+    ref = to_reference(ref_base[:, ::2])
+    _torch_op("trunc", inplace=True)([ref])
+
+    inp = [src]
+    _gems_op("trunc", inplace=True)(inp)
+    _assert_trunc_special(inp[0], ref)
+    assert inp[0].stride() == src.stride()
+
+
 @pytest.mark.foreach_unary
 def test_accuracy_foreach_unary_inplace_rejects_overlap():
     """``expand`` aliases one element many times; ATen refuses to write it."""
