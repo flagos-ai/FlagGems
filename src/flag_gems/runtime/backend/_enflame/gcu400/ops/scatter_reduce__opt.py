@@ -942,7 +942,7 @@ def scatter_reduce(
     _use_product_lock=False,
     _product_grid_limit=None,
 ):
-    logger.debug("GEMS_ENFLAME SCATTER_REDUCE")
+    logger.debug("GEMS_ENFLAME_GCU400 SCATTER_REDUCE")
     if _should_canonicalize_5d(inp, dim, index, src, reduce):
         return _fallback_scatter_reduce(
             inp,

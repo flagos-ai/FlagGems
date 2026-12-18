@@ -172,7 +172,7 @@ def _flat_path_ok(t):
 
 
 def hardsigmoid(x: torch.Tensor):
-    logger.debug("GEMS_ENFLAME HARDSIGMOID")
+    logger.debug("GEMS_ENFLAME_GCU400 HARDSIGMOID")
     if not _flat_path_ok(x):
         from flag_gems.ops.hardsigmoid import hardsigmoid as _public
 
@@ -183,7 +183,7 @@ def hardsigmoid(x: torch.Tensor):
 
 
 def hardsigmoid_out(x: torch.Tensor, out: torch.Tensor):
-    logger.debug("GEMS_ENFLAME HARDSIGMOID_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 HARDSIGMOID_OUT")
     assert x.numel() == out.numel()
     if not (_flat_path_ok(x) and _flat_path_ok(out)):
         from flag_gems.ops.hardsigmoid import hardsigmoid_out as _public

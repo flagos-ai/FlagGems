@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import gc
-import inspect
 import math
 import os
 import time
@@ -35,7 +34,6 @@ from flag_gems.testing.reference import (
 from flag_gems.utils import shape_utils
 
 from . import consts
-from .baseline import describe_call
 from .conftest import Config, emit_record_logger, update_case_list, update_result
 from .consts import (
     MAX_BACKWARD_ELEMENTS,
@@ -46,10 +44,13 @@ from .consts import (
     BenchmarkResult,
     OperationAttribute,
     check_metric_dependencies,
+    lookup_base_record_ex,
+    lookup_scaling_factor,
     model_shapes,
 )
 from .gemm_shapes import blas_cases, input_metadata
 from .reference import reference_failure
+from .utils import randn, randn_like
 
 torch_backend_device = flag_gems.runtime.torch_backend_device
 torch_device_fn = flag_gems.runtime.torch_device_fn
@@ -66,6 +67,31 @@ else:
         torch_backend_device.matmul.allow_tf32 = False
     except Exception:
         pass
+
+# Prefix benchmark/consts.py uses when a baseline row exists but was recorded as
+# deliberately out of scope ("native skips RoPE for padded rows", ...). Such a
+# shape is not a missing baseline -- it must be skipped, not failed.
+_UNSUPPORTED_ROW_PREFIX = "baseline row is marked unsupported:"
+
+
+def measure_calls(fn, *, warmup_calls=0, repeat_calls=1):
+    """Synchronized wall-time sample with explicit counts, without calibration.
+
+    This is a readiness measurement, not headline kernel timing. In particular,
+    zero warmup and one repeat invokes fn exactly once on every backend.
+    """
+    if type(warmup_calls) is not int or warmup_calls < 0:
+        raise ValueError("warmup_calls must be a nonnegative integer")
+    if type(repeat_calls) is not int or repeat_calls < 1:
+        raise ValueError("repeat_calls must be a positive integer")
+    for _ in range(warmup_calls):
+        fn()
+    torch_device_fn.synchronize()
+    start = time.perf_counter()
+    for _ in range(repeat_calls):
+        fn()
+    torch_device_fn.synchronize()
+    return (time.perf_counter() - start) * 1000 / repeat_calls
 
 
 def get_iter_count(fn):
@@ -106,6 +132,7 @@ class Benchmark:
     # host-side view/metadata ops). --kernel-check records an exempt entry
     # instead of failing; it never fabricates an invoked kernel.
     kernel_check_exempt = False
+    hygon_native_cache_flush = False
     DEFAULT_METRICS = consts.DEFAULT_METRICS
     DEFAULT_DTYPES = consts.FLOAT_DTYPES
     DEFAULT_SHAPES = consts.DEFAULT_SHAPES
@@ -161,6 +188,13 @@ class Benchmark:
         self.is_backward = is_backward
         self.is_inplace = is_inplace
         self._input_iter = None
+        # Baseline sub-entry for operators that merge several precisions.
+        self.base_variant = None
+        # Precision used when picking the hardware scaling factor for the
+        # "vs Base" column. None means "same as the benchmarked io dtype";
+        # ops whose kernels compute in another precision set this to that
+        # compute dtype.
+        self.scaling_dtype = None
 
         # Theoretical supported dtypes, metrics for the operation.
         # These are set by default.
@@ -363,7 +397,7 @@ class Benchmark:
         xs = None
         if self.is_backward:
             out = fn()
-            dout = torch.randn_like(out)
+            dout = randn_like(out)
             # fn = lambda: out.backward(dout, retain_graph=True)
             xs = list(filter(lambda x: torch.is_tensor(x) and x.requires_grad, args))
             fn = lambda: torch.autograd.grad(
@@ -632,6 +666,14 @@ class Benchmark:
         Config.executed_case_ids.update(executed)
         return results
 
+    def _cache_flush_exclusions(self):
+        if self.op_name == "zero_":
+            return []
+        if vendor_name == "hygon" and self.hygon_native_cache_flush:
+            # Hygon's native zero_ redispatches to fill_ during cache flushing.
+            return ["zero_", "fill_scalar_", "fill_tensor_"]
+        return ["zero_"]
+
     def _candidate_call(self):
         """Resolve the same callable and dispatch scope for candidate-only modes."""
         if getattr(Config, "ref_as_candidate", False):
@@ -649,9 +691,7 @@ class Benchmark:
         dispatch = (
             nullcontext()
             if override is not None or self.gems_op
-            else flag_gems.use_gems(
-                exclude=[] if self.op_name == "zero_" else ["zero_"]
-            )
+            else flag_gems.use_gems(exclude=self._cache_flush_exclusions())
         )
         return op, dispatch, override is not None
 
@@ -821,41 +861,6 @@ class Benchmark:
             executed.append(case.case_id)
         Config.executed_case_ids.update(executed)
         return executed
-
-    def _capture_external_baseline(self, args, kwargs):
-        """Capture reference inputs before timing can mutate them."""
-        base_data = getattr(Config, "base_data", None)
-        if base_data is None:
-            return None
-        call = describe_call(args, kwargs)
-        named_call = None
-        try:
-            bound = inspect.signature(self.torch_op).bind(*args, **kwargs)
-            bound.apply_defaults()
-            named_call = describe_call((), bound.arguments)["kwargs"]
-        except (TypeError, ValueError):
-            pass
-        return base_data, call, named_call
-
-    def _apply_external_baseline(self, metric, dtype, context):
-        """Share comparison semantics with benchmark suites using custom timers."""
-        if context is None:
-            return
-        base_data, call, named_call = context
-        try:
-            chip = torch_device_fn.get_device_name()
-        except (AttributeError, RuntimeError, TypeError):
-            chip = ""
-        base_data.apply(
-            metric,
-            self.op_name,
-            dtype,
-            call,
-            named_call,
-            vendor_name,
-            chip,
-            target_device=self.device,
-        )
 
     @staticmethod
     def _profile_invokes_kernel(fn):
@@ -1036,6 +1041,28 @@ class Benchmark:
                 break
         return executed
 
+    def _usable_latency(self, value, label, dtype):
+        """Return *value* if it is a real measurement, else None.
+
+        The Ascend profiler reports 0 when it collects no device-side kernel
+        time (``No profiling data on the device side``), and a wall clock can
+        round a sub-tick operator to 0 as well. Neither is a timing: dividing
+        by it raises ZeroDivisionError in the tflops metric and the
+        EPS-guarded speedup would report a bogus ratio. Such timings are
+        dropped so the dependent metrics stay unset and the benchmark run
+        completes normally.
+        """
+        if value is None:
+            return None
+        if math.isfinite(value) and value > 0.0:
+            return value
+        print(
+            f"\033[33mUNMEASURED\033[0m: Operator={self.op_name} dtype={dtype} "
+            f"{label}={value!r}; no usable timing was collected, dependent "
+            "metrics are left unset"
+        )
+        return None
+
     def _measure_input(self, input, case_id=None, dtype=None):
         metric = BenchmarkMetrics(case_id=case_id)
         # Attach profiling time-share metadata when --model-profile was
@@ -1050,11 +1077,15 @@ class Benchmark:
             args, kwargs = self.unpack_to_args_kwargs(input)
             metric.shape_detail = self.record_shapes(*args, **kwargs)
             metric.case_metadata = input_metadata(self.op_name, args)
-            baseline_context = self._capture_external_baseline(args, kwargs)
-            if "latency_base" in self.to_bench_metrics and not Config.skip_native:
+            if (
+                "latency_base" in self.to_bench_metrics
+                and not Config.skip_native
+                and self.torch_op is not None
+            ):
                 # A failing native baseline must not discard the candidate
-                # measurement: leave latency_base unset so speedup falls back
-                # to the external baseline comparison below. Queued accelerator
+                # measurement: leave latency_base unset so `speedup` stays N/A
+                # while the external baseline below fills `compared_speedup`.
+                # Queued accelerator
                 # work is drained first, because a device-side failure would
                 # otherwise be attributed to the candidate timing that follows.
                 try:
@@ -1092,24 +1123,117 @@ class Benchmark:
                             "Benchmark did not invoke the injected candidate"
                         )
                     metric.candidate_source = "override"
+            # A zero, negative or non-finite timing is not a measurement; see
+            # _usable_latency. Drop it before any ratio divides by it.
+            metric.latency = self._usable_latency(metric.latency, "latency", dtype)
+            metric.latency_base = self._usable_latency(
+                metric.latency_base, "latency_base", dtype
+            )
             if "speedup" in self.to_bench_metrics:
                 if metric.latency_base is not None and metric.latency is not None:
                     metric.speedup = (metric.latency_base + self.EPS) / (
                         metric.latency + self.EPS
                     )
 
-            self._apply_external_baseline(metric, dtype, baseline_context)
-
-            # `speedup` is the native on-machine gems-vs-torch ratio and stays
-            # None when no reference ran here; `compared_speedup` is the
-            # vs-baseline ratio. The two are never substituted for each other:
-            # choosing between them is the consumer's job (optest's
-            # _case_record), which needs an unambiguous native value to label
-            # provenance correctly. This only records which field is populated.
-            if metric.speedup is not None:
-                metric.speedup_source = "origin"
-            else:
-                metric.speedup_source = None
+            # Baseline priority (user rule, 2026-11-24): when the
+            # vendor's own package ships this interface, the on-machine
+            # vendor measurement IS the baseline -- no scaling factor,
+            # no NV row. Only when the vendor lacks the interface
+            # (or we are the reference chip ourselves) do we fall back
+            # to the collected NV baseline and its scaling factor.
+            # ``torch_op is None`` means "no vendor-native op here".
+            # FGV_BASELINE_SOURCE=nvidia forces the H100 ruler even on a
+            # vendor card: the vendor kernel may be runnable, but the number
+            # we want is the one measured against the H100 baseline / factor.
+            _force_nv_ruler = os.environ.get(
+                "FGV_BASELINE_SOURCE", ""
+            ).strip().lower() in (
+                "nvidia",
+                "nv",
+                "h100",
+            )
+            _vendor_baseline = (
+                not _force_nv_ruler
+                and metric.latency_base is not None
+                and metric.latency
+                and vendor_name != "nvidia"
+            )
+            if _vendor_baseline:
+                speedup = metric.latency_base / metric.latency
+                metric.compared_speedup = speedup
+                print(
+                    f"[vs Base] {self.op_name} "
+                    f"shape={metric.shape_detail} "
+                    f"base={metric.latency_base:.6f}ms "
+                    f"gems={metric.latency:.6f}ms "
+                    f"factor=1.0 vs_base={speedup:.3f} "
+                    f"source=vendor-native"
+                )
+            if not _vendor_baseline and Config.base_data is not None and metric.latency:
+                base_rec, miss_reason = lookup_base_record_ex(
+                    Config.base_data,
+                    self.op_name,
+                    dtype,
+                    metric.shape_detail,
+                    self.base_variant,
+                )
+                base_ms = base_rec.get("latency_ms") if base_rec else None
+                if base_ms is not None:
+                    # Both baseline (latency_ms) and metric.latency are in
+                    # ms, so the raw ratio is dimensionless. Divide by this
+                    # chip's scaling factor for the baseline's bottleneck
+                    # resource (bandwidth for mem, compute peak for tensor
+                    # points, using the precision the kernels actually run
+                    # in when the op overrides scaling_dtype) to normalize
+                    # away the hardware peak gap; missing factor -> raw
+                    # ratio.
+                    speedup = base_ms / metric.latency
+                    factor = lookup_scaling_factor(
+                        Config.base_data,
+                        vendor_name,
+                        base_rec.get("bottle_neck_unit"),
+                        self.scaling_dtype or dtype,
+                    )
+                    if factor:
+                        speedup /= factor
+                    metric.compared_speedup = speedup
+                    print(
+                        f"[vs Base] {self.op_name} shape={metric.shape_detail} "
+                        f"base={base_ms:.6f}ms gems={metric.latency:.6f}ms "
+                        f"factor={factor} vs_base={speedup:.3f} "
+                        f"source=nv-baseline"
+                    )
+                else:
+                    # No baseline match: record and print the precise
+                    # reason (op / shape / dtype missing) so it can be
+                    # aggregated later.
+                    metric.base_miss_reason = miss_reason
+                    print(f"[vs Base][MISS] {miss_reason}")
+                    # A baseline row explicitly marked unsupported is not
+                    # a missing baseline: the shape was measured on the
+                    # reference chip and deliberately excluded from
+                    # like-for-like comparison (e.g. the NV native skips
+                    # RoPE for padded rows, so it is not the same
+                    # operator). Skip scoring this shape instead of
+                    # failing the whole benchmark file -- same policy as
+                    # tools/run_tests.py, which reports such rows as
+                    # 'unsupported'.
+                    if miss_reason.startswith(_UNSUPPORTED_ROW_PREFIX):
+                        print(f"[vs Base][SKIP] {miss_reason}")
+                        metric.unsupported_reason = miss_reason
+                        return metric
+                    # Method A hard error: when there is no on-machine
+                    # reference (torch_op is None, i.e. the vendor has no
+                    # native implementation) AND the NV baseline has no
+                    # matching record, there is no usable baseline at all
+                    # -> fail this case instead of silently yielding a
+                    # speedup/compared_speedup that are both None.
+                    if self.torch_op is None:
+                        raise RuntimeError(
+                            f"no baseline available for '{self.op_name}'"
+                            f" (dtype={dtype}): vendor-native missing and"
+                            f" NV baseline unmatched ({miss_reason})"
+                        )
 
             if "gbps" in self.to_bench_metrics:
                 if metric.latency_base is not None:
@@ -1456,7 +1580,7 @@ class TexGluBackwardBenchmark(TexGluBenchmark):
             out_shape = list(shape)
             out_shape[-1] = out_shape[-1] // 2
 
-            grad_out = torch.randn(out_shape, dtype=dtype, device=self.device)
+            grad_out = randn(out_shape, dtype=dtype, device=self.device)
 
             yield grad_out, inp, None
 
@@ -1486,7 +1610,7 @@ class TexGluBackwardBenchmark(TexGluBenchmark):
         plan = case.builder_args[0]
         shape, grad_out_shape = plan.builder_args
         inp = generate_tensor_input(shape, case.dtype, self.device)
-        grad_out = torch.randn(grad_out_shape, dtype=case.dtype, device=self.device)
+        grad_out = randn(grad_out_shape, dtype=case.dtype, device=self.device)
         return grad_out, inp, plan.params["quantizer"]
 
     def get_tflops(self, op, *args, **kwargs):
@@ -1744,10 +1868,12 @@ class UnaryPointwiseBenchmark(Benchmark):
 
 
 class UnaryPointwiseOutBenchmark(UnaryPointwiseBenchmark):
+    output_dtype = None
+
     def get_input_iter(self, cur_dtype) -> Generator:
         for shape in self.shapes:
             inp = generate_tensor_input(shape, cur_dtype, self.device)
-            out = torch.empty_like(inp)
+            out = torch.empty_like(inp, dtype=self.output_dtype)
             yield inp, {"out": out}
 
     def supports_cases(self) -> bool:
@@ -1772,7 +1898,7 @@ class UnaryPointwiseOutBenchmark(UnaryPointwiseBenchmark):
     def build_inputs(self, case: BenchmarkCaseSpec):
         shape = case.builder_args[0].builder_args[0]
         inp = generate_tensor_input(shape, case.dtype, self.device)
-        out = torch.empty_like(inp)
+        out = torch.empty_like(inp, dtype=self.output_dtype)
         return inp, {"out": out}
 
 
@@ -1783,11 +1909,7 @@ class BoolUnaryPointwiseOutBenchmark(UnaryPointwiseOutBenchmark):
     output is allocated with torch.bool instead of the input dtype.
     """
 
-    def get_input_iter(self, cur_dtype) -> Generator:
-        for shape in self.shapes:
-            inp = generate_tensor_input(shape, cur_dtype, self.device)
-            out = torch.empty(inp.shape, dtype=torch.bool, device=self.device)
-            yield inp, {"out": out}
+    output_dtype = torch.bool
 
 
 class MarginRankingLossBenchmark(GenericBenchmark):
@@ -1836,7 +1958,7 @@ def generate_tensor_input(shape, dtype, device):
     elif dtype in consts.BOOL_DTYPES:
         return torch.randint(0, 2, size=shape, dtype=dtype, device="cpu").to(device)
     elif dtype in consts.COMPLEX_DTYPES:
-        return torch.randn(shape, dtype=dtype, device=device)
+        return randn(shape, dtype=dtype, device=device)
 
 
 def binary_input_fn(shape, cur_dtype, device):
