@@ -42,7 +42,7 @@ def test_reshape_as():
         input_fn=_reshape_as_input_fn,
         op_name="reshape_as",
         torch_op=torch.Tensor.reshape_as,
-        gems_op=flag_gems.ops.reshape_as,
+        gems_op=flag_gems.reshape_as,
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()
