@@ -108,11 +108,13 @@ def test_cummin_with_nan(shape, dtype, nan_ratio):
     ],
 )
 @pytest.mark.parametrize("dtype", [torch.float32, torch.int32, torch.bool])
-def test_cummin_empty(shape, dim, dtype):
+def test_cummin_empty(shape, dim, dtype, caplog):
     inp = torch.empty(shape, dtype=dtype, device=flag_gems.device)
     ref_out = torch.cummin(utils.to_reference(inp), dim=dim)
 
-    res_values, res_indices = flag_gems.cummin(inp, dim=dim)
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.cummin)):
+        res_values, res_indices = flag_gems.cummin(inp, dim=dim)
+    assert f"{utils.gems_log_prefix(flag_gems.cummin)} CUMMIN" in caplog.text
 
     assert res_values.shape == ref_out.values.shape
     assert res_values.dtype == inp.dtype
@@ -134,11 +136,13 @@ def test_cummin_empty(shape, dim, dtype):
         ((32, 17, 4), 1),
     ],
 )
-def test_cummin_bool(shape, dim):
+def test_cummin_bool(shape, dim, caplog):
     inp = torch.randint(0, 2, shape, device=flag_gems.device).bool()
     ref_out = torch.cummin(utils.to_reference(inp), dim=dim)
 
-    res_values, res_indices = flag_gems.cummin(inp, dim=dim)
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.cummin)):
+        res_values, res_indices = flag_gems.cummin(inp, dim=dim)
+    assert f"{utils.gems_log_prefix(flag_gems.cummin)} CUMMIN" in caplog.text
 
     assert res_values.dtype == torch.bool
     assert res_indices.dtype == torch.int64
