@@ -984,7 +984,13 @@ class Benchmark:
                 record["error"] = str(exc)
                 raise
             finally:
-                del args, kwargs
+                # ``fn`` closes over the input tensors; release it before the
+                # next case is built so large shapes do not accumulate memory.
+                try:
+                    del fn, args, kwargs
+                except NameError:
+                    pass
+                torch_device_fn.empty_cache()
             record["status"] = "passed"
             Config.executed_case_ids.add(case.case_id)
             executed.append(case.case_id)
@@ -1026,9 +1032,10 @@ class Benchmark:
             finally:
                 # release references to potentially large tensors
                 try:
-                    del args, kwargs
+                    del fn, args, kwargs, input_iter, input_data
                 except NameError:
                     pass
+                torch_device_fn.empty_cache()
             record["status"] = "passed"
             Config.available_case_ids.add(case_id)
             Config.executed_case_ids.add(case_id)
