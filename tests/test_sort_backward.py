@@ -68,7 +68,13 @@ def to_cpu(value):
     return value
 
 
-DTYPES = list(dict.fromkeys([*utils.FLOAT_DTYPES, torch.float64]))
+def sort_backward_dtypes():
+    if flag_gems.vendor_name == "ascend" and not utils.fp64_is_supported:
+        return utils.FLOAT_DTYPES
+    return list(dict.fromkeys([*utils.FLOAT_DTYPES, torch.float64]))
+
+
+DTYPES = sort_backward_dtypes()
 TOL = {
     torch.float16: (0.002, 0.0005),
     torch.bfloat16: (0.016, 0.003),
@@ -182,7 +188,7 @@ def test_registered_forward_backward(op):
         torch.testing.assert_close(a, b, rtol=3e-05, atol=2e-06)
 
 
-_test_sort_edges_DTYPES = list(dict.fromkeys([*utils.FLOAT_DTYPES, torch.float64]))
+_test_sort_edges_DTYPES = sort_backward_dtypes()
 
 
 def close(a, b, dtype):
@@ -244,7 +250,7 @@ def test_index_autograd(op, dtype, strided):
 
 
 _test_sort_prepared_OPS = ["sort"]
-_test_sort_prepared_DTYPES = list(dict.fromkeys([*utils.FLOAT_DTYPES, torch.float64]))
+_test_sort_prepared_DTYPES = sort_backward_dtypes()
 
 
 def _graph(op, dtype, variant):
