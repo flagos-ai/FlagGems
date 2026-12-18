@@ -87,47 +87,17 @@ def _pair(value, default):
 def _plan_tiles(cin_g, cg_g, kw):
     """Pick ``(BLOCK_N, BLOCK_K, BLOCK_KT)`` for the channel reduction.
 
-    The kernel walks the ``C_out/groups`` reduction in ``BLOCK_K``-sized
-    channel blocks and each block also spans the ``kw`` width taps, so the
-    per-stage tiles hold ``BLOCK_KT = next_pow2(kw * BLOCK_K)`` columns
-    (``tl.arange`` needs a power-of-two extent; the padding taps are masked).
-    Two device limits bound them:
-
-    * a Triton tensor may not exceed ``_MAX_TILE_NUMEL`` elements, so
-    ``BLOCK_KT * BLOCK_N <= 1M``.  The reviewer's 1024/1024/3x3 case used to
-    ask for ``4096 * 1024 = 4,194,304`` here and failed to compile.
-    * the per-stage tiles also bound the shared-memory footprint and, more
-    directly, the compile time of every tuned config, which is what the two
-    ``_MAX_TILE_*`` caps below enforce.
-
-    ``BLOCK_N`` is capped at ``_MAX_TILE_BLOCK_N`` and ``BLOCK_KT`` at
-    ``_MAX_TILE_BLOCK_KT`` independently of the channel count.  Covering all of
-    a huge ``C_in`` in one spatial tile, or the whole reduction in one MMA step,
-    is legal but compiles 12 tuned configs of that size (minutes on the first
-    call) and runs slower (see ``_MAX_TILE_BLOCK_KT``).  The caps trade a few
-    extra grid blocks -- whose stores are coalesced either way -- and a few loop
-    trips for a fast first call.  Every small and medium channel count is already
-    below both caps, so its tile, and therefore its tuned behaviour, is exactly
-    what the operator shipped with.
+    Each reduction tile packs width taps in blocks of ``BLOCK_K`` channels.
+    Prefer fitting the whole width by shrinking the channel block first.
+    At the minimum channel block, split wider kernels across multiple tiles.
     """
     block_n = min(_MAX_TILE_BLOCK_N, max(_MIN_TILE, triton.next_power_of_2(cin_g)))
+    max_kt = min(_MAX_TILE_BLOCK_KT, _MAX_TILE_NUMEL // block_n)
     block_k = max(_MIN_TILE, triton.next_power_of_2(cg_g))
-    while True:
-        block_kt = max(_MIN_TILE, triton.next_power_of_2(kw * block_k))
-        if block_kt <= _MAX_TILE_BLOCK_KT and block_kt * block_n <= _MAX_TILE_NUMEL:
-            return block_n, block_k, block_kt
-        if block_k > _MIN_TILE:
-            block_k //= 2
-        elif block_n > _MIN_TILE:
-            block_n //= 2
-        else:
-            # Both tiles are at the floor, so nothing legal is left: a kernel
-            # width wide enough to blow 1M elements on its own.  Fail loudly
-            # instead of spinning or silently truncating the reduction.
-            raise NotImplementedError(
-                "cudnn_convolution_transpose_backward: cannot fit kernel width "
-                f"{kw} into a Triton tile of at most {_MAX_TILE_NUMEL} elements"
-            )
+    while block_k > _MIN_TILE and kw * block_k > max_kt:
+        block_k //= 2
+    block_kt = min(max_kt, triton.next_power_of_2(kw * block_k))
+    return block_n, block_k, block_kt
 
 
 @triton.jit
@@ -188,31 +158,19 @@ def _conv_transpose2d_input_grad_kernel(
     )
     w_ci = ((pid_g * Cin_g + offs_n) * w_sci)[None, :]
 
-    # The KW width taps share the same C_out/groups contraction, so they are
-    # folded into a single MMA whose K axis is (b, k).  That raises MMA K from
-    # Cg to KW*Cg and cuts the dependent load->dot rounds from KH*KW to KH,
-    # which matters because these shapes are latency bound.
-    #
-    # BLOCK_K only covers Cg_g channels and BLOCK_KT = KW*BLOCK_K taps, so the
-    # channel reduction is walked in `kblk`-sized steps.  With the whole
-    # reduction inside one tile the loop runs once, exactly as before; for very
-    # wide channel counts it is what keeps every tile inside Triton's element
-    # limit and the device shared-memory budget instead of failing to compile.
+    # Each dot packs (width tap, channel) pairs along the reduction axis.
+    # When the full width fits, NUM_WBLK is one and only channels are tiled.
+    BLOCK_W: tl.constexpr = BLOCK_KT // BLOCK_K
+    NUM_WBLK: tl.constexpr = (KW + BLOCK_W - 1) // BLOCK_W
     kt = tl.arange(0, BLOCK_KT)
     b_idx = kt // BLOCK_K
     k_idx = kt % BLOCK_K
-    b_valid = b_idx < KW
-
-    go_w = (b_idx * dil_w * go_sw)[None, :]
-    w_tap = (b_idx * w_sw)[:, None]
-    wo = wi[:, None] * stride_w - pad_w + b_idx[None, :] * dil_w
-    w_ok_base = b_valid[None, :] & (wo >= 0) & (wo < Wgo)
 
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
 
     # When one tile already spans the whole reduction this is a single trip and
     # the compiler unrolls it, which is what the small-channel shapes have
-    # always run.  A wide channel count needs many trips (up to C_in/16 steps),
+    # always run.  Wide kernels or high channel counts need many trips,
     # and a *static* range there would unroll into hundreds of dot ops and take
     # minutes to compile.
     #
@@ -222,13 +180,17 @@ def _conv_transpose2d_input_grad_kernel(
     # shared-memory footprint past the limit.  One stage is what the
     # single-trip shapes already get, and the loop's loads are independent per
     # step so the dot still overlaps across the ``KH`` taps.
-    for kblk in tl.range(NUM_KBLK, num_stages=1):
-        k_off = kblk * BLOCK_K + k_idx
-        kt_valid = b_valid & (k_off < Cg_g)
+    for tile in tl.range(NUM_KBLK * NUM_WBLK, num_stages=1):
+        b_off = (tile % NUM_WBLK) * BLOCK_W + b_idx
+        k_off = (tile // NUM_WBLK) * BLOCK_K + k_idx
+        kt_valid = (b_off < KW) & (k_off < Cg_g)
 
+        go_w = (b_off * dil_w * go_sw)[None, :]
+        w_tap = (b_off * w_sw)[:, None]
+        wo = wi[:, None] * stride_w - pad_w + b_off[None, :] * dil_w
+        w_ok = kt_valid[None, :] & (wo >= 0) & (wo < Wgo)
         go_c = ((pid_g * Cg_g + k_off) * go_sc)[None, :]
         w_k = (k_off * w_scj)[:, None]
-        w_ok = w_ok_base & kt_valid[None, :]
 
         for a in tl.static_range(KH):
             ho = hi * stride_h - pad_h + a * dil_h
