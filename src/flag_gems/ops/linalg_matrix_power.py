@@ -2531,6 +2531,11 @@ def linalg_matrix_power(
             f"got {A.device}"
         )
 
+    # Every kernel below indexes A with dense linear offsets
+    # (a_base + m * M + n), so a strided view (e.g. a column-sliced square
+    # matrix) must be made contiguous first.
+    A = A.contiguous()
+
     # ---- negative n ----
     upcast = False
     if n < 0:

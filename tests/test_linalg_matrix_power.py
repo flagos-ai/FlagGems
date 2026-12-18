@@ -235,3 +235,20 @@ def test_invalid_shape_rejected(shape):
     )
     with pytest.raises(RuntimeError):
         torch.ops.aten.linalg_matrix_power(A, 2)
+
+
+@pytest.mark.linalg_matrix_power
+@pytest.mark.parametrize("n", [0, 1, 2, 3])
+@pytest.mark.parametrize("dtype", DTYPES_ALL)
+def test_linalg_matrix_power_strided_input(n, dtype):
+    raw = torch.randn((4, 8), dtype=dtype, device=flag_gems.device)
+    # Values in the skipped columns must not leak into the result.
+    raw[:, 1::2] = 1e5
+    A = raw[:, ::2]
+    assert not A.is_contiguous()
+
+    ref_A = utils.to_reference(A, False)
+    ref_out = torch.linalg.matrix_power(ref_A, n)
+    res_out = flag_gems.linalg_matrix_power(A, n)
+
+    utils.gems_assert_close(res_out, ref_out, dtype)
