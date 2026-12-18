@@ -177,7 +177,17 @@ def _asinh_ad_flat(
     x = tl.load(X + strided_offset(i, SH, ST), i < N, other=0)
     value = x if x.dtype == tl.float64 else x.to(tl.float32)
     if OP == "power":
-        result = tl_extra_shim.pow(value, C)
+        # Higher derivatives use only integer powers 0..3. Ascend has no
+        # pow(float32, int32) overload.
+        tl.static_assert(C >= 0 and C <= 3)
+        if C == 0:
+            result = tl.full((B,), 1.0, value.dtype)
+        elif C == 1:
+            result = value
+        elif C == 2:
+            result = value * value
+        else:
+            result = value * value * value
     elif OP == "add":
         result = value + C
     elif OP == "scale":
