@@ -214,12 +214,22 @@ def gather(inp, dim, index, out=None, sparse_grad=False):
             f"self and index must have the same number of dimensions, "
             f"got self.ndim = {inp.ndim} and index.ndim = {index.ndim}"
         )
-    if out is None:
-        out = torch.empty_like(index, dtype=inp.dtype, device=inp.device)
     dim_stride = inp.stride(dim)
     inp_dim_size = inp.size(dim)
-    inp_strided = restride_dim(inp, dim, index.shape)
+    if out is None:
+        out = torch.empty(index.shape, dtype=inp.dtype, device=inp.device)
+    else:
+        if out.dtype != inp.dtype:
+            raise RuntimeError(
+                f"Expected out tensor to have dtype {inp.dtype}, "
+                f"but got {out.dtype} instead"
+            )
+        if out.shape != index.shape:
+            out.resize_(index.shape)
     N = index.numel()
+    if N == 0:
+        return out
+    inp_strided = restride_dim(inp, dim, index.shape)
     _gather_func(inp_strided, dim, index, out, dim_stride, inp_dim_size, N)
     return out
 
@@ -227,4 +237,6 @@ def gather(inp, dim, index, out=None, sparse_grad=False):
 def gather_backward(grad, self, dim, index, sparse_grad):
     logger.debug("GEMS GATHER_BACKWARD")
     result = grad.new_zeros(self.shape)
+    if index.numel() == 0:
+        return result
     return scatter_(result, dim, index, grad, reduce="add")
