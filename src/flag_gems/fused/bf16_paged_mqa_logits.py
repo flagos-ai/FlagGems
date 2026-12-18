@@ -216,6 +216,10 @@ def bf16_paged_mqa_logits(
     # block_size=64 hardcoded for both specializations
     num_kv_blocks = (max_context_len + 63) >> 6
     grid = (total_tokens, num_kv_blocks)
+    # The kernels read block_table as block_table_ptr + b_idx * stride_bt +
+    # blk_idx (unit column stride), so a column-sliced page table such as
+    # bt_raw[:, ::2] must be made contiguous first.
+    block_table = block_table.contiguous()
     stride_bt = block_table.stride(0)
 
     # H=32 specialization: num_warps=4 for smaller head count
