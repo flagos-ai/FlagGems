@@ -24,9 +24,16 @@ def test_max_unpool3d(shape, dtype):
     pool = torch.nn.MaxPool3d(kernel_size=2, stride=2, return_indices=True)
     output, indices = pool(input)
 
-    ref_input = utils.to_reference(input)
-    ref_pool = torch.nn.MaxPool3d(kernel_size=2, stride=2, return_indices=True)
-    ref_output, ref_indices = ref_pool(ref_input)
+    if flag_gems.vendor_name == "ascend":
+        # Keep the exact pooling decisions on ties. CPU unpool requires Long
+        # indices, and aclnnMaxUnpool3d does not accept BF16 on 910B.
+        if utils.TO_CPU or dtype == torch.bfloat16:
+            ref_output, ref_indices = output.cpu().double(), indices.cpu().long()
+        else:
+            ref_output, ref_indices = output, indices
+    else:
+        ref_input = utils.to_reference(input)
+        ref_output, ref_indices = pool(ref_input)
 
     # Use flag_gems.max_unpool3d directly with output_size
     ref_out = torch.nn.functional.max_unpool3d(
@@ -75,7 +82,10 @@ def test_max_unpool3d_backward(shape, kernel_size, stride, padding, dtype):
         return_indices=True,
     )
     pooled_ref, indices = pool(input)
-    assert indices.dtype == torch.int64
+    if flag_gems.vendor_name == "ascend":
+        assert indices.dtype in (torch.int32, torch.int64)
+    else:
+        assert indices.dtype == torch.int64
     assert not indices.requires_grad
 
     # Independent pooled input: the gradient under test is the one of
@@ -83,9 +93,14 @@ def test_max_unpool3d_backward(shape, kernel_size, stride, padding, dtype):
     pooled = torch.randn_like(pooled_ref).requires_grad_(True)
     grad_out = torch.randn(shape, dtype=dtype, device=flag_gems.device)
 
-    ref_pooled = utils.to_reference(pooled.detach(), True).requires_grad_(True)
-    ref_indices = utils.to_reference(indices)
-    ref_grad_out = utils.to_reference(grad_out, True)
+    if flag_gems.vendor_name == "ascend":
+        ref_pooled = pooled.detach().cpu().double().requires_grad_(True)
+        ref_indices = indices.cpu().long()
+        ref_grad_out = grad_out.cpu().double()
+    else:
+        ref_pooled = utils.to_reference(pooled.detach(), True).requires_grad_(True)
+        ref_indices = utils.to_reference(indices)
+        ref_grad_out = utils.to_reference(grad_out, True)
 
     ref_out = torch.nn.functional.max_unpool3d(
         ref_pooled,
@@ -118,3 +133,19 @@ def test_max_unpool3d_backward(shape, kernel_size, stride, padding, dtype):
     # the same public ABI the KernelGen seed and catalog use.
     direct_grad = flag_gems.max_unpool3d_backward(grad_out, indices)
     utils.gems_assert_close(direct_grad, ref_grad, dtype)
+
+
+@pytest.mark.max_unpool3d
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend index dtypes")
+@pytest.mark.parametrize("dtype", [torch.int16, torch.bfloat16])
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+def test_max_unpool3d_ascend(dtype, index_dtype):
+    values = torch.tensor([-32768, -1, 0, 32767], dtype=dtype).reshape(1, 1, 1, 2, 2)
+    indices = torch.tensor([0, 3, 12, 15]).reshape_as(values)
+    kernel = (1, 2, 2)
+    expected = torch.nn.functional.max_unpool3d(values.double(), indices, kernel).to(
+        dtype
+    )
+    x = values.to(flag_gems.device)
+    idx = indices.to(device=flag_gems.device, dtype=index_dtype)
+    utils.gems_assert_equal(flag_gems.max_unpool3d(x, idx, kernel), expected)
