@@ -29,3 +29,25 @@ def test_argmax():
         op_name="argmax", torch_op=torch.argmax, dtypes=consts.FLOAT_DTYPES
     )
     bench.run()
+
+
+class WideLastDimArgmaxBenchmark(base.UnaryReductionBenchmark):
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [
+            (rows, width)
+            for rows in (1, 4, 16, 32)
+            for width in (128000, 131072, 151936, 262144)
+        ]
+
+
+@pytest.mark.argmax
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "metax" or "C588" not in torch.cuda.get_device_name(),
+    reason="MetaX C588 wide argmax backend",
+)
+def test_argmax_wide_last_dim():
+    WideLastDimArgmaxBenchmark(
+        op_name="argmax",
+        torch_op=torch.argmax,
+        dtypes=[torch.float16, torch.bfloat16, torch.float32],
+    ).run()

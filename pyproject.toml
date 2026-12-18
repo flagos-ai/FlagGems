@@ -65,7 +65,8 @@ classifiers = [
 ]
 
 dependencies = [
-    "packaging>=26.0",
+    # NGC images include DALI, which requires packaging<=25.0.
+    "packaging>=25.0",
     "PyYAML==6.0.1",
     "sqlalchemy>=1.4.31,<2.1",
     # python 3.10 requires numpy < 2, while upper layer requires numpy>2 ..
