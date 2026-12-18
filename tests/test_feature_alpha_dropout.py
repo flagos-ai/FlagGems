@@ -96,11 +96,16 @@ def test_feature_alpha_dropout_p_one_special_values():
     utils.gems_assert_equal(output, reference, equal_nan=True)
     # CPU and CUDA can produce NaNs with different sign bits for inf * 0. NaN
     # sign is not part of the operator contract, but signed zero still is.
-    output_not_nan = ~torch.isnan(output)
-    reference_not_nan = ~torch.isnan(reference)
+    # Compare the sign bits on CPU: Ascend's torch.signbit reports negative
+    # zero as sign-bit False (measured: signbit(-0.0) == False on NPU), which
+    # would make the signed-zero check vacuous / platform-dependent.
+    output_cpu = output.cpu()
+    reference_cpu = reference.cpu()
+    output_not_nan = ~torch.isnan(output_cpu)
+    reference_not_nan = ~torch.isnan(reference_cpu)
     utils.gems_assert_equal(
-        torch.signbit(output)[output_not_nan],
-        torch.signbit(reference)[reference_not_nan],
+        torch.signbit(output_cpu)[output_not_nan],
+        torch.signbit(reference_cpu)[reference_not_nan],
     )
 
 
