@@ -187,6 +187,7 @@ class TunedConfigLoader(object):
             )
         else:
             fields = {
+                "addmm_mthreads_small_m_ws": ("BLOCK_K", "NUM_SLOTS"),
                 "mm_syrk": ("BT", "BK", "pipeline", "scenario"),
                 "mm_pack": ("BR", "BC"),
                 "mm_reduce": ("BLOCK",),
@@ -207,7 +208,7 @@ class TunedConfigLoader(object):
                 for warps in ranges["w"]
             ]
 
-        if op_name == "bmm":
+        if op_name in ("bmm", "bmm_mthreads_fma"):
             return [
                 triton.Config(
                     {
@@ -240,7 +241,57 @@ class TunedConfigLoader(object):
                 for w in ranges["w"]
             ]
 
+        ws_fields = ("block_m", "block_n", "block_k", "panel_width", "pipeline_stages")
         fields = {
+            "mm_mthreads_tme": (
+                "ALGORITHM",
+                "BLOCK_M",
+                "BLOCK_N",
+                "BLOCK_TAIL",
+                "BLOCK_K",
+                "STAGES",
+                "CACHE_A",
+                "LEADER_ONLY",
+                "ROTATE_K",
+                "CONSUMER_WARPS",
+            ),
+            "mm_mthreads_stream": (
+                "BLOCK_M",
+                "BLOCK_N",
+                "BLOCK_K",
+                "STAGES",
+                "LEADER_ONLY",
+                "INNER_CACHE",
+                "OUTER_CACHE",
+            ),
+            "mthreads_small_m_gemv": ("BLOCK_N", "BLOCK_K"),
+            "bmm_mthreads_ws": ws_fields,
+            "mm_mthreads_narrow_stream": (
+                "BLOCK_M",
+                "BLOCK_N",
+                "BLOCK_K",
+                "STAGES",
+                "INNER_CACHE",
+                "OUTER_CACHE",
+            ),
+            "mm_mthreads_wide_tle": ("BLOCK_K", "BLOCK_TAIL", "STAGES", "GROUP_M"),
+            "baddbmm_mthreads_ws": ws_fields,
+            "baddbmm_mthreads_strided_b": ("BLOCK_M", "BLOCK_N", "BLOCK_K"),
+            "router_gemm_mthreads_stream": (
+                "STAGES",
+                "INNER_CACHE",
+                "OUTER_CACHE",
+                "LEADER_ONLY",
+            ),
+            "router_gemm_mthreads_pipe": (
+                "pipeline_stages",
+                "UNROLL_K",
+                "PRODUCER_REGS",
+                "COMBINED_PIPE",
+            ),
+            "mm_mthreads_splitk": ("BLOCK_M", "BLOCK_N", "BLOCK_K"),
+            "addmm_mthreads_ws": ws_fields,
+            "mm_mthreads_ws": (*ws_fields, "UNROLL_K"),
             "addmm_gemm": (
                 "BM",
                 "BN",
@@ -291,7 +342,7 @@ class TunedConfigLoader(object):
                 for warps in ranges["w"]
             ]
 
-        if op_name == "addmm":
+        if op_name in ("addmm", "addmm_mthreads_fma"):
             return [
                 triton.Config(
                     {
@@ -310,7 +361,7 @@ class TunedConfigLoader(object):
                 for w in ranges["w"]
             ]
 
-        if op_name == "baddbmm":
+        if op_name in ("baddbmm", "baddbmm_mthreads_fma"):
             return [
                 triton.Config(
                     {
@@ -349,7 +400,7 @@ class TunedConfigLoader(object):
                 for w in ranges["w"]
             ]
 
-        if op_name in ("mv", "mv_row", "mv_column"):
+        if op_name in ("mv", "mv_row", "mv_column", "mv_mthreads"):
             return [
                 triton.Config(
                     {
@@ -650,13 +701,19 @@ class TunedConfigLoader(object):
                 for warps in ranges["w"]
             ]
 
-        if op_name in ("bmm_sqmma", "addmm_sqmma"):
+        if op_name in (
+            "bmm_sqmma",
+            "addmm_sqmma",
+            "bmm_mthreads_sqmma",
+            "addmm_mthreads_sqmma",
+        ):
             return [
                 triton.Config(
                     {
                         "BLOCK_SIZE_M": block_m,
                         "BLOCK_SIZE_N": block_n,
                         "BLOCK_SIZE_K": block_k,
+                        **({"GROUP_M": group_m} if group_m is not None else {}),
                     },
                     num_stages=s,
                     num_warps=w,
@@ -665,6 +722,7 @@ class TunedConfigLoader(object):
                 for block_m in ranges["BLOCK_M"]
                 for block_n in ranges["BLOCK_N"]
                 for block_k in ranges["BLOCK_K"]
+                for group_m in ranges.get("GROUP_M", [None])
                 for s in ranges["s"]
                 for w in ranges["w"]
             ]
@@ -1044,6 +1102,173 @@ class TunedConfigLoader(object):
             os.path.dirname(__file__), "backend", "_mthreads", "tune_configs.yaml"
         )
         return {
+            "addmm_mthreads_ws": {
+                "yaml_op_name": "addmm_mthreads_ws",
+                "key": [
+                    "M",
+                    "N",
+                    "K",
+                    "stride_im",
+                    "stride_in",
+                    "BIAS_IS_VECTOR",
+                    "BIAS_IS_SCALAR",
+                    "BETA_ZERO",
+                ],
+                "default_strategy": ["default"] * 8,
+            },
+            "addmm_mthreads_sqmma": {
+                "yaml_op_name": "addmm_sqmma",
+                "key": ["M", "N", "K", "stride_im", "stride_in", "BETA_ZERO"],
+                "default_strategy": ["default"] * 6,
+            },
+            "bmm_mthreads_ws": {
+                "key": ["batch", "M", "N", "K", "wide_output_offsets"],
+                "default_strategy": ["default"] * 5,
+            },
+            "mm_mthreads_narrow_stream": {
+                "key": ["M", "N", "K", "TRANS_B"],
+                "default_strategy": ["default"] * 4,
+            },
+            "mm_mthreads_wide_tle": {
+                "key": ["M", "N", "K", "TRANS_B", "DTYPE"],
+                "default_strategy": ["default"] * 5,
+            },
+            "bmm_mthreads_sqmma": {
+                "yaml_op_name": "bmm_sqmma",
+                "key": ["batch", "M", "N", "K"],
+                "default_strategy": ["default", "align32", "align32", "align32"],
+            },
+            "addmm_mthreads_small_m_ws": {
+                "yaml_op_name": "addmm_mthreads_small_m_ws",
+                "key": [
+                    "M",
+                    "N",
+                    "K",
+                    "TRANS_B",
+                    "BIAS_IS_VECTOR",
+                    "BIAS_IS_SCALAR",
+                    "BETA_ZERO",
+                ],
+                "default_strategy": ["default"] * 7,
+            },
+            "addmm_mthreads_fma": {
+                "yaml_op_name": "addmm_mthreads_fma",
+                "key": [
+                    "M",
+                    "N",
+                    "K",
+                    "stride_am",
+                    "stride_ak",
+                    "stride_bk",
+                    "stride_bn",
+                    "stride_im",
+                    "stride_in",
+                    "stride_cm",
+                    "stride_cn",
+                    "BETA_ZERO",
+                ],
+                "default_strategy": ["default"] * 12,
+            },
+            "baddbmm_mthreads_fma": {
+                "yaml_op_name": "baddbmm",
+                "key": [
+                    "batch",
+                    "M",
+                    "N",
+                    "K",
+                    "bias_batch_stride",
+                    "bias_M_stride",
+                    "bias_N_stride",
+                    "BETA_ZERO",
+                ],
+                "default_strategy": ["default"] * 8,
+            },
+            "mthreads_small_m_gemv": {
+                "yaml_op_name": "mthreads_small_m_gemv",
+                "key": [
+                    "BATCH",
+                    "LOGICAL_M",
+                    "M",
+                    "N",
+                    "K",
+                    "stride_bk",
+                    "stride_bn",
+                    "stride_bias_m",
+                    "stride_bias_n",
+                    "FUSE_BIAS",
+                    "BETA_ZERO",
+                ],
+                "default_strategy": ["default"] * 11,
+            },
+            "baddbmm_mthreads_ws": {
+                "yaml_op_name": "baddbmm_mthreads_ws",
+                "key": [
+                    "batch",
+                    "M",
+                    "N",
+                    "K",
+                    "stride_ib",
+                    "stride_im",
+                    "stride_in",
+                    "BETA_ZERO",
+                ],
+                "default_strategy": ["default"] * 8,
+            },
+            "baddbmm_mthreads_strided_b": {
+                "yaml_op_name": "baddbmm_mthreads_strided_b",
+                "key": ["BATCH", "M", "N", "K", "stride_bk", "stride_bn"],
+                "default_strategy": ["default"] * 6,
+            },
+            "bmm_mthreads_fma": {
+                "yaml_op_name": "bmm_mthreads_fma",
+                "key": ["batch", "M", "N", "K"],
+                "default_strategy": ["default"] * 4,
+            },
+            "mm_mthreads_tme": {
+                "yaml_op_name": "mm_mthreads_tme",
+                "key": [
+                    "N",
+                    "S5000_BF16",
+                    "K",
+                    "M",
+                    "TRANS_B",
+                    "DTYPE",
+                    "SPLIT_K",
+                    "NUM_SMS",
+                ],
+                "default_strategy": ["default"] * 8,
+            },
+            "mm_mthreads_stream": {
+                "yaml_op_name": "mm_mthreads_stream",
+                "key": ["N", "M", "S5000_BF16", "K", "TRANS_B", "DTYPE", "SPLIT_K"],
+                "default_strategy": ["default"] * 7,
+            },
+            "router_gemm_mthreads_stream": {
+                "key": ["M", "N", "K", "TRANS_B", "DTYPE"],
+                "default_strategy": ["default"] * 5,
+            },
+            "router_gemm_mthreads_pipe": {
+                "key": ["M", "N", "K", "TRANS_B", "block_m"],
+                "default_strategy": ["default"] * 5,
+            },
+            "mm_mthreads_splitk": {
+                "yaml_op_name": "mm_mthreads_splitk",
+                "key": [
+                    "M",
+                    "N",
+                    "K",
+                    "stride_am",
+                    "stride_ak",
+                    "stride_bk",
+                    "stride_bn",
+                ],
+                "default_strategy": ["default"] * 7,
+            },
+            "mm_mthreads_ws": {
+                "yaml_op_name": "mm_mthreads_ws",
+                "key": ["M", "N", "S5000_BF16", "K"],
+                "default_strategy": ["default"] * 4,
+            },
             "addmm_gemm": self._build_single_expand_spec("addmm_gemm"),
             "addmm_vector": self._build_single_expand_spec("addmm_vector"),
             "baddbmm_gemm": self._build_single_expand_spec("baddbmm_gemm"),
@@ -1383,6 +1608,10 @@ class TunedConfigLoader(object):
             ),
             "mv_row": self._build_single_expand_spec("mv_row"),
             "mv_column": self._build_single_expand_spec("mv_column"),
+            "mv_mthreads": {
+                "key": ["N", "M", "stride_an", "stride_am", "stride_bm", "stride_cn"],
+                "default_strategy": ["default"] * 6,
+            },
             "mv_reduce": self._build_single_expand_spec("mv_reduce"),
             # Hygon's MV tuner includes the three input strides in its cache
             # key. Use a separate expand contract so generic MV backends keep
