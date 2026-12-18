@@ -190,3 +190,61 @@ def test_shell_test_selection(tmp_path, path, smoke, derive_fails):
         assert "--require-op-marker=conv_transpose2d" in commands
         assert "-p ci_checks.pytest_required_tests" in commands
         assert f"PYTHONPATH={ROOT / 'tools'}" in commands
+
+
+@pytest.mark.parametrize(
+    "backend,changed_files,excluded",
+    [
+        ("ascend-cann900", "__ALL__", True),
+        ("nvidia-cuda133", "__ALL__", False),
+        ("ascend-cann900", "tests/test_kept.py tests/test_excluded.py", False),
+    ],
+)
+def test_ascend_daily_deselects_failing_cases_only(
+    tmp_path, backend, changed_files, excluded
+):
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/test_kept.py").touch()
+    (tmp_path / "tests/test_excluded.py").touch()
+    (tmp_path / "ascend-daily-op-blacklist.txt").write_text(
+        "# comment\n\n"
+        "tests/test_excluded.py  # whole file\n"
+        "tests/test_kept.py::test_unsupported  # individual case\n"
+    )
+    test_script = tmp_path / "test-op.sh"
+    test_script.write_bytes((ROOT / "tools/test-op.sh").read_bytes())
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, body in {
+        "python3": 'printf "%s\\n" "${0%/*}"\n',
+        "coverage": (
+            'printf "%s\\n" "$*" >> "$RUN_LOG"\n'
+            'if [[ "$1" == html ]]; then mkdir htmlcov; fi\n'
+        ),
+    }.items():
+        script = bin_dir / name
+        script.write_text(f"#!/bin/bash\n{body}")
+        script.chmod(0o755)
+    log = tmp_path / "commands.log"
+    env = {
+        **os.environ,
+        "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
+        "CHANGED_FILES": changed_files,
+        "GITHUB_SHA": "1234567890",
+        "BACKEND": backend,
+        "RUN_LOG": str(log),
+    }
+    env.pop("BASH_ENV", None)
+    env.pop("TOTAL_SHARDS", None)
+    env.pop("SHARD_INDEX", None)
+    subprocess.run(
+        ["bash", str(test_script), "ci-selection-test"],
+        cwd=tmp_path,
+        env=env,
+        check=True,
+    )
+    commands = log.read_text()
+    assert " tests/test_kept.py" in commands
+    assert (" tests/test_excluded.py" in commands) != excluded
+    selector = "--deselect=tests/test_kept.py::test_unsupported"
+    assert (selector in commands) == excluded

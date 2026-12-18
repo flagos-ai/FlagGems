@@ -124,10 +124,15 @@ if $FULL_RUN && [[ "${DAILY_TRITON_TEST:-}" == "1" ]]; then
   done < "$(dirname "${BASH_SOURCE[0]}")/daily-triton-test-blacklist.txt"
 fi
 declare -A ASCEND_DAILY_OP_BLACKLIST=()
+ASCEND_DAILY_DESELECT_ARGS=()
 if $FULL_RUN && [[ "${BACKEND:-}" == *ascend* ]]; then
-  while read -r test_file _reason; do
-    [[ -z "$test_file" || "$test_file" == \#* ]] && continue
-    ASCEND_DAILY_OP_BLACKLIST["$test_file"]=1
+  while read -r test_selector _reason; do
+    [[ -z "$test_selector" || "$test_selector" == \#* ]] && continue
+    if [[ "$test_selector" == *::* ]]; then
+      ASCEND_DAILY_DESELECT_ARGS+=("--deselect=$test_selector")
+    else
+      ASCEND_DAILY_OP_BLACKLIST["$test_selector"]=1
+    fi
   done < "$(dirname "${BASH_SOURCE[0]}")/ascend-daily-op-blacklist.txt"
 fi
 for item in $CHANGED_FILES; do
@@ -259,7 +264,7 @@ run_batch() {
   fi
   echo "Running ${label} for batch of $# files:"
   printf '  %s\n' "$@"
-  timeout "$timeout_s" coverage run -m pytest -s $flags $extra_flags "$@"
+  timeout "$timeout_s" coverage run -m pytest -s $flags $extra_flags "${ASCEND_DAILY_DESELECT_ARGS[@]}" "$@"
   local rc=$?
   if [[ $rc -ne 0 ]]; then
     if [[ $rc -eq 124 ]]; then
