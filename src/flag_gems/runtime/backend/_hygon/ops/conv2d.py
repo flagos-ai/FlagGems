@@ -734,6 +734,7 @@ def conv2d_forward_packed_weight_kernel(
     dilation_width: tl.constexpr,
     groups: tl.constexpr,
     HAS_BIAS: tl.constexpr,
+    BIAS_STRIDE: tl.constexpr,
     CHECK_SPATIAL_BOUNDS: tl.constexpr,
     BLOCK_NI_HO_WO: tl.constexpr,
     BLOCK_CI: tl.constexpr,
@@ -815,8 +816,11 @@ def conv2d_forward_packed_weight_kernel(
         acc += tl.dot(input_block, weight_block, allow_tf32=False)
 
     if HAS_BIAS:
+        # Emulate storing the no-bias BF16 result within this epilogue.
+        if output_pointer.dtype.element_ty == tl.bfloat16:
+            acc = acc.to(tl.bfloat16, fp_downcast_rounding="rtne").to(tl.float32)
         bias = tl.load(
-            bias_pointer + co,
+            bias_pointer + co * BIAS_STRIDE,
             mask=co < out_c,
             other=0.0,
         ).to(tl.float32)
@@ -890,6 +894,7 @@ def conv2d_forward_packed_weight_cout16_kernel(
     dilation_width: tl.constexpr,
     groups: tl.constexpr,
     HAS_BIAS: tl.constexpr,
+    BIAS_STRIDE: tl.constexpr,
     CHECK_SPATIAL_BOUNDS: tl.constexpr,
     BLOCK_NI_HO_WO: tl.constexpr,
     BLOCK_CI: tl.constexpr,
@@ -971,8 +976,10 @@ def conv2d_forward_packed_weight_cout16_kernel(
         acc += tl.dot(input_block, weight_block, allow_tf32=False)
 
     if HAS_BIAS:
+        if output_pointer.dtype.element_ty == tl.bfloat16:
+            acc = acc.to(tl.bfloat16, fp_downcast_rounding="rtne").to(tl.float32)
         bias = tl.load(
-            bias_pointer + co,
+            bias_pointer + co * BIAS_STRIDE,
             mask=co < out_c,
             other=0.0,
         ).to(tl.float32)
@@ -1111,6 +1118,7 @@ def _packed_weight_conv2d_forward(
         dilation_w,
         groups=1,
         HAS_BIAS=has_bias,
+        BIAS_STRIDE=bias.stride(0) if has_bias else 1,
         CHECK_SPATIAL_BOUNDS=check_spatial_bounds,
     )
 

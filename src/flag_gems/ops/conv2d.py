@@ -112,6 +112,8 @@ def conv2d_forward_kernel(
     BLOCK_CI: tl.constexpr,
     BLOCK_CO: tl.constexpr,
     ACCUM_DTYPE: tl.constexpr,
+    ROUND_BF16_BEFORE_BIAS: tl.constexpr = False,
+    BIAS_STRIDE: tl.constexpr = 1,
 ):
     pid_ni_ho_wo = tl.program_id(0)
     pid_co = tl.program_id(1)
@@ -183,11 +185,13 @@ def conv2d_forward_kernel(
         weight_block = tl.load(curr_weight_pointer, mask=weight_mask)
 
         accum += tl.dot(input_block, weight_block, input_precision=_DOT_PRECISION)
-    bias_pointer += (pid_group[None] * out_per_group_c)[None, :] + output_c_offset[
-        None, :
-    ]
+    bias_offset = pid_group * out_per_group_c + output_c_offset[None, :]
+    bias_pointer += bias_offset * BIAS_STRIDE
     mask_bias = (output_c_offset < out_per_group_c)[None, :]
     bias = tl.load(bias_pointer, mask_bias).to(ACCUM_DTYPE)
+    if ROUND_BF16_BEFORE_BIAS:
+        # Match the BF16 output of the bias-free convolution before adding bias.
+        accum = accum.to(tl.bfloat16, fp_downcast_rounding="rtne").to(tl.float32)
     accum += bias
     output_pointer += (
         (output_n_stride * in_n_point_value)[:, None]
@@ -477,6 +481,13 @@ class Conv2d(torch.autograd.Function):
             dilation_width,
             groups=groups,
             ACCUM_DTYPE=accum_dtype,
+            ROUND_BF16_BEFORE_BIAS=(
+                runtime.device.vendor_name == "hygon"
+                and output_dtype == torch.bfloat16
+                and bias is not None
+                and bias.dtype == torch.bfloat16
+            ),
+            BIAS_STRIDE=bias_pointer.stride(0),
         )
 
         # Save ORIGINAL (unpadded) tensors for backward
