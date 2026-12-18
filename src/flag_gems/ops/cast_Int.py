@@ -35,8 +35,6 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops._indices import _indices as gems_indices
-from flag_gems.ops.empty import empty as gems_empty
-from flag_gems.ops.empty_permuted import empty_permuted as gems_empty_permuted
 from flag_gems.ops.real import real as gems_real
 from flag_gems.ops.sparse_coo_tensor import sparse_coo_tensor as gems_sparse_coo_tensor
 from flag_gems.ops.values import _values as gems_values
@@ -237,25 +235,55 @@ def _launch(src, out):
     )
 
 
-def _empty_like_gems(source, dtype):
-    """Allocate with FlagGems, preserving dense permuted strides."""
+def _contiguous_strides(shape):
+    strides = [0] * len(shape)
+    acc = 1
+    for d in range(len(shape) - 1, -1, -1):
+        strides[d] = acc
+        # ATen's contiguous strides treat a zero-sized dimension as size 1
+        # rather than collapsing the following strides to zero.
+        acc *= shape[d] if shape[d] != 0 else 1
+    return strides
+
+
+def _empty_like_int32(source):
+    """Allocate the output with the layout native ``empty_like`` chooses.
+
+    ``torch.empty_strided`` is used instead of FlagGems' ``empty`` helpers on
+    purpose: those launch a zero-fill kernel (through a callable grid) to touch
+    the fresh storage, but every element of this buffer is overwritten by the
+    cast kernel, so initialising it first only adds a second launch. Some
+    backends additionally pay a large fixed cost for a callable launch grid.
+    """
     shape = tuple(source.shape)
     if source.numel() and source.ndim > 1:
         # Non-overlapping sliced views retain their dimension order when
         # empty_like(preserve_format) compacts strides. Expanded views overlap
         # and receive a contiguous allocation instead.
         if all(source.stride(d) > 0 or shape[d] == 1 for d in range(source.ndim)):
-            layout = sorted(
+            physical_layout = sorted(
                 range(source.ndim), key=lambda d: source.stride(d), reverse=True
             )
-            return gems_empty_permuted(shape, layout, dtype=dtype, device=source.device)
-    return gems_empty(shape, dtype=dtype, device=source.device)
+            strides = [0] * source.ndim
+            acc = 1
+            for d in reversed(physical_layout):
+                strides[d] = acc
+                acc *= shape[d]
+            return torch.empty_strided(
+                shape, strides, dtype=torch.int32, device=source.device
+            )
+    return torch.empty_strided(
+        shape,
+        _contiguous_strides(shape),
+        dtype=torch.int32,
+        device=source.device,
+    )
 
 
 def _sparse_run(self):
     indices = gems_indices(self)
     values = gems_values(self)
-    out_values = _empty_like_gems(values, torch.int32)
+    out_values = _empty_like_int32(values)
     if out_values.numel():
         _launch(values, out_values)
     return gems_sparse_coo_tensor(
@@ -285,9 +313,9 @@ def cast_Int(self, non_blocking=False):
         return _sparse_run(self)
 
     if self.numel() == 0:
-        return _empty_like_gems(self, torch.int32)
+        return _empty_like_int32(self)
 
     src = gems_real(self) if self.is_complex() else self
-    out = _empty_like_gems(self, torch.int32)
+    out = _empty_like_int32(self)
     _launch(src, out)
     return out
