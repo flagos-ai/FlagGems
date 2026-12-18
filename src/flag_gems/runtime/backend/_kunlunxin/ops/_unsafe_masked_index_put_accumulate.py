@@ -293,10 +293,14 @@ def _umipa_combine_kernel(
 # (Poisson multiplicity 4~9). If rounds run short, the convergence loop runs another
 # batch automatically.
 _ROUNDS_PER_BATCH = 8
-# The four multi-round kernels use neither isCloseVectorization nor buffer_size_limit
-# (measured to not affect this bottleneck, which is address collisions); kept as a
-# constant only to make parametric A/B arm-switching a one-liner.
-_ROUND_LAUNCH_KW = {}
+# These kernels are bounded by discrete-address collisions, not vectorization, so
+# turning vectorization off costs nothing in practice (measured: no change on the
+# benchmark shapes). It also keeps the path portable: the XPU `TritonXPUVectorize`
+# pass has been observed to fail compiling the int reduction in
+# `_umipa_finish_kernel` on another build of this toolchain (PassManager::run
+# failed). `isCloseVectorization=True` skips that pass for every kernel launched
+# with this dict, the same stability lever the match kernel already uses.
+_ROUND_LAUNCH_KW = {"isCloseVectorization": True}
 # match path ~ out_numel*mask_numel*74ps; multi-round path has a ~11-launch floor;
 # the two cross over around 4e6.
 _MULTI_ROUND_MIN_WORK = 4_000_000
@@ -427,6 +431,10 @@ def _unsafe_masked_index_put_accumulate_multi_round(
 
 def _unsafe_masked_index_put_accumulate(input, mask, indices, values):
     logger.debug("GEMS_KUNLUNXIN _UNSAFE_MASKED_INDEX_PUT_ACCUMULATE")
+    if torch.is_grad_enabled() and (input.requires_grad or values.requires_grad):
+        from flag_gems.ops._unsafe_masked_index_put_accumulate import index_autograd
+
+        return index_autograd([input, values], {"mask": mask, "indices": indices})
     rank = input.ndim
     if rank < 1 or rank > 3 or len(indices) != rank:
         raise RuntimeError(

@@ -81,6 +81,18 @@ def to_cpu(value):
 
 
 DTYPES = list(dict.fromkeys([*utils.FLOAT_DTYPES, torch.float64]))
+if flag_gems.vendor_name == "kunlunxin" and not utils.fp64_is_supported:
+    # The KLX runtime downcasts fp64 tensor construction to fp32.
+    DTYPES = [
+        (
+            pytest.param(
+                dt, marks=pytest.mark.skip(reason="Kunlunxin has no native fp64")
+            )
+            if dt == torch.float64
+            else dt
+        )
+        for dt in DTYPES
+    ]
 TOL = {
     torch.float16: (0.002, 0.0005),
     torch.bfloat16: (0.016, 0.003),
@@ -200,9 +212,7 @@ def test_registered_forward_backward(op):
         torch.testing.assert_close(a, b, rtol=3e-05, atol=2e-06)
 
 
-_test_unsafe_masked_index_put_accumulate_edges_DTYPES = list(
-    dict.fromkeys([*utils.FLOAT_DTYPES, torch.float64])
-)
+_test_unsafe_masked_index_put_accumulate_edges_DTYPES = DTYPES
 
 
 def close(a, b, dtype):
@@ -267,9 +277,7 @@ def test_index_autograd(op, dtype, strided):
 _test_unsafe_masked_index_put_accumulate_prepared_OPS = [
     "unsafe_masked_index_put_accumulate"
 ]
-_test_unsafe_masked_index_put_accumulate_prepared_DTYPES = list(
-    dict.fromkeys([*utils.FLOAT_DTYPES, torch.float64])
-)
+_test_unsafe_masked_index_put_accumulate_prepared_DTYPES = DTYPES
 
 
 def _graph(op, dtype, variant):
