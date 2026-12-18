@@ -11,28 +11,34 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Kunlunxin override for ``aten::chain_matmul.out``.
+"""Kunlunxin overrides for ``aten::chain_matmul`` and ``aten::chain_matmul.out``.
 
-The generic ``chain_matmul`` implementation is NVIDIA-tuned and its ``out``
-overload is emulated by computing the product into a temporary and running a
-1-D gather kernel to write it into the caller's buffer.  On TritonXPU that
-copy is several times slower than the chain itself (measured 0.23 ms for a
-512x512 fp16 tile, i.e. 0.04x vs the native op).  The generic fp32 path also
-selects the split-K ``_partial``/``_merge`` pair for K >= 1024, and the merge
-kernel fails to compile on XPU (``out of resource: uni_sram`` under
+The generic ``chain_matmul`` implementation is NVIDIA-tuned: its device
+kernels emit NVIDIA-specific dot instructions, and its ``out`` overload is
+emulated by computing the product into a temporary and running a 1-D gather
+kernel to write it into the caller's buffer.  On TritonXPU that copy is
+several times slower than the chain itself (measured 0.23 ms for a 512x512
+fp16 tile, i.e. 0.04x vs the native op).  The generic fp32 path also selects
+the split-K ``_partial``/``_merge`` pair for K >= 1024, and the merge kernel
+fails to compile on XPU (``out of resource: uni_sram`` under
 ``TritonXPUUnrollControl``), aborting the benchmark before fp32/bf16 run.
 
-This override keeps the host-side matrix-chain DP of the generic op but
-evaluates every node with the backend's tuned GEMM (``_kunlunxin/ops/mm.py``):
+Both entry points keep the host-side matrix-chain DP of the generic op and
+evaluate every node with the backend's GEMM (``_kunlunxin/ops/mm.py``):
 
-- exactly two matrices run as a single ``mm_out`` into the caller's buffer,
-- the last node of a longer chain writes into ``out`` too, so the ``out``
-  overload never needs the extra copy,
-- a small tile table (measured on the P800) runs the square nodes through
-  that backend GEMM kernel directly; the vendor heuristic's 256x256 tile is
-  tuned for large shapes and is slower for the fp32/bf16 512/1024 squares.
-  Every other shape/goal falls back to ``mm``/``mm_out``, which already handle
-  ragged extent padding, strided inputs and strided ``out`` buffers.
+- the plain entry follows the generic minimum-FLOP schedule with the platform
+  ``mm``; bf16 nodes are evaluated in fp32 and rounded once because the
+  TritonXPU bf16 dot is biased low by up to ~1 bf16 ulp per node, which
+  compounds past the test tolerance over a chain;
+- the ``out`` override writes the result directly into the caller's buffer:
+  exactly two matrices run as a single ``mm_out``, the last node of a longer
+  chain writes into ``out`` too, so the overload never needs the extra copy,
+- a small tile table (measured on the P800) runs the square ``out`` nodes
+  through the backend GEMM kernel directly; the vendor heuristic's 256x256
+  tile is tuned for large shapes and is slower for the fp32/bf16 512/1024
+  squares. Every other shape/goal falls back to ``mm``/``mm_out``, which
+  already handle ragged extent padding, strided inputs and strided ``out``
+  buffers.
 """
 
 import logging
@@ -64,6 +70,65 @@ _TUNED_SQUARE = {
     (torch.bfloat16, 512): (256, 128, 128, 8, 2),
     (torch.bfloat16, 1024): (256, 128, 128, 8, 3),
 }
+
+
+def _mm(a, b):
+    if a.dtype == torch.bfloat16:
+        # The TritonXPU bf16 dot is not equivalent to the correctly
+        # rounded product (measured: up to ~1 bf16 ulp of error per node,
+        # biased low), while its fp32 dot matches the native GEMM exactly.
+        # Chained over several nodes the per-node difference compounds
+        # past the test tolerance, so evaluate bf16 nodes in fp32 and
+        # round the node result once. This reproduces the native path.
+        return mm(a.float(), b.float()).to(torch.bfloat16)
+    return mm(a, b)
+
+
+def _tree(mats):
+    p = tuple(a.shape[0] for a in mats) + (mats[-1].shape[1],)
+    order = _schedule(p)
+    t = {(i, i): a for i, a in enumerate(mats)}
+    for i, j, k in order:
+        t[i, j] = _mm(t[i, k], t[k + 1, j])
+    return t[0, len(mats) - 1], t, order
+
+
+def _copy_into(src, out):
+    # Native strided copy engine (not overridden by gems), like mm_out uses.
+    copy_(out, src)
+    return out
+
+
+def _forward(mats):
+    if len(mats) == 1:
+        return _copy_into(mats[0], torch.empty_like(mats[0]))
+    # The generic fused kernels emit NVIDIA-specific dot instructions.
+    # Use the same minimum-FLOP schedule with the platform GEMM.
+    return _tree(mats)[0]
+
+
+class _Chain(torch.autograd.Function):
+    @staticmethod
+    def forward(*mats):
+        return _forward(mats)
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        ctx.save_for_backward(*inputs)
+
+    @staticmethod
+    def backward(ctx, grad):
+        mats = ctx.saved_tensors
+        n = len(mats)
+        if n == 1:
+            return (grad,)
+        _, t, order = _tree(mats)
+        grads = {(0, n - 1): grad}
+        for i, j, k in reversed(order):
+            g = grads.pop((i, j))
+            grads[i, k] = _mm(g, t[k + 1, j].t())
+            grads[k + 1, j] = _mm(t[i, k].t(), g)
+        return tuple(grads[i, i] for i in range(n))
 
 
 def _launch_tuned(a, b, out, cfg):
@@ -124,12 +189,6 @@ def _node(a, b, out):
     return mm_out(a, b, out=out)
 
 
-def _copy_into(src, out):
-    # Native strided copy engine (not overridden by gems), like mm_out uses.
-    copy_(out, src)
-    return out
-
-
 def _chain(mats, out):
     if len(mats) == 1:
         return _copy_into(mats[0], out)
@@ -146,9 +205,7 @@ def _chain(mats, out):
     return out
 
 
-def chain_matmul_out(matrices, *args, out):
-    """aten::chain_matmul.out - same product, written into the caller's buffer."""
-    logger.debug("GEMS_KUNLUNXIN CHAIN_MATMUL_OUT")
+def _parse_matrices(matrices, *args):
     if isinstance(matrices, torch.Tensor):
         mats = [matrices, *args]
     elif isinstance(matrices, (list, tuple)):
@@ -159,10 +216,10 @@ def chain_matmul_out(matrices, *args, out):
         raise TypeError("chain_matmul(): expected a list of tensors")
     if not mats:
         raise RuntimeError("chain_matmul(): Expected one or more matrices")
+    if any(not isinstance(a, torch.Tensor) for a in mats):
+        raise TypeError("expected tensors")
     dtype, device = mats[0].dtype, mats[0].device
     for i, a in enumerate(mats):
-        if not isinstance(a, torch.Tensor):
-            raise TypeError("expected tensors")
         if a.ndim != 2:
             raise RuntimeError(f"Tensor dimension is {a.ndim}, expected 2 instead.")
         if a.dtype != dtype or a.device != device:
@@ -173,10 +230,35 @@ def chain_matmul_out(matrices, *args, out):
             raise RuntimeError("chain_matmul(): unsupported dtype")
         if i and mats[i - 1].shape[1] != a.shape[0]:
             raise RuntimeError("multi_dot(): tensors cannot be multiplied")
+    return mats, dtype, device
+
+
+def _check_out(out, dtype, device, shape):
     if not isinstance(out, torch.Tensor):
         raise RuntimeError("out must be a Tensor")
     if out.dtype != dtype or out.device != device:
         raise RuntimeError("multi_dot(): out dtype or device mismatch")
-    if tuple(out.shape) != (mats[0].shape[0], mats[-1].shape[1]):
+    if tuple(out.shape) != shape:
         raise RuntimeError("multi_dot(): out shape mismatch")
+
+
+def chain_matmul(matrices, *args, out=None):
+    """aten::chain_matmul - product of a chain of 2-D matrices."""
+    logger.debug("GEMS_KUNLUNXIN CHAIN_MATMUL")
+    mats, dtype, device = _parse_matrices(matrices, *args)
+    if out is not None:
+        _check_out(out, dtype, device, (mats[0].shape[0], mats[-1].shape[1]))
+    result = (
+        _Chain.apply(*mats)
+        if torch.is_grad_enabled() and any(a.requires_grad for a in mats)
+        else _forward(mats)
+    )
+    return result if out is None else _copy_into(result, out)
+
+
+def chain_matmul_out(matrices, *args, out):
+    """aten::chain_matmul.out - same product, written into the caller's buffer."""
+    logger.debug("GEMS_KUNLUNXIN CHAIN_MATMUL_OUT")
+    mats, dtype, device = _parse_matrices(matrices, *args)
+    _check_out(out, dtype, device, (mats[0].shape[0], mats[-1].shape[1]))
     return _chain(mats, out)

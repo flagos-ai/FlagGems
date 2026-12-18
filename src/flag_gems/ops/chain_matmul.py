@@ -51,7 +51,6 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
-from flag_gems.runtime import device as runtime_device
 from flag_gems.utils.device_info import get_max_shared_memory
 
 logger = logging.getLogger(__name__)
@@ -539,18 +538,6 @@ def _config(dtype, m, n, k):
 
 
 def _mm(a, b):
-    if runtime_device.vendor_name == "kunlunxin":
-        from flag_gems.runtime.backend._kunlunxin.ops.mm import mm
-
-        if a.dtype == torch.bfloat16:
-            # The TritonXPU bf16 dot is not equivalent to the correctly
-            # rounded product (measured: up to ~1 bf16 ulp of error per node,
-            # biased low), while its fp32 dot matches the native GEMM exactly.
-            # Chained over several nodes the per-node difference compounds
-            # past the test tolerance, so evaluate bf16 nodes in fp32 and
-            # round the node result once. This reproduces the native path.
-            return mm(a.float(), b.float()).to(torch.bfloat16)
-        return mm(a, b)
     m, k = a.shape
     n = b.shape[1]
     return _mm_known(a, b, m, n, k, a.dtype, a.device, _config(a.dtype, m, n, k))
@@ -933,10 +920,6 @@ def _tail(
 def _forward(mats):
     if len(mats) == 1:
         return _copy2d(mats[0], torch.empty_like(mats[0]))
-    if runtime_device.vendor_name == "kunlunxin":
-        # The generic fused kernels emit NVIDIA-specific dot instructions.
-        # Use the same minimum-FLOP schedule with the platform GEMM.
-        return _tree(mats)[0]
     if len(mats) == 2:
         return _mm(mats[0], mats[1])
     p = tuple(a.shape[0] for a in mats) + (mats[-1].shape[1],)
