@@ -62,7 +62,9 @@ def _view_forward(x, size):
         out = out.conj()
     if x.is_neg():
         out = out._neg_view()
-    return out
+    # Drop the view relationship introduced by the logical flags while
+    # retaining the flags, storage and independent version counter.
+    return out.detach() if x.is_conj() or x.is_neg() else out
 
 
 class IndexBackwardFunction(torch.autograd.Function):

@@ -302,8 +302,9 @@ def test_unsafe_view_inplace_alias_and_gradient(dtype, offset):
 
 @pytest.mark.unsafe_view_backward
 @pytest.mark.parametrize("kind", ["conj", "neg", "both"])
-def test_logical_view_flags(kind):
-    x = torch.tensor([3 + 4j], device=flag_gems.device)
+@pytest.mark.parametrize("requires_grad", [False, True])
+def test_logical_view_flags(kind, requires_grad):
+    x = torch.tensor([3 + 4j], device=flag_gems.device, requires_grad=requires_grad)
     if kind != "neg":
         x = x.conj()
     if kind != "conj":
@@ -312,6 +313,11 @@ def test_logical_view_flags(kind):
     y = flag_gems.unsafe_view(x, [1, 1])
     assert (y.is_conj(), y.is_neg()) == (x.is_conj(), x.is_neg())
     utils.gems_assert_equal(y, utils.to_reference(x.reshape(1, 1)))
+    if requires_grad:
+        grad = torch.ones_like(y)
+        utils.gems_assert_equal(
+            torch.autograd.grad(y, x, grad)[0], utils.to_reference(grad.reshape(1))
+        )
     y.fill_(2 + 1j)
     assert x._version == version
     utils.gems_assert_equal(x, utils.to_reference(y.reshape(1)))
