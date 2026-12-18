@@ -154,7 +154,13 @@ def _bessel_k0e(w):
     s = _poly(t, _SA, 9)
     lg = _ld.log(half)
     small = _ld.exp(w) * (-(lg + _GAMMA) * i0 + s)
-    rs = _ld.rsqrt(w)
+    if w.dtype == tl.float64:
+        # T-Head PPU's libdevice rsqrt(float64) returns a float32-precision
+        # value (relative error ~2.7e-7 at sqrt(2)), which fails the fp64
+        # rtol=1e-7 edge check; a division by tl.sqrt is accurate to 1 ulp.
+        rs = 1.0 / tl.sqrt(w)
+    else:
+        rs = _ld.rsqrt(w)
     z = 4.0 * (rs * rs) - 1.0
     large = _poly(z, _CB, 9) * rs
     result = tl.where(w > 2.0, large, small)
