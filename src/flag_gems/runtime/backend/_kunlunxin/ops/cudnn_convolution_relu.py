@@ -76,15 +76,22 @@ def _check_input(input):
     return ndim
 
 
+def _to_list(param, ndim):
+    """Broadcast a scalar spatial parameter to one entry per spatial dimension."""
+    if isinstance(param, (list, tuple)):
+        return list(param)
+    return [param] * ndim
+
+
 def _native_conv(input, weight, bias, stride, padding, dilation, groups, ndim):
     return _NATIVE_CONVOLUTION.call_boxed(
         _NATIVE_KEY_SET,
         input,
         weight,
         bias,
-        list(stride),
-        list(padding),
-        list(dilation),
+        _to_list(stride, ndim),
+        _to_list(padding, ndim),
+        _to_list(dilation, ndim),
         False,
         [0] * ndim,
         groups,

@@ -329,6 +329,59 @@ def test_cudnn_convolution_relu_boundary(dtype):
 
 
 # ---------------------------------------------------------------------------
+# Scalar and default spatial arguments
+#
+# The public entry points default stride=1, padding=0, dilation=1 and accept
+# scalars for all three; they must be broadcast to one entry per spatial
+# dimension before reaching the native convolution.
+# ---------------------------------------------------------------------------
+
+DEFAULT_ARG_CASES = [
+    ((2, 4, 10), (6, 4, 3)),  # 1D
+    ((2, 4, 10, 10), (6, 4, 3, 3)),  # 2D
+    ((2, 4, 6, 6, 6), (6, 4, 3, 3, 3)),  # 3D
+]
+
+SCALAR_ARG_CASES = [
+    (1, 0, 1),
+    (2, 1, 1),
+    (1, 1, 2),
+]
+
+
+def _default_arg_inputs(shape, kernel, dtype):
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    weight = torch.randn(kernel, dtype=dtype, device=flag_gems.device)
+    bias = torch.randn(kernel[0], dtype=dtype, device=flag_gems.device)
+    return inp, weight, bias
+
+
+@pytest.mark.cudnn_convolution_relu
+@pytest.mark.parametrize("shape, kernel", DEFAULT_ARG_CASES)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_cudnn_convolution_relu_default_args(shape, kernel, dtype):
+    inp, weight, bias = _default_arg_inputs(shape, kernel, dtype)
+    ref_out = _reference_output(inp, weight, bias, 1, 0, 1, 1)
+    res_out = flag_gems.cudnn_convolution_relu(inp, weight, bias)
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.cudnn_convolution_relu
+@pytest.mark.parametrize("shape, kernel", DEFAULT_ARG_CASES)
+@pytest.mark.parametrize("stride, padding, dilation", SCALAR_ARG_CASES)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_cudnn_convolution_relu_scalar_args(
+    shape, kernel, stride, padding, dilation, dtype
+):
+    inp, weight, bias = _default_arg_inputs(shape, kernel, dtype)
+    ref_out = _reference_output(inp, weight, bias, stride, padding, dilation, 1)
+    res_out = flag_gems.cudnn_convolution_relu(
+        inp, weight, bias, stride, padding, dilation
+    )
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+# ---------------------------------------------------------------------------
 # .out variant
 # ---------------------------------------------------------------------------
 
@@ -356,6 +409,33 @@ def test_cudnn_convolution_relu_out_no_bias(
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     weight = torch.randn(kernel, dtype=dtype, device=flag_gems.device)
     _check_out(inp, weight, None, stride, padding, dilation, groups, dtype)
+
+
+@pytest.mark.cudnn_convolution_relu_out
+@pytest.mark.parametrize("shape, kernel", DEFAULT_ARG_CASES)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_cudnn_convolution_relu_out_default_args(shape, kernel, dtype):
+    inp, weight, bias = _default_arg_inputs(shape, kernel, dtype)
+    ref_out = _reference_output(inp, weight, bias, 1, 0, 1, 1)
+    out = torch.empty(ref_out.shape, dtype=dtype, device=flag_gems.device)
+    flag_gems.cudnn_convolution_relu_out(inp, weight, bias, out=out)
+    utils.gems_assert_close(out, ref_out, dtype)
+
+
+@pytest.mark.cudnn_convolution_relu_out
+@pytest.mark.parametrize("shape, kernel", DEFAULT_ARG_CASES)
+@pytest.mark.parametrize("stride, padding, dilation", SCALAR_ARG_CASES)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_cudnn_convolution_relu_out_scalar_args(
+    shape, kernel, stride, padding, dilation, dtype
+):
+    inp, weight, bias = _default_arg_inputs(shape, kernel, dtype)
+    ref_out = _reference_output(inp, weight, bias, stride, padding, dilation, 1)
+    out = torch.empty(ref_out.shape, dtype=dtype, device=flag_gems.device)
+    flag_gems.cudnn_convolution_relu_out(
+        inp, weight, bias, stride, padding, dilation, out=out
+    )
+    utils.gems_assert_close(out, ref_out, dtype)
 
 
 # ---------------------------------------------------------------------------
