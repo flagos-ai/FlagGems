@@ -83,14 +83,23 @@ class SparseLogSoftmaxBackwardBenchmark(OperatorBenchmark):
 
     def _benchmark_callable(self, op, *args, **kwargs):
         out = op(*args, **kwargs)
-        grad_out = torch.sparse_coo_tensor(
-            out._indices(),
-            torch.randn(out._values().shape, dtype=out.dtype, device=out.device),
-            out.shape,
-            device=out.device,
-            dtype=out.dtype,
-            is_coalesced=True,
-        )
+        if flag_gems.vendor_name == "kunlunxin":
+            grad_out = torch.sparse_coo_tensor(
+                out._indices().cpu(),
+                torch.randn(out._values().shape, dtype=out.dtype),
+                out.shape,
+                dtype=out.dtype,
+                is_coalesced=True,
+            ).to(out.device)
+        else:
+            grad_out = torch.sparse_coo_tensor(
+                out._indices(),
+                torch.randn(out._values().shape, dtype=out.dtype, device=out.device),
+                out.shape,
+                device=out.device,
+                dtype=out.dtype,
+                is_coalesced=True,
+            )
         xs = [x for x in args if torch.is_tensor(x) and x.requires_grad]
         fn = lambda: torch.autograd.grad(  # noqa: E731
             (out,), tuple(xs), grad_outputs=(grad_out,), retain_graph=True
@@ -101,6 +110,13 @@ class SparseLogSoftmaxBackwardBenchmark(OperatorBenchmark):
         super().set_shapes(shape_file_path, default_shapes=SPARSE_SHAPES)
 
 
+@pytest.mark.skip_native(
+    vendors=["kunlunxin"],
+    reason=(
+        "the P800 native SparseCUDA transform fails with "
+        "cudaErrorInvalidDeviceFunction, so there is no native baseline"
+    ),
+)
 @pytest.mark.sparse_log_softmax_backward
 def test__sparse_log_softmax_backward():
     bench = SparseLogSoftmaxBackwardBenchmark(
