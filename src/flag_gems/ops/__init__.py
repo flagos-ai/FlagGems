@@ -961,6 +961,7 @@ from flag_gems.ops.feature_dropout import feature_dropout, feature_dropout_
 from flag_gems.ops.fft import fft  # noqa: F401
 from flag_gems.ops.fft_ifftshift import fft_ifftshift
 from flag_gems.ops.fft_irfftn import fft_irfftn
+from flag_gems.ops.fft_r2c_backward import fft_r2c_backward
 from flag_gems.ops.fft_rfft import fft_rfft
 from flag_gems.ops.fill import (
     fill_scalar,
@@ -2828,6 +2829,7 @@ __all__ = [
     "fft",
     "fft_ifftshift",
     "fft_irfftn",
+    "fft_r2c_backward",
     "fft_rfft",
     "fill_diagonal_",
     "fill_scalar",
