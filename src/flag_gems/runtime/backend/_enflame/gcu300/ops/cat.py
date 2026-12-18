@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.cat import _cat_graph, _needs_graph_op
+from flag_gems.utils.memory_overlap import assert_no_overlap
 from flag_gems.utils.shape_utils import MemOverlap, has_internal_overlapping
 
 from .clone import clone
@@ -421,10 +422,10 @@ def cat_out(
     *,
     out: torch.Tensor,
 ) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME_GCU300 CAT_OUT")
     A = list(A)
     if _needs_graph_op(A, out):
         return torch.ops.flag_gems._cat_out_graph_v1.default(A, dim, out)
+    logger.debug("GEMS_ENFLAME_GCU300 CAT_OUT")
     return _cat_out_forward(A, dim, out)
 
 
@@ -443,7 +444,36 @@ def _cat_run_out_kernel(tensors, dim, out_shape, out):
         copy_(out, buffer)
 
 
+def _needs_common_cat(A):
+    # GCU handles strided operands with its own copy kernels. Keep empty
+    # operands for dtype promotion and use the shared contract for casts.
+    return any(
+        t.ndim == 0
+        or t.numel() == 0
+        or t.numel() > 2**31 - 1
+        or t.device != A[0].device
+        or t.dtype != A[0].dtype
+        for t in A
+    )
+
+
 def _cat_out_forward(A, dim, out):
+    if _needs_common_cat(A) or any(
+        t.device != out.device or t.dtype != out.dtype for t in A
+    ):
+        from flag_gems.ops.cat import _cat_out_impl
+
+        return _cat_out_impl(A, dim, out=out)
+
+    # Apply the same write checks in eager and PrivateUse1 graph execution,
+    # before a resize can hide aliasing or change the original strides.
+    if has_internal_overlapping(out) == MemOverlap.Yes:
+        raise RuntimeError("cat.out has internal overlap")
+    output_numel = sum(t.numel() for t in A)
+    for tensor in A:
+        assert_no_overlap(out, tensor)
+        if output_numel != out.numel():
+            assert_no_overlap(out, tensor, destination_numel=output_numel)
     if _should_use_uint8_view_path(A):
         mode, payload, original_dtype = _cat_build_working_list_uint8_view(A, dim)
         if mode == "single":
@@ -487,16 +517,20 @@ def _cat_out_forward(A, dim, out):
 def cat(
     A: Union[Tuple[torch.Tensor, ...], List[torch.Tensor]], dim: int = 0
 ) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME_GCU300 CAT")
     A = list(A)
     if _needs_graph_op(A) or (
         torch.is_grad_enabled() and any(t.requires_grad for t in A)
     ):
         return _cat_graph(A, dim)
+    logger.debug("GEMS_ENFLAME_GCU300 CAT")
     return _cat_forward(A, dim)
 
 
 def _cat_forward(A, dim=0):
+    if _needs_common_cat(A):
+        from flag_gems.ops.cat import _cat_forward as common_cat_forward
+
+        return common_cat_forward(A, dim)
     if _should_use_uint8_view_path(A):
         mode, payload, original_dtype = _cat_build_working_list_uint8_view(A, dim)
         if mode == "single":
