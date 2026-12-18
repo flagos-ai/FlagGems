@@ -534,6 +534,10 @@ def ref_fmod(a, b):
     # follows the exact remainder, which is what this reference produces.
     # Other backends keep the on-device reference (their eager implementation
     # matches it).
+    if flag_gems.vendor_name == "ascend" and isinstance(b, bool):
+        # aclnnFmodScalar rejects a DT_BOOL scalar (error 161002); match
+        # PyTorch's scalar promotion by passing the equivalent integer.
+        b = int(b)
     if flag_gems.vendor_name != "kunlunxin":
         return torch.fmod(a, b)
     a_cpu = a.cpu().to(torch.float64) if isinstance(a, torch.Tensor) else a
