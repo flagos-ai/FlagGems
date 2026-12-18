@@ -776,10 +776,17 @@ torch.testing.assert_close(grad.cpu(), -torch.ones_like(x.cpu()), rtol=0, atol=0
 @pytest.mark.neg
 @pytest.mark.neg_backward
 @pytest.mark.skipif(
-    flag_gems.vendor_name != "nvidia",
-    reason="Exact CUDA NaN canonicalization is specific to the NVIDIA backend",
+    flag_gems.vendor_name not in ("nvidia", "hygon"),
+    reason="Exhaustive NaN bit-pattern coverage is enabled on NVIDIA and Hygon",
 )
-@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES + [torch.float64])
+@pytest.mark.parametrize(
+    "dtype",
+    (
+        [torch.bfloat16]
+        if flag_gems.vendor_name == "hygon"
+        else utils.FLOAT_DTYPES + [torch.float64]
+    ),
+)
 @pytest.mark.parametrize("offset", [False, True])
 def test_neg_nan_payloads_and_signaling_bits(dtype, offset):
     import importlib
