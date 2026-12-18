@@ -17,7 +17,16 @@
 import pytest
 import torch
 
+import flag_gems
+
 from . import base
+
+# LU solve is LAPACK-backed in ATen: float16/bfloat16 are not supported.  The
+# float64 half is gated on the backend capability because devices without
+# float64 (Kunlunxin P800 maps the dtype back to float32) cannot measure it.
+LU_SOLVE_DTYPES = [torch.float32]
+if flag_gems.runtime.device.support_fp64:
+    LU_SOLVE_DTYPES.append(torch.float64)
 
 # (n, nrhs) pairs: n is the order of the LU-factored matrix and nrhs the number
 # of right-hand side columns.
@@ -58,8 +67,7 @@ def test_lu_solve():
     bench = LuSolveBenchmark(
         op_name="lu_solve",
         torch_op=torch.ops.aten.lu_solve,
-        # LU solve is LAPACK-backed in ATen: float16/bfloat16 are not supported.
-        dtypes=[torch.float32, torch.float64],
+        dtypes=LU_SOLVE_DTYPES,
     )
     bench.run()
 
@@ -69,7 +77,6 @@ def test_lu_solve_out():
     bench = LuSolveOutBenchmark(
         op_name="lu_solve_out",
         torch_op=torch.ops.aten.lu_solve.out,
-        # LU solve is LAPACK-backed in ATen: float16/bfloat16 are not supported.
-        dtypes=[torch.float32, torch.float64],
+        dtypes=LU_SOLVE_DTYPES,
     )
     bench.run()

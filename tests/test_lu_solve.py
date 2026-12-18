@@ -160,8 +160,15 @@ def test_lu_solve_out_non_contiguous(dtype):
 def test_lu_solve_dtype_mismatch():
     n, nrhs = 4, 2
     B, LU, pivots = _make_inputs(n, nrhs, torch.float32)
+    if flag_gems.vendor_name == "kunlunxin":
+        # P800 has no float64: torch silently keeps .double() in float32 here,
+        # so the mismatched operand has to be built with a 16-bit float dtype.
+        mismatched = LU.to(torch.bfloat16)
+    else:
+        mismatched = LU.double()
+    assert mismatched.dtype != B.dtype
     with pytest.raises(ValueError, match="same dtype"):
-        flag_gems.lu_solve(B, LU.double(), pivots)
+        flag_gems.lu_solve(B, mismatched, pivots)
 
 
 @pytest.mark.lu_solve
