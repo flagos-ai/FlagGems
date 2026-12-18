@@ -170,6 +170,18 @@ def scatter_forward(self, dim, index, src):
     if not -self.ndim <= dim < self.ndim:
         raise IndexError("scatter dimension out of range")
     dim %= self.ndim
+    if index.numel():
+        if dim >= max(1, src.ndim):
+            raise IndexError("scatter dimension out of range for src")
+        if index.ndim != self.ndim or index.ndim != src.ndim:
+            raise RuntimeError(
+                "scatter expects self, index and src to have the same rank"
+            )
+        for axis, size in enumerate(index.shape):
+            if size > src.size(axis) or (axis != dim and size > self.size(axis)):
+                raise RuntimeError(
+                    "scatter index exceeds src or non-scatter input dimensions"
+                )
     out = copy_tensor(self)
     if index.numel():
         scatter_set_kernel[triton.cdiv(index.numel(), 256),](

@@ -489,3 +489,18 @@ def test_frozen_larger_source():
     )
     with pytest.raises(IndexError):
         flag_gems.scatter(x, 2, index, src)
+
+
+@pytest.mark.scatter
+@pytest.mark.scatter_backward
+@pytest.mark.parametrize("shape", [(1, 1), (2, 0), (2,), (3, 1)])
+def test_invalid_scatter_shape(shape):
+    x = torch.randn(2, 3, device=flag_gems.device, requires_grad=True)
+    index = torch.tensor([[0], [2], [1]], device=x.device)[
+        : shape[0] if shape[0] == 3 else 2
+    ]
+    src = torch.randn(shape, device=x.device)
+    error = IndexError if len(shape) == 1 else RuntimeError
+    for fn in (torch.scatter, flag_gems.scatter):
+        with pytest.raises(error):
+            fn(x, 1, index, src)
