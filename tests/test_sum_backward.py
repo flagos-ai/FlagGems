@@ -58,7 +58,8 @@ def test_sum_backward_zero_grad(dtype):
     out_grad = torch.full([], 2.5, dtype=dtype, device=flag_gems.device)
     (res_in_grad,) = torch.autograd.grad(res_out, inp, out_grad)
 
-    assert torch.allclose(res_in_grad, torch.full_like(res_in_grad, 2.5))
+    expected = torch.full_like(utils.to_reference(inp), 2.5)
+    utils.gems_assert_close(res_in_grad, expected, dtype)
 
 
 @pytest.mark.sum_backward
@@ -104,13 +105,7 @@ def test_sum_backward_dispatch(dim, keepdim, shape):
     expected = torch.autograd.grad(
         refs, ref_inp, tuple(utils.to_reference(g, True) for g in grads)
     )[0]
-    torch.testing.assert_close(
-        actual.cpu(),
-        expected.to(dtype=actual.dtype).cpu(),
-        rtol=2e-4,
-        atol=2e-5,
-        equal_nan=True,
-    )
+    utils.gems_assert_close(actual, expected, inp.dtype, equal_nan=True, atol=2e-5)
 
 
 @pytest.mark.sum_backward
@@ -130,7 +125,7 @@ def test_sum_backward_scalar_dispatch(dim, keepdim):
     grad = torch.randn_like(res)
     actual = torch.autograd.grad(res, inp, grad)[0]
     expected = torch.autograd.grad(ref, ref_inp, utils.to_reference(grad, True))[0]
-    torch.testing.assert_close(actual.cpu(), expected.to(actual.dtype).cpu())
+    utils.gems_assert_close(actual, expected, inp.dtype)
 
 
 @pytest.mark.sum_backward
