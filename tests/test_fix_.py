@@ -294,7 +294,7 @@ def test_fix_ascend_strided_storage(dtype, caplog):
     actual = inp.cpu()
     utils.gems_assert_equal(actual, ref, equal_nan=True)
     non_nan = ~ref.isnan()
-    assert torch.equal(actual[non_nan].signbit(), ref[non_nan].signbit())
+    utils.gems_assert_equal(actual[non_nan].signbit(), ref[non_nan].signbit())
 
 
 @pytest.mark.fix_
@@ -307,7 +307,7 @@ def test_fix_ascend_version():
     assert inp._version == version + 1
     actual = inp.cpu()
     utils.gems_assert_equal(actual, ref)
-    assert torch.equal(actual.signbit(), ref.signbit())
+    utils.gems_assert_equal(actual.signbit(), ref.signbit())
 
 
 @pytest.mark.fix_
@@ -352,7 +352,7 @@ def test_fix_ascend_forward_ad(strided):
     actual = run(values.to(flag_gems.device), flag_gems.fix_)
     for output, reference in zip(actual, expected):
         utils.gems_assert_equal(output, reference)
-    assert torch.equal(actual[0].signbit(), expected[0].signbit())
+    utils.gems_assert_equal(actual[0].signbit(), expected[0].signbit())
 
 
 @pytest.mark.fix_
