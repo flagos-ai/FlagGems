@@ -19,8 +19,6 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
-IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
-
 
 @pytest.mark.xlogy
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
@@ -31,11 +29,7 @@ def test_xlogy(shape, dtype):
     y = torch.rand(shape, dtype=dtype, device=flag_gems.device) * 5.0 + 0.01
 
     ref_x = utils.to_reference(x, True)
-    if IS_KUNLUNXIN and ref_x.device.type != "cpu":
-        ref_x = ref_x.cpu()
     ref_y = utils.to_reference(y, True)
-    if IS_KUNLUNXIN and ref_y.device.type != "cpu":
-        ref_y = ref_y.cpu()
     ref_out = torch.xlogy(ref_x, ref_y)
 
     res_out = flag_gems.xlogy(x, y)
@@ -51,11 +45,7 @@ def test_xlogy_out(shape, dtype):
     y = torch.rand(shape, dtype=dtype, device=flag_gems.device) * 5.0 + 0.01
 
     ref_x = utils.to_reference(x, True)
-    if IS_KUNLUNXIN and ref_x.device.type != "cpu":
-        ref_x = ref_x.cpu()
     ref_y = utils.to_reference(y, True)
-    if IS_KUNLUNXIN and ref_y.device.type != "cpu":
-        ref_y = ref_y.cpu()
     ref_out_buf = torch.empty(shape, dtype=ref_x.dtype, device=ref_x.device)
     ref_out = torch.ops.aten.xlogy.OutTensor(ref_x, ref_y, out=ref_out_buf)
 
@@ -77,11 +67,7 @@ def test_xlogy_special_values(dtype):
     )
 
     ref_x = utils.to_reference(x, True)
-    if IS_KUNLUNXIN and ref_x.device.type != "cpu":
-        ref_x = ref_x.cpu()
     ref_y = utils.to_reference(y, True)
-    if IS_KUNLUNXIN and ref_y.device.type != "cpu":
-        ref_y = ref_y.cpu()
     ref_out = torch.xlogy(ref_x, ref_y)
 
     res_out = flag_gems.xlogy(x, y)
@@ -97,8 +83,6 @@ def test_xlogy_tensor_scalar(shape, dtype):
     scalar = 3.5
 
     ref_x = utils.to_reference(x, True)
-    if IS_KUNLUNXIN and ref_x.device.type != "cpu":
-        ref_x = ref_x.cpu()
     ref_out = torch.xlogy(ref_x, scalar)
 
     res_out = flag_gems.xlogy_tensor_scalar(x, scalar)
@@ -114,8 +98,6 @@ def test_xlogy_tensor_scalar_out(shape, dtype):
     scalar = 3.5
 
     ref_x = utils.to_reference(x, True)
-    if IS_KUNLUNXIN and ref_x.device.type != "cpu":
-        ref_x = ref_x.cpu()
     ref_out_buf = torch.empty(shape, dtype=ref_x.dtype, device=ref_x.device)
     ref_out = torch.ops.aten.xlogy.OutScalar_Other(ref_x, scalar, out=ref_out_buf)
 
@@ -133,8 +115,6 @@ def test_xlogy_scalar_tensor(shape, dtype):
     y = torch.rand(shape, dtype=dtype, device=flag_gems.device) * 5.0 + 0.01
 
     ref_y = utils.to_reference(y, True)
-    if IS_KUNLUNXIN and ref_y.device.type != "cpu":
-        ref_y = ref_y.cpu()
     ref_out = torch.xlogy(scalar, ref_y)
 
     res_out = flag_gems.xlogy_scalar_tensor(scalar, y)
@@ -150,8 +130,6 @@ def test_xlogy_scalar_tensor_out(shape, dtype):
     y = torch.rand(shape, dtype=dtype, device=flag_gems.device) * 5.0 + 0.01
 
     ref_y = utils.to_reference(y, True)
-    if IS_KUNLUNXIN and ref_y.device.type != "cpu":
-        ref_y = ref_y.cpu()
     ref_out_buf = torch.empty(shape, dtype=ref_y.dtype, device=ref_y.device)
     ref_out = torch.ops.aten.xlogy.OutScalar_Self(scalar, ref_y, out=ref_out_buf)
 
@@ -176,18 +154,10 @@ def _make_byte_input(shape, dtype):
 def test_xlogy_byte(shape, dtype):
     x = _make_byte_input(shape, dtype)
     # keep ``other`` positive so ``log`` stays finite for a clean comparison
-    if IS_KUNLUNXIN:
-        # XPU has no device-side uint8 modulo; fold the shift in on CPU.
-        y = (utils.randint_in_range(shape, torch.uint8) % 5 + 1).to(flag_gems.device)
-    else:
-        y = utils.randint_in_range(shape, torch.uint8).to(flag_gems.device) % 5 + 1
+    y = utils.randint_in_range(shape, torch.uint8).to(flag_gems.device) % 5 + 1
 
     ref_x = utils.to_reference(x, True)
-    if IS_KUNLUNXIN and ref_x.device.type != "cpu":
-        ref_x = ref_x.cpu()
     ref_y = utils.to_reference(y, True)
-    if IS_KUNLUNXIN and ref_y.device.type != "cpu":
-        ref_y = ref_y.cpu()
     ref_out = torch.xlogy(ref_x, ref_y)
 
     res_out = flag_gems.xlogy(x, y)
@@ -204,8 +174,6 @@ def test_xlogy_tensor_scalar_byte(shape, dtype):
     scalar = 3.5
 
     ref_x = utils.to_reference(x, True)
-    if IS_KUNLUNXIN and ref_x.device.type != "cpu":
-        ref_x = ref_x.cpu()
     ref_out = torch.xlogy(ref_x, scalar)
 
     res_out = flag_gems.xlogy_tensor_scalar(x, scalar)
@@ -219,14 +187,9 @@ def test_xlogy_tensor_scalar_byte(shape, dtype):
 @pytest.mark.parametrize("dtype", BYTE_DTYPES)
 def test_xlogy_scalar_tensor_byte(shape, dtype):
     scalar = 2.0
-    if IS_KUNLUNXIN:
-        y = (utils.randint_in_range(shape, torch.uint8) % 5 + 1).to(flag_gems.device)
-    else:
-        y = utils.randint_in_range(shape, torch.uint8).to(flag_gems.device) % 5 + 1
+    y = utils.randint_in_range(shape, torch.uint8).to(flag_gems.device) % 5 + 1
 
     ref_y = utils.to_reference(y, True)
-    if IS_KUNLUNXIN and ref_y.device.type != "cpu":
-        ref_y = ref_y.cpu()
     ref_out = torch.xlogy(scalar, ref_y)
 
     res_out = flag_gems.xlogy_scalar_tensor(scalar, y)
@@ -282,11 +245,7 @@ def test_xlogy_value_ranges_x(shape, rng, dtype):
     y = torch.rand(shape, dtype=dtype, device=flag_gems.device) * 5.0 + 0.01
 
     ref_x = utils.to_reference(x, True)
-    if IS_KUNLUNXIN and ref_x.device.type != "cpu":
-        ref_x = ref_x.cpu()
     ref_y = utils.to_reference(y, True)
-    if IS_KUNLUNXIN and ref_y.device.type != "cpu":
-        ref_y = ref_y.cpu()
     ref_out = torch.xlogy(ref_x, ref_y)
     res_out = flag_gems.xlogy(x, y)
     utils.gems_assert_close(res_out, ref_out, dtype)
@@ -303,11 +262,7 @@ def test_xlogy_value_ranges_y(shape, rng):
     y = _make_xlogy_range_input(shape, torch.float32, lo, hi)
 
     ref_x = utils.to_reference(x, True)
-    if IS_KUNLUNXIN and ref_x.device.type != "cpu":
-        ref_x = ref_x.cpu()
     ref_y = utils.to_reference(y, True)
-    if IS_KUNLUNXIN and ref_y.device.type != "cpu":
-        ref_y = ref_y.cpu()
     ref_out = torch.xlogy(ref_x, ref_y)
     res_out = flag_gems.xlogy(x, y)
     utils.gems_assert_close(res_out, ref_out, torch.float32, equal_nan=True)
@@ -323,11 +278,7 @@ def test_xlogy_xy_cross_zero_and_inf(shape):
     y = y.to(flag_gems.device)
 
     ref_x = utils.to_reference(x, True)
-    if IS_KUNLUNXIN and ref_x.device.type != "cpu":
-        ref_x = ref_x.cpu()
     ref_y = utils.to_reference(y, True)
-    if IS_KUNLUNXIN and ref_y.device.type != "cpu":
-        ref_y = ref_y.cpu()
     ref_out = torch.xlogy(ref_x, ref_y)
     res_out = flag_gems.xlogy(x, y)
     utils.gems_assert_close(res_out, ref_out, torch.float32, equal_nan=True)
@@ -344,11 +295,7 @@ def test_xlogy_int_dtypes(shape, dtype):
     y = utils.randint_in_range(shape, dtype, low=1, high=8).to(flag_gems.device)
 
     ref_x = utils.to_reference(x, True)
-    if IS_KUNLUNXIN and ref_x.device.type != "cpu":
-        ref_x = ref_x.cpu()
     ref_y = utils.to_reference(y, True)
-    if IS_KUNLUNXIN and ref_y.device.type != "cpu":
-        ref_y = ref_y.cpu()
     ref_out = torch.xlogy(ref_x, ref_y)
 
     res_out = flag_gems.xlogy(x, y)
@@ -375,11 +322,7 @@ def test_xlogy_broadcast(shapes, dtype):
     y = torch.rand(other_shape, dtype=dtype, device=flag_gems.device) * 5.0 + 0.01
 
     ref_x = utils.to_reference(x, True)
-    if IS_KUNLUNXIN and ref_x.device.type != "cpu":
-        ref_x = ref_x.cpu()
     ref_y = utils.to_reference(y, True)
-    if IS_KUNLUNXIN and ref_y.device.type != "cpu":
-        ref_y = ref_y.cpu()
     ref_out = torch.xlogy(ref_x, ref_y)
     res_out = flag_gems.xlogy(x, y)
     utils.gems_assert_close(res_out, ref_out, dtype)
@@ -419,11 +362,7 @@ def test_xlogy_params(shape, val, dtype):
     y = torch.rand(shape, dtype=dtype, device=flag_gems.device) * 5.0 + 0.01
 
     ref_x = utils.to_reference(x, True)
-    if IS_KUNLUNXIN and ref_x.device.type != "cpu":
-        ref_x = ref_x.cpu()
     ref_y = utils.to_reference(y, True)
-    if IS_KUNLUNXIN and ref_y.device.type != "cpu":
-        ref_y = ref_y.cpu()
     ref_out = torch.xlogy(ref_x, ref_y)
     res_out = flag_gems.xlogy(x, y)
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
@@ -445,8 +384,6 @@ def test_xlogy_tensor_scalar_value_ranges(shape, rng, dtype):
     x = _make_xlogy_range_input(shape, dtype, lo, hi)
 
     ref_x = utils.to_reference(x, True)
-    if IS_KUNLUNXIN and ref_x.device.type != "cpu":
-        ref_x = ref_x.cpu()
     ref_out = torch.xlogy(ref_x, 1.0)
     res_out = flag_gems.xlogy_tensor_scalar(x, 1.0)
     utils.gems_assert_close(res_out, ref_out, dtype)
@@ -462,8 +399,6 @@ def test_xlogy_tensor_scalar_int_dtypes(shape, rng, dtype):
     x = utils.make_range_input(shape, dtype, rng).to(flag_gems.device)
 
     ref_x = utils.to_reference(x, True)
-    if IS_KUNLUNXIN and ref_x.device.type != "cpu":
-        ref_x = ref_x.cpu()
     ref_out = torch.xlogy(ref_x, 2.5)
     res_out = flag_gems.xlogy_tensor_scalar(x, 2.5)
 
@@ -481,8 +416,6 @@ def test_xlogy_tensor_scalar_params(shape, val, dtype):
     x = torch.randn(shape, dtype=dtype, device=flag_gems.device)
 
     ref_x = utils.to_reference(x, True)
-    if IS_KUNLUNXIN and ref_x.device.type != "cpu":
-        ref_x = ref_x.cpu()
     ref_out = torch.xlogy(ref_x, val)
     res_out = flag_gems.xlogy_tensor_scalar(x, val)
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
@@ -496,8 +429,6 @@ def test_xlogy_tensor_scalar_zero_and_special_scalar(shape, dtype):
     x = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     for scalar in (0.0, -0.0, float("nan"), float("inf"), float("-inf")):
         ref_x = utils.to_reference(x, True)
-        if IS_KUNLUNXIN and ref_x.device.type != "cpu":
-            ref_x = ref_x.cpu()
         ref_out = torch.xlogy(ref_x, scalar)
         res_out = flag_gems.xlogy_tensor_scalar(x, scalar)
         utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
@@ -514,8 +445,6 @@ def test_xlogy_scalar_tensor_value_ranges(shape, rng, dtype):
     y = _make_xlogy_range_input(shape, dtype, lo, hi)
 
     ref_y = utils.to_reference(y, True)
-    if IS_KUNLUNXIN and ref_y.device.type != "cpu":
-        ref_y = ref_y.cpu()
     ref_out = torch.xlogy(2.0, ref_y)
     res_out = flag_gems.xlogy_scalar_tensor(2.0, y)
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
@@ -531,8 +460,6 @@ def test_xlogy_scalar_tensor_int_dtypes(shape, rng, dtype):
     y = utils.make_range_input(shape, dtype, rng).to(flag_gems.device)
 
     ref_y = utils.to_reference(y, True)
-    if IS_KUNLUNXIN and ref_y.device.type != "cpu":
-        ref_y = ref_y.cpu()
     ref_out = torch.xlogy(1.5, ref_y)
     res_out = flag_gems.xlogy_scalar_tensor(1.5, y)
 
@@ -550,8 +477,6 @@ def test_xlogy_scalar_tensor_params(shape, val, dtype):
     y = torch.rand(shape, dtype=dtype, device=flag_gems.device) * 5.0 + 0.01
 
     ref_y = utils.to_reference(y, True)
-    if IS_KUNLUNXIN and ref_y.device.type != "cpu":
-        ref_y = ref_y.cpu()
     ref_out = torch.xlogy(val, ref_y)
     res_out = flag_gems.xlogy_scalar_tensor(val, y)
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
@@ -566,8 +491,6 @@ def test_xlogy_scalar_tensor_zero_scalar(shape, dtype):
     y = _make_xlogy_range_input(shape, dtype, 0.0, 1.0)
 
     ref_y = utils.to_reference(y, True)
-    if IS_KUNLUNXIN and ref_y.device.type != "cpu":
-        ref_y = ref_y.cpu()
     ref_out = torch.xlogy(0.0, ref_y)
     res_out = flag_gems.xlogy_scalar_tensor(0.0, y)
     utils.gems_assert_close(res_out, ref_out, dtype)
@@ -584,8 +507,6 @@ def test_xlogy_tensor_scalar_broadcast_input(shape, dtype):
     x = base.expand(shape)
 
     ref_x = utils.to_reference(x, True)
-    if IS_KUNLUNXIN and ref_x.device.type != "cpu":
-        ref_x = ref_x.cpu()
     ref_out = torch.xlogy(ref_x, 1.5)
     res_out = flag_gems.xlogy_tensor_scalar(x, 1.5)
     utils.gems_assert_close(res_out, ref_out, dtype)
@@ -599,8 +520,6 @@ def test_xlogy_scalar_tensor_broadcast_input(shape, dtype):
     y = base.expand(shape)
 
     ref_y = utils.to_reference(y, True)
-    if IS_KUNLUNXIN and ref_y.device.type != "cpu":
-        ref_y = ref_y.cpu()
     ref_out = torch.xlogy(2.0, ref_y)
     res_out = flag_gems.xlogy_scalar_tensor(2.0, y)
     utils.gems_assert_close(res_out, ref_out, dtype)

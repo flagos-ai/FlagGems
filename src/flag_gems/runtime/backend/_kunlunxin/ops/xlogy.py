@@ -82,7 +82,7 @@ def _pick_block(n_elements):
     # `pointwise_dynamic` at n >= _GATE.  The two *scalar* launchers do reach
     # them: `_launch_tensor_scalar` / `_launch_scalar_tensor` only short-circuit
     # for a 1-element Tensor operand and then hand any n to this function, so
-    # the tensor-scalar xlogy entry point with n >= 1M lowers to the plain
+    # `torch.xlogy(tensor, scalar)` with n >= 1M lowers to the plain
     # masked/unmasked scalar kernels here.  Dropping these branches therefore
     # silently regressed those two paths (measured on XPU: fp32 n=16.7M
     # 0.078 -> 0.131 ms, fp16 n=2**30 2.51 -> 7.54 ms), so they are kept.
@@ -245,54 +245,6 @@ def xlogy_tensor_scalar_ptr_kernel_unmasked(
 
 
 @triton.jit
-def _log_precise(y):
-    # The XPU ``tl.log`` lowers to a fast approximation whose relative error
-    # grows to ~1.4e-4 near y == 1 (measured against the fp64 truth), while the
-    # CPU libm logf used by the reference stays within ~0.5 ULP.  For the
-    # scalar-tensor overloads a large ``x`` (|x| >= _HI_PREC_SCALAR) multiplies
-    # that log error up to an absolute difference that exceeds the fp32
-    # tolerance; the tests sweep int64 scalars like 2**63 - 1.  Computing the
-    # log through fp64 restores the ~1e-9 absolute error of the reference.
-    #
-    # y = m * 2**e with m in [1, 2); log(y) = e*ln2 + log(m), and
-    # log(m) = 2*atanh((m-1)/(m+1)) with z = (m-1)/(m+1) in [0, 1/3), whose
-    # Taylor series converges to < 1e-15 at z = 1/3 by the z**25 term used here.
-    y64 = y.to(tl.float64)
-    xi = y64.to(tl.int64, bitcast=True)
-    e = ((xi >> 52) & 0x7FF) - 1023
-    mm = (xi & 0xFFFFFFFFFFFFF) | 0x3FF0000000000000
-    mf = mm.to(tl.float64, bitcast=True)
-    z = (mf - 1.0) / (mf + 1.0)
-    z2 = z * z
-    p = z2
-    s = 1.0 + p / 3.0
-    p = p * z2
-    s = s + p / 5.0
-    p = p * z2
-    s = s + p / 7.0
-    p = p * z2
-    s = s + p / 9.0
-    p = p * z2
-    s = s + p / 11.0
-    p = p * z2
-    s = s + p / 13.0
-    p = p * z2
-    s = s + p / 15.0
-    p = p * z2
-    s = s + p / 17.0
-    p = p * z2
-    s = s + p / 19.0
-    p = p * z2
-    s = s + p / 21.0
-    p = p * z2
-    s = s + p / 23.0
-    p = p * z2
-    s = s + p / 25.0
-    res = e.to(tl.float64) * 0.6931471805599453 + 2.0 * z * s
-    return res.to(tl.float32)
-
-
-@triton.jit
 def xlogy_scalar_tensor_kernel(
     y_ptr,
     out_ptr,
@@ -300,7 +252,6 @@ def xlogy_scalar_tensor_kernel(
     x_val,
     BLOCK_SIZE: tl.constexpr,
     EXACT: tl.constexpr,
-    HI_PREC: tl.constexpr,
 ):
     pid = ext.program_id(0)
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -308,18 +259,12 @@ def xlogy_scalar_tensor_kernel(
     y = tl.load(y_ptr + offset, mask=mask, other=1).to(tl.float32)
     x = x_val.to(tl.float32)
     if EXACT:
-        if HI_PREC:
-            prod = x * _log_precise(y)
-        else:
-            prod = x * tl.log(y)
+        prod = x * tl.log(y)
         res = tl.where(x == 0.0, 0.0, prod)
         res = tl.where(y != y, prod, res)
         tl.store(out_ptr + offset, res.to(out_ptr.dtype.element_ty), mask=mask)
     else:
-        if HI_PREC:
-            res = x * _log_precise(y)
-        else:
-            res = x * tl.log(y)
+        res = x * tl.log(y)
         tl.store(out_ptr + offset, res.to(out_ptr.dtype.element_ty), mask=mask)
 
 
@@ -330,25 +275,18 @@ def xlogy_scalar_tensor_kernel_unmasked(
     x_val,
     BLOCK_SIZE: tl.constexpr,
     EXACT: tl.constexpr,
-    HI_PREC: tl.constexpr,
 ):
     pid = ext.program_id(0)
     offset = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     y = tl.load(y_ptr + offset).to(tl.float32)
     x = x_val.to(tl.float32)
     if EXACT:
-        if HI_PREC:
-            prod = x * _log_precise(y)
-        else:
-            prod = x * tl.log(y)
+        prod = x * tl.log(y)
         res = tl.where(x == 0.0, 0.0, prod)
         res = tl.where(y != y, prod, res)
         tl.store(out_ptr + offset, res.to(out_ptr.dtype.element_ty))
     else:
-        if HI_PREC:
-            res = x * _log_precise(y)
-        else:
-            res = x * tl.log(y)
+        res = x * tl.log(y)
         tl.store(out_ptr + offset, res.to(out_ptr.dtype.element_ty))
 
 
@@ -367,12 +305,12 @@ def xlogy_scalar_tensor_ptr_kernel(
     y = tl.load(y_ptr + offset, mask=mask, other=1).to(tl.float32)
     x = tl.load(x_ptr).to(tl.float32)
     if EXACT:
-        prod = x * _log_precise(y)
+        prod = x * tl.log(y)
         res = tl.where(x == 0.0, 0.0, prod)
         res = tl.where(y != y, prod, res)
         tl.store(out_ptr + offset, res.to(out_ptr.dtype.element_ty), mask=mask)
     else:
-        res = x * _log_precise(y)
+        res = x * tl.log(y)
         tl.store(out_ptr + offset, res.to(out_ptr.dtype.element_ty), mask=mask)
 
 
@@ -389,12 +327,12 @@ def xlogy_scalar_tensor_ptr_kernel_unmasked(
     y = tl.load(y_ptr + offset).to(tl.float32)
     x = tl.load(x_ptr).to(tl.float32)
     if EXACT:
-        prod = x * _log_precise(y)
+        prod = x * tl.log(y)
         res = tl.where(x == 0.0, 0.0, prod)
         res = tl.where(y != y, prod, res)
         tl.store(out_ptr + offset, res.to(out_ptr.dtype.element_ty))
     else:
-        res = x * _log_precise(y)
+        res = x * tl.log(y)
         tl.store(out_ptr + offset, res.to(out_ptr.dtype.element_ty))
 
 
@@ -552,13 +490,6 @@ def _launch_scalar_tensor(y, out, x_val):
             )
         return
     x_val = float(x_val)
-    # The XPU fast ``tl.log`` has ~1.4e-4 relative error near y == 1 (vs the
-    # CPU logf's ~0.5 ULP), which a large scalar ``x`` multiplies into an
-    # absolute difference beyond the fp32 tolerance (the tests sweep int64
-    # scalars up to 2**63 - 1).  Use the fp64-precision log path whenever the
-    # scalar is large enough to expose it; the common benchmark scalar (2.0)
-    # and small/float scalars keep the fast path.
-    hi_prec = abs(x_val) >= _HI_PREC_SCALAR
     block_size, num_warps, masked = _pick_block(n_elements)
     exact = _exact_scalar_tensor(n_elements, x_val)
     if masked:
@@ -570,7 +501,6 @@ def _launch_scalar_tensor(y, out, x_val):
             x_val,
             BLOCK_SIZE=block_size,
             EXACT=exact,
-            HI_PREC=hi_prec,
             num_warps=num_warps,
             unroll_num=UNROLL_NUM,
             buffer_size_limit=BUFFER_SIZE_LIMIT,
@@ -584,7 +514,6 @@ def _launch_scalar_tensor(y, out, x_val):
             x_val,
             BLOCK_SIZE=block_size,
             EXACT=exact,
-            HI_PREC=hi_prec,
             num_warps=num_warps,
             unroll_num=UNROLL_NUM,
             buffer_size_limit=BUFFER_SIZE_LIMIT,
@@ -744,13 +673,6 @@ def xlogy_tensor_scalar(self, other):
     x = self if self.is_contiguous() else self.contiguous()
     if isinstance(other, torch.Tensor):
         other = other.item()
-    # ATen promotes integral operands to float32 (xlogy is a float op), but
-    # ``_xlogy_ts_run`` writes into ``empty_like(x)``; upcast first so the
-    # result dtype and the stored values match ATen (mirrors the
-    # ``xlogy`` / ``xlogy_scalar_tensor`` type_promotion).
-    _, result_dtype = type_promotion(self, other, type_promotion=_PROMOTION)
-    if result_dtype != x.dtype:
-        x = x.to(result_dtype)
     return _xlogy_ts_run(x, other)
 
 
@@ -883,12 +805,6 @@ _XLOGY_TS_BUFFER_SIZE_LIMIT = 8192
 # 2-byte dtypes.
 _XLOGY_TS_SMALL_BYTES = 2048
 _XLOGY_TS_INF = float("inf")
-# |x| at or above which the fp64-precision log path is used for the
-# scalar-tensor overloads (see ``_log_precise``).  Chosen so that the fast
-# tl.log's ~3.5e-8 absolute error near y == 1 stays under the fp32
-# atol=1e-4 for every smaller scalar: 1e-4 / 3.5e-8 ~= 2857, so 2048 keeps a
-# comfortable margin while leaving the benchmark scalar (2.0) on the fast path.
-_HI_PREC_SCALAR = 2048
 
 
 def _xlogy_ts_run(x, other):
