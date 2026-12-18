@@ -377,10 +377,12 @@ def _restore_registrar_state():
 
 @pytest.mark.unsafe_index_put_backward
 @pytest.mark.parametrize("accumulate", [False, True])
-def test_cpu_column_indices(accumulate):
+@pytest.mark.parametrize("strided", [False, True])
+def test_cpu_column_indices(accumulate, strided):
     x = torch.randn(2, 3, device=flag_gems.device, requires_grad=True)
     v = torch.randn(2, 2, device=x.device, requires_grad=True)
-    idx = [None, torch.tensor([0, 2], device="cpu")]
+    index = torch.tensor([0, 99, 2, 99], device="cpu")[::2]
+    idx = [None, index if strided else index.contiguous()]
     grad = torch.randn_like(x)
     y = flag_gems.unsafe_index_put(x, idx, v, accumulate)
     ref = torch.ops.aten._unsafe_index_put(x, idx, v, accumulate)

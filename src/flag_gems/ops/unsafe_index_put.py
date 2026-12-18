@@ -63,6 +63,10 @@ def prepare_index(inputs, p, slots):
         index = indices[1]
         if index.ndim != 1 or index.dtype not in (torch.int64, torch.int32):
             return None
+        # A device transfer can compact a strided CPU index. Let the
+        # general path derive strides from the transferred tensor.
+        if index.device != x.device:
+            return None
         d, k = (shape[1], index.numel())
         if not 0 < d <= 256 or not 0 < k <= 128 or inputs[1].shape != (shape[0], k):
             return None
