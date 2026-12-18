@@ -541,6 +541,16 @@ def scan_then_fan_loop(inp, out, out_indices, A, B, C, dtype):
     scan_then_fan(inp, out, out_indices, A, B, C, dtype)
 
 
+@libentry()
+@triton.jit
+def _int_to_bool_kernel(src_ptr, dst_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+    pid = ext.program_id(0)
+    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < n_elements
+    vals = tl.load(src_ptr + offsets, mask=mask, other=0)
+    tl.store(dst_ptr + offsets, vals != 0, mask=mask)
+
+
 def cummax(
     input: Tensor,
     dim: int,
@@ -556,11 +566,14 @@ def cummax(
     for i in range(dim):
         M *= shape[i]
     input = input.contiguous()
+    if input.numel() == 0:
+        out = torch.empty_like(input, dtype=input.dtype)
+        out_indices = torch.empty_like(input, dtype=torch.int64)
+        return out, out_indices
     K = input.numel() // M // N
 
-    dtype = input.dtype
-    if dtype is torch.bool:
-        dtype = torch.int64
+    is_bool = input.dtype is torch.bool
+    dtype = torch.int64 if is_bool else input.dtype
     out = torch.empty_like(input, dtype=dtype)
     out_indices = torch.empty_like(input, dtype=torch.int64)
 
@@ -574,6 +587,13 @@ def cummax(
         scan_then_fan(input, out, out_indices, M, N, K, compute_dtype)
     else:
         scan_then_fan_loop(input, out, out_indices, M, N, K, compute_dtype)
+    if is_bool:
+        bool_out = torch.empty_like(input, dtype=torch.bool)
+        n_elements = input.numel()
+        grid = (triton.cdiv(n_elements, 1024),)
+        with torch_device_fn.device(input.device):
+            _int_to_bool_kernel[grid](out, bool_out, n_elements, BLOCK_SIZE=1024)
+        out = bool_out
     return out, out_indices
 
 
