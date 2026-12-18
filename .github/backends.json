@@ -134,6 +134,7 @@
     "vendor": "nvidia",
     "runner_label": "h20-cu128",
     "command_aliases": ["h20-cu128", "h100"],
+    "command_runners": {"h100": "h100"},
     "compiler": "triton",
     "label": "vendor/NVIDIA",
     "gpu_check": "tools/gpu_check_nvidia.sh",
@@ -144,6 +145,7 @@
     "vendor": "nvidia",
     "runner_label": "h20",
     "command_aliases": ["h20", "a100"],
+    "command_runners": {"a100": "a100"},
     "label": "vendor/NVIDIA",
     "gpu_check": "tools/gpu_check_nvidia.sh",
     "enabled": true
