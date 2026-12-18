@@ -17,7 +17,12 @@ import torch
 
 import flag_gems
 
-from .accuracy_utils import FLOAT_DTYPES, gems_assert_close, to_reference
+from .accuracy_utils import (
+    FLOAT_DTYPES,
+    gems_assert_close,
+    gems_assert_equal,
+    to_reference,
+)
 from .conftest import QUICK_MODE
 
 FLOAT_DTYPES = [torch.float32] if QUICK_MODE else FLOAT_DTYPES
@@ -337,3 +342,56 @@ def test_avg_pool3d_backward_ascend_strided_grad(dtype):
     )
     actual = flag_gems.avg_pool3d_backward(grad, inp, *params)
     gems_assert_close(actual, expected, dtype, reduce_dim=24**2)
+
+
+@pytest.mark.avg_pool3d_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend override")
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.parametrize("stride", [None, []])
+@pytest.mark.parametrize(
+    "padding, ceil_mode", [((0, 0, 0), False), ((0, 1, 1), False), ((0, 1, 1), True)]
+)
+@pytest.mark.parametrize(
+    "shape,kernel",
+    [
+        ((2, 5, 7, 19, 137), (2, 3, 4)),
+        ((4, 128, 17, 33, 65), (3, 3, 3)),  # Odd plane boundaries after 2**24.
+    ],
+)
+def test_avg_pool3d_backward_default_stride(
+    dtype, stride, padding, ceil_mode, shape, kernel
+):
+    """Empty and omitted strides use the kernel size, including partial tiles."""
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    args = (kernel, [], padding, ceil_mode, False, None)
+    ref_inp = to_reference(inp, True)
+    pooled = torch.ops.aten.avg_pool3d.default(ref_inp, *args)
+    grad = torch.randn(pooled.shape, dtype=dtype, device=inp.device)
+    inp_before = to_reference(inp).clone()
+    grad_before = to_reference(grad).clone()
+    expected = torch.ops.aten.avg_pool3d_backward.default(
+        to_reference(grad, True), ref_inp, *args
+    )
+    result = flag_gems.avg_pool3d_backward(grad, inp, kernel, stride, *args[2:])
+    assert result.shape == inp.shape and result.stride() == inp.stride()
+    assert result.data_ptr() not in (inp.data_ptr(), grad.data_ptr())
+    gems_assert_close(result, expected, dtype, reduce_dim=24**2)
+    gems_assert_equal(inp, inp_before)
+    gems_assert_equal(grad, grad_before)
+
+
+@pytest.mark.avg_pool3d_backward
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend override")
+def test_avg_pool3d_backward_aliased_operands(caplog):
+    """The identity window must return independent storage even for aliased inputs."""
+    from .accuracy_utils import gems_log_logger, gems_log_prefix
+
+    inp = torch.randn((3, 5, 7, 9), device=flag_gems.device)
+    before = to_reference(inp).clone()
+    op = flag_gems.avg_pool3d_backward
+    with caplog.at_level("DEBUG", logger=gems_log_logger(op)):
+        result = op(inp, inp, 1, [], 0, False, True, None)
+    assert f"{gems_log_prefix(op)} AVG_POOL3D_BACKWARD" in caplog.text
+    assert result.data_ptr() != inp.data_ptr()
+    gems_assert_equal(inp, before)
+    gems_assert_equal(result, before)
