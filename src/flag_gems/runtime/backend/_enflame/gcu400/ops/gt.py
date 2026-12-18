@@ -76,6 +76,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.scalar_utils import wrap_scalar_to_dtype
+
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
@@ -419,7 +421,7 @@ def gt(A, B):
 
 
 def gt_scalar(A, B):
-    logger.debug("GEMS_ENFLAME GT_SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU400 GT_SCALAR")
     if isinstance(B, (int, float)) and A.dtype in _FLOAT_DTYPES and A.is_contiguous():
         out = torch.empty_like(A, dtype=torch.bool)
         if _gt_scalar_launch(A, out, A.numel(), float(B)):
@@ -518,7 +520,7 @@ class _GtInplaceScalar(torch.autograd.Function):
 
 
 def gt_tensor_(A, B):
-    logger.debug("GEMS_ENFLAME GT_TENSOR_")
+    logger.debug("GEMS_ENFLAME_GCU400 GT_TENSOR_")
     if A.device != B.device:
         B = B.to(A.device)
     grad_enabled = torch.is_grad_enabled()
@@ -532,7 +534,8 @@ def gt_tensor_(A, B):
 
 
 def gt_scalar_(A, B):
-    logger.debug("GEMS_ENFLAME GT_SCALAR_ ")
+    logger.debug("GEMS_ENFLAME_GCU400 GT_SCALAR_ ")
+    B = wrap_scalar_to_dtype(B, A.dtype)
     grad_enabled = torch.is_grad_enabled()
     if grad_enabled:
         _gt_check_inplace_leaf(A)

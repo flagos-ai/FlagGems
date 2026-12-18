@@ -274,7 +274,7 @@ def _outer_fallback(inp, weight):
 class Outer(torch.autograd.Function):
     @staticmethod
     def forward(ctx, inp, weight):
-        logger.debug("GEMS_ENFLAME OUTER")
+        logger.debug("GEMS_ENFLAME_GCU400 OUTER")
         assert inp.ndim == 1 and weight.ndim == 1, "Invalid input"
         ctx.save_for_backward(inp, weight)
         if _fast_path_ok(inp, weight):
@@ -283,7 +283,7 @@ class Outer(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, out_grad):
-        logger.debug("GEMS_ENFLAME OUTER_VJP")
+        logger.debug("GEMS_ENFLAME_GCU400 OUTER_VJP")
         assert out_grad.ndim == 2, "invalide out_grad shape"
 
         inp, weight = ctx.saved_tensors
@@ -297,7 +297,7 @@ class Outer(torch.autograd.Function):
 def outer(inp, weight):
     # Inference / no-grad calls skip the autograd.Function.apply context
     # build (same convention as the sibling gcu400 fused ops).
-    logger.debug("GEMS_ENFLAME OUTER")
+    logger.debug("GEMS_ENFLAME_GCU400 OUTER")
     if (
         not torch.is_grad_enabled() or not (inp.requires_grad or weight.requires_grad)
     ) and _fast_path_ok(inp, weight):
