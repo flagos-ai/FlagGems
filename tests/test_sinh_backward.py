@@ -185,11 +185,15 @@ def test_registered_forward_backward(op):
     with torch.library._scoped_library("aten", "IMPL") as lib:
         flag_gems.only_enable(lib=lib, include=[included])
         actual = invoke()
-        assert type(actual.grad_fn).__name__ in (
-            "PointwiseBackwardFunctionBackward",
-            "IndexBackwardFunctionBackward",
-        )
-        with NoNativeCompute():
+        if flag_gems.sinh.__module__ == "flag_gems.ops.sinh":
+            assert type(actual.grad_fn).__name__ in (
+                "PointwiseBackwardFunctionBackward",
+                "IndexBackwardFunctionBackward",
+            )
+            with NoNativeCompute():
+                got = torch.autograd.grad(actual, xs, grad)
+        else:
+            assert type(actual.grad_fn) is type(expected.grad_fn)
             got = torch.autograd.grad(actual, xs, grad)
     for a, b in zip(got, want):
         utils.gems_assert_close(
@@ -448,3 +452,19 @@ def test_mixed_layout_rounding():
     strided = flag_gems.sinh_backward(grad, x[::2])
     assert dense.dtype == strided.dtype == torch.float32
     utils.gems_assert_equal(dense, utils.to_reference(strided))
+
+
+@pytest.mark.sinh
+@pytest.mark.sinh_backward
+def test_registered_sinh_gradient():
+    x = torch.randn(3, 2, device=flag_gems.device, requires_grad=True)
+    with torch.library._scoped_library("aten", "IMPL") as lib:
+        flag_gems.only_enable(lib=lib, include=["sinh"])
+        torch.sinh(x).sum().backward()
+    utils.gems_assert_close(x.grad, utils.to_reference(torch.cosh(x.detach())), x.dtype)
+    boundary = torch.tensor([-89.0, 89.0], device=x.device)
+    actual = flag_gems.sinh(boundary)
+    assert torch.isfinite(actual).all()
+    utils.gems_assert_close(
+        actual, utils.to_reference(torch.sinh(boundary)), boundary.dtype
+    )

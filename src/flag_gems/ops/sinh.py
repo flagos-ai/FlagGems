@@ -20,6 +20,7 @@ from functools import lru_cache
 import torch
 import triton
 import triton.language as tl
+import triton.language.extra.libdevice as libdevice
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
@@ -252,15 +253,10 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
 @triton.jit
 def sinh_kernel(x):
-    if x.dtype == tl.float64:
-        return (tl_extra_shim.sinh(x)).to(
-            tl.float64 if x.dtype == tl.float64 else tl.float32
-        )
-    # sinh(x) = (exp(x) - exp(-x)) / 2
-    x_f32 = x.to(tl.float32)
-    return ((tl.exp(x_f32) - tl.exp(-x_f32)) * 0.5).to(
-        tl.float64 if x.dtype == tl.float64 else tl.float32
-    )
+    # Keep FP64 inputs in double precision. For FP32, libdevice.sinh
+    # remains finite at 89 where the exponential formula overflows.
+    dtype = tl.float64 if x.dtype == tl.float64 else tl.float32
+    return libdevice.sinh(x.to(dtype))
 
 
 def sinh(A):
