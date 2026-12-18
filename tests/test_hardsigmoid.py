@@ -101,3 +101,36 @@ def test_hardsigmoid_out(shape, dtype):
 
     assert res_out is out
     utils.gems_assert_close(out, ref_out, dtype)
+
+
+@pytest.mark.hardsigmoid
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_hardsigmoid_strided_input(dtype):
+    buf = torch.randn((8, 16), dtype=dtype, device=flag_gems.device)
+    inp = buf[:, ::2]
+    assert not inp.is_contiguous()
+    ref_inp = utils.to_reference(inp, True)
+    ref_out = torch.nn.functional.hardsigmoid(ref_inp)
+
+    res_out = flag_gems.hardsigmoid(inp)
+
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.hardsigmoid_out
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_hardsigmoid_out_strided(dtype):
+    inp = torch.randn((8, 8), dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp, True)
+    ref_values = torch.nn.functional.hardsigmoid(ref_inp)
+
+    out_buf = torch.full((8, 16), -7.0, dtype=dtype, device=flag_gems.device)
+    out_view = out_buf[:, ::2]
+    res_out = flag_gems.hardsigmoid_out(inp, out=out_view)
+
+    assert res_out is out_view
+    utils.gems_assert_close(out_view, ref_values, dtype)
+    utils.gems_assert_equal(
+        out_buf[:, 1::2],
+        torch.full_like(out_buf[:, 1::2], -7.0),
+    )

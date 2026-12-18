@@ -202,3 +202,42 @@ def test_special_logit_out_inf_input(dtype):
     assert torch.equal(
         ref_nan_mask.cpu(), res_nan_mask.cpu()
     ), f"NaN mask mismatch: ref_nan at {ref_nan_mask}, res_nan at {res_nan_mask}"
+
+
+@pytest.mark.special_logit
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_special_logit_strided_input(dtype):
+    torch.manual_seed(0)
+    base = torch.empty((8, 16), device=flag_gems.device, dtype=torch.float32).uniform_(
+        -4.0, 4.0
+    )
+    inp = torch.sigmoid(base).to(dtype=dtype)[:, ::2]
+    assert not inp.is_contiguous()
+    ref_inp = utils.to_reference(inp, True)
+    ref_out = torch.special.logit(ref_inp, eps=1e-6)
+
+    res_out = flag_gems.special_logit(inp, eps=1e-6)
+
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.special_logit_out
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_special_logit_out_strided(dtype):
+    torch.manual_seed(0)
+    base = torch.empty((8, 8), device=flag_gems.device, dtype=torch.float32).uniform_(
+        -4.0, 4.0
+    )
+    inp = torch.sigmoid(base).to(dtype=dtype)
+    ref_inp = utils.to_reference(inp, True)
+    ref_out = torch.special.logit(ref_inp, eps=1e-6)
+
+    out_buf = torch.full((8, 16), -7.0, dtype=dtype, device=flag_gems.device)
+    out_view = out_buf[:, ::2]
+    flag_gems.special_logit_out(inp, eps=1e-6, out=out_view)
+
+    utils.gems_assert_close(out_view, ref_out, dtype)
+    utils.gems_assert_equal(
+        out_buf[:, 1::2],
+        torch.full_like(out_buf[:, 1::2], -7.0),
+    )
