@@ -224,8 +224,17 @@ def scan_then_fan(inp, out, A, B, C, dtype):
 
 
 def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
-    assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
-    dim = dim % inp.ndim
+    is_scalar = inp.ndim == 0
+    if is_scalar:
+        if dim not in (0, -1):
+            raise IndexError(
+                f"Dimension out of range (expected to be in range of [-1, 0], but got {dim})"
+            )
+        inp = inp.reshape(1)
+        dim = 0
+    else:
+        assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
+        dim = dim % inp.ndim
     inp = inp.contiguous()
     if dtype is None:
         dtype = inp.dtype
@@ -252,6 +261,8 @@ def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
     else:  # col scan
         scan_then_fan(inp, out, M, N, K, compute_dtype)
 
+    if is_scalar:
+        return out.reshape(())
     return out
 
 
