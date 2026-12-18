@@ -1686,9 +1686,7 @@ def test_scaled_dot_product_efficient_attention_backward(
     dQ, dK, dV, dBias_gems = result
     ref_dQ, ref_dK, ref_dV = expected[:3]
     ref_dBias = expected[3] if len(expected) == 4 else None
-    grad_atol = (
-        8 * torch.finfo(dtype).eps if flag_gems.vendor_name == "iluvatar" else 1e-4
-    )
+    grad_atol = _bwd_atol(dtype)
     if need_dq:
         utils.gems_assert_close(dQ, ref_dQ, dtype, equal_nan=True, atol=grad_atol)
     else:
