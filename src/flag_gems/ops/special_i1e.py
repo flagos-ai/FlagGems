@@ -179,6 +179,8 @@ def _collapse_dims(x, out):
     for d in dims:
         if merged and merged[-1][1] == d[1] * d[0] and merged[-1][2] == d[2] * d[0]:
             merged[-1][0] *= d[0]
+            merged[-1][1] = d[1]
+            merged[-1][2] = d[2]
         else:
             merged.append(list(d))
     return merged
