@@ -178,6 +178,37 @@ DEFAULT_BENCHMARK_REP_MS = 100
 DEFAULT_BENCHMARK_RETRIES = 10
 
 
+def _ordered_replay(benchmark):
+    """Order the first replay warmup after the caller's pending producers."""
+    if runtime.device.vendor_name != "nvidia":
+        return benchmark
+
+    def run(kernel_call, quantiles):
+        import torch
+
+        caller = torch.cuda.current_stream()
+        warmup_stream = None
+
+        def ordered_call():
+            nonlocal warmup_stream
+            # Triton runs the warmup on a new stream, then synchronizes before
+            # graph capture. Keep the dependency out of the captured graph.
+            if warmup_stream is None:
+                warmup_stream = torch.cuda.current_stream()
+                if warmup_stream != caller:
+                    warmup_stream.wait_stream(caller)
+            return kernel_call()
+
+        try:
+            return benchmark(ordered_call, quantiles)
+        finally:
+            # Also cover a benchmark that exits early after queuing work.
+            if warmup_stream is not None and warmup_stream != caller:
+                caller.wait_stream(warmup_stream)
+
+    return run
+
+
 def _infer_tensor_dtypes(values: Iterable[Any]) -> Tuple[Any, ...]:
     """Return dtypes of tensor kernel arguments in their argument order.
 
@@ -536,6 +567,7 @@ class LibTuner(triton.runtime.Autotuner):
             if use_cuda_graph:
                 from triton.testing import do_bench_cudagraph
 
+                @_ordered_replay
                 def do_bench(kernel_call, quantiles):
                     from flag_gems.runtime import device
 
@@ -973,6 +1005,8 @@ class LibTuner(triton.runtime.Autotuner):
         self.benchmark_protocol = resolved.protocol
         self._benchmark_retries = benchmark_retries
         self.do_bench = resolved.benchmark
+        if resolved.protocol.resolved_mode == BenchmarkMode.REPLAY:
+            self.do_bench = _ordered_replay(self.do_bench)
         self.config_table_name = self._make_config_table_name()
         self.cache = libcache[self.config_table_name]
         try:
