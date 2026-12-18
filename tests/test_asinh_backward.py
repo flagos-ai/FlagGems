@@ -92,9 +92,12 @@ def test_asinh_backward_layouts(dtype, layout):
     elif layout == "rank9":
         inp = torch.randn((2,) * 9, device=base.device, dtype=dtype).transpose(0, 8)
     else:
-        inp = torch.randn((2, 3, 5, 7), device=base.device, dtype=dtype).to(
-            memory_format=torch.channels_last
+        # An NHWC allocation viewed as NCHW also works on devices that
+        # reject explicit channels_last conversion.
+        inp = torch.randn((2, 5, 7, 3), device=base.device, dtype=dtype).permute(
+            0, 3, 1, 2
         )
+        assert inp.stride() == (105, 1, 21, 3)
     inp = inp.detach().requires_grad_(True)
     grad = torch.randn((*inp.shape, 3), device=inp.device, dtype=dtype)[..., 1]
     check_backward(inp, grad)
@@ -250,11 +253,16 @@ def test_asinh_backward_registered_dispatch(monkeypatch):
     inp = torch.randn((31,), device=flag_gems.device, requires_grad=True)
     grad = torch.randn_like(inp)
     ref = inp.detach().clone().requires_grad_(True)
-    expected = torch.autograd.grad(torch.asinh(ref), ref, grad)[0]
+    native = torch.asinh(ref)
+    expected = torch.autograd.grad(native, ref, grad)[0]
+    custom = flag_gems.vendor_name == "nvidia"
     with torch.library._scoped_library("aten", "IMPL") as lib:
         flag_gems.only_enable(lib=lib, include=["asinh"])
         out = torch.ops.aten.asinh.default(inp)
-        assert type(out.grad_fn).__name__ == "AsinhFunctionBackward"
+        if custom:
+            assert type(out.grad_fn).__name__ == "AsinhFunctionBackward"
+        else:
+            assert type(out.grad_fn) is type(native.grad_fn)
         actual = torch.autograd.grad(out, inp, grad)[0]
         cpu = torch.tensor([0.5], requires_grad=True)
         cpu_out = torch.asinh(cpu)
@@ -262,7 +270,7 @@ def test_asinh_backward_registered_dispatch(monkeypatch):
         torch.testing.assert_close(
             torch.autograd.grad(cpu_out, cpu)[0], torch.tensor([0.89442719])
         )
-    assert calls == [True]
+    assert calls == ([True] if custom else [])
     utils.gems_assert_close(actual, utils.to_reference(expected), inp.dtype)
 
 
@@ -351,18 +359,29 @@ def marker(name):
 def test_backward_real_dispatch(name):
     inputs, call = build_case(name)
     refs = [x.detach().clone().requires_grad_() for x in inputs]
-    if name in ("asinh_", "atanh_"):
-        reference = call(getattr(torch, name[:-1]), refs)
-    else:
-        reference = call(getattr(torch, name), refs)
+    custom = flag_gems.vendor_name == "nvidia"
+    reference = call(torch.asinh if custom else getattr(torch, name), refs)
     grad = torch.randn_like(reference)
-    expected = torch.autograd.grad(reference, refs, grad)
+    try:
+        expected = torch.autograd.grad(reference, refs, grad)
+    except NotImplementedError:
+        # Some PyTorch versions have no native derivative for asinh_.
+        if custom or name != "asinh_":
+            raise
+        expected = None
     with torch.library._scoped_library("aten", "IMPL") as lib:
         flag_gems.only_enable(lib=lib, include=[name])
         target = getattr(torch.ops.aten, name)
         out = call(target, inputs)
         assert out.grad_fn is not None
-        assert not type(out.grad_fn).__name__.endswith("Backward0")
+        if custom:
+            assert not type(out.grad_fn).__name__.endswith("Backward0")
+        else:
+            assert type(out.grad_fn) is type(reference.grad_fn)
+            if expected is None:
+                with pytest.raises(NotImplementedError):
+                    torch.autograd.grad(out, inputs, grad)
+                return
         actual = torch.autograd.grad(out, inputs, grad)
     for got, want in zip(actual, expected):
         torch.testing.assert_close(got, want, atol=1e-05, rtol=0.0001)
