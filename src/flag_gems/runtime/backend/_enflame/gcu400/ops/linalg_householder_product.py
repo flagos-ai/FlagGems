@@ -133,6 +133,11 @@ def run(A, tau):
     # by fp32 arithmetic (tolerance is atol=1e-4) with fp64 storage.
     A_w = A if A.dtype == torch.float32 else A.float()
     tau_w = tau if tau.dtype == torch.float32 else tau.float()
+    if A.dim() > 2:
+        # Flattening the batch dims below assumes they are dense; normalize
+        # transposed/permuted batch layouts so the single batch stride is valid.
+        A_w = A_w.contiguous()
+        tau_w = tau_w.contiguous()
 
     if A.dim() == 2:
         batch = 1
@@ -422,6 +427,12 @@ def linalg_householder_product_backward(grad, A, tau):
     A_w = A if A.dtype == torch.float32 else A.float()
     tau_w = tau if tau.dtype == torch.float32 else tau.float()
     grad_w = grad if grad.dtype == torch.float32 else grad.float()
+    if A.dim() > 2:
+        # Flattening the batch dims assumes dense batch strides; materialize
+        # transposed/permuted batch layouts so one batch stride is valid.
+        A_w = A_w.contiguous()
+        tau_w = tau_w.contiguous()
+        grad_w = grad_w.contiguous()
 
     if A.dim() == 2:
         batch = 1

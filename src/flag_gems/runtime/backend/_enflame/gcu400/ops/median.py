@@ -565,6 +565,7 @@ _RADIX_KEY_BYTES = {
 
 _RADIX_BINS = tl.constexpr(256)
 _RADIX_BLOCK = 4096
+_MAX_GRID_X = 65535
 
 
 @libentry()
@@ -583,43 +584,48 @@ def median_radix_hist_kernel(
     """One radix pass: per-element atomic histogram of the ``byte_idx``-th key
     byte over the elements whose already-resolved higher bytes equal the
     current prefix. Also records the first NaN's index for float inputs
-    (ATen's median propagates NaN)."""
+    (ATen's median propagates NaN). ``grid.x`` is capped at 65535, so the
+    host launches a grid-stride loop over all element tiles."""
     pid = tl.program_id(0)
-    cols = pid * BLOCK + tl.arange(0, BLOCK)
-    valid = cols < n_elements
-    data = tl.load(inp + cols, mask=valid)
-
-    if byte_idx == 0 and IS_FLOAT:
-        nan_mask = valid & (data != data)
-        first_nan = tl.min(tl.where(nan_mask, cols, n_elements), axis=0)
-        if first_nan < n_elements:
-            tl.atomic_min(nan_index, first_nan.to(tl.int64))
-
+    num_pids = tl.num_programs(0)
+    num_blocks = tl.cdiv(n_elements, BLOCK)
     prefix = tl.load(prefix_ptr)
-    if IS_FLOAT:
-        if data.dtype == tl.float64:
-            keys = _fp64_order_key(data)
-        elif data.dtype == tl.float32:
-            keys = _fp32_order_key(data).to(tl.uint64)
+    lanes = tl.arange(0, BLOCK)
+    for block_id in tl.range(pid, num_blocks, num_pids):
+        cols = block_id * BLOCK + lanes
+        valid = cols < n_elements
+        data = tl.load(inp + cols, mask=valid)
+
+        if byte_idx == 0 and IS_FLOAT:
+            nan_mask = valid & (data != data)
+            first_nan = tl.min(tl.where(nan_mask, cols, n_elements), axis=0)
+            if first_nan < n_elements:
+                tl.atomic_min(nan_index, first_nan.to(tl.int64))
+
+        if IS_FLOAT:
+            if data.dtype == tl.float64:
+                keys = _fp64_order_key(data)
+            elif data.dtype == tl.float32:
+                keys = _fp32_order_key(data).to(tl.uint64)
+            else:
+                keys = _f16_order_key(data).to(tl.uint64)
         else:
-            keys = _f16_order_key(data).to(tl.uint64)
-    else:
-        if (
-            (data.dtype == tl.uint8)
-            or (data.dtype == tl.uint16)
-            or (data.dtype == tl.uint32)
-        ):
-            keys = _int_order_key(data, KEY_BYTES, IS_UNSIGNED=True)
+            if (
+                (data.dtype == tl.uint8)
+                or (data.dtype == tl.uint16)
+                or (data.dtype == tl.uint32)
+            ):
+                keys = _int_order_key(data, KEY_BYTES, IS_UNSIGNED=True)
+            else:
+                keys = _int_order_key(data, KEY_BYTES, IS_UNSIGNED=False)
+        if byte_idx == 0:
+            # First pass: no resolved prefix yet, every element participates.
+            active = valid
         else:
-            keys = _int_order_key(data, KEY_BYTES, IS_UNSIGNED=False)
-    if byte_idx == 0:
-        # First pass: no resolved prefix yet, every element participates.
-        active = valid
-    else:
-        resolved = keys >> (8 * (KEY_BYTES - byte_idx))
-        active = valid & (resolved == prefix)
-    byte = (keys >> (8 * (KEY_BYTES - 1 - byte_idx))) & 0xFF
-    tl.atomic_add(bins + byte, 1, mask=active)
+            resolved = keys >> (8 * (KEY_BYTES - byte_idx))
+            active = valid & (resolved == prefix)
+        byte = (keys >> (8 * (KEY_BYTES - 1 - byte_idx))) & 0xFF
+        tl.atomic_add(bins + byte, 1, mask=active)
 
 
 @libentry()
@@ -1944,7 +1950,7 @@ def _median_radix_flat(flat, dest=None):
     nan_value = torch.empty((), dtype=dtype, device=device)
     values = _result_buffer(flat, (), dest)
 
-    grid = (triton.cdiv(n, _RADIX_BLOCK),)
+    grid = (min(triton.cdiv(n, _RADIX_BLOCK), _MAX_GRID_X),)
     with torch_device_fn.device(device):
         for byte_idx in range(key_bytes):
             bins.zero_()

@@ -10,6 +10,7 @@ import triton.language as tl
 from flag_gems.ops.div import true_divide_ as _generic_true_divide_
 from flag_gems.utils import libentry
 
+from .div import _validate_true_divide_inplace
 from .div import true_divide as _enflame_true_divide
 
 logger = logging.getLogger(__name__)
@@ -66,6 +67,7 @@ def _eligible(a, b):
 
 def true_divide_tensor_(A, B):
     logger.debug("GEMS_ENFLAME_GCU400 TRUE_DIVIDE_")
+    _validate_true_divide_inplace(A, B)
     if isinstance(A, torch.Tensor) and not A.is_contiguous():
         A.copy_(_enflame_true_divide(A, B))
         return A

@@ -194,6 +194,46 @@ def _promote_int_tensor_scalar(A, B):
     return A, B
 
 
+_ATEN_DTYPE_NAMES = {
+    torch.bool: "Bool",
+    torch.uint8: "Byte",
+    torch.int8: "Char",
+    torch.int16: "Short",
+    torch.int32: "Int",
+    torch.int64: "Long",
+    torch.float16: "Half",
+    torch.bfloat16: "BFloat16",
+    torch.float32: "Float",
+    torch.float64: "Double",
+    torch.complex64: "ComplexFloat",
+    torch.complex128: "ComplexDouble",
+}
+
+
+def _true_divide_result_dtype(A, B):
+    """Result dtype of true division for dtype checking only."""
+    dtype = torch.result_type(A, B)
+    if not dtype.is_floating_point and not dtype.is_complex:
+        dtype = torch.get_default_dtype()
+    return dtype
+
+
+def _validate_true_divide_inplace(A, B):
+    # ATen true division promotes integer/bool inputs to a floating dtype and
+    # rejects in-place casts that would lose that result type.
+    if not isinstance(A, torch.Tensor):
+        return
+    result_dtype = _true_divide_result_dtype(A, B)
+    if torch.can_cast(result_dtype, A.dtype):
+        return
+    result_name = _ATEN_DTYPE_NAMES.get(result_dtype, str(result_dtype))
+    output_name = _ATEN_DTYPE_NAMES.get(A.dtype, str(A.dtype))
+    raise RuntimeError(
+        f"result type {result_name} can't be cast to the desired output "
+        f"type {output_name}"
+    )
+
+
 def true_divide(A, B):
     logger.debug("GEMS_ENFLAME_GCU400 TRUE_DIVIDE")
     # gcu400 has no linkable fp8 division builtin; fp32 upcast matches ATen.
@@ -230,6 +270,7 @@ def true_divide(A, B):
 
 def true_divide_(A, B):
     logger.debug("GEMS_ENFLAME_GCU400 TRUE_DIVIDE_")
+    _validate_true_divide_inplace(A, B)
     if isinstance(A, torch.Tensor) and not A.is_contiguous():
         # gcu400: non-dense destination stores are corrupted by the block_ptr path.
         A.copy_(true_divide(A, B))
