@@ -118,7 +118,10 @@ def _conv2d_fwd_fma_kernel_xpu(
             w_base = w_ptr + kh * W_SKH + kw * W_SKW + offs_co * W_SN
             for ci in range(0, C_IN):
                 a = tl.load(x_base + ci * XSC)
-                a = tl.where(m_ok, a, 0.0)
+                # Gate the out-of-window lanes by multiplying with the mask
+                # instead of tl.where: the XPU TritonXPULegalize pass fails to
+                # verify the arith.select form for fp32/bf16 in this loop.
+                a = a * m_ok.to(a.dtype)
                 b = tl.load(w_base + ci * W_SK, mask=mask_co, other=0.0)
                 if IS_F64:
                     acc += a[:, None] * b[None, :]
