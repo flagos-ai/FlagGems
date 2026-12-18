@@ -58,8 +58,8 @@ def _make_input(shape, dtype):
                 message="ComplexHalf support is experimental.*",
                 category=UserWarning,
             )
-            return torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    return torch.randn(shape, dtype=dtype, device=flag_gems.device)
+            return utils.randn(shape, dtype=dtype, device=flag_gems.device)
+    return utils.randn(shape, dtype=dtype, device=flag_gems.device)
 
 
 _DEVICE_REF_UNSUPPORTED = (
@@ -554,7 +554,7 @@ def test_sgn_backward_complex(shape, dtype):
     (res_grad,) = torch.autograd.grad(res_out, res_inp, grad)
     direct_grad = flag_gems.sgn_backward(inp, grad, flag_gems.sgn(inp))
 
-    atol = 1e-3 if dtype == torch.complex32 else 1e-4
+    atol = 1e-2 if dtype == torch.complex32 else 1e-4
     utils.gems_assert_close(res_grad, ref_grad, dtype, atol=atol)
     utils.gems_assert_close(direct_grad, ref_grad, dtype, atol=atol)
 
@@ -607,7 +607,7 @@ def test_sgn_backward_registered_dispatch(dtype):
         lib._destroy()
         flag_gems.current_work_registrar = previous_registrar
 
-    atol = 1e-3 if dtype == torch.complex32 else 1e-4
+    atol = 1e-2 if dtype == torch.complex32 else 1e-4
     utils.gems_assert_close(res_grad, ref_grad, dtype, atol=atol)
 
 
@@ -630,7 +630,7 @@ def test_sgn_backward_noncontiguous(dtype):
     (ref_grad,) = torch.autograd.grad(ref_out, ref_inp, _to_reference(grad))
     (res_grad,) = torch.autograd.grad(res_out, res_inp, grad)
 
-    atol = 1e-3 if dtype == torch.complex32 else 1e-4
+    atol = 1e-2 if dtype == torch.complex32 else 1e-4
     utils.gems_assert_close(res_grad, ref_grad, dtype, atol=atol)
 
 

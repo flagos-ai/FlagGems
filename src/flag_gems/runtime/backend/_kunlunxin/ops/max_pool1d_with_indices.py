@@ -409,3 +409,122 @@ def max_pool1d_with_indices(
         indices = indices.squeeze(0)
 
     return output, indices
+
+
+@libentry()
+@triton.jit
+def max_pool1d_forward_value_kernel(
+    input_ptr,
+    output_ptr,
+    total: tl.constexpr,
+    in_l: tl.constexpr,
+    out_l: tl.constexpr,
+    kernel_l: tl.constexpr,
+    stride_l: tl.constexpr,
+    padding_l: tl.constexpr,
+    dilation_l: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Value-only variant of ``max_pool1d_forward_flat_kernel``.
+
+    ``max_pool1d`` does not return indices, so skipping the int64 index store
+    halves the output traffic.  Padding lanes use the same clamp-load-then-mask
+    pattern (the backend ignores ``other`` on masked loads).  Values compare in
+    fp32: every float16/bfloat16 input converts exactly, and
+    ``tl.maximum(..., propagate_nan=ALL)`` reproduces the ATen max-pool NaN
+    propagation at no measurable cost (the explicit compare/select form paid
+    ~15-20% on the core shapes).  ``maximum`` returns either operand on equal
+    values, so a signed-zero window can differ from ATen only in the zero's
+    sign, which compares equal.  A plain 16-bit load/store replaces the flat
+    kernel's byte-wise bf16 path (that path only exists to support the bitcast
+    bit-key comparison), which was ~10x slower for bfloat16 here.
+    """
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    if total > 0x7FFFFFFF or (total // out_l) * in_l > 0x7FFFFFFF:
+        offsets = offsets.to(tl.int64)
+    output_mask = offsets < total
+    nc_idx = offsets // out_l
+    ol = offsets % out_l
+    nc_safe = tl.where(output_mask, nc_idx, 0)
+    start = ol * stride_l - padding_l
+    max_val = tl.full((BLOCK,), float("-inf"), tl.float32)
+
+    for kl in tl.static_range(0, kernel_l):
+        il = start + kl * dilation_l
+        valid = output_mask & (il >= 0) & (il < in_l)
+        il_safe = tl.where(valid, il, 0)
+        val = tl.load(input_ptr + nc_safe * in_l + il_safe).to(tl.float32)
+        val = tl.where(valid, val, float("-inf"))
+        max_val = tl.maximum(max_val, val, propagate_nan=tl.PropagateNan.ALL)
+
+    tl.store(
+        output_ptr + offsets,
+        max_val.to(output_ptr.dtype.element_ty),
+        mask=output_mask,
+    )
+
+
+def max_pool1d(
+    input: torch.Tensor,
+    kernel_size,
+    stride=None,
+    padding=0,
+    dilation=1,
+    ceil_mode=False,
+):
+    """Kunlunxin ``max_pool1d``: value-only flat kernel.
+
+    The generic implementation's kernel relies on masked-load ``other`` for
+    the -inf padding, which this backend ignores; this override follows the
+    proven ``max_pool1d_with_indices`` clamp-load pattern instead.
+    """
+    logger.debug("GEMS_KUNLUNXIN MAX_POOL1D")
+
+    kernel_l, stride_l, padding_l, dilation_l = _parse_pool_params(
+        kernel_size, stride, padding, dilation
+    )
+
+    squeeze_batch = input.dim() == 2
+    if squeeze_batch:
+        input = input.unsqueeze(0)
+
+    input = input.contiguous()
+    in_n, in_c, in_l = input.shape
+    out_l = max_pool1d_output_size(
+        in_l, kernel_l, stride_l, padding_l, dilation_l, ceil_mode
+    )
+
+    output = torch.empty((in_n, in_c, out_l), device=input.device, dtype=input.dtype)
+    if output.numel() == 0:
+        return output.squeeze(0) if squeeze_batch else output
+
+    total = output.numel()
+    # Measured tile sweep on the core shapes: wide tiles with 8 warps win once
+    # the flattened output reaches ~32K lanes; smaller problems run faster at
+    # 512/2 where launch and tail overhead dominate.
+    if total >= 32768:
+        block, num_warps = 2048, 8
+    else:
+        block, num_warps = 512, 2
+    grid = (triton.cdiv(total, block),)
+
+    with torch_device_fn.device(input.device):
+        max_pool1d_forward_value_kernel[grid](
+            input,
+            output,
+            total,
+            in_l,
+            out_l,
+            kernel_l,
+            stride_l,
+            padding_l,
+            dilation_l,
+            block,
+            num_warps=num_warps,
+            buffer_size_limit=2048,
+            isCloseVectorization=False,
+        )
+
+    if squeeze_batch:
+        output = output.squeeze(0)
+    return output
