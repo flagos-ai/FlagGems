@@ -30,7 +30,7 @@ def test_sqrt_backward(shape, dtype, dispatch):
     inp = (
         torch.rand(shape, dtype=dtype, device=flag_gems.device) + 0.1
     ).requires_grad_()
-    ref_inp = inp.detach().cpu().requires_grad_()
+    ref_inp = utils.to_reference(inp.detach()).requires_grad_()
     ref_out = torch.sqrt(ref_inp)
     if dispatch:
         lib = torch.library.Library("aten", "IMPL")
@@ -42,13 +42,13 @@ def test_sqrt_backward(shape, dtype, dispatch):
         assert type(res_out.grad_fn).__name__ == "_SqrtBackward"
     else:
         res_out = flag_gems.sqrt(inp)
-    torch.testing.assert_close(res_out.cpu(), ref_out)
+    utils.gems_assert_close(res_out, ref_out, dtype)
     grad = torch.randn_like(res_out)
-    expected = torch.autograd.grad(ref_out, ref_inp, grad.cpu())[0]
+    expected = torch.autograd.grad(ref_out, ref_inp, utils.to_reference(grad))[0]
     actual = torch.autograd.grad(res_out, inp, grad)[0]
-    torch.testing.assert_close(actual.cpu(), expected)
+    utils.gems_assert_close(actual, expected, dtype)
     direct = flag_gems.sqrt_backward(grad, res_out.detach())
-    torch.testing.assert_close(direct, actual)
+    utils.gems_assert_close(direct, expected, dtype)
 
 
 @pytest.mark.sqrt_backward
@@ -63,14 +63,15 @@ def test_sqrt_backward_layout(dtype, layout):
     else:
         inp = inp[:1].expand(7, 18)
     inp.requires_grad_()
-    ref = inp.detach().cpu().requires_grad_()
+    ref = utils.to_reference(inp.detach()).requires_grad_()
     result = flag_gems.sqrt(inp)
     expected = torch.sqrt(ref)
     grad = torch.ones((), dtype=dtype, device=inp.device).expand_as(inp)
     actual = torch.autograd.grad(result, inp, grad)[0]
-    ref_grad = torch.autograd.grad(expected, ref, grad.cpu())[0]
-    torch.testing.assert_close(actual.cpu(), ref_grad)
-    torch.testing.assert_close(flag_gems.sqrt_backward(grad, result.detach()), actual)
+    ref_grad = torch.autograd.grad(expected, ref, utils.to_reference(grad))[0]
+    utils.gems_assert_close(actual, ref_grad, dtype)
+    direct = flag_gems.sqrt_backward(grad, result.detach())
+    utils.gems_assert_close(direct, ref_grad, dtype)
 
 
 @pytest.mark.sqrt_backward
@@ -81,15 +82,15 @@ def test_sqrt_backward_special_values(dtype):
         dtype=dtype,
         device=flag_gems.device,
     ).requires_grad_()
-    ref = inp.detach().cpu().requires_grad_()
+    ref = utils.to_reference(inp.detach()).requires_grad_()
     grad = torch.tensor([1.0, -1.0, 1.0, 1.0, 0.0, 0.0], dtype=dtype, device=inp.device)
     actual = torch.autograd.grad(flag_gems.sqrt(inp), inp, grad)[0]
-    expected = torch.autograd.grad(torch.sqrt(ref), ref, grad.cpu())[0]
-    torch.testing.assert_close(actual.cpu(), expected, equal_nan=True)
+    expected = torch.autograd.grad(torch.sqrt(ref), ref, utils.to_reference(grad))[0]
+    utils.gems_assert_close(actual, expected, dtype, equal_nan=True)
     zero_grad = torch.zeros_like(inp)
     actual = flag_gems.sqrt_backward(zero_grad, flag_gems.sqrt(inp.detach()))
-    expected = zero_grad.cpu() / (2 * torch.sqrt(ref.detach()))
-    torch.testing.assert_close(actual.cpu(), expected, equal_nan=True)
+    expected = utils.to_reference(zero_grad) / (2 * torch.sqrt(ref.detach()))
+    utils.gems_assert_close(actual, expected, dtype, equal_nan=True)
 
 
 @pytest.mark.sqrt_backward
@@ -113,5 +114,5 @@ def test_sqrt_backward_cpu_during_dispatch():
     finally:
         lib._destroy()
     assert type(result.grad_fn).__name__ == "SqrtBackward0"
-    torch.testing.assert_close(result, torch.tensor([1.0, 2.0, 3.0]))
-    torch.testing.assert_close(actual, torch.tensor([0.5, 0.25, 1 / 6]))
+    utils.gems_assert_close(result, torch.tensor([1.0, 2.0, 3.0]), inp.dtype)
+    utils.gems_assert_close(actual, torch.tensor([0.5, 0.25, 1 / 6]), inp.dtype)
