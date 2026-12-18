@@ -607,7 +607,16 @@ def _eigh_backward_launch(grad_w, grad_v, w, v):
     X = V^T grad_v, then Y (elementwise, from X), then T = V Y, then
     grad_A = T V^T.  Y is materialised rather than fed straight into ``tl.dot``:
     the backend mis-broadcasts a computed dot operand along its column axis.
+
+    The device guard matters for autograd: backward runs on the autograd engine
+    thread, whose current KLX device/stream context is unset; allocating and
+    launching there without it hangs the kernels.
     """
+    with torch_device_fn.device(v.device):
+        return _eigh_backward_launch_impl(grad_w, grad_v, w, v)
+
+
+def _eigh_backward_launch_impl(grad_w, grad_v, w, v):
     n = v.shape[-1]
     out_dtype = v.dtype
     if n == 0:
@@ -651,16 +660,17 @@ def _eigh_backward_launch(grad_w, grad_v, w, v):
         src_v = work_v
         nn = order * order
         buf = torch.empty((2 * batch * nn,), dtype=work, device=v.device)
-        _eigh_bwd_pad2d_kernel[(batch, (nn + 255) // 256)](
-            src_v,
-            grad_v_use if grad_v_use is not None else src_v,
-            buf,
-            N=n,
-            ORDER=order,
-            REAL_N=n,
-            BATCH=batch,
-            BLOCK=256,
-        )
+        with torch_device_fn.device(v.device):
+            _eigh_bwd_pad2d_kernel[(batch, (nn + 255) // 256)](
+                src_v,
+                grad_v_use if grad_v_use is not None else src_v,
+                buf,
+                N=n,
+                ORDER=order,
+                REAL_N=n,
+                BATCH=batch,
+                BLOCK=256,
+            )
         work_v = buf[: batch * nn].view(batch, order, order)
         if grad_v_use is not None:
             grad_v_use = buf[batch * nn :].view(batch, order, order)
@@ -671,53 +681,54 @@ def _eigh_backward_launch(grad_w, grad_v, w, v):
     # One tl.dot per kernel: X = V^T grad_v, then Y (elementwise, from X),
     # then T = V Y, then grad_A = T V^T.
     x = None
-    if grad_v_use is not None:
-        x = torch.empty_like(mid)
+    inner = torch.empty_like(mid)
+    grad_a = torch.empty_like(mid)
+    with torch_device_fn.device(v.device):
+        if grad_v_use is not None:
+            x = torch.empty_like(mid)
+            _eigh_bwd_mm_kernel[grid](
+                work_v,
+                grad_v_use,
+                x,
+                order,
+                TRANS_A=True,
+                TRANS_B=False,
+                IS_F64=is_f64,
+                BLOCK=block,
+            )
+        elems = _EIGH_BWD_ELEMS
+        _eigh_bwd_y_kernel[(batch, (order * order) // elems)](
+            x if x is not None else inner,
+            work_w,
+            grad_w_use if grad_w_use is not None else work_w,
+            inner,
+            N=order,
+            REAL_N=n,
+            BLOCK_ELEMS=elems,
+            IS_F64=is_f64,
+            HAS_GV=grad_v_use is not None,
+            HAS_GW=grad_w_use is not None,
+        )
         _eigh_bwd_mm_kernel[grid](
             work_v,
-            grad_v_use,
-            x,
+            inner,
+            mid,
             order,
-            TRANS_A=True,
+            TRANS_A=False,
             TRANS_B=False,
             IS_F64=is_f64,
             BLOCK=block,
         )
-    inner = torch.empty_like(mid)
-    elems = _EIGH_BWD_ELEMS
-    _eigh_bwd_y_kernel[(batch, (order * order) // elems)](
-        x if x is not None else inner,
-        work_w,
-        grad_w_use if grad_w_use is not None else work_w,
-        inner,
-        N=order,
-        REAL_N=n,
-        BLOCK_ELEMS=elems,
-        IS_F64=is_f64,
-        HAS_GV=grad_v_use is not None,
-        HAS_GW=grad_w_use is not None,
-    )
-    _eigh_bwd_mm_kernel[grid](
-        work_v,
-        inner,
-        mid,
-        order,
-        TRANS_A=False,
-        TRANS_B=False,
-        IS_F64=is_f64,
-        BLOCK=block,
-    )
-    grad_a = torch.empty_like(mid)
-    _eigh_bwd_mm_kernel[grid](
-        mid,
-        work_v,
-        grad_a,
-        order,
-        TRANS_A=False,
-        TRANS_B=True,
-        IS_F64=is_f64,
-        BLOCK=block,
-    )
+        _eigh_bwd_mm_kernel[grid](
+            mid,
+            work_v,
+            grad_a,
+            order,
+            TRANS_A=False,
+            TRANS_B=True,
+            IS_F64=is_f64,
+            BLOCK=block,
+        )
     if order != n:
         grad_a = grad_a[:, :n, :n]
     return grad_a.reshape(v.shape).to(out_dtype)
