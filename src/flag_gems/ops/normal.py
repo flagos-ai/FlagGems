@@ -124,12 +124,57 @@ def normal_float_tensor(mean, std, *, generator=None):
 
 
 def normal_(self, mean=0, std=1, *, generator=None):
+    if torch.is_grad_enabled() and self.requires_grad:
+        if self.is_leaf or (
+            self._base is not None and self._base.is_leaf and self._base.requires_grad
+        ):
+            raise RuntimeError(
+                "a leaf Variable that requires grad is being used in an in-place operation."
+            )
+        return _NormalInplaceFunction.apply(self, mean, std, generator)
+    result = _normal__raw(self, mean, std, generator=generator)
+    torch.autograd.graph.increment_version(self)
+    return result
+
+
+def _normal__raw(self, mean=0, std=1, *, generator=None):
     logger.debug("GEMS NORMAL_")
     shape = self.shape
     device = self.device
     self = normal_distribution(shape, device, generator=generator, out=self)
     transform_func_float_float(self, std, mean, out0=self)
     return self
+
+
+class _NormalInplaceFunction(torch.autograd.Function):
+
+    @staticmethod
+    def forward(ctx, value, mean, std, generator):
+        ctx.mark_dirty(value)
+        ctx.spec = (tuple(value.shape), value.dtype, value.device, value.numel())
+        ctx.zero = PreparedLaunch(
+            _copy_kernel,
+            triton.cdiv(value.numel(), 256),
+            (
+                value.numel(),
+                tuple(value.shape),
+                contiguous_strides(value.shape),
+                True,
+                True,
+                256,
+            ),
+        )
+        result = _normal__raw(value, mean, std, generator=generator)
+        return result
+
+    @staticmethod
+    def backward(ctx, grad):
+        shape, dtype, device, count = ctx.spec
+        out = torch.empty(shape, dtype=dtype, device=device)
+        if count:
+            with torch_device_fn.device(device):
+                ctx.zero(out, out)
+        return (out, None, None, None)
 
 
 def _normal_tensor_tensor_raw(mean, std, *, generator=None):
