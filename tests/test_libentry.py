@@ -2493,6 +2493,41 @@ def test_benchmark_key_preserves_raw_shape_and_scopes_timing_protocol(monkeypatc
     assert tuner.config_table_name == "fake_config"
 
 
+@pytest.mark.skipif(
+    device.vendor_name != "nvidia" or (major_version, minor_version) < (3, 2),
+    reason="requires the CUDA graph benchmarker on Triton 3.2+",
+)
+def test_replay_waits_for_caller_stream(monkeypatch):
+    monkeypatch.setattr(libentry_mod, "libcache", defaultdict(dict))
+    configs = [triton.Config({"BLOCK": b}) for b in (32, 64)]
+
+    @triton.jit
+    def observe(src, stale, BLOCK: tl.constexpr):
+        # Keep evidence of any stale warmup, even after the final launch.
+        tl.atomic_or(stale, (tl.load(src) == 0).to(tl.int32))
+
+    src = torch.ones(1, device="cuda", dtype=torch.int32)
+    stale = torch.zeros_like(src)
+    tuner = libtuner(configs, key=[], use_cuda_graph=True, rep=1)(observe)
+    # Compile both candidates and initialize graph and fill kernels before
+    # timing the race, then discard both config and benchmark caches.
+    src.fill_(1)
+    tuner[(1,)](src, stale)
+    monkeypatch.setattr(libentry_mod, "libcache", defaultdict(dict))
+    tuner.cache = {}
+    src.zero_()
+    torch.cuda.synchronize()
+
+    caller = torch.cuda.Stream()
+    with torch.cuda.stream(caller):
+        torch.cuda._sleep(160_000_000)
+        src.fill_(1)
+        tuner[(1,)](src, stale)
+    caller.synchronize()
+    assert tuner.benchmark_success_count == len(configs)
+    assert stale.item() == 0
+
+
 def test_ordinary_libtuner_keeps_legacy_benchmark_arguments():
     """Benchmark protocol arguments are Cost Model-only, not tuner arguments."""
     parameters = inspect.signature(LibTuner.__init__).parameters
