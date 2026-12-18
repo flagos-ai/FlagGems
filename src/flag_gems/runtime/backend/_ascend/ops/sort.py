@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 import triton.language.extra.cann.extension as al
 
+from flag_gems.ops.sort import index_autograd
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.tensor_wrapper import StridedBuffer
@@ -369,12 +370,16 @@ def _tle_long_sort():
 
 def sort(inp, dim=-1, descending=False):
     logger.debug("GEMS_ASCEND SORT")
-    return _sort_impl(inp, dim, descending)
+    return index_autograd(
+        "sort", _sort_impl, [inp], {"dim": dim, "descending": descending}
+    )
 
 
 def sort_stable(inp, *, stable, dim=-1, descending=False):
     logger.debug("GEMS_ASCEND SORT_STABLE")
-    return _sort_impl(inp, dim, descending)
+    return index_autograd(
+        "sort", _sort_impl, [inp], {"dim": dim, "descending": descending}
+    )
 
 
 def _sort_impl(inp, dim, descending):
