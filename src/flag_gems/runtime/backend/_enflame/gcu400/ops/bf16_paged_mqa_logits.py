@@ -62,7 +62,8 @@ def _paged_mqa_logits_kernel(
     logits_ptr,
     next_n,
     max_ctx,
-    stride_bt,
+    stride_bt_0,
+    stride_bt_1,
     H: tl.constexpr,
     BM: tl.constexpr,
     CLEAN: tl.constexpr,
@@ -98,7 +99,8 @@ def _paged_mqa_logits_kernel(
                 )
         else:
             # K [64, 128] bf16 from the paged cache
-            phys_blk = tl.load(block_table_ptr + b_idx * stride_bt + blk)
+            bt_off = b_idx.to(tl.int64) * stride_bt_0 + blk.to(tl.int64) * stride_bt_1
+            phys_blk = tl.load(block_table_ptr + bt_off).to(tl.int64)
             k_offs = phys_blk * (64 * 128) + pos_range[:, None] * 128 + d_range[None, :]
             k_block = tl.load(kv_cache_ptr + k_offs, eviction_policy="evict_first")
 
@@ -169,6 +171,11 @@ def bf16_paged_mqa_logits(
     if total_tokens == 0 or max_context_len == 0:
         return logits
 
+    q = q.contiguous()
+    kv_cache = kv_cache.contiguous()
+    weights = weights.contiguous()
+    context_lens = context_lens.contiguous()
+
     # block_size == 64 for this specialization
     num_kv_blocks = (max_context_len + _BLOCK_SIZE - 1) // _BLOCK_SIZE
     blocks = _blocks_per_program(num_kv_blocks, total_tokens)
@@ -184,6 +191,7 @@ def bf16_paged_mqa_logits(
         next_n,
         max_context_len,
         block_table.stride(0),
+        block_table.stride(1),
         H=H,
         BM=blocks,
         CLEAN=clean_logits,

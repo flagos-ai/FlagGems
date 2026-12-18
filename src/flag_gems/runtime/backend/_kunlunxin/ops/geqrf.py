@@ -245,6 +245,7 @@ def geqrf(A):
             f"got dtype={A.dtype}"
         )
 
+    A = A.contiguous()
     shape = A.shape
     m, n = shape[-2], shape[-1]
     k = m if m < n else n
@@ -253,10 +254,10 @@ def geqrf(A):
         B *= d
     tau = torch.empty((*shape[:-2], k), dtype=A.dtype, device=A.device)
     if B == 0 or k == 0:
-        return torch.empty_like(A), tau
-    sAb = A.stride(-3) if A.dim() > 2 else m * n
-    sAm = A.stride(-2)
-    sAn = A.stride(-1)
+        return torch.empty(shape, dtype=A.dtype, device=A.device), tau
+    sAb = m * n
+    sAm = n
+    sAn = 1
 
     BM = triton.next_power_of_2(m)
     # Large path: factorize in a column-major working buffer W so every

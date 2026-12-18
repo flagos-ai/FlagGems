@@ -760,13 +760,15 @@ def _geqrf_forward_gcu(A):
         B *= d
     tau = torch.empty((B, k), dtype=A.dtype, device=A.device)
     if B == 0 or k == 0:
-        return torch.empty_like(A), tau.reshape(*shape[:-2], k)
-    # Batch dims are flattened with the per-matrix stride of the innermost
-    # batch dimension; exact for contiguous batch dims (torch's convention),
-    # the same envelope as the KernelGen baseline.
-    sAb = A.stride(-3) if A.dim() > 2 else m * n
-    sAm = A.stride(-2)
-    sAn = A.stride(-1)
+        return (
+            torch.empty(shape, dtype=A.dtype, device=A.device),
+            tau.reshape(*shape[:-2], k),
+        )
+    # A is C-contiguous after _geqrf_contiguous_nd(A); use canonical dense
+    # strides so size-1 dimensions with non-canonical strides never read OOB.
+    sAb = m * n
+    sAm = n
+    sAn = 1
 
     BM = triton.next_power_of_2(m)
     BN = triton.next_power_of_2(n)
