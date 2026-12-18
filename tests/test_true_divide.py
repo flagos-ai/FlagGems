@@ -174,3 +174,28 @@ def test_true_divide_tensor_inplace_dispatch(shape, dtype):
 
     assert res_out is inp1
     utils.gems_assert_close(inp1, ref_inp1, dtype, equal_nan=True)
+
+
+@pytest.mark.true_divide_
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_true_divide_cudagraph():
+    # Warmup on default stream to populate _LAUNCH_STATE.
+    w1 = torch.full((4096,), 10.0, dtype=torch.float32, device=flag_gems.device)
+    w2 = torch.full((4096,), 2.0, dtype=torch.float32, device=flag_gems.device)
+    flag_gems.true_divide_(w1, w2)
+    torch.cuda.synchronize()
+
+    inp1 = torch.full((4096,), 12.0, dtype=torch.float32, device=flag_gems.device)
+    inp2 = torch.full((4096,), 3.0, dtype=torch.float32, device=flag_gems.device)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        flag_gems.true_divide_(inp1, inp2)
+    torch.cuda.synchronize()
+
+    inp1.fill_(24.0)
+    inp2.fill_(4.0)
+    g.replay()
+    torch.cuda.synchronize()
+
+    expected = torch.full((4096,), 6.0, dtype=torch.float32, device=flag_gems.device)
+    utils.gems_assert_close(inp1, expected, torch.float32)
