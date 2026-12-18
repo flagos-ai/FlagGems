@@ -598,3 +598,20 @@ moe_load_balance_loss_mask:
     - [16384, 64, 4]
     - [32768, 128, 8]
   shape_desc: "T, N_e, K"
+
+# int_mm consumes 3-element shapes (M, N, K) and neither the generic
+# benchmark/core_shapes.yaml nor this file had an entry, so IntMMBenchmark fell
+# back to consts.DEFAULT_SHAPES and benchmark/test_int_mm.py:33 died with
+# "not enough values to unpack (expected 3, got 2)" before any kernel ran.
+# The set spans int8 GEMM use: decode (M=1), small-batch decode (M=16/64) and
+# the prefill/GEMM shape from IntMMBenchmark.set_more_shapes (512, 4096, 4096,
+# merged automatically).  Per-shape Gems Speedup is reported for all of them in
+# harness/solution/int_mm/flow.md - large-M shapes are compute bound and stay
+# below 1x because XPU3 has no usable int8 tl.dot (see ops/int_mm.py).
+int_mm:
+  shapes:
+    - [1, 4096, 4096]
+    - [16, 4096, 4096]
+    - [64, 4096, 4096]
+    - [192, 1024, 1024]
+  shape_desc: "M, N, K"
