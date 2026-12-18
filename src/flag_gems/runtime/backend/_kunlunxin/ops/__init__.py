@@ -14,6 +14,7 @@
 
 from .__iand__ import __iand___scalar, __iand___tensor  # noqa: F401
 from .__irshift__ import __irshift__  # noqa: F401
+from .__lshift__ import __lshift__  # noqa: F401
 from .__rshift__ import __rshift__  # noqa: F401
 from ._amp_foreach_non_finite_check_and_unscale_ import (
     _amp_foreach_non_finite_check_and_unscale_,
@@ -729,6 +730,7 @@ from .linalg_multi_dot import linalg_multi_dot_out
 from .linalg_multi_dot_kernel import linalg_multi_dot
 from .linalg_polar import linalg_polar, linalg_polar_out
 from .linalg_slogdet import linalg_slogdet
+from .linalg_solve import linalg_solve
 from .linalg_solve_triangular import (
     linalg_solve_triangular,
     linalg_solve_triangular_out,
@@ -1099,6 +1101,7 @@ from .special_zeta import (
 )
 from .split_copy import split_copy
 from .split_with_sizes_copy import split_with_sizes_copy  # noqa: F401
+from .spsolve import spsolve
 from .sqrt import sqrt, sqrt_
 from .square import square, square_out
 from .square_ import square_
@@ -1279,6 +1282,7 @@ __all__ = [
     "__iand___scalar",
     "__iand___tensor",
     "__irshift__",
+    "__lshift__",
     "__rshift__",
     "_adaptive_avg_pool2d_backward",
     "_adaptive_avg_pool3d_backward",
@@ -1939,6 +1943,7 @@ __all__ = [
     "linalg_polar",
     "linalg_polar_out",
     "linalg_slogdet",
+    "linalg_solve",
     "linalg_solve_triangular",
     "linalg_solve_triangular_out",
     "linalg_svd",
@@ -2327,6 +2332,7 @@ __all__ = [
     "special_zeta_tensor_scalar",
     "special_zeta_tensor_scalar_out",
     "split_copy",
+    "spsolve",
     "sqrt",
     "sqrt_",
     "square",

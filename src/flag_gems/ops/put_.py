@@ -233,9 +233,10 @@ def put_stage_narrow_kernel(
 
 _TRAP_AMDGCN = tl.constexpr(runtime.device.vendor_name == "amd")
 # MACA's lld rejects the PTX trap inline asm ("invalid instruction") and the
-# native put_ has no device trap on MetaX (the out-of-range test skips there);
-# skip the asm on that vendor while keeping the final out-of-range masking.
-_TRAP_PTX = tl.constexpr(runtime.device.vendor_name != "metax")
+# native put_ has no device trap on MetaX; MUSA's llc cannot allocate the
+# inline-asm output register and its runtime has no target-side trap either.
+# Skip the asm on those vendors while keeping the final out-of-range masking.
+_TRAP_PTX = tl.constexpr(runtime.device.vendor_name not in ("metax", "amd", "mthreads"))
 
 
 @triton.jit
@@ -749,7 +750,7 @@ def put_(inp, index, source, accumulate=False):
         # cannot represent complex32 either. Reject it explicitly so the failure
         # matches ATen instead of silently routing through the FP16 real-view path.
         raise NotImplementedError(
-            '"put_cuda" not implemented for '
+            f'"put_{runtime.device.name}" not implemented for '
             f"'{_SCALAR_TYPE_NAMES.get(torch.complex32, 'ComplexHalf')}'"
         )
 
