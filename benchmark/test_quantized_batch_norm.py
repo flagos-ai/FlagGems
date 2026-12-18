@@ -66,6 +66,11 @@ def _make_inputs(shape, dtype, device):
 class QuantizedBatchNormBenchmark(base.Benchmark):
     DEFAULT_METRICS = consts.DEFAULT_METRICS[:]
 
+    # PyTorch registers quantized_batch_norm for QuantizedCPU only, so the
+    # native baseline is a host kernel by construction; --kernel-check must
+    # verify the FlagGems candidate instead.
+    cpu_only_baseline = True
+
     def __init__(self, op_name, dtypes, is_out=False):
         super().__init__(
             op_name=op_name,
@@ -142,27 +147,33 @@ class QuantizedBatchNormBenchmark(base.Benchmark):
                 gpu_args = _make_inputs(shape, dtype, flag_gems.device)
                 qx, weight, bias, mean, var, eps, out_scale, out_zero_point = gpu_args
                 if self.is_out:
+                    # Pre-allocate the destination so neither the timed baseline
+                    # nor the timed candidate pays for constructing an input
+                    # tensor. Building it inside ``gems_fn`` would also route
+                    # the allocation through FlagGems' ``quantize_per_tensor``
+                    # (the timer runs under ``use_gems``), which is not part of
+                    # the operator under test.
+                    out_cpu = torch.quantize_per_tensor(
+                        torch.zeros(shape, dtype=torch.float32, device="cpu"),
+                        out_scale,
+                        out_zero_point,
+                        dtype,
+                    )
+                    out_dev = torch.quantize_per_tensor(
+                        torch.zeros(
+                            shape, dtype=torch.float32, device=flag_gems.device
+                        ),
+                        out_scale,
+                        out_zero_point,
+                        dtype,
+                    )
 
                     def base_fn():
-                        out = torch.quantize_per_tensor(
-                            torch.zeros(shape, dtype=torch.float32, device="cpu"),
-                            out_scale,
-                            out_zero_point,
-                            dtype,
-                        )
                         return torch.ops.aten.quantized_batch_norm.out(
-                            *cpu_args, out=out
+                            *cpu_args, out=out_cpu
                         )
 
                     def gems_fn():
-                        out = torch.quantize_per_tensor(
-                            torch.zeros(
-                                shape, dtype=torch.float32, device=flag_gems.device
-                            ),
-                            out_scale,
-                            out_zero_point,
-                            dtype,
-                        )
                         torch.ops.aten.quantized_batch_norm.out(
                             qx,
                             weight,
@@ -172,9 +183,9 @@ class QuantizedBatchNormBenchmark(base.Benchmark):
                             eps,
                             out_scale,
                             out_zero_point,
-                            out=out,
+                            out=out_dev,
                         )
-                        return out
+                        return out_dev
 
                 else:
                     base_fn = lambda: torch.quantized_batch_norm(*cpu_args)
