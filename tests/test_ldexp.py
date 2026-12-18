@@ -133,8 +133,8 @@ def test_ldexp_real_operands_complex_out(dtype):
     "conj_input,conj_other", [(True, False), (False, True), (True, True)]
 )
 def test_ldexp_lazy_conjugation(conj_input, conj_other):
-    inp = torch.randn(17, dtype=torch.complex64, device=flag_gems.device)
-    other = torch.randn_like(inp)
+    inp = utils.randn(17, dtype=torch.complex64, device=flag_gems.device)
+    other = utils.randn_like(inp)
     if conj_input:
         inp = inp.conj()
     if conj_other:
@@ -232,8 +232,8 @@ def test_ldexp_zero_dim_promotion(self_dtype, other_dtype, expected_dtype):
         pytest.skip("enflame/GCU does not support FP64/FP4/COMPLEX128")
     if self_dtype.is_complex and flag_gems.vendor_name in ("ascend", "tsingmicro"):
         pytest.skip("The backend does not support complex tensors")
-    self = torch.randn((17,), dtype=self_dtype, device=flag_gems.device)
-    other = torch.randn((), dtype=other_dtype, device=flag_gems.device)
+    self = utils.randn((17,), dtype=self_dtype, device=flag_gems.device)
+    other = utils.randn((), dtype=other_dtype, device=flag_gems.device)
 
     ref_out = _promotion_reference(self, other)
     res_out = flag_gems.ldexp(self, other)
@@ -305,8 +305,8 @@ def test_ldexp_special_values(dtype):
     reason="The backend does not support complex tensors",
 )
 def test_ldexp_complex():
-    self = torch.randn((19, 7), dtype=torch.complex64, device=flag_gems.device)
-    other = torch.randn((7,), dtype=torch.complex64, device=flag_gems.device)
+    self = utils.randn((19, 7), dtype=torch.complex64, device=flag_gems.device)
+    other = utils.randn((7,), dtype=torch.complex64, device=flag_gems.device)
     ref_self = _to_reference(self, True)
     ref_other = _to_reference(other, True)
     ref_out = torch.ops.aten.ldexp.Tensor(ref_self, ref_other)
@@ -490,10 +490,24 @@ def test_ldexp_backward_float_exponent(dtype):
     utils.gems_assert_close(res_o, ref_dother, dtype)
 
 
-@pytest.mark.parametrize("op_name", ["ldexp.Tensor", "lgamma"])
-def test_autograd_fallthrough_dispatch_config(op_name):
-    entry = next(item for item in flag_gems._FULL_CONFIG if item[0] == op_name)
-
-    assert entry[3] == (
-        (flag_gems.AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
+@pytest.mark.parametrize(
+    "op_name",
+    [
+        pytest.param("igammac", marks=pytest.mark.igammac),
+        pytest.param("im2col", marks=pytest.mark.im2col),
+        pytest.param("index_add", marks=pytest.mark.index_add),
+        pytest.param("ldexp.Tensor", marks=pytest.mark.ldexp),
+        pytest.param("lgamma", marks=pytest.mark.lgamma),
+        pytest.param("rad2deg", marks=pytest.mark.rad2deg),
+    ],
+)
+def test_autograd_fallthrough_dispatch_registration(op_name):
+    _, kernel, _, dispatch_keys = next(
+        item for item in flag_gems._FULL_CONFIG if item[0] == op_name
     )
+    with torch.library._scoped_library("aten", "IMPL") as lib:
+        op_registrar = flag_gems.GeneralOpRegistrar((), lib=lib)
+        op_registrar.register_impl(op_name, kernel, dispatch_keys)
+        assert dispatch_keys == (
+            (f"Autograd{op_registrar.reg_key}", torch.library.fallthrough_kernel),
+        )
