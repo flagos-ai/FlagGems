@@ -128,9 +128,27 @@ def batch_norm_update_stats(
 
     has_running_mean = running_mean is not None and running_var is not None
 
+    # The kernel reads and writes the running stats linearly per channel; for
+    # strided views, run on contiguous copies and copy the updates back.
+    running_mean_copy = None
+    running_var_copy = None
+    if has_running_mean:
+        if not running_mean.is_contiguous():
+            running_mean_copy = running_mean.contiguous()
+        if not running_var.is_contiguous():
+            running_var_copy = running_var.contiguous()
+
     # Use dummy pointers if no running stats
-    running_mean_ptr = running_mean if has_running_mean else out_mean
-    running_var_ptr = running_var if has_running_mean else out_invstd
+    if has_running_mean:
+        running_mean_ptr = (
+            running_mean_copy if running_mean_copy is not None else running_mean
+        )
+        running_var_ptr = (
+            running_var_copy if running_var_copy is not None else running_var
+        )
+    else:
+        running_mean_ptr = out_mean
+        running_var_ptr = out_invstd
 
     # Block size of 1024 balances occupancy and register pressure
     BLOCK_SIZE = 1024
@@ -151,5 +169,10 @@ def batch_norm_update_stats(
             has_running_mean=has_running_mean,
             BLOCK_SIZE=BLOCK_SIZE,
         )
+
+    if running_mean_copy is not None:
+        running_mean.copy_(running_mean_copy)
+    if running_var_copy is not None:
+        running_var.copy_(running_var_copy)
 
     return out_mean, out_invstd

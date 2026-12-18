@@ -127,6 +127,13 @@ def batch_norm_elemt(input, weight, bias, mean, invstd, eps=0.0):
     for s in input.shape[2:]:
         HW *= s
 
+    # The kernel indexes the per-channel vectors linearly; make strided views
+    # (e.g. wb[::2]) contiguous so it reads the intended elements.
+    weight = weight.contiguous()
+    bias = bias.contiguous()
+    mean = mean.contiguous()
+    invstd = invstd.contiguous()
+
     # Ensure contiguous layout for coalesced memory access
     input_contig = input.contiguous()
     input_flat = input_contig.view(N, C, HW)
