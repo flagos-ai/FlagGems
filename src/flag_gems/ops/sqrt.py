@@ -32,6 +32,35 @@ def sqrt_func(x):
     return tl.sqrt(x)
 
 
+@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
+@triton.jit
+def _sqrt_backward_kernel(grad, result):
+    dtype = result.dtype
+    if dtype != tl.float64:
+        result = result.to(tl.float32)
+        grad = grad.to(tl.float32)
+    # Native autograd evaluates grad / (2 * result): materializing that
+    # denominator rounds (and can overflow) in the result's original dtype.
+    denominator = (2 * result).to(dtype)
+    return grad / denominator
+
+
+def sqrt_backward(grad_output, result):
+    """Return ``grad_output / (2 * result)`` for real ``result = sqrt(input)``.
+
+    Like the forward kernel, complex tensors are not supported. Shapes and
+    dtypes must match; strided, expanded and empty tensors are supported.
+    """
+    logger.debug("GEMS SQRT_BACKWARD")
+    if grad_output.is_complex() or result.is_complex():
+        raise NotImplementedError("FlagGems sqrt_backward supports real tensors only")
+    if grad_output.shape != result.shape or grad_output.dtype != result.dtype:
+        raise ValueError("sqrt_backward expects matching shapes and dtypes")
+    if grad_output.device != result.device or not result.is_floating_point():
+        raise ValueError("sqrt_backward expects floating tensors on the same device")
+    return _sqrt_backward_kernel(grad_output, result)
+
+
 class _Sqrt(torch.autograd.Function):
     """Real sqrt with native saved-output semantics; first-order gradients only."""
 
@@ -46,8 +75,6 @@ class _Sqrt(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_output):
-        from flag_gems.ops.sqrt_backward import sqrt_backward
-
         (result,) = ctx.saved_tensors
         return sqrt_backward(grad_output, result), None
 
