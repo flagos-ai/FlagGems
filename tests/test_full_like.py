@@ -128,3 +128,18 @@ def test_full_like_4d_memory_format(shape, memory_format):
 
     assert res_out.stride() == ref_out.stride()
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.full_like
+@pytest.mark.parametrize("shape", [(), (8,)])
+@pytest.mark.parametrize("fill_value", [3.1415926, 2, 0.5, 256, -5.5, 0.0, False, True])
+def test_full_like_bool_canonical_bytes(shape, fill_value):
+    inp = torch.empty(size=shape, dtype=torch.bool, device=device)
+    ref_out = torch.full_like(utils.to_reference(inp), fill_value)
+    res_out = flag_gems.full_like(inp, fill_value)
+
+    utils.gems_assert_equal(res_out, ref_out)
+    utils.gems_assert_equal(
+        res_out.reshape(-1).view(torch.uint8),
+        ref_out.reshape(-1).view(torch.uint8),
+    )

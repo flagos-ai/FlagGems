@@ -49,6 +49,8 @@ def full_like(
         options["memory_format"] = memory_format
 
     fill_value = _validate_fill_value(fill_value, options["dtype"])
+    if options["dtype"] == torch.bool and not isinstance(fill_value, torch.Tensor):
+        fill_value = bool(fill_value)
     out = torch.empty_like(x, **options)
     if out.numel() == 0:
         return out

@@ -50,6 +50,8 @@ def full_like(
     fill_value = check_dtype(fill_value, options["dtype"], options["device"])
     if isinstance(fill_value, torch.Tensor):
         fill_value = fill_value.item()
+    if options["dtype"] == torch.bool:
+        fill_value = bool(fill_value)
 
     if torch.device(options["device"]).type == "cpu":
         out = torch.empty_like(x, **options)
@@ -72,6 +74,9 @@ def full_like(
     N = out.numel()
     if N == 0:
         return out
+    # Canonicalize bool fills to 0/1 integer bytes so tl.store writes 0x00/0x01
+    # instead of truncating floats/ints directly into bool storage.
+    kernel_fill_value = int(fill_value) if out.dtype == torch.bool else fill_value
     BLOCK_SIZE = min(triton.next_power_of_2(math.ceil(math.sqrt(N))), 2048)
     SUBBLOCK_SIZE = min(8192, BLOCK_SIZE)
     grid_fn = lambda meta: (triton.cdiv(N, meta["BLOCK_SIZE"]),)
@@ -79,7 +84,7 @@ def full_like(
         full_kernel[grid_fn](
             out,
             N,
-            fill_value,
+            kernel_fill_value,
             BLOCK_SIZE=BLOCK_SIZE,
             SUBBLOCK_SIZE=SUBBLOCK_SIZE,
         )
