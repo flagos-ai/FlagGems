@@ -77,12 +77,11 @@ _generic_cholesky_solve = cholesky_solve
 # Register all ops in the current backend with SpecOpRegistrar to support architecture-specialized implementations
 SpecOpRegistrar(registry=globals(), vendor=vendor_name).apply()
 
-# Backend sqrt specializations may only implement the forward kernel. Keep
-# their fast path while giving every backend the same first-order autograd.
-from flag_gems.ops.sqrt import _sqrt as _sqrt_autograd  # noqa: E402
-from flag_gems.ops.sqrt import sqrt as _generic_sqrt  # noqa: E402
+# Generic and NVIDIA Hopper sqrt already handle autograd. Only wrap the
+# forward-only implementations supplied by other backends.
+if sqrt is not _ops.sqrt and vendor_name != "nvidia":
+    from flag_gems.ops.sqrt import _sqrt as _sqrt_autograd
 
-if sqrt is not _generic_sqrt:
     _specialized_sqrt = sqrt
 
     def sqrt(A):
