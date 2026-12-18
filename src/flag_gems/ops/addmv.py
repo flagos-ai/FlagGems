@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import broadcastable_to, libentry
 from flag_gems.utils import triton_lang_extension as ext
@@ -31,9 +32,8 @@ BACKWARD_BLOCK_M = 64
 BACKWARD_BLOCK_N = 64
 
 
-@libentry()
-@triton.autotune(
-    configs=[
+def _addmv_configs():
+    configs = [
         triton.Config({"BLOCK_N": 64, "BLOCK_M": 128}, num_stages=2, num_warps=4),
         triton.Config({"BLOCK_N": 64, "BLOCK_M": 256}, num_stages=2, num_warps=4),
         triton.Config({"BLOCK_N": 64, "BLOCK_M": 512}, num_stages=3, num_warps=8),
@@ -46,7 +46,21 @@ BACKWARD_BLOCK_N = 64
         triton.Config({"BLOCK_N": 256, "BLOCK_M": 1024}, num_stages=3, num_warps=8),
         triton.Config({"BLOCK_N": 256, "BLOCK_M": 2048}, num_stages=4, num_warps=8),
         triton.Config({"BLOCK_N": 512, "BLOCK_M": 1024}, num_stages=4, num_warps=8),
-    ],
+    ]
+    if runtime.device.vendor_name == "metax":
+        # MACA limits private memory to 4 KiB/thread; the wider tiles (with
+        # their live int64 pointer/offset vectors) request 5-9 KiB/thread and
+        # fail to launch from the autotuner. Keep tile area at or below 16K
+        # elements (256 elements/thread at 4 warps is still too large).
+        configs = [
+            c for c in configs if c.kwargs["BLOCK_N"] * c.kwargs["BLOCK_M"] <= 16 * 1024
+        ]
+    return configs
+
+
+@libentry()
+@triton.autotune(
+    configs=_addmv_configs(),
     key=["M", "N"],
 )
 @triton.jit(do_not_specialize=["alpha", "beta"])
