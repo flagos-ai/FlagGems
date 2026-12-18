@@ -73,6 +73,11 @@ ANGLE_BACKWARD_SHAPES = [(), (1,), (37,), (31, 47), (4, 5, 7)]
 def test_angle_backward_complex(shape, dtype):
     if flag_gems.vendor_name == "enflame" and dtype == torch.complex32:
         pytest.skip("enflame torch.angle reference is not implemented for ComplexHalf")
+    if flag_gems.vendor_name == "tsingmicro" and dtype == torch.complex32:
+        pytest.skip(
+            "txda torch.angle backward reference falls back to CPU div, which "
+            "does not implement ComplexHalf"
+        )
     inp = torch.randn(shape, dtype=dtype, device="cpu").to(flag_gems.device)
     grad = torch.randn(shape, dtype=inp.real.dtype, device=flag_gems.device)
     ref_inp = utils.to_reference(inp.detach(), False).requires_grad_()
@@ -99,6 +104,11 @@ def test_angle_backward_real(shape, dtype):
 def test_angle_backward_zero_and_axes(dtype):
     if flag_gems.vendor_name == "enflame" and dtype == torch.complex32:
         pytest.skip("enflame torch.angle reference is not implemented for ComplexHalf")
+    if flag_gems.vendor_name == "tsingmicro" and dtype == torch.complex32:
+        pytest.skip(
+            "txda torch.angle backward reference falls back to CPU div, which "
+            "does not implement ComplexHalf"
+        )
     inp = torch.tensor(
         [0.0j, 1.0 + 0.0j, 0.0 + 1.0j, -2.0 + 3.0j],
         dtype=dtype,
