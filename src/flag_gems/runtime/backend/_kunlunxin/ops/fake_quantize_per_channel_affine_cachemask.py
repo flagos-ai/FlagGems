@@ -15,39 +15,46 @@
 """Kunlunxin (XPU) optimized implementation of
 ``fake_quantize_per_channel_affine_cachemask`` / ``..._out``.
 
-The non-out entry below retains the part1 implementation. The out entry uses
-an independent pure Triton quantization kernel selected by tile size (see the
-out-variant notes at the end of this file); it does not call vendor computation,
-copy, or conversion operators.
+Shared geometry: a flat 1-D kernel over ``numel`` whose channel is derived from
+the genuine per-lane offset vector (``(offs // INNER) % C`` with ``INNER`` /
+``C`` compile-time constants), so ``scale`` / ``zero_point`` are real per-lane
+gathers; a flat geometry keeps one wide contiguous tile per CTA (measured much
+faster than a per-row grid on this backend).
 
-Original non-out design notes (vs. the generic 1D implementation, ~0.8 ms/kernel + ~236 ms/call
-host recompile due to a ``grid = lambda``):
-* The tensor is viewed as a 3-D structure ``(outer, n_channels, inner)`` where
-  ``outer = prod(shape[:axis])`` and ``inner = prod(shape[axis + 1:])``.
-* axis is NOT the last dimension (``inner >= 2``): a 3-D grid
-  ``(cdiv(inner, BLOCK), n_channels, outer)`` where each program handles one
-  contiguous chunk of one single channel row; ``scale`` / ``zero_point`` become
-  one *scalar* load per program (broadcast) instead of a per-lane gather, and
-  no per-lane integer division/modulo is needed (channel = ``program_id(1)``).
-* axis IS the last dimension (``inner == 1``): a 2-D grid
-  ``(cdiv(n_channels, BLOCK), outer)``; ``scale`` / ``zero_point`` are
-  contiguous *vector* loads (repeated per outer row).
-* Round-half-to-even via the fp32 magic constant ``(x + 1.5*2**23) - 1.5*2**23``
-  (pure add/sub: no ``tl.floor``, no float ``% 2.0``; exact for |nudge| < 2**22,
-  all test/benchmark inputs are ~1e3).
-* The cachemask is computed with *pure fp32 arithmetic* (saturating products),
-  never with ``setcc``-based ``i1`` comparisons/``tl.where``: per-element
-  ``i1`` classification costs ~300-400 us/core on this backend, and direct
-  ``i1`` stores are pathological here. The 0.0/1.0 fp32 mask is converted to
-  bool with ``torch.ops.aten._copy_from`` (the vendor DMA converter, exact for
-  {0.0, 1.0}); tiny inputs (n <= 512) use a single-launch kernel that stores
-  ``i1`` directly (an extra launch would cost more than the i1-path penalty).
-* The launch grid is a constant tuple (never ``lambda``): a callable grid
-  participates in the xpubin compile-cache key and forces a full
-  recompilation on every call (~236 ms/call, size-independent).
-* All stores keep the tail mask (unmasked stores have triggered KL_XID 299 on
-  this platform); loads use a constant ``other`` so masked-out lanes never
-  leak into the stores.
+Non-out, ``n > _TINY_N``: a single flat pass (``_fq_direct_kernel``) writes the
+dequantised output and the byte mask together, so there is no mask temporary
+and no second launch.  The in-range flag is obtained from the isnan intrinsic
+on ``(q - qc) * inf``: q is integer-valued and clamped finite by ``_rne``, so
+the product is NaN exactly when the clamp did not change q (in range) and
++/-inf otherwise.  This keeps the byte stores efficient (a value conversion
+through ``.to(uint8)`` would serialise them).  Non-finite inputs follow the
+ATen reference: the folded clamp maps +inf/-inf/NaN to the quant_min side, so
+their dequant value is ``(quant_min - zero_point) * scale`` and the mask is 0.
+Non-out is ~20-35% faster than the previous two-pass pipeline on large shapes.
+
+Tiny non-out inputs (``n <= _TINY_N``) take the single-launch flat kernel that
+writes the byte mask directly with saturating arithmetic.  The ``.out`` entry
+keeps its previous design: ``_fq_flat_kernel`` writes a ``float16`` 0/1 mask
+(exact for {0.0, 1.0}) and ``_fq_f16_to_bool_kernel`` value-converts it to the
+byte buffer (bool viewed as ``uint8``).  No ATen/vendor compute, copy or
+conversion operator is used on the data path.  Launch grids are constant tuples
+(never a ``lambda``).
+
+Non-out entry: quotient is ``x * (1.0f / scale)`` with half-to-even rounding
+via the fp32 magic constant, i.e. the ATen reference formula.  Plain fp32 ``/``
+is correctly rounded on this backend (checked against ``tl.div_rn`` and a
+double-precision oracle), so the reciprocal multiply reproduces the reference
+value and is cheaper than a per-lane divide; a per-lane ``tl.div_rn`` is
+orders of magnitude slower on this backend and is not needed here.
+
+Out entry: the ATen reference for the ``.out`` variant rounds
+``x * (1 / scale)`` (measured tie cases agree with a correctly rounded
+reciprocal multiply), so the reciprocal must be produced by ``tl.div_rn``.
+A per-lane ``tl.div_rn`` is catastrophic at scale (measured ~786 us at 1M
+elements), so for large inputs ``1 / scale`` is precomputed once for the C
+channel values by a one-CTA kernel and the compute kernel multiplies by it;
+small inputs (``n <= _OUT_FUSED_N``) keep the single-launch fused kernel with
+the per-lane ``tl.div_rn`` (launch overhead dominates there).
 """
 
 import logging
@@ -57,19 +64,60 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import tl_extra_shim
 
 logger = logging.getLogger(__name__)
 
-# n <= _TINY_N: single-launch kernel with a direct i1 (bool) store.
-# For larger n the i1 store is ~10-100x slower than the fp32-mask +
-# `_copy_from` conversion, so we pay the extra launch there.
+_isnan = tl_extra_shim.isnan
+
+# n <= _TINY_N: single-launch path that writes the byte mask directly with
+# saturating arithmetic.  Larger non-out inputs use the single-pass direct
+# kernel; only the .out entry still pays the fp16-temporary + conversion launch.
 _TINY_N = 512
+_MAX_BLOCK = 8192
+# Widest tile of the single-pass kernel.
+_DIRECT_MAX_BLOCK = 16384
+# Out variant: below this size the single-launch fused kernel (per-lane
+# tl.div_rn + direct byte store) beats the 3-launch
+# (reciprocal / compute / convert) pipeline.
+_OUT_FUSED_N = 8192
+
+
+def _conv_block_for(n):
+    # Tile width of the fp16 -> byte conversion kernel.  Measured (fp16,
+    # n=4096: 2048 -> 8.2 us vs 8192 -> 9.1 us; n=32768: 4096 -> 9.6 us vs
+    # 8192 -> 9.9 us): a smaller tile splits the byte-store work over more
+    # CTAs, which helps the launch-bound sizes; large inputs keep the wide
+    # tile.
+    if n < 8192:
+        return 2048
+    if n < 65536:
+        return 4096
+    return _MAX_BLOCK
 
 
 @triton.jit
-def _round_half_to_even(x):
-    # Round-half-to-even via the fp32 magic constant (exact for |x| < 2**22,
-    # the test/benchmark domain is ~1e3). Pure add/sub: no floor / fmod.
+def _rne(x):
+    # round-to-nearest, ties-to-even (matches std::nearbyint in fp32).  The
+    # clamp defeats FMA contraction of ``x * inv + magic`` (which would skip the
+    # rounding of the product); quantised quotients stay far below 2**22.
+    big = 2147483648.0
+    x = tl.minimum(tl.maximum(x, -big), big)
+    return (x + 12582912.0) - 12582912.0
+
+
+@triton.jit
+def _rne_inf(x):
+    # _rne with the non-finite clamp folded in.  For +inf, ``x + (x - x)`` is
+    # inf + NaN = NaN and maximum selects the non-NaN operand, so +inf (like
+    # -inf and NaN) lands on -big, i.e. the quant_min side.  That reproduces the
+    # ATen reference dequant value (quant_min - zero_point) * scale for
+    # non-finite inputs.  For finite x the added term is exactly +/-0 and
+    # maximum only clamps values already below -big, so finite inputs are
+    # bitwise unchanged.
+    big = 2147483648.0
+    x = tl.maximum(x + (x - x), -big)
+    x = tl.minimum(x, big)
     return (x + 12582912.0) - 12582912.0
 
 
@@ -78,7 +126,9 @@ def _mask_f32(nudge, quant_min, quant_max):
     # 1.0 iff quant_min <= nudge <= quant_max, else 0.0, computed with pure
     # fp32 saturating arithmetic (no i1 comparisons, no select). nudge is
     # integer-valued (RNE + integer zero_point), so (nudge - quant_min + 1)
-    # is an integer and the clamp is exact 0.0/1.0.
+    # is an integer and the clamp is exact 0.0/1.0.  NaN saturates to 0.0
+    # because tl.minimum/tl.maximum do not propagate NaN (matches the ATen
+    # reference, where a NaN quotient is out of range).
     m1 = (nudge - (quant_min - 1)) * 1e30
     m1 = tl.minimum(tl.maximum(m1, 0.0), 1.0)
     m2 = ((quant_max + 1) - nudge) * 1e30
@@ -86,256 +136,200 @@ def _mask_f32(nudge, quant_min, quant_max):
     return m1 * m2
 
 
+def _direct_block_for(n):
+    # Tile width of the single-pass kernel.  Measured: 4096 is the smallest
+    # masked tile that compiles for every dtype; 32768 -> 8192, >=65536 -> 16384.
+    if n >= 65536:
+        return _DIRECT_MAX_BLOCK
+    if n >= 8192:
+        return 8192
+    return 4096
+
+
+def _direct_warps(block):
+    return 2 if block >= _DIRECT_MAX_BLOCK else 4
+
+
 @triton.jit
-def _fake_quantize_per_channel_affine_cachemask_rows_kernel(
+def _fq_direct_kernel(
     input_ptr,
     scale_ptr,
     zero_point_ptr,
     output_ptr,
-    cachemask_fp32_ptr,
-    inner,
-    n_channels,
-    quant_min,
-    quant_max,
+    mask_ptr,
+    n_elements,
+    qmin,
+    qmax,
+    INNER: tl.constexpr,
+    C: tl.constexpr,
     BLOCK: tl.constexpr,
+    MASKED: tl.constexpr,
 ):
-    # Grid: (cdiv(inner, BLOCK), n_channels, outer).
-    pid0 = tl.program_id(0)
-    c = tl.program_id(1)
-    o = tl.program_id(2)
-
-    idx = pid0 * BLOCK + tl.arange(0, BLOCK)
-    valid = idx < inner
-    off = (o * n_channels + c) * inner + idx
-
-    x = tl.load(input_ptr + off, mask=valid, other=0.0)
-    scale = tl.load(scale_ptr + c)
-    zero_point = tl.load(zero_point_ptr + c)
-
-    x_fp32 = x.to(tl.float32)
-    scale_fp32 = scale.to(tl.float32)
-    zero_point_fp32 = zero_point.to(tl.float32)
-
-    nudge = _round_half_to_even(x_fp32 / scale_fp32) + zero_point_fp32
-    cm_f = _mask_f32(nudge, quant_min, quant_max)
-    nudge = tl.minimum(tl.maximum(nudge, quant_min), quant_max)
-    output = (nudge - zero_point_fp32) * scale_fp32
-
-    tl.store(output_ptr + off, output, mask=valid)
-    tl.store(cachemask_fp32_ptr + off, cm_f, mask=valid)
+    # Single flat pass: the dequantised output and the boolean (uint8-view)
+    # cachemask are written by the same kernel.  ``(q - qc) * inf`` is NaN
+    # exactly when the clamp did not change q (in range) and +/-inf otherwise;
+    # q is integer-valued and _rne_inf maps non-finite inputs to the quant_min
+    # side, so a NaN input can never reach the probe and the mask stays 0 there,
+    # as the ATen reference does.
+    # Writing the flag through isnan keeps the byte stores efficient, while a
+    # direct ``.to(uint8)`` conversion serialises them.
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    ch = (offs // INNER) % C
+    if MASKED:
+        ok = offs < n_elements
+        x = tl.load(input_ptr + offs, mask=ok, other=0.0)
+        s = tl.load(scale_ptr + ch, mask=ok, other=1.0).to(tl.float32)
+        z = tl.load(zero_point_ptr + ch, mask=ok, other=0.0).to(tl.float32)
+    else:
+        x = tl.load(input_ptr + offs)
+        s = tl.load(scale_ptr + ch).to(tl.float32)
+        z = tl.load(zero_point_ptr + ch).to(tl.float32)
+    q = _rne_inf(x.to(tl.float32) * (1.0 / s)) + z
+    qc = tl.minimum(tl.maximum(q, qmin), qmax)
+    inf = float("inf")
+    nm = _isnan((q - qc) * inf).to(tl.int8)
+    od: tl.constexpr = output_ptr.dtype.element_ty
+    ov = ((qc - z) * s).to(od)
+    if MASKED:
+        tl.store(output_ptr + offs, ov, mask=ok)
+        tl.store(mask_ptr + offs, nm, mask=ok)
+    else:
+        tl.store(output_ptr + offs, ov)
+        tl.store(mask_ptr + offs, nm)
 
 
 @triton.jit
-def _fake_quantize_per_channel_affine_cachemask_cols_kernel(
+def _fq_flat_kernel(
     input_ptr,
     scale_ptr,
     zero_point_ptr,
+    inv_ptr,
     output_ptr,
-    cachemask_fp32_ptr,
-    n_channels,
-    quant_min,
-    quant_max,
+    mask_ptr,
+    n_elements,
+    qmin,
+    qmax,
+    INNER: tl.constexpr,
+    C: tl.constexpr,
     BLOCK: tl.constexpr,
+    MASKED: tl.constexpr,
+    DIRECT: tl.constexpr,
+    INV: tl.constexpr,
+    FIN_INF: tl.constexpr,
 ):
-    # Grid: (cdiv(n_channels, BLOCK), outer).  Used when axis is the last
-    # dimension (inner == 1).
-    pid0 = tl.program_id(0)
-    o = tl.program_id(1)
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    ch = (offs // INNER) % C
+    if MASKED:
+        ok = offs < n_elements
+        x = tl.load(input_ptr + offs, mask=ok, other=0.0)
+        s = tl.load(scale_ptr + ch, mask=ok, other=1.0).to(tl.float32)
+        z = tl.load(zero_point_ptr + ch, mask=ok, other=0.0).to(tl.float32)
+        if INV:
+            iv = tl.load(inv_ptr + ch, mask=ok, other=1.0).to(tl.float32)
+    else:
+        x = tl.load(input_ptr + offs)
+        s = tl.load(scale_ptr + ch).to(tl.float32)
+        z = tl.load(zero_point_ptr + ch).to(tl.float32)
+        if INV:
+            iv = tl.load(inv_ptr + ch).to(tl.float32)
 
-    idx = pid0 * BLOCK + tl.arange(0, BLOCK)
-    valid = idx < n_channels
-    off = o * n_channels + idx
+    if INV:
+        # Out-variant semantics: correctly rounded reciprocal multiply.
+        qf = x.to(tl.float32) * iv
+    else:
+        # ATen reference formula: x * (1.0f / scale).  Plain fp32 ``/`` is
+        # correctly rounded here, so ``1.0 / s`` equals ``tl.div_rn(1.0, s)``
+        # while the multiply is cheaper than a per-lane divide; a per-lane
+        # ``tl.div_rn`` is orders of magnitude slower on this backend.
+        qf = x.to(tl.float32) * (1.0 / s)
+    if FIN_INF:
+        q = _rne_inf(qf) + z
+    else:
+        q = _rne(qf) + z
+    cm = _mask_f32(q, qmin, qmax)
+    qc = tl.minimum(tl.maximum(q, qmin), qmax)
+    od: tl.constexpr = output_ptr.dtype.element_ty
+    ov = ((qc - z) * s).to(od)
 
-    x = tl.load(input_ptr + off, mask=valid, other=0.0)
-    scale = tl.load(scale_ptr + idx, mask=valid, other=1.0)
-    zero_point = tl.load(zero_point_ptr + idx, mask=valid, other=0)
-
-    x_fp32 = x.to(tl.float32)
-    scale_fp32 = scale.to(tl.float32)
-    zero_point_fp32 = zero_point.to(tl.float32)
-
-    nudge = _round_half_to_even(x_fp32 / scale_fp32) + zero_point_fp32
-    cm_f = _mask_f32(nudge, quant_min, quant_max)
-    nudge = tl.minimum(tl.maximum(nudge, quant_min), quant_max)
-    output = (nudge - zero_point_fp32) * scale_fp32
-
-    tl.store(output_ptr + off, output, mask=valid)
-    tl.store(cachemask_fp32_ptr + off, cm_f, mask=valid)
-
-
-@triton.jit
-def _fake_quantize_per_channel_affine_cachemask_rows_i1_kernel(
-    input_ptr,
-    scale_ptr,
-    zero_point_ptr,
-    output_ptr,
-    cachemask_ptr,
-    inner,
-    n_channels,
-    quant_min,
-    quant_max,
-    BLOCK: tl.constexpr,
-):
-    # Single-launch path for tiny inputs (n <= _TINY_N): store the i1 mask
-    # directly (no extra _copy_from launch).
-    pid0 = tl.program_id(0)
-    c = tl.program_id(1)
-    o = tl.program_id(2)
-
-    idx = pid0 * BLOCK + tl.arange(0, BLOCK)
-    valid = idx < inner
-    off = (o * n_channels + c) * inner + idx
-
-    x = tl.load(input_ptr + off, mask=valid, other=0.0)
-    scale = tl.load(scale_ptr + c)
-    zero_point = tl.load(zero_point_ptr + c)
-
-    x_fp32 = x.to(tl.float32)
-    scale_fp32 = scale.to(tl.float32)
-    zero_point_fp32 = zero_point.to(tl.float32)
-
-    nudge = _round_half_to_even(x_fp32 / scale_fp32) + zero_point_fp32
-    cachemask = (nudge >= quant_min) & (nudge <= quant_max)
-    nudge = tl.minimum(tl.maximum(nudge, quant_min), quant_max)
-    output = (nudge - zero_point_fp32) * scale_fp32
-
-    tl.store(output_ptr + off, output, mask=valid)
-    tl.store(cachemask_ptr + off, cachemask, mask=valid)
-
-
-@triton.jit
-def _fake_quantize_per_channel_affine_cachemask_cols_i1_kernel(
-    input_ptr,
-    scale_ptr,
-    zero_point_ptr,
-    output_ptr,
-    cachemask_ptr,
-    n_channels,
-    quant_min,
-    quant_max,
-    BLOCK: tl.constexpr,
-):
-    # Single-launch path for tiny inputs (n <= _TINY_N, axis == last dim).
-    pid0 = tl.program_id(0)
-    o = tl.program_id(1)
-
-    idx = pid0 * BLOCK + tl.arange(0, BLOCK)
-    valid = idx < n_channels
-    off = o * n_channels + idx
-
-    x = tl.load(input_ptr + off, mask=valid, other=0.0)
-    scale = tl.load(scale_ptr + idx, mask=valid, other=1.0)
-    zero_point = tl.load(zero_point_ptr + idx, mask=valid, other=0)
-
-    x_fp32 = x.to(tl.float32)
-    scale_fp32 = scale.to(tl.float32)
-    zero_point_fp32 = zero_point.to(tl.float32)
-
-    nudge = _round_half_to_even(x_fp32 / scale_fp32) + zero_point_fp32
-    cachemask = (nudge >= quant_min) & (nudge <= quant_max)
-    nudge = tl.minimum(tl.maximum(nudge, quant_min), quant_max)
-    output = (nudge - zero_point_fp32) * scale_fp32
-
-    tl.store(output_ptr + off, output, mask=valid)
-    tl.store(cachemask_ptr + off, cachemask, mask=valid)
-
-
-def _launch_rows(
-    input,
-    scale,
-    zero_point,
-    output,
-    cachemask,
-    inner,
-    n_channels,
-    outer,
-    quant_min,
-    quant_max,
-    mask_fp32=None,
-):
-    # BLOCK grows with inner (power of two, capped at 8192): a hard-coded
-    # 1024-lane block keeps every program a toy row; 8192/8w is the measured
-    # sweet spot for large inner sizes.
-    block = 1024
-    while block * 2 <= inner and block < 8192:
-        block *= 2
-    num_warps = 8 if block >= 2048 else 4
-    grid = (triton.cdiv(inner, block), n_channels, outer)
-    with torch_device_fn.device(input.device):
-        if mask_fp32 is None:
-            _fake_quantize_per_channel_affine_cachemask_rows_i1_kernel[grid](
-                input,
-                scale,
-                zero_point,
-                output,
-                cachemask,
-                inner,
-                n_channels,
-                quant_min,
-                quant_max,
-                BLOCK=block,
-                num_warps=num_warps,
-            )
+    if MASKED:
+        tl.store(output_ptr + offs, ov, mask=ok)
+        if DIRECT:
+            tl.store(mask_ptr + offs, cm.to(tl.uint8), mask=ok)
         else:
-            _fake_quantize_per_channel_affine_cachemask_rows_kernel[grid](
-                input,
-                scale,
-                zero_point,
-                output,
-                mask_fp32,
-                inner,
-                n_channels,
-                quant_min,
-                quant_max,
-                BLOCK=block,
-                num_warps=num_warps,
-            )
-
-
-def _launch_cols(
-    input,
-    scale,
-    zero_point,
-    output,
-    cachemask,
-    n_channels,
-    outer,
-    quant_min,
-    quant_max,
-    mask_fp32=None,
-):
-    block = 1024
-    while block * 2 <= n_channels and block < 8192:
-        block *= 2
-    num_warps = 8 if block >= 2048 else 4
-    grid = (triton.cdiv(n_channels, block), outer)
-    with torch_device_fn.device(input.device):
-        if mask_fp32 is None:
-            _fake_quantize_per_channel_affine_cachemask_cols_i1_kernel[grid](
-                input,
-                scale,
-                zero_point,
-                output,
-                cachemask,
-                n_channels,
-                quant_min,
-                quant_max,
-                BLOCK=block,
-                num_warps=num_warps,
-            )
+            tl.store(mask_ptr + offs, cm.to(tl.float16), mask=ok)
+    else:
+        tl.store(output_ptr + offs, ov)
+        if DIRECT:
+            tl.store(mask_ptr + offs, cm.to(tl.uint8))
         else:
-            _fake_quantize_per_channel_affine_cachemask_cols_kernel[grid](
-                input,
-                scale,
-                zero_point,
-                output,
-                mask_fp32,
-                n_channels,
-                quant_min,
-                quant_max,
-                BLOCK=block,
-                num_warps=num_warps,
-            )
+            tl.store(mask_ptr + offs, cm.to(tl.float16))
+
+
+@triton.jit
+def _fq_recip_kernel(scale_ptr, inv_ptr, n_channels, BLOCK: tl.constexpr):
+    # 1 / scale for the C channel values, correctly rounded (tl.div_rn) so the
+    # out-variant tie behaviour is unchanged; one CTA, cost is negligible.
+    off = tl.arange(0, BLOCK)
+    ok = off < n_channels
+    s = tl.load(scale_ptr + off, mask=ok, other=1.0)
+    tl.store(inv_ptr + off, tl.div_rn(1.0, s), mask=ok)
+
+
+@triton.jit
+def _fq_f16_to_bool_kernel(
+    src_ptr, dst_u8_ptr, n_elements, BLOCK: tl.constexpr, FULL: tl.constexpr
+):
+    # Elementwise fp16 0/1 -> byte conversion; exact for {0.0, 1.0}.  Standalone
+    # so the byte store is not fused into the compute kernel (where it would hit
+    # the per-lane byte-store slow path together with the other stores).  Used
+    # only by the .out entry, which keeps its round-3 behaviour.
+    off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    if FULL:
+        v = tl.load(src_ptr + off)
+        tl.store(dst_u8_ptr + off, v.to(tl.uint8))
+    else:
+        ok = off < n_elements
+        v = tl.load(src_ptr + off, mask=ok, other=0.0)
+        tl.store(dst_u8_ptr + off, v.to(tl.uint8), mask=ok)
+
+
+def _block_for(n):
+    # Tile width is the dominant knob on this backend.  Measured optima (fp16,
+    # flat + fp16 mask): 4096 -> 2048, 32768 -> 4096, 98304..1M -> 8192.  Narrow
+    # tiles are catastrophic once the CTA count explodes, so the ladder is
+    # bounded below by the small-shape rule (widest tile leaving ~4 programs,
+    # which wins the launch-bound shapes).
+    if n >= 65536:
+        return _MAX_BLOCK
+    if n >= 8192:
+        return 4096
+    if n >= 2048:
+        return 2048
+    block = 128
+    quarter = n >> 2
+    while block < 2048 and block * 2 <= quarter:
+        block *= 2
+    return block
+
+
+def _num_warps(block):
+    if block < 256:
+        return 1
+    if block < 1024:
+        return 4
+    if block >= 4096:
+        return 16
+    return 8
+
+
+def _in_channels(input, axis):
+    nd = input.dim()
+    a = axis + nd if axis < 0 else axis
+    n_channels = input.shape[a]
+    inner = 1
+    for size in input.shape[a + 1 :]:
+        inner *= size
+    return n_channels, inner
 
 
 def _fake_quantize_per_channel_affine_cachemask_impl(
@@ -348,112 +342,66 @@ def _fake_quantize_per_channel_affine_cachemask_impl(
     output=None,
     cachemask=None,
 ):
-    orig_dtype = input.dtype
     input = input.contiguous()
     scale = scale.contiguous()
     zero_point = zero_point.contiguous()
 
-    # fp16 in-kernel load + cast is miscompiled (KERNEL_OPT_EXPERIENCE case 11);
-    # pre-convert to fp32 only for large n_channels (small n_channels are
-    # launch-bound, where the conversion overhead outweighs the benefit).
-    n_channels = input.shape[axis]
-    compute_in_fp32 = (input.dtype == torch.float16) and (n_channels >= 64)
-    if compute_in_fp32:
-        input = input.to(torch.float32)
-
-    output_preallocated = output
-    if output is None or compute_in_fp32:
+    if output is None:
         output = torch.empty_like(input)
     if cachemask is None:
         cachemask = torch.empty_like(input, dtype=torch.bool)
 
     n_elements = input.numel()
     if n_elements == 0:
-        if compute_in_fp32:
-            if output_preallocated is None:
-                output = output.to(orig_dtype)
-            else:
-                output_preallocated.copy_(output)
-                output = output_preallocated
         return output, cachemask
 
-    inner = 1
-    for size in input.shape[axis + 1 :]:
-        inner *= size
+    n_channels, inner = _in_channels(input, axis)
+    qmin = float(quant_min)
+    qmax = float(quant_max)
 
+    cachemask_u8 = cachemask.view(torch.uint8)
     with torch_device_fn.device(input.device):
-        if inner > 1:
-            outer = n_elements // (n_channels * inner)
-            if n_elements <= _TINY_N:
-                _launch_rows(
-                    input,
-                    scale,
-                    zero_point,
-                    output,
-                    cachemask,
-                    inner,
-                    n_channels,
-                    outer,
-                    quant_min,
-                    quant_max,
-                )
-            else:
-                mask_fp32 = torch.empty(
-                    input.shape, dtype=torch.float32, device=input.device
-                )
-                _launch_rows(
-                    input,
-                    scale,
-                    zero_point,
-                    output,
-                    cachemask,
-                    inner,
-                    n_channels,
-                    outer,
-                    quant_min,
-                    quant_max,
-                    mask_fp32=mask_fp32,
-                )
-                # Vendor DMA converter fp32 -> bool; exact for {0.0, 1.0}
-                # masks (verified: same as reference for 0/1 inputs).
-                torch.ops.aten._copy_from(mask_fp32, cachemask, False)
+        if n_elements <= _TINY_N:
+            # Tiny inputs: single flat launch writing the byte mask directly.
+            block = _block_for(n_elements)
+            _fq_flat_kernel[(triton.cdiv(n_elements, block),)](
+                input,
+                scale,
+                zero_point,
+                scale,
+                output,
+                cachemask_u8,
+                n_elements,
+                qmin,
+                qmax,
+                INNER=inner,
+                C=n_channels,
+                BLOCK=block,
+                MASKED=(n_elements % block) != 0,
+                DIRECT=True,
+                INV=False,
+                FIN_INF=True,
+                num_warps=_num_warps(block),
+            )
         else:
-            outer = n_elements // n_channels
-            if n_elements <= _TINY_N:
-                _launch_cols(
-                    input,
-                    scale,
-                    zero_point,
-                    output,
-                    cachemask,
-                    n_channels,
-                    outer,
-                    quant_min,
-                    quant_max,
-                )
-            else:
-                mask_fp32 = torch.empty(
-                    input.shape, dtype=torch.float32, device=input.device
-                )
-                _launch_cols(
-                    input,
-                    scale,
-                    zero_point,
-                    output,
-                    cachemask,
-                    n_channels,
-                    outer,
-                    quant_min,
-                    quant_max,
-                    mask_fp32=mask_fp32,
-                )
-                torch.ops.aten._copy_from(mask_fp32, cachemask, False)
-    if compute_in_fp32:
-        if output_preallocated is None:
-            output = output.to(orig_dtype)
-        else:
-            output_preallocated.copy_(output)
-            output = output_preallocated
+            # Single pass: output and mask in one kernel, no temporary and no
+            # conversion launch.
+            block = _direct_block_for(n_elements)
+            _fq_direct_kernel[(triton.cdiv(n_elements, block),)](
+                input,
+                scale,
+                zero_point,
+                output,
+                cachemask_u8,
+                n_elements,
+                qmin,
+                qmax,
+                INNER=inner,
+                C=n_channels,
+                BLOCK=block,
+                MASKED=(n_elements % block) != 0,
+                num_warps=_direct_warps(block),
+            )
     return output, cachemask
 
 
@@ -466,17 +414,17 @@ def fake_quantize_per_channel_affine_cachemask(
     )
 
 
-# --- Out variant (integrated passed22 candidate) -----------------------------
+# --- Out variant -------------------------------------------------------------
 # Semantics reproduced from the ATen reference (verified on this target):
-#   q   = nearbyint_(half-to-even)(x / scale) + zero_point   # fp32 opmath
-#   m   = (q >= quant_min) & (q <= quant_max)                # inclusive
+#   q   = nearbyint_(half-to-even)(x * (1 / scale)) + zero_point   # fp32 opmath
+#   m   = (q >= quant_min) & (q <= quant_max)                      # inclusive
 #   out = (clamp(q, quant_min, quant_max) - zero_point) * scale
 # The quotient must match the ATen CPU reference: measured tie cases show it
 # uses a correctly rounded reciprocal multiply ``x * (1 / scale)`` (the master
-# CPU reference and the old kunlunxin path agree on all 48 diagnostic cases),
-# so the kernel uses the same form. Ties round half-to-even (no native rint on
-# this backend) via an explicit floor/fraction RNE that also defeats FMA
-# contraction of the product into the rounding add.
+# CPU reference and the old kunlunxin path agree on all 48 diagnostic cases).
+# Ties round half-to-even (no native rint on this backend) via the
+# magic-constant RNE that also defeats FMA contraction of the product into the
+# rounding add.
 # Both destinations (out0, out1) are written in place and returned.
 
 _OUT_NDIM_MAX = 8
@@ -489,8 +437,6 @@ def _out_round_half_to_even(x):
     The clamp is required, not decorative: without it the compiler contracts
     ``x * inv + 12582912`` into an FMA, skipping the rounding of the product,
     and exact half-way quotients drift one step from the ATen reference.
-    Materialising the product first keeps results aligned while retaining the
-    two-op magic-constant RNE (``tl.floor`` is disproportionately slow here).
     Quantised quotients stay far below 2**22, where the trick is exact; larger
     quotients still clamp to quant_max.
     """
@@ -680,12 +626,8 @@ def _out_run(
         return out0, out1
 
     nd = input.dim()
-    a = axis + nd if axis < 0 else axis
     shape = input.shape
-    C = shape[a]
-    inner = 1
-    for d in shape[a + 1 :]:
-        inner *= d
+    n_channels, inner = _in_channels(input, axis)
 
     if out1.dtype == torch.bool:
         mask_bool = True
@@ -698,35 +640,68 @@ def _out_run(
     qmax = float(quant_max)
 
     if input.is_contiguous() and out0.is_contiguous() and mask_arg.is_contiguous():
-        # Cost on this target tracks CTAs and tile bytes: the measured optimum
-        # elements-per-CTA grows with the problem size (98304 -> 4096 elements,
-        # >=524288 -> 8192), while launch-bound tiny inputs keep the smallest
-        # tile.
-        if n_elements <= 8192:
-            BLOCK = 1024
-            nw = 4
-        elif n_elements <= 131072:
-            BLOCK = 4096
-            nw = 4
-        else:
-            BLOCK = 8192
-            nw = 4
+        if n_elements <= _OUT_FUSED_N:
+            # Single launch: per-lane tl.div_rn + direct byte mask store.  The
+            # reciprocal cost is negligible at this size and wins one launch.
+            if n_elements <= 2048:
+                BLOCK = 128 if n_elements <= 512 else 1024
+            else:
+                BLOCK = 1024
+            with torch_device_fn.device(input.device):
+                _fq_cachemask_kernel[(triton.cdiv(n_elements, BLOCK),)](
+                    input,
+                    scale,
+                    zero_point,
+                    out0,
+                    mask_arg,
+                    n_elements,
+                    qmin,
+                    qmax,
+                    INNER=inner,
+                    C=n_channels,
+                    BLOCK=BLOCK,
+                    FULL=(n_elements % BLOCK == 0),
+                    MB=mask_bool,
+                    num_warps=1 if BLOCK < 256 else 4,
+                )
+            return out0, out1
+
+        # Large: precompute 1/scale once (correctly rounded), then the flat
+        # compute kernel (fp16 temporary mask) plus the byte conversion.
+        inv = torch.empty(n_channels, dtype=torch.float32, device=input.device)
+        inv_block = max(32, 1 << max(0, (n_channels - 1).bit_length()))
+        BLOCK = _block_for(n_elements)
+        mask_u8 = mask_arg.view(torch.uint8).view(-1)
+        tmp_mask = torch.empty(n_elements, dtype=torch.float16, device=input.device)
         with torch_device_fn.device(input.device):
-            _fq_cachemask_kernel[(triton.cdiv(n_elements, BLOCK),)](
+            _fq_recip_kernel[(1,)](scale, inv, n_channels, BLOCK=inv_block, num_warps=1)
+            _fq_flat_kernel[(triton.cdiv(n_elements, BLOCK),)](
                 input,
                 scale,
                 zero_point,
+                inv,
                 out0,
-                mask_arg,
+                tmp_mask,
                 n_elements,
                 qmin,
                 qmax,
                 INNER=inner,
-                C=C,
+                C=n_channels,
                 BLOCK=BLOCK,
-                FULL=(n_elements % BLOCK == 0),
-                MB=mask_bool,
-                num_warps=nw,
+                MASKED=(n_elements % BLOCK != 0),
+                DIRECT=False,
+                INV=True,
+                FIN_INF=False,
+                num_warps=_num_warps(BLOCK),
+            )
+            conv_block = _conv_block_for(n_elements)
+            _fq_f16_to_bool_kernel[(triton.cdiv(n_elements, conv_block),)](
+                tmp_mask,
+                mask_u8,
+                n_elements,
+                BLOCK=conv_block,
+                FULL=(n_elements % conv_block == 0),
+                num_warps=4,
             )
         return out0, out1
 
@@ -750,7 +725,7 @@ def _out_run(
             mask_view,
             n_elements,
             inner,
-            C,
+            n_channels,
             qmin,
             qmax,
             *ds,
