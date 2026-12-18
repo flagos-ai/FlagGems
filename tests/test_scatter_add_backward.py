@@ -190,11 +190,15 @@ def test_registered_forward_backward(op):
     with torch.library._scoped_library("aten", "IMPL") as lib:
         flag_gems.only_enable(lib=lib, include=[included])
         actual = invoke()
-        assert type(actual.grad_fn).__name__ in (
-            "PointwiseBackwardFunctionBackward",
-            "IndexBackwardFunctionBackward",
-        )
-        with NoNativeCompute():
+        if flag_gems.scatter_add.__module__ == "flag_gems.ops.scatter_add":
+            assert type(actual.grad_fn).__name__ in (
+                "PointwiseBackwardFunctionBackward",
+                "IndexBackwardFunctionBackward",
+            )
+            with NoNativeCompute():
+                got = torch.autograd.grad(actual, xs, grad)
+        else:
+            assert type(actual.grad_fn) is type(expected.grad_fn)
             got = torch.autograd.grad(actual, xs, grad)
     for a, b in zip(got, want):
         utils.gems_assert_close(
@@ -589,3 +593,20 @@ def test_backward_invalid_column():
     src = torch.ones_like(index, dtype=x.dtype)
     _, ds = flag_gems.scatter_add_backward(x, x, 1, index, src)
     utils.gems_assert_equal(ds, utils.to_reference(torch.zeros_like(src)))
+
+
+@pytest.mark.scatter_add
+@pytest.mark.scatter_add_backward
+def test_registered_scatter_add_gradient():
+    x = torch.randn(3, 2, device=flag_gems.device, requires_grad=True)
+    src = torch.randn_like(x, requires_grad=True)
+    index = torch.tensor([[0, 1], [0, 2], [1, 2]], device=x.device)
+    grad = torch.arange(1, 7, device=x.device, dtype=x.dtype).reshape_as(x)
+    expected = torch.autograd.grad(torch.scatter_add(x, 0, index, src), (x, src), grad)
+    with torch.library._scoped_library("aten", "IMPL") as lib:
+        flag_gems.only_enable(lib=lib, include=["scatter_add"])
+        actual = torch.autograd.grad(
+            torch.scatter_add(x, 0, index, src), (x, src), grad
+        )
+    for got, want in zip(actual, expected):
+        utils.gems_assert_equal(got, utils.to_reference(want))
