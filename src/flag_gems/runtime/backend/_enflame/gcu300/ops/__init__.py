@@ -102,6 +102,7 @@ from ._thnn_differentiable_gru_cell_backward import (
 from ._unsafe_masked_index import _unsafe_masked_index
 from .abs import abs, abs_
 from .adaptive_max_pool2d_backward import adaptive_max_pool2d_backward
+from .adaptive_max_pool3d_backward import adaptive_max_pool3d_backward
 from .add import add, add_
 from .addmm import addmm
 from .addmv import addmv, addmv_out
@@ -507,6 +508,7 @@ __all__ = [
     "abs",
     "abs_",
     "adaptive_max_pool2d_backward",
+    "adaptive_max_pool3d_backward",
     "add",
     "add_",
     "addmm",

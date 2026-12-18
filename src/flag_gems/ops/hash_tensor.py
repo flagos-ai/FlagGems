@@ -146,10 +146,9 @@ def hash_tensor(x, dim, keepdim=False, mode=0):
         mode: Hash mode (must be 0)
 
     Returns:
-        Tensor with dtype uint64 containing XOR hash values
+        A non-differentiable uint64 tensor containing XOR hash values.
     """
     logger.debug("GEMS HASH_TENSOR")
-
     dtype = x.dtype
     device = x.device
 
