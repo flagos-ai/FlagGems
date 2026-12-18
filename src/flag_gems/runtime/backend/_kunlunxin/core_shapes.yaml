@@ -23,6 +23,16 @@ ceil_backward:
     - [4096, 4096]
   shape_desc: backward input shape
 
+aminmax_backward:
+  # Global, tail, square and batched reductions exercise both fused gradients.
+  shapes:
+    - [4096]
+    - [65, 129]
+    - [256, 512]
+    - [1024, 1024]
+    - [64, 512, 64]
+  shape_desc: M, N
+
 fractional_max_pool2d_backward:
   shapes:
     - [4, 3, 224, 224]
