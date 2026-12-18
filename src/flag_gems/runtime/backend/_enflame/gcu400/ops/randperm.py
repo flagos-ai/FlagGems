@@ -190,7 +190,7 @@ def randperm(
     requires_grad=False,
     pin_memory=False,
 ):
-    logger.debug("GEMS_ENFLAME RANDPERM")
+    logger.debug("GEMS_ENFLAME_GCU400 RANDPERM")
     if out is not None:
         # aten out-overload contract: the caller (usually the factory binding)
         # has already allocated the result buffer; write into it directly so

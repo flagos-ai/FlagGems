@@ -797,6 +797,7 @@ def _try_scatter_add_2d_tle(
 
 
 def scatter_add_(x, dim, index, src):
+    logger.debug("GEMS_KUNLUNXIN SCATTER_ADD_")
     assert x.dim() == index.dim() and x.dim() == src.dim(), "Invalid dim"
     dim = dim % x.ndim
     assert dim >= 0 and dim < x.dim(), "Invalid dim"
