@@ -616,3 +616,68 @@ def test_empty_spatial_native_cuda_contract(
             assert got is None
         else:
             utils.gems_assert_equal(got, utils.to_reference(want), equal_nan=True)
+
+
+@pytest.mark.batch_norm
+@pytest.mark.batch_norm_backward
+@pytest.mark.native_batch_norm_backward
+@pytest.mark.parametrize(
+    "shape,output_mask,affine",
+    [
+        ((16, 64, 32, 32), (True, False, False), True),
+        ((16, 64, 32, 32), (True, False, False), False),
+        ((1, 512, 64, 32), (False, True, True), True),
+    ],
+)
+@pytest.mark.parametrize("use_saved_invstd", [True, False])
+def test_native_batch_norm_backward_large_contig_saved_invstd(
+    shape, output_mask, affine, use_saved_invstd
+):
+    channels = shape[1]
+    x = torch.randn(shape, device=flag_gems.device, dtype=torch.float32)
+    grad = torch.randn_like(x)
+    weight = (
+        torch.randn((channels,), device=x.device, dtype=torch.float32)
+        if affine
+        else None
+    )
+    running_mean = torch.randn((channels,), device=x.device, dtype=torch.float32)
+    running_var = torch.rand((channels,), device=x.device, dtype=torch.float32) + 3.0
+    eps = 1e-5
+    if use_saved_invstd:
+        save_mean = torch.randn((channels,), device=x.device, dtype=torch.float32)
+        save_invstd = (
+            torch.rand((channels,), device=x.device, dtype=torch.float32) + 1.5
+        )
+    else:
+        save_mean = torch.empty((0,), device=x.device, dtype=torch.float32)
+        save_invstd = torch.empty((0,), device=x.device, dtype=torch.float32)
+
+    args = (
+        grad,
+        x,
+        weight,
+        running_mean,
+        running_var,
+        save_mean,
+        save_invstd,
+        False,
+        eps,
+        output_mask,
+    )
+    ref_args = tuple(
+        arg.to(dtype=torch.float64 if utils.fp64_is_supported else torch.float32)
+        if isinstance(arg, torch.Tensor)
+        else arg
+        for arg in args
+    )
+    expected = torch.ops.aten.native_batch_norm_backward(*ref_args)
+    actual = flag_gems.batch_norm_backward(*args)
+    reduce_dim = x.numel() // channels
+    for got, want in zip(actual, expected):
+        if want is None:
+            assert got is None
+        else:
+            utils.gems_assert_close(
+                got, utils.to_reference(want), torch.float32, reduce_dim=reduce_dim
+            )
