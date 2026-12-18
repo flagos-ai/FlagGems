@@ -45,10 +45,16 @@ def test_fft_irfftn(shape, dtype):
 
     # Get the half-Hermitian complex output from rfftn
     # torch.fft.rfftn serves as the golden reference
-    inp_complex = torch.fft.rfftn(inp_real)
+    if flag_gems.vendor_name == "kunlunxin":
+        inp_complex = torch.fft.rfftn(inp_real.cpu()).to(flag_gems.device)
+    else:
+        inp_complex = torch.fft.rfftn(inp_real)
 
     # Reference output from PyTorch
-    ref_out = utils.to_reference(torch.fft.irfftn(inp_complex, s=shape))
+    if flag_gems.vendor_name == "kunlunxin":
+        ref_out = torch.fft.irfftn(inp_complex.cpu(), s=shape)
+    else:
+        ref_out = utils.to_reference(torch.fft.irfftn(inp_complex, s=shape))
 
     # Our implementation (call the registered Gems op directly, matching the
     # KernelGen test convention that avoids flag_gems.use_gems() contexts).
@@ -132,9 +138,15 @@ def test_fft_irfftn_complex128(shape):
 def test_fft_irfftn_default_s(shape):
     """Test fft_irfftn with default s and dim (all dims transformed)."""
     inp_real = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
-    inp_complex = torch.fft.rfftn(inp_real)
+    if flag_gems.vendor_name == "kunlunxin":
+        inp_complex = torch.fft.rfftn(inp_real.cpu()).to(flag_gems.device)
+    else:
+        inp_complex = torch.fft.rfftn(inp_real)
 
-    ref_out = utils.to_reference(torch.fft.irfftn(inp_complex))
+    if flag_gems.vendor_name == "kunlunxin":
+        ref_out = torch.fft.irfftn(inp_complex.cpu())
+    else:
+        ref_out = utils.to_reference(torch.fft.irfftn(inp_complex))
     res_out = flag_gems.fft_irfftn(inp_complex)
 
     utils.gems_assert_close(res_out, ref_out, torch.float32, atol=1e-3)
