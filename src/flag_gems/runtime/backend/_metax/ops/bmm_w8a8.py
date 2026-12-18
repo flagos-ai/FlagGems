@@ -1,7 +1,6 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-import functools
 import logging
 
 import torch
@@ -64,13 +63,11 @@ def _get_splitk_workspace(
     return entry
 
 
-@functools.lru_cache(maxsize=None)
-def _tle_layouts(wm: int, wn: int, bk: int):
+def _make_smem_layouts(per_phase: int, max_phase: int):
     # Explicit 16-byte swizzled shared layouts avoid the default vec=1 CommonIR
-    # fallback and keep both global-to-shared async copies and SMEM MMA loads
+    # fallback and keep global-to-shared async copies and SMEM MMA loads
     # vectorized and bank-conflict-free on C550.
     default3 = tle.gpu.swizzled_shared_layout.make_default(3)
-    per_phase, max_phase = (2, 4) if bk == 64 else (1, 8)
     smem_a = tle.gpu.swizzled_shared_layout(
         16,
         per_phase,
@@ -91,13 +88,37 @@ def _tle_layouts(wm: int, wn: int, bk: int):
         default3.numCTASplit,
         [1, 2, 0],
     )
+    return tl.constexpr(smem_a), tl.constexpr(smem_b)
+
+
+def _make_mma_layouts(wm: int, wn: int):
     mma_enc = tle.gpu.metax.MmaEncoding((2, 0), (wm, wn), (1, 1, 16), col_major=False)
     dot_a = tle.gpu.metax.DotOperandEncoding(0, mma_enc)
     dot_b = tle.gpu.metax.DotOperandEncoding(1, mma_enc)
-    return smem_a, smem_b, mma_enc, dot_a, dot_b
+    return tl.constexpr(mma_enc), tl.constexpr(dot_a), tl.constexpr(dot_b)
 
 
-@libentry()
+# Module-level TLE layout constexprs keep bmm_int8_tle_kernel arguments
+# restricted to tensors and plain scalars so libentry(cache_binding=True) hits
+# _run_cached on every warm eager launch.
+if _HAS_METAX_TLE:
+    _TLE_SMEM_A_64, _TLE_SMEM_B_64 = _make_smem_layouts(2, 4)
+    _TLE_SMEM_A_128, _TLE_SMEM_B_128 = _make_smem_layouts(1, 8)
+    _TLE_MMA_22, _TLE_DOTA_22, _TLE_DOTB_22 = _make_mma_layouts(2, 2)
+    _TLE_MMA_12, _TLE_DOTA_12, _TLE_DOTB_12 = _make_mma_layouts(1, 2)
+    _TLE_MMA_14, _TLE_DOTA_14, _TLE_DOTB_14 = _make_mma_layouts(1, 4)
+    _TLE_MMA_21, _TLE_DOTA_21, _TLE_DOTB_21 = _make_mma_layouts(2, 1)
+else:
+    _TLE_NONE = tl.constexpr(None)
+    _TLE_SMEM_A_64 = _TLE_SMEM_B_64 = _TLE_NONE
+    _TLE_SMEM_A_128 = _TLE_SMEM_B_128 = _TLE_NONE
+    _TLE_MMA_22 = _TLE_DOTA_22 = _TLE_DOTB_22 = _TLE_NONE
+    _TLE_MMA_12 = _TLE_DOTA_12 = _TLE_DOTB_12 = _TLE_NONE
+    _TLE_MMA_14 = _TLE_DOTA_14 = _TLE_DOTB_14 = _TLE_NONE
+    _TLE_MMA_21 = _TLE_DOTA_21 = _TLE_DOTB_21 = _TLE_NONE
+
+
+@libentry(cache_binding=True)
 @triton.jit
 def bmm_int8_gemv_kernel(
     A,
@@ -154,7 +175,7 @@ def bmm_int8_gemv_kernel(
     tl.store(Out + batch * (M * N) + row_off * N + col_off, val, col_mask)
 
 
-@libentry()
+@libentry(cache_binding=True)
 @triton.jit
 def bmm_int8_tle_kernel(
     A,
@@ -177,18 +198,50 @@ def bmm_int8_tle_kernel(
     CHUNK_RED: tl.constexpr,
     REUSE_AFTER_LOAD: tl.constexpr,
     UNROLL_STAGES: tl.constexpr,
+    TRANSPOSED_OUT: tl.constexpr,
     M_OFF: tl.constexpr,
     OUT_M: tl.constexpr,
+    N_OFF: tl.constexpr,
+    OUT_N: tl.constexpr,
     USE_INT64: tl.constexpr,
-    SMEM_A: tl.constexpr,
-    SMEM_B: tl.constexpr,
-    MMA_ENC: tl.constexpr,
-    DOT_A_ENC: tl.constexpr,
-    DOT_B_ENC: tl.constexpr,
+    WM: tl.constexpr,
+    WN: tl.constexpr,
+    SCEN_ID: tl.constexpr,
 ):
     # Explicit FlagTree TLE async global-to-shared pipeline with swizzled SMEM
     # and pinned MetaX MMA layouts. Bypassing VGPR round-trips cuts register
-    # pressure roughly in half and increases concurrent CTAs per SM on C550.
+    # pressure roughly in half and fits 2 CTAs/SM (32 KiB) or 4 CTAs/SM (16 KiB)
+    # on C550. SCEN_ID distinguishes compiler options in libentry's cache key.
+    SMEM_A: tl.constexpr = _TLE_SMEM_A_64 if BK == 64 else _TLE_SMEM_A_128
+    SMEM_B: tl.constexpr = _TLE_SMEM_B_64 if BK == 64 else _TLE_SMEM_B_128
+    MMA_ENC: tl.constexpr = (
+        _TLE_MMA_12
+        if (WM == 1 and WN == 2)
+        else (
+            _TLE_MMA_14
+            if (WM == 1 and WN == 4)
+            else (_TLE_MMA_21 if (WM == 2 and WN == 1) else _TLE_MMA_22)
+        )
+    )
+    DOT_A_ENC: tl.constexpr = (
+        _TLE_DOTA_12
+        if (WM == 1 and WN == 2)
+        else (
+            _TLE_DOTA_14
+            if (WM == 1 and WN == 4)
+            else (_TLE_DOTA_21 if (WM == 2 and WN == 1) else _TLE_DOTA_22)
+        )
+    )
+    DOT_B_ENC: tl.constexpr = (
+        _TLE_DOTB_12
+        if (WM == 1 and WN == 2)
+        else (
+            _TLE_DOTB_14
+            if (WM == 1 and WN == 4)
+            else (_TLE_DOTB_21 if (WM == 2 and WN == 1) else _TLE_DOTB_22)
+        )
+    )
+
     batch = tl.program_id(2).to(tl.int64)
     pid = tl.program_id(0)
     split = tl.program_id(1)
@@ -209,18 +262,43 @@ def bmm_int8_tle_kernel(
     rn = pn * BN + tl.arange(0, BN)
     ALIGNED_M: tl.constexpr = M % BM == 0
     ALIGNED_N: tl.constexpr = N % BN == 0
-    TOT_M: tl.constexpr = OUT_M if OUT_M > 0 else M
-    am = (rm if ALIGNED_M else tl.where(rm < M, rm, 0)) + M_OFF
-    bn = rn if ALIGNED_N else tl.where(rn < N, rn, 0)
+    ALIGNED_OUT: tl.constexpr = ALIGNED_M and ALIGNED_N
+    TOT_M: tl.constexpr = OUT_M if OUT_M > 0 else (N if TRANSPOSED_OUT else M)
+    TOT_N: tl.constexpr = OUT_N if OUT_N > 0 else (M if TRANSPOSED_OUT else N)
+    am = (
+        tl.max_contiguous(tl.multiple_of(rm, BM), BM)
+        if (STAGES == 1 and ALIGNED_M)
+        else (rm if ALIGNED_M else tl.where(rm < M, rm, 0))
+    )
+    bn = (
+        tl.max_contiguous(tl.multiple_of(rn, BN), BN)
+        if (STAGES == 1 and ALIGNED_N)
+        else (rn if ALIGNED_N else tl.where(rn < N, rn, 0))
+    )
     if USE_INT64:
         am = am.to(tl.int64)
         bn = bn.to(tl.int64)
 
     CHUNK: tl.constexpr = triton.cdiv(triton.cdiv(K, BK), SPLIT_K) * BK
     k_start = split * CHUNK
-    rk = tl.arange(0, BK)
-    pa = A + batch * (TOT_M * K) + am[:, None] * K + k_start + rk[None, :]
-    pb = B + batch * (N * K) + bn[None, :] * K + k_start + rk[:, None]
+    rk = (
+        tl.max_contiguous(tl.multiple_of(tl.arange(0, BK), BK), BK)
+        if STAGES == 1
+        else tl.arange(0, BK)
+    )
+    if TRANSPOSED_OUT:
+        a_row = am[:, None] + N_OFF if N_OFF > 0 else am[:, None]
+        b_col = bn[None, :] + M_OFF if M_OFF > 0 else bn[None, :]
+        pa = A + batch * (TOT_N * K) + a_row * K + rk[None, :]
+        pb = B + batch * (TOT_M * K) + b_col * K + rk[:, None]
+    else:
+        a_row = am[:, None] + M_OFF if M_OFF > 0 else am[:, None]
+        b_col = bn[None, :] + N_OFF if N_OFF > 0 else bn[None, :]
+        pa = A + batch * (TOT_M * K) + a_row * K + rk[None, :]
+        pb = B + batch * (TOT_N * K) + b_col * K + rk[:, None]
+    if SPLIT_K > 1:
+        pa += k_start
+        pb += k_start
 
     buf_a = tle.gpu.alloc((STAGES, BM, BK), tl.int8, layout=SMEM_A, scope=tle.gpu.smem)
     buf_b = tle.gpu.alloc((STAGES, BK, BN), tl.int8, layout=SMEM_B, scope=tle.gpu.smem)
@@ -240,6 +318,44 @@ def bmm_int8_tle_kernel(
             tle.gpu.copy(pa, sa0, (BM, BK), mask=km[None, :], is_async=True)
             tle.gpu.copy(pb, sb0, (BK, BN), mask=km[:, None], is_async=True)
         tle.gpu.async_commit_group()
+        tle.gpu.async_wait_group(0)
+        tle.gpu.metax.barrier()
+        a_v = tle.gpu.set_layout(sa0.load(), DOT_A_ENC)
+        b_v = tle.gpu.set_layout(sb0.load(), DOT_B_ENC)
+        acc = tl.dot(a_v, b_v, acc, out_dtype=tl.int32)
+    elif STAGES == 1:
+        # 1-stage SMEM + VGPR-overlap pipeline (32 KiB for 128x128x128 or
+        # 64x64x256 -> 2 CTAs/SM; 16 KiB for 64x64x128 -> 4 CTAs/SM): sibling
+        # CTAs on the same SM hide async_wait_group(0) and barrier_shared().
+        sa0 = buf_a.slot(0)
+        sb0 = buf_b.slot(0)
+        if ALIGNED_K:
+            tle.gpu.copy(pa, sa0, (BM, BK), is_async=True)
+            tle.gpu.copy(pb, sb0, (BK, BN), is_async=True)
+        else:
+            km0 = k_start + rk < K
+            tle.gpu.copy(pa, sa0, (BM, BK), mask=km0[None, :], is_async=True)
+            tle.gpu.copy(pb, sb0, (BK, BN), mask=km0[:, None], is_async=True)
+        tle.gpu.async_commit_group()
+        pa += BK
+        pb += BK
+        for i in range(ITERS - 1):
+            tle.gpu.async_wait_group(0)
+            tle.gpu.metax.barrier()
+            a_v = tle.gpu.set_layout(sa0.load(), DOT_A_ENC)
+            b_v = tle.gpu.set_layout(sb0.load(), DOT_B_ENC)
+            tle.gpu.metax.barrier_shared()
+            if ALIGNED_K:
+                tle.gpu.copy(pa, sa0, (BM, BK), is_async=True)
+                tle.gpu.copy(pb, sb0, (BK, BN), is_async=True)
+            else:
+                km = k_start + (i + 1) * BK + rk < K
+                tle.gpu.copy(pa, sa0, (BM, BK), mask=km[None, :], is_async=True)
+                tle.gpu.copy(pb, sb0, (BK, BN), mask=km[:, None], is_async=True)
+            tle.gpu.async_commit_group()
+            acc = tl.dot(a_v, b_v, acc, out_dtype=tl.int32)
+            pa += BK
+            pb += BK
         tle.gpu.async_wait_group(0)
         tle.gpu.metax.barrier()
         a_v = tle.gpu.set_layout(sa0.load(), DOT_A_ENC)
@@ -428,16 +544,83 @@ def bmm_int8_tle_kernel(
                 b_v = tle.gpu.set_layout(buf_b.slot(cur).load(), DOT_B_ENC)
                 acc = tl.dot(a_v, b_v, acc, out_dtype=tl.int32)
 
-    o_base = Out + batch * (TOT_M * N)
-    if SPLIT_K == 1:
-        sa = tl.load(SA + batch * TOT_M + (rm + M_OFF), rm < M, other=0.0)
-        sb = tl.load(SB + batch * N + rn, rn < N, other=0.0)
-        val = (acc.to(tl.float32) * sa[:, None] * sb[None, :]).to(Out.dtype.element_ty)
-        tl.store(
-            o_base + (rm[:, None] + M_OFF).to(tl.int64) * N + rn[None, :],
-            val,
-            (rm[:, None] < M) & (rn[None, :] < N),
+    o_base = Out + batch * (TOT_M * TOT_N)
+    if SPLIT_K == 1 and TRANSPOSED_OUT and BM == 128 and BN == 128:
+        # 2-way split transposed store keeps layout-conversion SMEM within
+        # 32 KiB (preserving 2 CTAs/SM) and issues coalesced row writes.
+        sa = (
+            tl.load(SA + batch * TOT_N + (rm + N_OFF))
+            if ALIGNED_M
+            else tl.load(SA + batch * TOT_N + (rm + N_OFF), rm < M, other=0.0)
         )
+        a0, a1 = tl.split(tl.permute(tl.reshape(acc, (128, 2, 64)), (0, 2, 1)))
+        rr0 = pn * 128 + tl.arange(0, 64)
+        for ci in tl.static_range(2):
+            ap = a0 if ci == 0 else a1
+            rr = rr0 + ci * 64
+            sb_c = (
+                tl.load(SB + batch * TOT_M + (rr + M_OFF))
+                if ALIGNED_N
+                else tl.load(SB + batch * TOT_M + (rr + M_OFF), rr < N, other=0.0)
+            )
+            vc = tl.trans(
+                (ap.to(tl.float32) * sb_c[None, :] * sa[:, None]).to(
+                    Out.dtype.element_ty
+                )
+            )
+            ptr = o_base + (rr[:, None] + M_OFF).to(tl.int64) * TOT_N + (
+                rm[None, :] + N_OFF
+            )
+            if ALIGNED_OUT:
+                tl.store(ptr, vc, eviction_policy="evict_first")
+            else:
+                tl.store(
+                    ptr,
+                    vc,
+                    (rr[:, None] < N) & (rm[None, :] < M),
+                    eviction_policy="evict_first",
+                )
+    elif SPLIT_K == 1 and TRANSPOSED_OUT:
+        sa = tl.load(SA + batch * TOT_N + (rm + N_OFF), rm < M, other=0.0)
+        sb = tl.load(SB + batch * TOT_M + (rn + M_OFF), rn < N, other=0.0)
+        val = tl.trans(
+            (acc.to(tl.float32) * sb[None, :] * sa[:, None]).to(Out.dtype.element_ty)
+        )
+        ptr = o_base + (rn[:, None] + M_OFF).to(tl.int64) * TOT_N + (
+            rm[None, :] + N_OFF
+        )
+        if ALIGNED_OUT:
+            tl.store(ptr, val)
+        else:
+            tl.store(ptr, val, (rn[:, None] < N) & (rm[None, :] < M))
+    elif SPLIT_K == 1:
+        sa = (
+            tl.load(SA + batch * TOT_M + (rm + M_OFF))
+            if ALIGNED_M
+            else tl.load(SA + batch * TOT_M + (rm + M_OFF), rm < M, other=0.0)
+        )
+        sb = (
+            tl.load(SB + batch * TOT_N + (rn + N_OFF))
+            if ALIGNED_N
+            else tl.load(SB + batch * TOT_N + (rn + N_OFF), rn < N, other=0.0)
+        )
+        val = (acc.to(tl.float32) * sa[:, None] * sb[None, :]).to(Out.dtype.element_ty)
+        ptr = o_base + (rm[:, None] + M_OFF).to(tl.int64) * TOT_N + (
+            rn[None, :] + N_OFF
+        )
+        if BM >= 128 and ALIGNED_OUT:
+            tl.store(ptr, val, eviction_policy="evict_first")
+        elif BM >= 128:
+            tl.store(
+                ptr,
+                val,
+                (rm[:, None] < M) & (rn[None, :] < N),
+                eviction_policy="evict_first",
+            )
+        elif ALIGNED_OUT:
+            tl.store(ptr, val)
+        else:
+            tl.store(ptr, val, (rm[:, None] < M) & (rn[None, :] < N))
     elif SINGLE_KERNEL:
         tile_id = batch * (nm * nn) + pid
         rl = tl.arange(0, BM)
@@ -451,6 +634,7 @@ def bmm_int8_tle_kernel(
             p_base = Partial + tile_id.to(tl.int64) * (SPLIT_K * BM * BN)
             SUB_M: tl.constexpr = BM // CHUNK_RED
             r_sub = tl.arange(0, SUB_M)
+            sb = tl.load(SB + batch * TOT_N + (rn + N_OFF), rn < N, other=0.0)
             for ch in tl.static_range(CHUNK_RED):
                 row_off = ch * SUB_M + r_sub
                 rm_c = pm * BM + row_off
@@ -460,13 +644,16 @@ def bmm_int8_tle_kernel(
                         p_base + s * (BM * BN) + row_off[:, None] * BN + cl[None, :],
                         cache_modifier=".cg",
                     )
-                sa = tl.load(SA + batch * TOT_M + (rm_c + M_OFF), rm_c < M, other=0.0)
-                sb = tl.load(SB + batch * N + rn, rn < N, other=0.0)
+                sa = tl.load(
+                    SA + batch * TOT_M + (rm_c + M_OFF), rm_c < M, other=0.0
+                )
                 out_v = (tot.to(tl.float32) * sa[:, None] * sb[None, :]).to(
                     Out.dtype.element_ty
                 )
                 tl.store(
-                    o_base + (rm_c[:, None] + M_OFF).to(tl.int64) * N + rn[None, :],
+                    o_base
+                    + (rm_c[:, None] + M_OFF).to(tl.int64) * TOT_N
+                    + (rn[None, :] + N_OFF),
                     out_v,
                     (rm_c[:, None] < M) & (rn[None, :] < N),
                 )
@@ -479,7 +666,7 @@ def bmm_int8_tle_kernel(
         )
 
 
-@libentry()
+@libentry(cache_binding=True)
 @triton.jit
 def bmm_int8_triton_kernel(
     A,
@@ -700,7 +887,7 @@ def bmm_int8_triton_kernel(
             )
 
 
-@libentry()
+@libentry(cache_binding=True)
 @triton.jit
 def bmm_int8_reduce_split_kernel(
     Partial,
@@ -731,49 +918,91 @@ def bmm_int8_reduce_split_kernel(
     )
 
 
-def _select_tle_config(batch: int, rows: int, cols: int, k: int):
+def _select_tle_config(batch: int, rows: int, cols: int, k: int, low_prec_out: bool):
     # Returns (BM, BN, BK, stages, split_k, single_kernel, wm, wn, group_m,
-    # reuse_after_load, unroll_stages) or None when standard Triton path wins.
+    # reuse_after_load, unroll_stages, transposed_out, scen_id) or None when
+    # the standard Triton or split-wave path wins.
+    # scen_id: 0 -> pipeline="", scenario=""
+    #          1 -> pipeline="basic", scenario=""
+    #          2 -> pipeline="basic", scenario="mla"
     if not _HAS_METAX_TLE or k < 128 or cols < 64:
         return None
     if batch == 1 and cols == 1024 and k == 4096:
         if rows <= 16:
-            return (16, 32, 128, 3, 6, True, 1, 2, 1, True, True)
+            return (16, 32, 256, 2, 6, True, 1, 2, 1, True, True, False, 2)
         if rows <= 32:
-            return (32, 64, 256, 2, 4, True, 2, 2, 1, False, True)
+            return (32, 64, 256, 2, 4, True, 2, 2, 1, False, True, False, 0)
         if rows <= 48:
-            return (16, 64, 128, 2, 4, True, 1, 4, 1, False, True)
+            return (16, 64, 128, 2, 4, True, 1, 4, 1, False, True, False, 0)
         if rows <= 64:
-            return (32, 32, 128, 2, 3, True, 2, 2, 1, False, False)
+            return (32, 32, 128, 2, 3, True, 2, 2, 1, False, False, False, 0)
         if rows <= 96:
-            return (32, 32, 128, 4, 2, True, 2, 2, 1, False, False)
+            return (32, 32, 128, 3, 2, True, 2, 2, 1, True, False, False, 2)
         if rows <= 128:
-            return (64, 64, 128, 4, 3, True, 2, 2, 2, False, False)
+            return (64, 64, 128, 2, 3, True, 2, 2, 1, True, False, False, 2)
         if rows <= 152:
-            return (64, 64, 128, 2, 4, False, 2, 2, 1, False, True)
+            return (64, 64, 128, 2, 4, False, 2, 2, 1, False, True, False, 0)
         if rows <= 192:
-            return (64, 64, 128, 3, 2, True, 2, 2, 1, False, False)
+            return (64, 64, 128, 3, 2, True, 2, 2, 1, False, False, False, 0)
         if rows <= 256:
-            return (64, 64, 128, 2, 3, True, 2, 2, 1, False, False)
+            return (64, 64, 128, 2, 3, True, 2, 2, 1, False, False, False, 0)
         if rows <= 384:
-            return (64, 64, 128, 4, 1, False, 2, 2, 1, False, False)
+            return (64, 64, 128, 4, 1, False, 2, 2, 1, False, False, False, 0)
         if rows <= 416:
             # 32x64x128 maps M=400..416 to exactly 208 CTAs (2.00 waves on 104 SMs).
-            return (32, 64, 128, 2, 1, False, 2, 2, 4, False, True)
-        if 480 < rows <= 512:
-            # 64x64x128 runs in one kernel (128 CTAs) and beats 2-kernel
-            # Split-K on both CG and Eager for M=496..512.
-            return (64, 64, 128, 2, 1, False, 2, 2, 4, False, True)
+            return (32, 64, 128, 2, 1, False, 2, 2, 4, False, True, False, 0)
+        if rows <= 512:
+            return None
+        if rows <= 832:
+            # 64x64x256 1-stage fits 32 KiB SMEM (2 CTAs/SM, 208 CTAs/wave).
+            return (64, 64, 256, 1, 1, False, 2, 2, 4, True, False, False, 2)
+        if rows <= 1536:
+            # Use 2-stage Triton 128x128x128 w8 ig4 so cold-L2 eager launches
+            # stay stable without 4-CTA/SM 1-stage L2 contention.
+            return None
+        if rows < 2560:
+            # 128x128x128 1-stage fits 32 KiB SMEM (2 CTAs/SM, 208 CTAs/wave).
+            return (128, 128, 128, 1, 1, False, 2, 2, 8, True, False, False, 2)
+        if rows <= 3328:
+            return (
+                128,
+                128,
+                128,
+                1,
+                1,
+                False,
+                2,
+                2,
+                1 if low_prec_out else 8,
+                True,
+                False,
+                low_prec_out,
+                2,
+            )
+        if rows <= 4352:
+            return None
+        if rows >= 8192 and low_prec_out:
+            return (128, 128, 128, 1, 1, False, 2, 2, 1, True, False, True, 2)
         return None
+    if (
+        batch == 1
+        and rows >= 8192
+        and cols >= 4096
+        and k == 1024
+        and low_prec_out
+    ):
+        # 128x128x128 1-stage SWAP with pipeline=basic default scenario reaches
+        # 2 CTAs/SM and avoids 256x256 cold-L2 epilogue stalls on 16384x7168x1024.
+        return (128, 128, 128, 1, 1, False, 2, 2, 8, True, False, True, 1)
     if 128 <= k <= 512 and cols >= 2048 and rows >= 128:
         # Wide-N small-K shapes (e.g. 448x7168x256) need BK=64 so K has >=4
         # stages to hide global latency via TLE async copies.
-        return (64, 128, 64, 2, 1, False, 2, 2, 4, False, True)
+        return (64, 128, 64, 2, 1, False, 2, 2, 4, False, True, False, 0)
     if batch > 1 and cols == 1024 and k == 4096 and rows <= 256:
         bm, bn, bk = (32, 64, 128) if rows <= 64 else (64, 64, 128)
         tiles = batch * triton.cdiv(rows, bm) * triton.cdiv(cols, bn)
         sk = 3 if tiles <= 32 else (2 if tiles <= 64 else 1)
-        return (bm, bn, bk, 2, sk, sk > 1, 2, 2, 1, False, sk == 1)
+        return (bm, bn, bk, 2, sk, sk > 1, 2, 2, 1, False, sk == 1, False, 0)
     if rows <= 384 and k >= 256 and cols >= 64:
         bm = 32 if rows <= 64 else 64
         bn = 64
@@ -790,7 +1019,7 @@ def _select_tle_config(batch: int, rows: int, cols: int, k: int):
                 ):
                     sk = cand
                     break
-        return (bm, bn, bk, 2, sk, sk > 1, 2, 2, 1, False, False)
+        return (bm, bn, bk, 2, sk, sk > 1, 2, 2, 1, False, False, False, 0)
     return None
 
 
@@ -808,6 +1037,8 @@ def _launch_tle_slice(
     m_off: int,
     out_m: int,
     use_int64: bool,
+    n_off: int = 0,
+    out_n: int = 0,
 ) -> bool:
     (
         bm,
@@ -821,11 +1052,23 @@ def _launch_tle_slice(
         group_m,
         reuse_after_load,
         unroll_stages,
+        transposed_out,
+        scen_id,
     ) = tle_cfg
-    tiles = triton.cdiv(M, bm) * triton.cdiv(N, bn)
+    if transposed_out:
+        a_in, b_in = B.transpose(1, 2), A.transpose(1, 2)
+        sa_in, sb_in = B_scale, A_scale
+        eff_m, eff_n = N, M
+    else:
+        a_in, b_in = A, B
+        sa_in, sb_in = A_scale, B_scale
+        eff_m, eff_n = M, N
+    tiles = triton.cdiv(eff_m, bm) * triton.cdiv(eff_n, bn)
     total_tiles = batch * tiles
     partial_elems = (
-        total_tiles * split_k * bm * bn if single_kernel else batch * split_k * M * N
+        total_tiles * split_k * bm * bn
+        if single_kernel
+        else batch * split_k * eff_m * eff_n
     )
     if split_k > 1 and partial_elems * 4 > MAX_SPLITK_WORKSPACE_BYTES:
         return False
@@ -835,18 +1078,19 @@ def _launch_tle_slice(
         )
     else:
         partial = locks = None
-    smem_a, smem_b, mma_enc, dot_a, dot_b = _tle_layouts(wm, wn, bk)
     chunk_red = 1 if bm * bn <= 64 * 64 else 2
+    pipe = "" if scen_id == 0 else "basic"
+    scen = "mla" if scen_id == 2 else ""
     bmm_int8_tle_kernel[(tiles, split_k, batch)](
-        A,
-        B,
-        A_scale,
-        B_scale,
+        a_in,
+        b_in,
+        sa_in,
+        sb_in,
         out,
         partial,
         locks,
-        M,
-        N,
+        eff_m,
+        eff_n,
         K,
         bm,
         bn,
@@ -858,17 +1102,19 @@ def _launch_tle_slice(
         chunk_red,
         reuse_after_load,
         unroll_stages,
+        transposed_out,
         m_off,
         out_m,
+        n_off,
+        out_n,
         use_int64,
-        smem_a,
-        smem_b,
-        mma_enc,
-        dot_a,
-        dot_b,
+        wm,
+        wn,
+        scen_id,
         num_warps=wm * wn,
         num_stages=1,
-        pipeline="",
+        pipeline=pipe,
+        scenario=scen,
         enable_fp_fusion=False,
     )
     if split_k > 1 and not single_kernel:
@@ -981,6 +1227,7 @@ def _run_c550_fast(
         )
         return out
 
+    low_prec_out = out.dtype in (torch.bfloat16, torch.float16)
     # FlagTree TLE async-copy path requires 16-byte alignment for vec=16 copies.
     tle_aligned = (
         K % 16 == 0
@@ -988,7 +1235,9 @@ def _run_c550_fast(
         and B.data_ptr() % 16 == 0
         and (batch == 1 or ((M * K) % 16 == 0 and (N * K) % 16 == 0))
     )
-    tle_cfg = _select_tle_config(batch, M, N, K) if tle_aligned else None
+    tle_cfg = (
+        _select_tle_config(batch, M, N, K, low_prec_out) if tle_aligned else None
+    )
     if tle_cfg is not None:
         launched = _launch_tle_slice(
             A, B, A_scale, B_scale, out, batch, M, N, K, tle_cfg, 0, 0, use_int64
@@ -996,11 +1245,11 @@ def _run_c550_fast(
         if launched:
             return out
 
-    low_prec_out = out.dtype in (torch.bfloat16, torch.float16)
-    if batch == 1 and N == 1024 and K == 4096 and 416 < M <= 480:
+    if batch == 1 and N == 1024 and K == 4096 and 416 < M <= 512:
         bm, bn, bk, sk = 128, 128, 128, 3
         tiles = triton.cdiv(M, bm) * triton.cdiv(N, bn)
         partial, _ = _get_splitk_workspace(A.device, sk * M * N, 1)
+        iglp = 4 if _HAS_METAX_IGLP else 0
         bmm_int8_triton_kernel[(tiles, sk, 1)](
             A,
             B,
@@ -1022,12 +1271,11 @@ def _run_c550_fast(
             0,
             0,
             use_int64,
+            iglp,
             0,
-            1,
             num_warps=8,
             num_stages=2,
             pipeline="basic",
-            scenario="storeCoalesce",
             enable_fp_fusion=False,
         )
         bmm_int8_reduce_split_kernel[(triton.cdiv(M * N, 1024), 1)](
@@ -1045,9 +1293,43 @@ def _run_c550_fast(
         return out
 
     # Wave-aligned Split-Wave on 104-SM C550 eliminates partial-wave tails:
-    # - M >= 15360: 13312 rows = 208 CTAs (2.00w) of 4-way SWAP 256x256x64 + tail
-    # - 3328 < M <= 4352: 3328 rows = 104 CTAs (1.00w) of 256x128x64 + TLE tail
-    # - 1664 < M <= 2560: 1664 rows = 104 CTAs (1.00w) of 128x128x128 + TLE tail
+    # 3328 < M <= 4352 splits into 3328 rows (208 CTAs = 1.00 wave of 2 CTAs/SM
+    # 1-stage 128x128x128 SWAP TLE) plus a 1-stage 64x64x256 TLE tail (<= 208 CTAs).
+    if (
+        batch == 1
+        and N == 1024
+        and K == 4096
+        and 3328 < M <= 4352
+        and _HAS_METAX_TLE
+        and tle_aligned
+    ):
+        m1 = 3328
+        m2 = M - m1
+        main_cfg = (
+            128,
+            128,
+            128,
+            1,
+            1,
+            False,
+            2,
+            2,
+            1 if low_prec_out else 8,
+            True,
+            False,
+            low_prec_out,
+            2,
+        )
+        tail_cfg = (64, 64, 256, 1, 1, False, 2, 2, 4, True, False, False, 2)
+        _launch_tle_slice(
+            A, B, A_scale, B_scale, out, 1, m1, N, K, main_cfg, 0, M, use_int64, 0, N
+        )
+        _launch_tle_slice(
+            A, B, A_scale, B_scale, out, 1, m2, N, K, tail_cfg, m1, M, use_int64, 0, N
+        )
+        return out
+
+    # Non-TLE fallback wave-aligned Split-Wave when _HAS_METAX_TLE is disabled.
     if batch == 1 and N == 1024 and K == 4096 and M >= 15360 and low_prec_out:
         m1 = 13312
         _launch_triton_slice(
@@ -1095,7 +1377,7 @@ def _run_c550_fast(
         return out
 
     # N-split eliminates 256-col padding waste when a large-M wide-N matrix has
-    # a small 64-col remainder (e.g. 16384x2112x7168 = 2048 + 64 cols).
+    # a 64-col remainder (e.g. 16384x2112x7168 = 2048 SWP256 + 64 1-stage TLE).
     if (
         batch == 1
         and M >= 15360
@@ -1129,6 +1411,26 @@ def _run_c550_fast(
             0,
             N,
         )
+        if _HAS_METAX_TLE and tle_aligned and K % 128 == 0:
+            tail_cfg = (128, 64, 128, 1, 1, False, 2, 2, 1, True, False, False, 2)
+            _launch_tle_slice(
+                A,
+                B,
+                A_scale,
+                B_scale,
+                out,
+                1,
+                M,
+                n2,
+                K,
+                tail_cfg,
+                0,
+                M,
+                use_int64,
+                n1,
+                N,
+            )
+            return out
         _launch_triton_slice(
             A,
             B,
@@ -1153,111 +1455,6 @@ def _run_c550_fast(
             N,
         )
         return out
-
-    if batch == 1 and N == 1024 and K == 4096 and _HAS_METAX_TLE and tle_aligned:
-        if 3328 < M <= 4352:
-            m1 = 3328
-            m2 = M - m1
-            _launch_triton_slice(
-                A,
-                B,
-                A_scale,
-                B_scale,
-                out,
-                1,
-                m1,
-                N,
-                K,
-                256,
-                128,
-                64,
-                8,
-                8,
-                False,
-                0,
-                M,
-                use_int64,
-                1,
-            )
-            if m2 <= 512:
-                tiles_t = triton.cdiv(m2, 128) * triton.cdiv(N, 128)
-                partial_t, _ = _get_splitk_workspace(A.device, 3 * m2 * N, 1)
-                bmm_int8_triton_kernel[(tiles_t, 3, 1)](
-                    A,
-                    B,
-                    A_scale,
-                    B_scale,
-                    partial_t,
-                    m2,
-                    N,
-                    K,
-                    128,
-                    128,
-                    128,
-                    3,
-                    1,
-                    False,
-                    True,
-                    m1,
-                    M,
-                    0,
-                    0,
-                    use_int64,
-                    0,
-                    1,
-                    num_warps=8,
-                    num_stages=2,
-                    pipeline="basic",
-                    scenario="storeCoalesce",
-                    enable_fp_fusion=False,
-                )
-                sa_tail = A_scale.reshape(1, M)[:, m1:M]
-                bmm_int8_reduce_split_kernel[(triton.cdiv(m2 * N, 1024), 1)](
-                    partial_t,
-                    sa_tail,
-                    B_scale,
-                    out[:, m1:M, :],
-                    m2,
-                    N,
-                    3,
-                    1024,
-                    num_warps=4,
-                    enable_fp_fusion=False,
-                )
-                return out
-            tail_cfg = (64, 64, 128, 2, 1, False, 2, 2, 1, False, True)
-            _launch_tle_slice(
-                A, B, A_scale, B_scale, out, 1, m2, N, K, tail_cfg, m1, M, use_int64
-            )
-            return out
-        if 1664 < M <= 2560:
-            m1 = 1664
-            _launch_triton_slice(
-                A,
-                B,
-                A_scale,
-                B_scale,
-                out,
-                1,
-                m1,
-                N,
-                K,
-                128,
-                128,
-                128,
-                8,
-                8,
-                False,
-                0,
-                M,
-                use_int64,
-                4,
-            )
-            tail_cfg = (64, 64, 128, 4, 1, False, 2, 2, 1, False, False)
-            _launch_tle_slice(
-                A, B, A_scale, B_scale, out, 1, M - m1, N, K, tail_cfg, m1, M, use_int64
-            )
-            return out
 
     if (
         (N == 1024 and K == 4096 and M >= 8192)
@@ -1291,7 +1488,7 @@ def _run_c550_fast(
     elif N >= 1024 and K >= 1024 and M >= 1536:
         bm, bn, bk, warps, iglp = 256, 128, 64, 8, 4
     elif M >= 128 and N >= 128 and K >= 128:
-        bm, bn, bk, warps, iglp = 128, 128, 128, 8, 3
+        bm, bn, bk, warps, iglp = 128, 128, 128, 8, 4
     else:
         bm = 32 if M <= 64 else 64
         bn = 64
