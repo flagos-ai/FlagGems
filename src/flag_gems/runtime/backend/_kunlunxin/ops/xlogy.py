@@ -744,6 +744,13 @@ def xlogy_tensor_scalar(self, other):
     x = self if self.is_contiguous() else self.contiguous()
     if isinstance(other, torch.Tensor):
         other = other.item()
+    # ATen promotes integral operands to float32 (xlogy is a float op), but
+    # ``_xlogy_ts_run`` writes into ``empty_like(x)``; upcast first so the
+    # result dtype and the stored values match ATen (mirrors the
+    # ``xlogy`` / ``xlogy_scalar_tensor`` type_promotion).
+    _, result_dtype = type_promotion(self, other, type_promotion=_PROMOTION)
+    if result_dtype != x.dtype:
+        x = x.to(result_dtype)
     return _xlogy_ts_run(x, other)
 
 
