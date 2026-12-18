@@ -79,7 +79,9 @@ def fft_ifftshift_kernel(
 def fft_ifftshift(self, dim=None):
     logger.debug("GEMS FFT_IFFTSHIFT")
 
-    x = self
+    # view(torch.uint8) below requires stride(-1) == 1 for multi-byte elements,
+    # so a transposed or column-sliced input has to be materialized first.
+    x = self.contiguous()
 
     # Normalize dims
     if dim is None:

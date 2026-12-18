@@ -87,3 +87,18 @@ def test_fft_ifftshift_scalar(dtype):
     assert res_out.dtype == dtype
     assert res_out is not res_inp
     utils.gems_assert_close(res_out, ref_inp, dtype)
+
+
+@pytest.mark.fft_ifftshift
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("view", ["column_slice", "transpose"])
+def test_fft_ifftshift_non_contiguous(dtype, view):
+    base = torch.randn((4, 8), dtype=dtype, device=flag_gems.device)
+    inp = base[:, ::2] if view == "column_slice" else base.t()
+    assert not inp.is_contiguous()
+
+    ref_inp = utils.to_reference(inp, True)
+    ref_out = torch.ops.aten.fft_ifftshift(ref_inp, None)
+    res_out = flag_gems.fft_ifftshift(inp, None)
+
+    utils.gems_assert_close(res_out, ref_out, dtype)
