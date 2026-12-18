@@ -704,11 +704,13 @@ def test_put__complex32_rejected():
     # Native CUDA `put_` has no ComplexHalf kernel; `complex32` used to fall
     # through to the FP16 real-view path, silently succeeding where ATen raises.
     factory_device = "cpu" if flag_gems.vendor_name == "kunlunxin" else flag_gems.device
-    inp = torch.zeros(4, dtype=torch.complex32, device=factory_device).to(
+    # torch.empty: MUSA has no ComplexHalf FillKernel and the values are
+    # irrelevant to the rejection check.
+    inp = torch.empty(4, dtype=torch.complex32, device=factory_device).to(
         flag_gems.device
     )
     index = torch.tensor([0], dtype=torch.int64, device=flag_gems.device)
-    source = torch.ones(1, dtype=torch.complex32, device=factory_device).to(
+    source = torch.empty(1, dtype=torch.complex32, device=factory_device).to(
         flag_gems.device
     )
 

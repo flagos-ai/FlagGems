@@ -183,6 +183,12 @@ def index_select(inp, dim, index):
     dim = dim % inp.ndim
     inp_shape = list(inp.shape)
     index_len = index.numel()
+
+    if index_len == 0 or (inp.numel() == 0 and inp_shape[dim] > 0):
+        out_shape = list(inp_shape)
+        out_shape[dim] = index_len
+        return torch.empty(out_shape, dtype=inp.dtype, device=inp.device)
+
     N = inp_shape[dim]
 
     inner = 1
