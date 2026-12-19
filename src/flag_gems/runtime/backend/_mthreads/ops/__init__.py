@@ -182,7 +182,10 @@ from .conv_transpose1d import (  # noqa: F401
 )
 from .conv_transpose2d import conv_transpose2d
 from .convolution_backward import convolution_backward, convolution_backward_out
-from .convolution_overrideable import convolution_overrideable
+from .convolution_overrideable import (
+    convolution_overrideable,
+    convolution_overrideable_out,
+)
 from .copy import copy_
 from .cudnn_convolution import cudnn_convolution
 from .cummaxmin_backward import cummaxmin_backward
@@ -525,6 +528,7 @@ __all__ = [
     "convolution_backward",
     "convolution_backward_out",
     "convolution_overrideable",
+    "convolution_overrideable_out",
     "copy_",
     "cudnn_convolution",
     "cummaxmin_backward",
@@ -816,10 +820,15 @@ if get_device_capability(current_device())[0] >= 3:
         )
 
 if _HAS_TENSOR_DESCRIPTOR and get_device_capability(current_device()) >= (3, 1):
+    from .bmm_w8a8 import bmm_w8a8  # noqa: F401
     from .bmm_w8a8_fp8 import bmm_w8a8_fp8  # noqa: F401
-    from .mm_w8a8_fp8 import mm_w8a8_fp8, mm_w8a8_fp8_out  # noqa: F401
+    from .mm_w8a8_fp8 import _HAS_WS, mm_w8a8_fp8, mm_w8a8_fp8_out  # noqa: F401
 
-    __all__.extend(["bmm_w8a8_fp8", "mm_w8a8_fp8", "mm_w8a8_fp8_out"])
+    __all__.extend(["bmm_w8a8", "bmm_w8a8_fp8", "mm_w8a8_fp8", "mm_w8a8_fp8_out"])
+    if _HAS_WS:
+        from .grouped_gemm_w8a8_fp8 import grouped_gemm_w8a8_fp8  # noqa: F401
+
+        __all__.append("grouped_gemm_w8a8_fp8")
 
 
 if _HAS_TENSOR_DESCRIPTOR:
