@@ -13,12 +13,25 @@
 # limitations under the License.
 
 import logging
+import os
 
 import torch
 import triton
 import triton.language as tl
 
 logger = logging.getLogger(__name__)
+
+# Optional fused single-kernel routing path for scoring_func=1 + n_group=1,
+# topk_group=1, topk=4, 64-expert BF16 gate logits (Xing4.0). The exact same
+# rounding points as the generic path are preserved:
+#   scores_processed = sigmoid(fp32(scores)).to(bf16)
+#   selection_score = (scores_processed_bf16 + bias_bf16)  # bf16 add
+# Rollback: VLLM_FL_GROUPED_TOPK_FUSED=0 restores the original path.
+_GROUPED_TOPK_FUSED = os.environ.get("VLLM_FL_GROUPED_TOPK_FUSED", "1").lower() not in (
+    "0",
+    "false",
+    "no",
+)
 
 
 @triton.jit
@@ -242,6 +255,85 @@ def group_idx_and_topk_triton(
     )
 
 
+@triton.jit
+def _grouped_topk_fused_kernel(
+    scores_ptr,
+    bias_ptr,
+    topk_values_ptr,
+    topk_indices_ptr,
+    num_tokens,
+    routed_scaling_factor,
+    NUM_EXPERTS: tl.constexpr,
+    TOPK: tl.constexpr,
+    BIAS_IS_FP32: tl.constexpr,
+    RENORMALIZE: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    if pid >= num_tokens:
+        return
+    offs = tl.arange(0, NUM_EXPERTS)
+    valid = offs < NUM_EXPERTS
+    raw = tl.load(scores_ptr + pid * NUM_EXPERTS + offs, mask=valid, other=0.0)
+    scores_bf = tl.sigmoid(raw.to(tl.float32)).to(tl.bfloat16)
+    bias = tl.load(bias_ptr + offs, mask=valid, other=0.0)
+    if BIAS_IS_FP32:
+        bias = bias.to(tl.bfloat16)
+    # Match generic path: selection score addition happens in input dtype.
+    sel_bf = scores_bf + bias
+    selection_scores = sel_bf.to(tl.float32)
+
+    # Match the generic path's group-score round trip for n_group=1:
+    # group_score = (max1 + max2).to(bf16); proceed only when finite.
+    max1 = tl.max(selection_scores, axis=0)
+    is_max1 = (selection_scores == max1) & valid
+    count_max1 = tl.sum(is_max1.to(tl.int32), axis=0)
+    x2 = tl.where(is_max1 & (count_max1 == 1), float("-inf"), selection_scores)
+    max2 = tl.max(x2, axis=0)
+    group_score = (max1 + max2).to(tl.bfloat16).to(tl.float32)
+    if_proceed = (
+        (group_score == group_score)
+        & (group_score != float("inf"))
+        & (group_score != float("-inf"))
+    )
+    pos_range = tl.arange(0, TOPK)
+    topk_vals = tl.full([TOPK], 0.0, tl.float32)
+    topk_idx = tl.full([TOPK], 0, tl.int32)
+    for i in range(TOPK):
+        max_val = tl.max(selection_scores, axis=0)
+        is_max = selection_scores == max_val
+        candidate_idx = tl.where(is_max, offs, NUM_EXPERTS + 1)
+        selected_idx = tl.min(candidate_idx, axis=0)
+        selected_score = tl.sum(
+            tl.where(offs == selected_idx, scores_bf.to(tl.float32), 0.0),
+            axis=0,
+        )
+        topk_vals = tl.where(pos_range == i, selected_score, topk_vals)
+        topk_idx = tl.where(pos_range == i, selected_idx.to(tl.int32), topk_idx)
+        selection_scores = tl.where(
+            offs == selected_idx, float("-inf"), selection_scores
+        )
+    if RENORMALIZE:
+        topk_sum = tl.sum(topk_vals, axis=0) + 1e-20
+        scale = routed_scaling_factor / topk_sum
+    else:
+        scale = routed_scaling_factor
+    topk_vals = topk_vals * scale
+    default_idx = pos_range.to(tl.int32)
+    default_vals = tl.full([TOPK], 1.0 / TOPK, tl.float32)
+    final_vals = tl.where(if_proceed, topk_vals, default_vals)
+    final_idx = tl.where(if_proceed, topk_idx, default_idx)
+    tl.store(
+        topk_values_ptr + pid * TOPK + pos_range,
+        final_vals,
+        mask=pos_range < TOPK,
+    )
+    tl.store(
+        topk_indices_ptr + pid * TOPK + pos_range,
+        final_idx,
+        mask=pos_range < TOPK,
+    )
+
+
 def grouped_topk(
     scores: torch.Tensor,
     n_group: int,
@@ -264,6 +356,41 @@ def grouped_topk(
         raise ValueError("topk should be smaller than or equal to 32 for now")
     if scoring_func not in (0, 1):
         raise ValueError("scoring_func must be 0 (none) or 1 (sigmoid)")
+
+    if (
+        _GROUPED_TOPK_FUSED
+        and scoring_func == 1
+        and scores.dtype == torch.bfloat16
+        and num_experts == 64
+        and n_group == 1
+        and topk_group == 1
+        and topk == 4
+        and bias.dtype in (torch.float32, torch.bfloat16)
+        and bias.ndim == 1
+        and bias.numel() == num_experts
+        and scores.is_contiguous()
+        and bias.is_contiguous()
+        and scores.device == bias.device
+    ):
+        topk_values = torch.empty(
+            (num_tokens, topk), device=scores.device, dtype=torch.float32
+        )
+        topk_indices = torch.empty(
+            (num_tokens, topk), device=scores.device, dtype=torch.int32
+        )
+        _grouped_topk_fused_kernel[(num_tokens,)](
+            scores,
+            bias,
+            topk_values,
+            topk_indices,
+            num_tokens,
+            float(routed_scaling_factor),
+            NUM_EXPERTS=num_experts,
+            TOPK=topk,
+            BIAS_IS_FP32=(bias.dtype == torch.float32),
+            RENORMALIZE=bool(renormalize),
+        )
+        return topk_values, topk_indices
 
     if bias.dtype != scores.dtype:
         bias = bias.to(scores.dtype)
