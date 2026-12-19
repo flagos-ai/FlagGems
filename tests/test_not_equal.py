@@ -68,6 +68,16 @@ def test_accuracy_not_equal(shape, dtype):
 
 
 @pytest.mark.not_equal_scalar
+def test_not_equal_scalar_noncontiguous():
+    ref = torch.arange(35, dtype=torch.int32).reshape(5, 7).t()
+    inp = ref.to(flag_gems.device)
+
+    res = flag_gems.not_equal(inp, 8)
+
+    utils.gems_assert_equal(res.cpu(), torch.not_equal(ref, 8))
+
+
+@pytest.mark.not_equal_scalar
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize(
     "dtype", utils.FLOAT_DTYPES + utils.BYTE_DTYPES + utils.FP8_DTYPES
