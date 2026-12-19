@@ -21,6 +21,7 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.triton_lang_helper import tl_extra_shim
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +49,11 @@ _SMALL_INPUT = 8192
 @pointwise_dynamic(promotion_methods=[(0, "COMPLEX_TO_FLOAT")])
 @triton.jit
 def log_func(x):
-    return tl.log(x.to(tl.float32))
+    if x.dtype == tl.float64:
+        result = tl_extra_shim.log(x)
+    else:
+        result = tl.log(x.to(tl.float32))
+    return result
 
 
 @triton.jit
