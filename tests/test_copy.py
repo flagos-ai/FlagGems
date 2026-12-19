@@ -27,6 +27,11 @@ from . import accuracy_utils as utils
 def _is_float8_dtype_supported(dtype: torch.dtype) -> bool:
     if dtype is None:
         return False
+    # Probe the backend's capability, not whether an fp8 tensor can be
+    # allocated: some backends allocate fp8 fine while their compiler cannot
+    # emit fp8 kernels (an empty supported-fp8 table), which fails at launch.
+    if not utils.fp8_is_supported:
+        return False
     if str(flag_gems.device).startswith("cuda"):
         device_index = 0
         if isinstance(flag_gems.device, str) and ":" in flag_gems.device:
