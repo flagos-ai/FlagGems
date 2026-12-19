@@ -3205,7 +3205,14 @@ _FULL_CONFIG = (
     ("unfold_backward", unfold_backward),
     ("unfold_copy", unfold_copy),
     ("uniform", uniform),
-    ("uniform_", uniform_),
+    # Only the generic uniform_ owns the in-place checks, version bump and
+    # _UniformInplace.backward. Forward-only overrides need ATen's autograd.
+    (
+        "uniform_",
+        uniform_,
+        None,
+        (AUTOGRAD_BACKEND_DISPATCH_KEY,) if uniform_ is _ops.uniform_ else (),
+    ),
     ("unique_consecutive", unique_consecutive),
     ("unique_dim", unique_dim),
     ("unique_dim_consecutive", unique_dim_consecutive),
