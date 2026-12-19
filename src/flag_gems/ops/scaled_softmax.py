@@ -97,11 +97,12 @@ def scaled_softmax_forward_kernel(
         m_new = tl.max(s_block, axis=1)
         m_old = m
         m = tl.maximum(m_old, m_new)
+        m_safe = tl.where(m == -float("inf"), 0.0, m)
 
-        s_prev = tl.exp(m_old - m)
+        s_prev = tl.exp(m_old - m_safe)
         exp_sum = exp_sum * s_prev
 
-        s_curr = tl.exp(s_block - m[:, None])
+        s_curr = tl.exp(s_block - m_safe[:, None])
         l_new = tl.sum(tl.where(mask, s_curr, 0.0), axis=1)
         exp_sum = exp_sum + l_new
 
