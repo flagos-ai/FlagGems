@@ -52,13 +52,25 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(promotion_methods=[(0, 1, "ALWAYS_BOOL")])
 @triton.jit
 def ne_func(x, y):
-    return x.to(tl.float32) != y.to(tl.float32)
+    if x.dtype.is_fp64() or y.dtype.is_fp64():
+        result = x.to(tl.float64) != y.to(tl.float64)
+    elif x.dtype.is_floating() or y.dtype.is_floating():
+        result = x.to(tl.float32) != y.to(tl.float32)
+    else:
+        result = x.to(tl.int64) != y.to(tl.int64)
+    return tl.where(result, 1.0, 0.0)
 
 
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "ALWAYS_BOOL")])
 @triton.jit
 def ne_func_scalar(x, y):
-    return x.to(tl.float32) != y.to(tl.float32)
+    if x.dtype.is_fp64() or y.dtype.is_fp64():
+        result = x.to(tl.float64) != y.to(tl.float64)
+    elif x.dtype.is_floating() or y.dtype.is_floating():
+        result = x.to(tl.float32) != y.to(tl.float32)
+    else:
+        result = x.to(tl.int64) != y.to(tl.int64)
+    return tl.where(result, 1.0, 0.0)
 
 
 @triton.jit

@@ -90,13 +90,8 @@ _CHAIN_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 # Upper bound on any node dimension. Past this the caller falls through to the
 # generic Triton GEMM of ``linalg_multi_dot`` - still Triton, never native.
 _CHAIN_MAX_DIM = 4096
-# Node tile table measured on GCU400 (2026-11-25 per-node sweep, no-WS). The
-# best tile is node-specific; _chain_config keys it by shape. Every entry keeps
-# the per-warp slice at 32x128 or above and the DSM under the 448 KiB
-# double-program line: (BLOCK_M + BLOCK_N) * BLOCK_K * itemsize.
-_CHAIN_WORK_LARGE = 1 << 30
-_CHAIN_DSM_HALF_BYTES = 458752
-_CHAIN_DSM_FULL_BYTES = 917504
+# Smallest K tile the chain node kernel launches with; the dot pipeline on this
+# backend miscomputes wider K tiles, so _chain_config pins BLOCK_K to it.
 _CHAIN_MIN_BLOCK_K = 32
 # Warp specialization always runs a two-stage pipeline. Deeper stages were
 # measured on every chain node and are 8-20x slower, so a WS node may not pick
@@ -279,77 +274,23 @@ def _chain_config(M, N, K, itemsize):
       per-program B tile. It also keeps an fp32 N == 1 node off the tile that
       fails to link on topscc 4.1.11 (BLOCK_N=128 there emits an unresolved
       ICALL to a device helper).
-    * every other node is best at BLOCK_M chosen so the tile grid lands near
-      16 programs of 128-wide N tiles, BLOCK_M = pow2(M * ceil(N/128) / 16)
-      clamped to [32, 256], BLOCK_N = 128. One warp suffices at BLOCK_M = 32
-      (the 32x128 per-warp floor); bigger tiles use two.
-    * BLOCK_K is full K except that a 256-row tile with K >= 256 prefers 128,
-      and the huge-work nodes keep the measured 256x128 tile with a 128 (32-bit)
-      or 256 (16-bit) K step.
+    * every other node takes a 128-wide N tile with BLOCK_M = pow2(M) clamped
+      to [32, 128]; one warp suffices at BLOCK_M = 32, bigger tiles use two.
 
-    The DSM budget follows the slot rule: a grid of at most 24 programs can
-    use the full 896 KiB, otherwise each program must fit the 448 KiB line so
-    two of them can coexist.
+    The dot pipeline on this backend silently corrupts output rows for wide K
+    tiles, the 128x256 tile and the 128x128 tile with BLOCK_K >= 64, so the
+    tile is pinned to BLOCK_K=32 with BLOCK_M/BLOCK_N <= 128 and plain dot.
     """
-    k_pow2 = max(_CHAIN_MIN_BLOCK_K, triton.next_power_of_2(K))
     narrow = min(M, N)
     if N <= 64:
-        block_m, block_n, block_k = 64, 64, k_pow2
-        grid = triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
-        budget = _CHAIN_DSM_FULL_BYTES if grid <= 24 else _CHAIN_DSM_HALF_BYTES
-        while (block_m + block_n) * block_k * itemsize > budget and (
-            block_k > _CHAIN_MIN_BLOCK_K
-        ):
-            block_k //= 2
-        return block_m, block_n, block_k, 2, _CHAIN_WS_STAGES, False
+        return 64, 64, _CHAIN_MIN_BLOCK_K, 2, _CHAIN_WS_STAGES, False
     if K >= 512 and 32 <= narrow <= 128:
-        grid = triton.cdiv(M, 32) * triton.cdiv(N, 128)
-        budget = _CHAIN_DSM_FULL_BYTES if grid <= 24 else _CHAIN_DSM_HALF_BYTES
-        block_k = k_pow2
-        while (32 + 128) * block_k * itemsize > budget and (
-            block_k > _CHAIN_MIN_BLOCK_K
-        ):
-            block_k //= 2
-        return 32, 128, block_k, 1, _CHAIN_WS_STAGES, False
+        return 32, 128, _CHAIN_MIN_BLOCK_K, 1, _CHAIN_WS_STAGES, False
 
-    if M * N * K >= _CHAIN_WORK_LARGE:
-        # The 1024^3-class node is the only one that reaches this branch. For
-        # 32-bit it was re-swept on 2026-11-26 over the tiles the earlier pass
-        # could not afford (grid > 24 had been capped at 448 KiB): 128x256x128
-        # is reproducibly 0.6% faster than 256x128x128 (51.26 vs 51.59 us,
-        # interleaved A/B, 5 rounds, spread < 0.3 us), while for 16-bit the
-        # 256x128x256 tile stays 2.3% ahead of it.
-        if itemsize >= 4:
-            block_m, block_n, block_k = 128, 256, 128
-        else:
-            block_m, block_n, block_k = 256, 128, 256
-    else:
-        n_tiles = triton.cdiv(N, 128)
-        block_m = triton.next_power_of_2(max(1, M * n_tiles // 16))
-        block_m = min(256, max(32, block_m))
-        block_n = 128
-        if K >= 512:
-            block_k = k_pow2
-        elif block_m >= 256 and K >= 256:
-            block_k = 128
-        else:
-            block_k = k_pow2
+    block_m = min(128, max(32, triton.next_power_of_2(M)))
+    block_n = 128
+    block_k = _CHAIN_MIN_BLOCK_K
     num_warps = 1 if block_m == 32 else 2
-
-    grid = triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
-    budget = _CHAIN_DSM_FULL_BYTES if grid <= 24 else _CHAIN_DSM_HALF_BYTES
-    # No warp specialization, so num_stages does not add a DSM buffer.
-    while (block_m + block_n) * block_k * itemsize > budget:
-        if block_k > _CHAIN_MIN_BLOCK_K:
-            block_k //= 2
-        elif block_n > 128:
-            block_n //= 2
-        elif block_m > 64:
-            block_m //= 2
-        else:
-            break
-    if block_m <= 32:
-        num_warps = 1
     use_ws = _chain_use_ws(M, N, K, block_m, block_k, itemsize)
     return block_m, block_n, block_k, num_warps, _CHAIN_WS_STAGES, use_ws
 

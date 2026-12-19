@@ -56,6 +56,15 @@ def _make_input(shape, dtype):
     "dtype", utils.FLOAT_DTYPES + utils.BYTE_DTYPES + utils.FP8_DTYPES
 )
 def test_accuracy_not_equal(shape, dtype):
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not utils.TO_CPU
+        and dtype in utils.FP8_DTYPES
+    ):
+        pytest.skip(
+            "enflame device ATen ne has no fp8 kernel (TOPSATEN_STATUS_NOT_SUPPORT); "
+            "--ref cpu covers the fp8 reference"
+        )
     inp1 = _make_input(shape, dtype)
     inp2 = _make_input(shape, dtype)
     ref_inp1 = utils.to_reference(inp1)
@@ -73,6 +82,15 @@ def test_accuracy_not_equal(shape, dtype):
     "dtype", utils.FLOAT_DTYPES + utils.BYTE_DTYPES + utils.FP8_DTYPES
 )
 def test_accuracy_not_equal_scalar(shape, dtype):
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not utils.TO_CPU
+        and dtype in utils.FP8_DTYPES
+    ):
+        pytest.skip(
+            "enflame device ATen ne has no fp8 kernel (TOPSATEN_STATUS_NOT_SUPPORT); "
+            "--ref cpu covers the fp8 reference"
+        )
     inp1 = _make_input(shape, dtype)
     inp2 = 0
     ref_inp1 = utils.to_reference(inp1)
@@ -130,6 +148,11 @@ def test_not_equal_spec_int(shape, dtype, value_range):
 @pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
 @pytest.mark.parametrize("shape", SPEC_SHAPES)
 def test_not_equal_spec_fp8(shape, dtype, value_range):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device ATen ne has no fp8 kernel (TOPSATEN_STATUS_NOT_SUPPORT); "
+            "--ref cpu covers the fp8 reference"
+        )
     # fp8 operands compare through an fp32 upcast inside the kernel, so the
     # equal/unequal decision matches ATen's fp8 comparison exactly.
     _, low, high = value_range

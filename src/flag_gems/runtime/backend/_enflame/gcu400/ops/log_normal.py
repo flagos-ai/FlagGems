@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.log_normal import log_normal_backward_ as _common_backward
 from flag_gems.ops.randn import pair_uniform_to_normal_fast
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.random_utils import (
@@ -126,14 +127,15 @@ def log_normal_kernel_small(
     )
 
 
-def log_normal(x, mean=1.0, std=2.0, *, generator=None):
-    logger.debug("GEMS_ENFLAME_GCU400 LOG_NORMAL")
+def _log_normal_forward(x, mean, std, generator):
     dtype = x.dtype
     device = x.device
     assert dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
 
     N = x.numel()
     res = torch.empty(x.shape, dtype=dtype, device=device)
+    if N == 0:
+        return res
 
     increment = triton.cdiv(N, UNROLL)
     philox_seed, philox_offset = philox_backend_seed_offset(
@@ -151,3 +153,29 @@ def log_normal(x, mean=1.0, std=2.0, *, generator=None):
             )
             log_normal_kernel[grid_fn](res, N, mean, std, philox_seed, philox_offset)
     return res
+
+
+def log_normal_backward_(grad_output, x=None, *, _ctx=None):
+    logger.debug("GEMS_ENFLAME_GCU400 LOG_NORMAL_BACKWARD_")
+    return _common_backward(grad_output, x, _ctx=_ctx)
+
+
+class _LogNormalFunction(torch.autograd.Function):
+    """Autograd bridge for ``log_normal`` matching native zero input gradient."""
+
+    @staticmethod
+    def forward(ctx, x, mean, std, generator):
+        return _log_normal_forward(x, mean, std, generator)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        if not ctx.needs_input_grad[0]:
+            return None, None, None, None
+        return log_normal_backward_(grad_output), None, None, None
+
+
+def log_normal(x, mean=1.0, std=2.0, *, generator=None):
+    logger.debug("GEMS_ENFLAME_GCU400 LOG_NORMAL")
+    if isinstance(x, torch.Tensor) and x.requires_grad and torch.is_grad_enabled():
+        return _LogNormalFunction.apply(x, mean, std, generator)
+    return _log_normal_forward(x, mean, std, generator)

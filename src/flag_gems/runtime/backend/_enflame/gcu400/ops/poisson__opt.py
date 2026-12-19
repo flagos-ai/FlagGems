@@ -50,6 +50,7 @@ now also draws 24-bit uniforms, which the mean/variance tolerance swallows.
 """
 
 import logging
+import math
 
 import torch
 import triton
@@ -64,6 +65,45 @@ from flag_gems.utils.shape_utils import volume
 logger = logging.getLogger(__name__)
 
 __all__ = ["poisson"]
+
+_CODE = {}
+
+
+@triton.jit
+def _zeros_kernel(A, B, N: tl.constexpr, M: tl.constexpr, BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    tl.store(A + i, tl.full((BLOCK,), 0, A.dtype.element_ty), i < N)
+    if M:
+        tl.store(B + i, tl.full((BLOCK,), 0, B.dtype.element_ty), i < M)
+
+
+def make_zero_plan(*inputs):
+    specs = tuple(((tuple(x.shape), x.dtype, x.device) for x in inputs))
+    sizes = tuple((math.prod(s[0]) for s in specs))
+    assert 1 <= len(specs) <= 2
+    n, m = sizes[0], sizes[1] if len(sizes) == 2 else 0
+    grid = triton.cdiv(max(n, m), 1024)
+    key = (specs, n, m)
+    launch = _CODE.get(key)
+
+    def backward():
+        nonlocal launch
+        outputs = tuple(
+            (torch.empty(spec[0], dtype=spec[1], device=spec[2]) for spec in specs)
+        )
+        if grid:
+            with torch_device_fn.device(specs[0][2]):
+                b = outputs[1] if m else outputs[0]
+                if launch is None:
+                    compiled = _zeros_kernel[grid,](outputs[0], b, n, m, 1024)
+                    launch = compiled[grid, 1, 1]
+                    _CODE[key] = launch
+                else:
+                    launch(outputs[0], b, n, m, 1024)
+        return outputs
+
+    return backward
+
 
 _BLOCK_SMALL = 512
 _BLOCK_LARGE = 4096
@@ -186,7 +226,18 @@ def poisson_kernel_dyn(
 
 
 def poisson(input, generator=None):
+    """
+    Returns a tensor of the same size as input with each element sampled
+    from a Poisson distribution with rate parameter given by the corresponding
+    element in input.
+    """
     logger.debug("GEMS_ENFLAME_GCU400 POISSON")
+    if torch.is_grad_enabled() and input.requires_grad:
+        return Poisson.apply(input, generator)
+    return _poisson_forward_impl(input, generator)
+
+
+def _poisson_forward_impl(input, generator=None):
     assert input.dtype in (
         torch.float16,
         torch.bfloat16,
@@ -225,3 +276,17 @@ def poisson(input, generator=None):
             num_warps=4,
         )
     return out
+
+
+class Poisson(torch.autograd.Function):
+
+    @staticmethod
+    def forward(ctx, input, generator=None):
+        out = _poisson_forward_impl(input, generator)
+        ctx.zero = make_zero_plan(input)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        grad_lam = ctx.zero()[0]
+        return (grad_lam, None)

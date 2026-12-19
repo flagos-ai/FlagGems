@@ -127,13 +127,20 @@ def _launch(inp, out):
 def arccos(A):
     logger.debug("GEMS_ENFLAME_GCU400 ARCCOS")
     inp = A if A.is_contiguous() else A.contiguous()
-    out = torch.empty_like(inp)
+    if inp.dtype.is_floating_point:
+        out = torch.empty_like(inp)
+    else:
+        out = torch.empty(inp.shape, dtype=torch.float32, device=inp.device)
     _launch(inp, out)
     return out
 
 
 def arccos_(x):
     logger.debug("GEMS_ENFLAME_GCU400 ARCCOS_")
+    if not x.dtype.is_floating_point:
+        raise RuntimeError(
+            "result type Float can't be cast to the desired output type " f"{x.dtype}"
+        )
     if x.numel() == 0:
         return x
     if not x.is_contiguous():
