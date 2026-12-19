@@ -2868,7 +2868,6 @@ __all__ = [
     "foreach_minimum_backward",
     "foreach_norm_backward",
     "ForeachMaximumFunction",
-    "ForeachMinimumFunction",
     "frac",
     "frac_",
     "fractional_max_pool2d",

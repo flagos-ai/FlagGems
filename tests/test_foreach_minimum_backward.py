@@ -33,6 +33,12 @@ import torch
 
 import flag_gems
 
+# Wiring test: drives the explicit autograd bridge, which is not part of
+# the dispatch surface -- deliberate deep-path import.
+from flag_gems.ops.foreach_minimum_backward import (  # noqa: flag_gems_dispatch
+    ForeachMinimumFunction,
+)
+
 from . import accuracy_utils as utils
 
 # Scalars chosen to exercise every region: strictly-below, exactly-at (after
@@ -252,7 +258,7 @@ def test_foreach_minimum_backward_bridge(dtype):
         for _ in range(4)
     ]
     for scalar, scalars in ((0.5, None), (None, [0.25, -1.0, 2.0, 0.5])):
-        out = flag_gems.ForeachMinimumFunction.apply(*self_t, scalar, scalars)
+        out = ForeachMinimumFunction.apply(*self_t, scalar, scalars)
         assert all(o.requires_grad for o in out)
         grad_output = [torch.randn_like(o) for o in out]
         res_grads = torch.autograd.grad(out, self_t, grad_output)
