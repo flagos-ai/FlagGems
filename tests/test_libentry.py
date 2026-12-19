@@ -188,6 +188,29 @@ def test_libentry_fork_child_first_calls_share_one_lock(monkeypatch, vendor):
         inherited_lock.release()
 
 
+def test_replay_refinement_remeasures_close_winners_and_restores_state():
+    tuner = object.__new__(LibTuner)
+    original_bench, final_bench = object(), object()
+    original_metas = {"screened": True}
+    tuner.do_bench = original_bench
+    tuner.seen_tuned_metas = original_metas
+    tuner._replay_final = SimpleNamespace(benchmark=final_bench)
+    tested = []
+
+    def bench(config):
+        assert tuner.do_bench is final_bench
+        assert not tuner.seen_tuned_metas
+        tested.append(config)
+        return ({"screen": 1.1, "refined": 0.9}[config],)
+
+    tuner._bench = bench
+    timings = {"screen": [1], "refined": [1.02], "slow": [1.2]}
+    assert tuner._refine_replay("screen", timings, (), {}) == "refined"
+    assert tested == ["screen", "refined"]
+    assert tuner.do_bench is original_bench
+    assert tuner.seen_tuned_metas is original_metas
+
+
 # not_raises is copied from https://gist.github.com/oisinmulvihill/45c14271fad7794a4a52516ecb784e69
 @contextmanager
 def not_raises(ExpectedException):
@@ -2279,6 +2302,7 @@ def test_benchmark_success_count_tracks_finite_uncached_benchmarks(monkeypatch):
         arg_names = ["M"]
         benchmark_table_name = "fake_benchmark"
         fn = FakeFn()
+        _uses_replay_refinement = LibTuner._uses_replay_refinement
 
         @staticmethod
         def get_key(_args):
@@ -2417,6 +2441,60 @@ def test_benchmark_success_count_tracks_finite_uncached_benchmarks(monkeypatch):
     assert tuner.best_config is configs[0]
     assert tuner.benchmark_success_count == 0
     assert tuner.benchmark_cache_hit_count == 1
+
+
+@pytest.mark.parametrize("transient", (False, True))
+def test_replay_winner_is_committed_only_after_successful_launch(
+    monkeypatch, transient
+):
+    configs = [triton.Config({"BLOCK": block}) for block in (64, 32)]
+    timings = {}
+    launches = []
+
+    def bench(*args, config, **kwargs):
+        if config is configs[0] and transient and not launches:
+            raise torch.OutOfMemoryError("temporary tuning failure")
+        return (1.0 if config is configs[0] else 2.0,) * 3
+
+    def launch(*args, BLOCK, **kwargs):
+        launches.append(BLOCK)
+        if not transient and BLOCK == 64:
+            raise triton.runtime.errors.OutOfResources(64, 32, "LDS")
+        return BLOCK
+
+    def policy(measure, candidates, args, kwargs):
+        samples = {config: measure(config) for config in candidates}
+        return min(samples, key=samples.get), samples
+
+    tuner = SimpleNamespace(
+        arg_names=("M",),
+        cache={},
+        configs=configs,
+        fn=SimpleNamespace(run=launch),
+        _replay_screen=object(),
+        benchmark_table_name="replay",
+        get_key=lambda args: (args["M"],),
+        get_benchmark_key=lambda args: (args["M"],),
+        prune_configs=lambda kwargs: configs,
+        policy=policy,
+        _bench=bench,
+        _uses_replay_refinement=lambda: False,
+        pre_hook=lambda *args, **kwargs: None,
+    )
+    monkeypatch.delenv("TRITON_PRINT_AUTOTUNING", raising=False)
+    monkeypatch.setattr(libentry_mod, "libcache", {("replay", (7,)): timings})
+
+    assert LibTuner.run(tuner, 7) == 32
+    assert tuner._flagtune_provisional_launch is transient
+    if transient:
+        assert not tuner.cache
+        assert configs[0] not in timings
+        assert LibTuner.run(tuner, 7) == 64
+        assert launches == [32, 64]
+    else:
+        assert tuner.cache[(7,)] is configs[1]
+        assert LibTuner.run(tuner, 7) == 32
+        assert launches == [64, 32, 32]
 
 
 def test_benchmark_key_preserves_raw_shape_and_scopes_timing_protocol(monkeypatch):
