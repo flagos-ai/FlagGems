@@ -1019,7 +1019,12 @@ _FULL_CONFIG = (
     ("_unpack_dual", _unpack_dual, None, (AUTOGRAD_DISPATCH_KEY,)),
     ("_unsafe_index.Tensor", unsafe_index),
     ("_unsafe_index_put", unsafe_index_put),
-    ("_unsafe_masked_index", _unsafe_masked_index),
+    (
+        "_unsafe_masked_index",
+        _unsafe_masked_index,
+        None,
+        (f"Autograd{backend_info.dispatch_key}",),
+    ),
     (
         "_unsafe_masked_index_put_accumulate",
         _unsafe_masked_index_put_accumulate,
@@ -2118,7 +2123,12 @@ _FULL_CONFIG = (
     ("linalg_cross.out", linalg_cross_out),
     ("linalg_det", linalg_det),
     ("linalg_det.out", linalg_det_out),
-    ("linalg_eig", linalg_eig),
+    (
+        "linalg_eig",
+        linalg_eig,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("linalg_eigh", linalg_eigh),
     ("linalg_eigvals", linalg_eigvals),
     ("linalg_eigvals.out", linalg_eigvals_out),
@@ -2478,8 +2488,26 @@ _FULL_CONFIG = (
     ("native_norm", native_norm),
     ("ne.Scalar", ne_scalar),
     ("ne.Tensor", ne),
-    ("ne_.Scalar", ne_scalar_),
-    ("ne_.Tensor", ne_),
+    (
+        "ne_.Scalar",
+        ne_scalar_,
+        None,
+        (
+            (f"Autograd{backend_info.dispatch_key}",)
+            if ne_scalar_.__module__ == "flag_gems.ops.ne_"
+            else ()
+        ),
+    ),
+    (
+        "ne_.Tensor",
+        ne_,
+        None,
+        (
+            (f"Autograd{backend_info.dispatch_key}",)
+            if ne_.__module__ == "flag_gems.ops.ne_"
+            else ()
+        ),
+    ),
     ("neg", neg, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("neg_", neg_),
     ("negative", negative),
@@ -2521,7 +2549,7 @@ _FULL_CONFIG = (
     ("normal.float_Tensor", normal_float_tensor),
     ("normal.Tensor_float", normal_tensor_float),
     ("normal.Tensor_Tensor", normal_tensor_tensor),
-    ("normal_", normal_),
+    ("normal_", normal_, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("normal_functional", normal_functional),
     ("not_equal.Scalar", not_equal_scalar),
     ("not_equal.Tensor", not_equal),
@@ -2532,7 +2560,7 @@ _FULL_CONFIG = (
     ("ones_like", ones_like),
     ("orgqr", orgqr),
     ("orgqr.out", orgqr_out),
-    ("ormqr", ormqr),
+    ("ormqr", ormqr, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("outer", outer),
     ("pad", pad),
     ("pad_sequence", pad_sequence),
@@ -2546,7 +2574,7 @@ _FULL_CONFIG = (
     ("pixel_unshuffle.out", pixel_unshuffle_out),
     ("poisson", poisson, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("poisson_nll_loss", poisson_nll_loss),
-    ("polar", polar),
+    ("polar", polar, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("polygamma", polygamma, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("polygamma.out", polygamma_out),
     ("polygamma_", polygamma_),
@@ -2668,7 +2696,16 @@ _FULL_CONFIG = (
     ("reflection_pad3d", reflection_pad3d),
     ("reflection_pad3d.out", reflection_pad3d),
     ("reflection_pad3d_backward", reflection_pad3d_backward),
-    ("relu", relu),
+    (
+        "relu",
+        relu,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if relu is _ops.relu
+            else ()
+        ),
+    ),
     ("relu6", relu6),
     ("relu6_", relu6_),
     ("relu_", relu_),
@@ -2763,8 +2800,26 @@ _FULL_CONFIG = (
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("rsqrt_", rsqrt_),
-    ("rsub.Scalar", rsub_scalar),
-    ("rsub.Tensor", rsub_tensor),
+    (
+        "rsub.Scalar",
+        rsub_scalar,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if rsub_scalar is _ops.rsub_scalar
+            else ()
+        ),
+    ),
+    (
+        "rsub.Tensor",
+        rsub_tensor,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if rsub_tensor is _ops.rsub_tensor
+            else ()
+        ),
+    ),
     ("scalar_tensor", scalar_tensor),
     ("scatter.reduce", scatter),
     ("scatter.src", scatter),
@@ -2845,8 +2900,14 @@ _FULL_CONFIG = (
     ("sparse_bsc_tensor.ccol_row_value_size", sparse_bsc_tensor),
     ("sparse_bsr_tensor.crow_col_value", sparse_bsr_tensor),
     ("sparse_bsr_tensor.crow_col_value_size", sparse_bsr_tensor),
-    ("sparse_compressed_tensor.comp_plain_value", sparse_compressed_tensor),
-    ("sparse_compressed_tensor.comp_plain_value_size", sparse_compressed_tensor),
+    # Route grad-requiring sparse_compressed_tensor calls through the FlagGems wrappers:
+    # ATen's native Autograd kernel would otherwise bypass their custom Function.
+    (
+        "sparse_compressed_tensor.comp_plain_value_size",
+        sparse_compressed_tensor,
+        None,
+        ((f"Autograd{backend_info.dispatch_key}", sparse_compressed_tensor),),
+    ),
     ("sparse_coo_tensor.indices", sparse_coo_tensor),
     ("sparse_coo_tensor.indices_size", sparse_coo_tensor),
     ("sparse_csc_tensor.ccol_row_value", sparse_csc_tensor),
@@ -3441,14 +3502,17 @@ __all__ = [
     "flagtune",
     "geqrf_backward",
     "linalg_eigh_backward",
+    "linalg_solve_ex_backward",
     "linalg_svd_backward",
     "logaddexp2_backward",
     "maximum_backward",
     "mean_backward",
     "minimum_backward",
+    "native_batch_norm_legit_backward",
     "native_batch_norm_legit_no_training_backward",
     "nested_from_padded_backward",
     "nested_from_padded_tensor_backward",
+    "nested_tensor_from_mask_backward",
     "only_enable",
     "pdist_backward",
     "slow_conv2d_forward_backward",
@@ -3456,5 +3520,6 @@ __all__ = [
     "sparse_addmm_backward",
     "sparse_coo_tensor_with_dims_and_tensors_backward",
     "sparse_log_softmax_backward",
+    "standard_gamma_backward",
     "use_gems",
 ]

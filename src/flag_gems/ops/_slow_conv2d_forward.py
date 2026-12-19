@@ -33,6 +33,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
+
 logger = logging.getLogger(__name__)
 
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
@@ -645,7 +647,10 @@ def _launch_forward(x, weight, bias, out, dims):
     has_bias = bias is not None
     is_f64 = x.dtype == torch.float64
 
-    if is_f64:
+    # Ascend's bishengir-opt fails to parse the bytecode emitted for the
+    # tl.dot forward kernels (dot/1x1); the broadcast-FMA kernel produces the
+    # same fp32-accumulated result without tl.dot.
+    if is_f64 or runtime.device.vendor_name == "ascend":
         grid = (triton.cdiv(m, 16), triton.cdiv(c_out, 16))
         _conv2d_fwd_fma_kernel[grid](
             x,
@@ -680,7 +685,7 @@ def _launch_forward(x, weight, bias, out, dims):
             PH=p_h,
             PW=p_w,
             HAS_BIAS=has_bias,
-            IS_F64=True,
+            IS_F64=is_f64,
             BLOCK_M=16,
             BLOCK_N=16,
             num_warps=4,
