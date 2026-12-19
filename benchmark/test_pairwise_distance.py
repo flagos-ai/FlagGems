@@ -58,3 +58,33 @@ def test_pairwise_distance():
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()
+
+
+class QueryDistanceBenchmark(base.GenericBenchmark2DOnly):
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [
+            (rows, width)
+            for rows in (256, 2048, 8192)
+            for width in (384, 768, 1536, 3584)
+        ]
+
+
+@pytest.mark.pairwise_distance
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "metax" or "C588" not in torch.cuda.get_device_name(),
+    reason="MetaX C588 broadcast distance backend",
+)
+def test_pairwise_distance_query():
+    def query_inputs(shape, dtype, device):
+        x = utils.generate_tensor_input(shape, dtype, device)
+        query = utils.generate_tensor_input((shape[-1],), dtype, device)
+        for p in (1.0, 2.0):
+            yield x, query, {"p": p}
+
+    QueryDistanceBenchmark(
+        op_name="pairwise_distance",
+        input_fn=query_inputs,
+        torch_op=torch.pairwise_distance,
+        gems_op=flag_gems.pairwise_distance,
+        dtypes=consts.FLOAT_DTYPES,
+    ).run()
