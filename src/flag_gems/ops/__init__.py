@@ -1981,6 +1981,7 @@ from flag_gems.ops.where import (  # noqa: F401
     where_self,
     where_self_out,
 )
+from flag_gems.ops.where_backward import where_backward
 from flag_gems.ops.xlogy import (
     xlogy,
     xlogy_out,
@@ -3877,6 +3878,7 @@ __all__ = [
     "weight_norm_differentiable_backward",
     "weight_norm_interface",
     "weight_norm_interface_backward",
+    "where_backward",
     "where_scalar_other",
     "where_scalar_self",
     "where_self",
