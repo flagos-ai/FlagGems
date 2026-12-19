@@ -17,6 +17,7 @@ import torch
 
 import flag_gems
 
+from . import accuracy_utils as utils
 from .accuracy_utils import FLOAT_DTYPES as ORIG_FLOAT_DTYPES
 from .accuracy_utils import SCALARS, gems_assert_close, to_reference
 from .conftest import QUICK_MODE
@@ -61,3 +62,22 @@ def test_baddbmm_(M, N, K, scalar, dtype):
     gems_assert_close(res_out, ref_out, dtype, reduce_dim=K)
     gems_assert_close(inp1, ref_inp, dtype, reduce_dim=K)
     assert res_out is inp1
+
+
+@pytest.mark.baddbmm_
+@utils.beta_zero_only
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_baddbmm_inplace_beta_zero_ignores_bias(dtype):
+    batch, M, N, K = 2, 17, 19, 23
+    mat1 = torch.randn((batch, M, K), dtype=dtype, device=flag_gems.device)
+    mat2 = torch.randn((batch, K, N), dtype=dtype, device=flag_gems.device)
+    inp = torch.full((batch, M, N), float("nan"), dtype=dtype, device=flag_gems.device)
+
+    ref_out = to_reference(inp, True).baddbmm_(
+        to_reference(mat1, True), to_reference(mat2, True), beta=0
+    )
+    res_out = flag_gems.baddbmm_(inp, mat1, mat2, beta=0)
+
+    assert res_out is inp
+    assert torch.isfinite(res_out).all()
+    gems_assert_close(res_out, ref_out, dtype, reduce_dim=K)

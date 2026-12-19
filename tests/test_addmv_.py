@@ -54,3 +54,22 @@ def test_addmv_(M, N, scalar, dtype):
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=N)
     utils.gems_assert_close(inp1, ref_inp, dtype, reduce_dim=N)
     assert res_out is inp1
+
+
+@pytest.mark.addmv_
+@utils.beta_zero_only
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_addmv_inplace_beta_zero_ignores_bias(dtype):
+    M, N = 17, 19
+    mat = torch.randn((M, N), dtype=dtype, device=flag_gems.device)
+    vec = torch.randn((N,), dtype=dtype, device=flag_gems.device)
+    inp = torch.full((M,), float("nan"), dtype=dtype, device=flag_gems.device)
+
+    ref_out = utils.to_reference(inp, True).addmv_(
+        utils.to_reference(mat, True), utils.to_reference(vec, True), beta=0
+    )
+    result = flag_gems.addmv_(inp, mat, vec, beta=0)
+
+    assert result is inp
+    assert torch.isfinite(result).all()
+    utils.gems_assert_close(result, ref_out, dtype, reduce_dim=N)

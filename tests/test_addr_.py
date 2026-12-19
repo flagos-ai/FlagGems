@@ -42,3 +42,24 @@ def test_addr_(M, N, dtype):
     res_out = flag_gems.addr_(input_tensor, vec1, vec2, alpha=alpha, beta=beta)
 
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+
+
+@pytest.mark.addr_
+@utils.beta_zero_only
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_addr_inplace_beta_zero_ignores_bias(dtype):
+    M, N = 17, 19
+    input_tensor = torch.full(
+        (M, N), float("nan"), dtype=dtype, device=flag_gems.device
+    )
+    vec1 = torch.randn((M,), dtype=dtype, device=flag_gems.device)
+    vec2 = torch.randn((N,), dtype=dtype, device=flag_gems.device)
+
+    ref_out = utils.to_reference(input_tensor, True).addr_(
+        utils.to_reference(vec1, True), utils.to_reference(vec2, True), beta=0
+    )
+    res_out = flag_gems.addr_(input_tensor, vec1, vec2, beta=0)
+
+    assert res_out is input_tensor
+    assert torch.isfinite(res_out).all()
+    utils.gems_assert_close(res_out, ref_out, dtype)

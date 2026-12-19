@@ -55,6 +55,29 @@ def test_addr(M, N, dtype):
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
 
+@pytest.mark.addr
+@utils.beta_zero_only
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_addr_beta_zero_ignores_bias(dtype):
+    M, N = 17, 19
+    input_tensor = torch.full(
+        (M, N), float("nan"), dtype=dtype, device=flag_gems.device
+    )
+    vec1 = torch.randn((M,), dtype=dtype, device=flag_gems.device)
+    vec2 = torch.randn((N,), dtype=dtype, device=flag_gems.device)
+
+    ref_out = torch.addr(
+        utils.to_reference(input_tensor, True),
+        utils.to_reference(vec1, True),
+        utils.to_reference(vec2, True),
+        beta=0,
+    )
+    res_out = flag_gems.addr(input_tensor, vec1, vec2, beta=0)
+
+    assert torch.isfinite(res_out).all()
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
 # Compact aligned, rectangular and tail cases exercise all fused grid regions.
 ADDR_BACKWARD_SHAPES = [(17, 31), (64, 64), (65, 129)]
 

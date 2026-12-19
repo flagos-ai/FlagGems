@@ -165,7 +165,11 @@ def addmm_activation_kernel(
     i_ptrs = i_ptr + stride_im * offs_cm[:, None] + stride_in * offs_cn[None, :]
     bias = tl.load(i_ptrs, mask=c_mask, other=0.0)
 
-    accumulator = accumulator * alpha + bias * beta
+    # PyTorch ignores bias, including NaN and Inf values, when beta is zero.
+    if beta == 0:
+        accumulator = accumulator * alpha
+    else:
+        accumulator = accumulator * alpha + bias * beta
 
     if USE_GELU:
         # GELU with tanh approximation (matches aten::_addmm_activation use_gelu=True)

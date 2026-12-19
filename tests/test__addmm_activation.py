@@ -62,6 +62,29 @@ def test_addmm_activation(M, N, K, scalar, dtype, use_gelu):
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=K)
 
 
+@pytest.mark.addmm_activation
+@utils.beta_zero_only
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.parametrize("use_gelu", [False, True])
+def test_addmm_activation_beta_zero_ignores_bias(dtype, use_gelu):
+    M, N, K = 17, 19, 23
+    mat1 = torch.randn((M, K), dtype=dtype, device=flag_gems.device)
+    mat2 = torch.randn((K, N), dtype=dtype, device=flag_gems.device)
+    bias = torch.full((N,), float("nan"), dtype=dtype, device=flag_gems.device)
+
+    ref_out = torch._addmm_activation(
+        utils.to_reference(bias, True),
+        utils.to_reference(mat1, True),
+        utils.to_reference(mat2, True),
+        beta=0,
+        use_gelu=use_gelu,
+    )
+    res_out = flag_gems._addmm_activation(bias, mat1, mat2, beta=0, use_gelu=use_gelu)
+
+    assert torch.isfinite(res_out).all()
+    utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=K)
+
+
 @pytest.mark.addmm_activation_out
 @pytest.mark.parametrize("M, N, K", MNK_SHAPES)
 @pytest.mark.parametrize("scalar", utils.SCALARS)
@@ -96,4 +119,30 @@ def test_addmm_activation_out(M, N, K, scalar, dtype, use_gelu):
     assert result is out
     assert result.device == bias.device
     assert result.data_ptr() == out_pointer
+    utils.gems_assert_close(out, ref_out, dtype, reduce_dim=K)
+
+
+@pytest.mark.addmm_activation_out
+@utils.beta_zero_only
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.parametrize("use_gelu", [False, True])
+def test_addmm_activation_out_beta_zero_ignores_bias(dtype, use_gelu):
+    M, N, K = 17, 19, 23
+    mat1 = torch.randn((M, K), dtype=dtype, device=flag_gems.device)
+    mat2 = torch.randn((K, N), dtype=dtype, device=flag_gems.device)
+    bias = torch.full((N,), float("nan"), dtype=dtype, device=flag_gems.device)
+    out = torch.empty((M, N), dtype=dtype, device=flag_gems.device)
+
+    ref_out = torch._addmm_activation(
+        utils.to_reference(bias, True),
+        utils.to_reference(mat1, True),
+        utils.to_reference(mat2, True),
+        beta=0,
+        use_gelu=use_gelu,
+    )
+    flag_gems._addmm_activation_out(
+        bias, mat1, mat2, beta=0, use_gelu=use_gelu, out=out
+    )
+
+    assert torch.isfinite(out).all()
     utils.gems_assert_close(out, ref_out, dtype, reduce_dim=K)

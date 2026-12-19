@@ -46,3 +46,22 @@ def test_accuracy_addbmm_(M, N, K, scalar, dtype):
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=K)
     # Verify inplace: result is the same object as input
     assert res_out is bias
+
+
+@pytest.mark.addbmm_
+@utils.beta_zero_only
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_addbmm_inplace_beta_zero_ignores_bias(dtype):
+    batch, M, N, K = 2, 17, 19, 23
+    mat1 = torch.randn((batch, M, K), dtype=dtype, device=flag_gems.device)
+    mat2 = torch.randn((batch, K, N), dtype=dtype, device=flag_gems.device)
+    inp = torch.full((M, N), float("nan"), dtype=dtype, device=flag_gems.device)
+
+    ref_out = utils.to_reference(inp, True).addbmm_(
+        utils.to_reference(mat1, True), utils.to_reference(mat2, True), beta=0
+    )
+    result = flag_gems.addbmm_(inp, mat1, mat2, beta=0)
+
+    assert result is inp
+    assert torch.isfinite(result).all()
+    utils.gems_assert_close(result, ref_out, dtype, reduce_dim=K)
