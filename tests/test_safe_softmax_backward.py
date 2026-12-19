@@ -178,7 +178,7 @@ def test_safe_softmax_backward_autograd(shape_dim, dtype):
     ref_grad_output = utils.to_reference(cuda_grad_output, True)
     (ref_grad_input,) = torch.autograd.grad(ref_out, (ref_inp,), (ref_grad_output,))
 
-    from flag_gems.ops._safe_softmax import _SafeSoftmaxFunction
+    from flag_gems.ops._safe_softmax import _SafeSoftmaxFunction  # noqa: flag_gems_dispatch
 
     res_inp = inp.clone().requires_grad_(True)
     res_out = _SafeSoftmaxFunction.apply(res_inp, dim)
@@ -195,7 +195,7 @@ def test_safe_softmax_backward_dispatch():
     forward.  Unlike the global ``flag_gems.use_gems()`` context manager, a
     private Library tears the override down in ``finally`` and leaves the
     native chain measured above untouched."""
-    from flag_gems.ops._safe_softmax import _SafeSoftmaxFunction
+    from flag_gems.ops._safe_softmax import _SafeSoftmaxFunction  # noqa: flag_gems_dispatch
 
     shape, dim = (64, 32), 1
     inp = torch.rand(shape, dtype=torch.float32, device=flag_gems.device) * 12.0 - 6.0
@@ -228,7 +228,7 @@ def test_safe_softmax_backward_reaches_triton_kernel():
     count == 1)."""
     import sys
 
-    from flag_gems.ops._safe_softmax import _SafeSoftmaxFunction
+    from flag_gems.ops._safe_softmax import _SafeSoftmaxFunction  # noqa: flag_gems_dispatch
 
     shape, dim = (64, 32), 1
     inp = torch.rand(shape, dtype=torch.float32, device=flag_gems.device) * 12.0 - 6.0

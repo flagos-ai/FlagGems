@@ -78,7 +78,7 @@ def _safe_softmax_backward_kernel(
 
 
 def safe_softmax_backward(grad_output, output, dim, input_dtype):
-    logger.debug("GEMS _SAFE_SOFTMAX_BACKWARD")
+    logger.debug("GEMS SAFE_SOFTMAX_BACKWARD")
 
     assert (
         grad_output.shape == output.shape
