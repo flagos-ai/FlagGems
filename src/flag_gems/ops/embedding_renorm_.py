@@ -25,15 +25,37 @@ from flag_gems.utils import libentry
 logger = logging.getLogger(__name__)
 
 
+@triton.jit
+def _embedding_renorm_reduce(x, mask, norm_type: tl.constexpr):
+    if norm_type == 2.0:
+        acc = tl.sum(x * x, axis=0)
+    elif norm_type == 1.0:
+        acc = tl.sum(tl.abs(x), axis=0)
+    elif norm_type == 0.0:
+        acc = tl.sum((x != 0.0).to(tl.float32), axis=0)
+    elif norm_type == float("inf"):
+        acc = tl.max(tl.abs(x), axis=0)
+    elif norm_type == -float("inf"):
+        acc = tl.min(tl.where(mask, tl.abs(x), float("inf")), axis=0)
+    else:
+        # For nonzero p, exp(p * log(0)) correctly gives 0 (p > 0) or inf (p < 0).
+        powers = tl.exp(norm_type * tl.log(tl.abs(x)))
+        acc = tl.sum(tl.where(mask, powers, 0.0), axis=0)
+    return acc
+
+
 @libentry()
-@triton.jit(do_not_specialize=["max_norm", "norm_type"])
+@triton.jit(do_not_specialize=["max_norm"])
 def embedding_renorm_kernel(
     weight_ptr,  # pointer to the (num_embeddings, N) weight matrix
     index_ptr,  # pointer to the sorted row indices to renormalize
     N,  # embedding dimension (row length)
+    stride_0,
+    stride_1,
     max_norm,  # maximum allowed row norm
-    norm_type,  # order of the norm
+    norm_type: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    SINGLE_BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
     row = tl.load(index_ptr + pid).to(tl.int64)
@@ -49,27 +71,52 @@ def embedding_renorm_kernel(
         is_first = prev != row
 
     if is_first:
-        row_start = weight_ptr + row * N
-        offset = tl.arange(0, BLOCK_SIZE)
-        mask = offset < N
+        row_start = weight_ptr + row * stride_0
+        cols = tl.arange(0, BLOCK_SIZE).to(tl.int64)
+        mask = cols < N
+        first_ptr = row_start + cols * stride_1
+        x = tl.load(first_ptr, mask=mask, other=0.0).to(tl.float32)
+        acc = _embedding_renorm_reduce(x, mask, norm_type)
 
-        x = tl.load(row_start + offset, mask=mask, other=0.0).to(tl.float32)
-        abs_x = tl.abs(x)
-        # p-norm: (sum |x|^p) ** (1/p). p == 2 (nn.Embedding's default) gets a
-        # sqrt fast path; other orders use exp(p * log|x|) to stay in-kernel.
-        is_l2 = norm_type == 2.0
-        powed = tl.where(
-            is_l2, x * x, tl.where(abs_x > 0.0, tl.exp(norm_type * tl.log(abs_x)), 0.0)
-        )
-        sum_pow = tl.sum(powed, axis=0)
-        norm = tl.where(
-            is_l2, tl.sqrt(sum_pow), tl.exp((1.0 / norm_type) * tl.log(sum_pow))
-        )
+        if not SINGLE_BLOCK:
+            for start in range(BLOCK_SIZE, N, BLOCK_SIZE):
+                offset = start + cols
+                valid = offset < N
+                tile = tl.load(row_start + offset * stride_1, mask=valid, other=0.0).to(
+                    tl.float32
+                )
+                partial = _embedding_renorm_reduce(tile, valid, norm_type)
+                if norm_type == float("inf"):
+                    acc = tl.maximum(acc, partial)
+                elif norm_type == -float("inf"):
+                    acc = tl.minimum(acc, partial)
+                else:
+                    acc += partial
+
+        if norm_type == 2.0:
+            norm = tl.sqrt(acc)
+        elif (
+            norm_type == 0.0
+            or norm_type == 1.0
+            or norm_type == float("inf")
+            or norm_type == -float("inf")
+        ):
+            norm = acc
+        else:
+            norm = tl.exp((1.0 / norm_type) * tl.log(acc))
 
         # Only rows whose norm exceeds max_norm are rescaled; eps matches ATen (1e-7).
         if norm > max_norm:
             scale = max_norm / (norm + 1e-7)
-            tl.store(row_start + offset, x * scale, mask=mask)
+            # Reuse the first tile, so a single-tile row is loaded only once.
+            tl.store(first_ptr, x * scale, mask=mask)
+            if not SINGLE_BLOCK:
+                for start in range(BLOCK_SIZE, N, BLOCK_SIZE):
+                    offset = start + cols
+                    valid = offset < N
+                    ptr = row_start + offset * stride_1
+                    tile = tl.load(ptr, mask=valid, other=0.0).to(tl.float32)
+                    tl.store(ptr, tile * scale, mask=valid)
 
 
 def embedding_renorm_(weight, indices, max_norm, norm_type):
@@ -89,9 +136,7 @@ def embedding_renorm_(weight, indices, max_norm, norm_type):
 
     sorted_indices, _ = torch.sort(flat_indices)
 
-    # One program per index loads the whole embedding row, so the block must
-    # span N. Cap at 64K to stay within Triton's per-program element budget.
-    BLOCK_SIZE = min(triton.next_power_of_2(N), 65536)
+    BLOCK_SIZE = min(triton.next_power_of_2(N), 4096)
 
     grid = (num_idx,)
     with torch_device_fn.device(weight.device):
@@ -99,10 +144,13 @@ def embedding_renorm_(weight, indices, max_norm, norm_type):
             weight,
             sorted_indices,
             N,
+            weight.stride(0),
+            weight.stride(1),
             float(max_norm),
             float(norm_type),
             BLOCK_SIZE=BLOCK_SIZE,
-            num_warps=1,
+            SINGLE_BLOCK=N <= BLOCK_SIZE,
+            num_warps=1 if BLOCK_SIZE <= 1024 else 4,
         )
 
     return weight
