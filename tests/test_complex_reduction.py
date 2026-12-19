@@ -379,12 +379,12 @@ def test_metax_complex64_global_product(values):
     expected = torch.prod(x).cpu()
     with utils.scoped_reduction_registration("prod"):
         actual = torch.prod(x).cpu()
-    torch.testing.assert_close(
+    utils.gems_assert_close(
         torch.view_as_real(actual),
         torch.view_as_real(expected),
-        rtol=0,
-        atol=0,
+        torch.float32,
         equal_nan=True,
+        torch_tolerances=(0, 0),
     )
 
 
