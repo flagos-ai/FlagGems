@@ -127,7 +127,7 @@ def test_sparse_resize__dense_dims_grow(dtype):
 @pytest.mark.sparse_resize_
 def test_sparse_resize__dense_dims_grow_complex():
     """The values relay is byte-granular, so complex values are preserved."""
-    inp = torch.randn(4, 5, 6, dtype=torch.complex64, device=flag_gems.device)
+    inp = utils.randn(4, 5, 6, dtype=torch.complex64, device=flag_gems.device)
     inp = inp.to_sparse(1)
     keep = inp._values().numel()
 
