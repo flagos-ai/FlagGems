@@ -18,6 +18,7 @@ from .cudnn_batch_norm_backward import cudnn_batch_norm_backward
 from .embedding_bag_backward import _embedding_bag_backward
 from .kthvalue import kthvalue
 from .layernorm import layer_norm, native_layer_norm
+from .topk import topk
 
 __all__ = [
     "_embedding_bag_backward",
@@ -28,4 +29,5 @@ __all__ = [
     "layer_norm",
     "native_layer_norm",
     "sort_stable",
+    "topk",
 ]
