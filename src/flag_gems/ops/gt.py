@@ -19,58 +19,63 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic
-from flag_gems.utils.scalar_utils import wrap_scalar_to_dtype
+from flag_gems.utils.scalar_promotion import (
+    cast_operand,
+    comparison_dtype,
+    comparison_payload,
+    kernel_dtype,
+    pointwise_output,
+)
 
 logger = logging.getLogger(__name__)
 
 
-@pointwise_dynamic(promotion_methods=[(0, 1, "ALWAYS_BOOL")])
+@pointwise_dynamic(
+    is_tensor=[True, True, False],
+    dtypes=[None, None, tl.constexpr],
+    promotion_methods=[(0, 1, "ALWAYS_BOOL")],
+)
 @triton.jit
-def gt_func(x, y):
-    # Compare in a dtype that does not discard information: FP32 represents
-    # fp16/bf16 exactly, but it rounds integers above 2**24 (so distinct ids
-    # can compare in the wrong order) and truncates fp64 values.  Integer
-    # operands must therefore stay in an integer type, and fp64 must stay in
-    # fp64.  Mirrors eq_func in ops/eq.py.
-    if x.dtype.is_fp64() or y.dtype.is_fp64():
-        return x.to(tl.float64) > y.to(tl.float64)
-    elif x.dtype.is_floating() or y.dtype.is_floating():
-        return x.to(tl.float32) > y.to(tl.float32)
-    elif x.dtype.is_int_unsigned() or y.dtype.is_int_unsigned():
-        # Unsigned values above 2**63 flip sign when reinterpreted as int64,
-        # so an int64 compare orders them backwards; uint64 keeps the
-        # magnitude intact. Same for every unsigned width.
-        return x.to(tl.uint64) > y.to(tl.uint64)
-    else:
-        return x.to(tl.int64) > y.to(tl.int64)
+def gt_func(x, y, DTYPE: tl.constexpr):
+    return x.to(DTYPE) > y.to(DTYPE)
 
 
-@pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "ALWAYS_BOOL")])
+@pointwise_dynamic(
+    is_tensor=[True, False, False, False],
+    dtypes=[None, None, tl.constexpr, tl.constexpr],
+    promotion_methods=[(0, 1, "ALWAYS_BOOL")],
+)
 @triton.jit
-def gt_func_scalar(x, y):
-    # A floating-point scalar promotes the comparison to floating point (it
-    # must not be truncated to an integer), while an integer scalar keeps
-    # integer semantics so that large integer values stay exact.
-    # ATen rounds wrapped scalars to the floating tensor's precision first.
-    if x.dtype.is_fp16() or x.dtype.is_bf16():
-        y = y.to(x.dtype)
-    if y.dtype.is_floating() or x.dtype.is_floating():
-        if x.dtype.is_fp64() or y.dtype.is_fp64():
-            return x.to(tl.float64) > y.to(tl.float64)
-        return x.to(tl.float32) > y.to(tl.float32)
-    return x.to(tl.int64) > y.to(tl.int64)
+def gt_func_scalar(x, y, DTYPE: tl.constexpr, Y_BITS: tl.constexpr):
+    return x.to(DTYPE) > cast_operand(y, DTYPE, Y_BITS)
 
 
 def gt(A, B):
     logger.debug("GEMS GT")
-    if isinstance(B, torch.Tensor):
-        return gt_func(A, B)
-    return gt_scalar(A, B)
+    if not isinstance(B, torch.Tensor):
+        return gt_scalar(A, B)
+    dtype = comparison_dtype(A, B)
+    out = pointwise_output((A, B), torch.bool)
+    return gt_func(A, B, kernel_dtype(dtype), out0=out)
 
 
 def gt_scalar(A, B):
     logger.debug("GEMS GT_SCALAR")
-    return gt_func_scalar(A, wrap_scalar_to_dtype(B, A.dtype))
+    dtype = comparison_dtype(A, B)
+    out = pointwise_output((A,), torch.bool)
+    value, is_bits = comparison_payload(B, dtype)
+    return gt_func_scalar(A, value, kernel_dtype(dtype), is_bits, out0=out)
+
+
+def _gt_write(receiver, other, scalar):
+    dtype = comparison_dtype(receiver, other)
+    pointwise_output((receiver, other), torch.bool, receiver)
+    if scalar:
+        value, is_bits = comparison_payload(other, dtype)
+        return gt_func_scalar(
+            receiver, value, kernel_dtype(dtype), is_bits, out0=receiver
+        )
+    return gt_func(receiver, other, kernel_dtype(dtype), out0=receiver)
 
 
 def _is_fp8(t):
@@ -85,9 +90,9 @@ class _GtInplace(torch.autograd.Function):
         ctx.mark_dirty(receiver)
         if receiver.numel():
             if scalar:
-                gt_func_scalar(receiver, other, out0=receiver)
+                _gt_write(receiver, other, True)
             else:
-                gt_func(receiver, other, out0=receiver)
+                _gt_write(receiver, other, False)
         if not scalar:
             ctx.other_shape = other.shape
             ctx.other_dtype = other.dtype
@@ -128,9 +133,9 @@ def _gt_inplace(receiver, other, scalar):
 
     if receiver.numel():
         if scalar:
-            gt_func_scalar(receiver, other, out0=receiver)
+            _gt_write(receiver, other, True)
         else:
-            gt_func(receiver, other, out0=receiver)
+            _gt_write(receiver, other, False)
     torch.autograd.graph.increment_version(receiver)
     return receiver
 
@@ -146,4 +151,4 @@ def gt_scalar_(A, B):
     logger.debug("GEMS GT__SCALAR")
     if _is_fp8(A):
         raise NotImplementedError("gt_ is not implemented for fp8 inputs")
-    return _gt_inplace(A, wrap_scalar_to_dtype(B, A.dtype), True)
+    return _gt_inplace(A, B, True)

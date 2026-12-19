@@ -18,9 +18,11 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.fmod import _MUSA_FMOD_WIDE_SCALAR
 from flag_gems.ops.fmod import fmod_scalar_ as default_fmod_scalar_
 from flag_gems.ops.fmod import fmod_tensor_ as default_fmod_tensor_
 from flag_gems.utils import tl_extra_shim
+from flag_gems.utils.scalar_promotion import validate_inplace_cast
 
 logger = logging.getLogger(__name__)
 
@@ -39,16 +41,21 @@ def _fmod_scalar_kernel(
     MASKED: tl.constexpr,
     COMPUTE_F32: tl.constexpr,
     IS_INT: tl.constexpr,
+    ROUND_SCALAR: tl.constexpr,
 ):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
+    if COMPUTE_F32:
+        if ROUND_SCALAR:
+            b = b.to(x_ptr.type.element_ty)
+        b = b.to(tl.float32)
     if MASKED:
         mask = offs < n_elements
         x = tl.load(x_ptr + offs, mask=mask)
         if IS_INT:
             r = x % b
         elif COMPUTE_F32:
-            r = _fmod(x.to(tl.float32), b.to(tl.float32)).to(x.dtype)
+            r = _fmod(x.to(tl.float32), b).to(x.dtype)
         else:
             r = _fmod(x, b.to(x.dtype))
         tl.store(x_ptr + offs, r, mask=mask)
@@ -57,7 +64,7 @@ def _fmod_scalar_kernel(
         if IS_INT:
             r = x % b
         elif COMPUTE_F32:
-            r = _fmod(x.to(tl.float32), b.to(tl.float32)).to(x.dtype)
+            r = _fmod(x.to(tl.float32), b).to(x.dtype)
         else:
             r = _fmod(x, b.to(x.dtype))
         tl.store(x_ptr + offs, r)
@@ -183,6 +190,8 @@ def _pick_config(dtype, n):
 
 def fmod_scalar_(A, B):
     logger.debug("GEMS_MTHREADS FMOD_SCALAR_")
+    if not A.dtype.is_floating_point and not A.dtype.is_complex:
+        validate_inplace_cast(A, B, kind="DEFAULT")
     if _use_triton_kernel(A) and not isinstance(B, torch.Tensor):
         try:
             scalar = B if isinstance(B, (int, float)) else float(B)
@@ -211,6 +220,7 @@ def fmod_scalar_(A, B):
             MASKED=masked,
             COMPUTE_F32=compute_f32,
             IS_INT=is_int,
+            ROUND_SCALAR=compute_f32 and not _MUSA_FMOD_WIDE_SCALAR and n != 1,
             num_warps=nw,
         )
         return A
@@ -219,6 +229,8 @@ def fmod_scalar_(A, B):
 
 def fmod_tensor_(A, B):
     logger.debug("GEMS_MTHREADS FMOD_TENSOR_")
+    if not A.dtype.is_floating_point and not A.dtype.is_complex:
+        validate_inplace_cast(A, B, kind="DEFAULT")
     if _use_triton_kernel(A) and isinstance(B, torch.Tensor) and B.dtype == A.dtype:
         a_shape = A.shape
         n = A.numel()

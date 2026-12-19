@@ -16,23 +16,13 @@
 import logging
 
 import torch
-import triton
-import triton.language as tl
 
-from flag_gems.utils import pointwise_dynamic
+from flag_gems.ops.clamp import _clamp_impl
 from flag_gems.utils.type_utils import convert_scalar_to_dtype
 
 logger = logging.getLogger(__name__)
 
-
-@pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "DEFAULT")])
-@triton.jit
-def clamp_max_func(x, maxi):
-    return tl.minimum(maxi, x.to(tl.float32), propagate_nan=tl.PropagateNan.ALL)
-
-
-# Shared with clip/clamp (see flag_gems.utils.type_utils); kept as an alias
-# because the ascend backend imports _convert_scalar from this module.
+# The Ascend backend imports this compatibility name.
 _convert_scalar = convert_scalar_to_dtype
 
 
@@ -53,7 +43,7 @@ class ClampMaxFunction(torch.autograd.Function):
     def forward(ctx, A, max_value):
         ctx.save_for_backward(A)
         ctx.max_value = max_value
-        return clamp_max_func(A, _convert_scalar(max_value, A.dtype))
+        return _clamp_impl(A, maxi=max_value)
 
     @staticmethod
     def backward(ctx, grad_output):
@@ -72,9 +62,9 @@ def clamp_max(A, max_value):
     # the plain kernel path so inference does not pay for autograd bookkeeping.
     if torch.is_grad_enabled() and A.requires_grad:
         return ClampMaxFunction.apply(A, max_value)
-    return clamp_max_func(A, _convert_scalar(max_value, A.dtype))
+    return _clamp_impl(A, maxi=max_value)
 
 
 def clamp_max_(A, max_value):
     logger.debug("GEMS CLAMP_MAX_")
-    return clamp_max_func(A, _convert_scalar(max_value, A.dtype), out0=A)
+    return _clamp_impl(A, maxi=max_value, out=A)
