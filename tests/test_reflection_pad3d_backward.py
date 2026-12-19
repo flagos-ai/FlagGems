@@ -27,8 +27,8 @@ REFLECTION_PAD3D_SHAPES = [
     (2, 4, 8, 16, 32),
 ]
 
-# ATen order is (pad_left, pad_right, pad_top, pad_bottom, pad_front, pad_back).
-# Padding values must be strictly less than corresponding dimension size.
+# The padding is in ATen order (pad_left, pad_right, top, bottom, front, back) and
+# must be strictly less than the corresponding input dimension.
 REFLECTION_PAD3D_PADDINGS = [
     (1, 1, 1, 1, 1, 1),
     (2, 2, 2, 2, 2, 2),
@@ -36,9 +36,16 @@ REFLECTION_PAD3D_PADDINGS = [
     (0, 0, 0, 0, 0, 0),
 ]
 
-# A padding whose axes differ: read in another order it moves the gradient or
-# rejects the call on the gradient shape.
-REFLECTION_PAD3D_AXES_DIFFER = [(1, 2, 0, 0, 2, 1), (0, 0, 1, 1, 2, 2)]
+
+def _padded_shape(shape, padding):
+    # (N, C, D, H, W) with the padding in ATen order.
+    return (
+        shape[0],
+        shape[1],
+        shape[2] + padding[4] + padding[5],
+        shape[3] + padding[2] + padding[3],
+        shape[4] + padding[0] + padding[1],
+    )
 
 
 @pytest.mark.reflection_pad3d_backward
@@ -46,21 +53,14 @@ REFLECTION_PAD3D_AXES_DIFFER = [(1, 2, 0, 0, 2, 1), (0, 0, 1, 1, 2, 2)]
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("padding", REFLECTION_PAD3D_PADDINGS)
 def test_reflection_pad3d_backward(shape, dtype, padding):
-    # Create input tensor on GPU
     x = torch.randn(shape, dtype=dtype, device=flag_gems.device)
 
-    # Compute padded shape: (N, C, D, H, W) with padding in ATen order
-    padded_shape = (
-        shape[0],  # N
-        shape[1],  # C
-        shape[2] + padding[4] + padding[5],  # D + pad_front + pad_back
-        shape[3] + padding[2] + padding[3],  # H + pad_top + pad_bottom
-        shape[4] + padding[0] + padding[1],  # W + pad_left + pad_right
-    )
+    # The padded shape in ATen order:
+    # (N, C, D + pad_front + pad_back, H + pad_top + pad_bottom, W + pad_left + pad_right)
+    padded_shape = _padded_shape(shape, padding)
 
-    # A gradient that varies per position: each reflected position must land on
-    # its own input element.
-    grad_output = torch.randn(padded_shape, dtype=dtype, device=flag_gems.device)
+    # A gradient of ones: every reflected position adds one to its input element.
+    grad_output = torch.ones(padded_shape, dtype=dtype, device=flag_gems.device)
 
     # Reference backward
     ref_x = utils.to_reference(x)
@@ -73,20 +73,26 @@ def test_reflection_pad3d_backward(shape, dtype, padding):
     utils.gems_assert_close(res_out, ref_out, dtype)
 
 
+# A padding whose axes differ: read in another order it moves the gradient to
+# the wrong planes or rejects the call on the gradient shape.
+REFLECTION_PAD3D_AXES_DIFFER = [(1, 2, 0, 0, 2, 1), (0, 0, 1, 1, 2, 2)]
+
+
+def _gradient(shape, dtype):
+    # A gradient that varies per position: each reflected position must land on
+    # its own input element. Small integers keep every sum exact in the half
+    # types, where the kernel rounds each add.
+    grad = torch.randint(-4, 5, shape)
+    return grad.to(device=flag_gems.device, dtype=dtype)
+
+
 @pytest.mark.reflection_pad3d_backward
 @pytest.mark.parametrize("shape", [(1, 1, 4, 3, 5), (2, 3, 8, 8, 8)])
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("padding", REFLECTION_PAD3D_AXES_DIFFER)
 def test_reflection_pad3d_backward_axes_differ(shape, dtype, padding):
     x = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    padded_shape = (
-        shape[0],
-        shape[1],
-        shape[2] + padding[4] + padding[5],
-        shape[3] + padding[2] + padding[3],
-        shape[4] + padding[0] + padding[1],
-    )
-    grad_output = torch.randn(padded_shape, dtype=dtype, device=flag_gems.device)
+    grad_output = _gradient(_padded_shape(shape, padding), dtype)
 
     ref_out = torch.ops.aten.reflection_pad3d_backward(
         utils.to_reference(grad_output), utils.to_reference(x), padding
