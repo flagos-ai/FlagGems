@@ -3244,7 +3244,18 @@ _FULL_CONFIG = (
     ("var", var),
     ("var.correction", var_correction),
     ("var.dim", var_dim),
-    ("var_mean.correction", var_mean),
+    # var_mean is CompositeImplicitAutograd in ATen, so a device-key override
+    # alone replaces the composite kernel and there is no Autograd kernel left
+    # to differentiate. The fallthrough hands the differentiable path to
+    # VarMeanFunction, whose backward calls flag_gems.ops.var_mean_backward
+    # (cf. the ``clone`` / ``adaptive_avg_pool3d`` entries). It is registered on
+    # the backend-specific Autograd key so CPU tensors keep ATen's own formula.
+    (
+        "var_mean.correction",
+        var_mean,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("vdot", vdot),
     ("view_as_complex_copy", view_as_complex_copy),
     ("view_as_real_copy", view_as_real_copy),
