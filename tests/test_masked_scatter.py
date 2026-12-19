@@ -14,6 +14,7 @@
 
 import random
 import time
+from contextlib import contextmanager
 
 import pytest
 import torch
@@ -32,6 +33,18 @@ else:
 
 # Make sure every thread has same seed.
 random.seed(time.time() // 100)
+
+
+@contextmanager
+def _registered_dispatch(*ops):
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=lib, include=list(ops))
+        yield
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
 
 
 @pytest.mark.masked_scatter
@@ -112,3 +125,54 @@ def test_accuracy_masked_scatter_empty_(shape, mask_shape):
     flag_gems.masked_scatter_(inp, mask, src)
 
     utils.gems_assert_equal(inp, ref_inp)
+
+
+@pytest.mark.masked_scatter
+def test_masked_scatter_broadcasts_input():
+    inp = torch.tensor([[1.0, 2.0, 3.0]])
+    mask = torch.tensor([[True, False, True], [False, True, False]])
+    src = torch.tensor([7.0, 8.0, 9.0])
+    expected = inp.masked_scatter(mask, src)
+    actual = flag_gems.masked_scatter(
+        inp.to(flag_gems.device), mask.to(flag_gems.device), src.to(flag_gems.device)
+    )
+    torch.testing.assert_close(actual.cpu(), expected)
+
+
+@pytest.mark.masked_scatter_
+@pytest.mark.parametrize("n", [3, 4103])
+def test_masked_scatter_strided_inplace(n):
+    initial = torch.arange(2 * n, dtype=torch.float32)
+    mask = torch.arange(n) % 2 == 0
+    source = torch.arange(n, dtype=torch.float32)
+    expected = initial.clone()
+    expected[::2].masked_scatter_(mask, source)
+    base = initial.to(flag_gems.device)
+    view = base[::2]
+    result = flag_gems.masked_scatter_(
+        view, mask.to(flag_gems.device), source.to(flag_gems.device)
+    )
+    assert result is view
+    torch.testing.assert_close(base.cpu(), expected)
+
+
+@pytest.mark.masked_scatter
+@pytest.mark.parametrize("size", [1, 4095, 4096, 4097, 4103])
+@pytest.mark.parametrize("all_false", [False, True])
+def test_masked_scatter_boolean_tail_public(size, all_false):
+    inp = torch.arange(size, dtype=torch.float32)
+    mask = (
+        torch.zeros(size, dtype=torch.bool)
+        if all_false
+        else torch.arange(size) % 3 == 0
+    )
+    source = torch.arange(size, dtype=torch.float32) + 100
+    expected = torch.ops.aten.masked_scatter.default(inp, mask, source)
+    with _registered_dispatch("masked_scatter"):
+        assert "masked_scatter" in flag_gems.current_work_registrar.get_all_keys()
+        actual = torch.ops.aten.masked_scatter.default(
+            inp.to(flag_gems.device),
+            mask.to(flag_gems.device),
+            source.to(flag_gems.device),
+        )
+    torch.testing.assert_close(actual.cpu(), expected)

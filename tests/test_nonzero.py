@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 import random
 import time
 
@@ -52,3 +53,36 @@ def test_nonzero(shape, dtype):
     res_out = flag_gems.nonzero(inp)
 
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.nonzero
+@pytest.mark.parametrize(
+    "kind", ["empty", "zero_scalar", "scalar", "strided", "nan", "complex"]
+)
+def test_nonzero_exact_storage_and_tuple_axes(kind):
+    cpu = {
+        "empty": torch.empty(0, 3),
+        "zero_scalar": torch.tensor(0),
+        "scalar": torch.tensor(2),
+        "strided": torch.tensor([[0, 2], [128, 0]]).T,
+        "nan": torch.tensor([float("nan"), 0.0, 2.0, -0.0]),
+        "complex": torch.tensor([2j, 0j, 1 + 0j]),
+    }[kind]
+    inp = cpu.to(flag_gems.device)
+    actual = flag_gems.nonzero(inp)
+    torch.testing.assert_close(actual.cpu(), torch.nonzero(cpu))
+    assert actual.untyped_storage().nbytes() == actual.numel() * actual.element_size()
+    values = flag_gems.nonzero(inp, as_tuple=True)
+    torch.testing.assert_close(
+        tuple(v.cpu() for v in values), torch.nonzero(cpu, as_tuple=True)
+    )
+
+
+@pytest.mark.nonzero
+@pytest.mark.parametrize("shape", [(3, 7), (0, 7)])
+def test_nonzero_uses_aten_output_strides(shape):
+    x = torch.arange(math.prod(shape), dtype=torch.int64).reshape(shape)
+    expected = torch.nonzero(x)
+    actual = flag_gems.nonzero(x.to(flag_gems.device))
+    assert actual.stride() == expected.stride()
+    torch.testing.assert_close(actual.cpu(), expected)
