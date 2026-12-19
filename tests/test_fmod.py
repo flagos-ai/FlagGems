@@ -305,11 +305,13 @@ def test_mthreads_fmod_scalar_precision(dtype, divisor, shape):
 
     expected = torch.fmod(values, divisor)
     actual = flag_gems.fmod_scalar(values, divisor)
-    gems_assert_close(actual, expected, expected.dtype, rtol=0, atol=0)
+    assert actual.device == expected.device
+    gems_assert_close(actual, to_reference(expected), expected.dtype, rtol=0, atol=0)
 
     expected = values.clone()
     actual = values.clone()
     expected.fmod_(divisor)
     ret = flag_gems.fmod_scalar_(actual, divisor)
     assert ret is actual
-    gems_assert_close(actual, expected, expected.dtype, rtol=0, atol=0)
+    assert actual.device == expected.device
+    gems_assert_close(actual, to_reference(expected), expected.dtype, rtol=0, atol=0)
