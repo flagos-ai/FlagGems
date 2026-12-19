@@ -35,9 +35,13 @@ inputs go through a stride-decomposing gather kernel that walks the logical
 index space and honours both input and output strides.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _I64 = torch.int64
 _I32 = torch.int32
@@ -243,6 +247,7 @@ def _strided(x, out):
 
 
 def detach_copy(self, out=None):
+    logger.debug("GEMS_KUNLUNXIN DETACH_COPY")
     x = self
     if out is None:
         out = torch.empty_like(x, memory_format=torch.contiguous_format)

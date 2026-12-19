@@ -41,14 +41,14 @@ def _make_solve_ex_inputs(shape, k, dtype, device, left=True):
     n = shape[-1]
     cpu_fixture = flag_gems.vendor_name == "thead" and dtype.is_complex
     fixture_device = "cpu" if cpu_fixture else device
-    A = torch.randn(*shape, dtype=dtype, device=fixture_device)
+    A = utils.randn(*shape, dtype=dtype, device=fixture_device)
     eye = torch.eye(n, dtype=dtype, device=fixture_device)
     batch_dims = [1] * (A.ndim - 2)
     if batch_dims:
         eye = eye.view(*batch_dims, n, n)
     A = A @ A.mH + eye * n
     B_shape = shape[:-1] + (k,) if left else shape[:-2] + (k, n)
-    B = torch.randn(*B_shape, dtype=dtype, device=fixture_device)
+    B = utils.randn(*B_shape, dtype=dtype, device=fixture_device)
     if cpu_fixture:
         A, B = A.to(device), B.to(device)
     return A, B
@@ -208,7 +208,7 @@ def test__linalg_solve_ex_vector_rhs(batch_shape, n, dtype):
     """A vector B (one dim fewer than A, matching A.shape[:-1]) stays a vector."""
     shape_A = batch_shape + (n, n)
     A, _ = _make_solve_ex_inputs(shape_A, 1, dtype, flag_gems.device)
-    B = torch.randn(*(batch_shape + (n,)), dtype=dtype, device=flag_gems.device)
+    B = utils.randn(*(batch_shape + (n,)), dtype=dtype, device=flag_gems.device)
 
     ref_A = _private_reference_input(A)
     ref_B = _private_reference_input(B)
@@ -234,7 +234,7 @@ def test__linalg_solve_ex_broadcast_batches(a_batch, b_batch, dtype):
     """result broadcasts over A and B, while LU/pivots/info keep A's batch."""
     n, k = 4, 2
     A, _ = _make_solve_ex_inputs(a_batch + (n, n), k, dtype, flag_gems.device)
-    B = torch.randn(*(b_batch + (n, k)), dtype=dtype, device=flag_gems.device)
+    B = utils.randn(*(b_batch + (n, k)), dtype=dtype, device=flag_gems.device)
 
     ref_A = _private_reference_input(A)
     ref_B = _private_reference_input(B)
@@ -254,7 +254,7 @@ def test__linalg_solve_ex_row_pivoting(n, dtype):
     """A matrix whose first pivot is not on the diagonal exercises the swaps."""
     A = torch.eye(n, dtype=dtype, device=flag_gems.device).flip(0) * 3.0
     A = A + torch.eye(n, dtype=dtype, device=flag_gems.device) * 0.5
-    B = torch.randn(n, 2, dtype=dtype, device=flag_gems.device)
+    B = utils.randn(n, 2, dtype=dtype, device=flag_gems.device)
 
     ref_A = _private_reference_input(A)
     ref_B = _private_reference_input(B)
@@ -275,7 +275,7 @@ def test__linalg_solve_ex_singular(check_errors, dtype):
     n = 4
     A = torch.eye(n, dtype=dtype, device=flag_gems.device)
     A[2, 2] = 0.0
-    B = torch.randn(n, 2, dtype=dtype, device=flag_gems.device)
+    B = utils.randn(n, 2, dtype=dtype, device=flag_gems.device)
 
     ref_A = _private_reference_input(A)
     ref_B = _private_reference_input(B)
@@ -326,7 +326,7 @@ def test__linalg_solve_ex_non_contiguous(dtype):
     n, k = 6, 3
     base, _ = _make_solve_ex_inputs((n, n), k, dtype, flag_gems.device)
     A = base.mT
-    B = torch.randn(n, 2 * k, dtype=dtype, device=flag_gems.device)[:, ::2]
+    B = utils.randn(n, 2 * k, dtype=dtype, device=flag_gems.device)[:, ::2]
     assert not A.is_contiguous() and not B.is_contiguous()
 
     ref_A = _private_reference_input(A)
@@ -340,8 +340,8 @@ def test__linalg_solve_ex_non_contiguous(dtype):
 @pytest.mark.underscore_linalg_solve_ex
 def test__linalg_solve_ex_dtype_mismatch():
     """A and B must agree on dtype, as ATen requires."""
-    A = torch.randn(4, 4, dtype=torch.float32, device=flag_gems.device)
-    B = torch.randn(4, 2, dtype=torch.float64, device=flag_gems.device)
+    A = utils.randn(4, 4, dtype=torch.float32, device=flag_gems.device)
+    B = utils.randn(4, 2, dtype=torch.float64, device=flag_gems.device)
 
     with pytest.raises(RuntimeError, match="same dtype"):
         flag_gems._linalg_solve_ex(A, B)

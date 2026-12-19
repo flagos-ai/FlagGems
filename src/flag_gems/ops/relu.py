@@ -35,12 +35,12 @@ def relu_backward(x, dy):
 
 
 def relu(self):
-    logger.debug("GEMS RELU_FORWARD")
+    logger.debug("GEMS RELU")
     output = relu_forward(self)
     return output
 
 
 def relu_(A):
-    logger.debug("GEMS RELU__FORWARD")
+    logger.debug("GEMS RELU_")
     out = relu_forward(A, out0=A)
     return out

@@ -704,7 +704,7 @@ def test_quantize_per_channel_zero_point_error_matches_native():
     fp = torch.tensor(
         [0.0, 300.0, 2.0, 3.0], dtype=torch.float32, device=flag_gems.device
     )
-    with pytest.raises(RuntimeError, match="float_qparams_cuda"):
+    with pytest.raises(RuntimeError, match=f"float_qparams_{flag_gems.device}"):
         flag_gems.quantize_per_channel(input, scales, fp, 0, torch.quint8)
 
     # a try/except around the call recovers, like native
@@ -712,7 +712,7 @@ def test_quantize_per_channel_zero_point_error_matches_native():
         flag_gems.quantize_per_channel(input, scales, fp, 0, torch.quint8)
     except RuntimeError:
         pass
-    torch.cuda.synchronize()  # context intact
+    flag_gems.runtime.torch_device_fn.synchronize()  # context intact
 
 
 @pytest.mark.skipif(

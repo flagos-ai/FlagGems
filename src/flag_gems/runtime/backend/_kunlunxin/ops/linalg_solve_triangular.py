@@ -172,6 +172,71 @@ def _trsm_update_xpu_kernel(
 
 @libentry()
 @triton.jit
+def _trsm_diag_reg_kernel(
+    A_ptr,
+    B_ptr,
+    N,
+    K,
+    R0,
+    rsa,
+    csb,
+    BS: tl.constexpr,
+    KS: tl.constexpr,
+    UPPER: tl.constexpr,
+    UNIT: tl.constexpr,
+):
+    """Solve one BS x BS diagonal block of the RHS in registers.
+
+    The block rows are held in a transposed ``[KS, BS]`` register tile, so the
+    reduction over the already-solved block columns is a minor-axis (``axis=1``)
+    reduction -- the only 2D reduction TritonXPU legalises.  Rows are solved in
+    dependency order (top-down for lower, bottom-up for upper); each step only
+    touches one tile column and each lane reads back exactly the column slice it
+    owns, so no CTA barrier is needed.
+
+    The previous formulation walked every (row, solved-column) pair with a
+    dynamic loop, one global scalar A load plus one global B load per pair,
+    measured at ~1.3 us per pair and 96% of the whole solve.  Here each row is a
+    single contiguous A row load plus one register reduction over BS lanes.
+    """
+    pid = tl.program_id(0)
+    ns = tl.cdiv(K, KS)
+    sidx = pid % ns
+    bidx = pid // ns
+    abase = bidx * N * rsa
+    bbase = bidx * N * csb
+    col = sidx * KS + tl.arange(0, KS)
+    cm = col < K
+    rows = tl.arange(0, BS)
+    xt = tl.load(
+        B_ptr + bbase + (R0 + rows)[None, :] * csb + col[:, None],
+        mask=cm[:, None],
+        other=0.0,
+    )
+    for i in tl.static_range(BS):
+        r = BS - 1 - i if UPPER else i
+        ar = tl.load(A_ptr + abase + (R0 + r) * rsa + R0 + rows)
+        if UNIT:
+            dinv = 1.0
+        else:
+            d = tl.load(A_ptr + abase + (R0 + r) * rsa + (R0 + r))
+            dinv = 1.0 / d
+        if UPPER:
+            w = tl.where(rows > r, -ar * dinv, 0.0)
+        else:
+            w = tl.where(rows < r, -ar * dinv, 0.0)
+        w = tl.where(rows == r, dinv, w)
+        newv = tl.sum(xt * w[None, :], axis=1)
+        xt = tl.where(rows[None, :] == r, newv[:, None], xt)
+    tl.store(
+        B_ptr + bbase + (R0 + rows)[None, :] * csb + col[:, None],
+        xt,
+        mask=cm[:, None],
+    )
+
+
+@libentry()
+@triton.jit
 def _trsm_diag_xpu_kernel(
     A_ptr,
     B_ptr,
@@ -677,7 +742,7 @@ def _solve_tri(A, B, unitriangular, upper):
             Bp = torch.zeros((batch, n, kpad), dtype=A.dtype, device=A.device)
             if not tle_copy(B_view, Bp[:, :, :k]):
                 torch.ops.aten._copy_from(B_view, Bp[:, :, :k], False)
-        if n % 16 == 0 and n >= 64:
+        if n % 16 == 0 and n >= 16:
             bs = 16
             nb = n // bs
             for j in range(nb):
@@ -697,17 +762,17 @@ def _solve_tri(A, B, unitriangular, upper):
                         PAD=False,
                         num_warps=8,
                     )
-                _trsm_diag_xpu_kernel[(batch * nslices,)](
+                r0 = j * bs if not upper else n - (j + 1) * bs
+                _trsm_diag_reg_kernel[(batch * nslices,)](
                     A_view,
                     Bp,
                     n,
                     kpad,
-                    j * bs,
+                    r0,
                     rsa,
                     kpad,
+                    BS=bs,
                     KS=KS_SLICE,
-                    NS=nslices,
-                    BR=bs,
                     UPPER=bool(upper),
                     UNIT=bool(unitriangular),
                     num_warps=4,
