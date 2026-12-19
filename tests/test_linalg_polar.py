@@ -37,11 +37,9 @@ ATOL = 1e-2
 
 
 def _reference_linalg_polar(inp):
-    # kunlunxin: the on-device reference (``torch.linalg.svd``) is unreliable
-    # without ``--ref cpu`` — CI runs without it and the device svd hung with a
-    # NOC idle timeout — so the oracle is computed on CPU and handed back on
-    # the input device.  Mirrors test_lstm_cell.py's ``_reference_safe``.
-    if IS_KUNLUNXIN:
+    # Keep the SVD reference on CPU for backends without a reliable device
+    # implementation. Ascend runs the operator itself entirely on the NPU.
+    if IS_KUNLUNXIN or flag_gems.vendor_name == "ascend":
         dev = inp.device
         inp = inp.detach().cpu()
         svd_U, singular_values, Vh = torch.linalg.svd(inp, full_matrices=False)
@@ -54,7 +52,7 @@ def _reference_linalg_polar(inp):
     return polar_U, 0.5 * (polar_H + polar_H.mH)
 
 
-if hasattr(torch.ops.aten, "linalg_polar"):
+if flag_gems.vendor_name != "ascend" and hasattr(torch.ops.aten, "linalg_polar"):
     TORCH_LINALG_POLAR = torch.ops.aten.linalg_polar.default
 else:
     TORCH_LINALG_POLAR = _reference_linalg_polar
