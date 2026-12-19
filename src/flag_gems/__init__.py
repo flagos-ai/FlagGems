@@ -3238,6 +3238,15 @@ _FULL_CONFIG = (
     ("upsample_trilinear3d", upsample_trilinear3d),
     ("upsample_trilinear3d_backward", upsample_trilinear3d_backward),
     ("value_selecting_reduction_backward", value_selecting_reduction_backward),
+    # Autograd-key override: ``aten::values`` on a sparse COO tensor is a
+    # differentiable view whose ATen backward is the C++ ``ValuesBackward0``.
+    # ``values_coo`` replaces it and routes the VJP to
+    # ``flag_gems.values_backward``. The key must be Autograd (not the device
+    # key): ``ADInplaceOrView`` runs first and would reject an output that
+    # already carries autograd metadata. There is deliberately no
+    # "values_backward" entry: ATen has no ``aten::values_backward`` schema, so
+    # the backward kernel is reached only through ``_ValuesFunction.backward``.
+    ("values", values_coo, None, (AUTOGRAD_BACKEND_DISPATCH_KEY,)),
     ("values_copy", values_copy, None, (AUTOGRAD_DISPATCH_KEY,)),
     ("values_copy.out", values_copy_out, None, (AUTOGRAD_DISPATCH_KEY,)),
     ("vander", vander),
@@ -3312,6 +3321,21 @@ for _alias, _target in (
         FULL_CONFIG_BY_FUNC.setdefault(_alias, []).extend(FULL_CONFIG_BY_FUNC[_target])
 
 
+def _capture_values_native_kernel():
+    """Snapshot the native Autograd kernel of ``aten::values`` before override.
+
+    ``flag_gems.values_coo`` is registered at the backend-specific Autograd key
+    of ``aten::values`` (``AutogradCUDA`` on NVIDIA).  That key is shared by
+    every CUDA sparse layout, so a non-COO input reaches our override too; the
+    override delegates those back to the *native* kernel to keep their autograd
+    node.  The handle has to be taken before our registration replaces it, and
+    this runs at the top of ``enable``/``only_enable`` for exactly that reason.
+    """
+    from flag_gems.ops.values_coo import capture_native_values_kernel
+
+    capture_native_values_kernel(AUTOGRAD_BACKEND_DISPATCH_KEY)
+
+
 def enable(
     lib=aten_lib,
     unused=None,
@@ -3341,6 +3365,7 @@ def enable(
     """
     global current_work_registrar
     exclude_ops = resolve_user_setting(unused, "exclude")
+    _capture_values_native_kernel()
     current_work_registrar = registrar(
         _FULL_CONFIG,
         user_include_ops=[],
@@ -3395,6 +3420,7 @@ def only_enable(
         return
 
     global current_work_registrar
+    _capture_values_native_kernel()
     current_work_registrar = registrar(
         _FULL_CONFIG,
         user_include_ops=include_ops,

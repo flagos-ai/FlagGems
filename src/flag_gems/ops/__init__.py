@@ -1954,6 +1954,8 @@ from flag_gems.ops.value_selecting_reduction_backward import (
     value_selecting_reduction_backward,
 )
 from flag_gems.ops.values import _values as values
+from flag_gems.ops.values_backward import values_backward
+from flag_gems.ops.values_coo import values_coo
 from flag_gems.ops.values_copy import values_copy, values_copy_out
 from flag_gems.ops.vander import vander
 from flag_gems.ops.var import var, var_correction, var_dim
@@ -3858,6 +3860,8 @@ __all__ = [
     "upsample_trilinear3d_backward",
     "value_selecting_reduction_backward",
     "values",
+    "values_backward",
+    "values_coo",
     "values_copy",
     "values_copy_out",
     "vander",
