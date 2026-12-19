@@ -57,8 +57,12 @@ def test_addbmm_inplace_beta_zero_ignores_bias(dtype):
     mat2 = torch.randn((batch, K, N), dtype=dtype, device=flag_gems.device)
     inp = torch.full((M, N), float("nan"), dtype=dtype, device=flag_gems.device)
 
-    ref_out = utils.to_reference(inp, True).addbmm_(
-        utils.to_reference(mat1, True), utils.to_reference(mat2, True), beta=0
+    # The reference is out of place: to_reference may hand back the input itself.
+    ref_out = torch.addbmm(
+        utils.to_reference(inp, True),
+        utils.to_reference(mat1, True),
+        utils.to_reference(mat2, True),
+        beta=0,
     )
     result = flag_gems.addbmm_(inp, mat1, mat2, beta=0)
 

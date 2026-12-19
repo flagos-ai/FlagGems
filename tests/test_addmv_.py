@@ -65,8 +65,12 @@ def test_addmv_inplace_beta_zero_ignores_bias(dtype):
     vec = torch.randn((N,), dtype=dtype, device=flag_gems.device)
     inp = torch.full((M,), float("nan"), dtype=dtype, device=flag_gems.device)
 
-    ref_out = utils.to_reference(inp, True).addmv_(
-        utils.to_reference(mat, True), utils.to_reference(vec, True), beta=0
+    # The reference is out of place: to_reference may hand back the input itself.
+    ref_out = torch.addmv(
+        utils.to_reference(inp, True),
+        utils.to_reference(mat, True),
+        utils.to_reference(vec, True),
+        beta=0,
     )
     result = flag_gems.addmv_(inp, mat, vec, beta=0)
 

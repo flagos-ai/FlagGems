@@ -73,8 +73,12 @@ def test_baddbmm_inplace_beta_zero_ignores_bias(dtype):
     mat2 = torch.randn((batch, K, N), dtype=dtype, device=flag_gems.device)
     inp = torch.full((batch, M, N), float("nan"), dtype=dtype, device=flag_gems.device)
 
-    ref_out = to_reference(inp, True).baddbmm_(
-        to_reference(mat1, True), to_reference(mat2, True), beta=0
+    # The reference is out of place: to_reference may hand back the input itself.
+    ref_out = torch.baddbmm(
+        to_reference(inp, True),
+        to_reference(mat1, True),
+        to_reference(mat2, True),
+        beta=0,
     )
     res_out = flag_gems.baddbmm_(inp, mat1, mat2, beta=0)
 

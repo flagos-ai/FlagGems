@@ -55,8 +55,12 @@ def test_addr_inplace_beta_zero_ignores_bias(dtype):
     vec1 = torch.randn((M,), dtype=dtype, device=flag_gems.device)
     vec2 = torch.randn((N,), dtype=dtype, device=flag_gems.device)
 
-    ref_out = utils.to_reference(input_tensor, True).addr_(
-        utils.to_reference(vec1, True), utils.to_reference(vec2, True), beta=0
+    # The reference is out of place: to_reference may hand back the input itself.
+    ref_out = torch.addr(
+        utils.to_reference(input_tensor, True),
+        utils.to_reference(vec1, True),
+        utils.to_reference(vec2, True),
+        beta=0,
     )
     res_out = flag_gems.addr_(input_tensor, vec1, vec2, beta=0)
 
