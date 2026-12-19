@@ -84,3 +84,76 @@ def test_chunk_cat_multiple_tensors(dtype):
     res_out = flag_gems._chunk_cat([inp1, inp2], dim=0, num_chunks=num_chunks)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.chunk_cat
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "shape, dim, num_chunks",
+    # ATen folds the dimensions after `dim` into the last output dimension and zero
+    # pads the last chunk up to the chunk size.
+    [
+        ((2, 5, 3), 1, 2),
+        ((2, 3, 4, 5), 2, 3),
+        ((2, 3, 4, 5), -1, 3),
+        ((2, 3, 4, 5), -2, 8),
+    ],
+)
+def test_chunk_cat_trailing_dims(shape, dim, num_chunks, dtype):
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+
+    ref_out = torch.ops.aten._chunk_cat(
+        [utils.to_reference(inp)], dim=dim, num_chunks=num_chunks
+    )
+    res_out = flag_gems._chunk_cat([inp], dim=dim, num_chunks=num_chunks)
+
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.chunk_cat
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize(
+    "shapes, dim, num_chunks",
+    # In every chunk the tensors lie side by side along the last dimension.
+    [
+        ([(4, 6), (4, 6)], 1, 3),
+        ([(2, 5, 3)] * 3, 1, 2),
+        ([(2, 3, 4, 5)] * 2, 2, 4),
+        ([(4, 6), (4, 8)], 1, 2),
+    ],
+)
+def test_chunk_cat_several_tensors(shapes, dim, num_chunks, dtype):
+    inputs = [
+        torch.randn(shape, dtype=dtype, device=flag_gems.device) for shape in shapes
+    ]
+
+    ref_out = torch.ops.aten._chunk_cat(
+        [utils.to_reference(inp) for inp in inputs], dim=dim, num_chunks=num_chunks
+    )
+    res_out = flag_gems._chunk_cat(inputs, dim=dim, num_chunks=num_chunks)
+
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.chunk_cat
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("dim, num_chunks", [(0, 2), (1, 2)])
+def test_chunk_cat_non_contiguous(dim, num_chunks, dtype):
+    inp = torch.randn((4, 3), dtype=dtype, device=flag_gems.device).t()
+
+    ref_out = torch.ops.aten._chunk_cat(
+        [utils.to_reference(inp)], dim=dim, num_chunks=num_chunks
+    )
+    res_out = flag_gems._chunk_cat([inp], dim=dim, num_chunks=num_chunks)
+
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.chunk_cat
+def test_chunk_cat_rejects_empty_tensor():
+    inp = torch.empty((0, 3), device=flag_gems.device)
+
+    with pytest.raises(Exception, match="non-empty"):
+        torch.ops.aten._chunk_cat([utils.to_reference(inp)], dim=0, num_chunks=2)
+    with pytest.raises(Exception, match="non-empty"):
+        flag_gems._chunk_cat([inp], dim=0, num_chunks=2)

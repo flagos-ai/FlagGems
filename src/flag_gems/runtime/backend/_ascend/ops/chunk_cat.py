@@ -73,6 +73,8 @@ def chunk_cat(tensors, dim, num_chunks):
         raise RuntimeError("_chunk_cat expects at least one tensor")
     if num_chunks <= 0:
         raise RuntimeError("_chunk_cat expects num_chunks > 0")
+    if any(tensor.numel() == 0 for tensor in tensors):
+        raise RuntimeError("_chunk_cat expects non-empty tensor")
 
     first = tensors[0]
     ndim = first.dim()
