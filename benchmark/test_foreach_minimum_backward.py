@@ -26,7 +26,7 @@ from typing import Generator
 import pytest
 import torch
 
-from flag_gems.ops.foreach_minimum_backward import foreach_minimum_backward
+import flag_gems
 
 from . import base, consts
 
@@ -77,7 +77,7 @@ class ForeachMinimumBackwardBenchmark(base.Benchmark):
             return _aten_reference(grads, selfs, scalar, scalars)
 
         def gems():
-            return foreach_minimum_backward(
+            return flag_gems.foreach_minimum_backward(
                 grads, selfs, scalar=scalar, scalars=scalars
             )
 

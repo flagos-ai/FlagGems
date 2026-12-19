@@ -32,10 +32,6 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.foreach_minimum_backward import (
-    ForeachMinimumFunction,
-    foreach_minimum_backward,
-)
 
 from . import accuracy_utils as utils
 
@@ -96,7 +92,7 @@ def test_foreach_minimum_backward_scalar(dtype, scalar):
     grad_output = [torch.randn_like(t) for t in self_t]
 
     ref_grads = _aten_grads(grad_output, self_t, scalar, None)
-    res_grads = foreach_minimum_backward(grad_output, self_t, scalar=scalar)
+    res_grads = flag_gems.foreach_minimum_backward(grad_output, self_t, scalar=scalar)
     _assert_lists_equal(res_grads, ref_grads)
 
 
@@ -114,7 +110,7 @@ def test_foreach_minimum_backward_scalar_list(dtype, scalar):
     scalars = [scalar + i for i in range(len(self_t))]
 
     ref_grads = _aten_grads(grad_output, self_t, None, scalars)
-    res_grads = foreach_minimum_backward(grad_output, self_t, scalars=scalars)
+    res_grads = flag_gems.foreach_minimum_backward(grad_output, self_t, scalars=scalars)
     _assert_lists_equal(res_grads, ref_grads)
 
 
@@ -130,7 +126,7 @@ def test_foreach_minimum_backward_three_region(dtype):
     ]
     grad_output = [torch.ones_like(t) for t in self_t]
 
-    res = foreach_minimum_backward(grad_output, self_t, scalar=s)[0]
+    res = flag_gems.foreach_minimum_backward(grad_output, self_t, scalar=s)[0]
     expected = utils.to_reference(
         torch.tensor([1.0, 1.0, 0.5, 0.0, 1.0, 0.5], dtype=dtype)
     )
@@ -165,7 +161,7 @@ def test_foreach_minimum_backward_tie_rounding(dtype):
     grad_output = [torch.ones_like(t) for t in self_t]
 
     ref_grads = _aten_grads(grad_output, self_t, s, None)
-    res_grads = foreach_minimum_backward(grad_output, self_t, scalar=s)
+    res_grads = flag_gems.foreach_minimum_backward(grad_output, self_t, scalar=s)
     _assert_lists_equal(res_grads, ref_grads)
     # The first element must actually be a tie, or the test proves nothing.
     assert res_grads[0][0].item() == pytest.approx(0.5, abs=1e-3)
@@ -191,7 +187,7 @@ def test_foreach_minimum_backward_nan_inf(dtype):
     s = 1.0
 
     ref_grads = _aten_grads(grad_output, self_t, s, None)
-    res_grads = foreach_minimum_backward(grad_output, self_t, scalar=s)
+    res_grads = flag_gems.foreach_minimum_backward(grad_output, self_t, scalar=s)
     _assert_lists_equal(res_grads, ref_grads)
 
     res_cpu = res_grads[0].cpu()
@@ -212,7 +208,7 @@ def test_foreach_minimum_backward_non_contiguous(dtype):
     s = 0.25
 
     ref_grads = _aten_grads(grad_output, self_t, s, None)
-    res_grads = foreach_minimum_backward(grad_output, self_t, scalar=s)
+    res_grads = flag_gems.foreach_minimum_backward(grad_output, self_t, scalar=s)
     _assert_lists_equal(res_grads, ref_grads)
 
 
@@ -228,7 +224,7 @@ def test_foreach_minimum_backward_mixed_dtypes():
     scalars = [0.5, 0.5]
 
     ref_grads = _aten_grads(grad_output, self_t, None, scalars)
-    res_grads = foreach_minimum_backward(grad_output, self_t, scalars=scalars)
+    res_grads = flag_gems.foreach_minimum_backward(grad_output, self_t, scalars=scalars)
     _assert_lists_equal(res_grads, ref_grads)
 
 
@@ -242,7 +238,7 @@ def test_foreach_minimum_backward_empty():
     grad_output = [torch.randn_like(t) for t in self_t]
 
     ref_grads = _aten_grads(grad_output, self_t, 0.5, None)
-    res_grads = foreach_minimum_backward(grad_output, self_t, scalar=0.5)
+    res_grads = flag_gems.foreach_minimum_backward(grad_output, self_t, scalar=0.5)
     _assert_lists_equal(res_grads, ref_grads)
 
 
@@ -256,7 +252,7 @@ def test_foreach_minimum_backward_bridge(dtype):
         for _ in range(4)
     ]
     for scalar, scalars in ((0.5, None), (None, [0.25, -1.0, 2.0, 0.5])):
-        out = ForeachMinimumFunction.apply(*self_t, scalar, scalars)
+        out = flag_gems.ForeachMinimumFunction.apply(*self_t, scalar, scalars)
         assert all(o.requires_grad for o in out)
         grad_output = [torch.randn_like(o) for o in out]
         res_grads = torch.autograd.grad(out, self_t, grad_output)
@@ -271,10 +267,10 @@ def test_foreach_minimum_backward_validation():
     t = torch.randn((8,), device=flag_gems.device)
     g = torch.randn_like(t)
     with pytest.raises(TypeError):
-        foreach_minimum_backward([g], [t])  # neither scalar nor scalars
+        flag_gems.foreach_minimum_backward([g], [t])  # neither scalar nor scalars
     with pytest.raises(TypeError):
-        foreach_minimum_backward([g], [t], scalar=0.5, scalars=[0.5])
+        flag_gems.foreach_minimum_backward([g], [t], scalar=0.5, scalars=[0.5])
     with pytest.raises(ValueError):
-        foreach_minimum_backward([g, g], [t], scalar=0.5)
+        flag_gems.foreach_minimum_backward([g, g], [t], scalar=0.5)
     with pytest.raises(ValueError):
-        foreach_minimum_backward([g], [t], scalars=[0.5, 0.5])
+        flag_gems.foreach_minimum_backward([g], [t], scalars=[0.5, 0.5])
