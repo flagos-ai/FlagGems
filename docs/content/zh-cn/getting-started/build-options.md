@@ -50,7 +50,7 @@ flaggems-setup --list
 | `metax-maca3720` | 沐曦 GPU (MACA 3.7.2) | 3.12 | 纯 Python | Triton |
 | `mthreads-musa520` | 摩尔线程 GPU (MUSA 5.2.0) | 3.10 | `MUSA` | FlagTree / Triton |
 | `mthreads-musa436` | 摩尔线程 GPU (MUSA 4.3.6) | 3.10 | `MUSA` | FlagTree / Triton |
-| `enflame-tops1910` | 燧原 GCU (TopsRider 1.9.1) | 3.12 | `GCU` | Triton |
+| `enflame-tops1929` | 燧原 GCU (TopsRider 1.9.29) | 3.12 | `GCU` | Triton |
 | `cambricon-neuware472`| 寒武纪 MLU (Neuware 4.7.2)| 3.12 | `MLU` | Triton |
 | `cambricon-neuware443`| 寒武纪 MLU (Neuware 4.4.3)| 3.10 | `MLU` | Triton |
 | `iluvatar-corex450` | 天数智芯 GPU (BI-V) | 3.12 | `IX` | Triton |
