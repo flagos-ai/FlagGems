@@ -18,6 +18,7 @@ from .wide_arithmetic import (
     _word_config,
     _words,
     has_int64_tensor,
+    scalar_device_tensor,
 )
 
 logger = logging.getLogger(__name__)
@@ -96,17 +97,16 @@ def where_self_out(condition, self, other, out=None):
     floating = dtype.is_floating_point
 
     def operand(value, target=None):
+        target_dtype = target or (torch.float32 if floating else torch.int64)
         if isinstance(value, torch.Tensor):
             if value.device != device and not (
                 value.device.type == "cpu" and value.ndim == 0
             ):
                 raise RuntimeError("Expected all tensors to be on the same device")
+            if value.device.type == "cpu" and value.ndim == 0:
+                return scalar_device_tensor(value, target or value.dtype, device)
             return value.to(device=device, dtype=target or value.dtype)
-        return torch.tensor(
-            value,
-            device=device,
-            dtype=target or (torch.float32 if floating else torch.int64),
-        )
+        return scalar_device_tensor(value, target_dtype, device)
 
     condition = operand(condition)
     if condition.dtype != torch.bool:

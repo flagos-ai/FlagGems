@@ -9,6 +9,7 @@ from flag_gems.utils import triton_lang_extension as ext
 
 from ..utils.double_die import is_double_die_enabled
 from ..utils.entry import libentry
+from ..utils.inference_views import materialize_detached_inference_view
 from ..utils.readonly_data import preserve_readonly_contiguous
 
 logger = logging.getLogger(__name__)
@@ -95,9 +96,33 @@ def _select_bmm_tiles(batch, M, N):
 def _prepare_bmm_input(t):
     if 0 in t.stride():
         return t.contiguous()
+    t = materialize_detached_inference_view(t)
     if t.stride(1) == 1 or t.stride(2) == 1:
         return t
     return preserve_readonly_contiguous(t)
+
+
+def _unwrap_singleton_split_dim0(t):
+    """Unwrap a batch-1 view whose physical double-die split lives on a 2-D base.
+
+    Under ``torch.inference_mode()``, ``aten::einsum("mk,nk->mn", x, w)``
+    unsqueezes 2-D ``split_dim=0`` operands into 3-D ``(1, M, K)`` / ``(1, K, N)``
+    views with ``_base is None``. For transposed views like ``w.T.unsqueeze(0)``,
+    FlagTree's buffer bridge compares the 3-D physical shape ``(1, N, K)`` against
+    the 2-D physical shards ``(N/2, K)`` and fails geometry validation. Passing
+    the squeezed 2-D tensor when ``batch == 1`` preserves the exact pointer and
+    2-D strides while matching the physical shard rank without copying.
+    """
+    if (
+        t.ndim == 3
+        and t.shape[0] == 1
+        and t.device.type == "lpu"
+        and getattr(t, "_base", None) is None
+        and hasattr(t, "split_dim")
+        and t.split_dim() == 0
+    ):
+        return t.squeeze(0)
+    return t
 
 
 def _launch_bmm(A, B, out):
@@ -110,22 +135,26 @@ def _launch_bmm(A, B, out):
         return out
     A = _prepare_bmm_input(A)
     B = _prepare_bmm_input(B)
+    stride_ab, stride_am, stride_ak = A.stride(0), A.stride(1), A.stride(2)
+    stride_bb, stride_bk, stride_bn = B.stride(0), B.stride(1), B.stride(2)
+    A_arg = _unwrap_singleton_split_dim0(A)
+    B_arg = _unwrap_singleton_split_dim0(B)
     tile_m, tile_n, tile_k = _select_bmm_tiles(batch, M, N)
     grid = (triton.cdiv(N, tile_n), triton.cdiv(M, tile_m), batch)
     with torch_device_fn.device(A.device):
         bmm_kernel[grid](
-            A,
-            B,
+            A_arg,
+            B_arg,
             out,
             M,
             N,
             K,
-            A.stride(0),
-            A.stride(1),
-            A.stride(2),
-            B.stride(0),
-            B.stride(1),
-            B.stride(2),
+            stride_ab,
+            stride_am,
+            stride_ak,
+            stride_bb,
+            stride_bk,
+            stride_bn,
             out.stride(0),
             out.stride(1),
             out.stride(2),

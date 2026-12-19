@@ -1,6 +1,7 @@
 """Construct complex output without losing its allocation through real views."""
 
 import logging
+from dataclasses import replace
 
 import torch
 import triton
@@ -9,16 +10,22 @@ from triton.language.extra.evas import libdevice
 
 from flag_gems.ops.polar import polar as _generic_polar
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.codegen_config_utils import get_codegen_config
 
 from ..utils.complex import component_buffers
 from .wide_arithmetic import _buffer, _launch
 
 logger = logging.getLogger(__name__)
 
+# _polar evaluates both libdevice.cos and libdevice.sin per element; bound the
+# 1D tile so fc-opt stays within EVAS on-chip SRAM across large strided shapes.
+_polar_config = replace(get_codegen_config(), max_tile_size=1024, prefer_1d_tile=True)
+
 
 @pointwise_dynamic(
     promotion_methods=[((0, 1), "DEFAULT"), ((0, 1), "DEFAULT")],
     num_outputs=2,
+    config=_polar_config,
 )
 @triton.jit
 def _polar(magnitude, phase):

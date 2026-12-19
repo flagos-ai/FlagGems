@@ -10,6 +10,9 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as ext
 
+from .nonzero import _is_nonzero_int64
+from .wide_arithmetic import _buffer, _launch, _words
+
 logger = logging.getLogger(__name__)
 
 
@@ -85,11 +88,61 @@ def count_nonzero_kernel_2(mid, out, mid_size, BLOCK_MID: tl.constexpr):
     tl.store(out, total)
 
 
+def _int64_to_nonzero_bool(x):
+    if x.numel() == 0:
+        return torch.empty(x.shape, dtype=torch.bool, device=x.device)
+    x_contig = x.contiguous()
+    shape = x_contig.shape
+    out = torch.empty(shape, dtype=torch.bool, device=x_contig.device)
+    _launch(
+        _is_nonzero_int64,
+        list(_words(x_contig, shape)),
+        (),
+        [_buffer(out, shape)],
+        shape,
+    )
+    return out
+
+
 def count_nonzero(x, dim=None):
     logger.debug("GEMS_EVAS COUNT_NONZERO")
+    if x.is_sparse:
+        x = x.to_dense()
+    if x.dtype == torch.int64:
+        x = _int64_to_nonzero_bool(x)
+    if isinstance(dim, (tuple, list)):
+        if len(dim) == 0:
+            dim = None
+        elif len(dim) == 1:
+            dim = dim[0]
+        else:
+            if x.ndim == 0:
+                for d in dim:
+                    assert d in (-1, 0), "Invalid dim"
+                dim = None
+            else:
+                for d in dim:
+                    assert -x.ndim <= d < x.ndim, "Invalid dim"
+                dims = sorted({d % x.ndim for d in dim})
+                kept = [x.shape[i] for i in range(x.ndim) if i not in dims]
+                if x.numel() == 0:
+                    return torch.zeros(kept, dtype=torch.int64, device=x.device)
+                reduced = math.prod(x.shape[i] for i in dims)
+                x = dim_compress(x, dims).contiguous().reshape(*kept, reduced)
+                dim = len(kept)
     if dim is not None:
-        assert dim >= -x.ndim and dim < x.ndim, "Invalid dim"
+        if x.ndim == 0:
+            assert dim in (-1, 0), "Invalid dim"
+            dim = None
+        else:
+            assert -x.ndim <= dim < x.ndim, "Invalid dim"
+            dim = dim % x.ndim
+    if dim is not None:
         shape = x.shape
+        out_shape = list(shape)
+        del out_shape[dim]
+        if x.numel() == 0:
+            return torch.zeros(out_shape, dtype=torch.int64, device=x.device)
         BLOCK_SIZE = 2048
         numel = x.numel()
         x = dim_compress(x, dim)
@@ -111,13 +164,13 @@ def count_nonzero(x, dim=None):
             grid = lambda meta: (triton.cdiv(numel, shape[dim]),)
             count_nonzero_combin_kernel_1[grid](x, out, shape[dim], numel)
             return out.to(torch.int64)
-        out_shape = list(shape)
-        del out_shape[dim]
         out = torch.zeros(out_shape, dtype=torch.int32, device=x.device)
         grid = lambda meta: (triton.cdiv(numel, shape[dim]),)
         count_nonzero_kernel[grid](x, out, shape[dim], numel)
         return out.to(torch.int64)
     else:
+        if x.numel() == 0:
+            return torch.zeros([], dtype=torch.int64, device=x.device)
         x = x.contiguous().flatten()
         numel = x.numel()
         block_size = triton.next_power_of_2(math.ceil(math.sqrt(numel)))

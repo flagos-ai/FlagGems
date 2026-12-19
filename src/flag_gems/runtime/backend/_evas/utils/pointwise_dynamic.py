@@ -22,6 +22,8 @@ import triton.language as tl
 
 from flag_gems.utils import triton_lang_extension as ext
 
+from .inference_views import materialize_detached_inference_view
+
 _orig = None
 
 
@@ -51,9 +53,21 @@ def _coalesce(shape, strides):
     return tuple(shape), [tuple(s) for s in strides]
 
 
+def _materialize_detached_inference(x, out_tensors):
+    if isinstance(x, torch.Tensor) and all(x is not out for out in out_tensors):
+        return materialize_detached_inference_view(x)
+    return x
+
+
 def prepare_args(self, *args, _skip_tensor_check=False, **kwargs):
     from flag_gems.utils.tensor_wrapper import StridedBuffer
 
+    out_tensors = [
+        v
+        for k, v in kwargs.items()
+        if k.startswith("out") and isinstance(v, torch.Tensor)
+    ]
+    args = tuple(_materialize_detached_inference(x, out_tensors) for x in args)
     ndim, args, kwargs = _orig(
         self, *args, _skip_tensor_check=_skip_tensor_check, **kwargs
     )

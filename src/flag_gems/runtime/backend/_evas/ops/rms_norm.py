@@ -481,4 +481,8 @@ class RmsNorm(torch.autograd.Function):
 
 def rms_norm(x, normalized_shape, weight=None, eps=1e-5):
     logger.debug("GEMS_EVAS RMS_NORM")
+    if not torch.is_grad_enabled() or not (
+        x.requires_grad or (weight is not None and weight.requires_grad)
+    ):
+        return rms_norm_forward(x, normalized_shape, weight, eps)[0]
     return RmsNorm.apply(x, normalized_shape, weight, eps)
