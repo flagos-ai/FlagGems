@@ -70,12 +70,13 @@ def test_nonzero_exact_storage_and_tuple_axes(kind):
     }[kind]
     inp = cpu.to(flag_gems.device)
     actual = flag_gems.nonzero(inp)
-    torch.testing.assert_close(actual.cpu(), torch.nonzero(cpu))
+    utils.gems_assert_equal(actual, torch.nonzero(cpu))
     assert actual.untyped_storage().nbytes() == actual.numel() * actual.element_size()
     values = flag_gems.nonzero(inp, as_tuple=True)
-    torch.testing.assert_close(
-        tuple(v.cpu() for v in values), torch.nonzero(cpu, as_tuple=True)
-    )
+    expected = torch.nonzero(cpu, as_tuple=True)
+    assert len(values) == len(expected)
+    for value, coord in zip(values, expected):
+        utils.gems_assert_equal(value, coord)
 
 
 @pytest.mark.nonzero
@@ -85,4 +86,4 @@ def test_nonzero_uses_aten_output_strides(shape):
     expected = torch.nonzero(x)
     actual = flag_gems.nonzero(x.to(flag_gems.device))
     assert actual.stride() == expected.stride()
-    torch.testing.assert_close(actual.cpu(), expected)
+    utils.gems_assert_equal(actual, expected)
