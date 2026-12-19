@@ -132,10 +132,66 @@ def var_kernel_2(
     tl.store(Var, var)
 
 
+class VarFunction(torch.autograd.Function):
+    """Autograd bridge for ``var``.
+
+    ``_FULL_CONFIG`` overrides the device key of ``aten::var`` but leaves the
+    Autograd key to ATen's ``VarBackward0``. Without a bridge the Triton
+    ``var_backward`` kernel would never run, so the differentiable path is
+    routed through this Function, whose ``backward`` calls
+    ``flag_gems.ops.var_backward``.
+    """
+
+    @staticmethod
+    def forward(ctx, x, dim, correction, keepdim):
+        ctx.dim = dim
+        ctx.correction = correction
+        ctx.keepdim = keepdim
+        ctx.save_for_backward(x)
+        return _var_forward(x, dim, correction=correction, keepdim=keepdim)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        from flag_gems.ops.var_backward import var_backward
+
+        (x,) = ctx.saved_tensors
+        correction = 1.0 if ctx.correction is None else ctx.correction
+        return (
+            var_backward(grad_output, x, ctx.dim, correction, ctx.keepdim),
+            None,
+            None,
+            None,
+        )
+
+
 def var(x, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS VAR")
+    if torch.is_grad_enabled() and x.requires_grad:
+        return VarFunction.apply(x, dim, correction, keepdim)
+    return _var_forward(x, dim, correction=correction, keepdim=keepdim)
+
+
+def var_default(x, unbiased: bool = True):
+    """``aten::var(Tensor self, bool unbiased=True)`` — always a full reduction.
+
+    The second positional argument is ``unbiased``, not ``dim``: the overload
+    has no ``dim`` at all, so ``torch.ops.aten.var.default(x, False)`` reduces
+    every dimension and ``unbiased=False`` means ``correction=0``. Routing it
+    through the generic ``var`` wrapper instead would read ``False`` as
+    ``dim=0`` and return a per-column variance.
+    """
+    logger.debug("GEMS VAR_DEFAULT")
+    return var(x, dim=None, correction=0.0 if not unbiased else 1.0, keepdim=False)
+
+
+def _var_forward(x, dim=None, *, correction=None, keepdim=False):
     if correction is None:
         correction = 1.0
+
+    # ``dim`` arrives as an int from the ``var.dim`` overload and as a list
+    # from ``var.correction``; normalise so the extent check below is uniform.
+    if isinstance(dim, int):
+        dim = [dim]
 
     if dim is None or len(dim) == x.ndim:
         dim = list(range(x.ndim))
@@ -172,8 +228,19 @@ def var(x, dim=None, *, correction=None, keepdim=False):
     return var
 
 
-def var_dim(x, dim=None, *, correction=None, keepdim=False):
+def var_dim(
+    x, dim=None, unbiased: bool = True, keepdim: bool = False, *, correction=None
+):
+    """``aten::var.dim(Tensor self, int[1]? dim, bool unbiased=True, bool keepdim=False)``.
+
+    ``unbiased`` is positional here, unlike ``var.correction``'s keyword-only
+    ``correction``, so ``torch.ops.aten.var.dim(x, [1], False, True)`` must work.
+    The keyword ``correction`` is kept for the backend variants and for callers
+    that predate this routing; it wins when supplied.
+    """
     logger.debug("GEMS VAR_DIM")
+    if correction is None:
+        correction = 0.0 if not unbiased else 1.0
     return var(x, dim=dim, correction=correction, keepdim=keepdim)
 
 

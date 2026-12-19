@@ -35,6 +35,7 @@ from flag_gems.ops.real import real_conjugate, real_device
 from flag_gems.ops.sparse_coo_tensor_with_dims_and_tensors import (
     HAS_NATIVE_SPARSE_COO_CONSTRUCTOR as _HAS_NATIVE_SPARSE_COO_CONSTRUCTOR,
 )
+from flag_gems.ops.var import var_default  # the aten::var impl, not an operator
 from flag_gems.patches import *  # noqa: F403
 from flag_gems.patches import patch_empty_vllm  # noqa: F401
 from flag_gems.runtime import flagtune
@@ -3241,9 +3242,30 @@ _FULL_CONFIG = (
     ("values_copy", values_copy, None, (AUTOGRAD_DISPATCH_KEY,)),
     ("values_copy.out", values_copy_out, None, (AUTOGRAD_DISPATCH_KEY,)),
     ("vander", vander),
-    ("var", var),
-    ("var.correction", var_correction),
-    ("var.dim", var_dim),
+    # Autograd fallthrough: the VarFunction wrapper owns the differentiable
+    # path and calls ``flag_gems.var_backward``. Without it the device-key
+    # override drops ATen's autograd and the backward falls back to the native
+    # kernel instead of ours. Registered on the backend-specific Autograd key:
+    # the bare ``Autograd`` key is a catch-all that also replaces AutogradCPU,
+    # which would strip ``grad_fn`` from CPU tensors.
+    (
+        "var",
+        var_default,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
+    (
+        "var.correction",
+        var_correction,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
+    (
+        "var.dim",
+        var_dim,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("var_mean.correction", var_mean),
     ("vdot", vdot),
     ("view_as_complex_copy", view_as_complex_copy),
