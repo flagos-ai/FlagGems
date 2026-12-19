@@ -129,6 +129,38 @@ def test_sum_dim(shape, dim, keepdim, dtype):
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=_dim)
 
 
+@pytest.mark.sum_dim
+@pytest.mark.skipif(cfg.QUICK_MODE, reason="requires an 8 GiB input tensor")
+def test_sum_dim_non_inner_int32_offset_boundary():
+    if flag_gems.vendor_name not in ("hygon", "nvidia"):
+        pytest.skip("regression targets the generic non-innermost kernel")
+    memory_info = getattr(flag_gems.runtime.torch_device_fn, "mem_get_info", None)
+    if memory_info is None:
+        memory_info = getattr(torch.cuda, "mem_get_info", None)
+    if memory_info is None:
+        pytest.skip("cannot query free device memory")
+    try:
+        free_bytes, _ = memory_info()
+    except (AssertionError, NotImplementedError, RuntimeError):
+        pytest.skip("cannot query free device memory")
+    width = 1024
+    boundary = 2**31 // width
+    if free_bytes < (boundary + 1) * width * 4 + 2**30:
+        pytest.skip("not enough free device memory for the int32-offset case")
+
+    inp = torch.zeros(
+        (boundary + 1, width), dtype=torch.float32, device=flag_gems.device
+    )
+    inp[0].fill_(1)
+    inp[boundary - 1].fill_(2)
+    inp[boundary].fill_(4)
+    # Only three rows are nonzero; no second giant input or CPU copy is needed.
+    expected = torch.full((width,), 7.0)
+    torch.testing.assert_close(
+        flag_gems.sum_dim(inp, dim=[0]).cpu(), expected, rtol=0, atol=0
+    )
+
+
 @pytest.mark.sum_dim_out
 @pytest.mark.parametrize("shape", utils.REDUCTION_SHAPES)
 @pytest.mark.parametrize("keepdim", KEEPDIM)
