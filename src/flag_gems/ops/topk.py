@@ -108,7 +108,7 @@ def topk_single_stage_kernel(
     mask = cols < N
 
     pad_val = float("-inf") if DESCENDING else float("inf")
-    mask_index_val = _MIN_INT32_VAL if DESCENDING else _MAX_INT32_VAL
+    mask_index_val = _MAX_INT32_VAL
 
     x_val = tl.load(x_ptr + cols, mask=mask, other=pad_val).to(tl.float32)
     idx_val = tl.where(mask, cols, mask_index_val).to(tl.int32)
@@ -222,7 +222,10 @@ def _compare_and_swap(x, ids, flip, i: core.constexpr, n_dims: core.constexpr):
     iright = right.to(idtype, bitcast=True)
     ix = x.to(idtype, bitcast=True)
 
-    cond = (left > right) ^ flip
+    flip_bool = flip != 0
+    cond = core.where(
+        left == right, left_idx > right_idx, (left > right) ^ flip_bool
+    )
     ret = ix ^ core.where(cond, ileft ^ iright, zeros_like(ix))
 
     if core.constexpr(ids.dtype.primitive_bitwidth) == 8:
@@ -305,7 +308,7 @@ def topk_stage2_kernel(
     mask = cols < N
 
     pad_val = float("-inf") if DESCENDING else float("inf")
-    mask_index_val = _MIN_INT32_VAL if DESCENDING else _MAX_INT32_VAL
+    mask_index_val = _MAX_INT32_VAL
 
     chunk_x_val = tl.load(chunk_x + cols, mask=mask, other=pad_val).to(tl.float32)
     chunk_index_val = tl.load(chunk_index + cols, mask=mask, other=mask_index_val).to(
