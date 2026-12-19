@@ -1895,6 +1895,7 @@ from flag_gems.ops.triangular_indices import tril_indices, triu_indices
 from flag_gems.ops.triangular_solve import triangular_solve, triangular_solve_out
 from flag_gems.ops.triangular_solve_backward import triangular_solve_backward
 from flag_gems.ops.tril import tril, tril_, tril_out
+from flag_gems.ops.tril_backward import tril_backward
 from flag_gems.ops.trilinear import _trilinear, _trilinear_out, trilinear_backward
 from flag_gems.ops.triplet_margin_loss import triplet_margin_loss
 from flag_gems.ops.triu import triu, triu_
@@ -3805,6 +3806,7 @@ __all__ = [
     "triangular_solve_out",
     "tril",
     "tril_",
+    "tril_backward",
     "tril_indices",
     "tril_out",
     "trilinear_backward",

@@ -3175,7 +3175,14 @@ _FULL_CONFIG = (
         ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("triangular_solve.X", triangular_solve_out),
-    ("tril", tril),
+    # Bind the implementation that owns TrilFunction so the registrar can
+    # drop its fallthrough when a forward-only backend replaces it.
+    (
+        "tril",
+        _ops.tril,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("tril.out", tril_out),
     ("tril_", tril_),
     ("tril_indices", tril_indices),
