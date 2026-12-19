@@ -22,6 +22,8 @@ import triton.language as tl
 logger = logging.getLogger(__name__)
 
 _SCALE = math.pi / 180.0
+# IEEE 754 binary64 representation of pi / 180.
+_SCALE_FP64_BITS = tl.constexpr(0x3F91DF46A2529D39)
 
 
 @triton.jit
@@ -31,6 +33,9 @@ def deg2rad_kernel(x_ptr, y_ptr, n_elements, scale, BLOCK_SIZE: tl.constexpr):
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
     x = tl.load(x_ptr + offsets, mask=mask)
+    if x.dtype == tl.float64:
+        # A runtime Python float kernel argument is passed as float32.
+        scale = tl.full((), _SCALE_FP64_BITS, tl.int64).to(tl.float64, bitcast=True)
     y = x * scale
     tl.store(y_ptr + offsets, y, mask=mask)
 
