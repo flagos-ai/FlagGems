@@ -2701,7 +2701,16 @@ _FULL_CONFIG = (
     ("reflection_pad3d", reflection_pad3d),
     ("reflection_pad3d.out", reflection_pad3d),
     ("reflection_pad3d_backward", reflection_pad3d_backward),
-    ("relu", relu),
+    (
+        "relu",
+        relu,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if relu is _ops.relu
+            else ()
+        ),
+    ),
     ("relu6", relu6),
     ("relu6_", relu6_),
     ("relu_", relu_),
@@ -2796,8 +2805,26 @@ _FULL_CONFIG = (
         ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("rsqrt_", rsqrt_),
-    ("rsub.Scalar", rsub_scalar),
-    ("rsub.Tensor", rsub_tensor),
+    (
+        "rsub.Scalar",
+        rsub_scalar,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if rsub_scalar is _ops.rsub_scalar
+            else ()
+        ),
+    ),
+    (
+        "rsub.Tensor",
+        rsub_tensor,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if rsub_tensor is _ops.rsub_tensor
+            else ()
+        ),
+    ),
     ("scalar_tensor", scalar_tensor),
     ("scatter.reduce", scatter),
     ("scatter.src", scatter),
@@ -2878,8 +2905,14 @@ _FULL_CONFIG = (
     ("sparse_bsc_tensor.ccol_row_value_size", sparse_bsc_tensor),
     ("sparse_bsr_tensor.crow_col_value", sparse_bsr_tensor),
     ("sparse_bsr_tensor.crow_col_value_size", sparse_bsr_tensor),
-    ("sparse_compressed_tensor.comp_plain_value", sparse_compressed_tensor),
-    ("sparse_compressed_tensor.comp_plain_value_size", sparse_compressed_tensor),
+    # Route grad-requiring sparse_compressed_tensor calls through the FlagGems wrappers:
+    # ATen's native Autograd kernel would otherwise bypass their custom Function.
+    (
+        "sparse_compressed_tensor.comp_plain_value_size",
+        sparse_compressed_tensor,
+        None,
+        ((f"Autograd{backend_info.dispatch_key}", sparse_compressed_tensor),),
+    ),
     ("sparse_coo_tensor.indices", sparse_coo_tensor),
     ("sparse_coo_tensor.indices_size", sparse_coo_tensor),
     ("sparse_csc_tensor.ccol_row_value", sparse_csc_tensor),
@@ -3474,13 +3507,16 @@ __all__ = [
     "flagtune",
     "geqrf_backward",
     "linalg_eigh_backward",
+    "linalg_solve_ex_backward",
     "linalg_svd_backward",
     "logaddexp2_backward",
     "maximum_backward",
     "minimum_backward",
+    "native_batch_norm_legit_backward",
     "native_batch_norm_legit_no_training_backward",
     "nested_from_padded_backward",
     "nested_from_padded_tensor_backward",
+    "nested_tensor_from_mask_backward",
     "only_enable",
     "pdist_backward",
     "slow_conv2d_forward_backward",
@@ -3488,5 +3524,6 @@ __all__ = [
     "sparse_addmm_backward",
     "sparse_coo_tensor_with_dims_and_tensors_backward",
     "sparse_log_softmax_backward",
+    "standard_gamma_backward",
     "use_gems",
 ]

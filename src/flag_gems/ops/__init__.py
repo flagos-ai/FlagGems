@@ -298,7 +298,7 @@ from flag_gems.ops._linalg_det import _linalg_det
 from flag_gems.ops._linalg_eigh import _linalg_eigh
 from flag_gems.ops._linalg_eigvals import _linalg_eigvals
 from flag_gems.ops._linalg_slogdet import _linalg_slogdet
-from flag_gems.ops._linalg_solve_ex import _linalg_solve_ex
+from flag_gems.ops._linalg_solve_ex import _linalg_solve_ex, linalg_solve_ex_backward
 from flag_gems.ops._linalg_svd import _linalg_svd, linalg_svd_backward
 from flag_gems.ops._list_to_tensor import _list_to_tensor
 from flag_gems.ops._logcumsumexp import _logcumsumexp, _logcumsumexp_out
@@ -307,6 +307,9 @@ from flag_gems.ops._make_dual import _make_dual
 from flag_gems.ops._masked_scale import _masked_scale
 from flag_gems.ops._masked_softmax import _masked_softmax
 from flag_gems.ops._masked_softmax_backward import _masked_softmax_backward
+from flag_gems.ops._native_batch_norm_legit import (
+    _bn_legit_bwd_run as native_batch_norm_legit_backward,
+)
 from flag_gems.ops._native_batch_norm_legit import (
     _native_batch_norm_legit,
     _native_batch_norm_legit_no_stats,
@@ -335,7 +338,10 @@ from flag_gems.ops._nested_from_padded_tensor import (
 )
 from flag_gems.ops._nested_select_backward import _nested_select_backward
 from flag_gems.ops._nested_sum_backward import _nested_sum_backward
-from flag_gems.ops._nested_tensor_from_mask import _nested_tensor_from_mask
+from flag_gems.ops._nested_tensor_from_mask import (
+    _nested_tensor_from_mask,
+    nested_tensor_from_mask_backward,
+)
 from flag_gems.ops._nested_tensor_from_mask_left_aligned import (
     _nested_tensor_from_mask_left_aligned,
 )
@@ -467,6 +473,9 @@ from flag_gems.ops._sparse_sum_backward import (
 )
 from flag_gems.ops._spsolve import spsolve
 from flag_gems.ops._stack import _stack
+from flag_gems.ops._standard_gamma import (
+    _standard_gamma_backward as standard_gamma_backward,
+)
 from flag_gems.ops._standard_gamma import standard_gamma
 from flag_gems.ops._standard_gamma_grad import standard_gamma_grad
 from flag_gems.ops._thnn_differentiable_gru_cell_backward import (
@@ -1547,7 +1556,7 @@ from flag_gems.ops.reflection_pad3d import (  # noqa: F401
     reflection_pad3d_out,
 )
 from flag_gems.ops.reflection_pad3d_backward import reflection_pad3d_backward
-from flag_gems.ops.relu import relu, relu_
+from flag_gems.ops.relu import relu, relu_, relu_backward
 from flag_gems.ops.relu6 import relu6
 from flag_gems.ops.relu6_ import relu6_
 from flag_gems.ops.remainder import remainder, remainder_
@@ -1595,7 +1604,7 @@ from flag_gems.ops.rrelu_with_noise import rrelu_with_noise, rrelu_with_noise_
 from flag_gems.ops.rrelu_with_noise_backward import rrelu_with_noise_backward
 from flag_gems.ops.rrelu_with_noise_functional import rrelu_with_noise_functional
 from flag_gems.ops.rsqrt import rsqrt, rsqrt_, rsqrt_backward
-from flag_gems.ops.rsub import rsub_scalar, rsub_tensor
+from flag_gems.ops.rsub import rsub_backward, rsub_scalar, rsub_tensor
 from flag_gems.ops.safe_softmax_backward import safe_softmax_backward
 from flag_gems.ops.scalar_tensor import scalar_tensor
 from flag_gems.ops.scaled_grouped_mm import scaled_grouped_mm
@@ -3135,6 +3144,7 @@ __all__ = [
     "linalg_slogdet",
     "linalg_solve",
     "linalg_solve_ex",
+    "linalg_solve_ex_backward",
     "linalg_solve_triangular",
     "linalg_solve_triangular_backward",
     "linalg_solve_triangular_out",
@@ -3303,6 +3313,7 @@ __all__ = [
     "nansum_out",
     "narrow_copy",
     "native_batch_norm",
+    "native_batch_norm_legit_backward",
     "native_batch_norm_legit_no_training_backward",
     "native_channel_shuffle",
     "native_dropout_backward",
@@ -3320,6 +3331,7 @@ __all__ = [
     "nested_compute_contiguous_strides_offsets",
     "nested_from_padded_backward",
     "nested_from_padded_tensor_backward",
+    "nested_tensor_from_mask_backward",
     "nested_tensor_storage_offsets",
     "nested_to_padded_tensor",
     "new_full",
@@ -3438,6 +3450,7 @@ __all__ = [
     "relu6",
     "relu6_",
     "relu_",
+    "relu_backward",
     "remainder",
     "remainder_",
     "renorm",
@@ -3493,6 +3506,7 @@ __all__ = [
     "rsqrt",
     "rsqrt_",
     "rsqrt_backward",
+    "rsub_backward",
     "rsub_scalar",
     "rsub_tensor",
     "safe_softmax_backward",
@@ -3726,6 +3740,7 @@ __all__ = [
     "sspaddmm_out",
     "stack",
     "standard_gamma",
+    "standard_gamma_backward",
     "standard_gamma_grad",
     "std",
     "std_mean",
