@@ -26,6 +26,7 @@ from flag_gems.ops.layernorm import (
     _layer_norm_parallel_units,
 )
 from flag_gems.ops.layernorm import layer_norm as _generic_layer_norm
+from flag_gems.ops.layernorm import layer_norm_backward as default_layer_norm_backward
 from flag_gems.ops.layernorm import (
     layer_norm_backward_kernel,
     weight_bias_backward_kernel,
@@ -289,8 +290,6 @@ def _layer_norm_impl(input, normalized_shape, weight, bias, eps, keepdim):
     ):
         raise RuntimeError("normalized_shape must match the trailing input dimensions")
     n = math.prod(normalized_shape)
-    if n <= 0:
-        raise RuntimeError("normalized dimensions must be positive")
     input_device = input.device
     input_dtype = input.dtype
     for name, value in (("weight", weight), ("bias", bias)):
@@ -306,7 +305,7 @@ def _layer_norm_impl(input, normalized_shape, weight, bias, eps, keepdim):
                 raise RuntimeError(f"{name} must match input dtype or be float32")
     if weight is not None and bias is not None and weight.dtype != bias.dtype:
         raise RuntimeError("weight and bias must have the same dtype")
-    if input_dtype not in (torch.float16, torch.bfloat16, torch.float32):
+    if n == 0 or input_dtype not in (torch.float16, torch.bfloat16, torch.float32):
         result = _generic_layer_norm(input, normalized_shape, weight, bias, eps)
         if keepdim:
             stats_shape = input_shape[: -len(normalized_shape)] + (1,) * len(
@@ -628,6 +627,10 @@ def layer_norm_backward(
     output_mask=None,
 ):
     logger.debug("GEMS LAYERNORM BACKWARD")
+    if input.dtype == torch.float64 or input.numel() == 0:
+        return default_layer_norm_backward(
+            grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask
+        )
 
     grad_out = grad_out.contiguous()
     input = input.contiguous()
