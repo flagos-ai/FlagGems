@@ -14,8 +14,10 @@
 
 import ast
 import importlib.util
+import inspect
 import random
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -23,8 +25,7 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.index_put import generate_code
-from flag_gems.utils.code_utils import IndentedBuffer
+from flag_gems.utils.indexing_kernels import _kernel_source, launch_index
 
 from . import accuracy_utils as utils
 from . import conftest as cfg
@@ -95,6 +96,18 @@ def gen_indices_for_index_put(input_shape, indices_shape, accumulate, is_bool):
         indices.append(torch.tensor(index, device=flag_gems.device))
 
     return indices
+
+
+@contextmanager
+def _registered_dispatch(*ops):
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=lib, include=list(ops))
+        yield
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
 
 
 @pytest.mark.index_put
@@ -200,7 +213,7 @@ def test_index_put__acc_false(input_shape, indices_shape, values_shape, is_bool,
             values_shape, dtype=dtype, device=flag_gems.device, requires_grad=False
         )
 
-    ref_inp = utils.to_reference(inp)
+    ref_inp = utils.to_reference(inp).clone()
     ref_indices = [utils.to_reference(index) for index in indices]
     ref_values = utils.to_reference(values)
     torch.index_put_(ref_inp, ref_indices, ref_values, accumulate)
@@ -255,7 +268,7 @@ def test_index_put__acc_true(input_shape, indices_shape, values_shape, is_bool, 
             values_shape, dtype=dtype, device=flag_gems.device, requires_grad=False
         )
 
-    ref_inp = utils.to_reference(inp, upcast=True)
+    ref_inp = utils.to_reference(inp, upcast=True).clone()
     ref_indices = [utils.to_reference(index) for index in indices]
     ref_values = utils.to_reference(values, upcast=True)
     torch.index_put_(ref_inp, ref_indices, ref_values, accumulate)
@@ -391,49 +404,38 @@ def test_index_put__large_n_grid(op_name, accumulate):
     assert torch.all(inp == expected).item()
 
 
-def test_index_put__generated_grid_is_capped_and_stride_covers_all_tiles():
-    """Generated launches cap grid.x and walk all tiles."""
-    inp = torch.empty((1,), device=flag_gems.device)
-    index = torch.empty((1,), dtype=torch.int64, device=flag_gems.device)
-    code = generate_code(
-        (inp, [index], inp), "_index_put_wrapper", "_index_put_jit", IndentedBuffer()
-    ).getvalue()
-    module = ast.parse(code)
-    kernel = next(
-        node
-        for node in module.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_index_put_jit"
-    )
-    loop = next(node for node in ast.walk(kernel) if isinstance(node, ast.For))
-    assert isinstance(loop.iter, ast.Call)
-    assert ast.unparse(loop.iter).endswith("ext.num_programs(axis=0))")
-    wrapper = next(
-        node
-        for node in module.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_index_put_wrapper"
-    )
-    launch_grid = next(
+def _assert_index_put_grid(kernel):
+    step = next(
         node.value
-        for node in ast.walk(wrapper)
+        for node in kernel.body
         if isinstance(node, ast.Assign)
-        and any(
-            isinstance(target, ast.Name) and target.id == "grid"
-            for target in node.targets
-        )
+        and any(isinstance(t, ast.Name) and t.id == "step" for t in node.targets)
     )
-    assert "65535" in ast.unparse(launch_grid)
+    loop = next(node for node in kernel.body if isinstance(node, ast.For))
+    assert "tl.num_programs(0)" in ast.unparse(step)
+    assert ast.unparse(loop.iter) == "range(start, n, step)"
+
+    launch = ast.parse(inspect.getsource(launch_index))
+    grid = next(
+        node.slice
+        for node in ast.walk(launch)
+        if isinstance(node, ast.Subscript)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "kernel"
+    )
+    assert "65535" in ast.unparse(grid)
 
 
-def test_mthreads_index_put__generated_kernel_widens_offsets_and_caps_grid():
-    """The MUSA codegen must carry the int64 widening and the grid cap.
+def test_index_put__logical_grid_is_capped_and_stride_covers_all_tiles():
+    """The logical-index kernel walks further tiles when its grid is capped."""
+    module = ast.parse(_kernel_source(1, (0,), 1, "put", True))
+    kernel = next(node for node in module.body if isinstance(node, ast.FunctionDef))
+    _assert_index_put_grid(kernel)
 
-    The mthreads backend overrides `index_put` with its own code generator, so
-    the generic kernel's int64 fix (#6892 / issue #6411) and grid-x fold
-    (#6538) do not reach it automatically. Without both, an int32 index on a
-    tensor whose element range exceeds 2**31 wraps `index * input_stride` into
-    a negative pointer offset, which MUSA reports as an illegal memory access
-    during the eager engine warmup. See Issue #11114.
-    """
+
+@pytest.mark.index_put_
+def test_mthreads_index_put__generated_kernel_widens_offsets_and_caps_grid(monkeypatch):
+    """Check #11114 on the actual MUSA route, now backed by the shared generator."""
     source_path = (
         Path(__file__).resolve().parents[1]
         / "src/flag_gems/runtime/backend/_mthreads/ops/index_put.py"
@@ -444,42 +446,31 @@ def test_mthreads_index_put__generated_kernel_widens_offsets_and_caps_grid():
     backend_module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(backend_module)
 
-    inp = torch.empty((1,), device=flag_gems.device)
-    index = torch.empty((1,), dtype=torch.int64, device=flag_gems.device)
-    code = backend_module.generate_code(
-        (inp, [index], inp), "_index_put_wrapper", "_index_put_jit", IndentedBuffer()
-    ).getvalue()
-    module = ast.parse(code)
-    kernel = next(
-        node
-        for node in module.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_index_put_jit"
-    )
-    kernel_src = ast.unparse(kernel)
-    # The loaded index is widened before it is multiplied by input_stride.
-    assert "tl.load(" in kernel_src
-    assert ".to(tl.int64)" in kernel_src
-    # Negative indices wrap to a real position instead of being dropped.
-    assert "tl.where(" in kernel_src
-    # The kernel strides over the tiles that do not fit the launch grid.
-    loop = next(node for node in ast.walk(kernel) if isinstance(node, ast.For))
-    assert ast.unparse(loop.iter).endswith("ext.num_programs(axis=0))")
+    # Capture the launch metadata on a one-element CPU input; there is no need
+    # to allocate a large tensor or launch a device kernel for this regression.
+    common = importlib.import_module("flag_gems.ops.index_put")
+    assert common.launch_index is launch_index
+    calls = []
+    default_wrap = inspect.signature(launch_index).parameters["negative"].default
 
-    wrapper = next(
-        node
-        for node in module.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_index_put_wrapper"
-    )
-    launch_grid = next(
-        node.value
-        for node in ast.walk(wrapper)
-        if isinstance(node, ast.Assign)
-        and any(
-            isinstance(target, ast.Name) and target.id == "grid"
-            for target in node.targets
-        )
-    )
-    assert "65535" in ast.unparse(launch_grid)
+    def capture(base, axes, indices, other, mode, negative=default_wrap):
+        calls.append((base.ndim, tuple(axes), indices[0].ndim, mode, negative))
+
+    monkeypatch.setattr(common, "launch_index", capture)
+    inp = torch.zeros(1, device="cpu")
+    index = torch.tensor([-1], dtype=torch.int32, device="cpu")
+    assert backend_module.index_put_(inp, [index], torch.ones_like(inp)) is inp
+    assert calls == [(1, (0,), 1, "put", True)]
+
+    module = ast.parse(_kernel_source(*calls[0]))
+    kernel = next(node for node in module.body if isinstance(node, ast.FunctionDef))
+    kernel_src = ast.unparse(kernel)
+    load = kernel_src.index("idx0 = tl.load(")
+    widen = kernel_src.index(".to(tl.int64)", load)
+    wrap = kernel_src.index("idx0 = tl.where(idx0 < 0, idx0 + size0, idx0)")
+    offset = kernel_src.index("base_offset += idx0 * stride0")
+    assert load < widen < wrap < offset
+    _assert_index_put_grid(kernel)
 
 
 @pytest.mark.index_put_
@@ -647,6 +638,144 @@ def test_index_put_backward(shape, dim, accumulate, dtype):
     )
     utils.gems_assert_close(res_dinp_direct, ref_dinp, dtype)
     utils.gems_assert_close(res_dval_direct, ref_dval, dtype)
+
+
+@pytest.mark.index_put
+@pytest.mark.index_put_
+@pytest.mark.parametrize("width, count", [(3, 0), (3, 1), (3, 3), (4, 4)])
+def test_index_put_boolean_coordinate_views(width, count):
+    from flag_gems.utils.indexing_kernels import normalize_indices
+
+    mask = torch.arange(2 * width).reshape(width, 2).T < count
+    x = torch.zeros((2, width, 4), device=flag_gems.device)
+    _, axes, coords, shape = normalize_indices(x, [mask.to(x.device)])
+    assert axes == (0, 1)
+    assert shape == (count, 4)
+    for coord, ref in zip(coords, mask.nonzero(as_tuple=True)):
+        utils.gems_assert_equal(coord.cpu(), ref)
+        if x.device.type == "npu":
+            assert coord.is_contiguous() and coord.storage_offset() == 0
+
+
+@pytest.mark.index_put
+@pytest.mark.index_put_
+@pytest.mark.parametrize("accumulate", [False, True])
+@pytest.mark.parametrize("kind", ["none", "mask", "separated"])
+def test_index_put_checked_broadcast(kind, accumulate):
+    inp = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)
+    indices = {
+        "none": [None, torch.tensor([-1, 0]), None],
+        "mask": [torch.tensor([[True, False, True], [False, True, False]])],
+        "separated": [torch.tensor([0, -1]), None, torch.tensor([1, 3])],
+    }[kind]
+    values = torch.tensor(7.0)
+    expected = torch.ops.aten._index_put_impl_.default(
+        inp.clone(), indices, values, accumulate, False
+    )
+    device_indices = [
+        i.to(flag_gems.device) if i is not None else None for i in indices
+    ]
+    x = inp.to(flag_gems.device)
+    v = values.to(flag_gems.device)
+    result = flag_gems.index_put(x, device_indices, v, accumulate)
+    utils.gems_assert_close(result, expected, expected.dtype, atol=0)
+    utils.gems_assert_equal(x, inp)
+    result = flag_gems._index_put_impl_(x, device_indices, v, accumulate, False)
+    assert result is x
+    utils.gems_assert_close(x, expected, expected.dtype, atol=0)
+
+
+@pytest.mark.index_put_
+def test_index_put_duplicate_accumulate():
+    idx = torch.tensor([1, -3, 3])
+    values = torch.tensor([2.0, 4.0, 8.0])
+    expected = torch.zeros(4).index_put_((idx,), values, accumulate=True)
+    x = torch.zeros(4, device=flag_gems.device)
+    actual = flag_gems.index_put_(
+        x, (idx.to(flag_gems.device),), values.to(flag_gems.device), accumulate=True
+    )
+    assert actual is x
+    utils.gems_assert_close(actual, expected, torch.float32, atol=1e-5)
+
+
+@pytest.mark.index_put
+def test_index_put_accepts_expanded_input_without_mutation():
+    base = torch.arange(4, dtype=torch.float32).reshape(1, 4)
+    src = base.to(flag_gems.device).expand(3, 4)
+    indices = torch.tensor([1])
+    values = torch.full((1, 4), 7.0)
+    expected = torch.index_put(base.expand(3, 4), [indices], values)
+    actual = flag_gems.index_put(src, [indices.to(src.device)], values.to(src.device))
+    utils.gems_assert_close(actual, expected, expected.dtype, atol=1e-5)
+    utils.gems_assert_equal(src, base.expand(3, 4))
+
+
+@pytest.mark.index_put_
+@pytest.mark.parametrize("operand", ["values", "indices"])
+def test_index_put_overlap_guard_precedes_prepare(monkeypatch, operand):
+    import importlib
+
+    common = importlib.import_module("flag_gems.ops.index_put")
+    inp = torch.arange(4, dtype=torch.int64)
+    indices = [inp[:2] if operand == "indices" else torch.tensor([1, 2])]
+    values = inp[:2] if operand == "values" else torch.tensor([7, 8])
+    before = inp.clone()
+    # ATen source requires rejection; the repaired host guard is tested below.
+
+    def no_prepare(*args, **kwargs):
+        pytest.fail("overlap must be rejected before normalization or launch")
+
+    monkeypatch.setattr(common, "_prepare", no_prepare)
+    with pytest.raises(RuntimeError, match="single memory location"):
+        common.index_put_(inp, indices, values)
+    utils.gems_assert_equal(inp, before)
+
+
+@pytest.mark.index_put
+@pytest.mark.parametrize("expanded", [False, True])
+def test_index_put_boolean_normalized_once_public(monkeypatch, expanded):
+    import importlib
+
+    common = importlib.import_module("flag_gems.ops.index_put")
+    cpu = torch.tensor([1.0]).expand(4) if expanded else torch.arange(4.0)
+    mask = torch.tensor([True, False, True, False])
+    values = torch.tensor([7.0, 9.0])
+    expected = torch.ops.aten.index_put.default(cpu, [mask], values, False)
+    original = common.normalize_indices
+    calls = []
+
+    def counted(*args, **kwargs):
+        calls.append(True)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(common, "normalize_indices", counted)
+    inp = (
+        torch.tensor([1.0], device=flag_gems.device).expand(4)
+        if expanded
+        else cpu.to(flag_gems.device)
+    )
+    with _registered_dispatch("index_put"):
+        assert "index_put" in flag_gems.current_work_registrar.get_all_keys()
+        actual = torch.ops.aten.index_put.default(
+            inp, [mask.to(flag_gems.device)], values.to(flag_gems.device), False
+        )
+    assert len(calls) == 1
+    utils.gems_assert_close(actual, expected, expected.dtype, atol=1e-5)
+    utils.gems_assert_equal(inp, cpu)
+
+
+@pytest.mark.index_put_
+def test_index_put_disjoint_values_shared_storage_public():
+    expected = torch.arange(8, dtype=torch.float32)
+    expected[:4].index_put_((torch.tensor([0, 2]),), expected[6:])
+    storage = torch.arange(8, dtype=torch.float32, device=flag_gems.device)
+    target = storage[:4]
+    with _registered_dispatch("index_put_"):
+        result = torch.ops.aten.index_put_.default(
+            target, [torch.tensor([0, 2], device=flag_gems.device)], storage[6:], False
+        )
+    assert result is target
+    utils.gems_assert_equal(storage, expected)
 
 
 # #7205: an empty selection used to launch a zero-sized grid, which Ascend

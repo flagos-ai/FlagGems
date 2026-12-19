@@ -19,7 +19,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import broadcastable, libentry
+from flag_gems.utils import libentry
 from flag_gems.utils.shape_utils import bracket_next_power_of_2
 
 logger = logging.getLogger(__name__)
@@ -198,6 +198,8 @@ def masked_scatter_strided_kernel(
 
 def masked_scatter_impl(inp, mask, source, N, strided=False):
     true_count = mask.sum().item()
+    if true_count > source.numel():
+        raise RuntimeError("masked_scatter source has too few elements")
     if true_count == 0:
         return inp
 
@@ -272,41 +274,40 @@ def masked_scatter_impl(inp, mask, source, N, strided=False):
 
 def masked_scatter(inp, mask, source):
     logger.debug("GEMS_ASCEND MASKED_SCATTER")
+    from flag_gems.ops.masked_scatter import masked_scatter as common_scatter
 
-    assert broadcastable(
-        inp.shape, mask.shape
-    ), "The shapes of the `mask` and the `input` tensor must be broadcastable"
-
-    _, mask = torch.broadcast_tensors(inp, mask)
-
-    out = inp.clone()
-    if not out.is_contiguous():
-        out = out.contiguous()
-    if not mask.is_contiguous():
-        mask = mask.contiguous()
-    if not source.is_contiguous():
-        source = source.contiguous()
-
-    N = out.numel()
-
-    masked_scatter_impl(out, mask, source, N)
-
-    return out
+    return common_scatter(inp, mask, source)
 
 
 def masked_scatter_(inp, mask, source):
     logger.debug("GEMS_ASCEND MASKED_SCATTER_")
+    from flag_gems.ops.masked_scatter import _validate
+    from flag_gems.ops.masked_scatter import masked_scatter_ as common_scatter
 
-    assert broadcastable(inp.shape, mask.shape)
-    _, mask = torch.broadcast_tensors(inp, mask)
+    if inp.is_contiguous() or inp.numel() >= 2**31:
+        return common_scatter(inp, mask, source)
 
-    mask = mask if mask.is_contiguous() else mask.contiguous()
-    source = source if source.is_contiguous() else source.contiguous()
-
-    N = inp.numel()
-    if N == 0:
+    shape = _validate(inp, mask, source)
+    if shape != tuple(inp.shape):
+        raise RuntimeError("masked_scatter_ cannot expand its destination")
+    if torch._debug_has_internal_overlap(inp) == 1:
+        raise RuntimeError("masked_scatter_ destination has internal overlap")
+    if not inp.numel():
         return inp
 
-    masked_scatter_impl(inp, mask, source, N, strided=not inp.is_contiguous())
-
-    return inp
+    # The strided Ascend path reads block counts on the host. Captures and
+    # aliased inputs need the common path's device scan and staged write.
+    with torch_device_fn.device(inp.device):
+        if (
+            torch_device_fn.is_current_stream_capturing()
+            or torch._C._is_alias_of(inp, source)
+            or torch._C._is_alias_of(inp, mask)
+        ):
+            return common_scatter(inp, mask, source)
+        return masked_scatter_impl(
+            inp,
+            mask.expand(shape).contiguous(),
+            source.contiguous(),
+            inp.numel(),
+            strided=True,
+        )
