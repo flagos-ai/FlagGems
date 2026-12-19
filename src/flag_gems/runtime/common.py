@@ -46,6 +46,7 @@ class vendors(Enum):
 
 DEFAULT_STRATEGIES = {
     "addmm_hygon": ["default"] * 3,
+    "mm_w8a8_fp8_hygon": ["default"] * 6,
     "bmm_hygon": ["default"] * 15,
     "baddbmm_hygon": ["default"] * 18,
     "baddbmm_packed": ["default"] * 18,
@@ -212,6 +213,7 @@ DEFAULT_STRATEGIES = {
 
 OP_KEY_ORDERS = {
     "addmm_hygon": ["M", "N", "K"],
+    "mm_w8a8_fp8_hygon": ["M", "N", "K", "SA_SCALAR", "SB_SCALAR", "DEVICE"],
     "bmm_hygon": [
         "BATCH",
         "M",
