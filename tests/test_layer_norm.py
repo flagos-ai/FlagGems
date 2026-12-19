@@ -113,6 +113,13 @@ LAYER_NORM_BACKWARD_CASES = [(shape, shape[1:]) for shape in LAYER_NORM_SHAPES]
         ((4, 8, 8), (8, 8)),
         ((4, 4, 4, 4), (4, 4, 4)),
         pytest.param(
+            (16, 8, 768),
+            (8, 768),
+            marks=pytest.mark.skipif(
+                flag_gems.vendor_name != "hygon", reason="Hygon persistent row kernel"
+            ),
+        ),
+        pytest.param(
             (4, 40999),
             (40999,),
             marks=pytest.mark.skipif(
