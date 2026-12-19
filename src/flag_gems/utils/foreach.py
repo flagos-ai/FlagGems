@@ -2071,10 +2071,18 @@ def _retain_capture_meta(meta: torch.Tensor) -> None:
         _CAPTURE_META.append(meta)
 
 
+def _pin_for_capture(host: torch.Tensor, device: Any) -> torch.Tensor:
+    """Pin a CPU staging tensor before a capture-time CUDA H2D copy."""
+    dev = device if isinstance(device, torch.device) else torch.device(device)
+    if dev.type == "cuda":
+        return host.pin_memory()
+    return host
+
+
 def _meta_from_values(
     values: List[int], device: Any, keep_host: bool = False
 ) -> torch.Tensor:
-    """Build an int64 device tensor holding ``values`` (one pageable H2D copy).
+    """Build an int64 device tensor holding ``values`` (one H2D copy; pinned when capturing).
 
     ``array.array`` + ``frombuffer`` skips the generic sequence-to-tensor path,
     and going through ``empty`` + ``copy_`` sidesteps the dispatcher's
@@ -2091,6 +2099,8 @@ def _meta_from_values(
     """
     host = torch.frombuffer(array.array("q", values), dtype=torch.int64)
     out = torch.empty(len(values), dtype=torch.int64, device=device)
+    if keep_host:
+        host = _pin_for_capture(host, out.device)
     if (
         _ATEN_COPY_REDISPATCH is None
         or _ATEN_COMPOSITE_KEYSET is None
@@ -3229,9 +3239,14 @@ def _launch_scalar_group(
         scalar_buf = meta  # unused by the kernel; keeps the pointer slot valid
         scalar_value = common
     else:
-        scalar_buf = torch.tensor([float(v) for v in vals], dtype=s_dtype).to(
-            device, non_blocking=True
-        )
+        capturing = _capture_active()
+        host = torch.tensor([float(v) for v in vals], dtype=s_dtype)
+        if capturing:
+            host = _pin_for_capture(host, device)
+        scalar_buf = host.to(device, non_blocking=True)
+        if capturing:
+            _CAPTURE_HOST.append(host)
+            _retain_capture_meta(scalar_buf)
         scalar_value = 0.0
     kernel = (
         foreach_binary_scalar_kernel_p4
@@ -3431,6 +3446,8 @@ def _ternary_upload(values: List[Any], dtype: torch.dtype, device: Any) -> torch
     capturing = _capture_active()
     if _ATEN_COPY_REDISPATCH is None or _ATEN_COMPOSITE_KEYSET is None:
         host = torch.tensor([float(v) for v in values], dtype=dtype)
+        if capturing:
+            host = _pin_for_capture(host, device)
         out = host.to(device, non_blocking=True)
         if capturing:
             _CAPTURE_HOST.append(host)
@@ -3449,6 +3466,8 @@ def _ternary_upload(values: List[Any], dtype: torch.dtype, device: Any) -> torch
         code = _TERNARY_PACK_CODES.get(dtype)
         if code is None:
             host = torch.tensor([float(v) for v in values], dtype=dtype)
+            if capturing:
+                host = _pin_for_capture(host, device)
             out = host.to(device, non_blocking=True)
             if capturing:
                 _CAPTURE_HOST.append(host)
@@ -3462,6 +3481,8 @@ def _ternary_upload(values: List[Any], dtype: torch.dtype, device: Any) -> torch
             # A non-real entry: keep the conversion error the generic path
             # raised rather than ``struct.error``.
             host = torch.tensor([float(v) for v in values], dtype=dtype)
+            if capturing:
+                host = _pin_for_capture(host, device)
             out = host.to(device, non_blocking=True)
             if capturing:
                 _CAPTURE_HOST.append(host)
@@ -3469,6 +3490,8 @@ def _ternary_upload(values: List[Any], dtype: torch.dtype, device: Any) -> torch
             return out
         host_dtype = dtype
     out = torch.empty(len(values), dtype=host_dtype, device=device)
+    if capturing:
+        host = _pin_for_capture(host, out.device)
     if out.device.type == "npu":
         # Ascend NPU registers aten::_copy_from under PrivateUse1, not under
         # CompositeExplicitAutograd.  Redispatching at CompositeExplicitAutograd
