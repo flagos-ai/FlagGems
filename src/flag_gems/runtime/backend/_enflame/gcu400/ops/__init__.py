@@ -123,6 +123,7 @@ from .addmm import addmm, addmm_out
 from .addmm_dtype import addmm_dtype, addmm_dtype_out
 from .add_rms_norm import add_rms_norm
 from .addmv import addmv, addmv_out
+from .addmv import addmv_backward
 from .alias import alias_backward
 from .alias import alias
 from .alias_copy import alias_copy, alias_copy_out
@@ -351,6 +352,7 @@ from .hstack import hstack
 from .hypot import hypot, hypot_backward, hypot_out
 from .i0 import i0, i0_, i0_out
 from .index import index
+from .index import index_backward
 from .index_add import index_add, index_add_
 from .index_add import index_add_backward
 from .index_copy import index_copy, index_copy_
@@ -442,6 +444,7 @@ from .multi_margin_loss_out import multi_margin_loss_out
 from .multinomial import multinomial
 from .multiply_ import multiply_
 from .mv import mv
+from .mv import mv_backward
 from .nan_to_num import nan_to_num
 from .native_layer_norm import native_layer_norm
 from .ne import ne, ne_scalar
@@ -607,6 +610,7 @@ from .upsample_nearest2d import upsample_nearest2d
 from .var import var, var_correction, var_dim
 from .var_mean import var_mean
 from .vector_norm import vector_norm
+from .vector_norm import linalg_vector_norm, linalg_vector_norm_backward
 from .view_copy import view_copy
 from .vstack__opt import vstack
 from .where import (  # noqa: F401
@@ -655,6 +659,7 @@ from .lu_solve import lu_solve, lu_solve_out
 from .nanmean import nanmean, nanmean_out
 from .polygamma import polygamma, polygamma_, polygamma_out
 from .put import put, put_out
+from .put import put_backward
 from .scaled_mm import scaled_mm, scaled_mm_out
 from .slogdet import slogdet
 from .trapz import trapz
@@ -1037,6 +1042,7 @@ from .adaptive_max_pool2d import adaptive_max_pool2d
 from .adaptive_max_pool3d_backward import adaptive_max_pool3d_backward
 from .addbmm import addbmm, addbmm_, addbmm_backward
 from .addcdiv import addcdiv, addcdiv_, addcdiv_out
+from .addcdiv import addcdiv_backward
 from .addcmul__common import addcmul_
 from .addmm_ import addmm_
 from .addmv_ import addmv_
@@ -1102,6 +1108,7 @@ from .channel_shuffle import channel_shuffle
 from .channel_shuffle_backward import channel_shuffle_backward
 from .cholesky_inverse import cholesky_inverse
 from .cholesky_solve import cholesky_solve, cholesky_solve_out
+from .cholesky_solve import cholesky_solve_backward
 from .choose_qparams_optimized import choose_qparams_optimized
 from .choose_qparams_per_tensor import choose_qparams_per_tensor
 from .chunk import chunk
@@ -1365,6 +1372,7 @@ from .linalg_matrix_rank import (
 from .linalg_matrix_sqrth import linalg_matrix_sqrth, linalg_matrix_sqrth_out
 from .linalg_multi_dot import linalg_multi_dot, linalg_multi_dot_out
 from .linalg_pinv import linalg_pinv, linalg_pinv_out
+from .linalg_pinv import linalg_pinv_backward
 from .linalg_polar import linalg_polar_out
 from .linalg_polar import linalg_polar_backward
 from .linalg_qr import linalg_qr, linalg_qr_out
@@ -1723,6 +1731,7 @@ from .triangular_indices import tril_indices, triu_indices
 from .triangular_solve import triangular_solve, triangular_solve_out
 from .triangular_solve_backward import triangular_solve_backward
 from .trilinear import _trilinear, _trilinear_out
+from .trilinear import trilinear_backward
 from .triplet_margin_loss import triplet_margin_loss
 from .triu import triu, triu_
 from .true_divide import true_divide_tensor
@@ -2223,6 +2232,7 @@ __all__ = [
     "addbmm_backward",
     "addcdiv",
     "addcdiv_",
+    "addcdiv_backward",
     "addcdiv_out",
     "addcmul",
     "addcmul_",
@@ -2235,6 +2245,7 @@ __all__ = [
     "addmm_out",
     "addmv",
     "addmv_",
+    "addmv_backward",
     "addmv_out",
     "addr",
     "addr_",
@@ -2404,6 +2415,7 @@ __all__ = [
     "cholesky",
     "cholesky_inverse",
     "cholesky_solve",
+    "cholesky_solve_backward",
     "cholesky_solve_out",
     "choose_qparams_optimized",
     "choose_qparams_per_tensor",
@@ -2776,6 +2788,7 @@ __all__ = [
     "index_add",
     "index_add_",
     "index_add_backward",
+    "index_backward",
     "index_copy",
     "index_copy_",
     "index_copy_backward",
@@ -2902,6 +2915,7 @@ __all__ = [
     "linalg_multi_dot_out",
     "linalg_norm",
     "linalg_pinv",
+    "linalg_pinv_backward",
     "linalg_pinv_out",
     "linalg_polar",
     "linalg_polar_backward",
@@ -2922,6 +2936,8 @@ __all__ = [
     "linalg_vander",
     "linalg_vecdot",
     "linalg_vecdot_out",
+    "linalg_vector_norm",
+    "linalg_vector_norm_backward",
     "linear",
     "linear_backward",
     "linspace",
@@ -3059,6 +3075,7 @@ __all__ = [
     "multiply",
     "multiply_",
     "mv",
+    "mv_backward",
     "mvlgamma",
     "mvlgamma_",
     "nan_to_num",
@@ -3164,6 +3181,7 @@ __all__ = [
     "prod_dim",
     "put",
     "put_",
+    "put_backward",
     "put_out",
     "quantile",
     "quantize_per_channel",
@@ -3554,6 +3572,7 @@ __all__ = [
     "tril_",
     "tril_indices",
     "tril_out",
+    "trilinear_backward",
     "triplet_margin_loss",
     "triu",
     "triu_",

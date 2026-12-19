@@ -47,7 +47,13 @@ def _real_cross_component(
     lhs_b,
     rhs_b,
     ELEMENT_TY: tl.constexpr,
+    MATCH_ATEN_ROUNDING: tl.constexpr,
 ):
+    if tl.constexpr(ELEMENT_TY == tl.bfloat16 and MATCH_ATEN_ROUNDING):
+        # aten bf16 linalg_cross rounds every product and difference to bf16.
+        left = (lhs_a.to(tl.float32) * rhs_a.to(tl.float32)).to(ELEMENT_TY)
+        right = (lhs_b.to(tl.float32) * rhs_b.to(tl.float32)).to(ELEMENT_TY)
+        return (left.to(tl.float32) - right.to(tl.float32)).to(ELEMENT_TY)
     if tl.constexpr(ELEMENT_TY == tl.float16) or tl.constexpr(
         ELEMENT_TY == tl.bfloat16
     ):
@@ -65,6 +71,7 @@ def _linalg_cross_real_kernel(
     other_ptr,
     output_ptr,
     num_vectors,
+    MATCH_ATEN_ROUNDING: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     """Compute a block of contiguous, real three-component cross products."""
@@ -80,9 +87,15 @@ def _linalg_cross_real_kernel(
     other_2 = tl.load(other_ptr + offsets + 2, mask=mask, other=0.0)
 
     element_ty = input_ptr.dtype.element_ty
-    output_0 = _real_cross_component(input_1, other_2, input_2, other_1, element_ty)
-    output_1 = _real_cross_component(input_2, other_0, input_0, other_2, element_ty)
-    output_2 = _real_cross_component(input_0, other_1, input_1, other_0, element_ty)
+    output_0 = _real_cross_component(
+        input_1, other_2, input_2, other_1, element_ty, MATCH_ATEN_ROUNDING
+    )
+    output_1 = _real_cross_component(
+        input_2, other_0, input_0, other_2, element_ty, MATCH_ATEN_ROUNDING
+    )
+    output_2 = _real_cross_component(
+        input_0, other_1, input_1, other_0, element_ty, MATCH_ATEN_ROUNDING
+    )
     tl.store(output_ptr + offsets, output_0, mask=mask)
     tl.store(output_ptr + offsets + 1, output_1, mask=mask)
     tl.store(output_ptr + offsets + 2, output_2, mask=mask)
@@ -251,6 +264,7 @@ def _linalg_cross_real_strided_kernel(
     OUTPUT_OUTER1_STRIDE: tl.constexpr,
     OUTPUT_COMPONENT_STRIDE: tl.constexpr,
     OUTER1_SIZE: tl.constexpr,
+    MATCH_ATEN_ROUNDING: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     vector_offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -278,9 +292,15 @@ def _linalg_cross_real_strided_kernel(
     )
 
     element_ty = input_ptr.dtype.element_ty
-    output_0 = _real_cross_component(input_1, other_2, input_2, other_1, element_ty)
-    output_1 = _real_cross_component(input_2, other_0, input_0, other_2, element_ty)
-    output_2 = _real_cross_component(input_0, other_1, input_1, other_0, element_ty)
+    output_0 = _real_cross_component(
+        input_1, other_2, input_2, other_1, element_ty, MATCH_ATEN_ROUNDING
+    )
+    output_1 = _real_cross_component(
+        input_2, other_0, input_0, other_2, element_ty, MATCH_ATEN_ROUNDING
+    )
+    output_2 = _real_cross_component(
+        input_0, other_1, input_1, other_0, element_ty, MATCH_ATEN_ROUNDING
+    )
     tl.store(output_ptr + output_base, output_0, mask=mask)
     tl.store(
         output_ptr + output_base + OUTPUT_COMPONENT_STRIDE,
@@ -491,6 +511,7 @@ def _linalg_cross_real_lastdim_broadcast_kernel(
     num_vectors,
     INPUT_VECTORS: tl.constexpr,
     OTHER_VECTORS: tl.constexpr,
+    MATCH_ATEN_ROUNDING: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     vectors = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -507,9 +528,15 @@ def _linalg_cross_real_lastdim_broadcast_kernel(
     other_2 = tl.load(other_ptr + other_base + 2, mask=mask, other=0.0)
 
     element_ty = input_ptr.dtype.element_ty
-    output_0 = _real_cross_component(input_1, other_2, input_2, other_1, element_ty)
-    output_1 = _real_cross_component(input_2, other_0, input_0, other_2, element_ty)
-    output_2 = _real_cross_component(input_0, other_1, input_1, other_0, element_ty)
+    output_0 = _real_cross_component(
+        input_1, other_2, input_2, other_1, element_ty, MATCH_ATEN_ROUNDING
+    )
+    output_1 = _real_cross_component(
+        input_2, other_0, input_0, other_2, element_ty, MATCH_ATEN_ROUNDING
+    )
+    output_2 = _real_cross_component(
+        input_0, other_1, input_1, other_0, element_ty, MATCH_ATEN_ROUNDING
+    )
     tl.store(output_ptr + output_base, output_0, mask=mask)
     tl.store(output_ptr + output_base + 1, output_1, mask=mask)
     tl.store(output_ptr + output_base + 2, output_2, mask=mask)
@@ -571,6 +598,7 @@ def _linalg_cross_real_dim1_3d_kernel(
     INNER_SIZE: tl.constexpr,
     INPUT_BATCH_STRIDE: tl.constexpr,
     OTHER_BATCH_STRIDE: tl.constexpr,
+    MATCH_ATEN_ROUNDING: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     vectors = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -589,9 +617,15 @@ def _linalg_cross_real_dim1_3d_kernel(
     other_2 = tl.load(other_ptr + other_base + 2 * INNER_SIZE, mask=mask, other=0.0)
 
     element_ty = input_ptr.dtype.element_ty
-    output_0 = _real_cross_component(input_1, other_2, input_2, other_1, element_ty)
-    output_1 = _real_cross_component(input_2, other_0, input_0, other_2, element_ty)
-    output_2 = _real_cross_component(input_0, other_1, input_1, other_0, element_ty)
+    output_0 = _real_cross_component(
+        input_1, other_2, input_2, other_1, element_ty, MATCH_ATEN_ROUNDING
+    )
+    output_1 = _real_cross_component(
+        input_2, other_0, input_0, other_2, element_ty, MATCH_ATEN_ROUNDING
+    )
+    output_2 = _real_cross_component(
+        input_0, other_1, input_1, other_0, element_ty, MATCH_ATEN_ROUNDING
+    )
     tl.store(output_ptr + output_base, output_0, mask=mask)
     tl.store(
         output_ptr + output_base + INNER_SIZE,
@@ -787,7 +821,9 @@ def _get_strided_layout(input, other, output, dim):
     )
 
 
-def _launch_linalg_cross_kernel(input, other, output, dim, layout=None):
+def _launch_linalg_cross_kernel(
+    input, other, output, dim, layout=None, match_aten_rounding=False
+):
     num_vectors = output.numel() // 3
     if num_vectors == 0:
         return
@@ -846,6 +882,7 @@ def _launch_linalg_cross_kernel(input, other, output, dim, layout=None):
                     other,
                     output,
                     num_vectors,
+                    MATCH_ATEN_ROUNDING=match_aten_rounding,
                     BLOCK_SIZE=block_size,
                     num_warps=4,
                 )
@@ -874,12 +911,13 @@ def _launch_linalg_cross_kernel(input, other, output, dim, layout=None):
                     OUTPUT_OUTER1_STRIDE=output_outer[1],
                     OUTPUT_COMPONENT_STRIDE=output_component,
                     OUTER1_SIZE=outer1_size,
+                    MATCH_ATEN_ROUNDING=match_aten_rounding,
                     BLOCK_SIZE=block_size,
                     num_warps=4,
                 )
 
 
-def _launch_lastdim_broadcast_kernel(input, other, output):
+def _launch_lastdim_broadcast_kernel(input, other, output, match_aten_rounding=False):
     num_vectors = output.numel() // 3
     block_size = 128 if output.is_complex() else 256
     grid = (triton.cdiv(num_vectors, block_size),)
@@ -903,12 +941,13 @@ def _launch_lastdim_broadcast_kernel(input, other, output):
                 num_vectors,
                 INPUT_VECTORS=input.numel() // 3,
                 OTHER_VECTORS=other.numel() // 3,
+                MATCH_ATEN_ROUNDING=match_aten_rounding,
                 BLOCK_SIZE=block_size,
                 num_warps=4,
             )
 
 
-def _launch_dim1_3d_kernel(input, other, output):
+def _launch_dim1_3d_kernel(input, other, output, match_aten_rounding=False):
     num_vectors = output.numel() // 3
     is_small = num_vectors <= 32
     block_size = (
@@ -942,12 +981,13 @@ def _launch_dim1_3d_kernel(input, other, output):
                 INNER_SIZE=output.shape[2],
                 INPUT_BATCH_STRIDE=input_batch_stride,
                 OTHER_BATCH_STRIDE=other_batch_stride,
+                MATCH_ATEN_ROUNDING=match_aten_rounding,
                 BLOCK_SIZE=block_size,
                 num_warps=num_warps,
             )
 
 
-def _linalg_cross_impl(input, other, dim, output=None):
+def _linalg_cross_impl(input, other, dim, output=None, _match_aten_rounding=False):
     dim, output_shape = _validate_inputs(input, other, dim)
     input = _resolve_view(input)
     other = _resolve_view(other)
@@ -972,7 +1012,13 @@ def _linalg_cross_impl(input, other, dim, output=None):
             and output.is_contiguous()
         )
         if fast_contiguous:
-            _launch_linalg_cross_kernel(input, other, output, dim)
+            _launch_linalg_cross_kernel(
+                input,
+                other,
+                output,
+                dim,
+                match_aten_rounding=_match_aten_rounding,
+            )
             return output
 
         if (
@@ -982,7 +1028,9 @@ def _linalg_cross_impl(input, other, dim, output=None):
             and other.is_contiguous()
             and output.is_contiguous()
         ):
-            _launch_lastdim_broadcast_kernel(input, other, output)
+            _launch_lastdim_broadcast_kernel(
+                input, other, output, match_aten_rounding=_match_aten_rounding
+            )
             return output
 
         if (
@@ -994,7 +1042,9 @@ def _linalg_cross_impl(input, other, dim, output=None):
             and other.shape[2] == output.shape[2]
             and output.is_contiguous()
         ):
-            _launch_dim1_3d_kernel(input, other, output)
+            _launch_dim1_3d_kernel(
+                input, other, output, match_aten_rounding=_match_aten_rounding
+            )
             return output
 
         layout = _get_strided_layout(input, other, output, dim)
@@ -1004,12 +1054,19 @@ def _linalg_cross_impl(input, other, dim, output=None):
             output,
             dim,
             layout,
+            match_aten_rounding=_match_aten_rounding,
         )
         return output
 
     input_moved, other_moved, output_dim = _prepare_inputs(input, other, dim)
     output_moved = torch.empty_like(input_moved)
-    _launch_linalg_cross_kernel(input_moved, other_moved, output_moved, -1)
+    _launch_linalg_cross_kernel(
+        input_moved,
+        other_moved,
+        output_moved,
+        -1,
+        match_aten_rounding=_match_aten_rounding,
+    )
     result = output_moved.movedim(-1, output_dim).contiguous()
     if output is not None:
         output.copy_(result)
@@ -1073,17 +1130,17 @@ def _linalg_cross_backward_kernel(
         )
         tl.store(
             grad_input_ptr + grad_input_base,
-            _real_cross_component(other_1, grad_2, other_2, grad_1, element_ty),
+            _real_cross_component(other_1, grad_2, other_2, grad_1, element_ty, True),
             mask=mask,
         )
         tl.store(
             grad_input_ptr + grad_input_base + GRAD_INPUT_COMPONENT_STRIDE,
-            _real_cross_component(other_2, grad_0, other_0, grad_2, element_ty),
+            _real_cross_component(other_2, grad_0, other_0, grad_2, element_ty, True),
             mask=mask,
         )
         tl.store(
             grad_input_ptr + grad_input_base + 2 * GRAD_INPUT_COMPONENT_STRIDE,
-            _real_cross_component(other_0, grad_1, other_1, grad_0, element_ty),
+            _real_cross_component(other_0, grad_1, other_1, grad_0, element_ty, True),
             mask=mask,
         )
 
@@ -1101,17 +1158,17 @@ def _linalg_cross_backward_kernel(
         )
         tl.store(
             grad_other_ptr + grad_other_base,
-            _real_cross_component(grad_1, input_2, grad_2, input_1, element_ty),
+            _real_cross_component(grad_1, input_2, grad_2, input_1, element_ty, True),
             mask=mask,
         )
         tl.store(
             grad_other_ptr + grad_other_base + GRAD_OTHER_COMPONENT_STRIDE,
-            _real_cross_component(grad_2, input_0, grad_0, input_2, element_ty),
+            _real_cross_component(grad_2, input_0, grad_0, input_2, element_ty, True),
             mask=mask,
         )
         tl.store(
             grad_other_ptr + grad_other_base + 2 * GRAD_OTHER_COMPONENT_STRIDE,
-            _real_cross_component(grad_0, input_1, grad_1, input_0, element_ty),
+            _real_cross_component(grad_0, input_1, grad_1, input_0, element_ty, True),
             mask=mask,
         )
 
@@ -1144,17 +1201,17 @@ def _linalg_cross_backward_contiguous_kernel(
         other_2 = tl.load(other_ptr + offsets + 2, mask=mask, other=0.0)
         tl.store(
             grad_input_ptr + offsets,
-            _real_cross_component(other_1, grad_2, other_2, grad_1, element_ty),
+            _real_cross_component(other_1, grad_2, other_2, grad_1, element_ty, True),
             mask=mask,
         )
         tl.store(
             grad_input_ptr + offsets + 1,
-            _real_cross_component(other_2, grad_0, other_0, grad_2, element_ty),
+            _real_cross_component(other_2, grad_0, other_0, grad_2, element_ty, True),
             mask=mask,
         )
         tl.store(
             grad_input_ptr + offsets + 2,
-            _real_cross_component(other_0, grad_1, other_1, grad_0, element_ty),
+            _real_cross_component(other_0, grad_1, other_1, grad_0, element_ty, True),
             mask=mask,
         )
 
@@ -1164,17 +1221,17 @@ def _linalg_cross_backward_contiguous_kernel(
         input_2 = tl.load(input_ptr + offsets + 2, mask=mask, other=0.0)
         tl.store(
             grad_other_ptr + offsets,
-            _real_cross_component(grad_1, input_2, grad_2, input_1, element_ty),
+            _real_cross_component(grad_1, input_2, grad_2, input_1, element_ty, True),
             mask=mask,
         )
         tl.store(
             grad_other_ptr + offsets + 1,
-            _real_cross_component(grad_2, input_0, grad_0, input_2, element_ty),
+            _real_cross_component(grad_2, input_0, grad_0, input_2, element_ty, True),
             mask=mask,
         )
         tl.store(
             grad_other_ptr + offsets + 2,
-            _real_cross_component(grad_0, input_1, grad_1, input_0, element_ty),
+            _real_cross_component(grad_0, input_1, grad_1, input_0, element_ty, True),
             mask=mask,
         )
 
@@ -1403,12 +1460,24 @@ def linalg_cross_backward(
     if needs_input_grad[0]:
         lhs = _materialize_lazy_view(other.conj()) if other.is_complex() else other
         grad_input = _sum_broadcast_gradient(
-            _linalg_cross_impl(lhs, grad_output, dim), input.shape
+            _linalg_cross_impl(
+                lhs,
+                grad_output,
+                dim,
+                _match_aten_rounding=not input.is_complex(),
+            ),
+            input.shape,
         )
     if needs_input_grad[1]:
         lhs = _materialize_lazy_view(input.conj()) if input.is_complex() else input
         grad_other = _sum_broadcast_gradient(
-            _linalg_cross_impl(grad_output, lhs, dim), other.shape
+            _linalg_cross_impl(
+                grad_output,
+                lhs,
+                dim,
+                _match_aten_rounding=not input.is_complex(),
+            ),
+            other.shape,
         )
     return grad_input, grad_other
 

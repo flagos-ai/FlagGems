@@ -502,8 +502,7 @@ class IndexFunction:
 _index_func = IndexFunction()
 
 
-def index(inp, indices):
-    logger.debug("GEMS_ENFLAME_GCU400 INDEX")
+def _index_forward(inp, indices):
     original_indices = list(indices)
     indices = list(indices)
 
@@ -646,6 +645,40 @@ def index(inp, indices):
         out = result
 
     return out.contiguous()
+
+
+def index_backward(grad_output, indices, input_size):
+    logger.debug("GEMS_ENFLAME_GCU400 INDEX_BACKWARD")
+    from .index_put import index_put_
+
+    compute_dtype = (
+        torch.float32
+        if grad_output.dtype in (torch.float16, torch.bfloat16)
+        else grad_output.dtype
+    )
+    inp = torch.zeros(input_size, dtype=compute_dtype, device=grad_output.device)
+    out = index_put_(inp, list(indices), grad_output.to(compute_dtype), accumulate=True)
+    return out.to(grad_output.dtype)
+
+
+class IndexOpFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, indices):
+        ctx.indices = list(indices)
+        ctx.input_size = tuple(inp.shape)
+        return _index_forward(inp, indices)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return (
+            index_backward(grad_output, ctx.indices, ctx.input_size),
+            None,
+        )
+
+
+def index(inp, indices):
+    logger.debug("GEMS_ENFLAME_GCU400 INDEX")
+    return IndexOpFunction.apply(inp, list(indices))
 
 
 # ============================================================================

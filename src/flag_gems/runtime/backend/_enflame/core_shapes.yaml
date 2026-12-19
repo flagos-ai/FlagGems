@@ -139,6 +139,15 @@ nll_loss_forward_backward:
     - [2048, 1024]
   shape_desc: "N, C"
 
+# benchmark/test_nll_loss2d_forward_backward.py yields 4-D (N, C, H, W) shapes.
+nll_loss2d_forward_backward:
+  shapes:
+    - [2, 7, 3, 5]
+    - [4, 16, 16, 16]
+    - [8, 64, 32, 32]
+    - [8, 128, 64, 64]
+  shape_desc: "N, C, H, W"
+
 # benchmark/test_cat_backward.py builds the second input as (shape[0] + 1, shape[1]),
 # so the 3-D DEFAULT_SHAPES entries raise a rank-mismatch before the op runs.
 cat_backward:
@@ -979,3 +988,31 @@ roll:
     - [4096, 4096]
     - [64, 512, 512]
     - [256, 1024, 1024]
+
+# The shared 1024**3 shapes push the native torch.take baseline past the benchmark timeout; keep 2-D/3-D shapes only.
+take: &take_shapes
+  shapes:
+    - [64, 64]
+    - [4096, 4096]
+    - [64, 512, 512]
+  shape_desc: "M, N"
+
+take_out:
+  <<: *take_shapes
+
+ormqr_backward:
+  shapes:
+    - [8, 4, 3]
+    - [32, 16, 16]
+    - [64, 32, 32]
+    - [128, 64, 64]
+  shape_desc: "Frozen backward30 ormqr input shape"
+
+# Pin the shared cholesky_inverse_backward (batch, n) ladder; the generic Benchmark shapes expand to 4096^3 factors and OOM.
+cholesky_inverse_backward:
+  shapes:
+    - [1, 4]
+    - [2, 16]
+    - [4, 32]
+    - [2, 64]
+  shape_desc: "backward input shape"

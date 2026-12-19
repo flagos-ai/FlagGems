@@ -635,7 +635,10 @@ def _capture_step(op, params, grads, mbs, opts):
     for _ in range(3):
         op(params, grads, mbs, **opts)
     device_fn.synchronize()
-    graph_cls = getattr(device_fn, "CUDAGraph", None) or device_fn.MUSAGraph
+    if flag_gems.vendor_name == "enflame":
+        graph_cls = device_fn.GCUGraph
+    else:
+        graph_cls = getattr(device_fn, "CUDAGraph", None) or device_fn.MUSAGraph
     graph = graph_cls()
     with device_fn.graph(graph):
         op(params, grads, mbs, **opts)
