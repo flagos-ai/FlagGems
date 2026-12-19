@@ -1959,6 +1959,7 @@ from flag_gems.ops.vander import vander
 from flag_gems.ops.var import var, var_correction, var_dim
 from flag_gems.ops.var_mean import var_mean
 from flag_gems.ops.vdot import vdot
+from flag_gems.ops.vdot_backward import vdot_backward
 from flag_gems.ops.vector_norm import (
     linalg_vector_norm,
     linalg_vector_norm_backward,
@@ -3866,6 +3867,7 @@ __all__ = [
     "var_dim",
     "var_mean",
     "vdot",
+    "vdot_backward",
     "vector_norm",
     "version",
     "view_as_complex_copy",
