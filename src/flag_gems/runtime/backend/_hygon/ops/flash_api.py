@@ -14,6 +14,7 @@
 
 import logging
 import math
+import os
 
 import torch
 import triton
@@ -769,12 +770,20 @@ def mha_fwd(
                 and softmax_scale > 0
                 and k.stride() == v.stride()
             ):
-                # Rounding the running softmax weights to BF16 makes the
-                # result sensitive to where the key blocks end.
+                # BF16 softmax rounding depends on the key-block boundaries.
+                # Match an explicitly pinned peer launch during cross-backend
+                # comparison. The existing 128-key mode remains the default.
+                block_n = int(
+                    os.environ.get("FLAGGEMS_HYGON_BF16_FLASH_BLOCK_N", "128")
+                )
+                if block_n not in (32, 128):
+                    raise ValueError(
+                        "FLAGGEMS_HYGON_BF16_FLASH_BLOCK_N must be 32 or 128"
+                    )
                 return flash_fwd_kernel_wide_k[(Q // 64, H * B)](
                     *params.args(),
                     BLOCK_M=64,
-                    BLOCK_N=128,
+                    BLOCK_N=block_n,
                     num_warps=4,
                     num_stages=1,
                     MATCH_BF16_ROUNDING=True,
