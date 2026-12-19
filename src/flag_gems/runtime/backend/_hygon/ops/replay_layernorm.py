@@ -13,6 +13,7 @@
 # limitations under the License.
 
 """Optional FP32 LayerNorm arithmetic for cross-device regression replay."""
+
 import functools
 import gzip
 import hashlib
