@@ -18,7 +18,7 @@
     "enabled": true
   },
   {
-    "backend": "enflame-tops1106",
+    "backend": "enflame-tops1929",
     "vendor": "enflame",
     "runner_label": "enflame",
     "command_aliases": ["enflame"],
@@ -27,7 +27,7 @@
     "enabled": true,
     "containerized": true,
     "container": {
-      "image": "harbor.baai.ac.cn/flagos-runtime/flagos-runtime-enflame-tops1.10.6:2.3.0",
+      "image": "harbor.baai.ac.cn/flagos-runtime/flagos-runtime-enflame-tops1.9.29:2.3.0",
       "options": "--privileged -v /dev:/dev --shm-size=256g --ulimit memlock=-1 --ulimit stack=67108864",
       "volumes": [],
       "runs_on_default": "enflame-s60-tmp1",
@@ -134,6 +134,7 @@
     "vendor": "nvidia",
     "runner_label": "h20-cu128",
     "command_aliases": ["h20-cu128", "h100"],
+    "command_runners": {"h100": "h100"},
     "compiler": "triton",
     "label": "vendor/NVIDIA",
     "gpu_check": "tools/gpu_check_nvidia.sh",
@@ -144,6 +145,7 @@
     "vendor": "nvidia",
     "runner_label": "h20",
     "command_aliases": ["h20", "a100"],
+    "command_runners": {"a100": "a100"},
     "label": "vendor/NVIDIA",
     "gpu_check": "tools/gpu_check_nvidia.sh",
     "enabled": true
