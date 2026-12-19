@@ -97,6 +97,130 @@ def test_mm_broadcast_stride_zero(dtype):
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=K, atol=_mm_atol_base())
 
 
+_HOPPER_ONLY = pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia"
+    or not torch.cuda.is_available()
+    or torch.cuda.get_device_capability()[0] != 9,
+    reason="Hopper MM layout regression (issue #2489)",
+)
+_HOPPER_MM_DTYPES = [*GEMM_DTYPES, torch.float32]
+
+
+@pytest.mark.mm
+@_HOPPER_ONLY
+@pytest.mark.parametrize("dtype", _HOPPER_MM_DTYPES)
+@pytest.mark.parametrize("M, N, K", [(64, 64, 64), (256, 128, 256)])
+@pytest.mark.parametrize("pad", [1, 8], ids=["unaligned", "aligned"])
+def test_mm_gapped_row_stride(dtype, M, N, K, pad):
+    """A gapped row-major view may have an unaligned outer stride."""
+    a = torch.randn((M, K + pad), dtype=dtype, device=flag_gems.device)[:, :K]
+    b = torch.randn((K, N), dtype=dtype, device=flag_gems.device)
+    assert a.stride() == (K + pad, 1)
+
+    ref_out = torch.mm(utils.to_reference(a, True), utils.to_reference(b, True))
+    res_out = flag_gems.mm(a, b)
+
+    utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=K)
+
+
+@pytest.mark.mm
+@_HOPPER_ONLY
+@pytest.mark.parametrize("dtype", _HOPPER_MM_DTYPES)
+@pytest.mark.parametrize("pad", [1, 8], ids=["unaligned", "aligned"])
+def test_mm_gapped_column_stride(dtype, pad):
+    M, N, K = 256, 128, 256
+    a = torch.randn((M, K), dtype=dtype, device=flag_gems.device)
+    b = torch.randn((N, K + pad), dtype=dtype, device=flag_gems.device)[:, :K].t()
+    assert b.stride() == (1, K + pad)
+
+    ref_out = torch.mm(utils.to_reference(a, True), utils.to_reference(b, True))
+    res_out = flag_gems.mm(a, b)
+
+    utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=K)
+
+
+@pytest.mark.mm
+@_HOPPER_ONLY
+@pytest.mark.parametrize("dtype", _HOPPER_MM_DTYPES)
+@pytest.mark.parametrize(
+    "M, N", [(1, 64), (495, 256)], ids=["single-row", "unaligned-transpose"]
+)
+def test_mm_transposed_input_layout(dtype, M, N):
+    """A transpose can have an unaligned descriptor stride even at M == 1."""
+    K = 64
+    a = torch.randn((K, M), dtype=dtype, device=flag_gems.device).t()
+    b = torch.randn((K, N), dtype=dtype, device=flag_gems.device)
+    assert a.stride() == (1, M)
+
+    ref_out = torch.mm(utils.to_reference(a, True), utils.to_reference(b, True))
+    res_out = flag_gems.mm(a, b)
+
+    utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=K)
+
+
+@pytest.mark.mm
+@_HOPPER_ONLY
+@pytest.mark.parametrize("dtype", _HOPPER_MM_DTYPES)
+@pytest.mark.parametrize("offset", [1, 2])
+def test_mm_unaligned_input_base(dtype, offset):
+    """An offset view can be contiguous while its base address is unaligned."""
+    M, N, K = 64, 64, 64
+    base = torch.randn(M * K + offset, dtype=dtype, device=flag_gems.device)
+    a = base[offset:].view(M, K)
+    b = torch.randn((K, N), dtype=dtype, device=flag_gems.device)
+    assert a.is_contiguous() and a.data_ptr() % 16 != 0
+
+    ref_out = torch.mm(utils.to_reference(a, True), utils.to_reference(b, True))
+    res_out = flag_gems.mm(a, b)
+
+    utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=K)
+
+
+@pytest.mark.mm
+@_HOPPER_ONLY
+@pytest.mark.parametrize("dtype", _HOPPER_MM_DTYPES)
+def test_mm_out_unaligned_input_stride(dtype):
+    M, N, K = 256, 128, 256
+    a = torch.randn((M, K + 1), dtype=dtype, device=flag_gems.device)[:, :K]
+    b = torch.randn((K, N), dtype=dtype, device=flag_gems.device)
+    out = torch.empty((M, N), dtype=dtype, device=flag_gems.device)
+    assert a.stride() == (K + 1, 1)
+
+    ref_out = torch.mm(utils.to_reference(a, True), utils.to_reference(b, True))
+    res_out = flag_gems.mm_out(a, b, out=out)
+
+    assert res_out is out
+    utils.gems_assert_close(out, ref_out, dtype, reduce_dim=K)
+
+
+@pytest.mark.mm
+@_HOPPER_ONLY
+@pytest.mark.parametrize("dtype", _HOPPER_MM_DTYPES)
+@pytest.mark.parametrize("layout", ["unaligned_base", "gapped_stride", "column_major"])
+def test_mm_out_tma_incompatible_layout(dtype, layout):
+    """The result must land in the caller's output view for every layout."""
+    M, N, K = 64, 128, 64
+    a = torch.randn((M, K), dtype=dtype, device=flag_gems.device)
+    b = torch.randn((K, N), dtype=dtype, device=flag_gems.device)
+
+    if layout == "unaligned_base":
+        base = torch.empty(M * N + 1, dtype=dtype, device=flag_gems.device)
+        out = base[1:].view(M, N)
+        assert out.is_contiguous() and out.data_ptr() % 16 != 0
+    elif layout == "gapped_stride":
+        out = torch.empty((M, N + 1), dtype=dtype, device=flag_gems.device)[:, :N]
+        assert out.stride() == (N + 1, 1)
+    else:
+        out = torch.empty((N, M), dtype=dtype, device=flag_gems.device).t()
+        assert out.stride() == (1, M)
+
+    ref_out = torch.mm(utils.to_reference(a, True), utils.to_reference(b, True))
+    res_out = flag_gems.mm_out(a, b, out=out)
+
+    assert res_out is out
+    utils.gems_assert_close(out, ref_out, dtype, reduce_dim=K)
+
+
 @pytest.mark.mm
 def test_mm_out_vllm_tma_column_major_weight():
     """Regression test for vLLM Inductor mm_out with a column-major BF16 weight."""
