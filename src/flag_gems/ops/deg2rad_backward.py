@@ -16,6 +16,7 @@
 
 import logging
 import math
+import struct
 
 import torch
 import triton
@@ -33,6 +34,7 @@ logger = logging.getLogger(__name__)
 # below reproduces that rounding exactly, so fp16/bf16 gradients are bit-exact
 # against native autograd.
 _SCALE = math.pi / 180.0
+_SCALE_F64_BITS = struct.unpack("=q", struct.pack("=d", _SCALE))[0]
 
 # One element per lane, 1024 elements per program.  Inputs at or below
 # ``_SMALL_INPUT`` elements are launch-latency bound, so they keep the
@@ -48,13 +50,22 @@ _SMALL_INPUT = 8192
 @libentry()
 @triton.jit
 def _deg2rad_backward_kernel(
-    grad_output_ptr, grad_input_ptr, n_elements, scale, BLOCK_SIZE: tl.constexpr
+    grad_output_ptr,
+    grad_input_ptr,
+    n_elements,
+    scale,
+    scale_f64_bits,
+    BLOCK_SIZE: tl.constexpr,
 ):
-    pid = tl.program_id(axis=0)
+    pid = tl.program_id(axis=0).to(tl.int64)
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
     grad = tl.load(grad_output_ptr + offsets, mask=mask, other=0.0)
-    grad_input = grad.to(tl.float32) * scale
+    if grad.dtype == tl.float64:
+        scale_f64 = scale_f64_bits.to(tl.int64).to(tl.float64, bitcast=True)
+        grad_input = grad * scale_f64
+    else:
+        grad_input = grad.to(tl.float32) * scale
     tl.store(
         grad_input_ptr + offsets,
         grad_input.to(grad_input_ptr.dtype.element_ty),
@@ -91,6 +102,7 @@ def deg2rad_backward(grad_output: torch.Tensor, x: torch.Tensor = None):
             grad_input,
             n_elements,
             _SCALE,
+            _SCALE_F64_BITS,
             BLOCK_SIZE=block_size,
             num_warps=num_warps,
         )
