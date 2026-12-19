@@ -139,6 +139,10 @@ def test_acos_backward_empty(dtype):
 
 
 @pytest.mark.acos_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia",
+    reason="ProfilerActivity.CUDA is only available on NVIDIA hardware",
+)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_acos_backward_fused_kernel_count(dtype):
     """The backward replaces ATen's six-kernel formula with one fused kernel."""

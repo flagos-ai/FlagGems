@@ -20,6 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.sign import pointwise_autograd
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
@@ -272,6 +273,13 @@ def _sign_impl(x: torch.Tensor, out: torch.Tensor):
             in_lane = x_contig.view(torch.int16)
             out_lane = out_contig.view(torch.int16)
             itemsize = 2
+        elif x_contig.dtype == torch.float64:
+            # torch_gcu backs float64 tensors with a compact float32 payload
+            # lane; alias the same storage as float32 so the kernel never
+            # emits the f64 vector loads the GCU Triton backend rejects.
+            in_lane = x_contig.reshape(-1).view(torch.float32)
+            out_lane = out_contig.reshape(-1).view(torch.float32)
+            itemsize = 4
         else:
             in_lane = x_contig
             out_lane = out_contig
@@ -308,17 +316,30 @@ def _sign_impl(x: torch.Tensor, out: torch.Tensor):
     return out
 
 
-def sign(x: torch.Tensor):
-    logger.debug("GEMS_ENFLAME SIGN")
+def _sign_forward_impl(x: torch.Tensor):
+    logger.debug("GEMS_ENFLAME_GCU400 SIGN")
     out = torch.empty_like(x)
     return _sign_impl(x, out)
 
 
+def sign(x: torch.Tensor):
+    logger.debug("GEMS_ENFLAME_GCU400 SIGN")
+    # Reusing the shared autograd.Function keeps grad_fn named PointwiseBackwardFunctionBackward.
+    return pointwise_autograd(x, "sign", _sign_forward_impl)
+
+
+def sign_backward(grad_output: torch.Tensor, self: torch.Tensor):
+    # sign's first-order gradient is identically zero; promote_types matches the shared dtype.
+    logger.debug("GEMS_ENFLAME_GCU400 SIGN_BACKWARD")
+    dtype = torch.promote_types(grad_output.dtype, self.dtype)
+    return torch.zeros(grad_output.shape, dtype=dtype, device=grad_output.device)
+
+
 def sign_out(x: torch.Tensor, *, out: torch.Tensor):
-    logger.debug("GEMS_ENFLAME SIGN_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SIGN_OUT")
     return _sign_impl(x, out)
 
 
 def sign_(x: torch.Tensor):
-    logger.debug("GEMS_ENFLAME SIGN_")
+    logger.debug("GEMS_ENFLAME_GCU400 SIGN_")
     return _sign_impl(x, x)

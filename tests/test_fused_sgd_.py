@@ -68,7 +68,7 @@ def _skip_if_untrusted_cpu_ref(*shapes, dtype=None):
     so the CPU reference is untrustworthy for exactly that half-precision set
     and every other row keeps a real CPU reference.
     """
-    if not utils.TO_CPU:
+    if not utils.TO_CPU or flag_gems.vendor_name == "kunlunxin":
         return
     if dtype not in (torch.float16, torch.bfloat16):
         return
@@ -107,11 +107,22 @@ def _run_ref(op, params, grads, mbufs, **kwargs):
     stepped tensors are returned: callers must compare against the returned
     lists, not the tensors they passed in.
     """
-    params = [utils.to_reference(x) for x in params]
-    grads = [utils.to_reference(x) for x in grads]
-    mbufs = [utils.to_reference(x) for x in mbufs]
+    # P800 and CPU half-precision fused SGD can leave an entire vector of
+    # parameters unchanged. Compute the same step in CPU accumulator precision.
+    promote = flag_gems.vendor_name == "kunlunxin" and any(
+        x.dtype in (torch.float16, torch.bfloat16) and x.numel() >= 16 for x in params
+    )
+
+    def reference(t):
+        if promote:
+            return t.to(device="cpu", dtype=torch.float32)
+        return utils.to_reference(t)
+
+    params = [reference(x) for x in params]
+    grads = [reference(x) for x in grads]
+    mbufs = [reference(x) for x in mbufs]
     ref_kwargs = {
-        name: utils.to_reference(value) if isinstance(value, torch.Tensor) else value
+        name: reference(value) if isinstance(value, torch.Tensor) else value
         for name, value in kwargs.items()
     }
     op(tuple(params), tuple(grads), tuple(mbufs), **ref_kwargs)
@@ -486,7 +497,7 @@ def test_fused_sgd__launches_on_param_device():
         ref_mb = [utils.to_reference(t.clone()) for t in mbs]
         torch.ops.aten._fused_sgd_(ref_p, ref_g, ref_mb, **_step_kwargs())
         flag_gems._fused_sgd_(ps, gs, mbs, **_step_kwargs())
-        torch.cuda.synchronize()
+        flag_gems.runtime.torch_device_fn.synchronize()
     for i in range(len(shapes)):
         utils.gems_assert_close(ps[i], ref_p[i], torch.float32)
         utils.gems_assert_close(gs[i], ref_g[i], torch.float32)
@@ -502,7 +513,12 @@ def test_fused_sgd__rejects_grad_dtype_mismatch():
     """
     device = flag_gems.device
     p = torch.randn(64, 64, dtype=torch.float32, device=device)
-    g = torch.randn(64, 64, dtype=torch.float64, device=device)
+    # A backend without fp64 silently downcasts ``torch.randn(dtype=float64)``
+    # to float32 (observed on kunlunxin P800), which would erase the mismatch
+    # before the op is called. fp16 is a supported dtype everywhere and is
+    # still a genuine mismatch against the fp32 param.
+    mismatch_dtype = torch.float64 if utils.fp64_is_supported else torch.float16
+    g = torch.randn(64, 64, dtype=mismatch_dtype, device=device)
     mb = torch.randn(64, 64, dtype=torch.float32, device=device)
     before = [p.clone(), g.clone(), mb.clone()]
 
@@ -522,8 +538,13 @@ def _count_launches(n_params, shape=(256, 256)):
 
     The kernel wrapper is patched at module level for the duration of the call,
     so the count is exactly what ``flag_gems._fused_sgd_`` issues for one step.
+    The module is resolved from the dispatched function rather than hard-coded
+    to the generic implementation: a vendor backend may replace
+    ``flag_gems._fused_sgd_`` with its own kernel module, and the single-launch
+    property is a property of whichever implementation actually runs.
     """
-    kernel = importlib.import_module("flag_gems.ops._fused_sgd_")._fused_sgd_kernel
+    op_module = importlib.import_module(flag_gems._fused_sgd_.__module__)
+    kernel = op_module._fused_sgd_kernel
     original_run = kernel.run
     counter = {"n": 0}
 
@@ -540,7 +561,7 @@ def _count_launches(n_params, shape=(256, 256)):
         flag_gems._fused_sgd_(ps, gs, mbs, **_step_kwargs())
     finally:
         kernel.run = original_run
-    torch.cuda.synchronize()
+    flag_gems.runtime.torch_device_fn.synchronize()
     return counter["n"]
 
 
@@ -597,13 +618,15 @@ def test_fused_sgd__heterogeneous_batch_accuracy():
 
 def _capture_step(op, params, grads, mbs, opts):
     """Warm up on a side stream and capture one step; return the graph."""
+    device_fn = flag_gems.runtime.torch_device_fn
     for _ in range(3):
         op(params, grads, mbs, **opts)
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    device_fn.synchronize()
+    graph_cls = getattr(device_fn, "CUDAGraph", None) or device_fn.MUSAGraph
+    graph = graph_cls()
+    with device_fn.graph(graph):
         op(params, grads, mbs, **opts)
-    torch.cuda.synchronize()
+    device_fn.synchronize()
     return graph
 
 
@@ -628,7 +651,7 @@ def _assert_replay_matches_eager(op, params, grads, mbs, opts):
     op(expected_p, expected_g, expected_mb, **opts)
 
     graph.replay()
-    torch.cuda.synchronize()
+    flag_gems.runtime.torch_device_fn.synchronize()
     if utils.TO_CPU:
         params = [t.cpu() for t in params]
         expected_p = [t.cpu() for t in expected_p]

@@ -449,8 +449,14 @@ def test_cudnn_grid_sampler_backward_invalid_inputs():
         )
     with pytest.raises(ValueError):
         flag_gems.cudnn_grid_sampler_backward(inp, grid, grad_output[:, :, :3])
+    # float64 is silently downgraded to float32 on devices without fp64
+    # (support_fp64=False), so use a half-precision mismatch to still exercise
+    # the dtype contract there.
+    mismatched_grad_output = (
+        grad_output.double() if utils.fp64_is_supported else grad_output.half()
+    )
     with pytest.raises(ValueError):
-        flag_gems.cudnn_grid_sampler_backward(inp, grid, grad_output.double())
+        flag_gems.cudnn_grid_sampler_backward(inp, grid, mismatched_grad_output)
 
 
 @pytest.mark.cudnn_grid_sampler_backward_out
@@ -567,7 +573,15 @@ def test_cudnn_grid_sampler_backward_out_dtype_mismatch(dtype, index):
     inp, grid, grad_output = _make_inputs(
         (N, C, H_in, W_in, H_out, W_out), dtype, (-1.0, 1.0), seed=11
     )
-    mismatched = torch.float32 if dtype != torch.float32 else torch.float64
+    if dtype != torch.float32:
+        mismatched = torch.float32
+    elif utils.fp64_is_supported:
+        mismatched = torch.float64
+    else:
+        # float64 is silently downgraded to float32 on devices without fp64
+        # (support_fp64=False), so use a half-precision mismatch to still
+        # exercise the dtype contract.
+        mismatched = torch.float16
 
     out0 = torch.empty((N, C, H_in, W_in), dtype=dtype, device=flag_gems.device)
     out1 = torch.empty((N, H_out, W_out, 2), dtype=dtype, device=flag_gems.device)

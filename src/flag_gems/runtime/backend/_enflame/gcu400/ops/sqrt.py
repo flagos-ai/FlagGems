@@ -101,7 +101,7 @@ def _launch_sqrt(inp, out, N_total):
 
 
 def sqrt(A):
-    logger.debug("GEMS_ENFLAME SQRT")
+    logger.debug("GEMS_ENFLAME_GCU400 SQRT")
     inp = A.contiguous()
     N_total = inp.numel()
     out = torch.empty_like(inp)
@@ -110,7 +110,7 @@ def sqrt(A):
 
 
 def sqrt_(A):
-    logger.debug("GEMS_ENFLAME SQRT_")
+    logger.debug("GEMS_ENFLAME_GCU400 SQRT_")
     inp = A.contiguous()
     N_total = inp.numel()
     _launch_sqrt(inp, A, N_total)
