@@ -79,12 +79,15 @@ def max_pool1d_forward_kernel(
     dtype = input_ptr.type.element_ty
     min_val = get_dtype_min(dtype)
     max_val_acc = tl.full((BLOCK_L,), min_val, dtype=dtype)
-    max_idx_acc = tl.full((BLOCK_L,), -1, dtype=tl.int64)
+    # ATen starts at the first nonnegative tap, even if dilation skips the input.
+    start = l_out_offsets * stride_l - padding_l
+    first = start + tl.cdiv(tl.maximum(-start, 0), dilation_l) * dilation_l
+    max_idx_acc = first.to(tl.int64)
 
     input_base_ptr = input_ptr + pid_nc * in_stride_nc
 
     for kl in tl.static_range(0, kernel_l):
-        l_in = l_out_offsets * stride_l - padding_l + kl * dilation_l
+        l_in = start + kl * dilation_l
         in_mask = (l_in >= 0) & (l_in < in_l)
         input_offset = l_in * in_stride_l
         current_val = tl.load(
@@ -92,9 +95,12 @@ def max_pool1d_forward_kernel(
         )
         current_idx = l_in
 
-        is_new_max = current_val > max_val_acc
+        # Keep the first equal maximum, but select the last NaN.
+        is_new_max = in_mask & (
+            (current_val > max_val_acc) | (current_val != current_val)
+        )
         max_val_acc = tl.where(is_new_max, current_val, max_val_acc)
-        max_idx_acc = tl.where(is_new_max & in_mask, current_idx, max_idx_acc)
+        max_idx_acc = tl.where(is_new_max, current_idx, max_idx_acc)
 
     out_base_ptr = output_ptr + pid_nc * out_l
     indices_base_ptr = indices_ptr + pid_nc * out_l
