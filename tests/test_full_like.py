@@ -98,13 +98,16 @@ def test_full_like_empty(shape, dtype, monkeypatch):
 )
 def test_full_like_transposed_memory_format(memory_format):
     # Regression test for issue #11876: honor memory_format on strided inputs.
-    inp = torch.arange(12, dtype=torch.int64, device=device).reshape(3, 4).t()
-    assert inp.stride() == (1, 4)
-
-    ref_inp = utils.to_reference(inp)
+    # Compute reference strides on CPU (as in test_full_like_4d_memory_format /
+    # test_zeros_like) because torch_npu eager full_like drops transposed strides.
+    cpu_inp = torch.arange(12, dtype=torch.int64).reshape(3, 4).t()
+    assert cpu_inp.stride() == (1, 4)
+    inp = torch.empty_strided(
+        cpu_inp.shape, cpu_inp.stride(), dtype=torch.int64, device=device
+    )
     kwargs = {} if memory_format is None else {"memory_format": memory_format}
 
-    ref_out = torch.full_like(ref_inp, -1, **kwargs)
+    ref_out = torch.full_like(cpu_inp, -1, **kwargs)
     res_out = flag_gems.full_like(inp, -1, **kwargs)
 
     assert res_out.stride() == ref_out.stride()

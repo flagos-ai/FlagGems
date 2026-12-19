@@ -59,10 +59,18 @@ def full_like(
             return out
         return out.fill_(fill_value)
 
-    if memory_format is not None and layout in (None, torch.strided):
+    if layout in (None, torch.strided) and (
+        memory_format is not None or not x.is_contiguous()
+    ):
         # Resolve the requested strides via metadata allocation so
-        # contiguous_format, preserve_format, and channels_last match PyTorch.
-        template = torch.empty_like(x, device="meta", memory_format=memory_format)
+        # preserve_format (including default memory_format=None), contiguous_format,
+        # and channels_last match PyTorch even when torch_npu empty_like drops strides.
+        effective_memory_format = (
+            torch.preserve_format if memory_format is None else memory_format
+        )
+        template = torch.empty_like(
+            x, device="meta", memory_format=effective_memory_format
+        )
         out = torch.empty_strided(
             template.shape,
             template.stride(),
