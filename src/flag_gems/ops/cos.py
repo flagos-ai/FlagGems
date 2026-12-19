@@ -14,6 +14,7 @@
 
 import logging
 
+import torch
 import triton
 import triton.language as tl
 
@@ -28,9 +29,40 @@ def cos_func(x):
     return tl.cos(x.to(tl.float32))
 
 
+class CosFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, A):
+        ctx.save_for_backward(A)
+        return cos_func(A)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        # ``aten::cos`` has no standalone backward operator, so the gradient
+        # runs a Triton kernel from ``flag_gems.ops.cos_backward``.
+        (A,) = ctx.saved_tensors
+        from flag_gems.ops.cos_backward import cos_backward
+
+        return cos_backward(grad_output, A)
+
+
 def cos(A):
     logger.debug("GEMS COS")
+    if torch.is_grad_enabled() and A.requires_grad:
+        return CosFunction.apply(A)
     return cos_func(A)
+
+
+# ``_FULL_CONFIG`` registers an Autograd fallthrough for ``cos`` so that
+# ``torch.cos`` dispatches through ``CosFunction`` instead of ATen's own
+# ``CosBackward0`` (FlagGems registers no ``aten::cos_backward``: the gradient
+# is the Triton kernel reached only from ``CosFunction.backward``). A
+# fallthrough is untyped, though: it would also swallow the formula for a
+# backend override that only publishes a forward (``_kunlunxin/ops/cos.py`` and
+# friends), which then returns a tensor with no ``grad_fn`` at all. Those
+# overrides rely on ATen's ``CosBackward0``, so tag this implementation; the
+# config registers the fallthrough only when the generic ``cos`` is the one in
+# force.
+cos.attaches_autograd = True
 
 
 def cos_(A):
