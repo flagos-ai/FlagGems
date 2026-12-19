@@ -19,14 +19,39 @@ import math
 import torch
 import triton
 import triton.language as tl
-from torch._prims_common import is_boolean_dtype, is_integer_dtype
 
 from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import get_device_properties, libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.reduction_helpers import (
+    accumulation_dtype,
+    contiguous_cast,
+    copy_to,
+    normalize_dims,
+    prepare_out,
+    reduction_dtype,
+)
+
+# Capture the original NPU kernel before registering cumsum. BiSheng's
+# hfusion.cumsum cannot lower FP64, including the out and in-place variants.
+_NPU_CUMSUM = None
+if (
+    device.name == "npu"
+    and hasattr(torch.library, "get_kernel")
+    and torch._C._dispatch_has_kernel_for_dispatch_key(
+        "aten::cumsum", device.dispatch_key
+    )
+):
+    _NPU_CUMSUM = torch.library.get_kernel(
+        torch.ops.aten.cumsum.default, device.dispatch_key
+    )
+    _NPU_KEYSET = torch._C.DispatchKeySet(
+        getattr(torch._C.DispatchKey, device.dispatch_key)
+    )
 
 device = device.name
 logger = logging.getLogger(__name__)
+_ROW_SCAN_TILE_LIMIT = 16384
 
 
 @functools.lru_cache
@@ -59,16 +84,8 @@ def scan_part_sum_kernel(
     mask = offset < n_elements
 
     inp_ptrs = inp + offset
-    inp_vals = tl.load(inp_ptrs, mask=mask)
-    if (
-        tl.constexpr(inp_vals.dtype.is_int64())
-        or tl.constexpr(inp_vals.dtype.is_uint64())
-    ) or tl.constexpr(inp_vals.dtype.is_fp64()):
-        inp_vals = inp_vals
-    elif tl.constexpr(inp_vals.dtype.is_int()):
-        inp_vals = inp_vals.to(tl.int32)
-    else:
-        inp_vals = inp_vals.to(tl.float32)
+    inp_vals = tl.load(inp_ptrs, mask=mask, other=0)
+    inp_vals = inp_vals.to(get_scan_accum_type(inp.dtype.element_ty))
     result = tl.cumsum(inp_vals, axis=0)
 
     part_sum_via_sum = tl.sum(inp_vals)
@@ -76,8 +93,9 @@ def scan_part_sum_kernel(
     out_ptrs = out + offset
     tl.store(out_ptrs, result, mask=mask)
 
-    partial_sum_ptrs = partial_sum + pid
-    tl.store(partial_sum_ptrs, part_sum_via_sum)
+    if partial_sum is not None:
+        partial_sum_ptrs = partial_sum + pid
+        tl.store(partial_sum_ptrs, part_sum_via_sum)
 
 
 @libentry()
@@ -115,9 +133,10 @@ def scan_part_sum_abc_kernel(
     part_num,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid_a = ext.program_id(0)
-    pid_b = ext.program_id(1)
-    pid_c = ext.program_id(2)
+    pid = ext.program_id(0)
+    pid_a = pid // (part_num * C)
+    pid_b = (pid // C) % part_num
+    pid_c = pid % C
 
     a_idx = pid_a
     b_idx = pid_b * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -129,16 +148,8 @@ def scan_part_sum_abc_kernel(
 
     mask = b_idx < B
     inp_ptrs = inp + offset
-    inp_vals = tl.load(inp_ptrs, mask=mask)
-    if (
-        tl.constexpr(inp_vals.dtype.is_int64())
-        or tl.constexpr(inp_vals.dtype.is_uint64())
-    ) or tl.constexpr(inp_vals.dtype.is_fp64()):
-        inp_vals = inp_vals
-    elif tl.constexpr(inp_vals.dtype.is_int()):
-        inp_vals = inp_vals.to(tl.int32)
-    else:
-        inp_vals = inp_vals.to(tl.float32)
+    inp_vals = tl.load(inp_ptrs, mask=mask, other=0)
+    inp_vals = inp_vals.to(get_scan_accum_type(inp.dtype.element_ty))
     result = tl.cumsum(inp_vals, axis=0)
 
     part_sum_via_sum = tl.sum(inp_vals)
@@ -146,8 +157,9 @@ def scan_part_sum_abc_kernel(
     out_ptrs = out + offset
     tl.store(out_ptrs, result, mask=mask)
 
-    partial_sum_ptrs = partial_sum + part_offset
-    tl.store(partial_sum_ptrs, part_sum_via_sum)
+    if partial_sum is not None:
+        partial_sum_ptrs = partial_sum + part_offset
+        tl.store(partial_sum_ptrs, part_sum_via_sum)
 
 
 @libentry()
@@ -160,9 +172,10 @@ def add_base_sum_abc_kernel(
     part_num,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid_a = ext.program_id(0)
-    pid_b = ext.program_id(1)
-    pid_c = ext.program_id(2)
+    pid = ext.program_id(0)
+    pid_a = pid // (part_num * C)
+    pid_b = (pid // C) % part_num
+    pid_c = pid % C
 
     a_idx = pid_a
     b_idx = pid_b * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -191,7 +204,9 @@ def scan_then_fan_col(inp, out, n_ele, dtype):
     if n_ele <= 1024 * 4:
         BLOCK_SIZE = triton.next_power_of_2(n_ele)
     part_num = math.ceil(n_ele / BLOCK_SIZE)
-    partial_sum = torch.empty(part_num, dtype=dtype, device=inp.device)
+    partial_sum = (
+        torch.empty(part_num, dtype=dtype, device=inp.device) if part_num > 1 else None
+    )
 
     grid = (part_num,)
     with torch_device_fn.device(inp.device):
@@ -209,9 +224,13 @@ def scan_then_fan(inp, out, A, B, C, dtype):
     if B <= 1024 * 4:
         BLOCK_SIZE = triton.next_power_of_2(B)
     part_num = math.ceil(B / BLOCK_SIZE)
-    partial_sum = torch.empty(A, part_num, C, dtype=dtype, device=inp.device)
+    partial_sum = (
+        torch.empty(A, part_num, C, dtype=dtype, device=inp.device)
+        if part_num > 1
+        else None
+    )
 
-    grid = (A, part_num, C)
+    grid = (A * part_num * C,)
     with torch_device_fn.device(inp.device):
         scan_part_sum_abc_kernel[grid](
             inp, out, partial_sum, B, C, part_num, BLOCK_SIZE
@@ -223,40 +242,140 @@ def scan_then_fan(inp, out, A, B, C, dtype):
             add_base_sum_abc_kernel[grid](out, partial_sum, B, C, part_num, BLOCK_SIZE)
 
 
+@libentry()
+@triton.jit
+def _scan_transposed_fp32(
+    inp, out, N: tl.constexpr, C: tl.constexpr, BLOCK_SIZE: tl.constexpr
+):
+    column = tl.program_id(0).to(tl.int64)
+    offset = tl.arange(0, BLOCK_SIZE)
+    valid = offset < N
+    values = tl.load(inp + column * N + offset, mask=valid, other=0.0)
+    prefix = tl.cumsum(values, axis=0)
+    tl.store(out + offset * C + column, prefix, mask=valid)
+
+
 def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
-    assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
-    dim = dim % inp.ndim
-    inp = inp.contiguous()
-    if dtype is None:
-        dtype = inp.dtype
-        if is_integer_dtype(dtype) or is_boolean_dtype(dtype):
-            dtype = torch.int64
-    if out is None:
-        out = torch.empty_like(inp, dtype=dtype)
-
-    if inp.numel() == 0:
+    if not isinstance(dim, int):
+        raise TypeError("scan dim must be an integer")
+    # Contiguous last-axis scans need neither normalization of a dimension
+    # list nor a materialized input. Keep this fast path limited to the exact
+    # FP32 and signed INT32 widening contracts; other dtypes and out/in-place
+    # use the common validator below.
+    if device == "musa" and out is None and inp.ndim and dim in (-1, inp.ndim - 1):
+        in_dtype = inp.dtype
+        if (
+            (in_dtype == torch.float32 and dtype in (None, torch.float32))
+            or (in_dtype == torch.int32 and dtype in (None, torch.int64))
+        ) and inp.is_contiguous():
+            shape = inp.shape
+            numel = inp.numel()
+            if numel:
+                n = shape[-1]
+                result_dtype = torch.int64 if in_dtype == torch.int32 else in_dtype
+                input_device = inp.device
+                result = torch.empty(shape, dtype=result_dtype, device=input_device)
+                if torch_device_fn.current_device() == input_device.index:
+                    reduce_then_scan_row(inp, result, numel // n, n, result_dtype)
+                    return result
+                with torch_device_fn.device(input_device):
+                    reduce_then_scan_row(inp, result, numel // n, n, result_dtype)
+                    return result
+    dims = normalize_dims(inp, dim)
+    original_shape = inp.shape
+    if dtype is None and out is not None:
+        dtype = out.dtype
+    dtype = reduction_dtype(inp, dtype)
+    if dtype == torch.bool and inp.ndim > 0 and inp.numel() > 0:
+        raise RuntimeError("cumsum is not implemented for nonempty bool outputs")
+    if out is not None and (out.dtype != dtype or out.device != inp.device):
+        raise RuntimeError("cumsum out must match the requested dtype and input device")
+    if _NPU_CUMSUM is not None and dtype == torch.float64 and inp.device.type == "npu":
+        result = _NPU_CUMSUM.call_boxed(
+            _NPU_KEYSET, inp, dims[0] if dims else 0, dtype=dtype
+        )
+        if result.dtype != dtype:
+            raise RuntimeError(
+                "Ascend cumsum did not preserve the requested FP64 dtype"
+            )
+        if out is None:
+            return result
+        return copy_to(prepare_out(out, original_shape, dtype, inp.device), result)
+    if device == "musa" and out is None:
+        if (
+            dtype == inp.dtype == torch.float32
+            and inp.ndim == 2
+            and dims[0] == 0
+            and 1 < inp.shape[0] <= 4096
+            and inp.shape[1] > 1
+            and inp.stride() == (1, inp.shape[0])
+        ):
+            n, columns = inp.shape
+            result = torch.empty(original_shape, dtype=dtype, device=inp.device)
+            # One tile per physically contiguous column, with a contiguous
+            # logical output. Avoid a separate transpose materialization.
+            tile = triton.next_power_of_2(n)
+            with torch_device_fn.device(inp.device):
+                _scan_transposed_fp32[(columns,)](
+                    inp, result, n, columns, tile, num_warps=8 if tile > 2048 else 4
+                )
+            return result
+        # Every existing integer scan widens its loaded values to int64
+        # before accumulation, so this conversion is exact without a copy.
+        loaded_widening = (
+            inp.dtype == torch.int32 and dtype == torch.int64 and inp.is_contiguous()
+        )
+    else:
+        loaded_widening = False
+    if not loaded_widening:
+        inp = contiguous_cast(inp, dtype)
+    if inp.ndim == 0:
+        inp = inp.reshape(1)
+        dim = 0
+    else:
+        dim = dims[0]
+    M = math.prod(inp.shape[:dim])
+    N = inp.shape[dim]
+    K = math.prod(inp.shape[dim + 1 :])
+    compute_dtype = accumulation_dtype(dtype)
+    # Column scan materializes block-local prefixes before adding the carry.
+    # Keep these prefixes wide until they are final; half intermediates may
+    # overflow even when adding the preceding block yields a finite result.
+    work_dtype = compute_dtype if K > 1 and N > 4096 else dtype
+    direct = (
+        out is not None
+        and out.is_contiguous()
+        and out.dtype == work_dtype
+        and (
+            # One program reads the complete row before writing its prefix.
+            (out is inp and K == 1 and N <= _ROW_SCAN_TILE_LIMIT)
+            or not torch._C._is_alias_of(inp, out)
+        )
+    )
+    if direct:
+        work = prepare_out(out, original_shape, dtype, inp.device)
+    else:
+        work = torch.empty(original_shape, dtype=work_dtype, device=inp.device)
+    if inp.numel():
+        with torch_device_fn.device(inp.device):
+            if K == 1:
+                reduce_then_scan_row(inp, work, M, N, compute_dtype)
+            else:
+                scan_then_fan(inp, work, M, N, K, compute_dtype)
+    if out is not None:
+        if work is not out:
+            prepare_out(out, original_shape, dtype, inp.device)
+            copy_to(out, work)
         return out
-
-    shape = inp.shape
-    M = 1
-    N = shape[dim]
-    for i in range(dim):
-        M *= shape[i]
-    K = inp.numel() // M // N
-    compute_dtype = out.dtype
-    if inp.dtype == torch.float16 or inp.dtype == torch.bfloat16:
-        compute_dtype = torch.float32
-
-    if K == 1:  # row scan
-        reduce_then_scan_row(inp, out, M, N, compute_dtype)
-    else:  # col scan
-        scan_then_fan(inp, out, M, N, K, compute_dtype)
-
-    return out
+    if work.dtype != dtype:
+        return copy_to(
+            torch.empty(original_shape, dtype=dtype, device=inp.device), work
+        )
+    return work
 
 
 def reduce_then_scan_row(x, out, M, N, compute_dtype):
-    if N <= 16384:  # persistent
+    if N <= _ROW_SCAN_TILE_LIMIT:
         TILE_SIZE = triton.next_power_of_2(N)
         num_warps = 8 if TILE_SIZE > 2048 else 4
         reduce_then_scan_root_scan_kernel_row[(M, 1, 1)](
@@ -289,7 +408,7 @@ def reduce_then_scan_row(x, out, M, N, compute_dtype):
     )
 
     # 3-kernel implementation
-    reduce_then_scan_block_sum_kernel_row[(M, num_ctas, 1, 1)](
+    reduce_then_scan_block_sum_kernel_row[(M, num_ctas, 1)](
         x, block_sums, N, tiles_per_cta, TILE_SIZE, num_warps=num_warps
     )
     reduce_then_scan_root_scan_kernel_row[(M, 1, 1)](
@@ -331,7 +450,9 @@ def reduce_then_scan_block_sum_kernel_row(
     acc = tl.zeros((TILE_SIZE,), dtype=acc_dtype)
     for start in range(block_offset, block_end, TILE_SIZE):
         offsets = start + tl.arange(0, TILE_SIZE)
-        x = tl.load(in_ptr + pid_m * N + offsets, mask=offsets < N).to(acc_dtype)
+        x = tl.load(in_ptr + pid_m * N + offsets, mask=offsets < N, other=0).to(
+            acc_dtype
+        )
         acc += x
     block_sum = tl.sum(acc, 0)
     tl.store(
@@ -373,7 +494,7 @@ def reduce_then_scan_block_scan_kernel_row(
     for start in range(block_offset, block_end, TILE_SIZE):
         offsets = start + tl.arange(0, TILE_SIZE)
         mask = offsets < N
-        x = tl.load(in_ptr + pid_m * N + offsets, mask=mask).to(acc_dtype)
+        x = tl.load(in_ptr + pid_m * N + offsets, mask=mask, other=0).to(acc_dtype)
         tile_scan = prefix + tl.cumsum(x, 0)
         prefix += tl.sum(x, 0)
         tl.store(

@@ -54,3 +54,94 @@ def test_cumsum_(shape, dtype):
 
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=shape[dim])
     assert res_out is inp
+
+
+@pytest.mark.cumsum_
+@pytest.mark.parametrize("dtype", [torch.int8, torch.uint8, torch.int64, torch.float64])
+def test_operator_contract_cumsum_inplace_dtype_and_strided_alias(dtype):
+    if dtype == torch.float64 and flag_gems.vendor_name == "mthreads":
+        pytest.skip("MThreads does not implement FP64 storage arithmetic")
+    source = torch.arange(24).to(dtype).reshape(4, 6)
+    expected = source.clone()
+    expected[:, ::2].cumsum_(0)
+    backing = source.to(flag_gems.device)
+    view = backing[:, ::2]
+    actual = flag_gems.cumsum_(view, 0)
+    assert actual is view
+    utils.gems_assert_equal(backing.cpu(), expected)
+
+
+@pytest.mark.cumsum_
+@pytest.mark.cumsum
+@pytest.mark.parametrize("shape", [(), (0,), (0, 3)])
+def test_operator_contract_cumsum_boolean_shortcuts(shape):
+    source = torch.ones(shape, dtype=torch.bool)
+    expected = source.clone().cumsum_(0)
+    actual = flag_gems.cumsum_(source.to(flag_gems.device), 0)
+    utils.gems_assert_close(
+        actual.cpu(),
+        expected,
+        expected.dtype,
+        torch_tolerances=(None, None),
+    )
+    with pytest.raises(RuntimeError):
+        flag_gems.cumsum(
+            torch.ones(3, dtype=torch.bool, device=flag_gems.device),
+            0,
+            dtype=torch.bool,
+        )
+
+
+@pytest.mark.cumsum_
+@pytest.mark.cumsum
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend strided loads")
+@pytest.mark.parametrize(
+    "dtype", [torch.int8, torch.uint8, torch.float16, torch.bfloat16]
+)
+def test_ascend_cumsum_narrow_strided_offset(dtype):
+    source = torch.arange(21).to(dtype).reshape(3, 7)
+    backing = source.to(flag_gems.device)
+    view = backing[:, 1::2]
+    wide = flag_gems.cumsum(view, 0, dtype=torch.int64)
+    utils.gems_assert_equal(wide.cpu(), source[:, 1::2].cumsum(0, dtype=torch.int64))
+
+    expected = source.clone()
+    expected[:, 1::2].cumsum_(0)
+    assert flag_gems.cumsum_(view, 0) is view
+    utils.gems_assert_equal(backing.cpu(), expected)
+
+
+@pytest.mark.cumsum_
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend FP64 copy")
+def test_cumsum_inplace_strided_double_preserves_low_bits():
+    src = torch.tensor(
+        [[3, 2**40, 4, -(2**40)], [5, 0.125, 6, -0.25]], dtype=torch.float64
+    )
+    expected = src.clone()
+    expected[:, 1::2].cumsum_(0)
+    x = src.to(flag_gems.device)
+    view = x[:, 1::2]
+    assert flag_gems.cumsum_(view, 0) is view
+    utils.gems_assert_equal(x.cpu(), expected)
+
+
+@pytest.mark.cumsum
+@pytest.mark.cumsum_out
+@pytest.mark.cumsum_
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend FP64 cumsum")
+def test_ascend_cumsum_double_registered_variants():
+    src = torch.tensor(
+        [[2**40, 0.125, -0.5], [-(2**40), -0.25, 0.125]], dtype=torch.float64
+    )
+    expected = src.cumsum(-1)
+    inp = src.to(flag_gems.device)
+    utils.gems_assert_equal(flag_gems.cumsum(inp, -1).cpu(), expected)
+    backing = torch.zeros((2, 6), dtype=src.dtype, device=flag_gems.device)
+    out = backing[:, 1::2]
+    with utils.scoped_reduction_registration("cumsum", "cumsum_out", "cumsum_"):
+        actual = torch.cumsum(inp, -1)
+        assert torch.cumsum(inp, -1, out=out) is out
+        assert inp.cumsum_(-1) is inp
+    for result in (actual, out, inp):
+        utils.gems_assert_equal(result.cpu(), expected)
+    utils.gems_assert_equal(backing[:, ::2].cpu(), torch.zeros_like(src))

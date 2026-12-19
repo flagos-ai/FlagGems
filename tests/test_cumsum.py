@@ -12,8 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 import random
 import time
+from contextlib import contextmanager
 
 import pytest
 import torch
@@ -121,3 +123,128 @@ def test_cumsum_out(shape, dtype):
     flag_gems.cumsum_out(inp, dim=dim, out=out)
 
     utils.gems_assert_close(out, ref_out_buf, dtype, reduce_dim=shape[dim])
+
+
+@pytest.mark.cumsum
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend block scan")
+@pytest.mark.parametrize("shape", [(4097,), (4097, 3)])
+def test_ascend_cumsum_widened_block_carry(shape):
+    host = torch.full(shape, 2**30, dtype=torch.int32)
+    host[1024::2] = -(2**30)
+    x = host.to(flag_gems.device)
+    for dtype in (None, torch.int64, torch.int32):
+        expected = torch.cumsum(host, 0, dtype=dtype)
+        actual = flag_gems.cumsum(x, 0, dtype=dtype)
+        assert actual.dtype == expected.dtype
+        utils.gems_assert_equal(actual.cpu(), expected)
+
+
+@pytest.mark.cumsum
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend block scan")
+@pytest.mark.parametrize("shape, dim", [((4097,), 0), ((3, 4097, 2), 1)])
+def test_ascend_cumsum_reuses_programs(monkeypatch, shape, dim):
+    # Exercise multiple passes of both the scan and carry grids on small tensors.
+    monkeypatch.setitem(flag_gems.cumsum.__globals__, "_MAX_SCAN_PROGRAMS", 3)
+    host = (torch.arange(math.prod(shape), dtype=torch.int32) % 37).view(shape)
+    actual = flag_gems.cumsum(host.to(flag_gems.device), dim)
+    utils.gems_assert_equal(actual.cpu(), torch.cumsum(host, dim))
+
+
+@pytest.mark.cumsum
+@pytest.mark.parametrize("width", [65535, 65536, 65537])
+def test_operator_contract_cumsum_column_grid(width):
+    x = torch.full((2, width), 2**30, dtype=torch.int32, device=flag_gems.device)
+    expected = torch.cumsum(x.cpu(), 0)
+    actual = flag_gems.cumsum(x, 0)
+    utils.gems_assert_equal(actual.cpu(), expected)
+
+
+@pytest.mark.cumsum_out
+@pytest.mark.parametrize("layout", ["empty", "strided", "alias"])
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_operator_contract_cumsum_out(layout, dtype):
+    x = torch.arange(12, dtype=dtype, device=flag_gems.device).reshape(3, 4).T
+    if layout == "empty":
+        out = torch.empty(0, dtype=dtype, device=flag_gems.device)
+    elif layout == "alias":
+        out = x
+    else:
+        backing = torch.full((4, 7), -7, dtype=dtype, device=flag_gems.device)
+        out = backing[:, 1::2]
+    expected = torch.cumsum(x.cpu(), 0, dtype=dtype)
+    actual = flag_gems.cumsum_out(x, 0, out=out)
+    assert actual is out
+    utils.gems_assert_equal(actual.cpu(), expected)
+    if layout == "strided":
+        assert torch.all(backing[:, ::2].cpu() == -7)
+
+
+@pytest.mark.cumsum
+@pytest.mark.parametrize(
+    "shape,dim", [((2, 0, 3), 1), ((), 0), ((3, 8193), 1), ((8193, 2), 0)]
+)
+def test_operator_contract_cumsum_empty_scalar_and_chunks(shape, dim):
+    x = torch.ones(shape, dtype=torch.float16, device=flag_gems.device)
+    expected = torch.cumsum(x.cpu(), dim)
+    utils.gems_assert_close(
+        flag_gems.cumsum(x, dim).cpu(),
+        expected,
+        expected.dtype,
+        torch_tolerances=(None, None),
+    )
+
+
+@contextmanager
+def _registered_cumsum(caplog, expected_calls):
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=lib, include=["cumsum"])
+        assert "cumsum" in flag_gems.all_registered_keys()
+        with caplog.at_level("DEBUG", logger="flag_gems.ops.cumsum"):
+            start = len(caplog.records)
+            yield
+        # An ATen result alone could come from the native kernel.
+        assert (
+            sum(
+                record.name == "flag_gems.ops.cumsum"
+                and record.getMessage() == "GEMS CUMSUM"
+                for record in caplog.records[start:]
+            )
+            == expected_calls
+        )
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
+
+
+@pytest.mark.cumsum
+@pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="MUSA scan fast path")
+@pytest.mark.parametrize("rows,columns", [(17, 3), (513, 48), (4096, 17), (4097, 17)])
+def test_mthreads_cumsum_dense_transpose_output_layout(rows, columns, caplog):
+    storage = (torch.arange(columns * rows + 1, dtype=torch.float32) % 31) / 16
+    host = storage[1:].view(columns, rows).T
+    x = storage.to(flag_gems.device)[1:].view(columns, rows).T
+    assert x.stride() == host.stride()
+    with _registered_cumsum(caplog, expected_calls=1):
+        result = torch.ops.aten.cumsum.default(x, -2)
+    ref = torch.cumsum(host, -2)
+    assert result.is_contiguous() and result.stride() == ref.stride()
+    utils.gems_assert_close(result.cpu(), ref, ref.dtype)
+
+
+@pytest.mark.cumsum
+@pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="MUSA scan fast path")
+@pytest.mark.parametrize(
+    "shape,dim", [((16, 257), 1), ((2, 16385), -1), ((4097, 3), 0)]
+)
+def test_mthreads_cumsum_int32_widened_loads(shape, dim, caplog):
+    host = torch.full(shape, 2**30, dtype=torch.int32)
+    x = host.to(flag_gems.device)
+    with _registered_cumsum(caplog, expected_calls=2):
+        default = torch.ops.aten.cumsum.default(x, dim)
+        explicit = torch.ops.aten.cumsum.default(x, dim, dtype=torch.int64)
+    ref = torch.cumsum(host, dim, dtype=torch.int64)
+    assert default.dtype == explicit.dtype == torch.int64
+    utils.gems_assert_equal(default.cpu(), ref)
+    utils.gems_assert_equal(explicit.cpu(), ref)
