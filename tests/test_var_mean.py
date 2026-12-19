@@ -63,3 +63,126 @@ def test_var_mean(shape, dim, correction, keepdim, dtype):
 
     utils.gems_assert_close(res_mean, ref_mean, dtype)
     utils.gems_assert_close(res_var, ref_var, dtype)
+
+
+@pytest.mark.var_mean
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        torch.float16,
+        torch.float32,
+        pytest.param(
+            torch.float64,
+            marks=pytest.mark.skipif(
+                not utils.fp64_is_supported, reason="Backend has no FP64"
+            ),
+        ),
+    ],
+)
+def test_operator_contract_var_mean_partial_precision(dtype):
+    values = (
+        [-16.0, 16.0] * 512 if dtype != torch.float64 else [1e10 - 1, 1e10 + 1] * 1025
+    )
+    x_ref = torch.tensor(values, dtype=dtype)
+    expected = torch.var_mean(x_ref)
+    actual = flag_gems.var_mean(x_ref.to(flag_gems.device))
+    atol = 1e-7 if dtype == torch.float64 else 1e-5
+    for got, ref in zip(actual, expected):
+        utils.gems_assert_close(got.cpu(), ref, dtype, atol=atol)
+
+
+@pytest.mark.var_mean
+@pytest.mark.skipif(not utils.fp64_is_supported, reason="Backend has no FP64")
+@pytest.mark.parametrize("dim", [None, 0, 1, [0, 1], []])
+def test_operator_contract_var_mean_strided_fp64(dim):
+    x_ref = (torch.arange(34, dtype=torch.float64).reshape(2, 17) % 3 + 1e10).T
+    x = x_ref.T.to(flag_gems.device).T
+    expected = torch.var_mean(x_ref, dim=dim, keepdim=True)
+    actual = flag_gems.var_mean(x, dim=dim, keepdim=True)
+    for got, ref in zip(actual, expected):
+        assert got.shape == ref.shape
+        assert got.dtype == ref.dtype == torch.float64
+        utils.gems_assert_close(
+            got.cpu(),
+            ref,
+            torch.float64,
+            equal_nan=True,
+            torch_tolerances=(1e-5, 1e-5),
+        )
+
+
+@pytest.mark.var_mean
+@pytest.mark.parametrize("size", [1, 1025, 4097])
+def test_var_mean_welford_empty_partial_identity(size, dispatch_through_gems):
+    # The square of this finite value overflows FP32. The variance
+    # of a constant input is still zero, including a padded final partial.
+    source = torch.full((size,), float(2**70), dtype=torch.float32)
+    expected = torch.ops.aten.var_mean.correction(source, correction=0)
+    x = source.to(flag_gems.device)
+    with dispatch_through_gems("var_mean", "var_mean.correction"):
+        actual = torch.ops.aten.var_mean.correction(x, correction=0)
+    for got, ref in zip(actual, expected):
+        utils.gems_assert_equal(got, ref)
+
+
+@pytest.mark.var_mean
+@pytest.mark.parametrize(
+    "shape,dim", [((2, 0, 3), [1]), ((0, 2, 3), [1]), ((0,), None), ((), None)]
+)
+def test_operator_contract_var_mean_empty_and_scalar(shape, dim):
+    x_ref = torch.ones(shape)
+    expected = torch.var_mean(x_ref, dim=dim, keepdim=True)
+    actual = flag_gems.var_mean(x_ref.to(flag_gems.device), dim=dim, keepdim=True)
+    for got, ref in zip(actual, expected):
+        utils.gems_assert_close(got.cpu(), ref, x_ref.dtype, equal_nan=True, atol=1e-5)
+
+
+@pytest.mark.var_mean
+@pytest.mark.parametrize("dim", [-1, [-1, 0], []])
+def test_var_mean_normalizes_dims(dim):
+    source = torch.arange(60, dtype=torch.float32).reshape(3, 4, 5).transpose(0, 1)
+    expected = torch.var_mean(source, dim=dim, correction=0, keepdim=True)
+    actual = flag_gems.var_mean(
+        source.to(flag_gems.device), dim=dim, correction=0, keepdim=True
+    )
+    for got, ref in zip(actual, expected):
+        utils.gems_assert_close(got, ref, torch.float32, atol=1e-5)
+
+
+@pytest.mark.var_mean
+@pytest.mark.parametrize(
+    "dim,error,message",
+    [
+        (3, IndexError, "Dimension out of range"),
+        (-4, IndexError, "Dimension out of range"),
+        ([-1, 2], RuntimeError, "appears multiple times"),
+    ],
+)
+def test_var_mean_host_rejects_invalid_dims(dim, error, message):
+    from flag_gems.ops.var_mean import var_mean
+
+    with pytest.raises(error, match=message):
+        var_mean(torch.ones((2, 3, 4), device="cpu"), dim=dim)
+
+
+@pytest.mark.var_mean
+@pytest.mark.parametrize(
+    "dtype,error,message",
+    [
+        (torch.bool, RuntimeError, "support floating point and complex dtypes"),
+        (torch.int32, RuntimeError, "support floating point and complex dtypes"),
+        (torch.float8_e4m3fn, RuntimeError, "Unsupported dtype"),
+        (torch.float8_e5m2, RuntimeError, "Unsupported dtype"),
+        (torch.complex64, NotImplementedError, "complex input is not supported"),
+    ],
+)
+def test_var_mean_host_rejects_unsupported_dtype(dtype, error, message):
+    from flag_gems.ops.var_mean import var_mean
+
+    source = torch.empty((2, 3), dtype=dtype, device="cpu")
+    with pytest.raises(error, match=message) as caught:
+        var_mean(source)
+    if dtype in (torch.bool, torch.int32):
+        with pytest.raises(RuntimeError) as native:
+            torch.var_mean(source)
+        assert str(caught.value) == str(native.value)
