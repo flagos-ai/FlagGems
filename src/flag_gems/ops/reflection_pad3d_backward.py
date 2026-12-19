@@ -127,7 +127,7 @@ def reflection_pad3d_backward(grad_output, self, padding):
         grad_output: Gradient of the loss with respect to the output of reflection_pad3d.
                     Shape: (N, C, D + pad_d0 + pad_d1, H + pad_h0 + pad_h1, W + pad_w0 + pad_w1)
         self: Original input tensor before padding. Shape: (N, C, D, H, W)
-        padding: Tuple of 6 ints (pad_d0, pad_d1, pad_h0, pad_h1, pad_w0, pad_w1)
+        padding: ATen order (pad_left, pad_right, pad_top, pad_bottom, pad_front, pad_back)
 
     Returns:
         Gradient with respect to self. Shape: (N, C, D, H, W)
@@ -137,7 +137,7 @@ def reflection_pad3d_backward(grad_output, self, padding):
     if isinstance(padding, int):
         pad_d0 = pad_d1 = pad_h0 = pad_h1 = pad_w0 = pad_w1 = padding
     else:
-        pad_d0, pad_d1, pad_h0, pad_h1, pad_w0, pad_w1 = padding
+        pad_w0, pad_w1, pad_h0, pad_h1, pad_d0, pad_d1 = padding
 
     # Validate input
     if self.dim() != 5:
