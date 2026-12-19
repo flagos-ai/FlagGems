@@ -18,6 +18,7 @@ import functools
 import gzip
 import hashlib
 
+import numpy as np
 import torch
 import triton
 import triton.language as tl
@@ -30,7 +31,8 @@ def _table(path, device):
     expected = "002e5ef8ce6e36e6beec010a9e941a82c6a8ba997f273b3ab05fbe5d1eb86ba2"
     if hashlib.sha256(data).hexdigest() != expected:
         raise ValueError("Incompatible FP32 reciprocal square root calibration")
-    return torch.frombuffer(bytearray(data), dtype=torch.uint8).to(device)
+    values = np.frombuffer(bytearray(data), dtype=np.uint8)
+    return torch.from_numpy(values).to(device)
 
 
 @triton.jit
