@@ -420,8 +420,8 @@ def test_div_complex_complex(shape, complex_dtype):
     if flag_gems.vendor_name == "mthreads" and complex_dtype == torch.complex32:
         pytest.skip("mthreads does not support complex32 dtype")
 
-    inp1 = torch.randn(shape, dtype=complex_dtype, device=flag_gems.device)
-    inp2 = torch.randn(shape, dtype=complex_dtype, device=flag_gems.device)
+    inp1 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
+    inp2 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
 
     ref_inp1 = utils.to_reference(inp1, True)
     ref_inp2 = utils.to_reference(inp2, True)
@@ -458,7 +458,7 @@ def test_div_complex_float_tensor(shape, complex_dtype):
     if flag_gems.vendor_name == "mthreads" and complex_dtype == torch.complex32:
         pytest.skip("mthreads does not support complex32 dtype")
 
-    inp1 = torch.randn(shape, dtype=complex_dtype, device=flag_gems.device)
+    inp1 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
 
     if complex_dtype == torch.complex64:
         float_dtype = torch.float32
@@ -511,7 +511,7 @@ def test_div_complex_float_tensor(shape, complex_dtype):
 def test_div_tensor_int(shape, complex_dtype):
     if flag_gems.vendor_name == "mthreads" and complex_dtype == torch.complex32:
         pytest.skip("mthreads does not support complex32 dtype")
-    inp1 = torch.randn(shape, dtype=complex_dtype, device=flag_gems.device)
+    inp1 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
     inp2 = torch.randint(1, 20, shape, device=flag_gems.device)
 
     # mthreads native torch.div returns incorrect results for complex / int,
@@ -550,7 +550,7 @@ def test_div_tensor_int(shape, complex_dtype):
 def test_div_complex_int_scalar(shape, complex_dtype):
     if flag_gems.vendor_name == "mthreads" and complex_dtype == torch.complex32:
         pytest.skip("mthreads does not support complex32 dtype")
-    inp1 = torch.randn(shape, dtype=complex_dtype, device=flag_gems.device)
+    inp1 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
     inp2 = 3
 
     ref_inp1 = utils.to_reference(inp1, True)
@@ -1004,7 +1004,8 @@ def test_trunc_division_mixed_tensor_schema(a_dtype, b_dtype):
     result = flag_gems.div_mode(
         a.to(flag_gems.device), b.to(flag_gems.device), rounding_mode="trunc"
     )
-    torch.testing.assert_close(result.cpu(), torch.div(a, b, rounding_mode="trunc"))
+    expected = torch.div(a, b, rounding_mode="trunc")
+    utils.gems_assert_close(result, expected, expected.dtype, rtol=1.3e-6, atol=1e-5)
 
 
 @pytest.mark.clamp
@@ -1021,19 +1022,22 @@ def test_fp64_python_scalar_survives_runtime_abi():
     x = ref.to(flag_gems.device)
     for name in ["ne", "gt", "ge", "lt", "le"]:
         actual = getattr(flag_gems, name + "_scalar")(x, bound)
-        torch.testing.assert_close(actual.cpu(), getattr(torch, name)(ref, bound))
+        expected = getattr(torch, name)(ref, bound)
+        utils.gems_assert_close(actual, expected, expected.dtype, rtol=0, atol=0)
     for actual, expected in [
         (flag_gems.clamp(x, 0.0, bound), torch.clamp(ref, 0.0, bound)),
         (flag_gems.clamp_min(x, bound), torch.clamp_min(ref, bound)),
         (flag_gems.clamp_max(x, bound), torch.clamp_max(ref, bound)),
         (flag_gems.fmod_scalar(x, bound), torch.fmod(ref, bound)),
     ]:
-        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+        utils.gems_assert_close(actual, expected, expected.dtype, rtol=0, atol=0)
     for mode in [None, "trunc", "floor"]:
         for a, b, cpu_a, cpu_b in [(x, bound, ref, bound), (bound, x, bound, ref)]:
             actual = flag_gems.div_mode(a, b, rounding_mode=mode)
             expected = torch.div(cpu_a, cpu_b, rounding_mode=mode)
-            torch.testing.assert_close(actual.cpu(), expected, rtol=1e-15, atol=0)
+            utils.gems_assert_close(
+                actual, expected, expected.dtype, rtol=1e-15, atol=0
+            )
 
 
 @pytest.mark.div_mode_
@@ -1060,16 +1064,16 @@ def test_mixed_scalar_default_float64_keeps_allocation_dtype():
         torch.set_default_dtype(torch.float64)
         ref = torch.tensor([2**30 + 1, -(2**30 + 1)], dtype=torch.int64)
         x = ref.to(flag_gems.device)
-        torch.testing.assert_close(
-            flag_gems.reciprocal(x).cpu(), torch.reciprocal(ref), rtol=1e-15, atol=0
+        expected = torch.reciprocal(ref)
+        utils.gems_assert_close(
+            flag_gems.reciprocal(x), expected, expected.dtype, rtol=1e-15, atol=0
         )
         scalar = 3.0000000000001
         actual = flag_gems.div_mode(x, scalar, rounding_mode="trunc")
         expected = torch.div(ref, scalar, rounding_mode="trunc")
-        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+        utils.gems_assert_close(actual, expected, expected.dtype, rtol=0, atol=0)
         actual = flag_gems.fmod_scalar(x, scalar)
-        torch.testing.assert_close(
-            actual.cpu(), torch.fmod(ref, scalar), rtol=1e-15, atol=0
-        )
+        expected = torch.fmod(ref, scalar)
+        utils.gems_assert_close(actual, expected, expected.dtype, rtol=1e-15, atol=0)
     finally:
         torch.set_default_dtype(previous)

@@ -180,15 +180,18 @@ def test_fp64_division_keeps_input_precision():
         pytest.skip("MThreads does not implement FP64 storage arithmetic")
     ref = torch.tensor([16777217.0, 16777219.0], dtype=torch.float64)
     inp = ref.to(flag_gems.device)
-    torch.testing.assert_close(
-        flag_gems.floor_divide(inp, 1).cpu(), torch.floor_divide(ref, 1), rtol=0, atol=0
+    expected = torch.floor_divide(ref, 1)
+    utils.gems_assert_close(
+        flag_gems.floor_divide(inp, 1), expected, expected.dtype, rtol=0, atol=0
     )
-    torch.testing.assert_close(
-        flag_gems.reciprocal(inp).cpu(), torch.reciprocal(ref), rtol=1e-15, atol=0
+    expected = torch.reciprocal(ref)
+    utils.gems_assert_close(
+        flag_gems.reciprocal(inp), expected, expected.dtype, rtol=1e-15, atol=0
     )
 
 
 @pytest.mark.reciprocal
+@pytest.mark.clamp
 @pytest.mark.clamp_max
 def test_fp64_pointwise_backward_and_strided_upstream_gradient():
     if flag_gems.vendor_name == "mthreads":
@@ -202,6 +205,10 @@ def test_fp64_pointwise_backward_and_strided_upstream_gradient():
     for native, candidate in [
         (torch.reciprocal, flag_gems.reciprocal),
         (
+            lambda t: torch.clamp(t, 1.00000000000001, 1.0000000000001),
+            lambda t: flag_gems.clamp(t, 1.00000000000001, 1.0000000000001),
+        ),
+        (
             lambda t: torch.clamp_max(t, 1.0000000000001),
             lambda t: flag_gems.clamp_max(t, 1.0000000000001),
         ),
@@ -210,4 +217,4 @@ def test_fp64_pointwise_backward_and_strided_upstream_gradient():
         x = ref.detach().to(flag_gems.device).requires_grad_()
         native(ref).backward(upstream)
         candidate(x).backward(upstream.to(flag_gems.device))
-        torch.testing.assert_close(x.grad.cpu(), ref.grad, rtol=1e-15, atol=0)
+        utils.gems_assert_close(x.grad, ref.grad, ref.grad.dtype, rtol=1e-15, atol=0)

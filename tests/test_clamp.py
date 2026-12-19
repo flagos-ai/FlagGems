@@ -93,10 +93,7 @@ def test_clamp_preserves_wide_values(dtype):
             torch.clamp(ref, low, high),
         ),
     ]:
-        utils.gems_assert_close(actual, expected, dtype, atol=0)
-        if dtype == torch.float64:
-            # The default FP64 rtol admits rounding 2**24 + 1 down to 2**24.
-            utils.gems_assert_equal(actual, expected)
+        utils.gems_assert_close(actual, expected, dtype, rtol=0, atol=0)
 
 
 @pytest.mark.clamp_max

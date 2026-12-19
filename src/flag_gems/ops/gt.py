@@ -52,6 +52,8 @@ def gt_func_scalar(x, y, DTYPE: tl.constexpr, Y_BITS: tl.constexpr):
 
 def gt(A, B):
     logger.debug("GEMS GT")
+    if not isinstance(B, torch.Tensor):
+        return gt_scalar(A, B)
     dtype = comparison_dtype(A, B)
     out = pointwise_output((A, B), torch.bool)
     return gt_func(A, B, kernel_dtype(dtype), out0=out)

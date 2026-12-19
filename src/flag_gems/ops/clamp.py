@@ -164,8 +164,29 @@ def clamp_min_(A, mini):
     return _clamp_impl(A, mini=mini, out=A)
 
 
+class ClampFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, A, mini, maxi):
+        ctx.save_for_backward(A)
+        ctx.mini = mini
+        ctx.maxi = maxi
+        return _clamp_impl(A, mini, maxi)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        # ``aten::clamp`` has no standalone backward operator, so the gradient
+        # runs a Triton kernel from ``flag_gems.ops.clamp_backward``. A missing
+        # bound degrades to the clamp_min / clamp_max gradient, as ATen does.
+        (A,) = ctx.saved_tensors
+        from flag_gems.ops.clamp_backward import clamp_backward
+
+        return clamp_backward(grad_output, A, ctx.mini, ctx.maxi), None, None
+
+
 def clamp(A, mini=None, maxi=None):
     logger.debug("GEMS CLAMP")
+    if torch.is_grad_enabled() and A.requires_grad:
+        return ClampFunction.apply(A, mini, maxi)
     return _clamp_impl(A, mini, maxi)
 
 

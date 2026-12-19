@@ -283,7 +283,8 @@ def test_fmod_preserves_wide_values(dtype):
     ref = torch.tensor([16777217, -16777217, 2**40 + 1], dtype=dtype)
     rhs = torch.full_like(ref, 3)
     actual = flag_gems.fmod_tensor(ref.to(flag_gems.device), rhs.to(flag_gems.device))
-    torch.testing.assert_close(actual.cpu(), torch.fmod(ref, rhs), rtol=0, atol=0)
+    expected = torch.fmod(ref, rhs)
+    gems_assert_close(actual, expected, expected.dtype, rtol=0, atol=0)
 
 
 @pytest.mark.fmod_scalar
@@ -304,11 +305,11 @@ def test_mthreads_fmod_scalar_precision(dtype, divisor, shape):
 
     expected = torch.fmod(values, divisor)
     actual = flag_gems.fmod_scalar(values, divisor)
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    gems_assert_close(actual, expected, expected.dtype, rtol=0, atol=0)
 
     expected = values.clone()
     actual = values.clone()
     expected.fmod_(divisor)
     ret = flag_gems.fmod_scalar_(actual, divisor)
     assert ret is actual
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    gems_assert_close(actual, expected, expected.dtype, rtol=0, atol=0)
