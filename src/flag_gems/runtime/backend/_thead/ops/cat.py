@@ -129,10 +129,32 @@ _install_kernel_override()
 
 
 def cat_out(A, dim=0, *, out):
+    if not out.is_contiguous() or any(
+        t.ndim == 0
+        or t.numel() == 0
+        or not t.is_contiguous()
+        or t.numel() > 2**31 - 1
+        or t.dtype != A[0].dtype
+        for t in A
+    ):
+        from flag_gems.ops.cat import cat_out as common_cat_out
+
+        return common_cat_out(A, dim, out=out)
     logger.debug("GEMS_THEAD CAT_OUT")
     return _generic_cat.cat_out(A, dim, out=out)
 
 
 def cat(A, dim=0):
+    if any(
+        t.ndim == 0
+        or t.numel() == 0
+        or not t.is_contiguous()
+        or t.numel() > 2**31 - 1
+        or t.dtype != A[0].dtype
+        for t in A
+    ):
+        from flag_gems.ops.cat import cat as common_cat
+
+        return common_cat(A, dim)
     logger.debug("GEMS_THEAD CAT")
     return _generic_cat.cat(A, dim)
