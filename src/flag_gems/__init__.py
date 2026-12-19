@@ -3504,6 +3504,7 @@ __all__ = [
     "linalg_eigh_backward",
     "linalg_solve_ex_backward",
     "linalg_svd_backward",
+    "log_softmax_backward",
     "logaddexp2_backward",
     "maximum_backward",
     "minimum_backward",
