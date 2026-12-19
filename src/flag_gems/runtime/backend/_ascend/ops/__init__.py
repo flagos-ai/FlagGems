@@ -519,6 +519,7 @@ from .special_xlogy_ import special_xlogy_
 from .square_ import square_
 from .squeeze_copy import squeeze_copy
 from .stack import stack
+from .standard_gamma_grad import standard_gamma_grad
 from .subtract import subtract
 from .subtract_ import subtract_
 from .sum import sum, sum_dim, sum_dim_out, sum_out
@@ -1134,6 +1135,7 @@ __all__ = [
     "square_",
     "squeeze_copy",
     "stack",
+    "standard_gamma_grad",
     "subtract",
     "subtract_",
     "sum",
