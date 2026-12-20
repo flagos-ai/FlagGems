@@ -73,14 +73,15 @@ def test_conv_tbc_out(shape, dtype):
 
 @pytest.mark.conv_tbc_out
 def test_conv_tbc_out_strided():
-    x = torch.randn(4, 2, 4, device=flag_gems.device)
-    w = torch.randn(1, 4, 4, device=x.device)
-    b = torch.randn(4, device=x.device)
+    # Exact FP32 products and sums isolate the output layout from TF32 rounding.
+    x = torch.arange(32, device=flag_gems.device, dtype=torch.float32).view(4, 2, 4)
+    w = torch.arange(16, device=x.device, dtype=x.dtype).view(1, 4, 4)
+    b = torch.arange(4, device=x.device, dtype=x.dtype)
     ref = torch.conv_tbc(
         utils.to_reference(x), utils.to_reference(w), utils.to_reference(b)
     )
     base = torch.full((*x.shape[:-1], 8), -777.0, device=x.device)
     out = base[..., ::2]
     assert flag_gems.conv_tbc_out(x, w, b, out=out) is out
-    utils.gems_assert_close(out, ref, x.dtype)
+    utils.gems_assert_equal(out, ref)
     assert (base[..., 1::2] == -777).all()

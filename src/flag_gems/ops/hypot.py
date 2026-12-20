@@ -48,28 +48,29 @@ def _hypot_kernel(
     COMPUTE_DTYPE: tl.constexpr,
 ):
     pid = tl.program_id(axis=0)
-    block_start = pid * BLOCK_SIZE
-    offsets = block_start + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
+    step = tl.num_programs(axis=0) * BLOCK_SIZE
+    for block_start in tl.range(pid * BLOCK_SIZE, n_elements, step):
+        offsets = block_start + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < n_elements
 
-    x = tl.load(x_ptr + offsets, mask=mask, other=0)
-    y = tl.load(y_ptr + offsets, mask=mask, other=0)
+        x = tl.load(x_ptr + offsets, mask=mask, other=0)
+        y = tl.load(y_ptr + offsets, mask=mask, other=0)
 
-    xf = x.to(COMPUTE_DTYPE)
-    yf = y.to(COMPUTE_DTYPE)
+        xf = x.to(COMPUTE_DTYPE)
+        yf = y.to(COMPUTE_DTYPE)
 
-    ax = tl.abs(xf)
-    ay = tl.abs(yf)
-    t = tl.maximum(ax, ay)
-    m = tl.minimum(ax, ay)
-    t_nz = tl.where(t > 0, t, 1).to(COMPUTE_DTYPE)
-    r = m / t_nz
-    res = tl.where(t > 0, t * tl.sqrt(1 + r * r), m)
-    # Native hypot returns inf even when the other operand is nan or inf.
-    res = tl.where((ax == float("inf")) | (ay == float("inf")), float("inf"), res)
+        ax = tl.abs(xf)
+        ay = tl.abs(yf)
+        t = tl.maximum(ax, ay)
+        m = tl.minimum(ax, ay)
+        t_nz = tl.where(t > 0, t, 1).to(COMPUTE_DTYPE)
+        r = m / t_nz
+        res = tl.where(t > 0, t * tl.sqrt(1 + r * r), m)
+        # Native hypot returns inf even when the other operand is nan or inf.
+        res = tl.where((ax == float("inf")) | (ay == float("inf")), float("inf"), res)
 
-    out_val = res.to(OUT_DTYPE)
-    tl.store(out_ptr + offsets, out_val, mask=mask)
+        out_val = res.to(OUT_DTYPE)
+        tl.store(out_ptr + offsets, out_val, mask=mask)
 
 
 def _infer_hypot_out_dtype(a: torch.Tensor, b: torch.Tensor) -> torch.dtype:
@@ -88,7 +89,9 @@ def _launch_hypot_kernel(x: torch.Tensor, y: torch.Tensor, out: torch.Tensor):
         return
 
     BLOCK_SIZE = 1024
-    grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
+    # grid.x is capped at 65535 by several backends (including Enflame GCU);
+    # the kernel grid-strides from there.
+    grid = lambda meta: (min(triton.cdiv(n_elements, meta["BLOCK_SIZE"]), 65535),)
 
     out_dtype = out.dtype
     if out_dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
