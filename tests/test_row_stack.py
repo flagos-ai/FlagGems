@@ -423,3 +423,20 @@ def test_row_stack_input_gradient_mixed_dtype():
     for grads in (res_grads, registered_grads):
         assert grads[0].dtype == ref_grads[0].dtype
         utils.gems_assert_close(grads[0], ref_grads[0], torch.float16)
+
+
+@pytest.mark.row_stack
+def test_row_stack_cpu_input_gradient():
+    # The registration is for this backend: on the CPU the node of ATen stays.
+    values = [torch.randn((2, 3), dtype=torch.float32, device="cpu") for _ in range(2)]
+    grad = torch.randn((4, 3), dtype=torch.float32, device="cpu")
+
+    def gradients(call):
+        inputs = [value.detach().clone().requires_grad_() for value in values]
+        return torch.autograd.grad(call(inputs), inputs, grad)
+
+    ref_grads = gradients(torch.row_stack)
+    with flag_gems.use_gems(include=["row_stack"]):
+        res_grads = gradients(torch.row_stack)
+    for res, ref in zip(res_grads, ref_grads):
+        torch.testing.assert_close(res, ref)
