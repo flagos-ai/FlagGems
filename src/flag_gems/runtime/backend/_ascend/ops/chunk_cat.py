@@ -75,6 +75,15 @@ def chunk_cat(tensors, dim, num_chunks):
         raise RuntimeError("_chunk_cat expects num_chunks > 0")
     if any(tensor.numel() == 0 for tensor in tensors):
         raise RuntimeError("_chunk_cat expects non-empty tensor")
+    # A zero tensor has no storage to read. ATen fills its values in.
+    tensors = [
+        (
+            torch.zeros(tensor.shape, dtype=tensor.dtype, device=tensor.device)
+            if tensor._is_zerotensor()
+            else tensor
+        )
+        for tensor in tensors
+    ]
 
     first = tensors[0]
     ndim = first.dim()

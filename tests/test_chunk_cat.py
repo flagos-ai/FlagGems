@@ -159,6 +159,25 @@ def test_chunk_cat_rejects_empty_tensor():
         flag_gems._chunk_cat([inp], dim=0, num_chunks=2)
 
 
+@pytest.mark.chunk_cat
+def test_chunk_cat_zero_tensor():
+    # A zero tensor has no storage to read. Its chunks are the zeros it stands
+    # for, also next to the chunks of another tensor.
+    zero = flag_gems._efficientzerotensor((8,), device=flag_gems.device)
+    assert zero._is_zerotensor()
+    value = torch.arange(8.0, device=flag_gems.device)
+    zeros = torch.zeros_like(value)
+    for tensors, values in (
+        ([zero, zero], [zeros, zeros]),
+        ([zero], [zeros]),
+        ([value, zero], [value, zeros]),
+    ):
+        ref_out = torch.ops.aten._chunk_cat(values, dim=0, num_chunks=2)
+        res_out = flag_gems._chunk_cat(tensors, dim=0, num_chunks=2)
+        assert not res_out._is_zerotensor()
+        utils.gems_assert_close(res_out, ref_out, ref_out.dtype)
+
+
 COMPLEX_DTYPES = (
     [torch.complex64, torch.complex128] if utils.complex_is_supported else []
 )

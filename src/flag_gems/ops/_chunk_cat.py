@@ -367,6 +367,16 @@ def _chunk_cat_impl(
             raise ValueError(
                 "_chunk_cat(): expected the same sizes of the dimensions before dim"
             )
+    # A zero tensor has no storage to read. ATen fills its values in.
+    tensors = [
+        (
+            torch.zeros(tensor.shape, dtype=tensor.dtype, device=tensor.device)
+            if tensor._is_zerotensor()
+            else tensor
+        )
+        for tensor in tensors
+    ]
+    first = tensors[0]
 
     # ATen splits every tensor into num_chunks chunks, folds the dimensions after `dim`
     # into the last one and places the chunks of the tensors side by side along it.

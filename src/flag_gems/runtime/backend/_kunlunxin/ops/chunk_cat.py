@@ -275,6 +275,18 @@ def chunk_cat(tensors: List[torch.Tensor], dim: int, num_chunks: int) -> torch.T
         )
 
     dim = dim % ndim
+    # ATen rejects an empty tensor.
+    if any(tensor.numel() == 0 for tensor in tensors):
+        raise ValueError("_chunk_cat(): expected non-empty tensors")
+    # A zero tensor has no storage to read. ATen fills its values in.
+    tensors = [
+        (
+            torch.zeros(tensor.shape, dtype=tensor.dtype, device=tensor.device)
+            if tensor._is_zerotensor()
+            else tensor
+        )
+        for tensor in tensors
+    ]
     dim_size = tensors[0].shape[dim]
     chunk_size = (dim_size + num_chunks - 1) // num_chunks
     num_tensors = len(tensors)
