@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.contiguous import contiguous
 from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
@@ -173,7 +174,7 @@ def _pad_circular(x: torch.Tensor, pad):
         out_shape[d] = new_size
         pad_left[d] = max(pl, 0)
     if cropped:
-        x = x[tuple(crop)].contiguous()
+        x = contiguous(x[tuple(crop)])
 
     out = torch.empty(out_shape, dtype=x.dtype, device=x.device)
     total = 1
