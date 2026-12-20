@@ -20,6 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.sub import sub
 from flag_gems.utils import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
@@ -118,6 +119,8 @@ class RsubScalarAutogradFunction(torch.autograd.Function):
 
 def rsub_tensor(A, B, *, alpha=1):
     logger.debug("GEMS RSUB_TENSOR")
+    if A.is_complex() or B.is_complex():
+        return sub(B, A, alpha=alpha)
     _check_alpha(
         alpha, A.dtype.is_floating_point is False and A.dtype.is_complex is False
     )
@@ -128,6 +131,8 @@ def rsub_tensor(A, B, *, alpha=1):
 
 def rsub_scalar(A, B, alpha=1):
     logger.debug("GEMS RSUB_SCALAR")
+    if A.is_complex() or isinstance(B, complex):
+        return sub(B, A, alpha=alpha)
     _check_alpha(
         alpha,
         isinstance(A, torch.Tensor)

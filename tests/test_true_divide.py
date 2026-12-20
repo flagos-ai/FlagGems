@@ -174,3 +174,27 @@ def test_true_divide_tensor_inplace_dispatch(shape, dtype):
 
     assert res_out is inp1
     utils.gems_assert_close(inp1, ref_inp1, dtype, equal_nan=True)
+
+
+@pytest.mark.div_tensor
+@utils._SKIP_COMPLEX
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.float32, torch.float64, torch.int64]
+)
+def test_true_divide_complex_number(reverse, shape, dtype):
+    # A Python complex number next to a tensor of a real dtype: the result is complex.
+    inp = torch.randn(shape, dtype=torch.float32, device=flag_gems.device).to(dtype)
+    other = 1 + 2j
+    ref_inp = utils.to_reference(inp, True)
+
+    ref_out = torch.div(other, ref_inp) if reverse else torch.div(ref_inp, other)
+    res_out = (
+        flag_gems.true_divide(other, inp)
+        if reverse
+        else flag_gems.true_divide(inp, other)
+    )
+
+    assert res_out.dtype == torch.result_type(inp, other)
+    utils.gems_assert_close(res_out, ref_out, res_out.dtype, equal_nan=True)

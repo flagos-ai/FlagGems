@@ -645,3 +645,34 @@ def test_add_backward_layout_and_broadcast_precision(transpose):
     actual = torch.autograd.grad(flag_gems.add(*inputs, alpha=alpha), inputs, g)
     for got, want in zip(actual, expected):
         utils.gems_assert_equal(got, want)
+
+
+@pytest.mark.add
+@utils._SKIP_COMPLEX
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("alpha", [1, 2])
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.float32, torch.float64, torch.int64]
+)
+def test_add_complex_number(reverse, shape, alpha, dtype, caplog):
+    # A Python complex number next to a tensor of a real dtype: the result is complex.
+    inp = torch.randn(shape, dtype=torch.float32, device=flag_gems.device).to(dtype)
+    other = 2.5 - 0.5j
+    ref_inp = utils.to_reference(inp, True)
+
+    ref_out = (
+        torch.add(other, ref_inp, alpha=alpha)
+        if reverse
+        else torch.add(ref_inp, other, alpha=alpha)
+    )
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.add)):
+        res_out = (
+            flag_gems.add(other, inp, alpha=alpha)
+            if reverse
+            else flag_gems.add(inp, other, alpha=alpha)
+        )
+
+    assert f"{utils.gems_log_prefix(flag_gems.add)} ADD" in caplog.text
+    assert res_out.dtype == torch.result_type(inp, other)
+    utils.gems_assert_close(res_out, ref_out, res_out.dtype)

@@ -385,3 +385,32 @@ def test_sub_inplace_cpu_scalar_destination_stays_on_cpu():
     with pytest.raises(RuntimeError, match="same device"):
         flag_gems.sub_(destination, other)
     utils.gems_assert_equal(destination, torch.tensor(3.0))
+
+
+@pytest.mark.sub
+@utils._SKIP_COMPLEX
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("alpha", [1, 2])
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.float32, torch.float64, torch.int64]
+)
+def test_sub_complex_number(reverse, shape, alpha, dtype):
+    # A Python complex number next to a tensor of a real dtype: the result is complex.
+    inp = torch.randn(shape, dtype=torch.float32, device=flag_gems.device).to(dtype)
+    other = 2.5 - 0.5j
+    ref_inp = utils.to_reference(inp, True)
+
+    ref_out = (
+        torch.sub(other, ref_inp, alpha=alpha)
+        if reverse
+        else torch.sub(ref_inp, other, alpha=alpha)
+    )
+    res_out = (
+        flag_gems.sub(other, inp, alpha=alpha)
+        if reverse
+        else flag_gems.sub(inp, other, alpha=alpha)
+    )
+
+    assert res_out.dtype == torch.result_type(inp, other)
+    utils.gems_assert_close(res_out, ref_out, res_out.dtype)

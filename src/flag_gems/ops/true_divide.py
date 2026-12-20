@@ -330,12 +330,16 @@ def _true_divide_tensor_tensor(A, B):
     return run(A, B)
 
 
+def _is_complex(operand):
+    return (isinstance(operand, torch.Tensor) and operand.is_complex()) or isinstance(
+        operand, complex
+    )
+
+
 def true_divide(A, B):
     """Canonical Tensor overload for element-wise true division."""
     logger.debug("GEMS TRUE_DIVIDE")
-    if (isinstance(A, torch.Tensor) and A.is_complex()) or (
-        isinstance(B, torch.Tensor) and B.is_complex()
-    ):
+    if _is_complex(A) or _is_complex(B):
         return _div_true_divide(A, B)
     if not isinstance(A, torch.Tensor) and not isinstance(B, torch.Tensor):
         return torch.tensor(A / B)

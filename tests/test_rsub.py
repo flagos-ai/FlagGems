@@ -17,6 +17,7 @@ import torch
 
 import flag_gems
 
+from . import accuracy_utils as utils
 from .accuracy_utils import (
     FLOAT_DTYPES,
     POINTWISE_SHAPES,
@@ -251,3 +252,30 @@ def test_rsub_backward_mixed_dtype_broadcast(values):
     actual = torch.autograd.grad(flag_gems.rsub_tensor(*inputs), inputs, grad)
     for actual_grad, expected_grad in zip(actual, expected):
         gems_assert_equal(actual_grad, to_reference(expected_grad))
+
+
+@utils._SKIP_COMPLEX
+@pytest.mark.rsub
+@pytest.mark.parametrize("alpha", [1, 2])
+@pytest.mark.parametrize("as_tensor", [False, True])
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize(
+    "dtype", [torch.float16, torch.float32, torch.float64, torch.int64]
+)
+def test_rsub_complex_number(alpha, as_tensor, shape, dtype):
+    # ``1j - x`` reaches rsub with the number itself or as a 0-dim complex tensor.
+    inp = torch.randn(shape, dtype=torch.float32, device=flag_gems.device).to(dtype)
+    number = 1j
+    ref_inp = to_reference(inp, True)
+
+    if as_tensor:
+        other = torch.tensor(number, device=flag_gems.device)
+        ref_out = torch.rsub(ref_inp, other.cpu(), alpha=alpha)
+        res_out = flag_gems.rsub_tensor(inp, other, alpha=alpha)
+    else:
+        other = number
+        ref_out = torch.rsub(ref_inp, other, alpha=alpha)
+        res_out = flag_gems.rsub_scalar(inp, other, alpha=alpha)
+
+    assert res_out.dtype == torch.result_type(inp, other)
+    gems_assert_close(res_out, ref_out, res_out.dtype)
