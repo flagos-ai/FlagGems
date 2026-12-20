@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
 
@@ -76,3 +77,25 @@ def selu(*args, **kwargs):
     with torch_device_fn.device(x_contig.device):
         selu_kernel[grid](x_contig, y, n_elements, BLOCK_SIZE=BLOCK_SIZE)
     return y
+
+
+@triton.jit
+def selu_backward_grad(grad, x):
+    # The elu backward of ATen for (alpha, scale): grad * scale above zero and
+    # grad * alpha * scale * exp(x) at zero and below it, formed in float32.
+    x32 = x.to(tl.float32)
+    grad32 = grad.to(tl.float32)
+    negcoef: tl.constexpr = 1.7580993408473766
+    scale: tl.constexpr = 1.0507009873554805
+    return tl.where(x32 <= 0.0, grad32 * negcoef * tl.exp(x32), grad32 * scale)
+
+
+selu_backward_func = pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])(
+    selu_backward_grad
+)
+
+
+def selu_backward(grad_output, x):
+    """Input gradient of selu, read from the input."""
+    logger.debug("GEMS SELU_BACKWARD")
+    return selu_backward_func(grad_output, x)

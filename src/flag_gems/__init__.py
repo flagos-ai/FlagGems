@@ -32,6 +32,10 @@ from flag_gems.ops import *  # noqa: F403
 from flag_gems.ops._dirichlet_grad import _HAS_MAP_ELEMENTWISE
 from flag_gems.ops._upsample_nearest_exact2d import _upsample_nearest_exact2d_out
 from flag_gems.ops.real import real_conjugate, real_device
+from flag_gems.ops.relu6 import relu6_backward as _relu6_backward
+from flag_gems.ops.selu import selu_backward as _selu_backward
+from flag_gems.ops.selu_ import selu_backward_from_result as _selu_backward_from_result
+from flag_gems.ops.sigmoid import sigmoid_backward as _sigmoid_backward
 from flag_gems.ops.sparse_coo_tensor_with_dims_and_tensors import (
     HAS_NATIVE_SPARSE_COO_CONSTRUCTOR as _HAS_NATIVE_SPARSE_COO_CONSTRUCTOR,
 )
@@ -41,6 +45,7 @@ from flag_gems.runtime import flagtune
 from flag_gems.runtime.backend import SpecOpRegistrar
 from flag_gems.runtime.is_same_size_compile import _scope_is_same_size_rule
 from flag_gems.runtime.op_registrar import GeneralOpRegistrar
+from flag_gems.utils import unary_autograd
 
 try:
     from flag_gems._version import commit_id as _commit_id
@@ -76,6 +81,26 @@ _generic_cholesky_solve = cholesky_solve
 
 # Register all ops in the current backend with SpecOpRegistrar to support architecture-specialized implementations
 SpecOpRegistrar(registry=globals(), vendor=vendor_name).apply()
+
+# negative, relu6, selu and special_expit are CompositeImplicitAutograd in ATen: their
+# input gradient comes from the decomposition that the registered kernel replaces. The
+# entry points record it themselves, after the backend registration has chosen the
+# implementation, so the generic kernels and the backend copies both get it.
+
+
+def _negative_grad(grad_output, saved):
+    return negative(grad_output)
+
+
+negative = unary_autograd.out_of_place(negative, _negative_grad, None)
+negative_ = unary_autograd.in_place(negative_, _negative_grad)
+relu6 = unary_autograd.out_of_place(relu6, _relu6_backward, unary_autograd.INPUT)
+relu6_ = unary_autograd.in_place(relu6_, _relu6_backward)
+selu = unary_autograd.out_of_place(selu, _selu_backward, unary_autograd.INPUT)
+selu_ = unary_autograd.in_place(selu_, _selu_backward_from_result)
+special_expit = unary_autograd.out_of_place(
+    special_expit, _sigmoid_backward, unary_autograd.OUTPUT
+)
 
 registrar = GeneralOpRegistrar
 current_work_registrar = None

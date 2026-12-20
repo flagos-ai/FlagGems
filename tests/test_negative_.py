@@ -18,6 +18,7 @@ import torch
 import flag_gems
 
 from . import accuracy_utils as utils
+from . import unary_gradient as cases
 
 
 @pytest.mark.negative_
@@ -77,3 +78,17 @@ def test_negative__fp8(shape, dtype):
     assert res_out.dtype == dtype
     assert res_out is inp
     utils.gems_assert_close(res_out.float(), ref_out.float(), torch.float32)
+
+
+@pytest.mark.negative_
+@pytest.mark.parametrize("shape", cases.GRADIENT_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_negative__input_gradient(shape, dtype):
+    cases.inplace_input_gradient(
+        flag_gems.negative_, torch.negative_, "negative_", dtype, shape
+    )
+
+
+@pytest.mark.negative_
+def test_negative__input_gradient_rules():
+    cases.inplace_rules(flag_gems.negative_, "negative_", torch.negative_)

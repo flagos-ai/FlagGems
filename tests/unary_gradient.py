@@ -1,0 +1,120 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Checks of the input gradient shared by the tests of the unary operators."""
+
+import pytest
+import torch
+
+import flag_gems
+
+from . import accuracy_utils as utils
+
+# A scalar, an empty tensor, more than one block of 256 elements and a strided view.
+GRADIENT_SHAPES = [(), (0,), (257,), (19, 37)]
+
+
+def _input(shape, dtype):
+    x = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    return x.t() if x.ndim == 2 else x
+
+
+def input_gradient(op, reference, name, dtype, shape):
+    """`op` has the gradient of `reference`, called directly and through the dispatcher."""
+    x = _input(shape, dtype).requires_grad_()
+    ref_x = utils.to_reference(x.detach()).requires_grad_()
+    grad = torch.randn_like(x, memory_format=torch.contiguous_format)
+
+    out = op(x)
+    ref_out = reference(ref_x)
+    (dx,) = torch.autograd.grad(out, x, grad)
+    (ref_dx,) = torch.autograd.grad(ref_out, ref_x, utils.to_reference(grad))
+    utils.gems_assert_close(out, ref_out, dtype)
+    utils.gems_assert_close(dx, ref_dx, dtype)
+
+    # The operator of PyTorch with FlagGems registered for it, the form of the issue.
+    x = x.detach().requires_grad_()
+    with flag_gems.use_gems(include=[name]):
+        out = reference(x)
+    (dx,) = torch.autograd.grad(out, x, grad)
+    utils.gems_assert_close(dx, ref_dx, dtype)
+
+
+def inplace_input_gradient(op, reference, name, dtype, shape):
+    """The in-place `op` on a tensor of the graph has the gradient of `reference`."""
+    x = _input(shape, dtype).requires_grad_()
+    ref_x = utils.to_reference(x.detach()).requires_grad_()
+
+    def value_and_gradient(function, value):
+        y = torch.sin(value)
+        out = function(y)
+        (dx,) = torch.autograd.grad(out.sum(), value)
+        return out, dx
+
+    out, dx = value_and_gradient(op, x)
+    ref_out, ref_dx = value_and_gradient(reference, ref_x)
+    utils.gems_assert_close(out, ref_out, dtype)
+    utils.gems_assert_close(dx, ref_dx, dtype)
+
+    x = x.detach().requires_grad_()
+    with flag_gems.use_gems(include=[name]):
+        _, dx = value_and_gradient(reference, x)
+    utils.gems_assert_close(dx, ref_dx, dtype)
+
+
+def inplace_rules(op, name, reference):
+    """The in-place `op` refuses a leaf and a tensor a node saved, as ATen does, and
+    moves the version counter without autograd."""
+    # A leaf that requires grad and a view of it.
+    leaf = torch.randn(5, dtype=torch.float32, device=flag_gems.device).requires_grad_()
+    for value, message in (
+        (leaf, "leaf Variable"),
+        (leaf.view(5, 1), "view of a leaf"),
+    ):
+        with pytest.raises(RuntimeError, match=message):
+            reference(value)
+        with pytest.raises(RuntimeError, match=message):
+            op(value)
+
+    # A tensor whose elements share storage. ATen checks it in the kernel, with the
+    # message of the backend.
+    shared = torch.randn(5, 1, dtype=torch.float32, device=flag_gems.device).expand(
+        5, 2
+    )
+    with pytest.raises(RuntimeError):
+        reference(shared)
+    with pytest.raises(RuntimeError, match="single memory location"):
+        op(shared)
+
+    # A tensor that an earlier node saved: its backward finds the newer version.
+    base = torch.randn(5, dtype=torch.float32, device=flag_gems.device).requires_grad_()
+    saved = torch.sigmoid(base)
+    reference(saved)
+    with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+        saved.sum().backward()
+    base = torch.randn(5, dtype=torch.float32, device=flag_gems.device).requires_grad_()
+    saved = torch.sigmoid(base)
+    op(saved)
+    with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+        saved.sum().backward()
+
+    # Without autograd the version counter moves as well.
+    value = torch.randn(5, dtype=torch.float32, device=flag_gems.device)
+    version = value._version
+    with flag_gems.use_gems(include=[name]):
+        assert reference(value) is value
+    assert value._version == version + 1
+    with torch.inference_mode():
+        value = torch.randn(5, dtype=torch.float32, device=flag_gems.device)
+        with flag_gems.use_gems(include=[name]):
+            assert reference(value) is value

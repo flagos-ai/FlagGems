@@ -18,6 +18,7 @@ import torch
 import flag_gems
 
 from . import accuracy_utils as utils
+from . import unary_gradient as cases
 
 
 @pytest.mark.special_expit
@@ -31,3 +32,12 @@ def test_special_expit(shape, dtype):
     res_out = flag_gems.special_expit(res_inp)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.special_expit
+@pytest.mark.parametrize("shape", cases.GRADIENT_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_special_expit_input_gradient(shape, dtype):
+    cases.input_gradient(
+        flag_gems.special_expit, torch.special.expit, "special_expit", dtype, shape
+    )
