@@ -141,6 +141,13 @@ def inplace_rules(op, name, reference):
     with pytest.raises(RuntimeError, match="single memory location"):
         op(shared)
 
+    # An empty expanded tensor has no element that shares its storage.
+    empty = torch.empty((0, 1), dtype=torch.float32, device=flag_gems.device).expand(
+        0, 4
+    )
+    assert reference(empty) is empty
+    assert op(empty) is empty
+
     # A tensor that an earlier node saved: its backward finds the newer version.
     base = torch.randn(5, dtype=torch.float32, device=flag_gems.device).requires_grad_()
     saved = torch.sigmoid(base)
@@ -163,3 +170,75 @@ def inplace_rules(op, name, reference):
         value = torch.randn(5, dtype=torch.float32, device=flag_gems.device)
         with flag_gems.use_gems(include=[name]):
             assert reference(value) is value
+
+
+def inplace_then_inplace(op, reference):
+    """The in-place `op` followed by another in-place operator: the backward passes
+    when the derivative reads no tensor, as it does in ATen."""
+
+    def gradient(function, value):
+        y = 2 * value
+        function(y)
+        y.add_(1)
+        return torch.autograd.grad(y.sum(), value)[0]
+
+    x = torch.randn((19, 37), dtype=torch.float32, device=flag_gems.device)
+    ref_dx = gradient(reference, utils.to_reference(x).requires_grad_())
+    dx = gradient(op, x.requires_grad_())
+    utils.gems_assert_close(dx, ref_dx, torch.float32)
+
+
+def keyword_argument(op, reference, keyword):
+    """`op` takes the tensor under `keyword`, as its kernel does, without and with autograd."""
+    x = torch.randn((19, 37), dtype=torch.float32, device=flag_gems.device)
+    grad = torch.randn_like(x, memory_format=torch.contiguous_format)
+    ref_x = utils.to_reference(x.detach()).requires_grad_()
+    ref_out = reference(ref_x)
+    (ref_dx,) = torch.autograd.grad(ref_out, ref_x, utils.to_reference(grad))
+
+    for call in (op, lambda value: op(**{keyword: value})):
+        value = x.clone().requires_grad_()
+        out = call(value)
+        (dx,) = torch.autograd.grad(out, value, grad)
+        utils.gems_assert_close(out, ref_out, torch.float32)
+        utils.gems_assert_close(dx, ref_dx, torch.float32)
+
+
+def inplace_keyword_argument(op, reference, keyword):
+    """The in-place `op` takes the tensor under `keyword`, as its kernel does."""
+
+    def run(call, value, given):
+        y = torch.sin(value)
+        assert call(y) is y
+        return y, torch.autograd.grad(y, value, given)[0]
+
+    x = torch.randn((19, 37), dtype=torch.float32, device=flag_gems.device)
+    given = torch.ones_like(x)
+    ref_out, ref_dx = run(
+        reference,
+        utils.to_reference(x.detach()).requires_grad_(),
+        utils.to_reference(given),
+    )
+    for call in (op, lambda y: op(**{keyword: y})):
+        out, dx = run(call, x.clone().requires_grad_(), given)
+        utils.gems_assert_close(out, ref_out, torch.float32)
+        utils.gems_assert_close(dx, ref_dx, torch.float32)
+
+
+def double_input_gradient(op, reference):
+    """A double upstream gradient beyond the range of float32 stays finite, as in ATen."""
+
+    def gradient(function, value, given):
+        y = torch.sin(value)
+        out = function(y)
+        return out, torch.autograd.grad(out, value, given)[0]
+
+    x = torch.randn((19, 37), dtype=torch.float64, device=flag_gems.device)
+    grad = torch.full_like(x, 1e100)
+
+    ref_out, ref_dx = gradient(
+        reference, utils.to_reference(x).requires_grad_(), utils.to_reference(grad)
+    )
+    out, dx = gradient(op, x.requires_grad_(), grad)
+    utils.gems_assert_close(out, ref_out, torch.float64)
+    utils.gems_assert_close(dx, ref_dx, torch.float64)

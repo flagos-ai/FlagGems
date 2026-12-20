@@ -98,3 +98,15 @@ def test_negative__input_gradient_rules():
 def test_negative__cpu_input_gradient():
     # The registration is for this backend: on the CPU the node of ATen stays.
     cases.cpu_inplace_input_gradient(torch.negative_, "negative_")
+
+
+@pytest.mark.negative_
+def test_negative__keyword_argument():
+    # The entry point takes the tensor under the keyword of its kernel.
+    cases.inplace_keyword_argument(flag_gems.negative_, torch.negative_, "A")
+
+
+@pytest.mark.negative_
+def test_negative__then_inplace():
+    # The derivative reads no tensor: a later in-place operator on the tensor is allowed.
+    cases.inplace_then_inplace(flag_gems.negative_, torch.negative_)

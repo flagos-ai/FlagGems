@@ -101,12 +101,14 @@ def selu_(*args, **kwargs):
 def selu_backward_from_result_grad(grad, result):
     # The elu backward of ATen for an in-place operator reads the result:
     # grad * scale above zero, grad * (result + alpha * scale) at zero and below it,
-    # formed in float32.
-    result32 = result.to(tl.float32)
-    grad32 = grad.to(tl.float32)
+    # in float32 or in double.
+    if result.dtype == tl.float64:
+        value, upstream = result, grad
+    else:
+        value, upstream = result.to(tl.float32), grad.to(tl.float32)
     negcoef: tl.constexpr = 1.7580993408473766
     scale: tl.constexpr = 1.0507009873554805
-    return tl.where(result32 <= 0.0, grad32 * (result32 + negcoef), grad32 * scale)
+    return tl.where(value <= 0.0, upstream * (value + negcoef), upstream * scale)
 
 
 selu_backward_from_result_func = pointwise_dynamic(

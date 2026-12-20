@@ -93,7 +93,7 @@ def _negative_grad(grad_output, saved):
 
 
 negative = unary_autograd.out_of_place(negative, _negative_grad, None)
-negative_ = unary_autograd.in_place(negative_, _negative_grad)
+negative_ = unary_autograd.in_place(negative_, _negative_grad, None)
 relu6 = unary_autograd.out_of_place(relu6, _relu6_backward, unary_autograd.INPUT)
 relu6_ = unary_autograd.in_place(relu6_, _relu6_backward)
 selu = unary_autograd.out_of_place(selu, _selu_backward, unary_autograd.INPUT)

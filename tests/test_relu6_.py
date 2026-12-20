@@ -56,3 +56,9 @@ def test_relu6__input_gradient_rules():
 def test_relu6__cpu_input_gradient():
     # The registration is for this backend: on the CPU the node of ATen stays.
     cases.cpu_inplace_input_gradient(_relu6_, "relu6_")
+
+
+@pytest.mark.relu6_
+def test_relu6__keyword_argument():
+    # The entry point takes the tensor under the keyword of its kernel.
+    cases.inplace_keyword_argument(flag_gems.relu6_, _relu6_, "A")

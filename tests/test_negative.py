@@ -87,3 +87,9 @@ def test_negative_input_gradient(shape, dtype):
 def test_negative_cpu_input_gradient():
     # The registration is for this backend: on the CPU the node of ATen stays.
     cases.cpu_input_gradient(torch.negative, "negative")
+
+
+@pytest.mark.negative
+def test_negative_keyword_argument():
+    # The entry point takes the tensor under the keyword of its kernel.
+    cases.keyword_argument(flag_gems.negative, torch.negative, "x")

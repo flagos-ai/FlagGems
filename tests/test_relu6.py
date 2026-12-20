@@ -60,3 +60,9 @@ def test_relu6_input_gradient_at_the_bounds():
 def test_relu6_cpu_input_gradient():
     # The registration is for this backend: on the CPU the node of ATen stays.
     cases.cpu_input_gradient(torch.nn.functional.relu6, "relu6")
+
+
+@pytest.mark.relu6
+def test_relu6_keyword_argument():
+    # The entry point takes the tensor under the keyword of its kernel.
+    cases.keyword_argument(flag_gems.relu6, torch.nn.functional.relu6, "input")

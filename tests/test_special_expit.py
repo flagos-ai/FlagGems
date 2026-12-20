@@ -57,3 +57,9 @@ def test_special_expit_input_gradient(shape, dtype):
 def test_special_expit_cpu_input_gradient():
     # The registration is for this backend: on the CPU the node of ATen stays.
     cases.cpu_input_gradient(torch.special.expit, "special_expit")
+
+
+@pytest.mark.special_expit
+def test_special_expit_keyword_argument():
+    # The entry point takes the tensor under the keyword of its kernel.
+    cases.keyword_argument(flag_gems.special_expit, torch.special.expit, "A")

@@ -82,12 +82,14 @@ def selu(*args, **kwargs):
 @triton.jit
 def selu_backward_grad(grad, x):
     # The elu backward of ATen for (alpha, scale): grad * scale above zero and
-    # grad * alpha * scale * exp(x) at zero and below it, formed in float32.
-    x32 = x.to(tl.float32)
-    grad32 = grad.to(tl.float32)
+    # grad * alpha * scale * exp(x) at zero and below it, in float32 or in double.
+    if x.dtype == tl.float64:
+        value, upstream = x, grad
+    else:
+        value, upstream = x.to(tl.float32), grad.to(tl.float32)
     negcoef: tl.constexpr = 1.7580993408473766
     scale: tl.constexpr = 1.0507009873554805
-    return tl.where(x32 <= 0.0, grad32 * negcoef * tl.exp(x32), grad32 * scale)
+    return tl.where(value <= 0.0, upstream * negcoef * tl.exp(value), upstream * scale)
 
 
 selu_backward_func = pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])(

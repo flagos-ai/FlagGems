@@ -112,3 +112,29 @@ def test_selu_cpu_input_gradient():
 def test_selu__cpu_input_gradient():
     # The registration is for this backend: on the CPU the node of ATen stays.
     cases.cpu_inplace_input_gradient(_selu_, "selu_")
+
+
+@pytest.mark.selu
+def test_selu_keyword_argument():
+    # The entry point takes the tensor under the keyword of its kernel.
+    cases.keyword_argument(flag_gems.selu, torch.nn.functional.selu, "input")
+
+
+@pytest.mark.selu_
+def test_selu__keyword_argument():
+    # The entry point takes the tensor under the keyword of its kernel.
+    cases.inplace_keyword_argument(flag_gems.selu_, _selu_, "input")
+
+
+@pytest.mark.selu
+@utils._SKIP_FP64
+def test_selu_input_gradient_keeps_double():
+    # An upstream gradient beyond the range of float32: the gradient of a double input stays finite.
+    cases.double_input_gradient(flag_gems.selu, torch.nn.functional.selu)
+
+
+@pytest.mark.selu_
+@utils._SKIP_FP64
+def test_selu__input_gradient_keeps_double():
+    # An upstream gradient beyond the range of float32: the gradient of a double input stays finite.
+    cases.double_input_gradient(flag_gems.selu_, _selu_)
