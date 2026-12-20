@@ -21,6 +21,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 
+from flag_gems.ops.contiguous import contiguous
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 
@@ -160,6 +161,8 @@ def batch_norm_backward_elemt(
     invstd = invstd.contiguous()
     sum_dy = sum_dy.contiguous()
     sum_dy_xmu = sum_dy_xmu.contiguous()
+    # The kernel reads the counts of the ranks with unit strides.
+    count = contiguous(count)
 
     # Get dimensions
     C = input.shape[1]

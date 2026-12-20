@@ -156,3 +156,55 @@ def test_batch_norm_backward_elemt_count_per_rank(shape, num_ranks, has_weight):
     )
 
     utils.gems_assert_close(res_out, ref_out, torch.float32)
+
+
+def _check_count(count, scale, has_weight):
+    """Random inputs whose reduced sums have the size `scale`, so that the count shows."""
+    shape = (8, 5, 7)
+    C = shape[1]
+    grad_output = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    inp = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    mean = torch.randn(C, dtype=torch.float32, device=flag_gems.device)
+    invstd = torch.randn(C, dtype=torch.float32, device=flag_gems.device).abs() + 0.1
+    weight = (
+        torch.randn(C, dtype=torch.float32, device=flag_gems.device)
+        if has_weight
+        else None
+    )
+    sum_dy = torch.randn(C, dtype=torch.float32, device=flag_gems.device) * scale
+    sum_dy_xmu = torch.randn(C, dtype=torch.float32, device=flag_gems.device) * scale
+
+    ref_out = _ref_batch_norm_backward_elemt(
+        utils.to_reference(grad_output, True),
+        utils.to_reference(inp, True),
+        utils.to_reference(mean, True),
+        utils.to_reference(invstd, True),
+        utils.to_reference(weight, True) if weight is not None else None,
+        utils.to_reference(sum_dy, True),
+        utils.to_reference(sum_dy_xmu, True),
+        utils.to_reference(count, False),
+    )
+
+    res_out = flag_gems.batch_norm_backward_elemt(
+        grad_output, inp, mean, invstd, weight, sum_dy, sum_dy_xmu, count
+    )
+
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
+
+
+@pytest.mark.batch_norm_backward_elemt
+@pytest.mark.parametrize("has_weight", [True, False])
+def test_batch_norm_backward_elemt_strided_count(has_weight):
+    # Every second entry of a buffer, from the second one, holds a count of a rank.
+    count = torch.tensor([7, 24, 7, 16], dtype=torch.int32, device=flag_gems.device)[
+        1::2
+    ]
+    _check_count(count, 1000.0, has_weight)
+
+
+@pytest.mark.batch_norm_backward_elemt
+@pytest.mark.parametrize("has_weight", [True, False])
+def test_batch_norm_backward_elemt_large_count(has_weight):
+    # 64 ranks of 2 ** 26 samples: their total does not fit in int32.
+    count = torch.full((64, 1), 2**26, dtype=torch.int32, device=flag_gems.device)
+    _check_count(count, 1e7, has_weight)
