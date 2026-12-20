@@ -183,13 +183,6 @@ def test_backward_mixed_dtype_contract(grad_dtype, saved_dtype, destination, lay
             "Ascend Triton compiler does not support float64 conversions in "
             "the softplus_backward kernel"
         )
-    if flag_gems.vendor_name == "ascend" and (
-        torch.bfloat16 in (grad_dtype, saved_dtype)
-    ):
-        pytest.skip(
-            "Ascend softplus_backward bfloat16 results differ from the CPU "
-            "reference beyond the contract tolerance"
-        )
     if flag_gems.vendor_name == "enflame" and (
         grad_dtype != saved_dtype
         or torch.float64 in (grad_dtype, saved_dtype)
@@ -219,12 +212,14 @@ def test_backward_mixed_dtype_contract(grad_dtype, saved_dtype, destination, lay
     aten = torch.ops.aten.softplus_backward
     if flag_gems.vendor_name == "ascend":
         # torch_npu's native softplus_backward lacks mixed-dtype support; use
-        # the CPU native implementation as the reference baseline.
-        grad_ref, x_ref = grad.cpu(), x.cpu()
+        # a float32 CPU native reference so it matches the kernel's fp32 math.
+        grad_ref, x_ref = grad.cpu().to(torch.float32), x.cpu().to(torch.float32)
     else:
         grad_ref, x_ref = grad, x
     if destination is None:
         expected = aten.default(grad_ref, x_ref, 1.0, 20.0)
+        if flag_gems.vendor_name == "ascend":
+            expected = expected.to(torch.promote_types(grad_dtype, saved_dtype))
         actual = flag_gems.softplus_backward(grad, x, 1.0, 20.0)
     else:
         expected = torch.empty(shape, dtype=destination, device=x_ref.device)
@@ -259,11 +254,6 @@ def test_backward_integral_promotion(pair, destination, layout):
             "Ascend Triton compiler does not support float64 conversions in "
             "the softplus_backward kernel"
         )
-    if flag_gems.vendor_name == "ascend" and torch.bfloat16 in pair:
-        pytest.skip(
-            "Ascend softplus_backward bfloat16 results differ from the CPU "
-            "reference beyond the contract tolerance"
-        )
     if flag_gems.vendor_name == "enflame":
         pytest.skip(
             "enflame GCU aten reference softplus_backward does not accept "
@@ -279,7 +269,10 @@ def test_backward_integral_promotion(pair, destination, layout):
         grad = grad[:1]
     aten = torch.ops.aten.softplus_backward
     if flag_gems.vendor_name == "ascend":
-        grad_ref, x_ref = grad.cpu(), x.cpu()
+        grad_ref = (
+            grad.cpu().to(torch.float32) if grad.is_floating_point() else grad.cpu()
+        )
+        x_ref = x.cpu().to(torch.float32) if x.is_floating_point() else x.cpu()
     else:
         grad_ref, x_ref = grad, x
     if destination is None and (
@@ -292,6 +285,8 @@ def test_backward_integral_promotion(pair, destination, layout):
         return
     if destination is None:
         expected = aten.default(grad_ref, x_ref, 1.0, 20.0)
+        if flag_gems.vendor_name == "ascend":
+            expected = expected.to(torch.promote_types(grad_dtype, saved_dtype))
         actual = flag_gems.softplus_backward(grad, x, 1.0, 20.0)
     else:
         expected = torch.empty(x.shape, dtype=destination, device=x_ref.device)
