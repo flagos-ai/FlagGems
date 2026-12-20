@@ -83,3 +83,20 @@ def test_sort_stable(batch_size, hiddensize, descending, dtype, dim):
 
     utils.gems_assert_close(res_value, ref_value, dtype)
     utils.gems_assert_equal(res_index, ref_index)
+
+
+@pytest.mark.sort
+@pytest.mark.parametrize("dtype", [torch.float16, torch.int32])
+def test_sort_stable_odd_hiddensize(dtype):
+    """Regression: radix sort must not require a host uint32 copy."""
+    if dtype == torch.int32:
+        y = torch.randint(-1000, 1000, (3, 257), dtype=dtype, device="cpu").to(
+            flag_gems.device
+        )
+    else:
+        y = torch.randn((3, 257), dtype=dtype, device=flag_gems.device)
+    ref_y = utils.to_reference(y)
+    ref_value, ref_index = torch.sort(ref_y, dim=-1, stable=True)
+    res_value, res_index = flag_gems.sort(y, dim=-1)
+    utils.gems_assert_close(res_value, ref_value, dtype)
+    utils.gems_assert_equal(res_index, ref_index)
