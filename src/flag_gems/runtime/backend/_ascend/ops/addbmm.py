@@ -55,6 +55,8 @@ import triton
 import triton.experimental.tle as tle
 import triton.language as tl
 
+from .addbmm_backward import addbmm_backward
+
 logger = logging.getLogger(__name__)
 
 
@@ -271,72 +273,8 @@ def _addbmm_reg_kernel(
 
 
 # --------------------------------------------------------------------------- #
-# Backward kernels (device only, correctness path)
+# Broadcast self-gradient reduction kernel (when self.shape != (n, m))
 # --------------------------------------------------------------------------- #
-@triton.jit
-def _bmm_grad_kernel(
-    x_ptr,
-    y_ptr,
-    o_ptr,
-    mn,
-    nn,
-    kk,
-    nb,
-    sX_b,
-    sX_r,
-    sX_c,
-    sY_b,
-    sY_r,
-    sY_c,
-    scale,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
-    BK: tl.constexpr,
-):
-    """out[b] = scale * (X[b] @ Y[b]); arbitrary strides, clamped access."""
-    pid = tl.program_id(0)
-    nprog = tl.num_programs(0)
-
-    tiles_n = (nn + BN - 1) // BN
-    per_b = ((mn + BM - 1) // BM) * tiles_n
-    ntiles = per_b * nb
-    per = (ntiles + nprog - 1) // nprog
-    t_begin = pid * per
-    t_end = tl.minimum(t_begin + per, ntiles)
-
-    for t in range(t_begin, t_end):
-        b = t // per_b
-        r = t - b * per_b
-        tm = r // tiles_n
-        tn = r - tm * tiles_n
-        r0 = tm * BM
-        c0 = tn * BN
-
-        rows = r0 + tl.arange(0, BM)
-        cols = c0 + tl.arange(0, BN)
-        m_r = rows < mn
-        m_c = cols < nn
-        r_s = tl.minimum(rows, mn - 1)
-        c_s = tl.minimum(cols, nn - 1)
-
-        acc = tl.zeros((BM, BN), tl.float32)
-        for k0 in range(0, kk, BK):
-            ks = k0 + tl.arange(0, BK)
-            m_k = ks < kk
-            k_s = tl.minimum(ks, kk - 1)
-            xv = tl.load(x_ptr + b * sX_b + r_s[:, None] * sX_r + k_s[None, :] * sX_c)
-            xv = tl.where(m_r[:, None] & m_k[None, :], xv, 0.0)
-            yv = tl.load(y_ptr + b * sY_b + k_s[:, None] * sY_r + c_s[None, :] * sY_c)
-            yv = tl.where(m_k[:, None] & m_c[None, :], yv, 0.0)
-            acc = tl.dot(xv, yv, acc, out_dtype=tl.float32)
-
-        tl.store(
-            o_ptr + b * (mn * nn) + r_s[:, None] * nn + c_s[None, :],
-            (acc * scale).to(o_ptr.dtype.element_ty),
-            mask=m_r[:, None] & m_c[None, :],
-        )
-
-
 @triton.jit
 def _grad_self_kernel(
     g_ptr,
@@ -744,43 +682,6 @@ def _grad_self(grad, self_t, beta_f):
     return out
 
 
-def _bmm_grad(
-    x, y, mn, nn, kk, nb, sX_b, sX_r, sX_c, sY_b, sY_r, sY_c, scale, dtype, device
-):
-    out = torch.empty((nb, mn, nn), dtype=dtype, device=device)
-    if out.numel() == 0:
-        return out
-    ncores = _num_aicore(
-        device.index if device.index is not None else torch.npu.current_device()
-    )
-    esize = out.element_size()
-    bm = min(128, _prev_pow2(mn))
-    bn = min(128, _prev_pow2(nn))
-    bk = 32 if esize > 2 else 128
-    ntiles = nb * ((mn + bm - 1) // bm) * ((nn + bn - 1) // bn)
-    grid = (min(ntiles, ncores),)
-    _bmm_grad_kernel[grid](
-        x,
-        y,
-        out,
-        mn,
-        nn,
-        kk,
-        nb,
-        sX_b,
-        sX_r,
-        sX_c,
-        sY_b,
-        sY_r,
-        sY_c,
-        scale,
-        bm,
-        bn,
-        bk,
-    )
-    return out
-
-
 class AddbmmFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, self_t, b1, b2, beta, alpha):
@@ -805,51 +706,27 @@ class AddbmmFunction(torch.autograd.Function):
         alpha = ctx.alpha
         need_self, need_b1, need_b2 = ctx.needs_input_grad[0:3]
         n = int(b1.shape[-2])
-        nk = int(b1.shape[-1])
         m = int(b2.shape[-1])
-        nb = int(b1.shape[0])
 
-        g_self = g1 = g2 = None
-        if need_self and self_t is not None:
+        b1_in = b1 if b1.dtype == grad_out.dtype else b1.to(grad_out.dtype)
+        b2_in = b2 if b2.dtype == grad_out.dtype else b2.to(grad_out.dtype)
+        fused_self = need_self and self_t is not None and tuple(self_t.shape) == (n, m)
+        g_self, g1, g2 = addbmm_backward(
+            grad_out,
+            b1_in,
+            b2_in,
+            beta=beta,
+            alpha=alpha,
+            needs_input_grad=(fused_self, need_b1, need_b2),
+        )
+        if need_self and self_t is not None and not fused_self:
             g_self = _grad_self(grad_out, self_t, beta)
-        if need_b1:
-            # grad_batch1[b] = alpha * grad_out @ batch2[b]^T
-            g1 = _bmm_grad(
-                grad_out,
-                b2,
-                n,
-                nk,
-                m,
-                nb,
-                0,
-                int(grad_out.stride(0)),
-                int(grad_out.stride(1)),
-                int(b2.stride(0)),
-                int(b2.stride(-1)),
-                int(b2.stride(-2)),
-                alpha,
-                b1.dtype,
-                b1.device,
-            )
-        if need_b2:
-            # grad_batch2[b] = alpha * batch1[b]^T @ grad_out
-            g2 = _bmm_grad(
-                b1,
-                grad_out,
-                nk,
-                m,
-                n,
-                nb,
-                int(b1.stride(0)),
-                int(b1.stride(-1)),
-                int(b1.stride(-2)),
-                0,
-                int(grad_out.stride(0)),
-                int(grad_out.stride(1)),
-                alpha,
-                b2.dtype,
-                b2.device,
-            )
+        if g_self is not None and self_t is not None and g_self.dtype != self_t.dtype:
+            g_self = g_self.to(self_t.dtype)
+        if g1 is not None and g1.dtype != b1.dtype:
+            g1 = g1.to(b1.dtype)
+        if g2 is not None and g2.dtype != b2.dtype:
+            g2 = g2.to(b2.dtype)
         return g_self, g1, g2, None, None
 
 

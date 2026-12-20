@@ -271,3 +271,121 @@ def test_addbmm_backward_fused_kernel_count():
     backward = [(name, count) for name, count in launches if "addbmm_backward" in name]
     assert len(backward) == 1 and backward[0][1] == 1, launches
     assert sum(count for _, count in launches) == 1, launches
+
+
+@pytest.mark.addbmm_backward
+@pytest.mark.parametrize(
+    "B, M, N, K",
+    [
+        (2, 1, 64, 130),
+        (2, 1, 95, 73),
+        (3, 32, 256, 256),
+        (4, 65, 127, 131),
+        (2, 140, 140, 130),
+    ],
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_addbmm_backward_dynamic_regimes(B, M, N, K, dtype):
+    bias = torch.randn((M, N), dtype=dtype, device=flag_gems.device)
+    batch1 = torch.randn((B, M, K), dtype=dtype, device=flag_gems.device)
+    batch2 = torch.randn((B, K, N), dtype=dtype, device=flag_gems.device)
+    grad = torch.randn_like(bias)
+
+    ref_bias = utils.to_reference(bias.detach()).requires_grad_()
+    ref_b1 = utils.to_reference(batch1.detach()).requires_grad_()
+    ref_b2 = utils.to_reference(batch2.detach()).requires_grad_()
+    ref_out = torch.addbmm(ref_bias, ref_b1, ref_b2, beta=0.75, alpha=-0.5)
+    ref_grads = torch.autograd.grad(
+        ref_out, (ref_bias, ref_b1, ref_b2), utils.to_reference(grad)
+    )
+
+    res_grads = flag_gems.addbmm_backward(grad, batch1, batch2, beta=0.75, alpha=-0.5)
+    atol = _addbmm_backward_atol(dtype)
+    utils.gems_assert_close(res_grads[0], ref_grads[0], dtype)
+    utils.gems_assert_close(res_grads[1], ref_grads[1], dtype, reduce_dim=N, atol=atol)
+    utils.gems_assert_close(res_grads[2], ref_grads[2], dtype, reduce_dim=M, atol=atol)
+
+
+@pytest.mark.addbmm_backward
+@pytest.mark.parametrize(
+    "beta, alpha",
+    [(0.0, 1.0), (1.0, 0.0), (0.0, 0.0)],
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_addbmm_backward_zero_scalars_and_mask(beta, alpha, dtype):
+    B, M, N, K = 2, 17, 19, 23
+    bias = torch.randn((M, N), dtype=dtype, device=flag_gems.device)
+    batch1 = torch.randn((B, M, K), dtype=dtype, device=flag_gems.device)
+    batch2 = torch.randn((B, K, N), dtype=dtype, device=flag_gems.device)
+    grad = torch.randn_like(bias)
+
+    ref_bias = utils.to_reference(bias.detach()).requires_grad_()
+    ref_b1 = utils.to_reference(batch1.detach()).requires_grad_()
+    ref_b2 = utils.to_reference(batch2.detach()).requires_grad_()
+    ref_out = torch.addbmm(ref_bias, ref_b1, ref_b2, beta=beta, alpha=alpha)
+    ref_grads = torch.autograd.grad(
+        ref_out, (ref_bias, ref_b1, ref_b2), utils.to_reference(grad)
+    )
+
+    res_grads = flag_gems.addbmm_backward(grad, batch1, batch2, beta=beta, alpha=alpha)
+    atol = _addbmm_backward_atol(dtype)
+    utils.gems_assert_close(res_grads[0], ref_grads[0], dtype)
+    utils.gems_assert_close(res_grads[1], ref_grads[1], dtype, reduce_dim=N, atol=atol)
+    utils.gems_assert_close(res_grads[2], ref_grads[2], dtype, reduce_dim=M, atol=atol)
+
+    none_grads = flag_gems.addbmm_backward(
+        grad,
+        batch1,
+        batch2,
+        beta=beta,
+        alpha=alpha,
+        needs_input_grad=(False, False, False),
+    )
+    assert none_grads == (None, None, None)
+
+
+@pytest.mark.addbmm_backward
+@pytest.mark.parametrize(
+    "B, M, N, K",
+    [(0, 4, 6, 8), (2, 0, 6, 8), (2, 4, 0, 8), (2, 4, 6, 0)],
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_addbmm_backward_empty_dims(B, M, N, K, dtype):
+    grad = torch.randn((M, N), dtype=dtype, device=flag_gems.device)
+    batch1 = torch.randn((B, M, K), dtype=dtype, device=flag_gems.device)
+    batch2 = torch.randn((B, K, N), dtype=dtype, device=flag_gems.device)
+    gb, g1, g2 = flag_gems.addbmm_backward(grad, batch1, batch2, beta=0.75, alpha=-0.5)
+    assert gb.shape == (M, N)
+    assert g1.shape == (B, M, K)
+    assert g2.shape == (B, K, N)
+    if gb.numel() > 0:
+        utils.gems_assert_close(gb, utils.to_reference(grad) * 0.75, dtype)
+    if g1.numel() > 0 and N == 0:
+        utils.gems_assert_equal(g1, torch.zeros_like(utils.to_reference(g1)))
+    if g2.numel() > 0 and M == 0:
+        utils.gems_assert_equal(g2, torch.zeros_like(utils.to_reference(g2)))
+
+
+@pytest.mark.addbmm_backward
+def test_addbmm_backward_api_log_and_readonly_inputs(caplog):
+    dtype = torch.float16
+    B, M, N, K = 2, 16, 24, 32
+    grad = torch.randn((M, N), dtype=dtype, device=flag_gems.device)
+    batch1 = torch.randn((B, M, K), dtype=dtype, device=flag_gems.device)
+    batch2 = torch.randn((B, K, N), dtype=dtype, device=flag_gems.device)
+    grad_copy = utils.to_reference(grad.detach())
+    b1_copy = utils.to_reference(batch1.detach())
+    b2_copy = utils.to_reference(batch2.detach())
+
+    with caplog.at_level(
+        "DEBUG", logger=utils.gems_log_logger(flag_gems.addbmm_backward)
+    ):
+        flag_gems.addbmm_backward(grad, batch1, batch2, beta=0.75, alpha=-0.5)
+
+    assert (
+        f"{utils.gems_log_prefix(flag_gems.addbmm_backward)} ADDBMM_BACKWARD"
+        in caplog.text
+    )
+    utils.gems_assert_equal(grad, grad_copy)
+    utils.gems_assert_equal(batch1, b1_copy)
+    utils.gems_assert_equal(batch2, b2_copy)
