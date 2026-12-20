@@ -70,6 +70,19 @@ def test_gcd_out(shape, dtype):
             "enflame device-side ATen torch.gcd returns wrong values on INT_MIN/INT64_MIN "
             "boundary elements; the FlagGems kernel matches CPU ATen bit-exactly"
         )
+    if (
+        flag_gems.vendor_name == "ascend"
+        and not utils.TO_CPU
+        and (
+            dtype in utils.BYTE_DTYPES
+            or (dtype in (torch.int16, torch.int32) and torch.Size(shape).numel() >= 5)
+        )
+    ):
+        pytest.skip(
+            "ascend native aclnnGcd lacks int8/uint8 support (161002) and differs "
+            "from CPU/CUDA ATen sign on int16/int32 INT_MIN boundary elements; "
+            "verified bit-exactly under --ref cpu"
+        )
     info = torch.iinfo(dtype)
     inp1 = make_gcd_tensor(shape, dtype, [0, -12, info.min, -27, 81])
     inp2 = make_gcd_tensor(shape, dtype, [6, 18, 0, -9, info.min])
@@ -83,6 +96,76 @@ def test_gcd_out(shape, dtype):
     flag_gems.gcd_out(inp1, inp2, out=out)
 
     utils.gems_assert_equal(out, ref_out)
+
+
+@pytest.mark.gcd_out
+@pytest.mark.parametrize("dtype", utils.ALL_INT_DTYPES + utils.BYTE_DTYPES)
+def test_gcd_out_special_empty_and_views(dtype, caplog):
+    info = torch.iinfo(dtype)
+    if dtype == torch.uint8:
+        v1 = [0, 0, 12, 27, 255, 255, 128, 1]
+        v2 = [0, 6, 18, 9, 0, 255, 2, 255]
+    else:
+        v1 = [0, 0, -12, -27, info.min, info.min, info.min, info.max]
+        v2 = [0, 6, 18, -9, 0, info.min, 2, info.min]
+
+    inp1 = torch.tensor(v1, dtype=dtype, device=flag_gems.device)
+    inp2 = torch.tensor(v2, dtype=dtype, device=flag_gems.device)
+    out = torch.empty_like(inp1)
+
+    ref_inp1 = (
+        inp1.cpu()
+        if flag_gems.vendor_name == "ascend"
+        else utils.to_reference(inp1, False)
+    )
+    ref_inp2 = (
+        inp2.cpu()
+        if flag_gems.vendor_name == "ascend"
+        else utils.to_reference(inp2, False)
+    )
+    ref_out = torch.empty_like(ref_inp1)
+    torch.gcd(ref_inp1, ref_inp2, out=ref_out)
+
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.gcd_out)):
+        res = flag_gems.gcd_out(inp1, inp2, out=out)
+    assert res is out
+    assert f"{utils.gems_log_prefix(flag_gems.gcd_out)} GCD_OUT" in caplog.text
+    utils.gems_assert_equal(out, ref_out)
+
+    # Empty tensor
+    e1 = torch.empty((2, 0, 3), dtype=dtype, device=flag_gems.device)
+    e2 = torch.empty((2, 0, 3), dtype=dtype, device=flag_gems.device)
+    eo = torch.empty((2, 0, 3), dtype=dtype, device=flag_gems.device)
+    assert flag_gems.gcd_out(e1, e2, out=eo) is eo
+    assert eo.shape == (2, 0, 3)
+
+    # Non-contiguous broadcast + non-contiguous out + alias safety + read-only input check
+    lhs = make_gcd_tensor((5, 7), dtype, [0, -12, info.min, -27, 81]).T
+    rhs = make_gcd_tensor((1, 5), dtype, [6, 18, 0, -9, info.min])
+    out_nc = torch.empty((5, 7), dtype=dtype, device=flag_gems.device).T
+    ref_lhs = (
+        lhs.cpu()
+        if flag_gems.vendor_name == "ascend"
+        else utils.to_reference(lhs, False)
+    )
+    ref_rhs = (
+        rhs.cpu()
+        if flag_gems.vendor_name == "ascend"
+        else utils.to_reference(rhs, False)
+    )
+    ref_lhs_snap = ref_lhs.clone()
+    ref_rhs_snap = ref_rhs.clone()
+    ref_nc = torch.empty((7, 5), dtype=dtype, device=ref_lhs.device)
+    torch.gcd(ref_lhs, ref_rhs, out=ref_nc)
+    flag_gems.gcd_out(lhs, rhs, out=out_nc)
+    utils.gems_assert_equal(out_nc, ref_nc)
+    utils.gems_assert_equal(lhs, ref_lhs_snap)
+    utils.gems_assert_equal(rhs, ref_rhs_snap)
+
+    # In-place aliasing: out is inp1
+    alias_a = inp1.clone()
+    flag_gems.gcd_out(alias_a, inp2, out=alias_a)
+    utils.gems_assert_equal(alias_a, ref_out)
 
 
 @pytest.mark.gcd
