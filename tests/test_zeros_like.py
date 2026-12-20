@@ -205,10 +205,19 @@ def test_zeros_like_complex(shape, dtype):
 @pytest.mark.zeros_like
 @utils._SKIP_COMPLEX
 def test_zeros_like_complex_layouts():
-    # An input whose last stride is not 1, a 0-dim input, and a complex dtype asked of a real input.
+    # An input whose last stride is not 1, a singleton none of whose strides is 1, a 0-dim
+    # input, and a complex dtype asked of a real input.
     complex_base = torch.empty((4, 6), dtype=torch.complex64, device=device)
+    singleton = torch.empty_strided(
+        (1, 1), (5, 2), dtype=torch.complex64, device=device
+    )
     real = torch.empty((4, 6), dtype=torch.float32, device=device)
-    for inp, dtype in ((complex_base.t(), None), (complex_base[0, 0], None), (real, torch.complex64)):
+    for inp, dtype in (
+        (complex_base.t(), None),
+        (singleton, None),
+        (complex_base[0, 0], None),
+        (real, torch.complex64),
+    ):
         ref_out = torch.zeros_like(utils.to_reference(inp), dtype=dtype)
 
         res_out = flag_gems.zeros_like(inp, dtype=dtype)

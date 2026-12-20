@@ -135,3 +135,29 @@ def test_zero_complex(shape, dtype):
     flag_gems.zero_(out)
 
     utils.gems_assert_equal(out, ref_out)
+
+
+@pytest.mark.zero_
+@utils._SKIP_COMPLEX
+@pytest.mark.parametrize("kind", ["singleton", "conj"])
+def test_zero__complex_dense_layouts(kind):
+    # A contiguous singleton none of whose strides is 1, and the conjugate view of a tensor.
+    if kind == "singleton":
+        out = torch.empty_strided(
+            (1,), (2,), dtype=torch.complex64, device=flag_gems.device
+        )
+        out.fill_(2 + 3j)
+        ref_out = utils.to_reference(out)
+    else:
+        base = torch.full(
+            (4, 6), 2 + 3j, dtype=torch.complex64, device=flag_gems.device
+        )
+        out = base.conj()
+        ref_out = utils.to_reference(out.clone())
+    ref_out.zero_()
+
+    assert flag_gems.zero_(out) is out
+
+    utils.gems_assert_equal(out, ref_out)
+    if kind == "conj":
+        utils.gems_assert_equal(base, ref_out)

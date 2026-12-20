@@ -327,9 +327,14 @@ def restride_dim(src, dim, shape, step=0, storage_offset=None):
 
 def real_view(tensor):
     """A dense complex tensor as the real pairs it is stored as, from its first element."""
-    strides = tensor.stride()
-    if strides and strides[-1] != 1:
-        tensor = tensor.movedim(strides.index(1), -1)
+    if tensor.is_conj():
+        # ``view_as_real`` refuses a conjugate view: an alias of its storage serves as well.
+        tensor = torch.empty(0, dtype=tensor.dtype, device=tensor.device).set_(
+            tensor.untyped_storage(),
+            tensor.storage_offset(),
+            tensor.shape,
+            tensor.stride(),
+        )
     return torch.view_as_real(tensor)
 
 
