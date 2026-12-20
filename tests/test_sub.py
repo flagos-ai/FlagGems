@@ -393,7 +393,13 @@ def test_sub_inplace_cpu_scalar_destination_stays_on_cpu():
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("alpha", [1, 2])
 @pytest.mark.parametrize(
-    "dtype", [torch.float16, torch.float32, torch.float64, torch.int64]
+    "dtype",
+    [
+        torch.float16,
+        torch.float32,
+        pytest.param(torch.float64, marks=utils._SKIP_FP64),
+        torch.int64,
+    ],
 )
 def test_sub_complex_number(reverse, shape, alpha, dtype):
     # A Python complex number next to a tensor of a real dtype: the result is complex.
@@ -414,3 +420,19 @@ def test_sub_complex_number(reverse, shape, alpha, dtype):
 
     assert res_out.dtype == torch.result_type(inp, other)
     utils.gems_assert_close(res_out, ref_out, res_out.dtype)
+
+
+@pytest.mark.sub
+@utils._SKIP_COMPLEX
+@utils._SKIP_FP64
+def test_sub_mixed_complex_uses_result_dtype():
+    # A float64 value beyond the range of the parts of a complex64: the result is complex128.
+    real = torch.full((3,), 1e100, dtype=torch.float64, device=flag_gems.device)
+    other = utils.randn((3,), dtype=torch.complex64, device=flag_gems.device)
+
+    for a, b in ((real, other), (other, real)):
+        res_out = flag_gems.sub(a, b)
+        ref_out = torch.sub(utils.to_reference(a), utils.to_reference(b))
+
+        assert res_out.dtype == torch.complex128
+        utils.gems_assert_close(res_out, ref_out, res_out.dtype)

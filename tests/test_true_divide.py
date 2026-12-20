@@ -181,10 +181,17 @@ def test_true_divide_tensor_inplace_dispatch(shape, dtype):
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize(
-    "dtype", [torch.float16, torch.float32, torch.float64, torch.int64]
+    "dtype",
+    [
+        torch.float16,
+        torch.float32,
+        pytest.param(torch.float64, marks=utils._SKIP_FP64),
+        torch.int64,
+        pytest.param(torch.complex64, marks=utils._SKIP_COMPLEX),
+    ],
 )
 def test_true_divide_complex_number(reverse, shape, dtype):
-    # A Python complex number next to a tensor of a real dtype: the result is complex.
+    # A Python complex number next to a tensor: the result has the dtype ATen gives it.
     inp = torch.randn(shape, dtype=torch.float32, device=flag_gems.device).to(dtype)
     other = 1 + 2j
     ref_inp = utils.to_reference(inp, True)
@@ -198,3 +205,43 @@ def test_true_divide_complex_number(reverse, shape, dtype):
 
     assert res_out.dtype == torch.result_type(inp, other)
     utils.gems_assert_close(res_out, ref_out, res_out.dtype, equal_nan=True)
+
+
+@utils._SKIP_COMPLEX
+@pytest.mark.div_tensor
+@pytest.mark.skipif(
+    flag_gems.true_divide is not flag_gems.ops.true_divide
+    or flag_gems.true_divide_tensor is not flag_gems.ops.true_divide_tensor,
+    reason="requires the generic true_divide implementation",
+)
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        torch.float32,
+        pytest.param(torch.float64, marks=utils._SKIP_FP64),
+        torch.complex64,
+    ],
+)
+def test_true_divide_complex_number_gradient(reverse, dtype):
+    # The division by the operator of PyTorch, with FlagGems registered: the node ATen
+    # builds hands the divisor to the FlagGems division again in the backward.
+    device = flag_gems.device
+    inp = utils.randn((4, 6), dtype=dtype, device=device)
+    ref_inp = utils.to_reference(inp).requires_grad_()
+    res_inp = inp.requires_grad_()
+    other = 1 + 2j
+
+    ref_out = torch.div(other, ref_inp) if reverse else torch.div(ref_inp, other)
+    with flag_gems.use_gems(include=["true_divide", "true_divide_tensor"]):
+        res_out = torch.div(other, res_inp) if reverse else torch.div(res_inp, other)
+    grad = utils.randn((4, 6), dtype=res_out.dtype, device=device)
+
+    assert res_out.grad_fn is not None
+    utils.gems_assert_close(
+        res_out, utils.to_reference(ref_out), res_out.dtype, equal_nan=True
+    )
+    res_grad = torch.autograd.grad(res_out, res_inp, grad)[0]
+    ref_grad = torch.autograd.grad(ref_out, ref_inp, utils.to_reference(grad))[0]
+    assert res_grad.dtype == ref_grad.dtype
+    utils.gems_assert_close(res_grad, ref_grad, res_grad.dtype)

@@ -247,7 +247,7 @@ def _add_impl(A, B, *, alpha=1):
         elif A_is_complex and not B_is_complex:
             Ar = torch.view_as_real(A)
             if isinstance(B, torch.Tensor):
-                Br = torch.view_as_real(B.to(A.dtype))
+                Br = torch.view_as_real(B.to(torch.result_type(A, B)))
             else:
                 # B is a real scalar; construct its real view directly to avoid
                 # creating a complex-dtype tensor (unsupported by Triton kernels)
@@ -262,7 +262,7 @@ def _add_impl(A, B, *, alpha=1):
         else:
             Br = torch.view_as_real(B)
             if isinstance(A, torch.Tensor):
-                Ar = torch.view_as_real(A.to(B.dtype))
+                Ar = torch.view_as_real(A.to(torch.result_type(A, B)))
             else:
                 # A is a real scalar; construct its real view directly to avoid
                 # creating a complex-dtype tensor (unsupported by Triton kernels)

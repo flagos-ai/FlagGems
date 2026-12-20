@@ -260,7 +260,13 @@ def test_rsub_backward_mixed_dtype_broadcast(values):
 @pytest.mark.parametrize("as_tensor", [False, True])
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize(
-    "dtype", [torch.float16, torch.float32, torch.float64, torch.int64]
+    "dtype",
+    [
+        torch.float16,
+        torch.float32,
+        pytest.param(torch.float64, marks=utils._SKIP_FP64),
+        torch.int64,
+    ],
 )
 def test_rsub_complex_number(alpha, as_tensor, shape, dtype):
     # ``1j - x`` reaches rsub with the number itself or as a 0-dim complex tensor.
@@ -278,4 +284,77 @@ def test_rsub_complex_number(alpha, as_tensor, shape, dtype):
         res_out = flag_gems.rsub_scalar(inp, other, alpha=alpha)
 
     assert res_out.dtype == torch.result_type(inp, other)
+    gems_assert_close(res_out, ref_out, res_out.dtype)
+
+
+@utils._SKIP_COMPLEX
+@pytest.mark.rsub
+@pytest.mark.skipif(
+    flag_gems.rsub_tensor is not flag_gems.ops.rsub_tensor,
+    reason="requires the generic rsub_tensor implementation",
+)
+@pytest.mark.parametrize("alpha", [1, 0.5])
+@pytest.mark.parametrize(
+    "self_type,other_type,broadcast",
+    [
+        ("float32", "complex64", False),
+        ("complex64", "float32", False),
+        ("complex64", "complex64", False),
+        ("float16", "complex64", True),
+        ("complex128", "complex64", True),
+        pytest.param("float64", "complex64", False, marks=utils._SKIP_FP64),
+        ("float32", "complex number", False),
+        ("complex64", "real number", False),
+        pytest.param("complex128", "real number", False, marks=utils._SKIP_FP64),
+    ],
+)
+def test_rsub_complex_gradient(self_type, other_type, broadcast, alpha):
+    # ``rsub`` falls through the Autograd key: its complex forms record the gradient themselves.
+    device = flag_gems.device
+    inp = utils.randn((4, 6), dtype=getattr(torch, self_type), device=device)
+    ref_inp = to_reference(inp).requires_grad_()
+    res_inp = inp.requires_grad_()
+
+    if "number" in other_type:
+        other = 1.5 if other_type == "real number" else 2 - 1j
+        ref_out = torch.rsub(ref_inp, other, alpha=alpha)
+        # ``1j - x`` reaches rsub through the dispatcher, with FlagGems registered for it.
+        with flag_gems.use_gems(include=["rsub_scalar"]):
+            res_out = torch.rsub(res_inp, other, alpha=alpha)
+        inputs, ref_inputs = (res_inp,), (ref_inp,)
+    else:
+        shape = (6,) if broadcast else (4, 6)
+        other = utils.randn(shape, dtype=getattr(torch, other_type), device=device)
+        ref_other = to_reference(other).requires_grad_()
+        res_other = other.requires_grad_()
+        ref_out = torch.rsub(ref_inp, ref_other, alpha=alpha)
+        res_out = flag_gems.rsub_tensor(res_inp, res_other, alpha=alpha)
+        inputs, ref_inputs = (res_inp, res_other), (ref_inp, ref_other)
+
+    grad = utils.randn((4, 6), dtype=res_out.dtype, device=device)
+
+    assert res_out.grad_fn is not None
+    res_grads = torch.autograd.grad(res_out, inputs, grad)
+    ref_grads = torch.autograd.grad(ref_out, ref_inputs, to_reference(grad))
+    for res_grad, ref_grad in zip(res_grads, ref_grads):
+        assert res_grad.dtype == ref_grad.dtype
+        gems_assert_close(res_grad, ref_grad, res_grad.dtype)
+
+
+@utils._SKIP_COMPLEX
+@utils._SKIP_FP64
+@pytest.mark.rsub
+@pytest.mark.skipif(
+    flag_gems.rsub_tensor is not flag_gems.ops.rsub_tensor,
+    reason="requires the generic rsub_tensor implementation",
+)
+def test_rsub_mixed_complex_uses_result_dtype():
+    # A float64 value beyond the range of the parts of a complex64: the result is complex128.
+    inp = torch.full((3,), 1e100, dtype=torch.float64, device=flag_gems.device)
+    other = utils.randn((3,), dtype=torch.complex64, device=flag_gems.device)
+
+    res_out = flag_gems.rsub_tensor(inp, other)
+    ref_out = torch.rsub(to_reference(inp), to_reference(other))
+
+    assert res_out.dtype == torch.complex128
     gems_assert_close(res_out, ref_out, res_out.dtype)
