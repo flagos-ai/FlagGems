@@ -16,6 +16,7 @@ import pytest
 import torch
 
 import flag_gems
+from flag_gems.ops.special_erf import special_erf as _generic_special_erf
 
 from . import accuracy_utils as utils
 
@@ -65,11 +66,14 @@ def test_erf_(shape, dtype):
 
 @pytest.mark.special_erf
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
-def test_special_erf_input_gradient(dtype):
-    # The operator of PyTorch with FlagGems registered for it: the gradient is
-    # the one of the bridge, on every backend its kernel compiles on. The
-    # reference is the chain of ATen in the dtype of the input: the kernel
-    # rounds where that chain does.
+def test_special_erf_input_gradient(dtype, monkeypatch):
+    # The operator of PyTorch with the generic entry point of FlagGems registered
+    # for it: the gradient is the one of the bridge, on every backend its kernel
+    # compiles on. A backend copy that computes the forward only, as the Ascend
+    # one, has no gradient to compare; the registration takes the entry point
+    # from the module attribute, which holds the generic one for this check. The
+    # reference is the chain of ATen in the dtype of the input: the kernel rounds
+    # where that chain does.
     x = torch.randn((1024,), dtype=dtype, device=flag_gems.device).requires_grad_()
     ref_x = utils.to_reference(x.detach()).requires_grad_()
     grad = torch.randn_like(x)
@@ -77,6 +81,7 @@ def test_special_erf_input_gradient(dtype):
     (ref_dx,) = torch.autograd.grad(
         torch.special.erf(ref_x), ref_x, utils.to_reference(grad)
     )
+    monkeypatch.setattr(flag_gems, "special_erf", _generic_special_erf)
     with flag_gems.use_gems(include=["special_erf"]):
         (dx,) = torch.autograd.grad(torch.special.erf(x), x, grad)
     utils.gems_assert_close(dx, ref_dx, dtype)
