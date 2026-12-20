@@ -397,6 +397,7 @@ from .matmul_bf16 import matmul_bf16  # noqa: F401
 from .matmul_bias_activation import matmul_bias_activation
 from .matmul_int8 import matmul_int8  # noqa: F401
 from .matmuladd import matmuladd
+from .matrix_power_out import matrix_power_out
 from .max import max, max_dim
 from .mean import mean, mean_dim
 from .min import min, min_dim
@@ -987,6 +988,7 @@ __all__ = [
     "masked_select",
     "matmul_bias_activation",
     "matmuladd",
+    "matrix_power_out",
     "max",
     "max_dim",
     "mean",
