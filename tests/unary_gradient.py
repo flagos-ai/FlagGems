@@ -13,6 +13,8 @@
 # limitations under the License.
 """Checks of the input gradient shared by the tests of the unary operators."""
 
+import warnings
+
 import pytest
 import torch
 
@@ -43,10 +45,15 @@ def input_gradient(op, reference, name, dtype, shape):
     utils.gems_assert_close(dx, ref_dx, dtype)
 
     # The operator of PyTorch with FlagGems registered for it, the form of the issue.
+    # No warning of the fallback of PyTorch for operators without an autograd kernel.
     x = x.detach().requires_grad_()
     with flag_gems.use_gems(include=[name]):
-        out = reference(x)
-    (dx,) = torch.autograd.grad(out, x, grad)
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "error", message=".*autograd kernel was not registered.*"
+            )
+            out = reference(x)
+            (dx,) = torch.autograd.grad(out, x, grad)
     utils.gems_assert_close(dx, ref_dx, dtype)
 
 
@@ -68,7 +75,11 @@ def inplace_input_gradient(op, reference, name, dtype, shape):
 
     x = x.detach().requires_grad_()
     with flag_gems.use_gems(include=[name]):
-        _, dx = value_and_gradient(reference, x)
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "error", message=".*autograd kernel was not registered.*"
+            )
+            _, dx = value_and_gradient(reference, x)
     utils.gems_assert_close(dx, ref_dx, dtype)
 
 

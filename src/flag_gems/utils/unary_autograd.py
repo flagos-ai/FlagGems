@@ -45,7 +45,8 @@ def check_inplace(x):
     if any(size > 1 and stride == 0 for size, stride in zip(x.shape, x.stride())):
         raise RuntimeError(
             "unsupported operation: more than one element of the written-to tensor "
-            "refers to a single memory location"
+            "refers to a single memory location. Please clone() the tensor before "
+            "performing the operation."
         )
 
 

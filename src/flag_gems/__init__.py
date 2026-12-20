@@ -2535,8 +2535,21 @@ _FULL_CONFIG = (
     ),
     ("neg", neg, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("neg_", neg_),
-    ("negative", negative),
-    ("negative_", negative_),
+    # Autograd fallthrough: the entry points of unary_autograd record the node
+    # themselves. Without it the Autograd key takes the fallback PyTorch keeps for
+    # operators without an autograd kernel, which warns in the backward pass.
+    (
+        "negative",
+        negative,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
+    (
+        "negative_",
+        negative_,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     (
         "nested_to_padded_tensor",
         nested_to_padded_tensor,
@@ -2731,8 +2744,19 @@ _FULL_CONFIG = (
             else ()
         ),
     ),
-    ("relu6", relu6),
-    ("relu6_", relu6_),
+    # Autograd fallthrough: see negative.
+    (
+        "relu6",
+        relu6,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
+    (
+        "relu6_",
+        relu6_,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("relu_", relu_),
     ("remainder.Scalar", remainder),
     ("remainder.Scalar_Tensor", remainder),
@@ -2864,8 +2888,19 @@ _FULL_CONFIG = (
     ("select_backward", select_backward),
     ("select_copy.int", select_copy),
     ("select_scatter", select_scatter, None, (f"Autograd{backend_info.dispatch_key}",)),
-    ("selu", selu),
-    ("selu_", selu_),
+    # Autograd fallthrough: see negative.
+    (
+        "selu",
+        selu,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
+    (
+        "selu_",
+        selu_,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("set_", set_default),
     ("set_.source_Tensor", set_source_tensor),
     ("set_.source_Tensor_storage_offset", set_source_tensor_storage_offset),
@@ -2980,7 +3015,13 @@ _FULL_CONFIG = (
     ("special_erfinv.out", special_erfinv_out),
     ("special_erfinv_", special_erfinv_),
     ("special_exp2", special_exp2),
-    ("special_expit", special_expit),
+    # Autograd fallthrough: see negative.
+    (
+        "special_expit",
+        special_expit,
+        None,
+        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     ("special_expm1", special_expm1),
     ("special_gammainc", special_gammainc),
     ("special_gammaincc", special_gammaincc),
