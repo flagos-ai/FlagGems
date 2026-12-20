@@ -39,3 +39,58 @@ def test_le_scalar_(shape, dtype):
     utils.gems_assert_close(res_out, ref_out, dtype)
     utils.gems_assert_close(inp, ref_inp, dtype)
     assert res_out is inp
+
+
+@pytest.mark.le_scalar_
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_le_scalar_noncontiguous(dtype):
+    base = torch.randn((37, 53), dtype=dtype, device=flag_gems.device)
+    ref_base = utils.to_reference(base.clone(), True)
+
+    view = base.t()[::2, 1::3]
+    ref_view = ref_base.t()[::2, 1::3]
+
+    ref_out = ref_view.le_(0.25)
+    res_out = flag_gems.le_scalar_(view, 0.25)
+
+    assert res_out is view
+    utils.gems_assert_close(res_out, ref_out, dtype)
+    utils.gems_assert_close(base, ref_base, dtype)
+
+
+@pytest.mark.le_scalar_
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_le_scalar_empty_and_special(dtype):
+    empty = torch.empty((2, 0, 3), dtype=dtype, device=flag_gems.device)
+    ref_empty = utils.to_reference(empty.clone(), True)
+    ref_empty.le_(0)
+    res_empty = flag_gems.le_scalar_(empty, 0)
+    assert res_empty is empty
+    assert res_empty.shape == (2, 0, 3)
+
+    special = torch.tensor(
+        [-float("inf"), -1.0, -0.0, 0.0, 1.0, float("inf"), float("nan")],
+        dtype=dtype,
+        device=flag_gems.device,
+    )
+    for scalar in (0, -0.0, 1.0, float("inf"), float("-inf"), float("nan")):
+        inp = special.clone()
+        ref_inp = utils.to_reference(inp.clone(), True)
+        ref_out = ref_inp.le_(scalar)
+        res_out = flag_gems.le_scalar_(inp, scalar)
+        assert res_out is inp
+        utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.le_scalar_
+def test_le_scalar_log(caplog):
+    inp = torch.randn((16,), dtype=torch.float32, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp.clone(), True)
+    ref_out = ref_inp.le_(0)
+
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.le_scalar_)):
+        res_out = flag_gems.le_scalar_(inp, 0)
+
+    assert f"{utils.gems_log_prefix(flag_gems.le_scalar_)} LE_SCALAR_" in caplog.text
+    assert res_out is inp
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
