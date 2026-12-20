@@ -91,6 +91,10 @@ def check(op, x, g, **kw):
 @pytest.mark.parametrize("shape", [(), (0,), (257,), (3, 7), (2, 17, 31)])
 @pytest.mark.parametrize("strided", [False, True])
 def test_vjp(op, dtype, shape, strided):
+    if flag_gems.vendor_name == "ascend" and dtype == torch.float64:
+        pytest.skip(
+            "Ascend torch_npu native softplus reference does not implement float64"
+        )
     if flag_gems.vendor_name == "enflame" and dtype == torch.float64:
         pytest.skip(
             "enflame GCU aten reference softplus_backward rejects float64 "
@@ -120,6 +124,10 @@ def test_vjp(op, dtype, shape, strided):
     "beta,threshold", [(0.5, 5.0), (2.0, 10.0), (-1.0, 2.0), (0.0, 0.0)]
 )
 def test_softplus_parameters(dtype, beta, threshold):
+    if flag_gems.vendor_name == "ascend" and dtype == torch.float64:
+        pytest.skip(
+            "Ascend torch_npu native softplus reference does not implement float64"
+        )
     if flag_gems.vendor_name == "enflame" and dtype == torch.float64:
         pytest.skip(
             "enflame GCU aten reference softplus_backward rejects float64 "
@@ -270,6 +278,13 @@ def test_backward_integral_promotion(pair, destination, layout):
     + [("strided_out", target) for target in [*utils.FLOAT_DTYPES, torch.float64]],
 )
 def test_backward_scalar_precision(dtype, parameter, layout, target_dtype):
+    if flag_gems.vendor_name == "ascend" and (
+        dtype == torch.float64 or target_dtype == torch.float64
+    ):
+        pytest.skip(
+            "Ascend torch_npu native softplus_backward reference does not "
+            "implement float64"
+        )
     if flag_gems.vendor_name == "enflame" and (
         dtype == torch.float64 or target_dtype == torch.float64
     ):
