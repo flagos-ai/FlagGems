@@ -16,6 +16,7 @@ import pytest
 import torch
 
 import flag_gems
+from flag_gems.utils import device_info
 
 from . import accuracy_utils as utils
 
@@ -161,3 +162,36 @@ def test_cov_non_contiguous(dtype):
     res_out = flag_gems.cov(inp)
 
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=inp.shape[1])
+
+
+@pytest.mark.cov
+def test_cov_small_shared_memory(monkeypatch):
+    # With 100 KB of shared memory per block a float32 input keeps two of the three stages
+    # of the short reductions, a float16 one keeps all of them.
+    monkeypatch.setattr(device_info, "get_max_shared_memory", lambda: 100 * 1024)
+    assert device_info.pipeline_stages(3 + 1, 2 * 32 * 128 * 4) == 3
+    assert device_info.pipeline_stages(3 + 1, 2 * 32 * 128 * 2) == 4
+    monkeypatch.setattr(device_info, "get_max_shared_memory", lambda: 1)
+    assert device_info.pipeline_stages(3 + 1, 2 * 32 * 128 * 4) == 4
+    monkeypatch.setattr(device_info, "get_max_shared_memory", lambda: 100 * 1024)
+    for shape, dtype in (
+        ((8, 16), torch.float32),
+        ((16, 256), torch.float32),
+        ((8, 16), torch.float16),
+    ):
+        inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+        ref_out = torch.cov(utils.to_reference(inp, upcast=True)).to(dtype)
+
+        res_out = flag_gems.cov(inp)
+
+        utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=shape[1])
+
+    # A limit that holds one stage leaves one to the short reductions as well.
+    monkeypatch.setattr(device_info, "get_max_shared_memory", lambda: 40 * 1024)
+    assert device_info.pipeline_stages(3 + 1, 2 * 32 * 128 * 4) == 1
+    inp = torch.randn((8, 16), dtype=torch.float32, device=flag_gems.device)
+    ref_out = torch.cov(utils.to_reference(inp, upcast=True))
+
+    res_out = flag_gems.cov(inp)
+
+    utils.gems_assert_close(res_out, ref_out, torch.float32, reduce_dim=inp.shape[1])

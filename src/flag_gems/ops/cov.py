@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.device_info import get_default_num_stages, pipeline_stages
 from flag_gems.utils.dot_precision import dot_input_precision
 
 logger = logging.getLogger(__name__)
@@ -302,6 +303,14 @@ def cov(
     # gives good SM occupancy for the row counts exercised here.
     BLOCK_N = 32
     grid_n = triton.cdiv(n_rows, BLOCK_N)
+    # Two 32 x 128 tiles per stage in the dtype of the input; tf32x3 buffers one more.
+    options = {}
+    stages = get_default_num_stages()
+    if stages is not None:
+        bytes_per_stage = 2 * BLOCK_N * BLOCK_M * x.element_size()
+        fitting = pipeline_stages(stages + HIGH_PRECISION, bytes_per_stage)
+        if fitting != stages + HIGH_PRECISION:
+            options["num_stages"] = max(1, fitting - HIGH_PRECISION)
     _cov_kernel[(grid_n, grid_n)](
         x,
         w,
@@ -318,6 +327,7 @@ def cov(
         HIGH_PRECISION=HIGH_PRECISION,
         BLOCK_N=BLOCK_N,
         BLOCK_M=BLOCK_M,
+        **options,
     )
 
     # A single variable (1D input, or a 2D input with one row) yields a 0D

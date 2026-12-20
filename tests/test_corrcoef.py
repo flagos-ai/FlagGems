@@ -16,6 +16,7 @@ import pytest
 import torch
 
 import flag_gems
+from flag_gems.utils import device_info
 
 from . import accuracy_utils as utils
 
@@ -78,3 +79,22 @@ def test_corrcoef_non_contiguous(dtype):
     ref_out = torch.corrcoef(ref_inp).to(dtype)
 
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=inp.shape[1])
+
+
+@pytest.mark.corrcoef
+def test_corrcoef_small_shared_memory(monkeypatch):
+    # With 100 KB of shared memory per block a float32 input keeps three of the four stages,
+    # a float16 one keeps all of them.
+    monkeypatch.setattr(device_info, "get_max_shared_memory", lambda: 100 * 1024)
+    assert device_info.pipeline_stages(4, 2 * 32 * 128 * 4) == 3
+    assert device_info.pipeline_stages(4, 2 * 32 * 128 * 2) == 4
+    monkeypatch.setattr(device_info, "get_max_shared_memory", lambda: 1)
+    assert device_info.pipeline_stages(4, 2 * 32 * 128 * 4) == 4
+    monkeypatch.setattr(device_info, "get_max_shared_memory", lambda: 100 * 1024)
+    for dtype in (torch.float32, torch.float16):
+        inp = torch.randn((16, 256), dtype=dtype, device=flag_gems.device)
+        ref_out = torch.corrcoef(utils.to_reference(inp, upcast=True)).to(dtype)
+
+        res_out = flag_gems.corrcoef(inp)
+
+        utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=inp.shape[1])
