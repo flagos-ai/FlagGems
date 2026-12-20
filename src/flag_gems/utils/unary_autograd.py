@@ -102,6 +102,9 @@ def out_of_place(kernel, derivative, saved):
             return UnaryFunction.apply(x, kernel, derivative, saved)
         return kernel(x)
 
+    # Only this wrapper builds the autograd node the entries declare with their
+    # Autograd fallthrough.
+    entry.attaches_autograd = True
     return entry
 
 
@@ -117,4 +120,5 @@ def in_place(kernel, derivative):
         increment_version(x)
         return out
 
+    entry.attaches_autograd = True
     return entry
