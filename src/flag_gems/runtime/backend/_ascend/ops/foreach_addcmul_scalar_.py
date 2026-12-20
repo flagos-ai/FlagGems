@@ -38,9 +38,13 @@ skipped.  Any failure of that path falls back to the ordinary
 ``kernel[grid](...)`` launch.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 try:  # lower-level launch plumbing (validated on this target)
     from triton import knobs as _knobs
@@ -565,6 +569,7 @@ def _run_strided(s, a, b, value):
 
 
 def foreach_addcmul_scalar_(self, tensor1, tensor2, value=1):
+    logger.debug("GEMS_ASCEND FOREACH_ADDCMUL_SCALAR_")
     n = len(self)
     if n == 0:
         return None

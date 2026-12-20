@@ -16,6 +16,7 @@
 #include "flag_gems/utils.h"
 
 #include <iostream>
+#include <limits>
 #include "flag_gems/backend_utils.h"
 #include "triton_jit/triton_jit_function.h"
 
@@ -109,16 +110,19 @@ at::Tensor bmm(const at::Tensor& A_in, const at::Tensor& B_in) {
   const int TILE_M = 128;
   const int TILE_N = 128;
   const int TILE_K = 32;
-  unsigned int grid_x = static_cast<unsigned int>(cdiv(M, TILE_M));
-  unsigned int grid_y = static_cast<unsigned int>(cdiv(N, TILE_N));
+  // bmm_kernel decodes (batch, tile_m, tile_n) from a flattened 1-D program_id(0),
+  // so the whole batch grid must be launched along x (matches src/flag_gems/ops/bmm.py).
+  const int64_t flat_grid = cdiv(M, TILE_M) * cdiv(N, TILE_N) * batch;
+  TORCH_CHECK(flat_grid <= std::numeric_limits<int32_t>::max(), "bmm grid too large: ", flat_grid);
+  unsigned int grid_x = static_cast<unsigned int>(flat_grid);
   bool DIVISIBLE_M = (M % TILE_M == 0);
   bool DIVISIBLE_N = (N % TILE_N == 0);
   bool DIVISIBLE_K = (K % TILE_K == 0);
 
   f(/* CUstream = */ raw_stream,
     /* grid_x = */ grid_x,
-    /* grid_y = */ grid_y,
-    /* grid_z = */ (unsigned int)batch,
+    /* grid_y = */ 1u,
+    /* grid_z = */ 1u,
     /* num_warps = */ 4,
     /* num_stages = */ 1,
     A,

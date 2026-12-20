@@ -191,7 +191,7 @@ def trace_reduce_kernel(
 
 
 def trace(self):
-    logger.debug("GEMS_ENFLAME TRACE")
+    logger.debug("GEMS_ENFLAME_GCU400 TRACE")
 
     if self.ndim != 2:
         raise RuntimeError(

@@ -126,7 +126,7 @@ def squeeze_copy(x: torch.Tensor):
 
     Returns a copy of the input tensor with all dimensions of size 1 removed.
     """
-    logger.debug("GEMS_ENFLAME SQUEEZE_COPY")
+    logger.debug("GEMS_ENFLAME_GCU400 SQUEEZE_COPY")
     # Compute squeezed shape: all dims != 1, or empty if all dims were 1
     squeezed_shape = [s for s in x.shape if s != 1]
 
