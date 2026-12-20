@@ -302,6 +302,11 @@ def row_stack(tensors: list):
     return _row_stack_forward(tensors)
 
 
+# Only this wrapper builds the autograd node the entry declares with its
+# Autograd fallthrough.
+row_stack.attaches_autograd = True
+
+
 class _RowStack(torch.autograd.Function):
     """Autograd node of ``row_stack``.
 
