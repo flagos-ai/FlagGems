@@ -56,7 +56,7 @@ def _install_complex_eye_shim():
     # complex eye through CPU generation + H2D copy; every other call shape
     # (non-complex dtype, cpu/unset device, out=) passes through untouched.
     current = torch.eye
-    if getattr(current, "_flaggems_gcu_complex_safe", False):
+    if getattr(torch, "_flaggems_gcu_shim_complex_eye", False):
         return
 
     def _complex_safe_eye(*args, **kwargs):
@@ -83,6 +83,7 @@ def _install_complex_eye_shim():
 
     _complex_safe_eye._flaggems_gcu_complex_safe = True
     torch.eye = _complex_safe_eye
+    torch._flaggems_gcu_shim_complex_eye = True
 
 
 def _reset_fp32_matmul_precision_state():
@@ -109,7 +110,7 @@ def _install_complex_matmul_shim():
     # torch.matmul functional keeps original behavior.  Every non-complex
     # call pays one is_complex() check and passes straight through.
     current = torch.Tensor.__matmul__
-    if getattr(current, "_flaggems_gcu_complex_safe", False):
+    if getattr(torch, "_flaggems_gcu_shim_complex_matmul", False):
         return
 
     def _complex_safe_matmul(self, other):
@@ -132,6 +133,7 @@ def _install_complex_matmul_shim():
 
     _complex_safe_matmul._flaggems_gcu_complex_safe = True
     torch.Tensor.__matmul__ = _complex_safe_matmul
+    torch._flaggems_gcu_shim_complex_matmul = True
 
 
 def _install_complex_triangular_shim():
@@ -141,7 +143,7 @@ def _install_complex_triangular_shim():
     # CPU and copied back; every other call shape passes through untouched.
     for name in ("tril", "triu"):
         current = getattr(torch, name)
-        if getattr(current, "_flaggems_gcu_complex_safe", False):
+        if getattr(torch, "_flaggems_gcu_shim_complex_" + name, False):
             continue
 
         def _complex_safe_triangular(*args, _current=current, **kwargs):
@@ -161,6 +163,7 @@ def _install_complex_triangular_shim():
 
         _complex_safe_triangular._flaggems_gcu_complex_safe = True
         setattr(torch, name, _complex_safe_triangular)
+        setattr(torch, "_flaggems_gcu_shim_complex_" + name, True)
 
 
 def _install_solve_ex_packet_shim():
@@ -171,7 +174,7 @@ def _install_solve_ex_packet_shim():
     # there); every other call passes through the original packet untouched,
     # including the FlagGems dispatch when use_gems is active.
     current = _NATIVE_SOLVE_EX_PACKET
-    if getattr(current, "_flaggems_gcu_solveex_safe", False):
+    if getattr(torch, "_flaggems_gcu_shim_solveex_packet", False):
         return
 
     def _gcu_safe__linalg_solve_ex(A, B, *, left=True, check_errors=False):
@@ -203,6 +206,7 @@ def _install_solve_ex_packet_shim():
 
     _gcu_safe__linalg_solve_ex._flaggems_gcu_solveex_safe = True
     torch._linalg_solve_ex = _gcu_safe__linalg_solve_ex
+    torch._flaggems_gcu_shim_solveex_packet = True
 
 
 _install_complex_eye_shim()
@@ -644,6 +648,11 @@ def _solve_ex_backward_run(grad_result, result, A, LU, pivots, left, vector):
     """
     n = A.shape[-1]
     gX = grad_result.unsqueeze(-1) if vector else grad_result
+    # autograd broadcasts the upstream gradient with zero-stride axes (e.g.
+    # `out.sum().backward()`), and the general kernel path is killed by the
+    # device when a gradient axis has stride 0; materialize it first.
+    if any(s == 0 for s in gX.stride()):
+        gX = gX.contiguous()
     X = result.unsqueeze(-1) if vector else result
 
     ab = A.shape[:-2]

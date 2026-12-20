@@ -359,6 +359,7 @@ from .index_copy import index_copy, index_copy_
 from .index_copy import index_copy_backward
 from .index_put import _index_put_impl_, index_put, index_put_
 from .index_put_impl_backward_ import index_put_impl_backward_
+from .index_put import index_put_backward
 from .index_select import index_select
 from .instance_norm import instance_norm
 from .isclose import allclose, isclose
@@ -520,7 +521,9 @@ from .round import round, round_, round_out
 from .round import round_backward
 from .rrelu_with_noise_backward__opt import rrelu_with_noise_backward
 from .rsqrt import rsqrt, rsqrt_
+from .rsqrt import rsqrt_backward
 from .rsub import rsub_tensor
+from .rsub import rsub_backward
 from .rsub__opt import rsub_scalar
 from .rwkv_ka_fusion import rwkv_ka_fusion
 from .rwkv_mm_sparsity import rwkv_mm_sparsity
@@ -1047,6 +1050,7 @@ from .addcmul__common import addcmul_
 from .addmm_ import addmm_
 from .addmv_ import addmv_
 from .addr import addr
+from .addr import addr_backward
 from .addr_ import addr_
 from .adjoint import adjoint
 from .affine_grid_generator import affine_grid_generator
@@ -2249,6 +2253,7 @@ __all__ = [
     "addmv_out",
     "addr",
     "addr_",
+    "addr_backward",
     "adjoint",
     "affine_grid_generator",
     "affine_grid_generator_backward",
@@ -2797,6 +2802,7 @@ __all__ = [
     "index_fill_backward",
     "index_put",
     "index_put_",
+    "index_put_backward",
     "index_put_impl_backward_",
     "index_reduce",
     "index_reduce_",
@@ -3282,6 +3288,8 @@ __all__ = [
     "rrelu_with_noise_functional",
     "rsqrt",
     "rsqrt_",
+    "rsqrt_backward",
+    "rsub_backward",
     "rsub_scalar",
     "rsub_tensor",
     "rwkv_ka_fusion",

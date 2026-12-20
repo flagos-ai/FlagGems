@@ -123,7 +123,11 @@ class LinalgSolveExBackwardBenchmark(LinalgSolveExBenchmark):
 def test__linalg_solve_ex_backward():
     """Autograd-level benchmark over the same core shapes as the forward."""
     bench = LinalgSolveExBackwardBenchmark(
-        op_name="_linalg_solve_ex",
+        op_name=(
+            "linalg_solve_ex_backward"
+            if flag_gems.vendor_name == "enflame"
+            else "_linalg_solve_ex"
+        ),
         torch_op=torch._linalg_solve_ex,
         dtypes=SOLVE_EX_DTYPES,
         is_backward=True,
@@ -139,7 +143,7 @@ if flag_gems.vendor_name == "enflame":
     # marker name is what conftest records the pass outcome under.
     for _bench_fn, _op_id in (
         (test__linalg_solve_ex, "_linalg_solve_ex"),
-        (test__linalg_solve_ex_backward, "_linalg_solve_ex_backward"),
+        (test__linalg_solve_ex_backward, "linalg_solve_ex_backward"),
     ):
         _bench_fn.pytestmark = [Mark(_op_id, (), {}, _ispytest=True)] + list(
             getattr(_bench_fn, "pytestmark", [])

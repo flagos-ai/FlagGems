@@ -307,7 +307,17 @@ def _mm_config_prune(configs, named_args, **kwargs):
     if not kept:
         max_bk = max(cfg.kwargs["BLOCK_K"] for cfg in configs)
         kept = [cfg for cfg in configs if cfg.kwargs["BLOCK_K"] == max_bk]
-    return kept
+    # Keep one fixed tile so autotune compiles one kernel per specialization.
+    for cfg in kept:
+        if (
+            cfg.kwargs["BLOCK_M"] == 64
+            and cfg.kwargs["BLOCK_N"] == 64
+            and cfg.kwargs["BLOCK_K"] == 256
+            and cfg.num_warps == 2
+            and cfg.num_stages == 2
+        ):
+            return [cfg]
+    return kept[:1]
 
 
 @libentry()

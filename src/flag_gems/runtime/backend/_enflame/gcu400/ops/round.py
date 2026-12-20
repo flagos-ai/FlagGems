@@ -303,10 +303,31 @@ def round_func(input, decimals=0):
 
 
 @triton.jit
-def round_backward_kernel(grad_input, n_elements, BLOCK_SIZE: tl.constexpr):
-    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
-    tl.store(grad_input + offsets, 0.0, mask=mask)
+def round_backward_kernel(
+    grad_input,
+    n_elements,
+    BLOCK: tl.constexpr,
+    EVEN: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_pids = tl.num_programs(0)
+    offsets = tl.arange(0, BLOCK)
+    num_blocks = (n_elements + BLOCK - 1) // BLOCK
+    for block_id in tl.range(pid, num_blocks, num_pids):
+        off = block_id * BLOCK + offsets
+        if EVEN:
+            tl.store(grad_input + off, 0.0)
+        else:
+            mask = off < n_elements
+            tl.store(grad_input + off, 0.0, mask=mask)
+
+
+def _choose_backward_params(n_elements):
+    if n_elements <= 4096:
+        return 1024, 4
+    if n_elements <= 65536:
+        return 8192, 4
+    return 32768, 2
 
 
 def round_backward(grad):
@@ -321,12 +342,15 @@ def round_backward(grad):
     if n_elements == 0:
         return grad_input
 
-    block_size = 1024
+    block, num_warps = _choose_backward_params(n_elements)
+    grid_size = min(triton.cdiv(n_elements, block), NUM_SIPS)
     with torch_device_fn.device(grad.device):
-        round_backward_kernel[(triton.cdiv(n_elements, block_size),)](
+        round_backward_kernel[(grid_size,)](
             grad_input,
             n_elements,
-            BLOCK_SIZE=block_size,
+            BLOCK=block,
+            EVEN=n_elements % block == 0,
+            num_warps=num_warps,
         )
     return grad_input
 

@@ -1000,14 +1000,6 @@ def median_fp32_strided_key_select_kernel(
     nan_i32 = nan_mask.to(tl.int32)
     has_nan = tl.max(nan_i32, axis=1) != 0
     first_nan = tl.argmax(nan_i32, axis=1)
-    nan_value = tl.load(
-        inp
-        + outer_offsets * reduction_size * inner_size
-        + first_nan * inner_size
-        + inner_offsets,
-        mask=out_mask,
-        other=0.0,
-    )
 
     keys = _fp32_order_key(data)
     finite = valid & ~nan_mask
@@ -1029,17 +1021,18 @@ def median_fp32_strided_key_select_kernel(
     selected_key = lo
     key_match = finite & (keys == selected_key[:, None])
     selected_key_first = tl.argmax(key_match.to(tl.int32), axis=1)
+    first_match = tl.where(has_nan, first_nan, selected_key_first)
+    # GCU400 aliases two same-shaped masked loads in this kernel to the first one,
+    # so resolve value and index from a single merged first_match load.
     selected_value = tl.load(
         inp
         + outer_offsets * reduction_size * inner_size
-        + selected_key_first * inner_size
+        + first_match * inner_size
         + inner_offsets,
         mask=out_mask,
         other=0.0,
     )
 
-    selected_value = tl.where(has_nan, nan_value, selected_value)
-    first_match = tl.where(has_nan, first_nan, selected_key_first)
     tl.store(values + out_offsets, selected_value, mask=out_mask)
     tl.store(indices + out_offsets, first_match.to(tl.int64), mask=out_mask)
 

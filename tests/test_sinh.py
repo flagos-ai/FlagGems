@@ -27,6 +27,8 @@ from ._op_spec_utils import (
 
 # sinh promotes integral inputs to float in ATen, so 1-byte ints are accepted.
 
+# sinh promotes integral inputs to float in ATen, so 1-byte ints are accepted.
+
 
 @pytest.mark.sinh
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)

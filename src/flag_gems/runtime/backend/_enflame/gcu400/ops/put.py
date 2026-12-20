@@ -115,7 +115,7 @@ def _install_p21_harness_shims():
     Both reroutes cover only the broken form; every other call -- including
     this op's kernels and the aten reference -- stays on the device.
     """
-    if getattr(torch.randperm, "_flaggems_p21_shim", False):
+    if getattr(torch, "_flaggems_p21_shim", False):
         return
 
     native_randperm = torch.randperm
@@ -153,6 +153,7 @@ def _install_p21_harness_shims():
     randperm_p21._flaggems_p21_shim = True
     torch.randperm = randperm_p21
     torch.equal = equal_p21
+    torch._flaggems_p21_shim = True
 
 
 _install_p21_harness_shims()
