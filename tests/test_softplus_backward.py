@@ -343,7 +343,25 @@ def test_backward_scalar_precision(dtype, parameter, layout, target_dtype):
         xs[:, 1], gs[:, 1] = (x, grad)
         x, grad = (xs[:, 1], gs[:, 1])
     aten = torch.ops.aten.softplus_backward
-    if layout == "strided_out":
+    if flag_gems.vendor_name == "ascend":
+        # torch_npu's native softplus_backward computes bfloat16/float16 math
+        # in low precision, which disagrees with the kernel's float32
+        # arithmetic near the threshold boundary. Build the reference in
+        # float32 on CPU from the inputs the kernel consumes (cast to the
+        # destination dtype first).
+        out_dtype = target_dtype if layout == "strided_out" else dtype
+        grad_ref = grad.cpu().to(out_dtype).to(torch.float32)
+        x_ref = x.cpu().to(out_dtype).to(torch.float32)
+        expected = aten.default(grad_ref, x_ref, *parameters).to(out_dtype)
+        if layout == "strided_out":
+            target = torch.empty((6, 2), dtype=target_dtype, device=x.device)[:, 1]
+            actual = flag_gems.softplus_backward_out(
+                grad, x, *parameters, grad_input=target
+            )
+            assert actual is target
+        else:
+            actual = flag_gems.softplus_backward(grad, x, *parameters)
+    elif layout == "strided_out":
         target = torch.empty((6, 2), dtype=target_dtype, device=x.device)[:, 1]
         expected = torch.empty(x.shape, dtype=target_dtype, device=x.device)
         aten.grad_input(grad, x, *parameters, grad_input=expected)
