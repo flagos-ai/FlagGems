@@ -1016,3 +1016,21 @@ cholesky_inverse_backward:
     - [4, 32]
     - [2, 64]
   shape_desc: "backward input shape"
+
+# The shared Benchmark 1024**3 shapes dominate this operator's benchmark runtime and can exceed the timeout; keep the 2-D/3-D ladder only.
+tanh_backward:
+  shapes:
+    - [64, 64]
+    - [4096, 4096]
+    - [64, 512, 512]
+  shape_desc: "M, N"
+
+# Without this entry the generic 1024**3 shapes overflow the launch grid and stall the benchmark.
+to_copy_backward:
+  shapes:
+    - [64]
+    - [1024]
+    - [65536]
+    - [1024, 1024]
+    - [64, 64, 256]
+  shape_desc: "M, N, K"

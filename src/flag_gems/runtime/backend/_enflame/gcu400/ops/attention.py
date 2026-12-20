@@ -276,8 +276,6 @@ def _attn_nomax_step(
     MASKED: tl.constexpr,
     DEFER_SUM: tl.constexpr,
     PV_F32: tl.constexpr,
-    PSUM_F16: tl.constexpr,
-    PSUM_SHIFT: tl.constexpr,
     mask_cond,
 ):
     offs_n = tl.arange(0, BLOCK_N)
@@ -349,12 +347,7 @@ def _attn_nomax_step(
     else:
         p_cast = p.to(value.dtype)
         if DEFER_SUM:
-            if PSUM_F16:
-                p_sum = p_sum + p_cast
-            elif PSUM_SHIFT:
-                p_sum = p_sum + (p - 1.0).to(value.dtype)
-            else:
-                p_sum = p_sum + p
+            p_sum = p_sum + p
         else:
             l_i += tl.sum(p, 1)
         acc = tl.dot(p_cast, value, acc, allow_tf32=False)
@@ -409,20 +402,7 @@ def _attn_nomax_rowblock(
     v_base = V + kv_offset
 
     l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
-    PSUM_F16: tl.constexpr = (
-        (not PV_F32) and (V.dtype.element_ty == tl.float16) and (not LSE_BASE_E)
-    )
-    # Offset p by 1.0 before the fp16 cast so near-uniform weights keep their precision in the row sum.
-    PSUM_SHIFT: tl.constexpr = (
-        (not PV_F32)
-        and (V.dtype.element_ty == tl.float16)
-        and LSE_BASE_E
-        and (not CAUSAL)
-    )
-    if PSUM_F16 or PSUM_SHIFT:
-        p_sum = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float16)
-    else:
-        p_sum = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+    p_sum = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
     acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
     if CAUSAL:
         tl.static_assert(BLOCK_M == BLOCK_N)
@@ -454,8 +434,6 @@ def _attn_nomax_rowblock(
                 MASKED=True,
                 DEFER_SUM=DEFER_SUM,
                 PV_F32=PV_F32,
-                PSUM_F16=PSUM_F16,
-                PSUM_SHIFT=PSUM_SHIFT,
                 mask_cond=(start_n >= off_end),
             )
     else:
@@ -481,15 +459,11 @@ def _attn_nomax_rowblock(
                 MASKED=False,
                 DEFER_SUM=DEFER_SUM,
                 PV_F32=PV_F32,
-                PSUM_F16=PSUM_F16,
-                PSUM_SHIFT=PSUM_SHIFT,
                 mask_cond=True,
             )
 
     if DEFER_SUM:
         l_i = tl.sum(p_sum.to(tl.float32), 1)
-        if PSUM_SHIFT:
-            l_i = l_i + KV_CTX
     acc = acc * (1.0 / l_i)[:, None]
     tl.store(
         Out
@@ -1627,16 +1601,9 @@ def scaled_dot_product_attention_forward(
             and kv_ctx % block_n == 0
             and (not causal_fast or block_m == block_n)
         ):
-            # Deferring the row sum wins on GCU400 in every measured shape
-            # except causal bf16 at HEAD_DIM=128: there the extra
-            # [BLOCK_M, BLOCK_N] fp32 p_sum accumulator pushes the compiled
-            # kernel over the 448KB DSM concurrency line (462KB -> 24-way);
-            # dropping it restores 48-way and the per-step row-sum tree is
-            # amortized over half the KV steps (35.9ms vs 65.9ms at
-            # B4 H32 S8192 D128 bf16 causal).
-            # Causal HEAD_DIM=128 fp16 prefers two warps and the per-step row
-            # sum; bf16 keeps the deferred accumulator for its DSM budget.
-            defer_sum = True
+            # Causal masks only the diagonal tile, so the per-step row-sum tree
+            # stays cheap and avoids the [BLOCK_M, BLOCK_N] p_sum tile in-loop.
+            defer_sum = not causal_fast
             # The fp32 upcast PV dot is required for fp16/fp32 inputs at
             # HEAD_DIM 64: the fp32 softmax row is rounded down to fp16 there.
             # bf16 inputs are exempt because bf16 values are exactly

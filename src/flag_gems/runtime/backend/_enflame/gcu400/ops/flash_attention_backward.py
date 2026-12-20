@@ -149,12 +149,6 @@ _RUNTIME_SCALAR_ARGS = [
     "stride_lh",
     "stride_db",
     "stride_dh",
-    "stride_bb",
-    "stride_bh",
-    "stride_bm",
-    "stride_bn",
-    "seqlen_q",
-    "seqlen_k",
     "align_bottom_right",
     "max_seqlen_q",
     "max_seqlen_k",
@@ -204,16 +198,16 @@ _PINNED_DKV_TILES = {
     (False, 128): (128, 128, 2, 3),
     (False, 256): (32, 64, 1, 2),
     (True, 64): (128, 128, 2, 2),
-    (True, 128): (128, 64, 2, 2),
+    (True, 128): (128, 64, 1, 2),
     (True, 256): (32, 64, 1, 2),
 }
 
 _PINNED_DKV_BIAS_TILES = {
-    (False, 64): (128, 64, 2, 2),
-    (False, 128): (128, 64, 2, 2),
+    (False, 64): (128, 128, 2, 3),
+    (False, 128): (128, 64, 1, 1),
     (False, 256): (32, 64, 1, 2),
-    (True, 64): (128, 64, 2, 2),
-    (True, 128): (128, 64, 2, 2),
+    (True, 64): (128, 128, 2, 3),
+    (True, 128): (128, 64, 1, 1),
     (True, 256): (32, 64, 1, 2),
 }
 
@@ -601,6 +595,15 @@ def _flash_attn_bwd_dq_fused(
     # exp(-inf - -inf) is NaN; clamping the -inf lse to 0 keeps that row's
     # contribution at exp(-inf) = 0 so its gradient stays exactly zero.
     Li = tl.where(Li > float("-inf"), Li, 0.0)
+    fold_scale = (
+        not IS_CAUSAL
+        and not HAS_BIAS
+        and not HAS_WINDOW
+        and not HAS_ALIBI
+        and not DO_BIAS_GRAD
+    )
+    if fold_scale:
+        Li = Li - tl.log(sm_scale)
 
     # Causal/local masks are aligned to the bottom-right corner, i.e. query row
     # i may attend to key j only while j <= i + (seqlen_k - seqlen_q). Equal
@@ -784,31 +787,10 @@ def _flash_attn_bwd_dq_fused(
                 dp = tl.where(drop_mask, dp * drop_scale, 0.0)
                 p = tl.where(drop_mask, p * drop_scale, 0.0)
 
-            ds = p * (dp - Di[:, None]) * sm_scale
-            if DO_BIAS_GRAD:
-                # The high/low split below lowers to extf(fp16) of the truncated
-                # ds, and the GCU cast-folding pass rewrites that pair into an
-                # extf whose operand and result are both fp32 once the dBias store
-                # keeps ds alive, which aborts the pipeline with "arith.extf ...
-                # are cast incompatible". This specialization therefore uses the
-                # plain cast shared by the other backends; the dBias gradient is
-                # accumulated in fp32 from the unrounded ds below, so only dQ loses
-                # the extra half-precision bit here.
-                if NEED_DQ:
-                    dq = dq + tl.dot(ds.to(q.dtype), k)
-            else:
-                # fp16 keeps ~5e-4 relative resolution, so a plain ds.to(fp16) cast
-                # moves dQ by more than the fp16 tolerance wherever the key sum
-                # cancels. Feed the tensor cores the fp16 high part plus its fp16
-                # residual instead.
-                ds_hi = ds.to(q.dtype)
-                ds_lo = (ds - ds_hi.to(tl.float32)).to(q.dtype)
-                # GCU race: fence the derived cast operands before the consuming dots.
-                tl.debug_barrier()
-                dq = dq + tl.dot(ds_hi, k) + tl.dot(ds_lo, k)
-
             if DO_BIAS_GRAD:
                 ds_bias = p * (dp - Di[:, None])
+                if NEED_DQ:
+                    dq = dq + tl.dot((ds_bias * sm_scale).to(q.dtype), k)
                 bb_out = batch_idx * stride_bb + head_q_idx * stride_bh
                 if EVEN_M and EVEN_N:
                     tl.store(
@@ -827,8 +809,23 @@ def _flash_attn_bwd_dq_fused(
                         ds_bias,
                         mask=mask_m[:, None] & mask_n[None, :],
                     )
+            else:
+                if fold_scale:
+                    ds = p * (dp - Di[:, None])
+                else:
+                    ds = p * (dp - Di[:, None]) * sm_scale
+                # fp16 keeps ~5e-4 relative resolution, so a plain ds.to(fp16) cast
+                # moves dQ by more than the fp16 tolerance wherever the key sum
+                # cancels. Feed the tensor cores the fp16 high part plus its fp16
+                # residual instead.
+                ds_hi = ds.to(q.dtype)
+                # GCU race: fence the derived cast operands before the consuming dots.
+                tl.debug_barrier()
+                dq = dq + tl.dot(ds_hi, k) + tl.dot(ds_hi, k)
 
     if NEED_DQ:
+        if not DO_BIAS_GRAD:
+            dq = dq * 0.5
         if EVEN_D and (EVEN_M or SHIFT_M):
             tl.store(
                 dQ + q_base + offs_m[:, None] * stride_qm + offs_d[None, :] * stride_qd,
@@ -975,6 +972,19 @@ def _flash_attn_bwd_dkv(
             other=0.0,
         )
 
+    fast_nc = (
+        not IS_CAUSAL
+        and not HAS_WINDOW
+        and not HAS_BIAS
+        and not HAS_ALIBI
+        and EVEN_M
+        and EVEN_N
+    )
+    scale_log2e = sm_scale * 1.4426950408889634
+    if fast_nc:
+        k = (k * scale_log2e).to(k.dtype)
+        v = (v * sm_scale).to(v.dtype)
+
     dk = tl.zeros([BLOCK_N, HEAD_DIM_PAD], dtype=tl.float32)
     dv = tl.zeros([BLOCK_N, HEAD_DIM_PAD], dtype=tl.float32)
 
@@ -1083,40 +1093,25 @@ def _flash_attn_bwd_dkv(
         # Same -inf lse guard as the dq kernel (fully masked query rows).
         Li = tl.where(Li > float("-inf"), Li, 0.0)
         Li_log2e = Li * 1.4426950408889634
-        scale_log2e = sm_scale * 1.4426950408889634
 
         # Transposed ([BLOCK_N, BLOCK_M]) score layout avoids transposed-A dot operands.
-        if (
-            not IS_CAUSAL
-            and not HAS_WINDOW
-            and not HAS_BIAS
-            and not HAS_ALIBI
-            and EVEN_M
-            and EVEN_N
-        ):
+        if fast_nc:
             s = tl.dot(k, tl.trans(q))
         else:
             s = tl.dot(k, tl.trans(q)) * sm_scale
 
         if HAS_BIAS:
             bb = batch_idx * stride_bb + head_q_idx * stride_bh
-            if EVEN_M and EVEN_N:
-                bias_block = tl.load(
-                    AttnBias
-                    + bb
-                    + offs_m_c[:, None] * stride_bm
-                    + offs_n[None, :] * stride_bn
-                )
-            else:
-                bias_block = tl.load(
-                    AttnBias
-                    + bb
-                    + offs_m_c[:, None] * stride_bm
-                    + offs_n[None, :] * stride_bn,
-                    mask=mask_m[:, None] & mask_n[None, :],
-                    other=0.0,
-                )
-            s = s + tl.trans(bias_block).to(tl.float32)
+            bias_ptr = tl.make_block_ptr(
+                base=AttnBias + bb,
+                shape=(seqlen_k, seqlen_q),
+                strides=(stride_bn, stride_bm),
+                offsets=(n_off, m_off),
+                block_shape=(BLOCK_N, BLOCK_M),
+                order=(0, 1),
+            )
+            bias_block = tl.load(bias_ptr, boundary_check=(0, 1), padding_option="zero")
+            s = s + bias_block.to(tl.float32)
 
         if HAS_ALIBI:
             alibi_slope = tl.load(alibi_slopes + head_q_idx)
@@ -1157,8 +1152,8 @@ def _flash_attn_bwd_dkv(
         if IS_CAUSAL or HAS_BIAS:
             p = tl.exp(s - Li[None, :])
         else:
-            if not HAS_WINDOW and not HAS_ALIBI and not IS_CAUSAL and EVEN_M and EVEN_N:
-                p = tl.exp2(s * scale_log2e - Li_log2e[None, :])
+            if fast_nc:
+                p = tl.exp2(s - Li_log2e[None, :])
             else:
                 p = tl.exp(s - Li[None, :])
         dp = tl.dot(v, tl.trans(do)).to(tl.float32)
@@ -1176,7 +1171,10 @@ def _flash_attn_bwd_dkv(
             dp = tl.where(drop_mask, dp * drop_scale, 0.0)
             p = tl.where(drop_mask, p * drop_scale, 0.0)
 
-        ds = p * (dp - Di[None, :]) * sm_scale
+        if fast_nc:
+            ds = p * (dp - Di[None, :] * sm_scale)
+        else:
+            ds = p * (dp - Di[None, :]) * sm_scale
         # DV_SPLIT adds the matching p residual for dV, left off where the
         # native dV is a single-term cast.
         ds_cast = ds.to(q.dtype)

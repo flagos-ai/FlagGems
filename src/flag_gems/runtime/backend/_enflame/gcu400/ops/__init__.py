@@ -997,6 +997,7 @@ from ._transform_bias_rescale_qkv import _transform_bias_rescale_qkv
 from ._transformer_encoder_layer_fwd import _transformer_encoder_layer_fwd
 from ._unpack_dual import _unpack_dual
 from ._unsafe_masked_index import _unsafe_masked_index
+from ._unsafe_masked_index import unsafe_masked_index_backward
 from ._unsafe_masked_index_put_accumulate import _unsafe_masked_index_put_accumulate
 from ._unsafe_masked_index_put_accumulate import (
     unsafe_masked_index_put_accumulate_backward,
@@ -1724,6 +1725,7 @@ from .thnn_differentiable_lstm_cell_backward import (
 from .thnn_fused_gru_cell_backward__common import _thnn_fused_gru_cell_backward
 from .threshold_ import threshold_
 from .to__common import to_copy
+from .to__common import to_copy_backward
 from .to_dense_backward import to_dense_backward
 from .to_sparse_semi_structured import to_sparse_semi_structured
 from .trace import trace
@@ -3563,6 +3565,7 @@ __all__ = [
     "threshold_backward",
     "tile",
     "to_copy",
+    "to_copy_backward",
     "to_dense_backward",
     "to_sparse_semi_structured",
     "top_k_per_row_decode",
@@ -3606,6 +3609,7 @@ __all__ = [
     "unique_dim_consecutive",
     "unsafe_index",
     "unsafe_index_put",
+    "unsafe_masked_index_backward",
     "unsafe_masked_index_put_accumulate_backward",
     "upsample_bicubic2d",
     "upsample_bicubic2d_backward",
@@ -3932,6 +3936,9 @@ del _flag_gems_fb_module
 import flag_gems.ops as _flag_gems_ops_cudnn_attn  # noqa: E402
 
 _flag_gems_ops_cudnn_attn.cudnn_attention_forward = cudnn_attention_forward
+_flag_gems_ops_cudnn_attn._scaled_dot_product_cudnn_attention = (
+    _scaled_dot_product_cudnn_attention
+)
 del _flag_gems_ops_cudnn_attn
 
 # ``TriangularSolveFunction.backward`` resolves ``triangular_solve_backward`` from its own module globals.

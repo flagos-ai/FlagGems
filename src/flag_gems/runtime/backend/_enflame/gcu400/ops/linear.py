@@ -27,7 +27,6 @@ _GRID_CAP = 48
 _DSM_BUDGET_BYTES = 917504
 _MIN_PROGRAMS_PER_TILE = 24
 _WS_MIN_WORK = 1 << 31
-_BIG_FP32_WORK = 1 << 31
 
 
 def _pow2_ceil(value):
@@ -94,8 +93,8 @@ def _select_config(M, N, K, dtype):
     elif M <= 512 and N <= 512 and K <= 512:
         block_m, block_n, block_k, num_warps, num_stages = 64, 128, 128, 1, 2
     elif dtype == torch.float32:
-        if M * N * K >= _BIG_FP32_WORK:
-            block_m, block_n, block_k, num_warps = 256, 128, 256, 2
+        if M % 256 == 0 and N % 256 == 0 and K % 128 == 0:
+            block_m, block_n, block_k, num_warps, num_stages = 256, 256, 128, 4, 2
         else:
             block_m, block_n, block_k, num_warps = 128, 256, 128, 2
     else:
@@ -144,13 +143,13 @@ def linear_kernel(
     M,
     N,
     K,
-    stride_im: tl.constexpr,
-    stride_ik: tl.constexpr,
-    stride_wn: tl.constexpr,
-    stride_wk: tl.constexpr,
-    stride_om: tl.constexpr,
-    stride_on: tl.constexpr,
-    stride_bn: tl.constexpr,
+    stride_im,
+    stride_ik,
+    stride_wn,
+    stride_wk,
+    stride_om,
+    stride_on,
+    stride_bn,
     BIAS: tl.constexpr,
     EVEN: tl.constexpr,
     EVEN_M: tl.constexpr,
@@ -298,12 +297,22 @@ def linear(input, weight, bias=None):
     N = weight.shape[0]  # out_features
 
     input_flat = input.reshape(M, K)
-    if input_flat.stride(0) > 1 and input_flat.stride(1) > 1:
+    if (
+        input_flat.stride(0) == 0
+        or input_flat.stride(1) == 0
+        or (input_flat.stride(0) > 1 and input_flat.stride(1) > 1)
+    ):
         input_flat = input_flat.contiguous()
 
     weight_mat = weight
-    if weight_mat.stride(0) > 1 and weight_mat.stride(1) > 1:
+    if (
+        weight_mat.stride(0) == 0
+        or weight_mat.stride(1) == 0
+        or (weight_mat.stride(0) > 1 and weight_mat.stride(1) > 1)
+    ):
         weight_mat = weight_mat.contiguous()
+    if bias is not None and bias.stride(0) == 0:
+        bias = bias.contiguous()
 
     output = torch.empty((M, N), device=input.device, dtype=input.dtype)
     if M == 0 or N == 0:
@@ -319,12 +328,17 @@ def linear(input, weight, bias=None):
         M, N, K, input.dtype
     )
     warp_specialize = (
-        input.dtype in (torch.float16, torch.bfloat16)
-        and M * N * K >= _WS_MIN_WORK
-        and even
+        even
         and block_k >= 128
+        and (
+            (
+                input.dtype in (torch.float16, torch.bfloat16)
+                and M * N * K >= _WS_MIN_WORK
+            )
+            or (input.dtype == torch.float32 and block_m == 256 and block_n == 256)
+        )
     )
-    group_m = 2 if input.dtype == torch.float32 and M * N * K >= _BIG_FP32_WORK else 4
+    group_m = 4
     total_tiles = triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
     grid = (min(total_tiles, 24 if warp_specialize else _GRID_CAP),)
 
