@@ -87,3 +87,14 @@ def test_hardswish_special_values(dtype):
     res_out = flag_gems.hardswish(inp)
 
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+
+
+@pytest.mark.hardswish_out
+def test_hardswish_out_strided():
+    x = torch.randn(4, 4, device=flag_gems.device)
+    ref = torch.nn.functional.hardswish(utils.to_reference(x))
+    base = torch.full((*x.shape[:-1], 8), -777.0, device=x.device)
+    out = base[..., ::2]
+    assert flag_gems.hardswish_out(x, out=out) is out
+    utils.gems_assert_close(out, ref, x.dtype)
+    assert (base[..., 1::2] == -777).all()

@@ -39,6 +39,8 @@ def batch_norm_update_stats_kernel(
     C,
     spatial,
     momentum,
+    stride_rm,
+    stride_rv,
     has_running_mean: tl.constexpr,
     # 1024 chosen to balance occupancy and register usage for typical BN shapes
     BLOCK_SIZE: tl.constexpr,
@@ -96,15 +98,17 @@ def batch_norm_update_stats_kernel(
 
     # Update running statistics if provided
     if has_running_mean:
-        old_rm = tl.load(running_mean_ptr + c).to(tl.float32)
+        rm_ptr = running_mean_ptr + c * stride_rm
+        old_rm = tl.load(rm_ptr).to(tl.float32)
         new_rm = (1.0 - momentum) * old_rm + momentum * welford_mean
-        tl.store(running_mean_ptr + c, new_rm)
+        tl.store(rm_ptr, new_rm)
 
         # Running var uses unbiased variance (Bessel's correction)
         unbiased_var = welford_m2 / (welford_count.to(tl.float32) - 1.0)
-        old_rv = tl.load(running_var_ptr + c).to(tl.float32)
+        rv_ptr = running_var_ptr + c * stride_rv
+        old_rv = tl.load(rv_ptr).to(tl.float32)
         new_rv = (1.0 - momentum) * old_rv + momentum * unbiased_var
-        tl.store(running_var_ptr + c, new_rv)
+        tl.store(rv_ptr, new_rv)
 
 
 def batch_norm_update_stats(
@@ -148,6 +152,8 @@ def batch_norm_update_stats(
             C=C,
             spatial=spatial,
             momentum=momentum,
+            stride_rm=running_mean_ptr.stride(0),
+            stride_rv=running_var_ptr.stride(0),
             has_running_mean=has_running_mean,
             BLOCK_SIZE=BLOCK_SIZE,
         )

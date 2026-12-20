@@ -28,3 +28,12 @@ def test_uniform_(shape, dtype):
     flag_gems.uniform_(x, -3, 3)
     assert (x <= 3.0).all()
     assert (x >= -3.0).all()
+
+
+@pytest.mark.uniform_
+def test_uniform_strided_destination():
+    base = torch.full((4, 8), -1.0, device=flag_gems.device)
+    view = base[:, 1::2]
+    assert flag_gems.uniform_(view) is view
+    assert (view >= 0).all()
+    assert (base[:, ::2] == -1).all()

@@ -64,3 +64,18 @@ def test_batch_norm_elemt(shape, dtype):
     res_out = flag_gems.batch_norm_elemt(inp, weight, bias, mean, invstd, 0.0)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.batch_norm_elemt
+def test_batch_norm_elemt_strided_channels():
+    x = torch.randn(2, 4, 8, device=flag_gems.device)
+    weight, bias, mean, invstd = [
+        torch.arange(4 * step, dtype=x.dtype, device=x.device)[::step]
+        for step in (2, 3, 4, 5)
+    ]
+    actual = flag_gems.batch_norm_elemt(x, weight, bias, mean, invstd)
+    w, b, mu, inv = [
+        utils.to_reference(t)[:, None] for t in (weight, bias, mean, invstd)
+    ]
+    ref = (utils.to_reference(x) - mu) * inv * w + b
+    utils.gems_assert_close(actual, ref, x.dtype)

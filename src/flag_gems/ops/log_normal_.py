@@ -149,8 +149,15 @@ def log_normal_(self, mean=1.0, std=2.0, *, generator=None):
     device = self.device
     dtype = self.dtype
 
-    # Generate log-normal distribution in-place
-    log_normal_distribution(
-        shape, device, dtype, mean, std, generator=generator, out=self
+    out = log_normal_distribution(
+        shape,
+        device,
+        dtype,
+        mean,
+        std,
+        generator=generator,
+        out=self if self.is_contiguous() else None,
     )
+    if out is not self:
+        self.copy_(out)
     return self
