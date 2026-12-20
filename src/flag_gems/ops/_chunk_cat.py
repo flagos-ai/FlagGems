@@ -6,6 +6,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.contiguous import contiguous
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
@@ -154,10 +156,14 @@ def _chunk_cat_kernel_multi(
     tiles_per_chunk,
     width_offset,
     output_width,
+    CONJUGATE: tl.constexpr,
+    NEGATE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    """Copies one tensor of a list, one tile of a chunk row per program. In every
-    chunk the data follows that of the previous tensors along the last dimension."""
+    """Copies one input tensor, one tile of a chunk row per program. In every chunk
+    the data follows that of the previous tensors along the last dimension. The
+    widths count real values: a complex tensor is passed as the interleaved real
+    and imaginary parts of its storage."""
     pid = tl.program_id(0)
     tile = pid % tiles_per_chunk
     row = pid // tiles_per_chunk  # leading index * num_chunks + chunk index
@@ -168,13 +174,22 @@ def _chunk_cat_kernel_multi(
     mask = after_idx < chunk_width
 
     # The last chunk is zero padded when the dimension is not a multiple of num_chunks.
-    input_idx = before_idx * input_width + chunk_idx * chunk_width + after_idx
-    valid = mask & (input_idx < (before_idx + 1) * input_width)
+    chunk_start = chunk_idx * chunk_width
+    valid = mask & (after_idx < input_width - chunk_start)
 
-    output_idx = row * output_width + width_offset + after_idx
+    # int64 bases: the output of several tensors can exceed the int32 range while
+    # every width still fits in it.
+    input_base = input_ptr + before_idx.to(tl.int64) * input_width + chunk_start
+    output_base = output_ptr + row.to(tl.int64) * output_width + width_offset
 
-    data = tl.load(input_ptr + input_idx, mask=valid, other=0.0)
-    tl.store(output_ptr + output_idx, data, mask=mask)
+    data = tl.load(input_base + after_idx, mask=valid, other=0.0)
+    # The storage of a view that carries a lazy conjugate or negative bit holds the
+    # conjugated or negated values.
+    if CONJUGATE:
+        data = tl.where(valid & (after_idx % 2 == 1), -data, data)
+    if NEGATE:
+        data = tl.where(valid, -data, data)
+    tl.store(output_base + after_idx, data, mask=mask)
 
 
 def _chunk_cat_triton_1d(
@@ -298,7 +313,7 @@ def _chunk_cat_triton(tensor: torch.Tensor, dim: int, num_chunks: int) -> torch.
     dim = dim % tensor.ndim
 
     # The kernels index the input linearly.
-    tensor = tensor.contiguous()
+    tensor = contiguous(tensor)
 
     if tensor.ndim == 1:
         return _chunk_cat_triton_1d(tensor, dim, num_chunks)
@@ -353,34 +368,59 @@ def _chunk_cat_impl(
                 "_chunk_cat(): expected the same sizes of the dimensions before dim"
             )
 
-    if len(tensors) == 1:
-        return _chunk_cat_triton(first, dim, num_chunks)
-
     # ATen splits every tensor into num_chunks chunks, folds the dimensions after `dim`
     # into the last one and places the chunks of the tensors side by side along it.
+    with torch_device_fn.device(first.device):
+        # The flat kernels read the storage of the contiguous input: complex values and
+        # the lazy conjugate or negative bit of a view need the generic kernel.
+        if len(tensors) == 1 and not (
+            first.is_complex() or first.is_conj() or first.is_neg()
+        ):
+            return _chunk_cat_triton(first, dim, num_chunks)
+        return _chunk_cat_generic(tensors, dim, num_chunks)
+
+
+def _chunk_cat_generic(
+    tensors: List[torch.Tensor], dim: int, num_chunks: int
+) -> torch.Tensor:
+    """One launch per tensor, whatever its values or storage layout."""
+    first = tensors[0]
     stride_before = 1
     for size in first.shape[:dim]:
         stride_before *= size
-    widths = [_chunk_width(tensor, dim, num_chunks) for tensor in tensors]
+    # A complex tensor is copied as the interleaved pairs of its real and imaginary parts.
+    parts = 2 if first.is_complex() else 1
+    widths = [parts * _chunk_width(tensor, dim, num_chunks) for tensor in tensors]
     output_width = sum(widths)
 
-    output_shape = list(first.shape[:dim]) + [num_chunks, output_width]
+    output_shape = list(first.shape[:dim]) + [num_chunks, output_width // parts]
     output = torch.empty(output_shape, dtype=first.dtype, device=first.device)
+    output_buffer = torch.view_as_real(output.reshape(-1)) if parts == 2 else output
 
     width_offset = 0
     for tensor, width in zip(tensors, widths):
+        tensor = contiguous(tensor)
+        # Triton reads the storage of a view as it is.
+        conjugate, negate = tensor.is_conj(), tensor.is_neg()
+        if parts == 2:
+            # view_as_real refuses a view that carries the conjugate bit: drop the
+            # bit from another alias and let the kernel negate the imaginary parts.
+            view = tensor.conj() if conjugate else tensor
+            tensor = torch.view_as_real(view.reshape(-1))
         block = min(1024, triton.next_power_of_2(width))
         tiles = triton.cdiv(width, block)
         grid = (stride_before * num_chunks * tiles,)
         _chunk_cat_kernel_multi[grid](
-            tensor.contiguous(),
-            output,
+            tensor,
+            output_buffer,
             tensor.numel() // stride_before,
             width,
             num_chunks,
             tiles,
             width_offset,
             output_width,
+            CONJUGATE=conjugate,
+            NEGATE=negate,
             BLOCK_SIZE=block,
         )
         width_offset += width

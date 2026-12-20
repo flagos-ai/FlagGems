@@ -157,3 +157,95 @@ def test_chunk_cat_rejects_empty_tensor():
         torch.ops.aten._chunk_cat([utils.to_reference(inp)], dim=0, num_chunks=2)
     with pytest.raises(Exception, match="non-empty"):
         flag_gems._chunk_cat([inp], dim=0, num_chunks=2)
+
+
+COMPLEX_DTYPES = (
+    [torch.complex64, torch.complex128] if utils.complex_is_supported else []
+)
+
+
+@pytest.mark.chunk_cat
+@pytest.mark.parametrize("dtype", COMPLEX_DTYPES)
+@pytest.mark.parametrize("conjugated", [False, True])
+@pytest.mark.parametrize("count", [1, 2])
+def test_chunk_cat_complex(dtype, conjugated, count):
+    inputs = [
+        utils.randn((4, 6), dtype=dtype, device=flag_gems.device) for _ in range(count)
+    ]
+    if conjugated:
+        # The view keeps the stored values and carries a lazy bit.
+        inputs = [inp.conj() for inp in inputs]
+
+    ref_out = torch.ops.aten._chunk_cat(
+        [utils.to_reference(inp) for inp in inputs], dim=1, num_chunks=3
+    )
+    res_out = flag_gems._chunk_cat(inputs, dim=1, num_chunks=3)
+
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.chunk_cat
+@pytest.mark.parametrize("dtype", COMPLEX_DTYPES)
+@pytest.mark.parametrize("count", [1, 2])
+def test_chunk_cat_negative_view(dtype, count):
+    # .conj().imag is a contiguous view whose storage holds the negated values.
+    inp = utils.randn((2, 3, 4), dtype=dtype, device=flag_gems.device).conj().imag
+    assert inp.is_neg()
+    inputs = [inp] * count
+
+    ref_out = torch.ops.aten._chunk_cat(
+        [utils.to_reference(inp) for inp in inputs], dim=1, num_chunks=2
+    )
+    res_out = flag_gems._chunk_cat(inputs, dim=1, num_chunks=2)
+
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.chunk_cat
+def test_chunk_cat_more_than_int32_elements():
+    # The output has more elements than an int32 offset reaches although the size
+    # of every input tensor still fits in it.
+    if flag_gems.vendor_name == "enflame":
+        # The GCU cuda-shim requires a query without a device argument.
+        device_api = torch.cuda
+    else:
+        device_api = flag_gems.runtime.torch_device_fn
+    if not hasattr(device_api, "mem_get_info"):
+        pytest.skip("needs a device free-memory query")
+    free_bytes, _ = device_api.mem_get_info()
+    if free_bytes < 9 * 2**30:
+        pytest.skip(f"needs about 7 GiB of free device memory, found {free_bytes}")
+
+    size = 2**30 + 512
+    tile = torch.arange(2**16, device=flag_gems.device).remainder(251).to(torch.uint8)
+    other = torch.arange(2**16, device=flag_gems.device).remainder(241).to(torch.uint8)
+    inputs = [
+        tile.repeat(size // 2**16 + 1)[:size],
+        other.repeat(size // 2**16 + 1)[:size],
+    ]
+
+    ref_out = torch.ops.aten._chunk_cat(inputs, dim=0, num_chunks=2)
+    res_out = flag_gems._chunk_cat(inputs, dim=0, num_chunks=2)
+    del inputs
+
+    for start in range(0, size, 2**28):
+        utils.gems_assert_equal(
+            res_out[:, start : start + 2**28], ref_out[:, start : start + 2**28]
+        )
+
+
+@pytest.mark.chunk_cat
+def test_chunk_cat_on_another_device():
+    # The kernel is launched on the device of the inputs, not on the current one.
+    device_api = flag_gems.runtime.torch_device_fn
+    count = getattr(device_api, "device_count", lambda: 0)()
+    if count < 2:
+        pytest.skip("needs two devices")
+    other = torch.device(flag_gems.device, (device_api.current_device() + 1) % count)
+    inputs = [torch.randn((4, 6), device=other) for _ in range(2)]
+
+    ref_out = torch.ops.aten._chunk_cat(inputs, dim=1, num_chunks=3)
+    res_out = flag_gems._chunk_cat(inputs, dim=1, num_chunks=3)
+
+    assert res_out.device == other
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
