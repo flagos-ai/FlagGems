@@ -399,6 +399,7 @@ from .matmul_int8 import matmul_int8  # noqa: F401
 from .matmuladd import matmuladd
 from .max import max, max_dim
 from .mean import mean, mean_dim
+from .median_dim import median_dim
 from .min import min, min_dim
 from .mish import mish
 from .mish_ import mish_
@@ -991,6 +992,7 @@ __all__ = [
     "max_dim",
     "mean",
     "mean_dim",
+    "median_dim",
     "min",
     "min_dim",
     "mish",
