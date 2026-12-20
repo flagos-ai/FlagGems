@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import warnings
+
 import pytest
 import torch
 
@@ -362,3 +364,62 @@ def test_row_stack_shape_mismatch_raises():
 def test_row_stack_empty_list_raises():
     with pytest.raises(RuntimeError):
         flag_gems.row_stack([])
+
+
+@pytest.mark.row_stack
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_row_stack_input_gradient(dtype):
+    # A scalar, a vector, a matrix, a matrix of one row and one of no rows: the
+    # gradient of each is its block of rows of the output gradient.
+    shapes = [(), (1,), (2, 1), (1, 1), (0, 1)]
+    values = [
+        torch.randn(shape, dtype=dtype, device=flag_gems.device) for shape in shapes
+    ]
+    grad = torch.randn((5, 1), dtype=dtype, device=flag_gems.device)
+
+    def output_and_gradients(call):
+        inputs = [value.detach().clone().requires_grad_() for value in values]
+        out = call(inputs)
+        return out, torch.autograd.grad(out, inputs, grad)
+
+    ref_out, ref_grads = output_and_gradients(torch.row_stack)
+    res_out, res_grads = output_and_gradients(flag_gems.row_stack)
+    utils.gems_assert_close(res_out, ref_out, dtype)
+    for res, ref in zip(res_grads, ref_grads):
+        utils.gems_assert_close(res, ref, dtype)
+
+    # The operator of PyTorch with FlagGems registered for it, the form of the issue.
+    # No warning of the fallback of PyTorch for operators without an autograd kernel.
+    with flag_gems.use_gems(include=["row_stack"]):
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "error", message=".*autograd kernel was not registered.*"
+            )
+            _, res_grads = output_and_gradients(torch.row_stack)
+    for res, ref in zip(res_grads, ref_grads):
+        utils.gems_assert_close(res, ref, dtype)
+
+
+@pytest.mark.row_stack
+def test_row_stack_input_gradient_mixed_dtype():
+    # The output has the promoted dtype and each gradient comes back in the dtype
+    # of its input.
+    values = [
+        torch.randn((2, 3), dtype=torch.float32, device=flag_gems.device),
+        torch.randn((3, 3), dtype=torch.float16, device=flag_gems.device),
+    ]
+    grad = torch.randn((5, 3), dtype=torch.float32, device=flag_gems.device)
+
+    def gradients(call):
+        inputs = [values[0], values[1].detach().clone().requires_grad_()]
+        out = call(inputs)
+        return out, torch.autograd.grad(out, inputs[1:], grad)
+
+    ref_out, ref_grads = gradients(torch.row_stack)
+    res_out, res_grads = gradients(flag_gems.row_stack)
+    with flag_gems.use_gems(include=["row_stack"]):
+        _, registered_grads = gradients(torch.row_stack)
+    assert res_out.dtype == ref_out.dtype == torch.float32
+    for grads in (res_grads, registered_grads):
+        assert grads[0].dtype == ref_grads[0].dtype
+        utils.gems_assert_close(grads[0], ref_grads[0], torch.float16)
