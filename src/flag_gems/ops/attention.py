@@ -14,6 +14,7 @@
 
 import logging
 import math
+import os
 from functools import partial
 
 import torch
@@ -25,11 +26,136 @@ from flag_gems import runtime
 from flag_gems.config import use_c_extension
 from flag_gems.ops.flash_api import mha_fwd, mha_varlan_fwd, mha_varlan_fwd_opt
 from flag_gems.ops.flash_kernel import keep
+from flag_gems.ops.linear import _aligned_dot, _aligned_pairs
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
+from flag_gems.utils.exp2_rounding import exp2_thresholds, round_exp2_bf16
 from flag_gems.utils.shape_utils import broadcasted_stride
 
 logger = logging.getLogger(__name__)
+_SM90_ATTN = tl.constexpr(
+    runtime.device.vendor_name == "hygon"
+    and os.environ.get("FLAGGEMS_HYGON_BF16_ATTN_SM90", "1") == "1"
+)
+_PRECISE_EXP = tl.constexpr(os.environ.get("FLAGGEMS_HYGON_ATTN_PRECISE_EXP") == "1")
+_FAST_PV = tl.constexpr(os.environ.get("FLAGGEMS_HYGON_ATTN_FAST_PV", "1") == "1")
+_FAST_QK = tl.constexpr(os.environ.get("FLAGGEMS_HYGON_ATTN_FAST_QK", "1") == "1")
+
+
+@triton.jit
+def _refine_mask_scores(
+    q_rows,
+    k_base,
+    q_stride,
+    k_stride,
+    k_seq_stride,
+    scores,
+    pending,
+    q_valid,
+    k_valid,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    D: tl.constexpr,
+    D_ACTUAL: tl.constexpr,
+):
+    cols = tl.arange(0, BN)
+    pending = pending & q_valid[:, None] & k_valid[None, :]
+    choice = tl.max(tl.where(pending, cols[None, :] + 1, 0), 1)
+    while tl.max(choice, 0) > 0:
+        live = choice > 0
+        index = tl.maximum(choice - 1, 0)
+        key_rows = k_base + index * k_seq_stride
+        result = tl.zeros((BM,), tl.float32)
+        for group in range(D // 16):
+            kk = group * 16 + tl.arange(0, 16)
+            valid = live[:, None] & (kk[None, :] < D_ACTUAL)
+            left = tl.load(q_rows[:, None] + kk[None, :] * q_stride, valid, 0).to(
+                tl.float32
+            )
+            right = tl.load(key_rows[:, None] + kk[None, :] * k_stride, valid, 0).to(
+                tl.float32
+            )
+            result = _aligned_pairs(left, right, result)
+        selected = live[:, None] & (cols[None, :] == index[:, None])
+        scores = tl.where(selected, result[:, None], scores)
+        pending &= ~selected
+        choice = tl.max(tl.where(pending, cols[None, :] + 1, 0), 1)
+    return scores
+
+
+@triton.jit
+def _masked_scores(
+    q,
+    k,
+    mask,
+    prev,
+    scale,
+    table,
+    q_rows,
+    k_base,
+    q_stride,
+    k_stride,
+    k_seq_stride,
+    q_valid,
+    k_valid,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    D: tl.constexpr,
+    D_ACTUAL: tl.constexpr,
+):
+    scores = tl.dot(q, k, allow_tf32=False)
+    bound = tl.dot(tl.abs(q), tl.abs(k), allow_tf32=False) * (D * 1.1920928955078125e-7)
+    upper = tl.where(
+        k_valid[None, :], tl.fma(scores + bound, scale, mask), -float("inf")
+    )
+    lower = tl.where(
+        k_valid[None, :], tl.fma(scores - bound, scale, mask), -float("inf")
+    )
+    max_candidates = (upper >= tl.maximum(prev, tl.max(lower, 1))[:, None]) & (
+        upper > -float("inf")
+    )
+    refined = _refine_mask_scores(
+        q_rows,
+        k_base,
+        q_stride,
+        k_stride,
+        k_seq_stride,
+        scores,
+        max_candidates,
+        q_valid,
+        k_valid,
+        BM,
+        BN,
+        D,
+        D_ACTUAL,
+    )
+    maximum = tl.maximum(
+        prev,
+        tl.max(
+            tl.where(max_candidates, tl.fma(refined, scale, mask), -float("inf")), 1
+        ),
+    )
+    center = tl.fma(scores, scale, mask) - maximum[:, None]
+    radius = bound * scale + (tl.abs(center) + 1.0) * 4.76837158203125e-7
+    low = center - radius
+    high = center + radius
+    p_low = round_exp2_bf16(low, tl.math.exp2(low), table)
+    p_high = round_exp2_bf16(high, tl.math.exp2(high), table)
+    return _refine_mask_scores(
+        q_rows,
+        k_base,
+        q_stride,
+        k_stride,
+        k_seq_stride,
+        refined,
+        (p_low != p_high) & ~max_candidates,
+        q_valid,
+        k_valid,
+        BM,
+        BN,
+        D,
+        D_ACTUAL,
+    )
 
 
 # Modified from Triton tutorial: https://triton-lang.org/main/getting-started/tutorials/06-fused-attention.html
@@ -59,6 +185,11 @@ def _attn_fwd_inner(
     HAS_ATTN_MASK: tl.constexpr,
     PRE_LOAD_V: tl.constexpr,
     HEAD_DIM_ACTUAL: tl.constexpr,
+    exp2_table,
+    q_rows,
+    k_base,
+    stride_q_headsize,
+    stride_k_headsize,
 ):
     # range of values handled by this stage
     if STAGE == 1:
@@ -70,6 +201,7 @@ def _attn_fwd_inner(
         lo, hi = 0, KV_CTX
 
     K_block_ptr += lo * stride_k_seqlen
+    k_base += lo * stride_k_seqlen
     V_block_ptr += lo * stride_v_seqlen
     if HAS_ATTN_MASK:
         mask_block_ptr += lo * stride_attn_mask_kv_seqlen
@@ -93,7 +225,24 @@ def _attn_fwd_inner(
                 V_block_ptr, mask=kv_load_mask[:, None] & hd_mask[None, :], other=0.0
             )
 
-        qk = tl.dot(query, key, allow_tf32=False)
+        if (
+            _SM90_ATTN
+            and not _FAST_QK
+            and HAS_ATTN_MASK
+            and STAGE == 3
+            and query.dtype == tl.bfloat16
+            and BLOCK_N >= 16
+        ):
+            qk = _aligned_dot(
+                query,
+                tl.trans(key),
+                tl.zeros((BLOCK_M, BLOCK_N), tl.float32),
+                BLOCK_M,
+                BLOCK_N,
+                HEAD_DIM,
+            )
+        else:
+            qk = tl.dot(query, key, allow_tf32=False)
         # incase not divisible.
         qk = tl.where(kv_load_mask[None, :], qk, -float("inf"))
         # qk = qk.to(tl.float32)
@@ -104,6 +253,34 @@ def _attn_fwd_inner(
                 mask=q_load_mask[:, None] & kv_load_mask[None, :],
                 other=0.0,
             )
+        if (
+            _SM90_ATTN
+            and _FAST_QK
+            and exp2_table is not None
+            and HAS_ATTN_MASK
+            and STAGE == 3
+            and query.dtype == tl.bfloat16
+        ):
+            qk = _masked_scores(
+                query,
+                key,
+                attn_mask,
+                m_i,
+                qk_scale * LOG2E,
+                exp2_table,
+                q_rows,
+                k_base,
+                stride_q_headsize,
+                stride_k_headsize,
+                stride_k_seqlen,
+                q_load_mask,
+                kv_load_mask,
+                BLOCK_M,
+                BLOCK_N,
+                HEAD_DIM,
+                HEAD_DIM_ACTUAL,
+            )
+            qk = tl.where(kv_load_mask[None, :], qk, -float("inf"))
 
         if STAGE == 2:
             mask = offs_m[:, None] >= (start_n + offs_n[None, :])
@@ -124,10 +301,28 @@ def _attn_fwd_inner(
             m_ij = tl.maximum(m_i, tl.max(qk, 1))
             qk = qk - m_ij[:, None]
 
-        p = tl.math.exp2(qk)
+        if (
+            _PRECISE_EXP
+            and _SM90_ATTN
+            and HAS_ATTN_MASK
+            and STAGE == 3
+            and query.dtype == tl.bfloat16
+        ):
+            p = tl.math.exp2(qk.to(tl.float64)).to(tl.float32)
+        else:
+            p = tl.math.exp2(qk)
         l_ij = tl.sum(p, 1)
         # -- update m_i and l_i
-        alpha = tl.math.exp2(m_i - m_ij)
+        if (
+            _PRECISE_EXP
+            and _SM90_ATTN
+            and HAS_ATTN_MASK
+            and STAGE == 3
+            and query.dtype == tl.bfloat16
+        ):
+            alpha = tl.math.exp2((m_i - m_ij).to(tl.float64)).to(tl.float32)
+        else:
+            alpha = tl.math.exp2(m_i - m_ij)
         l_i = l_i * alpha + l_ij
         # -- update output accumulator --
         acc = acc * alpha[:, None]
@@ -136,16 +331,29 @@ def _attn_fwd_inner(
             value = tl.load(
                 V_block_ptr, mask=kv_load_mask[:, None] & hd_mask[None, :], other=0.0
             )
-        if fp8_v:
+        if exp2_table is not None and query.dtype == tl.bfloat16:
+            p = round_exp2_bf16(qk, p, exp2_table)
+        elif fp8_v:
             p = p.to(tl.float8e5)
         else:
             p = p.to(query.dtype)
         p = p.to(value.dtype)
-        acc = tl.dot(p, value, acc, allow_tf32=False)
+        if (
+            _SM90_ATTN
+            and not _FAST_PV
+            and HAS_ATTN_MASK
+            and STAGE == 3
+            and query.dtype == tl.bfloat16
+            and BLOCK_N >= 16
+        ):
+            acc = _aligned_dot(p, tl.trans(value), acc, BLOCK_M, HEAD_DIM, BLOCK_N)
+        else:
+            acc = tl.dot(p, value, acc, allow_tf32=False)
         # update m_i and l_i
         m_i = m_ij
 
         K_block_ptr += BLOCK_N * stride_k_seqlen
+        k_base += BLOCK_N * stride_k_seqlen
         V_block_ptr += BLOCK_N * stride_v_seqlen
 
         if HAS_ATTN_MASK:
@@ -216,6 +424,7 @@ def _attn_fwd(
     STAGE: tl.constexpr,
     HAS_ATTN_MASK: tl.constexpr,
     PRE_LOAD_V: tl.constexpr,
+    exp2_table=None,
 ):
     tl.static_assert(BLOCK_N <= HEAD_DIM)
     start_m = tl.program_id(0)
@@ -323,6 +532,11 @@ def _attn_fwd(
             HAS_ATTN_MASK,
             PRE_LOAD_V,
             HEAD_DIM_ACTUAL,
+            exp2_table,
+            Q + q_offset + offs_m * stride_q_seqlen,
+            K + kv_offset,
+            stride_q_headsize,
+            stride_k_headsize,
         )
     # stage 2: on-band
     if STAGE & 2:
@@ -353,6 +567,11 @@ def _attn_fwd(
             HAS_ATTN_MASK,
             PRE_LOAD_V,
             HEAD_DIM_ACTUAL,
+            exp2_table,
+            Q + q_offset + offs_m * stride_q_seqlen,
+            K + kv_offset,
+            stride_q_headsize,
+            stride_k_headsize,
         )
     # epilogue
     m_i += tl.math.log2(l_i)
@@ -954,7 +1173,33 @@ def scaled_dot_product_attention_forward(
     )
 
     with torch_device_fn.device(query.device):
-        _attn_fwd[grid](
+        launch = _attn_fwd
+        launch_grid = grid
+        options = {}
+        if (
+            runtime.device.vendor_name == "hygon"
+            and os.environ.get("FLAGGEMS_HYGON_BF16_ATTN_SM90", "1") == "1"
+            and query.dtype == torch.bfloat16
+            and attn_mask is not None
+            and not is_causal
+            and HEAD_DIM_K >= 32
+            and isinstance(launch, triton.KernelInterface)
+        ):
+            while not isinstance(launch, triton.runtime.jit.JITFunction):
+                launch = launch.fn
+            options = dict(
+                BLOCK_M=64, BLOCK_N=32, PRE_LOAD_V=0, num_warps=4, num_stages=1
+            )
+            launch_grid = grid(options)
+        if (
+            runtime.device.vendor_name == "hygon"
+            and query.dtype == torch.bfloat16
+            and attn_mask is not None
+            and not is_causal
+            and os.environ.get("FLAGGEMS_HYGON_BF16_ATTN_SM90", "1") == "1"
+        ):
+            options["exp2_table"] = exp2_thresholds(query.device)
+        launch[launch_grid](
             query,
             key,
             value,
@@ -992,6 +1237,7 @@ def scaled_dot_product_attention_forward(
             HEAD_DIM_ACTUAL=HEAD_DIM_ACTUAL,  #
             STAGE=stage,  #
             HAS_ATTN_MASK=HAS_ATTN_MASK,  #
+            **options,
         )
     return o, M
 
