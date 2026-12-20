@@ -5,6 +5,57 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+# A partial last spatial tile followed by more batch tiles: every Welford lane that
+# the tail masks has then seen fewer samples than the tile index.
+TAIL_SHAPES = [(2049, 1, 9), (4096, 2, 2, 2, 3), (128, 3, 9, 9), (100, 64, 7, 7)]
+
+
+@pytest.mark.batch_norm_impl_index
+@pytest.mark.parametrize("shape", TAIL_SHAPES)
+def test__batch_norm_impl_index_spatial_tail(shape):
+    C = shape[1]
+    inp = torch.randn(size=shape, dtype=torch.float32, device=flag_gems.device)
+    weight = torch.randn(size=(C,), dtype=torch.float32, device=flag_gems.device)
+    bias = torch.randn(size=(C,), dtype=torch.float32, device=flag_gems.device)
+    running_mean = torch.zeros(size=(C,), dtype=torch.float32, device=flag_gems.device)
+    running_var = torch.ones(size=(C,), dtype=torch.float32, device=flag_gems.device)
+
+    ref_running_mean = utils.to_reference(running_mean, True)
+    ref_running_var = utils.to_reference(running_var, True)
+    (
+        ref_out,
+        ref_save_mean,
+        ref_save_var,
+        ref_reserve,
+        ref_impl_index,
+    ) = torch._batch_norm_impl_index(
+        utils.to_reference(inp, True),
+        utils.to_reference(weight, True),
+        utils.to_reference(bias, True),
+        ref_running_mean,
+        ref_running_var,
+        True,
+        0.1,
+        1e-5,
+        True,
+    )
+    (
+        res_out,
+        res_save_mean,
+        res_save_var,
+        res_reserve,
+        res_impl_index,
+    ) = flag_gems._batch_norm_impl_index(
+        inp, weight, bias, running_mean, running_var, True, 0.1, 1e-5, True
+    )
+
+    dtype = torch.float32
+    utils.gems_assert_close(res_out, ref_out, dtype)
+    utils.gems_assert_close(res_save_mean, ref_save_mean, dtype)
+    utils.gems_assert_close(res_save_var, ref_save_var, dtype)
+    utils.gems_assert_close(running_mean, ref_running_mean, dtype)
+    utils.gems_assert_close(running_var, ref_running_var, dtype)
+
 
 @pytest.mark.batch_norm_impl_index
 @pytest.mark.parametrize(
@@ -79,58 +130,6 @@ def test__batch_norm_impl_index(shape, dtype, affine):
         True,
     )
 
-    utils.gems_assert_close(res_out, ref_out, dtype)
-    utils.gems_assert_close(res_save_mean, ref_save_mean, dtype)
-    utils.gems_assert_close(res_save_var, ref_save_var, dtype)
-    utils.gems_assert_close(running_mean, ref_running_mean, dtype)
-    utils.gems_assert_close(running_var, ref_running_var, dtype)
-
-
-# A partial last spatial tile followed by more batch tiles: every Welford lane that
-# the tail masks has then seen fewer samples than the tile index.
-TAIL_SHAPES = [(2049, 1, 9), (4096, 2, 2, 2, 3), (128, 3, 9, 9), (100, 64, 7, 7)]
-
-
-@pytest.mark.batch_norm_impl_index
-@pytest.mark.parametrize("shape", TAIL_SHAPES)
-def test__batch_norm_impl_index_spatial_tail(shape):
-    C = shape[1]
-    inp = torch.randn(size=shape, dtype=torch.float32, device=flag_gems.device)
-    weight = torch.randn(size=(C,), dtype=torch.float32, device=flag_gems.device)
-    bias = torch.randn(size=(C,), dtype=torch.float32, device=flag_gems.device)
-    running_mean = torch.zeros(size=(C,), dtype=torch.float32, device=flag_gems.device)
-    running_var = torch.ones(size=(C,), dtype=torch.float32, device=flag_gems.device)
-
-    ref_running_mean = utils.to_reference(running_mean, True)
-    ref_running_var = utils.to_reference(running_var, True)
-    (
-        ref_out,
-        ref_save_mean,
-        ref_save_var,
-        ref_reserve,
-        ref_impl_index,
-    ) = torch._batch_norm_impl_index(
-        utils.to_reference(inp, True),
-        utils.to_reference(weight, True),
-        utils.to_reference(bias, True),
-        ref_running_mean,
-        ref_running_var,
-        True,
-        0.1,
-        1e-5,
-        True,
-    )
-    (
-        res_out,
-        res_save_mean,
-        res_save_var,
-        res_reserve,
-        res_impl_index,
-    ) = flag_gems._batch_norm_impl_index(
-        inp, weight, bias, running_mean, running_var, True, 0.1, 1e-5, True
-    )
-
-    dtype = torch.float32
     utils.gems_assert_close(res_out, ref_out, dtype)
     utils.gems_assert_close(res_save_mean, ref_save_mean, dtype)
     utils.gems_assert_close(res_save_var, ref_save_var, dtype)
