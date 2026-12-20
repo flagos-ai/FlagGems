@@ -564,7 +564,7 @@ def _normalize_dtype(inp, dtype):
 
 
 def sum(inp, *, dtype=None):
-    logger.debug("GEMS_ENFLAME SUM")
+    logger.debug("GEMS_ENFLAME_GCU400 SUM")
 
     inp, out_dtype = _normalize_dtype(inp, dtype)
     inp = inp.contiguous()
@@ -580,7 +580,7 @@ def sum(inp, *, dtype=None):
 
 
 def sum_out(inp, *, dtype=None, out):
-    logger.debug("GEMS_ENFLAME SUM_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SUM_OUT")
 
     inp, _ = _normalize_dtype(inp, dtype)
     inp = inp.contiguous()
@@ -674,7 +674,7 @@ def _sum_dim_global(inp, keepdim, dtype, out):
 
 
 def sum_dim(inp, dim=None, keepdim=False, *, dtype=None):
-    logger.debug("GEMS_ENFLAME SUM_DIM")
+    logger.debug("GEMS_ENFLAME_GCU400 SUM_DIM")
 
     inp, dtype = _normalize_dtype(inp, dtype)
     if inp.numel() == 0:
@@ -687,7 +687,7 @@ def sum_dim(inp, dim=None, keepdim=False, *, dtype=None):
 
 
 def sum_dim_out(inp, dim=None, keepdim=False, *, dtype=None, out):
-    logger.debug("GEMS_ENFLAME SUM_DIM_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SUM_DIM_OUT")
 
     inp, dtype = _normalize_dtype(inp, dtype)
     if inp.numel() == 0:

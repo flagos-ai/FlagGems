@@ -138,7 +138,18 @@ def _histdd_locate(
         for _ in range(MAX_EDGE_STEPS):
             mid = (lo + hi + 1) // 2
             mid_c = tl.minimum(mid, nbins)
-            edge = tl.load(row + mid_c, mask=valid, other=float("inf")).to(tl.float32)
+            # The probe is deliberately unmasked. `mid_c` is clamped to
+            # `nbins`, so `d * MAX_EDGES + mid_c` stays inside row `d` of the
+            # padded edge array even for a row that is out of range or NaN --
+            # the read can never leave the buffer. Masking it is also not
+            # merely redundant but harmful: at N >= 2 the gather mask would
+            # be the `valid` chain updated once per unrolled dimension, and
+            # gcu-compiler segfaults in make_gcuir on exactly that shape
+            # (a masked load whose mask is loop-carried across an unrolled
+            # loop), while the same kernel with a constant mask or no mask
+            # compiles. Lanes whose probe is garbage are dropped by `valid`
+            # at the call site.
+            edge = tl.load(row + mid_c).to(tl.float32)
             take = (edge <= coord) & (mid <= nbins)
             lo = tl.where(take, mid, lo)
             hi = tl.where(take, hi, mid - 1)
@@ -977,7 +988,7 @@ def _histogramdd_from_bin_cts_impl(
     self, bins, *, range=None, weight=None, density=False, out=None
 ):
     """Shared implementation for the base and ``.out`` ATen variants."""
-    logger.debug("GEMS_ENFLAME _HISTOGRAMDD_FROM_BIN_CTS")
+    logger.debug("GEMS_ENFLAME_GCU400 _HISTOGRAMDD_FROM_BIN_CTS")
 
     if self.ndim < 2:
         raise RuntimeError(

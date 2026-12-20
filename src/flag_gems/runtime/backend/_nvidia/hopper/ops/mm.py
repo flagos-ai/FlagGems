@@ -22,8 +22,8 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
-from flag_gems.ops.fill import fill_scalar_
 from flag_gems.ops.mm_streamk import streamk_mm
+from flag_gems.ops.zeros import zero_
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
@@ -2766,7 +2766,7 @@ def cluster_remote_mm(a, b, c, M, N, K):
 
 
 def mm(a, b):
-    logger.debug("GEMS_NVIDIA MM")
+    logger.debug("GEMS_NVIDIA_HOPPER MM")
     device = a.device
     # handle non-contiguous inputs if necessary
     if a.stride(0) > 1 and a.stride(1) > 1:
@@ -2783,7 +2783,7 @@ def mm(a, b):
     if M == 0 or N == 0:
         return c
     if K == 0:
-        return fill_scalar_(c, 0)
+        return zero_(c)
 
     # Optimize for N=1 case (matrix-vector multiplication)
     if N == 1:
@@ -2826,7 +2826,7 @@ def mm(a, b):
 
 
 def mm_out(a, b, *, out):
-    logger.debug("GEMS_NVIDIA MM_OUT")
+    logger.debug("GEMS_NVIDIA_HOPPER MM_OUT")
     # handle non-contiguous inputs if necessary
     if a.stride(0) > 1 and a.stride(1) > 1:
         a = a.contiguous()
@@ -2839,7 +2839,7 @@ def mm_out(a, b, *, out):
     if M == 0 or N == 0:
         return out
     if K == 0:
-        return fill_scalar_(out, 0)
+        return zero_(out)
 
     # Optimize for N=1 case (matrix-vector multiplication)
     if N == 1:

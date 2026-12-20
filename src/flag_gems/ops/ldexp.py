@@ -36,18 +36,90 @@ def _ldexp_fallback(x, exponent):
 
 
 _ldexp = getattr(tl_extra_shim, "ldexp", _ldexp_fallback)
+_clz = getattr(tl_extra_shim, "clz", None)
+
+
+@triton.jit
+def _clz24_shift(m0):
+    # Pure-Triton fallback when libdevice has no clz: number of left shifts
+    # that move the highest set bit of a 24-bit significand to bit 23.
+    # Matches clz(m0) - 8 for m0 in [1, 2**24 - 1]; m0 == 0 yields 31 and is
+    # clamped to 24 by the caller (clz(0) - 8 == 24).
+    v = m0
+    shift = m0 * 0
+    c = v < 0x100
+    v = tl.where(c, (v & 0xFF) << 16, v)
+    shift = tl.where(c, shift + 16, shift)
+    c = v < 0x10000
+    v = tl.where(c, (v & 0xFFFF) << 8, v)
+    shift = tl.where(c, shift + 8, shift)
+    c = v < 0x100000
+    v = tl.where(c, (v & 0xFFFFF) << 4, v)
+    shift = tl.where(c, shift + 4, shift)
+    c = v < 0x400000
+    v = tl.where(c, (v & 0x3FFFFF) << 2, v)
+    shift = tl.where(c, shift + 2, shift)
+    c = v < 0x800000
+    v = tl.where(c, (v & 0x7FFFFF) << 1, v)
+    shift = tl.where(c, shift + 1, shift)
+    return shift
 
 
 @triton.jit
 def _ldexp32(x, exponent):
+    # Exact power-of-two scaling of an fp32 value by an integer exponent.
+    # libdevice ldexp/exp2 is not exact on Iluvatar for negative or subnormal
+    # exponents (e.g. 2**-1 and 2**-127 * 2**128 come back 1-2 ULP low).
+    # Scale the 24-bit significand with integer exponent arithmetic and round
+    # once to nearest-even instead.
     bits = x.to(tl.int32, bitcast=True)
-    mantissa = bits & 0x7FFFFF
-    subnormal = ((bits & 0x7F800000) == 0) & (mantissa != 0)
+    sign = bits & (-2147483648)
+    abs_bits = bits & 0x7FFFFFFF
+    exp_field = (abs_bits >> 23) & 0xFF
+    mant_field = abs_bits & 0x7FFFFF
+    is_special = abs_bits >= 0x7F800000
+    is_zero = abs_bits == 0
     exponent = tl.maximum(tl.minimum(exponent, 4096), -4096)
-    normal_result = _ldexp(x, exponent)
-    subnormal_result = _ldexp(mantissa.to(tl.float32), exponent - 149)
-    subnormal_result = tl.where(bits < 0, -subnormal_result, subnormal_result)
-    return tl.where(subnormal, subnormal_result, normal_result)
+    normal = exp_field != 0
+    m0 = tl.where(normal, mant_field | 0x800000, mant_field)
+    base = tl.where(normal, exp_field - 150, -149)
+    # Normalize subnormal significands so bit 23 is set.
+    if _clz is not None:
+        shift_norm = _clz(m0) - 8
+    else:
+        shift_norm = _clz24_shift(m0)
+    shift_norm = tl.maximum(tl.minimum(shift_norm, 24), 0)
+    mant = m0 << shift_norm
+    ebase = base - shift_norm
+    scaled_exp = ebase + exponent
+    biased = scaled_exp + 150
+    frac = mant & 0x7FFFFF
+    biased_safe = tl.maximum(tl.minimum(biased, 255), 0)
+    bits_normal = sign | (biased_safe << 23) | frac
+    bits_ovf = sign | 0x7F800000
+    # Subnormal result: round mant / 2**shift to nearest-even in units of 2**-149.
+    shift_raw = -149 - scaled_exp
+    shift = tl.maximum(tl.minimum(shift_raw, 24), 1)
+    q = mant >> shift
+    rem = mant & ((1 << shift) - 1)
+    half = 1 << (shift - 1)
+    round_up = (rem > half) | ((rem == half) & ((q & 1) != 0))
+    sub_mant = q + round_up.to(tl.int32)
+    bits_sub = tl.where(shift_raw >= 25, sign, sign | sub_mant)
+    res_bits = tl.where(
+        is_special,
+        bits,
+        tl.where(
+            is_zero,
+            sign,
+            tl.where(
+                biased >= 255,
+                bits_ovf,
+                tl.where(biased >= 1, bits_normal, bits_sub),
+            ),
+        ),
+    )
+    return res_bits.to(tl.float32, bitcast=True)
 
 
 @pointwise_dynamic(is_tensor=[True, True], promotion_methods=[(0, 1, "INT_TO_FLOAT")])
@@ -55,7 +127,7 @@ def _ldexp32(x, exponent):
 def ldexp_func(x, y):
     if y.dtype.is_int() and x.dtype.is_floating():
         exponent = tl.maximum(tl.minimum(y, 2147483647), -2147483648).to(tl.int32)
-        return _ldexp(x.to(tl.float32), exponent)
+        return _ldexp32(x.to(tl.float32), exponent)
     xf = x.to(tl.float32)
     p = tl.exp2(y.to(tl.float32))
     prod = xf * p

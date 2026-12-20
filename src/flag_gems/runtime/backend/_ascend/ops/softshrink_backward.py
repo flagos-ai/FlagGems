@@ -52,6 +52,6 @@ def softshrink_backward_kernel(grad_output, self, lambd):
 
 
 def softshrink_backward(grad_output, self, lambd):
-    logger.debug("GEMS SOFTSHRINK_BACKWARD")
+    logger.debug("GEMS_ASCEND SOFTSHRINK_BACKWARD")
     grad_input = softshrink_backward_kernel(grad_output, self, lambd)
     return grad_input

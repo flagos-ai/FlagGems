@@ -19,8 +19,8 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
-from flag_gems.ops.fill import fill_scalar_
 from flag_gems.ops.mm_streamk import streamk_mm
+from flag_gems.ops.zeros import zero_
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
@@ -360,6 +360,12 @@ def _run_cluster_remote(
 
 
 def cluster_remote_mm_scenario(a, b, c, M, N, K):
+    # The TLE cluster/mesh path is a Hopper feature. Hygon reports capability
+    # 9.3 (so the numeric guard below would select it) and ships the TLE
+    # package, but its compiler cannot lower the mesh/cluster intrinsics
+    # ("Failed: at 25:19 ... mesh/cluster"), so keep it on the general kernel.
+    if runtime.device.vendor_name == "hygon":
+        return False
     capability = get_device_capability()
     return (
         HAS_TLE
@@ -601,7 +607,7 @@ def mm(a, b):
     c_dtype = get_higher_dtype(a.dtype, b.dtype)
     c = torch.empty((M, N), device=device, dtype=c_dtype)
     if K == 0:
-        return fill_scalar_(c, 0)
+        return zero_(c)
     # l2_cache_size = get_l2_cache_size()
     sm_count = get_sm_count()
     if streamk_scenario(a, b, M, N, K):
@@ -627,7 +633,7 @@ def mm_out(a, b, *, out):
     M, K = a.shape
     _, N = b.shape
     if K == 0:
-        return fill_scalar_(out, 0)
+        return zero_(out)
     # l2_cache_size = get_l2_cache_size()
     sm_count = get_sm_count()
     if streamk_scenario(a, b, M, N, K):
