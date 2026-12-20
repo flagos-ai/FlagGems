@@ -269,10 +269,18 @@ def test_backward_integral_promotion(pair, destination, layout):
         grad = grad[:1]
     aten = torch.ops.aten.softplus_backward
     if flag_gems.vendor_name == "ascend":
-        grad_ref = (
-            grad.cpu().to(torch.float32) if grad.is_floating_point() else grad.cpu()
-        )
-        x_ref = x.cpu().to(torch.float32) if x.is_floating_point() else x.cpu()
+        if (
+            destination is not None
+            and not torch.promote_types(grad_dtype, saved_dtype).is_floating_point
+        ):
+            # CPU softplus_backward has no Long kernel; mirror the accepted
+            # floating destination by computing the reference in float32.
+            grad_ref, x_ref = grad.cpu().to(torch.float32), x.cpu().to(torch.float32)
+        else:
+            grad_ref = (
+                grad.cpu().to(torch.float32) if grad.is_floating_point() else grad.cpu()
+            )
+            x_ref = x.cpu().to(torch.float32) if x.is_floating_point() else x.cpu()
     else:
         grad_ref, x_ref = grad, x
     if destination is None and (
