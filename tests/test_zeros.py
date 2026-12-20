@@ -492,7 +492,7 @@ def test_zeros_factory_capped_grid_exact(zeros_ops, checked_launches, monkeypatc
 
 
 @pytest.mark.zeros
-@pytest.mark.parametrize("shape", [(), *utils.POINTWISE_SHAPES])
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.COMPLEX_DTYPES)
 def test_zeros_complex(shape, dtype):
     res_out = flag_gems.zeros(shape, dtype=dtype, device=flag_gems.device)

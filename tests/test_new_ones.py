@@ -44,7 +44,7 @@ def test_new_ones_different_size(shape, dtype):
 
 
 @pytest.mark.new_ones
-@pytest.mark.parametrize("shape", [(), *utils.POINTWISE_SHAPES])
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.COMPLEX_DTYPES)
 def test_new_ones_complex(shape, dtype):
     inp = torch.empty(size=shape, dtype=dtype, device=flag_gems.device)

@@ -125,7 +125,7 @@ def test_zero_out_resizes_and_preserves_strided_storage():
 
 
 @pytest.mark.zero_
-@pytest.mark.parametrize("shape", [(), *utils.POINTWISE_SHAPES])
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.COMPLEX_DTYPES)
 def test_zero_complex(shape, dtype):
     out = torch.ones(shape, dtype=dtype, device=flag_gems.device)

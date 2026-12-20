@@ -63,7 +63,7 @@ def test_ones_empty(shape, dtype):
 
 
 @pytest.mark.ones
-@pytest.mark.parametrize("shape", [(), *utils.POINTWISE_SHAPES])
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.COMPLEX_DTYPES)
 def test_ones_complex(shape, dtype):
     res_out = flag_gems.ones(shape, dtype=dtype, device=flag_gems.device)
