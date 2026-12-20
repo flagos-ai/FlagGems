@@ -22,7 +22,13 @@ import triton  # noqa: E402
 import triton.language as tl  # noqa: E402
 
 from flag_gems import runtime  # noqa: E402
+from flag_gems.ops.linear import _aligned_dot  # noqa: E402
 from flag_gems.utils import libentry, tl_extra_shim  # noqa: E402
+from flag_gems.utils.exp2_rounding import sm90_exp2  # noqa: E402
+
+_FULL_BF16_REPLAY = tl.constexpr(
+    os.environ.get("FLAGGEMS_HYGON_FULL_FLASH_SM90") == "1"
+)
 
 
 @triton.jit
@@ -338,6 +344,7 @@ def softmax_rescale(
     softmax_scale_log2e: tl.constexpr,
     is_border: tl.constexpr,
     fused_exponent: tl.constexpr = False,
+    exp2_table=None,
 ):
     prev_max = row_max
     row_max = tl.maximum(row_max, tl.max(S, 1))
@@ -347,16 +354,36 @@ def softmax_rescale(
     else:
         cur_max = row_max
 
-    p_scale = tl.math.exp2((prev_max - cur_max) * softmax_scale_log2e)
-    row_sum *= p_scale
+    if exp2_table is not None:
+        p_scale = sm90_exp2((prev_max - cur_max) * softmax_scale_log2e, exp2_table)
+    else:
+        p_scale = tl.math.exp2((prev_max - cur_max) * softmax_scale_log2e)
+    if exp2_table is None:
+        row_sum *= p_scale
     O_acc *= p_scale[:, None]
 
     max_scaled = tl.where(row_max == float("-inf"), 0, row_max * softmax_scale_log2e)
-    if fused_exponent:
+    if exp2_table is not None:
+        P = sm90_exp2(tl.fma(S, softmax_scale_log2e, -max_scaled[:, None]), exp2_table)
+    elif fused_exponent:
         P = tl.math.exp2(tl.fma(S, softmax_scale_log2e, -max_scaled[:, None]))
     else:
         P = tl.math.exp2(S * softmax_scale_log2e - max_scaled[:, None])
-    row_sum = row_sum + tl.sum(P, 1)
+    if exp2_table is not None:
+        # SM90 WGMMA uses four lanes for a row. Each lane sums its
+        # adjacent pair in every eight-column fragment in register order.
+        BM: tl.constexpr = P.shape[0]
+        BN: tl.constexpr = P.shape[1]
+        lane = tl.arange(0, 4)
+        partial = tl.gather(P, tl.broadcast_to((2 * lane)[None, :], (BM, 4)), 1)
+        for index in tl.static_range(1, BN // 4):
+            columns = 2 * lane + (index // 2) * 8 + index % 2
+            partial += tl.gather(P, tl.broadcast_to(columns[None, :], (BM, 4)), 1)
+        pair = tl.sum(tl.reshape(partial, (BM, 2, 2)), 1)
+        block_sum = tl.sum(pair, 1)
+        row_sum = tl.fma(row_sum, p_scale, block_sum)
+    else:
+        row_sum = row_sum + tl.sum(P, 1)
     return O_acc, P, row_max, row_sum
 
 
@@ -527,6 +554,7 @@ def flash_fwd_kernel(
     num_warps: tl.constexpr,
     num_stages: tl.constexpr,
     MATCH_BF16_ROUNDING: tl.constexpr = False,
+    exp2_table=None,
 ):
     m_block = tl.program_id(0)
     bh = tl.program_id(1)
@@ -766,7 +794,16 @@ def flash_fwd_kernel(
                 V = tl.load(p_bv0 + off, mask=dmask[None, :], cache_modifier=".cg")
 
         col_idx = col_start + tl.arange(0, BLOCK_N)
-        if MATCH_BF16_ROUNDING:
+        if MATCH_BF16_ROUNDING and _FULL_BF16_REPLAY and BLOCK_N == 32:
+            S = _aligned_dot(
+                Q,
+                tl.trans(K),
+                tl.zeros((BLOCK_M, BLOCK_N), tl.float32),
+                BLOCK_M,
+                BLOCK_N,
+                BLOCK_K,
+            )
+        elif MATCH_BF16_ROUNDING:
             S = _refine_bf16_softmax_scores(
                 Q,
                 K,
@@ -817,6 +854,7 @@ def flash_fwd_kernel(
             softmax_scale_log2e=scale_softmax_log2,
             is_border=is_local,
             fused_exponent=MATCH_BF16_ROUNDING,
+            exp2_table=exp2_table,
         )
         P = P.to(v_ptr.type.element_ty)
 
@@ -868,7 +906,10 @@ def flash_fwd_kernel(
                 V = tl.load(p_bv0 + off, cache_modifier=".cg")
             else:
                 V = tl.load(p_bv0 + off, mask=dmask[None, :], cache_modifier=".cg")
-        acc_ = tl.dot(P, V, acc_)
+        if MATCH_BF16_ROUNDING and _FULL_BF16_REPLAY and BLOCK_N == 32:
+            acc_ = _aligned_dot(P, tl.trans(V), acc_, BLOCK_M, BLOCK_K, BLOCK_N)
+        else:
+            acc_ = tl.dot(P, V, acc_)
 
     # LSE
     # Note, rowsum = exp(-rowmax) * exp(lse), therefore rowmax + log(rowsum) cancels
@@ -878,7 +919,10 @@ def flash_fwd_kernel(
         float("inf"),
         rowmax_ * scale_softmax + tl.log(rowsum_),
     )
-    inv_sum = tl.where(rowsum_ == 0 | (rowsum_ != rowsum_), 1.0, 1.0 / rowsum_)
+    if exp2_table is not None:
+        inv_sum = tl.where((rowsum_ == 0) | (rowsum_ != rowsum_), 1.0, tl.div_rn(1.0, rowsum_))
+    else:
+        inv_sum = tl.where(rowsum_ == 0 | (rowsum_ != rowsum_), 1.0, 1.0 / rowsum_)
 
     if is_dropout:
         acc_ *= inv_sum[:, None] * rp_dropout

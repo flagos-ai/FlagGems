@@ -22,6 +22,7 @@ import triton
 import flag_gems
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.exp2_rounding import exp2_corrections
 from flag_gems.utils.random_utils import philox_backend_seed_offset
 
 from .flash_kernel import (
@@ -787,6 +788,10 @@ def mha_fwd(
                     num_warps=4,
                     num_stages=1,
                     MATCH_BF16_ROUNDING=True,
+                    exp2_table=exp2_corrections(q_device)
+                    if block_n == 32
+                    and os.environ.get("FLAGGEMS_HYGON_FULL_FLASH_SM90") == "1"
+                    else None,
                     enable_fp_fusion=False,
                 )
             num_sms = torch_device_fn.get_device_properties(

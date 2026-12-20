@@ -14,6 +14,7 @@
 
 import logging
 import math
+import os
 from typing import Optional, Sequence, Tuple
 
 import torch
@@ -480,6 +481,14 @@ def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
     rstd = torch.empty_like(mean)
 
     with torch_device_fn.device(input.device):
+        path = os.environ.get("FLAGGEMS_HYGON_RSQRT_TABLE")
+        if path:
+            from flag_gems.runtime.backend._hygon.ops.replay_layernorm import (
+                replay_layer_norm,
+            )
+
+            if replay_layer_norm(input, y, weight, bias, mean, rstd, N, eps, path):
+                return y, mean, rstd
         if N <= 128:
             TILE_N = triton.next_power_of_2(N)
             TILE_M = triton.cdiv(1024, TILE_N)
