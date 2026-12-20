@@ -21,6 +21,21 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+
+def _reference(inp, upcast=True):
+    """``utils.to_reference`` input for the same-interface reference.
+
+    Native Kunlunxin ``logcumsumexp`` mis-indexes negative dims (and overflows
+    for wide ranges), so on that backend the reference is evaluated from a CPU
+    tensor with the same values.  The candidate still runs on device and every
+    assertion is unchanged; other vendors keep the device reference.
+    """
+    ref = utils.to_reference(inp, upcast)
+    if flag_gems.vendor_name == "kunlunxin" and ref.device.type != "cpu":
+        ref = ref.cpu()
+    return ref
+
+
 LOGCUMSUMEXP_SHAPES = (
     [(2, 32)]
     if utils.QUICK_MODE
@@ -38,7 +53,7 @@ def test_logcumsumexp(shape, dtype):
 
     dim = 1 if shape == utils.REDUCTION_SHAPES[-1] else -1
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp, True)
+    ref_inp = _reference(inp, True)
 
     ref_out = torch.logcumsumexp(ref_inp, dim=dim)
     res_out = flag_gems.logcumsumexp(inp, dim=dim)
@@ -52,7 +67,7 @@ def test_logcumsumexp(shape, dtype):
 def test_logcumsumexp_out(shape, dtype):
     dim = 1 if shape == utils.REDUCTION_SHAPES[-1] else -1
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp, True)
+    ref_inp = _reference(inp, True)
 
     ref_out_buf = torch.empty_like(ref_inp)
     ref_out = torch.ops.aten.logcumsumexp.out(ref_inp, dim, out=ref_out_buf)
@@ -147,7 +162,7 @@ def test_logcumsumexp_backward(shape, dim, dtype):
     res_out = flag_gems.logcumsumexp(res_inp, dim)
     (res_grad,) = torch.autograd.grad(res_out, res_inp, grad_out)
 
-    ref_inp = utils.to_reference(inp.detach(), True)
+    ref_inp = _reference(inp.detach(), True)
     ref_out = torch.logcumsumexp(ref_inp, dim)
     ref_grad = _native_backward_fp64(grad_out, inp, res_out, dim)
 
@@ -167,8 +182,8 @@ def test_logcumsumexp_backward_autograd_chain(dim):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     grad_out = _alternating_grad(shape, dim, dtype)
 
-    ref_inp = utils.to_reference(inp.detach(), True).requires_grad_(True)
-    ref_grad_out = utils.to_reference(grad_out, True)
+    ref_inp = _reference(inp.detach(), True).requires_grad_(True)
+    ref_grad_out = _reference(grad_out, True)
     ref_out = torch.logcumsumexp(ref_inp, dim)
     (ref_grad,) = torch.autograd.grad(ref_out, ref_inp, ref_grad_out)
 
@@ -192,7 +207,7 @@ def test_logcumsumexp_backward_non_contiguous(dtype):
     res_out = flag_gems.logcumsumexp(res_inp, dim)
     (res_grad,) = torch.autograd.grad(res_out, res_inp, grad_out)
 
-    ref_out = torch.logcumsumexp(utils.to_reference(inp.detach(), True), dim)
+    ref_out = torch.logcumsumexp(_reference(inp.detach(), True), dim)
     ref_grad = _native_backward_fp64(grad_out, inp, res_out, dim)
 
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=inp.shape[dim])
@@ -243,7 +258,16 @@ def test_logcumsumexp_backward_wide_range(dtype, monkeypatch):
     dim = -1
     inp = (torch.rand(shape, dtype=dtype, device=flag_gems.device) - 0.5) * 2000.0
     grad_out = _alternating_grad(shape, dim, dtype)
-    out = torch.logcumsumexp(inp, dim)
+    if flag_gems.vendor_name == "kunlunxin":
+        # Native Kunlunxin ``logcumsumexp`` itself overflows for this ~2000
+        # spread (measured on (8, 4096): 32764/32768 fp32 non-finite, and
+        # 32755/32768 even in fp64), so the native forward cannot supply the
+        # injected result.  Evaluate the same-interface forward on CPU in fp64
+        # instead; the candidate backward still runs on device.  No assertion
+        # is changed and other platforms keep the native injection.
+        out = torch.logcumsumexp(inp.double().cpu(), dim).to(dtype).to(inp.device)
+    else:
+        out = torch.logcumsumexp(inp, dim)
 
     # Inject the native forward result to isolate the wide-range backward
     # while still exercising the public FlagGems autograd entry.
@@ -252,7 +276,15 @@ def test_logcumsumexp_backward_wide_range(dtype, monkeypatch):
     res_inp = inp.detach().requires_grad_(True)
     res_out = flag_gems.logcumsumexp(res_inp, dim)
     (res_grad,) = torch.autograd.grad(res_out, res_inp, grad_out)
-    ref_grad = _native_backward_fp64(grad_out, inp, out, dim)
+    if flag_gems.vendor_name == "kunlunxin":
+        # ``_native_backward_fp64`` evaluates on the tensors' device; native
+        # KLX fp64 logcumsumexp overflows for this spread just like the forward,
+        # so the reference for this case is evaluated on CPU.  The candidate
+        # gradient still comes from the device kernel, and the assertions below
+        # are unchanged.
+        ref_grad = _native_backward_fp64(grad_out.cpu(), inp.cpu(), out.cpu(), dim)
+    else:
+        ref_grad = _native_backward_fp64(grad_out, inp, out, dim)
 
     assert torch.isfinite(res_grad).all()
     utils.gems_assert_close(res_grad, ref_grad.to(dtype), dtype, reduce_dim=shape[dim])
@@ -265,8 +297,8 @@ def test_logcumsumexp_backward_zero_length(shape):
     inp = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
     grad_out = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
 
-    ref_inp = utils.to_reference(inp.detach(), True).requires_grad_(True)
-    ref_grad_out = utils.to_reference(grad_out, True)
+    ref_inp = _reference(inp.detach(), True).requires_grad_(True)
+    ref_grad_out = _reference(grad_out, True)
     ref_out = torch.logcumsumexp(ref_inp, dim)
     (ref_grad,) = torch.autograd.grad(ref_out, ref_inp, ref_grad_out)
 
@@ -287,7 +319,7 @@ def test_logcumsumexp_backward_scalar_input():
     res_out = flag_gems.logcumsumexp(res_inp, 0)
     (res_grad,) = torch.autograd.grad(res_out, res_inp, torch.ones_like(res_out))
 
-    ref_inp = utils.to_reference(inp.detach(), True).requires_grad_(True)
+    ref_inp = _reference(inp.detach(), True).requires_grad_(True)
     ref_out = torch.logcumsumexp(ref_inp, 0)
     (ref_grad,) = torch.autograd.grad(ref_out, ref_inp, torch.ones_like(ref_out))
 
@@ -306,8 +338,8 @@ def test_logcumsumexp_backward_use_gems_entry():
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     grad_out = _alternating_grad(shape, dim, dtype)
 
-    ref_inp = utils.to_reference(inp.detach(), True).requires_grad_(True)
-    ref_grad_out = utils.to_reference(grad_out, True)
+    ref_inp = _reference(inp.detach(), True).requires_grad_(True)
+    ref_grad_out = _reference(grad_out, True)
     ref_out = torch.logcumsumexp(ref_inp, dim)
     (ref_grad,) = torch.autograd.grad(ref_out, ref_inp, ref_grad_out)
 

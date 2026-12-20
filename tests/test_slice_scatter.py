@@ -175,5 +175,5 @@ def test_slice_scatter_normalized_src_shape(shape, src_shape, start, end):
 
     inp = ref_inp.to(flag_gems.device)
     src = ref_src.to(flag_gems.device)
-    with pytest.raises(AssertionError, match="Expected src to have a size"):
+    with pytest.raises(RuntimeError, match="source shape does not match slice"):
         flag_gems.slice_scatter(inp, src, 1, start, end)

@@ -275,26 +275,30 @@ def _int_mm_outer_kernel(
 ):
     pid = tl.program_id(0)
     grid_n = tl.cdiv(N, BLOCK_N)
-    row = (pid // grid_n).to(tl.int64)
-    cols = ((pid % grid_n) * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
-    col_mask = cols < N
+    num_tiles = M * grid_n
+    num_programs = tl.num_programs(0)
 
-    acc = tl.zeros((BLOCK_N,), dtype=tl.int32)
-    for k in range(0, K):
-        k64 = k.to(tl.int64)
-        a = tl.load(a_ptr + row * stride_am + k64 * stride_ak).to(tl.int32)
-        b = tl.load(
-            b_ptr + k64 * stride_bk + cols * stride_bn,
+    for tile in range(pid, num_tiles, num_programs):
+        row = (tile // grid_n).to(tl.int64)
+        cols = ((tile % grid_n) * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
+        col_mask = cols < N
+
+        acc = tl.zeros((BLOCK_N,), dtype=tl.int32)
+        for k in range(0, K):
+            k64 = k.to(tl.int64)
+            a = tl.load(a_ptr + row * stride_am + k64 * stride_ak).to(tl.int32)
+            b = tl.load(
+                b_ptr + k64 * stride_bk + cols * stride_bn,
+                mask=col_mask,
+                other=0,
+            ).to(tl.int32)
+            acc += a * b
+
+        tl.store(
+            out_ptr + row * stride_om + cols * stride_on,
+            acc,
             mask=col_mask,
-            other=0,
-        ).to(tl.int32)
-        acc += a * b
-
-    tl.store(
-        out_ptr + row * stride_om + cols * stride_on,
-        acc,
-        mask=col_mask,
-    )
+        )
 
 
 @libentry()
@@ -447,7 +451,8 @@ def _launch_dot_i64(self, mat2, out, M, N, K):
 
 
 def _launch_outer(self, mat2, out, M, N, K):
-    _int_mm_outer_kernel[(M * triton.cdiv(N, 64),)](
+    grid = min(M * triton.cdiv(N, 64), _GRID_LIMIT)
+    _int_mm_outer_kernel[(grid,)](
         self,
         mat2,
         out,
@@ -505,7 +510,8 @@ def _int_mm_impl(self, mat2, out=None):
             _zero_output(kernel_out, M * N)
         else:
             kernel_self, kernel_mat2 = _prepare_inputs(self, mat2)
-            if K > _MAX_DOT_K_WITHOUT_INT32_OVERFLOW:
+            # GCU 2D masked dot loads misread when N == 1 and K == 1; use the outer-product kernel.
+            if K > _MAX_DOT_K_WITHOUT_INT32_OVERFLOW or (N == 1 and K == 1):
                 _launch_outer(kernel_self, kernel_mat2, kernel_out, M, N, K)
             else:
                 _launch_dot(kernel_self, kernel_mat2, kernel_out, M, N, K)
@@ -515,7 +521,7 @@ def _int_mm_impl(self, mat2, out=None):
 
 
 def int_mm(self, mat2):
-    logger.debug("GEMS_ENFLAME INT_MM")
+    logger.debug("GEMS_ENFLAME_GCU400 INT_MM")
     return _int_mm_impl(self, mat2)
 
 
@@ -523,7 +529,7 @@ def int_mm_out(self, mat2, *, out):
     # Each entry point announces itself: tests/test_int_mm.py::test_int_mm_out_gems_route
     # asserts that the out variant logs "...INT_MM_OUT" (the tag used to be
     # emitted by int_mm, so the out entry point looked unrouted).
-    logger.debug("GEMS_ENFLAME INT_MM_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 INT_MM_OUT")
     return _int_mm_impl(self, mat2, out=out)
 
 
