@@ -147,3 +147,29 @@ def test_batch_norm_gather_stats_running_stats(num_segments):
         utils.gems_assert_close(res_val, ref_val, torch.float32)
     utils.gems_assert_close(running_mean, ref_running_mean, torch.float32)
     utils.gems_assert_close(running_var, ref_running_var, torch.float32)
+
+
+@pytest.mark.batch_norm_gather_stats
+def test_batch_norm_gather_stats_running_stats_large_count():
+    # 64 segments of 2 ** 25 samples: the total does not fit in int32.
+    num_segments, count, C = 64, 2**25, 3
+    input_t = torch.randn((16, C, 32), dtype=torch.float32, device=flag_gems.device)
+    mean = torch.randn(num_segments, C, dtype=torch.float32, device=flag_gems.device)
+    invstd = (
+        torch.rand(num_segments, C, dtype=torch.float32, device=flag_gems.device) + 0.1
+    )
+    running_mean = torch.zeros(C, dtype=torch.float32, device=flag_gems.device)
+    running_var = torch.ones(C, dtype=torch.float32, device=flag_gems.device)
+
+    ref_out = _combined_stats(mean.double().cpu(), invstd.double().cpu(), 1e-5)
+    n = count * num_segments
+    ref_running_var = (1.0 / (ref_out[1] ** 2) - 1e-5) * n / (n - 1)
+
+    res_out = flag_gems.batch_norm_gather_stats(
+        input_t, mean, invstd, running_mean, running_var, 1.0, 1e-5, count
+    )
+
+    for ref_val, res_val in zip(ref_out, res_out):
+        utils.gems_assert_close(res_val, ref_val, torch.float32)
+    utils.gems_assert_close(running_mean, ref_out[0], torch.float32)
+    utils.gems_assert_close(running_var, ref_running_var, torch.float32)

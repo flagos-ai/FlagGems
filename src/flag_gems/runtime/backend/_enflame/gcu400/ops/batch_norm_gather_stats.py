@@ -93,7 +93,8 @@ def batch_norm_gather_stats_kernel(
 
         old_rv = tl.load(running_var_ptr + c).to(tl.float32)
         # invstd keeps the population variance; the running variance is unbiased.
-        n = count * num_segments
+        # The product is widened to float32: 64 ranks of 2 ** 25 samples do not fit in int32.
+        n = count * 1.0 * num_segments
         new_rv = (1.0 - momentum) * old_rv + momentum * global_var * n / (n - 1)
         tl.store(running_var_ptr + c, new_rv)
 
@@ -157,7 +158,8 @@ def batch_norm_gather_stats_tiled_kernel(
 
         old_rv = tl.load(running_var_ptr + c_off, mask=c_mask, other=0.0).to(tl.float32)
         # invstd keeps the population variance; the running variance is unbiased.
-        n = count * num_segments
+        # The product is widened to float32: 64 ranks of 2 ** 25 samples do not fit in int32.
+        n = count * 1.0 * num_segments
         new_rv = (1.0 - momentum) * old_rv + momentum * global_var * n / (n - 1)
         tl.store(running_var_ptr + c_off, new_rv, mask=c_mask)
 
