@@ -34,12 +34,22 @@ def test_special_expit(shape, dtype):
     utils.gems_assert_close(res_out, ref_out, dtype)
 
 
+def _gradient_from_output(grad, out):
+    # The gradient ATen computes from this very output, in float32.
+    return torch.ops.aten.sigmoid_backward(grad.float(), out.float()).to(out.dtype)
+
+
 @pytest.mark.special_expit
 @pytest.mark.parametrize("shape", cases.GRADIENT_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_special_expit_input_gradient(shape, dtype):
     cases.input_gradient(
-        flag_gems.special_expit, torch.special.expit, "special_expit", dtype, shape
+        flag_gems.special_expit,
+        torch.special.expit,
+        "special_expit",
+        dtype,
+        shape,
+        backward=_gradient_from_output,
     )
 
 

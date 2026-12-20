@@ -31,16 +31,22 @@ def _input(shape, dtype):
     return x.t() if x.ndim == 2 else x
 
 
-def input_gradient(op, reference, name, dtype, shape):
-    """`op` has the gradient of `reference`, called directly and through the dispatcher."""
+def input_gradient(op, reference, name, dtype, shape, backward=None):
+    """`op` has the gradient of `reference`, called directly and through the dispatcher.
+
+    `backward(grad, out)`, if given, is the gradient of `reference` from its output.
+    """
     x = _input(shape, dtype).requires_grad_()
     ref_x = utils.to_reference(x.detach()).requires_grad_()
     grad = torch.randn_like(x, memory_format=torch.contiguous_format)
 
     out = op(x)
     ref_out = reference(ref_x)
+    if backward is None:
+        (ref_dx,) = torch.autograd.grad(ref_out, ref_x, utils.to_reference(grad))
+    else:
+        ref_dx = backward(utils.to_reference(grad), utils.to_reference(out.detach()))
     (dx,) = torch.autograd.grad(out, x, grad)
-    (ref_dx,) = torch.autograd.grad(ref_out, ref_x, utils.to_reference(grad))
     utils.gems_assert_close(out, ref_out, dtype)
     utils.gems_assert_close(dx, ref_dx, dtype)
 
