@@ -75,3 +75,14 @@ def test_bernoulli(shape, dtype):
     expected_mean = inp.float().mean().item()
     actual_mean = res_out.float().mean().item()
     assert abs(actual_mean - expected_mean) < 0.1
+
+
+@pytest.mark.bernoulli_
+def test_bernoulli__strided_self_keeps_gaps():
+    buf = torch.full((8, 16), -777.0, dtype=torch.float32, device=flag_gems.device)
+    view = buf[:, ::2]
+
+    flag_gems.bernoulli_(view, 0.5)
+
+    assert ((view == 0) | (view == 1)).all()
+    assert (buf[:, 1::2] == -777.0).all()
