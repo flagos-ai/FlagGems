@@ -340,6 +340,7 @@ from .less_equal_scalar_ import less_equal_scalar_
 from .less_scalar_ import less_scalar_
 from .lgamma_ import lgamma, lgamma_, lgamma_backward
 from .linalg_cholesky import linalg_cholesky
+from .linalg_cond import linalg_cond, linalg_cond_p_str
 from .linalg_cross import linalg_cross, linalg_cross_out
 from .linalg_det import linalg_det, linalg_det_out
 from .linalg_lstsq import linalg_lstsq
@@ -924,6 +925,8 @@ __all__ = [
     "lgamma_",
     "lgamma_backward",
     "linalg_cholesky",
+    "linalg_cond",
+    "linalg_cond_p_str",
     "linalg_cross",
     "linalg_cross_out",
     "linalg_det",
