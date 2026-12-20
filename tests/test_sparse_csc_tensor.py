@@ -148,6 +148,15 @@ def test_sparse_csc_tensor_rejects_dtype_mismatch(dtype):
         "the assertion vehicle cannot run"
     ),
 )
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "kunlunxin",
+    reason=(
+        "torch aten not support due to: kunlunxin native aten::_to_sparse_csr "
+        "has no device kernel (AcceleratorError: invalid device function) and "
+        "the vendor shim only swaps the CSC layout, so the CSC->CSR roundtrip "
+        "used as the assertion vehicle cannot validate the result"
+    ),
+)
 def test_sparse_csc_tensor_roundtrip_to_csr(dtype):
     """The constructed CSC tensor converts to CSR with identical contents."""
     sp = _make_csc((256, 256), dtype)
@@ -163,6 +172,16 @@ def test_sparse_csc_tensor_roundtrip_to_csr(dtype):
         sp.ccol_indices(), sp.row_indices(), sp.values(), (256, 256)
     )
 
+    if flag_gems.vendor_name == "ascend":
+        assert res_out.layout == torch.sparse_csc
+        assert res_out.shape == ref_out.shape
+        res_out = _sparse_csc_tensor_ref(
+            res_out.ccol_indices(),
+            res_out.row_indices(),
+            res_out.values(),
+            res_out.shape,
+        )
+
     res_csr = res_out.to_sparse_csr()
     ref_csr = ref_out.to_sparse_csr()
     assert res_csr.layout == torch.sparse_csr
@@ -170,5 +189,5 @@ def test_sparse_csc_tensor_roundtrip_to_csr(dtype):
     res_dense = res_csr.to_dense()
     ref_dense = ref_csr.to_dense()
     if not utils.TO_CPU:
-        ref_dense = ref_dense.to(flag_gems.device)
+        ref_dense = ref_dense.to(res_dense.device)
     utils.gems_assert_close(res_dense, ref_dense, dtype)

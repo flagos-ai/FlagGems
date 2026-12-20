@@ -36,7 +36,7 @@ def not_equal(A, B):
             B = B.to(A.device)
         else:
             A = A.to(B.device)
-    logger.debug("GEMS_ENFLAME NOT_EQUAL")
+    logger.debug("GEMS_ENFLAME_GCU400 NOT_EQUAL")
     return not_equal_func(A, B)
 
 
@@ -47,5 +47,5 @@ def not_equal_func_scalar(x, y):
 
 
 def not_equal_scalar(A, B):
-    logger.debug("GEMS_ENFLAME NOT_EQUAL_SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU400 NOT_EQUAL_SCALAR")
     return not_equal_func_scalar(A, B)

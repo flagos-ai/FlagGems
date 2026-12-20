@@ -44,6 +44,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
+
 logger = logging.getLogger(__name__)
 
 
@@ -219,6 +221,10 @@ _MAX_GRID_X = 65535
 _CHUNK_ELEMS = 134217728  # 2**27
 _BLOCK_MAX = 131072
 _BLOCK_MAX_HUGE = 262144
+if runtime.device.vendor_name == "metax":
+    # Bound the per-thread live values to the C550's 4 KiB/thread budget.
+    _BLOCK_MAX = 16384
+    _BLOCK_MAX_HUGE = 16384
 _MAXD = 8
 
 
@@ -238,6 +244,8 @@ def _pick_block(n):
 
 
 def _pick_warps(block, nblocks):
+    if runtime.device.vendor_name == "metax":
+        return 8
     if block <= 16384:
         return 2
     if block <= 32768:

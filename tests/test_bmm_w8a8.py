@@ -7,9 +7,11 @@ import pytest
 import torch
 
 import flag_gems
-from benchmark.test_bmm_w8a8 import make_channel_int8_bmm_inputs
+from benchmark.test_bmm_w8a8 import make_channel_int8_bmm_inputs, uses_channel_fp8_bmm
 
-from .accuracy_utils import gems_assert_close, gems_assert_equal
+from .accuracy_utils import gems_assert_close, gems_assert_equal, to_reference
+
+INPUT_DTYPE = torch.float8_e4m3fn if uses_channel_fp8_bmm() else torch.int8
 
 CONTRACT_SHAPES = [
     (1, 1, 1, 1),
@@ -54,9 +56,12 @@ requires_channel_int8_bmm = pytest.mark.skipif(
 def test_channel_int8_bmm(shape, dtype, scale_rank, use_out):
     batch, rows, columns = shape[:3]
     activation, weight, activation_scale, weight_scale = make_channel_int8_bmm_inputs(
-        shape, flag_gems.device
+        shape, flag_gems.device, INPUT_DTYPE
     )
-    reference = torch.bmm(activation.cpu().long(), weight.cpu().long()).float()
+    ref_dtype = torch.float32 if INPUT_DTYPE.is_floating_point else torch.long
+    reference = torch.bmm(
+        activation.cpu().to(ref_dtype), weight.cpu().to(ref_dtype)
+    ).float()
     reference *= activation_scale.cpu()[:, :, None]
     reference *= weight_scale.cpu()[:, None, :]
     activation_scale = (
@@ -71,7 +76,12 @@ def test_channel_int8_bmm(shape, dtype, scale_rank, use_out):
     actual = flag_gems.bmm_w8a8(
         activation, weight, activation_scale, weight_scale, out_dtype=dtype, out=output
     )
-    gems_assert_close(actual.cpu(), reference.to(dtype), dtype, atol=0)
+    if INPUT_DTYPE.is_floating_point:
+        if use_out:
+            assert actual is output
+        gems_assert_close(actual.cpu(), reference.to(dtype), dtype, reduce_dim=shape[3])
+    else:
+        gems_assert_close(actual.cpu(), reference.to(dtype), dtype, atol=0)
 
 
 @pytest.mark.parametrize("use_out", [False, True])
@@ -83,10 +93,10 @@ def test_channel_int8_bmm(shape, dtype, scale_rank, use_out):
 def test_channel_int8_bmm_empty(shape, use_out):
     batch, rows, columns, reduction = shape
     activation = torch.empty(
-        shape[:2] + (reduction,), device=flag_gems.device, dtype=torch.int8
+        shape[:2] + (reduction,), device=flag_gems.device, dtype=INPUT_DTYPE
     )
     weight = torch.empty(
-        (batch, columns, reduction), device=activation.device, dtype=torch.int8
+        (batch, columns, reduction), device=activation.device, dtype=INPUT_DTYPE
     ).transpose(1, 2)
     activation_scale = torch.ones((batch, rows), device=activation.device)
     weight_scale = torch.ones((batch, columns), device=activation.device)
@@ -135,8 +145,14 @@ def test_bmm_w8a8(out_dtype, shape, transpose):
     sa = (torch.rand(batch, m * 2, device=device) * 0.005)[:, ::2]
     sb = (torch.rand(batch, n * 2, device=device) * 0.005)[:, ::2]
     out = torch.empty(batch, n, m, device=device, dtype=out_dtype).transpose(1, 2)
-    expected = (torch.bmm(a.double(), b.double()) * sa[:, :, None] * sb[:, None, :]).to(
-        out_dtype
+    expected = (
+        (
+            torch.bmm(a.cpu().double(), b.cpu().double())
+            * sa.cpu()[:, :, None]
+            * sb.cpu()[:, None, :]
+        )
+        .to(out_dtype)
+        .to(flag_gems.device)
     )
     actual = flag_gems.bmm_w8a8(
         a, b, sa[:, :, None], sb[:, None, :], out_dtype=out_dtype, out=out
@@ -172,8 +188,14 @@ def test_bmm_w8a8_aligned(shape):
     sa = torch.rand(batch, m, device=flag_gems.device) * 0.001
     sb = torch.rand(batch, n, device=flag_gems.device) * 0.001
     expected = (
-        torch.bmm(a.double(), b.double()) * sa[:, :, None] * sb[:, None, :]
-    ).bfloat16()
+        (
+            torch.bmm(a.cpu().double(), b.cpu().double())
+            * sa.cpu()[:, :, None]
+            * sb.cpu()[:, None, :]
+        )
+        .bfloat16()
+        .to(flag_gems.device)
+    )
     actual = flag_gems.bmm_w8a8(a, b, sa, sb)
     torch.testing.assert_close(actual, expected, atol=1e-5, rtol=0.01)
 
@@ -207,8 +229,14 @@ def test_bmm_w8a8_graph_replay():
         graph.replay()
         torch.cuda.synchronize()
         expected = (
-            torch.bmm(a.double(), b.double()) * sa[:, :, None] * sb[:, None, :]
-        ).bfloat16()
+            (
+                torch.bmm(a.cpu().double(), b.cpu().double())
+                * sa.cpu()[:, :, None]
+                * sb.cpu()[:, None, :]
+            )
+            .bfloat16()
+            .to(flag_gems.device)
+        )
         torch.testing.assert_close(out, expected, atol=1e-5, rtol=0.01)
 
 
@@ -284,25 +312,33 @@ EINSUM_SHAPES = [
 @pytest.mark.bmm_w8a8
 @requires_channel_int8_bmm
 @pytest.mark.parametrize("shape", EINSUM_SHAPES)
-def test_bmm_w8a8_einsum_shapes(shape, monkeypatch):
+def test_bmm_w8a8_einsum_shapes(shape):
     torch.manual_seed(20261027)
-    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
-    b, h, d, r = shape
-    device = flag_gems.device
-    # bhr,hdr->bhd becomes (h,b,r) @ (h,r,d), followed by a view transpose.
-    x = (torch.randn(b, h, r, device=device) * 3).to(torch.int8)
-    y = (torch.randn(h, d, r, device=device) * 3).to(torch.int8)
-    xs = torch.rand(b, h, device=device) * 0.01
-    ys = torch.rand(h, d, device=device) * 0.01
-    expected = (
-        torch.einsum("bhr,hdr->bhd", x.float(), y.float())
-        * xs[:, :, None]
-        * ys[None, :, :]
-    ).bfloat16()
-    actual = flag_gems.bmm_w8a8(
-        x.permute(1, 0, 2), y.transpose(1, 2), xs.transpose(0, 1), ys
-    ).transpose(0, 1)
+    # cuBLASModule exposes allow_tf32 as a property that rejects delattr in pytest monkeypatch undo.
+    prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        b, h, d, r = shape
+        device = flag_gems.device
+        # bhr,hdr->bhd becomes (h,b,r) @ (h,r,d), followed by a view transpose.
+        x = (torch.randn(b, h, r, device=device) * 3).to(INPUT_DTYPE)
+        y = (torch.randn(h, d, r, device=device) * 3).to(INPUT_DTYPE)
+        xs = torch.rand(b, h, device=device) * 0.01
+        ys = torch.rand(h, d, device=device) * 0.01
+        expected = (
+            torch.einsum("bhr,hdr->bhd", x.float(), y.float())
+            * xs[:, :, None]
+            * ys[None, :, :]
+        ).bfloat16()
+        actual = flag_gems.bmm_w8a8(
+            x.permute(1, 0, 2), y.transpose(1, 2), xs.transpose(0, 1), ys
+        ).transpose(0, 1)
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_tf32
     assert actual.shape == (b, h, d)
+    if INPUT_DTYPE.is_floating_point:
+        gems_assert_close(actual, to_reference(expected), torch.bfloat16, reduce_dim=r)
+        return
     torch.testing.assert_close(actual, expected, atol=0.002, rtol=0.01)
 
 
@@ -346,9 +382,44 @@ def test_bmm_w8a8_einsum_graph_full_range(m):
         graph.replay()
         torch.cuda.synchronize()
         expected = (
-            torch.bmm(a.double(), b.double()) * sa[:, :, None] * sb[:, None, :]
-        ).bfloat16()
+            (
+                torch.bmm(a.cpu().double(), b.cpu().double())
+                * sa.cpu()[:, :, None]
+                * sb.cpu()[:, None, :]
+            )
+            .bfloat16()
+            .to(flag_gems.device)
+        )
         torch.testing.assert_close(out, expected, atol=1e-5, rtol=0.01)
+
+
+@pytest.mark.bmm_w8a8
+@pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="MThreads FP8 dispatch")
+def test_mthreads_bmm_w8a8_channel_dispatch():
+    if not flag_gems.bmm_w8a8_fp8.__module__.endswith("_mthreads.ops.bmm_w8a8_fp8"):
+        pytest.skip("MThreads FP8 BMM is unavailable on this device")
+    assert INPUT_DTYPE == torch.float8_e4m3fn
+    a, b, sa, sb = make_channel_int8_bmm_inputs(
+        (2, 33, 65, 129), flag_gems.device, INPUT_DTYPE
+    )
+    expected = flag_gems.bmm_w8a8_fp8(
+        a, b, sa.unsqueeze(-1), sb.unsqueeze(1), block_size=(1, 1, a.shape[-1])
+    )
+    actual = flag_gems.bmm_w8a8(a, b, sa, sb)
+    gems_assert_equal(actual.cpu(), expected.cpu())
+
+
+@pytest.mark.bmm_w8a8
+@pytest.mark.skipif(not uses_channel_fp8_bmm(), reason="Requires channel-wise FP8 BMM")
+@pytest.mark.parametrize("fp8_first", [True, False])
+def test_bmm_w8a8_rejects_mixed_fp8_int8(fp8_first):
+    a, b, sa, sb = make_channel_int8_bmm_inputs((1, 3, 16, 32), flag_gems.device)
+    if fp8_first:
+        a = a.float().to(torch.float8_e4m3fn)
+    else:
+        b = b.float().to(torch.float8_e4m3fn)
+    with pytest.raises(TypeError, match="FP8"):
+        flag_gems.bmm_w8a8(a, b, sa, sb)
 
 
 @pytest.mark.bmm_w8a8
@@ -390,10 +461,14 @@ def test_channel_int8_bmm_output_arguments(out_dtype, call_style):
             out=out,
         )
     expected = (
-        torch.bmm(activation.double(), weight.double())
-        * activation_scale[:, :, None]
-        * weight_scale[:, None, :]
-    ).to(out_dtype)
+        (
+            torch.bmm(activation.cpu().double(), weight.cpu().double())
+            * activation_scale.cpu()[:, :, None]
+            * weight_scale.cpu()[:, None, :]
+        )
+        .to(out_dtype)
+        .to(flag_gems.device)
+    )
     assert actual is out
     torch.testing.assert_close(
         actual, expected, atol=1e-5, rtol=0.002 if out_dtype == torch.float16 else 0.01
@@ -419,10 +494,14 @@ def test_channel_int8_bmm_keyword_config(out_dtype):
         config=(16, 32, 32, 4, 1, 1),
     )
     expected = (
-        torch.bmm(activation.double(), weight.double())
-        * activation_scale[:, :, None]
-        * weight_scale[:, None, :]
-    ).to(out_dtype)
+        (
+            torch.bmm(activation.cpu().double(), weight.cpu().double())
+            * activation_scale.cpu()[:, :, None]
+            * weight_scale.cpu()[:, None, :]
+        )
+        .to(out_dtype)
+        .to(flag_gems.device)
+    )
     assert actual is out
     torch.testing.assert_close(
         actual, expected, atol=1e-5, rtol=0.002 if out_dtype == torch.float16 else 0.01
