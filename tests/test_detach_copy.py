@@ -327,3 +327,70 @@ if _HAS_COMPLEX:
         assert res_out.is_contiguous() == ref_out.is_contiguous()
         assert res_out.stride() == ref_out.stride()
         assert not res_out.is_conj() and not res_out.is_neg()
+
+
+@pytest.mark.detach_copy
+def test_accuracy_detach_copy_log(caplog):
+    inp = torch.randn(32, dtype=torch.float32, device=flag_gems.device)
+    ref_out = torch.ops.aten.detach_copy(utils.to_reference(inp))
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.detach_copy)):
+        res_out = flag_gems.detach_copy(inp)
+    assert f"{utils.gems_log_prefix(flag_gems.detach_copy)} DETACH_COPY" in caplog.text
+    utils.gems_assert_equal(res_out, ref_out)
+    assert res_out.data_ptr() != inp.data_ptr()
+
+
+@pytest.mark.detach_copy
+@pytest.mark.parametrize(
+    "make_inp",
+    [
+        # Unaligned storage_offset + odd element count (byte-level tail path)
+        lambda: torch.randn(17, dtype=torch.float16, device=flag_gems.device)[1:],
+        # Row-contiguous sliced view
+        lambda: torch.randn(8, 13, dtype=torch.float32, device=flag_gems.device)[
+            ::2, :
+        ],
+        # Broadcasted zero-stride view
+        lambda: torch.randn(
+            4, 1, 7, dtype=torch.float32, device=flag_gems.device
+        ).expand(4, 5, 7),
+        # Non-unit stride along all dimensions
+        lambda: torch.randn(10, 12, dtype=torch.float32, device=flag_gems.device)[
+            ::2, ::3
+        ],
+        # High-rank (> 4D) permuted view
+        lambda: torch.randn(
+            2, 3, 2, 4, 3, dtype=torch.float32, device=flag_gems.device
+        ).permute(4, 1, 3, 0, 2),
+    ],
+)
+def test_accuracy_detach_copy_strided_views(make_inp):
+    inp = make_inp()
+    ref_inp = utils.to_reference(inp)
+    ref_out = torch.ops.aten.detach_copy(ref_inp)
+    res_out = flag_gems.detach_copy(inp)
+    assert res_out.device == inp.device
+    utils.gems_assert_equal(res_out, ref_out)
+    assert res_out.data_ptr() != inp.data_ptr()
+    assert res_out.is_contiguous() == ref_out.is_contiguous()
+    assert res_out.stride() == ref_out.stride()
+
+
+@pytest.mark.detach_copy
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_accuracy_detach_copy_special_values_and_immutability(dtype):
+    vals = torch.tensor(
+        [0.0, -0.0, float("inf"), float("-inf"), float("nan"), 1.5, -2.25],
+        dtype=dtype,
+        device="cpu",
+    ).to(flag_gems.device)
+    inp_snapshot = vals.clone()
+    ref_out = torch.ops.aten.detach_copy(utils.to_reference(vals))
+    res_out = flag_gems.detach_copy(vals)
+    utils.gems_assert_equal(res_out, ref_out, equal_nan=True)
+    res_bits = res_out.reshape(-1).view(torch.uint8)
+    inp_bits = inp_snapshot.reshape(-1).view(torch.uint8)
+    assert torch.equal(res_bits, inp_bits)
+    assert res_out.data_ptr() != vals.data_ptr()
+    res_out.zero_()
+    assert torch.equal(vals.reshape(-1).view(torch.uint8), inp_bits)
