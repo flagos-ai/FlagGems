@@ -161,6 +161,12 @@ def embedding_backward(
     logger.debug("GEMS EMBEDDING_BACKWARD")
     assert not sparse, "Currently do not support sparse format"
 
+    # The kernels index grad_outputs and indices linearly. Autograd passes an
+    # expanded grad_outputs (stride 0, e.g. for .sum().backward()) and callers
+    # may pass strided index views, so materialize both first.
+    grad_outputs = grad_outputs.contiguous()
+    indices = indices.contiguous()
+
     M = indices.numel()
     N = grad_outputs.shape[-1]
 

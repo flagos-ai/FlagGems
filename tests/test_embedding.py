@@ -159,3 +159,51 @@ def test_embedding_dense_backward(
     # grad_output, indices, num_weights, padding_idx, scale_grad_by_freq)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.embedding_backward
+@pytest.mark.parametrize("dtype", [torch.float32])
+def test_embedding_backward_expanded_grad_output(dtype):
+    num_weights, M, N = 16, 4, 8
+    indices = torch.tensor([1, 3, 1, 5], dtype=torch.int64, device=flag_gems.device)
+    # F.embedding(...).sum().backward() passes a grad_outputs with stride 0.
+    grad_outputs = torch.tensor([1.0], dtype=dtype, device=flag_gems.device).expand(
+        M, N
+    )
+    assert grad_outputs.stride() == (0, 0)
+
+    ref_grad = utils.to_reference(grad_outputs)
+    ref_indices = utils.to_reference(indices)
+    ref_out = torch.ops.aten.embedding_backward(
+        ref_grad, ref_indices, num_weights, -1, False, False
+    )
+
+    res_out = flag_gems.embedding_backward(
+        grad_outputs, indices, num_weights, -1, False, False
+    )
+
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.embedding_backward
+@pytest.mark.parametrize("dtype", [torch.float32])
+def test_embedding_backward_strided_indices(dtype):
+    num_weights, N = 16, 8
+    raw = torch.tensor(
+        [1, 99, 3, 99, 1, 99, 5, 99], dtype=torch.int64, device=flag_gems.device
+    )
+    indices = raw[::2]
+    assert not indices.is_contiguous()
+    grad_outputs = torch.randn(4, N, dtype=dtype, device=flag_gems.device)
+
+    ref_grad = utils.to_reference(grad_outputs)
+    ref_indices = utils.to_reference(indices)
+    ref_out = torch.ops.aten.embedding_backward(
+        ref_grad, ref_indices, num_weights, -1, False, False
+    )
+
+    res_out = flag_gems.embedding_backward(
+        grad_outputs, indices, num_weights, -1, False, False
+    )
+
+    utils.gems_assert_close(res_out, ref_out, dtype)
