@@ -57,3 +57,55 @@ def test_normal_functional(shape, dtype):
     # Loose tolerance to account for sampling variance across the tested shapes.
     utils.gems_assert_close(mean_res, expected_mean, torch.float32, atol=0.2)
     utils.gems_assert_close(std_res, expected_std, torch.float32, atol=0.2)
+
+
+@pytest.mark.normal_functional
+@pytest.mark.parametrize("shape", [(), (1,), (127,), (4097,)])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_normal_functional_unaligned_and_zero_std(shape, dtype):
+    inp = torch.full(shape, -7.0, dtype=dtype, device=flag_gems.device)
+    inp_before = utils.to_reference(inp.clone())
+
+    res_out = flag_gems.normal_functional(inp, mean=2.5, std=0.0)
+    assert res_out.data_ptr() != inp.data_ptr()
+    assert res_out.shape == inp.shape
+    assert res_out.dtype == inp.dtype
+    utils.gems_assert_equal(utils.to_reference(inp), inp_before)
+
+    expected = torch.full(shape, 2.5, dtype=dtype, device=inp_before.device)
+    utils.gems_assert_equal(utils.to_reference(res_out), expected)
+
+
+@pytest.mark.normal_functional
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_normal_functional_noncontiguous_and_log(dtype, caplog):
+    base = torch.arange(16 * 32, dtype=dtype, device=flag_gems.device).reshape(16, 32)
+    inp = base.t()
+    inp_before = utils.to_reference(inp.clone())
+
+    with caplog.at_level(
+        "DEBUG", logger=utils.gems_log_logger(flag_gems.normal_functional)
+    ):
+        res_out = flag_gems.normal_functional(inp, mean=1.5, std=0.0)
+
+    assert (
+        f"{utils.gems_log_prefix(flag_gems.normal_functional)} NORMAL_FUNCTIONAL"
+        in caplog.text
+    )
+    assert res_out.data_ptr() != inp.data_ptr()
+    assert res_out.shape == inp.shape
+    assert res_out.dtype == inp.dtype
+    utils.gems_assert_equal(utils.to_reference(inp), inp_before)
+    expected = torch.full(inp.shape, 1.5, dtype=dtype, device=inp_before.device)
+    utils.gems_assert_equal(utils.to_reference(res_out), expected)
+
+
+@pytest.mark.normal_functional
+def test_normal_functional_generator_determinism():
+    inp = torch.empty((16, 16), dtype=torch.float32, device=flag_gems.device)
+    gen = torch.Generator(device=flag_gems.device)
+    gen.manual_seed(2026)
+    out1 = flag_gems.normal_functional(inp, mean=1.0, std=2.0, generator=gen)
+    gen.manual_seed(2026)
+    out2 = flag_gems.normal_functional(inp, mean=1.0, std=2.0, generator=gen)
+    utils.gems_assert_equal(utils.to_reference(out1), utils.to_reference(out2))
