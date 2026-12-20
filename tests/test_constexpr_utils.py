@@ -44,3 +44,34 @@ def test_tuple_at_negative_index():
     out = torch.empty(1, dtype=torch.int32, device=flag_gems.device)
     _last_kernel[(1,)](out, (2, 3, 4))
     assert out.item() == 12
+
+
+@triton.jit
+def _span_kernel(ptr, strides: tl.constexpr, count: tl.constexpr):
+    # A kernel compares such a span at compile time, to choose the width of its index.
+    span: tl.constexpr = count * (tuple_at(strides, -2) + tuple_at(strides, -1))
+    if span > 100:
+        width = 64
+    else:
+        width = 32
+    tl.store(ptr, width)
+
+
+def test_tuple_at_is_a_constant_of_compile_time():
+    # The element takes part in a comparison of compile time, which a value of run time cannot.
+    out = torch.empty(1, dtype=torch.int32, device=flag_gems.device)
+    _span_kernel[(1,)](out, (24, 12, 4), 2)
+    assert out.item() == 32
+    _span_kernel[(1,)](out, (4800, 120, 40), 2)
+    assert out.item() == 64
+
+
+@triton.jit
+def _nested_kernel(ptr, nest: tl.constexpr):
+    tl.store(ptr, tuple_at(tuple_at(nest, 1), 0))
+
+
+def test_tuple_at_of_a_nested_tuple():
+    out = torch.empty(1, dtype=torch.int32, device=flag_gems.device)
+    _nested_kernel[(1,)](out, ((5,), (6,)))
+    assert out.item() == 6

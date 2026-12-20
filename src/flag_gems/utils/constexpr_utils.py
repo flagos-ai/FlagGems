@@ -23,7 +23,14 @@ from flag_gems.utils.triton_version_utils import _triton_version_at_least
 PLAIN_TUPLE_CONSTEXPR = tl.constexpr(_triton_version_at_least(3, 8))
 
 
-@triton.jit
-def tuple_at(t: tl.constexpr, i: tl.constexpr):
-    """The element ``i`` of a tuple constexpr, on every supported Triton; nested calls do not compile on all of them."""
-    return t[i] if PLAIN_TUPLE_CONSTEXPR else t.value[i]
+def tuple_at(t, i):
+    """The element ``i`` of a tuple constexpr, a constant of compile time on every supported Triton.
+
+    The tuple reaches the function wrapped or plain, so the wrapped one is unwrapped first.
+    """
+    return getattr(t, "value", t)[i]
+
+
+if hasattr(triton, "constexpr_function"):
+    # From Triton 3.5 a kernel no longer calls a plain function: this one is evaluated at compile time.
+    tuple_at = triton.constexpr_function(tuple_at)
