@@ -104,7 +104,10 @@ def batch_norm_gather_stats_with_counts_kernel(
         tl.store(running_mean_ptr + c, new_rm)
 
         old_rv = tl.load(running_var_ptr + c).to(tl.float32)
-        new_rv = (1.0 - momentum) * old_rv + momentum * global_var
+        # invstd keeps the population variance; the running variance is unbiased.
+        new_rv = (1.0 - momentum) * old_rv + momentum * global_var * total_count / (
+            total_count - 1
+        )
         tl.store(running_var_ptr + c, new_rv)
 
 
@@ -167,7 +170,10 @@ def batch_norm_gather_stats_with_counts_tiled_kernel(
         tl.store(running_mean_ptr + c_off, new_rm, mask=c_mask)
 
         old_rv = tl.load(running_var_ptr + c_off, mask=c_mask, other=0.0).to(tl.float32)
-        new_rv = (1.0 - momentum) * old_rv + momentum * global_var
+        # invstd keeps the population variance; the running variance is unbiased.
+        new_rv = (1.0 - momentum) * old_rv + momentum * global_var * total_count / (
+            total_count - 1
+        )
         tl.store(running_var_ptr + c_off, new_rv, mask=c_mask)
 
 

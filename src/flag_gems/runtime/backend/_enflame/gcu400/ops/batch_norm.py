@@ -110,6 +110,8 @@ def batch_norm_forward_kernel(
 
         m_num_steps = tl.cdiv(batch_dim, BLOCK_M)
         n_num_steps = tl.cdiv(spatial_dim, BLOCK_N)
+        last_spatial_offset = (n_num_steps - 1) * BLOCK_N + tl.arange(0, BLOCK_N)
+        in_tail = (last_spatial_offset >= spatial_dim)[None, :]
 
         for m_step in range(0, m_num_steps):
             for n_step in range(0, n_num_steps):
@@ -129,8 +131,12 @@ def batch_norm_forward_kernel(
                 mask = batch_mask[:, None] & spatial_mask[None, :]
                 curr_input = tl.load(curr_input_pointer, mask=mask).to(tl.float32)
 
+                # A lane of the spatial tail is skipped in the last spatial tile of
+                # every batch tile, so it has seen one sample less per batch tile.
+                delta = curr_input - mean
                 step = m_step * n_num_steps + n_step + 1
-                new_mean = tl.where(mask, mean + (curr_input - mean) / step, mean)
+                step = tl.where(in_tail, step - m_step, step)
+                new_mean = tl.where(mask, mean + delta / step, mean)
                 new_var = tl.where(
                     mask, var + (curr_input - new_mean) * (curr_input - mean), var
                 )

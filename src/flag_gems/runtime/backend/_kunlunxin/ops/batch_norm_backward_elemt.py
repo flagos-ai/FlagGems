@@ -21,6 +21,7 @@ from torch import Tensor
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.batch_norm_count import batch_norm_count_total
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +118,9 @@ def batch_norm_backward_elemt(
         weight = torch.empty(0, dtype=input.dtype, device=input.device)
 
     grad_input = torch.empty_like(input)
+
+    # The kernel reads one count; SyncBatchNorm passes one per rank.
+    count = batch_norm_count_total(count)
 
     block = _block_size(spatial)
     nb = triton.cdiv(spatial, block)
