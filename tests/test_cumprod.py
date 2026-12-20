@@ -222,6 +222,19 @@ CUMPROD_BACKWARD_SHAPE_DIMS = [
 ]
 
 
+def _backward_reference(grad, inp, dim, output):
+    # Check zero gradients and cancellation against FP64 ATen even on devices
+    # where the native cumulative product and suffix sum only support FP32.
+    def upcast(t):
+        if not utils.fp64_is_supported:
+            return t.cpu().double()
+        return utils.to_reference(t, True)
+
+    return torch.ops.aten.cumprod_backward(
+        upcast(grad), upcast(inp), dim, upcast(output)
+    )
+
+
 @pytest.mark.cumprod_backward
 @pytest.mark.parametrize("shape_dim", CUMPROD_BACKWARD_SHAPE_DIMS)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
@@ -236,10 +249,7 @@ def test_cumprod_backward(shape_dim, dtype, with_zero):
     grad = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     output = torch.cumprod(inp, dim=dim)
 
-    ref_grad = utils.to_reference(grad, True)
-    ref_inp = utils.to_reference(inp, True)
-    ref_output = utils.to_reference(output, True)
-    ref_out = torch.ops.aten.cumprod_backward(ref_grad, ref_inp, dim, ref_output)
+    ref_out = _backward_reference(grad, inp, dim, output)
 
     res_out = flag_gems.cumprod_backward(grad, inp, dim, output)
 
@@ -273,12 +283,7 @@ def test_cumprod_backward_suffix_cancellation(batch_shape, values, gradients, ca
         *batch_shape, 1
     )
     output = torch.cumprod(inp, dim=-1)
-    ref_out = torch.ops.aten.cumprod_backward(
-        utils.to_reference(grad, True),
-        utils.to_reference(inp, True),
-        -1,
-        utils.to_reference(output, True),
-    )
+    ref_out = _backward_reference(grad, inp, -1, output)
 
     with caplog.at_level(
         "DEBUG", logger=utils.gems_log_logger(flag_gems.cumprod_backward)
@@ -291,5 +296,5 @@ def test_cumprod_backward_suffix_cancellation(batch_shape, values, gradients, ca
 
     # An absolute tolerance would hide the incorrect sign of tiny tail gradients.
     torch.testing.assert_close(
-        utils.to_reference(res_out), ref_out.to(torch.float32), rtol=1e-6, atol=0
+        utils.to_cpu(res_out, ref_out), ref_out.to(torch.float32), rtol=1e-6, atol=0
     )
