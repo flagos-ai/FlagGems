@@ -562,8 +562,19 @@ def test_native_out(op, dtype, target_dtype, layout):
         if layout == "empty"
         else torch.empty((31, 2), device=g.device, dtype=target_dtype)[:, 1]
     )
-    expected = torch.empty(31, device=g.device, dtype=target_dtype)
-    getattr(torch.ops.aten, "softplus_backward").grad_input(*args, grad_input=expected)
+    aten = getattr(torch.ops.aten, "softplus_backward")
+    if flag_gems.vendor_name == "ascend":
+        # torch_npu's native softplus_backward computes in the input dtype's
+        # precision, which can exceed the input-dtype tolerance when the
+        # destination has wider precision (e.g. bfloat16 -> float32). Build
+        # the reference in float32 on CPU from inputs cast to the destination
+        # dtype, matching the kernel and PyTorch CUDA.
+        grad_ref = g.cpu().to(target_dtype).to(torch.float32)
+        x_ref = x.cpu().to(target_dtype).to(torch.float32)
+        expected = aten.default(grad_ref, x_ref, *args[2:]).to(target_dtype)
+    else:
+        expected = torch.empty(31, device=g.device, dtype=target_dtype)
+        aten.grad_input(*args, grad_input=expected)
     result = getattr(flag_gems, "softplus_backward_out")(*args, grad_input=target)
     assert result is target
     utils.gems_assert_close(
