@@ -29,6 +29,7 @@ from flag_gems.runtime.backend._ascend import heuristics_config_utils as _hcu
 from flag_gems.utils import libentry, libtuner
 
 from .copy import copy as copy_tensor
+from .zeros import zero_, zeros
 
 logger = logging.getLogger(__name__)
 
@@ -872,6 +873,12 @@ def mm(a, b):
             device=device,
             dtype=get_higher_dtype(a.dtype, b.dtype),
         )
+    if a.shape[1] == 0:
+        return zeros(
+            (a.shape[0], b.shape[1]),
+            device=device,
+            dtype=get_higher_dtype(a.dtype, b.dtype),
+        )
     # Materialize broadcast operands to avoid a zero-stride Cube lowering failure.
     if a.dtype == b.dtype == torch.bfloat16:
         if 0 in a.stride():
@@ -1250,6 +1257,8 @@ def mm_out(a, b, *, out):
         out.resize_(a.shape[0], b.shape[1])
     if out.numel() == 0:
         return out
+    if a.shape[1] == 0:
+        return zero_(out)
     result = _try_mm_nt(a, b, out)
     if result is not None:
         return result
