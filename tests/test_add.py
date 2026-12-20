@@ -311,6 +311,77 @@ def test_add_backward_registered_dispatch(dtype):
 
 
 @pytest.mark.add_backward
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("alpha", [1, 0.5, -0.75])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_add_backward_number(shape, alpha, dtype):
+    # The tensor next to a number, on either side, has the gradient ATen gives.
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    grad = torch.randn_like(inp)
+    ref_grad_output = utils.to_reference(grad)
+
+    for res_call, ref_call in (
+        (
+            lambda v: flag_gems.add(v, 2, alpha=alpha),
+            lambda v: torch.add(v, 2, alpha=alpha),
+        ),
+        (
+            lambda v: flag_gems.add(2, v, alpha=alpha),
+            lambda v: torch.add(2, v, alpha=alpha),
+        ),
+    ):
+        res_inp = inp.detach().requires_grad_()
+        ref_inp = utils.to_reference(inp.detach()).requires_grad_()
+        res_out = res_call(res_inp)
+        ref_out = ref_call(ref_inp)
+        res_grad = torch.autograd.grad(res_out, res_inp, grad)[0]
+        ref_grad = torch.autograd.grad(ref_out, ref_inp, ref_grad_output)[0]
+        utils.gems_assert_close(res_out, ref_out, dtype)
+        utils.gems_assert_close(res_grad, ref_grad, dtype)
+
+
+@pytest.mark.add_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_add_backward_number_registered_dispatch(dtype):
+    # The operator of PyTorch with FlagGems registered, a number on either side.
+    inp = torch.randn((64, 64), dtype=dtype, device=flag_gems.device).requires_grad_()
+    grad = torch.randn_like(inp)
+    ref_inp = utils.to_reference(inp.detach()).requires_grad_()
+    ref_grad_output = utils.to_reference(grad)
+    calls = (
+        lambda v: v + 1,
+        lambda v: 1 + v,
+        lambda v: torch.add(v, 2, alpha=0.5),
+    )
+    ref_grads = [
+        torch.autograd.grad(call(ref_inp), ref_inp, ref_grad_output)[0]
+        for call in calls
+    ]
+    cpu_inp = torch.randn((64, 64), dtype=dtype, requires_grad=True)
+    ref_cpu_grad = torch.autograd.grad(cpu_inp + 1, cpu_inp, torch.ones_like(cpu_inp))[
+        0
+    ]
+
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
+    try:
+        flag_gems.only_enable(lib=lib, include=["add"])
+        for call, ref_grad in zip(calls, ref_grads):
+            res_out = call(inp)
+            assert "AddFunction" in type(res_out.grad_fn).__name__
+            res_grad = torch.autograd.grad(res_out, inp, grad)[0]
+            utils.gems_assert_close(res_grad, ref_grad, dtype)
+        # A CPU tensor has no FlagGems kernel and keeps the node of ATen.
+        cpu_out = cpu_inp + 1
+        assert type(cpu_out.grad_fn).__name__ == "AddBackward0"
+        cpu_grad = torch.autograd.grad(cpu_out, cpu_inp, torch.ones_like(cpu_out))[0]
+        utils.gems_assert_close(cpu_grad, ref_cpu_grad, dtype)
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
+
+
+@pytest.mark.add_backward
 @pytest.mark.parametrize("dtype", utils.COMPLEX_DTYPES)
 def test_add_backward_complex(dtype):
     if flag_gems.vendor_name == "enflame" and dtype == torch.complex32:

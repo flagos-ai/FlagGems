@@ -1458,6 +1458,28 @@ class MulFunction(torch.autograd.Function):
         )
 
 
+class MulNumberFunction(torch.autograd.Function):
+    """The gradient of the tensor next to a number is the output gradient times it."""
+
+    @staticmethod
+    def forward(ctx, tensor, number):
+        ctx.number = number
+        ctx.tensor_is_complex = tensor.is_complex()
+        return _mul(tensor, number)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        # ATen multiplies the output gradient by the conjugate of a complex number.
+        number = ctx.number
+        if isinstance(number, complex):
+            number = number.conjugate()
+        grad = mul(grad_output, number)
+        if grad.is_complex() and not ctx.tensor_is_complex:
+            # ATen gives a real tensor the real part of a complex gradient.
+            grad = torch.view_as_real(grad)[..., 0]
+        return grad, None
+
+
 def _try_contiguous(a, b, out, launch_contiguous, real_output):
     if not (
         isinstance(a, torch.Tensor)
@@ -1515,14 +1537,15 @@ def _mul(
 
 def mul(A, B, *, out=None):
     logger.debug("GEMS MUL")
-    if (
-        out is None
-        and torch.is_grad_enabled()
-        and isinstance(A, torch.Tensor)
-        and isinstance(B, torch.Tensor)
-        and (A.requires_grad or B.requires_grad)
-    ):
-        return MulFunction.apply(A, B)
+    if out is None and torch.is_grad_enabled():
+        if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
+            if A.requires_grad or B.requires_grad:
+                return MulFunction.apply(A, B)
+        elif runtime_device.vendor_name == "nvidia":
+            # mul.Tensor falls through the Autograd key on NVIDIA alone: build the node there.
+            tensor = A if isinstance(A, torch.Tensor) else B
+            if isinstance(tensor, torch.Tensor) and tensor.requires_grad:
+                return MulNumberFunction.apply(tensor, B if tensor is A else A)
     return _mul(A, B, out=out)
 
 

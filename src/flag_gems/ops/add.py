@@ -184,8 +184,8 @@ def _add_backward_impl(
             alpha_value.imag,
             BLOCK_SIZE=block_size,
             GRAD_COMPLEX=grad_output.is_complex(),
-            SELF_COMPLEX=self_dtype.is_complex,
-            OTHER_COMPLEX=other_dtype.is_complex,
+            SELF_COMPLEX=needs_self and self_dtype.is_complex,
+            OTHER_COMPLEX=needs_other and other_dtype.is_complex,
             STORE_SELF=store_self,
             STORE_OTHER=needs_other,
             LARGE=n_elements > 2147483647,
@@ -206,8 +206,8 @@ def add_backward(grad_output, alpha=1):
 class AddFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, input, other, alpha):
-        ctx.self_dtype = input.dtype
-        ctx.other_dtype = other.dtype
+        ctx.self_dtype = input.dtype if isinstance(input, torch.Tensor) else None
+        ctx.other_dtype = other.dtype if isinstance(other, torch.Tensor) else None
         ctx.alpha = alpha
         return _add_impl(input, other, alpha=alpha)
 
@@ -283,11 +283,10 @@ def add(A, B, *, alpha=1):
     logger.debug("GEMS ADD")
     validate_alpha(A, B, alpha)
     A, B = normalize_binary_devices(A, B)
-    if (
-        torch.is_grad_enabled()
-        and isinstance(A, torch.Tensor)
-        and isinstance(B, torch.Tensor)
-        and (A.requires_grad or B.requires_grad)
+    # add.Tensor falls through the Autograd key: the node is built here.
+    if torch.is_grad_enabled() and (
+        (isinstance(A, torch.Tensor) and A.requires_grad)
+        or (isinstance(B, torch.Tensor) and B.requires_grad)
     ):
         return AddFunction.apply(A, B, alpha)
     return _add_impl(A, B, alpha=alpha)

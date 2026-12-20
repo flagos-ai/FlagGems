@@ -1005,6 +1005,11 @@ _MUL_BACKWARD_UNSUPPORTED = pytest.mark.skipif(
     reason="mul_backward is an NVIDIA general-operator implementation",
 )
 
+_MUL_BACKWARD_NVIDIA_ONLY = pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia" or flag_gems.device != "cuda",
+    reason="mul.Tensor is registered with the Autograd fallthrough on NVIDIA alone",
+)
+
 
 def _run_mul_backward_case(input, other):
     res_input = input.detach().requires_grad_()
@@ -1149,6 +1154,107 @@ def test_mul_backward_registered_dispatch(dtype):
 
     utils.gems_assert_close(grads[0], grad * other, dtype, reduce_dim=2)
     utils.gems_assert_close(grads[1], grad * input, dtype, reduce_dim=2)
+
+
+@pytest.mark.mul_backward
+@_MUL_BACKWARD_NVIDIA_ONLY
+@pytest.mark.parametrize("shape", [(64,), (8, 16)])
+@pytest.mark.parametrize("number", [2, -0.5])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_mul_backward_number(shape, number, dtype):
+    if utils.TO_CPU and flag_gems.vendor_name != "enflame":
+        pytest.skip("Triton backward suite; skipped under --ref=cpu")
+    # The tensor next to a number, on either side, has the gradient ATen gives.
+    input = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    grad = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+
+    for res_call, ref_call in (
+        (lambda v: flag_gems.mul(v, number), lambda v: torch.mul(v, number)),
+        (lambda v: flag_gems.mul(number, v), lambda v: torch.mul(number, v)),
+    ):
+        res_input = input.detach().requires_grad_()
+        ref_input = utils.to_reference(input.detach()).requires_grad_()
+        res_output = res_call(res_input)
+        ref_output = ref_call(ref_input)
+        res_grad = torch.autograd.grad(res_output, res_input, grad)[0]
+        ref_grad = torch.autograd.grad(ref_output, ref_input, utils.to_reference(grad))[
+            0
+        ]
+        utils.gems_assert_close(res_output, ref_output, dtype)
+        utils.gems_assert_close(res_grad, ref_grad, dtype)
+
+
+@pytest.mark.mul_backward
+@_MUL_BACKWARD_NVIDIA_ONLY
+@pytest.mark.parametrize(
+    "dtype, grad_dtype",
+    [(torch.float32, torch.float32), (torch.complex64, torch.complex64)],
+)
+def test_mul_backward_number_complex(dtype, grad_dtype):
+    if utils.TO_CPU and flag_gems.vendor_name != "enflame":
+        pytest.skip("Triton backward suite; skipped under --ref=cpu")
+    # The output gradient is complex; ATen gives a real tensor the real part of the gradient.
+    input = utils.randn((64,), dtype=dtype, device=flag_gems.device)
+    grad = utils.randn((64,), dtype=torch.complex64, device=flag_gems.device)
+
+    for res_call, ref_call in (
+        (lambda v: flag_gems.mul(v, 3j), lambda v: torch.mul(v, 3j)),
+        (lambda v: flag_gems.mul(3j, v), lambda v: torch.mul(3j, v)),
+    ):
+        res_input = input.detach().requires_grad_()
+        ref_input = utils.to_reference(input.detach()).requires_grad_()
+        res_output = res_call(res_input)
+        ref_output = ref_call(ref_input)
+        res_grad = torch.autograd.grad(res_output, res_input, grad)[0]
+        ref_grad = torch.autograd.grad(ref_output, ref_input, utils.to_reference(grad))[
+            0
+        ]
+        utils.gems_assert_close(res_output, ref_output, torch.complex64)
+        utils.gems_assert_close(res_grad, ref_grad, grad_dtype)
+
+
+@pytest.mark.mul_backward
+@_MUL_BACKWARD_NVIDIA_ONLY
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_mul_backward_number_registered_dispatch(dtype):
+    if utils.TO_CPU and flag_gems.vendor_name != "enflame":
+        pytest.skip("Triton backward suite; skipped under --ref=cpu")
+    # The operator of PyTorch with FlagGems registered, a number on either side.
+    input = torch.randn((64, 64), dtype=dtype, device=flag_gems.device).requires_grad_()
+    grad = torch.randn_like(input)
+    ref_input = utils.to_reference(input.detach()).requires_grad_()
+    ref_grad_output = utils.to_reference(grad)
+    calls = (
+        lambda v: v * 2,
+        lambda v: 2 * v,
+        lambda v: torch.mul(v, 0.5),
+    )
+    ref_grads = [
+        torch.autograd.grad(call(ref_input), ref_input, ref_grad_output)[0]
+        for call in calls
+    ]
+    cpu_input = torch.randn((64, 64), dtype=dtype, requires_grad=True)
+    ref_cpu_grad = torch.autograd.grad(
+        cpu_input * 2, cpu_input, torch.ones_like(cpu_input)
+    )[0]
+
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
+    try:
+        flag_gems.only_enable(lib=lib, include=["mul"])
+        for call, ref_grad in zip(calls, ref_grads):
+            res_out = call(input)
+            assert "MulNumberFunction" in type(res_out.grad_fn).__name__
+            res_grad = torch.autograd.grad(res_out, input, grad)[0]
+            utils.gems_assert_close(res_grad, ref_grad, dtype)
+        # A CPU tensor has no FlagGems kernel and keeps the node of ATen.
+        cpu_out = cpu_input * 2
+        assert type(cpu_out.grad_fn).__name__ == "MulBackward0"
+        cpu_grad = torch.autograd.grad(cpu_out, cpu_input, torch.ones_like(cpu_out))[0]
+        utils.gems_assert_close(cpu_grad, ref_cpu_grad, dtype)
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
 
 
 @pytest.mark.mul_backward
