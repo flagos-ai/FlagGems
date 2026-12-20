@@ -121,6 +121,7 @@ from .conv_tbc import conv_tbc, conv_tbc_out
 from .convolution import convolution
 from .convolution_backward import convolution_backward, convolution_backward_out
 from .copy import copy, copy_
+from .copy_sparse_to_sparse_ import copy_sparse_to_sparse_
 from .corrcoef import corrcoef
 from .cosh_ import cosh_
 from .cosh_out import cosh_out
@@ -699,6 +700,7 @@ __all__ = [
     "convolution_backward_out",
     "copy",
     "copy_",
+    "copy_sparse_to_sparse_",
     "corrcoef",
     "cosh_",
     "cosh_out",
