@@ -318,6 +318,8 @@ def _conv_tbc_impl(input, weight, bias, pad, out):
 def run(input=None, weight=None, bias=None, pad=0, *, out=None, **kwargs):
     if input is None:
         input = kwargs.get("self", kwargs.get("x", None))
+    if out is not None and not out.is_contiguous():
+        return out.copy_(_conv_tbc_impl(input, weight, bias, pad, None))
     return _conv_tbc_impl(input, weight, bias, pad, out)
 
 
@@ -328,4 +330,5 @@ def conv_tbc(*args, **kwargs):
 
 
 def conv_tbc_out(*args, **kwargs):
+    logger.debug("GEMS_ASCEND CONV_TBC_OUT")
     return run(*args, **kwargs)

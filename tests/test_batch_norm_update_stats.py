@@ -79,11 +79,13 @@ def test_batch_norm_update_stats_strided_running_stats():
     x = torch.randn(2, 4, 8, device=flag_gems.device)
     mean = torch.zeros(8, device=x.device)
     var = torch.ones(12, device=x.device)
-    ref_mean = utils.to_reference(mean).clone()
-    ref_var = utils.to_reference(var).clone()
-    torch.batch_norm_update_stats(
-        utils.to_reference(x), ref_mean[::2], ref_var[::3], 0.1
-    )
+    # Some device references update a contiguous copy of a strided view.
+    # Compute the expected running statistics independently, including guards.
+    batch_var, batch_mean = torch.var_mean(x.cpu(), dim=(0, 2), unbiased=True)
+    ref_mean = torch.zeros_like(mean, device="cpu")
+    ref_var = torch.ones_like(var, device="cpu")
+    ref_mean[::2] = 0.1 * batch_mean
+    ref_var[::3] = 0.9 + 0.1 * batch_var
     flag_gems.batch_norm_update_stats(x, mean[::2], var[::3], 0.1)
     utils.gems_assert_close(mean, ref_mean, x.dtype)
     utils.gems_assert_close(var, ref_var, x.dtype)
