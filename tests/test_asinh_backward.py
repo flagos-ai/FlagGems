@@ -581,6 +581,8 @@ def test_conjugate_imaginary_loss(inplace):
     y = flag_gems.asinh_(x.clone()) if inplace else flag_gems.asinh(x)
 
     def loss(value):
+        if flag_gems.vendor_name == "ascend":
+            value = value.cpu()
         z = torch.complex(torch.ones_like(value), value)
         return (z.conj() - 1j).abs().square().mean()
 
