@@ -28,6 +28,10 @@ _SM90_REPLAY = tl.constexpr(
     runtime.device.vendor_name == "hygon"
     and os.environ.get("FLAGGEMS_HYGON_BF16_LINEAR_SM90") == "1"
 )
+_SM90_REFINE = tl.constexpr(
+    runtime.device.vendor_name == "hygon"
+    and os.environ.get("FLAGGEMS_HYGON_BF16_LINEAR_SM90", "refine") == "refine"
+)
 
 
 _GEMV_MAX_M = 5
@@ -70,6 +74,156 @@ def _aligned_group(left, right, acc):
     )
 
 
+@triton.jit
+def _aligned_dot(
+    left, right, acc, ROWS: tl.constexpr, COLS: tl.constexpr, K: tl.constexpr
+):
+    # Process small output slices to bound the temporary product tile.
+    cols = tl.arange(0, COLS)
+    for start in range(0, COLS, 16):
+        column = start + tl.arange(0, 16)
+        result = tl.gather(acc, tl.broadcast_to(column[None, :], (ROWS, 16)), 1)
+        rhs = tl.gather(right, tl.broadcast_to(column[:, None], (16, K)), 0)
+        for group in range(K // 16):
+            kk = group * 16 + tl.arange(0, 16)
+            a = tl.gather(left, tl.broadcast_to(kk[None, :], (ROWS, 16)), 1)
+            b = tl.gather(rhs, tl.broadcast_to(kk[None, :], (16, 16)), 1)
+            result = _aligned_group(a.to(tl.float32), b.to(tl.float32), result)
+        expanded = tl.reshape(
+            tl.broadcast_to(result[:, None, :], (ROWS, COLS // 16, 16)),
+            (ROWS, COLS),
+        )
+        acc = tl.where(
+            (cols[None, :] >= start) & (cols[None, :] < start + 16), expanded, acc
+        )
+    return acc
+
+
+@triton.jit
+def _aligned_pairs(left, right, acc):
+    ea = tl.abs(left).to(tl.int32, bitcast=True) >> 23
+    eb = tl.abs(right).to(tl.int32, bitcast=True) >> 23
+    ec = tl.abs(acc).to(tl.int32, bitcast=True) >> 23
+    products = left * right
+    ep = ea + eb - 127
+    exponent = tl.maximum(ec, tl.max(tl.where(products == 0, 0, ep), 1))
+    unit = ((tl.maximum(26, tl.minimum(exponent, 254)) - 25) << 23).to(
+        tl.float32, bitcast=True
+    )
+    scale = 1.0 / unit
+    total = tl.sum((products * scale[:, None]).to(tl.int32), 1)
+    total += (acc * scale).to(tl.int32)
+    rounded = total.to(tl.float32)
+    overshoot = tl.abs(rounded.to(tl.int32)) > tl.abs(total)
+    bits = rounded.to(tl.int32, bitcast=True) - overshoot.to(tl.int32)
+    result = bits.to(tl.float32, bitcast=True) * unit
+    ordinary = acc + tl.sum(products, 1)
+    return tl.where(
+        (exponent >= 26) & (exponent < 254) & (tl.abs(ordinary) < float("inf")),
+        result,
+        ordinary,
+    )
+
+
+@triton.jit
+def _refine_dot_outputs(
+    A,
+    B,
+    Bias,
+    accumulator,
+    abs_sum,
+    rows,
+    cols,
+    M,
+    N,
+    K,
+    sam,
+    sak,
+    sbn,
+    sbk,
+    bias_stride,
+    HAS_BIAS: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+):
+    # Re-evaluate potentially cancellation-sensitive sums in 16-product groups.
+    # Leave room for BF16 rounding on both sides of the tolerance test.
+    bound = (K * 5.960464477539063e-8) * abs_sum
+    pending = (
+        (bound > tl.abs(accumulator) * 0.007 + 4.0e-6)
+        & (rows[:, None] < M)
+        & (cols[None, :] < N)
+    )
+    local = tl.arange(0, BN)
+    choice = tl.max(tl.where(pending, local[None, :] + 1, 0), 1)
+    while tl.max(choice, 0) > 0:
+        live = choice > 0
+        index = tl.maximum(choice - 1, 0)
+        column = tl.gather(cols, index, 0)
+        result = tl.zeros((BM,), tl.float32)
+        for group in range(tl.cdiv(K, 16)):
+            kk = group * 16 + tl.arange(0, 16)
+            x = tl.load(
+                A + rows[:, None] * sam + kk[None, :] * sak,
+                live[:, None] & (kk[None, :] < K),
+                0,
+            ).to(tl.float32)
+            y = tl.load(
+                B + column[:, None] * sbn + kk[None, :] * sbk,
+                live[:, None] & (kk[None, :] < K),
+                0,
+            ).to(tl.float32)
+            result = _aligned_pairs(x, y, result)
+        if HAS_BIAS:
+            result += tl.load(Bias + column * bias_stride, live, 0)
+        selected = live[:, None] & (local[None, :] == index[:, None])
+        accumulator = tl.where(selected, result[:, None], accumulator)
+        pending = pending & ~selected
+        choice = tl.max(tl.where(pending, local[None, :] + 1, 0), 1)
+    return accumulator
+
+
+@triton.jit
+def _refine_linear_candidates(
+    A,
+    B,
+    Bias,
+    O,
+    Indices,
+    Count,
+    N,
+    K,
+    sam,
+    sak,
+    sbn,
+    sbk,
+    bias_stride,
+    HAS_BIAS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    total = tl.load(Count)
+    for start in range(tl.program_id(0) * BLOCK, total, tl.num_programs(0) * BLOCK):
+        offsets = start + tl.arange(0, BLOCK)
+        live = offsets < total
+        index = tl.load(Indices + offsets, live, 0).to(tl.int64)
+        row = index // N
+        col = index % N
+        result = tl.zeros((BLOCK,), tl.float32)
+        for group in range(tl.cdiv(K, 16)):
+            kk = group * 16 + tl.arange(0, 16)
+            valid = live[:, None] & (kk[None, :] < K)
+            x = tl.load(A + row[:, None] * sam + kk[None, :] * sak, valid, 0).to(
+                tl.float32
+            )
+            y = tl.load(B + col[:, None] * sbn + kk[None, :] * sbk, valid, 0).to(
+                tl.float32
+            )
+            result = _aligned_pairs(x, y, result)
+        if HAS_BIAS:
+            result += tl.load(Bias + col * bias_stride, live, 0)
+        tl.store(O + index, result, live)
+
+
 @libentry()
 @libtuner(
     configs=runtime.get_tuned_config("linear"),
@@ -99,6 +253,8 @@ def linear_kernel(
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
+    Indices=None,
+    Count=None,
 ):
     """
     Linear kernel: y = x @ W^T + b
@@ -153,6 +309,14 @@ def linear_kernel(
     )
 
     accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+    REFINE: tl.constexpr = (
+        _SM90_REFINE
+        and input_ptr.dtype.element_ty == tl.bfloat16
+        and weight_ptr.dtype.element_ty == tl.bfloat16
+        and output_ptr.dtype.element_ty == tl.bfloat16
+    )
+    if REFINE:
+        abs_sum = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), tl.float32)
 
     # The m and n side of both masks is loop-invariant; only the k side moves.
     input_mask_m = offs_m < M
@@ -168,7 +332,17 @@ def linear_kernel(
             weight_ptrs, mask=mask_k[:, None] & weight_mask_n[None, :], other=0.0
         )
 
-        # Compute dot product
+        if REFINE:
+            block_abs = tl.dot(tl.abs(a), tl.abs(b), allow_tf32=False)
+            if Indices is not None:
+                # Bound cumulative rounding from both accumulation orders.
+                groups: tl.constexpr = (BLOCK_SIZE_K + 15) // 16
+                abs_sum += 1.1920928955078125e-7 * (
+                    (BLOCK_SIZE_K + 8 * groups + 2) * block_abs
+                    + (8 * groups + 2) * tl.abs(accumulator)
+                )
+            else:
+                abs_sum += block_abs
         accumulator += tl.dot(a, b, allow_tf32=False)
 
         # Move to next block
@@ -186,6 +360,41 @@ def linear_kernel(
         bias_ptrs = bias_ptr + offs_n * stride_bn
         bias = tl.load(bias_ptrs, mask=weight_mask_n, other=0.0)
         accumulator = accumulator + bias
+    if REFINE:
+        if Indices is not None:
+            bound = abs_sum
+            pending = output_mask & (bound > tl.abs(accumulator) * 0.007 + 4.0e-6)
+            flags = tl.reshape(pending.to(tl.int32), (BLOCK_SIZE_M * BLOCK_SIZE_N,))
+            count = tl.sum(flags, 0)
+            if count > 0:
+                begin = tl.atomic_add(Count, count, sem="relaxed")
+                rank = tl.cumsum(flags, 0) - 1
+                indices = tl.reshape(
+                    offs_m[:, None] * N + offs_n[None, :],
+                    (BLOCK_SIZE_M * BLOCK_SIZE_N,),
+                )
+                tl.store(Indices + begin + rank, indices, flags != 0)
+        else:
+            accumulator = _refine_dot_outputs(
+                input_ptr,
+                weight_ptr,
+                bias_ptr,
+                accumulator,
+                abs_sum,
+                offs_m,
+                offs_n,
+                M,
+                N,
+                K,
+                stride_im,
+                stride_ik,
+                stride_wn,
+                stride_wk,
+                stride_bn,
+                BIAS,
+                BLOCK_SIZE_M,
+                BLOCK_SIZE_N,
+            )
 
     # Store result
     output = accumulator.to(output_ptr.dtype.element_ty)
@@ -418,7 +627,32 @@ def _linear_dot(input_flat, weight, bias, M, N, K, device):
     )
 
     with torch_device_fn.device(device):
-        linear_kernel[grid](
+        launch = linear_kernel
+        launch_grid = grid
+        options = {}
+        if (
+            _SM90_REPLAY.value or _SM90_REFINE.value
+        ) and input_flat.dtype == weight.dtype == torch.bfloat16:
+            while not isinstance(launch, triton.runtime.jit.JITFunction):
+                launch = launch.fn
+            options = dict(
+                BLOCK_SIZE_M=64,
+                BLOCK_SIZE_N=64,
+                BLOCK_SIZE_K=32,
+                num_warps=4,
+                num_stages=1,
+            )
+            launch_grid = grid(options)
+        use_sparse = (
+            _SM90_REFINE.value
+            and input_flat.dtype == weight.dtype == torch.bfloat16
+            and 0 < M * N < 2**31
+        )
+        if use_sparse:
+            indices = torch.empty((M * N,), dtype=torch.int32, device=device)
+            count = torch.zeros((), dtype=torch.int32, device=device)
+            options.update(Indices=indices, Count=count)
+        launch[launch_grid](
             input_flat,
             weight,
             bias if bias is not None else weight,
@@ -434,7 +668,27 @@ def _linear_dot(input_flat, weight, bias, M, N, K, device):
             output.stride(1),
             _bias_stride(bias),
             BIAS=bias is not None,
+            **options,
         )
+        if use_sparse:
+            _refine_linear_candidates[(min(triton.cdiv(M * N, 32), 512),)](
+                input_flat,
+                weight,
+                bias if bias is not None else weight,
+                output,
+                indices,
+                count,
+                N,
+                K,
+                input_flat.stride(0),
+                input_flat.stride(1),
+                stride_wn,
+                stride_wk,
+                _bias_stride(bias),
+                bias is not None,
+                32,
+                num_warps=4,
+            )
     return output
 
 

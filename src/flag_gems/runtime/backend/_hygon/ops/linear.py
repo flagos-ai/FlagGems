@@ -140,7 +140,8 @@ def linear(input, weight, bias=None):
     if (
         input.dtype == torch.bfloat16
         and weight.dtype == torch.bfloat16
-        and os.environ.get("FLAGGEMS_HYGON_BF16_LINEAR_SM90") == "1"
+        and os.environ.get("FLAGGEMS_HYGON_BF16_LINEAR_SM90", "refine")
+        in ("1", "refine")
     ):
         from flag_gems.ops.linear import linear as generic_linear
 
