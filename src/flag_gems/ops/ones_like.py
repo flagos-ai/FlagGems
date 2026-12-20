@@ -17,8 +17,9 @@ import logging
 import torch
 import triton
 
-from flag_gems.ops.ones import ones_kernel
+from flag_gems.ops.ones import ones_complex_kernel, ones_kernel
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.shape_utils import real_view
 
 logger = logging.getLogger(__name__)
 
@@ -32,8 +33,13 @@ def ones_like(
     if dtype is None:
         dtype = x.dtype
     out = torch.empty_like(x, device=device, dtype=dtype)
-    N = x.numel()
-    grid_fn = lambda meta: (triton.cdiv(N, meta["BLOCK_SIZE"]),)
+    target, count = (
+        (real_view(out), 2 * x.numel()) if dtype.is_complex else (out, x.numel())
+    )
+    grid_fn = lambda meta: (triton.cdiv(count, meta["BLOCK_SIZE"]),)
     with torch_device_fn.device(x.device):
-        ones_kernel[grid_fn](out, N, BLOCK_SIZE=1024)
+        if dtype.is_complex:
+            ones_complex_kernel[grid_fn](target, count, BLOCK_SIZE=1024)
+        else:
+            ones_kernel[grid_fn](target, count, BLOCK_SIZE=1024)
     return out

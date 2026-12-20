@@ -122,3 +122,16 @@ def test_zero_out_resizes_and_preserves_strided_storage():
     utils.gems_assert_equal(
         storage, torch.tensor([0.0, 17.0, 0.0, 17.0, 0.0, 17.0, 0.0, 17.0])
     )
+
+
+@pytest.mark.zero_
+@pytest.mark.parametrize("shape", [(), *utils.POINTWISE_SHAPES])
+@pytest.mark.parametrize("dtype", utils.COMPLEX_DTYPES)
+def test_zero_complex(shape, dtype):
+    out = torch.ones(shape, dtype=dtype, device=flag_gems.device)
+    ref_out = utils.to_reference(out)
+    ref_out.zero_()
+
+    flag_gems.zero_(out)
+
+    utils.gems_assert_equal(out, ref_out)
