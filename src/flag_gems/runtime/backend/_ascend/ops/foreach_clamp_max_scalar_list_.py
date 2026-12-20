@@ -97,9 +97,7 @@ def _num_vector_cores(device):
 def _clamp_op(
     x,
     sv,
-    STRICT_ZERO: tl.constexpr,
     IS_FP64_BITS: tl.constexpr = False,
-    scalar_tail=True,
 ):
     if IS_FP64_BITS:
         # Ascend 910B lacks native fp64 vector load-pad/vcmp/vmin; tensors arrive
@@ -112,19 +110,9 @@ def _clamp_op(
         kx = tl.where(x < zero_i64, x ^ mask_abs, x)
         ks = tl.where(sv < zero_i64, sv ^ mask_abs, sv)
         greater = kx > ks
-        if STRICT_ZERO:
-            tied = ((x | sv) & mask_abs) == 0
-            greater = greater & ~(tied & scalar_tail)
         return tl.where(x_nan, x, tl.where(s_nan | greater, sv, x))
     elif tl.constexpr(x.dtype.is_floating()):
-        if STRICT_ZERO:
-            # AArch64 ATen vector minimum orders -0 before +0. Its scalar
-            # tail preserves the input on ties. Neither changes NaN propagation.
-            out = tl.minimum(x, sv, propagate_nan=tl.PropagateNan.ALL)
-            tied = (x == 0.0) & (sv.to(tl.float32) == 0.0)
-            return tl.where(tied & scalar_tail, x, out).to(x.dtype)
-        else:
-            return tl.minimum(x, sv, propagate_nan=tl.PropagateNan.ALL).to(x.dtype)
+        return tl.minimum(x, sv, propagate_nan=tl.PropagateNan.ALL).to(x.dtype)
     elif x.dtype == tl.int8 or x.dtype == tl.uint8:
         return tl.minimum(x.to(tl.int16), sv.to(tl.int16)).to(x.dtype)
     else:
@@ -169,32 +157,32 @@ def _pingpong8_body(
         offs = ti * BLOCK + base
         x0 = tl.load(p0 + offs)
         x1 = tl.load(p1 + offs)
-        tl.store(p0 + offs, _clamp_op(x0, v0, False))
+        tl.store(p0 + offs, _clamp_op(x0, v0))
         x2 = tl.load(p2 + offs)
-        tl.store(p1 + offs, _clamp_op(x1, v1, False))
+        tl.store(p1 + offs, _clamp_op(x1, v1))
         x3 = tl.load(p3 + offs)
-        tl.store(p2 + offs, _clamp_op(x2, v2, False))
+        tl.store(p2 + offs, _clamp_op(x2, v2))
         x4 = tl.load(p4 + offs)
-        tl.store(p3 + offs, _clamp_op(x3, v3, False))
+        tl.store(p3 + offs, _clamp_op(x3, v3))
         x5 = tl.load(p5 + offs)
-        tl.store(p4 + offs, _clamp_op(x4, v4, False))
+        tl.store(p4 + offs, _clamp_op(x4, v4))
         x6 = tl.load(p6 + offs)
-        tl.store(p5 + offs, _clamp_op(x5, v5, False))
+        tl.store(p5 + offs, _clamp_op(x5, v5))
         x7 = tl.load(p7 + offs)
-        tl.store(p6 + offs, _clamp_op(x6, v6, False))
-        tl.store(p7 + offs, _clamp_op(x7, v7, False))
+        tl.store(p6 + offs, _clamp_op(x6, v6))
+        tl.store(p7 + offs, _clamp_op(x7, v7))
     if full_end < t_hi:
         ti = full_end.to(tl.int64) if I64 else full_end
         offs = ti * BLOCK + base
         m = offs < n
-        tl.store(p0 + offs, _clamp_op(tl.load(p0 + offs, mask=m), v0, False), mask=m)
-        tl.store(p1 + offs, _clamp_op(tl.load(p1 + offs, mask=m), v1, False), mask=m)
-        tl.store(p2 + offs, _clamp_op(tl.load(p2 + offs, mask=m), v2, False), mask=m)
-        tl.store(p3 + offs, _clamp_op(tl.load(p3 + offs, mask=m), v3, False), mask=m)
-        tl.store(p4 + offs, _clamp_op(tl.load(p4 + offs, mask=m), v4, False), mask=m)
-        tl.store(p5 + offs, _clamp_op(tl.load(p5 + offs, mask=m), v5, False), mask=m)
-        tl.store(p6 + offs, _clamp_op(tl.load(p6 + offs, mask=m), v6, False), mask=m)
-        tl.store(p7 + offs, _clamp_op(tl.load(p7 + offs, mask=m), v7, False), mask=m)
+        tl.store(p0 + offs, _clamp_op(tl.load(p0 + offs, mask=m), v0), mask=m)
+        tl.store(p1 + offs, _clamp_op(tl.load(p1 + offs, mask=m), v1), mask=m)
+        tl.store(p2 + offs, _clamp_op(tl.load(p2 + offs, mask=m), v2), mask=m)
+        tl.store(p3 + offs, _clamp_op(tl.load(p3 + offs, mask=m), v3), mask=m)
+        tl.store(p4 + offs, _clamp_op(tl.load(p4 + offs, mask=m), v4), mask=m)
+        tl.store(p5 + offs, _clamp_op(tl.load(p5 + offs, mask=m), v5), mask=m)
+        tl.store(p6 + offs, _clamp_op(tl.load(p6 + offs, mask=m), v6), mask=m)
+        tl.store(p7 + offs, _clamp_op(tl.load(p7 + offs, mask=m), v7), mask=m)
 
 
 @libentry(cache_binding=True)
@@ -317,7 +305,6 @@ def _flat_slot_run(
     lo_g,
     hi_g,
     BLOCK: tl.constexpr,
-    STRICT_ZERO: tl.constexpr,
     I64: tl.constexpr,
     IS_FP64_BITS: tl.constexpr,
 ):
@@ -340,25 +327,19 @@ def _flat_slot_run(
             o1 = t1 * BLOCK + base
             x0 = tl.load(p + o0)
             x1 = tl.load(p + o1)
-            tl.store(p + o0, _clamp_op(x0, sv, False, IS_FP64_BITS))
-            tl.store(p + o1, _clamp_op(x1, sv, False, IS_FP64_BITS))
+            tl.store(p + o0, _clamp_op(x0, sv, IS_FP64_BITS))
+            tl.store(p + o1, _clamp_op(x1, sv, IS_FP64_BITS))
         rem = t_lo + 2 * n_pairs
         if rem < full_end:
             t0 = rem.to(tl.int64) if I64 else rem
             o0 = t0 * BLOCK + base
-            tl.store(p + o0, _clamp_op(tl.load(p + o0), sv, False, IS_FP64_BITS))
+            tl.store(p + o0, _clamp_op(tl.load(p + o0), sv, IS_FP64_BITS))
         if full_end < t_hi:
             t0 = full_end.to(tl.int64) if I64 else full_end
             o0 = t0 * BLOCK + base
             m = o0 < n
             x0 = tl.load(p + o0, mask=m)
-            if STRICT_ZERO:
-                width: tl.constexpr = 256 // p.dtype.element_ty.primitive_bitwidth
-                tail = o0 >= n - n % width
-                out = _clamp_op(x0, sv, STRICT_ZERO, IS_FP64_BITS, tail)
-            else:
-                out = _clamp_op(x0, sv, False, IS_FP64_BITS)
-            tl.store(p + o0, out, mask=m)
+            tl.store(p + o0, _clamp_op(x0, sv, IS_FP64_BITS), mask=m)
 
 
 @libentry(cache_binding=True)
@@ -429,7 +410,6 @@ def _clamp_flat_multi_kernel(
     c15,
     c16,
     BLOCK: tl.constexpr,
-    STRICT_ZERO: tl.constexpr,
     I64: tl.constexpr,
     IS_FP64_BITS: tl.constexpr = False,
 ):
@@ -441,52 +421,22 @@ def _clamp_flat_multi_kernel(
     hi_g = ((pid + 1) * total_tiles) // num_progs
     if lo_g >= hi_g:
         return
-    _flat_slot_run(p0, s0, n0, 0, c1, lo_g, hi_g, BLOCK, STRICT_ZERO, I64, IS_FP64_BITS)
-    _flat_slot_run(
-        p1, s1, n1, c1, c2, lo_g, hi_g, BLOCK, STRICT_ZERO, I64, IS_FP64_BITS
-    )
-    _flat_slot_run(
-        p2, s2, n2, c2, c3, lo_g, hi_g, BLOCK, STRICT_ZERO, I64, IS_FP64_BITS
-    )
-    _flat_slot_run(
-        p3, s3, n3, c3, c4, lo_g, hi_g, BLOCK, STRICT_ZERO, I64, IS_FP64_BITS
-    )
-    _flat_slot_run(
-        p4, s4, n4, c4, c5, lo_g, hi_g, BLOCK, STRICT_ZERO, I64, IS_FP64_BITS
-    )
-    _flat_slot_run(
-        p5, s5, n5, c5, c6, lo_g, hi_g, BLOCK, STRICT_ZERO, I64, IS_FP64_BITS
-    )
-    _flat_slot_run(
-        p6, s6, n6, c6, c7, lo_g, hi_g, BLOCK, STRICT_ZERO, I64, IS_FP64_BITS
-    )
-    _flat_slot_run(
-        p7, s7, n7, c7, c8, lo_g, hi_g, BLOCK, STRICT_ZERO, I64, IS_FP64_BITS
-    )
-    _flat_slot_run(
-        p8, s8, n8, c8, c9, lo_g, hi_g, BLOCK, STRICT_ZERO, I64, IS_FP64_BITS
-    )
-    _flat_slot_run(
-        p9, s9, n9, c9, c10, lo_g, hi_g, BLOCK, STRICT_ZERO, I64, IS_FP64_BITS
-    )
-    _flat_slot_run(
-        p10, s10, n10, c10, c11, lo_g, hi_g, BLOCK, STRICT_ZERO, I64, IS_FP64_BITS
-    )
-    _flat_slot_run(
-        p11, s11, n11, c11, c12, lo_g, hi_g, BLOCK, STRICT_ZERO, I64, IS_FP64_BITS
-    )
-    _flat_slot_run(
-        p12, s12, n12, c12, c13, lo_g, hi_g, BLOCK, STRICT_ZERO, I64, IS_FP64_BITS
-    )
-    _flat_slot_run(
-        p13, s13, n13, c13, c14, lo_g, hi_g, BLOCK, STRICT_ZERO, I64, IS_FP64_BITS
-    )
-    _flat_slot_run(
-        p14, s14, n14, c14, c15, lo_g, hi_g, BLOCK, STRICT_ZERO, I64, IS_FP64_BITS
-    )
-    _flat_slot_run(
-        p15, s15, n15, c15, c16, lo_g, hi_g, BLOCK, STRICT_ZERO, I64, IS_FP64_BITS
-    )
+    _flat_slot_run(p0, s0, n0, 0, c1, lo_g, hi_g, BLOCK, I64, IS_FP64_BITS)
+    _flat_slot_run(p1, s1, n1, c1, c2, lo_g, hi_g, BLOCK, I64, IS_FP64_BITS)
+    _flat_slot_run(p2, s2, n2, c2, c3, lo_g, hi_g, BLOCK, I64, IS_FP64_BITS)
+    _flat_slot_run(p3, s3, n3, c3, c4, lo_g, hi_g, BLOCK, I64, IS_FP64_BITS)
+    _flat_slot_run(p4, s4, n4, c4, c5, lo_g, hi_g, BLOCK, I64, IS_FP64_BITS)
+    _flat_slot_run(p5, s5, n5, c5, c6, lo_g, hi_g, BLOCK, I64, IS_FP64_BITS)
+    _flat_slot_run(p6, s6, n6, c6, c7, lo_g, hi_g, BLOCK, I64, IS_FP64_BITS)
+    _flat_slot_run(p7, s7, n7, c7, c8, lo_g, hi_g, BLOCK, I64, IS_FP64_BITS)
+    _flat_slot_run(p8, s8, n8, c8, c9, lo_g, hi_g, BLOCK, I64, IS_FP64_BITS)
+    _flat_slot_run(p9, s9, n9, c9, c10, lo_g, hi_g, BLOCK, I64, IS_FP64_BITS)
+    _flat_slot_run(p10, s10, n10, c10, c11, lo_g, hi_g, BLOCK, I64, IS_FP64_BITS)
+    _flat_slot_run(p11, s11, n11, c11, c12, lo_g, hi_g, BLOCK, I64, IS_FP64_BITS)
+    _flat_slot_run(p12, s12, n12, c12, c13, lo_g, hi_g, BLOCK, I64, IS_FP64_BITS)
+    _flat_slot_run(p13, s13, n13, c13, c14, lo_g, hi_g, BLOCK, I64, IS_FP64_BITS)
+    _flat_slot_run(p14, s14, n14, c14, c15, lo_g, hi_g, BLOCK, I64, IS_FP64_BITS)
+    _flat_slot_run(p15, s15, n15, c15, c16, lo_g, hi_g, BLOCK, I64, IS_FP64_BITS)
 
 
 # ---- Kernel 3: Unified persistent strided kernel (1D / 2D / N-D) ----
@@ -519,7 +469,6 @@ def _clamp_strided_persist_kernel(
     BLOCK: tl.constexpr,
     CONTIG_INNER: tl.constexpr,
     SPAN_DMA: tl.constexpr,
-    STRICT_ZERO: tl.constexpr,
     IS_FP64_BITS: tl.constexpr = False,
 ):
     """Unified persistent kernel for arbitrary non-contiguous strided views."""
@@ -565,13 +514,7 @@ def _clamp_strided_persist_kernel(
         if CONTIG_INNER:
             ptr = p + row_off + start + col_base_i32
             x = tl.load(ptr, mask=m)
-            if STRICT_ZERO:
-                width: tl.constexpr = 256 // p.dtype.element_ty.primitive_bitwidth
-                tail = start + col_base_i32 >= inner_len - inner_len % width
-                out = _clamp_op(x, sv, STRICT_ZERO, IS_FP64_BITS, tail)
-            else:
-                out = _clamp_op(x, sv, False, IS_FP64_BITS)
-            tl.store(ptr, out, mask=m)
+            tl.store(ptr, _clamp_op(x, sv, IS_FP64_BITS), mask=m)
         elif SPAN_DMA:
             ptr = p + row_off + start + col_base_i32
             if is_pow2_st:
@@ -580,12 +523,12 @@ def _clamp_strided_persist_kernel(
                 cols_i32 = ct.to(tl.int32) * BLOCK + col_base_i32
                 sel = (cols_i32 - (cols_i32 // inner_st) * inner_st) == 0
             x = tl.load(ptr, mask=m)
-            clamped = _clamp_op(x, sv, STRICT_ZERO, IS_FP64_BITS)
+            clamped = _clamp_op(x, sv, IS_FP64_BITS)
             tl.store(ptr, tl.where(sel, clamped, x), mask=m)
         else:
             ptr = p + row_off + (start + col_base_i32) * st_i64
             x = tl.load(ptr, mask=m)
-            tl.store(ptr, _clamp_op(x, sv, STRICT_ZERO, IS_FP64_BITS), mask=m)
+            tl.store(ptr, _clamp_op(x, sv, IS_FP64_BITS), mask=m)
 
 
 # ---------------------------------------------------------------------------
@@ -760,14 +703,13 @@ def _launch_flat_multi(ts, ss, num_cores):
     dtype = t0.dtype
     is_fp64 = dtype is torch.float64
     itemsize = dtype.itemsize
-    strict = dtype.is_floating_point and 0.0 in ss
     numels = list(map(_NUMEL, ts))
     max_n = max(numels)
     total_n = sum(numels)
     i64 = max_n > _INT32_MAX
 
     max_blk = 16384 if itemsize <= 2 else (8192 if itemsize == 4 else 2048)
-    if strict or not dtype.is_floating_point:
+    if not dtype.is_floating_point:
         max_blk = min(max_blk, 2048)
     if total_n <= max_blk * num_cores:
         blk = _next_pow2(max(total_n // num_cores, 256), lo=256, hi=max_blk)
@@ -797,10 +739,9 @@ def _launch_flat_multi(ts, ss, num_cores):
             *n_args,
             *c_args,
             BLOCK=blk,
-            STRICT_ZERO=strict,
             I64=i64,
             IS_FP64_BITS=is_fp64,
-            multibuffer=(itemsize <= 4 and not strict),
+            multibuffer=(itemsize <= 4),
         )
 
 
@@ -854,7 +795,7 @@ def _launch_strided_single(t, s, num_cores):
         blk = _next_pow2(inner_len, lo=256, hi=max_blk)
     elif span_dma:
         inner_len = span_len_cand
-        max_blk = 2048 if (dtype is torch.bfloat16 or itemsize == 4 or s == 0) else 4096
+        max_blk = 2048 if (dtype is torch.bfloat16 or itemsize == 4) else 4096
         blk = _next_pow2(inner_len, lo=256, hi=max_blk)
     else:
         inner_len = inner_sz
@@ -886,7 +827,6 @@ def _launch_strided_single(t, s, num_cores):
             BLOCK=blk,
             CONTIG_INNER=contig_inner,
             SPAN_DMA=span_dma,
-            STRICT_ZERO=dtype.is_floating_point and s == 0.0,
             IS_FP64_BITS=is_fp64,
             multibuffer=False,
         )
@@ -908,9 +848,7 @@ def _dispatch_flat_group(ts, ss, num_cores):
                 batch_ts = ts[i : i + batch_len]
                 batch_ss = ss[i : i + batch_len]
                 n0 = _NUMEL(batch_ts[0])
-                if not (dtype.is_floating_point and 0.0 in batch_ss) and all(
-                    _NUMEL(t) == n0 for t in batch_ts[1:]
-                ):
+                if all(_NUMEL(t) == n0 for t in batch_ts[1:]):
                     _launch_homo_pingpong(batch_ts, batch_ss, num_cores)
                     i += batch_len
                     continue

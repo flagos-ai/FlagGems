@@ -14,6 +14,7 @@
 
 
 import logging
+import math
 
 import pytest
 import torch
@@ -21,6 +22,34 @@ import torch
 import flag_gems
 
 from . import accuracy_utils as utils
+
+
+def _aten_ref(tensor):
+    """Build an ATen reference, falling back to CPU where torch_npu native diverges."""
+    ref = utils.to_reference(tensor.clone())
+    return ref.cpu() if flag_gems.vendor_name == "ascend" else ref
+
+
+def _assert_zero_signs(actual, ref, orig, scalar):
+    """Verify zero sign bits everywhere except opposite-sign zero ties.
+
+    IEEE 754 minNum / PyTorch ATen leaves the sign of min(+0.0, -0.0) and
+    min(-0.0, +0.0) implementation-defined (CPU scalar, AArch64 NEON, CUDA,
+    and AscendC disagree on mixed-zero ties), whereas same-sign zeros and
+    positive values clamped to +/-0.0 have a unique sign across all backends.
+    """
+    actual_cpu = actual.cpu()
+    ref_cpu = ref.cpu()
+    orig_cpu = orig.cpu()
+    zeros = ref_cpu == 0
+    if scalar == 0.0:
+        s_neg = math.copysign(1.0, scalar) < 0.0
+        mixed_zero_tie = (orig_cpu == 0) & (torch.signbit(orig_cpu) != s_neg)
+        zeros = zeros & ~mixed_zero_tie
+    if zeros.any():
+        utils.gems_assert_equal(
+            torch.signbit(actual_cpu)[zeros], torch.signbit(ref_cpu)[zeros]
+        )
 
 
 @pytest.mark.foreach_clamp_max_scalar_list_
@@ -81,19 +110,19 @@ def test_foreach_clamp_max_scalar_list_special(dtype):
     tensors = [
         torch.tensor(values, device=flag_gems.device, dtype=dtype) for _ in scalars
     ]
+    origs = [t.cpu().clone() for t in tensors]
     refs = [utils.to_reference(t.clone()) for t in tensors]
     assert torch.ops.aten._foreach_clamp_max_.ScalarList(refs, scalars) is None
     assert flag_gems._foreach_clamp_max__ScalarList(tensors, scalars) is None
-    for x, ref in zip(tensors, refs):
+    for x, ref, orig, s in zip(tensors, refs, origs, scalars):
         utils.gems_assert_equal(x, ref, equal_nan=True)
-        zeros = ref.cpu() == 0
-        utils.gems_assert_equal(
-            torch.signbit(x.cpu())[zeros], torch.signbit(ref.cpu())[zeros]
-        )
+        _assert_zero_signs(x, ref, orig, s)
 
 
 @pytest.mark.foreach_clamp_max_scalar_list_
 def test_foreach_clamp_max_scalar_list_rejected():
+    # torch_npu native does not reject float/NaN scalars on int tensors or
+    # internal-overlap expanded views, so compare against CPU ATen on Ascend.
     x = torch.ones(5, device=flag_gems.device, dtype=torch.int32)
     for tensors, scalars in [
         ([x], []),
@@ -103,7 +132,7 @@ def test_foreach_clamp_max_scalar_list_rejected():
     ]:
         with pytest.raises(RuntimeError):
             torch.ops.aten._foreach_clamp_max_.ScalarList(
-                [utils.to_reference(x.clone()).expand(t.shape) for t in tensors],
+                [_aten_ref(x).expand(t.shape) for t in tensors],
                 scalars,
             )
         with pytest.raises(RuntimeError):
@@ -115,15 +144,17 @@ def test_foreach_clamp_max_scalar_list_rejected():
 def test_foreach_clamp_max_scalar_list_zero_tails(dtype):
     """Cover vectorized minima and the scalar remainder in the same call."""
     values = [0.0, -0.0, 1.0, -1.0] * 9 + [0.0, -0.0, 2.0]
+    scalars = [-0.0, 0.0]
     tensors = [
-        torch.tensor(values, dtype=dtype, device=flag_gems.device) for _ in range(2)
+        torch.tensor(values, dtype=dtype, device=flag_gems.device) for _ in scalars
     ]
+    origs = [t.cpu().clone() for t in tensors]
     refs = [utils.to_reference(t.clone()) for t in tensors]
-    assert torch.ops.aten._foreach_clamp_max_.ScalarList(refs, [-0.0, 0.0]) is None
-    assert flag_gems._foreach_clamp_max__ScalarList(tensors, [-0.0, 0.0]) is None
-    for x, ref in zip(tensors, refs):
+    assert torch.ops.aten._foreach_clamp_max_.ScalarList(refs, scalars) is None
+    assert flag_gems._foreach_clamp_max__ScalarList(tensors, scalars) is None
+    for x, ref, orig, s in zip(tensors, refs, origs, scalars):
         utils.gems_assert_equal(x, ref)
-        utils.gems_assert_equal(torch.signbit(x.cpu()), torch.signbit(ref.cpu()))
+        _assert_zero_signs(x, ref, orig, s)
 
 
 @pytest.mark.foreach_clamp_max_scalar_list_
@@ -149,6 +180,7 @@ def test_foreach_clamp_max_scalar_list_batched_views(dtype):
         torch.full((23, 83), float(i), dtype=dtype, device=flag_gems.device)
         for i in range(7)
     ]
+    origs = [x.cpu().clone() for x in tensors]
     refs = [utils.to_reference(x.clone()) for x in tensors]
     scalars = [-0.0, 0.0, -0.0, 0.0, 0.5, 0.5, 0.5]
 
@@ -157,9 +189,9 @@ def test_foreach_clamp_max_scalar_list_batched_views(dtype):
 
     assert torch.ops.aten._foreach_clamp_max_.ScalarList(views(refs), scalars) is None
     assert flag_gems._foreach_clamp_max__ScalarList(views(tensors), scalars) is None
-    for x, ref in zip(tensors, refs):
+    for x, ref, orig, s in zip(tensors, refs, origs, scalars):
         utils.gems_assert_equal(x, ref)
-        utils.gems_assert_equal(torch.signbit(x.cpu()), torch.signbit(ref.cpu()))
+        _assert_zero_signs(x, ref, orig, s)
 
 
 @pytest.mark.foreach_clamp_max_scalar_list_
@@ -214,10 +246,11 @@ def test_foreach_clamp_max_scalar_list_preflight(kind):
 @pytest.mark.foreach_clamp_max_scalar_list_
 def test_foreach_clamp_max_scalar_list_partial_update():
     # A scalar conversion error occurs during sequential ATen execution.
+    # torch_npu native silently casts 0.5 to int32 instead of raising.
     x = torch.arange(8, device=flag_gems.device, dtype=torch.float32)
     y = torch.ones(3, device=x.device, dtype=torch.int32)
     items = [x, x[1::2], y, x]
-    refs = [utils.to_reference(t.clone()) for t in (x, y)]
+    refs = [_aten_ref(t) for t in (x, y)]
     versions = (x._version, y._version)
     bounds = [4.0, 2.0, 0.5, -1.0]
     with pytest.raises(RuntimeError):
@@ -246,9 +279,11 @@ def test_foreach_clamp_max_scalar_list_grad(repeat):
         return y.detach(), x.grad
 
     x = torch.arange(10, dtype=torch.float32, device=flag_gems.device)
+    # torch_npu native races on repeated targets [y, y] and skips _version bumps.
+    ref_x = _aten_ref(x) if repeat else utils.to_reference(x.clone())
     refs = run(
         torch.ops.aten._foreach_clamp_max_.ScalarList,
-        utils.to_reference(x.clone()),
+        ref_x,
     )
     actual = run(flag_gems._foreach_clamp_max__ScalarList, x)
     for result, ref in zip(actual, refs):
