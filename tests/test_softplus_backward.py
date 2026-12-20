@@ -176,6 +176,13 @@ def test_backward_input_device_guard():
 )
 @pytest.mark.parametrize("layout", ["contiguous", "strided", "broadcast"])
 def test_backward_mixed_dtype_contract(grad_dtype, saved_dtype, destination, layout):
+    if flag_gems.vendor_name == "ascend" and (
+        torch.float64 in (grad_dtype, saved_dtype) or destination == torch.float64
+    ):
+        pytest.skip(
+            "Ascend Triton compiler does not support float64 conversions in "
+            "the softplus_backward kernel"
+        )
     if flag_gems.vendor_name == "enflame" and (
         grad_dtype != saved_dtype
         or torch.float64 in (grad_dtype, saved_dtype)
@@ -232,6 +239,13 @@ def test_backward_mixed_dtype_contract(grad_dtype, saved_dtype, destination, lay
 @pytest.mark.parametrize("destination", [None, torch.float32, torch.float64])
 @pytest.mark.parametrize("layout", ["contiguous", "strided", "broadcast"])
 def test_backward_integral_promotion(pair, destination, layout):
+    if flag_gems.vendor_name == "ascend" and (
+        torch.float64 in pair or destination == torch.float64
+    ):
+        pytest.skip(
+            "Ascend Triton compiler does not support float64 conversions in "
+            "the softplus_backward kernel"
+        )
     if flag_gems.vendor_name == "enflame":
         pytest.skip(
             "enflame GCU aten reference softplus_backward does not accept "
