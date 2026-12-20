@@ -24727,6 +24727,16 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.5'
+- id: transpose
+  description: 'Returns a metadata-only view with the selected dimensions swapped.'
+  for:
+  - transpose.int
+  labels:
+  - aten
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.5'
 - id: transpose_
   description: 'Swaps two dimensions of a tensor in place. This rewrites the sizes
     and
