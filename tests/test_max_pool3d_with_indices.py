@@ -66,7 +66,13 @@ def test_max_pool3d_with_indices(
     shape, kernel_size, stride, padding, dilation, ceil_mode, dtype
 ):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp, True)
+    has_dilation = (
+        any(d != 1 for d in dilation)
+        if isinstance(dilation, (list, tuple))
+        else dilation != 1
+    )
+    ref_src = inp.cpu() if (flag_gems.vendor_name == "ascend" and has_dilation) else inp
+    ref_inp = utils.to_reference(ref_src, True)
 
     ref_out, ref_indices = torch.ops.aten.max_pool3d_with_indices(
         ref_inp,
@@ -109,3 +115,113 @@ def test_max_pool3d_with_indices_ties(dtype):
     assert torch.equal(
         res_indices.to(torch.int64).cpu(), ref_indices.to(torch.int64).cpu()
     )
+
+
+@pytest.mark.max_pool3d_with_indices
+def test_max_pool3d_with_indices_log(caplog):
+    """Verify public dispatch emits the expected backend DEBUG log."""
+    inp = torch.randn((1, 2, 4, 4, 4), dtype=torch.float32, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp, True)
+    ref_out, ref_indices = torch.ops.aten.max_pool3d_with_indices(
+        ref_inp, 2, 2, 0, 1, False
+    )
+    with caplog.at_level(
+        "DEBUG", logger=utils.gems_log_logger(flag_gems.max_pool3d_with_indices)
+    ):
+        res_out, res_indices = flag_gems.max_pool3d_with_indices(inp, 2, 2, 0, 1, False)
+    expected = (
+        f"{utils.gems_log_prefix(flag_gems.max_pool3d_with_indices)} "
+        "MAX_POOL3D_WITH_INDICES"
+    )
+    assert expected in caplog.text
+    utils.gems_assert_close(res_out, ref_out, torch.float32)
+    utils.gems_assert_equal(res_indices.to(torch.int64), ref_indices.to(torch.int64))
+
+
+@pytest.mark.max_pool3d_with_indices
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_max_pool3d_with_indices_non_contiguous_and_readonly(dtype):
+    """Verify non-contiguous 5-D views match reference and do not mutate input."""
+    base = torch.randn((2, 4, 8, 10, 12), dtype=dtype, device=flag_gems.device)
+    inp = base.permute(0, 1, 2, 4, 3)[:, :, ::1, 1:9, 1:9]
+    assert not inp.is_contiguous()
+    inp_snapshot = utils.to_reference(inp.clone())
+    ref_inp = utils.to_reference(inp, True)
+
+    ref_out, ref_indices = torch.ops.aten.max_pool3d_with_indices(
+        ref_inp, 3, 2, 1, 1, False
+    )
+    res_out, res_indices = flag_gems.max_pool3d_with_indices(inp, 3, 2, 1, 1, False)
+
+    utils.gems_assert_equal(inp, inp_snapshot)
+    utils.gems_assert_close(res_out, ref_out, dtype)
+    utils.gems_assert_equal(res_indices.to(torch.int64), ref_indices.to(torch.int64))
+
+
+@pytest.mark.max_pool3d_with_indices
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_max_pool3d_with_indices_empty(dtype):
+    """Verify empty 5-D batch tensors return properly shaped empty outputs."""
+    inp = torch.empty((0, 3, 8, 8, 8), dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp, True)
+
+    ref_out, ref_indices = torch.ops.aten.max_pool3d_with_indices(
+        ref_inp, 3, 2, 1, 1, False
+    )
+    res_out, res_indices = flag_gems.max_pool3d_with_indices(inp, 3, 2, 1, 1, False)
+
+    assert res_out.shape == ref_out.shape
+    assert res_indices.shape == ref_indices.shape
+    assert res_indices.dtype == torch.int64
+
+
+@pytest.mark.max_pool3d_with_indices
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_max_pool3d_with_indices_ascend_edge_contracts(dtype):
+    """Verify NaN propagation, all -inf windows, 4-D input, empty stride, and padded dilation."""
+    if flag_gems.vendor_name != "ascend":
+        pytest.skip("Ascend-specific edge contract coverage")
+
+    # 1. NaN propagation (last NaN in scan order) & all -inf (first valid index)
+    inp_special = torch.tensor(
+        [
+            [
+                [
+                    [[float("nan"), 5.0], [10.0, float("nan")]],
+                    [[1.0, 2.0], [3.0, 4.0]],
+                ],
+                [
+                    [[float("-inf"), float("-inf")], [float("-inf"), float("-inf")]],
+                    [[float("-inf"), float("-inf")], [float("-inf"), float("-inf")]],
+                ],
+            ]
+        ],
+        dtype=dtype,
+        device=flag_gems.device,
+    )
+    ref_out, ref_idx = torch.ops.aten.max_pool3d_with_indices(
+        inp_special.cpu().to(torch.float32), 2, 2, 0, 1, False
+    )
+    res_out, res_idx = flag_gems.max_pool3d_with_indices(inp_special, 2, 2, 0, 1, False)
+    utils.gems_assert_equal(res_out.to(torch.float32), ref_out, equal_nan=True)
+    utils.gems_assert_equal(res_idx.to(torch.int64), ref_idx.to(torch.int64))
+
+    # 2. 4-D (C, D, H, W) input and empty stride=[] (ATen default = kernel_size)
+    inp_4d = torch.randn((4, 6, 8, 8), dtype=dtype, device=flag_gems.device)
+    ref_out4, ref_idx4 = torch.ops.aten.max_pool3d_with_indices(
+        inp_4d.cpu().to(torch.float32), [2, 2, 2], [], [0, 0, 0], [1, 1, 1], False
+    )
+    res_out4, res_idx4 = flag_gems.max_pool3d_with_indices(
+        inp_4d, [2, 2, 2], [], [0, 0, 0], [1, 1, 1], False
+    )
+    utils.gems_assert_close(res_out4, ref_out4, dtype)
+    utils.gems_assert_equal(res_idx4.to(torch.int64), ref_idx4.to(torch.int64))
+
+    # 3. Padded dilation (exercises general fallback kernel cleanly)
+    inp_dil = torch.randn((1, 2, 7, 7, 7), dtype=dtype, device=flag_gems.device)
+    ref_od, ref_id = torch.ops.aten.max_pool3d_with_indices(
+        inp_dil.cpu().to(torch.float32), 2, 1, 1, 2, False
+    )
+    res_od, res_id = flag_gems.max_pool3d_with_indices(inp_dil, 2, 1, 1, 2, False)
+    utils.gems_assert_close(res_od, ref_od, dtype)
+    utils.gems_assert_equal(res_id.to(torch.int64), ref_id.to(torch.int64))
