@@ -29,6 +29,10 @@ Tensor = torch.Tensor
 
 logger = logging.getLogger(__name__)
 
+# grid.x is capped by several backends (65535 on Ascend and Enflame GCU), so
+# the backward kernels grid-stride over rows from this cap.
+_MAX_GRID_X = 65535
+
 
 @triton.jit
 def tl_cummax(input, index, axis=0):
@@ -585,36 +589,40 @@ def cummaxmin_backward_kernel(
     reduction_size,
     inner_size,
     red_stride,
+    num_rows,
     BLOCK_SIZE: tl.constexpr,
 ):
     """Backward for cummax/cummin when the reduction axis is the last (inner_size == 1).
 
     The logical layout is [outer, reduction, inner] where ``dim`` is the reduction
     axis. Program id 0 indexes an (outer, inner) pair packed as
-    ``row = outer * inner_size + inner``. Each grad element at reduction position
-    ``i`` scatters (atomic add) into grad_input at the reduction position given by
+    ``row = outer * inner_size + inner`` and grid-strides over rows when the
+    launch grid is capped. Each grad element at reduction position ``i``
+    scatters (atomic add) into grad_input at the reduction position given by
     ``indices``, keeping outer/inner fixed. Accumulation is done in float32.
     """
-    row = tl.program_id(0)
-    outer = row // inner_size
-    inner = row % inner_size
+    pid = tl.program_id(0)
+    num_programs = tl.num_programs(0)
+    for row in range(pid, num_rows, num_programs):
+        outer = row // inner_size
+        inner = row % inner_size
 
-    base = outer * (reduction_size * inner_size) + inner
+        base = outer * (reduction_size * inner_size) + inner
 
-    grad_base = grad_ptr + base
-    indices_base = indices_ptr + base
-    grad_input_base = grad_input_ptr + base
+        grad_base = grad_ptr + base
+        indices_base = indices_ptr + base
+        grad_input_base = grad_input_ptr + base
 
-    for block_start in range(0, reduction_size, BLOCK_SIZE):
-        pos = block_start + tl.arange(0, BLOCK_SIZE)
-        mask = pos < reduction_size
+        for block_start in range(0, reduction_size, BLOCK_SIZE):
+            pos = block_start + tl.arange(0, BLOCK_SIZE)
+            mask = pos < reduction_size
 
-        off = pos * red_stride
-        g = tl.load(grad_base + off, mask=mask, other=0.0).to(tl.float32)
-        t = tl.load(indices_base + off, mask=mask, other=0)
+            off = pos * red_stride
+            g = tl.load(grad_base + off, mask=mask, other=0.0).to(tl.float32)
+            t = tl.load(indices_base + off, mask=mask, other=0)
 
-        # Scatter to target reduction position (same outer/inner row).
-        tl.atomic_add(grad_input_base + t * red_stride, g, mask=mask)
+            # Scatter to target reduction position (same outer/inner row).
+            tl.atomic_add(grad_input_base + t * red_stride, g, mask=mask)
 
 
 @triton.jit
@@ -624,35 +632,39 @@ def cummaxmin_backward_inner_kernel(
     grad_input_ptr,
     reduction_size,
     inner_size,
+    num_rows,
     BLOCK_SIZE: tl.constexpr,
 ):
     """Coalesced backward variant for inner_size > 1 (reduction axis is interior).
 
-    Program id 0 indexes an (outer, r) pair as ``row = outer * reduction_size + r``.
-    Threads vectorize over the contiguous inner axis (stride 1), so grad and
-    indices loads are fully coalesced. Each element ``grad[outer, r, j]`` scatters
-    into ``grad_input[outer, t, j]`` where ``t = indices[outer, r, j]``, keeping the
+    Program id 0 indexes an (outer, r) pair as ``row = outer * reduction_size + r``
+    and grid-strides over rows when the launch grid is capped. Threads vectorize
+    over the contiguous inner axis (stride 1), so grad and indices loads are
+    fully coalesced. Each element ``grad[outer, r, j]`` scatters into
+    ``grad_input[outer, t, j]`` where ``t = indices[outer, r, j]``, keeping the
     inner column ``j`` fixed. Accumulation is done in float32.
     """
-    row = tl.program_id(0)
-    outer = row // reduction_size
+    pid = tl.program_id(0)
+    num_programs = tl.num_programs(0)
+    for row in range(pid, num_rows, num_programs):
+        outer = row // reduction_size
 
-    outer_base = outer * (reduction_size * inner_size)
-    src_base = outer_base + row % reduction_size * inner_size
+        outer_base = outer * (reduction_size * inner_size)
+        src_base = outer_base + row % reduction_size * inner_size
 
-    grad_base = grad_ptr + src_base
-    indices_base = indices_ptr + src_base
+        grad_base = grad_ptr + src_base
+        indices_base = indices_ptr + src_base
 
-    for block_start in range(0, inner_size, BLOCK_SIZE):
-        j = block_start + tl.arange(0, BLOCK_SIZE)
-        mask = j < inner_size
+        for block_start in range(0, inner_size, BLOCK_SIZE):
+            j = block_start + tl.arange(0, BLOCK_SIZE)
+            mask = j < inner_size
 
-        g = tl.load(grad_base + j, mask=mask, other=0.0).to(tl.float32)
-        t = tl.load(indices_base + j, mask=mask, other=0)
+            g = tl.load(grad_base + j, mask=mask, other=0.0).to(tl.float32)
+            t = tl.load(indices_base + j, mask=mask, other=0)
 
-        # Target keeps inner column j fixed, varies reduction position by t.
-        out_off = outer_base + t * inner_size + j
-        tl.atomic_add(grad_input_ptr + out_off, g, mask=mask)
+            # Target keeps inner column j fixed, varies reduction position by t.
+            out_off = outer_base + t * inner_size + j
+            tl.atomic_add(grad_input_ptr + out_off, g, mask=mask)
 
 
 def cummaxmin_backward(
@@ -704,7 +716,7 @@ def cummaxmin_backward(
         # Reduction axis is last (stride 1): vectorize over reduction, coalesced.
         num_rows = outer_size * inner_size
         BLOCK_SIZE = min(triton.next_power_of_2(max(reduction_size, 1)), 1024)
-        grid = (num_rows,)
+        grid = (min(num_rows, _MAX_GRID_X),)
         with torch_device_fn.device(grad_output.device):
             cummaxmin_backward_kernel[grid](
                 grad_c,
@@ -713,13 +725,15 @@ def cummaxmin_backward(
                 reduction_size,
                 inner_size,
                 inner_size,  # red_stride == inner_size == 1
+                num_rows,
                 BLOCK_SIZE,
             )
     else:
         # Reduction axis is interior: vectorize over the contiguous inner axis
         # so grad/indices loads and scatter are coalesced.
+        num_rows = outer_size * reduction_size
         BLOCK_SIZE = min(triton.next_power_of_2(max(inner_size, 1)), 1024)
-        grid = (outer_size * reduction_size,)
+        grid = (min(num_rows, _MAX_GRID_X),)
         with torch_device_fn.device(grad_output.device):
             cummaxmin_backward_inner_kernel[grid](
                 grad_c,
@@ -727,6 +741,7 @@ def cummaxmin_backward(
                 grad_input_f32,
                 reduction_size,
                 inner_size,
+                num_rows,
                 BLOCK_SIZE,
             )
 

@@ -111,3 +111,33 @@ def test_cummaxmin_backward(shape, dtype, reduce_op):
     res_out = flag_gems.cummaxmin_backward(grad, inp, indices, dim)
 
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=shape[dim])
+
+
+@pytest.mark.cummaxmin_backward
+@pytest.mark.skipif(
+    utils.SkipVersion("triton", "<3.0"),
+    reason="Feature requires Triton >= 3.0.",
+)
+@pytest.mark.parametrize(
+    "shape,dim",
+    [
+        ((70000, 8), -1),  # inner_size == 1: rows = 70000 > 65535
+        ((2, 40000, 2), 1),  # inner_size > 1: rows = 2 * 40000 > 65535
+    ],
+)
+@pytest.mark.parametrize("reduce_op", ["cummax", "cummin"])
+def test_cummaxmin_backward_grid_cap(shape, dim, reduce_op):
+    inp = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    grad = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+
+    reduce_fn = torch.cummax if reduce_op == "cummax" else torch.cummin
+    _, indices = reduce_fn(inp, dim=dim)
+
+    ref_grad = utils.to_reference(grad, True)
+    ref_indices = utils.to_reference(indices)
+    ref_out = torch.zeros(shape, dtype=ref_grad.dtype, device=ref_grad.device)
+    ref_out.scatter_add_(dim, ref_indices, ref_grad)
+
+    res_out = flag_gems.cummaxmin_backward(grad, inp, indices, dim)
+
+    utils.gems_assert_close(res_out, ref_out, torch.float32, reduce_dim=shape[dim])
