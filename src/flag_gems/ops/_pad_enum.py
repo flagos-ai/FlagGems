@@ -36,6 +36,8 @@ def _pad_enum_kernel(
     out_stride: tl.constexpr,
     in_stride: tl.constexpr,
     pad_left: tl.constexpr,
+    crop_start: tl.constexpr,
+    crop_size: tl.constexpr,
     NDIM: tl.constexpr,
     MODE: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -59,8 +61,10 @@ def _pad_enum_kernel(
         elif MODE == 1:  # replicate
             in_coord = tl.maximum(0, tl.minimum(j, in_shape[d] - 1))
         elif MODE == 2:  # circular
-            r = j % in_shape[d]
-            in_coord = tl.where(r < 0, r + in_shape[d], r)
+            # ATen crops the input by the negative padding first, then wraps
+            # inside the kept interval.
+            r = (j - crop_start[d]) % crop_size[d]
+            in_coord = tl.where(r < 0, r + crop_size[d], r) + crop_start[d]
         else:  # MODE == 0, reflect (reflect_101)
             if in_shape[d] == 1:
                 in_coord = tl.zeros((BLOCK,), dtype=tl.int32)
@@ -97,12 +101,17 @@ def _pad_enum(self, pad, mode, value=None):
     in_shape = list(inp.shape)
     out_shape = list(in_shape)
     pad_left = [0] * ndim
+    crop_start = [0] * ndim
+    crop_size = list(in_shape)
     for i in range(k):
         dim = ndim - 1 - i
         left = pad[2 * i]
         right = pad[2 * i + 1]
         out_shape[dim] = in_shape[dim] + left + right
         pad_left[dim] = left
+        # A negative padding crops the start or the end of the dimension.
+        crop_start[dim] = max(-left, 0)
+        crop_size[dim] = out_shape[dim] - max(left, 0) - max(right, 0)
 
     if mode == _MODE_REFLECT:
         for i in range(k):
@@ -114,7 +123,8 @@ def _pad_enum(self, pad, mode, value=None):
         for i in range(k):
             dim = ndim - 1 - i
             assert (
-                pad[2 * i] <= in_shape[dim] and pad[2 * i + 1] <= in_shape[dim]
+                max(pad[2 * i], 0) <= crop_size[dim]
+                and max(pad[2 * i + 1], 0) <= crop_size[dim]
             ), "Padding value causes wrapping around more than once"
 
     out = torch.empty(out_shape, dtype=inp.dtype, device=inp.device)
@@ -148,6 +158,8 @@ def _pad_enum(self, pad, mode, value=None):
             out_stride=tuple(out.stride()),
             in_stride=tuple(inp.stride()),
             pad_left=tuple(pad_left),
+            crop_start=tuple(crop_start),
+            crop_size=tuple(crop_size),
             NDIM=ndim,
             MODE=int(mode),
             BLOCK=BLOCK,
