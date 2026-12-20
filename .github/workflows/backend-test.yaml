@@ -16,6 +16,9 @@ on:
       changed_files:
         type: string
         default: ''
+      operator_markers:
+        type: string
+        default: ''
       ops:
         type: string
         default: ''
@@ -54,6 +57,7 @@ jobs:
       COMPILER: ${{ fromJSON(inputs.target).compiler }}
       TEST_MODE: ${{ inputs.test_mode }}
       CHANGED_FILES: ${{ inputs.test_mode == 'full' && '__ALL__' || inputs.changed_files }}
+      OPERATOR_MARKERS: ${{ inputs.operator_markers }}
       TOTAL_SHARDS: ${{ fromJSON(inputs.target).total_shards }}
       SHARD_INDEX: ${{ fromJSON(inputs.target).shard_index }}
       QUICK_TESTS: ${{ inputs.quick_tests && '1' || '' }}
