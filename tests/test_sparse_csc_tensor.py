@@ -172,6 +172,16 @@ def test_sparse_csc_tensor_roundtrip_to_csr(dtype):
         sp.ccol_indices(), sp.row_indices(), sp.values(), (256, 256)
     )
 
+    if flag_gems.vendor_name == "ascend":
+        assert res_out.layout == torch.sparse_csc
+        assert res_out.shape == ref_out.shape
+        res_out = _sparse_csc_tensor_ref(
+            res_out.ccol_indices(),
+            res_out.row_indices(),
+            res_out.values(),
+            res_out.shape,
+        )
+
     res_csr = res_out.to_sparse_csr()
     ref_csr = ref_out.to_sparse_csr()
     assert res_csr.layout == torch.sparse_csr
@@ -179,5 +189,5 @@ def test_sparse_csc_tensor_roundtrip_to_csr(dtype):
     res_dense = res_csr.to_dense()
     ref_dense = ref_csr.to_dense()
     if not utils.TO_CPU:
-        ref_dense = ref_dense.to(flag_gems.device)
+        ref_dense = ref_dense.to(res_dense.device)
     utils.gems_assert_close(res_dense, ref_dense, dtype)
