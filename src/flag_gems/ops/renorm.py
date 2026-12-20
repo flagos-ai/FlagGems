@@ -22,6 +22,7 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
 from flag_gems.utils import triton_lang_extension as tle
+from flag_gems.utils.constexpr_utils import tuple_at
 
 logger = logging.getLogger(__name__)
 
@@ -132,9 +133,9 @@ def renorm_backward_kernel(
     BLOCK_SIZE: tl.constexpr,
 ):
     pid = tle.program_id(0)
-    self_base = pid * SELF_STRIDES.value[DIM.value]
-    grad_base = pid * GRAD_STRIDES.value[DIM.value]
-    out_base = pid * OUT_STRIDES.value[DIM.value]
+    self_base = pid * tuple_at(SELF_STRIDES, DIM.value)
+    grad_base = pid * tuple_at(GRAD_STRIDES, DIM.value)
+    out_base = pid * tuple_at(OUT_STRIDES, DIM.value)
 
     norm_parts = tl.zeros([BLOCK_SIZE], tl.float32)
     dot_parts = tl.zeros([BLOCK_SIZE], tl.float32)
@@ -144,12 +145,12 @@ def renorm_backward_kernel(
         remainder = linear
         self_offset = tl.full([BLOCK_SIZE], self_base, tl.int64)
         grad_offset = tl.full([BLOCK_SIZE], grad_base, tl.int64)
-        for axis in tl.static_range(len(SHAPE.value) - 1, -1, -1):
+        for axis in tl.static_range(len(SHAPE) - 1, -1, -1):
             if axis != DIM.value:
-                coordinate = remainder % SHAPE.value[axis]
-                remainder //= SHAPE.value[axis]
-                self_offset += coordinate * SELF_STRIDES.value[axis]
-                grad_offset += coordinate * GRAD_STRIDES.value[axis]
+                coordinate = remainder % tuple_at(SHAPE, axis)
+                remainder //= tuple_at(SHAPE, axis)
+                self_offset += coordinate * tuple_at(SELF_STRIDES, axis)
+                grad_offset += coordinate * tuple_at(GRAD_STRIDES, axis)
         x = tl.load(self + self_offset, mask=mask, other=0.0).to(tl.float32)
         g = tl.load(grad + grad_offset, mask=mask, other=0.0).to(tl.float32)
         abs_x = tl.abs(x)
@@ -180,13 +181,13 @@ def renorm_backward_kernel(
         self_offset = tl.full([BLOCK_SIZE], self_base, tl.int64)
         grad_offset = tl.full([BLOCK_SIZE], grad_base, tl.int64)
         out_offset = tl.full([BLOCK_SIZE], out_base, tl.int64)
-        for axis in tl.static_range(len(SHAPE.value) - 1, -1, -1):
+        for axis in tl.static_range(len(SHAPE) - 1, -1, -1):
             if axis != DIM.value:
-                coordinate = remainder % SHAPE.value[axis]
-                remainder //= SHAPE.value[axis]
-                self_offset += coordinate * SELF_STRIDES.value[axis]
-                grad_offset += coordinate * GRAD_STRIDES.value[axis]
-                out_offset += coordinate * OUT_STRIDES.value[axis]
+                coordinate = remainder % tuple_at(SHAPE, axis)
+                remainder //= tuple_at(SHAPE, axis)
+                self_offset += coordinate * tuple_at(SELF_STRIDES, axis)
+                grad_offset += coordinate * tuple_at(GRAD_STRIDES, axis)
+                out_offset += coordinate * tuple_at(OUT_STRIDES, axis)
         x = tl.load(self + self_offset, mask=mask, other=0.0).to(tl.float32)
         g = tl.load(grad + grad_offset, mask=mask, other=0.0).to(tl.float32)
         if p_val == 1.0:

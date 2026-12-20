@@ -21,6 +21,7 @@ import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.utils import libentry
+from flag_gems.utils.constexpr_utils import tuple_at
 from flag_gems.utils.shape_utils import MemOverlap, has_internal_overlapping
 
 logger = logging.getLogger(__name__)
@@ -470,10 +471,10 @@ def put_backward_kernel(
         remaining = offsets
         grad_offsets = tl.zeros((BLOCK_SIZE,), dtype=tl.int64)
         for dim in tl.static_range(len(GRAD_SHAPE) - 1, -1, -1):
-            grad_offsets += (remaining % GRAD_SHAPE.value[dim]) * GRAD_STRIDES.value[
-                dim
-            ]
-            remaining //= GRAD_SHAPE.value[dim]
+            grad_offsets += (remaining % tuple_at(GRAD_SHAPE, dim)) * tuple_at(
+                GRAD_STRIDES, dim
+            )
+            remaining //= tuple_at(GRAD_SHAPE, dim)
 
     if WRITE_SELF:
         self_mask = offsets < N
@@ -514,9 +515,9 @@ def put_backward_kernel(
             source_grad_offsets = tl.zeros((BLOCK_SIZE,), dtype=tl.int64)
             for dim in tl.static_range(len(GRAD_SHAPE) - 1, -1, -1):
                 source_grad_offsets += (
-                    remaining % GRAD_SHAPE.value[dim]
-                ) * GRAD_STRIDES.value[dim]
-                remaining //= GRAD_SHAPE.value[dim]
+                    remaining % tuple_at(GRAD_SHAPE, dim)
+                ) * tuple_at(GRAD_STRIDES, dim)
+                remaining //= tuple_at(GRAD_SHAPE, dim)
         if ELEMS_PER_SLOT == 1:
             grad = tl.load(grad_ptr + source_grad_offsets, mask=source_mask, other=0.0)
             tl.store(grad_source_ptr + offsets, grad, mask=source_mask)

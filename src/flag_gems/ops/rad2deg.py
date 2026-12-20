@@ -22,6 +22,7 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, pointwise_dynamic
+from flag_gems.utils.constexpr_utils import tuple_at
 
 logger = logging.getLogger(__name__)
 
@@ -65,8 +66,8 @@ def rad2deg_backward_kernel(
         remaining = offsets
         input_offsets = tl.zeros((BLOCK_SIZE,), dtype=tl.int64)
         for dim in tl.static_range(len(SHAPE) - 1, -1, -1):
-            input_offsets += (remaining % SHAPE.value[dim]) * STRIDES.value[dim]
-            remaining //= SHAPE.value[dim]
+            input_offsets += (remaining % tuple_at(SHAPE, dim)) * tuple_at(STRIDES, dim)
+            remaining //= tuple_at(SHAPE, dim)
 
     grad = tl.load(grad_output_ptr + input_offsets, mask=mask, other=0.0)
     if IS_FP64:

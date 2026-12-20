@@ -21,6 +21,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.constexpr_utils import tuple_at
 
 logger = logging.getLogger(__name__)
 
@@ -29,9 +30,9 @@ logger = logging.getLogger(__name__)
 def _logical_offset(linear, shape: tl.constexpr, strides: tl.constexpr):
     offset = linear * 0
     for axis in tl.static_range(len(shape) - 1, -1, -1):
-        coordinate = linear % shape.value[axis]
-        linear = linear // shape.value[axis]
-        offset += coordinate * strides.value[axis]
+        coordinate = linear % tuple_at(shape, axis)
+        linear = linear // tuple_at(shape, axis)
+        offset += coordinate * tuple_at(strides, axis)
     return offset
 
 
@@ -59,9 +60,9 @@ def as_strided_scatter_backward_kernel(
     belongs_to_view = relative >= 0
     if HAS_SOURCE:
         for axis in tl.static_range(len(DECODE_SIZE)):
-            coordinate = relative // DECODE_STRIDE.value[axis]
-            belongs_to_view &= coordinate < DECODE_SIZE.value[axis]
-            relative -= coordinate * DECODE_STRIDE.value[axis]
+            coordinate = relative // tuple_at(DECODE_STRIDE, axis)
+            belongs_to_view &= coordinate < tuple_at(DECODE_SIZE, axis)
+            relative -= coordinate * tuple_at(DECODE_STRIDE, axis)
         belongs_to_view &= relative == 0
     else:
         belongs_to_view = False
@@ -78,9 +79,9 @@ def as_strided_scatter_backward_kernel(
         remaining = logical
         target = logical * 0 + STORAGE_OFFSET
         for axis in tl.static_range(len(VIEW_SIZE) - 1, -1, -1):
-            coordinate = remaining % VIEW_SIZE.value[axis]
-            remaining //= VIEW_SIZE.value[axis]
-            target += coordinate * VIEW_STRIDE.value[axis]
+            coordinate = remaining % tuple_at(VIEW_SIZE, axis)
+            remaining //= tuple_at(VIEW_SIZE, axis)
+            target += coordinate * tuple_at(VIEW_STRIDE, axis)
         src_grad_offset = _logical_offset(target, GRAD_SHAPE, GRAD_STRIDES)
         src_value = tl.load(grad_output + src_grad_offset, mask=src_mask)
         tl.store(grad_src + logical, src_value, mask=src_mask)
