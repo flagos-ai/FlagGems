@@ -54,3 +54,9 @@ def test_relu6_input_gradient_at_the_bounds():
     (ref_dx,) = torch.autograd.grad(ref_out, ref_x, torch.ones_like(ref_x))
     (dx,) = torch.autograd.grad(res_out, x, torch.ones_like(x))
     utils.gems_assert_equal(dx, ref_dx)
+
+
+@pytest.mark.relu6
+def test_relu6_cpu_input_gradient():
+    # The registration is for this backend: on the CPU the node of ATen stays.
+    cases.cpu_input_gradient(torch.nn.functional.relu6, "relu6")

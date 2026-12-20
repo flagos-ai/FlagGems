@@ -100,3 +100,15 @@ def test_selu__input_gradient(shape, dtype):
 @pytest.mark.selu_
 def test_selu__input_gradient_rules():
     cases.inplace_rules(flag_gems.selu_, "selu_", _selu_)
+
+
+@pytest.mark.selu
+def test_selu_cpu_input_gradient():
+    # The registration is for this backend: on the CPU the node of ATen stays.
+    cases.cpu_input_gradient(torch.nn.functional.selu, "selu")
+
+
+@pytest.mark.selu_
+def test_selu__cpu_input_gradient():
+    # The registration is for this backend: on the CPU the node of ATen stays.
+    cases.cpu_inplace_input_gradient(_selu_, "selu_")

@@ -41,3 +41,9 @@ def test_special_expit_input_gradient(shape, dtype):
     cases.input_gradient(
         flag_gems.special_expit, torch.special.expit, "special_expit", dtype, shape
     )
+
+
+@pytest.mark.special_expit
+def test_special_expit_cpu_input_gradient():
+    # The registration is for this backend: on the CPU the node of ATen stays.
+    cases.cpu_input_gradient(torch.special.expit, "special_expit")

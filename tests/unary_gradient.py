@@ -83,6 +83,34 @@ def inplace_input_gradient(op, reference, name, dtype, shape):
     utils.gems_assert_close(dx, ref_dx, dtype)
 
 
+def cpu_input_gradient(reference, name):
+    """A CPU tensor keeps the gradient of ATen while the operator is registered:
+    the registration is for this backend."""
+    x = torch.randn((19, 37), dtype=torch.float32, device="cpu").t().requires_grad_()
+    ref_x = x.detach().clone().requires_grad_()
+    grad = torch.randn_like(x, memory_format=torch.contiguous_format)
+
+    (ref_dx,) = torch.autograd.grad(reference(ref_x), ref_x, grad)
+    with flag_gems.use_gems(include=[name]):
+        (dx,) = torch.autograd.grad(reference(x), x, grad)
+    torch.testing.assert_close(dx, ref_dx)
+
+
+def cpu_inplace_input_gradient(reference, name):
+    """A CPU tensor of the graph keeps the gradient of ATen while the in-place
+    operator is registered."""
+
+    def gradient(value):
+        (dx,) = torch.autograd.grad(reference(torch.sin(value)).sum(), value)
+        return dx
+
+    x = torch.randn((19, 37), dtype=torch.float32, device="cpu").t().requires_grad_()
+    ref_dx = gradient(x.detach().clone().requires_grad_())
+    with flag_gems.use_gems(include=[name]):
+        dx = gradient(x)
+    torch.testing.assert_close(dx, ref_dx)
+
+
 def inplace_rules(op, name, reference):
     """The in-place `op` refuses a leaf and a tensor a node saved, as ATen does, and
     moves the version counter without autograd."""

@@ -81,3 +81,9 @@ def test_negative_fp8(shape, dtype):
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_negative_input_gradient(shape, dtype):
     cases.input_gradient(flag_gems.negative, torch.negative, "negative", dtype, shape)
+
+
+@pytest.mark.negative
+def test_negative_cpu_input_gradient():
+    # The registration is for this backend: on the CPU the node of ATen stays.
+    cases.cpu_input_gradient(torch.negative, "negative")

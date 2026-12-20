@@ -92,3 +92,9 @@ def test_negative__input_gradient(shape, dtype):
 @pytest.mark.negative_
 def test_negative__input_gradient_rules():
     cases.inplace_rules(flag_gems.negative_, "negative_", torch.negative_)
+
+
+@pytest.mark.negative_
+def test_negative__cpu_input_gradient():
+    # The registration is for this backend: on the CPU the node of ATen stays.
+    cases.cpu_inplace_input_gradient(torch.negative_, "negative_")

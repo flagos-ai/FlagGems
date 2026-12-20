@@ -2537,18 +2537,20 @@ _FULL_CONFIG = (
     ("neg_", neg_),
     # Autograd fallthrough: the entry points of unary_autograd record the node
     # themselves. Without it the Autograd key takes the fallback PyTorch keeps for
-    # operators without an autograd kernel, which warns in the backward pass.
+    # operators without an autograd kernel, which warns in the backward pass. It is
+    # on the key of this backend, the only one that has a FlagGems kernel: the
+    # generic Autograd key is hit by the tensors of every backend.
     (
         "negative",
         negative,
         None,
-        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     (
         "negative_",
         negative_,
         None,
-        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     (
         "nested_to_padded_tensor",
@@ -2749,13 +2751,13 @@ _FULL_CONFIG = (
         "relu6",
         relu6,
         None,
-        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     (
         "relu6_",
         relu6_,
         None,
-        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("relu_", relu_),
     ("remainder.Scalar", remainder),
@@ -2893,13 +2895,13 @@ _FULL_CONFIG = (
         "selu",
         selu,
         None,
-        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     (
         "selu_",
         selu_,
         None,
-        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("set_", set_default),
     ("set_.source_Tensor", set_source_tensor),
@@ -3020,7 +3022,7 @@ _FULL_CONFIG = (
         "special_expit",
         special_expit,
         None,
-        ((AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("special_expm1", special_expm1),
     ("special_gammainc", special_gammainc),
