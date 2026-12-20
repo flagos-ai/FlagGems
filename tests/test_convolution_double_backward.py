@@ -236,3 +236,46 @@ def test_convolution_double_backward(
         assert r.dtype == dtype
         assert r.shape == ref_r.shape
         utils.gems_assert_close(r, ref_r, dtype, atol=atol)
+
+
+@pytest.mark.convolution_double_backward
+@pytest.mark.parametrize("transposed", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_convolution_double_backward_edge_cases(transposed, dtype, caplog):
+    torch.backends.cudnn.allow_tf32 = False
+    torch.manual_seed(123)
+    w_shape = (4, 6, 3, 3) if transposed else (6, 4, 3, 3)
+    dev = flag_gems.device
+    cfg = ([2, 2], [1, 1], [1, 1], transposed, [0, 0], 1)
+
+    x = torch.randn((2, 4, 17, 19), dtype=dtype, device=dev).transpose(-1, -2)
+    w = torch.randn(w_shape, dtype=dtype, device=dev)
+    bias = torch.randn(6, dtype=dtype, device=dev)
+    y = _forward(x, w, bias, (2, 2), (1, 1), (1, 1), transposed, (0, 0), 1)
+    gO = torch.randn_like(y).transpose(-1, -2).contiguous().transpose(-1, -2)
+    ggI = torch.randn((2, 4, 17, 19), dtype=dtype, device=dev).transpose(-1, -2)
+    ggW, ggb = torch.randn_like(w), torch.randn_like(bias)
+    snaps = [utils.to_reference(t.clone()) for t in (x, w, gO)]
+
+    refs = [utils.to_reference(t, True) for t in (ggI, ggW, ggb, gO, w, x)]
+    ref = torch.ops.aten._convolution_double_backward(*refs, *cfg, (True, False, False))
+
+    op = flag_gems._convolution_double_backward
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(op)):
+        res = op(ggI, ggW, ggb, gO, w, x, *cfg, (True, False, False))
+    assert f"{utils.gems_log_prefix(op)} _CONVOLUTION_DOUBLE_BACKWARD" in caplog.text
+
+    atol = (
+        1e-4 if dtype == torch.float32 else (5e-2 if dtype == torch.bfloat16 else 2e-2)
+    )
+    for r, ref_r in zip(res, ref):
+        assert r is not None and ref_r is not None
+        utils.gems_assert_close(r, ref_r, dtype, atol=atol)
+
+    for orig, snap in zip((x, w, gO), snaps):
+        utils.gems_assert_equal(orig, snap)
+    assert op(None, None, None, gO, w, x, *cfg, (False, False, False)) == (
+        None,
+        None,
+        None,
+    )
