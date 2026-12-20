@@ -15,6 +15,7 @@
 import logging
 from typing import Optional, Tuple
 
+import torch
 from torch import Tensor
 
 from .batch_norm import batch_norm as _batch_norm
@@ -58,8 +59,14 @@ def miopen_batch_norm(
 
     # exponential_average_factor is used as momentum; the vendor entry point
     # expects the running-stat buffers to be real tensors even when unused.
-    running_mean = input if running_mean is None else running_mean
-    running_var = input if running_var is None else running_var
+    feat_dim = input.shape[1] if input.dim() > 1 else input.shape[0]
+    if (running_mean is None) != (running_var is None):
+        raise ValueError(
+            "running_mean and running_var must either both be None or neither be None"
+        )
+    if running_mean is None:
+        running_mean = torch.zeros(feat_dim, dtype=input.dtype, device=input.device)
+        running_var = torch.ones(feat_dim, dtype=input.dtype, device=input.device)
 
     output, mean, inv_std = _batch_norm(
         input,

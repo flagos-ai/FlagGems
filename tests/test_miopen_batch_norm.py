@@ -144,3 +144,47 @@ def test_miopen_batch_norm_eval(shape, dtype, affine):
     )[0]
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.miopen_batch_norm
+# track_running_stats=False: the output is that of a training batch norm, the saved
+# statistics are those of the batch, and the input is left untouched.
+@pytest.mark.parametrize("shape", [(4, 3, 8, 8), (2, 4, 16)])
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("affine", [True, False])
+def test_miopen_batch_norm_no_running_stats(shape, dtype, affine):
+    C = shape[1]
+    inp = torch.randn(size=shape, dtype=dtype, device=flag_gems.device)
+    original = utils.to_reference(inp).clone()
+    # weight is required by miopen_batch_norm schema
+    weight = torch.ones(size=(C,), dtype=dtype, device=flag_gems.device)
+    bias = (
+        torch.randn(size=(C,), dtype=dtype, device=flag_gems.device) if affine else None
+    )
+
+    ref_out, ref_save_mean, ref_save_invstd = torch.ops.aten.native_batch_norm(
+        utils.to_reference(inp, True),
+        utils.to_reference(weight, True),
+        utils.to_reference(bias, True),
+        None,
+        None,
+        True,  # training
+        0.1,
+        1e-5,
+    )
+
+    res_out, res_save_mean, res_save_invstd = flag_gems.miopen_batch_norm(
+        inp,
+        weight,
+        bias,
+        None,
+        None,
+        True,  # training
+        0.1,
+        1e-5,
+    )
+
+    utils.gems_assert_close(res_out, ref_out, dtype)
+    utils.gems_assert_close(res_save_mean, ref_save_mean, dtype)
+    utils.gems_assert_close(res_save_invstd, ref_save_invstd, dtype)
+    utils.gems_assert_equal(inp, original)
