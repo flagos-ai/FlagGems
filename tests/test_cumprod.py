@@ -272,10 +272,15 @@ def test_cumprod_backward(shape_dim, dtype, with_zero):
             [-16777216.0, -1.0, 16777216.0],
             id="signed_cancellation",
         ),
+        pytest.param(
+            [0.0, 1.0, 1.0],
+            [-16777216.0, 16777216.0, -1.0],
+            id="first_zero_cancellation",
+        ),
     ],
 )
 def test_cumprod_backward_suffix_cancellation(batch_shape, values, gradients, caplog):
-    # Exercise each of the three backward kernels with small, nonzero suffixes.
+    # Exercise the ordinary and first-zero suffixes in all three backward kernels.
     inp = torch.tensor(values, dtype=torch.float32, device=flag_gems.device).repeat(
         *batch_shape, 1
     )

@@ -486,6 +486,18 @@ def _cumprod_backward_reverse_cumsum(values):
 
 
 @triton.jit
+def _cumprod_backward_at_zero(g, cumprod_mod, offs, k):
+    # Only the first zero needs this suffix, so reduce once instead of scanning.
+    terms = tl.where(offs >= k, g * cumprod_mod, 0.0)
+    total, error = tl.reduce(
+        (terms, tl.full(terms.shape, 0.0, tl.float32)),
+        axis=0,
+        combine_fn=_cumprod_backward_sum_combine,
+    )
+    return total + error
+
+
+@triton.jit
 def _cumprod_backward_kernel(
     grad_ptr,
     input_ptr,
@@ -535,10 +547,8 @@ def _cumprod_backward_kernel(
         inp_mod = tl.where(mask, inp_mod, 1.0)
         cumprod_mod = tl.cumprod(inp_mod, axis=0)
 
-        gcm = g * cumprod_mod
-        zero_val = tl.sum(tl.where(offs.to(tl.int32) >= k, gcm, 0.0), axis=0)
-
-        grad_input = tl.where(offs.to(tl.int32) == k, zero_val, grad_input)
+        zero_suffix = _cumprod_backward_at_zero(g, cumprod_mod, offs, k)
+        grad_input = tl.where(offs == k, zero_suffix, grad_input)
 
     tl.store(
         grad_input_ptr + base + offs * stride_d,
@@ -599,10 +609,8 @@ def _cumprod_backward_kernel_2d_batch(
         inp_mod = tl.where(mask, inp_mod, 1.0)
         cumprod_mod = tl.cumprod(inp_mod, axis=0)
 
-        gcm = g * cumprod_mod
-        zero_val = tl.sum(tl.where(offs.to(tl.int32) >= k, gcm, 0.0), axis=0)
-
-        grad_input = tl.where(offs.to(tl.int32) == k, zero_val, grad_input)
+        zero_suffix = _cumprod_backward_at_zero(g, cumprod_mod, offs, k)
+        grad_input = tl.where(offs == k, zero_suffix, grad_input)
 
     tl.store(
         grad_input_ptr + base + offs * stride_d,
@@ -665,10 +673,8 @@ def _cumprod_backward_kernel_3d_batch(
         inp_mod = tl.where(mask, inp_mod, 1.0)
         cumprod_mod = tl.cumprod(inp_mod, axis=0)
 
-        gcm = g * cumprod_mod
-        zero_val = tl.sum(tl.where(offs.to(tl.int32) >= k, gcm, 0.0), axis=0)
-
-        grad_input = tl.where(offs.to(tl.int32) == k, zero_val, grad_input)
+        zero_suffix = _cumprod_backward_at_zero(g, cumprod_mod, offs, k)
+        grad_input = tl.where(offs == k, zero_suffix, grad_input)
 
     tl.store(
         grad_input_ptr + base + offs * stride_d,
