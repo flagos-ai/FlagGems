@@ -64,3 +64,33 @@ def test_batch_norm_elemt(shape, dtype):
     res_out = flag_gems.batch_norm_elemt(inp, weight, bias, mean, invstd, 0.0)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.batch_norm_elemt
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_batch_norm_elemt_strided_channel_params(dtype):
+    N, C, H, W = 2, 8, 4, 4
+    inp = torch.randn((N, C, H, W), dtype=dtype, device=flag_gems.device)
+
+    # The per-channel parameters are every second element of a larger buffer,
+    # so they are non-contiguous views.
+    weight_buf = torch.randn(C * 2, dtype=dtype, device=flag_gems.device)
+    bias_buf = torch.randn(C * 2, dtype=dtype, device=flag_gems.device)
+    mean_buf = torch.randn(C * 2, dtype=torch.float32, device=flag_gems.device)
+    invstd_buf = torch.rand(C * 2, dtype=torch.float32, device=flag_gems.device) + 0.01
+    weight, bias = weight_buf[::2], bias_buf[::2]
+    mean, invstd = mean_buf[::2], invstd_buf[::2]
+    assert not weight.is_contiguous()
+
+    ref_inp = utils.to_reference(inp, True)
+    view_shape = [1] * len(inp.shape)
+    view_shape[1] = C
+    ref_out = (
+        ref_inp - utils.to_reference(mean, True).view(view_shape)
+    ) * utils.to_reference(invstd, True).view(view_shape) * utils.to_reference(
+        weight, True
+    ).view(view_shape) + utils.to_reference(bias, True).view(view_shape)
+
+    res_out = flag_gems.batch_norm_elemt(inp, weight, bias, mean, invstd, 0.0)
+
+    utils.gems_assert_close(res_out, ref_out, dtype)
