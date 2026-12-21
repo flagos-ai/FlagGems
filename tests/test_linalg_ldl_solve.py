@@ -44,6 +44,21 @@ def _assert_ldl_close(res_out, ref_out, dtype):
         utils.gems_assert_close(res_out, ref_out, dtype)
 
 
+def _reference_ldl_solve(LD, pivots, B):
+    """Run the native ldl_solve reference, falling back to CPU when needed.
+
+    MACA registers the dispatcher entry with a cuSOLVER stub that raises
+    "Unknown cusolver error number" for cusolverDnXsytrs_bufferSize; the CPU
+    ATen kernel computes the same reference.
+    """
+    try:
+        return torch.linalg.ldl_solve(LD, pivots, B)
+    except RuntimeError as error:
+        if "cusolverDnXsytrs_bufferSize" not in str(error):
+            raise
+    return torch.linalg.ldl_solve(LD.cpu(), pivots.cpu(), B.cpu())
+
+
 @pytest.mark.linalg_ldl_solve
 @pytest.mark.parametrize("shape", LDL_SOLVE_SHAPES)
 @pytest.mark.parametrize("dtype", LDL_SOLVE_DTYPES)
@@ -60,7 +75,7 @@ def test_linalg_ldl_solve(shape, dtype):
     ref_LD, ref_pivots, ref_info = torch.linalg.ldl_factor_ex(ref_A)
     assert ref_info.eq(0).all()
 
-    ref_out = torch.linalg.ldl_solve(ref_LD, ref_pivots, ref_B)
+    ref_out = _reference_ldl_solve(ref_LD, ref_pivots, ref_B)
     res_out = flag_gems.linalg_ldl_solve(LD, pivots, B)
 
     _assert_ldl_close(res_out, ref_out, dtype)
@@ -83,7 +98,7 @@ def test_linalg_ldl_solve_batched(shape, dtype):
     ref_LD, ref_pivots, ref_info = torch.linalg.ldl_factor_ex(ref_A)
     assert ref_info.eq(0).all()
 
-    ref_out = torch.linalg.ldl_solve(ref_LD, ref_pivots, ref_B)
+    ref_out = _reference_ldl_solve(ref_LD, ref_pivots, ref_B)
     res_out = flag_gems.linalg_ldl_solve(LD, pivots, B)
 
     _assert_ldl_close(res_out, ref_out, dtype)
