@@ -29,6 +29,39 @@ if cfg.QUICK_MODE:
 GRAD_MODES = [(True, True), (True, False), (False, True), (False, False)]
 
 
+def _skip_unsupported_reference(dtype):
+    # The reference leg builds its inputs with the native fused LSTM-cell
+    # forward, which on Ascend accepts only float and half; bfloat16 inputs
+    # cannot be constructed there.
+    if flag_gems.vendor_name == "ascend" and dtype == torch.bfloat16:
+        pytest.skip(
+            "reference leg unavailable: Ascend native fused LSTM cell supports "
+            "only float and half"
+        )
+
+
+def _skip_unsupported_optional_grads(has_grad_hy, has_grad_cy):
+    # Ascend's native aclnnThnnFusedLstmCellBackward requires a non-null
+    # gradCOptional tensor (it fails with EZ1001 when grad_cy is None), so the
+    # native backward reference cannot serve cases with a missing gradient.
+    if flag_gems.vendor_name == "ascend" and not (has_grad_hy and has_grad_cy):
+        pytest.skip(
+            "reference leg unavailable: Ascend native aclnnThnnFusedLstmCellBackward "
+            "requires non-null gradCOptional"
+        )
+
+
+def _skip_unsupported_reshaped_workspace():
+    # Ascend's native aclnnThnnFusedLstmCellBackward validates the workspace
+    # storage shape against (batch, 4 * hidden) and rejects reshaped
+    # workspaces with EZ1001 "Input tensor storage dim 0 mismatch".
+    if flag_gems.vendor_name == "ascend":
+        pytest.skip(
+            "reference leg unavailable: Ascend native aclnnThnnFusedLstmCellBackward "
+            "requires the original (batch, 4 * hidden) workspace storage shape"
+        )
+
+
 @pytest.mark.thnn_fused_lstm_cell_backward
 @pytest.mark.parametrize(
     "dtype",
@@ -134,6 +167,7 @@ def _assert_outputs(result, reference, dtype, batch_size):
 @pytest.mark.parametrize("shape", SHAPES)
 @pytest.mark.parametrize("has_bias", [False, True])
 def test_thnn_fused_lstm_cell_backward(dtype, shape, has_bias):
+    _skip_unsupported_reference(dtype)
     args = _make_args(*shape, dtype, has_bias=has_bias)
     with torch.no_grad():
         reference = utils.ref_thnn_fused_lstm_cell_backward(*args)
@@ -150,6 +184,8 @@ def test_thnn_fused_lstm_cell_backward(dtype, shape, has_bias):
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("has_grad_hy,has_grad_cy", GRAD_MODES)
 def test_thnn_fused_lstm_cell_backward_optional_grads(dtype, has_grad_hy, has_grad_cy):
+    _skip_unsupported_reference(dtype)
+    _skip_unsupported_optional_grads(has_grad_hy, has_grad_cy)
     args = _make_args(
         5,
         19,
@@ -171,6 +207,7 @@ def test_thnn_fused_lstm_cell_backward_optional_grads(dtype, has_grad_hy, has_gr
 @pytest.mark.thnn_fused_lstm_cell_backward
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_thnn_fused_lstm_cell_backward_noncontiguous(dtype):
+    _skip_unsupported_reference(dtype)
     args = _make_args(5, 19, dtype, noncontiguous=True)
     assert all(
         not value.is_contiguous()
@@ -192,6 +229,7 @@ def test_thnn_fused_lstm_cell_backward_noncontiguous(dtype):
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("has_bias", [False, True])
 def test_thnn_fused_lstm_cell_backward_end_to_end(dtype, has_bias):
+    _skip_unsupported_reference(dtype)
     batch_size, hidden_size = 5, 19
     input_gates = torch.randn(
         batch_size,
@@ -216,7 +254,7 @@ def test_thnn_fused_lstm_cell_backward_end_to_end(dtype, has_bias):
         )
         grad_hy = torch.randn_like(hy)
         grad_cy = torch.randn_like(cy)
-        reference = torch.ops.aten._thnn_fused_lstm_cell_backward(
+        reference = utils.ref_thnn_fused_lstm_cell_backward(
             grad_hy, grad_cy, cx, cy, workspace, has_bias
         )
         result = flag_gems._thnn_fused_lstm_cell_backward(
@@ -236,6 +274,7 @@ def test_thnn_fused_lstm_cell_backward_end_to_end(dtype, has_bias):
 @pytest.mark.thnn_fused_lstm_cell_backward
 @pytest.mark.parametrize("workspace_shape", [(1, 80), (10, 8), (20, 4)])
 def test_thnn_fused_lstm_cell_backward_reshaped_workspace(workspace_shape):
+    _skip_unsupported_reshaped_workspace()
     args = list(_make_args(5, 4, torch.float32))
     args[4] = args[4].reshape(workspace_shape)
     with torch.no_grad():
@@ -260,6 +299,7 @@ def test_thnn_fused_lstm_cell_backward_large_bias_shape(dtype, shape):
     # column with a row count divisible by the tile), including a non-power-of-
     # two gate width.  The existing SHAPES list only reaches the small-shape
     # column path.
+    _skip_unsupported_reference(dtype)
     args = _make_args(*shape, dtype, has_bias=True)
     with torch.no_grad():
         reference = utils.ref_thnn_fused_lstm_cell_backward(*args)

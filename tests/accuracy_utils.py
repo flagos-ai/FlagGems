@@ -554,8 +554,11 @@ def ref_thnn_fused_lstm_cell_backward(grad_hy, grad_cy, cx, cy, workspace, has_b
     Kunlunxin: the native fp32 kernel returns a different result for the same
     logical values when the inputs are strided (non-contiguous), so there the
     reference is taken on contiguous copies of the same values; the kernel
-    under test still receives the inputs as given.  Other backends keep the
-    native call on the inputs unchanged.
+    under test still receives the inputs as given.  Ascend: the native wrapper
+    returns an unused bias tensor even when ``has_bias`` is false, while the
+    ATen contract (and the kernel under test) returns None for those outputs;
+    normalize that case.  Other backends keep the native call on the inputs
+    unchanged.
     """
     args = (grad_hy, grad_cy, cx, cy, workspace, has_bias)
     if flag_gems.vendor_name == "kunlunxin":
@@ -567,7 +570,10 @@ def ref_thnn_fused_lstm_cell_backward(grad_hy, grad_cy, cx, cy, workspace, has_b
         to_reference(value) if isinstance(value, torch.Tensor) else value
         for value in args
     )
-    return torch.ops.aten._thnn_fused_lstm_cell_backward(*args)
+    result = torch.ops.aten._thnn_fused_lstm_cell_backward(*args)
+    if flag_gems.vendor_name == "ascend" and not has_bias:
+        result = result[:3] + (None, None)
+    return result
 
 
 def to_cpu(res, ref):
