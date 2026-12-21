@@ -252,6 +252,7 @@ def max_backward_lastdim_kernel(
     grad_ptr,
     index_ptr,
     out_ptr,
+    rows,
     N,
     BLOCK: tl.constexpr,
 ):
@@ -260,16 +261,17 @@ def max_backward_lastdim_kernel(
     Program ``(o, pid)`` owns the ``BLOCK``-long slice ``[pid*BLOCK, pid*BLOCK +
     BLOCK)`` of row ``o`` and writes ``grad[o]`` at ``indices[o]`` and zero
     elsewhere, so the output is produced in a single pass: no zero-fill launch
-    followed by a scatter. The block index is the second grid axis because the
-    row count easily exceeds the 65535 limit of a CUDA y dimension.
+    followed by a scatter. A grid-strided loop over ``rows`` keeps ``grid[0]``
+    within 65535 for backends such as Ascend NPU.
     """
-    row = ext.program_id(0)
     offsets = ext.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < N
-    grad = tl.load(grad_ptr + row)
-    index = tl.load(index_ptr + row)
-    value = tl.where(offsets.to(tl.int64) == index, grad, tl.zeros_like(grad))
-    tl.store(out_ptr + row.to(tl.int64) * N + offsets, value, mask=mask)
+    num_p = ext.num_programs(0)
+    for row in range(ext.program_id(0), rows, num_p):
+        grad = tl.load(grad_ptr + row)
+        index = tl.load(index_ptr + row)
+        value = tl.where(offsets.to(tl.int64) == index, grad, tl.zeros_like(grad))
+        tl.store(out_ptr + row.to(tl.int64) * N + offsets, value, mask=mask)
 
 
 @libentry()
@@ -534,8 +536,8 @@ def max_backward(grad_output, self, result, indices=None, dim=None):
             block = triton.next_power_of_2(reduction)
             if block > 1024:
                 block = 1024
-            grid = (rows, triton.cdiv(reduction, block))
-            max_backward_lastdim_kernel[grid](grad, index, out, reduction, block)
+            grid = (min(rows, 65535), triton.cdiv(reduction, block))
+            max_backward_lastdim_kernel[grid](grad, index, out, rows, reduction, block)
         else:
             columns = 1 << _bit_length(inner - 1)
             if columns > _TILE_COLUMNS_MAX:
