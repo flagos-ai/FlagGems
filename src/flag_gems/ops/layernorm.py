@@ -457,7 +457,8 @@ def _native_layer_norm_native_layer_norm_layer_norm_backward(
                 stride_x_c,
                 stride_mean,
                 stride_rstd,
-                BLOCK_ROW_SIZE=32,
+                # The 32x32 reduction exceeds the Ascend 910B unified buffer.
+                BLOCK_ROW_SIZE=8 if runtime.device.vendor_name == "ascend" else 32,
                 BLOCK_COL_SIZE=32,
                 HAS_DW=weight_grad is not None,
                 HAS_DB=bias_grad is not None,
