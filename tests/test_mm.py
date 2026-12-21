@@ -973,6 +973,4 @@ def test_mm_mthreads_wide_tle_graph_aba():
         graph.replay()
         torch_device_fn.synchronize()
         ref = (a.cpu().float() @ b.cpu().float()).to(dtype)
-        torch.testing.assert_close(
-            out.cpu(), ref, atol=2e-2, rtol=1e-2, msg=label
-        )
+        torch.testing.assert_close(out.cpu(), ref, atol=2e-2, rtol=1e-2, msg=label)

@@ -3108,6 +3108,10 @@ def mm(a, b):
     return _mm_impl(a, b)
 
 
+def _out_is_disjoint(out, *inputs):
+    return out is None or all(not torch._C._overlaps(out, tensor) for tensor in inputs)
+
+
 def _mm_impl(a, b, out=None):
     a_dtype, b_dtype = a.dtype, b.dtype
     M, K = a.shape
@@ -3123,6 +3127,7 @@ def _mm_impl(a, b, out=None):
             out is None
             or (out.is_contiguous() and out.dtype == a_dtype and out.shape == (M, N))
         )
+        and _out_is_disjoint(out, a, b)
         and _NATIVE_MM is not None
         and _NATIVE_MM_OUT is not None
     ):
