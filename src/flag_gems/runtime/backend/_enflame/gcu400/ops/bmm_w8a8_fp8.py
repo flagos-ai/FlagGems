@@ -561,10 +561,8 @@ def _select_bmm_w8a8_config(batch, M, N, K):
         return 16, 64, _w8a8_next_pow2(K, 4096), 1, 1
     if M <= 128:
         return 64, 128, _w8a8_next_pow2(K, 2048), 1, 1
-    # BLOCK_K caps at 256: with a 128x128 tile, num_warps >= 2 and a K loop that
-    # reuses one BLOCK_K >= 512 tile across iterations, the GCU400 dot lowering
-    # corrupts the second warp's rows of the output tile.
-    return 128, 128, _w8a8_next_pow2(K, 256), 2, 1
+    # Pin BLOCK_K to 32: wider K tiles intermittently corrupt GCU400 dot output rows.
+    return 128, 128, _w8a8_next_pow2(K, 32), 2, 1
 
 
 def _validate_bmm_w8a8_inputs(A, B, A_scale, B_scale, out_dtype, out):
@@ -622,6 +620,12 @@ def bmm_w8a8(
     batch, M, K = A.shape
     N = B.shape[2]
     if batch * M * N == 0:
+        return out
+    if K == 0:
+        # The zero-trip K loop drops the epilogue store here; fill zeros via Triton.
+        from flag_gems.runtime.backend._enflame.gcu400.ops.fill import fill_scalar_
+
+        fill_scalar_(out, 0)
         return out
     A_scale = A_scale[:, :, None] if A_scale.ndim == 2 else A_scale
     B_scale = B_scale[:, None, :] if B_scale.ndim == 2 else B_scale

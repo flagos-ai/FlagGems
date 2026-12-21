@@ -220,3 +220,44 @@ def test_erfc_broadcast(shapes, dtype):
     ref_out = torch.special.erfc(ref_x)
     res_out = flag_gems.erfc(expanded)
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+
+
+@pytest.mark.erfc
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES + utils.ALL_INT_DTYPES)
+def test_erfc_byte_int_dtype_edges(shape, dtype):
+    """Integer inputs at the dtype edges: promotion to float32, extreme values."""
+    info = torch.iinfo(dtype)
+    if dtype == torch.uint8:
+        inp = torch.randint(
+            0, info.max + 1, shape, dtype=dtype, device=flag_gems.device
+        )
+    else:
+        inp = torch.randint(
+            max(info.min, -128),
+            min(info.max, 127),
+            shape,
+            dtype=dtype,
+            device=flag_gems.device,
+        )
+    ref_x = utils.to_reference(inp)
+
+    ref_out = torch.ops.aten.special_erfc(ref_x)
+    res_out = flag_gems.special_erfc(inp)
+    utils.gems_assert_close(res_out, ref_out, torch.float32, equal_nan=True)
+
+
+@pytest.mark.erfc
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_erfc_special_values(dtype):
+    """erfc at inf/-inf/nan: 0.0 / 2.0 / nan per ATen."""
+    x = torch.tensor(
+        [float("-inf"), float("inf"), float("nan"), 0.0, -0.0],
+        dtype=dtype,
+        device=flag_gems.device,
+    )
+    ref_x = utils.to_reference(x)
+
+    ref_out = torch.ops.aten.special_erfc(ref_x)
+    res_out = flag_gems.special_erfc(x)
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
