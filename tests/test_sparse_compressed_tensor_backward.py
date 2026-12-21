@@ -25,6 +25,13 @@ _SKIP_FP64 = pytest.mark.skipif(
 )
 
 
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not utils.TO_CPU,
+    reason=(
+        "torch_gcu SparseCsr has no aten::_to_sparse.sparse_dim kernel needed by "
+        "the device-side to_dense backward reference"
+    ),
+)
 @pytest.mark.sparse_compressed_tensor_backward
 @pytest.mark.parametrize(
     "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
@@ -57,6 +64,13 @@ def test_sparse_compressed_tensor_backward(dtype):
     utils.gems_assert_close(res_values_grad, ref_values_grad, dtype)
 
 
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not utils.TO_CPU,
+    reason=(
+        "torch_gcu SparseCsr has no aten::_to_sparse.sparse_dim kernel needed by "
+        "the device-side to_dense backward reference"
+    ),
+)
 @pytest.mark.sparse_compressed_tensor_backward
 def test_sparse_compressed_tensor_backward_csc(dtype=torch.float64):
     # CSC layout: plain/compressed indices swap but the values gradient is the same.
@@ -87,6 +101,13 @@ def test_sparse_compressed_tensor_backward_csc(dtype=torch.float64):
     utils.gems_assert_close(res_values_grad, ref_values_grad, dtype)
 
 
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame" and not utils.TO_CPU,
+    reason=(
+        "torch_gcu SparseCsr has no aten::_to_sparse.sparse_dim kernel needed by "
+        "the device-side to_dense backward reference"
+    ),
+)
 @pytest.mark.sparse_compressed_tensor_backward
 def test_sparse_compressed_tensor_backward_non_contiguous_values(dtype=torch.float64):
     # Non-contiguous (strided) values must produce the same gradients as their
