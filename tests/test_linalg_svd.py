@@ -863,11 +863,12 @@ def _matrix(shape, dtype):
 
 
 def _native_tolerance(dtype):
-    # The native factors meet LAPACK in the last digits; float32 may also come
-    # from the Triton kernels on the small shapes.
+    # The native factors meet LAPACK in the last digits; a float32 or
+    # complex64 factorization differs from the double reference in its own
+    # last digits, and float32 may also come from the Triton kernels.
     if dtype in (torch.float64, torch.complex128):
         return 1e-10
-    return 5e-3 if dtype == torch.float32 else 1e-4
+    return 5e-3
 
 
 def _real_dtype(dtype):

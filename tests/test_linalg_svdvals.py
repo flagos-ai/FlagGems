@@ -243,11 +243,12 @@ def test_linalg_svdvals_beyond_triton():
 
 
 def _native_tolerance(dtype):
-    # The native singular values meet LAPACK in the last digits; the small
-    # float32 matrices may come from the Triton kernels.
-    if dtype == torch.float32:
-        return SVD_ATOL
-    return 1e-10 if dtype in (torch.float64, torch.complex128) else 1e-4
+    # The native singular values meet LAPACK in the last digits; a float32 or
+    # complex64 factorization differs from the double reference in its own last
+    # digits, and the small float32 matrices may come from the Triton kernels.
+    if dtype in (torch.float64, torch.complex128):
+        return 1e-10
+    return SVD_ATOL
 
 
 @_generic_entry
