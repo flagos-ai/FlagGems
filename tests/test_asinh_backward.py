@@ -25,6 +25,13 @@ import flag_gems
 from . import accuracy_utils as utils
 
 
+def _asinh_numeric_reference(inp):
+    # Sunrise's native PyTorch lacks aten::asinh.out. Only the oracle moves.
+    if flag_gems.vendor_name == "sunrise":
+        return inp.cpu()
+    return inp
+
+
 def check_backward(inp, grad_output):
     if (
         flag_gems.vendor_name == "enflame"
@@ -44,7 +51,7 @@ def check_backward(inp, grad_output):
     )
     ref = inp.detach().clone()
     if not native_cuda_rounding:
-        ref = utils.to_reference(ref)
+        ref = _asinh_numeric_reference(utils.to_reference(ref))
     ref.requires_grad_(True)
     expected_out = torch.asinh(ref)
     expected = torch.autograd.grad(expected_out, ref, grad_output.to(ref.device))[0]
@@ -160,12 +167,12 @@ def test_asinh_backward_retain_and_accumulate(dtype):
             "enflame fp16/bf16 backward rounding matches device ATen but differs from CPU ATen by up to 2 ulp"
         )
     inp = torch.randn((33,), device=flag_gems.device, dtype=dtype, requires_grad=True)
-    ref = inp.detach().clone().requires_grad_(True)
+    ref = _asinh_numeric_reference(inp.detach().clone()).requires_grad_(True)
     actual, expected = (flag_gems.asinh(inp), torch.asinh(ref))
     for _ in range(2):
         grad = torch.randn_like(inp)
         actual.backward(grad, retain_graph=True)
-        expected.backward(grad, retain_graph=True)
+        expected.backward(grad.to(ref.device), retain_graph=True)
     utils.gems_assert_close(inp.grad, utils.to_reference(ref.grad), dtype)
 
 
@@ -200,9 +207,12 @@ def test_asinh_backward_half_rounding_boundary():
         requires_grad=True,
     )
     grad = torch.full_like(inp, -1.263671875)
-    expected = torch.autograd.grad(torch.asinh(inp), inp, grad)[0]
+    ref = inp
+    if flag_gems.vendor_name == "sunrise":
+        ref = _asinh_numeric_reference(inp.detach().clone()).requires_grad_(True)
+    expected = torch.autograd.grad(torch.asinh(ref), ref, grad.to(ref.device))[0]
     actual = torch.autograd.grad(flag_gems.asinh(inp), inp, grad)[0]
-    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    torch.testing.assert_close(actual.to(expected.device), expected, atol=0, rtol=0)
 
 
 @pytest.mark.asinh_backward
@@ -223,10 +233,12 @@ def test_asinh_backward_float64():
 def test_asinh_backward_double_backward_matches_native():
     # Regression for the former unsupported contract: now compare with ATen.
     inp = torch.randn((5,), device=flag_gems.device, requires_grad=True)
-    ref = inp.detach().clone().requires_grad_()
+    ref = _asinh_numeric_reference(inp.detach().clone()).requires_grad_()
     grad = torch.ones_like(inp, requires_grad=True)
     first = torch.autograd.grad(flag_gems.asinh(inp), inp, grad, create_graph=True)[0]
-    expected = torch.autograd.grad(torch.asinh(ref), ref, grad, create_graph=True)[0]
+    expected = torch.autograd.grad(
+        torch.asinh(ref), ref, grad.to(ref.device), create_graph=True
+    )[0]
     got = torch.autograd.grad(first, inp, torch.ones_like(first))[0]
     want = torch.autograd.grad(expected, ref, torch.ones_like(expected))[0]
     utils.gems_assert_close(got, utils.to_reference(want), inp.dtype)
@@ -305,7 +317,7 @@ def check_unary(name, dtype, shape, strided, expanded_grad):
     raw = torch.rand(length, device=flag_gems.device, dtype=dtype)
     raw = raw * 1.4 - 0.7
     root = raw.detach().requires_grad_(True)
-    ref_root = raw.detach().clone().requires_grad_(True)
+    ref_root = _asinh_numeric_reference(raw.detach().clone()).requires_grad_(True)
     if strided:
         strides = []
         step = 2
@@ -334,7 +346,7 @@ def check_unary(name, dtype, shape, strided, expanded_grad):
     else:
         grad = torch.randn((*shape, 3), device=x.device, dtype=dtype)[..., 1]
     actual = torch.autograd.grad(actual_out, root, grad)[0]
-    expected = torch.autograd.grad(expected_out, ref_root, grad)[0]
+    expected = torch.autograd.grad(expected_out, ref_root, grad.to(ref.device))[0]
     utils.gems_assert_close(actual, utils.to_reference(expected), dtype, equal_nan=True)
     torch.testing.assert_close(root.detach(), before, atol=0, rtol=0)
 
@@ -506,7 +518,7 @@ def test_unary_plan_consumes_fresh_gradients_and_saved_hook_layout(
         .uniform_(-0.5, 0.5)
         .requires_grad_()
     )
-    ref = x.detach().clone().requires_grad_()
+    ref = _asinh_numeric_reference(x.detach().clone()).requires_grad_()
 
     def pack(tensor):
         return tensor.detach().t().contiguous().t() if hook_layout else tensor
@@ -524,7 +536,9 @@ def test_unary_plan_consumes_fresh_gradients_and_saved_hook_layout(
         else:
             grad = torch.randn_like(x)
         got = torch.autograd.grad(actual, x, grad, retain_graph=True)[0]
-        want = torch.autograd.grad(expected, ref, grad, retain_graph=True)[0]
+        want = torch.autograd.grad(
+            expected, ref, grad.to(ref.device), retain_graph=True
+        )[0]
         utils.gems_assert_close(got, utils.to_reference(want), dtype)
 
 
@@ -597,9 +611,9 @@ def test_recursive_higher_derivatives_match_native(dtype, strided):
         storage[..., 1] = values
         values = storage[..., 1]
     x = values.detach().requires_grad_()
-    ref = values.detach().clone().requires_grad_()
+    ref = _asinh_numeric_reference(values.detach().clone()).requires_grad_()
     grad = torch.full_like(x, 0.7, requires_grad=True)
-    ref_grad = grad.detach().clone().requires_grad_()
+    ref_grad = grad.detach().to(ref.device).clone().requires_grad_()
     output = flag_gems.asinh(x)
     native = torch.asinh(ref)
     got = torch.autograd.grad(output, x, grad, create_graph=True)[0]
@@ -643,11 +657,14 @@ def test_conjugate_imaginary_loss(inplace):
         return (z.conj() - 1j).abs().square().mean()
 
     got = torch.autograd.grad(loss(y), x, create_graph=not inplace)[0]
-    want = torch.autograd.grad(loss(torch.asinh(x)), x, create_graph=not inplace)[0]
+    ref = x
+    if flag_gems.vendor_name == "sunrise":
+        ref = _asinh_numeric_reference(x.detach().clone()).requires_grad_()
+    want = torch.autograd.grad(loss(torch.asinh(ref)), ref, create_graph=not inplace)[0]
     utils.gems_assert_close(got, utils.to_reference(want), x.dtype)
     if not inplace:
         utils.gems_assert_close(
             torch.autograd.grad(got.sum(), x)[0],
-            utils.to_reference(torch.autograd.grad(want.sum(), x)[0]),
+            utils.to_reference(torch.autograd.grad(want.sum(), ref)[0]),
             x.dtype,
         )

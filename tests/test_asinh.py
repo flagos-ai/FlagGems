@@ -110,9 +110,12 @@ def test_accuracy_asinh_out(shape, dtype):
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_asinh_(shape, dtype):
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    ref_inp = utils.to_reference(inp.clone())
+    ref_inp = _asinh_reference_input(inp.clone())
 
     ref_out = ref_inp.asinh_()
+    ptr = inp.data_ptr()
     res_out = flag_gems.asinh_(inp)
 
+    assert res_out is inp
+    assert inp.data_ptr() == ptr
     utils.gems_assert_close(res_out, ref_out, dtype)
