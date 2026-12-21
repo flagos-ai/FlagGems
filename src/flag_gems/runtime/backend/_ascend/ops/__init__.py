@@ -50,6 +50,7 @@ from .alpha_dropout_ import alpha_dropout_
 from .amax import amax
 from .amin import amin
 from .amin_ import amin_
+from .aminmax import _aminmax, _aminmax_out, aminmax
 from .angle import angle
 from .any import any, any_dim, any_dims
 from .arange import arange, arange_start
@@ -68,6 +69,7 @@ from .as_strided_scatter import as_strided_scatter
 from .asin import asin
 from .asin_ import asin_
 from .atan2_ import atan2_
+from .atanh_ import atanh_
 from .attention import (  # noqa: F401
     ScaleDotProductAttention,
     _flash_attention_forward,
@@ -82,6 +84,7 @@ from .avg_pool3d_backward import avg_pool3d_backward
 from .baddbmm import baddbmm
 from .batch_norm_backward_elemt import batch_norm_backward_elemt
 from .beam_search_score_ import beam_search_score_
+from .bernoulli import bernoulli, bernoulli_
 from .bilinear import bilinear
 from .binary_cross_entropy_with_logits import binary_cross_entropy_with_logits
 from .bitwise_and_tensor import bitwise_and_tensor
@@ -105,6 +108,7 @@ from .cast_Short import cast_Short  # noqa: F401
 from .cat import cat, cat_out
 from .ceil_out import ceil_out
 from .cholesky_solve import cholesky_solve, cholesky_solve_out
+from .choose_qparams_optimized import choose_qparams_optimized
 from .chunk_cat import chunk_cat
 from .clamp_max import clamp_max
 from .clamp_max_ import clamp_max_
@@ -139,6 +143,7 @@ from .deg2rad_out import deg2rad_out
 from .diag import diag
 from .diag_embed import diag_embed
 from .diagonal import diagonal_backward
+from .diagonal_copy import diagonal_copy
 from .diagonal_scatter import diagonal_scatter
 from .diff import diff
 from .dist import dist
@@ -162,6 +167,9 @@ from .expm1_ import expm1_
 from .expm1_out import expm1_out
 from .exponential import exponential
 from .exponential_ import exponential_
+from .fake_quantize_per_channel_affine_cachemask_out import (
+    fake_quantize_per_channel_affine_cachemask_out,
+)
 from .fake_quantize_per_tensor_affine_cachemask_out import (
     fake_quantize_per_tensor_affine_cachemask,
     fake_quantize_per_tensor_affine_cachemask_out,
@@ -307,7 +315,7 @@ from .hinge_embedding_loss import hinge_embedding_loss
 from .histc import histc
 from .hstack import hstack
 from .igammac import igammac, igammac_out
-from .im2col import im2col
+from .im2col import im2col, im2col_backward
 from .index import index
 from .index_add import index_add, index_add_
 from .index_copy_ import index_copy, index_copy_
@@ -316,6 +324,9 @@ from .index_put import index_put, index_put_
 from .index_reduce import index_reduce, index_reduce_, index_reduce_out
 from .index_select import index_select
 from .index_select_backward import index_select_backward
+from .infinitely_differentiable_gelu_backward import (
+    infinitely_differentiable_gelu_backward,
+)
 from .inner import inner
 from .int_mm import int_mm, int_mm_out
 from .inverse import inverse
@@ -383,6 +394,7 @@ from .log_softmax_backward_data import log_softmax_backward_data
 from .logaddexp2 import logaddexp2
 from .logaddexp2_out import logaddexp2_out
 from .logaddexp_out import logaddexp_out
+from .logdet import logdet
 from .logical_not import logical_not, logical_not_
 from .logical_xor_ import logical_xor_
 from .logit_ import logit_
@@ -458,6 +470,7 @@ from .rad2deg_ import rad2deg_
 from .randint_like import randint_like
 from .randperm import randperm
 from .reflection_pad1d_out import reflection_pad1d_out
+from .reflection_pad2d_backward import reflection_pad2d_backward
 from .reflection_pad3d import reflection_pad3d, reflection_pad3d_out  # noqa: F401
 from .reflection_pad3d_backward import reflection_pad3d_backward
 from .relu6_ import relu6_
@@ -493,6 +506,7 @@ from .select_backward import select_backward
 from .select_copy import select_copy
 from .select_scatter import select_scatter
 from .selu_ import selu_
+from .sign_ import sign_
 from .signbit_out import signbit_out
 from .silu import silu, silu_
 from .silu_backward import silu_backward
@@ -504,7 +518,7 @@ from .softmax import softmax, softmax_backward, softmax_backward_out, softmax_ou
 from .softmax_backward_data import softmax_backward_data
 from .softplus_backward import softplus_backward
 from .softshrink_backward import softshrink_backward
-from .sort import sort
+from .sort import sort, sort_stable
 from .sparse_sampled_addmm import sparse_sampled_addmm, sparse_sampled_addmm_out
 from .special_erf import special_erf
 from .special_erfc import special_erfc
@@ -541,6 +555,9 @@ from .true_divide import (
     true_divide_tensor,
     true_divide_tensor_,
 )
+from .trunc import trunc
+from .trunc_ import trunc_
+from .trunc_backward import trunc_backward
 from .unbind_copy import unbind_copy
 from .uniform import uniform
 from .unique import _unique2
@@ -582,6 +599,8 @@ __all__ = [
     "__ilshift__",
     "_adaptive_avg_pool3d_backward",
     "_add_relu",
+    "_aminmax",
+    "_aminmax_out",
     "_conj_copy",
     "_conj_copy_out",
     "_dyn_quant_matmul_4bit",
@@ -634,6 +653,7 @@ __all__ = [
     "amax",
     "amin",
     "amin_",
+    "aminmax",
     "angle",
     "any",
     "any_dim",
@@ -655,10 +675,13 @@ __all__ = [
     "asin",
     "asin_",
     "atan2_",
+    "atanh_",
     "avg_pool3d_backward",
     "baddbmm",
     "batch_norm_backward_elemt",
     "beam_search_score_",
+    "bernoulli",
+    "bernoulli_",
     "bilinear",
     "binary_cross_entropy_with_logits",
     "bitwise_and_tensor",
@@ -680,6 +703,7 @@ __all__ = [
     "ceil_out",
     "cholesky_solve",
     "cholesky_solve_out",
+    "choose_qparams_optimized",
     "chunk_cat",
     "clamp_max",
     "clamp_max_",
@@ -717,6 +741,7 @@ __all__ = [
     "diag",
     "diag_embed",
     "diagonal_backward",
+    "diagonal_copy",
     "diagonal_scatter",
     "diff",
     "dist",
@@ -738,6 +763,7 @@ __all__ = [
     "expm1_out",
     "exponential",
     "exponential_",
+    "fake_quantize_per_channel_affine_cachemask_out",
     "fake_quantize_per_tensor_affine_cachemask",
     "fake_quantize_per_tensor_affine_cachemask_out",
     "feature_dropout",
@@ -883,6 +909,7 @@ __all__ = [
     "igammac",
     "igammac_out",
     "im2col",
+    "im2col_backward",
     "index",
     "index_add",
     "index_add_",
@@ -897,6 +924,7 @@ __all__ = [
     "index_reduce_out",
     "index_select",
     "index_select_backward",
+    "infinitely_differentiable_gelu_backward",
     "inner",
     "int_mm",
     "int_mm_out",
@@ -972,6 +1000,7 @@ __all__ = [
     "logaddexp2",
     "logaddexp2_out",
     "logaddexp_out",
+    "logdet",
     "logical_not",
     "logical_not_",
     "logical_xor_",
@@ -1060,6 +1089,7 @@ __all__ = [
     "randint_like",
     "randperm",
     "reflection_pad1d_out",
+    "reflection_pad2d_backward",
     "reflection_pad3d",
     "reflection_pad3d_backward",
     "reflection_pad3d_out",
@@ -1102,6 +1132,7 @@ __all__ = [
     "select_copy",
     "select_scatter",
     "selu_",
+    "sign_",
     "signbit_out",
     "silu",
     "silu_",
@@ -1118,6 +1149,7 @@ __all__ = [
     "softplus_backward",
     "softshrink_backward",
     "sort",
+    "sort_stable",
     "sparse_sampled_addmm",
     "sparse_sampled_addmm_out",
     "special_erf",
@@ -1159,6 +1191,9 @@ __all__ = [
     "true_divide_out",
     "true_divide_tensor",
     "true_divide_tensor_",
+    "trunc",
+    "trunc_",
+    "trunc_backward",
     "unbind_copy",
     "uniform",
     "unique_dim",

@@ -106,6 +106,9 @@ class BackwardBenchmark(base.Benchmark):
             if self.spec["dtypes"] == ["float16", "float32", "bfloat16"]
             else [getattr(torch, name) for name in self.spec["dtypes"]]
         )
+        if flag_gems.vendor_name == "enflame":
+            # enflame GCU has no native FP64 arithmetic
+            dtypes = [dtype for dtype in dtypes if dtype != torch.float64]
         super().__init__(
             op_name=op,
             torch_op=lambda *args: None,

@@ -185,9 +185,43 @@ def trace_reduce_kernel(
     BLOCK_SIZE: tl.constexpr,
 ):
     acc_dtype = part_ptr.type.element_ty
-    indices = tl.arange(0, BLOCK_SIZE)
-    vals = tl.load(part_ptr + indices, mask=indices < n_parts, other=0)
-    tl.store(out_ptr, tl.sum(vals.to(acc_dtype), axis=0).to(out_ptr.type.element_ty))
+    if acc_dtype == tl.int64:
+        # tl.sum on int64 emits tops_redsum_v2_si64 which fails to link on GCU;
+        # sum four 16-bit limbs in int32 instead (1024 lanes stay in int32 range).
+        indices = tl.arange(0, 1024)
+        vals = tl.load(part_ptr + indices, mask=indices < n_parts, other=0).to(tl.int64)
+        l0 = tl.sum((vals & 0xFFFF).to(tl.int32), axis=0)
+        l1 = tl.sum(((vals >> 16) & 0xFFFF).to(tl.int32), axis=0)
+        l2 = tl.sum(((vals >> 32) & 0xFFFF).to(tl.int32), axis=0)
+        l3 = tl.sum(((vals >> 48) & 0xFFFF).to(tl.int32), axis=0)
+        total = (
+            l0.to(tl.int64)
+            + (l1.to(tl.int64) << 16)
+            + (l2.to(tl.int64) << 32)
+            + (l3.to(tl.int64) << 48)
+        )
+        for start in range(1024, n_parts, 1024):
+            indices = start + tl.arange(0, 1024)
+            vals = tl.load(part_ptr + indices, mask=indices < n_parts, other=0).to(
+                tl.int64
+            )
+            l0 = tl.sum((vals & 0xFFFF).to(tl.int32), axis=0)
+            l1 = tl.sum(((vals >> 16) & 0xFFFF).to(tl.int32), axis=0)
+            l2 = tl.sum(((vals >> 32) & 0xFFFF).to(tl.int32), axis=0)
+            l3 = tl.sum(((vals >> 48) & 0xFFFF).to(tl.int32), axis=0)
+            total += (
+                l0.to(tl.int64)
+                + (l1.to(tl.int64) << 16)
+                + (l2.to(tl.int64) << 32)
+                + (l3.to(tl.int64) << 48)
+            )
+        tl.store(out_ptr, total.to(out_ptr.type.element_ty))
+    else:
+        indices = tl.arange(0, BLOCK_SIZE)
+        vals = tl.load(part_ptr + indices, mask=indices < n_parts, other=0)
+        tl.store(
+            out_ptr, tl.sum(vals.to(acc_dtype), axis=0).to(out_ptr.type.element_ty)
+        )
 
 
 def trace(self):
