@@ -274,12 +274,16 @@ def reduce_src(
         rem = rem // SSHAPE[d]
     target = tl.full((B,), 0, tl.int64)
     for d in tl.static_range(len(SSHAPE)):
-        target += (index if d == DIM else coords[d]) * XCS[d]
+        # The only valid target on a singleton axis is zero. Avoid a
+        # data-dependent gather for this case on Ascend.
+        c = (0 if XSHAPE[DIM] == 1 else index) if d == DIM else coords[d]
+        target += c * XCS[d]
     valid = live & (index >= 0) & (index < XSHAPE[DIM])
-    dist = tl.load(A + target, valid, other=0).to(XTYPE)
+    readable = live if XSHAPE[DIM] == 1 else valid
+    dist = tl.load(A + target, readable, other=0).to(XTYPE)
     if REDUCE == "prod":
-        zero_count = tl.load(A + 2 * NX + target, valid, other=0)
-        exclusive = tl.load(A + NX + target, valid, other=0).to(XTYPE)
+        zero_count = tl.load(A + 2 * NX + target, readable, other=0)
+        exclusive = tl.load(A + NX + target, readable, other=0).to(XTYPE)
         value = tl.load(S + offset(i, SSHAPE, SS), live, other=1).to(XTYPE)
         result = tl.where(
             (value == 0) & (zero_count == 1),
@@ -288,7 +292,9 @@ def reduce_src(
         )
     elif REDUCE == "amax" or REDUCE == "amin":
         value = tl.load(S + offset(i, SSHAPE, SS), live, other=0).to(XTYPE)
-        result_value = tl.load(R + offset(target, XSHAPE, RS), valid, other=0).to(XTYPE)
+        result_value = tl.load(R + offset(target, XSHAPE, RS), readable, other=0).to(
+            XTYPE
+        )
         result = (value == result_value).to(XTYPE) * dist
     else:
         result = dist
