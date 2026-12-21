@@ -171,6 +171,7 @@ class _Tanh(torch.autograd.Function):
 
 
 def tanh(self):
+    logger.debug("GEMS_ENFLAME_GCU400 TANH")
     if torch.is_grad_enabled() and self.requires_grad:
         return _Tanh.apply(self)
     return _tanh_forward(self)

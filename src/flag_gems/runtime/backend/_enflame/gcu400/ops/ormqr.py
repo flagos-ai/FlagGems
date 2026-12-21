@@ -1001,7 +1001,7 @@ def ormqr(input, tau, other, left=True, transpose=False):
     Returns:
         The result of the matrix multiplication.
     """
-    logger.debug("GEMS_ENFLAME ORMQR")
+    logger.debug("GEMS_ENFLAME_GCU400 ORMQR")
     if input.dtype not in (torch.float32, torch.float64):
         raise RuntimeError("ormqr supports only float32 and float64 inputs")
     if tau.dtype != input.dtype or other.dtype != input.dtype:
