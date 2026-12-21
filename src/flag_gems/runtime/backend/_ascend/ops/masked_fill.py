@@ -19,6 +19,8 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.masked_fill import masked_fill as _generic_masked_fill
+from flag_gems.ops.masked_fill import masked_fill_ as _generic_masked_fill_
 from flag_gems.utils import broadcastable_to, libentry
 from flag_gems.utils import triton_lang_extension as ext
 
@@ -98,6 +100,17 @@ def masked_fill_kernel_self(
 
 def masked_fill(inp, mask, value):
     logger.debug("GEMS_ASCEND MASKED_FILL")
+    if (
+        inp.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or torch.is_tensor(value)
+        or inp.ndim == 0
+        or not inp.is_contiguous()
+        or mask.dtype != torch.bool
+        or not broadcastable_to(mask.shape, inp.shape)
+        or not isinstance(value, (bool, int, float))
+        or abs(value) > torch.finfo(inp.dtype).max
+    ):
+        return _generic_masked_fill(inp, mask, value)
     assert (
         (torch.is_tensor(value) and value.ndim == 0)
         or isinstance(value, int)
@@ -133,6 +146,17 @@ def masked_fill(inp, mask, value):
 
 def masked_fill_(inp, mask, value):
     logger.debug("GEMS_ASCEND MASKED_FILL_")
+    if (
+        inp.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or torch.is_tensor(value)
+        or inp.ndim == 0
+        or not inp.is_contiguous()
+        or mask.dtype != torch.bool
+        or not broadcastable_to(mask.shape, inp.shape)
+        or not isinstance(value, (bool, int, float))
+        or abs(value) > torch.finfo(inp.dtype).max
+    ):
+        return _generic_masked_fill_(inp, mask, value)
     assert (
         (torch.is_tensor(value) and value.ndim == 0)
         or isinstance(value, int)

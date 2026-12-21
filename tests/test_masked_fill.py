@@ -190,7 +190,14 @@ def test_masked_fill_mutual_broadcast_and_wide_values(shape, value_kind):
 
 
 @pytest.mark.masked_fill
-@pytest.mark.parametrize("dtype", [torch.float64, torch.complex64, torch.complex128])
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        pytest.param(torch.float64, marks=utils._SKIP_FP64),
+        torch.complex64,
+        pytest.param(torch.complex128, marks=utils._SKIP_FP64),
+    ],
+)
 def test_masked_fill_precise_scalar_and_complex(dtype):
     if (
         dtype in (torch.float64, torch.complex128)
