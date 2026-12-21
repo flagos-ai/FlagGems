@@ -56,8 +56,8 @@ _DSM_LIMIT_BYTES = 512 * 1024
 # tiles). Only the 16-bit wide-tile tier below uses the real budget.
 _DSM_HARD_LIMIT_BYTES = 917504
 
-# Hardware grid.x ceiling; launches above it must stride inside the kernel.
-_MAX_GRID_X = 65535
+# GCU400 topology: 24 SIPs with at most two resident programs per SIP.
+_GRID_CAP = 48
 
 
 def _pow2_ceil(value):
@@ -123,8 +123,10 @@ def _fit_num_stages_with_acc(
 # Only square 16-bit tiles measure exact on this backend at deep K; asymmetric
 # 16-bit tiles (BLOCK_M != BLOCK_N) miscompute depending on dtype and shape.
 _16BIT_TILE_LADDER = (
+    (256, 256, 256, 4),
+    (256, 128, 512, 2),
+    (128, 256, 512, 2),
     (128, 128, 128, 2),
-    (128, 256, 256, 2),
     (128, 128, 128, 2),
     (64, 64, 32, 4),
 )
@@ -289,10 +291,13 @@ def bmm_kernel(
     BLOCK_K: tl.constexpr,
     GROUP_M: tl.constexpr,
     EVEN: tl.constexpr,
+    WARP_SPECIALIZE: tl.constexpr,
 ):
     pid = tl.program_id(0)
     total_tiles = Batch * tl.cdiv(M, BLOCK_M) * tl.cdiv(N, BLOCK_N)
-    for tile_id in tl.range(pid, total_tiles, tl.num_programs(0)):
+    for tile_id in tl.range(
+        pid, total_tiles, tl.num_programs(0), warp_specialize=WARP_SPECIALIZE
+    ):
         grid_m = tl.cdiv(M, BLOCK_M)
         grid_n = tl.cdiv(N, BLOCK_N)
         tiles_per_batch = grid_m * grid_n
@@ -306,19 +311,21 @@ def bmm_kernel(
         pid_m = group_id * GROUP_M + (pid_mn % group_size)
         pid_n = (pid_mn % width) // group_size
 
-        offs_am = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-        offs_bn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-        offs_k = tl.arange(0, BLOCK_K)
-
-        a_ptrs = (
-            A
-            + pid_b * stride_ab
-            + (offs_am[:, None] * stride_am + offs_k[None, :] * stride_ak)
+        a_bp = tl.make_block_ptr(
+            base=A + pid_b * stride_ab,
+            shape=(M, K),
+            strides=(stride_am, stride_ak),
+            offsets=(pid_m * BLOCK_M, 0),
+            block_shape=(BLOCK_M, BLOCK_K),
+            order=(1, 0),
         )
-        b_ptrs = (
-            B
-            + pid_b * stride_bb
-            + (offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn)
+        b_bp = tl.make_block_ptr(
+            base=B + pid_b * stride_bb,
+            shape=(K, N),
+            strides=(stride_bk, stride_bn),
+            offsets=(0, pid_n * BLOCK_N),
+            block_shape=(BLOCK_K, BLOCK_N),
+            order=(1, 0),
         )
 
         acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=dot_out_dtype)
@@ -326,27 +333,18 @@ def bmm_kernel(
         # avoiding a runtime branch interrupting the tl.dot pipeline (a runtime branch degrades dot to scalar compute).
         if EVEN:
             for k in range(0, tl.cdiv(K, BLOCK_K)):
-                a = tl.load(a_ptrs)
-                b = tl.load(b_ptrs)
+                a = tl.load(a_bp)
+                b = tl.load(b_bp)
                 acc += tl.dot(a, b, out_dtype=dot_out_dtype, allow_tf32=False)
-                a_ptrs += BLOCK_K * stride_ak
-                b_ptrs += BLOCK_K * stride_bk
+                a_bp = tl.advance(a_bp, (0, BLOCK_K))
+                b_bp = tl.advance(b_bp, (BLOCK_K, 0))
         else:
             for k in range(0, tl.cdiv(K, BLOCK_K)):
-                k_remaining = K - k * BLOCK_K
-                a = tl.load(
-                    a_ptrs,
-                    mask=(offs_am[:, None] < M) & (offs_k[None, :] < k_remaining),
-                    other=0.0,
-                )
-                b = tl.load(
-                    b_ptrs,
-                    mask=(offs_k[:, None] < k_remaining) & (offs_bn[None, :] < N),
-                    other=0.0,
-                )
+                a = tl.load(a_bp, boundary_check=(0, 1), padding_option="zero")
+                b = tl.load(b_bp, boundary_check=(0, 1), padding_option="zero")
                 acc += tl.dot(a, b, out_dtype=dot_out_dtype, allow_tf32=False)
-                a_ptrs += BLOCK_K * stride_ak
-                b_ptrs += BLOCK_K * stride_bk
+                a_bp = tl.advance(a_bp, (0, BLOCK_K))
+                b_bp = tl.advance(b_bp, (BLOCK_K, 0))
 
         offs_cm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
         offs_cn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -391,6 +389,11 @@ def _launch_bmm(A, B, out, Batch, M, N, K):
     block_m, block_n, block_k, num_warps, num_stages, even = _select_bmm_config(
         Batch, M, N, K, A.dtype
     )
+    warp_specialize = (
+        A.dtype in (torch.float16, torch.bfloat16)
+        and not (K < 128 or (M <= 512 and N <= 512 and K <= 512))
+        and even
+    )
     _run_bmm_kernel(
         A,
         B,
@@ -405,14 +408,28 @@ def _launch_bmm(A, B, out, Batch, M, N, K):
         num_warps,
         num_stages,
         even,
+        warp_specialize,
     )
 
 
 def _run_bmm_kernel(
-    A, B, out, Batch, M, N, K, block_m, block_n, block_k, num_warps, num_stages, even
+    A,
+    B,
+    out,
+    Batch,
+    M,
+    N,
+    K,
+    block_m,
+    block_n,
+    block_k,
+    num_warps,
+    num_stages,
+    even,
+    warp_specialize,
 ):
     total_tiles = Batch * triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
-    grid = (min(total_tiles, _MAX_GRID_X),)
+    grid = (min(total_tiles, 24 if warp_specialize else _GRID_CAP),)
     launch = dict(
         dot_out_dtype=tl.float32,
         BLOCK_M=block_m,
@@ -420,6 +437,7 @@ def _run_bmm_kernel(
         BLOCK_K=block_k,
         GROUP_M=4,
         EVEN=even,
+        WARP_SPECIALIZE=warp_specialize,
         num_warps=num_warps,
         num_stages=num_stages,
     )
@@ -452,7 +470,7 @@ def _run_bmm_kernel(
         block_k = _clamp_tile(K, block_k, floor=16)
         even = M % block_m == 0 and N % block_n == 0 and K % block_k == 0
         total_tiles = Batch * triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
-        grid = (min(total_tiles, _MAX_GRID_X),)
+        grid = (min(total_tiles, _GRID_CAP),)
         bmm_kernel[grid](
             *args,
             dot_out_dtype=tl.float32,
@@ -461,6 +479,7 @@ def _run_bmm_kernel(
             BLOCK_K=block_k,
             GROUP_M=4,
             EVEN=even,
+            WARP_SPECIALIZE=False,
             num_warps=num_warps,
             num_stages=num_stages,
         )

@@ -64,12 +64,6 @@ def test_divide_low_precision(shape, dtype):
     # Native divide promotes int8/uint8 operands to float32; fp8 division is
     # not implemented natively on CUDA ("div_true_cuda"), so the reference
     # runs through float32 there.
-    if flag_gems.vendor_name == "enflame" and dtype in utils.FP8_DTYPES:
-        pytest.skip(
-            "enflame GCU cannot prepare float8 inputs: aten::eq/aten::where "
-            "abort at input prep; fp8 divide kernel also fails to link "
-            "(tops_floordivf_v1_fp8)"
-        )
     if dtype in utils.BYTE_DTYPES:
         if dtype == torch.uint8:
             inp1 = torch.randint(1, 100, shape, dtype=dtype, device=flag_gems.device)
@@ -87,17 +81,33 @@ def test_divide_low_precision(shape, dtype):
         assert res_out.dtype == torch.float32
         utils.gems_assert_close(res_out, ref_out, torch.float32)
     else:
-        inp1 = (
-            torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
-            .clamp(-4, 4)
-            .to(dtype)
-        )
-        inp2 = (
-            torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
-            .clamp(-4, 4)
-            .to(dtype)
-        )
-        inp2 = torch.where(inp2 == 0, 1, inp2)
+        if flag_gems.vendor_name == "enflame" and dtype in utils.FP8_DTYPES:
+            # gcu400 aborts on float8 aten::eq/aten::where; build on host.
+            dev = flag_gems.device
+            inp1 = (
+                torch.randn(shape, dtype=torch.float32, device="cpu")
+                .clamp(-4, 4)
+                .to(dtype)
+                .to(dev)
+            )
+            inp2 = (
+                torch.randn(shape, dtype=torch.float32, device="cpu")
+                .clamp(-4, 4)
+                .to(dtype)
+            )
+            inp2 = torch.where(inp2 == 0, 1, inp2).to(dev)
+        else:
+            inp1 = (
+                torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+                .clamp(-4, 4)
+                .to(dtype)
+            )
+            inp2 = (
+                torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+                .clamp(-4, 4)
+                .to(dtype)
+            )
+            inp2 = torch.where(inp2 == 0, 1, inp2)
 
         ref_out = torch.div(
             utils.to_reference(inp1.float()), utils.to_reference(inp2.float())
@@ -191,17 +201,33 @@ def test_divide_low_precision_value_ranges(shape, rng, dtype):
         hi = min(hi, 4.0)  # keep the fp32->fp8 cast lossless
         if lo >= hi:
             lo, hi = -1.0, 1.0
-        inp1 = (
-            torch.empty(shape, dtype=torch.float32, device=flag_gems.device)
-            .uniform_(lo, hi)
-            .to(dtype)
-        )
-        inp2 = (
-            torch.empty(shape, dtype=torch.float32, device=flag_gems.device)
-            .uniform_(lo, hi)
-            .to(dtype)
-        )
-        inp2 = torch.where(inp2 == 0, torch.ones_like(inp2), inp2)
+        if flag_gems.vendor_name == "enflame" and dtype in utils.FP8_DTYPES:
+            # gcu400 aborts on float8 aten::eq/aten::where; build on host.
+            dev = flag_gems.device
+            inp1 = (
+                torch.empty(shape, dtype=torch.float32, device="cpu")
+                .uniform_(lo, hi)
+                .to(dtype)
+                .to(dev)
+            )
+            inp2 = (
+                torch.empty(shape, dtype=torch.float32, device="cpu")
+                .uniform_(lo, hi)
+                .to(dtype)
+            )
+            inp2 = torch.where(inp2 == 0, torch.ones_like(inp2), inp2).to(dev)
+        else:
+            inp1 = (
+                torch.empty(shape, dtype=torch.float32, device=flag_gems.device)
+                .uniform_(lo, hi)
+                .to(dtype)
+            )
+            inp2 = (
+                torch.empty(shape, dtype=torch.float32, device=flag_gems.device)
+                .uniform_(lo, hi)
+                .to(dtype)
+            )
+            inp2 = torch.where(inp2 == 0, torch.ones_like(inp2), inp2)
 
     ref_out = torch.div(
         utils.to_reference(inp1.float()), utils.to_reference(inp2.float())
