@@ -149,6 +149,21 @@ router_gemm_hygon_aligned_split:
     warps: [4]
     stages: [2]
 
+  # Small full tiles also cover widths divisible by 32 and K divisible by 1024.
+  - param_map:
+      META: {BM: bm, BN: bn, BK: bk, SK: sk, GROUP_M: group_m, matrix_instr_nonkdim: matrix_instr_nonkdim, kpack: kpack}
+      num_warps: warps
+      num_stages: stages
+    bm: [16]
+    bn: [16, 32]
+    bk: [64]
+    sk: [4, 8, 16]
+    group_m: [1, 2]
+    matrix_instr_nonkdim: [16]
+    kpack: [2]
+    warps: [2, 4]
+    stages: [2]
+
 router_gemm_hygon_narrow_matrix:
   - include_default_configs: true
     param_map:
@@ -169,3 +184,54 @@ router_gemm_hygon_narrow_matrix:
     bk: [128, 256]
     warps: [4]
     stages: [1, 2]
+  - param_map:
+      META: {BM: bm, BN: bn, BK: bk}
+      num_warps: warps
+      num_stages: stages
+    bm: [128]
+    bn: [256]
+    bk: [64]
+    warps: [8]
+    stages: [1]
+
+router_gemm_hygon_vector:
+  - include_default_configs: true
+    param_map:
+      META: {BN: bn, BK: bk}
+      num_warps: warps
+      num_stages: stages
+    bn: [1, 2, 4, 8]
+    bk: [256, 512, 1024]
+    warps: [2, 4]
+    stages: [2]
+
+  # Vary the reduction width and the wave count within the existing register footprint.
+  - param_map:
+      META: {BN: bn, BK: bk}
+      num_warps: warps
+      num_stages: stages
+    bn: [1, 2, 4, 8]
+    bk: [128, 256, 512, 1024]
+    warps: [8]
+    stages: [2]
+  - param_map:
+      META: {BN: bn, BK: bk}
+      num_warps: warps
+      num_stages: stages
+    bn: [1, 2, 4, 8]
+    bk: [128]
+    warps: [2, 4]
+    stages: [2]
+
+router_gemm_hygon_shared_vector:
+  - include_default_configs: true
+    param_map:
+      META: {BM: bm, BN: bn, BK: bk}
+      num_warps: warps
+      num_stages: stages
+    # Each program accumulates at most two output rows.
+    bm: [1, 2]
+    bn: [2, 4, 8]
+    bk: [256, 512, 1024]
+    warps: [2, 4]
+    stages: [2]

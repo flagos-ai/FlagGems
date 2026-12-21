@@ -1,6 +1,14 @@
 {
   "schema_version": 1,
   "packages": {
+    "huawei-ascend910-9382": {
+      "versions": {
+        "1.0.0": {
+          "sha256": "eef095e2f806f124279ed0164516baa1577357afa572384bf205f01667cad27d",
+          "url": "https://baai-cp-web.ks3-cn-beijing.ksyuncs.com/trans/flagtune-xgb-huawei-ascend910-9382_v1.0.0.tar.gz"
+        }
+      }
+    },
     "hygon-bw": {
       "versions": {
         "1.0.0": {
@@ -10,6 +18,10 @@
         "1.0.1": {
           "sha256": "19e9b2862dd8ecc2342618d7d23687f984ecba6c64be47636fb4c36589943dad",
           "url": "https://baai-cp-web.ks3-cn-beijing.ksyuncs.com/trans/flagtune-xgb-hygon-bw_v1.0.1.tar.gz"
+        },
+        "1.0.3": {
+          "sha256": "ecf4b22b5b3236ab6115e2cd96a4d9d23d3eeb391c4168492e31258d4e5d20b9",
+          "url": "https://baai-cp-web.ks3-cn-beijing.ksyuncs.com/trans/flagtune-xgb-hygon-bw_v1.0.3.tar.gz"
         }
       }
     },

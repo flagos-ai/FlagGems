@@ -114,6 +114,12 @@ def log_normal(x, mean=1.0, std=2.0, *, generator=None):
     assert dtype in (torch.float16, torch.bfloat16, torch.float32)
     UNROLL = 4
     N = x.numel()
+    if N == 0:
+        # A zero-sized launch grid is rejected by the Ascend driver and leaves
+        # the stream in an error state, so every later kernel in the process
+        # fails.  The freshly allocated empty tensor is already the result, and
+        # native log_normal does not advance the generator for an empty input.
+        return torch.empty(x.shape, dtype=dtype, device=device)
 
     def grid_fn(meta):
         grid = triton.cdiv(N, meta["BLOCK"] * UNROLL)
