@@ -6,6 +6,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as runtime_device
+
 logger = logging.getLogger(__name__)
 
 
@@ -33,23 +35,11 @@ def _upsample_nearest_exact2d_kernel(
     BLOCK_SIZE: tl.constexpr,
 ):
     pid = tl.program_id(axis=0)
+    pix_stride = tl.num_programs(axis=0)
     nc_stride = tl.num_programs(axis=1)
     NC = N * C
     nc_iter = tl.program_id(axis=1)
-
-    idx = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    ow = idx % OW
-    oh = idx // OW % OH
-
-    # Compute source indices ih, iw for each output index oh, ow
-    if use_scales:
-        ih = tl.floor(oh.to(tl.float32) / scale_h).to(tl.int32)
-        iw = tl.floor(ow.to(tl.float32) / scale_w).to(tl.int32)
-    else:
-        ih = (oh * IH) // OH
-        iw = (ow * IW) // OW
-    ih = tl.minimum(ih, IH - 1)
-    iw = tl.minimum(iw, IW - 1)
+    num_pix_tiles = tl.cdiv(OH * OW, BLOCK_SIZE)
 
     # Compute n and c from flattened nc index
     nc = nc_iter
@@ -61,10 +51,25 @@ def _upsample_nearest_exact2d_kernel(
     base_offset_out = n * sN_out + c * sC_out
 
     while nc_iter < NC:
-        offset_in = base_offset_in + ih * sH_in + iw * sW_in
-        offset_out = base_offset_out + oh * sH_out + ow * sW_out
-        data = tl.load(in_ptr + offset_in)
-        tl.store(out_ptr + offset_out, data)
+        for pix in range(pid, num_pix_tiles, pix_stride):
+            idx = pix * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            ow = idx % OW
+            oh = idx // OW % OH
+
+            # Compute source indices ih, iw for each output index oh, ow
+            if use_scales:
+                ih = tl.floor(oh.to(tl.float32) / scale_h).to(tl.int32)
+                iw = tl.floor(ow.to(tl.float32) / scale_w).to(tl.int32)
+            else:
+                ih = (oh * IH) // OH
+                iw = (ow * IW) // OW
+            ih = tl.minimum(ih, IH - 1)
+            iw = tl.minimum(iw, IW - 1)
+
+            offset_in = base_offset_in + ih * sH_in + iw * sW_in
+            offset_out = base_offset_out + oh * sH_out + ow * sW_out
+            data = tl.load(in_ptr + offset_in)
+            tl.store(out_ptr + offset_out, data)
         # Advance to next plane: IH*IW elements in input, OH*OW in output
         base_offset_in += nc_stride * IH * IW
         base_offset_out += nc_stride * OH * OW
@@ -118,26 +123,37 @@ def _launch_upsample_nearest_exact2d_kernel(input, out, output_size=None, scale=
         raise ValueError(
             f"_upsample_nearest_exact2d expects a 4D tensor (N, C, H, W); got shape {tuple(input.shape)}"
         )
-    if not input.is_cuda or not out.is_cuda:
-        # Fallback to the native operator on CPU or non-CUDA devices
+    if (
+        input.device.type != runtime_device.name
+        or out.device.type != runtime_device.name
+    ):
+        # Fallback to the native operator on CPU or non-accelerator devices.
+        # aten's scales are Optional[float], not a one-element list.
         oh, ow = out.shape[-2:]
         return torch.ops.aten._upsample_nearest_exact2d(
             input,
             [oh, ow],
-            [scale[0]] if scale is not None else None,
-            [scale[1]] if scale is not None else None,
+            scale[0] if scale is not None else None,
+            scale[1] if scale is not None else None,
         )
 
     N, C, IH, IW = input.shape
     OH, OW = out.shape[-2:]
 
-    # Fixed tile size covers one output pixel row segment per program.
+    # One tile covers up to BLOCK_SIZE output pixels of one plane. Ascend maps
+    # the grid product onto coreDim, so cap the launch at the device's vector
+    # core count; the kernel grid-strides over both pixel tiles and planes.
     BLOCK_SIZE = 256
-    total_threads = OH * OW
-    grid = (
-        triton.cdiv(total_threads, BLOCK_SIZE),
-        triton.cdiv(N * C, 4),
-    )
+    if runtime_device.vendor_name == "ascend":
+        device_index = input.device.index if input.device.index is not None else 0
+        props = triton.runtime.driver.active.utils.get_device_properties(device_index)
+        max_programs = max(1, int(props["num_vectorcore"]))
+        nc_grid = min(triton.cdiv(N * C, 4), max_programs)
+        pix_grid = min(triton.cdiv(OH * OW, BLOCK_SIZE), max_programs // nc_grid)
+    else:
+        nc_grid = triton.cdiv(N * C, 4)
+        pix_grid = triton.cdiv(OH * OW, BLOCK_SIZE)
+    grid = (pix_grid, nc_grid)
 
     use_scales = scale is not None and output_size is None
     scale_h = float(scale[0]) if use_scales else 1.0

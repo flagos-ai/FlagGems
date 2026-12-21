@@ -29,6 +29,25 @@ rule-check.yaml (GitHub Actions workflow)
 
 ## Running Locally
 
+PR test routing also uses changed paths directly: generic `ops/`, shared
+`runtime/` (excluding vendor directories), and `utils/` changes request
+`triton-test` even when no test file changed. Shared code and package/ops
+`__init__.py` changes run a fixed smoke set covering registration, cached kernel
+binding, pointwise generation, shape helpers, and tensor wrappers.
+
+For changed operator implementations, `tools/test-op.sh` derives markers and
+loads `pytest_required_tests.py`. Every derived operator must have at least one
+selected accuracy test after pytest filtering; another operator's tests cannot
+satisfy that requirement. Skipped tests remain visible as skips, rather than
+being treated as missing tests. Unresolved generic markers and derivation errors
+fail instead of silently selecting no tests.
+
+CPU-only regression checks run in `rule-check-required`:
+
+```bash
+python -m pytest tools/ci_checks/tests/test_pr_test_selection.py -q
+```
+
 ```bash
 # Check a specific operator
 python tools/ci_checks/check_operators_yaml.py --operators '["my_new_op"]'

@@ -20,7 +20,9 @@ import torch
 import triton
 
 from .flash_attention_backward import (
+    _PINNED_DKV_BIAS_TILES,
     _PINNED_DKV_TILES,
+    _PINNED_DQ_BIAS_TILES,
     _PINNED_DQ_TILES,
     _disable_aabs_for_small_seqlen,
     _flash_attn_bwd_dkv,
@@ -52,20 +54,13 @@ logger = logging.getLogger(__name__)
 # config-invariant, so the gradient values do not depend on the tile
 # decomposition.
 # ---------------------------------------------------------------------------
-# ``DO_BIAS_GRAD`` narrows what the dq kernel can compile: with the flag set,
-# the GCU400 pipeline rejects the f32 -> f32 ``arith.extf`` left over from the
-# ds_lo residual cast of the dq kernel body ("operand type ... and result type
-# ... are cast incompatible") for every BLOCK_N >= 128 tile, so the whole
-# launch fails. BLOCK_N=64 tiles compile and run for that variant (measured on
-# GCU400, seqlen 128 / head_dim 64); the dkv kernel is unaffected and keeps
-# the wide pinned tiles.
 _DQ_BIAS_GRAD_TILES = {
     # (IS_CAUSAL, head_dim_pad bucket): (BLOCK_M, BLOCK_N, num_warps, num_stages)
-    (False, 64): (64, 64, 2, 2),
-    (False, 128): (64, 64, 2, 2),
+    (False, 64): (128, 128, 2, 2),
+    (False, 128): (128, 128, 2, 2),
     (False, 256): (32, 64, 1, 2),
-    (True, 64): (64, 64, 2, 2),
-    (True, 128): (64, 64, 2, 2),
+    (True, 64): (128, 128, 2, 2),
+    (True, 128): (128, 128, 2, 2),
     (True, 256): (32, 64, 1, 2),
 }
 
@@ -168,11 +163,13 @@ def _dense_bhsd_direct_backward(
     dV = torch.empty_like(value)
     dBias: Optional[torch.Tensor] = None
     if bias_req_grad:
-        # The dq kernel only visits key blocks inside the causal/window band, so
-        # the masked entries of the bias gradient are never stored. Zero-filled
-        # storage keeps them at the exact gradient value (0) instead of leaving
-        # uninitialised memory in the round-tripped bias gradient.
-        dBias = torch.zeros_like(attn_bias)
+        # Causal dq tiles skip the key blocks above the diagonal, so those
+        # entries need zero-filled storage; the non-causal launch covers every
+        # block and can allocate uninitialised storage.
+        if is_causal:
+            dBias = torch.zeros_like(attn_bias)
+        else:
+            dBias = torch.empty_like(attn_bias)
 
     bias_ptr = attn_bias if has_bias else query
     dbias_ptr = dBias if bias_req_grad else query
@@ -180,6 +177,25 @@ def _dense_bhsd_direct_backward(
 
     sb_b, sb_h, sb_m, sb_n = _get_bias_strides_dense(attn_bias if has_bias else None)
 
+    even_d = head_dim_pad == Head_Dim
+    base_shift_ok = even_d and not has_bias and not bias_req_grad
+    dq_tile_table = (
+        _DQ_BIAS_GRAD_TILES
+        if bias_req_grad
+        else (_PINNED_DQ_BIAS_TILES if has_bias else _PINNED_DQ_TILES)
+    )
+    dq_tile = _pinned_tile(dq_tile_table, is_causal, head_dim_pad)
+    dkv_tile = _pinned_tile(
+        _PINNED_DKV_BIAS_TILES if has_bias else _PINNED_DKV_TILES,
+        is_causal,
+        head_dim_pad,
+    )
+    shift_dq = base_shift_ok and (not is_causal or dq_tile[0] == dq_tile[1])
+    swap_dq = is_causal and triton.cdiv(SeqLen_q, dq_tile[0]) <= 255 and Batch <= 255
+    shift_dkv = base_shift_ok and (not is_causal or dkv_tile[0] == dkv_tile[1])
+    swap_dkv = is_causal and triton.cdiv(SeqLen_k, dkv_tile[1]) <= 255 and Batch <= 255
+
+    zero_drop = (0, 0, 0, 0, 0)
     dq_args = (
         query,
         key,
@@ -189,6 +205,8 @@ def _dense_bhsd_direct_backward(
         L,
         D,
         dQ,
+        dK,
+        dV,
         bias_ptr,
         dbias_ptr,
         alibi_ptr,
@@ -198,11 +216,7 @@ def _dense_bhsd_direct_backward(
         wr,
         0.0,
         1.0,
-        0,
-        0,
-        0,
-        0,
-        0,
+        *zero_drop,
         query.stride(0),
         query.stride(2),
         query.stride(1),
@@ -240,6 +254,14 @@ def _dense_bhsd_direct_backward(
         "HAS_ALIBI": False,
         "HAS_BIAS": has_bias,
         "DO_BIAS_GRAD": bias_req_grad,
+        "NEED_DQ": True,
+        "EVEN_M": SeqLen_q % dq_tile[0] == 0,
+        "EVEN_N": SeqLen_k % dq_tile[1] == 0,
+        "EVEN_D": even_d,
+        "SWAP_GRID": swap_dq,
+        "SHIFT_M": shift_dq and SeqLen_q >= dq_tile[0],
+        "SHIFT_N": shift_dq and SeqLen_k >= dq_tile[1],
+        "FUSED_DKV": False,
     }
 
     dkv_args = (
@@ -259,11 +281,7 @@ def _dense_bhsd_direct_backward(
         wr,
         0.0,
         1.0,
-        0,
-        0,
-        0,
-        0,
-        0,
+        *zero_drop,
         query.stride(0),
         query.stride(2),
         query.stride(1),
@@ -298,21 +316,38 @@ def _dense_bhsd_direct_backward(
         "HAS_WINDOW": False,
         "HAS_ALIBI": False,
         "HAS_BIAS": has_bias,
+        "DV_SPLIT": bool(is_causal and has_bias and query.dtype == torch.bfloat16),
+        "EVEN_M": SeqLen_q % dkv_tile[0] == 0,
+        "EVEN_N": SeqLen_k % dkv_tile[1] == 0,
+        "EVEN_D": even_d,
+        "SWAP_GRID": swap_dkv,
+        "SHIFT_M": shift_dkv and SeqLen_q >= dkv_tile[0],
+        "SHIFT_N": shift_dkv and SeqLen_k >= dkv_tile[1],
     }
 
-    dq_tile_table = _DQ_BIAS_GRAD_TILES if bias_req_grad else _PINNED_DQ_TILES
-    dq_tile = _pinned_tile(dq_tile_table, is_causal, head_dim_pad)
-    dkv_tile = _pinned_tile(_PINNED_DKV_TILES, is_causal, head_dim_pad)
-
     with _disable_aabs_for_small_seqlen(SeqLen_q, SeqLen_k):
-        grid_dq = lambda META: (triton.cdiv(SeqLen_q, META["BLOCK_M"]), Batch, H_q)
+        if swap_dq:
+            grid_dq = lambda META: (
+                H_q,
+                triton.cdiv(SeqLen_q, META["BLOCK_M"]),
+                Batch,
+            )
+        else:
+            grid_dq = lambda META: (triton.cdiv(SeqLen_q, META["BLOCK_M"]), Batch, H_q)
         _launch_kernel_with_retry(
             lambda: _launch_pinned(
                 _flash_attn_bwd_dq_fused, grid_dq, dq_tile, *dq_args, **dq_kwargs
             ),
             "flash_attn_bwd_dq_fused",
         )
-        grid_dkv = lambda META: (triton.cdiv(SeqLen_k, META["BLOCK_N"]), Batch, H_k)
+        if swap_dkv:
+            grid_dkv = lambda META: (
+                H_k,
+                triton.cdiv(SeqLen_k, META["BLOCK_N"]),
+                Batch,
+            )
+        else:
+            grid_dkv = lambda META: (triton.cdiv(SeqLen_k, META["BLOCK_N"]), Batch, H_k)
         _launch_kernel_with_retry(
             lambda: _launch_pinned(
                 _flash_attn_bwd_dkv, grid_dkv, dkv_tile, *dkv_args, **dkv_kwargs
