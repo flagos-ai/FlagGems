@@ -319,8 +319,17 @@ def test_rsub_complex_gradient(self_type, other_type, broadcast, alpha):
         other = 1.5 if other_type == "real number" else 2 - 1j
         ref_out = torch.rsub(ref_inp, other, alpha=alpha)
         # ``1j - x`` reaches rsub through the dispatcher, with FlagGems registered for it.
-        with flag_gems.use_gems(include=["rsub_scalar"]):
-            res_out = torch.rsub(res_inp, other, alpha=alpha)
+        missing = object()
+        previous_registrar = getattr(flag_gems, "current_work_registrar", missing)
+        try:
+            with torch.library._scoped_library("aten", "IMPL") as lib:
+                flag_gems.only_enable(lib=lib, include=["rsub_scalar"])
+                res_out = torch.rsub(res_inp, other, alpha=alpha)
+        finally:
+            if previous_registrar is missing:
+                del flag_gems.current_work_registrar
+            else:
+                flag_gems.current_work_registrar = previous_registrar
         inputs, ref_inputs = (res_inp,), (ref_inp,)
     else:
         shape = (6,) if broadcast else (4, 6)

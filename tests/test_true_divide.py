@@ -233,8 +233,21 @@ def test_true_divide_complex_number_gradient(reverse, dtype):
     other = 1 + 2j
 
     ref_out = torch.div(other, ref_inp) if reverse else torch.div(ref_inp, other)
-    with flag_gems.use_gems(include=["true_divide", "true_divide_tensor"]):
-        res_out = torch.div(other, res_inp) if reverse else torch.div(res_inp, other)
+    missing = object()
+    previous_registrar = getattr(flag_gems, "current_work_registrar", missing)
+    try:
+        with torch.library._scoped_library("aten", "IMPL") as lib:
+            flag_gems.only_enable(
+                lib=lib, include=["true_divide", "true_divide_tensor"]
+            )
+            res_out = (
+                torch.div(other, res_inp) if reverse else torch.div(res_inp, other)
+            )
+    finally:
+        if previous_registrar is missing:
+            del flag_gems.current_work_registrar
+        else:
+            flag_gems.current_work_registrar = previous_registrar
     grad = utils.randn((4, 6), dtype=res_out.dtype, device=device)
 
     assert res_out.grad_fn is not None
