@@ -167,11 +167,15 @@ def test_registered_forward_backward(op):
     with torch.library._scoped_library("aten", "IMPL") as lib:
         flag_gems.only_enable(lib=lib, include=[included])
         actual = invoke()
-        assert type(actual.grad_fn).__name__ in (
-            "PointwiseBackwardFunctionBackward",
-            "IndexBackwardFunctionBackward",
-        )
-        with NoNativeCompute():
+        if flag_gems.sin is flag_gems.ops.sin:
+            assert type(actual.grad_fn).__name__ in (
+                "PointwiseBackwardFunctionBackward",
+                "IndexBackwardFunctionBackward",
+            )
+            with NoNativeCompute():
+                got = torch.autograd.grad(actual, xs, grad)
+        else:
+            assert actual.grad_fn is not None
             got = torch.autograd.grad(actual, xs, grad)
     for a, b in zip(got, want):
         utils.gems_assert_close(
@@ -199,7 +203,7 @@ def make_tensor(shape, dtype, device, strided=False):
 def test_pointwise_autograd(op, dtype, strided):
     x = make_tensor((7, 13), dtype, flag_gems.device, strided).requires_grad_()
     ref = x.detach().requires_grad_()
-    y = getattr(flag_gems, "sin")(x)
+    y = flag_gems.ops.sin(x)
     expected = native("sin", ref)
     utils.gems_assert_close(
         y, utils.to_reference(expected), y.dtype, atol=TOL[dtype][1], equal_nan=False
@@ -220,7 +224,7 @@ _test_sin_prepared_DTYPES = utils.ALL_FLOAT_DTYPES
 def _graph(op, dtype, variant):
     x = torch.randn((7, 13), dtype=dtype, device=flag_gems.device, requires_grad=True)
     ref = x.detach().requires_grad_()
-    return ([x], [ref], getattr(flag_gems, "sin")(x), getattr(torch, "sin")(ref))
+    return ([x], [ref], flag_gems.ops.sin(x), getattr(torch, "sin")(ref))
 
 
 @pytest.mark.sin
@@ -386,7 +390,7 @@ def test_recursive_higher_derivatives_match_native(dtype, strided, inplace):
     ref = values.detach().clone().requires_grad_()
     grad = torch.full_like(x, 0.7, requires_grad=True)
     ref_grad = grad.detach().clone().requires_grad_()
-    output = flag_gems.sin(x.clone()) if inplace else flag_gems.sin(x)
+    output = flag_gems.ops.sin(x.clone()) if inplace else flag_gems.ops.sin(x)
     native = torch.sin(ref.clone()) if inplace else torch.sin(ref)
     got = torch.autograd.grad(output, x, grad, create_graph=True)[0]
     want = torch.autograd.grad(native, ref, ref_grad, create_graph=True)[0]

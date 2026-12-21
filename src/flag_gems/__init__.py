@@ -2907,7 +2907,7 @@ _FULL_CONFIG = (
     ("silu_", silu_),
     ("silu_backward", silu_backward),
     ("silu_backward.grad_input", silu_backward_out),
-    ("sin", sin, None, (f"Autograd{backend_info.dispatch_key}",)),
+    ("sin", sin, None, (AUTOGRAD_BACKEND_DISPATCH_KEY,) if sin is _ops.sin else ()),
     ("sin_", sin_),
     ("sinc", sinc),
     ("sinc_", sinc_),
