@@ -38,6 +38,27 @@ def _reference_eigenvalues(inp):
     return torch.from_numpy(np.linalg.eigvals(inp.numpy()).astype(np.complex64))
 
 
+def _native_eig_available():
+    """Whether the installed ATen ships a device eig kernel.
+
+    MACA registers the dispatcher entry without a MAGMA/cuSOLVER backend and
+    raises "requires compiling PyTorch with MAGMA"; the reference then has to
+    run on the CPU, where LAPACK serves it. Probe once so only a build that
+    really lacks the device kernel takes the CPU reference path.
+    """
+    try:
+        torch.linalg.eig(torch.zeros((3, 3), device=flag_gems.device))
+    except (RuntimeError, NotImplementedError) as exc:
+        return not any(
+            marker in str(exc)
+            for marker in (
+                "requires compiling PyTorch with MAGMA",
+                "requires compiling PyTorch with cuSOLVER",
+            )
+        )
+    return True
+
+
 @pytest.mark.linalg_eig
 @pytest.mark.parametrize("shape", [(2, 2), (3, 3), (5, 5), (8, 8), (16, 16)])
 # linalg_eig computes a general (non-symmetric) eigendecomposition; the Triton
@@ -51,7 +72,9 @@ def test_linalg_eig(shape, dtype):
     A @ V == V @ diag(eigenvalues).
     """
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    use_cpu_reference = flag_gems.vendor_name == "mthreads"
+    use_cpu_reference = (
+        flag_gems.vendor_name == "mthreads" or not _native_eig_available()
+    )
     ref_inp = inp.cpu() if use_cpu_reference else utils.to_reference(inp)
 
     ref_w = _reference_eigenvalues(ref_inp)
