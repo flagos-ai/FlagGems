@@ -45,6 +45,16 @@ MAX_GRID_SIZES = (65535, 65535, 65535)
 MAX_GRID_SIZE_X = MAX_GRID_SIZES[0]
 
 USE_BLOCK_POINTER = [True, False]
+USE_BLOCK_POINTER_3D_SCALAR_BROADCAST = [
+    pytest.param(
+        True,
+        marks=pytest.mark.skipif(
+            flag_gems.vendor_name == "ascend",
+            reason="Ascend compiler cannot lower all-zero-stride 3D block pointers",
+        ),
+    ),
+    False,
+]
 triton_version_less_than3 = int(triton.__version__[0]) < 3
 
 if flag_gems.vendor_name == "kunlunxin":
@@ -324,7 +334,7 @@ def test_dynamic_function_with_broadcasting2(use_block_pointer):
     torch.testing.assert_close(out, alpha * x + y)
 
 
-@pytest.mark.parametrize("use_block_pointer", USE_BLOCK_POINTER)
+@pytest.mark.parametrize("use_block_pointer", USE_BLOCK_POINTER_3D_SCALAR_BROADCAST)
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4108: not working"
 )
@@ -399,7 +409,7 @@ def test_dynamic_function_with_predefined_out_rejects_unsafe_cast(
     utils.gems_assert_equal(out, utils.to_reference(before))
 
 
-@pytest.mark.parametrize("use_block_pointer", USE_BLOCK_POINTER)
+@pytest.mark.parametrize("use_block_pointer", USE_BLOCK_POINTER_3D_SCALAR_BROADCAST)
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4108: not working"
 )
@@ -433,7 +443,7 @@ def test_dynamic_function_with_some_predefined_out1(use_block_pointer):
     torch.testing.assert_close(out1, alpha * x - y)
 
 
-@pytest.mark.parametrize("use_block_pointer", USE_BLOCK_POINTER)
+@pytest.mark.parametrize("use_block_pointer", USE_BLOCK_POINTER_3D_SCALAR_BROADCAST)
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4108: not working"
 )
