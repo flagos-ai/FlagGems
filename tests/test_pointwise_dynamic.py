@@ -536,8 +536,10 @@ def test_dynamic_function_manual_instantiation(use_block_pointer):
 @pytest.mark.parametrize("use_1d_tile", [True, False])
 @pytest.mark.parametrize("use_block_pointer", USE_BLOCK_POINTER)
 def test_dynamic_function_with_nd_buffer(use_1d_tile, use_block_pointer):
+    # Keep the multi-output strided block within Ascend's unified buffer.
+    max_tile_size = 128 if flag_gems.vendor_name == "ascend" else 1024
     config = CodeGenConfig(
-        max_tile_size=1024,
+        max_tile_size=max_tile_size,
         max_grid_size=MAX_GRID_SIZES,
         max_num_warps_per_cta=32,
         prefer_block_pointer=use_block_pointer,
