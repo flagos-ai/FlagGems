@@ -342,20 +342,21 @@ def index_copy_backward(grad_output, dim, index):
 
 class IndexCopyOpFunction(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, inp, dim, index, src):
+    def forward(ctx, inp, dim, index, src, forward_impl):
         ctx.dim = dim
-        ctx.index = index
-        return _index_copy_forward(inp, dim, index, src)
+        ctx.save_for_backward(index)
+        return forward_impl(inp, dim, index, src)
 
     @staticmethod
     def backward(ctx, grad_output):
-        grad_input, grad_src = index_copy_backward(grad_output, ctx.dim, ctx.index)
-        return grad_input, None, None, grad_src
+        (index,) = ctx.saved_tensors
+        grad_input, grad_src = index_copy_backward(grad_output, ctx.dim, index)
+        return grad_input, None, None, grad_src, None
 
 
 def index_copy(inp, dim, index, src):
     logger.debug("GEMS INDEX_COPY")
-    return IndexCopyOpFunction.apply(inp, dim, index, src)
+    return IndexCopyOpFunction.apply(inp, dim, index, src, _index_copy_forward)
 
 
 def index_copy_(inp, dim, index, src):
