@@ -475,7 +475,7 @@ def _launch_task(inp, out_flat, B, M, N, dtype):
 
 
 def nanmean_dim(inp, dim=None, keepdim=False, *, dtype=None, out_flat=None):
-    logger.debug("GEMS_ENFLAME NANMEAN_DIM")
+    logger.debug("GEMS_ENFLAME_GCU400 NANMEAN_DIM")
     if dtype is None:
         dtype = inp.dtype
 
@@ -711,7 +711,7 @@ def _nanmean_output_shape(inp, dim, keepdim):
 
 
 def nanmean(inp, dim=None, keepdim=False, *, dtype=None, out_flat=None):
-    logger.debug("GEMS_ENFLAME NANMEAN")
+    logger.debug("GEMS_ENFLAME_GCU400 NANMEAN")
     if not (inp.is_floating_point() or inp.is_complex()):
         raise NotImplementedError(
             "nanmean(): expected input to have floating point or complex dtype but got "
@@ -736,7 +736,7 @@ def nanmean(inp, dim=None, keepdim=False, *, dtype=None, out_flat=None):
 
 
 def nanmean_out(inp, dim=None, keepdim=False, *, dtype=None, out=None):
-    logger.debug("GEMS_ENFLAME NANMEAN_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 NANMEAN_OUT")
     if out is None:
         raise RuntimeError("nanmean(): missing required out tensor")
     if torch.is_grad_enabled() and (inp.requires_grad or out.requires_grad):
