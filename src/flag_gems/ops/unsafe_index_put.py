@@ -41,10 +41,14 @@ def _device_indices(inp, indices):
 
 
 def unsafe_index_put_backward(grad_output, self, indices, values, accumulate=False):
+    return _index_put_grads(grad_output, self, indices, values.shape, accumulate)
+
+
+def _index_put_grads(grad_output, self, indices, values_shape, accumulate):
     indices = _device_indices(self, indices)
     dx = grad_output if accumulate else indexed(grad_output, self, indices, 2)
     dv = indexed(grad_output, self, indices, 0)
-    return (dx, reduce_values(dv, values.shape))
+    return (dx, reduce_values(dv, values_shape))
 
 
 def prepare_index(inputs, p, slots):
@@ -104,8 +108,9 @@ def _invoke(inputs, p):
 
 
 def _vjp(grad, inputs, p):
-    return unsafe_index_put_backward(
-        grad, inputs[0], p["indices"], inputs[1], p["accumulate"]
+    # grad has the input's shape, device and dtype. No input values are read.
+    return _index_put_grads(
+        grad, grad, p["indices"], p["values_shape"], p["accumulate"]
     )
 
 
@@ -341,10 +346,15 @@ def unsafe_index_put(inp, indices, values, accumulate=False):
     logger.debug("GEMS UNSAFE_INDEX_PUT")
     return index_autograd(
         [inp, values],
-        {"indices": indices, "accumulate": accumulate},
+        {
+            "indices": indices,
+            "accumulate": accumulate,
+            "values_shape": tuple(values.shape),
+        },
         _invoke,
         prepare_index,
         _vjp,
+        save_inputs=False,
     )
 
 

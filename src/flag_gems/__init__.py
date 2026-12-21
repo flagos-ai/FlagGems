@@ -1032,7 +1032,11 @@ _FULL_CONFIG = (
         "_unsafe_index_put",
         unsafe_index_put,
         None,
-        (f"Autograd{backend_info.dispatch_key}",),
+        (
+            (AUTOGRAD_BACKEND_DISPATCH_KEY,)
+            if unsafe_index_put is _ops.unsafe_index_put
+            else ()
+        ),
     ),
     (
         "_unsafe_masked_index",

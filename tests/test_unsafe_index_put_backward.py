@@ -124,7 +124,7 @@ def test_vjp(op, dtype, variant, strided):
 def gems_forward(inputs, p):
     x = inputs[0]
     _ = p["op"]
-    return flag_gems.unsafe_index_put(x, p["indices"], inputs[1], p["accumulate"])
+    return flag_gems.ops.unsafe_index_put(x, p["indices"], inputs[1], p["accumulate"])
 
 
 class NoNativeCompute(TorchDispatchMode):
@@ -177,11 +177,15 @@ def test_registered_forward_backward(op):
     with torch.library._scoped_library("aten", "IMPL") as lib:
         flag_gems.only_enable(lib=lib, include=[included])
         actual = invoke()
-        assert type(actual.grad_fn).__name__ in (
-            "PointwiseBackwardFunctionBackward",
-            "IndexBackwardFunctionBackward",
-        )
-        with NoNativeCompute():
+        if flag_gems.unsafe_index_put is flag_gems.ops.unsafe_index_put:
+            assert type(actual.grad_fn).__name__ in (
+                "PointwiseBackwardFunctionBackward",
+                "IndexBackwardFunctionBackward",
+            )
+            with NoNativeCompute():
+                got = torch.autograd.grad(actual, xs, grad)
+        else:
+            assert actual.grad_fn is not None
             got = torch.autograd.grad(actual, xs, grad)
     for a, b in zip(got, want):
         utils.gems_assert_close(a, utils.to_reference(b), a.dtype)
@@ -384,7 +388,7 @@ def test_cpu_column_indices(accumulate, strided):
     index = torch.tensor([0, 99, 2, 99], device="cpu")[::2]
     idx = [None, index if strided else index.contiguous()]
     grad = torch.randn_like(x)
-    y = flag_gems.unsafe_index_put(x, idx, v, accumulate)
+    y = flag_gems.ops.unsafe_index_put(x, idx, v, accumulate)
     ref = torch.ops.aten._unsafe_index_put(x, idx, v, accumulate)
     expected = torch.autograd.grad(ref, (x, v), grad)
     for result in (
@@ -393,3 +397,21 @@ def test_cpu_column_indices(accumulate, strided):
     ):
         for got, want in zip(result, expected):
             utils.gems_assert_equal(got, utils.to_reference(want))
+
+
+@pytest.mark.unsafe_index_put_backward
+@pytest.mark.parametrize("changed", ["input", "values", "index"])
+def test_saved_index_versions(changed):
+    x = torch.zeros(3, device=flag_gems.device, requires_grad=True)
+    values = torch.ones(1, device=x.device, requires_grad=True)
+    idx = torch.tensor([1], device=x.device)
+    out = flag_gems.ops.unsafe_index_put(x, [idx], values, False)
+    with torch.no_grad():
+        {"input": x, "values": values, "index": idx}[changed].add_(1)
+    if changed == "index":
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            torch.autograd.grad(out.sum(), (x, values))
+        return
+    dx, dv = torch.autograd.grad(out.sum(), (x, values))
+    utils.gems_assert_equal(dx, utils.to_reference(x.new_tensor([1.0, 0.0, 1.0])))
+    utils.gems_assert_equal(dv, utils.to_reference(torch.ones_like(values)))
