@@ -67,7 +67,7 @@ def is_exact(dtype):
 
 def gen_input(shape, dtype, device):
     if dtype.is_floating_point or dtype.is_complex:
-        return torch.randn(shape, dtype=dtype, device=device, requires_grad=False)
+        return utils.randn(shape, dtype=dtype, device=device, requires_grad=False)
     if dtype == torch.bool:
         return torch.randint(0, 2, shape, device=device).to(dtype)
     # Keep the magnitudes small so an accumulate over many duplicates stays inside
@@ -77,7 +77,7 @@ def gen_input(shape, dtype, device):
 
 def gen_source(count, dtype, device):
     if dtype.is_floating_point or dtype.is_complex:
-        return torch.randn(count, dtype=dtype, device=device, requires_grad=False)
+        return utils.randn(count, dtype=dtype, device=device, requires_grad=False)
     if dtype == torch.bool:
         return torch.randint(0, 2, (count,), device=device).to(dtype)
     return torch.randint(-8, 8, (count,), device=device).to(dtype)
@@ -451,7 +451,7 @@ def test_put_index_out_of_range(numel, bad_offset, negative, accumulate):
         flag_gems.put(inp, index[:1], source[:1], accumulate=accumulate)
 
         out = flag_gems.put(inp, index, source, accumulate=accumulate)
-        torch.cuda.synchronize()
+        flag_gems.runtime.torch_device_fn.synchronize()
         print("NO_ERROR")
         """)
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))

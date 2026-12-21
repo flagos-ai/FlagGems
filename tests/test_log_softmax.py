@@ -103,6 +103,23 @@ def test_log_softmax_backward_data(shape, dtype, dim):
     utils.gems_assert_close(res_in_grad, ref_in_grad, dtype, reduce_dim=shape[dim])
 
 
+@pytest.mark.log_softmax_backward_data
+@pytest.mark.parametrize("shape", [(4, 1024), (2, 513, 3)])
+def test_log_softmax_backward_data_large_reduction(shape):
+    """Regression: N larger than one BLOCK_N tile must update every element."""
+    dtype = torch.float32
+    dim = 1
+    res_grad = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    res_out = torch.randn_like(res_grad)
+    ref_grad = utils.to_reference(res_grad, True)
+    ref_out = utils.to_reference(res_out, True)
+    ref_in_grad = torch._log_softmax_backward_data(
+        ref_grad, ref_out, dim, ref_grad.dtype
+    )
+    res_in_grad = flag_gems.log_softmax_backward(res_grad, res_out, dim, dtype)
+    utils.gems_assert_close(res_in_grad, ref_in_grad, dtype, reduce_dim=shape[dim])
+
+
 @pytest.mark.log_softmax_backward_data_out
 @pytest.mark.log_softmax_backward_out
 @pytest.mark.parametrize("shape", utils.REDUCTION_SHAPES)
