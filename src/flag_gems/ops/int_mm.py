@@ -518,10 +518,20 @@ def _launch_metax(self, mat2, out, M, N, K):
 
 
 def _launch_iluvatar(self, mat2, out, M, N, K):
-    if M <= 32:
-        _launch_dot(self, mat2, out, M, N, K, block_k=32)
+    # FlagTree checks the accumulator against out_dtype even for INT8 inputs.
+    if K > _MAX_DOT_K_WITHOUT_INT32_OVERFLOW:
+        _launch_outer(self, mat2, out, M, N, K)
     elif M <= 64:
-        _launch_dot(self, mat2, out, M, N, K)
+        _launch_dot(
+            self,
+            mat2,
+            out,
+            M,
+            N,
+            K,
+            block_k=32 if M <= 32 else 64,
+            explicit_out_dtype=True,
+        )
     else:
         _launch_dot(
             self,
@@ -534,6 +544,7 @@ def _launch_iluvatar(self, mat2, out, M, N, K):
             block_n=128,
             block_k=64,
             num_warps=8,
+            explicit_out_dtype=True,
         )
 
 

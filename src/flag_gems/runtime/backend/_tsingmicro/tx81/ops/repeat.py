@@ -211,7 +211,7 @@ def _repeat_by_successive_dims(x, sizes, in_shape, out_shape):
 
 
 def repeat(inp, sizes):
-    logger.debug("GEMS_TSINGMICRO REPEAT")
+    logger.debug("GEMS_TSINGMICRO_TX81 REPEAT")
     x, sizes, in_shape, out_shape = _normalize_shapes(inp, sizes)
 
     if any(d == 0 for d in out_shape):
@@ -226,7 +226,7 @@ def repeat(inp, sizes):
             outer, nrep, inner = oi
             if outer > 0 and inner > 0 and nrep > 0:
                 logger.debug(
-                    "GEMS_TSINGMICRO REPEAT fast-path memcpy outer=%s nrep=%s inner=%s out=%s",
+                    "GEMS_TSINGMICRO_TX81 REPEAT fast-path memcpy outer=%s nrep=%s inner=%s out=%s",
                     outer,
                     nrep,
                     inner,
@@ -235,7 +235,7 @@ def repeat(inp, sizes):
                 return _repeat_by_memcpy(x, out_shape, outer, nrep, inner)
 
         logger.debug(
-            "GEMS_TSINGMICRO REPEAT fast-path expand+contiguous in=%s sizes=%s out=%s",
+            "GEMS_TSINGMICRO_TX81 REPEAT fast-path expand+contiguous in=%s sizes=%s out=%s",
             in_shape,
             sizes,
             out_shape,
@@ -243,7 +243,7 @@ def repeat(inp, sizes):
         return x.expand(out_shape).contiguous()
 
     logger.debug(
-        "GEMS_TSINGMICRO REPEAT dim-memcpy in=%s sizes=%s out=%s",
+        "GEMS_TSINGMICRO_TX81 REPEAT dim-memcpy in=%s sizes=%s out=%s",
         in_shape,
         sizes,
         out_shape,

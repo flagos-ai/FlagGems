@@ -26,9 +26,19 @@ from . import base, consts
 )
 def test_min():
     bench = base.UnaryReductionBenchmark(
-        op_name="min", torch_op=torch.min, dtypes=consts.FLOAT_DTYPES
+        op_name="min", torch_op=torch.min, dtypes=_reduction_dtypes_for_vendor()
     )
     bench.run()
+
+
+def _reduction_dtypes_for_vendor():
+    # enflame: the native baseline `torch.min(inp, dim)` aborts the whole
+    # process for the 16-bit dtypes (topsaten status NOT_SUPPORT: the int64
+    # index output is unsupported for Half/BFloat16), so only float32 can be
+    # timed there. Every other vendor keeps the full dtype list.
+    if flag_gems.vendor_name == "enflame":
+        return [torch.float32]
+    return consts.FLOAT_DTYPES
 
 
 @pytest.mark.min_dim
@@ -37,7 +47,7 @@ def test_min():
 )
 def test_min_dim():
     bench = base.UnaryReductionBenchmark(
-        op_name="min_dim", torch_op=torch.min, dtypes=consts.FLOAT_DTYPES
+        op_name="min_dim", torch_op=torch.min, dtypes=_reduction_dtypes_for_vendor()
     )
     bench.run()
 
@@ -68,7 +78,7 @@ def test_min_backward():
     bench = base.UnaryReductionBenchmark(
         op_name="min",
         torch_op=min_values,
-        dtypes=consts.FLOAT_DTYPES,
+        dtypes=_reduction_dtypes_for_vendor(),
         is_backward=True,
     )
     bench.set_gems(gems_min_values)

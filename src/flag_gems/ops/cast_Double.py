@@ -55,12 +55,15 @@ def cast_Double(self, non_blocking=False):
     logger.debug("GEMS CAST_DOUBLE")
     if self.dtype == torch.float64:
         return self
+    if self.is_neg():
+        # Resolve the negative bit before dispatching: the composite _to_copy
+        # fallback drops it on some backends (MUSA).
+        self = self.resolve_neg()
     if (
         self.device.type == "cpu"
         or self.layout != torch.strided
         or self.is_complex()
         or self.is_quantized
-        or self.is_neg()
         or (self.requires_grad and torch.is_grad_enabled())
         or self.dtype
         not in (

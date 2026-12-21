@@ -293,7 +293,7 @@ def _launch_byte_as_strided_copy(view: torch.Tensor, out: torch.Tensor):
 
 
 def as_strided_copy(input, size, stride, storage_offset=None):
-    logger.debug("GEMS_TSINGMICRO AS_STRIDED_COPY")
+    logger.debug("GEMS_TSINGMICRO_TX82 AS_STRIDED_COPY")
     if input.device.type != "cuda":
         view = _make_as_strided_view(input, size, stride, storage_offset)
         return view.clone(memory_format=torch.contiguous_format)

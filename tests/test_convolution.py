@@ -17,6 +17,7 @@
 """Accuracy tests for ``aten::convolution``."""
 
 import math
+import sys
 
 import pytest
 import torch
@@ -303,6 +304,32 @@ def test_convolution_spatial_rank(nd):
 
 
 @pytest.mark.convolution
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend launch limit")
+@pytest.mark.parametrize("shape", [(1, 1, 2176, 4096), (1, 8, 1088, 1024)])
+def test_convolution_ascend_large_grid(shape):
+    # Both logical grids have 69,632 tiles: (69632, 1, 1) and (8704, 1, 8).
+    # A depthwise identity checks every output, including the final partial wave.
+    groups = shape[1]
+    inp = _t(shape, dtype=torch.float16)
+    weight = torch.ones((groups, 1, 1, 1), device=DEVICE, dtype=inp.dtype)
+    res = _conv(inp, weight, groups=groups)
+    utils.gems_assert_equal(res, utils.to_reference(inp))
+
+
+@pytest.mark.convolution
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend launch limit")
+def test_convolution_ascend_grouped_channel_tiles(monkeypatch):
+    # Force splits across both channel and group boundaries on a small 3-D case.
+    backend = sys.modules[flag_gems.convolution.__module__]
+    monkeypatch.setattr(backend, "_MAX_TILES_PER_LAUNCH", 64)
+    inp = _t((1, 2, 3, 17, 43), dtype=torch.bfloat16)
+    weight = _t((66, 1, 1, 1, 1), dtype=inp.dtype, seed=1)
+    res = _conv(inp, weight, groups=2)
+    ref = _ref_conv(inp, weight, groups=2)
+    utils.gems_assert_close(res, ref, inp.dtype)
+
+
+@pytest.mark.convolution
 def test_convolution_depthwise():
     """``groups == in_channels`` is the depthwise layout."""
     inp = _t(_X)
@@ -320,6 +347,11 @@ def test_convolution_depthwise():
 )
 def test_convolution_transposed(stride, output_padding):
     """The transposed path with and without output padding."""
+    if flag_gems.vendor_name == "enflame" and tuple(output_padding) == (1, 1):
+        pytest.skip(
+            "aten::convolution transposed with stride=2/output_padding=1 aborts "
+            "on GCU (TOPSOP fail); the reference leg is unavailable"
+        )
     inp = _t(_X)
     weight = _t((3, 4, 3, 3), seed=1)
     bias = _t((4,), seed=2)

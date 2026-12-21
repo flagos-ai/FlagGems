@@ -220,6 +220,7 @@ def _w8pack_gemv1_kernel(
 
 
 def weight_int8pack_mm(A, B, scales):
+    logger.debug("GEMS_METAX WEIGHT_INT8PACK_MM")
     M, K = A.shape
     N, K2 = B.shape
     assert K == K2, (K, K2)

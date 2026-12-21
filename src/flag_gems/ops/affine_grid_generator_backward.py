@@ -245,7 +245,10 @@ def _affine_grid_generator_backward_3d_kernel(
     acc_22 = tl.zeros((), dtype=acc_dtype)  # g[...,2] * z
     acc_23 = tl.zeros((), dtype=acc_dtype)  # g[...,2] * 1
 
-    batch_offset = batch_id * D * H * W * 3
+    # Keep flat pointer offsets in int64: the Iluvatar Triton backend
+    # miscompiles the int32 `w_offs * 3` address arithmetic inside the runtime
+    # loops below (all w lanes read element 0).
+    batch_offset = batch_id.to(tl.int64) * D * H * W * 3
     num_w_tiles = tl.cdiv(W, BLOCK_W)
     num_rows = D * H
 
@@ -272,7 +275,7 @@ def _affine_grid_generator_backward_3d_kernel(
         else:
             y_val = (2.0 * h_f + 1.0) / H - 1.0
 
-        row_offset = batch_offset + row * W * 3
+        row_offset = batch_offset + row.to(tl.int64) * W * 3
 
         row_g0 = tl.zeros([BLOCK_W], dtype=acc_dtype)
         row_g1 = tl.zeros([BLOCK_W], dtype=acc_dtype)
@@ -294,9 +297,10 @@ def _affine_grid_generator_backward_3d_kernel(
             else:
                 x_coords = (2.0 * w_offs.to(acc_dtype) + 1.0) / W - 1.0
 
-            ptrs_0 = grad_output_ptr + row_offset + w_offs * 3
-            ptrs_1 = grad_output_ptr + row_offset + w_offs * 3 + 1
-            ptrs_2 = grad_output_ptr + row_offset + w_offs * 3 + 2
+            w_offs64 = w_offs.to(tl.int64)
+            ptrs_0 = grad_output_ptr + row_offset + w_offs64 * 3
+            ptrs_1 = grad_output_ptr + row_offset + w_offs64 * 3 + 1
+            ptrs_2 = grad_output_ptr + row_offset + w_offs64 * 3 + 2
 
             g0 = tl.load(ptrs_0, mask=w_mask, other=0.0).to(acc_dtype)
             g1 = tl.load(ptrs_1, mask=w_mask, other=0.0).to(acc_dtype)
@@ -364,6 +368,7 @@ def affine_grid_generator_backward(grad_output, size, align_corners):
             2D: [N, 2, 3]
             3D: [N, 3, 4]
     """
+    logger.debug("GEMS AFFINE_GRID_GENERATOR_BACKWARD")
     assert grad_output.dtype in (
         torch.float16,
         torch.bfloat16,

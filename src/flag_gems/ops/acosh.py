@@ -28,14 +28,26 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
 @triton.jit
 def acosh_func(x):
+    return _acosh_forward(x)
+
+
+@triton.jit
+def _acosh_forward(x):
     # acosh(x) = log(x + sqrt(x*x - 1))
     # Domain: [1, inf), returns NaN for x < 1 (except x=1 returns 0)
     x_f32 = x.to(tl.float32)
-    # For x < 1, the result should be NaN
-    # We need to handle x >= 1 case
-    # Using the formula: acosh(x) = log(x + sqrt(x*x - 1))
-    sqrt_term = tl.sqrt(x_f32 * x_f32 - 1.0)
-    return tl.log(x_f32 + sqrt_term)
+    # Two overflow guards vs the naive log(x + sqrt(x*x - 1)):
+    # 1. Domain guard: for x <= -1e4 the naive form loses ATen's NaN contract
+    #    (x*x - 1 rounds to x*x, so log(x + |x|) = log(0) = -inf instead of NaN);
+    #    every x < 1 must yield NaN, matching ATen bit-for-bit.
+    # 2. Overflow guard: for x near fp32 max, x*x = inf so sqrt(inf) = inf and
+    #    log(inf) = inf instead of the correct ~89. Rewrite as the factored
+    #    identity log(x + sqrt(x*x-1)) = log(x) + log(1 + sqrt(1 - 1/x*x)),
+    #    which has no overflow window inside the domain.
+    inv_sq = 1.0 / (x_f32 * x_f32)
+    sqrt_term = tl.sqrt(1.0 - inv_sq)
+    in_domain = tl.log(x_f32) + tl.log(1.0 + sqrt_term)
+    return tl.where(x_f32 >= 1.0, in_domain, float("nan"))
 
 
 @libentry()
@@ -122,6 +134,17 @@ class AcoshFunction(torch.autograd.Function):
         return acosh_backward(grad_output, input)
 
 
+@pointwise_dynamic(
+    num_outputs=2,
+    promotion_methods=[(0, "DEFAULT"), (0, "DEFAULT")],
+)
+@triton.jit
+def _acosh_inplace_autograd_func(x):
+    # Save x while writing acosh(x) back to the same tensor.  Producing both
+    # values in one pointwise kernel avoids a separate clone/copy dispatch.
+    return _acosh_forward(x), x
+
+
 def acosh(A):
     logger.debug("GEMS ACOSH")
     if torch.is_grad_enabled() and A.requires_grad and not A.is_complex():
@@ -129,14 +152,54 @@ def acosh(A):
     return acosh_func(A)
 
 
-def acosh_(A):
-    logger.debug("GEMS ACOSH_")
-    # ATen rejects in-place acosh on integer and bool inputs (the float result
-    # cannot be cast back into the output buffer); mirror that instead of
-    # silently truncating.
+def _check_acosh_inplace(A):
+    if torch.is_grad_enabled() and A.requires_grad:
+        if A.is_leaf:
+            raise RuntimeError(
+                "a leaf Variable that requires grad is being used in an in-place operation."
+            )
+        if A._base is not None and A._base.is_leaf and A._base.requires_grad:
+            raise RuntimeError(
+                "a view of a leaf Variable that requires grad is being used in an in-place operation."
+            )
+    if any(size > 1 and stride == 0 for size, stride in zip(A.shape, A.stride())):
+        raise RuntimeError(
+            "unsupported operation: more than one element of the written-to tensor "
+            "refers to a single memory location. Please clone() the tensor before "
+            "performing the operation."
+        )
+    # ATen rejects in-place acosh on integer and bool inputs.
     if not A.dtype.is_floating_point:
         raise RuntimeError(
             "result type Float can't be cast to the desired output type " f"{A.dtype}"
         )
+
+
+# In-place acosh saves the original input and shares the out-of-place gradient.
+acosh_backward_ = acosh_backward
+
+
+class AcoshInplaceFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, input):
+        ctx.mark_dirty(input)
+        result, saved_input = _acosh_inplace_autograd_func(input, out0=input)
+        ctx.save_for_backward(saved_input)
+        return result
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (input,) = ctx.saved_tensors
+        if not ctx.needs_input_grad[0]:
+            return None
+        return acosh_backward_(grad_output, input)
+
+
+def acosh_(A):
+    logger.debug("GEMS ACOSH_")
+    _check_acosh_inplace(A)
+    if torch.is_grad_enabled() and A.requires_grad:
+        return AcoshInplaceFunction.apply(A)
     acosh_func(A, out0=A)
+    torch.autograd.graph.increment_version(A)
     return A

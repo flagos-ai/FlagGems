@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import sys
+from dataclasses import asdict
 
 import pytest
 import torch
@@ -211,7 +212,15 @@ class QuantizedBatchNormBenchmark(base.Benchmark):
             # object from base.py, which the checker does not scan; this custom
             # run() lives in the op file).
             sys.stdout.write(str(result) + "\n")
-            base.update_result(self.op_name, result.to_json())
+            # ``update_result`` records the structured dict that
+            # ``tools/run_tests.py`` parses; ``to_json`` is only the serialized
+            # form for the record logger.
+            result_dict = asdict(result)
+            if Config.native_baseline_skip_reason:
+                result_dict["native_baseline_skip_reason"] = (
+                    Config.native_baseline_skip_reason
+                )
+            base.update_result(self.op_name, result_dict)
             base.emit_record_logger(result.to_json())
 
 
