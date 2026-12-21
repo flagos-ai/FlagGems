@@ -25,6 +25,7 @@ on:
       - opened
       - reopened
       - synchronize
+      - edited
   merge_group:
     branches:
       - master
@@ -228,6 +229,10 @@ jobs:
         run: |
           python3 tools/ci_checks/check_performance_reference.py \
             --operators '${{ steps.derive.outputs.changed_operators }}'
+
+      - name: Check PR description template
+        if: github.event_name == 'pull_request'
+        run: python3 .github/scripts/check_pr_body.py
 
       - name: Verify required checks passed
         if: always() && github.event_name == 'pull_request'
