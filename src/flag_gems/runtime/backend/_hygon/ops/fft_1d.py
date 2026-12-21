@@ -1,5 +1,6 @@
 """Single-axis complex FFT and inverse real FFT."""
 
+import logging
 import math
 
 import torch
@@ -8,6 +9,8 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.triton_lang_helper import tl_extra_shim
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -536,12 +539,14 @@ class _FFTAdjoint(torch.autograd.Function):
 
 
 def fft_fft(self, n=None, dim=-1, norm=None):
+    logger.debug("GEMS_HYGON FFT_FFT")
     if self.requires_grad and torch.is_grad_enabled():
         return _FFTAutograd.apply(self, n, dim, norm, False)
     return _fft_1d(self, n, dim, norm, False)
 
 
 def fft_irfft(self, n=None, dim=-1, norm=None):
+    logger.debug("GEMS_HYGON FFT_IRFFT")
     if self.requires_grad and torch.is_grad_enabled():
         return _FFTAutograd.apply(self, n, dim, norm, True)
     return _fft_1d(self, n, dim, norm, True)

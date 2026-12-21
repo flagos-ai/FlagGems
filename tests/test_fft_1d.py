@@ -3,6 +3,10 @@ import torch
 
 import flag_gems
 
+pytestmark = pytest.mark.skipif(
+    flag_gems.vendor_name != "hygon", reason="Single-axis FFT is supported on Hygon"
+)
+
 
 def check_fft(name, dtype, length, norm, *, backward=True):
     high_precision = dtype in (torch.float64, torch.complex128)

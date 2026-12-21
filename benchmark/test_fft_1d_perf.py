@@ -5,6 +5,10 @@ import flag_gems
 
 from . import base
 
+pytestmark = pytest.mark.skipif(
+    flag_gems.vendor_name != "hygon", reason="Single-axis FFT is supported on Hygon"
+)
+
 
 class FFTBenchmark(base.Benchmark):
     def set_shapes(self, shape_file_path=None):
