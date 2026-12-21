@@ -71,6 +71,8 @@ def test_max_pool3d(shape, kernel_size, stride, padding, dilation, ceil_mode, dt
 )
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_max_pool3d_autograd(dtype, memory_format):
+    if flag_gems.vendor_name == "ascend" and memory_format == torch.channels_last_3d:
+        pytest.skip("Ascend NPU does not support channels_last_3d memory format")
     shape = (2, 8, 8, 16, 16)
     kernel_size, stride, padding = 3, 2, 1
 

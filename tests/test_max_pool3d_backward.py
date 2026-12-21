@@ -104,6 +104,10 @@ def _triple(value):
 
 @pytest.mark.max_pool3d_backward
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend NPU does not support channels_last_3d memory format",
+)
 def test_accuracy_max_pool3d_backward_channels_last_3d(dtype):
     """The scatter indexes NCDHW storage, so the wrapper must stay correct for
     a channels_last_3d input whose ``zeros_like`` would allocate NDHWC."""
