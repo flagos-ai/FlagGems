@@ -137,7 +137,7 @@ def test_nan_to_num__subnormal_bit_exact(numel, dtype):
         raw = torch.tensor(
             [
                 signed(1),
-                signed(1),
+                signed(1 | (1 << (width - 1))),
                 signed(max_bits),
                 signed(0),
                 signed(nan_bits),
@@ -152,6 +152,7 @@ def test_nan_to_num__subnormal_bit_exact(numel, dtype):
         raw[0] = signed(nan_bits)
         raw[1] = signed(posinf_bits)
         raw[2] = signed(neginf_bits)
+        raw[3] = signed(1 | (1 << (width - 1)))
         raw[-1] = signed(1 << (width - 1))
 
     cpu_base = raw.view(dtype)
@@ -161,4 +162,41 @@ def test_nan_to_num__subnormal_bit_exact(numel, dtype):
         inp1 = cpu_base.to(flag_gems.device).clone()
         res_out = flag_gems.nan_to_num_(inp1, **kwargs)
         assert res_out is inp1
-        assert torch.equal(res_out.cpu().view(bits_dtype), ref.view(bits_dtype))
+        utils.gems_assert_equal(res_out.cpu().view(bits_dtype), ref.view(bits_dtype))
+
+
+@pytest.mark.nan_to_num_
+@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin regression")
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
+def test_nan_to_num__noncontiguous_integer(dtype):
+    base = torch.randint(1, 100, (8, 16), dtype=torch.int32, device="cpu").to(dtype)
+    base_dev = base.to(flag_gems.device)
+    inp1 = base_dev.t()
+    assert not inp1.is_contiguous()
+    res_out = flag_gems.nan_to_num_(inp1)
+    assert res_out is inp1
+    utils.gems_assert_equal(base_dev.cpu(), base)
+
+
+@pytest.mark.nan_to_num_
+@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin regression")
+def test_nan_to_num__noncontiguous_complex():
+    base = torch.tensor(
+        [
+            [
+                complex(float("nan"), 1.0),
+                complex(2.0, float("inf")),
+                complex(float("-inf"), 3.0),
+            ],
+            [complex(4.0, 5.0), complex(6.0, -7.0), complex(8.0, 9.0)],
+        ],
+        dtype=torch.complex64,
+    )
+    ref = base.clone()
+    ref.nan_to_num_()
+    storage = base.t().contiguous().to(flag_gems.device)
+    inp1 = storage.t()
+    assert not inp1.is_contiguous()
+    res_out = flag_gems.nan_to_num_(inp1)
+    assert res_out is inp1
+    utils.gems_assert_equal(storage.cpu(), ref.t().contiguous())

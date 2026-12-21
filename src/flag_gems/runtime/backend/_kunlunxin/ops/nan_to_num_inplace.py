@@ -146,7 +146,7 @@ def _run_real(A, nan=None, posinf=None, neginf=None):
     return A
 
 
-def _run_generic(A, nan, posinf, neginf):
+def _run_generic(A, nan, posinf, neginf, contiguous):
     """Cold path: complex (viewed as its real components) or other float dtypes."""
     orig = A
     if A.dtype.is_complex:
@@ -156,10 +156,20 @@ def _run_generic(A, nan, posinf, neginf):
             real_dtype = torch.float16
         else:
             real_dtype = torch.float32
-        A = A.view(real_dtype)
+        if contiguous:
+            A = A.view(real_dtype)
+        else:
+            # A strided complex view cannot be reshaped; view_as_real keeps the
+            # original storage as a non-contiguous real tensor for the strided
+            # backend.
+            _strided_nan_to_num(torch.view_as_real(A), nan, posinf, neginf)
+            return orig
     if not A.dtype.is_floating_point:
         return orig
-    _run_real(A, nan, posinf, neginf)
+    if contiguous:
+        _run_real(A, nan, posinf, neginf)
+    else:
+        _strided_nan_to_num(A, nan, posinf, neginf)
     return orig
 
 
@@ -168,10 +178,10 @@ def nan_to_num_(A, nan=None, posinf=None, neginf=None):
     # Flat stores cover contiguous storage; retain the existing stride-aware
     # backend for views with gaps or overlapping strides.
     with torch_device_fn.device(A.device):
+        if A.dtype.is_complex or A.dtype not in _DTYPE_EXTREMES:
+            return _run_generic(A, nan, posinf, neginf, A.is_contiguous())
         if not A.is_contiguous():
             return _strided_nan_to_num(A, nan, posinf, neginf)
-        if A.dtype.is_complex or A.dtype not in _DTYPE_EXTREMES:
-            return _run_generic(A, nan, posinf, neginf)
         if not A.numel():
             return A
         return _run_real(A, nan, posinf, neginf)
