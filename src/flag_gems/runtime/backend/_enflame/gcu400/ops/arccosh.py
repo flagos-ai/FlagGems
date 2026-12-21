@@ -148,7 +148,7 @@ def arccosh(A):
 
 
 def arccosh_out(A, out):
-    logger.debug("GEMS_ENFLAME ARCCOSH_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 ARCCOSH_OUT")
     x = A if A.is_contiguous() else A.contiguous()
     if out.is_contiguous() and out.numel() == x.numel():
         _launch(x, out)

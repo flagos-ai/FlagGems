@@ -215,7 +215,7 @@ def log10_(A):
 
 
 def log10_out(A, out):
-    logger.debug("GEMS_ENFLAME LOG10_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 LOG10_OUT")
     contiguous_input = A if A.is_contiguous() else A.contiguous()
     if out.is_contiguous():
         return _launch_log10(contiguous_input, out)

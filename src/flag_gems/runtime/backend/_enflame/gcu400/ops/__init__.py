@@ -206,6 +206,7 @@ from .clamp_max_backward import clamp_max_backward
 from .clip___opt import clip_
 from .clip__opt import clip
 from .combinations import combinations
+from .complex_backward import complex_backward
 from .concat__opt import concat
 from .concat_and_cache_mla import concat_and_cache_mla
 from .concatenate import concatenate
@@ -227,6 +228,7 @@ from .conv_tbc import conv_tbc, conv_tbc_out
 from .cumulative_trapezoid import cumulative_trapezoid
 from .dstack import dstack
 from .index_fill import index_fill, index_fill_
+from .index_fill import index_fill_backward
 from .ldexp_ import ldexp_
 from .pairwise_distance import pairwise_distance
 from .special_laguerre_polynomial_l import (
@@ -293,9 +295,6 @@ from .fill import (
     fill_tensor_,
     fill_tensor_out,
 )
-from .flash_attention_backward_gcu400__opt import (
-    scaled_dot_product_efficient_attention_backward,
-)
 from .flip import flip
 from .floor_ import floor_
 from .floor__opt import floor
@@ -353,6 +352,7 @@ from .index import index
 from .index_add import index_add, index_add_
 from .index_add import index_add_backward
 from .index_copy import index_copy, index_copy_
+from .index_copy import index_copy_backward
 from .index_put import _index_put_impl_, index_put, index_put_
 from .index_put_impl_backward_ import index_put_impl_backward_
 from .index_select import index_select
@@ -526,12 +526,14 @@ from .segment_reduce import (
     segment_reduce_out,
 )
 from .select_scatter import select_scatter
+from .select_scatter import select_scatter_backward
 from .selu import selu
 from .selu_ import selu_
 from .sgn_ import sgn_
 from .sigmoid import sigmoid, sigmoid_, sigmoid_backward
 from .signbit__opt import signbit
 from .silu import silu, silu_, silu_backward
+from .silu import silu_backward_out
 from .slow_conv_dilated2d import slow_conv_dilated2d, slow_conv_dilated2d_out
 from .sin import sin, sin_
 from .sinh_ import sinh_
@@ -541,6 +543,7 @@ from .smooth_l1_loss import smooth_l1_loss, smooth_l1_loss_backward, smooth_l1_l
 from .soft_margin_loss import soft_margin_loss, soft_margin_loss_out  # noqa: F401
 from .softmax import softmax, softmax_backward, softmax_backward_out, softmax_out
 from .softplus import softplus
+from .softplus import softplus_backward_out
 from .softshrink import softshrink, softshrink_out
 from .sort import sort, sort_stable
 from .sort_backward import sort_backward
@@ -878,6 +881,7 @@ from ._native_batch_norm_legit import (
 from ._native_batch_norm_legit_no_training import _native_batch_norm_legit_no_training
 from ._native_multi_head_attention import _native_multi_head_attention
 from ._neg_view_copy import _neg_view_copy, _neg_view_copy_out
+from ._nested_from_padded import _nested_from_padded, nested_from_padded_backward
 from ._nested_from_padded_tensor import _nested_from_padded_tensor
 from ._nested_view_from_buffer import _nested_view_from_buffer
 from ._nested_select_backward import _nested_select_backward
@@ -979,6 +983,9 @@ from ._transformer_encoder_layer_fwd import _transformer_encoder_layer_fwd
 from ._unpack_dual import _unpack_dual
 from ._unsafe_masked_index import _unsafe_masked_index
 from ._unsafe_masked_index_put_accumulate import _unsafe_masked_index_put_accumulate
+from ._unsafe_masked_index_put_accumulate import (
+    unsafe_masked_index_put_accumulate_backward,
+)
 from ._upsample_bilinear2d_aa_backward import _upsample_bilinear2d_aa_backward
 from ._upsample_lanczos2d_aa_backward import (
     upsample_lanczos2d_aa_backward,
@@ -1219,6 +1226,7 @@ from .flash_attention_backward import (
     efficient_attention_backward,
     flash_attention_backward,
     scaled_dot_product_cudnn_attention_backward,
+    scaled_dot_product_efficient_attention_backward,
     scaled_dot_product_flash_attention_backward,
 )
 from .flatten_dense_tensors import flatten_dense_tensors
@@ -1281,6 +1289,7 @@ from .hspmm import hspmm
 from .huber_loss import huber_loss, huber_loss_out
 from .hypot_ import hypot_
 from .igamma import igamma
+from .igamma import igamma_backward
 from .igamma_ import igamma_
 from .igammac import igammac, igammac_out
 from .igammac import igammac_backward
@@ -1317,6 +1326,7 @@ from .ldexp import ldexp, ldexp_backward, ldexp_out  # noqa: F401
 from .ldl_factor_ex import ldl_factor_ex
 from .le_ import le_, le_scalar_
 from .leaky_relu__common import leaky_relu_backward
+from .leaky_relu__common import leaky_relu_backward_
 from .less_ import less_, less_scalar_
 from .less_equal_ import less_equal_, less_equal_scalar_
 from .linalg__powsum import linalg__powsum
@@ -1538,6 +1548,7 @@ from .sgn import sgn, sgn_out
 from .sgn import sgn_backward
 from .shape_as_tensor import shape_as_tensor
 from .sign import sign, sign_, sign_out
+from .sign import sign_backward
 from .signbit import signbit_out
 from .sinc import sinc, sinc_
 from .sinh import sinh
@@ -2040,6 +2051,7 @@ __all__ = [
     "_native_multi_head_attention",
     "_neg_view_copy",
     "_neg_view_copy_out",
+    "_nested_from_padded",
     "_nested_from_padded_tensor",
     "_nested_select_backward",
     "_nested_sum_backward",
@@ -2405,6 +2417,7 @@ __all__ = [
     "column_stack",
     "column_stack_out",
     "combinations",
+    "complex_backward",
     "concat",
     "concat_and_cache_mla",
     "concatenate",
@@ -2736,6 +2749,7 @@ __all__ = [
     "i0_out",
     "igamma",
     "igamma_",
+    "igamma_backward",
     "igammac",
     "igammac_",
     "igammac_backward",
@@ -2748,8 +2762,10 @@ __all__ = [
     "index_add_backward",
     "index_copy",
     "index_copy_",
+    "index_copy_backward",
     "index_fill",
     "index_fill_",
+    "index_fill_backward",
     "index_put",
     "index_put_",
     "index_put_impl_backward_",
@@ -2807,6 +2823,7 @@ __all__ = [
     "leaky_relu",
     "leaky_relu_",
     "leaky_relu_backward",
+    "leaky_relu_backward_",
     "leaky_relu_out",
     "lerp_scalar",
     "lerp_scalar_",
@@ -3053,6 +3070,7 @@ __all__ = [
     "negative",
     "negative_",
     "nested_compute_contiguous_strides_offsets",
+    "nested_from_padded_backward",
     "nested_tensor_storage_offsets",
     "nested_to_padded_tensor",
     "new_full",
@@ -3254,6 +3272,7 @@ __all__ = [
     "select_backward",
     "select_copy",
     "select_scatter",
+    "select_scatter_backward",
     "selu",
     "selu_",
     "set_default",
@@ -3269,12 +3288,14 @@ __all__ = [
     "sigmoid_backward",
     "sign",
     "sign_",
+    "sign_backward",
     "sign_out",
     "signbit",
     "signbit_out",
     "silu",
     "silu_",
     "silu_backward",
+    "silu_backward_out",
     "sin",
     "sin_",
     "sinc",
@@ -3304,6 +3325,7 @@ __all__ = [
     "softmax_out",
     "softplus",
     "softplus_backward",
+    "softplus_backward_out",
     "softshrink",
     "softshrink_backward",
     "softshrink_backward_out",
@@ -3530,6 +3552,7 @@ __all__ = [
     "unique_dim_consecutive",
     "unsafe_index",
     "unsafe_index_put",
+    "unsafe_masked_index_put_accumulate_backward",
     "upsample_bicubic2d",
     "upsample_bicubic2d_backward",
     "upsample_bicubic2d_backward_grad_input",
