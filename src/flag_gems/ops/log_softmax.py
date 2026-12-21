@@ -143,19 +143,21 @@ def log_softmax_backward_kernel(
     K,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    USE_FP64: tl.constexpr = False,
 ):
     pid_m = ext.program_id(0)
     pid_k = ext.program_id(1)
     m_offset = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    acc_dtype = tl.float64 if USE_FP64 else tl.float32
 
-    scale = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    scale = tl.zeros((BLOCK_M, BLOCK_N), dtype=acc_dtype)
     for start_n in range(0, N, BLOCK_N):
         n_offset = start_n + tl.arange(0, BLOCK_N)
         offsets = m_offset[:, None] * N * K + n_offset[None, :] * K + pid_k
         # '&' for element-wise tensor AND; Python 'and' is deprecated on tensors
         mask = (m_offset[:, None] < M) & (n_offset[None, :] < N)
         out_grad_ptrs = out_grad_ptr + offsets
-        out_grad = tl.load(out_grad_ptrs, mask=mask, other=0.0).to(tl.float32)
+        out_grad = tl.load(out_grad_ptrs, mask=mask, other=0.0).to(acc_dtype)
         scale += out_grad
     scale = tl.sum(scale, 1)
 
@@ -165,9 +167,9 @@ def log_softmax_backward_kernel(
         # '&' for element-wise tensor AND; Python 'and' is deprecated on tensors
         mask = (m_offset[:, None] < M) & (n_offset[None, :] < N)
         out_ptrs = out_ptr + offsets
-        out = tl.load(out_ptrs, mask=mask).to(tl.float32)
+        out = tl.load(out_ptrs, mask=mask).to(acc_dtype)
         out_grad_ptrs = out_grad_ptr + offsets
-        out_grad = tl.load(out_grad_ptrs, mask=mask).to(tl.float32)
+        out_grad = tl.load(out_grad_ptrs, mask=mask).to(acc_dtype)
         in_grad = out_grad - tl.exp(out) * scale[:, None]
         in_grad_ptrs = in_grad_ptr + offsets
         tl.store(in_grad_ptrs, in_grad, mask=mask)
@@ -253,6 +255,11 @@ def log_softmax_backward_out(grad_output, output, dim, input_dtype, *, out):
         triton.cdiv(M, meta["BLOCK_M"]),
         K,
     )
+    use_fp64 = (
+        input_dtype == torch.float64
+        or output.dtype == torch.float64
+        or grad_output.dtype == torch.float64
+    )
     with torch_device_fn.device(out.device):
         log_softmax_backward_kernel[grid](
             output,
@@ -261,13 +268,20 @@ def log_softmax_backward_out(grad_output, output, dim, input_dtype, *, out):
             M,
             N,
             K,
+            USE_FP64=use_fp64,
         )
     return out
 
 
 def log_softmax_backward(grad_output, output, dim, input_dtype):
     logger.debug("GEMS LOG_SOFTMAX_BACKWARD")
-    if output.is_cuda and grad_output.is_cuda:
+    if (
+        output.is_cuda
+        and grad_output.is_cuda
+        and input_dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and output.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        and grad_output.dtype in (torch.float16, torch.bfloat16, torch.float32)
+    ):
         return log_softmax_backward_optimized(grad_output, output, dim, input_dtype)
     in_grad = torch.empty_like(output, dtype=input_dtype)
     return log_softmax_backward_out(grad_output, output, dim, input_dtype, out=in_grad)

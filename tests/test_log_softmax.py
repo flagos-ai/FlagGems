@@ -255,3 +255,29 @@ def test_log_softmax_backward_invalid_dim(bad_dim):
     grad_output = torch.randn_like(inp)
     with pytest.raises((AssertionError, IndexError)):
         flag_gems.log_softmax_backward(grad_output, output, bad_dim, torch.float32)
+
+
+@pytest.mark.log_softmax_backward
+@pytest.mark.skipif(not utils.fp64_is_supported, reason="fp64 not supported")
+@pytest.mark.parametrize("dim", [0, -1])
+def test_log_softmax_backward_fp64(dim):
+    shape = (8, 32)
+    inp = torch.randn(shape, dtype=torch.float64, device=flag_gems.device)
+    grad_output = torch.randn(shape, dtype=torch.float64, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp, False)
+    ref_grad_output = utils.to_reference(grad_output, False)
+
+    ref_output = torch._log_softmax(ref_inp, dim, False)
+    output = ref_output.to(flag_gems.device)
+    res_in_grad = flag_gems.log_softmax_backward(
+        grad_output, output, dim, torch.float64
+    )
+    ref_in_grad = torch._log_softmax_backward_data(
+        ref_grad_output, ref_output, dim, torch.float64
+    )
+    utils.gems_assert_close(
+        res_in_grad,
+        ref_in_grad,
+        torch.float64,
+        reduce_dim=shape[dim],
+    )
