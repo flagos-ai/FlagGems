@@ -20,9 +20,11 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 
 logger = logging.getLogger(__name__)
+_IS_ASCEND = tl.constexpr(runtime.device.vendor_name == "ascend")
 
 
 @triton.jit
@@ -34,30 +36,34 @@ def _rcp_rn_f32(s):
     ``1.0f/scale``, and a 1-ulp reciprocal error flipped 2/7.8M outputs by one
     quant level at half-way boundaries.  Refine the approximate reciprocal
     with a Dekker two-product residual (no FMA required) to match IEEE
-    ``1.0f/scale`` bit-for-bit.
+    ``1.0f/scale`` bit-for-bit.  CUDA's rcp_rn is already correctly rounded,
+    so the refinement stays Ascend-only and other vendors keep the original
+    path.
     """
     r0 = tl_extra_shim.rcp_rn(s)
-    # Exact product s * r0 = p + e via Dekker splitting (2^12 + 1).
-    p = s * r0
-    c = 4097.0
-    ts = s * c
-    s_hi = ts - (ts - s)
-    s_lo = s - s_hi
-    tr = r0 * c
-    r_hi = tr - (tr - r0)
-    r_lo = r0 - r_hi
-    e = ((s_hi * r_hi - p) + s_hi * r_lo + s_lo * r_hi) + s_lo * r_lo
-    r1 = r0 + r0 * (1.0 - p - e)
-    # Second correction removes the last rounding error of r1.
-    p1 = s * r1
-    ts1 = s * c
-    s_hi1 = ts1 - (ts1 - s)
-    s_lo1 = s - s_hi1
-    tr1 = r1 * c
-    r_hi1 = tr1 - (tr1 - r1)
-    r_lo1 = r1 - r_hi1
-    e1 = ((s_hi1 * r_hi1 - p1) + s_hi1 * r_lo1 + s_lo1 * r_hi1) + s_lo1 * r_lo1
-    return r1 + r1 * (1.0 - p1 - e1)
+    if _IS_ASCEND:
+        # Exact product s * r0 = p + e via Dekker splitting (2^12 + 1).
+        p = s * r0
+        c = 4097.0
+        ts = s * c
+        s_hi = ts - (ts - s)
+        s_lo = s - s_hi
+        tr = r0 * c
+        r_hi = tr - (tr - r0)
+        r_lo = r0 - r_hi
+        e = ((s_hi * r_hi - p) + s_hi * r_lo + s_lo * r_hi) + s_lo * r_lo
+        r1 = r0 + r0 * (1.0 - p - e)
+        # Second correction removes the last rounding error of r1.
+        p1 = s * r1
+        ts1 = s * c
+        s_hi1 = ts1 - (ts1 - s)
+        s_lo1 = s - s_hi1
+        tr1 = r1 * c
+        r_hi1 = tr1 - (tr1 - r1)
+        r_lo1 = r1 - r_hi1
+        e1 = ((s_hi1 * r_hi1 - p1) + s_hi1 * r_lo1 + s_lo1 * r_hi1) + s_lo1 * r_lo1
+        r0 = r1 + r1 * (1.0 - p1 - e1)
+    return r0
 
 
 @pointwise_dynamic(
