@@ -744,7 +744,8 @@ def _run_histogram(self, bins, weight, density, out):
         else (tl.float16 if out_dtype == torch.float16 else tl.bfloat16)
     )
 
-    hist_bins = triton.next_power_of_2(num_bins + 1)
+    # GCU tar_store needs 32-bit vectors of >=32 lanes; HIST_BINS pads to 16 otherwise.
+    hist_bins = max(32, triton.next_power_of_2(num_bins + 1))
     has_weight = weight is not None
     if has_weight:
         w = weight.reshape(-1).contiguous()
@@ -1011,7 +1012,7 @@ def _histogramdd_from_bin_tensors(self, bins, *, weight=None, density=False):
     Returns:
         Tensor: the histogram, shaped ``(len(bins[0])-1, ..., len(bins[D-1])-1)``.
     """
-    logger.debug("GEMS_ENFLAME _HISTOGRAMDD_FROM_BIN_TENSORS")
+    logger.debug("GEMS_ENFLAME_GCU400 _HISTOGRAMDD_FROM_BIN_TENSORS")
     return _run_histogram(self, bins, weight, density, None)
 
 
@@ -1019,7 +1020,7 @@ def _histogramdd_from_bin_tensors_out(
     self, bins, *, weight=None, density=False, out=None
 ):
     """Out variant of :func:`_histogramdd_from_bin_tensors`."""
-    logger.debug("GEMS_ENFLAME _HISTOGRAMDD_FROM_BIN_TENSORS_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 _HISTOGRAMDD_FROM_BIN_TENSORS_OUT")
     if out is None:
         raise RuntimeError(
             "_histogramdd_from_bin_tensors.out: 'out' argument is required"

@@ -114,19 +114,28 @@ def _erfc_input(x):
 
 
 def erfc(x):
-    logger.debug("GEMS_ENFLAME ERFC")
+    logger.debug("GEMS_ENFLAME_GCU400 ERFC")
+    if (
+        isinstance(x, torch.Tensor)
+        and x.requires_grad
+        and torch.is_grad_enabled()
+        and not x.is_complex()
+    ):
+        from .erfc_backward import ErfcFunction
+
+        return ErfcFunction.apply(x)
     inp = _erfc_input(x)
     return _launch(inp, torch.empty_like(inp))
 
 
 def special_erfc(x):
-    logger.debug("GEMS_ENFLAME SPECIAL_ERFC")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_ERFC")
     inp = _erfc_input(x)
     return _launch(inp, torch.empty_like(inp))
 
 
 def erfc_(x):
-    logger.debug("GEMS_ENFLAME ERFC_")
+    logger.debug("GEMS_ENFLAME_GCU400 ERFC_")
     if not x.is_floating_point():
         # ATen refuses the in-place form on integral input because the float
         # result cannot be cast back into the integer buffer.

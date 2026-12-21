@@ -128,6 +128,56 @@ def _lgamma_kernel(
             tl.store(Out + off, _lgamma_stirling(x, SHIFT_THRESHOLD), mask=mask)
 
 
+@triton.jit
+def _digamma_f32(x):
+    pi = 3.1415926535897932384626433832795028841971
+    reflect = x < 0.5
+    xr = tl.where(reflect, 1.0 - x, x)
+
+    s = tl.zeros_like(x)
+    y = xr
+    for _ in range(6):
+        m = y < 6.0
+        s = s - tl.where(m, 1.0 / y, 0.0)
+        y = tl.where(m, y + 1.0, y)
+
+    r = 1.0 / y
+    r2 = r * r
+    t2 = r2
+    t4 = t2 * t2
+    t6 = t4 * t2
+    t8 = t4 * t4
+    series = (
+        (-0.5 * r)
+        + (-1.0 / 12.0) * t2
+        + (1.0 / 120.0) * t4
+        + (-1.0 / 252.0) * t6
+        + (1.0 / 240.0) * t8
+    )
+    psi_y = tl.log(y) + s + series
+
+    cot_term = tl.cos(pi * x) / tl.sin(pi * x)
+    return tl.where(reflect, psi_y - pi * cot_term, psi_y)
+
+
+@triton.jit(do_not_specialize=["N"])
+def _lgamma_backward_kernel(G, X, Out, N, BLOCK: tl.constexpr, EVEN: tl.constexpr):
+    pid = tl.program_id(0)
+    num_pids = tl.num_programs(0)
+    num_blocks = (N + BLOCK - 1) // BLOCK
+    for block_id in tl.range(pid, num_blocks, num_pids):
+        off = block_id * BLOCK + tl.arange(0, BLOCK)
+        if EVEN:
+            x = tl.load(X + off).to(tl.float32)
+            g = tl.load(G + off).to(tl.float32)
+            tl.store(Out + off, _digamma_f32(x) * g)
+        else:
+            mask = off < N
+            x = tl.load(X + off, mask=mask, other=1.0).to(tl.float32)
+            g = tl.load(G + off, mask=mask, other=0.0).to(tl.float32)
+            tl.store(Out + off, _digamma_f32(x) * g, mask=mask)
+
+
 # Shift threshold of the Stirling reduction (see _lgamma_stirling).
 SHIFT_THRESHOLD = 4
 
@@ -162,16 +212,76 @@ def _launch_lgamma(X, out):
     return out
 
 
-def lgamma(A):
-    logger.debug("GEMS_ENFLAME LGAMMA")
+def _launch_lgamma_backward(G, X, out):
+    N = X.numel()
+    if N == 0:
+        return out
+    BLOCK = _choose_block(X)
+    grid = min(triton.cdiv(N, BLOCK), NUM_SIPS * 2)
+    even = (N % BLOCK) == 0
+    with torch_device_fn.device(X.device):
+        _lgamma_backward_kernel[(grid,)](
+            G,
+            X,
+            out,
+            N,
+            BLOCK=BLOCK,
+            EVEN=even,
+            num_warps=4,
+        )
+    return out
+
+
+def _lgamma_forward(A):
     x = A if A.is_contiguous() else A.contiguous()
     out_dtype = torch.float32 if not x.dtype.is_floating_point else x.dtype
     out = torch.empty(x.shape, dtype=out_dtype, device=x.device)
     return _launch_lgamma(x, out)
 
 
+def lgamma_backward(grad_output, A):
+    logger.debug("GEMS_ENFLAME_GCU400 LGAMMA_BACKWARD")
+    if not isinstance(grad_output, torch.Tensor) or not isinstance(A, torch.Tensor):
+        raise TypeError("lgamma_backward expects two torch.Tensor arguments")
+    out = torch.empty(A.shape, dtype=A.dtype, device=A.device)
+    if A.numel() == 0:
+        return out
+    grad = grad_output
+    if grad.shape != A.shape:
+        grad = grad.expand(A.shape)
+    x = A if A.is_contiguous() else A.contiguous()
+    g = grad if grad.is_contiguous() else grad.contiguous()
+    return _launch_lgamma_backward(g, x, out)
+
+
+class LgammaFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, A):
+        ctx.save_for_backward(A)
+        return _lgamma_forward(A)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (A,) = ctx.saved_tensors
+        if not ctx.needs_input_grad[0]:
+            return None
+        return lgamma_backward(grad_output, A)
+
+
+def lgamma(A):
+    logger.debug("GEMS_ENFLAME_GCU400 LGAMMA")
+    if (
+        isinstance(A, torch.Tensor)
+        and A.requires_grad
+        and torch.is_grad_enabled()
+        and not A.is_complex()
+    ):
+        return LgammaFunction.apply(A)
+    return _lgamma_forward(A)
+
+
 def lgamma_(A):
-    logger.debug("GEMS_ENFLAME LGAMMA_")
+    logger.debug("GEMS_ENFLAME_GCU400 LGAMMA_")
     # torch promotes integral inputs of lgamma to float32, so the in-place form
     # cannot write the result back and raises instead of silently truncating.
     if not A.dtype.is_floating_point:

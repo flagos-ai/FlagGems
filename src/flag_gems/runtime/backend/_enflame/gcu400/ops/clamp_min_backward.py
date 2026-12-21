@@ -87,7 +87,7 @@ def clamp_min_backward(grad_output, self, min_value):
 
     Returns ``grad_output`` where ``self >= min_value`` and zero elsewhere.
     """
-    logger.debug("GEMS_ENFLAME CLAMP_MIN_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 CLAMP_MIN_BACKWARD")
     # Both inputs are read as a flat contiguous run; an expanded or permuted
     # upstream gradient (the common case for broadcast backward) would
     # otherwise be indexed linearly and silently produce wrong values.

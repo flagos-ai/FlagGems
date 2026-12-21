@@ -122,22 +122,46 @@ def relu_forward(x):
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
 @triton.jit
 def relu_backward(x, dy):
-    return tl.where(x > 0, dy, 0.0)
+    return tl.where(x <= 0, 0.0, dy)
 
 
-def relu(self):
-    logger.debug("GEMS_ENFLAME RELU")
+def _relu_impl(self):
     numel = self.numel()
     if _use_flat_path(self, numel):
         out = torch.empty_like(self)
         _relu_flat_launch(self, out)
         return out
-    output = relu_forward(self)
-    return output
+    return relu_forward(self)
+
+
+class ReluFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x):
+        result = _relu_impl(x)
+        ctx.save_for_backward(result)
+        return result
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        if not ctx.needs_input_grad[0]:
+            return None
+        (result,) = ctx.saved_tensors
+        return relu_backward(result, grad_output)
+
+
+def relu(self):
+    logger.debug("GEMS_ENFLAME_GCU400 RELU")
+    if (
+        isinstance(self, torch.Tensor)
+        and self.requires_grad
+        and torch.is_grad_enabled()
+    ):
+        return ReluFunction.apply(self)
+    return _relu_impl(self)
 
 
 def relu_(A):
-    logger.debug("GEMS_ENFLAME RELU_")
+    logger.debug("GEMS_ENFLAME_GCU400 RELU_")
     numel = A.numel()
     if _use_flat_path(A, numel):
         _relu_flat_launch(A, A)

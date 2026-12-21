@@ -125,11 +125,11 @@ def _atan_forward(A):
 
 
 def atan(A):
-    logger.debug("GEMS_ENFLAME ATAN")
+    logger.debug("GEMS_ENFLAME_GCU400 ATAN")
     return unary_autograd(A, "atan", _atan_forward)
 
 
 def atan_(A):
-    logger.debug("GEMS_ENFLAME ATAN_")
+    logger.debug("GEMS_ENFLAME_GCU400 ATAN_")
     inp = A if A.is_contiguous() else A.contiguous()
     return _launch(inp, A)
