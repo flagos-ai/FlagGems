@@ -17,11 +17,12 @@ import logging
 
 import triton
 import triton.language as tl
-import triton.language.extra.libdevice as libdevice
 
-from flag_gems.utils import pointwise_dynamic
+from flag_gems import runtime
+from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 
 logger = logging.getLogger(__name__)
+_IS_ASCEND = triton.language.constexpr(runtime.device.vendor_name == "ascend")
 
 
 @pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
@@ -33,7 +34,14 @@ def sinh_kernel(x):
     # x > 88.7, so sinh(89) — whose true value 2.24e38 still fits fp32 —
     # came out as inf where ATen returns the finite result.
     x_f32 = x.to(tl.float32)
-    return libdevice.sinh(x_f32)
+    result = tl_extra_shim.sinh(x_f32)
+    if _IS_ASCEND:
+        magnitude = tl.abs(x_f32)
+        scaled = tl.exp(magnitude - 64.0) * 3.1175745404058085e27
+        result = tl.where(
+            magnitude >= 88.0, tl.where(x_f32 < 0, -scaled, scaled), result
+        )
+    return result
 
 
 def sinh(A):
