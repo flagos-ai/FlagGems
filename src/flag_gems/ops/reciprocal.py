@@ -92,7 +92,23 @@ def _reciprocal_complex_planes(source, out):
     )
 
 
+def _without_lazy_bits(tensor):
+    """The tensor that a view with a lazy conjugate or negative bit stands for.
+
+    ``view_as_real`` refuses such a view, and the kernels read the storage as it is.
+    """
+    if not (tensor.is_conj() or tensor.is_neg()):
+        return tensor
+    materialised = torch.empty_like(tensor)
+    materialised.copy_(tensor)
+    return materialised
+
+
 def _reciprocal_impl(A, out=None):
+    if out is None:
+        # In place, ``out`` is the view itself: the kernel then reads its storage,
+        # as on master. Out of place, the values the view stands for are read.
+        A = _without_lazy_bits(A)
     if A.is_complex():
         # The planes are written element by element, so ``out`` may be ``A`` itself.
         output = A if out is not None else torch.empty_like(A)
@@ -173,6 +189,9 @@ def reciprocal_backward(grad_output: torch.Tensor, result: torch.Tensor):
     n_elements = grad_output.numel()
     if n_elements == 0:
         return grad_input
+
+    grad_output = _without_lazy_bits(grad_output)
+    result = _without_lazy_bits(result)
 
     if grad_output.is_complex():
         grad = torch.view_as_real(grad_output)

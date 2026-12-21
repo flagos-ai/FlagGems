@@ -286,6 +286,32 @@ def test_reciprocal_complex_registered(dtype, registered_reciprocal):
     torch.testing.assert_close(grad.cpu(), expected_grad)
 
 
+@pytest.mark.reciprocal
+@pytest.mark.parametrize("dtype", COMPLEX_DTYPES)
+def test_reciprocal_complex_conjugate_view(dtype):
+    """The reciprocal of a conjugate view is the conjugate of the reciprocal, as for ATen."""
+    inp = _complex_input((37, 5), dtype)
+    ref_inp = utils.to_reference(inp, True)
+
+    ref_out = torch.reciprocal(ref_inp.conj())
+    res_out = flag_gems.reciprocal(inp.conj())
+
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.reciprocal
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_reciprocal_negative_view(dtype):
+    """The reciprocal of a negative view is the negative of the reciprocal, as for ATen."""
+    inp = torch.randn((37, 5), dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp, True)
+
+    ref_out = torch.reciprocal(-ref_inp)
+    res_out = flag_gems.reciprocal(torch._neg_view(inp))
+
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+
+
 @pytest.mark.reciprocal_backward
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", COMPLEX_DTYPES)
@@ -319,3 +345,21 @@ def test_reciprocal_backward_complex_noncontiguous(dtype):
     result = flag_gems.reciprocal(base).t()
     grad_input = flag_gems.reciprocal_backward(grad.t(), result)
     utils.gems_assert_close(grad_input, ref_grad, dtype)
+
+
+@pytest.mark.reciprocal_backward
+@pytest.mark.parametrize("dtype", COMPLEX_DTYPES)
+def test_reciprocal_backward_complex_conjugate_gradient(dtype):
+    """An upstream gradient that is a conjugate view is the gradient it stands for."""
+    inp = _complex_input((37, 5), dtype)
+    grad = utils.randn((37, 5), dtype=dtype, device=flag_gems.device)
+
+    ref_inp = utils.to_reference(inp).requires_grad_()
+    (ref_grad,) = torch.autograd.grad(
+        torch.reciprocal(ref_inp), ref_inp, utils.to_reference(grad).conj()
+    )
+
+    inp.requires_grad_()
+    out = flag_gems.reciprocal(inp)
+    (result,) = torch.autograd.grad(out, inp, grad.conj())
+    utils.gems_assert_close(result, ref_grad, dtype)
