@@ -216,9 +216,9 @@ def test__sparse_softmax_backward_data(case, dtype):
 
     ref = torch.ops.aten._sparse_softmax_backward_data(
         _sparse_ref(grad),
-        utils.to_reference(output),
+        _sparse_ref(output),
         case.dim,
-        utils.to_reference(self_tensor),
+        _sparse_ref(self_tensor),
     )
     res = flag_gems._sparse_softmax_backward_data(grad, output, case.dim, self_tensor)
 
@@ -254,9 +254,9 @@ def test__sparse_softmax_backward_data_wide_support(dtype):
 
     ref = torch.ops.aten._sparse_softmax_backward_data(
         _sparse_ref(grad),
-        utils.to_reference(output),
+        _sparse_ref(output),
         dim,
-        utils.to_reference(self_tensor),
+        _sparse_ref(self_tensor),
     )
     res = flag_gems._sparse_softmax_backward_data(grad, output, dim, self_tensor)
 
@@ -318,9 +318,9 @@ def test__sparse_softmax_backward_data_special_values(dtype, scenario):
 
     ref = torch.ops.aten._sparse_softmax_backward_data(
         _sparse_ref(grad),
-        utils.to_reference(output),
+        _sparse_ref(output),
         SPECIAL_ROW.dim,
-        utils.to_reference(self_tensor),
+        _sparse_ref(self_tensor),
     )
     res = flag_gems._sparse_softmax_backward_data(
         grad, output, SPECIAL_ROW.dim, self_tensor
@@ -487,9 +487,9 @@ def test__sparse_softmax_backward_data_negative_dim_entry_local(dim, dtype):
 
     ref = torch.ops.aten._sparse_softmax_backward_data(
         _sparse_ref(grad),
-        utils.to_reference(output),
+        _sparse_ref(output),
         dim,
-        utils.to_reference(self_tensor),
+        _sparse_ref(self_tensor),
     )
     res = flag_gems._sparse_softmax_backward_data(grad, output, dim, self_tensor)
 
@@ -515,9 +515,9 @@ def test__sparse_softmax_backward_data_negative_dim_differs_from_pooled(dim, dty
     ).coalesce()
     ref = torch.ops.aten._sparse_softmax_backward_data(
         _sparse_ref(grad),
-        utils.to_reference(output),
+        _sparse_ref(output),
         dim,
-        utils.to_reference(self_tensor),
+        _sparse_ref(self_tensor),
     )
 
     # The pooled alternative on the same support: one group per wrapped
