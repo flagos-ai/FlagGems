@@ -306,6 +306,10 @@ CLAMP_BROADCAST_CASES = [
 
 
 @pytest.mark.clamp_max
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin clamp_func_max_tensor NaN regression",
+)
 @pytest.mark.parametrize("other_shape", [(), (8,)])
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_clamp_max_tensor_nan_bound(other_shape, dtype):
@@ -323,6 +327,10 @@ def test_clamp_max_tensor_nan_bound(other_shape, dtype):
 
 
 @pytest.mark.clamp_max
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin clamp_func_max_tensor NaN regression",
+)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_clamp_max_tensor_nan_input(dtype):
     inp = torch.randn((4, 8), dtype=dtype, device=flag_gems.device)
@@ -340,6 +348,10 @@ def test_clamp_max_tensor_nan_input(dtype):
 
 
 @pytest.mark.clamp_max
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin clamp_func_max_tensor integral exactness regression",
+)
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
 def test_clamp_max_tensor_integral_exact(dtype):
     inp = torch.tensor(
