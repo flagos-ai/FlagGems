@@ -102,6 +102,10 @@ def test_embedding_renorm_log(caplog):
 def test_embedding_renorm_edge_cases(case):
     dtype = torch.float32
     if case == "empty_indices":
+        if flag_gems.vendor_name != "ascend":
+            pytest.skip(
+                "ATen CUDA embedding_renorm_ raises invalid argument on empty indices"
+            )
         inp = torch.randn(32, 64, dtype=dtype, device=flag_gems.device) * 2.0
         indices = torch.empty((0,), dtype=torch.long, device=flag_gems.device)
     elif case == "heavy_duplicates":
