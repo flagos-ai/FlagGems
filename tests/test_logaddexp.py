@@ -189,7 +189,7 @@ def test_logaddexp_backward_entry_contract(dtype):
     x = torch.randn((64, 64), dtype=dtype, device=flag_gems.device)
     y = torch.randn((64, 64), dtype=dtype, device=flag_gems.device)
 
-    ref_out = torch.logaddexp(utils.to_reference(x), utils.to_reference(y))
+    ref_out = torch.logaddexp(utils.to_reference(x, True), utils.to_reference(y, True))
 
     out = flag_gems.logaddexp(x, y)
     assert out.requires_grad is False

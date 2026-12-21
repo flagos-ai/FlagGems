@@ -271,6 +271,10 @@ class LogaddexpFunction(torch.autograd.Function):
 
 
 def logaddexp(self, other):
+    """Elementwise log(exp(self) + exp(other)).
+
+    Note: complex inputs are not supported and raise NotImplementedError.
+    """
     logger.debug("GEMS LOGADDEXP")
     if self.is_complex() or other.is_complex():
         raise NotImplementedError("FlagGems logaddexp does not support complex inputs")
