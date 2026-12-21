@@ -436,6 +436,14 @@ index:
     - [[512, 512, 512], [[2, 128]]]
     - [[64, 64, 64], [[2, 8], [2, 8]]]
 
+unsafe_index:
+  shapes:
+    - [[268435456], [[65536]]]
+    - [[32, 32], [[8], [8]]]
+    - [[32, 32], [[8], [2, 8]]]
+    - [[32, 32], [[2, 8]]]
+    - [[512, 512, 512], [[2, 128], [2, 128], [2, 128]]]
+
 concat_and_cache_mla:
   shapes:
     - [512, 64, 42, 16, 8]
@@ -474,6 +482,20 @@ nanmedian_dim_values:
     - [256, 4096]
     - [16, 131072]
   shape_desc: "M, N"
+
+# Copied verbatim from benchmark/core_shapes.yaml: the KLX platform file
+# replaces the whole configuration, so a missing op entry would fall back to
+# the generic Benchmark class shapes instead of the master backward shapes.
+nansum_backward:
+  shapes:
+  - - 257
+  - - 32
+    - 128
+  - - 256
+    - 1024
+  - - 1024
+    - 4096
+  shape_desc: Frozen backward30 reduction input shape
 
 per_token_group_quant_fp8:
   shapes:
@@ -590,3 +612,24 @@ moe_load_balance_loss_mask:
     - [16384, 64, 4]
     - [32768, 128, 8]
   shape_desc: "T, N_e, K"
+
+# sparse_csr_prod only accepts 2-D CSR inputs; shapes match
+# benchmark/test_sparse_csr_prod.py SPARSE_CSR_PROD_SHAPES.
+sparse_csr_prod:
+  shapes:
+    - [1024, 1024]
+    - [4096, 512]
+    - [512, 4096]
+  shape_desc: "M, N (CSR)"
+
+# sparse_softmax is a sparse COO operator: descriptors are (sparse shape, nnz,
+# softmax dim), matching benchmark/test__sparse_softmax.py _SPARSE_SOFTMAX_SHAPES.
+sparse_softmax:
+  shapes:
+    - [[1024, 1024], 0, 1]
+    - [[1024, 1024], 262144, 1]
+    - [[1024, 1024], 1048576, 1]
+    - [[4096, 4096], 1048576, 1]
+    - [[2048, 2048, 64], 1048576, 2]
+    - [[256, 256, 256], 1048576, 2]
+  shape_desc: "sparse_shape, nnz, dim"
