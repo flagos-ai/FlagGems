@@ -98,10 +98,11 @@ class IndexBackwardFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, plan, p, *inputs):
-        invoke, prepare, ctx.vjp, save_result = plan
+        invoke, prepare, ctx.vjp, save_result, save_inputs = plan
         result = invoke(inputs, p)
-        tensors = list(inputs)
-        ctx.ninputs = len(inputs)
+        # Value-independent VJPs only need the packed indices and metadata.
+        tensors = list(inputs) if save_inputs else []
+        ctx.ninputs = len(tensors)
         extras = dict(p)
         if save_result:
             extras["result"] = result
@@ -129,10 +130,12 @@ class IndexBackwardFunction(torch.autograd.Function):
         return (None, None, *ctx.vjp(grad, tensors[: ctx.ninputs], params))
 
 
-def index_autograd(inputs, params, invoke, prepare, vjp, *, save_result=False):
+def index_autograd(
+    inputs, params, invoke, prepare, vjp, *, save_result=False, save_inputs=True
+):
     if torch.is_grad_enabled() and any(t.requires_grad for t in inputs):
         return IndexBackwardFunction.apply(
-            (invoke, prepare, vjp, save_result), params, *inputs
+            (invoke, prepare, vjp, save_result, save_inputs), params, *inputs
         )
     return invoke(inputs, params)
 

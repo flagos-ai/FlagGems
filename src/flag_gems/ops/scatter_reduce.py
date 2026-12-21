@@ -748,7 +748,7 @@ class ScalarScatterBackwardFunction(torch.autograd.Function):
             raw = scalar_reduce_fp64_forward
         result = IndexBackwardFunction.forward(
             ctx,
-            (partial(_invoke, raw), prepare_index, _vjp, True),
+            (partial(_invoke, raw), prepare_index, _vjp, True, True),
             params,
             *(scalar_to_vector(t) for t in inputs),
         )

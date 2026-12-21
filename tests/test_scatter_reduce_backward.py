@@ -138,7 +138,7 @@ def test_scatter_reduce(dtype, variant, strided, reduce, include_self):
 def gems_forward(inputs, p):
     x = inputs[0]
     _ = p["op"]
-    return flag_gems.scatter_reduce(
+    return flag_gems.ops.scatter_reduce(
         x, p["dim"], p["index"], inputs[1], p["reduce"], include_self=p["include_self"]
     )
 
@@ -200,6 +200,7 @@ def test_registered_forward_backward(op):
             with NoNativeCompute():
                 got = torch.autograd.grad(actual, xs, grad)
         else:
+            utils.gems_assert_close(actual, utils.to_reference(expected), actual.dtype)
             assert type(actual.grad_fn) is type(expected.grad_fn)
             got = torch.autograd.grad(actual, xs, grad)
     for a, b in zip(got, want):
@@ -470,7 +471,7 @@ def test_scalar_scatter_vjp(op, dtype, dim, registered, ranks, pair):
         ) as lib:
             if lib is not None:
                 flag_gems.only_enable(lib=lib, include=["scatter_reduce"])
-            actual = getattr(torch if registered else flag_gems, "scatter_reduce")(
+            actual = getattr(torch if registered else flag_gems.ops, "scatter_reduce")(
                 x, dim, index, src, **extra
             )
             utils.gems_assert_close(
@@ -484,7 +485,12 @@ def test_scalar_scatter_vjp(op, dtype, dim, registered, ranks, pair):
                 torch.testing.assert_close(
                     actual, expected, rtol=TOL[dtype][0], atol=TOL[dtype][1]
                 )
-            with NoNativeCompute():
+            with (
+                NoNativeCompute()
+                if not registered
+                or flag_gems.scatter_reduce is flag_gems.ops.scatter_reduce
+                else nullcontext()
+            ):
                 got = torch.autograd.grad(actual, [x, src], grad)
         for a, b, c in zip(got, want, got_direct):
             utils.gems_assert_close(
@@ -593,20 +599,21 @@ def _restore_registrar_state():
 )
 @pytest.mark.parametrize("strided", [False, True])
 def test_scatter_reduce_large_source_statistics(reduce, include_self, dtype, strided):
-    x = torch.randint(-2, 3, (2, 257), device=flag_gems.device).to(dtype)
-    src = torch.randint(-2, 3, (2, 1025), device=flag_gems.device).to(dtype)
-    index = torch.randint(0, 257, src.shape, device=flag_gems.device)
+    x = torch.randint(-2, 3, (2, 2049), device=flag_gems.device).to(dtype)
+    src = torch.randint(-2, 3, (2, 4097), device=flag_gems.device).to(dtype)
+    index = torch.randint(0, 2049, src.shape, device=flag_gems.device)
     if strided:
-        xx = torch.empty((2, 257, 2), dtype=dtype, device=x.device)
-        ss = torch.empty((2, 1025, 2), dtype=dtype, device=x.device)
+        xx = torch.empty((2, 2049, 2), dtype=dtype, device=x.device)
+        ss = torch.empty((2, 4097, 2), dtype=dtype, device=x.device)
         xx[..., 1], ss[..., 1] = x, src
         x, src = xx[..., 1], ss[..., 1]
+    assert x.numel() * src.shape[1] >= 1 << 24
     x.requires_grad_(True)
     src.requires_grad_(True)
     rx, rs = utils.to_reference(x.detach().clone()).requires_grad_(
         True
     ), utils.to_reference(src.detach().clone()).requires_grad_(True)
-    actual = flag_gems.scatter_reduce(
+    actual = flag_gems.ops.scatter_reduce(
         x, 1, index, src, reduce, include_self=include_self
     )
     expected = torch.scatter_reduce(
@@ -647,7 +654,7 @@ def test_scatter_reduce_linear_stats_multidimensional_offsets(
     index = ii[..., 1]
     rx = utils.to_reference(x.detach().clone()).requires_grad_(True)
     rs = utils.to_reference(src.detach().clone()).requires_grad_(True)
-    actual = flag_gems.scatter_reduce(
+    actual = flag_gems.ops.scatter_reduce(
         x, -1, index, src, reduce, include_self=include_self
     )
     expected = torch.scatter_reduce(
@@ -665,7 +672,7 @@ def test_frozen_larger_source():
     x = torch.randn(2, 3, device=flag_gems.device, requires_grad=True)
     src = torch.randn_like(x)
     index = torch.tensor([[0], [2]], device=x.device)
-    y = flag_gems.scatter_reduce(x, 1, index, src, "sum", include_self=True)
+    y = flag_gems.ops.scatter_reduce(x, 1, index, src, "sum", include_self=True)
     ref = torch.scatter_reduce(x, 1, index, src, "sum", include_self=True)
     grad = torch.randn_like(x)
     utils.gems_assert_equal(
