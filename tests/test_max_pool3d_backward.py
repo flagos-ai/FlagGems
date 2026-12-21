@@ -39,10 +39,15 @@ MAXPOOL3D_BACKWARD_CONFIGS = [
 
 def _native_grad(inp, out_grad, params):
     """Reference input gradient from the native ATen autograd node."""
-    ref_inp = to_reference(inp, upcast=True).detach().requires_grad_(True)
+    ref_base = (
+        inp.detach().cpu().float()
+        if flag_gems.vendor_name == "ascend"
+        else to_reference(inp, upcast=True).detach()
+    )
+    ref_inp = ref_base.requires_grad_(True)
     ref_out = torch.nn.functional.max_pool3d(ref_inp, *params)
     (ref_grad,) = torch.autograd.grad(
-        ref_out, ref_inp, to_reference(out_grad, upcast=True)
+        ref_out, ref_inp, to_reference(out_grad, upcast=True).to(ref_inp.device)
     )
     return ref_grad
 
@@ -220,7 +225,12 @@ def test_accuracy_max_pool3d_with_indices_backward_entry(dtype):
     shape = (2, 4, 6, 9, 11)
     params = (3, 2, 1, 1, False)
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    ref_inp = to_reference(inp, upcast=True).detach().requires_grad_(True)
+    ref_base = (
+        inp.detach().cpu().float()
+        if flag_gems.vendor_name == "ascend"
+        else to_reference(inp, upcast=True).detach()
+    )
+    ref_inp = ref_base.requires_grad_(True)
     ref_out, ref_indices = torch.nn.functional.max_pool3d(
         ref_inp, *params, return_indices=True
     )
@@ -235,7 +245,7 @@ def test_accuracy_max_pool3d_with_indices_backward_entry(dtype):
     )
 
     (ref_grad,) = torch.autograd.grad(
-        ref_out, ref_inp, to_reference(out_grad, upcast=True)
+        ref_out, ref_inp, to_reference(out_grad, upcast=True).to(ref_inp.device)
     )
     gems_assert_close(res_grad, ref_grad, dtype)
     utils.gems_assert_equal(res_indices, ref_indices)
@@ -282,7 +292,12 @@ def test_accuracy_max_pool3d_backward_public_entry(dtype):
     shape = (2, 4, 6, 9, 11)
     params = (3, 2, 1, 1, False)
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    ref_inp = to_reference(inp, upcast=True).detach().requires_grad_(True)
+    ref_base = (
+        inp.detach().cpu().float()
+        if flag_gems.vendor_name == "ascend"
+        else to_reference(inp, upcast=True).detach()
+    )
+    ref_inp = ref_base.requires_grad_(True)
     ref_out, _ = torch.nn.functional.max_pool3d(ref_inp, *params, return_indices=True)
     out_grad = torch.randn(ref_out.shape, dtype=dtype, device=flag_gems.device)
 
@@ -292,7 +307,7 @@ def test_accuracy_max_pool3d_backward_public_entry(dtype):
     )[1].to(inp.device)
     res_grad = flag_gems.max_pool3d_backward(out_grad, inp, *params, res_indices)
     (ref_grad,) = torch.autograd.grad(
-        ref_out, ref_inp, to_reference(out_grad, upcast=True)
+        ref_out, ref_inp, to_reference(out_grad, upcast=True).to(ref_inp.device)
     )
     gems_assert_close(res_grad, ref_grad, dtype)
 
@@ -304,7 +319,12 @@ def test_accuracy_max_pool3d_backward_unbatched(dtype):
     shape = (1, 2, 2, 2)
     params = (2, 2, 0, 1, False)
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    ref_inp = to_reference(inp, upcast=True).detach().requires_grad_(True)
+    ref_base = (
+        inp.detach().cpu().float()
+        if flag_gems.vendor_name == "ascend"
+        else to_reference(inp, upcast=True).detach()
+    )
+    ref_inp = ref_base.requires_grad_(True)
     ref_out, _ = torch.nn.functional.max_pool3d(ref_inp, *params, return_indices=True)
     out_grad = torch.randn(ref_out.shape, dtype=dtype, device=flag_gems.device)
 
@@ -314,7 +334,7 @@ def test_accuracy_max_pool3d_backward_unbatched(dtype):
     )[1].to(inp.device)
     res_grad = flag_gems.max_pool3d_backward(out_grad, inp, *params, res_indices)
     (ref_grad,) = torch.autograd.grad(
-        ref_out, ref_inp, to_reference(out_grad, upcast=True)
+        ref_out, ref_inp, to_reference(out_grad, upcast=True).to(ref_inp.device)
     )
     assert res_grad.shape == shape
     gems_assert_close(res_grad, ref_grad, dtype)
