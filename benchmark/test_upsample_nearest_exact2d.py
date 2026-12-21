@@ -1,6 +1,8 @@
 import pytest
 import torch
 
+import flag_gems
+
 from . import base, consts
 
 
@@ -53,8 +55,19 @@ def test_upsample_nearest_exact2d_out():
                 yield x, out_size, None, None, {"out": out}
 
     bench = UpsampleNearestExact2dOutBenchmark(
-        op_name="upsample_nearest_exact2d",
+        op_name=(
+            "upsample_nearest_exact2d_out"
+            if flag_gems.vendor_name == "enflame"
+            else "upsample_nearest_exact2d"
+        ),
         torch_op=torch.ops.aten._upsample_nearest_exact2d.out,
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()
+
+
+if flag_gems.vendor_name == "enflame":
+    # tools/run_tests.py selects benchmarks by the operator-id marker.
+    test_upsample_nearest_exact2d_out.pytestmark.insert(
+        0, pytest.mark.upsample_nearest_exact2d_out.mark
+    )

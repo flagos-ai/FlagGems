@@ -130,39 +130,22 @@ def quantize_per_tensor_kernel(
             x = tl.load(x_ptr + offsets)
         else:
             x = tl.load(x_ptr + offsets, mask=offsets < n_elements, other=0.0)
-        # ATen CPU quantizer: nearbyint(x * (1/scale in fp32)) + zero_point,
-        # then clamp, all in fp32. ``nearbyint`` is the only rounding primitive in this backend that preserves
-        # half-to-even semantics: the magic-number trick ((x+M)-M) is folded back to x by the compiler,
-        # with 101 rounding-related test cases measured to fail, so it cannot be replaced.
-        scaled = x * inv_scale
+        # ATen CPU adds zero_point before rounding: 8-bit uses fmaf while qint32
+        # rounds the product first, so tl.fma(..., 0.0) pins that rounding.
         if RNE_F2I:
+            v = tl.fma(x, inv_scale, zero_point)
             if QMIN_I == 0:
-                # Unsigned targets: clamp in the fp32 domain to the integer
-                # range *shifted by the zero point*, so ``f2i + zero_point``
-                # lands in [0, QMAX_I] by construction. That folds the
-                # int-domain clamp pair and the separate NaN mask away (12 -> 6
-                # vector ops per element, measured 1.4x on a 655M-element
-                # buffer, bit-identical on a 105-case edge matrix including
-                # NaN, +-inf and the degenerate scale 0.0). IEEE minnum/maxnum
-                # hand a NaN lane the ``-zero_point`` bound, which quantizes to
-                # the 0 the reference produces for those lanes.
-                scaled = tl.maximum(scaled, -zero_point)
-                scaled = tl.minimum(scaled, QMAX_I - zero_point)
-                q = libdevice.float2int_rn(scaled) + zero_point
+                v = tl.maximum(v, qmin)
+                v = tl.minimum(v, qmax)
+                q = libdevice.float2int_rn(v)
             else:
-                # Signed targets: the range does not start at 0, so a NaN lane
-                # clamped onto the lower bound would quantize to QMIN_I instead
-                # of the 0 the reference produces; track and overwrite them.
-                nan_mask = scaled != scaled
-                scaled = tl.where(nan_mask, 0.0, scaled)
-                # Integer domain: RNE rounding -> add zero point -> clamp to the
-                # target dtype's integer range.
-                scaled = tl.minimum(tl.maximum(scaled, -1073741824.0), 1073741824.0)
-                q = libdevice.float2int_rn(scaled) + zero_point
-                q = tl.minimum(tl.maximum(q, QMIN_I), QMAX_I)
-                q = tl.where(nan_mask, 0, q)
+                nan_mask = v != v
+                v = tl.where(nan_mask, 0.0, v)
+                v = tl.minimum(tl.maximum(v, qmin), qmax)
+                q = libdevice.float2int_rn(v)
         else:
-            q = _round_half_even(scaled) + zero_point
+            v = tl.fma(x, inv_scale, 0.0) + zero_point
+            q = _round_half_even(v)
             # Keep the store well-defined instead of relying on
             # fptosi-of-NaN behaviour.
             q = tl.where(q == q, q, 0.0)
@@ -213,6 +196,9 @@ def quantize_per_tensor_strided_kernel(
     ndim: tl.constexpr,
     IDX32: tl.constexpr,
     ALIGNED: tl.constexpr,
+    RNE_F2I: tl.constexpr,
+    QMIN_I: tl.constexpr,
+    QMAX_I: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     """Same arithmetic as ``quantize_per_tensor_kernel``, but strided on both sides.
@@ -283,9 +269,22 @@ def quantize_per_tensor_strided_kernel(
             x = tl.load(x_ptr + src)
         else:
             x = tl.load(x_ptr + src, mask=mask, other=0.0)
-        q = tl_extra_shim.nearbyint(x * inv_scale) + zero_point
-        q = tl.where(q == q, q, 0.0)
-        q = tl.minimum(tl.maximum(q, qmin), qmax)
+        if RNE_F2I:
+            v = tl.fma(x, inv_scale, zero_point)
+            if QMIN_I == 0:
+                v = tl.maximum(v, qmin)
+                v = tl.minimum(v, qmax)
+                q = libdevice.float2int_rn(v)
+            else:
+                nan_mask = v != v
+                v = tl.where(nan_mask, 0.0, v)
+                v = tl.minimum(tl.maximum(v, qmin), qmax)
+                q = libdevice.float2int_rn(v)
+        else:
+            v = tl.fma(x, inv_scale, 0.0) + zero_point
+            q = _round_half_even(v)
+            q = tl.where(q == q, q, 0.0)
+            q = tl.minimum(tl.maximum(q, qmin), qmax)
         if ALIGNED:
             tl.store(out_ptr + dst, q.to(out_ptr.dtype.element_ty))
         else:
@@ -931,6 +930,64 @@ def _install_reference_shims():
             logger.debug("aten quantize_per_tensor.%s shim unavailable", overload_name)
 
 
+_ORIGINAL_TENSOR_T = None
+_ORIGINAL_TENSOR_SET = None
+
+
+def _is_gcu_quantized_tensor(value):
+    return (
+        isinstance(value, torch.Tensor)
+        and value.is_quantized
+        and value.device.type == "gcu"
+    )
+
+
+def _gcu_t(self):
+    if _is_gcu_quantized_tensor(self):
+        if self.dim() > 2:
+            raise RuntimeError(
+                "t() expects a tensor with <= 2 dimensions, but self is "
+                f"{self.dim()}D"
+            )
+        if self.dim() < 2:
+            return self
+        return _gcu_as_strided(
+            self,
+            [self.shape[1], self.shape[0]],
+            [self.stride(1), self.stride(0)],
+            self.storage_offset(),
+        )
+    return _ORIGINAL_TENSOR_T(self)
+
+
+def _gcu_set_storage_shim(self, *args, **kwargs):
+    if _is_gcu_quantized_tensor(self) and len(args) == 4 and not kwargs:
+        source, storage_offset, size, stride = args
+        return _SET_STORAGE_OP.redispatch(
+            _QCPU_KEYSET,
+            self,
+            source,
+            storage_offset,
+            tuple(size),
+            tuple(stride),
+        )
+    return _ORIGINAL_TENSOR_SET(self, *args, **kwargs)
+
+
+def _install_tensor_shims():
+    global _ORIGINAL_TENSOR_T, _ORIGINAL_TENSOR_SET
+    tensor_t = torch.Tensor.t
+    if not getattr(tensor_t, "_flaggems_gcu_quantize_ref", False):
+        _ORIGINAL_TENSOR_T = tensor_t
+        _gcu_t._flaggems_gcu_quantize_ref = True
+        torch.Tensor.t = _gcu_t
+    tensor_set = torch.Tensor.set_
+    if not getattr(tensor_set, "_flaggems_gcu_quantize_ref", False):
+        _ORIGINAL_TENSOR_SET = tensor_set
+        _gcu_set_storage_shim._flaggems_gcu_quantize_ref = True
+        torch.Tensor.set_ = _gcu_set_storage_shim
+
+
 def _install_gcu_quantized_platform():
     # torch_gcu's transfer layer completes several device translations
     # (torch.Tensor.cuda, torch.empty's device argument, torch.Generator)
@@ -943,6 +1000,7 @@ def _install_gcu_quantized_platform():
     except Exception:
         pass
     _install_reference_shims()
+    _install_tensor_shims()
 
 
 # ---------------------------------------------------------------------------
@@ -1038,7 +1096,7 @@ def _launch_quantize_kernel(a, out_int, scale, zero_point, qmin, qmax):
             a,
             out_int,
             inv_scale,
-            int(zero_point),
+            float(zero_point),
             qmin=qmin_f,
             qmax=qmax_f,
             n_elements=n_elements,
@@ -1060,7 +1118,7 @@ def _launch_quantize_kernel(a, out_int, scale, zero_point, qmin, qmax):
             a,
             out_int,
             inv_scale,
-            int(zero_point),
+            float(zero_point),
             *_padded(out_int.shape, ndim),
             *_padded(a.stride(), ndim),
             *_padded(out_int.stride(), ndim),
@@ -1070,6 +1128,9 @@ def _launch_quantize_kernel(a, out_int, scale, zero_point, qmin, qmax):
             ndim=ndim,
             IDX32=_int32_safe(a, out_int),
             ALIGNED=aligned,
+            RNE_F2I=qmax <= _F2I_MAX_QMAX,
+            QMIN_I=qmin,
+            QMAX_I=qmax,
             BLOCK_SIZE=BLOCK_SIZE,
             num_warps=num_warps,
         )

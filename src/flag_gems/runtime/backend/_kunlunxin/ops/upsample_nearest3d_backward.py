@@ -140,14 +140,13 @@ def _upsample_nearest3d_backward_exact2x_kernel(
     OW,
     BLOCK: tl.constexpr,
 ):
-    """Fast path for exact 2x upscaling.
+    """Fast path for exact 2x upscaling (fallback for dtypes without a packed
+    variant).
 
     When ``OD == 2*ID`` (and likewise H/W) the forward map is exactly
     ``src = dst // 2``, so every input voxel (id, ih, iw) gathers from the fixed
     2x2x2 output block ``[2*id .. 2*id+1] x [2*ih .. 2*ih+1] x [2*iw .. 2*iw+1]``
-    with no candidate scanning and no fp32 boundary checks.  The eight source
-    offsets are affine in the decoded input index, which lets the compiler emit
-    a far tighter gather than the general candidate-scan kernel.
+    with no candidate scanning and no fp32 boundary checks.
     """
     offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < total
@@ -179,6 +178,129 @@ def _upsample_nearest3d_backward_exact2x_kernel(
                 off = base + (od0 + dd) * (OH * OW) + (oh0 + hh) * OW + (ow0 + ww)
                 value = tl.load(grad_output + off, mask=mask, other=0.0)
                 acc += value.to(tl.float32)
+
+    tl.store(grad_input + offsets, acc.to(grad_input.dtype.element_ty), mask=mask)
+
+
+@libentry()
+@triton.jit
+def _upsample_nearest3d_backward_exact2x_pack16_kernel(
+    grad_output32,
+    grad_input,
+    total,
+    ID,
+    IH,
+    IW,
+    OD,
+    OH,
+    OW,
+    OW2,
+    IS_BF16: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """Exact-2x fast path for fp16/bf16.
+
+    Two W-adjacent output elements are read as one contiguous int32 (each 16-bit
+    lane pair packs into 4 bytes), so the eight per-voxel gathers of the plain
+    kernel collapse into four stride-1 loads.  The W pair is then split back in
+    registers with bit ops: fp16 is bitcast from int16, bf16 is a shift-and-
+    bitcast to fp32 (bf16 occupies the top 16 bits of an fp32).  This removes
+    the stride-2 discrete-gather pattern that dominates the plain kernel
+    (large shapes ran at ~0.15x; packed runs at ~0.3x with the same traffic).
+    """
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < total
+
+    iw = offsets % IW
+    tmp = offsets // IW
+    ih = tmp % IH
+    tmp2 = tmp // IH
+    id_ = tmp2 % ID
+    nc = tmp2 // ID
+
+    nc = tl.where(mask, nc, 0)
+    id_ = tl.where(mask, id_, 0)
+    ih = tl.where(mask, ih, 0)
+    iw = tl.where(mask, iw, 0)
+
+    # Row base in int32 units: OW2 = OW // 2 packed elements per output row.
+    base = nc * (OD * OH * OW2) + id_ * 2 * (OH * OW2) + ih * 2 * OW2
+    # The masked load is not honoured on this backend, so clamp the address and
+    # neutralize idle lanes in registers (same contract as the gather kernels).
+    safe = tl.minimum(iw, OW2 - 1)
+
+    acc = tl.zeros((BLOCK,), dtype=tl.float32)
+    for dd in tl.static_range(2):
+        for hh in tl.static_range(2):
+            packed = tl.load(grad_output32 + base + (dd * (OH * OW2) + hh * OW2) + safe)
+            packed = tl.where(iw < IW, packed, 0)
+            if IS_BF16:
+                lo = ((packed & 0xFFFF) << 16).to(tl.float32, bitcast=True)
+                hi = ((packed >> 16) << 16).to(tl.float32, bitcast=True)
+            else:
+                lo = (
+                    (packed & 0xFFFF)
+                    .to(tl.int16)
+                    .to(tl.float16, bitcast=True)
+                    .to(tl.float32)
+                )
+                hi = (
+                    (packed >> 16)
+                    .to(tl.int16)
+                    .to(tl.float16, bitcast=True)
+                    .to(tl.float32)
+                )
+            acc += lo + hi
+
+    tl.store(grad_input + offsets, acc.to(grad_input.dtype.element_ty), mask=mask)
+
+
+@libentry()
+@triton.jit
+def _upsample_nearest3d_backward_exact2x_pack32_kernel(
+    grad_output64,
+    grad_input,
+    total,
+    ID,
+    IH,
+    IW,
+    OD,
+    OH,
+    OW,
+    OW2,
+    BLOCK: tl.constexpr,
+):
+    """Exact-2x fast path for fp32: two fp32 W-neighbours pack into one int64,
+    so each of the four (dd, hh) planes is a single stride-1 load.  The pair is
+    split with shifts and bitcast back to fp32 (accumulated in fp32, so the
+    result matches the reference up to summation order).
+    """
+    offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < total
+
+    iw = offsets % IW
+    tmp = offsets // IW
+    ih = tmp % IH
+    tmp2 = tmp // IH
+    id_ = tmp2 % ID
+    nc = tmp2 // ID
+
+    nc = tl.where(mask, nc, 0)
+    id_ = tl.where(mask, id_, 0)
+    ih = tl.where(mask, ih, 0)
+    iw = tl.where(mask, iw, 0)
+
+    base = nc * (OD * OH * OW2) + id_ * 2 * (OH * OW2) + ih * 2 * OW2
+    safe = tl.minimum(iw, OW2 - 1)
+
+    acc = tl.zeros((BLOCK,), dtype=tl.float32)
+    for dd in tl.static_range(2):
+        for hh in tl.static_range(2):
+            packed = tl.load(grad_output64 + base + (dd * (OH * OW2) + hh * OW2) + safe)
+            packed = tl.where(iw < IW, packed, 0)
+            lo = (packed & 0xFFFFFFFF).to(tl.int32).to(tl.float32, bitcast=True)
+            hi = (packed >> 32).to(tl.int32).to(tl.float32, bitcast=True)
+            acc += lo + hi
 
     tl.store(grad_input + offsets, acc.to(grad_input.dtype.element_ty), mask=mask)
 
@@ -273,20 +395,58 @@ def _upsample_nearest3d_backward_impl(
     )
     with torch_device_fn.device(grad_output.device):
         if exact_2x:
-            _upsample_nearest3d_backward_exact2x_kernel[grid](
-                grad_output,
-                grad_input,
-                total,
-                ID,
-                IH,
-                IW,
-                OD,
-                OH,
-                OW,
-                BLOCK=_BLOCK,
-                num_warps=1,
-                buffer_size_limit=2048,
-            )
+            otype = grad_output.dtype
+            if otype in (torch.float16, torch.bfloat16):
+                # Pack two W-adjacent 16-bit elements per int32 so each (dd, hh)
+                # output plane is a single stride-1 load (see the kernel doc).
+                _upsample_nearest3d_backward_exact2x_pack16_kernel[grid](
+                    grad_output.view(torch.int32),
+                    grad_input,
+                    total,
+                    ID,
+                    IH,
+                    IW,
+                    OD,
+                    OH,
+                    OW,
+                    OW // 2,
+                    IS_BF16=otype == torch.bfloat16,
+                    BLOCK=_BLOCK,
+                    num_warps=4,
+                    buffer_size_limit=2048,
+                )
+            elif otype == torch.float32:
+                # Pack two fp32 W-neighbours per int64 (single stride-1 load).
+                _upsample_nearest3d_backward_exact2x_pack32_kernel[grid](
+                    grad_output.view(torch.int64),
+                    grad_input,
+                    total,
+                    ID,
+                    IH,
+                    IW,
+                    OD,
+                    OH,
+                    OW,
+                    OW // 2,
+                    BLOCK=_BLOCK,
+                    num_warps=4,
+                    buffer_size_limit=2048,
+                )
+            else:
+                _upsample_nearest3d_backward_exact2x_kernel[grid](
+                    grad_output,
+                    grad_input,
+                    total,
+                    ID,
+                    IH,
+                    IW,
+                    OD,
+                    OH,
+                    OW,
+                    BLOCK=_BLOCK,
+                    num_warps=1,
+                    buffer_size_limit=2048,
+                )
         else:
             _upsample_nearest3d_backward_kernel[grid](
                 grad_output,
