@@ -3618,6 +3618,7 @@ __all__ = [
     "maximum_backward",
     "minimum_backward",
     "mm_backward",
+    "mode_backward",
     "native_batch_norm_legit_backward",
     "native_batch_norm_legit_no_training_backward",
     "nested_from_padded_backward",
