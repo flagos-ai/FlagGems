@@ -23,6 +23,12 @@ from . import accuracy_utils as utils
 
 _M_LN2 = math.log(2.0)
 
+# The bit-exact comparison against the eager autograd chain is validated on
+# NVIDIA, where the kernel's libdevice ``exp2`` matches ATen's ``exp2f``
+# bitwise. Other vendors' libdevice implementations round differently, so the
+# exactness contract only holds there; fall back to a tolerance comparison.
+_IS_NVIDIA = flag_gems.vendor_name == "nvidia"
+
 
 def _exp2_backward_reference(grad_output, x):
     """Gradient of ``exp2``, reproducing ATen's per-op rounding order.
@@ -45,11 +51,13 @@ def _exp2_backward_reference(grad_output, x):
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_exp2_backward_bit_exact(shape, dtype):
-    """Bit-exactness against the eager on-device autograd chain.
+    """Bit-exactness against the eager on-device autograd chain (NVIDIA).
 
     The kernel rounds each intermediate (exp2, grad mul, constant mul) to
     the storage dtype, the same places ATen's two-kernel chain does, so the
-    comparison is exact rather than tolerance based.
+    comparison is exact rather than tolerance based. On other vendors the
+    libdevice ``exp2`` rounding differs from ATen's CUDA ``exp2f``, so the
+    assert drops to a tolerance-based close check instead of an equality.
     """
     torch.manual_seed(0)
     grad_output = torch.randn(shape, dtype=dtype, device=flag_gems.device)
@@ -62,7 +70,12 @@ def test_exp2_backward_bit_exact(shape, dtype):
     # so move both sides to the CPU explicitly: in ``--ref=cpu`` mode
     # ``utils.to_cpu`` only relocates ``res`` and would otherwise leave ``ref``
     # on the accelerator.
-    utils.gems_assert_equal(utils.to_reference(res_grad), utils.to_reference(ref_grad))
+    res_ref = utils.to_reference(res_grad)
+    ref_ref = utils.to_reference(ref_grad)
+    if _IS_NVIDIA:
+        utils.gems_assert_equal(res_ref, ref_ref)
+    else:
+        utils.gems_assert_close(res_ref, ref_ref, dtype)
 
 
 @pytest.mark.exp2_backward
