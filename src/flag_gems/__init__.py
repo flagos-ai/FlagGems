@@ -2930,7 +2930,15 @@ _FULL_CONFIG = (
         None,
         (SPARSE_DISPATCH_KEY, SPARSE_CSR_DISPATCH_KEY),
     ),
-    ("sparse_mask", sparse_mask, None, (SPARSE_DISPATCH_KEY,)),
+    (
+        "sparse_mask",
+        sparse_mask,
+        None,
+        (
+            SPARSE_DISPATCH_KEY,
+            ("Autograd" + backend_info.dispatch_key, torch.library.fallthrough_kernel),
+        ),
+    ),
     ("sparse_mask.out", sparse_mask_out, None, (SPARSE_DISPATCH_KEY,)),
     ("sparse_resize_", sparse_resize_, None, (SPARSE_DISPATCH_KEY,)),
     ("sparse_resize_and_clear_", sparse_resize_and_clear_, None, [SPARSE_DISPATCH_KEY]),
