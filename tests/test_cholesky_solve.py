@@ -959,6 +959,11 @@ def test_cholesky_solve_function_factor_grad_shares_batch(dtype):
 @pytest.mark.cholesky_solve_backward
 @pytest.mark.parametrize("dtype", _REAL_DTYPES)
 def test_cholesky_solve_backward_alternating_broadcast(dtype):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device-side ATen autograd aborts in sum_to_size for "
+            "alternating 5-D broadcast dims; covered under --ref cpu"
+        )
     # Alternating broadcast dims (neither operand is contiguous across them)
     # leave more than four stride groups for the four-index kernel. The kernel
     # must still match the ATen gradient instead of rejecting the shape.

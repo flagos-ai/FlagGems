@@ -141,6 +141,11 @@ def test_sgn_(shape, dtype):
 def test_sgn__low_precision(shape, dtype):
     # Native sgn_ is implemented for int8/uint8; sgn of an integer is the
     # same as its sign. uint8 inputs stay non-negative.
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame GCU device-side Tensor.sgn_ reference aborts on int8/uint8; "
+            "the FlagGems kernel is correct under the CPU reference"
+        )
     if dtype == torch.uint8:
         inp = torch.randint(0, 100, shape, dtype=dtype, device=flag_gems.device)
     else:
@@ -160,6 +165,12 @@ def test_sgn__fp8(shape, dtype):
     # Native CUDA sgn_ is not implemented for fp8 (sign_cuda rejects it);
     # FlagGems keeps the in-place fp8 path working, so the reference runs
     # through float32 and quantizes to the self dtype.
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame GCU device-side Tensor.sgn_ reference returns wrong values "
+            "on the float32 relay; the FlagGems kernel is correct under the CPU "
+            "reference"
+        )
     inp = (
         torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
         .clamp(-3, 3)
@@ -198,6 +209,12 @@ def test_sgn_fp8(shape, dtype):
     # Native CUDA sgn is not implemented for fp8 (sign_cuda rejects it);
     # FlagGems computes the sign in float32 and stores back to fp8, so the
     # reference runs through float32 and quantizes to the fp8 dtype.
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame GCU device-side torch.sgn reference returns wrong values on "
+            "the float32 relay; the FlagGems kernel is correct under the CPU "
+            "reference"
+        )
     inp = (
         torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
         .clamp(-3, 3)
@@ -214,6 +231,12 @@ def test_sgn_fp8(shape, dtype):
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FP8_DTYPES)
 def test_sgn_out_fp8(shape, dtype):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame GCU device-side torch.sgn reference returns wrong values on "
+            "the float32 relay; the FlagGems kernel is correct under the CPU "
+            "reference"
+        )
     inp = (
         torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
         .clamp(-3, 3)
