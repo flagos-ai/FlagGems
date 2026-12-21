@@ -25,9 +25,28 @@ from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 
 cos = tl_extra_shim.cos
 sin = tl_extra_shim.sin
-mul_rn = tl_extra_shim.mul_rn
-sub_rn = tl_extra_shim.sub_rn
-div_rn = tl_extra_shim.div_rn
+
+
+@triton.jit
+def _mul(a, b):
+    return a * b
+
+
+@triton.jit
+def _sub(a, b):
+    return a - b
+
+
+@triton.jit
+def _div(a, b):
+    return a / b
+
+
+# CANN and other libdevice implementations expose only a subset of the
+# explicit rounding intrinsics. Keep each available intrinsic independently.
+mul_rn = getattr(tl_extra_shim, "mul_rn", _mul)
+sub_rn = getattr(tl_extra_shim, "sub_rn", _sub)
+div_rn = getattr(tl_extra_shim, "div_rn", _div)
 
 
 def _run(kernel, grad, saved, out=None):
@@ -55,12 +74,13 @@ def _run(kernel, grad, saved, out=None):
         )
         n = target.numel()
         if n:
-            _pointwise_flat[triton.cdiv(n, 1024),](
+            block = 256 if saved.device.type == "npu" else 1024
+            _pointwise_flat[triton.cdiv(n, block),](
                 grad,
                 saved,
                 target,
                 n,
-                1024,
+                block,
                 enable_fp_fusion=False,
             )
         return target
