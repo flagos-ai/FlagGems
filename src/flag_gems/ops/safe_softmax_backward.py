@@ -46,7 +46,14 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as runtime_device
+
 logger = logging.getLogger(__name__)
+
+# Ascend's BiSheng compiler overflows the Unified Buffer when compiling the
+# strided non-inner reduction (e.g. grad along dim 0 of a (128, 256) tensor);
+# such reductions are transposed to the inner-most axis first (see below).
+_TRANSPOSE_NON_INNER = runtime_device.vendor_name == "ascend"
 
 
 @triton.jit
@@ -100,10 +107,28 @@ def safe_softmax_backward(grad_output, output, dim, input_dtype):
         inner *= shape[d]
     outer = output.numel() // (D * inner)
 
-    grad_input = torch.empty_like(output, dtype=output.dtype)
-
     if output.numel() == 0 or D == 0:
-        return grad_input
+        return torch.empty_like(output, dtype=output.dtype)
+
+    # On ascend the strided non-inner reduction overflows the Unified Buffer
+    # at compile time.  Gradient along ``dim`` is invariant under a transpose
+    # that moves ``dim`` last (grad of a transposed softmax along the moved
+    # axis, transposed back), so fold the case onto the contiguous inner-axis
+    # path: grad_input = transpose(bwd(grad.T, out.T, dim=-1)).
+    if _TRANSPOSE_NON_INNER and inner != 1:
+        perm = list(range(output.dim()))
+        perm[dim], perm[-1] = perm[-1], perm[dim]
+        inv_perm = [0] * output.dim()
+        for i, p in enumerate(perm):
+            inv_perm[p] = i
+        return safe_softmax_backward(
+            grad_output.permute(perm).contiguous(),
+            output.permute(perm).contiguous(),
+            output.dim() - 1,
+            input_dtype,
+        ).permute(inv_perm)
+
+    grad_input = torch.empty_like(output, dtype=output.dtype)
 
     BLOCK = triton.next_power_of_2(D)
     # Multi-row tiles only for 16-bit dtypes with narrow rows: one-row programs
