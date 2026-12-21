@@ -107,7 +107,10 @@ def test_asinh_backward_layouts(dtype, layout):
     elif layout == "expand":
         inp = base[:1, :].expand(7, -1)
     elif layout == "rank9":
-        inp = torch.randn((2,) * 9, device=base.device, dtype=dtype).transpose(0, 8)
+        # Ascend's native RNG accepts at most eight dimensions.
+        shape = (2,) * 9
+        inp = torch.randn(math.prod(shape), device=base.device, dtype=dtype)
+        inp = inp.view(shape).transpose(0, 8)
     else:
         # An NHWC allocation viewed as NCHW also works on devices that
         # reject explicit channels_last conversion.
@@ -116,7 +119,12 @@ def test_asinh_backward_layouts(dtype, layout):
         )
         assert inp.stride() == (105, 1, 21, 3)
     inp = inp.detach().requires_grad_(True)
-    grad = torch.randn((*inp.shape, 3), device=inp.device, dtype=dtype)[..., 1]
+    if layout == "rank9":
+        # Keep the same transposed input and noncontiguous grad view.
+        grad = torch.randn((inp.numel(), 3), device=inp.device, dtype=dtype)
+        grad = grad.view(*inp.shape, 3)[..., 1]
+    else:
+        grad = torch.randn((*inp.shape, 3), device=inp.device, dtype=dtype)[..., 1]
     check_backward(inp, grad)
 
 
