@@ -12,10 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import random
 import time
-
-import contextlib
 
 import pytest
 import torch
