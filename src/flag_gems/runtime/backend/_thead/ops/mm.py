@@ -27,6 +27,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.flagtune.inference.cost_model import NoLegalConfigError
 from flag_gems.ops.mm import mm as _generic_mm
 from flag_gems.ops.mm import mm_out as _generic_mm_out
 from flag_gems.ops.mv import mv as _generic_mv
@@ -34,6 +35,7 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 
 from .gemm_utils import (
+    _AIU_LOAD_B,
     _GEMV_PROGRAM_WIDTH,
     _GEMV_REDUCTION_TILE,
     _GEMV_ROW_VECTOR_MAX_WORK,
@@ -43,13 +45,13 @@ from .gemm_utils import (
     _LOAD_REGULAR,
     _PPU_DESCRIPTOR_CHUNK_N,
     _PPU_DESCRIPTOR_MAX_N,
+    _PPU_SMS,
     _PPU_ULTRA_WIDE_DIRECT_M_MAX,
     _SMALL_M_TILE,
     EXPAND_CONFIG_FILENAME,
     HAS_PPU_TLE,
     _aiu_load_mask,
     _configs_from_specs,
-    _is_deep_fixed_row,
     _is_low_output_parallelism,
     _output_overlaps_inputs,
     _ppu_bucket_strategy,
@@ -131,16 +133,14 @@ def _b_transposed_layout(b: torch.Tensor) -> bool:
     return _is_transposed_contiguous_2d(b)
 
 
-def _is_supported_ppu_b_layout(a: torch.Tensor, b: torch.Tensor) -> bool:
-    """Return whether B has a PPU-validated NN or NT storage layout.
+def _is_supported_ppu_b_layout(b: torch.Tensor) -> bool:
+    """Accept dense NN and NT layouts, including partial reduction tiles.
 
-    The transpose-stride path is compiler-correct for native 128-wide PPU K
-    tiles.  Keep other reduction tails on the generic stride-aware kernel.
-    Every shape in the target MM trace satisfies this alignment.
+    Per-operand alignment controls AIU candidate legality through
+    ``_aiu_load_mask``. The kernels handle M/N/K tails with tile-dependent
+    masks or descriptor boundary checks; K alignment is not a layout gate.
     """
-    return b.is_contiguous() or (
-        _is_transposed_contiguous_2d(b) and a.shape[1] % 128 == 0
-    )
+    return b.is_contiguous() or _is_transposed_contiguous_2d(b)
 
 
 def _ppu_mm_configs():
@@ -622,6 +622,10 @@ def _ppu_split_k_configs():
         (2, 128, 128, 32, 5, 4, _LOAD_BOTH_AIU, False),
         (8, 16, 64, 32, 5, 4, _LOAD_REGULAR, False),
         (2, 32, 128, 32, 5, 4, _LOAD_REGULAR, False),
+        # Interleaved pointer loads mask the last K tile independently of
+        # slice alignment. Keep these for deep NT reductions without AIU.
+        (4, 32, 128, 32, 4, 4, _LOAD_REGULAR, True),
+        (8, 64, 64, 32, 4, 4, _LOAD_REGULAR, True),
         (6, 64, 256, 32, 4, 4, _LOAD_B_AIU, True),
     )
     return _configs_from_specs(
@@ -663,29 +667,42 @@ def _flagtune_mm_dtype_identity(arguments):
         rhs = arguments.get("X")
     if lhs is None or rhs is None:
         raise ValueError("PPU MM FlagTune identity requires A and B/X tensors")
-    return lhs.dtype, rhs.dtype, lhs.dtype
+    output = arguments.get("C")
+    if output is None:
+        output = arguments.get("Y")
+    # Split-K partials share the original MM model identity; Workspace is an
+    # implementation detail and is identical for fused/unfused epilogues.
+    output_dtype = lhs.dtype if output is None else output.dtype
+    if arguments.get("FUSE_ADDMM", arguments.get("FUSE_BIAS", False)):
+        return lhs.dtype, rhs.dtype, arguments["Bias"].dtype, output_dtype
+    return lhs.dtype, rhs.dtype, output_dtype
 
 
 if HAS_PPU_TLE:
 
-    @libentry(cache_binding=True)
-    @libtuner(
-        configs=_ppu_gemv_configs(),
-        key=["FUSE_ADDMM", "READ_BIAS", "TRANSPOSED", "B_TRANSPOSED", "M", "K"],
-        strategy=["default", "default", "default", "default", "default", "default"],
-        policy="flagtune",
-        prune_configs_by={"early_config_prune": _prune_single_gemv_configs},
-        warmup=25,
-        rep=100,
-        # The packaged PPU model was trained with graph-replay candidate timing.
-        benchmark_mode="replay",
-        flagtune_op_name="mm",
-        flagtune_expand_op_name="gemv_ppu",
-        flagtune_op_id="flaggems/mm",
-        flagtune_variant="gemv_ppu",
-        flagtune_dtype_resolver=_flagtune_mm_dtype_identity,
-        flagtune_yaml_path=EXPAND_CONFIG_FILENAME,
-    )
+    @triton.jit
+    def _store_ppu_gemv_result(
+        result,
+        Y,
+        Bias,
+        alpha,
+        beta,
+        rows,
+        mask,
+        stride_ym,
+        stride_bias_m,
+        FUSE_ADDMM: tl.constexpr,
+        READ_BIAS: tl.constexpr,
+    ):
+        if FUSE_ADDMM:
+            result = alpha * result
+        if READ_BIAS:
+            bias = tl.load(Bias + rows * stride_bias_m, mask=mask, other=0.0).to(
+                tl.float32
+            )
+            result += beta * bias
+        tl.store(Y + rows * stride_ym, result.to(Y.dtype.element_ty), mask=mask)
+
     @triton.jit(do_not_specialize=["alpha", "beta"])
     def gemv_kernel_ppu(
         A,
@@ -708,44 +725,122 @@ if HAS_PPU_TLE:
         READ_BIAS: tl.constexpr,
         TRANSPOSED: tl.constexpr,
         B_TRANSPOSED: tl.constexpr,
+        MATRIX_COL_MAJOR: tl.constexpr = False,
+        SPLIT_K: tl.constexpr = 1,
     ):
         pid_m = tl.program_id(0)
-        rows = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
-        offs_m = rows[:, None]
-        offs_k = tl.arange(0, BLOCK_K)[None, :]
-        a_ptrs = A + offs_m * stride_am + offs_k * stride_ak
-        x_ptrs = X + offs_k * stride_xk
-        # Reduce each K tile immediately.  Keeping a [BLOCK_M, BLOCK_K]
-        # accumulator until the end needlessly retains every partial product
-        # in registers and is especially expensive for row-vector GEMV.
-        acc = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        if MATRIX_COL_MAJOR:
+            # Lay out the tile with contiguous output rows in its inner axis.
+            rows = pid_m.to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+            tiles = tl.cdiv(K, BLOCK_K)
+            if SPLIT_K > 1:
+                split = tl.program_id(1)
+                first_tile = split * tiles // SPLIT_K
+                last_tile = (split + 1) * tiles // SPLIT_K
+            else:
+                first_tile = 0
+                last_tile = tiles
+            acc = tl.zeros((BLOCK_K, BLOCK_M), tl.float32)
+            for tile in range(first_tile, last_tile):
+                cols = tile * BLOCK_K + tl.arange(0, BLOCK_K)
+                a = tl.load(
+                    A + cols[:, None].to(tl.int64) * stride_ak + rows[None, :],
+                    (cols[:, None] < K) & (rows[None, :] < M),
+                    0,
+                ).to(tl.float32)
+                x = tl.load(X + cols * stride_xk, cols < K, 0).to(tl.float32)
+                acc += a * x[:, None]
+            result = tl.sum(acc, axis=0)
+        else:
+            rows = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
+            offs_m = rows[:, None]
+            offs_k = tl.arange(0, BLOCK_K)[None, :]
+            a_ptrs = A + offs_m * stride_am + offs_k * stride_ak
+            x_ptrs = X + offs_k * stride_xk
+            # Reduce each row-major K tile before accumulating into registers.
+            acc = tl.zeros((BLOCK_M,), dtype=tl.float32)
+            for k_start in tl.range(0, K, BLOCK_K, num_stages=PIPE_STAGES):
+                mask = (offs_m < M) & (k_start + offs_k < K)
+                a = tl.load(a_ptrs, mask=mask, other=0.0).to(tl.float32)
+                x = tl.load(x_ptrs, mask=k_start + offs_k < K, other=0.0).to(tl.float32)
+                acc += tl.sum(a * x, axis=1)
+                a_ptrs += BLOCK_K * stride_ak
+                x_ptrs += BLOCK_K * stride_xk
+            result = acc
 
-        for k_start in tl.range(0, K, BLOCK_K, num_stages=PIPE_STAGES):
-            mask = (offs_m < M) & (k_start + offs_k < K)
-            a = tl.load(a_ptrs, mask=mask, other=0.0).to(tl.float32)
-            x = tl.load(
-                x_ptrs,
-                mask=k_start + offs_k < K,
-                other=0.0,
-            ).to(tl.float32)
-            acc += tl.sum(a * x, axis=1)
-            a_ptrs += BLOCK_K * stride_ak
-            x_ptrs += BLOCK_K * stride_xk
+        if MATRIX_COL_MAJOR and SPLIT_K > 1:
+            tl.store(Y + split * M + rows, result, rows < M)
+        else:
+            _store_ppu_gemv_result(
+                result,
+                Y,
+                Bias,
+                alpha,
+                beta,
+                rows,
+                rows < M,
+                stride_ym,
+                stride_bias_m,
+                FUSE_ADDMM,
+                READ_BIAS,
+            )
 
-        result = acc
-        if FUSE_ADDMM:
-            result = alpha * result
-        if READ_BIAS:
-            bias = tl.load(
-                Bias + rows * stride_bias_m,
-                mask=rows < M,
-                other=0.0,
-            ).to(tl.float32)
-            result += beta * bias
-        tl.store(
-            Y + rows * stride_ym,
-            result.to(Y.dtype.element_ty),
-            mask=rows < M,
+    # The column-major schedule picks its launch at the call site. The tuned
+    # launch retains the existing GEMV variant and its candidate configurations.
+    _fixed_gemv_kernel_ppu = libentry()(gemv_kernel_ppu)
+    gemv_kernel_ppu = libentry(cache_binding=True)(
+        libtuner(
+            configs=_ppu_gemv_configs(),
+            key=["FUSE_ADDMM", "READ_BIAS", "TRANSPOSED", "B_TRANSPOSED", "M", "K"],
+            strategy=["default", "default", "default", "default", "default", "default"],
+            policy="flagtune",
+            prune_configs_by={"early_config_prune": _prune_single_gemv_configs},
+            warmup=25,
+            rep=100,
+            # The packaged PPU model was trained with graph-replay candidate timing.
+            benchmark_mode="replay",
+            flagtune_op_name="mm",
+            flagtune_expand_op_name="gemv_ppu",
+            flagtune_op_id="flaggems/mm",
+            flagtune_variant="gemv_ppu",
+            flagtune_dtype_resolver=_flagtune_mm_dtype_identity,
+            flagtune_yaml_path=EXPAND_CONFIG_FILENAME,
+        )(gemv_kernel_ppu)
+    )
+
+    @libentry()
+    @triton.jit(do_not_specialize=["alpha", "beta"])
+    def gemv_split_k_reduce_kernel_ppu(
+        Partial,
+        Y,
+        Bias,
+        alpha,
+        beta,
+        M,
+        stride_ym,
+        stride_bias_m,
+        SPLIT_K: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        FUSE_ADDMM: tl.constexpr,
+        READ_BIAS: tl.constexpr,
+    ):
+        rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+        splits = tl.arange(0, SPLIT_K)
+        acc = tl.load(
+            Partial + splits[:, None] * M + rows[None, :], rows[None, :] < M, 0
+        )
+        _store_ppu_gemv_result(
+            tl.sum(acc, axis=0),
+            Y,
+            Bias,
+            alpha,
+            beta,
+            rows,
+            rows < M,
+            stride_ym,
+            stride_bias_m,
+            FUSE_ADDMM,
+            READ_BIAS,
         )
 
     @libentry(cache_binding=True)
@@ -1016,7 +1111,7 @@ if HAS_PPU_TLE:
             _ppu_reduction_bucket_strategy,
         ],
         policy="flagtune",
-        prune_configs_by={"early_config_prune": _prune_gemm_configs},
+        prune_configs_by={"early_config_prune": _prune_gemm_configs, "strict": True},
         # PPU's event benchmarker is noisy in the sub-30us regime.  Match the
         # production benchmark protocol so nearby configs are not ranked by
         # compiler/cache warmup effects.
@@ -1136,7 +1231,10 @@ if HAS_PPU_TLE:
             _ppu_reduction_bucket_strategy,
         ],
         policy="flagtune",
-        prune_configs_by={"early_config_prune": _prune_narrow_n_configs},
+        prune_configs_by={
+            "early_config_prune": _prune_narrow_n_configs,
+            "strict": True,
+        },
         warmup=5,
         rep=10,
         flagtune_op_name="mm",
@@ -1244,7 +1342,7 @@ if HAS_PPU_TLE:
             _ppu_reduction_bucket_strategy,
         ],
         policy="flagtune",
-        prune_configs_by={"early_config_prune": _prune_gemm_configs},
+        prune_configs_by={"early_config_prune": _prune_gemm_configs, "strict": True},
         warmup=5,
         rep=10,
         flagtune_op_name="mm",
@@ -1365,7 +1463,7 @@ if HAS_PPU_TLE:
             _ppu_reduction_bucket_strategy,
         ],
         policy="flagtune",
-        prune_configs_by={"early_config_prune": _prune_gemm_configs},
+        prune_configs_by={"early_config_prune": _prune_gemm_configs, "strict": True},
         warmup=5,
         rep=10,
         flagtune_op_name="mm",
@@ -1592,7 +1690,7 @@ if HAS_PPU_TLE:
             _ppu_reduction_bucket_strategy,
         ],
         policy="flagtune",
-        prune_configs_by={"early_config_prune": _prune_split_k_configs},
+        prune_configs_by={"early_config_prune": _prune_split_k_configs, "strict": True},
         warmup=5,
         rep=10,
         flagtune_op_name="mm",
@@ -1808,6 +1906,106 @@ def _ppu_device_context(tensor):
     return torch_device_fn.device(tensor.device)
 
 
+def _use_column_major_gemv(rows, k, stride_m, stride_k):
+    # Short reductions do not amortize the column-major launch geometry.
+    return rows > 1 and k >= 128 and stride_m == 1 and stride_k >= rows
+
+
+def _column_major_gemv_config(rows, k, lda):
+    aligned_columns = lda % 16 == 0
+    if triton.cdiv(rows, 64) >= 2 * _PPU_SMS:
+        return (64 if aligned_columns and k > 1024 else 32), 64, 1
+    # A single row per program avoids a second launch for light reductions.
+    if k <= 2048 and rows <= 8 * _PPU_SMS and rows * k <= 8 * _PPU_SMS * 1024:
+        return 1, 128, 1
+    if k <= 1024:
+        return (4 if rows <= 32 * _PPU_SMS else 32), 64, 1
+
+    # A narrower tile reduces wasted work on unaligned columns in small
+    # output grids. Larger grids benefit from more contiguous rows per tile.
+    block_m, block_k = (32, 64)
+    if not aligned_columns and rows <= 32 * _PPU_SMS:
+        block_m, block_k = (16, 128)
+    row_tiles = triton.cdiv(rows, block_m)
+    k_tiles = triton.cdiv(k, block_k)
+    target_splits = triton.next_power_of_2(triton.cdiv(8 * _PPU_SMS, row_tiles))
+    # Keep at least two K tiles per split on average and cap workspace fan-out.
+    max_splits = 1 << max(0, (k_tiles // 2).bit_length() - 1)
+    split_limit = 32 if row_tiles < _PPU_SMS // 4 else 16
+    return block_m, block_k, min(target_splits, max_splits, split_limit)
+
+
+def _launch_column_major_gemv(
+    matrix,
+    vector,
+    out,
+    rows,
+    k,
+    lda,
+    stride_x,
+    stride_out,
+    *,
+    bias=None,
+    alpha=1.0,
+    beta=0.0,
+    stride_bias=0,
+):
+    fuse_bias = bias is not None
+    bias = bias if fuse_bias else out
+    read_bias = fuse_bias and beta != 0
+    block_m, block_k, split = _column_major_gemv_config(rows, k, lda)
+    partial = (
+        torch.empty((split, rows), dtype=torch.float32, device=out.device)
+        if split > 1
+        else out
+    )
+    with _ppu_device_context(matrix):
+        _fixed_gemv_kernel_ppu[(triton.cdiv(rows, block_m), split)](
+            matrix,
+            vector,
+            partial,
+            bias,
+            alpha,
+            beta,
+            rows,
+            k,
+            1,
+            lda,
+            stride_x,
+            stride_out,
+            stride_bias,
+            BLOCK_M=block_m,
+            BLOCK_K=block_k,
+            PIPE_STAGES=1,
+            FUSE_ADDMM=fuse_bias,
+            READ_BIAS=read_bias,
+            TRANSPOSED=False,
+            B_TRANSPOSED=False,
+            MATRIX_COL_MAJOR=True,
+            SPLIT_K=split,
+            num_warps=4,
+        )
+        if split > 1:
+            # Pack split groups into the warp when there are at most eight rows.
+            reduce_block_m = 8 if rows <= 8 else 32
+            gemv_split_k_reduce_kernel_ppu[(triton.cdiv(rows, reduce_block_m),)](
+                partial,
+                out,
+                bias,
+                alpha,
+                beta,
+                rows,
+                stride_out,
+                stride_bias,
+                SPLIT_K=split,
+                BLOCK_M=reduce_block_m,
+                FUSE_ADDMM=fuse_bias,
+                READ_BIAS=read_bias,
+                num_warps=1,
+            )
+    return out
+
+
 def _can_use_ppu_gemm(
     a: torch.Tensor, b: torch.Tensor, out: torch.Tensor, *, output_dtype: torch.dtype
 ) -> bool:
@@ -1818,8 +2016,15 @@ def _can_use_ppu_gemm(
         and b.dtype == a.dtype
         and out.dtype == output_dtype
         and a.device == b.device == out.device
-        and a.is_contiguous()
-        and _is_supported_ppu_b_layout(a, b)
+        and (
+            a.is_contiguous()
+            or (
+                b.shape[1] == 1
+                and a.layout == torch.strided
+                and _use_column_major_gemv(*a.shape, *a.stride())
+            )
+        )
+        and _is_supported_ppu_b_layout(b)
         and out.is_contiguous()
     ):
         return False
@@ -1901,6 +2106,36 @@ def _run_ppu_gemv_mm(
         stride_bias_row = expanded_bias.stride(1)
         transposed = True
 
+    # A one-row GEMM can already use a fast tuned single launch. Use the
+    # two-tile column-major schedule when the output pitch is aligned and K
+    # is deep enough to amortize the split-K reduction launch.
+    if (
+        stride_matrix_row == 1
+        and (
+            not transposed
+            or (
+                2 * _GEMV_PROGRAM_WIDTH < rows <= 4 * _GEMV_PROGRAM_WIDTH
+                and stride_matrix_k % (2 * _GEMV_PROGRAM_WIDTH) == 0
+                and 4 * _GEMV_REDUCTION_TILE <= K < 6 * _GEMV_REDUCTION_TILE
+            )
+        )
+        and _use_column_major_gemv(rows, K, stride_matrix_row, stride_matrix_k)
+    ):
+        return _launch_column_major_gemv(
+            matrix,
+            vector,
+            output,
+            rows,
+            K,
+            stride_matrix_k,
+            stride_vector_k,
+            stride_out_row,
+            bias=expanded_bias if fuse_addmm else None,
+            alpha=alpha,
+            beta=beta,
+            stride_bias=stride_bias_row,
+        )
+
     grid = lambda META: (triton.cdiv(rows, META["BLOCK_M"]),)
     with _ppu_device_context(a):
         gemv_kernel_ppu[grid](
@@ -1969,8 +2204,7 @@ def _run_ppu_mm(
             ALIGNED_A_512X128=(allow_aligned_a and M % 512 == 0 and K % 128 == 0),
             ALIGNED_B_128X128=width % 128 == 0 and K % 128 == 0,
             EVEN_K=K % 128 == 0,
-            EVEN_M=M % 512 == 0
-            or (not fuse_addmm and _is_deep_fixed_row(M, width, K) and M % 32 == 0),
+            EVEN_M=M % 512 == 0,
             EVEN_N=width % 1024 == 0,
             FUSE_ADDMM=fuse_addmm,
             READ_BIAS=fuse_addmm and beta != 0,
@@ -1991,8 +2225,11 @@ def _run_ppu_mm(
     return out
 
 
-def _select_ppu_mm_route(M: int, N: int, K: int, *, b_transposed: bool) -> _PPUMMRoute:
+def _select_ppu_mm_route(
+    M: int, N: int, K: int, *, b_transposed: bool, b_aiu: bool
+) -> _PPUMMRoute:
     """Classify one legal MM shape without launching or touching a tensor."""
+    nt_b_aiu = b_transposed and b_aiu
     # A true column product is either exact GEMV or the narrow matrix-unit
     # family.  Singleton and very tall columns explicitly remain GEMV regimes;
     # their complete legal configuration space is selected by LibTuner.
@@ -2073,7 +2310,7 @@ def _select_ppu_mm_route(M: int, N: int, K: int, *, b_transposed: bool) -> _PPUM
     ):
         return _PPUMMRoute.NARROW_N
     if N == 384 and K == 7168 and M <= 64:
-        return _PPUMMRoute.MAIN if b_transposed else _PPUMMRoute.SPLIT_K
+        return _PPUMMRoute.MAIN if nt_b_aiu else _PPUMMRoute.SPLIT_K
     # Fuse a small number of output columns when the row count is larger than
     # the launch-bound multi-row bucket.  This avoids padding every column to
     # the narrow-N matrix tile while keeping all columns in one kernel launch.
@@ -2100,7 +2337,7 @@ def _select_ppu_mm_route(M: int, N: int, K: int, *, b_transposed: bool) -> _PPUM
     # keeps the descriptor within one bounded launch, so leave split-K to the
     # latency-sized wide-N regime.
     if M <= 32 and 1024 <= N <= 4096 and K >= 7 * _GEMV_REDUCTION_TILE:
-        return _PPUMMRoute.MAIN if b_transposed else _PPUMMRoute.SPLIT_K
+        return _PPUMMRoute.MAIN if nt_b_aiu else _PPUMMRoute.SPLIT_K
     # Small-M matrix tiles are preferable to scalar/masked families once a
     # deep output spans multiple columns. Check this before the multi-row
     # GEMV and low-output branches so M=1..16 does not inherit their launch
@@ -2147,7 +2384,7 @@ def _select_ppu_mm_route(M: int, N: int, K: int, *, b_transposed: bool) -> _PPUM
         # low-wave families improved from 79-86% on split-K to 112-115% on
         # the direct descriptor kernel. Preserve split-K for very narrow N,
         # where output parallelism rather than B loading remains the limit.
-        if b_transposed and N > 64:
+        if nt_b_aiu and N > 64:
             return _PPUMMRoute.MAIN
         return _PPUMMRoute.SPLIT_K
     if N <= 64:
@@ -2164,7 +2401,7 @@ def _select_ppu_mm_route(M: int, N: int, K: int, *, b_transposed: bool) -> _PPUM
         # which originally justified a workspace split in this bucket; the
         # extra reduction launch is now pure overhead (and was 27% slower on
         # the lowest M=1032,N=384,K=7168 member).
-        if b_transposed:
+        if nt_b_aiu:
             return _PPUMMRoute.MAIN
         return _PPUMMRoute.SPLIT_K
     # Once the physical BM64 row grid is already many waves, split-K's
@@ -2483,10 +2720,11 @@ def _select_ppu_gemm_route(
     K: int,
     *,
     b_transposed: bool,
+    b_aiu: bool,
     fuse_bias: bool,
     fp32_output: bool,
 ) -> _PPUMMRoute:
-    route = _select_ppu_mm_route(M, N, K, b_transposed=b_transposed)
+    route = _select_ppu_mm_route(M, N, K, b_transposed=b_transposed, b_aiu=b_aiu)
     # Bias fusion or an FP32 output changes the wide NT crossover: a physical
     # BM16 tile avoids carrying mostly masked BM64 rows through the epilogue.
     # The original BF16/FP16 MM route remains unchanged.
@@ -2527,16 +2765,51 @@ def _dispatch_ppu_gemm(
         return None
     M, K = a.shape
     N = b.shape[1]
+    if N == 1 and not a.is_contiguous():
+        return _run_ppu_gemv_mm(a, b, out, bias=bias, alpha=alpha, beta=beta)
     b_transposed = _b_transposed_layout(b)
+    aiu_load_mask = _aiu_load_mask(a, b) if b_transposed else 0
+    if (
+        output_dtype == torch.float32
+        and a.dtype == torch.float16
+        and bias is None
+        and b_transposed
+        and aiu_load_mask == 0
+        and 1 < M <= _SMALL_M_TILE
+        and 128 <= N <= 512
+        and K >= 2 * _GEMV_REDUCTION_TILE
+    ):
+        # Without AIU loads, a few small-M output tiles serialize a long
+        # reduction. Interleaved regular loads distribute its K tiles across
+        # more programs and can mask an uneven final tile.
+        try:
+            return _run_split_k_mm(a, b, out)
+        except NoLegalConfigError:
+            return None
     route = _select_ppu_gemm_route(
         M,
         N,
         K,
         b_transposed=b_transposed,
+        b_aiu=bool(aiu_load_mask & _AIU_LOAD_B),
         fuse_bias=bias is not None,
         fp32_output=out.dtype == torch.float32,
     )
-    return _PPU_MM_RUNNERS[route](a, b, out, bias=bias, alpha=alpha, beta=beta)
+    try:
+        return _PPU_MM_RUNNERS[route](a, b, out, bias=bias, alpha=alpha, beta=beta)
+    except NoLegalConfigError:
+        # Odd K can rule out every split, while a single masked GEMM still works.
+        if route is _PPUMMRoute.MAIN:
+            return None
+        fallback = (
+            _run_ppu_narrow_n_mm
+            if route is _PPUMMRoute.SPLIT_K and N <= 64 and M > _SMALL_M_TILE
+            else _run_ppu_mm
+        )
+        try:
+            return fallback(a, b, out, bias=bias, alpha=alpha, beta=beta)
+        except NoLegalConfigError:
+            return None
 
 
 def _dispatch_ppu_mm(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor):
@@ -2575,7 +2848,13 @@ def _can_use_ppu_gemv(inp: torch.Tensor, vec: torch.Tensor) -> bool:
         and inp.dtype in (torch.float16, torch.bfloat16)
         and vec.dtype == inp.dtype
         and inp.device == vec.device
-        and inp.is_contiguous()
+        and (
+            inp.is_contiguous()
+            or (
+                inp.layout == torch.strided
+                and _use_column_major_gemv(*inp.shape, *inp.stride())
+            )
+        )
         and vec.is_contiguous()
         and inp.shape[0] > 0
         and inp.shape[1] > 0
@@ -2589,8 +2868,12 @@ def _mv(inp: torch.Tensor, vec: torch.Tensor) -> torch.Tensor:
 
     M, K = inp.shape
     out = torch.empty((M,), device=inp.device, dtype=inp.dtype)
+    stride_m, stride_k = inp.stride()
+    if stride_m == 1 and _use_column_major_gemv(M, K, stride_m, stride_k):
+        return _launch_column_major_gemv(inp, vec, out, M, K, stride_k, 1, 1)
+
     grid = lambda META: (triton.cdiv(M, META["BLOCK_M"]),)
-    with torch_device_fn.device(inp.device):
+    with _ppu_device_context(inp):
         gemv_kernel_ppu[grid](
             inp,
             vec,
@@ -2600,8 +2883,8 @@ def _mv(inp: torch.Tensor, vec: torch.Tensor) -> torch.Tensor:
             0.0,
             M,
             K,
-            inp.stride(0),
-            inp.stride(1),
+            stride_m,
+            stride_k,
             vec.stride(0),
             out.stride(0),
             out.stride(0),
