@@ -354,9 +354,13 @@ def evenly_distribute_fill_kernel(
     offsets = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < n_elements
     result = tl.load(result_ptr)
-    nan_result = result != result
+    result_cmp = result.to(tl.float32) if result.dtype == tl.bfloat16 else result
+    nan_result = result_cmp != result_cmp
     values = tl.load(inp_ptr + offsets, mask=mask, other=0.0)
-    match = ((values == result) | ((values != values) & nan_result)) & mask
+    values_cmp = values.to(tl.float32) if values.dtype == tl.bfloat16 else values
+    match = (
+        (values_cmp == result_cmp) | ((values_cmp != values_cmp) & nan_result)
+    ) & mask
     scaled = _even_share(tl.load(grad_ptr), tl.load(count_ptr), out_ptr)
     tl.store(
         out_ptr + offsets,
@@ -451,11 +455,15 @@ def evenly_distribute_scale_kernel(
         tl.store(out_ptr + target, scaled.to(out_ptr.dtype.element_ty))
     elif local > 1:
         result = tl.load(result_ptr)
-        nan_result = result != result
+        result_cmp = result.to(tl.float32) if result.dtype == tl.bfloat16 else result
+        nan_result = result_cmp != result_cmp
         offsets = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
         mask = offsets < n_elements
         values = tl.load(inp_ptr + offsets, mask=mask, other=0.0)
-        match = ((values == result) | ((values != values) & nan_result)) & mask
+        values_cmp = values.to(tl.float32) if values.dtype == tl.bfloat16 else values
+        match = (
+            (values_cmp == result_cmp) | ((values_cmp != values_cmp) & nan_result)
+        ) & mask
         tl.store(
             out_ptr + offsets,
             tl.where(match, scaled, tl.zeros_like(scaled)).to(out_ptr.dtype.element_ty),
