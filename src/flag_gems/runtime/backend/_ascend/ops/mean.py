@@ -20,9 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
-from flag_gems.ops.mean import (
-    _mean_dtype,
-)
+from flag_gems.ops.mean import _mean_dtype
 from flag_gems.ops.mean import mean as _generic_mean
 from flag_gems.ops.mean import mean_dim as _generic_mean_dim
 from flag_gems.runtime import torch_device_fn
