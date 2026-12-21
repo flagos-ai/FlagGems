@@ -232,6 +232,84 @@ def test_sparse_mask_backward(shape, dtype):
 
 
 @pytest.mark.sparse_mask
+def test_sparse_mask_backward_subset_grad():
+    shape = (8,)
+    dtype = torch.float32
+    mask = torch.sparse_coo_tensor(
+        torch.tensor([[0, 2, 5]], dtype=torch.int64, device=flag_gems.device),
+        torch.ones(3, dtype=torch.bool, device=flag_gems.device),
+        shape,
+        is_coalesced=True,
+    )
+    # Upstream gradient stores only a strict subset of the mask coordinates.
+    grad_out = torch.sparse_coo_tensor(
+        torch.tensor([[2]], dtype=torch.int64, device=flag_gems.device),
+        torch.tensor([7.0], dtype=dtype, device=flag_gems.device),
+        shape,
+        is_coalesced=True,
+    )
+    inp = tu.make_input(dtype, shape, ["-1", "1"]).requires_grad_()
+
+    ref_inp = _ref(inp)
+    ref_mask = _ref(mask)
+    ref_grad_out = _ref(grad_out)
+    ref_out = torch.ops.aten.sparse_mask(ref_inp, ref_mask)
+    ref_in_grad = torch.autograd.grad(ref_out, ref_inp, grad_outputs=ref_grad_out)[0]
+
+    res_out = flag_gems.sparse_mask(inp, mask)
+    _assert_masked(res_out, ref_out)
+    assert res_out.requires_grad
+    res_in_grad = torch.autograd.grad(res_out, inp, grad_outputs=grad_out)[0]
+    tu.assert_result_close(res_in_grad, ref_in_grad)
+
+
+@pytest.mark.sparse_mask
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin override implements sparse-COO self autograd",
+)
+def test_sparse_mask_backward_subset_grad_sparse_self():
+    shape = (8,)
+    dtype = torch.float32
+    mask = torch.sparse_coo_tensor(
+        torch.tensor([[0, 2, 5]], dtype=torch.int64, device=flag_gems.device),
+        torch.ones(3, dtype=torch.bool, device=flag_gems.device),
+        shape,
+        is_coalesced=True,
+    )
+    # Upstream gradient stores only a strict subset of the mask coordinates.
+    grad_out = torch.sparse_coo_tensor(
+        torch.tensor([[2]], dtype=torch.int64, device=flag_gems.device),
+        torch.tensor([7.0], dtype=dtype, device=flag_gems.device),
+        shape,
+        is_coalesced=True,
+    )
+    inp = torch.sparse_coo_tensor(
+        torch.tensor([[0, 1, 2, 5]], dtype=torch.int64, device=flag_gems.device),
+        torch.tensor([10.0, 20.0, 30.0, 50.0], dtype=dtype, device=flag_gems.device),
+        shape,
+        is_coalesced=True,
+    ).requires_grad_(True)
+
+    ref_inp = _ref(inp)
+    ref_mask = _ref(mask)
+    ref_grad_out = _ref(grad_out)
+    ref_out = torch.ops.aten.sparse_mask(ref_inp, ref_mask)
+    ref_in_grad = torch.autograd.grad(ref_out, ref_inp, grad_outputs=ref_grad_out)[0]
+
+    res_out = flag_gems.sparse_mask(inp, mask)
+    _assert_masked(res_out, ref_out)
+    assert res_out.requires_grad
+    res_in_grad = torch.autograd.grad(res_out, inp, grad_outputs=grad_out)[0]
+    assert res_in_grad.layout == torch.sparse_coo
+    assert res_in_grad.shape == ref_in_grad.shape
+    assert res_in_grad.device.type == torch.device(flag_gems.device).type
+    res_dense = res_in_grad.cpu().coalesce().to_dense()
+    ref_dense = ref_in_grad.cpu().coalesce().to_dense()
+    tu.assert_result_close(res_dense, ref_dense)
+
+
+@pytest.mark.sparse_mask
 def test_sparse_mask_shape_mismatch():
     self_t = tu.make_input(torch.float32, (4, 5), ["-1", "1"])
     mask = _make_mask((4, 6))

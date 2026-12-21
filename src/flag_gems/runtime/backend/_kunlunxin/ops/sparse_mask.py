@@ -472,45 +472,60 @@ class _SparseMaskDense(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad):
-        (indices,) = ctx.saved_tensors
-        grad_values = _grad_values(grad)
+        grad_indices, grad_values, grad_coalesced = _grad_coo(grad)
+        grad_values = grad_values.contiguous()
         grad_self = torch.zeros(
             ctx.sizes, dtype=ctx.kernel_dtype, device=grad_values.device
         )
-        nnz = int(indices.shape[1])
+        nnz = int(grad_indices.shape[1])
         if nnz > 0 and grad_values.numel() > 0:
-            grad_values = grad_values.contiguous()
+            linear = _linear_strides(ctx.sizes)
             if ctx.dense_dim == 0:
                 _scatter_1d(
-                    indices,
+                    grad_indices,
                     grad_values.reshape(-1),
                     grad_self,
                     nnz,
-                    _linear_strides(ctx.sizes)[: ctx.sparse_dim],
-                    acc=not bool(grad.is_coalesced()),
+                    linear[: ctx.sparse_dim],
+                    acc=not grad_coalesced,
                 )
             else:
                 D = _prod(ctx.dense_sizes)
                 _scatter_nd(
-                    indices,
+                    grad_indices,
                     grad_values,
                     grad_self,
                     nnz,
-                    _linear_strides(ctx.sizes)[: ctx.sparse_dim],
-                    _linear_strides(ctx.sizes)[ctx.sparse_dim :],
+                    linear[: ctx.sparse_dim],
+                    linear[ctx.sparse_dim :],
                     ctx.dense_sizes,
                     D,
-                    acc=not bool(grad.is_coalesced()),
+                    acc=not grad_coalesced,
                 )
         return grad_self, None, None, None, None, None, None
 
 
-def _grad_values(grad):
-    if grad.layout == torch.sparse_coo:
-        if not grad.is_coalesced():
-            grad = grad.coalesce()
-        return grad._values()
-    return grad
+def _grad_coo(grad):
+    """Return ``(indices, values, coalesced)`` for a COO gradient.
+
+    The incoming gradient may store only a strict subset of the mask
+    coordinates (or store them in another order).  Scattering by its own
+    coordinates, not by the mask's coordinates/count, keeps the gradient
+    aligned with the forward gather.
+    """
+    if grad.layout != torch.sparse_coo:
+        raise RuntimeError(
+            "sparse_mask backward expects a sparse COO gradient, got "
+            f"layout {grad.layout}"
+        )
+    indices = grad._indices()
+    if indices.dim() != 2:
+        indices = indices.reshape(grad.sparse_dim(), -1)
+    return (
+        _contiguous_index(indices),
+        grad._values(),
+        bool(grad.is_coalesced()),
+    )
 
 
 class _SparseMaskSparse(torch.autograd.Function):
@@ -562,37 +577,37 @@ class _SparseMaskSparse(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad):
-        self_indices, mask_indices = ctx.saved_tensors
-        grad_values = _grad_values(grad)
-        nnz_m = int(mask_indices.shape[1])
+        self_indices, _mask_indices = ctx.saved_tensors
+        grad_indices, grad_values, grad_coalesced = _grad_coo(grad)
+        grad_values = grad_values.contiguous()
         nnz_s = int(self_indices.shape[1])
         grad_dense = torch.zeros(
             ctx.self_shape, dtype=grad_values.dtype, device=grad_values.device
         )
         D = _prod(ctx.mask_dense_sizes)
         linear = _linear_strides(ctx.self_shape)
-        if nnz_m > 0:
-            grad_values = grad_values.contiguous()
+        nnz = int(grad_indices.shape[1])
+        if nnz > 0 and grad_values.numel() > 0:
             if D == 1:
                 _scatter_1d(
-                    mask_indices,
+                    grad_indices,
                     grad_values.reshape(-1),
                     grad_dense,
-                    nnz_m,
+                    nnz,
                     linear[: ctx.mask_sparse_dim],
-                    acc=not bool(grad.is_coalesced()),
+                    acc=not grad_coalesced,
                 )
             else:
                 _scatter_nd(
-                    mask_indices,
+                    grad_indices,
                     grad_values,
                     grad_dense,
-                    nnz_m,
+                    nnz,
                     linear[: ctx.mask_sparse_dim],
                     linear[ctx.mask_sparse_dim :],
                     ctx.mask_dense_sizes,
                     D,
-                    acc=not bool(grad.is_coalesced()),
+                    acc=not grad_coalesced,
                 )
         out = torch.zeros(
             (nnz_s,) + tuple(ctx.self_shape[ctx.self_sparse_dim :]),
