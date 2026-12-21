@@ -224,8 +224,16 @@ def scan_then_fan(inp, out, A, B, C, dtype):
 
 
 def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
-    assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
-    dim = dim % inp.ndim
+    if inp.ndim == 0:
+        if dim not in (0, -1):
+            raise IndexError(
+                "Dimension out of range (expected to be in range of [-1, 0], "
+                f"but got {dim})"
+            )
+        dim = 0
+    else:
+        assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
+        dim = dim % inp.ndim
     inp = inp.contiguous()
     if dtype is None:
         dtype = inp.dtype
@@ -233,6 +241,11 @@ def cumsum_wrapper(inp, dim=1, dtype=None, out=None):
             dtype = torch.int64
     if out is None:
         out = torch.empty_like(inp, dtype=dtype)
+
+    if inp.ndim == 0:
+        # A 0-D scan has a single element: the result is the value cast to dtype.
+        out.copy_(inp)
+        return out
 
     if inp.numel() == 0:
         return out
