@@ -31,6 +31,14 @@ def test_reciprocal():
     bench.run()
 
 
+@pytest.mark.skip_native(
+    vendors=["enflame"],
+    reason=(
+        "aten::neg of a complex tensor aborts the process on this device "
+        "(tests/test_detach_copy.py); the native reciprocal was not tried there "
+        "and is left out of the timing"
+    ),
+)
 @pytest.mark.reciprocal
 @pytest.mark.skipif(
     not flag_gems.runtime.device.support_complex,
