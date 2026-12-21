@@ -228,7 +228,14 @@ def _coo_payload(size, sparse_dim, dtype, device, nnz, seed):
 
 def _native_backward(sparse_dim, dense_dim, size, indices, values, dtype, grad):
     """ATen reference: run the same constructor and take the values gradient."""
-    if flag_gems.vendor_name == "kunlunxin" and grad.layout == torch.sparse_coo:
+    if flag_gems.vendor_name == "ascend":
+        # Ascend's NPU backward for this constructor routes through sparse_mask
+        # and fails with unsupported aten::mul.out; build an independent CPU
+        # graph with the same payload and upstream gradient values.
+        ref_values = values.detach().cpu().requires_grad_(True)
+        ref_indices = indices.cpu()
+        ref_grad_output = grad.cpu()
+    elif flag_gems.vendor_name == "kunlunxin" and grad.layout == torch.sparse_coo:
         # Native sparse COO backward of a sparse upstream gradient goes through
         # sparse_mask, which has no KLX device kernel; build an independent CPU
         # graph with the same payload and upstream gradient values.
@@ -437,18 +444,27 @@ def test_sparse_coo_tensor_with_dims_and_tensors_backward_matches_aten(dtype):
     values = torch.randn(4, dtype=dtype, device=flag_gems.device)
     grad = torch.randn(3, 3, dtype=dtype, device=flag_gems.device)
 
-    ref_values = values.clone().requires_grad_(True)
+    if flag_gems.vendor_name == "ascend":
+        # Ascend's NPU ATen backward hits unsupported aten::mul.out; use an
+        # independent CPU graph with identical payload and gradient values.
+        ref_values = values.cpu().clone().requires_grad_(True)
+        ref_indices = indices.cpu()
+        ref_grad_output = grad.cpu()
+    else:
+        ref_values = values.clone().requires_grad_(True)
+        ref_indices = indices
+        ref_grad_output = grad
     ref_out = torch.ops.aten._sparse_coo_tensor_with_dims_and_tensors(
         2,
         0,
         [3, 3],
-        indices,
+        ref_indices,
         ref_values,
         dtype=dtype,
         layout=torch.sparse_coo,
-        device=flag_gems.device,
+        device=ref_indices.device,
     )
-    (ref_grad,) = torch.autograd.grad(ref_out, ref_values, grad)
+    (ref_grad,) = torch.autograd.grad(ref_out, ref_values, ref_grad_output)
 
     cand_values = values.clone().requires_grad_(True)
     cand_out = flag_gems.sparse_coo_tensor_with_dims_and_tensors(
@@ -464,13 +480,13 @@ def test_sparse_coo_tensor_with_dims_and_tensors_backward_matches_aten(dtype):
 
 @pytest.mark.sparse_coo_tensor_with_dims_and_tensors_backward
 @pytest.mark.skipif(
-    flag_gems.vendor_name in ("enflame", "kunlunxin"),
+    flag_gems.vendor_name in ("enflame", "ascend", "kunlunxin"),
     reason=(
         "torch.profiler does not expose the Triton kernel name on this "
         "backend: enflame reports GCU kernel launches as "
-        "topsModuleLaunchKernelEx, and kunlunxin records no device-side "
-        "events at all, so the fused-gather attribution assertion cannot be "
-        "satisfied"
+        "topsModuleLaunchKernelEx, ascend cannot measure NPU kernel launches "
+        "with the CUDA profiler, and kunlunxin records no device-side events "
+        "at all, so the fused-gather attribution assertion cannot be satisfied"
     ),
 )
 def test_sparse_coo_tensor_with_dims_and_tensors_backward_kernel_attribution():
