@@ -138,7 +138,7 @@ def test_vjp(op, dtype, variant, strided):
 def gems_forward(inputs, p):
     x = inputs[0]
     _ = p["op"]
-    return getattr(flag_gems, "scatter_add")(x, p["dim"], p["index"], inputs[1])
+    return getattr(flag_gems.ops, "scatter_add")(x, p["dim"], p["index"], inputs[1])
 
 
 class NoNativeCompute(TorchDispatchMode):
@@ -198,6 +198,7 @@ def test_registered_forward_backward(op):
             with NoNativeCompute():
                 got = torch.autograd.grad(actual, xs, grad)
         else:
+            utils.gems_assert_close(actual, utils.to_reference(expected), actual.dtype)
             assert type(actual.grad_fn) is type(expected.grad_fn)
             got = torch.autograd.grad(actual, xs, grad)
     for a, b in zip(got, want):
@@ -374,7 +375,7 @@ def test_scatter_add_saves_index_only(dtype):
         return tensor
 
     with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
-        y = flag_gems.scatter_add(x, 1, index, src)
+        y = flag_gems.ops.scatter_add(x, 1, index, src)
     assert len(saved) == 1 and saved[0] is index
     with torch.no_grad():
         x.add_(3)
@@ -443,7 +444,7 @@ def test_scalar_scatter_vjp(op, dtype, dim, registered, ranks, pair):
         ) as lib:
             if lib is not None:
                 flag_gems.only_enable(lib=lib, include=["scatter_add"])
-            actual = getattr(torch if registered else flag_gems, "scatter_add")(
+            actual = getattr(torch if registered else flag_gems.ops, "scatter_add")(
                 x, dim, index, src, **extra
             )
             utils.gems_assert_close(
@@ -457,7 +458,11 @@ def test_scalar_scatter_vjp(op, dtype, dim, registered, ranks, pair):
                 utils.gems_assert_close(
                     actual, utils.to_reference(expected), actual.dtype
                 )
-            with NoNativeCompute():
+            with (
+                NoNativeCompute()
+                if not registered or flag_gems.scatter_add is flag_gems.ops.scatter_add
+                else nullcontext()
+            ):
                 got = torch.autograd.grad(actual, [x, src], grad)
         for a, b, c in zip(got, want, got_direct):
             utils.gems_assert_close(
@@ -563,7 +568,8 @@ def test_prepared_plan_rechecks_index_stride(dtype):
     x = torch.randn((3, 3), device=flag_gems.device, dtype=dtype)
     src = torch.randn_like(x)
     index = torch.tensor([[0, 1, 2], [2, 0, 1], [1, 2, 0]], device=x.device)
-    plan = module.prepare_index((x, src), {"dim": 1, "index": index}, [index])
+    params = {"dim": 1, "index": index, "need_src": True, "matching_shape": True}
+    plan = module.prepare_index((x, src), params, {id(index): 0})
     grad = torch.randn_like(x)
     first = plan([index], grad)
     utils.gems_assert_equal(first[1], utils.to_reference(torch.gather(grad, 1, index)))
@@ -577,7 +583,7 @@ def test_frozen_larger_source():
     x = torch.randn(2, 3, device=flag_gems.device, requires_grad=True)
     src = torch.randn_like(x)
     index = torch.tensor([[0], [2]], device=x.device)
-    y = flag_gems.scatter_add(x, 1, index, src)
+    y = flag_gems.ops.scatter_add(x, 1, index, src)
     ref = torch.scatter_add(x, 1, index, src)
     grad = torch.randn_like(x)
     utils.gems_assert_equal(
