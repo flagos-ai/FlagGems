@@ -111,3 +111,31 @@ def test_cummaxmin_backward(shape, dtype, reduce_op):
     res_out = flag_gems.cummaxmin_backward(grad, inp, indices, dim)
 
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=shape[dim])
+
+
+@pytest.mark.cummax
+@pytest.mark.parametrize("shape,dim", [((0,), 0), ((2, 0), 1)])
+def test_cummax_empty_scan_axis(shape, dim):
+    """Empty scan axes return empty results instead of dividing by a zero length."""
+    inp = torch.empty(shape, dtype=torch.float32, device=flag_gems.device)
+    ref_out = torch.cummax(inp, dim=dim)
+
+    res_values, res_indices = flag_gems.cummax(inp, dim=dim)
+
+    assert res_values.shape == ref_out.values.shape
+    assert res_values.dtype == ref_out.values.dtype
+    assert res_indices.shape == ref_out.indices.shape
+    assert res_indices.dtype == ref_out.indices.dtype
+
+
+@pytest.mark.cummax
+def test_cummax_bool_values_keep_bool_dtype():
+    """torch.cummax keeps bool values for a bool input."""
+    inp = torch.tensor([True, False, True, True, False], device=flag_gems.device)
+    ref_out = torch.cummax(inp, dim=0)
+
+    res_values, res_indices = flag_gems.cummax(inp, dim=0)
+
+    assert res_values.dtype == torch.bool
+    utils.gems_assert_equal(res_values, ref_out.values)
+    utils.gems_assert_equal(res_indices, ref_out.indices)

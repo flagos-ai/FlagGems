@@ -94,3 +94,41 @@ def test_cummin_with_nan(shape, dtype, nan_ratio):
         res_out[0], ref_out.values, dtype, reduce_dim=shape[dim], equal_nan=True
     )
     utils.gems_assert_equal(res_out[1], ref_out.indices)
+
+
+@pytest.mark.cummin
+@pytest.mark.parametrize("shape,dim", [((0,), 0), ((2, 0), 1)])
+def test_cummin_empty_scan_axis(shape, dim):
+    """Empty scan axes return empty results instead of dividing by a zero length."""
+    inp = torch.empty(shape, dtype=torch.float32, device=flag_gems.device)
+    ref_out = torch.cummin(inp, dim=dim)
+
+    if flag_gems.vendor_name == "kunlunxin":
+        from flag_gems.runtime.backend._kunlunxin import ops as kl_ops
+
+        res_out = kl_ops.cummin(inp, dim=dim)
+    else:
+        res_out = flag_gems.cummin(inp, dim=dim)
+
+    assert res_out[0].shape == ref_out.values.shape
+    assert res_out[0].dtype == ref_out.values.dtype
+    assert res_out[1].shape == ref_out.indices.shape
+    assert res_out[1].dtype == ref_out.indices.dtype
+
+
+@pytest.mark.cummin
+def test_cummin_bool_values_keep_bool_dtype():
+    """torch.cummin keeps bool values for a bool input."""
+    inp = torch.tensor([True, False, True, True, False], device=flag_gems.device)
+    ref_out = torch.cummin(inp, dim=0)
+
+    if flag_gems.vendor_name == "kunlunxin":
+        from flag_gems.runtime.backend._kunlunxin import ops as kl_ops
+
+        res_out = kl_ops.cummin(inp, dim=0)
+    else:
+        res_out = flag_gems.cummin(inp, dim=0)
+
+    assert res_out[0].dtype == torch.bool
+    utils.gems_assert_equal(res_out[0], ref_out.values)
+    utils.gems_assert_equal(res_out[1], ref_out.indices)
