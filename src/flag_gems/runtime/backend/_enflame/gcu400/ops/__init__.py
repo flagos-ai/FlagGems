@@ -438,6 +438,7 @@ from .min import min, min_dim
 from .minimum import minimum
 from .minimum_backward import minimum_backward
 from .mm import mm, mm_out, router_gemm
+from .mm import mm_backward
 from .mm_w8a8_fp8 import mm_w8a8_fp8, mm_w8a8_fp8_out  # noqa: F401
 from .mm_w8a8_int8 import mm_w8a8_int8, mm_w8a8_int8_out  # noqa: F401
 from .mse_loss import mse_loss
@@ -3060,6 +3061,7 @@ __all__ = [
     "mkldnn_reorder_conv2d_weight_out",
     "mkldnn_rnn_layer",
     "mm",
+    "mm_backward",
     "mm_out",
     "mm_w8a8_fp8",
     "mm_w8a8_fp8_out",
