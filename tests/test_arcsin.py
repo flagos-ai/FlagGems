@@ -340,14 +340,8 @@ def test_arcsin_range_fp8(shape, dtype, range_name):
     # float32 upcast of the fp8 input, compared at fp8 resolution.
     inp = _arcsin_range_input(shape, dtype, range_name)
     res_out = flag_gems.arcsin(inp)
-    ref_out = torch.arcsin(inp.float()).to(dtype)
-    torch.testing.assert_close(
-        res_out.float(),
-        ref_out.float(),
-        rtol=torch.finfo(dtype).eps,
-        atol=1e-4,
-        equal_nan=True,
-    )
+    ref_out = torch.arcsin(utils.to_reference(inp.float())).to(dtype)
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
 
 @pytest.mark.arcsin

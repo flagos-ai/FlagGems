@@ -355,14 +355,8 @@ def test_fmod_tensor_range_fp8(shape, dtype, value_range):
     other_f = other.float()
 
     res_out = flag_gems.fmod_tensor(inp, other)
-    ref_out = torch.fmod(snapshot, other_f).to(dtype)
-    torch.testing.assert_close(
-        res_out.float(),
-        ref_out.float(),
-        rtol=torch.finfo(dtype).eps,
-        atol=1e-4,
-        equal_nan=True,
-    )
+    ref_out = utils.ref_fmod(snapshot, other_f).to(dtype)
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
 
 @pytest.mark.fmod_tensor

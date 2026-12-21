@@ -67,8 +67,11 @@ def test_arccosh_out(shape, dtype):
 def test_arccosh_byte_promote(shape, dtype):
     # ATen promotes integer inputs to float32 (INT_TO_FLOAT); arccosh's domain
     # is [1, inf), so shift byte values into the valid range first.
-    inp = utils.randint_in_range(shape, dtype).to(flag_gems.device)
-    inp = (inp % 8 + 1).to(dtype)  # values 1..8 keep log() finite
+    if flag_gems.vendor_name == "ascend":
+        inp = (utils.randint_in_range(shape, dtype) % 8 + 1).to(flag_gems.device)
+    else:
+        inp = utils.randint_in_range(shape, dtype).to(flag_gems.device)
+        inp = (inp % 8 + 1).to(dtype)  # values 1..8 keep log() finite
     ref_inp = utils.to_reference(inp, True)
 
     ref_out = torch.arccosh(ref_inp)
@@ -152,14 +155,8 @@ def test_arccosh_range_fp8(shape, dtype, value_range):
     _, low, high = value_range
     inp = _make_arccosh_input(dtype, shape, low, high)
     res_out = flag_gems.arccosh(inp)
-    ref_out = torch.arccosh(inp.float()).to(dtype)
-    torch.testing.assert_close(
-        res_out.float(),
-        ref_out.float(),
-        rtol=torch.finfo(dtype).eps,
-        atol=1e-4,
-        equal_nan=True,
-    )
+    ref_out = torch.arccosh(utils.to_reference(inp.float())).to(dtype)
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
 
 @pytest.mark.arccosh

@@ -156,14 +156,8 @@ def test_arctan_range_fp8(shape, dtype, value_range):
     _, low, high = value_range
     inp = _make_arctan_input(dtype, shape, low, high)
     res_out = flag_gems.arctan(inp)
-    ref_out = torch.arctan(inp.float()).to(dtype)
-    torch.testing.assert_close(
-        res_out.float(),
-        ref_out.float(),
-        rtol=torch.finfo(dtype).eps,
-        atol=1e-4,
-        equal_nan=True,
-    )
+    ref_out = torch.arctan(utils.to_reference(inp.float())).to(dtype)
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
 
 @pytest.mark.arctan
@@ -253,14 +247,8 @@ def test_arctan_special_values_fp8(dtype):
         device=flag_gems.device,
     )
     res_out = flag_gems.arctan(values)
-    ref_out = torch.arctan(values.float()).to(dtype)
-    torch.testing.assert_close(
-        res_out.float(),
-        ref_out.float(),
-        rtol=torch.finfo(dtype).eps,
-        atol=1e-4,
-        equal_nan=True,
-    )
+    ref_out = torch.arctan(utils.to_reference(values.float())).to(dtype)
+    utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
 
 
 @pytest.mark.arctan

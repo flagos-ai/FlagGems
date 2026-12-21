@@ -17,6 +17,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import triton.language.extra.libdevice as libdevice
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
@@ -48,30 +49,7 @@ def erfinv_kernel(x_ptr, out_ptr, N, BLOCK: tl.constexpr):
         off = block_id * BLOCK + tl.arange(0, BLOCK)
         mask = off < N
         x = tl.load(x_ptr + off, mask=mask, other=0.0).to(tl.float32)
-        q = 0.5 * x
-        t = q * q
-        p = 4.296451014e4
-        p = p * t - 1.876153977e4
-        p = p * t + 3.715949402e3
-        p = p * t - 3.111872501e2
-        p = p * t + 2.805659723e1
-        p = p * t + 3.683845979e0
-        p = p * t + 1.859579801e0
-        p = p * t + 1.772448984e0
-        y_center = q * p
-        abx = tl.math.abs(x)
-        u = 0.5 * (1.0 - abx)
-        v = tl.math.sqrt(-tl.math.log(u)) - 1.6
-        w = 7.645191756e-05
-        w = w * v - 8.727375877e-04
-        w = w * v + 4.518085617e-03
-        w = w * v - 1.479333944e-02
-        w = w * v + 3.740890474e-02
-        w = w * v - 8.644987914e-02
-        w = w * v + 1.207493122e0
-        w = w * v + 1.006524121e0
-        y_tail = tl.where(x < 0.0, -w, w)
-        y = tl.where(tl.math.abs(q) <= 0.425, y_center, y_tail)
+        y = libdevice.erfinv(x)
         tl.store(out_ptr + off, y, mask=mask)
 
 
@@ -102,7 +80,8 @@ def _launch(inp, out):
 
 def _erfinv_out(A):
     inp = A if A.is_contiguous() else A.contiguous()
-    return _launch(inp, torch.empty_like(inp))
+    out_dtype = inp.dtype if inp.dtype.is_floating_point else torch.float32
+    return _launch(inp, torch.empty_like(inp, dtype=out_dtype))
 
 
 def erfinv(x):

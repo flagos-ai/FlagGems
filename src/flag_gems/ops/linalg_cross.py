@@ -1373,12 +1373,18 @@ def linalg_cross_backward(
         dim, out_shape = _validate_inputs(input, other, dim)
     if not needs_input_grad[0] and not needs_input_grad[1]:
         return None, None
+    if grad_output.numel() == 0:
+        return (
+            torch.zeros_like(input) if needs_input_grad[0] else None,
+            torch.zeros_like(other) if needs_input_grad[1] else None,
+        )
 
     grad_output = _materialize_lazy_view(grad_output)
+    cross_impl = _linalg_cross_impl if _ctx is None else _ctx.forward_impl
     # Real inputs with at most three dimensions use the fused kernel: one
     # launch produces both gradients (when requested), and broadcast axes get
     # a zero stride so the kernel writes the full output shape directly.
-    if not input.is_complex() and input.ndim <= 3:
+    if cross_impl is _linalg_cross_impl and not input.is_complex() and input.ndim <= 3:
         grad_input_full, grad_other_full = _launch_linalg_cross_backward(
             input,
             other,
@@ -1406,12 +1412,12 @@ def linalg_cross_backward(
     if needs_input_grad[0]:
         lhs = other.conj().resolve_conj() if other.is_complex() else other
         grad_input = _sum_broadcast_gradient(
-            _linalg_cross_impl(lhs, grad_output, dim), input.shape
+            cross_impl(lhs, grad_output, dim), input.shape
         )
     if needs_input_grad[1]:
         lhs = input.conj().resolve_conj() if input.is_complex() else input
         grad_other = _sum_broadcast_gradient(
-            _linalg_cross_impl(grad_output, lhs, dim), other.shape
+            cross_impl(grad_output, lhs, dim), other.shape
         )
     return grad_input, grad_other
 
@@ -1419,7 +1425,7 @@ def linalg_cross_backward(
 class LinalgCrossFunction(torch.autograd.Function):
 
     @staticmethod
-    def forward(ctx, input, other, dim):
+    def forward(ctx, input, other, dim, forward_impl):
         # Normalize ``dim`` once so the same value drives both cross products in
         # the backward pass, and materialise lazy conjugate/negative views so the
         # saved tensors describe exactly what the Triton kernel consumed.
@@ -1428,11 +1434,13 @@ class LinalgCrossFunction(torch.autograd.Function):
         other_resolved = _materialize_lazy_view(other)
         ctx.dim = dim
         ctx.out_shape = out_shape
+        ctx.forward_impl = forward_impl
         ctx.save_for_backward(input_resolved, other_resolved)
         ctx.direct_launch = None
         needs = (bool(ctx.needs_input_grad[0]), bool(ctx.needs_input_grad[1]))
         if (
-            not input_resolved.is_complex()
+            forward_impl is _linalg_cross_impl
+            and not input_resolved.is_complex()
             and input_resolved.shape == other_resolved.shape == out_shape
             and dim == input_resolved.ndim - 1
             and input_resolved.is_contiguous()
@@ -1465,7 +1473,7 @@ class LinalgCrossFunction(torch.autograd.Function):
             ctx.direct_vectors = vectors
             ctx.direct_needs = needs
             ctx.direct_device = input_resolved.device.index
-        return _linalg_cross_impl(input_resolved, other_resolved, dim)
+        return forward_impl(input_resolved, other_resolved, dim)
 
     @staticmethod
     def backward(ctx, grad_output):
@@ -1490,14 +1498,14 @@ class LinalgCrossFunction(torch.autograd.Function):
             ctx.needs_input_grad,
             _ctx=ctx,
         )
-        return grad_input, grad_other, None
+        return grad_input, grad_other, None, None
 
 
 def linalg_cross(input, other, *, dim=-1):
     """NVIDIA Triton implementation of ``torch.linalg.cross``."""
     logger.debug("GEMS LINALG_CROSS")
     if torch.is_grad_enabled() and (input.requires_grad or other.requires_grad):
-        return LinalgCrossFunction.apply(input, other, dim)
+        return LinalgCrossFunction.apply(input, other, dim, _linalg_cross_impl)
     return _linalg_cross_impl(input, other, dim)
 
 

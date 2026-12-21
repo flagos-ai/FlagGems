@@ -34,6 +34,9 @@ _FLOAT8_E8M0FNU = getattr(torch, "float8_e8m0fnu", None)
 
 # 4096 x int32 = 16 KB per program at 4 warps.
 _FLAT_COPY_BLOCK = 4096
+# grid.x is capped by several backends (65535 on Enflame GCU); the kernel
+# grid-strides from this cap so a large tensor still launches.
+_MAX_GRID_X = 65535
 # Offsets are int32, so the last masked tile must still fit in an int32.
 _FLAT_COPY_MAX_ELEMS = 2**31 - 1 - _FLAT_COPY_BLOCK
 
@@ -74,14 +77,25 @@ def _flat_copy_kernel(
     only 8 B (fp16) or 4 B (bool/int8) per thread and loses bandwidth; a flat
     tile keeps the accesses contiguous and 128-bit wide. ``NEED_MASK`` splits
     the exact-multiple case (masked accesses are slower) from the tail.
+
+    The grid is capped at the backend's grid.x limit, so a program walks a
+    contiguous chunk of the tensor (chunk partitioning keeps DRAM locality; a
+    pid-interleaved stride costs ~25x on a 4 GB copy).
     """
     pid = tl.program_id(0)
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    if NEED_MASK:
-        mask = offsets < n_elements
-        tl.store(dst_ptr + offsets, tl.load(src_ptr + offsets, mask=mask), mask=mask)
-    else:
-        tl.store(dst_ptr + offsets, tl.load(src_ptr + offsets))
+    num_prog = tl.num_programs(0)
+    chunk = (n_elements + num_prog - 1) // num_prog
+    start = pid * chunk
+    end = tl.minimum(start + chunk, n_elements)
+    for block_start in tl.range(start, end, BLOCK_SIZE):
+        offsets = block_start + tl.arange(0, BLOCK_SIZE)
+        if NEED_MASK:
+            mask = offsets < n_elements
+            tl.store(
+                dst_ptr + offsets, tl.load(src_ptr + offsets, mask=mask), mask=mask
+            )
+        else:
+            tl.store(dst_ptr + offsets, tl.load(src_ptr + offsets))
 
 
 def _int32_viewable(tensor: torch.Tensor) -> bool:
@@ -128,7 +142,10 @@ def _flat_copy(
         view = view.view(torch.int32)
         out = out.view(torch.int32)
 
-    grid = ((n_elements + _FLAT_COPY_BLOCK - 1) // _FLAT_COPY_BLOCK,)
+    n_tiles = (n_elements + _FLAT_COPY_BLOCK - 1) // _FLAT_COPY_BLOCK
+    # grid.x is capped at 65535 by several backends (including Enflame GCU);
+    # the kernel grid-strides from there.
+    grid = (min(n_tiles, _MAX_GRID_X),)
     need_mask = n_elements % _FLAT_COPY_BLOCK != 0
     device_index = view.device.index
     if (

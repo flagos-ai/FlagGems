@@ -134,9 +134,16 @@ def _orgqr_impl(input, tau, out):
     elif input.ndim == 2:
         out_work = out.unsqueeze(0)
     else:
+        out_work = None
         try:
             out_work = out.view(batch_size, m, n)
         except RuntimeError:
+            pass
+        # Some vendor torch builds replace an incompatible view with a
+        # contiguous copy instead of raising (measured: MetaX); writing into
+        # that copy would silently drop the result. Only take the direct path
+        # when the view actually aliases the provided buffer.
+        if out_work is None or out_work.data_ptr() != out.data_ptr():
             # Flattening arbitrary batch strides may require a copy. Compute
             # in a workspace and explicitly write back to the provided out.
             out_work = torch.empty(
