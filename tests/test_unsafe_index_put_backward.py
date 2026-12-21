@@ -49,18 +49,26 @@ def make_case(
             torch.tensor([1, 3, 1], device=device),
         ]
     params["indices"] = indices
-    selected = torch.ops.aten._unsafe_index.Tensor(x, indices)
+    selected = torch.ops.aten._unsafe_index.Tensor(x, native_indices(indices))
     values = make_tensor(selected.shape, dtype, device, strided)
     params["accumulate"] = variant == 1
     inputs = [x, values]
     return (inputs, params)
 
 
+def native_indices(indices):
+    # A trailing full slice is implicit. The Ascend native index_put kernel
+    # crashes on explicit trailing None, including in index's native VJP.
+    if flag_gems.vendor_name == "ascend" and indices[-1] is None:
+        return indices[:-1]
+    return indices
+
+
 def forward(inputs, p):
     x = inputs[0]
-    _ = p["op"]
+    indices = native_indices(p["indices"]) if x.device.type != "cpu" else p["indices"]
     return torch.ops.aten._unsafe_index_put.default(
-        x, p["indices"], inputs[1], p["accumulate"]
+        x, indices, inputs[1], p["accumulate"]
     )
 
 
