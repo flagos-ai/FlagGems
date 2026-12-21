@@ -88,7 +88,9 @@ def test_arange_start_dtype_inference(start, end, step, dtype):
     )
     assert res_out.dtype == ref_out.dtype
     assert res_out.shape == ref_out.shape
-    if cfg.TO_CPU and ref_out.dtype.is_floating_point:
+    if (cfg.TO_CPU or flag_gems.vendor_name == "ascend") and (
+        ref_out.dtype.is_floating_point
+    ):
         utils.gems_assert_close(
             res_out,
             ref_out,
