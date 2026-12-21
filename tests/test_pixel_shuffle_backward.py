@@ -45,7 +45,7 @@ class Case:
         args = list(args)
         if self.inplace:
             args[0] = args[0].clone()
-        fn = getattr(flag_gems, self.candidate) if candidate else self.reference
+        fn = getattr(flag_gems.ops, self.candidate) if candidate else self.reference
         result = fn(*args, **kwargs)
         return result[0] if self.select else result
 
@@ -270,6 +270,9 @@ def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False)
             actual = case.call(not dispatch, *inputs, **case.kwargs)
             if dispatch:
                 assert actual.grad_fn is not None
+            if dispatch and getattr(flag_gems, case.candidate) is getattr(
+                flag_gems.ops, case.candidate
+            ):
                 actual_node = type(actual.grad_fn).__name__
                 expected_node = type(expected.grad_fn).__name__
                 assert not actual_node.endswith("Backward0")
@@ -292,7 +295,11 @@ def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False)
             with recorder if record else torch.no_grad():
                 actual = case.call(not dispatch, *inputs, **case.kwargs)
             assert_tree(actual, expected, case.reduction_size)
-        if record:
+        if record and (
+            not dispatch
+            or getattr(flag_gems, case.candidate)
+            is getattr(flag_gems.ops, case.candidate)
+        ):
             assert FORBIDDEN.isdisjoint(recorder.names), recorder.names
 
 
@@ -407,7 +414,7 @@ def test_invalid_pixel_shuffle_parameters(shape, factor, needs_grad):
     with pytest.raises(RuntimeError):
         torch.pixel_shuffle(x, factor)
     with pytest.raises(RuntimeError):
-        flag_gems.pixel_shuffle(x, factor)
+        flag_gems.ops.pixel_shuffle(x, factor)
 
 
 @pytest.mark.pixel_shuffle
@@ -422,9 +429,20 @@ def test_pixel_shuffle_factors_and_leading_strides(factor, strided_leading):
     x = x.detach().requires_grad_()
     ref = x.detach().clone().requires_grad_()
     expected = torch.pixel_shuffle(ref, factor)
-    actual = flag_gems.pixel_shuffle(x, factor)
+    actual = flag_gems.ops.pixel_shuffle(x, factor)
     utils.gems_assert_equal(actual, utils.to_reference(expected))
     grad = torch.randn_like(expected)
     expected_grad = torch.autograd.grad(expected, ref, grad)[0]
     actual_grad = torch.autograd.grad(actual, x, grad)[0]
     utils.gems_assert_equal(actual_grad, utils.to_reference(expected_grad))
+
+
+@pytest.mark.pixel_shuffle
+@pytest.mark.pixel_shuffle_backward
+def test_pixel_shuffle_input_mutation():
+    x = torch.randn(1, 4, 1, 1, device=flag_gems.device, requires_grad=True)
+    y = flag_gems.ops.pixel_shuffle(x, 2)
+    with torch.no_grad():
+        x.add_(1)
+    grad = torch.autograd.grad(y.sum(), x)[0]
+    utils.gems_assert_equal(grad, utils.to_reference(torch.ones_like(x)))

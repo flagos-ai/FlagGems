@@ -275,10 +275,7 @@ class PixelShuffleFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, input, upscale_factor):
-        ctx.save_for_backward(input)
         r = int(upscale_factor)
-        ctx.upscale_factor = r
-        ctx.input_shape = input.shape
         output_shape = _output_shape(input, r)
         ctx.pixel_plan = make_pixel_plan(input, r, False)
         output = torch.empty(output_shape, device=input.device, dtype=input.dtype)
@@ -286,6 +283,5 @@ class PixelShuffleFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        ctx.saved_tensors
         grad_input = ctx.pixel_plan(grad_output)
         return (grad_input, None)
