@@ -226,9 +226,10 @@ def test_accuracy_max_pool3d_with_indices_backward_entry(dtype):
     )
     out_grad = torch.randn(ref_out.shape, dtype=dtype, device=flag_gems.device)
 
+    idx_inp = inp.cpu() if flag_gems.vendor_name == "ascend" else inp
     res_indices = torch.ops.aten.max_pool3d_with_indices(
-        inp, [3, 3, 3], [2, 2, 2], [1, 1, 1], [1, 1, 1], False
-    )[1]
+        idx_inp, [3, 3, 3], [2, 2, 2], [1, 1, 1], [1, 1, 1], False
+    )[1].to(inp.device)
     res_grad = flag_gems.max_pool3d_with_indices_backward(
         out_grad, inp, *params, res_indices
     )
@@ -285,9 +286,10 @@ def test_accuracy_max_pool3d_backward_public_entry(dtype):
     ref_out, _ = torch.nn.functional.max_pool3d(ref_inp, *params, return_indices=True)
     out_grad = torch.randn(ref_out.shape, dtype=dtype, device=flag_gems.device)
 
+    idx_inp = inp.cpu() if flag_gems.vendor_name == "ascend" else inp
     res_indices = torch.ops.aten.max_pool3d_with_indices(
-        inp, [3, 3, 3], [2, 2, 2], [1, 1, 1], [1, 1, 1], False
-    )[1]
+        idx_inp, [3, 3, 3], [2, 2, 2], [1, 1, 1], [1, 1, 1], False
+    )[1].to(inp.device)
     res_grad = flag_gems.max_pool3d_backward(out_grad, inp, *params, res_indices)
     (ref_grad,) = torch.autograd.grad(
         ref_out, ref_inp, to_reference(out_grad, upcast=True)
@@ -306,9 +308,10 @@ def test_accuracy_max_pool3d_backward_unbatched(dtype):
     ref_out, _ = torch.nn.functional.max_pool3d(ref_inp, *params, return_indices=True)
     out_grad = torch.randn(ref_out.shape, dtype=dtype, device=flag_gems.device)
 
+    idx_inp = inp.cpu() if flag_gems.vendor_name == "ascend" else inp
     res_indices = torch.ops.aten.max_pool3d_with_indices(
-        inp, [2, 2, 2], [2, 2, 2], [0, 0, 0], [1, 1, 1], False
-    )[1]
+        idx_inp, [2, 2, 2], [2, 2, 2], [0, 0, 0], [1, 1, 1], False
+    )[1].to(inp.device)
     res_grad = flag_gems.max_pool3d_backward(out_grad, inp, *params, res_indices)
     (ref_grad,) = torch.autograd.grad(
         ref_out, ref_inp, to_reference(out_grad, upcast=True)
