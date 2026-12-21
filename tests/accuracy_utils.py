@@ -26,6 +26,43 @@ import flag_gems
 from .conftest import QUICK_MODE, TO_CPU
 from .kernelgen_test_utils import fp8_is_supported as _fp8_compiles_on_device
 
+
+def _is_npu_device(device):
+    return device is not None and torch.device(device).type == "npu"
+
+
+def randn(*size, dtype=None, device=None, requires_grad=False, **kwargs):
+    """torch.randn wrapper with a CPU fallback for complex tensors on NPU.
+
+    aclnnInplaceNormal does not support complex dtypes on Ascend NPU, so
+    complex random tensors are generated on CPU and moved to the target device.
+    """
+    if dtype is not None and dtype.is_complex and _is_npu_device(device):
+        out = torch.randn(*size, dtype=dtype, device="cpu", **kwargs).to(device)
+        if requires_grad:
+            out.requires_grad_(True)
+        return out
+    return torch.randn(
+        *size,
+        dtype=dtype,
+        device=device,
+        requires_grad=requires_grad,
+        **kwargs,
+    )
+
+
+def randn_like(input, **kwargs):
+    """torch.randn_like wrapper with a CPU fallback for complex tensors on NPU."""
+    dtype = kwargs.get("dtype") or input.dtype
+    if dtype.is_complex and input.device.type == "npu":
+        requires_grad = kwargs.pop("requires_grad", False)
+        out = torch.randn_like(input.cpu(), **kwargs).to(input.device)
+        if requires_grad:
+            out.requires_grad_(True)
+        return out
+    return torch.randn_like(input, **kwargs)
+
+
 fp64_is_supported = flag_gems.runtime.device.support_fp64
 bf16_is_supported = flag_gems.runtime.device.support_bf16
 int64_is_supported = flag_gems.runtime.device.support_int64
@@ -344,6 +381,60 @@ def randint_in_range(shape, dtype, low=-0x7FFF, high=0x7FFF):
     return torch.randint(low, high, shape, dtype=dtype, device="cpu")
 
 
+# The five standard value ranges for accuracy sweeps. Two-element tuples are
+# inclusive/exclusive like torch.randint; the "dtype_max"/"dtype_min" strings
+# split the dtype's range at zero so signed and unsigned types both stay valid.
+VALUE_RANGES = [
+    (-1, 1),
+    (0, 1),
+    (-1, 0),
+    ("dtype_max",),  # [0, dtype_max]
+    ("dtype_min",),  # [dtype_min, 0)
+]
+
+
+def make_range_input(shape, dtype, value_range):
+    """Build an input on the active device inside the requested value range.
+
+    Supports the five VALUE_RANGES entries for float, int and fp8 dtypes.
+    Float values are drawn in float64 and biased away from the exact range
+    endpoints so fp16 does not overflow to inf; fp8 values are drawn in fp32
+    the same way and encoded afterwards. Integer ranges are clamped to the
+    dtype's own bounds, so ("dtype_max",) covers [0, dtype_max] for both
+    signed and unsigned types.
+    """
+    if dtype in BOOL_TYPES:
+        return torch.randint(0, 2, shape, dtype=dtype, device="cpu").to(
+            flag_gems.device
+        )
+
+    if dtype.is_floating_point:
+        info = torch.finfo(dtype)
+        lo, hi = info.min, info.max
+    else:
+        info = torch.iinfo(dtype)
+        lo, hi = int(info.min), int(info.max)
+
+    if len(value_range) == 2:
+        low, high = value_range
+        low, high = max(low, lo), min(high, hi)
+    elif value_range[0] == "dtype_max":
+        low, high = max(0, lo), hi
+    else:  # "dtype_min": [dtype_min, 0)
+        low, high = lo, max(0, lo) + 1
+
+    if low >= high:
+        high = low + 1
+
+    if dtype.is_floating_point:
+        span = torch.empty(shape, dtype=torch.float64, device="cpu").uniform_()
+        vals = (low + span * (high - low)).to(dtype)
+        return vals.to(flag_gems.device)
+    return torch.randint(low, high, shape, dtype=dtype, device="cpu").to(
+        flag_gems.device
+    )
+
+
 def promoted_float_dtype(dtype, op):
     """Return the dtype ATen produces for a float-valued op applied to `dtype`.
 
@@ -527,15 +618,22 @@ def gems_log_prefix(fn):
        injection: ``<arch>.ops.<op>`` with a bare arch name such as ``gcu300``,
        ``hopper``, ``rdna4``, or ``tx81``, outside the ``flag_gems.*`` namespace.
 
-    Cases 2 and 3 map to ``GEMS_<VENDOR>``. Both are matched on whole path
-    segments, so a module that merely shares a prefix with the vendor or arch
-    name (e.g. ``_<vendor>_extra``) stays ``GEMS``.
+    Vendor-level modules map to ``GEMS_<VENDOR>``. Arch-specific modules carry
+    the arch segment as a suffix so the hardware target is visible in the log:
+    ``_enflame/gcu400/ops`` -> ``GEMS_ENFLAME_GCU400`` and
+    ``_enflame/gcu300/ops`` -> ``GEMS_ENFLAME_GCU300``. Segments are matched on
+    whole path segments, so a module that merely shares a prefix with the
+    vendor or arch name (e.g. ``_<vendor>_extra``) stays ``GEMS``.
     """
     module_parts = fn.__module__.split(".")
-    vendor_prefix = f"GEMS_{flag_gems.vendor_name.upper()}"
-    if f"_{flag_gems.vendor_name}" in module_parts:
-        return vendor_prefix
-    if module_parts[0] in _vendor_arch_names():
+    vendor = flag_gems.vendor_name
+    vendor_prefix = f"GEMS_{vendor.upper()}"
+    arch_names = _vendor_arch_names()
+    if f"_{vendor}" in module_parts or module_parts[0] in arch_names:
+        if "deprecated" not in module_parts:
+            for part in module_parts:
+                if part in arch_names:
+                    return f"{vendor_prefix}_{part.upper()}"
         return vendor_prefix
     return "GEMS"
 

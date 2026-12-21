@@ -22,7 +22,6 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
-from flag_gems.ops.mul import _mul_launch_for_output
 from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
@@ -682,6 +681,14 @@ def _real_layout(out_shape, a_t, b_t, out):
 
 def _can_use_2d_broadcast(out_shape):
     return len(out_shape) == 2
+
+
+def _mul_launch_for_output(kernel, output, *operands):
+    # Autotuning replays each candidate. An aliased input must be updated
+    # exactly once, including for strided views and complex components.
+    if any(torch._C._is_alias_of(output, operand) for operand in operands):
+        return kernel.fn.fn, dict(BLOCK_SIZE=1024, num_warps=4, num_stages=3)
+    return kernel, {}
 
 
 def _launch_contiguous_tensor_tensor(a_t, b_t, output, dtype):
