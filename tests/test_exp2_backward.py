@@ -116,7 +116,15 @@ def test_exp2_backward_non_contiguous(dtype):
     ref_grad = _exp2_backward_reference(grad_output, x)
     res_grad = flag_gems.exp2_backward(grad_output, x)
 
-    utils.gems_assert_equal(utils.to_reference(res_grad), utils.to_reference(ref_grad))
+    res_ref = utils.to_reference(res_grad)
+    ref_ref = utils.to_reference(ref_grad)
+    # Same contract as ``test_exp2_backward_bit_exact``: exact on NVIDIA, where
+    # libdevice ``exp2`` rounds like ATen's ``exp2f``; other vendors (Ascend)
+    # round differently, so use a tolerance comparison there.
+    if _IS_NVIDIA:
+        utils.gems_assert_equal(res_ref, ref_ref)
+    else:
+        utils.gems_assert_close(res_ref, ref_ref, dtype)
 
 
 @pytest.mark.exp2_backward
