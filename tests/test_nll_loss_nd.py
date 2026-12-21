@@ -34,6 +34,7 @@ else:
 random.seed(time.time() // 100)
 
 
+@pytest.mark.nll_loss_nd
 @pytest.mark.nll_loss_nd_forward
 @pytest.mark.parametrize("reduction", ["mean", "none", "sum"])
 @pytest.mark.parametrize("weight", [True, False])

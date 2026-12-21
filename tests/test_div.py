@@ -103,6 +103,7 @@ def test_true_divide_inplace_strided_storage(
 
 
 # div.Tensor with true_divide
+@pytest.mark.div
 @pytest.mark.div_tensor
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
@@ -119,6 +120,7 @@ def test_div_tensor_tensor(shape, dtype):
 
 
 # div_.Tensor with true_divide_
+@pytest.mark.div_
 @pytest.mark.div_tensor_
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)

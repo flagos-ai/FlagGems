@@ -20,6 +20,7 @@ import flag_gems
 from . import accuracy_utils as utils
 
 
+@pytest.mark.fill
 @pytest.mark.fill_tensor
 @pytest.mark.parametrize("value", [0, 1, 9])
 @pytest.mark.parametrize("shape", utils.SPECIAL_SHAPES)
@@ -297,6 +298,7 @@ def test_fill_scalar_sliced_view(shape, slc, dtype, value):
 
 
 # fill_.Tensor
+@pytest.mark.fill_
 @pytest.mark.fill_tensor_
 @pytest.mark.parametrize("value", [0, 1, 9])
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)

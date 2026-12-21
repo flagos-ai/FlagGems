@@ -116,6 +116,7 @@ def test_fft_c2r_backward(case):
     utils.gems_assert_close(res, ref, ref.dtype)
 
 
+@pytest.mark.fft_c2r
 @pytest.mark.fft_c2r_backward
 @pytest.mark.parametrize("norm", [0, 1, 2])
 def test_fft_c2r_backward_matches_irfft_autograd(norm):

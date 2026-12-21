@@ -47,6 +47,7 @@ if flag_gems.vendor_name == "iluvatar":
     CASES = [case for case in CASES if case[4] != torch.float16]
 
 
+@pytest.mark.fft_r2c
 @pytest.mark.fft_rfft
 @pytest.mark.parametrize("case", CASES)
 def test_fft_rfft(case):

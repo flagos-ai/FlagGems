@@ -93,6 +93,7 @@ def test_floor_divide_scalar_tensor(x_dtype, y_dtype):
 
 
 # TODO: failed at large size, eg. (65536 * 2048,)
+@pytest.mark.floor_divide
 @pytest.mark.floor_divide_tensor
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", [torch.float32])
@@ -111,6 +112,7 @@ def test_floor_divide_float(shape, dtype):
 
 
 # TODO: failed at large size, eg. (65536 * 2048,)
+@pytest.mark.floor_divide_
 @pytest.mark.floor_divide_tensor_
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", [torch.float32])

@@ -21,6 +21,7 @@ from . import accuracy_utils as utils
 
 
 @pytest.mark.and_tensor
+@pytest.mark.bitwise_and
 @pytest.mark.bitwise_and_tensor
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.INT_DTYPES + utils.BOOL_TYPES)
@@ -49,6 +50,7 @@ def test_bitwise_and_tensor(shape, dtype):
     utils.gems_assert_equal(res_out, ref_out)
 
 
+@pytest.mark.bitwise_and_
 @pytest.mark.bitwise_and_tensor_
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.INT_DTYPES + utils.BOOL_TYPES)

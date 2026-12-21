@@ -51,6 +51,7 @@ def _sdpa_reference(query, key, value, is_causal):
     )
 
 
+@pytest.mark.efficient_attention_forward
 @pytest.mark.scaled_dot_product_efficient_attention
 @pytest.mark.parametrize("shape", ATTENTION_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
@@ -84,6 +85,7 @@ def test_scaled_dot_product_efficient_attention(shape, dtype):
     )
 
 
+@pytest.mark.efficient_attention_forward
 @pytest.mark.scaled_dot_product_efficient_attention
 @pytest.mark.parametrize("shape", ATTENTION_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
@@ -117,6 +119,7 @@ def test_scaled_dot_product_efficient_attention_causal(shape, dtype):
     )
 
 
+@pytest.mark.efficient_attention_forward
 @pytest.mark.scaled_dot_product_efficient_attention
 @pytest.mark.parametrize("shape", ATTENTION_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
