@@ -3610,6 +3610,7 @@ __all__ = [
     "enable",
     "flagtune",
     "geqrf_backward",
+    "linalg_det_backward",
     "linalg_eigh_backward",
     "linalg_solve_ex_backward",
     "linalg_svd_backward",
