@@ -132,8 +132,7 @@ def _launch(x_contig: torch.Tensor, out_contig: torch.Tensor):
         )
 
 
-def digamma(A):
-    logger.debug("GEMS_ENFLAME_GCU400 DIGAMMA")
+def _digamma_forward(A: torch.Tensor) -> torch.Tensor:
     # Like torch.digamma, integral inputs are computed in and returned as the
     # default float dtype, so int8/uint8 inputs must not keep their storage
     # dtype (which would also truncate the fp32 result in the store).
@@ -147,6 +146,36 @@ def digamma(A):
     # per call, which is the whole launch cost for tiny inputs.
     _launch(x_contig, out)
     return out
+
+
+class DigammaFunction(torch.autograd.Function):
+    """digamma forward paired with the Triton trigamma backward."""
+
+    @staticmethod
+    def forward(ctx, x):
+        ctx.save_for_backward(x)
+        return _digamma_forward(x)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (x,) = ctx.saved_tensors
+        if not ctx.needs_input_grad[0]:
+            return None
+        from .digamma_backward import digamma_backward
+
+        return digamma_backward(grad_output, x)
+
+
+def digamma(A):
+    logger.debug("GEMS_ENFLAME_GCU400 DIGAMMA")
+    if (
+        isinstance(A, torch.Tensor)
+        and A.requires_grad
+        and torch.is_grad_enabled()
+        and not A.is_complex()
+    ):
+        return DigammaFunction.apply(A)
+    return _digamma_forward(A)
 
 
 def digamma_out(A, out):
