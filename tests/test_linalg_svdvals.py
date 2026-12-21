@@ -234,7 +234,9 @@ def test_linalg_svdvals_other_dtype_or_shape(M, N, dtype):
 def test_linalg_svdvals_beyond_triton():
     torch.manual_seed(20261227)
     A = _matrix(BEYOND_TRITON, torch.float32)
-    ref_out = _reference_svdvals(_reference_input(A, True))
+    # ATen on the same device: a CPU reference of this shape costs minutes
+    # under ``--ref cpu``, which the CI runs.
+    ref_out = torch.linalg.svdvals(A)
     res_out = flag_gems.linalg_svdvals(A)
 
     utils.gems_assert_close(res_out, ref_out, torch.float32, atol=SVD_ATOL)
