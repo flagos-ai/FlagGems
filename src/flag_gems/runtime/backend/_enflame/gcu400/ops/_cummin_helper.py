@@ -66,7 +66,7 @@ def _cummin_helper(
     indices: torch.Tensor,
     dim: int,
 ) -> None:
-    logger.debug("GEMS_ENFLAME CUMMIN_HELPER")
+    logger.debug("GEMS_ENFLAME_GCU400 CUMMIN_HELPER")
     assert dim >= -input.ndim and dim < input.ndim, "Invalid dim"
     shape = input.shape
     dim = dim % input.ndim

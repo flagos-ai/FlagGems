@@ -119,8 +119,9 @@ def test_indices_copy_empty():
 @pytest.mark.indices_copy_out
 def test_indices_copy_out():
     # The op output is device-independent, but --ref=cpu moves the native
-    # reference to CPU; this suite is validated on the device path.
-    if utils.TO_CPU and flag_gems.vendor_name != "enflame":
+    # reference to CPU; kunlunxin runs this lane too, comparing after the
+    # result is moved to the CPU reference's device.
+    if utils.TO_CPU and flag_gems.vendor_name not in ("enflame", "kunlunxin"):
         pytest.skip("reference-device suite; skipped under --ref=cpu")
     res_inp = _make_coo(2, 16, (8, 8), flag_gems.device, seed=5)
     ref_inp = _make_coo(2, 16, (8, 8), _ref_device(), seed=5)

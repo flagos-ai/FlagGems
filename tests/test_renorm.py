@@ -18,7 +18,7 @@ import torch
 import flag_gems
 
 from . import accuracy_utils as utils
-from .conftest import QUICK_MODE
+from .conftest import QUICK_MODE, TO_CPU
 
 # Quick mode uses minimal shape; full mode covers various ranks and sizes
 RENORM_SHAPES = (
@@ -83,6 +83,11 @@ def test_renorm_(shape, dtype, p, dim):
 @pytest.mark.parametrize("p", [1, 2, 3])
 @pytest.mark.parametrize("dim", [0, 1, -1])
 def test_renorm_backward(shape, dtype, p, dim):
+    if flag_gems.vendor_name == "enflame" and not TO_CPU:
+        pytest.skip(
+            "enflame device-reference torch.renorm backward is unreliable "
+            "(native aten fp16 SIGABRT, fp32/bf16 miscompute); validate with --ref cpu"
+        )
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     grad = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     ref_inp = utils.to_reference(inp.detach()).requires_grad_()
@@ -104,6 +109,11 @@ def test_renorm_backward(shape, dtype, p, dim):
 
 @pytest.mark.renorm_backward
 def test_renorm_backward_bfloat16_dot_rounding():
+    if flag_gems.vendor_name == "enflame" and not TO_CPU:
+        pytest.skip(
+            "enflame device-reference torch.renorm backward is unreliable "
+            "(native aten fp16 SIGABRT, fp32/bf16 miscompute); validate with --ref cpu"
+        )
     # Exact BF16 inputs whose product needs rounding before the reduction.
     inp = torch.full((2, 1), 0.75, dtype=torch.bfloat16, device=flag_gems.device)
     grad = torch.full_like(inp, 1.0078125)
@@ -119,6 +129,11 @@ def test_renorm_backward_bfloat16_dot_rounding():
 @pytest.mark.renorm_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_renorm_backward_unclipped(dtype):
+    if flag_gems.vendor_name == "enflame" and not TO_CPU:
+        pytest.skip(
+            "enflame device-reference torch.renorm backward is unreliable "
+            "(native aten fp16 SIGABRT, fp32/bf16 miscompute); validate with --ref cpu"
+        )
     inp = torch.randn((7, 11), dtype=dtype, device=flag_gems.device) * 0.01
     grad = torch.randn_like(inp)
     ref_inp = utils.to_reference(inp.detach()).requires_grad_()
@@ -136,6 +151,11 @@ def test_renorm_backward_unclipped(dtype):
 @pytest.mark.renorm_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_renorm_backward_registered_dispatch(dtype):
+    if flag_gems.vendor_name == "enflame" and not TO_CPU:
+        pytest.skip(
+            "enflame device-reference torch.renorm backward is unreliable "
+            "(native aten fp16 SIGABRT, fp32/bf16 miscompute); validate with --ref cpu"
+        )
     inp = torch.randn((8, 16), dtype=dtype, device=flag_gems.device, requires_grad=True)
     grad = torch.randn_like(inp)
     ref_inp = utils.to_reference(inp.detach()).requires_grad_()
@@ -160,6 +180,11 @@ def test_renorm_backward_registered_dispatch(dtype):
 @pytest.mark.renorm_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_renorm_backward_noncontiguous(dtype):
+    if flag_gems.vendor_name == "enflame" and not TO_CPU:
+        pytest.skip(
+            "enflame device-reference torch.renorm backward is unreliable "
+            "(native aten fp16 SIGABRT, fp32/bf16 miscompute); validate with --ref cpu"
+        )
     inp = torch.randn((19, 13), dtype=dtype, device=flag_gems.device).t()
     grad = torch.randn((19, 13), dtype=dtype, device=flag_gems.device).t()
     ref_inp = utils.to_reference(inp.detach()).requires_grad_()
@@ -175,6 +200,13 @@ def test_renorm_backward_noncontiguous(dtype):
 
 
 @pytest.mark.renorm_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason=(
+        "enflame profiler reports device_time_total==0 for all GCU events, "
+        "so the kernel launch-count assertion cannot be measured"
+    ),
+)
 def test_renorm_backward_single_kernel():
     from torch.profiler import ProfilerActivity, profile
 

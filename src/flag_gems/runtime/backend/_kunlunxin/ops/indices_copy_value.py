@@ -9,14 +9,13 @@
 # generic implementation.
 #
 # Only the value-returning interface is overridden here; the ``.out``
-# overload keeps the generic master path.
+# overload has its own override in ``indices_copy.py``.
 
 import logging
 
 import torch
-import triton
 
-from flag_gems.ops.indices_copy import indices_copy_2d, indices_copy_flat
+from flag_gems.ops.indices_copy import indices_copy_impl
 
 logger = logging.getLogger(__name__)
 
@@ -24,17 +23,17 @@ logger = logging.getLogger(__name__)
 # 16 to 131072 int64 elements. Wider tiles cut the per-program launch cost
 # that dominates the large buffers; small buffers keep the generic 2048 tile
 # so the tile is never pathologically wider than the data.
-_FLAT_WARPS = 8
-# Strided 2-D fallback keeps the generic tile width.
-_STRIDED_BLOCK = 2048
+_FLAT_BLOCK_LARGE = 16384
+_FLAT_BLOCK_MEDIUM = 4096
+_FLAT_BLOCK_SMALL = 2048
 
 
 def _flat_block(numel):
     if numel > 32768:
-        return 16384
+        return _FLAT_BLOCK_LARGE
     if numel >= 8192:
-        return 4096
-    return 2048
+        return _FLAT_BLOCK_MEDIUM
+    return _FLAT_BLOCK_SMALL
 
 
 def indices_copy(self: torch.Tensor) -> torch.Tensor:
@@ -45,19 +44,5 @@ def indices_copy(self: torch.Tensor) -> torch.Tensor:
             "indices_copy only supports sparse coordinate (coo) tensors, "
             f"but got layout {getattr(self, 'layout', None)}"
         )
-    idx = self._indices()
-    sdim, nnz = idx.shape
-    out = torch.empty((sdim, nnz), dtype=torch.int64, device=idx.device)
-    if nnz > 0:
-        if idx.is_contiguous():
-            numel = sdim * nnz
-            block = _flat_block(numel)
-            grid = (triton.cdiv(numel, block),)
-            indices_copy_flat[grid](idx, out, numel, BLOCK=block, num_warps=_FLAT_WARPS)
-        else:
-            s0, s1 = idx.stride()
-            grid = (sdim, triton.cdiv(nnz, _STRIDED_BLOCK))
-            indices_copy_2d[grid](
-                idx, out, nnz, s0, s1, BLOCK=_STRIDED_BLOCK, num_warps=8
-            )
-    return out
+    numel = self._indices().numel()
+    return indices_copy_impl(self, block=_flat_block(numel))

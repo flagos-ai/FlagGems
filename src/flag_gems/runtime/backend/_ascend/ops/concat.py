@@ -6,6 +6,7 @@
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
 
+import logging
 import math
 from typing import List, Tuple, Union
 
@@ -15,6 +16,8 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+
+logger = logging.getLogger(__name__)
 
 
 @libentry()
@@ -151,6 +154,7 @@ def concat(
     ],
     dim: int = 0,
 ) -> torch.Tensor:
+    logger.debug("GEMS_ASCEND CONCAT")
     A, dim, device, dtype, out_shape = _prepare_inputs(
         A,
         dim,
