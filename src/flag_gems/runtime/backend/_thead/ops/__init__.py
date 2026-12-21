@@ -36,6 +36,7 @@ from .cat import cat, cat_out
 from .cauchy import cauchy_
 from .cholesky_inverse import cholesky_inverse
 from .compute_linear_combination import _compute_linear_combination
+from .conj import _conj
 from .conv2d import conv2d
 from .conv_tbc_backward import conv_tbc_backward
 from .conv_transpose1d import (  # noqa: F401
@@ -144,6 +145,7 @@ from .upsample_lanczos2d_aa_vec import _upsample_lanczos2d_aa_vec
 __all__ = [
     "_adaptive_avg_pool3d_backward",
     "_compute_linear_combination",
+    "_conj",
     "_conv_depthwise2d",
     "_embedding_bag",
     "_embedding_bag_forward_only",
