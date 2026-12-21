@@ -203,6 +203,12 @@ SPECIAL_ROW = Row(
 )
 
 
+pytestmark = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend Triton compiler does not support tl.sort on int64 in _sparse_softmax_backward_data",
+)
+
+
 def _sparse_ref(t):
     r = utils.to_reference(t)
     return r.cpu() if flag_gems.vendor_name == "ascend" else r
