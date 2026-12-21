@@ -202,15 +202,16 @@ SPECIAL_ROW = Row(
 
 
 def _ref(t):
-    """Reference oracle kept on CPU for Kunlunxin.
+    """Reference oracle kept on CPU for Kunlunxin and Ascend.
 
     The device-native ``aten::_sparse_softmax_backward_data`` is unusable on
-    this backend (it fails inside the XPU coalesce/CUB path for ordinary sparse
-    inputs), so the oracle runs on CPU there; upstream keeps
-    ``tu.to_reference`` unchanged (device reference on every other vendor).
+    these backends (XPU fails inside the coalesce/CUB path for ordinary sparse
+    inputs; Ascend NPU reports ERR01007 OPS feature not supported), so the
+    oracle runs on CPU there; upstream keeps ``tu.to_reference`` unchanged
+    (device reference on every other vendor).
     """
     ref = tu.to_reference(t)
-    if flag_gems.vendor_name == "kunlunxin":
+    if flag_gems.vendor_name in ("kunlunxin", "ascend"):
         return ref.cpu()
     return ref
 
@@ -426,9 +427,9 @@ def test_sparse_softmax_backward_data_dispatch():
     idx = torch.tensor([[0, 1], [0, 1]], device=flag_gems.device)
     vals = torch.randn(2, 4, device=flag_gems.device)
     inp = torch.sparse_coo_tensor(idx, vals, (8, 8, 4), device=flag_gems.device)
-    if flag_gems.vendor_name == "kunlunxin":
-        # Device-native sparse softmax is unavailable on this backend; run the
-        # reference on CPU with the same stored values.
+    if flag_gems.vendor_name in ("kunlunxin", "ascend"):
+        # Device-native sparse softmax is unavailable on these backends; run
+        # the reference on CPU with the same stored values.
         ref_idx = idx.cpu()
         ref_inp = torch.sparse_coo_tensor(ref_idx, vals.cpu(), (8, 8, 4))
         ref_out = torch.ops.aten._sparse_softmax(ref_inp, 1)
