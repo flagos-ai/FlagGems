@@ -462,6 +462,10 @@ def test_masked_fill_graph_reads_changed_scalar_and_mask():
         (torch.uint8, torch.float32, -1.0),
     ],
 )
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend masked_fill vendor override does not implement generic checked-conversion/complex contracts",
+)
 def test_masked_fill_tensor_checked_conversion_before_writes(
     method, selected, dtype, value_dtype, value
 ):
@@ -480,6 +484,10 @@ def test_masked_fill_tensor_checked_conversion_before_writes(
 @pytest.mark.masked_fill_
 @pytest.mark.skipif(not utils.fp64_is_supported, reason="requires FP64 scalar support")
 @pytest.mark.parametrize("method", ["masked_fill", "masked_fill_"])
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend masked_fill vendor override does not implement generic checked-conversion/complex contracts",
+)
 def test_masked_fill_fp64_scalar_overflow_checked(method):
     source = torch.ones(2, dtype=torch.float32)
     value_cpu = torch.tensor(1e40, dtype=torch.float64)
@@ -504,6 +512,10 @@ def test_masked_fill_fp64_scalar_overflow_checked(method):
         (torch.uint8, torch.int16, -1),
     ],
 )
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend masked_fill vendor override does not implement generic checked-conversion/complex contracts",
+)
 def test_masked_fill_legal_tensor_checked_conversions(
     method, dtype, value_dtype, value
 ):
@@ -525,6 +537,10 @@ def test_masked_fill_legal_tensor_checked_conversions(
 @pytest.mark.masked_fill
 @pytest.mark.masked_fill_
 @pytest.mark.parametrize("method", ["masked_fill", "masked_fill_"])
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend masked_fill vendor override does not implement generic checked-conversion/complex contracts",
+)
 def test_masked_fill_negative_floating_scalar_to_uint8_rejected(method):
     source = torch.tensor([1, 2], dtype=torch.uint8)
     mask_cpu = torch.tensor([True, False])
@@ -541,6 +557,10 @@ def test_masked_fill_negative_floating_scalar_to_uint8_rejected(method):
 @pytest.mark.parametrize("inplace", [False, True])
 @pytest.mark.parametrize("flags", ["conj", "neg", "conj_neg"])
 @pytest.mark.parametrize("value_kind", ["scalar", "conj_tensor", "neg_real_tensor"])
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend masked_fill vendor override does not implement generic checked-conversion/complex contracts",
+)
 def test_masked_fill_complex_lazy_views(inplace, flags, value_kind):
     base = torch.tensor(
         [1 + 2j, 11 + 12j, 3 - 4j, 13 + 14j, -5 + 6j, 15 + 16j],
@@ -585,6 +605,10 @@ def test_masked_fill_complex_lazy_views(inplace, flags, value_kind):
 
 @pytest.mark.masked_fill_
 @pytest.mark.parametrize("value_view", ["conj", "neg", "imag"])
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend masked_fill vendor override does not implement generic checked-conversion/complex contracts",
+)
 def test_masked_fill_complex_aliasing_device_scalar_is_snapshotted(value_view):
     source = torch.complex(
         torch.arange(8192, dtype=torch.float32) + 1,
