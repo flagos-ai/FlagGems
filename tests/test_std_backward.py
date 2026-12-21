@@ -116,6 +116,14 @@ def test_std_backward_complex(dtype, dim, correction):
     is_ascend = flag_gems.vendor_name == "ascend"
     if is_ascend and dtype == torch.complex128:
         pytest.skip("complex128 is not supported on Ascend")
+    if flag_gems.vendor_name == "enflame" and (
+        dtype == torch.complex128 or not utils.TO_CPU
+    ):
+        pytest.skip(
+            "enflame GCU has no native FP64 arithmetic for complex128 and "
+            "device ATen torch.std aborts on complex inputs; "
+            "complex64 runs only with --ref cpu"
+        )
     sample_device = "cpu" if is_ascend else flag_gems.device
     sample = torch.randn(3, 4, dtype=dtype, device=sample_device)
     inp = sample.to(flag_gems.device).detach().requires_grad_()

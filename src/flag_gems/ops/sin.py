@@ -18,7 +18,6 @@ import triton
 import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic
-from flag_gems.utils.triton_lang_helper import tl_extra_shim
 
 logger = logging.getLogger(__name__)
 
@@ -26,11 +25,7 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
 @triton.jit
 def sin_func(x):
-    if x.dtype == tl.float64:
-        result = tl_extra_shim.sin(x)
-    else:
-        result = tl.sin(x.to(tl.float32))
-    return result
+    return tl.sin(x.to(tl.float32))
 
 
 def sin(A):

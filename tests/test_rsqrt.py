@@ -118,17 +118,11 @@ def test_rsqrt_backward_noncontiguous(dtype):
 def test_rsqrt_backward_single_kernel():
     if flag_gems.vendor_name in ("enflame", "ascend"):
         pytest.skip(
-            "torch.profiler reports no device kernel timings on this backend "
-            "(device_time_total stays 0), so launch-count assertions are unverifiable"
+            "enflame GCU torch.profiler reports no device kernel timings on this "
+            "backend (device_time_total stays 0), so launch-count assertions are "
+            "unverifiable"
         )
-    from torch.profiler import ProfilerActivity, profile, supported_activities
-
-    activities = supported_activities()
-    activity = getattr(ProfilerActivity, flag_gems.device.upper(), None)
-    if activity not in activities:
-        activity = getattr(ProfilerActivity, "PrivateUse1", None)
-    if activity not in activities:
-        pytest.skip(f"Device kernel profiling is unavailable on {flag_gems.device}")
+    from torch.profiler import ProfilerActivity, profile
 
     inp = (
         torch.rand((64, 96), dtype=torch.float32, device=flag_gems.device) + 1.0
@@ -136,7 +130,7 @@ def test_rsqrt_backward_single_kernel():
     grad = torch.randn((64, 96), dtype=torch.float32, device=flag_gems.device)
     out = flag_gems.rsqrt(inp)
 
-    with profile(activities=[activity]) as prof:
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
         torch.autograd.grad(out, inp, grad)
         flag_gems.runtime.torch_device_fn.synchronize()
 
