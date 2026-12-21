@@ -381,7 +381,8 @@ def build_comment(label: str, reason: str, updated_str: str) -> str:
         f"- **Status label**: `{label}`\n"
         f"- **Reason**: {reason}\n"
         f"- **Checked at**: {updated_str} (UTC)\n\n"
-        f"> To update this status, address the items above or edit the PR description; this card will refresh automatically on the next patrol run."
+        "> To update this status, address the items above or edit the PR description; "
+        "this card will refresh automatically on the next patrol run."
     )
 
 
