@@ -113,3 +113,20 @@ def test_cat_out():
         dtypes=consts.FLOAT_DTYPES + consts.INT_DTYPES,
     )
     bench.run()
+
+
+class AscendCatBenchmark(base.Benchmark):
+    def get_input_iter(self, dtype):
+        xs = [
+            torch.randint(0, 128, (32768, 2, 8), dtype=dtype, device=self.device)
+            for _ in range(3)
+        ]
+        yield xs, {"dim": 2}
+
+
+@pytest.mark.cat
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend cat workload")
+def test_cat_ascend_tiles():
+    bench = AscendCatBenchmark(op_name="cat", torch_op=torch.cat, dtypes=[torch.int64])
+    bench.set_gems(flag_gems.cat)
+    bench.run()

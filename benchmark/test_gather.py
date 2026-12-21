@@ -90,3 +90,21 @@ def test_gather_backward():
     )
 
     bench.run()
+
+
+class AscendGatherBenchmark(base.Benchmark):
+    def get_input_iter(self, dtype):
+        rows, width, k = (1024, 2048, 512) if dtype == torch.int32 else (32768, 3, 4)
+        x = torch.randint(-128, 128, (rows, width), dtype=dtype, device=self.device)
+        idx = torch.randint(0, width, (rows, k), device=self.device)
+        yield x, 1, idx
+
+
+@pytest.mark.gather
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend gather workload")
+def test_gather_ascend_tiles():
+    bench = AscendGatherBenchmark(
+        op_name="gather", torch_op=torch.gather, dtypes=[torch.int32, torch.int64]
+    )
+    bench.set_gems(flag_gems.gather)
+    bench.run()

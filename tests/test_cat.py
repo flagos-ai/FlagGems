@@ -362,3 +362,36 @@ def test_cat_meta_tensor(requires_grad):
         [torch.empty((0,), device="meta", dtype=torch.float32)], dim=0
     )
     assert empty.is_meta and empty.shape == (0,)
+
+
+@pytest.mark.cat
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend cat fast path")
+@pytest.mark.parametrize(
+    "shapes,dim,dtype",
+    [
+        ([(131, 2, 8)] * 3, -1, torch.int64),
+        ([(2, 1), (2, 5)], 1, torch.int64),
+        ([(4, 3), (4, 6)], 1, torch.int32),
+        ([(1,), (1,)], 0, torch.int64),
+        ([(61,), (3,), (5,)], 0, torch.int64),
+        ([(129, 512)] * 2, 1, torch.bfloat16),
+        ([(127, 32), (1, 32), (29, 32)], 0, torch.float32),
+        ([(1,), (31,)], 0, torch.bool),
+        ([(1,), (2,), (3,), (4,), (5,)], 0, torch.int64),
+        ([(2, 7)] * 7, 0, torch.float32),
+        ([(416, 512)] * 2, 1, torch.float32),
+    ],
+)
+def test_cat_ascend_trace_tiles(shapes, dim, dtype):
+    xs = [
+        torch.randint(
+            0, 2 if dtype == torch.bool else 32, s, device=flag_gems.device
+        ).to(dtype)
+        for s in shapes
+    ]
+    expected = torch.cat(xs, dim)
+    result = flag_gems.cat(xs, dim)
+    assert torch.equal(result, expected)
+    out = torch.empty_like(expected)
+    assert flag_gems.cat_out(xs, dim, out=out) is out
+    assert torch.equal(out, expected)
