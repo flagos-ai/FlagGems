@@ -265,7 +265,9 @@ def reference_output(op, case, refs):
             for (i, value) in enumerate(result)
         )
     )
-    if utils.TO_CPU:
+    # Ascend returns FP32 parameter gradients. As in test_layer_norm_backward,
+    # check the generic kernel against the reference in the input dtype.
+    if utils.TO_CPU or flag_gems.vendor_name == "ascend":
         return tuple(
             (x.to(case.args[0].dtype) if x is not None else None for x in result)
         )
@@ -472,9 +474,9 @@ def test_empty_normalized_dimension(dtype, shape, normalized, affine, mask):
     x = torch.empty(shape, dtype=dtype, device=flag_gems.device)
     w = torch.empty(normalized, dtype=dtype, device=x.device) if affine else None
     b = torch.empty_like(w) if affine else None
-    # MUDNN rejects empty normalized dimensions before backward is reached.
+    # Vendor libraries differ on empty dimensions and missing affine tensors.
     # Keep the full case matrix and compare against native CPU semantics there.
-    reference_x = x.cpu() if flag_gems.vendor_name == "mthreads" else x
+    reference_x = x.cpu() if flag_gems.vendor_name in ("mthreads", "ascend") else x
     reference_w = w.to(reference_x.device) if w is not None else None
     reference_b = b.to(reference_x.device) if b is not None else None
     grad, mean, rstd = torch.ops.aten.native_layer_norm(
