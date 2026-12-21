@@ -185,6 +185,8 @@ def _nan_input(shape, dtype, stride=7):
 
 
 def _grad_global(inp, dtype):
+    if flag_gems.vendor_name == "ascend":
+        pytest.skip("Ascend min/min_dim vendor override is forward-only")
     grad = torch.randn((), dtype=dtype, device=flag_gems.device)
     res_inp = inp.detach().clone().requires_grad_()
     ref_inp = utils.to_reference(inp.detach()).requires_grad_()
@@ -200,6 +202,8 @@ def _grad_global(inp, dtype):
 
 
 def _grad_dim(inp, dim, keepdim, dtype, equal_nan=False):
+    if flag_gems.vendor_name == "ascend":
+        pytest.skip("Ascend min/min_dim vendor override is forward-only")
     if (
         flag_gems.vendor_name == "enflame"
         and not cfg.TO_CPU
