@@ -545,7 +545,10 @@ def _cat_infer_meta(
 
 @torch.library.custom_op("flag_gems::_cat_graph_v1", mutates_args=())
 def _cat_graph(tensors: Sequence[torch.Tensor], dim: int = 0) -> torch.Tensor:
-    # Opaque to tracing: only real tensors reach the original Triton wrapper.
+    if tensors and tensors[0].device.type == "npu":
+        from flag_gems.runtime.backend._ascend.ops.cat import _cat_impl
+
+        return _cat_impl(tensors, dim)
     return _cat_forward(tensors, dim)
 
 
@@ -667,6 +670,7 @@ def cat_out(
 
 
 def cat(A, dim=0):
+    logger.debug("GEMS CAT")
     tensors = tuple(A)
     if _needs_graph_op(tensors):
         return _cat_graph(list(tensors), dim)

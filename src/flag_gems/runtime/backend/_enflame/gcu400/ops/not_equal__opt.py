@@ -42,7 +42,7 @@ import triton.language as tl
 
 from flag_gems.runtime import device
 
-from .not_equal import not_equal_func
+from .not_equal import not_equal_broadcast, not_equal_func
 
 logger = logging.getLogger(__name__)
 device = device.name
@@ -91,7 +91,7 @@ def not_equal(A, B):
             B = B.to(A.device)
         else:
             A = A.to(B.device)
-    logger.debug("GEMS_ENFLAME NOT_EQUAL")
+    logger.debug("GEMS_ENFLAME_GCU400 NOT_EQUAL")
     if (
         A.dtype is B.dtype
         and A.dtype in _FAST_DTYPES
@@ -127,4 +127,6 @@ def not_equal(A, B):
                 num_warps=num_warps,
             )
             return out
+    if A.shape != B.shape and not (A.is_complex() or B.is_complex()):
+        return not_equal_broadcast(A, B)
     return not_equal_func(A, B)

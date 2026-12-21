@@ -32,6 +32,7 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, pointwise_dynamic
 from flag_gems.utils.codegen_config_utils import CodeGenConfig, get_codegen_config
+from flag_gems.utils.type_utils import convert_scalar_to_dtype
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +58,13 @@ _OPT_CONFIG = CodeGenConfig(
 )
 @triton.jit
 def clip_func(x, mini, maxi):
-    return tl.minimum(maxi, tl.maximum(mini, x.to(tl.float32)))
+    if tl.constexpr(x.dtype.is_floating()):
+        x = x.to(tl.float32)
+    return tl.minimum(
+        maxi,
+        tl.maximum(mini, x, propagate_nan=tl.PropagateNan.ALL),
+        propagate_nan=tl.PropagateNan.ALL,
+    )
 
 
 @pointwise_dynamic(
@@ -67,7 +74,9 @@ def clip_func(x, mini, maxi):
 )
 @triton.jit
 def clip_func_min(x, mini):
-    return tl.maximum(mini, x.to(tl.float32))
+    if tl.constexpr(x.dtype.is_floating()):
+        x = x.to(tl.float32)
+    return tl.maximum(mini, x, propagate_nan=tl.PropagateNan.ALL)
 
 
 @pointwise_dynamic(
@@ -77,7 +86,9 @@ def clip_func_min(x, mini):
 )
 @triton.jit
 def clip_func_max(x, maxi):
-    return tl.minimum(maxi, x.to(tl.float32))
+    if tl.constexpr(x.dtype.is_floating()):
+        x = x.to(tl.float32)
+    return tl.minimum(maxi, x, propagate_nan=tl.PropagateNan.ALL)
 
 
 @libentry()
@@ -104,44 +115,60 @@ def clip_scalar_flat_kernel(
             if BODY == 2:
                 x = tl.load(x_ptr + off).to(tl.float32)
                 if HAS_MIN and HAS_MAX:
-                    v = tl.minimum(maxi, tl.maximum(mini, x))
+                    v = tl.minimum(
+                        maxi,
+                        tl.maximum(mini, x, propagate_nan=tl.PropagateNan.ALL),
+                        propagate_nan=tl.PropagateNan.ALL,
+                    )
                 elif HAS_MIN:
-                    v = tl.maximum(mini, x)
+                    v = tl.maximum(mini, x, propagate_nan=tl.PropagateNan.ALL)
                 else:
-                    v = tl.minimum(maxi, x)
+                    v = tl.minimum(maxi, x, propagate_nan=tl.PropagateNan.ALL)
                 tl.store(out_ptr + off, v.to(out_ptr.dtype.element_ty))
             else:
                 x = tl.load(x_ptr + off)
                 lo = mini.to(x_ptr.dtype.element_ty)
                 hi = maxi.to(x_ptr.dtype.element_ty)
                 if HAS_MIN and HAS_MAX:
-                    v = tl.minimum(hi, tl.maximum(lo, x))
+                    v = tl.minimum(
+                        hi,
+                        tl.maximum(lo, x, propagate_nan=tl.PropagateNan.ALL),
+                        propagate_nan=tl.PropagateNan.ALL,
+                    )
                 elif HAS_MIN:
-                    v = tl.maximum(lo, x)
+                    v = tl.maximum(lo, x, propagate_nan=tl.PropagateNan.ALL)
                 else:
-                    v = tl.minimum(hi, x)
+                    v = tl.minimum(hi, x, propagate_nan=tl.PropagateNan.ALL)
                 tl.store(out_ptr + off, v)
         else:
             mask = off < N_total
             if BODY == 2:
                 x = tl.load(x_ptr + off, mask=mask).to(tl.float32)
                 if HAS_MIN and HAS_MAX:
-                    v = tl.minimum(maxi, tl.maximum(mini, x))
+                    v = tl.minimum(
+                        maxi,
+                        tl.maximum(mini, x, propagate_nan=tl.PropagateNan.ALL),
+                        propagate_nan=tl.PropagateNan.ALL,
+                    )
                 elif HAS_MIN:
-                    v = tl.maximum(mini, x)
+                    v = tl.maximum(mini, x, propagate_nan=tl.PropagateNan.ALL)
                 else:
-                    v = tl.minimum(maxi, x)
+                    v = tl.minimum(maxi, x, propagate_nan=tl.PropagateNan.ALL)
                 tl.store(out_ptr + off, v.to(out_ptr.dtype.element_ty), mask=mask)
             else:
                 x = tl.load(x_ptr + off, mask=mask)
                 lo = mini.to(x_ptr.dtype.element_ty)
                 hi = maxi.to(x_ptr.dtype.element_ty)
                 if HAS_MIN and HAS_MAX:
-                    v = tl.minimum(hi, tl.maximum(lo, x))
+                    v = tl.minimum(
+                        hi,
+                        tl.maximum(lo, x, propagate_nan=tl.PropagateNan.ALL),
+                        propagate_nan=tl.PropagateNan.ALL,
+                    )
                 elif HAS_MIN:
-                    v = tl.maximum(lo, x)
+                    v = tl.maximum(lo, x, propagate_nan=tl.PropagateNan.ALL)
                 else:
-                    v = tl.minimum(hi, x)
+                    v = tl.minimum(hi, x, propagate_nan=tl.PropagateNan.ALL)
                 tl.store(out_ptr + off, v, mask=mask)
 
 
@@ -240,6 +267,10 @@ def _flat_plan(A):
 def clip(A, mini=None, maxi=None):
     if mini is None and maxi is None:
         raise ValueError("At least one of mini or maxi must not be None")
+    if maxi is not None:
+        maxi = convert_scalar_to_dtype(maxi, A.dtype)
+    if mini is not None:
+        mini = convert_scalar_to_dtype(mini, A.dtype)
     if _flat_eligible(A, mini, maxi):
         plan = _flat_plan(A)
         if plan is not None:

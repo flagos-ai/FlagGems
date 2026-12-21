@@ -106,7 +106,7 @@ def clamp_max_backward(grad_output, self, max_value, bound=None):
     already dtype-rounded scalar from the forward to avoid a host-side
     conversion on every backward call.
     """
-    logger.debug("GEMS KUNLUNXIN CLAMP_MAX_BACKWARD")
+    logger.debug("GEMS_KUNLUNXIN CLAMP_MAX_BACKWARD")
     # Both inputs are read as a flat contiguous run; an expanded or permuted
     # upstream gradient (the common case for broadcast backward) would
     # otherwise be indexed linearly and silently produce wrong values.

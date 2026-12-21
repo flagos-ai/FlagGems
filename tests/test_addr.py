@@ -242,10 +242,10 @@ def test_addr_backward_empty_dimensions(M, N, dtype):
 @pytest.mark.addr_backward
 def test_addr_backward_fused_kernel_count():
     """Input and both vector gradients are emitted by one Triton launch."""
-    if flag_gems.vendor_name == "enflame":
+    if flag_gems.vendor_name in ("enflame", "ascend"):
         pytest.skip(
-            "enflame: torch.profiler does not report GCU kernel device_time_total; "
-            "single-launch contract unmeasurable on this backend"
+            "enflame/ascend: torch.profiler does not report GCU/NPU kernel "
+            "device_time_total for this backend"
         )
     from torch.profiler import ProfilerActivity, profile
 

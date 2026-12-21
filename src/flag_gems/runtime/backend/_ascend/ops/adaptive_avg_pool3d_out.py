@@ -37,11 +37,15 @@ All accumulation is fp32 with a single fp32 division by the window volume and a
 cast to the output dtype, matching ATen's opmath behaviour.
 """
 
+import logging
+
 import torch
 import torch_npu  # noqa: F401  (must be imported before triton in this env)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------- helpers
 
@@ -114,7 +118,9 @@ def _pool_global_kernel(
             acc += tl.where(
                 idx < rem, tle.dsa.to_tensor(buf, writable=False).to(tl.float32), 0.0
             )
-        res = tl.sum(acc, axis=0) / SPAN.to(tl.float32)
+        # SPAN is specialized to a plain Python int when it equals 1, so it has
+        # no ``.to`` method; dividing by it promotes the fp32 accumulator.
+        res = tl.sum(acc, axis=0) / SPAN
         tl.store(out_ptr + n * son + c * soc, res.to(out_ptr.dtype.element_ty))
 
 
@@ -270,6 +276,7 @@ def _normalize_output_size(output_size, spatial):
 
 
 def adaptive_avg_pool3d_out(self, output_size=None, out=None, *args, **kwargs):
+    logger.debug("GEMS_ASCEND ADAPTIVE_AVG_POOL3D_OUT")
     x = self
     if output_size is None:
         output_size = kwargs.pop("output_size", None)
@@ -400,3 +407,54 @@ def adaptive_avg_pool3d_out(self, output_size=None, out=None, *args, **kwargs):
         BLOCK_OW=_next_pow2(OW),
     )
     return out
+
+
+def _adaptive_avg_pool3d(self, output_size):
+    logger.debug("GEMS_ASCEND _ADAPTIVE_AVG_POOL3D")
+    x = self
+    if x.dim() == 5:
+        lead = (x.shape[0], x.shape[1])
+        spatial = x.shape[2:]
+    elif x.dim() == 4:
+        lead = (x.shape[0],)
+        spatial = x.shape[1:]
+    else:
+        raise ValueError(
+            "adaptive_avg_pool3d: input must be 4D (C, D, H, W) or 5D (N, C, D, H, W)"
+        )
+    OD, OH, OW = _normalize_output_size(output_size, spatial)
+    out = torch.empty(
+        (*lead, OD, OH, OW), dtype=x.dtype, device=x.device, layout=x.layout
+    )
+    adaptive_avg_pool3d_out(x, (OD, OH, OW), out=out)
+    return out
+
+
+class _AscendAdaptiveAvgPool3dFunction(torch.autograd.Function):
+    """Autograd wrapper for the plain ``aten::adaptive_avg_pool3d`` overload."""
+
+    @staticmethod
+    def forward(ctx, input, output_size):
+        ctx.input_was_4d = input.dim() == 4
+        ctx.save_for_backward(input)
+        return _adaptive_avg_pool3d(input, output_size)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        from flag_gems.ops.adaptive_avg_pool3d_backward import (
+            _adaptive_avg_pool3d_backward,
+        )
+
+        (input,) = ctx.saved_tensors
+        if ctx.input_was_4d:
+            grad_input = _adaptive_avg_pool3d_backward(
+                grad_output.unsqueeze(0), input.unsqueeze(0)
+            ).squeeze(0)
+        else:
+            grad_input = _adaptive_avg_pool3d_backward(grad_output, input)
+        return grad_input, None
+
+
+def adaptive_avg_pool3d(input, output_size):
+    logger.debug("GEMS_ASCEND ADAPTIVE_AVG_POOL3D")
+    return _AscendAdaptiveAvgPool3dFunction.apply(input, output_size)
