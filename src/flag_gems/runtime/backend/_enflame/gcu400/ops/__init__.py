@@ -274,6 +274,7 @@ from .elu_backward_out import elu_backward_out
 from .eq import eq, eq_scalar, equal
 from .erf import erf, erf_
 from .erf_backward import erf_backward
+from .erfc_backward import erfc_backward
 from .erfinv_ import erfinv, erfinv_
 from .erfinv_backward import erfinv_backward
 from .exp import exp, exp_, exp_out
@@ -1235,6 +1236,7 @@ from .fake_quantize_per_tensor_affine_cachemask_backward import (
 )
 from .feature_alpha_dropout import feature_alpha_dropout
 from .feature_alpha_dropout_ import feature_alpha_dropout_
+from .fft_c2r_backward import fft_c2r_backward
 from .fft_ifftshift import fft_ifftshift
 from .fft_irfftn import fft_irfftn
 from .fft_rfft import fft_rfft
@@ -2599,6 +2601,7 @@ __all__ = [
     "erf_backward",
     "erfc",
     "erfc_",
+    "erfc_backward",
     "erfinv",
     "erfinv_",
     "erfinv_backward",
@@ -2627,6 +2630,7 @@ __all__ = [
     "feature_alpha_dropout_",
     "feature_dropout",
     "feature_dropout_",
+    "fft_c2r_backward",
     "fft_ifftshift",
     "fft_irfftn",
     "fft_rfft",
