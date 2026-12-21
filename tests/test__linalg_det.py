@@ -167,6 +167,10 @@ def test_accuracy_linalg_det(shape, dtype):
 @pytest.mark.parametrize(
     "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
 )
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="BiShengIR compiler failure on Ascend for _linalg_det backward kernel",
+)
 def test_accuracy_linalg_det_backward(shape, dtype):
     torch.manual_seed(20261119)
     n = shape[-1]
@@ -223,6 +227,10 @@ def test_accuracy_linalg_det_backward(shape, dtype):
 @pytest.mark.parametrize(
     "dtype", [torch.float32, pytest.param(torch.float64, marks=_SKIP_FP64)]
 )
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="BiShengIR compiler failure on Ascend for _linalg_det backward kernel",
+)
 def test_accuracy_linalg_det_backward_noncontiguous(dtype):
     torch.manual_seed(7)
     n = 6
@@ -266,6 +274,10 @@ def test_accuracy_linalg_det_backward_noncontiguous(dtype):
         ),
     ],
 )
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="BiShengIR compiler failure on Ascend for _linalg_det backward kernel",
+)
 def test_accuracy_linalg_det_backward_singular(dtype, matrix, cofactors):
     # The determinant is a polynomial. Its derivative is the cofactor
     # matrix even when no inverse exists.
@@ -285,6 +297,10 @@ def test_accuracy_linalg_det_backward_singular(dtype, matrix, cofactors):
 
 @pytest.mark.linalg_det_backward
 @pytest.mark.parametrize("case", ["pivoted", "singular", "underflow", "noncontiguous"])
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="BiShengIR compiler failure on Ascend for _linalg_det backward kernel",
+)
 def test_linalg_det_backward_128_special_cases(case):
     # Check the specialized path against a CPU float64 adjugate / inverse.
     n = 128
