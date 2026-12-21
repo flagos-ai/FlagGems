@@ -84,6 +84,7 @@ def batch_norm_no_update_backward_kernel(
     input_grad_feat_stride,
     input_grad_spatial_stride,
     eps,
+    has_weight: tl.constexpr,
     input_grad_mask: tl.constexpr,
     weight_grad_mask: tl.constexpr,
     bias_grad_mask: tl.constexpr,
@@ -112,7 +113,7 @@ def batch_norm_no_update_backward_kernel(
 
     running_mean = tl.load(feat_pid + running_mean_pointer).to(acc_dtype)
     inv_std = 1.0 / tl.sqrt(tl.load(feat_pid + running_var_pointer).to(acc_dtype) + eps)
-    if weight_pointer:
+    if has_weight:
         weight = tl.load(feat_pid + weight_pointer).to(acc_dtype)
         scale = weight * inv_std
     else:
@@ -383,6 +384,7 @@ def batch_norm_no_update_backward(
             *input_3d.stride(),
             *input_grad_strides,
             eps,
+            has_weight=weight is not None,
             input_grad_mask=bool(output_mask[0]),
             weight_grad_mask=bool(output_mask[1]),
             bias_grad_mask=bool(output_mask[2]),
