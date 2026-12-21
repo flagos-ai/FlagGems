@@ -56,6 +56,20 @@ def isolate_matmul_precision():
         torch.backends.cuda.matmul.fp32_precision = previous
 
 
+def _use_vendor_backward(dtype):
+    """Whether the cuDNN vendor backward is a trustworthy reference.
+
+    Iluvatar's IXDNN fp16 backward is inaccurate (candidate matches the native
+    fp32 nn.LSTM autograd oracle exactly), so fp16 uses the device-independent
+    nn.LSTM reference instead; fp32 keeps the vendor reference.
+    """
+    return (
+        not ATEN_REFERENCE_UNSUPPORTED
+        and dtype != torch.bfloat16
+        and not (flag_gems.vendor_name == "iluvatar" and dtype == torch.float16)
+    )
+
+
 def _cudnn_rnn_backward_ref(
     input,
     weight,
@@ -79,7 +93,7 @@ def _cudnn_rnn_backward_ref(
     dtype, computed in fp32 on the host because the fused LSTM cell backward
     kernel is missing there as well.
     """
-    if not ATEN_REFERENCE_UNSUPPORTED and dtype != torch.bfloat16:
+    if _use_vendor_backward(dtype):
         return None  # caller uses the cuDNN reserve/weight_buf path
 
     # bfloat16: autograd over native nn.LSTM forward, computed in fp32.
@@ -87,7 +101,12 @@ def _cudnn_rnn_backward_ref(
     # (ATEN_REFERENCE_UNSUPPORTED) the whole golden -- including the fused
     # LSTM cell backward used by autograd -- is computed on the host instead,
     # and the gradients are moved back to the input device for comparison.
-    ref_device = torch.device("cpu") if ATEN_REFERENCE_UNSUPPORTED else input.device
+    ref_device = (
+        torch.device("cpu")
+        if ATEN_REFERENCE_UNSUPPORTED
+        or (flag_gems.vendor_name == "iluvatar" and dtype == torch.float16)
+        else input.device
+    )
     seq_len, batch, input_size = input.shape
     rnn = torch.nn.LSTM(input_size, hidden_size, 1).to(
         device=ref_device, dtype=torch.float32
@@ -218,7 +237,7 @@ def test_cudnn_rnn_backward(shape, dtype):
 
     # Reference backward: cuDNN path for fp16/fp32, autograd (native) for bf16,
     # and for every dtype on backends without the aten cuDNN kernels.
-    if not ATEN_REFERENCE_UNSUPPORTED and dtype != torch.bfloat16:
+    if _use_vendor_backward(dtype):
         ref_out = torch.ops.aten._cudnn_rnn_backward(
             input,
             weight,

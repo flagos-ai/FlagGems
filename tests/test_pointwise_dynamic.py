@@ -392,6 +392,12 @@ def test_dynamic_function_with_predefined_out_rejects_unsafe_cast(
 
     utils.gems_assert_equal(out, utils.to_reference(before))
 
+    # Output buffers are keyword-only; reject extra positional arguments.
+    with pytest.raises(ValueError, match="same length"):
+        add_func(x, y, out)
+
+    utils.gems_assert_equal(out, utils.to_reference(before))
+
 
 @pytest.mark.parametrize("use_block_pointer", USE_BLOCK_POINTER)
 @pytest.mark.skipif(

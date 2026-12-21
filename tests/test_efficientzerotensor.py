@@ -27,8 +27,12 @@ from . import accuracy_utils as utils
 # (data_ptr != 0, non-zero strides) instead of a ZeroTensor, so it cannot act as
 # the metadata reference and the "reject a ZeroTensor out" path never triggers.
 # Tests that rely on it are skipped there rather than compared against a wrong
-# reference.
-_BACKEND_HAS_ZEROTENSOR_REFERENCE = flag_gems.vendor_name != "enflame"
+# reference.  Ascend's native aten::_efficientzerotensor likewise returns a
+# materialised tensor with a non-zero data_ptr (measured: res.data_ptr() == 0
+# for the FlagGems ZeroTensor vs 20616935636992 for the native reference), so
+# the same metadata and rejection checks have no native ZeroTensor to compare
+# against.
+_BACKEND_HAS_ZEROTENSOR_REFERENCE = flag_gems.vendor_name not in ("enflame", "ascend")
 _skip_without_zerotensor_reference = pytest.mark.skipif(
     not _BACKEND_HAS_ZEROTENSOR_REFERENCE,
     reason="aten::_efficientzerotensor does not build a real ZeroTensor "
@@ -191,7 +195,9 @@ def _assert_zeroed(tensor):
 def test_efficientzerotensor_out_dtype_matrix(dtype):
     # Every dtype native aten::_efficientzerotensor.out supports must fill:
     # byte-wise fallback covers complex and float8 pointers Triton cannot use.
-    out = torch.ones((2, 3), dtype=dtype, device=flag_gems.device)
+    # Build the ones on CPU then copy: Ascend's aclnnInplaceOne does not accept
+    # complex or float8 output dtypes, while the device copy handles them.
+    out = torch.ones((2, 3), dtype=dtype).to(flag_gems.device)
     res = flag_gems._efficientzerotensor_out((2, 3), out=out)
     assert res is out
     assert out.dtype == dtype
@@ -245,7 +251,8 @@ def test_efficientzerotensor_out_transposed_view():
 @pytest.mark.underscore_efficientzerotensor
 @_skip_without_complex
 def test_efficientzerotensor_out_complex_gapped():
-    base = torch.ones((4, 6), dtype=torch.complex64, device=flag_gems.device)
+    # Ascend aclnnInplaceOne has no complex kernel; materialise on CPU then copy.
+    base = torch.ones((4, 6), dtype=torch.complex64).to(flag_gems.device)
     out = base[::2]
     assert out.stride() == (12, 1)
     res = flag_gems._efficientzerotensor_out((2, 6), out=out)
@@ -515,6 +522,7 @@ def test_efficientzerotensor_downstream_dispatch(enable_gems_dispatch):
 
 @pytest.mark.efficientzerotensor
 @pytest.mark.underscore_efficientzerotensor
+@_skip_without_zerotensor_reference
 def test_efficientzerotensor_inplace_view_rejected(enable_gems_dispatch):
     # Immutability must survive a view: the ZeroTensor key is propagated by
     # view ops, so writes through the view raise the native error.
