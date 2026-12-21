@@ -85,7 +85,7 @@ def _install_gcu_complex_runtime_shims():
     code from aborting or silently corrupting values.
     """
     current_div = torch.Tensor.__truediv__
-    if not getattr(current_div, "_flaggems_gcu_complex_div_safe", False):
+    if not getattr(torch, "_flaggems_gcu_shim_complex_truediv", False):
 
         def _complex_safe_truediv(self, other):
             if self.is_complex() and self.device.type == "gcu":
@@ -97,9 +97,10 @@ def _install_gcu_complex_runtime_shims():
 
         _complex_safe_truediv._flaggems_gcu_complex_div_safe = True
         torch.Tensor.__truediv__ = _complex_safe_truediv
+        torch._flaggems_gcu_shim_complex_truediv = True
 
     current_add = torch.Tensor.__add__
-    if not getattr(current_add, "_flaggems_gcu_complex_conj_safe", False):
+    if not getattr(torch, "_flaggems_gcu_shim_complex_conj_add", False):
 
         def _conj_safe_add(self, other):
             if self.is_complex() and self.device.type == "gcu":
@@ -123,9 +124,10 @@ def _install_gcu_complex_runtime_shims():
 
         _conj_safe_add._flaggems_gcu_complex_conj_safe = True
         torch.Tensor.__add__ = _conj_safe_add
+        torch._flaggems_gcu_shim_complex_conj_add = True
 
     current_triu = torch.triu
-    if not getattr(current_triu, "_flaggems_gcu_complex_triu_safe", False):
+    if not getattr(torch, "_flaggems_gcu_shim_eigh_complex_triu", False):
 
         def _complex_safe_triu(input, *args, **kwargs):
             if input.is_complex() and input.device.type == "gcu":
@@ -134,9 +136,10 @@ def _install_gcu_complex_runtime_shims():
 
         _complex_safe_triu._flaggems_gcu_complex_triu_safe = True
         torch.triu = _complex_safe_triu
+        torch._flaggems_gcu_shim_eigh_complex_triu = True
 
     current_randn_like = torch.randn_like
-    if not getattr(current_randn_like, "_flaggems_gcu_complex_randn_like_safe", False):
+    if not getattr(torch, "_flaggems_gcu_shim_complex_randn_like", False):
 
         def _complex_safe_randn_like(input, *args, **kwargs):
             if input.is_complex() and input.device.type == "gcu":
@@ -145,6 +148,7 @@ def _install_gcu_complex_runtime_shims():
 
         _complex_safe_randn_like._flaggems_gcu_complex_randn_like_safe = True
         torch.randn_like = _complex_safe_randn_like
+        torch._flaggems_gcu_shim_complex_randn_like = True
 
 
 _install_gcu_complex_runtime_shims()
