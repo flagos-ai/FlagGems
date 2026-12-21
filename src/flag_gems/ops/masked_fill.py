@@ -190,7 +190,7 @@ def _masked_fill(inp, mask, value, *, out=None):
             # This synchronization is necessary for narrowing conversions in
             # eager mode; that value-dependent path is not graph-capturable.
             if value.device.type != "cpu":
-                device_module = torch.get_device_module(value.device.type)
+                device_module = getattr(torch, value.device.type, None)
                 is_capturing = getattr(
                     device_module, "is_current_stream_capturing", None
                 )
