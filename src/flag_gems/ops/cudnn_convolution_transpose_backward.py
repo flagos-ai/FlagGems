@@ -348,7 +348,7 @@ def cudnn_convolution_transpose_backward(
     an Autograd-key fallthrough, so the node ``CudnnConvolutionTranspose`` (in
     ``flag_gems.ops.cudnn_convolution_transpose``) owns the VJP and its
     ``backward`` calls this helper for the ``grad_input`` half, with
-    ``torch.nn.grad.conv2d_weight`` supplying ``grad_weight``. It also remains
+    ``flag_gems.convolution_backward`` supplying ``grad_weight``. It also remains
     directly callable as ``flag_gems.cudnn_convolution_transpose_backward``.
 
     ``allow_tf32`` follows the aten flag's meaning: it only affects fp32, and

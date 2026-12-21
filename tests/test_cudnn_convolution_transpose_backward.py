@@ -26,6 +26,15 @@ from flag_gems.runtime import torch_device_fn
 
 from . import accuracy_utils as utils
 
+_GENERIC_BRIDGE = (
+    flag_gems.cudnn_convolution_transpose.__module__
+    == "flag_gems.ops.cudnn_convolution_transpose"
+)
+_requires_generic_bridge = pytest.mark.skipif(
+    not _GENERIC_BRIDGE,
+    reason="Backend supplies its own transposed convolution backward",
+)
+
 # (input shape, weight shape, padding, output_padding, stride, dilation, groups)
 # Weight follows the transposed-conv layout (C_in, C_out / groups, kH, kW).
 BACKWARD_CASES = [
@@ -69,6 +78,7 @@ def isolate_cudnn_tf32():
 
 
 @pytest.mark.cudnn_convolution_transpose_backward
+@_requires_generic_bridge
 @pytest.mark.skipif(
     flag_gems.vendor_name == "cambricon", reason="Issue #5254: Not supported"
 )
@@ -133,6 +143,7 @@ def test_cudnn_convolution_transpose_backward(
 
 
 @pytest.mark.cudnn_convolution_transpose_backward
+@_requires_generic_bridge
 @pytest.mark.skipif(
     flag_gems.vendor_name == "cambricon", reason="Issue #5254: Not supported"
 )
@@ -163,6 +174,7 @@ def test_cudnn_convolution_transpose_backward_empty_batch():
 
 
 @pytest.mark.cudnn_convolution_transpose_backward
+@_requires_generic_bridge
 @pytest.mark.skipif(
     flag_gems.vendor_name == "cambricon", reason="Issue #5254: Not supported"
 )
@@ -233,8 +245,6 @@ def test_cudnn_convolution_transpose_backward_through_dispatcher():
     if utils.TO_CPU:
         pytest.skip("only_enable registers CUDA kernels; nothing to dispatch on CPU")
 
-    from torch.profiler import ProfilerActivity, profile
-
     # The autouse ``isolate_cudnn_tf32`` fixture already pins cuDNN TF32 off
     # for this test and restores the caller's setting afterwards.
     dtype = torch.float32
@@ -265,21 +275,42 @@ def test_cudnn_convolution_transpose_backward_through_dispatcher():
         res_out = torch.cudnn_convolution_transpose(
             inp, weight, (1, 1), (1, 1), (2, 2), (1, 1), 1, False, False, False
         )
-        assert type(res_out.grad_fn).__name__.startswith("CudnnConvolutionTranspose")
-        # Warm up so the profiler window only holds the steady-state launch.
-        for _ in range(3):
-            torch.autograd.grad(res_out, (inp, weight), out_grad, retain_graph=True)
-        torch_device_fn.synchronize()
-        with profile(activities=[ProfilerActivity.CUDA]) as prof:
-            res_in_grad, _ = torch.autograd.grad(res_out, (inp, weight), out_grad)
-        torch_device_fn.synchronize()
+        if _GENERIC_BRIDGE and inp.is_cuda:
+            from torch.profiler import ProfilerActivity, profile
+
+            assert type(res_out.grad_fn).__name__.startswith(
+                "CudnnConvolutionTranspose"
+            )
+            for _ in range(3):
+                torch.autograd.grad(res_out, (inp, weight), out_grad, retain_graph=True)
+            torch_device_fn.synchronize()
+            with profile(activities=[ProfilerActivity.CUDA]) as prof:
+                res_in_grad, res_w_grad = torch.autograd.grad(
+                    res_out, (inp, weight), out_grad
+                )
+            torch_device_fn.synchronize()
+            kernel_names = {
+                e.key for e in prof.key_averages() if e.self_device_time_total > 0
+            }
+            assert (
+                "_k_main" in kernel_names
+            ), f"Triton backward did not run: {kernel_names}"
+        else:
+            res_in_grad, res_w_grad = torch.autograd.grad(
+                res_out, (inp, weight), out_grad
+            )
     finally:
         lib._destroy()
 
-    kernel_names = {e.key for e in prof.key_averages() if e.self_device_time_total > 0}
-    assert "_k_main" in kernel_names, f"Triton backward did not run: {kernel_names}"
-
-    ref_in_grad, _ = torch.autograd.grad(ref_out, (ref_inp, ref_weight), out_grad)
+    ref_in_grad, ref_w_grad = torch.autograd.grad(
+        ref_out, (ref_inp, ref_weight), out_grad
+    )
+    utils.gems_assert_close(
+        res_w_grad,
+        ref_w_grad,
+        dtype,
+        reduce_dim=inp.shape[0] * inp.shape[2] * inp.shape[3],
+    )
     utils.gems_assert_close(
         res_in_grad,
         ref_in_grad,
@@ -314,6 +345,7 @@ def _weight_tile_elements(cin, cg_g, kw):
 
 
 @pytest.mark.cudnn_convolution_transpose_backward
+@_requires_generic_bridge
 @pytest.mark.skipif(
     flag_gems.vendor_name == "cambricon", reason="Issue #5254: Not supported"
 )
@@ -382,6 +414,7 @@ def test_cudnn_convolution_transpose_backward_wide_channels(cin, cout):
 
 
 @pytest.mark.cudnn_convolution_transpose_backward
+@_requires_generic_bridge
 @pytest.mark.skipif(
     flag_gems.vendor_name == "cambricon", reason="Issue #5254: Not supported"
 )
