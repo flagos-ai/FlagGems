@@ -13689,6 +13689,20 @@ ops:
   - LinearAlg
   stages:
   - alpha: '5.5'
+- id: linalg_solve_ex_backward
+  description: 'The backward computation of `_linalg_solve_ex`, exercised through
+    the autograd of the forward operator. Saves the LU factorization and pivots
+    and replays them to produce grad_A = -gB X^H and grad_B = A^{-H} gX with a
+    fused Triton triangular solve.'
+  for:
+  - _linalg_solve_ex
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - LinearAlg
+  stages:
+  - beta: '5.6'
 - id: linalg_solve_triangular
   description: 'Solves a triangular system of linear equations with a unique solution,
     returning
@@ -16343,6 +16357,21 @@ ops:
   - NeuralNetwork
   stages:
   - alpha: '5.4'
+- id: native_batch_norm_legit_backward
+  description: 'The backward computation of `_native_batch_norm_legit()`, exercised
+    through the autograd of the forward operator. Returns the gradients with respect
+    to the normalized input, the weight and the bias.
+
+    '
+  for:
+  - _native_batch_norm_legit
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - NeuralNetwork
+  stages:
+  - beta: '5.6'
 - id: native_batch_norm_legit_functional
   description: 'Functional version of batch normalization that returns the saved mean
     and inverse standard deviation, along with updated running estimates.
@@ -16797,6 +16826,19 @@ ops:
   - Tensor
   stages:
   - alpha: 5.5.0
+- id: nested_tensor_from_mask_backward
+  description: The backward computation of `_nested_tensor_from_mask`, exercised
+    through autograd. Scatters the packed gradient rows of the nested values buffer
+    back to the padded dense (N, L, D) source layout, zero-filling padding rows.
+  for:
+  - _nested_tensor_from_mask
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Tensor
+  stages:
+  - beta: '5.6'
 - id: nested_tensor_from_mask_left_aligned
   description: 'Checks whether a 3D tensor `t` (N * L * D) combined with a 2D boolean
     padding
@@ -18938,6 +18980,19 @@ ops:
   - NeuralNetwork
   stages:
   - stable: '2.2'
+- id: relu_backward
+  description: Computes the input gradient of ReLU through the forward operator's autograd.
+  for:
+  - relu
+  labels:
+  - aten
+  - Activation
+  - KernelGen
+  - pointwise
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.6'
 - id: remainder
   description: 'Computes Python''s modulus operation entrywise. The result has the
     same sign
@@ -19832,6 +19887,19 @@ ops:
     and the upstream gradient.
   for:
   - rsqrt
+  labels:
+  - aten
+  - KernelGen
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
+- id: rsub_backward
+  description: Computes gradients for the Tensor and Scalar overloads of rsub through autograd.
+  for:
+  - rsub.Scalar
+  - rsub.Tensor
   labels:
   - aten
   - KernelGen
@@ -21694,6 +21762,20 @@ ops:
   - Tensor
   stages:
   - alpha: '5.5'
+- id: sparse_compressed_tensor_backward
+  description: Backward of sparse_compressed_tensor through autograd; the values tensor
+    receives the gradient of the output's values and the integer index tensors are
+    non-differentiable, matching ATen.
+  for:
+  - sparse_compressed_tensor.comp_plain_value
+  - sparse_compressed_tensor.comp_plain_value_size
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: sparse_compressed_tensor_unsafe
   description: 'Assembles a sparse compressed (CSR/CSC/BSR/BSC) tensor from its stored
     components without validating the compressed indices; the payload dtype conversion
@@ -23722,6 +23804,18 @@ ops:
   - Math
   stages:
   - alpha: '5.5'
+- id: standard_gamma_backward
+  description: The backward computation of `_standard_gamma()`, exercised through
+    the autograd of the stochastic forward operator.
+  for:
+  - _standard_gamma
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Math
+  stages:
+  - beta: '5.6'
 - id: standard_gamma_grad
   description: Triton kernel implementation for _standard_gamma_grad.
   for:
