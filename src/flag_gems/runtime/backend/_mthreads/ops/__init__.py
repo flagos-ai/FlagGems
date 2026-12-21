@@ -190,6 +190,7 @@ from .dropout import dropout, dropout_backward
 from .einsum import einsum
 from .embedding_bag import _embedding_bag, _embedding_bag_forward_only
 from .embedding_bag_backward import _embedding_bag_backward
+from .embedding_renorm_ import embedding_renorm_
 from .erfinv import erfinv
 from .erfinv_ import erfinv_
 from .expand_copy import expand_copy
@@ -205,6 +206,7 @@ from .fmod_ import fmod_, fmod_scalar_, fmod_tensor_
 from .fractional_max_pool2d_backward import fractional_max_pool2d_backward
 from .gather import gather, gather_backward
 from .gcd_ import gcd_
+from .gelu_backward import gelu_backward
 from .geometric import geometric, geometric_
 from .greater_ import greater_
 from .grid_sampler_3d import grid_sampler_3d
@@ -255,11 +257,13 @@ from .median import median, median_dim, median_dim_values, median_out
 from .min import min, min_dim
 from .mish import mish
 from .mish_ import mish_
+from .mixed_dtypes_linear import mixed_dtypes_linear
 from .mode import mode
 from .mul import mul, mul_
 from .multiply_ import multiply_
 from .mvlgamma import mvlgamma
 from .nanmedian import nanmedian, nanmedian_dim, nanmedian_dim_values, nanmedian_out
+from .native_multi_head_attention import _native_multi_head_attention
 from .new_zeros import new_zeros
 from .nll_loss2d import nll_loss2d
 from .nonzero_numpy import nonzero_numpy
@@ -322,6 +326,7 @@ from .square_ import square_
 from .tile import tile
 from .topk_w8a16_fp8 import topk_w8a16_fp8
 from .triangular_solve import triangular_solve, triangular_solve_out
+from .triplet_margin_loss import triplet_margin_loss
 from .true_divide import true_divide
 from .true_divide_ import true_divide_
 from .trunc import trunc, trunc_
@@ -468,6 +473,7 @@ __all__ = [
     "_fused_rms_norm_backward",
     "_index_put_impl_",
     "_masked_scale",
+    "_native_multi_head_attention",
     "_thnn_fused_lstm_cell_backward_impl",
     "_unique2",
     "_upsample_bilinear2d_aa",
@@ -526,6 +532,7 @@ __all__ = [
     "dropout",
     "dropout_backward",
     "einsum",
+    "embedding_renorm_",
     "erfinv",
     "erfinv_",
     "expand_copy",
@@ -545,6 +552,7 @@ __all__ = [
     "gather",
     "gather_backward",
     "gcd_",
+    "gelu_backward",
     "geometric",
     "geometric_",
     "greater_",
@@ -607,6 +615,7 @@ __all__ = [
     "min_dim",
     "mish",
     "mish_",
+    "mixed_dtypes_linear",
     "mode",
     "mul",
     "mul_",
@@ -684,6 +693,7 @@ __all__ = [
     "topk_w8a16_fp8",
     "triangular_solve",
     "triangular_solve_out",
+    "triplet_margin_loss",
     "true_divide",
     "true_divide_",
     "true_divide_out",
@@ -778,6 +788,7 @@ if get_device_capability(current_device())[0] >= 3:
     )
 
     if _HAS_TENSOR_DESCRIPTOR:
+        from .addbmm_ import addbmm_  # noqa: F401
         from .addmm import addmm, addmm_dtype, addmm_dtype_out, addmm_out  # noqa: F401
         from .baddbmm import baddbmm, baddbmm_out  # noqa: F401
         from .bmm import bmm, bmm_out  # noqa: F401
@@ -786,6 +797,7 @@ if get_device_capability(current_device())[0] >= 3:
 
         __all__.extend(
             [
+                "addbmm_",
                 "addmm",
                 "addmm_dtype",
                 "addmm_dtype_out",
