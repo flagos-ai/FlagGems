@@ -321,6 +321,10 @@ class GroupedGEMMW8A8Benchmark(base.Benchmark):
             output = torch.empty((m, n), dtype=torch.bfloat16, device="cuda")
             return a, sa[:, None], b, sb[:, :, None], output, indices, lengths
         if self.use_hygon or flag_gems.vendor_name == "enflame":
+            # The enflame native leg is the per-expert aten INT8 GEMM
+            # (aten_int8_grouped_gemm_baseline), which only needs the plain
+            # contiguous operands plus a caller-owned output; the mctlass
+            # workspace / tile-prefix adapter below is MetaX-only.
             lengths = torch.tensor(row["lengths"], dtype=torch.int32, device=a.device)
             indices = torch.repeat_interleave(
                 torch.arange(g, dtype=torch.int32, device=a.device),
