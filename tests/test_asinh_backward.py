@@ -25,7 +25,13 @@ import flag_gems
 from . import accuracy_utils as utils
 
 
-def check_backward(inp, grad_output):
+def _rank9_cpu(tensor):
+    # Select dimension views before copying; Ascend's native copy is rank-limited.
+    tensor = tensor.detach()
+    return torch.stack([tensor.select(0, i).cpu() for i in range(tensor.size(0))])
+
+
+def check_backward(inp, grad_output, *, cpu_reference=None):
     if (
         flag_gems.vendor_name == "enflame"
         and inp.dtype in (torch.float16, torch.bfloat16)
@@ -34,30 +40,41 @@ def check_backward(inp, grad_output):
         pytest.skip(
             "enflame fp16/bf16 backward rounding matches device ATen but differs from CPU ATen by up to 2 ulp"
         )
-    before = inp.detach().clone()
-    # Native CUDA and CPU low-precision rsqrt can round differently. Target
-    # the native device semantics, then move the comparison to CPU if requested.
-    # The FP32 CPU-reference path remains an independent CPU computation.
-    native_cuda_rounding = flag_gems.vendor_name == "nvidia" and inp.dtype in (
-        torch.float16,
-        torch.bfloat16,
-    )
-    ref = inp.detach().clone()
-    if not native_cuda_rounding:
-        ref = utils.to_reference(ref)
+    if cpu_reference is None:
+        before = inp.detach().clone()
+        # Keep the native CUDA low-precision rounding contract.
+        native_cuda_rounding = flag_gems.vendor_name == "nvidia" and inp.dtype in (
+            torch.float16,
+            torch.bfloat16,
+        )
+        ref = inp.detach().clone()
+        if not native_cuda_rounding:
+            ref = utils.to_reference(ref)
+        ref_grad = grad_output.to(ref.device)
+    else:
+        ref, ref_grad = cpu_reference
+        before = ref.detach().clone()
     ref.requires_grad_(True)
     expected_out = torch.asinh(ref)
-    expected = torch.autograd.grad(expected_out, ref, grad_output.to(ref.device))[0]
+    expected = torch.autograd.grad(expected_out, ref, ref_grad)[0]
     out = flag_gems.asinh(inp)
     assert type(out.grad_fn).__name__ == "AsinhFunctionBackward"
     actual = torch.autograd.grad(out, inp, grad_output)[0]
+    if cpu_reference is not None:
+        cmp_out, cmp_actual = _rank9_cpu(out), _rank9_cpu(actual)
+    else:
+        cmp_out, cmp_actual = out, actual
     utils.gems_assert_close(
-        out, utils.to_reference(expected_out), inp.dtype, equal_nan=True
+        cmp_out, utils.to_reference(expected_out), inp.dtype, equal_nan=True
     )
     utils.gems_assert_close(
-        actual, utils.to_reference(expected), inp.dtype, equal_nan=True
+        cmp_actual, utils.to_reference(expected), inp.dtype, equal_nan=True
     )
-    if flag_gems.vendor_name == "enflame" and inp.dim() == 9:
+    if cpu_reference is not None:
+        torch.testing.assert_close(
+            _rank9_cpu(inp), before, equal_nan=True, rtol=0, atol=0
+        )
+    elif flag_gems.vendor_name == "enflame" and inp.dim() == 9:
         torch.testing.assert_close(
             inp.detach().cpu(), before.cpu(), equal_nan=True, rtol=0, atol=0
         )
@@ -109,8 +126,8 @@ def test_asinh_backward_layouts(dtype, layout):
     elif layout == "rank9":
         # Ascend's native RNG accepts at most eight dimensions.
         shape = (2,) * 9
-        inp = torch.randn(math.prod(shape), device=base.device, dtype=dtype)
-        inp = inp.view(shape).transpose(0, 8)
+        input_storage = torch.randn(math.prod(shape), device=base.device, dtype=dtype)
+        inp = input_storage.view(shape).transpose(0, 8)
     else:
         # An NHWC allocation viewed as NCHW also works on devices that
         # reject explicit channels_last conversion.
@@ -121,8 +138,14 @@ def test_asinh_backward_layouts(dtype, layout):
     inp = inp.detach().requires_grad_(True)
     if layout == "rank9":
         # Keep the same transposed input and noncontiguous grad view.
-        grad = torch.randn((inp.numel(), 3), device=inp.device, dtype=dtype)
-        grad = grad.view(*inp.shape, 3)[..., 1]
+        grad_storage = torch.randn((inp.numel(), 3), device=inp.device, dtype=dtype)
+        grad = grad_storage.view(*inp.shape, 3)[..., 1]
+        if flag_gems.vendor_name == "ascend":
+            # Copy low-rank storage, then rebuild the same views on the CPU.
+            ref = input_storage.cpu().view(shape).transpose(0, 8)
+            ref_grad = grad_storage.cpu().view(*shape, 3)[..., 1]
+            check_backward(inp, grad, cpu_reference=(ref, ref_grad))
+            return
     else:
         grad = torch.randn((*inp.shape, 3), device=inp.device, dtype=dtype)[..., 1]
     check_backward(inp, grad)
