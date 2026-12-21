@@ -269,8 +269,11 @@ class LinalgLuFactorExOutBenchmark(base.Benchmark):
                     kwargs = {"pivot": pivot}
                 else:
                     if pivot and VENDOR != "ascend":
-                        # out variant for pivot=True already covered by main benchmark
-                        continue
+                        # Keep the original skip only for NVIDIA; on the other
+                        # non-Ascend vendors _PIVOT_VALUES is [True], so skipping
+                        # it leaves this benchmark without any input case.
+                        if VENDOR == "nvidia":
+                            continue
                     kwargs = {}
                 k = min(inp_shape[-2], inp_shape[-1])
                 batch_shape = inp_shape[:-2]
@@ -282,23 +285,6 @@ class LinalgLuFactorExOutBenchmark(base.Benchmark):
                 info = torch.empty(batch_shape, dtype=torch.int32, device=inp.device)
                 kwargs["out"] = (LU, pivots, info)
                 yield inp, kwargs
-
-        if VENDOR == "enflame":
-            # Off CUDA the loop above skips every pivot value, so this benchmark
-            # would run with no input at all and an empty result crashes
-            # BenchmarkResult.__str__ (consts.py:272).  Emit the same .out case
-            # here so the call form is still measured on this backend.
-            for inp_shape in self.shapes:
-                inp_shape = tuple(inp_shape)
-                k = min(inp_shape[-2], inp_shape[-1])
-                batch_shape = inp_shape[:-2]
-                inp = torch.randn(inp_shape, dtype=dtype, device=self.device)
-                LU = torch.empty(inp.shape, dtype=dtype, device=inp.device)
-                pivots = torch.empty(
-                    (*batch_shape, k), dtype=torch.int32, device=inp.device
-                )
-                info = torch.empty(batch_shape, dtype=torch.int32, device=inp.device)
-                yield inp, {"out": (LU, pivots, info)}
 
 
 @pytest.mark.skip_native(

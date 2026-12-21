@@ -371,6 +371,8 @@ def softmax_backward_out(grad_output, output, dim, input_dtype, *, grad_input):
             f"_softmax_backward_data.out: expected grad_input dtype {input_dtype}, "
             f"got {grad_input.dtype}"
         )
+    if output.numel() == 0:
+        return grad_input
     K = output.numel() // M // N
 
     with torch_device_fn.device(grad_input.device):

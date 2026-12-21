@@ -34,6 +34,10 @@ if flag_gems.vendor_name == "enflame":
 
 
 SHAPES = [
+    (1, 1, 2048),
+    (1, 4, 16384),
+    (64, 4, 16384),
+    (3, 3, 16380),
     (1, 16, 16),
     (16, 1, 128),
     (256, 1, 2048),
@@ -88,9 +92,11 @@ def test_mm_w8a8_int8(shape, dtype):
     reason="INT8 strided matrices",
 )
 @pytest.mark.parametrize("layout", ["row_major", "sliced", "broadcast"])
+@pytest.mark.parametrize("shape", [(17, 35, 67), (1, 1, 2048), (3, 3, 16380)])
 @pytest.mark.mm_w8a8
-def test_mm_w8a8_int8_strides(layout):
-    m, n, k = 17, 35, 67
+def test_mm_w8a8_int8_strides(layout, shape):
+    torch.manual_seed(0)
+    m, n, k = shape
     a = torch.randint(-10, 11, (m, k), device=flag_gems.device, dtype=torch.int8)
     b = torch.randint(-10, 11, (k, n), device=a.device, dtype=torch.int8)
     if layout == "sliced":
@@ -230,6 +236,8 @@ def _assert_reference(a, b, sa, sb, out, bias=None):
         (17, 1, 128),
         (3, 35, 128),
         (4, 127, 4100),
+        (64, 4, 16384),
+        (3, 3, 16380),
         (17, 35, 67),
         (64, 128, 128),
         (1, 32769, 2048),
@@ -276,7 +284,15 @@ def test_scaled_empty_bias(shape):
     reason="torch.cuda stream/CUDAGraph is required",
 )
 @pytest.mark.parametrize(
-    "shape", [(3, 17, 128), (1, 32, 128), (32, 1, 128), (17, 35, 67), (1025, 65, 2048)]
+    "shape",
+    [
+        (3, 17, 128),
+        (1, 32, 128),
+        (32, 1, 128),
+        (17, 35, 67),
+        (1025, 65, 2048),
+        (1, 4, 16384),
+    ],
 )
 @pytest.mark.parametrize("scalar", [False, True])
 def test_scaled_graph_bias_updates(shape, scalar):
@@ -443,7 +459,9 @@ _PREQUANTIZED = ("hygon", "metax", "ascend", "enflame")
         (2, 31, 2048),
         (4, 513, 1024),
         (3, 1025, 1024),
+        (3, 129, 4101),
         (4, 1024, 4097),
+        (33, 257, 4609),
         (98, 2048, 1024),
         (129, 17, 513),
         (2, 3, 131073),
@@ -504,11 +522,13 @@ def test_mixed_scales(a_scalar, b_scalar):
 @pytest.mark.skipif(
     flag_gems.vendor_name not in _PREQUANTIZED, reason="prequantized W8A8 INT8 only"
 )
-def test_graph_updates():
-    a, b, sa, sb = inputs(17, 13, 31)
+@pytest.mark.parametrize("shape", [(17, 13, 31), (3, 129, 4101), (33, 257, 4609)])
+def test_graph_updates(shape):
+    m, n, k = shape
+    a, b, sa, sb = inputs(m, n, k)
     dtype = torch.bfloat16 if flag_gems.vendor_name == "metax" else torch.float32
-    bias = torch.randn(13, device=flag_gems.device, dtype=dtype)
-    out = torch.empty((17, 13), device=flag_gems.device, dtype=dtype)
+    bias = torch.randn(n, device=flag_gems.device, dtype=dtype)
+    out = torch.empty((m, n), device=flag_gems.device, dtype=dtype)
     for _ in range(3):
         flag_gems.mm_w8a8_int8_out(a, b, sa, sb, out=out, bias=bias)
     if not hasattr(torch_device_fn, "CUDAGraph") and flag_gems.vendor_name != "ascend":
