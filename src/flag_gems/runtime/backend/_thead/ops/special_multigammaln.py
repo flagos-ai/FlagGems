@@ -52,6 +52,8 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
+logger = logging.getLogger(__name__)
+
 _LG = logging.getLogger(__name__)
 _LG.setLevel(logging.DEBUG)
 
@@ -471,6 +473,7 @@ def special_multigammaln(self, p):
     # The flaggems pytest asserts the 'GEMS ...' marker in caplog.text; pytest's
     # caplog attaches its handler to the root logger, so only pay the ~0.4us
     # record-handling cost when a root handler can observe the marker.
+    logger.debug("GEMS_THEAD SPECIAL_MULTIGAMMALN")
     if logging.getLogger().handlers:
         _LG.handle(_GEMS_RECORD)
     if p < 1:
