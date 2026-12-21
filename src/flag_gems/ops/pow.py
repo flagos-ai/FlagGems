@@ -15,15 +15,17 @@
 
 import logging
 import math
+from dataclasses import replace
 
 import torch
 import triton
 import triton.language as tl
 
-from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils import tl_extra_shim
 from flag_gems.utils import tl_extra_shim as libdevice
+from flag_gems.utils.codegen_config_utils import get_codegen_config
 
 
 @triton.jit
@@ -87,7 +89,13 @@ def sum_to_shape(grad, shape):
 
 
 @pointwise_dynamic(
-    promotion_methods=[(0, 1, 2, 3, "BOOL_TO_LONG"), (0, 1, 2, 3, "BOOL_TO_LONG")]
+    promotion_methods=[(0, 1, 2, 3, "BOOL_TO_LONG"), (0, 1, 2, 3, "BOOL_TO_LONG")],
+    # Both derivatives together exceed the Ascend 910B unified buffer at 512.
+    config=(
+        replace(get_codegen_config(), max_tile_size=256)
+        if device.vendor_name == "ascend"
+        else None
+    ),
 )
 @triton.jit
 def tensor_tensor_gradient(x, exponent, result, g):
@@ -331,7 +339,8 @@ class _PowTensorTensor(torch.autograd.Function):
         ctx.save_for_backward(x, exponent, result)
         ctx.dense_plan = None
         if (
-            all(ctx.needs_input_grad)
+            device.vendor_name != "ascend"
+            and all(ctx.needs_input_grad)
             and x.dtype in (torch.float16, torch.float32, torch.bfloat16)
             and x.dtype == exponent.dtype == result.dtype
             and x.ndim > 0
