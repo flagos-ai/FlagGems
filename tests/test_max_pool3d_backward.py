@@ -56,6 +56,8 @@ def _native_grad(inp, out_grad, params):
 def test_accuracy_max_pool3d_backward(
     shape, kernel_size, stride, padding, dilation, ceil_mode, dtype
 ):
+    if flag_gems.vendor_name == "ascend" and dilation != 1:
+        pytest.skip("Ascend aclnnMaxPool3dWithArgmax only supports dilation=1")
     params = (kernel_size, stride, padding, dilation, ceil_mode)
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device, requires_grad=True)
     out_grad = torch.randn(
