@@ -21,6 +21,7 @@ import triton.language as tl
 logger = logging.getLogger(__name__)
 
 
+@triton.jit
 def _gammaln_kernel(
     x_ptr, y_ptr, n_elements, SIMPLE_DEG: tl.constexpr, BLOCK: tl.constexpr
 ):
