@@ -203,14 +203,14 @@ SPECIAL_ROW = Row(
 )
 
 
-@pytest.mark.sparse_softmax_backward_data
-@pytest.mark.parametrize("case", CASE_ROWS)
-@pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
 def _sparse_ref(t):
     r = utils.to_reference(t)
     return r.cpu() if flag_gems.vendor_name == "ascend" else r
 
 
+@pytest.mark.sparse_softmax_backward_data
+@pytest.mark.parametrize("case", CASE_ROWS)
+@pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
 def test__sparse_softmax_backward_data(case, dtype):
     grad, output, self_tensor = _make_inputs(case, dtype)
 
