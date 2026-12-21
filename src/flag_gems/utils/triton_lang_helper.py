@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import importlib
+import inspect
 
 import triton
 import triton.language as tl
@@ -1559,8 +1560,32 @@ _FALLBACK_SYMBOLS = {
 }
 
 
+def _is_unimplemented_extern(module, name):
+    """True when the vendor libdevice declares ``name`` but leaves it a stub.
+
+    Some vendor builds (MUSA) list every missing extern as a ``@core.extern``
+    whose body raises NotImplementedError, so ``hasattr`` succeeds while the
+    kernel still fails to compile.
+    """
+    fn = getattr(module, name, None)
+    if fn is None:
+        return False
+    try:
+        return "raise NotImplementedError" in inspect.getsource(inspect.unwrap(fn))
+    except (OSError, TypeError):
+        return False
+
+
 def _patch_missing_symbols(module, names):
     for name in names:
+        # Some vendor libdevice builds expose nearbyint as an unimplemented
+        # stub (MUSA); treat it like a missing symbol so the rint alias below
+        # can take over.
+        if name == "nearbyint" and _is_unimplemented_extern(module, "nearbyint"):
+            replacement = getattr(module, "rint", None)
+            if replacement is not None and not _is_unimplemented_extern(module, "rint"):
+                setattr(module, name, replacement)
+                continue
         if hasattr(module, name):
             continue
         # Some CPU libdevice implementations expose rint but omit nearbyint.
