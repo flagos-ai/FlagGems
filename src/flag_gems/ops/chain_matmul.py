@@ -50,7 +50,17 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
+from flag_gems.utils.device_info import get_max_shared_memory
+
 logger = logging.getLogger(__name__)
+
+# Hygon's clang-18 backend cannot allocate an 'f' constraint for the fp32
+# add.rn.f32 elementwise asm used to keep a separate rounding boundary in the
+# CUTLASS emulation ("couldn't allocate output register for constraint 'f'").
+# A plain add keeps the same value within fp32 tolerance there; the asm stays
+# on the backends whose assembler accepts it.
+_NATIVE_ADD_RN_ASM = tl.constexpr(runtime.device.vendor_name != "hygon")
 
 
 @lru_cache(maxsize=8)
@@ -59,9 +69,13 @@ def _smem_limit(device):
 
     The config table is tuned on a Hopper part (227 KB per block); Ampere and
     earlier archs cap at 163 KB (or less), where a 7-stage 64x64 pipeline
-    already overflows. Falls back to a conservative Ampere budget when the
-    device query is unavailable (non-CUDA backends).
+    already overflows. Hygon's 64 KB is the binding limit that made the naive
+    fallback below emit a 72 KB pipeline and fail at launch, so the Triton
+    backend's own ``max_shared_mem`` is consulted first.
     """
+    limit = get_max_shared_memory()
+    if limit:
+        return limit
     try:
         props = torch.cuda.get_device_properties(device)
         limit = getattr(props, "shared_memory_per_block_optin", None)
@@ -152,14 +166,17 @@ def _gemm(
             )
             part = tl.dot(a, b)
             # Prevent dot/add fusion from erasing the partial rounding boundary.
-            acc = tl.inline_asm_elementwise(
-                "add.rn.f32 $0, $1, $2;",
-                constraints="=f,f,f",
-                args=[acc, part],
-                dtype=tl.float32,
-                is_pure=True,
-                pack=1,
-            )
+            if _NATIVE_ADD_RN_ASM:
+                acc = tl.inline_asm_elementwise(
+                    "add.rn.f32 $0, $1, $2;",
+                    constraints="=f,f,f",
+                    args=[acc, part],
+                    dtype=tl.float32,
+                    is_pure=True,
+                    pack=1,
+                )
+            else:
+                acc = acc + part
     elif MODE == 5:
         # Native CUTLASS WMMA mainloop visits the residual K64 tile first.
         acc = tl.zeros((TM, TN), tl.float32)

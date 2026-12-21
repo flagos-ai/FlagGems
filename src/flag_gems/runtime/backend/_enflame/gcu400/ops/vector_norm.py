@@ -695,7 +695,7 @@ def _launch_dim_norm(x, out, M, N, ord_val):
 
 
 def vector_norm(x, ord=2, dim=None, keepdim=False, dtype=None):
-    logger.debug("GEMS_ENFLAME VECTOR_NORM")
+    logger.debug("GEMS_ENFLAME_GCU400 VECTOR_NORM")
     if dtype is not None:
         if isinstance(dtype, str):
             dtype = getattr(torch, dtype)
@@ -737,3 +737,307 @@ def vector_norm(x, ord=2, dim=None, keepdim=False, dtype=None):
     if not keepdim:
         out = out.squeeze(dim=dim)
     return out
+
+
+def _normalize_reduce_dim(x, dim):
+    if dim is None:
+        return None
+    if isinstance(dim, int):
+        dim = [dim]
+    else:
+        dim = list(dim)
+    if dim:
+        dim = [d % x.ndim for d in dim]
+    return dim
+
+
+def _compress_with_order(x, dims):
+    batch_dim = [i for i in range(x.ndim) if i not in dims]
+    sorted_reduction_dim = sorted(dims, key=lambda d: x.stride()[d], reverse=True)
+    order = batch_dim + sorted_reduction_dim
+    return x.permute(order).contiguous(), order
+
+
+@triton.jit
+def _vnorm_sign(x):
+    """Sign that also propagates NaN, matching ``torch.sgn`` for real tensors."""
+    sign = (x > 0).to(x.dtype) - (x < 0).to(x.dtype)
+    return tl.where(x != x, x, sign)
+
+
+@libentry(cache_binding=True)
+@triton.jit
+def _vnorm_backward_elementwise_kernel(
+    X,
+    Y,
+    G,
+    DX,
+    Total,
+    N,
+    ord,
+    ORD_KIND: tl.constexpr,
+    FULL: tl.constexpr,
+    LARGE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    if LARGE:
+        pid = pid.to(tl.int64)
+    idx = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = idx < Total
+
+    inp_dtype = X.type.element_ty
+    if inp_dtype == tl.float64:
+        acc_dtype = tl.float64
+    else:
+        acc_dtype = tl.float32
+
+    x = tl.load(X + idx, mask=mask, other=0.0).to(acc_dtype)
+    if FULL:
+        y = tl.load(Y).to(acc_dtype)
+        g = tl.load(G).to(acc_dtype)
+    else:
+        row = idx // N
+        y = tl.load(Y + row, mask=mask, other=0.0).to(acc_dtype)
+        g = tl.load(G + row, mask=mask, other=0.0).to(acc_dtype)
+
+    if ORD_KIND == 0:
+        dx = tl.zeros([BLOCK], dtype=acc_dtype)
+    elif ORD_KIND == 3:
+        dx = g * _vnorm_sign(x)
+    elif ORD_KIND == 4:
+        # Scaling keeps the zero test in the fp32 accumulator domain; LLVM
+        # folds a direct compare through the fpext into an f16/bf16 select_cc
+        # that the GCU backend cannot select.
+        y_scaled = y * 2.0
+        dx = tl.where(y_scaled == 0, 0.0, g * x / y)
+    else:
+        zero = tl.zeros([BLOCK], dtype=acc_dtype)
+        expo = zero + (ord - 1.0)
+        y_tile = zero + y
+        value = (
+            g
+            * _vnorm_sign(x)
+            * tl_extra_shim.pow(tl.abs(x), expo)
+            * tl_extra_shim.pow(y_tile, zero + (1.0 - ord))
+        )
+        dx = tl.where(x == 0, 0.0, value)
+
+    tl.store(DX + idx, dx.to(inp_dtype), mask=mask)
+
+
+@libentry(cache_binding=True)
+@triton.jit
+def _vnorm_backward_inf_kernel(
+    X,
+    G,
+    DX,
+    M,
+    N,
+    IS_MAX: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)
+    row_mask = rows < M
+
+    inp_dtype = X.type.element_ty
+    if inp_dtype == tl.float64:
+        acc_dtype = tl.float64
+    else:
+        acc_dtype = tl.float32
+
+    if IS_MAX:
+        ext = tl.full([BLOCK_M, BLOCK_N], value=float("-inf"), dtype=acc_dtype)
+    else:
+        ext = tl.full([BLOCK_M, BLOCK_N], value=float("inf"), dtype=acc_dtype)
+    for off in range(0, N, BLOCK_N):
+        cols = off + tl.arange(0, BLOCK_N)[None, :]
+        mask = row_mask[:, None] & (cols < N)
+        x = tl.load(X + rows[:, None] * N + cols, mask=mask, other=0.0)
+        ax = tl.abs(x.to(acc_dtype))
+        if IS_MAX:
+            ext = tl.maximum(ext, tl.where(mask, ax, float("-inf")))
+        else:
+            ext = tl.minimum(ext, tl.where(mask, ax, float("inf")))
+    if IS_MAX:
+        row_ext = tl.max(ext, axis=1)
+    else:
+        row_ext = tl.min(ext, axis=1)
+
+    # Tie counts are exact in fp32 (they are bounded by the row length).
+    tie = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+    for off in range(0, N, BLOCK_N):
+        cols = off + tl.arange(0, BLOCK_N)[None, :]
+        in_range = cols < N
+        mask = row_mask[:, None] & in_range
+        x = tl.load(X + rows[:, None] * N + cols, mask=mask, other=0.0)
+        ax = tl.abs(x.to(acc_dtype))
+        hit = (ax == row_ext[:, None]) & in_range & row_mask[:, None]
+        tie += tl.where(hit, 1.0, 0.0)
+    tie_count = tl.sum(tie, axis=1)
+
+    for off in range(0, N, BLOCK_N):
+        cols = off + tl.arange(0, BLOCK_N)[None, :]
+        in_range = cols < N
+        mask = row_mask[:, None] & in_range
+        x = tl.load(X + rows[:, None] * N + cols, mask=mask, other=0.0)
+        x = x.to(acc_dtype)
+        g = tl.load(G + rows, mask=row_mask, other=0.0).to(acc_dtype)
+        hit = (tl.abs(x) == row_ext[:, None]) & in_range
+        dx = g[:, None] * _vnorm_sign(x) * hit.to(acc_dtype) / tie_count[:, None]
+        tl.store(DX + rows[:, None] * N + cols, dx.to(inp_dtype), mask=mask)
+
+
+def _vnorm_ord_kind(ord):
+    if ord == 0:
+        return 0
+    if ord == float("inf"):
+        return 1
+    if ord == -float("inf"):
+        return 2
+    if ord == 1:
+        return 3
+    if ord == 2:
+        return 4
+    return 5
+
+
+def _launch_vector_norm_backward(grad_output, x, norm, ord, N, rows, inv_order):
+    grad_output = grad_output.contiguous()
+    g_flat = grad_output.reshape(-1)
+    y_flat = norm.reshape(-1)
+    grad = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+
+    total = x.numel()
+    if total == 0:
+        return grad.permute(inv_order)
+
+    kind = _vnorm_ord_kind(ord)
+    with torch_device_fn.device(x.device):
+        if kind == 1 or kind == 2:
+            block_n = _min(triton.next_power_of_2(N), 1024)
+            block_m = 1
+            grid = (triton.cdiv(rows, block_m),)
+            _vnorm_backward_inf_kernel[grid](
+                x,
+                g_flat,
+                grad,
+                rows,
+                N,
+                IS_MAX=kind == 1,
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+            )
+        else:
+            block = 1024
+            grid = (triton.cdiv(total, block),)
+            _vnorm_backward_elementwise_kernel[grid](
+                x,
+                y_flat,
+                g_flat,
+                grad,
+                total,
+                N,
+                float(ord),
+                ORD_KIND=kind,
+                FULL=rows == 1,
+                LARGE=total > 2147483647,
+                BLOCK=block,
+            )
+    return grad.permute(inv_order)
+
+
+def _vector_norm_impl(x, ord, dim, keepdim, dtype):
+    if dtype is not None:
+        if isinstance(dtype, str):
+            dtype = getattr(torch, dtype)
+        elif not isinstance(dtype, torch.dtype):
+            dtype = torch.float32
+    else:
+        dtype = x.dtype
+    if dtype not in [torch.float16, torch.float32, torch.bfloat16]:
+        raise NotImplementedError(f"vector_norm not implemented for {dtype}")
+
+    dims = _normalize_reduce_dim(x, dim)
+    if (not dims) or len(dims) == x.ndim:
+        dims = list(range(x.ndim))
+        xc, order = _compress_with_order(x, dims)
+        M = xc.numel()
+        norm = torch.empty([1] * x.ndim, dtype=dtype, device=x.device)
+        _launch_global_norm(xc, norm, M, ord, dtype)
+        out = norm if keepdim else norm.squeeze(dim=dims)
+        return out, norm, xc, M, 1, order
+
+    shape = list(x.shape)
+    xc, order = _compress_with_order(x, dims)
+    N = 1
+    for i in dims:
+        N *= shape[i]
+        shape[i] = 1
+    M = xc.numel() // N
+    norm = torch.empty(shape, dtype=dtype, device=x.device)
+    _launch_dim_norm(xc, norm, M, N, ord)
+    out = norm if keepdim else norm.squeeze(dim=dims)
+    return out, norm, xc, N, M, order
+
+
+def linalg_vector_norm_backward(
+    grad_output, input, norm, ord=2, dim=None, keepdim=False, *, _layout=None
+):
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_VECTOR_NORM_BACKWARD")
+    if _layout is not None:
+        N, rows, inv_order = _layout
+        return _launch_vector_norm_backward(
+            grad_output, input, norm, ord, N, rows, inv_order
+        )
+    dims = _normalize_reduce_dim(input, dim)
+    if (not dims) or len(dims) == input.ndim:
+        dims = list(range(input.ndim))
+        x, order = _compress_with_order(input, dims)
+        N, rows = x.numel(), 1
+    else:
+        x, order = _compress_with_order(input, dims)
+        N = 1
+        for i in dims:
+            N *= input.shape[i]
+        rows = x.numel() // N
+    inv_order = [order.index(i) for i in range(len(order))]
+    return _launch_vector_norm_backward(grad_output, x, norm, ord, N, rows, inv_order)
+
+
+class _VectorNormFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, ord, dim, keepdim, dtype):
+        out, norm, x_compressed, N, rows, order = _vector_norm_impl(
+            x, ord, dim, keepdim, dtype
+        )
+        ctx.save_for_backward(x_compressed, norm)
+        ctx.ord = ord
+        ctx.N = N
+        ctx.rows = rows
+        ctx.inv_order = [order.index(i) for i in range(len(order))]
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        x_compressed, norm = ctx.saved_tensors
+        grad = linalg_vector_norm_backward(
+            grad_output,
+            x_compressed,
+            norm,
+            ctx.ord,
+            _layout=(ctx.N, ctx.rows, ctx.inv_order),
+        )
+        return grad, None, None, None, None
+
+
+def linalg_vector_norm(x, ord=2, dim=None, keepdim=False, dtype=None):
+    """Autograd-aware implementation registered for ``aten::linalg_vector_norm``."""
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_VECTOR_NORM")
+    if isinstance(dim, int):
+        dim = [dim]
+    if torch.is_grad_enabled() and x.requires_grad:
+        return _VectorNormFunction.apply(x, ord, dim, keepdim, dtype)
+    return _vector_norm_impl(x, ord, dim, keepdim, dtype)[0]

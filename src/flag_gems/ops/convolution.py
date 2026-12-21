@@ -26,9 +26,13 @@ grouped channels.  Formulated as an implicit GEMM:
 Program grid = (cdiv(M, BLOCK_M), cdiv(C_out_pg, BLOCK_N), groups).
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -80,12 +84,21 @@ def _conv_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    tile_start=None,
 ):
-    pid_m = tl.program_id(0)
-    pid_n = tl.program_id(1)
-    pid_g = tl.program_id(2)
-
     M = N * OUT0 * OUT1 * OUT2
+    if tile_start is None:
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        pid_g = tl.program_id(2)
+    else:
+        # Map a contiguous slice of the logical grid back to its 3-D coordinates.
+        tile = tile_start + tl.program_id(0)
+        tiles_m = tl.cdiv(M, BLOCK_M)
+        tiles_n = tl.cdiv(C_out_pg, BLOCK_N)
+        pid_m = tile % tiles_m
+        pid_n = (tile // tiles_m) % tiles_n
+        pid_g = tile // tiles_m // tiles_n
 
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     mask_m = offs_m < M
@@ -270,6 +283,33 @@ def _gv(v, i, d):
 
 def convolution(
     input, weight, bias, stride, padding, dilation, transposed, output_padding, groups
+):
+    logger.debug("GEMS CONVOLUTION")
+    return _convolution_impl(
+        input,
+        weight,
+        bias,
+        stride,
+        padding,
+        dilation,
+        transposed,
+        output_padding,
+        groups,
+    )
+
+
+def _convolution_impl(
+    input,
+    weight,
+    bias,
+    stride,
+    padding,
+    dilation,
+    transposed,
+    output_padding,
+    groups,
+    *,
+    make_launcher=None,
 ):
     x = input
     w = weight
@@ -470,7 +510,8 @@ def convolution(
     BM, BN, BK, num_warps = _select_tiles(M, C_out_pg, KDIM, x.dtype == torch.float32)
 
     grid = (triton.cdiv(M, BM), triton.cdiv(C_out_pg, BN), g)
-    _conv_kernel[grid](
+    launch = _conv_kernel[grid] if make_launcher is None else make_launcher(grid)
+    launch(
         x,
         w,
         b_ptr,

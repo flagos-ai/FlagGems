@@ -20,6 +20,10 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+from flag_gems.utils.arithmetic_contracts import (
+    normalize_binary_devices,
+    validate_alpha,
+)
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
@@ -61,7 +65,7 @@ _FP8_COMPARE_DTYPES = tuple(
 
 def _install_complex_randn_shim():
     current = torch.randn
-    if getattr(current, "_flaggems_gcu_complex_safe", False):
+    if getattr(torch, "_flaggems_gcu_shim_complex_randn", False):
         return
 
     def _complex_safe_randn(*args, **kwargs):
@@ -90,6 +94,7 @@ def _install_complex_randn_shim():
 
     _complex_safe_randn._flaggems_gcu_complex_safe = True
     torch.randn = _complex_safe_randn
+    torch._flaggems_gcu_shim_complex_randn = True
 
 
 def _install_complex_isclose_shim():
@@ -129,6 +134,11 @@ def _install_complex_isclose_shim():
                     else other
                 )
                 return current(input_fp32, other_fp32, *args, **kwargs).to(target)
+            # topsaten isclose aborts the process on uint64 operands.
+            if input.dtype == torch.uint64:
+                target = input.device
+                other_cpu = other.cpu() if isinstance(other, torch.Tensor) else other
+                return current(input.cpu(), other_cpu, *args, **kwargs).to(target)
         return current(input, other, *args, **kwargs)
 
     _complex_safe_isclose._flaggems_gcu_complex_safe = True
@@ -431,7 +441,7 @@ def _add_backward_impl(
     needs_self=True,
     needs_other=True,
 ):
-    logger.debug("GEMS_ENFLAME ADD_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 ADD_BACKWARD")
     if not needs_self and not needs_other:
         return None, None
 
@@ -547,7 +557,9 @@ def _add_impl(A, B, *, alpha=1):
 
 
 def add(A, B, *, alpha=1):
-    logger.debug("GEMS_ENFLAME ADD")
+    logger.debug("GEMS_ENFLAME_GCU400 ADD")
+    validate_alpha(A, B, alpha)
+    A, B = normalize_binary_devices(A, B)
     if (
         torch.is_grad_enabled()
         and isinstance(A, torch.Tensor)
@@ -559,7 +571,9 @@ def add(A, B, *, alpha=1):
 
 
 def add_(A, B, *, alpha=1):
-    logger.debug("GEMS_ENFLAME ADD_")
+    logger.debug("GEMS_ENFLAME_GCU400 ADD_")
+    validate_alpha(A, B, alpha, inplace=True)
+    A, B = normalize_binary_devices(A, B, inplace=True)
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
         if A.is_complex() or B.is_complex():
             A.copy_(_add_complex(A, B, alpha))

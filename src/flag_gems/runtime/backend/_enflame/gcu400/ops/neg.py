@@ -14,6 +14,7 @@
 
 import logging
 import threading
+from dataclasses import replace
 
 import torch
 import triton
@@ -21,6 +22,7 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, pointwise_dynamic
+from flag_gems.utils.codegen_config_utils import get_codegen_config
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +61,10 @@ def _negative_value(x):
         return _flip_sign_bit(x, tl.uint32, 32)
     elif x.dtype == tl.float16 or x.dtype == tl.bfloat16:
         return _flip_sign_bit(x, tl.uint16, 16)
+    elif x.dtype == tl.float8e4nv or x.dtype == tl.float8e5:
+        # fp8 has no subtract in the gcu LLVM lowering; negate in float32 and
+        # let the fp32 -> fp8 store cast land the result.
+        return -(x.to(tl.float32))
     else:
         return -x
 
@@ -102,7 +108,12 @@ def neg_flat_kernel(
             tl.store(out_ptr + off, _negative_value(x), mask=mask)
 
 
-@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
+# Triton 3.9 keeps make_block_ptr as a raising stub. Use the existing masked
+# pointer codegen on all versions, without mutating the shared backend policy.
+_NEG_CODEGEN_CONFIG = replace(get_codegen_config(), prefer_block_pointer=False)
+
+
+@pointwise_dynamic(promotion_methods=[(0, "DEFAULT")], config=_NEG_CODEGEN_CONFIG)
 @triton.jit
 def neg_func(x):
     return _negative_value(x)
@@ -243,15 +254,35 @@ def _neg_forward(A):
     return out
 
 
+try:
+    from torch._subclasses.functional_tensor import FunctionalTensor
+except ImportError:
+    FunctionalTensor = ()
+
+
+def _needs_graph_op(inp):
+    return (
+        torch.compiler.is_compiling()
+        or inp.is_meta
+        or hasattr(inp, "fake_mode")
+        or isinstance(inp, FunctionalTensor)
+        or torch._C._functorch.is_functionaltensor(inp)
+    )
+
+
 def neg(A):
-    logger.debug("GEMS_ENFLAME NEG")
+    if _needs_graph_op(A):
+        return torch.ops.flag_gems._neg_graph_v1.default(A)
+    logger.debug("GEMS_ENFLAME_GCU400 NEG")
     if torch.is_grad_enabled() and A.requires_grad:
         return NegFunction.apply(A)
     return _neg_forward(A)
 
 
 def neg_(A):
-    logger.debug("GEMS_ENFLAME NEG_")
+    if _needs_graph_op(A):
+        return torch.ops.flag_gems._neg_inplace_graph_v1.default(A)
+    logger.debug("GEMS_ENFLAME_GCU400 NEG_")
     if not A.is_contiguous():
         # In-place through the strided kernel keeps the storage-aliasing
         # semantics without the contiguous copy / copy_() round trip.
@@ -264,11 +295,16 @@ def neg_(A):
 class NegFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, A):
+        if _needs_graph_op(A):
+            ctx.backward_plan = None
+            return torch.ops.flag_gems._neg_graph_v1.default(A)
         ctx.backward_plan = _make_negative_backward(A)
         return _neg_forward(A)
 
     @staticmethod
     def backward(ctx, grad_output):
+        if _needs_graph_op(grad_output) or ctx.backward_plan is None:
+            return torch.ops.flag_gems._neg_graph_v1.default(grad_output)
         if torch.is_grad_enabled() and grad_output.requires_grad:
             return NegFunction.apply(grad_output)
         return ctx.backward_plan(grad_output)

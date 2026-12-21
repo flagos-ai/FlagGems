@@ -55,6 +55,23 @@ case $BACKEND in
       export LD_LIBRARY_PATH=/opt/OpenCloudOS/gcc-toolset-14/root/usr/lib64:$LD_LIBRARY_PATH
     fi
     ;;
+  evas|evas-epoch100)
+    export FLAGTREE_BACKEND=evas
+    export FLAGGEMS_VENDOR=evas
+    export GEMS_VENDOR=evas
+    export GLIBC_TUNABLES="${GLIBC_TUNABLES:-glibc.rtld.optional_static_tls=262144}"
+    if [ -n "${EVAS_SDK_ROOT:-}" ]; then
+      if [ -d "${EVAS_SDK_ROOT}/base_env/hgss/bin" ]; then
+        export PATH="${EVAS_SDK_ROOT}/base_env/hgss/bin:${PATH}"
+      fi
+      if [ -d "${EVAS_SDK_ROOT}/base_env/hgss/lib" ]; then
+        export LD_LIBRARY_PATH="${EVAS_SDK_ROOT}/base_env/hgss/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+      fi
+      if [ -d "${EVAS_SDK_ROOT}/tools/ev-smi/bin" ]; then
+        export PATH="${EVAS_SDK_ROOT}/tools/ev-smi/bin:${PATH}"
+      fi
+    fi
+    ;;
   hygon|hygon-dtk2604)
     source /opt/dtk-26.04/env.sh
     echo "PATH=$PATH"

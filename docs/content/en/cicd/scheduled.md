@@ -27,8 +27,8 @@ vendors that aren't touched by a given PR.
 
 ## `daily.yaml` — full-suite regression on NVIDIA and Ascend
 
-**Trigger:** cron `3 16 * * *` (00:03 Beijing time, daily); also manual
-`workflow_dispatch`.
+**Trigger:** `workflow_dispatch`. The current file does not declare a native
+`schedule` trigger; any periodic invocation must come from an external scheduler.
 
 Runs the entire operator test suite (not just changed operators):
 
@@ -37,15 +37,22 @@ Runs the entire operator test suite (not just changed operators):
   expands to every `tests/test*.py` file. It runs as 8 matrix shards through
   the shared `triton-test.yaml` workflow on the `nvidia-a100-0` runner
   (a pod with one **NVIDIA A100-40G** GPU, running the
-  `nvcr.m.daocloud.io/nvidia/pytorch:26.11-py3` image, configured by the
+  `nvcr.m.daocloud.io/nvidia/pytorch:26.03-py3` image, configured by the
   `nvidia-a100` entry in `.github/backends.json`) with the official upstream
   **Triton** compiler rather than FlagTree, to test baseline compatibility on
   official Triton and the Ampere architecture.
   Each shard collects coverage and uploads it as an
   `op-ut-coverage-shard<N>` artifact.
-- `ascend-op` — the same full suite in 4 shards on the `cann9` runner, run
-  through `backend-test.yaml` with the `ascend-cann900` backend.
-- `examples` — `tools/test-examples.sh` against all example/model tests.
+- `ascend-op` — the same full suite in 8 shards, submitted as
+  `[{"backend":"ascend-cann900","total_shards":8}]` to
+  `backend-test-matrix.yaml` with `test_mode: full`, `quick_tests: true`
+  and `coverage: true`. The dispatcher resolves the `cann9` runner and GPU
+  check from `.github/backends.json`. Each shard calls the single-job
+  `backend-test.yaml`, so unrelated vendor jobs are not created. Artifacts
+  retain the `op-ut-coverage-ascend-cann900-shard<N>` naming convention.
+  See [Shared backend testing](backend-testing.md).
+- `examples` — `tools/test-examples.sh` against all example/model tests, on
+  the `nvidia-a100-0` runner inside the same container image as `triton-test`.
 
 ## `coverage.yaml` — publish coverage to the docs site
 
