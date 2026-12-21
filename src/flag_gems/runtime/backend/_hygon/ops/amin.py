@@ -205,11 +205,19 @@ def amin_kernel_1(
     max_value = (
         1 if inp.type.element_ty == tl.int1 else get_dtype_max(inp.type.element_ty)
     )
-    inp_val = tl.load(inp_ptrs, mask=mask, other=max_value)
-    if inp.type.element_ty == tl.int1:
-        inp_val = inp_val.to(tl.int32)
-    elif inp.type.element_ty == tl.bfloat16:
-        inp_val = inp_val.to(tl.float32)
+    if inp.type.element_ty.is_fp8():
+        inp_val = (
+            tl.load(inp_ptrs.to(tl.pointer_type(tl.uint8)), mask=mask, other=0)
+            .to(inp.type.element_ty, bitcast=True)
+            .to(tl.float32)
+        )
+        inp_val = tl.where(mask, inp_val, float("inf"))
+    else:
+        inp_val = tl.load(inp_ptrs, mask=mask, other=max_value)
+        if inp.type.element_ty == tl.int1:
+            inp_val = inp_val.to(tl.int32)
+        elif inp.type.element_ty == tl.bfloat16:
+            inp_val = inp_val.to(tl.float32)
     amin_val = tl.reduce(inp_val, 0, _amin_combine)
     mid_ptr = mid + pid
     tl.store(mid_ptr, amin_val)
@@ -224,11 +232,19 @@ def amin_kernel_2(mid, out, mid_size, BLOCK_MID: tl.constexpr):
     max_value = (
         1 if mid.type.element_ty == tl.int1 else get_dtype_max(mid.type.element_ty)
     )
-    mid_val = tl.load(mid_ptrs, mask=mask, other=max_value)
-    if mid.type.element_ty == tl.int1:
-        mid_val = mid_val.to(tl.int32)
-    elif mid.type.element_ty == tl.bfloat16:
-        mid_val = mid_val.to(tl.float32)
+    if mid.type.element_ty.is_fp8():
+        mid_val = (
+            tl.load(mid_ptrs.to(tl.pointer_type(tl.uint8)), mask=mask, other=0)
+            .to(mid.type.element_ty, bitcast=True)
+            .to(tl.float32)
+        )
+        mid_val = tl.where(mask, mid_val, float("inf"))
+    else:
+        mid_val = tl.load(mid_ptrs, mask=mask, other=max_value)
+        if mid.type.element_ty == tl.int1:
+            mid_val = mid_val.to(tl.int32)
+        elif mid.type.element_ty == tl.bfloat16:
+            mid_val = mid_val.to(tl.float32)
     amin_val = tl.reduce(mid_val, 0, _amin_combine)
     tl.store(out, amin_val)
 
@@ -260,14 +276,22 @@ def amin_kernel(
     acc_type = (
         tl.int32
         if dtype == tl.int1
-        else (tl.float32 if dtype is tl.bfloat16 else dtype)
+        else (tl.float32 if dtype is tl.bfloat16 or dtype.is_fp8() else dtype)
     )
     _all = tl.full([BLOCK_M, BLOCK_N], value=max_value, dtype=acc_type)
     for off in range(0, N, BLOCK_N):
         cols = off + tl.arange(0, BLOCK_N)[None, :]
         col_mask = cols < N
         mask = row_mask & col_mask
-        a = tl.load(inp + cols, mask, other=max_value)
+        if dtype.is_fp8():
+            a = (
+                tl.load((inp + cols).to(tl.pointer_type(tl.uint8)), mask, other=0)
+                .to(dtype, bitcast=True)
+                .to(tl.float32)
+            )
+            a = tl.where(mask, a, float("inf"))
+        else:
+            a = tl.load(inp + cols, mask, other=max_value)
         _all = tl.minimum(_all, a, propagate_nan=tl.PropagateNan.ALL)
     all = tl.reduce(_all, 1, _amin_combine)[:, None]
     tl.store(out, all, row_mask)
