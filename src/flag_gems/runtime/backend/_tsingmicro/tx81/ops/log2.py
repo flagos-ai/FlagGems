@@ -30,11 +30,11 @@ def log2_func(x):
 
 
 def log2(A):
-    logger.debug("GEMS_TSINGMICRO LOG2")
+    logger.debug("GEMS_TSINGMICRO_TX81 LOG2")
     return log2_func(A)
 
 
 def log2_(A):
-    logger.debug("GEMS_TSINGMICRO LOG2_")
+    logger.debug("GEMS_TSINGMICRO_TX81 LOG2_")
     log2_func(A, out0=A)
     return A

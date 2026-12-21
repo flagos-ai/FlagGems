@@ -74,7 +74,21 @@ class FusedDropoutBenchmark(base.GenericBenchmark):
         self.shape_desc = "input, layout, keep probability"
 
 
+# Optest selects fused_dropout but reads the result under the registered ATen ID.
+_fused_dropout_result_mark = pytest.MarkDecorator(
+    pytest.Mark("_fused_dropout", (), {}, _ispytest=True), _ispytest=True
+)
+
+
 @pytest.mark.fused_dropout
+@_fused_dropout_result_mark
+@pytest.mark.skip_native(
+    vendors=["enflame"],
+    reason=(
+        "torch_gcu has no PrivateUse1 kernel for aten::_fused_dropout and its CPU "
+        "fallback does not implement the op, so there is no native baseline"
+    ),
+)
 @pytest.mark.skipif(
     flag_gems.vendor_name == "ascend",
     reason="Native aten::_fused_dropout falls back to CPU on CANN850 and CANN900",
