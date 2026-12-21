@@ -15,13 +15,15 @@
 
 import logging
 import math
+from dataclasses import replace
 
 import torch
 import triton
 import triton.language as tl
 
-from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
+from flag_gems.utils.codegen_config_utils import get_codegen_config
 
 
 @pointwise_dynamic(promotion_methods=[(0, "DEFAULT")])
@@ -367,7 +369,14 @@ def trigamma_func(x):
 
 
 @pointwise_dynamic(
-    is_tensor=[True, False, False], promotion_methods=[(0, "INT_TO_FLOAT")]
+    is_tensor=[True, False, False],
+    promotion_methods=[(0, "INT_TO_FLOAT")],
+    # The zeta expansion exceeds the Ascend 910B unified buffer at tile 512.
+    config=(
+        replace(get_codegen_config(), max_tile_size=256)
+        if device.vendor_name == "ascend"
+        else None
+    ),
 )
 @triton.jit
 def polygamma_zeta_func(x, s, sign):
