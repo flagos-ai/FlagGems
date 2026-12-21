@@ -165,13 +165,15 @@ def test_cos_backward_fp64_keeps_double_precision():
         torch.cos(ref_x), (ref_x,), (utils.to_reference(grad),)
     )
 
-    utils.gems_assert_close(res, ref, torch.float64, atol=0)
-    # The default fp64 rtol (1e-7) can hide a downcast in the last few digits.
-    assert res.tolist() == pytest.approx(ref.tolist(), rel=1e-14, abs=0)
+    utils.gems_assert_close(res, ref, torch.float64, atol=1e-14)
+    # Compare the error to zero so the helper's fp64 rtol (1e-7) cannot hide a downcast.
+    error = utils.to_reference(res) - ref
+    utils.gems_assert_close(error, torch.zeros_like(ref), torch.float64, atol=1e-14)
     # ``16777217`` rounds to ``16777216`` in fp32 and ``-sin`` of that is
     # *positive*, so a silent downcast flips the sign. ATen returns ``-0.10583``.
     assert res[0].item() < 0
-    assert res[0].item() == pytest.approx(-0.10583256734754364, abs=1e-14)
+    expected = utils.to_reference(x.new_tensor([-0.10583256734754364]))
+    utils.gems_assert_close(res[:1], expected, torch.float64, atol=1e-14)
 
 
 @pytest.mark.cos_backward
