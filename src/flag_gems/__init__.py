@@ -1356,7 +1356,24 @@ _FULL_CONFIG = (
             else ()
         ),
     ),
-    ("bernoulli_.float", bernoulli_),
+    *(
+        (
+            (
+                "bernoulli_.float",
+                bernoulli_,
+                None,
+                (f"Autograd{backend_info.dispatch_key}",),
+            ),
+            (
+                "bernoulli_.Tensor",
+                bernoulli_,
+                None,
+                (f"Autograd{backend_info.dispatch_key}",),
+            ),
+        )
+        if bernoulli_.__module__ == "flag_gems.ops.bernoulli_"
+        else (("bernoulli_.float", bernoulli_),)
+    ),
     ("bilinear", bilinear),
     ("binary_cross_entropy", binary_cross_entropy),
     ("binary_cross_entropy.out", binary_cross_entropy_out),
