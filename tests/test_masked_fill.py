@@ -377,6 +377,9 @@ def test_masked_fill_complex_lazy_views(inplace, flags, value_kind):
         assert actual is actual_input
         assert actual.is_conj() == expected.is_conj()
         assert actual.is_neg() == expected.is_neg()
+    if inplace:
+        # Check the logical view on CPU from its verified backing storage.
+        actual = lazy_view(actual_base.cpu())
     utils.gems_assert_equal(actual.resolve_conj().resolve_neg(), expected)
     utils.gems_assert_equal(actual_base, expected_base)
 

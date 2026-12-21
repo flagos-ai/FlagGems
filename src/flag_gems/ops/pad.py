@@ -164,7 +164,10 @@ def generate_destination_passing_padding_wrapper(
         code.writeline("if 0 < out0.numel() < BLOCK_SIZE:")
         with code.indent():
             code.writeline("BLOCK_SIZE = triton.next_power_of_2(out0.numel())")
-        code.writeline("grid = (triton.cdiv(out0.numel(), BLOCK_SIZE), 1, 1)")
+        code.writeline("num_blocks = triton.cdiv(out0.numel(), BLOCK_SIZE)")
+        code.writeline("if num_blocks == 0:")
+        with code.indent():
+            code.writeline("return out0")
         code.newline()
 
         code.writeline("x_shape = in0.shape")
@@ -199,41 +202,44 @@ def generate_destination_passing_padding_wrapper(
         # launch kernel
         code.writeline("with torch_device_fn.device(in0.device):")
         with code.indent():
-            kernel_launch: str = f"{kernel_name}[grid]("
-            code.writeline(kernel_launch)
-
+            code.writeline("for block_start in range(0, num_blocks, 65535):")
             with code.indent():
-                code.writeline("in0, out0, ")
+                code.writeline("grid = (min(num_blocks - block_start, 65535), 1, 1)")
+                kernel_launch: str = f"{kernel_name}[grid]("
+                code.writeline(kernel_launch)
 
-                if rank > 0:
-                    s = ", ".join(f"x_shape[{j}]" for j in range(rank))
-                    code.writeline(f"{s}, # shape for x")
+                with code.indent():
+                    code.writeline("in0, out0, block_start, ")
 
-                    s = ", ".join(f"in_strides0[{j}]" for j in range(rank))
-                    code.writeline(f"{s}, # stride for x")
+                    if rank > 0:
+                        s = ", ".join(f"x_shape[{j}]" for j in range(rank))
+                        code.writeline(f"{s}, # shape for x")
 
-                    s = ", ".join(f"out_strides[{j}]" for j in range(rank))
-                    code.writeline(f"{s}, # stride for out")
+                        s = ", ".join(f"in_strides0[{j}]" for j in range(rank))
+                        code.writeline(f"{s}, # stride for x")
 
-                    s = ", ".join(f"valid_dim{j}_start" for j in range(rank))
-                    code.writeline(f"{s}, # valid dim start")
+                        s = ", ".join(f"out_strides[{j}]" for j in range(rank))
+                        code.writeline(f"{s}, # stride for out")
 
-                    s = ", ".join(f"valid_dim{j}_end" for j in range(rank))
-                    code.writeline(f"{s}, # valid dim end")
+                        s = ", ".join(f"valid_dim{j}_start" for j in range(rank))
+                        code.writeline(f"{s}, # valid dim start")
 
-                    s = ", ".join(f"bool(dim{i}_has_pad)" for i in range(rank))
-                    code.writeline(f"{s}, # dim has padding flags")
+                        s = ", ".join(f"valid_dim{j}_end" for j in range(rank))
+                        code.writeline(f"{s}, # valid dim end")
 
-                    code.writeline("in0.numel(), ")
-                    code.writeline("out0.numel(), ")
-                    code.writeline("value, ")
-                    code.writeline("in0.dtype == torch.float64, ")
-                    code.writeline("IS_CONSTANT, ")
-                    code.writeline("IS_REFLECT, ")
-                    code.writeline("IS_REPLICATE, ")
-                    code.writeline("IS_CIRCULAR, ")
-                    code.writeline("BLOCK_SIZE, ")
-            code.writeline(")")
+                        s = ", ".join(f"bool(dim{i}_has_pad)" for i in range(rank))
+                        code.writeline(f"{s}, # dim has padding flags")
+
+                        code.writeline("in0.numel(), ")
+                        code.writeline("out0.numel(), ")
+                        code.writeline("value, ")
+                        code.writeline("in0.dtype == torch.float64, ")
+                        code.writeline("IS_CONSTANT, ")
+                        code.writeline("IS_REFLECT, ")
+                        code.writeline("IS_REPLICATE, ")
+                        code.writeline("IS_CIRCULAR, ")
+                        code.writeline("BLOCK_SIZE, ")
+                code.writeline(")")
 
         code.writeline("return out0")
         code.newline()
@@ -260,6 +266,7 @@ def generate_pad_kernel(
         code.writeline("in0_ptr: tl.tensor, # of tl.pointer_type")
 
         code.writeline("out0_ptr: tl.tensor, # of tl.pointer_type")
+        code.writeline("block_start: int,")
 
         if rank > 0:
             # shape for inputs
@@ -298,7 +305,7 @@ def generate_pad_kernel(
     code.writeline("):")
 
     with code.indent():
-        code.writeline("pid = ext.program_id(0)")
+        code.writeline("pid = ext.program_id(0) + block_start")
         code.writeline("block_offset = pid * BLOCK_SIZE")
         code.writeline("offset = block_offset + tl.arange(0, BLOCK_SIZE)")
         code.newline()
