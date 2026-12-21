@@ -62,8 +62,19 @@ full: the host pads K/V (and the attention mask) up to a multiple of the key
 tile, so no kernel needs a clamped block base.  That clamp — a scalar
 `tl.minimum` on the key-loop induction variable — hangs the compiler on this
 backend even with no other arithmetic in the loop, so it is avoided rather than
-worked around.  Masks are applied with `tl.where` to the *dot result*, never to
-an operand.  Both dots are 2-arg with an explicit accumulator.
+worked around.  The head dims are padded up to a power of two with zeros for the
+same reason: a clamped per-lane index on a dot operand is miscompiled, which
+returned wrong scores for a non-power-of-two head dim and wrong results with an
+out-of-bounds store for a non-power-of-two value dim.  Masks are applied to the
+*dot result*, never to an operand.  Both dots are 2-arg with an explicit
+accumulator.
+
+The attention mask may be a float bias (added to the scores, as in the ATen
+op) or a boolean mask.  A boolean mask keeps PyTorch's convention — True
+attends, False is masked out — and is read as int8, because a load from a
+`*i1` pointer does not lower here; its bias is built arithmetically, because a
+select whose condition comes from that load does not lower either.  The output
+carries the value head dim, which may differ from the query head dim.
 """
 
 import logging
@@ -76,7 +87,16 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
+from .pad import pad
+
 logger = logging.getLogger(__name__)
+
+# What this override supports on top of the generic kernel.  The shared test
+# suite reads these from the module that implements
+# `aten::_scaled_dot_product_attention_math`, so a case is only run where the
+# implementation behind the op actually supports it.
+SUPPORTS_BOOL_ATTN_MASK = True
+SUPPORTS_VALUE_DIM = True
 
 # Softmax constants, re-declared as locals inside each kernel (Triton only
 # resolves module globals that are `tl.constexpr` instances).
@@ -115,6 +135,7 @@ def _sdpa_scores_kernel(
     EXACT_M: tl.constexpr,
     IS_CAUSAL: tl.constexpr,
     HAS_ATTN_MASK: tl.constexpr,
+    MASK_IS_BOOL: tl.constexpr,
     K_GROUP,
     M_OFFSET,
 ):
@@ -139,20 +160,16 @@ def _sdpa_scores_kernel(
         m_base = tl.minimum(start_m * BLOCK_M, Q_CTX - BLOCK_M)
     offs_m = m_base + tl.arange(0, BLOCK_M)
 
-    if BLOCK_D == HEAD_DIM:
-        rd = tl.arange(0, BLOCK_D)
-    else:
-        # Non-power-of-two head dims keep the addresses in-bounds and zero the
-        # padding lanes by arithmetic (a per-lane select on a dot operand is
-        # miscompiled on this backend).
-        rd = tl.minimum(tl.arange(0, BLOCK_D), HEAD_DIM - 1)
+    # The host pads the head dim up to a power of two with zeros, so the head
+    # axis is addressed with a plain affine index and every load is in bounds.
+    # A clamped per-lane index on a dot operand is miscompiled on this backend
+    # and returned wrong scores for a non-power-of-two head dim; the padded
+    # lanes are zero and contribute nothing to the product.
+    rd = tl.arange(0, BLOCK_D)
 
     query = tl.load(
         Q + off_z * stride_qz + offs_m[:, None] * stride_qm + rd[None, :] * stride_qk
     )
-    if BLOCK_D != HEAD_DIM:
-        dkeep = (tl.arange(0, BLOCK_D) < HEAD_DIM).to(query.dtype)
-        query = query * dkeep[None, :]
 
     NEG = -1.0e30
     diag = CAUSAL_DIAG
@@ -162,8 +179,6 @@ def _sdpa_scores_kernel(
         offs_n = start_n + tl.arange(0, BLOCK_N)
 
         key = tl.load(k_base + offs_n[:, None] * stride_kn + rd[None, :] * stride_kk)
-        if BLOCK_D != HEAD_DIM:
-            key = key * dkeep[None, :]
 
         qk = tl.dot(query, tl.trans(key), out_dtype=tl.float32, allow_tf32=False)
         qk = qk * sm_scale
@@ -175,7 +190,17 @@ def _sdpa_scores_kernel(
                 + offs_m[:, None] * stride_mm
                 + offs_n[None, :] * stride_mn
             )
-            qk = qk + tl.load(m_ptrs).to(tl.float32)
+            mv = tl.load(m_ptrs)
+            if MASK_IS_BOOL:
+                # A boolean mask keeps PyTorch's convention: True attends and
+                # False is masked out, i.e. it reads as an additive bias of 0
+                # and -inf.  The bias is built arithmetically, because a
+                # select whose condition comes from this load does not lower on
+                # this backend.  The host pads the key axis with False, so the
+                # padded columns read as masked.
+                qk = qk + (1.0 - mv.to(tl.float32)) * NEG
+            else:
+                qk = qk + mv.to(tl.float32)
 
         # The host pads the key axis with -inf columns, so every tile is full
         # and padded lanes already carry qk = -inf: exp gives them p = 0 with no
@@ -410,10 +435,12 @@ def _sdpa_pv_kernel(
         m_base = tl.minimum(start_m * BLOCK_M, Q_CTX - BLOCK_M)
     offs_m = m_base + tl.arange(0, BLOCK_M)
 
-    if BLOCK_DV == VALUE_DIM:
-        rdv = tl.arange(0, BLOCK_DV)
-    else:
-        rdv = tl.minimum(tl.arange(0, BLOCK_DV), VALUE_DIM - 1)
+    # The host pads the value head dim up to a power of two with zeros and sizes
+    # the output buffer to that padded width, so the axis is addressed with a
+    # plain affine index and the store stays in bounds.  A clamped per-lane
+    # index is miscompiled here: for a non-power-of-two value dim it returned
+    # wrong results and could write out of bounds.
+    rdv = tl.arange(0, BLOCK_DV)
 
     acc = tl.zeros([BLOCK_M, BLOCK_DV], dtype=tl.float32)
     # BLOCK_N divides the padded KV_CTX (chosen on the host), so every tile here
@@ -448,23 +475,27 @@ def _pick_block(n, cap):
     return min(cap, block)
 
 
-def _pad_kv(tensor, padded_len):
-    """Append zero rows along the sequence axis (dim 1) up to `padded_len`.
+def _pad_folded(tensor, padded_len, padded_dim):
+    """Zero-pad a folded 3-D ``(batch * heads, seq, dim)`` view.
 
-    `tensor` is the folded 3-D view ``(batch * heads, seq, dim)``.  Only the
-    values matter for the padded lanes: the mask supplies -inf there, so the
-    kernel never uses them.
+    The sequence axis is padded up to a whole number of key tiles and the head
+    axis up to a power of two, so the kernels address both with a plain
+    `tl.arange` -- a clamped per-lane index on a dot operand is miscompiled on
+    this backend.  The padded key rows read as masked and the padded head
+    columns are zero, so neither of them changes the result.
     """
-    if tensor.shape[1] == padded_len:
+    pad_seq = padded_len - tensor.shape[1]
+    pad_dim = padded_dim - tensor.shape[2]
+    if pad_seq == 0 and pad_dim == 0:
         return tensor
-    pad = torch.zeros(
-        (tensor.shape[0], padded_len - tensor.shape[1], tensor.shape[2]),
-        dtype=tensor.dtype,
-        device=tensor.device,
+    # Host-side padding: a pure data move that feeds the device kernels, which
+    # then need neither a clamped block base nor a masked operand.
+    return pad(
+        tensor,
+        (0, pad_dim, 0, pad_seq, 0, 0),
+        mode="constant",
+        value=0,
     )
-    # Host-side K/V padding: a pure data move that feeds the device kernels,
-    # which then need no clamped block base.
-    return torch.cat((tensor, pad), dim=1)  # allow-torch-compute: padding
 
 
 def _sdpa_math_impl(
@@ -504,7 +535,11 @@ def _sdpa_math_impl(
     value_group_size = heads // value_heads if heads else 1
 
     bh = batch * heads
-    q2 = query.view(bh, q_seq_len, head_dim)
+
+    # The head dims are padded up to a power of two so that the kernels can
+    # address them with a plain affine index (see `_pad_folded`).
+    BLOCK_D = triton.next_power_of_2(head_dim)
+    BLOCK_DV = triton.next_power_of_2(value_dim)
 
     BLOCK_M = _pick_block(q_seq_len, 64)
     BLOCK_N = _pick_block(kv_seq_len, 64)
@@ -515,17 +550,36 @@ def _sdpa_math_impl(
     # returned weights.
     padded_kv_len = triton.cdiv(kv_seq_len, BLOCK_N) * BLOCK_N
 
-    k2 = _pad_kv(key.view(batch * key_heads, kv_seq_len, head_dim), padded_kv_len)
-    v2 = _pad_kv(value.view(batch * value_heads, kv_seq_len, value_dim), padded_kv_len)
+    q2 = _pad_folded(query.view(bh, q_seq_len, head_dim), q_seq_len, BLOCK_D)
+    k2 = _pad_folded(
+        key.view(batch * key_heads, kv_seq_len, head_dim), padded_kv_len, BLOCK_D
+    )
+    v2 = _pad_folded(
+        value.view(batch * value_heads, kv_seq_len, value_dim), padded_kv_len, BLOCK_DV
+    )
 
     # Precompute the folded K/V group index for each (batch, head) slot on the
     # host.  flagtree's inliner cannot lower arith.divsi inside these kernels,
     # so the per-head division is done here and the result is loaded instead.
-    k_group = (torch.arange(bh, dtype=torch.int32) // key_group_size).to(query.device)
-    v_group = (torch.arange(bh, dtype=torch.int32) // value_group_size).to(query.device)
+    k_group = torch.tensor(
+        [slot // key_group_size for slot in range(bh)],
+        dtype=torch.int32,
+        device=query.device,
+    )
+    v_group = torch.tensor(
+        [slot // value_group_size for slot in range(bh)],
+        dtype=torch.int32,
+        device=query.device,
+    )
 
-    out = torch.empty_like(query)
-    o2 = out.view(bh, q_seq_len, value_dim)
+    # The output carries the value head dim, which may differ from the query
+    # head dim.  The buffer is as wide as the padded value dim because the PV
+    # kernel writes a full power-of-two tile of columns; the padded columns are
+    # zero and are dropped below.
+    out_padded = torch.empty(
+        (batch, heads, q_seq_len, BLOCK_DV), dtype=query.dtype, device=query.device
+    )
+    o2 = out_padded.view(bh, q_seq_len, BLOCK_DV)
     # `scores` stages the QK matrix between the kernel that produces it and the
     # one that reduces it; `weights` is the normalised result and the returned
     # attention weights.  They are separate buffers because the normalisation
@@ -544,9 +598,15 @@ def _sdpa_math_impl(
     # A mask is needed even when the caller passed none, because the padded key
     # columns have to read as -inf rather than as real keys.
     has_attn_mask = attn_mask is not None or padded_kv_len != kv_seq_len
+    # A boolean mask follows PyTorch's convention: True attends, False is
+    # masked out.  It is read as int8 because a load from a `*i1` pointer does
+    # not lower on this backend; the reinterpretation is a pure metadata view.
+    mask_is_bool = attn_mask is not None and attn_mask.dtype == torch.bool
     if attn_mask is not None:
-        assert attn_mask.dtype != torch.bool, "boolean attn_mask is not supported"
-        am = attn_mask.expand(batch, heads, q_seq_len, kv_seq_len)
+        if mask_is_bool:
+            am = attn_mask.view(torch.int8).expand(batch, heads, q_seq_len, kv_seq_len)
+        else:
+            am = attn_mask.expand(batch, heads, q_seq_len, kv_seq_len)
     else:
         am = None
     if padded_kv_len != kv_seq_len:
@@ -556,17 +616,20 @@ def _sdpa_math_impl(
                 dtype=query.dtype,
                 device=query.device,
             )
-        # -inf on the padding columns: exp2 turns them into p = 0.  Host-side
-        # mask padding, a pure data move.
-        am = torch.nn.functional.pad(  # allow-torch-compute: padding
-            am, (0, padded_kv_len - kv_seq_len), value=-float("inf")
+        # The padding columns read as masked: -inf for a float mask, False for
+        # a boolean one.  Host-side mask padding, a pure data move.
+        am = pad(
+            am,
+            (0, padded_kv_len - kv_seq_len),
+            mode="constant",
+            value=0 if mask_is_bool else -float("inf"),
         )
     if has_attn_mask:
         # The kernel folds (batch, head) into one grid axis, so the mask offset
         # for a folded slot is `b * stride(0) + h * stride(1)` -- not
         # `slot * stride(1)`, which only holds for a single batch.  The division
         # and modulo are done here because flagtree cannot lower arith.divsi.
-        slots = torch.arange(bh, dtype=torch.int32, device=query.device)
+        slots = torch.tensor(list(range(bh)), dtype=torch.int32, device=query.device)
         m_offset = (slots // heads) * am.stride(0) + (slots % heads) * am.stride(1)
         m_strides = (0, am.stride(2), am.stride(3))
         mask_buf = am
@@ -579,9 +642,6 @@ def _sdpa_math_impl(
     # kernel; the full key tile overflows uni_sram, so it walks the key axis in
     # narrower slices.
     scale_block_n = min(BLOCK_N, 16)
-
-    BLOCK_D = triton.next_power_of_2(head_dim)
-    BLOCK_DV = triton.next_power_of_2(value_dim)
 
     grid = (triton.cdiv(q_seq_len, BLOCK_M), bh)
 
@@ -619,6 +679,7 @@ def _sdpa_math_impl(
             EXACT_M=exact_m,
             IS_CAUSAL=is_causal,
             HAS_ATTN_MASK=has_attn_mask,
+            MASK_IS_BOOL=mask_is_bool,
             K_GROUP=k_group,
             M_OFFSET=m_offset,
         )
@@ -689,6 +750,11 @@ def _sdpa_math_impl(
         )
 
     weights = weights.view(bh, q_seq_len, padded_kv_len)[:, :, :kv_seq_len]
+    # The ATen op returns a contiguous tensor, so a value dim that is not a
+    # power of two leaves padding columns that are dropped with a copy.
+    out = out_padded[..., :value_dim]
+    if not out.is_contiguous():
+        out = out.contiguous()
     return out, weights.view(batch, heads, q_seq_len, kv_seq_len)
 
 
