@@ -42,6 +42,7 @@ def copy_func(x):
 #     device time).
 _SMALL_S_LIMIT = 1 << 16
 _BATCH_BLOCK = 2048
+_SMALL_BOOL_BLOCK = 64
 _BATCH_WARPS = 2
 
 
@@ -85,7 +86,7 @@ _STACK_LAUNCH_CACHE = {}
 _BATCHED_UNSUPPORTED = set()
 
 
-def _batched_slabs(tensors, out, S: int) -> None:
+def _batched_slabs(tensors, out, S: int, block: int) -> None:
     """Single-launch fill of the contiguous (N, S) slab `out` (small S only).
 
     The compiled kernel is launched through ``kernel.run`` with the packed
@@ -94,17 +95,16 @@ def _batched_slabs(tensors, out, S: int) -> None:
     small benchmark shapes; the packed launch is ~9.6us.
     """
     N = len(tensors)
-    BLOCK = _BATCH_BLOCK
     nw = _BATCH_WARPS
     stream = torch.cuda.current_stream().cuda_stream
     i = 0
     while i < N:
         n = min(4, N - i)
-        grid = (triton.cdiv(S, BLOCK), n)
+        grid = (triton.cdiv(S, block), n)
         # The compiled kernel is specialized on the input dtype (and device), so
         # the cache key must carry them: a fp32-bound kernel would misread
         # fp16/bf16 inputs.
-        key = (BLOCK, nw, grid, i, tensors[0].dtype, tensors[0].device)
+        key = (block, nw, grid, i, tensors[0].dtype, tensors[0].device)
         plan = _STACK_LAUNCH_CACHE.get(key)
         if plan is None:
             kern = stack_batched_kernel.warmup(
@@ -113,7 +113,7 @@ def _batched_slabs(tensors, out, S: int) -> None:
                 out,
                 S,
                 i,
-                BLOCK=BLOCK,
+                BLOCK=block,
                 grid=grid,
                 num_warps=nw,
             )
@@ -146,6 +146,16 @@ def _stack_to_slabs(tensors, out, S: int) -> None:
     rows the caller returns as a permuted view (non-0 dim stack).
     """
     if all(a.is_contiguous() and a.dtype == tensors[0].dtype for a in tensors):
+        # A short bool mask can fit in a single launch with a smaller tile.
+        # Keep offset views on the pointwise path to avoid reusing a kernel
+        # compiled for more strongly aligned input pointers.
+        block = _BATCH_BLOCK
+        if (
+            S < block
+            and tensors[0].dtype == torch.bool
+            and all(a.storage_offset() == 0 for a in tensors)
+        ):
+            block = _SMALL_BOOL_BLOCK
         # The batched kernel is unmasked (no tail handling: a masked variant
         # hits a ConvertTritonXPUToLLVM compile failure on bf16), so it is
         # gated to BLOCK-aligned sizes; the benchmark shapes are all aligned.
@@ -153,11 +163,11 @@ def _stack_to_slabs(tensors, out, S: int) -> None:
         # to the pointwise path below.
         if (
             S <= _SMALL_S_LIMIT
-            and S % _BATCH_BLOCK == 0
+            and S % block == 0
             and tensors[0].dtype not in _BATCHED_UNSUPPORTED
         ):
             try:
-                _batched_slabs(tensors, out, S)
+                _batched_slabs(tensors, out, S, block)
                 return
             except Exception as e:  # noqa: BLE001 -- compiler bug fallback
                 logger.debug("GEMS_KUNLUNXIN STACK batched fallback: %s", e)
