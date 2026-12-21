@@ -10,6 +10,26 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+
+def to_reference(t):
+    """Independent CPU reference on Kunlunxin with native dense strides.
+
+    XPU cross-device copies flatten non-contiguous views, so rebuild the
+    reference on CPU with the source tensor's strides from the logical
+    row-major values (covers both device and ``--ref cpu`` reference modes).
+    """
+    on_device = t.device.type != "cpu"
+    ref = utils.to_reference(t)
+    if flag_gems.vendor_name == "kunlunxin" and on_device:
+        flat = ref.cpu()
+        strided = torch.empty_strided(
+            t.shape, t.stride(), dtype=ref.dtype, device="cpu"
+        )
+        strided.copy_(flat)
+        ref = strided
+    return ref
+
+
 # Shapes covering 0-dim, 1-D, multi-D and large flatten spans.
 PUT_SHAPES = [
     (),
@@ -107,11 +127,11 @@ def assert_put_close(res, ref, dtype, accumulate=False):
 @pytest.mark.parametrize("accumulate", [False, True])
 def test_put(shape, dtype, accumulate):
     inp = gen_input(shape, dtype, flag_gems.device)
-    ref_inp = utils.to_reference(inp)
+    ref_inp = to_reference(inp)
 
     index, source = gen_index_and_source(inp, dtype, flag_gems.device, accumulate)
-    ref_index = utils.to_reference(index)
-    ref_source = utils.to_reference(source)
+    ref_index = to_reference(index)
+    ref_source = to_reference(source)
 
     ref_out = torch.put(ref_inp, ref_index, ref_source, accumulate=accumulate)
     res_out = flag_gems.put(inp, index, source, accumulate=accumulate)
@@ -127,11 +147,11 @@ def test_put_dtypes(shape, dtype, accumulate):
     # ATen accepts integer, floating-point, bool and complex `put`; check parity
     # for all of them under both accumulate modes.
     inp = gen_input(shape, dtype, flag_gems.device)
-    ref_inp = utils.to_reference(inp)
+    ref_inp = to_reference(inp)
 
     index, source = gen_index_and_source(inp, dtype, flag_gems.device, accumulate)
-    ref_index = utils.to_reference(index)
-    ref_source = utils.to_reference(source)
+    ref_index = to_reference(index)
+    ref_source = to_reference(source)
 
     ref_out = torch.put(ref_inp, ref_index, ref_source, accumulate=accumulate)
     res_out = flag_gems.put(inp, index, source, accumulate=accumulate)
@@ -155,9 +175,9 @@ def test_put_accumulate_duplicates(dtype):
     source = torch.ones(index.numel(), dtype=dtype, device=flag_gems.device)
 
     ref_out = torch.put(
-        utils.to_reference(inp),
-        utils.to_reference(index),
-        utils.to_reference(source),
+        to_reference(inp),
+        to_reference(index),
+        to_reference(source),
         accumulate=True,
     )
     res_out = flag_gems.put(inp, index, source, accumulate=True)
@@ -170,7 +190,7 @@ def test_put_accumulate_duplicates(dtype):
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_put_negative_index(shape, dtype):
     inp = gen_input(shape, dtype, flag_gems.device)
-    ref_inp = utils.to_reference(inp)
+    ref_inp = to_reference(inp)
 
     numel = inp.numel()
     count = max(1, numel // 2)
@@ -181,8 +201,8 @@ def test_put_negative_index(shape, dtype):
     index = torch.where(neg_mask, perm - numel, perm)
     source = gen_source(count, dtype, flag_gems.device)
 
-    ref_index = utils.to_reference(index)
-    ref_source = utils.to_reference(source)
+    ref_index = to_reference(index)
+    ref_source = to_reference(source)
 
     ref_out = torch.put(ref_inp, ref_index, ref_source)
     res_out = flag_gems.put(inp, index, source)
@@ -207,9 +227,9 @@ def test_put_index_bounds(numel, index_at, accumulate):
     source = gen_source(1, dtype, flag_gems.device)
 
     ref_out = torch.put(
-        utils.to_reference(inp),
-        utils.to_reference(index),
-        utils.to_reference(source),
+        to_reference(inp),
+        to_reference(index),
+        to_reference(source),
         accumulate=accumulate,
     )
     res_out = flag_gems.put(inp, index, source, accumulate=accumulate)
@@ -232,6 +252,17 @@ def test_put_index_out_of_range(numel, bad_offset, negative, accumulate):
     if flag_gems.vendor_name in {"mthreads", "metax", "iluvatar"}:
         pytest.skip("native put has no target-device trap for invalid indices")
     bad = -numel - 1 - bad_offset if negative else numel + bad_offset
+    if flag_gems.vendor_name == "kunlunxin":
+        # Host-side rejection contract on this backend: it has no device-side
+        # assert lowering, so an out-of-range index raises a host IndexError
+        # synchronously (the same contract as native aten::put_ here).
+        inp = torch.randn(numel, dtype=torch.float32, device=flag_gems.device)
+        index = torch.tensor([0, bad], dtype=torch.int64, device=flag_gems.device)
+        source = torch.randn(2, dtype=torch.float32, device=flag_gems.device)
+        flag_gems.put(inp, index[:1], source[:1], accumulate=accumulate)
+        with pytest.raises(IndexError, match="out of range"):
+            flag_gems.put(inp, index, source, accumulate=accumulate)
+        return
     code = textwrap.dedent(f"""
         import torch
         import flag_gems
@@ -277,11 +308,11 @@ def test_put_index_out_of_range(numel, bad_offset, negative, accumulate):
 def test_put_non_contiguous(shape, dtype):
     # A transposed (non-contiguous) tensor exercises the multi-dim offset path.
     inp = gen_input(shape, dtype, flag_gems.device).transpose(0, 1)
-    ref_inp = utils.to_reference(inp)
+    ref_inp = to_reference(inp)
 
     index, source = gen_index_and_source(inp, dtype, flag_gems.device, accumulate=False)
-    ref_index = utils.to_reference(index)
-    ref_source = utils.to_reference(source)
+    ref_index = to_reference(index)
+    ref_source = to_reference(source)
 
     ref_out = torch.put(ref_inp, ref_index, ref_source)
     res_out = flag_gems.put(inp, index, source)
@@ -305,11 +336,11 @@ def test_put_non_contiguous_high_rank(shape, perm, accumulate):
     # rather than trip a rank assertion.
     dtype = torch.float32
     inp = gen_input(shape, dtype, flag_gems.device).permute(perm)
-    ref_inp = utils.to_reference(inp)
+    ref_inp = to_reference(inp)
 
     index, source = gen_index_and_source(inp, dtype, flag_gems.device, accumulate)
-    ref_index = utils.to_reference(index)
-    ref_source = utils.to_reference(source)
+    ref_index = to_reference(index)
+    ref_source = to_reference(source)
 
     ref_out = torch.put(ref_inp, ref_index, ref_source, accumulate=accumulate)
     res_out = flag_gems.put(inp, index, source, accumulate=accumulate)
@@ -328,11 +359,11 @@ def test_put_storage_offset(dtype, accumulate):
     base = gen_input((64,), dtype, flag_gems.device)
     base_snapshot = base.clone()
     inp = base[7:31].reshape(4, 6).t()
-    ref_inp = utils.to_reference(inp)
+    ref_inp = to_reference(inp)
 
     index, source = gen_index_and_source(inp, dtype, flag_gems.device, accumulate)
-    ref_index = utils.to_reference(index)
-    ref_source = utils.to_reference(source)
+    ref_index = to_reference(index)
+    ref_source = to_reference(source)
 
     ref_out = torch.put(ref_inp, ref_index, ref_source, accumulate=accumulate)
     res_out = flag_gems.put(inp, index, source, accumulate=accumulate)
@@ -349,7 +380,7 @@ def test_put_non_contiguous_index_and_source(dtype, accumulate):
     # `index` and `source` are consumed in row-major flatten order, so a
     # transposed index/source pair must be read through its strides.
     inp = gen_input((64,), dtype, flag_gems.device)
-    ref_inp = utils.to_reference(inp)
+    ref_inp = to_reference(inp)
 
     if accumulate:
         index = (
@@ -368,8 +399,8 @@ def test_put_non_contiguous_index_and_source(dtype, accumulate):
 
     ref_out = torch.put(
         ref_inp,
-        utils.to_reference(index),
-        utils.to_reference(source),
+        to_reference(index),
+        to_reference(source),
         accumulate=accumulate,
     )
     res_out = flag_gems.put(inp, index, source, accumulate=accumulate)
@@ -387,9 +418,9 @@ def test_put_empty_index(dtype, accumulate):
     source = torch.tensor([], dtype=dtype, device=flag_gems.device)
 
     ref_out = torch.put(
-        utils.to_reference(inp),
-        utils.to_reference(index),
-        utils.to_reference(source),
+        to_reference(inp),
+        to_reference(index),
+        to_reference(source),
         accumulate=accumulate,
     )
     res_out = flag_gems.put(inp, index, source, accumulate=accumulate)
@@ -406,9 +437,9 @@ def test_put_zero_sized_self(dtype):
     empty_source = torch.tensor([], dtype=dtype, device=flag_gems.device)
 
     ref_out = torch.put(
-        utils.to_reference(inp),
-        utils.to_reference(empty_index),
-        utils.to_reference(empty_source),
+        to_reference(inp),
+        to_reference(empty_index),
+        to_reference(empty_source),
     )
     res_out = flag_gems.put(inp, empty_index, empty_source)
     utils.gems_assert_equal(res_out, ref_out)
@@ -433,7 +464,7 @@ def test_put_does_not_mutate_self(dtype, accumulate):
         snapshot = inp.clone()
         index, source = gen_index_and_source(inp, dtype, flag_gems.device, accumulate)
         flag_gems.put(inp, index, source, accumulate=accumulate)
-        assert torch.equal(inp, snapshot)
+        utils.gems_assert_equal(inp, snapshot.cpu())
 
 
 @pytest.mark.put
@@ -481,7 +512,7 @@ def test_put_invalid_dtypes():
 def test_put_index_source_diff_shapes(shape, dtype):
     # index and source may have different shapes as long as they share numel.
     inp = gen_input(shape, dtype, flag_gems.device)
-    ref_inp = utils.to_reference(inp)
+    ref_inp = to_reference(inp)
 
     count = max(1, inp.numel() // 2)
     # Unique indices for a deterministic, order-independent overwrite.
@@ -491,8 +522,8 @@ def test_put_index_source_diff_shapes(shape, dtype):
         (count // 4, 4) if count % 4 == 0 else (count,)
     )
 
-    ref_index = utils.to_reference(index)
-    ref_source = utils.to_reference(source)
+    ref_index = to_reference(index)
+    ref_source = to_reference(source)
 
     ref_out = torch.put(ref_inp, ref_index, ref_source)
     res_out = flag_gems.put(inp, index, source)
@@ -511,11 +542,11 @@ def test_put_out(shape, dtype, accumulate):
     # `torch.put` has no `out=` overload, so the reference is `torch.ops.aten.put.out`,
     # which is available on CPU as well as CUDA and so works under --ref=cpu too.
     inp = gen_input(shape, dtype, flag_gems.device)
-    ref_inp = utils.to_reference(inp)
+    ref_inp = to_reference(inp)
 
     index, source = gen_index_and_source(inp, dtype, flag_gems.device, accumulate)
-    ref_index = utils.to_reference(index)
-    ref_source = utils.to_reference(source)
+    ref_index = to_reference(index)
+    ref_source = to_reference(source)
 
     out = torch.empty_like(inp)
     ref_out = torch.empty_like(ref_inp)
@@ -534,14 +565,14 @@ def test_put_out(shape, dtype, accumulate):
 def test_put_out_non_contiguous_out(dtype, accumulate):
     # ATen writes into `out` through its own strides and leaves them alone.
     inp = gen_input((12, 8), dtype, flag_gems.device)
-    ref_inp = utils.to_reference(inp)
+    ref_inp = to_reference(inp)
 
     index, source = gen_index_and_source(inp, dtype, flag_gems.device, accumulate)
-    ref_index = utils.to_reference(index)
-    ref_source = utils.to_reference(source)
+    ref_index = to_reference(index)
+    ref_source = to_reference(source)
 
     out = torch.empty((8, 12), dtype=dtype, device=flag_gems.device).t()
-    ref_out = torch.empty_like(utils.to_reference(out))
+    ref_out = torch.empty_like(to_reference(out))
     ref_out = torch.ops.aten.put.out(
         ref_inp, ref_index, ref_source, accumulate, out=ref_out
     )
@@ -626,14 +657,22 @@ def test_put_complex32_rejected():
     # Native CUDA `put` has no ComplexHalf kernel. `complex32` used to be routed
     # through the FP16 real-view path, silently producing a result where ATen
     # raises; the two must agree on the exception type and message.
-    inp = torch.zeros(4, dtype=torch.complex32, device=flag_gems.device)
+    factory_device = "cpu" if flag_gems.vendor_name == "kunlunxin" else flag_gems.device
+    inp = torch.zeros(4, dtype=torch.complex32, device=factory_device).to(
+        flag_gems.device
+    )
     index = torch.tensor([0], dtype=torch.int64, device=flag_gems.device)
-    source = torch.ones(1, dtype=torch.complex32, device=flag_gems.device)
+    source = torch.ones(1, dtype=torch.complex32, device=factory_device).to(
+        flag_gems.device
+    )
 
-    # Compare against the native call on the same device so the message and the
-    # exception type are checked against the CUDA kernel, not the CPU fallback.
+    # Compare against the native reference (CPU on Kunlunxin, where the device
+    # stack shares the CPU take/put rejection spelling).
+    ref_inp = to_reference(inp.clone())
+    ref_index = to_reference(index)
+    ref_source = to_reference(source)
     with pytest.raises(NotImplementedError) as ref_err:
-        torch.put(inp.clone(), index, source)
+        torch.put(ref_inp, ref_index, ref_source)
     with pytest.raises(NotImplementedError) as res_err:
         flag_gems.put(inp, index, source)
 

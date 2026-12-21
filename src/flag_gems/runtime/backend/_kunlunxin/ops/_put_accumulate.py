@@ -53,6 +53,13 @@ _ROUNDS_PER_BATCH = 8
 _MAX_BATCHES = 4096
 
 
+@triton.jit(do_not_specialize=["N"])
+def _put_acc_zero_kernel(ptr, N, BLOCK: tl.constexpr):
+    """Zero a contiguous int32 buffer (replaces host ``tag.zero_()``)."""
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    tl.store(ptr + offs, 0, mask=offs < N)
+
+
 @triton.jit(do_not_specialize=["N", "out_numel"])
 def _put_acc_prep_kernel(
     dest_buf,
@@ -238,7 +245,10 @@ def put_accumulate_into(
         )
         for batch in range(_MAX_BATCHES):
             if batch:
-                tag.zero_()
+                zero_block = 1024
+                _put_acc_zero_kernel[(triton.cdiv(tag.numel(), zero_block),)](
+                    tag, tag.numel(), BLOCK=zero_block
+                )
             for r in range(rounds):
                 _put_acc_retire_kernel[grid_m](
                     dest_buf, tag[r * row :], out_numel, BLOCK=block
@@ -259,11 +269,12 @@ def put_accumulate_into(
                 ACC_DTYPE=acc_dtype,
                 BLOCK=block_n,
             )
-            # The only device->host read of the loop.  ``alive.cpu().sum()`` runs
+            # The only device->host read of the loop. ``alive.cpu().sum()`` runs
             # the reduction on the host: this backend's device sum misbehaves on
             # small tensors (documented in the _unsafe_masked_index_put_accumulate
-            # driver).
-            if int(alive.cpu().sum()) == 0:
+            # driver). Sum in Python over the small transferred list instead of
+            # calling a PyTorch CPU reduction.
+            if sum(alive.cpu().tolist()) == 0:
                 break
         else:
             raise RuntimeError("put(accumulate=True) did not converge")
