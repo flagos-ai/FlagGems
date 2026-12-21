@@ -116,16 +116,22 @@ def _dist_backward_kernel(
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n_elements
 
-    g = tl.load(grad_ptr).to(tl.float64)
-    dist = tl.load(dist_ptr).to(tl.float64)
+    # Accumulate in fp32 (fp64 only for fp64 inputs, mirroring the forward
+    # ``dist`` kernels): the Ascend hfusion pipeline rejects f16/f32 -> f64
+    # widening (``arith::ExtFOp``), so an unconditional fp64 promotion cannot
+    # compile there, and fp32 intermediates already match the forward's
+    # accuracy for sub-fp64 inputs.
+    acc_dtype = tl.float64 if self_ptr.type.element_ty == tl.float64 else tl.float32
+    g = tl.load(grad_ptr).to(acc_dtype)
+    dist = tl.load(dist_ptr).to(acc_dtype)
     a_raw = tl.load(self_ptr + offs, mask=mask, other=0.0)
     b_raw = tl.load(other_ptr + offs, mask=mask, other=0.0)
-    a = a_raw.to(tl.float64)
-    b = b_raw.to(tl.float64)
+    a = a_raw.to(acc_dtype)
+    b = b_raw.to(acc_dtype)
     diff = a - b
     abs_diff = tl.abs(diff)
     # sign(x) = (x > 0) - (x < 0); NaN yields 0, matching torch.sign.
-    sgn = (diff > 0.0).to(tl.float64) - (diff < 0.0).to(tl.float64)
+    sgn = (diff > 0.0).to(acc_dtype) - (diff < 0.0).to(acc_dtype)
 
     if IS_INF or IS_NINF:
         # dist == max (or min) |diff|: the gradient lives only at the extreme
@@ -137,10 +143,10 @@ def _dist_backward_kernel(
         diff_raw = a_raw - b_raw
         abs_diff_raw = tl.abs(diff_raw)
         match = abs_diff_raw == dist.to(abs_diff_raw.dtype)
-        count = tl.load(count_ptr).to(tl.float64)
+        count = tl.load(count_ptr).to(acc_dtype)
         val = tl.where(
             match,
-            g * ((diff_raw > 0).to(tl.float64) - (diff_raw < 0).to(tl.float64)) / count,
+            g * ((diff_raw > 0).to(acc_dtype) - (diff_raw < 0).to(acc_dtype)) / count,
             0.0,
         )
     elif p == 1.0:
