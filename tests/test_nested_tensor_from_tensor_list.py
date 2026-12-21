@@ -71,6 +71,13 @@ def test_nested_tensor_from_tensor_list(shapes, dtype):
 
 
 @pytest.mark.nested_tensor_from_tensor_list
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason=(
+        "torch aten not support due to: enflame backend does not support "
+        "registering a python kernel on aten::_nested_tensor_from_tensor_list"
+    ),
+)
 def test_dispatch_reaches_gems_impl():
     # Calling the wrapper directly only proves the wrapper runs; this case
     # proves the dispatcher path. Enabling the operator via
@@ -94,9 +101,15 @@ def test_dispatch_reaches_gems_impl():
         torch.randn(3, 8, device=flag_gems.device),
         torch.randn(2, 8, device=flag_gems.device),
     ]
-    with unittest.mock.patch.object(flag_gems, "FULL_CONFIG_BY_FUNC", mapping):
-        flag_gems.only_enable(include=["_nested_tensor_from_tensor_list"])
-        res_out = torch.ops.aten._nested_tensor_from_tensor_list(tensor_list)
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = flag_gems.current_work_registrar
+    try:
+        with unittest.mock.patch.object(flag_gems, "FULL_CONFIG_BY_FUNC", mapping):
+            flag_gems.only_enable(lib=lib, include=["_nested_tensor_from_tensor_list"])
+            res_out = torch.ops.aten._nested_tensor_from_tensor_list(tensor_list)
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
 
     assert calls["count"] == 1, "aten dispatch did not reach the Gems implementation"
     assert res_out.is_nested

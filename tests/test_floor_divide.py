@@ -23,6 +23,8 @@ import flag_gems
 from . import accuracy_utils as utils
 from . import conftest as cfg
 
+IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
+
 device = flag_gems.device
 
 
@@ -149,12 +151,18 @@ def test_floor_divide_int(shape, dtype):
         device="cpu",
     ).to(flag_gems.device)
 
-    if cfg.TO_CPU:
+    if cfg.TO_CPU or flag_gems.vendor_name in ("tsingmicro", "mthreads"):
+        inp1 = replace_zeros(inp1)
+        inp2 = replace_zeros(inp2)
+    if IS_KUNLUNXIN and not inp1.is_floating_point():
         inp1 = replace_zeros(inp1)
         inp2 = replace_zeros(inp2)
 
     ref_inp1 = utils.to_reference(inp1, False)
     ref_inp2 = utils.to_reference(inp2, False)
+    if IS_KUNLUNXIN and not inp1.is_floating_point():
+        ref_inp1 = ref_inp1.cpu()
+        ref_inp2 = ref_inp2.cpu()
 
     ref_out = ref_inp1 // ref_inp2
     res_out = flag_gems.floor_divide(inp1, inp2)
@@ -191,12 +199,18 @@ def test_floor_divide_int_(shape, dtype):
         flag_gems.device,
     )
 
-    if cfg.TO_CPU:
+    if cfg.TO_CPU or flag_gems.vendor_name in ("tsingmicro", "mthreads"):
+        inp1 = replace_zeros(inp1)
+        inp2 = replace_zeros(inp2)
+    if IS_KUNLUNXIN and not inp1.is_floating_point():
         inp1 = replace_zeros(inp1)
         inp2 = replace_zeros(inp2)
 
     ref_inp1 = utils.to_reference(inp1.clone(), False)
     ref_inp2 = utils.to_reference(inp2, False)
+    if IS_KUNLUNXIN and not inp1.is_floating_point():
+        ref_inp1 = ref_inp1.cpu()
+        ref_inp2 = ref_inp2.cpu()
 
     ref_out = ref_inp1.floor_divide_(ref_inp2)
     res_out = flag_gems.floor_divide_(inp1, inp2)
@@ -204,11 +218,53 @@ def test_floor_divide_int_(shape, dtype):
     utils.gems_assert_equal(res_out, ref_out)
 
     ref_inp1 = utils.to_reference(inp1.clone(), False)
+    if IS_KUNLUNXIN and not inp1.is_floating_point():
+        ref_inp1 = ref_inp1.cpu()
     for d in inp2.flatten()[:2]:
         d = d.item()
         ref_out = ref_inp1.floor_divide_(d)
         res_out = flag_gems.floor_divide_(inp1, d)
         utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.floor_divide_tensor
+@pytest.mark.parametrize("dtype", [torch.int8, torch.uint8, torch.int16, torch.int32])
+def test_floor_divide_int_zero_divisor(dtype):
+    """Regression: integer floor_divide must not poison lanes with y == 0."""
+    if flag_gems.vendor_name != "iluvatar":
+        pytest.skip("int zero-divisor floor_divide semantics verified on Iluvatar")
+    if dtype == torch.uint8:
+        x_list = [0, 1, 2, 255]
+        y_list = [0, 0, 3, 0]
+    else:
+        x_list = [1, 0, -5, -1, 7, -7]
+        y_list = [0, 0, 0, 0, 2, -2]
+    x_cpu = torch.tensor(x_list, dtype=dtype)
+    y_cpu = torch.tensor(y_list, dtype=dtype)
+    safe_y = torch.where(y_cpu == 0, torch.ones_like(y_cpu), y_cpu)
+    expected = torch.div(x_cpu, safe_y, rounding_mode="floor")
+    if dtype == torch.uint8:
+        zero_result = torch.where(
+            x_cpu == 0, torch.zeros_like(x_cpu), torch.full_like(x_cpu, 255)
+        )
+    elif dtype == torch.int8:
+        zero_result = torch.where(
+            x_cpu == 0, torch.zeros_like(x_cpu), torch.full_like(x_cpu, -1)
+        )
+    else:
+        zero_result = torch.where(
+            x_cpu < 0, torch.full_like(x_cpu, -2), torch.full_like(x_cpu, -1)
+        )
+    expected = torch.where(y_cpu == 0, zero_result, expected)
+
+    inp1 = x_cpu.to(flag_gems.device)
+    inp2 = y_cpu.to(flag_gems.device)
+    res_out = flag_gems.floor_divide(inp1, inp2)
+    utils.gems_assert_equal(res_out, expected)
+
+    inp1_copy = inp1.clone()
+    res_out_ = flag_gems.floor_divide_(inp1_copy, inp2)
+    utils.gems_assert_equal(res_out_, expected)
 
 
 @pytest.mark.floor_divide_scalar

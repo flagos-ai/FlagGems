@@ -9,6 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.flip import copy_func
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.random_utils import (
     philox_backend_seed_offset,
@@ -69,6 +70,11 @@ def geometric(input, p=0.5, *, generator=None):
     if N == 0:
         return out
 
+    # The kernel writes flat offsets; fill a dense buffer for strided outputs.
+    dense = out.is_contiguous()
+    target = (
+        out if dense else torch.empty(out.shape, dtype=out.dtype, device=out.device)
+    )
     BLOCK, num_warps = _launch_config(N)
     grid = (triton.cdiv(N, BLOCK * UNROLL),)
     increment = triton.cdiv(N, UNROLL)
@@ -76,6 +82,67 @@ def geometric(input, p=0.5, *, generator=None):
         increment, generator=generator
     )
     with torch_device_fn.device(input.device):
+        geometric_kernel[grid](
+            target,
+            N,
+            p,
+            philox_seed,
+            philox_offset,
+            BLOCK=BLOCK,
+            num_warps=num_warps,
+        )
+        if not dense:
+            copy_func(target, out0=out)
+    return out
+
+
+class _GeometricInplace(torch.autograd.Function):
+    """Autograd record for the in-place geometric sampler.
+
+    The drawn values do not depend on the incoming data, so the ATen backward is
+    an all-zero gradient. A bare kernel launch would leave autograd treating the
+    mutation as opaque (identity backward, no version bump), so the
+    differentiable path goes through this Function while the plain path bumps
+    the version counter itself.
+    """
+
+    @staticmethod
+    def forward(ctx, self, p, generator):
+        ctx.mark_dirty(self)
+        return _geometric_impl(self, p, generator=generator)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return torch.zeros_like(grad_output), None, None
+
+
+def geometric_(input, p=0.5, *, generator=None):
+    logger.debug("GEMS_KUNLUNXIN GEOMETRIC_")
+    if torch.is_grad_enabled() and input.requires_grad:
+        return _GeometricInplace.apply(input, p, generator)
+    result = _geometric_impl(input, p, generator=generator)
+    torch.autograd.graph.increment_version(input)
+    return result
+
+
+def _geometric_impl(self, p, *, generator=None):
+    N = volume(self.shape)
+    if N == 0:
+        return self
+
+    # The kernel writes flat offsets; use a temporary for strided receivers.
+    out = (
+        self
+        if self.is_contiguous()
+        else torch.empty(self.shape, dtype=self.dtype, device=self.device)
+    )
+    BLOCK, num_warps = _launch_config(N)
+    grid = (triton.cdiv(N, BLOCK * UNROLL),)
+    increment = triton.cdiv(N, UNROLL)
+    philox_seed, philox_offset = philox_backend_seed_offset(
+        increment, generator=generator
+    )
+    with torch_device_fn.device(self.device):
         geometric_kernel[grid](
             out,
             N,
@@ -85,29 +152,6 @@ def geometric(input, p=0.5, *, generator=None):
             BLOCK=BLOCK,
             num_warps=num_warps,
         )
-    return out
-
-
-def geometric_(input, p=0.5, *, generator=None):
-    logger.debug("GEMS_KUNLUNXIN GEOMETRIC_")
-    N = volume(input.shape)
-    if N == 0:
-        return input
-
-    BLOCK, num_warps = _launch_config(N)
-    grid = (triton.cdiv(N, BLOCK * UNROLL),)
-    increment = triton.cdiv(N, UNROLL)
-    philox_seed, philox_offset = philox_backend_seed_offset(
-        increment, generator=generator
-    )
-    with torch_device_fn.device(input.device):
-        geometric_kernel[grid](
-            input,
-            N,
-            p,
-            philox_seed,
-            philox_offset,
-            BLOCK=BLOCK,
-            num_warps=num_warps,
-        )
-    return input
+        if out is not self:
+            copy_func(out, out0=self)
+    return self

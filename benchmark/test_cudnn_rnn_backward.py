@@ -15,6 +15,8 @@
 import pytest
 import torch
 
+import flag_gems
+
 from . import base
 
 # Hardcoded shapes: cuDNN RNN backward requires
@@ -54,25 +56,47 @@ class CudnnRnnBackwardBenchmark(base.Benchmark):
             b_hh = torch.randn(gates * hidden_size, dtype=cur_dtype, device=self.device)
             weight = [w_ih, w_hh, b_ih, b_hh]
 
-            # Forward pass to obtain the cuDNN reserve / weight_buf.
-            output, hy, cy, reserve, weight_buf = torch.ops.aten._cudnn_rnn(
-                input,
-                weight,
-                4,
-                None,
-                hx,
-                cx,
-                2,
-                hidden_size,
-                0,
-                1,
-                False,
-                0.0,
-                True,
-                False,
-                [],
-                None,
-            )
+            if base.vendor_name == "enflame":
+                # enflame GCU has no aten::_cudnn_rnn kernel, so build the inputs
+                # with the FlagGems forward.
+                output, hy, cy, reserve, weight_buf = flag_gems.cudnn_rnn(
+                    input,
+                    weight,
+                    4,
+                    None,
+                    hx,
+                    cx,
+                    2,
+                    hidden_size,
+                    0,
+                    1,
+                    False,
+                    0.0,
+                    True,
+                    False,
+                    [],
+                    None,
+                )
+            else:
+                # Forward pass to obtain the cuDNN reserve / weight_buf.
+                output, hy, cy, reserve, weight_buf = torch.ops.aten._cudnn_rnn(
+                    input,
+                    weight,
+                    4,
+                    None,
+                    hx,
+                    cx,
+                    2,
+                    hidden_size,
+                    0,
+                    1,
+                    False,
+                    0.0,
+                    True,
+                    False,
+                    [],
+                    None,
+                )
             grad_output = torch.randn_like(output)
             grad_hy = torch.randn_like(hy)
             grad_cy = torch.randn_like(cy)
@@ -103,11 +127,25 @@ class CudnnRnnBackwardBenchmark(base.Benchmark):
             )
 
 
+@pytest.mark.skip_native(
+    vendors=["enflame"],
+    reason=(
+        "aten::_cudnn_rnn_backward has no kernel behind torch_gcu's PrivateUse1 "
+        "fallback, so there is no native baseline on this backend"
+    ),
+)
 @pytest.mark.cudnn_rnn_backward
 def test_cudnn_rnn_backward():
     bench = CudnnRnnBackwardBenchmark(
         op_name="cudnn_rnn_backward",
         torch_op=torch.ops.aten._cudnn_rnn_backward,
+        # Measure the registered FlagGems implementation directly. Without an
+        # explicit gems_op the harness runs torch_op under flag_gems.use_gems(),
+        # and this op's internal BLAS matmuls are then dispatched to the Hopper
+        # ``mm`` LibTuner (thousands of candidate configs per GEMM shape), whose
+        # cold tuning alone exceeds the benchmark timeout. This is the same
+        # callable registered as the override for aten::_cudnn_rnn_backward.
+        gems_op=flag_gems.cudnn_rnn_backward,
         # cuDNN RNN forward is CUDA-only; use float32 for stable timing.
         dtypes=[torch.float32],
     )

@@ -19,7 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems import runtime
+from flag_gems import runtime  # noqa: F401
 from flag_gems.ops.attention import scaled_dot_product_attention_forward
 
 from .attention import _attn_fwd_nomax, _nomax_launch_config
@@ -643,25 +643,3 @@ def _efficient_attention_forward(
 # ---------------------------------------------------------------------------
 _EFF_ATTN_FWD_KEY_FLAG = "_flag_gems_gcu400_eff_attn_fwd_key_registered"
 _EFF_ATTN_FWD_LIBRARY = None
-
-
-def _ensure_eff_attn_fwd_key_registration():
-    global _EFF_ATTN_FWD_LIBRARY
-    if getattr(torch, _EFF_ATTN_FWD_KEY_FLAG, False):
-        return
-    _EFF_ATTN_FWD_LIBRARY = torch.library.Library("aten", "IMPL")
-    try:
-        _EFF_ATTN_FWD_LIBRARY.impl(
-            "_efficient_attention_forward",
-            _efficient_attention_forward,
-            runtime.device.dispatch_key,
-        )
-    except RuntimeError as error:
-        logger.warning(
-            "_efficient_attention_forward device-key registration skipped: %s",
-            error,
-        )
-    setattr(torch, _EFF_ATTN_FWD_KEY_FLAG, True)
-
-
-_ensure_eff_attn_fwd_key_registration()

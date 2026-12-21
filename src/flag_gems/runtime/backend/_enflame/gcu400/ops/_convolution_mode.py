@@ -14,6 +14,7 @@
 
 import logging
 
+from ._convolution_mode_conv2d import conv2d_forward_opt
 from .constant_pad_nd import constant_pad_nd
 from .conv1d__opt import conv1d
 from .conv2d__opt import conv2d
@@ -43,6 +44,17 @@ def _same_padding(input, weight, dilation):
     return constant_pad_nd(input, pad)
 
 
+def _conv2d_dispatch(input, weight, bias, stride, padding, dilation, groups):
+    needs_grad = input.requires_grad or weight.requires_grad
+    if bias is not None and bias.requires_grad:
+        needs_grad = True
+    if not needs_grad:
+        out = conv2d_forward_opt(input, weight, bias, stride, padding, dilation, groups)
+        if out is not None:
+            return out
+    return conv2d(input, weight, bias, stride, padding, dilation, groups)
+
+
 def _convolution_mode(input, weight, bias, stride, padding, dilation, groups):
     """Computes a convolution using a string padding mode.
 
@@ -50,15 +62,14 @@ def _convolution_mode(input, weight, bias, stride, padding, dilation, groups):
     function invoked by ``torch.nn.functional.conv1d/conv2d/conv3d`` when the
     ``padding`` argument is a string). ``padding`` is ``"valid"`` (no padding)
     or ``"same"`` (pad so the output spatial size matches the input; requires
-    unit strides). The actual convolution is delegated to the gcu400-adapted
-    FlagGems Triton convolution kernels (:func:`conv1d`, :func:`conv2d`,
-    :func:`conv3d`) -- the same kernels registered for ``aten::conv1d/2d/3d` --
+    unit strides). The convolution runs on the gcu400-adapted FlagGems Triton
+    convolution kernels (:func:`conv1d`, :func:`conv2d`, :func:`conv3d`),
     selected by the spatial dimensionality inferred from the weight tensor.
-    The generic (upstream) conv kernels miscompile masked fp32 tiles on this
-    backend (``tl.dot`` K-tail lane leak), so the delegation must stay on the
-    local copies. For ``"same"`` the asymmetric padding is applied with the FlagGems
-    :func:`constant_pad_nd` op to match PyTorch's reference exactly, then the
-    kernel runs with zero padding.
+    The delegation must stay on these local copies: the generic upstream conv
+    kernels miscompile masked fp32 tiles on this backend (``tl.dot`` K-tail
+    lane leak). For the asymmetric ``"same"`` geometry (even kernels) the
+    padding is applied with the FlagGems :func:`constant_pad_nd` op and the
+    kernel then runs with zero padding.
     """
     logger.debug("GEMS_ENFLAME_GCU400 _CONVOLUTION_MODE")
     if padding == "same":
@@ -76,19 +87,33 @@ def _convolution_mode(input, weight, bias, stride, padding, dilation, groups):
     spatial_ndim = weight.ndim - 2
 
     if padding == "same":
+        # Symmetric "same" geometry (dilation*(k-1) even) has equal padding on
+        # both sides; pass integer padding straight to the kernel.
+        totals = [d * (k - 1) for k, d in zip(weight.shape[2:], dilation)]
+        if all(t % 2 == 0 for t in totals):
+            sym = tuple(t // 2 for t in totals)
+            sym = sym[0] if spatial_ndim == 1 else sym
+            if spatial_ndim == 1:
+                return conv1d(input, weight, bias, stride, sym, dilation, groups)
+            elif spatial_ndim == 2:
+                return _conv2d_dispatch(
+                    input, weight, bias, stride, sym, dilation, groups
+                )
+            elif spatial_ndim == 3:
+                return conv3d(input, weight, bias, stride, sym, dilation, groups)
         input = _same_padding(input, weight, dilation)
         # After manual padding, run the kernel with zero padding and unit stride.
         if spatial_ndim == 1:
             return conv1d(input, weight, bias, stride, 0, dilation, groups)
         elif spatial_ndim == 2:
-            return conv2d(input, weight, bias, stride, 0, dilation, groups)
+            return _conv2d_dispatch(input, weight, bias, stride, 0, dilation, groups)
         elif spatial_ndim == 3:
             return conv3d(input, weight, bias, stride, 0, dilation, groups)
     else:  # valid
         if spatial_ndim == 1:
             return conv1d(input, weight, bias, stride, "valid", dilation, groups)
         elif spatial_ndim == 2:
-            return conv2d(input, weight, bias, stride, "valid", dilation, groups)
+            return _conv2d_dispatch(input, weight, bias, stride, 0, dilation, groups)
         elif spatial_ndim == 3:
             return conv3d(input, weight, bias, stride, "valid", dilation, groups)
 

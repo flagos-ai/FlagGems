@@ -23,96 +23,114 @@ from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
 
-# Tile config table (GCU400 sweep conclusions; same measurement as benchmark:
-# do_bench(warmup=1000, rep=100, median), interleaved A/B retests on 2026-11-11):
-#   16-bit huge shape (M*N>=2M, m%128, n%256, k%512): (BM=128, BN=256, BK=512, w=2, s=2, gm=16)
-#       - 2048^3 94.8us (0.755x), 4096^3 640us (0.866x), 1536^3 50.7us (0.697x);
-#         w4 with the same tile 750us -> w2 -15%; gm16 another -1% over gm8, gm32 is slower.
-#   16-bit medium shape (m%256, n%128, k%256): (BM=256, BN=128, BK=256, w=2, s=2, gm=8)
-#       - 1024^3 21.1us (1.06x); BK512 21.9us, (64,128,128) small tile 35.5us.
-#   16-bit small shape (m%64, n%128, k%128): (BM=64, BN=128, BK=128, w=2, s=3, gm=8)
-#       - 384^3 8.87us (1.36x).
-#   fp32 huge shape (M*N>=16M, m%128, n%256, k%128): (BM=128, BN=256, BK=128, w=4, s=2, gm=8)
-#       - 4096^3 2198us (0.925x); (128,128,256,2,1) ties at 2208us, keep this tier to avoid regression.
-#   fp32 medium shape (m%128, n%128, k%256): (BM=128, BN=128, BK=256, w=2, s=1, gm=8)
-#       - 1024^3 53.7us (0.973x), 2048^3 303.0us (0.813x); w4/BK128 combinations degrade 2-9%.
-#   fp32/16-bit small shape share (64,128,128,2,3): fp32 384^3 11.2us (1.59x).
-#   fallback (a dimension is not divisible): (BM=128, BN=128, BK=64, w=4, s=3, gm=8)
-#
-# Sweep coverage (~60 config points x 4 shapes x 3 dtypes + interleaved A/B): BM/BN in {64..256},
-# BK in {64..512}, w in {2,4}, s in {1..6}, gm in {1,2,4,8,16,32}; the 3-argument dot accumulation
-# (acc = tl.dot(a, b, acc)) ties the 2-argument form per config (<0.1%); BN=512 and 256x256
-# tile families degrade across the board (the latter has 24-way single occupancy). num_warps=2 helps (128,256)/(256,128)
-# large tiles, consistent with the tensordot case (GCU400 large-tile GEMM w2 > w4).
-#
-# Two hard constraints (not tuning preferences; violating them gives wrong results or compile failure):
-#   1. When K is not divisible by BLOCK_K, BLOCK_K must be <= 64. BK>=128 tail blocks make GCU400 report
-#      "out of resource: dsm memory" (compile-time failure).
-#   2. When M / N are not divisible (mask needed), BLOCK_N cannot be 256. Measured (BN=256, mask)
-#      produces whole wrong rows (relative error ~1.1 on shapes like 192x1024, 1024x1000).
-#      All BN=128 mask combinations are correct.
-# DSM reported (compiled gcu.dsm_memory_size, hard limit 896KB, <=448KB keeps dual program/SP):
-#   16-bit (128,256,512,2,2)=388KB, (256,128,256,2,2)=202KB, (64,128,128,2,3)=58KB;
-#   fp32 (128,256,128,4,2)=210KB, (128,128,256,2,1)=266KB. All within the dual-occupancy range.
-_CONFIG_16BIT_HUGE = (
-    128,
-    256,
-    512,
-    2,
-    2,
-    16,
-)  # BM, BN, BK, num_warps, num_stages, GROUP_M
-_CONFIG_16BIT_MID = (256, 128, 256, 2, 2, 8)
-_CONFIG_SMALL_EVEN = (64, 128, 128, 2, 3, 8)
-_CONFIG_32BIT_EVEN256 = (128, 256, 128, 4, 2, 8)
-_CONFIG_32BIT_MID = (128, 128, 256, 2, 1, 8)
-_CONFIG_SAFE = (128, 128, 64, 4, 3, 8)
+_GRID_CAP = 48
+_DSM_BUDGET_BYTES = 917504
+_MIN_PROGRAMS_PER_TILE = 24
+_WS_MIN_WORK = 1 << 31
 
-# 16-bit size boundary: at 1024^2 (1M) the medium-shape config is faster, at 1536^2 (2.36M) the huge-shape config is
-# faster,
-# so 2M is the boundary. fp32 keeps 16M (4096^2).
-_BIG16_SHAPE_ELEMENTS = 1 << 21
-_HUGE_SHAPE_ELEMENTS = 1 << 24  # 16777216 == 4096²
+
+def _pow2_ceil(value):
+    return 1 << max(0, int(value) - 1).bit_length()
+
+
+def _clamp_tile(dim, tile, floor=64):
+    # Unmasked GCU400 tiles silently miscompute for BLOCK_M in {16, 32} with BLOCK_N >= 256.
+    if dim >= tile:
+        return tile
+    return max(floor, min(tile, _pow2_ceil(dim)))
+
+
+def _fit_num_stages(
+    block_m, block_n, block_k, elem_bytes, num_stages, limit=_DSM_BUDGET_BYTES
+):
+    while num_stages > 1:
+        staged = (block_m * block_k + block_k * block_n) * elem_bytes * num_stages
+        if staged <= limit:
+            break
+        num_stages -= 1
+    return num_stages
+
+
+def _fit_num_stages_with_acc(
+    block_m, block_n, block_k, elem_bytes, num_stages, max_stages=4
+):
+    acc_bytes = block_m * block_n * 4
+    for stages in range(min(max_stages, num_stages), 0, -1):
+        staged = (block_m * block_k + block_k * block_n) * elem_bytes * stages
+        if acc_bytes + staged <= _DSM_BUDGET_BYTES:
+            return stages
+    return 1
+
+
+_TILE_LADDER_16BIT = (
+    (256, 256, 256, 4),
+    (256, 128, 256, 2),
+    (128, 256, 256, 2),
+    (128, 256, 512, 2),
+    (256, 128, 512, 2),
+    (128, 128, 128, 2),
+)
+
+_SAFE_FALLBACK_CONFIG = (64, 64, 64, 4, 2)
+
+
+def _masked_safe_tiles(
+    block_m, block_n, block_k, num_warps, num_stages, M, N, K, elem_bytes
+):
+    # GCU400 corrupts masked epilogue tiles wider than 128 on M/N or deeper than 128 on K.
+    block_m = min(block_m, 128)
+    block_n = min(block_n, 128)
+    block_k = min(block_k, 128)
+    num_stages = _fit_num_stages(block_m, block_n, block_k, elem_bytes, num_stages)
+    even = M % block_m == 0 and N % block_n == 0 and K % block_k == 0
+    return block_m, block_n, block_k, num_warps, num_stages, even
 
 
 def _select_config(M, N, K, dtype):
-    """Determine (BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages, GROUP_M) by dtype, divisibility and scale.
+    num_stages = 3
+    if K < 128:
+        block_m, block_n, block_k, num_warps, num_stages = 64, 64, 32, 4, 2
+    elif M <= 512 and N <= 512 and K <= 512:
+        block_m, block_n, block_k, num_warps, num_stages = 64, 128, 128, 1, 2
+    elif dtype == torch.float32:
+        if M % 256 == 0 and N % 256 == 0 and K % 128 == 0:
+            block_m, block_n, block_k, num_warps, num_stages = 256, 256, 128, 4, 2
+        else:
+            block_m, block_n, block_k, num_warps = 128, 256, 128, 2
+    else:
+        chosen = None
+        for cand_m, cand_n, cand_k, cand_warps in _TILE_LADDER_16BIT:
+            block_m = _clamp_tile(M, cand_m)
+            block_n = _clamp_tile(N, cand_n)
+            block_k = _clamp_tile(K, cand_k, floor=16)
+            if M % block_m or N % block_n or K % block_k:
+                continue
+            num_warps = cand_warps
+            chosen = (block_m, block_n, block_k, num_warps)
+            programs = triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
+            if programs >= _MIN_PROGRAMS_PER_TILE:
+                break
+        if chosen is not None:
+            block_m, block_n, block_k, num_warps = chosen
+            num_stages = _fit_num_stages_with_acc(
+                block_m, block_n, block_k, 2, num_stages
+            )
+            return block_m, block_n, block_k, num_warps, num_stages, True
+        block_m, block_n, block_k, num_warps = 128, 128, 128, 2
 
-    Decision order: first check the "large tile safety prerequisite" (dimension divisibility), then scale.
-    Each tier's EVEN_* prerequisite corresponds one-to-one with the kernel-side mask elimination:
-    BM=256 requires M%256==0, BM=128 requires M%128==0, BM=64 requires M%64==0.
-    """
-    is_16bit = dtype in (torch.float16, torch.bfloat16)
-    even_m64 = M % 64 == 0
-    even_m128 = M % 128 == 0
-    even_m256 = M % 256 == 0
-    even_n128 = N % 128 == 0
-    even_n256 = N % 256 == 0
-    even_k128 = K % 128 == 0
-    even_k256 = K % 256 == 0
-    even_k512 = K % 512 == 0
-    out_elements = M * N
-
-    if is_16bit:
-        if (
-            even_m128
-            and even_n256
-            and even_k512
-            and out_elements >= _BIG16_SHAPE_ELEMENTS
-        ):
-            return _CONFIG_16BIT_HUGE
-        if even_m256 and even_n128 and even_k256:
-            return _CONFIG_16BIT_MID
-        if even_m64 and even_n128 and even_k128:
-            return _CONFIG_SMALL_EVEN
-        return _CONFIG_SAFE
-    if even_m128 and even_n256 and even_k128 and out_elements >= _HUGE_SHAPE_ELEMENTS:
-        return _CONFIG_32BIT_EVEN256
-    if even_m128 and even_n128 and even_k256:
-        return _CONFIG_32BIT_MID
-    if even_m64 and even_n128 and even_k128:
-        return _CONFIG_SMALL_EVEN
-    return _CONFIG_SAFE
+    block_m = _clamp_tile(M, block_m)
+    block_n = _clamp_tile(N, block_n)
+    block_k = _clamp_tile(K, block_k, floor=16)
+    if block_n > 256 and block_m < 128:
+        block_n = 256
+    elem_bytes = 4 if dtype == torch.float32 else 2
+    num_stages = _fit_num_stages(block_m, block_n, block_k, elem_bytes, num_stages)
+    even = M % block_m == 0 and N % block_n == 0 and K % block_k == 0
+    if not even:
+        return _masked_safe_tiles(
+            block_m, block_n, block_k, num_warps, num_stages, M, N, K, elem_bytes
+        )
+    return block_m, block_n, block_k, num_warps, num_stages, even
 
 
 @libentry()
@@ -125,107 +143,130 @@ def linear_kernel(
     M,
     N,
     K,
-    # stride is tl.constexpr: address computation folds at compile time; stride=0 (broadcast views,
-    # e.g. expanded tensors) must also fold, otherwise GCU aborts (seen on mm).
-    stride_im: tl.constexpr,
-    stride_ik: tl.constexpr,
-    stride_wn: tl.constexpr,
-    stride_wk: tl.constexpr,
-    stride_om: tl.constexpr,
-    stride_on: tl.constexpr,
-    stride_bn: tl.constexpr,
-    # Bias is present or not
+    stride_im,
+    stride_ik,
+    stride_wn,
+    stride_wk,
+    stride_om,
+    stride_on,
+    stride_bn,
     BIAS: tl.constexpr,
-    # Divisibility flags: computed on the host, deciding at compile time whether to emit masks
+    EVEN: tl.constexpr,
     EVEN_M: tl.constexpr,
     EVEN_N: tl.constexpr,
     EVEN_K: tl.constexpr,
     GROUP_M: tl.constexpr,
+    WARP_SPECIALIZE: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_SIZE_N: tl.constexpr,
     BLOCK_SIZE_K: tl.constexpr,
 ):
-    """
-    Linear kernel: y = x @ W^T + b
-    - input: (M, K) where M is batch size (flattened), K is in_features
-    - weight: (N, K) where N is out_features
-    - bias: (N,) optional
-    - output: (M, N)
-    """
-    # GCU hardware limits grid.y <= 255, while N can be vocabulary-sized (e.g. 248320),
-    # so the tile count far exceeds 255 and cannot be placed on grid.y. Therefore the 2D (pid_m, pid_n) tile
-    # space is flattened into a single grid.x (same as mm/addmm); grid.y is always 1.
     pid = tl.program_id(0)
-    grid_m = tl.cdiv(M, BLOCK_SIZE_M)
-    grid_n = tl.cdiv(N, BLOCK_SIZE_N)
+    total_tiles = tl.cdiv(M, BLOCK_SIZE_M) * tl.cdiv(N, BLOCK_SIZE_N)
+    for tile_id in tl.range(
+        pid, total_tiles, tl.num_programs(0), warp_specialize=WARP_SPECIALIZE
+    ):
+        grid_m = tl.cdiv(M, BLOCK_SIZE_M)
+        grid_n = tl.cdiv(N, BLOCK_SIZE_N)
+        width = GROUP_M * grid_n
+        group_id = tile_id // width
+        group_size = min(grid_m - group_id * GROUP_M, GROUP_M)
+        pid_m = group_id * GROUP_M + (tile_id % group_size)
+        pid_n = (tile_id % width) // group_size
 
-    # GROUP_M swizzle: only changes the scheduling order of (pid_m, pid_n) to improve A/B block reuse,
-    # without changing the computation semantics of any tile.
-    width = GROUP_M * grid_n
-    group_id = pid // width
-    group_size = min(grid_m - group_id * GROUP_M, GROUP_M)
-    pid_m = group_id * GROUP_M + (pid % group_size)
-    pid_n = (pid % width) // group_size
-
-    offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
-    offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
-    offs_k = tl.arange(0, BLOCK_SIZE_K)
-
-    input_ptrs = input_ptr + (offs_m[:, None] * stride_im + offs_k[None, :] * stride_ik)
-
-    weight_ptrs = weight_ptr + (
-        offs_k[:, None] * stride_wk + offs_n[None, :] * stride_wn
-    )
-
-    accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
-
-    # The main loop contains only "complete K tiles"; no K-direction mask ever appears;
-    # all in-loop branches must be compile-time constants, since runtime scalar branches degrade tl.dot to scalar FMA.
-    for _ in range(0, K // BLOCK_SIZE_K):
-        if EVEN_M:
-            a = tl.load(input_ptrs)
+        accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+        if EVEN:
+            a_bp = tl.make_block_ptr(
+                base=input_ptr,
+                shape=(M, K),
+                strides=(stride_im, stride_ik),
+                offsets=(pid_m * BLOCK_SIZE_M, 0),
+                block_shape=(BLOCK_SIZE_M, BLOCK_SIZE_K),
+                order=(1, 0),
+            )
+            b_bp = tl.make_block_ptr(
+                base=weight_ptr,
+                shape=(K, N),
+                strides=(stride_wk, stride_wn),
+                offsets=(0, pid_n * BLOCK_SIZE_N),
+                block_shape=(BLOCK_SIZE_K, BLOCK_SIZE_N),
+                order=(1, 0),
+            )
+            for _ in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
+                a = tl.load(a_bp)
+                b = tl.load(b_bp)
+                accumulator += tl.dot(a, b, out_dtype=tl.float32, allow_tf32=False)
+                a_bp = tl.advance(a_bp, (0, BLOCK_SIZE_K))
+                b_bp = tl.advance(b_bp, (BLOCK_SIZE_K, 0))
         else:
-            a = tl.load(input_ptrs, mask=(offs_m < M)[:, None], other=0.0)
-        if EVEN_N:
-            b = tl.load(weight_ptrs)
+            offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
+            offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+            offs_k = tl.arange(0, BLOCK_SIZE_K)
+            input_ptrs = input_ptr + (
+                offs_m[:, None] * stride_im + offs_k[None, :] * stride_ik
+            )
+            weight_ptrs = weight_ptr + (
+                offs_k[:, None] * stride_wk + offs_n[None, :] * stride_wn
+            )
+            for _ in range(0, K // BLOCK_SIZE_K):
+                if EVEN_M:
+                    a = tl.load(input_ptrs)
+                else:
+                    a = tl.load(input_ptrs, mask=(offs_m < M)[:, None], other=0.0)
+                if EVEN_N:
+                    b = tl.load(weight_ptrs)
+                else:
+                    b = tl.load(weight_ptrs, mask=(offs_n < N)[None, :], other=0.0)
+                accumulator += tl.dot(a, b, out_dtype=tl.float32, allow_tf32=False)
+                input_ptrs += BLOCK_SIZE_K * stride_ik
+                weight_ptrs += BLOCK_SIZE_K * stride_wk
+            if not EVEN_K:
+                k_remaining = K % BLOCK_SIZE_K
+                a = tl.load(
+                    input_ptrs,
+                    mask=(offs_m < M)[:, None] & (offs_k < k_remaining)[None, :],
+                    other=0.0,
+                )
+                b = tl.load(
+                    weight_ptrs,
+                    mask=(offs_k < k_remaining)[:, None] & (offs_n < N)[None, :],
+                    other=0.0,
+                )
+                accumulator += tl.dot(a, b, out_dtype=tl.float32, allow_tf32=False)
+
+        offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
+        offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+        output_ptrs = output_ptr + (
+            offs_m[:, None] * stride_om + offs_n[None, :] * stride_on
+        )
+        if BIAS:
+            if EVEN:
+                if WARP_SPECIALIZE:
+                    bias_bp = tl.make_block_ptr(
+                        base=bias_ptr,
+                        shape=(1, N),
+                        strides=(N, stride_bn),
+                        offsets=(0, pid_n * BLOCK_SIZE_N),
+                        block_shape=(1, BLOCK_SIZE_N),
+                        order=(1, 0),
+                    )
+                    bias = tl.load(bias_bp, boundary_check=(1,), padding_option="zero")
+                else:
+                    bias = tl.load(bias_ptr + offs_n * stride_bn)
+            else:
+                if EVEN_N:
+                    bias = tl.load(bias_ptr + offs_n * stride_bn)
+                else:
+                    bias = tl.load(
+                        bias_ptr + offs_n * stride_bn, mask=offs_n < N, other=0.0
+                    )
+            accumulator = accumulator + bias
+        output = accumulator.to(output_ptr.dtype.element_ty)
+        if EVEN_M and EVEN_N:
+            tl.store(output_ptrs, output)
         else:
-            b = tl.load(weight_ptrs, mask=(offs_n < N)[None, :], other=0.0)
-        accumulator += tl.dot(a, b, allow_tf32=False)
-        input_ptrs += BLOCK_SIZE_K * stride_ik
-        weight_ptrs += BLOCK_SIZE_K * stride_wk
-
-    if not EVEN_K:
-        k_remaining = K % BLOCK_SIZE_K
-        a = tl.load(
-            input_ptrs,
-            mask=(offs_m < M)[:, None] & (offs_k < k_remaining)[None, :],
-            other=0.0,
-        )
-        b = tl.load(
-            weight_ptrs,
-            mask=(offs_k < k_remaining)[:, None] & (offs_n < N)[None, :],
-            other=0.0,
-        )
-        accumulator += tl.dot(a, b, allow_tf32=False)
-
-    if BIAS:
-        if EVEN_N:
-            bias = tl.load(bias_ptr + offs_n)
-        else:
-            bias = tl.load(bias_ptr + offs_n, mask=offs_n < N, other=0.0)
-        # bias is (BLOCK_N,) 1D, broadcast along the last dimension to (BLOCK_M, BLOCK_N)
-        accumulator = accumulator + bias
-
-    output_ptrs = output_ptr + (
-        offs_m[:, None] * stride_om + offs_n[None, :] * stride_on
-    )
-    output = accumulator.to(output_ptr.dtype.element_ty)
-    if EVEN_M and EVEN_N:
-        tl.store(output_ptrs, output)
-    else:
-        tl.store(
-            output_ptrs, output, mask=(offs_m < M)[:, None] & (offs_n < N)[None, :]
-        )
+            mask = (offs_m < M)[:, None] & (offs_n < N)[None, :]
+            tl.store(output_ptrs, output, mask=mask)
 
 
 def linear(input, weight, bias=None):
@@ -241,7 +282,7 @@ def linear(input, weight, bias=None):
     Returns:
         Output tensor of shape (*, out_features)
     """
-    logger.debug("GEMS_ENFLAME LINEAR")
+    logger.debug("GEMS_ENFLAME_GCU400 LINEAR")
 
     single_1d = input.dim() == 1
     if single_1d:
@@ -256,58 +297,119 @@ def linear(input, weight, bias=None):
     N = weight.shape[0]  # out_features
 
     input_flat = input.reshape(M, K)
-    # Only when both dimensions are non-contiguous is one explicit copy needed; normal row-major inputs are zero-copy
-    if input_flat.stride(0) > 1 and input_flat.stride(1) > 1:
+    if (
+        input_flat.stride(0) == 0
+        or input_flat.stride(1) == 0
+        or (input_flat.stride(0) > 1 and input_flat.stride(1) > 1)
+    ):
         input_flat = input_flat.contiguous()
+
     weight_mat = weight
-    if weight_mat.stride(0) > 1 and weight_mat.stride(1) > 1:
+    if (
+        weight_mat.stride(0) == 0
+        or weight_mat.stride(1) == 0
+        or (weight_mat.stride(0) > 1 and weight_mat.stride(1) > 1)
+    ):
         weight_mat = weight_mat.contiguous()
+    if bias is not None and bias.stride(0) == 0:
+        bias = bias.contiguous()
 
     output = torch.empty((M, N), device=input.device, dtype=input.dtype)
     if M == 0 or N == 0:
         output = output.view(*batch_dims, N)
         return output.squeeze(0) if single_1d else output
+    if K == 0:
+        if bias is not None:
+            output = bias.view(1, N).expand(M, N).contiguous()
+        output = output.view(*batch_dims, N)
+        return output.squeeze(0) if single_1d else output
 
-    block_m, block_n, block_k, num_warps, num_stages, group_m = _select_config(
+    block_m, block_n, block_k, num_warps, num_stages, even = _select_config(
         M, N, K, input.dtype
     )
-
-    # Flatten the 2D (M, N) tile space into a 1D grid; grid.y is always 1
-    grid = (triton.cdiv(M, block_m) * triton.cdiv(N, block_n),)
+    warp_specialize = (
+        even
+        and block_k >= 128
+        and (
+            (
+                input.dtype in (torch.float16, torch.bfloat16)
+                and M * N * K >= _WS_MIN_WORK
+            )
+            or (input.dtype == torch.float32 and block_m == 256 and block_n == 256)
+        )
+    )
+    group_m = 4
+    total_tiles = triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
+    grid = (min(total_tiles, 24 if warp_specialize else _GRID_CAP),)
 
     with torch_device_fn.device(input.device):
-        linear_kernel[grid](
-            input_flat,
-            weight_mat,
-            bias if bias is not None else weight_mat,  # Pass dummy ptr if no bias
-            output,
-            M,
-            N,
-            K,
-            input_flat.stride(0),
-            input_flat.stride(1),
-            weight_mat.stride(0),
-            weight_mat.stride(1),
-            output.stride(0),
-            output.stride(1),
-            bias.stride(0) if bias is not None else 0,
-            BIAS=bias is not None,
-            EVEN_M=(M % block_m == 0),
-            EVEN_N=(N % block_n == 0),
-            EVEN_K=(K % block_k == 0),
-            GROUP_M=group_m,
-            BLOCK_SIZE_M=block_m,
-            BLOCK_SIZE_N=block_n,
-            BLOCK_SIZE_K=block_k,
-            num_warps=num_warps,
-            num_stages=num_stages,
-        )
+        try:
+            linear_kernel[grid](
+                input_flat,
+                weight_mat,
+                bias if bias is not None else weight_mat,
+                output,
+                M,
+                N,
+                K,
+                input_flat.stride(0),
+                input_flat.stride(1),
+                weight_mat.stride(0),
+                weight_mat.stride(1),
+                output.stride(0),
+                output.stride(1),
+                bias.stride(0) if bias is not None else 0,
+                BIAS=bias is not None,
+                EVEN=even,
+                EVEN_M=(M % block_m == 0),
+                EVEN_N=(N % block_n == 0),
+                EVEN_K=(K % block_k == 0),
+                GROUP_M=group_m,
+                WARP_SPECIALIZE=warp_specialize,
+                BLOCK_SIZE_M=block_m,
+                BLOCK_SIZE_N=block_n,
+                BLOCK_SIZE_K=block_k,
+                num_warps=num_warps,
+                num_stages=num_stages,
+            )
+        except triton.runtime.errors.OutOfResources:
+            block_m, block_n, block_k, num_warps, num_stages = _SAFE_FALLBACK_CONFIG
+            block_m = _clamp_tile(M, block_m)
+            block_n = _clamp_tile(N, block_n)
+            block_k = _clamp_tile(K, block_k, floor=16)
+            even = M % block_m == 0 and N % block_n == 0 and K % block_k == 0
+            total_tiles = triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
+            grid = (min(total_tiles, _GRID_CAP),)
+            linear_kernel[grid](
+                input_flat,
+                weight_mat,
+                bias if bias is not None else weight_mat,
+                output,
+                M,
+                N,
+                K,
+                input_flat.stride(0),
+                input_flat.stride(1),
+                weight_mat.stride(0),
+                weight_mat.stride(1),
+                output.stride(0),
+                output.stride(1),
+                bias.stride(0) if bias is not None else 0,
+                BIAS=bias is not None,
+                EVEN=even,
+                EVEN_M=(M % block_m == 0),
+                EVEN_N=(N % block_n == 0),
+                EVEN_K=(K % block_k == 0),
+                GROUP_M=group_m,
+                WARP_SPECIALIZE=False,
+                BLOCK_SIZE_M=block_m,
+                BLOCK_SIZE_N=block_n,
+                BLOCK_SIZE_K=block_k,
+                num_warps=num_warps,
+                num_stages=num_stages,
+            )
 
-    # Reshape output: (M, N) -> (*, N)
     output = output.view(*batch_dims, N)
-
-    # If original input was 1D, squeeze the batch dim
     if single_1d:
         output = output.squeeze(0)
-
     return output

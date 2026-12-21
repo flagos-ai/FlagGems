@@ -36,9 +36,13 @@ otherwise.  Block sizes keep 1 or 16 elements per lane, the only vector widths
 this backend's vectorizer accepts.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _OUT_DTYPE = {
     torch.float16: torch.float16,
@@ -346,6 +350,7 @@ def _block_for(numel, exact):
 
 
 def gradient(self, spacing=None, dim=None, edge_order=1):
+    logger.debug("GEMS_KUNLUNXIN GRADIENT")
     inp = self
     if edge_order != 1 and edge_order != 2:
         raise RuntimeError(

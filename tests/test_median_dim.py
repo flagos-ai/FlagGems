@@ -37,26 +37,36 @@ def _selected_along_dim(inp, dim, indices, keepdim):
     """Elements that ``indices`` actually points at."""
     dim = dim % inp.ndim
     idx = indices if keepdim else indices.unsqueeze(dim)
-    picked = torch.gather(inp, dim, idx)
+    picked = torch.gather(inp.cpu(), dim, idx.cpu())
     return picked if keepdim else picked.squeeze(dim)
 
 
 def _call_median_dim(inp, dim, keepdim, equal_nan=False, exact_indices=True):
     """Reference against ATen; compare indices only when they are well defined."""
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame: aten::median.dim has no usable GCU kernel; the native "
+            "device reference aborts the process (SIGABRT); --ref cpu covers the case"
+        )
     ref_inp = utils.to_reference(inp)
     ref = torch.median(ref_inp, dim=dim, keepdim=keepdim)
 
     result = flag_gems.median_dim(inp, dim=dim, keepdim=keepdim)
 
+    assert result.values.device == inp.device and result.values.dtype == inp.dtype
+    assert result.indices.device == inp.device and result.indices.dtype == torch.int64
+    assert result.values.shape == result.indices.shape
+    assert result.values.shape == ref.values.shape
+    assert result.indices.shape == ref.indices.shape
     utils.gems_assert_equal(result.values, ref.values, equal_nan=equal_nan)
     assert tuple(result.values.shape) == tuple(ref.values.shape)
     assert tuple(result.indices.shape) == tuple(ref.indices.shape)
-    # Whatever index comes back has to point at the median it reports.  Both
-    # sides live on the accelerator, so move them to the reference device
-    # first: gems_assert_equal expects `ref` to be there when --ref=cpu is used.
+    # Observe that each index selects its reported value on CPU, after checking
+    # the original target metadata above. This also covers backends whose
+    # gather implementation does not accept the input dtype.
     utils.gems_assert_equal(
-        utils.to_reference(_selected_along_dim(inp, dim, result.indices, keepdim)),
-        utils.to_reference(result.values),
+        _selected_along_dim(inp, dim, result.indices, keepdim),
+        result.values.cpu(),
         equal_nan=equal_nan,
     )
     if exact_indices:
@@ -68,11 +78,62 @@ def _call_median_dim(inp, dim, keepdim, equal_nan=False, exact_indices=True):
 @pytest.mark.parametrize("keepdim", KEEPDIM)
 @pytest.mark.parametrize("dim", [0, -1])
 @pytest.mark.parametrize(
-    "dtype", utils.FLOAT_DTYPES + utils.ALL_INT_DTYPES + utils.BYTE_INT_DTYPES
+    "dtype", utils.FLOAT_DTYPES + utils.ALL_INT_DTYPES + utils.BYTE_DTYPES
 )
 def test_median_dim(dim, keepdim, dtype):
     inp = _unique_input((9, 7), dim, dtype)
     _call_median_dim(inp, dim, keepdim)
+
+
+# The shape/dim/value-range sweep. Reduction widths stay inside the limits the
+# Triton selection paths implement for every dtype (each shape[dim] is small),
+# while the outer ranks cover 1-5 D model-like layouts. Range inputs collide
+# heavily on the narrow int dtypes, so indices are validated only against the
+# values they select, never against ATen's exact pick.
+MEDIAN_DIM_SHAPES = [
+    ((1,), 0),
+    ((256,), 0),
+    ((1024, 1024), 0),
+    ((20, 320, 15), 1),
+    ((16, 128, 64, 60), 2),
+    ((16, 7, 57, 32, 29), -1),
+]
+
+
+@pytest.mark.median_dim
+@pytest.mark.parametrize("keepdim", KEEPDIM)
+@pytest.mark.parametrize(
+    "dtype", utils.FLOAT_DTYPES + utils.ALL_INT_DTYPES + utils.BYTE_DTYPES
+)
+@pytest.mark.parametrize("shape, dim", MEDIAN_DIM_SHAPES)
+@pytest.mark.parametrize("value_range", utils.VALUE_RANGES)
+def test_median_dim_range_sweep(shape, dim, keepdim, dtype, value_range):
+    torch.manual_seed(0)
+    inp = utils.make_range_input(shape, dtype, value_range)
+    _call_median_dim(inp, dim, keepdim, exact_indices=False)
+
+
+@pytest.mark.median_dim
+@pytest.mark.parametrize("keepdim", KEEPDIM)
+@pytest.mark.parametrize(
+    "dtype", utils.FLOAT_DTYPES + utils.ALL_INT_DTYPES + utils.BYTE_DTYPES
+)
+def test_median_dim_negative_dim_sweep(keepdim, dtype):
+    """Every negative dim index of a 3D tensor must match its ATen result."""
+    torch.manual_seed(0)
+    inp = utils.make_range_input((20, 320, 15), dtype, (-1, 1))
+    for dim in (-1, -2, -3):
+        _call_median_dim(inp, dim, keepdim, exact_indices=False)
+
+
+@pytest.mark.median_dim
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_median_dim_noncontiguous(dtype):
+    """A transposed, strided view must reduce the same elements as its copy."""
+    torch.manual_seed(0)
+    base = torch.rand((32, 64, 3), dtype=dtype, device=flag_gems.device)
+    inp = base.permute(2, 0, 1)[::2]
+    _call_median_dim(inp, 1, True, exact_indices=False)
 
 
 @pytest.mark.median_dim
@@ -180,6 +241,13 @@ def test_median_dim_empty_but_nonzero_reduction(shape, dim):
 @pytest.mark.parametrize("keepdim", KEEPDIM)
 def test_median_dim_named_dim_preserves_names(keepdim):
     """``dim`` may be given as a name, and the surviving names are kept."""
+    if flag_gems.vendor_name == "enflame" and not all(
+        hasattr(torch.Tensor, api) for api in ("refine_names", "rename", "names")
+    ):
+        pytest.skip(
+            "enflame: this torch build removes the named-tensor API "
+            "(Tensor.names/rename/refine_names), so named cases cannot run"
+        )
     inp = torch.randn((32, 7), dtype=torch.float32, device=flag_gems.device)
     with warnings.catch_warnings():
         warnings.filterwarnings(

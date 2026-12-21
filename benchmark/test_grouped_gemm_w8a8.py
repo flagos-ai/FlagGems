@@ -20,9 +20,15 @@ The capture bundle contains shapes.json and metadata/*.jsonl. Prepared benchmark
 JSON stays outside the repository and is supplied with --shape_file PATH.
 It preserves per-scenario call counts, captured first-observation expert counts,
 cumulative offsets and tensor layouts. Operand values and scales are generated
-deterministically, not captured model values. INT8 uses ContinuousGroupedGEMM.
+deterministically, not captured model values. MetaX uses ContinuousGroupedGEMM.
+Hygon uses LightOp INT8 MoE GEMM with per-call routing and prepacked weights.
 Prepared external INT8/FP8 diagnostic JSON files are also accepted; their
 classification must identify synthetic routing.
+
+Without --shape_file, use the existing core_shapes.yaml geometries with
+synthetic balanced expert routing and unit weights. Hygon reuses the two built-in
+gate/up and down geometries supported by LightOp. These default cases are not
+captured model calls and do not establish invocation-weighted performance.
 
 Both routes receive A, As, B, Bs, preallocated BF16 C, m_indices and m_rows.
 The mctlass adapter builds segment offsets and identity weight indices on the
@@ -33,6 +39,12 @@ No dynamic routing metadata is cached or copied to the CPU. Initial input/output
 allocation, JIT and object construction are outside event timing. The candidate's
 own expert-prefix construction is inside timing. Accuracy tests belong to
 tests/test_grouped_gemm_w8a8.py. Historical reference=deep_gemm remains explicit.
+
+NVIDIA uses the same shape/input loop with block-scaled FP8 operands. Its
+DeepGEMM baseline receives prepacked, aligned inputs; padding and scale layout
+preparation stay outside timing. MThreads uses the same shape/input loop with
+block-scaled FP8 operands against mate.gemm.ragged_m_moe_gemm_8bit. The
+candidate includes its task preparation.
 """
 
 import json
@@ -44,7 +56,10 @@ import triton
 import triton.language as tl
 
 import flag_gems
-from tests.test_grouped_gemm_w8a8 import deepgemm_grouped_gemm, make_grouped_gemm_case
+from tests.test_grouped_gemm_w8a8 import (
+    get_grouped_gemm_int8_reference,
+    make_grouped_gemm_case,
+)
 
 from . import base, consts
 from .base import Benchmark
@@ -60,19 +75,135 @@ def _mctlass_routing(Rows, Segments, Weights, G: tl.constexpr, BLOCK: tl.constex
     tl.store(Weights + groups, groups, groups < G)
 
 
+class HygonLightOpReference:
+    """Prepare the LightOp reference for one packed INT8 replay case."""
+
+    def __init__(self, stage, a, b, sa, sb, output, indices):
+        lightop = pytest.importorskip("lightop")
+        routing = pytest.importorskip("lmslim.vllm_compat.moe_align_block_size")
+        experts, n, k = b.shape
+        geometry = {"gate_up": (512, 6144), "down": (6144, 256)}
+        if experts != 257 or geometry.get(stage) != (n, k):
+            pytest.skip(f"No Hygon LightOp configuration for {stage}, {b.shape}")
+
+        m = a.shape[0]
+        properties = torch.cuda.get_device_properties(a.device)
+        gate_n, gate_k = geometry["gate_up"]
+        down_n, down_k = geometry["down"]
+        gate, down, supported = lightop.get_moe_cuda_marlin_config(
+            experts,
+            m,
+            gate_n,
+            gate_k,
+            down_n,
+            down_k,
+            1,
+            properties.name,
+            properties.multi_processor_count,
+            "int8",
+        )
+        if not supported:
+            pytest.skip(f"LightOp does not support {stage}, {a.shape}, {b.shape}")
+
+        self.gemm = lightop.moe_gemm_marlin_w8a8
+        self.align = routing.moe_align_block_size
+        self.config = down if stage == "down" else gate
+        # Marlin's paired projections share the gate/up routing tile.
+        self.tile = gate["BLOCK_SIZE_M"]
+        self.a, self.sa, self.sb = a, sa[:, None], sb[:, :, None]
+        # Pack [E, K/64, N, 64] before timing and preserve the API shape.
+        self.b = b.reshape(experts, n, k // 64, 64).transpose(1, 2).contiguous()
+        self.b = self.b.view_as(b)
+        self.output = output[:, None, :]
+        self.experts = experts
+        self.indices = indices[:, None]
+        self.route_weights = (
+            torch.ones((m, 1), dtype=torch.float32, device=a.device)
+            if stage == "down"
+            else None
+        )
+
+    def run(self):
+        sorted_ids, sorted_experts, padded = self.align(
+            self.indices, self.tile, self.experts
+        )
+        self.gemm(
+            self.a,
+            self.b,
+            self.output,
+            self.sa,
+            self.sb,
+            self.route_weights,
+            sorted_ids,
+            sorted_experts,
+            padded,
+            1,
+            self.config,
+        )
+
+
 class GroupedGEMMW8A8Benchmark(base.Benchmark):
+    @staticmethod
+    def _default_dataset(shapes, source="benchmark/core_shapes.yaml"):
+        rows = []
+        for index, (m, n, k, g) in enumerate(shapes, 1):
+            lengths = [m // g + (expert < m % g) for expert in range(g)]
+            offsets, total = [], 0
+            for length in lengths:
+                total += length
+                offsets.append(total)
+            rows.append(
+                {
+                    "index": index,
+                    "source_index": index,
+                    "G": g,
+                    "M": m,
+                    "N": n,
+                    "K": k,
+                    "lengths": lengths,
+                    "offs": offsets,
+                    "stage": "gate_up" if n < k else "down",
+                    "source_shape": [m, n, k, g],
+                    "source_count": 1,
+                    "source_sources": [source],
+                    "routing_seed": None,
+                    "scenario": "synthetic_core",
+                }
+            )
+        return {
+            "classification": "Synthetic balanced routing; unit weights, not model call counts",
+            "routing_origin": "synthetic_balanced",
+            "source_sha256": None,
+            "shapes": rows,
+        }
+
     def set_shapes(self, shape_file_path=None):
         path = Path(shape_file_path or base.Config.shape_file)
         default = Path(__file__).with_name("core_shapes.yaml")
-        if path.resolve() == default.resolve():
-            pytest.skip(
-                "External grouped_gemm_w8a8 dataset required: pass --shape_file "
-                "PATH to a prepared benchmark JSON. See this module docstring "
-                "for the real-shape source."
-            )
-        self.dataset = json.loads(path.read_text())
+        # A captured export is a JSON file, while the per-backend shape tables
+        # selected through Config.shape_file (for example the enflame one) are
+        # YAML; only JSON exports may be parsed with json.loads.
+        is_yaml = path.suffix.lower() in (".yaml", ".yml")
+        if path.resolve() == default.resolve() or is_yaml:
+            if flag_gems.vendor_name == "hygon" and path.resolve() == default.resolve():
+                self.dataset = self._default_dataset(
+                    GroupedGemmBenchmark.DEFAULT_SHAPES,
+                    source="benchmark/test_grouped_gemm_w8a8.py",
+                )
+            else:
+                super().set_shapes(str(path))
+                self.dataset = self._default_dataset(self.shapes)
+            if flag_gems.vendor_name == "hygon":
+                self.dataset["input_dtype"] = "int8"
+        else:
+            self.dataset = json.loads(path.read_text())
         self.shapes = self.dataset["shapes"]
         self.use_deepgemm = self.dataset.get("reference") == "deep_gemm"
+        self.use_hygon = flag_gems.vendor_name == "hygon"
+        if self.use_hygon and (
+            self.use_deepgemm or self.dataset.get("input_dtype") != "int8"
+        ):
+            raise ValueError("Hygon grouped_gemm_w8a8 replay requires INT8 inputs")
         if self.use_deepgemm or self.dataset.get("input_dtype") == "int8":
             requested = base.Config.user_desired_dtypes
             if requested and requested != [torch.int8]:
@@ -81,6 +212,8 @@ class GroupedGEMMW8A8Benchmark(base.Benchmark):
             self.torch_op = (
                 self.deepgemm_reference if self.use_deepgemm else self.mctlass_reference
             )
+            if self.use_hygon:
+                self.torch_op = self.hygon_reference
             self.gems_op = flag_gems.grouped_gemm_w8a8
         self.shape_desc = "G, M, N, K; " + self.dataset["classification"]
         for row in self.shapes:
@@ -129,12 +262,16 @@ class GroupedGEMMW8A8Benchmark(base.Benchmark):
                         "captured_tensor_metadata": row.get("tensor_metadata"),
                         "routing_origin": self.dataset.get("routing_origin"),
                         "baseline": (
-                            "MetaX DeepGEMM contiguous, backend=mctlassEx, full wrapper"
-                            if self.use_deepgemm
+                            "Hygon LightOp INT8 MoE GEMM, routing included"
+                            if self.use_hygon
                             else (
-                                "ContinuousGroupedGEMM Torch API; routing + "
-                                "block selection + tile prefix included; "
-                                "FP8 uses Torch tile-prefix adapter"
+                                "MetaX DeepGEMM contiguous, backend=mctlassEx, full wrapper"
+                                if self.use_deepgemm
+                                else (
+                                    "ContinuousGroupedGEMM Torch API; routing + "
+                                    "block selection + tile prefix included; "
+                                    "FP8 uses Torch tile-prefix adapter"
+                                )
                             )
                         ),
                     },
@@ -183,6 +320,23 @@ class GroupedGEMMW8A8Benchmark(base.Benchmark):
             )
             output = torch.empty((m, n), dtype=torch.bfloat16, device="cuda")
             return a, sa[:, None], b, sb[:, :, None], output, indices, lengths
+        if self.use_hygon or flag_gems.vendor_name == "enflame":
+            # The enflame native leg is the per-expert aten INT8 GEMM
+            # (aten_int8_grouped_gemm_baseline), which only needs the plain
+            # contiguous operands plus a caller-owned output; the mctlass
+            # workspace / tile-prefix adapter below is MetaX-only.
+            lengths = torch.tensor(row["lengths"], dtype=torch.int32, device=a.device)
+            indices = torch.repeat_interleave(
+                torch.arange(g, dtype=torch.int32, device=a.device),
+                lengths,
+                output_size=m,
+            )
+            output = torch.empty((m, n), dtype=torch.bfloat16, device=a.device)
+            if self.use_hygon:
+                self.hygon_native = HygonLightOpReference(
+                    row["stage"], a, b, sa, sb, output, indices
+                )
+            return a, sa[:, None], b, sb[:, :, None], output, indices, lengths
         self.native_config = {"n_group": g}
         if dtype != torch.int8:
             self.native_config.update(
@@ -211,6 +365,10 @@ class GroupedGEMMW8A8Benchmark(base.Benchmark):
             torch.arange(g, dtype=torch.int32, device="cuda"), lengths, output_size=m
         )
         return a, sa[:, None], b, sb[:, :, None], scratch, indices, lengths
+
+    def hygon_reference(self, a, sa, b, sb, output, indices, lengths):
+        self.hygon_native.run()
+        return output
 
     def deepgemm_reference(self, a, sa, b, sb, output, indices, lengths):
         # Preserve the installed public wrapper and explicitly select native INT8.
@@ -274,7 +432,7 @@ class GroupedGEMMW8A8Benchmark(base.Benchmark):
         return output
 
 
-class GroupedGemmInt8Benchmark(Benchmark):
+class GroupedGemmBenchmark(Benchmark):
     DEFAULT_SHAPES = [(45, 512, 6144, 257), (45, 6144, 256, 257)]
     DEFAULT_SHAPE_DESC = "M,N,K,E"
 
@@ -287,17 +445,131 @@ class GroupedGemmInt8Benchmark(Benchmark):
                 lengths = [m // e + (expert < m % e) for expert in range(e)]
             if len(lengths) != e or sum(lengths) != m:
                 raise ValueError("expert row lengths must match M and E")
-            yield make_grouped_gemm_case(lengths, n, k, self.device)
+            if cur_dtype != torch.float8_e4m3fn:
+                yield make_grouped_gemm_case(lengths, n, k, self.device)
+                continue
+
+            args = make_grouped_gemm_case(
+                lengths, n, k, self.device, seed=42, dtype=cur_dtype, block_scaled=True
+            )
+            if flag_gems.vendor_name == "mthreads":
+                yield args
+                continue
+
+            import deep_gemm
+
+            # DeepGEMM requires aligned expert segments and column-major A scales.
+            # Prepack once outside timing; only the native FP8 GEMM is measured.
+            alignment = deep_gemm.get_mk_alignment_for_contiguous_layout()
+            padded_lengths = [
+                triton.cdiv(length, alignment) * alignment for length in lengths
+            ]
+            padded_m = sum(padded_lengths)
+            a = torch.zeros((padded_m, k), dtype=cur_dtype, device=self.device)
+            sa = torch.zeros(
+                (k // 128, padded_m), dtype=torch.float32, device=self.device
+            ).T
+            layout = torch.full((padded_m,), -1, dtype=torch.int32, device=self.device)
+            start = padded_start = 0
+            for expert, (length, padded_length) in enumerate(
+                zip(lengths, padded_lengths)
+            ):
+                rows = slice(padded_start, padded_start + length)
+                a[rows].copy_(args[0][start : start + length])
+                sa[rows].copy_(args[1][start : start + length])
+                layout[rows] = expert
+                start += length
+                padded_start += padded_length
+            output = torch.empty(
+                (padded_m, n), dtype=torch.bfloat16, device=self.device
+            )
+            self.native_inputs = (a, sa), (args[2], args[3]), output, layout
+            yield args
+
+    def fp8_reference(self, *args):
+        import deep_gemm
+
+        deep_gemm.m_grouped_fp8_gemm_nt_contiguous(
+            *self.native_inputs, recipe=(1, 128, 128), disable_ue8m0_cast=True
+        )
+        return self.native_inputs[2]
+
+
+def mate_grouped_fp8(a, sa, b, sb, out, m_indices, m_rows):
+    from mate.gemm import ragged_m_moe_gemm_8bit
+
+    ragged_m_moe_gemm_8bit(
+        (a, sa),
+        (b, sb),
+        m_rows,
+        out,
+        gemm_mode="per_expert",
+        backend="mubin",
+    )
+
+
+_EXPERT_SPAN_CACHE = {}
+
+
+def _expert_spans(A, m_rows):
+    """Return the per-expert [start, end) row spans of A, cached per call site."""
+    key = (A.data_ptr(), m_rows.data_ptr(), int(m_rows.numel()), int(A.shape[0]))
+    spans = _EXPERT_SPAN_CACHE.get(key)
+    if spans is None:
+        spans = []
+        start = 0
+        for count in m_rows.cpu().tolist():
+            spans.append((start, start + count))
+            start += count
+        _EXPERT_SPAN_CACHE[key] = spans
+    return spans
+
+
+def aten_int8_grouped_gemm_baseline(A, As, B, Bs, C, m_indices, m_rows):
+    """Baseline: per-expert aten INT8 matmul plus the FP32 scale epilogue.
+
+    ``torch._int_mm`` is the aten INT8 GEMM on GCU; the scales are applied on the
+    INT32 accumulator exactly like the fused kernel epilogue, so both legs do the
+    same arithmetic and only the fusion differs. The public API of this module
+    offers no grouped INT8 GEMM to compare against, so this is the native
+    reference leg for the enflame backend.
+    """
+    for expert, (start, end) in enumerate(_expert_spans(A, m_rows)):
+        if end == start:
+            continue
+        acc = torch._int_mm(A[start:end], B[expert].t())
+        C[start:end] = (acc.float() * As[start:end] * Bs[expert, :, 0]).to(
+            torch.bfloat16
+        )
 
 
 @pytest.mark.grouped_gemm_w8a8
 @pytest.mark.skipif(
-    flag_gems.vendor_name not in ("metax", "thead")
-    or "grouped_gemm_w8a8" not in vars(flag_gems),
-    reason="requires a registered MetaX or PPU grouped GEMM implementation",
+    not (
+        flag_gems.vendor_name in ("ascend", "enflame", "hygon", "metax", "thead")
+        and "grouped_gemm_w8a8" in vars(flag_gems)
+        or flag_gems.vendor_name in ("mthreads", "nvidia")
+        and "grouped_gemm_w8a8_fp8" in vars(flag_gems)
+    ),
+    reason="requires a registered grouped GEMM implementation",
 )
 def test_grouped_gemm_w8a8():
-    if flag_gems.vendor_name == "metax":
+    if flag_gems.vendor_name == "mthreads":
+        pytest.importorskip("mate.gemm")
+        bench = GroupedGemmBenchmark(
+            op_name="grouped_gemm_w8a8",
+            torch_op=mate_grouped_fp8,
+            gems_op=flag_gems.grouped_gemm_w8a8_fp8,
+            dtypes=[torch.float8_e4m3fn],
+        )
+    elif flag_gems.vendor_name == "hygon":
+        bench = GroupedGEMMW8A8Benchmark(
+            op_name="grouped_gemm_w8a8",
+            torch_op=None,
+            gems_op=flag_gems.grouped_gemm_w8a8,
+            dtypes=[torch.int8],
+        )
+    elif flag_gems.vendor_name == "metax":
         bench = GroupedGEMMW8A8Benchmark(
             op_name="grouped_gemm_w8a8",
             torch_op=None,
@@ -305,12 +577,30 @@ def test_grouped_gemm_w8a8():
             dtypes=[torch.int8, torch.float8_e4m3fn],
         )
         bench.torch_op = bench.mctlass_reference
-    else:
-        pytest.importorskip("deep_gemm")
-        bench = GroupedGemmInt8Benchmark(
+    elif flag_gems.vendor_name == "enflame":
+        bench = GroupedGEMMW8A8Benchmark(
             op_name="grouped_gemm_w8a8",
-            torch_op=deepgemm_grouped_gemm,
+            torch_op=aten_int8_grouped_gemm_baseline,
             gems_op=flag_gems.grouped_gemm_w8a8,
-            dtypes=[torch.bfloat16],
+            dtypes=[torch.int8],
         )
+    else:
+        block_scaled = flag_gems.vendor_name == "nvidia"
+        if block_scaled:
+            pytest.importorskip("deep_gemm")
+            torch_op = None
+        else:
+            torch_op = get_grouped_gemm_int8_reference()
+        bench = GroupedGemmBenchmark(
+            op_name="grouped_gemm_w8a8",
+            torch_op=torch_op,
+            gems_op=(
+                flag_gems.grouped_gemm_w8a8_fp8
+                if block_scaled
+                else flag_gems.grouped_gemm_w8a8
+            ),
+            dtypes=[torch.float8_e4m3fn if block_scaled else torch.bfloat16],
+        )
+        if block_scaled:
+            bench.torch_op = bench.fp8_reference
     bench.run()

@@ -17,13 +17,16 @@
 import pytest
 import torch
 
+import flag_gems
+
 from . import base, consts
 
 
 class SparseCooValidationBenchmark(base.Benchmark):
     def set_shapes(self, shape_file_path=None):
-        # Empty, small, tile-boundary, and large coordinate arrays.
-        self.shapes = [(0,), (16,), (1025,), (65536,)]
+        # --kernel-check profiles only the first input per dtype. An empty
+        # coordinate array returns before the native validation kernel runs.
+        self.shapes = [(16,), (0,), (1025,), (65536,)]
 
     def get_input_iter(self, dtype):
         for (nnz,) in self.shapes:
@@ -42,6 +45,12 @@ class SparseCooValidationBenchmark(base.Benchmark):
 def test_validate_sparse_coo_tensor_args(monkeypatch):
     # Both implementations synchronously report bad coordinates; graph/event
     # timing cannot represent the required device-to-host check.
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "aten defect: this benchmark pins is_coalesced=True, so the baseline leg "
+            "aten::_validate_sparse_coo_tensor_args lacks the coalesced-check kernel on gcu "
+            "(DispatchStub: missing kernel for gcu) and cannot be timed"
+        )
     monkeypatch.setattr(base.Config, "mode", consts.BenchMode.OPERATOR)
     bench = SparseCooValidationBenchmark(
         op_name="validate_sparse_coo_tensor_args",
