@@ -477,6 +477,10 @@ def test_mode_backward_empty_rows(dtype):
 
 
 @pytest.mark.mode_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend NPU grid.x limit is 65535",
+)
 def test_mode_backward_large_tile_grid():
     """Tile counts exceeding CUDA's 65535 grid.y limit must succeed."""
     sizes = (1, 8192, 8192)
