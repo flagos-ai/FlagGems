@@ -65,6 +65,15 @@ def test_argmax(shape, dim, keepdim, dtype):
         inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
 
     ref_inp = utils.to_reference(inp)
+    # Ascend's native global argmax retains the flattened reduction dimension.
+    # Match that shape in CPU-reference mode while comparing the index exactly.
+    if (
+        flag_gems.vendor_name == "ascend"
+        and ref_inp.device.type == "cpu"
+        and dim is None
+        and keepdim
+    ):
+        ref_inp = ref_inp.reshape(-1)
 
     ref_out = torch.argmax(ref_inp, dim=dim, keepdim=keepdim)
     res_out = flag_gems.argmax(inp, dim=dim, keepdim=keepdim)
