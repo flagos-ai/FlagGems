@@ -549,3 +549,40 @@ def test_batch_norm_no_update_backward_empty_dimension():
     assert (res_grad_input == 0).all()
     assert (res_grad_weight == 0).all()
     assert (res_grad_bias == 0).all()
+
+
+@pytest.mark.batch_norm_no_update_backward
+def test_batch_norm_no_update_backward_empty_partial_mask():
+    """Empty input with a partial output_mask returns None for masked grads.
+
+    The empty branch must respect ``output_mask`` exactly like the
+    non-empty path: masked-out gradients are ``None`` (not the internal
+    dummies), and the input gradient stays a correct empty view.
+    """
+    shape = (0, 3, 4)
+    channel_count = shape[1]
+    inp = torch.randn(shape, dtype=torch.float32)
+    weight = torch.randn(channel_count, dtype=torch.float32)
+    running_mean = torch.randn(channel_count, dtype=torch.float32)
+    running_var = torch.rand(channel_count, dtype=torch.float32) + 0.1
+    grad_out = torch.randn(shape, dtype=torch.float32)
+    device = flag_gems.device
+
+    res_grad_input, res_grad_weight, res_grad_bias = (
+        flag_gems.batch_norm_no_update_backward(
+            grad_out.to(device),
+            inp.to(device),
+            weight.to(device),
+            running_mean.to(device),
+            running_var.to(device),
+            1e-5,
+            output_mask=(True, False, True),
+        )
+    )
+
+    assert res_grad_input is not None
+    assert res_grad_input.shape == inp.shape
+    assert (res_grad_input == 0).all()
+    assert res_grad_weight is None
+    assert res_grad_bias is not None
+    assert (res_grad_bias == 0).all()

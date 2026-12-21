@@ -321,7 +321,11 @@ def batch_norm_no_update_backward(
             weight_grad.zero_()
         if output_mask[2]:
             bias_grad.zero_()
-        return (input_grad.view_as(input), weight_grad, bias_grad)
+        return (
+            input_grad.view_as(input) if output_mask[0] else None,
+            weight_grad if output_mask[1] else None,
+            bias_grad if output_mask[2] else None,
+        )
 
     if needs_reduce and nchunk > 1:
         w_partial = torch.empty(
