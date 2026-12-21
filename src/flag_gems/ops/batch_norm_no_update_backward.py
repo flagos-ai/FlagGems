@@ -108,6 +108,11 @@ def batch_norm_no_update_backward_kernel(
     (batch, spatial) plane, so the per-channel reductions complete in a single
     launch without a scratch buffer or finalize pass.
     """
+    # The spatial tile is the 1-D block. One program owns one feature channel
+    # and streams the batch rows one at a time, so the whole (batch, spatial)
+    # plane reduces with 1-D masked accesses (the broadcast-2-D masked-load
+    # form does not lower on Ascend's TritonToLinalgIncubated pipeline).
+    BLOCK: tl.constexpr = BLOCK_N
     feat_pid = tl.program_id(axis=0)
     chunk_pid = tl.program_id(axis=1)
 
@@ -131,45 +136,35 @@ def batch_norm_no_update_backward_kernel(
     # correction term; it has no dependency on the completed reductions.
     # term1 = sum((input - mean) * inv_std * grad_output)
     # term2 = sum(grad_output)
-    term1 = tl.zeros([BLOCK_M, BLOCK_N], dtype=acc_dtype)
-    term2 = tl.zeros([BLOCK_M, BLOCK_N], dtype=acc_dtype)
+    term1 = tl.zeros([BLOCK], dtype=acc_dtype)
+    term2 = tl.zeros([BLOCK], dtype=acc_dtype)
 
-    for m_step in range(0, tl.cdiv(batch_dim, BLOCK_M)):
-        for n_step in range(0, tl.cdiv(chunk_len, BLOCK_N)):
-            batch_offset = m_step * BLOCK_M + tl.arange(0, BLOCK_M)
-            batch_mask = batch_offset < batch_dim
+    for batch in range(0, batch_dim):
+        for n_step in range(0, tl.cdiv(chunk_len, BLOCK)):
+            spatial_offset = chunk_start + n_step * BLOCK + tl.arange(0, BLOCK)
+            # A single 1-D mask: Ascend's TritonToLinalgIncubated lowers the
+            # 1-D masked form, and rejects the broadcast-2-D masked loads in
+            # LoadStoreConverter.
+            mask = spatial_offset < chunk_end
 
-            spatial_offset = chunk_start + n_step * BLOCK_N + tl.arange(0, BLOCK_N)
-            spatial_mask = spatial_offset < chunk_end
-
-            mask = batch_mask[:, None] & spatial_mask[None, :]
-
-            curr_grad_output_pointer = (
-                grad_output_pointer
-                + grad_output_feat_stride * feat_pid
-                + grad_output_batch_stride * batch_offset[:, None]
-                + grad_output_spatial_stride * spatial_offset[None, :]
+            row_base = batch * input_batch_stride + input_feat_stride * feat_pid
+            go_row = (
+                batch * grad_output_batch_stride + grad_output_feat_stride * feat_pid
             )
-            curr_input_pointer = (
-                input_pointer
-                + input_feat_stride * feat_pid
-                + input_batch_stride * batch_offset[:, None]
-                + input_spatial_stride * spatial_offset[None, :]
-            )
-            curr_input_grad_pointer = (
-                input_grad_pointer
-                + input_grad_feat_stride * feat_pid
-                + input_grad_batch_stride * batch_offset[:, None]
-                + input_grad_spatial_stride * spatial_offset[None, :]
-            )
+            ig_row = batch * input_grad_batch_stride + input_grad_feat_stride * feat_pid
 
-            # ``other`` must be an explicit scalar: Ascend's
-            # ConvertTritonIRToLinalgIR rejects the implicit dense-tensor
-            # other value Triton synthesizes when it is omitted.
-            curr_input = tl.load(curr_input_pointer, mask=mask, other=0.0).to(acc_dtype)
+            curr_input = tl.load(
+                input_pointer + row_base + input_spatial_stride * spatial_offset,
+                mask=mask,
+                other=0.0,
+            ).to(acc_dtype)
             curr_pre_lin = (curr_input - running_mean) * inv_std
             curr_grad_output = tl.load(
-                curr_grad_output_pointer, mask=mask, other=0.0
+                grad_output_pointer
+                + go_row
+                + grad_output_spatial_stride * spatial_offset,
+                mask=mask,
+                other=0.0,
             ).to(acc_dtype)
 
             term1 += curr_pre_lin * curr_grad_output
@@ -177,7 +172,9 @@ def batch_norm_no_update_backward_kernel(
 
             if input_grad_mask:
                 tl.store(
-                    curr_input_grad_pointer,
+                    input_grad_pointer
+                    + ig_row
+                    + input_grad_spatial_stride * spatial_offset,
                     curr_grad_output * scale,
                     mask=mask,
                 )
