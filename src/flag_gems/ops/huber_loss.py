@@ -127,16 +127,21 @@ def _normalize_reduction(reduction):
     raise ValueError(f"Unsupported reduction: {reduction}")
 
 
-def _huber_loss_compute(input, target, reduction, delta, result_dtype):
+def _huber_loss_compute(input, target, reduction, delta, result_dtype, out=None):
     device = input.device
-    x_b, y_b = torch.broadcast_tensors(input.to(result_dtype), target.to(result_dtype))
+    x_b, y_b = torch.broadcast_tensors(  # allow-torch-compute: view only
+        input.to(result_dtype), target.to(result_dtype)
+    )
     x_b = x_b.contiguous()
     y_b = y_b.contiguous()
     numel = x_b.numel()
 
     with torch_device_fn.device(device):
         if reduction == 0:  # none
-            out = torch.empty_like(x_b, dtype=result_dtype, device=device)
+            if out is None:
+                out = torch.empty_like(x_b, dtype=result_dtype, device=device)
+            elif out.shape != x_b.shape:
+                out.resize_(x_b.shape)
             grid = lambda meta: (triton.cdiv(numel, meta["BLOCK_SIZE"]),)
             _huber_loss_element_kernel[grid](
                 x_b, y_b, out, numel, float(delta), BLOCK_SIZE=1024
@@ -144,7 +149,10 @@ def _huber_loss_compute(input, target, reduction, delta, result_dtype):
             return out
 
         divisor = float(numel) if reduction == 1 else 1.0  # mean vs sum
-        out = torch.empty((), dtype=result_dtype, device=device)
+        if out is None:
+            out = torch.empty((), dtype=result_dtype, device=device)
+        elif out.shape != ():
+            out.resize_(())
 
         # Small tensors: the two-stage path is dominated by the fixed cost of a
         # second kernel launch + the `mid` allocation. A single fused kernel
@@ -194,9 +202,12 @@ def huber_loss_out(
 ):
     logger.debug("GEMS HUBER_LOSS_OUT")
     reduction = _normalize_reduction(reduction)
+    # The kernels write a dense flat buffer; a non-contiguous or cross-device
+    # out buffer keeps the old compute-then-copy path.
+    if out.is_contiguous() and out.device == self.device:
+        return _huber_loss_compute(self, target, reduction, delta, out.dtype, out=out)
     val = _huber_loss_compute(self, target, reduction, delta, out.dtype)
-    if reduction == 0:
-        if out.shape != val.shape:
-            out.resize_(val.shape)
+    if reduction == 0 and out.shape != val.shape:
+        out.resize_(val.shape)
     out.copy_(val)
     return out

@@ -46,3 +46,38 @@ def test_fmod_(shape, dtype):
         ref_out = ref_inp1.fmod_(ref_d)
         res_out = flag_gems.fmod_tensor_(inp.clone(), d)
         utils.gems_assert_close(res_out, ref_out, dtype, atol=2.0)
+
+
+@pytest.mark.fmod_
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
+def test_fmod__byte(shape, dtype):
+    # ATen fmod_ accepts integer dtypes; the result is the C-style truncated
+    # remainder. Positive divisors keep CPU and CUDA references identical.
+    inp = utils.randint_in_range(shape, dtype, low=1, high=100).to(flag_gems.device)
+    ref_inp = utils.to_reference(inp.clone())
+
+    ref_out = ref_inp.fmod_(3)
+    res_out = flag_gems.fmod_(inp, 3)
+
+    assert res_out.dtype == ref_out.dtype
+    utils.gems_assert_equal(res_out, ref_out)
+    utils.gems_assert_equal(inp, ref_out)
+
+
+@pytest.mark.fmod_
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
+def test_fmod__byte_tensor(shape, dtype):
+    # Tensor divisor path on integer inputs.
+    inp = utils.randint_in_range(shape, dtype, low=1, high=100).to(flag_gems.device)
+    inp2 = utils.randint_in_range(shape, dtype, low=1, high=7).to(flag_gems.device)
+    ref_inp = utils.to_reference(inp.clone())
+    ref_inp2 = utils.to_reference(inp2)
+
+    ref_out = ref_inp.fmod_(ref_inp2)
+    res_out = flag_gems.fmod_tensor_(inp, inp2)
+
+    assert res_out.dtype == ref_out.dtype
+    utils.gems_assert_equal(res_out, ref_out)
+    utils.gems_assert_equal(inp, ref_out)

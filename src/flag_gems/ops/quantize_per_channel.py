@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
 
@@ -118,12 +119,19 @@ def quantize_per_channel_kernel(
         zero_point_i64 = tl.load(zero_points_ptr + axis_coord, mask=mask, other=0)
 
         # Both the CPU and the CUDA kernel round the scaled value *first* and
-        # then add the zero-point (quantize_val's
-        # ``zero_point + nearbyint(value * inv_scale)``), so the addition sits
-        # outside ``nearbyint`` here.
+        # then add the zero-point (``zero_point + nearbyint(value * inv_scale)``),
+        # so the addition sits outside ``nearbyint`` here.
+        #
+        # The native reference precomputes ``inv_scale = 1.0f / scale`` in
+        # float32 and *multiplies*. Dividing instead rounds the quotient
+        # differently at a .5 tie (measured: 12.6253748 / 0.0905044824 is
+        # 139.49999 in double, 139.5 after an fp32 division, and 139.49998
+        # after the fp32 reciprocal multiply that the reference performs;
+        # only the last reproduces the reference payload).
+        inv_scale = tl.math.div_rn(1.0, scale.to(tl.float32))
         q = tl_extra_shim.nearbyint(
-            x_val.to(tl.float64) / scale.to(tl.float64)
-        ) + zero_point_i64.to(tl.float64)
+            x_val.to(tl.float32) * inv_scale
+        ) + zero_point_i64.to(tl.float32)
 
     # nearbyint implements round-half-to-even (PyTorch's default rounding mode).
     q = tl.clamp(q, q_min, q_max)
@@ -228,7 +236,7 @@ def _check_zero_points_on_host(zero_points, q_min, q_max, use_float_zero_point):
     reports "below lower bound".
     """
     scheme = "float_qparams" if use_float_zero_point else "affine"
-    prefix = f"quantize_tensor_per_channel_{scheme}_cuda"
+    prefix = f"quantize_tensor_per_channel_{scheme}_{runtime_device.name}"
     if zero_points.numel() == 0:
         return
     zp_min = zero_points.min().item()
@@ -256,11 +264,24 @@ def _quantize_per_channel_impl(input, scales, zero_points, axis, dtype):
     # any conversion, like ATen's ``check_zero_points_cuda``.
     _check_zero_points_on_host(zero_points, q_min, q_max, use_float_zero_point)
     if use_float_zero_point:
-        scales_k = scales.to(torch.float32).contiguous()
-        zero_points_k = zero_points.to(torch.float32).contiguous()
+        # Convert through the host: device-side fp64 <-> fp32 casts are not
+        # usable on every target (Iluvatar BI-V150 reads back zeros).
+        scales_k = scales.cpu().to(torch.float32).to(scales.device).contiguous()
+        zero_points_k = (
+            zero_points.cpu().to(torch.float32).to(zero_points.device).contiguous()
+        )
     else:
-        scales_k = scales.to(torch.float64).contiguous()
+        if scales.dtype == torch.float64:
+            scales_k = scales.contiguous()
+        else:
+            # A device-side fp32 -> fp64 cast is not usable on every target;
+            # the scale vector is small, so convert through the host instead.
+            scales_k = scales.cpu().to(torch.float64).to(scales.device).contiguous()
         zero_points_k = zero_points.to(torch.int64).contiguous()
+    # The kernel computes in fp32 (matching the native fp32 reciprocal
+    # multiply); build the fp32 scale view through the host as well so no
+    # device fp64 -> fp32 cast is needed.
+    scales32_k = scales.cpu().to(torch.float32).to(scales.device).contiguous()
 
     shape_axis = input.shape[axis]
     stride_axis = input.stride(axis)
@@ -281,7 +302,7 @@ def _quantize_per_channel_impl(input, scales, zero_points, axis, dtype):
         with torch_device_fn.device(input.device):
             quantize_per_channel_kernel[grid](
                 input,
-                scales_k,
+                scales32_k,
                 zero_points_k,
                 int_out,
                 n_elements,
