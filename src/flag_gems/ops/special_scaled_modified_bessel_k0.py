@@ -152,9 +152,18 @@ def _bessel_k0e(w):
     t = half * half
     i0 = _poly(t, _IA, 9)
     s = _poly(t, _SA, 9)
-    lg = _ld.log(half)
-    small = _ld.exp(w) * (-(lg + _GAMMA) * i0 + s)
-    rs = _ld.rsqrt(w)
+    if w.dtype == tl.float64:
+        # libdevice keeps the double-precision accuracy on CUDA-family targets.
+        lg = _ld.log(half)
+        small = _ld.exp(w) * (-(lg + _GAMMA) * i0 + s)
+        rs = _ld.rsqrt(w)
+    else:
+        # The Ascend backend does not implement the libdevice entry points used
+        # above (they lower to None); the core language ops are portable and
+        # evaluate to the same fp32 functions there.
+        lg = tl.log(half)
+        small = tl.exp(w) * (-(lg + _GAMMA) * i0 + s)
+        rs = tl.rsqrt(w)
     z = 4.0 * (rs * rs) - 1.0
     large = _poly(z, _CB, 9) * rs
     result = tl.where(w > 2.0, large, small)
