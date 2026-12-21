@@ -214,6 +214,21 @@ def scan_then_fan(inp, out, A, B, C, dtype):
 
 def cumsum(inp, dim=1, *, dtype=None):
     logger.debug("GEMS_ASCEND CUMSUM")
+    if inp.ndim == 0:
+        if dim not in (0, -1):
+            raise IndexError(
+                f"Dimension out of range (expected to be in range of [-1, 0], but got {dim})"
+            )
+        if dtype is None:
+            dtype = inp.dtype
+            if dtype is torch.bool or dtype in (
+                torch.int8,
+                torch.int16,
+                torch.int32,
+                torch.uint8,
+            ):
+                dtype = torch.int64
+        return inp.to(dtype=dtype, copy=True)
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
     shape = inp.shape
     dim = dim % inp.ndim
