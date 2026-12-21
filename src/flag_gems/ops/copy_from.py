@@ -75,6 +75,13 @@ def _native_copy_from(src: torch.Tensor, dst: torch.Tensor, non_blocking: bool):
 
 _reentry = threading.local()
 
+# Large strided copies are common in vLLM attention (packed QKV views and
+# KV-cache tensors). The generic pointwise copy kernel is several times slower
+# than the captured MUSA copy primitive for these shapes, so keep the
+# performance-gated native delegation in this FlagGems-owned entry point;
+# contiguous and smaller copies stay on the FlagGems copy kernels.
+_LARGE_MUSA_COPY_ELEMENTS = 1_000_000
+
 
 def _validate_broadcast(src: torch.Tensor, dst: torch.Tensor) -> None:
     if src.shape == dst.shape:
@@ -98,6 +105,35 @@ def _raise_if_internal_overlap(dst: torch.Tensor) -> None:
             "tensor refers to a single memory location. Please clone() the "
             "tensor before performing the operation."
         )
+
+
+def _can_delegate_large_musa_copy(src: torch.Tensor, dst: torch.Tensor) -> bool:
+    """Gate the large, non-contiguous MUSA copy fast path.
+
+    Only same-shape/same-dtype MUSA strided copies without alias or lazy
+    conjugate/negative views are delegated. Contiguous copies stay on the
+    FlagGems ``_flat_copy_kernel`` path, and all edge cases remain on the
+    existing FlagGems/native fallback logic.
+    """
+    if _NATIVE_COPY_FROM is None:
+        return False
+    if src.device.type != "musa" or dst.device != src.device:
+        return False
+    if src.shape != dst.shape or src.dtype != dst.dtype:
+        return False
+    if src.layout != torch.strided or dst.layout != torch.strided:
+        return False
+    if src.is_quantized or dst.is_quantized:
+        return False
+    if src.is_neg() or dst.is_neg() or src.is_conj() or dst.is_conj():
+        return False
+    if src.is_contiguous() and dst.is_contiguous():
+        return False
+    if src.numel() < _LARGE_MUSA_COPY_ELEMENTS:
+        return False
+    if torch._C._is_alias_of(dst, src):
+        return False
+    return True
 
 
 def copy_from(
@@ -147,6 +183,9 @@ def copy_from(
         return gems_zero_(dst)
 
     _raise_if_internal_overlap(dst)
+
+    if _can_delegate_large_musa_copy(src, dst):
+        return _native_copy_from(src, dst, non_blocking)
 
     import flag_gems
 
