@@ -149,9 +149,9 @@ def test_copy_flat_grid_cap_stays_in_bounds(monkeypatch, extra):
 
     torch_device_fn = flag_gems.runtime.torch_device_fn
     torch_device_fn.synchronize()
-    assert torch.equal(dst[guard : guard + n].cpu(), src_payload.cpu())
-    assert torch.all(dst[:guard].cpu() == -9)
-    assert torch.all(dst[guard + n :].cpu() == -9)
+    expected = torch.full((guard + n + guard,), -9, dtype=torch.int32)
+    expected[guard : guard + n] = src_payload.cpu()
+    utils.gems_assert_equal(dst, expected)
 
 
 @pytest.mark.copy_
