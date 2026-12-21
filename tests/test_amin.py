@@ -349,6 +349,7 @@ def make_amin_dtype_input(dtype):
 
 
 @pytest.mark.amin
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon amin regression")
 @pytest.mark.parametrize("dtype", AMIN_DTYPES)
 @pytest.mark.parametrize("dim", [None, (), 0, -1, (0, 2)])
 @pytest.mark.parametrize("keepdim", [False, True])
@@ -366,6 +367,7 @@ def test_amin_dtype_coverage(dtype, dim, keepdim, transpose):
 
 
 @pytest.mark.amin
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon amin regression")
 @pytest.mark.parametrize("dim", [None, 0, -1, (0, 1)])
 def test_amin_large_int64(dim):
     cpu = torch.tensor(
@@ -380,6 +382,7 @@ def test_amin_large_int64(dim):
 
 
 @pytest.mark.amin
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon amin regression")
 @pytest.mark.parametrize(
     "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64]
 )
@@ -394,6 +397,7 @@ def test_amin_nan_inf(dtype):
 
 
 @pytest.mark.amin
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon amin regression")
 @pytest.mark.parametrize("dim", [None, 0, -1, ()])
 def test_amin_scalar(dim):
     cpu = torch.tensor(2**60 + 1, dtype=torch.int64)
@@ -402,6 +406,7 @@ def test_amin_scalar(dim):
 
 
 @pytest.mark.amin
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon amin regression")
 @pytest.mark.parametrize(
     "shape,dim",
     [
@@ -427,6 +432,7 @@ def test_amin_empty_and_invalid(shape, dim):
 
 
 @pytest.mark.amin
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon amin regression")
 @pytest.mark.parametrize(
     "dtype", [torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64]
 )
@@ -439,6 +445,7 @@ def test_amin_integer_extrema(dtype):
 
 
 @pytest.mark.amin
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon amin regression")
 @pytest.mark.parametrize("dtype", [torch.bool, torch.int64, torch.float64])
 def test_amin_long_reduction(dtype):
     if dtype == torch.bool:

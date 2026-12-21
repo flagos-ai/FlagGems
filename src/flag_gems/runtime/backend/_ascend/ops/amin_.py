@@ -30,13 +30,10 @@ _TL_DTYPE = {
     torch.int32: tl.int32,
     torch.int64: tl.int64,
     torch.uint8: tl.uint8,
-    torch.bool: tl.int32,
 }
 
 
 def _init_value(dtype):
-    if dtype == torch.bool:
-        return 1
     if dtype.is_floating_point:
         return float("inf")
     return int(torch.iinfo(dtype).max)

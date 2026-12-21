@@ -196,6 +196,15 @@ def test_standard_gamma_backward(shape, dtype):
     output.  That expression is exactly what ``torch.autograd.grad`` returns on
     H800 (artifacts/native_probe.json), so no second random draw is involved.
     """
+    if (
+        flag_gems.vendor_name == "enflame"
+        and dtype in (torch.float16, torch.bfloat16)
+        and not utils.TO_CPU
+    ):
+        pytest.skip(
+            "enflame aten::_standard_gamma_grad has no native fp16/bf16 kernel; "
+            "its CPU fallback is not implemented for Half/BFloat16"
+        )
     alpha = torch.rand(shape, dtype=dtype, device=flag_gems.device) * 4.0 + 0.5
     alpha.requires_grad_()
     sample = flag_gems.standard_gamma(alpha)
@@ -235,6 +244,15 @@ def test_standard_gamma_backward_enters_custom_function(dtype):
     A non-empty ``grad_fn`` alone does not attribute the kernel, so this also
     checks the node name and compares the gradient with the saved sample.
     """
+    if (
+        flag_gems.vendor_name == "enflame"
+        and dtype in (torch.float16, torch.bfloat16)
+        and not utils.TO_CPU
+    ):
+        pytest.skip(
+            "enflame aten::_standard_gamma_grad has no native fp16/bf16 kernel; "
+            "its CPU fallback is not implemented for Half/BFloat16"
+        )
     alpha = torch.rand((64, 32), dtype=dtype, device=flag_gems.device) + 0.5
     alpha.requires_grad_()
     sample = flag_gems.standard_gamma(alpha)
@@ -252,6 +270,15 @@ def test_standard_gamma_backward_enters_custom_function(dtype):
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_standard_gamma_backward_noncontiguous_and_expanded_grad(dtype):
     """Non-contiguous alpha and an expanded upstream gradient use the fallback."""
+    if (
+        flag_gems.vendor_name == "enflame"
+        and dtype in (torch.float16, torch.bfloat16)
+        and not utils.TO_CPU
+    ):
+        pytest.skip(
+            "enflame aten::_standard_gamma_grad has no native fp16/bf16 kernel; "
+            "its CPU fallback is not implemented for Half/BFloat16"
+        )
     alpha = (torch.rand((32, 64), dtype=dtype, device=flag_gems.device) * 4.0 + 0.5).t()
     alpha.requires_grad_()
     sample = flag_gems.standard_gamma(alpha)
@@ -279,6 +306,15 @@ def test_standard_gamma_backward_small_alpha_taylor_branch(dtype):
     itself: max |helper - ATen| ~ 1.7e-4 in fp32 for alpha down to 0.05, which
     is upstream behavior this PR does not change.)
     """
+    if (
+        flag_gems.vendor_name == "enflame"
+        and dtype in (torch.float16, torch.bfloat16)
+        and not utils.TO_CPU
+    ):
+        pytest.skip(
+            "enflame aten::_standard_gamma_grad has no native fp16/bf16 kernel; "
+            "its CPU fallback is not implemented for Half/BFloat16"
+        )
     alpha = torch.rand((4096,), dtype=dtype, device=flag_gems.device) * 4.0 + 0.5
     alpha.requires_grad_()
     sample = flag_gems.standard_gamma(alpha)
@@ -351,6 +387,15 @@ def test_standard_gamma_backward_empty_and_scalar(dtype, shape):
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_standard_gamma_backward_needs_input_grad(dtype):
     """A non-differentiable generator argument must not receive a gradient."""
+    if (
+        flag_gems.vendor_name == "enflame"
+        and dtype in (torch.float16, torch.bfloat16)
+        and not utils.TO_CPU
+    ):
+        pytest.skip(
+            "enflame aten::_standard_gamma_grad has no native fp16/bf16 kernel; "
+            "its CPU fallback is not implemented for Half/BFloat16"
+        )
     alpha = torch.rand((128,), dtype=dtype, device=flag_gems.device) * 4.0 + 0.5
     alpha.requires_grad_()
     gen = torch.Generator(device=flag_gems.device).manual_seed(1234)

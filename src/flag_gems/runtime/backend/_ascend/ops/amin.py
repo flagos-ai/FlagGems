@@ -35,8 +35,6 @@ _TORCH_TO_TL = {
 
 
 def _identity_for(dtype):
-    if dtype == torch.bool:
-        return 1
     if dtype.is_floating_point:
         return float("inf")
     return int(torch.iinfo(dtype).max)
@@ -341,7 +339,7 @@ def _amin_impl(inp, dim=None, keepdim=False):
     DTYPE = _TORCH_TO_TL[out_dtype]
     if out_dtype in (torch.float16, torch.bfloat16):
         CDTYPE = tl.float32
-    elif out_dtype in (torch.bool, torch.int8, torch.uint8, torch.int16):
+    elif out_dtype in (torch.int8, torch.uint8, torch.int16):
         # NPU BiShengIR does not support sub-32-bit integer accumulation;
         # widen to int32 so the reduction is computed correctly, then narrow
         # back to the output dtype on store via .to(DTYPE).
