@@ -819,8 +819,18 @@ def median_fp32_strided_key_select_kernel(
     tl.store(indices + out_offsets, first_match.to(tl.int64), mask=out_mask)
 
 
+# Probe the named-tensor Python API once at import time. Builds that expose it
+# (torch 2.11 and earlier) execute exactly the original code path; builds that
+# removed it (torch 2.13 drops Tensor.names / rename / rename_ / refine_names
+# and the aten::rename* schemas) fall back to the unnamed-tensor path instead of
+# raising AttributeError from every median call.
+_NAMED_TENSOR_API = all(
+    hasattr(torch.Tensor, attr) for attr in ("names", "rename", "refine_names")
+)
+
+
 def _has_names(inp):
-    return any(name is not None for name in inp.names)
+    return _NAMED_TENSOR_API and any(name is not None for name in inp.names)
 
 
 def _anonymous(inp):
@@ -839,6 +849,14 @@ def _canonical_dim(ndim, dim):
 
 
 def _name_to_dim(inp, dim):
+    if not _NAMED_TENSOR_API:
+        # Without the named-tensor API a tensor can never carry names, so a
+        # name-based dim cannot be resolved. Fail loudly instead of surfacing an
+        # AttributeError from the attribute probe below.
+        raise RuntimeError(
+            f"median cannot resolve the named dim {dim!r}: this torch build "
+            "does not provide the named-tensor API"
+        )
     if dim not in inp.names:
         raise RuntimeError(f"Name '{dim}' not found in Tensor{inp.names}.")
     return inp.names.index(dim)
@@ -1618,7 +1636,7 @@ class _MedianDimFn(torch.autograd.Function):
 
 
 def median(inp):
-    logger.debug("GEMS_ENFLAME MEDIAN")
+    logger.debug("GEMS_ENFLAME_GCU400 MEDIAN")
     if torch.is_grad_enabled() and inp.requires_grad:
         return _MedianGlobal.apply(inp)
     return _median_flat(inp)
@@ -1677,7 +1695,7 @@ def _median_flat(inp, dest=None):
 
 
 def median_out(inp, *, out):
-    logger.debug("GEMS_ENFLAME MEDIAN.OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 MEDIAN.OUT")
     if out.device != inp.device:
         raise RuntimeError(
             f"Expected out tensor to have device {inp.device}, "
@@ -1701,7 +1719,7 @@ def median_out(inp, *, out):
 
 
 def median_dim(inp, dim=0, keepdim=False):
-    logger.debug("GEMS_ENFLAME MEDIAN.DIM")
+    logger.debug("GEMS_ENFLAME_GCU400 MEDIAN.DIM")
     if torch.is_grad_enabled() and inp.requires_grad:
         return _MedianDimFn.apply(inp, dim, keepdim)
     return _median_dim_forward(inp, dim, keepdim)
@@ -1816,7 +1834,7 @@ def _median_dim_forward(inp, dim=0, keepdim=False):
 
 
 def median_dim_values(inp, dim=0, keepdim=False, *, values, indices):
-    logger.debug("GEMS_ENFLAME MEDIAN.DIM_VALUES")
+    logger.debug("GEMS_ENFLAME_GCU400 MEDIAN.DIM_VALUES")
     result = _median_dim_forward(inp, dim=dim, keepdim=keepdim)
     _copy_out(result.values, values, "values")
     _copy_out(result.indices, indices, "indices")

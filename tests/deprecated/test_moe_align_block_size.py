@@ -192,7 +192,7 @@ def _verify_expert_level_sorting(
 def _synchronize():
     if flag_gems.vendor_name == "ascend":
         torch.npu.synchronize()
-    elif flag_gems.vendor_name == "sunrise":
+    elif flag_gems.vendor_name in ("sunrise", "tsingmicro"):
         from flag_gems.runtime import torch_device_fn
 
         torch_device_fn.synchronize()
@@ -377,3 +377,167 @@ def test_accuracy_moe_align_block_size_fast_paths(fast_path):
     torch.testing.assert_close(actual[0][:num_tokens], expected[0][:num_tokens])
     torch.testing.assert_close(actual[1][:num_blocks], expected[1][:num_blocks])
     torch.testing.assert_close(actual[2], expected[2])
+
+
+@pytest.mark.moe_align_block_size_triton
+@pytest.mark.parametrize("topk_ids_shape", [(2, 4), (16, 8), (64, 8)])
+@pytest.mark.parametrize("num_experts,block_size", [(8, 4), (8, 16), (64, 32)])
+def test_accuracy_moe_align_block_size_invalid_expert_ids(
+    topk_ids_shape, num_experts, block_size
+):
+    # vLLM topk_softmax emits expert id -1 for padded rows (is_padding), and
+    # out-of-range ids must be skipped by the same path. Otherwise the kernel
+    # counts/scatters them into a wrong expert and corrupts memory.
+    device = flag_gems.device
+    dtype = torch.int32
+    torch.manual_seed(20261217)
+    topk_ids = torch.randint(0, num_experts, topk_ids_shape, dtype=dtype, device=device)
+    flat = topk_ids.view(-1)
+    flat[0] = -1
+    flat[1] = num_experts
+    flat[-1] = -1
+    if flat.numel() > 4:
+        flat[-2] = num_experts + 3
+
+    max_num_tokens_padded = topk_ids.numel() + num_experts * (block_size - 1)
+    sorted_ids = torch.empty((max_num_tokens_padded,), dtype=dtype, device=device)
+    expert_ids = torch.empty(
+        (max_num_tokens_padded // block_size,), dtype=dtype, device=device
+    )
+    num_tokens_post_pad = torch.empty(1, dtype=dtype, device=device)
+
+    topk_ids_ref = topk_ids.clone()
+    sorted_ids_ref = sorted_ids.clone()
+    expert_ids_ref = expert_ids.clone()
+    num_tokens_post_pad_ref = num_tokens_post_pad.clone()
+
+    flag_gems.moe_align_block_size_triton(
+        topk_ids=topk_ids,
+        num_experts=num_experts,
+        block_size=block_size,
+        sorted_token_ids=sorted_ids,
+        expert_ids=expert_ids,
+        num_tokens_post_pad=num_tokens_post_pad,
+    )
+    torch_moe_align_block_size(
+        topk_ids=topk_ids_ref,
+        num_experts=num_experts,
+        block_size=block_size,
+        sorted_token_ids=sorted_ids_ref,
+        experts_ids=expert_ids_ref,
+        num_tokens_post_pad=num_tokens_post_pad_ref,
+    )
+    _synchronize()
+
+    num_tokens = num_tokens_post_pad.item()
+    _verify_expert_level_sorting(
+        sorted_ids,
+        sorted_ids_ref,
+        expert_ids_ref,
+        block_size,
+        num_tokens,
+        topk_ids.numel(),
+    )
+    utils.gems_assert_close(expert_ids, utils.to_reference(expert_ids_ref), dtype=dtype)
+    utils.gems_assert_close(
+        num_tokens_post_pad, utils.to_reference(num_tokens_post_pad_ref), dtype=dtype
+    )
+
+
+@pytest.mark.moe_align_block_size
+@pytest.mark.parametrize("topk_ids_shape", [(4, 2), (8, 2)])
+def test_accuracy_moe_align_block_size_small_grouped_invalid_ids(topk_ids_shape):
+    device = flag_gems.device
+    block_size = 8
+    num_experts = 8
+    torch.manual_seed(20261217)
+    topk_ids = torch.randint(
+        0, num_experts, topk_ids_shape, dtype=torch.int32, device=device
+    )
+    flat = topk_ids.view(-1)
+    flat[0] = -1
+    flat[-1] = num_experts
+
+    actual = moe_align_block_size_small_grouped(topk_ids, num_experts, block_size)
+    max_num_tokens_padded = topk_ids.numel() + num_experts * (block_size - 1)
+    expected = (
+        torch.empty(max_num_tokens_padded, dtype=torch.int32, device=device),
+        torch.empty(
+            max_num_tokens_padded // block_size,
+            dtype=torch.int32,
+            device=device,
+        ),
+        torch.empty(1, dtype=torch.int32, device=device),
+    )
+    torch_moe_align_block_size(
+        topk_ids, num_experts, block_size, expected[0], expected[1], expected[2]
+    )
+
+    num_tokens = actual[2].item()
+    num_blocks = num_tokens // block_size
+    torch.testing.assert_close(actual[0][:num_tokens], expected[0][:num_tokens])
+    torch.testing.assert_close(actual[1][:num_blocks], expected[1][:num_blocks])
+    torch.testing.assert_close(actual[2], expected[2])
+
+
+@pytest.mark.moe_align_block_size_triton
+@pytest.mark.skipif(
+    flag_gems.device != "cuda" or not torch.cuda.is_available(),
+    reason="CUDA graph replay needs the CUDA-compatible graph API",
+)
+def test_moe_align_block_size_invalid_expert_ids_graph():
+    device = flag_gems.device
+    num_experts, block_size = 8, 4
+    states = [
+        [-1, 3, 2, 0, 8, 0, 1, -1],
+        [2, -1, -1, 8, 1, 1, 3, 2],
+    ]
+    ids = torch.tensor(states[0], dtype=torch.int32, device=device).view(2, 4)
+    max_num_tokens_padded = ids.numel() + num_experts * (block_size - 1)
+    sorted_ids = torch.empty(max_num_tokens_padded, dtype=torch.int32, device=device)
+    expert_ids = torch.empty(
+        max_num_tokens_padded // block_size, dtype=torch.int32, device=device
+    )
+    num_tokens_post_pad = torch.empty(1, dtype=torch.int32, device=device)
+
+    def launch():
+        flag_gems.moe_align_block_size_triton(
+            ids, num_experts, block_size, sorted_ids, expert_ids, num_tokens_post_pad
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        launch()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        launch()
+
+    for state in (0, 1, 0):
+        ids.copy_(
+            torch.tensor(states[state], dtype=torch.int32, device=device).view(2, 4)
+        )
+        sorted_ids_ref = torch.empty_like(sorted_ids)
+        expert_ids_ref = torch.empty_like(expert_ids)
+        num_tokens_post_pad_ref = torch.empty_like(num_tokens_post_pad)
+        torch_moe_align_block_size(
+            ids,
+            num_experts,
+            block_size,
+            sorted_ids_ref,
+            expert_ids_ref,
+            num_tokens_post_pad_ref,
+        )
+        graph.replay()
+        _synchronize()
+        _verify_expert_level_sorting(
+            sorted_ids,
+            sorted_ids_ref,
+            expert_ids_ref,
+            block_size,
+            num_tokens_post_pad_ref.item(),
+            ids.numel(),
+        )
+        torch.testing.assert_close(expert_ids, expert_ids_ref)
+        torch.testing.assert_close(num_tokens_post_pad, num_tokens_post_pad_ref)

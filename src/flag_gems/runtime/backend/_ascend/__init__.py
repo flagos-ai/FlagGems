@@ -102,6 +102,7 @@ vendor_info = VendorDescriptor(
     dispatch_key="PrivateUse1",
     triton_extra_name=get_triton_extra_name(),
     fp64_enabled=False,
+    fp8_enabled=False,
     complex_enabled=False,
 )
 
@@ -110,10 +111,7 @@ CUSTOMIZED_UNUSED_OPS = (
     "contiguous",
     "copy_",
     "_to_copy",
-    "sort",
-    "sort_stable",
     "topk",
-    "cat",  # TODO: Err occurred when running Qwen3.6 vLLM with flagtree ascend3.5
     "exponential_",  # TODO: Err occurred when running Qwen3.6 vLLM with flagtree ascend3.5
 )
 

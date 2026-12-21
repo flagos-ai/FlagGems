@@ -351,7 +351,7 @@ _index_put_func = IndexPutFunction()
 
 
 def index_put(inp, indices, values, accumulate=False):
-    logger.debug("GEMS_ENFLAME INDEX_PUT")
+    logger.debug("GEMS_ENFLAME_GCU300 INDEX_PUT")
     # Delegate to the in-place impl which correctly handles None/tensor
     # interleaved indices (values natural dim order vs kernel order).
     out = inp.clone()
@@ -359,12 +359,12 @@ def index_put(inp, indices, values, accumulate=False):
 
 
 def index_put_(inp, indices, values, accumulate=False):
-    logger.debug("GEMS_ENFLAME INDEX_PUT_")
+    logger.debug("GEMS_ENFLAME_GCU300 INDEX_PUT_")
     return _index_put_impl_(inp, indices, values, accumulate=accumulate)
 
 
 def _index_put_impl_(inp, indices, values, accumulate=False, unsafe=False):
-    logger.debug("GEMS_ENFLAME _INDEX_PUT_IMPL_")
+    logger.debug("GEMS_ENFLAME_GCU300 _INDEX_PUT_IMPL_")
     indices = list(indices)
 
     if not indices:
