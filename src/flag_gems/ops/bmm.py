@@ -551,7 +551,14 @@ def _bmm_forward(A, B):
     return out
 
 
-@matrix_contract(3, out=True, contiguous_out=False, handle_empty=False)
+# Ascend requires contiguous stores for the output tile. The contract copies
+# the result back into strided views without touching adjacent storage.
+@matrix_contract(
+    3,
+    out=True,
+    contiguous_out=runtime.device.vendor_name == "ascend",
+    handle_empty=False,
+)
 def bmm_out(A, B, out):
     logger.debug("GEMS BMM_OUT")
     assert A.shape[0] == B.shape[0] == out.shape[0], "Batch dim mismatch"
