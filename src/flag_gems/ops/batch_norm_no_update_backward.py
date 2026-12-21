@@ -21,10 +21,16 @@ import triton.language as tl
 from torch import Tensor
 
 from flag_gems import runtime
+from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
+
+# The Ascend (hivm) backend cannot store 64-bit floats from kernels
+# (hivm.hir.store rejects f64 operands), so the chunked scratch and the
+# fp64 accumulator stay fp32 there -- matching the pre-fp64-acc behavior.
+_IS_NVIDIA = runtime_device.vendor_name == "nvidia"
 
 # Wide-regime policy: enough programs to fill the SMs several times over. A
 # spatial plane larger than this target is split into chunks, each reduced by
@@ -309,7 +315,8 @@ def batch_norm_no_update_backward(
     if input.dtype in (torch.float16, torch.bfloat16):
         acc_dtype = tl.float32
     else:
-        acc_dtype = tl.float64 if input.dtype == torch.float64 else tl.float32
+        fp64_acc = input.dtype == torch.float64 and _IS_NVIDIA
+        acc_dtype = tl.float64 if fp64_acc else tl.float32
 
     # An empty batch or spatial axis has no elements to reduce. The kernel
     # is guarded, so the parameter gradients stay zero-initialized and
