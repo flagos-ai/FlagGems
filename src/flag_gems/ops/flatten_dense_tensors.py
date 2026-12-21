@@ -86,7 +86,7 @@ def _flatten_n2(
     start = off_t + k.to(tl.int64) * BLOCK
     offs = start + tl.arange(0, BLOCK)
     local = offs - off_t
-    pp = ptr_t.to(tl.pointer_type(DT))
+    pp = ptr_t.to(tl.int64).to(tl.pointer_type(DT))
     if MASKED:
         mask = offs < off_t + numel_t
         x = tl.load(pp + local, mask=mask)
@@ -118,7 +118,7 @@ def _flatten_n3(
     start = off_t + k.to(tl.int64) * BLOCK
     offs = start + tl.arange(0, BLOCK)
     local = offs - off_t
-    pp = ptr_t.to(tl.pointer_type(DT))
+    pp = ptr_t.to(tl.int64).to(tl.pointer_type(DT))
     if MASKED:
         mask = offs < off_t + numel_t
         x = tl.load(pp + local, mask=mask)
@@ -152,7 +152,7 @@ def _flatten_n4(
     start = off_t + k.to(tl.int64) * BLOCK
     offs = start + tl.arange(0, BLOCK)
     local = offs - off_t
-    pp = ptr_t.to(tl.pointer_type(DT))
+    pp = ptr_t.to(tl.int64).to(tl.pointer_type(DT))
     if MASKED:
         mask = offs < off_t + numel_t
         x = tl.load(pp + local, mask=mask)
@@ -234,7 +234,7 @@ def _flatten_n8(
     offs = start + tl.arange(0, BLOCK)
     mask = offs < off_t + numel_t
     local = offs - off_t
-    pp = ptr_t.to(tl.pointer_type(DT))
+    pp = ptr_t.to(tl.int64).to(tl.pointer_type(DT))
     x = tl.load(pp + local, mask=mask)
     tl.store(out_ptr + offs, x, mask=mask)
 
@@ -296,7 +296,7 @@ def _flatten_n2_strided(
     local = local // d2
     phys = (local // d1).to(tl.int64) * s0 + (local % d1).to(tl.int64) * s1
     phys += i2.to(tl.int64) * s2 + i3.to(tl.int64) * s3
-    pp = ptr_t.to(tl.pointer_type(DT))
+    pp = ptr_t.to(tl.int64).to(tl.pointer_type(DT))
     x = tl.load(pp + phys, mask=mask)
     tl.store(out_ptr + offs, x, mask=mask)
 
@@ -361,7 +361,7 @@ def _flatten_n3_strided(
     local = local // d2
     phys = (local // d1).to(tl.int64) * s0 + (local % d1).to(tl.int64) * s1
     phys += i2.to(tl.int64) * s2 + i3.to(tl.int64) * s3
-    pp = ptr_t.to(tl.pointer_type(DT))
+    pp = ptr_t.to(tl.int64).to(tl.pointer_type(DT))
     x = tl.load(pp + phys, mask=mask)
     tl.store(out_ptr + offs, x, mask=mask)
 
@@ -436,7 +436,7 @@ def _flatten_n4_strided(
     local = local // d2
     phys = (local // d1).to(tl.int64) * s0 + (local % d1).to(tl.int64) * s1
     phys += i2.to(tl.int64) * s2 + i3.to(tl.int64) * s3
-    pp = ptr_t.to(tl.pointer_type(DT))
+    pp = ptr_t.to(tl.int64).to(tl.pointer_type(DT))
     x = tl.load(pp + phys, mask=mask)
     tl.store(out_ptr + offs, x, mask=mask)
 
@@ -476,7 +476,7 @@ def _flatten_contig_kernel(
     offs = start + tl.arange(0, BLOCK)
     mask = offs < end_t
     local = offs - off_t
-    pp = ptr_t.to(tl.pointer_type(DT))
+    pp = ptr_t.to(tl.int64).to(tl.pointer_type(DT))
     x = tl.load(pp + local, mask=mask)
     tl.store(out_ptr + offs, x, mask=mask)
 
@@ -525,7 +525,7 @@ def _flatten_general_kernel(
         idx = acc % sd
         acc = acc // sd
         phys += idx * st
-    pp = ptr_t.to(tl.pointer_type(DT))
+    pp = ptr_t.to(tl.int64).to(tl.pointer_type(DT))
     x = tl.load(pp + phys, mask=mask)
     tl.store(out_ptr + offs, x, mask=mask)
 
