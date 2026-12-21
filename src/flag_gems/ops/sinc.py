@@ -20,7 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 
 cos = tl_extra_shim.cos
@@ -89,11 +89,23 @@ def _run(kernel, grad, saved, out=None):
     return kernel(grad, saved, out0=out)
 
 
+_ASCEND = tl.constexpr(device.vendor_name == "ascend")
+
+
+@triton.jit
+def _sinc_pi(D: tl.constexpr, T: tl.constexpr):
+    pi = tl.full((), 3.141592653589793, T)
+    # CANN casts scalar operands to the tensor dtype before multiplying.
+    if _ASCEND:
+        return pi.to(D).to(T)
+    return pi
+
+
 @triton.jit
 def _sinc_value(grad_output, self, MIXED: tl.constexpr = False):
     DTYPE: tl.constexpr = self.dtype
     XTYPE: tl.constexpr = tl.float64 if DTYPE == tl.float64 else tl.float32
-    pi = tl.full((), 3.141592653589793, XTYPE)
+    pi = _sinc_pi(DTYPE, XTYPE)
     x = self.to(XTYPE)
     self_pi = mul_rn(x, pi).to(DTYPE)
     squared = mul_rn(x, x).to(DTYPE)
@@ -106,8 +118,11 @@ def _sinc_value(grad_output, self, MIXED: tl.constexpr = False):
     result = mul_rn(grad_output.to(XTYPE), quotient.to(XTYPE))
     # Preserve native rounding near zero. Widen before pi*x*x can overflow half.
     if DTYPE == tl.float16:
-        px = mul_rn(x, pi)
-        wide = div_rn(sub_rn(mul_rn(px, cos(px)), sin(px)), mul_rn(mul_rn(x, x), pi))
+        wide_pi = _sinc_pi(tl.float32, tl.float32)
+        px = mul_rn(x, wide_pi)
+        wide = div_rn(
+            sub_rn(mul_rn(px, cos(px)), sin(px)), mul_rn(mul_rn(x, x), wide_pi)
+        )
         result = tl.where(
             tl.abs(x) >= 144.0, mul_rn(grad_output.to(XTYPE), wide), result
         )
@@ -131,7 +146,7 @@ def sinc_backward(grad_output, self):
 def _second(g, x, h, D: tl.constexpr):
     # Differentiate the quotient in the same order as the native VJP.
     T: tl.constexpr = tl.float64 if D == tl.float64 else tl.float32
-    pi = tl.full((), 3.141592653589793, T)
+    pi = _sinc_pi(D, T)
     a = x.to(T)
     px = mul_rn(a, pi).to(D).to(T)
     den = mul_rn(mul_rn(a, a).to(D).to(T), pi).to(D).to(T)

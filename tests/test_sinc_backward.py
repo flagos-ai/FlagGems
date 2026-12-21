@@ -56,7 +56,16 @@ def check(op, x, g, **kw):
         equal_nan=True,
     )
     cpu = x.detach().cpu().requires_grad_()
-    expected_cpu = torch.autograd.grad(native("sinc", cpu, **kw), cpu, g.cpu())[0]
+    if x.device.type == "npu" and x.dtype in (torch.float16, torch.bfloat16):
+        # Express the native derivative with a typed pi on CPU. CPU sinc
+        # otherwise multiplies by a full-precision scalar unlike CANN.
+        pi = cpu.new_tensor(torch.pi)
+        phase = cpu * pi
+        denom = cpu.square() * pi
+        derivative = (phase * phase.cos() - phase.sin()) / denom
+        expected_cpu = torch.where(denom == 0, 0, g.cpu() * derivative)
+    else:
+        expected_cpu = torch.autograd.grad(native("sinc", cpu, **kw), cpu, g.cpu())[0]
     # The CPU and CUDA sin/cos implementations differ near cancellation.
     cpu_atol = 4e-6 if x.dtype == torch.float32 else TOL[x.dtype][1]
     utils.gems_assert_close(
