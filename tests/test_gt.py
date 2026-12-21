@@ -21,6 +21,18 @@ from . import accuracy_utils as utils
 
 
 @pytest.mark.gt
+def test_gt_sampler_threshold(caplog):
+    # #8301: the top-p mask broadcasts a single threshold over the vocabulary.
+    values = torch.linspace(0, 1, 248320).view(1, -1)
+    threshold = torch.tensor([[0.9]])
+    ref = torch.gt(values, threshold)
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.gt)):
+        out = flag_gems.gt(values.to(flag_gems.device), threshold.to(flag_gems.device))
+    assert f"{utils.gems_log_prefix(flag_gems.gt)} GT" in caplog.text
+    torch.testing.assert_close(out.cpu(), ref)
+
+
+@pytest.mark.gt
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_gt(shape, dtype):

@@ -21,6 +21,18 @@ from . import accuracy_utils as utils
 
 
 @pytest.mark.ge
+def test_ge_sampler_threshold(caplog):
+    # #8301: the top-k mask broadcasts a single threshold over the vocabulary.
+    values = torch.arange(248320).view(1, -1)
+    threshold = torch.tensor([[20]])
+    ref = torch.ge(values, threshold)
+    with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.ge)):
+        out = flag_gems.ge(values.to(flag_gems.device), threshold.to(flag_gems.device))
+    assert f"{utils.gems_log_prefix(flag_gems.ge)} GE" in caplog.text
+    torch.testing.assert_close(out.cpu(), ref)
+
+
+@pytest.mark.ge
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_ge(shape, dtype):
