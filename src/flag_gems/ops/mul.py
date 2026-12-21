@@ -33,7 +33,18 @@ logger = logging.getLogger(__name__)
 # the hardcoded literal "cuda" wrongly excluded backends whose device type is
 # not "cuda" (e.g. mthreads reports "musa") from the shared Triton path.
 _DEVICE_NAME = runtime_device.name
-_MTHREADS_FP8_SATURATING_STORE = tl.constexpr(runtime_device.vendor_name == "mthreads")
+_FP8_SATURATING_STORE = tl.constexpr(
+    runtime_device.vendor_name in ("mthreads", "thead")
+)
+_PPU_FP8_STORE = tl.constexpr(runtime_device.vendor_name == "thead")
+# MUSA Torch builds differ on CPU E4M3FN overflow. Probe once outside the kernel.
+_MTHREADS_E4M3_SATURATES = tl.constexpr(
+    runtime_device.vendor_name == "mthreads"
+    and torch.tensor(896.0, device="cpu", dtype=torch.float32)
+    .to(torch.float8_e4m3fn)
+    .item()
+    == 448.0
+)
 
 # Some integrations expose the accelerator as a *renamed* PrivateUse1 device
 # (e.g. Torch-FL reports "flagos"). There ``device.type`` differs from the
@@ -114,7 +125,7 @@ def _widen_fp8(x, dtype):
 @triton.jit
 def _store_mul_result(ptr, value, mask=None):
     element_type: tl.constexpr = ptr.dtype.element_ty
-    if _MTHREADS_FP8_SATURATING_STORE & (
+    if _FP8_SATURATING_STORE & (
         (element_type == tl.float8e4nv) | (element_type == tl.float8e5)
     ):
         bits = value.to(tl.uint32, bitcast=True)
@@ -122,9 +133,21 @@ def _store_mul_result(ptr, value, mask=None):
         sign = ((bits >> 24) & 0x80).to(tl.uint8)
         rounded = value.to(element_type).to(tl.uint8, bitcast=True)
         if element_type == tl.float8e4nv:
-            # Finite-only E4M3: 464 ties to 448, larger magnitudes encode NaN.
-            encoded = tl.where(magnitude > 0x43E80000, sign | 0x7F, rounded)
+            # 464 ties to 448. Preserve NaNs even when overflow saturates.
+            if _MTHREADS_E4M3_SATURATES:
+                overflow = tl.where(magnitude > 0x7F800000, sign | 0x7F, sign | 0x7E)
+            else:
+                overflow = sign | 0x7F
+            encoded = tl.where(magnitude > 0x43E80000, overflow, rounded)
         else:
+            if _PPU_FP8_STORE:
+                # PPU rounds E5M2 ties away from zero. At a midpoint where
+                # the lower mantissa is even, select that neighbour instead.
+                lower = ((rounded.to(tl.int32) - 1) & 0xFF).to(tl.uint8)
+                lo = lower.to(element_type, bitcast=True).to(tl.float32)
+                hi = rounded.to(element_type, bitcast=True).to(tl.float32)
+                tie = (value == (lo + hi) * 0.5) & ((rounded & 1) != 0)
+                rounded = tl.where(tie, lower, rounded)
             # IEEE E5M2: 61440 ties to infinity. NaNs have nonzero mantissas.
             overflow = tl.where(magnitude > 0x7F800000, sign | 0x7F, sign | 0x7C)
             encoded = tl.where(magnitude >= 0x47700000, overflow, rounded)
@@ -257,6 +280,7 @@ def mul_scalar_kernel(
     dtype: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     IS_BOOL: tl.constexpr,
+    UPCAST_TO_FP32: tl.constexpr,
 ):
     offsets = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
@@ -267,7 +291,15 @@ def mul_scalar_kernel(
     # its low bits -- and does not help fp16/bf16, whose native multiply already
     # matches the aten reference bit-for-bit. fp8 is the exception: Triton has
     # no fp8 register arithmetic, so _widen_fp8 computes it in float32.
-    out = x & scalar if IS_BOOL else x * scalar
+    if UPCAST_TO_FP32:
+        # Half-precision in-place multiply-by-scalar: ATen's opmath computes in
+        # fp32 and rounds to the element dtype at the end. Multiplying in fp16
+        # truncates the scalar to fp16 first, so a Python int32-max scalar
+        # (2147483647) silently becomes inf before the multiply even happens
+        # (63744 expected, inf returned).
+        out = x.to(tl.float32) * scalar.to(tl.float32)
+    else:
+        out = x & scalar if IS_BOOL else x * scalar
     _store_mul_result(output_ptr + offsets, out, mask=mask)
 
 
@@ -283,6 +315,13 @@ def mul_scalar_kernel(
     flagtune_op_id="flaggems/mul",
     flagtune_variant="broadcast_2d",
     policy="flagtune",
+    # mul_ runs this kernel in-place (out_ptr aliases a_ptr). Autotuning
+    # benchmarks each candidate repeatedly on that same buffer, so without
+    # restoring it every trial compounds the multiply and the input overflows
+    # to inf (or underflows to 0) before the real launch. Restoring out_ptr
+    # between trials keeps the input pristine; it is harmless for out-of-place
+    # callers that pass a fresh buffer.
+    restore_value=["out_ptr"],
 )
 @triton.jit(
     do_not_specialize=[
@@ -333,6 +372,13 @@ def mul_broadcast_2d_kernel(
     rep=5,
     flagtune_op_name="mul",
     flagtune_expand_op_name="mul",
+    # mul_ runs the generic ND kernels in-place (out_ptr aliases a_ptr).
+    # Autotuning benchmarks each candidate repeatedly on that same buffer, so
+    # without restoring it every trial compounds the multiply and the input
+    # overflows to inf (or underflows to 0) before the real launch. Restoring
+    # out_ptr between trials keeps the input pristine; it is harmless for
+    # out-of-place callers that pass a fresh buffer.
+    restore_value=["out_ptr"],
 )
 @triton.jit
 def mul_generic_nd_kernel(
@@ -380,6 +426,13 @@ def mul_generic_nd_kernel(
     rep=5,
     flagtune_op_name="mul",
     flagtune_expand_op_name="mul",
+    # mul_ runs the generic ND kernels in-place (out_ptr aliases a_ptr).
+    # Autotuning benchmarks each candidate repeatedly on that same buffer, so
+    # without restoring it every trial compounds the multiply and the input
+    # overflows to inf (or underflows to 0) before the real launch. Restoring
+    # out_ptr between trials keeps the input pristine; it is harmless for
+    # out-of-place callers that pass a fresh buffer.
+    restore_value=["out_ptr"],
 )
 @triton.jit
 def mul_generic_nd_runtime_meta_kernel(
@@ -428,6 +481,16 @@ def mul_generic_nd_runtime_meta_kernel(
     rep=5,
     flagtune_op_name="mul",
     flagtune_expand_op_name="mul",
+    # mul_ runs the complex generic kernels in-place (out_r_ptr/out_i_ptr are
+    # the interleaved real/imag views of the aliasing complex output; each
+    # clone() materializes its own contiguous copy, so both views must be
+    # restored to rebuild the full storage). Autotuning benchmarks each
+    # candidate repeatedly on that same buffer, so without restoring it every
+    # trial compounds the multiply and the input overflows to inf (or
+    # underflows to 0) before the real launch. Restoring between trials keeps
+    # the input pristine; it is harmless for out-of-place callers that pass a
+    # fresh buffer.
+    restore_value=["out_r_ptr", "out_i_ptr"],
 )
 @triton.jit
 def mul_complex_generic_nd_kernel(
@@ -489,6 +552,12 @@ def mul_complex_generic_nd_kernel(
     rep=5,
     flagtune_op_name="mul",
     flagtune_expand_op_name="mul",
+    # mul_ runs the complex generic kernels in-place (out_r_ptr/out_i_ptr are
+    # the interleaved real/imag views of the aliasing complex output; each
+    # clone() materializes its own contiguous copy, so both views must be
+    # restored to rebuild the full storage). Restoring between autotuning
+    # trials keeps the input pristine; harmless for out-of-place callers.
+    restore_value=["out_r_ptr", "out_i_ptr"],
 )
 @triton.jit
 def mul_complex_generic_nd_runtime_meta_kernel(
@@ -905,6 +974,10 @@ def _launch_scalar(tensor, scalar, output, dtype):
     if n_elements == 0:
         return output
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
+    # fp16/bf16 tensors multiply by the scalar in fp32 (ATen opmath semantics:
+    # the scalar participates at full precision, only the store rounds to
+    # the element dtype). Integer/bool dtypes multiply in their own dtype.
+    half_dtype = dtype in (torch.float16, torch.bfloat16)
     with torch_device_fn.device(output.device):
         mul_scalar_kernel[grid](
             tensor,
@@ -913,6 +986,7 @@ def _launch_scalar(tensor, scalar, output, dtype):
             n_elements,
             dtype=_dtype_name(dtype),
             IS_BOOL=_is_bool_dtype(dtype),
+            UPCAST_TO_FP32=half_dtype,
         )
     return output
 
@@ -1109,11 +1183,9 @@ def _launch_complex_generic(
     out_i_stride = out_i_stride or (0,)
     grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
     if _needs_runtime_meta_for_constexpr_tuple():
-        launch = {}
-        if kernels is None:
-            runtime_meta_kernel, launch = _mul_launch_for_output(
-                runtime_meta_kernel, output, ar, ai, br, bi
-            )
+        runtime_meta_kernel, launch = _mul_launch_for_output(
+            runtime_meta_kernel, output, ar, ai, br, bi
+        )
         meta = torch.tensor(
             shape
             + strides[0]
@@ -1141,9 +1213,7 @@ def _launch_complex_generic(
             )
         return output
 
-    launch = {}
-    if kernels is None:
-        kernel, launch = _mul_launch_for_output(kernel, output, ar, ai, br, bi)
+    kernel, launch = _mul_launch_for_output(kernel, output, ar, ai, br, bi)
     with torch_device_fn.device(output.device):
         kernel[grid](
             ar,

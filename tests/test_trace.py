@@ -69,8 +69,6 @@ def test_trace(shape, dtype):
     else:
         ref_out = torch.trace(ref_inp)
 
-    # The candidate always runs on the device; only the reference moves to CPU
-    # under --ref cpu.
     res_out = flag_gems.trace(inp)
 
     if dtype in FLOAT_DTYPES:
