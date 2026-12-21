@@ -154,7 +154,7 @@ def generate_index_put_kernel(
             "M,",
             "N,",
             "IS_ACCUMULATE: tl.constexpr,",
-            "BLOCK_SIZE0: tl.constexpr = 2,",
+            f"BLOCK_SIZE0: tl.constexpr = {256 if inp_rank == indices_len else 2},",
             "BLOCK_SIZE1: tl.constexpr = 2048,",
         ]
         code.writelines(args)
@@ -162,13 +162,16 @@ def generate_index_put_kernel(
 
     with code.indent():
         code.writeline("pid0 = ext.program_id(axis=0)")
-        code.writeline("pid1 = ext.program_id(axis=1)")
-        code.writeline(
-            "offset0 = pid0 * BLOCK_SIZE0 + tl.arange(0, BLOCK_SIZE0)[:, None]"
-        )
         if inp_rank == indices_len:
-            code.writeline("offset1 = pid1 * 1 + tl.arange(0, 1)[None, :]")
+            # Fully indexed elements have no trailing slice. A 1-D tile
+            # avoids a degenerate [BLOCK_SIZE0, 1] scatter on Ascend.
+            code.writeline("offset0 = pid0 * BLOCK_SIZE0 + tl.arange(0, BLOCK_SIZE0)")
+            code.writeline("offset1 = 0")
         else:
+            code.writeline("pid1 = ext.program_id(axis=1)")
+            code.writeline(
+                "offset0 = pid0 * BLOCK_SIZE0 + tl.arange(0, BLOCK_SIZE0)[:, None]"
+            )
             code.writeline(
                 "offset1 = pid1 * BLOCK_SIZE1 + tl.arange(0, BLOCK_SIZE1)[None, :]"
             )
