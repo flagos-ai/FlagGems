@@ -58,6 +58,11 @@ def test_xlogy_out(shape, dtype):
 @pytest.mark.xlogy
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_xlogy_special_values(dtype):
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device-side aten torch.xlogy returns 0 for (x == 0, y == NaN); "
+            "the reference violates ATen NaN precedence"
+        )
     # Exercise the PyTorch precedence: NaN(other) -> NaN; x == 0 -> 0; else x*log(y)
     x = torch.tensor([0.0, 0.0, 2.0, 3.0, 0.0], dtype=dtype, device=flag_gems.device)
     y = torch.tensor(
