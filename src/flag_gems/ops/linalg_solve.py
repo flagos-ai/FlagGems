@@ -238,13 +238,14 @@ def linalg_solve(A, B, *, left=True):
         # it takes a vector B, and a complex system goes to the native kernels
         # of the device. XA = B is A^T X^T = B^T, an equation of the first kind,
         # because the kernel of the right-hand equation gives wrong values on
-        # Ascend for fewer than eight right-hand sides.
+        # Ascend for fewer than eight right-hand sides. The errors are checked:
+        # ``torch.linalg.solve`` raises for a singular matrix.
         if not left:
             _, B_mat = _check_solve_ex_args(A, B, left)
             return _linalg_solve_ex(
-                A.mT.contiguous(), B_mat.mT.contiguous(), check_errors=False
+                A.mT.contiguous(), B_mat.mT.contiguous(), check_errors=True
             )[0].mT.contiguous()
-        return _linalg_solve_ex(A, B, check_errors=False)[0]
+        return _linalg_solve_ex(A, B, check_errors=True)[0]
     # The kernel of this entry takes a float32 or float64 matrix B. Its result
     # carries no gradient, so a call that needs one keeps the checks as they
     # were.

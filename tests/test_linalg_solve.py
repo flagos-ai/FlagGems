@@ -153,3 +153,36 @@ def test_linalg_solve_other_form_with_gradient_keeps_raising():
         flag_gems.linalg_solve(
             A, torch.randn(3, 8, device=flag_gems.device), left=False
         )
+
+
+@pytest.mark.linalg_solve
+@pytest.mark.parametrize("form", ["matrix", "vector", "left_false"])
+def test_linalg_solve_singular_raises(form):
+    """A singular system raises, as torch.linalg.solve does."""
+    n = 6
+    A = _system((n, n), (n,), torch.float32)[0]
+    singular = A.clone()
+    singular[-1] = 0.0
+    B = torch.randn((n, 5), device=flag_gems.device)
+    vector = torch.randn((n,), device=flag_gems.device)
+    wide = torch.randn((5, n), device=flag_gems.device)
+    call = {
+        "matrix": lambda: flag_gems.linalg_solve(singular, B),
+        "vector": lambda: flag_gems.linalg_solve(singular, vector),
+        "left_false": lambda: flag_gems.linalg_solve(singular, wide, left=False),
+    }[form]
+    with pytest.raises(torch.linalg.LinAlgError):
+        call()
+
+
+@pytest.mark.linalg_solve
+def test_linalg_solve_empty_broadcast_batch():
+    """A zero-sized broadcast batch answers an empty result, on either side."""
+    A = _system((4, 4), (4,), torch.float32)[0]
+    left_B = torch.randn((0, 4, 3), device=flag_gems.device)
+    right_B = torch.randn((0, 3, 4), device=flag_gems.device)
+
+    res = flag_gems.linalg_solve(A, left_B)
+    assert res.shape == (0, 4, 3)
+    res = flag_gems.linalg_solve(A, right_B, left=False)
+    assert res.shape == (0, 3, 4)

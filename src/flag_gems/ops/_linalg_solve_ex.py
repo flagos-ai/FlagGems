@@ -586,11 +586,13 @@ def _linalg_solve_ex(A, B, *, left=True, check_errors=False):
         result = result.squeeze(-1)
 
     # LU, pivots and info describe A alone, so they carry A's batch shape. When
-    # B widened the batch the extra rows are identical copies; drop them.
+    # B widened the batch the extra rows are identical copies; drop them. A
+    # zero-sized broadcast batch leaves nothing to narrow - the index below
+    # would read row 0 of an empty dimension.
     LU = LU.reshape(batch_shape + (n, n))
     pivots = pivots.reshape(batch_shape + (n,))
     info = info.reshape(batch_shape)
-    if batch_shape != a_batch_shape:
+    if batch_shape != a_batch_shape and 0 not in batch_shape:
         index = tuple(
             slice(None) if dim == a_dim else slice(0, a_dim)
             for dim, a_dim in zip(
