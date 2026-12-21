@@ -279,5 +279,6 @@ def test_argmax_ascend_nan_grouped(N, dtype):
     x[2, 5] = -0.0
     x[2, 600] = 0.0
     x[3, :] = _NAN
-    ref_x = utils.to_reference(x)
+    # torch_npu treats +0.0 as greater than -0.0; compare against CPU reference.
+    ref_x = x.cpu()
     utils.gems_assert_equal(flag_gems.argmax(x, dim=1), torch.argmax(ref_x, dim=1))
