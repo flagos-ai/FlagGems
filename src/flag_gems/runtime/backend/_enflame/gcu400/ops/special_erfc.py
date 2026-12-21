@@ -115,6 +115,15 @@ def _erfc_input(x):
 
 def erfc(x):
     logger.debug("GEMS_ENFLAME_GCU400 ERFC")
+    if (
+        isinstance(x, torch.Tensor)
+        and x.requires_grad
+        and torch.is_grad_enabled()
+        and not x.is_complex()
+    ):
+        from .erfc_backward import ErfcFunction
+
+        return ErfcFunction.apply(x)
     inp = _erfc_input(x)
     return _launch(inp, torch.empty_like(inp))
 
