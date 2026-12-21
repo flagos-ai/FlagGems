@@ -34,6 +34,7 @@ class vendors(Enum):
     ARM = 15
     BIREN = 16
     INTELLIFUSION = 17
+    EVAS = 18
 
     @classmethod
     def get_all_vendors(cls) -> dict:
@@ -547,6 +548,7 @@ _VENDOR_TORCH_ATTR = {
     "sunrise": "ptpu",
     "tsingmicro": "txda",
     "biren": "supa",
+    "evas": "lpu",
 }
 
 __all__ = [

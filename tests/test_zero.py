@@ -103,11 +103,11 @@ def test_zero__non_contiguous_view(dtype, view):
 def test_zero_is_functional(strided):
     base = torch.arange(12, device=flag_gems.device)
     inp = base[::2] if strided else base
-    before = base.clone()
+    before = base.cpu().clone()
     result = flag_gems.zero(inp)
     assert result.data_ptr() != inp.data_ptr()
-    utils.gems_assert_close(base, before.cpu(), torch.int64, atol=0)
-    utils.gems_assert_close(result, torch.ops.aten.zero(inp.cpu()), torch.int64, atol=0)
+    utils.gems_assert_equal(base, before)
+    utils.gems_assert_equal(result, torch.ops.aten.zero(inp.cpu()))
 
 
 @pytest.mark.zero_out
