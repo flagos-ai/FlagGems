@@ -21,7 +21,7 @@ import triton.language as tl
 # from flag_gems import runtime
 from flag_gems.utils import libentry
 
-from .conv2d import conv2d_output_size
+from .conv2d import conv2d, conv2d_output_size
 
 logger = logging.getLogger(__name__)
 
@@ -50,182 +50,147 @@ def conv3d_output_size(
 
 
 @libentry()
-# @triton.autotune(
-#     configs=runtime.get_tuned_config("conv3d_forward"),
-#     key=[
-#         "in_n",
-#         "weight_c",
-#         "input_depth",
-#         "input_height",
-#         "input_width",
-#         "out_c",
-#         "out_depth",
-#         "out_height",
-#         "out_width",
-#         "weight_depth",
-#         "weight_height",
-#         "weight_width",
-#         "stride_depth",
-#         "stride_height",
-#         "stride_width",
-#         "padding_depth",
-#         "padding_height",
-#         "padding_width",
-#         "groups",
-#     ],
-# )
 @triton.jit
-def conv3d_forward_kernel(
-    input_pointer,
-    weight_pointer,
-    output_pointer,
-    bias_pointer,
-    in_n,
+def conv3d_depth_slice_kernel(
+    source,
+    destination,
+    total,
     input_depth,
+    out_depth,
     input_height,
     input_width,
+    in_c,
+    source_n_stride,
+    source_c_stride,
+    source_d_stride,
+    source_h_stride,
+    source_w_stride,
+    BLOCK: tl.constexpr,
+    STRIDE_DEPTH: tl.constexpr,
+    PADDING_DEPTH: tl.constexpr,
+    DILATION_DEPTH: tl.constexpr,
+    KERNEL_DEPTH_OFFSET: tl.constexpr,
+):
+    # Gather one kernel-depth slice into the (n * out_depth, in_c, H, W) layout
+    # consumed by conv2d. Addresses are clamped and the load mask equals the
+    # store mask: the XPU Triton backend drops stores for lanes whose preceding
+    # load was masked out, which the previous masked-tile kernel tripped over.
+    offset = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offset < total
+    w = offset % input_width
+    q = offset // input_width
+    h = q % input_height
+    q = q // input_height
+    c = q % in_c
+    q = q // in_c
+    od = q % out_depth
+    n = q // out_depth
+    id_ = od * STRIDE_DEPTH - PADDING_DEPTH + KERNEL_DEPTH_OFFSET * DILATION_DEPTH
+    valid = mask & (id_ >= 0) & (id_ < input_depth)
+    safe_id = tl.where(valid, id_, 0)
+    value = tl.load(
+        source
+        + n * source_n_stride
+        + c * source_c_stride
+        + safe_id * source_d_stride
+        + h * source_h_stride
+        + w * source_w_stride,
+        mask=mask,
+        other=0.0,
+    )
+    value = tl.where(valid, value, 0.0)
+    destination_offset = (
+        ((n * out_depth + od) * in_c + c) * input_height * input_width
+        + h * input_width
+        + w
+    )
+    tl.store(destination + destination_offset, value, mask=mask)
+
+
+@libentry()
+@triton.jit
+def conv3d_weight_slice_kernel(
+    source,
+    destination,
+    total,
+    out_c,
+    in_c_per_group,
+    kernel_height,
+    kernel_width,
+    source_co_stride,
+    source_c_stride,
+    source_h_stride,
+    source_w_stride,
+    source_d_offset,
+    BLOCK: tl.constexpr,
+):
+    # Copy weight[:, :, kernel_depth] into a contiguous
+    # (out_c, in_c_per_group, KH, KW) buffer so conv2d takes its contiguous
+    # fast path (the non-contiguous slice falls back to a kernel that the XPU
+    # compiler rejects with uni_sram for large channel counts).
+    offset = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offset < total
+    kw = offset % kernel_width
+    q = offset // kernel_width
+    kh = q % kernel_height
+    q = q // kernel_height
+    c = q % in_c_per_group
+    co = q // in_c_per_group
+    value = tl.load(
+        source
+        + co * source_co_stride
+        + c * source_c_stride
+        + kh * source_h_stride
+        + kw * source_w_stride
+        + source_d_offset,
+        mask=mask,
+        other=0.0,
+    )
+    tl.store(
+        destination
+        + ((co * in_c_per_group + c) * kernel_height + kh) * kernel_width
+        + kw,
+        value,
+        mask=mask,
+    )
+
+
+@libentry()
+@triton.jit
+def conv3d_accumulate_kernel(
+    accumulator,
+    partial,
+    bias,
+    total,
     out_c,
     out_depth,
     out_height,
     out_width,
-    input_n_stride,
-    input_c_stride,
-    input_depth_stride,
-    input_height_stride,
-    input_width_stride,
-    weight_n_stride,
-    weight_c_stride,
-    weight_depth_stride,
-    weight_height_stride,
-    weight_width_stride,
-    output_n_stride,
-    output_c_stride,
-    output_depth_stride,
-    output_height_stride,
-    output_width_stride,
-    weight_c: tl.constexpr,
-    weight_depth: tl.constexpr,
-    weight_height: tl.constexpr,
-    weight_width: tl.constexpr,
-    stride_depth: tl.constexpr,
-    stride_height: tl.constexpr,
-    stride_width: tl.constexpr,
-    padding_depth: tl.constexpr,
-    padding_height: tl.constexpr,
-    padding_width: tl.constexpr,
-    dilation_depth: tl.constexpr,
-    dilation_height: tl.constexpr,
-    dilation_width: tl.constexpr,
-    groups: tl.constexpr,
-    BLOCK_NI_DO_HO_WO: tl.constexpr,
-    BLOCK_CI: tl.constexpr,
-    BLOCK_CO: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    FIRST: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
-    pid_ni_do_ho_wo = tl.program_id(0)
-    pid_co = tl.program_id(1)
-    pid_group = tl.program_id(2)
-
-    # caculate in_n out_depth out_height out_weight value in kernel
-    ni_do_ho_wo_offset = pid_ni_do_ho_wo * BLOCK_NI_DO_HO_WO + tl.arange(
-        0, BLOCK_NI_DO_HO_WO
-    )
-    ni_do_ho_offset = ni_do_ho_wo_offset // out_width
-    ni_do_offset = ni_do_ho_offset // out_height
-    in_n_point_value = ni_do_offset // out_depth
-    output_depth_point_value = ni_do_offset % out_depth
-    output_height_point_value = ni_do_ho_offset % out_height
-    output_width_point_value = ni_do_ho_wo_offset % out_width
-
-    # Load the input and weight pointers. input and weight are of shape
-    # [in_n, groups, in_c, input_height, input_width] and [groups, out_c, in_c, weight_height, weight_width]
-    out_per_group_c = out_c // groups
-    output_c_offset = pid_co * BLOCK_CO + tl.arange(0, BLOCK_CO)
-    input_pointer += (
-        input_n_stride * in_n_point_value + input_c_stride * pid_group * weight_c
-    )[:, None]
-    weight_pointer += (
-        weight_n_stride * output_c_offset
-        + weight_n_stride * pid_group * out_per_group_c
-    )[None, :]
-
-    accum = tl.zeros((BLOCK_NI_DO_HO_WO, BLOCK_CO), dtype=tl.float32)
-    BLOCK_CI_COUNT = (weight_c + BLOCK_CI - 1) // BLOCK_CI
-    for dhwc in range(weight_depth * weight_height * weight_width * BLOCK_CI_COUNT):
-        c = (dhwc % BLOCK_CI_COUNT) * BLOCK_CI
-        dhw = dhwc // BLOCK_CI_COUNT
-        dh = dhw // weight_width
-        d = dh // weight_height
-        h = dh % weight_height
-        w = dhw % weight_width
-
-        input_c_offset = c + tl.arange(0, BLOCK_CI)
-        input_depth_offset = (
-            d * dilation_depth - padding_depth + stride_depth * output_depth_point_value
-        )
-        input_height_offset = (
-            h * dilation_height
-            - padding_height
-            + stride_height * output_height_point_value
-        )
-        input_width_offset = (
-            w * dilation_width - padding_width + stride_width * output_width_point_value
-        )
-
-        curr_input_pointer = (
-            input_pointer
-            + (input_c_stride * input_c_offset)[None, :]
-            + (input_depth_stride * input_depth_offset)[:, None]
-            + (input_height_stride * input_height_offset)[:, None]
-            + (input_width_stride * input_width_offset)[:, None]
-        )
-        curr_weight_pointer = (
-            weight_pointer
-            + (weight_c_stride * input_c_offset)[:, None]
-            + (weight_depth_stride * d)
-            + (weight_height_stride * h)
-            + (weight_width_stride * w)
-        )
-
-        input_mask = (
-            (in_n_point_value < in_n)[:, None]
-            & (input_c_offset < weight_c)[None, :]
-            & (0 <= input_depth_offset)[:, None]
-            & (input_depth_offset < input_depth)[:, None]
-            & (0 <= input_height_offset)[:, None]
-            & (input_height_offset < input_height)[:, None]
-            & (0 <= input_width_offset)[:, None]
-            & (input_width_offset < input_width)[:, None]
-        )
-        weight_mask = (input_c_offset < weight_c)[:, None] & (
-            output_c_offset < out_per_group_c
-        )[None, :]
-
-        input_block = tl.load(curr_input_pointer, mask=input_mask, other=0.0)
-        weight_block = tl.load(curr_weight_pointer, mask=weight_mask, other=0.0)
-
-        accum += tl.sum(input_block[:, :, None] * weight_block[None, :, :], axis=1)
-    bias_pointer += (pid_group[None] * out_per_group_c)[None, :] + output_c_offset[
-        None, :
-    ]
-    mask_bias = (output_c_offset < out_per_group_c)[None, :]
-    bias = tl.load(bias_pointer, mask=mask_bias, other=0.0).to(tl.float32)
-    accum += bias
-    output_pointer += (
-        (output_n_stride * in_n_point_value)[:, None]
-        + (output_c_stride * (pid_group * out_per_group_c + output_c_offset))[None, :]
-        + (output_depth_stride * output_depth_point_value)[:, None]
-        + (output_height_stride * output_height_point_value)[:, None]
-        + (output_width_stride * output_width_point_value)[:, None]
-    )
-    output_mask = (
-        (in_n_point_value < in_n)[:, None]
-        & (output_c_offset < out_per_group_c)[None, :]
-        & (output_depth_point_value < out_depth)[:, None]
-        & (output_height_point_value < out_height)[:, None]
-        & (output_width_point_value < out_width)[:, None]
-    )
-
-    tl.store(output_pointer, accum, mask=output_mask)
+    # Add one conv2d partial (n * out_depth, out_c, OH, OW) into the
+    # (n, out_c, out_depth, OH, OW) accumulator, with bias on the first slice.
+    offset = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offset < total
+    w = offset % out_width
+    q = offset // out_width
+    h = q % out_height
+    q = q // out_height
+    od = q % out_depth
+    q = q // out_depth
+    oc = q % out_c
+    n = q // out_c
+    plane = out_height * out_width
+    partial_offset = ((n * out_depth + od) * out_c + oc) * plane + h * out_width + w
+    value = tl.load(partial + partial_offset, mask=mask, other=0.0).to(tl.float32)
+    if FIRST:
+        if HAS_BIAS:
+            value += tl.load(bias + oc, mask=mask, other=0.0).to(tl.float32)
+    else:
+        value += tl.load(accumulator + offset, mask=mask, other=0.0).to(tl.float32)
+    tl.store(accumulator + offset, value)
 
 
 # class Conv3d(torch.autograd.Function):
@@ -249,6 +214,9 @@ def conv3d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
         bias is None or weight.shape[0] == bias.shape[0]
     ), "Incompatible weights ({weight.shape}) and bias ({bias.shape}) shape"
 
+    if bias is not None and not bias.is_contiguous():
+        bias = bias.contiguous()
+
     if isinstance(stride, (list, tuple)):
         stride_depth, stride_height, stride_width = stride
     else:
@@ -264,8 +232,32 @@ def conv3d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
     else:
         dilation_depth = dilation_height = dilation_width = dilation
 
-    in_n, _, input_depth, input_height, input_width = input.shape
+    in_n, in_c, input_depth, input_height, input_width = input.shape
     out_c, weight_c, weight_depth, weight_height, weight_width = weight.shape
+    # Negative padding crops the border instead of zero-extending it; the
+    # vendor conv2d rejects negative padding, so crop the input first and
+    # continue with zero padding on the remaining axes.
+    if padding_depth < 0:
+        crop = -padding_depth
+        if 2 * crop >= input_depth:
+            raise RuntimeError("conv3d calculated output size is too small")
+        input = input[:, :, crop : input_depth - crop]
+        input_depth -= 2 * crop
+        padding_depth = 0
+    if padding_height < 0:
+        crop = -padding_height
+        if 2 * crop >= input_height:
+            raise RuntimeError("conv3d calculated output size is too small")
+        input = input[:, :, :, crop : input_height - crop]
+        input_height -= 2 * crop
+        padding_height = 0
+    if padding_width < 0:
+        crop = -padding_width
+        if 2 * crop >= input_width:
+            raise RuntimeError("conv3d calculated output size is too small")
+        input = input[:, :, :, :, crop : input_width - crop]
+        input_width -= 2 * crop
+        padding_width = 0
     out_depth = conv3d_output_size(
         input_depth, weight_depth, stride_depth, padding_depth, dilation_depth
     )
@@ -277,12 +269,25 @@ def conv3d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
         input_width, weight_width, stride_width, padding_width, dilation_width
     )
 
+    if (
+        min(out_depth, out_height, out_width) == 0
+        and min(out_depth, out_height, out_width) < 0
+    ):
+        raise RuntimeError("conv3d calculated output size is too small")
+    if min(out_depth, out_height, out_width) == 0:
+        empty = torch.empty(
+            (in_n, out_c, max(out_depth, 0), max(out_height, 0), max(out_width, 0)),
+            device=input.device,
+            dtype=input.dtype,
+        )
+        return empty
+
     output_dtype = input.dtype
 
-    # For float16 inputs, promote to float32 for computation to prevent overflow
-    # Same issue as conv2d: float16 max value ~65504, 3D convolution with large
-    # channels/kernels easily overflows causing NaN propagation
-    use_fp32_compute = input.dtype == torch.float16
+    # Promote low-precision inputs to float32: FP16 overflows with large
+    # channels/kernels, and BF16 rounding once per kernel-depth slice loses
+    # more than the reference tolerance (measured 0.05 absolute on values ~2).
+    use_fp32_compute = input.dtype in (torch.float16, torch.bfloat16)
     if use_fp32_compute:
         input = input.to(torch.float32)
         weight = weight.to(torch.float32)
@@ -292,65 +297,88 @@ def conv3d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
     else:
         compute_dtype = output_dtype
 
-    output = torch.empty(
+    accumulator = torch.empty(
         (in_n, out_c, out_depth, out_height, out_width),
+        device=input.device,
+        dtype=torch.float32,
+    )
+    # One kernel-depth slice at a time: gather the depth-offset input slice
+    # (unmasked, zero-padded) and run the validated conv2d kernel on the
+    # (n * out_depth, in_c, H, W) planes, then fold the partial result back
+    # into the NCDHW accumulator. The previous tiled kernel read out-of-bound
+    # taps and produced garbage on XPU.
+    slice_tensor = torch.empty(
+        (in_n * out_depth, in_c, input_height, input_width),
         device=input.device,
         dtype=compute_dtype,
     )
-
-    # BLOCK_NI_HO_WO along the in_n, out_height, and out_width dimensions,
-    # BLOCK_CO along the out_c,
-    # one group per cat
-    grid = lambda META: (
-        triton.cdiv(
-            in_n * out_depth * out_height * out_width, META["BLOCK_NI_DO_HO_WO"]
-        ),
-        triton.cdiv(out_c // groups, META["BLOCK_CO"]),
-        groups,
-    )
-
-    if bias is None:
-        bias_pointer = torch.zeros(out_c, device=input.device, dtype=torch.float)
-    else:
-        bias_pointer = bias.to(torch.float)
-
-    conv3d_forward_kernel[grid](
-        input,
-        weight,
-        output,
-        bias_pointer,
-        in_n,
-        input_depth,
-        input_height,
-        input_width,
-        out_c,
-        out_depth,
-        out_height,
-        out_width,
-        *input.stride(),
-        *weight.stride(),
-        *output.stride(),
-        weight_c,
-        weight_depth,
-        weight_height,
-        weight_width,
-        stride_depth,
-        stride_height,
-        stride_width,
-        padding_depth,
-        padding_height,
-        padding_width,
-        dilation_depth,
-        dilation_height,
-        dilation_width,
-        groups=groups,
-        BLOCK_NI_DO_HO_WO=32,
-        BLOCK_CI=32,
-        BLOCK_CO=32,
-    )
+    slice_block = 1024
+    accumulate_block = 1024
+    for kernel_depth in range(weight_depth):
+        conv3d_depth_slice_kernel[(triton.cdiv(slice_tensor.numel(), slice_block),)](
+            input,
+            slice_tensor,
+            slice_tensor.numel(),
+            input_depth,
+            out_depth,
+            input_height,
+            input_width,
+            in_c,
+            *input.stride(),
+            BLOCK=slice_block,
+            STRIDE_DEPTH=stride_depth,
+            PADDING_DEPTH=padding_depth,
+            DILATION_DEPTH=dilation_depth,
+            KERNEL_DEPTH_OFFSET=kernel_depth,
+        )
+        weight_slice = torch.empty(
+            (out_c, weight_c, weight_height, weight_width),
+            device=input.device,
+            dtype=compute_dtype,
+        )
+        weight_slice_block = 1024
+        conv3d_weight_slice_kernel[
+            (triton.cdiv(weight_slice.numel(), weight_slice_block),)
+        ](
+            weight,
+            weight_slice,
+            weight_slice.numel(),
+            out_c,
+            weight_c,
+            weight_height,
+            weight_width,
+            weight.stride(0),
+            weight.stride(1),
+            weight.stride(3),
+            weight.stride(4),
+            kernel_depth * weight.stride(2),
+            BLOCK=weight_slice_block,
+        )
+        partial = conv2d(
+            slice_tensor,
+            weight_slice,
+            None,
+            (stride_height, stride_width),
+            (padding_height, padding_width),
+            (dilation_height, dilation_width),
+            groups,
+        )
+        conv3d_accumulate_kernel[(triton.cdiv(accumulator.numel(), accumulate_block),)](
+            accumulator,
+            partial,
+            bias if bias is not None else accumulator,
+            accumulator.numel(),
+            out_c,
+            out_depth,
+            out_height,
+            out_width,
+            HAS_BIAS=bias is not None,
+            FIRST=kernel_depth == 0,
+            BLOCK=accumulate_block,
+        )
 
     # Convert back to original dtype if we promoted to fp32
-    if use_fp32_compute:
-        output = output.to(output_dtype)
+    if output_dtype != torch.float32:
+        accumulator = accumulator.to(output_dtype)
 
-    return output
+    return accumulator

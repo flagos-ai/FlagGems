@@ -14,6 +14,8 @@
 
 import warnings
 
+import torch
+
 from . import backend, common, error
 from .backend.device_finder import DeviceDetector
 
@@ -110,13 +112,38 @@ class GeneralOpRegistrar:
     def _extra_dispatch_keys(item):
         return tuple(item[3]) if len(item) > 3 else ()
 
+    @staticmethod
+    def _is_generic_autograd_fallthrough(dispatch_spec):
+        # ``(dispatch_key, fallthrough_kernel)`` on an Autograd key replaces
+        # ATen's own backward formula for that operator.
+        return (
+            isinstance(dispatch_spec, tuple)
+            and len(dispatch_spec) == 2
+            and dispatch_spec[1] is torch.library.fallthrough_kernel
+            and str(dispatch_spec[0]).startswith(torch._C.DispatchKey.Autograd.name)
+        )
+
     def _normalized_config(self, item):
         key, fn = item[0], item[1]
-        return (
-            key,
-            self._resolve_live_override(key, fn),
-            self._extra_dispatch_keys(item),
-        )
+        resolved = self._resolve_live_override(key, fn)
+        extra = self._extra_dispatch_keys(item)
+        # An Autograd fallthrough belongs to the implementation that declared
+        # it (an ``autograd.Function`` wrapper builds the node itself). When a
+        # backend override replaces that implementation with a forward-only
+        # one, the formula is gone and the call returns a tensor with no
+        # ``grad_fn`` -- gradients silently disappear. Drop the fallthrough and
+        # let ATen own the backward for the override.
+        if (
+            getattr(fn, "attaches_autograd", False)
+            and not getattr(resolved, "attaches_autograd", False)
+            and resolved is not fn
+        ):
+            extra = tuple(
+                spec
+                for spec in extra
+                if not self._is_generic_autograd_fallthrough(spec)
+            )
+        return (key, resolved, extra)
 
     def _resolve_live_override(self, key, fn):
         # Config entries capture a function reference at import time. If that
