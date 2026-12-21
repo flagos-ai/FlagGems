@@ -2617,7 +2617,11 @@ _FULL_CONFIG = (
         "pixel_unshuffle",
         pixel_unshuffle,
         None,
-        (f"Autograd{backend_info.dispatch_key}",),
+        (
+            (AUTOGRAD_BACKEND_DISPATCH_KEY,)
+            if pixel_unshuffle is _ops.pixel_unshuffle
+            else ()
+        ),
     ),
     ("pixel_unshuffle.out", pixel_unshuffle_out),
     ("poisson", poisson, None, (f"Autograd{backend_info.dispatch_key}",)),

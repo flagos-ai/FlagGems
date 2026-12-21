@@ -45,7 +45,7 @@ class Case:
         args = list(args)
         if self.inplace:
             args[0] = args[0].clone()
-        fn = getattr(flag_gems, self.candidate) if candidate else self.reference
+        fn = getattr(flag_gems.ops, self.candidate) if candidate else self.reference
         result = fn(*args, **kwargs)
         return result[0] if self.select else result
 
@@ -272,6 +272,9 @@ def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False)
             actual = case.call(not dispatch, *inputs, **case.kwargs)
             if dispatch:
                 assert actual.grad_fn is not None
+            if dispatch and getattr(flag_gems, case.candidate) is getattr(
+                flag_gems.ops, case.candidate
+            ):
                 actual_node = type(actual.grad_fn).__name__
                 expected_node = type(expected.grad_fn).__name__
                 assert not actual_node.endswith("Backward0")
@@ -294,7 +297,11 @@ def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False)
             with recorder if record else torch.no_grad():
                 actual = case.call(not dispatch, *inputs, **case.kwargs)
             assert_tree(actual, expected, case.reduction_size)
-        if record:
+        if record and (
+            not dispatch
+            or getattr(flag_gems, case.candidate)
+            is getattr(flag_gems.ops, case.candidate)
+        ):
             assert FORBIDDEN.isdisjoint(recorder.names), recorder.names
 
 
@@ -407,7 +414,7 @@ def test_pixel_unshuffle_factor_layout_keyword_and_vjp(factor, strided):
         x = x.transpose(0, 1)
     x.requires_grad_(True)
     ref = utils.to_reference(x.detach().clone()).requires_grad_(True)
-    actual = flag_gems.pixel_unshuffle(x, factor, layout=None)
+    actual = flag_gems.ops.pixel_unshuffle(x, factor, layout=None)
     expected = torch.pixel_unshuffle(ref, factor)
     grad = torch.randn_like(actual)
     utils.gems_assert_equal(actual, expected)
@@ -430,3 +437,18 @@ def test_pixel_unshuffle_out_keeps_validation(factor):
     bad = torch.empty((1,), dtype=x.dtype, device=x.device)
     with pytest.raises((AssertionError, RuntimeError)):
         flag_gems.pixel_unshuffle_out(x, factor, bad)
+
+
+@pytest.mark.pixel_unshuffle
+@pytest.mark.pixel_unshuffle_backward
+def test_pixel_unshuffle_input_mutation():
+    base = torch.tensor(
+        [-1.0, 2.0, -3.0, 4.0], device=flag_gems.device, requires_grad=True
+    )
+    x = base.clone()
+    with torch.library._scoped_library("aten", "IMPL") as lib:
+        flag_gems.only_enable(lib=lib, include=["pixel_unshuffle"])
+        y = torch.nn.functional.pixel_unshuffle(x.view(1, 1, 2, 2), 2)
+        x.relu_()
+        grad = torch.autograd.grad(y.sum(), base)[0]
+    utils.gems_assert_equal(grad, utils.to_reference(torch.ones_like(base)))

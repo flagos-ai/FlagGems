@@ -315,12 +315,10 @@ class PixelUnshuffle(torch.autograd.Function):
     @staticmethod
     def forward(ctx, input, factor):
         ctx.factor = factor
-        ctx.save_for_backward(input)
         ctx.pixel_plan = make_pixel_plan(input, factor, True)
         out = torch.empty(_shape(input, factor), dtype=input.dtype, device=input.device)
         return launch(input, out, input.shape, factor)
 
     @staticmethod
     def backward(ctx, grad):
-        (_,) = ctx.saved_tensors
         return (ctx.pixel_plan(grad), None)
