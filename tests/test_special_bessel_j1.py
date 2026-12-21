@@ -27,7 +27,16 @@ def test_special_bessel_j1(shape, dtype):
 
 # ATen promotes int8/uint8 inputs to float32 (wrapped-number semantics) and
 # returns float32, so the reference runs through the native int path directly.
+# Ascend's aclnn special ops reject int8 input, so the reference call below
+# would raise there (see tools/ascend-daily-op-blacklist.txt).
+_SKIP_ON_ASCEND = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="aclnn special ops don't accept int8 input on Ascend",
+)
+
+
 @pytest.mark.special_bessel_j1
+@_SKIP_ON_ASCEND
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
 def test_special_bessel_j1_small_int(shape, dtype):

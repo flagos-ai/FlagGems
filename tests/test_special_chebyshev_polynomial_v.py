@@ -47,7 +47,16 @@ def test_special_chebyshev_polynomial_v(shape, dtype):
 # returns float32, so the reference runs through the native int path directly.
 # The kernel's domain is [-0.99, 0.99]; the int grid there is {0, 1} (x=-1 is
 # rejected by the same clamp the fp32 test uses).
+# Ascend's aclnn special ops reject int8 input, so the reference call below
+# would raise there (see tools/ascend-daily-op-blacklist.txt).
+_SKIP_ON_ASCEND = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="aclnn special ops don't accept int8 input on Ascend",
+)
+
+
 @pytest.mark.special_chebyshev_polynomial_v
+@_SKIP_ON_ASCEND
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
 def test_special_chebyshev_polynomial_v_small_int(shape, dtype):

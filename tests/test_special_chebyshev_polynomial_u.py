@@ -25,7 +25,16 @@ def test_special_chebyshev_polynomial_u(shape, dtype, n):
 # ATen promotes int8/uint8 inputs to float32 (wrapped-number semantics) and
 # returns float32, so the reference runs through the native int path directly.
 # x is clamped to [-1, 1] (the polynomial domain); the int grid there is {-1, 0, 1}.
+# Ascend's aclnn special ops reject int8 input, so the reference call below
+# would raise there (see tools/ascend-daily-op-blacklist.txt).
+_SKIP_ON_ASCEND = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="aclnn special ops don't accept int8 input on Ascend",
+)
+
+
 @pytest.mark.special_chebyshev_polynomial_u
+@_SKIP_ON_ASCEND
 @pytest.mark.parametrize("shape", utils.SPECIAL_SHAPES)
 @pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
 @pytest.mark.parametrize("n", [0, 1, 2, 3, 4, 5])
