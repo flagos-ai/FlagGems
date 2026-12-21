@@ -722,6 +722,9 @@ def _launch_col2im(col, out_shape, col_hw, k_hw, stride, padding, dilation, bias
             mode = 2
             bw = _tile_pow2(OW, 16, 64)
             bh = _tile_pow2(OH, 8, 64 if (es == 2 and bw <= 64) else 32)
+            if not (OH % bh == 0 and OW % bw == 0):
+                bw = min(bw, 16)
+                bh = min(bh, 16 if es == 2 else 8)
         elif OH == 1 and SW == 2:
             mode, bh, bw = 3, 1, _tile_pow2(OW, 16, 256 if es == 2 else 128)
         else:
