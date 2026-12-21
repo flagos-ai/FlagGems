@@ -135,6 +135,8 @@ def test_public_max_unpool_backward(ndim):
     pool = getattr(torch.nn.functional, f"max_pool{ndim}d")
     unpool = getattr(torch.nn.functional, f"max_unpool{ndim}d")
     ref_pooled, ref_indices = pool(utils.to_reference(x), 2, return_indices=True)
+    if ref_indices.dtype not in (torch.int32, torch.int64):
+        ref_indices = ref_indices.to(torch.int64)
     ref_pooled.requires_grad_()
     output = unpool(ref_pooled, ref_indices, 2)
     indices = ref_indices.to(x.device)
