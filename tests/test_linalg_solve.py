@@ -83,6 +83,13 @@ LINALG_SOLVE_OTHER_FORM_DTYPES = [
     pytest.param(torch.complex64, marks=utils._SKIP_COMPLEX, id="complex64"),
 ]
 
+# A backend that replaces ``linalg_solve`` with an implementation of its own keeps
+# that implementation: these tests are about the generic entry.
+_generic_entry = pytest.mark.skipif(
+    "runtime.backend" in flag_gems.linalg_solve.__module__,
+    reason="this backend replaces linalg_solve with its own implementation",
+)
+
 
 def _random(shape, dtype):
     real = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
@@ -100,6 +107,7 @@ def _system(shape_a, shape_b, dtype):
     return a @ a.mH + n * eye, _random(shape_b, dtype)
 
 
+@_generic_entry
 @pytest.mark.linalg_solve
 @pytest.mark.parametrize("dtype", LINALG_SOLVE_OTHER_FORM_DTYPES)
 @pytest.mark.parametrize(
@@ -117,6 +125,7 @@ def test_linalg_solve_vector(shape_a, shape_b, dtype):
     utils.gems_assert_close(res_out, ref_out, dtype)
 
 
+@_generic_entry
 @pytest.mark.linalg_solve
 @pytest.mark.parametrize("dtype", LINALG_SOLVE_OTHER_FORM_DTYPES)
 @pytest.mark.parametrize("shape_a, shape_b", [((8, 8), (3, 8)), ((3, 8, 8), (3, 3, 8))])
