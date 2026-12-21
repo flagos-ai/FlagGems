@@ -230,7 +230,7 @@ def fft_c2r_backward(grad_output, dim, normalization):
         axis replaced by ``N // 2 + 1``; equals ATen
         ``fft_c2r_backward(grad_output, [dim], normalization)``.
     """
-    logger.debug("GEMS_ENFLAME FFT_C2R_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 FFT_C2R_BACKWARD")
     x = grad_output
     if not isinstance(x, torch.Tensor):
         x = torch.as_tensor(x)
