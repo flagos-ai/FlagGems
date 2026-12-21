@@ -788,10 +788,12 @@ def mha_fwd(
                     num_warps=4,
                     num_stages=1,
                     MATCH_BF16_ROUNDING=True,
-                    exp2_table=exp2_corrections(q_device)
-                    if block_n == 32
-                    and os.environ.get("FLAGGEMS_HYGON_FULL_FLASH_SM90") == "1"
-                    else None,
+                    exp2_table=(
+                        exp2_corrections(q_device)
+                        if block_n == 32
+                        and os.environ.get("FLAGGEMS_HYGON_FULL_FLASH_SM90") == "1"
+                        else None
+                    ),
                     enable_fp_fusion=False,
                 )
             num_sms = torch_device_fn.get_device_properties(
