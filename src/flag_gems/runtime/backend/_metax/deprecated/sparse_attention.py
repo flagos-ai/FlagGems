@@ -450,7 +450,10 @@ def _supports_c550_flagtree_pipeline(device):
     return (
         target.backend == "maca"
         and "C550" in torch.cuda.get_device_name(device)
-        and hasattr(make_backend(target).parse_options({"pipeline": "flagtree"}), "pipeline_merge_loads")
+        and hasattr(
+            make_backend(target).parse_options({"pipeline": "flagtree"}),
+            "pipeline_merge_loads",
+        )
     )
 
 
@@ -462,11 +465,12 @@ def _v_chunked_launch_config(q, kv_len, topk):
         and (kv_len, topk) in _V_CHUNKED_C550_INPUTS.get(batch, ())
         and _supports_c550_flagtree_pipeline(q.device)
     ):
-        warps = 4 if (batch == 64 and topk != 136) or (batch == 16 and topk == 386) else 2
+        # Measured on the C550 flagtree path: one launch config for all 12
+        # decode shapes (geomean 2.09x over the previous per-shape configs).
         return dict(
-            BLOCK=16 if batch == 32 else 32,
-            num_warps=warps,
-            num_stages=1,
+            BLOCK=16,
+            num_warps=4,
+            num_stages=3,
             pipeline="flagtree",
         )
     return dict(BLOCK=32, num_warps=4)
