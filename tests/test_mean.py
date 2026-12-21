@@ -387,7 +387,7 @@ def test_mean_backward_cpu_keeps_native_path(dim):
     "dtype, out_dtype", [(torch.complex64, None), (torch.float32, torch.complex64)]
 )
 def test_mean_backward_rejects_complex(dim, dtype, out_dtype):
-    inp = torch.ones((2, 3), dtype=dtype, device=flag_gems.device, requires_grad=True)
+    inp = torch.ones((2, 3), dtype=dtype).to(flag_gems.device).requires_grad_(True)
     with pytest.raises(NotImplementedError, match="complex"):
         if dim is None:
             flag_gems.mean(inp, dtype=out_dtype)
