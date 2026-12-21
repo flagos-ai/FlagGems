@@ -282,6 +282,53 @@ def test_cached_numeric_backward_uses_new_gradients(name, dtype):
         compare(actual, expected, dtype, reduction)
 
 
+def _offset_storage_by_one(tensor):
+    storage = torch.empty(tensor.numel() + 1, dtype=tensor.dtype, device=tensor.device)
+    offset = storage[1:].view(tensor.shape)
+    offset.copy_(tensor)
+    assert offset.storage_offset() == 1
+    assert offset.stride() == tensor.stride()
+    assert offset.data_ptr() % 16 != 0
+    return offset
+
+
+@pytest.mark.bmm_backward
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("unaligned", ["a", "b", "grad"])
+def test_backward_recompiles_for_unaligned_storage_offset(dtype, unaligned):
+    shape = (2, 17, 31, 23)
+    # Warm the launch cache with aligned tensors and the same shapes/strides.
+    out, ref, inputs, refs, reduction = build("bmm", dtype, shape)
+    warm_grad = torch.randn_like(out)
+    compare(
+        torch.autograd.grad(out, inputs, warm_grad),
+        torch.autograd.grad(ref, refs, reference_grad(warm_grad)),
+        dtype,
+        reduction,
+    )
+
+    batch, m, k, n = shape
+    a_data = torch.randn((batch, m, k), device=flag_gems.device, dtype=dtype)
+    b_data = torch.randn((batch, k, n), device=flag_gems.device, dtype=dtype)
+    if unaligned == "a":
+        a_data = _offset_storage_by_one(a_data)
+    elif unaligned == "b":
+        b_data = _offset_storage_by_one(b_data)
+    inputs = [a_data.requires_grad_(), b_data.requires_grad_()]
+    refs = [reference_leaf(x) for x in inputs]
+    out = flag_gems.bmm(*inputs)
+    ref = torch.bmm(*refs)
+    grad = torch.randn((batch, m, n), device=flag_gems.device, dtype=dtype)
+    if unaligned == "grad":
+        grad = _offset_storage_by_one(grad)
+    compare(
+        torch.autograd.grad(out, inputs, grad),
+        torch.autograd.grad(ref, refs, reference_grad(grad)),
+        dtype,
+        reduction,
+    )
+
+
 @pytest.mark.parametrize("name", MATRICES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize(

@@ -280,53 +280,73 @@ def _fused_matrix_grad(A, B, grad, need_a, need_b):
         (_triton.cdiv(m, tile) * _triton.cdiv(k, tile) if want_a else 0)
         + (_triton.cdiv(k, tile) * _triton.cdiv(n, tile) if want_b else 0)
     )
-    key = (A.dtype, A.device.index, meta, flags, tile, num_warps, num_stages)
+    aligned = (
+        A.data_ptr() % 16 == 0,
+        B.data_ptr() % 16 == 0,
+        grad.data_ptr() % 16 == 0,
+    )
+    key = (
+        A.dtype,
+        A.device.index,
+        meta,
+        flags,
+        tile,
+        num_warps,
+        num_stages,
+        aligned,
+    )
     launch = _FUSED_GRAD_LAUNCHERS.get(key)
-    if launch is None:
-        shape_a = (batch, m, k)
-        shape_b = (batch, k, n)
-        ga_t = torch.empty(shape_a, dtype=A.dtype, device=A.device)
-        gb_t = torch.empty(shape_b, dtype=B.dtype, device=B.device)
-        kernel = _matrix_gradients_kernel[(grid,)](
-            A,
-            B,
-            grad,
-            ga_t,
-            gb_t,
-            None,
-            meta,
-            1.0,
-            1.0,
-            want_a,
-            want_b,
-            False,
-            tile,
-            tile,
-            32,
-            num_warps=num_warps,
-            num_stages=num_stages,
-        )
-        launch = _bind_matrix_launch(
-            kernel,
-            grid,
-            meta,
-            1.0,
-            1.0,
-            flags,
-            tile,
-            A.dtype,
-            A.device,
-            (shape_a, shape_b, None),
-            None,
-        )
-        if len(_FUSED_GRAD_LAUNCHERS) >= 256:
-            _FUSED_GRAD_LAUNCHERS.pop(next(iter(_FUSED_GRAD_LAUNCHERS)))
-        _FUSED_GRAD_LAUNCHERS[key] = launch
-    res_a, res_b, _ = launch(A, B, grad)
+    if launch is not None:
+        res_a, res_b, _ = launch(A, B, grad)
+        if want_a:
+            ga = res_a
+        if want_b:
+            gb = res_b
+        return ga, gb
+
+    shape_a = (batch, m, k)
+    shape_b = (batch, k, n)
+    ga_t = torch.empty(shape_a, dtype=A.dtype, device=A.device)
+    gb_t = torch.empty(shape_b, dtype=B.dtype, device=B.device)
+    kernel = _matrix_gradients_kernel[(grid,)](
+        A,
+        B,
+        grad,
+        ga_t,
+        gb_t,
+        None,
+        meta,
+        1.0,
+        1.0,
+        want_a,
+        want_b,
+        False,
+        tile,
+        tile,
+        32,
+        num_warps=num_warps,
+        num_stages=num_stages,
+    )
+    launch = _bind_matrix_launch(
+        kernel,
+        grid,
+        meta,
+        1.0,
+        1.0,
+        flags,
+        tile,
+        A.dtype,
+        A.device,
+        (shape_a, shape_b, None),
+        None,
+    )
+    if len(_FUSED_GRAD_LAUNCHERS) >= 256:
+        _FUSED_GRAD_LAUNCHERS.pop(next(iter(_FUSED_GRAD_LAUNCHERS)))
+    _FUSED_GRAD_LAUNCHERS[key] = launch
     if want_a:
-        ga = res_a
+        ga = ga_t
     if want_b:
-        gb = res_b
+        gb = gb_t
     return ga, gb
 
 
