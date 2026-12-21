@@ -662,7 +662,10 @@ class _LinalgSvdBackward(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, A, full_matrices, compute_uv, driver):
-        factors = _triton_linalg_svd(A, full_matrices, compute_uv)
+        # The backward needs the vectors: the values-only path of the kernels
+        # leaves U and V allocated but unwritten, so compute them whatever the
+        # caller asked for and hand it empty factors back.
+        factors = _triton_linalg_svd(A, full_matrices, True)
         if factors is None:
             # The Triton kernels do not reach this matrix: the caller takes the
             # native factorization, with the gradient of its own autograd node.
