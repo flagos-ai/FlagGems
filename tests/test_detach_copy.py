@@ -35,6 +35,9 @@ _HAS_COMPLEX = utils.complex_is_supported and flag_gems.vendor_name != "kunlunxi
 # Select every overload and contract case with the operator marker.
 pytestmark = pytest.mark.detach_copy
 
+# Select every overload and contract case with the operator marker.
+pytestmark = pytest.mark.detach_copy
+
 
 def _gen_input(shape, dtype):
     # Complex dtypes must be generated explicitly: without this branch they
@@ -260,7 +263,7 @@ if _HAS_COMPLEX:
     def test_accuracy_detach_copy_neg_view_complex():
         # The negative bit also rides on complex views; combined neg+conj views
         # resolve to -conj(x), which must not be confused with raw storage.
-        inp = torch.randn(3, 4, dtype=torch.complex64, device=flag_gems.device)
+        inp = utils.randn(3, 4, dtype=torch.complex64, device=flag_gems.device)
         neg_conj = torch._neg_view(inp).conj()
         assert neg_conj.is_neg() and neg_conj.is_conj()
         ref_out = torch.ops.aten.detach_copy(utils.to_reference(neg_conj))

@@ -624,7 +624,7 @@ def grid_sampler_3d_backward(
         (grad_input, grad_grid)
     """
     logger.debug(
-        "grid_sampler_3d_backward: mode=%d pad=%d align=%s",
+        "GEMS_ENFLAME_GCU400 GRID_SAMPLER_3D_BACKWARD: mode=%d pad=%d align=%s",
         interpolation_mode,
         padding_mode,
         align_corners,

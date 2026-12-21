@@ -24,8 +24,9 @@ from . import base, consts
 
 class SparseCooValidationBenchmark(base.Benchmark):
     def set_shapes(self, shape_file_path=None):
-        # Empty, small, tile-boundary, and large coordinate arrays.
-        self.shapes = [(0,), (16,), (1025,), (65536,)]
+        # --kernel-check profiles only the first input per dtype. An empty
+        # coordinate array returns before the native validation kernel runs.
+        self.shapes = [(16,), (0,), (1025,), (65536,)]
 
     def get_input_iter(self, dtype):
         for (nnz,) in self.shapes:

@@ -54,7 +54,17 @@ from flag_gems.utils.codegen_config_utils import CodeGenConfig, get_codegen_conf
 
 logger = logging.getLogger(__name__)
 
-_BASE = get_codegen_config()
+_BASE_CONFIG = get_codegen_config()
+
+# Zero-stride broadcast operands abort make_block_ptr on GCU400, so the
+# fallback path uses the masked-pointer configuration.
+_BASE = CodeGenConfig(
+    max_tile_size=_BASE_CONFIG.max_tile_size,
+    max_grid_size=_BASE_CONFIG.max_grid_size,
+    max_num_warps_per_cta=_BASE_CONFIG.max_num_warps_per_cta,
+    prefer_block_pointer=False,
+    prefer_1d_tile=_BASE_CONFIG.prefer_1d_tile,
+)
 
 # Above this many elements the wide-tile tiers win (2**24 shapes prefer the
 # small tiers, 2**30 shapes the wide ones; the boundary sits in the untested
@@ -66,9 +76,9 @@ def _lxor_config(max_tile_size, grid_x):
     return CodeGenConfig(
         max_tile_size=max_tile_size,
         max_grid_size=(grid_x, 1, 1),
-        max_num_warps_per_cta=_BASE.max_num_warps_per_cta,
-        prefer_block_pointer=_BASE.prefer_block_pointer,
-        prefer_1d_tile=_BASE.prefer_1d_tile,
+        max_num_warps_per_cta=_BASE_CONFIG.max_num_warps_per_cta,
+        prefer_block_pointer=_BASE_CONFIG.prefer_block_pointer,
+        prefer_1d_tile=_BASE_CONFIG.prefer_1d_tile,
     )
 
 
@@ -140,7 +150,10 @@ _BIG_TIERS = {
 
 
 def logical_xor_(A, B):
-    logger.debug("GEMS_ENFLAME LOGICAL_XOR_")
+    logger.debug("GEMS_ENFLAME_GCU400 LOGICAL_XOR_")
+    if A.shape != B.shape:
+        logical_xor_func_default(A, B, out0=A)
+        return A
     if A.numel() >= _BIG_SHAPE_MIN:
         fn = _BIG_TIERS.get(A.dtype, logical_xor_func_default)
     else:

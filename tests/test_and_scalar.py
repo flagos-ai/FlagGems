@@ -89,11 +89,6 @@ VALUE_RANGES = [
     ("dtype_min",),
 ]
 
-pytestmark = pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="enflame GCU runtime aborts (core dumped) when running this op",
-)
-
 
 @pytest.mark.and_scalar
 @pytest.mark.parametrize("scalar", BOOL_SCALARS)

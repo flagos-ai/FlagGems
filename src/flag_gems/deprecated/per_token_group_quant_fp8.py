@@ -19,10 +19,17 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.device_info import get_device_capability
 
-if torch_device_fn.is_available() and get_device_capability() >= (9, 0):
+# The capability gate is NVIDIA-centric; the Iluvatar Triton backend supports
+# fp8 casts in kernels even at sm71 (verified bit-exact against the reference),
+# so keep the real fp8 dtype there instead of the float32 fallback (whose
+# absmax/float32_max scale is subnormal and flushes to zero on that device).
+if torch_device_fn.is_available() and (
+    get_device_capability() >= (9, 0) or runtime.device.vendor_name == "iluvatar"
+):
     SUPPORTED_FP8_DTYPE = torch.float8_e4m3fn
 else:
     SUPPORTED_FP8_DTYPE = torch.float32
@@ -60,10 +67,14 @@ def _per_token_group_quant_fp8(
 
     y = tl.load(y_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     _absmax = tl.maximum(tl.max(tl.abs(y)), eps)
-    y_s = _absmax / fp8_max
+    y_s = _absmax * (1.0 / fp8_max)
 
     if scale_ue8m0:
-        y_s = tl.exp2(tl.ceil(tl.log2(tl.maximum(tl.abs(y_s), 1e-10))))
+        # Exact power of two: the device's log2/exp2 pair is approximate and
+        # returns 2**k * (1 - eps), which flips fp8 levels near boundaries.
+        _exp = tl.ceil(tl.log2(tl.maximum(tl.abs(y_s), 1e-10)))
+        _exp = tl.minimum(tl.maximum(_exp, -126.0), 127.0)
+        y_s = ((_exp.to(tl.int32) + 127) << 23).to(tl.float32, bitcast=True)
 
     y_q = tl.clamp(y / y_s, fp8_min, fp8_max).to(y_q_ptr.dtype.element_ty)
 
@@ -101,10 +112,14 @@ def _per_token_group_quant_fp8_colmajor(
 
     y = tl.load(y_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     _absmax = tl.maximum(tl.max(tl.abs(y)), eps)
-    y_s = _absmax / fp8_max
+    y_s = _absmax * (1.0 / fp8_max)
 
     if scale_ue8m0:
-        y_s = tl.exp2(tl.ceil(tl.log2(tl.maximum(tl.abs(y_s), 1e-10))))
+        # Exact power of two: the device's log2/exp2 pair is approximate and
+        # returns 2**k * (1 - eps), which flips fp8 levels near boundaries.
+        _exp = tl.ceil(tl.log2(tl.maximum(tl.abs(y_s), 1e-10)))
+        _exp = tl.minimum(tl.maximum(_exp, -126.0), 127.0)
+        y_s = ((_exp.to(tl.int32) + 127) << 23).to(tl.float32, bitcast=True)
 
     y_q = tl.clamp(y / y_s, fp8_min, fp8_max).to(y_q_ptr.dtype.element_ty)
 
@@ -149,10 +164,14 @@ def _per_token_group_quant_fp8_vec(
 
     y = tl.load(y_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
     _absmax = tl.maximum(tl.max(tl.abs(y), axis=1), eps)
-    y_s = _absmax / fp8_max
+    y_s = _absmax * (1.0 / fp8_max)
 
     if scale_ue8m0:
-        y_s = tl.exp2(tl.ceil(tl.log2(tl.maximum(tl.abs(y_s), 1e-10))))
+        # Exact power of two: the device's log2/exp2 pair is approximate and
+        # returns 2**k * (1 - eps), which flips fp8 levels near boundaries.
+        _exp = tl.ceil(tl.log2(tl.maximum(tl.abs(y_s), 1e-10)))
+        _exp = tl.minimum(tl.maximum(_exp, -126.0), 127.0)
+        y_s = ((_exp.to(tl.int32) + 127) << 23).to(tl.float32, bitcast=True)
 
     y_q = tl.clamp(y / y_s[:, None], fp8_min, fp8_max).to(y_q_ptr.dtype.element_ty)
     output_offsets = (
@@ -201,10 +220,14 @@ def _per_token_group_quant_fp8_colmajor_vec(
 
     y = tl.load(y_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
     _absmax = tl.maximum(tl.max(tl.abs(y), axis=1), eps)
-    y_s = _absmax / fp8_max
+    y_s = _absmax * (1.0 / fp8_max)
 
     if scale_ue8m0:
-        y_s = tl.exp2(tl.ceil(tl.log2(tl.maximum(tl.abs(y_s), 1e-10))))
+        # Exact power of two: the device's log2/exp2 pair is approximate and
+        # returns 2**k * (1 - eps), which flips fp8 levels near boundaries.
+        _exp = tl.ceil(tl.log2(tl.maximum(tl.abs(y_s), 1e-10)))
+        _exp = tl.minimum(tl.maximum(_exp, -126.0), 127.0)
+        y_s = ((_exp.to(tl.int32) + 127) << 23).to(tl.float32, bitcast=True)
 
     y_q = tl.clamp(y / y_s[:, None], fp8_min, fp8_max).to(y_q_ptr.dtype.element_ty)
     output_offsets = (
@@ -297,7 +320,11 @@ def per_token_group_quant_fp8(
                 num_warps=num_warps,
                 num_stages=1,
             )
-    elif groups_per_program > 1:
+    elif groups_per_program > 1 or runtime.device.vendor_name == "metax":
+        # MACA's scalar full-vector reduction in the 1-D kernel returns the
+        # wrong absmax for BLOCK >= 512 (the subnormal fp32 scale saturates
+        # the output); the 2-D axis-1 reduction stays correct even for
+        # NGROUPS == 1.
         kernel = _per_token_group_quant_fp8_vec
         kernel[grid](
             x,
