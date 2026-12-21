@@ -19,8 +19,11 @@ def _phase(angle):
 
 @triton.jit
 def _angle(index, denominator: tl.constexpr, sign: tl.constexpr, dtype: tl.constexpr):
-    pi = tl.full((), 0x400921FB54442D18, tl.int64).to(tl.float64, bitcast=True)
-    return index.to(dtype) * (pi.to(dtype) * sign / denominator)
+    if dtype == tl.float64:
+        pi = tl.full((), 0x400921FB54442D18, tl.int64).to(tl.float64, bitcast=True)
+    else:
+        pi = tl.full((), 3.141592653589793, tl.float32)
+    return index.to(dtype) * (pi * sign / denominator)
 
 
 @triton.jit
