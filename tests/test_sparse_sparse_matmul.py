@@ -184,7 +184,7 @@ def test_sparse_sparse_matmul_structure_and_zeros(dtype):
     ).coalesce()
 
     res = flag_gems._sparse_sparse_matmul(a, b)
-    if flag_gems.vendor_name == "kunlunxin" and dtype in _LOW_PREC_DTYPES:
+    if flag_gems.vendor_name in ("kunlunxin", "ascend") and dtype in _LOW_PREC_DTYPES:
         # aten has no Half/BFloat16 kernel for this operator on any backend
         # (the CPU kernel is float/double only), and the XPU backend has no
         # aten kernel at all, so the handcrafted operands' contract is checked
@@ -192,7 +192,7 @@ def test_sparse_sparse_matmul_structure_and_zeros(dtype):
         # zero must be preserved.
         exp_idx = torch.tensor([[0], [2]], dtype=torch.int64)
         exp_val = torch.tensor([0.0], dtype=dtype)
-    elif flag_gems.vendor_name == "kunlunxin":
+    elif flag_gems.vendor_name in ("kunlunxin", "ascend"):
         # The XPU backend has no aten::_sparse_sparse_matmul kernel (the CUDA
         # path needs cuSPARSE), so run the reference kernel on CPU, where the
         # same COO contract (structural zeros included) is implemented.
