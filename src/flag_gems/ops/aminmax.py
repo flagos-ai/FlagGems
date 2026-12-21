@@ -25,6 +25,7 @@ from flag_gems.ops.contiguous import contiguous
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.codegen_config_utils import get_codegen_config
 from flag_gems.utils.limits import get_dtype_max, get_dtype_min
 
 logger = logging.getLogger(__name__)
@@ -59,17 +60,128 @@ def _reduce_max_with_nan(x):
 
 
 @triton.jit
-def _logical_offset(linear, shapes: tl.constexpr, strides: tl.constexpr):
-    offset = linear * 0
-    for axis in tl.static_range(len(shapes) - 1, -1, -1):
-        coordinate = linear % shapes.value[axis]
-        linear = linear // shapes.value[axis]
-        offset += coordinate * strides.value[axis]
+def _runtime_offset(linear, metadata, rank, STEP: tl.constexpr, SLOT: tl.constexpr):
+    offset = tl.full(linear.shape, 0, tl.int64)
+    for axis in range(rank - 1, -1, -1):
+        size = tl.load(metadata + axis * STEP).to(linear.dtype)
+        stride = tl.load(metadata + axis * STEP + SLOT)
+        offset += (linear % size).to(tl.int64) * stride
+        linear = linear // size
     return offset
 
 
-@libentry()
 @triton.jit
+def _apply_signs(lower, upper, flags):
+    return tl.where((flags & 1) != 0, -lower, lower), tl.where(
+        (flags & 2) != 0, -upper, upper
+    )
+
+
+@triton.jit
+def _dense_matches(
+    inp,
+    base,
+    start,
+    N,
+    inner,
+    valid,
+    lo,
+    hi,
+    BLOCK_N: tl.constexpr,
+    BLOCK_I: tl.constexpr,
+):
+    r = start + tl.arange(0, BLOCK_N)
+    # Keep contiguous rows in the last lane to avoid padding every
+    # scalar in a [BLOCK_N, 1] buffer to the DMA alignment.
+    if BLOCK_I == 1:
+        offsets = base[:, None] + r[None, :]
+        mask = (r[None, :] < N) & valid[:, None]
+        x = tl.load(inp + offsets, mask, other=0)
+        return offsets, mask, mask & (x == lo[:, None]), mask & (x == hi[:, None])
+    else:
+        offsets = base[None, :] + (r * inner)[:, None]
+        mask = (r[:, None] < N) & valid[None, :]
+        x = tl.load(inp + offsets, mask, other=0)
+        return offsets, mask, mask & (x == lo[None, :]), mask & (x == hi[None, :])
+
+
+@triton.jit
+def _round_scalar(share, DTYPE: tl.constexpr):
+    # Ascend can elide a scalar cast followed by immediate widening.
+    # Round the magnitude to nearest even, preserving the original sign.
+    bits = share.to(tl.int32, bitcast=True)
+    mag = bits & 0x7FFFFFFF
+    if DTYPE == tl.bfloat16:
+        rounded = (mag + 0x7FFF + ((mag >> 16) & 1)) & -65536
+    else:
+        normal = (mag + 0xFFF + ((mag >> 13) & 1)) & -8192
+        normal = tl.where(normal >= 0x47800000, 0x7F800000, normal)
+        # All half subnormals are integer multiples of 2**-24.
+        tiny = mag < 0x38800000
+        units = tl.where(tiny, tl.abs(share), 0.0) * 16777216.0
+        whole = units.to(tl.int32)
+        fraction = units - whole.to(tl.float32)
+        up = (fraction > 0.5) | ((fraction == 0.5) & ((whole & 1) != 0))
+        small = (whole + up.to(tl.int32)).to(tl.float32) / 16777216.0
+        rounded = tl.where(tiny, small.to(tl.int32, bitcast=True), normal)
+    signed = (bits & -2147483648) | rounded
+    return tl.where(mag >= 0x7F800000, bits, signed).to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _tie_share(grad, count, SCALAR: tl.constexpr):
+    # ATen rounds each derivative before adding. NaN groups have no
+    # matches and are handled separately at writeback.
+    share = grad.to(tl.float32) / tl.maximum(count, 1)
+    if grad.dtype == tl.bfloat16 or grad.dtype == tl.float16:
+        if SCALAR:
+            return _round_scalar(share, grad.dtype)
+        return share.to(grad.dtype, fp_downcast_rounding="rtne").to(tl.float32)
+    return share
+
+
+@triton.jit
+def _write_grad(
+    grad_input,
+    offsets,
+    mask,
+    at_min,
+    at_max,
+    g_min,
+    g_max,
+    n_min,
+    n_max,
+    AXIS: tl.constexpr,
+):
+    # No lane matches a NaN extremum. Its gradient covers the entire group.
+    missing = (n_min == 0) | (n_max == 0)
+    a = tl.where(at_min, tl.expand_dims(g_min, AXIS), 0.0)
+    b = tl.where(at_max, tl.expand_dims(g_max, AXIS), 0.0)
+    tl.store(
+        grad_input + offsets,
+        tl.where(tl.expand_dims(missing, AXIS), float("nan"), a + b),
+        mask,
+    )
+
+
+@triton.jit(
+    do_not_specialize=[
+        "grad_min",
+        "grad_max",
+        "inp",
+        "min_output",
+        "max_output",
+        "grad_input",
+        "metadata",
+        "M",
+        "N",
+        "batch_rank",
+        "reduce_rank",
+        "inner",
+        "tiles",
+        "signs",
+    ]
+)
 def aminmax_backward_kernel(
     grad_min,
     grad_max,
@@ -77,67 +189,127 @@ def aminmax_backward_kernel(
     min_output,
     max_output,
     grad_input,
+    metadata,
     M,
-    N: tl.constexpr,
-    BATCH_SHAPES: tl.constexpr,
-    BATCH_INPUT_STRIDES: tl.constexpr,
-    BATCH_MIN_RESULT_STRIDES: tl.constexpr,
-    BATCH_MAX_RESULT_STRIDES: tl.constexpr,
-    BATCH_MIN_GRAD_STRIDES: tl.constexpr,
-    BATCH_MAX_GRAD_STRIDES: tl.constexpr,
-    BATCH_OUTPUT_STRIDES: tl.constexpr,
-    REDUCE_SHAPES: tl.constexpr,
-    REDUCE_INPUT_STRIDES: tl.constexpr,
-    REDUCE_OUTPUT_STRIDES: tl.constexpr,
+    N,
+    batch_rank,
+    reduce_rank,
+    inner,
+    tiles,
+    signs,
+    HAS_NEG: tl.constexpr,
+    BLOCK_I: tl.constexpr,
+    WIDE: tl.constexpr,
+    SINGLE: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    row = tl.program_id(0)
-    row_mask = row < M
-    input_base = _logical_offset(row, BATCH_SHAPES, BATCH_INPUT_STRIDES)
-    min_result_offset = _logical_offset(row, BATCH_SHAPES, BATCH_MIN_RESULT_STRIDES)
-    max_result_offset = _logical_offset(row, BATCH_SHAPES, BATCH_MAX_RESULT_STRIDES)
-    min_grad_offset = _logical_offset(row, BATCH_SHAPES, BATCH_MIN_GRAD_STRIDES)
-    max_grad_offset = _logical_offset(row, BATCH_SHAPES, BATCH_MAX_GRAD_STRIDES)
-    output_base = _logical_offset(row, BATCH_SHAPES, BATCH_OUTPUT_STRIDES)
-    minimum = tl.load(min_output + min_result_offset, mask=row_mask)
-    maximum = tl.load(max_output + max_result_offset, mask=row_mask)
+    if BLOCK_I:
+        if WIDE:
+            inner = inner.to(tl.int64)
+            N = N.to(tl.int64)
+            tiles = tiles.to(tl.int64)
+        axis: tl.constexpr = 1 if BLOCK_I == 1 else 0
+        panels = tl.cdiv(inner, BLOCK_I)
+        for tile in range(tl.program_id(0), tiles, tl.num_programs(0)):
+            group = tile // panels
+            col = (tile % panels) * BLOCK_I + tl.arange(0, BLOCK_I)
+            valid = col < inner
+            index = group * inner + col
+            base = group * N * inner + col
+            lo = tl.load(min_output + index, valid, other=0)
+            hi = tl.load(max_output + index, valid, other=0)
+            if HAS_NEG:
+                lo, hi = _apply_signs(lo, hi, signs)
+            offsets, mask, at_min, at_max = _dense_matches(
+                inp, base, 0, N, inner, valid, lo, hi, BLOCK_N, BLOCK_I
+            )
+            n_min = tl.sum(at_min.to(tl.int32), axis)
+            n_max = tl.sum(at_max.to(tl.int32), axis)
+            if WIDE:
+                n_min = n_min.to(tl.int64)
+                n_max = n_max.to(tl.int64)
+            if not SINGLE:
+                for start in range(BLOCK_N, N, BLOCK_N):
+                    _, _, a, b = _dense_matches(
+                        inp, base, start, N, inner, valid, lo, hi, BLOCK_N, BLOCK_I
+                    )
+                    n_min += tl.sum(a.to(tl.int32), axis)
+                    n_max += tl.sum(b.to(tl.int32), axis)
+            g_min = _tie_share(tl.load(grad_min + index, valid, other=0), n_min, False)
+            g_max = _tie_share(tl.load(grad_max + index, valid, other=0), n_max, False)
+            if HAS_NEG:
+                g_min, g_max = _apply_signs(g_min, g_max, signs >> 2)
+            if SINGLE:
+                _write_grad(
+                    grad_input,
+                    offsets,
+                    mask,
+                    at_min,
+                    at_max,
+                    g_min,
+                    g_max,
+                    n_min,
+                    n_max,
+                    axis,
+                )
+            else:
+                for start in range(0, N, BLOCK_N):
+                    dst, active, a, b = _dense_matches(
+                        inp, base, start, N, inner, valid, lo, hi, BLOCK_N, BLOCK_I
+                    )
+                    _write_grad(
+                        grad_input, dst, active, a, b, g_min, g_max, n_min, n_max, axis
+                    )
+    else:
+        reduction_metadata = metadata + batch_rank * 7
+        for row in range(tl.program_id(0), M, tl.num_programs(0)):
+            input_base = _runtime_offset(row, metadata, batch_rank, 7, 1)
+            min_result_offset = _runtime_offset(row, metadata, batch_rank, 7, 2)
+            max_result_offset = _runtime_offset(row, metadata, batch_rank, 7, 3)
+            min_grad_offset = _runtime_offset(row, metadata, batch_rank, 7, 4)
+            max_grad_offset = _runtime_offset(row, metadata, batch_rank, 7, 5)
+            output_base = _runtime_offset(row, metadata, batch_rank, 7, 6)
+            minimum = tl.load(min_output + min_result_offset)
+            maximum = tl.load(max_output + max_result_offset)
+            if HAS_NEG:
+                minimum, maximum = _apply_signs(minimum, maximum, signs)
 
-    min_count = 0
-    max_count = 0
-    nan_count = 0
-    for start in range(0, N, BLOCK_N):
-        reduced = start + tl.arange(0, BLOCK_N)
-        mask = row_mask & (reduced < N)
-        input_offset = input_base + _logical_offset(
-            reduced, REDUCE_SHAPES, REDUCE_INPUT_STRIDES
-        )
-        value = tl.load(inp + input_offset, mask=mask)
-        min_count += tl.sum((mask & (value == minimum)).to(tl.int32), axis=0)
-        max_count += tl.sum((mask & (value == maximum)).to(tl.int32), axis=0)
-        nan_count += tl.sum((mask & (value != value)).to(tl.int32), axis=0)
+            min_count = tl.full((), 0, N.dtype)
+            max_count = tl.full((), 0, N.dtype)
+            nan_count = tl.full((), 0, N.dtype)
+            for start in range(0, N, BLOCK_N):
+                reduced = start + tl.arange(0, BLOCK_N)
+                mask = reduced < N
+                input_offset = input_base + _runtime_offset(
+                    reduced, reduction_metadata, reduce_rank, 3, 1
+                )
+                value = tl.load(inp + input_offset, mask=mask)
+                min_count += tl.sum((mask & (value == minimum)).to(tl.int32), axis=0)
+                max_count += tl.sum((mask & (value == maximum)).to(tl.int32), axis=0)
+                nan_count += tl.sum((mask & (value != value)).to(tl.int32), axis=0)
 
-    min_count = tl.where(nan_count > 0, 0, min_count)
-    max_count = tl.where(nan_count > 0, 0, max_count)
-    min_grad = tl.load(grad_min + min_grad_offset, mask=row_mask).to(tl.float32)
-    max_grad = tl.load(grad_max + max_grad_offset, mask=row_mask).to(tl.float32)
-    scaled_min_grad = min_grad / min_count
-    scaled_max_grad = max_grad / max_count
-    for start in range(0, N, BLOCK_N):
-        reduced = start + tl.arange(0, BLOCK_N)
-        mask = row_mask & (reduced < N)
-        input_offset = input_base + _logical_offset(
-            reduced, REDUCE_SHAPES, REDUCE_INPUT_STRIDES
-        )
-        output_offset = output_base + _logical_offset(
-            reduced, REDUCE_SHAPES, REDUCE_OUTPUT_STRIDES
-        )
-        value = tl.load(inp + input_offset, mask=mask)
-        min_result = tl.where(value == minimum, scaled_min_grad, 0.0)
-        max_result = tl.where(value == maximum, scaled_max_grad, 0.0)
-        # Both native reductions propagate NaN gradients to their whole group.
-        min_result = tl.where(min_count == 0, float("nan"), min_result)
-        max_result = tl.where(max_count == 0, float("nan"), max_result)
-        tl.store(grad_input + output_offset, min_result + max_result, mask=mask)
+            min_count = tl.where(nan_count > 0, 0, min_count)
+            max_count = tl.where(nan_count > 0, 0, max_count)
+            min_grad = _tie_share(tl.load(grad_min + min_grad_offset), min_count, True)
+            max_grad = _tie_share(tl.load(grad_max + max_grad_offset), max_count, True)
+            if HAS_NEG:
+                min_grad, max_grad = _apply_signs(min_grad, max_grad, signs >> 2)
+            for start in range(0, N, BLOCK_N):
+                reduced = start + tl.arange(0, BLOCK_N)
+                mask = reduced < N
+                input_offset = input_base + _runtime_offset(
+                    reduced, reduction_metadata, reduce_rank, 3, 1
+                )
+                output_offset = output_base + _runtime_offset(
+                    reduced, reduction_metadata, reduce_rank, 3, 2
+                )
+                value = tl.load(inp + input_offset, mask=mask)
+                min_result = tl.where(value == minimum, min_grad, 0.0)
+                max_result = tl.where(value == maximum, max_grad, 0.0)
+                # Both native reductions propagate NaN gradients to their whole group.
+                min_result = tl.where(min_count == 0, float("nan"), min_result)
+                max_result = tl.where(max_count == 0, float("nan"), max_result)
+                tl.store(grad_input + output_offset, min_result + max_result, mask=mask)
 
 
 def _contiguous_strides(shape):
@@ -147,6 +319,29 @@ def _contiguous_strides(shape):
         strides[axis] = stride
         stride *= shape[axis]
     return tuple(strides)
+
+
+def _backward_metadata(
+    inp, min_output, max_output, grad_min, grad_max, batch_dims, reduce_dims, keepdim
+):
+    output_strides = _contiguous_strides(inp.shape)
+    layout = []
+    for index, axis in enumerate(batch_dims):
+        slot = axis if keepdim else index
+        layout.extend(
+            (
+                inp.size(axis),
+                inp.stride(axis),
+                min_output.stride(slot),
+                max_output.stride(slot),
+                grad_min.stride(slot),
+                grad_max.stride(slot),
+                output_strides[axis],
+            )
+        )
+    for axis in reduce_dims:
+        layout.extend((inp.size(axis), inp.stride(axis), output_strides[axis]))
+    return torch.tensor(layout or [1], dtype=torch.int64, device=inp.device)
 
 
 def aminmax_backward(
@@ -160,7 +355,7 @@ def aminmax_backward(
 ):
     """Fuse the tie-aware amin and amax input gradients into one launch."""
     logger.debug("GEMS AMINMAX_BACKWARD")
-    if dim is None:
+    if dim is None or inp.ndim == 0:
         reduce_dims = tuple(range(inp.ndim))
     elif isinstance(dim, int):
         reduce_dims = (dim % inp.ndim,)
@@ -170,57 +365,71 @@ def aminmax_backward(
     batch_dims = tuple(axis for axis in range(inp.ndim) if axis not in reduce_dims)
     batch_shapes = tuple(inp.shape[axis] for axis in batch_dims)
     reduce_shapes = tuple(inp.shape[axis] for axis in reduce_dims)
-    contiguous_strides = _contiguous_strides(inp.shape)
-    batch_input_strides = tuple(inp.stride(axis) for axis in batch_dims)
-    reduce_input_strides = tuple(inp.stride(axis) for axis in reduce_dims)
-    batch_output_strides = tuple(contiguous_strides[axis] for axis in batch_dims)
-    reduce_output_strides = tuple(contiguous_strides[axis] for axis in reduce_dims)
-    if keepdim:
-        batch_min_result_strides = tuple(min_output.stride(axis) for axis in batch_dims)
-        batch_max_result_strides = tuple(max_output.stride(axis) for axis in batch_dims)
-        batch_min_grad_strides = tuple(grad_min.stride(axis) for axis in batch_dims)
-        batch_max_grad_strides = tuple(grad_max.stride(axis) for axis in batch_dims)
-    else:
-        reduced_rank = range(len(batch_dims))
-        batch_min_result_strides = tuple(
-            min_output.stride(axis) for axis in reduced_rank
-        )
-        batch_max_result_strides = tuple(
-            max_output.stride(axis) for axis in range(len(batch_dims))
-        )
-        batch_min_grad_strides = tuple(
-            grad_min.stride(axis) for axis in range(len(batch_dims))
-        )
-        batch_max_grad_strides = tuple(
-            grad_max.stride(axis) for axis in range(len(batch_dims))
-        )
-
     M = math.prod(batch_shapes)
     N = math.prod(reduce_shapes)
     grad_input = torch.empty(inp.shape, dtype=inp.dtype, device=inp.device)
-    # A 512-element tile bounds register pressure while retaining enough work
-    # per program for the fused tie-count and gradient-write passes.
-    block_n = min(512, triton.next_power_of_2(N))
+    if not M or not N:
+        return grad_input
+    # Keep a vector tile even for singleton reductions. Ascend's lowering
+    # cannot carry a one-lane vector through the dynamic offset loop.
+    block_n = min(512, max(8, triton.next_power_of_2(N)))
+    # For dense adjacent axes, the flattened output is [outer, inner].
+    # Process adjacent columns together; no per-element metadata divisions.
+    axes = sorted(reduce_dims)
+    dense = (
+        axes
+        and axes[-1] - axes[0] + 1 == len(axes)
+        and all(
+            t.is_contiguous() for t in (inp, min_output, max_output, grad_min, grad_max)
+        )
+    )
+    if dense:
+        inner = math.prod(inp.shape[axes[-1] + 1 :])
+        block_i = min(32, triton.next_power_of_2(inner))
+        block_n = min(2048 // block_i, max(8, triton.next_power_of_2(N)))
+        tiles = (M // inner) * triton.cdiv(inner, block_i)
+        metadata = inp
+    else:
+        inner, block_i, tiles = 1, 0, M
+        metadata = _backward_metadata(
+            inp,
+            min_output,
+            max_output,
+            grad_min,
+            grad_max,
+            batch_dims,
+            reduce_dims,
+            keepdim,
+        )
+    # Triton loads raw storage. Match extrema in the input storage's
+    # sign convention, leaving the per-element scan unchanged. The upper
+    # bits encode the two independent upstream gradient signs.
+    signs = (
+        (inp.is_neg() ^ min_output.is_neg())
+        | ((inp.is_neg() ^ max_output.is_neg()) << 1)
+        | (grad_min.is_neg() << 2)
+        | (grad_max.is_neg() << 3)
+    )
     with torch_device_fn.device(inp.device):
-        aminmax_backward_kernel[(M,)](
+        aminmax_backward_kernel[(min(tiles, get_codegen_config().max_grid_size[0]),)](
             grad_min,
             grad_max,
             inp,
             min_output,
             max_output,
             grad_input,
+            metadata,
             M,
-            N=N,
-            BATCH_SHAPES=batch_shapes,
-            BATCH_INPUT_STRIDES=batch_input_strides,
-            BATCH_MIN_RESULT_STRIDES=batch_min_result_strides,
-            BATCH_MAX_RESULT_STRIDES=batch_max_result_strides,
-            BATCH_MIN_GRAD_STRIDES=batch_min_grad_strides,
-            BATCH_MAX_GRAD_STRIDES=batch_max_grad_strides,
-            BATCH_OUTPUT_STRIDES=batch_output_strides,
-            REDUCE_SHAPES=reduce_shapes,
-            REDUCE_INPUT_STRIDES=reduce_input_strides,
-            REDUCE_OUTPUT_STRIDES=reduce_output_strides,
+            N,
+            len(batch_shapes),
+            len(reduce_shapes),
+            inner,
+            tiles,
+            signs,
+            HAS_NEG=bool(signs),
+            BLOCK_I=block_i,
+            WIDE=inp.numel() >= 2**31 - 2048,
+            SINGLE=N <= block_n,
             BLOCK_N=block_n,
             num_warps=4,
         )

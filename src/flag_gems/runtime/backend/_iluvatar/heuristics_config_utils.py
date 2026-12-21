@@ -228,15 +228,26 @@ def upsample_nearest2d_USE_INT32_IDX(args):
     return args["N"] * args["C"] * args["OH"] * args["OW"] <= (2**31 - 1)  # INT32 MAX
 
 
+# The kernel keeps the per-tile running mean/var/count in registers. A
+# 16384-element tile exceeds the register file on BI-V150: at num_warps=1 it
+# spills hundreds of registers per thread (the compiler does not finish in
+# minutes, so the autotuner/accuracy run stalls), and a 2048-row by 8-column
+# tile spills even at 8 warps. Cap the 2-D tile and the batch axis that feeds
+# it; 4096 elements keep 8-warp tiles spill-free while staying fast on the
+# large-spatial benchmark shape.
+_BATCH_NORM_MAX_TILE = 4096
+_BATCH_NORM_MAX_BLOCK_M = 64
+
+
 def batch_norm_heur_block_m(args):
-    return min(2048, triton.next_power_of_2(args["batch_dim"]))
+    return min(_BATCH_NORM_MAX_BLOCK_M, triton.next_power_of_2(args["batch_dim"]))
 
 
 def batch_norm_heur_block_n(args):
-    # A maximum of 16384 elements are loaded at once.
+    # A maximum of 4096 elements per tile bounds the register footprint.
     BLOCK_M = batch_norm_heur_block_m(args)
     BLOCK_N = triton.next_power_of_2(args["spatial_dim"])
-    return min(BLOCK_N, max(1, 2**14 // BLOCK_M))
+    return min(BLOCK_N, max(1, _BATCH_NORM_MAX_TILE // BLOCK_M))
 
 
 def vdot_heur_block_size(args):
