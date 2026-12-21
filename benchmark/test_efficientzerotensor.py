@@ -21,6 +21,11 @@ from . import base, consts
 
 
 class EfficientZeroTensorBenchmark(base.Benchmark):
+    # The factory returns ZeroTensor metadata only: neither the native baseline
+    # nor the Gems candidate launches a device kernel, so --kernel-check has
+    # nothing to profile. The .out overload below does zero device memory.
+    kernel_check_exempt = True
+
     def set_shapes(self, shape_file_path=None):
         # Factories exercise scalar, empty, small, and large logical spans;
         # neither candidate nor baseline materializes the zero payload.

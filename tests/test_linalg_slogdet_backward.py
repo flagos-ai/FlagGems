@@ -345,3 +345,27 @@ def test_linalg_slogdet_backward_size1_trailing_batch_stride():
     (res_grad,) = torch.autograd.grad(logabsdet, A, grad_logabsdet)
     expected = torch.stack([eye.unsqueeze(0), (3.0 * eye).unsqueeze(0)], dim=0)
     utils.gems_assert_close(res_grad, utils.to_reference(expected), torch.float32)
+
+
+@pytest.mark.linalg_slogdet_backward
+def test_linalg_slogdet_backward_identity_and_vendor_override_guard():
+    """logabsdet gradient of a 2x2 identity is identity, and forward-only overrides keep native autograd."""
+    device = flag_gems.device
+    eye = torch.eye(2, dtype=torch.float32, device=device)
+    A = eye.clone().requires_grad_(True)
+    _, logabsdet = flag_gems.linalg_slogdet(A)
+    (res_grad,) = torch.autograd.grad(
+        logabsdet, A, torch.ones((), dtype=torch.float32, device=device)
+    )
+    utils.gems_assert_close(res_grad, utils.to_reference(eye), torch.float32)
+
+    def _vendor_forward_only(inp):
+        return torch.linalg.slogdet(inp)
+
+    _vendor_forward_only.__module__ = (
+        "flag_gems.runtime.backend._ascend.ops.linalg_slogdet"
+    )
+    rebound = flag_gems._bind_slogdet_autograd_entry(
+        (("linalg_slogdet", _vendor_forward_only),)
+    )
+    assert len(rebound[0]) == 2
