@@ -7,7 +7,12 @@ from . import base
 
 IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
 if IS_KUNLUNXIN:
-    from flag_gems.ops.cdist import _cdist_forward as _device_cdist_forward
+    # Deliberately bind the generic implementation: on Kunlunxin
+    # flag_gems._cdist_forward resolves to the vendor override, which is the
+    # candidate under test, not a device baseline.
+    # fmt: off
+    from flag_gems.ops.cdist import _cdist_forward as _device_cdist_forward  # isort: skip  # noqa: flag_gems_dispatch
+    # fmt: on
 
     def _cdist_mm_baseline(x1, x2):
         x1_norm = (x1 * x1).sum(-1, keepdim=True)
