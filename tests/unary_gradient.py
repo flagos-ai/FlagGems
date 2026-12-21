@@ -13,6 +13,7 @@
 # limitations under the License.
 """Checks of the input gradient shared by the tests of the unary operators."""
 
+import contextlib
 import warnings
 
 import pytest
@@ -21,6 +22,23 @@ import torch
 import flag_gems
 
 from . import accuracy_utils as utils
+
+
+@contextlib.contextmanager
+def registered(*names):
+    """The operators of FlagGems registered for a block, as the test framework registers them."""
+    missing = object()
+    previous_registrar = getattr(flag_gems, "current_work_registrar", missing)
+    try:
+        with torch.library._scoped_library("aten", "IMPL") as lib:
+            flag_gems.only_enable(lib=lib, include=list(names))
+            yield
+    finally:
+        if previous_registrar is missing:
+            del flag_gems.current_work_registrar
+        else:
+            flag_gems.current_work_registrar = previous_registrar
+
 
 # A scalar, an empty tensor, more than one block of 256 elements and a strided view.
 GRADIENT_SHAPES = [(), (0,), (257,), (19, 37)]
@@ -53,7 +71,7 @@ def input_gradient(op, reference, name, dtype, shape, backward=None):
     # The operator of PyTorch with FlagGems registered for it, the form of the issue.
     # No warning of the fallback of PyTorch for operators without an autograd kernel.
     x = x.detach().requires_grad_()
-    with flag_gems.use_gems(include=[name]):
+    with registered(name):
         with warnings.catch_warnings():
             warnings.filterwarnings(
                 "error", message=".*autograd kernel was not registered.*"
@@ -80,7 +98,7 @@ def inplace_input_gradient(op, reference, name, dtype, shape):
     utils.gems_assert_close(dx, ref_dx, dtype)
 
     x = x.detach().requires_grad_()
-    with flag_gems.use_gems(include=[name]):
+    with registered(name):
         with warnings.catch_warnings():
             warnings.filterwarnings(
                 "error", message=".*autograd kernel was not registered.*"
@@ -97,7 +115,7 @@ def cpu_input_gradient(reference, name):
     grad = torch.randn_like(x, memory_format=torch.contiguous_format)
 
     (ref_dx,) = torch.autograd.grad(reference(ref_x), ref_x, grad)
-    with flag_gems.use_gems(include=[name]):
+    with registered(name):
         (dx,) = torch.autograd.grad(reference(x), x, grad)
     torch.testing.assert_close(dx, ref_dx)
 
@@ -112,7 +130,7 @@ def cpu_inplace_input_gradient(reference, name):
 
     x = torch.randn((19, 37), dtype=torch.float32, device="cpu").t().requires_grad_()
     ref_dx = gradient(x.detach().clone().requires_grad_())
-    with flag_gems.use_gems(include=[name]):
+    with registered(name):
         dx = gradient(x)
     torch.testing.assert_close(dx, ref_dx)
 
@@ -163,12 +181,12 @@ def inplace_rules(op, name, reference):
     # Without autograd the version counter moves as well.
     value = torch.randn(5, dtype=torch.float32, device=flag_gems.device)
     version = value._version
-    with flag_gems.use_gems(include=[name]):
+    with registered(name):
         assert reference(value) is value
     assert value._version == version + 1
     with torch.inference_mode():
         value = torch.randn(5, dtype=torch.float32, device=flag_gems.device)
-        with flag_gems.use_gems(include=[name]):
+        with registered(name):
             assert reference(value) is value
 
 

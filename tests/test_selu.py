@@ -59,7 +59,7 @@ def test_selu__strided_or_double(shape, dtype):
     ref_inp = utils.to_reference(inp.clone())
 
     ref_out = torch.ops.aten.selu_(ref_inp)
-    with flag_gems.use_gems(include=["selu_"]):
+    with cases.registered("selu_"):
         res_out = torch.nn.functional.selu(inp, inplace=True)
 
     assert res_out is inp
