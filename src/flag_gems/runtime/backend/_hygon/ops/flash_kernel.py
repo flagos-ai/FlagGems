@@ -920,7 +920,9 @@ def flash_fwd_kernel(
         rowmax_ * scale_softmax + tl.log(rowsum_),
     )
     if exp2_table is not None:
-        inv_sum = tl.where((rowsum_ == 0) | (rowsum_ != rowsum_), 1.0, tl.div_rn(1.0, rowsum_))
+        inv_sum = tl.where(
+            (rowsum_ == 0) | (rowsum_ != rowsum_), 1.0, tl.div_rn(1.0, rowsum_)
+        )
     else:
         inv_sum = tl.where(rowsum_ == 0 | (rowsum_ != rowsum_), 1.0, 1.0 / rowsum_)
 
