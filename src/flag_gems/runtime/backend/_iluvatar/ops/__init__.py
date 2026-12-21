@@ -15,7 +15,7 @@
 import importlib
 
 from ..utils.pointwise_dynamic import ModuleGenerator
-from ._ctc_loss import _ctc_loss
+from ._ctc_loss import _ctc_loss, _ctc_loss_out
 from ._dyn_quant_matmul_4bit import _dyn_quant_matmul_4bit
 from ._fused_adamw_ import _fused_adamw_, _fused_adamw__tensor_lr
 from ._native_batch_norm_legit_functional import _native_batch_norm_legit_functional
@@ -181,6 +181,7 @@ __all__ = [
     "_compute_linear_combination",
     "_conv_depthwise2d",
     "_ctc_loss",
+    "_ctc_loss_out",
     "_dyn_quant_matmul_4bit",
     "_embedding_bag",
     "_embedding_bag_backward",
