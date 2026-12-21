@@ -29,9 +29,13 @@ All computation happens inside the Triton kernels; the host side only
 allocates the output, reads metadata and launches.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _INT32_MAX = 2**31 - 1
 _MAX_RANK = 8
@@ -138,39 +142,39 @@ def _ne_bcast_kernel(
         if RANK > 7:
             c = idx % s7
             idx = idx // s7
-            ai += c * a7.to(tl.int64)
-            bi += c * b7.to(tl.int64)
+            ai += c * a7
+            bi += c * b7
         if RANK > 6:
             c = idx % s6
             idx = idx // s6
-            ai += c * a6.to(tl.int64)
-            bi += c * b6.to(tl.int64)
+            ai += c * a6
+            bi += c * b6
         if RANK > 5:
             c = idx % s5
             idx = idx // s5
-            ai += c * a5.to(tl.int64)
-            bi += c * b5.to(tl.int64)
+            ai += c * a5
+            bi += c * b5
         if RANK > 4:
             c = idx % s4
             idx = idx // s4
-            ai += c * a4.to(tl.int64)
-            bi += c * b4.to(tl.int64)
+            ai += c * a4
+            bi += c * b4
         if RANK > 3:
             c = idx % s3
             idx = idx // s3
-            ai += c * a3.to(tl.int64)
-            bi += c * b3.to(tl.int64)
+            ai += c * a3
+            bi += c * b3
         if RANK > 2:
             c = idx % s2
             idx = idx // s2
-            ai += c * a2.to(tl.int64)
-            bi += c * b2.to(tl.int64)
+            ai += c * a2
+            bi += c * b2
         c = idx % s1
         idx = idx // s1
-        ai += c * a1.to(tl.int64)
-        bi += c * b1.to(tl.int64)
-    ai += idx * a0.to(tl.int64)
-    bi += idx * b0.to(tl.int64)
+        ai += c * a1
+        bi += c * b1
+    ai += idx * a0
+    bi += idx * b0
     a = tl.load(a_ptr + ai, mask=m, other=0)
     b = tl.load(b_ptr + bi, mask=m, other=0)
     tl.store(o_ptr + offs, (a != b).to(tl.int8), mask=m)
@@ -210,31 +214,31 @@ def _ne_bcast_scalar_kernel(
         if RANK > 7:
             c = idx % s7
             idx = idx // s7
-            ai += c * a7.to(tl.int64)
+            ai += c * a7
         if RANK > 6:
             c = idx % s6
             idx = idx // s6
-            ai += c * a6.to(tl.int64)
+            ai += c * a6
         if RANK > 5:
             c = idx % s5
             idx = idx // s5
-            ai += c * a5.to(tl.int64)
+            ai += c * a5
         if RANK > 4:
             c = idx % s4
             idx = idx // s4
-            ai += c * a4.to(tl.int64)
+            ai += c * a4
         if RANK > 3:
             c = idx % s3
             idx = idx // s3
-            ai += c * a3.to(tl.int64)
+            ai += c * a3
         if RANK > 2:
             c = idx % s2
             idx = idx // s2
-            ai += c * a2.to(tl.int64)
+            ai += c * a2
         c = idx % s1
         idx = idx // s1
-        ai += c * a1.to(tl.int64)
-    ai += idx * a0.to(tl.int64)
+        ai += c * a1
+    ai += idx * a0
     a = tl.load(a_ptr + ai, mask=m, other=0)
     tl.store(o_ptr + offs, (a != s).to(tl.int8), mask=m)
 
@@ -290,9 +294,9 @@ def _flat_scalar_launch(a, out, s, n):
 
 
 def _bcast_args(shape, sa, sb):
-    dims = list(shape)[::-1]
-    asts = list(sa)[::-1]
-    bsts = list(sb)[::-1]
+    dims = list(shape)
+    asts = list(sa)
+    bsts = list(sb)
     rank = len(dims)
     pad = _MAX_RANK - rank
     dims = dims + [1] * pad
@@ -370,9 +374,10 @@ def _launch_bcast_scalar(a, out, s, shape, n):
 
 
 def not_equal(self, other):
+    logger.debug("GEMS_ASCEND NOT_EQUAL")
     if not torch.is_tensor(other):
         n = self.numel()
-        out = torch.empty_like(self, dtype=torch.bool)
+        out = torch.empty(self.shape, dtype=torch.bool, device=self.device)
         if self.is_contiguous():
             _flat_scalar_launch(self, out, other, n)
             return out

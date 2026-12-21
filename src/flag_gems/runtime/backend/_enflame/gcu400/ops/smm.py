@@ -126,7 +126,7 @@ def _attach_coo_origin(tensor, origin):
 
 
 def _install_gcu_coo_origin_shims():
-    if getattr(torch.Tensor.to_sparse, _SHIM_MARKER, False):
+    if getattr(torch, _SHIM_MARKER, False):
         return
     device_type = runtime_device.name
 
@@ -175,6 +175,7 @@ def _install_gcu_coo_origin_shims():
     sparse_coo_tensor.__doc__ = factory.__doc__
     setattr(sparse_coo_tensor, _SHIM_MARKER, True)
     torch.sparse_coo_tensor = sparse_coo_tensor
+    setattr(torch, _SHIM_MARKER, True)
 
 
 _install_gcu_coo_origin_shims()
@@ -476,7 +477,7 @@ def smm(self, mat):
     product and writes the COO output (indices + values) directly, avoiding
     any separate dense-to-sparse conversion pass.
     """
-    logger.debug("GEMS_ENFLAME SMM")
+    logger.debug("GEMS_ENFLAME_GCU400 SMM")
 
     if not self.is_sparse:
         raise RuntimeError("tensor.sspaddmm(...) can only be called on sparse tensors")

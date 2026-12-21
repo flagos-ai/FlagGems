@@ -26,8 +26,8 @@ weight: 20
 
 ## `daily.yaml` — NVIDIA 与 Ascend 平台全量回归测试
 
-**触发条件：** cron 表达式 `3 16 * * *`（每天北京时间 00:03）；此外支持手动
-触发（`workflow_dispatch`）。
+**触发条件：** `workflow_dispatch`。当前文件没有声明原生 `schedule`
+触发器；周期运行需要由外部调度器发起。
 
 运行完整的算子测试套件（而非仅测试变更的算子）：
 
@@ -35,13 +35,18 @@ weight: 20
 - `triton-test` —— 以 `CHANGED_FILES=__ALL__` 运行 `tools/test-op.sh`，覆盖全部
   `tests/test*.py` 测试用例。它以 8 个矩阵分片，通过共享的 `triton-test.yaml`
   工作流运行在 `nvidia-a100-0` runner 上（一个配有一张 **NVIDIA A100-40G** GPU 的
-  Pod，运行镜像 `nvcr.m.daocloud.io/nvidia/pytorch:26.11-py3`，由
+  Pod，运行镜像 `nvcr.m.daocloud.io/nvidia/pytorch:26.03-py3`，由
   `.github/backends.json` 中的 `nvidia-a100` 条目配置），使用官方 upstream
   **Triton** 编译器而非 FlagTree，用于检验官方 Triton 与 Ampere 架构下的基线兼容性。每个分片收集覆盖率数据，并作为
   `op-ut-coverage-shard<N>` 构件（artifact）上传。
-- `ascend-op` —— 在 `cann9` runner 上以 4 个分片运行同一套完整测试，通过
-  `backend-test.yaml` 使用 `ascend-cann900` 后端。
-- `examples` —— 对所有示例/模型测试运行 `tools/test-examples.sh`。
+- `ascend-op` —— 将 `[{"backend":"ascend-cann900","total_shards":8}]`
+  提交给 `backend-test-matrix.yaml`，以 `test_mode: full`、
+  `quick_tests: true`、`coverage: true` 运行同一套完整测试的 8 个分片。
+  调度层从 `.github/backends.json` 解析 `cann9` runner 和 GPU 检查脚本；
+  每个分片只调用单 job 的 `backend-test.yaml`，不会创建无关厂商的跳过作业。
+  构件仍命名为 `op-ut-coverage-ascend-cann900-shard<N>`。
+  详见[共享后端测试](backend-testing.md)。
+- `examples` —— 在 `nvidia-a100-0` runner 上、与 `triton-test` 相同的容器镜像内，对所有示例/模型测试运行 `tools/test-examples.sh`。
 
 ## `coverage.yaml` — 将覆盖率发布到文档站点
 

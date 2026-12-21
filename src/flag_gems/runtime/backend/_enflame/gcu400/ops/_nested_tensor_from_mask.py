@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as tle
 
@@ -115,8 +116,98 @@ def _nested_tensor_from_mask_compact_kernel(
         tl.store(values + dst_base + idx, v, mask=m)
 
 
+@libentry()
+@triton.jit
+def _nested_tensor_from_mask_unpack_kernel(
+    grad_values,
+    lengths,
+    offsets,
+    grad_t,
+    num_tiles,
+    total_tiles,
+    L: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK: tl.constexpr,
+    MASKED: tl.constexpr,
+):
+    """Scatter packed gradient rows back to the padded (N, L, D) layout."""
+    # GCU caps grid.x at 65535, so the flattened tile grid-strides over tiles.
+    pid0 = tle.program_id(0)
+    num_progs = tl.num_programs(0)
+    for pid in tl.range(pid0, total_tiles, num_progs):
+        n = pid // num_tiles
+        tile = pid % num_tiles
+        count = tl.load(lengths + n).to(tl.int64) * D
+        src_base = tl.load(offsets + n).to(tl.int64)
+        idx = tile.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        v = tl.load(grad_values + src_base + idx, mask=idx < count, other=0)
+        dst_base = n.to(tl.int64) * (L * D)
+        dst = grad_t + dst_base + idx
+        if MASKED:
+            tl.store(dst, v, mask=idx < L * D)
+        else:
+            tl.store(dst, v)
+
+
+class _NestedMetadata:
+    __slots__ = ("sizes", "strides", "storage_offsets")
+
+    def __init__(self):
+        self.sizes = None
+        self.strides = None
+        self.storage_offsets = None
+
+
+def _unpack_launch(N, L, D):
+    span = L * D
+    block = 1024 if span >= 1024 else 1 << (span - 1).bit_length()
+    num_tiles = (span + block - 1) // block
+    total_tiles = N * num_tiles
+    grid = (min(total_tiles, 65535),)
+    return grid, num_tiles, total_tiles, block, span % block != 0, N * span == 0
+
+
+class NestedTensorFromMaskFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, t, mask, mask_check, out_metadata):
+        nested = _nested_tensor_from_mask(t.detach(), mask, mask_check)
+        sizes = nested._nested_tensor_size()
+        strides = nested._nested_tensor_strides()
+        storage_offsets = nested._nested_tensor_storage_offsets()
+        out_metadata.sizes = sizes
+        out_metadata.strides = strides
+        out_metadata.storage_offsets = storage_offsets
+
+        ctx.save_for_backward(
+            sizes[:, 0].contiguous().to(t.device),
+            storage_offsets.contiguous().to(t.device),
+        )
+        N, L, D = t.shape
+        ctx.dense_shape = (N, L, D)
+        ctx.launch = _unpack_launch(N, L, D)
+        return nested.values()
+
+    @staticmethod
+    def backward(ctx, grad_values):
+        lengths, storage_offsets = ctx.saved_tensors
+        grad_t = _nested_tensor_from_mask_dense_grad(
+            grad_values, lengths, storage_offsets, ctx.dense_shape, ctx.launch
+        )
+        return grad_t, None, None, None
+
+
+def _nested_tensor_from_mask_autograd(t, mask, mask_check=True):
+    metadata = _NestedMetadata()
+    values = NestedTensorFromMaskFunction.apply(t, mask, mask_check, metadata)
+    return torch.ops.aten._nested_view_from_buffer.default(  # allow-torch-compute
+        values, metadata.sizes, metadata.strides, metadata.storage_offsets
+    )
+
+
 def _nested_tensor_from_mask(t, mask, mask_check=True):
-    logger.debug("GEMS_ENFLAME _NESTED_TENSOR_FROM_MASK")
+    logger.debug("GEMS_ENFLAME_GCU400 _NESTED_TENSOR_FROM_MASK")
+    if t.requires_grad and torch.is_grad_enabled():
+        return _nested_tensor_from_mask_autograd(t, mask, mask_check)
     assert t.dim() == 3, "Input should be a 3D tensor, N * L * D"
     assert mask.dim() == 2, "Padding mask should be 2D"
     assert mask.dtype == torch.bool, "Expected mask to be a bool tensor"
@@ -193,4 +284,55 @@ def _nested_tensor_from_mask(t, mask, mask_check=True):
 
     return torch.ops.aten._nested_view_from_buffer.default(
         values, nested_size, nested_strides, storage_offsets
+    )
+
+
+def _nested_tensor_from_mask_dense_grad(
+    grad_values, lengths, storage_offsets, shape, launch=None
+):
+    N, L, D = shape
+    if launch is None:
+        launch = _unpack_launch(N, L, D)
+    grid, num_tiles, total_tiles, block, masked, empty = launch
+    grad_t = torch.empty((N, L, D), dtype=grad_values.dtype, device=grad_values.device)
+    if not empty:
+        with torch_device_fn.device(grad_t.device):
+            _nested_tensor_from_mask_unpack_kernel[grid](
+                grad_values,
+                lengths,
+                storage_offsets,
+                grad_t,
+                num_tiles,
+                total_tiles,
+                L,
+                D,
+                block,
+                masked,
+            )
+    return grad_t
+
+
+def nested_tensor_from_mask_backward(grad_output, output_size):
+    if not grad_output.is_nested or grad_output.layout != torch.strided:
+        raise ValueError("grad_output must be a legacy strided nested tensor")
+    shape = tuple(output_size)
+    if len(shape) != 3:
+        raise ValueError(
+            "output_size must be the original three-dimensional input shape"
+        )
+    sizes = grad_output._nested_tensor_size()
+    lengths = sizes[:, 0]
+    if (
+        sizes.shape[0] != shape[0]
+        or bool((lengths > shape[1]).any())
+        or bool((sizes[:, 1] != shape[2]).any())
+    ):
+        raise ValueError("nested gradient components must fit the original input shape")
+    grad_values = grad_output.values()
+    storage_offsets = grad_output._nested_tensor_storage_offsets()
+    return _nested_tensor_from_mask_dense_grad(
+        grad_values,
+        lengths.to(grad_values.device),
+        storage_offsets.to(grad_values.device),
+        shape,
     )

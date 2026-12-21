@@ -4,6 +4,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.full import check_dtype
 from flag_gems.runtime import torch_device_fn
 
 logger = logging.getLogger(__name__)
@@ -37,6 +38,12 @@ def new_full(
         device = self.device
     if dtype is None:
         dtype = self.dtype
+    # Same overflow/contract validation as the generic path: an integer dtype
+    # cannot represent a non-finite or out-of-range float fill, and native
+    # torch raises RuntimeError instead of silently converting.
+    fill_value = check_dtype(fill_value, dtype, device)
+    if isinstance(fill_value, torch.Tensor):
+        fill_value = fill_value.item()
 
     out = torch.empty(size, device=device, dtype=dtype)
     n_elements = out.numel()

@@ -48,7 +48,12 @@ import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
-from flag_gems.runtime.backend._enflame.gcu400.ops.addmm import addmm as _gcu400_addmm
+from flag_gems.runtime.backend._enflame.gcu400.ops.addmm import (
+    _launch_addmm as _gcu400_launch_addmm,
+)
+from flag_gems.runtime.backend._enflame.gcu400.ops.addmm import (
+    _select_addmm_config as _gcu400_select_addmm_config,
+)
 from flag_gems.utils import broadcastable_to, libentry, libtuner
 from flag_gems.utils import triton_lang_extension as tle
 
@@ -175,6 +180,38 @@ def _select_bias_mode(bias):
     return BIAS_MODE_FULL
 
 
+def _select_matmuladd_config(M, N, K, dtype):
+    """Pick the GEMM tile for the fused bias fast path.
+
+    Only tiles that divide M and N evenly are returned: the wide-tile masked
+    epilogue loses the last output column on this backend, so non-divisible
+    shapes fall back to the sibling addmm tile rule.  A K no larger than the K
+    tile is handled by the single masked iteration.
+    """
+    if M <= 512 and N <= 512 and K <= 512:
+        block_m, block_n = 64, 128
+        block_k = 512 if K > 256 else (256 if K > 128 else 128)
+        if dtype == torch.float32:
+            num_warps, num_stages = 2, 1
+        else:
+            num_warps, num_stages = 2, 2
+    elif dtype == torch.float32:
+        if M >= 2048 and N >= 2048 and M * N * K >= (1 << 33):
+            block_m, block_n, block_k, num_warps, num_stages = 256, 128, 256, 2, 2
+        else:
+            block_m, block_n, block_k, num_warps, num_stages = 128, 256, 128, 2, 2
+    else:
+        block_m, block_n, block_k, num_warps, num_stages = 128, 256, 256, 2, 3
+    if (
+        M % block_m == 0
+        and N % block_n == 0
+        and (K % block_k == 0 or K <= block_k)
+        and triton.cdiv(M, block_m) * triton.cdiv(N, block_n) <= 65535
+    ):
+        return block_m, block_n, block_k, num_warps, num_stages
+    return _gcu400_select_addmm_config(M, N, K, dtype)
+
+
 def _matmuladd(input, other, bias, out=None):
     assert input.shape[1] == other.shape[0], "Incompatible dimensions"
     assert broadcastable_to(
@@ -193,7 +230,27 @@ def _matmuladd(input, other, bias, out=None):
         and bias.dtype == input.dtype
         and other.dtype == input.dtype
     ):
-        return _gcu400_addmm(bias, input, other, beta=1, alpha=1)
+        mat_m, mat_k = input.shape
+        _, mat_n = other.shape
+        mat_out = input.new_empty((mat_m, mat_n))
+        fp32_wide = (
+            input.dtype == torch.float32
+            and mat_m >= 2048
+            and mat_n >= 2048
+            and mat_m * mat_n * mat_k >= (1 << 33)
+        )
+        group_m = 1 if fp32_wide else 4
+        return _gcu400_launch_addmm(
+            bias,
+            input,
+            other,
+            mat_out,
+            1,
+            1,
+            _select_matmuladd_config,
+            group_m=group_m,
+            unit_scale=True,
+        )
     M, K = input.shape
     _, N = other.shape
     if out is None:
@@ -234,5 +291,5 @@ def matmuladd(input, other, bias):
     """
     Matrix multiplication with addition: output = matmul(input, other) + bias
     """
-    logger.debug("GEMS_ENFLAME MATMULADD")
+    logger.debug("GEMS_ENFLAME_GCU400 MATMULADD")
     return _matmuladd(input, other, bias)

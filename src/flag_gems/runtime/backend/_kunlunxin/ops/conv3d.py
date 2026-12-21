@@ -11,76 +11,197 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-#
-# kunlunxin (XPU) re-implementation of conv3d.
-#
-# The generic Triton direct kernel (flag_gems/ops/conv3d.py, which this
-# backend used to carry a copy of) miscomputes on this backend: against the
-# CPU float64 reference over tests/test_conv3d.py it returns inf/garbage
-# (100% of the elements mismatch; e.g. max abs error 1.8e+01 for
-# (2, 3, 9, 9, 9) x (3, 3, 3, 3, 3), float32), for integer padding as much
-# as for the 'valid'/'same' string modes.
-#
-# Delegate to the native aten convolution kernel instead, captured at import
-# time before FlagGems registers its own overrides -- the same pattern this
-# backend already uses for conv_transpose1d / conv_transpose3d.  The native
-# kernel is correct here (max abs error 1e-5 against the CPU reference over
-# the same matrix) and keeps the full dtype, bias, grouped and dilated
-# contract.
-#
-# The string padding modes are resolved here because the aten kernel only
-# takes integer padding.  For 'same' the per-dimension pad is
-# ceil(dilation * (kernel - 1) / 2); when the total padding is odd the
-# symmetric launch produces one extra output on each side, so the extra
-# leading slice is dropped afterwards.  This reproduces torch's
-# floor-left/ceil-right split exactly.
-#
-# float16 runs through float32: the native kernel rounds intermediates to
-# float16 and misses the test tolerance against a float64 reference (1-2% of
-# the elements, up to 2e-3 absolute), the same reason the previous
-# implementation promoted half inputs.  The casts are elementwise launches.
+
 import logging
 import math
 
 import torch
+import triton
+import triton.language as tl
 
-from flag_gems import runtime
+# from flag_gems import runtime
+from flag_gems.utils import libentry
+
+from .conv2d import conv2d, conv2d_output_size
 
 logger = logging.getLogger(__name__)
 
-_CAN_CAPTURE_NATIVE_KERNEL = hasattr(torch.library, "get_kernel")
 
-if _CAN_CAPTURE_NATIVE_KERNEL:
-    # Captured at import time, before FlagGems registers its own override, so
-    # this is the vendor's kernel and not a re-entry into FlagGems.
-    _NATIVE_CONVOLUTION = torch.library.get_kernel(
-        torch.ops.aten.convolution.default,  # torch-ok: native kernel capture
-        runtime.device.dispatch_key,
+def conv3d_output_size(
+    in_size: int,
+    kernel_size: int,
+    stride: int,
+    padding: int,
+    dilation: int,
+) -> int:
+    """
+    Determines the output size of a 3D convolution operation.
+
+    Args:
+        in_size: Input size.
+        kernel_size: Kernel size.
+        stride: Stride.
+        padding: Padding.
+        dilation: Dilation.
+
+    Returns:
+        Output size of 3D convolution.
+    """
+    return conv2d_output_size(in_size, kernel_size, stride, padding, dilation)
+
+
+@libentry()
+@triton.jit
+def conv3d_depth_slice_kernel(
+    source,
+    destination,
+    total,
+    input_depth,
+    out_depth,
+    input_height,
+    input_width,
+    in_c,
+    source_n_stride,
+    source_c_stride,
+    source_d_stride,
+    source_h_stride,
+    source_w_stride,
+    BLOCK: tl.constexpr,
+    STRIDE_DEPTH: tl.constexpr,
+    PADDING_DEPTH: tl.constexpr,
+    DILATION_DEPTH: tl.constexpr,
+    KERNEL_DEPTH_OFFSET: tl.constexpr,
+):
+    # Gather one kernel-depth slice into the (n * out_depth, in_c, H, W) layout
+    # consumed by conv2d. Addresses are clamped and the load mask equals the
+    # store mask: the XPU Triton backend drops stores for lanes whose preceding
+    # load was masked out, which the previous masked-tile kernel tripped over.
+    offset = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offset < total
+    w = offset % input_width
+    q = offset // input_width
+    h = q % input_height
+    q = q // input_height
+    c = q % in_c
+    q = q // in_c
+    od = q % out_depth
+    n = q // out_depth
+    id_ = od * STRIDE_DEPTH - PADDING_DEPTH + KERNEL_DEPTH_OFFSET * DILATION_DEPTH
+    valid = mask & (id_ >= 0) & (id_ < input_depth)
+    safe_id = tl.where(valid, id_, 0)
+    value = tl.load(
+        source
+        + n * source_n_stride
+        + c * source_c_stride
+        + safe_id * source_d_stride
+        + h * source_h_stride
+        + w * source_w_stride,
+        mask=mask,
+        other=0.0,
     )
-    _NATIVE_KEY_SET = torch._C.DispatchKeySet(
-        getattr(torch._C.DispatchKey, runtime.device.dispatch_key)
+    value = tl.where(valid, value, 0.0)
+    destination_offset = (
+        ((n * out_depth + od) * in_c + c) * input_height * input_width
+        + h * input_width
+        + w
     )
-else:
-    _NATIVE_CONVOLUTION = None
-    _NATIVE_KEY_SET = None
+    tl.store(destination + destination_offset, value, mask=mask)
 
 
-def _triple(value, name):
-    if isinstance(value, (list, tuple)):
-        if len(value) != 3:
-            raise RuntimeError(f"conv3d(): {name} must have 3 elements")
-        return [int(v) for v in value]
-    return [int(value)] * 3
+@libentry()
+@triton.jit
+def conv3d_weight_slice_kernel(
+    source,
+    destination,
+    total,
+    out_c,
+    in_c_per_group,
+    kernel_height,
+    kernel_width,
+    source_co_stride,
+    source_c_stride,
+    source_h_stride,
+    source_w_stride,
+    source_d_offset,
+    BLOCK: tl.constexpr,
+):
+    # Copy weight[:, :, kernel_depth] into a contiguous
+    # (out_c, in_c_per_group, KH, KW) buffer so conv2d takes its contiguous
+    # fast path (the non-contiguous slice falls back to a kernel that the XPU
+    # compiler rejects with uni_sram for large channel counts).
+    offset = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offset < total
+    kw = offset % kernel_width
+    q = offset // kernel_width
+    kh = q % kernel_height
+    q = q // kernel_height
+    c = q % in_c_per_group
+    co = q // in_c_per_group
+    value = tl.load(
+        source
+        + co * source_co_stride
+        + c * source_c_stride
+        + kh * source_h_stride
+        + kw * source_w_stride
+        + source_d_offset,
+        mask=mask,
+        other=0.0,
+    )
+    tl.store(
+        destination
+        + ((co * in_c_per_group + c) * kernel_height + kh) * kernel_width
+        + kw,
+        value,
+        mask=mask,
+    )
+
+
+@libentry()
+@triton.jit
+def conv3d_accumulate_kernel(
+    accumulator,
+    partial,
+    bias,
+    total,
+    out_c,
+    out_depth,
+    out_height,
+    out_width,
+    HAS_BIAS: tl.constexpr,
+    FIRST: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # Add one conv2d partial (n * out_depth, out_c, OH, OW) into the
+    # (n, out_c, out_depth, OH, OW) accumulator, with bias on the first slice.
+    offset = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offset < total
+    w = offset % out_width
+    q = offset // out_width
+    h = q % out_height
+    q = q // out_height
+    od = q % out_depth
+    q = q // out_depth
+    oc = q % out_c
+    n = q // out_c
+    plane = out_height * out_width
+    partial_offset = ((n * out_depth + od) * out_c + oc) * plane + h * out_width + w
+    value = tl.load(partial + partial_offset, mask=mask, other=0.0).to(tl.float32)
+    if FIRST:
+        if HAS_BIAS:
+            value += tl.load(bias + oc, mask=mask, other=0.0).to(tl.float32)
+    else:
+        value += tl.load(accumulator + offset, mask=mask, other=0.0).to(tl.float32)
+    tl.store(accumulator + offset, value)
+
+
+# class Conv3d(torch.autograd.Function):
+#     @staticmethod
+#     def forward(ctx, input, weight, bias, stride, padding, dilation, groups):
+#         pass
 
 
 def conv3d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
     logger.debug("GEMS_KUNLUNXIN CONV3D")
-
-    if _NATIVE_CONVOLUTION is None:
-        # Older PyTorch without torch.library.get_kernel: keep the generic path.
-        from flag_gems.ops.conv3d import conv3d as _generic
-
-        return _generic(input, weight, bias, stride, padding, dilation, groups)
 
     assert weight.ndim == 5, "Weights must be 5D, received shape {weight.shape}"
     assert (
@@ -94,64 +215,209 @@ def conv3d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
         bias is None or weight.shape[0] == bias.shape[0]
     ), "Incompatible weights ({weight.shape}) and bias ({bias.shape}) shape"
 
-    stride3 = _triple(stride, "stride")
-    dilation3 = _triple(dilation, "dilation")
+    if bias is not None and not bias.is_contiguous():
+        bias = bias.contiguous()
 
-    crop = None
+    if isinstance(stride, (list, tuple)):
+        stride_depth, stride_height, stride_width = stride
+    else:
+        stride_depth = stride_height = stride_width = stride
+
+    if isinstance(dilation, (list, tuple)):
+        dilation_depth, dilation_height, dilation_width = dilation
+    else:
+        dilation_depth = dilation_height = dilation_width = dilation
+
+    output_crop = None
     if isinstance(padding, str):
         if padding == "same":
-            assert stride3 == [1, 1, 1], (
+            assert (stride_depth, stride_height, stride_width) == (1, 1, 1), (
                 "Doesn't support any stride values other than 1 in "
                 f"padding = 'same' mode, received stride value {stride}"
             )
-            padding3 = [
-                math.ceil(d * (k - 1) / 2) for d, k in zip(dilation3, weight.shape[2:])
+            dilations = (dilation_depth, dilation_height, dilation_width)
+            kernels = weight.shape[2:]
+            padding_dims = [
+                math.ceil(d * (k - 1) / 2) for d, k in zip(dilations, kernels)
             ]
-            # odd totals pad one extra element on both sides
-            crop = [
+            # Symmetric padding is one element too wide when the total pad is
+            # odd; drop the extra leading slice to match torch's
+            # floor-left/ceil-right split.
+            output_crop = [
                 max(0, 2 * p - d * (k - 1))
-                for p, d, k in zip(padding3, dilation3, weight.shape[2:])
+                for p, d, k in zip(padding_dims, dilations, kernels)
             ]
         elif padding == "valid":
-            padding3 = [0, 0, 0]
+            padding_dims = [0, 0, 0]
         else:
             raise ValueError(
                 f"Unsupported padding string: {padding}, "
                 "only 'valid'/'same' are allowed."
             )
+        padding_depth, padding_height, padding_width = padding_dims
     elif isinstance(padding, (list, tuple)):
-        padding3 = [int(p) for p in padding]
+        padding_depth, padding_height, padding_width = padding
     else:
-        padding3 = [int(padding)] * 3
+        padding_depth = padding_height = padding_width = padding
 
-    out_dtype = input.dtype
-    if out_dtype == torch.float16:
+    in_n, in_c, input_depth, input_height, input_width = input.shape
+    out_c, weight_c, weight_depth, weight_height, weight_width = weight.shape
+    # Negative padding crops the border instead of zero-extending it; the
+    # vendor conv2d rejects negative padding, so crop the input first and
+    # continue with zero padding on the remaining axes.
+    if padding_depth < 0:
+        crop = -padding_depth
+        if 2 * crop >= input_depth:
+            raise RuntimeError("conv3d calculated output size is too small")
+        input = input[:, :, crop : input_depth - crop]
+        input_depth -= 2 * crop
+        padding_depth = 0
+    if padding_height < 0:
+        crop = -padding_height
+        if 2 * crop >= input_height:
+            raise RuntimeError("conv3d calculated output size is too small")
+        input = input[:, :, :, crop : input_height - crop]
+        input_height -= 2 * crop
+        padding_height = 0
+    if padding_width < 0:
+        crop = -padding_width
+        if 2 * crop >= input_width:
+            raise RuntimeError("conv3d calculated output size is too small")
+        input = input[:, :, :, :, crop : input_width - crop]
+        input_width -= 2 * crop
+        padding_width = 0
+    out_depth = conv3d_output_size(
+        input_depth, weight_depth, stride_depth, padding_depth, dilation_depth
+    )
+
+    out_height = conv3d_output_size(
+        input_height, weight_height, stride_height, padding_height, dilation_height
+    )
+    out_width = conv3d_output_size(
+        input_width, weight_width, stride_width, padding_width, dilation_width
+    )
+
+    if (
+        min(out_depth, out_height, out_width) == 0
+        and min(out_depth, out_height, out_width) < 0
+    ):
+        raise RuntimeError("conv3d calculated output size is too small")
+    if min(out_depth, out_height, out_width) == 0:
+        empty = torch.empty(
+            (in_n, out_c, max(out_depth, 0), max(out_height, 0), max(out_width, 0)),
+            device=input.device,
+            dtype=input.dtype,
+        )
+        return empty
+
+    output_dtype = input.dtype
+
+    # Promote low-precision inputs to float32: FP16 overflows with large
+    # channels/kernels, and BF16 rounding once per kernel-depth slice loses
+    # more than the reference tolerance (measured 0.05 absolute on values ~2).
+    use_fp32_compute = input.dtype in (torch.float16, torch.bfloat16)
+    if use_fp32_compute:
         input = input.to(torch.float32)
         weight = weight.to(torch.float32)
         if bias is not None:
             bias = bias.to(torch.float32)
+        compute_dtype = torch.float32
+    else:
+        compute_dtype = output_dtype
 
-    out = _NATIVE_CONVOLUTION.call_boxed(
-        _NATIVE_KEY_SET,
-        input,
-        weight,
-        bias,
-        stride3,
-        padding3,
-        dilation3,
-        False,
-        [0, 0, 0],
-        groups,
+    accumulator = torch.empty(
+        (in_n, out_c, out_depth, out_height, out_width),
+        device=input.device,
+        dtype=torch.float32,
     )
+    # One kernel-depth slice at a time: gather the depth-offset input slice
+    # (unmasked, zero-padded) and run the validated conv2d kernel on the
+    # (n * out_depth, in_c, H, W) planes, then fold the partial result back
+    # into the NCDHW accumulator. The previous tiled kernel read out-of-bound
+    # taps and produced garbage on XPU.
+    slice_tensor = torch.empty(
+        (in_n * out_depth, in_c, input_height, input_width),
+        device=input.device,
+        dtype=compute_dtype,
+    )
+    slice_block = 1024
+    accumulate_block = 1024
+    for kernel_depth in range(weight_depth):
+        conv3d_depth_slice_kernel[(triton.cdiv(slice_tensor.numel(), slice_block),)](
+            input,
+            slice_tensor,
+            slice_tensor.numel(),
+            input_depth,
+            out_depth,
+            input_height,
+            input_width,
+            in_c,
+            *input.stride(),
+            BLOCK=slice_block,
+            STRIDE_DEPTH=stride_depth,
+            PADDING_DEPTH=padding_depth,
+            DILATION_DEPTH=dilation_depth,
+            KERNEL_DEPTH_OFFSET=kernel_depth,
+        )
+        weight_slice = torch.empty(
+            (out_c, weight_c, weight_height, weight_width),
+            device=input.device,
+            dtype=compute_dtype,
+        )
+        weight_slice_block = 1024
+        conv3d_weight_slice_kernel[
+            (triton.cdiv(weight_slice.numel(), weight_slice_block),)
+        ](
+            weight,
+            weight_slice,
+            weight_slice.numel(),
+            out_c,
+            weight_c,
+            weight_height,
+            weight_width,
+            weight.stride(0),
+            weight.stride(1),
+            weight.stride(3),
+            weight.stride(4),
+            kernel_depth * weight.stride(2),
+            BLOCK=weight_slice_block,
+        )
+        partial = conv2d(
+            slice_tensor,
+            weight_slice,
+            None,
+            (stride_height, stride_width),
+            (padding_height, padding_width),
+            (dilation_height, dilation_width),
+            groups,
+        )
+        conv3d_accumulate_kernel[(triton.cdiv(accumulator.numel(), accumulate_block),)](
+            accumulator,
+            partial,
+            bias if bias is not None else accumulator,
+            accumulator.numel(),
+            out_c,
+            out_depth,
+            out_height,
+            out_width,
+            HAS_BIAS=bias is not None,
+            FIRST=kernel_depth == 0,
+            BLOCK=accumulate_block,
+        )
 
-    if out_dtype == torch.float16:
-        out = out.to(torch.float16)
+    # Convert back to original dtype if we promoted to fp32
+    if output_dtype != torch.float32:
+        accumulator = accumulator.to(output_dtype)
 
-    # Crop after the cast: slicing is a view, while casting a strided slice
-    # would pay for a whole extra strided copy.
-    if crop is not None and any(crop):
-        out = out.narrow(2, crop[0], out.shape[2] - crop[0])
-        out = out.narrow(3, crop[1], out.shape[3] - crop[1])
-        out = out.narrow(4, crop[2], out.shape[4] - crop[2])
+    if output_crop is not None and any(output_crop):
+        accumulator = accumulator.narrow(
+            2, output_crop[0], accumulator.shape[2] - output_crop[0]
+        )
+        accumulator = accumulator.narrow(
+            3, output_crop[1], accumulator.shape[3] - output_crop[1]
+        )
+        accumulator = accumulator.narrow(
+            4, output_crop[2], accumulator.shape[4] - output_crop[2]
+        )
 
-    return out
+    return accumulator
