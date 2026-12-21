@@ -484,6 +484,51 @@ def test_nnpack_spatial_convolution_backward(shape, out_channels, padding, strid
 
 
 @pytest.mark.nnpack_spatial_convolution
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="regression for the kunlunxin chunked backward reduction",
+)
+def test_nnpack_spatial_convolution_backward_bias_cancellation():
+    # Long reduction with strong cancellation: the first two samples contribute
+    # -0.2 and the remaining four +0.1, so the exact bias gradient is zero.
+    # A serial fp32 compensated accumulator drifted to -0.139 here.
+    inp = torch.ones((6, 3, 224, 224), dtype=torch.float32, device=_CPU)
+    weight = torch.ones((1, 3, 3, 3), dtype=torch.float32, device=_CPU)
+    bias = torch.zeros((1,), dtype=torch.float32, device=_CPU)
+    upstream = torch.empty((6, 1, 224, 224), dtype=torch.float32, device=_CPU)
+    upstream[:2].fill_(-0.2)
+    upstream[2:].fill_(0.1)
+
+    res_inp = inp.clone().requires_grad_(True)
+    res_weight = weight.clone().requires_grad_(True)
+    res_bias = bias.clone().requires_grad_(True)
+    res_out = flag_gems.nnpack_spatial_convolution(
+        res_inp, res_weight, res_bias, [1, 1], [1, 1]
+    )
+    res_grads = torch.autograd.grad(res_out, (res_inp, res_weight, res_bias), upstream)
+
+    # Float64 reference for the exact gradients (the bias gradient is 0).
+    ref_inp = inp.double().requires_grad_(True)
+    ref_weight = weight.double().requires_grad_(True)
+    ref_bias = bias.double().requires_grad_(True)
+    ref_out = torch.nn.functional.conv2d(
+        ref_inp, ref_weight, ref_bias, stride=1, padding=1
+    )
+    ref_grads = torch.autograd.grad(
+        ref_out, (ref_inp, ref_weight, ref_bias), upstream.double()
+    )
+
+    assert abs(float(res_grads[2].item())) < _CONV_ATOL
+    for res_grad, ref_grad in zip(res_grads, ref_grads):
+        torch.testing.assert_close(
+            res_grad,
+            ref_grad.to(torch.float32),
+            rtol=1e-4,
+            atol=_CONV_ATOL,
+        )
+
+
+@pytest.mark.nnpack_spatial_convolution
 @pytest.mark.parametrize(
     "dtype,scenario",
     # NNPACK implements float32 only, so the special-value matrix is

@@ -27,9 +27,11 @@ Contract owned by the pinned Gems pytest:
   All arithmetic lives in the @triton.jit kernels; the host wrapper only
   validates operands, allocates outputs, reads metadata and launches kernels.
 * The tests also compare input/weight/bias gradients, so the forward is wrapped
-  in a torch.autograd.Function whose backward is three more device kernels,
-  each using the same compensated accumulation as the forward so gradient
-  reductions over N*OH*OW stay independent of summation order.
+  in a torch.autograd.Function whose backward is three more device kernels.
+  The backward kernels use a chunked Knuth TwoSum reduction (compensated
+  accumulation restarted per fixed-size chunk and folded into an outer
+  compensated accumulator) so long gradient reductions stay accurate under
+  cancellation as well as independent of summation order.
 
 Math (2-D cross-correlation, NCHW):
     out[n, oc, oh, ow] = bias[oc]
@@ -76,6 +78,13 @@ logger = logging.getLogger(__name__)
 # Per-specialization launch plan (block, options) memoized after the first
 # successful compile; see _forward for why the probe must not repeat per call.
 _FWD_PLAN = {}
+
+# Backward reductions restart the compensated accumulator every CHUNK terms:
+# TwoSum is exact for each addition, but letting the correction term itself
+# accumulate over the full N*OH*OW reduction loses precision under cancellation
+# (measured -0.139 instead of ~0 on the reviewer's 6x3x224x224 case).  Chunk
+# totals are folded into an outer TwoSum accumulator.
+_REDUCE_CHUNK = 4096
 
 
 # ---------------------------------------------------------------------------
@@ -221,6 +230,7 @@ def _bwd_dx_kernel(
     sdw,
     KH: tl.constexpr,
     KW: tl.constexpr,
+    CHUNK_OC: tl.constexpr,
 ):
     # XPU adaptation: one program owns a single input element (n, ic, ih, iw).
     # The name deliberately avoids the substring "conv": the SDNN strip-all-ir
@@ -235,28 +245,48 @@ def _bwd_dx_kernel(
     ih = tl.program_id(1)
     iw = tl.program_id(2)
 
+    # Chunked Knuth TwoSum: compensation is exact per addition, but unbounded
+    # serial accumulation of the correction term itself loses precision under
+    # cancellation.  Each chunk restarts the accumulator and folds its
+    # (sum, compensation) pair into the outer accumulator with TwoSum, keeping
+    # the outer correction small and the total reduction order-independent.
     acc = 0.0
     comp = 0.0
-    for oc_i in range(0, OC):
-        for kh_i in tl.static_range(0, KH):
-            num = ih + PH - kh_i
-            oh = num // SH
-            ok_h = (num >= 0) & (num - oh * SH == 0) & (oh < OH)
-            for kw_i in tl.static_range(0, KW):
-                numw = iw + PW - kw_i
-                ow = numw // SW
-                ok_w = (numw >= 0) & (numw - ow * SW == 0) & (ow < OW)
-                if ok_h and ok_w:
-                    gv = tl.load(g_ptr + n * sgn + oc_i * sgc + (oh * sgh + ow * sgw))
-                    wv = tl.load(
-                        w_ptr + oc_i * swo + ic * swc + (kh_i * swh + kw_i * sww)
-                    )
-                    # Knuth TwoSum keeps the reduction order-independent.
-                    v = gv * wv
-                    t = acc + v
-                    z = t - acc
-                    comp += (acc - (t - z)) + (v - z)
-                    acc = t
+    nchunks = (OC + CHUNK_OC - 1) // CHUNK_OC
+    for ci in range(0, nchunks):
+        oc_start = ci * CHUNK_OC
+        oc_end = tl.minimum(oc_start + CHUNK_OC, OC)
+        cacc = 0.0
+        ccomp = 0.0
+        for oc_i in range(oc_start, oc_end):
+            for kh_i in tl.static_range(0, KH):
+                num = ih + PH - kh_i
+                oh = num // SH
+                ok_h = (num >= 0) & (num - oh * SH == 0) & (oh < OH)
+                for kw_i in tl.static_range(0, KW):
+                    numw = iw + PW - kw_i
+                    ow = numw // SW
+                    ok_w = (numw >= 0) & (numw - ow * SW == 0) & (ow < OW)
+                    if ok_h and ok_w:
+                        gv = tl.load(
+                            g_ptr + n * sgn + oc_i * sgc + (oh * sgh + ow * sgw)
+                        )
+                        wv = tl.load(
+                            w_ptr + oc_i * swo + ic * swc + (kh_i * swh + kw_i * sww)
+                        )
+                        v = gv * wv
+                        t = cacc + v
+                        z = t - cacc
+                        ccomp += (cacc - (t - z)) + (v - z)
+                        cacc = t
+        t = acc + cacc
+        z = t - acc
+        comp += (acc - (t - z)) + (cacc - z)
+        acc = t
+        t = acc + ccomp
+        z = t - acc
+        comp += (acc - (t - z)) + (ccomp - z)
+        acc = t
     tl.store(dx_ptr + n * sdn + ic * sdc + (ih * sdh + iw * sdw), acc + comp)
 
 
@@ -290,6 +320,7 @@ def _conv_bwd_w_kernel(
     KH: tl.constexpr,
     KW: tl.constexpr,
     BLOCK_OC: tl.constexpr,
+    CHUNK: tl.constexpr,
 ):
     # XPU adaptation: one program per (ic, kh, kw), [BLOCK_OC] 1D accumulator,
     # serial over nspatial with a unique output slice, hence no atomics (the
@@ -303,25 +334,40 @@ def _conv_bwd_w_kernel(
     acc = tl.zeros((BLOCK_OC,), dtype=tl.float32)
     comp = tl.zeros((BLOCK_OC,), dtype=tl.float32)
     nspatial = N * OH * OW
-    for sp in range(0, nspatial):
-        n = sp // (OH * OW)
-        rem = sp - n * (OH * OW)
-        oh = rem // OW
-        ow = rem - oh * OW
-        ih = oh * SH - PH + kh
-        iw = ow * SW - PW + kw
-        ok = (ih >= 0) & (ih < H) & (iw >= 0) & (iw < W)
-        ih_s = tl.minimum(tl.maximum(ih, 0), H - 1)
-        iw_s = tl.minimum(tl.maximum(iw, 0), W - 1)
-        gv = tl.load(g_ptr + n * sgn + occ_s * sgc + (oh * sgh + ow * sgw))
-        gv = tl.where(ok, gv, 0.0)
-        xv = tl.load(x_ptr + n * sxn + ic * sxc + (ih_s * sxh + iw_s * sxw))
-        # Knuth TwoSum compensation: the serial loop over N*OH*OW must not
-        # drift with the accumulation length.
-        v = gv * xv
-        t = acc + v
+    nchunks = (nspatial + CHUNK - 1) // CHUNK
+    for ci in range(0, nchunks):
+        sp_start = ci * CHUNK
+        sp_end = tl.minimum(sp_start + CHUNK, nspatial)
+        cacc = tl.zeros((BLOCK_OC,), dtype=tl.float32)
+        ccomp = tl.zeros((BLOCK_OC,), dtype=tl.float32)
+        for sp in range(sp_start, sp_end):
+            n = sp // (OH * OW)
+            rem = sp - n * (OH * OW)
+            oh = rem // OW
+            ow = rem - oh * OW
+            ih = oh * SH - PH + kh
+            iw = ow * SW - PW + kw
+            ok = (ih >= 0) & (ih < H) & (iw >= 0) & (iw < W)
+            ih_s = tl.minimum(tl.maximum(ih, 0), H - 1)
+            iw_s = tl.minimum(tl.maximum(iw, 0), W - 1)
+            gv = tl.load(g_ptr + n * sgn + occ_s * sgc + (oh * sgh + ow * sgw))
+            gv = tl.where(ok, gv, 0.0)
+            xv = tl.load(x_ptr + n * sxn + ic * sxc + (ih_s * sxh + iw_s * sxw))
+            # Knuth TwoSum inside the chunk; the chunk total is folded into
+            # the outer compensated accumulator below so the long reduction
+            # over N*OH*OW cannot drift with cancellation.
+            v = gv * xv
+            t = cacc + v
+            z = t - cacc
+            ccomp += (cacc - (t - z)) + (v - z)
+            cacc = t
+        t = acc + cacc
         z = t - acc
-        comp += (acc - (t - z)) + (v - z)
+        comp += (acc - (t - z)) + (cacc - z)
+        acc = t
+        t = acc + ccomp
+        z = t - acc
+        comp += (acc - (t - z)) + (ccomp - z)
         acc = t
     tl.store(
         dw_ptr + occ_s * (IC * KH * KW) + ic * (KH * KW) + (kh * KW + kw),
@@ -346,6 +392,7 @@ def _conv_bwd_b_kernel(
     sgh,
     sgw,
     BLOCK_OC: tl.constexpr,
+    CHUNK: tl.constexpr,
 ):
     # XPU adaptation: one program per oc block, [BLOCK_OC] 1D accumulator, no
     # atomics (see _conv_bwd_w_kernel).
@@ -356,16 +403,31 @@ def _conv_bwd_b_kernel(
     acc = tl.zeros((BLOCK_OC,), dtype=tl.float32)
     comp = tl.zeros((BLOCK_OC,), dtype=tl.float32)
     nspatial = N * OH * OW
-    for sp in range(0, nspatial):
-        n = sp // (OH * OW)
-        rem = sp - n * (OH * OW)
-        oh = rem // OW
-        ow = rem - oh * OW
-        gv = tl.load(g_ptr + n * sgn + occ_s * sgc + (oh * sgh + ow * sgw))
-        # Knuth TwoSum compensation (see _conv_bwd_w_kernel).
-        t = acc + gv
+    nchunks = (nspatial + CHUNK - 1) // CHUNK
+    for ci in range(0, nchunks):
+        sp_start = ci * CHUNK
+        sp_end = tl.minimum(sp_start + CHUNK, nspatial)
+        cacc = tl.zeros((BLOCK_OC,), dtype=tl.float32)
+        ccomp = tl.zeros((BLOCK_OC,), dtype=tl.float32)
+        for sp in range(sp_start, sp_end):
+            n = sp // (OH * OW)
+            rem = sp - n * (OH * OW)
+            oh = rem // OW
+            ow = rem - oh * OW
+            gv = tl.load(g_ptr + n * sgn + occ_s * sgc + (oh * sgh + ow * sgw))
+            # Knuth TwoSum inside the chunk; folded below (see
+            # _conv_bwd_w_kernel).
+            t = cacc + gv
+            z = t - cacc
+            ccomp += (cacc - (t - z)) + (gv - z)
+            cacc = t
+        t = acc + cacc
         z = t - acc
-        comp += (acc - (t - z)) + (gv - z)
+        comp += (acc - (t - z)) + (cacc - z)
+        acc = t
+        t = acc + ccomp
+        z = t - acc
+        comp += (acc - (t - z)) + (ccomp - z)
         acc = t
     tl.store(db_ptr + occ_s, acc + comp, mask=occ_ok)
 
@@ -699,6 +761,7 @@ def _backward(shape, input, weight, grad_out):
             dx.stride(3),
             KH=kh,
             KW=kw,
+            CHUNK_OC=max(1, _REDUCE_CHUNK // (kh * kw)),
             num_warps=4,
         )
 
@@ -729,6 +792,7 @@ def _backward(shape, input, weight, grad_out):
             KH=kh,
             KW=kw,
             BLOCK_OC=max(16, _p2(oc)),
+            CHUNK=_REDUCE_CHUNK,
             num_warps=4,
         )
 
@@ -745,6 +809,7 @@ def _backward(shape, input, weight, grad_out):
             g.stride(2),
             g.stride(3),
             BLOCK_OC=max(16, _p2(oc)),
+            CHUNK=_REDUCE_CHUNK,
             num_warps=4,
         )
     return dx, dw, db
