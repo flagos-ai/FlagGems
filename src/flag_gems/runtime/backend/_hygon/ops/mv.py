@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .mm import mv as _mv
+from .mm import mv, mv_kernel
 
-
-def mv(inp, vec):
-    return _mv(inp, vec)
+__all__ = ["mv", "mv_kernel"]

@@ -46,6 +46,7 @@ from flag_gems.runtime.flagtune import _flagtune_state_key
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
 
+from .bmm.gemm import use_tuned_path
 from .gemm_config_profiles import SHARED_HCU_OPTIONS as _SHARED_HCU_OPTIONS
 from .gemm_utils import (
     HAS_FULL_LAUNCH_ARGUMENTS,
@@ -667,8 +668,11 @@ _HYGON_MM_DEFAULT_CONFIGS = _hygon_mm_configs()
     rep=10,
     benchmark_mode="replay",
     replay_refinement=(25, 100),
+    policy="flagtune",
     flagtune_op_name="mm",
     flagtune_expand_op_name="mm_hygon",
+    flagtune_op_id="flaggems/mm",
+    flagtune_variant="hygon_gemm",
     flagtune_yaml_path=EXPAND_CONFIG_FILENAME,
     prune_configs_by={"early_config_prune": _hygon_mm_edge_prune},
 )
@@ -2932,8 +2936,11 @@ def _prune_default_mv(configs, named_args, **kwargs):
     warmup=5,
     rep=10,
     replay_refinement=(25, 100),
+    policy="flagtune",
     flagtune_op_name="mv",
     flagtune_expand_op_name="mv_hygon",
+    flagtune_op_id="flaggems/mv",
+    flagtune_variant="hygon_gemv",
     prune_configs_by={"early_config_prune": _prune_default_mv},
 )
 @triton.jit
@@ -3062,6 +3069,11 @@ def _mv_out(inp, vec, out):
 def _dispatch_hygon_mv(inp, vec, out):
     """Choose the vector reduction or a matrix-instruction candidate."""
     tuner = mv_kernel.fn
+    if runtime.resolve_tuning_mode(
+        "mv", supports_cost_model=True
+    ) == runtime.TuningMode.COST_MODEL and use_tuned_path(tuner, A=inp, B=vec, C=out):
+        _launch_ordinary_mv(inp, vec, out, cost_model=True)
+        return
     if tuner._run_mode == "normal" and _launch_default_row_mv(inp, vec, out):
         return
     if tuner._run_mode == "normal" and inp.dtype == vec.dtype == out.dtype:
@@ -3114,7 +3126,7 @@ def _launch_default_row_mv(inp, vec, out):
     return True
 
 
-def _launch_ordinary_mv(inp, vec, out):
+def _launch_ordinary_mv(inp, vec, out, *, cost_model=False):
     N, M = inp.shape
     grid = lambda META: (triton.cdiv(N, META["BLOCK_N"]),)
 
@@ -3132,7 +3144,8 @@ def _launch_ordinary_mv(inp, vec, out):
             WIDE_INDEX=max(M, N) >= I32_GEMM_COORD_LIMIT
             or gemm_has_wide_storage(inp, vec, out),
             FULL_N_TILE=(
-                inp.stride(0) == 1
+                not cost_model
+                and inp.stride(0) == 1
                 and N % 128 == 0
                 and mv_kernel.fn._run_mode == "normal"
                 and runtime.resolve_tuning_mode("mv") == runtime.TuningMode.DEFAULT
@@ -3785,6 +3798,13 @@ def _dispatch_hygon_mm(a, b, c, *, fresh_output=False):
     if mm_kernel.fn._run_mode != "normal":
         _launch_ordinary_mm(a, b, c)
         return
+    if runtime.resolve_tuning_mode(
+        "mm", supports_cost_model=True
+    ) == runtime.TuningMode.COST_MODEL and use_tuned_path(
+        mm_kernel.fn, a_ptr=a, b_ptr=b, c_ptr=c
+    ):
+        _launch_ordinary_mm(a, b, c, cost_model=True)
+        return
     if _mm_splitk_partial.fn._run_mode != "normal":
         launch = _launch_mm_splitk if _splitk_eligible(a, b, c) else _launch_ordinary_mm
         launch(a, b, c)
@@ -3852,7 +3872,7 @@ def _hygon_mm_requires_edge_mask(M, N, large_tile_configs=False):
 _ordinary_mm_launches = GemmChoiceCache(maxsize=512)
 
 
-def _launch_ordinary_mm(a, b, c, *, launch_key=None):
+def _launch_ordinary_mm(a, b, c, *, launch_key=None, cost_model=False):
     plan = _ordinary_mm_launches.get(launch_key) if launch_key is not None else None
     if plan is not None:
         launch, constants = plan
@@ -3888,7 +3908,8 @@ def _launch_ordinary_mm(a, b, c, *, launch_key=None):
         )
         options = dict(
             IS_FP64=c.dtype == torch.float64,
-            MASK_EDGES=_hygon_mm_requires_edge_mask(M, N, large_tile_configs),
+            MASK_EDGES=cost_model
+            or _hygon_mm_requires_edge_mask(M, N, large_tile_configs),
             # Triton block-pointer offsets are i32 even with i64 strides.
             USE_TLE=_HYGON_TLE_LOAD_SUPPORTED and bounded_coords,
             WIDE_INDEX=wide_index,
