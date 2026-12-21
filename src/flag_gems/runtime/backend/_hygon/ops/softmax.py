@@ -20,7 +20,6 @@ import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.ops.softmax import softmax as _generic_softmax
-from flag_gems.ops.softmax import softmax_backward as _generic_softmax_backward
 from flag_gems.ops.softmax import softmax_backward_out as _generic_softmax_backward_out
 from flag_gems.ops.softmax import softmax_out as _generic_softmax_out
 from flag_gems.ops.zeros import zero_
@@ -407,11 +406,6 @@ def softmax(self, dim, half_to_float=False):
 
 def softmax_backward_out(grad_output, output, dim, input_dtype, *, grad_input):
     logger.debug("GEMS_HYGON SOFTMAX_BACKWARD_OUT")
-    if input_dtype != torch.float64 or output.dtype != torch.float64:
-        return _generic_softmax_backward_out(
-            grad_output, output, dim, input_dtype, grad_input=grad_input
-        )
-
     assert dim >= -output.ndim and dim < output.ndim, "Invalid dim"
     dim = dim % output.ndim
     M = 1
@@ -430,8 +424,16 @@ def softmax_backward_out(grad_output, output, dim, input_dtype, *, grad_input):
     if output.numel() == 0:
         return grad_input
     K = output.numel() // M // N
+    if K == 1 and input_dtype != torch.float64 and output.dtype != torch.float64:
+        return _generic_softmax_backward_out(
+            grad_output, output, dim, input_dtype, grad_input=grad_input
+        )
+    # The generic CUDA strided-slab path may launch 32 warps, above the
+    # Hygon limit of 1024 threads with 64-lane wavefronts.
     contiguous_grad = (
-        grad_input if grad_input.is_contiguous() else torch.empty_like(output)
+        grad_input
+        if grad_input.is_contiguous()
+        else torch.empty_like(output, dtype=input_dtype)
     )
 
     with torch_device_fn.device(grad_input.device):
@@ -461,8 +463,6 @@ def softmax_backward_out(grad_output, output, dim, input_dtype, *, grad_input):
 
 def softmax_backward(grad_output, output, dim, input_dtype):
     logger.debug("GEMS_HYGON SOFTMAX_BACKWARD")
-    if input_dtype != torch.float64 or output.dtype != torch.float64:
-        return _generic_softmax_backward(grad_output, output, dim, input_dtype)
     in_grad = torch.empty_like(output, dtype=input_dtype)
     return softmax_backward_out(
         grad_output, output, dim, input_dtype, grad_input=in_grad
