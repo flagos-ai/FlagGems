@@ -355,6 +355,18 @@ _PACK_BF16 = tl.constexpr(_PACK_BF16_OK)
 # to fp16 and fp32 lower fine, so bf16 keeps the device-array route.
 _BF16_SCALAR_BY_VALUE = _runtime_device.vendor_name == "nvidia"
 
+# Ascend's libdevice bitcode ships no f64 -> fp16 conversion helper either, so
+# the by-value cast ``scalar_value.to(S_DT)`` fails to link outright
+# (``ld.lld: error: undefined symbol: __truncdfhf2``, first seen through the
+# ``_foreach_minimum.Scalar`` forward).  The device-array route rounds the
+# scalar on the host with ``torch.tensor(..., dtype=S_DT)`` -- the very RTNE
+# rule the by-value cast is documented to reproduce bit for bit -- so keeping
+# Ascend off the by-value path changes no result and only gives up the ~9us
+# H2D copy the ``.Scalar`` fast path saves.  The gate is per vendor, not per
+# dtype: the f64 helper set this CANN build links against is incomplete beyond
+# fp16 as well, and one rule per vendor keeps the executor readable.
+_SCALAR_BY_VALUE = _runtime_device.vendor_name != "ascend"
+
 # ``fast_logf`` / ``fast_log2f`` / ``fast_log10f`` / ``fast_sinf`` / ``fast_cosf``
 # / ``fast_tanf`` / ``fast_expf`` are CUDA libdevice entry points.  HIP does not
 # export them (``AttributeError`` while the JIT hashes the function) and MUSA
@@ -3222,8 +3234,10 @@ def _launch_scalar_group(
     # the broadcast forms; only a real list needs the equality scan.
     if common is None:
         common = _common_scalar(vals)
-    by_value = common is not None and (
-        s_dtype is not torch.bfloat16 or _BF16_SCALAR_BY_VALUE
+    by_value = (
+        common is not None
+        and (s_dtype is not torch.bfloat16 or _BF16_SCALAR_BY_VALUE)
+        and _SCALAR_BY_VALUE
     )
     if by_value:
         scalar_buf = meta  # unused by the kernel; keeps the pointer slot valid
@@ -3782,8 +3796,10 @@ def _launch_ternary_group(
     # device buffer.  The ``.ScalarList`` form still needs the array.
     if common is None:
         common = _common_scalar(v_l)
-    by_value = common is not None and (
-        s_dtype is not torch.bfloat16 or _BF16_SCALAR_BY_VALUE
+    by_value = (
+        common is not None
+        and (s_dtype is not torch.bfloat16 or _BF16_SCALAR_BY_VALUE)
+        and _SCALAR_BY_VALUE
     )
     if by_value:
         scalar_buf = meta  # unused by the kernel; keeps the pointer slot valid
