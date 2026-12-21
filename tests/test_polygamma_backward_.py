@@ -231,12 +231,25 @@ def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False)
             ).expand(expected.shape)
         if case.grad_nan and grad.numel():
             grad = torch.full_like(grad, float("nan"))
+        # Check the native derivative separately on Ascend. A one-ulp
+        # difference in FP16 can grow to two after multiplying by grad.
+        check_derivative = (
+            flag_gems.vendor_name == "ascend"
+            and not utils.TO_CPU
+            and dtype == torch.float16
+            and case.args[1] >= 2
+        )
         expected_grad = torch.autograd.grad(
             expected,
             tuple((refs[i] for i in case.grad_inputs)),
-            utils.to_reference(grad),
+            torch.ones_like(expected) if check_derivative else utils.to_reference(grad),
             allow_unused=True,
         )
+        if check_derivative:
+            x, order = case.args
+            derivative = torch.polygamma(order + 1, x.detach().cpu().double()).half()
+            assert_tree(expected_grad[0], derivative.to(x.device))
+            expected_grad = ((grad.cpu() * derivative).to(x.device),)
         if utils.TO_CPU and dtype == torch.float16:
             expected_forward, expected_grad = polygamma_cpu_cuda_precision(
                 case, refs, utils.to_reference(grad)
