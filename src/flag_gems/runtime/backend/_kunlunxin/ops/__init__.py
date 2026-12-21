@@ -417,6 +417,7 @@ from .cast_Byte import cast_Byte  # noqa: F401
 from .cast_Char import cast_Char  # noqa: F401
 from .cast_Double import cast_Double  # noqa: F401
 from .cast_Float import cast_Float  # noqa: F401
+from .cast_Half import cast_Half  # noqa: F401
 from .cast_Long import cast_Long  # noqa: F401
 from .cast_Short import cast_Short  # noqa: F401
 from .cat import cat, cat_out
@@ -693,6 +694,7 @@ from .index_put_impl import _index_put_impl_
 from .index_reduce import index_reduce, index_reduce_, index_reduce_out
 from .index_select import index_select
 from .index_select_backward import index_select_backward
+from .indices_copy import indices_copy_out  # noqa: F401
 from .inverse import inverse
 from .ior_scalar import ior_scalar
 from .ior_tensor import ior_tensor
@@ -741,6 +743,7 @@ from .linalg_matrix_exp import linalg_matrix_exp, linalg_matrix_exp_out
 from .linalg_matrix_norm import linalg_matrix_norm, linalg_matrix_norm_out
 from .linalg_multi_dot import linalg_multi_dot_out
 from .linalg_multi_dot_kernel import linalg_multi_dot
+from .linalg_norm import linalg_norm
 from .linalg_polar import linalg_polar, linalg_polar_out
 from .linalg_slogdet import linalg_slogdet
 from .linalg_solve import linalg_solve
@@ -1641,6 +1644,7 @@ __all__ = [
     "cast_Char",
     "cast_Double",
     "cast_Float",
+    "cast_Half",
     "cast_Long",
     "cast_Short",
     "cat",
@@ -1892,6 +1896,7 @@ __all__ = [
     "index_reduce_out",
     "index_select",
     "index_select_backward",
+    "indices_copy_out",
     "inplace_fused_experts",
     "inverse",
     "ior_scalar",
@@ -1966,6 +1971,7 @@ __all__ = [
     "linalg_matrix_norm_out",
     "linalg_multi_dot",
     "linalg_multi_dot_out",
+    "linalg_norm",
     "linalg_polar",
     "linalg_polar_out",
     "linalg_slogdet",
