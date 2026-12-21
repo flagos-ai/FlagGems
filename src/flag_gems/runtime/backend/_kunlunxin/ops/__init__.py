@@ -417,6 +417,7 @@ from .cast_Byte import cast_Byte  # noqa: F401
 from .cast_Char import cast_Char  # noqa: F401
 from .cast_Double import cast_Double  # noqa: F401
 from .cast_Float import cast_Float  # noqa: F401
+from .cast_Half import cast_Half  # noqa: F401
 from .cast_Long import cast_Long  # noqa: F401
 from .cast_Short import cast_Short  # noqa: F401
 from .cat import cat, cat_out
@@ -1642,6 +1643,7 @@ __all__ = [
     "cast_Char",
     "cast_Double",
     "cast_Float",
+    "cast_Half",
     "cast_Long",
     "cast_Short",
     "cat",
