@@ -36,6 +36,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device
 from flag_gems.utils.dot_precision import dot_input_precision
 
 logger = logging.getLogger(__name__)
@@ -434,9 +435,18 @@ def _fwd_tile(dtype, cout, mtotal):
     if dtype == torch.float32:
         if mtotal >= 16384:
             return 64, 64, 4, 1
+        if device.vendor_name == "metax":
+            # MACA's 64 KiB shared-memory budget: the 256x32 tile with bk=64
+            # needs 72 KiB at one stage and fails to launch. A 128-row tile
+            # needs 40 KiB.
+            return 128, 32, 8, 1
         return 256, 32, 8, 1
     if mtotal >= 16384:
         return 256, 64, 8, 1
+    if device.vendor_name == "metax":
+        # Same 64 KiB budget: the two-stage 256x32 fp16/bf16 tile needs
+        # 72 KiB; one stage needs 36 KiB.
+        return 256, 32, 8, 1
     return 256, 32, 8, 2
 
 
