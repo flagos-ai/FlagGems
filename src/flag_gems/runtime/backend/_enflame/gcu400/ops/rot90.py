@@ -384,12 +384,17 @@ def rot90(input, k=1, dims=[0, 1]):
     Returns:
         Rotated tensor
     """
-    logger.debug("GEMS_ENFLAME ROT90")
+    logger.debug("GEMS_ENFLAME_GCU400 ROT90")
     x = input
     if not x.is_contiguous():
         x = x.contiguous()
 
     dim0, dim1 = dims[0], dims[1]
+    # ATen accepts negative plane indices; the permute bookkeeping below indexes lists directly.
+    if dim0 < 0:
+        dim0 += x.ndim
+    if dim1 < 0:
+        dim1 += x.ndim
     M = x.shape[dim0]
     N = x.shape[dim1]
 
@@ -432,8 +437,15 @@ def rot90(input, k=1, dims=[0, 1]):
 
         # Transpose, rotate 2D plane, transpose back
         x_transposed = x.permute(perm)
-        out_transposed = torch.empty(out_shape, device=x.device, dtype=x.dtype)
-        rot90_2d(x_transposed, k, [0, 1], out_transposed)
+        # The swapped plane dims (k=1/3) land on axes 0/1 in permuted space.
+        transposed_shape = [x.shape[d] for d in perm]
+        if k_norm == 1 or k_norm == 3:
+            transposed_shape[0], transposed_shape[1] = (
+                transposed_shape[1],
+                transposed_shape[0],
+            )
+        out_transposed = torch.empty(transposed_shape, device=x.device, dtype=x.dtype)
+        rot90_2d(x_transposed.contiguous(), k, [0, 1], out_transposed)
         out.copy_(out_transposed.permute(inverse_perm))
 
     return out

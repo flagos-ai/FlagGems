@@ -61,6 +61,10 @@ def _negative_value(x):
         return _flip_sign_bit(x, tl.uint32, 32)
     elif x.dtype == tl.float16 or x.dtype == tl.bfloat16:
         return _flip_sign_bit(x, tl.uint16, 16)
+    elif x.dtype == tl.float8e4nv or x.dtype == tl.float8e5:
+        # fp8 has no subtract in the gcu LLVM lowering; negate in float32 and
+        # let the fp32 -> fp8 store cast land the result.
+        return -(x.to(tl.float32))
     else:
         return -x
 
@@ -269,7 +273,7 @@ def _needs_graph_op(inp):
 def neg(A):
     if _needs_graph_op(A):
         return torch.ops.flag_gems._neg_graph_v1.default(A)
-    logger.debug("GEMS_ENFLAME NEG")
+    logger.debug("GEMS_ENFLAME_GCU400 NEG")
     if torch.is_grad_enabled() and A.requires_grad:
         return NegFunction.apply(A)
     return _neg_forward(A)
@@ -278,7 +282,7 @@ def neg(A):
 def neg_(A):
     if _needs_graph_op(A):
         return torch.ops.flag_gems._neg_inplace_graph_v1.default(A)
-    logger.debug("GEMS_ENFLAME NEG_")
+    logger.debug("GEMS_ENFLAME_GCU400 NEG_")
     if not A.is_contiguous():
         # In-place through the strided kernel keeps the storage-aliasing
         # semantics without the contiguous copy / copy_() round trip.

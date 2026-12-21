@@ -282,4 +282,5 @@ class Gelu(torch.autograd.Function):
 
 
 def gelu(A, *, approximate="none"):
+    logger.debug("GEMS_SPACEMIT GELU")
     return Gelu.apply(A, approximate)

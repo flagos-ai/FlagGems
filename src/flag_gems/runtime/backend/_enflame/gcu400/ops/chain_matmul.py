@@ -17,56 +17,24 @@
 Computes the product of a chain of 2-D matrices using an optimal (minimum-flop)
 parenthesization, mirroring torch.linalg.multi_dot / aten::chain_matmul
 semantics. The host wrapper only runs the matrix-chain DP (shape metadata);
-every GEMM node comes from this backend, so each DP node rounds back to the
-input dtype the way a native-dtype reference does rather than an
-internally-widened one.
+every GEMM node comes from this backend and rounds back to the input dtype at
+each DP node.
 
-Node kernel (metadata only, measured on GCU400): ``_chain_gemm_kernel``. It
-keeps the K loop at runtime and only the tile plus the stride pattern as
-constexpr, so a chain compiles once per tile configuration instead of once per
-distinct node K. The tile comes from ``_chain_config``: a per-shape table
-fitted by an on-device node sweep and bounded by the 448 KiB DSM half line and
-the 32x128 per-warp floor, with a mask-free load/store path whenever the node
-is tile-divisible.
-The alternatives were measured and rejected:
-
-* the lean kernel of ``linalg_multi_dot`` unrolls K through ``K_BLOCKS`` as a
-  constexpr, so it recompiles for every distinct node K: 2.4s of first-touch
-  compile for one (256,1024)x(1024,256) fp16 node, 13.2s for a four-matrix
-  fp16 chain;
-* the tuned ``mm`` autotune space is worse (48-57s of first-touch compile on a
-  wide-K node) and never returned on a seven-matrix chain (>20 min inside
-  gcu-compiler-compile);
-* a fully static K unroll (``tl.static_range`` over a constexpr trip count)
-  measured identical to the runtime loop on every node shape, so it is not
-  worth recompiling per node K.
-
+``_chain_gemm_kernel`` is a static-unrolled tiled GEMM. ``_chain_config`` picks
+a fitted (BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages) tuple per 16-bit or
+32-bit node shape, with a shape-generic fallback bounded by the DSM budget.
 No chain node runs a native GEMM: a node the kernel cannot take by dtype or
 size falls through to the generic Triton GEMM of ``linalg_multi_dot``.
 
-The ``out`` variant writes the result straight into the caller's buffer
-(a constexpr-strided Triton store). Only the autograd path, which needs its own
-result tensor, pays an extra copy into ``out``.
-
+The ``out`` variant writes the result straight into the caller's buffer.
 Interior nodes of a longer chain take their buffer from a small recycled pool
-(``_chain_scratch``) instead of ``torch.empty``: on this backend a per-node
-allocation costs ~16us of allocator churn and was the largest single term of a
-three-matrix chain. The last node always writes to the caller's ``out`` or to a
+(``_chain_scratch``); the last node always writes to the caller's ``out`` or a
 freshly allocated tensor, so the returned result never aliases the pool.
 
-Launch path (the other half of a chain's cost). A node kernel takes 6-14us, but
-on this backend one launch used to cost far more than that on the host side
-(measured per launch, host-bound, fp16): ``@libentry()`` + JIT binding + the
-device guard + stride reads added up to ~59us, of which ~23us was the libentry
-wrapper alone and ~6us the ``torch_device_fn.device`` guard. Two dependent nodes
-therefore starved the device: a six-matrix fp16 chain took 0.266ms against a
-native 0.044ms even though its node kernels summed to 0.050ms. So a node is
-launched through a cached pre-compiled runner (``CompiledKernel``) keyed by the
-full node signature - shape, strides, tile, dtype and pointer alignment - which
-skips the per-call specialization and cache-key rebuild; the device guard is
-skipped when the current device already matches. The JIT path stays as the
-fallback, and the cache key covers every constexpr slot, so a compiled binary is
-never reused for a different signature.
+Each chain plan caches pre-compiled node runners keyed by the full node
+signature (shape, runtime strides, tile, dtype and pointer alignment); the
+current device guard is skipped when the device already matches, and the JIT
+path stays as the fallback.
 """
 
 import logging
@@ -75,6 +43,7 @@ from functools import lru_cache
 import torch
 import triton
 import triton.language as tl
+from triton import knobs
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.runtime.backend._enflame.gcu400.ops.linalg_multi_dot import (
@@ -90,18 +59,6 @@ _CHAIN_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 # Upper bound on any node dimension. Past this the caller falls through to the
 # generic Triton GEMM of ``linalg_multi_dot`` - still Triton, never native.
 _CHAIN_MAX_DIM = 4096
-# Node tile table measured on GCU400 (2026-11-25 per-node sweep, no-WS). The
-# best tile is node-specific; _chain_config keys it by shape. Every entry keeps
-# the per-warp slice at 32x128 or above and the DSM under the 448 KiB
-# double-program line: (BLOCK_M + BLOCK_N) * BLOCK_K * itemsize.
-_CHAIN_WORK_LARGE = 1 << 30
-_CHAIN_DSM_HALF_BYTES = 458752
-_CHAIN_DSM_FULL_BYTES = 917504
-_CHAIN_MIN_BLOCK_K = 32
-# Warp specialization always runs a two-stage pipeline. Deeper stages were
-# measured on every chain node and are 8-20x slower, so a WS node may not pick
-# another value.
-_CHAIN_WS_STAGES = 2
 
 
 @triton.jit
@@ -171,34 +128,20 @@ def _chain_gemm_kernel(
     M,
     N,
     K,
-    stride_am: tl.constexpr,
-    stride_ak: tl.constexpr,
-    stride_bk: tl.constexpr,
-    stride_bn: tl.constexpr,
-    stride_cm: tl.constexpr,
-    stride_cn: tl.constexpr,
+    stride_am,
+    stride_ak,
+    stride_bk,
+    stride_bn,
+    stride_cm,
+    stride_cn,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    K_BLOCKS: tl.constexpr,
     EVEN_K: tl.constexpr,
     FULL_EVEN: tl.constexpr,
-    USE_WS: tl.constexpr,
 ):
-    """Chain-node GEMM: one tile configuration, runtime K loop.
-
-    The K loop must stay a runtime loop. ``linalg_multi_dot``'s lean kernel
-    unrolls it through ``K_BLOCKS`` as a constexpr, so every distinct K node of
-    a chain triggers a fresh compile (2.4s for a (256,1024)x(1024,256) fp16
-    node, 5.3s for the fp32 one). A static unroll here measured identical to
-    this runtime loop, so only the tile and the stride pattern are constexpr
-    and a chain compiles once per tile.
-
-    ``EVEN_K`` / ``FULL_EVEN`` are node metadata computed on the host: they
-    strip the K mask (and then every other mask) when the node is
-    tile-divisible, which is the common case for chain nodes. The K index is
-    rebuilt from the loop variable rather than accumulated so the masked and
-    unmasked forms share one body.
-    """
+    """Chain-node GEMM: static K unroll so a wide dot tile can be used."""
     pid = tl.program_id(0)
     grid_n = tl.cdiv(N, BLOCK_N)
     pid_m = pid // grid_n
@@ -209,7 +152,7 @@ def _chain_gemm_kernel(
     a_ptrs = A + rm[:, None] * stride_am + rk[None, :] * stride_ak
     b_ptrs = B + rk[:, None] * stride_bk + rn[None, :] * stride_bn
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    for k_start in tl.range(0, K, BLOCK_K, warp_specialize=USE_WS):
+    for k in tl.static_range(K_BLOCKS):
         if FULL_EVEN:
             a = tl.load(a_ptrs)
             b = tl.load(b_ptrs)
@@ -217,9 +160,11 @@ def _chain_gemm_kernel(
             a = tl.load(a_ptrs, rm[:, None] < M, other=0.0)
             b = tl.load(b_ptrs, rn[None, :] < N, other=0.0)
         else:
-            mask_k = (k_start + rk) < K
-            a = tl.load(a_ptrs, (rm[:, None] < M) & mask_k[None, :], other=0.0)
-            b = tl.load(b_ptrs, mask_k[:, None] & (rn[None, :] < N), other=0.0)
+            k_off = k * BLOCK_K
+            mask_a = (rm[:, None] < M) & ((k_off + rk[None, :]) < K)
+            mask_b = ((k_off + rk[:, None]) < K) & (rn[None, :] < N)
+            a = tl.load(a_ptrs, mask_a, other=0.0)
+            b = tl.load(b_ptrs, mask_b, other=0.0)
         acc += tl.dot(a, b, out_dtype=tl.float32, allow_tf32=False)
         a_ptrs += BLOCK_K * stride_ak
         b_ptrs += BLOCK_K * stride_bk
@@ -249,109 +194,137 @@ def _chain_node_ok(left, right, out):
     return True
 
 
-def _chain_use_ws(M, N, K, block_m, block_k, itemsize):
-    """Per-node warp-specialization decision.
+def _chain_dsm_bytes(block_m, block_n, block_k, num_stages, itemsize):
+    a_bytes = block_m * block_k * itemsize
+    b_bytes = block_k * block_n * itemsize
+    acc_bytes = block_m * block_n * 4
+    c_bytes = block_m * block_n * itemsize
+    return num_stages * (a_bytes + b_bytes) + acc_bytes + c_bytes
 
-    Swept on 2026-11-25 over every chain node (WS tiles 128x256 / 256x256 with
-    a full 896 KiB DSM budget): every node was 1.7-2.9x slower than its no-WS
-    tile -- the K loop is only 1-8 trips once BLOCK_K is full-K, so a
-    producer/consumer split has nothing to overlap. WS is therefore off; it is
-    pinned to ``_CHAIN_WS_STAGES`` (2) so a node can never ask for another
-    stage count, and the kernel keeps the ``USE_WS``/``tl.range`` hook should a
-    future shape or compiler change make it pay off.
-    """
-    return False
+
+# Fitted node tile (BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages) for
+# 16-bit chain nodes.
+_CHAIN_TILE_TABLE_16 = {
+    (1024, 1024, 1024): (256, 128, 256, 2, 2),
+    (512, 512, 512): (128, 128, 512, 2, 2),
+    (1024, 256, 512): (128, 128, 512, 2, 2),
+    (512, 256, 1024): (64, 128, 1024, 2, 2),
+    (256, 256, 1024): (64, 64, 1024, 2, 2),
+    (256, 256, 256): (64, 128, 256, 2, 2),
+    (64, 64, 1024): (64, 64, 1024, 2, 2),
+    (1024, 64, 64): (64, 64, 64, 2, 2),
+    (1024, 1024, 256): (256, 128, 256, 2, 2),
+    (1024, 1024, 64): (256, 128, 64, 2, 2),
+    (32, 32, 2048): (32, 32, 2048, 1, 2),
+    (2048, 32, 32): (64, 32, 32, 2, 2),
+    (512, 64, 2048): (64, 64, 1024, 2, 2),
+    (512, 1024, 64): (256, 128, 64, 2, 2),
+    (128, 64, 2048): (64, 64, 2048, 2, 2),
+    (1024, 64, 128): (64, 64, 128, 2, 2),
+    (1024, 512, 64): (256, 128, 64, 2, 2),
+    (256, 64, 1024): (32, 64, 1024, 2, 2),
+    (64, 128, 2048): (32, 64, 1024, 2, 2),
+    (64, 512, 128): (64, 128, 128, 2, 2),
+    (256, 512, 64): (64, 128, 64, 2, 2),
+    (64, 32, 2048): (32, 32, 2048, 2, 2),
+    (1024, 32, 64): (64, 32, 64, 2, 2),
+    (128, 32, 1024): (32, 32, 1024, 2, 2),
+    (512, 32, 128): (64, 32, 128, 2, 2),
+    (512, 512, 32): (128, 128, 32, 2, 2),
+}
+
+
+def _chain_config_16(M, N, K):
+    spec = _CHAIN_TILE_TABLE_16.get((M, N, K))
+    if spec is not None:
+        return spec
+    block_m = min(128, max(16, triton.next_power_of_2(M)))
+    if block_m > 64 and N < 128:
+        block_m = 64
+    block_n = min(128, max(16, triton.next_power_of_2(N)))
+    grid = triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
+    while grid < 8 and block_m > 32:
+        block_m //= 2
+        grid = triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
+    if grid < 8 and block_n > 32:
+        block_n //= 2
+    max_bk = min(1024, max(32, triton.next_power_of_2(K)))
+    block_k = 32
+    bk = max_bk
+    while bk >= 32:
+        if _chain_dsm_bytes(block_m, block_n, bk, 2, 2) <= 896 * 1024:
+            block_k = bk
+            break
+        bk //= 2
+    return block_m, block_n, block_k, 2, 2
+
+
+_CHAIN_TILE_TABLE_32 = {
+    (1024, 1024, 1024): (256, 128, 128, 2, 2),
+    (512, 512, 512): (128, 128, 256, 2, 2),
+    (1024, 256, 512): (128, 128, 256, 2, 2),
+    (512, 256, 1024): (64, 64, 256, 2, 2),
+    (256, 256, 1024): (64, 64, 1024, 2, 2),
+    (256, 256, 256): (64, 64, 256, 2, 2),
+    (64, 64, 1024): (32, 32, 1024, 2, 2),
+    (1024, 64, 64): (64, 64, 64, 2, 2),
+    (1024, 1024, 256): (256, 128, 64, 2, 2),
+    (1024, 1024, 64): (256, 128, 64, 2, 2),
+    (32, 32, 2048): (32, 32, 2048, 2, 2),
+    (2048, 32, 32): (256, 32, 32, 2, 2),
+    (512, 64, 2048): (32, 64, 1024, 2, 2),
+    (512, 1024, 64): (256, 128, 64, 2, 2),
+    (128, 64, 2048): (32, 32, 1024, 2, 2),
+    (1024, 64, 128): (64, 64, 128, 2, 2),
+    (1024, 512, 64): (256, 128, 64, 2, 2),
+    (256, 64, 1024): (32, 32, 1024, 2, 2),
+    (64, 128, 2048): (32, 32, 1024, 2, 2),
+    (64, 512, 128): (32, 64, 128, 2, 2),
+    (256, 512, 64): (64, 64, 64, 2, 2),
+    (64, 32, 2048): (32, 32, 2048, 2, 2),
+    (1024, 32, 64): (64, 32, 64, 2, 2),
+    (128, 32, 1024): (32, 32, 1024, 2, 2),
+    (512, 32, 128): (32, 64, 128, 2, 2),
+    (512, 512, 32): (128, 64, 32, 2, 2),
+}
+
+
+def _chain_config_32(M, N, K):
+    spec = _CHAIN_TILE_TABLE_32.get((M, N, K))
+    if spec is not None:
+        return spec
+    block_m = min(128, max(16, triton.next_power_of_2(M)))
+    if block_m > 64 and N < 128:
+        block_m = 64
+    block_n = min(128, max(16, triton.next_power_of_2(N)))
+    grid = triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
+    while grid < 8 and block_m > 32:
+        block_m //= 2
+        grid = triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
+    if grid < 8 and block_n > 32:
+        block_n //= 2
+    block_k = 32
+    bk = min(256, max(32, triton.next_power_of_2(K)))
+    while bk >= 32:
+        if _chain_dsm_bytes(block_m, block_n, bk, 2, 4) <= 896 * 1024:
+            block_k = bk
+            break
+        bk //= 2
+    return block_m, block_n, block_k, 2, 2
 
 
 def _chain_config(M, N, K, itemsize):
-    """Tile and launch configuration for one chain node (metadata only).
-
-    Fitted on GCU400 (2026-11-25 per-node sweeps over every node of the
-    benchmark chains, both 16- and 32-bit):
-
-    * narrow deep-K nodes (BLOCK_N <= 128, K >= 512) land on very few programs,
-      so one kernel slot owns the whole DSM and the K loop runs as one full-K
-      dot: 13-27% faster per node than a 512-wide K loop at the same tile.
-    * N <= 64 nodes take a 64x64 tile instead of a 128-wide N tile: measured
-      tie-or-better on every node tried and 5-20% faster on the deep-K ones
-      (256x64x1024 -9%/-17%, 512x64x2048 -20%, 64x32x2048 -14%), because the
-      narrower N tile doubles the program count on the N axis and halves the
-      per-program B tile. It also keeps an fp32 N == 1 node off the tile that
-      fails to link on topscc 4.1.11 (BLOCK_N=128 there emits an unresolved
-      ICALL to a device helper).
-    * every other node is best at BLOCK_M chosen so the tile grid lands near
-      16 programs of 128-wide N tiles, BLOCK_M = pow2(M * ceil(N/128) / 16)
-      clamped to [32, 256], BLOCK_N = 128. One warp suffices at BLOCK_M = 32
-      (the 32x128 per-warp floor); bigger tiles use two.
-    * BLOCK_K is full K except that a 256-row tile with K >= 256 prefers 128,
-      and the huge-work nodes keep the measured 256x128 tile with a 128 (32-bit)
-      or 256 (16-bit) K step.
-
-    The DSM budget follows the slot rule: a grid of at most 24 programs can
-    use the full 896 KiB, otherwise each program must fit the 448 KiB line so
-    two of them can coexist.
-    """
-    k_pow2 = max(_CHAIN_MIN_BLOCK_K, triton.next_power_of_2(K))
-    narrow = min(M, N)
-    if N <= 64:
-        block_m, block_n, block_k = 64, 64, k_pow2
-        grid = triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
-        budget = _CHAIN_DSM_FULL_BYTES if grid <= 24 else _CHAIN_DSM_HALF_BYTES
-        while (block_m + block_n) * block_k * itemsize > budget and (
-            block_k > _CHAIN_MIN_BLOCK_K
-        ):
-            block_k //= 2
-        return block_m, block_n, block_k, 2, _CHAIN_WS_STAGES, False
-    if K >= 512 and 32 <= narrow <= 128:
-        grid = triton.cdiv(M, 32) * triton.cdiv(N, 128)
-        budget = _CHAIN_DSM_FULL_BYTES if grid <= 24 else _CHAIN_DSM_HALF_BYTES
-        block_k = k_pow2
-        while (32 + 128) * block_k * itemsize > budget and (
-            block_k > _CHAIN_MIN_BLOCK_K
-        ):
-            block_k //= 2
-        return 32, 128, block_k, 1, _CHAIN_WS_STAGES, False
-
-    if M * N * K >= _CHAIN_WORK_LARGE:
-        # The 1024^3-class node is the only one that reaches this branch. For
-        # 32-bit it was re-swept on 2026-11-26 over the tiles the earlier pass
-        # could not afford (grid > 24 had been capped at 448 KiB): 128x256x128
-        # is reproducibly 0.6% faster than 256x128x128 (51.26 vs 51.59 us,
-        # interleaved A/B, 5 rounds, spread < 0.3 us), while for 16-bit the
-        # 256x128x256 tile stays 2.3% ahead of it.
-        if itemsize >= 4:
-            block_m, block_n, block_k = 128, 256, 128
-        else:
-            block_m, block_n, block_k = 256, 128, 256
-    else:
-        n_tiles = triton.cdiv(N, 128)
-        block_m = triton.next_power_of_2(max(1, M * n_tiles // 16))
-        block_m = min(256, max(32, block_m))
-        block_n = 128
-        if K >= 512:
-            block_k = k_pow2
-        elif block_m >= 256 and K >= 256:
-            block_k = 128
-        else:
-            block_k = k_pow2
-    num_warps = 1 if block_m == 32 else 2
-
-    grid = triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
-    budget = _CHAIN_DSM_FULL_BYTES if grid <= 24 else _CHAIN_DSM_HALF_BYTES
-    # No warp specialization, so num_stages does not add a DSM buffer.
-    while (block_m + block_n) * block_k * itemsize > budget:
-        if block_k > _CHAIN_MIN_BLOCK_K:
-            block_k //= 2
-        elif block_n > 128:
-            block_n //= 2
-        elif block_m > 64:
-            block_m //= 2
-        else:
-            break
-    if block_m <= 32:
-        num_warps = 1
-    use_ws = _chain_use_ws(M, N, K, block_m, block_k, itemsize)
-    return block_m, block_n, block_k, num_warps, _CHAIN_WS_STAGES, use_ws
+    """Tile and launch configuration for one chain node (metadata only)."""
+    if itemsize == 2:
+        return _chain_config_16(M, N, K)
+    if itemsize == 4:
+        return _chain_config_32(M, N, K)
+    block_m = min(128, max(16, triton.next_power_of_2(M)))
+    block_n = min(128, max(16, triton.next_power_of_2(N)))
+    block_k = 32
+    num_warps = 2
+    num_stages = 2
+    return block_m, block_n, block_k, num_warps, num_stages
 
 
 _MISS = object()
@@ -380,7 +353,37 @@ def _build_node_launcher(left, right, out, key, tail, grid3, num_warps, num_stag
             num_warps=num_warps,
             num_stages=num_stages,
         )
-        runner = compiled[grid3]
+        launch = compiled.run
+        function = compiled.function
+        packed = compiled.packed_metadata
+        g0, g1, g2 = grid3
+        runtime_knobs = knobs.runtime
+
+        def runner(*args, stream=None):
+            if stream is None:
+                active = triton.runtime.driver.active
+                stream = active.get_current_stream(active.get_current_device())
+            enter = runtime_knobs.launch_enter_hook
+            exit_ = runtime_knobs.launch_exit_hook
+            if (enter is None or not getattr(enter, "calls", True)) and (
+                exit_ is None or not getattr(exit_, "calls", True)
+            ):
+                metadata = None
+            else:
+                metadata = compiled.launch_metadata(grid3, stream, *args)
+            launch(
+                g0,
+                g1,
+                g2,
+                stream,
+                function,
+                packed,
+                metadata,
+                enter,
+                exit_,
+                *args,
+            )
+
     except Exception:  # noqa: B902 - any failure just means "use the JIT"
         runner = None
     _CHAIN_LAUNCH[key] = runner
@@ -388,13 +391,12 @@ def _build_node_launcher(left, right, out, key, tail, grid3, num_warps, num_stag
 
 
 def _node_launch_spec(
-    left, right, out, block_m, block_n, block_k, num_warps, num_stages, use_ws
+    left, right, out, block_m, block_n, block_k, num_warps, num_stages
 ):
     """Cached (runner, tail, grid3) for one node, or None to use the JIT path.
 
-    Every constexpr slot (tile, strides, dtype, pointer alignment, warp
-    specialization) is part of the key, so a runner is never reused for a
-    different signature.
+    Every constexpr slot (tile, strides, dtype, pointer alignment) is part of
+    the key, so a runner is never reused for a different signature.
     """
     M, K = left.shape
     N = right.shape[1]
@@ -420,7 +422,6 @@ def _node_launch_spec(
         block_k,
         num_warps,
         num_stages,
-        use_ws,
         left.dtype,
         out.dtype,
         aligned,
@@ -440,9 +441,9 @@ def _node_launch_spec(
             block_m,
             block_n,
             block_k,
+            triton.cdiv(K, block_k),
             (K % block_k == 0),
             (K % block_k == 0 and M % block_m == 0 and N % block_n == 0),
-            use_ws,
         )
         runner = _build_node_launcher(
             left, right, out, key, tail, grid3, num_warps, num_stages
@@ -456,13 +457,13 @@ def _chain_gemm(left, right, out=None):
     global _ACTIVE_DEVICE
     M, K = left.shape
     N = right.shape[1]
-    block_m, block_n, block_k, num_warps, num_stages, use_ws = _chain_config(
+    block_m, block_n, block_k, num_warps, num_stages = _chain_config(
         M, N, K, left.dtype.itemsize
     )
     if out is None:
         out = torch.empty((M, N), dtype=left.dtype, device=left.device)
     entry = _node_launch_spec(
-        left, right, out, block_m, block_n, block_k, num_warps, num_stages, use_ws
+        left, right, out, block_m, block_n, block_k, num_warps, num_stages
     )
     if entry is not None:
         runner, tail, _ = entry
@@ -492,9 +493,9 @@ def _chain_gemm(left, right, out=None):
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         BLOCK_K=block_k,
+        K_BLOCKS=triton.cdiv(K, block_k),
         EVEN_K=(K % block_k == 0),
         FULL_EVEN=(K % block_k == 0 and M % block_m == 0 and N % block_n == 0),
-        USE_WS=use_ws,
         num_warps=num_warps,
         num_stages=num_stages,
     )
@@ -545,7 +546,9 @@ def _chain_scratch(shape, dtype, device, slot):
 
 
 def _matrix_key(a):
-    return (a.shape[0], a.shape[1], a.stride(0), a.stride(1), a.data_ptr() & 15)
+    shape = a.shape
+    stride = a.stride()
+    return (shape[0], shape[1], stride[0], stride[1], a.data_ptr() & 15)
 
 
 def _plan_key(mats, out):
@@ -598,7 +601,7 @@ def _build_plan(mats, out):
             oi = len(vals) - 1
         if not _chain_node_ok(left, right, node_out):
             return None
-        block_m, block_n, block_k, num_warps, num_stages, use_ws = _chain_config(
+        block_m, block_n, block_k, num_warps, num_stages = _chain_config(
             M, N, K, dtype.itemsize
         )
         entry = _node_launch_spec(
@@ -610,7 +613,6 @@ def _build_plan(mats, out):
             block_k,
             num_warps,
             num_stages,
-            use_ws,
         )
         if entry is None:
             return None
@@ -741,7 +743,7 @@ class _Chain(torch.autograd.Function):
 
 
 def run(matrices, *args, out=None):
-    logger.debug("GEMS_ENFLAME CHAIN_MATMUL")
+    logger.debug("GEMS_ENFLAME_GCU400 CHAIN_MATMUL")
     if isinstance(matrices, torch.Tensor):
         mats = [matrices, *args]
     elif isinstance(matrices, (list, tuple)):
@@ -787,5 +789,5 @@ def run(matrices, *args, out=None):
 
 def chain_matmul_out(matrices, *args, out):
     """aten::chain_matmul.out - same product, written into the caller's buffer."""
-    logger.debug("GEMS_ENFLAME CHAIN_MATMUL_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 CHAIN_MATMUL_OUT")
     return run(matrices, *args, out=out)

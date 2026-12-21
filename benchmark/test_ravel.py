@@ -49,6 +49,13 @@ class RavelBenchmark(base.Benchmark):
     def get_input_iter(self, cur_dtype):
         for shape in self.shapes:
             inp = torch.randn(shape, dtype=cur_dtype, device=self.device)
+            # Strided view with the same logical shape: ravel takes the copy
+            # path, so the native baseline launches a device kernel here (and
+            # the benchmark measures both view and copy paths).
+            base = torch.randn(
+                *shape[:-1], shape[-1] * 2, dtype=cur_dtype, device=self.device
+            )
+            yield (base[..., ::2],)
             yield (inp,)
 
 
