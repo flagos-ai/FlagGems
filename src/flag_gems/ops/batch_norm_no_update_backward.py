@@ -197,15 +197,18 @@ def batch_norm_no_update_backward_kernel(
             )
     else:
         # Chunked: park the raw partials in the scratch row; the finalize
-        # kernel folds them and casts exactly once per channel.
+        # kernel folds them and casts exactly once per channel. The partial
+        # is stored in the scratch's element type, so a non-NVIDIA vendor
+        # never emits a 64-bit-float store.
         if weight_grad_mask:
             tl.store(
                 feat_pid * nchunk + chunk_pid + weight_grad_pointer,
-                term1.to(tl.float64),
+                term1.to(weight_grad_pointer.dtype.element_ty),
             )
         if bias_grad_mask:
             tl.store(
-                feat_pid * nchunk + chunk_pid + bias_grad_pointer, term2.to(tl.float64)
+                feat_pid * nchunk + chunk_pid + bias_grad_pointer,
+                term2.to(bias_grad_pointer.dtype.element_ty),
             )
 
 
@@ -335,11 +338,18 @@ def batch_norm_no_update_backward(
         )
 
     if needs_reduce and nchunk > 1:
+        # The partials are held in the accumulator dtype (fp64 on NVIDIA,
+        # fp32 elsewhere -- see the acc_dtype policy above).
+        partial_dtype = (
+            torch.float64
+            if input.dtype == torch.float64 and _IS_NVIDIA
+            else torch.float32
+        )
         w_partial = torch.empty(
-            (feat_dim, nchunk), dtype=torch.float64, device=input.device
+            (feat_dim, nchunk), dtype=partial_dtype, device=input.device
         )
         b_partial = torch.empty(
-            (feat_dim, nchunk), dtype=torch.float64, device=input.device
+            (feat_dim, nchunk), dtype=partial_dtype, device=input.device
         )
     else:
         nchunk = 1
