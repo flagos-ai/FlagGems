@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 import flag_gems
+from flag_gems.ops._safe_softmax import _SafeSoftmaxFunction
 
 _MAX_GRID_X = 65535  # device grid-dimension limit (Ascend coreDim <= 65535)
 
@@ -135,7 +136,7 @@ def _safe_softmax_wide_kernel(
         row_id += row_step
 
 
-def _safe_softmax(x: torch.Tensor, dim: int = -1, dtype: torch.dtype = None):
+def _safe_softmax_forward(x: torch.Tensor, dim: int = -1, dtype: torch.dtype = None):
     logger.debug("GEMS _SAFE_SOFTMAX")
     assert (
         x.device.type == flag_gems.device
@@ -210,3 +211,30 @@ def _safe_softmax(x: torch.Tensor, dim: int = -1, dtype: torch.dtype = None):
         out = out.permute(inv_perm)
 
     return out
+
+
+class _SafeSoftmaxFunction(_SafeSoftmaxFunction):
+    """Ascend forward wired into the shared autograd bridge.
+
+    The plain forward above fills a freshly allocated buffer in place, so its
+    result is a detached leaf -- without the Function the dispatcher path (an
+    Autograd-key fallthrough) returns a tensor with ``grad_fn is None`` and the
+    Triton backward of ``safe_softmax_backward`` is never reached (cf. the
+    ``acosh`` / ``_AscendAcoshFunction`` precedent).  Only ``forward`` differs:
+    the ascend kernels replace the generic one; ``backward`` is inherited and
+    calls the shared ``safe_softmax_backward``.
+    """
+
+    @staticmethod
+    def forward(ctx, x, dim, dtype=None):
+        out = _safe_softmax_forward(x, dim, dtype)
+        ctx.dim = dim
+        ctx.output_dtype = out.dtype
+        # Stash the forward output for the backward; it is a saved tensor, so
+        # autograd keeps it alive without holding the whole graph.
+        ctx.save_for_backward(out)
+        return out
+
+
+def _safe_softmax(x: torch.Tensor, dim: int = -1, dtype: torch.dtype = None):
+    return _SafeSoftmaxFunction.apply(x, dim, dtype)
