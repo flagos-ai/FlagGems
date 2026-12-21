@@ -23,6 +23,15 @@ import torch
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
 
+from .index_put_impl_backward_ import (
+    _LAUNCH_NW4,
+    _cdiv,
+    _gather_block_c,
+    _gather_block_i,
+    _gather_kernel,
+    _launch_cached,
+)
+
 logger = logging.getLogger(__name__)
 
 GCU_MAX_GRID_Y = 255
@@ -502,8 +511,7 @@ class IndexFunction:
 _index_func = IndexFunction()
 
 
-def index(inp, indices):
-    logger.debug("GEMS_ENFLAME_GCU400 INDEX")
+def _index_forward(inp, indices):
     original_indices = list(indices)
     indices = list(indices)
 
@@ -646,6 +654,115 @@ def index(inp, indices):
         out = result
 
     return out.contiguous()
+
+
+def index_backward(grad_output, indices, input_size):
+    logger.debug("GEMS_ENFLAME_GCU400 INDEX_BACKWARD")
+    from .index_put import index_put_
+
+    compute_dtype = (
+        torch.float32
+        if grad_output.dtype in (torch.float16, torch.bfloat16)
+        else grad_output.dtype
+    )
+    inp = torch.zeros(input_size, dtype=compute_dtype, device=grad_output.device)
+    out = index_put_(inp, list(indices), grad_output.to(compute_dtype), accumulate=True)
+    return out.to(grad_output.dtype)
+
+
+class IndexOpFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, inp, indices):
+        ctx.indices = list(indices)
+        ctx.input_size = tuple(inp.shape)
+        return _index_forward(inp, indices)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        return (
+            index_backward(grad_output, ctx.indices, ctx.input_size),
+            None,
+        )
+
+
+def _fast_index_1d(inp, idx):
+    if inp.ndim < 1 or inp.is_complex():
+        return None
+    if idx.dtype not in (torch.int64, torch.int32) or idx.ndim != 1:
+        return None
+    if inp.device != idx.device:
+        return None
+    if not (inp.is_contiguous() and idx.is_contiguous()):
+        return None
+    if (inp.data_ptr() & 15) or (idx.data_ptr() & 15):
+        return None
+    M = idx.numel()
+    out = torch.empty((M,) + tuple(inp.shape[1:]), dtype=inp.dtype, device=inp.device)
+    numel = inp.numel()
+    if M == 0 or numel == 0:
+        return out
+    sub = inp.shape[0]
+    inner = numel // sub
+    if inner == 0:
+        return out
+    stride0 = inp.stride(0)
+    block_c = _gather_block_c(inner)
+    block_i = _gather_block_i(M, block_c)
+    grid = (
+        _cdiv(M, block_i),
+        min(_cdiv(inner, block_c), 255),
+    )
+    _launch_cached(
+        _gather_kernel,
+        grid,
+        (
+            inp,
+            out,
+            out,
+            idx,
+            idx,
+            idx,
+            idx,
+            M,
+            inner,
+            stride0,
+            0,
+            0,
+            0,
+            sub,
+            1,
+            1,
+            1,
+        ),
+        ("N_IDX", "ZERO_SELF", "BLOCK_I", "BLOCK_C"),
+        (1, False, block_i, block_c),
+        _LAUNCH_NW4,
+        key=(
+            inp.dtype,
+            idx.dtype,
+            M,
+            inner,
+            stride0,
+            sub,
+            block_c,
+            block_i,
+        ),
+    )
+    return out
+
+
+def index(inp, indices):
+    logger.debug("GEMS_ENFLAME_GCU400 INDEX")
+    grad_needed = (
+        torch.is_grad_enabled() and isinstance(inp, torch.Tensor) and inp.requires_grad
+    )
+    if not grad_needed:
+        if isinstance(indices, (list, tuple)) and len(indices) == 1:
+            fast_out = _fast_index_1d(inp, indices[0])
+            if fast_out is not None:
+                return fast_out
+        return _index_forward(inp, indices)
+    return IndexOpFunction.apply(inp, list(indices))
 
 
 # ============================================================================
