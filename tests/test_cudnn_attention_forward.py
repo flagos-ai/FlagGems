@@ -25,6 +25,11 @@ from flag_gems.utils.random_utils import set_philox_state
 from . import accuracy_utils as utils
 from .conftest import TO_CPU
 
+pytestmark = pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason="enflame GCU has no kernel registered for this aten operator",
+)
+
 
 def make_qkv(batch, num_head, q_seq_len, kv_seq_len, head_size, dtype, device):
     dev = torch_device_fn.current_device()
@@ -69,6 +74,16 @@ def test_cudnn_attention_forward(
     if TO_CPU:
         pytest.skip(
             "_cudnn_attention_forward is CUDA-only, " "cannot run in quick-cpu mode"
+        )
+    if flag_gems.vendor_name == "thead":
+        # ACDNN's cuDNN Frontend cannot build the reference descriptor on this
+        # vendor: without a bias it fails CUDNN_ATTR_TENSOR_IS_BY_VALUE with
+        # ACDNN_STATUS_BAD_PARAM, and with attn_bias it reports "Bias mask is
+        # not supported below cudnn version 8.9.6".
+        pytest.skip(
+            "T-Head ACDNN cuDNN Frontend rejects aten::_cudnn_attention_forward "
+            "(CUDNN_ATTR_TENSOR_IS_BY_VALUE ACDNN_STATUS_BAD_PARAM; Bias mask "
+            "not supported below cudnn 8.9.6)"
         )
     if is_causal and has_attn_bias:
         pytest.skip("causal + attn_bias combination: skip")

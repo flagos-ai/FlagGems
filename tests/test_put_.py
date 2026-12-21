@@ -34,7 +34,7 @@ def accumulate_atol(dtype):
 
 
 def gen_input(shape, dtype, device):
-    return torch.randn(shape, dtype=dtype, device=device, requires_grad=False)
+    return utils.randn(shape, dtype=dtype, device=device, requires_grad=False)
 
 
 def gen_index_and_source(inp, dtype, device, accumulate, count=None):
@@ -50,7 +50,7 @@ def gen_index_and_source(inp, dtype, device, accumulate, count=None):
     replace = bool(accumulate)
     index = np.random.choice(np.arange(numel), size=count, replace=replace)
     index = torch.tensor(index, dtype=torch.int64, device=device)
-    source = torch.randn(count, dtype=dtype, device=device, requires_grad=False)
+    source = utils.randn(count, dtype=dtype, device=device, requires_grad=False)
     return index, source
 
 
@@ -260,10 +260,7 @@ def _gen_typed(shape, dtype, device):
     if dtype.is_complex:
         if flag_gems.vendor_name == "kunlunxin" and dtype == torch.complex128:
             pytest.skip("Kunlunxin target storage does not retain complex128 dtype")
-        factory_device = "cpu" if flag_gems.vendor_name == "kunlunxin" else device
-        real = torch.randn(shape, device=factory_device)
-        imag = torch.randn(shape, device=factory_device)
-        return (real + 1j * imag).to(dtype).to(device)
+        return utils.randn(shape, dtype=dtype, device=device)
     if dtype.is_floating_point:
         return torch.randn(shape, dtype=dtype, device=device)
     info = torch.iinfo(dtype)
@@ -424,6 +421,11 @@ def test_put__index_out_of_range(bad):
     # the failure is exercised in an isolated subprocess.
     if flag_gems.vendor_name in {"mthreads", "metax", "iluvatar"}:
         pytest.skip("native put_ does not enforce device-side index bounds")
+    if flag_gems.vendor_name == "enflame":
+        pytest.skip(
+            "enflame native aten::put_ rejects an out-of-range index with a "
+            "host-side IndexError instead of a device-side assert/trap"
+        )
     code = textwrap.dedent(f"""
         import torch
         import flag_gems
@@ -435,7 +437,7 @@ def test_put__index_out_of_range(bad):
         # A valid index must not synchronize on the success path.
         inp.put_(index[:0].new_zeros(0), source[:0])
         inp.put_(index, source)
-        torch.cuda.synchronize()
+        flag_gems.runtime.torch_device_fn.synchronize()
         print("NO_ERROR")
         """)
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
@@ -699,11 +701,13 @@ def test_put__complex32_rejected():
     # Native CUDA `put_` has no ComplexHalf kernel; `complex32` used to fall
     # through to the FP16 real-view path, silently succeeding where ATen raises.
     factory_device = "cpu" if flag_gems.vendor_name == "kunlunxin" else flag_gems.device
-    inp = torch.zeros(4, dtype=torch.complex32, device=factory_device).to(
+    # torch.empty: MUSA has no ComplexHalf FillKernel and the values are
+    # irrelevant to the rejection check.
+    inp = torch.empty(4, dtype=torch.complex32, device=factory_device).to(
         flag_gems.device
     )
     index = torch.tensor([0], dtype=torch.int64, device=flag_gems.device)
-    source = torch.ones(1, dtype=torch.complex32, device=factory_device).to(
+    source = torch.empty(1, dtype=torch.complex32, device=factory_device).to(
         flag_gems.device
     )
 
