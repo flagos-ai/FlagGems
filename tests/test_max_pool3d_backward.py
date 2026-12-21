@@ -287,3 +287,25 @@ def test_accuracy_max_pool3d_backward_public_entry(dtype):
         ref_out, ref_inp, to_reference(out_grad, upcast=True)
     )
     gems_assert_close(res_grad, ref_grad, dtype)
+
+
+@pytest.mark.max_pool3d_backward
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_accuracy_max_pool3d_backward_unbatched(dtype):
+    """Cover 4-D unbatched (C, D, H, W) inputs through the public backward entry."""
+    shape = (1, 2, 2, 2)
+    params = (2, 2, 0, 1, False)
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    ref_inp = to_reference(inp, upcast=True).detach().requires_grad_(True)
+    ref_out, _ = torch.nn.functional.max_pool3d(ref_inp, *params, return_indices=True)
+    out_grad = torch.randn(ref_out.shape, dtype=dtype, device=flag_gems.device)
+
+    res_indices = torch.ops.aten.max_pool3d_with_indices(
+        inp, [2, 2, 2], [2, 2, 2], [0, 0, 0], [1, 1, 1], False
+    )[1]
+    res_grad = flag_gems.max_pool3d_backward(out_grad, inp, *params, res_indices)
+    (ref_grad,) = torch.autograd.grad(
+        ref_out, ref_inp, to_reference(out_grad, upcast=True)
+    )
+    assert res_grad.shape == shape
+    gems_assert_close(res_grad, ref_grad, dtype)

@@ -255,13 +255,25 @@ def max_pool3d_with_indices_backward(
     if total_in == 0:
         return torch.zeros(self.shape, dtype=out_dtype, device=self.device)
 
-    in_d, in_h, in_w = self.shape[2], self.shape[3], self.shape[4]
-    out_plane = grad_output.shape[2] * grad_output.shape[3] * grad_output.shape[4]
-    in_plane = in_d * in_h * in_w
-    total = grad_output.numel()
+    unbatched = self.ndim == 4
+    if unbatched:
+        self_5d = self.unsqueeze(0)
+        grad_output_5d = grad_output.unsqueeze(0)
+        indices_5d = indices.unsqueeze(0)
+    else:
+        self_5d = self
+        grad_output_5d = grad_output
+        indices_5d = indices
 
-    grad_output = grad_output.contiguous()
-    indices = indices.contiguous()
+    in_d, in_h, in_w = self_5d.shape[2], self_5d.shape[3], self_5d.shape[4]
+    out_plane = (
+        grad_output_5d.shape[2] * grad_output_5d.shape[3] * grad_output_5d.shape[4]
+    )
+    in_plane = in_d * in_h * in_w
+    total = grad_output_5d.numel()
+
+    grad_output_5d = grad_output_5d.contiguous()
+    indices_5d = indices_5d.contiguous()
 
     # The atomic-free gather wins for small 16-bit problems, where sm_90 lowers a
     # 16-bit atomic_add to a ptxas CAS retry loop; beyond the measured crossover
@@ -272,20 +284,20 @@ def max_pool3d_with_indices_backward(
         and total > 0
     )
     if use_gather:
-        grad_input = torch.empty(self.shape, dtype=out_dtype, device=self.device)
+        grad_input = torch.empty(self_5d.shape, dtype=out_dtype, device=self.device)
         grid = lambda meta: (triton.cdiv(total_in, meta["BLOCK_SIZE"]),)
         max_pool3d_backward_gather[grid](
-            grad_output,
-            indices,
+            grad_output_5d,
+            indices_5d,
             grad_input,
             total_in,
             IN_PLANE=in_plane,
             OUT_PLANE=out_plane,
             IW=in_w,
             IH=in_h,
-            OW=grad_output.shape[4],
-            OH=grad_output.shape[3],
-            OD=grad_output.shape[2],
+            OW=grad_output_5d.shape[4],
+            OH=grad_output_5d.shape[3],
+            OD=grad_output_5d.shape[2],
             PD=pd,
             PH=ph,
             PW=pw,
@@ -303,22 +315,22 @@ def max_pool3d_with_indices_backward(
             CW=(kw - 1) * dw // sw + 1,
             LARGE=total_in > 2**31 - 1,
         )
-        return grad_input
+        return grad_input.squeeze(0) if unbatched else grad_input
 
-    grad_input = torch.zeros(self.shape, dtype=out_dtype, device=self.device)
+    grad_input = torch.zeros(self_5d.shape, dtype=out_dtype, device=self.device)
     if total == 0:
-        return grad_input
+        return grad_input.squeeze(0) if unbatched else grad_input
     grid = lambda meta: (triton.cdiv(total, meta["BLOCK_SIZE"]),)
     max_pool3d_backward_scatter[grid](
-        grad_output,
-        indices,
+        grad_output_5d,
+        indices_5d,
         grad_input,
         out_plane,
         in_plane,
         total,
         LARGE=total > 2**31 - 1 or total_in > 2**31 - 1,
     )
-    return grad_input
+    return grad_input.squeeze(0) if unbatched else grad_input
 
 
 def max_pool3d_backward(
