@@ -127,7 +127,7 @@ def _copy_strided_or_elementwise(
 
 
 def copy_sparse_to_sparse_(self, src, non_blocking=False):
-    logger.debug("GEMS COPY_SPARSE_TO_SPARSE_")
+    logger.debug("GEMS_KUNLUNXIN COPY_SPARSE_TO_SPARSE_")
     if self.layout != torch.sparse_coo or src.layout != torch.sparse_coo:
         raise RuntimeError("copy_sparse_to_sparse_ expects sparse COO tensors")
     if self.device != src.device:

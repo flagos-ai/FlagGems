@@ -50,9 +50,13 @@ staying selectable.  Numerical check on the target: max rel err 4.5e-4 (fp16),
 1e-7 (fp32), ~2.5e-3 (bf16, output rounding) against the ATen reference.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -101,6 +105,7 @@ def norm_except_dim(v, pow=2, dim=0):
     reduces the rest, ``dim == -1`` means the norm of the whole tensor (scalar
     output).  Returns a tensor of ``v.dtype``.
     """
+    logger.debug("GEMS_KUNLUNXIN NORM_EXCEPT_DIM")
     assert v.dtype in (
         torch.float16,
         torch.bfloat16,
