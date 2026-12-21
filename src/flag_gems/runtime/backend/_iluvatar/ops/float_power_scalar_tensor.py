@@ -28,47 +28,55 @@ import struct
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra import libdevice
+
+from ._float_power_math import (
+    _pow_ieee,
+    _prepare_out,
+    _store_f32_as_f64,
+    _strided_copy_f64,
+)
 
 logger = logging.getLogger(__name__)
-
-_POW = libdevice.pow
 
 _BLOCK = 1024
 _NUM_WARPS = 4
 
 
 @triton.jit
-def _fp_scalar_bits_kernel(exp_ptr, out_ptr, base_bits, n, BLOCK: tl.constexpr):
+def _fp_scalar_bits_kernel(
+    exp_ptr, out_ptr, out_bits_ptr, base_bits, n, BLOCK: tl.constexpr
+):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n
     y = tl.load(exp_ptr + offs, mask=mask, other=0)
     b = tl.cast(base_bits.to(tl.int64), tl.float64, bitcast=True)
-    z = _POW(b.to(tl.float32), y.to(tl.float32))
-    tl.store(out_ptr + offs, z.to(tl.float64), mask=mask)
+    z = _pow_ieee(b.to(tl.float32), y.to(tl.float32))
+    _store_f32_as_f64(out_ptr, out_bits_ptr, offs, mask, z)
 
 
 @triton.jit
-def _fp_tensor_base_kernel(exp_ptr, out_ptr, base_ptr, n, BLOCK: tl.constexpr):
+def _fp_tensor_base_kernel(
+    exp_ptr, out_ptr, out_bits_ptr, base_ptr, n, BLOCK: tl.constexpr
+):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n
     y = tl.load(exp_ptr + offs, mask=mask, other=0)
-    b = tl.load(base_ptr).to(tl.float32)
-    z = _POW(b, y.to(tl.float32))
-    tl.store(out_ptr + offs, z.to(tl.float64), mask=mask)
+    b = tl.zeros([BLOCK], tl.float32) + tl.load(base_ptr).to(tl.float32)
+    z = _pow_ieee(b, y.to(tl.float32))
+    _store_f32_as_f64(out_ptr, out_bits_ptr, offs, mask, z)
 
 
 @triton.jit
-def _fp_pair_kernel(exp_ptr, out_ptr, base_ptr, n, BLOCK: tl.constexpr):
+def _fp_pair_kernel(exp_ptr, out_ptr, out_bits_ptr, base_ptr, n, BLOCK: tl.constexpr):
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n
     y = tl.load(exp_ptr + offs, mask=mask, other=0)
     b = tl.load(base_ptr + offs, mask=mask, other=1).to(tl.float32)
-    z = _POW(b, y.to(tl.float32))
-    tl.store(out_ptr + offs, z.to(tl.float64), mask=mask)
+    z = _pow_ieee(b, y.to(tl.float32))
+    _store_f32_as_f64(out_ptr, out_bits_ptr, offs, mask, z)
 
 
 def _as_double_bits(value):
@@ -95,27 +103,48 @@ def _launch_geometry(n):
     return block, _NUM_WARPS
 
 
-def float_power_scalar_tensor(A, exponent):
-    logger.debug("GEMS_ILUVATAR FLOAT_POWER_SCALAR_TENSOR")
-    out = torch.empty(exponent.shape, dtype=torch.float64, device=exponent.device)
+def _float_power_scalar_tensor_impl(A, exponent, out):
     n = exponent.numel()
     if n == 0:
         return out
 
+    out_flat = out.view(-1)
+    out_bits = out_flat.view(torch.int64)
     block, warps = _launch_geometry(n)
     grid = ((n + block - 1) // block,)
 
     if isinstance(A, torch.Tensor):
         if A.numel() == 1:
             _fp_tensor_base_kernel[grid](
-                exponent, out, A, n, BLOCK=block, num_warps=warps
+                exponent, out_flat, out_bits, A, n, BLOCK=block, num_warps=warps
             )
             return out
-        _fp_pair_kernel[grid](exponent, out, A, n, BLOCK=block, num_warps=warps)
+        _fp_pair_kernel[grid](
+            exponent, out_flat, out_bits, A, n, BLOCK=block, num_warps=warps
+        )
         return out
 
     base_bits = _as_double_bits(A)
     _fp_scalar_bits_kernel[grid](
-        exponent, out, base_bits, n, BLOCK=block, num_warps=warps
+        exponent, out_flat, out_bits, base_bits, n, BLOCK=block, num_warps=warps
     )
+    return out
+
+
+def float_power_scalar_tensor(A, exponent):
+    logger.debug("GEMS_ILUVATAR FLOAT_POWER_SCALAR_TENSOR")
+    out = torch.empty(exponent.shape, dtype=torch.float64, device=exponent.device)
+    return _float_power_scalar_tensor_impl(A, exponent, out)
+
+
+def float_power_scalar_tensor_out(A, exponent, *, out):
+    logger.debug("GEMS_ILUVATAR FLOAT_POWER_SCALAR_TENSOR_OUT")
+    _prepare_out(out, exponent.shape, exponent.device)
+    if out.numel() == 0:
+        return out
+    if out.is_contiguous():
+        return _float_power_scalar_tensor_impl(A, exponent, out)
+    tmp = torch.empty(out.shape, dtype=torch.float64, device=out.device)
+    _float_power_scalar_tensor_impl(A, exponent, tmp)
+    _strided_copy_f64(tmp.view(-1), out)
     return out
