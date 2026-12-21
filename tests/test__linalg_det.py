@@ -20,7 +20,12 @@ from _pytest.mark.structures import Mark, MarkDecorator
 
 import flag_gems
 
-from .accuracy_utils import _SKIP_FP64, gems_assert_close, to_reference
+from .accuracy_utils import (
+    _SKIP_FP64,
+    fp64_is_supported,
+    gems_assert_close,
+    to_reference,
+)
 
 # ``underscore_linalg_det`` contains the leading-underscore aten name; register
 # it on the MarkGenerator so ``@pytest.mark.underscore_linalg_det`` works. The
@@ -183,42 +188,29 @@ def test_accuracy_linalg_det_backward(shape, dtype):
     # comparison measures this backward against the mathematical rule
     # grad_A = grad * det(A) * A^{-T} rather than against a second float32
     # factorization whose own rounding is of the same order.
-    inv64 = torch.linalg.inv(to_reference(gems_A.detach(), False).double())
-    det64 = torch.linalg.det(to_reference(gems_A.detach(), False).double())
-    grad64 = to_reference(grad, False).double()
+    if fp64_is_supported:
+        ref_a64 = to_reference(gems_A.detach(), False).double()
+        grad64 = to_reference(grad, False).double()
+    else:
+        ref_a64 = gems_A.detach().cpu().double()
+        grad64 = grad.detach().cpu().double()
+    inv64 = torch.linalg.inv(ref_a64)
+    det64 = torch.linalg.det(ref_a64)
     expected = (
         det64.unsqueeze(-1).unsqueeze(-1)
         * grad64.unsqueeze(-1).unsqueeze(-1)
         * inv64.mT
     )
-    rel_tol = 1e-4 if dtype == torch.float32 else 1e-11
-    got64 = res_grad.cpu().double()
-    exp64 = expected.cpu()
-    abs_err = (got64 - exp64).abs()
-    # Anchor the tolerance to each row's own gradient magnitude.  A single
-    # global max would let one large row set the bar for every other row, and
-    # conditioning can legitimately make an entire gradient tiny (a draw with
-    # |grad| ~ 1e-12 is still correct entry by entry, just small), so a global
-    # absolute floor would be either vacuous or unattainable.
-    row_scale = exp64.abs().amax(dim=-1, keepdim=True).expand_as(exp64)
-    # atol must be a scalar for torch.testing, so enforce the per-row bound
-    # explicitly and then let assert_close verify the shape/dtype contract.
-    worst_ratio = (abs_err / (1e-3 * row_scale + 1e-4 * exp64.abs() + 1e-300)).max()
-    assert worst_ratio <= 1.0, (
-        f"backward gradient exceeds the row-anchored tolerance: "
-        f"worst ratio {worst_ratio.item():.3f} (abs max {abs_err.max().item():.3e}, "
-        f"|grad| max {exp64.abs().max().item():.3e})"
-    )
-    # The row-anchored ratio above is the substantive check; this second form
-    # pins shape, dtype and the largest entries.  Its absolute floor follows the
-    # same row scale, so entries that are legitimately near zero (an ill
-    # conditioned draw whose whole gradient is ~1e-33) are not forced to match
-    # beyond their own magnitude.
-    torch.testing.assert_close(
-        got64,
-        exp64,
-        atol=1e-3 * row_scale.max().item() + 1e-300,
-        rtol=rel_tol,
+    row_scale = expected.abs().amax(dim=-1, keepdim=True).clamp_min(1e-300)
+    exp_norm = (expected / row_scale).to(dtype)
+    got_norm = (
+        res_grad.detach().to(expected.device, dtype=torch.float64) / row_scale
+    ).to(device=res_grad.device, dtype=dtype)
+    gems_assert_close(
+        got_norm,
+        to_reference(exp_norm, False),
+        dtype,
+        atol=1e-3 if dtype == torch.float32 else 1e-11,
         equal_nan=False,
     )
     # Forward outputs must keep matching their own contract as well.
