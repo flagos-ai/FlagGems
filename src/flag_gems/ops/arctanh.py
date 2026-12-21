@@ -207,6 +207,11 @@ def _collapse_layout(shape, strides):
             continue
         if dims and sts[-1] == stride * size:
             dims[-1] *= size
+            # The merged logical dim keeps the inner dim's stride: flat index
+            # i = outer * size + inner maps to i * stride. Leaving the outer
+            # stride here scales the address by `size` and reads past the
+            # tensor (illegal address on non-contiguous inputs).
+            sts[-1] = stride
         else:
             dims.append(size)
             sts.append(stride)
