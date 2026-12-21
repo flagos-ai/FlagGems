@@ -82,6 +82,15 @@ def test_special_erf_input_gradient(dtype, monkeypatch):
         torch.special.erf(ref_x), ref_x, utils.to_reference(grad)
     )
     monkeypatch.setattr(flag_gems, "special_erf", _generic_special_erf)
-    with flag_gems.use_gems(include=["special_erf"]):
-        (dx,) = torch.autograd.grad(torch.special.erf(x), x, grad)
+    missing = object()
+    previous_registrar = getattr(flag_gems, "current_work_registrar", missing)
+    try:
+        with torch.library._scoped_library("aten", "IMPL") as lib:
+            flag_gems.only_enable(lib=lib, include=["special_erf"])
+            (dx,) = torch.autograd.grad(torch.special.erf(x), x, grad)
+    finally:
+        if previous_registrar is missing:
+            del flag_gems.current_work_registrar
+        else:
+            flag_gems.current_work_registrar = previous_registrar
     utils.gems_assert_close(dx, ref_dx, dtype)
