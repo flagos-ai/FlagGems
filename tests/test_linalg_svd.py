@@ -946,7 +946,8 @@ def test_linalg_svd_reduced_beyond_triton():
     # ``--ref cpu``, which the CI runs. The smaller native cases above carry
     # the comparison against the CPU.
     ref = tuple(
-        utils.to_reference(factor) for factor in torch.linalg.svd(inp, full_matrices=False)
+        utils.to_reference(factor)
+        for factor in torch.linalg.svd(inp, full_matrices=False)
     )
     res = flag_gems.linalg_svd(inp, full_matrices=False)
 
