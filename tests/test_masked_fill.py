@@ -168,12 +168,11 @@ def _assert_value_grad_close(res, ref, dtype, grad_scale):
     relative to ``|ref|``.
     """
     assert res.dtype == dtype
-    res = res.detach().to("cpu", torch.float32)
-    ref = ref.to(dtype).detach().to("cpu", torch.float32)
-    assert res.shape == ref.shape == ()
+    ref_t = utils.to_reference(ref)
+    assert res.shape == ref_t.shape == ()
     eps = torch.finfo(torch.float32).eps
-    atol = 256.0 * eps * float(grad_scale)
-    torch.testing.assert_close(res, ref, rtol=1e-5, atol=atol)
+    atol = 256.0 * eps * float(grad_scale) + 1e-5 * float(ref_t.abs().item())
+    utils.gems_assert_close(res, ref_t, dtype, atol=atol)
 
 
 @pytest.mark.masked_fill_backward
