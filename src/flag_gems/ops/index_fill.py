@@ -327,6 +327,10 @@ def _prepare_index(inp, dim, index):
     if index.ndim == 0:
         index = index.reshape(1)
 
+    # The kernels load index entries linearly (`index + pos`), so a strided
+    # 1-D index (e.g. idx[::2]) must be made contiguous.
+    index = index.contiguous()
+
     return dim, index
 
 

@@ -80,3 +80,25 @@ def test_index_select_backward_1d(dtype):
     res_out = flag_gems.index_select_backward(grad, self_sizes, dim, index)
 
     utils.gems_assert_close(res_out, ref_out.to(dtype), dtype)
+
+
+@pytest.mark.index_select_backward
+def test_index_select_backward_strided_index():
+    self_sizes = (4, 6)
+    dim = 1
+    grad = torch.randn((4, 3), dtype=torch.float32, device=flag_gems.device)
+    index_base = torch.tensor(
+        [5, 9, 1, 9, 3, 9], dtype=torch.int64, device=flag_gems.device
+    )
+    index = index_base[::2]
+    assert not index.is_contiguous()
+
+    ref_grad = utils.to_reference(grad).to(torch.float32)
+    ref_index = utils.to_reference(index)
+    ref_out = torch.zeros(self_sizes, dtype=torch.float32, device=ref_grad.device)
+    for i, idx in enumerate(ref_index.tolist()):
+        ref_out[:, idx] += ref_grad[:, i]
+
+    res_out = flag_gems.index_select_backward(grad, self_sizes, dim, index)
+
+    utils.gems_assert_close(res_out, ref_out.to(grad.dtype), grad.dtype)
