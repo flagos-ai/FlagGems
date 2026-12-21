@@ -20,20 +20,29 @@
 # stop being affine and degrade into per-lane gathers -- the large shapes run
 # roughly two orders of magnitude off the memory roofline.
 #
-# This override keeps the same math but recovers an affine address pattern: one
-# program owns a whole ``(batch row, hidden tile)`` slab, so every address is
-# ``pid_b * stride + tl.arange(...)`` with stride 1 along the hidden axis.  The
-# workspace gate columns are addressed through the same ``(rows, 4, cols/4)``
-# view that ATen uses, so reshaped-workspace inputs resolve identically.
+# This override keeps the same math but recovers an affine address pattern.
 #
-# The bias reduction is also rewritten: the generic kernel folds a masked tail
-# straight into ``tl.sum``, and on XPU the masked tail lanes still take part in
-# that reduction (they read past the end of the buffer), which inflates
-# ``grad_biases``.  Here each program owns an independent column block and the
-# batch axis is a scalar runtime loop, so no masked lane can leak into another
-# column's sum.
+# * Gates: one flat 1-D tile over ``batch * hidden`` lanes.  The gate columns
+#   follow ATen's ``(rows, 4, cols/4)`` workspace view, so a regular workspace
+#   (``gate_width == 4 * hidden``) resolves to the plain row-major gate layout
+#   and reshaped workspaces resolve identically to the native ATen reference
+#   (see the comment in the kernel).
+# * Bias: the generic kernel folds a masked tail straight into ``tl.sum``, and
+#   on this backend the masked tail lanes still take part in that reduction (they read
+#   past the end of the buffer), which inflates ``grad_biases``.  Here each
+#   program owns an independent column block (no cross-column sum, no masked
+#   tail in a reduction):
+#     - large shapes stream whole ``[NBLOCK, KBLOCK]`` row tiles through local
+#       memory with ``tle.gpu.copy`` (the same fold the kunlunxin ``sum``
+#       override uses for its middle-axis reduce) into fp32 residue partials,
+#       then a small reduce kernel folds the residue planes;
+#     - small shapes and fp64 use a single wide column-block kernel.
+# * Launches go through the driver's flat launcher cache (as in the kunlunxin
+#   ``sum`` override): these kernels take a few microseconds, so the Python
+#   dispatch cost dominates small shapes and the flat path cuts it several-fold.
 
 import logging
+import os
 
 import torch
 import triton
@@ -44,17 +53,82 @@ from flag_gems.utils import libentry, tl_extra_shim
 
 from .clone import clone
 
+try:
+    import triton.experimental.tle.language as tle
+    from triton.tools.tensor_descriptor import TensorDescriptor
+
+    _HAS_TLE = True
+except ImportError:  # triton without the tile-language extension
+    _HAS_TLE = False
+
+try:
+    from triton.runtime import driver as _triton_driver
+except ImportError:  # pragma: no cover - triton always ships its runtime driver
+    _triton_driver = None
+
+# The tile-language pipeline pass turns a loop's global->local tile copy into a
+# prefetch, and only runs when this is set before the first compile (see
+# kunlunxin ops/sum.py). It is a no-op for loops without ``tt.num_stages >= 2``.
+os.environ.setdefault("TRITONXPU_TLE_PIPELINE", "1")
+
 logger = logging.getLogger(__name__)
 
 _tanh = tl_extra_shim.tanh
+
+_TLE_PIPELINE = os.environ.get("TRITONXPU_TLE_PIPELINE") == "1"
+_TLE_FOLD_TILE = 16384 if _TLE_PIPELINE else 32768
+_TLE_FOLD_STAGES = 3 if _TLE_PIPELINE else 1
+_TLE_FOLD_MIN_STAGE_BYTES = 64 * 64
+_TLE_TL_DTYPE = {
+    torch.float16: tl.float16,
+    torch.float32: tl.float32,
+    torch.bfloat16: tl.bfloat16,
+}
+# Shapes at or above this many grad_gates elements take the tle fold: below
+# it the fold's descriptors cost more than the wide column kernel.
+_TLE_FOLD_MIN_ELEMENTS = 65536
+
+
+def _npo2(x):
+    return 1 << (x - 1).bit_length() if x > 1 else 1
+
+
+def _tle_available():
+    """`tle.gpu` exists only on the cluster tile-language pipeline."""
+    if not _HAS_TLE:
+        return False
+    if os.environ.get("TRITON_ENABLE_XCN_BACKEND"):
+        return False
+    return os.environ.get("TRITON_XPU_ARCH", "3") == "3"
+
+
+_TLE_AVAILABLE = _tle_available()
 
 
 def _as_contiguous(x):
     return x if x.is_contiguous() else clone(x, memory_format=torch.contiguous_format)
 
 
+_PTR_ARGS = [
+    "grad_hy_ptr",
+    "grad_cy_ptr",
+    "cx_ptr",
+    "cy_ptr",
+    "workspace_ptr",
+    "grad_gates_ptr",
+    "grad_cx_ptr",
+]
+_BIAS_PTR_ARGS = ["grad_gates_ptr", "grad_bias_ptr"]
+_REDUCE_PTR_ARGS = ["partial_ptr", "bias_ptr"]
+_CAST_PTR_ARGS = ["src_ptr", "dst_ptr"]
+_FOLD_PTR_ARGS = ["a_desc", "c_desc"]
+
+
 @libentry()
-@triton.jit(do_not_specialize=["n_rows"])
+@triton.jit(
+    do_not_specialize=["n_elements"],
+    do_not_specialize_on_alignment=_PTR_ARGS,
+)
 def _lstm_cell_backward_gates_kernel(
     grad_hy_ptr,
     grad_cy_ptr,
@@ -63,7 +137,7 @@ def _lstm_cell_backward_gates_kernel(
     workspace_ptr,
     grad_gates_ptr,
     grad_cx_ptr,
-    n_rows,
+    n_elements,
     H: tl.constexpr,
     CWS: tl.constexpr,
     HWS: tl.constexpr,
@@ -71,29 +145,40 @@ def _lstm_cell_backward_gates_kernel(
     HAS_GRAD_CY: tl.constexpr,
     IS_FP64: tl.constexpr,
     GENERAL: tl.constexpr,
-    BLOCK_H: tl.constexpr,
+    MASKED: tl.constexpr,
+    BLOCK: tl.constexpr,
 ):
-    pid_b = tl.program_id(0)
-    pid_h = tl.program_id(1)
-    h = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
-    mask = h < H
+    pid = tl.program_id(0)
+    n = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = n < n_elements
 
+    # The workspace gate columns follow ATen's (rows, 4, cols/4) view: for the
+    # flat state index q = b * H + h (lane n), gate g lives at row q // HWS,
+    # column q % HWS, i.e. workspace offset row * CWS + g * HWS + col.  A flat
+    # (b * 4H + g * H + h) layout does NOT match the native ATen reference for
+    # reshaped workspaces (measured on this stack: maxdiff 1.9..3.7 against
+    # ~1e-7 for this view mapping) and breaks the reshaped_workspace tests.
+    # For a regular workspace (HWS == H, CWS == 4 * H) this is the plain
+    # row-major gate layout: n // H * 4H + n % H.
     if GENERAL:
-        q = pid_b * H + h
-        r = q // HWS
-        c = q % HWS
-        ws_off = r * CWS + c
+        ws_off = (n // HWS) * CWS + (n % HWS)
     else:
-        ws_off = pid_b * CWS + h
+        ws_off = (n // H) * CWS + (n % H)
 
-    state_off = pid_b * H + h
-
-    i_gate = tl.load(workspace_ptr + ws_off, mask=mask, other=0.0)
-    f_gate = tl.load(workspace_ptr + ws_off + HWS, mask=mask, other=0.0)
-    g_gate = tl.load(workspace_ptr + ws_off + 2 * HWS, mask=mask, other=0.0)
-    o_gate = tl.load(workspace_ptr + ws_off + 3 * HWS, mask=mask, other=0.0)
-    cxv = tl.load(cx_ptr + state_off, mask=mask, other=0.0)
-    cyv = tl.load(cy_ptr + state_off, mask=mask, other=0.0)
+    if MASKED:
+        i_gate = tl.load(workspace_ptr + ws_off, mask=mask, other=0.0)
+        f_gate = tl.load(workspace_ptr + ws_off + HWS, mask=mask, other=0.0)
+        g_gate = tl.load(workspace_ptr + ws_off + 2 * HWS, mask=mask, other=0.0)
+        o_gate = tl.load(workspace_ptr + ws_off + 3 * HWS, mask=mask, other=0.0)
+        cxv = tl.load(cx_ptr + n, mask=mask, other=0.0)
+        cyv = tl.load(cy_ptr + n, mask=mask, other=0.0)
+    else:
+        i_gate = tl.load(workspace_ptr + ws_off)
+        f_gate = tl.load(workspace_ptr + ws_off + HWS)
+        g_gate = tl.load(workspace_ptr + ws_off + 2 * HWS)
+        o_gate = tl.load(workspace_ptr + ws_off + 3 * HWS)
+        cxv = tl.load(cx_ptr + n)
+        cyv = tl.load(cy_ptr + n)
 
     if IS_FP64:
         i_gate = i_gate.to(tl.float64)
@@ -102,7 +187,6 @@ def _lstm_cell_backward_gates_kernel(
         o_gate = o_gate.to(tl.float64)
         cxv = cxv.to(tl.float64)
         cyv = cyv.to(tl.float64)
-        zero = tl.zeros((BLOCK_H,), dtype=tl.float64)
     else:
         i_gate = i_gate.to(tl.float32)
         f_gate = f_gate.to(tl.float32)
@@ -110,22 +194,27 @@ def _lstm_cell_backward_gates_kernel(
         o_gate = o_gate.to(tl.float32)
         cxv = cxv.to(tl.float32)
         cyv = cyv.to(tl.float32)
-        zero = tl.zeros((BLOCK_H,), dtype=tl.float32)
 
     tanh_cy = _tanh(cyv)
 
     if HAS_GRAD_HY:
-        ghy = tl.load(grad_hy_ptr + state_off, mask=mask, other=0.0)
+        if MASKED:
+            ghy = tl.load(grad_hy_ptr + n, mask=mask, other=0.0)
+        else:
+            ghy = tl.load(grad_hy_ptr + n)
         ghy = ghy.to(tl.float64) if IS_FP64 else ghy.to(tl.float32)
         grad_cell = ghy * o_gate * (1.0 - tanh_cy * tanh_cy)
         grad_o = ghy * tanh_cy * o_gate * (1.0 - o_gate)
     else:
-        ghy = zero
+        zero = tl.zeros((BLOCK,), dtype=tl.float64 if IS_FP64 else tl.float32)
         grad_cell = zero
         grad_o = zero
 
     if HAS_GRAD_CY:
-        gcy = tl.load(grad_cy_ptr + state_off, mask=mask, other=0.0)
+        if MASKED:
+            gcy = tl.load(grad_cy_ptr + n, mask=mask, other=0.0)
+        else:
+            gcy = tl.load(grad_cy_ptr + n)
         gcy = gcy.to(tl.float64) if IS_FP64 else gcy.to(tl.float32)
         grad_cell = grad_cell + gcy
 
@@ -135,17 +224,29 @@ def _lstm_cell_backward_gates_kernel(
     grad_cx = grad_cell * f_gate
 
     tgt = grad_gates_ptr.dtype.element_ty
-    tl.store(grad_gates_ptr + ws_off, grad_i.to(tgt), mask=mask)
-    tl.store(grad_gates_ptr + ws_off + HWS, grad_f.to(tgt), mask=mask)
-    tl.store(grad_gates_ptr + ws_off + 2 * HWS, grad_g.to(tgt), mask=mask)
-    tl.store(grad_gates_ptr + ws_off + 3 * HWS, grad_o.to(tgt), mask=mask)
-    tl.store(
-        grad_cx_ptr + state_off, grad_cx.to(grad_cx_ptr.dtype.element_ty), mask=mask
-    )
+    if MASKED:
+        tl.store(grad_gates_ptr + ws_off, grad_i.to(tgt), mask=mask)
+        tl.store(grad_gates_ptr + ws_off + HWS, grad_f.to(tgt), mask=mask)
+        tl.store(grad_gates_ptr + ws_off + 2 * HWS, grad_g.to(tgt), mask=mask)
+        tl.store(grad_gates_ptr + ws_off + 3 * HWS, grad_o.to(tgt), mask=mask)
+        tl.store(
+            grad_cx_ptr + n,
+            grad_cx.to(grad_cx_ptr.dtype.element_ty),
+            mask=mask,
+        )
+    else:
+        tl.store(grad_gates_ptr + ws_off, grad_i.to(tgt))
+        tl.store(grad_gates_ptr + ws_off + HWS, grad_f.to(tgt))
+        tl.store(grad_gates_ptr + ws_off + 2 * HWS, grad_g.to(tgt))
+        tl.store(grad_gates_ptr + ws_off + 3 * HWS, grad_o.to(tgt))
+        tl.store(grad_cx_ptr + n, grad_cx.to(grad_cx_ptr.dtype.element_ty))
 
 
 @libentry()
-@triton.jit(do_not_specialize=["n_rows"])
+@triton.jit(
+    do_not_specialize=["n_rows"],
+    do_not_specialize_on_alignment=_BIAS_PTR_ARGS,
+)
 def _lstm_cell_backward_bias_kernel(
     grad_gates_ptr,
     grad_bias_ptr,
@@ -154,6 +255,7 @@ def _lstm_cell_backward_bias_kernel(
     IS_FP64: tl.constexpr,
     BLOCK_C: tl.constexpr,
 ):
+    """Masked column-block bias reduction (small shapes, odd widths, fp64)."""
     pid = tl.program_id(0)
     offs = pid * BLOCK_C + tl.arange(0, BLOCK_C)
     mask = offs < C
@@ -169,6 +271,148 @@ def _lstm_cell_backward_bias_kernel(
         acc.to(grad_bias_ptr.dtype.element_ty),
         mask=mask,
     )
+
+
+@libentry()
+@triton.jit(
+    do_not_specialize=["n_rows", "K", "kblocks"],
+    do_not_specialize_on_alignment=_FOLD_PTR_ARGS,
+)
+def _lstm_cell_backward_bias_fold_kernel(
+    a_desc,
+    c_desc,
+    n_rows,
+    K,
+    kblocks,
+    NBLOCK: tl.constexpr,
+    KBLOCK: tl.constexpr,
+    IN_DTYPE: tl.constexpr,
+    ACC_DTYPE: tl.constexpr,
+    OUT_DTYPE: tl.constexpr,
+    NUM_STAGES: tl.constexpr,
+):
+    """Fold rows of a contiguous ``[n_rows, K]`` grad_gates into partials.
+
+    One program owns one K block (shifted back to end at K when K is not a
+    multiple of KBLOCK; overlapping columns write the same value twice, which is
+    harmless since every program sums all rows for its own columns).  Each
+    ``[NBLOCK, KBLOCK]`` tile is copied into local memory and added elementwise
+    into an accumulator, so after the loop ``acc[i, j]`` holds the sum of rows
+    ``r`` with ``r % NBLOCK == i`` at column ``k_off + j``.  The partial is
+    stored to row 0 of ``c`` and the reduce kernel folds the NBLOCK residue
+    rows.  ``n_rows % NBLOCK == 0`` is the caller's contract (no mask inside the
+    copy loop).
+    """
+    pid = tl.program_id(0)
+    kb = pid % kblocks
+    k_off = tl.minimum(kb * KBLOCK, K - KBLOCK)
+
+    a_lmem = tle.gpu.alloc(
+        [NBLOCK, KBLOCK], dtype=IN_DTYPE, layout=None, scope=tle.gpu.lmem
+    )
+    c_lmem = tle.gpu.alloc(
+        [NBLOCK, KBLOCK], dtype=OUT_DTYPE, layout=None, scope=tle.gpu.lmem
+    )
+    n_ids = tl.broadcast_to(tl.arange(0, NBLOCK)[:, None], (NBLOCK, KBLOCK))
+    k_ids = tl.broadcast_to(tl.arange(0, KBLOCK)[None, :], (NBLOCK, KBLOCK))
+    a_ptrs = tle.gpu.local_ptr(a_lmem, (n_ids, k_ids))
+    c_ptrs = tle.gpu.local_ptr(c_lmem, (n_ids, k_ids))
+
+    acc = tl.zeros([NBLOCK, KBLOCK], ACC_DTYPE)
+    for noff in tl.range(0, n_rows, NBLOCK, num_stages=NUM_STAGES):
+        tle.gpu.copy(a_desc, a_lmem, [NBLOCK, KBLOCK], [noff, k_off])
+        acc = acc + tl.load(a_ptrs).to(ACC_DTYPE)
+    tl.store(c_ptrs, acc.to(OUT_DTYPE))
+    tle.gpu.copy(c_lmem, c_desc, [NBLOCK, KBLOCK], [0, k_off])
+
+
+@libentry()
+@triton.jit(
+    do_not_specialize=["n_tiles"],
+    do_not_specialize_on_alignment=_REDUCE_PTR_ARGS,
+)
+def _lstm_cell_backward_bias_reduce_kernel(
+    partial_ptr,
+    bias_ptr,
+    n_tiles,
+    C: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK_C + tl.arange(0, BLOCK_C)
+    mask = offs < C
+    acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
+    for t in range(n_tiles):
+        acc += tl.load(partial_ptr + t * C + offs, mask=mask, other=0.0)
+    tl.store(bias_ptr + offs, acc.to(bias_ptr.dtype.element_ty), mask=mask)
+
+
+@libentry()
+@triton.jit(
+    do_not_specialize=["N"],
+    do_not_specialize_on_alignment=_CAST_PTR_ARGS,
+)
+def _lstm_cell_backward_bias_cast_kernel(
+    src_ptr,
+    dst_ptr,
+    N,
+    BLOCK_C: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK_C + tl.arange(0, BLOCK_C)
+    mask = offs < N
+    vals = tl.load(src_ptr + offs, mask=mask, other=0.0)
+    tl.store(dst_ptr + offs, vals.to(dst_ptr.dtype.element_ty), mask=mask)
+
+
+# ---------------------------------------------------------------------------
+# Flat launcher cache.  The kernels above take a few microseconds on device,
+# so the per-launch Python dispatch is the dominant cost on small shapes.  The
+# driver's flat launcher takes the compiled kernel ABI directly; binding it
+# once per (kernel, signature, grid) cuts the host cost several-fold.  When the
+# runtime does not expose it, the normal JIT launch is used instead.
+# ---------------------------------------------------------------------------
+_FLAT_LAUNCHERS = None
+_FLAT_RESOLVED = False
+_FLAT_PLANS = {}
+
+
+def _flat_launchers():
+    global _FLAT_LAUNCHERS, _FLAT_RESOLVED
+    if not _FLAT_RESOLVED:
+        _FLAT_RESOLVED = True
+        if _triton_driver is not None:
+            try:
+                _FLAT_LAUNCHERS = getattr(_triton_driver.active, "flat_launchers", None)
+            except Exception:  # noqa: BLE001 - older runtimes have no flat launcher
+                _FLAT_LAUNCHERS = None
+    return _FLAT_LAUNCHERS
+
+
+def _flat_launch(kernel_fn, key, operands):
+    """Replay a bound flat launch; returns False when not bound yet."""
+    plan = _FLAT_PLANS.get((kernel_fn, key))
+    if plan is None:
+        return False
+    launch, stream = plan
+    launch(stream, *operands())
+    return True
+
+
+def _bind_flat(kernel_fn, key, grid, result):
+    launchers = _flat_launchers()
+    if launchers is None or result is None:
+        return
+    kernel = result[0] if isinstance(result, tuple) else result
+    if not hasattr(kernel, "run") or not hasattr(kernel, "packed_metadata"):
+        return
+    try:
+        launchers.bind(kernel_fn, key, kernel, grid)
+        launch, stream = launchers.acquire(kernel_fn, key)
+        if launch is not None:
+            _FLAT_PLANS[(kernel_fn, key)] = (launch, stream)
+    except Exception:  # noqa: BLE001 - fall back to the normal launch path
+        _FLAT_PLANS.pop((kernel_fn, key), None)
 
 
 def _validate_inputs(grad_hy, grad_cy, cx, cy, workspace):
@@ -197,6 +441,284 @@ def _validate_inputs(grad_hy, grad_cy, cx, cy, workspace):
                 raise RuntimeError(f"{name} and workspace must have the same dtype")
 
 
+def _tle_bias_plan(rows, gate_width, dtype):
+    """Return ``(NBLOCK, KBLOCK)`` for the tle fold, or ``None``.
+
+    The fold requires ``n_rows % NBLOCK == 0`` (no mask on the reduction axis),
+    ``KBLOCK`` a power of two <= gate_width, and ``NBLOCK * KBLOCK`` within the
+    LM tile budget.  A 1024-wide K block keeps 8 programs busy on an 8192-wide
+    gate row, which measured best on the large shapes.
+    """
+    if not _TLE_AVAILABLE or dtype not in _TLE_TL_DTYPE:
+        return None
+    if rows < 32 or gate_width < 64:
+        return None
+    if rows * gate_width < _TLE_FOLD_MIN_ELEMENTS:
+        return None
+    kblock = min(_npo2(gate_width), 1024)
+    # Keep the grid at least 4 programs wide on narrow rows so no core group
+    # sits idle; wide rows keep the 1024-wide tile, which measured best there.
+    while kblock > 256 and gate_width // kblock < 4:
+        kblock >>= 1
+    while kblock > gate_width:
+        kblock >>= 1
+    if kblock < 64:
+        return None
+    nblock = min(16 if rows >= 256 else 4, _TLE_FOLD_TILE // kblock)
+    while nblock > 1 and rows % nblock != 0:
+        nblock >>= 1
+    if nblock < 2:
+        return None
+    return nblock, kblock
+
+
+def _launch_gates(
+    grad_hy_c,
+    grad_cy_c,
+    cx_c,
+    cy_c,
+    workspace_c,
+    grad_gates,
+    grad_cx,
+    n_elements,
+    hidden_size,
+    gate_width,
+    hidden_ws,
+    has_grad_hy,
+    has_grad_cy,
+    is_fp64,
+    general,
+    masked,
+    block,
+):
+    grid = (triton.cdiv(n_elements, block),)
+    key = (
+        "gates",
+        n_elements,
+        workspace_c.dtype,
+        grad_hy_c.dtype,
+        grad_cy_c.dtype,
+        hidden_size,
+        gate_width,
+        hidden_ws,
+        has_grad_hy,
+        has_grad_cy,
+        is_fp64,
+        general,
+        masked,
+        block,
+        grid,
+    )
+
+    def operands():
+        return (
+            grad_hy_c.data_ptr(),
+            grad_cy_c.data_ptr(),
+            cx_c.data_ptr(),
+            cy_c.data_ptr(),
+            workspace_c.data_ptr(),
+            grad_gates.data_ptr(),
+            grad_cx.data_ptr(),
+            n_elements,
+        )
+
+    if _flat_launch(_lstm_cell_backward_gates_kernel, key, operands):
+        return
+    result = _lstm_cell_backward_gates_kernel[grid](
+        grad_hy_c,
+        grad_cy_c,
+        cx_c,
+        cy_c,
+        workspace_c,
+        grad_gates,
+        grad_cx,
+        n_elements,
+        hidden_size,
+        gate_width,
+        hidden_ws,
+        HAS_GRAD_HY=has_grad_hy,
+        HAS_GRAD_CY=has_grad_cy,
+        IS_FP64=is_fp64,
+        GENERAL=general,
+        MASKED=masked,
+        BLOCK=block,
+        num_warps=4,
+    )
+    _bind_flat(_lstm_cell_backward_gates_kernel, key, grid, result)
+
+
+def _bias_block_c(dtype):
+    # The backend unroll pass rejects several block widths for the runtime row
+    # loop; these are the widths that compile for each dtype.
+    if dtype == torch.float16:
+        return 2048
+    return 1024
+
+
+def _launch_bias_pointer(grad_gates, grad_bias, rows, gate_width, is_fp64, dtype):
+    block_c = 64 if is_fp64 else _bias_block_c(dtype)
+    grid = (triton.cdiv(gate_width, block_c),)
+    key = ("bias", gate_width, dtype, is_fp64, block_c, grid)
+
+    def operands():
+        return (
+            grad_gates.data_ptr(),
+            grad_bias.data_ptr(),
+            rows,
+        )
+
+    if _flat_launch(_lstm_cell_backward_bias_kernel, key, operands):
+        return
+    result = _lstm_cell_backward_bias_kernel[grid](
+        grad_gates,
+        grad_bias,
+        rows,
+        gate_width,
+        IS_FP64=is_fp64,
+        BLOCK_C=block_c,
+        num_warps=4,
+    )
+    _bind_flat(_lstm_cell_backward_bias_kernel, key, grid, result)
+
+
+def _launch_tle_bias(grad_gates, grad_bias, rows, gate_width, nblock, kblock):
+    a = (
+        grad_gates
+        if grad_gates.ndim == 2 and grad_gates.shape == (rows, gate_width)
+        else grad_gates.view(rows, gate_width)
+    )
+    partial = torch.empty(
+        (nblock, gate_width), dtype=torch.float32, device=grad_gates.device
+    )
+    kblocks = triton.cdiv(gate_width, kblock)
+    stages = (
+        _TLE_FOLD_STAGES
+        if nblock * kblock * a.element_size() >= _TLE_FOLD_MIN_STAGE_BYTES
+        else 1
+    )
+    fold_grid = (kblocks,)
+    fold_key = (
+        "fold",
+        rows,
+        gate_width,
+        a.dtype,
+        nblock,
+        kblock,
+        kblocks,
+        stages,
+        fold_grid,
+    )
+
+    def fold_operands():
+        # Rank-2 tensor descriptor on the cluster path expands to the base
+        # pointer followed by `.shape` (2 x i32) and `.strides` (2 x i64).
+        return (
+            a.data_ptr(),
+            rows,
+            gate_width,
+            gate_width,
+            1,
+            partial.data_ptr(),
+            nblock,
+            gate_width,
+            gate_width,
+            1,
+            rows,
+            gate_width,
+            kblocks,
+        )
+
+    if not _flat_launch(_lstm_cell_backward_bias_fold_kernel, fold_key, fold_operands):
+        result = _lstm_cell_backward_bias_fold_kernel[fold_grid](
+            TensorDescriptor.from_tensor(a, block_shape=[nblock, kblock]),
+            TensorDescriptor.from_tensor(partial, block_shape=[nblock, kblock]),
+            rows,
+            gate_width,
+            kblocks,
+            nblock,
+            kblock,
+            _TLE_TL_DTYPE[a.dtype],
+            tl.float32,
+            tl.float32,
+            stages,
+        )
+        _bind_flat(_lstm_cell_backward_bias_fold_kernel, fold_key, fold_grid, result)
+
+    block_c = 1024
+    reduce_grid = (triton.cdiv(gate_width, block_c),)
+    reduce_key = ("reduce", gate_width, nblock, block_c, reduce_grid)
+
+    def reduce_operands():
+        return (
+            partial.data_ptr(),
+            grad_bias.data_ptr(),
+            nblock,
+        )
+
+    if grad_bias.dtype == torch.float32:
+        if not _flat_launch(
+            _lstm_cell_backward_bias_reduce_kernel, reduce_key, reduce_operands
+        ):
+            result = _lstm_cell_backward_bias_reduce_kernel[reduce_grid](
+                partial,
+                grad_bias,
+                nblock,
+                gate_width,
+                BLOCK_C=block_c,
+                num_warps=4,
+            )
+            _bind_flat(
+                _lstm_cell_backward_bias_reduce_kernel,
+                reduce_key,
+                reduce_grid,
+                result,
+            )
+        return
+
+    # A fp32->fp16/bf16 truncating store inside the reduce loop does not compile
+    # on this backend (the unroll pass fails for any block >= 128), so the
+    # reduce stays fp32 and a separate cast kernel writes the final dtype.
+    out_f32 = torch.empty((gate_width,), dtype=torch.float32, device=grad_gates.device)
+    f32_key = ("reduce_f32", gate_width, nblock, block_c, reduce_grid)
+
+    def f32_operands():
+        return (
+            partial.data_ptr(),
+            out_f32.data_ptr(),
+            nblock,
+        )
+
+    if not _flat_launch(_lstm_cell_backward_bias_reduce_kernel, f32_key, f32_operands):
+        result = _lstm_cell_backward_bias_reduce_kernel[reduce_grid](
+            partial,
+            out_f32,
+            nblock,
+            gate_width,
+            BLOCK_C=block_c,
+            num_warps=4,
+        )
+        _bind_flat(_lstm_cell_backward_bias_reduce_kernel, f32_key, reduce_grid, result)
+
+    cast_key = ("cast", gate_width, grad_bias.dtype, block_c, reduce_grid)
+
+    def cast_operands():
+        return (
+            out_f32.data_ptr(),
+            grad_bias.data_ptr(),
+            gate_width,
+        )
+
+    if not _flat_launch(_lstm_cell_backward_bias_cast_kernel, cast_key, cast_operands):
+        result = _lstm_cell_backward_bias_cast_kernel[reduce_grid](
+            out_f32,
+            grad_bias,
+            gate_width,
+            BLOCK_C=block_c,
+            num_warps=4,
+        )
+        _bind_flat(_lstm_cell_backward_bias_cast_kernel, cast_key, reduce_grid, result)
+
+
 def _compute_fused_lstm_cell_backward(grad_hy, grad_cy, cx, cy, workspace, has_bias):
     """Launch the affine kernels and return ``(grad_gates, grad_cx, grad_biases)``.
 
@@ -213,18 +735,39 @@ def _compute_fused_lstm_cell_backward(grad_hy, grad_cy, cx, cy, workspace, has_b
     cy_c = _as_contiguous(cy)
     grad_hy_c = _as_contiguous(grad_hy) if grad_hy is not None else cx_c
     grad_cy_c = _as_contiguous(grad_cy) if grad_cy is not None else cx_c
-
-    grad_gates = torch.empty_like(workspace_c, memory_format=torch.contiguous_format)
-    grad_cx = torch.empty_like(cx_c, memory_format=torch.contiguous_format)
+    has_grad_hy = grad_hy is not None
+    has_grad_cy = grad_cy is not None
 
     n_elements = batch_size * hidden_size
     general = hidden_ws != hidden_size
-    block_h = min(triton.next_power_of_2(max(hidden_size, 1)), 512)
+    block = min(triton.next_power_of_2(max(n_elements, 1)), 8192)
+    if workspace.dtype in (torch.float16, torch.bfloat16) and n_elements >= 524288:
+        block = 16384
+    block = max(block, 512)
+    masked = n_elements % block != 0
 
+    # One allocation for all same-dtype outputs: four separate `torch.empty`
+    # calls cost more host time than the kernels on the small shapes.
+    grad_gates_numel = workspace_c.numel()
+    grad_cx_numel = cx_c.numel()
+    bias_numel = gate_width if has_bias else 0
     with torch_device_fn.device(workspace.device):
+        out_buf = torch.empty(
+            grad_gates_numel + grad_cx_numel + bias_numel,
+            dtype=workspace.dtype,
+            device=workspace.device,
+        )
+        grad_gates = out_buf[:grad_gates_numel].view(workspace_c.shape)
+        grad_cx = out_buf[grad_gates_numel : grad_gates_numel + grad_cx_numel].view(
+            cx_c.shape
+        )
+        if has_bias:
+            grad_bias = out_buf[grad_gates_numel + grad_cx_numel :]
+        else:
+            grad_bias = None
+
         if n_elements != 0:
-            grid = (batch_size, triton.cdiv(hidden_size, block_h))
-            _lstm_cell_backward_gates_kernel[grid](
+            _launch_gates(
                 grad_hy_c,
                 grad_cy_c,
                 cx_c,
@@ -232,38 +775,33 @@ def _compute_fused_lstm_cell_backward(grad_hy, grad_cy, cx, cy, workspace, has_b
                 workspace_c,
                 grad_gates,
                 grad_cx,
-                rows,
+                n_elements,
                 hidden_size,
                 gate_width,
                 hidden_ws,
-                HAS_GRAD_HY=grad_hy is not None,
-                HAS_GRAD_CY=grad_cy is not None,
-                IS_FP64=is_fp64,
-                GENERAL=general,
-                BLOCK_H=block_h,
-                num_warps=4,
+                has_grad_hy,
+                has_grad_cy,
+                is_fp64,
+                general,
+                masked,
+                block,
             )
 
-        if has_bias:
-            grad_bias = torch.empty(
-                (gate_width,), dtype=workspace.dtype, device=workspace.device
-            )
-            if gate_width != 0:
-                # A 64-wide column tile keeps the runtime batch loop clear of
-                # the backend unroll pass, which rejects 128/256/512-wide
-                # tiles here.
-                block_c = 64
-                _lstm_cell_backward_bias_kernel[(triton.cdiv(gate_width, block_c),)](
+        if has_bias and gate_width != 0:
+            plan = _tle_bias_plan(rows, gate_width, workspace.dtype)
+            if plan is not None:
+                _launch_tle_bias(
+                    grad_gates, grad_bias, rows, gate_width, plan[0], plan[1]
+                )
+            else:
+                _launch_bias_pointer(
                     grad_gates,
                     grad_bias,
                     rows,
                     gate_width,
-                    IS_FP64=is_fp64,
-                    BLOCK_C=block_c,
-                    num_warps=4,
+                    is_fp64,
+                    workspace.dtype,
                 )
-        else:
-            grad_bias = None
 
     return grad_gates, grad_cx, grad_bias
 
