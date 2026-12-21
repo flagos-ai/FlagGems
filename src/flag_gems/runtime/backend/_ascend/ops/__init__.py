@@ -82,6 +82,7 @@ from .avg_pool3d_backward import avg_pool3d_backward
 from .baddbmm import baddbmm
 from .batch_norm_backward_elemt import batch_norm_backward_elemt
 from .beam_search_score_ import beam_search_score_
+from .bernoulli import bernoulli, bernoulli_
 from .bilinear import bilinear
 from .binary_cross_entropy_with_logits import binary_cross_entropy_with_logits
 from .bitwise_and_tensor import bitwise_and_tensor
@@ -664,6 +665,8 @@ __all__ = [
     "baddbmm",
     "batch_norm_backward_elemt",
     "beam_search_score_",
+    "bernoulli",
+    "bernoulli_",
     "bilinear",
     "binary_cross_entropy_with_logits",
     "bitwise_and_tensor",
