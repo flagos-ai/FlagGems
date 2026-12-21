@@ -68,6 +68,14 @@ def gather_kernel(
     CLEAR: tl.constexpr,
     B: tl.constexpr,
 ):
+    # A scalar update can only address element zero. Avoid generating a
+    # vector gather with a constant address, unsupported by CANN lowering.
+    if N == 1 and SIZE == 1 and len(SHAPE) == 1:
+        if CLEAR:
+            tl.store(O, 0)
+        else:
+            tl.store(O, tl.load(G))
+        return
     i = tl.program_id(0) * B + tl.arange(0, B)
     live = i < N
     coords = ()
@@ -79,9 +87,7 @@ def gather_kernel(
     valid = live & (index >= 0) & (index < SIZE)
     address = tl.full((B,), 0, tl.int64)
     for d in tl.static_range(len(SHAPE)):
-        # A singleton scatter axis has only one legal address. Keep its
-        # pointer independent of the index for Ascend's unstructured lowering.
-        c = (0 if SIZE == 1 else index) if d == DIM else coords[d]
+        c = index if d == DIM else coords[d]
         if CLEAR:
             address += c * XS[d]
         else:
@@ -89,11 +95,7 @@ def gather_kernel(
     if CLEAR:
         tl.store(O + address, 0, valid)
     else:
-        if SIZE == 1:
-            value = tl.load(G + address, live, other=0)
-            value = tl.where(valid, value, 0)
-        else:
-            value = tl.load(G + address, valid, other=0)
+        value = tl.load(G + address, valid, other=0)
         tl.store(O + i, value, live)
 
 
