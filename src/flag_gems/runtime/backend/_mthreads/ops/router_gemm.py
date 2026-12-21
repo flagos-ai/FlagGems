@@ -45,10 +45,10 @@ def router_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     m, k = x.shape
     n = weight.shape[0]
     b = weight.t()
+    narrow_nt = n == 8 and weight.is_contiguous()
     if not (
         0 < m <= 16384
-        and 32 <= n <= 512
-        and n % 32 == 0
+        and (narrow_nt or (32 <= n <= 512 and n % 32 == 0))
         and 512 <= k <= 8192
         and k % 128 == 0
         and b.shape[0] == k
@@ -65,7 +65,7 @@ def router_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     out = torch.empty((m, n), dtype=torch.float32, device=x.device)
     if m == 1 or (m == 2 and trans_b):
         return gemv_nt_mm(x, b, n, k, out)
-    if m <= 128 and n <= 128:
+    if narrow_nt or (m <= 128 and n <= 128):
         return mm_small(x, b, out, skip_empty_splits=True)
     # A view can have packed strides but an unaligned base pointer.
     if TLE_MM_ON and x.data_ptr() % 16 == 0 and weight.data_ptr() % 16 == 0:
