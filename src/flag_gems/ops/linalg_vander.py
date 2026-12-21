@@ -127,8 +127,9 @@ def linalg_vander(x, N=None):
     batch_dims = x.shape[:-1]
     n = x.shape[-1]
 
-    # Flatten batch dims
-    x_flat = x.reshape(-1)
+    # Flatten batch dims. A 1-D strided input (e.g. x[::2]) keeps its stride
+    # through reshape, so make it contiguous before the linear-offset kernel.
+    x_flat = x.contiguous().reshape(-1)
 
     # Output shape: (*, n, N)
     final_shape = batch_dims + (n, N)
