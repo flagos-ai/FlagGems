@@ -18,6 +18,10 @@
         "1.0.1": {
           "sha256": "19e9b2862dd8ecc2342618d7d23687f984ecba6c64be47636fb4c36589943dad",
           "url": "https://baai-cp-web.ks3-cn-beijing.ksyuncs.com/trans/flagtune-xgb-hygon-bw_v1.0.1.tar.gz"
+        },
+        "1.0.3": {
+          "sha256": "ecf4b22b5b3236ab6115e2cd96a4d9d23d3eeb391c4168492e31258d4e5d20b9",
+          "url": "https://baai-cp-web.ks3-cn-beijing.ksyuncs.com/trans/flagtune-xgb-hygon-bw_v1.0.3.tar.gz"
         }
       }
     },

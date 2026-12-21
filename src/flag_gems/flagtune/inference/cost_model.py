@@ -20,13 +20,16 @@ never imports libentry or takes ownership of ordinary tuner caches.
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
+import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Lock
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Type
 
 import triton
@@ -199,6 +202,20 @@ def benchmark_config(
         return samples
 
 
+def _isolate_hygon_xgboost_json():
+    """Keep the Hygon pytest report encoder out of XGBoost's native API."""
+    # The report shim stringifies NaN, but XGBoost requires a numeric
+    # missing value. Only change the JSON binding in the loaded XGBoost core.
+    encoder = getattr(json.dumps, "__module__", "")
+    if not encoder.endswith(".norm_scalaropt_dim"):
+        return
+    core = sys.modules.get("xgboost.core")
+    if getattr(core, "json", None) is json:
+        isolated = SimpleNamespace(**vars(json))
+        isolated.dumps = lambda obj, **kw: json.JSONEncoder(**kw).encode(obj)
+        core.json = isolated
+
+
 def ensure_proposer(identity: Any):
     """Cache the proposer and variant by identity, package, and model version."""
     _configure_flagtune_model_source()
@@ -222,6 +239,7 @@ def ensure_proposer(identity: Any):
             platform_key=identity.platform_key,
             dtype_key=identity.dtype_key,
         )
+        _isolate_hygon_xgboost_json()
         _FLAGTUNE_VARIANT_INFO_POOL[cache_key] = loaded.variant
         print_status("Model loaded", identity=identity, version=loaded.model_version)
     return _FLAGTUNE_PROPOSER_POOL[cache_key], _FLAGTUNE_VARIANT_INFO_POOL[cache_key]

@@ -45,7 +45,12 @@ class vendors(Enum):
 
 
 DEFAULT_STRATEGIES = {
-    "addmm_hygon": ["default"] * 3,
+    "small_splitk_hygon": ["default"] * 11,
+    "mm_hygon": ["default"] * 7,
+    "compact_gemm_hygon": ["default"] * 6,
+    "addmm_hygon_short_k": ["default"] * 4,
+    "addmm_hygon_tiled": ["default"] * 3,
+    "addmm_hygon": ["default"] * 7,
     "bmm_hygon": ["default"] * 15,
     "baddbmm_hygon": ["default"] * 18,
     "baddbmm_packed": ["default"] * 18,
@@ -57,7 +62,9 @@ DEFAULT_STRATEGIES = {
     "router_gemm_hygon_matrix": ["default"] * 9,
     "router_gemm_hygon_split": ["default"] * 3,
     "router_gemm_hygon_aligned_split": ["default"] * 3,
-    "router_gemm_hygon_narrow_matrix": ["default"] * 6,
+    "router_gemm_hygon_vector": ["default"] * 7,
+    "router_gemm_hygon_shared_vector": ["default"] * 3,
+    "router_gemm_hygon_narrow_matrix": ["default"] * 7,
     "addmm": ["align32", "align32", "align32"],
     "addmm_sqmma": ["align32", "align32", "align32"],
     "baddbmm": ["align32", "align32", "align32"],
@@ -212,7 +219,24 @@ DEFAULT_STRATEGIES = {
 }
 
 OP_KEY_ORDERS = {
-    "addmm_hygon": ["M", "N", "K"],
+    "small_splitk_hygon": [
+        "BATCH",
+        "M",
+        "N",
+        "K",
+        "AB",
+        "AM",
+        "AK",
+        "BB",
+        "BK",
+        "BN",
+        "SPLITS",
+    ],
+    "mm_hygon": ["M", "N", "K", "stride_am", "stride_ak", "stride_bk", "stride_bn"],
+    "compact_gemm_hygon": ["BATCH", "M", "N", "K", "BK", "BN"],
+    "addmm_hygon_short_k": ["M", "N", "K", "COLUMN_B"],
+    "addmm_hygon_tiled": ["M", "N", "K"],
+    "addmm_hygon": ["M", "N", "K", "stride_bk", "stride_bn", "stride_im", "stride_in"],
     "bmm_hygon": [
         "BATCH",
         "M",
@@ -391,8 +415,18 @@ OP_KEY_ORDERS = {
         "stride_on",
     ],
     "router_gemm_hygon_split": ["M", "N", "K"],
-    "router_gemm_hygon_aligned_split": ["m", "N", "K"],
-    "router_gemm_hygon_narrow_matrix": ["M", "N", "K", "INPUT_TYPE", "SK", "GROUP"],
+    "router_gemm_hygon_aligned_split": ["M", "N", "K"],
+    "router_gemm_hygon_vector": ["M", "N", "K", "XM", "XK", "WN", "WK"],
+    "router_gemm_hygon_shared_vector": ["M", "N", "K"],
+    "router_gemm_hygon_narrow_matrix": [
+        "M",
+        "N",
+        "K",
+        "INPUT_TYPE",
+        "SK",
+        "GROUP",
+        "TRANSPOSED_W",
+    ],
     "addmm": ["M", "N", "K"],
     "addmm_sqmma": ["M", "N", "K"],
     "bmm_gemm": [
