@@ -45,7 +45,7 @@ class Case:
         args = list(args)
         if self.inplace:
             args[0] = args[0].clone()
-        fn = getattr(flag_gems, self.candidate) if candidate else self.reference
+        fn = getattr(flag_gems.ops, self.candidate) if candidate else self.reference
         result = fn(*args, **kwargs)
         return result[0] if self.select else result
 
@@ -267,6 +267,9 @@ def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False)
             actual = case.call(not dispatch, *inputs, **case.kwargs)
             if dispatch:
                 assert actual.grad_fn is not None
+            if dispatch and getattr(flag_gems, case.candidate) is getattr(
+                flag_gems.ops, case.candidate
+            ):
                 actual_node = type(actual.grad_fn).__name__
                 expected_node = type(expected.grad_fn).__name__
                 assert not actual_node.endswith("Backward0")
@@ -292,7 +295,11 @@ def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False)
             with recorder if record else torch.no_grad():
                 actual = case.call(not dispatch, *inputs, **case.kwargs)
             assert_tree(actual, expected, case.reduction_size)
-        if record:
+        if record and (
+            not dispatch
+            or getattr(flag_gems, case.candidate)
+            is getattr(flag_gems.ops, case.candidate)
+        ):
             assert FORBIDDEN.isdisjoint(recorder.names), recorder.names
 
 
@@ -412,13 +419,13 @@ def test_tensor_parameter_dtype_and_zero_derivative(dtype, shape, kind):
     mean = torch.zeros(shape, dtype=dtype, device=flag_gems.device, requires_grad=True)
     std = torch.ones(shape, dtype=dtype, device=flag_gems.device, requires_grad=True)
     if kind == 0:
-        output = flag_gems.normal_tensor_tensor(mean, std)
+        output = flag_gems.ops.normal_tensor_tensor(mean, std)
         targets = (mean, std)
     elif kind == 1:
-        output = flag_gems.normal_tensor_float(mean, 1.0)
+        output = flag_gems.ops.normal_tensor_float(mean, 1.0)
         targets = (mean,)
     else:
-        output = flag_gems.normal_float_tensor(0.5, std)
+        output = flag_gems.ops.normal_float_tensor(0.5, std)
         targets = (std,)
     assert output.dtype == dtype and output.shape == shape
     gradients = torch.autograd.grad(
@@ -443,7 +450,7 @@ def test_mixed_tensor_parameter_output_dtype(mean_dtype, std_dtype):
     mean = torch.zeros(7, dtype=mean_dtype, device=flag_gems.device, requires_grad=True)
     std = torch.ones(7, dtype=std_dtype, device=flag_gems.device, requires_grad=True)
     expected = torch.normal(mean, std)
-    actual = flag_gems.normal_tensor_tensor(mean, std)
+    actual = flag_gems.ops.normal_tensor_tensor(mean, std)
     assert actual.dtype == expected.dtype == mean_dtype
     gradients = torch.autograd.grad(actual, (mean, std), torch.ones_like(actual))
     for gradient, target in zip(gradients, (mean, std)):
@@ -457,7 +464,7 @@ def test_mixed_tensor_parameter_output_dtype(mean_dtype, std_dtype):
 def test_zero_derivatives_are_fresh_and_outputs_do_not_alias(upstream):
     mean = torch.randn((9, 7), device=flag_gems.device, requires_grad=True)
     std = torch.ones_like(mean, requires_grad=True)
-    y = flag_gems.normal_tensor_tensor(mean, std)
+    y = flag_gems.ops.normal_tensor_tensor(mean, std)
     a, b = torch.autograd.grad(
         y, (mean, std), torch.full_like(y, upstream), retain_graph=True
     )
@@ -561,8 +568,21 @@ def test_zero_gradients_on_active_backend_stream():
     x = torch.randn(4097, device=flag_gems.device, requires_grad=True)
     stream.wait_stream(torch_device_fn.current_stream())
     with torch_device_fn.stream(stream):
-        y = flag_gems.normal_tensor_float(x, 1.0)
+        y = flag_gems.ops.normal_tensor_float(x, 1.0)
         g = torch.autograd.grad(y, x, torch.ones_like(y))[0]
         g.add_(1)
     torch_device_fn.current_stream().wait_stream(stream)
     utils.gems_assert_equal(g, utils.to_reference(torch.ones_like(g)))
+
+
+@pytest.mark.normal
+@pytest.mark.normal_backward
+@pytest.mark.parametrize("changed", [0, 1])
+def test_normal_input_mutation(changed):
+    mean = torch.zeros(3, device=flag_gems.device, requires_grad=True)
+    std = torch.ones_like(mean, requires_grad=True)
+    out = flag_gems.ops.normal_tensor_tensor(mean, std)
+    with torch.no_grad():
+        (mean, std)[changed].add_(1)
+    for grad in torch.autograd.grad(out.sum(), (mean, std)):
+        utils.gems_assert_equal(grad, utils.to_reference(torch.zeros_like(mean)))

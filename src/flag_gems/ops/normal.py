@@ -212,7 +212,6 @@ class _NormalFunction(torch.autograd.Function):
             i for i, x in enumerate((mean, std)) if isinstance(x, torch.Tensor)
         ]
         tensors = tuple(x for x in (mean, std) if isinstance(x, torch.Tensor))
-        ctx.save_for_backward(*tensors)
         ctx.zero = make_zero_plan(*tensors)
         funcs = (
             _normal_tensor_tensor_raw,
@@ -224,7 +223,6 @@ class _NormalFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         result = [None, None, None, None]
-        ctx.saved_tensors  # Enforce saved-tensor version checks and unpack hooks.
         for i, value in zip(ctx.tensor_positions, ctx.zero()):
             result[i] = value
         return tuple(result)

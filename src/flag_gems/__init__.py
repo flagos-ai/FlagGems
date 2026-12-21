@@ -2593,19 +2593,31 @@ _FULL_CONFIG = (
         "normal.float_Tensor",
         normal_float_tensor,
         None,
-        (f"Autograd{backend_info.dispatch_key}",),
+        (
+            (AUTOGRAD_BACKEND_DISPATCH_KEY,)
+            if normal_float_tensor is _ops.normal_float_tensor
+            else ()
+        ),
     ),
     (
         "normal.Tensor_float",
         normal_tensor_float,
         None,
-        (f"Autograd{backend_info.dispatch_key}",),
+        (
+            (AUTOGRAD_BACKEND_DISPATCH_KEY,)
+            if normal_tensor_float is _ops.normal_tensor_float
+            else ()
+        ),
     ),
     (
         "normal.Tensor_Tensor",
         normal_tensor_tensor,
         None,
-        (f"Autograd{backend_info.dispatch_key}",),
+        (
+            (AUTOGRAD_BACKEND_DISPATCH_KEY,)
+            if normal_tensor_tensor is _ops.normal_tensor_tensor
+            else ()
+        ),
     ),
     ("normal_", normal_, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("normal_functional", normal_functional),
