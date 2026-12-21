@@ -581,8 +581,8 @@ def test_linalg_lstsq_complex_fallback():
     # complex is outside the native real-only path -> must fall back (not crash)
     # and still be correct. Manual compare: the harness dtype path is real-only.
     m, n = 64, 8
-    A = torch.randn(m, n, dtype=torch.complex64, device=flag_gems.device)
-    b = torch.randn(m, dtype=torch.complex64, device=flag_gems.device)
+    A = utils.randn(m, n, dtype=torch.complex64, device=flag_gems.device)
+    b = utils.randn(m, dtype=torch.complex64, device=flag_gems.device)
 
     ref = torch.linalg.lstsq(A.cpu(), b.cpu(), driver="gels").solution
     res = flag_gems.linalg_lstsq(A, b)
