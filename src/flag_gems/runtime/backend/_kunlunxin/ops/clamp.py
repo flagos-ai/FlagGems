@@ -75,14 +75,22 @@ def clamp_func_min_tensor(x, mini):
 @pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")], config=clamp_tensor_config)
 @triton.jit
 def clamp_func_max_tensor(x, maxi):
-    # Evaluate in fp32 and select NaN operands explicitly: on the bf16
-    # lowering even the fp32 cast + propagate_nan drops a NaN from the second
-    # operand (min(nan, bound) returned bound).
-    xf = x.to(tl.float32)
-    mf = maxi.to(tl.float32)
-    r = tl.minimum(mf, xf)
-    r = tl.where(xf == xf, r, xf)
-    r = tl.where(mf == mf, r, mf)
+    if x.dtype.is_floating() or maxi.dtype.is_floating():
+        # Select NaN operands explicitly in fp32: on the bf16 lowering even
+        # fp32 cast + propagate_nan drops a NaN from the second operand
+        # (min(nan, bound) returned bound).  Keep fp64 at fp64 if present.
+        if x.dtype == tl.float64 or maxi.dtype == tl.float64:
+            xf = x.to(tl.float64)
+            mf = maxi.to(tl.float64)
+        else:
+            xf = x.to(tl.float32)
+            mf = maxi.to(tl.float32)
+        r = tl.minimum(mf, xf)
+        r = tl.where(xf == xf, r, xf)
+        r = tl.where(mf == mf, r, mf)
+    else:
+        # Integral operands must compare exactly (no fp32 rounding).
+        r = tl.minimum(maxi, x)
     return r
 
 

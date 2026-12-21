@@ -316,6 +316,10 @@ def test_clamp_max_tensor_nan_bound(other_shape, dtype):
     ref_out = torch.clamp_max(ref_inp, ref_other)
     res_out = flag_gems.clamp_tensor(inp, mini=None, maxi=other)
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+    ref_inplace = utils.to_reference(inp.clone())
+    ref_out_inplace = ref_inplace.clamp_max_(ref_other)
+    res_out_inplace = flag_gems.clamp_tensor_(inp.clone(), mini=None, maxi=other)
+    utils.gems_assert_close(res_out_inplace, ref_out_inplace, dtype, equal_nan=True)
 
 
 @pytest.mark.clamp_max
@@ -329,6 +333,30 @@ def test_clamp_max_tensor_nan_input(dtype):
     ref_out = torch.clamp_max(ref_inp, ref_other)
     res_out = flag_gems.clamp_tensor(inp, mini=None, maxi=other)
     utils.gems_assert_close(res_out, ref_out, dtype, equal_nan=True)
+    ref_inplace = utils.to_reference(inp.clone())
+    ref_out_inplace = ref_inplace.clamp_max_(ref_other)
+    res_out_inplace = flag_gems.clamp_tensor_(inp.clone(), mini=None, maxi=other)
+    utils.gems_assert_close(res_out_inplace, ref_out_inplace, dtype, equal_nan=True)
+
+
+@pytest.mark.clamp_max
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_clamp_max_tensor_integral_exact(dtype):
+    inp = torch.tensor(
+        [16777217, -16777217, 0, 5], dtype=dtype, device=flag_gems.device
+    )
+    other = torch.tensor(
+        [16777220, -16777220, 1, 5], dtype=dtype, device=flag_gems.device
+    )
+    ref_inp = utils.to_reference(inp)
+    ref_other = utils.to_reference(other)
+    ref_out = torch.clamp_max(ref_inp, ref_other)
+    res_out = flag_gems.clamp_tensor(inp, mini=None, maxi=other)
+    utils.gems_assert_equal(res_out, ref_out)
+    ref_inplace = utils.to_reference(inp.clone())
+    ref_out_inplace = ref_inplace.clamp_max_(ref_other)
+    res_out_inplace = flag_gems.clamp_tensor_(inp.clone(), mini=None, maxi=other)
+    utils.gems_assert_equal(res_out_inplace, ref_out_inplace)
 
 
 @pytest.mark.clamp_max
