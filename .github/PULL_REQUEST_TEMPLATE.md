@@ -30,8 +30,8 @@ Supported by @<!-- Maintainer handle who agreed to this change -->
 ### BC-breaking?
 <!-- If this change breaks backward compatibility, describe the impact and migration path. Otherwise, write "No". -->
 
-### Summary (human written only)
-<!-- Briefly describe the changes, root cause, and motivation. Point to the linked issue for longer design discussion. -->
+### Summary
+<!-- Briefly describe the changes, root cause, and motivation in 1 short paragraph. Avoid pasting verbose AI-generated dumps; put agent workflow details under "Agent details". -->
 
 ### Verification (Accuracy & Tests)
 <!-- List the exact test commands run and key results (e.g., device, dtype, tolerance, pass/fail). -->
