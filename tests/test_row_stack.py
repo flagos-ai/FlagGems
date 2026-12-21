@@ -140,15 +140,7 @@ def test_row_stack_memory_format(shape, memory_format, dtype):
 @pytest.mark.parametrize(
     "dtype",
     [
-        pytest.param(
-            torch.float32,
-            marks=pytest.mark.xfail(
-                flag_gems.vendor_name == "iluvatar",
-                raises=AssertionError,
-                strict=True,
-                reason="Iluvatar row_stack candidate loses FP64 promoted values",
-            ),
-        ),
+        torch.float32,
         torch.int32,
     ],
 )
@@ -302,12 +294,6 @@ def test_row_stack_out_resize(shape, dtype):
 
 
 @pytest.mark.row_stack_out
-@pytest.mark.xfail(
-    flag_gems.vendor_name == "iluvatar",
-    raises=AssertionError,
-    strict=True,
-    reason="Iluvatar row_stack.out candidate loses FP64 cast values",
-)
 def test_row_stack_out_dtype_cast():
     """ATen casts the result into a different (castable) out dtype."""
     if flag_gems.vendor_name == "kunlunxin" and not utils.fp64_is_supported:
