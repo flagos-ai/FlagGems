@@ -225,6 +225,14 @@ class LinalgLuFactorExBenchmark(base.Benchmark):
                     yield inp, {"pivot": pivot, "check_errors": check_errors}
 
 
+@pytest.mark.skip_native(
+    vendors=["enflame"],
+    reason=(
+        "torch_gcu has no PrivateUse1 kernel for aten::linalg_lu_factor_ex; the native baseline "
+        "falls through to a CPU fallback / inner Triton kernel that cannot run "
+        "on the device, so there is no native baseline"
+    ),
+)
 @pytest.mark.linalg_lu_factor_ex
 def test_linalg_lu_factor_ex():
     bench = LinalgLuFactorExBenchmark(
@@ -248,8 +256,11 @@ class LinalgLuFactorExOutBenchmark(base.Benchmark):
             inp_shape = tuple(inp_shape)
             for pivot in _PIVOT_VALUES:
                 if pivot and VENDOR != "ascend":
-                    # out variant for pivot=True already covered by main benchmark
-                    continue
+                    # Keep the original skip only for NVIDIA; on the other
+                    # non-Ascend vendors _PIVOT_VALUES is [True], so skipping
+                    # it leaves this benchmark without any input case.
+                    if VENDOR == "nvidia":
+                        continue
                 k = min(inp_shape[-2], inp_shape[-1])
                 batch_shape = inp_shape[:-2]
                 inp = torch.randn(inp_shape, dtype=dtype, device=self.device)
@@ -261,6 +272,14 @@ class LinalgLuFactorExOutBenchmark(base.Benchmark):
                 yield inp, {"out": (LU, pivots, info)}
 
 
+@pytest.mark.skip_native(
+    vendors=["enflame"],
+    reason=(
+        "torch_gcu has no PrivateUse1 kernel for aten::linalg_lu_factor_ex; the native baseline "
+        "falls through to a CPU fallback / inner Triton kernel that cannot run "
+        "on the device, so there is no native baseline"
+    ),
+)
 @pytest.mark.linalg_lu_factor_ex_out
 def test_linalg_lu_factor_ex_out():
     bench = LinalgLuFactorExOutBenchmark(
@@ -269,5 +288,9 @@ def test_linalg_lu_factor_ex_out():
         dtypes=_TEST_DTYPES,
     )
     if VENDOR == "ascend":
+        bench.gems_op = flag_gems.linalg_lu_factor_ex_out
+    if VENDOR == "enflame":
+        # torch_gcu has no PrivateUse1 kernel for aten::linalg_lu_factor_ex;
+        # time the FlagGems out variant instead of the CPU fallback.
         bench.gems_op = flag_gems.linalg_lu_factor_ex_out
     bench.run()

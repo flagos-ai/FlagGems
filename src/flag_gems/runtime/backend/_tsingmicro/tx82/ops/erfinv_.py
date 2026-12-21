@@ -40,6 +40,6 @@ def erfinv(x):
 
 
 def erfinv_(x):
-    logger.debug("GEMS_TSINGMICRO ERFINV_")
+    logger.debug("GEMS_TSINGMICRO_TX82 ERFINV_")
     erfinv_func(x, out0=x)
     return x

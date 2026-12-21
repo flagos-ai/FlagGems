@@ -2,7 +2,6 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.lu_unpack import lu_unpack_backward
 
 from . import accuracy_utils as utils
 
@@ -319,7 +318,7 @@ def test_lu_unpack_backward_entry(shape, dtype, grads):
     ref_grad_L = utils.to_reference(grad_L, True) if grad_L is not None else None
     ref_grad_U = utils.to_reference(grad_U, True) if grad_U is not None else None
 
-    res_grad = lu_unpack_backward(grad_L, grad_U, m, n)
+    res_grad = flag_gems.lu_unpack_backward(grad_L, grad_U, m, n)
     ref_grad = _reference_lu_unpack_backward(ref_grad_L, ref_grad_U, m, n)
 
     assert res_grad.shape == (m, n)

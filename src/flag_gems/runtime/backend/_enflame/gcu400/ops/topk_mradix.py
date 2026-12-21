@@ -57,8 +57,13 @@ try:
     import triton.experimental.tle.language as tle  # noqa: F401
     from triton.experimental.tle.language import raw as tle_raw
     from triton.experimental.tle.raw import dialect
+    from triton.experimental.tle.raw.runtime import registry as _tle_raw_registry
 
-    HAS_TLE_RAW = True
+    # Being "importable on the Python side" alone does not mean TLE-Raw is usable: triton's TLE python package may
+    # exist while the C++ binding triton._C.libtriton.tle is missing (e.g. a PyPI triton overriding
+    # the flagtree version). In that case triton.experimental.tle.raw silently skips the tops backend,
+    # and the @dialect(name="tops") below will raise KeyError, so rely on whether the dialect is actually registered.
+    HAS_TLE_RAW = "tops" in _tle_raw_registry
 except ImportError:  # pragma: no cover - TLE is part of the gcu400 toolchain
     HAS_TLE_RAW = False
 
@@ -174,13 +179,13 @@ if HAS_TLE_RAW:
             )
             # S1 convert .. S4 over the staged row, in place. Both VDMEM
             # windows are written by the region (l1 holds the sort keys, ws the
-            # published counts and the k-element staging), so both are declared
-            # as outputs: that is what orders the region against the S5 read
-            # below and keeps its effects visible to the compiler.
+            # published counts and the k-element staging); a deferred raw region
+            # has conservative Read/Write effects, which orders it against the
+            # S5 read below.
             tle_raw.call(
                 _edsl_topk_mradix_l1,
                 [tle.gpu.local_ptr(l1, (0, 0)), ws_ptr, N, K, int(SORTED), IN_KIND],
-                output_indices=[0, 1],
+                output_indices=[],
             )
             # S5 writeback: both staged streams are 32-bit words; the values are
             # fp32 bit patterns and the indices the (int32) row positions.

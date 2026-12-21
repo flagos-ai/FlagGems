@@ -36,6 +36,15 @@ def _make_csc(shape, dtype, device, density=0.3):
 
 
 class SparseCscTensorBenchmark(base.Benchmark):
+    # The timed operation constructs a CSC container from caller-owned buffers
+    # with an explicit size. Both the native baseline and the Gems candidate are
+    # pure host-side metadata paths that keep the buffers by reference and launch
+    # no device kernel. The operator's only device kernel (size inference when
+    # ``size`` is omitted) is exercised by tests/test_sparse_csc_tensor.py, not by
+    # this explicit-size benchmark, so there is nothing for --kernel-check to
+    # profile here.
+    kernel_check_exempt = True
+
     def set_shapes(self, shape_file_path=None):
         self.shapes = SPARSE_CSC_TENSOR_SHAPES
         self.shape_desc = "M, N (CSC)"
