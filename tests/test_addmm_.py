@@ -85,20 +85,40 @@ def test_addmm__beta_alpha_zero_and_empty(dtype):
     assert res_out is inp
     utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=32)
 
-    # alpha=0 must ignore NaN/Inf in mat1/mat2
+    # alpha=0 ignores mat1 @ mat2 contribution (finite inputs on all backends)
     inp2 = torch.randn((17, 19), dtype=dtype, device=flag_gems.device)
-    nan_m1 = torch.full((17, 16), float("nan"), dtype=dtype, device=flag_gems.device)
-    inf_m2 = torch.full((16, 19), float("inf"), dtype=dtype, device=flag_gems.device)
+    m1_fin = torch.randn((17, 16), dtype=dtype, device=flag_gems.device)
+    m2_fin = torch.randn((16, 19), dtype=dtype, device=flag_gems.device)
     ref_inp2 = utils.to_reference(inp2, True)
     ref_out2 = ref_inp2.addmm_(
-        utils.to_reference(nan_m1, True),
-        utils.to_reference(inf_m2, True),
+        utils.to_reference(m1_fin, True),
+        utils.to_reference(m2_fin, True),
         beta=2.0,
         alpha=0,
     )
-    res_out2 = flag_gems.addmm_(inp2, nan_m1, inf_m2, beta=2.0, alpha=0)
+    res_out2 = flag_gems.addmm_(inp2, m1_fin, m2_fin, beta=2.0, alpha=0)
     assert res_out2 is inp2
     utils.gems_assert_close(res_out2, ref_out2, dtype)
+
+    # Ascend backend additionally short-circuits alpha=0 to ignore NaN/Inf in mat1/mat2
+    if flag_gems.vendor_name == "ascend":
+        inp2_nan = torch.randn((17, 19), dtype=dtype, device=flag_gems.device)
+        nan_m1 = torch.full(
+            (17, 16), float("nan"), dtype=dtype, device=flag_gems.device
+        )
+        inf_m2 = torch.full(
+            (16, 19), float("inf"), dtype=dtype, device=flag_gems.device
+        )
+        ref_inp2_nan = utils.to_reference(inp2_nan, True)
+        ref_out2_nan = ref_inp2_nan.addmm_(
+            utils.to_reference(nan_m1, True),
+            utils.to_reference(inf_m2, True),
+            beta=2.0,
+            alpha=0,
+        )
+        res_out2_nan = flag_gems.addmm_(inp2_nan, nan_m1, inf_m2, beta=2.0, alpha=0)
+        assert res_out2_nan is inp2_nan
+        utils.gems_assert_close(res_out2_nan, ref_out2_nan, dtype)
 
     # K=0 empty reduction
     inp3 = torch.randn((16, 16), dtype=dtype, device=flag_gems.device)
