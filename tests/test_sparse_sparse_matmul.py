@@ -455,6 +455,10 @@ def _compare_sparse_grads(res, ref, dtype, atol):
 @pytest.mark.sparse_sparse_matmul_backward
 @pytest.mark.parametrize("M, N, K, sparsity", _sparse_backward_cases())
 @pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="BiShengIR UB overflow in sparse_mask on Ascend",
+)
 def test_sparse_sparse_matmul_backward(M, N, K, sparsity, dtype):
     device = flag_gems.device
     a = _make_sparse(M, K, dtype, device, sparsity, seed=11)
@@ -475,6 +479,10 @@ def test_sparse_sparse_matmul_backward(M, N, K, sparsity, dtype):
 
 @pytest.mark.sparse_sparse_matmul_backward
 @pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="BiShengIR UB overflow in sparse_mask on Ascend",
+)
 def test_sparse_sparse_matmul_backward_partial_requires_grad(dtype):
     """Only the requested operand may receive a gradient (None otherwise)."""
     device = flag_gems.device
@@ -494,6 +502,10 @@ def test_sparse_sparse_matmul_backward_partial_requires_grad(dtype):
 
 @pytest.mark.sparse_sparse_matmul_backward
 @pytest.mark.parametrize("dtype", [torch.float32])
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="BiShengIR UB overflow in sparse_mask on Ascend",
+)
 def test_sparse_sparse_matmul_backward_uses_custom_node(dtype):
     """Attribution: the gradient must come from the Gems autograd node."""
     device = flag_gems.device
@@ -547,6 +559,10 @@ def test_sparse_sparse_matmul_backward_uses_custom_node(dtype):
 
 @pytest.mark.sparse_sparse_matmul_backward
 @pytest.mark.parametrize("dtype", DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="BiShengIR UB overflow in sparse_mask on Ascend",
+)
 def test_coalesced_backward_mask_with_strided_storage(dtype):
     """The fast projection preserves missing entries and strided COO storage."""
     op = importlib.import_module("flag_gems.ops._sparse_sparse_matmul")
@@ -568,6 +584,10 @@ def test_coalesced_backward_mask_with_strided_storage(dtype):
 
 @pytest.mark.sparse_sparse_matmul_backward
 @pytest.mark.parametrize("dtype", [torch.float32])
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="BiShengIR UB overflow in sparse_mask on Ascend",
+)
 def test_sparse_sparse_matmul_backward_through_to_dense(dtype):
     """The realistic autograd path: a dense loss on ``out.to_dense()``.
 
@@ -595,6 +615,10 @@ def test_sparse_sparse_matmul_backward_through_to_dense(dtype):
 
 
 @pytest.mark.sparse_sparse_matmul_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="BiShengIR UB overflow in sparse_mask on Ascend",
+)
 def test_sparse_sparse_matmul_backward_structural_zeros():
     """A product entry whose mask coordinate is absent is stored as zero.
 
@@ -639,6 +663,10 @@ def test_sparse_sparse_matmul_backward_structural_zeros():
 
 
 @pytest.mark.sparse_sparse_matmul_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="BiShengIR UB overflow in sparse_mask on Ascend",
+)
 def test_sparse_sparse_matmul_backward_coalesced_strided_grad():
     """Coalesced grad_output with non-unit value stride must be read accurately."""
     device = flag_gems.device
