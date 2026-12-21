@@ -202,8 +202,13 @@ def test_negative_bit_incoming_gradient(shape):
 
     def evaluate(value):
         y = torch.cholesky_inverse(value)
-        z = torch.complex(torch.ones_like(y), y)
-        loss = (z.conj() - 1j).abs().square().mean()
+        if flag_gems.vendor_name == "enflame":
+            # torch_gcu cannot lower complex scalar sub on a conj view; same loss, same neg-bit grad.
+            z = torch.complex(torch.ones_like(y), y + 1)
+            loss = z.conj().abs().square().mean()
+        else:
+            z = torch.complex(torch.ones_like(y), y)
+            loss = (z.conj() - 1j).abs().square().mean()
         return torch.autograd.grad(loss, value)[0]
 
     expected = evaluate(ref)
