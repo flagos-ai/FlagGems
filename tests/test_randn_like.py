@@ -37,7 +37,9 @@ def test_randn_like(shape, dtype):
 
 
 @pytest.mark.randn_like
-@pytest.mark.parametrize("dtype", (torch.complex64, torch.complex128))
+@pytest.mark.parametrize(
+    "dtype", (torch.complex64, pytest.param(torch.complex128, marks=utils._SKIP_FP64))
+)
 def test_randn_like_complex(dtype):
     x = torch.empty((128, 1024), device=flag_gems.device).T
     actual = flag_gems.randn_like(x, dtype=dtype)
