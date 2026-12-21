@@ -125,13 +125,13 @@ def test_log10_backward(shape, dtype):
     if x.ndim == 2:
         x = x.t()
     x.requires_grad_()
-    ref_x = utils.to_reference(x.detach()).requires_grad_()
+    ref_x = utils.to_reference(x.detach(), True).requires_grad_()
     grad = torch.randn_like(x, memory_format=torch.contiguous_format)
 
     out = flag_gems.log10(x)
     ref_out = torch.log10(ref_x)
     (dx,) = torch.autograd.grad(out, x, grad)
-    (ref_dx,) = torch.autograd.grad(ref_out, ref_x, utils.to_reference(grad))
+    (ref_dx,) = torch.autograd.grad(ref_out, ref_x, utils.to_reference(grad, True))
 
     utils.gems_assert_close(out, ref_out, dtype)
     utils.gems_assert_close(dx, ref_dx, dtype)
