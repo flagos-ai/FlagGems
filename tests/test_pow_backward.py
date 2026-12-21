@@ -45,7 +45,7 @@ class Case:
         args = list(args)
         if self.inplace:
             args[0] = args[0].clone()
-        fn = getattr(flag_gems, self.candidate) if candidate else self.reference
+        fn = getattr(flag_gems.ops, self.candidate) if candidate else self.reference
         result = fn(*args, **kwargs)
         return result[0] if self.select else result
 
@@ -262,6 +262,9 @@ def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False)
             actual = case.call(not dispatch, *inputs, **case.kwargs)
             if dispatch:
                 assert actual.grad_fn is not None
+            if dispatch and getattr(flag_gems, case.candidate) is getattr(
+                flag_gems.ops, case.candidate
+            ):
                 actual_node = type(actual.grad_fn).__name__
                 expected_node = type(expected.grad_fn).__name__
                 assert not actual_node.endswith("Backward0")
@@ -284,7 +287,11 @@ def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False)
             with recorder if record else torch.no_grad():
                 actual = case.call(not dispatch, *inputs, **case.kwargs)
             assert_tree(actual, expected, case.reduction_size)
-        if record:
+        if record and (
+            not dispatch
+            or getattr(flag_gems, case.candidate)
+            is getattr(flag_gems.ops, case.candidate)
+        ):
             assert FORBIDDEN.isdisjoint(recorder.names), recorder.names
 
 
@@ -373,7 +380,7 @@ def test_scalar_forward_preserves_upstream_nan_semantics(dtype, exponent):
     x = torch.tensor(
         [-2.0, -1.0, -0.5, 0.5, 1.0, 2.0], dtype=dtype, device=flag_gems.device
     )
-    actual = flag_gems.pow_tensor_scalar(x, exponent)
+    actual = flag_gems.ops.pow_tensor_scalar(x, exponent)
     expected = torch.pow(utils.to_reference(x, True), exponent)
     utils.gems_assert_close(actual, expected, dtype, equal_nan=True)
 
@@ -387,7 +394,7 @@ def test_scalar_backward_native_cuda_rounding(dtype, exponent):
         0.95, 1.05, 65, dtype=dtype, device=flag_gems.device
     ).requires_grad_()
     ref = x.detach().clone().requires_grad_()
-    actual = flag_gems.pow_tensor_scalar(x, exponent)
+    actual = flag_gems.ops.pow_tensor_scalar(x, exponent)
     expected = torch.pow(ref, exponent)
     upstream = torch.full_like(actual, 0.75)
     (gradient,) = torch.autograd.grad(actual, x, upstream)
@@ -456,13 +463,13 @@ def test_backward_zero_and_negative_base(dtype, signature, base):
     )
     rx, re = x.detach().requires_grad_(), e.detach().requires_grad_()
     if signature == "tensor_tensor":
-        actual, expected = flag_gems.pow_tensor_tensor(x, e), torch.pow(rx, re)
+        actual, expected = flag_gems.ops.pow_tensor_tensor(x, e), torch.pow(rx, re)
         inputs, refs = (x, e), (rx, re)
     elif signature == "tensor_scalar":
-        actual, expected = flag_gems.pow_tensor_scalar(x, 0.5), torch.pow(rx, 0.5)
+        actual, expected = flag_gems.ops.pow_tensor_scalar(x, 0.5), torch.pow(rx, 0.5)
         inputs, refs = (x,), (rx,)
     else:
-        actual, expected = flag_gems.pow_scalar(base, e), torch.pow(base, re)
+        actual, expected = flag_gems.ops.pow_scalar(base, e), torch.pow(base, re)
         inputs, refs = (e,), (re,)
     grad = torch.ones_like(actual)
     got = torch.autograd.grad(actual, inputs, grad)
@@ -498,7 +505,7 @@ def test_pow_tensor_single_required_gradient_and_broadcast(which, dtype):
     re = utils.to_reference(exponent.detach().clone()).requires_grad_(
         exponent.requires_grad
     )
-    actual, expected = flag_gems.pow_tensor_tensor(x, exponent), torch.pow(rx, re)
+    actual, expected = flag_gems.ops.pow_tensor_tensor(x, exponent), torch.pow(rx, re)
     grad = torch.randn_like(actual)
     target, ref_target = (x, rx) if which == "base" else (exponent, re)
     utils.gems_assert_close(
@@ -519,7 +526,7 @@ def test_pow_repeated_vjp_with_changing_grad_layout(dtype):
     e = (torch.rand((32,), device=x.device, dtype=dtype) + 0.5).requires_grad_(True)
     rx = utils.to_reference(x.detach().clone()).requires_grad_(True)
     re = utils.to_reference(e.detach().clone()).requires_grad_(True)
-    actual = flag_gems.pow_tensor_tensor(x, e)
+    actual = flag_gems.ops.pow_tensor_tensor(x, e)
     expected = torch.pow(rx, re)
     gradients = [
         torch.randn_like(actual),
@@ -541,14 +548,14 @@ def test_large_double_gradient(mode):
     x = torch.ones(3, dtype=torch.float64, device=flag_gems.device, requires_grad=True)
     grad = torch.full_like(x, 1e40)
     if mode == "tensor_scalar":
-        y = flag_gems.pow_tensor_scalar(x, 2.0)
+        y = flag_gems.ops.pow_tensor_scalar(x, 2.0)
         ref = torch.pow(x, 2.0)
     elif mode == "tensor_tensor":
         e = torch.full_like(x, 2.0, requires_grad=True)
-        y = flag_gems.pow_tensor_tensor(x, e)
+        y = flag_gems.ops.pow_tensor_tensor(x, e)
         ref = torch.pow(x, e)
     else:
-        y = flag_gems.pow_scalar(2.0, x)
+        y = flag_gems.ops.pow_scalar(2.0, x)
         ref = torch.pow(2.0, x)
     inputs = (x, e) if mode == "tensor_tensor" else (x,)
     for got, want in zip(

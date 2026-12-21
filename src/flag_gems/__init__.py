@@ -2621,18 +2621,31 @@ _FULL_CONFIG = (
     ("polygamma", polygamma, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("polygamma.out", polygamma_out),
     ("polygamma_", polygamma_),
-    ("pow.Scalar", pow_scalar, None, (f"Autograd{backend_info.dispatch_key}",)),
+    (
+        "pow.Scalar",
+        pow_scalar,
+        None,
+        (AUTOGRAD_BACKEND_DISPATCH_KEY,) if pow_scalar is _ops.pow_scalar else (),
+    ),
     (
         "pow.Tensor_Scalar",
         pow_tensor_scalar,
         None,
-        (f"Autograd{backend_info.dispatch_key}",),
+        (
+            (AUTOGRAD_BACKEND_DISPATCH_KEY,)
+            if pow_tensor_scalar is _ops.pow_tensor_scalar
+            else ()
+        ),
     ),
     (
         "pow.Tensor_Tensor",
         pow_tensor_tensor,
         None,
-        (f"Autograd{backend_info.dispatch_key}",),
+        (
+            (AUTOGRAD_BACKEND_DISPATCH_KEY,)
+            if pow_tensor_tensor is _ops.pow_tensor_tensor
+            else ()
+        ),
     ),
     ("pow_.Scalar", pow_tensor_scalar_),
     ("pow_.Tensor", pow_tensor_tensor_),
