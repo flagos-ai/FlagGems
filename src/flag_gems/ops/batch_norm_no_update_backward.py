@@ -162,11 +162,14 @@ def batch_norm_no_update_backward_kernel(
                 + input_grad_spatial_stride * spatial_offset[None, :]
             )
 
-            curr_input = tl.load(curr_input_pointer, mask=mask).to(acc_dtype)
+            # ``other`` must be an explicit scalar: Ascend's
+            # ConvertTritonIRToLinalgIR rejects the implicit dense-tensor
+            # other value Triton synthesizes when it is omitted.
+            curr_input = tl.load(curr_input_pointer, mask=mask, other=0.0).to(acc_dtype)
             curr_pre_lin = (curr_input - running_mean) * inv_std
-            curr_grad_output = tl.load(curr_grad_output_pointer, mask=mask).to(
-                acc_dtype
-            )
+            curr_grad_output = tl.load(
+                curr_grad_output_pointer, mask=mask, other=0.0
+            ).to(acc_dtype)
 
             term1 += curr_pre_lin * curr_grad_output
             term2 += curr_grad_output
@@ -223,7 +226,11 @@ def batch_norm_no_update_finalize_kernel(
     bias_finalize_mask: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    """Fold the fp64 per-chunk partials of one channel, then cast exactly once."""
+    """Fold the per-chunk partials of one channel, then cast exactly once.
+
+    The partials live in the scratch's element type (fp64 on NVIDIA, fp32
+    elsewhere -- see the accumulator policy in the main backward).
+    """
     feat_pid = tl.program_id(axis=0)
 
     offs = tl.arange(0, BLOCK)
