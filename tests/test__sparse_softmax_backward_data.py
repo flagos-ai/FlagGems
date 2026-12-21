@@ -206,11 +206,16 @@ SPECIAL_ROW = Row(
 @pytest.mark.sparse_softmax_backward_data
 @pytest.mark.parametrize("case", CASE_ROWS)
 @pytest.mark.parametrize("dtype", SUPPORTED_DTYPES)
+def _sparse_ref(t):
+    r = utils.to_reference(t)
+    return r.cpu() if flag_gems.vendor_name == "ascend" else r
+
+
 def test__sparse_softmax_backward_data(case, dtype):
     grad, output, self_tensor = _make_inputs(case, dtype)
 
     ref = torch.ops.aten._sparse_softmax_backward_data(
-        utils.to_reference(grad),
+        _sparse_ref(grad),
         utils.to_reference(output),
         case.dim,
         utils.to_reference(self_tensor),
@@ -248,7 +253,7 @@ def test__sparse_softmax_backward_data_wide_support(dtype):
     self_tensor = tu.make_input(dtype, (1,), ["-1", "1"])
 
     ref = torch.ops.aten._sparse_softmax_backward_data(
-        utils.to_reference(grad),
+        _sparse_ref(grad),
         utils.to_reference(output),
         dim,
         utils.to_reference(self_tensor),
@@ -312,7 +317,7 @@ def test__sparse_softmax_backward_data_special_values(dtype, scenario):
     grad, output, self_tensor = _make_special_inputs(dtype, scenario)
 
     ref = torch.ops.aten._sparse_softmax_backward_data(
-        utils.to_reference(grad),
+        _sparse_ref(grad),
         utils.to_reference(output),
         SPECIAL_ROW.dim,
         utils.to_reference(self_tensor),
@@ -481,7 +486,7 @@ def test__sparse_softmax_backward_data_negative_dim_entry_local(dim, dtype):
     grad, output, self_tensor = _colliding_coords_case(dim, dtype, flag_gems.device)
 
     ref = torch.ops.aten._sparse_softmax_backward_data(
-        utils.to_reference(grad),
+        _sparse_ref(grad),
         utils.to_reference(output),
         dim,
         utils.to_reference(self_tensor),
@@ -509,7 +514,7 @@ def test__sparse_softmax_backward_data_negative_dim_differs_from_pooled(dim, dty
         grad, output, dim, self_tensor
     ).coalesce()
     ref = torch.ops.aten._sparse_softmax_backward_data(
-        utils.to_reference(grad),
+        _sparse_ref(grad),
         utils.to_reference(output),
         dim,
         utils.to_reference(self_tensor),
