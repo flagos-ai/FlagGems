@@ -98,3 +98,25 @@ def test_mul_backward():
     )
     bench.set_gems(flag_gems.mul)
     bench.run()
+
+
+class AscendMulBenchmark(base.Benchmark):
+    def get_input_iter(self, dtype):
+        for lhs, rhs in [
+            ((1024, 4, 5120), (4, 5120)),
+            ((512, 4, 1), (512, 1, 5120)),
+            ((16384, 128), (16384, 1)),
+        ]:
+            yield torch.randn(lhs, dtype=dtype, device=self.device), torch.randn(
+                rhs, dtype=dtype, device=self.device
+            )
+
+
+@pytest.mark.mul
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend mul workload")
+def test_mul_ascend_tiles():
+    bench = AscendMulBenchmark(
+        op_name="mul", torch_op=torch.mul, dtypes=[torch.float32]
+    )
+    bench.set_gems(flag_gems.mul)
+    bench.run()
