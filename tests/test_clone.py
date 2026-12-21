@@ -3,6 +3,7 @@ import os
 
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 import flag_gems
 
@@ -260,6 +261,79 @@ def test_clone_negative_view_keeps_the_sign_of_a_zero():
     )
 
 
+class _NoCopy(TorchDispatchMode):
+    """Fails on ``aten::copy_``: the copy kernel of FlagGems does the work on its own."""
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func.overloadpacket.__name__ == "copy_":
+            raise AssertionError("clone handed the view to copy_")
+        return func(*args, **(kwargs or {}))
+
+
+def _with_bits(tensor, bits):
+    view = tensor.conj() if bits in ("conjugate", "both") else tensor
+    return torch._neg_view(view) if bits in ("negative", "both") else view
+
+
+# Every dtype the copy kernel negates; complex32 is left out as above.
+_KERNEL_BIT_DTYPES = (
+    utils.ALL_FLOAT_DTYPES
+    + utils.SMALL_INT_DTYPES
+    + utils.ALL_INT_DTYPES
+    + [
+        pytest.param(torch.complex64, marks=utils._SKIP_COMPLEX),
+        pytest.param(torch.complex128, marks=[utils._SKIP_COMPLEX, utils._SKIP_FP64]),
+    ]
+)
+
+
+@pytest.mark.clone
+@pytest.mark.parametrize("bits", ["negative", "conjugate", "both"])
+@pytest.mark.parametrize("dtype", _KERNEL_BIT_DTYPES)
+def test_clone_view_with_a_bit_takes_the_kernel(dtype, bits):
+    # The copy kernel applies the bit itself: a contiguous view is not handed to copy_.
+    if not dtype.is_complex and bits != "negative":
+        pytest.skip("the conjugate bit of a real tensor is a no-op")
+    torch.manual_seed(0)
+    parts = torch.randn((2, 4, 8), dtype=torch.float32, device=flag_gems.device)
+    base = torch.complex(parts[0], parts[1]) if dtype.is_complex else parts[0]
+    base = base.to(dtype)
+
+    with _NoCopy():
+        res_out = flag_gems.clone(_with_bits(base, bits))
+
+    ref_out = _with_bits(base.cpu(), bits).clone()
+    assert res_out.device == base.device and not res_out.is_neg()
+    assert not res_out.is_conj()
+    torch.testing.assert_close(res_out.cpu(), ref_out)
+
+
+@pytest.mark.clone
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_clone_negative_view_dense_takes_the_kernel(dtype):
+    # A transposed tensor is dense: the kernel negates its storage in any order.
+    torch.manual_seed(0)
+    base = torch.randn((4, 8), dtype=dtype, device=flag_gems.device)
+    view = torch._neg_view(base.t())
+
+    with _NoCopy():
+        res_out = flag_gems.clone(view)
+
+    utils.gems_assert_equal(res_out, torch._neg_view(base.cpu().t()).clone())
+    assert res_out.stride() == view.stride()
+
+
+@pytest.mark.clone
+def test_clone_negative_view_of_a_boolean():
+    # ATen has no negation of a boolean. The view takes the copy of ATen, which
+    # refuses it, instead of a copy of the storage without the bit.
+    base = torch.rand((4, 8), device=flag_gems.device) > 0.5
+    view = torch._neg_view(base)
+
+    with pytest.raises(RuntimeError):
+        flag_gems.clone(view)
+
+
 @pytest.fixture
 def register():
     """Register operators of FlagGems on private libraries, torn down after the test."""
@@ -296,7 +370,7 @@ def test_clone_negative_view_registered(dtype, caplog, register):
 
     with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.clone)):
         results, total = calls(torch._neg_view(base))
-    assert "GEMS CLONE" in caplog.text
+    assert f"{utils.gems_log_prefix(flag_gems.clone)} CLONE" in caplog.text
 
     expected, expected_total = calls(torch._neg_view(host))
     for res, ref in zip(results, expected):
@@ -328,19 +402,16 @@ def test_clone_complex_view_with_a_bit(dtype, bits, caplog, register):
     assert view.is_neg() == ref_view.is_neg()
 
     def calls(source):
-        return [
-            source.clone(),
-            source.t().clone(),
-            source.sum(),
-            source.to(torch.complex128),
-        ]
+        # Kunlunxin has complex64 without float64 and downcasts complex128 silently.
+        wider = [source.to(torch.complex128)] if utils.fp64_is_supported else []
+        return [source.clone(), source.t().clone(), source.sum()] + wider
 
     results = [flag_gems.clone(view)]
     # With these operators registered, resolving the bit from inside clone recursed.
     register(["clone", "conj", "_conj", "resolve_conj", "conj_physical"])
     with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.clone)):
         results += calls(view)
-    assert "GEMS CLONE" in caplog.text
+    assert f"{utils.gems_log_prefix(flag_gems.clone)} CLONE" in caplog.text
 
     for res, ref in zip(results, [ref_view.clone()] + calls(ref_view)):
         torch.testing.assert_close(res.cpu(), ref, rtol=1e-4, atol=1e-4)
