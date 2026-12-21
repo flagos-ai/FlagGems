@@ -1014,7 +1014,7 @@ def _separated_spectrum(shape, dtype):
         ...,
         torch.arange(k, device=flag_gems.device),
         torch.arange(k, device=flag_gems.device),
-    ] = values
+    ] = values.to(dtype)
     return left @ sigma @ right.mH
 
 
