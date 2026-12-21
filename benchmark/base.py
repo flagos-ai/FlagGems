@@ -989,7 +989,8 @@ class Benchmark:
                     del fn, args, kwargs
                 except NameError:
                     pass
-                torch_device_fn.empty_cache()
+                if hasattr(torch_device_fn, "empty_cache"):
+                    torch_device_fn.empty_cache()
             record["status"] = "passed"
             Config.executed_case_ids.add(case.case_id)
             executed.append(case.case_id)
@@ -1034,7 +1035,8 @@ class Benchmark:
                     del fn, args, kwargs, input_iter, input_data
                 except NameError:
                     pass
-                torch_device_fn.empty_cache()
+                if hasattr(torch_device_fn, "empty_cache"):
+                    torch_device_fn.empty_cache()
             record["status"] = "passed"
             Config.available_case_ids.add(case_id)
             Config.executed_case_ids.add(case_id)
