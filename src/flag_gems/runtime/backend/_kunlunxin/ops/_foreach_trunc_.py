@@ -257,8 +257,9 @@ def _fast_path_ok(tensors):
             return False
     if dtype is torch.float16 and n >= LARGE_NUMEL:
         # MODE 3 views the fp16 tensor as int32, which requires an even trailing
-        # dimension on every element (equal numel alone does not imply it).
-        if any(t.shape[-1] % 2 for t in tensors):
+        # dimension and an even storage offset on every element (equal numel
+        # alone does not imply them).
+        if any(t.shape[-1] % 2 or t.storage_offset() % 2 for t in tensors):
             return False
     return True
 

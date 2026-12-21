@@ -535,6 +535,47 @@ def test_accuracy_foreach_unary_trunc_special_values_kunlunxin():
     assert inp[0].stride() == src.stride()
 
 
+def _check_trunc_large_fp16(inp, ref):
+    _torch_op("trunc", inplace=True)(ref)
+    _gems_op("trunc", inplace=True)(inp)
+    for got, want in zip(inp, ref):
+        _assert_trunc_special(got, want)
+
+
+@pytest.mark.foreach_trunc_
+def test_accuracy_foreach_unary_trunc_large_fp16_kunlunxin():
+    """Large fp16 lists exercise MODE 3 (int32 view), EVEN=False and chunking."""
+    if not IS_KUNLUNXIN:
+        return
+    large = 1 << 20
+
+    # EVEN=True: n2 = 1 << 19 divides BLOCK_LARGE = 16384.
+    src = torch.randn((1024, 1024), dtype=torch.float16, device=flag_gems.device) * 64
+    ref = to_reference(src.clone())
+    _check_trunc_large_fp16([src], [ref])
+
+    # EVEN=False: trailing dimension is even but n2 is not a full tile.
+    src = torch.randn((1024, 1026), dtype=torch.float16, device=flag_gems.device) * 64
+    ref = to_reference(src.clone())
+    _check_trunc_large_fp16([src], [ref])
+
+    # More than ARITY (16) tensors exercises the chunked MODE 3 loop.
+    inp = [
+        torch.randn((1024, 1024), dtype=torch.float16, device=flag_gems.device) * 64
+        for _ in range(17)
+    ]
+    ref = [to_reference(t.clone()) for t in inp]
+    _check_trunc_large_fp16(inp, ref)
+
+    # An odd storage offset makes the int32 view illegal; the precondition must
+    # reject MODE 3 and take the fallback path instead of raising.
+    backing = torch.randn((large + 1,), dtype=torch.float16, device=flag_gems.device)
+    src = backing[1:]
+    assert src.is_contiguous() and src.storage_offset() == 1
+    ref = to_reference(src.clone())
+    _check_trunc_large_fp16([src], [ref])
+
+
 @pytest.mark.foreach_unary
 def test_accuracy_foreach_unary_inplace_rejects_overlap():
     """``expand`` aliases one element many times; ATen refuses to write it."""
