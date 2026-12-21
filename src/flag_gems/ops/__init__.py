@@ -1033,7 +1033,7 @@ from flag_gems.ops.gather_block_quantized import gather_block_quantized
 from flag_gems.ops.gcd import gcd, gcd_out
 from flag_gems.ops.gcd_ import gcd_  # noqa: F401
 from flag_gems.ops.ge import ge, ge_scalar
-from flag_gems.ops.ge_ import ge_scalar_, ge_tensor_
+from flag_gems.ops.ge_ import ge_backward_, ge_scalar_, ge_tensor_
 from flag_gems.ops.gelu import gelu, gelu_, gelu_backward
 from flag_gems.ops.geometric import geometric, geometric_
 from flag_gems.ops.geqrf import geqrf, geqrf_backward
@@ -1067,7 +1067,7 @@ from flag_gems.ops.grouped_mm_backward import grouped_mm_backward
 from flag_gems.ops.groupnorm import group_norm, group_norm_backward
 from flag_gems.ops.gru import gru, gru_data
 from flag_gems.ops.gru_cell import gru_cell
-from flag_gems.ops.gt import gt, gt_scalar, gt_scalar_, gt_tensor_
+from flag_gems.ops.gt import gt, gt_backward_, gt_scalar, gt_scalar_, gt_tensor_
 from flag_gems.ops.hadamard_transform import (  # noqa: F401
     hadamard_transform,
     hadamard_transform_12N,
@@ -1900,6 +1900,7 @@ from flag_gems.ops.triangular_indices import tril_indices, triu_indices
 from flag_gems.ops.triangular_solve import triangular_solve, triangular_solve_out
 from flag_gems.ops.triangular_solve_backward import triangular_solve_backward
 from flag_gems.ops.tril import tril, tril_, tril_out
+from flag_gems.ops.tril_backward import tril_backward
 from flag_gems.ops.trilinear import _trilinear, _trilinear_out, trilinear_backward
 from flag_gems.ops.triplet_margin_loss import triplet_margin_loss
 from flag_gems.ops.triu import triu, triu_
@@ -1913,6 +1914,7 @@ from flag_gems.ops.unflatten_dense_tensors import unflatten_dense_tensors
 from flag_gems.ops.unfold_backward import unfold_backward
 from flag_gems.ops.unfold_copy import unfold_copy
 from flag_gems.ops.uniform import uniform, uniform_
+from flag_gems.ops.uniform_backward import uniform_backward
 from flag_gems.ops.unique import _unique2
 from flag_gems.ops.unique_consecutive import unique_consecutive
 from flag_gems.ops.unique_dim import unique_dim
@@ -2901,6 +2903,7 @@ __all__ = [
     "gcd_",
     "gcd_out",
     "ge",
+    "ge_backward_",
     "ge_scalar",
     "ge_scalar_",
     "ge_tensor_",
@@ -2941,6 +2944,7 @@ __all__ = [
     "gru_cell",
     "gru_data",
     "gt",
+    "gt_backward_",
     "gt_scalar",
     "gt_scalar_",
     "gt_tensor_",
@@ -3816,6 +3820,7 @@ __all__ = [
     "triangular_solve_out",
     "tril",
     "tril_",
+    "tril_backward",
     "tril_indices",
     "tril_out",
     "trilinear_backward",
@@ -3838,6 +3843,7 @@ __all__ = [
     "unfold_copy",
     "uniform",
     "uniform_",
+    "uniform_backward",
     "unique_consecutive",
     "unique_dim",
     "unique_dim_consecutive",

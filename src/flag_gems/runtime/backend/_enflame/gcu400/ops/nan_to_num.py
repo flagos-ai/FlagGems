@@ -310,18 +310,43 @@ def _try_flat(A, nan, posinf, neginf, out=None):
     return out
 
 
+def _nan_to_num_forward(A, nan, posinf, neginf):
+    result = _try_flat(A, nan, posinf, neginf)
+    if result is not None:
+        return result
+    return nan_to_num_func(A, nan, posinf, neginf)
+
+
+class NanToNumFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, A, nan, posinf, neginf):
+        ctx.save_for_backward(A)
+        return _nan_to_num_forward(A, nan, posinf, neginf)
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        (A,) = ctx.saved_tensors
+        grad_out = grad_out.resolve_neg()
+        from flag_gems.ops.nan_to_num import nan_to_num_backward_kernel
+
+        return nan_to_num_backward_kernel(A, grad_out), None, None, None
+
+
 def nan_to_num(A, nan=None, posinf=None, neginf=None):
     logger.debug("GEMS_ENFLAME_GCU400 NAN_TO_NUM")
+    if A.is_complex() and torch.is_grad_enabled() and A.requires_grad:
+        raise RuntimeError(
+            "nan_to_num does not support automatic differentiation for outputs with complex dtype."
+        )
     if posinf is None:
         posinf = torch.finfo(A.dtype).max
     if neginf is None:
         neginf = torch.finfo(A.dtype).min
     if nan is None:
         nan = 0.0
-    result = _try_flat(A, nan, posinf, neginf)
-    if result is not None:
-        return result
-    return nan_to_num_func(A, nan, posinf, neginf)
+    if torch.is_grad_enabled() and A.requires_grad:
+        return NanToNumFunction.apply(A, nan, posinf, neginf)
+    return _nan_to_num_forward(A, nan, posinf, neginf)
 
 
 def nan_to_num_(A, nan=None, posinf=None, neginf=None):

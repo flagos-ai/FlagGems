@@ -277,6 +277,9 @@ from ._validate_sparse_bsc_tensor_args import (  # noqa: F401
 from ._validate_sparse_compressed_tensor_args import (  # noqa: F401
     _validate_sparse_compressed_tensor_args,
 )
+from ._validate_sparse_coo_tensor_args import (  # noqa: F401
+    _validate_sparse_coo_tensor_args,
+)
 from ._validate_sparse_csc_tensor_args import (  # noqa: F401
     _validate_sparse_csc_tensor_args,
 )
@@ -1138,6 +1141,7 @@ from .thnn_fused_gru_cell_backward import (
 from .threshold import threshold, threshold_, threshold_backward
 from .tile import tile
 from .to import to_copy
+from .to_dense_backward import to_dense_backward  # noqa: F401
 from .topk import topk
 from .trace import trace
 from .trapezoid import trapezoid_x  # noqa: F401
@@ -1507,6 +1511,7 @@ __all__ = [
     "_validate_compressed_sparse_indices",
     "_validate_sparse_bsc_tensor_args",
     "_validate_sparse_compressed_tensor_args",
+    "_validate_sparse_coo_tensor_args",
     "_validate_sparse_csc_tensor_args",
     "_weight_norm",
     "_wrapped_linear_prepack",
@@ -2386,6 +2391,7 @@ __all__ = [
     "threshold_backward",
     "tile",
     "to_copy",
+    "to_dense_backward",
     "topk",
     "trace",
     "trapezoid_x",
