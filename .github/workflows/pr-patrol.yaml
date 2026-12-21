@@ -28,6 +28,10 @@ on:
         description: 'Upsert idempotent status card comment on each PR'
         type: boolean
         default: true
+      dashboard:
+        description: 'Update the pinned PR Daily Patrol Dashboard issue'
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -59,5 +63,8 @@ jobs:
           fi
           if [ "${{ github.event_name == 'schedule' || github.event.inputs.comment == 'true' }}" = "true" ]; then
             ARGS="$ARGS --comment"
+          fi
+          if [ "${{ github.event_name == 'schedule' || github.event.inputs.dashboard == 'true' }}" = "true" ]; then
+            ARGS="$ARGS --dashboard"
           fi
           python3 .github/scripts/pr_patrol.py $ARGS

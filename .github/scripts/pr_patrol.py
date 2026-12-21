@@ -39,6 +39,9 @@ if SCRIPT_DIR not in sys.path:
 from check_pr_body import check_pr_body  # noqa: E402
 
 BOT_MARKER = "<!-- flaggems-pr-bot:status-card -->"
+DASHBOARD_MARKER = "<!-- flaggems-pr-bot:dashboard -->"
+DASHBOARD_LABEL = "pr-patrol"
+DASHBOARD_ISSUE_TITLE = "PR Daily Patrol Dashboard"
 STALE_DAYS_NON_DRAFT = 90
 STALE_DAYS_DRAFT = 30
 
@@ -342,6 +345,113 @@ def build_comment(label: str, reason: str, updated_str: str) -> str:
     )
 
 
+def build_summary_markdown(
+    repo: str,
+    total: int,
+    changed_count: int,
+    counts: Counter,
+    ready_prs: List[Dict[str, Any]],
+    now_str: str,
+    dry_run: bool = False,
+) -> str:
+    mode_banner = " (DRY RUN)" if dry_run else ""
+    lines = [
+        DASHBOARD_MARKER,
+        f"## FlagGems PR Daily Patrol{mode_banner}",
+        "",
+        f"- **Repository**: `{repo}`",
+        f"- **Last updated**: {now_str} (UTC)",
+        f"- **Total open PRs**: **{total}**",
+        f"- **Label changes this run**: {changed_count}",
+        "",
+        "### Status Breakdown",
+
+
+        "| Label | Count | Description | Filter |",
+        "|---|---:|---|---|",
+    ]
+    for lbl, (_color, desc) in STATUS_LABELS.items():
+        q = urllib.parse.quote(f"is:open is:pr label:\"{lbl}\"")
+        link = f"https://github.com/{repo}/pulls?q={q}"
+        lines.append(f"| `{lbl}` | {counts[lbl]} | {desc} | [View]({link}) |")
+
+    if ready_prs:
+        lines.extend(["", "### Ready-to-Merge Review List (Top 15)", ""])
+        for p in ready_prs[:15]:
+            lines.append(f"- [#{p['number']} {p['title']}]({p['url']})")
+
+    lines.extend(
+        [
+            "",
+            "---",
+            "_Updated automatically by `.github/workflows/pr-patrol.yaml`._",
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
+def write_step_summary(markdown: str) -> None:
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
+    if not summary_path:
+        return
+    with open(summary_path, "a", encoding="utf-8") as f:
+        f.write(markdown + "\n")
+
+
+def upsert_dashboard_issue(
+    owner: str, repo: str, markdown: str, token: str, dry_run: bool
+) -> None:
+    if dry_run:
+        print("::notice::Dry run: skipping dashboard issue update.")
+        return
+    labels_url = f"https://api.github.com/repos/{owner}/{repo}/labels"
+    try:
+        github_request(
+            "POST",
+            labels_url,
+            token,
+            {
+                "name": DASHBOARD_LABEL,
+                "color": "0366d6",
+                "description": "Tracking issue for automated PR daily patrol dashboard",
+            },
+        )
+    except urllib.error.HTTPError as exc:
+        if exc.code != 422:
+            raise
+
+    issues_url = (
+        f"https://api.github.com/repos/{owner}/{repo}/issues"
+        f"?state=open&labels={urllib.parse.quote(DASHBOARD_LABEL)}&per_page=100"
+    )
+    issues = github_request("GET", issues_url, token) or []
+    existing_number = None
+    for issue in issues:
+        if issue.get("pull_request"):
+            continue
+        if DASHBOARD_MARKER in (issue.get("body") or "") or issue.get("title") == DASHBOARD_ISSUE_TITLE:
+            existing_number = issue["number"]
+            break
+
+    if existing_number:
+        patch_url = f"https://api.github.com/repos/{owner}/{repo}/issues/{existing_number}"
+        github_request("PATCH", patch_url, token, {"body": markdown})
+        print(f"Updated dashboard issue #{existing_number}.")
+    else:
+        post_url = f"https://api.github.com/repos/{owner}/{repo}/issues"
+        created = github_request(
+            "POST",
+            post_url,
+            token,
+            {
+                "title": DASHBOARD_ISSUE_TITLE,
+                "body": markdown,
+                "labels": [DASHBOARD_LABEL],
+            },
+        )
+        print(f"Created dashboard issue #{created['number']}.")
+
+
 def send_feishu_summary(
     repo: str, counts: Counter, ready_prs: List[Dict[str, Any]], now_str: str
 ) -> None:
@@ -432,6 +542,7 @@ def main() -> int:
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
     parser.add_argument("--dry-run", action="store_true", help="Do not mutate GitHub state.")
     parser.add_argument("--comment", action="store_true", help="Upsert status card comments.")
+    parser.add_argument("--dashboard", action="store_true", help="Upsert tracking dashboard issue.")
     parser.add_argument("--max-prs", type=int, default=0, help="Limit number of PRs to process.")
     args = parser.parse_args()
 
@@ -469,8 +580,19 @@ def main() -> int:
     for lbl in STATUS_LABELS:
         print(f"  {lbl}: {counts[lbl]}")
 
+    summary_md = build_summary_markdown(
+        args.repo, len(prs), changed_count, counts, ready_prs, now_str, dry_run=args.dry_run
+    )
+    write_step_summary(summary_md)
+
+    if args.dashboard:
+        upsert_dashboard_issue(owner, repo, summary_md, token, args.dry_run)
+
     if not args.dry_run:
-        send_feishu_summary(args.repo, counts, ready_prs, now_str)
+        try:
+            send_feishu_summary(args.repo, counts, ready_prs, now_str)
+        except Exception as exc:
+            print(f"::warning::Feishu summary failed (non-fatal): {exc}", file=sys.stderr)
     return 0
 
 
