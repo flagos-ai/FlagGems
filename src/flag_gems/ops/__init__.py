@@ -929,6 +929,7 @@ from flag_gems.ops.erfc_backward import erfc_backward
 from flag_gems.ops.erfinv_ import erfinv, erfinv_
 from flag_gems.ops.erfinv_backward import ErfinvFunction  # noqa: F401
 from flag_gems.ops.erfinv_backward import erfinv_backward
+from flag_gems.ops.euclidean_dist_backward import euclidean_dist_backward
 from flag_gems.ops.exp import exp, exp_, exp_out
 from flag_gems.ops.exp2 import exp2, exp2_
 from flag_gems.ops.expand_copy import expand_copy
@@ -2803,6 +2804,7 @@ __all__ = [
     "erfinv_",
     "erfinv_backward",
     "ErfinvFunction",
+    "euclidean_dist_backward",
     "evenly_distribute_backward",
     "exp",
     "exp2",
