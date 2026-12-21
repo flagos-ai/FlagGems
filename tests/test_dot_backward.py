@@ -18,7 +18,6 @@ import pytest
 import torch
 
 import flag_gems
-from flag_gems.ops.dot_backward import DotFunction
 
 from . import accuracy_utils as utils
 
@@ -61,7 +60,7 @@ def test_dot_backward(n, dtype):
 
     res_x = x.clone().requires_grad_(True)
     res_y = y.clone().requires_grad_(True)
-    res_out = DotFunction.apply(res_x, res_y)
+    res_out = flag_gems.DotFunction.apply(res_x, res_y)
     assert res_out.grad_fn is not None
     assert "DotFunction" in type(res_out.grad_fn).__name__
     res_grad_x, res_grad_y = torch.autograd.grad(res_out, (res_x, res_y), grad)
@@ -161,7 +160,7 @@ def test_dot_backward_use_gems_entry():
 
     res_x = x.clone().requires_grad_(True)
     res_y = y.clone().requires_grad_(True)
-    res_out = DotFunction.apply(res_x, res_y)
+    res_out = flag_gems.DotFunction.apply(res_x, res_y)
     res_grad_x, res_grad_y = torch.autograd.grad(res_out, (res_x, res_y), grad)
 
     # Mirror the reference side onto the same device as the result. Under

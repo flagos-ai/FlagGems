@@ -91,7 +91,7 @@ def _choose_launch(n_total, itemsize):
 
 
 def rsub_scalar(A, B, alpha=1):
-    logger.debug("GEMS_ENFLAME RSUB_SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU400 RSUB_SCALAR")
     if not (
         isinstance(B, (int, float))
         and isinstance(alpha, (int, float))

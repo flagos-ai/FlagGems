@@ -927,7 +927,7 @@ def tril_(input: torch.Tensor, diagonal: int = 0):
 
 
 def tril_out(input: torch.Tensor, diagonal: int = 0, *, out: torch.Tensor = None):
-    logger.debug("GEMS_ENFLAME TRIL_OUT")
+    logger.debug("GEMS_ENFLAME_GCU300 TRIL_OUT")
 
     if out is None:
         return tril(input, diagonal)
