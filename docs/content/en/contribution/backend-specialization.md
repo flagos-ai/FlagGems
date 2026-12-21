@@ -31,17 +31,19 @@ directories, see [Adding a new backend](backend.md).
 
 ## 1. Requirements
 
-- Generic implementations in shared directories such as `src/flag_gems/ops/` must run on NVIDIA Ampere
-  (for example, A100) with the official upstream Triton compiler. Place vendor-specific APIs,
-  compiler options, and hardware paths under `src/flag_gems/runtime/backend/_<vendor>/`.
+- Generic implementations in shared directories (such as `src/flag_gems/ops/`) must run on
+  NVIDIA Ampere (for example, A100) with the official upstream Triton compiler. Place
+  vendor-specific APIs, compiler options, and hardware paths under `src/flag_gems/runtime/backend/_<vendor>/`.
 - Preserve the interface and semantics of the replaced operator, including dtype, shape, stride,
-  return values, and in-place and `out` behavior. When optimizing only some inputs, define the
-  applicable conditions and reuse a compatible generic or same-backend implementation for other inputs.
+  return values, and in-place and `out` behavior. When optimizing only a subset of inputs,
+  explicitly define the applicability conditions and fall back to a compatible generic or
+  same-backend implementation for other inputs.
 - Host functions handle arguments, allocate outputs, and launch device kernels. They must not call
   PyTorch compute operators for implementation or fallback. Allocation/initialization APIs such as
   `torch.empty_like` and composition with other FlagGems operators are allowed.
 - Every operator change, including tuning-only changes, requires accuracy verification and performance
-  benchmarking. Explain the hardware constraint or bottleneck, the applicable inputs, and why specialization is needed.
+  benchmarking, along with a clear explanation of the hardware constraint or bottleneck, applicable
+  inputs, and why specialization is needed.
 
 ## 2. Choose the smallest sufficient change
 
@@ -53,9 +55,9 @@ directories, see [Adding a new backend](backend.md).
 | Algorithms, data layouts, or hardware instructions differ substantially | Add the necessary specialized kernels while reusing shared host logic and helpers |
 
 If the generic implementation is difficult to reuse, first consider extracting a shared helper or
-adding an extension point, such as a parameter or launch callback, that preserves the default behavior.
-Shared code must not depend on vendor modules or accumulate a branch for every vendor.
-Maintain an independent kernel only when the computation actually requires it, and explain why it cannot be shared.
+adding an extension point (such as a parameter or launch callback) that preserves default behavior.
+Shared code must not import vendor modules or accumulate vendor-specific branches.
+Maintain an independent kernel only when the computation genuinely requires it, and explain why it cannot be shared.
 
 ## 3. Tune generic kernels through YAML
 
@@ -92,8 +94,8 @@ softmax_inner:
 ```
 
 Names in `META` must match the kernel's meta parameters. Fields such as `num_warps` and `num_stages`
-configure the launch. This YAML affects only kernels that obtain parameters through this loader;
-it does not automatically replace hardcoded configurations.
+configure the launch. Only kernels that obtain parameters through `runtime.get_tuned_config(...)`
+are affected by this YAML; hardcoded configurations are not automatically replaced.
 A YAML-only adjustment does not require a new Python operator implementation or re-exporting generic functions.
 
 For more complex search spaces, a backend can maintain additional YAML files and load them explicitly.
@@ -118,7 +120,8 @@ This accommodates the hardware limit while sharing computation, argument handlin
 Private generic helpers can also be reused within the repository, but changes to their signatures
 must account for backend callers. Prefer imports from specific modules and clear aliases that distinguish
 generic and specialized functions. For a generic fallback, call the imported generic function directly;
-calling an overridden `flag_gems.<op>` can re-enter the specialization. Check import order to avoid circular dependencies.
+calling an overridden `flag_gems.<op>` would re-enter the specialization and cause infinite recursion.
+Check import order to avoid circular dependencies.
 
 ## 5. Import implementations from other operators in the same backend
 
@@ -134,7 +137,10 @@ shared code must not import backends, and one vendor's implementation should not
 
 ## 6. Exports and validation
 
-Place the specialization in the backend's `ops/<op_name>.py` (or the corresponding directory for fused operators).
+Place the specialization in the backend's `ops/<op_name>.py` (or `<arch>/ops/<op_name>.py` for
+architecture-specific overrides; for backward-compatible operators in `flag_gems.deprecated`,
+use the backend's `deprecated/` directory—note that new vLLM-specific operators belong in
+[FlagGems-vllm](https://github.com/flagos-ai/FlagGems-vllm)).
 Import the entry points to override in that directory's `__init__.py` and keep `__all__` alphabetically sorted.
 For example, an existing `convolution` specialization can be exported as follows:
 
@@ -157,7 +163,8 @@ Before submitting:
    Record hardware, software environment, shapes, dtypes, latency, and speedup, and check for regressions on other inputs.
 3. If shared helpers change, validate affected generic and backend callers. Ensure the generic implementation
    still meets the A100 and upstream Triton requirement.
-4. Run applicable static checks for exports and metadata, and `pre-commit run --all-files`.
+4. Run applicable static checks (such as `check_no_torch_fallback.py`, `check_backend_imports.py`,
+   `check_init_exports.py`, and metadata checks under `tools/ci_checks/`), as well as `pre-commit run --all-files`.
 
 Follow [Selecting Visible Devices](device-visibility.md) to isolate shared devices before testing.
 For example, softmax tuning can use the existing accuracy and performance tests

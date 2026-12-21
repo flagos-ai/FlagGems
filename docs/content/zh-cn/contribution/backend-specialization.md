@@ -29,14 +29,13 @@ FlagGems 允许为优化性能或适配硬件约束而提供后端特化实现�
 
 ## 1. 特化的基本要求
 
-- 公版实现位于 `src/flag_gems/ops/` 等公共目录，必须能在 NVIDIA Ampere（如 A100）上使用官方上游 Triton 编译器运行。
+- 位于 `src/flag_gems/ops/` 等公共目录的公版实现，必须能在 NVIDIA Ampere（如 A100）上使用官方上游 Triton 编译器运行。
   厂商专有接口、编译选项和硬件路径应放在 `src/flag_gems/runtime/backend/_<vendor>/` 下。
 - 特化实现必须保持被替换算子的接口与语义，包括 dtype、shape、stride、返回值以及原地和 `out` 行为。
-  只针对部分输入优化时，应明确适用条件，其余输入复用兼容的公版或同后端实现。
+  仅针对部分输入优化时，应明确适用条件，其余输入回退到兼容的公版或同后端实现。
 - Host 函数负责参数处理、分配输出和启动设备 kernel，不得调用 PyTorch 计算算子作为实现或回退。
   可以使用 `torch.empty_like` 等分配/初始化接口，也可以组合其他 FlagGems 算子。
-- 所有算子改动（包括仅修改调优配置）都需要精度验证和性能测试。
-  提交时说明硬件约束或性能瓶颈、适用输入范围，以及为何需要特化。
+- 所有算子改动（包括仅调整调优配置）都需要经过精度验证和性能测试，并明确说明硬件约束或性能瓶颈、适用输入范围以及特化的必要性。
 
 ## 2. 优先选择改动最少的方式
 
@@ -47,9 +46,9 @@ FlagGems 允许为优化性能或适配硬件约束而提供后端特化实现�
 | 同后端多个算子存在相同计算步骤 | import 同后端已有实现，或提取共享 helper |
 | 算法、数据布局或硬件指令有实质差异 | 添加必要的专有 kernel，继续复用可共享的 host 逻辑和辅助函数 |
 
-如果现有公版函数不方便复用，应先考虑提取公共 helper，或增加默认行为不变的参数、启动回调等扩展点。
+如果现有公版函数不方便复用，应先考虑提取公共 helper，或增加保持默认行为不变的参数、启动回调等扩展点。
 公共层不能反向依赖厂商模块，也不应为每个厂商堆叠特殊分支。
-只有计算流程确实需要独立实现时，才维护单独的 kernel，并解释无法共享的原因。
+只有计算流程确实无法共享时，才维护独立的 kernel，并说明原因。
 
 ## 3. 通过 YAML 调优复用公版 kernel
 
@@ -85,8 +84,8 @@ softmax_inner:
 ```
 
 `META` 中的名称必须与对应 kernel 的元参数匹配，`num_warps`、`num_stages` 等属于启动配置。
-只有通过此配置加载器取参数的 kernel 才会受该 YAML 影响；kernel 内硬编码的配置不会自动被替换。
-仅调整 YAML 时，无需新增一份 Python 算子实现或重复导出公版函数。
+只有通过 `runtime.get_tuned_config(...)` 读取参数的 kernel 才会受该 YAML 影响；kernel 内硬编码的配置不会自动被替换。
+仅调整 YAML 时，无需新增 Python 算子实现或重复导出公版函数。
 
 对于更复杂的候选空间，也可以在后端目录维护专有 YAML 并显式加载。
 例如 MetaX 的 [`baddbmm.py`](https://github.com/flagos-ai/FlagGems/blob/master/src/flag_gems/runtime/backend/_metax/ops/baddbmm.py)
@@ -107,9 +106,9 @@ from flag_gems.ops.convolution import _conv_kernel, _convolution_impl
 较小网格直接启动公版 `_conv_kernel`；较大网格分批启动，并传入 `tile_start`。
 这样既适配了硬件限制，也无需复制卷积计算、参数处理和输出分配逻辑。
 
-公版中的私有 helper 也可以在仓库内部复用，但修改其签名时必须检查后端调用方。
+公版中的私有 helper 也可以在仓库内部复用，但修改其签名时必须检查所有后端调用方。
 优先从具体模块导入，并使用清晰的别名区分公版与特化函数。
-需要回退公版时，直接调用所导入的公版函数，避免经由已被覆盖的 `flag_gems.<op>` 再次进入特化函数。
+需要回退公版时，应直接调用所导入的公版函数，避免经由已被覆盖的 `flag_gems.<op>` 再次进入特化函数而导致无限递归。
 注意导入顺序，避免循环依赖。
 
 ## 5. import 同后端其他算子的实现
@@ -126,7 +125,7 @@ from flag_gems.ops.convolution import _conv_kernel, _convolution_impl
 
 ## 6. 导出与验证
 
-将专有实现放在后端的 `ops/<op_name>.py`（融合算子则使用对应目录），
+将专有实现放在后端的 `ops/<op_name>.py`（架构特化则放在 `<arch>/ops/<op_name>.py`；若涉及 `flag_gems.deprecated` 中保留的向后兼容算子，则放在后端的 `deprecated/` 目录，新增 vLLM 相关算子应提交至 [FlagGems-vllm](https://github.com/flagos-ai/FlagGems-vllm)），
 在该目录的 `__init__.py` 中导入要覆盖的入口，并维护按字母排序的 `__all__`。
 例如，已有的 `convolution` 特化入口可以这样导出：
 
@@ -148,7 +147,7 @@ __all__ = ["convolution"]
 2. 在相同设备、输入和测试设置下比较修改前后性能，记录硬件型号、软件环境、
    shape、dtype、延迟和加速比，并检查非目标输入是否退化。
 3. 修改公共 helper 时验证受影响的公版与后端调用方，确保公版仍满足 A100 与上游 Triton 的运行要求。
-4. 运行导出、元数据等适用的静态检查，以及 `pre-commit run --all-files`。
+4. 运行适用的静态检查（如 `tools/ci_checks/` 下的 `check_no_torch_fallback.py`、`check_backend_imports.py`、`check_init_exports.py` 和元数据检查等），以及 `pre-commit run --all-files`。
 
 测试前按[设备可见性说明](device-visibility.md)隔离共享设备。
 例如，仅调优 softmax 时可使用仓库已有的精度与性能测试（以下为 NVIDIA 示例，其他后端更换可见性变量）：
