@@ -43,7 +43,8 @@ def test_randn_like_complex(dtype):
     actual = flag_gems.randn_like(x, dtype=dtype)
     assert actual.dtype == dtype
     assert actual.shape == x.shape
-    assert actual.stride() == x.stride()
+    expected_layout = torch.empty_like(x, dtype=dtype)
+    assert actual.stride() == expected_layout.stride()
     parts = torch.view_as_real(actual.cpu()).flatten(0, -2)
     assert torch.all(parts.mean(dim=0).abs() < 0.015)
     assert torch.all((parts.var(dim=0) - 0.5).abs() < 0.02)
