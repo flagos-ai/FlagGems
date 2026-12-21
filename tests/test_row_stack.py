@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import warnings
 
 import pytest
@@ -65,6 +66,20 @@ MEMORY_FORMAT_CASES = [
     ((2, 3, 4, 5, 6), torch.channels_last_3d),
     ((2, 3, 4, 5, 6), torch.contiguous_format),
 ]
+
+
+@contextlib.contextmanager
+def _registered_row_stack():
+    # The entry point of row_stack registered for a block, as the test framework
+    # registers it: the dispatcher is the same, the registration of the run is not.
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=lib, include=["row_stack"])
+        yield
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
 
 
 def _make_inputs(shape, dtype):
@@ -403,7 +418,7 @@ def test_row_stack_input_gradient(dtype):
 
     # The operator of PyTorch with FlagGems registered for it, the form of the issue.
     # No warning of the fallback of PyTorch for operators without an autograd kernel.
-    with flag_gems.use_gems(include=["row_stack"]):
+    with _registered_row_stack():
         with warnings.catch_warnings():
             warnings.filterwarnings(
                 "error", message=".*autograd kernel was not registered.*"
@@ -434,7 +449,7 @@ def test_row_stack_input_gradient_mixed_dtype():
 
     ref_out, ref_grads = gradients(torch.row_stack, ref_values, ref_grad)
     res_out, res_grads = gradients(flag_gems.row_stack, values, grad)
-    with flag_gems.use_gems(include=["row_stack"]):
+    with _registered_row_stack():
         _, registered_grads = gradients(torch.row_stack, values, grad)
     assert res_out.dtype == ref_out.dtype == torch.float32
     for grads in (res_grads, registered_grads):
@@ -490,7 +505,7 @@ def test_row_stack_cpu_input_gradient():
         return torch.autograd.grad(call(inputs), inputs, grad)
 
     ref_grads = gradients(torch.row_stack)
-    with flag_gems.use_gems(include=["row_stack"]):
+    with _registered_row_stack():
         res_grads = gradients(torch.row_stack)
     for res, ref in zip(res_grads, ref_grads):
         torch.testing.assert_close(res, ref)
