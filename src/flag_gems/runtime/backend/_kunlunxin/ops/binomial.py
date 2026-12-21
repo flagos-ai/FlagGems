@@ -33,13 +33,17 @@ logger = logging.getLogger(__name__)
 #   mean  > INVERSE_MAX : normal approximation with continuity correction
 #
 # 5 is the conventional cutoff below which the normal approximation is visibly
-# biased for a single element; it is well inside the exact region.  INVERSE_ITERS
-# is the 4-sigma CDF tail for mean = INVERSE_MAX (5 + 4*sqrt(6) + 1 ~ 15.8),
-# which keeps the truncation tail below 1e-6 per element while cutting the loop
-# from the generic 78 iterations to 16.  The loop is unrolled with constant
-# reciprocals so no per-iteration division is emitted.
+# biased for a single element; it is well inside the exact region.  The
+# unrolled walk runs INVERSE_ITERS steps with constant reciprocals so no
+# per-iteration division is emitted and no per-lane `k == i` guard is needed.
+# INVERSE_ITERS=20 covers the full inverse-CDF support for mean <= INVERSE_MAX:
+# the worst case (Poisson(5) limit as p -> 0) has P(X > 20) ~ 8e-8, and its
+# float32 CDF has reached the rounding plateau ~2e-7 below 1.0 by then.  A
+# 16-step walk could never return > 16 even though Binomial(1000, 0.005) has
+# P(X > 16) ~ 1.9e-5 (and with the fast tl.log the CDF even overshot 1.0 one
+# step later, hiding the tail entirely; see _log1m below).
 INVERSE_MAX = 5.0
-INVERSE_ITERS = 16
+INVERSE_ITERS = 20
 # Fixed per-element philox stride so binomial() never reads input on the host.
 # The torch philox generator still advances by the same increment; only the
 # in-kernel uniform generation changes (see _fmix32 below).
@@ -84,6 +88,30 @@ def _fast_cos(x):
 
 
 @triton.jit
+def _log1m(x):
+    # Accurate log(1 - x) for x in [0, 0.5].
+    #
+    # ``tl.log(1.0 - x)`` has ~5e-6 relative error here (and the subtraction
+    # loses low bits for small x); multiplied by ``count`` that shifted the
+    # initial PMF (and the whole CDF) by ~2.5e-5, making the CDF exceed 1.0
+    # before the true upper tail was sampled.  The atanh series
+    # log(1 - x) = -2 * sum_{k>=0} y^(2k+1) / (2k+1),  y = x / (2 - x),
+    # has |y| <= 1/3 on this domain; the 8-term Horner form below reaches
+    # < 1e-8 absolute error.
+    y = x / (2.0 - x)
+    y2 = y * y
+    poly = 1.0 / 15.0
+    poly = poly * y2 + 1.0 / 13.0
+    poly = poly * y2 + 1.0 / 11.0
+    poly = poly * y2 + 1.0 / 9.0
+    poly = poly * y2 + 1.0 / 7.0
+    poly = poly * y2 + 1.0 / 5.0
+    poly = poly * y2 + 1.0 / 3.0
+    poly = poly * y2 + 1.0
+    return -2.0 * y * poly
+
+
+@triton.jit
 def binomial_inverse(count, pe, u, ITERS: tl.constexpr):
     """Inverse-transform sampling driven only by the loop index.
 
@@ -93,11 +121,15 @@ def binomial_inverse(count, pe, u, ITERS: tl.constexpr):
     the count of missed bands is exactly the first k whose CDF reaches u, so the
     loop needs neither a per-lane `k == i` guard nor a `tl.where` update.  The
     ratio is built from the unrolled constant 1/(i+1), avoiding a division per
-    iteration.
+    iteration.  With INVERSE_ITERS=20 the walk covers the upper tail as well,
+    not just the 4-sigma core.
     """
     qe = tl.maximum(1.0 - pe, 1e-10)
     ratio_pq = pe / qe
-    pmf = tl.exp(count * tl.log(qe))
+    # P(X = 0) = (1 - pe) ** count.  Use _log1m: tl.log's small relative error
+    # is amplified by count and otherwise pushes the CDF past 1 before the
+    # upper tail is reached.
+    pmf = tl.exp(count * _log1m(pe))
     cdf = count * 0.0
     k = tl.zeros_like(count).to(tl.int32)
     for i in tl.static_range(0, ITERS):
@@ -154,12 +186,16 @@ def binomial_kernel(
     # The philox4x32-10 chain dominates the elementwise cost budget while the
     # binomial accuracy contract is statistical (mean/var + exact deterministic
     # edges), so - as shipped for the enflame backend's binomial and for
-    # ops/dropout.py - hash (element offset ^ per-call RNG state) with the
-    # xxhash32 avalanche finalizer.  The per-call state is still drawn from /
-    # advances the torch philox generator, so successive calls yield fresh
-    # independent samples and stay reproducible for a fixed generator state.
-    state = (philox_offset ^ philox_seed).to(tl.uint32)
-    idx = offs.to(tl.uint32) ^ state
+    # ops/dropout.py - hash the per-element RNG counter with the xxhash32
+    # avalanche finalizer.  The per-call state is still drawn from / advances
+    # the torch philox generator.  Counters must be disjoint across calls:
+    # philox_backend_seed_offset advances offset by ceil4(n) per launch, so
+    # adding the element offset gives non-overlapping [offset, offset + n)
+    # ranges.  (XORing the offset with the lane index instead mapped later
+    # calls back onto earlier counters, e.g. size 4 then size 8 reused the
+    # first call's four draws in the second call's last four lanes.)
+    counter = (philox_offset + offs.to(tl.int64)).to(tl.uint32)
+    idx = counter ^ philox_seed.to(tl.uint32)
     u = uint_to_uniform_float(_fmix32(idx))
     u2f = uint_to_uniform_float(_fmix32(idx ^ 0x9E3779B9))
 

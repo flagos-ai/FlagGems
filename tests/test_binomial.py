@@ -122,6 +122,67 @@ def test_binomial_zero_count(dtype):
     utils.gems_assert_equal(res_out, to_reference(torch.zeros_like(count)))
 
 
+@pytest.mark.binomial
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin RNG counter regression",
+)
+def test_binomial_consecutive_calls_disjoint_fixed_generator():
+    # Consecutive calls with the same fixed generator must draw from disjoint
+    # RNG counters.  The old lane^offset mapping made a 4-element call followed
+    # by an 8-element call repeat the first call's draws in lanes 4..7.
+    def make_generator():
+        return torch.Generator(device=flag_gems.device).manual_seed(20261221)
+
+    count4 = torch.full((4,), 10000.0, dtype=torch.float32, device=flag_gems.device)
+    prob4 = torch.full((4,), 0.5, dtype=torch.float32, device=flag_gems.device)
+    count8 = torch.full((8,), 10000.0, dtype=torch.float32, device=flag_gems.device)
+    prob8 = torch.full((8,), 0.5, dtype=torch.float32, device=flag_gems.device)
+
+    gen = make_generator()
+    first = flag_gems.binomial(count4, prob4, generator=gen)
+    second = flag_gems.binomial(count8, prob8, generator=gen)
+    assert first.device == count4.device and first.dtype == torch.float32
+    assert second.device == count8.device and second.dtype == torch.float32
+    first_cpu = first.cpu()
+    second_cpu = second.cpu()
+    assert first_cpu.shape == (4,)
+    assert second_cpu.shape == (8,)
+    assert not torch.equal(second_cpu[4:], first_cpu)
+
+    # Replaying the same fixed generator state reproduces both calls exactly.
+    replay_gen = make_generator()
+    replay_first = flag_gems.binomial(count4, prob4, generator=replay_gen).cpu()
+    replay_second = flag_gems.binomial(count8, prob8, generator=replay_gen).cpu()
+    utils.gems_assert_equal(replay_first, first_cpu)
+    utils.gems_assert_equal(replay_second, second_cpu)
+
+
+@pytest.mark.binomial
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin inverse-CDF tail regression",
+)
+def test_binomial_inverse_cdf_upper_tail():
+    # count=1000, p=0.005 (mean 5.0) uses the inverse-CDF branch.  The exact
+    # distribution has P(X > 16) ~= 1.9e-5; a 16-step CDF walk truncated that
+    # tail to 16.  Fixed generator makes the upper-tail check deterministic.
+    shape = (1 << 20,)
+    count = torch.full(shape, 1000.0, dtype=torch.float32, device=flag_gems.device)
+    prob = torch.full(shape, 0.005, dtype=torch.float32, device=flag_gems.device)
+    gen = torch.Generator(device=flag_gems.device).manual_seed(20261221)
+    res = flag_gems.binomial(count, prob, generator=gen)
+
+    assert res.device == count.device and res.dtype == torch.float32
+    res_cpu = res.cpu()
+    assert (res_cpu >= 0).all()
+    assert (res_cpu <= 1000).all()
+    tail_count = int((res_cpu > 16).sum().item())
+    assert tail_count > 0
+    # Expected ~19 tail samples; wide deterministic band catches gross drift.
+    assert 3 <= tail_count <= 60
+
+
 @pytest.mark.binomial_out
 @pytest.mark.parametrize("shape", DISTRIBUTION_SHAPES)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
