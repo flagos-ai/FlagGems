@@ -64,6 +64,13 @@ def left_aligned_kernel(
         # Count True elements in each row.
         num_true += tl.sum(vals, axis=1)
 
+    # Separate loop: two axis=1 reductions in one loop body miscompute rows on GCU.
+    for off in range(0, L, BLOCK_N):
+        cols = off + tl.arange(0, BLOCK_N)
+        ptrs = mask + rows[:, None] * L + cols[None, :]
+        mask_cond = (rows[:, None] < N) & (cols[None, :] < L)
+        vals = tl.load(ptrs, mask=mask_cond, other=0).to(tl.int32)
+
         # Index of the first False element in each row (L if the row is all True).
         candidate = tl.where(vals == 0, cols[None, :], L)
         first_false = tl.minimum(first_false, tl.min(candidate, axis=1))

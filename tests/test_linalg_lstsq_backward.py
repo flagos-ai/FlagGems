@@ -59,7 +59,17 @@ def _atol(dtype):
 def _grads(A_shape, b_shape, dtype, input_grads=(True, True)):
     """Reference and gems gradients for one case, built independently."""
     dev = flag_gems.device
-    A = torch.randn(*A_shape, dtype=dtype, device=dev).requires_grad_(input_grads[0])
+    A = torch.randn(*A_shape, dtype=dtype, device=dev)
+    if (
+        flag_gems.vendor_name == "enflame"
+        and A_shape[-2] == A_shape[-1]
+        and A_shape[-1] > 1
+    ):
+        # GCU400 has no fp64 so the oracle is float32 too; an unregularized
+        # square draw reaches cond ~1e3 where fp32 VJP error exceeds the gate.
+        eye = torch.eye(A_shape[-1], dtype=dtype, device=dev)
+        A = A + A_shape[-1] * eye
+    A = A.requires_grad_(input_grads[0])
     b = torch.randn(*b_shape, dtype=dtype, device=dev).requires_grad_(input_grads[1])
 
     refA = utils.to_reference(A.detach().clone(), True).requires_grad_(True)
