@@ -243,6 +243,13 @@ def _conv_tbc(input, weight, bias, pad, out):
     if Tout <= 0 or Cout == 0 or B == 0:
         return out
 
+    target = out
+    if not out.is_contiguous():
+        # The kernels address the output linearly; compute into a contiguous
+        # scratch buffer and copy the result into out's layout, leaving the
+        # unindexed storage gaps untouched.
+        target = torch.empty((Tout, B, Cout), dtype=out.dtype, device=out.device)
+
     M = Tout * B
     ROWS = T * B
 
@@ -273,7 +280,7 @@ def _conv_tbc(input, weight, bias, pad, out):
             input,
             weight,
             bias,
-            out,
+            target,
             Cout,
             Cin,
             K,
@@ -300,7 +307,7 @@ def _conv_tbc(input, weight, bias, pad, out):
             input,
             weight,
             bias,
-            out,
+            target,
             M,
             Cout,
             Cin,
@@ -319,6 +326,8 @@ def _conv_tbc(input, weight, bias, pad, out):
             # Same 64 KiB budget as the interior kernel.
             num_stages=1 if device.vendor_name == "metax" else 2,
         )
+    if target is not out:
+        out.copy_(target)
     return out
 
 
