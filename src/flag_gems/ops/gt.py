@@ -51,6 +51,9 @@ def gt_func_scalar(x, y):
     # A floating-point scalar promotes the comparison to floating point (it
     # must not be truncated to an integer), while an integer scalar keeps
     # integer semantics so that large integer values stay exact.
+    # ATen rounds wrapped scalars to the floating tensor's precision first.
+    if x.dtype.is_fp16() or x.dtype.is_bf16():
+        y = y.to(x.dtype)
     if y.dtype.is_floating() or x.dtype.is_floating():
         if x.dtype.is_fp64() or y.dtype.is_fp64():
             return x.to(tl.float64) > y.to(tl.float64)
@@ -58,15 +61,11 @@ def gt_func_scalar(x, y):
     return x.to(tl.int64) > y.to(tl.int64)
 
 
-def _gt_forward(A, B):
-    if isinstance(B, torch.Tensor):
-        return gt_func(A, B)
-    return gt_func_scalar(A, B)
-
-
 def gt(A, B):
     logger.debug("GEMS GT")
-    return _gt_forward(A, B)
+    if isinstance(B, torch.Tensor):
+        return gt_func(A, B)
+    return gt_scalar(A, B)
 
 
 def gt_scalar(A, B):

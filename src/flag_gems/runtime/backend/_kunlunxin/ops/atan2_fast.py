@@ -201,11 +201,12 @@ def run(y, x):
     y, x, out_dtype = _promote(y, x)
 
     if tuple(y.shape) != tuple(x.shape):
-        # The flat kernel only covers equal shapes; keep the existing generic
-        # FlagGems implementation for real broadcasting.
-        from flag_gems.ops.atan2 import atan2 as generic_atan2
-
-        return generic_atan2(y, x)
+        # The generic pointwise broadcast kernel aborts inside the XPU
+        # compiler's make_elf stage; materialize the broadcast locally and
+        # keep using the flat kernel instead.
+        shape = torch.broadcast_shapes(tuple(y.shape), tuple(x.shape))
+        y = y.expand(shape)
+        x = x.expand(shape)
 
     # Flat offsets are only valid on contiguous storage; copy when needed so
     # non-contiguous same-shape inputs keep identical values.

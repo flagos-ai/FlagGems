@@ -27,6 +27,11 @@ logger = logging.getLogger(__name__)
 # 8x512 rows tile never finishes); uint8 has identical bytes, so use it instead.
 _BOOL_AS_UINT8 = runtime.device.vendor_name == "amd"
 
+# Ascend's 2-D strided in-place tile overflows the 192 KiB unified buffer at
+# 16x64 and miscompiles stride-0/duplicate-address layouts (expanded and
+# overlapping as_strided views); the 1-D logical-order kernel avoids both.
+_STRIDED_INPLACE_FLAT = runtime.device.vendor_name == "ascend"
+
 
 @triton.jit
 def _tril_tile_kernel(
@@ -273,6 +278,53 @@ def _tril_inplace_zero_strided_tile_kernel(
         return
 
     zero = offs_n > offs_m + diag
+    tl.store(ptr + idxs, 0.0, mask=mask & zero)
+
+
+@triton.jit
+def _tril_inplace_zero_strided_flat_kernel(
+    ptr,
+    total,
+    diag: tl.constexpr,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    B0: tl.constexpr,
+    B1: tl.constexpr,
+    B2: tl.constexpr,
+    B3: tl.constexpr,
+    B4: tl.constexpr,
+    B5: tl.constexpr,
+    S0: tl.constexpr,
+    S1: tl.constexpr,
+    S2: tl.constexpr,
+    S3: tl.constexpr,
+    S4: tl.constexpr,
+    S5: tl.constexpr,
+    STRIDE_M: tl.constexpr,
+    STRIDE_N: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    offs = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offs < total
+    matrix_offsets = offs % (M * N)
+    row = matrix_offsets // N
+    col = matrix_offsets - row * N
+
+    b = offs // (M * N)
+    i5 = b % B5
+    b = b // B5
+    i4 = b % B4
+    b = b // B4
+    i3 = b % B3
+    b = b // B3
+    i2 = b % B2
+    b = b // B2
+    i1 = b % B1
+    i0 = b // B1
+    batch_offset = i0 * S0 + i1 * S1 + i2 * S2 + i3 * S3 + i4 * S4 + i5 * S5
+
+    idxs = batch_offset + row * STRIDE_M + col * STRIDE_N
+    zero = col > row + diag
     tl.store(ptr + idxs, 0.0, mask=mask & zero)
 
 
@@ -639,6 +691,37 @@ def _launch_tril_inplace_strided(
     batch_shape.extend([1] * (6 - len(batch_shape)))
     batch_strides.extend([0] * (6 - len(batch_strides)))
     stride_m, stride_n = input.stride()[-2:]
+
+    if _STRIDED_INPLACE_FLAT:
+        total = input.numel()
+        block_size = 256
+        grid = (triton.cdiv(total, block_size),)
+        with torch_device_fn.device(input.device):
+            _tril_inplace_zero_strided_flat_kernel[grid](
+                input,
+                total,
+                int(diagonal),
+                M,
+                N,
+                B0=batch_shape[0],
+                B1=batch_shape[1],
+                B2=batch_shape[2],
+                B3=batch_shape[3],
+                B4=batch_shape[4],
+                B5=batch_shape[5],
+                S0=batch_strides[0],
+                S1=batch_strides[1],
+                S2=batch_strides[2],
+                S3=batch_strides[3],
+                S4=batch_strides[4],
+                S5=batch_strides[5],
+                STRIDE_M=stride_m,
+                STRIDE_N=stride_n,
+                BLOCK_SIZE=block_size,
+                num_warps=num_warps,
+                num_stages=num_stages,
+            )
+        return input
 
     grid = (triton.cdiv(active_rows, block_m), triton.cdiv(N, block_n), batch)
     with torch_device_fn.device(input.device):
