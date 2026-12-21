@@ -555,3 +555,27 @@ def test_tril_large_batch(shape, strided):
     assert flag_gems.tril_out(inp, out=out) is out
     utils.gems_assert_equal(out, ref)
     _assert_tril_inplace_matches_reference(inp, 0)
+
+
+@pytest.mark.tril_
+@pytest.mark.parametrize("batch_shape", [(65535,), (65536,), (4, 4, 4, 4, 4, 4, 16)])
+@pytest.mark.parametrize("layout", ["expanded", "overlapping"])
+def test_tril_inplace_large_batch_aliases(batch_shape, layout):
+    batch = torch.Size(batch_shape).numel()
+
+    ref = torch.arange(1, 9, dtype=torch.float32).repeat(batch, 1)
+    base = ref.to(flag_gems.device, copy=True)
+    if layout == "expanded":
+        inp = base[:, 1:5].unsqueeze(1).expand(batch, 3, 4)
+    else:
+        inp = base.as_strided((batch, 3, 3), (8, 1, 1), storage_offset=1)
+    inp = inp.view(*batch_shape, *inp.shape[-2:])
+    ptr, stride = inp.data_ptr(), inp.stride()
+
+    # For both layouts, the upper triangle aliases storage columns 2, 3, 4.
+    # Even if a lower-triangle element aliases one of them, the zero must win.
+    ref[:, 2:5] = 0
+    assert flag_gems.tril_(inp) is inp
+    assert inp.data_ptr() == ptr
+    assert inp.stride() == stride
+    assert torch.equal(base.cpu(), ref)
