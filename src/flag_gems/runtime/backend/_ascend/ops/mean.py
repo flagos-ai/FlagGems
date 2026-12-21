@@ -20,7 +20,11 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
-from flag_gems.ops.mean import _mean_dtype
+from flag_gems.ops.mean import (
+    _mean_dtype,
+)
+from flag_gems.ops.mean import mean as _generic_mean
+from flag_gems.ops.mean import mean_dim as _generic_mean_dim
 from flag_gems.runtime import torch_device_fn
 from flag_gems.runtime.backend._ascend.utils import CORE_NUM
 from flag_gems.utils import dim_compress, libentry
@@ -56,6 +60,8 @@ def mean_kernel_2(mid, out, M, MID_SIZE, BLOCK_SIZE: tl.constexpr):
 
 
 def mean(inp, *, dtype=None):
+    if torch.is_grad_enabled() and inp.requires_grad:
+        return _generic_mean(inp, dtype=dtype)
     logger.debug("GEMS_ASCEND MEAN")
     M = inp.numel()
     dtype = _mean_dtype(inp, dtype)
@@ -95,6 +101,8 @@ def mean_dim_kernel(X, Mean, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr)
 
 
 def mean_dim(x, dim=None, keepdim=False, *, dtype=None):
+    if torch.is_grad_enabled() and x.requires_grad:
+        return _generic_mean_dim(x, dim=dim, keepdim=keepdim, dtype=dtype)
     logger.debug("GEMS_ASCEND MEAN_DIM")
 
     dtype = _mean_dtype(x, dtype)
