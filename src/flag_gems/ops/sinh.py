@@ -20,8 +20,8 @@ from functools import lru_cache
 import torch
 import triton
 import triton.language as tl
-import triton.language.extra.libdevice as libdevice
 
+from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 from flag_gems.utils.kernel_utils import PreparedLaunch as Launch
@@ -248,15 +248,27 @@ def _pointwise_flat(
 
 
 logger = logging.getLogger(__name__)
+_IS_ASCEND = triton.language.constexpr(runtime.device.vendor_name == "ascend")
 
 
 @pointwise_dynamic(promotion_methods=[(0, "INT_TO_FLOAT")])
 @triton.jit
 def sinh_kernel(x):
-    # Keep FP64 inputs in double precision. For FP32, libdevice.sinh
-    # remains finite at 89 where the exponential formula overflows.
+    # libdevice.sinh is the same primitive ATen's ::sinh(a) lowers to, and it
+    # stays exact up to the fp32 overflow boundary (x ~ 89.4). The naive
+    # (exp(x) - exp(-x)) / 2 saturates earlier: exp(x) overflows fp32 at
+    # x > 88.7, so sinh(89) — whose true value 2.24e38 still fits fp32 —
+    # came out as inf where ATen returns the finite result.
     dtype = tl.float64 if x.dtype == tl.float64 else tl.float32
-    return libdevice.sinh(x.to(dtype))
+    value = x.to(dtype)
+    result = tl_extra_shim.sinh(value)
+    if _IS_ASCEND and x.dtype != tl.float64:
+        magnitude = tl.abs(value)
+        scaled = tl.exp(magnitude - 64.0) * 3.1175745404058085e27
+        result = tl.where(
+            magnitude >= 88.0, tl.where(value < 0, -scaled, scaled), result
+        )
+    return result
 
 
 def sinh(A):

@@ -21,6 +21,7 @@ import torch
 import flag_gems
 
 from . import base, consts
+from .conftest import Config
 
 OP_SPEC = {
     "id": "polar_backward",
@@ -98,6 +99,8 @@ class BackwardBenchmark(base.Benchmark):
             if self.spec["dtypes"] == ["float16", "float32", "bfloat16"]
             else [getattr(torch, name) for name in self.spec["dtypes"]]
         )
+        if flag_gems.vendor_name == "enflame":
+            dtypes = [dtype for dtype in dtypes if dtype != torch.float64]
         super().__init__(
             op_name=op,
             torch_op=lambda *args: None,
@@ -113,6 +116,15 @@ class BackwardBenchmark(base.Benchmark):
             self.torch_op = lambda *args, **kw: case.call(False, *args, **kw)
             self.gems_op = lambda *args, **kw: case.call(True, *args, **kw)
             yield (*case.args, case.kwargs)
+
+    def _measure_input(self, input, case_id=None, dtype=None):
+        if flag_gems.vendor_name == "enflame":
+            Config.skip_native = True
+            Config.native_baseline_skip_reason = (
+                "enflame GCU native torch.polar complex64 backward aborts "
+                "(rc=250), so the native baseline cannot be timed"
+            )
+        return super()._measure_input(input, case_id=case_id, dtype=dtype)
 
     def unpack_to_args_kwargs(self, values):
         args, kwargs = super().unpack_to_args_kwargs(values)

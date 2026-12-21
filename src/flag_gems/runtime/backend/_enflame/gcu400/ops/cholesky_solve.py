@@ -3594,6 +3594,18 @@ def cholesky_solve(B, L, upper=False, *, _out=None):
         X: solution tensor of shape (*, N, nrhs)
     """
     logger.debug("GEMS_ENFLAME_GCU400 CHOLESKY_SOLVE")
+    if (
+        _out is None
+        and torch.is_grad_enabled()
+        and (B.requires_grad or L.requires_grad)
+    ):
+        if B.is_complex():
+            raise NotImplementedError(
+                "cholesky_solve: the backward does not support complex inputs; "
+                "cast the inputs to float32/float64 to differentiate through "
+                "the solve"
+            )
+        return CholeskySolveFunction.apply(B, L, upper)
     assert L.dtype in (
         torch.float32,
         torch.float64,
@@ -3922,3 +3934,127 @@ def cholesky_solve_out(B, L, upper=False, *, out):
         return cholesky_solve(B, L, upper=upper, _out=out)
     result = cholesky_solve(B, L, upper=upper)
     return _copy_cholesky_solve_out(result, out)
+
+
+def _sum_to_shape(grad, shape):
+    import flag_gems
+
+    if tuple(grad.shape) == tuple(shape):
+        return grad
+    ndim = grad.ndim
+    target = list(shape)
+    padded = [1] * (ndim - len(target)) + target
+    reduce_dims = []
+    for i in range(ndim):
+        if padded[i] == grad.shape[i]:
+            continue
+        if padded[i] == 1:
+            reduce_dims.append(i)
+        else:
+            raise RuntimeError(
+                "cholesky_solve_backward: gradient shape does not broadcast to input"
+            )
+    if reduce_dims:
+        grad = flag_gems.sum_dim(grad, dim=reduce_dims, keepdim=True)
+    return grad.reshape(target)
+
+
+class CholeskySolveFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, B, L, upper):
+        ctx.upper = upper
+        ctx.rhs_shape = B.shape
+        ctx.factor_shape = L.shape
+        out = cholesky_solve(B, L, upper)
+        if ctx.needs_input_grad[1]:
+            ctx.save_for_backward(L, out)
+        else:
+            ctx.save_for_backward(L)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        if ctx.needs_input_grad[1]:
+            L, out = ctx.saved_tensors
+        else:
+            (L,) = ctx.saved_tensors
+            out = None
+        grad_B_full = cholesky_solve_backward(grad_output, L, ctx.upper)
+        grad_L = None
+        if ctx.needs_input_grad[1]:
+            grad_L = cholesky_solve_backward_factor(grad_B_full, L, out, ctx.upper)
+            grad_L = _sum_to_shape(grad_L, ctx.factor_shape)
+        grad_B = (
+            _sum_to_shape(grad_B_full, ctx.rhs_shape)
+            if ctx.needs_input_grad[0]
+            else None
+        )
+        return grad_B, grad_L, None
+
+
+cholesky_solve.attaches_autograd = True
+
+
+def cholesky_solve_backward(grad_output, self, input2=None, upper=False):
+    logger.debug("GEMS_ENFLAME_GCU400 CHOLESKY_SOLVE_BACKWARD")
+    g = grad_output
+    if torch.is_tensor(input2):
+        factor = input2
+    else:
+        factor = self
+        if isinstance(input2, bool):
+            upper = input2
+        elif input2 is not None:
+            upper = bool(input2)
+    upper = bool(upper)
+
+    n = int(factor.shape[-1])
+    if int(factor.shape[-2]) != n:
+        raise ValueError("cholesky_solve_backward: factor must be a square matrix")
+    if int(g.shape[-2]) != n:
+        raise ValueError(
+            f"cholesky_solve_backward: grad rows ({int(g.shape[-2])}) must equal "
+            f"the factor order ({n})"
+        )
+    if g.dtype != factor.dtype:
+        raise ValueError(
+            "cholesky_solve_backward: grad_output and factor must share a dtype"
+        )
+    if g.device != factor.device:
+        raise ValueError(
+            "cholesky_solve_backward: grad_output and factor must be on one device"
+        )
+    k = int(g.shape[-1])
+    bs = torch.broadcast_shapes(tuple(g.shape[:-2]), tuple(factor.shape[:-2]))
+    out = torch.empty(bs + (n, k), dtype=g.dtype, device=g.device)
+    if n == 0 or k == 0 or out.numel() == 0:
+        return out
+    return cholesky_solve(g, factor, upper=upper)
+
+
+def cholesky_solve_backward_factor(grad_rhs, factor, result, upper=False):
+    logger.debug("GEMS_ENFLAME_GCU400 CHOLESKY_SOLVE_BACKWARD_FACTOR")
+    n = int(factor.shape[-1])
+    if n == 0 or int(result.shape[-1]) == 0:
+        return torch.zeros_like(factor)
+
+    import flag_gems
+
+    batch = tuple(result.shape[:-2])
+    rhs_rows, rhs_cols = int(result.shape[-2]), int(result.shape[-1])
+    nb = 1
+    for dim in batch:
+        nb *= int(dim)
+
+    with torch.no_grad():
+        grad_rhs = grad_rhs.reshape(nb, rhs_rows, rhs_cols)
+        result_t = result.reshape(nb, rhs_rows, rhs_cols).transpose(1, 2)
+        factor_flat = factor.expand(batch + (n, n)).reshape(nb, n, n)
+
+        common = flag_gems.bmm(grad_rhs, result_t)
+        common = flag_gems.add(common, common.transpose(1, 2))
+        if upper:
+            grad = flag_gems.neg(flag_gems.bmm(factor_flat, common))
+        else:
+            grad = flag_gems.neg(flag_gems.bmm(common, factor_flat))
+    return grad.reshape(batch + (n, n))
