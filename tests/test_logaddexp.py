@@ -277,8 +277,10 @@ def test_logaddexp_backward_autograd_broadcast():
 
 @pytest.mark.logaddexp_backward
 def test_logaddexp_backward_rejects_complex():
-    x = torch.ones(
-        (4,), dtype=torch.complex64, device=flag_gems.device, requires_grad=True
+    x = (
+        torch.ones((4,), dtype=torch.complex64)
+        .to(flag_gems.device)
+        .requires_grad_(True)
     )
     y = torch.ones(
         (4,), dtype=torch.float32, device=flag_gems.device, requires_grad=True
