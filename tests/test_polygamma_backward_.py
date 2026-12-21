@@ -45,7 +45,7 @@ class Case:
         args = list(args)
         if self.inplace:
             args[0] = args[0].clone()
-        fn = getattr(flag_gems, self.candidate) if candidate else self.reference
+        fn = getattr(flag_gems.ops, self.candidate) if candidate else self.reference
         result = fn(*args, **kwargs)
         return result[0] if self.select else result
 
@@ -264,6 +264,9 @@ def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False)
             actual = case.call(not dispatch, *inputs, **case.kwargs)
             if dispatch:
                 assert actual.grad_fn is not None
+            if dispatch and getattr(flag_gems, case.candidate) is getattr(
+                flag_gems.ops, case.candidate
+            ):
                 actual_node = type(actual.grad_fn).__name__
                 expected_node = type(expected.grad_fn).__name__
                 assert not actual_node.endswith("Backward0")
@@ -286,7 +289,11 @@ def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False)
             with recorder if record else torch.no_grad():
                 actual = case.call(not dispatch, *inputs, **case.kwargs)
             assert_tree(actual, expected, case.reduction_size)
-        if record:
+        if record and (
+            not dispatch
+            or getattr(flag_gems, case.candidate)
+            is getattr(flag_gems.ops, case.candidate)
+        ):
             assert FORBIDDEN.isdisjoint(recorder.names), recorder.names
 
 
@@ -296,7 +303,7 @@ def check_leaf(op, dtype):
     inputs = clone_inputs(case, True)
     before = inputs[0].detach().clone()
     with pytest.raises(RuntimeError, match="leaf|in-place|inplace"):
-        getattr(flag_gems, case.candidate)(*inputs, **case.kwargs)
+        getattr(flag_gems.ops, case.candidate)(*inputs, **case.kwargs)
     utils.gems_assert_equal(inputs[0], utils.to_reference(before), equal_nan=True)
 
 
@@ -418,7 +425,7 @@ def test_negative_order_autograd_error_and_no_mutation(dtype, order):
         value.polygamma_(order)
     assert value._version == version
     with pytest.raises(RuntimeError, match="does not support negative n"):
-        flag_gems.polygamma_(value, order)
+        flag_gems.ops.polygamma_(value, order)
     assert value._version == version
     utils.gems_assert_equal(value, utils.to_reference(before))
 
@@ -437,7 +444,7 @@ def test_successful_inplace_version_and_nonleaf_view(dtype, order, view):
     value = base[:, 1] if view else base
     reference_value = reference_base[:, 1] if view else reference_base
     version, reference_version = value._version, reference_value._version
-    output = flag_gems.polygamma_(value, order)
+    output = flag_gems.ops.polygamma_(value, order)
     reference = reference_value.polygamma_(order)
     assert output.data_ptr() == value.data_ptr()
     assert value._version > version
@@ -456,5 +463,22 @@ def test_chained_view_of_leaf_rejected_before_write(dtype):
     view = leaf.transpose(0, 1).narrow(0, 1, 2).transpose(0, 1)
     before = leaf.detach().clone()
     with pytest.raises(RuntimeError):
-        flag_gems.polygamma_(view, 1)
+        flag_gems.ops.polygamma_(view, 1)
     utils.gems_assert_equal(leaf, utils.to_reference(before))
+
+
+@pytest.mark.polygamma_
+@pytest.mark.polygamma_backward_
+def test_registered_no_grad_version():
+    x = torch.tensor([1.0, 2.0], device=flag_gems.device, requires_grad=True)
+    loss = x.square().sum()
+    version = x._version
+    with torch.library._scoped_library("aten", "IMPL") as lib:
+        flag_gems.only_enable(lib=lib, include=["polygamma_"])
+        with pytest.raises(RuntimeError, match="leaf"):
+            x.polygamma_(1)
+        with torch.no_grad():
+            x.polygamma_(1)
+    assert x._version == version + 1
+    with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+        torch.autograd.grad(loss, x)

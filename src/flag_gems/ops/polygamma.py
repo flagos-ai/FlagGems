@@ -457,7 +457,9 @@ def polygamma_(A, n):
                 "a leaf Variable that requires grad is being used in an in-place operation."
             )
         return _PolygammaFunction.apply(n, A, True)
-    return _polygamma_inplace_raw(A, n)
+    result = _polygamma_inplace_raw(A, n)
+    torch.autograd.graph.increment_version(A)
+    return result
 
 
 def _polygamma_inplace_raw(A, n):
