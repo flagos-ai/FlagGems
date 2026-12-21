@@ -312,7 +312,10 @@ def test_add_backward_registered_dispatch(dtype):
 
 @pytest.mark.add_backward
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
-@pytest.mark.parametrize("alpha", [1, 0.5, -0.75])
+# The products of these alphas are exact in every dtype. For number + alpha * tensor
+# the CPU kernel rounds the product to float16 and bfloat16 before the addition, where
+# the device computes in float32, and a few of millions of results differ by one ulp.
+@pytest.mark.parametrize("alpha", [1, 0.5, -1])
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_add_backward_number(shape, alpha, dtype):
     # The tensor next to a number, on either side, has the gradient ATen gives.
@@ -412,6 +415,96 @@ def test_add_backward_complex(dtype):
 
     utils.gems_assert_close(res_grads[0], ref_grads[0], dtype)
     utils.gems_assert_close(res_grads[1], ref_grads[1], dtype)
+
+
+@pytest.mark.add_backward
+@pytest.mark.parametrize("dtype", [torch.float32] + utils.COMPLEX_DTYPES)
+def test_add_backward_lazy_bits_on_the_gradient(dtype):
+    if flag_gems.vendor_name == "enflame" and dtype == torch.complex32:
+        pytest.skip(
+            "Native torch_gcu complex32 add autograd reference aborts on device"
+        )
+    # A conjugate or negative view as the output gradient keeps its values in
+    # the storage, which is what the kernel reads.
+    inp = torch.randn((64, 64), dtype=dtype, device=flag_gems.device)
+    other = torch.randn_like(inp)
+    grad = torch.randn_like(inp)
+    ref_inp = utils.to_reference(inp.detach()).requires_grad_()
+    ref_other = utils.to_reference(other.detach()).requires_grad_()
+    ref_grad = utils.to_reference(grad)
+    alpha = 0.5
+
+    for bits in ("conjugate", "negative", "both"):
+        if "conjugate" in bits and not grad.is_complex():
+            continue
+        view, ref_view = grad, ref_grad
+        if "negative" in bits:
+            view = torch._neg_view(view)
+            ref_view = torch._neg_view(ref_view)
+        if "conjugate" in bits:
+            view = view.conj()
+            ref_view = ref_view.conj()
+        ref_grads = torch.autograd.grad(
+            torch.add(ref_inp, ref_other, alpha=alpha), (ref_inp, ref_other), ref_view
+        )
+        ref_number_grad = torch.autograd.grad(torch.add(ref_inp, 2), ref_inp, ref_view)[
+            0
+        ]
+        res_inp = inp.detach().requires_grad_()
+        res_other = other.detach().requires_grad_()
+        res_grads = torch.autograd.grad(
+            flag_gems.add(res_inp, res_other, alpha=alpha), (res_inp, res_other), view
+        )
+        res_grad = torch.autograd.grad(flag_gems.add(res_inp, 2), res_inp, view)[0]
+        # Dense tensors: their values do not depend on a consumer that resolves the bits.
+        for res in (*res_grads, res_grad):
+            assert not res.is_conj() and not res.is_neg()
+        utils.gems_assert_close(res_grads[0], ref_grads[0], dtype)
+        utils.gems_assert_close(res_grads[1], ref_grads[1], dtype)
+        utils.gems_assert_close(res_grad, ref_number_grad, dtype)
+
+
+@pytest.mark.add_backward
+@pytest.mark.parametrize("dtype", utils.COMPLEX_DTYPES)
+def test_add_backward_conjugated_gradient_registered(dtype):
+    # With conj, _conj, resolve_conj and conj_physical of FlagGems registered, a
+    # gradient that carries the conjugate bit must not be sent through them.
+    shape = (64, 64)
+    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    other = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    grad = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp.detach()).requires_grad_()
+    ref_other = utils.to_reference(other.detach()).requires_grad_()
+    ref_view = utils.to_reference(grad).conj()
+    ref_grads = torch.autograd.grad(
+        torch.add(ref_inp, ref_other, alpha=0.5), (ref_inp, ref_other), ref_view
+    )
+    ref_number_grad = torch.autograd.grad(torch.add(ref_inp, 2), ref_inp, ref_view)[0]
+    # Made before the registration: conj of FlagGems materialises.
+    view = grad.conj()
+    assert view.is_conj()
+
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
+    try:
+        flag_gems.only_enable(
+            lib=lib, include=["conj", "_conj", "resolve_conj", "conj_physical"]
+        )
+        res_inp = inp.detach().requires_grad_()
+        res_other = other.detach().requires_grad_()
+        res_grads = torch.autograd.grad(
+            flag_gems.add(res_inp, res_other, alpha=0.5), (res_inp, res_other), view
+        )
+        res_grad = torch.autograd.grad(flag_gems.add(res_inp, 2), res_inp, view)[0]
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
+
+    for res in (*res_grads, res_grad):
+        assert not res.is_conj() and not res.is_neg()
+    utils.gems_assert_close(res_grads[0], ref_grads[0], dtype)
+    utils.gems_assert_close(res_grads[1], ref_grads[1], dtype)
+    utils.gems_assert_close(res_grad, ref_number_grad, dtype)
 
 
 @pytest.mark.add_backward

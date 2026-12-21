@@ -20,9 +20,11 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.conj_physical import conj_physical
 from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
+from flag_gems.utils.lazy_bits import physical_view
 from flag_gems.utils.shape_utils import volume
 
 logger = logging.getLogger(__name__)
@@ -59,6 +61,8 @@ except Exception:  # pragma: no cover - older torch builds
 _ACCELERATOR_DEVICE_TYPES = {_DEVICE_NAME}
 if _PRIVATEUSE1_DEVICE_NAME:
     _ACCELERATOR_DEVICE_TYPES.add(_PRIVATEUSE1_DEVICE_NAME)
+# ATen multiplies a number into these in float32 and rounds the product once.
+_HALF_DTYPES = (torch.float16, torch.bfloat16)
 
 
 def _is_accelerator_device(device):
@@ -1101,7 +1105,12 @@ def mul_broadcast_func(a, b, out=None, *, launchers=None, real_output=_real_outp
         output = real_output(a_t, a_t, out=out)
         return launch_scalar(a_t, b, output, dtype)
 
-    b_t = _as_tensor(b, device=device, dtype=dtype)
+    if not isinstance(b, (torch.Tensor, complex)) and a_t.dtype in _HALF_DTYPES:
+        # As the kernel of the contiguous path does: the product is rounded once.
+        # Rounded to the half dtype first, a number like 1e-8 is zero.
+        b_t = torch.tensor(b, device=device, dtype=torch.float32)
+    else:
+        b_t = _as_tensor(b, device=device, dtype=dtype)
     output = real_output(a_t, b_t, out=out)
 
     if _can_use_contiguous_tensor_tensor(a_t, b_t, output):
@@ -1469,11 +1478,19 @@ class MulNumberFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        # ATen multiplies the output gradient by the conjugate of a complex number.
+        # The kernels read the storage of the gradient, and the gradient returned is
+        # a dense tensor: a negative view only flips the sign of the product, and
+        # conj(g) * conj(number) is conj(g * number).
+        grad_output, conjugated, negative = physical_view(grad_output)
         number = ctx.number
-        if isinstance(number, complex):
+        if not conjugated and isinstance(number, complex):
+            # ATen multiplies the output gradient by the conjugate of a complex number.
             number = number.conjugate()
+        if negative:
+            number = -number
         grad = mul(grad_output, number)
+        if conjugated and ctx.tensor_is_complex:
+            grad = conj_physical(grad)
         if grad.is_complex() and not ctx.tensor_is_complex:
             # ATen gives a real tensor the real part of a complex gradient.
             grad = torch.view_as_real(grad)[..., 0]

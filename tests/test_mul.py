@@ -1258,6 +1258,122 @@ def test_mul_backward_number_registered_dispatch(dtype):
 
 
 @pytest.mark.mul_backward
+@_MUL_BACKWARD_NVIDIA_ONLY
+def test_mul_backward_number_strided_gradient():
+    if utils.TO_CPU and flag_gems.vendor_name != "enflame":
+        pytest.skip("Triton backward suite; skipped under --ref=cpu")
+    # The output gradient that comes back through a transpose is strided.
+    inp = torch.randn((8, 16), dtype=torch.float16, device=flag_gems.device)
+
+    def loss(v):
+        return (v.t() * 10000).sum(dtype=torch.float32)
+
+    res_inp = inp.detach().requires_grad_()
+    ref_inp = utils.to_reference(inp.detach()).requires_grad_()
+    res_grad = torch.autograd.grad(loss(res_inp), res_inp)[0]
+    ref_grad = torch.autograd.grad(loss(ref_inp), ref_inp)[0]
+    utils.gems_assert_close(res_grad, ref_grad, torch.float16, atol=0)
+
+
+@pytest.mark.mul_backward
+@_MUL_BACKWARD_NVIDIA_ONLY
+def test_mul_backward_number_expanded_gradient():
+    # An expanded output gradient, as the backward of a reduction gives it, takes
+    # the broadcast path. The number was made a tensor of the dtype of the input
+    # there first, and 1e-8 is zero as a half: the gradient was zero where ATen
+    # gives 1e-4.
+    inp = torch.randn((8, 16), dtype=torch.float16, device=flag_gems.device)
+    number = 1e-8
+    res_inp = inp.detach().requires_grad_()
+    ref_inp = utils.to_reference(inp.detach()).requires_grad_()
+    res_grad = torch.autograd.grad(
+        res_inp * number,
+        res_inp,
+        torch.full((1, 1), 10000, dtype=torch.float16, device=flag_gems.device).expand(
+            8, 16
+        ),
+    )[0]
+    ref_grad = torch.autograd.grad(
+        ref_inp * number,
+        ref_inp,
+        torch.full((8, 16), 10000, dtype=torch.float16, device=ref_inp.device),
+    )[0]
+    assert res_grad.abs().sum() > 0
+    utils.gems_assert_close(res_grad, ref_grad, torch.float16, atol=0)
+
+
+@pytest.mark.mul_backward
+@_MUL_BACKWARD_NVIDIA_ONLY
+@pytest.mark.parametrize(
+    "dtype, grad_dtype, number",
+    [
+        (torch.float32, torch.float32, 2),
+        (torch.float32, torch.complex64, 1 + 2j),
+        (torch.complex64, torch.complex64, 2),
+        (torch.complex64, torch.complex64, 1 + 2j),
+    ],
+)
+def test_mul_backward_number_lazy_bits_on_the_gradient(dtype, grad_dtype, number):
+    if utils.TO_CPU and flag_gems.vendor_name != "enflame":
+        pytest.skip("Triton backward suite; skipped under --ref=cpu")
+    # A conjugate or negative view as the output gradient keeps its values in
+    # the storage, which is what the kernels read.
+    inp = utils.randn((64,), dtype=dtype, device=flag_gems.device)
+    grad = utils.randn((64,), dtype=grad_dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp.detach()).requires_grad_()
+    ref_grad_plain = utils.to_reference(grad)
+
+    for bits in ("conjugate", "negative", "both"):
+        if "conjugate" in bits and not grad.is_complex():
+            continue
+        view, ref_view = grad, ref_grad_plain
+        if "negative" in bits:
+            view = torch._neg_view(view)
+            ref_view = torch._neg_view(ref_view)
+        if "conjugate" in bits:
+            view = view.conj()
+            ref_view = ref_view.conj()
+        ref_grad = torch.autograd.grad(ref_inp * number, ref_inp, ref_view)[0]
+        res_inp = inp.detach().requires_grad_()
+        res_grad = torch.autograd.grad(flag_gems.mul(res_inp, number), res_inp, view)[0]
+        # A dense tensor: its values do not depend on a consumer that resolves the bits.
+        assert not res_grad.is_conj() and not res_grad.is_neg()
+        utils.gems_assert_close(res_grad, ref_grad, dtype)
+
+
+@pytest.mark.mul_backward
+@_MUL_BACKWARD_NVIDIA_ONLY
+@pytest.mark.parametrize("number", [2, 1 + 2j])
+@pytest.mark.parametrize("dtype", utils.COMPLEX_DTYPES)
+def test_mul_backward_number_conjugated_gradient_registered(number, dtype):
+    # With conj, _conj, resolve_conj and conj_physical of FlagGems registered, a
+    # gradient that carries the conjugate bit must not be sent through them.
+    inp = utils.randn((64,), dtype=dtype, device=flag_gems.device)
+    grad = utils.randn((64,), dtype=dtype, device=flag_gems.device)
+    ref_inp = utils.to_reference(inp.detach()).requires_grad_()
+    ref_view = utils.to_reference(grad).conj()
+    ref_grad = torch.autograd.grad(ref_inp * number, ref_inp, ref_view)[0]
+    # Made before the registration: conj of FlagGems materialises.
+    view = grad.conj()
+    assert view.is_conj()
+
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
+    try:
+        flag_gems.only_enable(
+            lib=lib, include=["conj", "_conj", "resolve_conj", "conj_physical"]
+        )
+        res_inp = inp.detach().requires_grad_()
+        res_grad = torch.autograd.grad(flag_gems.mul(res_inp, number), res_inp, view)[0]
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
+
+    assert not res_grad.is_conj() and not res_grad.is_neg()
+    utils.gems_assert_close(res_grad, ref_grad, dtype)
+
+
+@pytest.mark.mul_backward
 @_MUL_BACKWARD_UNSUPPORTED
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_mul_backward_fused_kernel_count(dtype):
@@ -1304,6 +1420,23 @@ def test_mul_noncontiguous_scalar_allocates_one_output():
     actual = module.mul_broadcast_func(x, 2.0, real_output=allocate)
     assert len(calls) == 1
     utils.gems_assert_close(actual, source * 2, torch.float32, atol=1e-5)
+
+
+@pytest.mark.mul
+def test_mul_number_next_to_a_strided_half_tensor():
+    # 1e-8 is zero as a half: ATen multiplies in float32 and rounds the product.
+    base = (torch.arange(16, dtype=torch.float32).reshape(4, 4) + 4) * 3300
+    base = base.to(torch.float16).to(flag_gems.device)
+    number = 1e-8
+    # The views are taken on the device: a copy to another dtype makes them dense.
+    for inp in (base[:1].expand(4, 4), base.t(), base[:, ::2]):
+        assert not inp.is_contiguous()
+        reference = inp.cpu()
+
+        res_out = flag_gems.mul(inp, number)
+        utils.gems_assert_close(res_out, reference * number, torch.float16, atol=0)
+        res_out = flag_gems.mul(number, inp)
+        utils.gems_assert_close(res_out, reference * number, torch.float16, atol=0)
 
 
 @pytest.mark.mul
