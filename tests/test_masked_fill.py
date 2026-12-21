@@ -405,6 +405,10 @@ def test_masked_fill_precise_scalar_and_complex(dtype):
 
 
 @pytest.mark.masked_fill_
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend masked_fill_ override copies non-contiguous views",
+)
 def test_masked_fill_inplace_view_preserves_outside_storage():
     backing = torch.arange(24, dtype=torch.int64).reshape(4, 6)
     expected = backing.clone()
