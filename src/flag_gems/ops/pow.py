@@ -136,10 +136,10 @@ def tensor_tensor_exponent_gradient(x, exponent, result, g):
 
 
 @pointwise_dynamic(
-    is_tensor=[True, False, True], promotion_methods=[(0, 2, "BOOL_TO_LONG")]
+    is_tensor=[True, False, True, False], promotion_methods=[(0, 2, "BOOL_TO_LONG")]
 )
 @triton.jit
-def tensor_scalar_gradient(x, exponent, g):
+def tensor_scalar_gradient(x, exponent, g, round_multiplier):
     dtype: tl.constexpr = g.dtype
     compute: tl.constexpr = tl.float64 if dtype == tl.float64 else tl.float32
     a = x.to(compute)
@@ -148,7 +148,12 @@ def tensor_scalar_gradient(x, exponent, g):
         .to(dtype)
         .to(compute)
     )
-    scale = (exponent.to(compute) * power).to(dtype).to(compute)
+    # The Ascend scalar multiply rounds its scalar to the tensor dtype.
+    # The exponent used by pow(x, exponent - 1) is rounded independently.
+    multiplier = tl.where(
+        round_multiplier, exponent.to(dtype).to(compute), exponent.to(compute)
+    )
+    scale = (multiplier * power).to(dtype).to(compute)
     return tl.where(exponent == 0, 0, g.to(compute) * scale).to(dtype)
 
 
@@ -385,7 +390,15 @@ class _PowTensorScalar(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         (x,) = ctx.saved_tensors
-        return (tensor_scalar_gradient(x, ctx.exponent, grad), None)
+        return (
+            tensor_scalar_gradient(
+                x,
+                ctx.exponent,
+                grad,
+                x.device.type == "npu" and grad.dtype == torch.float16,
+            ),
+            None,
+        )
 
 
 class _PowScalarTensor(torch.autograd.Function):
