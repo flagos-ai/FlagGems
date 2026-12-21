@@ -550,6 +550,9 @@ from .true_divide import (
     true_divide_tensor,
     true_divide_tensor_,
 )
+from .trunc import trunc
+from .trunc_ import trunc_
+from .trunc_backward import trunc_backward
 from .unbind_copy import unbind_copy
 from .uniform import uniform
 from .unique import _unique2
@@ -1180,6 +1183,9 @@ __all__ = [
     "true_divide_out",
     "true_divide_tensor",
     "true_divide_tensor_",
+    "trunc",
+    "trunc_",
+    "trunc_backward",
     "unbind_copy",
     "uniform",
     "unique_dim",
