@@ -45,6 +45,15 @@ def _reduce_dim(shape, dim):
 
 def _check_backward(inp, ord_value, dim, keepdim, dtype):
     """Compare the FlagGems autograd gradient against PyTorch's."""
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not utils.TO_CPU
+        and ord_value in (1, -1, float("inf"), -float("inf"), -2)
+    ):
+        pytest.skip(
+            "enflame GCU on-device aten::linalg_vector_norm backward is inaccurate "
+            "for p in {1, -1, inf, -inf, -2}; the CPU reference matches the kernel"
+        )
     ref_inp = utils.to_reference(inp.detach(), True).requires_grad_()
     res_inp = inp.detach().clone().requires_grad_(True)
 

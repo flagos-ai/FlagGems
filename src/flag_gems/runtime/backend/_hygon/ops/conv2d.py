@@ -21,6 +21,7 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.add import add as _gems_add
 from flag_gems.ops.conv2d import conv2d as _generic_conv2d
 from flag_gems.utils import libentry
 
@@ -1313,6 +1314,13 @@ def conv2d(
         )
 
     logger.debug("GEMS_HYGON CONV2D GENERIC_FALLBACK")
+    if (
+        input.dtype == torch.bfloat16
+        and bias is not None
+        and bias.dtype == torch.bfloat16
+    ):
+        output = _generic_conv2d(input, weight, None, stride, padding, dilation, groups)
+        return _gems_add(output, bias.reshape(1, -1, 1, 1))
     return _generic_conv2d(
         input,
         weight,
