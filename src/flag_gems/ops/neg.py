@@ -27,6 +27,7 @@ from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.codegen_config_utils import get_codegen_config
 
 _NVIDIA_NAN_SEMANTICS = tl.constexpr(runtime_device.vendor_name == "nvidia")
+_MTHREADS_BF16_NEG = tl.constexpr(runtime_device.vendor_name == "mthreads")
 
 
 @triton.jit
@@ -65,8 +66,19 @@ def _negative_value(x):
         return _flip_sign_bit(x, tl.uint64, 64)
     elif x.dtype == tl.float32:
         return _flip_sign_bit(x, tl.uint32, 32)
+    elif x.dtype == tl.bfloat16 and _MTHREADS_BF16_NEG:
+        # MUSA LLVM on mp_31 cannot select scalar bf16 fneg, and it folds the
+        # sign-bit XOR into fneg even on the non-NaN path (#11955). bf16 is
+        # exactly representable in fp32, so negate there and narrow back;
+        # this keeps signed zeros and the native NaN behavior intact.
+        return _flip_sign_bit(x.to(tl.float32), tl.uint32, 32).to(tl.bfloat16)
     elif x.dtype == tl.float16 or x.dtype == tl.bfloat16:
         return _flip_sign_bit(x, tl.uint16, 16)
+    elif x.dtype == tl.float8e4nv or x.dtype == tl.float8e5:
+        # fp8 has no subtract in Triton's LLVM lowering; negate in float32
+        # (the reference semantics, bit-flip for finite values) and let the
+        # fp32 -> fp8 store cast land the value.
+        return -(x.to(tl.float32))
     else:
         return -x
 
@@ -234,21 +246,25 @@ def _neg_inplace_functionalize(inp):
 
 # Unlike custom_op's non-aliasing outputs, this internal mutable operator must
 # return its input alias so ignored-return calls still rebase autograd history.
-_NEG_GRAPH_LIBRARY = torch.library.Library("flag_gems", "FRAGMENT")
-_NEG_GRAPH_LIBRARY.define(
-    "_neg_inplace_graph_v1(Tensor(a!) inp) -> Tensor(a!)",
-    tags=(torch.Tag.pt2_compliant_tag,),
-)
-_NEG_GRAPH_LIBRARY.impl(
-    "_neg_inplace_graph_v1", _neg_inplace_graph_impl, "CompositeExplicitAutograd"
-)
-_NEG_GRAPH_LIBRARY.impl("_neg_inplace_graph_v1", _neg_inplace_graph_fake, "Meta")
-_NEG_GRAPH_LIBRARY.impl(
-    "_neg_inplace_graph_v1", _neg_inplace_graph_autograd, "Autograd"
-)
-_NEG_GRAPH_LIBRARY.impl(
-    "_neg_inplace_graph_v1", _neg_inplace_functionalize, "Functionalize"
-)
+# The module can be executed more than once in one process (e.g. the C++
+# runtime's signature extractor re-executes it via importlib). Library.define
+# raises on a duplicate schema, so register only the first time.
+if not hasattr(torch.ops.flag_gems, "_neg_inplace_graph_v1"):
+    _NEG_GRAPH_LIBRARY = torch.library.Library("flag_gems", "FRAGMENT")
+    _NEG_GRAPH_LIBRARY.define(
+        "_neg_inplace_graph_v1(Tensor(a!) inp) -> Tensor(a!)",
+        tags=(torch.Tag.pt2_compliant_tag,),
+    )
+    _NEG_GRAPH_LIBRARY.impl(
+        "_neg_inplace_graph_v1", _neg_inplace_graph_impl, "CompositeExplicitAutograd"
+    )
+    _NEG_GRAPH_LIBRARY.impl("_neg_inplace_graph_v1", _neg_inplace_graph_fake, "Meta")
+    _NEG_GRAPH_LIBRARY.impl(
+        "_neg_inplace_graph_v1", _neg_inplace_graph_autograd, "Autograd"
+    )
+    _NEG_GRAPH_LIBRARY.impl(
+        "_neg_inplace_graph_v1", _neg_inplace_functionalize, "Functionalize"
+    )
 
 
 def neg(A):

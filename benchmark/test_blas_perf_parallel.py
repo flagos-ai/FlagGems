@@ -47,11 +47,11 @@ from .consts import (
     model_shapes,
 )
 from .gemm_shapes import blas_cases, gemm_layouts, input_metadata
-from .test_baddbmm import baddbmm_input_fn
-from .test_mm_w8a8_fp8 import (
+from .mm_w8a8_fp8_utils import (
     prepare_cuda_scaled_mm_inputs,
     record_cuda_scaled_mm_geometry,
 )
+from .test_baddbmm import baddbmm_input_fn
 from .test_mv import mv_input_fn
 
 try:
@@ -942,6 +942,8 @@ class ParallelBenchmarkMixin:
         return [metric for _, _, metric in merged_metrics]
 
     def run(self):
+        if getattr(Config, "kernel_check", False):
+            return super().run()
         if Config.query:
             self.init_default_config()
             attri = OperationAttribute(
