@@ -20,14 +20,14 @@ import weakref
 import torch
 import triton
 import triton.language as tl
-
 from flag_gems import runtime
 from flag_gems.ops.fill import fill_scalar_
-from flag_gems.ops.linear import _aligned_group, _refine_dot_outputs
+from flag_gems.ops.linear import _refine_dot_outputs
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.gemm_contract import matrix_contract
+from flag_gems.utils.sm90_dot import _aligned_group
 
 _SM90_BMM = tl.constexpr(
     runtime.device.vendor_name == "hygon"
