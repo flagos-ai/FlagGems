@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.copy import copy_
+from flag_gems.ops.ldexp import _ldexp32
 from flag_gems.ops.neg import neg
 from flag_gems.ops.zeros_like import zeros_like
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
@@ -65,7 +66,7 @@ def ldexp_inplace_integral_func(x, other, wrap_exponent: tl.constexpr):
     exponent = other.to(tl.int32)
     if not wrap_exponent:
         exponent = tl.maximum(tl.minimum(other, 2147483647), -2147483648).to(tl.int32)
-    return _ldexp(x.to(tl.float32), exponent)
+    return _ldexp32(x.to(tl.float32), exponent)
 
 
 @pointwise_dynamic(is_tensor=[True, True, False], promotion_methods=[(0, 1, "DEFAULT")])
