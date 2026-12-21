@@ -157,11 +157,12 @@ def cat(
     ],
     dim: int = 0,
 ):
-    from flag_gems.ops.cat import _cat_graph, _needs_graph_op
+    logger.debug("GEMS_ASCEND CAT")
+    from flag_gems.ops.cat import _needs_graph_op
+    from flag_gems.ops.cat import cat as _generic_cat
 
     if _needs_graph_op(tuple(A)):
-        return _cat_graph(list(A), dim)
-    logger.debug("GEMS_ASCEND CAT")
+        return _generic_cat(A, dim)
     # The raw Triton copy has no autograd history. Reuse the shared CatFunction
     # for gradient-tracked inputs and keep the tuned copy path for inference.
     grad_enabled = torch.is_grad_enabled()
@@ -173,9 +174,11 @@ def cat(
         or t.dtype != A[0].dtype
         for t in A
     ):
-        from flag_gems.ops.cat import cat as common_cat
+        return _generic_cat(A, dim)
+    return _cat_impl(A, dim)
 
-        return common_cat(A, dim)
+
+def _cat_impl(A, dim):
     A, dim, device, dtype, out_shape = _prepare_cat_inputs(A, dim)
 
     if len(A) == 0:

@@ -23,9 +23,11 @@ from .accuracy_utils import _SKIP_FP64
 # Kunlunxin's eager ldexp is the implementation this backend override
 # replaces: it loses the sign of zero, flushes subnormal scales, overflows
 # extreme integral exponents, and has no complex int-exponent overload.
-# Compute the reference on CPU there (the same path ``--ref cpu`` takes);
-# other vendors keep their on-device reference.
-_cpu_reference = flag_gems.vendor_name == "kunlunxin"
+# Iluvatar's device ldexp is likewise inaccurate for negative/subnormal
+# exponents (2**100 * 2**-128 comes back 2 ULP low and 1.0 * 2**128 saturates
+# to FLT_MAX), so compute the reference on CPU there too (the same path
+# ``--ref cpu`` takes); other vendors keep their on-device reference.
+_cpu_reference = flag_gems.vendor_name in ("kunlunxin", "iluvatar")
 
 
 def _to_reference(inp, upcast=False):
@@ -218,8 +220,8 @@ def test_ldexp_fp64_exponent_precision_():
     reason="MUSA native ldexp_ does not support these complex dtypes",
 )
 def test_ldexp_complex_(dtype):
-    self = torch.randn((19, 7), dtype=dtype, device=flag_gems.device)
-    other = torch.randn((7,), dtype=dtype, device=flag_gems.device)
+    self = utils.randn((19, 7), dtype=dtype, device=flag_gems.device)
+    other = utils.randn((7,), dtype=dtype, device=flag_gems.device)
     ref_self = _to_reference(self.clone(), True)
     ref_other = _to_reference(other, True)
     ref_out = _functional_reference(ref_self, ref_other)
@@ -402,8 +404,8 @@ def test_ldexp_complex_integral_extremes_(dtype, conjugated):
     reason="MUSA native ldexp_ does not support these complex dtypes",
 )
 def test_ldexp_conjugated_complex_exponent_():
-    self = torch.randn(17, dtype=torch.complex64, device=flag_gems.device).conj()
-    other = torch.randn_like(self).conj()
+    self = utils.randn(17, dtype=torch.complex64, device=flag_gems.device).conj()
+    other = utils.randn_like(self).conj()
     reference = _functional_reference(
         _to_reference(self, True), _to_reference(other, True)
     )
