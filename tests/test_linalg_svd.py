@@ -945,7 +945,9 @@ def test_linalg_svd_reduced_beyond_triton():
     # this test, and a CPU reference of this shape costs minutes under
     # ``--ref cpu``, which the CI runs. The smaller native cases above carry
     # the comparison against the CPU.
-    ref = torch.linalg.svd(inp, full_matrices=False)
+    ref = tuple(
+        utils.to_reference(factor) for factor in torch.linalg.svd(inp, full_matrices=False)
+    )
     res = flag_gems.linalg_svd(inp, full_matrices=False)
 
     _check_factors(res, ref, inp, _native_tolerance(torch.float32))

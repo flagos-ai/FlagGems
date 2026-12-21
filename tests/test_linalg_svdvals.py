@@ -236,7 +236,7 @@ def test_linalg_svdvals_beyond_triton():
     A = _matrix(BEYOND_TRITON, torch.float32)
     # ATen on the same device: a CPU reference of this shape costs minutes
     # under ``--ref cpu``, which the CI runs.
-    ref_out = torch.linalg.svdvals(A)
+    ref_out = utils.to_reference(torch.linalg.svdvals(A))
     res_out = flag_gems.linalg_svdvals(A)
 
     utils.gems_assert_close(res_out, ref_out, torch.float32, atol=SVD_ATOL)
