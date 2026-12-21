@@ -21,16 +21,16 @@ import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
-
 from flag_gems import runtime
 from flag_gems.config import use_c_extension
 from flag_gems.ops.flash_api import mha_fwd, mha_varlan_fwd, mha_varlan_fwd_opt
 from flag_gems.ops.flash_kernel import keep
-from flag_gems.ops.linear import _aligned_dot, _aligned_pairs
+from flag_gems.ops.linear import _aligned_pairs
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
-from flag_gems.utils.exp2_rounding import exp2_thresholds, round_exp2_bf16
+from flag_gems.utils.exp2_bf16 import exp2_thresholds, round_exp2_bf16
 from flag_gems.utils.shape_utils import broadcasted_stride
+from flag_gems.utils.sm90_dot import _aligned_dot
 
 logger = logging.getLogger(__name__)
 _SM90_ATTN = tl.constexpr(
