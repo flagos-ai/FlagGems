@@ -283,5 +283,6 @@ def test_deg2rad_fp64_scale(shape, variant):
     else:
         actual = flag_gems.deg2rad(inp)
     utils.gems_assert_close(actual, expected, torch.float64, atol=1e-12)
-    # Enforce the tighter FP64 scale-precision contract.
-    torch.testing.assert_close(actual.cpu(), expected, rtol=1e-12, atol=1e-12)
+    # Preserve the tighter FP64 scale-precision contract.
+    matches = torch.isclose(actual.cpu(), expected, rtol=1e-12, atol=1e-12)
+    utils.gems_assert_equal(matches, torch.ones_like(matches))
