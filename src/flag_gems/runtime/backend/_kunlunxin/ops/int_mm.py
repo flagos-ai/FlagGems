@@ -384,12 +384,12 @@ def _int_mm_impl(mat1, mat2, out=None):
 
 
 def int_mm(self, mat2):
-    logger.debug("GEMS INT_MM")
+    logger.debug("GEMS_KUNLUNXIN INT_MM")
     return _int_mm_impl(self, mat2)
 
 
 def int_mm_out(self, mat2, *, out):
-    logger.debug("GEMS INT_MM_OUT")
+    logger.debug("GEMS_KUNLUNXIN INT_MM_OUT")
     return _int_mm_impl(self, mat2, out=out)
 
 
