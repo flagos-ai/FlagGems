@@ -15,6 +15,8 @@
 import random
 import time
 
+import contextlib
+
 import pytest
 import torch
 
@@ -40,9 +42,13 @@ def test_resolve_conj(shape, dtype):
     assert not z.is_conj()
 
 
-@pytest.fixture
+@contextlib.contextmanager
 def registered_conj():
-    """``aten::conj``, ``aten::_conj`` and ``aten::resolve_conj`` answered by FlagGems."""
+    """``aten::conj``, ``aten::_conj`` and ``aten::resolve_conj`` answered by FlagGems.
+
+    A view with a conjugate bit has to be made before entering: the registered
+    ``_conj`` materialises, so it would not leave the bit set (#12721).
+    """
     library = torch.library.Library("aten", "IMPL")
     previous = flag_gems.current_work_registrar
     try:
@@ -63,14 +69,15 @@ def _complex(shape):
 @utils._SKIP_COMPLEX
 @pytest.mark.parametrize("shape", utils.SPECIAL_SHAPES)
 @pytest.mark.parametrize("dtype", [torch.cfloat])
-def test_resolve_conj_registered_of_a_conjugate_view(registered_conj, shape, dtype):
+def test_resolve_conj_registered_of_a_conjugate_view(shape, dtype):
     """Through the registration, resolve_conj of a conjugate view stops recursing (#12721)."""
     inp = _complex(shape)
     view = torch._conj(inp)
     assert view.is_conj()
     ref = utils.to_reference(inp).conj()
 
-    res = view.resolve_conj()
+    with registered_conj():
+        res = view.resolve_conj()
 
     assert not res.is_conj()
     utils.gems_assert_close(res, ref, dtype)
@@ -80,14 +87,15 @@ def test_resolve_conj_registered_of_a_conjugate_view(registered_conj, shape, dty
 @utils._SKIP_COMPLEX
 @pytest.mark.parametrize("shape", utils.SPECIAL_SHAPES)
 @pytest.mark.parametrize("dtype", [torch.cfloat])
-def test_conj_registered_of_a_conjugate_view(registered_conj, shape, dtype):
+def test_conj_registered_of_a_conjugate_view(shape, dtype):
     """conj of a conjugate view gives the values of the tensor itself, bit or not."""
     inp = _complex(shape)
     view = torch._conj(inp)
     assert view.is_conj()
     ref = utils.to_reference(inp)
 
-    res = view.conj()
+    with registered_conj():
+        res = view.conj()
 
     assert not res.is_conj()
     utils.gems_assert_close(res, ref, dtype)
