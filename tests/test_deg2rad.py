@@ -270,6 +270,7 @@ def test_deg2rad_byte(shape, dtype):
 
 
 @pytest.mark.deg2rad
+@utils._SKIP_FP64
 @pytest.mark.parametrize("shape", [(), (2, 3)])
 @pytest.mark.parametrize("variant", ["functional", "inplace", "out"])
 def test_deg2rad_fp64_scale(shape, variant):
