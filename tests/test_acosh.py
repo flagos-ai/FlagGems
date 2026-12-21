@@ -134,6 +134,32 @@ def _make_int_input(dtype, shape, low, high):
     return inp
 
 
+def ref_acosh(x):
+    # Kunlunxin eager acosh computes the naive log(x + sqrt(x*x - 1)) form,
+    # which overflows to inf for x near the fp32/bf16 max and returns +/-inf
+    # instead of NaN for large negative x (the same defects the _kunlunxin
+    # kernel avoids with the factored identity).  Compute the reference on CPU
+    # there.  Other backends keep the on-device reference.
+    if flag_gems.vendor_name != "kunlunxin":
+        return torch.acosh(x)
+    x_cpu = x.cpu() if isinstance(x, torch.Tensor) else x
+    ref = torch.acosh(x_cpu)
+    if not utils.TO_CPU and isinstance(x, torch.Tensor):
+        ref = ref.to(x.device)
+    return ref
+
+
+def ref_acosh_(x):
+    # Same device-reference defect as ref_acosh, for the in-place overload.
+    if flag_gems.vendor_name != "kunlunxin":
+        return torch.acosh_(x)
+    x_cpu = x.cpu() if isinstance(x, torch.Tensor) else x
+    ref = torch.acosh_(x_cpu)
+    if not utils.TO_CPU and isinstance(x, torch.Tensor):
+        ref = ref.to(x.device)
+    return ref
+
+
 @pytest.mark.acosh
 @pytest.mark.parametrize("shape", ACOSH_SHAPES)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES + FP8_DTYPES)
@@ -156,7 +182,7 @@ def test_acosh(shape, dtype, value_range):
     else:
         ref_inp = utils.to_reference(inp)
 
-        ref_out = torch.acosh(ref_inp)
+        ref_out = ref_acosh(ref_inp)
         res_out = flag_gems.acosh(inp)
 
         # Three of the five ranges sit outside acosh's domain [1, inf), so the
@@ -180,7 +206,7 @@ def test_acosh_int_promote(shape, dtype, value_range):
     inp = _make_int_input(dtype, shape, low, high)
     ref_inp = utils.to_reference(inp)
 
-    ref_out = torch.acosh(ref_inp)
+    ref_out = ref_acosh(ref_inp)
     res_out = flag_gems.acosh(inp)
 
     assert res_out.dtype == torch.float32
@@ -196,7 +222,7 @@ def test_acosh_(shape, dtype, value_range):
     inp = _make_float_input(dtype, shape, low, high)
     ref_inp = utils.to_reference(inp.clone())
 
-    ref_out = torch.acosh_(ref_inp)
+    ref_out = ref_acosh_(ref_inp)
     res_out = flag_gems.acosh_(inp)
 
     # Out-of-domain inputs yield NaN on both sides; equal_nan=True.
@@ -401,6 +427,211 @@ def test_acosh_backward_fused_kernel_count(dtype):
     ).requires_grad_()
     out = flag_gems.acosh(inp)
     grad = torch.randn_like(inp)
+
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        torch.autograd.grad(out, inp, grad)
+        flag_gems.runtime.torch_device_fn.synchronize()
+
+    launches = [
+        (event.key, event.count)
+        for event in prof.key_averages()
+        if event.device_time_total > 0
+    ]
+    backward = [(name, count) for name, count in launches if "acosh_backward" in name]
+    assert len(backward) == 1 and backward[0][1] == 1, launches
+
+
+@pytest.mark.acosh_backward_
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_acosh_backward_(shape, dtype):
+    inp = torch.rand(shape, dtype=dtype, device=flag_gems.device) + 1.1
+    grad = torch.randn_like(inp)
+    ref_inp = utils.to_reference(inp.detach().clone()).requires_grad_()
+    ref_grad_output = utils.to_reference(grad)
+    actual = inp.detach().clone().requires_grad_()
+    target = actual.clone()
+    target_ptr = target.data_ptr()
+
+    # Native acosh_ explicitly has no derivative, so the mathematically
+    # equivalent out-of-place acosh supplies the reference gradient.
+    ref_out = torch.acosh(ref_inp)
+    gems_out = flag_gems.acosh_(target)
+    assert gems_out.data_ptr() == target_ptr
+    ref_grad = torch.autograd.grad(ref_out, ref_inp, ref_grad_output)[0]
+    gems_grad = torch.autograd.grad(gems_out, actual, grad)[0]
+
+    utils.gems_assert_close(gems_grad, ref_grad, dtype)
+
+
+@pytest.mark.acosh_backward_
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.acosh_ is not flag_gems.ops.acosh_,
+    reason="requires the generic in-place acosh autograd wrapper",
+)
+def test_acosh_inplace_backward_registered_dispatch(dtype):
+    inp = (
+        torch.rand((64, 64), dtype=dtype, device=flag_gems.device) + 1.1
+    ).requires_grad_()
+    grad = torch.randn_like(inp)
+    ref_inp = utils.to_reference(inp.detach().clone()).requires_grad_()
+    ref_grad_output = utils.to_reference(grad)
+    ref_grad = torch.autograd.grad(torch.acosh(ref_inp), ref_inp, ref_grad_output)[0]
+
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = getattr(flag_gems, "current_work_registrar", None)
+    try:
+        flag_gems.only_enable(lib=lib, include=["acosh_"])
+        target = inp.clone()
+        res_out = target.acosh_()
+        assert "AcoshInplaceFunction" in type(res_out.grad_fn).__name__
+        res_grad = torch.autograd.grad(res_out, inp, grad)[0]
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
+
+    utils.gems_assert_close(res_grad, ref_grad, dtype)
+
+
+@pytest.mark.acosh_backward_
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_acosh_inplace_backward_special_values(dtype):
+    inp = torch.tensor(
+        [1.0, 1.1, 1.5, 2.0, float("inf")],
+        dtype=dtype,
+        device=flag_gems.device,
+    )
+    grad = torch.tensor([1.0, -2.0, 0.5, -0.25, 1.0], dtype=dtype, device=inp.device)
+    ref_inp = utils.to_reference(inp.detach().clone()).requires_grad_()
+    ref_grad_output = utils.to_reference(grad)
+    actual = inp.detach().clone().requires_grad_()
+
+    ref_grad = torch.autograd.grad(torch.acosh(ref_inp), ref_inp, ref_grad_output)[0]
+    gems_grad = torch.autograd.grad(flag_gems.acosh_(actual.clone()), actual, grad)[0]
+
+    utils.gems_assert_close(gems_grad, ref_grad, dtype)
+
+
+@pytest.mark.acosh_backward_
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_acosh_inplace_backward_noncontiguous(dtype):
+    leaf = (
+        torch.rand((32, 64), dtype=dtype, device=flag_gems.device) + 1.1
+    ).requires_grad_()
+    base = leaf.clone()
+    target = base.transpose(0, 1)
+    assert not target.is_contiguous()
+    grad = torch.randn_like(target)
+    ref_inp = utils.to_reference(target.detach().clone()).requires_grad_()
+    ref_grad_output = utils.to_reference(grad)
+
+    ref_grad = torch.autograd.grad(torch.acosh(ref_inp), ref_inp, ref_grad_output)[0]
+    gems_grad = torch.autograd.grad(flag_gems.acosh_(target), leaf, grad)[0].transpose(
+        0, 1
+    )
+
+    utils.gems_assert_close(gems_grad, ref_grad, dtype)
+
+
+@pytest.mark.acosh_backward_
+@pytest.mark.parametrize("view", [False, True])
+def test_acosh_inplace_rejects_leaf_without_writing(view):
+    leaf = torch.full((4, 4), 2.0, device=flag_gems.device, requires_grad=True)
+    target = leaf.t() if view else leaf
+    before = utils.to_reference(leaf.detach().clone())
+    version = leaf._version
+
+    with pytest.raises(RuntimeError, match="view of a leaf" if view else "leaf"):
+        flag_gems.acosh_(target)
+
+    utils.gems_assert_equal(leaf, before)
+    assert leaf._version == version
+
+
+@pytest.mark.acosh_backward_
+@pytest.mark.parametrize("requires_grad", [False, True])
+def test_acosh_inplace_rejects_expanded_write(requires_grad):
+    leaf = torch.full((4, 1), 2.0, device=flag_gems.device, requires_grad=requires_grad)
+    base = leaf.clone()
+    target = base.expand(4, 4)
+    before = utils.to_reference(base.detach().clone())
+    version = base._version
+
+    with pytest.raises(RuntimeError, match="single memory location"):
+        flag_gems.acosh_(target)
+
+    utils.gems_assert_equal(base, before)
+    assert base._version == version
+
+
+@pytest.mark.acosh_backward_
+def test_acosh_inplace_version():
+    x = (torch.rand((32, 64), device=flag_gems.device) + 1.1).requires_grad_()
+    saved = (x * x).sum()
+
+    with torch.no_grad():
+        old_version = x._version
+        flag_gems.acosh_(x)
+
+    assert x._version > old_version
+    with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+        saved.backward()
+
+
+@pytest.mark.acosh_backward_
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_acosh_inplace_backward_empty(dtype):
+    inp = torch.empty((0,), dtype=dtype, device=flag_gems.device, requires_grad=True)
+    out = flag_gems.acosh_(inp.clone())
+    grad = torch.empty_like(out)
+
+    res_grad = torch.autograd.grad(out, inp, grad)[0]
+
+    assert res_grad.shape == inp.shape
+    assert res_grad.dtype == dtype
+
+
+@pytest.mark.acosh_backward_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia",
+    reason="ProfilerActivity.CUDA is only available on NVIDIA hardware",
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_acosh_inplace_fused_forward_kernel_count(dtype):
+    from torch.profiler import ProfilerActivity, profile
+
+    inp = (
+        torch.rand((4096,), dtype=dtype, device=flag_gems.device) + 1.1
+    ).requires_grad_()
+    target = inp.clone()
+
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        flag_gems.acosh_(target)
+        flag_gems.runtime.torch_device_fn.synchronize()
+
+    launches = [
+        (event.key, event.count)
+        for event in prof.key_averages()
+        if event.device_time_total > 0
+    ]
+    assert sum(count for _, count in launches) == 1, launches
+
+
+@pytest.mark.acosh_backward_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia",
+    reason="ProfilerActivity.CUDA is only available on NVIDIA hardware",
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+def test_acosh_inplace_backward_fused_kernel_count(dtype):
+    from torch.profiler import ProfilerActivity, profile
+
+    inp = (
+        torch.rand((4096,), dtype=dtype, device=flag_gems.device) + 1.1
+    ).requires_grad_()
+    out = flag_gems.acosh_(inp.clone())
+    grad = torch.randn_like(out)
 
     with profile(activities=[ProfilerActivity.CUDA]) as prof:
         torch.autograd.grad(out, inp, grad)

@@ -13,18 +13,11 @@
 # limitations under the License.
 
 import logging
+import weakref
 
 import torch
 import triton
 import triton.language as tl
-
-try:
-    from triton.tools.tensor_descriptor import TensorDescriptor
-
-    _HAS_TMA = True
-except Exception:  # pragma: no cover
-    TensorDescriptor = None
-    _HAS_TMA = False
 
 from flag_gems.runtime import torch_device_fn
 
@@ -47,63 +40,66 @@ logger = logging.getLogger(__name__)
 # module reproduces both with grouped-GEMM kernels.  The kernels accumulate
 # in float32 and cast to the input dtype (bf16 only, like the forward op).
 
+_GRID = 48
+
+# Memoize the offs-tail check so repeated calls avoid a device-to-host sync.
+_OFFS_TAIL_CHECK = (None, -1, -1)
+
+
+def _pow2_ceil(value):
+    return 1 << max(0, int(value) - 1).bit_length()
+
+
+def _check_offs_tail(offs, M):
+    global _OFFS_TAIL_CHECK
+    cached_ref, cached_version, cached_m = _OFFS_TAIL_CHECK
+    if cached_ref is not None:
+        cached = cached_ref()
+        if cached is offs and cached_version == offs._version and cached_m == M:
+            return
+    if offs.numel() > 0:
+        tail = int(offs[-1])
+        if tail != M:
+            raise ValueError(
+                f"grouped_mm_backward offs[-1] ({tail}) must equal "
+                f"the number of rows in mat1 ({M})"
+            )
+    _OFFS_TAIL_CHECK = (weakref.ref(offs), offs._version, M)
+
 
 @triton.jit
-def _dmat1_tma_kernel(
-    go_desc,
-    m2_desc,
-    d1_ptr,
+def _dmat1_prep_kernel(
     offs_ptr,
-    M,
-    N,
-    K,
+    tbl_ptr,
     G,
-    stride_om,
-    stride_ok,
+    maxT,
+    K,
     BM: tl.constexpr,
     BK: tl.constexpr,
-    BN: tl.constexpr,
     BG: tl.constexpr,
-    EVEN_K: tl.constexpr,
 ):
-    # C[rows, k] = sum_n grad_out[rows, n] * mat2[gid, k, n]   (TMA load variant)
-    # Descriptor load coordinates are runtime values; TMA zero-fills
-    # out-of-tensor rows, and rows of the next group fetched by the last tile
-    # of a shorter group are discarded by the masked store.
-    pid = tl.program_id(0)
-    pid_k = tl.program_id(1)
-
+    g = tl.program_id(0)
     gidx = tl.arange(0, BG)
     ends = tl.load(offs_ptr + gidx, mask=gidx < G, other=0)
     starts = tl.load(offs_ptr + gidx - 1, mask=(gidx < G) & (gidx > 0), other=0)
     tpg = (ends - starts + BM - 1) // BM
-    tcum = tl.cumsum(tpg, axis=0)
-    total = tl.sum(tpg, axis=0)
-    if pid >= total:
-        return
-    gid = tl.sum((tcum <= pid).to(tl.int32), axis=0)
-    is_g = gidx == gid
-    start = tl.sum(tl.where(is_g, starts, 0), axis=0)
-    end = tl.sum(tl.where(is_g, ends, 0), axis=0)
-    tloc = pid - tl.sum(tl.where(is_g, tcum - tpg, 0), axis=0)
-
-    row0 = start + tloc * BM
-    offs_m = row0 + tl.arange(0, BM)
-    offs_k = pid_k * BK + tl.arange(0, BK)
-    m_mask = offs_m < end
-
-    acc = tl.zeros((BM, BK), dtype=tl.float32)
-    for n0 in range(0, N, BN):
-        a = go_desc.load([row0, n0])  # (BM, BN) grad_output tile
-        b = m2_desc.load([gid * K + pid_k * BK, n0])  # (BK, BN) mat2[gid] k/n tile
-        acc = tl.dot(a, tl.trans(b), acc)
-
-    c = acc.to(d1_ptr.dtype.element_ty)
-    c_ptrs = d1_ptr + offs_m[:, None] * stride_om + offs_k[None, :] * stride_ok
-    if EVEN_K:
-        tl.store(c_ptrs, c, mask=m_mask[:, None])
-    else:
-        tl.store(c_ptrs, c, mask=m_mask[:, None] & (offs_k[None, :] < K))
+    k_tiles = tl.cdiv(K, BK)
+    tpgk = tpg * k_tiles
+    base = tl.sum(tl.where(gidx < g, tpgk, 0), axis=0)
+    start = tl.load(offs_ptr + g - 1, mask=g > 0, other=0)
+    end = tl.load(offs_ptr + g)
+    gt = ((end - start + BM - 1) // BM) * k_tiles
+    for off in range(0, gt, 64):
+        rel = off + tl.arange(0, 64)
+        m = rel < gt
+        mt = rel // k_tiles
+        kt = rel - mt * k_tiles
+        row0 = start + mt * BM
+        idx = base + rel + 1
+        tl.store(tbl_ptr + idx, g + 0 * rel, mask=m)
+        tl.store(tbl_ptr + maxT + idx, kt, mask=m)
+        tl.store(tbl_ptr + 2 * maxT + idx, row0, mask=m)
+        tl.store(tbl_ptr + 3 * maxT + idx, end + 0 * rel, mask=m)
 
 
 @triton.jit
@@ -112,13 +108,15 @@ def _dmat1_kernel(
     m2_ptr,
     d1_ptr,
     offs_ptr,
+    tbl_ptr,
     M,
     N,
     K,
     G,
+    maxT,
     stride_gm,
     stride_gn,
-    stride_g,
+    stride_gk,
     stride_mk,
     stride_mn,
     stride_om,
@@ -129,69 +127,74 @@ def _dmat1_kernel(
     BG: tl.constexpr,
     EVEN_K: tl.constexpr,
     EVEN_N: tl.constexpr,
+    SPREAD: tl.constexpr,
 ):
-    # C[rows, k] = sum_n grad_out[rows, n] * mat2[gid, k, n]
-    pid = tl.program_id(0)
-    pid_k = tl.program_id(1)
-
-    # flat tile -> (group, local tile) resolution, entirely on-device
     gidx = tl.arange(0, BG)
     ends = tl.load(offs_ptr + gidx, mask=gidx < G, other=0)
     starts = tl.load(offs_ptr + gidx - 1, mask=(gidx < G) & (gidx > 0), other=0)
-    tpg = (ends - starts + BM - 1) // BM  # tiles per group
-    tcum = tl.cumsum(tpg, axis=0)  # inclusive cumsum
-    total = tl.sum(tpg, axis=0)
-    if pid >= total:
-        return
-    gid = tl.sum((tcum <= pid).to(tl.int32), axis=0)
-    is_g = gidx == gid
-    start = tl.sum(tl.where(is_g, starts, 0), axis=0)
-    end = tl.sum(tl.where(is_g, ends, 0), axis=0)
-    tloc = pid - tl.sum(tl.where(is_g, tcum - tpg, 0), axis=0)
-
-    offs_m = start + tloc * BM + tl.arange(0, BM)
-    m_mask = offs_m < end
-    offs_k = pid_k * BK + tl.arange(0, BK)
-    offs_n = tl.arange(0, BN)
-
-    a_ptrs = go_ptr + offs_m[:, None] * stride_gm + offs_n[None, :] * stride_gn
-    b_ptrs = (
-        m2_ptr
-        + gid * stride_g
-        + offs_n[:, None] * stride_mn
-        + offs_k[None, :] * stride_mk
-    )
-
-    acc = tl.zeros((BM, BK), dtype=tl.float32)
-    for n0 in range(0, N, BN):
-        if EVEN_N:
-            a = tl.load(a_ptrs, mask=m_mask[:, None], other=0.0)
-        else:
-            a = tl.load(
-                a_ptrs, mask=m_mask[:, None] & (offs_n[None, :] < N - n0), other=0.0
-            )
-        if EVEN_N and EVEN_K:
-            b = tl.load(b_ptrs)
-        elif EVEN_N:
-            b = tl.load(b_ptrs, mask=(offs_k[None, :] < K), other=0.0)
-        elif EVEN_K:
-            b = tl.load(b_ptrs, mask=(offs_n[:, None] < N - n0), other=0.0)
-        else:
-            b = tl.load(
-                b_ptrs,
-                mask=(offs_n[:, None] < N - n0) & (offs_k[None, :] < K),
-                other=0.0,
-            )
-        acc = tl.dot(a, b, acc)
-        a_ptrs += BN * stride_gn
-        b_ptrs += BN * stride_mn
-
-    c = acc.to(d1_ptr.dtype.element_ty)
-    c_ptrs = d1_ptr + offs_m[:, None] * stride_om + offs_k[None, :] * stride_ok
-    if EVEN_K:
-        tl.store(c_ptrs, c, mask=m_mask[:, None])
+    tpg = (ends - starts + BM - 1) // BM
+    k_tiles = tl.cdiv(K, BK)
+    if SPREAD:
+        total = G * tl.max(tpg, axis=0) * k_tiles
     else:
-        tl.store(c_ptrs, c, mask=m_mask[:, None] & (offs_k[None, :] < K))
+        total = tl.sum(tpg, axis=0) * k_tiles
+    pid = tl.program_id(0)
+    nprog = tl.num_programs(0)
+    for tile in tl.range(pid, total, nprog):
+        if SPREAD:
+            rest = tile // G
+            mt = rest // k_tiles
+            kt = rest - mt * k_tiles
+            gid = (tile % G + mt + kt) % G
+            row0 = tl.load(offs_ptr + gid - 1, mask=gid > 0, other=0) + mt * BM
+            end = tl.load(offs_ptr + gid)
+        else:
+            idx = tile + 1
+            gid = tl.load(tbl_ptr + idx)
+            kt = tl.load(tbl_ptr + maxT + idx)
+            row0 = tl.load(tbl_ptr + 2 * maxT + idx)
+            end = tl.load(tbl_ptr + 3 * maxT + idx)
+        k0 = kt * BK
+        a_bp = tl.make_block_ptr(
+            base=go_ptr,
+            shape=(end, N),
+            strides=(stride_gm, stride_gn),
+            offsets=(row0, 0),
+            block_shape=(BM, BN),
+            order=(1, 0),
+        )
+        b_bp = tl.make_block_ptr(
+            base=m2_ptr + gid * stride_gk,
+            shape=(N, K),
+            strides=(stride_mn, stride_mk),
+            offsets=(0, k0),
+            block_shape=(BN, BK),
+            order=(0, 1),
+        )
+        acc = tl.zeros((BM, BK), dtype=tl.float32)
+        if EVEN_K and EVEN_N:
+            for _ in range(0, tl.cdiv(N, BN)):
+                a = tl.load(a_bp, boundary_check=(0,), padding_option="zero")
+                b = tl.load(b_bp)
+                acc += tl.dot(a, b, out_dtype=tl.float32, allow_tf32=False)
+                a_bp = tl.advance(a_bp, (0, BN))
+                b_bp = tl.advance(b_bp, (BN, 0))
+        else:
+            for _ in range(0, tl.cdiv(N, BN)):
+                a = tl.load(a_bp, boundary_check=(0, 1), padding_option="zero")
+                b = tl.load(b_bp, boundary_check=(0, 1), padding_option="zero")
+                acc += tl.dot(a, b, out_dtype=tl.float32, allow_tf32=False)
+                a_bp = tl.advance(a_bp, (0, BN))
+                b_bp = tl.advance(b_bp, (BN, 0))
+        c = acc.to(d1_ptr.dtype.element_ty)
+        offs_m = row0 + tl.arange(0, BM)
+        offs_k = k0 + tl.arange(0, BK)
+        c_ptrs = d1_ptr + offs_m[:, None] * stride_om + offs_k[None, :] * stride_ok
+        m_mask = offs_m < end
+        if EVEN_K:
+            tl.store(c_ptrs, c, mask=m_mask[:, None])
+        else:
+            tl.store(c_ptrs, c, mask=m_mask[:, None] & (offs_k[None, :] < K))
 
 
 @triton.jit
@@ -217,53 +220,64 @@ def _dmat2_kernel(
     EVEN_K: tl.constexpr,
     EVEN_N: tl.constexpr,
 ):
-    # C[gid, k, n] = sum_r mat1[start+r, k] * grad_out[start+r, n],
-    #                r in [0, end - start)
-    pid_k = tl.program_id(0)
-    pid_n = tl.program_id(1)
-    gid = tl.program_id(2)
-
-    start = tl.load(offs_ptr + gid - 1, mask=gid > 0, other=0)
-    end = tl.load(offs_ptr + gid)
-    rows_total = end - start
-
-    offs_k = pid_k * BK + tl.arange(0, BK)
-    offs_n = pid_n * BN + tl.arange(0, BN)
-    offs_r = tl.arange(0, BM)
-
-    a_ptrs = (
-        m1_ptr + offs_k[:, None] * stride_m1k + (start + offs_r)[None, :] * stride_m1m
-    )
-    b_ptrs = (
-        go_ptr + (start + offs_r)[:, None] * stride_gm + offs_n[None, :] * stride_gn
-    )
-
-    acc = tl.zeros((BK, BN), dtype=tl.float32)
-    for r0 in range(0, rows_total, BM):
-        r_mask = offs_r < rows_total - r0
-        if EVEN_K:
-            a = tl.load(a_ptrs, mask=r_mask[None, :], other=0.0)
+    pid = tl.program_id(0)
+    k_tiles = tl.cdiv(K, BK)
+    n_tiles = tl.cdiv(N, BN)
+    tiles_per_g = k_tiles * n_tiles
+    total = G * tiles_per_g
+    for tile in tl.range(pid, total, tl.num_programs(0)):
+        gid = tile // tiles_per_g
+        rem = tile - gid * tiles_per_g
+        kt = rem // n_tiles
+        nt = rem - kt * n_tiles
+        start = tl.load(offs_ptr + gid - 1, mask=gid > 0, other=0)
+        end = tl.load(offs_ptr + gid)
+        k0 = kt * BK
+        n0 = nt * BN
+        a_bp = tl.make_block_ptr(
+            base=m1_ptr,
+            shape=(K, end),
+            strides=(stride_m1k, stride_m1m),
+            offsets=(k0, start),
+            block_shape=(BK, BM),
+            order=(0, 1),
+        )
+        b_bp = tl.make_block_ptr(
+            base=go_ptr,
+            shape=(end, N),
+            strides=(stride_gm, stride_gn),
+            offsets=(start, n0),
+            block_shape=(BM, BN),
+            order=(1, 0),
+        )
+        acc = tl.zeros((BK, BN), dtype=tl.float32)
+        if EVEN_K and EVEN_N:
+            for _ in range(0, tl.cdiv(end - start, BM)):
+                a = tl.load(a_bp, boundary_check=(1,), padding_option="zero")
+                b = tl.load(b_bp, boundary_check=(0,), padding_option="zero")
+                acc += tl.dot(a, b, out_dtype=tl.float32, allow_tf32=False)
+                a_bp = tl.advance(a_bp, (0, BM))
+                b_bp = tl.advance(b_bp, (BM, 0))
         else:
-            a = tl.load(a_ptrs, mask=r_mask[None, :] & (offs_k[:, None] < K), other=0.0)
-        if EVEN_N:
-            b = tl.load(b_ptrs, mask=r_mask[:, None], other=0.0)
+            for _ in range(0, tl.cdiv(end - start, BM)):
+                a = tl.load(a_bp, boundary_check=(0, 1), padding_option="zero")
+                b = tl.load(b_bp, boundary_check=(0, 1), padding_option="zero")
+                acc += tl.dot(a, b, out_dtype=tl.float32, allow_tf32=False)
+                a_bp = tl.advance(a_bp, (0, BM))
+                b_bp = tl.advance(b_bp, (BM, 0))
+        c = acc.to(d2_ptr.dtype.element_ty)
+        offs_k = k0 + tl.arange(0, BK)
+        offs_n = n0 + tl.arange(0, BN)
+        c_ptrs = (
+            d2_ptr
+            + gid * stride_og
+            + offs_k[:, None] * stride_ok
+            + offs_n[None, :] * stride_on
+        )
+        if EVEN_K and EVEN_N:
+            tl.store(c_ptrs, c)
         else:
-            b = tl.load(b_ptrs, mask=r_mask[:, None] & (offs_n[None, :] < N), other=0.0)
-        acc = tl.dot(a, b, acc)
-        a_ptrs += BM * stride_m1m
-        b_ptrs += BM * stride_gm
-
-    c = acc.to(d2_ptr.dtype.element_ty)
-    c_ptrs = (
-        d2_ptr
-        + gid * stride_og
-        + offs_k[:, None] * stride_ok
-        + offs_n[None, :] * stride_on
-    )
-    if EVEN_K and EVEN_N:
-        tl.store(c_ptrs, c)
-    else:
-        tl.store(c_ptrs, c, mask=(offs_k[:, None] < K) & (offs_n[None, :] < N))
+            tl.store(c_ptrs, c, mask=(offs_k[:, None] < K) & (offs_n[None, :] < N))
 
 
 def grouped_mm_backward(grad_output, mat1, mat2, offs=None):
@@ -310,11 +324,8 @@ def grouped_mm_backward(grad_output, mat1, mat2, offs=None):
             f"grouped_mm_backward offs length ({offs.numel()}) must equal "
             f"the number of groups in mat2 ({G})"
         )
-    if offs.numel() > 0 and int(offs[-1]) != M:
-        raise ValueError(
-            f"grouped_mm_backward offs[-1] ({int(offs[-1])}) must equal "
-            f"the number of rows in mat1 ({M})"
-        )
+    if offs.numel() > 0:
+        _check_offs_tail(offs, M)
 
     grad_output = grad_output.contiguous()
     mat1 = mat1.contiguous()
@@ -325,121 +336,96 @@ def grouped_mm_backward(grad_output, mat1, mat2, offs=None):
     grad_mat2 = torch.empty_like(mat2)
     BG = triton.next_power_of_2(max(G, 1))
 
-    # Config selection from shape scalars only (measured on H20-3e):
-    # - large output (M*K big): TMA descriptor loads when tensors are
-    #   contiguous and 16B-aligned (hardware zero-fill covers N/K/M edges;
-    #   masked stores preserve group boundaries); otherwise the 128x128x64 s5
-    #   fallback
-    # - medium output: small tiles with 4 warps give the best occupancy
-    # - small output: keep the conservative 128x128x64 config
     with torch_device_fn.device(grad_output.device):
-        use_tma_d1 = (
-            _HAS_TMA
-            and M * K > 3_000_000
-            and grad_output.stride(1) == 1
-            and grad_output.stride(0) == N
-            and N % 8 == 0
-            and mat2.stride(2) == 1
-            and mat2.stride(1) == N
-            and mat2.stride(0) == K * N
-            and grad_output.data_ptr() % 16 == 0
-            and mat2.data_ptr() % 16 == 0
-            and grad_mat1.data_ptr() % 16 == 0
-        )
-        if use_tma_d1:
-            go_desc = TensorDescriptor.from_tensor(grad_output, [128, 64])
-            m2_desc = TensorDescriptor.from_tensor(mat2.view(G * K, N), [128, 64])
-            grid1 = (triton.cdiv(M, 128) + G, triton.cdiv(K, 128))
-            _dmat1_tma_kernel[grid1](
-                go_desc,
-                m2_desc,
-                grad_mat1,
-                offs,
-                M,
-                N,
-                K,
-                G,
-                grad_mat1.stride(0),
-                grad_mat1.stride(1),
-                BM=128,
-                BK=128,
-                BN=64,
-                BG=BG,
-                EVEN_K=(K % 128 == 0),
-                num_warps=8,
-                num_stages=3,
-            )
-        else:
-            if M * K > 16_000_000:
-                bm1, bk1, bn1, w1, s1 = 128, 128, 64, 8, 5
-            elif M * K > 3_000_000:
-                bm1, bk1, bn1, w1, s1 = 64, 128, 64, 4, 4
+        if G > 0:
+            bk1 = 512 if K >= 512 else max(16, _pow2_ceil(K))
+            bn1 = 512 if bk1 <= 128 else 256
+            bm1 = 64
+            k_tiles1 = triton.cdiv(K, bk1)
+            spread = M <= G * bm1 and K % bk1 == 0 and N % bn1 == 0
+            if spread:
+                max_tiles1 = 0
+                table = offs
+                grid1 = (min(_GRID, G * triton.cdiv(M, bm1) * k_tiles1),)
             else:
-                bm1, bk1, bn1, w1, s1 = 128, 128, 64, 8, 3
-            # grad_mat1: C tiles (BM rows x BK k-cols), contraction over n in
-            # blocks of BN
-            grid1 = (triton.cdiv(M, bm1) + G, triton.cdiv(K, bk1))
-            _dmat1_kernel[grid1](
-                grad_output,
-                mat2,
-                grad_mat1,
-                offs,
-                M,
-                N,
-                K,
-                G,
-                grad_output.stride(0),
-                grad_output.stride(1),
-                mat2.stride(0),
-                mat2.stride(1),
-                mat2.stride(2),
-                grad_mat1.stride(0),
-                grad_mat1.stride(1),
-                BM=bm1,
-                BK=bk1,
-                BN=bn1,
-                BG=BG,
-                EVEN_K=(K % bk1 == 0),
-                EVEN_N=(N % bn1 == 0),
-                num_warps=w1,
-                num_stages=s1,
-            )
-
-        # Config selection for grad_mat2: large per-group output (K*N*G big)
-        # favors many small output tiles (64x128) with 32-row contraction
-        # chunks for higher occupancy; otherwise small tiles with 4 warps win.
-        if K * N * G > 32_000_000:
-            bk2, bn2, bm2, w2, s2 = 64, 128, 32, 4, 4
-        else:
-            bk2, bn2, bm2, w2, s2 = 64, 128, 64, 4, 4
-
-        # grad_mat2: C tiles (BK k-rows x BN n-cols), contraction over group
-        # rows in blocks of BM
-        grid2 = (triton.cdiv(K, bk2), triton.cdiv(N, bn2), G)
-        _dmat2_kernel[grid2](
-            mat1,
-            grad_output,
-            grad_mat2,
-            offs,
-            M,
-            N,
-            K,
-            G,
-            mat1.stride(0),
-            mat1.stride(1),
-            grad_output.stride(0),
-            grad_output.stride(1),
-            grad_mat2.stride(0),
-            grad_mat2.stride(1),
-            grad_mat2.stride(2),
-            BK=bk2,
-            BN=bn2,
-            BM=bm2,
-            EVEN_K=(K % bk2 == 0),
-            EVEN_N=(N % bn2 == 0),
-            num_warps=w2,
-            num_stages=s2,
-        )
+                max_tiles1 = (triton.cdiv(M, bm1) + G) * k_tiles1
+                grid1 = (min(_GRID, max_tiles1),)
+            if grid1[0] > 0:
+                if not spread:
+                    table = torch.empty(
+                        1 + 4 * max_tiles1,
+                        dtype=torch.int32,
+                        device=grad_output.device,
+                    )
+                    _dmat1_prep_kernel[(G,)](
+                        offs,
+                        table,
+                        G,
+                        max_tiles1,
+                        K,
+                        BM=bm1,
+                        BK=bk1,
+                        BG=BG,
+                        num_warps=1,
+                    )
+                _dmat1_kernel[grid1](
+                    grad_output,
+                    mat2,
+                    grad_mat1,
+                    offs,
+                    table,
+                    M,
+                    N,
+                    K,
+                    G,
+                    max_tiles1,
+                    grad_output.stride(0),
+                    grad_output.stride(1),
+                    mat2.stride(0),
+                    mat2.stride(1),
+                    mat2.stride(2),
+                    grad_mat1.stride(0),
+                    grad_mat1.stride(1),
+                    BM=bm1,
+                    BK=bk1,
+                    BN=bn1,
+                    BG=BG,
+                    EVEN_K=(K % bk1 == 0),
+                    EVEN_N=(N % bn1 == 0),
+                    SPREAD=spread,
+                    num_warps=4,
+                    num_stages=2,
+                )
+            avg_rows = M // G
+            bm2 = 64 if avg_rows <= 64 else 128
+            bk2 = 128 if K >= 128 else max(16, _pow2_ceil(K))
+            bn2 = 256
+            grid2 = (min(_GRID, G * triton.cdiv(K, bk2) * triton.cdiv(N, bn2)),)
+            if grid2[0] > 0:
+                _dmat2_kernel[grid2](
+                    mat1,
+                    grad_output,
+                    grad_mat2,
+                    offs,
+                    M,
+                    N,
+                    K,
+                    G,
+                    mat1.stride(0),
+                    mat1.stride(1),
+                    grad_output.stride(0),
+                    grad_output.stride(1),
+                    grad_mat2.stride(0),
+                    grad_mat2.stride(1),
+                    grad_mat2.stride(2),
+                    BK=bk2,
+                    BN=bn2,
+                    BM=bm2,
+                    EVEN_K=(K % bk2 == 0),
+                    EVEN_N=(N % bn2 == 0),
+                    num_warps=2,
+                    num_stages=3,
+                )
     return grad_mat1, grad_mat2
 
 
