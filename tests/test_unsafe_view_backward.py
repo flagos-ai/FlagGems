@@ -231,7 +231,11 @@ def close(a, b, dtype):
 def test_rank9_and_scalar_view(dtype):
     shape = (2, 1, 2, 1, 2, 1, 2, 1, 2)
     g = torch.randn(4, 8, 2, device=flag_gems.device, dtype=dtype)[..., 1]
-    close(flag_gems.unsafe_view_backward(g, shape), g.reshape(shape), dtype)
+    # Ascend cannot copy a strided rank-nine tensor. Reshape the reference
+    # after transfer and keep the actual rank-nine kernel and shape check.
+    actual = flag_gems.unsafe_view_backward(g, shape)
+    assert actual.shape == shape
+    close(actual.view(-1), g.cpu().reshape(-1), dtype)
     scalar = torch.tensor(3.0, device=g.device, dtype=dtype)
     close(flag_gems.unsafe_view_backward(scalar, ()), scalar, dtype)
 
