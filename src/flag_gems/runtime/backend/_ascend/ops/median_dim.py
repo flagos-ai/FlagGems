@@ -491,16 +491,13 @@ def _median_strided_tle_kernel(
                     out_i = tl.where(lane_mask, idx_b.to(tl.int64), out_i)
             else:
                 data_s = sub_raw if IS_BYTE else sub_raw.to(tl.float32)
-                bits = data_s.to(tl.int32, bitcast=True)
+                # Materialize bits in UB to decouple fp32 extract_slice on CANN 9.1.
+                bits = tl.where(valid_n[None, :], data_s.to(tl.int32, bitcast=True), 0)
                 any_nan_s = False
                 if IS_FLOAT:
                     any_nan_s = (
                         tl.max(
-                            tl.reshape(
-                                tl.where(valid_n[None, :], bits & 0x7FFFFFFF, 0),
-                                (SUB_B * BLOCK_N,),
-                            ),
-                            axis=0,
+                            tl.reshape(bits & 0x7FFFFFFF, (SUB_B * BLOCK_N,)), axis=0
                         )
                         > 0x7F800000
                     )
@@ -836,8 +833,9 @@ def median_dim(inp, dim=0, keepdim=False):
         inner = math.prod(work.shape[dim + 1 :])
         dtype, device = work.dtype, work.device
         use_hw_sort = dtype in _SORT_DTYPES
+        max_lastdim_n = 2048 if dtype == torch.int32 else _SORT_MAX_LASTDIM_N
 
-        if use_hw_sort and inner == 1 and reduction_size <= _SORT_MAX_LASTDIM_N:
+        if use_hw_sort and inner == 1 and reduction_size <= max_lastdim_n:
             values, indices = _run_lastdim_sort(work, output_shape)
         elif use_hw_sort and inner > 1 and reduction_size <= _SORT_MAX_STRIDED_N:
             block_n = max(32, triton.next_power_of_2(reduction_size))
@@ -862,7 +860,7 @@ def median_dim(inp, dim=0, keepdim=False):
                     IS_INT32=is_int32,
                     IS_BYTE=dtype.itemsize == 1,
                 )
-        elif use_hw_sort and reduction_size <= _SORT_MAX_LASTDIM_N:
+        elif use_hw_sort and reduction_size <= max_lastdim_n:
             values, indices = _run_movedim(work, dim, keepdim, _run_lastdim_sort)
         elif inner == 1:
             values, indices = _run_stream_select(work, output_shape)
