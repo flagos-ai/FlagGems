@@ -111,9 +111,8 @@ def masked_fill(inp, mask, value):
     if torch.is_tensor(value):
         # Value can be a tensor or a scalar
         value = value.item()
-    assert broadcastable_to(
-        mask.shape, inp.shape
-    ), "The shape of mask must be broadcastable with the shape of the underlying tensor"
+    if not broadcastable_to(mask.shape, inp.shape):
+        return _generic_masked_fill(inp, mask, value)
 
     if inp.ndim == 0:
         # inp is a single-value
