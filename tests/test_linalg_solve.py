@@ -74,3 +74,73 @@ def test_linalg_solve_batched(batch_shape, n, k, dtype):
     res_out = torch.linalg.solve(A, B)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+# ``torch.linalg.solve`` also takes a vector B and a complex system.
+LINALG_SOLVE_OTHER_FORM_DTYPES = [
+    pytest.param(torch.float32, id="float32"),
+    pytest.param(torch.float64, marks=utils._SKIP_FP64, id="float64"),
+    pytest.param(torch.complex64, marks=utils._SKIP_COMPLEX, id="complex64"),
+]
+
+
+def _random(shape, dtype):
+    real = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    if not dtype.is_complex:
+        return real.to(dtype)
+    imag = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    return torch.complex(real, imag).to(dtype)
+
+
+def _system(shape_a, shape_b, dtype):
+    """A well-conditioned A of the given shape, and a right-hand side B."""
+    a = _random(shape_a, dtype)
+    n = shape_a[-1]
+    eye = torch.eye(n, dtype=dtype, device=flag_gems.device)
+    return a @ a.mH + n * eye, _random(shape_b, dtype)
+
+
+@pytest.mark.linalg_solve
+@pytest.mark.parametrize("dtype", LINALG_SOLVE_OTHER_FORM_DTYPES)
+@pytest.mark.parametrize(
+    "shape_a, shape_b", [((8, 8), (8,)), ((3, 8, 8), (3, 8)), ((3, 8, 8), (8,))]
+)
+def test_linalg_solve_vector(shape_a, shape_b, dtype):
+    torch.manual_seed(20261229)
+    A, B = _system(shape_a, shape_b, dtype)
+    ref_out = torch.linalg.solve(
+        utils.to_reference(A, True), utils.to_reference(B, True)
+    )
+    res_out = flag_gems.linalg_solve(A, B)
+
+    assert res_out.shape == ref_out.shape
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.linalg_solve
+@pytest.mark.parametrize("dtype", LINALG_SOLVE_OTHER_FORM_DTYPES)
+@pytest.mark.parametrize("shape_a, shape_b", [((8, 8), (3, 8)), ((3, 8, 8), (3, 3, 8))])
+def test_linalg_solve_left_false(shape_a, shape_b, dtype):
+    torch.manual_seed(20261230)
+    A, B = _system(shape_a, shape_b, dtype)
+    ref_out = torch.linalg.solve(
+        utils.to_reference(A, True), utils.to_reference(B, True), left=False
+    )
+    res_out = flag_gems.linalg_solve(A, B, left=False)
+
+    assert res_out.shape == ref_out.shape
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.linalg_solve
+def test_linalg_solve_other_form_with_gradient_keeps_raising():
+    # The solution of the kernel carries no gradient, so a call that needs one
+    # is refused as before instead of losing its gradient on the way.
+    A, vector = _system((8, 8), (8,), torch.float32)
+    A, vector = A.requires_grad_(), vector.requires_grad_()
+    with pytest.raises(ValueError, match="at least 2D"):
+        flag_gems.linalg_solve(A, vector)
+    with pytest.raises(NotImplementedError, match="not yet supported"):
+        flag_gems.linalg_solve(
+            A, torch.randn(3, 8, device=flag_gems.device), left=False
+        )
