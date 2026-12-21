@@ -21,6 +21,18 @@ import flag_gems
 
 from . import kernelgen_test_utils as tu
 
+# The operator has no Ascend implementation: torch_npu has no native kernel
+# (ERR01007), and the generic Triton implementation fails MLIR compilation on
+# Ascend (_sparse_log_softmax.py:_seg_scan_kernel). Keep Ascend's targeted
+# changed-test CI aligned with tools/ascend-daily-op-blacklist.txt instead of
+# executing an unsupported operator.
+pytestmark = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="aten::_sparse_softmax_backward_data is not supported on Ascend "
+    "(NPU native op ERR01007; generic Triton kernel fails MLIR compilation; "
+    "listed in tools/ascend-daily-op-blacklist.txt)",
+)
+
 # Only SparseCPU / SparseCUDA kernels are registered and the CUDA kernel
 # dispatches on AT_DISPATCH_FLOATING_TYPES, so the supported set is the static
 # device capability: float32 plus float64 when the device reports fp64 support.
@@ -202,16 +214,15 @@ SPECIAL_ROW = Row(
 
 
 def _ref(t):
-    """Reference oracle kept on CPU for Kunlunxin and Ascend.
+    """Reference oracle kept on CPU for Kunlunxin.
 
     The device-native ``aten::_sparse_softmax_backward_data`` is unusable on
-    these backends (XPU fails inside the coalesce/CUB path for ordinary sparse
-    inputs; Ascend NPU reports ERR01007 OPS feature not supported), so the
-    oracle runs on CPU there; upstream keeps ``tu.to_reference`` unchanged
-    (device reference on every other vendor).
+    this backend (it fails inside the XPU coalesce/CUB path for ordinary sparse
+    inputs), so the oracle runs on CPU there; upstream keeps
+    ``tu.to_reference`` unchanged (device reference on every other vendor).
     """
     ref = tu.to_reference(t)
-    if flag_gems.vendor_name in ("kunlunxin", "ascend"):
+    if flag_gems.vendor_name == "kunlunxin":
         return ref.cpu()
     return ref
 
@@ -427,9 +438,9 @@ def test_sparse_softmax_backward_data_dispatch():
     idx = torch.tensor([[0, 1], [0, 1]], device=flag_gems.device)
     vals = torch.randn(2, 4, device=flag_gems.device)
     inp = torch.sparse_coo_tensor(idx, vals, (8, 8, 4), device=flag_gems.device)
-    if flag_gems.vendor_name in ("kunlunxin", "ascend"):
-        # Device-native sparse softmax is unavailable on these backends; run
-        # the reference on CPU with the same stored values.
+    if flag_gems.vendor_name == "kunlunxin":
+        # Device-native sparse softmax is unavailable on this backend; run the
+        # reference on CPU with the same stored values.
         ref_idx = idx.cpu()
         ref_inp = torch.sparse_coo_tensor(ref_idx, vals.cpu(), (8, 8, 4))
         ref_out = torch.ops.aten._sparse_softmax(ref_inp, 1)
