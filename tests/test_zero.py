@@ -122,3 +122,44 @@ def test_zero_out_resizes_and_preserves_strided_storage():
     utils.gems_assert_equal(
         storage, torch.tensor([0.0, 17.0, 0.0, 17.0, 0.0, 17.0, 0.0, 17.0])
     )
+
+
+@pytest.mark.zero_
+def test_zero__int64_column_slice():
+    """`zero_` must accept a strided column slice with a storage offset (#10771).
+
+    The MetaX override used to assert contiguity for every input, rejecting a
+    valid `(3, 1)` view with stride `(8, 1)` and storage offset 3.
+    """
+    expected = torch.arange(1, 25, dtype=torch.int64, device=flag_gems.device).reshape(
+        3, 8
+    )
+    actual = expected.clone()
+    view = actual[:, 3:4]
+    assert view.shape == (3, 1)
+    assert view.stride() == (8, 1) and view.storage_offset() == 3
+
+    expected[:, 3:4].zero_()
+    flag_gems.zero_(view)
+
+    utils.gems_assert_equal(actual, expected)
+
+
+@pytest.mark.zero_
+def test_zero__float32_multi_column_slice():
+    """`zero_` must clear a multi-column float32 slice and keep neighbors (#10771).
+
+    Reporters also hit the MetaX contiguity check on a `(4, 8)` tail view with
+    stride `(16, 1)` and storage offset 8 sliced from a `(4, 16)` float32 buffer.
+    """
+    expected = torch.ones((4, 16), dtype=torch.float32, device=flag_gems.device)
+    actual = expected.clone()
+    view = actual[:, 8:]
+    assert view.shape == (4, 8)
+    assert view.stride() == (16, 1) and view.storage_offset() == 8
+
+    expected[:, 8:].zero_()
+    flag_gems.zero_(view)
+
+    utils.gems_assert_equal(actual, expected)
+    assert (actual[:, :8] == 1).all()
