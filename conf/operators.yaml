@@ -24736,7 +24736,7 @@ ops:
   kind:
   - Tensor
   stages:
-  - alpha: '5.5'
+  - alpha: '5.6'
 - id: transpose_
   description: 'Swaps two dimensions of a tensor in place. This rewrites the sizes
     and
