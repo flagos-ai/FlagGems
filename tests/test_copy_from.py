@@ -408,6 +408,63 @@ def test_copy_from_partial_overlap_matches_native(direction):
     torch.testing.assert_close(fg_dst.cpu(), expected.cpu(), rtol=0, atol=0)
 
 
+@pytest.mark.copy_from
+@pytest.mark.skipif(
+    not hasattr(torch, "musa") or not torch.musa.is_available(),
+    reason="requires a MUSA device for the performance-gated copy path",
+)
+def test_copy_from_large_strided_musa_uses_native_performance_gate(monkeypatch):
+    # Packed QKV / KV-cache views are non-contiguous but same shape/dtype.
+    src_base = torch.randn((2048, 6144), dtype=torch.bfloat16, device="musa")
+    src = src_base[:, :4096]
+    dst = torch.empty((2048, 4096), dtype=torch.bfloat16, device="musa")
+    calls = []
+    original_native = copy_from_module._native_copy_from
+
+    def _record_native(src_arg, dst_arg, non_blocking):
+        calls.append((src_arg.data_ptr(), dst_arg.data_ptr(), non_blocking))
+        return original_native(src_arg, dst_arg, non_blocking)
+
+    monkeypatch.setattr(copy_from_module, "_native_copy_from", _record_native)
+    assert copy_from_module._can_delegate_large_musa_copy(src, dst)
+
+    result = copy_from_module.copy_from(src, dst, False)
+    assert result is dst
+    assert len(calls) == 1
+    _assert_same_as_reference(src, dst)
+
+
+@pytest.mark.copy_from
+@pytest.mark.skipif(
+    not hasattr(torch, "musa") or not torch.musa.is_available(),
+    reason="requires a MUSA device for the performance-gated copy path",
+)
+def test_copy_from_performance_gate_keeps_small_and_contiguous_on_flag_gems():
+    small_base = torch.randn((64, 128), dtype=torch.bfloat16, device="musa")
+    small_src = small_base[:, :64]
+    small_dst = torch.empty((64, 64), dtype=torch.bfloat16, device="musa")
+    assert not copy_from_module._can_delegate_large_musa_copy(small_src, small_dst)
+
+    large_src = torch.randn((2048, 4096), dtype=torch.bfloat16, device="musa")
+    large_dst = torch.empty_like(large_src)
+    assert not copy_from_module._can_delegate_large_musa_copy(large_src, large_dst)
+
+
+@pytest.mark.copy_from
+@pytest.mark.skipif(
+    not hasattr(torch, "musa") or not torch.musa.is_available(),
+    reason="requires a MUSA device for the performance-gated copy path",
+)
+def test_copy_from_large_strided_gate_rejects_alias_and_dtype_cast():
+    # Unsupported contracts must never enter the performance fast path.
+    src_base = torch.empty((2048, 6144), dtype=torch.bfloat16, device="musa")
+    src = src_base[:, :4096]
+    alias_dst = src_base[:, :4096]
+    dtype_dst = torch.empty((2048, 4096), dtype=torch.float16, device="musa")
+    assert not copy_from_module._can_delegate_large_musa_copy(src, alias_dst)
+    assert not copy_from_module._can_delegate_large_musa_copy(src, dtype_dst)
+
+
 def _graph_class():
     graph_cls = getattr(torch.musa, "MUSAGraph", None)
     if graph_cls is None:
