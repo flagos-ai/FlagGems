@@ -495,6 +495,7 @@ def scatter_add_1(x, dim, index, src):
 
 
 def scatter_add_(x, dim, index, src):
+    logger.debug("GEMS_ENFLAME_GCU300 SCATTER_ADD_")
     assert x.dim() == index.dim() and x.dim() == src.dim(), "Invalid dim"
     dim = dim % x.ndim
     assert dim >= 0 and dim < x.dim(), "Invalid dim"
@@ -525,7 +526,7 @@ def scatter_add_(x, dim, index, src):
 
 
 def scatter_add(inp, dim, index, src):
-    logger.debug("GEMS SCATTER_ADD")
+    logger.debug("GEMS_ENFLAME_GCU300 SCATTER_ADD")
     # Non-inplace variant: produce out = inp (copied) then scatter-add src into it.
     #
     # The naive implementation ``out = inp.clone(); return scatter_add_(out, ...)``

@@ -75,6 +75,8 @@ class StridedBuffer:
             if flag_gems.vendor_name == "kunlunxin":
 
                 def get_dtype_bytes(dtype):
+                    if dtype == torch.bool:
+                        return 1
                     if dtype.is_floating_point:
                         return int(torch.finfo(dtype).bits / 8)
                     else:

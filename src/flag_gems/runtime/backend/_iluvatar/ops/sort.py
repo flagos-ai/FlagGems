@@ -339,8 +339,15 @@ def radix_sort(arr, k_bits=8, descending=False):
 
             # Pass 2: exclusive prefix sum along tile dimension (host-side)
             # tile_hist shape: (m, num_bins, grid_n)
-            # We want exclusive cumsum along dim=-1 for each (m, bin)
-            tile_offsets = torch.cumsum(tile_hist, dim=-1) - tile_hist
+            # We want exclusive cumsum along dim=-1 for each (m, bin).
+            # Iluvatar torch returns int64 from cumsum(uint32) and refuses to
+            # promote Long + UInt32, so run the prefix sum in int64 and cast
+            # the small offsets back to the kernel's uint32 contract.
+            tile_hist_i64 = tile_hist.to(torch.int64)
+            summed = torch.cumsum(  # allow-torch-compute: host prefix sum
+                tile_hist_i64, dim=-1
+            )
+            tile_offsets = (summed - tile_hist_i64).to(torch.uint32)
 
             # Pass 3: scatter using pre-computed offsets
             scatter_kernel[grid_sweep](
