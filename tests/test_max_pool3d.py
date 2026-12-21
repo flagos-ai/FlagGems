@@ -36,6 +36,8 @@ MAXPOOL3D_CONFIGS = [
 )
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_max_pool3d(shape, kernel_size, stride, padding, dilation, ceil_mode, dtype):
+    if flag_gems.vendor_name == "ascend" and dilation != 1:
+        pytest.skip("Ascend aclnnMaxPool3dWithArgmax only supports dilation=1")
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     ref_inp = utils.to_reference(inp, True)
 
