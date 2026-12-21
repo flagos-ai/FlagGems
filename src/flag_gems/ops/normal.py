@@ -91,6 +91,8 @@ def normal_distribution(shape, device, *, generator=None, out=None):
     if out is None:
         out = torch.empty(shape, device=device, dtype=torch.float32)
     N = volume(shape)
+    if N == 0:
+        return out
     grid_fn = lambda meta: (triton.cdiv(N, meta["BLOCK"] * UNROLL),)
 
     increment = triton.cdiv(N, UNROLL)
@@ -181,8 +183,10 @@ def _normal_tensor_tensor_raw(mean, std, *, generator=None):
     logger.debug("GEMS NORMAL_TENSOR_TENSOR")
     shape = broadcast_shapes([mean.shape, std.shape])
     device = mean.device
-    out = normal_distribution(shape, device, generator=generator)
     result = torch.empty(shape, device=device, dtype=mean.dtype)
+    if result.numel() == 0:
+        return result
+    out = normal_distribution(shape, device, generator=generator)
     return transform_func_tensor_tensor(out, std, mean, out0=result)
 
 
@@ -190,8 +194,10 @@ def _normal_tensor_float_raw(mean, std, *, generator=None):
     logger.debug("GEMS NORMAL_TENSOR_FLOAT")
     shape = mean.shape
     device = mean.device
-    out = normal_distribution(shape, device, generator=generator)
     result = torch.empty(shape, device=device, dtype=mean.dtype)
+    if result.numel() == 0:
+        return result
+    out = normal_distribution(shape, device, generator=generator)
     return transform_func_tensor_float(out, std, mean, out0=result)
 
 
@@ -199,8 +205,10 @@ def _normal_float_tensor_raw(mean, std, *, generator=None):
     logger.debug("GEMS NORMAL_FLOAT_TENSOR")
     shape = std.shape
     device = std.device
-    out = normal_distribution(shape, device, generator=generator)
     result = torch.empty(shape, device=device, dtype=std.dtype)
+    if result.numel() == 0:
+        return result
+    out = normal_distribution(shape, device, generator=generator)
     return transform_func_float_tensor(out, std, mean, out0=result)
 
 
