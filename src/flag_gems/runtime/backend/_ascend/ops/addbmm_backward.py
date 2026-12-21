@@ -538,10 +538,10 @@ def _select_cube_tiles(M, N, K, esize, b1_col, b2_col):
     m_p2, n_p2, k_p2 = _next_pow2(M, 16), _next_pow2(N, 16), _next_pow2(K, 16)
     if m_p2 <= 128 and n_p2 <= 256 and m_p2 * n_p2 <= 16384:
         bm1, bk1 = m_p2, n_p2
-        bn1, bm2 = min(256 if bm1 <= 64 else 128, k_p2), min(128, k_p2)
-        use_tle_l1 = (
-            not b1_col and not b2_col and M == bm1 and N == bk1 and K >= max(bn1, bm2)
-        )
+        aligned_mn = not b1_col and not b2_col and M == bm1 and N == bk1
+        bn1_cap = 256 if (bm1 <= 64 and esize <= 2 and aligned_mn and K >= 256) else 128
+        bn1, bm2 = min(bn1_cap, k_p2), min(128, k_p2)
+        use_tle_l1 = aligned_mn and K >= max(bn1, bm2)
         return (bm1, bn1, bk1, bm2, bk1, bm1, True, use_tle_l1)
 
     bm1, bn2 = min(128, m_p2), min(128, n_p2)
@@ -698,7 +698,7 @@ def addbmm_backward(
                 B1_COL_MAJOR=b1_col,
                 B2_COL_MAJOR=b2_col,
                 multibuffer=True,
-                unit_flag=True,
+                unit_flag=False,
             )
 
     return grad_bias, grad_batch1, grad_batch2
