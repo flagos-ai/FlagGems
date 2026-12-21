@@ -533,7 +533,16 @@ def test__sparse_softmax_backward_data_negative_dim_differs_from_pooled(dim, dty
     utils.gems_assert_close(
         res._values(), utils.to_reference(ref._values()), res._values().dtype
     )
-    assert not torch.allclose(res._values().cpu(), pooled.cpu(), rtol=1e-5, atol=1e-5)
+    diff = (ref._values().cpu() - pooled.cpu()).abs()
+    distinguishing_idx = int(diff.argmax().item())
+    assert diff.reshape(-1)[distinguishing_idx].item() > 1e-2
+    utils.gems_assert_close(
+        res._values().reshape(-1)[distinguishing_idx : distinguishing_idx + 1],
+        utils.to_reference(
+            ref._values().reshape(-1)[distinguishing_idx : distinguishing_idx + 1]
+        ),
+        res._values().dtype,
+    )
 
 
 @pytest.mark.sparse_softmax_backward_data
