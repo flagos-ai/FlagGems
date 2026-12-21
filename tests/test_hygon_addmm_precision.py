@@ -49,7 +49,9 @@ def test_hygon_addmm_issue_precision(case, seed, specs):
         dtype=torch.float64,
     ).view(a.shape[0], b.shape[1])
     expected64 = torch.addmm(bias.double(), a.double(), b.double())
-    torch.testing.assert_close(expected64, exact, rtol=1e-12, atol=1e-12)
+    # Keep the independent CPU oracle at its original strict tolerance.
+    oracle_matches = torch.isclose(expected64, exact, rtol=1e-12, atol=1e-12)
+    utils.gems_assert_equal(oracle_matches, torch.ones_like(oracle_matches))
     actual = flag_gems.addmm(*device).cpu()
     # Round an independently verified FP64 reference once, keeping the default
     # FP32 tolerances for the final comparison.
@@ -84,7 +86,7 @@ def test_hygon_addmm_long_vector_layouts(shape, alpha, beta, out_variant):
         assert result.data_ptr() == out.data_ptr()
     else:
         result = flag_gems.addmm(ig, ag, bg, alpha=alpha, beta=beta)
-    torch.testing.assert_close(result.cpu(), expected)
+    utils.gems_assert_close(result, expected, torch.float32, atol=1e-5)
 
 
 @pytest.mark.parametrize("k", [4096, 4097, 8193])
@@ -100,7 +102,7 @@ def test_hygon_addmm_long_vector_cancellation(k):
     result = flag_gems.addmm(
         bias.to(flag_gems.device), a.to(flag_gems.device), b.to(flag_gems.device)
     )
-    torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
+    utils.gems_assert_equal(result, expected)
 
 
 @pytest.mark.parametrize("beta", [0.0, 1.25])
@@ -122,7 +124,7 @@ def test_hygon_addmm_zero_alpha_ignores_nonfinite_inputs(beta, out_variant):
         assert actual.data_ptr() == out.data_ptr()
     else:
         actual = flag_gems.addmm(bias, a, b, alpha=0, beta=beta)
-    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    utils.gems_assert_equal(actual, expected)
 
 
 @pytest.mark.parametrize("alias", ["bias", "mat1", "mat2"])
@@ -137,7 +139,7 @@ def test_hygon_addmm_long_vector_out_alias(alias):
     out = ig if alias == "bias" else ag[:, :1] if alias == "mat1" else bg[:1, :]
     actual = flag_gems.addmm_out(ig, ag, bg, out=out)
     assert actual.data_ptr() == out.data_ptr()
-    torch.testing.assert_close(actual.cpu(), expected)
+    utils.gems_assert_close(actual, expected, torch.float32, atol=1e-5)
 
 
 @pytest.mark.parametrize("expanded", ["mat1", "mat2"])
@@ -156,4 +158,4 @@ def test_hygon_addmm_long_vector_zero_strides(expanded):
     bias = torch.tensor([0.125])
     expected = torch.addmm(bias.double(), a.double(), b.double()).float()
     actual = flag_gems.addmm(bias.to(flag_gems.device), ag, bg)
-    torch.testing.assert_close(actual.cpu(), expected)
+    utils.gems_assert_close(actual, expected, torch.float32, atol=1e-5)
