@@ -117,7 +117,7 @@ def test_vjp(op, dtype, variant, strided):
 def gems_forward(inputs, p):
     x = inputs[0]
     _ = p["op"]
-    return getattr(flag_gems, "scatter")(x, p["dim"], p["index"], inputs[1])
+    return getattr(flag_gems.ops, "scatter")(x, p["dim"], p["index"], inputs[1])
 
 
 class NoNativeCompute(TorchDispatchMode):
@@ -170,11 +170,16 @@ def test_registered_forward_backward(op):
     with torch.library._scoped_library("aten", "IMPL") as lib:
         flag_gems.only_enable(lib=lib, include=[included])
         actual = invoke()
-        assert type(actual.grad_fn).__name__ in (
-            "PointwiseBackwardFunctionBackward",
-            "IndexBackwardFunctionBackward",
-        )
-        with NoNativeCompute():
+        if flag_gems.scatter is flag_gems.ops.scatter:
+            assert type(actual.grad_fn).__name__ in (
+                "PointwiseBackwardFunctionBackward",
+                "IndexBackwardFunctionBackward",
+            )
+            with NoNativeCompute():
+                got = torch.autograd.grad(actual, xs, grad)
+        else:
+            utils.gems_assert_close(actual, utils.to_reference(expected), actual.dtype)
+            assert actual.grad_fn is not None
             got = torch.autograd.grad(actual, xs, grad)
     for a, b in zip(got, want):
         utils.gems_assert_close(a, utils.to_reference(b), a.dtype)
@@ -355,11 +360,15 @@ def test_scalar_scatter_vjp(op, dtype, dim, registered, ranks, pair):
         ) as lib:
             if lib is not None:
                 flag_gems.only_enable(lib=lib, include=["scatter"])
-            actual = getattr(torch if registered else flag_gems, "scatter")(
+            actual = getattr(torch if registered else flag_gems.ops, "scatter")(
                 x, dim, index, src, **extra
             )
             utils.gems_assert_close(actual, utils.to_reference(expected), actual.dtype)
-            with NoNativeCompute():
+            with (
+                NoNativeCompute()
+                if not registered or flag_gems.scatter is flag_gems.ops.scatter
+                else nullcontext()
+            ):
                 got = torch.autograd.grad(actual, [x, src], grad)
         for a, b, c in zip(got, want, got_direct):
             utils.gems_assert_close(a, utils.to_reference(b), a.dtype)
@@ -440,7 +449,7 @@ def test_scatter_repeated_destinations_vjp(k):
     idx = torch.zeros((3, k), device=flag_gems.device, dtype=torch.int64)
     rx = utils.to_reference(x.detach().clone()).requires_grad_(True)
     rs = utils.to_reference(src.detach().clone()).requires_grad_(True)
-    y = flag_gems.scatter(x, 1, idx, src)
+    y = flag_gems.ops.scatter(x, 1, idx, src)
     ref = torch.scatter(rx, 1, utils.to_reference(idx), rs)
     g = torch.randn_like(x)
     actual = torch.autograd.grad(y, (x, src), g)
@@ -455,7 +464,7 @@ def test_invalid_scatter_indices(rows):
     x = torch.zeros((rows, 4), device=flag_gems.device, requires_grad=True)
     index = torch.tensor([[-1, 1, 4]], device=x.device).expand(rows, -1)
     src = torch.ones_like(index, dtype=x.dtype, requires_grad=True)
-    out = flag_gems.scatter(x, 1, index, src)
+    out = flag_gems.ops.scatter(x, 1, index, src)
     dx, ds = torch.autograd.grad(out, (x, src), torch.ones_like(out))
     expected = torch.zeros_like(x)
     expected[:, 1] = 1
@@ -470,7 +479,7 @@ def test_transposed_scatter_layout():
     index = torch.zeros((4, 1), device=x.device, dtype=torch.long)
     src = torch.ones((4, 1), device=x.device)
     expected = torch.scatter(x, 1, index, src)
-    actual = flag_gems.scatter(x, 1, index, src)
+    actual = flag_gems.ops.scatter(x, 1, index, src)
     assert actual.stride() == expected.stride()
     utils.gems_assert_equal(actual, utils.to_reference(expected))
 
@@ -480,7 +489,7 @@ def test_frozen_larger_source():
     x = torch.randn(2, 3, device=flag_gems.device, requires_grad=True)
     src = torch.randn_like(x)
     index = torch.tensor([[0], [2]], device=x.device)
-    y = flag_gems.scatter(x, 1, index, src)
+    y = flag_gems.ops.scatter(x, 1, index, src)
     ref = torch.scatter(x, 1, index, src)
     grad = torch.randn_like(x)
     utils.gems_assert_equal(
@@ -488,7 +497,7 @@ def test_frozen_larger_source():
         utils.to_reference(torch.autograd.grad(ref, x, grad)[0]),
     )
     with pytest.raises(IndexError):
-        flag_gems.scatter(x, 2, index, src)
+        flag_gems.ops.scatter(x, 2, index, src)
 
 
 @pytest.mark.scatter

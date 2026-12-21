@@ -2865,7 +2865,12 @@ _FULL_CONFIG = (
     ),
     ("scalar_tensor", scalar_tensor),
     ("scatter.reduce", scatter),
-    ("scatter.src", scatter, None, (f"Autograd{backend_info.dispatch_key}",)),
+    (
+        "scatter.src",
+        scatter,
+        None,
+        (AUTOGRAD_BACKEND_DISPATCH_KEY,) if scatter is _ops.scatter else (),
+    ),
     ("scatter_.reduce", scatter_),
     ("scatter_.src", scatter_),
     ("scatter_add", scatter_add),

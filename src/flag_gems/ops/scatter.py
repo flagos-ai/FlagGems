@@ -16,19 +16,16 @@
 import importlib
 import logging
 import os
-import weakref
 from typing import Any, Callable, List, Mapping, Tuple
 
 import torch
 import triton
 import triton.language as tl
 
-from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
+from flag_gems.utils.index_autograd import _overwrite_rows, index_autograd
 from flag_gems.utils.indexing import contiguous_strides
-from flag_gems.utils.indexing import pack_tensors as _pack
-from flag_gems.utils.indexing import unpack_tensors as _unpack
 from flag_gems.utils.kernel_utils import PreparedLaunch as Launch
 from flag_gems.utils.kernel_utils import copy_tensor
 from flag_gems.utils.kernel_utils import strided_offset as offset
@@ -40,11 +37,11 @@ from flag_gems.utils.shape_utils import (
 
 
 def scalar_to_vector(tensor):
-    return torch.as_strided(tensor, (1,), (1,))
+    return tensor.unsqueeze(0) if tensor.ndim == 0 else tensor
 
 
 def vector_to_scalar(tensor):
-    return torch.as_strided(tensor, (), ())
+    return tensor.squeeze(0)
 
 
 def scalar_scatter_layout(*tensors):
@@ -220,53 +217,12 @@ def scatter_backward(grad_output, self, dim, index, src):
     return (clear(grad_output, dim, index), gather(grad_output, dim, index))
 
 
-@triton.jit
-def _overwrite_rows(
-    G,
-    I,
-    DX,
-    DV,
-    D: tl.constexpr,
-    K: tl.constexpr,
-    SHARED: tl.constexpr,
-    GS0: tl.constexpr,
-    IS0: tl.constexpr,
-    IS1: tl.constexpr,
-    BD: tl.constexpr,
-    BK: tl.constexpr,
-):
-    row = tl.program_id(0)
-    d, k = (tl.arange(0, BD), tl.arange(0, BK))
-    base = 0 if SHARED else row * IS0
-    indices = tl.load(I + base + k * IS1, k < K, other=D).to(tl.int64)
-    valid = (k < K) & (indices >= 0) & (indices < D)
-    touched = (
-        tl.sum(((d[:, None] == indices[None, :]) & (k[None, :] < K)).to(tl.int32), 1)
-        != 0
-    )
-    g = tl.load(G + row * GS0 + d, d < D, other=0)
-    v = tl.load(G + row * GS0 + indices, valid, other=0)
-    tl.store(DX + row * D + d, tl.where(touched, 0, g), d < D)
-    tl.store(DV + row * K + k, v, k < K)
-
-
-def prepare_index(inputs, p, tensors):
+def prepare_index(inputs, p, slots):
     """Return a guarded fast plan or keep the existing general implementation."""
+    if not p["need_src"] or not p["matching_shape"]:
+        return None
     x = inputs[0]
     shape, dtype, device, n = (tuple(x.shape), x.dtype, x.device, x.numel())
-    slots = {id(t): i for (i, t) in enumerate(tensors)}
-    protected = [
-        p[k] for k in ("index", "mask") if k in p and isinstance(p[k], torch.Tensor)
-    ]
-    protected += [t for t in p.get("indices", []) if t is not None]
-    protected = [
-        (
-            slots[id(t)],
-            weakref.ref(t),
-            (tuple(t.shape), t.stride(), t.dtype, t.device, t.data_ptr() & 15),
-        )
-        for t in protected
-    ]
     index, src = (p["index"], inputs[1])
     if src.shape != index.shape:
         return None
@@ -300,28 +256,7 @@ def prepare_index(inputs, p, tensors):
             launch(grad, saved[slot], dx, dv)
         return (dx, dv)
 
-    def guarded(saved, grad):
-        if (
-            not grad.is_contiguous()
-            or grad.dtype != dtype
-            or grad.device != device
-            or grad.data_ptr() & 15
-        ):
-            return None
-        for slot, original, spec in protected:
-            t = saved[slot]
-            if (
-                t is not original()
-                and (tuple(t.shape), t.stride(), t.dtype, t.device, t.data_ptr() & 15)
-                != spec
-            ):
-                return None
-        if torch_device_fn.current_device() == device.index:
-            return backward(saved, grad)
-        with torch_device_fn.device(device):
-            return backward(saved, grad)
-
-    return guarded
+    return backward
 
 
 def _invoke(inputs, p):
@@ -329,88 +264,29 @@ def _invoke(inputs, p):
     return scatter_forward(x, p["dim"], p["index"], inputs[1])
 
 
-class IndexBackwardFunction(torch.autograd.Function):
-
-    @staticmethod
-    def forward(ctx, p, *inputs):
-        result = _invoke(inputs, p)
-        tensors = list(inputs)
-        ctx.ninputs = len(inputs)
-        extras = dict(p)
-        ctx.packed = _pack(extras, tensors)
-        ctx.prepared = prepare_index(inputs, p, tensors)
-        ctx.save_for_backward(*tensors)
-        return result
-
-    @staticmethod
-    def backward(ctx, grad, *unused):
-        if torch.is_grad_enabled():
-            return _once_backward(ctx, grad, *unused)
-        tensors = ctx.saved_tensors
-        if not ctx.needs_input_grad[2]:
-            p = _unpack(ctx.packed, tensors)
-            return None, clear(grad, p["dim"], p["index"]), None
-        if ctx.prepared is not None:
-            result = ctx.prepared(tensors, grad)
-            if result is not None:
-                return (None, *result)
-        inputs = tensors[: ctx.ninputs]
-        p = _unpack(ctx.packed, tensors)
-        x = inputs[0]
-        fn = scatter_backward
-        grads = fn(grad, x, p["dim"], p["index"], inputs[1])
-        return (None, *grads)
+def _vjp(grad, inputs, p):
+    dim, index = p["dim"], p["index"]
+    dx = clear(grad, dim, index)
+    if not p["need_src"]:
+        return dx, None
+    if not p["matching_shape"]:
+        raise RuntimeError("scatter backward requires src.shape == index.shape")
+    return dx, gather(grad, dim, index)
 
 
-class ScalarScatterBackwardFunction(torch.autograd.Function):
-
-    @staticmethod
-    def forward(ctx, p, *inputs):
-        ctx.scalar_ranks = tuple((t.ndim for t in inputs))
-        ctx.scalar_invalid_backward = (
-            p["index"].ndim == 0 and inputs[1].ndim == 1 and inputs[1].requires_grad
-        )
-        params = dict(p)
-        params["index"] = scalar_to_vector(p["index"])
-        result = IndexBackwardFunction.forward(
-            ctx, params, *(scalar_to_vector(t) for t in inputs)
-        )
-        return vector_to_scalar(result) if ctx.scalar_ranks[0] == 0 else result
-
-    @staticmethod
-    def backward(ctx, grad):
-        if ctx.scalar_invalid_backward:
-            raise RuntimeError(
-                "scatter backward requires compatible index and src shapes"
-            )
-        values = IndexBackwardFunction.backward(ctx, scalar_to_vector(grad))
-        return (
-            *values[:1],
-            *(
-                vector_to_scalar(t) if rank == 0 else t
-                for (t, rank) in zip(values[1:], ctx.scalar_ranks)
-            ),
-        )
-
-
-def index_autograd(inputs, p):
-    if scalar_scatter_layout(*inputs, p["index"]):
+def _scatter_autograd(inputs, p):
+    x, src = inputs
+    index = p["index"]
+    scalar = scalar_scatter_layout(x, src, index)
+    if scalar:
         if p["dim"] not in (-1, 0):
             raise IndexError("dimension out of range for scalar scatter")
-        if torch.is_grad_enabled() and any((t.requires_grad for t in inputs)):
-            return ScalarScatterBackwardFunction.apply(p, *inputs)
-        params = dict(p)
-        params["index"] = scalar_to_vector(p["index"])
-        result = _invoke(tuple((scalar_to_vector(t) for t in inputs)), params)
-        return vector_to_scalar(result) if inputs[0].ndim == 0 else result
-    if torch.is_grad_enabled() and any((t.requires_grad for t in inputs)):
-        return IndexBackwardFunction.apply(p, *inputs)
-    return _invoke(inputs, p)
-
-
-@torch.autograd.function.once_differentiable
-def _once_backward(ctx, grad, *unused):
-    return IndexBackwardFunction.backward(ctx, grad, *unused)
+        p["index"] = scalar_to_vector(index)
+        inputs = tuple(scalar_to_vector(t) for t in inputs)
+    p["need_src"] = src.requires_grad
+    p["matching_shape"] = src.shape == index.shape or (scalar and src.ndim == 0)
+    result = index_autograd(inputs, p, _invoke, prepare_index, _vjp, save_inputs=False)
+    return vector_to_scalar(result) if scalar and x.ndim == 0 else result
 
 
 logger = logging.getLogger(__name__)
@@ -782,7 +658,7 @@ def _scatter_reduce_bf16(inp, dim, index, src, reduce, inplace):
 def scatter(inp, dim, index, src, reduce=None):
     if reduce is not None or not isinstance(src, torch.Tensor):
         return _scatter_forward_impl(inp, dim, index, src, reduce)
-    return index_autograd([inp, src], {"dim": dim, "index": index})
+    return _scatter_autograd([inp, src], {"dim": dim, "index": index})
 
 
 def scatter_(inp, dim, index, src, reduce=None):
