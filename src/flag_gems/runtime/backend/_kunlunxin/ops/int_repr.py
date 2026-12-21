@@ -107,7 +107,12 @@ def _is_stride2_interleaved(shape, strides, numel):
         return False
     inner = shape[-1]
     expect = 2 * inner
-    for n, s in sorted(zip(shape[:-1], strides[:-1]), key=lambda p: p[1]):
+    # Walk the outer strides from the innermost outwards in their natural
+    # order.  Sorting by stride would accept a permuted (transposed) layout
+    # whose strides happen to form the same dense span, but the packed kernel
+    # reads physical storage order, so a permuted layout would be copied in
+    # the wrong (logical) order.
+    for n, s in zip(reversed(shape[:-1]), reversed(strides[:-1])):
         if n <= 1:
             continue
         if s != expect:
@@ -222,15 +227,14 @@ def int_repr(self, out=None):
         _int_repr_flat_kernel[(1,)](in_view, out, 0, BLOCK=_FLAT_BLOCK)
         return out
 
-    if stride == out.stride():
+    if dense and stride == out.stride():
         # 1-byte contiguous copies move four elements per int32 word (one
         # load/store instead of four); measured at native-copy parity.  Only
         # dense inputs qualify: a non-dense layout (e.g. a stride-2 view) with
         # a caller-provided out of the same strides would read/write the gaps
         # instead of the strided elements.
         if (
-            dense
-            and in_view.element_size() == 1
+            in_view.element_size() == 1
             and numel % 4 == 0
             and in_view.storage_offset() % 4 == 0
             and out.storage_offset() % 4 == 0
