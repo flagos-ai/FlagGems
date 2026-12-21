@@ -36,6 +36,8 @@ import torch  # noqa: E402
 import triton  # noqa: E402
 import triton.language as tl  # noqa: E402
 
+from flag_gems.runtime import torch_device_fn  # noqa: E402
+
 _SPARSE_ATTN_COMPILER_ENV = {
     "TRITON_DISABLE_SWIZZLE": "1",
     "TRITON_ENABLE_MACA_OPT_MOVE_DOT_OPERANDS_OUT_LOOP": "1",
@@ -449,7 +451,7 @@ def _supports_c550_flagtree_pipeline(device):
     target = driver.active.get_current_target()
     return (
         target.backend == "maca"
-        and "C550" in torch.cuda.get_device_name(device)
+        and "C550" in torch_device_fn.get_device_name(device)
         and hasattr(
             make_backend(target).parse_options({"pipeline": "flagtree"}),
             "pipeline_merge_loads",
@@ -467,13 +469,13 @@ def _v_chunked_launch_config(q, kv_len, topk):
     ):
         # Measured on the C550 flagtree path: one launch config for all 12
         # decode shapes (geomean 2.09x over the previous per-shape configs).
-        return dict(
-            BLOCK=16,
-            num_warps=4,
-            num_stages=3,
-            pipeline="flagtree",
-        )
-    return dict(BLOCK=32, num_warps=4)
+        return {
+            "BLOCK": 16,
+            "num_warps": 4,
+            "num_stages": 3,
+            "pipeline": "flagtree",
+        }
+    return {"BLOCK": 32, "num_warps": 4}
 
 
 def _sparse_attn_triton_impl(
