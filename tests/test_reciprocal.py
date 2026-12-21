@@ -142,13 +142,20 @@ def test_reciprocal_backward_single_kernel():
             "enflame GCU profiler reports no device kernel timings "
             "(device_time_total stays 0), so launch-count assertions are unverifiable"
         )
-    from torch.profiler import ProfilerActivity, profile
+    from torch.profiler import ProfilerActivity, profile, supported_activities
+
+    activities = supported_activities()
+    activity = getattr(ProfilerActivity, flag_gems.device.upper(), None)
+    if activity not in activities:
+        activity = getattr(ProfilerActivity, "PrivateUse1", None)
+    if activity not in activities:
+        pytest.skip(f"Device kernel profiling is unavailable on {flag_gems.device}")
 
     inp = _reciprocal_input((64, 129), torch.float32).requires_grad_()
     grad = torch.randn_like(inp)
     out = flag_gems.reciprocal(inp)
 
-    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+    with profile(activities=[activity]) as prof:
         torch.autograd.grad(out, inp, grad)
         flag_gems.runtime.torch_device_fn.synchronize()
 
