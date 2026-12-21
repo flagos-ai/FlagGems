@@ -68,6 +68,9 @@ def test_argmax(shape, dim, keepdim, dtype):
 
     ref_out = torch.argmax(ref_inp, dim=dim, keepdim=keepdim)
     res_out = flag_gems.argmax(inp, dim=dim, keepdim=keepdim)
+    if flag_gems.vendor_name == "ascend" and dim is None and keepdim and cfg.TO_CPU:
+        # #8890 aligns Ascend dim=None, keepdim=True shape with torch_npu ([1]).
+        ref_out = ref_out.reshape(1)
 
     utils.gems_assert_equal(res_out, ref_out)
 
