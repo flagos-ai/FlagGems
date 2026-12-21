@@ -232,24 +232,52 @@ def test_chunk_cat_more_than_int32_elements():
     if not hasattr(device_api, "mem_get_info"):
         pytest.skip("needs a device free-memory query")
     free_bytes, _ = device_api.mem_get_info()
-    if free_bytes < 9 * 2**30:
-        pytest.skip(f"needs about 7 GiB of free device memory, found {free_bytes}")
+    if free_bytes < 5 * 2**30:
+        pytest.skip(f"needs about 4 GiB of free device memory, found {free_bytes}")
 
     size = 2**30 + 512
-    tile = torch.arange(2**16, device=flag_gems.device).remainder(251).to(torch.uint8)
-    other = torch.arange(2**16, device=flag_gems.device).remainder(241).to(torch.uint8)
+    period = 2**16
+    tile = torch.arange(period, device=flag_gems.device).remainder(251).to(torch.uint8)
+    other = torch.arange(period, device=flag_gems.device).remainder(241).to(torch.uint8)
     inputs = [
-        tile.repeat(size // 2**16 + 1)[:size],
-        other.repeat(size // 2**16 + 1)[:size],
+        tile.repeat(size // period + 1)[:size],
+        other.repeat(size // period + 1)[:size],
     ]
-
-    ref_out = torch.ops.aten._chunk_cat(inputs, dim=0, num_chunks=2)
     res_out = flag_gems._chunk_cat(inputs, dim=0, num_chunks=2)
     del inputs
+    assert res_out.shape == (2, size)
 
+    # With FlagGems registered, the operator of ATen on the device is this one, so
+    # the reference comes from the host. Both inputs are periodic, and a column of
+    # the output is the row of its chunk in the first or in the second input.
+    patterns = (tile.cpu(), other.cpu())
+
+    def columns_of_the_reference(start, stop, patterns, chunk_width):
+        columns = torch.arange(start, stop, dtype=torch.int64)
+        rows = columns % chunk_width
+        first = columns < chunk_width
+        host = torch.empty((2, stop - start), dtype=patterns[0].dtype)
+        for chunk in range(2):
+            index = (chunk * chunk_width + rows) % patterns[0].numel()
+            host[chunk] = torch.where(first, patterns[0][index], patterns[1][index])
+        return host
+
+    # The layout of the formula is the one of ATen, checked on a small input of the host.
+    short = [pattern[:8].repeat(6)[:44] for pattern in patterns]
+    chunk_width = 44 // 2
+    torch.testing.assert_close(
+        columns_of_the_reference(
+            0, 44, (patterns[0][:8], patterns[1][:8]), chunk_width
+        ),
+        torch.ops.aten._chunk_cat(short, dim=0, num_chunks=2),
+    )
+
+    chunk_width = size // 2
     for start in range(0, size, 2**28):
+        stop = min(start + 2**28, size)
         utils.gems_assert_equal(
-            res_out[:, start : start + 2**28], ref_out[:, start : start + 2**28]
+            res_out[:, start:stop].cpu(),
+            columns_of_the_reference(start, stop, patterns, chunk_width),
         )
 
 

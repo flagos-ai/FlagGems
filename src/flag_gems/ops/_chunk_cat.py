@@ -184,7 +184,7 @@ def _chunk_cat_kernel_multi(
 
     data = tl.load(input_base + after_idx, mask=valid, other=0.0)
     # The storage of a view that carries a lazy conjugate or negative bit holds the
-    # conjugated or negated values.
+    # values without the bit.
     if CONJUGATE:
         data = tl.where(valid & (after_idx % 2 == 1), -data, data)
     if NEGATE:
