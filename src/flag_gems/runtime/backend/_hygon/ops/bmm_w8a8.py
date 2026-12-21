@@ -1,8 +1,8 @@
 # Copyright 2026 FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
 
-from contextlib import contextmanager
 import logging
+from contextlib import contextmanager
 
 import torch
 import triton
@@ -381,9 +381,7 @@ def bmm_channel_int8_persist_swap_kernel(
             pa += 128
 
         rm_g = rm + ROW_OFF
-        w_scale = (
-            tl.load(WS + rn) if ALIGNED_N else tl.load(WS + rn, rn < N, other=0.0)
-        )
+        w_scale = tl.load(WS + rn) if ALIGNED_N else tl.load(WS + rn, rn < N, other=0.0)
         a_scale = (
             tl.load(AS + rm_g) if ALIGNED_M else tl.load(AS + rm_g, rm < M, other=0.0)
         )
@@ -456,12 +454,8 @@ def bmm_channel_int8_swap_kernel(
 
     acc_t = tl.trans(acc)
     rm_g = rm + ROW_OFF
-    a_scale = (
-        tl.load(AS + rm_g) if ALIGNED_M else tl.load(AS + rm_g, rm < M, other=0.0)
-    )
-    w_scale = (
-        tl.load(WS + rn) if ALIGNED_N else tl.load(WS + rn, rn < N, other=0.0)
-    )
+    a_scale = tl.load(AS + rm_g) if ALIGNED_M else tl.load(AS + rm_g, rm < M, other=0.0)
+    w_scale = tl.load(WS + rn) if ALIGNED_N else tl.load(WS + rn, rn < N, other=0.0)
     val = (acc_t.to(tl.float32) * a_scale[:, None] * w_scale[None, :]).to(
         O.dtype.element_ty
     )
@@ -873,12 +867,7 @@ def _dispatch_hygon_bmm(
     # epilogue-bandwidth heavy; swapped 128x128x128 with INT32 MFMA transpose
     # emits vectorized horizontal stores, splitting unaligned M into an aligned
     # main body plus a small tail so the main kernel avoids predicated stores.
-    if (
-        batch == 1
-        and rows >= 8192
-        and columns >= 4096
-        and reduction == 1024
-    ):
+    if batch == 1 and rows >= 8192 and columns >= 4096 and reduction == 1024:
         main_rows_wide = (rows // 128) * 128
         rem_rows_wide = rows - main_rows_wide
         _launch_swap_gemm(
@@ -1047,6 +1036,7 @@ def bmm_w8a8(
     FP32 scales have shapes [B,M] / [B,N], optionally [B,M,1] / [B,1,N].
     Inputs are prequantized; batch broadcasting and autograd are unsupported.
     """
+    logger.debug("GEMS_HYGON BMM_W8A8")
     if activation.ndim != 3 or weight.ndim != 3:
         raise ValueError("expected activation[B,M,K] and weight[B,K,N]")
     batch, rows, reduction = activation.shape
