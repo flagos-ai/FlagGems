@@ -89,12 +89,13 @@ def channel_int8_bmm(
     return flag_gems.bmm_w8a8(activation, weight, activation_scale, weight_scale)
 
 
-def is_hopper_channel_fp8_bmm() -> bool:
-    return (
-        flag_gems.vendor_name == "nvidia"
-        and "bmm_w8a8" in vars(flag_gems)
-        and flag_gems.bmm_w8a8.__module__.endswith("hopper.ops.bmm_w8a8")
-    )
+def uses_channel_fp8_bmm() -> bool:
+    if "bmm_w8a8" not in vars(flag_gems):
+        return False
+    module = flag_gems.bmm_w8a8.__module__
+    if flag_gems.vendor_name == "mthreads":
+        return module.endswith("_mthreads.ops.bmm_w8a8")
+    return flag_gems.vendor_name == "nvidia" and module.endswith("hopper.ops.bmm_w8a8")
 
 
 def native_fp8_bmm(
@@ -166,7 +167,7 @@ class ChannelInt8BmmBenchmark(ParallelBenchmarkMixin, base.Benchmark):
     "baseline",
     (
         ["native_fp8"]
-        if is_hopper_channel_fp8_bmm()
+        if uses_channel_fp8_bmm()
         else (
             ["bf16", "native_int8"] if "bmm_w8a8_int8" in vars(flag_gems) else ["bf16"]
         )
