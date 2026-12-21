@@ -208,6 +208,16 @@ def reference_inputs(op, case, differentiable):
 
 
 def reference_output(op, case, refs):
+    # aclnnNormalFloatTensor rejects an empty std. Keep the candidate on
+    # device and preserve the reference autograd graph across both copies.
+    if (
+        isinstance(refs[0], float)
+        and refs[1].device.type == "npu"
+        and refs[1].numel() == 0
+    ):
+        return case.call(False, refs[0], refs[1].cpu(), **case.kwargs).to(
+            refs[1].device
+        )
     result = case.call(False, *refs, **case.kwargs)
     return result
 
