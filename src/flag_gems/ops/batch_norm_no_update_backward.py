@@ -136,35 +136,35 @@ def batch_norm_no_update_backward_kernel(
     # correction term; it has no dependency on the completed reductions.
     # term1 = sum((input - mean) * inv_std * grad_output)
     # term2 = sum(grad_output)
+    #
+    # Full BLOCK-wide tiles are loaded unmasked (every address is in bounds);
+    # only the ragged tail is walked element-by-element with scalar masked
+    # loads. Ascend's flir TritonToLinalgIncubated asserts on any
+    # tensor-typed masked load whose ``other`` it cannot reduce to a scalar,
+    # so tile-shaped masked loads must not appear in this kernel.
     term1 = tl.zeros([BLOCK], dtype=acc_dtype)
     term2 = tl.zeros([BLOCK], dtype=acc_dtype)
+    tail_term1 = tl.zeros((), dtype=acc_dtype)
+    tail_term2 = tl.zeros((), dtype=acc_dtype)
+
+    full_tiles = chunk_len // BLOCK
 
     for batch in range(0, batch_dim):
-        for n_step in range(0, tl.cdiv(chunk_len, BLOCK)):
-            spatial_offset = chunk_start + n_step * BLOCK + tl.arange(0, BLOCK)
-            # A single 1-D mask: Ascend's TritonToLinalgIncubated lowers the
-            # 1-D masked form, and rejects the broadcast-2-D masked loads in
-            # LoadStoreConverter.
-            mask = spatial_offset < chunk_end
+        row_base = batch * input_batch_stride + input_feat_stride * feat_pid
+        go_row = batch * grad_output_batch_stride + grad_output_feat_stride * feat_pid
+        ig_row = batch * input_grad_batch_stride + input_grad_feat_stride * feat_pid
 
-            row_base = batch * input_batch_stride + input_feat_stride * feat_pid
-            go_row = (
-                batch * grad_output_batch_stride + grad_output_feat_stride * feat_pid
-            )
-            ig_row = batch * input_grad_batch_stride + input_grad_feat_stride * feat_pid
+        for n_step in range(0, full_tiles):
+            spatial_offset = chunk_start + n_step * BLOCK + tl.arange(0, BLOCK)
 
             curr_input = tl.load(
-                input_pointer + row_base + input_spatial_stride * spatial_offset,
-                mask=mask,
-                other=0.0,
+                input_pointer + row_base + input_spatial_stride * spatial_offset
             ).to(acc_dtype)
             curr_pre_lin = (curr_input - running_mean) * inv_std
             curr_grad_output = tl.load(
                 grad_output_pointer
                 + go_row
-                + grad_output_spatial_stride * spatial_offset,
-                mask=mask,
-                other=0.0,
+                + grad_output_spatial_stride * spatial_offset
             ).to(acc_dtype)
 
             term1 += curr_pre_lin * curr_grad_output
@@ -176,11 +176,37 @@ def batch_norm_no_update_backward_kernel(
                     + ig_row
                     + input_grad_spatial_stride * spatial_offset,
                     curr_grad_output * scale,
-                    mask=mask,
                 )
 
-    term1 = tl.sum(term1)
-    term2 = tl.sum(term2)
+        # Ragged tail: one scalar masked load per element. The scalar load
+        # path lowers through a select instead of the tensor masked-fill the
+        # Ascend converter cannot handle.
+        for off in range(chunk_start + full_tiles * BLOCK, chunk_end):
+            in_bounds = off < chunk_end
+            curr_input = tl.load(
+                input_pointer + row_base + input_spatial_stride * off,
+                mask=in_bounds,
+                other=0.0,
+            ).to(acc_dtype)
+            curr_pre_lin = (curr_input - running_mean) * inv_std
+            curr_grad_output = tl.load(
+                grad_output_pointer + go_row + grad_output_spatial_stride * off,
+                mask=in_bounds,
+                other=0.0,
+            ).to(acc_dtype)
+
+            tail_term1 += curr_pre_lin * curr_grad_output
+            tail_term2 += curr_grad_output
+
+            if input_grad_mask:
+                tl.store(
+                    input_grad_pointer + ig_row + input_grad_spatial_stride * off,
+                    curr_grad_output * scale,
+                    mask=in_bounds,
+                )
+
+    term1 = tl.sum(term1) + tail_term1
+    term2 = tl.sum(term2) + tail_term2
 
     if finalize:
         # Single chunk: the per-channel reduction is complete. ``term1`` is the
