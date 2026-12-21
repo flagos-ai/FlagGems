@@ -83,7 +83,11 @@ def zero_workspace_kernel(X, BLOCK_SIZE: tl.constexpr):
 @triton.jit
 def l2_norm_kernel(X, Out, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
     pid = ext.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
-    X = X + pid * N
+    # Clamp the row index used for addressing: rows past M must never be
+    # dereferenced. A masked load can be lowered unpredicated on this backend
+    # (status 700/719), and a whole BLOCK_M row window then reads MBs past the
+    # tensor end.
+    X = X + tl.minimum(pid, M - 1) * N
     Out = Out + pid
     row_mask = pid < M
 
@@ -91,7 +95,7 @@ def l2_norm_kernel(X, Out, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
     for off in range(0, N, BLOCK_N):
         cols = off + tl.arange(0, BLOCK_N)[None, :]
         col_mask = cols < N
-        mask = row_mask and col_mask
+        mask = row_mask & col_mask
 
         a = tl.load(X + cols, mask, other=0.0).to(tl.float32)
         _sum += a * a
@@ -162,7 +166,9 @@ def l2_norm_kernel_2(
 @triton.jit
 def max_norm_kernel(X, Out, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
     pid = ext.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
-    X = X + pid * N
+    # Clamp the row index (see l2_norm_kernel): masked loads are not reliably
+    # predicated on this backend, so out-of-range rows would be dereferenced.
+    X = X + tl.minimum(pid, M - 1) * N
     Out = Out + pid
     row_mask = pid < M
 
@@ -170,7 +176,7 @@ def max_norm_kernel(X, Out, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
     for off in range(0, N, BLOCK_N):
         cols = off + tl.arange(0, BLOCK_N)[None, :]
         col_mask = cols < N
-        mask = row_mask and col_mask
+        mask = row_mask & col_mask
 
         a = tl.load(X + cols, mask, other=0.0).to(tl.float32)
         _max = tl.maximum(tl.abs(a), _max)
@@ -220,7 +226,8 @@ def max_norm_kernel_2(
 @triton.jit
 def min_norm_kernel(X, Out, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
     pid = ext.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
-    X = X + pid * N
+    # Clamp the row index (see l2_norm_kernel).
+    X = X + tl.minimum(pid, M - 1) * N
     Out = Out + pid
     row_mask = pid < M
 
@@ -228,7 +235,7 @@ def min_norm_kernel(X, Out, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
     for off in range(0, N, BLOCK_N):
         cols = off + tl.arange(0, BLOCK_N)[None, :]
         col_mask = cols < N
-        mask = row_mask and col_mask
+        mask = row_mask & col_mask
 
         a = tl.load(X + cols, mask, other=float("inf")).to(tl.float32)
         _min = tl.minimum(tl.abs(a), _min)
@@ -278,7 +285,8 @@ def min_norm_kernel_2(
 @triton.jit
 def l0_norm_kernel(X, Out, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
     pid = ext.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
-    X = X + pid * N
+    # Clamp the row index (see l2_norm_kernel).
+    X = X + tl.minimum(pid, M - 1) * N
     Out = Out + pid
     row_mask = pid < M
 
@@ -286,7 +294,7 @@ def l0_norm_kernel(X, Out, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
     for off in range(0, N, BLOCK_N):
         cols = off + tl.arange(0, BLOCK_N)[None, :]
         col_mask = cols < N
-        mask = row_mask and col_mask
+        mask = row_mask & col_mask
 
         a = tl.load(X + cols, mask, other=0).to(tl.float32)
         _sum += tl.where(a != 0, 1, 0)
@@ -358,7 +366,8 @@ def l0_norm_kernel_2(
 def v_norm_kernel(X, Out, M, N, ord, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
     ord = ord.to(tl.float32)
     pid = ext.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
-    X = X + pid * N
+    # Clamp the row index (see l2_norm_kernel).
+    X = X + tl.minimum(pid, M - 1) * N
     Out = Out + pid
     row_mask = pid < M
 
@@ -366,10 +375,14 @@ def v_norm_kernel(X, Out, M, N, ord, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexp
     for off in range(0, N, BLOCK_N):
         cols = off + tl.arange(0, BLOCK_N)[None, :]
         col_mask = cols < N
-        mask = row_mask and col_mask
+        mask = row_mask & col_mask
 
-        a = tl.load(X + cols, mask, other=0.0).to(tl.float32)
-        _sum += pow(tl.abs(a), ord)
+        # For ord < 0 a masked-out lane seeded with 0.0 would compute
+        # 0.0 ** (-2) = inf and poison the whole row's sum (out becomes 0.0).
+        # Seed the padding with 1.0 (1.0 ** ord == 1.0 for every ord, so no
+        # inf/NaN is ever produced) and zero the contribution explicitly.
+        a = tl.load(X + cols, mask, other=1.0).to(tl.float32)
+        _sum += tl.where(mask, pow(tl.abs(a), ord), 0.0)
     sum = tl.sum(_sum, axis=1)
     out = pow(sum, 1 / ord)[:, None]
     tl.store(Out, out, row_mask)
@@ -387,8 +400,11 @@ def l1_norm_kernel_1(
     Mid = Mid + pid
     mask = offset < M
 
-    x = tl.load(X, mask=mask, other=0.0).to(tl.float32)
-    mid = tl.sum(pow(tl.abs(x), ord))
+    # Seed the padding with 1.0 (1.0 ** ord == 1.0) so an ord < 0 lane never
+    # evaluates 0.0 ** ord == inf; its contribution is zeroed explicitly (see
+    # v_norm_kernel).
+    x = tl.load(X, mask=mask, other=1.0).to(tl.float32)
+    mid = tl.sum(tl.where(mask, pow(tl.abs(x), ord), 0.0))
     tl.store(Mid, mid)
 
 
@@ -721,6 +737,65 @@ def _l2_flat_merge_tail_final_kernel(
     tl.store(Out, tl.sqrt(ft))
 
 
+@libentry()
+@triton.jit
+def _l2_final_f32_kernel(
+    Partial, Out, N, BLOCK: tl.constexpr, SQUARE: tl.constexpr, SQRT_: tl.constexpr
+):
+    """Single-block f32 reduction of at most ``BLOCK`` (<=8192) values.
+
+    Addresses are clamped to the last valid lane and the padded lanes are
+    zeroed with a value-level ``tl.where``, so the load stays in bounds even
+    when the backend lowers masked loads unpredicated.  Used for the TLE flat
+    path's partial scalarise (SQRT_=True) and its residual tail (SQUARE=True),
+    replacing the loop-based kernels whose two dynamic loops cost more than
+    the TLE pass they replace.
+    """
+    offs = tl.arange(0, BLOCK)
+    v = tl.load(Partial + tl.minimum(offs, N - 1))
+    v = tl.where(offs < N, v, 0.0)
+    if SQUARE:
+        v = v * v
+    total = tl.sum(v)
+    if SQRT_:
+        total = tl.sqrt(total)
+    tl.store(Out, total)
+
+
+def _l2_reduce_f32(mid, mid_cnt, out):
+    """Reduce ``mid_cnt`` f32 partials (plain sums) into ``out`` with the same
+    Triton staging `_l2_flat` uses for its stage 2 and a single-block final."""
+    while mid_cnt > _L2_BLOCK:
+        rows2 = mid_cnt // _L2_BLOCK
+        rem2 = mid_cnt - rows2 * _L2_BLOCK
+        next_cnt = rows2 + (1 if rem2 else 0)
+        nxt = torch.empty_strided(
+            (next_cnt,), (1,), dtype=torch.float32, device=mid.device
+        )
+        if rows2:
+            _l2_flat_blk_kernel[(rows2,)](
+                mid, nxt, _L2_BLOCK, SQUARED=False, buffer_size_limit=2048
+            )
+        if rem2:
+            _l2_flat_tail_kernel[(1,)](
+                mid[rows2 * _L2_BLOCK :],
+                nxt[rows2:],
+                rem2,
+                SQUARED=False,
+                VEC=_l2_pick(rem2),
+            )
+        mid = nxt
+        mid_cnt = next_cnt
+    _l2_final_f32_kernel[(1,)](
+        mid,
+        out,
+        mid_cnt,
+        BLOCK=triton.next_power_of_2(mid_cnt),
+        SQUARE=False,
+        SQRT_=True,
+    )
+
+
 def _l2_flat(x, out):
     """Compute ||x||_2 over the whole flat contiguous x into scalar out."""
     n = x.numel()
@@ -909,14 +984,15 @@ def l2_dim_mask_kernel(
     the only load shape measured exact on this backend, with a bounded pow2
     BLOCK_M instead of the generic unbounded next_pow2(cdiv(M, 12))."""
     pid = ext.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
-    Xp = X + pid * N
+    # Clamp the row index (see l2_norm_kernel).
+    Xp = X + tl.minimum(pid, M - 1) * N
     Outp = Out + pid
     row_mask = pid < M
     _sum = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
     for off in range(0, N, BLOCK_N):
         cols = off + tl.arange(0, BLOCK_N)[None, :]
         col_mask = cols < N
-        mask = row_mask and col_mask
+        mask = row_mask & col_mask
         a = tl.load(Xp + cols, mask, other=0.0).to(tl.float32)
         _sum += a * a
     s = tl.sum(_sum, axis=1)
@@ -1198,6 +1274,13 @@ def _tle_flat(x, out, dtype):
     if dtype != x.dtype:
         return False
     n = x.numel()
+    if n < 64:
+        # Tiny flat L2: the single-row TLE tile above is forced to a 64-lane
+        # block over a shorter row and writes through a 1-D [1] block
+        # descriptor; that edge shape faults on some runtime builds
+        # (status 719). The launch floor dominates at this size anyway, so
+        # fall back to the plain Triton flat kernel.
+        return False
     if n <= _TLE_FLAT_SINGLE_MAX:
         # Single-launch small flat L2: ONE program streams [1, YBLOCK] tiles
         # (XBLOCK=1 so the row axis never overruns), squares + reduces the
@@ -1272,64 +1355,24 @@ def _tle_flat(x, out, dtype):
         isCloseCoreTiling=False,
     )
     if r:
-        yb_t = 1 << (
-            int(r).bit_length() - 1
-        )  # pow2 floor, <= r: zero-fill covers the rest
-        x_t = x1[R * ncols :].view(1, r)
-        sq_t = sq[R:]
-        _tle_norm_row_kernel[(1,)](
-            _tle_desc_cache.get(
-                (x_t.data_ptr(), (1, r), (r, 1), dtype, (1, yb_t)),
-                lambda: TensorDescriptor.from_tensor(x_t, block_shape=[1, yb_t]),
-            ),
-            _tle_desc_cache.get(
-                (sq_t.data_ptr(), (1,), (1,), torch.float32, (1,)),
-                lambda: TensorDescriptor.from_tensor(sq_t, block_shape=[1]),
-            ),
+        # The tail used to run the TLE kernel with a block-[1] descriptor on the
+        # 1-element scratch slot; that descriptor copy faults on the released
+        # XPU runtime (status 714/719). The pure-Triton exact tail is
+        # equivalent and needs no descriptor.
+        _l2_final_f32_kernel[(1,)](
+            x1[R * ncols :],
+            sq[R:],
             r,
-            1,
-            yb_t,
-            2,
-            _TLE_NORM_DTYPE[dtype],
-            r % yb_t != 0,
-            True,
-            isCloseCoreTiling=False,
+            BLOCK=triton.next_power_of_2(r),
+            SQUARE=True,
+            SQRT_=False,
         )
-    # phase 2: scalarise f32 sq straight into `out` (XBLOCK=1 so no row
-    # overrun: every row counts). C_DTYPE = the output element type, so the
-    # kernel writes the final dtype directly -- no `to`/`copy_` after the
-    # launch, whose aten calls are intercepted by use_gems and recompile per
-    # call (~40-80us each, measured on this XPU).
-    yb2 = (128 * 1024) // 4  # f32: one row per 128KB stage
-    if yb2 > m2:
-        yb2 = m2
-    yb2 = 1 << (int(yb2).bit_length() - 1)
-    if yb2 < 64:
-        yb2 = 64
-    if yb2 > 32768:
-        yb2 = 32768
-    sq_2 = sq.view(1, m2)
-    out_v = out.view(-1)
-    _tle_norm_row_kernel[(1,)](
-        _tle_desc_cache.get(
-            (sq_2.data_ptr(), (1, m2), (m2, 1), torch.float32, (1, yb2)),
-            lambda: TensorDescriptor.from_tensor(sq_2, block_shape=[1, yb2]),
-        ),
-        _tle_desc_cache.get(
-            (out_v.data_ptr(), (1,), (1,), dtype, (1,)),
-            lambda: TensorDescriptor.from_tensor(out_v, block_shape=[1]),
-        ),
-        m2,
-        1,
-        yb2,
-        2,
-        tl.float32,
-        m2 % yb2 != 0,
-        False,
-        False,
-        C_DTYPE=_TLE_NORM_DTYPE[dtype],
-        isCloseCoreTiling=False,
-    )
+    # phase 2: scalarise the f32 partials with the pure-Triton reduction used
+    # by `_l2_flat`. The former TLE scalarise ran a single row through a
+    # block-[1] output descriptor, which faults on the released XPU runtime
+    # (status 714/719); the partial count is small, so the Triton reduce is
+    # both safe and fast.
+    _l2_reduce_f32(sq, m2, out)
     return True
 
 
