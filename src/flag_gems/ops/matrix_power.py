@@ -21,14 +21,20 @@ import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
 
 logger = logging.getLogger(__name__)
 
 
-@triton.autotune(
+@libentry()
+@libtuner(
     configs=runtime.get_tuned_config("matrix_power_bmm"),
     key=["M", "N", "K"],
+    # FlagTree AABS shrinks tl.arange(0, TILE_K) to the runtime K; for K < 16
+    # that produces a tl.dot with an illegal reduction length (assertion
+    # "K >= 16"). Keep the configured TILE_K instead.
+    disable_aabs=True,
 )
 @triton.jit
 def bmm_kernel(
