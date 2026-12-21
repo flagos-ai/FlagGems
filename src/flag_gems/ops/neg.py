@@ -176,6 +176,20 @@ def neg_func(x):
     return _negative_value(x)
 
 
+def _negate_into(source, out):
+    """Write ``-source`` into ``out`` and return ``out``; a complex tensor is negated as its two planes."""
+    if source.is_complex():
+        neg_func(torch.view_as_real(source), out0=torch.view_as_real(out))
+        return out
+    return neg_func(source, out0=out)
+
+
+def _neg_impl(inp):
+    if inp.is_complex():
+        return _negate_into(inp, torch.empty_like(inp))
+    return neg_func(inp)
+
+
 try:
     from torch._subclasses.functional_tensor import FunctionalTensor
 except ImportError:
@@ -195,7 +209,7 @@ def _needs_graph_op(inp):
 @torch.library.custom_op("flag_gems::_neg_graph_v1", mutates_args=())
 def _neg_graph(inp: torch.Tensor) -> torch.Tensor:
     # Opaque to tracing: only real tensors reach the original Triton wrapper.
-    return neg_func(inp)
+    return _neg_impl(inp)
 
 
 @_neg_graph.register_fake
@@ -211,8 +225,7 @@ _neg_graph.register_autograd(_neg_graph_backward)
 
 
 def _neg_inplace_graph_impl(inp):
-    neg_func(inp, out0=inp)
-    return inp
+    return _negate_into(inp, inp)
 
 
 def _neg_inplace_graph_fake(inp):
@@ -273,14 +286,14 @@ def neg(A):
     logger.debug("GEMS NEG")
     if torch.is_grad_enabled() and A.requires_grad:
         return NegFunction.apply(A)
-    return neg_func(A)
+    return _neg_impl(A)
 
 
 def neg_(A):
     if _needs_graph_op(A):
         return torch.ops.flag_gems._neg_inplace_graph_v1.default(A)
     logger.debug("GEMS NEG_")
-    return neg_func(A, out0=A)
+    return _negate_into(A, A)
 
 
 class NegInplaceFunction(torch.autograd.Function):
@@ -304,8 +317,9 @@ class NegFunction(torch.autograd.Function):
         if _needs_graph_op(A):
             ctx.backward_plan = None
             return _neg_graph(A)
-        ctx.backward_plan = _make_negative_backward(A)
-        return neg_func(A)
+        # The plan launches a kernel of real values: a complex gradient takes the path of the forward.
+        ctx.backward_plan = None if A.is_complex() else _make_negative_backward(A)
+        return _neg_impl(A)
 
     @staticmethod
     def backward(ctx, grad_output):
