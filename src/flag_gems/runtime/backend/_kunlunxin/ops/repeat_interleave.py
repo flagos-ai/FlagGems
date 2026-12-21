@@ -73,6 +73,13 @@ def repeat_interleave_self_int_kernel(
 
 def repeat_interleave_self_int(inp, repeats, dim=None, *, output_size=None):
     logger.debug("GEMS_KUNLUNXIN REPEAT_INTERLEAVE_SELF_INT")
+    # ``repeat_interleave`` is a fallthrough op at the Negative and Conjugate
+    # dispatch keys of ATen, so a view with such a bit reaches this kernel as
+    # its storage; materialise the values it stands for (#12721).
+    if inp.is_neg() or inp.is_conj():
+        materialised = torch.empty_like(inp)
+        materialised.copy_(inp)
+        inp = materialised
     if dim is None:
         inp = inp.flatten()
         dim = 0
@@ -238,6 +245,13 @@ def repeat_interleave_self_tensor_kernel(
 
 def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
     logger.debug("GEMS_KUNLUNXIN REPEAT_INTERLEAVE_SELF_TENSOR")
+    # ``repeat_interleave`` is a fallthrough op at the Negative and Conjugate
+    # dispatch keys of ATen, so a view with such a bit reaches this kernel as
+    # its storage; materialise the values it stands for (#12721).
+    if inp.is_neg() or inp.is_conj():
+        materialised = torch.empty_like(inp)
+        materialised.copy_(inp)
+        inp = materialised
 
     if dim is None:
         inp = inp.flatten()
