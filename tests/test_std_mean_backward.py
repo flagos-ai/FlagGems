@@ -155,8 +155,18 @@ def test_std_mean_backward_mean_only_nonfinite_std(value, dim):
 @pytest.mark.parametrize("output", ["std", "mean", "both"])
 @pytest.mark.parametrize("dim", [None, -1])
 def test_std_mean_backward_complex(dtype, output, dim):
-    inp = torch.randn(3, 4, dtype=dtype, device=flag_gems.device).requires_grad_()
-    ref_inp = utils.to_reference(inp, True)
+    is_ascend = flag_gems.vendor_name == "ascend"
+    if is_ascend and dtype == torch.complex128:
+        pytest.skip("complex128 is not supported on Ascend")
+    if flag_gems.vendor_name == "enflame" and dtype == torch.complex128:
+        pytest.skip(
+            "enflame GCU has no native FP64 arithmetic; "
+            "complex128 std_mean cannot be compiled on this backend"
+        )
+    sample_device = "cpu" if is_ascend else flag_gems.device
+    sample = torch.randn(3, 4, dtype=dtype, device=sample_device)
+    inp = sample.to(flag_gems.device).detach().requires_grad_()
+    ref_inp = utils.to_reference(sample, True).detach().requires_grad_()
     ref = torch.std_mean(ref_inp, dim=dim, correction=1)
     lib = torch.library.Library("aten", "IMPL")
     try:
@@ -167,10 +177,15 @@ def test_std_mean_backward_complex(dtype, output, dim):
     indices = {"std": (0,), "mean": (1,), "both": (0, 1)}[output]
     outputs = tuple(res[i] for i in indices)
     refs = tuple(ref[i] for i in indices)
-    grads = tuple(torch.randn_like(value) for value in outputs)
+    grads = tuple(
+        torch.randn(value.shape, dtype=value.dtype, device=sample_device).to(
+            value.device
+        )
+        for value in outputs
+    )
     actual = torch.autograd.grad(outputs, inp, grads)[0]
     expected = torch.autograd.grad(
-        refs, ref_inp, tuple(utils.to_reference(g, True) for g in grads)
+        refs, ref_inp, tuple(grad.to(value) for grad, value in zip(grads, refs))
     )[0]
     utils.gems_assert_close(actual, expected.to(dtype=actual.dtype), dtype, atol=2e-5)
 

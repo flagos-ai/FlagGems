@@ -113,6 +113,7 @@ from .mm import mm, mm_out
 from .mvlgamma import run as mvlgamma
 from .nanmedian import nanmedian, nanmedian_dim, nanmedian_dim_values, nanmedian_out
 from .narrow_copy import narrow_copy
+from .nested_view_from_jagged_copy import _nested_view_from_jagged_copy
 from .nonzero_numpy import nonzero_numpy
 from .not_equal import not_equal
 from .pad_sequence import pad_sequence
@@ -188,6 +189,7 @@ __all__ = [
     "_fused_adamw_",
     "_fused_adamw__tensor_lr",
     "_native_batch_norm_legit_functional",
+    "_nested_view_from_jagged_copy",
     "_thnn_fused_lstm_cell_backward_impl",
     "_unsafe_masked_index_put_accumulate",
     "acos_",
