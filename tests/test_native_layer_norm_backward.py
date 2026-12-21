@@ -519,7 +519,18 @@ def test_empty_normalized_dimension(dtype, shape, normalized, affine, mask):
 
 
 @pytest.mark.native_layer_norm_backward
-@pytest.mark.parametrize("layout", ["input", "grad", "weight", "negative"])
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "input",
+        "grad",
+        "weight",
+        "negative",
+        "negative_input",
+        "negative_grad",
+        "negative_weight",
+    ],
+)
 def test_strided_layer_norm_gradients(layout):
     device = flag_gems.device
     x = torch.arange(30.0, device=device).reshape(2, 5, 3).transpose(1, 2)
@@ -534,8 +545,12 @@ def test_strided_layer_norm_gradients(layout):
         if layout == "weight"
         else torch.ones(5, device=device)
     )
-    if layout == "negative":
-        x, g, w = x._neg_view(), g._neg_view(), w._neg_view()
+    if layout in ("negative", "negative_input"):
+        x = x._neg_view()
+    if layout in ("negative", "negative_grad"):
+        g = g._neg_view()
+    if layout in ("negative", "negative_weight"):
+        w = w._neg_view()
     b = torch.zeros_like(w)
     _, mean, rstd = torch.native_layer_norm(x, shape, w, b, 1e-5)
     args = (g, x, shape, mean, rstd, w, b, (True, True, True))

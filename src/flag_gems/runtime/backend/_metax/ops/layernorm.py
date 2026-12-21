@@ -477,11 +477,11 @@ def layer_norm_backward(
             grad_out, input, normalized_shape, mean, rstd, weight, bias, output_mask
         )
 
-    grad_out = contiguous(grad_out)
-    input = contiguous(input)
-    mean = contiguous(mean)
-    rstd = contiguous(rstd)
-    weight = None if weight is None else contiguous(weight)
+    grad_out = contiguous(grad_out.resolve_neg())
+    input = contiguous(input.resolve_neg())
+    mean = contiguous(mean.resolve_neg())
+    rstd = contiguous(rstd.resolve_neg())
+    weight = None if weight is None else contiguous(weight.resolve_neg())
     bias = None if bias is None else contiguous(bias)
 
     N = math.prod(normalized_shape)
