@@ -380,7 +380,7 @@ def test_mode_backward_matches_value_selecting_helper(dtype, dim, keepdim):
     assert res_grad.shape == inp.shape
     assert res_grad.dtype == inp.dtype
     assert res_grad.stride() == ref_grad.stride()
-    assert torch.equal(res_grad, ref_grad)
+    utils.gems_assert_equal(res_grad, utils.to_reference(ref_grad))
 
 
 @pytest.mark.mode_backward
@@ -400,7 +400,7 @@ def test_mode_backward_gradient_attribution(dtype, keepdim):
     expected = torch.zeros(shape, dtype=dtype, device=flag_gems.device).scatter(
         1, index, upstream
     )
-    assert torch.equal(grad, expected)
+    utils.gems_assert_equal(grad, utils.to_reference(expected))
 
 
 @pytest.mark.mode_backward
@@ -417,10 +417,10 @@ def test_mode_backward_repeated_values(dtype):
     expected = torch.zeros_like(inp).scatter(
         1, indices.unsqueeze(1), out_grad.unsqueeze(1)
     )
-    assert torch.equal(grad, expected)
+    utils.gems_assert_equal(grad, utils.to_reference(expected))
     # the reported index must actually hold a mode value
     gathered = inp.gather(1, indices.unsqueeze(1)).squeeze(1)
-    assert torch.equal(gathered, values)
+    utils.gems_assert_equal(gathered, utils.to_reference(values))
     utils.gems_assert_close(
         values, torch.mode(utils.to_reference(inp, True), dim=1).values, dtype
     )

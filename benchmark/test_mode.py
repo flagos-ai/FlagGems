@@ -110,6 +110,10 @@ def _mode_backward_gems(inp, dim=-1):
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
 )
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend uses vendor mode override without ModeFunction autograd bridge",
+)
 def test_perf_mode_backward(dtype):
     """Autograd latency of the mode backward.
 
