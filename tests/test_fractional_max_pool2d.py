@@ -223,3 +223,32 @@ def test_fractional_max_pool2d_backward_ascend_grid(planes, caplog):
         )
     assert f"{utils.gems_log_prefix(op)} FRACTIONAL_MAX_POOL2D_BACKWARD" in caplog.text
     utils.gems_assert_equal(result, ref)
+
+
+@pytest.mark.fractional_max_pool2d_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend backend regression"
+)
+@pytest.mark.parametrize("height,width", [(31, 35), (71, 73)])
+def test_fractional_max_pool2d_backward_external_indices(height, width):
+    # Exercise repeated destinations, non-contiguous sources and updates
+    # outside the nominal windows, including a span larger than a UB tile.
+    x = torch.empty((1, 3, height, width))
+    size = (height // 2, width // 2)
+    shape = (1, 3, *size)
+    count = size[0] * size[1]
+    grad = torch.arange(3 * count, dtype=x.dtype).view(shape) % 11
+    indices = torch.arange(count).view(1, 1, *size).expand(shape).clone()
+    indices[:, 0] = 0
+    indices[:, 1, :, ::2] = height * width - 1
+    indices[:, 2] = (indices[:, 2] * 17) % (height * width)
+    ref = torch.ops.aten.fractional_max_pool2d_backward(grad, x, [2, 2], size, indices)
+    device = flag_gems.device
+    actual = flag_gems.fractional_max_pool2d_backward(
+        grad.to(device).transpose(-1, -2).contiguous().transpose(-1, -2),
+        x.to(device),
+        2,
+        size,
+        indices.to(device).transpose(-1, -2).contiguous().transpose(-1, -2),
+    )
+    utils.gems_assert_equal(actual, ref)

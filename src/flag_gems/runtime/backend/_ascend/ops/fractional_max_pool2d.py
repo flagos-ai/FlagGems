@@ -5,6 +5,7 @@ import logging
 
 import torch
 import triton
+import triton.experimental.tle as tle
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
@@ -15,7 +16,8 @@ from .uniform import uniform_
 
 logger = logging.getLogger(__name__)
 
-_MAX_STAGED_PLANE = 256
+_OUTPUT_TILE = 1024
+_MAX_PLANES = 128
 _MAX_STAGED_ROW = 256
 _STAGED_TILE_SIZE = 4096
 _DIRECT_BLOCK_SIZE = 256
@@ -209,6 +211,7 @@ def _fractional_max_pool2d_rows(
     sample_stride_axis,
     return_indices: tl.constexpr,
     block_rows: tl.constexpr,
+    block_in: tl.constexpr,
     block_out: tl.constexpr,
 ):
     for pid in range(tl.program_id(0), tl.cdiv(rows, block_rows), tl.num_programs(0)):
@@ -225,20 +228,21 @@ def _fractional_max_pool2d_rows(
         row_valid &= (start_y >= 0) & (start_y <= height - 2)
 
         start_x = _window_start(out_x[None, :], sample_w[:, None], width, 2, out_w)
-        valid = row_valid[:, None] & (out_x[None, :] < out_w)
-        valid &= (start_x >= 0) & (start_x <= width - 2)
-        # Compute the translated address for each valid window. Device loads
-        # stay inside the two actual rows and need no padded UB gather.
-        base = ((plane * height + start_y) * width)[:, None] + start_x
-        top_left = tl.load(inp + base, valid, other=-float("inf")).to(tl.float32)
-        top_right = tl.load(inp + base + 1, valid, other=-float("inf")).to(tl.float32)
-        bottom_left = tl.load(inp + base + width, valid, other=-float("inf")).to(
-            tl.float32
+        # Load each input row contiguously. Padded output lanes must have
+        # safe UB addresses even though the final store is masked.
+        col = tl.where((start_x >= 0) & (start_x < width - 1), start_x, 0)
+        lane = tl.arange(0, block_in)
+        base = (plane * height + start_y) * width
+        ptr = inp + base[:, None] + lane[None, :]
+        active = row_valid[:, None] & (lane[None, :] < width)
+        upper = tl.load(ptr, active, other=0).to(tl.float32)
+        lower = tl.load(ptr + width, active, other=0).to(tl.float32)
+        value, dx, dy = _pool_2x2(
+            tl.gather(upper, col, axis=1),
+            tl.gather(upper, col + 1, axis=1),
+            tl.gather(lower, col, axis=1),
+            tl.gather(lower, col + 1, axis=1),
         )
-        bottom_right = tl.load(inp + base + width + 1, valid, other=-float("inf")).to(
-            tl.float32
-        )
-        value, dx, dy = _pool_2x2(top_left, top_right, bottom_left, bottom_right)
         offset = row[:, None] * out_w + out_x[None, :]
         mask = (row[:, None] < rows) & (out_x[None, :] < out_w)
         tl.store(output + offset, value, mask)
@@ -249,83 +253,71 @@ def _fractional_max_pool2d_rows(
 
 
 @libentry()
-@triton.jit(
-    do_not_specialize=[
-        "planes",
-        "channels",
-        "height",
-        "width",
-        "out_h",
-        "out_w",
-        "sample_stride_n",
-        "sample_stride_c",
-        "sample_stride_axis",
-    ]
-)
+@triton.jit(do_not_specialize=["planes", "height", "width", "out_h", "out_w", "group"])
 def _fractional_max_pool2d_planes(
     inp,
     samples,
     output,
     indices,
     planes,
-    channels,
     height,
     width,
     out_h,
     out_w,
-    sample_stride_n,
-    sample_stride_c,
-    sample_stride_axis,
+    group,
     return_indices: tl.constexpr,
-    block_planes: tl.constexpr,
     block_in: tl.constexpr,
     block_out: tl.constexpr,
+    block_samples: tl.constexpr,
 ):
-    for pid in range(
-        tl.program_id(0), tl.cdiv(planes, block_planes), tl.num_programs(0)
-    ):
-        plane = pid * block_planes + tl.arange(0, block_planes)
-        valid = plane < planes
-        n = plane // channels
-        c = plane % channels
-        sample_base = samples + n * sample_stride_n + c * sample_stride_c
-        sample_w = tl.load(sample_base, valid, other=0)
-        sample_h = tl.load(sample_base + sample_stride_axis, valid, other=0)
-
-        out_pos = tl.arange(0, block_out)
-        start_y = _window_start(
-            out_pos[None, :] // out_w, sample_h[:, None], height, 2, out_h
+    # Pack consecutive planes without per-row padding. A block may read
+    # ahead into the next plane, but only its own valid windows are used.
+    area = height * width
+    pooled = out_h * out_w
+    src = tl.arange(0, block_in)
+    dst = tl.arange(0, block_out)
+    plane = tl.minimum(dst // pooled, group - 1)
+    pos = dst - plane * pooled
+    row = pos // out_w
+    col = pos - row * out_w
+    buf = tle.dsa.alloc(
+        [block_in], dtype=inp.dtype.element_ty, mem_addr_space=tle.dsa.ascend.UB
+    )
+    for pid in range(tl.program_id(0), tl.cdiv(planes, group), tl.num_programs(0)):
+        first = pid * group
+        count = tl.minimum(group, planes - first)
+        lane = tl.arange(0, block_samples)
+        sw = tl.load(samples + first * 2 + 2 * lane, lane < count, 0)
+        sh = tl.load(samples + first * 2 + 2 * lane + 1, lane < count, 0)
+        sy = _window_start(row, tl.gather(sh, plane, axis=0), height, 2, out_h)
+        sx = _window_start(col, tl.gather(sw, plane, axis=0), width, 2, out_w)
+        start = sy * width + sx
+        valid = (
+            (dst < count * pooled)
+            & (sy >= 0)
+            & (sx >= 0)
+            & (sy < height - 1)
+            & (sx < width - 1)
         )
-        start_x = _window_start(
-            out_pos[None, :] % out_w, sample_w[:, None], width, 2, out_w
+        # Even the inactive lanes of a gather must address allocated UB.
+        win = tl.where(valid, plane * area + start, 0)
+        if (planes - first) * area >= block_in:
+            tle.dsa.copy(inp + first * area + src, buf, [block_in])
+            data = tle.dsa.to_tensor(buf).to(tl.float32)
+        else:
+            data = tl.load(inp + first * area + src, src < count * area, 0).to(
+                tl.float32
+            )
+        val, dx, dy = _pool_2x2(
+            tl.gather(data, win, axis=0),
+            tl.gather(data, win + 1, axis=0),
+            tl.gather(data, win + width, axis=0),
+            tl.gather(data, win + width + 1, axis=0),
         )
-        start = tl.broadcast_to(start_y * width + start_x, (block_planes, block_out))
-        legal = (
-            (out_pos[None, :] < out_h * out_w)
-            & (start_y >= 0)
-            & (start_y <= height - 2)
-            & (start_x >= 0)
-            & (start_x <= width - 2)
-        )
-        win = tl.where(legal, start, 0)
-
-        in_pos = tl.arange(0, block_in)
-        data = tl.load(
-            inp + plane[:, None] * (height * width) + in_pos[None, :],
-            valid[:, None] & (in_pos[None, :] < height * width),
-            other=0,
-        ).to(tl.float32)
-        value, dx, dy = _pool_2x2(
-            tl.gather(data, win, axis=1),
-            tl.gather(data, win + 1, axis=1),
-            tl.gather(data, win + width, axis=1),
-            tl.gather(data, win + width + 1, axis=1),
-        )
-        offset = plane[:, None] * (out_h * out_w) + out_pos[None, :]
-        mask = valid[:, None] & (out_pos[None, :] < out_h * out_w)
-        tl.store(output + offset, value, mask)
+        offset = first * pooled + dst
+        tl.store(output + offset, val, dst < count * pooled)
         if return_indices:
-            tl.store(indices + offset, start + dy * width + dx, mask)
+            tl.store(indices + offset, start + dy * width + dx, dst < count * pooled)
 
 
 def fractional_max_pool2d(
@@ -377,7 +369,7 @@ def fractional_max_pool2d(
 
     if _random_samples is None:
         _random_samples = torch.empty(
-            (batches, channels, 2), dtype=torch.float32, device=input.device
+            (batches, channels, 2), dtype=input.dtype, device=input.device
         )
         if _random_samples.numel():
             uniform_(_random_samples)
@@ -431,59 +423,54 @@ def fractional_max_pool2d(
         if stage_input:
             area = height * width
             output_area = out_h * out_w
-            element_bytes = input.element_size()
-            aligned_plane = (
-                area <= 1024
-                and output_area <= 256
-                and area * element_bytes % 32 == 0
-                and output_area * element_bytes % 32 == 0
+            group = min(
+                _MAX_PLANES, _STAGED_TILE_SIZE // area, _OUTPUT_TILE // output_area
             )
-            tile_size = _STAGED_TILE_SIZE
-            if area <= _MAX_STAGED_PLANE or aligned_plane:
-                kernel = _fractional_max_pool2d_planes
-                input_span, output_span = area, output_area
-                groups = batches * channels
-                if area > _MAX_STAGED_PLANE:
-                    # Load two aligned planes per block to bound UB use.
-                    tile_size = 2 * triton.next_power_of_2(area)
-                else:
-                    # Bound live per-output coordinates and four gather tiles.
-                    block_capacity = max(1, 1024 // triton.next_power_of_2(output_area))
-                    tile_size = min(
-                        tile_size, block_capacity * triton.next_power_of_2(area)
-                    )
+            if group and _random_samples.is_contiguous():
+                planes = batches * channels
+                programs = min(grid_limit, triton.cdiv(planes, group))
+                _fractional_max_pool2d_planes[(programs,)](
+                    input,
+                    _random_samples,
+                    output,
+                    indices,
+                    planes,
+                    height,
+                    width,
+                    out_h,
+                    out_w,
+                    group,
+                    return_indices,
+                    _STAGED_TILE_SIZE,
+                    _OUTPUT_TILE,
+                    _MAX_PLANES,
+                    enable_fp_fusion=False,
+                    multibuffer=False,
+                )
             else:
-                kernel = _fractional_max_pool2d_rows
-                input_span, output_span = width, out_w
-                groups = batches * channels * out_h
-            block_in = triton.next_power_of_2(input_span)
-            block_out = triton.next_power_of_2(output_span)
-            block_groups = tile_size // block_in
-            launch_options = {}
-            if kernel is _fractional_max_pool2d_rows:
-                block_groups = min(block_groups, max(2, 512 // block_in))
-                tile_args = (block_groups, block_out)
-                launch_options["multibuffer"] = False
-            else:
-                tile_args = (block_groups, block_in, block_out)
-            programs = triton.cdiv(groups, block_groups)
-            kernel[(min(programs, grid_limit),)](
-                input,
-                _random_samples,
-                output,
-                indices,
-                groups,
-                channels,
-                height,
-                width,
-                out_h,
-                out_w,
-                *sample_strides,
-                return_indices,
-                *tile_args,
-                enable_fp_fusion=False,
-                **launch_options,
-            )
+                rows = batches * channels * out_h
+                block_out = 128 if out_w <= 128 else _MAX_STAGED_ROW
+                block_rows = _OUTPUT_TILE // block_out
+                programs = min(grid_limit, triton.cdiv(rows, block_rows))
+                _fractional_max_pool2d_rows[(programs,)](
+                    input,
+                    _random_samples,
+                    output,
+                    indices,
+                    rows,
+                    channels,
+                    height,
+                    width,
+                    out_h,
+                    out_w,
+                    *sample_strides,
+                    return_indices,
+                    block_rows,
+                    _MAX_STAGED_ROW,
+                    block_out,
+                    enable_fp_fusion=False,
+                    multibuffer=False,
+                )
             return (output, indices) if return_indices else output
         block = _DIRECT_BLOCK_SIZE
         _fractional_max_pool2d_kernel[(min(grid_limit, triton.cdiv(total, block)),)](
