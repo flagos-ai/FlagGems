@@ -35,7 +35,11 @@ from .acos_ import acos_
 from .acosh import acosh
 from .acosh_ import acosh_
 from .adaptive_avg_pool2d import adaptive_avg_pool2d
-from .adaptive_avg_pool3d_out import adaptive_avg_pool3d_out
+from .adaptive_avg_pool3d_out import (
+    _adaptive_avg_pool3d,
+    adaptive_avg_pool3d,
+    adaptive_avg_pool3d_out,
+)
 from .adaptive_max_pool3d import adaptive_max_pool3d
 from .add import add
 from .add_relu_ import add_relu_
@@ -597,6 +601,7 @@ from .zeros_like import zeros_like
 
 __all__ = [
     "__ilshift__",
+    "_adaptive_avg_pool3d",
     "_adaptive_avg_pool3d_backward",
     "_add_relu",
     "_aminmax",
@@ -632,6 +637,7 @@ __all__ = [
     "acosh",
     "acosh_",
     "adaptive_avg_pool2d",
+    "adaptive_avg_pool3d",
     "adaptive_avg_pool3d_backward_grad_input",
     "adaptive_avg_pool3d_out",
     "adaptive_max_pool3d",
