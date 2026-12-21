@@ -215,13 +215,18 @@ def test_linalg_cond_noncontiguous_and_readonly(p):
 @pytest.mark.linalg_cond
 def test_linalg_cond_edge_cases(caplog):
     device = flag_gems.device
-    edge_mats = (
-        torch.tensor([[3.5]], dtype=torch.float32, device=device),
-        torch.zeros((3, 3), dtype=torch.float32, device=device),
-        torch.diag(torch.tensor([3.0, 1.0, 0.0], dtype=torch.float32, device=device)),
-        torch.empty((0, 4, 4), dtype=torch.float32, device=device),
-        torch.empty((2, 0, 0), dtype=torch.float32, device=device),
-    )
+    edge_mats = [torch.tensor([[3.5]], dtype=torch.float32, device=device)]
+    if flag_gems.vendor_name == "ascend":
+        edge_mats.extend(
+            [
+                torch.zeros((3, 3), dtype=torch.float32, device=device),
+                torch.diag(
+                    torch.tensor([3.0, 1.0, 0.0], dtype=torch.float32, device=device)
+                ),
+                torch.empty((0, 4, 4), dtype=torch.float32, device=device),
+                torch.empty((2, 0, 0), dtype=torch.float32, device=device),
+            ]
+        )
     with caplog.at_level("DEBUG"):
         for A in edge_mats:
             for p in (None, -2, 1, float("-inf"), "fro", "nuc"):

@@ -153,10 +153,8 @@ def _sturm_extrema(d2_src, e2_src, K, HALF: tl.constexpr, FROM_GM: tl.constexpr)
 
 
 @triton.jit
-def _sturm_all_svals(
-    d2_src, e2_src, K, HALF: tl.constexpr, P_MODE: tl.constexpr, FROM_GM: tl.constexpr
-):
-    """Find all K singular values via 3-pass 256-way Sturm (P_MODE 2='nuc', 3='fro')."""
+def _sturm_all_svals(d2_src, e2_src, K, HALF: tl.constexpr, FROM_GM: tl.constexpr):
+    """Find all K singular values via 3-pass 256-way Sturm (for p='nuc')."""
     sub_i = tl.arange(0, HALF)
     sub_f = sub_i.to(tl.float32)
     inv_half: tl.constexpr = 1.0 / HALF
@@ -179,16 +177,10 @@ def _sturm_all_svals(
         sv = tl.where(hi <= 2.5e-19, 0.0, 0.5 * (lo + hi))
         s_min = tl.minimum(s_min, sv)
         safe_sv = tl.where(sv > 0.0, sv, 1.0)
-        if P_MODE == 2:
-            s_sum += sv
-            inv_sum += tl.where(sv > 0.0, 1.0 / safe_sv, 0.0)
-        else:
-            s_sum += sv * sv
-            inv_sum += tl.where(sv > 0.0, 1.0 / (safe_sv * safe_sv), 0.0)
+        s_sum += sv
+        inv_sum += tl.where(sv > 0.0, 1.0 / safe_sv, 0.0)
 
-    if P_MODE == 2:
-        return tl.where(s_min > 0.0, s_sum * inv_sum, float("inf"))
-    return tl.where(s_min > 0.0, tl.sqrt(s_sum) * tl.sqrt(inv_sum), float("inf"))
+    return tl.where(s_min > 0.0, s_sum * inv_sum, float("inf"))
 
 
 @triton.jit
@@ -210,8 +202,8 @@ def _finalize_svd_cond(
                 tl.where(s_min > 0.0, s_max / s_min, float("inf")),
             )
         return tl.where(bmax > 0.0, s_min / s_max, float("nan"))
-    res = _sturm_all_svals(d2_src, e2_src, k_lim, HALF, P_MODE, FROM_GM)
-    return tl.where(bmax == 0.0, float("nan") if P_MODE == 2 else float("inf"), res)
+    res = _sturm_all_svals(d2_src, e2_src, k_lim, HALF, FROM_GM)
+    return tl.where(bmax == 0.0, float("nan"), res)
 
 
 # ---------------------------------------------------------------------------
@@ -249,11 +241,9 @@ def _cond_svd_ub_tle_kernel(
         work = tle.dsa.to_tensor(a_ub, writable=True)
     else:
         offs = rows[:, None] * stride_r + cols[None, :]
-        work = tl.load(
-            A_ptr + base + offs,
-            mask=(rows[:, None] < R) & (cols[None, :] < K),
-            other=0.0,
-        )
+        lmask = (rows[:, None] < R) & (cols[None, :] < K)
+        work = tl.load(A_ptr + base + offs, mask=lmask, other=0.0)
+        work = tl.where(lmask, work, 0.0)
 
     scale = tl.max(tl.max(tl.abs(work), axis=1), axis=0)
     safe_scale = tl.where((scale > 0.0) & (scale < float("inf")), scale, 1.0)
@@ -270,8 +260,7 @@ def _cond_svd_ub_tle_kernel(
     d2, e2 = (d * inv_b) * (d * inv_b), (e * inv_b) * (e * inv_b)
 
     res = _finalize_svd_cond(d2, e2, bmax, k_lim, HALF, P_MODE, False)
-    bad_val = float("inf") if P_MODE == 3 else float("nan")
-    tl.store(out_ptr + b, tl.where(is_bad, bad_val, tl.where(K == 1, 1.0, res)))
+    tl.store(out_ptr + b, tl.where(is_bad, float("nan"), tl.where(K == 1, 1.0, res)))
 
 
 # ---------------------------------------------------------------------------
@@ -317,11 +306,13 @@ def _cond_svd_blocked_tle_kernel(
         rr = r0 + t_idx
         for c0 in range(0, K_pad, TILE):
             cc = c0 + t_idx
+            vmask = (rr[:, None] < R) & (cc[None, :] < K)
             val = tl.load(
                 A_ptr + a_base + rr[:, None] * stride_r + cc[None, :],
-                mask=(rr[:, None] < R) & (cc[None, :] < K),
+                mask=vmask,
                 other=0.0,
             )
+            val = tl.where(vmask, val, 0.0)
             scale = tl.maximum(scale, tl.max(tl.max(tl.abs(val), axis=1), axis=0))
             s_chk += tl.sum(tl.sum(val * 0.0, axis=1), axis=0)
             tl.store(W_ptr + w_base + rr[:, None] * K_pad + cc[None, :], val)
@@ -445,11 +436,13 @@ def _cond_svd_blocked_tle_kernel(
     rem_r, rem_k = R - k_switch, k_active - k_switch
     if rem_k > 0:
         ro, co = k_switch + t_idx, k_switch + t_idx
+        tmask = (ro[:, None] < R) & (co[None, :] < K)
         work = tl.load(
             W_ptr + w_base + ro[:, None] * K_pad + co[None, :],
-            mask=(ro[:, None] < R) & (co[None, :] < K),
+            mask=tmask,
             other=0.0,
         )
+        work = tl.where(tmask, work, 0.0)
         d_tail, e_tail = _hh_bidiag_ub(work, t_idx, t_idx, rem_r, rem_k, rem_k, TILE)
         tl.store(D_ptr + d_base + k_switch + t_idx, d_tail, mask=t_idx < rem_k)
         tl.store(E_ptr + d_base + k_switch + t_idx, e_tail, mask=t_idx < rem_k)
@@ -474,8 +467,7 @@ def _cond_svd_blocked_tle_kernel(
     res = _finalize_svd_cond(
         D_ptr + d_base, E_ptr + d_base, bmax, k_active, HALF, P_MODE, True
     )
-    bad_val = float("inf") if P_MODE == 3 else float("nan")
-    tl.store(out_ptr + b64, tl.where(is_bad, bad_val, tl.where(K == 1, 1.0, res)))
+    tl.store(out_ptr + b64, tl.where(is_bad, float("nan"), tl.where(K == 1, 1.0, res)))
 
 
 # ---------------------------------------------------------------------------
@@ -511,6 +503,14 @@ def _compute_matrix_norm_ub(mat, rows, cols, N, NORM_MODE: tl.constexpr):
 @triton.jit
 def _matrix_norm_gm(M_ptr, m_base, N, BLOCK_N: tl.constexpr, NORM_MODE: tl.constexpr):
     t_idx = tl.arange(0, BLOCK_N)
+    if NORM_MODE == 0:
+        s = tl.full((), 0.0, dtype=tl.float32)
+        for i in range(N):
+            for j0 in range(0, N, BLOCK_N):
+                jj, jm = j0 + t_idx, (j0 + t_idx) < N
+                v = tl.load(M_ptr + m_base + i * N + jj, mask=jm, other=0.0)
+                s += tl.sum(tl.where(jm, v * v, 0.0), axis=0)
+        return tl.sqrt(s)
     is_col: tl.constexpr = (NORM_MODE == 1) | (NORM_MODE == 2)
     is_max: tl.constexpr = (NORM_MODE == 1) | (NORM_MODE == 3)
     res = tl.full((), 0.0 if is_max else float("inf"), dtype=tl.float32)
@@ -519,7 +519,8 @@ def _matrix_norm_gm(M_ptr, m_base, N, BLOCK_N: tl.constexpr, NORM_MODE: tl.const
             jj, jm = j0 + t_idx, (j0 + t_idx) < N
             cs = tl.zeros((BLOCK_N,), dtype=tl.float32)
             for i in range(N):
-                cs += tl.abs(tl.load(M_ptr + m_base + i * N + jj, mask=jm, other=0.0))
+                v = tl.load(M_ptr + m_base + i * N + jj, mask=jm, other=0.0)
+                cs += tl.where(jm, tl.abs(v), 0.0)
             res = (
                 tl.maximum(res, tl.max(tl.where(jm, cs, 0.0), axis=0))
                 if is_max
@@ -568,11 +569,9 @@ def _cond_inv_norm_tle_kernel(
             work = tle.dsa.to_tensor(a_ub, writable=True)
         else:
             offs = rows[:, None] * stride_r + cols[None, :]
-            work = tl.load(
-                A_ptr + a_base + offs,
-                mask=(rows[:, None] < N) & (cols[None, :] < N),
-                other=0.0,
-            )
+            lmask = (rows[:, None] < N) & (cols[None, :] < N)
+            work = tl.load(A_ptr + a_base + offs, mask=lmask, other=0.0)
+            work = tl.where(lmask, work, 0.0)
 
         scale = tl.max(tl.max(tl.abs(work), axis=1), axis=0)
         safe_scale = tl.where((scale > 0.0) & (scale < float("inf")), scale, 1.0)
@@ -623,10 +622,9 @@ def _cond_inv_norm_tle_kernel(
         scale = tl.full((), 0.0, dtype=tl.float32)
         for i in range(N):
             for j0 in range(0, N, BLOCK_N):
-                jj = j0 + t_idx
-                val = tl.load(
-                    A_ptr + a_base + i * stride_r + jj, mask=jj < N, other=0.0
-                )
+                jj, jm = j0 + t_idx, (j0 + t_idx) < N
+                val = tl.load(A_ptr + a_base + i * stride_r + jj, mask=jm, other=0.0)
+                val = tl.where(jm, val, 0.0)
                 s_chk += tl.sum(val * 0.0, axis=0)
                 scale = tl.maximum(scale, tl.max(tl.abs(val), axis=0))
 
@@ -785,8 +783,8 @@ def linalg_cond(A: torch.Tensor, p=None) -> torch.Tensor:
     max_chunk = vcores * 512
 
     with torch_device_fn.device(A.device):
-        if family == "svd" or (family == "norm" and mode == 0 and n > _INV_UB_MAX_DIM):
-            p_mode = 3 if (family == "norm" and mode == 0) else mode
+        if family == "svd":
+            p_mode = mode
             if m > n or (m == n and A3.stride(2) <= A3.stride(1)):
                 A_eff = A3
             else:
