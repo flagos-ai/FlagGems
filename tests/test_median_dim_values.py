@@ -267,8 +267,8 @@ def test_median_dim_values_strided_int64(dim):
     values = torch.empty(shape, dtype=torch.int64, device=flag_gems.device)
     indices = torch.empty(shape, dtype=torch.int64, device=flag_gems.device)
     result = flag_gems.median_dim_values(inp, dim, values=values, indices=indices)
-    torch.testing.assert_close(result.values.cpu(), expected.values, rtol=0, atol=0)
-    torch.testing.assert_close(result.indices.cpu(), expected.indices)
+    utils.gems_assert_equal(result.values, expected.values)
+    utils.gems_assert_equal(result.indices, expected.indices)
 
 
 @pytest.mark.median_dim_values
@@ -293,8 +293,8 @@ def test_median_dim_values_default_dim():
     values = torch.empty((5,), device=flag_gems.device)
     indices = torch.empty((5,), dtype=torch.int64, device=flag_gems.device)
     result = flag_gems.median_dim_values(inp, values=values, indices=indices)
-    torch.testing.assert_close(result.values.cpu(), expected.values)
-    torch.testing.assert_close(result.indices.cpu(), expected.indices)
+    utils.gems_assert_equal(result.values, expected.values)
+    utils.gems_assert_equal(result.indices, expected.indices)
 
 
 @pytest.mark.median_dim_values
@@ -311,8 +311,60 @@ def test_median_dim_values_strided_output(dtype):
     result = flag_gems.median_dim_values(inp, 1, values=values, indices=indices)
     assert result.values is values and result.indices is indices
     assert (values.stride(), indices.stride()) == strides
-    torch.testing.assert_close(values.cpu(), expected.values)
-    torch.testing.assert_close(indices.cpu(), expected.indices)
+    utils.gems_assert_equal(values, expected.values)
+    utils.gems_assert_equal(indices, expected.indices)
+
+
+@pytest.mark.median_dim_values
+@pytest.mark.parametrize("keepdim", KEEPDIM)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("reduction_size", [64, 100], ids=["pow2-64", "padded-100"])
+@pytest.mark.parametrize("layout", ["contiguous", "strided"])
+def test_median_dim_values_nan_first_index(layout, reduction_size, dtype, keepdim):
+    """NaN inputs propagate NaN and report the first NaN index.
+
+    ``reduction_size=64`` exercises the exact-power-of-two block path in the
+    kernels, while ``100`` exercises the padded path.  ``strided`` uses a
+    transposed input so the non-contiguous kernel is covered too.
+    """
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "aten::median.dim_values has no usable GCU kernel; the device-side "
+            "native reference aborts the process (SIGABRT)"
+        )
+    rows = 5
+    base = torch.arange(
+        rows * reduction_size, device=flag_gems.device, dtype=torch.int64
+    )
+    if layout == "contiguous":
+        inp = base.reshape(rows, reduction_size).to(dtype)
+    else:
+        inp = base.reshape(reduction_size, rows).to(dtype).t()
+        assert not inp.is_contiguous()
+    inp[0, 0] = float("nan")
+    inp[0, min(5, reduction_size - 1)] = float("nan")
+    inp[1, reduction_size // 2] = float("nan")
+    inp[2, reduction_size - 1] = float("nan")
+    inp[3, :] = float("nan")
+    inp[4, min(3, reduction_size - 1)] = float("nan")
+    inp[4, reduction_size - 1] = float("nan")
+    expected_shape = (rows, 1) if keepdim else (rows,)
+    expected_indices = torch.tensor(
+        [0, reduction_size // 2, reduction_size - 1, 0, min(3, reduction_size - 1)],
+        dtype=torch.int64,
+    ).reshape(expected_shape)
+    values = torch.empty(expected_shape, dtype=dtype, device=flag_gems.device)
+    indices = torch.empty(expected_shape, dtype=torch.int64, device=flag_gems.device)
+    result = flag_gems.median_dim_values(
+        inp, dim=1, keepdim=keepdim, values=values, indices=indices
+    )
+    assert result.values is values and result.indices is indices
+    assert result.values.device == inp.device and result.values.dtype == inp.dtype
+    assert result.indices.device == inp.device and result.indices.dtype == torch.int64
+    assert result.values.shape == expected_shape
+    assert result.indices.shape == expected_shape
+    assert torch.all(torch.isnan(result.values.cpu())).item()
+    utils.gems_assert_equal(result.indices, expected_indices)
 
 
 @pytest.mark.median_dim_values
