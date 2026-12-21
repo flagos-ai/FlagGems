@@ -137,7 +137,11 @@ def main() -> int:
     is_complete, missing = check_pr_body(body)
 
     if args.json:
-        print(json.dumps({"complete": is_complete, "missing": missing}, ensure_ascii=False))
+        print(
+            json.dumps(
+                {"complete": is_complete, "missing": missing}, ensure_ascii=False
+            )
+        )
     elif is_complete:
         print("PR body template check passed.")
     else:

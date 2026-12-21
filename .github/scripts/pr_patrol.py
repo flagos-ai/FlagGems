@@ -22,15 +22,15 @@ to Feishu.
 """
 
 import argparse
-from collections import Counter
-from datetime import datetime, timezone
 import json
 import os
 import sys
-from typing import Any, Dict, List, Optional, Tuple
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import Counter
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Tuple
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
@@ -46,14 +46,35 @@ STALE_DAYS_NON_DRAFT = 90
 STALE_DAYS_DRAFT = 30
 
 STATUS_LABELS = {
-    "status/stale": ("d4c5f9", "Stale PR or draft exceeding threshold; confirm maintenance or close"),
-    "status/ready-to-merge": ("0e8a16", "Passes current checks and review gates; ready for maintainer merge"),
-    "status/needs-rebase": ("d93f0b", "Has merge conflicts with target branch; rebase/merge required"),
-    "status/changes-requested": ("b60205", "Has unresolved review threads or CHANGES_REQUESTED"),
+    "status/stale": (
+        "d4c5f9",
+        "Stale PR or draft exceeding threshold; confirm maintenance or close",
+    ),
+    "status/ready-to-merge": (
+        "0e8a16",
+        "Passes current checks and review gates; ready for maintainer merge",
+    ),
+    "status/needs-rebase": (
+        "d93f0b",
+        "Has merge conflicts with target branch; rebase/merge required",
+    ),
+    "status/changes-requested": (
+        "b60205",
+        "Has unresolved review threads or CHANGES_REQUESTED",
+    ),
     "status/ci-failed": ("e99695", "Latest commit has failed or cancelled checks"),
-    "status/needs-ci-approval": ("fbca04", "First-time contributor or no substantive CI results yet"),
-    "status/needs-review": ("1d76d6", "CI and PR template checks passed; awaiting Code Owner review"),
-    "status/needs-info": ("c2e0c6", "Missing required PR template sections or pending required checks"),
+    "status/needs-ci-approval": (
+        "fbca04",
+        "First-time contributor or no substantive CI results yet",
+    ),
+    "status/needs-review": (
+        "1d76d6",
+        "CI and PR template checks passed; awaiting Code Owner review",
+    ),
+    "status/needs-info": (
+        "c2e0c6",
+        "Missing required PR template sections or pending required checks",
+    ),
 }
 
 OPEN_PRS_QUERY = """
@@ -156,7 +177,9 @@ def summarize_checks(pr: Dict[str, Any]) -> Tuple[str, str, List[str]]:
     commits = (pr.get("commits") or {}).get("nodes") or []
     if not commits:
         return "none", "MISSING", []
-    rollup = ((commits[0].get("commit") or {}).get("statusCheckRollup") or {}).get("contexts") or {}
+    rollup = ((commits[0].get("commit") or {}).get("statusCheckRollup") or {}).get(
+        "contexts"
+    ) or {}
     nodes = rollup.get("nodes") or []
     if not nodes:
         return "none", "MISSING", []
@@ -206,7 +229,7 @@ def classify_pr(pr: Dict[str, Any], now: datetime) -> Tuple[str, str, List[str]]
     merge_state = (pr.get("mergeStateStatus") or "UNKNOWN").upper()
     review_decision = (pr.get("reviewDecision") or "NONE").upper()
     author_assoc = (pr.get("authorAssociation") or "").upper()
-    threads = ((pr.get("reviewThreads") or {}).get("nodes") or [])
+    threads = (pr.get("reviewThreads") or {}).get("nodes") or []
     unresolved_count = sum(1 for t in threads if not t.get("isResolved"))
 
     ci_state, req_state, failed_checks = summarize_checks(pr)
@@ -259,7 +282,11 @@ def classify_pr(pr: Dict[str, Any], now: datetime) -> Tuple[str, str, List[str]]
             failed_checks,
         )
 
-    if ci_state == "none" or author_assoc == "FIRST_TIME_CONTRIBUTOR" and req_state == "MISSING":
+    if (
+        ci_state == "none"
+        or author_assoc == "FIRST_TIME_CONTRIBUTOR"
+        and req_state == "MISSING"
+    ):
         return (
             "status/needs-ci-approval",
             "No substantive CI results on the latest commit; confirm if first-time contributor CI approval is needed",
@@ -277,7 +304,11 @@ def classify_pr(pr: Dict[str, Any], now: datetime) -> Tuple[str, str, List[str]]
         reasons.extend(missing_body)
     if req_state != "SUCCESS":
         reasons.append(f"Required check status is `{req_state}`")
-    return "status/needs-info", "; ".join(reasons) or "Additional verification or description needed", reasons
+    return (
+        "status/needs-info",
+        "; ".join(reasons) or "Additional verification or description needed",
+        reasons,
+    )
 
 
 def ensure_labels(owner: str, repo: str, token: str, dry_run: bool) -> None:
@@ -295,7 +326,12 @@ def ensure_labels(owner: str, repo: str, token: str, dry_run: bool) -> None:
 
 
 def sync_pr_labels(
-    owner: str, repo: str, pr: Dict[str, Any], target_label: str, token: str, dry_run: bool
+    owner: str,
+    repo: str,
+    pr: Dict[str, Any],
+    target_label: str,
+    token: str,
+    dry_run: bool,
 ) -> bool:
     current = {n["name"] for n in ((pr.get("labels") or {}).get("nodes") or [])}
     to_remove = [lbl for lbl in current if lbl in STATUS_LABELS and lbl != target_label]
@@ -327,10 +363,14 @@ def upsert_status_comment(
             existing_id = c["id"]
             break
     if existing_id:
-        patch_url = f"https://api.github.com/repos/{owner}/{repo}/issues/comments/{existing_id}"
+        patch_url = (
+            f"https://api.github.com/repos/{owner}/{repo}/issues/comments/{existing_id}"
+        )
         github_request("PATCH", patch_url, token, {"body": body})
     else:
-        post_url = f"https://api.github.com/repos/{owner}/{repo}/issues/{pr_number}/comments"
+        post_url = (
+            f"https://api.github.com/repos/{owner}/{repo}/issues/{pr_number}/comments"
+        )
         github_request("POST", post_url, token, {"body": body})
 
 
@@ -365,13 +405,11 @@ def build_summary_markdown(
         f"- **Label changes this run**: {changed_count}",
         "",
         "### Status Breakdown",
-
-
         "| Label | Count | Description | Filter |",
         "|---|---:|---|---|",
     ]
     for lbl, (_color, desc) in STATUS_LABELS.items():
-        q = urllib.parse.quote(f"is:open is:pr label:\"{lbl}\"")
+        q = urllib.parse.quote(f'is:open is:pr label:"{lbl}"')
         link = f"https://github.com/{repo}/pulls?q={q}"
         lines.append(f"| `{lbl}` | {counts[lbl]} | {desc} | [View]({link}) |")
 
@@ -429,12 +467,17 @@ def upsert_dashboard_issue(
     for issue in issues:
         if issue.get("pull_request"):
             continue
-        if DASHBOARD_MARKER in (issue.get("body") or "") or issue.get("title") == DASHBOARD_ISSUE_TITLE:
+        if (
+            DASHBOARD_MARKER in (issue.get("body") or "")
+            or issue.get("title") == DASHBOARD_ISSUE_TITLE
+        ):
             existing_number = issue["number"]
             break
 
     if existing_number:
-        patch_url = f"https://api.github.com/repos/{owner}/{repo}/issues/{existing_number}"
+        patch_url = (
+            f"https://api.github.com/repos/{owner}/{repo}/issues/{existing_number}"
+        )
         github_request("PATCH", patch_url, token, {"body": markdown})
         print(f"Updated dashboard issue #{existing_number}.")
     else:
@@ -476,11 +519,12 @@ def send_feishu_summary(
 
     lines = [f"**{lbl}**: {counts[lbl]}" for lbl in STATUS_LABELS]
     ready_lines = [
-        f"- [#{p['number']} {p['title']}]({p['url']})"
-        for p in ready_prs[:15]
+        f"- [#{p['number']} {p['title']}]({p['url']})" for p in ready_prs[:15]
     ]
     if ready_lines:
-        lines.append("\n**Ready-to-Merge Review List (Top 15)**:\n" + "\n".join(ready_lines))
+        lines.append(
+            "\n**Ready-to-Merge Review List (Top 15)**:\n" + "\n".join(ready_lines)
+        )
 
     card_content = {
         "config": {"wide_screen_mode": True},
@@ -516,7 +560,9 @@ def send_feishu_summary(
         print(f"::warning::Feishu API returned error: {result}", file=sys.stderr)
 
 
-def fetch_open_prs(token: str, owner: str, repo: str, max_prs: int) -> List[Dict[str, Any]]:
+def fetch_open_prs(
+    token: str, owner: str, repo: str, max_prs: int
+) -> List[Dict[str, Any]]:
     prs: List[Dict[str, Any]] = []
     cursor: Optional[str] = None
     while True:
@@ -540,10 +586,18 @@ def fetch_open_prs(token: str, owner: str, repo: str, max_prs: int) -> List[Dict
 def main() -> int:
     parser = argparse.ArgumentParser(description="FlagGems automated PR patrol.")
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
-    parser.add_argument("--dry-run", action="store_true", help="Do not mutate GitHub state.")
-    parser.add_argument("--comment", action="store_true", help="Upsert status card comments.")
-    parser.add_argument("--dashboard", action="store_true", help="Upsert tracking dashboard issue.")
-    parser.add_argument("--max-prs", type=int, default=0, help="Limit number of PRs to process.")
+    parser.add_argument(
+        "--dry-run", action="store_true", help="Do not mutate GitHub state."
+    )
+    parser.add_argument(
+        "--comment", action="store_true", help="Upsert status card comments."
+    )
+    parser.add_argument(
+        "--dashboard", action="store_true", help="Upsert tracking dashboard issue."
+    )
+    parser.add_argument(
+        "--max-prs", type=int, default=0, help="Limit number of PRs to process."
+    )
     args = parser.parse_args()
 
     token = os.environ.get("GITHUB_TOKEN", "").strip()
@@ -574,14 +628,22 @@ def main() -> int:
             changed_count += 1
         if args.comment:
             comment_body = build_comment(label, reason, now_str)
-            upsert_status_comment(owner, repo, pr["number"], comment_body, token, args.dry_run)
+            upsert_status_comment(
+                owner, repo, pr["number"], comment_body, token, args.dry_run
+            )
 
     print(f"Processed {len(prs)} open PRs (label changes: {changed_count}).")
     for lbl in STATUS_LABELS:
         print(f"  {lbl}: {counts[lbl]}")
 
     summary_md = build_summary_markdown(
-        args.repo, len(prs), changed_count, counts, ready_prs, now_str, dry_run=args.dry_run
+        args.repo,
+        len(prs),
+        changed_count,
+        counts,
+        ready_prs,
+        now_str,
+        dry_run=args.dry_run,
     )
     write_step_summary(summary_md)
 
@@ -592,7 +654,9 @@ def main() -> int:
         try:
             send_feishu_summary(args.repo, counts, ready_prs, now_str)
         except Exception as exc:
-            print(f"::warning::Feishu summary failed (non-fatal): {exc}", file=sys.stderr)
+            print(
+                f"::warning::Feishu summary failed (non-fatal): {exc}", file=sys.stderr
+            )
     return 0
 
 
