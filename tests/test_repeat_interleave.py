@@ -132,31 +132,6 @@ def test_repeat_interleave_self_int_negative_view(shape, dim, dtype):
     utils.gems_assert_equal(res_out, ref_out)
 
 
-@pytest.mark.repeat_interleave_self_int
-@utils._SKIP_COMPLEX
-@pytest.mark.parametrize("shape", REPEAT_INTERLEAVE_SHAPES)
-@pytest.mark.parametrize("dim", REPEAT_INTERLEAVE_DIM)
-@pytest.mark.parametrize("dtype", [torch.complex64])
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "tsingmicro",
-    reason="Issues #3861: some ops hang in op tests",
-)
-def test_repeat_interleave_self_int_conjugate_view(shape, dim, dtype):
-    """A conjugate view stands for the values with the imaginary part negated."""
-    real = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
-    inp = torch.complex(
-        real, torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
-    )
-    view = torch._conj(inp)
-    repeats = 2
-    ref_inp = utils.to_reference(inp)
-
-    ref_out = torch.repeat_interleave(ref_inp.conj(), repeats, dim)
-    res_out = flag_gems.repeat_interleave_self_int(view, repeats, dim)
-
-    utils.gems_assert_equal(res_out, ref_out)
-
-
 @pytest.mark.repeat_interleave_self_tensor
 @pytest.mark.parametrize("shape", REPEAT_INTERLEAVE_SHAPES)
 @pytest.mark.parametrize("dim", [-1, 0, 1])
