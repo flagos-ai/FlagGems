@@ -79,7 +79,9 @@ def gather_kernel(
     valid = live & (index >= 0) & (index < SIZE)
     address = tl.full((B,), 0, tl.int64)
     for d in tl.static_range(len(SHAPE)):
-        c = index if d == DIM else coords[d]
+        # A singleton scatter axis has only one legal address. Keep its
+        # pointer independent of the index for Ascend's unstructured lowering.
+        c = (0 if SIZE == 1 else index) if d == DIM else coords[d]
         if CLEAR:
             address += c * XS[d]
         else:
@@ -87,7 +89,11 @@ def gather_kernel(
     if CLEAR:
         tl.store(O + address, 0, valid)
     else:
-        value = tl.load(G + address, valid, other=0)
+        if SIZE == 1:
+            value = tl.load(G + address, live, other=0)
+            value = tl.where(valid, value, 0)
+        else:
+            value = tl.load(G + address, valid, other=0)
         tl.store(O + i, value, live)
 
 
