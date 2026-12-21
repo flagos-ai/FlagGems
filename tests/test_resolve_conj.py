@@ -38,3 +38,56 @@ def test_resolve_conj(shape, dtype):
     z = flag_gems.resolve_conj(res_y)
 
     assert not z.is_conj()
+
+
+@pytest.fixture
+def registered_conj():
+    """``aten::conj``, ``aten::_conj`` and ``aten::resolve_conj`` answered by FlagGems."""
+    library = torch.library.Library("aten", "IMPL")
+    previous = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=library, include=["conj", "_conj", "resolve_conj"])
+        yield
+    finally:
+        library._destroy()
+        flag_gems.current_work_registrar = previous
+
+
+def _complex(shape):
+    real = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    imag = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
+    return torch.complex(real, imag)
+
+
+@pytest.mark.resolve_conj
+@utils._SKIP_COMPLEX
+@pytest.mark.parametrize("shape", utils.SPECIAL_SHAPES)
+@pytest.mark.parametrize("dtype", [torch.cfloat])
+def test_resolve_conj_registered_of_a_conjugate_view(registered_conj, shape, dtype):
+    """Through the registration, resolve_conj of a conjugate view stops recursing (#12721)."""
+    inp = _complex(shape)
+    view = torch._conj(inp)
+    assert view.is_conj()
+    ref = utils.to_reference(inp).conj()
+
+    res = view.resolve_conj()
+
+    assert not res.is_conj()
+    utils.gems_assert_close(res, ref, dtype)
+
+
+@pytest.mark.resolve_conj
+@utils._SKIP_COMPLEX
+@pytest.mark.parametrize("shape", utils.SPECIAL_SHAPES)
+@pytest.mark.parametrize("dtype", [torch.cfloat])
+def test_conj_registered_of_a_conjugate_view(registered_conj, shape, dtype):
+    """conj of a conjugate view gives the values of the tensor itself, bit or not."""
+    inp = _complex(shape)
+    view = torch._conj(inp)
+    assert view.is_conj()
+    ref = utils.to_reference(inp)
+
+    res = view.conj()
+
+    assert not res.is_conj()
+    utils.gems_assert_close(res, ref, dtype)
