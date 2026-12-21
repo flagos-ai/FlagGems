@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.mv import MvFunction
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
@@ -426,8 +427,7 @@ def _launch_column_major(inp, vec, out, n, k):
         )
 
 
-def mv(inp, vec):
-    logger.debug("GEMS_ASCEND MV")
+def _mv_impl(inp, vec):
     assert inp.shape[1] == vec.shape[0], "incompatible dimensions"
     N, M = inp.shape
     if M == 0:
@@ -443,3 +443,19 @@ def mv(inp, vec):
         else:
             _launch_general_mv(inp, vec, out)
     return out
+
+
+class _AscendMvFunction(MvFunction):
+    @staticmethod
+    def forward(ctx, inp, vec):
+        output = _mv_impl(inp, vec)
+        ctx.save_for_backward(inp, vec)
+        ctx.set_materialize_grads(False)
+        return output
+
+
+def mv(inp, vec):
+    logger.debug("GEMS_ASCEND MV")
+    if torch.is_grad_enabled() and (inp.requires_grad or vec.requires_grad):
+        return _AscendMvFunction.apply(inp, vec)
+    return _mv_impl(inp, vec)
