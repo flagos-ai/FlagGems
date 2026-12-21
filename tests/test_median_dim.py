@@ -44,6 +44,11 @@ def _selected_along_dim(inp, dim, indices, keepdim):
 
 def _call_median_dim(inp, dim, keepdim, equal_nan=False, exact_indices=True):
     """Reference against ATen; compare indices only when they are well defined."""
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame: aten::median.dim has no usable GCU kernel; the native "
+            "device reference aborts the process (SIGABRT); --ref cpu covers the case"
+        )
     # Ascend aclnnMedianDim rejects reduction size 1 for bfloat16 (EZ1001).
     use_cpu_ref = (
         flag_gems.vendor_name == "ascend"

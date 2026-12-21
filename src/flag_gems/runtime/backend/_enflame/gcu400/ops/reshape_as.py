@@ -507,7 +507,7 @@ def reshape_as(self: torch.Tensor, other: torch.Tensor) -> torch.Tensor:
     # prove the dispatch really reached this kernel, while the Enflame backend
     # convention requires the "GEMS_ENFLAME_GCU400" prefix. One message carries both so
     # the shared test needs no edit.
-    logger.debug("GEMS_ENFLAME_GCU400 RESHAPE_AS RESHAPE_AS")
+    logger.debug("GEMS_ENFLAME_GCU400 RESHAPE_AS GEMS RESHAPE_AS")
     if not isinstance(self, torch.Tensor):
         raise TypeError("reshape_as expects a torch.Tensor input for 'self'")
     if not isinstance(other, torch.Tensor):
