@@ -36,11 +36,14 @@ logger = logging.getLogger(__name__)
 
 # --- TUNING PARAMS START ---
 # Generated per optimization round; all compile-time / launch-time config, semantics unchanged.
-LANE_BYTES = 4096
+LANE_BYTES = 8192
 MIN_BLOCK = 64
-MAX_BLOCK = 4096
-NUM_WARPS = 1
+MAX_BLOCK = 2048
+NUM_WARPS = 4
 NUM_STAGES = 2
+UNROLL_SINGLE_ROW = 2
+UNROLL_GENERAL = 1
+CONTIG_MIN_ELEMS = 1 << 17
 # Persistent grid with a pipelined grid-stride loop amortizes launch and overlaps gather loads.
 FIXED_GRID = 48
 # --- TUNING PARAMS END ---
@@ -49,6 +52,10 @@ FIXED_GRID = 48
 # the numbers, since Triton kernels cannot read plain module globals.
 MODE_SINGLE_ROW = tl.constexpr(0)
 MODE_GENERAL = tl.constexpr(1)
+
+WIDE_NONE = tl.constexpr(0)
+WIDE_CAST = tl.constexpr(1)
+WIDE_FULL = tl.constexpr(2)
 
 # A tensor ranks up to 8, so the diagonal view keeps at most 6 axes. Padding a shorter rank with
 # size 1 / stride 0 keeps the decomposition branch-free.
@@ -82,6 +89,8 @@ def _diag_embed_backward_kernel(
     N_BLOCKS: tl.constexpr,
     GRID: tl.constexpr,
     NUM_STAGES: tl.constexpr,
+    UNROLL: tl.constexpr,
+    CONTIG: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     """Gather the diagonal into the contiguous gradient, one flat block per loop step.
@@ -92,7 +101,19 @@ def _diag_embed_backward_kernel(
     """
     pid = tl.program_id(axis=0)
     lane = tl.arange(0, BLOCK)
-    for block_id in tl.range(pid, N_BLOCKS, GRID, num_stages=NUM_STAGES):
+    if CONTIG:
+        blocks_per_prog: tl.constexpr = N_BLOCKS // GRID
+        extra_progs: tl.constexpr = N_BLOCKS % GRID
+        start_block = pid * blocks_per_prog + tl.minimum(pid, extra_progs)
+        end_block = start_block + blocks_per_prog + tl.where(pid < extra_progs, 1, 0)
+        step: tl.constexpr = 1
+    else:
+        start_block = pid
+        end_block = N_BLOCKS
+        step: tl.constexpr = GRID
+    for block_id in tl.range(
+        start_block, end_block, step, num_stages=NUM_STAGES, loop_unroll_factor=UNROLL
+    ):
         if MODE == MODE_SINGLE_ROW:
             blocks_per_row: tl.constexpr = DIAG_LEN // BLOCK
             row = block_id // blocks_per_row
@@ -131,12 +152,15 @@ def _diag_embed_backward_kernel(
         else:
             row_base = tl.zeros_like(row)
 
-        if WIDE:
+        if WIDE == WIDE_FULL:
             source = (
                 row_base.to(tl.int64)
                 + diagonal_index.to(tl.int64) * DIAG_STRIDE
                 + DIAG_BASE
             )
+            destination = flat_index.to(tl.int64)
+        elif WIDE == WIDE_CAST:
+            source = (row_base + diagonal_index * DIAG_STRIDE + DIAG_BASE).to(tl.int64)
             destination = flat_index.to(tl.int64)
         else:
             source = row_base + diagonal_index * DIAG_STRIDE + DIAG_BASE
@@ -158,11 +182,12 @@ def _highest_power_of_two_divisor(value):
     return divisor
 
 
-def _choose_block(diag_len, element_size):
+def _choose_block(diag_len, element_size, n_total):
     """Pick the block of lanes and the launch mode that folds the diagonal onto blocks.
 
-    * A power-of-two ``diag_len`` lets a block hold whole view rows; the block takes the widest
-      row that fits the budget so the persistent loop has one row (or a slice of one) per step.
+    * A power-of-two ``diag_len`` that fills the budget tiles one view row per block. A narrower
+      row is packed several to a block only for wider elements and when the packed grid still
+      fills the persistent program set.
     * A diagonal carrying a small odd factor cannot fill a block with whole rows; it keeps the
       widest dividing block when one exists, otherwise the masked flat path (a 1-lane block would
       idle the machine).
@@ -171,7 +196,11 @@ def _choose_block(diag_len, element_size):
     budget = min(MAX_BLOCK, triton.next_power_of_2(lane_target))
     divisor = _highest_power_of_two_divisor(diag_len)
     if divisor == diag_len:
-        return min(MAX_BLOCK, diag_len), MODE_SINGLE_ROW
+        if diag_len >= budget:
+            return budget, MODE_SINGLE_ROW
+        if element_size > 2 and n_total // budget >= FIXED_GRID:
+            return budget, MODE_GENERAL
+        return diag_len, MODE_SINGLE_ROW
     if divisor >= MIN_BLOCK:
         return min(divisor, MAX_BLOCK), MODE_SINGLE_ROW
     return budget, MODE_GENERAL
@@ -214,13 +243,20 @@ def _diag_embed_backward_impl(
     # an element-offset check misses buffers above 2 GiB (e.g. 1025x1025x1024
     # fp16), whose byte addressing overflows and faults with a device Sip error.
     element_size = grad_output.element_size()
-    wide = largest_offset * element_size >= 2**31 or n_total >= 2**31
+    if largest_offset >= 2**31 or n_total >= 2**31:
+        wide = 2
+    elif largest_offset * element_size >= 2**31:
+        wide = 1
+    else:
+        wide = 0
 
     grad_input = torch.empty(
         view_sizes + [diag_len], dtype=grad_output.dtype, device=grad_output.device
     )
 
-    block, mode = _choose_block(diag_len, grad_output.element_size())
+    block, mode = _choose_block(diag_len, element_size, n_total)
+    unroll = UNROLL_SINGLE_ROW if int(mode) == int(MODE_SINGLE_ROW) else UNROLL_GENERAL
+    contig = n_total >= CONTIG_MIN_ELEMS
     n_blocks = triton.cdiv(n_total, block)
     nprog = min(FIXED_GRID, n_blocks)
     grid = (nprog,)
@@ -250,6 +286,8 @@ def _diag_embed_backward_impl(
             N_BLOCKS=n_blocks,
             GRID=nprog,
             NUM_STAGES=NUM_STAGES,
+            UNROLL=unroll,
+            CONTIG=contig,
             BLOCK=block,
             num_warps=NUM_WARPS,
             num_stages=NUM_STAGES,
