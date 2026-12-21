@@ -47,7 +47,7 @@ class _HygonReciprocalFunction(torch.autograd.Function):
 
 
 def reciprocal(A):
-    logger.debug("GEMS RECIPROCAL")
+    logger.debug("GEMS_HYGON RECIPROCAL")
     if A.dtype != torch.float64:
         return _generic_reciprocal(A)
     if A.requires_grad and torch.is_grad_enabled():
@@ -56,7 +56,7 @@ def reciprocal(A):
 
 
 def reciprocal_(A):
-    logger.debug("GEMS RECIPROCAL_")
+    logger.debug("GEMS_HYGON RECIPROCAL_")
     if A.dtype != torch.float64:
         return _generic_reciprocal_(A)
     return reciprocal_fp64(A, out0=A)

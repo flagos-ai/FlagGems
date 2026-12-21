@@ -41,7 +41,8 @@ def test_reciprocal_dispatch_and_autograd(caplog, registered_reciprocal):
     inp = reference.detach().to(flag_gems.device).requires_grad_()
     with caplog.at_level("DEBUG", logger=utils.gems_log_logger(flag_gems.reciprocal)):
         result = torch.reciprocal(inp)
-    assert "GEMS RECIPROCAL" in caplog.text
+    prefix = "GEMS_HYGON" if flag_gems.vendor_name == "hygon" else "GEMS"
+    assert f"{prefix} RECIPROCAL" in caplog.text
     result.sum().backward()
     torch.testing.assert_close(result.cpu(), expected.detach())
     torch.testing.assert_close(inp.grad.cpu(), reference.grad)
