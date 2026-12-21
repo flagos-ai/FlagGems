@@ -178,7 +178,6 @@ def _check_bmm_shapes(A, B, out=None):
 
 
 def _bmm_forward(A, B):
-    logger.debug("GEMS_KUNLUNXIN BMM")
     _check_bmm_shapes(A, B)
     batch, M, K = A.shape
     _, _, N = B.shape
@@ -375,6 +374,7 @@ class BmmFunction(torch.autograd.Function):
 
 
 def bmm(A, B):
+    logger.debug("GEMS_KUNLUNXIN BMM")
     if torch.is_grad_enabled() and (A.requires_grad or B.requires_grad):
         return BmmFunction.apply(A, B)
     return _bmm_forward(A, B)

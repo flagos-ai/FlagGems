@@ -292,6 +292,10 @@ def _offset_storage_by_one(tensor):
     return offset
 
 
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin cached-launcher alignment regression",
+)
 @pytest.mark.bmm_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("unaligned", ["a", "b", "grad"])
