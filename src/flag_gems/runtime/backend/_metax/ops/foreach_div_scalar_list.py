@@ -14,11 +14,14 @@
 
 """Triton implementation of aten::_foreach_div.ScalarList -> Tensor[]."""
 
+import logging
 import struct
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 _WARPS = 4
@@ -431,6 +434,7 @@ def _is_scalar_like(value):
 
 
 def foreach_div_scalar_list(self, scalars):
+    logger.debug("GEMS_METAX FOREACH_DIV_SCALAR_LIST")
     tensors = self if isinstance(self, (list, tuple)) else [self]
     count = len(tensors)
     if count == 0:

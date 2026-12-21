@@ -91,7 +91,7 @@ def _full_kernel(
 
 
 def full(size, fill_value, *, dtype=None, layout=None, device=None, pin_memory=None):
-    logger.debug("GEMS_ENFLAME FULL")
+    logger.debug("GEMS_ENFLAME_GCU400 FULL")
     dev = torch.device(device) if device is not None else torch.device("cpu")
     if dtype is None:
         if isinstance(fill_value, bool):
