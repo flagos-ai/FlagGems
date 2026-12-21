@@ -82,6 +82,34 @@ def test_make_dual_copy_complex(shape, dtype):
 
 
 @pytest.mark.make_dual_copy
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin make_dual_copy conjugate-view regression",
+)
+@pytest.mark.parametrize("layout", ["contiguous", "sliced"])
+@pytest.mark.parametrize("dtype", utils.COMPLEX_DTYPES)
+def test_make_dual_copy_conjugate_view(layout, dtype):
+    base = torch.randn((16, 32), dtype=dtype, device=flag_gems.device)
+    if layout == "contiguous":
+        primal = base.conj()
+        tangent = torch.randn(base.shape, dtype=base.dtype, device=base.device)
+    else:
+        primal = base[:, ::2].conj()
+        tangent = torch.randn(primal.shape, dtype=base.dtype, device=base.device)
+    assert primal.is_conj()
+    assert primal.is_contiguous() == (layout == "contiguous")
+
+    ref_out = _ref(utils.to_reference(primal), utils.to_reference(tangent))
+    res_out = flag_gems._make_dual_copy(primal, tangent, 0)
+
+    assert res_out.shape == primal.shape
+    assert res_out.dtype == primal.dtype
+    assert not res_out.is_conj()
+    assert res_out.data_ptr() != primal.data_ptr()
+    utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.make_dual_copy
 def test_make_dual_copy_noncontiguous():
     primal = torch.randn((16, 32), device=flag_gems.device)[:, ::2]
     tangent = torch.randn((16, 32), device=flag_gems.device)[:, ::2]

@@ -268,6 +268,11 @@ _SMALL_FAST_MAX = 1 << 16
 
 def run(primal, tangent=None, level=0, out=None, *args, **kwargs):
     """Return an independent copy of ``primal`` (values, shape and dtype)."""
+    if primal.is_conj():
+        # Conjugate views carry an unresolved bit: integer views and
+        # view_as_real reject them, and native _make_dual_copy returns the
+        # conjugated logical values. Materialize those values before copying.
+        primal = primal.resolve_conj()
     if out is None and args:
         out = args[0]
     if out is not None and (
