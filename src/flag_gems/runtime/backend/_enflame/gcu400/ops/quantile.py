@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import numbers
 
 import torch
 import triton
@@ -23,241 +24,236 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
 from flag_gems.utils import triton_lang_extension as ext
 
-from .topk import _get_finfo_val, argsort
+from . import sort_mradix as _sort_mradix
+from .contiguous import contiguous
+from .copy import copy_
+from .sort import sort_stable
 
 logger = logging.getLogger(__name__)
 
-INTERPOLATION_METHOD = ["linear", "lower", "higher", "nearest", "midpoint"]
-MAX_BITONIC_M = 1024
+INTERPOLATION_METHODS = ("linear", "lower", "higher", "nearest", "midpoint")
+INTERPOLATION_CODES = {name: code for code, name in enumerate(INTERPOLATION_METHODS)}
 
-
-def heur_block_q(args):
-    return triton.next_power_of_2(min(triton.cdiv(args["Q"], 8), 16))
-
-
-def heur_block_n(args):
-    if args["N"] >= 65536:
-        return triton.next_power_of_2(triton.cdiv(args["N"], 512))
-    elif args["N"] >= 4096:
-        return triton.next_power_of_2(triton.cdiv(args["N"], 128))
-    elif args["N"] >= 64:
-        return 32
-    elif args["N"] >= 32:
-        return 4
-    else:
-        return 1
+# gcu400 hardware grid limits: grid.x <= 65535, grid.y <= 255.
+_GRID_MAX = 65535
+_GRID_Y_MAX = 255
+# Gather row-block bound: measured best across 64..80000-row cases on GCU400
+# (256-row blocks lose ~2.7x vs 512 for >64K rows; larger only gets worse).
+# Grown past the cap only when n_rows would overflow grid.x.
+_GATHER_BLOCK_N_CAP = 512
+_GATHER_BLOCK_N_MAX = 2048
+_GATHER_BLOCK_Q_CAP = 16
 
 
 @libentry()
-@triton.heuristics(values={"BLOCK_Q": heur_block_q, "BLOCK_N": heur_block_n})
 @triton.jit
-def quantile_kernel(
-    inp,
+def _quantile_gather_kernel(
+    sorted_inp,
     q,
     out,
-    N,
-    M,
-    Q,
-    BLOCK_Q: tl.constexpr,
+    n_rows,
+    reduction_size,
+    q_size,
+    q_stride,
     BLOCK_N: tl.constexpr,
-    interpolation: tl.constexpr,
-):
-    pid_Q = ext.program_id(0)
-    pid_N = ext.program_id(1)
-    ctype = inp.dtype.element_ty
-
-    offsets_Q = pid_Q * BLOCK_Q + tl.arange(0, BLOCK_Q)
-    mask_Q = offsets_Q < Q
-    q_ptrs = q + offsets_Q
-
-    offsets_N = pid_N * BLOCK_N + tl.arange(0, BLOCK_N)
-    mask_N = offsets_N < N
-
-    out_ptrs = out + offsets_N[:, None] * Q + offsets_Q[None, :]
-    mask_out = mask_N[:, None] & mask_Q[None, :]
-
-    q_block = tl.load(q_ptrs, mask_Q, 0.0).to(ctype) * (M - 1)
-    q_lower = tl.floor(q_block).to(tl.int32)
-    q_upper = tl.ceil(q_block).to(tl.int32)
-
-    inp_lower = tl.load(
-        inp + offsets_N[:, None] * M + q_lower[None, :], mask_N[:, None], 0.0
-    )
-    inp_upper = tl.load(
-        inp + offsets_N[:, None] * M + q_upper[None, :], mask_N[:, None], 0.0
-    )
-
-    if interpolation == "linear":
-        q_frac = q_block - q_lower
-        tl.store(out_ptrs, inp_lower + (inp_upper - inp_lower) * q_frac, mask_out)
-
-    elif interpolation == "lower":
-        tl.store(out_ptrs, inp_lower, mask_out)
-
-    elif interpolation == "higher":
-        tl.store(out_ptrs, inp_upper, mask_out)
-
-    elif interpolation == "nearest":
-        q_round = tl_extra_shim.rint(q_block)
-        out_block = tl.where(q_round == q_upper, inp_upper, inp_lower)
-        tl.store(out_ptrs, out_block, mask_out)
-
-    elif interpolation == "midpoint":
-        tl.store(out_ptrs, (inp_lower + inp_upper) / 2, mask_out)
-
-
-@libentry()
-@triton.jit
-def quantile_bitonic_kernel(
-    inp,
-    q,
-    out,
-    N,
-    M,
-    Q,
-    GRID_X,
     BLOCK_Q: tl.constexpr,
-    BLOCK_M: tl.constexpr,
     interpolation: tl.constexpr,
 ):
-    pid = ext.program_id(1) * GRID_X + ext.program_id(0)
-    if pid >= N:
-        return
-    ctype = inp.dtype.element_ty
+    row_offsets = ext.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+    valid_row = row_offsets < n_rows
+    q_offsets = ext.program_id(1) * BLOCK_Q + tl.arange(0, BLOCK_Q)
+    valid_q = q_offsets < q_size
+    ctype = sorted_inp.dtype.element_ty
 
-    cols = tl.arange(0, BLOCK_M)
-    mask_M = cols < M
-    row_ptr = inp + pid * M
-    mask_val = _get_finfo_val(ctype, return_max=True)
-    vals = tl.load(row_ptr + cols, mask=mask_M, other=mask_val)
-    vals = tl.where(vals.dtype.is_fp64(), vals, vals.to(tl.float32))
-    ids = tl.arange(0, BLOCK_M)
-    sorted_vals, _ = argsort(vals, ids, 0, descending=False)
+    q_vals = tl.load(q + q_offsets * q_stride, mask=valid_q, other=0.0).to(tl.float32)
+    # Out-of-range or NaN q would index past the row end (device-abort risk);
+    # clamp instead of a host sync (torch.all + .item()) or a device assert,
+    # both of which cost a kernel launch or an RAS-prone abort on this backend.
+    q_vals = tl.where(q_vals == q_vals, tl.minimum(tl.maximum(q_vals, 0.0), 1.0), 0.0)
+    ranks = q_vals * (reduction_size - 1)
+    lower = tl.floor(ranks).to(tl.int32)
+    upper = tl.ceil(ranks).to(tl.int32)
+    # fp32 rounding of q * (M - 1) can push ceil one past the last column for
+    # M > 2**24; clamp the upper index to keep the gather in bounds.
+    upper = tl.minimum(upper, reduction_size - 1)
 
-    offsets_Q = tl.arange(0, BLOCK_Q)
-    mask_Q = offsets_Q < Q
-    q_vals = tl.load(q + offsets_Q, mask=mask_Q, other=0.0).to(tl.float32)
-    q_scaled = q_vals * (M - 1)
-    q_lower = tl.floor(q_scaled).to(tl.int32)
-    q_upper = tl.ceil(q_scaled).to(tl.int32)
+    row_base = row_offsets.to(tl.int64)[:, None] * reduction_size
+    mask = valid_row[:, None] & valid_q[None, :]
+    lower_vals = tl.load(sorted_inp + row_base + lower[None, :], mask=mask, other=0.0)
+    upper_vals = tl.load(sorted_inp + row_base + upper[None, :], mask=mask, other=0.0)
+    lower_f = lower_vals.to(tl.float32)
+    upper_f = upper_vals.to(tl.float32)
 
-    idx = tl.arange(0, BLOCK_M)[:, None]
-    mask_lower = idx == q_lower[None, :]
-    mask_upper = idx == q_upper[None, :]
-    mask_lower_f = mask_lower.to(tl.float32)
-    mask_upper_f = mask_upper.to(tl.float32)
-    lower_vals = tl.sum(sorted_vals[:, None] * mask_lower_f, axis=0)
-    upper_vals = tl.sum(sorted_vals[:, None] * mask_upper_f, axis=0)
+    difference = upper_f - lower_f
+    if interpolation == 0:
+        # ATen's stable lerp form keeps selected infinite windows finite.
+        weight = ranks[None, :] - lower.to(tl.float32)[None, :]
+        result = tl.where(
+            weight < 0.5,
+            lower_f + weight * difference,
+            upper_f - difference * (1.0 - weight),
+        )
+    elif interpolation == 1:
+        result = lower_f
+    elif interpolation == 2:
+        result = upper_f
+    elif interpolation == 3:
+        rounded = tl_extra_shim.rint(ranks).to(tl.int32)
+        result = tl.where(rounded[None, :] == upper[None, :], upper_f, lower_f)
+    else:
+        # Midpoint is the same stable lerp at weight 0.5.
+        result = upper_f - difference * 0.5
 
-    if interpolation == "linear":
-        q_frac = q_scaled - q_lower
-        out_vals = lower_vals + (upper_vals - lower_vals) * q_frac
-    elif interpolation == "lower":
-        out_vals = lower_vals
-    elif interpolation == "higher":
-        out_vals = upper_vals
-    elif interpolation == "nearest":
-        q_round = tl_extra_shim.rint(q_scaled).to(tl.int32)
-        out_vals = tl.where(q_round == q_upper, upper_vals, lower_vals)
-    elif interpolation == "midpoint":
-        out_vals = (lower_vals + upper_vals) * 0.5
+    # NaN sorts to the row tail; any row NaN makes all of its quantiles NaN.
+    row_last = tl.load(
+        sorted_inp + row_offsets.to(tl.int64) * reduction_size + (reduction_size - 1),
+        mask=valid_row,
+        other=0.0,
+    )
+    has_nan = row_last != row_last
+    result = tl.where(has_nan[:, None], float("nan"), result)
 
-    out_ptr = out + pid * Q + offsets_Q
-    tl.store(out_ptr, out_vals.to(ctype), mask=mask_Q)
+    out_ptrs = out + row_offsets.to(tl.int64)[:, None] * q_size + q_offsets[None, :]
+    tl.store(out_ptrs, result.to(ctype), mask=mask)
+
+
+def _sort_rows(rows2d):
+    """Ascending last-dim sort of a contiguous 2-D (n_rows, M) view.
+
+    Goes through the hardware row-radix when the row fits its envelope and
+    skips the int64 index widening torch.sort needs but quantile does not.
+    Rows of width 1 are already sorted.
+    """
+    if rows2d.size(-1) == 1:
+        return rows2d
+    if _sort_mradix.sort_mradix_supported(rows2d):
+        sorted_vals, _ = _sort_mradix.sort_mradix(
+            rows2d, tuple(rows2d.shape), descending=False
+        )
+        return sorted_vals
+    sorted_vals, _ = sort_stable(rows2d, stable=False, dim=-1, descending=False)
+    return sorted_vals
+
+
+def _gather_launch(
+    sorted_vals, q, output, n_rows, M, Q, q_stride, interpolation, device
+):
+    block_n = min(_GATHER_BLOCK_N_CAP, triton.next_power_of_2(max(n_rows, 1)))
+    min_needed = triton.cdiv(max(n_rows, 1), _GRID_MAX)
+    if block_n < min_needed:
+        block_n = min(_GATHER_BLOCK_N_MAX, triton.next_power_of_2(min_needed))
+    block_q = min(_GATHER_BLOCK_Q_CAP, triton.next_power_of_2(max(Q, 1)))
+    q_blocks_needed = triton.cdiv(max(Q, 1), _GRID_Y_MAX)
+    if block_q < q_blocks_needed:
+        block_q = triton.next_power_of_2(q_blocks_needed)
+    # grid.x = row blocks (<= 65535 by block_n sizing), grid.y = q blocks
+    # (block_q grows to keep it <= 255 for any Q).
+    grid = (triton.cdiv(max(n_rows, 1), block_n), triton.cdiv(max(Q, 1), block_q))
+    with torch_device_fn.device(device):
+        _quantile_gather_kernel[grid](
+            sorted_vals,
+            q,
+            output,
+            n_rows,
+            M,
+            Q,
+            q_stride,
+            BLOCK_N=block_n,
+            BLOCK_Q=block_q,
+            interpolation=interpolation,
+            num_warps=4,
+        )
 
 
 def quantile(
     inp, q, dim=None, keepdim=False, interpolation="linear", out=None
 ) -> Tensor:
-    logger.debug("GEMS_ENFLAME QUANTILE")
-    assert torch.is_floating_point(inp)
-    assert dim is None or isinstance(dim, int)
-    assert isinstance(q, (float, torch.Tensor))
-    assert interpolation in INTERPOLATION_METHOD
-
-    # Handle dim
-    if dim is None:
-        inp = inp.ravel()
-        dim = 0
-    if dim < 0:
-        dim = dim + inp.ndim
-
-    # Handle q
-    q_all_ones = False
-    q_all_zeros = False
-    if isinstance(q, float):
-        q_all_ones = q == 1.0
-        q_all_zeros = q == 0.0
-        q = torch.tensor(q, device=inp.device, dtype=inp.dtype)
-        Q = 1
-    else:
-        q = q.to(device=inp.device, dtype=inp.dtype)
-        Q = 1 if q.numel() == 1 else len(q)
-
-    assert torch.all(q >= 0.0) and torch.all(q <= 1.0)
-
-    # Fast path: q == 0.0 -> min, q == 1.0 -> max (no sort needed)
-    if q_all_ones or q_all_zeros:
-        reduce_fn = torch.amax if q_all_ones else torch.amin
-        if out is not None and Q == 1:
-            reduce_fn(inp, dim=dim, keepdim=keepdim, out=out)
-            return out
-        output = reduce_fn(inp, dim=dim, keepdim=keepdim)
-        if Q > 1:
-            output = output.unsqueeze(0).expand(Q, *output.shape)
-        if out is not None:
-            out.copy_(output)
-            return out
-        return output
-
-    # handle input tensor
-    if dim != inp.ndim - 1:
-        inp = torch.movedim(inp, dim, -1).contiguous()
-    else:
-        inp = inp.contiguous()
-
-    M = inp.size(-1)
-    N = inp.numel() // M
-
-    output = torch.empty(inp.shape[:-1] + (Q,), dtype=inp.dtype, device=inp.device)
-    if M <= MAX_BITONIC_M:
-        BLOCK_M = triton.next_power_of_2(M)
-        BLOCK_Q = triton.next_power_of_2(min(Q, 16))
-        MAX_GRID_X = 65535
-        grid_x = min(N, MAX_GRID_X)
-        grid_y = triton.cdiv(N, grid_x)
-        grid = (grid_x, grid_y)
-        with torch_device_fn.device(inp.device):
-            quantile_bitonic_kernel[grid](
-                inp,
-                q,
-                output,
-                N,
-                M,
-                Q,
-                grid_x,
-                BLOCK_Q=BLOCK_Q,
-                BLOCK_M=BLOCK_M,
-                interpolation=interpolation,
-            )
-    else:
-        sorted_vals, _ = inp.sort(dim=-1)
-        grid = lambda meta: (
-            triton.cdiv(Q, meta["BLOCK_Q"]),
-            triton.cdiv(N, meta["BLOCK_N"]),
+    logger.debug("GEMS_ENFLAME_GCU400 QUANTILE")
+    if inp.dtype not in (torch.float32, torch.float64):
+        raise RuntimeError(
+            "quantile() input tensor must be either float or double dtype"
         )
-        with torch_device_fn.device(inp.device):
-            quantile_kernel[grid](
-                sorted_vals, q, output, N, M, Q, interpolation=interpolation
-            )
+    if inp.numel() == 0:
+        raise RuntimeError("quantile() input tensor must be non-empty")
+    if interpolation not in INTERPOLATION_METHODS:
+        raise RuntimeError(
+            f"quantile() interpolation must be one of {INTERPOLATION_METHODS}"
+        )
+    if inp.dtype == torch.float64:
+        raise RuntimeError("quantile() float64 input is not supported on this device")
 
-    if Q == 1:
-        output = output.squeeze(-1)
-    else:
-        output = output.movedim(-1, 0)
-    if keepdim:
-        output = output.unsqueeze(dim + (1 if Q != 1 else 0))
-
+    original_shape = tuple(inp.shape)
+    rank = inp.ndim
+    if dim is not None:
+        if not isinstance(dim, int):
+            raise TypeError("quantile() dim must be an integer")
+        if dim < -max(rank, 1) or dim >= max(rank, 1):
+            raise IndexError("Dimension out of range")
+        dim %= max(rank, 1)
     if out is not None:
-        out.copy_(output)
-    return output
+        if out.dtype != inp.dtype:
+            raise RuntimeError("quantile() out tensor must be same dtype as input")
+        if out.device != inp.device:
+            raise RuntimeError("quantile() out tensor must be on the input device")
+
+    if isinstance(q, numbers.Real):
+        if not 0.0 <= q <= 1.0:
+            raise RuntimeError("quantile() q values must be in the range [0, 1]")
+        q = torch.tensor(float(q), dtype=inp.dtype, device=inp.device)
+    elif not isinstance(q, torch.Tensor):
+        raise TypeError("quantile() q must be a scalar or tensor")
+    if q.ndim > 1:
+        raise RuntimeError("quantile() q must be a scalar or 1D tensor")
+    if q.dtype != inp.dtype or q.device != inp.device:
+        raise RuntimeError("quantile() q must have the same dtype and device as input")
+    scalar_q = q.ndim == 0
+    q_count = q.numel()
+    q_stride = q.stride(0) if q.ndim else 0
+
+    if dim is None:
+        reduced_shape = (1,) * rank if keepdim else ()
+        m = inp.numel()
+        rows = inp
+    elif rank:
+        reduced_shape = (
+            tuple(
+                (1 if axis == dim else size) for axis, size in enumerate(original_shape)
+            )
+            if keepdim
+            else original_shape[:dim] + original_shape[dim + 1 :]
+        )
+        m = inp.shape[dim]
+        rows = inp.movedim(dim, -1)
+    else:
+        reduced_shape = ()
+        m = 1
+        rows = inp
+
+    output_shape = (() if scalar_q else (q_count,)) + reduced_shape
+    n = inp.numel() // m
+    output = torch.empty((n, q_count), dtype=inp.dtype, device=inp.device)
+    if q_count:
+        if not rows.is_contiguous():
+            rows = contiguous(rows)
+        rows = rows.reshape(n, m)
+        sorted_vals = _sort_rows(rows)
+        _gather_launch(
+            sorted_vals,
+            q,
+            output,
+            n,
+            m,
+            q_count,
+            q_stride,
+            INTERPOLATION_CODES[interpolation],
+            inp.device,
+        )
+    result = (
+        output.reshape(output_shape) if scalar_q else output.t().reshape(output_shape)
+    )
+    if out is not None:
+        if tuple(out.shape) != output_shape:
+            out.resize_(output_shape)
+        copy_(out, result)
+        return out
+    return result

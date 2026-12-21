@@ -196,7 +196,7 @@ def _fallback_cpu(inp, dim, index):
 
 @log_args
 def index_select(inp, dim, index):
-    logger.debug("GEMS_TSINGMICRO INDEX_SELECT")
+    logger.debug("GEMS_TSINGMICRO_TX82 INDEX_SELECT")
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
     assert index.ndim <= 1, "Index should have dimension 1 or 0"
 
