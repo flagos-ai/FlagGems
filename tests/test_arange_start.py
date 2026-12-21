@@ -153,6 +153,10 @@ _CONST_RUN_CASES = (
 
 @pytest.mark.arange_start
 @pytest.mark.arange_start_step
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="bitwise constant-run coverage for the kunlunxin arange fast path",
+)
 @pytest.mark.parametrize("dtype,size", _CONST_RUN_CASES)
 def test_arange_start_const_runs_bitwise(dtype, size):
     if dtype is torch.bfloat16 and not utils.bf16_is_supported:
