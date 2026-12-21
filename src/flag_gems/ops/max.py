@@ -329,9 +329,13 @@ def evenly_distribute_count_kernel(
     offsets = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < n_elements
     result = tl.load(result_ptr)
-    nan_result = result != result
+    result_cmp = result.to(tl.float32) if result.dtype == tl.bfloat16 else result
+    nan_result = result_cmp != result_cmp
     values = tl.load(inp_ptr + offsets, mask=mask, other=0.0)
-    hits = ((values == result) | ((values != values) & nan_result)) & mask
+    values_cmp = values.to(tl.float32) if values.dtype == tl.bfloat16 else values
+    hits = (
+        (values_cmp == result_cmp) | ((values_cmp != values_cmp) & nan_result)
+    ) & mask
     tl.atomic_add(count_ptr, tl.sum(hits.to(tl.int32), axis=0))
 
 
@@ -397,9 +401,13 @@ def evenly_distribute_slab_kernel(
     offsets = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < n_elements
     result = tl.load(result_ptr)
-    nan_result = result != result
+    result_cmp = result.to(tl.float32) if result.dtype == tl.bfloat16 else result
+    nan_result = result_cmp != result_cmp
     values = tl.load(inp_ptr + offsets, mask=mask, other=0.0)
-    hits = ((values == result) | ((values != values) & nan_result)) & mask
+    values_cmp = values.to(tl.float32) if values.dtype == tl.bfloat16 else values
+    hits = (
+        (values_cmp == result_cmp) | ((values_cmp != values_cmp) & nan_result)
+    ) & mask
     tl.store(partial_ptr + pid, tl.sum(hits.to(tl.int32), axis=0))
     tl.store(
         partial_ptr + n_partials + pid,
