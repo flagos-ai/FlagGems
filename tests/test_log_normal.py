@@ -28,6 +28,18 @@ MOMENT_PARAMS_NO_FP16 = [(1.0, 2.0)]
 
 
 @pytest.mark.log_normal
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend zero-grid launch")
+def test_log_normal_empty():
+    x = torch.empty((5, 0, 0), dtype=torch.bfloat16, device=flag_gems.device)
+    y = flag_gems.log_normal(x)
+    # A zero-grid launch can surface only on the next NPU operation.
+    torch.npu.synchronize()
+    assert y.shape == x.shape
+    assert y.dtype == x.dtype
+    assert y.device == x.device
+
+
+@pytest.mark.log_normal
 @pytest.mark.parametrize("shape", SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_log_normal(shape, dtype):

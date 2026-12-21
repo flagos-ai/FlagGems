@@ -114,6 +114,9 @@ def log_normal(x, mean=1.0, std=2.0, *, generator=None):
     assert dtype in (torch.float16, torch.bfloat16, torch.float32)
     UNROLL = 4
     N = x.numel()
+    res = torch.empty(x.shape, dtype=dtype, device=device)
+    if N == 0:
+        return res
 
     def grid_fn(meta):
         grid = triton.cdiv(N, meta["BLOCK"] * UNROLL)
@@ -124,7 +127,6 @@ def log_normal(x, mean=1.0, std=2.0, *, generator=None):
     philox_seed, philox_offset = philox_backend_seed_offset(
         increment, generator=generator
     )
-    res = torch.empty(x.shape, dtype=dtype, device=device)
     with torch_device_fn.device(device):
         if not _fast_launch(res, N, mean, std, philox_seed, philox_offset, UNROLL):
             log_normal_kernel[grid_fn](
