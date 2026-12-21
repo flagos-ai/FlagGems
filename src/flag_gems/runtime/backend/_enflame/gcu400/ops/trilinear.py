@@ -20,9 +20,9 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.contiguous import contiguous
-from flag_gems.ops.sum import sum_dim
+from flag_gems.runtime.backend._enflame.gcu400.ops.contiguous import contiguous
 from flag_gems.runtime.backend._enflame.gcu400.ops.copy import copy_
+from flag_gems.runtime.backend._enflame.gcu400.ops.sum import sum_dim
 from flag_gems.utils import libentry, libtuner
 
 logger = logging.getLogger(__name__)

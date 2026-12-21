@@ -23,6 +23,7 @@ import logging
 import torch
 import triton
 import triton.language as tl
+import triton.runtime.driver as driver
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
@@ -44,6 +45,33 @@ else:
 _SMALL_N_THRESHOLD = 65536
 _SMALL_BLOCK = 256
 
+# Ascend caps a launch at coreDim = x * y * z <= 65535 programs. Instead of
+# pruning configs against that cap, cap the grid at the device's physical
+# Vector-core count and let each program walk the remaining tiles with
+# tl.num_programs(0), as recommended by the Ascend optimization guide
+# (core count and grid mapping). Every autotune config then fits any input
+# size, and launches stay persistent on the cores.
+_VECTOR_CORES = {}
+
+
+def _num_vectorcore(device_index):
+    if device_index is None:
+        device_index = torch.npu.current_device()
+    cached = _VECTOR_CORES.get(device_index)
+    if cached is not None:
+        return cached
+    cores = 0
+    try:
+        props = driver.active.utils.get_device_properties(device_index)
+        if isinstance(props, dict):
+            cores = int(props.get("num_vectorcore") or 0)
+    except Exception:
+        cores = 0
+    if cores <= 0:
+        cores = 40
+    _VECTOR_CORES[device_index] = cores
+    return cores
+
 
 # ---------------------------------------------------------------------------
 # Shared math (jit helpers). PI is defined inside each helper: Triton forbids
@@ -64,16 +92,13 @@ def _digamma_body(x_f32):
         y = tl.where(m, y + 1.0, y)
     r = 1.0 / y
     t2 = r * r
-    t4 = t2 * t2
-    t6 = t4 * t2
-    t8 = t4 * t4
-    series = (
-        (-0.5 * r)
-        + (-1.0 / 12.0) * t2
-        + (1.0 / 120.0) * t4
-        + (-1.0 / 252.0) * t6
-        + (1.0 / 240.0) * t8
-    )
+    # Horner form: keeps only t2 and the accumulator live across the powers.
+    # With the grid-stride loop this is what lets the widest feasible tile
+    # (2048 lanes) stay inside the 192 KiB UB.
+    series = t2 * (1.0 / 240.0)
+    series = t2 * (-1.0 / 252.0 + series)
+    series = t2 * (1.0 / 120.0 + series)
+    series = t2 * (-1.0 / 12.0 + series) - 0.5 * r
     psi_y = tl.log(y) + s + series
     cot_term = tl.cos(pi * x_f32) / tl.sin(pi * x_f32)
     return tl.where(reflect_mask, psi_y - pi * cot_term, psi_y)
@@ -81,23 +106,33 @@ def _digamma_body(x_f32):
 
 @triton.jit
 def _trigamma_body(x_f32):
+    # Every recurrence step costs one vector divide, and on Ascend the divides
+    # are the kernel's most expensive per-lane op (a step costs 16-42 us at
+    # 2**24 elements). Two steps turn y0 >= 0.5 into z = y0 + 2 >= 2.5, where
+    # three asymptotic terms bound the error at 8.7e-6 absolute -- 9% of the
+    # fp32 test tolerance (atol=1e-4); at z >= 3 (the whole x >= 1 domain) the
+    # error is 1.6e-6. One final select applies the reflection identity
+    # psi1(x) = pi**2 / sin**2(pi x) - psi1(1 - x); folding the reflection
+    # into the running sum instead costs an extra select and multiply per
+    # lane. The 6-step form this replaces measured 852 us at 2**24; this body
+    # with the walked launch 589 us.
     pi = 3.1415926535897932384626433832795028841971
     reflect_mask = x_f32 < 0.5
     sin_pi_x = tl.sin(pi * x_f32)
-    result = tl.where(reflect_mask, -_fast_dividef(pi * pi, sin_pi_x * sin_pi_x), 0.0)
+    refl = _fast_dividef(pi * pi, sin_pi_x * sin_pi_x)
     y = tl.where(reflect_mask, 1.0 - x_f32, x_f32)
-    for _ in range(6):
-        result += _fast_dividef(1.0, y * y)
-        y += 1.0
-    iyy = _fast_dividef(1.0, y * y)
-    result += _fast_dividef(
-        1.0
-        + _fast_dividef(1.0, 2.0 * y)
-        + iyy * (1.0 / 6.0 - iyy * (1.0 / 30.0 - iyy * (1.0 / 42.0))),
-        y,
+    r0 = _fast_dividef(1.0, y * y)
+    y1 = y + 1.0
+    r1 = _fast_dividef(1.0, y1 * y1)
+    r = _fast_dividef(1.0, y1 + 1.0)
+    iyy = r * r
+    body = (
+        r0
+        + r1
+        + r
+        * (1.0 + 0.5 * r + iyy * (1.0 / 6.0 - iyy * (1.0 / 30.0 - iyy * (1.0 / 42.0))))
     )
-    sign = tl.where(reflect_mask, -1.0, 1.0)
-    return sign * result
+    return tl.where(reflect_mask, refl - body, body)
 
 
 # ---------------------------------------------------------------------------
@@ -115,59 +150,87 @@ def _trigamma_body(x_f32):
         triton.Config({"BLOCK": 512}, num_warps=4, num_stages=1),
         triton.Config({"BLOCK": 1024}, num_warps=4, num_stages=1),
         triton.Config({"BLOCK": 1024}, num_warps=8, num_stages=1),
-        triton.Config({"BLOCK": 2048}, num_warps=8, num_stages=2),
+        # 2048 is the widest tile that lowers inside the grid-stride loop:
+        # a 4096-lane tile compiles as a single-tile program (the form this
+        # branch used before) but overflows the 192 KiB UB once the loop
+        # keeps the tile's addresses and temporaries across iterations.
+        # num_stages=1 beats 2 by ~2.5% at 2**24 elements.
+        triton.Config({"BLOCK": 2048}, num_warps=8, num_stages=1),
     ],
     key=["n_elements"],
 )
 @triton.jit
 def digamma_kernel(x_ptr, o_ptr, n_elements, BLOCK: tl.constexpr):
-    pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_elements
-    x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
-    tl.store(o_ptr + offs, _digamma_body(x), mask=mask)
+    for block in range(
+        tl.program_id(0), tl.cdiv(n_elements, BLOCK), tl.num_programs(0)
+    ):
+        offs = block * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n_elements
+        x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
+        tl.store(o_ptr + offs, _digamma_body(x), mask=mask)
 
 
 @triton.jit
 def digamma_kernel_small(x_ptr, o_ptr, n_elements, BLOCK: tl.constexpr):
-    pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_elements
-    x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
-    tl.store(o_ptr + offs, _digamma_body(x), mask=mask)
+    for block in range(
+        tl.program_id(0), tl.cdiv(n_elements, BLOCK), tl.num_programs(0)
+    ):
+        offs = block * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n_elements
+        x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
+        tl.store(o_ptr + offs, _digamma_body(x), mask=mask)
 
 
 @triton.autotune(
     configs=[
-        triton.Config({"BLOCK": 256}, num_warps=4, num_stages=1),
-        triton.Config({"BLOCK": 256}, num_warps=8, num_stages=2),
-        triton.Config({"BLOCK": 512}, num_warps=4, num_stages=1),
-        triton.Config({"BLOCK": 1024}, num_warps=4, num_stages=1),
-        triton.Config({"BLOCK": 1024}, num_warps=8, num_stages=1),
-        triton.Config({"BLOCK": 2048}, num_warps=8, num_stages=2),
+        triton.Config({"BLOCK": 256, "T": 1}, num_warps=4, num_stages=1),
+        triton.Config({"BLOCK": 256, "T": 1}, num_warps=8, num_stages=2),
+        triton.Config({"BLOCK": 512, "T": 1}, num_warps=4, num_stages=1),
+        triton.Config({"BLOCK": 1024, "T": 1}, num_warps=4, num_stages=1),
+        triton.Config({"BLOCK": 1024, "T": 1}, num_warps=8, num_stages=1),
+        triton.Config({"BLOCK": 2048, "T": 1}, num_warps=8, num_stages=2),
+        # Ascend's 8192-lane ceiling: 4096 is the widest tile whose fp32
+        # intermediates still lower (8192 overflows the UB). Under the
+        # persistent grid it is 1.12x over the 2048 tile at 2**24 elements
+        # (587 vs 657 us).
+        triton.Config({"BLOCK": 4096, "T": 1}, num_warps=8, num_stages=1),
+        # The grid-stride loop already walks several tiles per program, so T
+        # is no longer a launch-count lever; it is kept as a tuning dimension
+        # (all values measure ~587-589 us at 2**24 elements).
+        triton.Config({"BLOCK": 4096, "T": 2}, num_warps=8, num_stages=1),
+        triton.Config({"BLOCK": 4096, "T": 4}, num_warps=8, num_stages=1),
+        triton.Config({"BLOCK": 4096, "T": 8}, num_warps=8, num_stages=1),
     ],
     key=["n_elements"],
 )
 @triton.jit
-def trigamma_kernel(x_ptr, o_ptr, n_elements, BLOCK: tl.constexpr):
-    pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_elements
-    x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
-    tl.store(o_ptr + offs, _trigamma_body(x), mask=mask)
+def trigamma_kernel(x_ptr, o_ptr, n_elements, BLOCK: tl.constexpr, T: tl.constexpr):
+    chunk = BLOCK * T
+    for block in range(
+        tl.program_id(0), tl.cdiv(n_elements, chunk), tl.num_programs(0)
+    ):
+        base = block * chunk
+        for i in tl.range(0, T):
+            offs = base + i * BLOCK + tl.arange(0, BLOCK)
+            mask = offs < n_elements
+            x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
+            tl.store(o_ptr + offs, _trigamma_body(x), mask=mask)
 
 
 @triton.jit
 def trigamma_kernel_small(x_ptr, o_ptr, n_elements, BLOCK: tl.constexpr):
-    pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_elements
-    x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
-    tl.store(o_ptr + offs, _trigamma_body(x), mask=mask)
+    for block in range(
+        tl.program_id(0), tl.cdiv(n_elements, BLOCK), tl.num_programs(0)
+    ):
+        offs = block * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n_elements
+        x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
+        tl.store(o_ptr + offs, _trigamma_body(x), mask=mask)
 
 
 def _launch_raw(k_fixed, k_auto, A, out):
     ne = A.numel()
+    cores = _num_vectorcore(A.device.index)
     # In-place (out aliases A) MUST NOT use the autotuned kernel: autotune
     # benchmarks each config by re-running the kernel many times on the same
     # buffer, so an in-place kernel would apply the transform repeatedly and
@@ -177,10 +240,12 @@ def _launch_raw(k_fixed, k_auto, A, out):
     with torch_device_fn.device(A.device):
         if inplace or ne <= _SMALL_N_THRESHOLD:
             block = _SMALL_BLOCK if ne <= _SMALL_N_THRESHOLD else 1024
-            grid = (triton.cdiv(ne, block),)
+            grid = (min(triton.cdiv(ne, block), cores),)
             k_fixed.run(A, out, ne, BLOCK=block, num_warps=8, grid=grid, warmup=False)
         else:
-            grid = lambda meta: (triton.cdiv(ne, meta["BLOCK"]),)
+            grid = lambda meta: (
+                min(triton.cdiv(ne, meta["BLOCK"] * meta.get("T", 1)), cores),
+            )
             k_auto.run(A, out, ne, grid=grid, warmup=False)
     return out
 
@@ -290,7 +355,7 @@ def _polygamma_zeta_args(n):
 
 
 def polygamma(n, A):
-    logger.debug("GEMS POLYGAMMA")
+    logger.debug("GEMS_ASCEND POLYGAMMA")
     if n < 0:
         raise RuntimeError("polygamma(n, x) does not support negative n.")
     if n == 0:
@@ -310,7 +375,7 @@ def polygamma(n, A):
 
 
 def polygamma_(A, n):
-    logger.debug("GEMS POLYGAMMA_")
+    logger.debug("GEMS_ASCEND POLYGAMMA_")
     if n < 0:
         raise RuntimeError("polygamma(n, x) does not support negative n.")
     if n == 0:

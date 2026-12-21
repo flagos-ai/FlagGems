@@ -247,6 +247,7 @@ def _pick_inverse_mode(ndim, size, stride):
 
 
 def as_strided_scatter(self, src, size, stride, storage_offset=None):
+    logger.debug("GEMS_METAX AS_STRIDED_SCATTER")
     size = [int(s) for s in size]
     stride = [int(s) for s in stride]
     ndim = len(size)

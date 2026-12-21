@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import importlib
+import logging
 
 import pytest
 import torch
@@ -67,6 +68,29 @@ def deepgemm_grouped_gemm(A, As, B, Bs, C, m_indices, m_rows):
     deep_gemm.m_grouped_gemm_int8_int8_bf16_nt_nopad(
         (A, As), (B, Bs), C, m_indices, m_rows
     )
+
+
+def npu_grouped_gemm(A, As, B, Bs, C, m_indices, m_rows):
+    import torch_npu
+
+    accumulator = torch_npu.npu_grouped_matmul(
+        [A],
+        [B.transpose(-1, -2)],
+        group_list=m_rows.to(torch.int64),
+        group_list_type=1,
+        split_item=3,
+        group_type=0,
+        output_dtype=torch.int32,
+    )[0]
+    C.copy_(accumulator.float() * As * Bs[m_indices.to(torch.int64), :, 0])
+
+
+def get_grouped_gemm_int8_reference():
+    if flag_gems.vendor_name == "ascend":
+        pytest.importorskip("torch_npu")
+        return npu_grouped_gemm
+    pytest.importorskip("deep_gemm")
+    return deepgemm_grouped_gemm
 
 
 def grouped_gemm_cpu_reference(A, As, B, Bs, lengths, *, block_scaled=False):
@@ -352,14 +376,15 @@ def test_grouped_gemm_w8a8_changing_expert_rows(
     if BLOCK_SCALED_FP8:
         lengths, n = [m // 4] * 4, 192
         args, storage = grouped_gemm_inputs(lengths, n, k, strided=True)
-        stream = torch.cuda.Stream()
-        stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
-            grouped_gemm_operator(*args)
-        torch.cuda.current_stream().wait_stream(stream)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            grouped_gemm_operator(*args)
+        if flag_gems.vendor_name == "nvidia":
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                grouped_gemm_operator(*args)
+            torch.cuda.current_stream().wait_stream(stream)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                grouped_gemm_operator(*args)
         cases = [
             (lengths, n, k)
             for lengths in ([0, m - 1, 0, 1], [m // 2, 0, m // 2, 0], [0, 0, 0, m])
@@ -384,7 +409,10 @@ def test_grouped_gemm_w8a8_changing_expert_rows(
                 )
             )
             args[4].fill_(float("nan"))
-            graph.replay()
+            if flag_gems.vendor_name == "nvidia":
+                graph.replay()
+            else:
+                grouped_gemm_operator(*args)
         else:
             args, storage = grouped_gemm_inputs(lengths, n, k)
             grouped_gemm_operator(*args)
@@ -393,22 +421,42 @@ def test_grouped_gemm_w8a8_changing_expert_rows(
         )
 
 
+@pytest.mark.grouped_gemm_w8a8
 @pytest.mark.skipif(
-    flag_gems.vendor_name != "thead" or "grouped_gemm_w8a8" not in vars(flag_gems),
-    reason="requires the registered thead grouped GEMM backend",
+    not BLOCK_SCALED_FP8, reason="requires block-scaled FP8 grouped GEMM"
 )
-class TestPPUGroupedGEMM:
+def test_grouped_gemm_w8a8_fp8_partial_n_tile(
+    grouped_gemm_operator, grouped_gemm_inputs
+):
+    lengths = [385]
+    args, storage = grouped_gemm_inputs(lengths, 256, 128)
+    grouped_gemm_operator(*args)
+    assert_grouped_gemm_result(args, lengths, block_scaled=True, storage=storage)
+
+
+@pytest.mark.skipif(
+    flag_gems.vendor_name not in ("ascend", "enflame", "thead")
+    or "grouped_gemm_w8a8" not in vars(flag_gems),
+    reason="requires a registered Ascend or PPU grouped GEMM backend",
+)
+class TestGroupedInt8GEMM:
 
     @pytest.mark.parametrize("n,k", [(512, 6144), (6144, 256)])
+    @pytest.mark.skipif(
+        flag_gems.vendor_name == "enflame",
+        reason=(
+            "enflame backend has no deep_gemm build, so the grouped GEMM "
+            "reference cannot be produced"
+        ),
+    )
     @pytest.mark.grouped_gemm_w8a8
-    def test_grouped_gemm_w8a8_deepgemm(self, n, k):
-        pytest.importorskip("deep_gemm")
+    def test_grouped_gemm_w8a8_native(self, n, k):
         lengths = [1] * 32 + [0] * 224 + [13]
         args = make_grouped_gemm_case(lengths, n, k, flag_gems.device)
         expected = torch.empty_like(args[4])
-        deepgemm_grouped_gemm(*args[:4], expected, *args[5:])
+        get_grouped_gemm_int8_reference()(*args[:4], expected, *args[5:])
         flag_gems.grouped_gemm_w8a8(*args)
-        gems_assert_close(args[4], expected, torch.bfloat16, atol=1e-3)
+        gems_assert_close(args[4].cpu(), expected.cpu(), torch.bfloat16, atol=1e-3)
 
     @pytest.mark.parametrize("n", [64, 65])
     @pytest.mark.grouped_gemm_w8a8
@@ -467,7 +515,16 @@ class TestPPUGroupedGEMM:
         [(True, False, 64, 128, False, 3), (False, True, 128, 64, True, 4)],
     )
     @pytest.mark.parametrize("values", ["random", "extreme", "cancellation"])
+    @pytest.mark.skipif(
+        flag_gems.vendor_name == "enflame",
+        reason=(
+            "enflame backend ships a single tiled kernel and does not expose "
+            "the thead grouped_gemm_metadata / grouped_gemm_tiled_kernel "
+            "workspace ABI this case drives directly"
+        ),
+    )
     @pytest.mark.grouped_gemm_w8a8
+    @pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="PPU kernel options")
     def test_grouped_gemm_w8a8_async(
         self, async_a, async_b, block_m, block_k, swap, stages, values
     ):
@@ -532,7 +589,15 @@ class TestPPUGroupedGEMM:
         gems_assert_equal(args[4].cpu(), expected)
 
     @pytest.mark.parametrize("cache,evict", [(".cg", ""), (".ca", "evict_last")])
+    @pytest.mark.skipif(
+        flag_gems.vendor_name == "enflame",
+        reason=(
+            "enflame backend has no grouped_gemv_int8_kernel with the thead "
+            "cache-hint constexpr ABI this case drives directly"
+        ),
+    )
     @pytest.mark.grouped_gemm_w8a8
+    @pytest.mark.skipif(flag_gems.vendor_name != "thead", reason="PPU cache options")
     def test_grouped_gemm_w8a8_gemv_cache_tail(self, cache, evict):
         module = importlib.import_module(flag_gems.grouped_gemm_w8a8.__module__)
         lengths = [1, 0, 8, 3]
@@ -630,3 +695,102 @@ class TestMetaXGroupedGEMM:
             args[4].fill_(float("nan"))
             assert flag_gems.grouped_gemm_w8a8(*args) is None
             gems_assert_equal(args[4].cpu(), expected)
+
+
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "hygon", reason="requires the Hygon implementation"
+)
+class TestHygonGroupedGEMM:
+    test_grouped_gemm_w8a8_int8_extremes = (
+        TestGroupedInt8GEMM.test_grouped_gemm_w8a8_int8_extremes
+    )
+    test_grouped_gemm_w8a8_pipeline = (
+        TestGroupedInt8GEMM.test_grouped_gemm_w8a8_pipeline
+    )
+    test_grouped_gemm_w8a8_int8_cancellation = (
+        TestMetaXGroupedGEMM.test_grouped_gemm_w8a8_int8_cancellation
+    )
+    test_grouped_gemm_w8a8_sparse_changing_groups = (
+        TestMetaXGroupedGEMM.test_grouped_gemm_w8a8_sparse_changing_groups
+    )
+
+    test_grouped_gemm_w8a8_changing_expert_rows = (
+        TestGroupedInt8GEMM.test_grouped_gemm_w8a8_changing_expert_rows
+    )
+
+    @pytest.mark.parametrize(
+        "lengths,n,k",
+        [
+            ([1, 2, 0, 3, 0, 0], 512, 6144),
+            ([1, 2, 0, 3, 0, 0], 6144, 256),
+            ([2, 1], 512, 6144),
+            ([1, 1], 65, 256),
+            ([3], 64, 128),
+        ],
+    )
+    @pytest.mark.grouped_gemm_w8a8
+    def test_grouped_gemm_w8a8_specialized_paths(self, lengths, n, k):
+        args = make_grouped_gemm_case(lengths, n, k, flag_gems.device)
+        expected = grouped_gemm_cpu_reference(*args[:4], lengths)
+        assert flag_gems.grouped_gemm_w8a8(*args) is None
+        gems_assert_equal(args[4].cpu(), expected)
+
+    @pytest.mark.parametrize("run_length", range(1, 8))
+    @pytest.mark.parametrize("start_row", [0, 1])
+    @pytest.mark.grouped_gemm_w8a8
+    def test_grouped_gemm_w8a8_gemv_long_runs(self, run_length, start_row):
+        module = importlib.import_module(flag_gems.grouped_gemm_w8a8.__module__)
+        if (
+            not module._HAS_GEMV
+            or triton.runtime.driver.active.get_current_target().arch != "gfx936"
+        ):
+            pytest.skip("requires gfx936 with Hygon Gluon GEMV support")
+        lengths = [1] * start_row + [run_length] + [0] * (run_length - 1)
+        args = make_grouped_gemm_case(lengths, 512, 6144, flag_gems.device)
+        expected = grouped_gemm_cpu_reference(*args[:4], lengths)
+        args[4].fill_(float("nan"))
+        assert flag_gems.grouped_gemm_w8a8(*args) is None
+        gems_assert_equal(args[4].cpu(), expected)
+
+    @pytest.mark.parametrize(
+        "invalid", ["dtype", "layout", "k_bound", "overlap", "empty_experts"]
+    )
+    @pytest.mark.grouped_gemm_w8a8
+    def test_grouped_gemm_w8a8_rejects_bad_input(self, invalid):
+        k = 131072 if invalid == "k_bound" else 128
+        args = list(make_grouped_gemm_case([1, 1], 64, k, flag_gems.device))
+        if invalid == "dtype":
+            args[0] = args[0].float()
+            error, message = TypeError, "signed INT8"
+        elif invalid == "layout":
+            args[2] = args[2].transpose(1, 2)
+            error, message = ValueError, "contiguous"
+        elif invalid == "k_bound":
+            error, message = ValueError, "K <= 131071"
+        elif invalid == "overlap":
+            args[4] = args[0].view(torch.bfloat16)
+            error, message = ValueError, "C must not overlap an input"
+        else:
+            args[2], args[3], args[6] = args[2][:0], args[3][:0], args[6][:0]
+            error, message = ValueError, "nonempty input requires at least one expert"
+        with pytest.raises(error, match=message):
+            flag_gems.grouped_gemm_w8a8(*args)
+
+    @pytest.mark.grouped_gemm_w8a8
+    def test_grouped_gemm_w8a8_split_k_fallback(self, monkeypatch, caplog):
+        op = flag_gems.grouped_gemm_w8a8
+        module = importlib.import_module(op.__module__)
+        monkeypatch.setattr(module, "_HAS_GEMV", False)
+
+        lengths = [1, 2, 0, 3, 0, 0]
+        args = make_grouped_gemm_case(lengths, 512, 6144, flag_gems.device)
+        expected = grouped_gemm_cpu_reference(*args[:4], lengths)
+        with caplog.at_level(logging.DEBUG, logger=module.__name__):
+            assert op(*args) is None
+
+        assert (
+            module.__name__,
+            logging.DEBUG,
+            "GEMS_HYGON GROUPED_GEMM_W8A8",
+        ) in caplog.record_tuples
+        gems_assert_equal(args[4].cpu(), expected)

@@ -34,5 +34,5 @@ def copy_(*args, **kwargs):
     # that used to sit here raised "The lists of inputs and is_tensor must have
     # the same length" on every call. The generic implementation already handles
     # broadcasting, dtype conversion and aliasing, so defer to it.
-    logger.debug("GEMS_ENFLAME COPY_")
+    logger.debug("GEMS_ENFLAME_GCU300 COPY_")
     return _generic_copy_(*args, **kwargs)

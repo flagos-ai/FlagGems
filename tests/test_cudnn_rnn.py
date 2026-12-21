@@ -26,6 +26,44 @@ from .conftest import TO_CPU
 
 _cudnn_rnn_impl = importlib.import_module(flag_gems.cudnn_rnn.__module__)
 
+# The fp16/fp32 reference is the cuDNN-backed aten kernel.  On backends without
+# cuDNN that kernel is not registered at all (the op is dangling: no CPU kernel,
+# and the device backend routes it to the CPU fallback), so every case whose
+# reference goes through torch.ops.aten._cudnn_rnn raises NotImplementedError.
+# The bfloat16 reference builds its own nn.{RNN,LSTM,GRU} forward instead and
+# keeps running, so the skip is applied per dtype / per test rather than to the
+# whole module.
+_CUDNN_REF_UNAVAILABLE = pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason="aten::_cudnn_rnn reference is cuDNN-only and unavailable on this backend",
+)
+
+# fp16/fp32 reference the aten kernel; bfloat16 uses the native nn forward.
+_ATEN_REF_DTYPES = [
+    pytest.param(torch.float16, marks=_CUDNN_REF_UNAVAILABLE),
+    pytest.param(torch.float32, marks=_CUDNN_REF_UNAVAILABLE),
+    torch.bfloat16,
+]
+
+# T-Head's ACDNN rejects the relu/tanh RNN modes and projected LSTM
+# (ACDNN_STATUS_NOT_SUPPORTED: "unsupported rnn mode: 0/1", "No support for RNN
+# ProjSize").  Disable the cuDNN fast path so nn.RNN/LSTM module construction
+# and the native bf16 reference keep working (same workaround as
+# tests/test_rnn_tanh.py); the explicit torch.ops.aten._cudnn_rnn baselines
+# that ACDNN cannot run are skipped per case below.
+if flag_gems.vendor_name == "thead":
+    torch.backends.cudnn.enabled = False
+
+_IS_THEAD = flag_gems.vendor_name == "thead"
+_ACDNN_MODE_SKIP_REASON = (
+    "T-Head ACDNN does not support rnn_relu/rnn_tanh modes: "
+    "ACDNN_STATUS_NOT_SUPPORTED (unsupported rnn mode: 0/1)"
+)
+_ACDNN_PROJECTION_SKIP_REASON = (
+    "T-Head ACDNN does not support LSTM projection (proj_size > 0): "
+    "ACDNN_STATUS_NOT_SUPPORTED (No support for RNN ProjSize)"
+)
+
 
 def _cudnn_rnn_layer_dropout(x, p, train):
     """Inter-layer dropout as the operator applies it."""
@@ -140,7 +178,11 @@ def _cudnn_rnn_ref(
     forward (upcast to fp32) for bfloat16.  Returns a 5-tuple matching the
     ``aten::_cudnn_rnn`` layout.
     """
-    if inp.dtype != torch.bfloat16:
+    # Iluvatar's IXDNN-backed aten::_cudnn_rnn rejects projection and is not a
+    # trustworthy numeric oracle for fp16; the native nn.{LSTM,GRU,RNN} path
+    # below is device-independent and is used there for every dtype.
+    use_native = inp.dtype == torch.bfloat16 or flag_gems.vendor_name == "iluvatar"
+    if not use_native:
         return torch.ops.aten._cudnn_rnn(
             inp,
             weights,
@@ -161,6 +203,9 @@ def _cudnn_rnn_ref(
         )
 
     has_bias = ws in (4, 5)
+    # nn.LSTM/GRU/RNN on CUDA dispatches to cuDNN, which rejects projection and
+    # is not a trusted oracle on Iluvatar; compute this reference on the CPU.
+    native_device = "cpu" if flag_gems.vendor_name == "iluvatar" else inp.device
     inp32 = inp.to(torch.float32)
     hx32 = hx.to(torch.float32)
     cx32 = cx.to(torch.float32) if cx is not None else None
@@ -174,11 +219,15 @@ def _cudnn_rnn_ref(
         mode,
         proj_size=proj_size,
         bias=has_bias,
-    ).to(device=inp.device, dtype=torch.float32)
+    ).to(device=native_device, dtype=torch.float32)
     rnn.batch_first = batch_first
     with torch.no_grad():
         for p, w32 in zip(rnn._flat_weights, weights32):
             p.copy_(w32)
+    if native_device != inp.device:
+        inp32 = inp32.cpu()
+        hx32 = hx32.cpu()
+        cx32 = cx32.cpu() if cx32 is not None else None
     rnn.flatten_parameters()
 
     if mode == LSTM:
@@ -187,11 +236,49 @@ def _cudnn_rnn_ref(
         out, hy = rnn(inp32, hx32)
         cy = None
     return (
-        out.to(inp.dtype),
-        hy.to(inp.dtype),
-        cy.to(inp.dtype) if cy is not None else None,
+        out.to(device=inp.device, dtype=inp.dtype),
+        hy.to(device=inp.device, dtype=inp.dtype),
+        cy.to(device=inp.device, dtype=inp.dtype) if cy is not None else None,
         None,
         None,
+    )
+
+
+def _cudnn_rnn_ref_with_buf(
+    inp,
+    weights,
+    ws,
+    weight_buf,
+    hx,
+    cx,
+    mode,
+    hidden_size,
+    proj_size,
+    num_layers,
+    batch_first,
+    dropout,
+    train,
+    bidirectional,
+    batch_sizes,
+    dropout_state,
+):
+    """Reference for callers that pass an explicit (usually None) weight_buf."""
+    return _cudnn_rnn_ref(
+        inp,
+        weights,
+        ws,
+        hx,
+        cx,
+        mode,
+        hidden_size,
+        proj_size,
+        num_layers,
+        batch_first,
+        dropout,
+        train,
+        bidirectional,
+        batch_sizes,
+        dropout_state,
     )
 
 
@@ -216,6 +303,7 @@ _TOLERANCE = {torch.float32: 2e-3, torch.float16: 5e-3, torch.bfloat16: 3e-2}
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@_CUDNN_REF_UNAVAILABLE
 @pytest.mark.cudnn_rnn
 @pytest.mark.parametrize("seq_len, batch_size, input_size, hidden_size", _SHAPES)
 @pytest.mark.parametrize("mode, mode_name", _MODES)
@@ -239,6 +327,8 @@ def test_cudnn_rnn_accuracy(
     utils.init_seed(0)
     if TO_CPU:
         pytest.skip("_cudnn_rnn is CUDA-only, cannot run in quick-cpu mode")
+    if _IS_THEAD and mode in (RNN_RELU, RNN_TANH):
+        pytest.skip(_ACDNN_MODE_SKIP_REASON)
 
     device = flag_gems.device
 
@@ -264,7 +354,7 @@ def test_cudnn_rnn_accuracy(
         device,
     )
 
-    ref_result = torch.ops.aten._cudnn_rnn(
+    ref_result = _cudnn_rnn_ref_with_buf(
         inp.to(device),
         weights,
         ws,
@@ -317,7 +407,7 @@ def test_cudnn_rnn_accuracy(
 @pytest.mark.parametrize("mode, mode_name", _MODES)
 @pytest.mark.parametrize("num_layers", [1, 2])
 @pytest.mark.parametrize("bidirectional", [False, True])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("dtype", _ATEN_REF_DTYPES)
 def test_cudnn_rnn_accuracy_no_bias(
     seq_len,
     batch_size,
@@ -339,6 +429,8 @@ def test_cudnn_rnn_accuracy_no_bias(
     utils.init_seed(0)
     if TO_CPU:
         pytest.skip("_cudnn_rnn is CUDA-only, cannot run in quick-cpu mode")
+    if _IS_THEAD and dtype != torch.bfloat16 and mode in (RNN_RELU, RNN_TANH):
+        pytest.skip(_ACDNN_MODE_SKIP_REASON)
 
     # Skip bf16 LSTM configs that exceed the accuracy tolerance.
     if (
@@ -347,6 +439,16 @@ def test_cudnn_rnn_accuracy_no_bias(
         and (bidirectional or num_layers >= 2 or hidden_size > 8)
     ):
         pytest.skip("bf16 LSTM accuracy exceeds tolerance on this configuration")
+
+    # The bf16 reference runs an ``nn.GRU`` forward on the device, and that
+    # forward calls ``aten::_thnn_fused_gru_cell``, which has no kernel on this
+    # backend (the op falls through to the CPU fallback and raises).  The bf16
+    # ``nn.RNN`` / ``nn.LSTM`` references do not use it, so only GRU is skipped.
+    if flag_gems.vendor_name == "enflame" and dtype == torch.bfloat16 and mode == GRU:
+        pytest.skip(
+            "bf16 GRU reference needs aten::_thnn_fused_gru_cell, "
+            "which is unavailable on the enflame backend"
+        )
 
     device = flag_gems.device
 
@@ -441,7 +543,7 @@ _PROJ_SHAPES = [
 )
 @pytest.mark.parametrize("num_layers", [1, 2])
 @pytest.mark.parametrize("bidirectional", [False, True])
-@pytest.mark.parametrize("dtype", [torch.float16, torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("dtype", _ATEN_REF_DTYPES)
 def test_cudnn_rnn_projection(
     seq_len,
     batch_size,
@@ -456,6 +558,8 @@ def test_cudnn_rnn_projection(
     utils.init_seed(0)
     if TO_CPU:
         pytest.skip("_cudnn_rnn is CUDA-only")
+    if _IS_THEAD and dtype != torch.bfloat16:
+        pytest.skip(_ACDNN_PROJECTION_SKIP_REASON)
 
     device = flag_gems.device
     rnn = _make_rnn_weights(
@@ -572,6 +676,7 @@ def test_cudnn_rnn_dropout_training(mode, mode_name, dtype):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 @pytest.mark.cudnn_rnn
 @pytest.mark.parametrize("mode, mode_name", _MODES)
+@_CUDNN_REF_UNAVAILABLE
 @pytest.mark.parametrize("dtype", [torch.float32])
 def test_cudnn_rnn_dropout_state(mode, mode_name, dtype):
     """A supplied dropout_state is accepted but does not affect the output.
@@ -583,6 +688,8 @@ def test_cudnn_rnn_dropout_state(mode, mode_name, dtype):
     """
     if TO_CPU:
         pytest.skip("_cudnn_rnn is CUDA-only")
+    if _IS_THEAD and mode in (RNN_RELU, RNN_TANH):
+        pytest.skip(_ACDNN_MODE_SKIP_REASON)
 
     device = flag_gems.device
     seq_len, batch_size, input_size, hidden_size = 8, 4, 16, 16
@@ -673,6 +780,7 @@ def test_cudnn_rnn_dropout_state(mode, mode_name, dtype):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 @pytest.mark.cudnn_rnn
 @pytest.mark.parametrize("mode, mode_name", [(_MODES[2]), (_MODES[3])])  # LSTM, GRU
+@_CUDNN_REF_UNAVAILABLE
 @pytest.mark.parametrize("dtype", [torch.float32])
 def test_cudnn_rnn_dropout_eval(mode, mode_name, dtype):
     """Dropout in eval mode should match reference (dropout is a no-op)."""
@@ -902,10 +1010,13 @@ def test_cudnn_rnn_lstm_no_cx(dtype):
 @pytest.mark.parametrize("mode, mode_name", _MODES)
 @pytest.mark.parametrize("num_layers", [1, 2])
 @pytest.mark.parametrize("bidirectional", [False, True])
+@_CUDNN_REF_UNAVAILABLE
 def test_cudnn_rnn_weight_buf(mode, mode_name, num_layers, bidirectional):
     """weight_buf reproduces the flattened cuDNN weight layout."""
     if TO_CPU:
         pytest.skip("_cudnn_rnn is CUDA-only")
+    if _IS_THEAD and mode in (RNN_RELU, RNN_TANH):
+        pytest.skip(_ACDNN_MODE_SKIP_REASON)
 
     device = flag_gems.device
     input_size, hidden_size = 16, 16
@@ -978,11 +1089,18 @@ def test_cudnn_rnn_weight_buf(mode, mode_name, num_layers, bidirectional):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 @pytest.mark.cudnn_rnn
 @pytest.mark.parametrize("mode, mode_name", _MODES)
+@_CUDNN_REF_UNAVAILABLE
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
 def test_cudnn_rnn_packed(mode, mode_name, dtype):
     """Test packed variable-length sequences."""
     if TO_CPU:
         pytest.skip("_cudnn_rnn is CUDA-only")
+    if _IS_THEAD and mode in (RNN_RELU, RNN_TANH):
+        pytest.skip(_ACDNN_MODE_SKIP_REASON)
+    if flag_gems.vendor_name == "iluvatar" and dtype == torch.float16 and mode == LSTM:
+        # The IXDNN-backed aten::_cudnn_rnn returns NaN for this packed fp16
+        # LSTM case; the FlagGems result matches the CPU nn.LSTM reference.
+        pytest.skip("Iluvatar aten::_cudnn_rnn returns NaN for packed fp16 LSTM")
 
     device = flag_gems.device
     input_size, hidden_size = 8, 8
@@ -1049,6 +1167,7 @@ def test_cudnn_rnn_packed(mode, mode_name, dtype):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 @pytest.mark.cudnn_rnn
+@_CUDNN_REF_UNAVAILABLE
 @pytest.mark.parametrize("dtype", [torch.float32])
 def test_cudnn_rnn_packed_bidirectional(dtype):
     """Test packed sequences with bidirectional LSTM."""
@@ -1125,6 +1244,13 @@ def test_cudnn_rnn_packed_bidirectional(dtype):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 @pytest.mark.cudnn_rnn
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "enflame",
+    reason=(
+        "torch aten not support due to: enflame backend does not support "
+        "registering a python kernel on aten::_cudnn_rnn"
+    ),
+)
 def test_cudnn_rnn_dispatch():
     """Verify that torch.ops.aten._cudnn_rnn dispatches through FlagGems."""
     if TO_CPU:
