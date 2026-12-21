@@ -907,6 +907,7 @@ from flag_gems.ops.embedding_bag import (
 from flag_gems.ops.embedding_bag_backward import _embedding_bag_backward
 from flag_gems.ops.embedding_dense_backward import embedding_dense_backward
 from flag_gems.ops.embedding_renorm_ import embedding_renorm_
+from flag_gems.ops.embedding_renorm_backward import embedding_renorm_backward
 from flag_gems.ops.embedding_sparse_backward import embedding_sparse_backward
 from flag_gems.ops.embedding_spmdm import embedding_spmdm
 from flag_gems.ops.embedding_spmdm_grad import embedding_spmdm_grad
@@ -924,9 +925,11 @@ from flag_gems.ops.eq_ import eq_, eq_scalar_
 from flag_gems.ops.erf import erf, erf_
 from flag_gems.ops.erf_backward import ErfFunction  # noqa: F401
 from flag_gems.ops.erf_backward import erf_backward
+from flag_gems.ops.erfc_backward import erfc_backward
 from flag_gems.ops.erfinv_ import erfinv, erfinv_
 from flag_gems.ops.erfinv_backward import ErfinvFunction  # noqa: F401
 from flag_gems.ops.erfinv_backward import erfinv_backward
+from flag_gems.ops.euclidean_dist_backward import euclidean_dist_backward
 from flag_gems.ops.exp import exp, exp_, exp_out
 from flag_gems.ops.exp2 import exp2, exp2_
 from flag_gems.ops.expand_copy import expand_copy
@@ -959,6 +962,7 @@ from flag_gems.ops.feature_alpha_dropout import feature_alpha_dropout
 from flag_gems.ops.feature_alpha_dropout_ import feature_alpha_dropout_
 from flag_gems.ops.feature_dropout import feature_dropout, feature_dropout_
 from flag_gems.ops.fft import fft  # noqa: F401
+from flag_gems.ops.fft_c2r_backward import fft_c2r_backward
 from flag_gems.ops.fft_ifftshift import fft_ifftshift
 from flag_gems.ops.fft_irfftn import fft_irfftn
 from flag_gems.ops.fft_rfft import fft_rfft
@@ -1377,7 +1381,7 @@ from flag_gems.ops.mkldnn_reorder_conv2d_weight import (
     mkldnn_reorder_conv2d_weight_out,
 )
 from flag_gems.ops.mkldnn_rnn_layer import mkldnn_rnn_layer
-from flag_gems.ops.mm import mm, mm_out, router_gemm
+from flag_gems.ops.mm import mm, mm_backward, mm_out, router_gemm
 from flag_gems.ops.mode import mode
 from flag_gems.ops.moveaxis import moveaxis
 from flag_gems.ops.movedim import movedim
@@ -2779,6 +2783,7 @@ __all__ = [
     "embedding_bag",
     "embedding_dense_backward",
     "embedding_renorm_",
+    "embedding_renorm_backward",
     "embedding_sparse_backward",
     "embedding_spmdm",
     "embedding_spmdm_grad",
@@ -2794,11 +2799,13 @@ __all__ = [
     "erf_backward",
     "erfc",
     "erfc_",
+    "erfc_backward",
     "ErfFunction",
     "erfinv",
     "erfinv_",
     "erfinv_backward",
     "ErfinvFunction",
+    "euclidean_dist_backward",
     "evenly_distribute_backward",
     "exp",
     "exp2",
@@ -2826,6 +2833,7 @@ __all__ = [
     "feature_dropout",
     "feature_dropout_",
     "fft",
+    "fft_c2r_backward",
     "fft_ifftshift",
     "fft_irfftn",
     "fft_rfft",
@@ -3270,6 +3278,7 @@ __all__ = [
     "mkldnn_reorder_conv2d_weight_out",
     "mkldnn_rnn_layer",
     "mm",
+    "mm_backward",
     "mm_out",
     "mode",
     "moveaxis",
