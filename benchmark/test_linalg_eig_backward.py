@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import math
+import time
 
 import pytest
 import torch
@@ -43,6 +44,7 @@ class LinalgEigBackwardBenchmark(base.Benchmark):
     """
 
     MAX_BACKWARD_ELEMENTS = None
+    cpu_only_baseline = flag_gems.vendor_name == "enflame"
 
     def set_shapes(self, shape_file_path=None):
         self.shapes = EIG_BENCHMARK_SHAPES
@@ -82,12 +84,25 @@ class LinalgEigBackwardBenchmark(base.Benchmark):
     def _benchmark_callable(self, op, *args, **kwargs):
         """Time only the eigen-decomposition backward."""
         a = args[0]
+        if flag_gems.vendor_name == "enflame" and op is self.torch_op:
+            # gcu400 aborts in aten complex64 matmul; run the native baseline on CPU.
+            a = a.detach().cpu().requires_grad_(True)
         w, v = op(a)
         grad_w, grad_v = _upstream_gradients(w, v, a)
         fn = lambda: torch.autograd.grad(
             (w, v), (a,), (grad_w, grad_v), retain_graph=True
         )
         return fn, [a]
+
+    def _time_callable(self, fn, xs):
+        if flag_gems.vendor_name == "enflame" and xs and xs[0].device.type == "cpu":
+            # Device event timing cannot capture host-side baseline execution.
+            fn()
+            start = time.perf_counter()
+            for _ in range(10):
+                fn()
+            return (time.perf_counter() - start) * 1000 / 10
+        return super()._time_callable(fn, xs)
 
 
 def _upstream_gradients(w, v, a):
@@ -100,6 +115,20 @@ def _upstream_gradients(w, v, a):
     """
     n = a.shape[-1]
     torch.manual_seed(1)
+    if flag_gems.vendor_name == "enflame":
+        # gcu400 aborts in aten complex64 matmul; build upstream grads on host.
+        device = a.device
+        target = torch.randn(a.shape, dtype=a.dtype)
+        coef = torch.randn(n, dtype=a.dtype)
+        wd = w.detach().cpu().requires_grad_(True)
+        vd = v.detach().cpu().requires_grad_(True)
+        rebuilt = vd @ torch.diag_embed(wd) @ torch.linalg.inv(vd)
+        loss = ((rebuilt - target).abs() ** 2).sum() + (coef * wd).sum().real
+        grad_w, grad_v = torch.autograd.grad(loss, (wd, vd))
+        return (
+            grad_w.detach().contiguous().to(device),
+            grad_v.detach().contiguous().to(device),
+        )
     target = torch.randn(a.shape, dtype=a.dtype, device=a.device)
     coef = torch.randn(n, dtype=a.dtype, device=a.device)
     wd = w.detach().requires_grad_(True)

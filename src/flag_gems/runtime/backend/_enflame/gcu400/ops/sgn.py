@@ -76,14 +76,17 @@ def sgn_real_kernel(
         offsets = block_id * BLOCK_SIZE + arange
         mask = offsets < n_elements
 
-        x = tl.load(x_ptr + offsets, mask=mask, other=0)
+        x = tl.load(x_ptr + offsets, mask=mask, other=0.0)
 
         if IS_BOOL:
             result = x
         else:
-            pos = x > 0
-            neg = x < 0
-            result = pos.to(x.dtype) - neg.to(x.dtype)
+            # float32 relay: Triton rejects int1 -> fp8 stores and int32 other
+            # cannot cast to fp8 pointers on this backend.
+            xf = x.to(tl.float32)
+            pos = xf > 0
+            neg = xf < 0
+            result = pos.to(tl.float32) - neg.to(tl.float32)
 
         tl.store(out_ptr + offsets, result, mask=mask)
 
