@@ -31,7 +31,7 @@ def _public_backward(name: str) -> Callable:
 
 
 def _check_backward(backward, args, ref_output, ref_input, grad_output):
-    ref_grad_output = utils.to_reference(grad_output)
+    ref_grad_output = utils.to_reference(grad_output).to(ref_output.device)
     (expected,) = torch.autograd.grad(ref_output, ref_input, ref_grad_output)
     actual = backward(grad_output, *args)
     utils.gems_assert_close(actual, expected, ref_input.dtype)
@@ -134,9 +134,8 @@ def test_public_max_unpool_backward(ndim):
     x = torch.randn((1, 2) + (6,) * ndim, device=flag_gems.device)
     pool = getattr(torch.nn.functional, f"max_pool{ndim}d")
     unpool = getattr(torch.nn.functional, f"max_unpool{ndim}d")
-    ref_pooled, ref_indices = pool(utils.to_reference(x), 2, return_indices=True)
-    if ref_indices.dtype not in (torch.int32, torch.int64):
-        ref_indices = ref_indices.to(torch.int64)
+    ref_x = x.cpu() if flag_gems.vendor_name == "ascend" else utils.to_reference(x)
+    ref_pooled, ref_indices = pool(ref_x, 2, return_indices=True)
     ref_pooled.requires_grad_()
     output = unpool(ref_pooled, ref_indices, 2)
     indices = ref_indices.to(x.device)
