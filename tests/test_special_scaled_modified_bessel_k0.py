@@ -398,6 +398,16 @@ def test_special_scaled_modified_bessel_k0_strided(kind, shape, dtype):
 
 
 @pytest.mark.special_scaled_modified_bessel_k0
+def test_special_scaled_modified_bessel_k0_fp32_positive_values():
+    """Regression: fp32 path must compile without libdevice on the device."""
+    inp = torch.linspace(0.01, 10.0, 4096, dtype=torch.float32, device=flag_gems.device)
+    ref_inp = to_reference(inp)
+    ref_out = torch.ops.aten.special_scaled_modified_bessel_k0(ref_inp)
+    res_out = flag_gems.special_scaled_modified_bessel_k0(inp)
+    assert_result_close(res_out, ref_out, inp.device)
+
+
+@pytest.mark.special_scaled_modified_bessel_k0
 @pytest.mark.parametrize("dtype,scenario", SPECIAL_CASES)
 def test_special_scaled_modified_bessel_k0_special_values(dtype, scenario):
     inp = make_special_input(dtype, scenario)

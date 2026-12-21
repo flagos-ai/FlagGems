@@ -43,3 +43,23 @@ def test_nan_to_num_(shape, dtype, nan, posinf, neginf):
     utils.gems_assert_equal(res_out, ref_out)
     utils.gems_assert_equal(inp1, ref_input)
     assert res_out is inp1
+
+
+@pytest.mark.nan_to_num_
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.BYTE_DTYPES)
+def test_nan_to_num__low_precision(shape, dtype):
+    # Integer tensors have no NaN/inf representation, so native nan_to_num_ is
+    # the identity on them; the host wrapper must not hit torch.finfo (which
+    # only accepts floating dtypes) and the kernel must leave values as-is.
+    inp1 = torch.randint(1, 100, shape, dtype=torch.int32, device="cpu").to(
+        dtype=dtype, device=flag_gems.device
+    )
+    ref_input = utils.to_reference(inp1.clone())
+    ref_out = ref_input.nan_to_num_()
+
+    res_out = flag_gems.nan_to_num_(inp1)
+
+    utils.gems_assert_equal(res_out, ref_out)
+    utils.gems_assert_equal(inp1, ref_input)
+    assert res_out is inp1

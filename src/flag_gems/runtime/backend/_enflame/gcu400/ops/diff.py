@@ -152,7 +152,7 @@ def diff_kernel_flat(in_ptr, out_ptr, TOTAL, BLOCK: tl.constexpr, NS: tl.constex
 
 
 def diff(input, n=1, dim=-1, prepend=None, append=None) -> torch.Tensor:
-    logger.debug("GEMS_ENFLAME DIFF")
+    logger.debug("GEMS_ENFLAME_GCU400 DIFF")
 
     if prepend is not None:
         input = torch.cat([prepend, input], dim=dim)
