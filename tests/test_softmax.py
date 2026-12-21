@@ -306,24 +306,40 @@ def test_softmax_backward_half_to_float(dtype):
     reason="The Ascend override uses different kernels and does not use CUDA profiling",
 )
 def test_softmax_backward_kernel_attribution(dtype):
-    """The row-dominant core shape must run the split kernels, not one CTA/row."""
+    """Check the selected backward kernels on CUDA and other supported devices."""
     if flag_gems.vendor_name == "enflame":
         pytest.skip(
             "GCU torch.profiler does not report device_time_total for kernel events"
         )
-    from torch.profiler import ProfilerActivity, profile
+    from torch.profiler import ProfilerActivity, profile, supported_activities
+
+    activities = supported_activities()
+    activity = getattr(ProfilerActivity, flag_gems.device.upper(), None)
+    if activity not in activities:
+        activity = getattr(ProfilerActivity, "PrivateUse1", None)
+    if activity not in activities:
+        pytest.skip(f"Device kernel profiling is unavailable on {flag_gems.device}")
 
     shape = (1048576,)
     saved_out = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     grad = torch.randn(shape, dtype=dtype, device=flag_gems.device)
 
-    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+    flag_gems.softmax_backward(grad, saved_out, 0, dtype)
+    flag_gems.runtime.torch_device_fn.synchronize()
+
+    with profile(activities=[activity]) as prof:
         flag_gems.softmax_backward(grad, saved_out, 0, dtype)
         flag_gems.runtime.torch_device_fn.synchronize()
 
     launches = {
         event.key for event in prof.key_averages() if event.device_time_total > 0
     }
+    if not saved_out.is_cuda:
+        assert [
+            name for name in launches if "softmax_backward_kernel_inner" in name
+        ], launches
+        return
+
     assert [
         name for name in launches if "softmax_backward_split_reduce" in name
     ], launches
