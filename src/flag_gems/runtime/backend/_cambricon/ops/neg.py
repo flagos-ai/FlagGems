@@ -58,6 +58,12 @@ def neg_func(
 
 
 def neg(A):
+    if A.is_complex():
+        # The kernel is written for real values: a complex tensor takes the shared
+        # implementation, which negates the tensor of its two components.
+        from flag_gems.ops.neg import neg as shared
+
+        return shared(A)
     logger.debug("GEMS_CAMBRICON NEG")
     A = A.contiguous()
     out = torch.empty_like(A)
@@ -71,6 +77,12 @@ def neg(A):
 
 
 def neg_(A):
+    if A.is_complex():
+        # The kernel is written for real values: a complex tensor takes the shared
+        # implementation, which negates the tensor of its two components.
+        from flag_gems.ops.neg import neg_ as shared
+
+        return shared(A)
     logger.debug("GEMS_CAMBRICON NEG_")
     A_contig = A.contiguous()
     N = A_contig.numel()

@@ -28,6 +28,13 @@ def test_neg():
     bench.run()
 
 
+@pytest.mark.skip_native(
+    vendors=["enflame"],
+    reason=(
+        "Neither aten::neg nor aten::allclose is implemented for complex64 on "
+        "this device, both abort the process, so there is no native baseline"
+    ),
+)
 @pytest.mark.neg
 @pytest.mark.skipif(
     not flag_gems.runtime.device.support_complex,
