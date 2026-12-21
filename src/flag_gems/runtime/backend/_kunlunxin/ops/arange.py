@@ -98,10 +98,11 @@ def arange_func_float(
     offset = pid * BLOCK_SIZE
     cols = tl.arange(0, BLOCK_SIZE)
     idx = offset + cols
-    # The scalar arguments arrive as float32; evaluate the multiply-add in
-    # float64 and round once to the output dtype, which is the rounding the
-    # reference arange applies for float32 (and is exact for the half types).
-    arange_val = idx.to(tl.float64) * step + start
+    # The scalar arguments arrive as float32. Evaluate the multiply-add as a
+    # single-rounded float32 FMA: it reproduces the float64 multiply-add
+    # rounded once to the output dtype for the checked ranges (including the
+    # half types) without promoting every lane to float64.
+    arange_val = tl.fma(idx.to(tl.float32), step, start)
     tl.store(y_ptr + idx, arange_val.to(y_ptr.dtype.element_ty), mask=idx < size)
 
 

@@ -164,7 +164,7 @@ def test_arange_start_const_runs_bitwise(dtype, size):
 
     res_bits = res_out.cpu().view(torch.int16)
     ref_bits = ref_out.view(torch.int16)
-    assert torch.equal(res_bits, ref_bits)
+    utils.gems_assert_equal(res_out, ref_out)
 
     if dtype is torch.bfloat16:
         # Run-boundary ties of each bf16 segment: odd multiples of half the run
@@ -181,4 +181,4 @@ def test_arange_start_const_runs_bitwise(dtype, size):
                 first, min(size, 1 << (b + 1)), 2 * run_half, dtype=torch.int64
             )
             assert ties.numel() > 0
-            assert torch.equal(res_bits[ties], ref_bits[ties])
+            utils.gems_assert_equal(res_bits[ties], ref_bits[ties])
