@@ -25,15 +25,15 @@ logger = logging.getLogger(__name__)
 _MAX_GRID_YZ = 255
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["diag", "num_n_tiles", "batch", "M", "N"])
 def _tril_tile_kernel(
     in_ptr,
     out_ptr,
-    diag: tl.constexpr,
+    diag,
     num_n_tiles,
     batch,
-    M: tl.constexpr,
-    N: tl.constexpr,
+    M,
+    N,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
@@ -68,14 +68,14 @@ def _tril_tile_kernel(
                 tl.store(out_ptr + idxs, x, mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["diag", "batch", "M", "N"])
 def _tril_rows_kernel(
     in_ptr,
     out_ptr,
     diag,
     batch,
-    M: tl.constexpr,
-    N: tl.constexpr,
+    M,
+    N,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
@@ -132,13 +132,13 @@ def _tril_flat_kernel(
     tl.store(out_ptr + offsets, x, mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["diag", "batch", "M"])
 def _tril_exact_row_kernel(
     in_ptr,
     out_ptr,
     diag,
     batch,
-    M: tl.constexpr,
+    M,
     N: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
@@ -154,14 +154,14 @@ def _tril_exact_row_kernel(
         tl.store(out_ptr + idxs, x)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_n_tiles", "batch", "M", "N"])
 def _tril_exact_diag0_tile_kernel(
     in_ptr,
     out_ptr,
     num_n_tiles,
     batch,
-    M: tl.constexpr,
-    N: tl.constexpr,
+    M,
+    N,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
@@ -195,14 +195,14 @@ def _tril_exact_diag0_tile_kernel(
                 tl.store(out_ptr + idxs, x)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["diag", "num_n_tiles", "batch", "M", "N"])
 def _tril_inplace_zero_tile_kernel(
     ptr,
-    diag: tl.constexpr,
+    diag,
     num_n_tiles,
     batch,
-    M: tl.constexpr,
-    N: tl.constexpr,
+    M,
+    N,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
@@ -235,28 +235,50 @@ def _tril_inplace_zero_tile_kernel(
                     tl.store(ptr + idxs, 0.0, mask=mask & zero)
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "diag",
+        "num_n_tiles",
+        "batch",
+        "M",
+        "N",
+        "B0",
+        "B1",
+        "B2",
+        "B3",
+        "B4",
+        "B5",
+        "S0",
+        "S1",
+        "S2",
+        "S3",
+        "S4",
+        "S5",
+        "STRIDE_M",
+        "STRIDE_N",
+    ]
+)
 def _tril_inplace_zero_strided_tile_kernel(
     ptr,
-    diag: tl.constexpr,
+    diag,
     num_n_tiles,
     batch,
-    M: tl.constexpr,
-    N: tl.constexpr,
-    B0: tl.constexpr,
-    B1: tl.constexpr,
-    B2: tl.constexpr,
-    B3: tl.constexpr,
-    B4: tl.constexpr,
-    B5: tl.constexpr,
-    S0: tl.constexpr,
-    S1: tl.constexpr,
-    S2: tl.constexpr,
-    S3: tl.constexpr,
-    S4: tl.constexpr,
-    S5: tl.constexpr,
-    STRIDE_M: tl.constexpr,
-    STRIDE_N: tl.constexpr,
+    M,
+    N,
+    B0,
+    B1,
+    B2,
+    B3,
+    B4,
+    B5,
+    S0,
+    S1,
+    S2,
+    S3,
+    S4,
+    S5,
+    STRIDE_M,
+    STRIDE_N,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
@@ -301,29 +323,51 @@ def _tril_inplace_zero_strided_tile_kernel(
                     tl.store(ptr + idxs, 0.0, mask=mask & zero)
 
 
-@triton.jit
+@triton.jit(
+    do_not_specialize=[
+        "diag",
+        "num_n_tiles",
+        "batch",
+        "M",
+        "N",
+        "B0",
+        "B1",
+        "B2",
+        "B3",
+        "B4",
+        "B5",
+        "S0",
+        "S1",
+        "S2",
+        "S3",
+        "S4",
+        "S5",
+        "STRIDE_M",
+        "STRIDE_N",
+    ]
+)
 def _tril_strided_out_tile_kernel(
     in_ptr,
     out_ptr,
     diag,
     num_n_tiles,
     batch,
-    M: tl.constexpr,
-    N: tl.constexpr,
-    B0: tl.constexpr,
-    B1: tl.constexpr,
-    B2: tl.constexpr,
-    B3: tl.constexpr,
-    B4: tl.constexpr,
-    B5: tl.constexpr,
-    S0: tl.constexpr,
-    S1: tl.constexpr,
-    S2: tl.constexpr,
-    S3: tl.constexpr,
-    S4: tl.constexpr,
-    S5: tl.constexpr,
-    STRIDE_M: tl.constexpr,
-    STRIDE_N: tl.constexpr,
+    M,
+    N,
+    B0,
+    B1,
+    B2,
+    B3,
+    B4,
+    B5,
+    S0,
+    S1,
+    S2,
+    S3,
+    S4,
+    S5,
+    STRIDE_M,
+    STRIDE_N,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):

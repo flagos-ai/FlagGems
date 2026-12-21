@@ -612,3 +612,24 @@ moe_load_balance_loss_mask:
     - [16384, 64, 4]
     - [32768, 128, 8]
   shape_desc: "T, N_e, K"
+
+# sparse_csr_prod only accepts 2-D CSR inputs; shapes match
+# benchmark/test_sparse_csr_prod.py SPARSE_CSR_PROD_SHAPES.
+sparse_csr_prod:
+  shapes:
+    - [1024, 1024]
+    - [4096, 512]
+    - [512, 4096]
+  shape_desc: "M, N (CSR)"
+
+# sparse_softmax is a sparse COO operator: descriptors are (sparse shape, nnz,
+# softmax dim), matching benchmark/test__sparse_softmax.py _SPARSE_SOFTMAX_SHAPES.
+sparse_softmax:
+  shapes:
+    - [[1024, 1024], 0, 1]
+    - [[1024, 1024], 262144, 1]
+    - [[1024, 1024], 1048576, 1]
+    - [[4096, 4096], 1048576, 1]
+    - [[2048, 2048, 64], 1048576, 2]
+    - [[256, 256, 256], 1048576, 2]
+  shape_desc: "sparse_shape, nnz, dim"
