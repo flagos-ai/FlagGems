@@ -115,3 +115,37 @@ def test_index_select_empty_index_and_empty_input(
     assert res_out.stride() == ref_out.stride()
     assert res_out.dtype == ref_out.dtype
     utils.gems_assert_equal(res_out, ref_out)
+
+
+@pytest.mark.index_select
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend index_select fast path"
+)
+@pytest.mark.parametrize("width", [32, 64, 96, 512, 1024, 5120])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_index_select_ascend_trace_rows(width, dtype):
+    x = torch.randn((263, 1, width), device=flag_gems.device, dtype=dtype)
+    ids = torch.arange(259, device=x.device, dtype=torch.int32)
+    # Non-zero storage offset, duplicate rows, a tail tile and a negative dim.
+    ids[1] = ids[-1]
+    for index in (ids[1:], ids[1::2], ids[3]):
+        expected = torch.index_select(x, -3, index)
+        assert torch.equal(flag_gems.index_select(x, -3, index), expected)
+
+
+@pytest.mark.index_select
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend vector gather")
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("length", [127, 4097])
+def test_index_select_ascend_trace_vector(dtype, length):
+    x = torch.arange(length, device=flag_gems.device, dtype=dtype).reshape(1, -1)
+    ids = torch.randint(length, (1031,), device=x.device)
+    assert torch.equal(flag_gems.index_select(x, 1, ids), torch.index_select(x, 1, ids))
+
+
+@pytest.mark.index_select
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend short row gather")
+def test_index_select_ascend_trace_short():
+    x = torch.arange(4 * 33, dtype=torch.int32, device=flag_gems.device).reshape(4, 33)
+    ids = torch.tensor([3, 2, 0, 0], device=x.device)
+    assert torch.equal(flag_gems.index_select(x, 0, ids), torch.index_select(x, 0, ids))
