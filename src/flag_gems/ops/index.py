@@ -94,6 +94,10 @@ def _index_candidate_configs(
     tuned_configs = runtime.get_tuned_config("index_adjacent")
 
     def valid(block_m, block_n):
+        # tl.arange(0, BLOCK) requires a power of 2. Some tuned configs use
+        # e.g. BLOCK_SIZE1=192/320/384/448 and would fail to compile.
+        if block_m & (block_m - 1) or block_n & (block_n - 1):
+            return False
         if index_len <= block_m // 2 and block_m > 4:
             return False
         if block_n > max_block_n:
@@ -259,8 +263,10 @@ def generate_index_kernel(
         code.writeline("mask0 = offset0 < M")
         for i in range(indices_len):
             comp = [f"indices_idx{j} * indices{i}_stride{j}" for j in range(index_rank)]
+            # 0-D tensor indices have no coordinates to offset with.
+            offset_expr = " + ".join(comp) if comp else "0"
             code.writeline(
-                f"cur_index{i} = tl.load(indices{i}_ptr + {' + '.join(comp)}, mask=mask0, other=0)"
+                f"cur_index{i} = tl.load(indices{i}_ptr + {offset_expr}, mask=mask0, other=0)"
             )
         # cur_index * input_stride exceeds int32 when the tensor's element
         # range does (issue #4153); promote to int64 before offset math.
@@ -286,7 +292,7 @@ def generate_index_kernel(
             f"input_idx{indices_len + i} * out_stride{index_rank + i}"
             for i in range(inp_rank - indices_len)
         ]
-        code.writeline(f"out_offset = {' + '.join(comp)}")
+        code.writeline(f"out_offset = {' + '.join(comp) if comp else '0'}")
         code.newline()
         code.writeline("cur_value = tl.load(input_ptr + input_offset , mask = mask)")
         code.writeline("tl.store(out_ptr + out_offset, cur_value, mask=mask)")
