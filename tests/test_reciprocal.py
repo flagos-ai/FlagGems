@@ -225,3 +225,97 @@ def test_fp64_pointwise_backward_and_strided_upstream_gradient():
         # The inputs distinguish scalar bounds separated by less than an
         # FP32 ULP; generic dtype tolerance would mask that ABI regression.
         utils.gems_assert_close(x.grad, ref.grad, ref.grad.dtype, rtol=1e-15, atol=0)
+
+
+# complex32 is left out: ATen has no CPU kernel for the reciprocal of it.
+COMPLEX_DTYPES = [
+    pytest.param(torch.complex64, marks=utils._SKIP_COMPLEX),
+    pytest.param(torch.complex128, marks=[utils._SKIP_COMPLEX, utils._SKIP_FP64]),
+]
+
+
+def _complex_input(shape, dtype):
+    # Away from zero: the gradient is -1 / z squared.
+    pair = {torch.complex64: torch.float32, torch.complex128: torch.float64}[dtype]
+    magnitude = torch.rand(shape, dtype=pair, device=flag_gems.device) + 0.5
+    phase = torch.rand(shape, dtype=pair, device=flag_gems.device) * 6.283185307179586
+    return torch.complex(magnitude * torch.cos(phase), magnitude * torch.sin(phase))
+
+
+@pytest.mark.reciprocal
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", COMPLEX_DTYPES)
+def test_reciprocal_complex(shape, dtype):
+    inp = _complex_input(shape, dtype)
+    ref_inp = utils.to_reference(inp, True)
+
+    ref_out = torch.reciprocal(ref_inp)
+    res_out = flag_gems.reciprocal(inp)
+
+    utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.reciprocal_
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", COMPLEX_DTYPES)
+def test_reciprocal__complex(shape, dtype):
+    inp = _complex_input(shape, dtype)
+    ref_inp = utils.to_reference(inp.clone(), True)
+
+    ref_out = torch.reciprocal_(ref_inp)
+    res_out = flag_gems.reciprocal_(inp)
+
+    assert res_out is inp
+    utils.gems_assert_close(inp, ref_out, dtype)
+
+
+@pytest.mark.reciprocal
+@pytest.mark.parametrize("dtype", COMPLEX_DTYPES)
+def test_reciprocal_complex_registered(dtype, registered_reciprocal):
+    """Through the registered operator, a complex input gets the node that keeps its gradient."""
+    values = torch.tensor([1 + 2j, -3 + 0.5j, 0.25 - 0.75j, 2j], dtype=torch.complex128)
+    given = torch.tensor([1 - 2j, 0.5j, 2, -1j], dtype=torch.complex128)
+    reference = values.to(dtype).requires_grad_()
+    expected = torch.reciprocal(reference)
+    (expected_grad,) = torch.autograd.grad(expected, reference, given.to(dtype))
+    inp = reference.detach().to(flag_gems.device).requires_grad_()
+    result = torch.reciprocal(inp)
+    assert "ReciprocalFunction" in type(result.grad_fn).__name__
+    (grad,) = torch.autograd.grad(result, inp, given.to(dtype).to(flag_gems.device))
+    torch.testing.assert_close(result.cpu(), expected.detach())
+    torch.testing.assert_close(grad.cpu(), expected_grad)
+
+
+@pytest.mark.reciprocal_backward
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", COMPLEX_DTYPES)
+def test_reciprocal_backward_complex(shape, dtype):
+    inp = _complex_input(shape, dtype)
+    grad = utils.randn(shape, dtype=dtype, device=flag_gems.device)
+
+    ref_inp = utils.to_reference(inp).requires_grad_()
+    (ref_grad,) = torch.autograd.grad(
+        torch.reciprocal(ref_inp), ref_inp, utils.to_reference(grad)
+    )
+
+    inp.requires_grad_()
+    out = flag_gems.reciprocal(inp)
+    assert "ReciprocalFunction" in type(out.grad_fn).__name__
+    (result,) = torch.autograd.grad(out, inp, grad)
+    utils.gems_assert_close(result, ref_grad, dtype)
+
+
+@pytest.mark.reciprocal_backward
+@pytest.mark.parametrize("dtype", COMPLEX_DTYPES)
+def test_reciprocal_backward_complex_noncontiguous(dtype):
+    base = _complex_input((47, 31), dtype)
+    grad = utils.randn((47, 31), dtype=dtype, device=flag_gems.device)
+
+    ref_inp = utils.to_reference(base.t()).requires_grad_()
+    (ref_grad,) = torch.autograd.grad(
+        torch.reciprocal(ref_inp), ref_inp, utils.to_reference(grad.t())
+    )
+
+    result = flag_gems.reciprocal(base).t()
+    grad_input = flag_gems.reciprocal_backward(grad.t(), result)
+    utils.gems_assert_close(grad_input, ref_grad, dtype)

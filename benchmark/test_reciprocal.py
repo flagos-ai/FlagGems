@@ -31,6 +31,20 @@ def test_reciprocal():
     bench.run()
 
 
+@pytest.mark.reciprocal
+@pytest.mark.skipif(
+    not flag_gems.runtime.device.support_complex,
+    reason="Complex tensors are not supported on this backend",
+)
+def test_reciprocal_complex():
+    bench = base.UnaryPointwiseBenchmark(
+        op_name="reciprocal_complex",
+        torch_op=torch.reciprocal,
+        dtypes=consts.COMPLEX_DTYPES,
+    )
+    bench.run()
+
+
 @pytest.mark.reciprocal_backward
 def test_reciprocal_backward():
     bench = base.UnaryPointwiseBenchmark(
