@@ -20,6 +20,7 @@ import weakref
 import torch
 import triton
 import triton.language as tl
+
 from flag_gems import runtime
 from flag_gems.ops.fill import fill_scalar_
 from flag_gems.ops.linear import _refine_dot_outputs
