@@ -79,7 +79,8 @@ def absolute_(input):
     N = x.numel()
     if N > 0:
         # fp32 tiles are limited by the Unified Buffer; 2-byte dtypes can use larger tiles.
-        BLOCK = 8192 if x.element_size() >= 4 else 16384
+        # 1-byte dtypes are widened internally by BiSheng and overflow UB at 16384.
+        BLOCK = 16384 if x.element_size() == 2 else 8192
         ncore = _num_vectorcore()
         max_prog = triton.cdiv(N, BLOCK * 2)
         nprog = min(max_prog, ncore * 8)
