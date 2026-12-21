@@ -81,6 +81,8 @@ def test_round_low_precision(shape, dtype):
         inp = torch.randint(0, 250, shape, dtype=dtype, device=flag_gems.device)
     else:
         inp = torch.randint(-125, 125, shape, dtype=dtype, device=flag_gems.device)
+    # Native aclnnRound rejects byte inputs in Ascend CI (161002). Run only
+    # the reference on CPU; the FlagGems round still runs on the NPU.
     ref_inp = (
         inp.cpu() if flag_gems.vendor_name == "ascend" else utils.to_reference(inp)
     )
@@ -99,6 +101,8 @@ def test_round__low_precision(shape, dtype):
         inp = torch.randint(0, 250, shape, dtype=dtype, device=flag_gems.device)
     else:
         inp = torch.randint(-125, 125, shape, dtype=dtype, device=flag_gems.device)
+    # Native aclnnInplaceRound also fails on byte inputs (161002). The CPU
+    # copy keeps the in-place reference separate from the NPU input.
     ref_inp = (
         inp.cpu()
         if flag_gems.vendor_name == "ascend"
@@ -121,6 +125,8 @@ def test_round_out_low_precision(shape, dtype):
     else:
         inp = torch.randint(-125, 125, shape, dtype=dtype, device=flag_gems.device)
     out = torch.empty_like(inp)
+    # The native out variant hits the same aclnnRound error (161002). Keep
+    # the reference input and output on CPU, and the candidate on the NPU.
     ref_inp = (
         inp.cpu() if flag_gems.vendor_name == "ascend" else utils.to_reference(inp)
     )

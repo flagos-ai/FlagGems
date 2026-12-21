@@ -164,7 +164,6 @@ def _launch_column_major(inp, vec, out, n, k):
 
 
 def _mv_impl(inp, vec):
-    logger.debug("GEMS_ASCEND MV")
     assert inp.shape[1] == vec.shape[0], "incompatible dimensions"
     N, M = inp.shape
     out = torch.empty((N,), device=inp.device, dtype=inp.dtype)
@@ -199,6 +198,7 @@ class _AscendMvFunction(MvFunction):
 
 
 def mv(inp, vec):
+    logger.debug("GEMS_ASCEND MV")
     if torch.is_grad_enabled() and (inp.requires_grad or vec.requires_grad):
         return _AscendMvFunction.apply(inp, vec)
     return _mv_impl(inp, vec)
