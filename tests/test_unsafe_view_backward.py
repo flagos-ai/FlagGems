@@ -321,3 +321,15 @@ def test_logical_view_flags(kind, requires_grad):
     y.fill_(2 + 1j)
     assert x._version == version
     utils.gems_assert_equal(x, utils.to_reference(y.reshape(1)))
+
+
+@pytest.mark.unsafe_view_backward
+def test_noncontiguous_negative_gradient():
+    x = torch.ones((1, 2), device=flag_gems.device, requires_grad=True)
+    grad = torch.tensor([1 + 2j, 3 + 4j], device=x.device).conj().imag
+    assert grad.is_neg() and not grad.is_contiguous()
+    actual = flag_gems.unsafe_view(x, (2,))
+    expected = torch.ops.aten._unsafe_view(x, (2,))
+    got = torch.autograd.grad(actual, x, grad)[0]
+    want = torch.autograd.grad(expected, x, grad)[0]
+    utils.gems_assert_equal(got, utils.to_reference(want))

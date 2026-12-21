@@ -37,7 +37,7 @@ def unsafe_view_backward(grad_output, input_shape):
         return torch.as_strided(
             grad_output, input_shape, contiguous_strides(input_shape)
         )
-    return copy_tensor(grad_output, input_shape)
+    return copy_tensor(grad_output.resolve_neg(), input_shape)
 
 
 def _view_forward(x, size):
