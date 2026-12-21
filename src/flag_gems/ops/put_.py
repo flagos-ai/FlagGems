@@ -232,6 +232,10 @@ def put_stage_narrow_kernel(
 
 
 _TRAP_AMDGCN = tl.constexpr(runtime.device.vendor_name == "amd")
+# MUSA's llc cannot allocate the inline-asm output register for the PTX trap
+# and its runtime has no target-side trap for invalid indices -- native MUSA
+# put_ drops them too, so the guard is compile-time absent there.
+_TRAP_PTX = tl.constexpr(runtime.device.vendor_name not in ("amd", "mthreads"))
 
 
 @triton.jit
@@ -253,7 +257,7 @@ def _trap_if(cond):
             is_pure=False,
             pack=1,
         )
-    else:
+    elif _TRAP_PTX:
         tl.inline_asm_elementwise(
             asm="{ .reg .pred p; setp.ne.b32 p, $1, 0; @p trap; mov.u32 $0, 0; }",
             constraints="=r,r",
@@ -728,7 +732,7 @@ def put_(inp, index, source, accumulate=False):
         # cannot represent complex32 either. Reject it explicitly so the failure
         # matches ATen instead of silently routing through the FP16 real-view path.
         raise NotImplementedError(
-            '"put_cuda" not implemented for '
+            f'"put_{runtime.device.name}" not implemented for '
             f"'{_SCALAR_TYPE_NAMES.get(torch.complex32, 'ComplexHalf')}'"
         )
 
