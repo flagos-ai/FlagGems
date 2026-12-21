@@ -34,6 +34,19 @@ _RNN_MODES = [
     (torch.nn.LSTM, 2, 2, None),
 ]
 
+if flag_gems.vendor_name == "thead":
+    # T-Head's ACDNN rejects the relu/tanh RNN modes and projected LSTM
+    # (ACDNN_STATUS_NOT_SUPPORTED: "unsupported rnn mode: 0/1", "No support for
+    # RNN ProjSize"). Disable the cuDNN fast path so module ``.to(device)``
+    # does not call the unsupported flatten op, and keep only the modes whose
+    # aten::_cudnn_rnn_flatten_weight baseline ACDNN can run.
+    torch.backends.cudnn.enabled = False
+    _RNN_MODES = [
+        mode_info
+        for mode_info in _RNN_MODES
+        if mode_info[1] not in (0, 1) and mode_info[2] == 0
+    ]
+
 
 class CudnnRnnFlattenWeightBenchmark(base.Benchmark):
     # The operator is in-place: it rebinds every weight onto the flat buffer it
