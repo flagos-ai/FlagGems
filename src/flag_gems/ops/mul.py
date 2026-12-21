@@ -224,6 +224,7 @@ def mul_scalar_kernel(
     flagtune_op_id="flaggems/mul",
     flagtune_variant="broadcast_2d",
     policy="flagtune",
+    restore_value=["out_ptr"],
 )
 @triton.jit
 def mul_broadcast_2d_kernel(
