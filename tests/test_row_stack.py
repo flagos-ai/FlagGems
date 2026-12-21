@@ -16,10 +16,19 @@ import warnings
 
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 import flag_gems
 
 from . import accuracy_utils as utils
+
+# The entry point of a backend can be an override that is the forward alone: a
+# direct call attaches no node, and the tests of the node of the shared entry
+# point do not apply to it.
+_ENTRY_POINT_BUILDS_THE_NODE = pytest.mark.skipif(
+    not getattr(flag_gems.row_stack, "attaches_autograd", False),
+    reason="the entry point of row_stack of this backend builds no node",
+)
 
 # Core shapes exercised by ROW_STACK_SHAPES (mirrors worktree CI branch).
 ROW_STACK_SHAPES = [
@@ -367,6 +376,7 @@ def test_row_stack_empty_list_raises():
 
 
 @pytest.mark.row_stack
+@_ENTRY_POINT_BUILDS_THE_NODE
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_row_stack_input_gradient(dtype):
     # A scalar, a vector, a matrix, a matrix of one row and one of no rows: the
@@ -376,14 +386,17 @@ def test_row_stack_input_gradient(dtype):
         torch.randn(shape, dtype=dtype, device=flag_gems.device) for shape in shapes
     ]
     grad = torch.randn((5, 1), dtype=dtype, device=flag_gems.device)
+    # The reference runs on copies of the CPU with --ref cpu.
+    ref_values = [utils.to_reference(value) for value in values]
+    ref_grad = utils.to_reference(grad)
 
-    def output_and_gradients(call):
+    def output_and_gradients(call, values, grad):
         inputs = [value.detach().clone().requires_grad_() for value in values]
         out = call(inputs)
         return out, torch.autograd.grad(out, inputs, grad)
 
-    ref_out, ref_grads = output_and_gradients(torch.row_stack)
-    res_out, res_grads = output_and_gradients(flag_gems.row_stack)
+    ref_out, ref_grads = output_and_gradients(torch.row_stack, ref_values, ref_grad)
+    res_out, res_grads = output_and_gradients(flag_gems.row_stack, values, grad)
     utils.gems_assert_close(res_out, ref_out, dtype)
     for res, ref in zip(res_grads, ref_grads):
         utils.gems_assert_close(res, ref, dtype)
@@ -395,12 +408,13 @@ def test_row_stack_input_gradient(dtype):
             warnings.filterwarnings(
                 "error", message=".*autograd kernel was not registered.*"
             )
-            _, res_grads = output_and_gradients(torch.row_stack)
+            _, res_grads = output_and_gradients(torch.row_stack, values, grad)
     for res, ref in zip(res_grads, ref_grads):
         utils.gems_assert_close(res, ref, dtype)
 
 
 @pytest.mark.row_stack
+@_ENTRY_POINT_BUILDS_THE_NODE
 def test_row_stack_input_gradient_mixed_dtype():
     # The output has the promoted dtype and each gradient comes back in the dtype
     # of its input.
@@ -409,20 +423,60 @@ def test_row_stack_input_gradient_mixed_dtype():
         torch.randn((3, 3), dtype=torch.float16, device=flag_gems.device),
     ]
     grad = torch.randn((5, 3), dtype=torch.float32, device=flag_gems.device)
+    # The reference runs on copies of the CPU with --ref cpu.
+    ref_values = [utils.to_reference(value) for value in values]
+    ref_grad = utils.to_reference(grad)
 
-    def gradients(call):
+    def gradients(call, values, grad):
         inputs = [values[0], values[1].detach().clone().requires_grad_()]
         out = call(inputs)
         return out, torch.autograd.grad(out, inputs[1:], grad)
 
-    ref_out, ref_grads = gradients(torch.row_stack)
-    res_out, res_grads = gradients(flag_gems.row_stack)
+    ref_out, ref_grads = gradients(torch.row_stack, ref_values, ref_grad)
+    res_out, res_grads = gradients(flag_gems.row_stack, values, grad)
     with flag_gems.use_gems(include=["row_stack"]):
-        _, registered_grads = gradients(torch.row_stack)
+        _, registered_grads = gradients(torch.row_stack, values, grad)
     assert res_out.dtype == ref_out.dtype == torch.float32
     for grads in (res_grads, registered_grads):
         assert grads[0].dtype == ref_grads[0].dtype
         utils.gems_assert_close(grads[0], ref_grads[0], torch.float16)
+
+
+class RecordOperators(TorchDispatchMode):
+    def __init__(self):
+        self.names = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        self.names.append(str(func._schema))
+        return func(*args, **kwargs or {})
+
+
+@pytest.mark.row_stack
+@_ENTRY_POINT_BUILDS_THE_NODE
+def test_row_stack_input_gradient_cast_is_a_gems_kernel():
+    # The gradient of a float16 input comes back from a float32 output gradient.
+    # With nothing registered, the cast runs the kernel of FlagGems, not that of ATen.
+    values = [
+        torch.randn((2, 3), dtype=torch.float32, device=flag_gems.device),
+        torch.randn((3, 3), dtype=torch.float16, device=flag_gems.device),
+    ]
+    inputs = [values[0], values[1].detach().clone().requires_grad_()]
+    output = flag_gems.row_stack(inputs)
+    grad = torch.randn_like(output)
+    torch.autograd.grad(output, inputs[1:], grad, retain_graph=True)
+
+    recorder = RecordOperators()
+    with recorder:
+        (got,) = torch.autograd.grad(output, inputs[1:], grad)
+    assert got.dtype == torch.float16
+    native = [
+        name
+        for name in recorder.names
+        if name.startswith(
+            ("aten::_to_copy", "aten::to", "aten::copy_", "aten::_cast_")
+        )
+    ]
+    assert not native, (native, recorder.names)
 
 
 @pytest.mark.row_stack

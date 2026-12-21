@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.to import to_copy
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
@@ -329,7 +330,10 @@ class _RowStack(torch.autograd.Function):
             # atleast_2d makes one row of a scalar or of a vector.
             rows = shape[0] if len(shape) > 1 else 1
             if needs:
-                grads.append(grad_out.narrow(0, offset, rows).reshape(shape).to(dtype))
+                grad = grad_out.narrow(0, offset, rows).reshape(shape)
+                grads.append(
+                    grad if grad.dtype == dtype else to_copy(grad, dtype=dtype)
+                )
             else:
                 grads.append(None)
             offset += rows
