@@ -281,6 +281,8 @@ def test_linalg_slogdet_backward_dispatch(shape, dtype):
 @pytest.mark.parametrize("dtype", SLOGDET_DTYPES)
 def test_linalg_slogdet_backward_public_api(shape, dtype):
     """``torch.linalg.slogdet`` under gems reaches the same fused backward."""
+    if flag_gems.vendor_name == "ascend":
+        pytest.skip("Ascend uses forward-only linalg_slogdet override")
     A = _well_conditioned(shape, dtype)
     grad_logabsdet = _grad_logabsdet(shape, dtype)
 
@@ -351,13 +353,14 @@ def test_linalg_slogdet_backward_size1_trailing_batch_stride():
 def test_linalg_slogdet_backward_identity_and_vendor_override_guard():
     """logabsdet gradient of a 2x2 identity is identity, and forward-only overrides keep native autograd."""
     device = flag_gems.device
-    eye = torch.eye(2, dtype=torch.float32, device=device)
-    A = eye.clone().requires_grad_(True)
-    _, logabsdet = flag_gems.linalg_slogdet(A)
-    (res_grad,) = torch.autograd.grad(
-        logabsdet, A, torch.ones((), dtype=torch.float32, device=device)
-    )
-    utils.gems_assert_close(res_grad, utils.to_reference(eye), torch.float32)
+    if flag_gems.vendor_name != "ascend":
+        eye = torch.eye(2, dtype=torch.float32, device=device)
+        A = eye.clone().requires_grad_(True)
+        _, logabsdet = flag_gems.linalg_slogdet(A)
+        (res_grad,) = torch.autograd.grad(
+            logabsdet, A, torch.ones((), dtype=torch.float32, device=device)
+        )
+        utils.gems_assert_close(res_grad, utils.to_reference(eye), torch.float32)
 
     def _vendor_forward_only(inp):
         return torch.linalg.slogdet(inp)
