@@ -25,6 +25,7 @@ from flag_gems.utils.arithmetic_contracts import (
     normalize_binary_devices,
     validate_alpha,
 )
+from flag_gems.utils.float64_scalar import double_from_bits, kernel_numbers
 from flag_gems.utils.pointwise_dynamic import ComplexMode
 
 logger = logging.getLogger(__name__)
@@ -33,6 +34,8 @@ logger = logging.getLogger(__name__)
 @pointwise_dynamic(is_tensor=[True, True, False], promotion_methods=[(0, 1, "DEFAULT")])
 @triton.jit
 def add_func(x, y, alpha):
+    if (x.dtype == tl.float64) | (y.dtype == tl.float64):
+        alpha = double_from_bits(alpha)
     return x + y * alpha
 
 
@@ -41,6 +44,9 @@ def add_func(x, y, alpha):
 )
 @triton.jit
 def add_func_tensor_scalar(x, y, alpha):
+    if x.dtype == tl.float64:
+        y = double_from_bits(y)
+        alpha = double_from_bits(alpha)
     return x + y * alpha
 
 
@@ -49,6 +55,9 @@ def add_func_tensor_scalar(x, y, alpha):
 )
 @triton.jit
 def add_func_scalar_tensor(x, y, alpha):
+    if y.dtype == tl.float64:
+        x = double_from_bits(x)
+        alpha = double_from_bits(alpha)
     return x + y * alpha
 
 
@@ -63,7 +72,7 @@ add_func_scalar_tensor.register_complex(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["alpha_real", "alpha_imag"])
 def _add_backward_kernel(
     grad_output_ptr,
     grad_self_ptr,
@@ -109,6 +118,9 @@ def _add_backward_kernel(
         # tensor dtype.
         real = grad_real if grad_real.dtype == tl.float64 else grad_real.to(tl.float32)
         imag = grad_imag if grad_imag.dtype == tl.float64 else grad_imag.to(tl.float32)
+        if grad_real.dtype == tl.float64:
+            alpha_real = double_from_bits(alpha_real)
+            alpha_imag = double_from_bits(alpha_imag)
         other_real = real * alpha_real + imag * alpha_imag
         other_imag = imag * alpha_real - real * alpha_imag
         if OTHER_COMPLEX:
@@ -180,8 +192,7 @@ def _add_backward_impl(
             grad_self_view.reshape(-1),
             grad_other_view.reshape(-1),
             n_elements,
-            alpha_value.real,
-            alpha_value.imag,
+            *kernel_numbers(grad_view.dtype, alpha_value.real, alpha_value.imag),
             BLOCK_SIZE=block_size,
             GRAD_COMPLEX=grad_output.is_complex(),
             SELF_COMPLEX=self_dtype.is_complex,
@@ -237,7 +248,7 @@ def _add_impl(A, B, *, alpha=1):
             Br = torch.view_as_real(B)
             common_dtype = torch.promote_types(Ar.dtype, Br.dtype)
             Ar, Br = Ar.to(common_dtype), Br.to(common_dtype)
-            out_real = add_func(Ar, Br, alpha)
+            out_real = add_func(Ar, Br, *kernel_numbers(common_dtype, alpha))
             return torch.view_as_complex(out_real).to(torch.result_type(A, B))
         elif A_is_complex and not B_is_complex:
             Ar = torch.view_as_real(A)
@@ -252,7 +263,7 @@ def _add_impl(A, B, *, alpha=1):
                 Br = scalar_real.broadcast_to(Ar.shape)
             common_dtype = torch.promote_types(Ar.dtype, Br.dtype)
             Ar, Br = Ar.to(common_dtype), Br.to(common_dtype)
-            out_real = add_func(Ar, Br, alpha)
+            out_real = add_func(Ar, Br, *kernel_numbers(common_dtype, alpha))
             return torch.view_as_complex(out_real).to(torch.result_type(A, B))
         else:
             Br = torch.view_as_real(B)
@@ -267,14 +278,17 @@ def _add_impl(A, B, *, alpha=1):
                 Ar = scalar_real.broadcast_to(Br.shape)
             common_dtype = torch.promote_types(Ar.dtype, Br.dtype)
             Ar, Br = Ar.to(common_dtype), Br.to(common_dtype)
-            out_real = add_func(Ar, Br, alpha)
+            out_real = add_func(Ar, Br, *kernel_numbers(common_dtype, alpha))
             return torch.view_as_complex(out_real).to(torch.result_type(A, B))
     elif isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
-        return add_func(A, B, alpha)
+        return add_func(
+            A, B, *kernel_numbers(torch.promote_types(A.dtype, B.dtype), alpha)
+        )
     elif isinstance(A, torch.Tensor):
-        return add_func_tensor_scalar(A, B, alpha)
+        return add_func_tensor_scalar(A, *kernel_numbers(A.dtype, B, alpha))
     elif isinstance(B, torch.Tensor):
-        return add_func_scalar_tensor(A, B, alpha)
+        number, weight = kernel_numbers(B.dtype, A, alpha)
+        return add_func_scalar_tensor(number, B, weight)
     else:
         return torch.tensor(A + B * alpha)
 
@@ -298,9 +312,10 @@ def add_(A, B, *, alpha=1):
     validate_alpha(A, B, alpha, inplace=True)
     A, B = normalize_binary_devices(A, B, inplace=True)
     if isinstance(A, torch.Tensor) and isinstance(B, torch.Tensor):
-        return add_func(A, B, alpha, out0=A)
+        dtype = torch.promote_types(A.real.dtype, B.real.dtype)
+        return add_func(A, B, *kernel_numbers(dtype, alpha), out0=A)
     elif isinstance(A, torch.Tensor):
-        return add_func_tensor_scalar(A, B, alpha, out0=A)
+        return add_func_tensor_scalar(A, *kernel_numbers(A.dtype, B, alpha), out0=A)
     # elif isinstance(B, torch.Tensor):
     #     return add_func_scalar_tensor(A, B, alpha, out0=A)
     else:

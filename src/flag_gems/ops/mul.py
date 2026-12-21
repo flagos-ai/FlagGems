@@ -23,6 +23,7 @@ import triton.language as tl
 from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
+from flag_gems.utils.float64_scalar import double_from_bits, kernel_numbers
 from flag_gems.utils.shape_utils import volume
 
 logger = logging.getLogger(__name__)
@@ -286,6 +287,8 @@ def mul_scalar_kernel(
     mask = offsets < n_elements
     x = tl.load(x_ptr + offsets, mask=mask)
     x = _widen_fp8(x, x_ptr.dtype.element_ty)
+    if x_ptr.dtype.element_ty == tl.float64:
+        scalar = double_from_bits(scalar)
     # Compute in the element's own dtype. An intermediate fp32 promotion would
     # silently truncate int64 (and int32) inputs -- any value above 2**24 loses
     # its low bits -- and does not help fp16/bf16, whose native multiply already
@@ -982,7 +985,7 @@ def _launch_scalar(tensor, scalar, output, dtype):
         mul_scalar_kernel[grid](
             tensor,
             output,
-            scalar,
+            *kernel_numbers(tensor.dtype, scalar),
             n_elements,
             dtype=_dtype_name(dtype),
             IS_BOOL=_is_bool_dtype(dtype),

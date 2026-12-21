@@ -21,6 +21,7 @@ import triton.language as tl
 
 from flag_gems.ops.div import true_divide_ as _div_true_divide_
 from flag_gems.runtime import device, torch_device_fn
+from flag_gems.utils.float64_scalar import double_from_bits, kernel_numbers
 
 logger = logging.getLogger(__name__)
 
@@ -44,12 +45,15 @@ def _true_div_flat(x_ptr, y_ptr, n, BLOCK: tl.constexpr, EVEN: tl.constexpr):
     pid = tl.program_id(0)
     step = tl.num_programs(0) * BLOCK
     base = pid * BLOCK
+    compute: tl.constexpr = (
+        tl.float64 if x_ptr.dtype.element_ty == tl.float64 else tl.float32
+    )
     if EVEN:
         for start in range(base, n, step):
             offs = start + tl.arange(0, BLOCK)
             x = tl.load(x_ptr + offs)
             y = tl.load(y_ptr + offs)
-            z = x.to(tl.float32) / y.to(tl.float32)
+            z = x.to(compute) / y.to(compute)
             tl.store(x_ptr + offs, z.to(x_ptr.dtype.element_ty))
     else:
         for start in range(base, n, step):
@@ -57,7 +61,7 @@ def _true_div_flat(x_ptr, y_ptr, n, BLOCK: tl.constexpr, EVEN: tl.constexpr):
             mask = offs < n
             x = tl.load(x_ptr + offs, mask=mask, other=0.0)
             y = tl.load(y_ptr + offs, mask=mask, other=1.0)
-            z = x.to(tl.float32) / y.to(tl.float32)
+            z = x.to(compute) / y.to(compute)
             tl.store(x_ptr + offs, z.to(x_ptr.dtype.element_ty), mask=mask)
 
 
@@ -66,24 +70,32 @@ def _true_div_scalar(x_ptr, val, n, BLOCK: tl.constexpr, EVEN: tl.constexpr):
     pid = tl.program_id(0)
     step = tl.num_programs(0) * BLOCK
     base = pid * BLOCK
+    compute: tl.constexpr = (
+        tl.float64 if x_ptr.dtype.element_ty == tl.float64 else tl.float32
+    )
+    if compute == tl.float64:
+        val = double_from_bits(val)
     if EVEN:
         for start in range(base, n, step):
             offs = start + tl.arange(0, BLOCK)
             x = tl.load(x_ptr + offs)
-            z = x.to(tl.float32) / val
+            z = x.to(compute) / val
             tl.store(x_ptr + offs, z.to(x_ptr.dtype.element_ty))
     else:
         for start in range(base, n, step):
             offs = start + tl.arange(0, BLOCK)
             mask = offs < n
             x = tl.load(x_ptr + offs, mask=mask, other=0.0)
-            z = x.to(tl.float32) / val
+            z = x.to(compute) / val
             tl.store(x_ptr + offs, z.to(x_ptr.dtype.element_ty), mask=mask)
 
 
 @triton.jit(do_not_specialize=["n"])
 def _true_div_stensor(x_ptr, y_ptr, n, BLOCK: tl.constexpr, EVEN: tl.constexpr):
-    val = tl.load(y_ptr).to(tl.float32)
+    compute: tl.constexpr = (
+        tl.float64 if x_ptr.dtype.element_ty == tl.float64 else tl.float32
+    )
+    val = tl.load(y_ptr).to(compute)
     pid = tl.program_id(0)
     step = tl.num_programs(0) * BLOCK
     base = pid * BLOCK
@@ -91,14 +103,14 @@ def _true_div_stensor(x_ptr, y_ptr, n, BLOCK: tl.constexpr, EVEN: tl.constexpr):
         for start in range(base, n, step):
             offs = start + tl.arange(0, BLOCK)
             x = tl.load(x_ptr + offs)
-            z = x.to(tl.float32) / val
+            z = x.to(compute) / val
             tl.store(x_ptr + offs, z.to(x_ptr.dtype.element_ty))
     else:
         for start in range(base, n, step):
             offs = start + tl.arange(0, BLOCK)
             mask = offs < n
             x = tl.load(x_ptr + offs, mask=mask, other=0.0)
-            z = x.to(tl.float32) / val
+            z = x.to(compute) / val
             tl.store(x_ptr + offs, z.to(x_ptr.dtype.element_ty), mask=mask)
 
 
@@ -136,6 +148,9 @@ def _true_div_generic(
     pid = tl.program_id(0)
     step = tl.num_programs(0) * BLOCK
     base = pid * BLOCK
+    compute: tl.constexpr = (
+        tl.float64 if x_ptr.dtype.element_ty == tl.float64 else tl.float32
+    )
     for start in range(base, n, step):
         offs = start + tl.arange(0, BLOCK)
         mask = offs < n
@@ -177,7 +192,7 @@ def _true_div_generic(
 
         x = tl.load(x_ptr + xoff, mask=mask, other=0.0)
         y = tl.load(y_ptr + yoff, mask=mask, other=1.0)
-        z = x.to(tl.float32) / y.to(tl.float32)
+        z = x.to(compute) / y.to(compute)
         tl.store(x_ptr + xoff, z.to(x_ptr.dtype.element_ty), mask=mask)
 
 
@@ -281,7 +296,11 @@ def _launch_scalar(x, val, n):
     blk = _blk_for(n)
     even = (n % blk) == 0
     g = _grid_for(n, blk)
+    # Triton types a Python int as i32 or i64 by its size; a kernel bound for one
+    # size must not be handed a value of the other.
     dt = (x.dtype, type(val))
+    if isinstance(val, int) and not -(2**31) <= val < 2**31:
+        dt += ("i64",)
     _plan(
         (_true_div_scalar, blk, even, g, dt),
         lambda: _launcher(_true_div_scalar, g, _NUM_WARPS, (blk, even), dt),
@@ -428,10 +447,12 @@ def run(self, other):
         start = 0
         while start < n:
             end = min(start + step, n)
-            _launch_scalar(xf[start:end], float(other), end - start)
+            _launch_scalar(
+                xf[start:end], *kernel_numbers(self.dtype, float(other)), end - start
+            )
             start = end
     else:
-        _launch_scalar(self, float(other), n)
+        _launch_scalar(self, *kernel_numbers(self.dtype, float(other)), n)
     return self
 
 
