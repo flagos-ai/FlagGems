@@ -47,20 +47,11 @@ from .consts import (
     model_shapes,
 )
 from .gemm_shapes import blas_cases, gemm_layouts, input_metadata
+from .mm_w8a8_fp8_utils import (
+    prepare_cuda_scaled_mm_inputs,
+    record_cuda_scaled_mm_geometry,
+)
 from .test_baddbmm import baddbmm_input_fn
-
-# Import the scaled-mm helpers from mm_w8a8_fp8_utils on enflame to skip the
-# circular test_mm_w8a8_fp8 import; other backends keep the test module source.
-if flag_gems.vendor_name == "enflame":
-    from .mm_w8a8_fp8_utils import (
-        prepare_cuda_scaled_mm_inputs,
-        record_cuda_scaled_mm_geometry,
-    )
-else:
-    from .test_mm_w8a8_fp8 import (
-        prepare_cuda_scaled_mm_inputs,
-        record_cuda_scaled_mm_geometry,
-    )
 from .test_mv import mv_input_fn
 
 try:

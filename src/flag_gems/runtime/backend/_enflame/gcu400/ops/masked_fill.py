@@ -183,12 +183,16 @@ def masked_fill_kernel(inp, mask, value):
     return tl.where(mask == 1, tl.cast(value, inp.dtype), inp)
 
 
-@pointwise_dynamic(is_tensor=[True, True, True], promotion_methods=[(0, "NO_OPMATH")])
+@pointwise_dynamic(
+    is_tensor=[True, True, True, False], promotion_methods=[(0, "NO_OPMATH")]
+)
 @triton.jit
-def masked_fill_tensor_kernel(inp, mask, value):
+def masked_fill_tensor_kernel(inp, mask, value, sign):
     # Convert the fill before selection so untouched int64 elements never pass
     # through a floating-point common type. The value remains on the device.
-    return tl.where(mask == 1, tl.cast(value, inp.dtype), inp)
+    # `sign` applies a lazy neg bit carried by a scalar Tensor operand.
+    filled = tl.cast(value, inp.dtype)
+    return tl.where(mask == 1, tl.where(sign < 0, -filled, filled), inp)
 
 
 @pointwise_dynamic(
@@ -396,7 +400,19 @@ def _masked_fill(inp, mask, value, *, out=None):
                 value = value.to(inp.device, non_blocking=True)
             if inp.is_complex():
                 return _masked_fill_complex(inp, mask, value, out=out)
-            return masked_fill_tensor_kernel(inp, mask, value, **out_args)
+            # A scalar Tensor may carry a lazy neg/conj flag; clear it on a
+            # metadata-only view and carry the logical value with a sign scalar.
+            value, value_conj, value_neg = _physical_view(value)
+            if out is not None and torch._C._is_alias_of(out, value):
+                # ATen reads the Tensor overload through Scalar before writes;
+                # snapshot before any output CTA can overwrite the storage.
+                from flag_gems.runtime.backend._enflame.gcu400.ops.clone import (
+                    clone as _clone,
+                )
+
+                value = _clone(value)
+            sign = -1.0 if (value_neg != value_conj) else 1.0
+            return masked_fill_tensor_kernel(inp, mask, value, sign, **out_args)
     if inp.is_complex():
         return _masked_fill_complex(inp, mask, value, out=out)
     payload, _ = _scalar_payload(value, inp.dtype)

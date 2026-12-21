@@ -151,10 +151,24 @@ def _choose_poly(dtype):
     return 4
 
 
+def _narrow_payload(tensor):
+    """Metadata-only fp32 view of a GCU400 fp64 tensor's payload."""
+    alias = torch.empty(0, dtype=torch.float32, device=tensor.device)
+    alias.set_(
+        tensor.untyped_storage(),
+        tensor.storage_offset(),
+        tensor.shape,
+        tensor.stride(),
+    )
+    return alias
+
+
 def _launch(inp, out):
     N = inp.numel()
     if N == 0:
         return out
+    if out.dtype == torch.float64:
+        out = _narrow_payload(out)
     BLOCK, num_warps = _choose_block(N, inp.element_size())
     grid_size = min(triton.cdiv(N, BLOCK), FLAT_GRID)
     with torch_device_fn.device(inp.device):
@@ -173,9 +187,11 @@ def _launch(inp, out):
 
 def _arctan(A):
     inp = A if A.is_contiguous() else A.contiguous()
-    out_dtype = A.dtype if A.dtype.is_floating_point else torch.float32
+    # ATen promotes integer inputs to the current default floating dtype.
+    out_dtype = A.dtype if A.dtype.is_floating_point else torch.get_default_dtype()
     out = torch.empty(A.shape, dtype=out_dtype, device=A.device)
-    return _launch(inp, out)
+    _launch(inp, out)
+    return out
 
 
 def arctan(A):
