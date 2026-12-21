@@ -77,7 +77,7 @@ def is_meaningful(content: str) -> bool:
 def check_pr_body(body: str) -> Tuple[bool, List[str]]:
     """Check PR description completeness. Returns (is_complete, missing_items)."""
     if not body or not strip_comments(body).strip():
-        return False, ["PR正文为空或仅包含模板注释"]
+        return False, ["PR description is empty or contains only template comments"]
 
     sections = parse_sections(body)
     missing: List[str] = []
@@ -89,7 +89,7 @@ def check_pr_body(body: str) -> Tuple[bool, List[str]]:
                 found = True
                 break
         if not found:
-            missing.append(f"缺少 `{label}` 章节内容")
+            missing.append(f"Missing `{label}` section content")
 
     return len(missing) == 0, missing
 
@@ -141,7 +141,7 @@ def main() -> int:
     elif is_complete:
         print("PR body template check passed.")
     else:
-        summary = "；".join(missing)
+        summary = "; ".join(missing)
         print(f"::warning title=PR Description Template::{summary}")
         for item in missing:
             print(f"- {item}")

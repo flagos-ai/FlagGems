@@ -43,14 +43,14 @@ STALE_DAYS_NON_DRAFT = 90
 STALE_DAYS_DRAFT = 30
 
 STATUS_LABELS = {
-    "status/stale": ("d4c5f9", "长期停滞或草稿超过阈值，需确认继续维护或关闭"),
-    "status/ready-to-merge": ("0e8a16", "满足当前可识别门禁，待维护者复核合并"),
-    "status/needs-rebase": ("d93f0b", "与目标分支存在合并冲突，需同步主干"),
-    "status/changes-requested": ("b60205", "存在未解决评审线程或 CHANGES_REQUESTED"),
-    "status/ci-failed": ("e99695", "最新提交存在失败或已取消的检查"),
-    "status/needs-ci-approval": ("fbca04", "首次提交者或无实质 CI 结果，待触发/审批"),
-    "status/needs-review": ("1d76d6", "CI 与模板校验已通过，待 Code Owner 评审"),
-    "status/needs-info": ("c2e0c6", "缺少模板必填项或必需检查尚未完成"),
+    "status/stale": ("d4c5f9", "Stale PR or draft exceeding threshold; confirm maintenance or close"),
+    "status/ready-to-merge": ("0e8a16", "Passes current checks and review gates; ready for maintainer merge"),
+    "status/needs-rebase": ("d93f0b", "Has merge conflicts with target branch; rebase/merge required"),
+    "status/changes-requested": ("b60205", "Has unresolved review threads or CHANGES_REQUESTED"),
+    "status/ci-failed": ("e99695", "Latest commit has failed or cancelled checks"),
+    "status/needs-ci-approval": ("fbca04", "First-time contributor or no substantive CI results yet"),
+    "status/needs-review": ("1d76d6", "CI and PR template checks passed; awaiting Code Owner review"),
+    "status/needs-info": ("c2e0c6", "Missing required PR template sections or pending required checks"),
 }
 
 OPEN_PRS_QUERY = """
@@ -215,9 +215,11 @@ def classify_pr(pr: Dict[str, Any], now: datetime) -> Tuple[str, str, List[str]]
         not is_draft and age_days >= STALE_DAYS_NON_DRAFT
     ):
         reasons.append(
-            f"草稿已超过 {STALE_DAYS_DRAFT} 天" if is_draft else f"超过 {STALE_DAYS_NON_DRAFT} 天未更新"
+            f"Draft inactive for over {STALE_DAYS_DRAFT} days"
+            if is_draft
+            else f"No updates for over {STALE_DAYS_NON_DRAFT} days"
         )
-        return "status/stale", "；".join(reasons), reasons
+        return "status/stale", "; ".join(reasons), reasons
 
     if (
         mergeable == "MERGEABLE"
@@ -226,41 +228,53 @@ def classify_pr(pr: Dict[str, Any], now: datetime) -> Tuple[str, str, List[str]]
         and review_decision == "APPROVED"
         and unresolved_count == 0
     ):
-        return "status/ready-to-merge", "满足当前可识别门禁，待维护者安排合并", []
+        return (
+            "status/ready-to-merge",
+            "All identifiable gates passed; awaiting maintainer review and merge",
+            [],
+        )
 
     if mergeable == "CONFLICTING" or merge_state == "DIRTY":
-        return "status/needs-rebase", "与目标分支存在合并冲突，请 rebase/merge 最新 `master`", []
+        return (
+            "status/needs-rebase",
+            "Merge conflicts detected; please rebase/merge the latest `master`",
+            [],
+        )
 
     if review_decision == "CHANGES_REQUESTED" or unresolved_count > 0:
         detail = (
-            f"评审状态为 `CHANGES_REQUESTED`，未解决线程 {unresolved_count} 个"
+            f"Review decision is `CHANGES_REQUESTED` with {unresolved_count} unresolved thread(s)"
             if review_decision == "CHANGES_REQUESTED"
-            else f"存在 {unresolved_count} 个未解决的评审线程"
+            else f"{unresolved_count} unresolved review thread(s)"
         )
         return "status/changes-requested", detail, []
 
     if ci_state == "failed" or req_state == "FAILURE":
         return (
             "status/ci-failed",
-            f"存在失败/已取消的检查：{', '.join(failed_checks[:5])}",
+            f"Failed or cancelled check(s): {', '.join(failed_checks[:5])}",
             failed_checks,
         )
 
     if ci_state == "none" or author_assoc == "FIRST_TIME_CONTRIBUTOR" and req_state == "MISSING":
         return (
             "status/needs-ci-approval",
-            "当前提交暂无实质 CI 结果，需确认是否首次提交者待审批触发",
+            "No substantive CI results on the latest commit; confirm if first-time contributor CI approval is needed",
             [],
         )
 
     if req_state == "SUCCESS" and body_ok:
-        return "status/needs-review", "CI 与 PR 模板必填项均已通过，待 Code Owner 评审", []
+        return (
+            "status/needs-review",
+            "CI and required PR template sections passed; awaiting Code Owner review",
+            [],
+        )
 
     if not body_ok:
         reasons.extend(missing_body)
     if req_state != "SUCCESS":
-        reasons.append(f"必需检查状态为 `{req_state}`")
-    return "status/needs-info", "；".join(reasons) or "待补充验证或描述", reasons
+        reasons.append(f"Required check status is `{req_state}`")
+    return "status/needs-info", "; ".join(reasons) or "Additional verification or description needed", reasons
 
 
 def ensure_labels(owner: str, repo: str, token: str, dry_run: bool) -> None:
@@ -320,11 +334,11 @@ def upsert_status_comment(
 def build_comment(label: str, reason: str, updated_str: str) -> str:
     return (
         f"{BOT_MARKER}\n"
-        f"### FlagGems PR 自动巡检状态\n\n"
-        f"- **当前状态标签**：`{label}`\n"
-        f"- **判定依据**：{reason}\n"
-        f"- **巡检时间**：{updated_str}（UTC）\n\n"
-        f"> 如需更新状态，请处理上述事项或编辑 PR 正文，下次巡检将自动刷新本卡片。"
+        f"### FlagGems PR Patrol Status\n\n"
+        f"- **Status label**: `{label}`\n"
+        f"- **Reason**: {reason}\n"
+        f"- **Checked at**: {updated_str} (UTC)\n\n"
+        f"> To update this status, address the items above or edit the PR description; this card will refresh automatically on the next patrol run."
     )
 
 
@@ -350,20 +364,20 @@ def send_feishu_summary(
         print(f"::warning::Failed to obtain Feishu tenant_access_token: {token_data}")
         return
 
-    lines = [f"**{lbl}**：{counts[lbl]}" for lbl in STATUS_LABELS]
+    lines = [f"**{lbl}**: {counts[lbl]}" for lbl in STATUS_LABELS]
     ready_lines = [
         f"- [#{p['number']} {p['title']}]({p['url']})"
         for p in ready_prs[:15]
     ]
     if ready_lines:
-        lines.append("\n**可合并复核清单（Top 15）**：\n" + "\n".join(ready_lines))
+        lines.append("\n**Ready-to-Merge Review List (Top 15)**:\n" + "\n".join(ready_lines))
 
     card_content = {
         "config": {"wide_screen_mode": True},
         "header": {
             "title": {
                 "tag": "plain_text",
-                "content": f"FlagGems PR 巡检日报 — {repo} ({now_str})",
+                "content": f"FlagGems PR Daily Patrol — {repo} ({now_str})",
             },
             "template": "blue",
         },
