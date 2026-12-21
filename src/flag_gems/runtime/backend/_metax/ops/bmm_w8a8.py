@@ -398,8 +398,12 @@ def bmm_int8_tle_kernel(
                         tle.gpu.copy(pb, sb_s, (BK, BN), is_async=True)
                     else:
                         km = k_start + (blk * S + u + S) * BK + rk < K
-                        tle.gpu.copy(pa, sa_s, (BM, BK), mask=km[None, :], is_async=True)
-                        tle.gpu.copy(pb, sb_s, (BK, BN), mask=km[:, None], is_async=True)
+                        tle.gpu.copy(
+                            pa, sa_s, (BM, BK), mask=km[None, :], is_async=True
+                        )
+                        tle.gpu.copy(
+                            pb, sb_s, (BK, BN), mask=km[:, None], is_async=True
+                        )
                     tle.gpu.async_commit_group()
                     acc = tl.dot(a_v, b_v, acc, out_dtype=tl.int32)
                     pa += BK
@@ -568,8 +572,10 @@ def bmm_int8_tle_kernel(
                     Out.dtype.element_ty
                 )
             )
-            ptr = o_base + (rr[:, None] + M_OFF).to(tl.int64) * TOT_N + (
-                rm[None, :] + N_OFF
+            ptr = (
+                o_base
+                + (rr[:, None] + M_OFF).to(tl.int64) * TOT_N
+                + (rm[None, :] + N_OFF)
             )
             if ALIGNED_OUT:
                 tl.store(ptr, vc, eviction_policy="evict_first")
@@ -586,8 +592,8 @@ def bmm_int8_tle_kernel(
         val = tl.trans(
             (acc.to(tl.float32) * sb[None, :] * sa[:, None]).to(Out.dtype.element_ty)
         )
-        ptr = o_base + (rn[:, None] + M_OFF).to(tl.int64) * TOT_N + (
-            rm[None, :] + N_OFF
+        ptr = (
+            o_base + (rn[:, None] + M_OFF).to(tl.int64) * TOT_N + (rm[None, :] + N_OFF)
         )
         if ALIGNED_OUT:
             tl.store(ptr, val)
@@ -605,8 +611,8 @@ def bmm_int8_tle_kernel(
             else tl.load(SB + batch * TOT_N + (rn + N_OFF), rn < N, other=0.0)
         )
         val = (acc.to(tl.float32) * sa[:, None] * sb[None, :]).to(Out.dtype.element_ty)
-        ptr = o_base + (rm[:, None] + M_OFF).to(tl.int64) * TOT_N + (
-            rn[None, :] + N_OFF
+        ptr = (
+            o_base + (rm[:, None] + M_OFF).to(tl.int64) * TOT_N + (rn[None, :] + N_OFF)
         )
         if BM >= 128 and ALIGNED_OUT:
             tl.store(ptr, val, eviction_policy="evict_first")
@@ -644,9 +650,7 @@ def bmm_int8_tle_kernel(
                         p_base + s * (BM * BN) + row_off[:, None] * BN + cl[None, :],
                         cache_modifier=".cg",
                     )
-                sa = tl.load(
-                    SA + batch * TOT_M + (rm_c + M_OFF), rm_c < M, other=0.0
-                )
+                sa = tl.load(SA + batch * TOT_M + (rm_c + M_OFF), rm_c < M, other=0.0)
                 out_v = (tot.to(tl.float32) * sa[:, None] * sb[None, :]).to(
                     Out.dtype.element_ty
                 )
@@ -984,13 +988,7 @@ def _select_tle_config(batch: int, rows: int, cols: int, k: int, low_prec_out: b
         if rows >= 8192 and low_prec_out:
             return (128, 128, 128, 1, 1, False, 2, 2, 1, True, False, True, 2)
         return None
-    if (
-        batch == 1
-        and rows >= 8192
-        and cols >= 4096
-        and k == 1024
-        and low_prec_out
-    ):
+    if batch == 1 and rows >= 8192 and cols >= 4096 and k == 1024 and low_prec_out:
         # 128x128x128 1-stage SWAP with pipeline=basic default scenario reaches
         # 2 CTAs/SM and avoids 256x256 cold-L2 epilogue stalls on 16384x7168x1024.
         return (128, 128, 128, 1, 1, False, 2, 2, 8, True, False, True, 1)
@@ -1235,9 +1233,7 @@ def _run_c550_fast(
         and B.data_ptr() % 16 == 0
         and (batch == 1 or ((M * K) % 16 == 0 and (N * K) % 16 == 0))
     )
-    tle_cfg = (
-        _select_tle_config(batch, M, N, K, low_prec_out) if tle_aligned else None
-    )
+    tle_cfg = _select_tle_config(batch, M, N, K, low_prec_out) if tle_aligned else None
     if tle_cfg is not None:
         launched = _launch_tle_slice(
             A, B, A_scale, B_scale, out, batch, M, N, K, tle_cfg, 0, 0, use_int64
@@ -1538,6 +1534,7 @@ def bmm_w8a8(
     casting to out_dtype.
     block_size is retained for API compatibility and is unused here.
     """
+    logger.debug("GEMS_METAX BMM_W8A8")
     A, B = activation, weight
     A_scale, B_scale = activation_scale, weight_scale
     if (
