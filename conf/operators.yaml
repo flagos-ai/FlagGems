@@ -10801,13 +10801,14 @@ ops:
   stages:
   - stable: '2.0'
 - id: gt_backward_
-  description: Backward of in-place greater-than comparison, returning zero gradients
-    for floating-point receiver and tensor operand.
+  description: Backward of the in-place `gt_` comparison. Returns zero gradients
+    for the floating-point receiver and tensor operand.
   for:
   - gt_.Scalar
   - gt_.Tensor
   labels:
   - aten
+  - KernelGen
   - pointwise
   kind:
   - Math
@@ -22151,6 +22152,17 @@ ops:
   - Tensor
   stages:
   - alpha: '5.5'
+- id: sparse_mask_backward
+  description: Scatter sparse-mask gradients to dense inputs or the unique stored COO coordinates.
+  for:
+  - sparse_mask
+  labels:
+  - aten
+  - KernelGen
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.6'
 - id: sparse_mask_projection
   description: 'Projects the stored entries of a sparse COO tensor onto the support
     of a boolean mask COO tensor; with accumulate_matches the values are multiplied
@@ -22274,6 +22286,19 @@ ops:
   - BLAS
   stages:
   - alpha: '5.4'
+- id: sparse_sampled_addmm_backward
+  description: Backward of sparse_sampled_addmm through autograd; the sparse input's
+    values receive beta * grad_output.values() and the dense mat1/mat2 receive
+    alpha * (grad_output masked to the input sparsity) @ other.T, matching ATen.
+  for:
+  - sparse_sampled_addmm
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: sparse_sampled_addmm_out
   description: 'A variant of sparse_sampled_addmm that assigns the result to the provided
     sparse CSR out tensor.
@@ -23860,6 +23885,18 @@ ops:
   - Tensor
   stages:
   - stable: '2.2'
+- id: stack_backward
+  description: Backward of stack through autograd; the gradient of each input
+    tensor is the upstream gradient narrowed along the stacked dim.
+  for:
+  - stack
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: stage_deepseek_v4_mega_moe_inputs
   description: 'Stages DeepSeekV4 Mega-MoE inputs by quantizing hidden states to FP8
 
@@ -24076,6 +24113,19 @@ ops:
   - Math
   stages:
   - stable: '2.2'
+- id: sub_backward
+  description: Backward of sub through autograd; d/dA = grad, d/dB = -conj(alpha)*grad
+    for complex outputs (-alpha*grad for real outputs), each reduced to the operand
+    shape for broadcast inputs.
+  for:
+  - sub.Tensor
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: subtract
   description: Subtracts `other`, scaled by `alpha`, from `input`.
   for:
@@ -24111,6 +24161,18 @@ ops:
   stages:
   - stable: '2.0'
   cpp: '4.0'
+- id: sum_backward
+  description: Backward of sum through autograd; the input gradient is the upstream
+    gradient expanded to the input shape.
+  for:
+  - sum
+  labels:
+  - aten
+  - reduction
+  kind:
+  - Math
+  stages:
+  - alpha: '5.6'
 - id: sum_dim
   description: 'Returns the sum of each row of the `input` tensor in the given dimension
     `dim`.
@@ -24393,6 +24455,17 @@ ops:
   - NeuralNetwork
   stages:
   - stable: '4.1'
+- id: tan_backward
+  description: Backward of tan through autograd; d/dx tan(x) = grad * (1 + tan(x)^2).
+  for:
+  - tan
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - NeuralNetwork
+  stages:
+  - alpha: '5.6'
 - id: tanh
   description: Returns a new tensor with the hyperbolic tangent of the elements of
     `input`.

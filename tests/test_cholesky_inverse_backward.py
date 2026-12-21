@@ -41,7 +41,18 @@ def run_candidate(*args, **kwargs):
     "dtype", [torch.float32] + ([torch.float64] if utils.fp64_is_supported else [])
 )
 @pytest.mark.parametrize(
-    "shape", [(0, 0), (1, 1), (4, 4), (17, 17), (2, 32, 32), (2, 2, 8, 8), (0, 4, 4)]
+    "shape",
+    [
+        (0, 0),
+        (1, 1),
+        (4, 4),
+        (2, 15, 15),
+        (16, 16),
+        (17, 17),
+        (2, 32, 32),
+        (2, 2, 8, 8),
+        (0, 4, 4),
+    ],
 )
 @pytest.mark.parametrize("upper", [False, True])
 @pytest.mark.parametrize("strided", [False, True])

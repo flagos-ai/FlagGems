@@ -77,6 +77,16 @@ _generic_cholesky_solve = cholesky_solve
 # Register all ops in the current backend with SpecOpRegistrar to support architecture-specialized implementations
 SpecOpRegistrar(registry=globals(), vendor=vendor_name).apply()
 
+# Forward-only gt_ overrides still need the generic autograd and version checks.
+# Ascend's tensor overload already delegates to the generic implementation.
+if vendor_name in ("ascend", "metax"):
+    from flag_gems.ops.gt import _with_gt_autograd
+
+    if gt_scalar_ is not _ops.gt_scalar_:
+        gt_scalar_ = _with_gt_autograd(gt_scalar_, scalar=True)
+    if vendor_name == "metax" and gt_tensor_ is not _ops.gt_tensor_:
+        gt_tensor_ = _with_gt_autograd(gt_tensor_, scalar=False)
+
 registrar = GeneralOpRegistrar
 current_work_registrar = None
 AUTOGRAD_DISPATCH_KEY = torch._C.DispatchKey.Autograd.name
@@ -1868,8 +1878,8 @@ _FULL_CONFIG = (
     ("gcd_", gcd_),
     ("ge.Scalar", ge_scalar),
     ("ge.Tensor", ge),
-    ("ge_.Scalar", ge_scalar_),
-    ("ge_.Tensor", ge_tensor_),
+    ("ge_.Scalar", ge_scalar_, None, (f"Autograd{backend_info.dispatch_key}",)),
+    ("ge_.Tensor", ge_tensor_, None, (f"Autograd{backend_info.dispatch_key}",)),
     ("gelu", gelu),
     ("gelu_", gelu_),
     ("gelu_backward", gelu_backward),
@@ -1915,8 +1925,8 @@ _FULL_CONFIG = (
     ("gt.Tensor", gt),
     # Route grad-requiring in-place comparisons through the FlagGems wrappers:
     # ATen's native Autograd kernel would otherwise bypass their custom Function.
-    ("gt_.Scalar", gt_scalar_, None, (f"Autograd{backend_info.dispatch_key}",)),
-    ("gt_.Tensor", gt_tensor_, None, (f"Autograd{backend_info.dispatch_key}",)),
+    ("gt_.Scalar", gt_scalar_, None, (AUTOGRAD_BACKEND_DISPATCH_KEY,)),
+    ("gt_.Tensor", gt_tensor_, None, (AUTOGRAD_BACKEND_DISPATCH_KEY,)),
     ("hamming_window", hamming_window),
     ("hamming_window.periodic", hamming_window_periodic),
     ("hamming_window.periodic_alpha", hamming_window_periodic_alpha),
@@ -2920,11 +2930,27 @@ _FULL_CONFIG = (
         None,
         (SPARSE_DISPATCH_KEY, SPARSE_CSR_DISPATCH_KEY),
     ),
-    ("sparse_mask", sparse_mask, None, (SPARSE_DISPATCH_KEY,)),
+    (
+        "sparse_mask",
+        sparse_mask,
+        None,
+        (
+            SPARSE_DISPATCH_KEY,
+            ("Autograd" + backend_info.dispatch_key, torch.library.fallthrough_kernel),
+        ),
+    ),
     ("sparse_mask.out", sparse_mask_out, None, (SPARSE_DISPATCH_KEY,)),
     ("sparse_resize_", sparse_resize_, None, (SPARSE_DISPATCH_KEY,)),
     ("sparse_resize_and_clear_", sparse_resize_and_clear_, None, [SPARSE_DISPATCH_KEY]),
-    ("sparse_sampled_addmm", sparse_sampled_addmm, None, (SPARSE_CSR_DISPATCH_KEY,)),
+    (
+        "sparse_sampled_addmm",
+        sparse_sampled_addmm,
+        None,
+        (
+            SPARSE_CSR_DISPATCH_KEY,
+            ("Autograd" + backend_info.dispatch_key, torch.library.fallthrough_kernel),
+        ),
+    ),
     (
         "sparse_sampled_addmm.out",
         sparse_sampled_addmm_out,
@@ -3057,7 +3083,12 @@ _FULL_CONFIG = (
     ("squeeze_copy", squeeze_copy),
     ("sspaddmm", sspaddmm, None, (SPARSE_DISPATCH_KEY,)),
     ("sspaddmm.out", sspaddmm_out, None, (SPARSE_DISPATCH_KEY,)),
-    ("stack", stack),
+    (
+        "stack",
+        stack,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
     # Route grad-requiring std/std_mean calls through the FlagGems wrappers:
     # ATen's native Autograd kernel would otherwise bypass their custom Function.
     (
@@ -3106,12 +3137,31 @@ _FULL_CONFIG = (
         None,
         ("Autograd" + backend_info.dispatch_key,),
     ),
-    ("sub.Tensor", sub),
+    # The backend-scoped Autograd fallthrough lets _Sub own differentiation
+    # instead of dispatching to ATen's generated native SubBackward node.
+    (
+        "sub.Tensor",
+        sub,
+        None,
+        ((f"Autograd{backend_info.dispatch_key}", torch.library.fallthrough_kernel),),
+    ),
     ("sub_.Tensor", sub_),
     ("subtract.Tensor", subtract),
     ("subtract_.Tensor", subtract_),
-    ("sum", sum),
-    ("sum.dim_IntList", sum_dim),
+    # Route grad-requiring sum calls through the FlagGems wrappers:
+    # ATen's native Autograd kernel would otherwise bypass their custom Function.
+    (
+        "sum",
+        sum,
+        None,
+        (("Autograd" + backend_info.dispatch_key, torch.library.fallthrough_kernel),),
+    ),
+    (
+        "sum.dim_IntList",
+        sum_dim,
+        None,
+        (("Autograd" + backend_info.dispatch_key, torch.library.fallthrough_kernel),),
+    ),
     ("sum.IntList_out", sum_dim_out),
     ("sum.out", sum_out),
     ("sum_to_size", sum_to_size),
@@ -3134,7 +3184,14 @@ _FULL_CONFIG = (
     ("take.out", take_out),
     ("take_along_dim", take_along_dim),
     ("take_along_dim.out", take_along_dim_out),
-    ("tan", tan),
+    # Route grad-requiring tan calls through the FlagGems wrappers:
+    # ATen's native Autograd kernel would otherwise bypass their custom Function.
+    (
+        "tan",
+        tan,
+        None,
+        ((f"Autograd{backend_info.dispatch_key}", torch.library.fallthrough_kernel),),
+    ),
     ("tan_", tan_),
     # Route grad-requiring tanh calls through the FlagGems wrapper; ATen's
     # native Autograd kernel would otherwise bypass the custom Function.
@@ -3388,6 +3445,11 @@ def only_enable(
           known ops, the function warns and returns without registering.
     """
     include_ops = resolve_user_setting(include, "include")
+    # ATen builds gt_backward_ through the two gt_ forward overloads.
+    if "gt_backward_" in include_ops:
+        forwards = ("gt_scalar_", "gt_tensor_")
+        include_ops = [name for name in include_ops if name != "gt_backward_"]
+        include_ops.extend(name for name in forwards if name not in include_ops)
     if not include_ops:
         warnings.warn(
             "only_enable failed: No include entries resolved from list or yaml."
