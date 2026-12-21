@@ -316,15 +316,18 @@ def test_logical_view_flags(kind, requires_grad):
     version = x._version
     y = flag_gems.unsafe_view(x, [1, 1])
     assert (y.is_conj(), y.is_neg()) == (x.is_conj(), x.is_neg())
-    utils.gems_assert_equal(y, utils.to_reference(x.reshape(1, 1)))
+    # Ascend isclose does not support complex64. Keep view, mutation and
+    # autograd on device and compare both complex components on CPU.
+    utils.gems_assert_equal(y.cpu(), utils.to_reference(x.reshape(1, 1).cpu()))
     if requires_grad:
         grad = torch.ones_like(y)
         utils.gems_assert_equal(
-            torch.autograd.grad(y, x, grad)[0], utils.to_reference(grad.reshape(1))
+            torch.autograd.grad(y, x, grad)[0].cpu(),
+            utils.to_reference(grad.reshape(1).cpu()),
         )
     y.fill_(2 + 1j)
     assert x._version == version
-    utils.gems_assert_equal(x, utils.to_reference(y.reshape(1)))
+    utils.gems_assert_equal(x.cpu(), utils.to_reference(y.reshape(1).cpu()))
 
 
 @pytest.mark.unsafe_view_backward
