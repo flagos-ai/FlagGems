@@ -586,7 +586,14 @@ def logsumexp_backward(grad_out, inp, out, dim, keepdim=False):
             if 0 in normalized:
                 raise RuntimeError("dim 0 appears multiple times")
             normalized.append(0)
-        return grad_out.to(dtype=inp.dtype).clone()
+        res = grad_out.to(dtype=inp.dtype).clone()
+        if not normalized:
+            return res
+        return torch.where(
+            torch.isfinite(inp) & torch.isfinite(out),
+            res,
+            torch.full_like(res, float("nan")),
+        )
     normalized = []
     for axis in dims:
         if not -inp.ndim <= axis < inp.ndim:

@@ -169,3 +169,19 @@ def test_public_lu_unpack_backward():
     )
     grad = _public_backward("lu_unpack_backward")(grad_l, grad_u, *factors.shape)
     utils.gems_assert_close(grad, expected, factors.dtype)
+
+
+@pytest.mark.logsumexp_backward
+@pytest.mark.parametrize("dim", [0, -1])
+@pytest.mark.parametrize("val", [float("inf"), float("-inf"), float("nan")])
+def test_public_logsumexp_backward_scalar_nonfinite(dim, val):
+    x = torch.tensor(val, dtype=torch.float32, device=flag_gems.device)
+    ref_x = utils.to_reference(x).requires_grad_()
+    ref_out = torch.logsumexp(ref_x, dim=dim)
+    grad_out = torch.tensor(1.0, dtype=torch.float32, device=flag_gems.device)
+    (expected,) = torch.autograd.grad(ref_out, ref_x, utils.to_reference(grad_out))
+    out = ref_out.detach().to(x.device)
+    grad = _public_backward("logsumexp_backward")(grad_out, x, out, dim)
+    assert torch.isnan(expected).item()
+    assert torch.isnan(grad).item()
+    utils.gems_assert_close(grad, expected, x.dtype, equal_nan=True)
