@@ -176,10 +176,22 @@ def test_true_divide_tensor_inplace_dispatch(shape, dtype):
     utils.gems_assert_close(inp1, ref_inp1, dtype, equal_nan=True)
 
 
+# A backend that replaces one of these operators with an implementation of its
+# own keeps it: the float64 paths below are those of the generic operators.
+_generic_float64 = pytest.mark.skipif(
+    any(
+        "runtime.backend" in op.__module__
+        for op in (flag_gems.true_divide, flag_gems.true_divide_)
+    ),
+    reason="this backend replaces true_divide with its own implementation",
+)
+
+
 @utils._SKIP_FP64
 @pytest.mark.div_scalar
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("number", utils.FLOAT64_NUMBERS)
+@_generic_float64
 def test_true_divide_float64_number(shape, number):
     """A Python number next to a float64 tensor is divided as the double it is."""
     inp = torch.randn(shape, dtype=torch.float64, device=flag_gems.device)
@@ -197,6 +209,7 @@ def test_true_divide_float64_number(shape, number):
 @pytest.mark.div_scalar
 @pytest.mark.parametrize("number", utils.FLOAT64_NUMBERS)
 @pytest.mark.parametrize("number_first", [False, True])
+@_generic_float64
 def test_true_divide_float64_number_gradient(number, number_first):
     """Through the registered operator, the gradient of ``x / number`` and of ``number / x``."""
     inp = torch.randn((16, 7), dtype=torch.float64, device=flag_gems.device)
@@ -220,6 +233,7 @@ def test_true_divide_float64_number_gradient(number, number_first):
 @utils._SKIP_FP64
 @pytest.mark.div_tensor
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@_generic_float64
 def test_true_divide_float64(shape):
     """Two float64 tensors are divided in double: float32 overflows on the dividend."""
     inp1 = torch.randn(shape, dtype=torch.float64, device=flag_gems.device) * 1e300
@@ -241,6 +255,7 @@ def test_true_divide_float64(shape):
 
 @utils._SKIP_FP64
 @pytest.mark.div_tensor
+@_generic_float64
 def test_true_divide_float64_broadcast():
     """The kernel of the broadcast shapes divides in double as well."""
     inp1 = torch.randn((4, 1, 8), dtype=torch.float64, device=flag_gems.device) * 1e300
@@ -252,6 +267,7 @@ def test_true_divide_float64_broadcast():
 
 @utils._SKIP_FP64
 @pytest.mark.div_tensor
+@_generic_float64
 def test_true_divide_float64_inplace_broadcast():
     """The strided kernel of the in-place form divides in double as well."""
     numbers = torch.randn((4, 8), dtype=torch.float64, device=flag_gems.device) * 1e300

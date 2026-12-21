@@ -1273,10 +1273,19 @@ def test_mul_wide_nd_stride_after_narrow_layout():
         utils.gems_assert_equal(actual, expected)
 
 
+# A backend that replaces one of these operators with an implementation of its
+# own keeps it: the float64 paths below are those of the generic operators.
+_generic_float64 = pytest.mark.skipif(
+    any("runtime.backend" in op.__module__ for op in (flag_gems.mul, flag_gems.mul_)),
+    reason="this backend replaces mul with its own implementation",
+)
+
+
 @utils._SKIP_FP64
 @pytest.mark.mul
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("number", utils.FLOAT64_NUMBERS)
+@_generic_float64
 def test_mul_float64_number(shape, number):
     """A Python number next to a float64 tensor is multiplied as the double it is."""
     inp = torch.randn(shape, dtype=torch.float64, device=flag_gems.device)

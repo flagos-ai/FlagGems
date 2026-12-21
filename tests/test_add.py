@@ -577,10 +577,19 @@ def test_add_inplace_cpu_scalar_destination_stays_on_cpu():
     utils.gems_assert_equal(destination, torch.tensor(3.0))
 
 
+# A backend that replaces one of these operators with an implementation of its
+# own keeps it: the float64 paths below are those of the generic operators.
+_generic_float64 = pytest.mark.skipif(
+    any("runtime.backend" in op.__module__ for op in (flag_gems.add, flag_gems.add_)),
+    reason="this backend replaces add with its own implementation",
+)
+
+
 @utils._SKIP_FP64
 @pytest.mark.add
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("number", utils.FLOAT64_NUMBERS)
+@_generic_float64
 def test_add_float64_number(shape, number):
     """A Python number next to a float64 tensor is added as the double it is."""
     inp = torch.randn(shape, dtype=torch.float64, device=flag_gems.device)
@@ -597,6 +606,7 @@ def test_add_float64_number(shape, number):
 @utils._SKIP_FP64
 @pytest.mark.add
 @pytest.mark.parametrize("alpha", [0.1, 1e100])
+@_generic_float64
 def test_add_float64_alpha(alpha):
     """alpha is a double next to float64 tensors, in the result and in the gradient."""
     inp1 = torch.randn((16, 7), dtype=torch.float64, device=flag_gems.device)

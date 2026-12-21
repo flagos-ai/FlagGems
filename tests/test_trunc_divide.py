@@ -198,6 +198,17 @@ def test_trunc_div_scalar_tensor_int(shape, dtype):
     utils.gems_assert_equal(res_out, ref_out)
 
 
+# A backend that replaces one of these operators with an implementation of its
+# own keeps it: the float64 paths below are those of the generic operators.
+_generic_float64 = pytest.mark.skipif(
+    any(
+        "runtime.backend" in op.__module__
+        for op in (flag_gems.div_mode, flag_gems.div_mode_)
+    ),
+    reason="this backend replaces div_mode with its own implementation",
+)
+
+
 @utils._SKIP_FP64
 @pytest.mark.skipif(
     flag_gems.vendor_name == "sunrise",
@@ -206,6 +217,7 @@ def test_trunc_div_scalar_tensor_int(shape, dtype):
 @pytest.mark.trunc_divide
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("number", utils.FLOAT64_NUMBERS)
+@_generic_float64
 def test_trunc_divide_float64_number(shape, number):
     """A Python number next to a float64 tensor is divided as the double it is."""
     # Large enough that the digits float32 keeps do not reach the integer of the quotient.
