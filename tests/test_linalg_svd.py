@@ -830,6 +830,15 @@ NATIVE_SVD_DTYPES = [
 ]
 
 
+# A backend that replaces ``linalg_svd`` or ``_linalg_svd`` with an implementation
+# of its own keeps that implementation: these tests are about the generic entries.
+_generic_entries = pytest.mark.skipif(
+    "runtime.backend" in flag_gems.linalg_svd.__module__
+    or "runtime.backend" in flag_gems._linalg_svd.__module__,
+    reason="this backend replaces linalg_svd or _linalg_svd with its own implementation",
+)
+
+
 @pytest.fixture
 def registered_svd():
     """``aten::linalg_svd`` and ``aten::linalg_svdvals`` answered by FlagGems."""
@@ -895,6 +904,7 @@ def _check_factors(result, reference, inp, atol):
     )
 
 
+@_generic_entries
 @pytest.mark.linalg_svd
 @pytest.mark.parametrize("dtype", NATIVE_SVD_DTYPES)
 @pytest.mark.parametrize("shape", [(6, 6), FULL_MATRICES_BEYOND_TRITON, (2, 8, 8)])
@@ -910,6 +920,7 @@ def test_linalg_svd_other_dtype_or_shape(shape, dtype):
     _check_factors(res, ref, inp, _native_tolerance(dtype))
 
 
+@_generic_entries
 @pytest.mark.linalg_svd
 @pytest.mark.parametrize("dtype", NATIVE_SVD_DTYPES)
 @pytest.mark.parametrize("shape", [(3, 5), (5, 3), (2, 8, 6)])
@@ -924,6 +935,7 @@ def test_linalg_svd_reduced_other_dtype(shape, dtype):
     _check_factors(res, ref, inp, _native_tolerance(dtype))
 
 
+@_generic_entries
 @pytest.mark.linalg_svd
 def test_linalg_svd_reduced_beyond_triton():
     torch.manual_seed(20261223)
@@ -936,6 +948,7 @@ def test_linalg_svd_reduced_beyond_triton():
     _check_factors(res, ref, inp, _native_tolerance(torch.float32))
 
 
+@_generic_entries
 @pytest.mark.linalg_svd
 @pytest.mark.parametrize("dtype", NATIVE_SVD_DTYPES)
 def test_linalg_svd_singular_values_only(dtype):
@@ -1016,6 +1029,7 @@ def _svd_gradient(call, inp, full_matrices):
     "shape, full_matrices",
     [((8, 6), False), (FULL_MATRICES_BEYOND_TRITON, True)],
 )
+@_generic_entries
 def test_linalg_svd_gradient(shape, full_matrices, dtype):
     """The gradient of the factors through FlagGems, against the one of ATen on the reference."""
     torch.manual_seed(20261225)
@@ -1038,6 +1052,7 @@ def test_linalg_svd_gradient(shape, full_matrices, dtype):
     ), f"relative error of the gradient {relative:.3e} exceeds {bound:.0e}"
 
 
+@_generic_entries
 @pytest.mark.linalg_svd
 def test_linalg_svd_registered_keeps_gradient(registered_svd):
     """Through the registered operator, the default call has the gradient of ATen."""
@@ -1063,6 +1078,7 @@ def test_linalg_svd_registered_keeps_gradient(registered_svd):
         pytest.param((8, 6), False, torch.complex64, marks=utils._SKIP_COMPLEX),
     ],
 )
+@_generic_entries
 def test_linalg_svd_registered_view_with_a_bit(
     registered_svd, shape, full_matrices, dtype
 ):
@@ -1082,6 +1098,7 @@ def test_linalg_svd_registered_view_with_a_bit(
     assert not any(factor.is_neg() or factor.is_conj() for factor in res)
 
 
+@_generic_entries
 @pytest.mark.linalg_svd
 def test_linalg_svd_registered_negative_view_keeps_gradient(registered_svd):
     """Through the registered operator, the gradient of a negative view is the one of ATen."""

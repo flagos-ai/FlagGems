@@ -191,6 +191,14 @@ NATIVE_SVDVALS_DTYPES = [
 ]
 
 
+# A backend that replaces ``linalg_svdvals`` with an implementation of its own keeps
+# that implementation: these tests are about the generic entry.
+_generic_entry = pytest.mark.skipif(
+    "runtime.backend" in flag_gems.linalg_svdvals.__module__,
+    reason="this backend replaces linalg_svdvals with its own implementation",
+)
+
+
 def _matrix(shape, dtype):
     real = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
     if not dtype.is_complex:
@@ -203,6 +211,7 @@ def _matrix(shape, dtype):
 BEYOND_TRITON = (2048, 1024)
 
 
+@_generic_entry
 @pytest.mark.linalg_svdvals
 @pytest.mark.parametrize("dtype", NATIVE_SVDVALS_DTYPES)
 @pytest.mark.parametrize("M, N", [(6, 6), (100, 100)])
@@ -220,6 +229,7 @@ def test_linalg_svdvals_other_dtype_or_shape(M, N, dtype):
     )
 
 
+@_generic_entry
 @pytest.mark.linalg_svdvals
 def test_linalg_svdvals_beyond_triton():
     torch.manual_seed(20261227)
@@ -238,6 +248,7 @@ def _native_tolerance(dtype):
     return 1e-10 if dtype in (torch.float64, torch.complex128) else 1e-4
 
 
+@_generic_entry
 @pytest.mark.linalg_svdvals
 @pytest.mark.parametrize("dtype", NATIVE_SVDVALS_DTYPES)
 def test_linalg_svdvals_gradient(dtype):
