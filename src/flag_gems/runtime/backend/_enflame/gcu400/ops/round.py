@@ -102,6 +102,7 @@ def round_kernel(
     IS_FP32: tl.constexpr,
     IS_FP16: tl.constexpr,
     IS_BF16: tl.constexpr,
+    IS_FP8: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0)
@@ -124,6 +125,8 @@ def round_kernel(
                 out = tl.cast(
                     round_half_to_even_impl(tl.cast(x, tl.float32)), tl.bfloat16
                 )
+            elif IS_FP8:
+                out = round_half_to_even_impl(tl.cast(x, tl.float32))
         else:
             scale = 10.0**decimals
             if IS_FP32:
@@ -138,6 +141,9 @@ def round_kernel(
                 out = tl.cast(
                     round_half_to_even_impl(x_fp32 * scale) / scale, tl.bfloat16
                 )
+            elif IS_FP8:
+                x_fp32 = tl.cast(x, tl.float32)
+                out = round_half_to_even_impl(x_fp32 * scale) / scale
             else:
                 out = x
 
@@ -197,6 +203,7 @@ def _launch_round(input, output, decimals):
     IS_FP32 = dtype == torch.float32
     IS_FP16 = dtype == torch.float16
     IS_BF16 = dtype == torch.bfloat16
+    IS_FP8 = dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
     BLOCK = 1024 if N_total < 65536 else 4096
     grid_size = min((N_total + BLOCK - 1) // BLOCK, NUM_SIPS * 2)
 
@@ -209,6 +216,7 @@ def _launch_round(input, output, decimals):
             IS_FP32=IS_FP32,
             IS_FP16=IS_FP16,
             IS_BF16=IS_BF16,
+            IS_FP8=IS_FP8,
             BLOCK=BLOCK,
             num_warps=4,
         )
@@ -295,15 +303,36 @@ def round_func(input, decimals=0):
 
 
 @triton.jit
-def round_backward_kernel(grad_input, n_elements, BLOCK_SIZE: tl.constexpr):
-    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
-    tl.store(grad_input + offsets, 0.0, mask=mask)
+def round_backward_kernel(
+    grad_input,
+    n_elements,
+    BLOCK: tl.constexpr,
+    EVEN: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_pids = tl.num_programs(0)
+    offsets = tl.arange(0, BLOCK)
+    num_blocks = (n_elements + BLOCK - 1) // BLOCK
+    for block_id in tl.range(pid, num_blocks, num_pids):
+        off = block_id * BLOCK + offsets
+        if EVEN:
+            tl.store(grad_input + off, 0.0)
+        else:
+            mask = off < n_elements
+            tl.store(grad_input + off, 0.0, mask=mask)
+
+
+def _choose_backward_params(n_elements):
+    if n_elements <= 4096:
+        return 1024, 4
+    if n_elements <= 65536:
+        return 8192, 4
+    return 32768, 2
 
 
 def round_backward(grad):
     """Return the zero derivative of round with one Triton launch."""
-    logger.debug("GEMS_ENFLAME ROUND_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 ROUND_BACKWARD")
     grad_input = torch.empty(
         grad.shape,
         dtype=grad.dtype,
@@ -313,12 +342,15 @@ def round_backward(grad):
     if n_elements == 0:
         return grad_input
 
-    block_size = 1024
+    block, num_warps = _choose_backward_params(n_elements)
+    grid_size = min(triton.cdiv(n_elements, block), NUM_SIPS)
     with torch_device_fn.device(grad.device):
-        round_backward_kernel[(triton.cdiv(n_elements, block_size),)](
+        round_backward_kernel[(grid_size,)](
             grad_input,
             n_elements,
-            BLOCK_SIZE=block_size,
+            BLOCK=block,
+            EVEN=n_elements % block == 0,
+            num_warps=num_warps,
         )
     return grad_input
 
@@ -341,7 +373,7 @@ def round(input, decimals=0):
 
 
 def round_out(input, *, decimals=0, out=None):
-    logger.debug("GEMS_ENFLAME ROUND_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 ROUND_OUT")
     if out is None:
         return round_func(input, decimals=decimals)
     if not isinstance(input, torch.Tensor):

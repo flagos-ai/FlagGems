@@ -75,7 +75,7 @@ def _nnz(self: torch.Tensor) -> int:
       'CUDA' backend"). Mirror that contract here instead of guessing a
       formula.
     """
-    logger.debug("GEMS_ENFLAME _NNZ")
+    logger.debug("GEMS_ENFLAME_GCU400 _NNZ")
     if self.layout == torch.sparse_coo:
         # Native COO TensorImpl::nnz is values_.size(0); _values() (unlike
         # values()) is available on uncoalesced tensors.

@@ -118,15 +118,7 @@ def _rad2deg_forward(A):
     return out
 
 
-# GCU launcher rejects grid.x above 65535; the generic backward launches one
-# program per 1024-element tile, so numel above 65535*1024 needs a strided loop.
-_MAX_GRID_X = 65535
 _BACKWARD_SCALE = 180.0 / math.pi
-_BACKWARD_BLOCK_SIZE = 1024
-_BACKWARD_NUM_WARPS = 4
-_BACKWARD_SMALL_BLOCK_SIZE = 256
-_BACKWARD_SMALL_NUM_WARPS = 1
-_BACKWARD_SMALL_INPUT = 8192
 
 
 @libentry()
@@ -141,33 +133,57 @@ def rad2deg_backward_kernel(
     CONTIGUOUS: tl.constexpr,
     IS_FP64: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    EVEN: tl.constexpr,
 ):
     pid = tl.program_id(0)
     num_pids = tl.num_programs(0)
-    num_blocks = (n_elements + BLOCK_SIZE - 1) // BLOCK_SIZE
-    for block_id in tl.range(pid, num_blocks, num_pids):
-        offsets = block_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-        mask = offsets < n_elements
-        if CONTIGUOUS:
-            input_offsets = offsets
-        else:
-            remaining = offsets
-            input_offsets = tl.zeros((BLOCK_SIZE,), dtype=tl.int64)
-            for dim in tl.static_range(len(SHAPE) - 1, -1, -1):
-                input_offsets += (remaining % SHAPE.value[dim]) * STRIDES.value[dim]
-                remaining //= SHAPE.value[dim]
+    if EVEN:
+        num_blocks = n_elements // BLOCK_SIZE
+        for block_id in tl.range(pid, num_blocks, num_pids):
+            offsets = block_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            grad = tl.load(grad_output_ptr + offsets)
+            if IS_FP64:
+                grad_input = grad.to(tl.float64) * SCALE
+            else:
+                grad_input = grad.to(tl.float32) * SCALE
+            tl.store(grad_input_ptr + offsets, grad_input)
+    else:
+        num_blocks = (n_elements + BLOCK_SIZE - 1) // BLOCK_SIZE
+        for block_id in tl.range(pid, num_blocks, num_pids):
+            offsets = block_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            mask = offsets < n_elements
+            if CONTIGUOUS:
+                input_offsets = offsets
+            else:
+                remaining = offsets
+                input_offsets = tl.zeros((BLOCK_SIZE,), dtype=tl.int64)
+                for dim in tl.static_range(len(SHAPE) - 1, -1, -1):
+                    input_offsets += (remaining % SHAPE.value[dim]) * STRIDES.value[dim]
+                    remaining //= SHAPE.value[dim]
 
-        grad = tl.load(grad_output_ptr + input_offsets, mask=mask, other=0.0)
-        if IS_FP64:
-            grad_input = grad.to(tl.float64) * SCALE
-        else:
-            grad_input = grad.to(tl.float32) * SCALE
-        tl.store(grad_input_ptr + offsets, grad_input, mask=mask)
+            grad = tl.load(grad_output_ptr + input_offsets, mask=mask, other=0.0)
+            if IS_FP64:
+                grad_input = grad.to(tl.float64) * SCALE
+            else:
+                grad_input = grad.to(tl.float32) * SCALE
+            tl.store(grad_input_ptr + offsets, grad_input, mask=mask)
+
+
+def _choose_backward_block(n_total, itemsize):
+    if n_total <= 8192:
+        return max(256, min(4096, triton.next_power_of_2(n_total)))
+    if n_total <= 65536:
+        return 8192
+    if n_total <= 524288:
+        return 32768
+    if itemsize <= 2 and n_total > (1 << 28):
+        return 131072
+    return 65536 if itemsize <= 2 else 32768
 
 
 def rad2deg_backward(grad_output: torch.Tensor, x: torch.Tensor = None):
     """Gradient of ``rad2deg``: ``grad_output * (180 / pi)``."""
-    logger.debug("GEMS_ENFLAME RAD2DEG_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 RAD2DEG_BACKWARD")
     grad_input = torch.empty(
         grad_output.shape, dtype=grad_output.dtype, device=grad_output.device
     )
@@ -175,13 +191,11 @@ def rad2deg_backward(grad_output: torch.Tensor, x: torch.Tensor = None):
     if n_elements == 0:
         return grad_input
 
-    if n_elements <= _BACKWARD_SMALL_INPUT:
-        block_size = _BACKWARD_SMALL_BLOCK_SIZE
-        num_warps = _BACKWARD_SMALL_NUM_WARPS
-    else:
-        block_size = _BACKWARD_BLOCK_SIZE
-        num_warps = _BACKWARD_NUM_WARPS
-    grid = (min(triton.cdiv(n_elements, block_size), _MAX_GRID_X),)
+    contiguous = grad_output.is_contiguous()
+    block_size = _choose_backward_block(n_elements, grad_output.element_size())
+    even = contiguous and (n_elements % block_size == 0)
+    num_warps = 2 if n_elements <= 8192 else 4
+    grid = (min(triton.cdiv(n_elements, block_size), NUM_SIPS * 2),)
     with torch_device_fn.device(grad_output.device):
         rad2deg_backward_kernel[grid](
             grad_output,
@@ -190,9 +204,10 @@ def rad2deg_backward(grad_output: torch.Tensor, x: torch.Tensor = None):
             _BACKWARD_SCALE,
             tuple(grad_output.shape),
             tuple(grad_output.stride()),
-            grad_output.is_contiguous(),
+            contiguous,
             grad_output.dtype == torch.float64,
             block_size,
+            even,
             num_warps=num_warps,
         )
     return grad_input

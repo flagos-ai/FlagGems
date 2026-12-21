@@ -669,7 +669,7 @@ def quantized_batch_norm_out(
     *,
     out=None,
 ):
-    logger.debug("GEMS_ENFLAME QUANTIZED_BATCH_NORM_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 QUANTIZED_BATCH_NORM_OUT")
 
     if out is None:
         raise TypeError(
@@ -905,11 +905,12 @@ def _quantized_safe_clone(self, *args, **kwargs):
 
 def _install_quantized_clone_shim():
     global _PRE_SHIM_TENSOR_CLONE
-    if getattr(torch.Tensor.clone, "_flaggems_gcu_qbn_clone_shim", False):
+    if getattr(torch, "_flaggems_gcu_qbn_clone_shim", False):
         return
     _PRE_SHIM_TENSOR_CLONE = torch.Tensor.clone
     _quantized_safe_clone._flaggems_gcu_qbn_clone_shim = True
     torch.Tensor.clone = _quantized_safe_clone
+    torch._flaggems_gcu_qbn_clone_shim = True
 
 
 _install_quantized_clone_shim()
@@ -947,7 +948,8 @@ def _install_qbn_dispatch_bridge():
         _QBN_BRIDGE_LIBRARY = library
     except Exception as err:  # noqa: BLE001
         logger.debug(
-            "GEMS_ENFLAME quantized_batch_norm dispatch bridge not installed: %s", err
+            "GEMS_ENFLAME_GCU400 quantized_batch_norm dispatch bridge not installed: %s",
+            err,
         )
 
 

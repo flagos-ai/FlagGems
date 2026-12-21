@@ -76,7 +76,8 @@ import torch
 import triton
 import triton.language as tl
 
-from ..utils.pointwise_dynamic import pointwise_dynamic
+from flag_gems.ops.gt import gt_func, gt_func_scalar
+from flag_gems.utils.scalar_utils import wrap_scalar_to_dtype
 
 logger = logging.getLogger(__name__)
 
@@ -106,18 +107,6 @@ def _launch_with_retry(launch, attempts=4, delay=1.0):
             if i == attempts - 1:
                 raise
             time.sleep(delay)
-
-
-@pointwise_dynamic(promotion_methods=[(0, 1, "ALWAYS_BOOL")])
-@triton.jit
-def gt_func(x, y):
-    return x.to(tl.float32) > y
-
-
-@pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "ALWAYS_BOOL")])
-@triton.jit
-def gt_func_scalar(x, y):
-    return x.to(tl.float32) > y
 
 
 @triton.jit
@@ -405,6 +394,8 @@ def _gt_scalar_launch(A, out, n, scalar, inplace=False):
 
 def gt(A, B):
     logger.debug("GEMS_ENFLAME_GCU400 GT")
+    if not isinstance(B, torch.Tensor):
+        return gt_scalar(A, B)
     if (
         A.dtype == B.dtype
         and A.dtype in _FLOAT_DTYPES
@@ -415,16 +406,25 @@ def gt(A, B):
         out = torch.empty_like(A, dtype=torch.bool)
         if _gt_cmp_run(A, B, out):
             return out
-    return gt_func(A, B)
+    out = torch.empty(
+        torch.broadcast_shapes(A.shape, B.shape),
+        dtype=torch.bool,
+        device=A.device,
+    )
+    gt_func(A, B, out0=out)
+    return out
 
 
 def gt_scalar(A, B):
-    logger.debug("GEMS_ENFLAME GT_SCALAR")
+    logger.debug("GEMS_ENFLAME_GCU400 GT_SCALAR")
+    B = wrap_scalar_to_dtype(B, A.dtype)
     if isinstance(B, (int, float)) and A.dtype in _FLOAT_DTYPES and A.is_contiguous():
         out = torch.empty_like(A, dtype=torch.bool)
         if _gt_scalar_launch(A, out, A.numel(), float(B)):
             return out
-    return gt_func_scalar(A, B)
+    out = torch.empty(A.shape, dtype=torch.bool, device=A.device)
+    gt_func_scalar(A, B, out0=out)
+    return out
 
 
 def _gt_check_inplace_leaf(A):
@@ -518,7 +518,7 @@ class _GtInplaceScalar(torch.autograd.Function):
 
 
 def gt_tensor_(A, B):
-    logger.debug("GEMS_ENFLAME GT_TENSOR_")
+    logger.debug("GEMS_ENFLAME_GCU400 GT_TENSOR_")
     if A.device != B.device:
         B = B.to(A.device)
     grad_enabled = torch.is_grad_enabled()
@@ -532,7 +532,8 @@ def gt_tensor_(A, B):
 
 
 def gt_scalar_(A, B):
-    logger.debug("GEMS_ENFLAME GT_SCALAR_ ")
+    logger.debug("GEMS_ENFLAME_GCU400 GT_SCALAR_ ")
+    B = wrap_scalar_to_dtype(B, A.dtype)
     grad_enabled = torch.is_grad_enabled()
     if grad_enabled:
         _gt_check_inplace_leaf(A)

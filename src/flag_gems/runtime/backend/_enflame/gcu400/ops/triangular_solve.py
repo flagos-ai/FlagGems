@@ -137,7 +137,7 @@ def _triangular_solve(
     solver_coeff=False,
     copy_fn=_copy_matrix,
 ):
-    logger.debug("GEMS_ENFLAME TRIANGULAR_SOLVE_IMPL")
+    logger.debug("GEMS_ENFLAME_GCU400 TRIANGULAR_SOLVE_IMPL")
     global _warned
     if B.ndim < 2 or A.ndim < 2:
         raise RuntimeError("triangular_solve: A and B must have at least 2 dimensions")
@@ -1820,8 +1820,68 @@ def _solve_dense(A, B, *, upper, unitriangular, out=None, coefficient, original)
     return result
 
 
+class TriangularSolveFunction(torch.autograd.Function):
+    """Autograd node for the legacy ``triangular_solve`` operator.
+
+    ``aten::triangular_solve`` is CompositeExplicitAutograd, so the composite
+    decomposition supplies the derivative. Registering a device-key
+    implementation replaces that decomposition, so without this wrapper the
+    device result carries no derivative at all.
+    """
+
+    @staticmethod
+    def forward(ctx, B, A, upper, transpose, unitriangular):
+        solution, coefficient = _triangular_solve(
+            B,
+            A,
+            upper,
+            transpose,
+            unitriangular,
+            _solve_dense,
+            solver_out=True,
+            solver_coeff=True,
+        )
+        ctx.save_for_backward(A, solution)
+        ctx.B_shape = B.shape
+        ctx.upper = upper
+        ctx.transpose = transpose
+        ctx.unitriangular = unitriangular
+        return solution, coefficient
+
+    @staticmethod
+    def backward(ctx, grad_solution, grad_coefficient):
+        A, solution = ctx.saved_tensors
+        from flag_gems.ops.triangular_solve_backward import triangular_solve_backward
+
+        if grad_solution is None:
+            grad_solution = torch.zeros_like(solution)
+        if grad_coefficient is None:
+            grad_coefficient = torch.zeros_like(A)
+
+        grad_b, grad_a = triangular_solve_backward(
+            grad_solution,
+            grad_coefficient,
+            A.new_empty(ctx.B_shape),
+            A,
+            solution,
+            ctx.upper,
+            ctx.transpose,
+            ctx.unitriangular,
+        )
+        needs = ctx.needs_input_grad
+        return (
+            grad_b if needs[0] else None,
+            grad_a if needs[1] else None,
+            None,
+            None,
+            None,
+        )
+
+
 def triangular_solve(B, A, upper=True, transpose=False, unitriangular=False):
     logger.debug("GEMS_ENFLAME_GCU400 TRIANGULAR_SOLVE")
+    if torch.is_grad_enabled() and (B.requires_grad or A.requires_grad):
+        return TriangularSolveFunction.apply(B, A, upper, transpose, unitriangular)
     return _triangular_solve(
         B,
         A,
@@ -1837,7 +1897,7 @@ def triangular_solve(B, A, upper=True, transpose=False, unitriangular=False):
 def triangular_solve_out(
     B, A, upper=True, transpose=False, unitriangular=False, *, X, M
 ):
-    logger.debug("GEMS_ENFLAME TRIANGULAR_SOLVE_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 TRIANGULAR_SOLVE_OUT")
     return _triangular_solve(
         B,
         A,
