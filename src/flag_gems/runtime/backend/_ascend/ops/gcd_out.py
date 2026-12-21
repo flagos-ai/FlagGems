@@ -286,7 +286,8 @@ def _gcd_i64_compute(av, bv, valid_mask):
         v32 = tl.minimum(v32, r_c)
         u32 = u_next
 
-    uf = u32.to(tl.float32)
+    done32 = v32 == 0
+    uf = tl.where(done32, 0, u32).to(tl.float32)
     vf = v32.to(tl.float32)
     while tl.sum((vf > 0.0).to(tl.int32), axis=0) > 0:
         nz = vf > 0.0
@@ -296,7 +297,8 @@ def _gcd_i64_compute(av, bv, valid_mask):
         uf = tl.where(nz, vf, uf)
         vf = tl.where(nz, r, 0.0)
 
-    res = tl.where(done64, u64, uf.to(tl.int64))
+    res32 = tl.where(done32, u32, uf.to(tl.int32))
+    res = tl.where(done64, u64, res32.to(tl.int64))
     if tl.sum(spec.to(tl.int32), axis=0) > 0:
         both_or_zero = (min_a & (min_b | (bv == 0))) | (min_b & (av == 0))
         other_abs = tl.where(min_a, tl.abs(bv), tl.abs(av))
