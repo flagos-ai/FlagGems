@@ -16,9 +16,10 @@ import logging
 import math
 import os
 
-import flag_gems
 import torch
 import triton
+
+import flag_gems
 from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.exp2_fp32 import exp2_corrections

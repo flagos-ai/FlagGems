@@ -20,6 +20,7 @@ os.environ.setdefault("TRITON_MOVE_LOAD_TOFRONT_DOT", "0")
 
 import triton  # noqa: E402
 import triton.language as tl  # noqa: E402
+
 from flag_gems import runtime  # noqa: E402
 from flag_gems.utils import libentry, tl_extra_shim  # noqa: E402
 from flag_gems.utils.exp2_fp32 import sm90_exp2  # noqa: E402
