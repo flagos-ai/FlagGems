@@ -57,7 +57,11 @@ def normal_distribution(shape, device, *, generator=None, out=None):
         out = torch.empty(shape, device=device, dtype=torch.float32)
     N = volume(shape)
     cluster_num = 12
-    BLOCK_SIZE = min(triton.next_power_of_2(triton.cdiv(N, cluster_num * UNROLL)), 1024)
+    # BLOCK below 64 makes the 4-store philox kernel non-deterministic on XPU
+    # (repeated draws with the same seed/offset diverge), so keep at least 64.
+    BLOCK_SIZE = max(
+        64, min(triton.next_power_of_2(triton.cdiv(N, cluster_num * UNROLL)), 1024)
+    )
     grid_fn = triton.cdiv(N, BLOCK_SIZE * UNROLL)
 
     increment = triton.cdiv(N, UNROLL)
@@ -73,7 +77,7 @@ def normal_tensor_tensor(mean, std, *, generator=None):
     logger.debug("GEMS_KUNLUNXIN NORMAL_TENSOR_TENSOR")
     shape = broadcast_shapes([mean.shape, std.shape])
     device = mean.device
-    out = normal_distribution(shape, device)
+    out = normal_distribution(shape, device, generator=generator)
     return transform_func_tensor_tensor(out, std, mean)
 
 
@@ -81,7 +85,7 @@ def normal_tensor_float(mean, std, *, generator=None):
     logger.debug("GEMS_KUNLUNXIN NORMAL_TENSOR_FLOAT")
     shape = mean.shape
     device = mean.device
-    out = normal_distribution(shape, device)
+    out = normal_distribution(shape, device, generator=generator)
     return transform_func_tensor_float(out, std, mean)
 
 
@@ -89,7 +93,7 @@ def normal_float_tensor(mean, std, *, generator=None):
     logger.debug("GEMS_KUNLUNXIN NORMAL_FLOAT_TENSOR")
     shape = std.shape
     device = std.device
-    out = normal_distribution(shape, device)
+    out = normal_distribution(shape, device, generator=generator)
     return transform_func_float_tensor(out, std, mean)
 
 
@@ -99,7 +103,9 @@ def normal_(self, mean=0, std=1, *, generator=None):
     device = self.device
     N = volume(shape)
     cluster_num = 12
-    BLOCK_SIZE = min(triton.next_power_of_2(triton.cdiv(N, cluster_num * UNROLL)), 1024)
+    BLOCK_SIZE = max(
+        64, min(triton.next_power_of_2(triton.cdiv(N, cluster_num * UNROLL)), 1024)
+    )
     grid_fn = triton.cdiv(N, BLOCK_SIZE * UNROLL)
     FULL = N % (BLOCK_SIZE * UNROLL) == 0
     increment = triton.cdiv(N, UNROLL)
