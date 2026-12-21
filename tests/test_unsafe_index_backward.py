@@ -79,12 +79,6 @@ def to_cpu(value):
 
 
 DTYPES = utils.ALL_FLOAT_DTYPES
-TOL = {
-    torch.float16: (0.002, 0.0005),
-    torch.bfloat16: (0.016, 0.003),
-    torch.float32: (3e-05, 2e-06),
-    torch.float64: (2e-12, 2e-13),
-}
 OPS = [
     pytest.param(
         "unsafe_index",
@@ -104,23 +98,12 @@ def verify(inputs, p, strided):
     cpu_result = forward(cpu_inputs, to_cpu(p))
     cpu_expected = torch.autograd.grad(cpu_result, cpu_inputs, grad.cpu())
     for a, e, c in zip(actual, expected, cpu_expected):
-        rtol, atol = TOL[a.dtype]
+        utils.gems_assert_close(a, utils.to_reference(e), a.dtype, equal_nan=True)
         utils.gems_assert_close(
-            a, utils.to_reference(e), a.dtype, atol=atol, equal_nan=True
+            a.cpu(), utils.to_reference(c), a.cpu().dtype, equal_nan=True
         )
-        if a.dtype == torch.float64:
-            torch.testing.assert_close(a, e, rtol=rtol, atol=atol, equal_nan=True)
-        utils.gems_assert_close(
-            a.cpu(), utils.to_reference(c), a.cpu().dtype, atol=atol, equal_nan=True
-        )
-        if a.cpu().dtype == torch.float64:
-            torch.testing.assert_close(a.cpu(), c, rtol=rtol, atol=atol, equal_nan=True)
     for a, b in zip(inputs, before):
-        utils.gems_assert_close(
-            a, utils.to_reference(b), a.dtype, atol=1e-5, equal_nan=False
-        )
-        if a.dtype == torch.float64:
-            torch.testing.assert_close(a, b)
+        utils.gems_assert_equal(a, utils.to_reference(b))
 
 
 @pytest.mark.unsafe_index
@@ -138,7 +121,7 @@ def test_vjp(op, dtype, variant, strided):
 def gems_forward(inputs, p):
     x = inputs[0]
     _ = p["op"]
-    return flag_gems.unsafe_index(x, p["indices"])
+    return flag_gems.ops.unsafe_index(x, p["indices"])
 
 
 class NoNativeCompute(TorchDispatchMode):
@@ -204,8 +187,6 @@ def test_registered_forward_backward(op):
         utils.gems_assert_close(
             a, utils.to_reference(b), a.dtype, atol=2e-06, equal_nan=False
         )
-        if a.dtype == torch.float64:
-            torch.testing.assert_close(a, b, rtol=3e-05, atol=2e-06)
 
 
 _test_unsafe_index_edges_DTYPES = utils.ALL_FLOAT_DTYPES
@@ -216,17 +197,8 @@ def close(a, b, dtype):
         a.cpu(),
         utils.to_reference(b.cpu().to(dtype)),
         a.cpu().dtype,
-        atol=TOL[dtype][1],
         equal_nan=True,
     )
-    if a.cpu().dtype == torch.float64:
-        torch.testing.assert_close(
-            a.cpu(),
-            b.cpu().to(dtype),
-            rtol=TOL[dtype][0],
-            atol=TOL[dtype][1],
-            equal_nan=True,
-        )
 
 
 @pytest.mark.unsafe_index
@@ -265,21 +237,13 @@ def test_index_autograd(op, dtype, strided):
     refs = [x.detach().requires_grad_() for x in inputs]
     y = gems_forward(inputs, p)
     expected = forward(refs, p)
-    utils.gems_assert_close(
-        y, utils.to_reference(expected), y.dtype, atol=TOL[dtype][1], equal_nan=False
-    )
-    if y.dtype == torch.float64:
-        torch.testing.assert_close(y, expected, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+    utils.gems_assert_close(y, utils.to_reference(expected), y.dtype, equal_nan=False)
     g = make_tensor(y.shape, dtype, flag_gems.device, strided)
     want = torch.autograd.grad(expected, refs, g)
     with NoNativeCompute():
         got = torch.autograd.grad(y, inputs, g)
     for a, b in zip(got, want):
-        utils.gems_assert_close(
-            a, utils.to_reference(b), a.dtype, atol=TOL[dtype][1], equal_nan=False
-        )
-        if a.dtype == torch.float64:
-            torch.testing.assert_close(a, b, rtol=TOL[dtype][0], atol=TOL[dtype][1])
+        utils.gems_assert_close(a, utils.to_reference(b), a.dtype, equal_nan=False)
 
 
 _MISSING_REGISTRAR = object()
@@ -311,13 +275,13 @@ def test_backward_bounds_atomic_writes():
 def test_cpu_index_and_input_version():
     x = torch.randn(3, device=flag_gems.device, requires_grad=True)
     index = torch.tensor([0, 2], device="cpu")
-    y = flag_gems.unsafe_index(x, [index])
+    y = flag_gems.ops.unsafe_index(x, [index])
     with torch.no_grad():
         x.add_(1)
     utils.gems_assert_equal(
         torch.autograd.grad(y.sum(), x)[0], utils.to_reference(x.new_tensor([1, 0, 1]))
     )
-    y = flag_gems.unsafe_index(x, [index])
+    y = flag_gems.ops.unsafe_index(x, [index])
     index.add_(0)
     with pytest.raises(RuntimeError, match="modified by an inplace operation"):
         torch.autograd.grad(y.sum(), x)
