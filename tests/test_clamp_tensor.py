@@ -38,17 +38,19 @@ def test_clamp_tensor(shape, isnone, dtype):
     ref_maxi = utils.to_reference(maxi)
     ref_mini = utils.to_reference(mini)
 
+    cpu_oracle = False
     if (
         flag_gems.vendor_name == "mthreads"
         and not utils.TO_CPU
-        and inp.ndim == 0
         and isnone is None
+        and (inp.ndim == 0 or (inp.shape == (1,) and dtype == torch.float16))
     ):
-        # Native MUSA can choose the lower bound when min > max for 0-D
-        # tensor bounds. CPU ATen returns the upper bound in that case.
+        # Native MUSA can choose the lower bound for reversed 0-D and
+        # FP16 singleton vector bounds. CPU ATen returns the upper bound.
         mini_cpu, maxi_cpu = ref_mini.cpu(), ref_maxi.cpu()
         if mini_cpu.item() > maxi_cpu.item():
             ref_inp, ref_mini, ref_maxi = ref_inp.cpu(), mini_cpu, maxi_cpu
+            cpu_oracle = True
 
     ref_out = torch.clamp(ref_inp, min=ref_mini, max=ref_maxi)
     res_out = flag_gems.clamp_tensor(inp, mini=mini, maxi=maxi)
@@ -60,6 +62,7 @@ def test_clamp_tensor(shape, isnone, dtype):
             and not utils.TO_CPU
             and inp.shape == (1,)
             and isnone is None
+            and not cpu_oracle
         ):
             # Keep the native comparison; distinguish its result from the
             # independent CPU oracle only when this tiny synthetic case fails.
@@ -72,6 +75,21 @@ def test_clamp_tensor(shape, isnone, dtype):
                 f"cpu={cpu_out.item()!r}"
             )
         raise
+
+
+@pytest.mark.clamp_tensor
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "mthreads", reason="MUSA singleton Tensor bounds"
+)
+def test_musa_fp16_singleton_reversed_bounds_matches_cpu():
+    dtype = torch.float16
+    ref_x = torch.tensor([0.82373046875], dtype=dtype)
+    ref_min = torch.tensor([0.0609130859375], dtype=dtype)
+    ref_max = torch.tensor([-0.37841796875], dtype=dtype)
+    expected = torch.clamp(ref_x, min=ref_min, max=ref_max)
+    x, mini, maxi = (t.to(flag_gems.device) for t in (ref_x, ref_min, ref_max))
+    actual = flag_gems.clamp_tensor(x, mini=mini, maxi=maxi)
+    utils.gems_assert_equal(actual.cpu(), expected)
 
 
 @pytest.mark.clamp_tensor_
