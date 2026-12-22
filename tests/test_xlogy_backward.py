@@ -165,6 +165,32 @@ def test_xlogy_backward_mixed_dtype(self_dtype, other_dtype):
 
 
 @pytest.mark.xlogy_backward
+@pytest.mark.skipif(
+    not utils.fp64_is_supported, reason="FP64 is not supported on this backend"
+)
+@pytest.mark.parametrize(
+    "self_values, self_dtype, other_values, other_dtype",
+    [
+        # Narrowing other to fp32 would incorrectly trigger the zero mask.
+        ([0.0], torch.float32, [1e-50], torch.float64),
+        # Narrowing self before reducing grad_other would lose the unit residual.
+        ([2**40 + 1, -(2**40)], torch.float64, [1.0], torch.float32),
+    ],
+)
+def test_xlogy_backward_mixed_precision(
+    self_values, self_dtype, other_values, other_dtype
+):
+    self_t = torch.tensor(self_values, dtype=self_dtype, device=flag_gems.device)
+    other = torch.tensor(other_values, dtype=other_dtype, device=flag_gems.device)
+    grad = torch.ones_like(self_t, dtype=torch.float64)
+
+    ref_sg, ref_og = _native_xlogy(self_t, other, grad, upcast=False)
+    res_sg, res_og = flag_gems.xlogy_backward(grad, self_t, other)
+    utils.gems_assert_close(res_sg, ref_sg, self_dtype)
+    utils.gems_assert_close(res_og, ref_og, other_dtype)
+
+
+@pytest.mark.xlogy_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_xlogy_backward_zero_self_and_grad(dtype):
     """Mask nonpositive other at zero self and preserve NaN even at zero grad."""

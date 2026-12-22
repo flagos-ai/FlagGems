@@ -216,9 +216,9 @@ def _operand_grad(grad_output, self_t, other, oshape, grad_self):
 
     tile = min(triton.next_power_of_2(fsize), _MAX_LEN)
     lanes = max(min(_MAX_BLOCK // tile, triton.next_power_of_2(n_out)), 1)
-    # fp64 inputs need a fp64 accumulator; everything else is fp32, which is
-    # what ATen's opmath uses and what the kernel already computes in.
-    acc64 = dtype is torch.float64
+    # Both partials use the widest input precision (at least fp32) through
+    # reduction. Only the final store casts to the individual operand dtype.
+    acc64 = torch.float64 in (grad_output.dtype, self_t.dtype, other.dtype)
 
     grid = (triton.cdiv(n_out, lanes),)
     with torch_device_fn.device(grad_output.device):
