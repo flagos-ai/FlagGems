@@ -20,13 +20,16 @@ from typing import Any, Callable, Mapping, Tuple
 
 import torch
 import triton
+import triton.language as tl
 
 from flag_gems.ops._unsafe_masked_index_put_accumulate import reduce_values
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
 from flag_gems.utils.index_autograd import _overwrite_rows, index_autograd
 from flag_gems.utils.indexing import indexed
 from flag_gems.utils.kernel_utils import PreparedLaunch as Launch
+from flag_gems.utils.kernel_utils import copy_tensor
 
 
 def _device_indices(inp, indices):
@@ -44,8 +47,42 @@ def unsafe_index_put_backward(grad_output, self, indices, values, accumulate=Fal
     return _index_put_grads(grad_output, self, indices, values.shape, accumulate)
 
 
+@triton.jit
+def _single_index_grad(G, INDEX, DX, DV, SIZE, STRIDE, ACCUMULATE: tl.constexpr):
+    # A scalar address avoids broadcasting one pointer to a masked vector
+    # when the upstream gradient is expanded (for example after sum()).
+    index = tl.load(INDEX).to(tl.int64)
+    index = tl.where(index < 0, index + SIZE, index)
+    tl.store(DV, tl.load(G + index * STRIDE))
+    if not ACCUMULATE:
+        tl.store(DX + index, 0)
+
+
 def _index_put_grads(grad_output, self, indices, values_shape, accumulate):
     indices = _device_indices(self, indices)
+    if (
+        self.ndim == 1
+        and self.numel()
+        and len(indices) == 1
+        and indices[0] is not None
+        and indices[0].numel() == 1
+        and indices[0].dtype in (torch.int32, torch.int64)
+    ):
+        with torch_device_fn.device(grad_output.device):
+            dx = grad_output if accumulate else copy_tensor(grad_output)
+            dv = torch.empty(
+                indices[0].shape, device=grad_output.device, dtype=grad_output.dtype
+            )
+            _single_index_grad[(1,)](
+                grad_output,
+                indices[0],
+                dx,
+                dv,
+                self.numel(),
+                grad_output.stride(0),
+                accumulate,
+            )
+        return dx, reduce_values(dv, values_shape)
     dx = grad_output if accumulate else indexed(grad_output, self, indices, 2)
     dv = indexed(grad_output, self, indices, 0)
     return (dx, reduce_values(dv, values_shape))
