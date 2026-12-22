@@ -445,10 +445,16 @@ def test_complex_reduction_nonfinite_device_contract(name, values):
             expected = torch.complex(reduce(source.real), reduce(source.imag)).to(
                 x.dtype
             )
-        elif flag_gems.device == "musa" and (
-            "SetMUTensorDType Unsupported tensor dtype: ComplexFloat" in str(exc)
+        elif (
+            flag_gems.device == "musa"
+            and "SetMUTensorDType Unsupported tensor dtype: ComplexFloat" in str(exc)
+        ) or (
+            flag_gems.vendor_name == "kunlunxin"
+            and name == "prod"
+            and "[NOT IMPLEMENTED]: error code= 4" in str(exc)
+            and "aten_codegen/generated/CUDANativeFunctions.cpp:12355" in str(exc)
         ):
-            # MUSA's reference rejects complex64 here. These fixtures contain
+            # The native reference rejects complex64 here. These fixtures contain
             # one +inf and otherwise positive real units, with zero imaginary
             # inputs. Sum and mean preserve +inf + 0j; CUDA's complex product
             # has an imaginary NaN from inf * 0, in either input order.
