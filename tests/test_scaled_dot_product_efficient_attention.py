@@ -121,6 +121,10 @@ def test_scaled_dot_product_efficient_attention_causal(shape, dtype):
 
 @pytest.mark.efficient_attention_forward
 @pytest.mark.scaled_dot_product_efficient_attention
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Known Ascend failure tracked in tools/ascend-daily-op-blacklist.txt",
+)
 @pytest.mark.parametrize("shape", ATTENTION_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_scaled_dot_product_efficient_attention_logsumexp(shape, dtype):

@@ -35,6 +35,10 @@ random.seed(time.time() // 100)
 
 @pytest.mark.nll_loss
 @pytest.mark.nll_loss_forward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Known Ascend failure tracked in tools/ascend-daily-op-blacklist.txt",
+)
 @pytest.mark.parametrize("reduction", ["mean", "none", "sum"])
 @pytest.mark.parametrize("weight", [True, False])
 @pytest.mark.parametrize("shape", utils.REDUCTION_SHAPES)

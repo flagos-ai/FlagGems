@@ -42,8 +42,8 @@ CASES = [
     ((1, 16), None, -1, "ortho", torch.float64),
     ((2, 8, 8), 8, 1, None, torch.float64),
 ]
-if flag_gems.vendor_name == "iluvatar":
-    # ixFFT (corex) rejects Half transforms.
+if flag_gems.vendor_name in ("iluvatar", "ascend"):
+    # ixFFT (corex) and Ascend's aten::fft_rfft reject Half transforms.
     CASES = [case for case in CASES if case[4] != torch.float16]
 
 
@@ -59,6 +59,10 @@ def test_fft_rfft(case):
     ref_inp = utils.to_reference(inp)
     if utils.TO_CPU and dtype == torch.float16:
         ref_inp = ref_inp.float()
+    if flag_gems.vendor_name == "ascend":
+        # Ascend aclnnIsClose does not implement complex64; compute the
+        # reference on CPU so the comparison stays on CPU.
+        ref_inp = ref_inp.cpu()
     # TODO(tracking): n==48 CPU-reference workaround for the XPU ATen defect;
     # drop once the device reference is fixed upstream.
     if IS_KUNLUNXIN and n == 48:
