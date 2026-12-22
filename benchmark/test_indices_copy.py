@@ -166,6 +166,15 @@ def test__indices_copy():
     bench.run()
 
 
+if flag_gems.vendor_name == "enflame":
+    from _pytest.mark.structures import Mark
+
+    # tools/run_tests.py resolves the leading-underscore operator id to this marker name.
+    test__indices_copy.pytestmark = [
+        Mark("_indices_copy", (), {}, _ispytest=True),
+    ] + list(getattr(test__indices_copy, "pytestmark", []))
+
+
 class UnderscoreIndicesCopyOutBenchmark(UnderscoreIndicesCopyBenchmark):
     """``.out`` variant: yields the sparse input plus an out buffer."""
 
@@ -184,3 +193,12 @@ def test__indices_copy_out():
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()
+
+
+if flag_gems.vendor_name == "enflame":
+    from _pytest.mark.structures import Mark as _Mark
+
+    # tools/run_tests.py resolves the leading-underscore operator id to this marker name.
+    test__indices_copy_out.pytestmark = [
+        _Mark("_indices_copy_out", (), {}, _ispytest=True),
+    ] + list(getattr(test__indices_copy_out, "pytestmark", []))

@@ -82,3 +82,8 @@ def test__make_dual():
     # which is what makes the FLOAT/INT/BOOL dtype sweep measurable at all.
     with torch.inference_mode(), dual_level():
         bench.run()
+
+
+if flag_gems.vendor_name == "enflame":
+    # run_tests.py selects this op by the stripped marker make_dual while results stay keyed by _make_dual.
+    test__make_dual.pytestmark.append(pytest.mark.make_dual.mark)

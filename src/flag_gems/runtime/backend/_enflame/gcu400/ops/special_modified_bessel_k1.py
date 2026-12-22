@@ -56,9 +56,10 @@ SMALL_TILE_LEVELS = ((8192, 512), (16384, 1024), (32768, 2048))
 
 @triton.jit
 def _k1_compute(x):
-    """Elementwise K1 for an fp32 vector; NaN for x <= 0."""
-    is_non_positive = x <= 0.0
-    x_safe = tl.where(is_non_positive, 0.1, x)
+    """Elementwise K1 for an fp32 vector; +inf at x == 0 and NaN for x < 0."""
+    is_negative = x < 0.0
+    is_zero = x == 0.0
+    x_safe = tl.where(x <= 0.0, 0.1, x)
 
     # ln(x/2) + gamma, via log2 so the backend can use its native log unit
     ln_term = (tl.math.log2(x_safe) - 1.0) * _LN2 + _GAMMA
@@ -101,9 +102,10 @@ def _k1_compute(x):
         tl.where(x_safe >= 1.5, asymp_result, blended),
     )
 
-    # x <= 0 -> NaN without a fp64 constant (IXRTC ERROR_UNSUPPORTED_CAST)
+    # x == 0 is a pole (+inf); x < 0 -> NaN without a fp64 constant
     zero = x - x
-    return tl.where(is_non_positive, zero / zero, result)
+    result = tl.where(is_zero, 1.0 / zero, result)
+    return tl.where(is_negative, zero / zero, result)
 
 
 @triton.jit
@@ -152,9 +154,11 @@ def special_modified_bessel_k1(A):
     logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_MODIFIED_BESSEL_K1")
     if A.dtype.is_floating_point:
         assert A.dtype in (
+            torch.float16,
+            torch.bfloat16,
             torch.float32,
             torch.float64,
-        ), "special_modified_bessel_k1 only supports float32 and float64"
+        ), "special_modified_bessel_k1 only supports float16, bfloat16, float32 and float64"
         out_dtype = A.dtype
     else:
         # ATen promotes integral inputs to the default float dtype (float32);

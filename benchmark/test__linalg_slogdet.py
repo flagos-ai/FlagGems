@@ -16,6 +16,7 @@ import pytest
 import torch
 from _pytest.mark.structures import Mark, MarkDecorator
 
+import flag_gems
 from flag_gems import _linalg_slogdet
 
 from . import base
@@ -35,8 +36,6 @@ try:
         MarkDecorator(Mark("_linalg_slogdet", (), {}, _ispytest=True), _ispytest=True),
     )
 except TypeError as mark_api_error:
-    import flag_gems
-
     if flag_gems.vendor_name == "enflame":
         pytest.skip(
             "enflame GCU: pytest rejects Mark(..., _ispytest=True) in this "
@@ -78,3 +77,10 @@ def test__linalg_slogdet():
     )
     bench.set_gems(_linalg_slogdet)
     bench.run()
+
+
+if flag_gems.vendor_name == "enflame":
+    # op_marker() filters underscore_linalg_slogdet; keep _linalg_slogdet first for conftest result keying.
+    test__linalg_slogdet.pytestmark = list(
+        getattr(test__linalg_slogdet, "pytestmark", [])
+    ) + [pytest.mark.underscore_linalg_slogdet.mark]

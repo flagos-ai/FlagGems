@@ -119,3 +119,10 @@ def test_native_batch_norm_legit_no_training_backward():
     )
     bench.set_gems(_infer_bn_output_gems)
     bench.run()
+
+
+if flag_gems.vendor_name == "enflame":
+    # run_tests.py selects by op-id marker.
+    test_native_batch_norm_legit_no_training_backward.pytestmark = [
+        pytest.mark.native_batch_norm_legit_no_training_backward.mark
+    ]

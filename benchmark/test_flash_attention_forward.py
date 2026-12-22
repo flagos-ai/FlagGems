@@ -343,10 +343,6 @@ def _flash_attention_forward_input_fn(config, dtype, device):
         )
 
 
-@pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
-    reason="aten and cpu dosenot support",
-)
 @pytest.mark.underscore_flash_attention_forward
 def test__flash_attention_forward():
     bench = FlashAttentionForwardBenchmark(
@@ -357,6 +353,15 @@ def test__flash_attention_forward():
         dtypes=[torch.float16, torch.bfloat16],
     )
     bench.run()
+
+
+if flag_gems.vendor_name == "enflame":
+    from _pytest.mark.structures import Mark
+
+    # tools/run_tests.py resolves the leading-underscore operator id to this marker name.
+    test__flash_attention_forward.pytestmark = [
+        Mark("_flash_attention_forward", (), {}, _ispytest=True),
+    ] + list(getattr(test__flash_attention_forward, "pytestmark", []))
 
 
 @pytest.mark.skipif(

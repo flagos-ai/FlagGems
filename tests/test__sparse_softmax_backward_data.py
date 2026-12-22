@@ -637,6 +637,10 @@ def test_sparse_softmax_backward_small_coalesce_boundaries(dtype, nnz):
     values = (torch.arange(nnz, dtype=dtype, device=device) % 8) / 8
     src = torch.sparse_coo_tensor(indices, values, (256, 256), device=device)
     impl = importlib.import_module("flag_gems.ops._sparse_softmax_backward_data")
+    if flag_gems.vendor_name == "enflame":
+        impl = importlib.import_module(
+            "flag_gems.runtime.backend._enflame.gcu400.ops._sparse_softmax_backward_data"
+        )
     result_i, result_v, result_n = impl._ssbd_coalesce(src)
     ref = src.coalesce()
     assert result_n == ref._nnz()

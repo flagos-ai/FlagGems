@@ -137,3 +137,12 @@ def test_stack_backward():
         is_backward=True,
     )
     bench.run()
+
+
+if flag_gems.vendor_name == "enflame":
+    from _pytest.mark.structures import Mark
+
+    # run_tests.py keys benchmark results by the op_name entry and the first operator mark.
+    test__stack.pytestmark = [Mark("_stack", (), {}, _ispytest=True)] + list(
+        getattr(test__stack, "pytestmark", [])
+    )

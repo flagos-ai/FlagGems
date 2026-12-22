@@ -17,7 +17,9 @@ import logging
 import torch
 import triton
 import triton.language as tl
+from torch.autograd.function import once_differentiable
 
+from flag_gems.ops.tan import tan_backward_func
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, tl_extra_shim
 
@@ -56,6 +58,8 @@ def _choose_block(N):
 
 def _launch(inp, out):
     N = inp.numel()
+    if N == 0:
+        return out
     BLOCK = _choose_block(N)
     grid_size = min(triton.cdiv(N, BLOCK), NUM_SIPS * 2)
     with torch_device_fn.device(inp.device):
@@ -68,18 +72,41 @@ def _launch(inp, out):
         )
 
 
-def tan(A):
-    logger.debug("GEMS_ENFLAME_GCU400 TAN")
+def _tan_forward(A):
     inp = A if A.is_contiguous() else A.contiguous()
     out = torch.empty_like(inp)
     _launch(inp, out)
     return out
 
 
+class _Tan(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, A):
+        out = _tan_forward(A)
+        ctx.save_for_backward(out)
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output):
+        (out,) = ctx.saved_tensors
+        grad_A = None
+        if ctx.needs_input_grad[0]:
+            grad_A = tan_backward_func(out, grad_output)
+        return (grad_A,)
+
+
+def tan(A):
+    logger.debug("GEMS_ENFLAME_GCU400 TAN")
+    if torch.is_grad_enabled() and A.requires_grad:
+        return _Tan.apply(A)
+    return _tan_forward(A)
+
+
 def tan_(A):
     logger.debug("GEMS_ENFLAME_GCU400 TAN_")
     if not A.is_contiguous():
-        A.copy_(tan(A))
+        A.copy_(_tan_forward(A))
         return A
     _launch(A, A)
     return A

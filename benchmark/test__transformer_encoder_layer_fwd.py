@@ -47,6 +47,10 @@ except TypeError as mark_api_error:
         )
     raise
 
+if base.vendor_name == "enflame":
+    # tools/run_tests.py strips the leading underscore from op markers.
+    pytestmark = [pytest.mark.transformer_encoder_layer_fwd]
+
 
 def input_fn(shape, dtype, device):
     """Generate inputs for transformer encoder layer benchmark.

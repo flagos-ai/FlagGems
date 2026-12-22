@@ -31,6 +31,16 @@ class SlowConvTranspose3DBackwardBenchmark(base.GenericBenchmark):
         self.shapes = CASES
         self.shape_desc = "input_shape, weight_shape, kernel, stride, padding, dilation"
 
+    def _measure_input(self, input, case_id=None, dtype=None):
+        if flag_gems.vendor_name == "enflame":
+            base.Config.skip_native = True
+            base.Config.native_baseline_skip_reason = (
+                "enflame topsaten has no transposed conv backward kernel "
+                "(TOPSATEN_STATUS_NOT_SUPPORT); the native autograd baseline "
+                "aborts (SIGABRT) and cannot be timed"
+            )
+        return super()._measure_input(input, case_id=case_id, dtype=dtype)
+
 
 @pytest.mark.slow_conv_transpose3d_backward
 def test_slow_conv_transpose3d_backward():
