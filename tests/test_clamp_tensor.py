@@ -132,11 +132,11 @@ def test_clamp_tensor_(shape, isnone, dtype):
         and isnone is None
     ):
         cpu_oracle = False
-        if dtype == torch.float32 or (shape == () and dtype == torch.float16):
+        if dtype == torch.float32 or shape == ():
             mini_cpu, maxi_cpu = ref_mini.cpu(), ref_maxi.cpu()
             if mini_cpu.item() > maxi_cpu.item():
-                # Native MUSA in-place clamp reverses these bounds for FP16
-                # rank-0 and both tested one-element FP32 shapes.
+                # Native MUSA in-place clamp reverses these bounds for rank-0
+                # floats and the tested one-element rank-1 FP32 shape.
                 # Keep the native oracle for all other in-place cases.
                 ref_inp, ref_mini, ref_maxi = ref_inp.cpu(), mini_cpu, maxi_cpu
                 cpu_oracle = True
@@ -169,6 +169,7 @@ def test_clamp_tensor_(shape, isnone, dtype):
     "shape, dtype, value, lower, upper",
     [
         ((), torch.float16, -1.0263671875, 0.6572265625, -1.1787109375),
+        ((), torch.bfloat16, -1.234375, 1.0625, -1.6484375),
         ((), torch.float32, -0.795630931854248, 1.163486361503601, 0.7642370462417603),
         (
             (1,),
