@@ -146,22 +146,11 @@ def _view(inp, layout):
 #     memory on this backend, so the device kernel cannot be exercised at all.
 _ENFLAME_UNMEASURABLE_LAYOUTS = frozenset({"strided_last", "expanded", "transposed"})
 
-# kunlunxin cannot build a channels_last view of a quantized tensor on the
-# device (memory-format copy unimplemented, as_strided_view_update.cpp:56), so
-# the case cannot be measured there at all.
-_KUNLUNXIN_UNMEASURABLE_LAYOUTS = frozenset({"channels_last"})
-
 
 def _measurable_layouts(layouts):
     if flag_gems.vendor_name == "enflame":
         return [
             layout for layout in layouts if layout not in _ENFLAME_UNMEASURABLE_LAYOUTS
-        ]
-    if flag_gems.vendor_name == "kunlunxin":
-        return [
-            layout
-            for layout in layouts
-            if layout not in _KUNLUNXIN_UNMEASURABLE_LAYOUTS
         ]
     return layouts
 

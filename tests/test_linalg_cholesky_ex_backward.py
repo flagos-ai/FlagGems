@@ -134,16 +134,20 @@ def test_linalg_cholesky_ex_backward_uses_autograd_function():
     L, info = flag_gems.linalg_cholesky_ex(inp)
     ref_L, _ = torch.linalg.cholesky_ex(ref_inp)
     assert L.requires_grad and L.grad_fn is not None
-    assert type(L.grad_fn).__name__.startswith("_CholeskyExBackward")
+    if flag_gems.vendor_name == "kunlunxin":
+        assert type(L.grad_fn).__name__ == "_CholeskyExAutogradBackward"
+    else:
+        assert type(L.grad_fn).__name__.startswith("_CholeskyExBackward")
     assert not info.requires_grad
 
     torch.manual_seed(4)
     grad_out = torch.randn((8, 8), dtype=torch.float32, device=DEVICE)
     ref_grad_out = utils.to_reference(grad_out, True)
 
-    # ``flag_gems.ops.linalg_cholesky_ex`` is re-exported as a function at
-    # package level, so reach its helpers through the module object.
-    module = sys.modules["flag_gems.ops.linalg_cholesky_ex"]
+    if flag_gems.vendor_name == "kunlunxin":
+        module = sys.modules[flag_gems.linalg_cholesky_ex.__module__]
+    else:
+        module = sys.modules["flag_gems.ops.linalg_cholesky_ex"]
     original = module.linalg_cholesky_ex_backward
     calls = []
 

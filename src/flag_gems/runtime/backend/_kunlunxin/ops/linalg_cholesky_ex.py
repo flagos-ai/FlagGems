@@ -26,8 +26,7 @@ are not lowered either.
 
 This override uses a left-looking, column-parallel formulation that only ever
 touches 1-D vectors and scalars, all of which the XPU backend lowers reliably.
-Each column of L is computed independently from the already-factored columns in a
-scratch buffer::
+Each launch computes one column of L from columns completed by earlier launches::
 
     L[:, j] = (A[:, j] - sum_{k < j} L[:, k] * L[j, k]) / sqrt(pivot_j)
     pivot_j = A[j, j] - sum_{k < j} L[j, k] ** 2
@@ -42,166 +41,79 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.ops.linalg_cholesky_ex import linalg_cholesky_ex_backward
-
 from .nonzero import nonzero
 
 logger = logging.getLogger(__name__)
 
 
-@triton.jit
-def _cholesky_ex_kernel(
+@triton.jit(do_not_specialize=["j"])
+def _cholesky_ex_column_kernel(
     A_ptr,
     Out_ptr,
     Info_ptr,
-    S_ptr,
-    NUM,
-    s0,
+    j,
     s1,
     s2,
-    o0,
-    o1,
-    o2,
+    BATCH_SHAPE: tl.constexpr,
+    BATCH_STRIDES: tl.constexpr,
     N: tl.constexpr,
     BLOCK_N: tl.constexpr,
-    NSTEPS: tl.constexpr,
     UPPER: tl.constexpr,
-    FP64_ACC: tl.constexpr,
+    FIRST_COLUMN: tl.constexpr,
 ):
+    # Keep the dependent stores and loads in different launches. Reading a
+    # column just written in a single-kernel loop is unreliable on this backend
+    # (see also linalg_cholesky._lc_row_kernel).
     pid = tl.program_id(0)
+    batch = pid
+    a_base = tl.full((), 0, tl.int64)
+    for axis in tl.static_range(len(BATCH_SHAPE) - 1, -1, -1):
+        a_base += (batch % BATCH_SHAPE[axis]) * BATCH_STRIDES[axis]
+        batch = batch // BATCH_SHAPE[axis]
     rr = tl.arange(0, BLOCK_N)
-    n_r = tl.full((BLOCK_N,), N, dtype=tl.int32)
-    valid = rr < n_r
-    info = 0
-    for j in tl.range(0, NSTEPS):
-        if UPPER:
-            # column j of A^T == row j of A (swapped strides)
-            col = tl.load(A_ptr + pid * s0 + rr * s2 + j * s1, mask=valid, other=0.0)
-            pivot = tl.load(A_ptr + pid * s0 + j * s2 + j * s1)
-        else:
-            col = tl.load(A_ptr + pid * s0 + rr * s1 + j * s2, mask=valid, other=0.0)
-            pivot = tl.load(A_ptr + pid * s0 + j * s1 + j * s2)
-        if FP64_ACC:
-            col = col.to(tl.float64)
-            pivot = pivot.to(tl.float64)
-        else:
-            col = col.to(tl.float32)
-            pivot = pivot.to(tl.float32)
-        # Sequential accumulation with Kahan compensation: on some matrices the
-        # fp32 column sums cancel down to ~1e-7 (a few ulps of the ~2-magnitude
-        # entries), where the plain triton loop drifts to ~1e-1 while the same
-        # torch elementwise loop stays at ~1e-6.  The compensation term keeps
-        # the low-order bits of each multiply-add so the cancellation residue
-        # matches the reference.
-        # Sequential accumulation over the already-factored columns.  At large
-        # orders the triton loop drifts numerically (see
-        # ``_linalg_cholesky_ex_elementwise``), so this kernel serves orders
-        # below the threshold only.
-        for k in tl.range(0, NSTEPS, loop_unroll_factor=1):
-            kscalar = k < j
-            lk = tl.load(
-                S_ptr + pid * BLOCK_N * BLOCK_N + rr * BLOCK_N + k,
-                mask=valid & kscalar,
-                other=0.0,
-            )
-            l_jk = tl.load(
-                S_ptr + pid * BLOCK_N * BLOCK_N + j * BLOCK_N + k,
-                mask=kscalar,
-                other=0.0,
-            )
-            col = col - lk * l_jk
-            pivot = pivot - l_jk * l_jk
-        bad = (pivot <= 0.0) | (pivot != pivot)
-        if info == 0 and bad:
-            info = j + 1
-        # Divide directly: ``1.0 / tl.sqrt(pivot)`` compiles to a fast
-        # approximate reciprocal on the XPU, losing ~1e-4 relative accuracy
-        # per column, which accumulates to ~1e-1 at n >= 46.  The direct
-        # division keeps full fp32 precision.
-        col = col / tl.sqrt(pivot)
-        # upper part (i < j) must be exactly zero, not roundoff
-        col = tl.where(rr >= j, col, 0.0)
-        tl.store(
-            S_ptr + pid * BLOCK_N * BLOCK_N + rr * BLOCK_N + j,
-            col,
-            mask=valid,
+    valid = rr < N
+    if UPPER:
+        row_stride = 1
+        col_stride = N
+        col = tl.load(A_ptr + a_base + rr * s2 + j * s1, valid, other=0.0)
+    else:
+        row_stride = N
+        col_stride = 1
+        col = tl.load(A_ptr + a_base + rr * s1 + j * s2, valid, other=0.0)
+    pivot = tl.load(A_ptr + a_base + j * (s1 + s2))
+    out_base = pid * N * N
+    for k in range(j):
+        lk = tl.load(
+            Out_ptr + out_base + rr * row_stride + k * col_stride,
+            valid,
+            other=0.0,
         )
-        if UPPER:
-            tl.store(
-                Out_ptr + pid * o0 + j * o1 + rr * o2,
-                col.to(Out_ptr.dtype.element_ty),
-                mask=valid,
-            )
-        else:
-            tl.store(
-                Out_ptr + pid * o0 + rr * o1 + j * o2,
-                col.to(Out_ptr.dtype.element_ty),
-                mask=valid,
-            )
+        l_jk = tl.load(Out_ptr + out_base + j * row_stride + k * col_stride)
+        col = col - lk * l_jk
+        pivot = pivot - l_jk * l_jk
+    if FIRST_COLUMN:
+        info = tl.full((), 0, tl.int32)
+    else:
+        info = tl.load(Info_ptr + pid)
+    bad = (pivot <= 0.0) | (pivot != pivot)
+    info = tl.where((info == 0) & bad, j + 1, info)
+    if A_ptr.dtype.element_ty == tl.float64:
+        diag = tl.sqrt(pivot)
+        col = col / diag
+    else:
+        diag = tl.sqrt_rn(pivot)
+        col = tl.div_rn(col, diag)
+    col = tl.where(rr == j, diag, col)
+    col = tl.where(rr >= j, col, 0.0)
+    tl.store(
+        Out_ptr + out_base + rr * row_stride + j * col_stride,
+        col,
+        valid,
+    )
     tl.store(Info_ptr + pid, info)
 
 
 _MAX_N = 64
-
-# Orders at which the single-kernel triton accumulation starts to drift: on
-# some fp32 matrices at n >= 46 the sequential loop loses the low-order bits
-# of column sums that cancel to a few ulps (~1e-1 error), while the identical
-# algorithm through independent in-tree elementwise kernels stays at ~1e-6.
-_ELEMENTWISE_MIN_ORDER = 46
-
-
-def _linalg_cholesky_ex_elementwise(self, upper=False, check_errors=False):
-    """Per-step elementwise factorisation for large orders.
-
-    ``aten.linalg_cholesky_ex`` at n >= 46 is factored one multiply-add at a
-    time with the in-tree ``mul``/``sub``/``rsqrt`` ops driven from the host,
-    instead of the single triton kernel whose sequential accumulation drifts
-    numerically at these orders.  Each step is an independent elementwise
-    kernel launch, so the arithmetic matches the torch reference exactly.
-    """
-    from flag_gems.ops.masked_fill import masked_fill
-    from flag_gems.ops.mul import mul as _mul
-    from flag_gems.ops.rsqrt import rsqrt as _rsqrt
-    from flag_gems.ops.sub import sub as _sub
-
-    a = self
-    n = int(a.shape[-1])
-    batch_shape = a.shape[:-2]
-    if n == 0 or a.numel() == 0:
-        return torch.return_types.linalg_cholesky_ex(  # allow-torch-compute
-            (
-                torch.empty_like(a),
-                torch.zeros(batch_shape, dtype=torch.int32, device=a.device),
-            )
-        )
-    if upper:
-        a = a.transpose(-1, -2)
-    L = torch.zeros_like(a)
-    info = torch.zeros(batch_shape, dtype=torch.int32, device=a.device)
-    for j in range(n):
-        col = a[..., :, j].clone()
-        pivot = a[..., j, j].clone()
-        for k in range(j):
-            col = _sub(col, _mul(L[..., :, k], L[..., j, k]))
-            pivot = _sub(pivot, _mul(L[..., j, k], L[..., j, k]))
-        bad = (pivot <= 0) | (pivot != pivot)
-        info = masked_fill(info, bad & (info == 0), j + 1)
-        col = _mul(col, _rsqrt(pivot))
-        # The upper part (i < j) is exactly zero, not roundoff.
-        col[..., :j] = 0.0
-        L[..., :, j] = col
-    if upper:
-        L = L.transpose(-1, -2)
-    if check_errors:
-        bad = nonzero(info.reshape(-1))
-        if bad.numel() > 0:
-            first = int(info.reshape(-1)[int(bad[0])])
-            raise torch.linalg.LinAlgError(  # allow-torch-compute
-                "linalg.cholesky_ex: The factorization could not be completed "
-                "because the input is not positive-definite (the leading "
-                "minor of order %d is not positive-definite)." % first
-            )
-    return torch.return_types.linalg_cholesky_ex((L, info))  # allow-torch-compute
 
 
 def _linalg_cholesky_ex_forward(self, upper=False, check_errors=False):
@@ -230,50 +142,34 @@ def _linalg_cholesky_ex_forward(self, upper=False, check_errors=False):
 
     if n > _MAX_N:
         raise NotImplementedError("linalg_cholesky_ex kernel supports N <= 64")
-    if bool(a.dtype == torch.float32) and n >= _ELEMENTWISE_MIN_ORDER:
-        return _linalg_cholesky_ex_elementwise(
-            a, upper=upper, check_errors=check_errors
-        )
     num = int(a.numel()) // (n * n)
 
-    a2 = a.reshape(num, n, n)
-    out = torch.empty_like(a)
-    out2 = out.reshape(num, n, n)
+    # Allocate contiguous output and decode input batch strides in the kernel:
+    # reshape on a permuted batch can otherwise invoke an implicit ATen copy.
+    out = torch.empty(a.shape, dtype=a.dtype, device=a.device)
     info = torch.empty(batch_shape, dtype=torch.int32, device=a.device)
 
     block_n = triton.next_power_of_2(n)
-    # fp64 accumulation for large orders: the fp32 sequential accumulation over
-    # O(n^2) terms drifts beyond the accuracy tolerance at n = 64, while the
-    # reference factorisation runs in fp64 on the CPU.  The fp64 lanes are
-    # slower on the XPU, but the benchmark cases stay at n <= 8, so this only
-    # affects the max-order accuracy case.
-    fp64_acc = bool(a.dtype == torch.float64) or n >= 16
-    scratch_dtype = torch.float64 if fp64_acc else torch.float32
-    scratch = torch.zeros((num, block_n, block_n), dtype=scratch_dtype, device=a.device)
-    _cholesky_ex_kernel[(num,)](
-        a2,
-        out2,
-        info,
-        scratch,
-        num,
-        a2.stride(0),
-        a2.stride(1),
-        a2.stride(2),
-        out2.stride(0),
-        out2.stride(1),
-        out2.stride(2),
-        N=n,
-        BLOCK_N=block_n,
-        NSTEPS=n,
-        UPPER=bool(upper),
-        FP64_ACC=fp64_acc,
-        # One lane per element of the working tile: with BLOCK_N=64 and a
-        # single 32-thread warp the arange/load/store splits across two
-        # passes per instruction and the column updates pick up spurious
-        # errors (n>=48 drifted to ~1e-1 on some matrices); match the warp
-        # count to the tile size so each element owns a lane.
-        num_warps=4 if block_n >= 64 else 1,
-    )
+    # XPU can silently allocate float32 for a requested float64 scratch tensor.
+    # Use the actual input/output dtype, with ordered column dependencies,
+    # instead of claiming fp64 accumulation backed by fp32 storage.
+    for j in range(n):
+        _cholesky_ex_column_kernel[(num,)](
+            a,
+            out,
+            info,
+            j,
+            a.stride(-2),
+            a.stride(-1),
+            BATCH_SHAPE=tuple(batch_shape),
+            BATCH_STRIDES=tuple(a.stride()[:-2]),
+            N=n,
+            BLOCK_N=block_n,
+            UPPER=bool(upper),
+            FIRST_COLUMN=j == 0,
+            num_warps=4 if block_n >= 64 else 1,
+            enable_fp_fusion=False,
+        )
 
     if check_errors:
         bad = nonzero(info.reshape(-1))
@@ -288,6 +184,154 @@ def _linalg_cholesky_ex_forward(self, upper=False, check_errors=False):
     return torch.return_types.linalg_cholesky_ex((out, info))  # allow-torch-compute
 
 
+@triton.jit
+def _cholesky_ex_grad_product(
+    L,
+    G,
+    Phi,
+    gs1,
+    gs2,
+    BATCH_SHAPE: tl.constexpr,
+    G_BATCH_STRIDES: tl.constexpr,
+    N: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    UPPER: tl.constexpr,
+):
+    b = tl.program_id(0)
+    j = tl.program_id(1)
+    batch = b
+    g_base = tl.full((), 0, tl.int64)
+    for axis in tl.static_range(len(BATCH_SHAPE) - 1, -1, -1):
+        g_base += (batch % BATCH_SHAPE[axis]) * G_BATCH_STRIDES[axis]
+        batch = batch // BATCH_SHAPE[axis]
+    r = tl.arange(0, BLOCK_N)
+    valid = r < N
+    base = b * N * N
+    acc = tl.full((BLOCK_N,), 0.0, L.dtype.element_ty)
+    for k in range(N):
+        if UPPER:
+            lk = tl.load(L + base + r * N + k, valid, other=0.0)
+            gk = tl.load(G + g_base + j * gs1 + k * gs2)
+        else:
+            lk = tl.load(L + base + k * N + r, valid, other=0.0)
+            gk = tl.load(G + g_base + k * gs1 + j * gs2)
+        acc += lk * gk
+    phi = tl.where(r > j, acc, tl.where(r == j, acc * 0.5, 0.0))
+    tl.store(Phi + base + r * N + j, phi, valid)
+
+
+@triton.jit(do_not_specialize=["j"])
+def _cholesky_ex_grad_right(
+    L,
+    Phi,
+    Z,
+    j,
+    N: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    UPPER: tl.constexpr,
+):
+    base = tl.program_id(0) * N * N
+    r = tl.arange(0, BLOCK_N)
+    valid = r < N
+    acc = tl.load(Phi + base + r * N + j, valid, other=0.0)
+    for k in range(j + 1, N):
+        if UPPER:
+            lk = tl.load(L + base + j * N + k)
+        else:
+            lk = tl.load(L + base + k * N + j)
+        zk = tl.load(Z + base + r * N + k, valid, other=0.0)
+        acc -= zk * lk
+    diag = tl.load(L + base + j * N + j)
+    if L.dtype.element_ty == tl.float64:
+        value = acc / diag
+    else:
+        value = tl.div_rn(acc, diag)
+    tl.store(Z + base + r * N + j, value, valid)
+
+
+@triton.jit(do_not_specialize=["i"])
+def _cholesky_ex_grad_left(
+    L,
+    Z,
+    R,
+    i,
+    N: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    UPPER: tl.constexpr,
+):
+    base = tl.program_id(0) * N * N
+    c = tl.arange(0, BLOCK_N)
+    valid = c < N
+    acc = tl.load(Z + base + i * N + c, valid, other=0.0)
+    for k in range(i + 1, N):
+        if UPPER:
+            lk = tl.load(L + base + i * N + k)
+        else:
+            lk = tl.load(L + base + k * N + i)
+        rk = tl.load(R + base + k * N + c, valid, other=0.0)
+        acc -= lk * rk
+    diag = tl.load(L + base + i * N + i)
+    if L.dtype.element_ty == tl.float64:
+        value = acc / diag
+    else:
+        value = tl.div_rn(acc, diag)
+    tl.store(R + base + i * N + c, value, valid)
+
+
+@triton.jit
+def _cholesky_ex_grad_symmetrize(R, Out, N: tl.constexpr, BLOCK_N: tl.constexpr):
+    base = tl.program_id(0) * N * N
+    i = tl.program_id(1)
+    c = tl.arange(0, BLOCK_N)
+    valid = c < N
+    row = tl.load(R + base + i * N + c, valid, other=0.0)
+    col = tl.load(R + base + c * N + i, valid, other=0.0)
+    tl.store(Out + base + i * N + c, 0.5 * (row + col), valid)
+
+
+def linalg_cholesky_ex_backward(grad_output, result, upper=False):
+    """Compute sym(L^-T Phi(L^T G) L^-1) with ordered 1-D solves."""
+    logger.debug("GEMS_KUNLUNXIN LINALG_CHOLESKY_EX_BACKWARD")
+    n = result.shape[-1]
+    out = torch.empty(result.shape, dtype=result.dtype, device=result.device)
+    if result.numel() == 0:
+        return out
+    num = result.numel() // (n * n)
+    phi = torch.empty(result.shape, dtype=result.dtype, device=result.device)
+    z = torch.empty(result.shape, dtype=result.dtype, device=result.device)
+    r = torch.empty(result.shape, dtype=result.dtype, device=result.device)
+    block_n = triton.next_power_of_2(n)
+    options = dict(
+        N=n,
+        BLOCK_N=block_n,
+        UPPER=bool(upper),
+        num_warps=4 if block_n >= 64 else 1,
+        enable_fp_fusion=False,
+    )
+    _cholesky_ex_grad_product[(num, n)](
+        result,
+        grad_output,
+        phi,
+        grad_output.stride(-2),
+        grad_output.stride(-1),
+        BATCH_SHAPE=tuple(result.shape[:-2]),
+        G_BATCH_STRIDES=tuple(grad_output.stride()[:-2]),
+        **options,
+    )
+    for j in range(n - 1, -1, -1):
+        _cholesky_ex_grad_right[(num,)](result, phi, z, j, **options)
+    for i in range(n - 1, -1, -1):
+        _cholesky_ex_grad_left[(num,)](result, z, r, i, **options)
+    _cholesky_ex_grad_symmetrize[(num, n)](
+        r,
+        out,
+        N=n,
+        BLOCK_N=block_n,
+        num_warps=4 if block_n >= 64 else 1,
+    )
+    return out
+
+
 class _CholeskyExAutograd(torch.autograd.Function):
     """First-order autograd entry, mirroring the generic implementation.
 
@@ -295,8 +339,8 @@ class _CholeskyExAutograd(torch.autograd.Function):
     executes with grad mode disabled, so the call below cannot re-enter the
     dispatch guard in ``linalg_cholesky_ex``.  Only the factor is
     differentiable (``info`` is an int32 status tensor).  The backward
-    reuses the in-tree generic ``linalg_cholesky_ex_backward``, which is a
-    Triton kernel chain, so the whole first-order autograd runs in FlagGems.
+    uses 1-D products and triangular solves, avoiding the generic 2-D broadcast
+    and dot operations that are not reliable on this backend.
     """
 
     @staticmethod
