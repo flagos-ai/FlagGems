@@ -341,3 +341,18 @@ def test_clamp_max__broadcast(shape, other_shape, dtype):
     ref_out = ref_inp.clamp_max_(ref_other)
     res_out = flag_gems.clamp_tensor_(inp, mini=None, maxi=other)
     utils.gems_assert_close(res_out, ref_out, dtype)
+
+
+@pytest.mark.clamp_max_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend scalar clamp promotion"
+)
+@pytest.mark.parametrize("dtype", [torch.int8, torch.uint8, torch.int32])
+def test_ascend_clamp_max_inplace_rejects_promoted_scalar(dtype):
+    ref = torch.tensor([0, 1, 3], dtype=dtype)
+    inp = ref.to(flag_gems.device)
+    with pytest.raises(RuntimeError):
+        ref.clone().clamp_max_(0.001)
+    with pytest.raises(RuntimeError, match="cannot be cast"):
+        flag_gems.clamp_max_(inp, 0.001)
+    utils.gems_assert_equal(inp.cpu(), ref)
