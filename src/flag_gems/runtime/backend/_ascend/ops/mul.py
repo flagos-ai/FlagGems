@@ -1458,6 +1458,14 @@ def _mul_flat(a, b, mode):
 
 
 @triton.jit
+def _gather_i32_words(data, ids):
+    # Ascend 3.5 only supports floating-point or int8 gather sources.
+    # A numeric conversion here would lose bits of the 64-bit product.
+    words = data.to(tl.float32, bitcast=True)
+    return tl.gather(words, ids, axis=0).to(tl.int32, bitcast=True)
+
+
+@triton.jit
 def _mul_i64_kernel(
     x, y, out, rows, K: tl.constexpr, M: tl.constexpr, TILE: tl.constexpr
 ):
@@ -1476,12 +1484,12 @@ def _mul_i64_kernel(
         bh = tl.load(y + 1)
     else:
         ids = lane // (M * K) * K + lane % K
-        a = tl.gather(a, ids, axis=0)
-        ah = tl.gather(ah, ids, axis=0)
+        a = _gather_i32_words(a, ids)
+        ah = _gather_i32_words(ah, ids)
         pair = tl.load(y + tl.arange(0, M * K)[:, None] * 2 + word[None, :])
         b, bh = tl.split(pair)
-        b = tl.gather(b, lane % (M * K), axis=0)
-        bh = tl.gather(bh, lane % (M * K), axis=0)
+        b = _gather_i32_words(b, lane % (M * K))
+        bh = _gather_i32_words(bh, lane % (M * K))
     al = a & 65535
     bl = b & 65535
     a1 = (a >> 16) & 65535
