@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.index_copy_ import IndexCopyOpFunction
 from flag_gems.runtime import torch_device_fn
 from flag_gems.runtime.backend._ascend.tensorview import (
     HAS_TENSORVIEW,
@@ -356,7 +357,7 @@ if HAS_TENSORVIEW:
         width = math.prod(inp.shape[1:]) if inp.dim() > 1 else 1
         return tile_fits_ub(next_pow2(width) * inp.element_size(), 1)
 
-    def index_copy(inp, dim, index, src):
+    def _index_copy_impl(inp, dim, index, src):
         if not _tv_eligible(inp, dim, index, src):
             return _index_copy_generic(inp, dim, index, src)
         return tensorview_call(
@@ -383,5 +384,12 @@ if HAS_TENSORVIEW:
         )
 
 else:
-    index_copy = _index_copy_generic
+    _index_copy_impl = _index_copy_generic
     index_copy_ = _index_copy__generic
+
+
+def index_copy(inp, dim, index, src):
+    logger.debug("GEMS_ASCEND INDEX_COPY")
+    if torch.is_grad_enabled() and (inp.requires_grad or src.requires_grad):
+        return IndexCopyOpFunction.apply(inp, dim, index, src, _index_copy_impl)
+    return _index_copy_impl(inp, dim, index, src)

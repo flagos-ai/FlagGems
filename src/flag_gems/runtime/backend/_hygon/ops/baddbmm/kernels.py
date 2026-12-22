@@ -392,14 +392,16 @@ def _make_tuner(kernel, contract, prune=None, key=None):
             warmup=8,
             rep=30,
             flagtune_op_name="baddbmm",
+            flagtune_op_id="flaggems/baddbmm",
+            flagtune_variant=(
+                "hygon_packed" if contract == "baddbmm_packed" else "hygon_gemm"
+            ),
         )(kernel)
     )
 
 
-_TUNERS = {
-    "matmul": _make_tuner(baddbmm_kernel, "baddbmm", _prune_configs),
-    "packed": _make_tuner(_packed_kernel, "baddbmm_packed", _prune_packed),
-}
+matmul_tuner = _make_tuner(baddbmm_kernel, "baddbmm", _prune_configs)
+packed_tuner = _make_tuner(_packed_kernel, "baddbmm_packed", _prune_packed)
 
 
 @libentry(cache_binding=True)
