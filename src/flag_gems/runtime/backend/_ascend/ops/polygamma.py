@@ -19,6 +19,7 @@
 # in-place write. Non-contiguous / integer / mismatched-out inputs fall back to
 # the pointwise_dynamic kernels.
 import logging
+from dataclasses import replace
 
 import torch
 import triton
@@ -27,6 +28,7 @@ import triton.runtime.driver as driver
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
+from flag_gems.utils.codegen_config_utils import get_codegen_config
 
 _pow = tl_extra_shim.pow
 _lgamma = tl_extra_shim.lgamma
@@ -279,7 +281,10 @@ def trigamma_func(x):
 
 
 @pointwise_dynamic(
-    is_tensor=[True, False, False], promotion_methods=[(0, "INT_TO_FLOAT")]
+    is_tensor=[True, False, False],
+    promotion_methods=[(0, "INT_TO_FLOAT")],
+    # The zeta expansion exceeds the 910B unified buffer at 512 elements.
+    config=replace(get_codegen_config(), max_tile_size=256),
 )
 @triton.jit
 def polygamma_zeta_func(x, s, sign):
