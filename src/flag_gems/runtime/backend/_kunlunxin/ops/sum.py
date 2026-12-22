@@ -24,6 +24,7 @@ from flag_gems.ops.zeros import zero_
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils.complex_reduction import complex_reduction
+from flag_gems.utils.reduction_helpers import copy_to, normalize_dims, prepare_out
 
 try:
     import triton.experimental.tle.language as tle
@@ -974,7 +975,11 @@ def _tle_sum_mid(inp, out, dims, N, scale=1.0):
 
 
 def _launch_sum_flat(inp, out, acc_dtype, scale=1.0):
-    """Exact flat reduction writing into `out` (0-d or (1,))."""
+    """Exact flat reduction writing a single output element."""
+    if out.numel() != 1 or not out.is_contiguous() or out.device != inp.device:
+        raise RuntimeError(
+            "flat sum requires one contiguous output element on the input device"
+        )
     if not _tle_sum_flat(inp, out, acc_dtype, scale):
         raise NotImplementedError(f"kunlunxin sum: no tle path for dtype {inp.dtype}")
 
@@ -1055,10 +1060,23 @@ def sum(inp, *, dtype=None):
 
 def sum_out(inp, *, dtype=None, out):
     logger.debug("GEMS_KUNLUNXIN SUM_OUT")
-    if inp.is_complex() or (dtype is not None and dtype.is_complex) or out.is_complex():
+    requested_dtype = _resolve_out_dtype(inp.dtype, dtype)
+    if inp.is_complex() or requested_dtype.is_complex:
         return complex_reduction(
-            inp, None, False, dtype=dtype, operation="sum", out=out
+            inp, None, False, dtype=requested_dtype, operation="sum", out=out
         )
+    if out.dtype != requested_dtype or out.device != inp.device:
+        raise RuntimeError("sum out must match the requested dtype and input device")
+    if inp.numel() == 0:
+        prepare_out(out, (), requested_dtype, inp.device)
+        return zero_(out)
+    if torch._C._is_alias_of(inp, out):
+        # Complete the read before resizing or writing aliased storage.
+        result = sum(inp, dtype=dtype)
+        prepare_out(out, (), requested_dtype, result.device)
+        return copy_to(out, result)
+    # The scalar kernel always writes one element: resize before launching it.
+    prepare_out(out, (), requested_dtype, inp.device)
     inp, _, acc_dtype = _prep_flat(inp, dtype)
     _launch_sum_flat(inp, out, acc_dtype)
     return out
@@ -1123,43 +1141,47 @@ def sum_dim_out(inp, dim=None, keepdim=False, *, dtype=None, out):
         return complex_reduction(
             inp, dim, keepdim, dtype=requested_dtype, operation="sum", out=out
         )
+    if out.dtype != requested_dtype or out.device != inp.device:
+        raise RuntimeError("sum out must match the requested dtype and input device")
 
-    if inp.numel() == 0:
-        dims = (
-            dim
-            if isinstance(dim, (list, tuple))
-            else ([dim] if dim is not None else [])
-        )
-        if keepdim:
-            for d in dims:
-                pass  # out shape already correct from caller
-        zero_(out)
-        return out
+    dims = normalize_dims(inp, dim)
+    kernel_shape = [1 if d in dims else size for d, size in enumerate(inp.shape)]
+    out_shape = (
+        kernel_shape
+        if keepdim
+        else [size for d, size in enumerate(inp.shape) if d not in dims]
+    )
+    aliased = torch._C._is_alias_of(inp, out)
+    if not aliased:
+        prepare_out(out, out_shape, requested_dtype, inp.device)
+    # The reduction kernels require a contiguous destination. A separate
+    # result preserves a strided out's storage and completes any aliased read.
+    if aliased or not out.is_contiguous():
+        work = torch.empty(out_shape, dtype=requested_dtype, device=inp.device)
+    else:
+        work = out
 
-    if dim == []:
-        if not keepdim:
-            return sum_out(inp, dtype=dtype, out=out)
-        else:
-            dim_num = inp.ndim
-            return torch.reshape(sum_out(inp, dtype=dtype, out=out), [1] * dim_num)
+    if work.numel() == 0:
+        pass
+    elif inp.numel() == 0:
+        zero_(work)
+    elif len(dims) == inp.ndim:
+        flat_inp, _, acc_dtype = _prep_flat(inp, requested_dtype)
+        _launch_sum_flat(flat_inp, work.view(()), acc_dtype)
+    else:
+        n = 1
+        for d in dims:
+            n *= inp.shape[d]
+        target = work.view(kernel_shape)
+        if not (
+            len(dims) == 1
+            and dims[0] != inp.ndim - 1
+            and _tle_sum_mid(inp, target, dims, n)
+        ):
+            _launch_sum_dim(_reduce_view(inp, dims), target, work.numel(), n)
 
-    shape = list(inp.shape)
-    dims = (dim,) if isinstance(dim, int) else dim
-    dim = [d % inp.ndim for d in dims]
-    N = 1
-    for i in dim:
-        N *= shape[i]
-        shape[i] = 1
-    M = inp.numel() // N
-
-    if list(out.shape) != shape:
-        out.resize_(shape)
-    if not (
-        len(dim) == 1 and dim[0] != inp.ndim - 1 and _tle_sum_mid(inp, out, dim, N)
-    ):
-        _launch_sum_dim(_reduce_view(inp, dim), out, M, N)
-    if not keepdim:
-        # Compute squeezed shape and resize in-place
-        out_shape = [s for i, s in enumerate(shape) if i not in dim]
-        out.resize_(out_shape)
+    if work is not out:
+        if aliased:
+            prepare_out(out, out_shape, requested_dtype, work.device)
+        return copy_to(out, work)
     return out
