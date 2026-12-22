@@ -143,6 +143,17 @@ else:
     _quantile_config = (("quantile", quantile),)
 
 
+def _aten_sdpa_flash_backward(grad_out, query, key, value, out, *args, **kwargs):
+    # ATen uses BHSD. Only dense inputs and gradients need transposing.
+    inputs = (grad_out, query, key, value, out)
+    if query.ndim != 4:
+        return scaled_dot_product_flash_attention_backward(*inputs, *args, **kwargs)
+    grads = scaled_dot_product_flash_attention_backward(
+        *(t.transpose(1, 2) for t in inputs), *args, **kwargs
+    )
+    return tuple(g.transpose(1, 2) for g in grads)
+
+
 _FULL_CONFIG = (
     ("__and__.Scalar", and_scalar),
     ("__and__.Tensor", and_tensor),
@@ -674,6 +685,8 @@ _FULL_CONFIG = (
     (
         "_scaled_dot_product_flash_attention_backward",
         scaled_dot_product_flash_attention_backward,
+        None,
+        ((backend_info.dispatch_key, _aten_sdpa_flash_backward),),
     ),
     (
         "_scaled_dot_product_fused_attention_overrideable",

@@ -804,7 +804,9 @@ def _attn_bwd(
         # _attn_bwd_dq requires BLOCK_M2 % BLOCK_N2 == 0. When AABS shrinks
         # BLOCK_M2 below BLOCK_N2 (small Q_CTX), clamp the KV tile to a divisor
         # of BLOCK_M2 instead of letting the static_assert fire.
-        MASK_BLOCK_N2: tl.constexpr = min(BLOCK_N2 // BLK_SLICE_FACTOR, BLOCK_M2)
+        # Triton 3.4 lowers min() to a tensor, even for constexpr inputs.
+        sliced_n: tl.constexpr = BLOCK_N2 // BLK_SLICE_FACTOR
+        MASK_BLOCK_N2: tl.constexpr = sliced_n if sliced_n < BLOCK_M2 else BLOCK_M2
         stage2_block_n: tl.constexpr = (
             BLOCK_N2 if BLOCK_M2 % BLOCK_N2 == 0 else MASK_BLOCK_N2
         )
