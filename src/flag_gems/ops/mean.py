@@ -675,7 +675,7 @@ def _mean_bwd_contiguous_run(dims):
     return [start, stop]
 
 
-def _mean_bwd_plan(shape, grad_numel, dim):
+def _mean_bwd_plan(shape, grad_numel, dim, *, store_alignment=1):
     """Build the launch plan for one backward signature.
 
     The plan depends only on the input shape and the reduced dimensions: the
@@ -716,7 +716,10 @@ def _mean_bwd_plan(shape, grad_numel, dim):
         block_k = min(4096, _mean_bwd_pow2(inner))
         tile_rows = min(max(1, 8192 // block_k), _mean_bwd_pow2(n_reduced))
         grid_z = triton.cdiv(inner, block_k)
-        if rows <= 65535 and grid_z <= 65535:
+        # Keep 16-bit stores on Kunlunxin in one flat, word-aligned grid
+        # when a kept run has odd length. The tiled grid can split a packed
+        # output word between rows owned by different programs.
+        if rows <= 65535 and grid_z <= 65535 and inner % store_alignment == 0:
             return (
                 _mean_backward_dim_kernel,
                 (triton.cdiv(n_reduced, tile_rows), rows, grid_z),
@@ -770,7 +773,15 @@ def _mean_backward(grad_output, input_shape, input_dtype, dim):
     key = (tuple(input_shape), input_dtype, grad.shape, grad.dtype, tuple(dim))
     plan = _MEAN_BWD_PLANS.get(key)
     if plan is None:
-        plan = _mean_bwd_plan(input_shape, grad.numel(), dim)
+        store_alignment = (
+            2
+            if runtime.device.vendor_name == "kunlunxin"
+            and input_dtype in (torch.float16, torch.bfloat16)
+            else 1
+        )
+        plan = _mean_bwd_plan(
+            input_shape, grad.numel(), dim, store_alignment=store_alignment
+        )
         _MEAN_BWD_PLANS[key] = plan
     kernel, grid, args, num_warps = plan
     with torch_device_fn.device(grad_input.device):

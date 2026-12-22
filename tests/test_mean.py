@@ -438,10 +438,16 @@ def test_mean_dim_none_keepdim(keepdim):
 
 @pytest.mark.mean_dim
 @pytest.mark.parametrize("dim", [0, 1, [0, 1], None])
-def test_reduction_mean_explicit_dtype(dim):
+@pytest.mark.parametrize(
+    "dtype",
+    [torch.float32, pytest.param(torch.float64, marks=utils._SKIP_FP64)],
+)
+def test_reduction_mean_explicit_dtype(dim, dtype):
     x = torch.full((2, 2), 2**30, dtype=torch.int32, device=flag_gems.device)
-    expected = torch.mean(x.cpu(), dim=dim, keepdim=True, dtype=torch.float64)
-    actual = flag_gems.mean_dim(x, dim=dim, keepdim=True, dtype=torch.float64)
+    expected = torch.mean(x.cpu(), dim=dim, keepdim=True, dtype=dtype)
+    actual = flag_gems.mean_dim(x, dim=dim, keepdim=True, dtype=dtype)
+    assert actual.dtype == dtype
+    assert actual.device == x.device
     utils.gems_assert_equal(actual.cpu(), expected)
 
 
