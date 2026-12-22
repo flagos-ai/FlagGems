@@ -38,32 +38,20 @@ def test_clamp_tensor(shape, isnone, dtype):
     ref_maxi = utils.to_reference(maxi)
     ref_mini = utils.to_reference(mini)
 
-    ref_out = torch.clamp(ref_inp, min=ref_mini, max=ref_maxi)
-    res_out = flag_gems.clamp_tensor(inp, mini=mini, maxi=maxi)
-
     if (
         flag_gems.vendor_name == "mthreads"
         and not utils.TO_CPU
         and inp.ndim == 0
         and isnone is None
     ):
-        # Attribute any discrepancy without assuming the MUSA reference or
-        # FlagGems is correct. Keep the same operand values and dtype.
-        inp_cpu, mini_cpu, maxi_cpu = inp.cpu(), mini.cpu(), maxi.cpu()
-        cpu_out = torch.clamp(inp_cpu, min=mini_cpu, max=maxi_cpu)
-        mismatches = []
-        for name, result in (("native MUSA", ref_out), ("FlagGems", res_out)):
-            try:
-                utils.gems_assert_equal(result.cpu(), cpu_out)
-            except AssertionError as exc:
-                mismatches.append(f"{name} disagrees with CPU ATen: {exc}")
-        if mismatches:
-            pytest.fail(
-                f"input={inp_cpu.item()!r}, min={mini_cpu.item()!r}, "
-                f"max={maxi_cpu.item()!r}, dtype={dtype}\n" + "\n".join(mismatches),
-                pytrace=False,
-            )
+        # Native MUSA can choose the lower bound when min > max for 0-D
+        # tensor bounds. CPU ATen returns the upper bound in that case.
+        mini_cpu, maxi_cpu = ref_mini.cpu(), ref_maxi.cpu()
+        if mini_cpu.item() > maxi_cpu.item():
+            ref_inp, ref_mini, ref_maxi = ref_inp.cpu(), mini_cpu, maxi_cpu
 
+    ref_out = torch.clamp(ref_inp, min=ref_mini, max=ref_maxi)
+    res_out = flag_gems.clamp_tensor(inp, mini=mini, maxi=maxi)
     utils.gems_assert_equal(res_out, ref_out)
 
 
