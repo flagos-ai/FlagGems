@@ -255,6 +255,8 @@ def test_min_backward_ties(shape, dtype):
 @pytest.mark.parametrize("shape", [(2, 32), (4096, 256)])
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_min_backward_nan_forward_gap(shape, dtype):
+    if flag_gems.vendor_name == "ascend":
+        pytest.skip("Ascend min/min_dim vendor override is forward-only")
     # Known pre-existing limitation, not introduced by the backward: the
     # FlagGems forward reductions use `tl.min`, whose combine rule drops NaN, so
     # `flag_gems.min` returns the minimum of the non-NaN entries while
@@ -318,6 +320,8 @@ def test_min_backward_dim_non_contiguous(dtype):
 
 @pytest.mark.min_backward
 def test_min_backward_grid_stride_and_large_grid_limit(monkeypatch):
+    if flag_gems.vendor_name == "ascend":
+        pytest.skip("Ascend min/min_dim vendor override is forward-only")
     import importlib
 
     module = importlib.import_module(flag_gems.min.__module__)
