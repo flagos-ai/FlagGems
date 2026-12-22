@@ -62,15 +62,5 @@ def test_quantize_per_tensor_out():
         # quantize_per_tensor only accepts float32 on the quantized CUDA backend.
         dtypes=[torch.float32],
         torch_op=torch_op,
-        # On Kunlunxin the quantized `out` tensor carries the QuantizedCUDA
-        # dispatch key, so the CUDA-key FlagGems registration does not catch
-        # the aten `.out` call inside use_gems(); it would time the native
-        # composite path (functional + copy) instead of the Gems out kernel.
-        # Time the Gems implementation directly, as other out benchmarks do.
-        gems_op=(
-            flag_gems.quantize_per_tensor_out
-            if flag_gems.vendor_name == "kunlunxin"
-            else None
-        ),
     )
     bench.run()

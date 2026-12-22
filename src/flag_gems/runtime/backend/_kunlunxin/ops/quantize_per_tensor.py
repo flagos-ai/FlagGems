@@ -125,14 +125,23 @@ _MAGIC = 12582912.0
 _MAGIC_BITS = 1262485504
 
 # Hand-written XPU3 SIMD quantization payload, precompiled to textual LLVM IR
-# with the XTDK clang.  Triton's elementwise codegen scalarizes float->8-bit
-# conversions on this backend (a computed byte store runs at ~0.33 TB/s),
-# while the XPU SIMD unit converts 16 fp32 lanes per instruction
-# (`vfloat2ufix8_*`/`vfloat2fix8_*`) and streams whole chunks through LM DMA.
-# The IR is linked as an extern lib of the launch kernel and runs once per
-# core; the payload partitions work with cluster_id/core_num/core_id.  The
-# plain Triton kernels below remain the fallback when the link path is
-# unavailable on a toolchain.
+# with the XTDK clang (per the payload convention only this compiled artifact
+# lives under payload/obj; the C source is not committed).  Triton's
+# elementwise codegen scalarizes float->8-bit conversions on this backend (a
+# computed byte store runs at ~0.33 TB/s), while the XPU SIMD unit converts
+# 16 fp32 lanes per instruction (`vfloat2ufix8_*`/`vfloat2fix8_*`) and streams
+# whole chunks through LM DMA.  The IR runs once per core; the payload
+# partitions work with cluster_id/core_num/core_id.  The plain Triton kernels
+# below remain the fallback when the link path is unavailable on a toolchain.
+#
+# The XPU compiler only accepts a single non-sdnn extern lib (`assert len(paths)
+# <= 1` in triton/backends/xpu/compiler.py), and `tle.raw` object/file payloads
+# need the LLVM 19 llvm-link which this runtime does not ship, so this payload
+# has to occupy the "libdevice" slot for `_quantize_payload_kernel`.  That
+# kernel only emits the payload call; the wide/qint32 `nearbyint` path and
+# every other kernel launch without `extern_libs` still link the real
+# libdevice.  A distinct key makes the backend see two extern libs and fail
+# with "Expected 0/1 extern_lib path, but found 2".
 _PAYLOAD_LL = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
     "payload",

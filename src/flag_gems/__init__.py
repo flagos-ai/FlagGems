@@ -2653,7 +2653,15 @@ _FULL_CONFIG = (
     ("quantize_per_channel", quantize_per_channel),
     ("quantize_per_channel.out", quantize_per_channel_out),
     ("quantize_per_tensor", quantize_per_tensor),
-    ("quantize_per_tensor.out", quantize_per_tensor_out),
+    (
+        "quantize_per_tensor.out",
+        quantize_per_tensor_out,
+        None,
+        # A quantized `out` tensor dispatches through QuantizedCUDA, not CUDA,
+        # so Kunlunxin's vendor override needs the quantized key as well.
+        # Other vendors keep the original device-key-only registration.
+        QUANTIZED_KEYS if vendor_name == "kunlunxin" else (),
+    ),
     (
         "quantized_batch_norm",
         quantized_batch_norm,
