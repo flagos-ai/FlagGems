@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
 import math
 
 import pytest
@@ -236,3 +237,105 @@ def test_erfinv_backward_dispatch():
         lib._destroy()
 
     utils.gems_assert_close(res_grad, ref_grad_in, torch.float32)
+
+
+class _CountingRunner:
+    """Wrap a compiled kernel launcher and count actual calls."""
+
+    def __init__(self, compiled, counter):
+        self._compiled = compiled
+        self._counter = counter
+
+    def __getitem__(self, grid):
+        launch = self._compiled[grid]
+
+        def counted(*args):
+            self._counter["launch"] += 1
+            return launch(*args)
+
+        return counted
+
+
+class _CountingJitFunction:
+    """Count ``JITFunction.run`` compiles and inline warmup=False launches."""
+
+    def __init__(self, jit_function, counter):
+        self._jit_function = jit_function
+        self._counter = counter
+
+    def run(self, *args, **kwargs):
+        self._counter["compile"] += 1
+        if not kwargs.get("warmup", False):
+            self._counter["launch"] += 1
+        compiled = self._jit_function.run(*args, **kwargs)
+        return _CountingRunner(compiled, self._counter)
+
+
+class _CountingKernel:
+    def __init__(self, kernel, counter):
+        self.jit_function = _CountingJitFunction(kernel.jit_function, counter)
+
+
+@pytest.mark.erfinv_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin launch-cache regression",
+)
+@pytest.mark.parametrize(
+    "aligned_first", [True, False], ids=["aligned_first", "unaligned_first"]
+)
+def test_erfinv_backward_kunlunxin_grad_alignment_cache(monkeypatch, aligned_first):
+    """Large bf16 launch cache keys each stage on the pointers it reads.
+
+    A contiguous gradient slice keeps its storage offset, so ``g_storage[1:]``
+    is 16-byte misaligned while the fresh gradient is aligned. Alternating them
+    must not reuse the log stage's aligned runner for the misaligned pointer;
+    the gradient stage reads its aligned fp32 scratch, so its key must not
+    change with the gradient pointer. Each stage also launches exactly once on
+    a cold cache.
+    """
+    mod = importlib.import_module(flag_gems.erfinv_backward.__module__)
+    torch.manual_seed(0)
+    n = 131072
+    x = (
+        torch.empty((n,), dtype=torch.bfloat16, device=flag_gems.device)
+        .uniform_(-0.99, 0.99)
+        .to(torch.bfloat16)
+    )
+    g_storage = torch.randn((n + 1,), dtype=torch.bfloat16, device=flag_gems.device)
+    g_unaligned = g_storage[1:]
+    assert g_unaligned.is_contiguous()
+    assert g_unaligned.data_ptr() % 16 != 0
+
+    counters = {"log": {"compile": 0, "launch": 0}, "grad": {"compile": 0, "launch": 0}}
+    for stage in counters:
+        real_kernel = getattr(mod, f"_erfinv_{stage}_kernel")
+        monkeypatch.setattr(
+            mod,
+            f"_erfinv_{stage}_kernel",
+            _CountingKernel(real_kernel, counters[stage]),
+        )
+    monkeypatch.setattr(mod, "_RUNNER_CACHE", {})
+
+    calls = []
+    for _ in range(2):
+        fresh = torch.randn((n,), dtype=torch.bfloat16, device=flag_gems.device)
+        assert fresh.data_ptr() % 16 == 0
+        pair = [fresh, g_unaligned]
+        if not aligned_first:
+            pair.reverse()
+        calls.extend(pair)
+
+    for idx, grad in enumerate(calls):
+        ref_grad = _erfinv_backward_reference(
+            utils.to_reference(grad), utils.to_reference(x)
+        )
+        for counter in counters.values():
+            counter["compile"] = 0
+            counter["launch"] = 0
+        res_grad = flag_gems.erfinv_backward(grad, x)
+        _assert_backward(res_grad, ref_grad)
+        assert counters["log"]["launch"] == 1, (idx, counters)
+        assert counters["grad"]["launch"] == 1, (idx, counters)
+        assert counters["log"]["compile"] == (1 if idx < 2 else 0), (idx, counters)
+        assert counters["grad"]["compile"] == (1 if idx == 0 else 0), (idx, counters)

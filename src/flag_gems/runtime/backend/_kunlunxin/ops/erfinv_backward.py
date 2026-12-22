@@ -372,10 +372,12 @@ _RUNNER_CACHE = {}
 def _launch_cached(kernel, key, grid, runtime_args, const_args, const_kwargs):
     runner = _RUNNER_CACHE.get(key)
     if runner is None:
+        # ``warmup=True`` compiles the binary without launching it; the
+        # runner call below is the only launch for a cold entry.
         compiled = kernel.jit_function.run(
             *runtime_args,
             grid=grid,
-            warmup=False,
+            warmup=True,
             num_warps=_NUM_WARPS,
             **const_kwargs,
         )
@@ -477,7 +479,12 @@ def erfinv_backward(grad_output: torch.Tensor, x: torch.Tensor):
                 grad_bits = grad_contig
                 align_xf = True
                 align_gf = True
+            # Key each stage on the pointer alignments it actually reads: the
+            # log stage reads ``x_bits`` and (for bf16) ``grad_bits``; the grad
+            # stage reads ``grad_for_kernel`` (``grad_contig`` for fp16/fp32,
+            # ``gf_f32`` for bf16) and ``x_for_grad``.
             align_xg = (x_for_grad.data_ptr() & 15) == 0
+            align_gg = (grad_for_kernel.data_ptr() & 15) == 0
             log_key = (
                 "log",
                 dev,
@@ -489,6 +496,7 @@ def erfinv_backward(grad_output: torch.Tensor, x: torch.Tensor):
                 store_xf,
                 lowp,
                 align_x,
+                align_g,
                 align_xf,
                 align_gf,
             )
@@ -514,7 +522,7 @@ def erfinv_backward(grad_output: torch.Tensor, x: torch.Tensor):
                 block,
                 need_mask,
                 lowp,
-                align_g,
+                align_gg,
                 align_xg,
             )
             _launch_cached(
