@@ -208,8 +208,7 @@ def test_var_mean_backward_grad_paths(dtype):
 def test_var_mean_backward_noncontiguous(dtype):
     """A transposed input takes the general stride-driven kernel."""
     device = flag_gems.device
-    base = torch.randn(5, 3, 4097, device=device).transpose(0, 1)
-    x = base.to(dtype)
+    x = torch.randn(5, 3, 4097, device=device, dtype=dtype).transpose(0, 1)
     assert not x.is_contiguous()
     grad_var = torch.randn(3, 5, dtype=dtype, device=device)
     grad_mean = torch.randn(3, 5, dtype=dtype, device=device)
