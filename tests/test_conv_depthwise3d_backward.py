@@ -63,6 +63,11 @@ BACKWARD_DTYPES = utils.FLOAT_DTYPES
 FP64_DTYPES = [torch.float64] if utils.fp64_is_supported else []
 
 
+@pytest.fixture(autouse=True)
+def _disable_cudnn_tf32(monkeypatch):
+    monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
+
+
 def _kernel_volume(weight_shape):
     volume = 1
     for size in weight_shape[2:]:
@@ -128,8 +133,26 @@ def test_conv_depthwise3d_backward_cpu_reference(monkeypatch):
 
 
 @pytest.mark.conv_depthwise3d_backward
+def test_conv_depthwise3d_backward_grid_stride(monkeypatch):
+    """Force multiple iterations and an uneven tail in all five launches."""
+    import sys
+
+    module = sys.modules["flag_gems.ops.conv_depthwise3d_backward"]
+    monkeypatch.setattr(module, "_MAX_GRID_X", 3)
+    torch.manual_seed(0)
+    inp = torch.randn((2, 4, 8, 8, 8), device=flag_gems.device)
+    weight = torch.randn((4, 1, 1, 1, 1), device=inp.device)
+    bias = torch.randn(4, device=inp.device)
+    ones, zeros = [1, 1, 1], [0, 0, 0]
+    grad, refs = _reference_grads(inp, weight, bias, ones, ones, zeros, ones)
+    grads = _call_backward(grad, inp, weight, ones, ones, zeros, ones, bias)
+    for actual, expected in zip(grads, refs):
+        utils.gems_assert_close(actual, expected.cpu(), inp.dtype)
+
+
+@pytest.mark.conv_depthwise3d_backward
 def test_conv_depthwise3d_backward_large_window():
-    """65,536 splits exceed the CUDA grid.y limit for both parameter gradients."""
+    """131,072 input tiles and 65,536 parameter splits exceed Ascend's grid limit."""
     inp = torch.ones(
         (2, 1, 256, 256, 256), device=flag_gems.device, dtype=torch.float32
     )
@@ -154,7 +177,6 @@ def test_conv_depthwise3d_backward(
     shape, weight_shape, stride, padding, dilation, dtype, needs
 ):
     torch.manual_seed(0)
-    torch.backends.cudnn.allow_tf32 = False
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     weight = torch.randn(weight_shape, dtype=dtype, device=flag_gems.device)
     kernel = list(weight_shape[2:])
@@ -208,7 +230,6 @@ def test_conv_depthwise3d_backward_multi_channel(
 ):
     """``C > 1`` must fill every channel, not only the first one."""
     torch.manual_seed(0)
-    torch.backends.cudnn.allow_tf32 = False
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     weight = torch.randn(weight_shape, dtype=dtype, device=flag_gems.device)
     bias = torch.randn(weight_shape[0], dtype=dtype, device=flag_gems.device)

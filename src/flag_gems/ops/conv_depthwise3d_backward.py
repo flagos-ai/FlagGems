@@ -66,8 +66,17 @@ _RED_BLOCK = 512
 _MAX_TILE_ELEMS = 4096
 
 
+# Ascend caps the total number of programs, even for a one-dimensional grid.
+_MAX_GRID_X = 65535
+
+
+def _grid(work_items):
+    return (min(work_items, _MAX_GRID_X),)
+
+
 @triton.jit
 def _dw3d_gi_kernel(
+    pid,
     go_ptr,
     w_ptr,
     gi_ptr,
@@ -109,12 +118,7 @@ def _dw3d_gi_kernel(
     NCB: tl.constexpr,
     ACC_F64: tl.constexpr,
 ):
-    """``grad_input``: one program covers a ``(ROWS, BW)`` tile of an input plane.
-
-    Flatten (batch, channel, depth, tile) onto grid.x so neither N * C
-    nor the input depth is constrained by CUDA's grid.y/grid.z limit.
-    """
-    pid = tl.program_id(0)
+    """Compute one (ROWS, BW) input-gradient tile from its flattened index."""
     tiles_per_plane = tl.cdiv(iH, ROWS) * NCB
     plane = pid // tiles_per_plane
     hwb = pid % tiles_per_plane
@@ -171,6 +175,7 @@ def _dw3d_gi_kernel(
 @triton.autotune(configs=_GI_CONFIGS, key=["iH", "iW"])
 @triton.jit
 def _dw3d_gi_autotuned(
+    num_planes,
     go_ptr,
     w_ptr,
     gi_ptr,
@@ -212,48 +217,51 @@ def _dw3d_gi_autotuned(
     NCB: tl.constexpr,
     ACC_F64: tl.constexpr,
 ):
-    _dw3d_gi_kernel(
-        go_ptr,
-        w_ptr,
-        gi_ptr,
-        iD,
-        iH,
-        iW,
-        NC,
-        oD,
-        oH,
-        oW,
-        go_sn,
-        go_sc,
-        go_sd,
-        go_sh,
-        go_sw,
-        w_sc,
-        w_sd,
-        w_sh,
-        w_sw,
-        gi_sn,
-        gi_sc,
-        gi_sd,
-        gi_sh,
-        gi_sw,
-        sD,
-        sH,
-        sW,
-        pD,
-        pH,
-        pW,
-        dD,
-        dH,
-        dW,
-        kD,
-        kH,
-        kW,
-        BW,
-        ROWS,
-        NCB,
-        ACC_F64,
-    )
+    num_tiles = num_planes * tl.cdiv(iH, ROWS) * NCB
+    for pid in range(tl.program_id(0), num_tiles, tl.num_programs(0)):
+        _dw3d_gi_kernel(
+            pid,
+            go_ptr,
+            w_ptr,
+            gi_ptr,
+            iD,
+            iH,
+            iW,
+            NC,
+            oD,
+            oH,
+            oW,
+            go_sn,
+            go_sc,
+            go_sd,
+            go_sh,
+            go_sw,
+            w_sc,
+            w_sd,
+            w_sh,
+            w_sw,
+            gi_sn,
+            gi_sc,
+            gi_sd,
+            gi_sh,
+            gi_sw,
+            sD,
+            sH,
+            sW,
+            pD,
+            pH,
+            pW,
+            dD,
+            dH,
+            dW,
+            kD,
+            kH,
+            kW,
+            BW,
+            ROWS,
+            NCB,
+            ACC_F64,
+        )
 
 
 @libentry()
@@ -262,6 +270,7 @@ def _dw3d_gw_kernel(
     go_ptr,
     x_ptr,
     part_ptr,
+    taps,
     total,
     nsplit,
     oD,
@@ -295,49 +304,45 @@ def _dw3d_gw_kernel(
     BLOCK: tl.constexpr,
     ACC_F64: tl.constexpr,
 ):
-    """``grad_weight`` partial sums: one program per ``(tap, split)``.
+    """Write one partial sum per flattened (tap, split) pair."""
+    for pid in range(tl.program_id(0), taps * nsplit, tl.num_programs(0)):
+        tap = pid // nsplit
+        split = pid % nsplit
+        taps_k = kD * kH * kW
+        c = tap // taps_k
+        rem = tap - c * taps_k
+        kd = rem // (kH * kW)
+        kh = (rem // kW) - kd * kH
+        kw = rem - (kd * kH + kh) * kW
 
-    ``tap`` is the flattened ``(c, kd, kh, kw)``; ``split`` is a slice of the
-    flattened ``(n, od, oh, ow)`` window. Each program touches exactly one
-    ``BLOCK`` of that window, so nothing is loop-concatenated and
-    ``partial[tap, split]`` is written once.
-    """
-    pid = tl.program_id(0)
-    tap = pid // nsplit
-    split = pid % nsplit
-    taps_k = kD * kH * kW
-    c = tap // taps_k
-    rem = tap - c * taps_k
-    kd = rem // (kH * kW)
-    kh = (rem // kW) - kd * kH
-    kw = rem - (kd * kH + kh) * kW
+        idx = split * BLOCK + tl.arange(0, BLOCK)
+        ok = idx < total
+        ow = idx % oW
+        t1 = idx // oW
+        oh = t1 % oH
+        t2 = t1 // oH
+        od = t2 % oD
+        n = t2 // oD
 
-    idx = split * BLOCK + tl.arange(0, BLOCK)
-    ok = idx < total
-    ow = idx % oW
-    t1 = idx // oW
-    oh = t1 % oH
-    t2 = t1 // oH
-    od = t2 % oD
-    n = t2 // oD
-
-    id_ = od * sD - pD + kd * dD
-    ih = oh * sH - pH + kh * dH
-    iw = ow * sW - pW + kw * dW
-    ok = ok & (id_ >= 0) & (id_ < iD) & (ih >= 0) & (ih < iH) & (iw >= 0) & (iw < iW)
-    acc_dtype: tl.constexpr = tl.float64 if ACC_F64 else tl.float32
-    g = tl.load(
-        go_ptr + n * go_sn + c * go_sc + od * go_sd + oh * go_sh + ow * go_sw,
-        mask=ok,
-        other=0.0,
-    ).to(acc_dtype)
-    xv = tl.load(
-        x_ptr + n * x_sn + c * x_sc + id_ * x_sd + ih * x_sh + iw * x_sw,
-        mask=ok,
-        other=0.0,
-    ).to(acc_dtype)
-    acc = tl.sum(tl.where(ok, g * xv, 0.0), axis=0)
-    tl.store(part_ptr + pid, acc)
+        id_ = od * sD - pD + kd * dD
+        ih = oh * sH - pH + kh * dH
+        iw = ow * sW - pW + kw * dW
+        ok = (
+            ok & (id_ >= 0) & (id_ < iD) & (ih >= 0) & (ih < iH) & (iw >= 0) & (iw < iW)
+        )
+        acc_dtype: tl.constexpr = tl.float64 if ACC_F64 else tl.float32
+        g = tl.load(
+            go_ptr + n * go_sn + c * go_sc + od * go_sd + oh * go_sh + ow * go_sw,
+            mask=ok,
+            other=0.0,
+        ).to(acc_dtype)
+        xv = tl.load(
+            x_ptr + n * x_sn + c * x_sc + id_ * x_sd + ih * x_sh + iw * x_sw,
+            mask=ok,
+            other=0.0,
+        ).to(acc_dtype)
+        acc = tl.sum(tl.where(ok, g * xv, 0.0), axis=0)
+        tl.store(part_ptr + pid, acc)
 
 
 @triton.jit
@@ -356,6 +361,7 @@ def _dw3d_gw_reduce_kernel(
     part_ptr,
     gw_ptr,
     nsplit,
+    taps,
     gw_sc,
     gw_sd,
     gw_sh,
@@ -366,19 +372,19 @@ def _dw3d_gw_reduce_kernel(
     SPLIT_BLOCK: tl.constexpr,
 ):
     """Reduce ``partial[tap, :]`` onto ``grad_weight`` at the tap's own offsets."""
-    tap = tl.program_id(0)
-    taps_k = kD * kH * kW
-    c = tap // taps_k
-    rem = tap - c * taps_k
-    kd = rem // (kH * kW)
-    kh = (rem // kW) - kd * kH
-    kw = rem - (kd * kH + kh) * kW
+    for tap in range(tl.program_id(0), taps, tl.num_programs(0)):
+        taps_k = kD * kH * kW
+        c = tap // taps_k
+        rem = tap - c * taps_k
+        kd = rem // (kH * kW)
+        kh = (rem // kW) - kd * kH
+        kw = rem - (kd * kH + kh) * kW
 
-    total = _sum_splits(part_ptr + tap * nsplit, nsplit, SPLIT_BLOCK)
-    tl.store(
-        gw_ptr + c * gw_sc + kd * gw_sd + kh * gw_sh + kw * gw_sw,
-        total.to(gw_ptr.dtype.element_ty),
-    )
+        total = _sum_splits(part_ptr + tap * nsplit, nsplit, SPLIT_BLOCK)
+        tl.store(
+            gw_ptr + c * gw_sc + kd * gw_sd + kh * gw_sh + kw * gw_sw,
+            total.to(gw_ptr.dtype.element_ty),
+        )
 
 
 @libentry()
@@ -400,25 +406,25 @@ def _dw3d_gb_kernel(
     BLOCK: tl.constexpr,
     ACC_F64: tl.constexpr,
 ):
-    """``grad_bias`` partial sums: one program per ``(c, split)``."""
-    pid = tl.program_id(0)
-    c = pid // nsplit
-    split = pid % nsplit
-    idx = split * BLOCK + tl.arange(0, BLOCK)
-    ok = idx < total
-    ow = idx % oW
-    t1 = idx // oW
-    oh = t1 % oH
-    t2 = t1 // oH
-    od = t2 % oD
-    n = t2 // oD
-    acc_dtype: tl.constexpr = tl.float64 if ACC_F64 else tl.float32
-    g = tl.load(
-        go_ptr + n * go_sn + c * go_sc + od * go_sd + oh * go_sh + ow * go_sw,
-        mask=ok,
-        other=0.0,
-    ).to(acc_dtype)
-    tl.store(part_ptr + pid, tl.sum(tl.where(ok, g, 0.0), axis=0))
+    """Write one partial sum per flattened (channel, split) pair."""
+    for pid in range(tl.program_id(0), NC * nsplit, tl.num_programs(0)):
+        c = pid // nsplit
+        split = pid % nsplit
+        idx = split * BLOCK + tl.arange(0, BLOCK)
+        ok = idx < total
+        ow = idx % oW
+        t1 = idx // oW
+        oh = t1 % oH
+        t2 = t1 // oH
+        od = t2 % oD
+        n = t2 // oD
+        acc_dtype: tl.constexpr = tl.float64 if ACC_F64 else tl.float32
+        g = tl.load(
+            go_ptr + n * go_sn + c * go_sc + od * go_sd + oh * go_sh + ow * go_sw,
+            mask=ok,
+            other=0.0,
+        ).to(acc_dtype)
+        tl.store(part_ptr + pid, tl.sum(tl.where(ok, g, 0.0), axis=0))
 
 
 @libentry()
@@ -427,13 +433,14 @@ def _dw3d_gb_reduce_kernel(
     part_ptr,
     gb_ptr,
     nsplit,
+    NC,
     gb_sc,
     SPLIT_BLOCK: tl.constexpr,
 ):
     """Reduce ``partial[c, :]`` onto ``grad_bias[c]``."""
-    c = tl.program_id(0)
-    total = _sum_splits(part_ptr + c * nsplit, nsplit, SPLIT_BLOCK)
-    tl.store(gb_ptr + c * gb_sc, total.to(gb_ptr.dtype.element_ty))
+    for c in range(tl.program_id(0), NC, tl.num_programs(0)):
+        total = _sum_splits(part_ptr + c * nsplit, nsplit, SPLIT_BLOCK)
+        tl.store(gb_ptr + c * gb_sc, total.to(gb_ptr.dtype.element_ty))
 
 
 def _as_int_triple(value, name):
@@ -449,7 +456,9 @@ def _run_split_reduce(partial, nsplit, out, reduce_kernel, taps, reduce_args):
     """Launch the per-tap reduction of ``partial`` (shape ``(taps, nsplit)``)."""
     # A single tl.arange over all splits can exceed Triton's tensor size limit.
     split_block = min(triton.next_power_of_2(nsplit), 4096)
-    reduce_kernel[(taps,)](partial, out, nsplit, *reduce_args, SPLIT_BLOCK=split_block)
+    reduce_kernel[_grid(taps)](
+        partial, out, nsplit, taps, *reduce_args, SPLIT_BLOCK=split_block
+    )
 
 
 def conv_depthwise3d_backward(
@@ -546,9 +555,11 @@ def conv_depthwise3d_backward(
     iW_pow2 = max(triton.next_power_of_2(iW), 16)
     BW = min(iW_pow2, _MAX_TILE_ELEMS)
     NCB = triton.cdiv(iW_pow2, BW)
+    num_planes = N * n_c * iD
     _dw3d_gi_autotuned[
-        lambda meta: (N * n_c * iD * triton.cdiv(iH, meta["ROWS"]) * NCB,)
+        lambda meta: _grid(num_planes * triton.cdiv(iH, meta["ROWS"]) * NCB)
     ](
+        num_planes,
         go,
         w,
         grad_input,
@@ -597,10 +608,11 @@ def conv_depthwise3d_backward(
     taps = n_c * kD * kH * kW
 
     gw_partial = torch.empty((taps, nsplit), dtype=part_dtype, device=go.device)
-    _dw3d_gw_kernel[(taps * nsplit,)](
+    _dw3d_gw_kernel[_grid(taps * nsplit)](
         go,
         x,
         gw_partial,
+        taps,
         window,
         nsplit,
         oD,
@@ -647,7 +659,7 @@ def conv_depthwise3d_backward(
 
     if grad_bias is not None:
         gb_partial = torch.empty((n_c, nsplit), dtype=part_dtype, device=go.device)
-        _dw3d_gb_kernel[(n_c * nsplit,)](
+        _dw3d_gb_kernel[_grid(n_c * nsplit)](
             go,
             gb_partial,
             window,
