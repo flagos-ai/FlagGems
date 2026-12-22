@@ -60,3 +60,14 @@ def test_ones_empty(shape, dtype):
     utils.gems_assert_equal(
         res_out, torch.ones(shape, dtype=dtype, device="cpu" if cfg.TO_CPU else device)
     )
+
+
+@pytest.mark.ones
+@pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
+@pytest.mark.parametrize("dtype", utils.COMPLEX_DTYPES)
+def test_ones_complex(shape, dtype):
+    res_out = flag_gems.ones(shape, dtype=dtype, device=flag_gems.device)
+
+    utils.gems_assert_equal(
+        res_out, torch.ones(shape, dtype=dtype, device="cpu" if cfg.TO_CPU else device)
+    )

@@ -325,6 +325,19 @@ def restride_dim(src, dim, shape, step=0, storage_offset=None):
     return src.as_strided(shape, strides, storage_offset)
 
 
+def real_view(tensor):
+    """A dense complex tensor as the real pairs it is stored as, from its first element."""
+    if tensor.is_conj():
+        # ``view_as_real`` refuses a conjugate view: an alias of its storage serves as well.
+        tensor = torch.empty(0, dtype=tensor.dtype, device=tensor.device).set_(
+            tensor.untyped_storage(),
+            tensor.storage_offset(),
+            tensor.shape,
+            tensor.stride(),
+        )
+    return torch.view_as_real(tensor)
+
+
 def cfggen():
     block_m = [1, 2, 4]
     block_n = [256, 1024, 2048, 4096]

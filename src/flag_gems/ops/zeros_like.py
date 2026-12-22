@@ -18,6 +18,7 @@ import torch
 
 from flag_gems.ops.zeros import _BLOCK_SIZE, _zeros_grid, zeros_kernel
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.shape_utils import real_view
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +33,7 @@ def zeros_like(
         dtype = x.dtype
     out = torch.empty_like(x, device=device, dtype=dtype)
     N = x.numel()
+    target, count = (real_view(out), 2 * N) if dtype.is_complex else (out, N)
     with torch_device_fn.device(x.device):
-        zeros_kernel[_zeros_grid(N)](out, N, BLOCK_SIZE=_BLOCK_SIZE)
+        zeros_kernel[_zeros_grid(count)](target, count, BLOCK_SIZE=_BLOCK_SIZE)
     return out
