@@ -98,13 +98,18 @@ def scaled_softmax_forward_kernel(
         m_old = m
         m = tl.maximum(m_old, m_new)
 
-        s_prev = tl.exp(m_old - m)
+        # A row whose scores are all -inf so far keeps m at -inf, and
+        # exp(-inf - -inf) is NaN; exponent arithmetic runs against a finite
+        # stand-in instead (#12649).
+        m_for_exp = tl.where(m == -float("inf"), 0.0, m)
+        s_prev = tl.exp(m_old - m_for_exp)
         exp_sum = exp_sum * s_prev
 
-        s_curr = tl.exp(s_block - m[:, None])
+        s_curr = tl.exp(s_block - m_for_exp[:, None])
         l_new = tl.sum(tl.where(mask, s_curr, 0.0), axis=1)
         exp_sum = exp_sum + l_new
 
+    m_for_exp = tl.where(m == -float("inf"), 0.0, m)
     exp_sum_inv = 1.0 / exp_sum
 
     out_row_start_ptr = (
@@ -129,7 +134,7 @@ def scaled_softmax_forward_kernel(
         )
 
         s_block = s_block * scale_factor
-        s_block = s_block - m[:, None]
+        s_block = s_block - m_for_exp[:, None]
         p_block = tl.exp(s_block)
         p_block = p_block * exp_sum_inv[:, None]
 
