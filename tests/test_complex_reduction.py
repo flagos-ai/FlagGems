@@ -432,16 +432,25 @@ def test_complex_reduction_nonfinite_device_contract(name, values):
         native = getattr(torch, name)(x)
     except RuntimeError as exc:
         if (
-            flag_gems.device != "musa"
-            or "SetMUTensorDType Unsupported tensor dtype: ComplexFloat" not in str(exc)
+            flag_gems.vendor_name == "kunlunxin"
+            and name == "sum"
+            and "[NOT IMPLEMENTED]: error code= 4" in str(exc)
+            and "eager_customized/sum.cpp" in str(exc)
         ):
+            # This native XMLIR entry cannot produce a complex64 reference.
+            # CPU complex sum in FP64 independently checks both components.
+            expected = torch.tensor(values, dtype=torch.complex128).sum().to(x.dtype)
+        elif flag_gems.device == "musa" and (
+            "SetMUTensorDType Unsupported tensor dtype: ComplexFloat" in str(exc)
+        ):
+            # MUSA's reference rejects complex64 here. These fixtures contain
+            # one +inf and otherwise positive real units, with zero imaginary
+            # inputs. Sum and mean preserve +inf + 0j; CUDA's complex product
+            # has an imaginary NaN from inf * 0, in either input order.
+            imag = float("nan") if name == "prod" else 0.0
+            expected = torch.tensor(complex(float("inf"), imag), dtype=torch.complex64)
+        else:
             raise
-        # MUSA's reference rejects complex64 here. These fixtures contain
-        # one +inf and otherwise positive real units, with zero imaginary
-        # inputs. Sum and mean preserve +inf + 0j; CUDA's complex product
-        # has an imaginary NaN from inf * 0, in either input order.
-        imag = float("nan") if name == "prod" else 0.0
-        expected = torch.tensor(complex(float("inf"), imag), dtype=torch.complex64)
     else:
         expected = native.cpu()
     with utils.scoped_reduction_registration(name):
