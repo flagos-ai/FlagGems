@@ -192,7 +192,11 @@ def test_registered_forward_backward(op):
     with torch.library._scoped_library("aten", "IMPL") as lib:
         flag_gems.only_enable(lib=lib, include=[included])
         actual = invoke()
-        if flag_gems.scatter_reduce.__module__ == "flag_gems.ops.scatter_reduce":
+        utils.gems_assert_close(actual, utils.to_reference(expected), actual.dtype)
+        if (
+            flag_gems.scatter_reduce.__module__ == "flag_gems.ops.scatter_reduce"
+            or flag_gems.vendor_name == "ascend"
+        ):
             assert type(actual.grad_fn).__name__ in (
                 "PointwiseBackwardFunctionBackward",
                 "IndexBackwardFunctionBackward",
@@ -200,7 +204,6 @@ def test_registered_forward_backward(op):
             with NoNativeCompute():
                 got = torch.autograd.grad(actual, xs, grad)
         else:
-            utils.gems_assert_close(actual, utils.to_reference(expected), actual.dtype)
             assert type(actual.grad_fn) is type(expected.grad_fn)
             got = torch.autograd.grad(actual, xs, grad)
     for a, b in zip(got, want):
