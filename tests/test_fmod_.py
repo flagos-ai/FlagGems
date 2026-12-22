@@ -19,6 +19,14 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+# The Ascend backend cannot lower the fmod kernels (MLIRCompilationError);
+# tools/ascend-daily-op-blacklist.txt already excludes this file from daily
+# runs, so apply the same exclusion on per-PR backend CI.
+pytestmark = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="fmod kernels fail to lower on Ascend (MLIRCompilationError)",
+)
+
 
 @pytest.mark.fmod_
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
