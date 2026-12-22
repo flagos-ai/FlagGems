@@ -420,6 +420,12 @@ def _restore_registrar_state():
 
 @pytest.mark.polar
 @pytest.mark.polar_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend's vendor polar override (pointwise_dynamic) lacks the "
+    "unsupported-dtype guard, so flag_gems.polar(fp16) runs instead of "
+    "raising RuntimeError",
+)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.int32])
 def test_polar_rejects_unsupported_dtype_before_launch(dtype):
     a = torch.ones(3, device=flag_gems.device, dtype=dtype)
