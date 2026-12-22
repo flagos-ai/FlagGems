@@ -44,7 +44,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.random_utils import philox_backend_seed_offset
 
@@ -99,6 +99,7 @@ def _random_u32_kernel(
     philox_seed,
     philox_offset,
     BLOCK: tl.constexpr,
+    SIGNED_REMAINDER: tl.constexpr,
 ):
     """Fill ``out_ptr`` with ``word % range + base`` from 32-bit words.
 
@@ -119,15 +120,15 @@ def _random_u32_kernel(
     _O = c0 * 0
     r0, r1, r2, r3 = tl.philox(philox_seed, c0, c1, _O, _O)
 
-    # ``range_``/``base`` arrive as int64 scalars; the modulo runs on the
-    # uint32 words (``range`` fits in 28 bits) and the offset is applied in
-    # int64 so negative bases stay exact.
-    rng = range_.to(tl.uint32)
+    # Ascend 910B does not lower dynamic unsigned remainder. Widen each
+    # uint32 word exactly before using signed remainder on that backend.
+    MOD_DTYPE: tl.constexpr = tl.int64 if SIGNED_REMAINDER else tl.uint32
+    rng = range_.to(MOD_DTYPE)
     b = base.to(tl.int64)
-    v0 = r0 % rng
-    v1 = r1 % rng
-    v2 = r2 % rng
-    v3 = r3 % rng
+    v0 = r0.to(MOD_DTYPE) % rng
+    v1 = r1.to(MOD_DTYPE) % rng
+    v2 = r2.to(MOD_DTYPE) % rng
+    v3 = r3.to(MOD_DTYPE) % rng
     v0 = v0.to(tl.int64) + b
     v1 = v1.to(tl.int64) + b
     v2 = v2.to(tl.int64) + b
@@ -166,6 +167,25 @@ def _random_u32_kernel(
     )
 
 
+@triton.jit
+def _u64_remainder_using_signed(word, divisor):
+    """Return the unsigned remainder using operations supported on Ascend."""
+    word_signed = word.to(tl.int64, bitcast=True)
+    divisor_signed = divisor.to(tl.int64, bitcast=True)
+    if divisor_signed > 0:
+        # Split the low bit off so the remaining unsigned word fits in int64.
+        high = (word_signed >> 1) & 0x7FFFFFFFFFFFFFFF
+        residue = high % divisor_signed
+        # Compute 2 * residue + low_bit - divisor without overflowing int64.
+        reduced = residue - (divisor_signed - residue - (word_signed & 1))
+        remainder = reduced + tl.where(reduced < 0, divisor_signed, 0)
+    else:
+        # A divisor of at least 2**63 can be subtracted at most once.
+        subtract = (word_signed < 0) & (word_signed >= divisor_signed)
+        remainder = word_signed - tl.where(subtract, divisor_signed, 0)
+    return remainder.to(tl.uint64, bitcast=True)
+
+
 @libentry()
 @triton.jit(do_not_specialize=["range_", "base", "philox_seed", "philox_offset"])
 def _random_u64_kernel(
@@ -177,6 +197,7 @@ def _random_u64_kernel(
     philox_offset,
     BLOCK: tl.constexpr,
     FULL: tl.constexpr,
+    SIGNED_REMAINDER: tl.constexpr,
 ):
     """Fill ``out_ptr`` with ``word % range + base`` from 64-bit words.
 
@@ -204,8 +225,14 @@ def _random_u64_kernel(
     else:
         rng = range_.to(tl.uint64)
         b = base.to(tl.uint64)
-        v0 = (w0 % rng + b).to(tl.int64, bitcast=True)
-        v1 = (w1 % rng + b).to(tl.int64, bitcast=True)
+        if SIGNED_REMAINDER:
+            rem0 = _u64_remainder_using_signed(w0, rng)
+            rem1 = _u64_remainder_using_signed(w1, rng)
+        else:
+            rem0 = w0 % rng
+            rem1 = w1 % rng
+        v0 = (rem0 + b).to(tl.int64, bitcast=True)
+        v1 = (rem1 + b).to(tl.int64, bitcast=True)
 
     OUT_DT: tl.constexpr = out_ptr.dtype.element_ty
     start = pid.to(tl.int64) * BLOCK * 2
@@ -398,6 +425,7 @@ def _launch_random_(out, range_, base, wide, generator):
     philox_seed, philox_offset = philox_backend_seed_offset(
         increment, generator=generator
     )
+    signed_remainder = device.vendor_name == "ascend"
     with torch_device_fn.device(out.device):
         if wide:
             # ``range_`` is unused (and unrepresentable) on the full-int64 path.
@@ -411,6 +439,7 @@ def _launch_random_(out, range_, base, wide, generator):
                 philox_offset,
                 BLOCK=block,
                 FULL=full,
+                SIGNED_REMAINDER=signed_remainder,
                 num_warps=8,
             )
         else:
@@ -422,6 +451,7 @@ def _launch_random_(out, range_, base, wide, generator):
                 philox_seed,
                 philox_offset,
                 BLOCK=block,
+                SIGNED_REMAINDER=signed_remainder,
                 num_warps=8,
             )
     return out
