@@ -616,6 +616,10 @@ def _cat_graph_backward(ctx, grad):
                 result = None
             start += size
         grads.append(result)
+    # The dispatcher can drop a trailing dim equal to the schema default.
+    # Tensor-list autograd requires one result for each argument it received.
+    if len(ctx.needs_input_grad) == 1:
+        return (grads,)
     return grads, None
 
 
