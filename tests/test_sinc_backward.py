@@ -64,6 +64,20 @@ def check(op, x, g, **kw):
         denom = cpu.square() * pi
         derivative = (phase * phase.cos() - phase.sin()) / denom
         expected_cpu = torch.where(denom == 0, 0, g.cpu() * derivative)
+    elif x.device.type == "npu" and x.dtype == torch.float32:
+        # Near zero the subtraction loses significant digits. Check the
+        # device trigonometric terms against CPU before reconstructing the
+        # quotient on CPU with the same rounded terms as the NPU.
+        phase = cpu * torch.pi
+        device_phase = phase.detach().to(x.device)
+        sine, cosine = device_phase.sin().cpu(), device_phase.cos().cpu()
+        torch.testing.assert_close(sine, phase.sin(), atol=2e-7, rtol=1.3e-6)
+        torch.testing.assert_close(cosine, phase.cos(), atol=2e-7, rtol=1.3e-6)
+        denom = cpu.square() * torch.pi
+        derivative = (phase * cosine - sine) / denom
+        reconstructed = torch.where(denom == 0, 0, g.cpu() * derivative)
+        native_cpu = torch.autograd.grad(native("sinc", cpu, **kw), cpu, g.cpu())[0]
+        expected_cpu = torch.where(phase.abs() < 0.5, reconstructed, native_cpu)
     else:
         expected_cpu = torch.autograd.grad(native("sinc", cpu, **kw), cpu, g.cpu())[0]
     # The CPU and CUDA sin/cos implementations differ near cancellation.
