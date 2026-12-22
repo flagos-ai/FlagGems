@@ -25,6 +25,7 @@ on:
       - opened
       - reopened
       - synchronize
+      - edited
   merge_group:
     branches:
       - master
@@ -84,7 +85,8 @@ jobs:
         if: github.event_name != 'merge_group'
         run: |
           python -m pytest tools/ci_checks/tests/test_pr_test_selection.py \
-            tools/ci_checks/tests/test_backend_test_workflow.py -q
+            tools/ci_checks/tests/test_backend_test_workflow.py \
+            tools/ci_checks/tests/test_pr_patrol.py -q
 
       - name: Test backend matrix resolution and helper syntax
         if: github.event_name != 'merge_group'
@@ -228,6 +230,10 @@ jobs:
         run: |
           python3 tools/ci_checks/check_performance_reference.py \
             --operators '${{ steps.derive.outputs.changed_operators }}'
+
+      - name: Check PR description template
+        if: github.event_name == 'pull_request'
+        run: python3 .github/scripts/check_pr_body.py
 
       - name: Verify required checks passed
         if: always() && github.event_name == 'pull_request'
