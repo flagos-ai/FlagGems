@@ -687,6 +687,10 @@ def prepare_index(inputs, p, slots):
     shape, dtype, device, n = (tuple(x.shape), x.dtype, x.device, x.numel())
     if not p.get("need_src", True):
         return None
+    if device.type == "npu" and p["reduce"] in ("amin", "amax"):
+        # CANN can count masked-out sources in the winner histogram.
+        # Use the general VJP, which sums explicit winner predicates.
+        return None
     if device.type == "npu" and n == 1 and inputs[1].numel() == 1:
         # Use the singleton VJP instead of an indirect one-element gather.
         return None
