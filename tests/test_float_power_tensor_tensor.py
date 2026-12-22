@@ -142,6 +142,46 @@ def test_bounded_exponent_guard(outside):
     _assert_result(_tensor_tensor_cpu(result), torch.float_power(base, exp))
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_float_power_small_bounded_tiles(dtype):
+    # Low bits around one must survive, and powers of two stay exact.
+    base = torch.tensor([2, 0.5, 1, 2, 4, 0.5, 0.25], dtype=dtype)
+    exponent = torch.tensor([2.0**-26, 2.0**-26, -4, -4, 3, 4, -2])
+    x = base.to(flag_gems.device)
+    y = exponent.to(flag_gems.device)
+    result = flag_gems.float_power_tensor_tensor(x, y)
+    golden = torch.float_power(base, exponent)
+    assert result.device == x.device == y.device
+    assert golden.device.type == "cpu"
+    actual = _tensor_tensor_cpu(result)
+    _assert_result(actual, golden)
+    assert actual[0] > 1.0 and actual[1] < 1.0
+    utils.gems_assert_equal(actual[2:], golden[2:])
+
+
+def test_float_power_normal_and_exceptional_tiles():
+    # Exercise both the bounded path and isolated exceptional subtiles,
+    # including a partial last tile and values on either side of one.
+    base = torch.linspace(0.25, 1.75, 131101, dtype=torch.float32)
+    exponent = torch.linspace(-4.0, 4.0, base.numel(), dtype=torch.float32)
+    base[3101:3106] = torch.tensor([0.0, -0.0, -1.0, float("inf"), float("nan")])
+    exponent[3101:3106] = torch.tensor([-1.0, 3.0, 0.5, -2.0, 0.0])
+    base[-1] = 0.5
+    exponent[-1] = 1025.0
+    base[50000:50003] = torch.tensor([1.0, 2.0, 0.5])
+    exponent[50000:50003] = 2.0**-26
+    a = base.to(flag_gems.device)
+    x = exponent.to(flag_gems.device)
+    actual = flag_gems.float_power_tensor_tensor(a, x)
+    expected = torch.float_power(base, exponent)
+    assert actual.device == a.device == x.device
+    assert expected.device.type == "cpu"
+    result = _tensor_tensor_cpu(actual)
+    _assert_result(result, expected)
+    assert result[50001] > 1.0 and result[50002] < 1.0
+    assert result[-1] == expected[-1]
+
+
 @pytest.mark.parametrize("complex_base", [True, False])
 def test_complex_broadcast(complex_base):
     """Test principal powers, mixed dtype promotion and lazy conjugation."""

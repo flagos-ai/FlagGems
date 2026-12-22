@@ -6,6 +6,7 @@ import struct
 
 import torch
 import triton
+import triton.experimental.tle as tle
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
@@ -525,8 +526,9 @@ def _power_words(
     exponent_tail,
     NORMAL: tl.constexpr,
     GUARD: tl.constexpr,
+    PAIR_LOG: tl.constexpr = False,
 ):
-    if NORMAL:
+    if NORMAL and not PAIR_LOG:
         log_hi, log_lo = _log2_narrow(mantissa, base_exponent)
     else:
         log_hi, log_lo = _log2_pair(mantissa, tail, base_exponent)
@@ -534,9 +536,21 @@ def _power_words(
     y_lo = product_error + log_hi * exponent_tail + log_lo * exponent
     if NORMAL:
         scale = tl.floor(y + 0.5).to(tl.int32)
-        magnitude, residual = _exp2_reduced(y - scale.to(tl.float32) + y_lo)
-        high, low = _normal_double(magnitude, scale)
-        return _apply_mantissa_residual(high, low, magnitude, residual, scale)
+        r = (y - scale.to(tl.float32)) + y_lo
+        magnitude, residual = _exp2_reduced(r)
+        # The reduced magnitude is in [2**-0.5, 2**0.5] up to rounding.
+        # Its correction is at most half an FP32 ulp. Only a negative
+        # correction on a word boundary can borrow from the high word.
+        bits = magnitude.to(tl.int32, bitcast=True)
+        # The sign of r identifies the spacing even when 2**r rounds to one.
+        factor = tl.where(r < 0.0, 9007199254740992.0, 4503599627370496.0)
+        delta = tl.floor(residual * factor + 0.5).to(tl.int32)
+        # The low word starts with the last three FP32 mantissa bits.
+        # Subtracting before shifting handles that borrow in one operation.
+        upper = (bits + (delta >> 31)) >> 3
+        high = ((scale + 896).to(tl.uint32) << 20) + upper.to(tl.uint32)
+        low = (bits.to(tl.uint32) << 29) + delta.to(tl.uint32, bitcast=True)
+        return high, low
 
     in_range = tl.abs(y) < 1200.0
     yr = tl.where(in_range, y, 0.0)
@@ -558,6 +572,84 @@ def _power_words(
 @triton.jit
 def _layout_value(word):
     return (word - 3) >> 1
+
+
+@triton.jit
+def _general_tile(
+    base,
+    exponent,
+    out,
+    start,
+    count,
+    shape,
+    base_strides,
+    exponent_strides,
+    BASE_WIDE: tl.constexpr,
+    EXPONENT_WIDE: tl.constexpr,
+    BASE_NEG: tl.constexpr,
+    EXPONENT_NEG: tl.constexpr,
+    GUARD: tl.constexpr,
+    NARROW: tl.constexpr,
+    ROOT: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    index = start + tl.arange(0, BLOCK)
+    valid = index < count
+    a_offset = index
+    b_offset = index
+    if len(shape):
+        remaining = index
+        a_offset = tl.full(index.shape, 0, index.dtype)
+        b_offset = tl.full(index.shape, 0, index.dtype)
+        for dim in tl.static_range(len(shape) - 1, -1, -1):
+            if dim == 0:
+                coordinate = remaining
+            else:
+                size = _layout_value(shape[dim])
+                coordinate = remaining % size
+                remaining //= size
+            a_offset += coordinate * _layout_value(base_strides[dim])
+            b_offset += coordinate * _layout_value(exponent_strides[dim])
+
+    m, mt, e, a_neg, a_zero, a_inf, a_nan = _load_base(
+        base, a_offset, valid, BASE_WIDE, BASE_NEG
+    )
+    x, xt, x_zero, x_nan, x_inf, x_neg, x_int, x_odd = _load_exponent(
+        exponent, b_offset, valid, EXPONENT_WIDE, EXPONENT_NEG
+    )
+    if NARROW and GUARD:
+        # Every nonzero finite base is at least 2**-149 and below 2**128.
+        # |x| <= 4 keeps finite outputs in the normal Double range.
+        # A tile with any failing lane follows the full-range algorithm.
+        bounded = tl.max(tl.where(x_nan | x_inf, 5.0, tl.abs(x)), 0) <= 4.0
+        if bounded:
+            hi, lo = _power_words(m, mt, e, x, xt, True, GUARD)
+        else:
+            hi, lo = _power_words(m, mt, e, x, xt, False, GUARD)
+    else:
+        hi, lo = _power_words(m, mt, e, x, xt, False, GUARD)
+
+    one = (e == 0) & (m == 1.0) & (mt == 0.0) & ~a_zero & ~a_inf & ~a_nan
+    gt_one = ((e > 0) | ((e == 0) & ~one) | a_inf) & ~a_zero
+    base_special = a_zero | a_inf
+    special = base_special | x_inf
+    hi = tl.where(base_special, tl.where(a_inf ^ x_neg, 0x7FF00000, 0), hi)
+    hi = tl.where(x_inf, tl.where(gt_one ^ x_neg, 0x7FF00000, 0), hi)
+    lo = tl.where(special, 0, lo)
+    hi |= tl.where(a_neg & x_int & x_odd & ~x_inf, 0x80000000, 0).to(tl.uint32)
+
+    nan = a_nan | x_nan | (a_neg & ~base_special & ~x_int & ~x_inf)
+    if ROOT:
+        # ATen Tensor_Scalar uses sqrt or rsqrt for these exponents.
+        # Preserve -0, including the sign of its reciprocal.
+        nan |= a_neg & ~a_zero
+        hi |= tl.where(a_zero & a_neg, 0x80000000, 0).to(tl.uint32)
+    unit = x_zero | (one & (~a_neg | x_inf))
+    hi = tl.where(unit, 0x3FF00000, tl.where(nan, 0x7FF80000, hi))
+    lo = tl.where(unit | nan, 0, lo)
+    words = tl.interleave(lo.to(tl.int32), hi.to(tl.int32))
+    pos = 2 * start + tl.arange(0, 2 * BLOCK)
+    tl.store(out + pos, words, pos < 2 * count)
 
 
 @triton.jit(do_not_specialize=["n", "shape", "base_strides", "exponent_strides"])
@@ -585,63 +677,86 @@ def _float_power_tensor_tensor_kernel(
     step = tl.num_programs(0)
     for tile in range(pid, end, step):
         start = (tile.to(tl.int64) if WIDE_INDEX else tile) * BLOCK
-        index = start + tl.arange(0, BLOCK)
-        valid = index < count
-        a_offset = index
-        b_offset = index
-        if len(shape):
-            remaining = index
-            a_offset = tl.full(index.shape, 0, index.dtype)
-            b_offset = tl.full(index.shape, 0, index.dtype)
-            for dim in tl.static_range(len(shape) - 1, -1, -1):
-                if dim == 0:
-                    coordinate = remaining
-                else:
-                    size = _layout_value(shape[dim])
-                    coordinate = remaining % size
-                    remaining //= size
-                a_offset += coordinate * _layout_value(base_strides[dim])
-                b_offset += coordinate * _layout_value(exponent_strides[dim])
-
-        m, mt, e, a_neg, a_zero, a_inf, a_nan = _load_base(
-            base, a_offset, valid, BASE_WIDE, BASE_NEG
-        )
-        x, xt, x_zero, x_nan, x_inf, x_neg, x_int, x_odd = _load_exponent(
-            exponent, b_offset, valid, EXPONENT_WIDE, EXPONENT_NEG
-        )
         if NARROW:
-            # Every nonzero finite base is at least 2**-149 and below 2**128.
-            # |x| <= 4 keeps finite outputs in the normal Double range.
-            # A tile with any failing lane follows the full-range algorithm.
-            bounded = tl.max(tl.where(x_nan | x_inf, 5.0, tl.abs(x)), 0) <= 4.0
-            if bounded:
-                hi, lo = _power_words(m, mt, e, x, xt, True, GUARD)
+            idx = start + tl.arange(0, BLOCK)
+            a = _as_float(tl.load(base + idx, idx < count, 1.0))
+            x = _as_float(tl.load(exponent + idx, idx < count, 0.0))
+            aw = a.to(tl.int32, bitcast=True)
+            if BASE_NEG:
+                aw ^= -2147483648
+            if EXPONENT_NEG:
+                x = (x.to(tl.int32, bitcast=True) ^ -2147483648).to(
+                    tl.float32, bitcast=True
+                )
+            # A positive normal base and |x| <= 4 guarantee a normal Double
+            # result. Check raw bits so NaNs never pass the range test.
+            bad = (aw < 0x00800000) | (aw >= 0x7F800000)
+            bad |= (x.to(tl.int32, bitcast=True) & 0x7FFFFFFF) > 0x40800000
+            # Reduce only exact 0/1 flags in half precision.
+            if tl.max(bad.to(tl.float16), 0) == 0.0:
+                m = ((aw & 0x007FFFFF) | 0x3F800000).to(tl.float32, bitcast=True)
+                e = (aw >> 23) - 127
+                zero = tl.full(x.shape, 0.0, tl.float32)
+                # Preserve the original logarithm at each tile size. Even
+                # with the paired logarithm the range proof permits normal
+                # packing without subnormal or overflow handling.
+                hi, lo = _power_words(m, zero, e, x, zero, True, GUARD, not GUARD)
+                # Concatenate in UB, then gather the little-endian pairs.
+                # The gather accepts FP32, so bitcast each word without rounding.
+                data = tl.full((2 * BLOCK,), 0, tl.int32)
+                data = tle.dsa.insert_slice(data, lo.to(tl.int32), [0], [BLOCK], [1])
+                data = tle.dsa.insert_slice(
+                    data, hi.to(tl.int32), [BLOCK], [BLOCK], [1]
+                )
+                lane = tl.arange(0, 2 * BLOCK)
+                pos = 2 * start + lane
+                words = tl.gather(
+                    data.to(tl.float32, bitcast=True),
+                    (lane >> 1) + (lane & 1) * BLOCK,
+                    0,
+                )
+                tl.store(out + pos, words.to(tl.int32, bitcast=True), pos < 2 * count)
             else:
-                hi, lo = _power_words(m, mt, e, x, xt, False, GUARD)
+                # Bound UB use on the full-range path.
+                SUB: tl.constexpr = BLOCK if BLOCK <= 512 else 512
+                for part in range(tl.cdiv(tl.minimum(count - start, BLOCK), SUB)):
+                    _general_tile(
+                        base,
+                        exponent,
+                        out,
+                        start + part * SUB,
+                        count,
+                        shape,
+                        base_strides,
+                        exponent_strides,
+                        BASE_WIDE,
+                        EXPONENT_WIDE,
+                        BASE_NEG,
+                        EXPONENT_NEG,
+                        GUARD,
+                        NARROW,
+                        ROOT,
+                        SUB,
+                    )
         else:
-            hi, lo = _power_words(m, mt, e, x, xt, False, GUARD)
-
-        one = (e == 0) & (m == 1.0) & (mt == 0.0) & ~a_zero & ~a_inf & ~a_nan
-        gt_one = ((e > 0) | ((e == 0) & ~one) | a_inf) & ~a_zero
-        base_special = a_zero | a_inf
-        special = base_special | x_inf
-        hi = tl.where(base_special, tl.where(a_inf ^ x_neg, 0x7FF00000, 0), hi)
-        hi = tl.where(x_inf, tl.where(gt_one ^ x_neg, 0x7FF00000, 0), hi)
-        lo = tl.where(special, 0, lo)
-        hi |= tl.where(a_neg & x_int & x_odd & ~x_inf, 0x80000000, 0).to(tl.uint32)
-
-        nan = a_nan | x_nan | (a_neg & ~base_special & ~x_int & ~x_inf)
-        if ROOT:
-            # ATen Tensor_Scalar uses sqrt or rsqrt for these exponents.
-            # Preserve -0, including the sign of its reciprocal.
-            nan |= a_neg & ~a_zero
-            hi |= tl.where(a_zero & a_neg, 0x80000000, 0).to(tl.uint32)
-        unit = x_zero | (one & (~a_neg | x_inf))
-        hi = tl.where(unit, 0x3FF00000, tl.where(nan, 0x7FF80000, hi))
-        lo = tl.where(unit | nan, 0, lo)
-        words = tl.interleave(lo.to(tl.int32), hi.to(tl.int32))
-        pos = 2 * start + tl.arange(0, 2 * BLOCK)
-        tl.store(out + pos, words, pos < 2 * count)
+            _general_tile(
+                base,
+                exponent,
+                out,
+                start,
+                count,
+                shape,
+                base_strides,
+                exponent_strides,
+                BASE_WIDE,
+                EXPONENT_WIDE,
+                BASE_NEG,
+                EXPONENT_NEG,
+                GUARD,
+                NARROW,
+                ROOT,
+                BLOCK,
+            )
 
 
 def _layout(base, exponent, shape):
@@ -736,17 +851,17 @@ def _forward(A, exponent, root=False, out=None):
     dims, base_strides, exponent_strides = _layout(A, exponent, shape)
     a_source, a_wide, a_span = _source_view(A)
     b_source, b_wide, b_span = _source_view(exponent)
-    # Wide lanes decode two words and need extra UB for strided gathers.
-    # Keep the larger tile for contiguous, narrow input pairs.
-    capacity = 64 if a_wide or b_wide or dims else 512
+    # Strided gathers and wide decoding need extra UB. For dense floating
+    # pairs, use the larger tile and split exceptional work into subtiles.
+    narrow_types = (torch.float16, torch.bfloat16, torch.float32)
+    narrow = not dims and A.dtype in narrow_types and exponent.dtype in narrow_types
+    capacity = 64 if a_wide or b_wide or dims else (2048 if narrow else 512)
     block = min(capacity, max(32, triton.next_power_of_2(triton.cdiv(n, CORE_NUM))))
     tiles = triton.cdiv(n, block)
     grid = min(CORE_NUM, tiles)
     wide_index = max(2 * n + 2 * block, a_span, b_span) >= 2**31
-    narrow_types = (torch.float16, torch.bfloat16, torch.float32)
-    # Amortize tile reductions across at least two vector repeats.
+    # Only guard subnormal conversion on larger full-range tiles.
     guard = block >= 128
-    narrow = guard and A.dtype in narrow_types and exponent.dtype in narrow_types
     with torch_device_fn.device(A.device):
         _float_power_tensor_tensor_kernel[(grid,)](
             a_source,
