@@ -241,7 +241,15 @@ def _mean_backward_check(
     if inp is None:
         inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     inp.requires_grad_(True)
-    ref_inp = utils.to_reference(inp, True)
+    empty_input = inp.numel() == 0
+    if empty_input:
+        # Empty reductions have a defined ATen result even when native device
+        # mean returns the wrong value. Use an independent CPU FP64 reference.
+        ref_inp = (
+            inp.detach().to(device="cpu", dtype=torch.float64).requires_grad_(True)
+        )
+    else:
+        ref_inp = utils.to_reference(inp, True)
 
     res_out = _mean_forward(
         flag_gems.mean_dim if dim is not None else flag_gems.mean,
@@ -256,7 +264,11 @@ def _mean_backward_check(
     assert res_out.grad_fn is not None
 
     out_grad = torch.randn(res_out.shape, dtype=res_out.dtype, device=flag_gems.device)
-    ref_grad = utils.to_reference(out_grad, True)
+    ref_grad = (
+        out_grad.to(device="cpu", dtype=ref_out.dtype)
+        if empty_input
+        else utils.to_reference(out_grad, True)
+    )
     ref_grad_inp = torch.autograd.grad(ref_out, ref_inp, ref_grad)[0]
     res_grad_inp = torch.autograd.grad(res_out, inp, out_grad)[0]
 
