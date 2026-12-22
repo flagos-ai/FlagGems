@@ -54,9 +54,22 @@ def _erfc_backward_reference(grad_output, x):
 
 
 def _assert_backward(res_grad, ref_grad):
-    """Bit-exact on NVIDIA; tolerance-based on CPU references and other vendors."""
+    """Bit-exact on NVIDIA; tolerance-based on CPU references and other vendors.
+
+    Non-NVIDIA vendors compute exp with their own vector builtin, which can
+    round 1-2 ULP away from the reference.  In fp16 a single ULP is ~1e-3
+    already (e.g. 0.000977 in [0.25, 0.5)), so the tight float32 tolerance is
+    far below one ULP and fails on numerically healthy results; those dtypes
+    get the repo-wide default ``atol`` (see ``assert_close``), while fp32 keeps
+    a tight tolerance since one ULP there is negligible.
+    """
     if utils.TO_CPU or flag_gems.vendor_name != "nvidia":
-        utils.gems_assert_close(res_grad, ref_grad, res_grad.dtype, atol=1e-4)
+        utils.gems_assert_close(
+            res_grad,
+            ref_grad,
+            res_grad.dtype,
+            atol=None if res_grad.dtype == torch.float32 else 1e-3,
+        )
     else:
         utils.gems_assert_equal(res_grad, ref_grad)
 
