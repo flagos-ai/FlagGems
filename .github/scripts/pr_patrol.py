@@ -80,7 +80,7 @@ STATUS_LABELS = {
 OPEN_PRS_QUERY = """
 query($owner: String!,$repo: String!, $cursor: String) {
   repository(owner:$owner, name: $repo) {
-    pullRequests(first: 50, states: OPEN, after:$cursor, orderBy: {field: UPDATED_AT, direction: DATE}) {
+    pullRequests(first: 50, states: OPEN, after:$cursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
       pageInfo {
         hasNextPage
         endCursor
