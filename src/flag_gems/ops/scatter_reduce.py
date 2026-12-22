@@ -52,10 +52,12 @@ def restore_scalar_layout(tensor, reference):
     return vector_to_scalar(tensor) if reference.ndim == 0 else tensor
 
 
-@triton.jit
-def _scalar_reduce_kernel(X, INDEX, S, Y, REDUCE: tl.constexpr, INCLUDE: tl.constexpr):
-    lane = tl.arange(0, 32)
-    live = lane == 0
+@triton.jit(do_not_specialize=["length"])
+def _scalar_reduce_kernel(
+    length, X, INDEX, S, Y, REDUCE: tl.constexpr, INCLUDE: tl.constexpr
+):
+    lane = tl.arange(0, 64)
+    live = lane < length
     index = tl.load(INDEX + lane, live, other=0)
     tl.device_assert(index == 0, "scalar scatter index must be zero")
     # One update cannot collide. Avoid the atomic product CAS and pointer
@@ -90,6 +92,7 @@ def scalar_reduce_forward(inp, dim, index, src, reduce, *, include_self=True):
     with torch_device_fn.device(inp.device):
         out = torch.empty_like(inp)
         _scalar_reduce_kernel[1,](
+            inp.numel(),
             inp,
             index,
             src,
@@ -419,12 +422,14 @@ def _finish_scatter_counts(
     tl.store(A + i, distributed, live)
 
 
-@triton.jit
-def _single_reduce_vjp(G, X, S, R, DX, DS, REDUCE: tl.constexpr, INCLUDE: tl.constexpr):
+@triton.jit(do_not_specialize=["length"])
+def _single_reduce_vjp(
+    length, G, X, S, R, DX, DS, REDUCE: tl.constexpr, INCLUDE: tl.constexpr
+):
     # A singleton has no collisions. Keep offset views on the vector path
     # without an indirect gather or an intermediate statistics buffer.
-    lane = tl.arange(0, 32)
-    live = lane == 0
+    lane = tl.arange(0, 64)
+    live = lane < length
     g = tl.load(G + lane, live, other=0).to(tl.float32)
     x = tl.load(X + lane, live, other=0).to(tl.float32)
     src = tl.load(S + lane, live, other=0).to(tl.float32)
@@ -471,7 +476,7 @@ def scatter_reduction(
     ):
         with torch_device_fn.device(self.device):
             _single_reduce_vjp[1,](
-                grad, self, src, result, dx, ds, reduce, include_self
+                self.numel(), grad, self, src, result, dx, ds, reduce, include_self
             )
         return dx, ds
     wide = (

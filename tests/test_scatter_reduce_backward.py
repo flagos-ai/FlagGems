@@ -475,6 +475,12 @@ def test_scalar_scatter_vjp(op, dtype, dim, registered, ranks, pair):
         args = (grad, x, dim, index, src)
         with NoNativeCompute():
             got_direct = direct(*args, reduction, include, expected)
+        # Compare the direct VJP before launching the registered forward so
+        # asynchronous failures are attributed to the correct kernel.
+        for direct_grad, cpu_grad in zip(got_direct, cpu_want):
+            utils.gems_assert_close(
+                direct_grad.cpu(), cpu_grad, dtype, atol=TOL[dtype][1], equal_nan=False
+            )
         with (
             torch.library._scoped_library("aten", "IMPL")
             if registered
