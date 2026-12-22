@@ -45,3 +45,13 @@ def wrap_scalar_to_dtype(scalar, dtype):
     info = torch.iinfo(dtype)
     bits = info.bits
     return (scalar - int(info.min)) % (2**bits) + int(info.min)
+
+
+def comparison_scalar(scalar, dtype):
+    """Round low-precision comparison thresholds before Triton specialization."""
+    if isinstance(scalar, float) and dtype in (torch.float16, torch.bfloat16):
+        from flag_gems.runtime import device
+
+        if device.vendor_name == "ascend":
+            return torch.tensor(scalar, dtype=dtype, device="cpu").item()
+    return wrap_scalar_to_dtype(scalar, dtype)

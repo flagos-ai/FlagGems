@@ -21,7 +21,7 @@ import triton.language as tl
 
 from flag_gems.utils import pointwise_dynamic
 from flag_gems.utils.comparison import check_comparison_write, comparison_backward
-from flag_gems.utils.scalar_utils import wrap_scalar_to_dtype
+from flag_gems.utils.scalar_utils import comparison_scalar, wrap_scalar_to_dtype
 
 logger = logging.getLogger(__name__)
 
@@ -72,7 +72,7 @@ def gt(A, B):
 
 def gt_scalar(A, B):
     logger.debug("GEMS GT_SCALAR")
-    return gt_func_scalar(A, wrap_scalar_to_dtype(B, A.dtype))
+    return gt_func_scalar(A, comparison_scalar(B, A.dtype))
 
 
 def gt_backward_(grad_output, other_shape=None, *, other_dtype=None, need_self=True):
