@@ -12,15 +12,97 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import logging
+import os
 
 import torch
 import triton
 import triton.language as tl
 
-from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
+
+# Per-process cache of CompiledKernel handles; direct launch skips LibEntry per-call argument bucketing.
+_KERNEL_LAUNCH_CACHE = {}
+_KERNEL_LAUNCH_CACHE_PID = None
+_LAUNCH_NW4 = {"num_warps": 4}
+_LAUNCH_NW2 = {"num_warps": 2}
+_LAUNCH_COPY = {"num_warps": 4, "num_stages": 1}
+_LAUNCH_NO_OPTS = {}
+
+
+def _cdiv(x, y):
+    return (x + y - 1) // y
+
+
+def _next_pow2(x):
+    if x <= 1:
+        return 1
+    return 1 << (x - 1).bit_length()
+
+
+def _launch_cached(
+    entry, grid, rt_args, const_names, const_vals, launch_opts, key=None
+):
+    """Launch ``entry`` via a cached CompiledKernel; rt_args and const_vals follow signature order."""
+    global _KERNEL_LAUNCH_CACHE_PID
+    pid = os.getpid()
+    if pid != _KERNEL_LAUNCH_CACHE_PID:
+        _KERNEL_LAUNCH_CACHE.clear()
+        _KERNEL_LAUNCH_CACHE_PID = pid
+    entry_id = id(entry)
+    entry_cache = _KERNEL_LAUNCH_CACHE.get(entry_id)
+    if entry_cache is None:
+        entry_cache = {}
+        _KERNEL_LAUNCH_CACHE[entry_id] = entry_cache
+    if key is None:
+        parts = []
+        for arg in rt_args:
+            if isinstance(arg, torch.Tensor):
+                parts.append((arg.dtype, (arg.data_ptr() & 15) == 0))
+            else:
+                parts.append(arg)
+        key = tuple(parts)
+    cache_key = (key, const_vals, grid, id(launch_opts))
+    plan = entry_cache.get(cache_key)
+    if plan is None:
+        kw = dict(zip(const_names, const_vals))
+        kw.update(launch_opts)
+        res = entry.run(*rt_args, grid=grid, warmup=False, **kw)
+        kernel = res[0] if isinstance(res, tuple) else res
+        if len(grid) == 1:
+            grid3 = (grid[0], 1, 1)
+        elif len(grid) == 2:
+            grid3 = (grid[0], grid[1], 1)
+        else:
+            grid3 = grid
+        entry_cache[cache_key] = (
+            kernel.run,
+            kernel.function,
+            kernel.packed_metadata,
+            grid3,
+            kernel,
+        )
+    else:
+        launcher, function, packed_metadata, grid3, kernel = plan
+        if triton.knobs.runtime.launch_enter_hook is None:
+            stream = torch.gcu.current_stream(torch.gcu.current_device()).gcu_stream
+            launcher(
+                grid3[0],
+                grid3[1],
+                grid3[2],
+                stream,
+                function,
+                packed_metadata,
+                None,
+                None,
+                None,
+                *rt_args,
+                *const_vals,
+            )
+        else:
+            kernel[grid3](*rt_args, *const_vals)
+
 
 # Backward of ``_index_put_impl_`` (derivatives.yaml:886-899):
 #   grad_self   = accumulate ? grad : grad.index_put(indices, zeros_like(values), False)
@@ -53,43 +135,29 @@ _MAX_GRID_Y = 255
 
 @libentry()
 @triton.jit
-def _mark_kernel(
-    idx0,
-    idx1,
-    idx2,
-    idx3,
-    flag_ptr,
+def _scatter_rows_kernel(
+    values_ptr,
+    out_ptr,
+    idx_ptr,
     idx_len,
-    s0,
-    s1,
-    s2,
-    s3,
-    d0,
-    d1,
-    d2,
-    d3,
-    N_IDX: tl.constexpr,
-    BLOCK: tl.constexpr,
+    sub,
+    inner,
+    BLOCK_C: tl.constexpr,
+    K: tl.constexpr,
 ):
     pid = tl.program_id(axis=0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    m = offs < idx_len
-    i0 = tl.load(idx0 + offs, mask=m, other=0).to(tl.int64)
-    i0 = tl.where(i0 < 0, i0 + d0, i0)
-    s = i0 * s0
-    if N_IDX >= 2:
-        i1 = tl.load(idx1 + offs, mask=m, other=0).to(tl.int64)
-        i1 = tl.where(i1 < 0, i1 + d1, i1)
-        s += i1 * s1
-    if N_IDX >= 3:
-        i2 = tl.load(idx2 + offs, mask=m, other=0).to(tl.int64)
-        i2 = tl.where(i2 < 0, i2 + d2, i2)
-        s += i2 * s2
-    if N_IDX >= 4:
-        i3 = tl.load(idx3 + offs, mask=m, other=0).to(tl.int64)
-        i3 = tl.where(i3 < 0, i3 + d3, i3)
-        s += i3 * s3
-    tl.store(flag_ptr + s, 1, mask=m)
+    pid_y = tl.program_id(axis=1)
+    cols = pid_y * BLOCK_C + tl.arange(0, BLOCK_C)
+    mc = cols < inner
+    base_row = pid * K
+    for k in tl.static_range(K):
+        row = base_row + k
+        m = row < idx_len
+        idx = tl.load(idx_ptr + row, mask=m, other=0)
+        idx = tl.where(idx < 0, idx + sub, idx)
+        idx = tl.where(idx >= 0, tl.minimum(idx, sub - 1), 0)
+        v = tl.load(values_ptr + row.to(tl.int64) * inner + cols, mask=mc & m)
+        tl.store(out_ptr + idx.to(tl.int64) * inner + cols, v, mask=mc & m)
 
 
 @libentry()
@@ -100,13 +168,13 @@ def _copy_zero_kernel(
     flag_ptr,
     sub,
     inner,
+    COPY_ONLY: tl.constexpr,
     BLOCK_Q: tl.constexpr,
     BLOCK_C: tl.constexpr,
 ):
     pid_q = tl.program_id(axis=0)
     q = pid_q * BLOCK_Q + tl.arange(0, BLOCK_Q)
     mq = q < sub
-    f = tl.load(flag_ptr + q, mask=mq, other=1)
     num_c = (inner + BLOCK_C - 1) // BLOCK_C
     # grid.y is hardware-capped at 255, so sweep column blocks with a strided loop.
     for c_blk in tl.range(tl.program_id(axis=1), num_c, tl.num_programs(axis=1)):
@@ -114,10 +182,13 @@ def _copy_zero_kernel(
         mc = c < inner
         m2 = mq[:, None] & mc[None, :]
         offs = q[:, None].to(tl.int64) * inner + c[None, :]
-        # Indexed sub-blocks are masked out of the load (other=0.0), so they are
-        # written as zeros; unindexed sub-blocks are copied verbatim.  One pass
-        # replaces the reference's clone + index_put(zeros) pair.
-        vals = tl.load(src_ptr + offs, mask=m2 & (f[:, None] == 0), other=0.0)
+        if COPY_ONLY:
+            vals = tl.load(src_ptr + offs, mask=m2)
+        else:
+            # Indexed sub-blocks are masked out of the load (other=0.0), so they are
+            # written as zeros; unindexed sub-blocks are copied verbatim.
+            f = tl.load(flag_ptr + q, mask=mq, other=1)
+            vals = tl.load(src_ptr + offs, mask=m2 & (f[:, None] == 0), other=0.0)
         tl.store(dst_ptr + offs, vals, mask=m2)
 
 
@@ -126,6 +197,7 @@ def _copy_zero_kernel(
 def _gather_kernel(
     src_ptr,
     dst_ptr,
+    zero_ptr,
     idx0,
     idx1,
     idx2,
@@ -141,6 +213,7 @@ def _gather_kernel(
     d2,
     d3,
     N_IDX: tl.constexpr,
+    ZERO_SELF: tl.constexpr,
     BLOCK_I: tl.constexpr,
     BLOCK_C: tl.constexpr,
 ):
@@ -149,18 +222,22 @@ def _gather_kernel(
     mi = i < idx_len
     g0 = tl.load(idx0 + i, mask=mi, other=0).to(tl.int64)
     g0 = tl.where(g0 < 0, g0 + d0, g0)
+    g0 = tl.where(g0 >= 0, tl.minimum(g0, d0 - 1), 0)
     src = g0 * s0
     if N_IDX >= 2:
         g1 = tl.load(idx1 + i, mask=mi, other=0).to(tl.int64)
         g1 = tl.where(g1 < 0, g1 + d1, g1)
+        g1 = tl.where(g1 >= 0, tl.minimum(g1, d1 - 1), 0)
         src += g1 * s1
     if N_IDX >= 3:
         g2 = tl.load(idx2 + i, mask=mi, other=0).to(tl.int64)
         g2 = tl.where(g2 < 0, g2 + d2, g2)
+        g2 = tl.where(g2 >= 0, tl.minimum(g2, d2 - 1), 0)
         src += g2 * s2
     if N_IDX >= 4:
         g3 = tl.load(idx3 + i, mask=mi, other=0).to(tl.int64)
         g3 = tl.where(g3 < 0, g3 + d3, g3)
+        g3 = tl.where(g3 >= 0, tl.minimum(g3, d3 - 1), 0)
         src += g3 * s3
     num_c = (inner + BLOCK_C - 1) // BLOCK_C
     # grid.y is hardware-capped at 255, so sweep column blocks with a strided loop.
@@ -170,6 +247,18 @@ def _gather_kernel(
         vals = tl.load(src_ptr + src[:, None] + c[None, :], mask=m2)
         dst_off = i[:, None].to(tl.int64) * inner + c[None, :]
         tl.store(dst_ptr + dst_off, vals, mask=m2)
+        if ZERO_SELF:
+            tl.store(zero_ptr + src[:, None] + c[None, :], 0.0, mask=m2)
+
+
+def _gather_block_c(inner):
+    return min(_next_pow2(max(inner, 1)), _MAX_INNER_BLOCK)
+
+
+def _gather_block_i(idx_len, block_c):
+    bi = _next_pow2(_cdiv(idx_len, 32))
+    bi = max(16, min(64, bi))
+    return max(1, min(bi, 16384 // max(block_c, 1)))
 
 
 def _prod(xs):
@@ -220,6 +309,110 @@ def index_put_impl_backward_(
         ``self`` and ``grad_values`` has the shape of ``values``.
     """
     logger.debug("GEMS_ENFLAME_GCU400 INDEX_PUT_IMPL_BACKWARD_")
+
+    if (
+        isinstance(grad_output, torch.Tensor)
+        and grad_output.ndim >= 1
+        and grad_output.shape[0] > 0
+        and grad_output.is_contiguous()
+        and not grad_output.is_complex()
+        and isinstance(indices, (list, tuple))
+        and len(indices) == 1
+        and isinstance(indices[0], torch.Tensor)
+    ):
+        idx = indices[0]
+        if (
+            idx.dtype in (torch.int64, torch.int32)
+            and idx.ndim == 1
+            and idx.is_contiguous()
+            and idx.device == grad_output.device
+            and (grad_output.data_ptr() & 15) == 0
+            and (idx.data_ptr() & 15) == 0
+        ):
+            M = idx.numel()
+            sub = grad_output.shape[0]
+            inner = grad_output.numel() // sub
+            grad_values = torch.empty(
+                (M,) + tuple(grad_output.shape[1:]),
+                dtype=grad_output.dtype,
+                device=grad_output.device,
+            )
+            zero_self = False
+            if accumulate:
+                grad_self = grad_output
+            else:
+                grad_self = torch.empty_like(grad_output)
+                if M > 0 and inner > 0:
+                    block_c = _gather_block_c(inner)
+                    block_q = max(1, min(4096 // block_c, 64))
+                    grid_c = (
+                        _cdiv(sub, block_q),
+                        min(_cdiv(inner, block_c), _MAX_GRID_Y),
+                    )
+                    _launch_cached(
+                        _copy_zero_kernel,
+                        grid_c,
+                        (grad_output, grad_self, grad_self, sub, inner),
+                        ("COPY_ONLY", "BLOCK_Q", "BLOCK_C"),
+                        (True, block_q, block_c),
+                        _LAUNCH_NW4,
+                        key=(
+                            grad_output.dtype,
+                            grad_self.dtype,
+                            sub,
+                            inner,
+                            block_q,
+                            block_c,
+                        ),
+                    )
+                    zero_self = True
+                else:
+                    grad_self.copy_(grad_output)
+            if M > 0 and inner > 0:
+                block_c = _gather_block_c(inner)
+                block_i = _gather_block_i(M, block_c)
+                grid_g = (
+                    _cdiv(M, block_i),
+                    min(_cdiv(inner, block_c), _MAX_GRID_Y),
+                )
+                stride0 = grad_output.stride(0)
+                _launch_cached(
+                    _gather_kernel,
+                    grid_g,
+                    (
+                        grad_output,
+                        grad_values,
+                        grad_self,
+                        idx,
+                        idx,
+                        idx,
+                        idx,
+                        M,
+                        inner,
+                        stride0,
+                        0,
+                        0,
+                        0,
+                        sub,
+                        1,
+                        1,
+                        1,
+                    ),
+                    ("N_IDX", "ZERO_SELF", "BLOCK_I", "BLOCK_C"),
+                    (1, zero_self, block_i, block_c),
+                    _LAUNCH_NW4,
+                    key=(
+                        grad_output.dtype,
+                        idx.dtype,
+                        M,
+                        inner,
+                        stride0,
+                        sub,
+                        block_c,
+                        block_i,
+                    ),
+                )
+            return grad_self, grad_values
 
     indices = list(indices)
     grad_output = grad_output.contiguous()
@@ -274,24 +467,52 @@ def index_put_impl_backward_(
         dtype=grad_output.dtype,
         device=grad_output.device,
     )
-    if idx_len > 0 and inner > 0:
+
+    zero_self = False
+    if accumulate:
+        grad_self = grad_output.contiguous()
+    else:
+        grad_self = torch.empty_like(grad_output)
+        if sub > 0 and inner > 0 and idx_len > 0:
+            block_c = _gather_block_c(inner)
+            block_q = max(1, min(4096 // block_c, 64))
+            grid_c = (
+                _cdiv(sub, block_q),
+                min(_cdiv(inner, block_c), _MAX_GRID_Y),
+            )
+            _launch_cached(
+                _copy_zero_kernel,
+                grid_c,
+                (grad_output, grad_self, grad_self, sub, inner),
+                ("COPY_ONLY", "BLOCK_Q", "BLOCK_C"),
+                (True, block_q, block_c),
+                _LAUNCH_NW4,
+            )
+            zero_self = True
+        else:
+            # Nothing is indexed: the whole gradient copies through.
+            grad_self.copy_(grad_output)
+
+    if idx_len > 0 and inner > 0 and sub > 0:
         gstrides = [grad_output.stride(d) for d in range(n)]
         s_args = [gstrides[d] if d < n else 0 for d in range(_MAX_NIDX)]
         idxs = [
             tensor_indices[d] if d < n else tensor_indices[0] for d in range(_MAX_NIDX)
         ]
         dims = [shp[d] if d < n else 1 for d in range(_MAX_NIDX)]
-        block_c = min(triton.next_power_of_2(max(inner, 1)), _MAX_INNER_BLOCK)
-        block_i = max(1, min(4096 // block_c, 64))
-        with torch_device_fn.device(grad_output.device):
-            _gather_kernel[
-                (
-                    triton.cdiv(idx_len, block_i),
-                    min(triton.cdiv(inner, block_c), _MAX_GRID_Y),
-                )
-            ](
+        block_c = _gather_block_c(inner)
+        block_i = _gather_block_i(idx_len, block_c)
+        grid_g = (
+            _cdiv(idx_len, block_i),
+            min(_cdiv(inner, block_c), _MAX_GRID_Y),
+        )
+        _launch_cached(
+            _gather_kernel,
+            grid_g,
+            (
                 grad_output,
                 grad_values,
+                grad_self,
                 idxs[0],
                 idxs[1],
                 idxs[2],
@@ -306,69 +527,12 @@ def index_put_impl_backward_(
                 dims[1],
                 dims[2],
                 dims[3],
-                N_IDX=n,
-                BLOCK_I=block_i,
-                BLOCK_C=block_c,
-                num_warps=4,
-            )
-
-    # grad_self
-    if accumulate:
-        grad_self = grad_output
-        return grad_self.contiguous(), grad_values
-
-    grad_self = torch.empty_like(grad_output)
-    if sub == 0 or inner == 0 or idx_len == 0:
-        # Nothing is indexed: the whole gradient copies through.
-        grad_self.copy_(grad_output)
-        return grad_self, grad_values
-
-    flags = torch.zeros(sub, dtype=torch.int32, device=grad_output.device)
-    sub_strides = [0] * n
-    acc = 1
-    for d in range(n - 1, -1, -1):
-        sub_strides[d] = acc
-        acc *= shp[d]
-    s_args = [sub_strides[d] if d < n else 0 for d in range(_MAX_NIDX)]
-    idxs = [tensor_indices[d] if d < n else tensor_indices[0] for d in range(_MAX_NIDX)]
-    block_c = min(triton.next_power_of_2(max(inner, 1)), _MAX_INNER_BLOCK)
-    block_q = max(1, min(4096 // block_c, 64))
-    with torch_device_fn.device(grad_output.device):
-        dims = [shp[d] if d < n else 1 for d in range(_MAX_NIDX)]
-        _mark_kernel[(triton.cdiv(idx_len, 1024),)](
-            idxs[0],
-            idxs[1],
-            idxs[2],
-            idxs[3],
-            flags,
-            idx_len,
-            s_args[0],
-            s_args[1],
-            s_args[2],
-            s_args[3],
-            dims[0],
-            dims[1],
-            dims[2],
-            dims[3],
-            N_IDX=n,
-            BLOCK=1024,
-            num_warps=4,
+            ),
+            ("N_IDX", "ZERO_SELF", "BLOCK_I", "BLOCK_C"),
+            (n, zero_self, block_i, block_c),
+            _LAUNCH_NW4,
         )
-        _copy_zero_kernel[
-            (
-                triton.cdiv(sub, block_q),
-                min(triton.cdiv(inner, block_c), _MAX_GRID_Y),
-            )
-        ](
-            grad_output,
-            grad_self,
-            flags,
-            sub,
-            inner,
-            BLOCK_Q=block_q,
-            BLOCK_C=block_c,
-            num_warps=4,
-        )
+
     return grad_self, grad_values
 
 

@@ -162,6 +162,10 @@ def cat(
 
     if _needs_graph_op(tuple(A)):
         return _generic_cat(A, dim)
+    return _cat_impl(A, dim)
+
+
+def _cat_impl(A, dim):
     A, dim, device, dtype, out_shape = _prepare_cat_inputs(A, dim)
 
     if len(A) == 0:

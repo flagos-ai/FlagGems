@@ -8,6 +8,7 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime  # noqa: F401
+from flag_gems.ops.ormqr import ormqr_backward
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
@@ -955,6 +956,21 @@ def _ormqr_wy_left_apply_kernel(
             )
 
 
+class _OrmqrFunction(torch.autograd.Function):
+
+    @staticmethod
+    def forward(ctx, a, tau, other, left, transpose):
+        ctx.save_for_backward(a, tau, other)
+        ctx.left, ctx.transpose = (left, transpose)
+        return _ormqr_raw(a, tau, other, left=left, transpose=transpose)
+
+    @staticmethod
+    def backward(ctx, grad):
+        a, tau, other = ctx.saved_tensors
+        da, dt, dc = ormqr_backward(a, tau, other, grad, ctx.left, ctx.transpose)
+        return (da, dt, dc, None, None)
+
+
 def ormqr(input, tau, other, left=True, transpose=False):
     """
     Computes the matrix-matrix multiplication of a product of Householder matrices
@@ -967,7 +983,7 @@ def ormqr(input, tau, other, left=True, transpose=False):
     If transpose is True then op is the conjugate transpose, otherwise identity.
 
     Strategy:
-    - Small matrices (<=256 in both dims): tiled resident kernel — each program
+    - Small matrices (<=256 in both dims): tiled resident kernel; each program
       owns one column/row tile of C resident on-chip and applies all reflectors
     - Large matrices: tiled streaming kernel with grid over col/row tiles; the
       reflector loop runs inside the kernel (one launch total)
@@ -986,11 +1002,16 @@ def ormqr(input, tau, other, left=True, transpose=False):
         The result of the matrix multiplication.
     """
     logger.debug("GEMS_ENFLAME_GCU400 ORMQR")
-    assert input.dtype in (
-        torch.float32,
-        torch.float64,
-    ), f"ormqr only supports float32 and float64, got {input.dtype}"
+    if input.dtype not in (torch.float32, torch.float64):
+        raise RuntimeError("ormqr supports only float32 and float64 inputs")
+    if tau.dtype != input.dtype or other.dtype != input.dtype:
+        raise RuntimeError("ormqr expects input, tau and other to have the same dtype")
+    if torch.is_grad_enabled() and any(t.requires_grad for t in (input, tau, other)):
+        return _OrmqrFunction.apply(input, tau, other, left, transpose)
+    return _ormqr_raw(input, tau, other, left=left, transpose=transpose)
 
+
+def _ormqr_raw(input, tau, other, left=True, transpose=False):
     # Make contiguous output copy
     C = other.clone().contiguous()
     input_c = input.contiguous()
