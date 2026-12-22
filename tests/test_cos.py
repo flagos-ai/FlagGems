@@ -87,6 +87,43 @@ def test_cos_backward(shape, dtype):
 
 @pytest.mark.cos_backward
 @needs_generic_autograd
+@pytest.mark.parametrize("grad_requires_grad", [False, True])
+def test_cos_backward_double_backward(grad_requires_grad):
+    x = torch.tensor([0.0, 0.75, -2.0], device=flag_gems.device)
+    grad = x.new_tensor([1.0, -0.5, 3.0])
+    grad_grad = x.new_tensor([2.0, 1.5, -1.0])
+
+    def double_backward(op, inp, g, gg):
+        inp = inp.detach().requires_grad_()
+        g = g.detach().requires_grad_(grad_requires_grad)
+        (dx,) = torch.autograd.grad(op(inp), inp, g, create_graph=True)
+        targets = (inp, g) if grad_requires_grad else (inp,)
+        return torch.autograd.grad(dx, targets, gg)
+
+    ref = double_backward(
+        torch.cos,
+        utils.to_reference(x),
+        utils.to_reference(grad),
+        utils.to_reference(grad_grad),
+    )
+    result = double_backward(flag_gems.cos, x, grad, grad_grad)
+    for actual, expected in zip(result, ref):
+        utils.gems_assert_close(actual, expected, x.dtype)
+
+
+@pytest.mark.cos_backward
+def test_cos_backward_high_rank_mixed_dtype():
+    # More than eight non-contiguous dimensions require the contiguous fallback.
+    x = torch.randn((2,) * 9, dtype=torch.float16, device=flag_gems.device)
+    x = x.transpose(0, 8)
+    grad = torch.randn((2, 1), dtype=torch.float32, device=x.device).expand_as(x)
+    ref_x = utils.to_reference(x).float().requires_grad_()
+    (ref,) = torch.autograd.grad(torch.cos(ref_x), ref_x, utils.to_reference(grad))
+    utils.gems_assert_close(flag_gems.cos_backward(grad, x), ref, torch.float32)
+
+
+@pytest.mark.cos_backward
+@needs_generic_autograd
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_cos_backward_expanded_grad(dtype):
     """An expanded upstream gradient is non-contiguous and must not be read linearly."""

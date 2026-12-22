@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.cos_backward import cos_backward
 from flag_gems.utils import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
@@ -29,6 +30,27 @@ def cos_func(x):
     return tl.cos(x.to(tl.float32))
 
 
+@pointwise_dynamic(promotion_methods=[(0, 1, 2, "DEFAULT")])
+@triton.jit
+def _cos_double_backward(x, grad, grad_grad):
+    dtype: tl.constexpr = tl.float64 if x.dtype == tl.float64 else tl.float32
+    return -tl.cos(x.to(dtype)).to(x.dtype) * (grad * grad_grad)
+
+
+class _CosBackward(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, grad):
+        ctx.save_for_backward(x, grad)
+        return cos_backward(grad, x)
+
+    @staticmethod
+    def backward(ctx, grad_grad):
+        x, grad = ctx.saved_tensors
+        dx = _cos_double_backward(x, grad, grad_grad)
+        dg = cos_backward(grad_grad, x) if ctx.needs_input_grad[1] else None
+        return dx, dg
+
+
 class CosFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, A):
@@ -37,11 +59,10 @@ class CosFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        # ``aten::cos`` has no standalone backward operator, so the gradient
-        # runs a Triton kernel from ``flag_gems.ops.cos_backward``.
         (A,) = ctx.saved_tensors
-        from flag_gems.ops.cos_backward import cos_backward
-
+        # With create_graph=True, even a constant grad_output needs a path to A.
+        if torch.is_grad_enabled():
+            return _CosBackward.apply(A, grad_output)
         return cos_backward(grad_output, A)
 
 
