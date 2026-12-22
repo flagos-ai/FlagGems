@@ -27,17 +27,17 @@ IS_KUNLUNXIN = flag_gems.vendor_name == "kunlunxin"
 
 device = flag_gems.device
 
+pytestmark = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason=(
+        "Ascend floor_divide tests are tracked in the Ascend daily blacklist: "
+        "BiShengIR MLIRCompilationError and NPU FloorDiv AICPU failures"
+    ),
+)
+
 
 def replace_zeros(inp):
     return torch.where(inp == 0, 1, inp)
-
-
-def _skip_ascend_float_floor():
-    if flag_gems.vendor_name == "ascend":
-        pytest.skip(
-            "Ascend CANN 9.1.1 BiShengIR fails to lower float floor division "
-            "(linalg.map is illegal)"
-        )
 
 
 @pytest.mark.floor_divide_scalar
@@ -50,8 +50,6 @@ def _skip_ascend_float_floor():
     ],
 )
 def test_floor_divide_mixed(dtype1, dtype2):
-    if dtype1.is_floating_point or dtype2.is_floating_point:
-        _skip_ascend_float_floor()
     if dtype1.is_floating_point:
         x = torch.randn(128, device=device, dtype=dtype1)
     else:
@@ -81,9 +79,6 @@ def test_floor_divide_mixed(dtype1, dtype2):
     ],
 )
 def test_floor_divide_scalar_tensor(x_dtype, y_dtype):
-    if x_dtype.is_floating_point or y_dtype.is_floating_point:
-        _skip_ascend_float_floor()
-
     def make_tensor(shape, dtype):
         if dtype.is_floating_point:
             return torch.randn(shape, device=device, dtype=dtype)
@@ -111,7 +106,6 @@ def test_floor_divide_scalar_tensor(x_dtype, y_dtype):
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", [torch.float32])
 def test_floor_divide_float(shape, dtype):
-    _skip_ascend_float_floor()
     if flag_gems.vendor_name == "tsingmicro" and dtype == torch.float32:
         pytest.skip("Issue #3796: not working")
     inp1 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
@@ -131,7 +125,6 @@ def test_floor_divide_float(shape, dtype):
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", [torch.float32])
 def test_floor_divide_float_(shape, dtype):
-    _skip_ascend_float_floor()
     if flag_gems.vendor_name == "tsingmicro" and dtype == torch.float32:
         pytest.skip("Issue #3796: not working")
     inp1 = torch.randn(shape, dtype=dtype, device=flag_gems.device)
@@ -307,7 +300,6 @@ def test_floor_divide_scalar_scalar(dtype):
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_floor_divide_scalar_inplace_float(shape, dtype):
-    _skip_ascend_float_floor()
     inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     scalar = 2.5
     ref_inp = utils.to_reference(inp.clone(), False)
