@@ -16,8 +16,8 @@ name: pr-patrol
 
 on:
   schedule:
-    # 02:13 CST (UTC+8) == 18:13 UTC
-    - cron: '13 18 * * *'
+    # 20:13 Beijing time (UTC+8) == 12:13 UTC; GitHub may delay execution.
+    - cron: '13 12 * * *'
   workflow_dispatch:
     inputs:
       dry_run:
@@ -34,6 +34,7 @@ on:
         default: true
 
 permissions:
+  actions: write
   contents: read
   pull-requests: write
   issues: write
@@ -65,7 +66,7 @@ jobs:
           FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
           FEISHU_CHAT_ID: ${{ secrets.FEISHU_CHAT_ID }}
         run: |
-          ARGS="--repo ${{ github.repository }}"
+          ARGS="--repo ${{ github.repository }} --approve-ci"
           if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
             ARGS="$ARGS --dry-run"
           fi
