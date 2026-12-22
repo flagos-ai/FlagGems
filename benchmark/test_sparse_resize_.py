@@ -22,11 +22,10 @@ import flag_gems
 from . import base, consts
 
 # (self_shape, resized_shape, sparse_dim, dense_dim) pairs. These are sparse
-# resize targets, not pointwise extents: with sparse_dim == 2 every case grows
-# the sparse dimensions only, so the stored buffers are reused verbatim and
-# the resize is pure host metadata work. (Growing a dense trailing dimension
-# would additionally relay the values storage through the Triton copy kernel;
-# sparse_dim makes that unreachable here.)
+# resize targets, not pointwise extents: the first three grow the sparse
+# dimensions only (metadata work, the stored buffers are reused verbatim) and
+# the last one grows the dense trailing dimension, which relays the values
+# storage through the Triton copy kernel.
 SPARSE_RESIZE_SHAPES = [
     ((2, 3), (4, 5), 2, 0),
     ((256, 1024), (512, 1024), 2, 0),

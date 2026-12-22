@@ -1036,6 +1036,7 @@ from .sort import sort, sort_stable
 from .sparse_bsc_tensor_unsafe import sparse_bsc_tensor_unsafe  # noqa: F401
 from .sparse_compressed_tensor import sparse_compressed_tensor  # noqa: F401
 from .sparse_csr_prod import sparse_csr_prod, sparse_csr_prod_out  # noqa: F401
+from .sparse_resize_ import sparse_resize_  # noqa: F401
 from .sparse_sampled_addmm import (  # noqa: F401
     sparse_sampled_addmm,
     sparse_sampled_addmm_out,
@@ -2315,6 +2316,7 @@ __all__ = [
     "sort_stable",
     "sparse_csr_prod",
     "sparse_csr_prod_out",
+    "sparse_resize_",
     "special_bessel_j0",
     "special_bessel_j1",
     "special_bessel_y0",
