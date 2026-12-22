@@ -227,6 +227,11 @@ def test_erfc_broadcast(shapes, dtype):
 @pytest.mark.parametrize("dtype", utils.BYTE_DTYPES + utils.ALL_INT_DTYPES)
 def test_erfc_byte_int_dtype_edges(shape, dtype):
     """Integer inputs at the dtype edges: promotion to float32, extreme values."""
+    if flag_gems.vendor_name == "enflame" and dtype == torch.int64 and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device-side aten.special_erfc aborts (SIGABRT) on int64 "
+            "inputs; CPU reference passes"
+        )
     info = torch.iinfo(dtype)
     if dtype == torch.uint8:
         inp = torch.randint(
