@@ -35,7 +35,9 @@ case out to 16384 tiny CTAs; on the 8-SM P800 partition that is latency bound
   slower on XPU3 (no native bf16 ALU).  The upstream scalar is passed as a
   kernel argument; its host value is cached per upstream tensor identity and
   version counter so repeated backwards over the same retained graph do not
-  pay a device-to-host sync per call.
+  pay a device-to-host sync per call.  A follow-up device kernel re-reads the
+  scalar and repairs both gradients if it differs, so an in-place write that
+  does not advance the PyTorch version counter is still observed.
 
 Everything else (broadcast operands, unsupported dtypes/ranks, non-scalar
 upstream gradients on large vectors) falls back to the generic implementation.
@@ -72,7 +74,12 @@ _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
 _RUNNER_CACHE = {}
 _RUNNER_CACHE_LIMIT = 64
+_REPAIR_RUNNER_CACHE = {}
+_REPAIR_RUNNER_CACHE_LIMIT = 64
 _SCALAR_CACHE = None
+# Repair kernel geometry: one CTA is enough for the uniform check; a mismatch
+# (rare, only when the cached host scalar is stale) walks the vector in tiles.
+_REPAIR_BLOCK = _TILE
 
 
 @pointwise_dynamic(
@@ -162,6 +169,35 @@ def _dot_backward_loop_kernel(
         tl.store(grad_other_ptr + offsets, grad * self_v, mask=mask)
 
 
+@libentry()
+@triton.jit(do_not_specialize=["cached_value"])
+def _dot_backward_scalar_repair_kernel(
+    grad_ptr,
+    self_ptr,
+    other_ptr,
+    grad_self_ptr,
+    grad_other_ptr,
+    n_elements,
+    cached_value,
+    BLOCK: tl.constexpr,
+):
+    # The cached host scalar comes from the same upstream tensor, but a device
+    # write through a storage alias does not advance its PyTorch version
+    # counter.  Re-read the scalar on device and repair a stale cached result.
+    grad = tl.load(grad_ptr)
+    if grad.to(tl.float32) == cached_value:
+        return
+    pid = tl.program_id(axis=0)
+    n_programs = tl.num_programs(axis=0)
+    for start in tl.range(pid * BLOCK, n_elements, n_programs * BLOCK):
+        offsets = start + tl.arange(0, BLOCK)
+        mask = offsets < n_elements
+        self_v = tl.load(self_ptr + offsets, mask=mask)
+        other_v = tl.load(other_ptr + offsets, mask=mask)
+        tl.store(grad_self_ptr + offsets, grad * other_v, mask=mask)
+        tl.store(grad_other_ptr + offsets, grad * self_v, mask=mask)
+
+
 def _cached_host_scalar(tensor: torch.Tensor) -> float:
     """Host value of a 0-dim device tensor, memoised by identity + version.
 
@@ -185,6 +221,78 @@ def _cached_host_scalar(tensor: torch.Tensor) -> float:
         except TypeError:
             pass
     return value
+
+
+def _launch_scalar_repair(
+    grad_c,
+    self_c,
+    other_c,
+    grad_self,
+    grad_other,
+    n_elements,
+    cached_value,
+):
+    device_index = self_c.device.index
+    key = (device_index, self_c.dtype, n_elements)
+    with torch_device_fn.device(self_c.device):
+        entry = _REPAIR_RUNNER_CACHE.get(key)
+        if entry is None:
+            try:
+                compiled = _dot_backward_scalar_repair_kernel.jit_function.warmup(
+                    grad_c,
+                    self_c,
+                    other_c,
+                    grad_self,
+                    grad_other,
+                    n_elements,
+                    cached_value,
+                    BLOCK=_REPAIR_BLOCK,
+                    num_warps=1,
+                    grid=(1, 1, 1),
+                )
+                entry = (
+                    compiled.run,
+                    compiled.function,
+                    compiled.packed_metadata,
+                )
+            except Exception:
+                entry = False
+            if len(_REPAIR_RUNNER_CACHE) >= _REPAIR_RUNNER_CACHE_LIMIT:
+                _REPAIR_RUNNER_CACHE.clear()
+            _REPAIR_RUNNER_CACHE[key] = entry
+        if entry:
+            run, fn, packed = entry
+            stream = driver.active.get_current_stream(device_index)
+            run(
+                1,
+                1,
+                1,
+                stream,
+                fn,
+                packed,
+                None,
+                None,
+                None,
+                grad_c,
+                self_c,
+                other_c,
+                grad_self,
+                grad_other,
+                n_elements,
+                cached_value,
+            )
+            return
+    _dot_backward_scalar_repair_kernel[(1,)](
+        grad_c,
+        self_c,
+        other_c,
+        grad_self,
+        grad_other,
+        n_elements,
+        cached_value,
+        BLOCK=_REPAIR_BLOCK,
+        num_warps=1,
+    )
 
 
 def _launch_flat(
@@ -218,53 +326,54 @@ def _launch_flat(
             block,
             grid_x,
         )
-        entry = _RUNNER_CACHE.get(key)
-        if entry is None:
-            try:
-                compiled = _dot_backward_flat_kernel.jit_function.warmup(
+        with torch_device_fn.device(self_c.device):
+            entry = _RUNNER_CACHE.get(key)
+            if entry is None:
+                try:
+                    compiled = _dot_backward_flat_kernel.jit_function.warmup(
+                        grad_c,
+                        self_c,
+                        other_c,
+                        grad_self,
+                        grad_other,
+                        n_elements,
+                        GRAD_SCALAR=bool(grad_scalar),
+                        BLOCK=block,
+                        num_warps=_NUM_WARPS,
+                        grid=(grid_x, 1, 1),
+                    )
+                    entry = (
+                        compiled.run,
+                        compiled.function,
+                        compiled.packed_metadata,
+                        grid_x,
+                    )
+                except Exception:
+                    entry = False
+                if len(_RUNNER_CACHE) >= _RUNNER_CACHE_LIMIT:
+                    _RUNNER_CACHE.clear()
+                _RUNNER_CACHE[key] = entry
+            if entry:
+                run, fn, packed, gx = entry
+                stream = driver.active.get_current_stream(device_index)
+                run(
+                    gx,
+                    1,
+                    1,
+                    stream,
+                    fn,
+                    packed,
+                    None,
+                    None,
+                    None,
                     grad_c,
                     self_c,
                     other_c,
                     grad_self,
                     grad_other,
                     n_elements,
-                    GRAD_SCALAR=bool(grad_scalar),
-                    BLOCK=block,
-                    num_warps=_NUM_WARPS,
-                    grid=(grid_x, 1, 1),
                 )
-                entry = (
-                    compiled.run,
-                    compiled.function,
-                    compiled.packed_metadata,
-                    grid_x,
-                )
-            except Exception:
-                entry = False
-            if len(_RUNNER_CACHE) >= _RUNNER_CACHE_LIMIT:
-                _RUNNER_CACHE.clear()
-            _RUNNER_CACHE[key] = entry
-        if entry:
-            run, fn, packed, gx = entry
-            stream = driver.active.get_current_stream(device_index)
-            run(
-                gx,
-                1,
-                1,
-                stream,
-                fn,
-                packed,
-                None,
-                None,
-                None,
-                grad_c,
-                self_c,
-                other_c,
-                grad_self,
-                grad_other,
-                n_elements,
-            )
-            return
+                return
     with torch_device_fn.device(self_c.device):
         _dot_backward_flat_kernel[(grid_x,)](
             grad_c,
@@ -314,9 +423,21 @@ def dot_backward(
     if grad_scalar and n_elements >= _LARGE_N:
         if self_c.dtype == torch.bfloat16:
             # Single fused pointwise launch for both gradients; bf16 scalar
-            # multiply tiles use the fast vendor codegen lowering here.
+            # multiply tiles use the fast vendor codegen lowering here.  A
+            # device-side recheck repairs the result if the cached host scalar
+            # was changed in place without a version bump.
             g_host = _cached_host_scalar(grad_c)
-            return _dot_backward_scalar(g_host, self_c, other_c)
+            grad_self, grad_other = _dot_backward_scalar(g_host, self_c, other_c)
+            _launch_scalar_repair(
+                grad_c,
+                self_c,
+                other_c,
+                grad_self,
+                grad_other,
+                n_elements,
+                g_host,
+            )
+            return grad_self, grad_other
 
         if self_c.dtype == torch.float16:
             tile = _F16_TILE

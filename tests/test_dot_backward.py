@@ -112,6 +112,28 @@ def test_dot_backward_non_contiguous(dtype):
 
 
 @pytest.mark.dot_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin large-vector bf16 scalar-gradient path",
+)
+def test_dot_backward_large_bf16_scalar_in_place_update():
+    """Large bf16 scalar grads must observe in-place updates of the upstream."""
+    n = 1 << 20
+    x = torch.ones(n, dtype=torch.bfloat16, device=flag_gems.device)
+    y = torch.ones(n, dtype=torch.bfloat16, device=flag_gems.device)
+    g = torch.ones((), dtype=torch.bfloat16, device=flag_gems.device)
+
+    grad_x, grad_y = flag_gems.dot_backward(g, x, y)
+    assert torch.equal(grad_x, torch.ones_like(x))
+    assert torch.equal(grad_y, torch.ones_like(y))
+
+    torch.empty_like(g).set_(g.untyped_storage(), 0, (), ()).fill_(2)
+    grad_x, grad_y = flag_gems.dot_backward(g, x, y)
+    assert torch.equal(grad_x, torch.full_like(x, 2))
+    assert torch.equal(grad_y, torch.full_like(y, 2))
+
+
+@pytest.mark.dot_backward
 def test_dot_backward_use_gems_entry():
     """Dispatch path: ``torch.dot`` under ``only_enable`` runs the FlagGems
     forward, and pairing it with ``DotFunction`` drives the Triton backward.
