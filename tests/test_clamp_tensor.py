@@ -132,10 +132,11 @@ def test_clamp_tensor_(shape, isnone, dtype):
         and isnone is None
     ):
         cpu_oracle = False
-        if shape == () and dtype in (torch.float16, torch.float32):
+        if dtype == torch.float32 or (shape == () and dtype == torch.float16):
             mini_cpu, maxi_cpu = ref_mini.cpu(), ref_maxi.cpu()
             if mini_cpu.item() > maxi_cpu.item():
-                # Native MUSA in-place FP16 and FP32 rank-0 reverse these bounds.
+                # Native MUSA in-place clamp reverses these bounds for FP16
+                # rank-0 and both tested one-element FP32 shapes.
                 # Keep the native oracle for all other in-place cases.
                 ref_inp, ref_mini, ref_maxi = ref_inp.cpu(), mini_cpu, maxi_cpu
                 cpu_oracle = True
@@ -165,16 +166,25 @@ def test_clamp_tensor_(shape, isnone, dtype):
 @pytest.mark.clamp_tensor_
 @pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="MUSA scalar bounds")
 @pytest.mark.parametrize(
-    "dtype, value, lower, upper",
+    "shape, dtype, value, lower, upper",
     [
-        (torch.float16, -1.0263671875, 0.6572265625, -1.1787109375),
-        (torch.float32, -0.795630931854248, 1.163486361503601, 0.7642370462417603),
+        ((), torch.float16, -1.0263671875, 0.6572265625, -1.1787109375),
+        ((), torch.float32, -0.795630931854248, 1.163486361503601, 0.7642370462417603),
+        (
+            (1,),
+            torch.float32,
+            0.3945454955101013,
+            -0.016897547990083694,
+            -0.5567570328712463,
+        ),
     ],
 )
-def test_musa_inplace_reversed_scalar_bounds_matches_cpu(dtype, value, lower, upper):
-    ref_x = torch.tensor(value, dtype=dtype)
-    ref_min = torch.tensor(lower, dtype=dtype)
-    ref_max = torch.tensor(upper, dtype=dtype)
+def test_musa_inplace_reversed_scalar_bounds_matches_cpu(
+    shape, dtype, value, lower, upper
+):
+    ref_x = torch.full(shape, value, dtype=dtype)
+    ref_min = torch.full(shape, lower, dtype=dtype)
+    ref_max = torch.full(shape, upper, dtype=dtype)
     expected = torch.clamp_(ref_x.clone(), min=ref_min, max=ref_max)
     x, mini, maxi = (t.to(flag_gems.device) for t in (ref_x, ref_min, ref_max))
     ptr = x.data_ptr()
