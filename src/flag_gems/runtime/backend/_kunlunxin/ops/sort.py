@@ -248,7 +248,7 @@ def init_sort_buffers_kernel(
     tl.store(indices + offsets, offsets % N, mask=mask)
 
 
-def radix_sort_low_mem(arr, k_bits=4, descending=False):
+def radix_sort_low_mem(arr, k_bits=4, descending=False, num_bits=None):
     original_shape = arr.shape
     N = arr.shape[-1]
     arr = arr.reshape(-1, N)
@@ -283,13 +283,13 @@ def radix_sort_low_mem(arr, k_bits=4, descending=False):
         )
 
     dtype = arr.dtype
-    num_bits = 1
-    if dtype == torch.bool:
-        pass
-    elif dtype == torch.bfloat16:
-        num_bits = 4 * 8
-    else:
-        num_bits = arr.element_size() * 8
+    if num_bits is None:
+        if dtype == torch.bool:
+            num_bits = 1
+        elif dtype == torch.bfloat16:
+            num_bits = 4 * 8
+        else:
+            num_bits = arr.element_size() * 8
     num_passes = (num_bits + k_bits - 1) // k_bits
     num_bins = 2**k_bits
 

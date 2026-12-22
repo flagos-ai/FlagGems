@@ -87,7 +87,7 @@ def _ebb_validate(
         bag = tl.load(mapping + i_safe * stride_m).to(tl.int64)
         bag_ok = (off < num_indices) & (bag >= 0) & (bag < num_bags)
         code |= 4 * ((off < num_indices) & (~bag_ok)).to(tl.int32)
-        prev_pos = tl.where(off > 0, off - 1, 0)
+        prev_pos = tl.where((off > 0) & (off <= num_indices), off - 1, 0)
         prev_bag = tl.load(mapping + prev_pos * stride_m).to(tl.int64)
         bad_mono = (off > 0) & (off < num_indices) & (bag < prev_bag)
         code |= 4 * bad_mono.to(tl.int32)
@@ -122,7 +122,7 @@ def _ebb_validate(
 
     o_safe = tl.where(off < num_offsets, off, 0)
     offv = tl.load(offsets + o_safe * stride_o)
-    prev_safe = tl.where(off > 0, off - 1, 0)
+    prev_safe = tl.where((off > 0) & (off <= num_offsets), off - 1, 0)
     prev = tl.load(offsets + prev_safe * stride_o)
     bad_off = (off < num_offsets) & (
         (offv < 0) | (offv > num_indices) | ((off > 0) & (offv < prev))
@@ -203,13 +203,17 @@ def _ebb_radix_pass_single(
     bit_offset,
     BLOCK: tl.constexpr,
     NBIN: tl.constexpr,
+    INIT: tl.constexpr = False,
 ):
-    """One stable 4-bit radix pass for a whole block (N <= BLOCK)."""
+    """One stable radix pass for a whole block (N <= BLOCK)."""
     lane = tl.arange(0, BLOCK)
     mask = lane < num_items
     lane_safe = tl.minimum(lane, num_items - 1)
     key = tl.load(in_k + lane_safe).to(tl.int32)
-    perm = tl.load(in_p + lane_safe).to(tl.int32)
+    if INIT:
+        perm = lane_safe.to(tl.int32)
+    else:
+        perm = tl.load(in_p + lane_safe).to(tl.int32)
     digit = (key >> bit_offset) & (NBIN - 1)
     dest_idx = (lane - BLOCK).to(tl.int64)
     base = tl.zeros((), tl.int32)
@@ -827,7 +831,7 @@ def _ebb_sparse_prefix_validate(
         code |= ((idx < 0) | (idx >= num_weights)).to(tl.int32)
         bag_ok = (bag >= 0) & (bag < num_bags)
         code |= 4 * (~bag_ok).to(tl.int32)
-        prev_pos = tl.where(blk == 0, pos, pos - 1)
+        prev_pos = tl.where(pos > 0, pos - 1, 0)
         prev_bag = tl.load(mapping + prev_pos * stride_m).to(tl.int64)
         code |= 4 * ((pos > 0) & (bag < prev_bag)).to(tl.int32)
         if check_sample:
@@ -948,11 +952,19 @@ def _raise_validation_error(code):
     raise RuntimeError("maximum_indices contains an out-of-range row")
 
 
-def _radix_sort_keys(keys):
+def _radix_sort_keys(keys, num_bits=None):
     if keys.dtype != torch.int32:
         keys = keys.to(torch.int32)
-    values, perm = torch.sort(keys)  # allow-torch-compute: native device aten sort
-    return values, perm
+    n = keys.numel()
+    if n <= 1:
+        perm = torch.arange(n, dtype=torch.int64, device=keys.device)
+        return keys.clone(), perm
+    from .sort import radix_sort_low_mem  # backend-local reuse, no dispatch
+
+    if num_bits is None:
+        num_bits = 32
+    values, perm = radix_sort_low_mem(keys.reshape(1, -1), k_bits=4, num_bits=num_bits)
+    return values.reshape(-1), perm.reshape(-1)
 
 
 def _embedding_bag_backward(
@@ -1404,8 +1416,6 @@ def _sparse_backward(
 
 
 def _radix_sort_small(keys, n, num_weights, device):
-    from .sort import init_sort_buffers_kernel
-
     block = max(64, triton.next_power_of_2(n))
     alloc = block + n + block
     k_a = torch.empty((alloc,), dtype=torch.int32, device=device)
@@ -1416,14 +1426,15 @@ def _radix_sort_small(keys, n, num_weights, device):
     k_out = k_b[block : block + n]
     p_in = p_a[block : block + n]
     p_out = p_b[block : block + n]
-    init_sort_buffers_kernel[(triton.cdiv(n, 256),)](
-        keys, k_in, p_in, n, n, BLOCK_SIZE=256
-    )
     passes = max(1, (int(num_weights).bit_length() + 3) // 4)
     cur_k, cur_p, nxt_k, nxt_p = k_in, p_in, k_out, p_out
     for pas in range(passes):
+        if pas == 0:
+            src_k = keys
+        else:
+            src_k = cur_k
         _ebb_radix_pass_single[(1,)](
-            cur_k,
+            src_k,
             cur_p,
             nxt_k,
             nxt_p,
@@ -1431,6 +1442,7 @@ def _radix_sort_small(keys, n, num_weights, device):
             pas * 4,
             BLOCK=block,
             NBIN=16,
+            INIT=pas == 0,
         )
         cur_k, nxt_k = nxt_k, cur_k
         cur_p, nxt_p = nxt_p, cur_p
@@ -1596,7 +1608,9 @@ def _dense_backward(
     if small_sort:
         sorted_keys, perm = _radix_sort_small(keys, n, num_weights, device)
     else:
-        sorted_keys, perm = _radix_sort_keys(keys)
+        sorted_keys, perm = _radix_sort_keys(
+            keys, num_bits=max(1, int(num_weights).bit_length())
+        )
     return _dense_finish(
         sorted_keys,
         perm,
@@ -1657,7 +1671,7 @@ def _dense_fast_backward(
     code = int(err.item())
     if code:
         _raise_validation_error(code)
-    cur_k, cur_p = torch.sort(keys[:n])  # allow-torch-compute: native device aten sort
+    cur_k, cur_p = _radix_sort_small(keys[:n], n, num_weights, device)
     return _dense_finish(
         cur_k,
         cur_p,
@@ -1828,7 +1842,12 @@ def _max_backward(
         pad,
         BLOCK=block,
     )
-    sorted_keys, perm = _radix_sort_keys(keys)
+    if total <= 4096:
+        sorted_keys, perm = _radix_sort_small(keys, total, num_weights * d, device)
+    else:
+        sorted_keys, perm = _radix_sort_keys(
+            keys, num_bits=max(1, int(num_weights * d).bit_length())
+        )
     nblocks = triton.cdiv(total, 256)
     scratch_base = ((num_keys + 1 + 15) // 16) * 16
     se = torch.full(
@@ -1837,12 +1856,12 @@ def _max_backward(
         dtype=torch.int32,
         device=device,
     )
-    start = se[0]
-    end = se[1]
+    start_buf = se[0]
+    end_buf = se[1]
     _ebb_bounds_xsafe[(nblocks,)](
         sorted_keys,
-        start,
-        end,
+        start_buf,
+        end_buf,
         total,
         num_keys,
         scratch_base,
@@ -1853,8 +1872,8 @@ def _max_backward(
         sorted_keys,
         perm,
         vals,
-        start,
-        end,
+        start_buf,
+        end_buf,
         out_buf,
         total,
         num_keys,
