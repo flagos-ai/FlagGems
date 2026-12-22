@@ -182,6 +182,10 @@ def var_mean(x, dim=None, *, correction=None, keepdim=False):
     return _var_mean_forward(x, dim, correction=correction, keepdim=keepdim)
 
 
+# Let the registrar drop the fallthrough for overrides installed after import.
+var_mean.attaches_autograd = True
+
+
 def _var_mean_forward(x, dim, *, correction, keepdim):
     # ``dim`` arrives as an int from the ``var_mean.dim`` overload and as a list
     # from ``var_mean.correction``; normalise so the extent check is uniform.

@@ -148,7 +148,11 @@ def test_var_mean_backward_long_row(dtype):
 @pytest.mark.skipif(not utils.fp64_is_supported, reason="Requires FP64")
 @pytest.mark.parametrize(
     "shape,dim,correction",
-    [((1, 2**24 + 1), 1, 1.0), ((2, 16), 1, 0.1), ((16, 2), 0, 0.1)],
+    [
+        ((1, 2**24 + 1), 1, 1.0),
+        ((2, 16), 1, 16 - 2**-22),
+        ((16, 2), 0, 16 - 2**-22),
+    ],
 )
 def test_var_mean_backward_fp64_denominator(shape, dim, correction):
     """Isolate rounding of N and correction with an exactly zero mean."""
@@ -159,8 +163,9 @@ def test_var_mean_backward_fp64_denominator(shape, dim, correction):
     gm = torch.zeros_like(gv)
     ref = _reference_grad(x, gv, gm, dim, correction, False)
     res = flag_gems.var_mean_backward(gv, gm, x, dim, correction)
-    # The default tolerances would hide a denominator rounded to fp32.
-    torch.testing.assert_close(utils.to_cpu(res, ref), ref, rtol=1e-12, atol=0)
+    # The denominators are powers of two, so the gradients are exact in FP64.
+    # FP32 would round N down to 2**24 or the fractional correction up to 16.
+    utils.gems_assert_equal(res, ref)
 
 
 @pytest.mark.var_mean_backward
@@ -257,8 +262,9 @@ def test_var_mean_backward_default_correction_is_none(dtype):
     grad_mean = torch.randn(4, dtype=dtype, device=device)
     expected = _reference_grad(x, grad_var, grad_mean, 1, 1.0, False)
 
-    outputs = flag_gems.var_mean(x, dim=1)
-    (grad,) = torch.autograd.grad(outputs, x, (grad_var, grad_mean))
+    with _enable_var_mean():
+        outputs = torch.var_mean(x, dim=1, correction=None)
+        (grad,) = torch.autograd.grad(outputs, x, (grad_var, grad_mean))
     utils.gems_assert_close(grad, expected, dtype)
 
     res_none = flag_gems.var_mean_backward(grad_var, grad_mean, x, 1, None, False)
@@ -344,7 +350,8 @@ def test_var_mean_backward_e2e_partial_and_backward_shortcuts(dtype, which):
 
     with _enable_var_mean():
         var, mean = torch.var_mean(x, dim=0, correction=1.0)
-        assert type(var.grad_fn).__name__ == "VarMeanFunctionBackward"
+        if flag_gems.var_mean is flag_gems.ops.var_mean:
+            assert type(var.grad_fn).__name__ == "VarMeanFunctionBackward"
         if which == "var":
             var.sum().backward()
         elif which == "mean":
@@ -352,6 +359,33 @@ def test_var_mean_backward_e2e_partial_and_backward_shortcuts(dtype, which):
         else:
             (var + mean).sum().backward()
     utils.gems_assert_close(x.grad, ref, dtype)
+
+
+@pytest.mark.var_mean_backward
+def test_var_mean_backward_forward_only_override(monkeypatch):
+    """A forward-only device kernel must retain ATen's backward formula."""
+    called = False
+
+    def var_mean(x, dim=None, *, correction=None, keepdim=False):
+        nonlocal called
+        called = True
+        x = x.detach()
+        return x.var(dim, correction=correction, keepdim=keepdim), x.mean(
+            dim, keepdim=keepdim
+        )
+
+    x = torch.randn(4, 8, device=flag_gems.device, requires_grad=True)
+    gv = torch.randn(4, device=x.device)
+    gm = torch.randn(4, device=x.device)
+    ref = _reference_grad(x, gv, gm, 1, 1.0, False)
+
+    monkeypatch.setattr(flag_gems, "var_mean", var_mean)
+    with _enable_var_mean():
+        var, mean = torch.var_mean(x, dim=1, correction=1.0)
+        assert called
+        assert var.grad_fn is not None and mean.grad_fn is not None
+        (grad,) = torch.autograd.grad((var, mean), x, (gv, gm))
+    utils.gems_assert_close(grad, ref, x.dtype)
 
 
 @pytest.mark.var_mean_backward
@@ -416,7 +450,8 @@ def test_var_mean_backward_reaches_triton_autograd(dtype):
     gem_x = x.detach().requires_grad_(True)
     with _enable_var_mean():
         gem_var, gem_mean = torch.var_mean(gem_x, dim=1)
-        assert type(gem_var.grad_fn).__name__ == "VarMeanFunctionBackward"
+        if flag_gems.var_mean is flag_gems.ops.var_mean:
+            assert type(gem_var.grad_fn).__name__ == "VarMeanFunctionBackward"
         (res_grad,) = torch.autograd.grad(
             (gem_var, gem_mean), gem_x, (grad_var, grad_mean)
         )
