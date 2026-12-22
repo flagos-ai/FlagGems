@@ -43,10 +43,13 @@ def test_clamp_tensor(shape, isnone, dtype):
         flag_gems.vendor_name == "mthreads"
         and not utils.TO_CPU
         and isnone is None
-        and (inp.ndim == 0 or (inp.shape == (1,) and dtype == torch.float16))
+        and (
+            inp.ndim == 0
+            or (inp.shape == (1,) and dtype in (torch.float16, torch.bfloat16))
+        )
     ):
         # Native MUSA can choose the lower bound for reversed 0-D and
-        # FP16 singleton vector bounds. CPU ATen returns the upper bound.
+        # FP16/BF16 singleton bounds. CPU ATen returns the upper bound.
         mini_cpu, maxi_cpu = ref_mini.cpu(), ref_maxi.cpu()
         if mini_cpu.item() > maxi_cpu.item():
             ref_inp, ref_mini, ref_maxi = ref_inp.cpu(), mini_cpu, maxi_cpu
@@ -81,11 +84,19 @@ def test_clamp_tensor(shape, isnone, dtype):
 @pytest.mark.skipif(
     flag_gems.vendor_name != "mthreads", reason="MUSA singleton Tensor bounds"
 )
-def test_musa_fp16_singleton_reversed_bounds_matches_cpu():
-    dtype = torch.float16
-    ref_x = torch.tensor([0.82373046875], dtype=dtype)
-    ref_min = torch.tensor([0.0609130859375], dtype=dtype)
-    ref_max = torch.tensor([-0.37841796875], dtype=dtype)
+@pytest.mark.parametrize(
+    "dtype,x_value,min_value,max_value",
+    [
+        (torch.float16, 0.82373046875, 0.0609130859375, -0.37841796875),
+        (torch.bfloat16, 0.93359375, -0.376953125, -1.78125),
+    ],
+)
+def test_musa_low_precision_singleton_reversed_bounds_matches_cpu(
+    dtype, x_value, min_value, max_value
+):
+    ref_x = torch.tensor([x_value], dtype=dtype)
+    ref_min = torch.tensor([min_value], dtype=dtype)
+    ref_max = torch.tensor([max_value], dtype=dtype)
     expected = torch.clamp(ref_x, min=ref_min, max=ref_max)
     x, mini, maxi = (t.to(flag_gems.device) for t in (ref_x, ref_min, ref_max))
     actual = flag_gems.clamp_tensor(x, mini=mini, maxi=maxi)
