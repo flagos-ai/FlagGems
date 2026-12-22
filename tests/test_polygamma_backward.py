@@ -396,14 +396,18 @@ def test_polygamma_derivative_wide_positive_domain(dtype, order):
             "enflame GCU compiler cannot legalize the pointwise_dynamic zeta "
             "kernel for bfloat16 order 6"
         )
+    # CANN logspace does not accept double precision.
+    ref_device = "cpu" if flag_gems.vendor_name == "ascend" else flag_gems.device
     x = (
-        torch.logspace(-2, 2, 1025, dtype=torch.float64, device=flag_gems.device)
-        .to(dtype)
+        torch.logspace(-2, 2, 1025, dtype=torch.float64, device=ref_device)
+        .to(device=flag_gems.device, dtype=dtype)
         .requires_grad_()
     )
     y = flag_gems.polygamma(order, x)
     (actual,) = torch.autograd.grad(y, x, torch.full_like(y, 0.75))
-    reference = torch.polygamma(order + 1, x.detach().double()).to(dtype) * 0.75
+    reference = (
+        torch.polygamma(order + 1, x.detach().to(ref_device).double()).to(x) * 0.75
+    )
     utils.gems_assert_close(
         actual, utils.to_reference(reference), dtype, equal_nan=True
     )
@@ -453,7 +457,10 @@ def test_higher_order_index_uses_compact_derivative_loop(dtype, order, strided):
         )
     # Low-precision values overflow for these orders; use the two native dtypes
     # with a useful finite reference on this positive-domain interval.
-    values = torch.linspace(2.0, 8.0, 33, dtype=dtype, device=flag_gems.device)
+    ref_device = "cpu" if flag_gems.vendor_name == "ascend" else flag_gems.device
+    values = torch.linspace(2.0, 8.0, 33, dtype=dtype, device=ref_device).to(
+        flag_gems.device
+    )
     if strided:
         storage = torch.empty((33, 2), dtype=dtype, device=values.device)
         storage[:, 1] = values
@@ -462,7 +469,10 @@ def test_higher_order_index_uses_compact_derivative_loop(dtype, order, strided):
     output = flag_gems.polygamma(order, values)
     grad = torch.full_like(output, 0.75)
     actual = torch.autograd.grad(output, values, grad)[0]
-    reference = torch.polygamma(order + 1, values.detach().double()).to(dtype) * grad
+    reference = (
+        torch.polygamma(order + 1, values.detach().to(ref_device).double()).to(values)
+        * grad
+    )
     utils.gems_assert_close(
         actual, utils.to_reference(reference), dtype, equal_nan=True
     )
