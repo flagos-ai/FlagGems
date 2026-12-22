@@ -22,6 +22,7 @@ import flag_gems
 from . import accuracy_utils as utils
 from .conftest import TO_CPU
 
+
 # ascend cannot allocate a device quantized tensor at all: aten::empty_strided
 # (used by clone) and aten::empty_quantized (used by _make_*_quantized_tensor)
 # are not registered for the Quantizednpu backend, so the independent reference
@@ -36,6 +37,7 @@ def _skip_quantized_reference_on_ascend():
             "Quantizednpu backend), so the int_repr reference oracle cannot be "
             "built"
         )
+
 
 # aten::int_repr returns the raw integer codes an affine-quantized tensor
 # stores: quint8 -> uint8, qint8 -> int8, qint32 -> int32. The quantization
