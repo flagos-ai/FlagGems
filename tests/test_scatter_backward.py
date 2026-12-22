@@ -341,12 +341,20 @@ def test_scalar_scatter_vjp(op, dtype, dim, registered, ranks, pair):
         p = dict(
             op="scatter", dim=dim, index=index, reduce=reduction, include_self=include
         )
-        expected = forward(refs, p)
+        if x.device.type == "npu" and len(set(ranks)) > 1:
+            # ACL requires equal ranks. Keep the original shapes for both
+            # FlagGems and the independent CPU reference below.
+            expected = forward(
+                [ref.reshape(1) for ref in refs], dict(p, index=index.reshape(1))
+            ).reshape(x.shape)
+        else:
+            expected = forward(refs, p)
         grad = torch.tensor([9.0, 0.7], device=x.device, dtype=dtype)[1]
         grad = grad if ranks[0] == 0 else grad.unsqueeze(0)
         want = torch.autograd.grad(expected, refs, grad)
         cpu_refs = [t.detach().cpu().requires_grad_() for t in (x, src)]
         cpu_expected = forward(cpu_refs, dict(p, index=index.cpu()))
+        utils.gems_assert_close(expected.cpu(), cpu_expected, dtype)
         cpu_want = torch.autograd.grad(cpu_expected, cpu_refs, grad.cpu())
         extra = {}
         direct = getattr(flag_gems, "scatter_backward")
@@ -394,12 +402,19 @@ def test_scalar_scatter_native_unsupported_gradient_shape(
         src = torch.tensor([2.0], device=x.device, dtype=dtype, requires_grad=src_grad)
         index = torch.tensor(0, device=x.device)
         extra = {}
+        if module is torch and x.device.type == "npu":
+            # CPU supports the mixed-rank forward required to check the VJP.
+            x = x.detach().cpu().requires_grad_()
+            src = src.detach().cpu().requires_grad_(src_grad)
+            index = index.cpu()
         y = getattr(module, "scatter")(x, dim, index, src, **extra)
         if src_grad:
             with pytest.raises(RuntimeError):
                 torch.autograd.grad(y, [x, src], torch.ones_like(y))
         else:
-            results.append(torch.autograd.grad(y, x, torch.ones_like(y))[0])
+            results.append(
+                torch.autograd.grad(y, x, torch.ones_like(y))[0].to(flag_gems.device)
+            )
     if results:
         utils.gems_assert_close(results[0], utils.to_reference(results[1]), dtype)
 
@@ -413,9 +428,18 @@ def test_scalar_scatter_invalid_dim(op, dim):
     src = torch.tensor(2.0, device=x.device, requires_grad=True)
     index = torch.tensor(0, device=x.device)
     extra = {}
-    for module in (torch, flag_gems):
+    # Check the PyTorch IndexError contract on CPU: ACL reports invalid
+    # dimensions as backend runtime errors. Exercise FlagGems on the device.
+    with pytest.raises(IndexError):
+        torch.scatter(x.cpu(), dim, index.cpu(), src.cpu(), **extra)
+    with pytest.raises(IndexError):
+        flag_gems.scatter(x, dim, index, src, **extra)
+    if x.device.type != "npu":
         with pytest.raises(IndexError):
-            getattr(module, "scatter")(x, dim, index, src, **extra)
+            torch.scatter(x, dim, index, src, **extra)
+    else:
+        with pytest.raises((IndexError, RuntimeError), match="dim|Dim|aclnnScatter"):
+            torch.scatter(x, dim, index, src, **extra)
 
 
 @pytest.mark.scatter
