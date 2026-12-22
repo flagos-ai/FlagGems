@@ -45,8 +45,8 @@ DASHBOARD_LABEL = "pr-patrol"
 DASHBOARD_ISSUE_TITLE = "PR Daily Patrol Dashboard"
 STALE_DAYS_NON_DRAFT = 90
 PR_PAGE_SIZE = 10
-GRAPHQL_MAX_ATTEMPTS = 3
-GRAPHQL_RETRY_HTTP_CODES = {500, 502, 503, 504}
+GITHUB_MAX_ATTEMPTS = 3
+GITHUB_RETRY_HTTP_CODES = {500, 502, 503, 504}
 
 STATUS_LABELS = {
     "status/draft": ("ededed", "Draft PR; author has not requested review"),
@@ -176,35 +176,44 @@ def github_request(
         return json.loads(raw) if raw else None
 
 
-def graphql_query(
-    token: str, owner: str, repo: str, query: str, variables: Dict[str, Any]
-) -> Dict[str, Any]:
-    url = "https://api.github.com/graphql"
-    # Retry only read-only GraphQL queries; REST mutations must not be replayed.
-    for attempt in range(1, GRAPHQL_MAX_ATTEMPTS + 1):
+def retry_safe_request(
+    method: str, url: str, token: str, payload: Optional[Dict[str, Any]] = None
+) -> Any:
+    """Retry only operations whose callers guarantee safe replay."""
+    for attempt in range(1, GITHUB_MAX_ATTEMPTS + 1):
         try:
-            res = github_request(
-                "POST", url, token, {"query": query, "variables": variables}
-            )
-            break
+            if payload is None:
+                return github_request(method, url, token)
+            return github_request(method, url, token, payload)
         except urllib.error.HTTPError as exc:
-            if exc.code not in GRAPHQL_RETRY_HTTP_CODES:
+            if exc.code not in GITHUB_RETRY_HTTP_CODES:
                 raise
             error = f"HTTP {exc.code}"
             exc.close()
-            if attempt == GRAPHQL_MAX_ATTEMPTS:
+            if attempt == GITHUB_MAX_ATTEMPTS:
                 raise
         except (urllib.error.URLError, TimeoutError) as exc:
             error = type(exc).__name__
-            if attempt == GRAPHQL_MAX_ATTEMPTS:
+            if attempt == GITHUB_MAX_ATTEMPTS:
                 raise
         delay = 2**attempt
         print(
-            f"::warning::GraphQL request failed ({error}); "
-            f"retrying in {delay}s (attempt {attempt + 1}/{GRAPHQL_MAX_ATTEMPTS}).",
+            f"::warning::GitHub {method} request failed ({error}); "
+            f"retrying in {delay}s (attempt {attempt + 1}/{GITHUB_MAX_ATTEMPTS}).",
             file=sys.stderr,
         )
         time.sleep(delay)
+
+
+def graphql_query(
+    token: str, owner: str, repo: str, query: str, variables: Dict[str, Any]
+) -> Dict[str, Any]:
+    res = retry_safe_request(
+        "POST",
+        "https://api.github.com/graphql",
+        token,
+        {"query": query, "variables": variables},
+    )
     if "errors" in res:
         raise RuntimeError(f"GraphQL errors: {res['errors']}")
     return res["data"]
@@ -398,13 +407,32 @@ def sync_pr_labels(
         changed = True
         if not dry_run:
             url = f"https://api.github.com/repos/{owner}/{repo}/issues/{pr['number']}/labels"
-            github_request("POST", url, token, {"labels": [target_label]})
+            retry_safe_request("POST", url, token, {"labels": [target_label]})
     for lbl in to_remove:
         changed = True
         if not dry_run:
             encoded = urllib.parse.quote(lbl, safe="")
             url = f"https://api.github.com/repos/{owner}/{repo}/issues/{pr['number']}/labels/{encoded}"
-            github_request("DELETE", url, token)
+            try:
+                retry_safe_request("DELETE", url, token)
+            except urllib.error.HTTPError as exc:
+                if exc.code != 404:
+                    raise
+                # A successful DELETE can be followed by a lost response/5xx.
+                # Verify absence instead of masking missing PRs or lost access.
+                page = 1
+                while True:
+                    labels_url = (
+                        f"https://api.github.com/repos/{owner}/{repo}/issues/{pr['number']}"
+                        f"/labels?per_page=100&page={page}"
+                    )
+                    labels = retry_safe_request("GET", labels_url, token)
+                    if any(item["name"] == lbl for item in labels):
+                        raise
+                    if len(labels) < 100:
+                        break
+                    page += 1
+                exc.close()
     return changed
 
 
@@ -437,7 +465,7 @@ def upsert_status_comment(
                 f"https://api.github.com/repos/{owner}/{repo}/issues/{pr_number}"
                 f"/comments?per_page=100&page={page}"
             )
-            older = github_request("GET", url, token) or []
+            older = retry_safe_request("GET", url, token) or []
             existing = next(
                 (
                     {"databaseId": c["id"], "body": c["body"]}
@@ -470,7 +498,7 @@ def upsert_status_comment(
         return True
     if existing:
         patch_url = f"https://api.github.com/repos/{owner}/{repo}/issues/comments/{existing['databaseId']}"
-        github_request("PATCH", patch_url, token, {"body": body})
+        retry_safe_request("PATCH", patch_url, token, {"body": body})
     else:
         post_url = (
             f"https://api.github.com/repos/{owner}/{repo}/issues/{pr_number}/comments"
@@ -568,7 +596,7 @@ def upsert_dashboard_issue(
         f"https://api.github.com/repos/{owner}/{repo}/issues"
         f"?state=open&labels={urllib.parse.quote(DASHBOARD_LABEL)}&per_page=100"
     )
-    issues = github_request("GET", issues_url, token) or []
+    issues = retry_safe_request("GET", issues_url, token) or []
     existing_number = None
     for issue in issues:
         if issue.get("pull_request"):
@@ -584,7 +612,7 @@ def upsert_dashboard_issue(
         patch_url = (
             f"https://api.github.com/repos/{owner}/{repo}/issues/{existing_number}"
         )
-        github_request("PATCH", patch_url, token, {"body": markdown})
+        retry_safe_request("PATCH", patch_url, token, {"body": markdown})
         print(f"Updated dashboard issue #{existing_number}.")
     else:
         post_url = f"https://api.github.com/repos/{owner}/{repo}/issues"

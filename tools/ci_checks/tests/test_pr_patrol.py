@@ -493,3 +493,188 @@ def test_template_cli_uses_event_creation_time(
         "sys.argv", ["check_pr_body", "--strict", "--event-path", str(event)]
     )
     assert check_pr_body.main() == exit_code
+
+
+def label_pr():
+    return {
+        "number": 4656,
+        "labels": {
+            "nodes": [
+                {"name": "status/stale"},
+                {"name": "status/needs-rebase"},
+                {"name": "backend/ascend"},
+            ]
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        urllib.error.HTTPError("url", 500, "temporary", {}, None),
+        urllib.error.HTTPError("url", 502, "temporary", {}, None),
+        urllib.error.HTTPError("url", 503, "temporary", {}, None),
+        urllib.error.HTTPError("url", 504, "temporary", {}, None),
+        urllib.error.URLError("connection reset"),
+        TimeoutError("timeout"),
+    ],
+)
+def test_label_delete_retries_then_succeeds(patrol, monkeypatch, error):
+    request = Mock(side_effect=[error, {}])
+    monkeypatch.setattr(patrol, "github_request", request)
+    sleep = Mock()
+    monkeypatch.setattr(patrol.time, "sleep", sleep)
+    assert patrol.sync_pr_labels(
+        "owner", "repo", label_pr(), "status/needs-rebase", "token", False
+    )
+    assert (
+        request.call_args_list
+        == [
+            call(
+                "DELETE",
+                "https://api.github.com/repos/owner/repo/issues/4656/labels/status%2Fstale",
+                "token",
+            )
+        ]
+        * 2
+    )
+    sleep.assert_called_once_with(2)
+
+
+def test_label_delete_exhaustion_is_not_silently_ignored(patrol, monkeypatch):
+    request = Mock(
+        side_effect=urllib.error.HTTPError("url", 500, "temporary", {}, None)
+    )
+    monkeypatch.setattr(patrol, "github_request", request)
+    monkeypatch.setattr(patrol.time, "sleep", Mock())
+    with pytest.raises(urllib.error.HTTPError):
+        patrol.sync_pr_labels(
+            "owner", "repo", label_pr(), "status/needs-rebase", "token", False
+        )
+    assert request.call_count == 3
+
+
+@pytest.mark.parametrize("still_present", [True, False])
+def test_delete_404_verified_against_current_labels(patrol, monkeypatch, still_present):
+    request = Mock(
+        side_effect=[
+            urllib.error.HTTPError("url", 500, "response lost", {}, None),
+            urllib.error.HTTPError("url", 404, "missing label", {}, None),
+            [{"name": "status/stale"}] if still_present else [],
+        ]
+    )
+    monkeypatch.setattr(patrol, "github_request", request)
+    monkeypatch.setattr(patrol.time, "sleep", Mock())
+    if still_present:
+        with pytest.raises(urllib.error.HTTPError):
+            patrol.sync_pr_labels(
+                "owner", "repo", label_pr(), "status/needs-rebase", "token", False
+            )
+    else:
+        assert patrol.sync_pr_labels(
+            "owner", "repo", label_pr(), "status/needs-rebase", "token", False
+        )
+    assert request.call_args.args == (
+        "GET",
+        "https://api.github.com/repos/owner/repo/issues/4656/labels?per_page=100&page=1",
+        "token",
+    )
+
+
+@pytest.mark.parametrize("code", [401, 403, 422])
+def test_permanent_delete_error_is_immediate(patrol, monkeypatch, code):
+    request = Mock(
+        side_effect=urllib.error.HTTPError("url", code, "permanent", {}, None)
+    )
+    monkeypatch.setattr(patrol, "github_request", request)
+    with pytest.raises(urllib.error.HTTPError):
+        patrol.sync_pr_labels(
+            "owner", "repo", label_pr(), "status/needs-rebase", "token", False
+        )
+    request.assert_called_once()
+
+
+def test_label_add_retries_without_deleting_unrelated_labels(patrol, monkeypatch):
+    request = Mock(
+        side_effect=[urllib.error.HTTPError("url", 500, "temporary", {}, None), {}, {}]
+    )
+    monkeypatch.setattr(patrol, "github_request", request)
+    monkeypatch.setattr(patrol.time, "sleep", Mock())
+    pr = {
+        "number": 4656,
+        "labels": {"nodes": [{"name": "status/stale"}, {"name": "backend/ascend"}]},
+    }
+    assert patrol.sync_pr_labels(
+        "owner", "repo", pr, "status/needs-rebase", "token", False
+    )
+    assert [c.args[0] for c in request.call_args_list] == ["POST", "POST", "DELETE"]
+    assert request.call_args_list[0] == request.call_args_list[1]
+    assert request.call_args_list[2].args[1].endswith("status%2Fstale")
+
+
+def test_comment_create_is_not_retried_on_ambiguous_failure(patrol, monkeypatch):
+    request = Mock(
+        side_effect=urllib.error.HTTPError("url", 500, "temporary", {}, None)
+    )
+    monkeypatch.setattr(patrol, "github_request", request)
+    with pytest.raises(urllib.error.HTTPError):
+        patrol.upsert_status_comment(
+            "owner", "repo", 1, "new card", "token", False, comment_connection(patrol)
+        )
+    request.assert_called_once()
+
+
+def test_label_dry_run_never_calls_api(patrol, monkeypatch):
+    request = Mock()
+    monkeypatch.setattr(patrol, "github_request", request)
+    assert patrol.sync_pr_labels(
+        "owner", "repo", label_pr(), "status/needs-rebase", "token", True
+    )
+    request.assert_not_called()
+
+
+def test_existing_comment_patch_is_safe_to_retry(patrol, monkeypatch):
+    request = Mock(
+        side_effect=[urllib.error.HTTPError("url", 500, "temporary", {}, None), {}]
+    )
+    monkeypatch.setattr(patrol, "github_request", request)
+    monkeypatch.setattr(patrol.time, "sleep", Mock())
+    assert patrol.upsert_status_comment(
+        "owner",
+        "repo",
+        1,
+        "changed card",
+        "token",
+        False,
+        comment_connection(patrol, patrol.BOT_MARKER + "old card"),
+    )
+    assert request.call_args_list[0] == request.call_args_list[1]
+    assert request.call_args.args[0] == "PATCH"
+
+
+def test_delete_404_does_not_mask_lost_access(patrol, monkeypatch):
+    request = Mock(
+        side_effect=[urllib.error.HTTPError("url", 404, "missing", {}, None)] * 2
+    )
+    monkeypatch.setattr(patrol, "github_request", request)
+    with pytest.raises(urllib.error.HTTPError):
+        patrol.sync_pr_labels(
+            "owner", "repo", label_pr(), "status/needs-rebase", "token", False
+        )
+    assert request.call_count == 2
+
+
+def test_delete_404_checks_all_label_pages(patrol, monkeypatch):
+    request = Mock(
+        side_effect=[
+            urllib.error.HTTPError("url", 404, "missing", {}, None),
+            [{"name": "unrelated"}] * 100,
+            [{"name": "status/stale"}],
+        ]
+    )
+    monkeypatch.setattr(patrol, "github_request", request)
+    with pytest.raises(urllib.error.HTTPError):
+        patrol.sync_pr_labels(
+            "owner", "repo", label_pr(), "status/needs-rebase", "token", False
+        )
+    assert request.call_args.args[1].endswith("page=2")
