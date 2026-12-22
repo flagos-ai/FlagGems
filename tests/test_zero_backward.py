@@ -42,15 +42,8 @@ SHAPES = [(1,), (17,), (4, 7), (33, 17), (8, 3, 5)]
 def test_zero_backward_end_to_end(shape, dtype):
     """Dispatch ``Tensor.zero_`` to FlagGems and check the zero input grad.
 
-    Isolation matters here: ``zero_backward`` has no ``aten::*_backward``
-    schema, so it can only run when the *forward* ``zero_`` is dispatched to
-    FlagGems, whose ``ZeroFunction`` bridge calls it. This registers ``zero_``
-    into a throwaway ``aten`` IMPL library, asserts the forward really built the
-    FlagGems autograd node (``grad_fn`` is ``ZeroFunctionBackward``, not ATen's
-    ``ZeroBackward0``), and only then checks the gradient. Calling
-    ``flag_gems.zero_`` directly would bypass the ``_FULL_CONFIG`` wiring and
-    pass even when that wiring is broken. The library is destroyed in
-    ``finally``.
+    The generic implementation must invoke ZeroFunction.backward. When a
+    backend supplies its own forward, ATen must keep its native backward.
     """
     import sys
 
@@ -69,7 +62,9 @@ def test_zero_backward_end_to_end(shape, dtype):
     # accidentally pick the FlagGems path.
     ref_x = utils.to_reference(x.detach()).requires_grad_()
     ref_grad = utils.to_reference(out_grad)
-    (ref_in_grad,) = torch.autograd.grad((ref_x * 1.0).zero_(), ref_x, ref_grad)
+    ref_out = (ref_x * 1.0).zero_()
+    (ref_in_grad,) = torch.autograd.grad(ref_out, ref_x, ref_grad)
+    generic = flag_gems.zero_ is flag_gems.ops.zero_
 
     zbmod.zero_backward = _spy
     lib = torch.library.Library("aten", "IMPL")
@@ -80,17 +75,17 @@ def test_zero_backward_end_to_end(shape, dtype):
         # ``zero_`` needs a non-leaf: a leaf that requires grad cannot be
         # mutated in place. Multiplying by one keeps the value and adds the node.
         out = (leaf * 1.0).zero_()
-        assert type(out.grad_fn).__name__ == "ZeroFunctionBackward", type(
-            out.grad_fn
-        ).__name__
+        if generic:
+            assert type(out.grad_fn).__name__ == "ZeroFunctionBackward"
+        else:
+            assert type(out.grad_fn) is type(ref_out.grad_fn)
         (res_in_grad,) = torch.autograd.grad(out, leaf, out_grad)
     finally:
         lib._destroy()
         flag_gems.current_work_registrar = previous_registrar
         zbmod.zero_backward = real_zb
 
-    # The candidate must actually have been called on the backward.
-    assert calls, "FlagGems zero_backward was not invoked by the bridge"
+    assert bool(calls) == generic
     assert res_in_grad.shape == x.shape
     assert res_in_grad.dtype == x.dtype
     utils.gems_assert_equal(res_in_grad, ref_in_grad)
@@ -146,16 +141,45 @@ def test_zero_backward_empty(dtype):
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_zero_backward_noncontiguous(dtype):
     """Non-contiguous input: the result is still a dense zero buffer."""
-    x = torch.randn((7, 5), dtype=dtype, device=flag_gems.device).requires_grad_()
-    ref_x = utils.to_reference(x.detach()).requires_grad_()
     grad = torch.randn((7, 5), dtype=dtype, device=flag_gems.device).t()
+    res_in_grad = flag_gems.zero_backward(grad)
+    assert res_in_grad.is_contiguous()
+    utils.gems_assert_equal(res_in_grad, torch.zeros_like(utils.to_reference(grad)))
 
-    (res_in_grad,) = torch.autograd.grad(flag_gems.zero_(x * 1.0).t(), x, grad)
-    (ref_in_grad,) = torch.autograd.grad(
-        (ref_x * 1.0).zero_().t(), ref_x, utils.to_reference(grad)
-    )
-    utils.gems_assert_equal(res_in_grad, ref_in_grad)
-    assert torch.count_nonzero(res_in_grad) == 0
+
+@pytest.mark.zero_backward
+def test_zero_backward_forward_only_override(monkeypatch):
+    calls = []
+
+    def zero_(x):
+        calls.append(x)
+        # Mimic a raw device write without bumping the receiver's version.
+        x.data.fill_(0)
+        return x
+
+    monkeypatch.setattr(flag_gems, "zero_", zero_)
+    leaf = torch.ones(4, device=flag_gems.device, requires_grad=True)
+    before = leaf.detach().clone()
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=lib, include=["zero_"])
+        with pytest.raises(RuntimeError, match="leaf Variable that requires grad"):
+            leaf.zero_()
+        assert not calls
+        assert torch.equal(leaf, before)
+
+        clone = leaf.clone()
+        version = clone._version
+        clone.zero_()
+        assert len(calls) == 1
+        assert clone._version == version + 1
+        assert torch.count_nonzero(clone) == 0
+        (grad,) = torch.autograd.grad(clone, leaf, torch.ones_like(clone))
+        assert torch.count_nonzero(grad) == 0
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
 
 
 @pytest.mark.zero_backward
@@ -213,7 +237,7 @@ def test_zero_backward_version_increments_exactly_once(shape, dtype):
     than hard-coding an integer, so the assertion pins equality with native.
     """
     ref_leaf = torch.randn(shape, dtype=dtype, device=flag_gems.device).requires_grad_()
-    ref_receiver = ref_leaf * 1.0
+    ref_receiver = ref_leaf.clone()
     ref_before = ref_receiver._version
     ref_receiver.zero_()
     ref_delta = ref_receiver._version - ref_before
@@ -223,11 +247,16 @@ def test_zero_backward_version_increments_exactly_once(shape, dtype):
     lib = torch.library.Library("aten", "IMPL")
     try:
         flag_gems.only_enable(lib=lib, include=["zero_"])
-        receiver = leaf * 1.0
+        receiver = leaf.clone()
         before = receiver._version
         out = receiver.zero_()
-        assert type(out.grad_fn).__name__ == "ZeroFunctionBackward"
+        if flag_gems.zero_ is flag_gems.ops.zero_:
+            assert type(out.grad_fn).__name__ == "ZeroFunctionBackward"
+        else:
+            assert type(out.grad_fn) is type(ref_receiver.grad_fn)
         delta = receiver._version - before
+        (grad,) = torch.autograd.grad(out, leaf, torch.ones_like(out))
+        assert torch.count_nonzero(grad) == 0
     finally:
         lib._destroy()
 

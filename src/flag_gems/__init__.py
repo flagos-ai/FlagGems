@@ -3229,7 +3229,8 @@ _FULL_CONFIG = (
     ("xlogy_.Tensor", xlogy_),
     ("zero", zero),
     ("zero.out", zero_out),
-    # Route the differentiable in-place path through ``flag_gems.zero_``.
+    # Only the generic zero_ handles leaf checks, versioning and backward.
+    # Forward-only backend overrides need ATen's native autograd wrapper.
     # The backend-specific Autograd key must hold a real implementation rather
     # than a fallthrough: with a fallthrough, ``ADInplaceOrView`` runs first and
     # (a) zeroes the tensor before the leaf guard can reject the call and
@@ -3243,7 +3244,7 @@ _FULL_CONFIG = (
         "zero_",
         zero_,
         None,
-        (AUTOGRAD_BACKEND_DISPATCH_KEY,),
+        (AUTOGRAD_BACKEND_DISPATCH_KEY,) if zero_ is _ops.zero_ else (),
     ),
     ("zeros", zeros),
     ("zeros_like", zeros_like),

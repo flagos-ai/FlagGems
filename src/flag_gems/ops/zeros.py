@@ -185,3 +185,6 @@ def zero_(x: torch.Tensor) -> torch.Tensor:
     if isinstance(x, torch.Tensor):
         torch.autograd.graph.increment_version(x)
     return x
+
+
+zero_.attaches_autograd = True
