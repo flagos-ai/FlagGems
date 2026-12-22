@@ -93,12 +93,28 @@ def clamp_bound_scalar(
     return tl.minimum(value, x.to(DTYPE), propagate_nan=tl.PropagateNan.ALL)
 
 
-def _clamp_impl(A, mini=None, maxi=None, *, tensor_bounds=False, out=None):
+def _is_ascend_fp64(A):
+    return A.dtype == torch.float64 and A.device.type == "npu"
+
+
+def _ascend_fp64_clamp_grad(grad_output, A, mini, maxi):
+    from flag_gems.runtime.backend._ascend.clamp_fp64 import scalar_backward
+
+    return scalar_backward(grad_output, A, mini, maxi)
+
+
+def _clamp_impl(
+    A, mini=None, maxi=None, *, tensor_bounds=False, out=None, one_bound_op=False
+):
     if mini is None and maxi is None:
         raise ValueError("At least one of mini or maxi must not be None")
     operands = (A,) + tuple(x for x in (mini, maxi) if x is not None)
     _, dtype = promoted_dtypes(*operands, allow_fp8_storage=True)
     output = pointwise_output(operands, dtype, out)
+    if not tensor_bounds and _is_ascend_fp64(A) and output.dtype == torch.float64:
+        from flag_gems.runtime.backend._ascend.clamp_fp64 import scalar_forward
+
+        return scalar_forward(A, mini, maxi, output, one_bound_op=one_bound_op)
     # FP8 is the storage dtype. Widen once for comparison and write back
     # through the preallocated FP8 output, matching the original clamp path.
     scalar_dtype = torch.float32 if dtype in FP8_STORAGE_DTYPES else dtype
@@ -137,7 +153,7 @@ class ClampMinFunction(torch.autograd.Function):
     def forward(ctx, A, mini):
         ctx.save_for_backward(A)
         ctx.mini = mini
-        return _clamp_impl(A, mini=mini)
+        return _clamp_impl(A, mini=mini, one_bound_op=True)
 
     @staticmethod
     def backward(ctx, grad_output):
@@ -145,6 +161,8 @@ class ClampMinFunction(torch.autograd.Function):
         # gradient runs a Triton kernel from
         # ``flag_gems.ops.clamp_min_backward``.
         (A,) = ctx.saved_tensors
+        if _is_ascend_fp64(A) and grad_output.dtype == torch.float64:
+            return _ascend_fp64_clamp_grad(grad_output, A, ctx.mini, None), None
         from flag_gems.ops.clamp_min_backward import clamp_min_backward
 
         return clamp_min_backward(grad_output, A, ctx.mini), None
@@ -156,12 +174,12 @@ def clamp_min(A, mini):
         raise ValueError("Mini must not be None")
     if torch.is_grad_enabled() and A.requires_grad:
         return ClampMinFunction.apply(A, mini)
-    return _clamp_impl(A, mini=mini)
+    return _clamp_impl(A, mini=mini, one_bound_op=True)
 
 
 def clamp_min_(A, mini):
     logger.debug("GEMS CLAMP__MIN")
-    return _clamp_impl(A, mini=mini, out=A)
+    return _clamp_impl(A, mini=mini, out=A, one_bound_op=True)
 
 
 class ClampFunction(torch.autograd.Function):
@@ -178,6 +196,12 @@ class ClampFunction(torch.autograd.Function):
         # runs a Triton kernel from ``flag_gems.ops.clamp_backward``. A missing
         # bound degrades to the clamp_min / clamp_max gradient, as ATen does.
         (A,) = ctx.saved_tensors
+        if _is_ascend_fp64(A) and grad_output.dtype == torch.float64:
+            return (
+                _ascend_fp64_clamp_grad(grad_output, A, ctx.mini, ctx.maxi),
+                None,
+                None,
+            )
         from flag_gems.ops.clamp_backward import clamp_backward
 
         return clamp_backward(grad_output, A, ctx.mini, ctx.maxi), None, None

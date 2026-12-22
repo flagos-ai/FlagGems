@@ -17,7 +17,7 @@ import logging
 
 import torch
 
-from flag_gems.ops.clamp import _clamp_impl
+from flag_gems.ops.clamp import _ascend_fp64_clamp_grad, _clamp_impl, _is_ascend_fp64
 from flag_gems.utils.type_utils import convert_scalar_to_dtype
 
 logger = logging.getLogger(__name__)
@@ -43,7 +43,7 @@ class ClampMaxFunction(torch.autograd.Function):
     def forward(ctx, A, max_value):
         ctx.save_for_backward(A)
         ctx.max_value = max_value
-        return _clamp_impl(A, maxi=max_value)
+        return _clamp_impl(A, maxi=max_value, one_bound_op=True)
 
     @staticmethod
     def backward(ctx, grad_output):
@@ -51,6 +51,8 @@ class ClampMaxFunction(torch.autograd.Function):
         # gradient runs a Triton kernel from
         # ``flag_gems.ops.clamp_max_backward``.
         (A,) = ctx.saved_tensors
+        if _is_ascend_fp64(A) and grad_output.dtype == torch.float64:
+            return _ascend_fp64_clamp_grad(grad_output, A, None, ctx.max_value), None
         from flag_gems.ops.clamp_max_backward import clamp_max_backward
 
         return clamp_max_backward(grad_output, A, ctx.max_value), None
@@ -62,9 +64,9 @@ def clamp_max(A, max_value):
     # the plain kernel path so inference does not pay for autograd bookkeeping.
     if torch.is_grad_enabled() and A.requires_grad:
         return ClampMaxFunction.apply(A, max_value)
-    return _clamp_impl(A, maxi=max_value)
+    return _clamp_impl(A, maxi=max_value, one_bound_op=True)
 
 
 def clamp_max_(A, max_value):
     logger.debug("GEMS CLAMP_MAX_")
-    return _clamp_impl(A, maxi=max_value, out=A)
+    return _clamp_impl(A, maxi=max_value, out=A, one_bound_op=True)

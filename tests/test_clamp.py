@@ -72,6 +72,109 @@ def test_clamp_(shape, maxi, mini, isnone, dtype):
 @pytest.mark.clamp
 @pytest.mark.clamp_min
 @pytest.mark.clamp_max
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Tests the Ascend FP64 Scalar path"
+)
+@pytest.mark.parametrize(
+    "lower,upper",
+    [
+        (None, -0.0),
+        (0.0, None),
+        (16777217, 16777219),
+        (1.0, -1.0),
+        (float("-inf"), float("inf")),
+        (float("nan"), None),
+        (None, float("nan")),
+        (float("nan"), 1.0),
+        (-1.0, float("nan")),
+    ],
+)
+def test_ascend_fp64_scalar_clamp_and_grad(lower, upper):
+    values = [
+        float("-inf"),
+        -1.0,
+        -0.0,
+        0.0,
+        1.0,
+        16777217.0,
+        16777218.0,
+        16777219.0,
+        float("inf"),
+        float("nan"),
+        -1.0e-300,
+        1.0e-300,
+    ]
+    base = torch.tensor(values, dtype=torch.float64).reshape(4, 3)
+    inp = base.to(flag_gems.device).t().requires_grad_()
+    ref_inp = base.t().requires_grad_()
+    if lower is None:
+        expected = torch.clamp_max(ref_inp, upper)
+        actual = flag_gems.clamp_max(inp, upper)
+    elif upper is None:
+        expected = torch.clamp_min(ref_inp, lower)
+        actual = flag_gems.clamp_min(inp, lower)
+    else:
+        expected = torch.clamp(ref_inp, min=lower, max=upper)
+        actual = flag_gems.clamp(inp, lower, upper)
+    utils.gems_assert_equal(actual, expected, equal_nan=True)
+    finite_values = ~torch.isnan(expected)
+    utils.gems_assert_equal(
+        actual.cpu()[finite_values].view(torch.int64),
+        expected[finite_values].view(torch.int64),
+    )
+    assert actual.shape == expected.shape
+    assert actual.stride() == expected.stride()
+
+    grad = torch.arange(-6, 6, dtype=torch.float64).reshape(4, 3).t()
+    (expected_grad,) = torch.autograd.grad(expected, ref_inp, grad)
+    (actual_grad,) = torch.autograd.grad(actual, inp, grad.to(inp.device))
+    utils.gems_assert_equal(actual_grad, expected_grad)
+
+
+@pytest.mark.clamp_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Tests the Ascend FP64 Scalar path"
+)
+@pytest.mark.parametrize("negative", [False, True])
+def test_ascend_fp64_scalar_clamp_inplace_alias(negative):
+    ref = torch.arange(-14, 14, dtype=torch.float64).reshape(4, 7)
+    storage = ref.to(flag_gems.device)
+    ref = ref.clone()
+    tensor = storage[:, 1:6:2].t()
+    ref_tensor = ref[:, 1:6:2].t()
+    if negative:
+        tensor = tensor._neg_view()
+        ref_tensor = ref_tensor._neg_view()
+    ref_tensor.clamp_(min=-0.0, max=0.0)
+
+    returned = flag_gems.clamp_(tensor, -0.0, 0.0)
+    assert returned is tensor
+    assert tensor.is_neg() == negative
+    assert tensor.stride() == ref_tensor.stride()
+    utils.gems_assert_equal(storage.cpu().view(torch.int64), ref.view(torch.int64))
+
+
+@pytest.mark.clamp
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Tests the Ascend FP64 Scalar path"
+)
+@pytest.mark.parametrize("lower_is_nan", [False, True])
+def test_ascend_fp64_clamp_lone_nan_bound(lower_is_nan):
+    lower, upper = (float("nan"), None) if lower_is_nan else (None, float("nan"))
+    src = torch.tensor([-0.0, 0.0, 1.0, float("inf")], dtype=torch.float64)
+    inp = src.to(flag_gems.device).requires_grad_()
+    ref = src.clone().requires_grad_()
+    actual = flag_gems.clamp(inp, lower, upper)
+    expected = torch.clamp(ref, min=lower, max=upper)
+    utils.gems_assert_equal(actual.cpu().view(torch.int64), expected.view(torch.int64))
+    (actual_grad,) = torch.autograd.grad(actual, inp, torch.ones_like(inp))
+    (expected_grad,) = torch.autograd.grad(expected, ref, torch.ones_like(ref))
+    utils.gems_assert_equal(actual_grad, expected_grad)
+
+
+@pytest.mark.clamp
+@pytest.mark.clamp_min
+@pytest.mark.clamp_max
 @pytest.mark.clamp_tensor
 @pytest.mark.parametrize("dtype", [torch.int64, torch.float64])
 def test_clamp_preserves_wide_values(dtype):
