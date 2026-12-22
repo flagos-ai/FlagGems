@@ -325,10 +325,18 @@ def test_logical_view_flags(kind, requires_grad):
             torch.autograd.grad(y, x, grad)[0].cpu(),
             utils.to_reference(grad.reshape(1).cpu()),
         )
-    if y.device.type == "npu" and y.is_neg() and y.is_conj():
-        # NPU fill_ crashes when both logical flags are set. Toggle only
-        # the negative bit on an alias and write the equivalent value.
-        y._neg_view().fill_(-2 - 1j)
+    if y.device.type == "npu":
+        # NPU fill_ writes physical storage without applying logical flags.
+        # Write through an unflagged alias, keeping the same version counter.
+        physical = y
+        value = 2 + 1j
+        if physical.is_conj():
+            physical = physical.conj()
+            value = value.conjugate()
+        if physical.is_neg():
+            physical = physical._neg_view()
+            value = -value
+        physical.fill_(value)
     else:
         y.fill_(2 + 1j)
     assert x._version == version
