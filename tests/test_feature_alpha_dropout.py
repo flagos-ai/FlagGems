@@ -90,25 +90,30 @@ def test_feature_alpha_dropout_p_one_special_values(dtype):
         dtype=dtype,
         device=flag_gems.device,
     )
+    output = flag_gems.feature_alpha_dropout(input, 1.0, True)
+    _assert_p_one_result(output, input)
+
+
+def _assert_p_one_result(output, input):
     reference = torch.ops.aten.feature_alpha_dropout(
         utils.to_reference(input), 1.0, True
     )
-    output = flag_gems.feature_alpha_dropout(input, 1.0, True)
-
     utils.gems_assert_equal(output, reference, equal_nan=True)
+    if flag_gems.vendor_name == "kunlunxin":
+        # XPU ATen can turn -0.0 into +0.0 before the result reaches CPU.
+        reference = torch.ops.aten.feature_alpha_dropout(input.cpu(), 1.0, True)
     # CPU and CUDA can produce NaNs with different sign bits for inf * 0. NaN
     # sign is not part of the operator contract, but signed zero still is.
-    if flag_gems.vendor_name == "kunlunxin":
-        # XPU aten flushes the sign of a zero result (``-0.0 * 0`` comes back
-        # as ``+0.0``), so the on-device reference cannot be trusted for
-        # signed zeros; the contract is the CPU result.
-        reference = torch.ops.aten.feature_alpha_dropout(input.cpu(), 1.0, True)
-        output = output.cpu()
-    output_not_nan = ~torch.isnan(output)
-    reference_not_nan = ~torch.isnan(reference)
+    # Compare the sign bits on CPU: Ascend's torch.signbit reports negative
+    # zero as sign-bit False (measured: signbit(-0.0) == False on NPU), which
+    # would make the signed-zero check vacuous / platform-dependent.
+    output_cpu = output.cpu()
+    reference_cpu = reference.cpu()
+    output_not_nan = ~torch.isnan(output_cpu)
+    reference_not_nan = ~torch.isnan(reference_cpu)
     utils.gems_assert_equal(
-        torch.signbit(output)[output_not_nan],
-        torch.signbit(reference)[reference_not_nan],
+        torch.signbit(output_cpu)[output_not_nan],
+        torch.signbit(reference_cpu)[reference_not_nan],
     )
 
 
@@ -142,27 +147,6 @@ def _p_one_strided_input(view, dtype):
     if view == "transpose":
         return base.transpose(1, 2)
     return base.permute(4, 2, 0, 3, 1)
-
-
-def _assert_p_one_result(output, input):
-    reference = torch.ops.aten.feature_alpha_dropout(
-        utils.to_reference(input), 1.0, True
-    )
-    utils.gems_assert_equal(output, reference, equal_nan=True)
-    # CPU and CUDA can produce NaNs with different sign bits for inf * 0. NaN
-    # sign is not part of the operator contract, but signed zero still is.
-    if flag_gems.vendor_name == "kunlunxin":
-        # XPU aten flushes the sign of a zero result (``-0.0 * 0`` comes back
-        # as ``+0.0``), so the on-device reference cannot be trusted for
-        # signed zeros; the contract is the CPU result.
-        reference = torch.ops.aten.feature_alpha_dropout(input.cpu(), 1.0, True)
-        output = output.cpu()
-    output_not_nan = ~torch.isnan(output)
-    reference_not_nan = ~torch.isnan(reference)
-    utils.gems_assert_equal(
-        torch.signbit(output)[output_not_nan],
-        torch.signbit(reference)[reference_not_nan],
-    )
 
 
 @pytest.mark.feature_alpha_dropout

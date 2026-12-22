@@ -114,17 +114,25 @@ def test_feature_alpha_dropout__p_one_special_values(dtype):
 
     assert output is input
     assert output.data_ptr() == data_ptr
+    _assert_p_one_result(output, reference, cpu_reference)
+
+
+def _assert_p_one_result(output, reference, cpu_reference):
     utils.gems_assert_equal(output, reference, equal_nan=True)
-    # CPU and CUDA can produce NaNs with different sign bits for inf * 0. NaN
-    # sign is not part of the operator contract, but signed zero still is.
     if cpu_reference is not None:
         reference = cpu_reference
-        output = output.cpu()
-    output_not_nan = ~torch.isnan(output)
-    reference_not_nan = ~torch.isnan(reference)
+    # CPU and CUDA can produce NaNs with different sign bits for inf * 0. NaN
+    # sign is not part of the operator contract, but signed zero still is.
+    # Compare the sign bits on CPU: Ascend's torch.signbit reports negative
+    # zero as sign-bit False (measured: signbit(-0.0) == False on NPU), which
+    # would make the signed-zero check vacuous / platform-dependent.
+    output_cpu = output.cpu()
+    reference_cpu = reference.cpu()
+    output_not_nan = ~torch.isnan(output_cpu)
+    reference_not_nan = ~torch.isnan(reference_cpu)
     utils.gems_assert_equal(
-        torch.signbit(output)[output_not_nan],
-        torch.signbit(reference)[reference_not_nan],
+        torch.signbit(output_cpu)[output_not_nan],
+        torch.signbit(reference_cpu)[reference_not_nan],
     )
 
 
@@ -162,9 +170,8 @@ def _p_one_strided_input(view, dtype):
 
 def _covered_storage_mask(input, base):
     """``True`` for the base storage elements the view maps onto."""
-    storage_ids = torch.arange(base.numel(), device=base.device).as_strided(
-        input.shape, input.stride(), input.storage_offset()
-    )
+    ids = torch.arange(base.numel(), device=base.device)
+    storage_ids = ids.as_strided(input.shape, input.stride(), input.storage_offset())
     covered = torch.zeros(base.numel(), dtype=torch.bool, device=base.device)
     covered[storage_ids.reshape(-1)] = True
     return covered
@@ -207,21 +214,10 @@ def test_feature_alpha_dropout__p_one_strided(view, dtype):
     assert output is input
     assert output.data_ptr() == data_ptr
     assert output.stride() == stride
-    utils.gems_assert_equal(output, reference, equal_nan=True)
+    _assert_p_one_result(output, reference, cpu_reference)
     # Writing the logical elements in stride order must not clobber storage the
     # view does not cover.
     assert torch.all(base.view(-1)[~covered] == 7.0)
-    # CPU and CUDA can produce NaNs with different sign bits for inf * 0. NaN
-    # sign is not part of the operator contract, but signed zero still is.
-    if cpu_reference is not None:
-        reference = cpu_reference
-        output = output.cpu()
-    output_not_nan = ~torch.isnan(output)
-    reference_not_nan = ~torch.isnan(reference)
-    utils.gems_assert_equal(
-        torch.signbit(output)[output_not_nan],
-        torch.signbit(reference)[reference_not_nan],
-    )
 
 
 @pytest.mark.inplace
