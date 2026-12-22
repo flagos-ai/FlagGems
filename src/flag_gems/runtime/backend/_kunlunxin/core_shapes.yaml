@@ -707,3 +707,14 @@ embedding_spmdm_grad_weighted:
     - [65536, 128, 1024, 32]
     - [131072, 64, 2048, 16]
   shape_desc: "V, D, B, S"
+
+# cosine_embedding_loss benchmark shapes: (N, D) inputs with 1-D (N,) target.
+# Mirrors the generic GenericBenchmark2DOnly shape set (same 5 shapes/order).
+cosine_embedding_loss:
+  shapes:
+    - [64, 64]
+    - [256, 256]
+    - [1024, 1024]
+    - [4096, 4096]
+    - [1024, 65536]
+  shape_desc: "N, D"
