@@ -481,9 +481,12 @@ def complex_reduction(inp, dim, keepdim, *, dtype, operation, out=None):
                             torch.uint8,
                             torch.bool,
                         )
-                        # A single complex sum/mean row can lose its
-                        # non-leading lane in the padded tuple reduction too.
-                        and (M > 1 or (xpu_sum and dtype == torch.complex64))
+                        # A single complex row can lose its non-leading
+                        # lane. For prod, fold exactly one pair so association
+                        # is unchanged.
+                        and (
+                            M > 1 or (dtype == torch.complex64 and (xpu_sum or N == 2))
+                        )
                         and len(red_shape) == 1
                         and 2 <= N <= 8
                     )
