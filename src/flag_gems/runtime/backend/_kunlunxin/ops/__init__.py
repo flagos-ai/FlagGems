@@ -469,6 +469,7 @@ from .convert_indices_from_csr_to_coo import (  # noqa: F401
 from .convert_indices_from_csr_to_coo_out import (  # noqa: F401
     _convert_indices_from_csr_to_coo_out,
 )
+from .convolution_double_backward import _convolution_double_backward  # noqa: F401
 from .convolution_overrideable_backward import convolution_overrideable_backward
 from .copy import copy, copy_
 from .copy_sparse_to_sparse_ import copy_sparse_to_sparse_
@@ -535,7 +536,8 @@ from .einsum import einsum
 from .elu import elu, elu_, elu_backward
 from .embedding import embedding, embedding_backward, embedding_dense_backward
 from .embedding_bag import _embedding_bag, _embedding_bag_forward_only, embedding_bag
-from .embedding_spmdm_grad import embedding_spmdm_grad  # noqa: F401
+from .embedding_spmdm import embedding_spmdm
+from .embedding_spmdm_grad import embedding_spmdm_grad
 from .empty import empty  # noqa: F401
 from .empty_permuted import empty_permuted  # noqa: F401
 from .eq import eq, eq_, eq_scalar, eq_scalar_
@@ -1325,6 +1327,7 @@ __all__ = [
     "_compute_linear_combination_out",
     "_conj",
     "_conv_depthwise2d",
+    "_convolution_double_backward",
     "_ctc_loss",
     "_ctc_loss_backward",
     "_ctc_loss_backward_out",
@@ -1759,6 +1762,7 @@ __all__ = [
     "embedding_backward",
     "embedding_bag",
     "embedding_dense_backward",
+    "embedding_spmdm",
     "embedding_spmdm_grad",
     "eq",
     "eq_",
