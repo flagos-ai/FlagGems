@@ -131,16 +131,13 @@ def test_clamp_tensor_(shape, isnone, dtype):
         and shape in ((), (1,))
         and isnone is None
     ):
-        cpu_oracle = False
-        if shape == () or dtype in (torch.float16, torch.float32):
-            mini_cpu, maxi_cpu = ref_mini.cpu(), ref_maxi.cpu()
-            if mini_cpu.item() > maxi_cpu.item():
-                # Native MUSA in-place clamp reverses these bounds for rank-0
-                # floats and the tested one-element rank-1 FP16/FP32 shapes.
-                # Keep the native oracle for all other in-place cases.
-                ref_inp, ref_mini, ref_maxi = ref_inp.cpu(), mini_cpu, maxi_cpu
-                cpu_oracle = True
-        if not cpu_oracle:
+        mini_cpu, maxi_cpu = ref_mini.cpu(), ref_maxi.cpu()
+        if mini_cpu.item() > maxi_cpu.item():
+            # Native MUSA in-place clamp can choose the lower bound for
+            # reversed rank-0 or singleton FP16/BF16/FP32 Tensor bounds.
+            # CPU ATen returns the upper bound; keep the native oracle otherwise.
+            ref_inp, ref_mini, ref_maxi = ref_inp.cpu(), mini_cpu, maxi_cpu
+        else:
             # Both calls mutate their inputs. Preserve the pre-mutation value
             # on device so only an assertion failure copies it for diagnosis.
             diagnostic_input = ref_inp.clone()
@@ -171,6 +168,7 @@ def test_clamp_tensor_(shape, isnone, dtype):
         ((), torch.float16, -1.0263671875, 0.6572265625, -1.1787109375),
         ((), torch.bfloat16, -1.234375, 1.0625, -1.6484375),
         ((1,), torch.float16, -0.2083740234375, 0.253173828125, -0.01305389404296875),
+        ((1,), torch.bfloat16, -0.796875, 1.4375, 0.349609375),
         ((), torch.float32, -0.795630931854248, 1.163486361503601, 0.7642370462417603),
         (
             (1,),
