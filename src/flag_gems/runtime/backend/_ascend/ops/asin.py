@@ -64,7 +64,9 @@ def _asin_kernel(
         a = tl.sqrt(z)
         poly = (((c3 * z + c2) * z + c1) * z + c0) * z * a + a
         res = tl.where(hi, PIO2 - (poly + poly), poly)
-        res = tl.where(xf < 0.0, -res, res)
+        # Restore the input sign bit, including for negative zero.
+        sign = xf.to(tl.int32, bitcast=True) & (-2147483647 - 1)
+        res = (res.to(tl.int32, bitcast=True) ^ sign).to(tl.float32, bitcast=True)
         tl.store(out_ptr + offs, res.to(out_ptr.type.element_ty), mask=mask)
 
 
