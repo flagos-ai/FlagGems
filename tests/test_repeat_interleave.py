@@ -132,6 +132,24 @@ def test_repeat_interleave_self_int_negative_view(shape, dim, dtype):
     utils.gems_assert_equal(res_out, ref_out)
 
 
+@pytest.mark.repeat_interleave_self_int
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro",
+    reason="Issues #3861: some ops hang in op tests",
+)
+def test_repeat_interleave_self_int_zero_repeats_of_an_expanded_negative_view(dtype):
+    """Zero repeats answer an empty result without materialising the view."""
+    base = torch.randn(1, dtype=dtype, device=flag_gems.device)
+    view = torch._neg_view(base).expand(1 << 16)
+    ref_base = utils.to_reference(base)
+
+    ref_out = torch.repeat_interleave(-ref_base.expand(1 << 16), 0)
+    res_out = flag_gems.repeat_interleave_self_int(view, 0)
+
+    utils.gems_assert_equal(res_out, ref_out)
+
+
 @pytest.mark.repeat_interleave_self_tensor
 @pytest.mark.parametrize("shape", REPEAT_INTERLEAVE_SHAPES)
 @pytest.mark.parametrize("dim", [-1, 0, 1])

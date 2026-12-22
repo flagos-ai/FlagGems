@@ -34,13 +34,6 @@ def copy_func(x):
 
 def repeat_interleave_self_int(inp, repeats, dim=None, *, output_size=None):
     logger.debug("GEMS REPEAT_INTERLEAVE_SELF_INT")
-    # ``repeat_interleave`` is a fallthrough op at the Negative and Conjugate
-    # dispatch keys of ATen, so a view with such a bit reaches this kernel as
-    # its storage; materialise the values it stands for (#12721).
-    if inp.is_neg() or inp.is_conj():
-        materialised = torch.empty_like(inp)
-        materialised.copy_(inp)
-        inp = materialised
     if dim is None:
         inp = inp.flatten()
         dim = 0
@@ -52,7 +45,6 @@ def repeat_interleave_self_int(inp, repeats, dim=None, *, output_size=None):
                 )
             )
     inp_shape = list(inp.shape)
-    inp_stride = list(inp.stride())
     output_shape = list(inp.shape)
 
     if dim < 0:
@@ -71,6 +63,17 @@ def repeat_interleave_self_int(inp, repeats, dim=None, *, output_size=None):
 
     if repeats == 0:
         return output
+
+    # ``repeat_interleave`` is a fallthrough op at the Negative and Conjugate
+    # dispatch keys of ATen, so a view with such a bit reaches this kernel as
+    # its storage; materialise the values it stands for only now that the
+    # kernel is certain to read them (#12721).
+    if inp.is_neg() or inp.is_conj():
+        materialised = torch.empty_like(inp)
+        materialised.copy_(inp)
+        inp = materialised
+
+    inp_stride = list(inp.stride())
 
     in_view_stride = inp_stride[: dim + 1] + [0] + inp_stride[dim + 1 :]
     out_view_shape = inp_shape[: dim + 1] + [repeats] + inp_shape[dim + 1 :]
