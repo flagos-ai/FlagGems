@@ -84,13 +84,17 @@ class QRGenericBenchmark(base.GenericBenchmark):
     def record_shapes(self, *args, **kwargs):
         """Expose the collected baseline key (``<shape>_<mode>``) to the lookup.
 
-        The three QR modes share the same input tensor, so the generic
-        tensor-shape signature cannot tell them apart, and the collected
-        baseline records store the mode under ``config.inputs.kwargs`` (which
-        the signature/scalar fallback does not read).  Supplying the explicit
-        key the collector used makes the --base-data lookup match.
+        On kunlunxin the three QR modes share the same input tensor, so the
+        generic tensor-shape signature cannot tell them apart, and the
+        collected baseline records store the mode under
+        ``config.inputs.kwargs`` (which the signature/scalar fallback does not
+        read).  Supplying the explicit key the collector used makes the
+        --base-data lookup match.  Other backends keep the original
+        ``benchmark.base.Benchmark.record_shapes`` result unchanged.
         """
         detail = super().record_shapes(*args, **kwargs)
+        if flag_gems.vendor_name != "kunlunxin":
+            return detail
         try:
             shape = tuple(int(d) for d in args[0].shape)
             mode = kwargs.get("mode", "reduced")
