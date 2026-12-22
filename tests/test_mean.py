@@ -442,9 +442,7 @@ def test_reduction_mean_explicit_dtype(dim):
     x = torch.full((2, 2), 2**30, dtype=torch.int32, device=flag_gems.device)
     expected = torch.mean(x.cpu(), dim=dim, keepdim=True, dtype=torch.float64)
     actual = flag_gems.mean_dim(x, dim=dim, keepdim=True, dtype=torch.float64)
-    utils.gems_assert_close(
-        actual.cpu(), expected, expected.dtype, torch_tolerances=(0, 0)
-    )
+    utils.gems_assert_equal(actual.cpu(), expected)
 
 
 def _assert_ascend_fp64_mean(actual, expected, device):
@@ -455,12 +453,8 @@ def _assert_ascend_fp64_mean(actual, expected, device):
     assert actual_words.device == device
     assert actual_words.data_ptr() == actual.data_ptr()
     assert actual_words.shape == (2 * actual.numel(),)
-    utils.gems_assert_close(
-        actual.cpu(), expected, torch.float64, torch_tolerances=(0, 0)
-    )
-    utils.gems_assert_close(
-        actual_words.cpu(), expected_words, torch.int32, torch_tolerances=(0, 0)
-    )
+    utils.gems_assert_equal(actual.cpu(), expected)
+    utils.gems_assert_equal(actual_words.cpu(), expected_words)
 
 
 @pytest.mark.mean

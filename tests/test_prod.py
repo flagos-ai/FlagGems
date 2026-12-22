@@ -103,9 +103,7 @@ def test_reduction_integer_reductions(name, dtype, dim):
     expected = getattr(torch, name)(x.cpu(), **kwargs)
     actual = getattr(flag_gems, name if dim is None else name + "_dim")(x, **kwargs)
     assert actual.dtype == expected.dtype
-    utils.gems_assert_close(
-        actual.cpu(), expected, expected.dtype, torch_tolerances=(0, 0)
-    )
+    utils.gems_assert_equal(actual.cpu(), expected)
 
 
 @pytest.mark.prod_dim

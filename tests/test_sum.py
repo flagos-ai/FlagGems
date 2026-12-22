@@ -33,6 +33,12 @@ else:
     KEEPDIM = [True, False]
 
 
+def _assert_explicit_sum_close(result, expected, *, rtol, atol):
+    # The Ascend grid/precision regressions pin both tolerances and require
+    # matching dtype and device, including the on-device native comparison.
+    torch.testing.assert_close(result, expected, rtol=rtol, atol=atol)
+
+
 @pytest.mark.sum
 @pytest.mark.parametrize("shape", utils.REDUCTION_SHAPES)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
@@ -60,12 +66,7 @@ def test_sum_dim_full_reduction_fp16_partial_overflow(dim, keepdim):
 
     result = flag_gems.sum_dim(inp, dim=dim, keepdim=keepdim)
 
-    utils.gems_assert_close(
-        result.cpu(),
-        expected,
-        expected.dtype,
-        torch_tolerances=(0, 0),
-    )
+    utils.gems_assert_equal(result.cpu(), expected)
 
 
 @pytest.mark.sum
@@ -84,12 +85,7 @@ def test_sum_large_ascend_reduction_tile(use_out):
     else:
         result = flag_gems.sum(inp)
     expected = torch.sum(inp)
-    utils.gems_assert_close(
-        result,
-        expected,
-        expected.dtype,
-        torch_tolerances=(1e-4, 1e-2),
-    )
+    _assert_explicit_sum_close(result, expected, rtol=1e-4, atol=1e-2)
 
 
 @pytest.mark.sum
@@ -103,12 +99,7 @@ def test_sum_ascend_grid_stride(monkeypatch):
     inp = torch.randn(65537, dtype=torch.float32, device=flag_gems.device)
     expected = torch.sum(inp)
     result = flag_gems.sum(inp)
-    utils.gems_assert_close(
-        result,
-        expected,
-        expected.dtype,
-        torch_tolerances=(1e-4, 1e-3),
-    )
+    _assert_explicit_sum_close(result, expected, rtol=1e-4, atol=1e-3)
 
 
 INCLUDE_0_SHAPES = [(1, 0, 128, 512), (4096, 1, 256, 0), (200, 10, 0, 3)]
@@ -252,18 +243,8 @@ def _check_sum(inp_cpu, dim, keepdim, use_out, output_dtype=None):
     assert result.dtype == dtype
     assert result.device == inp.device
     rtol, atol = TOLERANCES[dtype]
-    utils.gems_assert_close(
-        result.cpu(),
-        expected,
-        expected.dtype,
-        torch_tolerances=(rtol, atol),
-    )
-    utils.gems_assert_close(
-        result,
-        native,
-        native.dtype,
-        torch_tolerances=(rtol, atol),
-    )
+    _assert_explicit_sum_close(result.cpu(), expected, rtol=rtol, atol=atol)
+    _assert_explicit_sum_close(result, native, rtol=rtol, atol=atol)
 
 
 @pytest.mark.sum
@@ -400,12 +381,7 @@ def test_sum_dim_broadcast_gradient_core_dim(checked_launches, dtype):
     torch.npu.synchronize()
     expected = expected.to(dtype)
     rtol, atol = TOLERANCES[dtype]
-    utils.gems_assert_close(
-        result.cpu(),
-        expected,
-        expected.dtype,
-        torch_tolerances=(rtol, atol),
-    )
+    _assert_explicit_sum_close(result.cpu(), expected, rtol=rtol, atol=atol)
     assert any(name == "sum_dim_kernel_non_inner" for name, _ in checked_launches)
 
 
@@ -432,12 +408,7 @@ def test_sum_full_reduction_forced_grid_stride(
     else:
         result = flag_gems.sum(inp)
     torch.npu.synchronize()
-    utils.gems_assert_close(
-        result.cpu(),
-        expected,
-        expected.dtype,
-        torch_tolerances=(1e-5, 1e-4),
-    )
+    _assert_explicit_sum_close(result.cpu(), expected, rtol=1e-5, atol=1e-4)
     assert {name for name, _ in checked_launches} == {"sum_kernel_1", "sum_kernel_2"}
 
 
@@ -512,12 +483,7 @@ def test_sum_dim_empty_review(
     else:
         result = flag_gems.sum_dim(inp, dim=dim, keepdim=keepdim, dtype=output_dtype)
     torch.npu.synchronize()
-    utils.gems_assert_close(
-        result.cpu(),
-        expected,
-        expected.dtype,
-        torch_tolerances=(0, 0),
-    )
+    utils.gems_assert_equal(result.cpu(), expected)
 
 
 @pytest.mark.sum
@@ -539,12 +505,7 @@ def test_sum_empty_review(no_sum_reduction_launch, dtype, output_dtype, use_out)
     else:
         result = flag_gems.sum(inp, dtype=output_dtype)
     torch.npu.synchronize()
-    utils.gems_assert_close(
-        result.cpu(),
-        expected,
-        expected.dtype,
-        torch_tolerances=(0, 0),
-    )
+    utils.gems_assert_equal(result.cpu(), expected)
 
 
 @pytest.mark.sum_out
@@ -577,11 +538,11 @@ def test_sum_out_noncontiguous_review(
     )
     assert result is out
     torch.npu.synchronize()
-    utils.gems_assert_close(
+    _assert_explicit_sum_close(
         result.cpu(),
         expected,
-        expected.dtype,
-        torch_tolerances=(TOLERANCES[output_dtype][0], TOLERANCES[output_dtype][1]),
+        rtol=TOLERANCES[output_dtype][0],
+        atol=TOLERANCES[output_dtype][1],
     )
     assert {name for name, _ in checked_launches} == {"sum_kernel_1", "sum_kernel_2"}
 
@@ -642,12 +603,7 @@ def test_sum_partial_precision_review(
         result = flag_gems.sum_dim(inp, dim=entry, keepdim=keepdim)
     torch.npu.synchronize()
     assert launches
-    utils.gems_assert_close(
-        result.cpu(),
-        expected,
-        expected.dtype,
-        torch_tolerances=(0, 0),
-    )
+    utils.gems_assert_equal(result.cpu(), expected)
 
 
 @pytest.mark.sum
@@ -670,12 +626,7 @@ def test_sum_dim_bool_counts_true(dim, keepdim):
     result = flag_gems.sum_dim(inp, dim=dim, keepdim=keepdim)
 
     assert result.dtype == torch.int64
-    utils.gems_assert_close(
-        result.cpu(),
-        expected,
-        expected.dtype,
-        torch_tolerances=(0, 0),
-    )
+    utils.gems_assert_equal(result.cpu(), expected)
 
 
 @pytest.mark.sum
@@ -693,18 +644,8 @@ def test_sum_dim_narrow_int_accumulates_in_int64(dim):
 
     assert result.dtype == torch.int64
     assert full.dtype == torch.int64
-    utils.gems_assert_close(
-        result.cpu(),
-        expected,
-        expected.dtype,
-        torch_tolerances=(0, 0),
-    )
-    utils.gems_assert_close(
-        full.cpu(),
-        torch.sum(inp_cpu),
-        torch.int64,
-        torch_tolerances=(0, 0),
-    )
+    utils.gems_assert_equal(result.cpu(), expected)
+    utils.gems_assert_equal(full.cpu(), torch.sum(inp_cpu))
 
 
 @pytest.mark.sum
@@ -716,10 +657,7 @@ def test_reduction_half_partial_accumulation(name, values):
     x = torch.tensor(values, dtype=torch.float16, device=flag_gems.device)
     expected = getattr(torch, name)(x.cpu())
     utils.gems_assert_close(
-        getattr(flag_gems, name)(x).cpu(),
-        expected,
-        expected.dtype,
-        torch_tolerances=(None, None),
+        getattr(flag_gems, name)(x).cpu(), expected, expected.dtype, atol=1e-5
     )
 
 
@@ -741,9 +679,7 @@ def test_reduction_sum_out_resize_and_stride(dim, empty):
         actual = flag_gems.sum_dim_out(x, dim=dim, out=out)
         assert torch.all(backing[:, 0].cpu() == -17)
     assert actual is out
-    utils.gems_assert_close(
-        out.cpu(), expected, expected.dtype, torch_tolerances=(None, None)
-    )
+    utils.gems_assert_close(out.cpu(), expected, expected.dtype, atol=1e-5)
 
 
 @pytest.mark.sum_dim
@@ -755,13 +691,7 @@ def test_reduction_empty_reduction_identity(name, shape, dim):
     x = torch.empty(shape, device=flag_gems.device)
     expected = getattr(torch, name)(x.cpu(), dim=dim)
     actual = getattr(flag_gems, name + "_dim")(x, dim=dim)
-    utils.gems_assert_close(
-        actual.cpu(),
-        expected,
-        expected.dtype,
-        equal_nan=True,
-        torch_tolerances=(None, None),
-    )
+    utils.gems_assert_equal(actual.cpu(), expected, equal_nan=True)
 
 
 @pytest.mark.sum
@@ -807,11 +737,7 @@ def test_review_reduction_complex_public_contract(
         actual = getattr(torch, name)(x, **kwargs)
     assert calls == [True]
     utils.gems_assert_close(
-        actual.cpu(),
-        expected,
-        expected.dtype,
-        equal_nan=True,
-        torch_tolerances=(None, None),
+        actual.cpu(), expected, expected.dtype, equal_nan=True, atol=1e-5
     )
 
 
@@ -840,15 +766,10 @@ def test_review_sum_complex_out_public(dim):
             overload(x, out=out) if dim is None else overload(x, dim, False, out=out)
         )
     assert actual is out
-    utils.gems_assert_close(
-        actual.cpu(), expected, expected.dtype, torch_tolerances=(None, None)
-    )
+    utils.gems_assert_close(actual.cpu(), expected, expected.dtype, atol=1e-5)
     if dim is not None:
-        utils.gems_assert_close(
-            backing[:, 0].cpu(),
-            torch.full((2,), -17 + 3j, dtype=torch.complex64),
-            backing.dtype,
-            torch_tolerances=(None, None),
+        utils.gems_assert_equal(
+            backing[:, 0].cpu(), torch.full((2,), -17 + 3j, dtype=torch.complex64)
         )
 
 
