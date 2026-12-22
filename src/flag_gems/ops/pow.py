@@ -154,13 +154,16 @@ def tensor_scalar_gradient(x, exponent, g, multiplier):
 
 
 @pointwise_dynamic(
-    is_tensor=[False, True, True, True], promotion_methods=[(1, 2, 3, "BOOL_TO_LONG")]
+    is_tensor=[False, True, True, True, False, False],
+    promotion_methods=[(1, 2, 3, "BOOL_TO_LONG")],
 )
 @triton.jit
-def scalar_tensor_gradient(base, exponent, result, g):
+def scalar_tensor_gradient(base, exponent, result, g, rounded_log, use_rounded_log):
     dtype: tl.constexpr = g.dtype
     compute: tl.constexpr = tl.float64 if dtype == tl.float64 else tl.float32
-    logbase = libdevice.log(base.to(compute))
+    logbase = tl.where(
+        use_rounded_log, rounded_log.to(compute), libdevice.log(base.to(compute))
+    )
     scale = (result.to(compute) * logbase).to(dtype).to(compute)
     scale = tl.where((base == 0) & (exponent >= 0), 0, scale)
     return (g.to(compute) * scale).to(dtype)
@@ -414,4 +417,13 @@ class _PowScalarTensor(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         exponent, result = ctx.saved_tensors
-        return (None, scalar_tensor_gradient(ctx.base, exponent, result, grad))
+        # The NPU multiplies by a scalar log(base) cast to the output dtype.
+        # Keep zero and negative bases on the device path for IEEE semantics.
+        use_half = (
+            grad.device.type == "npu" and grad.dtype == torch.float16 and ctx.base > 0
+        )
+        logbase = _half_scalar(math.log(ctx.base)) if use_half else 0.0
+        return (
+            None,
+            scalar_tensor_gradient(ctx.base, exponent, result, grad, logbase, use_half),
+        )
