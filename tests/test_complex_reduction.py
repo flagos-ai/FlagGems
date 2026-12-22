@@ -222,6 +222,9 @@ def test_complex_sum_public_out_flags_and_stride(flag, dim):
         (*shape, 3), -17 + 3j, dtype=torch.complex64, device=flag_gems.device
     )
     out = _flag(backing[..., 1], flag)
+    metadata = (out.shape, out.stride(), out.data_ptr(), out.is_conj(), out.is_neg())
+    expected_backing = torch.full((*shape, 3), -17 + 3j, dtype=source.dtype)
+    expected_backing[..., 1] = _flag(expected, flag)
     x = source.to(flag_gems.device)
     entry = "sum_out" if dim is None else "sum_dim_out"
     with utils.scoped_reduction_registration(entry):
@@ -231,6 +234,25 @@ def test_complex_sum_public_out_flags_and_stride(flag, dim):
             else torch.ops.aten.sum.IntList_out(x, dim, False, out=out)
         )
     assert result is out
+    assert (
+        out.shape,
+        out.stride(),
+        out.data_ptr(),
+        out.is_conj(),
+        out.is_neg(),
+    ) == metadata
+    # Read the ordinary storage before transferring a lazy view. This
+    # distinguishes a wrong reduction write from a lazy-bit transfer problem.
+    actual_backing = backing.cpu()
+    utils.gems_assert_close(
+        actual_backing, expected_backing, backing.dtype, torch_tolerances=(None, None)
+    )
+    utils.gems_assert_close(
+        _flag(actual_backing[..., 1], flag),
+        expected,
+        expected.dtype,
+        torch_tolerances=(None, None),
+    )
     utils.gems_assert_close(
         out.cpu(), expected, expected.dtype, torch_tolerances=(None, None)
     )
