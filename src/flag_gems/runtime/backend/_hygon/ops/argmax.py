@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import functools
+import logging
 import math
 from contextlib import nullcontext
 
@@ -24,6 +25,8 @@ from flag_gems.ops.argmax import argmax as _generic_argmax
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.argmax_utils import argmax_global_strided as _argmax_global_strided
+
+logger = logging.getLogger(__name__)
 
 _ZERO_LAUNCH_CONFIGS = {}
 _HYGON_SM_FALLBACK = 64
@@ -200,6 +203,7 @@ def argmax_global_final_kernel(mid, out, M, BLOCK: tl.constexpr):
 
 
 def argmax(inp, dim=None, keepdim=False, *, dtype=None):
+    logger.debug("GEMS_HYGON ARGMAX")
     numel = inp.numel()
     rank = inp.ndim
     if dim is not None:

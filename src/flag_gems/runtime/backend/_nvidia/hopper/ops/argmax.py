@@ -135,7 +135,7 @@ def _argmax_global_strided_config(inp):
 
 
 def argmax(inp, dim=None, keepdim=False, *, dtype=None):
-    logger.debug("GEMS_NVIDIA ARGMAX")
+    logger.debug("GEMS_NVIDIA_HOPPER ARGMAX")
     dim = argmax_validate_dim(inp, dim)
     if inp.ndim == 0:
         return torch.zeros((), dtype=torch.int64, device=inp.device)
