@@ -41,7 +41,18 @@ def run_candidate(*args, **kwargs):
     "dtype", [torch.float32] + ([torch.float64] if utils.fp64_is_supported else [])
 )
 @pytest.mark.parametrize(
-    "shape", [(0, 0), (1, 1), (4, 4), (17, 17), (2, 32, 32), (2, 2, 8, 8), (0, 4, 4)]
+    "shape",
+    [
+        (0, 0),
+        (1, 1),
+        (4, 4),
+        (2, 15, 15),
+        (16, 16),
+        (17, 17),
+        (2, 32, 32),
+        (2, 2, 8, 8),
+        (0, 4, 4),
+    ],
 )
 @pytest.mark.parametrize("upper", [False, True])
 @pytest.mark.parametrize("strided", [False, True])
@@ -202,8 +213,13 @@ def test_negative_bit_incoming_gradient(shape):
 
     def evaluate(value):
         y = torch.cholesky_inverse(value)
-        z = torch.complex(torch.ones_like(y), y)
-        loss = (z.conj() - 1j).abs().square().mean()
+        if flag_gems.vendor_name == "enflame":
+            # torch_gcu cannot lower complex scalar sub on a conj view; same loss, same neg-bit grad.
+            z = torch.complex(torch.ones_like(y), y + 1)
+            loss = z.conj().abs().square().mean()
+        else:
+            z = torch.complex(torch.ones_like(y), y)
+            loss = (z.conj() - 1j).abs().square().mean()
         return torch.autograd.grad(loss, value)[0]
 
     expected = evaluate(ref)

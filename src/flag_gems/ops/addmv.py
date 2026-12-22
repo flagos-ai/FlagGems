@@ -31,29 +31,40 @@ BACKWARD_BLOCK_M = 32 if device.vendor_name == "ascend" else 64
 BACKWARD_BLOCK_N = 32 if device.vendor_name == "ascend" else 64
 
 
-@libentry()
-@triton.autotune(
-    configs=(
-        [
+def _addmv_configs():
+    if device.vendor_name == "ascend":
+        return [
             triton.Config({"BLOCK_N": 16, "BLOCK_M": 64}, num_stages=1, num_warps=4),
             triton.Config({"BLOCK_N": 32, "BLOCK_M": 64}, num_stages=1, num_warps=4),
         ]
-        if device.vendor_name == "ascend"
-        else [
-            triton.Config({"BLOCK_N": 64, "BLOCK_M": 128}, num_stages=2, num_warps=4),
-            triton.Config({"BLOCK_N": 64, "BLOCK_M": 256}, num_stages=2, num_warps=4),
-            triton.Config({"BLOCK_N": 64, "BLOCK_M": 512}, num_stages=3, num_warps=8),
-            triton.Config({"BLOCK_N": 64, "BLOCK_M": 1024}, num_stages=3, num_warps=8),
-            triton.Config({"BLOCK_N": 128, "BLOCK_M": 256}, num_stages=2, num_warps=4),
-            triton.Config({"BLOCK_N": 128, "BLOCK_M": 512}, num_stages=3, num_warps=8),
-            triton.Config({"BLOCK_N": 128, "BLOCK_M": 1024}, num_stages=3, num_warps=8),
-            triton.Config({"BLOCK_N": 128, "BLOCK_M": 2048}, num_stages=4, num_warps=8),
-            triton.Config({"BLOCK_N": 256, "BLOCK_M": 512}, num_stages=3, num_warps=8),
-            triton.Config({"BLOCK_N": 256, "BLOCK_M": 1024}, num_stages=3, num_warps=8),
-            triton.Config({"BLOCK_N": 256, "BLOCK_M": 2048}, num_stages=4, num_warps=8),
-            triton.Config({"BLOCK_N": 512, "BLOCK_M": 1024}, num_stages=4, num_warps=8),
+    configs = [
+        triton.Config({"BLOCK_N": 64, "BLOCK_M": 128}, num_stages=2, num_warps=4),
+        triton.Config({"BLOCK_N": 64, "BLOCK_M": 256}, num_stages=2, num_warps=4),
+        triton.Config({"BLOCK_N": 64, "BLOCK_M": 512}, num_stages=3, num_warps=8),
+        triton.Config({"BLOCK_N": 64, "BLOCK_M": 1024}, num_stages=3, num_warps=8),
+        triton.Config({"BLOCK_N": 128, "BLOCK_M": 256}, num_stages=2, num_warps=4),
+        triton.Config({"BLOCK_N": 128, "BLOCK_M": 512}, num_stages=3, num_warps=8),
+        triton.Config({"BLOCK_N": 128, "BLOCK_M": 1024}, num_stages=3, num_warps=8),
+        triton.Config({"BLOCK_N": 128, "BLOCK_M": 2048}, num_stages=4, num_warps=8),
+        triton.Config({"BLOCK_N": 256, "BLOCK_M": 512}, num_stages=3, num_warps=8),
+        triton.Config({"BLOCK_N": 256, "BLOCK_M": 1024}, num_stages=3, num_warps=8),
+        triton.Config({"BLOCK_N": 256, "BLOCK_M": 2048}, num_stages=4, num_warps=8),
+        triton.Config({"BLOCK_N": 512, "BLOCK_M": 1024}, num_stages=4, num_warps=8),
+    ]
+    if device.vendor_name == "metax":
+        # MACA limits private memory to 4 KiB/thread; the wider tiles (with
+        # their live int64 pointer/offset vectors) request 5-9 KiB/thread and
+        # fail to launch from the autotuner. Keep tile area at or below 16K
+        # elements (256 elements/thread at 4 warps is still too large).
+        configs = [
+            c for c in configs if c.kwargs["BLOCK_N"] * c.kwargs["BLOCK_M"] <= 16 * 1024
         ]
-    ),
+    return configs
+
+
+@libentry()
+@triton.autotune(
+    configs=_addmv_configs(),
     key=["M", "N"],
 )
 @triton.jit(do_not_specialize=["alpha", "beta"])
