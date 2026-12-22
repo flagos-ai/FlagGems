@@ -1228,6 +1228,10 @@ def _fast_lu_supported(input, pivot):
     # matrices keep the generic per-column path (they are fast there anyway).
     if m < 16 or n < 16:
         return False
+    # The panel pivot key packs the row index into the low 10 bits, so rows
+    # beyond 1024 cannot be decoded; use the generic per-column fallback.
+    if m > 1024:
+        return False
     k = min(m, n)
     if k < _B4:
         return False
