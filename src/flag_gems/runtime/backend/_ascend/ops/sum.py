@@ -21,6 +21,7 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.ops.sum import _Sum, _SumDim, _sum_needs_autograd
 from flag_gems.ops.zeros import zero_
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry, libtuner
@@ -132,6 +133,12 @@ def sum(inp, *, dtype=None):
         from flag_gems.ops.sum import sum as bool_sum
 
         return bool_sum(inp, dtype=dtype)
+    if _sum_needs_autograd(inp, dtype):
+        return _Sum.apply(inp, dtype, _sum_impl)
+    return _sum_impl(inp, dtype=dtype)
+
+
+def _sum_impl(inp, *, dtype=None):
     dtype = _sum_dtype(inp, dtype)
     out = torch.empty([], dtype=dtype, device=inp.device)
     return _sum_into(inp, out, dtype)
@@ -400,6 +407,8 @@ def sum_dim(inp, dim=None, keepdim=False, *, dtype=None):
         from flag_gems.ops.sum import sum_dim as bool_sum_dim
 
         return bool_sum_dim(inp, dim, keepdim, dtype=dtype)
+    if _sum_needs_autograd(inp, dtype):
+        return _SumDim.apply(inp, dim, keepdim, dtype, sum_dim_comm)
     return sum_dim_comm(inp, dim, keepdim, dtype=dtype)
 
 
