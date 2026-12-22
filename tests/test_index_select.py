@@ -139,7 +139,12 @@ def test_index_select_ascend_trace_rows(width, dtype):
 @pytest.mark.parametrize("length", [127, 4097])
 def test_index_select_ascend_trace_vector(dtype, length):
     x = torch.arange(length, device=flag_gems.device, dtype=dtype).reshape(1, -1)
+    # Exercise low bits beyond fp32 precision and NaN payloads as raw words.
+    x[0, :4] = torch.tensor(
+        [2**24 + 1, -(2**31), 0x7FC00001, -1], dtype=dtype, device=x.device
+    )
     ids = torch.randint(length, (1031,), device=x.device)
+    ids[:4] = torch.arange(4, device=x.device)
     assert torch.equal(flag_gems.index_select(x, 1, ids), torch.index_select(x, 1, ids))
 
 

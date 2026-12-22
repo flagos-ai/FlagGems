@@ -124,7 +124,12 @@ def _select_vector_kernel(
     if LOCAL:
         lane = tl.arange(0, LOCAL)
         data = tl.load(src + lane, lane < size, other=0)
-        value = tl.gather(data, tl.where(valid, ix, 0), axis=0)
+        # Ascend 3.5 gather accepts float32 but rejects int32. Move the
+        # original bits through the vector instruction without rounding.
+        words = data.to(tl.float32, bitcast=True)
+        value = tl.gather(words, tl.where(valid, ix, 0), axis=0).to(
+            tl.int32, bitcast=True
+        )
     else:
         value = tl.load(src + ix, valid, other=0)
     tl.store(dst + pos, value, pos < count)
