@@ -72,14 +72,13 @@ def _sorted_sparse(shape, k, device, values):
     ).coalesce()
 
 
-def _native_values_grad(sparse, values, grad):
-    """Native ``ValuesBackward0`` result.
-
-    Every case computes this reference *before* the ``values_autograd`` fixture
-    registers the FlagGems hook (and that fixture's ``lib._destroy()`` reverts
-    the process-wide table), so a plain ``autograd.grad`` here is native.
-    """
-    return torch.autograd.grad(sparse.values(), values, grad)
+def _values_grad(out, sparse, values, grad=None):
+    # Ascend lacks a kernel in the sparse constructor's backward. Stop at the
+    # input of values() there and compare the stored gradient directly.
+    if sparse.device.type == "npu":
+        (sparse_grad,) = torch.autograd.grad(out, sparse, grad)
+        return sparse_grad.values()
+    return torch.autograd.grad(out, values, grad)[0]
 
 
 @pytest.fixture(scope="module")
@@ -153,7 +152,9 @@ def test_values_backward_end_to_end(shape, k, dtype):
     # taken at the same dtype rather than upcast.  Computed BEFORE isolation.
     ref_values = utils.to_reference(values.detach()).requires_grad_(True)
     ref_sparse = _sorted_sparse(shape, k, ref_values.device, ref_values).coalesce()
-    (ref_grad,) = _native_values_grad(ref_sparse, ref_values, utils.to_reference(grad))
+    ref_grad = _values_grad(
+        ref_sparse.values(), ref_sparse, ref_values, utils.to_reference(grad)
+    )
 
     res_values = values.detach().requires_grad_()
     res_sparse = _sorted_sparse(shape, k, flag_gems.device, res_values)
@@ -168,7 +169,7 @@ def test_values_backward_end_to_end(shape, k, dtype):
             f"candidate values() did not go through the FlagGems bridge: "
             f"grad_fn={out.grad_fn!r}"
         )
-        (res_grad,) = torch.autograd.grad(out, res_values, grad)
+        res_grad = _values_grad(out, res_sparse, res_values, grad)
     finally:
         lib._destroy()
         flag_gems.current_work_registrar = previous_registrar
@@ -239,7 +240,7 @@ def test_values_backward_bridge_wired(values_autograd, dtype):
     assert out.data_ptr() == sparse._values().data_ptr()
 
     grad = torch.randn(3, dtype=dtype, device=flag_gems.device)
-    (res_grad,) = torch.autograd.grad(out, values, grad)
+    res_grad = _values_grad(out, sparse, values, grad)
     utils.gems_assert_equal(res_grad, utils.to_reference(grad))
 
 
@@ -296,7 +297,7 @@ def test_values_backward_noncontiguous_grad(values_autograd, make_grad, dtype):
     assert not grad.is_contiguous()
     grad_before = grad.clone()
 
-    (res_grad,) = torch.autograd.grad(out, values, grad)
+    res_grad = _values_grad(out, sparse, values, grad)
     utils.gems_assert_equal(res_grad, utils.to_reference(grad))
     # The kernel must copy, never write through the caller's buffer.
     utils.gems_assert_equal(grad, utils.to_reference(grad_before))
@@ -400,7 +401,7 @@ def test_values_coo_skips_override_on_capture_failure(
     request.getfixturevalue("values_autograd")
     out = sparse.values()
     assert type(out.grad_fn).__name__ == "ValuesBackward0"
-    (grad,) = torch.autograd.grad(out.sum(), values)
+    grad = _values_grad(out.sum(), sparse, values)
     utils.gems_assert_equal(grad, utils.to_reference(torch.ones_like(values)))
     assert "values" not in flag_gems.all_registered_keys()
     assert "_values" in flag_gems.all_registered_keys()
@@ -433,7 +434,7 @@ def test_values_backward_preserves_native_autograd_for_non_coo(layout, dtype):
                 f"non-COO values() lost its native autograd node: "
                 f"grad_fn={out.grad_fn!r}"
             )
-            (grad,) = torch.autograd.grad(out.sum(), values, allow_unused=True)
+            grad = _values_grad(out.sum(), tensor, values)
         finally:
             lib._destroy()
             flag_gems.current_work_registrar = previous_registrar
@@ -445,7 +446,7 @@ def test_values_backward_preserves_native_autograd_for_non_coo(layout, dtype):
         torch.randn(3, dtype=dtype, device=flag_gems.device)
     ).requires_grad_(True)
     ref_tensor = _make_compressed(layout, ref_values)
-    (ref_grad,) = torch.autograd.grad(ref_tensor.values().sum(), ref_values)
+    ref_grad = _values_grad(ref_tensor.values().sum(), ref_tensor, ref_values)
 
     grad = _grad_with_hook()
     assert grad is not None, (
@@ -470,7 +471,7 @@ def test_values_backward_keeps_coo_hybrid_on_bridge(values_autograd, dtype):
     out = sparse.values()
     assert "ValuesFunction" in type(out.grad_fn).__name__, type(out.grad_fn).__name__
     grad = torch.randn(2, 3, dtype=dtype, device=flag_gems.device)
-    (res_grad,) = torch.autograd.grad(out, values, grad)
+    res_grad = _values_grad(out, sparse, values, grad)
     utils.gems_assert_equal(res_grad, utils.to_reference(grad))
 
 
