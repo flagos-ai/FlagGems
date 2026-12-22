@@ -563,13 +563,14 @@ def _make_narrow_backward(inp, dim, start, length):
         if not n:
             return out
         contiguous = grad.is_contiguous()
+        grad_align = grad.data_ptr() & 15
         strides = () if contiguous or length == 0 else tuple(grad.stride())
         with torch_device_fn.device(device):
             if not length:
                 _narrow_bwd_zero_out(out, n, base)
                 return out
             if contiguous:
-                if fused_cfg is not None and (grad.data_ptr() & 15) == 0:
+                if fused_cfg is not None and grad_align == 0:
                     rows, view_dtype, tle_dtype = fused_cfg
                     g_arg = grad if view_dtype is None else grad.view(view_dtype)
                     o_arg = out if view_dtype is None else out.view(view_dtype)
@@ -601,7 +602,7 @@ def _make_narrow_backward(inp, dim, start, length):
                     # scatter kernel below overwrites the whole output.
                 _narrow_bwd_launch(
                     _kg_nc_backward_kernel,
-                    (base, "scatter", contiguous, gshape, strides),
+                    (base, "scatter", contiguous, gshape, strides, grad_align),
                     grid,
                     (
                         grad,
@@ -620,7 +621,7 @@ def _make_narrow_backward(inp, dim, start, length):
                 return out
             _narrow_bwd_launch(
                 _kg_nc_backward_kernel,
-                (base, "scatter", contiguous, gshape, strides),
+                (base, "scatter", contiguous, gshape, strides, grad_align),
                 grid,
                 (
                     grad,
