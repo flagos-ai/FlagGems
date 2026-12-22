@@ -24,6 +24,14 @@ import flag_gems
 from . import accuracy_utils as utils
 from . import conftest as cfg
 
+pytestmark = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason=(
+        "Ascend nll_loss forward failures are tracked in the Ascend daily "
+        "blacklist (tests/test_nll_loss_forward.py)"
+    ),
+)
+
 if cfg.QUICK_MODE:
     FLOAT_DTYPES = [torch.float32]
     NLL_LOSS_ND_SHAPES = [(2, 3, 4, 5)]

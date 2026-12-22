@@ -23,7 +23,6 @@ from . import accuracy_utils as utils
 
 pytestmark = [
     pytest.mark.remainder,
-    pytest.mark.remainder_,
     pytest.mark.remainder_tensor,
     pytest.mark.remainder_tensor_,
     pytest.mark.remainder_scalar,

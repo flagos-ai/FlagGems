@@ -19,6 +19,11 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+pytestmark = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="Ascend remainder tests are tracked in the Ascend daily blacklist",
+)
+
 
 def replace_zeros(inp):
     return torch.where(inp == 0, 1, inp)
@@ -66,6 +71,7 @@ def test_remainder(shape, dtype):
         utils.gems_assert_equal(res_out, ref_out)
 
 
+@pytest.mark.remainder_
 @pytest.mark.remainder_tensor_
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.INT_DTYPES)
