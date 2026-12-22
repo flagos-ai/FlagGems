@@ -334,6 +334,7 @@ class _ExponentialInplace(torch.autograd.Function):
 
 
 def exponential_(x, lambd: float = 1.0, *, generator=None):
+    logger.debug("GEMS EXPONENTIAL_")
     if torch.is_grad_enabled() and x.requires_grad:
         return _ExponentialInplace.apply(x, lambd, generator)
     result = _exponential_impl(x, lambd, generator=generator)

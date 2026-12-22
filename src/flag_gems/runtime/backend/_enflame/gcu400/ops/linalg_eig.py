@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
 import logging
 
 import torch
@@ -19,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
@@ -322,7 +324,9 @@ def _eig_kernel(A, LR, LI, VR, VI, N, MAXIT, BLOCK: tl.constexpr):
 
 
 def linalg_eig(A):
-    logger.debug("GEMS_ENFLAME LINALG_EIG")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_EIG")
+    if torch.is_grad_enabled() and A.requires_grad and A.is_floating_point():
+        return _EigBackward.apply(A)
     if _NATIVE_EIG is not None:
         return _NATIVE_EIG.call_boxed(_DEVICE_KEYSET, A)
 
@@ -361,3 +365,220 @@ def linalg_eig(A):
     eigvals = torch.complex(lr, li).reshape(*batch_shape, n)
     eigvecs = torch.complex(vr, vi).reshape(*batch_shape, n, n)
     return eigvals, eigvecs
+
+
+class _EigBackward(torch.autograd.Function):
+    """Autograd entry that gives ``linalg_eig`` its first-order gradient.
+
+    ``forward`` is this backend's registered forward itself; re-entering
+    ``linalg_eig`` from here is safe because ``autograd.Function.forward`` runs
+    with grad mode disabled, so the guard in ``linalg_eig`` falls through to the
+    forward kernels.
+    """
+
+    @staticmethod
+    def forward(ctx, A):
+        eigenvalues, eigenvectors = linalg_eig(A)
+        ctx.save_for_backward(eigenvalues, eigenvectors)
+        # Eigenvalue-only losses leave grad_v undefined; the backward kernel has
+        # a cheaper HAS_GV=False path instead of a materialized zero matrix.
+        ctx.set_materialize_grads(False)
+        return eigenvalues, eigenvectors
+
+    @staticmethod
+    def backward(ctx, grad_w, grad_v):
+        w, v = ctx.saved_tensors
+        if grad_v is not None and grad_v.numel() == 0:
+            grad_v = None
+        if grad_w is None and grad_v is None:
+            return None
+        return linalg_eig_backward(grad_w, grad_v, w, v)
+
+
+@triton.jit
+def _eig_bwd_ns_kernel(
+    V,
+    GV,
+    W,
+    GW,
+    OUT,
+    N,
+    BLOCK: tl.constexpr,
+    HAS_GV: tl.constexpr,
+    HAS_GW: tl.constexpr,
+    MAXIT: tl.constexpr,
+):
+    """General-eig backward per batch element: solves V^H X = B V^H by scaled Newton-Schulz."""
+    pid = tl.program_id(0)
+    idx = tl.arange(0, BLOCK)
+    rr = idx[:, None]
+    cc = idx[None, :]
+    mask = (rr < N) & (cc < N)
+    diag = rr == cc
+    eye = tl.where(diag, 1.0, 0.0)
+    base = pid * N * N
+    off = base + rr * N + cc
+
+    vr = tl.load(V + 2 * off, mask=mask, other=0.0)
+    vi = tl.load(V + 2 * off + 1, mask=mask, other=0.0)
+    woff = pid * N + idx
+    wmask = idx < N
+    wr = tl.load(W + 2 * woff, mask=wmask, other=0.0)
+    wi = tl.load(W + 2 * woff + 1, mask=wmask, other=0.0)
+
+    aoff = base + cc * N + rr
+    ar = tl.load(V + 2 * aoff, mask=mask, other=0.0)
+    ai = -tl.load(V + 2 * aoff + 1, mask=mask, other=0.0)
+
+    gr = tl.dot(ar, vr, input_precision="ieee") - tl.dot(ai, vi, input_precision="ieee")
+    gi = tl.dot(ar, vi, input_precision="ieee") + tl.dot(ai, vr, input_precision="ieee")
+
+    if HAS_GV:
+        gvr = tl.load(GV + 2 * off, mask=mask, other=0.0)
+        gvi = tl.load(GV + 2 * off + 1, mask=mask, other=0.0)
+        pr = tl.dot(ar, gvr, input_precision="ieee") - tl.dot(
+            ai, gvi, input_precision="ieee"
+        )
+        pi = tl.dot(ar, gvi, input_precision="ieee") + tl.dot(
+            ai, gvr, input_precision="ieee"
+        )
+        radial = tl.sum(tl.where(diag, pr, 0.0), axis=1)
+        mr = pr - gr * radial[None, :]
+        mi = pi - gi * radial[None, :]
+    else:
+        mr = tl.zeros((BLOCK, BLOCK), dtype=tl.float32)
+        mi = tl.zeros((BLOCK, BLOCK), dtype=tl.float32)
+
+    d_re = wr[None, :] - wr[:, None]
+    d_im = wi[None, :] - wi[:, None]
+    den = d_re * d_re + d_im * d_im
+    den = tl.where(den > _TINY, den, 1.0)
+    qre = tl.where(diag, 0.0, d_re / den)
+    qim = tl.where(diag, 0.0, d_im / den)
+
+    br = mr * qre - mi * qim
+    bi = mr * qim + mi * qre
+    if HAS_GW:
+        gwr = tl.load(GW + 2 * woff, mask=wmask, other=0.0)
+        gwi = tl.load(GW + 2 * woff + 1, mask=wmask, other=0.0)
+        br += tl.where(diag, gwr[:, None], 0.0)
+        bi += tl.where(diag, gwi[:, None], 0.0)
+
+    if HAS_GV:
+        cr = tl.dot(br, ar, input_precision="ieee") - tl.dot(
+            bi, ai, input_precision="ieee"
+        )
+        ci = tl.dot(br, ai, input_precision="ieee") + tl.dot(
+            bi, ar, input_precision="ieee"
+        )
+    else:
+        if HAS_GW:
+            cr = gwr[:, None] * ar - gwi[:, None] * ai
+            ci = gwr[:, None] * ai + gwi[:, None] * ar
+        else:
+            cr = tl.zeros((BLOCK, BLOCK), dtype=tl.float32)
+            ci = tl.zeros((BLOCK, BLOCK), dtype=tl.float32)
+
+    gmag = tl.sqrt(gr * gr + gi * gi)
+    srow = tl.sum(gmag, axis=1)
+    smax = tl.max(srow, axis=0)
+    s = tl.where(smax > _TINY, smax, 1.0)
+    inv_s = 1.0 / s
+    sqrt_s = tl.sqrt(s)
+    pad_vec = tl.where(idx >= N, sqrt_s, 0.0)
+    pad_tile = tl.where(diag, pad_vec[:, None], 0.0)
+    ap_r = ar + pad_tile
+    ap_i = ai
+    xr = (vr + pad_tile) * inv_s
+    xi = vi * inv_s
+
+    yr = gr * inv_s + pad_tile
+    yi = gi * inv_s
+    er = eye - yr
+    ei = -yi
+    res2 = tl.max(tl.max(er * er + ei * ei, axis=1))
+    it = 0
+    while it < MAXIT:
+        if res2 > 1e-12:
+            m2r = 2.0 * eye - yr
+            m2i = -yi
+            nxr = tl.dot(xr, m2r, input_precision="ieee") - tl.dot(
+                xi, m2i, input_precision="ieee"
+            )
+            nxi = tl.dot(xr, m2i, input_precision="ieee") + tl.dot(
+                xi, m2r, input_precision="ieee"
+            )
+            xr = nxr
+            xi = nxi
+            yr = tl.dot(ap_r, xr, input_precision="ieee") - tl.dot(
+                ap_i, xi, input_precision="ieee"
+            )
+            yi = tl.dot(ap_r, xi, input_precision="ieee") + tl.dot(
+                ap_i, xr, input_precision="ieee"
+            )
+            er = eye - yr
+            ei = -yi
+            res2 = tl.max(tl.max(er * er + ei * ei, axis=1))
+            it += 1
+        else:
+            it = MAXIT
+
+    outr = tl.dot(xr, cr, input_precision="ieee") - tl.dot(
+        xi, ci, input_precision="ieee"
+    )
+    tl.store(OUT + off, outr, mask=mask)
+
+
+def _as_real_view(t):
+    if t is None:
+        return None
+    if not t.is_contiguous():
+        t = t.contiguous()
+    return torch.view_as_real(t)
+
+
+def linalg_eig_backward(grad_w, grad_v, w, v):
+    """First-order matrix gradient from eigenvalues, eigenvectors and their grads."""
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_EIG_BACKWARD")
+    if not (w.is_complex() and v.is_complex()):
+        raise NotImplementedError("linalg_eig_backward requires complex eigenvalues")
+    if grad_w is None and grad_v is None:
+        return None
+    n = v.shape[-1]
+    block = max(16, triton.next_power_of_2(n))
+    if v.dtype != torch.complex64 or block > 64:
+        eig_ops = importlib.import_module("flag_gems.ops.linalg_eig")
+        return eig_ops._eig_backward_launch(
+            grad_w, grad_v, w.contiguous(), v.contiguous()
+        )
+    if n == 0:
+        return torch.empty(v.shape, dtype=torch.float32, device=v.device)
+
+    batch = v.numel() // (n * n)
+    flat_v = v.reshape(batch, n, n)
+    flat_w = w.reshape(batch, n)
+    v_real = _as_real_view(flat_v)
+    w_real = _as_real_view(flat_w)
+    gv_real = _as_real_view(grad_v)
+    gw_real = _as_real_view(grad_w)
+    if gv_real is not None:
+        gv_real = gv_real.reshape(batch, n, n, 2)
+    if gw_real is not None:
+        gw_real = gw_real.reshape(batch, n, 2)
+
+    out = torch.empty((batch, n, n), dtype=torch.float32, device=v.device)
+    with torch_device_fn.device(v.device):
+        _eig_bwd_ns_kernel[(batch,)](
+            v_real,
+            gv_real if gv_real is not None else w_real,
+            w_real,
+            gw_real if gw_real is not None else w_real,
+            out,
+            n,
+            BLOCK=block,
+            HAS_GV=gv_real is not None,
+            HAS_GW=gw_real is not None,
+            MAXIT=24,
+            num_warps=1 if block <= 32 else 2,
+        )
+    return out.reshape(v.shape).to(torch.float32)

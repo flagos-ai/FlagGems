@@ -21,7 +21,8 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import pointwise_dynamic
+
+from ..utils.pointwise_dynamic import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
 
@@ -98,7 +99,7 @@ def special_sinc_func(x):
 
 
 def special_sinc(A):
-    logger.debug("GEMS_ENFLAME SPECIAL_SINC")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_SINC")
     if _fast_path_allowed(A):
         out = torch.empty_like(A)
         numel = A.numel()

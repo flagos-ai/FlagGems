@@ -37,7 +37,11 @@ C-level tuple scan) and:
   sizes/strides built by a single filtered comprehension.
 """
 
+import logging
+
 import torch
+
+logger = logging.getLogger(__name__)
 
 _AS_STRIDED_INPLACE = torch.Tensor.as_strided_
 _INCREMENT_VERSION = torch.autograd.graph.increment_version
@@ -53,6 +57,7 @@ def squeeze_(self: torch.Tensor) -> torch.Tensor:
     shared through a helper: one avoided python call costs ~0.2 us of the ~1 us
     body, and this branch is the one the benchmark replays.
     """
+    logger.debug("GEMS_ENFLAME_GCU400 SQUEEZE_")
     shape = self.shape
     if 1 not in shape:
         # Keeps the autograd leaf check (and its error) identical to ATen.

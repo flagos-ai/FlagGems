@@ -56,6 +56,19 @@ class NestedFromPaddedBenchmark(base.Benchmark):
         # implementation which would raise.
         return [args[0].size()] + [deep_parse_shape(a) for a in args[1:]]
 
+    def _benchmark_callable(self, op, *args, **kwargs):
+        if flag_gems.vendor_name == "enflame" and self.is_backward:
+            # NestedTensorgcu has no aten::normal_ and no aten::is_same_size,
+            # so time the same backward through the output's flat values buffer.
+            out = op(*args, **kwargs).values()
+            dout = torch.randn(out.shape, dtype=out.dtype, device=out.device)
+            xs = [x for x in args if torch.is_tensor(x) and x.requires_grad]
+            fn = lambda: torch.autograd.grad(  # noqa: E731
+                (out,), xs, grad_outputs=(dout,), retain_graph=True
+            )
+            return fn, xs
+        return super()._benchmark_callable(op, *args, **kwargs)
+
     def get_input_iter(self, cur_dtype):
         for batch_size, max_len, head_dim in self.shapes:
             # Random per-batch sequence lengths in [1, max_len], with component 0
@@ -85,5 +98,22 @@ def test_nested_from_padded():
         torch_op=torch.ops.aten._nested_from_padded,
         gems_op=flag_gems._nested_from_padded,
         dtypes=consts.FLOAT_DTYPES,
+    )
+    bench.run()
+
+
+@pytest.mark.nested_from_padded_backward
+def test_nested_from_padded_backward():
+    # Same class, shapes, generator and dtypes as the forward benchmark, so the
+    # backward case list is exactly the forward one. is_backward makes the
+    # harness build the graph once and time only torch.autograd.grad over the
+    # nested output; gems_op is the FlagGems entry that installs the Triton
+    # backward, so both sides run the same autograd traversal.
+    bench = NestedFromPaddedBenchmark(
+        op_name="nested_from_padded",
+        torch_op=torch.ops.aten._nested_from_padded,
+        gems_op=flag_gems._nested_from_padded,
+        dtypes=consts.FLOAT_DTYPES,
+        is_backward=True,
     )
     bench.run()
