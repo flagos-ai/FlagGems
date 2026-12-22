@@ -119,10 +119,34 @@ def test_clamp_tensor_(shape, isnone, dtype):
     ref_maxi = utils.to_reference(maxi)
     ref_mini = utils.to_reference(mini)
 
+    diagnostic_input = None
+    if (
+        flag_gems.vendor_name == "mthreads"
+        and not utils.TO_CPU
+        and dtype == torch.float16
+        and shape == (1,)
+        and isnone is None
+    ):
+        # Both calls mutate their inputs. Preserve the one pre-mutation value
+        # on device so only an assertion failure copies it back for diagnosis.
+        diagnostic_input = ref_inp.clone()
+
     ref_out = torch.clamp_(ref_inp, min=ref_mini, max=ref_maxi)
     res_out = flag_gems.clamp_tensor_(inp, mini=mini, maxi=maxi)
 
-    utils.gems_assert_equal(res_out, ref_out)
+    try:
+        utils.gems_assert_equal(res_out, ref_out)
+    except AssertionError:
+        if diagnostic_input is not None:
+            cpu_x, cpu_min, cpu_max = diagnostic_input.cpu(), mini.cpu(), maxi.cpu()
+            cpu_out = torch.clamp(cpu_x, min=cpu_min, max=cpu_max)
+            print(
+                f"MUSA clamp_.Tensor {dtype}: "
+                f"x={cpu_x.item()!r} min={cpu_min.item()!r} max={cpu_max.item()!r} "
+                f"gems={res_out.cpu().item()!r} native={ref_out.cpu().item()!r} "
+                f"cpu={cpu_out.item()!r}"
+            )
+        raise
 
 
 @pytest.mark.clamp_tensor
