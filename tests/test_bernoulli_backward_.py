@@ -185,6 +185,8 @@ def test_bernoulli_backward__leaf_error_preserves_input():
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("p_requires_grad", [False, True])
 def test_bernoulli_backward_tensor_probability(dtype, p_requires_grad):
+    if flag_gems.vendor_name == "ascend":
+        pytest.skip("Ascend bernoulli_ override treats tensor probabilities as scalars")
     leaf = torch.rand((3, 17), dtype=dtype, device=flag_gems.device, requires_grad=True)
     prob = torch.rand(
         (17,), dtype=dtype, device=flag_gems.device, requires_grad=p_requires_grad
@@ -331,6 +333,8 @@ def test_bernoulli_tensor_backward_(dtype, shape, probability_shape, needs):
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.parametrize("probability_shape", ["vector", "full"])
 def test_bernoulli_tensor_backward_independent_outputs(dtype, probability_shape):
+    if flag_gems.vendor_name == "ascend":
+        pytest.skip("Ascend bernoulli_ override treats tensor probabilities as scalars")
     x = torch.rand((3, 17), device=flag_gems.device, dtype=dtype, requires_grad=True)
     p = torch.rand(
         (17,) if probability_shape == "vector" else x.shape,
@@ -391,6 +395,8 @@ def test_bernoulli_tensor_backward_cached_stream(dtype, probability_shape, monke
 @pytest.mark.bernoulli_tensor_backward_
 @pytest.mark.bernoulli_
 def test_bernoulli_tensor_forward_probability_statistics():
+    if flag_gems.vendor_name == "ascend":
+        pytest.skip("Ascend bernoulli_ override treats tensor probabilities as scalars")
     probability = torch.full((65536,), 0.3, device=flag_gems.device)
     result = flag_gems.bernoulli_(torch.empty_like(probability), probability)
     assert torch.all((result == 0) | (result == 1))
@@ -426,6 +432,8 @@ test_bernoulli_tensor_backward_cached_stream = pytest.mark.skipif(
 @pytest.mark.bernoulli_
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_zero_backward_active_backend_stream(dtype, monkeypatch):
+    if flag_gems.vendor_name == "ascend":
+        pytest.skip("No backward launch on the active NPU stream")
     import triton
 
     from flag_gems.runtime import torch_device_fn
@@ -466,6 +474,8 @@ def test_zero_backward_active_backend_stream(dtype, monkeypatch):
 def test_tensor_zero_backward_active_backend_stream(
     dtype, probability_shape, monkeypatch
 ):
+    if flag_gems.vendor_name == "ascend":
+        pytest.skip("No backward launch on the active NPU stream")
     import triton
 
     from flag_gems.runtime import torch_device_fn

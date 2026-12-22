@@ -203,10 +203,16 @@ SPECIAL_ROW = Row(
 )
 
 
-pytestmark = pytest.mark.skipif(
-    flag_gems.vendor_name == "ascend",
-    reason="Ascend Triton compiler does not support tl.sort on int64 in _sparse_softmax_backward_data",
-)
+pytestmark = [
+    pytest.mark.skipif(
+        flag_gems.vendor_name == "ascend",
+        reason="Ascend Triton compiler does not support tl.sort on int64 in _sparse_softmax_backward_data",
+    ),
+    pytest.mark.skipif(
+        flag_gems.vendor_name == "enflame",
+        reason="torch_gcu does not implement aten::_sparse_coo_tensor_with_dims_and_tensors for Sparsegcu",
+    ),
+]
 
 
 def _sparse_ref(t):
