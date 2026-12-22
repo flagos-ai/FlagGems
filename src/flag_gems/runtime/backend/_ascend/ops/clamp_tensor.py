@@ -176,6 +176,15 @@ def clamp_tensor(A, mini=None, maxi=None, **kwargs):
     else:
         has_lo, has_hi = True, True
 
+    # The flat kernel indexes all operands with the same element offset.
+    if any(
+        bound is not None and (bound.shape != A.shape or bound.dtype != A.dtype)
+        for bound in (mini, maxi)
+    ):
+        from flag_gems.ops.clamp import clamp_tensor as broadcast_clamp
+
+        return broadcast_clamp(A, mini, maxi)
+
     if not A.is_contiguous():
         A = A.contiguous()
     if has_lo and not mini.is_contiguous():
