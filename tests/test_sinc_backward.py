@@ -61,7 +61,9 @@ def check(op, x, g, **kw):
         delta = (
             actual.detach().cpu().double() - expected.detach().cpu().double()
         ).abs()
-        index = delta.reshape(-1).argmax().item()
+        rtol, atol = TOL[x.dtype]
+        bound = atol + rtol * expected.detach().cpu().double().abs()
+        index = (delta / bound).reshape(-1).argmax().item()
         phase = x * x.new_tensor(torch.pi)
         terms = (x, g, actual, expected, phase, phase.sin(), phase.cos())
         values = [t.detach().cpu().reshape(-1)[index].item() for t in terms]
@@ -69,7 +71,7 @@ def check(op, x, g, **kw):
             f"flat index {index}, x/grad/actual/native/phase/sin/cos = {values}"
         ) from error
     cpu = x.detach().cpu().requires_grad_()
-    if x.device.type == "npu" and x.dtype in (torch.float16, torch.bfloat16):
+    if x.device.type == "npu" and x.dtype == torch.float16:
         # Express the native derivative with a typed pi on CPU. CPU sinc
         # otherwise multiplies by a full-precision scalar unlike CANN.
         pi = cpu.new_tensor(torch.pi)

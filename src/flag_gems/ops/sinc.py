@@ -94,9 +94,9 @@ _ASCEND = tl.constexpr(device.vendor_name == "ascend")
 
 @triton.jit
 def _sinc_pi(D: tl.constexpr, T: tl.constexpr):
-    # Both binary16 and bfloat16 round pi to 3.140625. Materialize the
+    # CANN rounds pi before multiplying FP16, but not BF16. Use the
     # rounded constant directly so constant folding cannot remove the cast.
-    if _ASCEND and (D == tl.float16 or D == tl.bfloat16):
+    if _ASCEND and D == tl.float16:
         return tl.full((), 3.140625, T)
     return tl.full((), 3.141592653589793, T)
 
