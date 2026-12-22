@@ -23,6 +23,8 @@ PyTorch autograd over the forward operator while the candidate is called
 directly through ``flag_gems.var_backward``.
 """
 
+from contextlib import contextmanager
+
 import pytest
 import torch
 
@@ -94,17 +96,35 @@ def test_var_backward_noncontiguous(dtype):
     utils.gems_assert_close(res_grad, ref_grad, dtype)
 
 
+@contextmanager
+def _registered_var():
+    lib = torch.library.Library("aten", "IMPL")
+    previous = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(
+            lib=lib, include=["var_default", "var_dim", "var_correction"]
+        )
+        yield
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous
+
+
+def _var_with_autograd(x, *args, **kwargs):
+    if flag_gems.var is flag_gems.ops.var:
+        out = flag_gems.var(x, *args, **kwargs)
+        assert type(out.grad_fn).__name__ == "VarFunctionBackward"
+        return out
+    # A forward-only override gets its autograd node from the dispatcher.
+    with _registered_var():
+        return torch.var(x, *args, **kwargs)
+
+
 @pytest.mark.var_backward
 @pytest.mark.parametrize("shape,dim,correction,keepdim", CASES)
 @pytest.mark.parametrize("dtype", VAR_DTYPES)
 def test_var_backward_end_to_end(shape, dim, correction, keepdim, dtype):
-    """Drive the gradient through the autograd of the forward ``var``.
-
-    The forward runs a Triton kernel, so the gems side stays on device; only
-    the reference uses ``to_reference``, which is what ``--ref=cpu`` switches.
-    The ``VarFunctionBackward`` assertion proves the call reached the flag_gems
-    autograd bridge rather than ATen's ``VarBackward0``.
-    """
+    """Compare the variance gradient with native autograd."""
     x = torch.randn(shape, dtype=dtype, device=flag_gems.device)
     ref_x = utils.to_reference(x, True).requires_grad_(True)
     ref_var = torch.var(ref_x, dim=dim, correction=correction, keepdim=keepdim)
@@ -112,8 +132,7 @@ def test_var_backward_end_to_end(shape, dim, correction, keepdim, dtype):
     (ref_grad,) = torch.autograd.grad(ref_var, ref_x, utils.to_reference(grad))
 
     gem_x = x.detach().requires_grad_(True)
-    gem_var = flag_gems.var(gem_x, dim, correction=correction, keepdim=keepdim)
-    assert type(gem_var.grad_fn).__name__ == "VarFunctionBackward"
+    gem_var = _var_with_autograd(gem_x, dim, correction=correction, keepdim=keepdim)
     (res_grad,) = torch.autograd.grad(gem_var, gem_x, grad)
     assert res_grad.shape == x.shape
     utils.gems_assert_close(res_grad, ref_grad, dtype)
@@ -122,27 +141,24 @@ def test_var_backward_end_to_end(shape, dim, correction, keepdim, dtype):
 @pytest.mark.var_backward
 @pytest.mark.parametrize("dtype", VAR_DTYPES)
 def test_var_backward_overloads_reach_bridge(dtype):
-    """All three ``var`` overloads route their backward through VarFunction."""
+    """Exercise the default, positional dim and keyword correction call forms."""
     x = torch.randn((4, 7), dtype=dtype, device=flag_gems.device)
     grad_full = torch.randn((), dtype=dtype, device=flag_gems.device)
     grad_dim = torch.randn(4, dtype=dtype, device=flag_gems.device)
 
     # var.default: dim omitted, full reduction.
     gx = x.detach().requires_grad_(True)
-    v = flag_gems.var(gx)
-    assert type(v.grad_fn).__name__ == "VarFunctionBackward"
+    v = _var_with_autograd(gx)
     torch.autograd.grad(v, gx, grad_full)
 
     # var.dim: positional dim.
     gx = x.detach().requires_grad_(True)
-    v = flag_gems.var(gx, 1)
-    assert type(v.grad_fn).__name__ == "VarFunctionBackward"
+    v = _var_with_autograd(gx, 1)
     torch.autograd.grad(v, gx, grad_dim)
 
     # var.correction: keyword correction.
     gx = x.detach().requires_grad_(True)
-    v = flag_gems.var(gx, dim=1, correction=0.0)
-    assert type(v.grad_fn).__name__ == "VarFunctionBackward"
+    v = _var_with_autograd(gx, dim=1, correction=0.0)
     torch.autograd.grad(v, gx, grad_dim)
 
 
@@ -474,66 +490,52 @@ def test_var_backward_degrees_of_freedom_boundary(dtype):
 
 @pytest.mark.var_backward
 @pytest.mark.parametrize("dtype", VAR_DTYPES)
-def test_var_backward_aten_overloads(dtype):
-    """The real ATen overloads must forward, differentiate, and use our backward.
+@pytest.mark.parametrize(
+    "overrides", [(), ("var_dim",), ("var_correction",), ("var_dim", "var_correction")]
+)
+def test_var_backward_aten_overloads(dtype, overrides, monkeypatch):
+    """Compare each registered overload with ATen, including mixed backends."""
+    for name in overrides:
+        impl = getattr(flag_gems, name)
 
-    ``var.default``'s second positional argument is ``unbiased``, not ``dim``:
-    the overload always reduces every dimension. ``var.dim`` accepts positional
-    ``unbiased, keepdim``. Both are checked through ``torch.ops.aten``, on the
-    isolated FlagGems registration, with the gradient driven through
-    ``VarFunction``.
-    """
-    flag_gems.only_enable(include=["var_default", "var_dim", "var_correction"])
-    device = flag_gems.device
-    x = torch.randn(4, 7, dtype=dtype, device=device)
+        def forward_only(*args, _impl=impl, **kwargs):
+            return _impl(*args, **kwargs).detach()
 
-    # var.default: full reduction, unbiased selects correction 1 / 0.
-    for unbiased, correction in ((True, 1.0), (False, 0.0)):
-        res = torch.ops.aten.var.default(x, unbiased)
-        ref = torch.var(x.double(), correction=correction).to(dtype)
-        assert res.shape == ()
-        utils.gems_assert_close(res, utils.to_reference(ref).to(dtype), dtype)
+        monkeypatch.setattr(flag_gems, name, forward_only)
 
-    # var.dim: positional dim, unbiased, keepdim.
-    for dim, unbiased, keepdim in (
-        ([1], True, True),
-        ([1], False, False),
-        (1, False, True),
-    ):
-        res = torch.ops.aten.var.dim(x, dim, unbiased, keepdim)
-        correction = 1.0 if unbiased else 0.0
-        ref = torch.var(x.double(), dim=dim, correction=correction, keepdim=keepdim)
-        assert res.shape == ref.shape
-        utils.gems_assert_close(res, utils.to_reference(ref).to(dtype), dtype)
-
-    # var.correction: fractional correction.
-    res = torch.ops.aten.var.correction(x, [1], correction=0.5)
-    ref = torch.var(x.double(), dim=[1], correction=0.5)
-    assert res.shape == (4,)
-    utils.gems_assert_close(res, utils.to_reference(ref).to(dtype), dtype)
-
-    # The backward of each overload must run through VarFunction.
-    for call, grad in (
-        (
-            lambda t: torch.ops.aten.var.default(t, False),
-            torch.randn((), dtype=dtype, device=device),
-        ),
-        (
-            lambda t: torch.ops.aten.var.dim(t, [1], False, True),
-            torch.randn(4, 1, dtype=dtype, device=device),
-        ),
+    x = torch.randn(4, 7, dtype=dtype, device=flag_gems.device)
+    generic_dim = flag_gems.var_dim is flag_gems.ops.var_dim
+    generic_correction = flag_gems.var_correction is flag_gems.ops.var_correction
+    for call, generic in (
+        (lambda t: torch.ops.aten.var.default(t, True), True),
+        (lambda t: torch.ops.aten.var.default(t, False), True),
+        (lambda t: torch.ops.aten.var.dim(t, [1], True, True), generic_dim),
+        (lambda t: torch.ops.aten.var.dim(t, [1], False, False), generic_dim),
+        (lambda t: torch.ops.aten.var.dim(t, 1, False, True), generic_dim),
+        (lambda t: torch.ops.aten.var.dim(t, [1], False, True), generic_dim),
         (
             lambda t: torch.ops.aten.var.correction(t, [1], correction=0.5),
-            torch.randn(4, dtype=dtype, device=device),
+            generic_correction,
         ),
     ):
+        # Compute both references before installing the device kernels.
+        ref_x = utils.to_reference(x.detach(), True).requires_grad_(True)
+        ref = call(ref_x)
+        grad = torch.randn(ref.shape, dtype=dtype, device=x.device)
+        (expected,) = torch.autograd.grad(ref, ref_x, utils.to_reference(grad))
+
         leaf = x.detach().requires_grad_(True)
-        out = call(leaf)
-        assert type(out.grad_fn).__name__ == "VarFunctionBackward"
+        with _registered_var():
+            out = call(leaf)
+        if generic:
+            assert type(out.grad_fn).__name__ == "VarFunctionBackward"
+        elif "var_correction" in overrides:
+            assert type(out.grad_fn) is type(ref.grad_fn)
         (got,) = torch.autograd.grad(out, leaf, grad)
         assert got.shape == x.shape
         assert got.dtype == dtype and got.device == x.device
-        assert torch.isfinite(got).all()
+        utils.gems_assert_close(out, ref, dtype)
+        utils.gems_assert_close(got, expected, dtype)
 
 
 @pytest.mark.var_backward
@@ -543,9 +545,9 @@ def test_var_backward_keeps_cpu_autograd():
     A generic ``Autograd`` registration is a catch-all that also replaces
     ``AutogradCPU``, which leaves CPU leaves with ``grad_fn is None``.
     """
-    flag_gems.only_enable(include=["var_default", "var_dim", "var_correction"])
     cpu_x = torch.randn(4, 7, requires_grad=True)
-    cpu_var = torch.ops.aten.var.correction(cpu_x, [1], correction=1.0)
+    with _registered_var():
+        cpu_var = torch.ops.aten.var.correction(cpu_x, [1], correction=1.0)
     assert type(cpu_var.grad_fn).__name__ == "VarBackward0"
     (got,) = torch.autograd.grad(cpu_var, cpu_x, torch.ones(4))
     assert got.shape == cpu_x.shape

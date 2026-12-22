@@ -3209,12 +3209,8 @@ _FULL_CONFIG = (
     ("values_copy", values_copy, None, (AUTOGRAD_DISPATCH_KEY,)),
     ("values_copy.out", values_copy_out, None, (AUTOGRAD_DISPATCH_KEY,)),
     ("vander", vander),
-    # Autograd fallthrough: the VarFunction wrapper owns the differentiable
-    # path and calls ``flag_gems.var_backward``. Without it the device-key
-    # override drops ATen's autograd and the backward falls back to the native
-    # kernel instead of ours. Registered on the backend-specific Autograd key:
-    # the bare ``Autograd`` key is a catch-all that also replaces AutogradCPU,
-    # which would strip ``grad_fn`` from CPU tensors.
+    # Only the generic wrappers attach VarFunction. A backend can replace
+    # either overload independently and rely on ATen for its backward.
     (
         "var",
         var_default,
@@ -3225,12 +3221,18 @@ _FULL_CONFIG = (
         "var.correction",
         var_correction,
         None,
-        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if var_correction is _ops.var_correction
+            else ()
+        ),
     ),
+    # var.dim is CompositeImplicitAutograd. Even a device-only registration
+    # would displace ATen's decomposition into the differentiable var.correction.
     (
         "var.dim",
         var_dim,
-        None,
+        lambda: var_dim is _ops.var_dim,
         ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     ("var_mean.correction", var_mean),

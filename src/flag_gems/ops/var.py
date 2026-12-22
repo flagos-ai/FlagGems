@@ -247,3 +247,8 @@ def var_dim(
 def var_correction(x, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS VAR_CORRECTION")
     return var(x, dim=dim, correction=correction, keepdim=keepdim)
+
+
+# Let the registrar drop the fallthrough for forward-only overrides installed
+# after the dispatch configuration was built.
+var_correction.attaches_autograd = True
