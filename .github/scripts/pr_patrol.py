@@ -69,7 +69,7 @@ STATUS_LABELS = {
     "status/ci-failed": ("e99695", "Latest commit has failed or cancelled checks"),
     "status/first-time-contributor": (
         "fbca04",
-        "First-time contributor; approve pending CI execution",
+        "First-time contributor or confirmed fork CI execution approval pending",
     ),
     "status/no-ci-results": (
         "fbca04",
@@ -879,17 +879,14 @@ def api_pages(url: str, token: str, key: Optional[str] = None):
         page += 1
 
 
-def approve_pending_ci(
-    owner: str, repo: str, pr: Dict[str, Any], token: str, dry_run: bool
-) -> int:
-    """Approve each waiting run once during this scan for a first-time PR head."""
-    if pr.get("authorAssociation") not in ("FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR"):
-        return 0
+def find_pending_ci_runs(
+    owner: str, repo: str, pr: Dict[str, Any], token: str
+) -> List[Dict[str, Any]]:
+    """Find current-head fork runs that genuinely await execution approval."""
     sha = pr["headRefOid"]
-    number = pr["number"]
     source_repo = (pr.get("headRepository") or {}).get("nameWithOwner")
     if not source_repo:
-        return 0
+        return []
     base = f"https://api.github.com/repos/{owner}/{repo}"
     query = urllib.parse.urlencode(
         {"event": "pull_request", "status": "action_required", "head_sha": sha}
@@ -904,7 +901,7 @@ def approve_pending_ci(
         and run.get("head_branch") == pr.get("headRefName")
     ]
     if not runs:
-        return 0
+        return []
     # ACTION_REQUIRED also describes failures after jobs have run. Only fork
     # runs with no jobs are waiting for the initial execution approval.
     waiting = []
@@ -918,14 +915,31 @@ def approve_pending_ci(
         )
         if jobs["total_count"] == 0:
             waiting.append(run)
+    return waiting
+
+
+def approve_pending_ci(
+    owner: str,
+    repo: str,
+    pr: Dict[str, Any],
+    token: str,
+    dry_run: bool,
+    waiting: Optional[List[Dict[str, Any]]] = None,
+) -> int:
+    """Approve verified waiting runs, independent of author-association metadata."""
+    if waiting is None:
+        waiting = find_pending_ci_runs(owner, repo, pr, token)
     if not waiting:
         return 0
+    sha = pr["headRefOid"]
+    number = pr["number"]
+    source_repo = (pr.get("headRepository") or {}).get("nameWithOwner")
+    base = f"https://api.github.com/repos/{owner}/{repo}"
     current = retry_safe_request("GET", f"{base}/pulls/{number}", token)
     if (
         current["state"] != "open"
         or current.get("draft")
-        or current.get("author_association")
-        not in ("FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR")
+        or current["head"].get("ref") != pr.get("headRefName")
         or current["head"]["sha"] != sha
         or (current["head"].get("repo") or {}).get("full_name") != source_repo
     ):
@@ -988,6 +1002,9 @@ def main() -> int:
         f"Fetched all {len(prs)} PRs in {time.monotonic() - started:.1f}s.", flush=True
     )
 
+    associations = Counter(pr.get("authorAssociation") or "UNKNOWN" for pr in prs)
+    print(f"Author association counts: {dict(associations)}", flush=True)
+
     counts: Counter = Counter()
     ready_prs: List[Dict[str, Any]] = []
     inactive_prs: List[Dict[str, Any]] = []
@@ -1005,8 +1022,16 @@ def main() -> int:
                 {**pr, "last_human_activity": activity.strftime("%Y-%m-%d %H:%M:%S")}
             )
         label, reason, _ = classify_pr(pr, now)
-        if args.approve_ci and label == "status/first-time-contributor":
-            approved_runs += approve_pending_ci(owner, repo, pr, token, args.dry_run)
+        waiting = []
+        if label in ("status/first-time-contributor", "status/no-ci-results"):
+            waiting = find_pending_ci_runs(owner, repo, pr, token)
+            if waiting:
+                label = "status/first-time-contributor"
+                reason = f"GitHub requires execution approval for {len(waiting)} current-head workflow run(s)"
+        if args.approve_ci and waiting:
+            approved_runs += approve_pending_ci(
+                owner, repo, pr, token, args.dry_run, waiting
+            )
         counts[label] += 1
         if label == "status/ready-to-merge":
             ready_prs.append(pr)

@@ -739,7 +739,11 @@ def current_pr(**changes):
         "state": "open",
         "draft": False,
         "author_association": "FIRST_TIME_CONTRIBUTOR",
-        "head": {"sha": "abc", "repo": {"full_name": "contributor/fork"}},
+        "head": {
+            "sha": "abc",
+            "ref": "feature",
+            "repo": {"full_name": "contributor/fork"},
+        },
         **changes,
     }
 
@@ -795,7 +799,6 @@ def test_unrelated_or_started_runs_are_never_approved(patrol, monkeypatch, chang
     [
         {"state": "closed"},
         {"draft": True},
-        {"author_association": "CONTRIBUTOR"},
         {"head": {"sha": "new", "repo": {"full_name": "contributor/fork"}}},
         {"head": {"sha": "abc", "repo": None}},
     ],
@@ -825,8 +828,10 @@ def test_action_required_after_jobs_ran_is_not_initial_approval(patrol, monkeypa
 
 
 @pytest.mark.parametrize("association", ["MEMBER", "CONTRIBUTOR", "NONE"])
-def test_no_ci_results_does_not_enable_auto_approval(patrol, monkeypatch, association):
-    request = Mock()
+def test_missing_author_hint_does_not_approve_without_waiting_runs(
+    patrol, monkeypatch, association
+):
+    request = Mock(return_value={"workflow_runs": []})
     monkeypatch.setattr(patrol, "github_request", request)
     assert (
         patrol.approve_pending_ci(
@@ -838,7 +843,7 @@ def test_no_ci_results_does_not_enable_auto_approval(patrol, monkeypatch, associ
         )
         == 0
     )
-    request.assert_not_called()
+    request.assert_called_once()
 
 
 def test_every_scan_rechecks_pending_runs(patrol, monkeypatch):
@@ -941,10 +946,12 @@ def test_main_auto_approval_is_limited_to_first_time_category(
     )
     monkeypatch.setattr(patrol, "sync_pr_labels", Mock(return_value=False))
     monkeypatch.setattr(patrol, "write_step_summary", Mock())
+    pending = [waiting_run(), waiting_run(id=456)]
+    monkeypatch.setattr(patrol, "find_pending_ci_runs", Mock(side_effect=[pending, []]))
     approve = Mock(return_value=2)
     monkeypatch.setattr(patrol, "approve_pending_ci", approve)
     assert patrol.main() == 0
-    approve.assert_called_once_with("owner", "repo", prs[0], "token", True)
+    approve.assert_called_once_with("owner", "repo", prs[0], "token", True, pending)
     assert "CI runs approved (planned): 2" in capsys.readouterr().out
 
 
@@ -1282,3 +1289,93 @@ def test_manual_metadata_actions_count_but_bot_actions_do_not(patrol, kind):
         patrol.last_human_activity(pr, [human, bot]).isoformat()
         == "2026-02-01T00:00:00+00:00"
     )
+
+
+@pytest.mark.parametrize("association", ["NONE", "CONTRIBUTOR", ""])
+@pytest.mark.parametrize("pending", [True, False])
+def test_no_results_fallback_uses_actual_approval_gate(
+    patrol, monkeypatch, capsys, association, pending
+):
+    from datetime import datetime, timezone
+
+    pr = classification_pr(
+        **{**approval_pr(), "authorAssociation": association},
+        labels={"nodes": [{"name": "status/no-ci-results"}]},
+        title="needs approval",
+        url="url/12",
+    )
+    responses = [{"workflow_runs": [waiting_run()] if pending else []}]
+    if pending:
+        responses.extend(
+            [{"total_count": 0}, current_pr(author_association=association)]
+        )
+    request = Mock(side_effect=responses)
+    monkeypatch.setattr(patrol, "github_request", request)
+    monkeypatch.setenv("GITHUB_TOKEN", "token")
+    monkeypatch.setattr(
+        "sys.argv", ["pr_patrol", "--repo", "owner/repo", "--dry-run", "--approve-ci"]
+    )
+    monkeypatch.setattr(patrol, "ensure_labels", Mock())
+    monkeypatch.setattr(patrol, "fetch_open_prs", Mock(return_value=[pr]))
+    monkeypatch.setattr(
+        patrol,
+        "fetch_last_human_activity",
+        Mock(return_value=datetime.now(timezone.utc)),
+    )
+    summary = Mock()
+    monkeypatch.setattr(patrol, "write_step_summary", summary)
+    assert patrol.main() == 0
+    output = capsys.readouterr().out
+    assert f"CI runs approved (planned): {int(pending)}" in output
+    assert (
+        "status/first-time-contributor: 1" if pending else "status/no-ci-results: 1"
+    ) in output
+    assert all(c.args[0] == "GET" for c in request.call_args_list)
+
+
+def test_confirmed_waiting_run_does_not_require_author_hint(patrol, monkeypatch):
+    request = Mock(
+        side_effect=[
+            {"workflow_runs": [waiting_run()]},
+            {"total_count": 0},
+            current_pr(author_association="NONE"),
+            {},
+        ]
+    )
+    monkeypatch.setattr(patrol, "github_request", request)
+    assert (
+        patrol.approve_pending_ci(
+            "owner",
+            "repo",
+            {**approval_pr(), "authorAssociation": "NONE"},
+            "token",
+            False,
+        )
+        == 1
+    )
+    assert request.call_args.args == (
+        "POST",
+        "https://api.github.com/repos/owner/repo/actions/runs/123/approve",
+        "token",
+    )
+
+
+def test_same_sha_on_renamed_head_branch_is_not_approved(patrol, monkeypatch):
+    request = Mock(
+        side_effect=[
+            {"workflow_runs": [waiting_run()]},
+            {"total_count": 0},
+            current_pr(
+                head={
+                    "sha": "abc",
+                    "ref": "different",
+                    "repo": {"full_name": "contributor/fork"},
+                }
+            ),
+        ]
+    )
+    monkeypatch.setattr(patrol, "github_request", request)
+    assert (
+        patrol.approve_pending_ci("owner", "repo", approval_pr(), "token", False) == 0
+    )
+    assert all(c.args[0] == "GET" for c in request.call_args_list)
