@@ -148,80 +148,23 @@ flag_gems.runtime.torch_device_fn.synchronize()
     assert "invalid sparse compressed indices" in result.stderr, result.stderr[-2000:]
 
 
-def _nested_list(shape, flat):
-    """Build a nested Python list of ``shape`` from a flat row-major list."""
-    if not shape:
-        return flat[0]
-    step = 1
-    for extent in shape[1:]:
-        step *= extent
-    return [
-        _nested_list(shape[1:], flat[i * step : (i + 1) * step])
-        for i in range(shape[0])
-    ]
-
-
-def _make_batched_inputs(
-    batch_shape, index_dtype, device, corrupt_batch=None, corrupt_kind=None
-):
-    """Batched CSR description with identical contents per batch.
-
-    A single late batch can be corrupted so that a validator which truncates or
-    reorders the flattened batch index silently misses it.
-    """
-    cdim, dim, per_segment = 2, 3, 2
-    nnz = cdim * per_segment
-    nb = 1
-    for extent in batch_shape:
-        nb *= extent
-    crow = [0, 2, 4] * nb
-    col = [0, 1, 0, 1] * nb
-    if corrupt_batch is not None:
-        if corrupt_kind == "head":
-            crow[corrupt_batch * (cdim + 1)] = 1
-        elif corrupt_kind == "bounds":
-            col[corrupt_batch * nnz] = dim
-        else:
-            raise AssertionError(corrupt_kind)
-    comp = torch.tensor(
-        _nested_list(batch_shape + (cdim + 1,), crow),
-        dtype=index_dtype,
-        device=device,
-    )
-    plain = torch.tensor(
-        _nested_list(batch_shape + (nnz,), col),
-        dtype=index_dtype,
-        device=device,
-    )
-    values = torch.zeros(batch_shape + (nnz,), dtype=torch.float32, device=device)
-    size = batch_shape + (cdim, dim)
-    return comp, plain, values, size
-
-
 @pytest.mark.validate_sparse_csr_tensor_args
 @pytest.mark.underscore_validate_sparse_csr_tensor_args
 @pytest.mark.parametrize(
     "batch_shape, corrupt_batch",
-    [((2, 3), 3), ((1,) * 8 + (2,), 1)],
+    [((2, 3), 3), ((1,) * 8 + (2,), 1), ((70000,), 69999)],
 )
 @pytest.mark.parametrize("corrupt_kind", ["head", "bounds"])
 def test_validate_sparse_csr_tensor_args_batched_invalid_indices(
     batch_shape, corrupt_batch, corrupt_kind
 ):
     # A description that is invalid only in one late batch must be rejected for
-    # every batch shape, including ranks above eight.
+    # every batch shape, including ranks above eight and batch products beyond
+    # the 65535 grid-dimension-1 limit.
     child_code = """
 import sys
 import torch
 import flag_gems
-
-def nested(shape, flat):
-    if not shape:
-        return flat[0]
-    step = 1
-    for extent in shape[1:]:
-        step *= extent
-    return [nested(shape[1:], flat[i * step:(i + 1) * step]) for i in range(shape[0])]
 
 batch_shape = tuple(int(x) for x in sys.argv[1].split(","))
 corrupt_batch = int(sys.argv[2])
@@ -231,18 +174,18 @@ nnz = cdim * per_segment
 nb = 1
 for extent in batch_shape:
     nb *= extent
-crow = [0, 2, 4] * nb
-col = [0, 1, 0, 1] * nb
+comp = torch.tensor([0, 2, 4], dtype=torch.int64).repeat(nb).view(nb, cdim + 1)
+col = torch.tensor([0, 1, 0, 1], dtype=torch.int64).repeat(nb).view(nb, nnz)
 if corrupt_kind == "head":
-    crow[corrupt_batch * (cdim + 1)] = 1
+    comp[corrupt_batch, 0] = 1
 else:
-    col[corrupt_batch * nnz] = dim
+    col[corrupt_batch, 0] = dim
 dev = flag_gems.device
-comp = torch.tensor(nested(batch_shape + (cdim + 1,), crow), dtype=torch.int64, device=dev)
-plain = torch.tensor(nested(batch_shape + (nnz,), col), dtype=torch.int64, device=dev)
+comp = comp.reshape(*batch_shape, cdim + 1).to(dev)
+col = col.reshape(*batch_shape, nnz).to(dev)
 values = torch.zeros(batch_shape + (nnz,), device=dev)
 flag_gems._validate_sparse_csr_tensor_args(
-    comp, plain, values, batch_shape + (cdim, dim)
+    comp, col, values, batch_shape + (cdim, dim)
 )
 flag_gems.runtime.torch_device_fn.synchronize()
 """

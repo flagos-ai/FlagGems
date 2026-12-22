@@ -214,15 +214,20 @@ def _mark_batched(
     cols,
     foff,
     span,
+    nblocks,
     BATCH_SHAPE: tl.constexpr,
     BATCH_STRIDES: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    bidx = tl.program_id(1)
+    # Flatten block and batch coordinates into CUDA grid dimension 0;
+    # dimension 1 is limited to 65535 even when the batch product is larger.
+    pid = tl.program_id(0).to(tl.int64)
+    bidx = pid // nblocks
+    blk = pid - bidx * nblocks
     # Innermost-first mixed-radix decode of the flattened batch index.  Every
     # batch dimension is consumed, for any rank.
     coff = tl.full((), 0, tl.int64)
-    rem = bidx.to(tl.int64)
+    rem = bidx
     for d in tl.static_range(len(BATCH_SHAPE) - 1, -1, -1):
         coord = rem % BATCH_SHAPE[d]
         rem = rem // BATCH_SHAPE[d]
@@ -231,12 +236,12 @@ def _mark_batched(
         crow_ptr,
         buf_ptr,
         coff,
-        bidx.to(tl.int64) * span,
+        bidx * span,
         foff,
         rows,
         nnz,
         cols,
-        tl.program_id(0) * BLOCK,
+        blk * BLOCK,
         BLOCK,
     )
 
@@ -249,14 +254,19 @@ def _col_batched(
     cols,
     foff,
     span,
+    nblocks,
     BATCH_SHAPE: tl.constexpr,
     BATCH_STRIDES: tl.constexpr,
     CHECK_ORDER: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    bidx = tl.program_id(1)
+    # Flatten block and batch coordinates into CUDA grid dimension 0;
+    # dimension 1 is limited to 65535 even when the batch product is larger.
+    pid = tl.program_id(0).to(tl.int64)
+    bidx = pid // nblocks
+    blk = pid - bidx * nblocks
     poff = tl.full((), 0, tl.int64)
-    rem = bidx.to(tl.int64)
+    rem = bidx
     for d in tl.static_range(len(BATCH_SHAPE) - 1, -1, -1):
         coord = rem % BATCH_SHAPE[d]
         rem = rem // BATCH_SHAPE[d]
@@ -265,11 +275,11 @@ def _col_batched(
         col_ptr,
         buf_ptr,
         poff,
-        bidx.to(tl.int64) * span,
+        bidx * span,
         foff,
         nnz,
         cols,
-        tl.program_id(0) * BLOCK,
+        blk * BLOCK,
         CHECK_ORDER,
         BLOCK,
     )
@@ -445,7 +455,9 @@ def run(crow_indices, col_indices, values, size, check_pinning=None):
     span = nnz + 1
     foff = nb * span
     buf = torch.zeros(foff + 5, dtype=_INT32, device=cdev)
-    mark_blocks = (rows + _BLOCK) // _BLOCK
+    mark_blocks = (rows + _BLOCK - 1) // _BLOCK
+    if mark_blocks < 1:
+        mark_blocks = 1
     col_blocks = (nnz + _BLOCK - 1) // _BLOCK
     if col_blocks < 1:
         col_blocks = 1
@@ -454,7 +466,7 @@ def run(crow_indices, col_indices, values, size, check_pinning=None):
     if batch_ndim:
         cstride = tuple(crow_indices.stride()[:batch_ndim])
         pstride = tuple(col_indices.stride()[:batch_ndim])
-        _mark_batched[(mark_blocks, nb)](
+        _mark_batched[(mark_blocks * nb,)](
             crow_indices,
             buf,
             rows,
@@ -462,18 +474,20 @@ def run(crow_indices, col_indices, values, size, check_pinning=None):
             ncols,
             foff,
             span,
+            mark_blocks,
             BATCH_SHAPE=batch_shape,
             BATCH_STRIDES=cstride,
             BLOCK=_BLOCK,
             num_warps=1,
         )
-        _col_batched[(col_blocks, nb)](
+        _col_batched[(col_blocks * nb,)](
             col_indices,
             buf,
             nnz,
             ncols,
             foff,
             span,
+            col_blocks,
             BATCH_SHAPE=batch_shape,
             BATCH_STRIDES=pstride,
             CHECK_ORDER=check_order,
