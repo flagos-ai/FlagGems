@@ -892,7 +892,9 @@ def test_mm_out_empty_inner_dimension(dtype):
 
 @pytest.mark.mm_out
 @pytest.mark.parametrize("dtype", _MM_CONTRACT_DTYPES)
-@pytest.mark.parametrize("layout", ["resize", "strided", "alias", "alias_resize"])
+@pytest.mark.parametrize(
+    "layout", ["resize", "strided", "transposed_strided", "alias", "alias_resize"]
+)
 def test_mm_out_preserves_selected_storage(dtype, layout):
     values = torch.arange(9, dtype=dtype, device="cpu").to(flag_gems.device)
     a = values.reshape(3, 3) / 8
@@ -908,12 +910,15 @@ def test_mm_out_preserves_selected_storage(dtype, layout):
         backing = torch.full((3, 7), 123, dtype=dtype, device=a.device)
         untouched = utils.to_reference(backing[:, ::2]).clone()
         out = backing[:, 1::2]
+        if layout == "transposed_strided":
+            out = out.t()
+            assert out.stride(0) < out.stride(1)
         strides = out.stride()
     assert flag_gems.mm_out(a, b, out=out) is out
     assert out.shape == expected.shape
     # The operands are dyadic: check the rounded result exactly, including FP32.
     utils.gems_assert_equal(out, expected.to(dtype))
-    if layout == "strided":
+    if layout in ("strided", "transposed_strided"):
         assert out.stride() == strides
         utils.gems_assert_equal(backing[:, ::2], untouched)
 
