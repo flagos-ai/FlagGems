@@ -307,3 +307,189 @@ def test_main_logs_progress_and_does_not_write_unchanged_cards(
     assert "Processed 25/26 PRs" in output
     assert "Processed 26/26 PRs" in output
     assert "comment changes: 0" in output
+
+
+def classification_pr(contexts=(), **fields):
+    return {
+        "updatedAt": "2026-01-01T00:00:00Z",
+        "isDraft": False,
+        "mergeable": "MERGEABLE",
+        "mergeStateStatus": "CLEAN",
+        "reviewDecision": "REVIEW_REQUIRED",
+        "commits": {
+            "nodes": [
+                {
+                    "commit": {
+                        "statusCheckRollup": {"contexts": {"nodes": list(contexts)}}
+                    }
+                }
+            ]
+        },
+        **fields,
+    }
+
+
+@pytest.mark.parametrize(
+    "fields,expected",
+    [
+        (
+            {"mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY"},
+            "status/needs-rebase",
+        ),
+        ({"mergeStateStatus": "DIRTY"}, "status/needs-rebase"),
+        ({"isDraft": True}, "status/draft"),
+        ({"isDraft": True, "mergeable": "CONFLICTING"}, "status/draft"),
+        ({"reviewDecision": "CHANGES_REQUESTED"}, "status/changes-requested"),
+        (
+            {"reviewThreads": {"nodes": [{"isResolved": False}]}},
+            "status/changes-requested",
+        ),
+        ({}, "status/stale"),
+    ],
+)
+def test_specific_status_precedes_stale(patrol, fields, expected):
+    from datetime import datetime, timezone
+
+    assert (
+        patrol.classify_pr(
+            classification_pr(**fields), datetime(2026, 12, 22, tzinfo=timezone.utc)
+        )[0]
+        == expected
+    )
+
+
+@pytest.mark.parametrize("typename", ["CheckRun", "StatusContext"])
+@pytest.mark.parametrize("state", ["FAILURE", "PENDING", "SUCCESS"])
+def test_cla_classification(patrol, typename, state):
+    from datetime import datetime, timezone
+
+    cla = (
+        {
+            "__typename": typename,
+            "name": "license/cla",
+            "status": "COMPLETED",
+            "conclusion": state,
+        }
+        if typename == "CheckRun"
+        else {"__typename": typename, "context": "license/cla", "state": state}
+    )
+    label = patrol.classify_pr(
+        classification_pr([cla]), datetime(2026, 12, 22, tzinfo=timezone.utc)
+    )[0]
+    assert label == ("status/stale" if state == "SUCCESS" else "status/needs-cla")
+
+
+def test_failed_ci_and_cla_cannot_be_ready_to_merge(patrol):
+    from datetime import datetime, timezone
+
+    now = datetime(2026, 12, 22, tzinfo=timezone.utc)
+    checks = [
+        {
+            "__typename": "CheckRun",
+            "name": "rule-check-required",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+        },
+        {
+            "__typename": "CheckRun",
+            "name": "unit-test",
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+        },
+    ]
+    pr = classification_pr(checks, reviewDecision="APPROVED")
+    assert patrol.classify_pr(pr, now)[0] == "status/ci-failed"
+    checks.append(
+        {"__typename": "StatusContext", "context": "license/cla", "state": "FAILURE"}
+    )
+    assert (
+        patrol.classify_pr(classification_pr(checks, reviewDecision="APPROVED"), now)[0]
+        == "status/needs-cla"
+    )
+
+
+def test_existing_dashboard_is_updated_in_place(patrol, monkeypatch):
+    request = Mock(
+        side_effect=[
+            {},
+            [
+                {
+                    "number": 12766,
+                    "title": patrol.DASHBOARD_ISSUE_TITLE,
+                    "body": patrol.DASHBOARD_MARKER,
+                }
+            ],
+            {},
+        ]
+    )
+    monkeypatch.setattr(patrol, "github_request", request)
+    patrol.upsert_dashboard_issue("owner", "repo", "new report", "token", False)
+    request.assert_called_with(
+        "PATCH",
+        "https://api.github.com/repos/owner/repo/issues/12766",
+        "token",
+        {"body": "new report"},
+    )
+    assert request.call_count == 3
+
+
+@pytest.mark.parametrize(
+    "created_at,exempt",
+    [
+        ("2026-12-21T12:31:20Z", True),
+        ("2026-12-21T12:31:21Z", False),
+        ("2026-12-21T12:31:22Z", False),
+        ("2026-12-21T20:31:20+08:00", True),
+        (None, False),
+    ],
+)
+def test_template_cutoff_boundary(patrol, created_at, exempt):
+    assert patrol.check_pr_body("", created_at)[0] is exempt
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_template_age_only_exempts_body_not_required_ci(patrol, legacy):
+    from datetime import datetime, timezone
+
+    now = datetime(2026, 12, 22, tzinfo=timezone.utc)
+    required = {
+        "__typename": "CheckRun",
+        "name": "rule-check-required",
+        "status": "COMPLETED",
+        "conclusion": "SUCCESS",
+    }
+    pr = classification_pr(
+        [required],
+        createdAt="2026-12-21T12:31:20Z" if legacy else "2026-12-21T12:31:21Z",
+        updatedAt="2026-12-22T00:00:00Z",
+        body="old format description",
+    )
+    label, reason, _ = patrol.classify_pr(pr, now)
+    assert label == ("status/needs-review" if legacy else "status/needs-info")
+    required["conclusion"] = "FAILURE"
+    assert patrol.classify_pr(pr, now)[0] == "status/ci-failed"
+    required["name"] = "other-check"
+    required["conclusion"] = "SUCCESS"
+    assert patrol.classify_pr(pr, now)[0] == "status/needs-info"
+
+
+@pytest.mark.parametrize(
+    "created_at,exit_code", [("2026-12-21T12:31:20Z", 0), ("2026-12-21T12:31:21Z", 1)]
+)
+def test_template_cli_uses_event_creation_time(
+    patrol, monkeypatch, tmp_path, created_at, exit_code
+):
+    import json
+
+    import check_pr_body
+
+    event = tmp_path / "event.json"
+    event.write_text(
+        json.dumps(
+            {"pull_request": {"created_at": created_at, "body": "legacy description"}}
+        )
+    )
+    monkeypatch.setattr(
+        "sys.argv", ["check_pr_body", "--strict", "--event-path", str(event)]
+    )
+    assert check_pr_body.main() == exit_code

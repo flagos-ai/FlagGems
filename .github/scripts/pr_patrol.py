@@ -44,15 +44,19 @@ DASHBOARD_MARKER = "<!-- flaggems-pr-bot:dashboard -->"
 DASHBOARD_LABEL = "pr-patrol"
 DASHBOARD_ISSUE_TITLE = "PR Daily Patrol Dashboard"
 STALE_DAYS_NON_DRAFT = 90
-STALE_DAYS_DRAFT = 30
 PR_PAGE_SIZE = 10
 GRAPHQL_MAX_ATTEMPTS = 3
 GRAPHQL_RETRY_HTTP_CODES = {500, 502, 503, 504}
 
 STATUS_LABELS = {
+    "status/draft": ("ededed", "Draft PR; author has not requested review"),
+    "status/needs-cla": (
+        "fbca04",
+        "CLA check has not passed; contributor action required",
+    ),
     "status/stale": (
         "d4c5f9",
-        "Stale PR or draft exceeding threshold; confirm maintenance or close",
+        "Inactive non-draft PR without a more specific status; confirm maintenance",
     ),
     "status/ready-to-merge": (
         "0e8a16",
@@ -271,32 +275,12 @@ def classify_pr(pr: Dict[str, Any], now: datetime) -> Tuple[str, str, List[str]]
     unresolved_count = sum(1 for t in threads if not t.get("isResolved"))
 
     ci_state, req_state, failed_checks = summarize_checks(pr)
-    body_ok, missing_body = check_pr_body(pr.get("body") or "")
+    body_ok, missing_body = check_pr_body(pr.get("body") or "", pr.get("createdAt"))
 
     reasons: List[str] = []
 
-    if (is_draft and age_days >= STALE_DAYS_DRAFT) or (
-        not is_draft and age_days >= STALE_DAYS_NON_DRAFT
-    ):
-        reasons.append(
-            f"Draft inactive for over {STALE_DAYS_DRAFT} days"
-            if is_draft
-            else f"No updates for over {STALE_DAYS_NON_DRAFT} days"
-        )
-        return "status/stale", "; ".join(reasons), reasons
-
-    if (
-        mergeable == "MERGEABLE"
-        and merge_state == "CLEAN"
-        and req_state == "SUCCESS"
-        and review_decision == "APPROVED"
-        and unresolved_count == 0
-    ):
-        return (
-            "status/ready-to-merge",
-            "All identifiable gates passed; awaiting maintainer review and merge",
-            [],
-        )
+    if is_draft:
+        return "status/draft", "Draft PR; mark ready for review when complete", []
 
     if mergeable == "CONFLICTING" or merge_state == "DIRTY":
         return (
@@ -304,6 +288,25 @@ def classify_pr(pr: Dict[str, Any], now: datetime) -> Tuple[str, str, List[str]]
             "Merge conflicts detected; please rebase/merge the latest `master`",
             [],
         )
+
+    commits = (pr.get("commits") or {}).get("nodes") or []
+    if commits:
+        rollup = (commits[0].get("commit") or {}).get("statusCheckRollup") or {}
+        for ctx in (rollup.get("contexts") or {}).get("nodes") or []:
+            name = ctx.get("name") or ctx.get("context") or ""
+            if name.lower() != "license/cla":
+                continue
+            passed = (
+                ctx.get("conclusion") == "SUCCESS"
+                if ctx.get("__typename") == "CheckRun"
+                else ctx.get("state") == "SUCCESS"
+            )
+            if not passed:
+                return (
+                    "status/needs-cla",
+                    "The license/cla check has not passed; complete CLA signing and verification",
+                    [],
+                )
 
     if review_decision == "CHANGES_REQUESTED" or unresolved_count > 0:
         detail = (
@@ -319,6 +322,23 @@ def classify_pr(pr: Dict[str, Any], now: datetime) -> Tuple[str, str, List[str]]
             f"Failed or cancelled check(s): {', '.join(failed_checks[:5])}",
             failed_checks,
         )
+
+    if (
+        mergeable == "MERGEABLE"
+        and merge_state == "CLEAN"
+        and req_state == "SUCCESS"
+        and review_decision == "APPROVED"
+        and unresolved_count == 0
+    ):
+        return (
+            "status/ready-to-merge",
+            "All identifiable gates passed; awaiting maintainer review and merge",
+            [],
+        )
+
+    if age_days >= STALE_DAYS_NON_DRAFT:
+        reason = f"No updates for over {STALE_DAYS_NON_DRAFT} days; no more specific blocker identified"
+        return "status/stale", reason, [reason]
 
     if (
         ci_state == "none"
