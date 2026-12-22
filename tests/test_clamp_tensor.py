@@ -52,7 +52,26 @@ def test_clamp_tensor(shape, isnone, dtype):
 
     ref_out = torch.clamp(ref_inp, min=ref_mini, max=ref_maxi)
     res_out = flag_gems.clamp_tensor(inp, mini=mini, maxi=maxi)
-    utils.gems_assert_equal(res_out, ref_out)
+    try:
+        utils.gems_assert_equal(res_out, ref_out)
+    except AssertionError:
+        if (
+            flag_gems.vendor_name == "mthreads"
+            and not utils.TO_CPU
+            and inp.shape == (1,)
+            and isnone is None
+        ):
+            # Keep the native comparison; distinguish its result from the
+            # independent CPU oracle only when this tiny synthetic case fails.
+            cpu_x, cpu_min, cpu_max = inp.cpu(), mini.cpu(), maxi.cpu()
+            cpu_out = torch.clamp(cpu_x, min=cpu_min, max=cpu_max)
+            print(
+                f"MUSA clamp.Tensor {dtype}: "
+                f"x={cpu_x.item()!r} min={cpu_min.item()!r} max={cpu_max.item()!r} "
+                f"gems={res_out.cpu().item()!r} native={ref_out.cpu().item()!r} "
+                f"cpu={cpu_out.item()!r}"
+            )
+        raise
 
 
 @pytest.mark.clamp_tensor_
