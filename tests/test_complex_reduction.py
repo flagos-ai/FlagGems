@@ -248,6 +248,43 @@ def test_complex_sum_public_out_flags_and_stride(flag, dim):
     )
 
 
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="KunlunXin math-bit dispatch regression",
+)
+@pytest.mark.parametrize("input_flag", ["normal", "neg", "conj", "both"])
+@pytest.mark.parametrize("out_flag", ["normal", "neg", "conj", "both"])
+@pytest.mark.parametrize("dim", [None, [1]])
+def test_complex_sum_strided_view_input_and_out(input_flag, out_flag, dim):
+    source = torch.tensor([[1 + 2j, 3 - 1j], [-2 + 1j, 1 + 0j]], dtype=torch.complex64)
+    expected = torch.sum(_flag(source, input_flag), dim=dim)
+    initial = torch.full((2, 5), -17 + 3j, dtype=source.dtype)
+    initial[:, 1::2] = source
+    backing = initial.to(flag_gems.device)
+    x = _flag(backing[:, 1::2], input_flag)
+
+    physical = torch.full((*expected.shape, 3), -17 + 3j, dtype=source.dtype)
+    bank = physical.to(flag_gems.device)
+    cpu_bank = physical.clone()
+    physical[..., 1] = _flag(expected, out_flag)
+    out = _flag(bank[..., 1], out_flag)
+    cpu = _flag(cpu_bank[..., 1], out_flag)
+    if dim is None:
+        entry, op, args = "sum_out", torch.ops.aten.sum.out, ()
+    else:
+        entry, op, args = "sum_dim_out", torch.ops.aten.sum.IntList_out, (dim, False)
+
+    with utils.scoped_reduction_registration(entry, "clone", "copy_"):
+        assert op(x, *args, out=out) is out
+        assert op(_flag(source, input_flag), *args, out=cpu) is cpu
+
+    utils.gems_assert_equal(out.cpu(), expected)
+    utils.gems_assert_equal(cpu, expected)
+    utils.gems_assert_equal(bank.cpu(), physical)
+    utils.gems_assert_equal(cpu_bank, physical)
+    utils.gems_assert_equal(backing.cpu(), initial)
+
+
 def test_complex_sum_out_resize_and_input_alias():
     source = torch.tensor([[1 + 2j, -3 + 1j], [2 - 1j, 4 + 0j]])
     expected = torch.sum(source, dim=1)
