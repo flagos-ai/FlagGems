@@ -177,6 +177,38 @@ def _gather_copy_kernel(
     tl.store(DST + idx, v, mask=mask)
 
 
+@libentry()
+@triton.jit(do_not_specialize=["B", "M", "N", "SM", "SN"])
+def _gather_copy_batched_kernel(
+    SRC,
+    OFF,
+    DST,
+    B,
+    M,
+    N,
+    SM,
+    SN,
+    BLOCK: tl.constexpr,
+):
+    """Gather a >5-D strided view into a contiguous ``(B, M, N)`` layout.
+
+    Leading batch dims that cannot merge into one uniform stride are supplied
+    as per-batch element offsets in ``OFF`` so the gather never falls back to
+    the stalling ``tle_copy`` path.
+    """
+    pid = tl.program_id(0)
+    idx = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = idx < B * M * N
+    mn = M * N
+    b = idx // mn
+    rem = idx % mn
+    m = rem // N
+    n = rem % N
+    base = tl.load(OFF + b, mask=mask, other=0)
+    v = tl.load(SRC + base + m * SM + n * SN, mask=mask, other=0)
+    tl.store(DST + idx, v, mask=mask)
+
+
 def _native_contiguous(t):
     """Materialise a strided/permuted view contiguously with a gather kernel.
 
@@ -191,7 +223,44 @@ def _native_contiguous(t):
     if numel == 0:
         return out
     if t.ndim > 5:
-        tle_copy(t, out)
+        sizes = [int(x) for x in t.shape[:-2]]
+        strides = [int(x) for x in t.stride()[:-2]]
+        m, n = int(t.size(-2)), int(t.size(-1))
+        sm, sn = int(t.stride(-2)), int(t.stride(-1))
+        bsz = 1
+        for s in sizes:
+            bsz *= s
+        # Merge the leading batch dims into one when they form a uniform
+        # stride; otherwise precompute per-batch offsets for the gather.
+        uniform = True
+        for k in range(len(sizes) - 2, -1, -1):
+            if strides[k] != strides[k + 1] * sizes[k + 1]:
+                uniform = False
+                break
+        if uniform and sizes:
+            view = t.as_strided((bsz, m, n), (strides[-1], sm, sn), t.storage_offset())
+            return _native_contiguous(view).reshape(t.shape)
+        offs = []
+        for idx in itertools.product(*[range(s) for s in sizes]):
+            off = 0
+            for k, i in enumerate(idx):
+                off += i * strides[k]
+            offs.append(off)
+        boff = torch.tensor(offs, dtype=torch.int64, device=t.device)
+        block = 1024 if numel > 1024 else _next_pow2(numel)
+        with torch_device_fn.device(t.device):
+            _gather_copy_batched_kernel[(triton.cdiv(numel, block),)](
+                t,
+                boff,
+                out,
+                bsz,
+                m,
+                n,
+                sm,
+                sn,
+                BLOCK=block,
+                buffer_size_limit=2048,
+            )
         return out
     sizes = list(t.shape)
     strides = list(t.stride())
@@ -1356,14 +1425,21 @@ def _colsum_part_kernel(
 @triton.jit(do_not_specialize=["B", "PN"])
 def _colsum_final_kernel(P, OUT, B, PN, OP: tl.constexpr, BLOCK: tl.constexpr):
     b = tl.program_id(0)
-    idx = tl.arange(0, BLOCK)
-    v = tl.load(P + b * PN + tl.minimum(idx, PN - 1))
+    ar = tl.arange(0, BLOCK)
+    n = (PN + BLOCK - 1) // BLOCK
     if OP == _NM_MAX:
-        v = tl.where(idx < PN, v, float("-inf"))
-        r = tl.max(v, axis=0)
+        r = float("-inf")
     else:
-        v = tl.where(idx < PN, v, float("inf"))
-        r = tl.min(v, axis=0)
+        r = float("inf")
+    for c in range(0, n):
+        idx = c * BLOCK + ar
+        v = tl.load(P + b * PN + tl.minimum(idx, PN - 1))
+        if OP == _NM_MAX:
+            v = tl.where(idx < PN, v, float("-inf"))
+            r = tl.maximum(r, tl.max(v, axis=0))
+        else:
+            v = tl.where(idx < PN, v, float("inf"))
+            r = tl.minimum(r, tl.min(v, axis=0))
     tl.store(OUT + b, r.to(OUT.dtype.element_ty))
 
 
@@ -1748,12 +1824,13 @@ def _fast_norm_flat(A, B, M, N, SB, SM, SN, boff, mode, out):
         if not _is_pow2(L) or L < 1024:
             return False
         if B >= 16 and B % 2 == 0 and L <= 4096 and L % 1024 == 0:
-            want = max(1, B // 8)
+            block = min(1024, L)
+            max_bg = max(1, 4096 // block)
+            want = min(max(1, B // 8), max_bg)
             bg = 1
             while bg * 2 <= want and B % (bg * 2) == 0:
                 bg *= 2
             if bg > 1:
-                block = min(1024, L)
                 with torch_device_fn.device(dev):
                     _fro_pack_kernel[(B // bg,)](
                         A,
@@ -1889,17 +1966,13 @@ def _fast_norm_flat(A, B, M, N, SB, SM, SN, boff, mode, out):
     return False
 
 
-def _fro_flat(A, dim, out_dtype):
-    """Frobenius norm of the matrices selected by ``dim``, flat ``(B,)``."""
-    B, M, N, SB, SM, SN, boff = _mat_view(A, dim)
-    return _norm_flat(A, B, M, N, SB, SM, SN, boff, _MODE_FRO_P, out_dtype)
-
-
 def _norm_flat(A, B, M, N, SB, SM, SN, boff, mode, out_dtype):
     """Dispatch the fused non-SVD kernels; returns a flat ``(B,)`` tensor."""
     dev = A.device
     out = torch.empty((B,), dtype=out_dtype, device=dev)
     out_dtype = out.dtype
+    if B == 0:
+        return out
     if _fast_norm_flat(A, B, M, N, SB, SM, SN, boff, mode, out):
         return out
     bn = min(_NM_BN, max(32, _next_pow2(N)))

@@ -18,6 +18,11 @@ else:
 
 _SEED = 0
 
+_KLX_ONLY = pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="kunlunxin linalg_matrix_norm kernel regression test",
+)
+
 # Dispatch boundary shapes + key sizes
 _SHAPES_2D = [
     (8, 1),
@@ -171,7 +176,9 @@ def _compute_ref(A, ord, dim=(-2, -1), keepdim=False, dtype=None):
         not TO_CPU
         and flag_gems.vendor_name == "kunlunxin"
         and not _is_svd(ord)
-        and tuple(d % A.ndim for d in dim) != (A.ndim - 2, A.ndim - 1)
+        and (
+            A.numel() == 0 or tuple(d % A.ndim for d in dim) != (A.ndim - 2, A.ndim - 1)
+        )
     ):
         return torch.linalg.matrix_norm(
             ref.cpu(), ord, dim, keepdim=keepdim, dtype=dtype
@@ -395,6 +402,111 @@ def test_large(ord, shape):
         ref,
         dtype,
         reduce_dim=_reduce_dim(shape, ord) if _is_svd(ord) else 1,
+        atol=_get_atol(dtype, ord),
+    )
+
+
+# ===========================================================================
+# Kunlunxin kernel regression tests (review follow-ups)
+# ===========================================================================
+
+
+@_KLX_ONLY
+@pytest.mark.linalg_matrix_norm
+@pytest.mark.parametrize("shape", [(2, 10240), (4, 16384)])
+@pytest.mark.parametrize("ord", [1, -1])
+def test_large_n_col_norm_kunlunxin(ord, shape):
+    """Column reductions with pn = ceil(N / bn) > 64 must not drop blocks."""
+    dtype = torch.float32
+    A = _make_input(shape, dtype, flag_gems.device)
+    ref = _compute_ref(A, ord, (-2, -1))
+    res = _call_op(A, ord, dim=(-2, -1))
+    utils.gems_assert_close(res, ref, dtype, reduce_dim=1, atol=_get_atol(dtype, ord))
+
+
+@_KLX_ONLY
+@pytest.mark.linalg_matrix_norm
+@pytest.mark.parametrize("shape", [(64, 32, 32), (1024, 32, 32)])
+def test_large_batch_fro_kunlunxin(shape):
+    """Large-batch fro uses the packed kernel with a bounded BG accumulator."""
+    dtype = torch.float32
+    A = _make_input(shape, dtype, flag_gems.device)
+    ref = _compute_ref(A, "fro", (-2, -1))
+    res = _call_op(A, "fro", dim=(-2, -1))
+    utils.gems_assert_close(res, ref, dtype, reduce_dim=1, atol=_get_atol(dtype, "fro"))
+
+
+@_KLX_ONLY
+@pytest.mark.linalg_matrix_norm
+@pytest.mark.parametrize("keepdim", [False, True])
+@pytest.mark.parametrize("shape", [(0, 4, 8), (2, 0, 4, 8)])
+@pytest.mark.parametrize("ord", [1, -1, float("inf"), float("-inf"), "fro"])
+def test_empty_batch_kunlunxin(ord, shape, keepdim):
+    """Empty batch must return an empty result without dividing by B."""
+    dtype = torch.float32
+    A = _make_input(shape, dtype, flag_gems.device)
+    ref = _compute_ref(A, ord, keepdim=keepdim)
+    res = _call_op(A, ord, keepdim=keepdim)
+    assert res.shape == ref.shape, f"{res.shape} vs {ref.shape}"
+    assert res.dtype == dtype
+    utils.gems_assert_close(res, ref, dtype, reduce_dim=1, atol=_get_atol(dtype, ord))
+
+
+@_KLX_ONLY
+@pytest.mark.linalg_matrix_norm
+@pytest.mark.parametrize("dim", [(2, 3), (1, 3)])
+@pytest.mark.parametrize("ord", [1, -1, float("inf"), float("-inf"), "fro"])
+def test_noncontiguous_permuted_dim_kunlunxin(ord, dim):
+    """Non-contiguous sliced/permuted input with trailing and non-trailing dims."""
+    dtype = torch.float32
+    base = _make_input((2, 3, 4, 6), dtype, flag_gems.device)
+    A = base[:, ::2, :, :].permute(0, 2, 1, 3)
+    ref = _compute_ref(A, ord, dim=dim)
+    res = _call_op(A, ord, dim=dim)
+    utils.gems_assert_close(res, ref, dtype, reduce_dim=1, atol=_get_atol(dtype, ord))
+
+
+@_KLX_ONLY
+@pytest.mark.linalg_matrix_norm
+@pytest.mark.parametrize("ord", [2, -2, "nuc"])
+def test_high_rank_noncontiguous_kunlunxin(ord):
+    """>5-D non-contiguous views must not fall back to the stalling tle_copy."""
+    dtype = torch.float32
+    base = _make_input((2, 3, 2, 2, 2, 16), dtype, flag_gems.device)
+    # Non-uniform leading strides (per-batch offsets) and sliced last dim
+    # (uniform leading strides): both >5-D paths in _native_contiguous.
+    inputs = [
+        base.permute(0, 2, 1, 3, 4, 5),
+        _make_input((2, 3, 2, 2, 2, 16), dtype, flag_gems.device)[..., ::2],
+    ]
+    for A in inputs:
+        assert not A.is_contiguous()
+        ref = _compute_ref(A, ord, dim=(-2, -1))
+        res = _call_op(A, ord, dim=(-2, -1))
+        utils.gems_assert_close(
+            res,
+            ref,
+            dtype,
+            reduce_dim=_reduce_dim(A.shape, ord),
+            atol=_get_atol(dtype, ord),
+        )
+
+
+@_KLX_ONLY
+@pytest.mark.linalg_matrix_norm
+@pytest.mark.parametrize("shape", [(2, 2048), (4, 2, 128)])
+@pytest.mark.parametrize("ord", [2, -2, "nuc"])
+def test_rank2_ord_kunlunxin(ord, shape):
+    """Closed-form rank-2 SVD path for ord=2/-2/nuc."""
+    dtype = torch.float32
+    A = _make_input(shape, dtype, flag_gems.device)
+    ref = _compute_ref(A, ord, (-2, -1))
+    res = _call_op(A, ord, dim=(-2, -1))
+    utils.gems_assert_close(
+        res,
+        ref,
+        dtype,
+        reduce_dim=_reduce_dim(shape, ord),
         atol=_get_atol(dtype, ord),
     )
 
