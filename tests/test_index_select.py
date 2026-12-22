@@ -154,3 +154,16 @@ def test_index_select_ascend_trace_short():
     x = torch.arange(4 * 33, dtype=torch.int32, device=flag_gems.device).reshape(4, 33)
     ids = torch.tensor([3, 2, 0, 0], device=x.device)
     assert torch.equal(flag_gems.index_select(x, 0, ids), torch.index_select(x, 0, ids))
+
+
+@pytest.mark.index_select
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend grid stride")
+def test_index_select_ascend_trace_grid_stride():
+    # Both dispatches visit multiple tiles per core and end in a partial tile.
+    x = torch.randn((257, 64), device=flag_gems.device, dtype=torch.bfloat16)
+    v = torch.arange(257, device=x.device, dtype=torch.int32)
+    ids = torch.randint(257, (32771,), device=x.device)
+    for src in (x, v):
+        assert torch.equal(
+            flag_gems.index_select(src, 0, ids), torch.index_select(src, 0, ids)
+        )

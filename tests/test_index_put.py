@@ -757,6 +757,8 @@ def test_index_put_ascend_trace_rows(shape, ids):
 def test_index_put_ascend_trace_bf16_grid_stride():
     x = torch.zeros((65539, 32), device=flag_gems.device, dtype=torch.bfloat16)
     ids = torch.arange(x.size(0) - 1, -1, -1, device=x.device)
+    # Negative indices in later iterations must still map to unique rows.
+    ids[1::2] -= x.size(0)
     values = torch.randn_like(x)
     expected = x.clone().index_put_((ids,), values)
     flag_gems.index_put_(x, [ids], values)

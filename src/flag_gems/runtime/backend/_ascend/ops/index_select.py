@@ -27,6 +27,7 @@ from flag_gems.runtime.backend._ascend.tensorview import (
     tile_fits_ub,
     tile_rows_for_ub,
 )
+from flag_gems.runtime.backend._ascend.utils import CORE_NUM
 from flag_gems.runtime.backend._ascend.utils.launch_cache import launch
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as ext
@@ -77,23 +78,24 @@ except ImportError:
 def _select_rows_kernel(
     src, idx, dst, count, HEIGHT: tl.constexpr, WIDTH: tl.constexpr, TILE: tl.constexpr
 ):
-    # DMA a batch of complete rows per program. Never hand an out-of-range
+    # DMA complete rows in batches. Never hand an out-of-range
     # row to index_select_simd, which does not check its argument.
-    row = tl.program_id(0) * TILE + tl.arange(0, TILE)
-    ix = tl.load(idx + row, row < count, other=0)
-    tl.device_assert((ix >= 0) & (ix < HEIGHT), "index_select index out of bounds")
-    ix = ix.to(tl.int32)
-    ix = tl.where((ix >= 0) & (ix < HEIGHT), ix, 0)
-    data = _al.index_select_simd(
-        src=src,
-        dim=0,
-        index=ix,
-        src_shape=[HEIGHT, WIDTH],
-        src_offset=[-1, 0],
-        read_shape=[-1, WIDTH],
-    )
-    offset = row[:, None] * WIDTH + tl.arange(0, WIDTH)[None, :]
-    tl.store(dst + offset, data, (row < count)[:, None])
+    for pid in range(tl.program_id(0), tl.cdiv(count, TILE), tl.num_programs(0)):
+        row = pid * TILE + tl.arange(0, TILE)
+        ix = tl.load(idx + row, row < count, other=0)
+        tl.device_assert((ix >= 0) & (ix < HEIGHT), "index_select index out of bounds")
+        ix = ix.to(tl.int32)
+        ix = tl.where((ix >= 0) & (ix < HEIGHT), ix, 0)
+        data = _al.index_select_simd(
+            src=src,
+            dim=0,
+            index=ix,
+            src_shape=[HEIGHT, WIDTH],
+            src_offset=[-1, 0],
+            read_shape=[-1, WIDTH],
+        )
+        offset = row[:, None] * WIDTH + tl.arange(0, WIDTH)[None, :]
+        tl.store(dst + offset, data, (row < count)[:, None])
 
 
 @triton.jit
@@ -116,23 +118,24 @@ def _select_short_kernel(
 def _select_vector_kernel(
     src, idx, dst, size, count, BLOCK: tl.constexpr, LOCAL: tl.constexpr
 ):
-    pos = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    ix = tl.load(idx + pos, pos < count, other=0)
-    tl.device_assert((ix >= 0) & (ix < size), "index_select index out of bounds")
-    ix = ix.to(tl.int32)
-    valid = (ix >= 0) & (ix < size)
-    if LOCAL:
-        lane = tl.arange(0, LOCAL)
-        data = tl.load(src + lane, lane < size, other=0)
-        # Ascend 3.5 gather accepts float32 but rejects int32. Move the
-        # original bits through the vector instruction without rounding.
-        words = data.to(tl.float32, bitcast=True)
-        value = tl.gather(words, tl.where(valid, ix, 0), axis=0).to(
-            tl.int32, bitcast=True
-        )
-    else:
-        value = tl.load(src + ix, valid, other=0)
-    tl.store(dst + pos, value, pos < count)
+    for pid in range(tl.program_id(0), tl.cdiv(count, BLOCK), tl.num_programs(0)):
+        pos = pid * BLOCK + tl.arange(0, BLOCK)
+        ix = tl.load(idx + pos, pos < count, other=0)
+        tl.device_assert((ix >= 0) & (ix < size), "index_select index out of bounds")
+        ix = ix.to(tl.int32)
+        valid = (ix >= 0) & (ix < size)
+        if LOCAL:
+            lane = tl.arange(0, LOCAL)
+            data = tl.load(src + lane, lane < size, other=0)
+            # Ascend 3.5 gather accepts float32 but rejects int32. Move the
+            # original bits through the vector instruction without rounding.
+            words = data.to(tl.float32, bitcast=True)
+            value = tl.gather(words, tl.where(valid, ix, 0), axis=0).to(
+                tl.int32, bitcast=True
+            )
+        else:
+            value = tl.load(src + ix, valid, other=0)
+        tl.store(dst + pos, value, pos < count)
 
 
 def _index_select_generic(inp, dim, index):
@@ -176,7 +179,7 @@ def _index_select_generic(inp, dim, index):
         block = 256 if local else 16
         launch(
             _select_vector_kernel,
-            (index_len + block - 1) // block,
+            min(CORE_NUM, (index_len + block - 1) // block),
             (inp, index, out),
             (inp.numel(), index_len, block, local),
         )
@@ -223,7 +226,7 @@ def _index_select_generic(inp, dim, index):
             out = inp.new_empty((index_len, *inp_shape[1:]))
             launch(
                 _select_rows_kernel,
-                (index_len + tile - 1) // tile,
+                min(CORE_NUM, (index_len + tile - 1) // tile),
                 (inp, index, out),
                 (index_len, inp_shape[0], width, tile),
             )

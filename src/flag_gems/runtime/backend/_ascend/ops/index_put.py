@@ -39,6 +39,7 @@ from flag_gems.runtime.backend._ascend.tensorview import (
     tile_fits_ub,
     tile_rows_for_ub,
 )
+from flag_gems.runtime.backend._ascend.utils import CORE_NUM
 from flag_gems.runtime.backend._ascend.utils.launch_cache import launch
 
 logger = logging.getLogger(__name__)
@@ -298,7 +299,7 @@ else:
 def _put_rows_kernel(
     dst, idx, src, size, count, WIDTH: tl.constexpr, BLOCK: tl.constexpr
 ):
-    # Each program owns a contiguous row. A vector of unrelated destination
+    # Each iteration writes one contiguous row. A vector of unrelated destination
     # addresses would turn a single row DMA into element-wise stores.
     for row in range(tl.program_id(0), count, tl.num_programs(0)):
         target = tl.load(idx + row)
@@ -335,9 +336,11 @@ def index_put_(inp, indices, values, accumulate=False):
             width = inp.numel() // inp.size(0)
             if width <= 4096:
                 count = idx.numel()
+                # Bound the physical grid even when the compiler does not
+                # automatically map multiple logical rows to each core.
                 launch(
                     _put_rows_kernel,
-                    min(count, 65535),
+                    min(count, CORE_NUM),
                     (inp, idx, values),
                     (inp.size(0), count, width, 1 << (width - 1).bit_length()),
                 )
