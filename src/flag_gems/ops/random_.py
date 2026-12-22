@@ -89,6 +89,17 @@ def _to_out_dtype(v, OUT_DT: tl.constexpr):
         return v.to(OUT_DT)
 
 
+@triton.jit
+def _widen_philox_word(word):
+    """Interpret the 32-bit pattern as an unsigned value held in int64."""
+    # Ascend 910B can sign-extend uint32-to-int64 casts. Separate the
+    # high bit so the widening only sees a nonnegative signed value.
+    signed = word.to(tl.int32, bitcast=True)
+    low_bits = (signed & 0x7FFFFFFF).to(tl.int64)
+    high_bit = (signed < 0).to(tl.int64) << 31
+    return low_bits | high_bit
+
+
 @libentry()
 @triton.jit(do_not_specialize=["range_", "base", "philox_seed", "philox_offset"])
 def _random_u32_kernel(
@@ -120,15 +131,20 @@ def _random_u32_kernel(
     _O = c0 * 0
     r0, r1, r2, r3 = tl.philox(philox_seed, c0, c1, _O, _O)
 
-    # Ascend 910B does not lower dynamic unsigned remainder. Widen each
-    # uint32 word exactly before using signed remainder on that backend.
-    MOD_DTYPE: tl.constexpr = tl.int64 if SIGNED_REMAINDER else tl.uint32
-    rng = range_.to(MOD_DTYPE)
     b = base.to(tl.int64)
-    v0 = r0.to(MOD_DTYPE) % rng
-    v1 = r1.to(MOD_DTYPE) % rng
-    v2 = r2.to(MOD_DTYPE) % rng
-    v3 = r3.to(MOD_DTYPE) % rng
+    if SIGNED_REMAINDER:
+        # Ascend 910B does not lower dynamic unsigned remainder.
+        rng = range_.to(tl.int64)
+        v0 = _widen_philox_word(r0) % rng
+        v1 = _widen_philox_word(r1) % rng
+        v2 = _widen_philox_word(r2) % rng
+        v3 = _widen_philox_word(r3) % rng
+    else:
+        rng = range_.to(tl.uint32)
+        v0 = r0 % rng
+        v1 = r1 % rng
+        v2 = r2 % rng
+        v3 = r3 % rng
     v0 = v0.to(tl.int64) + b
     v1 = v1.to(tl.int64) + b
     v2 = v2.to(tl.int64) + b
@@ -217,8 +233,16 @@ def _random_u64_kernel(
     _O = c0 * 0
     r0, r1, r2, r3 = tl.philox(philox_seed, c0, c1, _O, _O)
 
-    w0 = (r0.to(tl.uint64) << 32) | r1.to(tl.uint64)
-    w1 = (r2.to(tl.uint64) << 32) | r3.to(tl.uint64)
+    if SIGNED_REMAINDER:
+        w0 = ((_widen_philox_word(r0) << 32) | _widen_philox_word(r1)).to(
+            tl.uint64, bitcast=True
+        )
+        w1 = ((_widen_philox_word(r2) << 32) | _widen_philox_word(r3)).to(
+            tl.uint64, bitcast=True
+        )
+    else:
+        w0 = (r0.to(tl.uint64) << 32) | r1.to(tl.uint64)
+        w1 = (r2.to(tl.uint64) << 32) | r3.to(tl.uint64)
     if FULL:
         v0 = (w0 + base.to(tl.uint64)).to(tl.int64, bitcast=True)
         v1 = (w1 + base.to(tl.uint64)).to(tl.int64, bitcast=True)
