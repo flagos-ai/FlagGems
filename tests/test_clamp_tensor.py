@@ -141,3 +141,23 @@ def test_ascend_clamp_tensor_routes_broadcast_before_flat_kernel(monkeypatch, wh
     actual = backend.clamp_tensor(inp, min=lo, max=hi)
     assert calls == [True]
     utils.gems_assert_equal(actual, torch.clamp(inp, min=lo, max=hi))
+
+
+@pytest.mark.clamp_tensor_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend in-place broadcast dispatch"
+)
+@pytest.mark.parametrize("which", ["lower", "upper", "both"])
+def test_ascend_clamp_tensor_inplace_broadcast_keeps_view(which):
+    source = torch.arange(12, dtype=torch.float32).reshape(3, 4).t()
+    inp = (
+        torch.arange(12, dtype=source.dtype, device=flag_gems.device).reshape(3, 4).t()
+    )
+    lo = torch.tensor([1.0, 2.0, 3.0]) if which != "upper" else None
+    hi = torch.tensor([7.0, 8.0, 9.0]) if which != "lower" else None
+    expected = source.clamp_(min=lo, max=hi)
+    bounds = [b.to(inp.device) if b is not None else None for b in (lo, hi)]
+    before = inp.data_ptr(), inp.stride()
+    assert flag_gems.clamp_tensor_(inp, *bounds) is inp
+    assert (inp.data_ptr(), inp.stride()) == before
+    utils.gems_assert_equal(inp.cpu(), expected)

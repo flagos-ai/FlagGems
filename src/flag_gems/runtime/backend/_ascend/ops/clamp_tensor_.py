@@ -185,6 +185,31 @@ def clamp_tensor_(A, mini=None, maxi=None, **kwargs):
     if mini is None and maxi is None:
         raise ValueError("At least one of mini or maxi must not be None")
 
+    bounds = tuple(b for b in (mini, maxi) if b is not None)
+    if (
+        A.dtype
+        in (torch.float16, torch.bfloat16, torch.float32, torch.int8, torch.uint8)
+        and all(isinstance(b, torch.Tensor) and b.dtype == A.dtype for b in bounds)
+        and any(b.shape != A.shape for b in bounds)
+    ):
+        # The flat TLE launch only accepts same-index bounds. Use the
+        # existing FlagGems strided kernel for non-expanding broadcast.
+        if any(b.device != A.device for b in bounds):
+            raise RuntimeError("clamp_tensor_: bounds must be on the input device")
+        if torch.broadcast_shapes(A.shape, *(b.shape for b in bounds)) != A.shape:
+            raise RuntimeError("clamp_tensor_: broadcasting must not expand the input")
+        if not A.numel():
+            return A
+        if torch._debug_has_internal_overlap(A) != 0 or any(
+            torch._C._overlaps(A, b) for b in bounds
+        ):
+            raise RuntimeError(
+                "clamp_tensor_: broadcast requires non-overlapping tensors"
+            )
+        from flag_gems.ops.clamp import clamp_tensor_ as generic_clamp_tensor_
+
+        return generic_clamp_tensor_(A, mini, maxi)
+
     n = A.numel()
     has_lo = mini is not None
     has_hi = maxi is not None
