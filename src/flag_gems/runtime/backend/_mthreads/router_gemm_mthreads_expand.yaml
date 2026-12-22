@@ -1,0 +1,37 @@
+router_gemm_mthreads_stream:
+  - config:
+    param_map:
+      META:
+        STAGES: stages
+        INNER_CACHE: inner_cache
+        OUTER_CACHE: outer_cache
+        LEADER_ONLY: leader_only
+      num_warps: warps
+      num_stages: compiler_stages
+    stages: [2, 3, 4]
+    inner_cache: [0, 1, 2, 3]
+    outer_cache: [0, 1, 2, 3]
+    leader_only: [true, false]
+    warps: [4]
+    compiler_stages: [1]
+
+router_gemm_mthreads_pipe:
+  - &router_pipe
+    config:
+    param_map:
+      META:
+        pipeline_stages: pipeline_stages
+        UNROLL_K: unroll_k
+        PRODUCER_REGS: producer_regs
+        COMBINED_PIPE: combined_pipe
+      num_warps: warps
+      num_stages: compiler_stages
+    pipeline_stages: [2, 3, 4]
+    unroll_k: [false, true]
+    producer_regs: [32, 48, 64, 80]
+    combined_pipe: [true]
+    warps: [4, 8]
+    compiler_stages: [1]
+  - <<: *router_pipe
+    pipeline_stages: [2, 3]
+    combined_pipe: [false]

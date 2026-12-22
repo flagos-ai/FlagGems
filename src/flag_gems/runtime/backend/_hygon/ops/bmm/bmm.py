@@ -31,13 +31,26 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.runtime.flagtune import _flagtune_state_key
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
-from flag_gems.utils.libentry import LibTuner, LibTunerRunMode, _TritonOutOfResources
+from flag_gems.utils.libentry import (
+    LibTuner,
+    LibTunerRunMode,
+    _supports_flagtune_cost_model,
+    _TritonOutOfResources,
+)
 
 from . import regular
-from .gemm import launch_compact_gemm
-from .splitk import launch_small_splitk, launch_splitk
+from .gemm import (
+    can_cache_tuned_launch,
+    launch_compact_gemm,
+    make_compact_gemm_tuner,
+    use_tuned_path,
+)
+from .splitk import launch_small_splitk, launch_splitk, make_small_splitk_tuner
 
 logger = logging.getLogger(__name__)
+
+_SMALL_SPLITK_TUNER = make_small_splitk_tuner("bmm")
+_COMPACT_TUNER = make_compact_gemm_tuner("bmm")
 
 
 def select_kernel(dtype, batch, m, n, k):
@@ -503,6 +516,8 @@ def _bmm_pipeline(
     num_stages=1,
     **unused,
 ):
+    if FAMILY == -1:
+        return _launch_default(A, B, O, BATCH, M, N, K)
     prepare = _short_wide_bmm(BATCH, M, N, K, A.dtype)
     if FAMILY == 4:
         B = pack_b(B, PACK)
@@ -580,6 +595,8 @@ class _Pipeline:
 
 
 def _prune(configs, named_args, **kwargs):
+    if len(configs) == 1 and configs[0].kwargs["FAMILY"] == -1:
+        return configs
     a = {**named_args, **kwargs}
     batch, m, n, k = (a[x] for x in ("BATCH", "M", "N", "K"))
     dtype = a["A"].dtype
@@ -675,7 +692,7 @@ def _get_tuner():
             [
                 triton.Config(
                     {
-                        "FAMILY": 0,
+                        "FAMILY": -1,
                         "TM": 64,
                         "TN": 64,
                         "TK": 32,
@@ -696,17 +713,19 @@ def _get_tuner():
             rep=80,
             use_cuda_graph=True,
             flagtune_op_name="bmm",
+            flagtune_op_id="flaggems/bmm",
+            flagtune_variant="hygon_pipeline",
             flagtune_expand_op_name="bmm_hygon",
         )
     return _TUNER
 
 
 @lru_cache(maxsize=8)
-def _expanded_mode(state):
-    return (
-        runtime.resolve_tuning_mode("bmm", supports_cost_model=False)
-        is runtime.TuningMode.EXPANDED
-    )
+def _pipeline_mode(state):
+    with _LOCK:
+        return runtime.resolve_tuning_mode(
+            "bmm", supports_cost_model=_supports_flagtune_cost_model(_get_tuner())
+        )
 
 
 @lru_cache(maxsize=16)
@@ -721,11 +740,17 @@ def _device_key(device):
 
 def _launch_autotuned(a, b, out):
     state = _flagtune_state_key()
-    if not _expanded_mode(state):
+    if _pipeline_mode(state) is runtime.TuningMode.DEFAULT:
         return False
     batch, m, k = a.shape
     n = b.shape[2]
     if k == 0:
+        return False
+    tensors = dict(A=a, B=b, O=out)
+    tuner = _TUNER
+    # BMM validates that all operands share A's device and dtype.
+    probe = (tuner, a.device, a.dtype)
+    if not use_tuned_path(tuner, state=state, probe=probe, **tensors):
         return False
     args = (
         a,
@@ -744,8 +769,7 @@ def _launch_autotuned(a, b, out):
     key = (state, a.dtype, b.dtype, out.dtype, *args[3:])
     failed_config = None
     while True:
-        tuner = _TUNER
-        if tuner is not None and tuner._run_mode == LibTunerRunMode.NORMAL:
+        if can_cache_tuned_launch(tuner, tensors, probe=probe):
             cached_config = _LAUNCH_CONFIGS.get(key)
             if cached_config is not None:
                 try:
@@ -755,8 +779,7 @@ def _launch_autotuned(a, b, out):
                     failed_config = cached_config
 
         with _LOCK:
-            tuner = _get_tuner()
-            if tuner._run_mode == LibTunerRunMode.NORMAL:
+            if can_cache_tuned_launch(tuner, tensors, probe=probe):
                 current_config = _LAUNCH_CONFIGS.get(key)
                 if current_config is not None:
                     if current_config is not failed_config:
@@ -765,13 +788,13 @@ def _launch_autotuned(a, b, out):
                     del _LAUNCH_CONFIGS[key]
 
             # Preserve LibTuner's retry across candidate configs on resource errors.
-            tuner.apply_flagtune()
+            tuner.apply_flagtune(dict(zip(_ARGS, args)))
+            if tuner._flagtune_mode is runtime.TuningMode.DEFAULT:
+                return False
             tuner.run(*args)
             config = tuner.best_config
-            if (
-                tuner._run_mode == LibTunerRunMode.NORMAL
-                and config.pre_hook is None
-                and getattr(tuner, "shared_config_pre_hook", None) is None
+            if config.pre_hook is None and can_cache_tuned_launch(
+                tuner, tensors, probe=probe
             ):
                 if len(_LAUNCH_CONFIGS) >= 128:
                     _LAUNCH_CONFIGS.clear()
@@ -832,21 +855,25 @@ def _dispatch_bmm(A, B, out):
                 enable_fp_fusion=True,
             )
             return out
-        if launch_small_splitk(A, B, out):
+        if launch_small_splitk(A, B, out, tuner=_SMALL_SPLITK_TUNER):
             return out
         if (
             _TUNER is None or _TUNER._run_mode == LibTunerRunMode.NORMAL
-        ) and launch_compact_gemm(A, B, out):
+        ) and launch_compact_gemm(A, B, out, tuner=_COMPACT_TUNER):
             return out
         if _launch_autotuned(A, B, out):
             return out
-        if _launch_tle_regular(A, B, out):
-            return out
-        if launch_splitk_if_supported(A, B, out):
-            return out
-        if launch_packed_if_supported(A, B, out):
-            return out
-        _launch_generic(A, B, out, batch, M, N, K)
+        return _launch_default(A, B, out, batch, M, N, K)
+
+
+def _launch_default(A, B, out, batch, M, N, K):
+    if _launch_tle_regular(A, B, out):
+        return out
+    if launch_splitk_if_supported(A, B, out):
+        return out
+    if launch_packed_if_supported(A, B, out):
+        return out
+    _launch_generic(A, B, out, batch, M, N, K)
     return out
 
 
@@ -895,6 +922,10 @@ def bmm(A, B):
     if torch.is_grad_enabled() and (A.requires_grad or B.requires_grad):
         return BmmFunction.apply(A, B)
     return _bmm_forward(A, B)
+
+
+# The offline worker can benchmark the complete pipeline through the public op.
+bmm._flagtune_pipeline_tuner = _get_tuner
 
 
 @libentry(cache_binding=True)
