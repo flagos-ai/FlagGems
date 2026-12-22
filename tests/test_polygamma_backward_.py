@@ -464,7 +464,20 @@ def test_successful_inplace_version_and_nonleaf_view(dtype, order, view):
     assert value._version - version == reference_value._version - reference_version
     grad = torch.randn_like(reference)
     actual = torch.autograd.grad(output, leaf, grad)[0]
-    expected = torch.autograd.grad(reference, reference_leaf, grad)[0]
+    if data.device.type == "npu" and dtype == torch.float16 and order >= 2:
+        # Validate the native derivative before applying the random VJP.
+        # One FP16 rounding step can otherwise grow to two after scaling.
+        native = torch.autograd.grad(
+            reference, reference_leaf, torch.ones_like(reference)
+        )[0]
+        derivative = torch.polygamma(order + 1, data.detach().cpu().double()).half()
+        if view:
+            derivative[:, 0] = 0
+        assert_tree(native, derivative.to(data.device))
+        weight = grad.cpu().unsqueeze(1) if view else grad.cpu()
+        expected = (derivative * weight).to(data.device)
+    else:
+        expected = torch.autograd.grad(reference, reference_leaf, grad)[0]
     utils.gems_assert_close(actual, utils.to_reference(expected), dtype, equal_nan=True)
 
 
