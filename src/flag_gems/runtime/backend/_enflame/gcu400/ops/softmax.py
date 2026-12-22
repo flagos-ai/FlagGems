@@ -353,7 +353,7 @@ def softmax_backward_kernel_non_inner(
 
 
 def softmax_backward_out(grad_output, output, dim, input_dtype, *, grad_input):
-    logger.debug("GEMS_ENFLAME SOFTMAX_BACKWARD_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SOFTMAX_BACKWARD_OUT")
 
     assert dim >= -output.ndim and dim < output.ndim, "Invalid dim"
     dim = dim % output.ndim
@@ -371,6 +371,8 @@ def softmax_backward_out(grad_output, output, dim, input_dtype, *, grad_input):
             f"_softmax_backward_data.out: expected grad_input dtype {input_dtype}, "
             f"got {grad_input.dtype}"
         )
+    if output.numel() == 0:
+        return grad_input
     K = output.numel() // M // N
 
     with torch_device_fn.device(grad_input.device):
@@ -464,7 +466,7 @@ def softmax_backward_out(grad_output, output, dim, input_dtype, *, grad_input):
 
 
 def softmax_backward(grad_output, output, dim, input_dtype):
-    logger.debug("GEMS_ENFLAME SOFTMAX_VJP")
+    logger.debug("GEMS_ENFLAME_GCU400 SOFTMAX_VJP")
 
     in_grad = torch.empty_like(output, dtype=input_dtype)
     return softmax_backward_out(
@@ -823,7 +825,7 @@ def softmax_single_kernel(out_ptr, in_ptr, numel, BLOCK: tl.constexpr):
 
 
 def softmax_out(self, dim, half_to_float=False, *, out):
-    logger.debug("GEMS_ENFLAME SOFTMAX_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SOFTMAX_OUT")
 
     assert dim >= -self.ndim and dim < self.ndim, "Invalid dim"
 
@@ -999,7 +1001,7 @@ def softmax_out(self, dim, half_to_float=False, *, out):
 
 
 def softmax(self, dim, half_to_float=False):
-    logger.debug("GEMS_ENFLAME SOFTMAX")
+    logger.debug("GEMS_ENFLAME_GCU400 SOFTMAX")
 
     assert dim >= -self.ndim and dim < self.ndim, "Invalid dim"
 

@@ -402,6 +402,7 @@ def cudnn_convolution_transpose(
     allow_tf32=True,
 ):
     # Handle default values
+    logger.debug("GEMS CUDNN_CONVOLUTION_TRANSPOSE")
     if padding is None:
         padding = (0, 0)
     elif isinstance(padding, int):

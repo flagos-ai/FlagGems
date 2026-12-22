@@ -362,14 +362,14 @@ class NansumFunction(torch.autograd.Function):
 
 
 def nansum(inp, dim=None, keepdim=False, *, dtype=None):
-    logger.debug("GEMS_ENFLAME NANSUM")
+    logger.debug("GEMS_ENFLAME_GCU400 NANSUM")
     if inp.is_floating_point() and inp.requires_grad:
         return NansumFunction.apply(inp, dim, keepdim, dtype)
     return _nansum_forward(inp, dim=dim, keepdim=keepdim, dtype=dtype)
 
 
 def nansum_out(inp, dim=None, keepdim=False, *, dtype=None, out=None):
-    logger.debug("GEMS_ENFLAME NANSUM_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 NANSUM_OUT")
     result = nansum(inp, dim=dim, keepdim=keepdim, dtype=dtype)
     out.copy_(result)
     return out

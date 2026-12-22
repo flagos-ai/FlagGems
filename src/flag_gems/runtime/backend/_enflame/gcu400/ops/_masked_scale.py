@@ -101,7 +101,7 @@ def _launch_flat(input, mask, out, scale):
 
 
 def _masked_scale(input, mask, scale):
-    logger.debug("GEMS_ENFLAME _MASKED_SCALE")
+    logger.debug("GEMS_ENFLAME_GCU400 _MASKED_SCALE")
     if not input.is_floating_point():
         raise ValueError(f"Only floating-point dtype is supported, got {input.dtype}")
     n = input.numel()
