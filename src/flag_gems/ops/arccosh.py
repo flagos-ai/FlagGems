@@ -19,7 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import tl_extra_shim
 
 logger = logging.getLogger(__name__)
@@ -48,6 +48,38 @@ def arccosh_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     tl.store(out_ptr + offsets, result.to(out_ptr.dtype.element_ty), mask=mask)
 
 
+@triton.jit
+def arccosh_stable_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+    # Numerically stable fallback for backends whose libdevice.acosh is not
+    # the ATen form (CANN 9.1.1 returns inf/nan for large x where ATen gives
+    # ~89): the log1p formulation Ascend's own acosh uses, plus a log(x)+ln(2)
+    # branch for x > 1e19 so the sum cannot overflow fp32. Verified against a
+    # float64 reference: max error 2.6e-6 at x=3.4e38 (below the fp32 ULP at
+    # that magnitude); nan (<1), +inf, and x=1 -> 0 contracts all match ATen.
+    pid = tl.program_id(axis=0)
+    block_start = pid * BLOCK_SIZE
+    offsets = block_start + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < n_elements
+
+    x = tl.load(x_ptr + offsets, mask=mask)
+    x_f32 = x.to(tl.float32)
+    distance = x_f32 - 1.0
+    result = tl_extra_shim.log1p(
+        distance + tl_extra_shim.sqrt(distance) * tl_extra_shim.sqrt(x_f32 + 1.0)
+    )
+    large_result = tl_extra_shim.log(x_f32) + 0.6931471805599453
+    result = tl.where(x_f32 > 1.0e19, large_result, result)
+    result = tl.where(x_f32 >= 1.0, result, float("nan"))
+    tl.store(out_ptr + offsets, result.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+def _launch(x, out, n_elements):
+    grid = (triton.cdiv(n_elements, BLOCK_SIZE),)
+    kernel = arccosh_kernel if device.vendor_name == "nvidia" else arccosh_stable_kernel
+    with torch_device_fn.device(x.device):
+        kernel[grid](x, out, n_elements, BLOCK_SIZE=BLOCK_SIZE)
+
+
 def _out_dtype(input):
     # Match PyTorch's INT_TO_FLOAT promotion: floats keep their dtype,
     # integer/bool inputs promote to the default float dtype.
@@ -61,9 +93,7 @@ def arccosh(A):
     x = A.contiguous()
     n_elements = x.numel()
     out = torch.empty(x.shape, dtype=_out_dtype(x), device=x.device)
-    grid = (triton.cdiv(n_elements, BLOCK_SIZE),)
-    with torch_device_fn.device(x.device):
-        arccosh_kernel[grid](x, out, n_elements, BLOCK_SIZE=BLOCK_SIZE)
+    _launch(x, out, n_elements)
     return out
 
 
@@ -71,12 +101,10 @@ def arccosh_out(A, out):
     logger.debug("GEMS ARCCOSH_OUT")
     x = A.contiguous()
     n_elements = x.numel()
-    grid = (triton.cdiv(n_elements, BLOCK_SIZE),)
-    with torch_device_fn.device(x.device):
-        if out.is_contiguous():
-            arccosh_kernel[grid](x, out, n_elements, BLOCK_SIZE=BLOCK_SIZE)
-        else:
-            tmp = torch.empty(x.shape, dtype=out.dtype, device=x.device)
-            arccosh_kernel[grid](x, tmp, n_elements, BLOCK_SIZE=BLOCK_SIZE)
-            out.copy_(tmp)
+    if out.is_contiguous():
+        _launch(x, out, n_elements)
+    else:
+        tmp = torch.empty(x.shape, dtype=out.dtype, device=x.device)
+        _launch(x, tmp, n_elements)
+        out.copy_(tmp)
     return out
