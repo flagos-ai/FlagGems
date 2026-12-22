@@ -221,6 +221,27 @@ def test_complex_reduction_multiple_dims(name, keepdim):
     utils.gems_assert_close(actual.cpu(), expected, expected.dtype, atol=1e-5)
 
 
+def _view_metadata(tensor):
+    return (
+        tensor.shape,
+        tensor.stride(),
+        tensor.data_ptr(),
+        tensor.is_conj(),
+        tensor.is_neg(),
+    )
+
+
+def _sum_out_cpu(out, actual_backing):
+    if flag_gems.vendor_name == "kunlunxin" and out.is_neg():
+        # This backend's native device-to-host copy can drop the lazy negative
+        # bit. Read unflagged storage and apply the checked view bits on CPU.
+        physical = actual_backing[..., 1]
+        if out.is_conj():
+            physical = physical.conj()
+        return torch._neg_view(physical)
+    return out.cpu()
+
+
 @pytest.mark.parametrize("flag", ["normal", "conj", "neg", "both"])
 @pytest.mark.parametrize("dim", [None, [1]])
 def test_complex_sum_public_out_flags_and_stride(flag, dim, monkeypatch):
@@ -232,16 +253,7 @@ def test_complex_sum_public_out_flags_and_stride(flag, dim, monkeypatch):
     )
     out = _flag(backing[..., 1], flag)
 
-    def view_metadata(tensor):
-        return (
-            tensor.shape,
-            tensor.stride(),
-            tensor.data_ptr(),
-            tensor.is_conj(),
-            tensor.is_neg(),
-        )
-
-    metadata = view_metadata(out)
+    metadata = _view_metadata(out)
     expected_backing = torch.full((*shape, 3), -17 + 3j, dtype=backing.dtype)
     expected_backing[..., 1] = _flag(expected, flag)
     x = source.to(flag_gems.device)
@@ -251,7 +263,7 @@ def test_complex_sum_public_out_flags_and_stride(flag, dim, monkeypatch):
         original = getattr(flag_gems, entry)
 
         def observed(*args, **kwargs):
-            seen.append(view_metadata(kwargs["out"]))
+            seen.append(_view_metadata(kwargs["out"]))
             return original(*args, **kwargs)
 
         observed.__name__ = original.__name__
@@ -265,39 +277,12 @@ def test_complex_sum_public_out_flags_and_stride(flag, dim, monkeypatch):
     assert result is out
     if flag_gems.vendor_name == "kunlunxin":
         assert seen == [metadata], "registered sum saw changed out storage or flags"
-    assert view_metadata(out) == metadata
-    # Compare the physical write and reconstruct the lazy view on CPU before
-    # asking the vendor to transfer a flagged tensor.
+    assert _view_metadata(out) == metadata
     actual_backing = backing.cpu()
     utils.gems_assert_equal(actual_backing, expected_backing)
     utils.gems_assert_close(
-        _flag(actual_backing[..., 1], flag), expected, expected.dtype, atol=1e-5
+        _sum_out_cpu(out, actual_backing), expected, expected.dtype, atol=1e-5
     )
-    logical = out.cpu()
-    try:
-        utils.gems_assert_close(logical, expected, expected.dtype, atol=1e-5)
-    except AssertionError:
-        if flag_gems.vendor_name == "kunlunxin" and flag != "normal":
-            # Independently seed the same physical values and strides without
-            # a reduction, then observe the backend's ordinary transfer.
-            native_backing = expected_backing.to(flag_gems.device)
-            native_view = _flag(native_backing[..., 1], flag)
-            assert native_view.stride() == out.stride()
-            native_copy = native_view.cpu()
-            print(
-                "KunlunXin lazy out transfer:",
-                "flags",
-                flag,
-                "dim",
-                dim,
-                "reduction out.cpu()",
-                logical.tolist(),
-                "pre-seeded native view.cpu()",
-                native_copy.tolist(),
-                "CPU logical reference",
-                expected.tolist(),
-            )
-        raise
     utils.gems_assert_equal(backing[..., 0].cpu(), torch.full(shape, -17 + 3j))
     utils.gems_assert_equal(backing[..., 2].cpu(), torch.full(shape, -17 + 3j))
 
@@ -322,6 +307,7 @@ def test_complex_sum_strided_view_input_and_out(input_flag, out_flag, dim):
     cpu_bank = physical.clone()
     physical[..., 1] = _flag(expected, out_flag)
     out = _flag(bank[..., 1], out_flag)
+    metadata = _view_metadata(out)
     cpu = _flag(cpu_bank[..., 1], out_flag)
     if dim is None:
         entry, op, args = "sum_out", torch.ops.aten.sum.out, ()
@@ -332,9 +318,11 @@ def test_complex_sum_strided_view_input_and_out(input_flag, out_flag, dim):
         assert op(x, *args, out=out) is out
         assert op(_flag(source, input_flag), *args, out=cpu) is cpu
 
-    utils.gems_assert_equal(out.cpu(), expected)
+    assert _view_metadata(out) == metadata
+    actual_backing = bank.cpu()
+    utils.gems_assert_equal(actual_backing, physical)
+    utils.gems_assert_equal(_sum_out_cpu(out, actual_backing), expected)
     utils.gems_assert_equal(cpu, expected)
-    utils.gems_assert_equal(bank.cpu(), physical)
     utils.gems_assert_equal(cpu_bank, physical)
     utils.gems_assert_equal(backing.cpu(), initial)
 
