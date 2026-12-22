@@ -25,6 +25,7 @@ import argparse
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -44,6 +45,9 @@ DASHBOARD_LABEL = "pr-patrol"
 DASHBOARD_ISSUE_TITLE = "PR Daily Patrol Dashboard"
 STALE_DAYS_NON_DRAFT = 90
 STALE_DAYS_DRAFT = 30
+PR_PAGE_SIZE = 10
+GRAPHQL_MAX_ATTEMPTS = 3
+GRAPHQL_RETRY_HTTP_CODES = {500, 502, 503, 504}
 
 STATUS_LABELS = {
     "status/stale": (
@@ -78,9 +82,9 @@ STATUS_LABELS = {
 }
 
 OPEN_PRS_QUERY = """
-query($owner: String!,$repo: String!, $cursor: String) {
+query($owner: String!,$repo: String!, $cursor: String, $pageSize: Int!, $includeComments: Boolean!) {
   repository(owner:$owner, name: $repo) {
-    pullRequests(first: 50, states: OPEN, after:$cursor, orderBy: {field: UPDATED_AT, direction: DATE}) {
+    pullRequests(first: $pageSize, states: OPEN, after:$cursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
       pageInfo {
         hasNextPage
         endCursor
@@ -101,6 +105,16 @@ query($owner: String!,$repo: String!, $cursor: String) {
         mergeStateStatus
         reviewDecision
         headRefOid
+        comments(last: 10) @include(if: $includeComments) {
+          pageInfo {
+            hasPreviousPage
+          }
+          nodes {
+            databaseId
+            body
+            author { login __typename }
+          }
+        }
         labels(first: 50) {
           nodes {
             name
@@ -162,7 +176,31 @@ def graphql_query(
     token: str, owner: str, repo: str, query: str, variables: Dict[str, Any]
 ) -> Dict[str, Any]:
     url = "https://api.github.com/graphql"
-    res = github_request("POST", url, token, {"query": query, "variables": variables})
+    # Retry only read-only GraphQL queries; REST mutations must not be replayed.
+    for attempt in range(1, GRAPHQL_MAX_ATTEMPTS + 1):
+        try:
+            res = github_request(
+                "POST", url, token, {"query": query, "variables": variables}
+            )
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code not in GRAPHQL_RETRY_HTTP_CODES:
+                raise
+            error = f"HTTP {exc.code}"
+            exc.close()
+            if attempt == GRAPHQL_MAX_ATTEMPTS:
+                raise
+        except (urllib.error.URLError, TimeoutError) as exc:
+            error = type(exc).__name__
+            if attempt == GRAPHQL_MAX_ATTEMPTS:
+                raise
+        delay = 2**attempt
+        print(
+            f"::warning::GraphQL request failed ({error}); "
+            f"retrying in {delay}s (attempt {attempt + 1}/{GRAPHQL_MAX_ATTEMPTS}).",
+            file=sys.stderr,
+        )
+        time.sleep(delay)
     if "errors" in res:
         raise RuntimeError(f"GraphQL errors: {res['errors']}")
     return res["data"]
@@ -351,27 +389,74 @@ def sync_pr_labels(
 
 
 def upsert_status_comment(
-    owner: str, repo: str, pr_number: int, body: str, token: str, dry_run: bool
-) -> None:
+    owner: str,
+    repo: str,
+    pr_number: int,
+    body: str,
+    token: str,
+    dry_run: bool,
+    comments: Dict[str, Any],
+) -> bool:
+    """Return whether a card needs writing, ignoring timestamp-only changes."""
+    existing = next(
+        (
+            c
+            for c in comments["nodes"]
+            if BOT_MARKER in (c.get("body") or "")
+            and (c.get("author") or {}).get("__typename") == "Bot"
+            and (c.get("author") or {}).get("login")
+            in ("github-actions", "github-actions[bot]")
+        ),
+        None,
+    )
+    if existing is None and comments["pageInfo"]["hasPreviousPage"]:
+        # Unusual busy PR: search all older pages before creating another card.
+        page = 1
+        while True:
+            url = (
+                f"https://api.github.com/repos/{owner}/{repo}/issues/{pr_number}"
+                f"/comments?per_page=100&page={page}"
+            )
+            older = github_request("GET", url, token) or []
+            existing = next(
+                (
+                    {"databaseId": c["id"], "body": c["body"]}
+                    for c in older
+                    if BOT_MARKER in (c.get("body") or "")
+                    and (c.get("user") or {}).get("login") == "github-actions[bot]"
+                ),
+                None,
+            )
+            if existing is not None or len(older) < 100:
+                break
+            page += 1
+
+    def content(card: str) -> str:
+        return "\n".join(
+            line
+            for line in card.splitlines()
+            if not line.startswith(
+                (
+                    "- **Checked at**:",
+                    "- **Status updated at**:",
+                    "> To update this status,",
+                )
+            )
+        ).strip()
+
+    if existing and content(existing["body"]) == content(body):
+        return False
     if dry_run:
-        return
-    url = f"https://api.github.com/repos/{owner}/{repo}/issues/{pr_number}/comments?per_page=100"
-    comments = github_request("GET", url, token) or []
-    existing_id = None
-    for c in comments:
-        if BOT_MARKER in (c.get("body") or ""):
-            existing_id = c["id"]
-            break
-    if existing_id:
-        patch_url = (
-            f"https://api.github.com/repos/{owner}/{repo}/issues/comments/{existing_id}"
-        )
+        return True
+    if existing:
+        patch_url = f"https://api.github.com/repos/{owner}/{repo}/issues/comments/{existing['databaseId']}"
         github_request("PATCH", patch_url, token, {"body": body})
     else:
         post_url = (
             f"https://api.github.com/repos/{owner}/{repo}/issues/{pr_number}/comments"
         )
         github_request("POST", post_url, token, {"body": body})
+    return True
 
 
 def build_comment(label: str, reason: str, updated_str: str) -> str:
@@ -380,9 +465,9 @@ def build_comment(label: str, reason: str, updated_str: str) -> str:
         f"### FlagGems PR Patrol Status\n\n"
         f"- **Status label**: `{label}`\n"
         f"- **Reason**: {reason}\n"
-        f"- **Checked at**: {updated_str} (UTC)\n\n"
+        f"- **Status updated at**: {updated_str} (UTC)\n\n"
         "> To update this status, address the items above or edit the PR description; "
-        "this card will refresh automatically on the next patrol run."
+        "this card updates when the status or reason changes."
     )
 
 
@@ -562,7 +647,7 @@ def send_feishu_summary(
 
 
 def fetch_open_prs(
-    token: str, owner: str, repo: str, max_prs: int
+    token: str, owner: str, repo: str, max_prs: int, include_comments: bool = False
 ) -> List[Dict[str, Any]]:
     prs: List[Dict[str, Any]] = []
     cursor: Optional[str] = None
@@ -572,10 +657,19 @@ def fetch_open_prs(
             owner,
             repo,
             OPEN_PRS_QUERY,
-            {"owner": owner, "repo": repo, "cursor": cursor},
+            {
+                "owner": owner,
+                "repo": repo,
+                "cursor": cursor,
+                "includeComments": include_comments,
+                "pageSize": (
+                    min(PR_PAGE_SIZE, max_prs - len(prs)) if max_prs else PR_PAGE_SIZE
+                ),
+            },
         )
         conn = data["repository"]["pullRequests"]
         prs.extend(conn["nodes"])
+        print(f"Fetched {len(conn['nodes'])} PRs (total: {len(prs)}).", flush=True)
         if max_prs and len(prs) >= max_prs:
             return prs[:max_prs]
         if not conn["pageInfo"]["hasNextPage"]:
@@ -614,13 +708,19 @@ def main() -> int:
     now_str = now.strftime("%Y-%m-%d %H:%M")
 
     ensure_labels(owner, repo, token, args.dry_run)
-    prs = fetch_open_prs(token, owner, repo, args.max_prs)
+    started = time.monotonic()
+    prs = fetch_open_prs(token, owner, repo, args.max_prs, args.comment)
+    print(
+        f"Fetched all {len(prs)} PRs in {time.monotonic() - started:.1f}s.", flush=True
+    )
 
     counts: Counter = Counter()
     ready_prs: List[Dict[str, Any]] = []
     changed_count = 0
+    comment_changes = 0
+    processing_started = time.monotonic()
 
-    for pr in prs:
+    for index, pr in enumerate(prs, 1):
         label, reason, _ = classify_pr(pr, now)
         counts[label] += 1
         if label == "status/ready-to-merge":
@@ -629,8 +729,21 @@ def main() -> int:
             changed_count += 1
         if args.comment:
             comment_body = build_comment(label, reason, now_str)
-            upsert_status_comment(
-                owner, repo, pr["number"], comment_body, token, args.dry_run
+            comment_changes += upsert_status_comment(
+                owner,
+                repo,
+                pr["number"],
+                comment_body,
+                token,
+                args.dry_run,
+                pr["comments"],
+            )
+        if index % 25 == 0 or index == len(prs):
+            print(
+                f"Processed {index}/{len(prs)} PRs in "
+                f"{time.monotonic() - processing_started:.1f}s "
+                f"(label changes: {changed_count}, comment changes: {comment_changes}).",
+                flush=True,
             )
 
     print(f"Processed {len(prs)} open PRs (label changes: {changed_count}).")
