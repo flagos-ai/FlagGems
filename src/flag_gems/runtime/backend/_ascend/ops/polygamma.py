@@ -26,6 +26,8 @@ import triton
 import triton.language as tl
 import triton.runtime.driver as driver
 
+from flag_gems.ops.polygamma import polygamma as _generic_polygamma
+from flag_gems.ops.polygamma import polygamma_ as _generic_polygamma_
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 from flag_gems.utils.codegen_config_utils import get_codegen_config
@@ -361,6 +363,8 @@ def _polygamma_zeta_args(n):
 
 def polygamma(n, A):
     logger.debug("GEMS_ASCEND POLYGAMMA")
+    if torch.is_grad_enabled() and A.requires_grad:
+        return _generic_polygamma(n, A)
     if n < 0:
         raise RuntimeError("polygamma(n, x) does not support negative n.")
     if n == 0:
@@ -381,6 +385,8 @@ def polygamma(n, A):
 
 def polygamma_(A, n):
     logger.debug("GEMS_ASCEND POLYGAMMA_")
+    if torch.is_grad_enabled() and A.requires_grad:
+        return _generic_polygamma_(A, n)
     if n < 0:
         raise RuntimeError("polygamma(n, x) does not support negative n.")
     if n == 0:
