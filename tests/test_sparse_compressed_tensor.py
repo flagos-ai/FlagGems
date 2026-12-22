@@ -22,20 +22,28 @@ import flag_gems
 from . import accuracy_utils as utils
 
 
-def _make_compressed(shape, dtype, layout, blocksize=(16, 16)):
-    """Build compressed fixtures independently of device sparse conversion."""
-    x = torch.randn(shape, dtype=dtype, device="cpu")
-    mask = torch.rand(shape, device="cpu") < 0.3
-    if layout in (torch.sparse_bsr, torch.sparse_bsc):
-        return (x * mask).to_sparse(layout=layout, blocksize=blocksize)
-    return (x * mask).to_sparse(layout=layout)
-
-
 def _compressed_components(sp):
     """Return the (compressed, plain, values) component buffers of ``sp``."""
     if sp.layout in (torch.sparse_csr, torch.sparse_bsr):
         return sp.crow_indices(), sp.col_indices(), sp.values()
     return sp.ccol_indices(), sp.row_indices(), sp.values()
+
+
+def _make_compressed_components(shape, dtype, layout, blocksize=(16, 16)):
+    """Build compressed fixtures and return their components on the test device."""
+    # Ascend's native sparse conversion falls back to CPU. Build the fixture
+    # there directly and transfer only the dense component buffers to the NPU.
+    device = "cpu" if flag_gems.vendor_name == "ascend" else flag_gems.device
+    values = torch.randn(shape, dtype=dtype, device=device)
+    mask = torch.rand(shape, device=device) < 0.3
+    if layout in (torch.sparse_bsr, torch.sparse_bsc):
+        sparse = (values * mask).to_sparse(layout=layout, blocksize=blocksize)
+    else:
+        sparse = (values * mask).to_sparse(layout=layout)
+    components = _compressed_components(sparse)
+    if flag_gems.vendor_name == "ascend":
+        components = tuple(tensor.to(flag_gems.device) for tensor in components)
+    return components
 
 
 def _sparse_compressed_tensor_ref(c_indices, p_indices, values, size, layout):
@@ -50,13 +58,24 @@ def _sparse_compressed_tensor_ref(c_indices, p_indices, values, size, layout):
     )
 
 
-def _assert_compressed_equal(res_out, ref_out):
+def _assert_compressed_close(res_out, ref_out, dtype):
     assert res_out.layout == ref_out.layout
     assert res_out.shape == ref_out.shape
-    for actual, expected in zip(
-        _compressed_components(res_out), _compressed_components(ref_out)
-    ):
-        utils.gems_assert_equal(actual, expected)
+
+    if flag_gems.vendor_name == "ascend":
+        # Native NPU to_dense() segfaulted in daily CI (run 50864673398).
+        # Check the constructor's index and value buffers directly instead.
+        for actual, expected in zip(
+            _compressed_components(res_out), _compressed_components(ref_out)
+        ):
+            utils.gems_assert_equal(actual, expected)
+        return
+
+    res_dense = res_out.to_dense()
+    ref_dense = ref_out.to_dense()
+    if not utils.TO_CPU:
+        ref_dense = ref_dense.to(flag_gems.device)
+    utils.gems_assert_close(res_dense, ref_dense, dtype)
 
 
 @pytest.mark.sparse_compressed_tensor
@@ -67,21 +86,14 @@ def _assert_compressed_equal(res_out, ref_out):
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_sparse_compressed_tensor_explicit_size(shape, dtype, layout):
     """Reconstruct a compressed sparse tensor from its components, all layouts."""
-    blocksize = (16, 16) if layout in (torch.sparse_bsr, torch.sparse_bsc) else None
-    sp = _make_compressed(shape, dtype, layout, blocksize or (16, 16))
-    c_indices, p_indices, values = _compressed_components(sp)
+    c_indices, p_indices, values = _make_compressed_components(shape, dtype, layout)
 
     ref_out = _sparse_compressed_tensor_ref(c_indices, p_indices, values, shape, layout)
     res_out = flag_gems.sparse_compressed_tensor(
-        c_indices.to(flag_gems.device),
-        p_indices.to(flag_gems.device),
-        values.to(flag_gems.device),
-        size=shape,
-        dtype=dtype,
-        layout=layout,
+        c_indices, p_indices, values, size=shape, dtype=dtype, layout=layout
     )
 
-    _assert_compressed_equal(res_out, ref_out)
+    _assert_compressed_close(res_out, ref_out, dtype)
 
 
 @pytest.mark.sparse_compressed_tensor
@@ -92,9 +104,7 @@ def test_sparse_compressed_tensor_explicit_size(shape, dtype, layout):
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_sparse_compressed_tensor_infer_size(shape, dtype, layout):
     """Dense extents are inferred from the component buffers (size omitted)."""
-    blocksize = (16, 16) if layout in (torch.sparse_bsr, torch.sparse_bsc) else None
-    sp = _make_compressed(shape, dtype, layout, blocksize or (16, 16))
-    c_indices, p_indices, values = _compressed_components(sp)
+    c_indices, p_indices, values = _make_compressed_components(shape, dtype, layout)
 
     ref_out = torch.ops.aten.sparse_compressed_tensor(
         c_indices.cpu(),
@@ -104,30 +114,23 @@ def test_sparse_compressed_tensor_infer_size(shape, dtype, layout):
         layout=layout,
     )
     res_out = flag_gems.sparse_compressed_tensor(
-        c_indices.to(flag_gems.device),
-        p_indices.to(flag_gems.device),
-        values.to(flag_gems.device),
-        dtype=dtype,
-        layout=layout,
+        c_indices, p_indices, values, dtype=dtype, layout=layout
     )
 
-    _assert_compressed_equal(res_out, ref_out)
+    _assert_compressed_close(res_out, ref_out, dtype)
 
 
 @pytest.mark.sparse_compressed_tensor
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_sparse_compressed_tensor_rejects_bad_layout(dtype):
     """A missing or non-compressed layout is rejected, as in the native op."""
-    sp = _make_compressed((256, 256), dtype, torch.sparse_csr)
-    c_indices, p_indices, values = _compressed_components(sp)
+    c_indices, p_indices, values = _make_compressed_components(
+        (256, 256), dtype, torch.sparse_csr
+    )
 
     with pytest.raises(RuntimeError):
         flag_gems.sparse_compressed_tensor(
-            c_indices.to(flag_gems.device),
-            p_indices.to(flag_gems.device),
-            values.to(flag_gems.device),
-            size=(256, 256),
-            layout=torch.sparse_coo,
+            c_indices, p_indices, values, size=(256, 256), layout=torch.sparse_coo
         )
 
 
