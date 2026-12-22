@@ -167,7 +167,8 @@ def quantized_max_pool2d_kernel(
 
     dtype = input_ptr.type.element_ty
     min_val = get_dtype_min(dtype)
-    max_val_acc = tl.full((BLOCK_H, BLOCK_W), min_val, dtype=dtype)
+    min_vec = tl.full((BLOCK_H, BLOCK_W), min_val, dtype=dtype)
+    max_val_acc = min_vec
 
     input_base_ptr = input_ptr + n_idx * in_stride_n + c_idx * in_stride_c
 
@@ -176,10 +177,13 @@ def quantized_max_pool2d_kernel(
             h_in = h_out_offsets[:, None] * stride_h - padding_h + kh * dilation_h
             w_in = w_out_offsets[None, :] * stride_w - padding_w + kw * dilation_w
             in_mask = (h_in >= 0) & (h_in < in_h) & (w_in >= 0) & (w_in < in_w)
-            input_offset = h_in * in_stride_h + w_in * in_stride_w
-            current_val = tl.load(
-                input_base_ptr + input_offset, mask=in_mask, other=min_val
-            )
+            # A masked load with mixed in/out-of-range lanes returns garbage on
+            # XPU; clamp the offsets and select the neutral minimum instead.
+            safe_h = tl.where(in_mask, h_in, 0)
+            safe_w = tl.where(in_mask, w_in, 0)
+            input_offset = safe_h * in_stride_h + safe_w * in_stride_w
+            current_val = tl.load(input_base_ptr + input_offset)
+            current_val = tl.where(in_mask, current_val, min_vec)
             max_val_acc = tl.maximum(max_val_acc, current_val)
 
     out_base_ptr = output_ptr + n_idx * out_stride_n + c_idx * out_stride_c
