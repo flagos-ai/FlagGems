@@ -235,18 +235,18 @@ def _cat_run_kernel(
             if out.device.type == "npu" and tensor.dtype != out.dtype:
                 # Keep promotion out of the Ascend pointwise copy kernel.
                 dest.copy_(tensor.to(dtype=out.dtype))
-            elif (
-                out.device.type == "npu"
-                and tensor.element_size() < 4
-                and not tensor.is_contiguous()
-            ):
-                from flag_gems.runtime.backend._ascend.ops.copy import (
-                    copy_ as ascend_copy_,
-                )
+            elif out.device.type == "npu" and not tensor.is_contiguous():
+                if tensor.element_size() < 4:
+                    from flag_gems.runtime.backend._ascend.ops.copy import (
+                        copy_ as ascend_copy_,
+                    )
 
-                # The Ascend copy path gathers sub-32-bit strided sources
-                # explicitly instead of reading them with pointwise_dynamic.
-                ascend_copy_(dest, tensor)
+                    # Gather narrow strided elements without pointwise_dynamic.
+                    ascend_copy_(dest, tensor)
+                else:
+                    # The Release pointwise copy can also misread wide strided
+                    # inputs. Use the same native layout copy as Ascend cat.
+                    dest.copy_(tensor)
             else:
                 copy_(dest, tensor)
             offset += tensor.shape[dim]
