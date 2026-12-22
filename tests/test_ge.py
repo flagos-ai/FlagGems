@@ -87,10 +87,13 @@ def test_ge_native_nondifferentiability(dtype, shape, strided, operand):
 def test_ge_scalar_rounding_no_grad(dtype):
     x = torch.tensor([1.0], device=flag_gems.device, dtype=dtype, requires_grad=True)
     threshold = 1.0001
-    ref = torch.ge(utils.to_reference(x), threshold)
+    # Use CPU ATen for the wrapped-scalar contract; device eager can compare
+    # the threshold before rounding it to the tensor dtype.
+    ref = torch.ge(x.detach().cpu(), threshold)
     for fn in (flag_gems.ge, flag_gems.ge_scalar):
         out = fn(x, threshold)
-        utils.gems_assert_equal(out, ref)
+        assert out.device == x.device
+        utils.gems_assert_equal(out.cpu(), ref)
         assert out.grad_fn is None and not out.requires_grad
 
 
