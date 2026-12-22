@@ -15,6 +15,7 @@
 
 import logging
 import math
+import struct
 from dataclasses import replace
 
 import torch
@@ -139,7 +140,7 @@ def tensor_tensor_exponent_gradient(x, exponent, result, g):
     is_tensor=[True, False, True, False], promotion_methods=[(0, 2, "BOOL_TO_LONG")]
 )
 @triton.jit
-def tensor_scalar_gradient(x, exponent, g, round_multiplier):
+def tensor_scalar_gradient(x, exponent, g, multiplier):
     dtype: tl.constexpr = g.dtype
     compute: tl.constexpr = tl.float64 if dtype == tl.float64 else tl.float32
     a = x.to(compute)
@@ -148,12 +149,7 @@ def tensor_scalar_gradient(x, exponent, g, round_multiplier):
         .to(dtype)
         .to(compute)
     )
-    # The Ascend scalar multiply rounds its scalar to the tensor dtype.
-    # The exponent used by pow(x, exponent - 1) is rounded independently.
-    multiplier = tl.where(
-        round_multiplier, exponent.to(dtype).to(compute), exponent.to(compute)
-    )
-    scale = (multiplier * power).to(dtype).to(compute)
+    scale = (multiplier.to(compute) * power).to(dtype).to(compute)
     return tl.where(exponent == 0, 0, g.to(compute) * scale).to(dtype)
 
 
@@ -379,6 +375,14 @@ class _PowTensorTensor(torch.autograd.Function):
         return (sum_to_shape(dx, x.shape), sum_to_shape(de, exponent.shape))
 
 
+def _half_scalar(value):
+    # Match the NPU scalar operand conversion without a device allocation.
+    try:
+        return struct.unpack("e", struct.pack("e", value))[0]
+    except OverflowError:
+        return math.copysign(math.inf, value)
+
+
 class _PowTensorScalar(torch.autograd.Function):
 
     @staticmethod
@@ -390,15 +394,12 @@ class _PowTensorScalar(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         (x,) = ctx.saved_tensors
-        return (
-            tensor_scalar_gradient(
-                x,
-                ctx.exponent,
-                grad,
-                x.device.type == "npu" and grad.dtype == torch.float16,
-            ),
-            None,
-        )
+        # Cast the multiplier separately, before entering the fused kernel.
+        # Rounding the original exponent would also change pow(x, e - 1).
+        multiplier = ctx.exponent
+        if x.device.type == "npu" and grad.dtype == torch.float16:
+            multiplier = _half_scalar(multiplier)
+        return tensor_scalar_gradient(x, ctx.exponent, grad, multiplier), None
 
 
 class _PowScalarTensor(torch.autograd.Function):
