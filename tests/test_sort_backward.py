@@ -214,6 +214,11 @@ def test_rank9_and_scalar_view(dtype):
         pytest.skip(
             "native torch.sort aborts on rank-9 enflame tensors; reference unavailable"
         )
+    if dtype == torch.float64 and not utils.fp64_is_supported:
+        # torch_xmlir silently narrows a float64 tensor request to float32, so
+        # the tensors below are float32 while close() casts the reference to
+        # the parametrized float64; the dtype comparison cannot hold.
+        pytest.skip("float64 requires an fp64 datapath; this device has none")
     shape = (2, 1, 2, 1, 2, 1, 2, 1, 2)
     g = torch.randn(4, 8, 2, device=flag_gems.device, dtype=dtype)[..., 1]
     x = torch.randn(shape, device=g.device, dtype=dtype, requires_grad=True)
@@ -306,6 +311,13 @@ def test_prepared_fresh_gradients(op, dtype, variant, layout):
     ],
 )
 def test_prepared_current_stream_and_hooks(op, monkeypatch):
+    if flag_gems.vendor_name == "kunlunxin":
+        # torch_xmlir's autograd worker thread does not inherit the caller's
+        # torch.cuda.stream() context, so Triton backward launches stay on
+        # the default stream while the test only synchronizes its custom
+        # stream.  This is the same NVIDIA-CUDA-only launcher contract that
+        # the sibling stream launcher tests guard with an nvidia skip.
+        pytest.skip("stream launcher test requires NVIDIA CUDA")
     xs, refs, y, expected = _graph("sort", torch.float32, 0)
     device_api = torch.npu if flag_gems.vendor_name == "ascend" else torch.cuda
     stream = device_api.Stream()
