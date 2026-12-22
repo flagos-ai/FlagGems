@@ -80,11 +80,13 @@ def test_clamp_preserves_wide_values(dtype):
     ref = torch.tensor([16777217, 16777219], dtype=dtype)
     inp = ref.to(flag_gems.device)
     low, high = 0, 2**30
-    for actual, expected in [
-        (flag_gems.clamp(inp, low, high), torch.clamp(ref, low, high)),
-        (flag_gems.clamp_min(inp, low), torch.clamp_min(ref, low)),
-        (flag_gems.clamp_max(inp, high), torch.clamp_max(ref, high)),
+    failures = []
+    for name, actual, expected in [
+        ("clamp", flag_gems.clamp(inp, low, high), torch.clamp(ref, low, high)),
+        ("clamp_min", flag_gems.clamp_min(inp, low), torch.clamp_min(ref, low)),
+        ("clamp_max", flag_gems.clamp_max(inp, high), torch.clamp_max(ref, high)),
         (
+            "clamp_tensor",
             flag_gems.clamp_tensor(
                 inp,
                 torch.tensor(low, device=inp.device, dtype=dtype),
@@ -93,7 +95,15 @@ def test_clamp_preserves_wide_values(dtype):
             torch.clamp(ref, low, high),
         ),
     ]:
-        utils.gems_assert_close(actual, expected, dtype, rtol=0, atol=0)
+        try:
+            utils.gems_assert_close(actual, expected, dtype, rtol=0, atol=0)
+        except AssertionError as exc:
+            provider = getattr(flag_gems, name).__module__
+            failures.append(
+                f"flag_gems.{name} ({flag_gems.vendor_name}: {provider}): {exc}"
+            )
+    if failures:
+        pytest.fail("\n\n".join(failures), pytrace=False)
 
 
 @pytest.mark.clamp_max
