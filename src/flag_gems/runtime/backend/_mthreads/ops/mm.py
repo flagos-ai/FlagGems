@@ -27,7 +27,9 @@ from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.gemm_contract import matrix_contract
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger(
+    f"flag_gems.runtime.backend._mthreads.ops.{__name__.split('.')[-1]}"
+)
 
 _NATIVE_MM = None
 _NATIVE_MM_OUT = None
