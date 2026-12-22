@@ -231,6 +231,10 @@ def prepare_index(inputs, p, slots):
     if not p["need_src"] or not p["matching_shape"]:
         return None
     x = inputs[0]
+    # CANN's masked histogram can count invalid lanes in bin zero.
+    # Use the bounds-checked clear and gather kernels on this backend.
+    if x.device.type == "npu":
+        return None
     shape, dtype, device, n = (tuple(x.shape), x.dtype, x.device, x.numel())
     index, src = (p["index"], inputs[1])
     if src.shape != index.shape:
