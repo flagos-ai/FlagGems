@@ -15,6 +15,7 @@
 
 import logging
 import math
+from dataclasses import replace
 
 import torch
 import triton
@@ -22,6 +23,14 @@ import triton.language as tl
 
 from flag_gems.runtime import device, torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
+from flag_gems.utils.codegen_config_utils import get_codegen_config
+
+# The strided VJP uses 288 KiB at tile 512 on a 192 KiB Ascend 910B UB.
+_BACKWARD_CONFIG = (
+    replace(get_codegen_config(), max_tile_size=128)
+    if device.vendor_name == "ascend"
+    else None
+)
 
 cos = tl_extra_shim.cos
 sin = tl_extra_shim.sin
@@ -132,7 +141,7 @@ def _sinc_value(grad_output, self, MIXED: tl.constexpr = False):
     return tl.where(denominator == 0, 0, result)
 
 
-@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
+@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")], config=_BACKWARD_CONFIG)
 @triton.jit
 def _sinc_backward_kernel(grad_output, self):
     return _sinc_value(grad_output, self)
@@ -168,7 +177,7 @@ def _second(g, x, h, D: tl.constexpr):
     return (dx + dx).to(D).to(T) + mul_rn(dpx, pi).to(D).to(T)
 
 
-@pointwise_dynamic(promotion_methods=[(0, 1, 2, "DEFAULT")])
+@pointwise_dynamic(promotion_methods=[(0, 1, 2, "DEFAULT")], config=_BACKWARD_CONFIG)
 @triton.jit
 def _sinc_double_backward(g, x, h):
     result = _second(g, x, h, x.dtype)
@@ -179,7 +188,7 @@ def _sinc_double_backward(g, x, h):
     return result
 
 
-@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")])
+@pointwise_dynamic(promotion_methods=[(0, 1, "DEFAULT")], config=_BACKWARD_CONFIG)
 @triton.jit
 def _sinc_mixed_backward(h, x):
     return _sinc_value(h, x, True)
