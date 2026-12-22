@@ -546,10 +546,17 @@ def test_scalar_scatter_invalid_dim(op, dim):
     x = torch.tensor(1.0, device=flag_gems.device, requires_grad=True)
     src = torch.tensor(2.0, device=x.device, requires_grad=True)
     index = torch.tensor(0, device=x.device)
-    extra = {}
-    for module in (torch, flag_gems):
+    if x.device.type == "npu":
+        # aclnnScatterAdd reports invalid dimensions as an ACL runtime error.
+        with pytest.raises(RuntimeError, match="aclnnScatterAdd.*161002"):
+            torch.scatter_add(x, dim, index, src)
         with pytest.raises(IndexError):
-            getattr(module, "scatter_add")(x, dim, index, src, **extra)
+            torch.scatter_add(x.cpu(), dim, index.cpu(), src.cpu())
+    else:
+        with pytest.raises(IndexError):
+            torch.scatter_add(x, dim, index, src)
+    with pytest.raises(IndexError):
+        flag_gems.scatter_add(x, dim, index, src)
 
 
 @pytest.mark.scatter_add
