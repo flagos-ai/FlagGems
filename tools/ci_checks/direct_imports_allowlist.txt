@@ -8,7 +8,6 @@ benchmark/deprecated/test_fused_marlin_moe_w8a16_int8.py::QUANT_TYPE_UINT8B128
 benchmark/deprecated/test_moe_align_block_size_triton.py::moe_align_block_size_singleton
 benchmark/deprecated/test_moe_align_block_size_triton.py::moe_align_block_size_small_grouped
 benchmark/test_avg_pool3d_backward.py::pool3d_output_size
-benchmark/test_digamma_backward.py::DigammaFunction
 benchmark/test_foreach_ops.py::registered_wrappers
 benchmark/test_foreach_unary.py::UNARY_OPS
 benchmark/test_quantized_max_pool2d.py::_parse_pool_params
@@ -23,7 +22,6 @@ tests/deprecated/test_moe_align_block_size.py::moe_align_block_size_singleton
 tests/deprecated/test_moe_align_block_size.py::moe_align_block_size_small_grouped
 tests/deprecated/test_top_k_per_row_prefill.py::_use_radix_final_for_prefill
 tests/test_copy.py::_can_use_triton
-tests/test_digamma_backward.py::DigammaFunction
 tests/test_flash_attention.py::flash_api
 tests/test_flash_attention.py::flash_fwd_splitkv_combine_kernel
 tests/test_foreach_ops.py::BINARY_OPS

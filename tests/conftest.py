@@ -536,10 +536,11 @@ def _skip_unmeasurable_launch_count_tests(items):
             "test_abs_backward_fused_kernel_count"
         ):
             # This launch-count case is NVIDIA-only (its own skipif marker).
-            # Do not run the profiler capability probe on other backends
-            # during collection; the marker already skips the case there.
+            # On Kunlunxin the marker already skips the case; avoid running the
+            # profiler capability probe during collection there because it
+            # launches native kernels under torch.profiler on XPU.
             if (
-                flag_gems.vendor_name == "nvidia"
+                flag_gems.vendor_name != "kunlunxin"
                 and not _profiler_reports_kernel_time()
             ):
                 item.add_marker(
