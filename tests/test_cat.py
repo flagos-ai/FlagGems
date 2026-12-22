@@ -370,6 +370,7 @@ def test_cat_meta_tensor(requires_grad):
     "shapes,dim,dtype",
     [
         ([(131, 2, 8)] * 3, -1, torch.int64),
+        ([(257, 1), (257, 8), (257, 16)], -1, torch.float16),
         ([(2, 1), (2, 5)], 1, torch.int64),
         ([(4, 3), (4, 6)], 1, torch.int32),
         ([(1,), (1,)], 0, torch.int64),

@@ -201,6 +201,9 @@ def test_gather_ascend_trace_tile_tail(rows, width, k, dtype):
     src = torch.randint(-127, 127, (rows + 1, width), device=flag_gems.device)
     if dtype == torch.int64:
         src = src * (2**35 + 1)
+    elif dtype == torch.int32:
+        # Include values that would lose low bits in a numeric fp32 cast.
+        src = src * (2**24 + 1)
     src = src.to(dtype)
     idx = torch.randint(0, width, (rows, k), device=src.device)
     expected = torch.gather(src, -1, idx)

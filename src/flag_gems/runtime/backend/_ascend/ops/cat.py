@@ -242,7 +242,13 @@ def _cat_fill_triton(out, A, dim):
                 elif rows < tile:
                     tile = 1 << (rows - 1).bit_length()
                 count = (rows + tile - 1) // tile
-                if count <= _ASCEND_MAX_CORE_DIM:
+                # BiShengIR can fail to lower multi-row insert_slice when a
+                # slice is shorter than a DMA block or ends inside one.
+                # Single-row programs use direct stores without insert_slice.
+                aligned = tile == 1 or all(
+                    (t.size(dim) * inner_size * element_size) % 32 == 0 for t in A
+                )
+                if aligned and count <= _ASCEND_MAX_CORE_DIM:
                     w0, w1 = a.size(dim) * inner_size, b.size(dim) * inner_size
                     buffers = (a, b, c, out)
                     # Pack int64 rows as pairs of 32-bit words to use vector

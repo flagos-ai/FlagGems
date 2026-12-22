@@ -192,8 +192,10 @@ def gather(inp, dim, index, out=None, sparse_grad=False):
         width = inp.size(1)
         pair = inp.dtype == torch.int64
         tile = max(1, (512 if pair else 2048) >> (max(width, k) - 1).bit_length())
-        x = inp.view(torch.int32) if pair else inp
-        y = out.view(torch.int32) if pair else out
+        # Ascend 3.5 gather rejects int32. Reinterpret integer buffers as
+        # float32 words on both sides, preserving every bit, including NaNs.
+        x = inp.view(torch.float32) if inp.dtype != torch.float32 else inp
+        y = out.view(torch.float32) if out.dtype != torch.float32 else out
         launch(
             _gather_rows_kernel,
             min((rows + tile - 1) // tile, 65535),
