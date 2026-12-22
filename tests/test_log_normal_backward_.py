@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import inspect
+
 import pytest
 import torch
 
@@ -19,14 +21,21 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
-# Vendor backends can replace ``flag_gems.log_normal`` with a forward-only
-# kernel, which replaces the generic implementation that carries the autograd
-# bridge.  Those backends keep the native ATen autograd, so the backward cases
-# below do not apply to them.
-_BACKWARD_BRIDGE = "runtime.backend" not in flag_gems.log_normal.__module__
+# A backend may replace ``flag_gems.log_normal`` with its own kernel.  The
+# backward cases below need that implementation to carry an autograd bridge,
+# i.e. to wrap the forward in a ``torch.autograd.Function``; a forward-only
+# override returns a tensor with no ``grad_fn`` and the cases cannot apply.
+# Look for the bridge in whichever module the exported function comes from, so
+# both the generic and a bridged vendor override run, and only a forward-only
+# override skips.
+_LOG_NORMAL_MODULE = inspect.getmodule(flag_gems.log_normal)
+_BACKWARD_BRIDGE = _LOG_NORMAL_MODULE is not None and any(
+    isinstance(value, type) and issubclass(value, torch.autograd.Function)
+    for value in vars(_LOG_NORMAL_MODULE).values()
+)
 _needs_bridge = pytest.mark.skipif(
     not _BACKWARD_BRIDGE,
-    reason="this backend's log_normal has no generic autograd bridge (#11828)",
+    reason="this backend's log_normal has no autograd bridge",
 )
 
 
