@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 from triton.runtime import driver
 
+from flag_gems.ops.acosh import AcoshInplaceFunction, _check_acosh_inplace
 from flag_gems.utils.shape_utils import MemOverlap, has_internal_overlapping
 
 from .acosh import acosh_value
@@ -67,16 +68,16 @@ def _num_vectorcore():
 def acosh_(A):
     # ATen rejects in-place acosh on integer/bool inputs; mirror that check.
     logger.debug("GEMS_ASCEND ACOSH_")
-    if not A.dtype.is_floating_point:
-        raise RuntimeError(
-            "result type Float can't be cast to the desired output type " f"{A.dtype}"
-        )
+    _check_acosh_inplace(A)
     numel = A.numel()
-    if numel == 0:
-        return A
     contiguous = A.is_contiguous()
     if not contiguous and has_internal_overlapping(A) == MemOverlap.Yes:
         raise RuntimeError("acosh_: multiple elements share a memory location")
+    if torch.is_grad_enabled() and A.requires_grad:
+        return AcoshInplaceFunction.apply(A)
+    if numel == 0:
+        torch.autograd.graph.increment_version(A)
+        return A
     # Adaptive tile: small tensors use a small tile to avoid over-allocating
     # registers/UB and mask overhead for a single-tile launch; large tensors
     # use a wide tile so the compiler can double-buffer MTE2/VEC/MTE3.
@@ -98,4 +99,5 @@ def acosh_(A):
         SHAPE=tuple(A.shape) if not contiguous else (),
         STRIDES=A.stride() if not contiguous else (),
     )
+    torch.autograd.graph.increment_version(A)
     return A

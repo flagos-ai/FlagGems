@@ -58,6 +58,10 @@ def silu_backward_kernel(
 
 def silu_backward(grad_output, self):
     logger.debug("GEMS_ASCEND SILU_BACKWARD")
+    import importlib
+
+    generic = importlib.import_module("flag_gems.ops.silu")
+    return generic.silu_backward(grad_output, self)
     out = torch.empty_like(self)
     n_elements = self.numel()
     if n_elements == 0:
