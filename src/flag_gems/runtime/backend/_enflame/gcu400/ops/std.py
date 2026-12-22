@@ -25,6 +25,8 @@ from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as ext
 from flag_gems.utils.shape_utils import can_use_int32_index
 
+from .std_mean import std_mean_correction
+
 logger = logging.getLogger(__name__)
 
 # Failed compiles are not cached, so re-attempting the launch recompiles
@@ -560,6 +562,10 @@ def _std_dim_kernel_non_inner(
 
 def std(x, dim=None, *, correction=None, keepdim=False):
     logger.debug("GEMS_ENFLAME STD")
+    if x.ndim == 0 and dim is not None:
+        # Scalars accept explicit axes 0 and -1, but have no physical axis.
+        return std_mean_correction(x, dim, correction=correction, keepdim=keepdim)[0]
+
     effective_correction = 1.0 if correction is None else float(correction)
     original_shape = x.shape
     input_ndim = x.ndim
