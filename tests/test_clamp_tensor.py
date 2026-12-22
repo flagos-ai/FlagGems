@@ -128,7 +128,7 @@ def test_clamp_tensor_(shape, isnone, dtype):
         flag_gems.vendor_name == "mthreads"
         and not utils.TO_CPU
         and dtype == torch.float16
-        and shape == (1,)
+        and shape in ((), (1,))
         and isnone is None
     ):
         # Both calls mutate their inputs. Preserve the one pre-mutation value
