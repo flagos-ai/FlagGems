@@ -34,7 +34,9 @@ All working buffers are padded to tile multiples and accessed without masks
 (``TritonXPU`` mis-lowers masked loads/stores whose addresses leave the
 allocation); the padding is zero, which leaves the QR factorisation unchanged.
 Tall-skinny shapes with more than 8192 rows use a two-level TSQR built from the
-same primitives.
+same primitives.  The TSQR path supports ``reduced`` and ``r`` modes for
+``n <= 1024``; ``complete`` mode or ``n > 1024`` with ``m > 8192`` raises
+``NotImplementedError`` (the generic kernels cannot lower on this backend).
 """
 
 import logging
@@ -532,21 +534,6 @@ def _q_apply_existing_kernel(
 
 
 @libentry()
-@triton.jit(do_not_specialize=["i", "B", "sWb", "sZb"])
-def _lr_dot_kernel(W, Zbuf, i, B, sWb, sZb, MP: tl.constexpr):
-    pb = tl.program_id(0)
-    a = tl.program_id(1)
-    rows = tl.arange(0, MP)
-    wa = tl.load(W + pb * sWb + a * MP + rows)
-    zwa = wa * 0.0
-    va = tl.where(rows == a, zwa + 1.0, tl.where(rows > a, wa, zwa))
-    wi = tl.load(W + pb * sWb + i * MP + rows)
-    zwi = wi * 0.0
-    vi = tl.where(rows == i, zwi + 1.0, tl.where(rows > i, wi, zwi))
-    tl.store(Zbuf + pb * sZb + a, tl.sum(va * vi))
-
-
-@libentry()
 @triton.jit(do_not_specialize=["i", "k", "B", "sWb", "sTb", "sZb"])
 def _lr_combine_kernel(
     W,
@@ -803,15 +790,6 @@ def _lr_q_1d_kernel(
     tl.store(ob + (r0 + 1) * m + cols, x1)
     tl.store(ob + (r0 + 2) * m + cols, x2)
     tl.store(ob + (r0 + 3) * m + cols, x3)
-
-
-@triton.jit
-def _dummy():
-    pass
-
-
-def _next_pow2(x):
-    return 1 << (max(1, int(x)) - 1).bit_length()
 
 
 def _pad_to(n, mult):
@@ -1124,13 +1102,22 @@ def _validate_out(out, dtype, batch_shape, m, n, mode):
 
 
 def _tsqr(A, sAb, sAm, sAn, B, m, n, mode, dtype, device):
+    """Two-level TSQR path for m > 8192.
+
+    Only ``reduced`` and ``r`` modes with n <= 1024 are supported: complete
+    mode would materialise an m x m Q (over 1 GiB at m=16384), and wider
+    inputs exceed the tree-R block used by the second-level factorisation.
+    The generic ``flag_gems.ops.linalg_qr`` kernels do not lower on kunlunxin,
+    so these cases raise ``NotImplementedError`` instead of falling back.
+    """
     if mode == "complete":
         raise NotImplementedError(
             "linalg_qr: complete mode above 8192 rows is not supported on this backend"
         )
     if n > _TSQR_RB:
         raise NotImplementedError(
-            "linalg_qr: wide inputs above 8192 rows are not supported on this backend"
+            "linalg_qr: inputs with m > 8192 and n > 1024 are not supported "
+            "on this backend"
         )
     nb = (m + _TSQR_RB - 1) // _TSQR_RB
     mp = _p2(_TSQR_RB)
@@ -1188,7 +1175,7 @@ def _tsqr(A, sAb, sAm, sAn, B, m, n, mode, dtype, device):
     rrows = n
     R = _extract_r(Wtree, B, n, n, rrows, sWt, mp_t, dtype, device)
     if mode == "r":
-        return None, R
+        return A.new_empty(0), R
 
     # Q_tree reduced (B, qcols_pad_tree, mp_t) with qcols = n
     qcols = n
@@ -1306,6 +1293,11 @@ def _linalg_qr(A, mode="reduced", *, out=None):
 
     if m > 8192:
         Q, R = _tsqr(A, sAb, sAm, sAn, B, m, n, mode, orig_dtype, device)
+        if mode == "r":
+            if out is not None:
+                out[1].copy_(R.reshape(out[1].shape))
+                return out[0], out[1]
+            return Q, R.reshape(*batch_shape, k, n)
         if out is not None:
             out[0].copy_(Q.reshape(out[0].shape))
             out[1].copy_(R.reshape(out[1].shape))

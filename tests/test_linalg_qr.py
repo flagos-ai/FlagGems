@@ -464,3 +464,79 @@ def test_linalg_qr_dim_lt_2():
     inp = torch.randn(8, device=DEVICE)
     with pytest.raises(RuntimeError):
         flag_gems.linalg_qr(inp)
+
+
+_KUNLUNXIN_ONLY = pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="covers the kunlunxin-specific linalg_qr kernel paths",
+)
+
+
+@pytest.mark.linalg_qr
+@_KUNLUNXIN_ONLY
+@pytest.mark.parametrize(
+    "shape,mode",
+    [
+        ((16384, 64), "reduced"),  # TSQR Q assembly
+        ((16384, 64), "r"),  # TSQR R-only (Q must be empty, not None)
+        ((4096, 4), "complete"),  # low-rank complete Q = I - X V^T
+        ((2048, 64), "complete"),  # blocked complete-Q assembly
+    ],
+)
+def test_linalg_qr_kunlunxin_paths(shape, mode):
+    """Exercise the kunlunxin-specific TSQR / low-rank / complete paths."""
+    dtype = torch.float32
+    inp = torch.randn(shape, dtype=dtype, device=DEVICE)
+    ref_inp = utils.to_reference(inp)
+    ref_Q, ref_R = torch.linalg.qr(ref_inp, mode=mode)
+    res_Q, res_R = flag_gems.linalg_qr(inp, mode=mode)
+    assert res_Q.shape == ref_Q.shape
+    assert res_R.shape == ref_R.shape
+    assert res_Q.device.type == flag_gems.device
+    assert res_R.device.type == flag_gems.device
+    _assert_qr_valid(res_Q, res_R, ref_Q, ref_R, mode, dtype)
+
+
+@pytest.mark.linalg_qr_out
+@_KUNLUNXIN_ONLY
+@pytest.mark.parametrize("mode", ["reduced", "r"])
+def test_linalg_qr_out_kunlunxin_tsqr(mode):
+    """The out= variant must also handle the m > 8192 TSQR path."""
+    shape = (16384, 64)
+    dtype = torch.float32
+    inp = torch.randn(shape, dtype=dtype, device=DEVICE)
+    inp_before = inp.clone()
+    ref_inp = utils.to_reference(inp)
+    q_shape, r_shape = _qr_out_shapes(shape, mode)
+    ref_Q = ref_inp.new_empty(q_shape)
+    ref_R = ref_inp.new_empty(r_shape)
+    torch.linalg.qr(ref_inp, mode=mode, out=(ref_Q, ref_R))
+
+    out_Q = torch.full(q_shape, float("nan"), dtype=dtype, device=DEVICE)
+    out_R = torch.full(r_shape, float("nan"), dtype=dtype, device=DEVICE)
+    ret_Q, ret_R = flag_gems.linalg_qr_out(inp, mode=mode, Q=out_Q, R=out_R)
+
+    assert ret_Q.data_ptr() == out_Q.data_ptr()
+    assert ret_R.data_ptr() == out_R.data_ptr()
+    assert ret_Q.shape == ref_Q.shape
+    assert ret_R.shape == ref_R.shape
+    assert torch.equal(inp, inp_before)
+    assert not torch.isnan(ret_Q).any() and not torch.isnan(ret_R).any()
+    _assert_qr_valid(ret_Q, ret_R, ref_Q, ref_R, mode, dtype)
+
+
+@pytest.mark.linalg_qr
+@_KUNLUNXIN_ONLY
+def test_linalg_qr_tsqr_complete_not_supported():
+    inp = torch.randn((16384, 64), dtype=torch.float32, device=DEVICE)
+    with pytest.raises(NotImplementedError, match="complete mode above 8192 rows"):
+        flag_gems.linalg_qr(inp, mode="complete")
+
+
+@pytest.mark.linalg_qr
+@_KUNLUNXIN_ONLY
+@pytest.mark.parametrize("mode", ["reduced", "r"])
+def test_linalg_qr_tsqr_wide_not_supported(mode):
+    inp = torch.randn((16384, 1025), dtype=torch.float32, device=DEVICE)
+    with pytest.raises(NotImplementedError, match="m > 8192 and n > 1024"):
+        flag_gems.linalg_qr(inp, mode=mode)
