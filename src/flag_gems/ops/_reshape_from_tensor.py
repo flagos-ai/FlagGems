@@ -45,7 +45,6 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.shape_utils import computeStride
 
@@ -55,21 +54,6 @@ _BLOCK = 1024
 # registers (its size is small in the common transpose cases).
 _TILED_ROWS = 16
 _BLOCK_J = 128
-# The TritonXPU backend has no lowering for cross-lane layout changes: a
-# ``tt.trans`` (also ``tl.permute``/``tl.gather``/``tl.split``) of a tile aborts
-# in ConvertTritonToTritonXPU.  The register-tile transpose is therefore
-# skipped there and the flat rank-2 gather, which only moves whole lanes,
-# covers the same layouts.
-_NO_REGISTER_TRANSPOSE = runtime.device.vendor_name == "kunlunxin"
-# Without the register transpose the rank-2 layout is served either by the
-# 2-D destination gather (which keeps sectors whole but scatters the loads) or
-# by the flat gather; the crossover and tile sizes below are the measured
-# optimum on P800 (see the reshape_from_tensor benchmark).
-_KLX_2D_MIN_ELEMS = 1 << 18
-_KLX_2D_BLOCK_C = 1024
-_KLX_FLAT_SMALL_BLOCK = 512
-_KLX_FLAT_MID_BLOCK = 2048
-_KLX_FLAT_SMALL_MAX = 1 << 14
 logger = logging.getLogger(__name__)
 _MAX_RANK = 8
 
@@ -210,38 +194,6 @@ def _rft_flat2_plain_kernel(
         if NEG:
             tile = -tile
         tl.store(dst_ptr + offs_r[:, None] * cols + offs_c[None, :], tile, mask=mask)
-
-
-@triton.jit
-def _rft_flat2_klx_kernel(
-    src_ptr,
-    dst_ptr,
-    rows,
-    cols,
-    src_rstride,
-    src_cstride,
-    BLOCK_R: tl.constexpr,
-    BLOCK_C: tl.constexpr,
-    NEG: tl.constexpr,
-):
-    """Destination-oriented 2-D gather for a backend without register transpose.
-
-    Same copy plan as ``_rft_flat2_tiled_kernel``, but the tile is held in
-    destination order and no cross-lane move is needed.  The source load is
-    strided while the store is coalesced; because the tile spans every row of
-    the collapsed transpose, each touched sector is fully consumed.  Used on
-    TritonXPU, where any layout change (``tt.trans``, ``tl.gather``,
-    ``tl.split``) aborts in ConvertTritonToTritonXPU.
-    """
-    pid_c = tl.program_id(0)
-    offs_r = tl.arange(0, BLOCK_R).to(tl.int64)
-    offs_c = (pid_c * BLOCK_C + tl.arange(0, BLOCK_C)).to(tl.int64)
-    mask = (offs_r[:, None] < rows) & (offs_c[None, :] < cols)
-    acc = offs_r[:, None] * src_rstride + offs_c[None, :] * src_cstride
-    tile = tl.load(src_ptr + acc, mask=mask)
-    if NEG:
-        tile = -tile
-    tl.store(dst_ptr + offs_r[:, None] * cols + offs_c[None, :], tile, mask=mask)
 
 
 @triton.jit
@@ -514,13 +466,7 @@ def _launch_copy(phys, out, conj, neg):
         # shapes.  The contiguous source axis is held whole in registers (or
         # re-indexed per tile), so only small extents of that axis take these
         # paths.
-        if (
-            rank == 2
-            and ct[0] == 1
-            and cs[0] <= _TILED_ROWS
-            and kind != _K_COMPLEX
-            and not _NO_REGISTER_TRANSPOSE
-        ):
+        if rank == 2 and ct[0] == 1 and cs[0] <= _TILED_ROWS and kind != _K_COMPLEX:
             _rft_flat2_tiled_kernel[(triton.cdiv(cs[1], _BLOCK_J),)](
                 src,
                 dst,
@@ -530,48 +476,6 @@ def _launch_copy(phys, out, conj, neg):
                 ct[1],
                 BLOCK_C=_BLOCK_J,
                 BLOCK_R=_TILED_ROWS,
-                KIND=kind,
-                NEG=neg_f,
-                CONJ=conj_f,
-            )
-            return
-        if (
-            _NO_REGISTER_TRANSPOSE
-            and rank == 2
-            and ct[0] == 1
-            and cs[0] <= _TILED_ROWS
-            and kind != _K_COMPLEX
-        ):
-            # No register transpose on this backend: use the 2-D destination
-            # gather for large copies (keeps whole sectors despite the strided
-            # loads) and the flat gather with a shape-appropriate tile below.
-            if n >= _KLX_2D_MIN_ELEMS:
-                _rft_flat2_klx_kernel[(triton.cdiv(cs[1], _KLX_2D_BLOCK_C),)](
-                    src,
-                    dst,
-                    cs[0],
-                    cs[1],
-                    ct[0],
-                    ct[1],
-                    BLOCK_R=_TILED_ROWS,
-                    BLOCK_C=_KLX_2D_BLOCK_C,
-                    NEG=neg_f,
-                )
-                return
-            blk = (
-                _KLX_FLAT_SMALL_BLOCK
-                if n <= _KLX_FLAT_SMALL_MAX
-                else _KLX_FLAT_MID_BLOCK
-            )
-            _rft_flat2_kernel[(triton.cdiv(n, blk),)](
-                src,
-                dst,
-                n,
-                cs[0],
-                ct[0],
-                cs[1],
-                ct[1],
-                BLOCK=blk,
                 KIND=kind,
                 NEG=neg_f,
                 CONJ=conj_f,

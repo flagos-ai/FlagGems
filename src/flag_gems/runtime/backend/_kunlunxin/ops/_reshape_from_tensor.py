@@ -75,6 +75,19 @@ _TILE_BY_ELEMS = (
 
 _TRANS_LAUNCH_CACHE = {}
 
+# TritonXPU has no lowering for cross-lane layout changes, so the generic
+# register-tile transpose (which uses ``tl.trans``) cannot run here.  When the
+# SDNN DMA path is unavailable (lazy bits, unsupported dtypes, or no TLE), a
+# rank-2 destination-contiguous collapse falls back to the 2-D destination
+# gather for large copies (keeps sectors whole despite the strided loads) and
+# the flat gather with tuned tiles below it.  The crossover and tile sizes are
+# the measured optimum on P800 (see the reshape_from_tensor benchmark).
+_KLX_2D_MIN_ELEMS = 1 << 18
+_KLX_2D_BLOCK_C = 1024
+_KLX_FLAT_SMALL_BLOCK = 512
+_KLX_FLAT_MID_BLOCK = 2048
+_KLX_FLAT_SMALL_MAX = 1 << 14
+
 
 @triton.jit(do_not_specialize=["src_ptr", "dst_ptr", "rows", "cols", "s_col", "t_row"])
 def _rft_tle_trans_kernel(
@@ -174,6 +187,86 @@ def _tle_trans_launch(src, dst, rows, cols, s_col, t_row):
     return True
 
 
+@triton.jit
+def _rft_flat2_klx_kernel(
+    src_ptr,
+    dst_ptr,
+    rows,
+    cols,
+    src_rstride,
+    src_cstride,
+    BLOCK_R: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    NEG: tl.constexpr,
+):
+    """Destination-oriented 2-D gather for a rank-2 transposed collapse.
+
+    Same copy plan as the generic register-tile kernel, but the tile is held
+    in destination order and no cross-lane move is needed.  The source load is
+    strided while the store is coalesced; because the tile spans every row of
+    the collapsed transpose, each touched sector is fully consumed.  Used when
+    the SDNN DMA transpose cannot run, since TritonXPU aborts on any layout
+    change (``tt.trans``, ``tl.gather``, ``tl.split``).
+    """
+    pid_c = tl.program_id(0)
+    offs_r = tl.arange(0, BLOCK_R).to(tl.int64)
+    offs_c = (pid_c * BLOCK_C + tl.arange(0, BLOCK_C)).to(tl.int64)
+    mask = (offs_r[:, None] < rows) & (offs_c[None, :] < cols)
+    acc = offs_r[:, None] * src_rstride + offs_c[None, :] * src_cstride
+    tile = tl.load(src_ptr + acc, mask=mask)
+    if NEG:
+        tile = -tile
+    tl.store(dst_ptr + offs_r[:, None] * cols + offs_c[None, :], tile, mask=mask)
+
+
+def _klx_flat2_fallback(phys, out, conj, neg):
+    """Serve the rank-2 transpose plan without a register transpose.
+
+    Returns False when the layout/dtype is outside this path so the generic
+    copy kernels handle it.
+    """
+    n = phys.numel()
+    if n == 0:
+        return False
+    cs, ct = _generic._collapse(phys.shape, phys.stride())
+    if len(cs) != 2 or ct[0] != 1:
+        return False
+    if cs[0] > _generic._TILED_ROWS:
+        return False
+    kind = _generic._kind_of(phys.dtype)
+    if kind == _generic._K_COMPLEX:
+        return False
+    neg_f, conj_f = bool(neg), bool(conj)
+    if n >= _KLX_2D_MIN_ELEMS:
+        _rft_flat2_klx_kernel[(triton.cdiv(cs[1], _KLX_2D_BLOCK_C),)](
+            phys,
+            out,
+            cs[0],
+            cs[1],
+            ct[0],
+            ct[1],
+            BLOCK_R=_generic._TILED_ROWS,
+            BLOCK_C=_KLX_2D_BLOCK_C,
+            NEG=neg_f,
+        )
+        return True
+    blk = _KLX_FLAT_SMALL_BLOCK if n <= _KLX_FLAT_SMALL_MAX else _KLX_FLAT_MID_BLOCK
+    _generic._rft_flat2_kernel[(triton.cdiv(n, blk),)](
+        phys,
+        out,
+        n,
+        cs[0],
+        ct[0],
+        cs[1],
+        ct[1],
+        BLOCK=blk,
+        KIND=kind,
+        NEG=neg_f,
+        CONJ=conj_f,
+    )
+    return True
+
+
 def _klx_tle_transpose(phys, out, conj, neg):
     """Serve a transposed rank-2 materialisation through the SDNN transpose."""
     if not _HAS_TLE_DSA or conj or neg or not tle_dma_available():
@@ -205,6 +298,8 @@ def _klx_tle_transpose(phys, out, conj, neg):
 def _launch_copy(phys, out, conj, neg):
     with torch_device_fn.device(phys.device):
         if _klx_tle_transpose(phys, out, conj, neg):
+            return
+        if _klx_flat2_fallback(phys, out, conj, neg):
             return
         _generic._launch_copy(phys, out, conj, neg)
 
