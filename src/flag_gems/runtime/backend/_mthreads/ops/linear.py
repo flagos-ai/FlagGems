@@ -52,7 +52,9 @@ try:
 except ImportError:  # pragma: no cover - depends on the installed Triton build
     tle = None
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger(
+    f"flag_gems.runtime.backend._mthreads.ops.{__name__.split('.')[-1]}"
+)
 
 
 @triton.jit
