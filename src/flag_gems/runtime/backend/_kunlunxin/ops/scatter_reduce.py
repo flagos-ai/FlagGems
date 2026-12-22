@@ -884,7 +884,16 @@ def _tle_scatter_reduce_kernel(
     for c in tl.static_range(0, K, CK):
         tle.gpu.copy(idx_desc, ibuf, [XR, CK], [row0, c])
         tle.gpu.copy(src_desc, sbuf, [XR, CK], [row0, c])
-        ii = tl.load(tle.gpu.local_ptr(ibuf, (rids, lcols))).to(tl.int32)
+        ii64 = tl.load(tle.gpu.local_ptr(ibuf, (rids, lcols)))
+        # Validate the original int64 index before narrowing or using it as an
+        # accumulator address: negative values, values >= K, or values that wrap
+        # when narrowed must not reach memory. Invalid lanes are clamped to
+        # column 0 (in-bounds); the host raises from the validator flags.
+        zero64 = tl.full((), 0, tl.int64)
+        limit64 = tl.full((), K, tl.int64)
+        oob = (ii64 < zero64) | (ii64 >= limit64)
+        ii = ii64.to(tl.int32)
+        ii = tl.where(oob, 0, ii)
         vv = tl.load(tle.gpu.local_ptr(sbuf, (rids, lcols))).to(tl.float32)
         # ii is an absolute destination column in [0, K); the chunk offset
         # applies only to the source position just copied.
@@ -983,6 +992,17 @@ def _tle_scatter_reduce_kernel(
         tle.gpu.copy(bbuf, out_desc, [XR, CK], [row0, c])
 
 
+@triton.jit
+def _scatter_reduce_validate_kernel(index, bad_flags, K, N, BLOCK: tl.constexpr):
+    """Count out-of-range int64 indices per program before the TLE fast path."""
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < N
+    idx = tl.load(index + offs, mask=mask, other=0)
+    oob = mask & ((idx < 0) | (idx >= K))
+    tl.store(bad_flags + pid, tl.sum(oob.to(tl.int32), axis=0))
+
+
 _TLE_FAST_DTYPES = {
     torch.float16: tl.float16,
     torch.float32: tl.float32,
@@ -1029,7 +1049,14 @@ def _tle_scatter_reduce_fast(inp, dim, index, src, out, reduce, include_self):
     need_count = rid != 1 and (
         reduce == "mean" or (not include_self and reduce in ("sum", "amax", "amin"))
     )
+    n_index = index.numel()
+    vblock = 1024
+    vgrid = triton.cdiv(n_index, vblock)
+    bad_flags = torch.empty((vgrid,), dtype=torch.int32, device=inp.device)
     with torch_device_fn.device(inp.device):
+        _scatter_reduce_validate_kernel[(vgrid,)](
+            index, bad_flags, K, n_index, BLOCK=vblock
+        )
         _tle_scatter_reduce_kernel[(R // XR,)](
             inp_desc,
             idx_desc,
@@ -1042,6 +1069,11 @@ def _tle_scatter_reduce_fast(inp, dim, index, src, out, reduce, include_self):
             INCLUDE_SELF=include_self,
             NEED_COUNT=need_count,
             IN_DT=_TLE_FAST_DTYPES[inp.dtype],
+        )
+    if any(bad_flags.tolist()):
+        raise RuntimeError(
+            f"index is out of bounds for dimension 1 with size {K} "
+            f"in scatter_reduce (reduce={reduce})"
         )
     return True
 

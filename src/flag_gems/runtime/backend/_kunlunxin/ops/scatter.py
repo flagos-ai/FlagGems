@@ -634,10 +634,15 @@ def _reduce_needs_fp32_workspace(inp, reduce):
 
 
 def _scatter_reduce_workspace(inp, dim, index, src, reduce, inplace):
-    out = inp.to(torch.float32)
+    # Cast through FlagGems' Triton cast/copy ops instead of torch's native
+    # casts so the FP32 workspace and the round back stay on the Gems path.
+    from .copy import copy_ as _copy_into
+    from .to import to_copy as _to_copy
+
+    out = _to_copy(inp, dtype=torch.float32, device=inp.device)
     if has_internal_overlapping(out) == MemOverlap.Yes:
         out = out.contiguous()
-    src_work = src.to(torch.float32)
+    src_work = _to_copy(src, dtype=torch.float32, device=src.device)
 
     src_strided = src_work.as_strided(index.shape, src_work.stride())
     inp_restrided = restride_dim(out, dim, index.shape)
@@ -659,10 +664,11 @@ def _scatter_reduce_workspace(inp, dim, index, src, reduce, inplace):
         int32_offset=use_int32_offset,
     )
 
+    casted = _to_copy(out, dtype=inp.dtype, device=inp.device)
     if inplace:
-        inp.copy_(out.to(inp.dtype))
+        _copy_into(inp, casted)
         return inp
-    return out.to(inp.dtype)
+    return casted
 
 
 def scatter(inp, dim, index, src, reduce=None):
