@@ -22,6 +22,7 @@ from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.codegen_config_utils import get_codegen_config
 
 logger = logging.getLogger(__name__)
 
@@ -36,30 +37,26 @@ def var_welford_kernel(
     correction,
     BLOCK_N: tl.constexpr,
 ):
-    # One row per program to avoid autotune correctness issues on some backends.
-    pid = ext.program_id(0)
-    X = X + pid * N
-    Var = Var + pid
+    # The backend grid limit can be smaller than the number of output rows.
+    for row in range(ext.program_id(0), M, ext.num_programs(0)):
+        row_x = X + row * N
+        _sum = tl.zeros([BLOCK_N], dtype=tl.float32)
+        for off in range(0, N, BLOCK_N):
+            cols = off + tl.arange(0, BLOCK_N)
+            mask = cols < N
+            x = tl.load(row_x + cols, mask, other=0.0).to(tl.float32)
+            _sum += x
+        mean = tl.sum(_sum) / N
 
-    # Two-pass approach using tl.sum to avoid tl.reduce correctss issues.
-    _sum = tl.zeros([BLOCK_N], dtype=tl.float32)
-    for off in range(0, N, BLOCK_N):
-        cols = off + tl.arange(0, BLOCK_N)
-        mask = cols < N
-        x = tl.load(X + cols, mask, other=0.0).to(tl.float32)
-        _sum += x
-    mean = tl.sum(_sum) / N
-
-    _acc = tl.zeros([BLOCK_N], dtype=tl.float32)
-    for off in range(0, N, BLOCK_N):
-        cols = off + tl.arange(0, BLOCK_N)
-        mask = cols < N
-        x = tl.load(X + cols, mask, other=0.0).to(tl.float32)
-        diff = tl.where(mask, x - mean, 0.0)
-        _acc += diff * diff
-    var = tl.sum(_acc) / (N - correction)
-    # Write var
-    tl.store(Var, var)
+        _acc = tl.zeros([BLOCK_N], dtype=tl.float32)
+        for off in range(0, N, BLOCK_N):
+            cols = off + tl.arange(0, BLOCK_N)
+            mask = cols < N
+            x = tl.load(row_x + cols, mask, other=0.0).to(tl.float32)
+            diff = tl.where(mask, x - mean, 0.0)
+            _acc += diff * diff
+        var = tl.sum(_acc) / (N - correction)
+        tl.store(Var + row, var)
 
 
 @libentry()
@@ -72,26 +69,19 @@ def var_kernel_1(
     N,
     BLOCK_N: tl.constexpr,
 ):
-    # Map the program id to the row of X it should compute.
-    pid = ext.program_id(0)
-    offset = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+    for block in range(ext.program_id(0), tl.cdiv(N, BLOCK_N), ext.num_programs(0)):
+        offset = block * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask = offset < N
+        x = tl.load(X + offset, mask, other=0.0).to(tl.float32)
 
-    X = X + offset
-    Acc = Acc + pid
-    Average = Average + pid
-    Count = Count + pid
-    mask = offset < N
+        count = tl.sum(mask.to(tl.float32))
+        average = tl.sum(x) / count
+        diff = tl.where(mask, x - average, 0.0)
+        acc = tl.sum(diff * diff)
 
-    x = tl.load(X, mask, other=0.0).to(tl.float32)
-
-    count = tl.sum(mask.to(tl.float32))
-    average = tl.sum(x) / count
-    diff = tl.where(mask, x - average, 0.0)
-    acc = tl.sum(diff * diff)
-
-    tl.store(Average, average)
-    tl.store(Acc, acc)
-    tl.store(Count, count)
+        tl.store(Average + block, average)
+        tl.store(Acc + block, acc)
+        tl.store(Count + block, count)
 
 
 @libentry()
@@ -198,6 +188,7 @@ def _var_forward(x, dim=None, *, correction=None, keepdim=False):
     if isinstance(dim, int):
         dim = [dim]
 
+    max_programs = get_codegen_config().max_grid_size[0]
     if dim is None or len(dim) == x.ndim:
         dim = list(range(x.ndim))
         shape = [1] * x.ndim
@@ -210,7 +201,8 @@ def _var_forward(x, dim=None, *, correction=None, keepdim=False):
         count = torch.empty([BLOCK_NUM], dtype=x.dtype, device=x.device)
 
         with torch_device_fn.device(x.device):
-            var_kernel_1[(BLOCK_NUM,)](x, acc, average, count, N, BLOCK_N=BLOCK_N)
+            grid = (min(BLOCK_NUM, max_programs),)
+            var_kernel_1[grid](x, acc, average, count, N, BLOCK_N=BLOCK_N)
             var_kernel_2[(1,)](acc, average, count, var, N, correction, BLOCK_NUM)
     else:
         shape = list(x.shape)
@@ -224,7 +216,7 @@ def _var_forward(x, dim=None, *, correction=None, keepdim=False):
         var = torch.empty(shape, dtype=x.dtype, device=x.device)
 
         BLOCK_N = 1024
-        grid = (M,)
+        grid = (min(M, max_programs),)
         with torch_device_fn.device(x.device):
             var_welford_kernel[grid](x, var, M, N, correction, BLOCK_N=BLOCK_N)
 
