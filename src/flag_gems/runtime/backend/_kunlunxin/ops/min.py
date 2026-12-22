@@ -444,8 +444,17 @@ def min_kernel_1(
             acc = inp_val.to(tl.float32)
         else:
             acc = inp_val
-        inp_val = tl.where(acc != acc, float("inf"), acc)
-    min_val = tl.min(inp_val)
+        is_nan = acc != acc
+        lane_valid = offset < M
+        has_value = tl.sum((lane_valid & (acc == acc)).to(tl.int32), axis=0) > 0
+        inp_val = tl.where(is_nan, float("inf"), acc)
+        min_val = tl.min(inp_val)
+        # An all-NaN slice has no finite/real minimum; report NaN (matching
+        # torch.min's all-NaN result) instead of the +inf padding identity, so
+        # the backward NaN split still finds the NaN entries.
+        min_val = tl.where(has_value, min_val, float("nan"))
+    else:
+        min_val = tl.min(inp_val)
     mid_ptr = mid + pid
     tl.store(mid_ptr, min_val)
 
@@ -795,25 +804,44 @@ def min_dim_triton_kernel(
     out_index,
     M,
     N: tl.constexpr,
-    BN: tl.constexpr,
+    STRIDE: tl.constexpr,
     BM: tl.constexpr,
     NEED_MASK: tl.constexpr,
+    IS_FP: tl.constexpr,
 ):
     pid = ext.program_id(0)
     rows = pid * BM + tl.arange(0, BM)
-    ncols = tl.arange(0, BN)
+    ncols = tl.arange(0, STRIDE)
     ncmask = ncols < N
     if NEED_MASK:
         rmask = rows < M
         m2d = rmask[:, None] & ncmask[None, :]
         x = tl.load(
-            inp + rows[:, None] * N + ncols[None, :], mask=m2d, other=float("inf")
+            inp + rows[:, None] * STRIDE + ncols[None, :],
+            mask=m2d,
+            other=float("inf"),
         )
     else:
-        x = tl.load(inp + rows[:, None] * N + ncols[None, :])
-    min_val = tl.min(x, axis=1)
+        # Padded rows/columns exist in the buffer with the reduction identity;
+        # ncmask excludes the padded columns from the argmin below.
+        x = tl.load(inp + rows[:, None] * STRIDE + ncols[None, :])
+    if IS_FP:
+        if x.dtype == tl.float16 or x.dtype == tl.bfloat16:
+            acc = x.to(tl.float32)
+        else:
+            acc = x
+        is_nan = acc != acc
+        has_value = tl.sum((ncmask[None, :] & (acc == acc)).to(tl.int32), axis=1) > 0
+        x = tl.where(is_nan, float("inf"), acc)
+        min_val = tl.min(x, axis=1)
+        min_val = tl.where(has_value, min_val, float("nan"))
+    else:
+        min_val = tl.min(x, axis=1)
     eq = (x == min_val[:, None]) & ncmask[None, :]
     min_idx = tl.min(tl.where(eq, ncols[None, :], N), axis=1)
+    # Keep the argmin in the logical dimension even when no logical element
+    # matched (e.g. an all-NaN row); the fallback is the first logical index.
+    min_idx = tl.where(min_idx < N, min_idx, 0)
     if NEED_MASK:
         tl.store(out_value + rows, min_val, mask=rmask)
         tl.store(out_index + rows, min_idx.to(tl.int64), mask=rmask)
@@ -871,16 +899,14 @@ def _min_dim_padded(inp, dim, keepdim):
             out_value,
             out_index,
             rows_pad,
-            N=BN,
-            BN=BN,
+            N=N,
+            STRIDE=BN,
             BM=BM,
             NEED_MASK=False,
+            IS_FP=inp.dtype.is_floating_point,
         )
     values = out_value[:rows].view(xp.shape[:-1] + (1,))
-    # The reduction ran against the padded extent BN; a row whose minimum only
-    # matched a padding lane would return a column >= N, so clamp the argmin to
-    # the logical axis.
-    indices = out_index[:rows].clamp_(max=N - 1).view(xp.shape[:-1] + (1,))
+    indices = out_index[:rows].view(xp.shape[:-1] + (1,))
     inverse = [0] * ndim
     for pos, axis in enumerate(perm):
         inverse[axis] = pos
@@ -954,9 +980,10 @@ def _min_dim_impl(inp, dim=None, keepdim=False):
                 out_index,
                 M,
                 N=N,
-                BN=BN,
+                STRIDE=BN,
                 BM=BM,
                 NEED_MASK=False,
+                IS_FP=inp.dtype.is_floating_point,
             )
         return Min_out(values=out_value, indices=out_index)
 
