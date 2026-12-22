@@ -687,6 +687,9 @@ def prepare_index(inputs, p, slots):
     shape, dtype, device, n = (tuple(x.shape), x.dtype, x.device, x.numel())
     if not p.get("need_src", True):
         return None
+    if device.type == "npu" and n == 1 and inputs[1].numel() == 1:
+        # Use the singleton VJP instead of an indirect one-element gather.
+        return None
     if p["reduce"] == "sum":
         index, src = (p["index"], inputs[1])
         if src.shape != index.shape:
@@ -828,7 +831,7 @@ class ScalarScatterBackwardFunction(torch.autograd.Function):
         ctx.scalar_invalid_backward = (
             p["index"].ndim == 0 and inputs[1].ndim == 1 and inputs[1].requires_grad
         )
-        params = dict(p)
+        params = dict(p, need_src=inputs[1].requires_grad)
         params["index"] = scalar_to_vector(p["index"])
         if inputs[0].is_floating_point():
             raw = scalar_reduce_forward
@@ -850,7 +853,7 @@ class ScalarScatterBackwardFunction(torch.autograd.Function):
         return (
             *values[:2],
             *(
-                vector_to_scalar(t) if rank == 0 else t
+                vector_to_scalar(t) if rank == 0 and t is not None else t
                 for (t, rank) in zip(values[2:], ctx.scalar_ranks)
             ),
         )
