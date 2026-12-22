@@ -46,6 +46,7 @@ import triton
 import triton.language as tl
 
 import flag_gems
+from flag_gems.ops.nllloss import _validate_nll2d_targets
 from flag_gems.utils import libentry
 
 _common = importlib.import_module("flag_gems.ops.nll_loss2d")
@@ -197,8 +198,7 @@ def _nll_loss2d_reduce_gcu400_kernel(
 
     loss = tl.where(valid, -gathered * wgt, 0.0)
     tl.store(partial_loss_ptr + pid, tl.sum(loss))
-    if REDUCTION == 1:
-        tl.store(partial_weight_ptr + pid, tl.sum(tl.where(valid, wgt, 0.0)))
+    tl.store(partial_weight_ptr + pid, tl.sum(tl.where(valid, wgt, 0.0)))
 
 
 @libentry()
@@ -218,12 +218,12 @@ def _nll_loss2d_finalize_gcu400_kernel(
     offsets = tl.arange(0, BLOCK)
     mask = offsets < num_blocks
     loss = tl.sum(tl.load(partial_loss_ptr + offsets, mask=mask, other=0.0))
+    total_w = tl.sum(tl.load(partial_weight_ptr + offsets, mask=mask, other=0.0))
     if REDUCTION == 1:
-        total_w = tl.sum(tl.load(partial_weight_ptr + offsets, mask=mask, other=0.0))
         result = loss / total_w
-        tl.store(total_weight_ptr, total_w)
     else:
         result = loss
+    tl.store(total_weight_ptr, total_w.to(OUT_DTYPE))
     tl.store(out_ptr, result.to(OUT_DTYPE))
 
 
@@ -265,12 +265,13 @@ def _nll_loss2d_oneshot_gcu400_kernel(
 
     loss = tl.where(valid, -gathered * wgt, 0.0)
     total_loss = tl.sum(loss)
+    total_w = tl.sum(tl.where(valid, wgt, 0.0))
     if REDUCTION == 1:
-        total_w = tl.sum(tl.where(valid, wgt, 0.0))
-        tl.store(out_ptr, (total_loss / total_w).to(OUT_DTYPE))
-        tl.store(total_weight_ptr, total_w)
+        result = total_loss / total_w
     else:
-        tl.store(out_ptr, total_loss.to(OUT_DTYPE))
+        result = total_loss
+    tl.store(out_ptr, result.to(OUT_DTYPE))
+    tl.store(total_weight_ptr, total_w.to(OUT_DTYPE))
 
 
 @libentry()
@@ -353,7 +354,7 @@ def _forward_impl(self, target, weight, reduction_val, ignore_index_val):
         return out, _zero_scalar(out_dtype, self.device)
 
     out = torch.empty((), dtype=out_dtype, device=self.device)
-    total_weight = torch.empty((), dtype=torch.float32, device=self.device)
+    total_weight = torch.empty((), dtype=out_dtype, device=self.device)
 
     if total <= _ONESHOT_MAX_TOTAL:
         # Small output: the whole op collapses into a single launch.
@@ -375,8 +376,6 @@ def _forward_impl(self, target, weight, reduction_val, ignore_index_val):
             num_warps=4,
             num_stages=_STAGES_2D,
         )
-        if reduction_val != 1:
-            return out, _zero_scalar(out_dtype, self.device)
         return out, total_weight
 
     BLOCK, num_warps = _launch_config(total)
@@ -410,9 +409,41 @@ def _forward_impl(self, target, weight, reduction_val, ignore_index_val):
         OUT_DTYPE=tl_dtype,
         BLOCK=triton.next_power_of_2(num_blocks),
     )
-    if reduction_val != 1:
-        return out, _zero_scalar(out_dtype, self.device)
     return out, total_weight
+
+
+class NllLoss2dForwardFunctionGCU400(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, self, target, weight, reduction, ignore_index):
+        red = _as_int(reduction)
+        ign = _as_int(ignore_index)
+        _validate_nll2d_targets(self, target, weight, ign)
+        target_c = _contiguous_if_needed(target)
+        self_c = _contiguous_if_needed(self)
+        weight_c = _contiguous_if_needed(weight) if weight is not None else None
+        output, total_weight = _forward_impl(self_c, target_c, weight_c, red, ign)
+        ctx.mark_non_differentiable(total_weight)
+        ctx.set_materialize_grads(False)
+        ctx.save_for_backward(self, target, total_weight, weight)
+        ctx.reduction = red
+        ctx.ignore_index = ign
+        return output, total_weight
+
+    @staticmethod
+    def backward(ctx, grad_output, grad_total_weight):
+        if grad_output is None:
+            return (None, None, None, None, None)
+        self, target, total_weight, weight = ctx.saved_tensors
+        grad_input = nll_loss2d_backward(
+            grad_output,
+            self,
+            target,
+            weight,
+            ctx.reduction,
+            ctx.ignore_index,
+            total_weight,
+        )
+        return grad_input, None, None, None, None
 
 
 def nll_loss2d_forward(self, target, weight=None, reduction=1, ignore_index=-100):
@@ -420,12 +451,8 @@ def nll_loss2d_forward(self, target, weight=None, reduction=1, ignore_index=-100
     if self.device.type != flag_gems.device or target.device.type != flag_gems.device:
         raise RuntimeError("nll_loss2d_forward: expected tensors on the GCU device")
     assert self.ndim == 4, "nll_loss2d_forward: expected 4D input (N, C, H, W)"
-    target = _contiguous_if_needed(target)
-    self = _contiguous_if_needed(self)
-    if weight is not None:
-        weight = _contiguous_if_needed(weight)
-    return _forward_impl(
-        self, target, weight, _as_int(reduction), _as_int(ignore_index)
+    return NllLoss2dForwardFunctionGCU400.apply(
+        self, target, weight, reduction, ignore_index
     )
 
 
@@ -449,7 +476,8 @@ def nll_loss2d_backward(
     # Non-contiguous layouts would require host copies that lower to forbidden
     # aten::clone/zero_; use the shared stride-aware Triton implementation.
     if (
-        not self.is_contiguous()
+        (reduction_val == 1 and total_weight is None)
+        or not self.is_contiguous()
         or not grad_output.is_contiguous()
         or not target.is_contiguous()
         or (has_weight and not weight.is_contiguous())

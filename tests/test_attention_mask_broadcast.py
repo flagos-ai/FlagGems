@@ -70,7 +70,10 @@ def _inputs(dtype, mask_kind, strided):
 @pytest.mark.scaled_dot_product_attention
 @pytest.mark.scaled_dot_product_cudnn_attention
 @pytest.mark.cudnn_attention_forward
-@pytest.mark.skipif(flag_gems.device != "cuda", reason="cuDNN attention requires CUDA")
+@pytest.mark.skipif(
+    flag_gems.device != "cuda" and flag_gems.vendor_name != "enflame",
+    reason="cuDNN attention requires CUDA",
+)
 @pytest.mark.parametrize("api", ["sdpa", "scaled_cudnn", "cudnn"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("strided", [False, True])
@@ -85,7 +88,10 @@ def test_attention_mask_broadcast(api, dtype, strided, mask_kind):
 @pytest.mark.scaled_dot_product_attention
 @pytest.mark.scaled_dot_product_cudnn_attention
 @pytest.mark.cudnn_attention_forward
-@pytest.mark.skipif(flag_gems.device != "cuda", reason="cuDNN attention requires CUDA")
+@pytest.mark.skipif(
+    flag_gems.device != "cuda" and flag_gems.vendor_name != "enflame",
+    reason="cuDNN attention requires CUDA",
+)
 @pytest.mark.parametrize("api", ["sdpa", "scaled_cudnn", "cudnn"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_attention_mask_broadcast_graph(api, dtype):

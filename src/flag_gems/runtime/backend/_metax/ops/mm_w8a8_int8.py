@@ -88,6 +88,53 @@ def _grouped_pids(pid, m, n, block_m, block_n, group_m):
 
 @libentry()
 @triton.jit
+def _mm_w8a8_c550_square_kernel(
+    A,
+    B,
+    SA,
+    SB,
+    C,
+    N: tl.constexpr,
+    BM: tl.constexpr,
+    EXTRA: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+):
+    # 13 row groups x 8 column groups fill one wave on C550. The first
+    # 12 cover BM + EXTRA rows each, leaving exactly BM rows for the last.
+    tl.static_assert(N == 13 * BM + 12 * EXTRA and N == 8 * BN and N % BK == 0)
+    pid = tl.program_id(0)
+    col = (pid // 13) * BN + tl.arange(0, BN)
+    start = (pid % 13) * (BM + EXTRA)
+    row = start + tl.arange(0, BM)
+    tail = start + BM + tl.arange(0, EXTRA)
+    kk = tl.arange(0, BK)
+    # Compute B.T @ A.T so both dots reuse a single weight tile. Wrap the
+    # unused final input strip to keep loads valid without masking the K loop.
+    w = B + col[:, None] * N + kk[None, :]
+    x = A + row[None, :] * N + kk[:, None]
+    xt = A + (tail % N)[None, :] * N + kk[:, None]
+    acc = tl.full((BN, BM), 0, tl.int32)
+    extra = tl.full((BN, EXTRA), 0, tl.int32)
+    for _ in range(N // BK):
+        weight = tl.load(w)
+        extra = tl.dot(weight, tl.load(xt), extra, out_dtype=tl.int32)
+        acc = tl.dot(weight, tl.load(x), acc, out_dtype=tl.int32)
+        w += BK
+        x += BK
+        xt += BK
+    sw = tl.load(SB + col)
+    sx = tl.load(SA + row)
+    result = acc.to(tl.float32) * sx[None, :] * sw[:, None]
+    tl.store(C + row[None, :] * N + col[:, None], result)
+    if start + BM < N:
+        st = tl.load(SA + tail)
+        strip = extra.to(tl.float32) * st[None, :] * sw[:, None]
+        tl.store(C + tail[None, :] * N + col[:, None], strip)
+
+
+@libentry()
+@triton.jit
 def _mm_w8a8_kernel(
     A,
     B,
@@ -117,6 +164,7 @@ def _mm_w8a8_kernel(
     TRANSPOSED_OUT: tl.constexpr = False,
     SMALL_MMA_K16: tl.constexpr = False,
     MACHINE_UNROLL: tl.constexpr = 0,
+    SPLIT_N_FROM: tl.constexpr = 0,
 ):
     # LibEntry keys constexpr arguments, but not compiler options. Keep the
     # selected layout in that key so aligned and fallback calls cannot alias.
@@ -147,6 +195,32 @@ def _mm_w8a8_kernel(
     elif SPLIT_ORDER:
         split_id = pid % SPLIT_K
         pid = pid // SPLIT_K
+    if SPLIT_N_FROM:
+        # Pair CTAs for the underfilled last wave. Each computes a distinct
+        # half of the columns with a full K reduction and no extra workspace.
+        tl.static_assert(M % BM == 0 and N % BN == 0 and K % BK == 0)
+        tl.static_assert(SPLIT_K == 1 and not USE_TLE and not PACKED_B)
+        tl.static_assert(M == N and N == K and K == 4096)
+        tl.static_assert(BM == 256 and BN == 256 and BK == 64)
+        if pid >= SPLIT_N_FROM:
+            tail = pid - SPLIT_N_FROM
+            tile = SPLIT_N_FROM + tail // 2
+            i, j = _grouped_pids(tile, M, N, BM, BN, GROUP_M)
+            rows = i * BM + tl.arange(0, BM)
+            cols = j * BN + (tail % 2) * (BN // 2) + tl.arange(0, BN // 2)
+            kk = tl.arange(0, BK)
+            x = A + rows[:, None] * K + kk[None, :]
+            w = B + cols[None, :] * K + kk[:, None]
+            partial = tl.full((BM, BN // 2), 0, tl.int32)
+            for _ in range(K // BK):
+                partial = tl.dot(tl.load(x), tl.load(w), partial, out_dtype=tl.int32)
+                x += BK
+                w += BK
+            sx = tl.load(SA + rows)
+            sw = tl.load(SB + cols)
+            result = partial.to(tl.float32) * sx[:, None] * sw[None, :]
+            tl.store(C + rows[:, None] * N + cols[None, :], result)
+            return
     pm, pn = _grouped_pids(pid, M, N, BM, BN, GROUP_M)
     rm = pm * BM + tl.arange(0, BM)
     rn = pn * BN + tl.arange(0, BN)
@@ -916,7 +990,47 @@ def _launch(a_q, a_scale, b_q, b_scale, out, m, n, k):
     # small-row, power-of-two weight matrix on C550. Other shapes retain the
     # original grid because the same order can regress them.
     split_order = m == 8 and n == 4096 and k == 4096
+    split_n_from = 0
+    if (
+        m == n == k
+        and m in (384, 1024, 2048, 4096)
+        and out.dtype == torch.bfloat16
+        and splits == 1
+        and not use_tle
+        and not _STREAM_SHARED_MMA_AVAILABLE
+        and a_q.data_ptr() % 16 == 0
+        and b_q.data_ptr() % 16 == 0
+        and "C550" in torch.cuda.get_device_properties(a_q.device).name
+    ):
+        if m == 384:
+            bm, bn, bk, warps = 16, 32, 128, 2
+        elif m in (1024, 2048):
+            # 80x128 and 160x256 tiles, using two power-of-two dots per step.
+            with torch_device_fn.device(a_q.device):
+                _mm_w8a8_c550_square_kernel[(13 * 8,)](
+                    a_q,
+                    b_q,
+                    a_scale,
+                    b_scale,
+                    out,
+                    n,
+                    n // 16,
+                    n // 64,
+                    n // 8,
+                    128 if n == 1024 else 64,
+                    num_warps=8,
+                    num_stages=2,
+                    pipeline="basic",
+                    enable_fp_fusion=False,
+                )
+            return out
+        else:
+            # 256 logical tiles on 104 SMs. Split only the last 48 into
+            # 96 half-width tiles, keeping a single launch and full K.
+            split_n_from = 2 * 104
     blocks = triton.cdiv(m, bm) * triton.cdiv(n, bn)
+    if split_n_from:
+        blocks += blocks - split_n_from
     split_group = 16 if (m, n, k) == (3, 4096, 4096) else 0
     mask_m = split_order or bool(split_group)
     if (
@@ -969,6 +1083,7 @@ def _launch(a_q, a_scale, b_q, b_scale, out, m, n, k):
             SINGLE_SHARED=stream is not None,
             SMALL_MMA_K16=small_mma_k16,
             MACHINE_UNROLL=machine_unroll,
+            SPLIT_N_FROM=split_n_from,
             SPLIT_STORE=stream is not None and splits > 1,
             num_warps=warps,
             num_stages=stages,
