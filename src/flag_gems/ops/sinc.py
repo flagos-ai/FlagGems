@@ -94,11 +94,11 @@ _ASCEND = tl.constexpr(device.vendor_name == "ascend")
 
 @triton.jit
 def _sinc_pi(D: tl.constexpr, T: tl.constexpr):
-    pi = tl.full((), 3.141592653589793, T)
-    # CANN casts scalar operands to the tensor dtype before multiplying.
-    if _ASCEND:
-        return pi.to(D).to(T)
-    return pi
+    # Both binary16 and bfloat16 round pi to 3.140625. Materialize the
+    # rounded constant directly so constant folding cannot remove the cast.
+    if _ASCEND and (D == tl.float16 or D == tl.bfloat16):
+        return tl.full((), 3.140625, T)
+    return tl.full((), 3.141592653589793, T)
 
 
 @triton.jit
