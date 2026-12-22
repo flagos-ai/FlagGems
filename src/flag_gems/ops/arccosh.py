@@ -74,6 +74,11 @@ def arccosh_stable_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
 
 
 def _launch(x, out, n_elements):
+    # Ascend rejects a launch with coreDim=0; a 0-size input must not reach
+    # the kernel launch at all (NVIDIA treats grid=(0,) as a no-op, Ascend
+    # raises Invalid_Argument(EE1003)).
+    if n_elements == 0:
+        return
     grid = (triton.cdiv(n_elements, BLOCK_SIZE),)
     kernel = arccosh_kernel if device.vendor_name == "nvidia" else arccosh_stable_kernel
     with torch_device_fn.device(x.device):
