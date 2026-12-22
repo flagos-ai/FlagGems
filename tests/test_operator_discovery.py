@@ -14,6 +14,7 @@
 
 """Regression coverage for operator-name based pytest test discovery."""
 
+import ast
 import sys
 from pathlib import Path
 
@@ -138,6 +139,62 @@ ALL_OP_IDS = _load_operator_ids()
 KEYWORD_MARKER_ALIASES = {
     "or": ("or_tensor", "or_scalar"),
 }
+
+# Marker-selected benchmarks are keyed by their latency record's op_name, and
+# tools/run_tests.py looks that key up by the operator id.  For these private
+# ATen entries the op_name must keep the leading underscore instead of dropping
+# it from the marker name.
+UNDERSCORE_BENCHMARK_OP_NAMES = {
+    "underscore_assert_async": "_assert_async",
+    "efficient_attention_forward": "_efficient_attention_forward",
+    "fft_c2r": "_fft_c2r",
+    "fft_r2c": "_fft_r2c",
+}
+
+
+def _benchmark_op_names_by_marker():
+    """Map benchmark marker names to op_name literals used by their tests."""
+    result = {marker: set() for marker in UNDERSCORE_BENCHMARK_OP_NAMES}
+    for folder in (ROOT / "benchmark", ROOT / "benchmark" / "deprecated"):
+        for filepath in folder.glob("test_*.py"):
+            try:
+                tree = ast.parse(filepath.read_text())
+            except (SyntaxError, UnicodeDecodeError):
+                continue
+            for node in ast.walk(tree):
+                if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                markers = {
+                    decorator.attr
+                    for decorator in node.decorator_list
+                    if isinstance(decorator, ast.Attribute)
+                    and isinstance(decorator.value, ast.Attribute)
+                    and decorator.value.attr == "mark"
+                }
+                op_names = {
+                    keyword.value.value
+                    for call in ast.walk(node)
+                    if isinstance(call, ast.Call)
+                    for keyword in call.keywords
+                    if keyword.arg == "op_name"
+                    and isinstance(keyword.value, ast.Constant)
+                    and isinstance(keyword.value.value, str)
+                }
+                for marker in markers & result.keys():
+                    result[marker].update(op_names)
+    return result
+
+
+@pytest.mark.parametrize(
+    "marker,expected_op_name",
+    sorted(UNDERSCORE_BENCHMARK_OP_NAMES.items()),
+)
+def test_benchmark_op_name_keeps_leading_underscore(marker, expected_op_name):
+    actual = _benchmark_op_names_by_marker()[marker]
+    assert expected_op_name in actual, (
+        f"benchmark marker {marker} must record op_name={expected_op_name!r}; "
+        f"found {sorted(actual)}"
+    )
 
 
 @pytest.mark.parametrize("op_name", OPERATOR_DISCOVERY_NAMES)
