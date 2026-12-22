@@ -36,6 +36,7 @@ def _slogdet_kernel(
     logabsdet_out,
     n: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    LOGDET: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     base = pid * n * n
@@ -47,6 +48,10 @@ def _slogdet_kernel(
     offs = rows[:, None] * n + cols[None, :]
     load_mask = (rows[:, None] < n) & (cols[None, :] < n)
     work = tl.load(A + base + offs, mask=load_mask, other=0.0).to(tl.float32)
+
+    if LOGDET:
+        # A NaN can otherwise be lost when the pivot search selects no row.
+        has_nan = tl.max(tl.max((work != work).to(tl.int32), 1), 0) != 0
 
     # used[i] == 1 once physical row i has been selected as a pivot. Rows are
     # never physically swapped; the permutation is tracked only through 'used'
@@ -102,7 +107,13 @@ def _slogdet_kernel(
     sign_val = tl.where(parity == 0, 1.0, -1.0)
     sign_val = tl.where((zero_count > 0) | (nan_count > 0), 0.0, sign_val)
 
-    tl.store(sign_out + pid, sign_val.to(sign_out.dtype.element_ty))
+    if LOGDET:
+        log_sum = tl.where(zero_count > 0, -float("inf"), log_sum)
+        log_sum = tl.where(
+            (sign_val < 0) | has_nan | (nan_count > 0), float("nan"), log_sum
+        )
+    else:
+        tl.store(sign_out + pid, sign_val.to(sign_out.dtype.element_ty))
     tl.store(logabsdet_out + pid, log_sum.to(logabsdet_out.dtype.element_ty))
 
 

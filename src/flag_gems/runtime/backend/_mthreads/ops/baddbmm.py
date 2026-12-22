@@ -29,6 +29,11 @@ from flag_gems.utils import libentry, libtuner
 from flag_gems.utils import triton_lang_extension as ext
 
 from . import baddbmm_kernels as _baddbmm_kernels
+
+# FlagTune discovers the strided and GEMV tuners in this module.
+from .baddbmm_kernels.catalog_shapes import (  # noqa: F401
+    _baddbmm_strided_b_kernel as _baddbmm_strided_b_kernel,
+)
 from .baddbmm_kernels.generic import bias_gradient
 
 # Reuse the warp-specialized bmm pipeline: baddbmm is a batched GEMM whose
@@ -47,7 +52,14 @@ from .bmm import (  # noqa: E402
     bmm_sqmma,
     is_sqmma_compatible,
 )
-from .mm import _ws_rasterization_2d_column  # noqa: E402
+from .gemm_common import baddbmm_gemv_nn as baddbmm_gemv_nn  # noqa: F401
+from .gemm_common import baddbmm_gemv_nt as baddbmm_gemv_nt  # noqa: F401
+from .mm import (  # noqa: E402
+    _ws_bias_tile_fits,
+    _ws_descriptor_pre_hook,
+    _ws_full_panel,
+    _ws_rasterization_2d_column,
+)
 
 try:
     import triton.experimental.tle.language as tle
@@ -71,16 +83,59 @@ EXPAND_CONFIG_FILENAME = os.path.normpath(
 )
 
 
+def _prune_baddbmm_fma_configs(configs, named_args, **kwargs):
+    args = {**named_args, **kwargs}
+    a = args["A"]
+    if (
+        args["M"] >= 16
+        or args["N"] >= 16
+        or a.dtype != torch.bfloat16
+        or torch_device_fn.get_device_name(a.device) != "MTT S5000"
+    ):
+        return configs
+
+    # The grouped 128-cube, four-warp pipeline can fault with both
+    # output dimensions below one MMA tile.
+    return [
+        config
+        for config in configs
+        if not (
+            config.num_warps == 4
+            and config.num_stages >= 3
+            and config.kwargs["GROUP_M"] == 2
+            and (
+                config.kwargs["TILE_M"],
+                config.kwargs["TILE_N"],
+                config.kwargs["TILE_K"],
+            )
+            == (128, 128, 128)
+        )
+    ]
+
+
 @libentry()
 @libtuner(
     configs=runtime.get_tuned_config("baddbmm"),
-    key=["M", "N", "K"],
-    strategy=["align32", "align32", "align32"],
+    key=[
+        "batch",
+        "M",
+        "N",
+        "K",
+        "bias_batch_stride",
+        "bias_M_stride",
+        "bias_N_stride",
+        "BETA_ZERO",
+    ],
+    strategy=["default", "align32", "align32", "align32"] + ["default"] * 4,
     warmup=5,
     rep=10,
     flagtune_op_name="baddbmm",
-    flagtune_expand_op_name="baddbmm",
+    flagtune_expand_op_name="baddbmm_mthreads_fma",
     flagtune_yaml_path=EXPAND_CONFIG_FILENAME,
+    flagtune_op_id="flaggems/baddbmm",
+    flagtune_variant="fma",
+    policy="flagtune",
+    prune_configs_by={"early_config_prune": _prune_baddbmm_fma_configs},
 )
 @triton.heuristics(runtime.get_heuristic_config("baddbmm"))
 @triton.jit(do_not_specialize=["alpha", "beta"])
@@ -94,6 +149,8 @@ def baddbmm_kernel(
     M,
     N,
     K,
+    batch,
+    BETA_ZERO: tl.constexpr,
     TILE_M: tl.constexpr,
     TILE_N: tl.constexpr,
     TILE_K: tl.constexpr,
@@ -187,9 +244,11 @@ def baddbmm_kernel(
         if not DIVISIBLE_N:
             mask_c &= offs_n[None, :] < N
 
-    bi = tl.load(bias_ptrs, mask=mask_c)
-    out = accumulator * alpha + bi * beta
-    o = out.to(bi.dtype)
+    out = accumulator * alpha
+    if not BETA_ZERO:
+        bi = tl.load(bias_ptrs, mask=mask_c)
+        out += bi * beta
+    o = out.to(O.dtype.element_ty)
     tl.store(o_ptrs, o, mask=mask_c)
 
 
@@ -219,6 +278,8 @@ def _baddbmm_launch(bias, A, B, beta, alpha, out):
             M,
             N,
             K,
+            batch,
+            BETA_ZERO=float(beta) == 0.0,
             bias_batch_stride=bias_batch_stride,
             bias_M_stride=bias_M_stride,
             bias_N_stride=bias_N_stride,
@@ -251,6 +312,7 @@ def _ws_baddbmm_consumer(
     M: tl.constexpr,
     N: tl.constexpr,
     K: tl.constexpr,
+    wide_offsets: tl.constexpr,
     alpha,
     beta,
     batch_index,
@@ -263,6 +325,7 @@ def _ws_baddbmm_consumer(
     block_n: tl.constexpr,
     block_k: tl.constexpr,
     BIAS_M_BROADCAST: tl.constexpr,
+    BETA_ZERO: tl.constexpr,
 ):
     offset_m = pid_m * block_m + tl.arange(0, block_m)
     offset_n = pid_n * block_n + tl.arange(0, block_n)
@@ -283,24 +346,34 @@ def _ws_baddbmm_consumer(
         a_reader.release(k_iter)
         b_reader.release(k_iter)
 
-    bias_base = bias_ptr + batch_index * stride_ib
-    if BIAS_M_BROADCAST:
-        bias = tl.load(
-            bias_base + offset_n * stride_in,
-            mask=offset_n < N,
-            other=0.0,
-        )[None, :]
-    else:
-        bias_ptrs = (
-            bias_base + offset_m[:, None] * stride_im + offset_n[None, :] * stride_in
-        )
-        bias = tl.load(bias_ptrs, mask=mask, other=0.0)
+    if wide_offsets:
+        # Bias and output batch offsets can exceed signed 32-bit indexing.
+        batch_index = batch_index.to(tl.int64)
+        offset_m = offset_m.to(tl.int64)
+        offset_n = offset_n.to(tl.int64)
 
-    result = (alpha * acc + beta * bias).to(c_ptr.dtype.element_ty)
+    result = alpha * acc
+    if not BETA_ZERO:
+        bias_base = bias_ptr + batch_index * stride_ib
+        if BIAS_M_BROADCAST:
+            bias = tl.load(
+                bias_base + offset_n * stride_in,
+                mask=offset_n < N,
+                other=0.0,
+            )[None, :]
+        else:
+            bias_ptrs = (
+                bias_base
+                + offset_m[:, None] * stride_im
+                + offset_n[None, :] * stride_in
+            )
+            bias = tl.load(bias_ptrs, mask=mask, other=0.0)
+        result += beta * bias
+
     c_block_ptr = (
         c_ptr + batch_index * (M * N) + N * offset_m[:, None] + offset_n[None, :]
     )
-    tl.store(c_block_ptr, result, mask=mask)
+    tl.store(c_block_ptr, result.to(c_ptr.dtype.element_ty), mask=mask)
 
 
 @triton.jit
@@ -312,6 +385,7 @@ def baddbmm_sqmma_ws_kernel(
     M: tl.constexpr,
     N: tl.constexpr,
     K: tl.constexpr,
+    batch: tl.constexpr,
     alpha,
     beta,
     stride_ib,
@@ -324,6 +398,7 @@ def baddbmm_sqmma_ws_kernel(
     pipeline_stages: tl.constexpr,
     full_panel: tl.constexpr,
     BIAS_M_BROADCAST: tl.constexpr,
+    BETA_ZERO: tl.constexpr,
 ):
     raw_bx = tl.program_id(axis=0)
     raw_by = tl.program_id(axis=1)
@@ -366,6 +441,7 @@ def baddbmm_sqmma_ws_kernel(
                     M,
                     N,
                     K,
+                    batch * M * N > (1 << 31),
                     alpha,
                     beta,
                     batch_index,
@@ -378,6 +454,7 @@ def baddbmm_sqmma_ws_kernel(
                     block_n,
                     block_k,
                     BIAS_M_BROADCAST,
+                    BETA_ZERO,
                 ),
             ),
             (
@@ -403,6 +480,98 @@ def baddbmm_sqmma_ws_kernel(
     )
 
 
+def _ws_default_config(bm, bn, bk, stages):
+    return triton.Config(
+        {
+            "block_m": bm,
+            "block_n": bn,
+            "block_k": bk,
+            "panel_width": _WS_PANEL_WIDTH,
+            "pipeline_stages": stages,
+        },
+        num_warps=_WS_NUM_WARPS,
+        num_stages=stages,
+        pre_hook=_ws_descriptor_pre_hook,
+    )
+
+
+_WS_DEFAULTS = [
+    _ws_default_config(_WS_BLOCK_M, _WS_BLOCK_N, _WS_BLOCK_K, _WS_STAGES),
+    _ws_default_config(
+        _WS_FULLBIAS_BLOCK_M,
+        _WS_FULLBIAS_BLOCK_N,
+        _WS_FULLBIAS_BLOCK_K,
+        _WS_FULLBIAS_STAGES,
+    ),
+]
+
+
+def _ws_candidates(configs, named_args, **kwargs):
+    args = {**named_args, **kwargs}
+    k = args["K"]
+    if configs == _WS_DEFAULTS:
+        broadcast = (
+            args["BIAS_M_BROADCAST"]
+            and k % _WS_BLOCK_K == 0
+            and (args["BETA_ZERO"] or args["N"] % _WS_BLOCK_N == 0)
+        )
+        return [configs[0 if broadcast else 1]]
+    itemsize = args["c_ptr"].element_size()
+    bias_bytes = (
+        args["bias_ptr"].element_size()
+        if not args["BIAS_M_BROADCAST"] and not args["BETA_ZERO"]
+        else 0
+    )
+    # A masked row-bias vector also requires headroom beyond the TME ring.
+    vector_bias_bytes = (
+        args["bias_ptr"].element_size()
+        if args["BIAS_M_BROADCAST"] and not args["BETA_ZERO"]
+        else 0
+    )
+    # A flattened B descriptor cannot zero-pad K inside a batch.
+    return [
+        config
+        for config in configs
+        if k % config.kwargs["block_k"] == 0
+        and _ws_bias_tile_fits(
+            config.kwargs,
+            itemsize,
+            bias_bytes,
+            vector_bias_bytes=(
+                vector_bias_bytes if args["N"] % config.kwargs["block_n"] else 0
+            ),
+        )
+    ]
+
+
+if TLE_WS_ON:
+    baddbmm_ws_tuned = libentry()(
+        libtuner(
+            configs=_WS_DEFAULTS,
+            key=[
+                "batch",
+                "M",
+                "N",
+                "K",
+                "stride_ib",
+                "stride_im",
+                "stride_in",
+                "BETA_ZERO",
+            ],
+            flagtune_op_name="baddbmm",
+            flagtune_expand_op_name="baddbmm_mthreads_ws",
+            flagtune_yaml_path=EXPAND_CONFIG_FILENAME,
+            flagtune_pre_hook=_ws_descriptor_pre_hook,
+            flagtune_op_id="flaggems/baddbmm",
+            flagtune_variant="sqmma_ws",
+            policy="flagtune",
+            disable_aabs=True,
+            use_cuda_graph=True,
+            prune_configs_by={"early_config_prune": _ws_candidates},
+        )(triton.heuristics({"full_panel": _ws_full_panel})(baddbmm_sqmma_ws_kernel))
+    )
+
+
 def baddbmm_sqmma_ws(bias, A, B, batch, M, N, K, alpha, beta, C=None):
     logger.debug("GEMS_MTHREADS BADDBMM_SQMMA_WS")
     device = A.device
@@ -411,34 +580,25 @@ def baddbmm_sqmma_ws(bias, A, B, batch, M, N, K, alpha, beta, C=None):
     if not B.is_contiguous():
         B = B.contiguous()
     assert A.dtype == B.dtype, "Mat A and Mat B should have the same dtype"
+    # Autotuning launches multiple times. Preserve any operand aliased by out.
+    if C is not None and any(torch._C._overlaps(C, x) for x in (A, B, bias)):
+        return C.copy_(baddbmm_sqmma_ws(bias, A, B, batch, M, N, K, alpha, beta))
     if C is None:
         C = torch.empty((batch, M, N), dtype=A.dtype, device=device)
+    if K % _WS_FULLBIAS_BLOCK_K:
+        _baddbmm_launch(bias, A, B, beta, alpha, C)
+        return C
     bbias = torch.broadcast_to(bias, (batch, M, N))
     stride_ib, stride_im, stride_in = bbias.stride()
-    # A bias broadcast along M loads as a 1-D vector and leaves room for the
-    # mm/bmm 3-stage ring; a bias that varies along M needs a block_m x block_n
-    # epilogue staging buffer, so the narrower deeper-K ring is used instead.
-    if stride_im == 0:
-        block_m, block_n, block_k, stages = (
-            _WS_BLOCK_M,
-            _WS_BLOCK_N,
-            _WS_BLOCK_K,
-            _WS_STAGES,
-        )
-    else:
-        block_m, block_n, block_k, stages = (
-            _WS_FULLBIAS_BLOCK_M,
-            _WS_FULLBIAS_BLOCK_N,
-            _WS_FULLBIAS_BLOCK_K,
-            _WS_FULLBIAS_STAGES,
-        )
-    # The SQMMA consumer stores straight into a row-major buffer of the operand
-    # dtype, so `C` must already match the operands; callers gate on that.
-    desc_a = TensorDescriptor.from_tensor(A.reshape(batch * M, K), [block_m, block_k])
-    desc_b = TensorDescriptor.from_tensor(B.reshape(batch * K, N), [block_k, block_n])
-    grid = (triton.cdiv(N, block_n), triton.cdiv(M, block_m), batch)
+    desc_a = TensorDescriptor.from_tensor(A.reshape(batch * M, K), [1, 1])
+    desc_b = TensorDescriptor.from_tensor(B.reshape(batch * K, N), [1, 1])
+    grid = lambda meta: (
+        triton.cdiv(N, meta["block_n"]),
+        triton.cdiv(M, meta["block_m"]),
+        batch,
+    )
     with torch_device_fn.device(A.device):
-        baddbmm_sqmma_ws_kernel[grid](
+        baddbmm_ws_tuned[grid](
             desc_a,
             desc_b,
             C,
@@ -446,20 +606,14 @@ def baddbmm_sqmma_ws(bias, A, B, batch, M, N, K, alpha, beta, C=None):
             M,
             N,
             K,
+            batch,
             alpha,
             beta,
             stride_ib,
             stride_im,
             stride_in,
-            block_m,
-            block_n,
-            block_k,
-            _WS_PANEL_WIDTH,
-            stages,
-            grid[0] % _WS_PANEL_WIDTH == 0,
-            stride_im == 0,
-            num_warps=_WS_NUM_WARPS,
-            num_stages=stages,
+            BIAS_M_BROADCAST=stride_im == 0,
+            BETA_ZERO=float(beta) == 0.0,
         )
     return C
 
@@ -617,6 +771,9 @@ def baddbmm_out(bias, A, B, *, beta=1.0, alpha=1.0, out):
     fast_out = _baddbmm_kernels.try_forward(bias, A, B, alpha, beta, out)
     if fast_out is not None:
         return fast_out
+    if out.is_contiguous() and out.numel() > (1 << 31):
+        # Match the functional path's row-major inputs for wide SQMMA output.
+        bias, A, B = bias.contiguous(), A.contiguous(), B.contiguous()
     # The SQMMA consumer stores straight into a row-major buffer of the operand
     # dtype, so a contiguous `out` of that dtype can be the destination itself
     # instead of paying for a temporary product plus three elementwise passes.
