@@ -71,6 +71,10 @@ def _ceil_small_kernel(in_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):
 
 def ceil_out(A, out=None):
     logger.debug("GEMS_ASCEND CEIL_OUT")
+    from flag_gems.ops.ceil import _ceil_tensor, _metadata_only
+
+    if _metadata_only(A) or (out is not None and _metadata_only(out)):
+        return _ceil_tensor(A, out)
     if out is None:
         out = torch.empty(A.shape, dtype=A.dtype, device=A.device)
     n = A.numel()
