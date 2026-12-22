@@ -238,7 +238,7 @@ def test_random_backward_multiple_inputs(dtype):
 
 
 @pytest.mark.random_backward_
-def test_random_backward_uses_triton_kernel():
+def test_random_backward_uses_triton_kernel(monkeypatch):
     """The gradient must come from the Triton kernel, not a torch fallback."""
     dtype = torch.float32
     ref_leaf, ref_target = differentiable((1024,), dtype, reference=True)
@@ -249,19 +249,43 @@ def test_random_backward_uses_triton_kernel():
     ref_dx = reference_grad(ref_leaf, ref_out, grad)
     out = gems_random(target)
 
-    with torch.profiler.profile(
-        activities=[torch.profiler.ProfilerActivity.CUDA]
-    ) as prof:
+    if flag_gems.vendor_name == "ascend":
+        from importlib import import_module
+
+        backward = import_module("flag_gems.ops.random_backward_")
+        kernel = backward.random_backward_kernel
+        launches = []
+
+        class RecordedKernel:
+            def __getitem__(self, grid):
+                launch = kernel[grid]
+
+                def record_launch(*args, **kwargs):
+                    launches.append(grid)
+                    return launch(*args, **kwargs)
+
+                return record_launch
+
+        # A fresh cache ensures the real JIT kernel is reached through the
+        # recorded launch. The CUDA profiler cannot capture NPU launches.
+        monkeypatch.setattr(backward, "_LAUNCHERS", {})
+        monkeypatch.setattr(backward, "random_backward_kernel", RecordedKernel())
         (dx,) = torch.autograd.grad(out, leaf, grad)
-    kernels = [
-        event.key
-        for event in prof.key_averages()
-        if event.device_type == torch.autograd.DeviceType.CUDA
-    ]
-    assert any("random_backward_kernel" in name for name in kernels), kernels
-    # No torch compute op may stand in for the zero fill.
-    forbidden = {"aten::zeros_like", "aten::zero_", "aten::fill_", "aten::copy_"}
-    assert forbidden.isdisjoint(kernels), kernels
+        assert launches, "autograd did not launch random_backward_kernel"
+    else:
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.CUDA]
+        ) as prof:
+            (dx,) = torch.autograd.grad(out, leaf, grad)
+        kernels = [
+            event.key
+            for event in prof.key_averages()
+            if event.device_type == torch.autograd.DeviceType.CUDA
+        ]
+        assert any("random_backward_kernel" in name for name in kernels), kernels
+        # No torch compute op may stand in for the zero fill.
+        forbidden = {"aten::zeros_like", "aten::zero_", "aten::fill_", "aten::copy_"}
+        assert forbidden.isdisjoint(kernels), kernels
 
     utils.gems_assert_equal(dx, utils.to_reference(ref_dx))
 
