@@ -100,13 +100,22 @@ def test_pdist_backward_pinf(shape, dtype):
 
     # Compute pdist forward with p=inf
     p = math.inf
-    pdist_out = torch.pdist(ref_inp, p=p)
-    pdist_out_gems = torch.pdist(inp, p=p)
-
-    ref_grad_output = torch.randn_like(pdist_out)
-    grad_output = ref_grad_output.to(flag_gems.device)
-
-    ref_out = torch.ops.aten._pdist_backward(ref_grad_output, ref_inp, p, pdist_out)
+    if flag_gems.vendor_name == "ascend":
+        # Ascend's native torch.pdist(p=inf) returns NaN, so build the
+        # canonical forward/reference on CPU and use the FlagGems pdist kernel
+        # for the candidate forward.
+        ref_cpu = ref_inp.cpu()
+        pdist_out = torch.pdist(ref_cpu, p=p)
+        ref_grad_output = torch.randn_like(pdist_out)
+        grad_output = ref_grad_output.to(flag_gems.device)
+        pdist_out_gems = flag_gems.pdist(inp, p=p)
+        ref_out = torch.ops.aten._pdist_backward(ref_grad_output, ref_cpu, p, pdist_out)
+    else:
+        pdist_out = torch.pdist(ref_inp, p=p)
+        pdist_out_gems = torch.pdist(inp, p=p)
+        ref_grad_output = torch.randn_like(pdist_out)
+        grad_output = ref_grad_output.to(flag_gems.device)
+        ref_out = torch.ops.aten._pdist_backward(ref_grad_output, ref_inp, p, pdist_out)
     res_out = flag_gems._pdist_backward(grad_output, inp, p, pdist_out_gems)
 
     utils.gems_assert_close(res_out, ref_out, dtype)

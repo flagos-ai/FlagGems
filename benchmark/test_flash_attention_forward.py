@@ -372,6 +372,10 @@ def test_hygon_fp32_flash_attention_forward():
         torch_op=fp32_math_attention_forward,
         dtypes=[torch.float32],
     )
+    # The candidate is the FlagGems operator; without set_gems the harness
+    # calls torch_op (the dense math reference) under use_gems, timing its
+    # composite bmm/softmax kernels instead of _flash_attention_forward.
+    bench.set_gems(flag_gems._flash_attention_forward)
     bench.run()
 
 

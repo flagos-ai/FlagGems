@@ -26,6 +26,43 @@ import flag_gems
 from .conftest import QUICK_MODE, TO_CPU
 from .kernelgen_test_utils import fp8_is_supported as _fp8_compiles_on_device
 
+
+def _is_npu_device(device):
+    return device is not None and torch.device(device).type == "npu"
+
+
+def randn(*size, dtype=None, device=None, requires_grad=False, **kwargs):
+    """torch.randn wrapper with a CPU fallback for complex tensors on NPU.
+
+    aclnnInplaceNormal does not support complex dtypes on Ascend NPU, so
+    complex random tensors are generated on CPU and moved to the target device.
+    """
+    if dtype is not None and dtype.is_complex and _is_npu_device(device):
+        out = torch.randn(*size, dtype=dtype, device="cpu", **kwargs).to(device)
+        if requires_grad:
+            out.requires_grad_(True)
+        return out
+    return torch.randn(
+        *size,
+        dtype=dtype,
+        device=device,
+        requires_grad=requires_grad,
+        **kwargs,
+    )
+
+
+def randn_like(input, **kwargs):
+    """torch.randn_like wrapper with a CPU fallback for complex tensors on NPU."""
+    dtype = kwargs.get("dtype") or input.dtype
+    if dtype.is_complex and input.device.type == "npu":
+        requires_grad = kwargs.pop("requires_grad", False)
+        out = torch.randn_like(input.cpu(), **kwargs).to(input.device)
+        if requires_grad:
+            out.requires_grad_(True)
+        return out
+    return torch.randn_like(input, **kwargs)
+
+
 fp64_is_supported = flag_gems.runtime.device.support_fp64
 bf16_is_supported = flag_gems.runtime.device.support_bf16
 int64_is_supported = flag_gems.runtime.device.support_int64
@@ -581,15 +618,22 @@ def gems_log_prefix(fn):
        injection: ``<arch>.ops.<op>`` with a bare arch name such as ``gcu300``,
        ``hopper``, ``rdna4``, or ``tx81``, outside the ``flag_gems.*`` namespace.
 
-    Cases 2 and 3 map to ``GEMS_<VENDOR>``. Both are matched on whole path
-    segments, so a module that merely shares a prefix with the vendor or arch
-    name (e.g. ``_<vendor>_extra``) stays ``GEMS``.
+    Vendor-level modules map to ``GEMS_<VENDOR>``. Arch-specific modules carry
+    the arch segment as a suffix so the hardware target is visible in the log:
+    ``_enflame/gcu400/ops`` -> ``GEMS_ENFLAME_GCU400`` and
+    ``_enflame/gcu300/ops`` -> ``GEMS_ENFLAME_GCU300``. Segments are matched on
+    whole path segments, so a module that merely shares a prefix with the
+    vendor or arch name (e.g. ``_<vendor>_extra``) stays ``GEMS``.
     """
     module_parts = fn.__module__.split(".")
-    vendor_prefix = f"GEMS_{flag_gems.vendor_name.upper()}"
-    if f"_{flag_gems.vendor_name}" in module_parts:
-        return vendor_prefix
-    if module_parts[0] in _vendor_arch_names():
+    vendor = flag_gems.vendor_name
+    vendor_prefix = f"GEMS_{vendor.upper()}"
+    arch_names = _vendor_arch_names()
+    if f"_{vendor}" in module_parts or module_parts[0] in arch_names:
+        if "deprecated" not in module_parts:
+            for part in module_parts:
+                if part in arch_names:
+                    return f"{vendor_prefix}_{part.upper()}"
         return vendor_prefix
     return "GEMS"
 
