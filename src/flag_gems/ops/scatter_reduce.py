@@ -54,12 +54,15 @@ def restore_scalar_layout(tensor, reference):
 
 @triton.jit
 def _scalar_reduce_kernel(X, INDEX, S, Y, REDUCE: tl.constexpr, INCLUDE: tl.constexpr):
-    index = tl.load(INDEX)
+    lane = tl.arange(0, 32)
+    live = lane == 0
+    index = tl.load(INDEX + lane, live, other=0)
     tl.device_assert(index == 0, "scalar scatter index must be zero")
     # One update cannot collide. Avoid the atomic product CAS and pointer
     # bitcasts, which cannot be lowered by the Ascend compiler.
     T: tl.constexpr = tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
-    x, src = tl.load(X).to(T), tl.load(S).to(T)
+    x = tl.load(X + lane, live, other=0).to(T)
+    src = tl.load(S + lane, live, other=0).to(T)
     if not INCLUDE:
         value = src
     elif REDUCE == "sum":
@@ -72,7 +75,7 @@ def _scalar_reduce_kernel(X, INDEX, S, Y, REDUCE: tl.constexpr, INCLUDE: tl.cons
         value = tl.where((x != x) | (src != src), float("nan"), tl.maximum(x, src))
     else:
         value = tl.where((x != x) | (src != src), float("nan"), tl.minimum(x, src))
-    tl.store(Y, value)
+    tl.store(Y + lane, value, live)
 
 
 def scalar_reduce_forward(inp, dim, index, src, reduce, *, include_self=True):
@@ -416,6 +419,34 @@ def _finish_scatter_counts(
     tl.store(A + i, distributed, live)
 
 
+@triton.jit
+def _single_reduce_vjp(G, X, S, R, DX, DS, REDUCE: tl.constexpr, INCLUDE: tl.constexpr):
+    # A singleton has no collisions. Keep offset views on the vector path
+    # without an indirect gather or an intermediate statistics buffer.
+    lane = tl.arange(0, 32)
+    live = lane == 0
+    g = tl.load(G + lane, live, other=0).to(tl.float32)
+    x = tl.load(X + lane, live, other=0).to(tl.float32)
+    src = tl.load(S + lane, live, other=0).to(tl.float32)
+    if REDUCE == "amax" or REDUCE == "amin":
+        result = tl.load(R + lane, live, other=0).to(tl.float32)
+        # ATen includes self in the tie count even when its gradient is masked.
+        share = g / ((x == result).to(tl.int32) + (src == result).to(tl.int32))
+        dx = (x == result).to(tl.float32) * share
+        ds = (src == result).to(tl.float32) * share
+    elif INCLUDE and REDUCE == "prod":
+        dx = src * g
+        ds = x * g
+    elif INCLUDE and REDUCE == "mean":
+        dx = g * 0.5
+        ds = dx
+    else:
+        dx = g
+        ds = g
+    tl.store(DX + lane, dx if INCLUDE else 0.0, live)
+    tl.store(DS + lane, ds, live)
+
+
 def scatter_reduction(
     grad, self, dim, index, src, reduce, include_self, result, need_src=True
 ):
@@ -432,6 +463,17 @@ def scatter_reduction(
     ds = (
         torch.empty(src.shape, dtype=src.dtype, device=src.device) if need_src else None
     )
+    if (
+        self.device.type == "npu"
+        and need_src
+        and self.numel() == src.numel() == 1
+        and self.dtype != torch.float64
+    ):
+        with torch_device_fn.device(self.device):
+            _single_reduce_vjp[1,](
+                grad, self, src, result, dx, ds, reduce, include_self
+            )
+        return dx, ds
     wide = (
         reduce == "prod"
         and self.dtype in (torch.float16, torch.bfloat16)
