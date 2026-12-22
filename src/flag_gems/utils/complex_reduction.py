@@ -211,11 +211,13 @@ def _xpu_short_complex_rows(
     NEG: tl.constexpr,
     PRODUCT: tl.constexpr,
     OUTPUT_COMPLEX: tl.constexpr,
+    FIRST_STAGE: tl.constexpr,
     TARGET_DTYPE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     # On XPU a padded tuple reduction can drop non-leading values of a
-    # short conjugated row. Vectorize across rows, folding only live columns.
+    # short row. Vectorize across rows, folding only live columns. Partial
+    # inputs already have the accumulator dtype; do not cast them again.
     rows = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     active = rows < M
     offset = 2 * _strided_offset(rows, ROW_SHAPE, ROW_STRIDES)
@@ -225,7 +227,7 @@ def _xpu_short_complex_rows(
     for col in tl.static_range(WIDTH):
         address = source + offset + 2 * col * STRIDE
         a = tl.load(address, active, other=0)
-        if OUTPUT_COMPLEX or TARGET_DTYPE == tl.int1:
+        if OUTPUT_COMPLEX or (FIRST_STAGE and TARGET_DTYPE == tl.int1):
             b = tl.load(address + 1, active, other=0)
             if CONJ:
                 b = -b
@@ -233,7 +235,7 @@ def _xpu_short_complex_rows(
             b = tl.full((BLOCK,), 0, tl.float32)
         if NEG:
             a, b = -a, -b
-        if not OUTPUT_COMPLEX:
+        if FIRST_STAGE and not OUTPUT_COMPLEX:
             a = _cast_real_component(a, b, TARGET_DTYPE, acc_dtype)
             b = tl.full((BLOCK,), 0, acc_dtype)
         if col == 0:
@@ -411,7 +413,7 @@ def complex_reduction(inp, dim, keepdim, *, dtype, operation, out=None):
                     partial = torch.empty(
                         (M, split, 2), dtype=acc_dtype, device=inp.device
                     )
-                    if (
+                    short_input_row = (
                         xpu
                         and first_stage
                         and inp.dtype == torch.complex64
@@ -428,19 +430,24 @@ def complex_reduction(inp, dim, keepdim, *, dtype, operation, out=None):
                         and M > 1
                         and len(red_shape) == 1
                         and 2 <= N <= 8
-                    ):
+                    )
+                    short_partial_row = (
+                        xpu_sum and not first_stage and 2 <= stage_n <= 8
+                    )
+                    if short_input_row or short_partial_row:
                         _xpu_short_complex_rows[(triton.cdiv(M, 128),)](
                             source,
                             partial,
                             M,
                             row_shape,
                             row_strides,
-                            WIDTH=N,
+                            WIDTH=stage_n,
                             STRIDE=red_strides[0],
-                            CONJ=inp.is_conj(),
-                            NEG=inp.is_neg(),
+                            CONJ=inp.is_conj() if first_stage else False,
+                            NEG=inp.is_neg() if first_stage else False,
                             PRODUCT=operation == "prod",
                             OUTPUT_COMPLEX=dtype.is_complex,
+                            FIRST_STAGE=first_stage,
                             TARGET_DTYPE=_TRITON_DTYPE[component_dtype],
                             BLOCK=128,
                             num_warps=4,

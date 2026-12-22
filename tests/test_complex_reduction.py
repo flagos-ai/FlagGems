@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
+
 import pytest
 import torch
 
@@ -378,13 +380,40 @@ def test_real_input_complex_sum_out_infers_dtype(dim):
 
 @pytest.mark.parametrize("name", ["sum", "mean", "prod"])
 @pytest.mark.parametrize("size", [257, 65537])
-def test_complex_reduction_multiple_partial_stages(name, size):
+def test_complex_reduction_multiple_partial_stages(name, size, monkeypatch):
     source = torch.ones(size, dtype=torch.complex64)
     source[-1] = 2 + 3j
     expected = getattr(torch, name)(source)
+    stages = []
+    if flag_gems.vendor_name == "kunlunxin":
+        module = importlib.import_module("flag_gems.utils.complex_reduction")
+
+        class ObservePartial:
+            def __init__(self, kernel):
+                self.kernel = kernel
+
+            def __getitem__(self, grid):
+                launch = self.kernel[grid]
+
+                def record(source, partial, *args, **kwargs):
+                    launch(source, partial, *args, **kwargs)
+                    stages.append(partial)
+
+                return record
+
+        for op in ("_reduce_complex_tile", "_xpu_short_complex_rows"):
+            monkeypatch.setattr(module, op, ObservePartial(getattr(module, op)))
     with utils.scoped_reduction_registration(name):
         actual = getattr(torch, name)(source.to(flag_gems.device))
-    utils.gems_assert_close(actual.cpu(), expected, expected.dtype, atol=1e-5)
+    try:
+        utils.gems_assert_close(actual.cpu(), expected, expected.dtype, atol=1e-5)
+    except AssertionError:
+        for i, stage in enumerate(stages):
+            tail = stage[0, -2:].cpu()
+            print(
+                f"KunlunXin complex {name} {size}: stage {i} partial tail={tail.tolist()}"
+            )
+        raise
 
 
 @pytest.mark.parametrize("name", ["sum", "mean", "prod"])
