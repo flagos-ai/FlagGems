@@ -170,7 +170,26 @@ def to_reference(inp, upcast=False):
     """
     if inp is None:
         return None
-    if inp.layout != torch.strided or inp.is_quantized or inp.is_nested:
+    if inp.is_quantized:
+        # Rebuild an independent quantized copy from the raw integer codes
+        # instead of clone()/dequantize(): ascend does not register
+        # aten::empty_strided for quantized tensors (clone() raises
+        # NotImplementedError) and kunlunxin's dequantize kernel rejects
+        # degenerate shapes.  int_repr + _make_*_quantized_tensor round-trips
+        # the codes exactly (no float dequantize) and yields independent storage.
+        codes = torch.ops.aten.int_repr(inp).clone()
+        if inp.qscheme() == torch.per_tensor_affine:
+            reference = torch._make_per_tensor_quantized_tensor(
+                codes, float(inp.q_scale()), int(inp.q_zero_point())
+            )
+        else:
+            reference = torch._make_per_channel_quantized_tensor(
+                codes,
+                inp.q_per_channel_scales(),
+                inp.q_per_channel_zero_points(),
+                inp.q_per_channel_axis(),
+            )
+    elif inp.layout != torch.strided or inp.is_nested:
         reference = inp.detach().clone()
     else:
         reference = torch.empty(0, dtype=inp.dtype, device=inp.device).set_(
