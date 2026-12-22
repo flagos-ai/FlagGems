@@ -96,7 +96,9 @@ def _make_grad(case, dtype):
     return grad
 
 
-def _reference_grad(grad, input_size=None, output_size=None):
+def _reference_grad(
+    grad, input_size=None, output_size=None, scales_h=None, scales_w=None
+):
     # This exact TorchMUSA release dispatches native bilinear backward to nearest.
     # Ascend native backward also applies explicit scales on identity shapes across
     # CANN releases (including 9.1.1), while PyTorch CPU/CUDA and FlagGems copy.
@@ -106,6 +108,17 @@ def _reference_grad(grad, input_size=None, output_size=None):
         and tuple(input_size[-2:]) == tuple(output_size)
     ):
         # The task requires identity to copy even when ATen applies scales.
+        return grad.cpu().to(torch.float64)
+    if (
+        flag_gems.vendor_name == "kunlunxin"
+        and not TO_CPU
+        and input_size is not None
+        and tuple(input_size[-2:]) != tuple(output_size)
+        and (scales_h is not None or scales_w is not None)
+    ):
+        # XPU native backward disagrees with the CPU/PyTorch oracle when
+        # explicit non-identity scales are supplied; keep the device candidate
+        # and compare against the CPU oracle.
         return grad.cpu().to(torch.float64)
     reference = to_reference(grad, upcast=TO_CPU)
     if not TO_CPU and grad.dtype in (torch.float16, torch.bfloat16):
@@ -150,7 +163,7 @@ def test_upsample_bilinear2d_backward(case, align_corners, dtype):
         _reference_scales(input_size, output_size, sh, sw) if TO_CPU else (sh, sw)
     )
     reference = torch.ops.aten.upsample_bilinear2d_backward.default(
-        _reference_grad(grad, input_size, output_size),
+        _reference_grad(grad, input_size, output_size, sh, sw),
         output_size,
         input_size,
         align_corners,
@@ -198,7 +211,7 @@ def test_upsample_bilinear2d_backward_grad_input(
         )
     _, input_size, output_size, sh, sw, _ = case
     grad = _make_grad(case, dtype)
-    ref_grad = _reference_grad(grad, input_size, output_size)
+    ref_grad = _reference_grad(grad, input_size, output_size, sh, sw)
     ref_sh, ref_sw = (
         _reference_scales(input_size, output_size, sh, sw) if TO_CPU else (sh, sw)
     )
