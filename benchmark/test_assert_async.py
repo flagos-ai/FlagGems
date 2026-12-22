@@ -51,11 +51,29 @@ class AssertAsyncBenchmark(base.GenericBenchmark):
         return None
 
 
-@pytest.mark.underscore_assert_async
 @pytest.mark.assert_async
 def test_assert_async():
     bench = AssertAsyncBenchmark(
         op_name="assert_async",
+        input_fn=_input_fn,
+        torch_op=torch._assert_async,
+        dtypes=[
+            torch.bool,
+            torch.int32,
+            torch.float32,
+            torch.float16,
+            torch.bfloat16,
+        ],
+    )
+
+    bench.set_gems(flag_gems._assert_async)
+    bench.run()
+
+
+@pytest.mark.underscore_assert_async
+def test__assert_async():
+    bench = AssertAsyncBenchmark(
+        op_name="_assert_async",
         input_fn=_input_fn,
         torch_op=torch._assert_async,
         dtypes=[
