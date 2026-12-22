@@ -103,7 +103,7 @@ _ASCEND = tl.constexpr(device.vendor_name == "ascend")
 
 @triton.jit
 def _sinc_pi(D: tl.constexpr, T: tl.constexpr):
-    # CANN rounds pi before multiplying FP16, but not BF16. Use the
+    # The CANN VJP rounds pi before multiplying FP16, but not BF16. Use the
     # rounded constant directly so constant folding cannot remove the cast.
     if _ASCEND and D == tl.float16:
         return tl.full((), 3.140625, T)
@@ -257,7 +257,8 @@ def sinc_func(x):
     dtype: tl.constexpr = tl.float64 if x.dtype == tl.float64 else tl.float32
     if _ASCEND and (x.dtype == tl.float16 or x.dtype == tl.bfloat16):
         # Match the rounding boundaries of the native phase and sine.
-        phase = (x.to(dtype) * _sinc_pi(x.dtype, dtype)).to(x.dtype).to(dtype)
+        # Unlike the BF16 VJP, the forward rounds pi in both low precisions.
+        phase = (x.to(dtype) * 3.140625).to(x.dtype).to(dtype)
         numerator = sin(phase).to(x.dtype).to(dtype)
         return tl.where(phase == 0.0, 1.0, numerator / phase)
     px = math.pi * x.to(dtype)
