@@ -1095,7 +1095,8 @@ def sum_dim(inp, dim=None, keepdim=False, *, dtype=None, scale=1.0):
             return torch.reshape(sum(inp, dtype=dtype), [1] * dim_num)
 
     shape = list(inp.shape)
-    dim = [d % inp.ndim for d in dim]
+    dims = (dim,) if isinstance(dim, int) else dim
+    dim = [d % inp.ndim for d in dims]
     N = 1
     for i in dim:
         N *= shape[i]
@@ -1143,7 +1144,8 @@ def sum_dim_out(inp, dim=None, keepdim=False, *, dtype=None, out):
             return torch.reshape(sum_out(inp, dtype=dtype, out=out), [1] * dim_num)
 
     shape = list(inp.shape)
-    dim = [d % inp.ndim for d in dim]
+    dims = (dim,) if isinstance(dim, int) else dim
+    dim = [d % inp.ndim for d in dims]
     N = 1
     for i in dim:
         N *= shape[i]
