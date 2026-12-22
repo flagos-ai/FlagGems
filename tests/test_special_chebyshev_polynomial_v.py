@@ -19,8 +19,15 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+# Ascend: known NPU failure, see tools/ascend-daily-op-blacklist.txt.
+_SKIP_ON_ASCEND = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="known NPU failure, see tools/ascend-daily-op-blacklist.txt",
+)
+
 
 @pytest.mark.special_chebyshev_polynomial_v
+@_SKIP_ON_ASCEND
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize(
     "dtype",

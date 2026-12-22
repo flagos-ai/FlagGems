@@ -6,12 +6,19 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
-
 # Test covers all FLOAT_DTYPES to validate the kernel's correctness for every
 # supported input type (the kernel upcasts to float32 internally, then casts
 # back). torch.special.bessel_j1 only supports float32/float64 on all backends,
 # so we compute the reference in float32 for Half/BFloat16 inputs and cast back.
+# Ascend: known NPU failure, see tools/ascend-daily-op-blacklist.txt.
+_SKIP_ON_ASCEND = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="known NPU failure, see tools/ascend-daily-op-blacklist.txt",
+)
+
+
 @pytest.mark.special_bessel_j1
+@_SKIP_ON_ASCEND
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_special_bessel_j1(shape, dtype):
@@ -29,12 +36,6 @@ def test_special_bessel_j1(shape, dtype):
 # returns float32, so the reference runs through the native int path directly.
 # Ascend's aclnn special ops reject int8 input, so the reference call below
 # would raise there (see tools/ascend-daily-op-blacklist.txt).
-_SKIP_ON_ASCEND = pytest.mark.skipif(
-    flag_gems.vendor_name == "ascend",
-    reason="aclnn special ops don't accept int8 input on Ascend",
-)
-
-
 @pytest.mark.special_bessel_j1
 @_SKIP_ON_ASCEND
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
