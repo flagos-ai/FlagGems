@@ -152,6 +152,11 @@ def test_kthvalue_backward(shape, dim, k, keepdim, dtype):
     ref_out_grad = utils.to_reference(out_grad, True)
 
     (res_dinp,) = torch.autograd.grad(res_values, inp, out_grad)
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame GCU: device aten torch.kthvalue emits corrupted int64 indices, "
+            "so the reference autograd backward scatters with invalid indices"
+        )
     (ref_dinp,) = torch.autograd.grad(ref_values, ref_inp, ref_out_grad)
     utils.gems_assert_close(res_dinp, ref_dinp, dtype)
 
