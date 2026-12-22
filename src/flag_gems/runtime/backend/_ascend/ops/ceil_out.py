@@ -73,7 +73,10 @@ def ceil_out(A, out=None):
     logger.debug("GEMS_ASCEND CEIL_OUT")
     from flag_gems.ops.ceil import _ceil_tensor, _metadata_only
 
-    if _metadata_only(A) or (out is not None and _metadata_only(out)):
+    # The DMA kernels use flat storage offsets for both tensors.
+    if _metadata_only(A) or not A.is_contiguous():
+        return _ceil_tensor(A, out)
+    if out is not None and (_metadata_only(out) or not out.is_contiguous()):
         return _ceil_tensor(A, out)
     if out is None:
         out = torch.empty(A.shape, dtype=A.dtype, device=A.device)
