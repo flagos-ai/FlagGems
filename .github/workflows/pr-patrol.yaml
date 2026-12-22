@@ -16,8 +16,8 @@ name: pr-patrol
 
 on:
   schedule:
-    # 02:13 CST (UTC+8) == 18:13 UTC
-    - cron: '13 18 * * *'
+    # 20:13 Beijing time (UTC+8) == 12:13 UTC; GitHub may delay execution.
+    - cron: '13 12 * * *'
   workflow_dispatch:
     inputs:
       dry_run:
