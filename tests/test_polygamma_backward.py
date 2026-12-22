@@ -230,12 +230,27 @@ def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False)
             ).expand(expected.shape)
         if case.grad_nan and grad.numel():
             grad = torch.full_like(grad, float("nan"))
+        # As in the in-place suite, check the native FP16 derivative before
+        # scaling. A one-ulp difference can grow to two after weighting.
+        order, value = case.args
+        check_derivative = (
+            value.device.type == "npu"
+            and not utils.TO_CPU
+            and dtype == torch.float16
+            and order >= 2
+        )
         expected_grad = torch.autograd.grad(
             expected,
             tuple((refs[i] for i in case.grad_inputs)),
-            utils.to_reference(grad),
+            torch.ones_like(expected) if check_derivative else utils.to_reference(grad),
             allow_unused=True,
         )
+        if check_derivative:
+            derivative = torch.polygamma(
+                order + 1, value.detach().cpu().double()
+            ).half()
+            assert_tree(expected_grad[0], derivative.to(value.device))
+            expected_grad = ((grad.cpu() * derivative).to(value.device),)
         if utils.TO_CPU and dtype == torch.float16:
             expected_forward, expected_grad = polygamma_cpu_cuda_precision(
                 case, refs, utils.to_reference(grad)
