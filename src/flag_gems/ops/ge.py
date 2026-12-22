@@ -14,6 +14,7 @@
 
 import logging
 
+import torch
 import triton
 import triton.language as tl
 
@@ -44,22 +45,27 @@ def ge_func(x, y):
         return x.to(tl.int64) >= y.to(tl.int64)
 
 
-def ge(A, B):
-    logger.debug("GEMS GE")
-    return ge_func(A, B)
-
-
 @pointwise_dynamic(is_tensor=[True, False], promotion_methods=[(0, 1, "ALWAYS_BOOL")])
 @triton.jit
 def ge_func_scalar(x, y):
     # A floating-point scalar promotes the comparison to floating point (it
     # must not be truncated to an integer), while an integer scalar keeps
     # integer semantics so that large integer values stay exact.
+    # ATen rounds wrapped scalars to the floating tensor's precision first.
+    if x.dtype.is_fp16() or x.dtype.is_bf16():
+        y = y.to(x.dtype)
     if y.dtype.is_floating() or x.dtype.is_floating():
         if x.dtype.is_fp64() or y.dtype.is_fp64():
             return x.to(tl.float64) >= y.to(tl.float64)
         return x.to(tl.float32) >= y.to(tl.float32)
     return x.to(tl.int64) >= y.to(tl.int64)
+
+
+def ge(A, B):
+    logger.debug("GEMS GE")
+    if isinstance(B, torch.Tensor):
+        return ge_func(A, B)
+    return ge_scalar(A, B)
 
 
 def ge_scalar(A, B):

@@ -158,6 +158,11 @@ def test_std_mean_backward_complex(dtype, output, dim):
     is_ascend = flag_gems.vendor_name == "ascend"
     if is_ascend and dtype == torch.complex128:
         pytest.skip("complex128 is not supported on Ascend")
+    if flag_gems.vendor_name == "enflame" and dtype == torch.complex128:
+        pytest.skip(
+            "enflame GCU has no native FP64 arithmetic; "
+            "complex128 std_mean cannot be compiled on this backend"
+        )
     sample_device = "cpu" if is_ascend else flag_gems.device
     sample = torch.randn(3, 4, dtype=dtype, device=sample_device)
     inp = sample.to(flag_gems.device).detach().requires_grad_()
