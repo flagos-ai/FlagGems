@@ -53,6 +53,9 @@ def test_negative__low_precision(shape, dtype):
         inp = torch.randint(-100, 100, shape, dtype=dtype, device=flag_gems.device)
 
     ref_inp = utils.to_reference(inp.clone())
+    if flag_gems.vendor_name == "ascend" and dtype == torch.uint8:
+        # aclnnNeg does not accept unsigned byte inputs.
+        ref_inp = ref_inp.cpu()
     ref_out = ref_inp.negative_()
 
     res_out = flag_gems.negative_(inp)
