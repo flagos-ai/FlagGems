@@ -53,6 +53,14 @@ BACKEND_OPS_FILE_RE = re.compile(
     r"^src/flag_gems/runtime/backend/_[^/]+/(?:[^/]+/)*ops/(.+)\.py$"
 )
 TEST_FILE_RE = re.compile(r"^tests/test_(.+)\.py$")
+
+# Private modules used by registered operator implementations, not operator
+# entry points themselves. Keep this list path-exact so every other unresolved
+# generic implementation still requires its own tests.
+OPS_HELPER_OWNERS = {
+    "src/flag_gems/ops/row_topk.py": "topk",
+    "src/flag_gems/ops/selection_radix.py": "topk",
+}
 # Shared utility modules (e.g. src/flag_gems/utils/foreach.py). They have no
 # operator id of their own; they are attributed to the ops modules that import
 # them.
@@ -264,7 +272,12 @@ def resolve_impl_operators(stem: str, filepath: str, all_operators: dict) -> lis
     # exporting several operators (e.g. _foreach_binary_scalar.py). Resolve the
     # real ids from the ops/__init__.py re-exports.
     resolved = resolve_multi_op_impl(filepath, all_operators)
-    return resolved or [op_id]
+    if resolved:
+        return resolved
+    owner = OPS_HELPER_OWNERS.get(filepath)
+    if owner is not None and owner in all_operators:
+        return [owner]
+    return [op_id]
 
 
 def utils_dependents(filepath: str) -> list[str]:
