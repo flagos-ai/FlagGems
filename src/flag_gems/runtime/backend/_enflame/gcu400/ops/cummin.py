@@ -540,7 +540,7 @@ def cummin(
     *,
     out: Union[Tensor, Tuple[Tensor, ...], List[Tensor], None] = None,
 ) -> torch.return_types.cummin:
-    logger.debug("GEMS_ENFLAME CUMMIN")
+    logger.debug("GEMS_ENFLAME_GCU400 CUMMIN")
     assert dim >= -input.ndim and dim < input.ndim, "Invalid dim"
     shape = input.shape
     dim = dim % input.ndim

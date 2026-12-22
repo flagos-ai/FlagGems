@@ -105,10 +105,16 @@ def test_cast_Char_strided(dtype, layout):
     elif layout == "permuted_slice":
         x = x.transpose(0, 3)[::2, :, 1::2, :]
     else:
-        x = x.contiguous(memory_format=torch.channels_last)
-    expected = torch.ops.aten._cast_Char(x)
+        x = x.permute(0, 2, 3, 1).contiguous().permute(0, 3, 1, 2)
     actual = flag_gems.cast_Char(x)
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    if layout == "channels_last" and flag_gems.vendor_name == "ascend":
+        ref = x.permute(0, 2, 3, 1).cpu().permute(0, 3, 1, 2)
+        expected = ref.to(torch.int8)
+        actual_values = actual.permute(0, 2, 3, 1).cpu().permute(0, 3, 1, 2)
+    else:
+        expected = torch.ops.aten._cast_Char(x)
+        actual_values = actual
+    torch.testing.assert_close(actual_values, expected, rtol=0, atol=0)
     assert actual.stride() == expected.stride()
 
 
@@ -170,6 +176,7 @@ def test_cast_Char_requires_grad(requires_grad):
 
 
 @pytest.mark.cast_Char
+@utils._SKIP_COMPLEX
 @pytest.mark.parametrize(
     "dtype", [torch.complex64, pytest.param(torch.complex128, marks=_SKIP_FP64)]
 )
@@ -180,6 +187,14 @@ def test_cast_Char_requires_grad(requires_grad):
         "native composite falls through to topsatenCopy which returns "
         "TOPSATEN_STATUS_NOT_SUPPORT and the csrc check aborts the process, so "
         "the reference leg has no result"
+    ),
+)
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "kunlunxin",
+    reason=(
+        "kunlunxin: native aten::_cast_Char on complex64 is NOT IMPLEMENTED "
+        "(xdnn cast kcomplex64->kint8 unsupported), so the reference leg has "
+        "no result"
     ),
 )
 def test_cast_Char_complex(dtype):

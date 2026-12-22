@@ -87,7 +87,7 @@ _TORCH_COMPLEX_DTYPES = (torch.complex32, torch.complex64, torch.complex128)
 # ---------------------------------------------------------------------------
 def _install_complex_to_shim():
     tensor_to = torch.Tensor.to
-    if getattr(tensor_to, "_flaggems_gcu_complex_safe", False):
+    if getattr(torch, "_flaggems_gcu_shim_sparse_coo_to", False):
         return
 
     def _complex_safe_to(self, *args, **kwargs):
@@ -113,6 +113,7 @@ def _install_complex_to_shim():
 
     _complex_safe_to._flaggems_gcu_complex_safe = True
     torch.Tensor.to = _complex_safe_to
+    torch._flaggems_gcu_shim_sparse_coo_to = True
 
 
 # ---------------------------------------------------------------------------
@@ -169,7 +170,7 @@ def _invariants_need_cpu_validation(indices, kwargs):
 
 def _install_sparse_coo_factory_shim():
     factory = torch.sparse_coo_tensor
-    if getattr(factory, "_flaggems_gcu_sparse_coo_safe", False):
+    if getattr(torch, "_flaggems_gcu_sparse_coo_factory_safe", False):
         return
 
     def _validate_invariants_on_cpu(indices, values, size, kwargs):
@@ -218,6 +219,7 @@ def _install_sparse_coo_factory_shim():
 
     _sparse_coo_safe_factory._flaggems_gcu_sparse_coo_safe = True
     torch.sparse_coo_tensor = _sparse_coo_safe_factory
+    torch._flaggems_gcu_sparse_coo_factory_safe = True
 
 
 _install_complex_to_shim()
@@ -387,7 +389,7 @@ def sparse_coo_tensor(
     index normalization routes through CPU because on-device complex casts
     abort the process (torch_gcu P21).
     """
-    logger.debug("GEMS_ENFLAME SPARSE_COO_TENSOR")
+    logger.debug("GEMS_ENFLAME_GCU400 SPARSE_COO_TENSOR")
     if layout is not None and layout != torch.sparse_coo:
         raise RuntimeError(f"expected sparse layout, but got layout {layout}")
     if not isinstance(indices, torch.Tensor) or not isinstance(values, torch.Tensor):

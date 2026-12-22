@@ -39,6 +39,7 @@ def _check_indices_kernel(
     nnz,
     cs,
     ps,
+    verdict_ptr,
     BSHAPE: tl.constexpr,
     CSTRIDES: tl.constexpr,
     PSTRIDES: tl.constexpr,
@@ -84,12 +85,11 @@ def _check_indices_kernel(
             tl.int64
         )
         bad |= mask & ((val < 0) | (val >= dim) | (predecessor & (prev >= val)))
-    # Always launched with debug=True: this is the actual error path, not an
-    # unused verdict written to scratch memory. Like ATen CUDA, it is async.
-    tl.device_assert(
-        tl.max(bad.to(tl.int32), 0) == 0,
-        "invalid sparse compressed indices: bounds, endpoints, or sorted distinct entries",
-    )
+    # Publish the verdict instead of asserting on the device: a failed
+    # device-side assert is not portable (MACA does not surface its message and
+    # the call either hangs or reports an illegal memory access, losing the
+    # reason). The host reads this counter and raises the same error text.
+    tl.atomic_add(verdict_ptr, tl.max(bad.to(tl.int32), 0))
 
 
 def _check_indices(is_crow, compressed_idx, plain_idx, cdim, dim, nnz):
@@ -140,6 +140,7 @@ def _check_indices(is_crow, compressed_idx, plain_idx, cdim, dim, nnz):
     for extent in batch_shape:
         count *= extent
     if count:
+        verdict = torch.zeros(1, dtype=torch.int32, device=compressed_idx.device)
         with torch_device_fn.device(compressed_idx.device):
             _check_indices_kernel[(max(cdim, 1) * count,)](
                 compressed_idx,
@@ -149,12 +150,19 @@ def _check_indices(is_crow, compressed_idx, plain_idx, cdim, dim, nnz):
                 nnz,
                 compressed_idx.stride(-1),
                 plain_idx.stride(-1),
+                verdict,
                 BSHAPE=tuple(batch_shape),
                 CSTRIDES=compressed_idx.stride()[:-1],
                 PSTRIDES=plain_idx.stride()[:-1],
                 BLOCK=_BLOCK,
                 num_warps=4,
-                debug=True,
+            )
+        # Reading the scalar synchronizes, so the validation error is raised on
+        # the host with a deterministic message on every backend.
+        if verdict.item() != 0:
+            raise RuntimeError(
+                "invalid sparse compressed indices: bounds, endpoints, or "
+                "sorted distinct entries"
             )
 
 

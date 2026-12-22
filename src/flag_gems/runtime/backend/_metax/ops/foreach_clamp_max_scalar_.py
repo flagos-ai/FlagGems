@@ -28,11 +28,14 @@ else falls back to one launch per tensor with a flat or collapsed-dimension
 strided kernel.
 """
 
+import logging
 import struct
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 try:
     # The flagtree fork prepends two distributed-runtime pointers to the launch
@@ -310,6 +313,7 @@ def _run_one(t, scalar):
 
 
 def foreach_clamp_max_scalar_(self, scalar):
+    logger.debug("GEMS_METAX FOREACH_CLAMP_MAX_SCALAR_")
     if not isinstance(self, (list, tuple)):
         raise TypeError(
             "_foreach_clamp_max_() received an invalid combination of "

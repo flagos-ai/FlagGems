@@ -181,10 +181,13 @@ def test_exponential_consecutive_calls_advance_generator(backend, seed, size, dt
     """
     first, second = _consecutive_exponential_samples(backend, seed, size, dtype)
 
-    # Values drawn from a replayed counter are bit-identical, so counting how
-    # many of the second draw's values already appeared in the first draw
-    # detects the reuse without depending on the internal tile size.
-    repeated = torch.isin(second, first).float().mean().item()
+    def adjacent_pairs(samples):
+        bits = samples.cpu().float().view(torch.int32).to(torch.int64)
+        return (bits[:-1] << 32) | (bits[1:] & 0xFFFFFFFF)
+
+    repeated = (
+        torch.isin(adjacent_pairs(second), adjacent_pairs(first)).float().mean().item()
+    )
     assert repeated < 0.5, (
         f"{backend} seed={seed} size={size} dtype={dtype}: {repeated:.2%} of the "
         "second draw repeats values from the first draw; consecutive calls must "
