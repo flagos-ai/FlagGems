@@ -19,8 +19,6 @@ from typing import Any, Callable, List, Mapping, Tuple
 
 import torch
 
-import flag_gems
-from flag_gems import runtime
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.code_cache import code_cache_dir
 from flag_gems.utils.code_utils import IndentedBuffer, write_atomic
@@ -32,54 +30,17 @@ from flag_gems.utils.shape_utils import (
 
 logger = logging.getLogger(__name__)
 
-# The reduce overloads (aten::scatter.reduce / aten::scatter_.reduce) delegate to
-# the vendor runtime's own implementation, captured at import time (before
-# FlagGems registers its overrides inside use_gems).  The generated Triton
-# kernel reduces through GM atomics, which on P800 are ~115 ns/element (~10x
-# slower than the native ~10 ns/element), miscompile for a scatter dim >= 8192,
-# reject fp16 atomic_mul, and bfloat16 was a hard assert.  The vendor kernel is
-# the reference implementation and keeps the full dtype/dim/alias contract.
-# Same capture + call_boxed pattern as multiply_ / conv_transpose3d.
-_CAN_CAPTURE_NATIVE_KERNEL = hasattr(torch.library, "get_kernel")
-_NATIVE_SCATTER_REDUCE = None
-_NATIVE_SCATTER_REDUCE_ = None
-if _CAN_CAPTURE_NATIVE_KERNEL:
-    try:
-        _NATIVE_SCATTER_REDUCE = torch.library.get_kernel(
-            torch.ops.aten.scatter.reduce, runtime.device.dispatch_key
-        )
-        _NATIVE_SCATTER_REDUCE_ = torch.library.get_kernel(
-            torch.ops.aten.scatter_.reduce, runtime.device.dispatch_key
-        )
-    except Exception:  # pragma: no cover - older torch / backend
-        _NATIVE_SCATTER_REDUCE = None
-        _NATIVE_SCATTER_REDUCE_ = None
-_NATIVE_KEY_SET = torch._C.DispatchKeySet(
-    getattr(torch._C.DispatchKey, runtime.device.dispatch_key)
-)
 
-
-def _use_native_reduce(kernel, reduce):
-    # The captured scatter.reduce/scatter_.reduce entries are the vendor's
-    # composite implementations, which internally redispatch helper ops such
-    # as clone/_copy_from_and_resize.  While FlagGems has its own overrides
-    # registered (use_gems / only_enable), those helpers would be intercepted;
-    # fall back to the local implementation in that case.
-    return (
-        kernel is not None
-        and reduce is not None
-        and getattr(flag_gems, "current_work_registrar", None) is None
-    )
-
-
+# Both the direct entry points (`flag_gems.scatter` / `flag_gems.scatter_`) and
+# the registered ATen overloads (`aten::scatter.reduce` /
+# `aten::scatter_.reduce`) run the same FlagGems reduction logic below.  Low
+# precision inputs accumulate through an fp32 workspace so repeated-index
+# reductions round once instead of at every atomic update.
 def _needs_fp32_workspace(inp, reduce):
-    # bfloat16 has no GM atomics on this backend and this Triton build rejects
-    # fp16 atomic_mul; both reduce through an fp32 workspace (same strategy as
-    # the generic ops/scatter.py, Issue #7828).
-    return reduce is not None and (
-        inp.dtype == torch.bfloat16
-        or (inp.dtype == torch.float16 and reduce == "multiply")
-    )
+    # bfloat16 has no GM atomics on this backend, this Triton build rejects
+    # fp16 atomic_mul, and fp16 atomic_add rounds on every update of a repeated
+    # index.  Reduce fp16/bf16 through an fp32 workspace and cast once.
+    return reduce is not None and inp.dtype in (torch.float16, torch.bfloat16)
 
 
 def _reduce_workspace(inp, dim, index, src, reduce, inplace):
@@ -95,6 +56,10 @@ def _reduce_workspace(inp, dim, index, src, reduce, inplace):
     return out.to(inp.dtype)
 
 
+def _max_tensor_offset(t):
+    return sum(abs(st) * max(sz - 1, 0) for st, sz in zip(t.stride(), t.size()))
+
+
 def _scatter_launch(inp, dim, index, src, reduce, out):
     src_strided = src.as_strided(index.shape, src.stride())
     inp_restrided = restride_dim(inp, dim, index.shape)
@@ -102,20 +67,34 @@ def _scatter_launch(inp, dim, index, src, reduce, out):
     dim_stride = inp.stride(dim)
     N = index.numel()
 
-    int32_size_dim = lambda x: x.stride(dim) * x.size(dim) < 2**32
-    use_int32_offset = all(map(int32_size_dim, (inp, index, src)))
-
-    _scatter_func(
-        src_strided,
-        index,
-        inp_restrided,
-        out,
-        dim_size,
-        dim_stride,
-        N,
-        reduce,
-        int32_offset=use_int32_offset,
-    )
+    if reduce is None:
+        int32_size_dim = lambda x: x.stride(dim) * x.size(dim) < 2**32
+        use_int32_offset = all(map(int32_size_dim, (inp, index, src)))
+        _scatter_func(
+            src_strided,
+            index,
+            inp_restrided,
+            out,
+            dim_size,
+            dim_stride,
+            N,
+            reduce,
+            int32_offset=use_int32_offset,
+        )
+    else:
+        use_int32_offset = all(
+            _max_tensor_offset(t) < 2**31 for t in (inp, index, src_strided)
+        )
+        _scatter_reduce_func(
+            src_strided,
+            index,
+            inp_restrided,
+            out,
+            dim,
+            dim_stride,
+            reduce,
+            int32_offset=use_int32_offset,
+        )
     return out
 
 
@@ -461,6 +440,261 @@ class ScatterFunction:
 _scatter_func = ScatterFunction()
 
 
+# ---- reduce scatter (aten::scatter.reduce / scatter_.reduce) -----------------
+# Triton XPU global atomics are not reliable when several programs update the
+# same address (duplicate indices lose updates), while atomics inside one
+# program are exact.  The reduce kernel therefore assigns one program to each
+# group of output coordinates sharing the non-dim index coordinates: its
+# updates all target that group's output row, so programs never contend on the
+# same address, and duplicate indices are reduced correctly by intra-program
+# atomics.
+def generate_scatter_reduce_kernel(
+    rank: int,
+    kernel_name: str,
+    code: IndentedBuffer,
+) -> IndentedBuffer:
+    group_rank = rank - 1
+    do_not_specialize = [
+        "'dim_stride'",
+        "'index_dim_stride'",
+        "'src_dim_stride'",
+        "'K'",
+    ]
+    for i in range(group_rank):
+        do_not_specialize.extend(
+            [
+                f"'inp_stride_{i}'",
+                f"'index_stride_{i}'",
+                f"'src_stride_{i}'",
+                f"'group_shape_{i}'",
+            ]
+        )
+    code.newline()
+    code.writeline("@libentry()")
+    code.writeline(f"@triton.jit(do_not_specialize=[{', '.join(do_not_specialize)}])")
+    code.writeline(f"def {kernel_name}(")
+    with code.indent():
+        code.writeline("src_strided,")
+        code.writeline("index,")
+        code.writeline("out,")
+        for i in range(group_rank):
+            code.writeline(f"inp_stride_{i},")
+        for i in range(group_rank):
+            code.writeline(f"index_stride_{i},")
+        for i in range(group_rank):
+            code.writeline(f"src_stride_{i},")
+        for i in range(group_rank):
+            code.writeline(f"group_shape_{i},")
+        code.writeline("dim_stride,")
+        code.writeline("index_dim_stride,")
+        code.writeline("src_dim_stride,")
+        code.writeline("K,")
+        code.writeline("IS_ADD: tl.constexpr,")
+        code.writeline("IS_MUL: tl.constexpr,")
+        code.writeline("INT32_OFFSET: tl.constexpr,")
+        code.writeline("BLOCK: tl.constexpr,")
+    code.writeline("):")
+    with code.indent():
+        code.writeline("gid = tl.program_id(0)")
+        code.writeline("if not INT32_OFFSET:")
+        with code.indent():
+            code.writeline("gid = gid.to(tl.int64)")
+        scalar_names = []
+        for i in range(group_rank):
+            scalar_names.append(f"inp_stride_{i}")
+        for i in range(group_rank):
+            scalar_names.append(f"index_stride_{i}")
+        for i in range(group_rank):
+            scalar_names.append(f"src_stride_{i}")
+        for i in range(group_rank):
+            scalar_names.append(f"group_shape_{i}")
+        scalar_names.extend(["dim_stride", "index_dim_stride", "src_dim_stride", "K"])
+        code.writeline("if INT32_OFFSET:")
+        with code.indent():
+            for name in scalar_names:
+                code.writeline(f"{name} = {name}.to(tl.int32)")
+        code.writeline("else:")
+        with code.indent():
+            for name in scalar_names:
+                code.writeline(f"{name} = {name}.to(tl.int64)")
+        code.writeline("inp_base = gid * 0")
+        code.writeline("index_base = gid * 0")
+        code.writeline("src_base = gid * 0")
+        code.writeline("cur = gid")
+        for i in range(group_rank)[::-1]:
+            code.writeline(f"coord = cur % group_shape_{i}")
+            code.writeline(f"cur = cur // group_shape_{i}")
+            code.writeline(f"inp_base += coord * inp_stride_{i}")
+            code.writeline(f"index_base += coord * index_stride_{i}")
+            code.writeline(f"src_base += coord * src_stride_{i}")
+        code.writeline("offs = tl.arange(0, BLOCK)")
+        code.writeline("for start in range(0, K, BLOCK):")
+        with code.indent():
+            code.writeline("pos = start + offs")
+            code.writeline("mask = pos < K")
+            # Masked loads on this backend do not reliably apply `other=`,
+            # so clamp the address (tail lanes reuse the last valid element).
+            code.writeline("safe_pos = tl.minimum(pos, K - 1)")
+            code.writeline(
+                "cur_src = tl.load(src_strided + src_base + safe_pos * src_dim_stride, "
+                "mask=mask, other=0)"
+            )
+            code.writeline(
+                "cur_index = tl.load(index + index_base + safe_pos * index_dim_stride, "
+                "mask=mask, other=0)"
+            )
+            code.writeline("if INT32_OFFSET:")
+            with code.indent():
+                code.writeline("cur_index = cur_index.to(tl.int32)")
+            code.writeline("else:")
+            with code.indent():
+                code.writeline("cur_index = cur_index.to(tl.int64)")
+            code.writeline("target = inp_base + cur_index * dim_stride")
+            code.writeline("if IS_ADD:")
+            with code.indent():
+                code.writeline(
+                    "tl.atomic_add(out + target, cur_src, mask=mask, sem='relaxed')"
+                )
+            code.writeline("elif IS_MUL:")
+            with code.indent():
+                code.writeline(
+                    "tl.atomic_mul(out + target, cur_src, mask=mask, sem='relaxed')"
+                )
+            code.writeline("else:")
+            with code.indent():
+                code.writeline("tl.store(out + target, cur_src, mask=mask)")
+    code.newline()
+    code.newline()
+    return code
+
+
+def generate_scatter_reduce_wrapper(
+    rank: int,
+    wrapper_name: str,
+    kernel_name: str,
+    code: IndentedBuffer,
+) -> IndentedBuffer:
+    group_rank = rank - 1
+    code.writeline(
+        f"def {wrapper_name}(src_strided, index, inp, out, dim, dim_stride, "
+        "reduce, int32_offset=None):"
+    )
+    with code.indent():
+        code.writeline("index_shapes = list(index.shape)")
+        code.writeline("K = index_shapes[dim]")
+        code.writeline("N = index.numel()")
+        code.writeline("if K == 0 or N == 0:")
+        with code.indent():
+            code.writeline("return out")
+        code.writeline("G = N // K")
+        code.writeline("inp_strides = list(inp.stride())")
+        code.writeline("index_strides = list(index.stride())")
+        code.writeline("src_strides = list(src_strided.stride())")
+        code.writeline("g_shapes = []")
+        code.writeline("g_inp_strides = []")
+        code.writeline("g_index_strides = []")
+        code.writeline("g_src_strides = []")
+        code.writeline("for _d in range(len(index_shapes)):")
+        with code.indent():
+            code.writeline("if _d == dim:")
+            with code.indent():
+                code.writeline("continue")
+            code.writeline("g_shapes.append(index_shapes[_d])")
+            code.writeline("g_inp_strides.append(inp_strides[_d])")
+            code.writeline("g_index_strides.append(index_strides[_d])")
+            code.writeline("g_src_strides.append(src_strides[_d])")
+        code.writeline('IS_ADD = reduce == "add"')
+        code.writeline('IS_MUL = reduce == "multiply"')
+        code.writeline(
+            "int32_offset = True if int32_offset is None else bool(int32_offset)"
+        )
+        code.writeline("block = max(64, min(triton.next_power_of_2(K), 1024))")
+        code.writeline(f"{kernel_name}[(G,)](")
+        with code.indent():
+            code.writeline("src_strided, index, out,")
+            if group_rank > 0:
+                code.writeline(
+                    ", ".join(f"g_inp_strides[{i}]" for i in range(group_rank)) + ","
+                )
+                code.writeline(
+                    ", ".join(f"g_index_strides[{i}]" for i in range(group_rank)) + ","
+                )
+                code.writeline(
+                    ", ".join(f"g_src_strides[{i}]" for i in range(group_rank)) + ","
+                )
+                code.writeline(
+                    ", ".join(f"g_shapes[{i}]" for i in range(group_rank)) + ","
+                )
+            code.writeline("dim_stride,")
+            code.writeline("index_strides[dim],")
+            code.writeline("src_strides[dim],")
+            code.writeline("K,")
+            code.writeline("IS_ADD=IS_ADD,")
+            code.writeline("IS_MUL=IS_MUL,")
+            code.writeline("INT32_OFFSET=int32_offset,")
+            code.writeline("BLOCK=block,")
+        code.writeline(")")
+        code.writeline("return out")
+    return code
+
+
+def generate_scatter_reduce_code(
+    inputs: Tuple[Any],
+    wrapper_name: str,
+    kernel_name: str,
+    code: IndentedBuffer,
+) -> IndentedBuffer:
+    shape = inputs[1].shape
+    rank = len(shape)
+
+    code = generate_imports(code)
+    code = generate_scatter_reduce_kernel(rank, kernel_name, code)
+    code = generate_scatter_reduce_wrapper(rank, wrapper_name, kernel_name, code)
+    return code
+
+
+class ScatterReduceFunction:
+    def __init__(self):
+        self.pid = os.getpid()
+        self.overloads: Mapping[str, Callable] = {}
+
+    def __call__(self, *args, **kwargs):
+        key = f"{self.arg_key(*args)}"
+        if key in self.overloads:
+            overload = self.overloads[key]
+        else:
+            code = IndentedBuffer()
+            code = generate_scatter_reduce_code(
+                args,
+                "_scatter_reduce_wrapper",
+                "_scatter_reduce_jit_function",
+                code,
+            )
+
+            file_name = f"scatter_legacy_reduce_rank_{key}.py"
+            file_path = code_cache_dir() / file_name
+            write_atomic(file_path, code.getvalue())
+
+            spec = importlib.util.spec_from_file_location(
+                f"_gen_scatter_legacy_reduce_module_rank_{key}",
+                file_path,
+            )
+            m = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(m)
+            overload = getattr(m, "_scatter_reduce_wrapper")
+            self.overloads[key] = overload
+
+        return overload(*args, **kwargs)
+
+    def arg_key(self, *args):
+        tensors = [item for item in args if torch.is_tensor(item)]
+        max_rank = max(item.ndim for item in tensors)
+        return max_rank
+
+
+_scatter_reduce_func = ScatterReduceFunction()
+
+
 # ---- tle.raw LM-staging fast path for innermost-dim scatter_src ---------------
 # The codegen kernel below lowers the data-dependent scatter store to a discrete
 # (stride == -1) per-element GM store.  Staging the output row in local memory,
@@ -712,10 +946,6 @@ def _tle_scatter_src(inp, dim, index, src):
 
 def scatter(inp, dim, index, src, reduce=None):
     logger.debug("GEMS_KUNLUNXIN SCATTER")
-    if _use_native_reduce(_NATIVE_SCATTER_REDUCE, reduce):
-        return _NATIVE_SCATTER_REDUCE.call_boxed(
-            _NATIVE_KEY_SET, inp, dim, index, src, reduce=reduce
-        )
     if dim < 0:
         dim += inp.ndim
 
@@ -740,10 +970,6 @@ def scatter(inp, dim, index, src, reduce=None):
 
 def scatter_(inp, dim, index, src, reduce=None):
     logger.debug("GEMS_KUNLUNXIN SCATTER_")
-    if _use_native_reduce(_NATIVE_SCATTER_REDUCE_, reduce):
-        return _NATIVE_SCATTER_REDUCE_.call_boxed(
-            _NATIVE_KEY_SET, inp, dim, index, src, reduce=reduce
-        )
     if dim < 0:
         dim += inp.ndim
 
