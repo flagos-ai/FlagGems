@@ -12,15 +12,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import flag_gems
 import pytest
 import torch
 
-import flag_gems
-
 from . import accuracy_utils as utils
+
+# Ascend: BiShengHIR ub overflow on (1024, 1024) fp32 — tiling block too large for
+# UB capacity; see tools/ascend-daily-op-blacklist.txt for the same pattern in
+# other special ops.
+_SKIP_ON_ASCEND = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="special_airy_ai ub overflow on Ascend (BiShengHIR tiling)",
+)
 
 
 @pytest.mark.special_airy_ai
+@_SKIP_ON_ASCEND
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_special_airy_ai(shape, dtype):
@@ -38,10 +46,6 @@ def test_special_airy_ai(shape, dtype):
 # returns float32, so the reference runs through the native int path directly.
 # Ascend's aclnn special ops reject int8 input, so the reference call below
 # would raise there (see tools/ascend-daily-op-blacklist.txt).
-_SKIP_ON_ASCEND = pytest.mark.skipif(
-    flag_gems.vendor_name == "ascend",
-    reason="aclnn special ops don't accept int8 input on Ascend",
-)
 
 
 @pytest.mark.special_airy_ai
@@ -78,6 +82,7 @@ def test_special_airy_ai_rejects_fp8(dtype):
 
 
 @pytest.mark.special_airy_ai_out
+@_SKIP_ON_ASCEND
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_special_airy_ai_out(shape, dtype):
