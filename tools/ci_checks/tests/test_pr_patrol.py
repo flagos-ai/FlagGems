@@ -431,3 +431,65 @@ def test_existing_dashboard_is_updated_in_place(patrol, monkeypatch):
         {"body": "new report"},
     )
     assert request.call_count == 3
+
+
+@pytest.mark.parametrize(
+    "created_at,exempt",
+    [
+        ("2026-12-21T12:31:20Z", True),
+        ("2026-12-21T12:31:21Z", False),
+        ("2026-12-21T12:31:22Z", False),
+        ("2026-12-21T20:31:20+08:00", True),
+        (None, False),
+    ],
+)
+def test_template_cutoff_boundary(patrol, created_at, exempt):
+    assert patrol.check_pr_body("", created_at)[0] is exempt
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_template_age_only_exempts_body_not_required_ci(patrol, legacy):
+    from datetime import datetime, timezone
+
+    now = datetime(2026, 12, 22, tzinfo=timezone.utc)
+    required = {
+        "__typename": "CheckRun",
+        "name": "rule-check-required",
+        "status": "COMPLETED",
+        "conclusion": "SUCCESS",
+    }
+    pr = classification_pr(
+        [required],
+        createdAt="2026-12-21T12:31:20Z" if legacy else "2026-12-21T12:31:21Z",
+        updatedAt="2026-12-22T00:00:00Z",
+        body="old format description",
+    )
+    label, reason, _ = patrol.classify_pr(pr, now)
+    assert label == ("status/needs-review" if legacy else "status/needs-info")
+    required["conclusion"] = "FAILURE"
+    assert patrol.classify_pr(pr, now)[0] == "status/ci-failed"
+    required["name"] = "other-check"
+    required["conclusion"] = "SUCCESS"
+    assert patrol.classify_pr(pr, now)[0] == "status/needs-info"
+
+
+@pytest.mark.parametrize(
+    "created_at,exit_code", [("2026-12-21T12:31:20Z", 0), ("2026-12-21T12:31:21Z", 1)]
+)
+def test_template_cli_uses_event_creation_time(
+    patrol, monkeypatch, tmp_path, created_at, exit_code
+):
+    import json
+
+    import check_pr_body
+
+    event = tmp_path / "event.json"
+    event.write_text(
+        json.dumps(
+            {"pull_request": {"created_at": created_at, "body": "legacy description"}}
+        )
+    )
+    monkeypatch.setattr(
+        "sys.argv", ["check_pr_body", "--strict", "--event-path", str(event)]
+    )
+    assert check_pr_body.main() == exit_code

@@ -275,7 +275,7 @@ def classify_pr(pr: Dict[str, Any], now: datetime) -> Tuple[str, str, List[str]]
     unresolved_count = sum(1 for t in threads if not t.get("isResolved"))
 
     ci_state, req_state, failed_checks = summarize_checks(pr)
-    body_ok, missing_body = check_pr_body(pr.get("body") or "")
+    body_ok, missing_body = check_pr_body(pr.get("body") or "", pr.get("createdAt"))
 
     reasons: List[str] = []
 
