@@ -518,6 +518,32 @@ bmm:
       GROUP_M: 2
     num_warps: 4
     num_stages: 3
+log_normal:
+  - META:
+      BLOCK: 256
+    num_warps: 8
+    num_stages: 2
+  - META:
+      BLOCK: 512
+    num_warps: 4
+    num_stages: 2
+  - META:
+      BLOCK: 512
+    num_warps: 8
+    num_stages: 3
+  - META:
+      BLOCK: 1024
+    num_warps: 4
+    num_stages: 2
+  - META:
+      BLOCK: 1024
+    num_warps: 8
+    num_stages: 3
+  - META:
+      BLOCK: 1024
+    num_warps: 8
+    num_stages: 4
+
 log_softmax:
   - META:
       BLOCK_M: 8
@@ -3880,6 +3906,26 @@ quantized_max_pool1d:
       BLOCK_L: 1024
     num_warps: 8
     num_stages: 2
+
+_clamp_backward:
+  - META:
+      BLOCK: 512
+    num_warps: 2
+  - META:
+      BLOCK: 1024
+    num_warps: 4
+  - META:
+      BLOCK: 2048
+    num_warps: 4
+  - META:
+      BLOCK: 2048
+    num_warps: 8
+  - META:
+      BLOCK: 4096
+    num_warps: 8
+  - META:
+      BLOCK: 8192
+    num_warps: 8
 
 quantized_max_pool3d:
   - META:
