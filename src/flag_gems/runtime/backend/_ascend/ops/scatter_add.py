@@ -711,6 +711,15 @@ def _run(inp, dim, index, src, out):
 
 def scatter_add(inp, dim, index, src):
     logger.debug("GEMS_ASCEND SCATTER_ADD")
+    # Normalize only scalar layouts. The existing kernels expect a real axis.
+    if min(inp.ndim, index.ndim, src.ndim) == 0 and all(
+        t.ndim <= 1 and t.numel() == 1 for t in (inp, index, src)
+    ):
+        if dim not in (-1, 0):
+            raise IndexError("dimension out of range for scalar scatter")
+        return scatter_add(
+            inp.reshape(1), dim, index.reshape(1), src.reshape(1)
+        ).reshape(inp.shape)
     out = torch.empty(inp.shape, dtype=inp.dtype, device=inp.device)
     return _run(inp, dim, index, src, out)
 
