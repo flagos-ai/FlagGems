@@ -142,5 +142,6 @@ def conv_nd_gemm(input, weight, bias, stride, padding, dilation, groups):
     # contiguous tensor; make that explicit for the caller's device contract.
     out = out.contiguous()
     if bias is not None:
-        out = out + bias.to(out.dtype).reshape(1, cout, *([1] * nd))
+        bias_view = bias.to(out.dtype).reshape(1, cout, *([1] * nd))
+        out = flag_gems.add(out, bias_view)
     return out

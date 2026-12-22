@@ -27,10 +27,9 @@ chooses the padded spatial layout (width / output-height padding) so that the
 GEMM N tile is a large multiple of 64 and the total padded compute stays
 bounded; 1-D convolutions use an unpadded masked-load variant (the mask is a
 plain interval comparison on an affine vector).  Depthwise convolution is
-expressed as groups=1 with a cached block-diagonal dense weight.  Shape plans,
-weight transforms, kernel launchers and the padded-input layout are cached and
-keyed on tensor identity/version so repeated calls with unmodified operands
-skip the setup work.
+expressed as groups=1 with a block-diagonal dense weight.  Only shape plans are
+cached; weight transforms and padded inputs are rebuilt per call so device
+writes or inference-mode tensors can never reuse stale values.
 """
 
 import logging
@@ -38,6 +37,8 @@ import logging
 import torch
 import triton
 import triton.language as tl
+
+from flag_gems.runtime import torch_device_fn
 
 from .pad import constant_pad_nd
 
@@ -192,9 +193,30 @@ def strip_k(
     tl.store(dst + off, v, mask=m)
 
 
-_WC = {}
+@triton.jit
+def dense_depthwise_weight_kernel(
+    w_ptr,
+    out_ptr,
+    total,
+    cin,
+    ksize,
+    BLOCK: tl.constexpr,
+):
+    # Build the block-diagonal dense weight (cin, cin, *kernel) from a
+    # depthwise weight (cin, 1, *kernel) in one pass.
+    idx = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    m = idx < total
+    safe = tl.where(m, idx, 0)
+    k = safe % ksize
+    q = safe // ksize
+    ic = q % cin
+    oc = q // cin
+    val = tl.load(w_ptr + oc * ksize + k, mask=m, other=0.0)
+    val = tl.where(oc == ic, val, 0.0)
+    tl.store(out_ptr + idx, val, mask=m)
+
+
 _PLANS = {}
-_MAX_CACHE = 256
 
 
 def _p2_div(n, cap):
@@ -243,23 +265,6 @@ def _split_tiles(S_int, max_bn):
 
 
 def _build_wflat(w, nd, kernel, cpg_pad):
-    key = (
-        "wf",
-        w.data_ptr(),
-        w._version,
-        tuple(w.shape),
-        w.dtype,
-        str(w.device),
-        nd,
-        cpg_pad,
-    )
-    ent = _WC.get(key)
-    if (
-        ent is not None
-        and ent[0].data_ptr() == w.data_ptr()
-        and ent[0]._version == w._version
-    ):
-        return ent[1]
     cout, cpg = w.shape[0], w.shape[1]
     if nd == 2:
         arr = (
@@ -277,144 +282,20 @@ def _build_wflat(w, nd, kernel, cpg_pad):
     else:
         out = torch.zeros((cout, ntaps, cpg_pad), device=w.device, dtype=w.dtype)
         out[:, :, :cpg] = arr
-    wflat = out.reshape(cout, ntaps * cpg_pad).contiguous()
-    if len(_WC) >= _MAX_CACHE:
-        _WC.pop(next(iter(_WC)))
-    _WC[key] = (w, wflat)
-    return wflat
+    return out.reshape(cout, ntaps * cpg_pad).contiguous()
 
 
 def _dense_depthwise(w, kernel, cout, cin):
-    key = ("dw", w.data_ptr(), w._version, tuple(w.shape), w.dtype, str(w.device))
-    ent = _WC.get(key)
-    if (
-        ent is not None
-        and ent[0].data_ptr() == w.data_ptr()
-        and ent[0]._version == w._version
-    ):
-        return ent[1]
-    wd = torch.zeros((cout, cin, *kernel), device=w.device, dtype=w.dtype)
-    for gi in range(cout):
-        wd[gi, gi] = w[gi, 0]
-    if len(_WC) >= _MAX_CACHE:
-        _WC.pop(next(iter(_WC)))
-    _WC[key] = (w, wd)
+    ksize = 1
+    for k in kernel:
+        ksize *= k
+    wd = torch.empty((cout, cin, *kernel), device=w.device, dtype=w.dtype)
+    total = cout * cin * ksize
+    block = 1024
+    dense_depthwise_weight_kernel[(triton.cdiv(total, block),)](
+        w, wd, total, cin, ksize, BLOCK=block
+    )
     return wd
-
-
-def _raw_stream(dev):
-    try:
-        return torch._C._cuda_getCurrentRawStream(dev)
-    except Exception:
-        try:
-            return torch.cuda.current_stream().cuda_stream
-        except Exception:
-            return None
-
-
-def _launcher_cls():
-    try:
-        drv = triton.runtime.driver.active
-        return getattr(drv, "launcher_cls_xpu", None) or getattr(
-            drv, "launcher_cls", None
-        )
-    except Exception:
-        return None
-
-
-def _capture_and_delegate(plain):
-    """Run ``plain`` once and capture the compiled kernel's launcher + args."""
-    launcher_cls = _launcher_cls()
-    if launcher_cls is None:
-        plain()
-        return None
-    cap = {"orig_calls": launcher_cls.__call__}
-
-    def call_hook(lself, *a, **k):
-        if "launcher" not in cap:
-            cap["launcher"] = lself
-            orig_launch = lself.launch
-
-            def launch_hook(*la):
-                if "a2" not in cap:
-                    cap["a2"] = tuple(la)
-                return orig_launch(*la)
-
-            cap["orig_launch"] = orig_launch
-            lself.launch = launch_hook
-        return cap["orig_calls"](lself, *a, **k)
-
-    launcher_cls.__call__ = call_hook
-    try:
-        plain()
-    finally:
-        launcher_cls.__call__ = cap["orig_calls"]
-        lself = cap.get("launcher")
-        if lself is not None and "orig_launch" in cap:
-            try:
-                lself.launch = cap["orig_launch"]
-            except Exception:
-                pass
-    if "a2" not in cap:
-        return None
-    return cap
-
-
-def _record_launch(cap, ntensor, dev):
-    a2 = cap.get("a2")
-    launcher = cap.get("launcher")
-    if a2 is None or launcher is None:
-        return None
-    tpos = [i for i, v in enumerate(a2) if isinstance(v, torch.Tensor)]
-    if len(tpos) != ntensor:
-        return None
-    a = list(a2)
-    aligns = []
-    for i in tpos:
-        ptr = a[i].data_ptr()
-        aligns.append(ptr & 15)
-    for i in tpos:
-        a[i] = None
-    return {
-        "launcher": launcher,
-        "a2": tuple(a),
-        "tpos": tuple(tpos),
-        "aligns": tuple(aligns),
-        "stream": _raw_stream(dev),
-        "dev": dev,
-    }
-
-
-def _replay_launch(rec, tensors):
-    if _raw_stream(rec["dev"]) != rec["stream"]:
-        raise RuntimeError("stream changed")
-    a = list(rec["a2"])
-    for i, t, al in zip(rec["tpos"], tensors, rec["aligns"]):
-        if t.data_ptr() & 15 != al:
-            raise RuntimeError("alignment changed")
-        a[i] = t
-    rec["launcher"].launch(*a)
-
-
-def _launch_with_cache(holder, key, ntensor, dev, plain, tensors):
-    rec = holder.get(key)
-    if rec is not None:
-        try:
-            _replay_launch(rec, tensors)
-            return
-        except Exception:
-            holder.pop(key, None)
-    cap = _capture_and_delegate(plain)
-    if cap is not None:
-        rec2 = _record_launch(cap, ntensor, dev)
-        if rec2 is not None:
-            if len(holder) >= _MAX_CACHE:
-                holder.pop(next(iter(holder)))
-            holder[key] = rec2
-            return
-    # capture unavailable: plain was already called if cap is not None
-    if cap is None:
-        plain()
 
 
 def _make_plan(n, cin, cout, cpg, kernel, padding, dilation, out_sp, nd, x_dtype, cfg):
@@ -668,71 +549,36 @@ def _fast_conv_1d(x, w, bias, padding, dilation, cfg):
     bptr = bias if bias is not None else y
     has_bias = bias is not None
     grid = (plan["out_w"] // plan["BN"], cout // plan["BM"], n)
-    dev = x.device.index if x.device.index is not None else 0
-    tensors = (x, wflat, y, bptr)
-
-    def plain():
-        fp_gemm_1dm[grid](
-            x,
-            wflat,
-            y,
-            bptr,
-            x.stride(0),
-            x.stride(1),
-            wflat.stride(0),
-            y.stride(0),
-            y.stride(1),
-            plan["ntaps"],
-            plan["kblk"],
-            KW=plan["KW"],
-            DW=plan["DW"],
-            PW=plan["PW"],
-            W_in=plan["W_in"],
-            BM=plan["BM"],
-            BN=plan["BN"],
-            BK=plan["BK"],
-            IEEE=(x.dtype == torch.float32),
-            HAS_BIAS=has_bias,
-            num_warps=plan["nw"],
-            num_stages=plan["ns"],
-        )
-
-    holder = plan.setdefault("launch_cache", {})
-    _launch_with_cache(holder, has_bias, 4, dev, plain, tensors)
+    fp_gemm_1dm[grid](
+        x,
+        wflat,
+        y,
+        bptr,
+        x.stride(0),
+        x.stride(1),
+        wflat.stride(0),
+        y.stride(0),
+        y.stride(1),
+        plan["ntaps"],
+        plan["kblk"],
+        KW=plan["KW"],
+        DW=plan["DW"],
+        PW=plan["PW"],
+        W_in=plan["W_in"],
+        BM=plan["BM"],
+        BN=plan["BN"],
+        BK=plan["BK"],
+        IEEE=(x.dtype == torch.float32),
+        HAS_BIAS=has_bias,
+        num_warps=plan["nw"],
+        num_stages=plan["ns"],
+    )
     return y
 
 
-_PAD_CACHE = {}
-_PAD_CACHE_MAX = 4
-
-
 def _get_padded_input(x, pad_tuple):
-    """Zero-pad ``x`` on the device, reusing the padded copy for an unmodified
-    input tensor (keyed by identity, version, shape and padding).  The cached
-    entry keeps a strong reference to the source so its storage pointer cannot
-    be recycled while the entry is live; any in-place mutation bumps
-    ``_version`` and invalidates the entry."""
-    key = (
-        x.data_ptr(),
-        x._version,
-        tuple(x.shape),
-        tuple(x.stride()),
-        x.dtype,
-        x.device,
-        pad_tuple,
-    )
-    ent = _PAD_CACHE.get(key)
-    if (
-        ent is not None
-        and ent[0].data_ptr() == x.data_ptr()
-        and ent[0]._version == x._version
-    ):
-        return ent[1]
-    xp = constant_pad_nd(x, pad_tuple, 0.0)
-    if len(_PAD_CACHE) >= _PAD_CACHE_MAX:
-        _PAD_CACHE.clear()
-    _PAD_CACHE[key] = (x, xp)
-    return xp
+    """Zero-pad ``x`` on the device (rebuilt per call for correctness)."""
+    return constant_pad_nd(x, pad_tuple, 0.0)
 
 
 def fast_conv_flat(input, weight, bias, stride, padding, dilation, groups, cfg=None):
@@ -742,6 +588,14 @@ def fast_conv_flat(input, weight, bias, stride, padding, dilation, groups, cfg=N
         return None
     if not (input.is_cuda and weight.is_cuda):
         return None
+    with torch_device_fn.device(input.device):
+        return _fast_conv_flat(
+            input, weight, bias, stride, padding, dilation, groups, cfg
+        )
+
+
+def _fast_conv_flat(input, weight, bias, stride, padding, dilation, groups, cfg=None):
+    nd = input.ndim - 2
     if input.dtype not in _SUPPORTED_DTYPES or input.dtype != weight.dtype:
         return None
     if bias is not None and input.dtype != bias.dtype:
@@ -766,7 +620,9 @@ def fast_conv_flat(input, weight, bias, stride, padding, dilation, groups, cfg=N
     if groups > 1:
         if groups == cin and cpg == 1 and opg == 1 and cin <= 64:
             wd = _dense_depthwise(weight, tuple(weight.shape[2:]), cout, cin)
-            return fast_conv_flat(input, wd, bias, stride, padding, dilation, 1, cfg)
+            return _fast_conv_flat(
+                input, wd, bias, stride, padding, dilation, 1, cfg
+            )
         return None
     if nd == 1:
         # Try the unpadded masked 1-D path for dtypes where masked loads are
@@ -876,46 +732,39 @@ def fast_conv_flat(input, weight, bias, stride, padding, dilation, groups, cfg=N
     wflat = _build_wflat(weight, nd, kernel, cp)
     bptr = bias if bias is not None else y_store
     has_bias = bias is not None
-    tensors = (xp, wflat, y_store, bptr)
-    dev = input.device.index if input.device.index is not None else 0
-    holder = plan.setdefault("launch_cache", {})
-    for ti, (tbn, tnb, tbase) in enumerate(
-        plan.get("tiles", [(plan["BN"], plan["S_int"] // plan["BN"], 0)])
+    for tbn, tnb, tbase in plan.get(
+        "tiles", [(plan["BN"], plan["S_int"] // plan["BN"], 0)]
     ):
         grid = (tnb, cout // plan["BM"], n)
-
-        def plain(grid=grid, tbn=tbn, tbase=tbase):
-            fp_gemm[grid](
-                xp,
-                wflat,
-                y_store,
-                bptr,
-                xp.stride(0),
-                xp.stride(1),
-                wflat.stride(0),
-                y_store.stride(0),
-                y_store.stride(1),
-                plan["ntaps"],
-                plan["kblk"],
-                plan["depth_step"],
-                tbase,
-                KW=plan["KW"],
-                KH=plan["KH"],
-                KDY=plan["KDY"],
-                DW=plan["DW"],
-                DH=plan["DH"],
-                DDel=plan["DDel"],
-                Win=win,
-                BM=plan["BM"],
-                BN=tbn,
-                BK=plan["BK"],
-                IEEE=(input.dtype == torch.float32),
-                HAS_BIAS=has_bias,
-                num_warps=c.get("nw", 4),
-                num_stages=c.get("ns", 2),
-            )
-
-        _launch_with_cache(holder, (has_bias, ti), 4, dev, plain, tensors)
+        fp_gemm[grid](
+            xp,
+            wflat,
+            y_store,
+            bptr,
+            xp.stride(0),
+            xp.stride(1),
+            wflat.stride(0),
+            y_store.stride(0),
+            y_store.stride(1),
+            plan["ntaps"],
+            plan["kblk"],
+            plan["depth_step"],
+            tbase,
+            KW=plan["KW"],
+            KH=plan["KH"],
+            KDY=plan["KDY"],
+            DW=plan["DW"],
+            DH=plan["DH"],
+            DDel=plan["DDel"],
+            Win=win,
+            BM=plan["BM"],
+            BN=tbn,
+            BK=plan["BK"],
+            IEEE=(input.dtype == torch.float32),
+            HAS_BIAS=has_bias,
+            num_warps=c.get("nw", 4),
+            num_stages=c.get("ns", 2),
+        )
     if plan["mode"] == "direct2d":
         return y_store.squeeze(2) if squeeze else y_store
     if strip_mode is None and nd == 2:
@@ -946,27 +795,21 @@ def fast_conv_flat(input, weight, bias, stride, padding, dilation, groups, cfg=N
     )
     if use_custom:
         N = y.numel()
-        holder = plan.setdefault("strip_cache", {})
-        tensors_s = (y_int, y)
-
-        def plain_s():
-            strip_k[(triton.cdiv(N, 4096),)](
-                y_int,
-                y,
-                N,
-                y_int.stride(0),
-                y_int.stride(1),
-                y_int.stride(2),
-                y_int.stride(3),
-                OW=OW,
-                OH=OH,
-                OD=OD,
-                COUT=cout,
-                BW=4096,
-                num_warps=4,
-            )
-
-        _launch_with_cache(holder, False, 2, dev, plain_s, tensors_s)
+        strip_k[(triton.cdiv(N, 4096),)](
+            y_int,
+            y,
+            N,
+            y_int.stride(0),
+            y_int.stride(1),
+            y_int.stride(2),
+            y_int.stride(3),
+            OW=OW,
+            OH=OH,
+            OD=OD,
+            COUT=cout,
+            BW=4096,
+            num_warps=4,
+        )
     else:
         done = False
         if _tle_copy is not None:
