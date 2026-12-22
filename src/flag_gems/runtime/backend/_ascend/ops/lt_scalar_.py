@@ -25,16 +25,19 @@ logger = logging.getLogger(__name__)
 
 
 @triton.jit(do_not_specialize=["B"])
-def lt_scalar_kernel(A_ptr, B, numel, BLOCK: tl.constexpr):
+def lt_scalar_kernel(A_ptr, B, numel, BLOCK: tl.constexpr, INT_COMPARE: tl.constexpr):
     pid = tl.program_id(0)
     num_programs = tl.num_programs(0)
     for tile_start in range(pid * BLOCK, numel, num_programs * BLOCK):
         offs = tile_start + tl.arange(0, BLOCK)
         mask = offs < numel
         x = tl.load(A_ptr + offs, mask=mask, other=0.0)
-        b = B.to(x.dtype)
-        cmp = x < b
-        result = cmp.to(x.dtype)
+        # Keep fractional and non-finite scalars intact for integer inputs.
+        if not INT_COMPARE:
+            cmp = x.to(tl.float32) < B
+        else:
+            cmp = x.to(tl.int64) < B
+        result = tl.where(cmp, 1.0, 0.0).to(x.dtype)
         tl.store(A_ptr + offs, result, mask=mask)
 
 
@@ -53,5 +56,7 @@ def lt_scalar_(A, B):
     num_cores = get_vector_core_count(A.device, default=20)
     num_tiles = triton.cdiv(numel, BLOCK)
     grid = (min(num_tiles, num_cores * 2),)
-    lt_scalar_kernel[grid](A, float(B), numel, BLOCK=BLOCK)
+    int_compare = isinstance(B, int) and not A.dtype.is_floating_point
+    scalar = int(B) if int_compare else float(B)
+    lt_scalar_kernel[grid](A, scalar, numel, BLOCK=BLOCK, INT_COMPARE=int_compare)
     return A
