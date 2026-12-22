@@ -433,13 +433,18 @@ def test_complex_reduction_nonfinite_device_contract(name, values):
     except RuntimeError as exc:
         if (
             flag_gems.vendor_name == "kunlunxin"
-            and name == "sum"
+            and name in ("sum", "mean")
             and "[NOT IMPLEMENTED]: error code= 4" in str(exc)
-            and "eager_customized/sum.cpp" in str(exc)
+            and f"eager_customized/{name}.cpp" in str(exc)
         ):
-            # This native XMLIR entry cannot produce a complex64 reference.
-            # CPU complex sum in FP64 independently checks both components.
-            expected = torch.tensor(values, dtype=torch.complex128).sum().to(x.dtype)
+            # Native XMLIR rejected this exact complex64 reduction. Compare
+            # to independent CPU FP64 by component: real-valued division of
+            # the mean must not multiply +inf by zero in complex arithmetic.
+            source = torch.tensor(values, dtype=torch.complex128)
+            reduce = getattr(torch, name)
+            expected = torch.complex(reduce(source.real), reduce(source.imag)).to(
+                x.dtype
+            )
         elif flag_gems.device == "musa" and (
             "SetMUTensorDType Unsupported tensor dtype: ComplexFloat" in str(exc)
         ):
