@@ -175,6 +175,13 @@ def clamp_tensor(A, mini=None, maxi=None, **kwargs):
     else:
         has_lo, has_hi = True, True
 
+    # The flat kernel assumes that each bound has an element for every input
+    # element. Broadcasting instead needs the generic path's strided indexing.
+    if any(bound is not None and bound.shape != A.shape for bound in (mini, maxi)):
+        from flag_gems.ops.clamp import clamp_tensor as generic_clamp_tensor
+
+        return generic_clamp_tensor(A, mini, maxi)
+
     if not A.is_contiguous():
         A = A.contiguous()
     if has_lo and not mini.is_contiguous():
