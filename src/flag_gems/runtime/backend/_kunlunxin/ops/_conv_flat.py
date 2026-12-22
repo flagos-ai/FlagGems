@@ -620,9 +620,7 @@ def _fast_conv_flat(input, weight, bias, stride, padding, dilation, groups, cfg=
     if groups > 1:
         if groups == cin and cpg == 1 and opg == 1 and cin <= 64:
             wd = _dense_depthwise(weight, tuple(weight.shape[2:]), cout, cin)
-            return _fast_conv_flat(
-                input, wd, bias, stride, padding, dilation, 1, cfg
-            )
+            return _fast_conv_flat(input, wd, bias, stride, padding, dilation, 1, cfg)
         return None
     if nd == 1:
         # Try the unpadded masked 1-D path for dtypes where masked loads are
