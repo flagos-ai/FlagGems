@@ -230,9 +230,11 @@ def test_reduction_mean_explicit_dtype(dim):
     x = torch.full((2, 2), 2**30, dtype=torch.int32, device=flag_gems.device)
     expected = torch.mean(x.cpu(), dim=dim, keepdim=True, dtype=torch.float64)
     actual = flag_gems.mean_dim(x, dim=dim, keepdim=True, dtype=torch.float64)
-    utils.gems_assert_close(
-        actual.cpu(), expected, expected.dtype, torch_tolerances=(0, 0)
-    )
+    _exact_actual = actual.cpu()
+    _exact_expected = expected
+    assert _exact_actual.dtype == expected.dtype == _exact_expected.dtype
+    assert _exact_actual.device == _exact_expected.device
+    utils.gems_assert_equal(_exact_actual, _exact_expected)
 
 
 def _assert_ascend_fp64_mean(actual, expected, device):
@@ -243,12 +245,16 @@ def _assert_ascend_fp64_mean(actual, expected, device):
     assert actual_words.device == device
     assert actual_words.data_ptr() == actual.data_ptr()
     assert actual_words.shape == (2 * actual.numel(),)
-    utils.gems_assert_close(
-        actual.cpu(), expected, torch.float64, torch_tolerances=(0, 0)
-    )
-    utils.gems_assert_close(
-        actual_words.cpu(), expected_words, torch.int32, torch_tolerances=(0, 0)
-    )
+    _exact_actual = actual.cpu()
+    _exact_expected = expected
+    assert _exact_actual.dtype == torch.float64 == _exact_expected.dtype
+    assert _exact_actual.device == _exact_expected.device
+    utils.gems_assert_equal(_exact_actual, _exact_expected)
+    _exact_actual = actual_words.cpu()
+    _exact_expected = expected_words
+    assert _exact_actual.dtype == torch.int32 == _exact_expected.dtype
+    assert _exact_actual.device == _exact_expected.device
+    utils.gems_assert_equal(_exact_actual, _exact_expected)
 
 
 @pytest.mark.mean

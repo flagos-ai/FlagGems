@@ -33,6 +33,11 @@ else:
     KEEPDIM = [True, False]
 
 
+def _assert_torch_default_close(actual, expected, dtype, *, equal_nan=False):
+    assert actual.dtype == dtype
+    torch.testing.assert_close(actual, expected, equal_nan=equal_nan)
+
+
 @pytest.mark.sum
 @pytest.mark.parametrize("shape", utils.REDUCTION_SHAPES)
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
@@ -650,11 +655,8 @@ def test_sum_dim_narrow_int_accumulates_in_int64(dim):
 def test_reduction_half_partial_accumulation(name, values):
     x = torch.tensor(values, dtype=torch.float16, device=flag_gems.device)
     expected = getattr(torch, name)(x.cpu())
-    utils.gems_assert_close(
-        getattr(flag_gems, name)(x).cpu(),
-        expected,
-        expected.dtype,
-        torch_tolerances=(None, None),
+    _assert_torch_default_close(
+        getattr(flag_gems, name)(x).cpu(), expected, expected.dtype
     )
 
 
@@ -676,9 +678,7 @@ def test_reduction_sum_out_resize_and_stride(dim, empty):
         actual = flag_gems.sum_dim_out(x, dim=dim, out=out)
         assert torch.all(backing[:, 0].cpu() == -17)
     assert actual is out
-    utils.gems_assert_close(
-        out.cpu(), expected, expected.dtype, torch_tolerances=(None, None)
-    )
+    _assert_torch_default_close(out.cpu(), expected, expected.dtype)
 
 
 @pytest.mark.sum_dim
@@ -690,13 +690,7 @@ def test_reduction_empty_reduction_identity(name, shape, dim):
     x = torch.empty(shape, device=flag_gems.device)
     expected = getattr(torch, name)(x.cpu(), dim=dim)
     actual = getattr(flag_gems, name + "_dim")(x, dim=dim)
-    utils.gems_assert_close(
-        actual.cpu(),
-        expected,
-        expected.dtype,
-        equal_nan=True,
-        torch_tolerances=(None, None),
-    )
+    _assert_torch_default_close(actual.cpu(), expected, expected.dtype, equal_nan=True)
 
 
 @pytest.mark.sum
@@ -741,13 +735,7 @@ def test_review_reduction_complex_public_contract(
     with utils.scoped_reduction_registration(entry_name):
         actual = getattr(torch, name)(x, **kwargs)
     assert calls == [True]
-    utils.gems_assert_close(
-        actual.cpu(),
-        expected,
-        expected.dtype,
-        equal_nan=True,
-        torch_tolerances=(None, None),
-    )
+    _assert_torch_default_close(actual.cpu(), expected, expected.dtype, equal_nan=True)
 
 
 @pytest.mark.sum_out
@@ -775,15 +763,12 @@ def test_review_sum_complex_out_public(dim):
             overload(x, out=out) if dim is None else overload(x, dim, False, out=out)
         )
     assert actual is out
-    utils.gems_assert_close(
-        actual.cpu(), expected, expected.dtype, torch_tolerances=(None, None)
-    )
+    _assert_torch_default_close(actual.cpu(), expected, expected.dtype)
     if dim is not None:
-        utils.gems_assert_close(
+        _assert_torch_default_close(
             backing[:, 0].cpu(),
             torch.full((2,), -17 + 3j, dtype=torch.complex64),
             backing.dtype,
-            torch_tolerances=(None, None),
         )
 
 

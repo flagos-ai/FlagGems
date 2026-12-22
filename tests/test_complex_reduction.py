@@ -35,6 +35,11 @@ pytestmark = [
 ]
 
 
+def _assert_torch_default_close(actual, expected, dtype, *, equal_nan=False):
+    assert actual.dtype == dtype
+    torch.testing.assert_close(actual, expected, equal_nan=equal_nan)
+
+
 def _require_dtype(dtype):
     if dtype in (torch.float64, torch.complex128) and not utils.fp64_is_supported:
         pytest.skip("complex128 requires real FP64 storage and arithmetic support")
@@ -78,9 +83,7 @@ def test_complex_registered_reduction(name, dim, dtype, flag, monkeypatch):
     with utils.scoped_reduction_registration(entry):
         actual = getattr(torch, name)(x, **kwargs)
     assert hits == [True]
-    utils.gems_assert_close(
-        actual.cpu(), expected, expected.dtype, torch_tolerances=(None, None)
-    )
+    _assert_torch_default_close(actual.cpu(), expected, expected.dtype)
 
 
 @pytest.mark.parametrize("name", ["sum", "mean", "prod"])
@@ -118,9 +121,7 @@ def test_complex_reduction_cast_before_reduce(name, source_dtype, dtype):
     entry = name + "_dim"
     with utils.scoped_reduction_registration(entry):
         actual = getattr(torch, name)(x, dim=1, dtype=dtype)
-    utils.gems_assert_close(
-        actual.cpu(), expected, expected.dtype, torch_tolerances=(None, None)
-    )
+    _assert_torch_default_close(actual.cpu(), expected, expected.dtype)
 
 
 @pytest.mark.parametrize("name", ["sum", "mean", "prod"])
@@ -143,12 +144,11 @@ def test_complex128_reduction_low_precision_rounding(
     if dim is not None:
         kwargs["dim"] = dim
     expected = getattr(torch, name)(source, **kwargs)
-    utils.gems_assert_close(
-        expected,
-        torch.full_like(expected, sign),
-        expected.dtype,
-        torch_tolerances=(0, 0),
-    )
+    _exact_actual = expected
+    _exact_expected = torch.full_like(expected, sign)
+    assert _exact_actual.dtype == expected.dtype == _exact_expected.dtype
+    assert _exact_actual.device == _exact_expected.device
+    utils.gems_assert_equal(_exact_actual, _exact_expected)
     x = source.to(flag_gems.device)
     entry = name if dim is None else name + "_dim"
     original = getattr(flag_gems, entry)
@@ -163,9 +163,11 @@ def test_complex128_reduction_low_precision_rounding(
     with utils.scoped_reduction_registration(entry):
         actual = getattr(torch, name)(x, **kwargs)
     assert hits == [True]
-    utils.gems_assert_close(
-        actual.cpu(), expected, expected.dtype, torch_tolerances=(0, 0)
-    )
+    _exact_actual = actual.cpu()
+    _exact_expected = expected
+    assert _exact_actual.dtype == expected.dtype == _exact_expected.dtype
+    assert _exact_actual.device == _exact_expected.device
+    utils.gems_assert_equal(_exact_actual, _exact_expected)
 
 
 @pytest.mark.parametrize("dtype", [torch.bool, torch.int16, torch.uint8])
@@ -189,13 +191,7 @@ def test_complex_reduction_scalar_and_empty(name, shape, dim, keepdim):
     x = source.to(flag_gems.device)
     with utils.scoped_reduction_registration(name + "_dim"):
         actual = getattr(torch, name)(x, dim=dim, keepdim=keepdim)
-    utils.gems_assert_close(
-        actual.cpu(),
-        expected,
-        expected.dtype,
-        equal_nan=True,
-        torch_tolerances=(None, None),
-    )
+    _assert_torch_default_close(actual.cpu(), expected, expected.dtype, equal_nan=True)
 
 
 @pytest.mark.parametrize("name", ["sum", "mean"])
@@ -207,9 +203,7 @@ def test_complex_reduction_multiple_dims(name, keepdim):
     x = source.permute(1, 2, 0).to(flag_gems.device).permute(2, 0, 1)
     with utils.scoped_reduction_registration(name + "_dim"):
         actual = getattr(torch, name)(x, dim=(2, 0), keepdim=keepdim)
-    utils.gems_assert_close(
-        actual.cpu(), expected, expected.dtype, torch_tolerances=(None, None)
-    )
+    _assert_torch_default_close(actual.cpu(), expected, expected.dtype)
 
 
 def _view_metadata(tensor):
@@ -271,32 +265,18 @@ def test_complex_sum_public_out_flags_and_stride(flag, dim, monkeypatch):
     # Read the ordinary storage before transferring a lazy view. This
     # distinguishes a wrong reduction write from a lazy-bit transfer problem.
     actual_backing = backing.cpu()
-    utils.gems_assert_close(
-        actual_backing, expected_backing, backing.dtype, torch_tolerances=(None, None)
+    _assert_torch_default_close(actual_backing, expected_backing, backing.dtype)
+    _assert_torch_default_close(
+        _flag(actual_backing[..., 1], flag), expected, expected.dtype
     )
-    utils.gems_assert_close(
-        _flag(actual_backing[..., 1], flag),
-        expected,
-        expected.dtype,
-        torch_tolerances=(None, None),
+    _assert_torch_default_close(
+        _sum_out_cpu(out, actual_backing), expected, expected.dtype
     )
-    utils.gems_assert_close(
-        _sum_out_cpu(out, actual_backing),
-        expected,
-        expected.dtype,
-        torch_tolerances=(None, None),
+    _assert_torch_default_close(
+        backing[..., 0].cpu(), torch.full(shape, -17 + 3j), backing.dtype
     )
-    utils.gems_assert_close(
-        backing[..., 0].cpu(),
-        torch.full(shape, -17 + 3j),
-        backing.dtype,
-        torch_tolerances=(None, None),
-    )
-    utils.gems_assert_close(
-        backing[..., 2].cpu(),
-        torch.full(shape, -17 + 3j),
-        backing.dtype,
-        torch_tolerances=(None, None),
+    _assert_torch_default_close(
+        backing[..., 2].cpu(), torch.full(shape, -17 + 3j), backing.dtype
     )
 
 
@@ -347,15 +327,11 @@ def test_complex_sum_out_resize_and_input_alias():
     out = x[:, 0]
     with utils.scoped_reduction_registration("sum_dim_out"):
         assert torch.ops.aten.sum.IntList_out(x, [1], False, out=out) is out
-    utils.gems_assert_close(
-        out.cpu(), expected, expected.dtype, torch_tolerances=(None, None)
-    )
+    _assert_torch_default_close(out.cpu(), expected, expected.dtype)
     out = torch.empty(0, dtype=torch.complex64, device=flag_gems.device)
     with utils.scoped_reduction_registration("sum_out"):
         assert torch.ops.aten.sum.out(source.to(flag_gems.device), out=out) is out
-    utils.gems_assert_close(
-        out.cpu(), torch.sum(source), source.dtype, torch_tolerances=(None, None)
-    )
+    _assert_torch_default_close(out.cpu(), torch.sum(source), source.dtype)
 
 
 def test_complex_sum_empty_zero_stride_out():
@@ -366,9 +342,7 @@ def test_complex_sum_empty_zero_stride_out():
     out = torch.empty(0, dtype=source.dtype, device=x.device).as_strided((0, 3), (0, 0))
     with utils.scoped_reduction_registration("sum_dim_out"):
         assert torch.ops.aten.sum.IntList_out(x, [1], False, out=out) is out
-    utils.gems_assert_close(
-        out.cpu(), cpu_out, cpu_out.dtype, torch_tolerances=(None, None)
-    )
+    _assert_torch_default_close(out.cpu(), cpu_out, cpu_out.dtype)
 
 
 @pytest.mark.parametrize("dim", [None, [1]])
@@ -388,15 +362,11 @@ def test_real_input_complex_sum_out_infers_dtype(dim):
         if dim is None:
             with pytest.raises(RuntimeError):
                 torch.ops.aten.sum.out(x, out=out)
-            utils.gems_assert_close(
-                out.cpu(), cpu_out, cpu_out.dtype, torch_tolerances=(None, None)
-            )
+            _assert_torch_default_close(out.cpu(), cpu_out, cpu_out.dtype)
             return
         actual = torch.ops.aten.sum.IntList_out(x, dim, False, out=out)
     assert actual is out
-    utils.gems_assert_close(
-        out.cpu(), cpu_out, cpu_out.dtype, torch_tolerances=(None, None)
-    )
+    _assert_torch_default_close(out.cpu(), cpu_out, cpu_out.dtype)
 
 
 @pytest.mark.parametrize("name", ["sum", "mean", "prod"])
@@ -407,9 +377,7 @@ def test_complex_reduction_multiple_partial_stages(name, size):
     expected = getattr(torch, name)(source)
     with utils.scoped_reduction_registration(name):
         actual = getattr(torch, name)(source.to(flag_gems.device))
-    utils.gems_assert_close(
-        actual.cpu(), expected, expected.dtype, torch_tolerances=(None, None)
-    )
+    _assert_torch_default_close(actual.cpu(), expected, expected.dtype)
 
 
 @pytest.mark.parametrize("name", ["sum", "mean", "prod"])
@@ -441,10 +409,16 @@ def test_complex_reduction_nonfinite_device_contract(name, values):
             expected = torch.complex(reduce(source.real), reduce(source.imag)).to(
                 x.dtype
             )
-        elif flag_gems.device == "musa" and (
-            "SetMUTensorDType Unsupported tensor dtype: ComplexFloat" in str(exc)
+        elif (
+            flag_gems.device == "musa"
+            and "SetMUTensorDType Unsupported tensor dtype: ComplexFloat" in str(exc)
+        ) or (
+            flag_gems.vendor_name == "kunlunxin"
+            and name == "prod"
+            and "[NOT IMPLEMENTED]: error code= 4" in str(exc)
+            and "aten_codegen/generated/CUDANativeFunctions.cpp:12355" in str(exc)
         ):
-            # MUSA's reference rejects complex64 here. These fixtures contain
+            # The native reference rejects complex64 here. These fixtures contain
             # one +inf and otherwise positive real units, with zero imaginary
             # inputs. Sum and mean preserve +inf + 0j; CUDA's complex product
             # has an imaginary NaN from inf * 0, in either input order.
@@ -485,13 +459,11 @@ def test_metax_complex64_global_product(values):
     expected = torch.prod(x).cpu()
     with utils.scoped_reduction_registration("prod"):
         actual = torch.prod(x).cpu()
-    utils.gems_assert_close(
-        torch.view_as_real(actual),
-        torch.view_as_real(expected),
-        torch.float32,
-        equal_nan=True,
-        torch_tolerances=(0, 0),
-    )
+    _exact_actual = torch.view_as_real(actual)
+    _exact_expected = torch.view_as_real(expected)
+    assert _exact_actual.dtype == torch.float32 == _exact_expected.dtype
+    assert _exact_actual.device == _exact_expected.device
+    utils.gems_assert_equal(_exact_actual, _exact_expected, equal_nan=True)
 
 
 def test_complex_reduction_legal_graph_replay():
@@ -526,12 +498,6 @@ def test_complex_reduction_legal_graph_replay():
         x.copy_(source.to(flag_gems.device))
         graph.replay()
     torch_device_fn.synchronize()
-    utils.gems_assert_close(
-        out.cpu(), torch.sum(source, dim=1), source.dtype, torch_tolerances=(None, None)
-    )
-    utils.gems_assert_close(
-        mean.cpu(), torch.mean(source), source.dtype, torch_tolerances=(None, None)
-    )
-    utils.gems_assert_close(
-        product.cpu(), torch.prod(source), source.dtype, torch_tolerances=(None, None)
-    )
+    _assert_torch_default_close(out.cpu(), torch.sum(source, dim=1), source.dtype)
+    _assert_torch_default_close(mean.cpu(), torch.mean(source), source.dtype)
+    _assert_torch_default_close(product.cpu(), torch.prod(source), source.dtype)
