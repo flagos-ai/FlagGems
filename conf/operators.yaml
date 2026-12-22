@@ -4872,6 +4872,24 @@ ops:
   - Tensor
   stages:
   - stable: '4.1'
+- id: copy_from
+  description: 'Copies the elements of `self` into `dst` in place and returns `dst`.
+    Supports same-device Triton copies, dtype casts, strided views and broadcast
+    sources; unsupported layouts and cross-device transfers delegate to the
+    native aten::_copy_from kernel. On MUSA, large non-contiguous copies use a
+    performance-gated native fast path while contiguous and smaller copies stay
+    on FlagGems kernels.
+
+    '
+  for:
+  - _copy_from
+  labels:
+  - aten
+  - pointwise
+  kind:
+  - Tensor
+  stages:
+  - alpha: '5.6'
 - id: copy_from_and_resize
   description: 'Copies the elements of `self` into `dst` after resizing `dst` in place
     to `self`''s shape, and returns `dst`. The data movement (including dtype casting)
