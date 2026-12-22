@@ -445,7 +445,10 @@ def test_negative_order_autograd_error_and_no_mutation(dtype, order):
 
 
 @pytest.mark.polygamma_backward
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize(
+    "dtype",
+    [dt for dt in utils.ALL_FLOAT_DTYPES if dt in (torch.float32, torch.float64)],
+)
 @pytest.mark.parametrize("order", [8, 16, 32])
 @pytest.mark.parametrize("strided", [False, True])
 def test_higher_order_index_uses_compact_derivative_loop(dtype, order, strided):

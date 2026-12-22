@@ -46,13 +46,18 @@ def linear_offset(index, shape: tl.constexpr, strides: tl.constexpr):
 _CODE = {}
 
 
+_HAS_FP64 = tl.constexpr(device.support_fp64)
+
+
 @triton.jit
 def _polygamma_value(g, x, order: tl.constexpr, scale: tl.constexpr):
     # Repeated reciprocal powers accumulate order-dependent FP32 error.
     # Use FP64 for large orders as well as double inputs, then round the
     # derivative to the input dtype before multiplying the upstream gradient.
     dtype: tl.constexpr = (
-        tl.float64 if x.dtype == tl.float64 or order > 16 else tl.float32
+        tl.float64
+        if x.dtype == tl.float64 or (_HAS_FP64 and order > 16)
+        else tl.float32
     )
     q = x.to(dtype)
     s = order
@@ -60,10 +65,22 @@ def _polygamma_value(g, x, order: tl.constexpr, scale: tl.constexpr):
     # Keep order-dependent multiplication in an ordinary loop rather than
     # expanding n+1 operations into the Triton source for each order.
     for i in range(16):
-        inverse = 1.0 / (q + i)
-        power = inverse
-        for j in range(order - 1):
-            power *= inverse
+        if not _HAS_FP64 and order > 16:
+            # Invert after multiplying to avoid magnifying reciprocal error.
+            # Splitting the power keeps the intermediate denominator in range.
+            base = q + i
+            half_power = base
+            for j in range(order // 2 - 1):
+                half_power *= base
+            inv_half = 1.0 / half_power
+            power = inv_half * inv_half
+            if order % 2:
+                power /= base
+        else:
+            inverse = 1.0 / (q + i)
+            power = inverse
+            for j in range(order - 1):
+                power *= inverse
         total += power
     w = q + 16.0
     inverse = 1.0 / w
