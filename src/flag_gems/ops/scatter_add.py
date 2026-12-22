@@ -190,7 +190,7 @@ def _vjp(grad, inputs, p):
     return dx, gather(grad, dim, index)
 
 
-def _scatter_autograd(inputs, p):
+def _scatter_autograd(inputs, p, invoke=_invoke):
     x, src = inputs
     index = p["index"]
     scalar = scalar_scatter_layout(x, src, index)
@@ -201,7 +201,7 @@ def _scatter_autograd(inputs, p):
         inputs = tuple(scalar_to_vector(t) for t in inputs)
     p["need_src"] = src.requires_grad
     p["matching_shape"] = src.shape == index.shape or (scalar and src.ndim == 0)
-    result = index_autograd(inputs, p, _invoke, prepare_index, _vjp, save_inputs=False)
+    result = index_autograd(inputs, p, invoke, prepare_index, _vjp, save_inputs=False)
     return vector_to_scalar(result) if scalar and x.ndim == 0 else result
 
 
