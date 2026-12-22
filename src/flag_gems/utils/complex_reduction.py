@@ -135,18 +135,12 @@ def _reduce_complex_tile(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     SEPARATE_TAIL: tl.constexpr,
-    SINGLETON_TAIL: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
-    if SINGLETON_TAIL:
-        split = SPLIT - 1
-        rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)
-        cols = N - 1 + tl.arange(0, BLOCK_N)
-    else:
-        grid_split = SPLIT - 1 if SEPARATE_TAIL else SPLIT
-        split = pid % grid_split
-        rows = (pid // grid_split) * BLOCK_M + tl.arange(0, BLOCK_M)
-        cols = split * BLOCK_N + tl.arange(0, BLOCK_N)
+    grid_split = SPLIT - 1 if SEPARATE_TAIL else SPLIT
+    split = pid % grid_split
+    rows = (pid // grid_split) * BLOCK_M + tl.arange(0, BLOCK_M)
+    cols = split * BLOCK_N + tl.arange(0, BLOCK_N)
     row_offset = _strided_offset(rows, ROW_SHAPE, ROW_STRIDES)
     col_offset = _strided_offset(cols, RED_SHAPE, RED_STRIDES)
     offsets = row_offset[:, None] + col_offset[None, :]
@@ -172,12 +166,7 @@ def _reduce_complex_tile(
         real = real.to(acc_dtype)
         imag = imag.to(acc_dtype)
 
-    if SINGLETON_TAIL:
-        # The single valid value is already a complete partial. Do not
-        # introduce padded lanes or a complex multiply by an identity.
-        real = tl.reshape(real, (BLOCK_M,))
-        imag = tl.reshape(imag, (BLOCK_M,))
-    elif PRODUCT:
+    if PRODUCT:
         if OUTPUT_COMPLEX:
             if FIRST_STAGE:
                 # A singleton follows the identity multiply used by the native
@@ -208,6 +197,58 @@ def _reduce_complex_tile(
     destination = 2 * (rows * SPLIT + split)
     tl.store(partial + destination, real, rows < M)
     tl.store(partial + destination + 1, imag, rows < M)
+
+
+@libentry()
+@triton.jit
+def _xpu_copy_singleton_partial(
+    source,
+    partial,
+    M,
+    N,
+    SPLIT,
+    ROW_SHAPE: tl.constexpr,
+    ROW_STRIDES: tl.constexpr,
+    RED_SHAPE: tl.constexpr,
+    RED_STRIDES: tl.constexpr,
+    INPUT_COMPLEX: tl.constexpr,
+    OUTPUT_COMPLEX: tl.constexpr,
+    INPUT_CONJ: tl.constexpr,
+    INPUT_NEG: tl.constexpr,
+    FIRST_STAGE: tl.constexpr,
+    TARGET_DTYPE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # The singleton is already a complete partial. Move one real/imag
+    # pair per row, using the same one-dimensional tiles as short rows.
+    # A 2-D [1, 1] lowering exceeds the Kunlun compiler's uni_sram limit.
+    rows = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    valid = rows < M
+    last = tl.full((BLOCK,), 0, tl.int64) + (N - 1)
+    offsets = _strided_offset(rows, ROW_SHAPE, ROW_STRIDES) + _strided_offset(
+        last, RED_SHAPE, RED_STRIDES
+    )
+    if INPUT_COMPLEX:
+        offsets = 2 * offsets
+    real = tl.load(source + offsets, valid, other=0)
+    if INPUT_COMPLEX and (OUTPUT_COMPLEX or (FIRST_STAGE and TARGET_DTYPE == tl.int1)):
+        imag = tl.load(source + offsets + 1, valid, other=0)
+        if INPUT_CONJ:
+            imag = -imag
+    else:
+        imag = tl.full((BLOCK,), 0, real.dtype)
+    if INPUT_NEG:
+        real, imag = -real, -imag
+    acc_dtype: tl.constexpr = partial.dtype.element_ty
+    if FIRST_STAGE:
+        real = _cast_real_component(real, imag, TARGET_DTYPE, acc_dtype)
+        if OUTPUT_COMPLEX:
+            imag = imag.to(TARGET_DTYPE).to(acc_dtype)
+    if not OUTPUT_COMPLEX:
+        imag = tl.full((BLOCK,), 0, acc_dtype)
+    destination = 2 * (rows * SPLIT + SPLIT - 1)
+    tl.store(partial + destination, real, valid)
+    tl.store(partial + destination + 1, imag, valid)
 
 
 @libentry()
@@ -475,14 +516,35 @@ def complex_reduction(inp, dim, keepdim, *, dtype, operation, out=None):
                     # has just one valid element. Write that last partial
                     # separately, without padding; the row stride stays SPLIT.
                     separate_tail = xpu and split > 1 and stage_n % _BLOCK_N == 1
-                    tiles_to_launch = (
-                        ((split - 1, _BLOCK_N, False), (1, 1, True))
-                        if separate_tail
-                        else ((split, _BLOCK_N, False),)
-                    )
                     row_blocks = triton.cdiv(M, block_m)
-                    for tiles, width, singleton_tail in tiles_to_launch:
-                        _reduce_complex_tile[(row_blocks * tiles,)](
+                    full_tiles = split - 1 if separate_tail else split
+                    _reduce_complex_tile[(row_blocks * full_tiles,)](
+                        source,
+                        partial,
+                        M,
+                        stage_n,
+                        split,
+                        row_shape,
+                        row_strides,
+                        red_shape,
+                        red_strides,
+                        INPUT_COMPLEX=inp.is_complex() if first_stage else True,
+                        OUTPUT_COMPLEX=dtype.is_complex,
+                        INPUT_CONJ=inp.is_conj() if first_stage else False,
+                        INPUT_NEG=inp.is_neg() if first_stage else False,
+                        FIRST_STAGE=first_stage,
+                        TARGET_DTYPE=_TRITON_DTYPE[component_dtype],
+                        PRODUCT=operation == "prod",
+                        XPU_SUM=xpu_sum,
+                        BLOCK_M=block_m,
+                        BLOCK_N=_BLOCK_N,
+                        SEPARATE_TAIL=separate_tail,
+                        num_warps=4,
+                        enable_fp_fusion=False,
+                        **tile_options,
+                    )
+                    if separate_tail:
+                        _xpu_copy_singleton_partial[(triton.cdiv(M, 128),)](
                             source,
                             partial,
                             M,
@@ -498,15 +560,9 @@ def complex_reduction(inp, dim, keepdim, *, dtype, operation, out=None):
                             INPUT_NEG=inp.is_neg() if first_stage else False,
                             FIRST_STAGE=first_stage,
                             TARGET_DTYPE=_TRITON_DTYPE[component_dtype],
-                            PRODUCT=operation == "prod",
-                            XPU_SUM=xpu_sum,
-                            BLOCK_M=block_m,
-                            BLOCK_N=width,
-                            SEPARATE_TAIL=separate_tail,
-                            SINGLETON_TAIL=singleton_tail,
+                            BLOCK=128,
                             num_warps=4,
                             enable_fp_fusion=False,
-                            **tile_options,
                         )
                     if split == 1:
                         break
