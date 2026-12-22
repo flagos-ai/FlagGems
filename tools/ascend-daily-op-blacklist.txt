@@ -442,4 +442,3 @@ tests/test_sparse_sampled_addmm_backward.py  # Native SparseCsrNPU sampled_addmm
 tests/test_stack_backward.py  # Ascend stack override drops autograd
 tests/test_sub_backward.py::test_sub_backward_complex_tensor_tensor  # aclnnInplaceNormal rejects complex inputs
 tests/test_sum_backward.py  # Ascend sum override drops autograd and mishandles scalar/invalid dims
-tests/test_tril_backward.py::test_tril_backward_large_batch_launch  # EE1003: coreDim exceeds 65535 in the flattened launch
