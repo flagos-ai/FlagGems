@@ -253,9 +253,12 @@ def _searchsorted_sm_staged_kernel(
             # Staging bf16 (int16-bit-view) values through a TLE descriptor
             # buffer raised a device kernel exception on the P800 for the
             # widen path; keep the global load there and stage only the
-            # directly comparable dtypes.
+            # directly comparable dtypes. The descriptor copy clamps at the
+            # tensor bounds, but this raw pointer load does not, so mask the
+            # padded tail rows and any partial query tile explicitly.
             qidx = (rb + rows) * q_per_row + pq * RQ + cols
-            vbits = tl.load(values_ptr + qidx).to(tl.int32)
+            qmask = ((rb + rows) < n_rows) & (cols < q_per_row)
+            vbits = tl.load(values_ptr + qidx, mask=qmask, other=0).to(tl.int32)
             v = (vbits << 16).to(tl.float32, bitcast=True)
         else:
             v = tl.load(tle.gpu.local_ptr(vbuf, (rows, cols)))
@@ -355,6 +358,12 @@ def _sm_staged_geom(n_rows, q_per_row, L, itemsize):
     rp = 1
     while rp * grid_rows < n_rows:
         rp *= 2
+    if rp * grid_rows != n_rows:
+        # The staged descriptor copies use the fixed `RP` block height and are
+        # not clamped on the P800: a padded last row block past `n_rows` raises
+        # a device kernel exception. Fall back to the bitwalk kernel unless the
+        # row count tiles exactly.
+        return None
     cap = max(1, _SM_BUDGET_BYTES // (L * itemsize))
     if rp > cap:
         return None
@@ -392,13 +401,17 @@ def _staged_inputs(seq, values):
     bf16 is the high half of fp32 -- and it dodges both problems bf16 otherwise
     has here: a scalar bf16 read out of `addrspace(2)` has no ISel pattern (llc
     aborts), and a host-side widening costs as much as the whole kernel.
+
+    The staged kernel shares one `ty` for the sequence and the staged value
+    tile (`vbuf` is allocated with `TY`), so mixed-dtype inputs fall back to
+    the bitwalk kernel instead of reinterpreting one element type as another.
     """
-    if seq.dtype == torch.bfloat16 or values.dtype == torch.bfloat16:
-        if seq.dtype != torch.bfloat16 or values.dtype != torch.bfloat16:
-            return None, None, None, None
+    if seq.dtype != values.dtype:
+        return None, None, None, None
+    if seq.dtype == torch.bfloat16:
         return seq.view(torch.int16), values.view(torch.int16), tl.int16, True
     ty = _sm_staged_dtype(seq.dtype)
-    if ty is None or _sm_staged_dtype(values.dtype) is None:
+    if ty is None:
         return None, None, None, None
     return seq, values, ty, False
 
@@ -450,7 +463,18 @@ def _sm_staged_supported(sorted_sequence, values, out):
     seq, vals, ty, widen = _staged_inputs(sorted_sequence, values)
     if seq is None:
         return None
-    if _sm_staged_geom(n_rows, q_per_row, L, seq.element_size()) is None:
+    geom = _sm_staged_geom(n_rows, q_per_row, L, seq.element_size())
+    if geom is None:
+        return None
+    _, _, rp, rq = geom
+    # The TLE descriptor copies on the P800 require at least a 256-byte block;
+    # narrower query tiles fault the device, so keep those on the bitwalk path.
+    seq_itemsize = seq.element_size()
+    if (
+        rp * L * seq_itemsize < 256
+        or rp * rq * seq_itemsize < 256
+        or rp * rq * out.element_size() < 256
+    ):
         return None
     return n_rows, q_per_row, seq, vals, ty, widen
 
