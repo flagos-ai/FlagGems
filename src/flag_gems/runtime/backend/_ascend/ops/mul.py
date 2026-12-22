@@ -1398,12 +1398,21 @@ def _mul_suffix_kernel(x, y, out, n, BLOCK: tl.constexpr, PERIOD: tl.constexpr):
     # The grid is a multiple of PERIOD. A program owns one RHS tile for
     # its entire lifetime, so successive batches reuse the same UB buffer.
     pid = tl.program_id(0)
+    step = tl.num_programs(0)
     lane = tl.arange(0, BLOCK)
     b = tl.load(y + (pid % PERIOD) * BLOCK + lane)
-    for tile in range(pid, n // BLOCK, tl.num_programs(0)):
-        offset = tile * BLOCK + lane
-        a = tl.load(x + offset)
-        tl.store(out + offset, a * b)
+    # Issue both reads before either store. Keep the main loop branch-free
+    # even when the last pair is incomplete for some programs.
+    for tile in range(pid, n // BLOCK - step, step * 2):
+        off = tile * BLOCK + lane
+        a = tl.load(x + off)
+        a1 = tl.load(x + off + step * BLOCK)
+        tl.store(out + off, a * b)
+        tl.store(out + off + step * BLOCK, a1 * b)
+    tail = n // BLOCK % (2 * step)
+    if pid < tail and pid + step >= tail:
+        off = (n // BLOCK - tail + pid) * BLOCK + lane
+        tl.store(out + off, tl.load(x + off) * b)
 
 
 @triton.jit
@@ -1424,16 +1433,17 @@ def _mul_flat_kernel(
 ):
     # One scalar load per program for device scalars. CPU wrapped numbers
     # are launch arguments and never require a host-to-device tensor copy.
-    off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    live = True if FULL else off < n
-    a = tl.load(x + off, live, other=0)
-    if MODE == 0:
-        b = tl.load(y + off, live, other=0)
-    elif MODE == 1:
-        b = tl.load(y).to(a.dtype)
-    else:
-        b = scalar
-    tl.store(out + off, a * b, live)
+    for pid in range(tl.program_id(0), tl.cdiv(n, BLOCK), tl.num_programs(0)):
+        off = pid * BLOCK + tl.arange(0, BLOCK)
+        live = True if FULL else off < n
+        a = tl.load(x + off, live, other=0)
+        if MODE == 0:
+            b = tl.load(y + off, live, other=0)
+        elif MODE == 1:
+            b = tl.load(y).to(a.dtype)
+        else:
+            b = scalar
+        tl.store(out + off, a * b, live)
 
 
 def _mul_flat(a, b, mode):
@@ -1450,7 +1460,7 @@ def _mul_flat(a, b, mode):
     output = torch.empty_like(a)
     launch(
         _mul_flat_kernel,
-        grid,
+        min(grid, _mul_vector_cores(a.device.index)),
         (a, b, output),
         (n, value, mode, block, n % block == 0),
     )
@@ -1471,40 +1481,41 @@ def _mul_i64_kernel(
 ):
     # Keep the product modulo 2**64. Native 64-bit multiply scalarizes on
     # Ascend. Form the carry from four 16-bit partial products instead.
-    base = tl.program_id(0) * TILE
-    word = tl.arange(0, 2)
-    pos = base * K + tl.arange(0, TILE * K)
-    pairs = tl.load(
-        x + pos[:, None] * 2 + word[None, :], (pos < rows * K)[:, None], other=0
-    )
-    a, ah = tl.split(pairs)
-    lane = tl.arange(0, TILE * K * M)
-    if M == 1:
-        b = tl.load(y)
-        bh = tl.load(y + 1)
-    else:
-        ids = lane // (M * K) * K + lane % K
-        a = _gather_i32_words(a, ids)
-        ah = _gather_i32_words(ah, ids)
-        pair = tl.load(y + tl.arange(0, M * K)[:, None] * 2 + word[None, :])
-        b, bh = tl.split(pair)
-        b = _gather_i32_words(b, lane % (M * K))
-        bh = _gather_i32_words(bh, lane % (M * K))
-    al = a & 65535
-    bl = b & 65535
-    a1 = (a >> 16) & 65535
-    b1 = (b >> 16) & 65535
-    t = a1 * bl + (((al * bl) >> 16) & 65535)
-    u = al * b1 + (t & 65535)
-    carry = a1 * b1 + ((t >> 16) & 65535) + ((u >> 16) & 65535)
-    hi = ah * b + a * bh + carry
-    value = tl.join(a * b, hi)
-    offset = base * M * K + lane
-    tl.store(
-        out + offset[:, None] * 2 + word[None, :],
-        value,
-        (offset < rows * M * K)[:, None],
-    )
+    for pid in range(tl.program_id(0), tl.cdiv(rows, TILE), tl.num_programs(0)):
+        base = pid * TILE
+        word = tl.arange(0, 2)
+        pos = base * K + tl.arange(0, TILE * K)
+        pairs = tl.load(
+            x + pos[:, None] * 2 + word[None, :], (pos < rows * K)[:, None], other=0
+        )
+        a, ah = tl.split(pairs)
+        lane = tl.arange(0, TILE * K * M)
+        if M == 1:
+            b = tl.load(y)
+            bh = tl.load(y + 1)
+        else:
+            ids = lane // (M * K) * K + lane % K
+            a = _gather_i32_words(a, ids)
+            ah = _gather_i32_words(ah, ids)
+            pair = tl.load(y + tl.arange(0, M * K)[:, None] * 2 + word[None, :])
+            b, bh = tl.split(pair)
+            b = _gather_i32_words(b, lane % (M * K))
+            bh = _gather_i32_words(bh, lane % (M * K))
+        al = a & 65535
+        bl = b & 65535
+        a1 = (a >> 16) & 65535
+        b1 = (b >> 16) & 65535
+        t = a1 * bl + (((al * bl) >> 16) & 65535)
+        u = al * b1 + (t & 65535)
+        carry = a1 * b1 + ((t >> 16) & 65535) + ((u >> 16) & 65535)
+        hi = ah * b + a * bh + carry
+        value = tl.join(a * b, hi)
+        offset = base * M * K + lane
+        tl.store(
+            out + offset[:, None] * 2 + word[None, :],
+            value,
+            (offset < rows * M * K)[:, None],
+        )
 
 
 def _mul_i64(a, b):
@@ -1528,7 +1539,7 @@ def _mul_i64(a, b):
     out = a.new_empty(shape)
     launch(
         _mul_i64_kernel,
-        grid,
+        min(grid, _mul_vector_cores(a.device.index)),
         (a.view(torch.int32), b.view(torch.int32), out.view(torch.int32)),
         (rows, k, m, tile),
     )
@@ -1576,7 +1587,7 @@ def _mul_dense_broadcast(a, b):
         output = torch.empty((*m[:-1], n[-1]), device=a.device, dtype=dtype)
         launch(
             _mul_outer_kernel,
-            min(65535, batches),
+            min(_mul_vector_cores(a.device.index), batches),
             (a, b, output),
             (batches, m[-2], n[-1]),
         )
@@ -1605,7 +1616,7 @@ def _mul_dense_broadcast(a, b):
         output = torch.empty_like(a, dtype=dtype)
         grid = min(
             (rows + tile - 1) // tile,
-            65535 if column else _mul_vector_cores(a.device.index),
+            _mul_vector_cores(a.device.index),
         )
         launch(_mul_rows_kernel, grid, (a, b, output), (rows, width, tile, column))
         return output

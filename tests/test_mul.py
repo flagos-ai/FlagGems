@@ -1278,10 +1278,15 @@ def test_mul_wide_nd_stride_after_narrow_layout():
 @pytest.mark.parametrize(
     "left,right",
     [
+        # Cover both a partially paired grid and an unpaired final tile.
+        ((31, 4, 5120), (4, 5120)),
         ((53, 4, 5120), (4, 5120)),
         ((21, 4, 1), (21, 1, 5120)),
         ((35, 8, 32), (35, 8, 1)),
         ((71, 128), (71, 1)),
+        ((4099, 128), (4099, 1)),
+        ((127, 4, 1), (127, 1, 5120)),
+        ((513, 1024), (513, 1024)),
         ((43, 128), (128,)),
         ((641, 8), (641, 8)),
     ],
@@ -1317,7 +1322,7 @@ def test_mul_ascend_trace_scalar(dtype):
 @pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend int64 product")
 def test_mul_ascend_trace_int64_overflow():
     values = [-(2**63), 2**63 - 1, -1, 0, 2**32 - 1, -(2**32) + 1, 65535, -65536]
-    x = torch.randint(-(2**62), 2**62, (259, 1, 4), dtype=torch.int64)
+    x = torch.randint(-(2**62), 2**62, (4099, 1, 4), dtype=torch.int64)
     x[:2] = torch.tensor(values).reshape(2, 1, 4)
     for y in (torch.tensor(values).reshape(2, 4), torch.tensor(-598888899999)):
         expected = torch.mul(x, y)
