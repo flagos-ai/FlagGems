@@ -413,7 +413,7 @@ def _is_fusable(tensors):
 
 def _foreach_sin_(self):
     """In-place ``aten::_foreach_sin_`` over a TensorList."""
-    logger.debug("GEMS _FOREACH_SIN_")
+    logger.debug("GEMS_KUNLUNXIN _FOREACH_SIN_")
     tensors = [self] if torch.is_tensor(self) else list(self)
     if _is_fusable(tensors):
         _STATS.reset()

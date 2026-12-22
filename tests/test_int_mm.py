@@ -26,6 +26,7 @@ _SUPPORTED_VENDORS = {
     "enflame",
     "hygon",
     "iluvatar",
+    "kunlunxin",
     "metax",
     "mthreads",
     "nvidia",

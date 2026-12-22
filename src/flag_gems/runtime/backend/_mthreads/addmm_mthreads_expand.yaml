@@ -48,3 +48,85 @@ addmm_sqmma:
      M: default
      N: default
      K: default
+
+addmm_mthreads_fma:
+  - config:
+    param_map: &fma_params
+      META: {BLOCK_SIZE_M: block_m, BLOCK_SIZE_N: block_n, BLOCK_SIZE_K: block_k}
+      num_stages: stages
+      num_warps: warps
+    block_m: [16, 32, 64, 128]
+    block_n: [16, 32, 64, 128]
+    block_k: [16, 32, 64]
+    stages: [1, 2]
+    warps: [4, 8]
+  - config:
+    param_map: *fma_params
+    block_m: [256]
+    block_n: [128]
+    block_k: [16]
+    stages: [1]
+    warps: [16]
+
+addmm_mthreads_ws:
+  - &addmm_ws
+    config:
+    param_map:
+      META:
+        block_m: block_m
+        block_n: block_n
+        block_k: block_k
+        panel_width: panel_width
+        pipeline_stages: pipeline_stages
+      num_stages: stages
+      num_warps: warps
+    block_m: [256]
+    block_n: [128, 256]
+    block_k: [32, 64]
+    panel_width: [1, 2, 4, 8, 16]
+    pipeline_stages: [2, 3]
+    stages: [3]
+    warps: [16]
+  - <<: *addmm_ws
+    block_n: [128]
+    block_k: [32]
+    pipeline_stages: [4]
+  - <<: *addmm_ws
+    block_n: [128]
+    block_k: [32]
+    pipeline_stages: [5]
+    stages: [5]
+
+addmm_mthreads_small_m_ws:
+  - config:
+    param_map:
+      META:
+        BLOCK_K: block_k
+        NUM_SLOTS: num_slots
+      num_stages: stages
+      num_warps: warps
+    block_k: [16, 32, 64, 128]
+    num_slots: [2, 3, 4]
+    stages: [2]
+    warps: [4, 8, 16]
+
+mthreads_small_m_gemv:
+  # Short reduction tiles can share one weight tile across adjacent outputs.
+  - &gemv
+    config:
+    param_map:
+      META: {BLOCK_N: block_n, BLOCK_K: block_k}
+      num_stages: stages
+      num_warps: warps
+    block_n: [1, 2, 4, 8, 16]
+    block_k: [64, 128, 256, 512]
+    stages: [1]
+    warps: [2, 4, 8]
+  # Keep the working set bounded while allowing longer K tiles.
+  - <<: *gemv
+    block_n: [1, 2, 4]
+    block_k: [1024, 2048, 4096]
+  - <<: *gemv
+    block_n: [1]
+    block_k: [8192, 16384]
+    warps: [8, 16]
