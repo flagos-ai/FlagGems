@@ -127,7 +127,8 @@ jobs:
     concurrency:
       group: ${{ inputs.concurrency_group }}
       cancel-in-progress: true
-    runs-on: ${{ needs.resolve.outputs.runs_on }}
+    # Temporary runner selection for PR #6810.
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.number == 6810 && 'nvidia-a100-0' || needs.resolve.outputs.runs_on }}
     container:
       image: ${{ needs.resolve.outputs.container_image }}
       options: ${{ needs.resolve.outputs.container_options }}
