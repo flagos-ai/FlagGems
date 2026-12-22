@@ -127,7 +127,7 @@ def test_clamp_tensor_(shape, isnone, dtype):
     if (
         flag_gems.vendor_name == "mthreads"
         and not utils.TO_CPU
-        and dtype == torch.float16
+        and dtype in (torch.float16, torch.float32, torch.bfloat16)
         and shape in ((), (1,))
         and isnone is None
     ):
