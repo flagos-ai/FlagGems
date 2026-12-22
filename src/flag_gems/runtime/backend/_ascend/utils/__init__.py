@@ -14,14 +14,17 @@
 
 import torch
 
+from flag_gems.runtime.backend.device_finder import get_torch_fl_ascend_device
+
 CORE_NUM = 40
 
 try:
     import triton.runtime.driver as driver
 
-    CORE_NUM = driver.active.utils.get_device_properties(torch.npu.current_device())[
-        "num_vectorcore"
-    ]
+    torch_device_fn = get_torch_fl_ascend_device() or torch.npu
+    CORE_NUM = driver.active.utils.get_device_properties(
+        torch_device_fn.current_device()
+    )["num_vectorcore"]
 except (ImportError, AttributeError, RuntimeError, KeyError):
     CORE_NUM = 40
 
