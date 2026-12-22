@@ -26,11 +26,7 @@ import torch
 import triton
 import triton.language as tl
 
-from ..gemm_common import (
-    small_m_nn_gemv_kernel,
-    small_m_nt_gemv_kernel,
-    strided_gemm_kernel,
-)
+from ..gemm_common import bmm_gemv_nn, bmm_gemv_nt, strided_gemm_kernel
 
 DIRECT_BM1_BN1_BK32_PATH = "direct_b4_m1_n1_k32_bm1_bn1_bk32"
 DIRECT_NN_BM32_BN128_BK32_FP32_K71_PATH = (
@@ -330,11 +326,11 @@ def launch(
             )
             return
         if algorithm == "nt_gemv":
-            kernel = small_m_nt_gemv_kernel
-            grid = (columns, batch)
+            kernel = bmm_gemv_nt
+            grid = lambda meta: (triton.cdiv(n, meta["BLOCK_N"]), batch)
         else:
-            kernel = small_m_nn_gemv_kernel
-            grid = (columns, m, batch)
+            kernel = bmm_gemv_nn
+            grid = lambda meta: (triton.cdiv(n, meta["BLOCK_N"]), m, batch)
         kernel[grid](
             a,
             b,
@@ -351,12 +347,13 @@ def launch(
             M=m,
             N=n,
             K=k,
-            BLOCK_N=block_n,
-            BLOCK_K=block_k,
+            BATCH=batch,
+            LOGICAL_M=m,
+            DEFAULT_BLOCK_N=block_n,
+            DEFAULT_BLOCK_K=block_k,
+            DEFAULT_WARPS=num_warps,
             FUSE_BIAS=False,
             BETA_ZERO=True,
-            num_warps=num_warps,
-            num_stages=1,
         )
         return
     if path == DIRECT_BM1_BN1_BK32_PATH:

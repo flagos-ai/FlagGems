@@ -47,3 +47,73 @@ baddbmm:
       M: default
       N: default
       K: default
+
+baddbmm_mthreads_strided_b:
+  - &direct_tiles
+    config:
+    param_map:
+      META: {BLOCK_M: block_m, BLOCK_N: block_n, BLOCK_K: block_k}
+      num_stages: stages
+      num_warps: warps
+    block_m: [16, 32, 64]
+    block_n: [16, 32, 64, 128]
+    block_k: [32, 64, 128]
+    stages: [1, 2]
+    warps: [4, 8]
+  - <<: *direct_tiles
+    block_m: [128]
+    block_n: [16]
+    block_k: [64]
+    stages: [1]
+    warps: [4]
+
+baddbmm_mthreads_ws:
+  - &baddbmm_ws
+    config:
+    param_map:
+      META:
+        block_m: block_m
+        block_n: block_n
+        block_k: block_k
+        panel_width: panel_width
+        pipeline_stages: pipeline_stages
+      num_warps: warps
+      num_stages: stages
+    block_m: [256]
+    block_n: [128]
+    block_k: [32, 64]
+    panel_width: [1, 2, 3, 4, 6, 8]
+    pipeline_stages: [2, 3]
+    warps: [16]
+    stages: [3]
+  - <<: *baddbmm_ws
+    block_n: [128]
+    block_k: [32]
+    pipeline_stages: [4, 5]
+    stages: [5]
+  # Wide TME copies retain the native 64-wide K tile and its three-slot ring.
+  - <<: *baddbmm_ws
+    block_n: [256]
+    block_k: [64]
+    pipeline_stages: [3]
+
+mthreads_small_m_gemv:
+  # Short reduction tiles can share one weight tile across adjacent outputs.
+  - &gemv
+    config:
+    param_map:
+      META: {BLOCK_N: block_n, BLOCK_K: block_k}
+      num_stages: stages
+      num_warps: warps
+    block_n: [1, 2, 4, 8, 16]
+    block_k: [64, 128, 256, 512]
+    stages: [1]
+    warps: [2, 4, 8]
+  # Keep the working set bounded while allowing longer K tiles.
+  - <<: *gemv
+    block_n: [1, 2, 4]
+    block_k: [1024, 2048, 4096]
+  - <<: *gemv
+    block_n: [1]
+    block_k: [8192, 16384]
+    warps: [8, 16]
