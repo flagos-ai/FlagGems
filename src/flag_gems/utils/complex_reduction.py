@@ -431,8 +431,12 @@ def complex_reduction(inp, dim, keepdim, *, dtype, operation, out=None):
                         and len(red_shape) == 1
                         and 2 <= N <= 8
                     )
+                    # A pair needs exactly one product combine, without
+                    # padded tuple lanes or a change in association.
                     short_partial_row = (
-                        xpu_sum and not first_stage and 2 <= stage_n <= 8
+                        xpu
+                        and not first_stage
+                        and (stage_n == 2 or (xpu_sum and 2 <= stage_n <= 8))
                     )
                     if short_input_row or short_partial_row:
                         _xpu_short_complex_rows[(triton.cdiv(M, 128),)](
