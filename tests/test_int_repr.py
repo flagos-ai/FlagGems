@@ -22,6 +22,19 @@ import flag_gems
 from . import accuracy_utils as utils
 from .conftest import TO_CPU
 
+# ascend cannot allocate a device quantized tensor at all: aten::empty_strided
+# (used by clone) and aten::empty_quantized (used by _make_*_quantized_tensor)
+# are not registered for the Quantizednpu backend, so the independent reference
+# oracle below can never be built.  Skip the whole module there.
+if flag_gems.vendor_name == "ascend":
+    pytest.skip(
+        "ascend cannot allocate a device quantized tensor "
+        "(aten::empty_strided/empty_quantized are not registered for the "
+        "Quantizednpu backend), so the int_repr reference oracle cannot be "
+        "built",
+        allow_module_level=True,
+    )
+
 # aten::int_repr returns the raw integer codes an affine-quantized tensor
 # stores: quint8 -> uint8, qint8 -> int8, qint32 -> int32. The quantization
 # parameters do not enter the result, so every comparison against the native
@@ -170,26 +183,7 @@ def to_reference(inp, upcast=False):
     """
     if inp is None:
         return None
-    if inp.is_quantized:
-        # Rebuild an independent quantized copy from the raw integer codes
-        # instead of clone()/dequantize(): ascend does not register
-        # aten::empty_strided for quantized tensors (clone() raises
-        # NotImplementedError) and kunlunxin's dequantize kernel rejects
-        # degenerate shapes.  int_repr + _make_*_quantized_tensor round-trips
-        # the codes exactly (no float dequantize) and yields independent storage.
-        codes = torch.ops.aten.int_repr(inp).clone()
-        if inp.qscheme() == torch.per_tensor_affine:
-            reference = torch._make_per_tensor_quantized_tensor(
-                codes, float(inp.q_scale()), int(inp.q_zero_point())
-            )
-        else:
-            reference = torch._make_per_channel_quantized_tensor(
-                codes,
-                inp.q_per_channel_scales(),
-                inp.q_per_channel_zero_points(),
-                inp.q_per_channel_axis(),
-            )
-    elif inp.layout != torch.strided or inp.is_nested:
+    if inp.layout != torch.strided or inp.is_quantized or inp.is_nested:
         reference = inp.detach().clone()
     else:
         reference = torch.empty(0, dtype=inp.dtype, device=inp.device).set_(
