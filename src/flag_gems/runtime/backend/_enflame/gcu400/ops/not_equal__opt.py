@@ -42,7 +42,8 @@ import triton.language as tl
 
 from flag_gems.runtime import device
 
-from .not_equal import not_equal_func
+from .not_equal import not_equal_broadcast, not_equal_func
+from .not_equal_scalar__opt import not_equal_scalar
 
 logger = logging.getLogger(__name__)
 device = device.name
@@ -86,6 +87,12 @@ def _not_equal_flat_kernel(X, Y, Out, N, BLOCK: tl.constexpr, EVEN: tl.constexpr
 
 
 def not_equal(A, B):
+    if not isinstance(A, torch.Tensor):
+        if isinstance(B, torch.Tensor):
+            return not_equal_scalar(B, A)
+        raise TypeError("not_equal: at least one operand must be a Tensor")
+    if not isinstance(B, torch.Tensor):
+        return not_equal_scalar(A, B)
     if A.device != B.device:
         if A.device.type == device:
             B = B.to(A.device)
@@ -127,4 +134,6 @@ def not_equal(A, B):
                 num_warps=num_warps,
             )
             return out
+    if A.shape != B.shape and not (A.is_complex() or B.is_complex()):
+        return not_equal_broadcast(A, B)
     return not_equal_func(A, B)
