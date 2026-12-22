@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""CPU-only regression checks for patrol pagination and bounded retries."""
+
+import importlib.util
+import urllib.error
+from pathlib import Path
+from unittest.mock import Mock, call
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[3]
+
+
+@pytest.fixture
+def patrol():
+    spec = importlib.util.spec_from_file_location(
+        "pr_patrol", ROOT / ".github/scripts/pr_patrol.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def page(numbers, cursor=None):
+    return {
+        "data": {
+            "repository": {
+                "pullRequests": {
+                    "nodes": [{"number": n} for n in numbers],
+                    "pageInfo": {
+                        "hasNextPage": cursor is not None,
+                        "endCursor": cursor,
+                    },
+                }
+            }
+        }
+    }
+
+
+def test_pagination_retries_same_page_without_losing_prs(patrol, monkeypatch):
+    request = Mock(
+        side_effect=[
+            page(range(10), "cursor-1"),
+            urllib.error.HTTPError("url", 504, "timeout", {}, None),
+            page(range(10, 20), "cursor-2"),
+            page(range(20, 23)),
+        ]
+    )
+    sleep = Mock()
+    monkeypatch.setattr(patrol, "github_request", request)
+    monkeypatch.setattr(patrol.time, "sleep", sleep)
+
+    prs = patrol.fetch_open_prs("token", "owner", "repo", 0)
+
+    assert [pr["number"] for pr in prs] == list(range(23))
+    variables = [c.args[3]["variables"] for c in request.call_args_list]
+    assert [v["cursor"] for v in variables] == [
+        None,
+        "cursor-1",
+        "cursor-1",
+        "cursor-2",
+    ]
+    assert all(v["pageSize"] == 10 for v in variables)
+    sleep.assert_called_once_with(2)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        *[
+            urllib.error.HTTPError("url", code, "temporary", {}, None)
+            for code in (500, 502, 503, 504)
+        ],
+        urllib.error.URLError("connection reset"),
+        TimeoutError("timed out"),
+    ],
+)
+def test_transient_errors_stop_after_three_attempts(patrol, monkeypatch, error):
+    request = Mock(side_effect=error)
+    sleep = Mock()
+    monkeypatch.setattr(patrol, "github_request", request)
+    monkeypatch.setattr(patrol.time, "sleep", sleep)
+
+    with pytest.raises(type(error)):
+        patrol.graphql_query("token", "owner", "repo", "query", {})
+
+    assert request.call_count == 3
+    assert sleep.call_args_list == [call(2), call(4)]
+
+
+@pytest.mark.parametrize("code", [400, 401, 403, 404, 422])
+def test_permanent_http_errors_are_not_retried(patrol, monkeypatch, code):
+    request = Mock(
+        side_effect=urllib.error.HTTPError("url", code, "permanent", {}, None)
+    )
+    sleep = Mock()
+    monkeypatch.setattr(patrol, "github_request", request)
+    monkeypatch.setattr(patrol.time, "sleep", sleep)
+
+    with pytest.raises(urllib.error.HTTPError):
+        patrol.graphql_query("token", "owner", "repo", "query", {})
+
+    assert request.call_count == 1
+    sleep.assert_not_called()
+
+
+def test_graphql_errors_reject_partial_data_without_retry(patrol, monkeypatch):
+    response = page([1])
+    response["errors"] = [{"message": "invalid query"}]
+    request = Mock(return_value=response)
+    sleep = Mock()
+    monkeypatch.setattr(patrol, "github_request", request)
+    monkeypatch.setattr(patrol.time, "sleep", sleep)
+
+    with pytest.raises(RuntimeError, match="invalid query"):
+        patrol.fetch_open_prs("token", "owner", "repo", 0)
+
+    request.assert_called_once()
+    sleep.assert_not_called()
+
+
+def test_max_prs_limits_page_size_and_stops_fetching(patrol, monkeypatch):
+    request = Mock(side_effect=[page(range(10), "cursor-1"), page([10, 11], "next")])
+    monkeypatch.setattr(patrol, "github_request", request)
+
+    prs = patrol.fetch_open_prs("token", "owner", "repo", 12)
+
+    assert [pr["number"] for pr in prs] == list(range(12))
+    assert [c.args[3]["variables"]["pageSize"] for c in request.call_args_list] == [
+        10,
+        2,
+    ]
+
+
+def comment_connection(patrol, body=None, more=False, author="github-actions"):
+    return {
+        "nodes": (
+            []
+            if body is None
+            else [
+                {
+                    "databaseId": 123,
+                    "body": body,
+                    "author": {"login": author, "__typename": "Bot"},
+                }
+            ]
+        ),
+        "pageInfo": {"hasPreviousPage": more},
+    }
+
+
+@pytest.mark.parametrize("author", ["github-actions", "github-actions[bot]"])
+def test_unchanged_card_skips_all_rest_calls(patrol, monkeypatch, author):
+    request = Mock()
+    monkeypatch.setattr(patrol, "github_request", request)
+    old = patrol.build_comment("status/needs-review", "waiting", "old")
+    old = old.replace("Status updated at", "Checked at").replace(
+        "this card updates when the status or reason changes.",
+        "this card will refresh automatically on the next patrol run.",
+    )
+    new = patrol.build_comment("status/needs-review", "waiting", "new")
+    changed = patrol.upsert_status_comment(
+        "owner",
+        "repo",
+        1,
+        new,
+        "token",
+        False,
+        comment_connection(patrol, old, more=True, author=author),
+    )
+    assert changed is False
+    request.assert_not_called()
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize("existing", [False, True])
+def test_comment_changes_write_once_or_only_plan(
+    patrol, monkeypatch, dry_run, existing
+):
+    request = Mock()
+    monkeypatch.setattr(patrol, "github_request", request)
+    old = patrol.build_comment("status/needs-review", "waiting", "old")
+    new = patrol.build_comment("status/ci-failed", "new reason", "new")
+    changed = patrol.upsert_status_comment(
+        "owner",
+        "repo",
+        1,
+        new,
+        "token",
+        dry_run,
+        comment_connection(patrol, old if existing else None),
+    )
+    assert changed is True
+    if dry_run:
+        request.assert_not_called()
+    else:
+        request.assert_called_once_with(
+            "PATCH" if existing else "POST",
+            (
+                "https://api.github.com/repos/owner/repo/issues/comments/123"
+                if existing
+                else "https://api.github.com/repos/owner/repo/issues/1/comments"
+            ),
+            "token",
+            {"body": new},
+        )
+
+
+def test_changed_reason_updates_card_with_same_label(patrol, monkeypatch):
+    request = Mock()
+    monkeypatch.setattr(patrol, "github_request", request)
+    old = patrol.build_comment("status/needs-review", "old reason", "old")
+    new = patrol.build_comment("status/needs-review", "new reason", "new")
+    assert patrol.upsert_status_comment(
+        "owner", "repo", 1, new, "token", False, comment_connection(patrol, old)
+    )
+    assert request.call_args.args[0] == "PATCH"
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_old_card_beyond_recent_comments_is_found(patrol, monkeypatch, dry_run):
+    body = patrol.build_comment("status/needs-review", "waiting", "now")
+    # A spoofed marker on the first page must not hide the real bot's card.
+    spoof = {"id": 1, "body": body, "user": {"login": "contributor"}}
+    bot = {"id": 123, "body": body, "user": {"login": "github-actions[bot]"}}
+    request = Mock(side_effect=[[spoof] * 100, [bot]])
+    monkeypatch.setattr(patrol, "github_request", request)
+    assert not patrol.upsert_status_comment(
+        "owner",
+        "repo",
+        1,
+        body,
+        "token",
+        dry_run,
+        comment_connection(patrol, body, more=True, author="contributor"),
+    )
+    assert [c.args[0] for c in request.call_args_list] == ["GET", "GET"]
+    assert request.call_args_list[1].args[1].endswith("page=2")
+
+
+def test_missing_old_card_is_created_after_complete_search(patrol, monkeypatch):
+    body = patrol.build_comment("status/needs-review", "waiting", "now")
+    request = Mock(side_effect=[[], {}])
+    monkeypatch.setattr(patrol, "github_request", request)
+    assert patrol.upsert_status_comment(
+        "owner",
+        "repo",
+        1,
+        body,
+        "token",
+        False,
+        comment_connection(patrol, more=True),
+    )
+    assert [c.args[0] for c in request.call_args_list] == ["GET", "POST"]
+
+
+def test_comments_only_requested_when_enabled(patrol, monkeypatch):
+    request = Mock(return_value=page([1]))
+    monkeypatch.setattr(patrol, "github_request", request)
+    patrol.fetch_open_prs("token", "owner", "repo", 1)
+    assert request.call_args.args[3]["variables"]["includeComments"] is False
+    patrol.fetch_open_prs("token", "owner", "repo", 1, include_comments=True)
+    assert request.call_args.args[3]["variables"]["includeComments"] is True
+
+
+def test_main_logs_progress_and_does_not_write_unchanged_cards(
+    patrol, monkeypatch, capsys
+):
+    body = patrol.build_comment("status/needs-review", "waiting", "yesterday")
+    prs = [
+        {
+            "number": n,
+            "labels": {"nodes": [{"name": "status/needs-review"}]},
+            "comments": comment_connection(patrol, body),
+        }
+        for n in range(26)
+    ]
+    monkeypatch.setenv("GITHUB_TOKEN", "token")
+    monkeypatch.setattr("sys.argv", ["pr_patrol", "--repo", "owner/repo", "--comment"])
+    monkeypatch.setattr(patrol, "ensure_labels", Mock())
+    monkeypatch.setattr(patrol, "fetch_open_prs", Mock(return_value=prs))
+    monkeypatch.setattr(
+        patrol, "classify_pr", Mock(return_value=("status/needs-review", "waiting", []))
+    )
+    monkeypatch.setattr(patrol, "send_feishu_summary", Mock())
+    monkeypatch.setattr(patrol, "write_step_summary", Mock())
+    request = Mock()
+    monkeypatch.setattr(patrol, "github_request", request)
+    assert patrol.main() == 0
+    request.assert_not_called()
+    output = capsys.readouterr().out
+    assert "Processed 25/26 PRs" in output
+    assert "Processed 26/26 PRs" in output
+    assert "comment changes: 0" in output
