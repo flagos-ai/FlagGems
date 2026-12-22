@@ -6,6 +6,7 @@ import torch
 import flag_gems
 
 from . import base, consts
+from .conftest import Config
 
 
 def _make_sparse_input(shape, dtype, device, sparsity=0.9):
@@ -174,16 +175,57 @@ def sampled_addmm_backward_input_fn(shape, dtype, device):
     yield s, mat1, mat2
 
 
+class _SparseSampledAddmmBackwardBenchmark(base.GenericBenchmark2DOnly):
+    def _measure_input(self, input, case_id=None, dtype=None):
+        if flag_gems.vendor_name == "enflame":
+            Config.skip_native = True
+            Config.native_baseline_skip_reason = (
+                "torch_gcu has no SparseCsr kernel for aten::sparse_sampled_addmm "
+                "and aten::to_dense_backward, so the native baseline cannot be timed"
+            )
+        return super()._measure_input(input, case_id=case_id, dtype=dtype)
+
+    def _benchmark_callable(self, op, *args, **kwargs):
+        if flag_gems.vendor_name != "enflame":
+            return super()._benchmark_callable(op, *args, **kwargs)
+        out = op(*args, **kwargs)
+        xs = [x for x in args if torch.is_tensor(x) and x.requires_grad]
+        dout = torch.sparse_csr_tensor(
+            out.crow_indices(),
+            out.col_indices(),
+            torch.randn(out._nnz(), dtype=out.dtype, device=out.device),
+            size=out.shape,
+            dtype=out.dtype,
+            device=out.device,
+        )
+
+        def fn():
+            return torch.autograd.grad(
+                (out,), xs, grad_outputs=(dout,), retain_graph=True
+            )
+
+        return fn, xs
+
+
 @pytest.mark.sparse_sampled_addmm_backward
 def test_sparse_sampled_addmm_backward():
     def torch_op(s, mat1, mat2):
         return torch.sparse.sampled_addmm(s, mat1, mat2).to_dense()
 
     def gems_op(s, mat1, mat2):
-        return flag_gems.sparse_sampled_addmm(s, mat1, mat2).to_dense()
+        result = flag_gems.sparse_sampled_addmm(s, mat1, mat2)
+        if flag_gems.vendor_name == "enflame":
+            # GCU has no native backward of to_dense() on a CSR output.
+            return result
+        return result.to_dense()
 
     # Native sampled_addmm backward requires matrices and does not support Half.
-    bench = base.GenericBenchmark2DOnly(
+    bench_cls = (
+        _SparseSampledAddmmBackwardBenchmark
+        if flag_gems.vendor_name == "enflame"
+        else base.GenericBenchmark2DOnly
+    )
+    bench = bench_cls(
         input_fn=sampled_addmm_backward_input_fn,
         op_name="sparse_sampled_addmm_backward",
         torch_op=torch_op,

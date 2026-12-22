@@ -20,7 +20,12 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
-from flag_gems.ops.mean import _mean_dtype
+from flag_gems.ops.mean import (
+    _mean_dtype,
+    _MeanDimFunction,
+    _MeanFunction,
+    _normalize_mean_dims,
+)
 from flag_gems.runtime import torch_device_fn
 from flag_gems.runtime.backend._ascend.utils import CORE_NUM
 from flag_gems.utils import dim_compress, libentry
@@ -326,7 +331,32 @@ def _mean_integer_fp64(inp, dim, keepdim):
     return out
 
 
+class _AscendMeanFunction(_MeanFunction):
+    @staticmethod
+    def forward(ctx, inp, dtype):
+        ctx.input_shape = tuple(inp.shape)
+        ctx.input_dtype = inp.dtype
+        with torch.no_grad():
+            return mean(inp, dtype=dtype)
+
+
+class _AscendMeanDimFunction(_MeanDimFunction):
+    @staticmethod
+    def forward(ctx, inp, dim, keepdim, dtype):
+        ctx.input_shape = tuple(inp.shape)
+        ctx.input_dtype = inp.dtype
+        ctx.dims = _normalize_mean_dims(dim, inp.ndim)
+        with torch.no_grad():
+            return mean_dim(inp, dim, keepdim, dtype=dtype)
+
+
 def mean(inp, *, dtype=None):
+    if torch.is_grad_enabled() and inp.requires_grad:
+        if inp.is_complex() or (dtype is not None and dtype.is_complex):
+            raise NotImplementedError(
+                "FlagGems mean backward does not support complex tensors"
+            )
+        return _AscendMeanFunction.apply(inp, dtype)
     logger.debug("GEMS_ASCEND MEAN")
     M = inp.numel()
     dtype = _mean_dtype(inp, dtype)
@@ -368,6 +398,12 @@ def mean_dim_kernel(X, Mean, M, N, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr)
 
 
 def mean_dim(x, dim=None, keepdim=False, *, dtype=None):
+    if torch.is_grad_enabled() and x.requires_grad:
+        if x.is_complex() or (dtype is not None and dtype.is_complex):
+            raise NotImplementedError(
+                "FlagGems mean backward does not support complex tensors"
+            )
+        return _AscendMeanDimFunction.apply(x, dim, keepdim, dtype)
     logger.debug("GEMS_ASCEND MEAN_DIM")
 
     dtype = _mean_dtype(x, dtype)

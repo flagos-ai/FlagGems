@@ -39,18 +39,25 @@ class SparseCooValidationBenchmark(base.Benchmark):
             values = torch.zeros(nnz, dtype=dtype, device=self.device)
             yield indices, values, (max(nnz, 1), 1), {"is_coalesced": True}
 
+    def _measure_input(self, input, case_id=None, dtype=None):
+        if flag_gems.vendor_name == "enflame":
+            # nnz > 1 takes the native coalesced check, which has no gcu kernel.
+            untimed = input[0].shape[1] > 1
+            base.Config.skip_native = untimed
+            base.Config.native_baseline_skip_reason = (
+                "aten::_validate_sparse_coo_tensor_args lacks the coalesced-check "
+                "kernel on gcu (DispatchStub: missing kernel for gcu), so only the "
+                "FlagGems latency is timed"
+                if untimed
+                else None
+            )
+        return super()._measure_input(input, case_id=case_id, dtype=dtype)
+
 
 @pytest.mark.validate_sparse_coo_tensor_args
-@pytest.mark.underscore_validate_sparse_coo_tensor_args
 def test_validate_sparse_coo_tensor_args(monkeypatch):
     # Both implementations synchronously report bad coordinates; graph/event
     # timing cannot represent the required device-to-host check.
-    if flag_gems.vendor_name == "enflame":
-        pytest.skip(
-            "aten defect: this benchmark pins is_coalesced=True, so the baseline leg "
-            "aten::_validate_sparse_coo_tensor_args lacks the coalesced-check kernel on gcu "
-            "(DispatchStub: missing kernel for gcu) and cannot be timed"
-        )
     monkeypatch.setattr(base.Config, "mode", consts.BenchMode.OPERATOR)
     bench = SparseCooValidationBenchmark(
         op_name="validate_sparse_coo_tensor_args",

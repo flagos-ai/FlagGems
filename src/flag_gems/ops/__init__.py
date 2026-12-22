@@ -294,7 +294,7 @@ from flag_gems.ops._is_any_true import _is_any_true
 from flag_gems.ops._jagged_to_padded_dense_forward import (
     _jagged_to_padded_dense_forward,
 )
-from flag_gems.ops._linalg_det import _linalg_det
+from flag_gems.ops._linalg_det import _linalg_det, linalg_det_backward
 from flag_gems.ops._linalg_eigh import _linalg_eigh
 from flag_gems.ops._linalg_eigvals import _linalg_eigvals
 from flag_gems.ops._linalg_slogdet import _linalg_slogdet
@@ -1306,7 +1306,7 @@ from flag_gems.ops.log_softmax import (
     log_softmax_backward_out,
     log_softmax_out,
 )
-from flag_gems.ops.logaddexp import logaddexp, logaddexp_out
+from flag_gems.ops.logaddexp import logaddexp, logaddexp_backward, logaddexp_out
 from flag_gems.ops.logaddexp2 import logaddexp2, logaddexp2_backward, logaddexp2_out
 from flag_gems.ops.logcumsumexp import logcumsumexp, logcumsumexp_out
 from flag_gems.ops.logdet import logdet
@@ -1366,7 +1366,7 @@ from flag_gems.ops.max_unpool2d import max_unpool2d
 from flag_gems.ops.max_unpool3d import max_unpool3d_backward  # noqa: F401
 from flag_gems.ops.max_unpool3d import max_unpool3d
 from flag_gems.ops.maximum import maximum, maximum_backward
-from flag_gems.ops.mean import mean, mean_dim
+from flag_gems.ops.mean import mean, mean_backward, mean_dim
 from flag_gems.ops.median import median, median_dim, median_dim_values, median_out
 from flag_gems.ops.mH import mH
 from flag_gems.ops.min import min, min_dim
@@ -1382,7 +1382,7 @@ from flag_gems.ops.mkldnn_reorder_conv2d_weight import (
 )
 from flag_gems.ops.mkldnn_rnn_layer import mkldnn_rnn_layer
 from flag_gems.ops.mm import mm, mm_backward, mm_out, router_gemm
-from flag_gems.ops.mode import mode
+from flag_gems.ops.mode import mode, mode_backward
 from flag_gems.ops.moveaxis import moveaxis
 from flag_gems.ops.movedim import movedim
 from flag_gems.ops.mse_loss import mse_loss
@@ -3098,6 +3098,7 @@ __all__ = [
     "linalg_cross_backward",
     "linalg_cross_out",
     "linalg_det",
+    "linalg_det_backward",
     "linalg_det_out",
     "linalg_eig",
     "linalg_eig_backward",
@@ -3200,6 +3201,7 @@ __all__ = [
     "logaddexp2",
     "logaddexp2_backward",
     "logaddexp2_out",
+    "logaddexp_backward",
     "logaddexp_out",
     "logcumsumexp",
     "logcumsumexp_out",
@@ -3261,6 +3263,7 @@ __all__ = [
     "maximum",
     "maximum_backward",
     "mean",
+    "mean_backward",
     "mean_dim",
     "median",
     "median_dim",
@@ -3284,6 +3287,7 @@ __all__ = [
     "mm_backward",
     "mm_out",
     "mode",
+    "mode_backward",
     "moveaxis",
     "movedim",
     "mse_loss",

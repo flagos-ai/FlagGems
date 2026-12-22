@@ -108,6 +108,11 @@ SINC_INT_VALUE_GRID = [
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.BYTE_DTYPES + utils.ALL_INT_DTYPES)
 def test_special_sinc_int_grid(shape, grid, dtype):
+    if flag_gems.vendor_name == "enflame" and dtype == torch.int64 and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device-side aten sinc aborts (SIGABRT) for int64 input; "
+            "use --ref cpu for int64 reference"
+        )
     _, lo, hi, uint_only = grid
     info = torch.iinfo(dtype)
     lo = int(info.min) if lo is None else lo

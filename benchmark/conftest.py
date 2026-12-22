@@ -742,6 +742,35 @@ def extract_and_log_op_attributes(request):
 _RESULT_PRIORITY = {"skipped": 0, "passed": 1, "failed": 2}
 
 
+@lru_cache(maxsize=1)
+def _operator_ids():
+    root = Path(__file__).resolve().parents[1]
+    ids = set()
+    for name in ("operators.yaml", "deprecated_operators.yaml"):
+        path = root / "conf" / name
+        if path.exists():
+            with path.open() as f:
+                data = yaml.safe_load(f) or {}
+            ids.update(op["id"] for op in data.get("ops", []) if "id" in op)
+    return frozenset(ids)
+
+
+def _canonical_op_id(mark_name):
+    """Invert tools/run_tests.py:op_marker() to the registered operator ID."""
+    op_ids = _operator_ids()
+    if mark_name in op_ids:
+        return mark_name
+    if mark_name.startswith("underscore_"):
+        candidate = "_" + mark_name[len("underscore_") :]
+        if candidate in op_ids:
+            return candidate
+    elif not mark_name.startswith("_"):
+        candidate = "_" + mark_name
+        if candidate in op_ids:
+            return candidate
+    return mark_name
+
+
 def _record_outcome(op, outcome, test_case, reason):
     entry = TEST_RESULTS[op]
     previous = entry.get("result")
@@ -771,8 +800,8 @@ def pytest_runtest_makereport(item, call):
     all_marks = [mark.name for mark in item.iter_markers()]
     # exclude pytest and benchmark control marks
     marks = [mark for mark in all_marks if mark not in NON_OPERATOR_MARKS]
-    # Assume the first mark is the operator's ID
-    opid = marks[0] if marks else item.nodeid
+    # Assume the first mark is the operator's ID, mapped back from op_marker().
+    opid = _canonical_op_id(marks[0]) if marks else item.nodeid
     # Set the operator ID for the next function to use
     report.opid = opid
 
