@@ -381,3 +381,37 @@ def test_mthreads_topk_aten_registration(monkeypatch):
     assert hits == [True]
     utils.gems_assert_equal(values, expected_values)
     utils.gems_assert_equal(indices, expected_indices)
+
+
+@pytest.mark.topk
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="requires Hygon")
+@pytest.mark.parametrize("rows,width", [(7, 256), (28, 20480), (56, 2049), (7, 65535)])
+def test_gfx938_bf16_topk_graph(rows, width):
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if getattr(props, "gcnArchName", "").split(":")[0] != "gfx938":
+        pytest.skip("requires gfx938")
+    assert flag_gems.topk.__module__.endswith("_hygon.ops.topk")
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        x = torch.zeros((rows, width), device=flag_gems.device, dtype=torch.bfloat16)
+        flag_gems.topk(x, 32)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            values, ids = flag_gems.topk(x, 32)
+        for seed in (17, 23):
+            rng = torch.Generator().manual_seed(seed)
+            host = torch.randint(-100, 101, (rows, width), generator=rng).bfloat16()
+            host[0].fill_(-float("inf"))
+            host[1].zero_()
+            host[1, ::2] = -0.0
+            host[2, :3] = torch.tensor([float("inf"), float("nan"), float("nan")])
+            host[3].zero_()
+            host[3, :31] = 9
+            host[3, [31, width // 2, width - 1]] = 3
+            host[4, -1] = 101
+            expected = host.argsort(dim=1, descending=True, stable=True)[:, :32]
+            x.copy_(host)
+            graph.replay()
+            assert torch.equal(ids.cpu(), expected)
+            bits = host.view(torch.int16).gather(1, expected)
+            assert torch.equal(values.view(torch.int16).cpu(), bits)
