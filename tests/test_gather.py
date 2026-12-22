@@ -194,6 +194,8 @@ def test_gather_backward(inp_shape, dim, dtype, duplicate_indices):
         (259, 3, 4, torch.int64),
         (129, 7, 5, torch.int64),
         (33, 2048, 512, torch.int32),
+        (133, 2048, 512, torch.int32),
+        (16401, 3, 4, torch.int64),
         (19, 33, 7, torch.float32),
     ],
 )

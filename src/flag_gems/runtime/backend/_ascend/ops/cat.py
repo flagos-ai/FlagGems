@@ -7,6 +7,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.runtime.backend._ascend.utils import CORE_NUM
 from flag_gems.runtime.backend._ascend.utils.launch_cache import launch
 from flag_gems.utils import libentry
 
@@ -127,18 +128,21 @@ def _cat_rows_kernel(
             k = tl.arange(0, W2)
             tl.store(out + row_id * width + W0 + W1 + k, tl.load(c + row_id * W2 + k))
         return
-    row = tl.program_id(0) * TILE + tl.arange(0, TILE)
-    write = row[:, None] * width + tl.arange(0, width)[None, :]
-    live = True if FULL else (row[:, None] < rows)
-    x = tl.load(a + row[:, None] * W0 + tl.arange(0, W0)[None, :], live, other=0)
-    y = tl.load(b + row[:, None] * W1 + tl.arange(0, W1)[None, :], live, other=0)
-    merged = tl.full((TILE, width), 0, x.dtype)
-    merged = _al.insert_slice(merged, x, (0, 0), (TILE, W0), (1, 1))
-    merged = _al.insert_slice(merged, y, (0, W0), (TILE, W1), (1, 1))
-    if W2:
-        z = tl.load(c + row[:, None] * W2 + tl.arange(0, W2)[None, :], live, other=0)
-        merged = _al.insert_slice(merged, z, (0, W0 + W1), (TILE, W2), (1, 1))
-    tl.store(out + write, merged, live)
+    for pid in range(tl.program_id(0), tl.cdiv(rows, TILE), tl.num_programs(0)):
+        row = pid * TILE + tl.arange(0, TILE)
+        write = row[:, None] * width + tl.arange(0, width)[None, :]
+        live = True if FULL else (row[:, None] < rows)
+        x = tl.load(a + row[:, None] * W0 + tl.arange(0, W0)[None, :], live, other=0)
+        y = tl.load(b + row[:, None] * W1 + tl.arange(0, W1)[None, :], live, other=0)
+        merged = tl.full((TILE, width), 0, x.dtype)
+        merged = _al.insert_slice(merged, x, (0, 0), (TILE, W0), (1, 1))
+        merged = _al.insert_slice(merged, y, (0, W0), (TILE, W1), (1, 1))
+        if W2:
+            z = tl.load(
+                c + row[:, None] * W2 + tl.arange(0, W2)[None, :], live, other=0
+            )
+            merged = _al.insert_slice(merged, z, (0, W0 + W1), (TILE, W2), (1, 1))
+        tl.store(out + write, merged, live)
 
 
 @triton.jit
@@ -146,17 +150,18 @@ def _cat_flat_kernel(a, b, c, out, na, nb, nc, BLOCK: tl.constexpr):
     # Assign programs to inputs rather than masking each load at a seam.
     first = tl.cdiv(na, BLOCK)
     second = first + tl.cdiv(nb, BLOCK)
-    pid = tl.program_id(0)
+    total = second + tl.cdiv(nc, BLOCK)
     lane = tl.arange(0, BLOCK)
-    if pid < first:
-        i = pid * BLOCK + lane
-        tl.store(out + i, tl.load(a + i, i < na, other=0), i < na)
-    elif pid < second:
-        i = (pid - first) * BLOCK + lane
-        tl.store(out + na + i, tl.load(b + i, i < nb, other=0), i < nb)
-    else:
-        i = (pid - second) * BLOCK + lane
-        tl.store(out + na + nb + i, tl.load(c + i, i < nc, other=0), i < nc)
+    for pid in range(tl.program_id(0), total, tl.num_programs(0)):
+        if pid < first:
+            i = pid * BLOCK + lane
+            tl.store(out + i, tl.load(a + i, i < na, other=0), i < na)
+        elif pid < second:
+            i = (pid - first) * BLOCK + lane
+            tl.store(out + na + i, tl.load(b + i, i < nb, other=0), i < nb)
+        else:
+            i = (pid - second) * BLOCK + lane
+            tl.store(out + na + nb + i, tl.load(c + i, i < nc, other=0), i < nc)
 
 
 def _cat_fill_triton(out, A, dim):
@@ -216,7 +221,12 @@ def _cat_fill_triton(out, A, dim):
                     sizes = (a.numel(), b.numel(), c.numel() if group == 3 else 0)
                     count = sum((n + block - 1) // block for n in sizes)
                     dest = out if not offset else out[offset:]
-                    launch(_cat_flat_kernel, count, (a, b, c, dest), (*sizes, block))
+                    launch(
+                        _cat_flat_kernel,
+                        min(count, CORE_NUM),
+                        (a, b, c, dest),
+                        (*sizes, block),
+                    )
                     offset += sum(t.size(0) for t in A[start : start + group])
                     start += group
                 return
@@ -248,7 +258,7 @@ def _cat_fill_triton(out, A, dim):
                 aligned = tile == 1 or all(
                     (t.size(dim) * inner_size * element_size) % 32 == 0 for t in A
                 )
-                if aligned and count <= _ASCEND_MAX_CORE_DIM:
+                if aligned:
                     w0, w1 = a.size(dim) * inner_size, b.size(dim) * inner_size
                     buffers = (a, b, c, out)
                     # Pack int64 rows as pairs of 32-bit words to use vector
@@ -260,7 +270,7 @@ def _cat_fill_triton(out, A, dim):
                         w0, w1, width = w0 * 2, w1 * 2, width * 2
                     launch(
                         _cat_rows_kernel,
-                        count,
+                        count if tile == 1 else min(count, CORE_NUM),
                         buffers,
                         (rows, w0, w1, width - w0 - w1, tile, rows % tile == 0),
                     )

@@ -18,6 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime.backend._ascend.utils import CORE_NUM
 from flag_gems.runtime.backend._ascend.utils.launch_cache import launch
 from flag_gems.utils import libentry
 from flag_gems.utils.shape_utils import restride_dim
@@ -124,11 +125,11 @@ def _gather_rows_kernel(
 ):
     # Read a group of complete rows once. The indirect gather then operates
     # on the on-chip tile instead of issuing one GM transaction per index.
+    src_lane = tl.arange(0, BLOCK_IN)
+    dst_lane = tl.arange(0, BLOCK_OUT)
+    WORDS: tl.constexpr = 2 if PAIR else 1
     for pid in range(tl.program_id(0), tl.cdiv(rows, TILE), tl.num_programs(0)):
         start = pid * TILE
-        src_lane = tl.arange(0, BLOCK_IN)
-        dst_lane = tl.arange(0, BLOCK_OUT)
-        WORDS: tl.constexpr = 2 if PAIR else 1
         src_off = start * WIDTH * WORDS + src_lane
         dst_off = start * K + dst_lane
         live = (dst_lane < TILE * K) & (dst_off < rows * K)
@@ -198,7 +199,7 @@ def gather(inp, dim, index, out=None, sparse_grad=False):
         y = out.view(torch.float32) if out.dtype != torch.float32 else out
         launch(
             _gather_rows_kernel,
-            min((rows + tile - 1) // tile, 65535),
+            min((rows + tile - 1) // tile, CORE_NUM),
             (x, index, y),
             (
                 rows,
