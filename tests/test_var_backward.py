@@ -522,6 +522,9 @@ def test_var_backward_aten_overloads(dtype, overrides, monkeypatch):
         monkeypatch.setattr(flag_gems, name, forward_only)
 
     x = torch.randn(4, 7, dtype=dtype, device=flag_gems.device)
+    # Ascend eager variance treats correction=0.5 as zero. Use native CPU
+    # autograd for the reference so the fractional denominator is preserved.
+    ref_x = x.detach().cpu().double().requires_grad_(True)
     generic_dim = flag_gems.var_dim is flag_gems.ops.var_dim
     generic_correction = flag_gems.var_correction is flag_gems.ops.var_correction
     for call, generic in (
@@ -536,11 +539,9 @@ def test_var_backward_aten_overloads(dtype, overrides, monkeypatch):
             generic_correction,
         ),
     ):
-        # Compute both references before installing the device kernels.
-        ref_x = utils.to_reference(x.detach(), True).requires_grad_(True)
         ref = call(ref_x)
         grad = torch.randn(ref.shape, dtype=dtype, device=x.device)
-        (expected,) = torch.autograd.grad(ref, ref_x, utils.to_reference(grad))
+        (expected,) = torch.autograd.grad(ref, ref_x, grad.cpu())
 
         leaf = x.detach().requires_grad_(True)
         with _registered_var():
