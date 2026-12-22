@@ -14,15 +14,12 @@
 
 """Kunlunxin (XPU) override for ``aten::_foreach_div.List`` / ``_foreach_div_.List``.
 
-Pointers read back from a metadata table produce narrow accesses, so small
-homogeneous lists are launched as one kernel whose pointers are all direct
-arguments, while large tensors each get a direct-argument kernel.
+Small lists share one metadata-driven launch. Large tensors each get a
+direct-argument kernel to avoid narrow accesses from pointers loaded out
+of the metadata table.
 
-The default ``x / y`` is slower than the round-to-nearest operation on this
-backend, so fp32 uses the latter (bit-identical to ``x / y``) and
-half-precision outputs use a reciprocal-square-root refinement, whose fp32
-error is below one half-precision ulp; zero and infinity keep their IEEE
-results.
+Divide half and bfloat16 inputs in fp32 to preserve signed zeros and infinities.
+For fp32 output the round-to-nearest intrinsic is faster on this backend.
 
 Non-floating inputs are delegated to the generic executor for its INT_TO_FLOAT
 promotion.
@@ -45,6 +42,7 @@ import triton.language.extra.xpu.libdevice as xpu
 
 from flag_gems.ops._foreach_binary import _apply_list, _apply_tensor
 from flag_gems.utils.foreach import (
+    _check_same_length,
     _dense,
     _finish_inplace,
     check_tensor_list,
@@ -63,12 +61,6 @@ def _result_dtype(t, other):
 
 
 logger = logging.getLogger(__name__)
-# The registration-liveness test only raises the *generic* foreach loggers to
-# DEBUG (``flag_gems.ops._foreach_binary`` / ``_foreach_reduction``).  This
-# override logs under its own ``__name__``, so raise it here as well; otherwise
-# the DEBUG record is filtered at the logger level and the test reports "dead
-# registration".
-logger.setLevel(logging.DEBUG)
 
 UNROLL_NUM = 8
 IS_CLOSE_MEMORY_ASYNC = False
@@ -79,28 +71,10 @@ SCALAR_LARGE_THRESHOLD = 1_048_576
 SCALAR_DIRECT_MAX_TENSORS = 32
 
 
-_INF = tl.constexpr(float("inf"))
-
-
-@triton.jit
-def _nr_div(x, y):
-    # 1/y from the reciprocal square root, refined once by Newton.
-    ay = tl.abs(y)
-    inv = xpu.rsqrt(ay)
-    inv = inv * inv
-    inv = inv * (2.0 - y * inv)
-    # Refinement is undefined at 0 and inf; restore the IEEE results.
-    inv = tl.where(ay == 0.0, tl.where(y < 0.0, -_INF, _INF), inv)
-    inv = tl.where(ay == _INF, 0.0, inv)
-    return x * inv
-
-
 @triton.jit
 def _fdiv(x, y, OT: tl.constexpr):
     """``x / y`` in fp32 through the fastest exact-enough sequence."""
-    if OT == tl.float16:
-        return _nr_div(x, y)
-    if OT == tl.bfloat16:
+    if OT == tl.float16 or OT == tl.bfloat16:
         return x / y
     return xpu.div_rn(x, y)
 
@@ -191,14 +165,15 @@ def _launch_direct(a, b, d, out_dt):
     block, num_warps, bsl = _pick_block(n, d.element_size())
     need_mask = n % block != 0
     grid = (triton.cdiv(n, block),)
+    # The fp32 divide benefits from extra unrolling on large fp16 tiles.
     kwargs = dict(
         num_warps=num_warps,
-        unroll_num=UNROLL_NUM,
+        unroll_num=16 if out_dt == torch.float16 and block == 65536 else UNROLL_NUM,
         isCloseMemoryAsync=IS_CLOSE_MEMORY_ASYNC,
     )
     if bsl:
         kwargs["buffer_size_limit"] = bsl
-    if out_dt == torch.bfloat16:
+    if out_dt in (torch.float16, torch.bfloat16):
         kwargs["isCloseVectorization"] = True
     _foreach_div_direct_kernel[grid](
         a, b, d, n, tl_dtype(out_dt), block, need_mask, **kwargs
@@ -266,8 +241,7 @@ def _all_float(tensors):
 
 
 def _run(self, other, inplace):
-    self = check_tensor_list(self)
-    other = check_tensor_list(other)
+    _check_same_length(self, other, "tensor list")
     results = []
     buckets = {}  # (device, a_dt, b_dt, out_dt) -> (a_list, b_list, d_list)
     writebacks = []
@@ -311,10 +285,36 @@ def _run(self, other, inplace):
     return results
 
 
+def _div_uniform(xs, ys):
+    # Small uniform lists need neither per-pair promotion nor bucketing.
+    first = xs[0]
+    n = first.numel()
+    if not (0 < n < LARGE_THRESHOLD):
+        return None
+    dtype, device, shape = first.dtype, first.device, first.shape
+    if dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        return None
+    for t in xs + ys:
+        if (
+            t.dtype != dtype
+            or t.device != device
+            or t.shape != shape
+            or not t.is_contiguous()
+        ):
+            return None
+    results = [torch.empty_like(x) for x in xs]
+    _launch_group(xs, ys, results, dtype, dtype, dtype, device)
+    return results
+
+
 def _foreach_div_List(self, other):
     logger.debug("GEMS_KUNLUNXIN _FOREACH_DIV_LIST")
     self = check_tensor_list(self)
     other = check_tensor_list(other)
+    if len(self) == len(other):
+        result = _div_uniform(self, other)
+        if result is not None:
+            return result
     if not (_all_float(self) and _all_float(other)):
         return _apply_list("div", self, other, inplace=False)
     return _run(self, other, inplace=False)

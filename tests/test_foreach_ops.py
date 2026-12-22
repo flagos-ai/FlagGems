@@ -333,6 +333,32 @@ def test_accuracy_foreach_ops(key, dtype):
         _compare(res_out, ref_out, dtype)
 
 
+if flag_gems.vendor_name == "kunlunxin":
+
+    @pytest.mark.foreach_div_list
+    def test_foreach_div_list_signed_denominators():
+        values = torch.tensor(
+            [1.0, -2.0, -0.0, 0.0, -float("inf"), float("inf"), float("nan")],
+            dtype=torch.float16,
+        )
+        numer, denom = torch.meshgrid(values, values, indexing="ij")
+        a = numer.contiguous().to(flag_gems.device)
+        b = denom.contiguous().to(flag_gems.device)
+        results = ALL_WRAPPERS["_foreach_div.List"]([a, b], [b, a])
+        assert len(results) == 2
+        for result, expected in zip(results, (numer / denom, denom / numer)):
+            actual = result.cpu()
+            torch.testing.assert_close(actual, expected, equal_nan=True)
+            zeros = expected == 0
+            assert torch.equal(actual[zeros].signbit(), expected[zeros].signbit())
+
+    @pytest.mark.foreach_div_list
+    def test_foreach_div_list_length_mismatch():
+        x = torch.ones(1, device=flag_gems.device)
+        with pytest.raises(RuntimeError, match="same number of elements"):
+            ALL_WRAPPERS["_foreach_div.List"]([x, x], [x])
+
+
 @pytest.mark.parametrize("key", PARAMS)
 def test_foreach_ops_registration_key_exists(key):
     """The registered key must name an overload ATen actually has.

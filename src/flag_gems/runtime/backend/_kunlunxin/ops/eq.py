@@ -26,6 +26,7 @@ from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 from flag_gems.ops.eq_ import eq_ as _generic_eq_
 from flag_gems.ops.eq_ import eq_scalar_ as _generic_eq_scalar_
 from flag_gems.runtime import device
+from flag_gems.utils.scalar_utils import wrap_scalar_to_dtype
 
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
@@ -249,6 +250,10 @@ def _eq_scalar_tiled(A, wrapped):
 
 def eq_scalar(A, B):
     logger.debug("GEMS_KUNLUNXIN EQ_SCALAR")
+    if not A.dtype.is_floating_point:
+        # XPU cmpf fusion cannot lower uint8/int64 loads promoted to fp32.
+        return eq_func_scalar(A, wrap_scalar_to_dtype(B, A.dtype))
+
     # Small-shape fast path: bypass the pointwise_dynamic host layer (its
     # ~60-180us/call dynamic-dispatch overhead dominates small shapes) with a
     # single-tile hand-written kernel. Only for finite wrapped scalars so the

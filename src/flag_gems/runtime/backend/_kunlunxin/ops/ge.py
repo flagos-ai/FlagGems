@@ -21,6 +21,8 @@ import triton
 import triton.language as tl
 from _kunlunxin.utils.codegen_config_utils import CodeGenConfig
 
+from flag_gems.utils.scalar_utils import wrap_scalar_to_dtype
+
 from ..utils.pointwise_dynamic import pointwise_dynamic
 
 logger = logging.getLogger(__name__)
@@ -265,35 +267,12 @@ def greater_equal_func_(x, y):
 )
 @triton.jit
 def greater_equal_func_scalar_(x, y):
-    # Scalar in-place variant of greater_equal_func_ (same recipe and same
-    # in-place-safe config; the out-of-place config_ keeps the async copy ON
-    # and deadlocks when the store aliases the load -- see the config_inplace_
-    # note in eq.py).  `y` is a runtime scalar, so the integer/float split is
-    # decided from the tensor dtype only.
-    if not x.dtype.is_floating():
-        if (
-            x.dtype.is_int32()
-            or x.dtype.is_int64()
-            or x.dtype.is_uint32()
-            or x.dtype.is_uint64()
-        ):
-            s = y - x.to(tl.int64)
-        else:
-            s = y - x.to(tl.int32)
-        s = tl.minimum(1, tl.maximum(0, s))
-        return (1 - s).to(tl.float32)
-    # Same mixed-dtype normalisation as greater_equal_func_ (a bare `y - x`
-    # would be promoted to a half-precision sitofp, which the XPU LLVM rejects).
+    # Subtraction overflows at INT64_MIN and clamping a NaN loses unorderedness.
+    if not (x.dtype.is_floating() or y.dtype.is_floating()):
+        return x.to(tl.int64) >= y.to(tl.int64)
     if x.dtype == tl.float64:
-        xf = x
-        yf = y.to(tl.float64)
-    else:
-        xf = x.to(tl.float32)
-        yf = y.to(tl.float32)
-    t = (yf - xf) * 1.0e30
-    t = tl.maximum(0.0, t)
-    t = tl.minimum(1.0, t)
-    return 1.0 - t
+        return x >= y.to(tl.float64)
+    return x.to(tl.float32) >= y.to(tl.float32)
 
 
 def greater_equal_(A, B):
@@ -310,7 +289,7 @@ def greater_equal_(A, B):
             B = B.to(A.device)
         greater_equal_func_(A, B, out0=A)
     else:
-        greater_equal_func_scalar_(A, B, out0=A)
+        greater_equal_func_scalar_(A, wrap_scalar_to_dtype(B, A.dtype), out0=A)
     return A
 
 
