@@ -163,3 +163,32 @@ def test_sparse_sampled_addmm_out(monkeypatch):
     )
 
     bench.run()
+
+
+def sampled_addmm_backward_input_fn(shape, dtype, device):
+    m, n = shape
+    k = min(m, n)
+    s = torch.eye(m, n, dtype=dtype, device=device).to_sparse_csr()
+    mat1 = torch.randn((m, k), dtype=dtype, device=device)
+    mat2 = torch.randn((k, n), dtype=dtype, device=device)
+    yield s, mat1, mat2
+
+
+@pytest.mark.sparse_sampled_addmm_backward
+def test_sparse_sampled_addmm_backward():
+    def torch_op(s, mat1, mat2):
+        return torch.sparse.sampled_addmm(s, mat1, mat2).to_dense()
+
+    def gems_op(s, mat1, mat2):
+        return flag_gems.sparse_sampled_addmm(s, mat1, mat2).to_dense()
+
+    # Native sampled_addmm backward requires matrices and does not support Half.
+    bench = base.GenericBenchmark2DOnly(
+        input_fn=sampled_addmm_backward_input_fn,
+        op_name="sparse_sampled_addmm_backward",
+        torch_op=torch_op,
+        gems_op=gems_op,
+        dtypes=[torch.float32],
+        is_backward=True,
+    )
+    bench.run()

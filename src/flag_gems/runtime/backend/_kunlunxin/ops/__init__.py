@@ -179,6 +179,7 @@ from ._foreach_unary import (  # noqa: F401
     _foreach_sqrt_,
     _foreach_tanh,
 )
+from ._foreach_unary_out import _foreach_abs, _foreach_reciprocal
 from ._foreach_zero import _foreach_zero, _foreach_zero_  # noqa: F401
 from ._functional_sym_constrain_range import _functional_sym_constrain_range
 from ._functional_sym_constrain_range_for_size import (
@@ -189,6 +190,7 @@ from ._fused_adam import _fused_adam, _fused_adam_
 from ._fused_rms_norm import _fused_rms_norm, _fused_rms_norm_backward  # noqa: F401
 from ._fused_sgd_ import _fused_sgd_, _fused_sgd__tensor_lr  # noqa: F401
 from ._is_all_true import _is_all_true
+from ._is_any_true import _is_any_true
 from ._jagged_to_padded_dense_forward import (  # noqa: F401
     _jagged_to_padded_dense_forward,
 )
@@ -231,6 +233,11 @@ from ._sobol_engine_ff_ import _sobol_engine_ff_  # noqa: F401
 from ._sparse_mm_reduce_impl import _sparse_mm_reduce_impl  # noqa: F401
 from ._sparse_semi_structured_linear import _sparse_semi_structured_linear  # noqa: F401
 from ._sparse_semi_structured_mm import _sparse_semi_structured_mm  # noqa: F401
+from ._sparse_softmax import (  # noqa: F401
+    _sparse_softmax,
+    _sparse_softmax_int,
+    _sparse_softmax_out,
+)
 from ._sparse_sparse_matmul import (  # noqa: F401
     _sparse_sparse_matmul,
     _sparse_sparse_matmul_out,
@@ -269,6 +276,9 @@ from ._validate_sparse_bsc_tensor_args import (  # noqa: F401
 )
 from ._validate_sparse_compressed_tensor_args import (  # noqa: F401
     _validate_sparse_compressed_tensor_args,
+)
+from ._validate_sparse_coo_tensor_args import (  # noqa: F401
+    _validate_sparse_coo_tensor_args,
 )
 from ._validate_sparse_csc_tensor_args import (  # noqa: F401
     _validate_sparse_csc_tensor_args,
@@ -405,7 +415,9 @@ from .bmm import bmm, bmm_out
 from .bucketize import bucketize
 from .cast_Byte import cast_Byte  # noqa: F401
 from .cast_Char import cast_Char  # noqa: F401
+from .cast_Double import cast_Double  # noqa: F401
 from .cast_Float import cast_Float  # noqa: F401
+from .cast_Half import cast_Half  # noqa: F401
 from .cast_Long import cast_Long  # noqa: F401
 from .cast_Short import cast_Short  # noqa: F401
 from .cat import cat, cat_out
@@ -521,6 +533,7 @@ from .einsum import einsum
 from .elu import elu, elu_, elu_backward
 from .embedding import embedding, embedding_backward, embedding_dense_backward
 from .embedding_bag import _embedding_bag, _embedding_bag_forward_only, embedding_bag
+from .embedding_spmdm_grad import embedding_spmdm_grad  # noqa: F401
 from .empty import empty  # noqa: F401
 from .empty_permuted import empty_permuted  # noqa: F401
 from .eq import eq, eq_, eq_scalar, eq_scalar_
@@ -558,6 +571,7 @@ from .fake_quantize_per_tensor_affine_cachemask_backward import (  # noqa: F401
 from .feature_alpha_dropout import feature_alpha_dropout
 from .feature_alpha_dropout_ import feature_alpha_dropout_
 from .feature_dropout import feature_dropout, feature_dropout_
+from .fft_ifftshift import fft_ifftshift
 from .fft_rfft import fft_rfft  # noqa: F401
 from .fill import (
     fill_scalar,
@@ -680,6 +694,7 @@ from .index_put_impl import _index_put_impl_
 from .index_reduce import index_reduce, index_reduce_, index_reduce_out
 from .index_select import index_select
 from .index_select_backward import index_select_backward
+from .indices_copy import indices_copy_out  # noqa: F401
 from .inverse import inverse
 from .ior_scalar import ior_scalar
 from .ior_tensor import ior_tensor
@@ -728,9 +743,11 @@ from .linalg_matrix_exp import linalg_matrix_exp, linalg_matrix_exp_out
 from .linalg_matrix_norm import linalg_matrix_norm, linalg_matrix_norm_out
 from .linalg_multi_dot import linalg_multi_dot_out
 from .linalg_multi_dot_kernel import linalg_multi_dot
+from .linalg_norm import linalg_norm
 from .linalg_polar import linalg_polar, linalg_polar_out
 from .linalg_slogdet import linalg_slogdet
 from .linalg_solve import linalg_solve
+from .linalg_solve_ex import linalg_solve_ex
 from .linalg_solve_triangular import (
     linalg_solve_triangular,
     linalg_solve_triangular_out,
@@ -1012,6 +1029,7 @@ from .softshrink import softshrink, softshrink_out
 from .sort import sort, sort_stable
 from .sparse_bsc_tensor_unsafe import sparse_bsc_tensor_unsafe  # noqa: F401
 from .sparse_compressed_tensor import sparse_compressed_tensor  # noqa: F401
+from .sparse_csr_prod import sparse_csr_prod, sparse_csr_prod_out  # noqa: F401
 from .sparse_sampled_addmm import (  # noqa: F401
     sparse_sampled_addmm,
     sparse_sampled_addmm_out,
@@ -1128,6 +1146,7 @@ from .thnn_fused_gru_cell_backward import (
 from .threshold import threshold, threshold_, threshold_backward
 from .tile import tile
 from .to import to_copy
+from .to_dense_backward import to_dense_backward  # noqa: F401
 from .topk import topk
 from .trace import trace
 from .trapezoid import trapezoid_x  # noqa: F401
@@ -1313,6 +1332,7 @@ __all__ = [
     "_fake_quantize_learnable_per_channel_affine",
     "_fake_quantize_per_tensor_affine_cachemask_tensor_qparams",
     "_flash_attention_forward",
+    "_foreach_abs",
     "_foreach_abs_",
     "_foreach_acos",
     "_foreach_acos_",
@@ -1397,6 +1417,7 @@ __all__ = [
     "_foreach_pow__ScalarList",
     "_foreach_pow_List",
     "_foreach_pow_ScalarAndTensor",
+    "_foreach_reciprocal",
     "_foreach_reciprocal_",
     "_foreach_round",
     "_foreach_round_",
@@ -1431,6 +1452,7 @@ __all__ = [
     "_histogramdd_from_bin_cts_out",
     "_index_put_impl_",
     "_is_all_true",
+    "_is_any_true",
     "_logcumsumexp",
     "_logcumsumexp_out",
     "_lu_with_info",
@@ -1464,6 +1486,9 @@ __all__ = [
     "_slow_conv2d_forward",
     "_sparse_mm_reduce_impl",
     "_sparse_semi_structured_linear",
+    "_sparse_softmax",
+    "_sparse_softmax_int",
+    "_sparse_softmax_out",
     "_sparse_sparse_matmul",
     "_sparse_sparse_matmul_out",
     "_sparse_sum_backward",
@@ -1491,6 +1516,7 @@ __all__ = [
     "_validate_compressed_sparse_indices",
     "_validate_sparse_bsc_tensor_args",
     "_validate_sparse_compressed_tensor_args",
+    "_validate_sparse_coo_tensor_args",
     "_validate_sparse_csc_tensor_args",
     "_weight_norm",
     "_wrapped_linear_prepack",
@@ -1616,7 +1642,9 @@ __all__ = [
     "bucketize",
     "cast_Byte",
     "cast_Char",
+    "cast_Double",
     "cast_Float",
+    "cast_Half",
     "cast_Long",
     "cast_Short",
     "cat",
@@ -1722,6 +1750,7 @@ __all__ = [
     "embedding_backward",
     "embedding_bag",
     "embedding_dense_backward",
+    "embedding_spmdm_grad",
     "eq",
     "eq_",
     "eq_scalar",
@@ -1754,6 +1783,7 @@ __all__ = [
     "feature_alpha_dropout_",
     "feature_dropout",
     "feature_dropout_",
+    "fft_ifftshift",
     "fft_rfft",
     "fill_scalar",
     "fill_scalar_",
@@ -1866,6 +1896,7 @@ __all__ = [
     "index_reduce_out",
     "index_select",
     "index_select_backward",
+    "indices_copy_out",
     "inplace_fused_experts",
     "inverse",
     "ior_scalar",
@@ -1940,10 +1971,12 @@ __all__ = [
     "linalg_matrix_norm_out",
     "linalg_multi_dot",
     "linalg_multi_dot_out",
+    "linalg_norm",
     "linalg_polar",
     "linalg_polar_out",
     "linalg_slogdet",
     "linalg_solve",
+    "linalg_solve_ex",
     "linalg_solve_triangular",
     "linalg_solve_triangular_out",
     "linalg_svd",
@@ -2264,6 +2297,8 @@ __all__ = [
     "softshrink_out",
     "sort",
     "sort_stable",
+    "sparse_csr_prod",
+    "sparse_csr_prod_out",
     "special_bessel_j0",
     "special_bessel_j1",
     "special_bessel_y0",
@@ -2366,6 +2401,7 @@ __all__ = [
     "threshold_backward",
     "tile",
     "to_copy",
+    "to_dense_backward",
     "topk",
     "trace",
     "trapezoid_x",

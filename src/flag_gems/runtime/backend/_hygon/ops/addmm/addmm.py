@@ -25,8 +25,17 @@ from flag_gems.utils import broadcastable_to
 from flag_gems.utils.libentry import LibTunerRunMode
 
 from ..bmm.bmm import check_out_autograd, copy_tensor
-from ..bmm.gemm import launch_compact_gemm
-from ..bmm.splitk import launch_small_splitk, small_splitk_count
+from ..bmm.gemm import (
+    launch_compact_gemm,
+    launch_tuned_gemm,
+    make_compact_gemm_tuner,
+    use_tuned_path,
+)
+from ..bmm.splitk import (
+    launch_small_splitk,
+    make_small_splitk_tuner,
+    small_splitk_count,
+)
 from .kernels import (
     _transpose_addmm_b,
     addmm_column_kernel,
@@ -39,10 +48,13 @@ from .kernels import (
     dense_addmm_small,
     dense_addmm_small_fp32,
     short_k_addmm,
+    short_k_tuner,
 )
 
 logger = logging.getLogger(__name__)
 _VECTOR_BIAS_LAUNCHES = {}
+_COMPACT_TUNER = make_compact_gemm_tuner("addmm")
+_SPLITK_TUNER = make_small_splitk_tuner("addmm")
 
 
 def _launch_vector_bias(args, options, grid):
@@ -264,19 +276,24 @@ def addmm(bias, mat1, mat2, *, beta=1, alpha=1):
                 else torch_device_fn.device(device)
             )
             with guard:
-                bn = 32 if k <= 256 else 16
-                short_k_addmm[(triton.cdiv(n, bn), m)](
-                    mat1,
-                    mat2,
-                    bias,
-                    out,
-                    n,
-                    k,
-                    bn,
-                    triton.next_power_of_2(k),
-                    column_b,
-                    num_warps=4,
-                )
+                args = (mat1, mat2, bias, out, m, n, k)
+                options = {"BK": triton.next_power_of_2(k), "COLUMN_B": column_b}
+                tensors = dict(A=mat1, B=mat2, Bias=bias, Out=out)
+                if use_tuned_path(short_k_tuner.fn, **tensors):
+                    launch_tuned_gemm(
+                        short_k_tuner,
+                        lambda cfg: (triton.cdiv(n, cfg["BN"]), m),
+                        tensors,
+                        m,
+                        n,
+                        k,
+                        **options,
+                    )
+                else:
+                    bn = 32 if k <= 256 else 16
+                    short_k_addmm[(triton.cdiv(n, bn), m)](
+                        *args, BN=bn, **options, num_warps=4
+                    )
             return out
     if (
         half
@@ -294,7 +311,7 @@ def addmm(bias, mat1, mat2, *, beta=1, alpha=1):
             else torch_device_fn.device(device)
         )
         with guard:
-            if launch_compact_gemm(mat1, mat2, out, bias):
+            if launch_compact_gemm(mat1, mat2, out, bias, tuner=_COMPACT_TUNER):
                 return out
     # Keep the dense epilogue in the existing small and medium tile domains.
     medium = (
@@ -462,6 +479,8 @@ def _launch_addmm(bias, mat1, mat2, out, *, beta=1, alpha=1):
                 alpha,
                 beta,
                 splits=splits,
+                # The producer's model describes the homogeneous public dtype signature.
+                tuner=_SPLITK_TUNER if bias.dtype == mat1.dtype == out.dtype else None,
             )
         return out
     return _launch_addmm_generic(bias, mat1, mat2, out, beta=beta, alpha=alpha)
