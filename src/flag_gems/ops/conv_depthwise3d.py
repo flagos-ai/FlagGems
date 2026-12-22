@@ -20,6 +20,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.ops.conv3d import conv3d_output_size
 from flag_gems.utils import libentry
 
@@ -28,7 +29,8 @@ logger = logging.getLogger(__name__)
 
 @libentry()
 @triton.autotune(
-    configs=[
+    configs=runtime.get_tuned_config("conv_depthwise3d_forward")
+    or [
         triton.Config({"BLOCK_SIZE": bs}, num_warps=w)
         for bs in [256, 512, 1024, 2048]
         for w in [4, 8]

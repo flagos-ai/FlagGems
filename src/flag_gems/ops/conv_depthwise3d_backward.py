@@ -42,6 +42,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems import runtime
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
@@ -52,7 +53,7 @@ __all__ = ["conv_depthwise3d_backward"]
 # ``BW`` is the padded input width. One row at a time keeps a 4K-wide plane
 # inside a sane register budget; tall tiles are only useful when the plane is
 # narrow.
-_GI_CONFIGS = [
+_GI_CONFIGS = runtime.get_tuned_config("conv_depthwise3d_grad_input") or [
     triton.Config({"ROWS": r}, num_warps=w) for r in (1, 2, 4, 8) for w in (1, 2, 4)
 ]
 

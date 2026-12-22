@@ -838,6 +838,18 @@ conj_physical:
       BLOCK_SIZE: 1024
     num_warps: 8
 
+# Compiling every unrolled 3-D stencil for multiple tile sizes dominates
+# cold-start time on Ascend. Use one configuration for each kernel.
+conv_depthwise3d_forward:
+- META:
+    BLOCK_SIZE: 256
+  num_warps: 4
+
+conv_depthwise3d_grad_input:
+- META:
+    ROWS: 1
+  num_warps: 4
+
 conv2d_forward:
 - META:
     BLOCK_NI_HO_WO: 32
