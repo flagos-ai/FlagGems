@@ -55,7 +55,6 @@ class SparseCooValidationBenchmark(base.Benchmark):
 
 
 @pytest.mark.validate_sparse_coo_tensor_args
-@pytest.mark.underscore_validate_sparse_coo_tensor_args
 def test_validate_sparse_coo_tensor_args(monkeypatch):
     # Both implementations synchronously report bad coordinates; graph/event
     # timing cannot represent the required device-to-host check.
@@ -66,10 +65,3 @@ def test_validate_sparse_coo_tensor_args(monkeypatch):
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()
-
-
-if flag_gems.vendor_name == "enflame":
-    # benchmark/conftest.py keys the outcome by the first operator mark.
-    test_validate_sparse_coo_tensor_args.pytestmark.insert(
-        0, pytest.mark.validate_sparse_coo_tensor_args.mark
-    )

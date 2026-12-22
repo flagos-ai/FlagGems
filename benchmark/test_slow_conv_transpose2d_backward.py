@@ -18,7 +18,6 @@ import torch
 import flag_gems
 
 from . import base, consts
-from .conftest import Config
 from .slow_conv_backward import make_gems_callback, make_input_fn, native_callback
 
 CASES = [
@@ -32,17 +31,15 @@ class SlowConvTranspose2DBackwardBenchmark(base.GenericBenchmark):
         self.shapes = CASES
         self.shape_desc = "input_shape, weight_shape, kernel, stride, padding, dilation"
 
-    def _measure_input(self, input, case_id=None, dtype=None):
-        if flag_gems.vendor_name == "enflame":
-            Config.skip_native = True
-            Config.native_baseline_skip_reason = (
-                "enflame topsatenConvolutionBackward does not support transposed "
-                "convolution backward, so the native baseline cannot be timed"
-            )
-        return super()._measure_input(input, case_id=case_id, dtype=dtype)
-
 
 @pytest.mark.slow_conv_transpose2d_backward
+@pytest.mark.skip_native(
+    vendors=["enflame"],
+    reason=(
+        "enflame topsatenConvolutionBackward does not support transposed "
+        "convolution backward, so the native baseline cannot be timed"
+    ),
+)
 def test_slow_conv_transpose2d_backward():
     bench = SlowConvTranspose2DBackwardBenchmark(
         op_name="slow_conv_transpose2d_backward",
