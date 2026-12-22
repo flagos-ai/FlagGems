@@ -77,6 +77,37 @@ def _make_silu_edge_input(case, dtype):
 
 
 @pytest.mark.silu
+@pytest.mark.skipif(flag_gems.vendor_name != "hygon", reason="Hygon SiLU dispatch")
+def test_hygon_silu_fake_tensor_and_autograd():
+    from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+
+    # Fail before launching a device kernel with a FakeTensor's null pointer.
+    assert flag_gems.FULL_CONFIG_BY_FUNC["silu"] == [("silu", flag_gems.silu)]
+
+    # Match the strided gate view used by InternLM2's SiluAndMul.
+    x = torch.randn(
+        (17, 16384), device=flag_gems.device, dtype=torch.bfloat16, requires_grad=True
+    )
+    gate = x[:, :8192]
+    ref = torch.nn.functional.silu(gate)
+    grad = torch.randn_like(ref)
+    (ref_grad,) = torch.autograd.grad(ref, gate, grad)
+
+    with flag_gems.use_gems(include=["silu"]):
+        with FakeTensorMode() as mode:
+            result = torch.nn.functional.silu(mode.from_tensor(gate))
+            assert isinstance(result, FakeTensor)
+            assert result.shape == gate.shape
+            assert result.dtype == gate.dtype
+            assert result.device == gate.device
+        out = torch.nn.functional.silu(gate)
+        (out_grad,) = torch.autograd.grad(out, gate, grad)
+
+    torch.testing.assert_close(out, ref)
+    torch.testing.assert_close(out_grad, ref_grad)
+
+
+@pytest.mark.silu
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_silu(shape, dtype):

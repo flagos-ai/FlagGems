@@ -2903,7 +2903,13 @@ _FULL_CONFIG = (
     ("sign_", sign_),
     ("signbit", signbit),
     ("signbit.out", signbit_out),
-    ("silu", silu, None, (f"Autograd{backend_info.dispatch_key}",)),
+    # Hygon's pointwise kernel needs real storage. Leave autograd dispatch
+    # to ATen so FakeTensor propagation never enters the device kernel.
+    (
+        ("silu", silu)
+        if vendor_name == "hygon"
+        else ("silu", silu, None, (f"Autograd{backend_info.dispatch_key}",))
+    ),
     ("silu_", silu_),
     ("silu_backward", silu_backward),
     ("silu_backward.grad_input", silu_backward_out),
