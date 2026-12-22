@@ -14,7 +14,7 @@ from flag_gems.ops.bmm_w8a8_fp8 import bmm_w8a8_fp8 as block_scaled_bmm
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
-from .mm_w8a8_fp8 import _HAS_WS, mm_w8a8_fp8_out
+from .mm_w8a8_fp8 import _HAS_WS, _launch_prepared, mm_w8a8_fp8_out
 
 logger = logging.getLogger(__name__)
 
@@ -365,9 +365,20 @@ def _launch_channel_bmm(a, b, sa, sb, out):
             enable_backend_opt=True,
         )
         return out
+    # Double the CTA count and overlap the long K loop on small, packed grids.
+    small_grid = (
+        descriptor
+        and batch == 1
+        and 96 < m <= 128
+        and 512 <= n <= 1024
+        and 2048 <= k <= 4096
+        and out.dtype == torch.bfloat16
+    )
+    if small_grid:
+        bm, stages = 32, 4
     # Split small channel matrices across more CTAs and consume K in one
     # tile. Restrict the larger K tile to packed, validated descriptors.
-    if (
+    elif (
         descriptor
         and 16 <= m <= 128
         and 32 <= n <= 128
@@ -386,10 +397,15 @@ def _launch_channel_bmm(a, b, sa, sb, out):
         bb = TensorDescriptor(b, [batch * n, k], [k, 1], [bn, bk])
     else:
         aa, bb = a, b
-    # Check the complete reachable span before deciding index width. Cast before
-    # multiplication in the kernel; casting an already-overflowed offset is late.
-    wide_offsets = _requires_wide_offsets(a, b, sa, sb, out)
-    _channel_bmm_kernel[(triton.cdiv(m, bm) * triton.cdiv(n, bn), 1, batch)](
+    # The small grid bounds all packed matrix offsets. Scale views can still
+    # have arbitrary strides, even when there is only one batch.
+    if small_grid:
+        last_scale = max((m - 1) * sa.stride(1), (n - 1) * sb.stride(2))
+        wide_offsets = last_scale >= 2**31
+    else:
+        wide_offsets = _requires_wide_offsets(a, b, sa, sb, out)
+    grid = (triton.cdiv(m, bm) * triton.cdiv(n, bn), 1, batch)
+    args = (
         aa,
         bb,
         sa,
@@ -410,10 +426,14 @@ def _launch_channel_bmm(a, b, sa, sb, out):
         bk,
         descriptor,
         wide_offsets,
-        num_warps=warps,
-        num_stages=stages,
-        **({"enable_backend_opt": True} if descriptor else {}),
     )
+    options = {"num_warps": warps, "num_stages": stages}
+    if descriptor:
+        options["enable_backend_opt"] = True
+    if small_grid:
+        _launch_prepared(_channel_bmm_kernel, grid, args, options, tensors=5)
+    else:
+        _channel_bmm_kernel[grid](*args, **options)
     return out
 
 
