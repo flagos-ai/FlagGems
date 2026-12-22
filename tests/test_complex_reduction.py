@@ -223,7 +223,7 @@ def test_complex_reduction_multiple_dims(name, keepdim):
 
 @pytest.mark.parametrize("flag", ["normal", "conj", "neg", "both"])
 @pytest.mark.parametrize("dim", [None, [1]])
-def test_complex_sum_public_out_flags_and_stride(flag, dim):
+def test_complex_sum_public_out_flags_and_stride(flag, dim, monkeypatch):
     source = torch.tensor([[1 + 2j, -3 + 1j], [2 - 1j, 4 + 0j]])
     expected = torch.sum(source, dim=dim)
     shape = () if dim is None else (2,)
@@ -231,8 +231,31 @@ def test_complex_sum_public_out_flags_and_stride(flag, dim):
         (*shape, 3), -17 + 3j, dtype=torch.complex64, device=flag_gems.device
     )
     out = _flag(backing[..., 1], flag)
+
+    def view_metadata(tensor):
+        return (
+            tensor.shape,
+            tensor.stride(),
+            tensor.data_ptr(),
+            tensor.is_conj(),
+            tensor.is_neg(),
+        )
+
+    metadata = view_metadata(out)
+    expected_backing = torch.full((*shape, 3), -17 + 3j, dtype=backing.dtype)
+    expected_backing[..., 1] = _flag(expected, flag)
     x = source.to(flag_gems.device)
     entry = "sum_out" if dim is None else "sum_dim_out"
+    seen = []
+    if flag_gems.vendor_name == "kunlunxin":
+        original = getattr(flag_gems, entry)
+
+        def observed(*args, **kwargs):
+            seen.append(view_metadata(kwargs["out"]))
+            return original(*args, **kwargs)
+
+        observed.__name__ = original.__name__
+        monkeypatch.setattr(flag_gems, entry, observed)
     with utils.scoped_reduction_registration(entry):
         result = (
             torch.ops.aten.sum.out(x, out=out)
@@ -240,7 +263,41 @@ def test_complex_sum_public_out_flags_and_stride(flag, dim):
             else torch.ops.aten.sum.IntList_out(x, dim, False, out=out)
         )
     assert result is out
-    utils.gems_assert_close(out.cpu(), expected, expected.dtype, atol=1e-5)
+    if flag_gems.vendor_name == "kunlunxin":
+        assert seen == [metadata], "registered sum saw changed out storage or flags"
+    assert view_metadata(out) == metadata
+    # Compare the physical write and reconstruct the lazy view on CPU before
+    # asking the vendor to transfer a flagged tensor.
+    actual_backing = backing.cpu()
+    utils.gems_assert_equal(actual_backing, expected_backing)
+    utils.gems_assert_close(
+        _flag(actual_backing[..., 1], flag), expected, expected.dtype, atol=1e-5
+    )
+    logical = out.cpu()
+    try:
+        utils.gems_assert_close(logical, expected, expected.dtype, atol=1e-5)
+    except AssertionError:
+        if flag_gems.vendor_name == "kunlunxin" and flag != "normal":
+            # Independently seed the same physical values and strides without
+            # a reduction, then observe the backend's ordinary transfer.
+            native_backing = expected_backing.to(flag_gems.device)
+            native_view = _flag(native_backing[..., 1], flag)
+            assert native_view.stride() == out.stride()
+            native_copy = native_view.cpu()
+            print(
+                "KunlunXin lazy out transfer:",
+                "flags",
+                flag,
+                "dim",
+                dim,
+                "reduction out.cpu()",
+                logical.tolist(),
+                "pre-seeded native view.cpu()",
+                native_copy.tolist(),
+                "CPU logical reference",
+                expected.tolist(),
+            )
+        raise
     utils.gems_assert_equal(backing[..., 0].cpu(), torch.full(shape, -17 + 3j))
     utils.gems_assert_equal(backing[..., 2].cpu(), torch.full(shape, -17 + 3j))
 
