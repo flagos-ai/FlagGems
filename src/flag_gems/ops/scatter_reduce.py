@@ -77,7 +77,9 @@ def _scalar_reduce_kernel(
         value = tl.where((x != x) | (src != src), float("nan"), tl.maximum(x, src))
     else:
         value = tl.where((x != x) | (src != src), float("nan"), tl.minimum(x, src))
-    tl.store(Y + lane, value, live)
+    # Invalid indices must not overwrite the original destination even
+    # when device assertions are disabled by the backend.
+    tl.store(Y + lane, tl.where(index == 0, value, x), live)
 
 
 def scalar_reduce_forward(inp, dim, index, src, reduce, *, include_self=True):
@@ -100,7 +102,7 @@ def scalar_reduce_forward(inp, dim, index, src, reduce, *, include_self=True):
             reduce,
             include_self,
             enable_fp_fusion=False,
-            debug=True,
+            debug=inp.device.type != "npu",
         )
     return out
 
@@ -424,7 +426,7 @@ def _finish_scatter_counts(
 
 @triton.jit(do_not_specialize=["length"])
 def _single_reduce_vjp(
-    length, G, X, S, R, DX, DS, REDUCE: tl.constexpr, INCLUDE: tl.constexpr
+    length, G, X, INDEX, S, R, DX, DS, REDUCE: tl.constexpr, INCLUDE: tl.constexpr
 ):
     # A singleton has no collisions. Keep offset views on the vector path
     # without an indirect gather or an intermediate statistics buffer.
@@ -448,8 +450,9 @@ def _single_reduce_vjp(
     else:
         dx = g
         ds = g
-    tl.store(DX + lane, dx if INCLUDE else 0.0, live)
-    tl.store(DS + lane, ds, live)
+    valid = tl.load(INDEX + lane, live, other=0) == 0
+    tl.store(DX + lane, tl.where(valid, dx if INCLUDE else 0.0, g), live)
+    tl.store(DS + lane, tl.where(valid, ds, 0.0), live)
 
 
 def scatter_reduction(
@@ -476,7 +479,16 @@ def scatter_reduction(
     ):
         with torch_device_fn.device(self.device):
             _single_reduce_vjp[1,](
-                self.numel(), grad, self, src, result, dx, ds, reduce, include_self
+                self.numel(),
+                grad,
+                self,
+                index,
+                src,
+                result,
+                dx,
+                ds,
+                reduce,
+                include_self,
             )
         return dx, ds
     wide = (
