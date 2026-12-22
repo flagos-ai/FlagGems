@@ -294,6 +294,13 @@ def test_main_logs_progress_and_does_not_write_unchanged_cards(
     monkeypatch.setattr("sys.argv", ["pr_patrol", "--repo", "owner/repo", "--comment"])
     monkeypatch.setattr(patrol, "ensure_labels", Mock())
     monkeypatch.setattr(patrol, "fetch_open_prs", Mock(return_value=prs))
+    from datetime import datetime, timezone
+
+    monkeypatch.setattr(
+        patrol,
+        "fetch_last_human_activity",
+        Mock(return_value=datetime.now(timezone.utc)),
+    )
     monkeypatch.setattr(
         patrol, "classify_pr", Mock(return_value=("status/needs-review", "waiting", []))
     )
@@ -344,7 +351,7 @@ def classification_pr(contexts=(), **fields):
             {"reviewThreads": {"nodes": [{"isResolved": False}]}},
             "status/changes-requested",
         ),
-        ({}, "status/stale"),
+        ({}, "status/no-ci-results"),
     ],
 )
 def test_specific_status_precedes_stale(patrol, fields, expected):
@@ -376,7 +383,9 @@ def test_cla_classification(patrol, typename, state):
     label = patrol.classify_pr(
         classification_pr([cla]), datetime(2026, 12, 22, tzinfo=timezone.utc)
     )[0]
-    assert label == ("status/stale" if state == "SUCCESS" else "status/needs-cla")
+    assert label == (
+        "status/no-ci-results" if state == "SUCCESS" else "status/needs-cla"
+    )
 
 
 def test_failed_ci_and_cla_cannot_be_ready_to_merge(patrol):
@@ -913,6 +922,13 @@ def test_main_auto_approval_is_limited_to_first_time_category(
     )
     monkeypatch.setattr(patrol, "ensure_labels", Mock())
     monkeypatch.setattr(patrol, "fetch_open_prs", Mock(return_value=prs))
+    from datetime import datetime, timezone
+
+    monkeypatch.setattr(
+        patrol,
+        "fetch_last_human_activity",
+        Mock(return_value=datetime.now(timezone.utc)),
+    )
     monkeypatch.setattr(
         patrol,
         "classify_pr",
@@ -943,3 +959,326 @@ def test_workflow_enables_first_time_approval_and_action_permission():
         if s.get("name") == "Run PR patrol"
     )
     assert "--approve-ci" in step["run"]
+
+
+def actor(kind="User"):
+    return {
+        "__typename": kind,
+        "login": "person" if kind == "User" else "github-actions",
+    }
+
+
+def test_bot_activity_never_resets_human_inactivity(patrol):
+    pr = {
+        "createdAt": "2025-01-01T00:00:00Z",
+        "updatedAt": "2026-12-22T00:00:00Z",
+        "lastEditedAt": "2026-12-22T00:00:00Z",
+        "editor": actor("Bot"),
+    }
+    nodes = [
+        {
+            "__typename": "IssueComment",
+            "createdAt": "2026-12-22T00:00:00Z",
+            "author": actor("Bot"),
+            "editor": actor("Bot"),
+            "lastEditedAt": "2026-12-22T00:00:00Z",
+        },
+        {
+            "__typename": "PullRequestReview",
+            "submittedAt": "2026-12-22T00:00:00Z",
+            "author": actor("Bot"),
+        },
+        {
+            "__typename": "RenamedTitleEvent",
+            "createdAt": "2026-12-22T00:00:00Z",
+            "actor": actor("Bot"),
+        },
+        {
+            "__typename": "IssueComment",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "author": actor(),
+        },
+    ]
+    assert (
+        patrol.last_human_activity(pr, nodes).isoformat() == "2026-01-01T00:00:00+00:00"
+    )
+
+
+@pytest.mark.parametrize(
+    "node",
+    [
+        {
+            "__typename": "IssueComment",
+            "createdAt": "2026-06-01T00:00:00Z",
+            "author": actor(),
+        },
+        {
+            "__typename": "IssueComment",
+            "createdAt": "2025-01-01T00:00:00Z",
+            "author": actor(),
+            "editor": actor(),
+            "lastEditedAt": "2026-06-01T00:00:00Z",
+        },
+        {
+            "__typename": "PullRequestReview",
+            "submittedAt": "2026-06-01T00:00:00Z",
+            "author": actor(),
+        },
+        {
+            "__typename": "HeadRefForcePushedEvent",
+            "createdAt": "2026-06-01T00:00:00Z",
+            "actor": actor(),
+        },
+        {
+            "__typename": "ReopenedEvent",
+            "createdAt": "2026-06-01T00:00:00Z",
+            "actor": actor(),
+        },
+        {
+            "__typename": "ReadyForReviewEvent",
+            "createdAt": "2026-06-01T00:00:00Z",
+            "actor": actor(),
+        },
+        {
+            "__typename": "PullRequestCommit",
+            "commit": {
+                "committedDate": "2026-06-01T00:00:00Z",
+                "author": {"user": actor()},
+                "committer": {"user": actor()},
+            },
+        },
+    ],
+)
+def test_human_events_advance_activity(patrol, node):
+    pr = {"createdAt": "2025-01-01T00:00:00Z"}
+    assert (
+        patrol.last_human_activity(pr, [node]).isoformat()
+        == "2026-06-01T00:00:00+00:00"
+    )
+
+
+def test_body_edit_and_bot_commit_attribution(patrol):
+    pr = {
+        "createdAt": "2025-01-01T00:00:00Z",
+        "editor": actor(),
+        "lastEditedAt": "2026-02-01T00:00:00Z",
+    }
+    nodes = [
+        {
+            "__typename": "PullRequestCommit",
+            "commit": {
+                "committedDate": "2026-12-01T00:00:00Z",
+                "author": {"user": actor()},
+                "committer": {"user": actor("Bot")},
+            },
+        }
+    ]
+    assert (
+        patrol.last_human_activity(pr, nodes).isoformat() == "2026-02-01T00:00:00+00:00"
+    )
+
+
+def test_missing_or_deleted_actor_uses_creation_baseline(patrol):
+    pr = {"createdAt": "2025-01-01T00:00:00Z"}
+    assert (
+        patrol.last_human_activity(
+            pr,
+            [
+                None,
+                {
+                    "__typename": "IssueComment",
+                    "createdAt": "2026-12-01T00:00:00Z",
+                    "author": None,
+                },
+            ],
+        ).isoformat()
+        == "2025-01-01T00:00:00+00:00"
+    )
+
+
+def activity_page(nodes, cursor=None):
+    return {
+        "nodes": nodes,
+        "pageInfo": {"hasPreviousPage": cursor is not None, "startCursor": cursor},
+    }
+
+
+def test_activity_history_fully_paginates_even_after_finding_human(patrol, monkeypatch):
+    pr = {
+        "number": 12,
+        "createdAt": "2025-01-01T00:00:00Z",
+        "activity": activity_page(
+            [
+                {
+                    "__typename": "IssueComment",
+                    "createdAt": "2026-12-22T00:00:00Z",
+                    "author": actor("Bot"),
+                }
+            ],
+            "cursor-1",
+        ),
+    }
+    request = Mock(
+        side_effect=[
+            {
+                "repository": {
+                    "pullRequest": {
+                        "timelineItems": activity_page(
+                            [
+                                {
+                                    "__typename": "IssueComment",
+                                    "createdAt": "2026-02-01T00:00:00Z",
+                                    "author": actor(),
+                                }
+                            ],
+                            "cursor-2",
+                        )
+                    }
+                }
+            },
+            {
+                "repository": {
+                    "pullRequest": {
+                        "timelineItems": activity_page(
+                            [
+                                {
+                                    "__typename": "IssueComment",
+                                    "createdAt": "2025-02-01T00:00:00Z",
+                                    "author": actor(),
+                                    "editor": actor(),
+                                    "lastEditedAt": "2026-06-01T00:00:00Z",
+                                }
+                            ]
+                        )
+                    }
+                }
+            },
+        ]
+    )
+    monkeypatch.setattr(patrol, "graphql_query", request)
+    assert (
+        patrol.fetch_last_human_activity("token", "owner", "repo", pr).isoformat()
+        == "2026-06-01T00:00:00+00:00"
+    )
+    assert [c.args[4]["before"] for c in request.call_args_list] == [
+        "cursor-1",
+        "cursor-2",
+    ]
+
+
+def test_activity_label_updates_preserve_primary_status_and_other_labels(
+    patrol, monkeypatch
+):
+    pr = {
+        "number": 12,
+        "labels": {
+            "nodes": [{"name": "status/needs-rebase"}, {"name": "backend/ascend"}]
+        },
+    }
+    request = Mock(return_value={})
+    monkeypatch.setattr(patrol, "github_request", request)
+    assert patrol.sync_pr_labels(
+        "owner",
+        "repo",
+        pr,
+        "activity/stale",
+        "token",
+        False,
+        set(patrol.ACTIVITY_LABELS),
+    )
+    request.assert_called_once_with(
+        "POST",
+        "https://api.github.com/repos/owner/repo/issues/12/labels",
+        "token",
+        {"labels": ["activity/stale"]},
+    )
+    request.reset_mock()
+    pr["labels"]["nodes"].append({"name": "activity/stale"})
+    assert patrol.sync_pr_labels(
+        "owner", "repo", pr, None, "token", False, set(patrol.ACTIVITY_LABELS)
+    )
+    request.assert_called_once_with(
+        "DELETE",
+        "https://api.github.com/repos/owner/repo/issues/12/labels/activity%2Fstale",
+        "token",
+    )
+
+
+def test_main_counts_stale_independently_of_draft_and_conflicts(
+    patrol, monkeypatch, capsys
+):
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    prs = [
+        {"number": 1, "title": "draft", "url": "url/1"},
+        {"number": 2, "title": "conflict", "url": "url/2"},
+        {"number": 3, "title": "active", "url": "url/3"},
+    ]
+    monkeypatch.setenv("GITHUB_TOKEN", "token")
+    monkeypatch.setattr("sys.argv", ["pr_patrol", "--repo", "owner/repo", "--dry-run"])
+    monkeypatch.setattr(patrol, "ensure_labels", Mock())
+    monkeypatch.setattr(patrol, "fetch_open_prs", Mock(return_value=prs))
+    monkeypatch.setattr(
+        patrol,
+        "fetch_last_human_activity",
+        Mock(
+            side_effect=[
+                now - timedelta(days=91),
+                now - timedelta(days=90),
+                now - timedelta(days=89),
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        patrol,
+        "classify_pr",
+        Mock(
+            side_effect=[
+                ("status/draft", "draft", []),
+                ("status/needs-rebase", "conflict", []),
+                ("status/needs-review", "review", []),
+            ]
+        ),
+    )
+    sync = Mock(return_value=False)
+    monkeypatch.setattr(patrol, "sync_pr_labels", sync)
+    summary = Mock()
+    monkeypatch.setattr(patrol, "write_step_summary", summary)
+    assert patrol.main() == 0
+    activity_calls = [c for c in sync.call_args_list if len(c.args) == 7]
+    assert [c.args[3] for c in activity_calls] == [
+        "activity/stale",
+        "activity/stale",
+        None,
+    ]
+    assert (
+        "**No human activity for at least 90 days**: **2**" in summary.call_args.args[0]
+    )
+    assert "status/stale" not in summary.call_args.args[0]
+    assert "url/1" in summary.call_args.args[0] and "url/2" in summary.call_args.args[0]
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "LabeledEvent",
+        "UnlabeledEvent",
+        "AssignedEvent",
+        "UnassignedEvent",
+        "ReviewRequestedEvent",
+        "ReviewRequestRemovedEvent",
+    ],
+)
+def test_manual_metadata_actions_count_but_bot_actions_do_not(patrol, kind):
+    pr = {"createdAt": "2025-01-01T00:00:00Z"}
+    human = {"__typename": kind, "actor": actor(), "createdAt": "2026-02-01T00:00:00Z"}
+    bot = {
+        "__typename": kind,
+        "actor": actor("Bot"),
+        "createdAt": "2026-12-22T00:00:00Z",
+    }
+    assert (
+        patrol.last_human_activity(pr, [human, bot]).isoformat()
+        == "2026-02-01T00:00:00+00:00"
+    )

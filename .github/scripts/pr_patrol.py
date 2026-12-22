@@ -43,7 +43,7 @@ BOT_MARKER = "<!-- flaggems-pr-bot:status-card -->"
 DASHBOARD_MARKER = "<!-- flaggems-pr-bot:dashboard -->"
 DASHBOARD_LABEL = "pr-patrol"
 DASHBOARD_ISSUE_TITLE = "PR Daily Patrol Dashboard"
-STALE_DAYS_NON_DRAFT = 90
+STALE_DAYS = 90
 PR_PAGE_SIZE = 10
 GITHUB_MAX_ATTEMPTS = 3
 GITHUB_RETRY_HTTP_CODES = {500, 502, 503, 504}
@@ -53,10 +53,6 @@ STATUS_LABELS = {
     "status/needs-cla": (
         "fbca04",
         "CLA check has not passed; contributor action required",
-    ),
-    "status/stale": (
-        "d4c5f9",
-        "Inactive non-draft PR without a more specific status; confirm maintenance",
     ),
     "status/ready-to-merge": (
         "0e8a16",
@@ -89,7 +85,56 @@ STATUS_LABELS = {
     ),
 }
 
-RETIRED_STATUS_LABELS = {"status/needs-ci-approval"}
+RETIRED_STATUS_LABELS = {"status/needs-ci-approval", "status/stale"}
+ACTIVITY_LABELS = {
+    "activity/stale": (
+        "d4c5f9",
+        "No human activity for at least 90 days; independent of PR status",
+    ),
+}
+
+ACTIVITY_TIMELINE_ARGS = """itemTypes: [ISSUE_COMMENT, PULL_REQUEST_REVIEW,
+PULL_REQUEST_COMMIT, HEAD_REF_FORCE_PUSHED_EVENT, REOPENED_EVENT,
+READY_FOR_REVIEW_EVENT, CONVERT_TO_DRAFT_EVENT, RENAMED_TITLE_EVENT,
+LABELED_EVENT, UNLABELED_EVENT, ASSIGNED_EVENT, UNASSIGNED_EVENT,
+REVIEW_REQUESTED_EVENT, REVIEW_REQUEST_REMOVED_EVENT]"""
+ACTIVITY_TIMELINE_FIELDS = """
+pageInfo { hasPreviousPage startCursor }
+nodes {
+  __typename
+  ... on IssueComment {
+    createdAt lastEditedAt author { login __typename } editor { login __typename }
+  }
+  ... on PullRequestReview { submittedAt author { login __typename } }
+  ... on PullRequestCommit {
+    commit {
+      committedDate
+      author { user { login __typename } }
+      committer { user { login __typename } }
+    }
+  }
+  ... on HeadRefForcePushedEvent { createdAt actor { login __typename } }
+  ... on ReopenedEvent { createdAt actor { login __typename } }
+  ... on ReadyForReviewEvent { createdAt actor { login __typename } }
+  ... on ConvertToDraftEvent { createdAt actor { login __typename } }
+  ... on RenamedTitleEvent { createdAt actor { login __typename } }
+  ... on LabeledEvent { createdAt actor { login __typename } }
+  ... on UnlabeledEvent { createdAt actor { login __typename } }
+  ... on AssignedEvent { createdAt actor { login __typename } }
+  ... on UnassignedEvent { createdAt actor { login __typename } }
+  ... on ReviewRequestedEvent { createdAt actor { login __typename } }
+  ... on ReviewRequestRemovedEvent { createdAt actor { login __typename } }
+}
+"""
+ACTIVITY_HISTORY_QUERY = (
+    "query($owner: String!, $repo: String!, $number: Int!, $before: String!) {"
+    "repository(owner:$owner, name:$repo) { pullRequest(number:$number) {"
+    "timelineItems(last:100, before:$before, "
+    + ACTIVITY_TIMELINE_ARGS
+    + ") {"
+    + ACTIVITY_TIMELINE_FIELDS
+    + "}}}}"
+)
 
 OPEN_PRS_QUERY = """
 query($owner: String!,$repo: String!, $cursor: String, $pageSize: Int!, $includeComments: Boolean!) {
@@ -110,6 +155,9 @@ query($owner: String!,$repo: String!, $cursor: String, $pageSize: Int!, $include
         authorAssociation
         body
         createdAt
+        lastEditedAt
+        editor { login __typename }
+        activity: timelineItems(last:20, ACTIVITY_ARGS) { ACTIVITY_FIELDS }
         updatedAt
         mergeable
         mergeStateStatus
@@ -164,6 +212,10 @@ query($owner: String!,$repo: String!, $cursor: String, $pageSize: Int!, $include
   }
 }
 """
+
+OPEN_PRS_QUERY = OPEN_PRS_QUERY.replace(
+    "ACTIVITY_ARGS", ACTIVITY_TIMELINE_ARGS
+).replace("ACTIVITY_FIELDS", ACTIVITY_TIMELINE_FIELDS)
 
 
 def github_request(
@@ -281,8 +333,6 @@ def summarize_checks(pr: Dict[str, Any]) -> Tuple[str, str, List[str]]:
 
 def classify_pr(pr: Dict[str, Any], now: datetime) -> Tuple[str, str, List[str]]:
     """Classify a PR into one mutually exclusive status/* label."""
-    updated_at = parse_iso_dt(pr["updatedAt"])
-    age_days = (now - updated_at).days
     is_draft = bool(pr.get("isDraft"))
     mergeable = (pr.get("mergeable") or "UNKNOWN").upper()
     merge_state = (pr.get("mergeStateStatus") or "UNKNOWN").upper()
@@ -362,10 +412,6 @@ def classify_pr(pr: Dict[str, Any], now: datetime) -> Tuple[str, str, List[str]]
             [],
         )
 
-    if age_days >= STALE_DAYS_NON_DRAFT:
-        reason = f"No updates for over {STALE_DAYS_NON_DRAFT} days; no more specific blocker identified"
-        return "status/stale", reason, [reason]
-
     if ci_state == "none":
         return (
             "status/no-ci-results",
@@ -394,7 +440,7 @@ def classify_pr(pr: Dict[str, Any], now: datetime) -> Tuple[str, str, List[str]]
 def ensure_labels(owner: str, repo: str, token: str, dry_run: bool) -> None:
     if dry_run:
         return
-    for name, (color, desc) in STATUS_LABELS.items():
+    for name, (color, desc) in {**STATUS_LABELS, **ACTIVITY_LABELS}.items():
         url = f"https://api.github.com/repos/{owner}/{repo}/labels"
         try:
             github_request(
@@ -409,19 +455,19 @@ def sync_pr_labels(
     owner: str,
     repo: str,
     pr: Dict[str, Any],
-    target_label: str,
+    target_label: Optional[str],
     token: str,
     dry_run: bool,
+    managed_labels: Optional[set] = None,
 ) -> bool:
     current = {n["name"] for n in ((pr.get("labels") or {}).get("nodes") or [])}
+    if managed_labels is None:
+        managed_labels = set(STATUS_LABELS) | RETIRED_STATUS_LABELS
     to_remove = [
-        lbl
-        for lbl in current
-        if (lbl in STATUS_LABELS or lbl in RETIRED_STATUS_LABELS)
-        and lbl != target_label
+        lbl for lbl in current if lbl in managed_labels and lbl != target_label
     ]
     changed = False
-    if target_label not in current:
+    if target_label is not None and target_label not in current:
         changed = True
         if not dry_run:
             url = f"https://api.github.com/repos/{owner}/{repo}/issues/{pr['number']}/labels"
@@ -545,6 +591,7 @@ def build_summary_markdown(
     ready_prs: List[Dict[str, Any]],
     now_str: str,
     dry_run: bool = False,
+    inactive_prs: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     mode_banner = " (DRY RUN)" if dry_run else ""
     lines = [
@@ -564,6 +611,24 @@ def build_summary_markdown(
         q = urllib.parse.quote(f'is:open is:pr label:"{lbl}"')
         link = f"https://github.com/{repo}/pulls?q={q}"
         lines.append(f"| `{lbl}` | {counts[lbl]} | {desc} | [View]({link}) |")
+
+    activity_query = urllib.parse.quote('is:open is:pr label:"activity/stale"')
+    lines.extend(
+        [
+            "",
+            "### Human Activity (Independent of Status)",
+            f"- **No human activity for at least {STALE_DAYS} days**: **{counts['activity/stale']}** "
+            f"([View](https://github.com/{repo}/pulls?q={activity_query}))",
+            "- Human comments/edits, reviews, attributed commits and PR lifecycle events count; bot activity does not.",
+            "- This count overlaps the status categories above; it is not an additional mutually exclusive category.",
+        ]
+    )
+    if inactive_prs:
+        lines.extend(["", "#### Oldest Human Activity (Top 15)", ""])
+        for pr in sorted(inactive_prs, key=lambda p: p["last_human_activity"])[:15]:
+            lines.append(
+                f"- [#{pr['number']} {pr['title']}]({pr['url']}): {pr['last_human_activity']} (UTC)"
+            )
 
     if ready_prs:
         lines.extend(["", "### Ready-to-Merge Review List (Top 15)", ""])
@@ -670,6 +735,9 @@ def send_feishu_summary(
         return
 
     lines = [f"**{lbl}**: {counts[lbl]}" for lbl in STATUS_LABELS]
+    lines.append(
+        f"**activity/stale** (no human activity for {STALE_DAYS}+ days): {counts['activity/stale']}"
+    )
     ready_lines = [
         f"- [#{p['number']} {p['title']}]({p['url']})" for p in ready_prs[:15]
     ]
@@ -742,6 +810,59 @@ def fetch_open_prs(
             break
         cursor = conn["pageInfo"]["endCursor"]
     return prs
+
+
+def last_human_activity(pr: Dict[str, Any], nodes: List[Dict[str, Any]]) -> datetime:
+    """Use attributed human events; PR creation is the baseline."""
+    dates = [parse_iso_dt(pr["createdAt"])]
+
+    def add(actor, value):
+        if actor and actor.get("__typename") == "User" and value:
+            dates.append(parse_iso_dt(value))
+
+    add(pr.get("editor"), pr.get("lastEditedAt"))
+    for node in nodes:
+        if not node:
+            continue
+        kind = node.get("__typename")
+        if kind == "IssueComment":
+            add(node.get("author"), node.get("createdAt"))
+            add(node.get("editor"), node.get("lastEditedAt"))
+        elif kind == "PullRequestReview":
+            add(node.get("author"), node.get("submittedAt"))
+        elif kind == "PullRequestCommit":
+            commit = node["commit"]
+            author = (commit.get("author") or {}).get("user")
+            committer = (commit.get("committer") or {}).get("user")
+            # Exclude attributed bot commits, including those credited to a human.
+            if not any(a and a.get("__typename") == "Bot" for a in (author, committer)):
+                add(author or committer, commit.get("committedDate"))
+        else:
+            add(node.get("actor"), node.get("createdAt"))
+    return max(dates)
+
+
+def fetch_last_human_activity(
+    token: str, owner: str, repo: str, pr: Dict[str, Any]
+) -> datetime:
+    connection = pr["activity"]
+    nodes = list(connection["nodes"])
+    while connection["pageInfo"]["hasPreviousPage"]:
+        data = graphql_query(
+            token,
+            owner,
+            repo,
+            ACTIVITY_HISTORY_QUERY,
+            {
+                "owner": owner,
+                "repo": repo,
+                "number": pr["number"],
+                "before": connection["pageInfo"]["startCursor"],
+            },
+        )
+        connection = data["repository"]["pullRequest"]["timelineItems"]
+        nodes.extend(connection["nodes"])
+    return last_human_activity(pr, nodes)
 
 
 def api_pages(url: str, token: str, key: Optional[str] = None):
@@ -869,19 +990,37 @@ def main() -> int:
 
     counts: Counter = Counter()
     ready_prs: List[Dict[str, Any]] = []
+    inactive_prs: List[Dict[str, Any]] = []
     changed_count = 0
     comment_changes = 0
     approved_runs = 0
     processing_started = time.monotonic()
 
     for index, pr in enumerate(prs, 1):
+        activity = fetch_last_human_activity(token, owner, repo, pr)
+        stale = (now - activity).days >= STALE_DAYS
+        if stale:
+            counts["activity/stale"] += 1
+            inactive_prs.append(
+                {**pr, "last_human_activity": activity.strftime("%Y-%m-%d %H:%M:%S")}
+            )
         label, reason, _ = classify_pr(pr, now)
         if args.approve_ci and label == "status/first-time-contributor":
             approved_runs += approve_pending_ci(owner, repo, pr, token, args.dry_run)
         counts[label] += 1
         if label == "status/ready-to-merge":
             ready_prs.append(pr)
-        if sync_pr_labels(owner, repo, pr, label, token, args.dry_run):
+        status_changed = sync_pr_labels(owner, repo, pr, label, token, args.dry_run)
+        activity_changed = sync_pr_labels(
+            owner,
+            repo,
+            pr,
+            "activity/stale" if stale else None,
+            token,
+            args.dry_run,
+            set(ACTIVITY_LABELS),
+        )
+        if status_changed or activity_changed:
             changed_count += 1
         if args.comment:
             comment_body = build_comment(label, reason, now_str)
@@ -903,6 +1042,7 @@ def main() -> int:
             )
 
     print(f"Processed {len(prs)} open PRs (label changes: {changed_count}).")
+    print(f"Independent activity/stale: {counts['activity/stale']} PRs.", flush=True)
     print(
         f"CI runs approved{' (planned)' if args.dry_run else ''}: {approved_runs}.",
         flush=True,
@@ -918,6 +1058,7 @@ def main() -> int:
         ready_prs,
         now_str,
         dry_run=args.dry_run,
+        inactive_prs=inactive_prs,
     )
     write_step_summary(summary_md)
 
