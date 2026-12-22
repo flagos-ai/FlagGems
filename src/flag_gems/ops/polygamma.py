@@ -187,7 +187,6 @@ def make_polygamma_plan(x, n):
 
 
 _pow = tl_extra_shim.pow
-_lgamma = tl_extra_shim.lgamma
 logger = logging.getLogger(__name__)
 if hasattr(tl_extra_shim, "fast_dividef"):
     _fast_dividef = tl_extra_shim.fast_dividef
@@ -379,15 +378,11 @@ def trigamma_func(x):
     ),
 )
 @triton.jit
-def polygamma_zeta_func(x, s, sign):
-    # polygamma(n, x) = (-1)^(n+1) * n! * zeta(n + 1, x) for n >= 2, with
-    # s = n + 1 and sign = (-1)^(n+1). Cephes Euler-Maclaurin Hurwitz zeta in
-    # float32, the same algorithm PyTorch's CPU/CUDA kernels use. The n! factor
-    # is computed here as exp(lgamma(n + 1)) in float32 (matches torch's
-    # kernels) rather than via a torch call in the wrapper.
+def polygamma_zeta_func(x, s, scale):
+    # Cephes Euler-Maclaurin expansion of the Hurwitz zeta function.
     q = x.to(tl.float32)
     s = s.to(tl.float32)
-    scale = sign.to(tl.float32) * tl.exp(_lgamma(s))
+    scale = scale.to(tl.float32)
     total = _pow(q, -s)
     a = q
     for _ in range(9):
@@ -441,9 +436,10 @@ def polygamma_zeta_func(x, s, sign):
 
 
 def _polygamma_zeta_args(n):
-    # s = n + 1, sign = (-1)^(n+1). The n! factor is folded into the kernel
-    # (see polygamma_zeta_func) so no torch call is needed here.
-    return float(n + 1), 1.0 if n % 2 == 1 else -1.0
+    # Round the exact factorial once instead of amplifying lgamma error
+    # through exp. 35! already exceeds the FP32 range of this kernel.
+    factor = float(math.factorial(n)) if n <= 34 else math.inf
+    return float(n + 1), factor if n % 2 else -factor
 
 
 # ---------------------------------------------------------------------------
@@ -484,8 +480,8 @@ def _polygamma_inplace_raw(A, n):
             return _launch_raw(trigamma_kernel_small, trigamma_kernel, A, A)
         trigamma_func(A, out0=A)
     else:
-        s, sign = _polygamma_zeta_args(n)
-        polygamma_zeta_func(A, s, sign, out0=A)
+        s, scale = _polygamma_zeta_args(n)
+        polygamma_zeta_func(A, s, scale, out0=A)
     return A
 
 
@@ -502,8 +498,8 @@ def polygamma_out(n, A, out):
             return _launch_raw(trigamma_kernel_small, trigamma_kernel, A, out)
         trigamma_func(A, out0=out)
     else:
-        s, sign = _polygamma_zeta_args(n)
-        polygamma_zeta_func(A, s, sign, out0=out)
+        s, scale = _polygamma_zeta_args(n)
+        polygamma_zeta_func(A, s, scale, out0=out)
     return out
 
 
@@ -523,8 +519,8 @@ def _polygamma_raw(n, A):
                 trigamma_kernel_small, trigamma_kernel, A, torch.empty_like(A)
             )
         return trigamma_func(A)
-    s, sign = _polygamma_zeta_args(n)
-    return polygamma_zeta_func(A, s, sign)
+    s, scale = _polygamma_zeta_args(n)
+    return polygamma_zeta_func(A, s, scale)
 
 
 class _PolygammaFunction(torch.autograd.Function):
