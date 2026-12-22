@@ -28,6 +28,17 @@ from flag_gems.utils import triton_lang_extension as ext
 
 logger = logging.getLogger(__name__)
 
+_NATIVE_MM = None
+_NATIVE_MM_OUT = None
+_VENDOR_DEVICE_KEYSET = None
+try:
+    _dispatch_key = getattr(torch._C.DispatchKey, runtime.device.dispatch_key)
+    _VENDOR_DEVICE_KEYSET = torch._C.DispatchKeySet(_dispatch_key)
+    _NATIVE_MM = torch.library.get_kernel(torch.ops.aten.mm.default, _dispatch_key)
+    _NATIVE_MM_OUT = torch.library.get_kernel(torch.ops.aten.mm.out, _dispatch_key)
+except (AttributeError, RuntimeError, TypeError, ValueError) as _exc:
+    logger.debug("Cannot capture native MUSA aten::mm kernels: %s", _exc)
+
 EXPAND_CONFIG_FILENAME = os.path.normpath(
     os.path.join(os.path.dirname(__file__), "..", "mm_mthreads_expand.yaml")
 )
@@ -706,7 +717,7 @@ def _ws_mm_consumer(
     a_reader,
     b_reader,
     c_ptr,
-    M: tl.constexpr,
+    M,
     N: tl.constexpr,
     K: tl.constexpr,
     pid_m,
@@ -807,7 +818,7 @@ def mm_sqmma_ws_kernel(
     a_desc,
     b_desc,
     c_ptr,
-    M: tl.constexpr,
+    M,
     N: tl.constexpr,
     K: tl.constexpr,
     block_m: tl.constexpr,
@@ -1367,9 +1378,7 @@ def gemv_nt_mm(a, b, N, K, c=None):
 
 
 @triton.jit
-def mm_wide_tile(
-    M: tl.constexpr, N: tl.constexpr, BLOCK_TAIL: tl.constexpr, GROUP_M: tl.constexpr
-):
+def mm_wide_tile(M, N: tl.constexpr, BLOCK_TAIL: tl.constexpr, GROUP_M: tl.constexpr):
     if GROUP_M > 0:
         grid_m = tl.cdiv(M, 256)
         grid_n = tl.cdiv(N, 256 + BLOCK_TAIL)
@@ -1392,7 +1401,7 @@ def mm_wide_tle_producer(
     b_desc,
     b_tail_desc,
     writer,
-    M: tl.constexpr,
+    M,
     N: tl.constexpr,
     K: tl.constexpr,
     TRANS_B: tl.constexpr,
@@ -1440,7 +1449,7 @@ def mm_wide_tle_producer(
 def mm_wide_tle_consumer(
     C,
     reader,
-    M: tl.constexpr,
+    M,
     N: tl.constexpr,
     K: tl.constexpr,
     TRANS_B: tl.constexpr,
@@ -1461,19 +1470,16 @@ def mm_wide_tle_consumer(
         acc = tle.gpu.wgmma_wait(0, acc)
         acc_tail = tle.gpu.wgmma_wait(0, acc_tail)
         reader.release(i)
-    wide_offsets: tl.constexpr = (
-        SPLIT_K * M * N * (C.dtype.element_ty.primitive_bitwidth // 8) >= 2**31
-    )
+    # M varies with the runtime batch shape.  Keep address arithmetic in
+    # int64 instead of specializing the whole kernel on M to avoid compiling
+    # a separate MUBIN for every batch token count.
     if SPLIT_K > 1:
-        if wide_offsets:
-            C += tl.program_id(2).to(tl.int64) * M * N
-        else:
-            C += tl.program_id(2) * M * N
+        C += tl.program_id(2).to(tl.int64) * M * N
     pid_m, pid_n = mm_wide_tile(M, N, BLOCK_TAIL, GROUP_M)
     rows = pid_m * 256 + tl.arange(0, 256)
     cols = pid_n * (256 + BLOCK_TAIL) + tl.arange(0, 256)
     cols_tail = pid_n * (256 + BLOCK_TAIL) + 256 + tl.arange(0, BLOCK_TAIL)
-    row_offsets = rows[:, None].to(tl.int64) * N if wide_offsets else rows[:, None] * N
+    row_offsets = rows[:, None].to(tl.int64) * N
     tl.store(
         C + row_offsets + cols[None, :],
         acc,
@@ -1487,13 +1493,13 @@ def mm_wide_tle_consumer(
 
 
 @libentry()
-@triton.jit
+@triton.jit(do_not_specialize=["M"])
 def mm_wide_tle_kernel(
     a_desc,
     b_desc,
     b_tail_desc,
     C,
-    M: tl.constexpr,
+    M,
     N: tl.constexpr,
     K: tl.constexpr,
     TRANS_B: tl.constexpr,
@@ -3274,7 +3280,9 @@ if TLE_MM_ON:
         libtuner(
             configs=_mm_large_default_configs,
             key=["M", "N", "K", "TRANS_B", "DTYPE"],
-            strategy=["default"] * 5,
+            # Keep M-dependent config selection at coarse log2 buckets; exact
+            # M specialization recompiles and re-benchmarks on every batch size.
+            strategy=["log", "default", "default", "default", "default"],
             warmup=5,
             rep=20,
             policy="flagtune",
@@ -3592,10 +3600,36 @@ def mm(a, b):
     return _mm_impl(a, b)
 
 
+def _out_is_disjoint(out, *inputs):
+    return out is None or all(not torch._C._overlaps(out, tensor) for tensor in inputs)
+
+
 def _mm_impl(a, b, out=None):
     a_dtype, b_dtype = a.dtype, b.dtype
     M, K = a.shape
     N = b.shape[1]
+    if (
+        0 < M <= 2048
+        and N > 256
+        and a_dtype == b_dtype
+        and a_dtype in (torch.float16, torch.bfloat16)
+        and a.is_contiguous()
+        and is_supported_sqmma_layout(b)
+        and (
+            out is None
+            or (out.is_contiguous() and out.dtype == a_dtype and out.shape == (M, N))
+        )
+        and _out_is_disjoint(out, a, b)
+        and _NATIVE_MM is not None
+        and _NATIVE_MM_OUT is not None
+    ):
+        # The TLE mm path is tuned for large prefill GEMMs; on small-M prefill
+        # shapes the vendor tensor-core GEMM is faster and avoids per-shape TLE
+        # compilation.  Keep the operator owned by FlagGems and delegate the
+        # small-M path to the captured native implementation before execution.
+        if out is None:
+            return _NATIVE_MM.call_boxed(_VENDOR_DEVICE_KEYSET, a, b)
+        return _NATIVE_MM_OUT.call_boxed(_VENDOR_DEVICE_KEYSET, a, b, out=out)
     if N == 1:
         c = torch.empty((M, N), device=a.device, dtype=a_dtype) if out is None else out
         return gemv_mm(a, b, c, M, K)

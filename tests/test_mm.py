@@ -860,3 +860,120 @@ def test_mm_ascend_nt_over_launch_cap(monkeypatch):
     assert flag_gems.mm_out(a, b, out=out) is out
     for result in (flag_gems.mm(a, b), out):
         utils.gems_assert_close(result, ref, dtype, reduce_dim=k, atol=_mm_atol_base())
+
+
+@pytest.mark.mm
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "mthreads", reason="MThreads TLE mm runtime shape"
+)
+def test_mm_mthreads_wide_tle_runtime_m():
+    """The wide TLE kernel must not specialize on the changing token count."""
+    ops = flag_gems.mm.__globals__
+    params = {param.name: param for param in ops["mm_wide_tle_kernel"].fn.params}
+    assert not params["M"].is_constexpr
+    assert params["M"].do_not_specialize
+
+
+@pytest.mark.mm
+@pytest.mark.parametrize("use_out", [False, True])
+@pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="MThreads mm")
+def test_mm_mthreads_small_m_vendor_delegation(monkeypatch, use_out):
+    """Small-M prefill delegates before execution to the captured vendor kernel."""
+    ops = flag_gems.mm.__globals__
+    calls = []
+
+    class NativeCapture:
+        def call_boxed(self, keyset, a, b, out=None):
+            calls.append((keyset, a.shape, b.shape, out))
+            return (
+                out
+                if out is not None
+                else torch.empty(
+                    (a.shape[0], b.shape[1]), device=a.device, dtype=a.dtype
+                )
+            )
+
+    native = NativeCapture()
+    monkeypatch.setitem(ops, "_NATIVE_MM", native)
+    monkeypatch.setitem(ops, "_NATIVE_MM_OUT", native)
+    a = torch.empty((1024, 4096), device="meta", dtype=torch.bfloat16)
+    b = torch.empty((4096, 4096), device="meta", dtype=torch.bfloat16)
+    out = (
+        torch.empty((1024, 4096), device="meta", dtype=torch.bfloat16)
+        if use_out
+        else None
+    )
+
+    result = flag_gems.mm_out(a, b, out=out) if use_out else flag_gems.mm(a, b)
+
+    assert len(calls) == 1
+    assert calls[0][1] == a.shape
+    assert calls[0][2] == b.shape
+    if use_out:
+        assert result is out
+        assert calls[0][3] is out
+    else:
+        assert result.shape == (1024, 4096)
+        assert calls[0][3] is None
+
+
+@pytest.mark.mm
+@pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="MThreads TLE mm")
+@pytest.mark.parametrize("M", [2194, 4388])
+def test_mm_mthreads_wide_tle_varying_m(M):
+    dtype = torch.bfloat16
+    K = N = 4096
+    a = torch.randn((M, K), dtype=dtype, device=flag_gems.device) * 0.1
+    b = (torch.randn((N, K), dtype=dtype, device=flag_gems.device) * 0.1).t()
+    ref = torch.mm(utils.to_reference(a, True), utils.to_reference(b, True))
+    out = flag_gems.mm(a, b)
+    utils.gems_assert_close(out, ref, dtype, reduce_dim=K, atol=_mm_atol_base())
+
+
+@pytest.mark.mm
+@pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="MThreads TLE mm")
+def test_mm_mthreads_sqmma_ws_runtime_m():
+    """The warp-specialized TLE path accepts runtime M without shape loss."""
+    dtype = torch.bfloat16
+    M, K, N = 8192, 4096, 6144
+    a = torch.randn((M, K), dtype=dtype, device=flag_gems.device) * 0.1
+    b = torch.randn((K, N), dtype=dtype, device=flag_gems.device) * 0.1
+    ref = torch.mm(utils.to_reference(a, True), utils.to_reference(b, True))
+    out = flag_gems.mm(a, b)
+    utils.gems_assert_close(out, ref, dtype, reduce_dim=K, atol=_mm_atol_base())
+
+
+@pytest.mark.mm
+@pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="MThreads TLE mm")
+def test_mm_mthreads_wide_tle_graph_aba():
+    """Capture and replay the runtime-M wide kernel with changed A/B data."""
+    from flag_gems.runtime import torch_device_fn
+
+    M, K, N = 2194, 1024, 1024
+    dtype = torch.bfloat16
+    a = torch.randn((M, K), dtype=dtype, device=flag_gems.device) * 0.1
+    w = torch.randn((N, K), dtype=dtype, device=flag_gems.device) * 0.1
+    b = w.t()
+    out = torch.empty((M, N), dtype=dtype, device=flag_gems.device)
+    flag_gems.mm_out(a, b, out=out)
+    torch_device_fn.synchronize()
+
+    graph = torch_device_fn.MUSAGraph()
+    with torch_device_fn.graph(graph):
+        flag_gems.mm_out(a, b, out=out)
+
+    a1, w1 = a.clone(), w.clone()
+    a2 = torch.randn_like(a) * 0.1
+    w2 = torch.randn_like(w) * 0.1
+    for label, a_src, w_src in (
+        ("A", a1, w1),
+        ("B", a2, w2),
+        ("A-again", a1, w1),
+    ):
+        a.copy_(a_src)
+        w.copy_(w_src)
+        out.fill_(float("nan"))
+        graph.replay()
+        torch_device_fn.synchronize()
+        ref = (a.cpu().float() @ b.cpu().float()).to(dtype)
+        torch.testing.assert_close(out.cpu(), ref, atol=2e-2, rtol=1e-2, msg=label)

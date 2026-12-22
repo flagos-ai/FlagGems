@@ -31,6 +31,7 @@ from flag_gems.modules import *  # noqa: F403
 from flag_gems.ops import *  # noqa: F403
 from flag_gems.ops._dirichlet_grad import _HAS_MAP_ELEMENTWISE
 from flag_gems.ops._upsample_nearest_exact2d import _upsample_nearest_exact2d_out
+from flag_gems.ops.copy_from import _has_native_copy_from
 from flag_gems.ops.real import real_conjugate, real_device
 from flag_gems.ops.sparse_coo_tensor_with_dims_and_tensors import (
     HAS_NATIVE_SPARSE_COO_CONSTRUCTOR as _HAS_NATIVE_SPARSE_COO_CONSTRUCTOR,
@@ -259,6 +260,12 @@ _FULL_CONFIG = (
     ("_convert_weight_to_int4pack", _convert_weight_to_int4pack),
     ("_convolution_double_backward", _convolution_double_backward),
     ("_convolution_mode", _convolution_mode),
+    (
+        "_copy_from",
+        copy_from,
+        lambda: torch_has_aten_overload("_copy_from", "default")
+        and _has_native_copy_from(),
+    ),
     ("_copy_from_and_resize", _copy_from_and_resize),
     ("_copy_from_and_resize.out", _copy_from_and_resize_out),
     ("_cslt_sparse_mm", _cslt_sparse_mm),
