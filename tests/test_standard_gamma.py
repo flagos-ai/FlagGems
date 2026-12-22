@@ -221,14 +221,19 @@ def test_standard_gamma_backward(shape, dtype):
 def _reference_grad(alpha, sample, grad_output):
     """ATen's backward formula for the current reference mode.
 
-    torch_npu falls back to the CPU for ``_standard_gamma_grad`` even in
-    device-reference mode. The CPU kernel only accepts float32 and float64.
-    Keep the native dtype on devices that implement the operation directly.
+    On-device the reference keeps the input dtype, which is exactly how ATen
+    evaluates ``standard_gamma_grad_one`` (its ``accscalar_t`` is fp32 for
+    fp16/bf16 and fp64 for fp64). On Ascend, the native op falls back to the
+    CPU, which has no BFloat16/Half gamma path. Use a float64 CPU reference
+    there and under ``--ref cpu``.
     """
-    upcast = utils.TO_CPU or alpha.device.type == "npu"
-    ref_alpha = utils.to_reference(alpha.detach(), upcast=upcast)
-    ref_sample = utils.to_reference(sample.detach(), upcast=upcast)
-    ref_grad = utils.to_reference(grad_output, upcast=upcast)
+    ref_alpha = alpha.detach()
+    ref_sample = sample.detach()
+    ref_grad = grad_output
+    if utils.TO_CPU or flag_gems.vendor_name == "ascend":
+        ref_alpha = ref_alpha.to("cpu").double()
+        ref_sample = ref_sample.to("cpu").double()
+        ref_grad = ref_grad.to("cpu").double()
     return ref_grad * torch._standard_gamma_grad(ref_alpha, ref_sample)
 
 
