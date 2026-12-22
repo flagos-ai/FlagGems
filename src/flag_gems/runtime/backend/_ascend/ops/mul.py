@@ -16,6 +16,7 @@ import logging
 import math
 from functools import lru_cache
 from numbers import Number
+from pathlib import Path
 
 import torch
 import triton
@@ -31,6 +32,10 @@ from flag_gems.utils.shape_utils import volume
 logger = logging.getLogger(__name__)
 
 _DEVICE_NAME = runtime_device.name
+_MUL_EXPAND_PATH = str(
+    Path(__file__).resolve().parent.parent / "mul_ascend_expand.yaml"
+)
+_MUL_MAX_GRID = 65535
 
 _FALLBACK_KEYSET = torch._C.DispatchKeySet(
     torch._C.DispatchKey.CompositeExplicitAutograd
@@ -54,6 +59,7 @@ def mul_persistent_kernel(
     BLOCK_SIZE: tl.constexpr,
     SCALAR: tl.constexpr,
     FULL_BLOCKS: tl.constexpr,
+    VECTOR_CORES: tl.constexpr = 0,
 ):
     pid = tl.program_id(0)
     programs = tl.num_programs(0)
@@ -73,11 +79,54 @@ def mul_persistent_kernel(
         tl.store(output_ptr + offsets, x * y, mask=mask)
 
 
+def _prune_persistent_mul(configs, named_args, **kwargs):
+    max_block = max(128, triton.next_power_of_2(named_args["n_elements"]))
+    return [cfg for cfg in configs if cfg.kwargs["BLOCK_SIZE"] <= max_block]
+
+
+_mul_persistent_default = libentry()(
+    libtuner(
+        configs=[
+            triton.Config(dict(BLOCK_SIZE=block), num_warps=4, num_stages=1)
+            for block in (128, 256, 512, 1024, 2048, 4096, 8192, 16384)
+        ],
+        key=["n_elements", "SCALAR", "VECTOR_CORES"],
+        prune_configs_by={"early_config_prune": _prune_persistent_mul},
+        use_cuda_graph=True,
+        rep=20,
+        policy="flagtune",
+        disable_aabs=True,
+    )(
+        triton.heuristics(
+            {"FULL_BLOCKS": lambda args: args["n_elements"] % args["BLOCK_SIZE"] == 0}
+        )(mul_persistent_kernel.jit_function)
+    )
+)
+
+
 def _launch_persistent_mul(tensor, other, output, *, scalar=False):
     n = output.numel()
     if n == 0:
         return output
     cores = _mul_vector_cores(output.device.index)
+    rhs = tensor if scalar else other
+    ptr = output.untyped_storage().data_ptr()
+    if output.dtype in (torch.bfloat16, torch.float32) and all(
+        ptr != operand.untyped_storage().data_ptr() for operand in (tensor, rhs)
+    ):
+        with torch_device_fn.device(output.device):
+            _mul_persistent_default[
+                lambda meta: (min(triton.cdiv(n, meta["BLOCK_SIZE"]), cores),)
+            ](
+                tensor,
+                rhs,
+                output,
+                other if scalar else 0,
+                n,
+                SCALAR=scalar,
+                VECTOR_CORES=cores,
+            )
+        return output
     # Bound both the UB footprint and the number of scheduled programs.
     # Balance adjacent blocks across programs to keep HBM accesses contiguous.
     block = min(16384, max(128, triton.next_power_of_2(triton.cdiv(n, cores))))
@@ -86,7 +135,7 @@ def _launch_persistent_mul(tensor, other, output, *, scalar=False):
     with torch_device_fn.device(output.device):
         mul_persistent_kernel[(grid,)](
             tensor,
-            tensor if scalar else other,
+            rhs,
             output,
             other if scalar else 0,
             n,
@@ -125,19 +174,27 @@ def _prune_mul_flat_configs(configs, named_args, **kwargs):
     args = {**named_args, **kwargs}
     if _DEVICE_NAME != "npu":
         return configs
-    n = args["n_elements"]
-    max_block = max(128, triton.next_power_of_2(max(1, n)))
-    usable = [c for c in configs if c.kwargs["BLOCK_SIZE"] <= max_block]
-    if not usable:
-        usable = [min(configs, key=lambda c: c.kwargs["BLOCK_SIZE"])]
-    counts = {id(c): triton.cdiv(n, c.kwargs["BLOCK_SIZE"]) for c in usable}
-    limit = max(1, 2 * min(counts.values()))
-    return [c for c in usable if counts[id(c)] <= limit]
+    pruned = [
+        c
+        for c in configs
+        if triton.cdiv(args["n_elements"], c.kwargs["BLOCK_SIZE"]) <= 65535
+    ]
+    if not pruned:
+        raise RuntimeError("No valid MUL scalar configurations after pruning")
+    return pruned
 
 
 def mul_get_configs():
     return [
         triton.Config({"BLOCK_SIZE": 1024}, num_warps=4, num_stages=3),
+    ]
+
+
+def mul_scalar_get_configs():
+    return [
+        triton.Config({"BLOCK_SIZE": block_size}, num_warps=4, num_stages=stages)
+        for block_size in (128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768)
+        for stages in (1, 3)
     ]
 
 
@@ -261,14 +318,16 @@ def mul_contiguous_chunked_kernel(
 
 @libentry()
 @libtuner(
-    configs=mul_get_configs(),
+    configs=mul_scalar_get_configs(),
     prune_configs_by={"early_config_prune": _prune_mul_flat_configs},
     key=["n_elements", "dtype"],
     strategy=["align32", "default"],
     warmup=5,
     rep=5,
+    use_cuda_graph=True,
     flagtune_op_name="mul",
     flagtune_expand_op_name="mul",
+    flagtune_yaml_path=_MUL_EXPAND_PATH,
     flagtune_op_id="flaggems/mul",
     flagtune_variant="scalar",
     policy="flagtune",
@@ -683,6 +742,14 @@ def _can_use_2d_broadcast(out_shape):
     return len(out_shape) == 2
 
 
+def _mul_launch_for_output(kernel, output, *operands):
+    # Autotuning replays each candidate. An aliased input must be updated
+    # exactly once, including for strided views and complex components.
+    if any(torch._C._is_alias_of(output, operand) for operand in operands):
+        return kernel.fn.fn, dict(BLOCK_SIZE=1024, num_warps=4, num_stages=3)
+    return kernel, {}
+
+
 def _launch_contiguous_tensor_tensor(a_t, b_t, output, dtype):
     n_elements = output.numel()
     if n_elements == 0:
@@ -727,24 +794,30 @@ def _launch_contiguous_tensor_tensor(a_t, b_t, output, dtype):
         grid = compute_grid
 
         with torch_device_fn.device(output.device):
-            mul_contiguous_full_kernel[grid](
+            kernel, launch = _mul_launch_for_output(
+                mul_contiguous_full_kernel, output, a_t, b_t
+            )
+            kernel[grid](
                 a_t,
                 b_t,
                 output,
                 n_elements,
                 dtype=_dtype_name(dtype),
                 IS_BOOL=_is_bool_dtype(dtype),
+                **launch,
             )
         return output
     grid = lambda meta: (min(triton.cdiv(n_elements, meta["BLOCK_SIZE"]), 65535),)
     with torch_device_fn.device(output.device):
-        mul_kernel[grid](
+        kernel, launch = _mul_launch_for_output(mul_kernel, output, a_t, b_t)
+        kernel[grid](
             a_t,
             b_t,
             output,
             n_elements,
             dtype=_dtype_name(dtype),
             IS_BOOL=_is_bool_dtype(dtype),
+            **launch,
         )
     return output
 
@@ -770,13 +843,15 @@ def _launch_scalar(tensor, scalar, output, dtype):
         return (grid_size,)
 
     with torch_device_fn.device(output.device):
-        mul_scalar_kernel[compute_grid](
+        kernel, launch = _mul_launch_for_output(mul_scalar_kernel, output, tensor)
+        kernel[compute_grid](
             tensor,
             output,
             scalar,
             n_elements,
             dtype=_dtype_name(dtype),
             IS_BOOL=_is_bool_dtype(dtype),
+            **launch,
         )
     return output
 
@@ -784,52 +859,47 @@ def _launch_scalar(tensor, scalar, output, dtype):
 def _prune_mul_tiled_configs(configs, named_args, **kwargs):
     args = {**named_args, **kwargs}
     m, n = args["M"], args["N"]
-    max_m = triton.next_power_of_2(m)
-    max_n = max(32, triton.next_power_of_2(n))
-    dense_operand = (args["a_s0"] != 0 and args["a_s1"] != 0) or (
-        args["b_s0"] != 0 and args["b_s1"] != 0
+    tile_limit = 1048576
+    lhs_strides = (args.get("a_s0"), args.get("a_s1"))
+    rhs_strides = (args.get("b_s0"), args.get("b_s1"))
+    row_broadcast_and_dense = (lhs_strides == (1, 0) and rhs_strides == (n, 1)) or (
+        rhs_strides == (1, 0) and lhs_strides == (n, 1)
     )
-    max_elements = 8192 if args["dtype"] == "bfloat16" and dense_operand else 16384
+    dtype = args.get("dtype")
+    if n > 1 and row_broadcast_and_dense and dtype in ("bfloat16", "float32"):
+        target = triton.runtime.driver.active.get_current_target()
+        if str(target.arch).startswith("Ascend910_93"):
+            # For this layout, measured UB failures start at 32K BF16 or
+            # 64K FP32 tile elements on 910C. Outer products have a
+            # different UB footprint and retain their existing candidates.
+            tile_limit = 32767 if dtype == "bfloat16" else 65535
+
+    # CANN's launch grid is limited to 65535 programs.
     pruned = [
         c
         for c in configs
-        if c.kwargs["BLOCK_M"] <= max_m
-        and c.kwargs["BLOCK_N"] <= max_n
-        and c.kwargs["BLOCK_M"] * c.kwargs["BLOCK_N"] <= max_elements
+        if triton.cdiv(m, c.kwargs["BLOCK_M"]) * triton.cdiv(n, c.kwargs["BLOCK_N"])
+        <= _MUL_MAX_GRID
+        and c.kwargs["BLOCK_M"] * c.kwargs["BLOCK_N"] <= tile_limit
     ]
     if not pruned:
         raise RuntimeError("No valid MUL tiled configurations after pruning")
-    widest = max(c.kwargs["BLOCK_N"] for c in pruned)
-    wide = [c for c in pruned if c.kwargs["BLOCK_N"] >= max(32, widest // 2)]
-    counts = {
-        id(c): triton.cdiv(m, c.kwargs["BLOCK_M"]) * triton.cdiv(n, c.kwargs["BLOCK_N"])
-        for c in wide
-    }
-    limit = max(1, 2 * min(counts.values()))
-    return [c for c in wide if counts[id(c)] <= limit]
+    return pruned
 
 
-class _MulTiledTuner(LibTuner):
-    @staticmethod
-    def policy(bench_fn, configs, args, kwargs):
-        timings = {}
-        for config in configs:
-            try:
-                measured = bench_fn(config)
-            except Exception as exc:
-                if type(exc).__name__ != "MLIRCompilationError" or not type(
-                    exc
-                ).__module__.startswith("triton."):
-                    raise
-                logger.warning("MUL tiled compile rejected %s: %s", config, exc)
-                measured = [float("inf")] * 3
-            timings[config] = measured
-        valid = {c: t for c, t in timings.items() if all(math.isfinite(v) for v in t)}
-        if not valid:
+class _MulTiledTuner(LibTuner.get("flagtune")):
+    def policy(self, bench_fn, configs, args, kwargs):
+        # Compilation failures must never win a wholly failed search.
+        best, timings = super().policy(bench_fn, configs, args, kwargs)
+        finite = (
+            value[0] if isinstance(value, (list, tuple)) else value
+            for value in timings.values()
+        )
+        if not any(math.isfinite(value) for value in finite):
             raise RuntimeError(
                 "All MUL tiled configurations failed; inspect compile logs"
             )
-        return min(valid, key=valid.get), timings
+        return best, timings
 
 
 @libentry()
@@ -841,6 +911,12 @@ class _MulTiledTuner(LibTuner):
     warmup=5,
     rep=5,
     policy=_MulTiledTuner,
+    use_cuda_graph=True,
+    flagtune_op_name="mul",
+    flagtune_expand_op_name="mul_broadcast_tiled",
+    flagtune_yaml_path=_MUL_EXPAND_PATH,
+    flagtune_op_id="flaggems/mul",
+    flagtune_variant="broadcast_tiled",
 )
 @triton.jit
 def mul_broadcast_tiled_kernel(
@@ -902,13 +978,8 @@ def mul_broadcast_tiled_kernel(
         tl.store(out_ptr + rows[:, None] * N + cols[None, :], result, mask=valid)
 
 
-def _launch_2d_broadcast(
-    a_t, b_t, output, out_shape, a_stride, b_stride, out_stride, dtype
-):
-    n_elements = output.numel()
-    if n_elements == 0:
-        return output
-    if (
+def _can_use_tiled_broadcast(a_t, b_t, output, a_stride, b_stride, dtype):
+    return (
         output.device.type == "npu"
         and dtype in (torch.float16, torch.float32, torch.bfloat16)
         and a_t.dtype == b_t.dtype == output.dtype == dtype
@@ -916,68 +987,126 @@ def _launch_2d_broadcast(
         and all(s >= 0 for s in (*a_stride, *b_stride))
         and output.untyped_storage().data_ptr() != a_t.untyped_storage().data_ptr()
         and output.untyped_storage().data_ptr() != b_t.untyped_storage().data_ptr()
-    ):
-        MAX_CORE_DIM = 65535
+    )
+
+
+def _prune_mul_narrow_outer(configs, named_args, **kwargs):
+    args = {**named_args, **kwargs}
+    m, n = args["M"], args["N"]
+    return [
+        cfg
+        for cfg in configs
+        if cfg.kwargs["BLOCK_M"] <= max(16, triton.next_power_of_2(m))
+        and cfg.kwargs["BLOCK_M"] * triton.next_power_of_2(n) <= 16384
+        and triton.cdiv(m, cfg.kwargs["BLOCK_M"]) <= _MUL_MAX_GRID
+    ]
+
+
+_mul_narrow_outer_default = libentry()(
+    libtuner(
+        configs=[
+            triton.Config(dict(BLOCK_M=bm), num_warps=4, num_stages=1)
+            for bm in (1, 2, 4, 8, 16, 32, 64, 128, 256, 512)
+        ],
+        key=["M", "N", "ROW_STRIDE", "COL_STRIDE"],
+        prune_configs_by={"early_config_prune": _prune_mul_narrow_outer},
+        use_cuda_graph=True,
+        rep=20,
+        policy="flagtune",
+        disable_aabs=True,
+    )(mul_narrow_broadcast_kernel.jit_function)
+)
+
+
+def _launch_narrow_outer(a_t, b_t, output, out_shape, a_stride, b_stride, block_m):
+    m, n = out_shape
+    row_on_lhs = a_stride[1] == 0
+    row, col = (a_t, b_t) if row_on_lhs else (b_t, a_t)
+    row_stride, col_stride = (
+        (a_stride[0], b_stride[1]) if row_on_lhs else (b_stride[0], a_stride[1])
+    )
+    with torch_device_fn.device(output.device):
+        if output.dtype in (torch.bfloat16, torch.float32):
+            _mul_narrow_outer_default[lambda meta: (triton.cdiv(m, meta["BLOCK_M"]),)](
+                row,
+                col,
+                output,
+                m,
+                N=n,
+                ROW_STRIDE=row_stride,
+                COL_STRIDE=col_stride,
+                BLOCK_N=triton.next_power_of_2(n),
+            )
+            return output
+        mul_narrow_broadcast_kernel[(triton.cdiv(m, block_m),)](
+            row,
+            col,
+            output,
+            m,
+            N=n,
+            ROW_STRIDE=row_stride,
+            COL_STRIDE=col_stride,
+            BLOCK_M=block_m,
+            BLOCK_N=triton.next_power_of_2(n),
+            num_warps=4,
+            num_stages=1,
+        )
+    return output
+
+
+def _launch_tiled_broadcast(a_t, b_t, output, out_shape, a_stride, b_stride, dtype):
+    m, n = out_shape
+
+    # The tiled kernel loops over tiles when the launch grid is capped.
+    def grid(meta):
+        row_tiles = triton.cdiv(m, meta["BLOCK_M"])
+        col_tiles = triton.cdiv(n, meta["BLOCK_N"])
+        return (min(row_tiles * col_tiles, _MUL_MAX_GRID),)
+
+    with torch_device_fn.device(output.device):
+        mul_broadcast_tiled_kernel[grid](
+            a_t,
+            b_t,
+            output,
+            m,
+            n,
+            a_s0=a_stride[0],
+            a_s1=a_stride[1],
+            b_s0=b_stride[0],
+            b_s1=b_stride[1],
+            dtype=_dtype_name(dtype),
+        )
+    return output
+
+
+def _launch_2d_broadcast(
+    a_t, b_t, output, out_shape, a_stride, b_stride, out_stride, dtype
+):
+    n_elements = output.numel()
+    if n_elements == 0:
+        return output
+    if _can_use_tiled_broadcast(a_t, b_t, output, a_stride, b_stride, dtype):
+        m, n = out_shape
         outer = (a_stride[1] == 0 and b_stride[0] == 0) or (
             b_stride[1] == 0 and a_stride[0] == 0
         )
-        block_m = min(256, triton.next_power_of_2(out_shape[0]))
+        block_m = min(256, triton.next_power_of_2(m))
         # The narrow kernel has no grid-stride loop; use the tiled fallback
         # when its row grid would exceed the Ascend coreDim limit.
-        if (
-            out_shape[1] < 32
-            and outer
-            and triton.cdiv(out_shape[0], block_m) <= MAX_CORE_DIM
-        ):
-            row, col = (a_t, b_t) if a_stride[1] == 0 else (b_t, a_t)
-            row_stride, col_stride = (
-                (a_stride[0], b_stride[1])
-                if a_stride[1] == 0
-                else (b_stride[0], a_stride[1])
+        if n < 32 and outer and triton.cdiv(m, block_m) <= _MUL_MAX_GRID:
+            return _launch_narrow_outer(
+                a_t, b_t, output, out_shape, a_stride, b_stride, block_m
             )
-            with torch_device_fn.device(output.device):
-                mul_narrow_broadcast_kernel[(triton.cdiv(out_shape[0], block_m),)](
-                    row,
-                    col,
-                    output,
-                    out_shape[0],
-                    N=out_shape[1],
-                    ROW_STRIDE=row_stride,
-                    COL_STRIDE=col_stride,
-                    BLOCK_M=block_m,
-                    BLOCK_N=triton.next_power_of_2(out_shape[1]),
-                    num_warps=4,
-                    num_stages=1,
-                )
-            return output
+        return _launch_tiled_broadcast(
+            a_t, b_t, output, out_shape, a_stride, b_stride, dtype
+        )
 
-        # The tiled kernel loops over tiles when the launch grid is capped.
-        def compute_grid(meta):
-            row_tiles = triton.cdiv(out_shape[0], meta["BLOCK_M"])
-            col_tiles = triton.cdiv(out_shape[1], meta["BLOCK_N"])
-            total_tiles = row_tiles * col_tiles
-            return (min(total_tiles, MAX_CORE_DIM),)
-
-        with torch_device_fn.device(output.device):
-            mul_broadcast_tiled_kernel[compute_grid](
-                a_t,
-                b_t,
-                output,
-                out_shape[0],
-                out_shape[1],
-                a_s0=a_stride[0],
-                a_s1=a_stride[1],
-                b_s0=b_stride[0],
-                b_s1=b_stride[1],
-                dtype=_dtype_name(dtype),
-            )
-        return output
-    MAX_CORE_DIM = 65535
     grid = lambda meta: (
-        min(triton.cdiv(n_elements, meta["BLOCK_SIZE"]), MAX_CORE_DIM),
+        min(triton.cdiv(n_elements, meta["BLOCK_SIZE"]), _MUL_MAX_GRID),
     )
+    kernel, launch = _mul_launch_for_output(mul_broadcast_2d_kernel, output, a_t, b_t)
     with torch_device_fn.device(output.device):
-        mul_broadcast_2d_kernel[grid](
+        kernel[grid](
             a_t,
             b_t,
             output,
@@ -991,6 +1120,7 @@ def _launch_2d_broadcast(
             out_s1=out_stride[1],
             dtype=_dtype_name(dtype),
             IS_BOOL=_is_bool_dtype(dtype),
+            **launch,
         )
     return output
 
@@ -1024,8 +1154,11 @@ def _launch_generic(a_t, b_t, output, out_shape, a_stride, b_stride, out_stride,
             device=output.device,
             dtype=torch.int64,
         )
+        kernel, launch = _mul_launch_for_output(
+            mul_generic_nd_runtime_meta_kernel, output, a_t, b_t
+        )
         with torch_device_fn.device(output.device):
-            mul_generic_nd_runtime_meta_kernel[grid](
+            kernel[grid](
                 a_t,
                 b_t,
                 output,
@@ -1034,11 +1167,13 @@ def _launch_generic(a_t, b_t, output, out_shape, a_stride, b_stride, out_stride,
                 NDIM=ndim,
                 dtype=_dtype_name(dtype),
                 IS_BOOL=_is_bool_dtype(dtype),
+                **launch,
             )
         return output
 
+    kernel, launch = _mul_launch_for_output(mul_generic_nd_kernel, output, a_t, b_t)
     with torch_device_fn.device(output.device):
-        mul_generic_nd_kernel[grid](
+        kernel[grid](
             a_t,
             b_t,
             output,
@@ -1050,6 +1185,7 @@ def _launch_generic(a_t, b_t, output, out_shape, a_stride, b_stride, out_stride,
             NDIM=ndim,
             dtype=_dtype_name(dtype),
             IS_BOOL=_is_bool_dtype(dtype),
+            **launch,
         )
     return output
 
@@ -1168,8 +1304,11 @@ def _launch_complex_generic(
             device=output.device,
             dtype=torch.int64,
         )
+        kernel, launch = _mul_launch_for_output(
+            mul_complex_generic_nd_runtime_meta_kernel, output, ar, ai, br, bi
+        )
         with torch_device_fn.device(output.device):
-            mul_complex_generic_nd_runtime_meta_kernel[grid](
+            kernel[grid](
                 ar,
                 ai,
                 br,
@@ -1180,11 +1319,15 @@ def _launch_complex_generic(
                 n_elements,
                 NDIM=ndim,
                 dtype=_dtype_name(dtype),
+                **launch,
             )
         return output
 
+    kernel, launch = _mul_launch_for_output(
+        mul_complex_generic_nd_kernel, output, ar, ai, br, bi
+    )
     with torch_device_fn.device(output.device):
-        mul_complex_generic_nd_kernel[grid](
+        kernel[grid](
             ar,
             ai,
             br,
@@ -1201,6 +1344,7 @@ def _launch_complex_generic(
             OUT_I_STRIDE=out_i_stride,
             NDIM=ndim,
             dtype=_dtype_name(dtype),
+            **launch,
         )
     return output
 

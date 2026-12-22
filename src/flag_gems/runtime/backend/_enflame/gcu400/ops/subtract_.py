@@ -175,7 +175,7 @@ def subtract(A, B, *, alpha=1):
 
 def subtract_(A, B, *, alpha=1):
     """In-place subtraction: A.subtract_(B, alpha=alpha) is equivalent to A -= B * alpha"""
-    logger.debug("GEMS_ENFLAMESUBTRACT_")
+    logger.debug("GEMS_ENFLAME_GCU400 SUBTRACT_")
     params = _fast_params(A, B, alpha, inplace=True)
     if params is not None:
         n, chunk, use_chunk = params

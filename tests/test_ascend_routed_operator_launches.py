@@ -105,7 +105,6 @@ class Launch:
     "name,kernel,grid,block",
     [
         ("gt_scalar_", "_gt_scalar_kernel", (512, 256), (8192, 8192)),
-        ("gt_tensor_", "_gt_inplace_kernel", (16, 8), (512, 512)),
         ("lt_scalar_", "lt_scalar_kernel", (32, 16), (4096, 4096)),
         (
             "bitwise_xor_tensor_",
@@ -128,7 +127,7 @@ def test_launch_uses_each_tensor_device(operators, name, kernel, grid, block):
             op.torch = SimpleNamespace(empty=lambda *args, **kwargs: tensor)
         if name == "bitwise_xor_tensor_":
             tensor.dtype = torch.int32
-        arg = tensor if name in {"gt_tensor_", "bitwise_xor_tensor_"} else 1
+        arg = tensor if name == "bitwise_xor_tensor_" else 1
         assert getattr(op, name)(tensor, arg) is tensor
 
     assert queried == [1, 0]

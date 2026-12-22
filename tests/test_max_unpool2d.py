@@ -17,23 +17,24 @@ import torch
 
 import flag_gems
 
-# ``max_unpool2d_backward`` is no longer exported by this source tree's public
-# ops, which makes the whole module uncollectable and turns the run's exit code
-# into 1. Skip the module on the enflame backend with the real cause instead of
-# failing collection for every operator of the run.
-try:
-    from flag_gems.ops.max_unpool2d import max_unpool2d_backward
-except ImportError as missing_op_error:
-    if flag_gems.vendor_name == "enflame":
-        pytest.skip(
-            "enflame GCU: flag_gems.ops.max_unpool2d does not export "
-            f"max_unpool2d_backward in this source tree ({missing_op_error}); "
-            "test and public ops are out of sync, not a GCU limitation",
-            allow_module_level=True,
-        )
-    raise
-
 from . import accuracy_utils as utils
+
+
+def _pool2d(pool, inp):
+    """Run a MaxPool2d(return_indices=True) forward for a test fixture.
+
+    Ascend's native max_pool2d_with_indices returns the indices as a packed
+    int8 tensor whose shape/encoding belongs to its own kernel (e.g.
+    (1, 1, 4, 64) for a 2x2 output over a 4x4 input), so neither the canonical
+    int64 reference nor the FlagGems unpool kernel can consume it.  Compute
+    the canonical pooled/indices pair on CPU and move both to the input device
+    and dtype, the same fixture workaround tests/test_max_pool2d.py uses.
+    """
+    if flag_gems.vendor_name == "ascend":
+        pooled, indices = pool(inp.detach().cpu().float().contiguous())
+        return pooled.to(inp.device).to(inp.dtype), indices.to(inp.device)
+    return pool(inp)
+
 
 # Shapes for max_unpool2d: (N, C, H, W) input sizes covering even/odd dims
 MAX_UNPOOL2D_SHAPES = [
@@ -82,12 +83,12 @@ def test_max_unpool2d(shape, pool_cfg, dtype):
     pool = torch.nn.MaxPool2d(
         kernel_size, stride=stride, padding=padding, return_indices=True
     )
-    ref_pooled, ref_indices = pool(ref_inp.float().contiguous())
+    ref_pooled, ref_indices = _pool2d(pool, ref_inp.float().contiguous())
     if flag_gems.vendor_name == "cambricon" and utils.TO_CPU:
         pooled = ref_pooled.to(dtype=dtype, device=flag_gems.device)
         indices = ref_indices.to(device=flag_gems.device)
     else:
-        pooled, indices = pool(inp.contiguous())
+        pooled, indices = _pool2d(pool, inp.contiguous())
 
     # Get output_size for unpooling
     output_size = [inp.shape[2], inp.shape[3]]
@@ -114,17 +115,24 @@ def test_max_unpool2d_non_contiguous(dtype):
     pool = torch.nn.MaxPool2d(2, stride=2, return_indices=True)
     output_size = [8, 8]
     ref_inp_noncontig = utils.to_reference(inp_noncontig)
-    ref_pooled, ref_indices = pool(ref_inp_noncontig)
+    ref_pooled, ref_indices = _pool2d(pool, ref_inp_noncontig)
     if flag_gems.vendor_name == "cambricon" and utils.TO_CPU:
         pooled_noncontig = ref_pooled.to(dtype=dtype, device=flag_gems.device)
         indices_noncontig = ref_indices.to(device=flag_gems.device)
     else:
-        pooled_noncontig, indices_noncontig = pool(inp_noncontig)
+        pooled_noncontig, indices_noncontig = _pool2d(pool, inp_noncontig)
         ref_pooled = utils.to_reference(pooled_noncontig)
         ref_indices = utils.to_reference(indices_noncontig)
-    ref_out = torch.ops.aten.max_unpool2d(
-        ref_pooled, ref_indices.to(torch.int64), output_size
-    )
+    if flag_gems.vendor_name == "ascend":
+        # Ascend aclnnMaxUnpool2d rejects bfloat16; run the native reference on
+        # CPU (same values, canonical indices).
+        ref_out = torch.ops.aten.max_unpool2d(
+            ref_pooled.cpu(), ref_indices.cpu().to(torch.int64), output_size
+        )
+    else:
+        ref_out = torch.ops.aten.max_unpool2d(
+            ref_pooled, ref_indices.to(torch.int64), output_size
+        )
 
     res_out = flag_gems.max_unpool2d(
         pooled_noncontig, indices_noncontig.to(torch.int64), output_size
@@ -149,7 +157,7 @@ def _pool_indices(shape, pool_cfg, dtype):
     pool = torch.nn.MaxPool2d(
         kernel_size, stride=stride, padding=padding, return_indices=True
     )
-    pooled, indices = pool(inp.contiguous())
+    pooled, indices = _pool2d(pool, inp.contiguous())
     output_size = [inp.shape[-2], inp.shape[-1]]
     return inp, pooled, indices, output_size
 
@@ -202,7 +210,7 @@ def test_max_unpool2d_backward_public_entry(dtype):
         device=flag_gems.device,
     )
 
-    res_grad = max_unpool2d_backward(out_grad, pooled, indices, output_size)
+    res_grad = flag_gems.max_unpool2d_backward(out_grad, pooled, indices, output_size)
 
     ref_pooled = utils.to_reference(pooled, True).detach().requires_grad_(True)
     ref_out = torch.ops.aten.max_unpool2d(
@@ -223,7 +231,7 @@ def test_max_unpool2d_backward_unbatched(dtype):
     """The 3D (C, H, W) form must keep the same gradient contract."""
     inp = torch.randn(4, 6, 10, dtype=dtype, device=flag_gems.device)
     pool = torch.nn.MaxPool2d(2, stride=2, return_indices=True)
-    pooled, indices = pool(inp)
+    pooled, indices = _pool2d(pool, inp)
     indices = indices.to(torch.int64).contiguous()
     output_size = [6, 10]
     assert pooled.dim() == 3 and indices.dim() == 3
@@ -287,7 +295,7 @@ def test_max_unpool2d_backward_conflicting_indices(dtype):
     pool = torch.nn.MaxPool2d(
         kernel_size, stride=stride, padding=padding, return_indices=True
     )
-    pooled, indices = pool(inp.contiguous())
+    pooled, indices = _pool2d(pool, inp.contiguous())
     indices = indices.to(torch.int64)
     # Force every window of the plane to the same source position.
     indices_flat = indices.reshape(indices.shape[0], indices.shape[1], -1)
@@ -318,7 +326,9 @@ def test_max_unpool2d_backward_dispatch(monkeypatch):
     assert "MaxUnpool2dFunction" in type(out.grad_fn).__name__
     grad_output = torch.randn_like(out)
     (grad,) = torch.autograd.grad(out, pooled, grad_output)
-    expected = max_unpool2d_backward(grad_output, pooled.detach(), indices, [6, 10])
+    expected = flag_gems.max_unpool2d_backward(
+        grad_output, pooled.detach(), indices, [6, 10]
+    )
     torch.testing.assert_close(grad, expected, rtol=0, atol=0)
 
 

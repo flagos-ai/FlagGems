@@ -1,11 +1,13 @@
 import logging
+import math
 
+import numpy as np
 import torch
 import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
-from flag_gems.utils import libentry
+from flag_gems.utils import libentry, tl_extra_shim
 
 # x ** p is decomposed as exp(p * log(x)). The enflame extern libdevice
 # exp2/log2 (tl_extra_shim) lower to slow call sequences: the core
@@ -46,6 +48,45 @@ PARTIAL_TILE_ELEMS = 32768
 # widened past this bound (randn.py / heaviside_.py WIDE-arm precedent).
 INT32_SAFE_MAX = (1 << 31) - (1 << 16)
 
+_P_KIND_GENERAL = 0
+_P_KIND_HALF = 1
+_P_KIND_THREE_HALVES = 2
+_P_KIND_THREE = 3
+_P_KIND_NEG_HALF = 4
+_P_KIND_NEG_ONE = 5
+
+_FP32_MAX = 3.4028234663852886e38
+
+
+def _classify_p(p):
+    """Return the exact algebraic form of ``p``, or ``_P_KIND_GENERAL``."""
+    if p == 0.5:
+        return _P_KIND_HALF
+    if p == 1.5:
+        return _P_KIND_THREE_HALVES
+    if p == 3.0:
+        return _P_KIND_THREE
+    if p == -0.5:
+        return _P_KIND_NEG_HALF
+    if p == -1.0:
+        return _P_KIND_NEG_ONE
+    return _P_KIND_GENERAL
+
+
+def _inv_p_parts(p):
+    """Split ``1 / p`` into (fp32 hi, fp32 lo) so the kernel can refine it.
+
+    Triton types a Python-float kernel argument as fp32, and the final
+    ``total ** (1 / p)`` amplifies the exponent's rounding by ``ln(total)``.
+    """
+    if p == 0:
+        return 0.0, 0.0
+    inv_p = 1.0 / p
+    if not math.isfinite(inv_p) or abs(inv_p) > _FP32_MAX:
+        return float(inv_p), 0.0
+    hi = float(np.float32(inv_p))
+    return hi, float(np.float32(inv_p - hi))
+
 
 @triton.jit
 def _load_abs_diff(X, Y, idx, mask):
@@ -64,8 +105,93 @@ def _load_abs_diff_exact(X, Y, idx):
 
 
 @triton.jit
-def _pow_1_over_p(total, p):
-    return tl.exp(tl.log(total) / p)
+def _pow_1_over_p(total, inv_hi, inv_lo, P_KIND: tl.constexpr):
+    if P_KIND == 1:
+        out = total * total
+    elif P_KIND == 4:
+        r = 1.0 / total
+        out = r * r
+    elif P_KIND == 5:
+        out = 1.0 / total
+    elif total.dtype == tl.float64:
+        inv = inv_hi.to(tl.float64) + inv_lo.to(tl.float64)
+        out = tl_extra_shim.pow(total, inv)
+    else:
+        # Double-float exponent keeps total**inv accurate for large ln(total).
+        bits = total.to(tl.int32, bitcast=True)
+        e = ((bits >> 23) & 0xFF) - 127
+        ef = e.to(tl.float32)
+        mant = ((bits & 0x007FFFFF) | 0x3F800000).to(tl.float32, bitcast=True)
+        LN2 = 0.6931471805599453
+        LOG2E = 1.4426950408889634
+        LN2_HI = 0.693145751953125
+        LN2_LO = 1.428606765330187e-6
+        SPLIT = 4097.0
+        lnm = tl_extra_shim.log(mant)
+
+        s0 = lnm + ef * LN2
+        v0 = s0 - lnm
+        logt_hi = s0
+        logt_lo = (lnm - (s0 - v0)) + (ef * LN2 - v0)
+
+        p1 = inv_hi * logt_hi
+        ah_t = SPLIT * inv_hi
+        ah = ah_t - (ah_t - inv_hi)
+        al = inv_hi - ah
+        bh_t = SPLIT * logt_hi
+        bh = bh_t - (bh_t - logt_hi)
+        bl = logt_hi - bh
+        l1 = ((ah * bh - p1) + ah * bl + al * bh) + al * bl
+
+        p2 = inv_hi * logt_lo
+        bh_t2 = SPLIT * logt_lo
+        bh2 = bh_t2 - (bh_t2 - logt_lo)
+        bl2 = logt_lo - bh2
+        l2 = ((ah * bh2 - p2) + ah * bl2 + al * bh2) + al * bl2
+
+        p3 = inv_lo * logt_hi
+        ah_t3 = SPLIT * inv_lo
+        ah3 = ah_t3 - (ah_t3 - inv_lo)
+        al3 = inv_lo - ah3
+        l3 = ((ah3 * bh - p3) + ah3 * bl + al3 * bh) + al3 * bl
+
+        s1 = p1 + p2
+        v1 = s1 - p1
+        se = (p1 - (s1 - v1)) + (p2 - v1)
+        acc = l1 + l2 + p3 + l3 + se + inv_lo * logt_lo
+        ehi_pre = s1 + acc
+        ve = ehi_pre - s1
+        elo = (s1 - (ehi_pre - ve)) + (acc - ve)
+
+        kf = tl.floor(ehi_pre * LOG2E + 0.5)
+        r = (ehi_pre - kf * LN2_HI) - kf * LN2_LO
+        poly = 1.0 + r * (
+            1.0
+            + r
+            * (
+                0.5
+                + r
+                * (
+                    0.16666667
+                    + r * (0.041666668 + r * (0.008333334 + r * 0.0013888889))
+                )
+            )
+        )
+        exp_scale = ((kf.to(tl.int32) + 127) << 23).to(tl.float32, bitcast=True)
+        exp_val = poly * exp_scale
+        exp_val = tl.where(kf > 127.0, float("inf"), exp_val)
+        exp_val = tl.where(kf < -126.0, 0.0, exp_val)
+        res = exp_val * (1.0 + elo)
+
+        zero_res = tl.where(inv_hi > 0.0, 0.0, float("inf"))
+        res = tl.where(total > 0.0, res, zero_res)
+        res = tl.where(
+            total < float("inf"),
+            res,
+            tl.where(total == float("inf"), float("inf"), total),
+        )
+        out = res
+    return out
 
 
 # Single-launch path for small inputs: one program loops over the whole
@@ -114,7 +240,17 @@ def dist_p0_kernel(X, Y, Out, N, BLOCK_SIZE: tl.constexpr):
 
 @libentry()
 @triton.jit
-def dist_general_kernel(X, Y, Out, N, p, BLOCK_SIZE: tl.constexpr):
+def dist_general_kernel(
+    X,
+    Y,
+    Out,
+    N,
+    p,
+    inv_hi,
+    inv_lo,
+    P_KIND: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
     acc_dtype = tl.float64 if X.type.element_ty == tl.float64 else tl.float32
     p = p.to(acc_dtype)
     offsets = tl.arange(0, BLOCK_SIZE)
@@ -123,8 +259,25 @@ def dist_general_kernel(X, Y, Out, N, p, BLOCK_SIZE: tl.constexpr):
         idx = start + offsets
         mask = idx < N
         diff = _load_abs_diff(X, Y, idx, mask)
-        acc += tl.where(mask, tl.exp(p * tl.log(diff)), 0.0)
-    tl.store(Out, _pow_1_over_p(tl.sum(acc), p))
+        if P_KIND == 3:
+            term = diff * diff * diff
+        elif P_KIND == 5:
+            term = 1.0 / diff
+        elif P_KIND == 0:
+            term = tl.exp(p * tl.log(diff))
+        else:
+            is_subnormal = diff < 1.1754943508222875e-38
+            scale = tl.where(is_subnormal, 16777216.0, 1.0).to(diff.dtype)
+            inv_sqrt_scale = tl.where(is_subnormal, 0.000244140625, 1.0).to(diff.dtype)
+            sq = tl.sqrt(diff * scale) * inv_sqrt_scale
+            if P_KIND == 1:
+                term = sq
+            elif P_KIND == 2:
+                term = diff * sq
+            else:
+                term = 1.0 / sq
+        acc += tl.where(mask, term, 0.0)
+    tl.store(Out, _pow_1_over_p(tl.sum(acc), inv_hi, inv_lo, P_KIND))
 
 
 @libentry()
@@ -250,7 +403,15 @@ def dist_p0_partial_kernel(
 @libentry()
 @triton.jit(do_not_specialize=["N"])
 def dist_general_partial_kernel(
-    X, Y, Mid, N, p, BLOCK: tl.constexpr, EXACT: tl.constexpr, WIDE: tl.constexpr
+    X,
+    Y,
+    Mid,
+    N,
+    p,
+    BLOCK: tl.constexpr,
+    EXACT: tl.constexpr,
+    WIDE: tl.constexpr,
+    P_KIND: tl.constexpr,
 ):
     acc_dtype = tl.float64 if X.type.element_ty == tl.float64 else tl.float32
     p = p.to(acc_dtype)
@@ -267,13 +428,32 @@ def dist_general_partial_kernel(
             idx = tile.to(tl.int64) * BLOCK + offsets
         else:
             idx = tile * BLOCK + offsets
+        mask = idx < N
         if EXACT:
             diff = _load_abs_diff_exact(X, Y, idx)
-            acc += tl.sum(tl.exp(p * tl.log(diff)))
         else:
-            mask = idx < N
             diff = _load_abs_diff(X, Y, idx, mask)
-            acc += tl.sum(tl.where(mask, tl.exp(p * tl.log(diff)), 0.0))
+        if P_KIND == 3:
+            term = diff * diff * diff
+        elif P_KIND == 5:
+            term = 1.0 / diff
+        elif P_KIND == 0:
+            term = tl.exp(p * tl.log(diff))
+        else:
+            is_subnormal = diff < 1.1754943508222875e-38
+            scale = tl.where(is_subnormal, 16777216.0, 1.0).to(diff.dtype)
+            inv_sqrt_scale = tl.where(is_subnormal, 0.000244140625, 1.0).to(diff.dtype)
+            sq = tl.sqrt(diff * scale) * inv_sqrt_scale
+            if P_KIND == 1:
+                term = sq
+            elif P_KIND == 2:
+                term = diff * sq
+            else:
+                term = 1.0 / sq
+        if EXACT:
+            acc += tl.sum(term)
+        else:
+            acc += tl.sum(tl.where(mask, term, 0.0))
     tl.store(Mid + pid, acc)
 
 
@@ -364,16 +544,17 @@ def dist_sum_kernel_2(Mid, Out, MID_SIZE, BLOCK_SIZE: tl.constexpr):
 
 @libentry()
 @triton.jit
-def dist_general_kernel_2(Mid, Out, p, MID_SIZE, BLOCK_SIZE: tl.constexpr):
+def dist_general_kernel_2(
+    Mid, Out, inv_hi, inv_lo, MID_SIZE, P_KIND: tl.constexpr, BLOCK_SIZE: tl.constexpr
+):
     acc_dtype = tl.float64 if Mid.type.element_ty == tl.float64 else tl.float32
-    p = p.to(acc_dtype)
     offsets = tl.arange(0, BLOCK_SIZE)
     acc = tl.zeros((BLOCK_SIZE,), dtype=acc_dtype)
     for start in range(0, MID_SIZE, BLOCK_SIZE):
         idx = start + offsets
         mask = idx < MID_SIZE
         acc += tl.where(mask, tl.load(Mid + idx, mask=mask, other=0.0), 0.0)
-    tl.store(Out, _pow_1_over_p(tl.sum(acc), p))
+    tl.store(Out, _pow_1_over_p(tl.sum(acc), inv_hi, inv_lo, P_KIND))
 
 
 @libentry()
@@ -421,7 +602,7 @@ def _choose_partial_config(n, itemsize):
     return block, 2
 
 
-def _launch_two_stage(input, other, out, p, n):
+def _launch_two_stage(input, other, out, p, n, p_kind, inv_hi, inv_lo):
     mid_dtype = torch.float64 if input.dtype == torch.float64 else torch.float32
     itemsize = input.element_size()
     block, num_warps = _choose_partial_config(n, itemsize)
@@ -514,10 +695,19 @@ def _launch_two_stage(input, other, out, p, n):
                         BLOCK=block,
                         EXACT=exact,
                         WIDE=wide,
+                        P_KIND=p_kind,
                         num_warps=num_warps,
                         num_stages=1,
                     )
-                    dist_general_kernel_2[(1,)](mid, out, p, grid, BLOCK_SIZE=block2)
+                    dist_general_kernel_2[(1,)](
+                        mid,
+                        out,
+                        inv_hi,
+                        inv_lo,
+                        grid,
+                        P_KIND=p_kind,
+                        BLOCK_SIZE=block2,
+                    )
                 return
             except Exception as exc:
                 if attempt == 2:
@@ -530,7 +720,7 @@ def _launch_two_stage(input, other, out, p, n):
 
 
 def dist(input, other, p=2):
-    logger.debug("GEMS_ENFLAME DIST")
+    logger.debug("GEMS_ENFLAME_GCU400 DIST")
     if input.shape != other.shape:
         input, other = torch.broadcast_tensors(input, other)
     if not input.is_contiguous():
@@ -552,6 +742,8 @@ def dist(input, other, p=2):
 
     out = torch.empty([], dtype=input.dtype, device=input.device)
     p = float(p)
+    p_kind = _classify_p(p)
+    inv_hi, inv_lo = _inv_p_parts(p)
 
     with torch_device_fn.device(input.device):
         if n <= SINGLE_KERNEL_THRESHOLD:
@@ -567,8 +759,18 @@ def dist(input, other, p=2):
             elif p == float("-inf"):
                 dist_min_kernel[(1,)](input, other, out, n, BLOCK_SIZE=block)
             else:
-                dist_general_kernel[(1,)](input, other, out, n, p, BLOCK_SIZE=block)
+                dist_general_kernel[(1,)](
+                    input,
+                    other,
+                    out,
+                    n,
+                    p,
+                    inv_hi,
+                    inv_lo,
+                    P_KIND=p_kind,
+                    BLOCK_SIZE=block,
+                )
             return out
 
-    _launch_two_stage(input, other, out, p, n)
+    _launch_two_stage(input, other, out, p, n, p_kind, inv_hi, inv_lo)
     return out
