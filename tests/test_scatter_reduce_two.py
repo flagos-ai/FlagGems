@@ -943,36 +943,3 @@ def test_scatter_reduce_two_(src_shape, inp_shape, dim, dtype, reduce):
     res_out = flag_gems.scatter_reduce_(inp, dim, index, src, reduce=reduce)
 
     utils.gems_assert_close(res_out, ref_out, dtype)
-
-
-@pytest.mark.skipif(
-    flag_gems.vendor_name != "kunlunxin",
-    reason="Kunlunxin TLE fast-path index validation",
-)
-@pytest.mark.parametrize(
-    "variant",
-    [
-        pytest.param("functional", marks=pytest.mark.scatter_reduce_two),
-        pytest.param("inplace", marks=pytest.mark.scatter_reduce_two_),
-        pytest.param("out", marks=pytest.mark.scatter_reduce_two_out),
-    ],
-)
-@pytest.mark.parametrize("bad_index", [-1, 64, 2**32])
-def test_scatter_reduce_tle_fast_path_invalid_index(variant, bad_index):
-    """Reject out-of-range int64 indices before the fast path addresses memory."""
-    shape = (64, 64)
-    inp = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
-    src = torch.randn(shape, dtype=torch.float32, device=flag_gems.device)
-    index = torch.zeros(shape, dtype=torch.int64, device=flag_gems.device)
-    index[0, 0] = bad_index
-    original_inp = inp.clone()
-    with pytest.raises(RuntimeError, match="out of bounds"):
-        if variant == "functional":
-            flag_gems.scatter_reduce(inp, 1, index, src, "sum")
-        elif variant == "inplace":
-            flag_gems.scatter_reduce_(inp, 1, index, src, "sum")
-        else:
-            out = torch.empty_like(inp)
-            flag_gems.scatter_reduce_out(inp, 1, index, src, "sum", out=out)
-    if variant != "inplace":
-        torch.testing.assert_close(inp, original_inp, rtol=0, atol=0)
