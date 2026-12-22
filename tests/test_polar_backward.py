@@ -247,11 +247,11 @@ def check_case(op, dtype, shape, strided, variant, dispatch=False, record=False)
     expected = reference_output(op, case, refs)
     expected_forward = expected
     if differentiable:
-        grad = torch.randn(
+        grad = utils.randn(
             (*expected.shape, 2), dtype=expected.dtype, device=flag_gems.device
         )[..., 1]
         if variant == 1:
-            grad = torch.randn(
+            grad = utils.randn(
                 (), dtype=expected.dtype, device=flag_gems.device
             ).expand(expected.shape)
         if case.grad_nan and grad.numel():

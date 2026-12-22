@@ -129,7 +129,7 @@ def test_fft_c2r_backward_matches_irfft_autograd(norm):
     N = 16
     grad = torch.randn(4, N, dtype=torch.float32, device=DEVICE)
     n_onesided = N // 2 + 1
-    x = torch.randn(
+    x = utils.randn(
         4, n_onesided, dtype=torch.complex64, device=DEVICE, requires_grad=True
     )
     y = torch.fft.irfft(x, n=N, dim=-1, norm=NORM_STR[norm])
@@ -181,7 +181,7 @@ def test_fft_c2r_backward_empty():
 
 @pytest.mark.fft_c2r_backward
 def test_fft_c2r_backward_rejects_complex_input():
-    grad = torch.randn(2, 4, dtype=torch.complex64, device=DEVICE)
+    grad = utils.randn(2, 4, dtype=torch.complex64, device=DEVICE)
     with pytest.raises(RuntimeError, match="real"):
         flag_gems.fft_c2r_backward(grad, -1, 0)
 
