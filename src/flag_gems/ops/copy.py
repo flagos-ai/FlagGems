@@ -69,18 +69,18 @@ def _flat_copy_kernel(
     dst_ptr,
     n_elements,
     BLOCK_SIZE: tl.constexpr,
-    NEED_MASK: tl.constexpr,
 ):
     """Bounded-tile flat copy for contiguous same-dtype tensors.
 
     ``_copy_kernel`` tiles by shape with a fixed 512-element tile, which leaves
     only 8 B (fp16) or 4 B (bool/int8) per thread and loses bandwidth; a flat
-    tile keeps the accesses contiguous and 128-bit wide. ``NEED_MASK`` splits
-    the exact-multiple case (masked accesses are slower) from the tail.
+    tile keeps the accesses contiguous and 128-bit wide.
 
     The grid is capped at the backend's grid.x limit, so a program walks a
     contiguous chunk of the tensor (chunk partitioning keeps DRAM locality; a
-    pid-interleaved stride costs ~25x on a 4 GB copy).
+    pid-interleaved stride costs ~25x on a 4 GB copy). When the grid is capped,
+    ``chunk`` is not necessarily a multiple of ``BLOCK_SIZE``, so the final
+    tile of a chunk (and of the tensor) must always be masked against ``end``.
     """
     pid = tl.program_id(0)
     num_prog = tl.num_programs(0)
@@ -89,13 +89,8 @@ def _flat_copy_kernel(
     end = tl.minimum(start + chunk, n_elements)
     for block_start in tl.range(start, end, BLOCK_SIZE):
         offsets = block_start + tl.arange(0, BLOCK_SIZE)
-        if NEED_MASK:
-            mask = offsets < n_elements
-            tl.store(
-                dst_ptr + offsets, tl.load(src_ptr + offsets, mask=mask), mask=mask
-            )
-        else:
-            tl.store(dst_ptr + offsets, tl.load(src_ptr + offsets))
+        mask = offsets < end
+        tl.store(dst_ptr + offsets, tl.load(src_ptr + offsets, mask=mask), mask=mask)
 
 
 def _int32_viewable(tensor: torch.Tensor) -> bool:
@@ -143,20 +138,19 @@ def _flat_copy(
         out = out.view(torch.int32)
 
     n_tiles = (n_elements + _FLAT_COPY_BLOCK - 1) // _FLAT_COPY_BLOCK
-    # grid.x is capped at 65535 by several backends (including Enflame GCU);
-    # the kernel grid-strides from there.
+    # grid.x is capped by several backends (65535 on Enflame GCU); the kernel
+    # grid-strides from there.
     grid = (min(n_tiles, _MAX_GRID_X),)
-    need_mask = n_elements % _FLAT_COPY_BLOCK != 0
     device_index = view.device.index
     if (
         _current_device is None
         or device_index is None
         or _current_device() == device_index
     ):
-        _flat_copy_kernel[grid](view, out, n_elements, _FLAT_COPY_BLOCK, need_mask)
+        _flat_copy_kernel[grid](view, out, n_elements, _FLAT_COPY_BLOCK)
     else:
         with torch_device_fn.device(device_index):
-            _flat_copy_kernel[grid](view, out, n_elements, _FLAT_COPY_BLOCK, need_mask)
+            _flat_copy_kernel[grid](view, out, n_elements, _FLAT_COPY_BLOCK)
 
 
 def _can_use_triton(dst: torch.Tensor, src: torch.Tensor) -> bool:
