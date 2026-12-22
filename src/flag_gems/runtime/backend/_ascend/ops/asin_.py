@@ -94,7 +94,7 @@ def asin_(x):
     grid_programs = max(1, min(n_tiles, n_vec))
     grid = (grid_programs,)
 
-    x_flat = x.view(-1)
+    x_flat = x.contiguous().view(-1)
     # For large fp32 tensors the streaming body dominates and dropping the
     # per-iteration boundary mask (unmasked interior + masked tail) measurably
     # improves throughput. For 16-bit dtypes the masked single-loop kernel with
@@ -104,4 +104,6 @@ def asin_(x):
         _asin_kernel_split[grid](x_flat, numel, numel_full, BLOCK=BLOCK)
     else:
         _asin_kernel[grid](x_flat, numel, BLOCK=BLOCK)
+    if not x.is_contiguous():
+        x.copy_(x_flat.view_as(x))
     return x

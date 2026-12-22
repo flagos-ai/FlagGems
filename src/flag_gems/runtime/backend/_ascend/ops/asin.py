@@ -88,6 +88,10 @@ def _num_vectorcore():
 
 def asin(x):
     logger.debug("GEMS_ASCEND ASIN")
+    if torch.is_grad_enabled() and x.requires_grad:
+        from flag_gems.ops.asin import AsinFunction
+
+        return AsinFunction.apply(x)
     # aten promotes integer inputs to float32; storing back into the input
     # dtype would truncate the result and lose the out-of-domain NaNs.
     out_dtype = x.dtype if x.is_floating_point() else torch.float32
