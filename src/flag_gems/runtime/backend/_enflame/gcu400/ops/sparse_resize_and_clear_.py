@@ -32,9 +32,6 @@ _WITH_DIMS_OP = torch.ops.aten._sparse_coo_tensor_with_dims._op
 _SPARSE_RESIZE_METHOD = torch.Tensor.sparse_resize_
 _SPARSE_COO = torch.sparse_coo
 _IS_GRAD_ENABLED = torch.is_grad_enabled
-_LOGGER_DEBUG = logger.debug
-_LOGGER_IS_ENABLED_FOR = logger.isEnabledFor
-_DEBUG_LEVEL = logging.DEBUG
 
 _EMPTY_COO_TEMPLATES = {}
 _TEMPLATE_CACHE_LIMIT = 64
@@ -58,8 +55,7 @@ def sparse_resize_and_clear_(
     self: torch.Tensor, size, sparse_dim: int, dense_dim: int
 ) -> torch.Tensor:
     """Drop all stored entries of a sparse COO tensor and resize it in place."""
-    if _LOGGER_IS_ENABLED_FOR(_DEBUG_LEVEL):
-        _LOGGER_DEBUG("GEMS_ENFLAME_GCU400 SPARSE_RESIZE_AND_CLEAR_")
+    logger.debug("GEMS_ENFLAME_GCU400 SPARSE_RESIZE_AND_CLEAR_")
     if not self.is_sparse:
         raise NotImplementedError(
             "sparse_resize_and_clear_ supports sparse COO tensors only"
