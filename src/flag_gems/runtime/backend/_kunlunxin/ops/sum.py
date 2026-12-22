@@ -1066,15 +1066,22 @@ def _reduce_bool(inp, dim=None, keepdim=False, *, product=False):
         return torch.full(shape, product, dtype=torch.bool, device=inp.device)
     if inp.dtype is not torch.bool:
         inp = contiguous_cast(inp, torch.bool)
-    if product:
-        from .all import all as reduce_all
-        from .all import all_dims as reduce_dims
-    else:
-        from .any import any as reduce_all
-        from .any import any_dims as reduce_dims
+    from .any import any as reduce_any
+    from .any import any_dims
+
     if len(dims) == inp.ndim:
-        return reduce_all(inp).reshape(shape)
-    return reduce_dims(inp, dim=dims, keepdim=keepdim)
+        if product:
+            from .all import all as reduce_all
+
+            return reduce_all(inp).reshape(shape)
+        return reduce_any(inp).reshape(shape)
+    if product:
+        from flag_gems.ops.logical_not import logical_not
+
+        # Use the existing OR reduction. The vendor's row-AND path does not
+        # preserve mixed truth values on short bool rows.
+        return logical_not(any_dims(logical_not(inp), dim=dims, keepdim=keepdim))
+    return any_dims(inp, dim=dims, keepdim=keepdim)
 
 
 def sum(inp, *, dtype=None):
