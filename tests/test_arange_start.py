@@ -188,3 +188,43 @@ def test_arange_start_const_runs_bitwise(dtype, size):
             )
             assert ties.numel() > 0
             utils.gems_assert_equal(res_bits[ties], ref_bits[ties])
+
+
+# `arange(0, n, 1)` on the kunlunxin float path routes through
+# `arange_func_index` below the constant-run thresholds (and below the tle.raw
+# fast path at 2**20 for float32). Its block size changes at 1024 / 8192 /
+# 65536 elements and each tier has a masked tail variant. The sizes below
+# cover every tier, unmasked (4096, 65536, 2**17) and masked with a trailing
+# block (4097, 65535, 2**17 + 1), for float32 / float16 / bfloat16. The
+# reference is the exact integer range cast once to the dtype, matching the
+# kernel's single rounding step (the CPU half-precision `torch.arange` rounding
+# artifact noted above does not apply).
+_INDEX_PATH_SIZES = (4096, 4097, 65535, 65536, 1 << 17, (1 << 17) + 1)
+_INDEX_PATH_CASES = tuple(
+    pytest.param(dtype, size, id=f"{name}-{size}")
+    for name, dtype in (
+        ("fp32", torch.float32),
+        ("fp16", torch.float16),
+        ("bf16", torch.bfloat16),
+    )
+    for size in _INDEX_PATH_SIZES
+)
+
+
+@pytest.mark.arange_start
+@pytest.mark.arange_start_step
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="index-path size tiers are specific to the kunlunxin arange kernel",
+)
+@pytest.mark.parametrize("dtype,size", _INDEX_PATH_CASES)
+def test_arange_start_index_path_bitwise(dtype, size):
+    if dtype is torch.bfloat16 and not utils.bf16_is_supported:
+        pytest.skip("bfloat16 is not supported on this backend")
+
+    res_out = flag_gems.arange_start(0, size, 1, dtype=dtype, device=flag_gems.device)
+    assert res_out.dtype == dtype
+    assert res_out.shape == (size,)
+
+    ref_out = torch.arange(0, size, 1, dtype=torch.float64, device="cpu").to(dtype)
+    utils.gems_assert_equal(res_out, ref_out)
