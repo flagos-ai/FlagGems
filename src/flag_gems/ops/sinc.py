@@ -165,14 +165,14 @@ def _second(g, x, h, D: tl.constexpr):
     up = mul_rn(tl.where(den == 0, 0.0, h.to(T)), g.to(T)).to(D).to(T)
     dn = div_rn(up, den).to(D).to(T)
     dd = mul_rn(-up, div_rn(div_rn(num, den).to(D).to(T), den).to(D).to(T)).to(D).to(T)
-    dpx = (
-        sub_rn(
-            mul_rn(dn, c).to(D).to(T), mul_rn(mul_rn(dn, px).to(D).to(T), s).to(D).to(T)
-        )
-        .to(D)
-        .to(T)
-    )
-    dpx = sub_rn(dpx, mul_rn(dn, c).to(D).to(T)).to(D).to(T)
+    dc = mul_rn(dn, c).to(D).to(T)
+    ds = mul_rn(mul_rn(dn, px).to(D).to(T), s).to(D).to(T)
+    if _ASCEND:
+        # CANN accumulates the opposite cosine terms first. Subtracting
+        # ds before cancellation loses the entire term near the origin.
+        dpx = sub_rn(sub_rn(dc, dc).to(D).to(T), ds).to(D).to(T)
+    else:
+        dpx = sub_rn(sub_rn(dc, ds).to(D).to(T), dc).to(D).to(T)
     dx = mul_rn(mul_rn(dd, pi).to(D).to(T), a).to(D).to(T)
     return (dx + dx).to(D).to(T) + mul_rn(dpx, pi).to(D).to(T)
 
