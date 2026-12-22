@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import builtins
 import logging
 import math
 from functools import reduce
@@ -675,13 +676,13 @@ def _mean_bwd_contiguous_run(dims):
     return [start, stop]
 
 
-def _mean_bwd_plan(shape, grad_numel, dim, *, even_inner_only=False):
+def _mean_bwd_plan(shape, grad_numel, dim, *, even_inner_only=False, src_strides=None):
     """Build the launch plan for one backward signature.
 
     The plan depends only on the input shape and the reduced dimensions: the
-    input dtype is carried by the output pointer and the upstream gradient is
-    always contiguous when a plan is built.  Host-side work is therefore done
-    once per signature, so launch-bound shapes do not pay Python setup cost.
+    input dtype is carried by the output pointer. Optional source strides
+    describe a noncontiguous gradient in input dimension order. Host-side work
+    is done once per signature, including those strides.
     """
     shape = tuple(shape)
     ndim = len(shape)
@@ -690,6 +691,10 @@ def _mean_bwd_plan(shape, grad_numel, dim, *, even_inner_only=False):
     n_reduced = _mean_bwd_prod([shape[d] for d in dims])
     inv_n = 1.0 / n_reduced
     i64 = numel >= _MEAN_BWD_I64_LIMIT
+    if src_strides is not None:
+        i64 |= builtins.sum((size - 1) * s for size, s in zip(shape, src_strides)) >= (
+            _MEAN_BWD_I64_LIMIT
+        )
 
     # All dims reduced (or nothing to reduce): a single scalar source.
     if len(dims) == ndim and grad_numel == 1:
@@ -701,7 +706,7 @@ def _mean_bwd_plan(shape, grad_numel, dim, *, even_inner_only=False):
             8,
         )
 
-    run = _mean_bwd_contiguous_run(dims) if dims else None
+    run = _mean_bwd_contiguous_run(dims) if dims and src_strides is None else None
     if run is not None:
         rows = _mean_bwd_prod(shape[: run[0]])
         inner = _mean_bwd_prod(shape[run[1] :])
@@ -741,12 +746,14 @@ def _mean_bwd_plan(shape, grad_numel, dim, *, even_inner_only=False):
 
     # Generic broadcast: the source strides come from the input shape, so this
     # plan is one kernel over the flat output and is also cached by signature.
-    src_stride = [0] * ndim
-    acc = 1
-    for d in range(ndim - 1, -1, -1):
-        if d not in dims:
-            src_stride[d] = acc
-            acc *= shape[d]
+    src_stride = src_strides
+    if src_stride is None:
+        src_stride = [0] * ndim
+        acc = 1
+        for d in range(ndim - 1, -1, -1):
+            if d not in dims:
+                src_stride[d] = acc
+                acc *= shape[d]
     block = _mean_bwd_flat_block(numel)
     return (
         _mean_backward_bcast_kernel,
@@ -764,8 +771,22 @@ def _mean_backward(grad_output, input_shape, input_dtype, dim):
     so an arbitrary layout of the forward input is supported.
     """
     grad = grad_output
+    src_strides = None
     if not grad.is_contiguous():
-        grad = grad.contiguous()
+        if runtime.device.vendor_name == "kunlunxin" and grad.layout == torch.strided:
+            # Read the actual gradient view in the flat kernel. In particular,
+            # do not route a permuted upstream gradient through the tiled copy
+            # and broadcast path.
+            strides = grad.stride()
+            if grad.ndim != len(input_shape):
+                kept_strides = iter(strides)
+                strides = tuple(
+                    0 if d in dim else next(kept_strides)
+                    for d in range(len(input_shape))
+                )
+            src_strides = tuple(0 if d in dim else s for d, s in enumerate(strides))
+        else:
+            grad = grad.contiguous()
     grad_input = torch.empty(input_shape, dtype=input_dtype, device=grad.device)
     numel = _mean_bwd_prod(tuple(input_shape))
     if numel == 0:
@@ -773,7 +794,14 @@ def _mean_backward(grad_output, input_shape, input_dtype, dim):
         # so there is no value to write and no NaN/inf can be observed.
         return grad_input
 
-    key = (tuple(input_shape), input_dtype, grad.shape, grad.dtype, tuple(dim))
+    key = (
+        tuple(input_shape),
+        input_dtype,
+        grad.shape,
+        grad.dtype,
+        tuple(dim),
+        src_strides,
+    )
     plan = _MEAN_BWD_PLANS.get(key)
     if plan is None:
         plan = _mean_bwd_plan(
@@ -781,6 +809,7 @@ def _mean_backward(grad_output, input_shape, input_dtype, dim):
             grad.numel(),
             dim,
             even_inner_only=runtime.device.vendor_name == "kunlunxin",
+            src_strides=src_strides,
         )
         _MEAN_BWD_PLANS[key] = plan
     kernel, grid, args, num_warps = plan
