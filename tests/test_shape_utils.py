@@ -113,16 +113,13 @@ def test_heuristics_for_num_warps():
         assert shape_utils.heuristics_for_num_warps(1024) == 1
         assert shape_utils.heuristics_for_num_warps(2048) == 1
         assert shape_utils.heuristics_for_num_warps(4096) == 1
-    elif device.vendor_name == "enflame":
+    elif device.vendor_name in ("enflame", "mthreads"):
         assert shape_utils.heuristics_for_num_warps(1024) == 4
         assert shape_utils.heuristics_for_num_warps(2048) == 4
         assert shape_utils.heuristics_for_num_warps(4096) == 4
-    elif device.vendor_name == "mthreads":
-        assert shape_utils.heuristics_for_num_warps(255) == 1
-        assert shape_utils.heuristics_for_num_warps(256) == 4
-        assert shape_utils.heuristics_for_num_warps(1024) == 4
-        assert shape_utils.heuristics_for_num_warps(2048) == 4
-        assert shape_utils.heuristics_for_num_warps(4096) == 4
+        if device.vendor_name == "mthreads":
+            assert shape_utils.heuristics_for_num_warps(255) == 1
+            assert shape_utils.heuristics_for_num_warps(256) == 4
     elif device.vendor_name == "sunrise":
         assert shape_utils.heuristics_for_num_warps(1024) == 8
         assert shape_utils.heuristics_for_num_warps(2048) == 16
