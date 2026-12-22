@@ -1084,7 +1084,7 @@ from .smooth_l1_loss import smooth_l1_loss, smooth_l1_loss_backward, smooth_l1_l
 from .soft_margin_loss import soft_margin_loss, soft_margin_loss_out  # noqa: F401
 from .soft_margin_loss_backward import soft_margin_loss_backward
 from .softmax import softmax, softmax_backward, softmax_backward_out, softmax_out
-from .softplus import softplus, softplus_backward
+from .softplus import softplus, softplus_backward, softplus_backward_out
 from .softshrink import softshrink, softshrink_out
 from .sort import sort, sort_stable
 from .sparse_broadcast_to_copy import sparse_broadcast_to_copy  # noqa: F401
@@ -2461,6 +2461,7 @@ __all__ = [
     "softmax_out",
     "softplus",
     "softplus_backward",
+    "softplus_backward_out",
     "softshrink",
     "softshrink_out",
     "sort",
