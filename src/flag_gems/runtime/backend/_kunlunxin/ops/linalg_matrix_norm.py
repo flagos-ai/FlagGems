@@ -178,6 +178,13 @@ def _row_reduce(x, R, C, op, final_sqrt=False):
             # per row a scatter costs less than the strided copy that used to
             # stand in for it.
             _pad_col(x, pad, R, pitch, ncols)
+        elif R == 1:
+            # A one-row tle.gpu descriptor copy raises a device kernel
+            # exception on this XPU (status 719) -- measured for the padding
+            # copies `_row_reduce` issues when a single matrix is reduced to a
+            # scalar (R == 1, C not a multiple of BLOCK_N).  A plain copy is
+            # equally correct and touches only the live C columns.
+            pad[:1, :C].copy_(x)
         elif not tle_copy(x, pad[:R, :C]):
             # Every wider destination is expressible; if that ever stops being
             # true, fail loudly rather than reduce a buffer left all identity.
@@ -234,7 +241,11 @@ def _row_reduce(x, R, C, op, final_sqrt=False):
         cop = _combine_op(op)
         pt = torch.full((R, BN), _identity(cop), dtype=torch.float32, device=dev)
         part_t = part[: nchunk * RP].reshape(nchunk, RP)[:, :R].transpose(0, 1)
-        tle_copy(part_t, pt[:, :nchunk])
+        if R == 1:
+            # Same one-row tle.gpu descriptor crash as the padding copy above.
+            pt[:1, :nchunk].copy_(part_t)
+        else:
+            tle_copy(part_t, pt[:, :nchunk])
         out = torch.empty(RP + BM, dtype=torch.float32, device=dev)
         _row_reduce_kernel[(nrow_blocks, 1)](
             pt,
