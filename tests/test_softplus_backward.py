@@ -29,12 +29,13 @@ if flag_gems.vendor_name == "enflame":
 
 from . import accuracy_utils as utils
 
-if flag_gems.vendor_name == "ascend":
-    pytest.skip(
+pytestmark = pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason=(
         "ascend: no float64 softplus reference or kernel, and mixed-dtype "
-        "destination results differ from the CPU native reference",
-        allow_module_level=True,
-    )
+        "destination results differ from the CPU native reference"
+    ),
+)
 
 DTYPES = list(dict.fromkeys([*utils.FLOAT_DTYPES, torch.float64]))
 TOL = {
