@@ -19,6 +19,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from triton import knobs
 
 import flag_gems
+from flag_gems.runtime import torch_device_fn
 
 from . import accuracy_utils as utils
 
@@ -56,11 +57,15 @@ def make_case(
 
 
 def forward(inputs, p):
-    x = inputs[0]
-    _ = p["op"]
-    return torch.ops.aten._unsafe_masked_index_put_accumulate.default(
-        x, p["mask"], p["indices"], inputs[1]
-    )
+    x, values = inputs
+    op = torch.ops.aten._unsafe_masked_index_put_accumulate.default
+    if x.device.type == "npu" and x.dtype == torch.float64:
+        # ACL masked_fill_ rejects FP64. Keep both copy edges in autograd
+        # so the native CPU reference returns gradients to the original leaves.
+        return op(x.cpu(), p["mask"].cpu(), to_cpu(p["indices"]), values.cpu()).to(
+            x.device
+        )
+    return op(x, p["mask"], p["indices"], values)
 
 
 def candidate(g, inputs, p, result):
@@ -226,7 +231,7 @@ def test_masked_broadcast(dtype):
     idx = [None, torch.tensor([0, 2], device=x.device)]
     mask = torch.tensor([[True], [False], [True]], device=x.device)
     v = torch.randn((), device=x.device, dtype=dtype, requires_grad=True)
-    y = torch.ops.aten._unsafe_masked_index_put_accumulate.default(x, mask, idx, v)
+    y = forward((x, v), {"mask": mask, "indices": idx})
     g = torch.randn_like(y)
     want = torch.autograd.grad(y, (x, v), g)
     actual = flag_gems.unsafe_masked_index_put_accumulate_backward(g, x, mask, idx, v)
@@ -330,14 +335,14 @@ def test_prepared_current_stream_and_hooks(op, monkeypatch):
     xs, refs, y, expected = _graph(
         "unsafe_masked_index_put_accumulate", torch.float32, 0
     )
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
+    stream = torch_device_fn.Stream()
+    stream.wait_stream(torch_device_fn.current_stream())
     events = []
     monkeypatch.setattr(
         knobs.runtime, "launch_enter_hook", lambda metadata: events.append(metadata)
     )
     for value in (2.0, -3.0, 0.5):
-        with torch.cuda.stream(stream):
+        with torch_device_fn.stream(stream):
             g = torch.full_like(y, value)
             got = torch.autograd.grad(y, xs, g, retain_graph=True)
             want = torch.autograd.grad(expected, refs, g, retain_graph=True)
