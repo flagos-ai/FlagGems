@@ -25,6 +25,8 @@ logger = logging.getLogger(__name__)
 
 from flag_gems.ops.addmm import addmm  # noqa: E402
 from flag_gems.runtime.backend._enflame.gcu400.ops.addmm import (  # noqa: E402
+    _cached_static_config,
+    _fit_dsm_budget,
     _select_addmm_config,
     addmm_kernel,
 )
@@ -40,10 +42,16 @@ def _select_addmm_inplace_config(M, N, K, dtype):
     occupancy (mid-size GEMM is unsaturated, so trading tile size for parallelism pays here);
     512^3/256^3 are -3%/-21% in the same tier with no regression; other ranges keep addmm selection.
     """
+    if dtype == torch.float32:
+        if M >= 1024 and M % 256 == 0 and N % 128 == 0 and K % 128 == 0:
+            return 256, 128, 128, 2, 1
+        if M >= 64 and M % 64 == 0 and N % 64 == 0 and K % 128 == 0:
+            return 64, 64, 128, 1, 1
+        return _select_addmm_config(M, N, K, dtype)
     if K <= 64 or M <= 64 or N <= 64:
         return _select_addmm_config(M, N, K, dtype)
     if dtype != torch.float32 and M <= 512 and N <= 512 and K <= 512:
-        return 64, 128, 512, 2, 2
+        return _fit_dsm_budget(64, 128, 512, 2, 2, dtype)
     return _select_addmm_config(M, N, K, dtype)
 
 
@@ -63,9 +71,18 @@ def _addmm_inplace(self, mat1, mat2, alpha, beta):
     if mat2.stride(0) > 1 and mat2.stride(1) > 1:
         mat2 = mat2.contiguous()
 
-    BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages = _select_addmm_inplace_config(
-        M, N, K, mat1.dtype
-    )
+    static_config = _cached_static_config(M, N, K, mat1.dtype)
+    if static_config is not None:
+        BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages, static_k = static_config
+        k_blocks = triton.cdiv(K, BLOCK_K)
+        group_m = 6 if M >= 2048 else 8
+    else:
+        BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages = _select_addmm_inplace_config(
+            M, N, K, mat1.dtype
+        )
+        static_k = False
+        k_blocks = triton.cdiv(K, BLOCK_K)
+        group_m = 2 if M >= 2048 else 8
     even = (M % BLOCK_M == 0) and (N % BLOCK_N == 0) and (K % BLOCK_K == 0)
 
     grid = (triton.cdiv(M, BLOCK_M) * triton.cdiv(N, BLOCK_N),)
@@ -91,9 +108,12 @@ def _addmm_inplace(self, mat1, mat2, alpha, beta):
             BLOCK_SIZE_M=BLOCK_M,
             BLOCK_SIZE_N=BLOCK_N,
             BLOCK_SIZE_K=BLOCK_K,
-            GROUP_M=8,
+            GROUP_M=group_m,
             EVEN=even,
             SKIP_BIAS=bool(beta == 0),
+            UNIT_SCALE=bool(alpha == 1 and beta == 1),
+            K_BLOCKS=k_blocks,
+            STATIC_K=static_k,
             num_warps=num_warps,
             num_stages=num_stages,
         )
@@ -127,9 +147,9 @@ def addmm_(self, mat1, mat2, *, beta=1, alpha=1):
         and self.data_ptr() != mat1.data_ptr()
         and self.data_ptr() != mat2.data_ptr()
     ):
-        logger.debug("GEMS_ENFLAME ADDMM_ (inplace)")
+        logger.debug("GEMS_ENFLAME_GCU400 ADDMM_ (inplace)")
         return _addmm_inplace(self, mat1, mat2, alpha, beta)
 
-    logger.debug("GEMS_ENFLAME ADDMM_")
+    logger.debug("GEMS_ENFLAME_GCU400 ADDMM_")
     result = addmm(self, mat1, mat2, beta=beta, alpha=alpha)
     return self.copy_(result)

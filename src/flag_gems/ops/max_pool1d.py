@@ -89,9 +89,13 @@ def max_pool1d_forward_kernel(
     for k in tl.static_range(0, kernel_size):
         pos = start + k * dilation
         valid = out_mask & (pos >= 0) & (pos < in_l)
-        safe_pos = tl.where(valid, pos, 0)
-        val = tl.load(input_ptr + in_base + safe_pos, mask=valid, other=float("-inf"))
+        # Clamped load + select: a load masked down to the window (narrower
+        # than the store mask) poisons the accumulator on some backends, so
+        # padding lanes leaked garbage into the max.
+        safe_pos = tl.minimum(tl.maximum(pos, 0), in_l - 1)
+        val = tl.load(input_ptr + in_base + safe_pos)
         val = val.to(tl.float32)
+        val = tl.where(valid, val, tl.full((BLOCK,), float("-inf"), tl.float32))
         max_val = tl.maximum(max_val, val)
 
     tl.store(
