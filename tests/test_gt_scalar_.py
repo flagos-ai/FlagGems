@@ -128,9 +128,9 @@ def _make_int_input(dtype, shape, low, high):
 
 
 def _scalar_reference(inp, scalar):
-    # Native Ascend gt_ can abort on out-of-range scalar conversions.
-    limits = torch.iinfo(torch.int32)
-    if flag_gems.vendor_name == "ascend" and scalar in (limits.min, limits.max):
+    # Native Ascend gt_ can abort at int32 limits and treats negative
+    # scalars differently from ATen's wrapped uint8 comparisons.
+    if flag_gems.vendor_name == "ascend" and isinstance(scalar, int):
         return inp.cpu().clone()
     return utils.to_reference(inp.clone())
 
