@@ -30,6 +30,7 @@ except ImportError:
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.cann_version import get_cann_version
 
 logger = logging.getLogger(__name__)
 
@@ -517,12 +518,8 @@ def _auto_bind_sub_block_supported():
     # when auto bind sub block is enabled. Keep the compiler default on other
     # CANN versions; when the version cannot be determined, keep it disabled
     # (the safe side) until the compiler bug is confirmed fixed.
-    try:
-        from torch_npu.utils import get_cann_version
-
-        return get_cann_version(module="CANN") != "9.0.0"
-    except Exception:
-        return False
+    cann_version = get_cann_version(module="CANN")
+    return cann_version is not None and cann_version != "9.0.0"
 
 
 _ENABLE_AUTO_BIND_SUB_BLOCK = _auto_bind_sub_block_supported()
