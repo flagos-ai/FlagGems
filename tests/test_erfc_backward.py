@@ -57,19 +57,27 @@ def _assert_backward(res_grad, ref_grad):
     """Bit-exact on NVIDIA; tolerance-based on CPU references and other vendors.
 
     Non-NVIDIA vendors compute exp with their own vector builtin, which can
-    round 1-2 ULP away from the reference.  In fp16 a single ULP is ~1e-3
-    already (e.g. 0.000977 in [0.25, 0.5)), so the tight float32 tolerance is
-    far below one ULP and fails on numerically healthy results; those dtypes
-    get the repo-wide default ``atol`` (see ``assert_close``), while fp32 keeps
-    a tight tolerance since one ULP there is negligible.
+    round 1-2 ULP away from the reference.  The gradient is
+    ``-2/sqrt(pi) * exp(-x^2) * grad_output`` with ``grad_output ~ randn``, so
+    its magnitude regularly exceeds 2, where two fp16 ULPs are 3.9e-3 absolute
+    (relative ~1.9e-3 -- measured 653/1M elements at 0.0039 abs on Ascend).
+    ``RESOLUTION``'s fp16 ``rtol`` of 1e-3 covers only one ULP, so fp16 on
+    non-NVIDIA vendors gets an explicit ``rtol=4e-3`` (two ULPs plus margin)
+    through ``torch.testing.assert_close`` directly; the 1e-3 ``atol`` still
+    pins the near-zero tail.  bf16's ``RESOLUTION`` rtol of 0.016 already
+    spans several ULPs, and fp32 keeps the tight default since one ULP there
+    is negligible.
     """
     if utils.TO_CPU or flag_gems.vendor_name != "nvidia":
-        utils.gems_assert_close(
-            res_grad,
-            ref_grad,
-            res_grad.dtype,
-            atol=None if res_grad.dtype == torch.float32 else 1e-3,
-        )
+        if res_grad.dtype == torch.float16:
+            torch.testing.assert_close(res_grad, ref_grad, atol=1e-3, rtol=4e-3)
+        else:
+            utils.gems_assert_close(
+                res_grad,
+                ref_grad,
+                res_grad.dtype,
+                atol=None if res_grad.dtype == torch.float32 else 1e-3,
+            )
     else:
         utils.gems_assert_equal(res_grad, ref_grad)
 
