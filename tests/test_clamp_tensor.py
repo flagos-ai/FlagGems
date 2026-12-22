@@ -45,11 +45,14 @@ def test_clamp_tensor(shape, isnone, dtype):
         and isnone is None
         and (
             inp.ndim == 0
-            or (inp.shape == (1,) and dtype in (torch.float16, torch.bfloat16))
+            or (
+                inp.shape == (1,)
+                and dtype in (torch.float16, torch.bfloat16, torch.float32)
+            )
         )
     ):
         # Native MUSA can choose the lower bound for reversed 0-D and
-        # FP16/BF16 singleton bounds. CPU ATen returns the upper bound.
+        # FP16/BF16/FP32 singleton bounds. CPU ATen returns the upper bound.
         mini_cpu, maxi_cpu = ref_mini.cpu(), ref_maxi.cpu()
         if mini_cpu.item() > maxi_cpu.item():
             ref_inp, ref_mini, ref_maxi = ref_inp.cpu(), mini_cpu, maxi_cpu
@@ -89,9 +92,10 @@ def test_clamp_tensor(shape, isnone, dtype):
     [
         (torch.float16, 0.82373046875, 0.0609130859375, -0.37841796875),
         (torch.bfloat16, 0.93359375, -0.376953125, -1.78125),
+        (torch.float32, 0.11538755148649216, -0.6770504713058472, -1.631856083869934),
     ],
 )
-def test_musa_low_precision_singleton_reversed_bounds_matches_cpu(
+def test_musa_singleton_reversed_bounds_matches_cpu(
     dtype, x_value, min_value, max_value
 ):
     ref_x = torch.tensor([x_value], dtype=dtype)
