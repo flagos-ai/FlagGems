@@ -117,6 +117,11 @@ def _tile_for(n, cap):
 
 def ge_scalar(A, B, out=None):
     logger.debug("GEMS_ASCEND GE_SCALAR")
+    if out is None and A.dtype != torch.float32 and not isinstance(B, torch.Tensor):
+        # The shared comparison applies ATen scalar rounding and integer wrapping.
+        from flag_gems.ops.ge import ge_scalar as shared_ge_scalar
+
+        return shared_ge_scalar(A, B)
     n = A.numel()
     if out is None:
         out = torch.empty(A.shape, dtype=torch.bool, device=A.device)
