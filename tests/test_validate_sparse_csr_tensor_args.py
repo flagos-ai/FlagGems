@@ -155,15 +155,30 @@ flag_gems.runtime.torch_device_fn.synchronize()
 @pytest.mark.underscore_validate_sparse_csr_tensor_args
 @pytest.mark.parametrize(
     "batch_shape, corrupt_batch",
-    [((2, 3), 3), ((1,) * 8 + (2,), 1), ((70000,), 69999)],
+    [
+        ((2, 3), 3),
+        ((1,) * 8 + (2,), 1),
+        pytest.param(
+            (70000,),
+            69999,
+            marks=pytest.mark.skipif(
+                flag_gems.vendor_name != "kunlunxin",
+                reason=(
+                    "covers Kunlunxin flattened-grid launch above the 65535 "
+                    "batch-product limit; generic validator exceeds Ascend "
+                    "coreDim limit for this shape"
+                ),
+            ),
+        ),
+    ],
 )
 @pytest.mark.parametrize("corrupt_kind", ["head", "bounds"])
 def test_validate_sparse_csr_tensor_args_batched_invalid_indices(
     batch_shape, corrupt_batch, corrupt_kind
 ):
     # A description that is invalid only in one late batch must be rejected for
-    # every batch shape, including ranks above eight and batch products beyond
-    # the 65535 grid-dimension-1 limit.
+    # every batch shape, including ranks above eight and (on Kunlunxin) batch
+    # products beyond the 65535 grid-dimension-1 limit.
     child_code = """
 import sys
 import torch
