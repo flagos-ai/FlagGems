@@ -18,12 +18,23 @@ import logging
 import torch
 import triton
 import triton.language as tl
+from torch._subclasses.fake_tensor import is_fake
+from torch._subclasses.functional_tensor import FunctionalTensor
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic, tl_extra_shim
 from flag_gems.utils.triton_lang_extension import div_rn
 
 exp = tl_extra_shim.exp
+
+
+def _needs_graph_op(tensor):
+    return (
+        torch.compiler.is_compiling()
+        or tensor.is_meta
+        or isinstance(tensor, FunctionalTensor)
+        or is_fake(tensor)
+    )
 
 
 def _run(kernel, grad, saved, out=None):
@@ -114,7 +125,27 @@ def _silu_backward_kernel(grad_output, self):
 
 
 def _silu_pointwise_silu_backward(grad_output, self):
+    if _needs_graph_op(grad_output) or _needs_graph_op(self):
+        return _silu_backward_graph(grad_output, self)
     return _run(_silu_backward_kernel, grad_output, self)
+
+
+@torch.library.custom_op("flag_gems::_silu_backward_graph", mutates_args=())
+def _silu_backward_graph(
+    grad_output: torch.Tensor, saved: torch.Tensor
+) -> torch.Tensor:
+    return _run(_silu_backward_kernel, grad_output, saved)
+
+
+@_silu_backward_graph.register_fake
+def _silu_backward_graph_fake(grad_output, saved):
+    shape = torch.broadcast_shapes(grad_output.shape, saved.shape)
+    dtype = torch.promote_types(grad_output.dtype, saved.dtype)
+    if grad_output.shape == shape:
+        return torch.empty_like(grad_output, dtype=dtype)
+    if saved.shape == shape:
+        return torch.empty_like(saved, dtype=dtype)
+    return torch.empty(shape, dtype=dtype, device=saved.device)
 
 
 def _dense(tensor):
@@ -316,6 +347,16 @@ def silu_forward(x):
         return y
 
 
+@torch.library.custom_op("flag_gems::_silu_graph", mutates_args=())
+def _silu_graph(inp: torch.Tensor) -> torch.Tensor:
+    return silu_forward(inp)
+
+
+@_silu_graph.register_fake
+def _silu_graph_fake(inp):
+    return torch.empty_like(inp)
+
+
 def silu(self):
     logger.debug("GEMS SILU")
     if torch.is_grad_enabled() and self.requires_grad:
@@ -335,8 +376,9 @@ def silu_(A):
 
 def _silu_forward_impl(self):
     logger.debug("GEMS SILU_FORWARD")
-    output = silu_forward(self)
-    return output
+    if _needs_graph_op(self):
+        return _silu_graph(self)
+    return silu_forward(self)
 
 
 __all__ = ["silu", "silu_backward", "silu_backward_out"]

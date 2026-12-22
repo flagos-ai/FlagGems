@@ -311,6 +311,77 @@ def test_registered_forward_backward(op):
             torch.testing.assert_close(a, b, rtol=3e-05, atol=2e-06)
 
 
+@pytest.mark.silu
+@pytest.mark.silu_backward
+@pytest.mark.parametrize("requires_grad", [False, True])
+def test_silu_fake_tensor(requires_grad, monkeypatch):
+    from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+
+    def reject_fake_pointer(self):
+        raise AssertionError("SiLU accessed FakeTensor storage")
+
+    monkeypatch.setattr(FakeTensor, "data_ptr", reject_fake_pointer)
+    with FakeTensorMode():
+        inp = torch.empty((8, 12, 128), dtype=torch.bfloat16, device=flag_gems.device)
+        inp = inp.transpose(-1, -2).requires_grad_(requires_grad)
+        result = flag_gems.silu(inp)
+        assert (result.shape, result.stride(), result.dtype, result.device) == (
+            inp.shape,
+            inp.stride(),
+            inp.dtype,
+            inp.device,
+        )
+        if requires_grad:
+            (grad,) = torch.autograd.grad(result, inp, torch.ones_like(result))
+            assert (grad.shape, grad.dtype, grad.device) == (
+                inp.shape,
+                inp.dtype,
+                inp.device,
+            )
+
+
+@pytest.mark.silu
+@pytest.mark.silu_backward
+@pytest.mark.parametrize("requires_grad", [False, True])
+def test_registered_silu_compile(requires_grad):
+    def forward(tensor):
+        return torch.nn.functional.silu(tensor)
+
+    dtype = torch.bfloat16
+    rtol, atol = TOL[dtype]
+    lib = torch.library.Library("aten", "IMPL")
+    previous = flag_gems.current_work_registrar
+    try:
+        with torch.enable_grad() if requires_grad else torch.inference_mode():
+            inp = torch.randn(
+                (8, 12, 128),
+                device=flag_gems.device,
+                dtype=dtype,
+                requires_grad=requires_grad,
+            )
+            reference = inp.detach().requires_grad_(requires_grad)
+            grad_output = torch.randn_like(inp)
+            expected = forward(reference)
+            if requires_grad:
+                (expected_grad,) = torch.autograd.grad(expected, reference, grad_output)
+
+            flag_gems.only_enable(lib=lib, include=["silu"])
+            compiled = torch.compile(
+                forward, backend="aot_eager", fullgraph=True, dynamic=True
+            )
+            actual = compiled(inp)
+            torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
+            if requires_grad:
+                (actual_grad,) = torch.autograd.grad(actual, inp, grad_output)
+                torch.testing.assert_close(
+                    actual_grad, expected_grad, rtol=rtol, atol=atol
+                )
+    finally:
+        torch._dynamo.reset()
+        lib._destroy()
+        flag_gems.current_work_registrar = previous
+
+
 @pytest.mark.silu_backward_out
 @pytest.mark.silu
 @pytest.mark.silu_backward
