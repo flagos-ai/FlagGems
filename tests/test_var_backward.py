@@ -139,6 +139,24 @@ def test_var_backward_end_to_end(shape, dim, correction, keepdim, dtype):
 
 
 @pytest.mark.var_backward
+def test_var_backward_full_reduction_partial_block():
+    """Two full blocks and a short tail have different means and a large offset."""
+    values = torch.arange(2051, dtype=torch.float32) % 2 + 4096
+    values[1024:2048] += 2
+    values[2048:] -= 4
+    ref_x = values.double().requires_grad_()
+    ref = torch.var(ref_x, correction=0)
+    (expected,) = torch.autograd.grad(ref, ref_x)
+
+    x = values.to(flag_gems.device).requires_grad_()
+    with _registered_var():
+        out = torch.ops.aten.var.default(x, False)
+    (got,) = torch.autograd.grad(out, x)
+    utils.gems_assert_close(out, ref, x.dtype)
+    utils.gems_assert_close(got, expected, x.dtype)
+
+
+@pytest.mark.var_backward
 @pytest.mark.parametrize("dtype", VAR_DTYPES)
 def test_var_backward_overloads_reach_bridge(dtype):
     """Exercise the default, positional dim and keyword correction call forms."""

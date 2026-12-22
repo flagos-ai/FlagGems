@@ -145,7 +145,9 @@ def _vb_dof_zero(
 
 
 @triton.jit
-def _vb_full_degenerate(x_ptr, o_ptr, grad_scalar, n, BLOCK: tl.constexpr):
+def _vb_full_degenerate(
+    x_ptr, o_ptr, grad_scalar, n, BLOCK: tl.constexpr, ACC64: tl.constexpr
+):
     """Full-reduction degenerate gradient: ``grad * where(x == mean, nan, inf)``.
 
     ``grad_scalar`` is the (broadcast) upstream gradient; it is folded into a
@@ -155,18 +157,18 @@ def _vb_full_degenerate(x_ptr, o_ptr, grad_scalar, n, BLOCK: tl.constexpr):
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n
 
-    total = tl.zeros([1], dtype=tl.float64)
-    acc = tl.zeros([BLOCK], dtype=tl.float64)
+    acc_dtype: tl.constexpr = tl.float64 if ACC64 else tl.float32
+    acc = tl.zeros([BLOCK], dtype=acc_dtype)
     nblk = tl.cdiv(n, BLOCK)
     for b in range(0, nblk):
         idx = b * BLOCK + tl.arange(0, BLOCK)
         m = idx < n
         v = tl.load(x_ptr + idx, mask=m, other=0.0)
-        acc += v.to(tl.float64)
+        acc += v.to(acc_dtype)
     total = tl.sum(acc, axis=0)
     mean = total / n
 
-    v = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float64)
+    v = tl.load(x_ptr + offs, mask=mask, other=0.0).to(acc_dtype)
     res = tl.where(v == mean, float("nan"), float("inf")) * grad_scalar
     tl.store(o_ptr + offs, res.to(o_ptr.dtype.element_ty), mask=mask)
 
@@ -620,7 +622,13 @@ def _fill_full_degenerate(out, x, g):
     gval = float(g.reshape(-1)[0].item()) if g.numel() else 1.0
     x_flat = x if x.is_contiguous() else x.contiguous()
     _vb_full_degenerate[(triton.cdiv(n, 1024),)](
-        x_flat, out.reshape(-1), gval, n, BLOCK=1024, num_warps=4
+        x_flat,
+        out.reshape(-1),
+        gval,
+        n,
+        BLOCK=1024,
+        ACC64=x.dtype == torch.float64,
+        num_warps=4,
     )
 
 

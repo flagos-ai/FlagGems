@@ -26,17 +26,6 @@ from flag_gems.utils import triton_lang_extension as ext
 logger = logging.getLogger(__name__)
 
 
-@triton.jit
-def welford_func(mean_x, count_x, M_x, mean_y, count_y, M_y):
-    count = count_x + count_y
-    _count = tl.maximum(count, 1)
-    mc_x = mean_x * count_x
-    mc_y = mean_y * count_y
-    mean = (mc_x + mc_y) / _count
-    M = M_x + mc_x * mean_x + M_y + mc_y * mean_y - count * mean * mean
-    return mean, count, M
-
-
 @libentry()
 @triton.jit(do_not_specialize=["correction", "M", "N"])
 def var_welford_kernel(
@@ -97,7 +86,8 @@ def var_kernel_1(
 
     count = tl.sum(mask.to(tl.float32))
     average = tl.sum(x) / count
-    acc = tl.sum(x * x) - count * average * average
+    diff = tl.where(mask, x - average, 0.0)
+    acc = tl.sum(diff * diff)
 
     tl.store(Average, average)
     tl.store(Acc, acc)
@@ -126,7 +116,11 @@ def var_kernel_2(
     average = tl.load(Average, mask, other=0.0).to(tl.float32)
     count = tl.load(Count, mask, other=0.0).to(tl.float32)
 
-    mean, _, nvar = tl.reduce((average, count, acc), axis=0, combine_fn=welford_func)
+    # Combine block statistics with single-input reductions. Ascend cannot
+    # lower a three-input reduce, and the last block may have fewer elements.
+    mean = tl.sum(average * count, axis=0) / N
+    delta = average - mean
+    nvar = tl.sum(acc + count * delta * delta, axis=0)
 
     var = nvar / (N - correction)
     tl.store(Var, var)
