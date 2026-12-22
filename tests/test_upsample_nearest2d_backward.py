@@ -721,3 +721,31 @@ def test_upsample_nearest2d_backward_iluvatar_rejects_fp64(variant):
     )
     with pytest.raises(RuntimeError, match="Iluvatar does not support FP64"):
         getattr(flag_gems.ops, name)(source, (4, 6), (1, 1, 2, 3), **kwargs)
+
+
+@pytest.mark.upsample_nearest2d_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "kunlunxin",
+    reason="Kunlunxin bounded-inverse wide-axis boundary regression",
+)
+def test_upsample_nearest2d_backward_klx_wide_axis_boundary():
+    # With input width 10 and output width 22097681, the two-step float32
+    # reciprocal bound for input 9 stops at 19887912 and misassigns output
+    # 19887911 to input 8. CPU ATen assigns that output pixel to input 9.
+    input_size = (1, 1, 1, 10)
+    output_size = (1, 22097681)
+    grad_output = torch.zeros(
+        (1, 1, 1, output_size[1]), dtype=torch.float32, device=flag_gems.device
+    )
+    grad_output[0, 0, 0, 19887911] = 1.0
+    expected = torch.ops.aten.upsample_nearest2d_backward.default(
+        grad_output.cpu(), output_size, input_size
+    )
+    actual = flag_gems.ops.upsample_nearest2d_backward(
+        grad_output, output_size, input_size
+    )
+    assert actual.device == grad_output.device
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    expected_column9 = torch.zeros_like(expected)
+    expected_column9[0, 0, 0, 9] = 1.0
+    torch.testing.assert_close(expected, expected_column9, rtol=0, atol=0)
