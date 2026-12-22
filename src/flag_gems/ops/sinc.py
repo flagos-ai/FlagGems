@@ -102,33 +102,19 @@ def _sinc_pi(D: tl.constexpr, T: tl.constexpr):
 
 
 @triton.jit
-def _round_sinc_term(value, D: tl.constexpr):
-    if _ASCEND and D == tl.bfloat16:
-        # Keep the BF16 rounding boundary observable before cancellation.
-        # Add half an ulp minus one plus the retained low bit for ties-to-even.
-        bits = value.to(tl.uint32, bitcast=True)
-        rounded = (bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000
-        finite = (bits & 0x7F800000) != 0x7F800000
-        return tl.where(finite, rounded.to(tl.float32, bitcast=True), value).to(D)
-    return value.to(D)
-
-
-@triton.jit
 def _sinc_value(grad_output, self, MIXED: tl.constexpr = False):
     DTYPE: tl.constexpr = self.dtype
     XTYPE: tl.constexpr = tl.float64 if DTYPE == tl.float64 else tl.float32
     pi = _sinc_pi(DTYPE, XTYPE)
     x = self.to(XTYPE)
-    self_pi = _round_sinc_term(mul_rn(x, pi), DTYPE)
-    squared = _round_sinc_term(mul_rn(x, x), DTYPE)
-    denominator = _round_sinc_term(mul_rn(squared.to(XTYPE), pi), DTYPE)
-    cosine = _round_sinc_term(cos(self_pi.to(XTYPE)), DTYPE)
-    sine = _round_sinc_term(sin(self_pi.to(XTYPE)), DTYPE)
-    product = _round_sinc_term(mul_rn(self_pi.to(XTYPE), cosine.to(XTYPE)), DTYPE)
-    numerator = _round_sinc_term(sub_rn(product.to(XTYPE), sine.to(XTYPE)), DTYPE)
-    quotient = _round_sinc_term(
-        div_rn(numerator.to(XTYPE), denominator.to(XTYPE)), DTYPE
-    )
+    self_pi = mul_rn(x, pi).to(DTYPE)
+    squared = mul_rn(x, x).to(DTYPE)
+    denominator = mul_rn(squared.to(XTYPE), pi).to(DTYPE)
+    cosine = cos(self_pi.to(XTYPE)).to(DTYPE)
+    sine = sin(self_pi.to(XTYPE)).to(DTYPE)
+    product = mul_rn(self_pi.to(XTYPE), cosine.to(XTYPE)).to(DTYPE)
+    numerator = sub_rn(product.to(XTYPE), sine.to(XTYPE)).to(DTYPE)
+    quotient = div_rn(numerator.to(XTYPE), denominator.to(XTYPE)).to(DTYPE)
     result = mul_rn(grad_output.to(XTYPE), quotient.to(XTYPE))
     # Preserve native rounding near zero. Widen before pi*x*x can overflow half.
     if DTYPE == tl.float16:

@@ -48,13 +48,26 @@ def check(op, x, g, **kw):
     xref = x.detach().requires_grad_()
     expected = torch.autograd.grad(native("sinc", xref, **kw), xref, g)[0]
     actual = getattr(flag_gems, "sinc_backward")(g, x, **kw)
-    utils.gems_assert_close(
-        actual,
-        utils.to_reference(expected),
-        actual.dtype,
-        atol=TOL[x.dtype][1],
-        equal_nan=True,
-    )
+    try:
+        utils.gems_assert_close(
+            actual,
+            utils.to_reference(expected),
+            actual.dtype,
+            atol=TOL[x.dtype][1],
+            equal_nan=True,
+        )
+    except AssertionError as error:
+        # Record the largest discrepancy even when CI truncates the tensors.
+        delta = (
+            actual.detach().cpu().double() - expected.detach().cpu().double()
+        ).abs()
+        index = delta.reshape(-1).argmax().item()
+        phase = x * x.new_tensor(torch.pi)
+        terms = (x, g, actual, expected, phase, phase.sin(), phase.cos())
+        values = [t.detach().cpu().reshape(-1)[index].item() for t in terms]
+        raise AssertionError(
+            f"flat index {index}, x/grad/actual/native/phase/sin/cos = {values}"
+        ) from error
     cpu = x.detach().cpu().requires_grad_()
     if x.device.type == "npu" and x.dtype in (torch.float16, torch.bfloat16):
         # Express the native derivative with a typed pi on CPU. CPU sinc
