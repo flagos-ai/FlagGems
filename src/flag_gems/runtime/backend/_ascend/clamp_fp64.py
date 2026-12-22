@@ -132,6 +132,15 @@ def _bound_bits(value):
     return 0 if value is None else scalar_payload(value, torch.float64)[0]
 
 
+def scalar_output(inp):
+    if not inp.is_contiguous() and torch.ops.aten.is_non_overlapping_and_dense(inp):
+        # Some Ascend empty_like paths lose a dense transpose's strides.
+        return torch.empty_strided(
+            inp.shape, inp.stride(), dtype=inp.dtype, device=inp.device
+        )
+    return torch.empty_like(inp)
+
+
 def scalar_forward(inp, minimum, maximum, out, *, one_bound_op):
     lo, hi = _checked_bound(minimum), _checked_bound(maximum)
     # ATen clamp(Scalar) ignores a lone NaN bound. Explicit clamp_min/max

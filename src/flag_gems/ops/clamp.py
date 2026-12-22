@@ -110,11 +110,22 @@ def _clamp_impl(
         raise ValueError("At least one of mini or maxi must not be None")
     operands = (A,) + tuple(x for x in (mini, maxi) if x is not None)
     _, dtype = promoted_dtypes(*operands, allow_fp8_storage=True)
-    output = pointwise_output(operands, dtype, out)
-    if not tensor_bounds and _is_ascend_fp64(A) and output.dtype == torch.float64:
-        from flag_gems.runtime.backend._ascend.clamp_fp64 import scalar_forward
+    if (
+        not tensor_bounds
+        and _is_ascend_fp64(A)
+        and dtype == torch.float64
+        and (out is None or out.dtype == torch.float64)
+    ):
+        from flag_gems.runtime.backend._ascend.clamp_fp64 import (
+            scalar_forward,
+            scalar_output,
+        )
 
+        output = (
+            scalar_output(A) if out is None else pointwise_output(operands, dtype, out)
+        )
         return scalar_forward(A, mini, maxi, output, one_bound_op=one_bound_op)
+    output = pointwise_output(operands, dtype, out)
     # FP8 is the storage dtype. Widen once for comparison and write back
     # through the preallocated FP8 output, matching the original clamp path.
     scalar_dtype = torch.float32 if dtype in FP8_STORAGE_DTYPES else dtype

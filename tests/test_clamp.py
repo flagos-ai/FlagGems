@@ -126,6 +126,7 @@ def test_ascend_fp64_scalar_clamp_and_grad(lower, upper):
     base = torch.tensor(values, dtype=torch.float64).reshape(4, 3)
     inp = base.to(flag_gems.device).t().requires_grad_()
     ref_inp = base.t().requires_grad_()
+    assert inp.stride() == ref_inp.stride()
     if lower is None:
         aten_ref = torch.clamp_max(ref_inp, upper)
         actual = flag_gems.clamp_max(inp, upper)
