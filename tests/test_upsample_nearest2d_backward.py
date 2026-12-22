@@ -22,6 +22,24 @@ import flag_gems
 
 from . import accuracy_utils as utils
 
+
+@pytest.fixture(autouse=True)
+def _cpu_reference_on_kunlunxin(monkeypatch):
+    """Compute the reference on CPU on Kunlunxin.
+
+    CI runs this file without ``--ref cpu``. torch_xmlir's on-device
+    ``upsample_nearest2d_backward`` cannot serve as the reference on XPU:
+    it raises NOT IMPLEMENTED/INVALID PARAMETER for uint8, empty and some
+    scaled shapes, and its fp16/bf16 accumulation differs from the exact
+    CPU result beyond the test tolerance. Flip the shared ``--ref cpu``
+    switch for the duration of each test on Kunlunxin only, so the oracle
+    follows the same path as that mode does; other vendors keep their
+    on-device reference.
+    """
+    if flag_gems.vendor_name == "kunlunxin":
+        monkeypatch.setattr(utils, "TO_CPU", True)
+
+
 _ASCEND_SIZE_ONLY = False
 if flag_gems.vendor_name == "ascend":
     from torch_npu.npu.utils import get_cann_version
