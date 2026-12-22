@@ -227,7 +227,10 @@ def _xpu_short_complex_rows(
         if col == 0:
             real, imag = a, b
         elif PRODUCT:
-            real, imag = real * a - imag * b, real * b + imag * a
+            if OUTPUT_COMPLEX:
+                real, imag = real * a - imag * b, real * b + imag * a
+            else:
+                real = real * a
         else:
             real, imag = real + a, imag + b
     tl.store(partial + 2 * rows, real, active)
@@ -400,12 +403,9 @@ def complex_reduction(inp, dim, keepdim, *, dtype, operation, out=None):
                         xpu
                         and first_stage
                         and inp.dtype == torch.complex64
-                        # FP32 casts retain the stored real component. Reuse
-                        # this short-row fold for sum/mean, not real prod.
-                        and (
-                            dtype == torch.complex64
-                            or (xpu_sum and dtype == torch.float32)
-                        )
+                        # Casting complex64 to FP32 projects each element
+                        # onto its real component before reducing.
+                        and dtype in (torch.complex64, torch.float32)
                         and M > 1
                         and len(red_shape) == 1
                         and 2 <= N <= 8
