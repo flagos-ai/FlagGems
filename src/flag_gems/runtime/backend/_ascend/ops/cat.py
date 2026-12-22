@@ -156,8 +156,11 @@ def cat(
     dim: int = 0,
 ):
     # Fake, Meta, and functional tensors must use the shared graph registration.
+    # The vendor copy does not build an autograd graph for tracked inputs.
+    grad_enabled = torch.is_grad_enabled()
     if any(
-        _is_graph_tensor(t)
+        (grad_enabled and t.requires_grad)
+        or _is_graph_tensor(t)
         or t.ndim == 0
         or not t.is_contiguous()
         or t.numel() > 2**31 - 1
