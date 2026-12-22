@@ -255,6 +255,11 @@ logger = logging.getLogger(__name__)
 @triton.jit
 def sinc_func(x):
     dtype: tl.constexpr = tl.float64 if x.dtype == tl.float64 else tl.float32
+    if _ASCEND and (x.dtype == tl.float16 or x.dtype == tl.bfloat16):
+        # Match the rounding boundaries of the native phase and sine.
+        phase = (x.to(dtype) * _sinc_pi(x.dtype, dtype)).to(x.dtype).to(dtype)
+        numerator = sin(phase).to(x.dtype).to(dtype)
+        return tl.where(phase == 0.0, 1.0, numerator / phase)
     px = math.pi * x.to(dtype)
     value = sin(px) if x.dtype == tl.float64 else tl.sin(px)
     return tl.where(x.to(dtype) == 0.0, 1.0, value / px)
