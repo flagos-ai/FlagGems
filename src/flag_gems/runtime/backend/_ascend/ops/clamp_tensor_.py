@@ -191,6 +191,16 @@ def clamp_tensor_(A, mini=None, maxi=None, **kwargs):
     lo = _flat_bound(_as_tensor(mini, A), A) if has_lo else A
     hi = _flat_bound(_as_tensor(maxi, A), A) if has_hi else A
 
+    # Preserve the existing in-place bound validation above. Only take the
+    # strided FP64 route for the full-shape Tensor arguments accepted here.
+    if A.dtype == torch.float64:
+        from flag_gems.runtime.backend._ascend.clamp_fp64 import supports_tensor_bounds
+
+        if supports_tensor_bounds(A, mini, maxi) and lo.shape == hi.shape == A.shape:
+            from flag_gems.ops.clamp import clamp_tensor_ as generic_clamp_tensor_
+
+            return generic_clamp_tensor_(A, mini, maxi)
+
     if n < 1024:
         # TLE dsa.copy cannot lower tiny (especially 1-element) tiles.
         block = max(2, triton.next_power_of_2(n))

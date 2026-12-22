@@ -175,6 +175,14 @@ def clamp_tensor(A, mini=None, maxi=None, **kwargs):
     else:
         has_lo, has_hi = True, True
 
+    if A.dtype == torch.float64:
+        from flag_gems.runtime.backend._ascend.clamp_fp64 import supports_tensor_bounds
+
+        if supports_tensor_bounds(A, mini, maxi):
+            from flag_gems.ops.clamp import clamp_tensor as generic_clamp_tensor
+
+            return generic_clamp_tensor(A, mini, maxi)
+
     # The flat kernel assumes that each bound has an element for every input
     # element. Broadcasting instead needs the generic path's strided indexing.
     if any(bound is not None and bound.shape != A.shape for bound in (mini, maxi)):

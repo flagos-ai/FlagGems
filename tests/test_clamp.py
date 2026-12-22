@@ -195,6 +195,44 @@ def test_ascend_fp64_clamp_lone_nan_bound(lower_is_nan):
     utils.gems_assert_equal(actual_grad, expected_grad)
 
 
+@pytest.mark.clamp_tensor
+@pytest.mark.clamp_tensor_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend FP64 Tensor bounds"
+)
+@pytest.mark.parametrize("which", ["lower", "upper", "both"])
+@pytest.mark.parametrize("inplace", [False, True])
+def test_ascend_fp64_tensor_clamp(which, inplace):
+    source = (
+        torch.tensor(
+            [16777218.0, -0.0, -1.0, 1.0, -float("inf"), float("nan")],
+            dtype=torch.float64,
+        )
+        .reshape(2, 3)
+        .t()
+    )
+    lower = torch.tensor([16777217.0, -1.0], dtype=source.dtype)
+    upper = torch.tensor([[16777219.0], [-0.0], [float("nan")]], dtype=source.dtype)
+    if inplace:
+        lower = lower.expand_as(source).clone()
+        upper = upper.expand_as(source).clone()
+    lo = lower if which != "upper" else None
+    hi = upper if which != "lower" else None
+    expected = torch.clamp(source, min=lo, max=hi)
+    storage = source.neg().contiguous().to(flag_gems.device)
+    inp = storage._neg_view()
+    lo_dev = None if lo is None else lo.neg().to(flag_gems.device)._neg_view()
+    hi_dev = None if hi is None else hi.to(flag_gems.device)
+    if inplace:
+        actual = flag_gems.clamp_tensor_(inp, mini=lo_dev, maxi=hi_dev)
+        assert actual is inp and actual.is_neg()
+        utils.gems_assert_equal(storage.cpu(), expected.neg(), equal_nan=True)
+    else:
+        actual = flag_gems.clamp_tensor(inp, mini=lo_dev, maxi=hi_dev)
+        utils.gems_assert_equal(storage.cpu(), source.neg(), equal_nan=True)
+    utils.gems_assert_equal(actual, expected, equal_nan=True)
+
+
 @pytest.mark.clamp
 @pytest.mark.clamp_min
 @pytest.mark.clamp_max

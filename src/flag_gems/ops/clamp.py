@@ -126,6 +126,14 @@ def _clamp_impl(
         )
         return scalar_forward(A, mini, maxi, output, one_bound_op=one_bound_op)
     output = pointwise_output(operands, dtype, out)
+    if tensor_bounds and _is_ascend_fp64(A) and output.dtype == torch.float64:
+        from flag_gems.runtime.backend._ascend.clamp_fp64 import (
+            supports_tensor_bounds,
+            tensor_forward,
+        )
+
+        if supports_tensor_bounds(A, mini, maxi):
+            return tensor_forward(A, mini, maxi, output)
     # FP8 is the storage dtype. Widen once for comparison and write back
     # through the preallocated FP8 output, matching the original clamp path.
     scalar_dtype = torch.float32 if dtype in FP8_STORAGE_DTYPES else dtype

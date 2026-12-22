@@ -76,6 +76,48 @@ def _clamp_fp64_bits(
 
 
 @pointwise_dynamic(
+    is_tensor=[True, True, True, False, False, False, False, False, False],
+    dtypes=[
+        None,
+        None,
+        None,
+        tl.constexpr,
+        tl.constexpr,
+        tl.constexpr,
+        tl.constexpr,
+        tl.constexpr,
+        tl.constexpr,
+    ],
+    promotion_methods=[(0, 1, 2, "DEFAULT")],
+)
+@triton.jit
+def _clamp_fp64_tensor_bits(
+    x,
+    low,
+    high,
+    HAS_LOW: tl.constexpr,
+    HAS_HIGH: tl.constexpr,
+    NEG_IN: tl.constexpr,
+    NEG_LOW: tl.constexpr,
+    NEG_HIGH: tl.constexpr,
+    NEG_OUT: tl.constexpr,
+):
+    if NEG_IN:
+        x = x ^ (-0x8000000000000000)
+    if HAS_LOW:
+        if NEG_LOW:
+            low = low ^ (-0x8000000000000000)
+        x = _select_bound(x, low, True)
+    if HAS_HIGH:
+        if NEG_HIGH:
+            high = high ^ (-0x8000000000000000)
+        x = _select_bound(x, high, False)
+    if NEG_OUT:
+        x = x ^ (-0x8000000000000000)
+    return x
+
+
+@pointwise_dynamic(
     is_tensor=[True, True, False, False, False, False, False, False],
     dtypes=[
         None,
@@ -130,6 +172,41 @@ def _checked_bound(value):
 
 def _bound_bits(value):
     return 0 if value is None else scalar_payload(value, torch.float64)[0]
+
+
+def supports_tensor_bounds(inp, minimum, maximum):
+    return (
+        inp.device.type == "npu"
+        and inp.dtype == torch.float64
+        and all(
+            bound is None
+            or isinstance(bound, torch.Tensor)
+            and bound.dtype == torch.float64
+            for bound in (minimum, maximum)
+        )
+    )
+
+
+def tensor_forward(inp, minimum, maximum, out):
+    if out.numel() == 0:
+        return out
+    # Use real int64 views of every device operand, including 0-D bounds.
+    # Out-of-place and in-place calls share the same existing stride/broadcast
+    # checks in the pointwise launcher, without any FP64 vector instruction.
+    x = _raw_bits(inp)
+    _clamp_fp64_tensor_bits(
+        x,
+        x if minimum is None else _raw_bits(minimum),
+        x if maximum is None else _raw_bits(maximum),
+        minimum is not None,
+        maximum is not None,
+        inp.is_neg(),
+        minimum is not None and minimum.is_neg(),
+        maximum is not None and maximum.is_neg(),
+        out.is_neg(),
+        out0=_raw_bits(out),
+    )
+    return out
 
 
 def scalar_output(inp):
