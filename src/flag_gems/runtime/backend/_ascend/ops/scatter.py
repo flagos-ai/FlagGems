@@ -717,6 +717,15 @@ _SCATTER_REDUCE_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.bo
 
 def scatter(inp, dim, index, src, reduce=None):
     logger.debug("GEMS_ASCEND SCATTER")
+    # Normalize only scalar layouts. The existing kernels expect a real axis.
+    if min(inp.ndim, index.ndim, src.ndim) == 0 and all(
+        t.ndim <= 1 and t.numel() == 1 for t in (inp, index, src)
+    ):
+        if dim not in (-1, 0):
+            raise IndexError("dimension out of range for scalar scatter")
+        return scatter(
+            inp.reshape(1), dim, index.reshape(1), src.reshape(1), reduce=reduce
+        ).reshape(inp.shape)
     if reduce in LEGACY_REDUCTIONS and inp.dtype in _SCATTER_REDUCE_DTYPES:
         return _scatter_reduce_with_segments(
             inp, dim, index, src, LEGACY_REDUCTIONS[reduce], include_self=True
