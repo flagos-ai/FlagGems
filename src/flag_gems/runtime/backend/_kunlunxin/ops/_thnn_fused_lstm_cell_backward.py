@@ -22,11 +22,13 @@
 #
 # This override keeps the same math but recovers an affine address pattern.
 #
-# * Gates: one flat 1-D tile over ``batch * hidden`` lanes.  The gate columns
-#   follow ATen's ``(rows, 4, cols/4)`` workspace view, so a regular workspace
+# * Gates: one flat 1-D tile over ``batch * hidden`` lanes.  When the last
+#   workspace dimension is divisible by four the gate columns follow ATen's
+#   ``(rows, 4, cols/4)`` view, so a regular workspace
 #   (``gate_width == 4 * hidden``) resolves to the plain row-major gate layout
 #   and reshaped workspaces resolve identically to the native ATen reference
-#   (see the comment in the kernel).
+#   (see the comment in the kernel).  Other 2-D workspace shapes fall back to
+#   the generic flat layout, which keeps every offset in bounds.
 # * Bias: the generic kernel folds a masked tail straight into ``tl.sum``, and
 #   on this backend the masked tail lanes still take part in that reduction (they read
 #   past the end of the buffer), which inflates ``grad_biases``.  Here each
@@ -141,10 +143,12 @@ def _lstm_cell_backward_gates_kernel(
     H: tl.constexpr,
     CWS: tl.constexpr,
     HWS: tl.constexpr,
+    GATE_STEP: tl.constexpr,
     HAS_GRAD_HY: tl.constexpr,
     HAS_GRAD_CY: tl.constexpr,
     IS_FP64: tl.constexpr,
     GENERAL: tl.constexpr,
+    FLAT_LAYOUT: tl.constexpr,
     MASKED: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -152,31 +156,39 @@ def _lstm_cell_backward_gates_kernel(
     n = pid * BLOCK + tl.arange(0, BLOCK)
     mask = n < n_elements
 
-    # The workspace gate columns follow ATen's (rows, 4, cols/4) view: for the
-    # flat state index q = b * H + h (lane n), gate g lives at row q // HWS,
-    # column q % HWS, i.e. workspace offset row * CWS + g * HWS + col.  A flat
+    # The workspace gate columns follow ATen's (rows, 4, cols/4) view when the
+    # last dimension is divisible by four: for the flat state index
+    # q = b * H + h (lane n), gate g lives at row q // HWS, column q % HWS,
+    # i.e. workspace offset row * CWS + g * HWS + col.  A flat
     # (b * 4H + g * H + h) layout does NOT match the native ATen reference for
     # reshaped workspaces (measured on this stack: maxdiff 1.9..3.7 against
     # ~1e-7 for this view mapping) and breaks the reshaped_workspace tests.
     # For a regular workspace (HWS == H, CWS == 4 * H) this is the plain
     # row-major gate layout: n // H * 4H + n % H.
-    if GENERAL:
+    #
+    # When gate_width % 4 != 0 the (rows, 4, cols/4) view does not exist
+    # (cols/4 can be zero or leave lanes past the buffer); use the generic
+    # flat layout instead, where lane n = b * H + h stores gate g at
+    # b * 4H + g * H + h.
+    if FLAT_LAYOUT:
+        ws_off = (n // H) * (4 * H) + (n % H)
+    elif GENERAL:
         ws_off = (n // HWS) * CWS + (n % HWS)
     else:
         ws_off = (n // H) * CWS + (n % H)
 
     if MASKED:
         i_gate = tl.load(workspace_ptr + ws_off, mask=mask, other=0.0)
-        f_gate = tl.load(workspace_ptr + ws_off + HWS, mask=mask, other=0.0)
-        g_gate = tl.load(workspace_ptr + ws_off + 2 * HWS, mask=mask, other=0.0)
-        o_gate = tl.load(workspace_ptr + ws_off + 3 * HWS, mask=mask, other=0.0)
+        f_gate = tl.load(workspace_ptr + ws_off + GATE_STEP, mask=mask, other=0.0)
+        g_gate = tl.load(workspace_ptr + ws_off + 2 * GATE_STEP, mask=mask, other=0.0)
+        o_gate = tl.load(workspace_ptr + ws_off + 3 * GATE_STEP, mask=mask, other=0.0)
         cxv = tl.load(cx_ptr + n, mask=mask, other=0.0)
         cyv = tl.load(cy_ptr + n, mask=mask, other=0.0)
     else:
         i_gate = tl.load(workspace_ptr + ws_off)
-        f_gate = tl.load(workspace_ptr + ws_off + HWS)
-        g_gate = tl.load(workspace_ptr + ws_off + 2 * HWS)
-        o_gate = tl.load(workspace_ptr + ws_off + 3 * HWS)
+        f_gate = tl.load(workspace_ptr + ws_off + GATE_STEP)
+        g_gate = tl.load(workspace_ptr + ws_off + 2 * GATE_STEP)
+        o_gate = tl.load(workspace_ptr + ws_off + 3 * GATE_STEP)
         cxv = tl.load(cx_ptr + n)
         cyv = tl.load(cy_ptr + n)
 
@@ -226,9 +238,9 @@ def _lstm_cell_backward_gates_kernel(
     tgt = grad_gates_ptr.dtype.element_ty
     if MASKED:
         tl.store(grad_gates_ptr + ws_off, grad_i.to(tgt), mask=mask)
-        tl.store(grad_gates_ptr + ws_off + HWS, grad_f.to(tgt), mask=mask)
-        tl.store(grad_gates_ptr + ws_off + 2 * HWS, grad_g.to(tgt), mask=mask)
-        tl.store(grad_gates_ptr + ws_off + 3 * HWS, grad_o.to(tgt), mask=mask)
+        tl.store(grad_gates_ptr + ws_off + GATE_STEP, grad_f.to(tgt), mask=mask)
+        tl.store(grad_gates_ptr + ws_off + 2 * GATE_STEP, grad_g.to(tgt), mask=mask)
+        tl.store(grad_gates_ptr + ws_off + 3 * GATE_STEP, grad_o.to(tgt), mask=mask)
         tl.store(
             grad_cx_ptr + n,
             grad_cx.to(grad_cx_ptr.dtype.element_ty),
@@ -236,9 +248,9 @@ def _lstm_cell_backward_gates_kernel(
         )
     else:
         tl.store(grad_gates_ptr + ws_off, grad_i.to(tgt))
-        tl.store(grad_gates_ptr + ws_off + HWS, grad_f.to(tgt))
-        tl.store(grad_gates_ptr + ws_off + 2 * HWS, grad_g.to(tgt))
-        tl.store(grad_gates_ptr + ws_off + 3 * HWS, grad_o.to(tgt))
+        tl.store(grad_gates_ptr + ws_off + GATE_STEP, grad_f.to(tgt))
+        tl.store(grad_gates_ptr + ws_off + 2 * GATE_STEP, grad_g.to(tgt))
+        tl.store(grad_gates_ptr + ws_off + 3 * GATE_STEP, grad_o.to(tgt))
         tl.store(grad_cx_ptr + n, grad_cx.to(grad_cx_ptr.dtype.element_ty))
 
 
@@ -369,12 +381,14 @@ def _lstm_cell_backward_bias_cast_kernel(
 # Flat launcher cache.  The kernels above take a few microseconds on device,
 # so the per-launch Python dispatch is the dominant cost on small shapes.  The
 # driver's flat launcher takes the compiled kernel ABI directly; binding it
-# once per (kernel, signature, grid) cuts the host cost several-fold.  When the
-# runtime does not expose it, the normal JIT launch is used instead.
+# once per (kernel, signature, grid) cuts the host cost several-fold.  The
+# driver's cache is keyed by the current device and ``acquire`` also returns
+# the caller's current stream, so this module caches neither device nor stream:
+# every replay re-acquires both.  When the runtime does not expose the cache,
+# the normal JIT launch is used instead.
 # ---------------------------------------------------------------------------
 _FLAT_LAUNCHERS = None
 _FLAT_RESOLVED = False
-_FLAT_PLANS = {}
 
 
 def _flat_launchers():
@@ -390,11 +404,16 @@ def _flat_launchers():
 
 
 def _flat_launch(kernel_fn, key, operands):
-    """Replay a bound flat launch; returns False when not bound yet."""
-    plan = _FLAT_PLANS.get((kernel_fn, key))
-    if plan is None:
+    """Replay a bound flat launch on the current device and stream."""
+    launchers = _flat_launchers()
+    if launchers is None:
         return False
-    launch, stream = plan
+    try:
+        launch, stream = launchers.acquire(kernel_fn, key)
+    except Exception:  # noqa: BLE001 - older runtimes have no flat launcher
+        return False
+    if launch is None:
+        return False
     launch(stream, *operands())
     return True
 
@@ -408,11 +427,8 @@ def _bind_flat(kernel_fn, key, grid, result):
         return
     try:
         launchers.bind(kernel_fn, key, kernel, grid)
-        launch, stream = launchers.acquire(kernel_fn, key)
-        if launch is not None:
-            _FLAT_PLANS[(kernel_fn, key)] = (launch, stream)
     except Exception:  # noqa: BLE001 - fall back to the normal launch path
-        _FLAT_PLANS.pop((kernel_fn, key), None)
+        pass
 
 
 def _validate_inputs(grad_hy, grad_cy, cx, cy, workspace):
@@ -484,10 +500,12 @@ def _launch_gates(
     hidden_size,
     gate_width,
     hidden_ws,
+    gate_step,
     has_grad_hy,
     has_grad_cy,
     is_fp64,
     general,
+    flat_layout,
     masked,
     block,
 ):
@@ -501,10 +519,12 @@ def _launch_gates(
         hidden_size,
         gate_width,
         hidden_ws,
+        gate_step,
         has_grad_hy,
         has_grad_cy,
         is_fp64,
         general,
+        flat_layout,
         masked,
         block,
         grid,
@@ -536,10 +556,12 @@ def _launch_gates(
         hidden_size,
         gate_width,
         hidden_ws,
+        GATE_STEP=gate_step,
         HAS_GRAD_HY=has_grad_hy,
         HAS_GRAD_CY=has_grad_cy,
         IS_FP64=is_fp64,
         GENERAL=general,
+        FLAT_LAYOUT=flat_layout,
         MASKED=masked,
         BLOCK=block,
         num_warps=4,
@@ -722,12 +744,17 @@ def _launch_tle_bias(grad_gates, grad_bias, rows, gate_width, nblock, kblock):
 def _compute_fused_lstm_cell_backward(grad_hy, grad_cy, cx, cy, workspace, has_bias):
     """Launch the affine kernels and return ``(grad_gates, grad_cx, grad_biases)``.
 
-    Shared by the five-output wrapper and the three-output ``_impl`` entry point;
+    Called only by the five-output ``_thnn_fused_lstm_cell_backward`` wrapper in
+    this module; the three-output ``_impl`` entry point is a separate
+    implementation (``_thnn_fused_lstm_cell_backward_impl.py``).
     ``grad_biases`` is ``None`` when ``has_bias`` is false.
     """
     batch_size, hidden_size = cx.shape
     rows, gate_width = workspace.shape
-    hidden_ws = gate_width // 4
+    # The (rows, 4, cols/4) view mapping only exists when gate_width is a
+    # multiple of four; other 2-D workspace shapes use the generic flat layout.
+    view_2d = gate_width % 4 == 0
+    hidden_ws = gate_width // 4 if view_2d else 1
     is_fp64 = workspace.dtype == torch.float64
 
     workspace_c = _as_contiguous(workspace)
@@ -739,7 +766,9 @@ def _compute_fused_lstm_cell_backward(grad_hy, grad_cy, cx, cy, workspace, has_b
     has_grad_cy = grad_cy is not None
 
     n_elements = batch_size * hidden_size
-    general = hidden_ws != hidden_size
+    general = view_2d and hidden_ws != hidden_size
+    flat_layout = not view_2d
+    gate_step = hidden_ws if general else hidden_size
     block = min(triton.next_power_of_2(max(n_elements, 1)), 8192)
     if workspace.dtype in (torch.float16, torch.bfloat16) and n_elements >= 524288:
         block = 16384
@@ -779,10 +808,12 @@ def _compute_fused_lstm_cell_backward(grad_hy, grad_cy, cx, cy, workspace, has_b
                 hidden_size,
                 gate_width,
                 hidden_ws,
+                gate_step,
                 has_grad_hy,
                 has_grad_cy,
                 is_fp64,
                 general,
+                flat_layout,
                 masked,
                 block,
             )
