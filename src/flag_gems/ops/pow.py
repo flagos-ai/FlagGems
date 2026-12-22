@@ -136,19 +136,23 @@ def tensor_tensor_exponent_gradient(x, exponent, result, g):
     return (g.to(compute) * tl.where((a == 0) & (e >= 0), 0, scale)).to(dtype)
 
 
+_ASCEND = tl.constexpr(device.vendor_name == "ascend")
+
+
 @pointwise_dynamic(
-    is_tensor=[True, False, True, False], promotion_methods=[(0, 2, "BOOL_TO_LONG")]
+    is_tensor=[True, False, True, False, False],
+    promotion_methods=[(0, 2, "BOOL_TO_LONG")],
 )
 @triton.jit
-def tensor_scalar_gradient(x, exponent, g, multiplier):
+def tensor_scalar_gradient(x, exponent, g, multiplier, power_exponent):
     dtype: tl.constexpr = g.dtype
     compute: tl.constexpr = tl.float64 if dtype == tl.float64 else tl.float32
     a = x.to(compute)
-    power = (
-        libdevice.pow(a, (exponent.to(compute) - 1).to(dtype).to(compute))
-        .to(dtype)
-        .to(compute)
-    )
+    if _ASCEND and dtype == tl.float16:
+        e = power_exponent.to(compute)
+    else:
+        e = (exponent.to(compute) - 1).to(dtype).to(compute)
+    power = libdevice.pow(a, e).to(dtype).to(compute)
     scale = (multiplier.to(compute) * power).to(dtype).to(compute)
     return tl.where(exponent == 0, 0, g.to(compute) * scale).to(dtype)
 
@@ -397,12 +401,17 @@ class _PowTensorScalar(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         (x,) = ctx.saved_tensors
-        # Cast the multiplier separately, before entering the fused kernel.
-        # Rounding the original exponent would also change pow(x, e - 1).
+        # CANN converts e and e-1 to half independently. Materialize both
+        # scalar operands before fusion so the compiler cannot elide a cast.
         multiplier = ctx.exponent
+        power_exponent = 0.0
         if x.device.type == "npu" and grad.dtype == torch.float16:
-            multiplier = _half_scalar(multiplier)
-        return tensor_scalar_gradient(x, ctx.exponent, grad, multiplier), None
+            multiplier = _half_scalar(ctx.exponent)
+            power_exponent = _half_scalar(ctx.exponent - 1)
+        return (
+            tensor_scalar_gradient(x, ctx.exponent, grad, multiplier, power_exponent),
+            None,
+        )
 
 
 class _PowScalarTensor(torch.autograd.Function):
