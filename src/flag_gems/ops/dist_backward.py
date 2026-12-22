@@ -44,8 +44,8 @@ logger = logging.getLogger(__name__)
 #
 #     p == 1     grad = g * sign(diff)
 #     p == 2     grad = g * diff / dist
-#     p == inf   grad = g * sign(diff) / global_count(|diff| == dist) at the maxima
-#     p == -inf  grad = g * sign(diff) / global_count(|diff| == dist) at the minima
+#     p == inf   grad = g * sign(diff) / global_count(|diff| == max|.|) at the maxima
+#     p == -inf  grad = g * sign(diff) / global_count(|diff| == min|.|) at the minima
 #     p == 0     not differentiable (ATen raises); we raise as well
 #
 # Where ``diff == 0`` the true gradient is 0 for every finite p: ``sign(0) == 0``
@@ -62,9 +62,41 @@ logger = logging.getLogger(__name__)
 # The p = +/-inf gradient splits the upstream scalar over the GLOBAL tie
 # count, so the count is computed by a dedicated reduction kernel
 # (``_dist_backward_count_kernel``) before the elementwise kernel divides
-# by it. Broadcasting/strided inputs are not yet supported (see the
-# NotImplementedError in ``dist_backward``).
+# by it. The extreme magnitude is recomputed from the inputs in the
+# accumulate dtype (fp64 reference convention) rather than read from the
+# forward scalar: for sub-fp64 inputs the bf16/fp16 forward rounds both the
+# difference and the scalar, which can create or destroy ties in the
+# ``|diff| == dist`` comparison and misplace the gradient. Broadcasting/
+# strided inputs are not yet supported (see the NotImplementedError in
+# ``dist_backward``).
 # ---------------------------------------------------------------------------
+
+
+@libentry()
+@triton.jit
+def _dist_backward_extreme_kernel(
+    self_ptr,
+    other_ptr,
+    extreme_ptr,  # global extreme |diff| (1-element tensor)
+    n_elements,
+    IS_INF: tl.constexpr,  # p == +inf: reduce max
+    IS_NINF: tl.constexpr,  # p == -inf: reduce min
+    BLOCK: tl.constexpr,
+):
+    acc_dtype = tl.float64 if self_ptr.type.element_ty == tl.float64 else tl.float32
+    pid = tl.program_id(axis=0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n_elements
+
+    a = tl.load(self_ptr + offs, mask=mask, other=0.0).to(acc_dtype)
+    b = tl.load(other_ptr + offs, mask=mask, other=0.0).to(acc_dtype)
+    abs_diff = tl.abs(a - b)
+    if IS_INF:
+        block_extreme = tl.max(tl.where(mask, abs_diff, -float("inf")))
+        tl.atomic_max(extreme_ptr, block_extreme)
+    else:
+        block_extreme = tl.min(tl.where(mask, abs_diff, float("inf")))
+        tl.atomic_min(extreme_ptr, block_extreme)
 
 
 @libentry()
@@ -72,26 +104,21 @@ logger = logging.getLogger(__name__)
 def _dist_backward_count_kernel(
     self_ptr,
     other_ptr,
-    dist_ptr,  # forward scalar output (0-dim tensor)
+    extreme_ptr,  # global extreme |diff| in acc_dtype (1-element tensor)
     count_ptr,  # global tie counter (1-element tensor)
     n_elements,
-    IS_INF: tl.constexpr,  # p == +inf
-    IS_NINF: tl.constexpr,  # p == -inf
     BLOCK: tl.constexpr,
 ):
+    acc_dtype = tl.float64 if self_ptr.type.element_ty == tl.float64 else tl.float32
     pid = tl.program_id(axis=0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n_elements
 
-    dist = tl.load(dist_ptr)
-    a_raw = tl.load(self_ptr + offs, mask=mask, other=0.0)
-    b_raw = tl.load(other_ptr + offs, mask=mask, other=0.0)
-    diff_raw = a_raw - b_raw
-    abs_diff_raw = tl.abs(diff_raw)
-    # The comparison runs in the input dtype: the ATen forward derives
-    # ``dist`` from a same-dtype difference, so the equality is only exact
-    # there.
-    match = abs_diff_raw == dist.to(abs_diff_raw.dtype)
+    extreme = tl.load(extreme_ptr).to(acc_dtype)
+    a = tl.load(self_ptr + offs, mask=mask, other=0.0).to(acc_dtype)
+    b = tl.load(other_ptr + offs, mask=mask, other=0.0).to(acc_dtype)
+    abs_diff = tl.abs(a - b)
+    match = abs_diff == extreme
     block_count = tl.sum(tl.where(match & mask, 1, 0))
     tl.atomic_add(count_ptr, block_count)
 
@@ -102,7 +129,8 @@ def _dist_backward_kernel(
     grad_ptr,  # upstream gradient (0-dim tensor)
     self_ptr,
     other_ptr,
-    dist_ptr,  # forward scalar output (0-dim tensor)
+    dist_ptr,  # forward scalar output (0-dim tensor), p=2 and general-p only
+    extreme_ptr,  # global extreme |diff| in acc_dtype (1-element tensor)
     count_ptr,  # global tie count (1-element tensor, +/-inf path only)
     grad_self_ptr,
     grad_other_ptr,
@@ -123,11 +151,8 @@ def _dist_backward_kernel(
     # accuracy for sub-fp64 inputs.
     acc_dtype = tl.float64 if self_ptr.type.element_ty == tl.float64 else tl.float32
     g = tl.load(grad_ptr).to(acc_dtype)
-    dist = tl.load(dist_ptr).to(acc_dtype)
-    a_raw = tl.load(self_ptr + offs, mask=mask, other=0.0)
-    b_raw = tl.load(other_ptr + offs, mask=mask, other=0.0)
-    a = a_raw.to(acc_dtype)
-    b = b_raw.to(acc_dtype)
+    a = tl.load(self_ptr + offs, mask=mask, other=0.0).to(acc_dtype)
+    b = tl.load(other_ptr + offs, mask=mask, other=0.0).to(acc_dtype)
     diff = a - b
     abs_diff = tl.abs(diff)
     # sign(x) = (x > 0) - (x < 0); NaN yields 0, matching torch.sign.
@@ -137,16 +162,19 @@ def _dist_backward_kernel(
         # dist == max (or min) |diff|: the gradient lives only at the extreme
         # element(s) and the upstream scalar is split evenly over the GLOBAL
         # tie count, so each maximizer/minimizer receives g / count exactly,
-        # matching ATen (grad 0.5/0.5 for two maxima). The comparison runs in
-        # the input dtype: the ATen forward derives ``dist`` from a
-        # same-dtype difference, so the equality is only exact there.
-        diff_raw = a_raw - b_raw
-        abs_diff_raw = tl.abs(diff_raw)
-        match = abs_diff_raw == dist.to(abs_diff_raw.dtype)
+        # matching ATen (grad 0.5/0.5 for two maxima). Both the extreme value
+        # and the per-element comparison run in the accumulate dtype, i.e. on
+        # the exact difference: for sub-fp64 inputs a comparison against the
+        # rounded forward scalar in the input dtype can create or destroy
+        # ties through bf16/fp16 rounding and misplace the gradient, while
+        # the fp64 autograd reference the tests compare against always picks
+        # the exact extreme.
+        extreme = tl.load(extreme_ptr).to(acc_dtype)
+        match = abs_diff == extreme
         count = tl.load(count_ptr).to(acc_dtype)
         val = tl.where(
             match,
-            g * ((diff_raw > 0).to(acc_dtype) - (diff_raw < 0).to(acc_dtype)) / count,
+            g * sgn / count,
             0.0,
         )
     elif p == 1.0:
@@ -154,11 +182,15 @@ def _dist_backward_kernel(
     elif p == 2.0:
         # ATen norm_backward p==2: grad * (diff / norm).masked_fill_(norm == 0,
         # 0).  When the forward distance underflows to zero, the quotient
-        # would be +/-inf (diff is nonzero there), so mask it to 0.
+        # would be +/-inf (diff is nonzero there), so mask it to 0. ``dist``
+        # stays the forward scalar here: the quotient needs the very norm the
+        # forward produced.
+        dist = tl.load(dist_ptr).to(acc_dtype)
         val = tl.where(dist == 0.0, 0.0, g * diff / dist)
     else:
         # |x| ** q is decomposed as exp2(q * log2(|x|)): tl_extra_shim.pow is too
         # heavy for an elementwise inner loop.
+        dist = tl.load(dist_ptr).to(acc_dtype)
         q = p - 1.0
         mag = tl_extra_shim.exp2(q * tl_extra_shim.log2(abs_diff))
         denom = tl_extra_shim.exp2(q * tl_extra_shim.log2(dist))
@@ -234,29 +266,50 @@ def dist_backward(
     grid = (triton.cdiv(n_elements, BLOCK),)
     with torch_device_fn.device(self.device):
         if IS_INF or IS_NINF:
-            # Phase 1: the GLOBAL tie count. The p = +/-inf gradient divides
-            # the upstream scalar by the number of maxima/minima over the
-            # whole tensor, so it must be known before the elementwise pass
-            # (per-block counts would each divide by their local count and
-            # overshoot for ties spanning blocks).
-            global_count = torch.zeros(1, dtype=torch.int32, device=self.device)
-            _dist_backward_count_kernel[grid](
+            # ATen norm_backward p==inf: grad * sign(self) masked to the
+            # elements attaining max |self|, then scale_grad_by_count divides
+            # by the GLOBAL count of maxima (p==-inf: min |self| likewise).
+            # The extreme is recomputed from the inputs in the accumulate
+            # dtype instead of reading the forward scalar: for sub-fp64
+            # inputs the bf16/fp16 forward rounds both the difference and
+            # the scalar, which can create or destroy ties in the equality
+            # test and misplace the gradient (the fp64 autograd reference
+            # always picks the exact extreme).
+            acc_dtype = torch.float64 if self.dtype == torch.float64 else torch.float32
+            init = -float("inf") if IS_INF else float("inf")
+            extreme = torch.full((1,), init, dtype=acc_dtype, device=self.device)
+            _dist_backward_extreme_kernel[grid](
                 self,
                 other,
-                dist,
-                global_count,
+                extreme,
                 n_elements,
                 IS_INF=IS_INF,
                 IS_NINF=IS_NINF,
                 BLOCK=BLOCK,
             )
+            # Phase 2: the GLOBAL tie count against the exact extreme. Must
+            # be known before the elementwise pass (per-block counts would
+            # each divide by their local count and overshoot for ties
+            # spanning blocks).
+            global_count = torch.zeros(1, dtype=torch.int32, device=self.device)
+            _dist_backward_count_kernel[grid](
+                self,
+                other,
+                extreme,
+                global_count,
+                n_elements,
+                BLOCK=BLOCK,
+            )
+            extreme_arg = extreme
         else:
             global_count = None
+            extreme_arg = dist  # unused placeholder, keeps the signature uniform
         _dist_backward_kernel[grid](
             grad,
             self,
             other,
             dist,
+            extreme_arg,
             global_count,
             grad_self,
             grad_other,
