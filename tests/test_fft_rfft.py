@@ -240,7 +240,12 @@ def test_fft_rfft_zero_dim_input():
 )
 def test_fft_rfft_rejects_complex():
     """``rfft`` is the real-input transform, so complex input is refused."""
-    inp = _real((2, 16)).to(torch.complex64)
+    if flag_gems.vendor_name == "ascend":
+        inp = torch.view_as_complex(
+            torch.randn(2, 16, 2, dtype=torch.float32, device=DEVICE)
+        )
+    else:
+        inp = _real((2, 16)).to(torch.complex64)
     with pytest.raises(RuntimeError, match="real input"):
         flag_gems.fft_rfft(inp)
 

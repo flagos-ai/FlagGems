@@ -134,11 +134,19 @@ def test_fft_c2r_backward_matches_irfft_autograd(norm):
     N = 16
     grad = torch.randn(4, N, dtype=torch.float32, device=DEVICE)
     n_onesided = N // 2 + 1
+    # Ascend's random_ has no complex64 kernel; run the reference autograd
+    # chain on CPU where complex64 is fully supported.
+    ref_device = "cpu" if flag_gems.vendor_name == "ascend" else DEVICE
     x = torch.randn(
-        4, n_onesided, dtype=torch.complex64, device=DEVICE, requires_grad=True
+        4,
+        n_onesided,
+        dtype=torch.complex64,
+        device=ref_device,
+        requires_grad=True,
     )
     y = torch.fft.irfft(x, n=N, dim=-1, norm=NORM_STR[norm])
-    loss = (y * grad).sum()
+    ref_grad = grad.cpu() if ref_device == "cpu" else grad
+    loss = (y * ref_grad).sum()
     gx = torch.autograd.grad(loss, x)[0]
     res = flag_gems.fft_c2r_backward(grad, -1, norm)
     utils.gems_assert_close(res.cpu(), gx.cpu(), gx.dtype)
@@ -186,7 +194,14 @@ def test_fft_c2r_backward_empty():
 
 @pytest.mark.fft_c2r_backward
 def test_fft_c2r_backward_rejects_complex_input():
-    grad = torch.randn(2, 4, dtype=torch.complex64, device=DEVICE)
+    if flag_gems.vendor_name == "ascend":
+        # Ascend normal_ has no complex64 kernel; build the complex tensor from
+        # a real allocation the same way the operator produces its output.
+        grad = torch.view_as_complex(
+            torch.randn(2, 4, 2, dtype=torch.float32, device=DEVICE)
+        )
+    else:
+        grad = torch.randn(2, 4, dtype=torch.complex64, device=DEVICE)
     with pytest.raises(RuntimeError, match="real"):
         flag_gems.fft_c2r_backward(grad, -1, 0)
 
