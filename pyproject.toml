@@ -65,7 +65,8 @@ classifiers = [
 ]
 
 dependencies = [
-    "packaging>=26.0",
+    # NGC images include DALI, which requires packaging<=25.0.
+    "packaging>=25.0",
     "PyYAML==6.0.1",
     "sqlalchemy>=1.4.31,<2.1",
     # python 3.10 requires numpy < 2, while upper layer requires numpy>2 ..
@@ -92,6 +93,15 @@ ascend-cann900 = [
     "torch-npu==2.10.0",
     "torchaudio==2.10.0+cpu",
     "torchvision==0.25.0+cpu",
+    "decorator==5.2.1",
+    "attrs==25.3.0",
+    "psutil==7.0.0",
+    "flagtree==0.7.1a1+ascend3.5",
+]
+
+ascend-flagos = [
+    "numpy==1.26.4",
+    "torch==2.10.0+cpu",
     "decorator==5.2.1",
     "attrs==25.3.0",
     "psutil==7.0.0",

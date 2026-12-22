@@ -173,6 +173,7 @@ from ._foreach_tanh import _foreach_tanh as _foreach_tanh
 from ._foreach_tanh_ import _foreach_tanh_ as _foreach_tanh_
 from ._foreach_trunc import _foreach_trunc as _foreach_trunc
 from ._foreach_trunc_ import _foreach_trunc_ as _foreach_trunc_
+from ._fused_rms_norm import _fused_rms_norm as _fused_rms_norm
 from ._fused_rms_norm_backward import (
     _fused_rms_norm_backward as _fused_rms_norm_backward,
 )
@@ -194,6 +195,7 @@ from .addmv_ import addmv_
 from .addr import addr
 from .any import any, any_dim, any_dims
 from .arccosh_ import arccosh_
+from .argmax import argmax
 from .argsort import argsort
 from .as_strided_scatter import as_strided_scatter
 from .attention import (  # noqa: F401
@@ -272,6 +274,7 @@ from .gcd_ import gcd_
 from .gelu import gelu, gelu_, gelu_backward
 from .greater_ import greater_
 from .grid_sampler_3d import grid_sampler_3d
+from .grouped_gemm_w8a8 import grouped_gemm_w8a8
 from .hadamard_transform import hadamard_transform  # noqa: F401
 from .hardsigmoid_backward import hardsigmoid_backward
 from .hash_tensor import hash_tensor
@@ -560,6 +563,7 @@ __all__ = [
     "_foreach_tanh_",
     "_foreach_trunc",
     "_foreach_trunc_",
+    "_fused_rms_norm",
     "_fused_rms_norm_backward",
     "_masked_scale",
     "_native_batch_norm_legit_no_training",
@@ -583,6 +587,7 @@ __all__ = [
     "any_dim",
     "any_dims",
     "arccosh_",
+    "argmax",
     "argsort",
     "as_strided_scatter",
     "avg_pool1d",
@@ -652,6 +657,7 @@ __all__ = [
     "gelu_backward",
     "greater_",
     "grid_sampler_3d",
+    "grouped_gemm_w8a8",
     "hadamard_transform",
     "hardsigmoid_backward",
     "hash_tensor",

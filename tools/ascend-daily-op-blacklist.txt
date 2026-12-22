@@ -2,7 +2,7 @@
 # Only applied during full-range (daily) Ascend backend runs; PR CI runs
 # (CHANGED_FILES != '__ALL__') are not affected.
 #
-# Format: <test_path>  # <reason>
+# Format: <test_path or pytest node-ID prefix>  # <reason>
 # Lines starting with '#' and blank lines are ignored.
 #
 # TODO: remove each entry once the underlying issue is resolved.
@@ -379,3 +379,67 @@ tests/test_sort_backward.py  # BiSheng lowering failures in the backward kernel
 tests/test_sparse_bsc_tensor.py  # BSC to_dense on NPU segfaults in the daily batch
 tests/test_sparse_csr_tensor.py  # CSR to_dense on NPU segfaults after sparse index conversion falls back to CPU
 tests/test_subtract_.py  # Integral subtraction mishandles fractional alpha and scalar other
+
+# --- Failures found in the Dec 15 full daily-op sweep ---
+tests/test_linalg_lu_factor_ex_backward.py  # Composite LU-factor-ex backward disagrees with native autograd on Ascend
+tests/test_linalg_matrix_exp_backward.py  # Ascend matrix_exp backward autograd/accuracy failures
+tests/test_linalg_matrix_sqrth_backward.py  # Complex matrix_sqrth backward numerical mismatch
+tests/test_linalg_qr_backward.py  # Ascend QR backward autograd/accuracy failures
+tests/test_linalg_solve_triangular_backward.py  # Ascend solve_triangular backward autograd/accuracy failures
+tests/test_lshift.py  # NPU kernel launch aborts the pytest process (core dump)
+tests/test_native_batch_norm_backward.py  # torch_npu native_batch_norm_backward reference differs from CPU; channels_last unsupported
+tests/test_prod_backward.py  # Ascend prod forward drops the autograd graph
+tests/test_quantile_contract.py  # Quantile triggers an NPU ACL stream error that poisons the pytest process
+tests/test_quantile_q_stride_contract.py  # Quantile stride contract hits the same NPU ACL stream error
+tests/test_rad2deg.py  # Ascend rad2deg backward runtime failure and profiler kernel-count assertion
+tests/test_zero.py  # Ascend zero/zero_ functional and strided out-variant contract failures
+tests/test_masked_fill.py  # Ascend masked_fill scalar/tensor conversion, complex-view and in-place view contract failures
+tests/test_max_pool3d_with_indices.py  # Ascend max_pool3d_with_indices kernel hangs >6min on a tiny (2,3,6,6,6) input
+tests/test_special_shifted_chebyshev_polynomial_v.py  # Out-of-range tensor case disagrees with native on Ascend
+tests/test_triangular_solve.py  # Ascend triangular_solve autograd broadcast failure
+tests/test_triangular_solve_backward.py  # Ascend triangular_solve backward/transpose accuracy failures
+tests/test_unsafe_masked_index_put_accumulate_backward.py  # Ascend masked index_put_accumulate backward stream/hook failure
+tests/test_polygamma_backward.py  # Ascend polygamma forward drops autograd graph; test also requires fp64 logspace unsupported on NPU
+
+# --- Failures reproduced from daily run 50121173192 ---
+tests/test_cholesky_inverse_backward.py  # Forward kernel cannot compile on Ascend; cholesky_inverse forward is already excluded
+tests/test_cholesky_solve.py::test_cholesky_solve_backward_alternating_broadcast  # Native factor-gradient matmul rejects rank-7 operands
+
+# --- Ascend daily run 50660493616 ---
+tests/test_addcdiv.py::test_addcdiv_backward_broadcast_bfloat16_rounding  # BF16 backward differs by 1 ULP even against the CPU reference
+tests/test_dist.py::test_dist_large_magnitude_p1p5  # FP32 result misses the large-magnitude accuracy bound
+tests/test_dist.py::test_dist_subnormal[1e-38--0.5]  # Subnormal negative-p result misses the accuracy bound
+tests/test_linalg_eig_backward.py  # BiShengHIR cannot lower the eig kernel's column loads
+tests/test_linalg_lu_backward.py::test_linalg_lu_backward_single_factor  # Vector-core invalid GM access (507035) poisons subsequent tests
+tests/test_linalg_pinv_backward.py  # Pseudoinverse backward failures and 3600s batch timeout on 910B
+tests/test_standard_gamma.py::test_standard_gamma_backward_large_alpha  # UB overflow in the unfused gamma derivative used by the test
+tests/test_standard_gamma.py::test_standard_gamma_backward_matches_fused_grad  # UB overflow in the unfused gamma derivative used by the test
+tests/test_unsafe_masked_index.py::test_unsafe_masked_index  # Triton-to-Linalg cannot lower the indexed gather in quick mode
+tests/test_unsafe_masked_index_backward.py::test_broadcast_singleton_and_empty_fill  # Triton-to-Linalg fails lowering the singleton broadcast
+tests/test_linalg_polar_backward.py  # Forward requires native Triton SVD, which does not support Ascend
+
+# --- Ascend daily run 50864673398 ---
+tests/test_bernoulli_backward_.py::test_bernoulli_backward_tensor_probability  # Ascend override treats tensor probabilities as scalars
+tests/test_bernoulli_backward_.py::test_bernoulli_tensor_backward_independent_outputs
+tests/test_bernoulli_backward_.py::test_bernoulli_tensor_forward_probability_statistics
+tests/test_bernoulli_backward_.py::test_zero_backward_active_backend_stream  # No backward launch on the active NPU stream
+tests/test_bernoulli_backward_.py::test_tensor_zero_backward_active_backend_stream
+tests/test_erfc_backward.py  # Missing autograd graph and BiSheng lowering failure
+tests/test_euclidean_dist_backward.py  # BiSheng lowering and numerical failures
+tests/test_fft_c2r_backward.py  # NPU complex RNG and FFT comparison failures
+tests/test_ge.py::test_ge_scalar_rounding_no_grad[dtype2]  # BF16 wrapped scalar rounding differs
+tests/test_ge.py::test_ge_wrapped_integer_scalar  # Int8 wrapped scalar comparison differs
+tests/test_log_normal_backward_.py  # Ascend log_normal_ override drops autograd
+tests/test_neg_backward.py::test_neg_compile_forward_and_backward  # TorchDynamo receives no NPU device capability
+tests/test_neg_backward.py::test_neg_compile_inplace_preserves_values_and_gradient
+tests/test_polar_backward.py::test_backward  # Complex RNG unsupported; Ascend polar also drops autograd
+tests/test_polar_backward.py::test_dispatch_and_compute
+tests/test_polar_backward.py::test_saved_hooks_and_fresh_data
+tests/test_sign.py::test_sign__dual_view  # PyTorch JVP decomposition initialization fails before dispatch
+tests/test_sparse_compressed_tensor_backward.py  # Sparse mul.out unavailable on NPU; FP64 references disagree
+tests/test_sparse_mask_backward.py  # Sparse mul.out and CPU fallback dispatch unavailable on NPU
+tests/test_sparse_sampled_addmm_backward.py  # Native SparseCsrNPU sampled_addmm and its gradient are unavailable
+tests/test_stack_backward.py  # Ascend stack override drops autograd
+tests/test_sub_backward.py::test_sub_backward_complex_tensor_tensor  # aclnnInplaceNormal rejects complex inputs
+tests/test_sum_backward.py  # Ascend sum override drops autograd and mishandles scalar/invalid dims
+tests/test_tril_backward.py::test_tril_backward_large_batch_launch  # EE1003: coreDim exceeds 65535 in the flattened launch

@@ -132,19 +132,19 @@ class _GeScalarBackwardBenchmark(_GeBackwardBenchmark):
 
 
 def _torch_tensor_backward(receiver, other):
-    return torch.ops.aten.ge_.Tensor(receiver * 2, other)
+    return torch.ops.aten.ge_.Tensor(receiver.clone(), other)
 
 
 def _gems_tensor_backward(receiver, other):
-    return flag_gems.ge_tensor_(receiver * 2, other)
+    return flag_gems.ge_tensor_(receiver.clone(), other)
 
 
 def _torch_scalar_backward(receiver, other):
-    return torch.ops.aten.ge_.Scalar(receiver * 2, other)
+    return torch.ops.aten.ge_.Scalar(receiver.clone(), other)
 
 
 def _gems_scalar_backward(receiver, other):
-    return flag_gems.ge_scalar_(receiver * 2, other)
+    return flag_gems.ge_scalar_(receiver.clone(), other)
 
 
 @pytest.mark.ge_
