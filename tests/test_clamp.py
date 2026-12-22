@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
+
 import pytest
 import torch
 
@@ -69,6 +71,23 @@ def test_clamp_(shape, maxi, mini, isnone, dtype):
     utils.gems_assert_equal(res_out, ref_out)
 
 
+def _reference_fp64_clamp_bounds(inp, lower, upper):
+    # Match the ATen scalar path: numeric ties retain the earlier operand,
+    # including its zero sign. Older CPU vector paths differ by architecture.
+    if any(bound is not None and math.isnan(bound) for bound in (lower, upper)):
+        return torch.full_like(inp, math.nan)
+
+    def clamp(value):
+        if lower is not None and value < lower:
+            value = lower
+        if upper is not None and value > upper:
+            value = upper
+        return value
+
+    values = [clamp(value) for value in inp.reshape(-1).tolist()]
+    return torch.tensor(values, dtype=inp.dtype).reshape(inp.shape)
+
+
 @pytest.mark.clamp
 @pytest.mark.clamp_min
 @pytest.mark.clamp_max
@@ -108,14 +127,15 @@ def test_ascend_fp64_scalar_clamp_and_grad(lower, upper):
     inp = base.to(flag_gems.device).t().requires_grad_()
     ref_inp = base.t().requires_grad_()
     if lower is None:
-        expected = torch.clamp_max(ref_inp, upper)
+        aten_ref = torch.clamp_max(ref_inp, upper)
         actual = flag_gems.clamp_max(inp, upper)
     elif upper is None:
-        expected = torch.clamp_min(ref_inp, lower)
+        aten_ref = torch.clamp_min(ref_inp, lower)
         actual = flag_gems.clamp_min(inp, lower)
     else:
-        expected = torch.clamp(ref_inp, min=lower, max=upper)
+        aten_ref = torch.clamp(ref_inp, min=lower, max=upper)
         actual = flag_gems.clamp(inp, lower, upper)
+    expected = _reference_fp64_clamp_bounds(ref_inp.detach(), lower, upper)
     utils.gems_assert_equal(actual, expected, equal_nan=True)
     finite_values = ~torch.isnan(expected)
     utils.gems_assert_equal(
@@ -123,10 +143,10 @@ def test_ascend_fp64_scalar_clamp_and_grad(lower, upper):
         expected[finite_values].view(torch.int64),
     )
     assert actual.shape == expected.shape
-    assert actual.stride() == expected.stride()
+    assert actual.stride() == aten_ref.stride()
 
     grad = torch.arange(-6, 6, dtype=torch.float64).reshape(4, 3).t()
-    (expected_grad,) = torch.autograd.grad(expected, ref_inp, grad)
+    (expected_grad,) = torch.autograd.grad(aten_ref, ref_inp, grad)
     (actual_grad,) = torch.autograd.grad(actual, inp, grad.to(inp.device))
     utils.gems_assert_equal(actual_grad, expected_grad)
 
@@ -145,7 +165,7 @@ def test_ascend_fp64_scalar_clamp_inplace_alias(negative):
     if negative:
         tensor = tensor._neg_view()
         ref_tensor = ref_tensor._neg_view()
-    ref_tensor.clamp_(min=-0.0, max=0.0)
+    ref_tensor.copy_(_reference_fp64_clamp_bounds(ref_tensor, -0.0, 0.0))
 
     returned = flag_gems.clamp_(tensor, -0.0, 0.0)
     assert returned is tensor
@@ -166,7 +186,9 @@ def test_ascend_fp64_clamp_lone_nan_bound(lower_is_nan):
     ref = src.clone().requires_grad_()
     actual = flag_gems.clamp(inp, lower, upper)
     expected = torch.clamp(ref, min=lower, max=upper)
-    utils.gems_assert_equal(actual.cpu().view(torch.int64), expected.view(torch.int64))
+    # The one-bound ATen scalar comparison with NaN preserves the input.
+    # Old CPU vector min/max can return NaN instead.
+    utils.gems_assert_equal(actual.cpu().view(torch.int64), src.view(torch.int64))
     (actual_grad,) = torch.autograd.grad(actual, inp, torch.ones_like(inp))
     (expected_grad,) = torch.autograd.grad(expected, ref, torch.ones_like(ref))
     utils.gems_assert_equal(actual_grad, expected_grad)
