@@ -109,3 +109,25 @@ def test_rms_norm_w8a16_int8():
     )
     bench.set_gems(_gems_rms_norm_w8a16_int8)
     bench.run()
+
+
+class RmsNormStridedBenchmark(base.Benchmark):
+    def set_shapes(self, shape_file_path=None):
+        self.shapes = [(1024, 768), (1024, 512), (4096, 768), (4096, 512)]
+        self.shape_desc = "M, N"
+
+    def get_input_iter(self, dtype):
+        for M, N in self.shapes:
+            base_t = torch.randn((M, 1344), dtype=dtype, device=self.device)
+            inp = base_t[:, :N]
+            weight = torch.randn(N, dtype=dtype, device=self.device)
+            yield inp, (N,), weight
+
+
+@pytest.mark.rms_norm
+def test_rms_norm_strided():
+    bench = RmsNormStridedBenchmark(
+        op_name="rms_norm",
+        torch_op=torch.nn.functional.rms_norm,
+    )
+    bench.run()

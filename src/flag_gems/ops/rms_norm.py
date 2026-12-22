@@ -310,9 +310,34 @@ def rms_norm_forward(x, normalized_shape, weight, eps=1e-5):
     dim = x.ndim - len(normalized_shape)
     M = math.prod(x.shape[:dim])
     N = math.prod(normalized_shape)
+    weight = weight.contiguous()
+
+    # Fast path for 2D row-sliced inputs whose last dimension is contiguous
+    # (e.g. a fused qkv projection split into q/kv views with a wider row
+    # stride). The kernel already accepts row/col strides, so avoid
+    # materializing a contiguous copy of x.
+    if N <= 4096 and x.dim() == 2 and x.shape[1] == N and x.stride(1) == 1:
+        x_stride_r = x.stride(0)
+        y = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+        inv_rms = torch.empty((M,), device=x.device, dtype=torch.float32)
+        BLOCK_SIZE = triton.next_power_of_2(N)
+        with torch_device_fn.device(x.device):
+            rms_norm_kernel[M,](
+                y,
+                inv_rms,
+                x,
+                weight,
+                N,
+                1,
+                x_stride_r,
+                1,
+                N,
+                eps,
+                BLOCK_SIZE,
+            )
+        return y, inv_rms
 
     x = x.contiguous()
-    weight = weight.contiguous()
     y = torch.empty_like(x)
     inv_rms = torch.empty((M,), device=x.device, dtype=torch.float32)
 

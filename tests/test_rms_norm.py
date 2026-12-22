@@ -77,6 +77,32 @@ def test_rms_norm(shape, dtype):
     utils.gems_assert_close(res_weight_grad, ref_weight_grad, dtype, reduce_dim=N)
 
 
+@pytest.mark.rms_norm
+@pytest.mark.parametrize(
+    "M, N, stride",
+    [(17, 512, 768), (128, 768, 1344)],
+)
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_rms_norm_strided_rows(M, N, stride, dtype):
+    eps = 1e-5
+    base = torch.randn((M, stride), device=flag_gems.device, dtype=dtype)
+    x = base[:, :N].detach().requires_grad_(True)
+    weight = torch.randn((N,), device=flag_gems.device, dtype=dtype).requires_grad_()
+
+    ref_x = utils.to_reference(x, True).detach().requires_grad_(True)
+    ref_weight = utils.to_reference(weight, True).detach().requires_grad_(True)
+    ref_out = torch.nn.functional.rms_norm(ref_x, (N,), ref_weight, eps=eps)
+    res_out = flag_gems.rms_norm(x, [N], weight, eps=eps)
+    utils.gems_assert_close(res_out, ref_out, dtype, reduce_dim=N)
+
+    res_grad = torch.randn_like(res_out)
+    ref_grad = utils.to_reference(res_grad, True)
+    res_dx, res_dw = torch.autograd.grad(res_out, (x, weight), res_grad)
+    ref_dx, ref_dw = torch.autograd.grad(ref_out, (ref_x, ref_weight), ref_grad)
+    utils.gems_assert_close(res_dx, ref_dx, dtype, reduce_dim=N)
+    utils.gems_assert_close(res_dw, ref_dw, dtype, reduce_dim=N)
+
+
 # Ascend coreDim and large-tensor regressions.
 MAX_CORE_DIM = 65535
 
