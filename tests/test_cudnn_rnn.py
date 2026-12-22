@@ -45,6 +45,25 @@ _ATEN_REF_DTYPES = [
     torch.bfloat16,
 ]
 
+# T-Head's ACDNN rejects the relu/tanh RNN modes and projected LSTM
+# (ACDNN_STATUS_NOT_SUPPORTED: "unsupported rnn mode: 0/1", "No support for RNN
+# ProjSize").  Disable the cuDNN fast path so nn.RNN/LSTM module construction
+# and the native bf16 reference keep working (same workaround as
+# tests/test_rnn_tanh.py); the explicit torch.ops.aten._cudnn_rnn baselines
+# that ACDNN cannot run are skipped per case below.
+if flag_gems.vendor_name == "thead":
+    torch.backends.cudnn.enabled = False
+
+_IS_THEAD = flag_gems.vendor_name == "thead"
+_ACDNN_MODE_SKIP_REASON = (
+    "T-Head ACDNN does not support rnn_relu/rnn_tanh modes: "
+    "ACDNN_STATUS_NOT_SUPPORTED (unsupported rnn mode: 0/1)"
+)
+_ACDNN_PROJECTION_SKIP_REASON = (
+    "T-Head ACDNN does not support LSTM projection (proj_size > 0): "
+    "ACDNN_STATUS_NOT_SUPPORTED (No support for RNN ProjSize)"
+)
+
 
 def _cudnn_rnn_layer_dropout(x, p, train):
     """Inter-layer dropout as the operator applies it."""
@@ -308,6 +327,8 @@ def test_cudnn_rnn_accuracy(
     utils.init_seed(0)
     if TO_CPU:
         pytest.skip("_cudnn_rnn is CUDA-only, cannot run in quick-cpu mode")
+    if _IS_THEAD and mode in (RNN_RELU, RNN_TANH):
+        pytest.skip(_ACDNN_MODE_SKIP_REASON)
 
     device = flag_gems.device
 
@@ -408,6 +429,8 @@ def test_cudnn_rnn_accuracy_no_bias(
     utils.init_seed(0)
     if TO_CPU:
         pytest.skip("_cudnn_rnn is CUDA-only, cannot run in quick-cpu mode")
+    if _IS_THEAD and dtype != torch.bfloat16 and mode in (RNN_RELU, RNN_TANH):
+        pytest.skip(_ACDNN_MODE_SKIP_REASON)
 
     # Skip bf16 LSTM configs that exceed the accuracy tolerance.
     if (
@@ -535,6 +558,8 @@ def test_cudnn_rnn_projection(
     utils.init_seed(0)
     if TO_CPU:
         pytest.skip("_cudnn_rnn is CUDA-only")
+    if _IS_THEAD and dtype != torch.bfloat16:
+        pytest.skip(_ACDNN_PROJECTION_SKIP_REASON)
 
     device = flag_gems.device
     rnn = _make_rnn_weights(
@@ -663,6 +688,8 @@ def test_cudnn_rnn_dropout_state(mode, mode_name, dtype):
     """
     if TO_CPU:
         pytest.skip("_cudnn_rnn is CUDA-only")
+    if _IS_THEAD and mode in (RNN_RELU, RNN_TANH):
+        pytest.skip(_ACDNN_MODE_SKIP_REASON)
 
     device = flag_gems.device
     seq_len, batch_size, input_size, hidden_size = 8, 4, 16, 16
@@ -988,6 +1015,8 @@ def test_cudnn_rnn_weight_buf(mode, mode_name, num_layers, bidirectional):
     """weight_buf reproduces the flattened cuDNN weight layout."""
     if TO_CPU:
         pytest.skip("_cudnn_rnn is CUDA-only")
+    if _IS_THEAD and mode in (RNN_RELU, RNN_TANH):
+        pytest.skip(_ACDNN_MODE_SKIP_REASON)
 
     device = flag_gems.device
     input_size, hidden_size = 16, 16
@@ -1066,6 +1095,8 @@ def test_cudnn_rnn_packed(mode, mode_name, dtype):
     """Test packed variable-length sequences."""
     if TO_CPU:
         pytest.skip("_cudnn_rnn is CUDA-only")
+    if _IS_THEAD and mode in (RNN_RELU, RNN_TANH):
+        pytest.skip(_ACDNN_MODE_SKIP_REASON)
     if flag_gems.vendor_name == "iluvatar" and dtype == torch.float16 and mode == LSTM:
         # The IXDNN-backed aten::_cudnn_rnn returns NaN for this packed fp16
         # LSTM case; the FlagGems result matches the CPU nn.LSTM reference.

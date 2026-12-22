@@ -1,0 +1,21 @@
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+mm_hygon:
+- param_map: &tile
+    META: {BLOCK_M: bm, BLOCK_N: bn, BLOCK_K: bk, GROUP_M: gm}
+    num_warps: warps
+    num_stages: stages
+  bm: [32, 64]
+  bn: [32, 64, 128]
+  bk: [32, 64]
+  gm: [1, 8]
+  warps: [2, 4]
+  stages: [1, 2]
+- param_map: *tile
+  bm: [128]
+  bn: [64, 128]
+  bk: [32, 64]
+  gm: [1, 8]
+  warps: [4, 8]
+  stages: [1, 2]
