@@ -127,6 +127,67 @@ def test_quantile_out_identity_resize_and_strides():
     utils.gems_assert_equal(backing[:, 1::2], torch.full((2, 3), -999.0))
 
 
+@pytest.mark.skipif(
+    flag_gems.vendor_name not in ("nvidia", "mthreads"),
+    reason="covers the quantile registration with the PT2 Autograd override",
+)
+@pytest.mark.parametrize("scalar_out", [False, True])
+def test_quantile_native_out_under_registration(scalar_out, monkeypatch):
+    original = flag_gems.quantile
+    hits = []
+
+    def observed(*args, **kwargs):
+        hits.append(True)
+        return original(*args, **kwargs)
+
+    observed.__name__ = original.__name__
+    monkeypatch.setattr(flag_gems, "quantile", observed)
+
+    first = torch.arange(51, dtype=torch.float32).reshape(3, 17)
+    inputs = (first, first.square().remainder(97) - 13)
+    tensor_qs = (torch.tensor([0.125, 0.625]), torch.tensor([0.25, 0.75]))
+    out_qs = (0.125, 0.75) if scalar_out else tensor_qs
+    references = [
+        torch.quantile(source, q, dim=-1) for source, q in zip(inputs, out_qs)
+    ]
+    non_out_ref = torch.quantile(first, tensor_qs[0], dim=-1)
+    assert not torch.equal(*references)
+
+    x = first.to(flag_gems.device, copy=True)
+    q = tensor_qs[0].to(flag_gems.device, copy=True)
+    shape = references[0].shape
+    backing = torch.full((*shape[:-1], 2 * shape[-1]), -999.0, device=flag_gems.device)
+    out = backing[..., 1::2]
+    layout = (out.data_ptr(), out.storage_offset(), out.stride())
+
+    lib = torch.library.Library("aten", "IMPL")
+    previous_registrar = flag_gems.current_work_registrar
+    try:
+        flag_gems.only_enable(lib=lib, include=["quantile"])
+        keys = flag_gems.all_registered_keys()
+        assert "quantile" in keys
+        assert "quantile.out" not in keys and "quantile.scalar_out" not in keys
+        result = torch.quantile(x, q, dim=-1)
+        assert len(hits) == 1
+        utils.gems_assert_close(result, non_out_ref, non_out_ref.dtype, atol=1e-5)
+
+        for i, (source, expected) in enumerate(zip(inputs, references)):
+            x.copy_(source)
+            q.copy_(tensor_qs[i])
+            returned = torch.quantile(
+                x, out_qs[i] if scalar_out else q, dim=-1, out=out
+            )
+            assert returned is out
+            assert (out.data_ptr(), out.storage_offset(), out.stride()) == layout
+            assert len(hits) == 1  # Native out does not call the registered op.
+            utils.gems_assert_close(out, expected, expected.dtype, atol=1e-5)
+            gaps = backing[..., ::2]
+            utils.gems_assert_equal(gaps, torch.full_like(gaps.cpu(), -999.0))
+    finally:
+        lib._destroy()
+        flag_gems.current_work_registrar = previous_registrar
+
+
 @pytest.mark.parametrize("q", [-0.1, 1.1, float("nan")])
 def test_quantile_invalid_python_q(q):
     with pytest.raises(RuntimeError):
