@@ -26,6 +26,8 @@ compare against native autograd; the direct cases call the kernel through
 ``flag_gems.values_backward``.
 """
 
+import importlib
+
 import pytest
 import torch
 
@@ -80,6 +82,19 @@ def _native_values_grad(sparse, values, grad):
     return torch.autograd.grad(sparse.values(), values, grad)
 
 
+@pytest.fixture(scope="module")
+def require_values_capture():
+    # Probe PyTorch independently so a registration bug still fails the tests.
+    try:
+        kernel = torch.library.get_kernel(
+            "aten::values", flag_gems.AUTOGRAD_BACKEND_DISPATCH_KEY
+        )
+    except (AttributeError, RuntimeError):
+        kernel = None
+    if not callable(getattr(kernel, "call_boxed", None)):
+        pytest.skip("The values bridge requires a callable native Autograd kernel")
+
+
 @pytest.fixture
 def values_autograd():
     """Isolate ``aten::values`` to the FlagGems Autograd bridge."""
@@ -115,6 +130,7 @@ def test_values_backward_direct(shape, k, dtype):
 
 
 @pytest.mark.values_coo
+@pytest.mark.usefixtures("require_values_capture")
 @pytest.mark.values_backward
 @pytest.mark.parametrize("shape,k", SPARSE_CASES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES + COMPLEX_DTYPES)
@@ -163,6 +179,7 @@ def test_values_backward_end_to_end(shape, k, dtype):
 
 
 @pytest.mark.values_coo
+@pytest.mark.usefixtures("require_values_capture")
 @pytest.mark.values_backward
 @pytest.mark.skipif(
     not utils.complex_is_supported, reason="requires complex operations"
@@ -203,6 +220,7 @@ def test_values_backward_complex_negative_view(dtype, conjugate, step):
     utils.gems_assert_equal(grad, utils.to_reference(expected))
 
 
+@pytest.mark.usefixtures("require_values_capture")
 @pytest.mark.values_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_values_backward_bridge_wired(values_autograd, dtype):
@@ -350,11 +368,42 @@ def _make_compressed(layout, values):
     # Match the value buffer's device so this also works under ``--ref cpu``,
     # where the reference values live on the CPU.
     device = values.device
-    crow = torch.tensor([0, 1, 3], device=device)
+    crow = torch.tensor([0, 1, 3, 3], device=device)
     col = torch.tensor([0, 1, 2], device=device)
     if layout == "csr":
         return torch.sparse_csr_tensor(crow, col, values, size=(3, 3))
     return torch.sparse_csc_tensor(crow, col, values, size=(3, 3))
+
+
+@pytest.mark.values_coo
+@pytest.mark.values_backward
+@pytest.mark.parametrize("layout", ["csr", "csc"])
+@pytest.mark.parametrize("failure", ["missing", "raises", "invalid"])
+def test_values_coo_skips_override_on_capture_failure(
+    request, monkeypatch, layout, failure
+):
+    def unavailable(*args, **kwargs):
+        if failure == "raises":
+            raise RuntimeError("native kernel unavailable")
+        return None
+
+    # Earlier tests may already have cached a working native kernel.
+    module = importlib.import_module("flag_gems.ops.values_coo")
+    monkeypatch.setattr(module, "_NATIVE_AUTOGRAD_KERNEL", None)
+    if failure == "missing":
+        monkeypatch.delattr(torch.library, "get_kernel", raising=False)
+    else:
+        monkeypatch.setattr(torch.library, "get_kernel", unavailable, raising=False)
+
+    values = torch.randn(3, device=flag_gems.device, requires_grad=True)
+    sparse = _make_compressed(layout, values)
+    request.getfixturevalue("values_autograd")
+    out = sparse.values()
+    assert type(out.grad_fn).__name__ == "ValuesBackward0"
+    (grad,) = torch.autograd.grad(out.sum(), values)
+    utils.gems_assert_equal(grad, utils.to_reference(torch.ones_like(values)))
+    assert "values" not in flag_gems.all_registered_keys()
+    assert "_values" in flag_gems.all_registered_keys()
 
 
 @pytest.mark.values_backward
@@ -406,6 +455,7 @@ def test_values_backward_preserves_native_autograd_for_non_coo(layout, dtype):
     utils.gems_assert_equal(grad, ref_grad)
 
 
+@pytest.mark.usefixtures("require_values_capture")
 @pytest.mark.values_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_values_backward_keeps_coo_hybrid_on_bridge(values_autograd, dtype):
@@ -442,6 +492,7 @@ def test_values_forward_unchanged(values_autograd, dtype):
     assert sparse.values().data_ptr() == sparse._values().data_ptr()
 
 
+@pytest.mark.usefixtures("require_values_capture")
 @pytest.mark.values_backward
 @pytest.mark.skipif(
     flag_gems.vendor_name != "nvidia",

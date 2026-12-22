@@ -70,8 +70,8 @@ logger = logging.getLogger(__name__)
 _NATIVE_AUTOGRAD_KERNEL = None
 
 
-def capture_native_values_kernel(dispatch_key: str) -> None:
-    """Snapshot ``aten::values``' native Autograd kernel for ``dispatch_key``.
+def capture_native_values_kernel(dispatch_key: str) -> bool:
+    """Return whether the native Autograd kernel is available for delegation.
 
     Must run *before* the FlagGems override is registered on that key.
     ``torch.library.get_kernel`` returns a handle whose ``call_boxed`` invokes
@@ -86,11 +86,15 @@ def capture_native_values_kernel(dispatch_key: str) -> None:
     """
     global _NATIVE_AUTOGRAD_KERNEL
     if _NATIVE_AUTOGRAD_KERNEL is not None:
-        return
+        return True
     try:
-        _NATIVE_AUTOGRAD_KERNEL = torch.library.get_kernel("aten::values", dispatch_key)
-    except Exception:  # pragma: no cover - capture is best-effort
-        _NATIVE_AUTOGRAD_KERNEL = None
+        kernel = torch.library.get_kernel("aten::values", dispatch_key)
+    except Exception:
+        return False
+    if not callable(getattr(kernel, "call_boxed", None)):
+        return False
+    _NATIVE_AUTOGRAD_KERNEL = kernel
+    return True
 
 
 class _ValuesFunction(torch.autograd.Function):
