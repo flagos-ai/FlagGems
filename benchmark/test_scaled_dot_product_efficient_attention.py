@@ -32,6 +32,7 @@ class ScaledDotProductEfficientAttentionBenchmark(base.Benchmark):
             yield query, key, value, None, False
 
 
+@pytest.mark.efficient_attention_forward
 @pytest.mark.scaled_dot_product_efficient_attention
 def test_scaled_dot_product_efficient_attention():
     bench = ScaledDotProductEfficientAttentionBenchmark(

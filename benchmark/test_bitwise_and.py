@@ -18,6 +18,7 @@ import torch
 from . import base, consts, utils
 
 
+@pytest.mark.bitwise_and
 @pytest.mark.bitwise_and_tensor
 def test_bitwise_and():
     bench = base.BinaryPointwiseBenchmark(
@@ -28,6 +29,7 @@ def test_bitwise_and():
     bench.run()
 
 
+@pytest.mark.bitwise_and_
 @pytest.mark.bitwise_and_tensor_
 def test_bitwise_and_inplace():
     bench = base.BinaryPointwiseBenchmark(
@@ -44,6 +46,7 @@ def _scalar_input_fn(shape, dtype, device):
     yield inp, 0x3F
 
 
+@pytest.mark.bitwise_and
 @pytest.mark.bitwise_and_scalar
 def test_bitwise_and_scalar():
     bench = base.GenericBenchmark(
@@ -77,6 +80,7 @@ def _build_inplace_scalar_inputs(plan, cur_dtype, device):
     return next(bitwise_and_scalar_input_fn(plan.builder_args[0], cur_dtype, device))
 
 
+@pytest.mark.bitwise_and_
 @pytest.mark.bitwise_and_scalar_
 def test_bitwise_and_scalar_():
     bench = base.GenericBenchmark(
@@ -96,6 +100,7 @@ def scalar_tensor_input_fn(shape, cur_dtype, device):
     yield scalar, inp
 
 
+@pytest.mark.bitwise_and
 @pytest.mark.bitwise_and_scalar_tensor
 def test_bitwise_and_scalar_tensor():
     bench = base.GenericBenchmark(

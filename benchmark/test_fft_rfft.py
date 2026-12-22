@@ -49,6 +49,7 @@ class FftRfftBenchmark(base.Benchmark):
             }
 
 
+@pytest.mark.fft_r2c
 @pytest.mark.skipif(
     flag_gems.vendor_name == "enflame",
     reason="aten and cpu dosenot support",

@@ -51,6 +51,7 @@ class AssertAsyncBenchmark(base.GenericBenchmark):
         return None
 
 
+@pytest.mark.underscore_assert_async
 @pytest.mark.assert_async
 def test_assert_async():
     bench = AssertAsyncBenchmark(

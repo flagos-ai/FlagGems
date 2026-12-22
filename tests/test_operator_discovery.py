@@ -115,6 +115,10 @@ MARKER_INDEX = build_marker_index(ROOT / "tests")
 for marker, files in build_marker_index(ROOT / "tests" / "deprecated").items():
     MARKER_INDEX.setdefault(marker, []).extend(files)
 
+BENCHMARK_MARKER_INDEX = build_marker_index(ROOT / "benchmark")
+for marker, files in build_marker_index(ROOT / "benchmark" / "deprecated").items():
+    BENCHMARK_MARKER_INDEX.setdefault(marker, []).extend(files)
+
 
 def _load_operator_ids():
     ids = set()
@@ -141,8 +145,12 @@ def test_operator_name_selects_tests(op_name):
     markers = KEYWORD_MARKER_ALIASES.get(
         op_name, (expected_marker(op_name, ALL_OP_IDS),)
     )
-    missing = [marker for marker in markers if marker not in MARKER_INDEX]
-    assert not missing, (
-        f"{op_name}: pytest -m {markers[0]} would collect no tests; "
-        "add this marker to an existing operator test"
-    )
+    for suite, index in (
+        ("tests", MARKER_INDEX),
+        ("benchmark", BENCHMARK_MARKER_INDEX),
+    ):
+        missing = [marker for marker in markers if marker not in index]
+        assert not missing, (
+            f"{op_name}: pytest -m {markers[0]} would collect no {suite}; "
+            f"add this marker to an existing operator {suite.rstrip('s')}"
+        )

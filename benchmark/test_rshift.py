@@ -73,6 +73,7 @@ class RshiftScalarOutBenchmark(base.Benchmark):
             yield value, 3, {"out": out}
 
 
+@pytest.mark.rshift
 @pytest.mark.rshift_tensor
 def test_rshift():
     bench = RshiftBenchmark(
@@ -83,6 +84,7 @@ def test_rshift():
     bench.run()
 
 
+@pytest.mark.rshift
 @pytest.mark.rshift_scalar
 def test_rshift_scalar():
     bench = RshiftScalarBenchmark(
@@ -93,6 +95,7 @@ def test_rshift_scalar():
     bench.run()
 
 
+@pytest.mark.rshift
 @pytest.mark.rshift_tensor_out
 def test_rshift_tensor_out():
     bench = RshiftOutBenchmark(
@@ -103,6 +106,7 @@ def test_rshift_tensor_out():
     bench.run()
 
 
+@pytest.mark.rshift
 @pytest.mark.rshift_scalar_out
 def test_rshift_scalar_out():
     bench = RshiftScalarOutBenchmark(

@@ -37,6 +37,7 @@ def _input_fn(shape, dtype, device):
     yield inp, {"sorted": True, "return_inverse": True, "return_counts": False},
 
 
+@pytest.mark.unique
 @pytest.mark.unique2
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"

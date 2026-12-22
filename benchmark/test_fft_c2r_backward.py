@@ -69,6 +69,7 @@ class FftC2rBackwardBenchmark(base.Benchmark):
         return _reference
 
 
+@pytest.mark.fft_c2r
 @pytest.mark.fft_c2r_backward
 def test_fft_c2r_backward():
     bench = FftC2rBackwardBenchmark(

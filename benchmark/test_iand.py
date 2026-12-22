@@ -3,6 +3,7 @@ import pytest
 from . import base, consts, utils
 
 
+@pytest.mark.iand
 @pytest.mark.iand_tensor
 def test_iand_inplace():
     bench = base.BinaryPointwiseBenchmark(
@@ -36,6 +37,7 @@ def _build_inputs_fn_scalar(plan, cur_dtype, device):
     return next(_input_fn_scalar(plan.builder_args[0], cur_dtype, device))
 
 
+@pytest.mark.iand
 @pytest.mark.iand_scalar
 def test_iand_scalar_inplace():
     bench = base.GenericBenchmark(

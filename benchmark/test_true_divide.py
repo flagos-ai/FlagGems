@@ -23,6 +23,7 @@ def _true_divide_scalar_input_fn(shape, dtype, device):
     yield inp, 0.5
 
 
+@pytest.mark.div
 @pytest.mark.div_tensor
 def test_true_divide():
     bench = base.BinaryPointwiseBenchmark(
@@ -33,6 +34,7 @@ def test_true_divide():
     bench.run()
 
 
+@pytest.mark.div
 @pytest.mark.div_scalar
 def test_true_divide_scalar():
     bench = base.GenericBenchmark(
@@ -44,6 +46,7 @@ def test_true_divide_scalar():
     bench.run()
 
 
+@pytest.mark.div_
 @pytest.mark.div_scalar_
 def test_true_divide_inplace_scalar():
     bench = base.GenericBenchmark(

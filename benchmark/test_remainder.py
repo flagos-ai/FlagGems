@@ -47,6 +47,7 @@ def test_remainder_tensor():
     bench.run()
 
 
+@pytest.mark.remainder_
 @pytest.mark.remainder_tensor_
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
@@ -112,6 +113,7 @@ def test_remainder_scalar():
     bench.run()
 
 
+@pytest.mark.remainder_
 @pytest.mark.remainder_scalar_
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"

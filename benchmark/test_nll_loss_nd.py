@@ -59,6 +59,7 @@ def nll_loss_nd_input_fn(shape, cur_dtype, device):
                 }
 
 
+@pytest.mark.nll_loss_nd
 @pytest.mark.nll_loss_nd_forward
 def test_nll_loss_nd_forward():
     bench = NLLLossNDBenchmark(
