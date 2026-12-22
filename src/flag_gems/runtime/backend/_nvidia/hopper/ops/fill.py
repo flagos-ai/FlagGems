@@ -35,14 +35,12 @@ def fill_scalar_kernel(
     n_elements,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid = tl.program_id(axis=0)
+    pid = tl.program_id(axis=0).to(tl.int64)
     block_start = pid * BLOCK_SIZE
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
 
-    # Load a dummy value to infer the dtype of out_ptr
-    dummy = tl.load(out_ptr + offsets, mask=mask, other=0)
-    fill_val = tl.full([BLOCK_SIZE], value_scalar, dtype=dummy.dtype)
+    fill_val = tl.full([BLOCK_SIZE], value_scalar, dtype=out_ptr.dtype.element_ty)
     tl.store(out_ptr + offsets, fill_val, mask=mask)
 
 
@@ -53,7 +51,7 @@ def fill_tensor_kernel(
     n_elements,
     BLOCK_SIZE: tl.constexpr,
 ):
-    pid = tl.program_id(axis=0)
+    pid = tl.program_id(axis=0).to(tl.int64)
     block_start = pid * BLOCK_SIZE
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
@@ -98,7 +96,7 @@ def fill_scalar_out(input, value, *, out=None):
 
 
 def fill_tensor_raw(input, value):
-    if not value.is_cuda:
+    if value.device != input.device:
         return fill_scalar_raw(input, value.item())
     logger.debug("GEMS_NVIDIA FILL_TENSOR")
     if value.ndim != 0:
@@ -117,7 +115,7 @@ def fill_tensor_out(input, value, *, out=None):
     logger.debug("GEMS_NVIDIA FILL_TENSOR_OUT")
     if out is None:
         return fill_tensor_raw(input, value)
-    if not value.is_cuda:
+    if value.device != input.device:
         return fill_scalar_out(input, value.item(), out=out)
     if value.ndim != 0:
         raise RuntimeError(
@@ -161,7 +159,7 @@ def fill_tensor(input, value):
 
 
 def _fill_tensor_(self, value):
-    if not value.is_cuda:
+    if value.device != self.device:
         return _fill_scalar_(self, value.item())
     logger.debug("GEMS_NVIDIA FILL_TENSOR_")
     if value.ndim != 0:

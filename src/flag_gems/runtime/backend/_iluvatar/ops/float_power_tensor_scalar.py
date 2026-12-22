@@ -43,10 +43,14 @@ Exponent handling (host-side, uniform-constant specialisation):
   tensor e     -> libdevice.pow with the exponent loaded in-kernel
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
+
+logger = logging.getLogger(__name__)
 
 _MODE_GENERAL = 0
 _MODE_SQUARE = 1
@@ -116,6 +120,7 @@ def _float_power_tensor_exp_kernel(
 
 
 def float_power_tensor_scalar(A, exponent):
+    logger.debug("GEMS_ILUVATAR FLOAT_POWER_TENSOR_SCALAR")
     out = torch.empty(A.shape, dtype=torch.float64, device=A.device)
     n = A.numel()
     if n == 0:

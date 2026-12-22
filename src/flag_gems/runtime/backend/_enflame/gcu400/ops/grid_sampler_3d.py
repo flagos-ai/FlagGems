@@ -767,7 +767,7 @@ def grid_sampler_3d(
     blocks the channel dim is split across programs to fill the 48 SPs.
     int64 tensors fall back to the flat wide kernel.
     """
-    logger.debug("GEMS_ENFLAME GRID_SAMPLER_3D")
+    logger.debug("GEMS_ENFLAME_GCU400 GRID_SAMPLER_3D")
 
     N, C, in_d, in_h, in_w = input.shape
     out_d, out_h, out_w = grid.shape[1:4]

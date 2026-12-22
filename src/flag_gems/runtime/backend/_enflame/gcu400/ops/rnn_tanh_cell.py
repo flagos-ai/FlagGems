@@ -57,7 +57,9 @@ def _round(value, ROUND_DTYPE: tl.constexpr, ACC_DTYPE: tl.constexpr):
     if ROUND_DTYPE == ACC_DTYPE:
         return value
     else:
-        return value.to(ROUND_DTYPE).to(ACC_DTYPE)
+        # The transpose pair works around a GCU cast-folding error on 16x128
+        # blocked tiles that leaves an invalid same-type arith.extf.
+        return tl.trans(tl.trans(value).to(ROUND_DTYPE).to(ACC_DTYPE))
 
 
 @triton.jit
@@ -326,7 +328,7 @@ def rnn_tanh_cell(input, hx, w_ih, w_hh, b_ih=None, b_hh=None):
     Returns:
         The new hidden state of shape ``(batch, hidden_size)``.
     """
-    logger.debug("GEMS_ENFLAME RNN_TANH_CELL")
+    logger.debug("GEMS_ENFLAME_GCU400 RNN_TANH_CELL")
     _check_cell_args("rnn_tanh_cell", input, hx, w_ih, w_hh, b_ih, b_hh, 1)
 
     batch, input_size = input.shape

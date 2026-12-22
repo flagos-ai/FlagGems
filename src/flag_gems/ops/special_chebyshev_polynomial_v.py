@@ -18,7 +18,8 @@ import logging
 import triton
 import triton.language as tl
 
-from flag_gems.utils import pointwise_dynamic, tl_extra_shim
+from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.accurate_trig import acos_f32, sin_cos_f32
 
 logger = logging.getLogger(__name__)
 
@@ -28,9 +29,12 @@ logger = logging.getLogger(__name__)
 def chebyshev_polynomial_v_func(x, n):
     x_fp32 = x.to(tl.float32)
     n_fp32 = n.to(tl.float32)
-    acos_x = tl_extra_shim.acos(x_fp32)
-    numerator = tl_extra_shim.cos((n_fp32 + 0.5) * acos_x)
-    denominator = tl_extra_shim.cos(acos_x * 0.5)
+    # V_n(x) = cos((n + 1/2) theta) / cos(theta / 2), theta = acos(x).
+    # Accurate fp32 trig keeps the denominator-amplified error well inside the
+    # fp32 tolerance (the CANN libdevice acos/cos are off by a few 1e-4 here).
+    theta = acos_f32(x_fp32)
+    _, numerator = sin_cos_f32((n_fp32 + 0.5) * theta)
+    _, denominator = sin_cos_f32(theta * 0.5)
     result = numerator / denominator
     return result.to(x.dtype)
 

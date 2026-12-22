@@ -101,7 +101,7 @@ def _u64_view(t: torch.Tensor) -> torch.Tensor:
 
 
 def _conj(input: torch.Tensor) -> torch.Tensor:
-    logger.debug("GEMS_HYGON CONJ")
+    logger.debug("GEMS_HYGON _CONJ")
     if not input.is_complex():
         raise RuntimeError("_conj only supports complex tensors")
 

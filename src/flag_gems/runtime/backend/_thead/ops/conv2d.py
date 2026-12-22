@@ -12,1138 +12,4381 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import contextlib
+
 import logging
-import math
+import os
+import weakref
 
 import torch
 import triton
 import triton.language as tl
 
-try:
-    from triton.knobs import autotuning as _autotuning_knobs
-except ImportError:  # older triton / flagtree without knobs
-    _autotuning_knobs = None
-
-from flag_gems import runtime
-from flag_gems.ops.pad import pad as gems_pad
+from flag_gems.ops.conv2d import conv2d as _generic_conv2d
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
 
 
-@contextlib.contextmanager
-def _disable_aabs():
-    """Keep the tuned block sizes for conv2d_forward_kernel.
+# ---------------------------------------------------------------------------
+# Dispatch policy
+# ---------------------------------------------------------------------------
 
-    FlagTree's AABS pairs a BLOCK with the bare parameter a mask compares it
-    against and shrinks the BLOCK to next_power_of_2 of that parameter. Neither
-    pairing it finds in this kernel is the extent actually being tiled:
-    BLOCK_NI_HO_WO tiles in_n * out_height * out_width but gets matched to the
-    in_n of ``in_n_point_value < in_n``, and BLOCK_CI gets matched to weight_c,
-    which drops the dot below the K >= 16 the forward path relies on.
-    """
-    if _autotuning_knobs is None or not hasattr(_autotuning_knobs, "adjust_block_size"):
-        yield
-        return
-    previous = _autotuning_knobs.adjust_block_size
-    _autotuning_knobs.adjust_block_size = False
-    try:
-        yield
-    finally:
-        _autotuning_knobs.adjust_block_size = previous
+# Large enough for packed-weight reuse to amortize prepacking/cache lookup.
+_WEIGHT_PREPACK_MIN_M = 32768
+_MIN_PACKED_CI = 32
+
+# Set before importing FlagGems to recover the original V5 dispatch.
+_FLATTEN_K_4X4_ENABLED = (
+    os.environ.get("FLAG_GEMS_THEAD_CONV2D_4X4_FLATTEN_K", "1") != "0"
+)
+
+# Disable only V7 before importing FlagGems to reproduce V6 dispatch.
+_SMALL_5X5_ENABLED = (
+    os.environ.get("FLAG_GEMS_THEAD_CONV2D_SMALL_5X5_FLATTEN_K", "1") != "0"
+)
+
+# Conservative V2 channels-last conversion policy, matching the shape family
+# proven useful in the MThreads backend:
+#   input=[64,32,210,210], weight=[64,32,5,5], stride=2, padding=1
+_CL_CONVERT_MIN_M = 262144
+_CL_CONVERT_MIN_CI = 32
+_CL_CONVERT_MIN_KERNEL_AREA = 25
+
+# Fused NCHW -> channels-last + zero-padding tile.
+_FUSED_PAD_CL_BLOCK_HW = 32
+_FUSED_PAD_CL_BLOCK_C = 64
+
+# V10: independently tune the fused layout conversion for FP16/BF16.
+# Read before importing FlagGems; 0 restores the exact V9 conversion path.
+_CL_PAD_V10_ENABLED = os.environ.get("FLAG_GEMS_THEAD_CONV2D_CL_PAD_V10", "1") != "0"
+
+# V14 is limited to one large 5x5 CO64 half-precision shape family.
+# Set to 0 to run the proven V11 packed implicit-GEMM path.
+_LARGE_5X5_CO64_V14_ENABLED = (
+    os.environ.get("FLAG_GEMS_THEAD_CONV2D_LARGE_5X5_CO64_V14", "1") != "0"
+)
+# Set to 1 to expose a V14 compilation/runtime error instead of falling back.
+_LARGE_5X5_CO64_V14_STRICT = (
+    os.environ.get("FLAG_GEMS_THEAD_CONV2D_LARGE_5X5_CO64_V14_STRICT", "0") == "1"
+)
+
+# V16: flattened-M kernel for the same large 5x5 / Cin=32 / Cout=64 case.
+# Disable V16 to return to the original V14 2-D tiled kernel.
+_LARGE_5X5_CO64_V16_ENABLED = (
+    os.environ.get("FLAG_GEMS_THEAD_CONV2D_LARGE_5X5_CO64_V16", "1") != "0"
+)
+# Set to 1 to expose V16 compilation/runtime errors instead of falling back.
+_LARGE_5X5_CO64_V16_STRICT = (
+    os.environ.get("FLAG_GEMS_THEAD_CONV2D_LARGE_5X5_CO64_V16_STRICT", "0") == "1"
+)
+
+# V17: tune only the flattened-M tile size for the large 5x5 CO64 path.
+# Disable V17 to return to the proven V16 flattened-M configuration.
+_LARGE_5X5_CO64_V17_ENABLED = (
+    os.environ.get("FLAG_GEMS_THEAD_CONV2D_LARGE_5X5_CO64_V17", "0") != "0"
+)
+# Set to 1 to expose V17 compilation/runtime errors instead of falling back.
+_LARGE_5X5_CO64_V17_STRICT = (
+    os.environ.get("FLAG_GEMS_THEAD_CONV2D_LARGE_5X5_CO64_V17_STRICT", "0") == "1"
+)
 
 
-def conv2d_output_size(
-    in_size: int,
-    kernel_size: int,
-    stride: int,
-    padding: int,
-    dilation: int,
-) -> int:
-    """
-    Determines the output size of a 2D convolution operation.
+# V18: merge adjacent spatial taps into a K=64 dot product. The exact large
+# 5x5 CO64 half-precision shape uses 12 paired dots plus one final K=32 dot.
+# Disable V18 to return to the V16 flattened-M implementation by default.
+_LARGE_5X5_CO64_V18_ENABLED = (
+    os.environ.get("FLAG_GEMS_THEAD_CONV2D_LARGE_5X5_CO64_V18", "1") != "0"
+)
+# Set to 1 to expose V18 compilation/runtime errors instead of falling back.
+_LARGE_5X5_CO64_V18_STRICT = (
+    os.environ.get("FLAG_GEMS_THEAD_CONV2D_LARGE_5X5_CO64_V18_STRICT", "0") == "1"
+)
 
-    Args:
-        in_size: Input size.
-        kernel_size: Kernel size.
-        stride: Stride.
-        padding: Padding.
-        dilation: Dilation.
+# V3 fixed 3x3 path.  Keep it intentionally exact for the first experiment.
+_SPECIAL_3X3_BLOCK_M = 128
+_SPECIAL_3X3_BLOCK_K = 64
+_SPECIAL_3X3_BLOCK_N = 32
 
-    Returns:
-        Output size of 2D convolution.
-    """
+# V4 tail / valid tiles.
+_SPECIAL_3X3_TAIL_M = 16
+_SPECIAL_3X3_VALID_M = 64
+
+# id(weight) ->
+#   (weakref(weight), tensor_version, shape, stride, packed_hwio_tensor)
+_WEIGHT_PREPACK_CACHE = {}
+
+
+def clear_conv2d_weight_prepack_cache():
+    """Drop cached HWIO weights."""
+    _WEIGHT_PREPACK_CACHE.clear()
+
+
+def _normalize_2d(value, name):
+    if isinstance(value, (tuple, list)):
+        if len(value) != 2:
+            raise ValueError(f"{name} must contain exactly 2 values")
+        return int(value[0]), int(value[1])
+    return int(value), int(value)
+
+
+def _conv2d_output_size(in_size, kernel_size, stride, padding, dilation):
     return (in_size + 2 * padding - dilation * (kernel_size - 1) - 1) // stride + 1
 
 
-# Layout of the tensors handed to the forward kernel. The kernel takes every
-# stride as a runtime argument, so both modes run the same code and differ only
-# in where the gathers land. forward always packs the weight (_LAYOUT_W);
-# _LAYOUT_NCHW is for dgrad, which reuses this kernel with plain NCHW operands.
-_LAYOUT_NCHW = 0  # nothing converted
-_LAYOUT_W = 1  # weight packed, input left as-is
+def _resolve_fast_padding(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    stride,
+    padding,
+    dilation,
+):
+    """
+    Resolve padding for the optimized forward path.
 
-# A @triton.jit body may only read a global that is already a constexpr.
-_JIT_LAYOUT_NCHW = tl.constexpr(_LAYOUT_NCHW)
+    Returns symmetric (pad_h, pad_w), or None when this request should stay on
+    the generic FlagGems implementation.
+    """
+    stride_h, stride_w = _normalize_2d(stride, "stride")
+    dilation_h, dilation_w = _normalize_2d(dilation, "dilation")
 
-# Accumulator dtype for conv2d_forward_kernel. fp32 accumulation is fine (and
-# preferred) for fp16/bf16/fp32 inputs, but it is *lower* precision than fp64
-# input -- and the PPU backend requires a loop-carried variable's dtype to
-# stay fixed across iterations, so an fp64 input silently promotes `accum`
-# from fp32 to fp64 on the first `accum += tl.dot(...)` and the compiler
-# rejects it. Starting `accum` at fp64 for fp64 inputs avoids the promotion.
-_ACC_DTYPE_OVERRIDES = {torch.float64: tl.float64}
+    if not isinstance(padding, str):
+        return _normalize_2d(padding, "padding")
+
+    mode = padding.lower()
+    if mode == "valid":
+        return 0, 0
+
+    if mode != "same":
+        return None
+
+    # torch.nn.functional.conv2d padding="same" only supports stride=1.
+    if stride_h != 1 or stride_w != 1:
+        return None
+
+    kernel_h, kernel_w = weight.shape[-2:]
+    total_h = dilation_h * (kernel_h - 1)
+    total_w = dilation_w * (kernel_w - 1)
+
+    # This optimized route handles symmetric SAME directly.
+    # 3x3/5x5 with dilation=1 satisfy this.
+    if total_h % 2 != 0 or total_w % 2 != 0:
+        return None
+
+    return total_h // 2, total_w // 2
 
 
-def _conv2d_acc_dtype(dtype: torch.dtype):
-    return _ACC_DTYPE_OVERRIDES.get(dtype, tl.float32)
+def _get_prepacked_weight(weight: torch.Tensor) -> torch.Tensor:
+    """
+    Return cached contiguous HWIO weight.
+
+    PyTorch weight:
+        [CO, CI, KH, KW]  (OIHW)
+
+    Packed weight:
+        [KH, KW, CI, CO]  (HWIO)
+
+    For each fixed (kh, kw), the implicit-GEMM B matrix is [CI, CO] with CO
+    contiguous. Tensor._version invalidates the cache after in-place updates.
+    """
+    key = id(weight)
+    version = int(getattr(weight, "_version", 0))
+    shape = tuple(weight.shape)
+    stride = tuple(weight.stride())
+
+    entry = _WEIGHT_PREPACK_CACHE.get(key)
+    if entry is not None:
+        weight_ref, cached_version, cached_shape, cached_stride, packed = entry
+        if (
+            weight_ref() is weight
+            and cached_version == version
+            and cached_shape == shape
+            and cached_stride == stride
+        ):
+            return packed
+
+    packed = weight.permute(2, 3, 1, 0).contiguous()
+
+    def _remove(dead_ref, cache_key=key):
+        current = _WEIGHT_PREPACK_CACHE.get(cache_key)
+        if current is not None and current[0] is dead_ref:
+            _WEIGHT_PREPACK_CACHE.pop(cache_key, None)
+
+    weight_ref = weakref.ref(weight, _remove)
+    _WEIGHT_PREPACK_CACHE[key] = (
+        weight_ref,
+        version,
+        shape,
+        stride,
+        packed,
+    )
+    return packed
 
 
-_FORWARD_CONFIGS = list(runtime.get_tuned_config("conv2d_forward"))
+def _should_use_packed_weight(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias,
+    stride,
+    padding,
+    dilation,
+    groups,
+):
+    """V1 packed-weight policy, kept intact for the V2 experiment."""
+    if input.ndim != 4 or weight.ndim != 4:
+        return False
 
-# Widest BLOCK_CI/BLOCK_CO in the forward table. pack_weight never pads past
-# this, and compact tiles are clamped to it.
-_MAX_BLOCK_C = max(
-    width
-    for config in _FORWARD_CONFIGS
-    for name in ("BLOCK_CO", "BLOCK_CI")
-    if (width := config.kwargs.get(name)) is not None
-)
+    if input.dtype not in (torch.float16, torch.bfloat16):
+        return False
+
+    if weight.dtype != input.dtype:
+        return False
+
+    if bias is not None and bias.dtype != input.dtype:
+        return False
+
+    if groups != 1:
+        return False
+
+    # V1/V2 starts from standard contiguous NCHW inputs.
+    if not input.is_contiguous():
+        return False
+
+    # Keep training/backward on the generic implementation for now.
+    if torch.is_grad_enabled() and (
+        input.requires_grad
+        or weight.requires_grad
+        or (bias is not None and bias.requires_grad)
+    ):
+        return False
+
+    stride_h, stride_w = _normalize_2d(stride, "stride")
+    dilation_h, dilation_w = _normalize_2d(dilation, "dilation")
+    resolved_padding = _resolve_fast_padding(
+        input,
+        weight,
+        stride,
+        padding,
+        dilation,
+    )
+    if resolved_padding is None:
+        return False
+    pad_h, pad_w = resolved_padding
+
+    if dilation_h != 1 or dilation_w != 1:
+        return False
+
+    batch, in_channels, in_h, in_w = input.shape
+    _, channels_per_group, kernel_h, kernel_w = weight.shape
+
+    if in_channels != channels_per_group:
+        return False
+
+    if channels_per_group < _MIN_PACKED_CI:
+        return False
+
+    # Focus only on the benchmark families currently worth optimizing.
+    if (kernel_h, kernel_w) not in ((3, 3), (5, 5)):
+        return False
+
+    out_h = _conv2d_output_size(
+        in_h,
+        kernel_h,
+        stride_h,
+        pad_h,
+        dilation_h,
+    )
+    out_w = _conv2d_output_size(
+        in_w,
+        kernel_w,
+        stride_w,
+        pad_w,
+        dilation_w,
+    )
+
+    if out_h <= 0 or out_w <= 0:
+        return False
+
+    return batch * out_h * out_w >= _WEIGHT_PREPACK_MIN_M
+
+
+def _should_convert_input_to_channels_last(
+    input: torch.Tensor,
+    batch: int,
+    out_h: int,
+    out_w: int,
+    channels_per_group: int,
+    kernel_h: int,
+    kernel_w: int,
+    groups: int,
+) -> bool:
+    """
+    V2 policy: pay one NCHW->CL copy only for large dense 5x5-style workloads.
+
+    The optimized entry already restricts dtype to FP16/BF16.  This helper is
+    intentionally shape-aware and excludes the 128x128 3x3 family.
+    """
+    if input.is_contiguous(memory_format=torch.channels_last):
+        return False
+
+    if not input.is_contiguous():
+        return False
+
+    if groups != 1:
+        return False
+
+    if channels_per_group < _CL_CONVERT_MIN_CI:
+        return False
+
+    if kernel_h * kernel_w < _CL_CONVERT_MIN_KERNEL_AREA:
+        return False
+
+    if batch * out_h * out_w < _CL_CONVERT_MIN_M:
+        return False
+
+    return True
+
+
+def _should_use_special_3x3(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias,
+    stride,
+    padding,
+    dilation,
+    groups,
+) -> bool:
+    """
+    V3 exact-shape fast path.
+
+    First experiment intentionally targets only the benchmark family:
+        N x 64 x 128 x 128
+        32 x 64 x 3 x 3
+        stride=1, padding=1, dilation=1, groups=1
+        FP16/BF16
+
+    Restricting the first version avoids regressions on p2/valid and makes the
+    effect of the fixed nine-tap kernel easy to measure.
+    """
+    if input.ndim != 4 or weight.ndim != 4:
+        return False
+
+    if input.dtype not in (torch.float16, torch.bfloat16):
+        return False
+
+    if weight.dtype != input.dtype:
+        return False
+
+    if bias is not None and bias.dtype != input.dtype:
+        return False
+
+    if groups != 1:
+        return False
+
+    if not input.is_contiguous():
+        return False
+
+    if torch.is_grad_enabled() and (
+        input.requires_grad
+        or weight.requires_grad
+        or (bias is not None and bias.requires_grad)
+    ):
+        return False
+
+    stride_h, stride_w = _normalize_2d(stride, "stride")
+    dilation_h, dilation_w = _normalize_2d(dilation, "dilation")
+    resolved_padding = _resolve_fast_padding(
+        input,
+        weight,
+        stride,
+        padding,
+        dilation,
+    )
+    if resolved_padding is None:
+        return False
+
+    pad_h, pad_w = resolved_padding
+
+    if (stride_h, stride_w) != (1, 1):
+        return False
+
+    if (dilation_h, dilation_w) != (1, 1):
+        return False
+
+    if (pad_h, pad_w) != (1, 1):
+        return False
+
+    batch, in_channels, in_h, in_w = input.shape
+    out_channels, channels_per_group, kernel_h, kernel_w = weight.shape
+
+    if in_channels != 64 or channels_per_group != 64:
+        return False
+
+    if out_channels != 32:
+        return False
+
+    if (kernel_h, kernel_w) != (3, 3):
+        return False
+
+    if (in_h, in_w) != (128, 128):
+        return False
+
+    out_h = _conv2d_output_size(in_h, 3, 1, 1, 1)
+    out_w = _conv2d_output_size(in_w, 3, 1, 1, 1)
+
+    # One program computes one complete M=128 output row.
+    return out_h == 128 and out_w == _SPECIAL_3X3_BLOCK_M
+
+
+def _special_3x3_common_eligible(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias,
+    stride,
+    dilation,
+    groups,
+) -> bool:
+    """Common eligibility for the V3/V4 Cin64/Cout32 3x3 family."""
+    if input.ndim != 4 or weight.ndim != 4:
+        return False
+
+    if input.dtype not in (torch.float16, torch.bfloat16):
+        return False
+
+    if weight.dtype != input.dtype:
+        return False
+
+    if bias is not None and bias.dtype != input.dtype:
+        return False
+
+    if groups != 1:
+        return False
+
+    if not input.is_contiguous():
+        return False
+
+    if torch.is_grad_enabled() and (
+        input.requires_grad
+        or weight.requires_grad
+        or (bias is not None and bias.requires_grad)
+    ):
+        return False
+
+    stride_h, stride_w = _normalize_2d(stride, "stride")
+    dilation_h, dilation_w = _normalize_2d(dilation, "dilation")
+
+    if (stride_h, stride_w) != (1, 1):
+        return False
+
+    if (dilation_h, dilation_w) != (1, 1):
+        return False
+
+    batch, in_channels, in_h, in_w = input.shape
+    out_channels, channels_per_group, kernel_h, kernel_w = weight.shape
+
+    if in_channels != 64 or channels_per_group != 64:
+        return False
+
+    if out_channels != 32:
+        return False
+
+    if (kernel_h, kernel_w) != (3, 3):
+        return False
+
+    if (in_h, in_w) != (128, 128):
+        return False
+
+    return True
+
+
+def _should_use_special_3x3_p2(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias,
+    stride,
+    padding,
+    dilation,
+    groups,
+) -> bool:
+    """V4 p2 route: 128x128 input -> 130x130 output."""
+    if not _special_3x3_common_eligible(
+        input,
+        weight,
+        bias,
+        stride,
+        dilation,
+        groups,
+    ):
+        return False
+
+    resolved_padding = _resolve_fast_padding(
+        input,
+        weight,
+        stride,
+        padding,
+        dilation,
+    )
+    if resolved_padding != (2, 2):
+        return False
+
+    out_h = _conv2d_output_size(128, 3, 1, 2, 1)
+    out_w = _conv2d_output_size(128, 3, 1, 2, 1)
+    return out_h == 130 and out_w == 130
+
+
+def _should_use_special_3x3_valid(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias,
+    stride,
+    padding,
+    dilation,
+    groups,
+) -> bool:
+    """V4 valid route: 128x128 input -> 126x126 output."""
+    if not _special_3x3_common_eligible(
+        input,
+        weight,
+        bias,
+        stride,
+        dilation,
+        groups,
+    ):
+        return False
+
+    resolved_padding = _resolve_fast_padding(
+        input,
+        weight,
+        stride,
+        padding,
+        dilation,
+    )
+    if resolved_padding != (0, 0):
+        return False
+
+    out_h = _conv2d_output_size(128, 3, 1, 0, 1)
+    out_w = _conv2d_output_size(128, 3, 1, 0, 1)
+    return out_h == 126 and out_w == 126
+
 
 # ---------------------------------------------------------------------------
-# channels_last policy for the forward input.
-#
-# In NCHW the A tile is gathered at +-1 element tap offsets, so pointer
-# alignment is lost and the loads degrade to scalar accesses. In NHWC the K
-# (channel) axis is contiguous and aligned, so loads vectorize. The copy costs
-# ~2x the input bytes, so only pay it when the input is big or the reduction is
-# long (each element is re-read kh*kw times).
+# Fused NCHW -> channels-last + symmetric zero padding
 # ---------------------------------------------------------------------------
-_CL_MIN_NUMEL = 1 << 22
-_CL_MIN_TAPS = 16
-_PACK_CACHE = True
-
-
-def _want_channels_last(input: torch.Tensor, kh: int, kw: int) -> bool:
-    return input.numel() >= _CL_MIN_NUMEL or kh * kw >= _CL_MIN_TAPS
 
 
 @libentry()
 @triton.jit
-def _to_channels_last_kernel(
-    src,
-    dst,
-    src_n_stride,
-    src_c_stride,
-    src_h_stride,
-    src_w_stride,
-    channels: tl.constexpr,
-    height: tl.constexpr,
-    width: tl.constexpr,
-    BLOCK_C: tl.constexpr,
+def _nchw_to_channels_last_pad_kernel(
+    x_ptr,
+    y_ptr,
+    batch,
+    channels,
+    in_h,
+    in_w,
+    padded_h,
+    padded_w,
+    pad_h,
+    pad_w,
+    x_stride_n,
+    x_stride_c,
+    x_stride_h,
+    x_stride_w,
+    y_stride_n,
+    y_stride_c,
+    y_stride_h,
+    y_stride_w,
     BLOCK_HW: tl.constexpr,
+    BLOCK_C: tl.constexpr,
 ):
-    """NCHW -> NHWC with coalesced loads and stores.
+    """
+    Fuse:
+        NCHW -> channels-last
+        +
+        symmetric zero padding
 
-    Each program loads a [C, HW] tile (adjacent threads walk W, then H) and
-    stores the transpose as [HW, C] (adjacent threads walk C). src strides are
-    honoured, so sliced / non-contiguous NCHW inputs stay correct.
+    y keeps logical PyTorch shape [N, C, padded_h, padded_w], but its physical
+    strides are channels-last.  Padding zeros are written in this same pass.
     """
     pid_hw = tl.program_id(0)
     pid_c = tl.program_id(1)
-    n = tl.program_id(2).to(tl.int64)
 
-    offs_hw = pid_hw * BLOCK_HW + tl.arange(0, BLOCK_HW)
-    offs_c = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
-    hw_mask = offs_hw < height * width
-    c_mask = offs_c < channels
+    hw_lane = tl.arange(0, BLOCK_HW)
+    c_lane = tl.arange(0, BLOCK_C)
 
-    h = offs_hw // width
-    w = offs_hw % width
-    tile = tl.load(
-        src
-        + n * src_n_stride
-        + offs_c[:, None] * src_c_stride
-        + (h * src_h_stride + w * src_w_stride)[None, :],
-        mask=c_mask[:, None] & hw_mask[None, :],
+    flat_hw = pid_hw * BLOCK_HW + hw_lane
+    total_hw = batch * padded_h * padded_w
+    hw_mask = flat_hw < total_hw
+
+    hw_per_batch = padded_h * padded_w
+    n = flat_hw // hw_per_batch
+    rem = flat_hw - n * hw_per_batch
+    ph = rem // padded_w
+    pw = rem - ph * padded_w
+
+    c = pid_c * BLOCK_C + c_lane
+    c_mask = c < channels
+
+    ih = ph - pad_h
+    iw = pw - pad_w
+
+    inside = hw_mask & (ih >= 0) & (ih < in_h) & (iw >= 0) & (iw < in_w)
+
+    x_ptrs = (
+        x_ptr
+        + n[:, None] * x_stride_n
+        + c[None, :] * x_stride_c
+        + ih[:, None] * x_stride_h
+        + iw[:, None] * x_stride_w
     )
+
+    y_ptrs = (
+        y_ptr
+        + n[:, None] * y_stride_n
+        + c[None, :] * y_stride_c
+        + ph[:, None] * y_stride_h
+        + pw[:, None] * y_stride_w
+    )
+
+    value = tl.load(
+        x_ptrs,
+        mask=inside[:, None] & c_mask[None, :],
+        other=0.0,
+    )
+
     tl.store(
-        dst
-        + n * channels * height * width
-        + offs_hw[:, None] * channels
-        + offs_c[None, :],
-        tl.trans(tile),
+        y_ptrs,
+        value,
         mask=hw_mask[:, None] & c_mask[None, :],
     )
 
 
-@libentry()
-@triton.jit
-def _to_channels_last_pad_kernel(
-    src,
-    dst,
-    src_n_stride,
-    src_c_stride,
-    src_h_stride,
-    src_w_stride,
-    channels: tl.constexpr,
-    height: tl.constexpr,
-    width: tl.constexpr,
-    pad_h: tl.constexpr,
-    pad_w: tl.constexpr,
-    padded_h: tl.constexpr,
-    padded_w: tl.constexpr,
-    BLOCK_C: tl.constexpr,
-    BLOCK_HW: tl.constexpr,
-):
-    """NCHW -> zero-padded NHWC in one pass.
+# ---------------------------------------------------------------------------
+# V10: half-precision fused NCHW -> channels-last + zero padding
+# ---------------------------------------------------------------------------
 
-    Iterates over PADDED output positions, so the zero halo is written exactly
-    once and the conv kernel needs no spatial bounds mask at all.
-    """
-    pid_hw = tl.program_id(0)
-    pid_c = tl.program_id(1)
-    n = tl.program_id(2).to(tl.int64)
-
-    offs_hw = pid_hw * BLOCK_HW + tl.arange(0, BLOCK_HW)
-    offs_c = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
-    out_valid = offs_hw < padded_h * padded_w
-    h = offs_hw // padded_w - pad_h
-    w = offs_hw % padded_w - pad_w
-    in_valid = out_valid & (h >= 0) & (h < height) & (w >= 0) & (w < width)
-    c_mask = offs_c < channels
-
-    tile = tl.load(
-        src
-        + n * src_n_stride
-        + offs_c[:, None] * src_c_stride
-        + (h * src_h_stride + w * src_w_stride)[None, :],
-        mask=c_mask[:, None] & in_valid[None, :],
-        other=0.0,
+# Keep the original HW-first tile as an autotune candidate. Also try reading
+# contiguous NCHW rows as [C, HW], then transposing to [HW, C] for the store.
+# Do not change the V9 FP32 conversion or any convolution compute kernel.
+_CL_PAD_V10_CONFIGS = [
+    triton.Config(
+        {"BLOCK_HW": bhw, "BLOCK_C": bc, "TRANSPOSE_LOAD": trans},
+        num_warps=warps,
+        num_stages=1,
     )
-    tl.store(
-        dst
-        + n * channels * padded_h * padded_w
-        + offs_hw[:, None] * channels
-        + offs_c[None, :],
-        tl.trans(tile),
-        mask=out_valid[:, None] & c_mask[None, :],
+    for bhw, bc, trans, warps in (
+        (32, 64, False, 4),  # V9 tile/orientation, retained as a candidate
+        (32, 32, False, 4),
+        (64, 32, False, 4),
+        (32, 32, True, 4),
+        (32, 64, True, 4),
+        (64, 32, True, 4),
+        (64, 64, True, 4),
+        (128, 32, True, 4),
+        (128, 64, True, 4),
+        (64, 32, True, 2),
+        (64, 64, True, 8),
+        (128, 32, True, 8),
     )
-
-
-_CL_BLOCK_C = 32
-_CL_BLOCK_HW = 64
-
-
-def to_channels_last(input: torch.Tensor):
-    n, c, h, w = input.shape
-    output = torch.empty(
-        input.shape,
-        dtype=input.dtype,
-        device=input.device,
-        memory_format=torch.channels_last,
-    )
-    grid = (
-        triton.cdiv(h * w, _CL_BLOCK_HW),
-        triton.cdiv(c, _CL_BLOCK_C),
-        n,
-    )
-    _to_channels_last_kernel[grid](
-        input,
-        output,
-        *input.stride(),
-        c,
-        h,
-        w,
-        BLOCK_C=_CL_BLOCK_C,
-        BLOCK_HW=_CL_BLOCK_HW,
-        num_warps=8,
-    )
-    return output
-
-
-def to_channels_last_padded(input: torch.Tensor, pad_h: int, pad_w: int):
-    """Returns an (N, C, H+2*pad_h, W+2*pad_w) tensor in channels_last memory."""
-    n, c, h, w = input.shape
-    ph, pw = h + 2 * pad_h, w + 2 * pad_w
-    output = torch.empty(
-        (n, c, ph, pw),
-        dtype=input.dtype,
-        device=input.device,
-        memory_format=torch.channels_last,
-    )
-    grid = (
-        triton.cdiv(ph * pw, _CL_BLOCK_HW),
-        triton.cdiv(c, _CL_BLOCK_C),
-        n,
-    )
-    _to_channels_last_pad_kernel[grid](
-        input,
-        output,
-        *input.stride(),
-        c,
-        h,
-        w,
-        pad_h,
-        pad_w,
-        ph,
-        pw,
-        BLOCK_C=_CL_BLOCK_C,
-        BLOCK_HW=_CL_BLOCK_HW,
-        num_warps=8,
-    )
-    return output
-
-
-@triton.jit
-def _pack_weight_kernel(
-    src,
-    dst,
-    per_group_c,
-    weight_c,
-    khkw,
-    co_group,
-    co_pad,
-    tap_stride,
-    BLOCK_CO: tl.constexpr,
-    BLOCK_CI: tl.constexpr,
-):
-    """[out_c, ci, kh, kw] -> [kh, kw, ci_pad, co_pad], pad region set to zero.
-
-    Packed W has unit-stride ``co``, channel axes padded so a fitting tile can
-    drop its mask, and each group in a ``co_group``-wide slot so the group base
-    stays 64B aligned (an unaligned SME load reads the wrong data silently).
-    """
-    pid_hw = tl.program_id(0)
-    off_co = tl.program_id(1) * BLOCK_CO + tl.arange(0, BLOCK_CO)
-    off_ci = tl.program_id(2) * BLOCK_CI + tl.arange(0, BLOCK_CI)
-
-    grp = off_co // co_group
-    in_grp = off_co % co_group
-    src_co = grp * per_group_c + in_grp
-
-    block = tl.load(
-        src + src_co[None, :] * weight_c * khkw + off_ci[:, None] * khkw + pid_hw,
-        mask=(off_ci[:, None] < weight_c) & (in_grp < per_group_c)[None, :],
-        other=0.0,
-    )
-    tl.store(
-        dst + pid_hw * tap_stride + off_ci[:, None] * co_pad + off_co[None, :], block
-    )
-
-
-def _round_up(value: int, multiple: int) -> int:
-    return -(-value // multiple) * multiple
-
-
-def pack_weight(weight: torch.Tensor, groups: int):
-    """Rewrite W to [kh, kw, ci_pad, co_pad] for a packed forward load.
-
-    Returns ``(packed, strides, co_group, ci_tile, co_tile)``. ``strides`` fill
-    the kernel's weight_*_stride slots as (co, ci, kh, kw). Tiles wider than
-    ``ci_tile``/``co_tile`` must use a masked load.
-    """
-    out_c, weight_c, kh, kw = weight.shape
-    ci_tile = min(_MAX_BLOCK_C, max(16, triton.next_power_of_2(weight_c)))
-    ci_pad = _round_up(weight_c, ci_tile)
-    per_group_c = out_c // groups
-    # Floor is 64B so each group's co slot base stays SME-aligned.
-    co_alignment = max(16, 64 // weight.element_size())
-    co_tile = min(
-        _MAX_BLOCK_C,
-        max(co_alignment, triton.next_power_of_2(per_group_c)),
-    )
-    co_group = _round_up(per_group_c, co_tile)
-    co_pad = groups * co_group
-
-    packed = torch.empty(
-        (kh, kw, ci_pad, co_pad), dtype=weight.dtype, device=weight.device
-    )
-    grid = (
-        kh * kw,
-        triton.cdiv(co_pad, co_tile),
-        triton.cdiv(ci_pad, ci_tile),
-    )
-    src = weight if weight.is_contiguous() else weight.contiguous()
-    _pack_weight_kernel[grid](
-        src,
-        packed,
-        per_group_c,
-        weight_c,
-        kh * kw,
-        co_group,
-        co_pad,
-        ci_pad * co_pad,
-        BLOCK_CO=co_tile,
-        BLOCK_CI=ci_tile,
-        num_warps=8,
-    )
-    return (
-        packed,
-        (1, co_pad, kw * ci_pad * co_pad, ci_pad * co_pad),
-        co_group,
-        ci_tile,
-        co_tile,
-    )
-
-
-def _pack_weight_cached(weight: torch.Tensor, groups: int):
-    """pack_weight, remembered on the weight tensor while it is unchanged.
-
-    The pack is a separate kernel launch (4-6 us) that shows up on small convs.
-    The cache key is (storage pointer, version counter, shape, strides, dtype,
-    device, groups), so an in-place update through the tensor invalidates it.
-    Writes through ``weight.data`` do not bump the version counter, so the cache
-    is bypassed whenever autograd could be training the weight (requires_grad
-    with grad mode on).
-    """
-    if (
-        not _PACK_CACHE
-        or weight.is_inference()
-        or (weight.requires_grad and torch.is_grad_enabled())
-    ):
-        return pack_weight(weight, groups)
-    key = (
-        weight.data_ptr(),
-        weight._version,
-        tuple(weight.shape),
-        tuple(weight.stride()),
-        weight.dtype,
-        weight.device,
-        groups,
-    )
-    cached = getattr(weight, "_gems_conv2d_pack", None)
-    if cached is not None and cached[0] == key:
-        return cached[1]
-    result = pack_weight(weight, groups)
-    try:
-        weight._gems_conv2d_pack = (key, result)
-    except Exception:  # tensor type without a __dict__
-        pass
-    return result
+]
 
 
 @libentry()
 @triton.autotune(
-    configs=_FORWARD_CONFIGS,
+    configs=_CL_PAD_V10_CONFIGS,
+    key=["B", "C", "H", "W", "PH", "PW", "DTYPE_TAG"],
+)
+@triton.jit
+def _nchw_to_channels_last_pad_v10_kernel(
+    x_ptr,
+    y_ptr,
+    B: tl.constexpr,
+    C: tl.constexpr,
+    H: tl.constexpr,
+    W: tl.constexpr,
+    PH: tl.constexpr,
+    PW: tl.constexpr,
+    DTYPE_TAG: tl.constexpr,
+    BLOCK_HW: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    TRANSPOSE_LOAD: tl.constexpr,
+):
+    """Dense NCHW -> dense NHWC storage, preserving logical NCHW shape.
+
+    Each program owns a disjoint [BLOCK_HW, BLOCK_C] output tile. Padding
+    zeros are written directly, with no separate fill or transpose launch.
+    The caller guarantees dense layouts and nonnegative symmetric padding.
+    """
+    OH: tl.constexpr = H + 2 * PH
+    OW: tl.constexpr = W + 2 * PW
+    TOTAL: tl.constexpr = B * OH * OW
+    EVEN_HW: tl.constexpr = TOTAL % BLOCK_HW == 0
+    EVEN_C: tl.constexpr = C % BLOCK_C == 0
+
+    m = tl.program_id(0) * BLOCK_HW + tl.arange(0, BLOCK_HW)
+    c = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
+    n = m // (OH * OW)
+    spatial = m % (OH * OW)
+    if PH == 0 and PW == 0:
+        # No H/W bounds comparisons or row/column division for valid.
+        x_hw = n * C * H * W + spatial
+        inside = m < TOTAL
+    else:
+        ih = spatial // OW - PH
+        iw = spatial % OW - PW
+        x_hw = n * C * H * W + ih * W + iw
+        inside = (m < TOTAL) & (ih >= 0) & (ih < H) & (iw >= 0) & (iw < W)
+
+    if TRANSPOSE_LOAD:
+        # NCHW spatial dimension is contiguous: read [C, HW].
+        xp = x_ptr + c[:, None] * (H * W) + x_hw[None, :]
+        if PH == 0 and PW == 0 and EVEN_HW and EVEN_C:
+            v = tl.load(xp)
+        elif EVEN_C:
+            v = tl.load(xp, mask=inside[None, :], other=0.0)
+        else:
+            v = tl.load(xp, mask=(c < C)[:, None] & inside[None, :], other=0.0)
+        value = tl.trans(v)
+    else:
+        xp = x_ptr + x_hw[:, None] + c[None, :] * (H * W)
+        if PH == 0 and PW == 0 and EVEN_HW and EVEN_C:
+            value = tl.load(xp)
+        elif EVEN_C:
+            value = tl.load(xp, mask=inside[:, None], other=0.0)
+        else:
+            value = tl.load(xp, mask=inside[:, None] & (c < C)[None, :], other=0.0)
+
+    # NHWC physical storage: channels are contiguous on output.
+    yp = y_ptr + m[:, None] * C + c[None, :]
+    if EVEN_HW and EVEN_C:
+        tl.store(yp, value)
+    elif EVEN_HW:
+        tl.store(yp, value, mask=(c < C)[None, :])
+    elif EVEN_C:
+        tl.store(yp, value, mask=(m < TOTAL)[:, None])
+    else:
+        tl.store(yp, value, mask=(m < TOTAL)[:, None] & (c < C)[None, :])
+
+
+def _should_use_cl_pad_v10(input: torch.Tensor, pad_h: int, pad_w: int) -> bool:
+    """Conservative scope: only the measured half-precision layout families."""
+    if not _CL_PAD_V10_ENABLED or input.dtype not in (torch.float16, torch.bfloat16):
+        return False
+    if input.ndim != 4 or input.layout != torch.strided:
+        return False
+    if not input.is_contiguous() or input.is_neg():
+        return False
+    batch, channels, in_h, in_w = input.shape
+    if (channels, in_h, in_w) == (64, 128, 128):
+        if (pad_h, pad_w) not in ((0, 0), (1, 1), (2, 2)):
+            return False
+    elif (channels, in_h, in_w) in ((32, 210, 210), (64, 210, 210)):
+        if (pad_h, pad_w) not in ((1, 1), (2, 2)):
+            return False
+    else:
+        return False
+    # Keep all generated element offsets in the signed int32 range, including
+    # masked lanes in the final HW/channel tile. Larger inputs keep V9.
+    max_offset = (
+        batch * (in_h + 2 * pad_h) * (in_w + 2 * pad_w) + 128
+    ) * channels + 64 * in_h * in_w
+    return 0 < batch and max_offset < 2**31
+
+
+def _nchw_to_padded_channels_last(
+    input: torch.Tensor,
+    pad_h: int,
+    pad_w: int,
+) -> torch.Tensor:
+    """Return channels-last [N,C,H+2P,W+2P] with fused copy + zero padding."""
+    batch, channels, in_h, in_w = input.shape
+
+    padded_h = in_h + 2 * pad_h
+    padded_w = in_w + 2 * pad_w
+
+    output = torch.empty(
+        (batch, channels, padded_h, padded_w),
+        device=input.device,
+        dtype=input.dtype,
+        memory_format=torch.channels_last,
+    )
+
+    if _should_use_cl_pad_v10(input, pad_h, pad_w):
+        grid_v10 = lambda meta: (
+            triton.cdiv(batch * padded_h * padded_w, meta["BLOCK_HW"]),
+            triton.cdiv(channels, meta["BLOCK_C"]),
+        )
+        _nchw_to_channels_last_pad_v10_kernel[grid_v10](
+            input,
+            output,
+            B=batch,
+            C=channels,
+            H=in_h,
+            W=in_w,
+            PH=pad_h,
+            PW=pad_w,
+            DTYPE_TAG=0 if input.dtype == torch.float16 else 1,
+        )
+        logger.debug("GEMS_THEAD CONV2D V10_CL_PAD_AUTOTUNE")
+        return output
+
+    grid = (
+        triton.cdiv(
+            batch * padded_h * padded_w,
+            _FUSED_PAD_CL_BLOCK_HW,
+        ),
+        triton.cdiv(
+            channels,
+            _FUSED_PAD_CL_BLOCK_C,
+        ),
+    )
+
+    _nchw_to_channels_last_pad_kernel[grid](
+        input,
+        output,
+        batch,
+        channels,
+        in_h,
+        in_w,
+        padded_h,
+        padded_w,
+        pad_h,
+        pad_w,
+        *input.stride(),
+        *output.stride(),
+        BLOCK_HW=_FUSED_PAD_CL_BLOCK_HW,
+        BLOCK_C=_FUSED_PAD_CL_BLOCK_C,
+        num_warps=4,
+        num_stages=1,
+    )
+
+    return output
+
+
+# ---------------------------------------------------------------------------
+# V3 fixed 3x3 / Cin64 / Cout32 / OW128 path
+# ---------------------------------------------------------------------------
+
+
+@libentry()
+@triton.jit
+def conv2d_forward_3x3s1_p1_m128_k64_n32_kernel(
+    x_ptr,
+    packed_w_ptr,
+    y_ptr,
+    bias_ptr,
+    x_stride_n,
+    x_stride_c,
+    x_stride_h,
+    x_stride_w,
+    pw_stride_h,
+    pw_stride_w,
+    pw_stride_i,
+    pw_stride_o,
+    y_stride_n,
+    y_stride_c,
+    y_stride_h,
+    y_stride_w,
+    HAS_BIAS: tl.constexpr,
+):
+    """
+    Exact V3 kernel for:
+        X logical shape: [N, 64, 130, 130] channels-last, already p1 padded
+        W packed HWIO:   [3, 3, 64, 32]
+        Y logical shape: [N, 32, 128, 128] channels-last
+
+    One program computes one full output row:
+        A: [128, 64]
+        B: [64, 32]
+        C: [128, 32]
+
+    The nine 3x3 taps are explicitly unrolled.  There is no K loop, no spatial
+    bounds mask, and no CI/CO tail mask for this exact shape.
+    """
+    pid_row = tl.program_id(0)
+
+    # Exactly 128 output rows per image.
+    n = pid_row // 128
+    oh = pid_row - n * 128
+
+    ow = tl.arange(0, 128)
+    ci = tl.arange(0, 64)
+    co = tl.arange(0, 32)
+
+    acc = tl.zeros((128, 32), dtype=tl.float32)
+
+    # tap (0, 0)
+    x00_ptrs = (
+        x_ptr
+        + n * x_stride_n
+        + ci[None, :] * x_stride_c
+        + (oh + 0) * x_stride_h
+        + (ow[:, None] + 0) * x_stride_w
+    )
+    w00_ptrs = (
+        packed_w_ptr
+        + 0 * pw_stride_h
+        + 0 * pw_stride_w
+        + ci[:, None] * pw_stride_i
+        + co[None, :] * pw_stride_o
+    )
+    x00 = tl.load(x00_ptrs)
+    w00 = tl.load(w00_ptrs)
+    acc += tl.dot(x00, w00, allow_tf32=False)
+
+    # tap (0, 1)
+    x01_ptrs = (
+        x_ptr
+        + n * x_stride_n
+        + ci[None, :] * x_stride_c
+        + (oh + 0) * x_stride_h
+        + (ow[:, None] + 1) * x_stride_w
+    )
+    w01_ptrs = (
+        packed_w_ptr
+        + 0 * pw_stride_h
+        + 1 * pw_stride_w
+        + ci[:, None] * pw_stride_i
+        + co[None, :] * pw_stride_o
+    )
+    x01 = tl.load(x01_ptrs)
+    w01 = tl.load(w01_ptrs)
+    acc += tl.dot(x01, w01, allow_tf32=False)
+
+    # tap (0, 2)
+    x02_ptrs = (
+        x_ptr
+        + n * x_stride_n
+        + ci[None, :] * x_stride_c
+        + (oh + 0) * x_stride_h
+        + (ow[:, None] + 2) * x_stride_w
+    )
+    w02_ptrs = (
+        packed_w_ptr
+        + 0 * pw_stride_h
+        + 2 * pw_stride_w
+        + ci[:, None] * pw_stride_i
+        + co[None, :] * pw_stride_o
+    )
+    x02 = tl.load(x02_ptrs)
+    w02 = tl.load(w02_ptrs)
+    acc += tl.dot(x02, w02, allow_tf32=False)
+
+    # tap (1, 0)
+    x10_ptrs = (
+        x_ptr
+        + n * x_stride_n
+        + ci[None, :] * x_stride_c
+        + (oh + 1) * x_stride_h
+        + (ow[:, None] + 0) * x_stride_w
+    )
+    w10_ptrs = (
+        packed_w_ptr
+        + 1 * pw_stride_h
+        + 0 * pw_stride_w
+        + ci[:, None] * pw_stride_i
+        + co[None, :] * pw_stride_o
+    )
+    x10 = tl.load(x10_ptrs)
+    w10 = tl.load(w10_ptrs)
+    acc += tl.dot(x10, w10, allow_tf32=False)
+
+    # tap (1, 1)
+    x11_ptrs = (
+        x_ptr
+        + n * x_stride_n
+        + ci[None, :] * x_stride_c
+        + (oh + 1) * x_stride_h
+        + (ow[:, None] + 1) * x_stride_w
+    )
+    w11_ptrs = (
+        packed_w_ptr
+        + 1 * pw_stride_h
+        + 1 * pw_stride_w
+        + ci[:, None] * pw_stride_i
+        + co[None, :] * pw_stride_o
+    )
+    x11 = tl.load(x11_ptrs)
+    w11 = tl.load(w11_ptrs)
+    acc += tl.dot(x11, w11, allow_tf32=False)
+
+    # tap (1, 2)
+    x12_ptrs = (
+        x_ptr
+        + n * x_stride_n
+        + ci[None, :] * x_stride_c
+        + (oh + 1) * x_stride_h
+        + (ow[:, None] + 2) * x_stride_w
+    )
+    w12_ptrs = (
+        packed_w_ptr
+        + 1 * pw_stride_h
+        + 2 * pw_stride_w
+        + ci[:, None] * pw_stride_i
+        + co[None, :] * pw_stride_o
+    )
+    x12 = tl.load(x12_ptrs)
+    w12 = tl.load(w12_ptrs)
+    acc += tl.dot(x12, w12, allow_tf32=False)
+
+    # tap (2, 0)
+    x20_ptrs = (
+        x_ptr
+        + n * x_stride_n
+        + ci[None, :] * x_stride_c
+        + (oh + 2) * x_stride_h
+        + (ow[:, None] + 0) * x_stride_w
+    )
+    w20_ptrs = (
+        packed_w_ptr
+        + 2 * pw_stride_h
+        + 0 * pw_stride_w
+        + ci[:, None] * pw_stride_i
+        + co[None, :] * pw_stride_o
+    )
+    x20 = tl.load(x20_ptrs)
+    w20 = tl.load(w20_ptrs)
+    acc += tl.dot(x20, w20, allow_tf32=False)
+
+    # tap (2, 1)
+    x21_ptrs = (
+        x_ptr
+        + n * x_stride_n
+        + ci[None, :] * x_stride_c
+        + (oh + 2) * x_stride_h
+        + (ow[:, None] + 1) * x_stride_w
+    )
+    w21_ptrs = (
+        packed_w_ptr
+        + 2 * pw_stride_h
+        + 1 * pw_stride_w
+        + ci[:, None] * pw_stride_i
+        + co[None, :] * pw_stride_o
+    )
+    x21 = tl.load(x21_ptrs)
+    w21 = tl.load(w21_ptrs)
+    acc += tl.dot(x21, w21, allow_tf32=False)
+
+    # tap (2, 2)
+    x22_ptrs = (
+        x_ptr
+        + n * x_stride_n
+        + ci[None, :] * x_stride_c
+        + (oh + 2) * x_stride_h
+        + (ow[:, None] + 2) * x_stride_w
+    )
+    w22_ptrs = (
+        packed_w_ptr
+        + 2 * pw_stride_h
+        + 2 * pw_stride_w
+        + ci[:, None] * pw_stride_i
+        + co[None, :] * pw_stride_o
+    )
+    x22 = tl.load(x22_ptrs)
+    w22 = tl.load(w22_ptrs)
+    acc += tl.dot(x22, w22, allow_tf32=False)
+
+    if HAS_BIAS:
+        bias = tl.load(bias_ptr + co).to(tl.float32)
+        acc += bias[None, :]
+
+    y_ptrs = (
+        y_ptr
+        + n * y_stride_n
+        + co[None, :] * y_stride_c
+        + oh * y_stride_h
+        + ow[:, None] * y_stride_w
+    )
+    tl.store(y_ptrs, acc)
+
+
+def _special_3x3_forward(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias,
+) -> torch.Tensor:
+    """
+    V3 specialized forward for the exact 128x128 p1 benchmark family.
+    """
+    batch = input.shape[0]
+
+    # p1 is materialized explicitly.  The convolution kernel therefore sees
+    # a fully valid [N,64,130,130] channels-last input and needs no H/W masks.
+    padded_input = _nchw_to_padded_channels_last(
+        input,
+        1,
+        1,
+    )
+
+    packed_weight = _get_prepacked_weight(weight)
+
+    output = torch.empty(
+        (batch, 32, 128, 128),
+        device=input.device,
+        dtype=input.dtype,
+        memory_format=torch.channels_last,
+    )
+
+    has_bias = bias is not None
+    bias_ptr = bias if has_bias else output
+
+    # One program per (N, OH) row.  Each program produces all 128 output-width
+    # positions and all 32 output channels.
+    grid = (batch * 128,)
+
+    conv2d_forward_3x3s1_p1_m128_k64_n32_kernel[grid](
+        padded_input,
+        packed_weight,
+        output,
+        bias_ptr,
+        *padded_input.stride(),
+        *packed_weight.stride(),
+        *output.stride(),
+        HAS_BIAS=has_bias,
+        num_warps=4,
+        num_stages=2,
+    )
+
+    return output
+
+
+# ---------------------------------------------------------------------------
+# V4 fixed 3x3 extensions: p2 / valid
+# ---------------------------------------------------------------------------
+
+
+@libentry()
+@triton.jit
+def conv2d_forward_3x3s1_p2_main_m128_k64_n32_kernel(
+    x_ptr,
+    packed_w_ptr,
+    y_ptr,
+    bias_ptr,
+    x_stride_n,
+    x_stride_c,
+    x_stride_h,
+    x_stride_w,
+    pw_stride_h,
+    pw_stride_w,
+    pw_stride_i,
+    pw_stride_o,
+    y_stride_n,
+    y_stride_c,
+    y_stride_h,
+    y_stride_w,
+    HAS_BIAS: tl.constexpr,
+):
+    """
+    V4 p2 main block.
+
+    Input is already padded and channels-last:
+        X: [N, 64, 132, 132]
+    Output:
+        Y: [N, 32, 130, 130]
+
+    One program computes ow=[0,127] for one (N, OH) row.
+    """
+    pid_row = tl.program_id(0)
+
+    n = pid_row // 130
+    oh = pid_row - n * 130
+
+    ow = tl.arange(0, 128)
+    ci = tl.arange(0, 64)
+    co = tl.arange(0, 32)
+
+    acc = tl.zeros((128, 32), dtype=tl.float32)
+
+    # (0,0)
+    x00 = tl.load(
+        x_ptr
+        + n * x_stride_n
+        + ci[None, :] * x_stride_c
+        + (oh + 0) * x_stride_h
+        + (ow[:, None] + 0) * x_stride_w
+    )
+    w00 = tl.load(
+        packed_w_ptr
+        + 0 * pw_stride_h
+        + 0 * pw_stride_w
+        + ci[:, None] * pw_stride_i
+        + co[None, :] * pw_stride_o
+    )
+    acc += tl.dot(x00, w00, allow_tf32=False)
+
+    # (0,1)
+    x01 = tl.load(
+        x_ptr
+        + n * x_stride_n
+        + ci[None, :] * x_stride_c
+        + (oh + 0) * x_stride_h
+        + (ow[:, None] + 1) * x_stride_w
+    )
+    w01 = tl.load(
+        packed_w_ptr
+        + 0 * pw_stride_h
+        + 1 * pw_stride_w
+        + ci[:, None] * pw_stride_i
+        + co[None, :] * pw_stride_o
+    )
+    acc += tl.dot(x01, w01, allow_tf32=False)
+
+    # (0,2)
+    x02 = tl.load(
+        x_ptr
+        + n * x_stride_n
+        + ci[None, :] * x_stride_c
+        + (oh + 0) * x_stride_h
+        + (ow[:, None] + 2) * x_stride_w
+    )
+    w02 = tl.load(
+        packed_w_ptr
+        + 0 * pw_stride_h
+        + 2 * pw_stride_w
+        + ci[:, None] * pw_stride_i
+        + co[None, :] * pw_stride_o
+    )
+    acc += tl.dot(x02, w02, allow_tf32=False)
+
+    # (1,0)
+    x10 = tl.load(
+        x_ptr
+        + n * x_stride_n
+        + ci[None, :] * x_stride_c
+        + (oh + 1) * x_stride_h
+        + (ow[:, None] + 0) * x_stride_w
+    )
+    w10 = tl.load(
+        packed_w_ptr
+        + 1 * pw_stride_h
+        + 0 * pw_stride_w
+        + ci[:, None] * pw_stride_i
+        + co[None, :] * pw_stride_o
+    )
+    acc += tl.dot(x10, w10, allow_tf32=False)
+
+    # (1,1)
+    x11 = tl.load(
+        x_ptr
+        + n * x_stride_n
+        + ci[None, :] * x_stride_c
+        + (oh + 1) * x_stride_h
+        + (ow[:, None] + 1) * x_stride_w
+    )
+    w11 = tl.load(
+        packed_w_ptr
+        + 1 * pw_stride_h
+        + 1 * pw_stride_w
+        + ci[:, None] * pw_stride_i
+        + co[None, :] * pw_stride_o
+    )
+    acc += tl.dot(x11, w11, allow_tf32=False)
+
+    # (1,2)
+    x12 = tl.load(
+        x_ptr
+        + n * x_stride_n
+        + ci[None, :] * x_stride_c
+        + (oh + 1) * x_stride_h
+        + (ow[:, None] + 2) * x_stride_w
+    )
+    w12 = tl.load(
+        packed_w_ptr
+        + 1 * pw_stride_h
+        + 2 * pw_stride_w
+        + ci[:, None] * pw_stride_i
+        + co[None, :] * pw_stride_o
+    )
+    acc += tl.dot(x12, w12, allow_tf32=False)
+
+    # (2,0)
+    x20 = tl.load(
+        x_ptr
+        + n * x_stride_n
+        + ci[None, :] * x_stride_c
+        + (oh + 2) * x_stride_h
+        + (ow[:, None] + 0) * x_stride_w
+    )
+    w20 = tl.load(
+        packed_w_ptr
+        + 2 * pw_stride_h
+        + 0 * pw_stride_w
+        + ci[:, None] * pw_stride_i
+        + co[None, :] * pw_stride_o
+    )
+    acc += tl.dot(x20, w20, allow_tf32=False)
+
+    # (2,1)
+    x21 = tl.load(
+        x_ptr
+        + n * x_stride_n
+        + ci[None, :] * x_stride_c
+        + (oh + 2) * x_stride_h
+        + (ow[:, None] + 1) * x_stride_w
+    )
+    w21 = tl.load(
+        packed_w_ptr
+        + 2 * pw_stride_h
+        + 1 * pw_stride_w
+        + ci[:, None] * pw_stride_i
+        + co[None, :] * pw_stride_o
+    )
+    acc += tl.dot(x21, w21, allow_tf32=False)
+
+    # (2,2)
+    x22 = tl.load(
+        x_ptr
+        + n * x_stride_n
+        + ci[None, :] * x_stride_c
+        + (oh + 2) * x_stride_h
+        + (ow[:, None] + 2) * x_stride_w
+    )
+    w22 = tl.load(
+        packed_w_ptr
+        + 2 * pw_stride_h
+        + 2 * pw_stride_w
+        + ci[:, None] * pw_stride_i
+        + co[None, :] * pw_stride_o
+    )
+    acc += tl.dot(x22, w22, allow_tf32=False)
+
+    if HAS_BIAS:
+        bias = tl.load(bias_ptr + co).to(tl.float32)
+        acc += bias[None, :]
+
+    y_ptrs = (
+        y_ptr
+        + n * y_stride_n
+        + co[None, :] * y_stride_c
+        + oh * y_stride_h
+        + ow[:, None] * y_stride_w
+    )
+    tl.store(y_ptrs, acc)
+
+
+@libentry()
+@triton.jit
+def conv2d_forward_3x3s1_p2_tail2_m16_k64_n32_kernel(
+    x_ptr,
+    packed_w_ptr,
+    y_ptr,
+    bias_ptr,
+    x_stride_n,
+    x_stride_c,
+    x_stride_h,
+    x_stride_w,
+    pw_stride_h,
+    pw_stride_w,
+    pw_stride_i,
+    pw_stride_o,
+    y_stride_n,
+    y_stride_c,
+    y_stride_h,
+    y_stride_w,
+    HAS_BIAS: tl.constexpr,
+):
+    """
+    Logical two-column p2 tail.
+
+    tl.dot backends commonly prefer M>=16, so this uses an M16 accumulator and
+    masks every lane except ow=128,129.  The extra lanes never load/store.
+    """
+    pid_row = tl.program_id(0)
+
+    n = pid_row // 130
+    oh = pid_row - n * 130
+
+    lane = tl.arange(0, 16)
+    ow = 128 + lane
+    valid = ow < 130
+
+    ci = tl.arange(0, 64)
+    co = tl.arange(0, 32)
+
+    acc = tl.zeros((16, 32), dtype=tl.float32)
+
+    # Nine taps. Invalid M lanes load zero.
+    x00 = tl.load(
+        x_ptr
+        + n * x_stride_n
+        + ci[None, :] * x_stride_c
+        + (oh + 0) * x_stride_h
+        + (ow[:, None] + 0) * x_stride_w,
+        mask=valid[:, None],
+        other=0.0,
+    )
+    w00 = tl.load(
+        packed_w_ptr
+        + 0 * pw_stride_h
+        + 0 * pw_stride_w
+        + ci[:, None] * pw_stride_i
+        + co[None, :] * pw_stride_o
+    )
+    acc += tl.dot(x00, w00, allow_tf32=False)
+
+    x01 = tl.load(
+        x_ptr
+        + n * x_stride_n
+        + ci[None, :] * x_stride_c
+        + (oh + 0) * x_stride_h
+        + (ow[:, None] + 1) * x_stride_w,
+        mask=valid[:, None],
+        other=0.0,
+    )
+    w01 = tl.load(
+        packed_w_ptr
+        + 0 * pw_stride_h
+        + 1 * pw_stride_w
+        + ci[:, None] * pw_stride_i
+        + co[None, :] * pw_stride_o
+    )
+    acc += tl.dot(x01, w01, allow_tf32=False)
+
+    x02 = tl.load(
+        x_ptr
+        + n * x_stride_n
+        + ci[None, :] * x_stride_c
+        + (oh + 0) * x_stride_h
+        + (ow[:, None] + 2) * x_stride_w,
+        mask=valid[:, None],
+        other=0.0,
+    )
+    w02 = tl.load(
+        packed_w_ptr
+        + 0 * pw_stride_h
+        + 2 * pw_stride_w
+        + ci[:, None] * pw_stride_i
+        + co[None, :] * pw_stride_o
+    )
+    acc += tl.dot(x02, w02, allow_tf32=False)
+
+    x10 = tl.load(
+        x_ptr
+        + n * x_stride_n
+        + ci[None, :] * x_stride_c
+        + (oh + 1) * x_stride_h
+        + (ow[:, None] + 0) * x_stride_w,
+        mask=valid[:, None],
+        other=0.0,
+    )
+    w10 = tl.load(
+        packed_w_ptr
+        + 1 * pw_stride_h
+        + 0 * pw_stride_w
+        + ci[:, None] * pw_stride_i
+        + co[None, :] * pw_stride_o
+    )
+    acc += tl.dot(x10, w10, allow_tf32=False)
+
+    x11 = tl.load(
+        x_ptr
+        + n * x_stride_n
+        + ci[None, :] * x_stride_c
+        + (oh + 1) * x_stride_h
+        + (ow[:, None] + 1) * x_stride_w,
+        mask=valid[:, None],
+        other=0.0,
+    )
+    w11 = tl.load(
+        packed_w_ptr
+        + 1 * pw_stride_h
+        + 1 * pw_stride_w
+        + ci[:, None] * pw_stride_i
+        + co[None, :] * pw_stride_o
+    )
+    acc += tl.dot(x11, w11, allow_tf32=False)
+
+    x12 = tl.load(
+        x_ptr
+        + n * x_stride_n
+        + ci[None, :] * x_stride_c
+        + (oh + 1) * x_stride_h
+        + (ow[:, None] + 2) * x_stride_w,
+        mask=valid[:, None],
+        other=0.0,
+    )
+    w12 = tl.load(
+        packed_w_ptr
+        + 1 * pw_stride_h
+        + 2 * pw_stride_w
+        + ci[:, None] * pw_stride_i
+        + co[None, :] * pw_stride_o
+    )
+    acc += tl.dot(x12, w12, allow_tf32=False)
+
+    x20 = tl.load(
+        x_ptr
+        + n * x_stride_n
+        + ci[None, :] * x_stride_c
+        + (oh + 2) * x_stride_h
+        + (ow[:, None] + 0) * x_stride_w,
+        mask=valid[:, None],
+        other=0.0,
+    )
+    w20 = tl.load(
+        packed_w_ptr
+        + 2 * pw_stride_h
+        + 0 * pw_stride_w
+        + ci[:, None] * pw_stride_i
+        + co[None, :] * pw_stride_o
+    )
+    acc += tl.dot(x20, w20, allow_tf32=False)
+
+    x21 = tl.load(
+        x_ptr
+        + n * x_stride_n
+        + ci[None, :] * x_stride_c
+        + (oh + 2) * x_stride_h
+        + (ow[:, None] + 1) * x_stride_w,
+        mask=valid[:, None],
+        other=0.0,
+    )
+    w21 = tl.load(
+        packed_w_ptr
+        + 2 * pw_stride_h
+        + 1 * pw_stride_w
+        + ci[:, None] * pw_stride_i
+        + co[None, :] * pw_stride_o
+    )
+    acc += tl.dot(x21, w21, allow_tf32=False)
+
+    x22 = tl.load(
+        x_ptr
+        + n * x_stride_n
+        + ci[None, :] * x_stride_c
+        + (oh + 2) * x_stride_h
+        + (ow[:, None] + 2) * x_stride_w,
+        mask=valid[:, None],
+        other=0.0,
+    )
+    w22 = tl.load(
+        packed_w_ptr
+        + 2 * pw_stride_h
+        + 2 * pw_stride_w
+        + ci[:, None] * pw_stride_i
+        + co[None, :] * pw_stride_o
+    )
+    acc += tl.dot(x22, w22, allow_tf32=False)
+
+    if HAS_BIAS:
+        bias = tl.load(bias_ptr + co).to(tl.float32)
+        acc += bias[None, :]
+
+    y_ptrs = (
+        y_ptr
+        + n * y_stride_n
+        + co[None, :] * y_stride_c
+        + oh * y_stride_h
+        + ow[:, None] * y_stride_w
+    )
+    tl.store(y_ptrs, acc, mask=valid[:, None])
+
+
+def _special_3x3_p2_forward(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias,
+) -> torch.Tensor:
+    """V4 p2: M128 main + logical 2-column tail."""
+    batch = input.shape[0]
+
+    padded_input = _nchw_to_padded_channels_last(
+        input,
+        2,
+        2,
+    )
+    packed_weight = _get_prepacked_weight(weight)
+
+    output = torch.empty(
+        (batch, 32, 130, 130),
+        device=input.device,
+        dtype=input.dtype,
+        memory_format=torch.channels_last,
+    )
+
+    has_bias = bias is not None
+    bias_ptr = bias if has_bias else output
+    grid_rows = (batch * 130,)
+
+    conv2d_forward_3x3s1_p2_main_m128_k64_n32_kernel[grid_rows](
+        padded_input,
+        packed_weight,
+        output,
+        bias_ptr,
+        *padded_input.stride(),
+        *packed_weight.stride(),
+        *output.stride(),
+        HAS_BIAS=has_bias,
+        num_warps=4,
+        num_stages=2,
+    )
+
+    conv2d_forward_3x3s1_p2_tail2_m16_k64_n32_kernel[grid_rows](
+        padded_input,
+        packed_weight,
+        output,
+        bias_ptr,
+        *padded_input.stride(),
+        *packed_weight.stride(),
+        *output.stride(),
+        HAS_BIAS=has_bias,
+        num_warps=4,
+        num_stages=2,
+    )
+
+    return output
+
+
+@libentry()
+@triton.jit
+def conv2d_forward_3x3s1_valid_m64_k64_n32_kernel(
+    x_ptr,
+    packed_w_ptr,
+    y_ptr,
+    bias_ptr,
+    x_stride_n,
+    x_stride_c,
+    x_stride_h,
+    x_stride_w,
+    pw_stride_h,
+    pw_stride_w,
+    pw_stride_i,
+    pw_stride_o,
+    y_stride_n,
+    y_stride_c,
+    y_stride_h,
+    y_stride_w,
+    HAS_BIAS: tl.constexpr,
+):
+    """
+    V4 valid path.
+
+    X: [N,64,128,128] channels-last
+    Y: [N,32,126,126] channels-last
+
+    Two M64 programs cover each output row:
+        tile 0: ow=[0,63]
+        tile 1: ow=[64,127], with ow>=126 masked
+    """
+    pid = tl.program_id(0)
+
+    tile = pid % 2
+    row_id = pid // 2
+
+    n = row_id // 126
+    oh = row_id - n * 126
+
+    ow = tile * 64 + tl.arange(0, 64)
+    valid = ow < 126
+
+    ci = tl.arange(0, 64)
+    co = tl.arange(0, 32)
+
+    acc = tl.zeros((64, 32), dtype=tl.float32)
+
+    x00 = tl.load(
+        x_ptr
+        + n * x_stride_n
+        + ci[None, :] * x_stride_c
+        + (oh + 0) * x_stride_h
+        + (ow[:, None] + 0) * x_stride_w,
+        mask=valid[:, None],
+        other=0.0,
+    )
+    w00 = tl.load(
+        packed_w_ptr
+        + 0 * pw_stride_h
+        + 0 * pw_stride_w
+        + ci[:, None] * pw_stride_i
+        + co[None, :] * pw_stride_o
+    )
+    acc += tl.dot(x00, w00, allow_tf32=False)
+
+    x01 = tl.load(
+        x_ptr
+        + n * x_stride_n
+        + ci[None, :] * x_stride_c
+        + (oh + 0) * x_stride_h
+        + (ow[:, None] + 1) * x_stride_w,
+        mask=valid[:, None],
+        other=0.0,
+    )
+    w01 = tl.load(
+        packed_w_ptr
+        + 0 * pw_stride_h
+        + 1 * pw_stride_w
+        + ci[:, None] * pw_stride_i
+        + co[None, :] * pw_stride_o
+    )
+    acc += tl.dot(x01, w01, allow_tf32=False)
+
+    x02 = tl.load(
+        x_ptr
+        + n * x_stride_n
+        + ci[None, :] * x_stride_c
+        + (oh + 0) * x_stride_h
+        + (ow[:, None] + 2) * x_stride_w,
+        mask=valid[:, None],
+        other=0.0,
+    )
+    w02 = tl.load(
+        packed_w_ptr
+        + 0 * pw_stride_h
+        + 2 * pw_stride_w
+        + ci[:, None] * pw_stride_i
+        + co[None, :] * pw_stride_o
+    )
+    acc += tl.dot(x02, w02, allow_tf32=False)
+
+    x10 = tl.load(
+        x_ptr
+        + n * x_stride_n
+        + ci[None, :] * x_stride_c
+        + (oh + 1) * x_stride_h
+        + (ow[:, None] + 0) * x_stride_w,
+        mask=valid[:, None],
+        other=0.0,
+    )
+    w10 = tl.load(
+        packed_w_ptr
+        + 1 * pw_stride_h
+        + 0 * pw_stride_w
+        + ci[:, None] * pw_stride_i
+        + co[None, :] * pw_stride_o
+    )
+    acc += tl.dot(x10, w10, allow_tf32=False)
+
+    x11 = tl.load(
+        x_ptr
+        + n * x_stride_n
+        + ci[None, :] * x_stride_c
+        + (oh + 1) * x_stride_h
+        + (ow[:, None] + 1) * x_stride_w,
+        mask=valid[:, None],
+        other=0.0,
+    )
+    w11 = tl.load(
+        packed_w_ptr
+        + 1 * pw_stride_h
+        + 1 * pw_stride_w
+        + ci[:, None] * pw_stride_i
+        + co[None, :] * pw_stride_o
+    )
+    acc += tl.dot(x11, w11, allow_tf32=False)
+
+    x12 = tl.load(
+        x_ptr
+        + n * x_stride_n
+        + ci[None, :] * x_stride_c
+        + (oh + 1) * x_stride_h
+        + (ow[:, None] + 2) * x_stride_w,
+        mask=valid[:, None],
+        other=0.0,
+    )
+    w12 = tl.load(
+        packed_w_ptr
+        + 1 * pw_stride_h
+        + 2 * pw_stride_w
+        + ci[:, None] * pw_stride_i
+        + co[None, :] * pw_stride_o
+    )
+    acc += tl.dot(x12, w12, allow_tf32=False)
+
+    x20 = tl.load(
+        x_ptr
+        + n * x_stride_n
+        + ci[None, :] * x_stride_c
+        + (oh + 2) * x_stride_h
+        + (ow[:, None] + 0) * x_stride_w,
+        mask=valid[:, None],
+        other=0.0,
+    )
+    w20 = tl.load(
+        packed_w_ptr
+        + 2 * pw_stride_h
+        + 0 * pw_stride_w
+        + ci[:, None] * pw_stride_i
+        + co[None, :] * pw_stride_o
+    )
+    acc += tl.dot(x20, w20, allow_tf32=False)
+
+    x21 = tl.load(
+        x_ptr
+        + n * x_stride_n
+        + ci[None, :] * x_stride_c
+        + (oh + 2) * x_stride_h
+        + (ow[:, None] + 1) * x_stride_w,
+        mask=valid[:, None],
+        other=0.0,
+    )
+    w21 = tl.load(
+        packed_w_ptr
+        + 2 * pw_stride_h
+        + 1 * pw_stride_w
+        + ci[:, None] * pw_stride_i
+        + co[None, :] * pw_stride_o
+    )
+    acc += tl.dot(x21, w21, allow_tf32=False)
+
+    x22 = tl.load(
+        x_ptr
+        + n * x_stride_n
+        + ci[None, :] * x_stride_c
+        + (oh + 2) * x_stride_h
+        + (ow[:, None] + 2) * x_stride_w,
+        mask=valid[:, None],
+        other=0.0,
+    )
+    w22 = tl.load(
+        packed_w_ptr
+        + 2 * pw_stride_h
+        + 2 * pw_stride_w
+        + ci[:, None] * pw_stride_i
+        + co[None, :] * pw_stride_o
+    )
+    acc += tl.dot(x22, w22, allow_tf32=False)
+
+    if HAS_BIAS:
+        bias = tl.load(bias_ptr + co).to(tl.float32)
+        acc += bias[None, :]
+
+    y_ptrs = (
+        y_ptr
+        + n * y_stride_n
+        + co[None, :] * y_stride_c
+        + oh * y_stride_h
+        + ow[:, None] * y_stride_w
+    )
+    tl.store(y_ptrs, acc, mask=valid[:, None])
+
+
+def _special_3x3_valid_forward(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias,
+) -> torch.Tensor:
+    """V4 valid: M64 + M64, with the second tile masking two lanes."""
+    batch = input.shape[0]
+
+    # pad=0 makes this a pure NCHW -> channels-last conversion.
+    cl_input = _nchw_to_padded_channels_last(
+        input,
+        0,
+        0,
+    )
+    packed_weight = _get_prepacked_weight(weight)
+
+    output = torch.empty(
+        (batch, 32, 126, 126),
+        device=input.device,
+        dtype=input.dtype,
+        memory_format=torch.channels_last,
+    )
+
+    has_bias = bias is not None
+    bias_ptr = bias if has_bias else output
+
+    # 2 M64 tiles for every (N, OH) row.
+    grid = (batch * 126 * 2,)
+
+    conv2d_forward_3x3s1_valid_m64_k64_n32_kernel[grid](
+        cl_input,
+        packed_weight,
+        output,
+        bias_ptr,
+        *cl_input.stride(),
+        *packed_weight.stride(),
+        *output.stride(),
+        HAS_BIAS=has_bias,
+        num_warps=4,
+        num_stages=2,
+    )
+
+    return output
+
+
+# ---------------------------------------------------------------------------
+# Packed implicit-GEMM convolution
+# ---------------------------------------------------------------------------
+
+# V5 targeted search space:
+#   * retain the conservative V1-V4 candidates
+#   * add N16 tiles for the large Cout=16 5x5 cases
+#   * add low-stage N64 tiles for the large Cout=64 5x5 cases
+#   * still avoid M64xN64 / larger 4096+ element fp32 accumulators
+_PACKED_FORWARD_CONFIGS = [
+    # ------------------------------------------------------------------
+    # Baseline / V1-V4 candidates retained for regression safety.
+    # ------------------------------------------------------------------
+    triton.Config(
+        {
+            "BLOCK_NI_HO_WO": 32,
+            "BLOCK_CO": 32,
+            "BLOCK_CI": 32,
+        },
+        num_warps=4,
+        num_stages=1,
+    ),
+    triton.Config(
+        {
+            "BLOCK_NI_HO_WO": 32,
+            "BLOCK_CO": 32,
+            "BLOCK_CI": 32,
+        },
+        num_warps=4,
+        num_stages=2,
+    ),
+    triton.Config(
+        {
+            "BLOCK_NI_HO_WO": 64,
+            "BLOCK_CO": 32,
+            "BLOCK_CI": 32,
+        },
+        num_warps=4,
+        num_stages=2,
+    ),
+    triton.Config(
+        {
+            "BLOCK_NI_HO_WO": 32,
+            "BLOCK_CO": 64,
+            "BLOCK_CI": 32,
+        },
+        num_warps=4,
+        num_stages=2,
+    ),
+    triton.Config(
+        {
+            "BLOCK_NI_HO_WO": 32,
+            "BLOCK_CO": 32,
+            "BLOCK_CI": 64,
+        },
+        num_warps=4,
+        num_stages=2,
+    ),
+    triton.Config(
+        {
+            "BLOCK_NI_HO_WO": 64,
+            "BLOCK_CO": 32,
+            "BLOCK_CI": 64,
+        },
+        num_warps=4,
+        num_stages=2,
+    ),
+    # ------------------------------------------------------------------
+    # V5: Cout=16 targeted candidates.
+    #
+    # The remaining large "same" benchmark has Cout=16.  BLOCK_CO=32
+    # computes/holds twice as many output channels as are actually needed.
+    # N16 candidates reduce accumulator/register footprint substantially.
+    # ------------------------------------------------------------------
+    triton.Config(
+        {
+            "BLOCK_NI_HO_WO": 32,
+            "BLOCK_CO": 16,
+            "BLOCK_CI": 32,
+        },
+        num_warps=4,
+        num_stages=1,
+    ),
+    triton.Config(
+        {
+            "BLOCK_NI_HO_WO": 64,
+            "BLOCK_CO": 16,
+            "BLOCK_CI": 32,
+        },
+        num_warps=4,
+        num_stages=1,
+    ),
+    triton.Config(
+        {
+            "BLOCK_NI_HO_WO": 64,
+            "BLOCK_CO": 16,
+            "BLOCK_CI": 32,
+        },
+        num_warps=4,
+        num_stages=2,
+    ),
+    triton.Config(
+        {
+            "BLOCK_NI_HO_WO": 128,
+            "BLOCK_CO": 16,
+            "BLOCK_CI": 32,
+        },
+        num_warps=4,
+        num_stages=1,
+    ),
+    triton.Config(
+        {
+            "BLOCK_NI_HO_WO": 32,
+            "BLOCK_CO": 16,
+            "BLOCK_CI": 64,
+        },
+        num_warps=4,
+        num_stages=1,
+    ),
+    triton.Config(
+        {
+            "BLOCK_NI_HO_WO": 64,
+            "BLOCK_CO": 16,
+            "BLOCK_CI": 64,
+        },
+        num_warps=4,
+        num_stages=1,
+    ),
+    triton.Config(
+        {
+            "BLOCK_NI_HO_WO": 128,
+            "BLOCK_CO": 16,
+            "BLOCK_CI": 64,
+        },
+        num_warps=4,
+        num_stages=1,
+    ),
+    # ------------------------------------------------------------------
+    # V5: Cout=64 targeted candidates.
+    #
+    # Avoid M64xN64 (4096 fp32 accumulators).  The new stage-1 variants
+    # intentionally favor lower register/pipeline pressure.
+    # ------------------------------------------------------------------
+    triton.Config(
+        {
+            "BLOCK_NI_HO_WO": 16,
+            "BLOCK_CO": 64,
+            "BLOCK_CI": 32,
+        },
+        num_warps=4,
+        num_stages=1,
+    ),
+    triton.Config(
+        {
+            "BLOCK_NI_HO_WO": 32,
+            "BLOCK_CO": 64,
+            "BLOCK_CI": 16,
+        },
+        num_warps=4,
+        num_stages=1,
+    ),
+    triton.Config(
+        {
+            "BLOCK_NI_HO_WO": 32,
+            "BLOCK_CO": 64,
+            "BLOCK_CI": 32,
+        },
+        num_warps=4,
+        num_stages=1,
+    ),
+]
+
+
+@libentry()
+@triton.autotune(
+    configs=_PACKED_FORWARD_CONFIGS,
     key=[
-        "in_n",
-        "weight_c",
-        "input_height",
-        "input_width",
-        "out_c",
-        "out_height",
-        "out_width",
-        "weight_height",
-        "weight_width",
-        "stride_height",
-        "stride_width",
-        "padding_height",
-        "padding_width",
-        "groups",
-        # This key is all shape scalars, so it does not see strides, and the
-        # forward call (packed weight) and the dgrad call (plain NCHW operands)
-        # would share a tuned config whenever their shapes coincide.
-        "LAYOUT",
+        "batch",
+        "channels_per_group",
+        "in_h",
+        "in_w",
+        "out_channels",
+        "out_h",
+        "out_w",
+        "kernel_h",
+        "kernel_w",
+        "stride_h",
+        "stride_w",
+        "pad_h",
+        "pad_w",
     ],
 )
 @triton.jit
-def conv2d_forward_kernel(
-    input_pointer,
-    weight_pointer,
-    output_pointer,
-    bias_pointer,
-    in_n: tl.constexpr,
-    input_height: tl.constexpr,
-    input_width: tl.constexpr,
-    out_c: tl.constexpr,
-    out_height: tl.constexpr,
-    out_width: tl.constexpr,
-    input_n_stride,
-    input_c_stride,
-    input_height_stride,
-    input_width_stride,
-    weight_n_stride,
-    weight_c_stride,
-    weight_height_stride,
-    weight_width_stride,
-    weight_group_stride,
-    output_n_stride,
-    output_c_stride,
-    output_height_stride,
-    output_width_stride,
-    weight_c: tl.constexpr,
-    weight_height: tl.constexpr,
-    weight_width: tl.constexpr,
-    stride_height: tl.constexpr,
-    stride_width: tl.constexpr,
-    padding_height: tl.constexpr,
-    padding_width: tl.constexpr,
-    dilation_height: tl.constexpr,
-    dilation_width: tl.constexpr,
-    groups: tl.constexpr,
+def conv2d_forward_packed_kernel(
+    x_ptr,
+    packed_w_ptr,
+    y_ptr,
+    bias_ptr,
+    batch,
+    in_h,
+    in_w,
+    out_channels,
+    out_h,
+    out_w,
+    x_stride_n,
+    x_stride_c,
+    x_stride_h,
+    x_stride_w,
+    pw_stride_h,
+    pw_stride_w,
+    pw_stride_i,
+    pw_stride_o,
+    y_stride_n,
+    y_stride_c,
+    y_stride_h,
+    y_stride_w,
+    channels_per_group: tl.constexpr,
+    kernel_h: tl.constexpr,
+    kernel_w: tl.constexpr,
+    stride_h: tl.constexpr,
+    stride_w: tl.constexpr,
+    pad_h: tl.constexpr,
+    pad_w: tl.constexpr,
     HAS_BIAS: tl.constexpr,
-    LAYOUT: tl.constexpr,
-    PACKED_CI_TILE: tl.constexpr,
-    PACKED_CO_TILE: tl.constexpr,
+    CHECK_SPATIAL_BOUNDS: tl.constexpr,
     BLOCK_NI_HO_WO: tl.constexpr,
     BLOCK_CI: tl.constexpr,
     BLOCK_CO: tl.constexpr,
-    ACC_DTYPE: tl.constexpr = tl.float32,
 ):
-    pid_ni_ho_wo = tl.program_id(0)
+    """
+    Packed-weight implicit GEMM.
+
+    A: [BLOCK_M, BLOCK_K] from input
+    B: [BLOCK_K, BLOCK_N] from packed HWIO weight
+    C: [BLOCK_M, BLOCK_N] output
+
+    V2 large-5x5 path gives this kernel a pre-padded channels-last input:
+      * x_stride_c == 1
+      * pad_h == pad_w == 0
+      * CHECK_SPATIAL_BOUNDS == False
+
+    Therefore all per-tap H/W range checks are compiled out on that route.
+    """
+    pid_m = tl.program_id(0)
     pid_co = tl.program_id(1)
-    pid_group = tl.program_id(2)
 
-    # calculate in_n / out_height / out_width values in kernel
-    ni_ho_wo_offset = pid_ni_ho_wo * BLOCK_NI_HO_WO + tl.arange(0, BLOCK_NI_HO_WO)
-    ni_ho_offset = ni_ho_wo_offset // out_width
-    in_n_point_value = ni_ho_offset // out_height
-    output_height_point_value = ni_ho_offset % out_height
-    output_width_point_value = ni_ho_wo_offset % out_width
+    m = pid_m * BLOCK_NI_HO_WO + tl.arange(0, BLOCK_NI_HO_WO)
+    co = pid_co * BLOCK_CO + tl.arange(0, BLOCK_CO)
 
-    # Load the input and weight pointers. input and weight are of shape
-    # [in_n, groups, in_c, input_height, input_width] and [groups, out_c, in_c, weight_height, weight_width]
-    out_per_group_c = out_c // groups
-    output_c_offset = pid_co * BLOCK_CO + tl.arange(0, BLOCK_CO)
-    input_pointer += (
-        input_n_stride * in_n_point_value + input_c_stride * pid_group * weight_c
-    )[:, None]
-    input_height_base = stride_height * output_height_point_value - padding_height
-    input_width_base = stride_width * output_width_point_value - padding_width
-    input_pointer += (
-        input_height_stride * input_height_base + input_width_stride * input_width_base
-    )[:, None]
-    # weight_group_stride is the step between groups along co. It is not
-    # weight_n_stride * out_per_group_c for the packed layout, which rounds each
-    # group's slot up so this offset stays 64B aligned.
-    weight_pointer += (
-        weight_n_stride * output_c_offset + weight_group_stride * pid_group
-    )[None, :]
+    out_hw = out_h * out_w
+    n = m // out_hw
+    hw = m - n * out_hw
+    oh = hw // out_w
+    ow = hw - oh * out_w
 
-    # Compile-time facts.
-    # EVEN_C / EVEN_CO: channel blocks are full, so the channel masks can go.
-    # SKIP_SPATIAL_MASK: forward-only. For a valid (padding == 0) forward conv
-    #   every tap of every valid output point lies inside the input (this also
-    #   covers pre-padded inputs). It does NOT hold for dgrad, whose dilated
-    #   out_grad can be shorter than the output it feeds, so dgrad
-    #   (LAYOUT == NCHW) always takes the fully masked path.
-    EVEN_C: tl.constexpr = weight_c % BLOCK_CI == 0
-    # NOTE: built from constexpr *parameters* only. A plain local such as
-    # out_per_group_c is converted to a tensor by the JIT and cannot feed `if`.
-    EVEN_CO: tl.constexpr = (out_c // groups) % BLOCK_CO == 0
-    SKIP_SPATIAL_MASK: tl.constexpr = (
-        LAYOUT != _JIT_LAYOUT_NCHW and padding_height == 0 and padding_width == 0
+    acc = tl.zeros(
+        (BLOCK_NI_HO_WO, BLOCK_CO),
+        dtype=tl.float32,
     )
-    # One linear tail check replaces the per-axis (n, ho, wo) bounds checks: an
-    # output point is valid iff its flattened index is below N*Ho*Wo. It is
-    # deliberately an expression, not ``in_n_point_value < in_n``: FlagTree's
-    # AABS pairs a BLOCK with the bare parameter a mask compares against, and
-    # that pairing shrank every BLOCK_NI_HO_WO to in_n (32) in the autotune log.
-    # The channel masks below are written the same way (``weight_c - c``).
-    total_rows = in_n * out_height * out_width
-    row_in_range = ni_ho_wo_offset < total_rows
 
-    ci_local = tl.arange(0, BLOCK_CI)
-    accum = tl.zeros((BLOCK_NI_HO_WO, BLOCK_CO), dtype=ACC_DTYPE)
-    BLOCK_CI_COUNT = (weight_c + BLOCK_CI - 1) // BLOCK_CI
-    for hwc in range(weight_height * weight_width * BLOCK_CI_COUNT):
-        c = (hwc % BLOCK_CI_COUNT) * BLOCK_CI
-        hw = hwc // BLOCK_CI_COUNT
-        h = hw // weight_width
-        w = hw % weight_width
+    k_blocks: tl.constexpr = (channels_per_group + BLOCK_CI - 1) // BLOCK_CI
 
-        input_c_offset = c + ci_local
+    for r in range(kernel_h * kernel_w * k_blocks):
+        kb = r % k_blocks
+        tap = r // k_blocks
+        kh = tap // kernel_w
+        kw = tap - kh * kernel_w
 
-        curr_input_pointer = (
-            input_pointer
-            + (input_c_stride * input_c_offset)[None, :]
-            + input_height_stride * h * dilation_height
-            + input_width_stride * w * dilation_width
-        )
-        curr_weight_pointer = (
-            weight_pointer
-            + (weight_c_stride * input_c_offset)[:, None]
-            + (weight_height_stride * h)
-            + (weight_width_stride * w)
+        ci = kb * BLOCK_CI + tl.arange(0, BLOCK_CI)
+
+        ih = oh * stride_h + kh - pad_h
+        iw = ow * stride_w + kw - pad_w
+
+        x_ptrs = (
+            x_ptr
+            + n[:, None] * x_stride_n
+            + ci[None, :] * x_stride_c
+            + ih[:, None] * x_stride_h
+            + iw[:, None] * x_stride_w
         )
 
-        if SKIP_SPATIAL_MASK:
-            row_valid = row_in_range
-        else:
-            input_height_offset = input_height_base + h * dilation_height
-            input_width_offset = input_width_base + w * dilation_width
-            row_valid = (
-                row_in_range
-                & (input_height_offset >= 0)
-                & (input_height_offset < input_height)
-                & (input_width_offset >= 0)
-                & (input_width_offset < input_width)
-            )
-        if EVEN_C:
-            # Constant along K, which keeps vectorized loads legal.
-            input_mask = tl.broadcast_to(row_valid[:, None], (BLOCK_NI_HO_WO, BLOCK_CI))
-        else:
-            input_mask = row_valid[:, None] & (ci_local < weight_c - c)[None, :]
-        input_block = tl.load(curr_input_pointer, mask=input_mask, other=0.0)
+        w_ptrs = (
+            packed_w_ptr
+            + kh * pw_stride_h
+            + kw * pw_stride_w
+            + ci[:, None] * pw_stride_i
+            + co[None, :] * pw_stride_o
+        )
 
-        # Packed W, tile inside the pad: unmasked (SME). dgrad and overflow tiles
-        # stay masked.
-        if (
-            LAYOUT != _JIT_LAYOUT_NCHW
-            and BLOCK_CI <= PACKED_CI_TILE
-            and BLOCK_CO <= PACKED_CO_TILE
-        ):
-            weight_block = tl.load(curr_weight_pointer)
-        else:
-            weight_block = tl.load(
-                curr_weight_pointer,
-                mask=(ci_local < weight_c - c)[:, None]
-                & (output_c_offset < out_per_group_c)[None, :],
-                other=0.0,
-            )
+        base_x_mask = (n < batch)[:, None] & (ci < channels_per_group)[None, :]
 
-        accum += tl.dot(input_block, weight_block, allow_tf32=False)
+        if CHECK_SPATIAL_BOUNDS:
+            x_mask = (
+                base_x_mask
+                & (ih >= 0)[:, None]
+                & (ih < in_h)[:, None]
+                & (iw >= 0)[:, None]
+                & (iw < in_w)[:, None]
+            )
+        else:
+            x_mask = base_x_mask
+
+        w_mask = (ci < channels_per_group)[:, None] & (co < out_channels)[None, :]
+
+        x_tile = tl.load(
+            x_ptrs,
+            mask=x_mask,
+            other=0.0,
+        )
+        w_tile = tl.load(
+            w_ptrs,
+            mask=w_mask,
+            other=0.0,
+        )
+
+        acc += tl.dot(
+            x_tile,
+            w_tile,
+            allow_tf32=False,
+        )
+
     if HAS_BIAS:
-        bias_pointer += (pid_group[None] * out_per_group_c)[None, :] + output_c_offset[
-            None, :
-        ]
-        mask_bias = (output_c_offset < out_per_group_c)[None, :]
-        bias = tl.load(bias_pointer, mask_bias).to(ACC_DTYPE)
-        accum += bias
-    output_pointer += (
-        (output_n_stride * in_n_point_value)[:, None]
-        + (output_c_stride * (pid_group * out_per_group_c + output_c_offset))[None, :]
-        + (output_height_stride * output_height_point_value)[:, None]
-        + (output_width_stride * output_width_point_value)[:, None]
+        bias = tl.load(
+            bias_ptr + co,
+            mask=co < out_channels,
+            other=0.0,
+        ).to(tl.float32)
+        acc += bias[None, :]
+
+    y_ptrs = (
+        y_ptr
+        + n[:, None] * y_stride_n
+        + co[None, :] * y_stride_c
+        + oh[:, None] * y_stride_h
+        + ow[:, None] * y_stride_w
     )
-    # Single tail mask (+ channel mask only when the CO tile overhangs). The old
-    # four-way per-axis AND was always true but opaque to Triton's mask analysis.
-    if EVEN_CO:
-        output_mask = tl.broadcast_to(row_in_range[:, None], (BLOCK_NI_HO_WO, BLOCK_CO))
-    else:
-        output_mask = (
-            row_in_range[:, None] & (output_c_offset < out_per_group_c)[None, :]
+
+    y_mask = (n < batch)[:, None] & (co < out_channels)[None, :]
+
+    tl.store(
+        y_ptrs,
+        acc,
+        mask=y_mask,
+    )
+
+
+def _packed_conv2d_forward(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias,
+    stride,
+    padding,
+    dilation,
+):
+    """
+    Execute V1 packed path or V2 fused-CL 5x5 path.
+
+    Original output H/W are always computed from the user's original input and
+    padding.  If V2 preprocessing is selected, padding is materialized in the
+    channels-last input and the convolution itself uses effective padding=0.
+    """
+    stride_h, stride_w = _normalize_2d(stride, "stride")
+    dilation_h, dilation_w = _normalize_2d(dilation, "dilation")
+
+    resolved_padding = _resolve_fast_padding(
+        input,
+        weight,
+        stride,
+        padding,
+        dilation,
+    )
+    if resolved_padding is None:
+        # Defensive fallback; dispatch should already have rejected this.
+        return _generic_conv2d(
+            input,
+            weight,
+            bias,
+            stride,
+            padding,
+            dilation,
+            1,
         )
 
-    tl.store(output_pointer, accum, mask=output_mask)
+    pad_h, pad_w = resolved_padding
+
+    batch, channels_per_group, in_h, in_w = input.shape
+    out_channels, _, kernel_h, kernel_w = weight.shape
+
+    out_h = _conv2d_output_size(
+        in_h,
+        kernel_h,
+        stride_h,
+        pad_h,
+        dilation_h,
+    )
+    out_w = _conv2d_output_size(
+        in_w,
+        kernel_w,
+        stride_w,
+        pad_w,
+        dilation_w,
+    )
+
+    convert_input_to_cl = _should_convert_input_to_channels_last(
+        input,
+        batch,
+        out_h,
+        out_w,
+        channels_per_group,
+        kernel_h,
+        kernel_w,
+        1,
+    )
+
+    forward_input = input
+    forward_in_h = in_h
+    forward_in_w = in_w
+    forward_pad_h = pad_h
+    forward_pad_w = pad_w
+    check_spatial_bounds = True
+
+    if convert_input_to_cl:
+        # One Triton preprocessing launch performs both layout conversion and
+        # symmetric zero-padding.  pad=0 is also supported and becomes a pure
+        # NCHW->channels-last copy.
+        forward_input = _nchw_to_padded_channels_last(
+            input,
+            pad_h,
+            pad_w,
+        )
+        forward_in_h = in_h + 2 * pad_h
+        forward_in_w = in_w + 2 * pad_w
+        forward_pad_h = 0
+        forward_pad_w = 0
+
+        # Because every original padding value is now explicitly present in the
+        # input buffer, every receptive field for the original output shape is
+        # spatially valid.  Compile all spatial checks out of the conv kernel.
+        check_spatial_bounds = False
+
+    # Match the MThreads optimization idea: CO is the N dimension of the
+    # implicit GEMM, so channels-last output makes CO stores contiguous.
+    #
+    # For V1 3x3 we keep NCHW output to isolate V2 behavior and avoid changing
+    # the already-measured first version.
+    if convert_input_to_cl:
+        output = torch.empty(
+            (batch, out_channels, out_h, out_w),
+            device=input.device,
+            dtype=input.dtype,
+            memory_format=torch.channels_last,
+        )
+    else:
+        output = torch.empty(
+            (batch, out_channels, out_h, out_w),
+            device=input.device,
+            dtype=input.dtype,
+        )
+
+    packed_weight = _get_prepacked_weight(weight)
+
+    grid = lambda meta: (
+        triton.cdiv(
+            batch * out_h * out_w,
+            meta["BLOCK_NI_HO_WO"],
+        ),
+        triton.cdiv(
+            out_channels,
+            meta["BLOCK_CO"],
+        ),
+    )
+
+    has_bias = bias is not None
+    # When HAS_BIAS=False, this pointer is specialized away and never loaded.
+    bias_ptr = bias if has_bias else output
+
+    conv2d_forward_packed_kernel[grid](
+        forward_input,
+        packed_weight,
+        output,
+        bias_ptr,
+        batch,
+        forward_in_h,
+        forward_in_w,
+        out_channels,
+        out_h,
+        out_w,
+        *forward_input.stride(),
+        *packed_weight.stride(),
+        *output.stride(),
+        channels_per_group,
+        kernel_h,
+        kernel_w,
+        stride_h,
+        stride_w,
+        forward_pad_h,
+        forward_pad_w,
+        HAS_BIAS=has_bias,
+        CHECK_SPATIAL_BOUNDS=check_spatial_bounds,
+    )
+
+    return output
+
+
+def conv2d_would_use_special_3x3(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias=None,
+    stride=1,
+    padding=0,
+    dilation=1,
+    groups=1,
+) -> bool:
+    """Report whether this call takes the V3 fixed 3x3 M128/K64/N32 path."""
+    return _should_use_special_3x3(
+        input,
+        weight,
+        bias,
+        stride,
+        padding,
+        dilation,
+        groups,
+    )
+
+
+def conv2d_would_use_special_3x3_p2(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias=None,
+    stride=1,
+    padding=0,
+    dilation=1,
+    groups=1,
+) -> bool:
+    """Report whether V4 p2 M128+tail2 is selected."""
+    return _should_use_special_3x3_p2(
+        input,
+        weight,
+        bias,
+        stride,
+        padding,
+        dilation,
+        groups,
+    )
+
+
+def conv2d_would_use_special_3x3_valid(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias=None,
+    stride=1,
+    padding=0,
+    dilation=1,
+    groups=1,
+) -> bool:
+    """Report whether V4 valid M64+M64(masked) is selected."""
+    return _should_use_special_3x3_valid(
+        input,
+        weight,
+        bias,
+        stride,
+        padding,
+        dilation,
+        groups,
+    )
+
+
+def conv2d_v5_targeted_autotune_family(weight: torch.Tensor) -> str:
+    """
+    Describe the V5 packed-kernel autotune focus for this weight.
+
+    This helper is only for benchmark/debug output; Triton's autotuner still
+    sees the full retained candidate list and selects the measured winner.
+    """
+    if weight.ndim != 4:
+        return "generic"
+
+    out_channels = int(weight.shape[0])
+
+    if out_channels == 16:
+        return "Cout16: prioritize BLOCK_CO=16, M=32/64/128, K=32/64"
+
+    if out_channels == 64:
+        return "Cout64: prioritize N64 with M=16/32, K=16/32, stages=1"
+
+    return "baseline packed autotune candidates"
+
+
+# ---------------------------------------------------------------------------
+# V14: large 5x5 / Cin=32 / Cout=64 / stride=2 / padding=1.
+#
+# This revision deliberately avoids tl.gather. The previous draft gathered
+# 25 views from a large per-program patch tensor; that is a backend-sensitive
+# operation and can fail compilation or create excessive register pressure.
+# Instead, this kernel uses 2-D output tiles and ordinary coalesced tl.load
+# operations for each tap. The V11 packed route is retained as a safe fallback.
+# ---------------------------------------------------------------------------
+
+_LARGE_5X5_CO64_V14_CONFIGS = [
+    triton.Config(
+        {"TILE_H": 4, "TILE_W": 8, "BM": 32, "BN": 16},
+        num_warps=4,
+        num_stages=1,
+    ),
+    triton.Config(
+        {"TILE_H": 4, "TILE_W": 8, "BM": 32, "BN": 32},
+        num_warps=4,
+        num_stages=1,
+    ),
+    triton.Config(
+        {"TILE_H": 4, "TILE_W": 8, "BM": 32, "BN": 64},
+        num_warps=4,
+        num_stages=1,
+    ),
+    triton.Config(
+        {"TILE_H": 8, "TILE_W": 8, "BM": 64, "BN": 16},
+        num_warps=4,
+        num_stages=1,
+    ),
+    triton.Config(
+        {"TILE_H": 8, "TILE_W": 8, "BM": 64, "BN": 32},
+        num_warps=4,
+        num_stages=1,
+    ),
+    triton.Config(
+        {"TILE_H": 8, "TILE_W": 8, "BM": 64, "BN": 64},
+        num_warps=4,
+        num_stages=1,
+    ),
+]
 
 
 @libentry()
 @triton.autotune(
-    configs=runtime.get_tuned_config("conv2d_backward_weight"),
+    configs=_LARGE_5X5_CO64_V14_CONFIGS,
+    key=["IS_BF16"],
+)
+@triton.jit
+def conv2d_forward_large_5x5_co64_v14_kernel(
+    x_ptr,
+    packed_w_ptr,
+    y_ptr,
+    IS_BF16: tl.constexpr,
+    TILE_H: tl.constexpr,
+    TILE_W: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+):
+    """2-D output tiled 5x5 convolution using packed HWIO weights.
+
+    Input is padded NHWC [64, 212, 212, 32].
+    Packed weights are HWIO [5, 5, 32, 64].
+    Output is NHWC [64, 104, 104, 64].
+
+    Each program computes TILE_H x TILE_W adjacent output positions and BN
+    output channels. It uses ordinary masked-free loads for each of the 25
+    taps; no tl.gather, dynamic loop, or intermediate patch tensor is used.
+    """
+    CI: tl.constexpr = 32
+    CO: tl.constexpr = 64
+    IH_PAD: tl.constexpr = 212
+    IW_PAD: tl.constexpr = 212
+    OH: tl.constexpr = 104
+    OW: tl.constexpr = 104
+    SH: tl.constexpr = 2
+
+    TILES_H: tl.constexpr = OH // TILE_H
+    TILES_W: tl.constexpr = OW // TILE_W
+
+    tile_linear = tl.program_id(0) % (TILES_H * TILES_W)
+    batch_id = tl.program_id(0) // (TILES_H * TILES_W)
+    tile_h_id = tile_linear // TILES_W
+    tile_w_id = tile_linear - tile_h_id * TILES_W
+
+    lane = tl.arange(0, BM)
+    local_h = lane // TILE_W
+    local_w = lane - local_h * TILE_W
+    out_h = tile_h_id * TILE_H + local_h
+    out_w = tile_w_id * TILE_W + local_w
+    out_m = (batch_id * OH + out_h) * OW + out_w
+
+    ci = tl.arange(0, CI)
+    co = tl.program_id(1) * BN + tl.arange(0, BN)
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+
+    input_base = x_ptr + batch_id * IH_PAD * IW_PAD * CI
+    weight_base = packed_w_ptr
+    for kh in tl.static_range(0, 5):
+        for kw in tl.static_range(0, 5):
+            input_ptrs = (
+                input_base
+                + (
+                    (tile_h_id * TILE_H * SH + local_h * SH + kh) * IW_PAD
+                    + tile_w_id * TILE_W * SH
+                    + local_w * SH
+                    + kw
+                )[:, None]
+                * CI
+                + ci[None, :]
+            )
+            weight_ptrs = (
+                weight_base + (kh * 5 + kw) * CI * CO + ci[:, None] * CO + co[None, :]
+            )
+            a = tl.load(input_ptrs)
+            b = tl.load(weight_ptrs)
+            acc = tl.dot(a, b, acc, allow_tf32=False)
+
+    output_ptrs = y_ptr + out_m[:, None] * CO + co[None, :]
+    tl.store(output_ptrs, acc)
+
+
+def _should_use_large_5x5_co64_v14(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias,
+    stride,
+    padding,
+    dilation,
+    groups,
+) -> bool:
+    """Match only the measured large 5x5 CO64 half-precision case."""
+    if not _LARGE_5X5_CO64_V14_ENABLED:
+        return False
+    if input.ndim != 4 or weight.ndim != 4:
+        return False
+    if input.dtype not in (torch.float16, torch.bfloat16):
+        return False
+    if weight.dtype != input.dtype or weight.device != input.device:
+        return False
+    if groups != 1 or bias is not None:
+        return False
+    if input.layout != torch.strided or weight.layout != torch.strided:
+        return False
+    if not input.is_contiguous() or not weight.is_contiguous():
+        return False
+    if input.is_neg() or weight.is_neg():
+        return False
+    if torch.is_grad_enabled() and (input.requires_grad or weight.requires_grad):
+        return False
+    if tuple(input.shape) != (64, 32, 210, 210):
+        return False
+    if tuple(weight.shape) != (64, 32, 5, 5):
+        return False
+    if _normalize_2d(stride, "stride") != (2, 2):
+        return False
+    if _normalize_2d(dilation, "dilation") != (1, 1):
+        return False
+    return _resolve_fast_padding(input, weight, stride, padding, dilation) == (1, 1)
+
+
+def _large_5x5_co64_v14_forward(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+) -> torch.Tensor:
+    """Run V10 preprocessing followed by the V14 2-D tiled kernel."""
+    try:
+        padded_input = _nchw_to_padded_channels_last(input, 1, 1)
+        try:
+            weight._version
+        except RuntimeError:
+            packed_weight = weight.permute(2, 3, 1, 0).contiguous()
+        else:
+            packed_weight = _get_prepacked_weight(weight)
+
+        output = torch.empty(
+            (64, 64, 104, 104),
+            dtype=input.dtype,
+            device=input.device,
+            memory_format=torch.channels_last,
+        )
+        grid = lambda meta: (
+            64 * (104 // meta["TILE_H"]) * (104 // meta["TILE_W"]),
+            triton.cdiv(64, meta["BN"]),
+        )
+        conv2d_forward_large_5x5_co64_v14_kernel[grid](
+            padded_input,
+            packed_weight,
+            output,
+            IS_BF16=input.dtype == torch.bfloat16,
+        )
+        return output
+    except Exception as exc:
+        if _LARGE_5X5_CO64_V14_STRICT:
+            raise
+        logger.warning(
+            "THead Conv2d V14 failed; falling back to V11 packed path: %s",
+            exc,
+        )
+        return _packed_conv2d_forward(
+            input,
+            weight,
+            None,
+            stride=2,
+            padding=1,
+            dilation=1,
+        )
+
+
+def conv2d_would_use_large_5x5_co64_v14(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias=None,
+    stride=1,
+    padding=0,
+    dilation=1,
+    groups=1,
+) -> bool:
+    """Debug helper for the exact V14 large-5x5 CO64 dispatch family."""
+    return _should_use_large_5x5_co64_v14(
+        input, weight, bias, stride, padding, dilation, groups
+    )
+
+
+# ---------------------------------------------------------------------------
+# V18: paired-K flattened-M large 5x5 / Cin=32 / Cout=64 / s2 / p1.
+#
+# V16 performs 25 independent [BM,32] x [32,64] dot products. V18 pairs
+# adjacent filter taps along the reduction dimension: two [BM,32] input
+# fragments and two [32,64] weight fragments are addressed as one logical
+# [BM,64] x [64,64] dot. This gives 12 K=64 dots plus one final K=32 dot.
+#
+# The input conversion, packed HWIO weights, flattened M, output layout and
+# FP32 accumulation remain the same as V16. V16 is the fallback path.
+# ---------------------------------------------------------------------------
+
+_LARGE_5X5_CO64_V18_CONFIGS = [
+    triton.Config({"BM": 64}, num_warps=4, num_stages=1),
+    triton.Config({"BM": 128}, num_warps=4, num_stages=1),
+]
+
+
+@libentry()
+@triton.autotune(
+    configs=_LARGE_5X5_CO64_V18_CONFIGS,
+    key=["IS_BF16"],
+)
+@triton.jit
+def conv2d_forward_large_5x5_co64_v18_kernel(
+    x_ptr,
+    packed_w_ptr,
+    y_ptr,
+    IS_BF16: tl.constexpr,
+    BM: tl.constexpr,
+):
+    """Flattened-M 5x5 convolution with adjacent filter taps paired in K.
+
+    Input:  padded NHWC [64, 212, 212, 32]
+    Weight: packed HWIO [5, 5, 32, 64]
+    Output: NHWC [64, 104, 104, 64]
+
+    Each program computes BM output positions and all 64 output channels.
+    The 25 taps are consumed as 12 paired K=64 dots and one K=32 dot.
+    """
+    CI: tl.constexpr = 32
+    CO: tl.constexpr = 64
+    IH_PAD: tl.constexpr = 212
+    IW_PAD: tl.constexpr = 212
+    OH: tl.constexpr = 104
+    OW: tl.constexpr = 104
+    SH: tl.constexpr = 2
+
+    m = tl.program_id(0) * BM + tl.arange(0, BM)
+    batch_id = m // (OH * OW)
+    out_spatial = m - batch_id * (OH * OW)
+    out_h = out_spatial // OW
+    out_w = out_spatial - out_h * OW
+
+    co = tl.arange(0, CO)
+    k_pair = tl.arange(0, 2 * CI)
+    ci_pair = k_pair % CI
+    first_tap = k_pair < CI
+    ci = tl.arange(0, CI)
+    acc = tl.zeros((BM, CO), dtype=tl.float32)
+
+    input_base = x_ptr + ((batch_id * IH_PAD + out_h * SH) * IW_PAD + out_w * SH) * CI
+
+    # Pair taps (0,1), (2,3), ... (22,23). A pair is represented as one
+    # K=64 matrix: K[0:32] addresses the first tap and K[32:64] the second.
+    # Pointer selection avoids relying on backend-specific tensor gather/cat.
+    for pair_id in tl.static_range(0, 12):
+        tap0 = pair_id * 2
+        tap1 = tap0 + 1
+        kh0 = tap0 // 5
+        kw0 = tap0 - kh0 * 5
+        kh1 = tap1 // 5
+        kw1 = tap1 - kh1 * 5
+
+        a_ptrs0 = input_base[:, None] + (kh0 * IW_PAD + kw0) * CI + ci_pair[None, :]
+        a_ptrs1 = input_base[:, None] + (kh1 * IW_PAD + kw1) * CI + ci_pair[None, :]
+        a_ptrs = tl.where(first_tap[None, :], a_ptrs0, a_ptrs1)
+        a = tl.load(a_ptrs)
+
+        w_ptrs0 = packed_w_ptr + tap0 * CI * CO + ci_pair[:, None] * CO + co[None, :]
+        w_ptrs1 = packed_w_ptr + tap1 * CI * CO + ci_pair[:, None] * CO + co[None, :]
+        w_ptrs = tl.where(first_tap[:, None], w_ptrs0, w_ptrs1)
+        b = tl.load(w_ptrs)
+
+        acc = tl.dot(a, b, acc, allow_tf32=False)
+
+    # The 25th tap has no partner, so process it with the original K=32 shape.
+    last_tap = 24
+    last_kh = 4
+    last_kw = 4
+    a_last_ptrs = input_base[:, None] + (last_kh * IW_PAD + last_kw) * CI + ci[None, :]
+    w_last_ptrs = packed_w_ptr + last_tap * CI * CO + ci[:, None] * CO + co[None, :]
+    a_last = tl.load(a_last_ptrs)
+    b_last = tl.load(w_last_ptrs)
+    acc = tl.dot(a_last, b_last, acc, allow_tf32=False)
+
+    y_ptrs = y_ptr + m[:, None] * CO + co[None, :]
+    tl.store(y_ptrs, acc)
+
+
+def _should_use_large_5x5_co64_v18(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias,
+    stride,
+    padding,
+    dilation,
+    groups,
+) -> bool:
+    """Match only the exact large 5x5 CO64 half-precision workload."""
+    if not _LARGE_5X5_CO64_V18_ENABLED:
+        return False
+    if input.ndim != 4 or weight.ndim != 4:
+        return False
+    if input.dtype not in (torch.float16, torch.bfloat16):
+        return False
+    if weight.dtype != input.dtype or weight.device != input.device:
+        return False
+    if groups != 1 or bias is not None:
+        return False
+    if input.layout != torch.strided or weight.layout != torch.strided:
+        return False
+    if not input.is_contiguous() or not weight.is_contiguous():
+        return False
+    if input.is_neg() or weight.is_neg():
+        return False
+    if torch.is_grad_enabled() and (input.requires_grad or weight.requires_grad):
+        return False
+    if tuple(input.shape) != (64, 32, 210, 210):
+        return False
+    if tuple(weight.shape) != (64, 32, 5, 5):
+        return False
+    if _normalize_2d(stride, "stride") != (2, 2):
+        return False
+    if _normalize_2d(dilation, "dilation") != (1, 1):
+        return False
+    return _resolve_fast_padding(input, weight, stride, padding, dilation) == (1, 1)
+
+
+def _large_5x5_co64_v18_forward(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+) -> torch.Tensor:
+    """Run V10 preprocessing followed by the V18 paired-K flattened-M kernel."""
+    try:
+        padded_input = _nchw_to_padded_channels_last(input, 1, 1)
+        # Inference tensors may not expose a version counter.
+        try:
+            weight._version
+        except RuntimeError:
+            packed_weight = weight.permute(2, 3, 1, 0).contiguous()
+        else:
+            packed_weight = _get_prepacked_weight(weight)
+
+        output = torch.empty(
+            (64, 64, 104, 104),
+            dtype=input.dtype,
+            device=input.device,
+            memory_format=torch.channels_last,
+        )
+        total_m = 64 * 104 * 104
+        grid = lambda meta: (triton.cdiv(total_m, meta["BM"]),)
+        conv2d_forward_large_5x5_co64_v18_kernel[grid](
+            padded_input,
+            packed_weight,
+            output,
+            IS_BF16=input.dtype == torch.bfloat16,
+        )
+        return output
+    except Exception as exc:
+        if _LARGE_5X5_CO64_V18_STRICT:
+            raise
+        logger.warning(
+            "THead Conv2d V18 failed; falling back to V16 flattened-M path: %s",
+            exc,
+        )
+        return _large_5x5_co64_v16_forward(input, weight)
+
+
+def conv2d_would_use_large_5x5_co64_v18(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias=None,
+    stride=1,
+    padding=0,
+    dilation=1,
+    groups=1,
+) -> bool:
+    """Debug helper for the exact V18 large-5x5 CO64 dispatch family."""
+    return _should_use_large_5x5_co64_v18(
+        input, weight, bias, stride, padding, dilation, groups
+    )
+
+
+# ---------------------------------------------------------------------------
+# V17: flattened-M large 5x5 / Cin=32 / Cout=64 / stride=2 / padding=1.
+#
+# V17 keeps the V16 algorithm, V10 padded-NHWC input, HWIO packed weights,
+# and all-64-output-channel dot. The only kernel tuning change is to add BM=32
+# alongside BM=64 and BM=128. Autotune selects separately for FP16/BF16.
+#
+# Total M = 64 * 104 * 104 = 692224, which is divisible by all three BM
+# candidates. Therefore this kernel retains V16's unmasked loads and stores.
+# ---------------------------------------------------------------------------
+
+_LARGE_5X5_CO64_V17_CONFIGS = [
+    triton.Config({"BM": 32}, num_warps=4, num_stages=1),
+    triton.Config({"BM": 64}, num_warps=4, num_stages=1),
+    triton.Config({"BM": 128}, num_warps=4, num_stages=1),
+]
+
+
+@libentry()
+@triton.autotune(
+    configs=_LARGE_5X5_CO64_V17_CONFIGS,
+    key=["IS_BF16"],
+)
+@triton.jit
+def conv2d_forward_large_5x5_co64_v17_kernel(
+    x_ptr,
+    packed_w_ptr,
+    y_ptr,
+    IS_BF16: tl.constexpr,
+    BM: tl.constexpr,
+):
+    """V17 flattened-M 5x5 convolution; BM is autotuned over 32/64/128.
+
+    Input:  padded NHWC [64, 212, 212, 32]
+    Weight: packed HWIO [5, 5, 32, 64]
+    Output: NHWC [64, 104, 104, 64]
+
+    Each program handles BM consecutive output positions and all 64 output
+    channels. The supported BM candidates divide total M exactly.
+    """
+    CI: tl.constexpr = 32
+    CO: tl.constexpr = 64
+    IH_PAD: tl.constexpr = 212
+    IW_PAD: tl.constexpr = 212
+    OH: tl.constexpr = 104
+    OW: tl.constexpr = 104
+    SH: tl.constexpr = 2
+
+    m = tl.program_id(0) * BM + tl.arange(0, BM)
+    batch_id = m // (OH * OW)
+    out_spatial = m - batch_id * (OH * OW)
+    out_h = out_spatial // OW
+    out_w = out_spatial - out_h * OW
+
+    ci = tl.arange(0, CI)
+    co = tl.arange(0, CO)
+    acc = tl.zeros((BM, CO), dtype=tl.float32)
+
+    input_base = x_ptr + ((batch_id * IH_PAD + out_h * SH) * IW_PAD + out_w * SH) * CI
+
+    for kh in tl.static_range(0, 5):
+        for kw in tl.static_range(0, 5):
+            a_ptrs = input_base[:, None] + (kh * IW_PAD + kw) * CI + ci[None, :]
+            w_ptrs = (
+                packed_w_ptr + (kh * 5 + kw) * CI * CO + ci[:, None] * CO + co[None, :]
+            )
+            a = tl.load(a_ptrs)
+            b = tl.load(w_ptrs)
+            acc = tl.dot(a, b, acc, allow_tf32=False)
+
+    y_ptrs = y_ptr + m[:, None] * CO + co[None, :]
+    tl.store(y_ptrs, acc)
+
+
+def _should_use_large_5x5_co64_v17(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias,
+    stride,
+    padding,
+    dilation,
+    groups,
+) -> bool:
+    """Match only the V16 large 5x5 CO64 half-precision shape family."""
+    if not _LARGE_5X5_CO64_V17_ENABLED:
+        return False
+    if input.ndim != 4 or weight.ndim != 4:
+        return False
+    if input.dtype not in (torch.float16, torch.bfloat16):
+        return False
+    if weight.dtype != input.dtype or weight.device != input.device:
+        return False
+    if groups != 1 or bias is not None:
+        return False
+    if input.layout != torch.strided or weight.layout != torch.strided:
+        return False
+    if not input.is_contiguous() or not weight.is_contiguous():
+        return False
+    if input.is_neg() or weight.is_neg():
+        return False
+    if torch.is_grad_enabled() and (input.requires_grad or weight.requires_grad):
+        return False
+    if tuple(input.shape) != (64, 32, 210, 210):
+        return False
+    if tuple(weight.shape) != (64, 32, 5, 5):
+        return False
+    if _normalize_2d(stride, "stride") != (2, 2):
+        return False
+    if _normalize_2d(dilation, "dilation") != (1, 1):
+        return False
+    return _resolve_fast_padding(input, weight, stride, padding, dilation) == (1, 1)
+
+
+def _large_5x5_co64_v17_forward(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+) -> torch.Tensor:
+    """Run V10 preprocessing followed by the V17 flattened-M kernel."""
+    try:
+        padded_input = _nchw_to_padded_channels_last(input, 1, 1)
+        # Inference tensors do not always expose a version counter.
+        try:
+            weight._version
+        except RuntimeError:
+            packed_weight = weight.permute(2, 3, 1, 0).contiguous()
+        else:
+            packed_weight = _get_prepacked_weight(weight)
+
+        output = torch.empty(
+            (64, 64, 104, 104),
+            dtype=input.dtype,
+            device=input.device,
+            memory_format=torch.channels_last,
+        )
+        total_m = 64 * 104 * 104
+        grid = lambda meta: (triton.cdiv(total_m, meta["BM"]),)
+        conv2d_forward_large_5x5_co64_v17_kernel[grid](
+            padded_input,
+            packed_weight,
+            output,
+            IS_BF16=input.dtype == torch.bfloat16,
+        )
+        return output
+    except Exception as exc:
+        if _LARGE_5X5_CO64_V17_STRICT:
+            raise
+        logger.warning(
+            "THead Conv2d V17 failed; falling back to V16 flattened-M path: %s",
+            exc,
+        )
+        return _large_5x5_co64_v16_forward(input, weight)
+
+
+def conv2d_would_use_large_5x5_co64_v17(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias=None,
+    stride=1,
+    padding=0,
+    dilation=1,
+    groups=1,
+) -> bool:
+    """Debug helper for the exact V17 large-5x5 CO64 dispatch family."""
+    return _should_use_large_5x5_co64_v17(
+        input, weight, bias, stride, padding, dilation, groups
+    )
+
+
+# ---------------------------------------------------------------------------
+# V16: flattened-M large 5x5 / Cin=32 / Cout=64 / stride=2 / padding=1.
+#
+# V14 used a 2-D output tile and split output channels across program_id(1).
+# V16 flattens [N, OH, OW] into M and computes all 64 output channels in one
+# program.  Larger M tiles reduce the number of programs and avoid channel
+# partitioning while keeping the same V10 padded-NHWC input and HWIO weights.
+# ---------------------------------------------------------------------------
+
+_LARGE_5X5_CO64_V16_CONFIGS = [
+    # Keep the known-supported 4-warp launch geometry on THead.
+    triton.Config({"BM": 64}, num_warps=4, num_stages=1),
+    triton.Config({"BM": 128}, num_warps=4, num_stages=1),
+]
+
+
+@libentry()
+@triton.autotune(
+    configs=_LARGE_5X5_CO64_V16_CONFIGS,
+    key=["IS_BF16"],
+)
+@triton.jit
+def conv2d_forward_large_5x5_co64_v16_kernel(
+    x_ptr,
+    packed_w_ptr,
+    y_ptr,
+    IS_BF16: tl.constexpr,
+    BM: tl.constexpr,
+):
+    """Flattened-M 5x5 convolution for the exact large CO64 shape.
+
+    Input:  padded NHWC [64, 212, 212, 32]
+    Weight: packed HWIO [5, 5, 32, 64]
+    Output: NHWC [64, 104, 104, 64]
+
+    Every program handles BM consecutive output positions and all 64 output
+    channels.  BM candidates divide the total M exactly, so all loads/stores
+    are in bounds and no spatial masks are required.
+    """
+    CI: tl.constexpr = 32
+    CO: tl.constexpr = 64
+    IH_PAD: tl.constexpr = 212
+    IW_PAD: tl.constexpr = 212
+    OH: tl.constexpr = 104
+    OW: tl.constexpr = 104
+    SH: tl.constexpr = 2
+
+    m = tl.program_id(0) * BM + tl.arange(0, BM)
+    batch_id = m // (OH * OW)
+    out_spatial = m - batch_id * (OH * OW)
+    out_h = out_spatial // OW
+    out_w = out_spatial - out_h * OW
+
+    ci = tl.arange(0, CI)
+    co = tl.arange(0, CO)
+    acc = tl.zeros((BM, CO), dtype=tl.float32)
+
+    input_base = x_ptr + ((batch_id * IH_PAD + out_h * SH) * IW_PAD + out_w * SH) * CI
+
+    # Static unrolling keeps the 25 filter taps free of runtime loop/index
+    # overhead.  For each tap, one [BM, 32] x [32, 64] dot updates the output.
+    for kh in tl.static_range(0, 5):
+        for kw in tl.static_range(0, 5):
+            a_ptrs = input_base[:, None] + (kh * IW_PAD + kw) * CI + ci[None, :]
+            w_ptrs = (
+                packed_w_ptr + (kh * 5 + kw) * CI * CO + ci[:, None] * CO + co[None, :]
+            )
+            a = tl.load(a_ptrs)
+            b = tl.load(w_ptrs)
+            acc = tl.dot(a, b, acc, allow_tf32=False)
+
+    y_ptrs = y_ptr + m[:, None] * CO + co[None, :]
+    tl.store(y_ptrs, acc)
+
+
+def _should_use_large_5x5_co64_v16(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias,
+    stride,
+    padding,
+    dilation,
+    groups,
+) -> bool:
+    """Match only the measured large 5x5 CO64 half-precision shape family."""
+    if not _LARGE_5X5_CO64_V16_ENABLED:
+        return False
+    if input.ndim != 4 or weight.ndim != 4:
+        return False
+    if input.dtype not in (torch.float16, torch.bfloat16):
+        return False
+    if weight.dtype != input.dtype or weight.device != input.device:
+        return False
+    if groups != 1 or bias is not None:
+        return False
+    if input.layout != torch.strided or weight.layout != torch.strided:
+        return False
+    if not input.is_contiguous() or not weight.is_contiguous():
+        return False
+    if input.is_neg() or weight.is_neg():
+        return False
+    if torch.is_grad_enabled() and (input.requires_grad or weight.requires_grad):
+        return False
+    if tuple(input.shape) != (64, 32, 210, 210):
+        return False
+    if tuple(weight.shape) != (64, 32, 5, 5):
+        return False
+    if _normalize_2d(stride, "stride") != (2, 2):
+        return False
+    if _normalize_2d(dilation, "dilation") != (1, 1):
+        return False
+    return _resolve_fast_padding(input, weight, stride, padding, dilation) == (1, 1)
+
+
+def _large_5x5_co64_v16_forward(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+) -> torch.Tensor:
+    """Run V10 preprocessing followed by the V16 flattened-M kernel."""
+    try:
+        padded_input = _nchw_to_padded_channels_last(input, 1, 1)
+        # Inference tensors do not always expose a version counter.
+        try:
+            weight._version
+        except RuntimeError:
+            packed_weight = weight.permute(2, 3, 1, 0).contiguous()
+        else:
+            packed_weight = _get_prepacked_weight(weight)
+
+        output = torch.empty(
+            (64, 64, 104, 104),
+            dtype=input.dtype,
+            device=input.device,
+            memory_format=torch.channels_last,
+        )
+        total_m = 64 * 104 * 104
+        grid = lambda meta: (triton.cdiv(total_m, meta["BM"]),)
+        conv2d_forward_large_5x5_co64_v16_kernel[grid](
+            padded_input,
+            packed_weight,
+            output,
+            IS_BF16=input.dtype == torch.bfloat16,
+        )
+        return output
+    except Exception as exc:
+        if _LARGE_5X5_CO64_V16_STRICT:
+            raise
+        logger.warning(
+            "THead Conv2d V16 failed; falling back to V11 packed path: %s",
+            exc,
+        )
+        return _packed_conv2d_forward(
+            input,
+            weight,
+            None,
+            stride=2,
+            padding=1,
+            dilation=1,
+        )
+
+
+def conv2d_would_use_large_5x5_co64_v16(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias=None,
+    stride=1,
+    padding=0,
+    dilation=1,
+    groups=1,
+) -> bool:
+    """Debug helper for the exact V16 large-5x5 CO64 dispatch family."""
+    return _should_use_large_5x5_co64_v16(
+        input, weight, bias, stride, padding, dilation, groups
+    )
+
+
+# ---------------------------------------------------------------------------
+# Debug helpers for benchmark verification
+# ---------------------------------------------------------------------------
+
+
+def conv2d_would_use_packed_weight(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias=None,
+    stride=1,
+    padding=0,
+    dilation=1,
+    groups=1,
+) -> bool:
+    """Report whether this call is eligible for the optimized packed route."""
+    return _should_use_packed_weight(
+        input,
+        weight,
+        bias,
+        stride,
+        padding,
+        dilation,
+        groups,
+    )
+
+
+def conv2d_would_convert_input_to_channels_last(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    stride=1,
+    padding=0,
+    dilation=1,
+    groups=1,
+) -> bool:
+    """Report whether V2 will run fused NCHW->CL(+padding) preprocessing."""
+    if input.ndim != 4 or weight.ndim != 4:
+        return False
+
+    if input.dtype not in (torch.float16, torch.bfloat16):
+        return False
+
+    resolved_padding = _resolve_fast_padding(
+        input,
+        weight,
+        stride,
+        padding,
+        dilation,
+    )
+    if resolved_padding is None:
+        return False
+
+    stride_h, stride_w = _normalize_2d(stride, "stride")
+    dilation_h, dilation_w = _normalize_2d(dilation, "dilation")
+    pad_h, pad_w = resolved_padding
+
+    batch, _, in_h, in_w = input.shape
+    _, channels_per_group, kernel_h, kernel_w = weight.shape
+
+    out_h = _conv2d_output_size(
+        in_h,
+        kernel_h,
+        stride_h,
+        pad_h,
+        dilation_h,
+    )
+    out_w = _conv2d_output_size(
+        in_w,
+        kernel_w,
+        stride_w,
+        pad_w,
+        dilation_w,
+    )
+
+    return _should_use_packed_weight(
+        input,
+        weight,
+        None,
+        stride,
+        padding,
+        dilation,
+        groups,
+    ) and _should_convert_input_to_channels_last(
+        input,
+        batch,
+        out_h,
+        out_w,
+        channels_per_group,
+        kernel_h,
+        kernel_w,
+        groups,
+    )
+
+
+def conv2d_would_use_fused_nchw_cl_padding(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    stride=1,
+    padding=0,
+    dilation=1,
+    groups=1,
+) -> bool:
+    """Report whether V2 performs a layout conversion that also adds padding."""
+    resolved_padding = _resolve_fast_padding(
+        input,
+        weight,
+        stride,
+        padding,
+        dilation,
+    )
+    if resolved_padding is None:
+        return False
+
+    pad_h, pad_w = resolved_padding
+    return (pad_h > 0 or pad_w > 0) and conv2d_would_convert_input_to_channels_last(
+        input,
+        weight,
+        stride=stride,
+        padding=padding,
+        dilation=dilation,
+        groups=groups,
+    )
+
+
+# ---------------------------------------------------------------------------
+# V6: direct 4x4 valid convolution with flattened reduction K
+# ---------------------------------------------------------------------------
+# Target: CI=16, CO=32, 32x32 NCHW, s1/p0/d1, groups=1, FP16/BF16.
+# Keep the V1-V5 kernels and dispatch policies unchanged for other workloads.
+# K=16*4*4=256. All candidates divide K and CO exactly.
+# ORDER=0 uses native OIHW (channel-major); ORDER=1 uses packed HWIO
+# (tap-major); ORDER=2 uses tap-major traversal with original OIHW.
+# No input copy or explicit im2col is needed.
+_FLATTEN_K_4X4_CONFIGS = [
+    triton.Config(
+        {"BM": bm, "BN": bn, "BK": bk, "K_ORDER": order},
+        num_warps=4,
+        num_stages=stages,
+    )
+    for bm, bn, bk, order, stages in (
+        (32, 32, 32, 0, 1),
+        (32, 32, 64, 0, 1),
+        (64, 32, 64, 0, 1),
+        (32, 32, 128, 0, 1),
+        (32, 16, 128, 0, 1),
+        (32, 32, 32, 1, 1),
+        (32, 32, 64, 1, 1),
+        (64, 32, 64, 1, 1),
+        (32, 32, 128, 1, 1),
+        (32, 16, 128, 1, 1),
+        (32, 32, 64, 2, 1),
+        (32, 32, 64, 1, 2),
+    )
+]
+
+
+@libentry()
+@triton.autotune(
+    configs=_FLATTEN_K_4X4_CONFIGS,
+    key=["B", "IH", "IW", "OH", "OW", "IS_BF16"],
+)
+@triton.jit
+def conv2d_forward_4x4_flatten_k_kernel(
+    x_ptr,
+    w_ptr,
+    packed_w_ptr,
+    y_ptr,
+    B: tl.constexpr,
+    IH: tl.constexpr,
+    IW: tl.constexpr,
+    OH: tl.constexpr,
+    OW: tl.constexpr,
+    IS_BF16: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    K_ORDER: tl.constexpr,
+):
+    # IS_BF16 separates tuning keys; operands retain their original dtype.
+    M: tl.constexpr = B * OH * OW
+    EVEN_M: tl.constexpr = M % BM == 0
+    m = tl.program_id(0) * BM + tl.arange(0, BM)
+    co = tl.program_id(1) * BN + tl.arange(0, BN)
+    n = m // (OH * OW)
+    spatial = m % (OH * OW)
+    oh = spatial // OW
+    ow = spatial % OW
+    # With valid padding every receptive field of a valid output is in range.
+    x_base = n * (16 * IH * IW) + oh * IW + ow
+    rk = tl.arange(0, BK)
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+
+    for block in range(256 // BK):
+        k = block * BK + rk
+        if K_ORDER == 0:
+            ci = k // 16
+            tap = k % 16
+            wk = k
+        else:
+            ci = k % 16
+            tap = k // 16
+            wk = ci * 16 + tap
+        kh = tap // 4
+        kw = tap % 4
+        x_offset = ci * IH * IW + kh * IW + kw
+        xp = x_ptr + x_base[:, None] + x_offset[None, :]
+        if K_ORDER == 1:
+            wp = packed_w_ptr + k[:, None] * 32 + co[None, :]
+        else:
+            wp = w_ptr + wk[:, None] + co[None, :] * 256
+        if EVEN_M:
+            a = tl.load(xp)
+        else:
+            a = tl.load(xp, mask=(m < M)[:, None], other=0.0)
+        b = tl.load(wp)
+        # Match V5's half-precision operands and FP32 accumulation.
+        acc += tl.dot(a, b, allow_tf32=False)
+
+    # Logical NCHW, physical channels-last: contiguous CO stores.
+    yp = y_ptr + m[:, None] * 32 + co[None, :]
+    if EVEN_M:
+        tl.store(yp, acc)
+    else:
+        tl.store(yp, acc, mask=(m < M)[:, None])
+
+
+def conv2d_would_use_4x4_flatten_k(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias=None,
+    stride=1,
+    padding=0,
+    dilation=1,
+    groups=1,
+) -> bool:
+    """Conservative V6 inference-only dispatch; other cases keep V5."""
+    if not _FLATTEN_K_4X4_ENABLED:
+        return False
+    if input.ndim != 4 or weight.ndim != 4:
+        return False
+    if input.dtype not in (torch.float16, torch.bfloat16):
+        return False
+    if weight.dtype != input.dtype or weight.device != input.device:
+        return False
+    if groups != 1 or bias is not None:
+        return False
+    if input.layout != torch.strided or weight.layout != torch.strided:
+        return False
+    if not input.is_contiguous() or not weight.is_contiguous():
+        return False
+    if input.is_neg() or weight.is_neg():
+        return False
+    if torch.is_grad_enabled() and (input.requires_grad or weight.requires_grad):
+        return False
+    if tuple(input.shape[1:]) != (16, 32, 32):
+        return False
+    if tuple(weight.shape) != (32, 16, 4, 4):
+        return False
+    if _normalize_2d(stride, "stride") != (1, 1):
+        return False
+    if _normalize_2d(dilation, "dilation") != (1, 1):
+        return False
+    if _resolve_fast_padding(input, weight, stride, padding, dilation) != (0, 0):
+        return False
+    m = input.shape[0] * 29 * 29
+    # Avoid small workloads (packing overhead) and 32-bit offset overflow.
+    return _WEIGHT_PREPACK_MIN_M <= m and m * 32 < (1 << 31)
+
+
+def _flatten_k_4x4_forward(input: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    batch, _, ih, iw = input.shape
+    oh, ow = ih - 3, iw - 3
+    # Inference tensors have no version counter; do not cache them across calls.
+    if torch.is_inference(weight):
+        packed_weight = weight.permute(2, 3, 1, 0).contiguous()
+    else:
+        packed_weight = _get_prepacked_weight(weight)
+    output = torch.empty(
+        (batch, 32, oh, ow),
+        dtype=input.dtype,
+        device=input.device,
+        memory_format=torch.channels_last,
+    )
+    grid = lambda meta: (
+        triton.cdiv(batch * oh * ow, meta["BM"]),
+        triton.cdiv(32, meta["BN"]),
+    )
+    conv2d_forward_4x4_flatten_k_kernel[grid](
+        input,
+        weight,
+        packed_weight,
+        output,
+        B=batch,
+        IH=ih,
+        IW=iw,
+        OH=oh,
+        OW=ow,
+        IS_BF16=input.dtype == torch.bfloat16,
+    )
+    return output
+
+
+# ---------------------------------------------------------------------------
+# V7: small 5x5, stride=2, padding=1, direct flattened-K convolution
+# ---------------------------------------------------------------------------
+# Target: [64,32,18,18] x [32,32,5,5] -> [64,32,8,8].
+# M=4096, K=800. No input conversion, padding buffer, or weight packing.
+# K_ORDER=0: native OIHW order (contiguous K in weight).
+# K_ORDER=1: tap-major order (still reading original OIHW weights).
+# Keep all V6 and older routes intact, including the fast FP32 fallback.
+_SMALL_5X5_CONFIGS = [
+    triton.Config(
+        {"BM": bm, "BN": bn, "BK": bk, "K_ORDER": order},
+        num_warps=4,
+        num_stages=stages,
+    )
+    for bm, bn, bk, order, stages in (
+        (16, 32, 64, 0, 1),
+        (32, 32, 32, 0, 1),
+        (32, 32, 64, 0, 1),
+        (32, 32, 128, 0, 1),
+        (64, 32, 64, 0, 1),
+        (32, 16, 128, 0, 1),
+        (16, 32, 64, 1, 1),
+        (32, 32, 32, 1, 1),
+        (32, 32, 64, 1, 1),
+        (32, 32, 128, 1, 1),
+        (64, 32, 64, 1, 1),
+        (32, 32, 64, 1, 2),
+    )
+]
+
+
+@libentry()
+@triton.autotune(
+    configs=_SMALL_5X5_CONFIGS,
+    key=["B", "IS_BF16"],
+)
+@triton.jit
+def conv2d_forward_small_5x5_flatten_k_kernel(
+    x_ptr,
+    w_ptr,
+    y_ptr,
+    B: tl.constexpr,
+    IS_BF16: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    K_ORDER: tl.constexpr,
+):
+    M: tl.constexpr = B * 64
+    K: tl.constexpr = 800
+    EVEN_M: tl.constexpr = M % BM == 0
+    EVEN_K: tl.constexpr = K % BK == 0
+    m = tl.program_id(0) * BM + tl.arange(0, BM)
+    co = tl.program_id(1) * BN + tl.arange(0, BN)
+    n = m // 64
+    oh = (m % 64) // 8
+    ow = m % 8
+    # Coordinates of the upper-left tap, before adding kh/kw.
+    h0 = oh * 2 - 1
+    w0 = ow * 2 - 1
+    x_base = n * (32 * 18 * 18) + h0 * 18 + w0
+    rk = tl.arange(0, BK)
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+
+    for block in range((K + BK - 1) // BK):
+        k = block * BK + rk
+        if K_ORDER == 0:
+            ci = k // 25
+            tap = k % 25
+            wk = k
+        else:
+            ci = k % 32
+            tap = k // 32
+            wk = ci * 25 + tap
+        kh = tap // 5
+        kw = tap % 5
+        x_offset = ci * (18 * 18) + kh * 18 + kw
+        xp = x_ptr + x_base[:, None] + x_offset[None, :]
+        wp = w_ptr + wk[:, None] + co[None, :] * K
+
+        # For this exact geometry, the maximum valid input coordinate is
+        # 2*7-1+4=17. Only top/left padding can be outside the input.
+        spatial_mask = ((h0[:, None] + kh[None, :]) >= 0) & (
+            (w0[:, None] + kw[None, :]) >= 0
+        )
+        if not EVEN_M:
+            spatial_mask = spatial_mask & (m < M)[:, None]
+        if EVEN_K:
+            a = tl.load(xp, mask=spatial_mask, other=0.0)
+            b = tl.load(wp)
+        else:
+            a = tl.load(xp, mask=spatial_mask & (k < K)[None, :], other=0.0)
+            b = tl.load(wp, mask=(k < K)[:, None], other=0.0)
+        acc += tl.dot(a, b, allow_tf32=False)
+
+    # BN divides 32, so no output-channel mask is necessary.
+    yp = y_ptr + m[:, None] * 32 + co[None, :]
+    if EVEN_M:
+        tl.store(yp, acc)
+    else:
+        tl.store(yp, acc, mask=(m < M)[:, None])
+
+
+def conv2d_would_use_small_5x5_flatten_k(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias=None,
+    stride=1,
+    padding=0,
+    dilation=1,
+    groups=1,
+) -> bool:
+    """V7 is deliberately limited to the measured small-5x5 family."""
+    if not _SMALL_5X5_ENABLED:
+        return False
+    if input.ndim != 4 or weight.ndim != 4:
+        return False
+    if input.dtype not in (torch.float16, torch.bfloat16):
+        return False
+    if weight.dtype != input.dtype or weight.device != input.device:
+        return False
+    if groups != 1 or bias is not None:
+        return False
+    if input.layout != torch.strided or weight.layout != torch.strided:
+        return False
+    if not input.is_contiguous() or not weight.is_contiguous():
+        return False
+    if input.is_neg() or weight.is_neg():
+        return False
+    if torch.is_grad_enabled() and (input.requires_grad or weight.requires_grad):
+        return False
+    if tuple(input.shape) != (64, 32, 18, 18):
+        return False
+    if tuple(weight.shape) != (32, 32, 5, 5):
+        return False
+    if _normalize_2d(stride, "stride") != (2, 2):
+        return False
+    if _normalize_2d(dilation, "dilation") != (1, 1):
+        return False
+    return _resolve_fast_padding(input, weight, stride, padding, dilation) == (1, 1)
+
+
+def _small_5x5_flatten_k_forward(
+    input: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor:
+    batch = input.shape[0]
+    output = torch.empty(
+        (batch, 32, 8, 8),
+        dtype=input.dtype,
+        device=input.device,
+        memory_format=torch.channels_last,
+    )
+    grid = lambda meta: (
+        triton.cdiv(batch * 64, meta["BM"]),
+        triton.cdiv(32, meta["BN"]),
+    )
+    conv2d_forward_small_5x5_flatten_k_kernel[grid](
+        input,
+        weight,
+        output,
+        B=batch,
+        IS_BF16=input.dtype == torch.bfloat16,
+    )
+    return output
+
+
+# ---------------------------------------------------------------------------
+# V9: FP32-only implicit GEMM, preserving the successful V1-V7 routes.
+# V8 half-precision large-5x5 flatten-K is intentionally rolled back.
+# ---------------------------------------------------------------------------
+# IEEE FP32 operands and FP32 accumulation. Do not enable TF32 implicitly.
+# Small 4x4: direct NCHW input, no input preprocessing.
+# Large 3x3/5x5: fused padded channels-last input, packed HWIO weights.
+# K_ORDER=0: native OIHW traversal; K_ORDER=1: contiguous HWIO traversal.
+# Per-family flags allow rollback without affecting any half-precision path.
+_FP32_V9_ENABLED = os.environ.get("FLAG_GEMS_THEAD_CONV2D_FP32_V9", "1") != "0"
+_FP32_V9_4X4 = os.environ.get("FLAG_GEMS_THEAD_CONV2D_FP32_4X4", "1") != "0"
+_FP32_V9_3X3 = os.environ.get("FLAG_GEMS_THEAD_CONV2D_FP32_3X3", "1") != "0"
+_FP32_V9_5X5 = os.environ.get("FLAG_GEMS_THEAD_CONV2D_FP32_5X5", "1") != "0"
+# Optional diagnostic: bypass the large input copy and use masked NCHW loads.
+# Default retains the contiguous input path; benchmark the alternative separately.
+_FP32_V9_DIRECT = os.environ.get("FLAG_GEMS_THEAD_CONV2D_FP32_DIRECT", "0") == "1"
+
+_FP32_V9_CONFIGS = [
+    triton.Config(
+        {"BM": bm, "BN": bn, "BK": bk, "K_ORDER": order},
+        num_warps=4,
+        num_stages=stages,
+    )
+    for bm, bn, bk, order, stages in (
+        (32, 32, 16, 1, 1),
+        (32, 32, 32, 1, 1),
+        (64, 32, 32, 1, 1),
+        (32, 32, 64, 1, 1),
+        (64, 32, 64, 1, 1),
+        (32, 16, 64, 1, 1),
+        (64, 16, 32, 1, 1),
+        (32, 64, 32, 1, 1),
+        (32, 64, 64, 1, 1),
+        (128, 16, 32, 1, 1),
+        (32, 32, 128, 1, 1),
+        (64, 32, 32, 1, 2),
+        (32, 32, 32, 0, 1),
+        (32, 32, 64, 0, 1),
+        (64, 32, 32, 0, 1),
+        (32, 16, 64, 0, 1),
+    )
+]
+
+
+@libentry()
+@triton.autotune(
+    configs=_FP32_V9_CONFIGS,
     key=[
-        "in_n",
-        "input_height",
-        "input_width",
-        "weight_height",
-        "weight_width",
-        "input_c",
-        "stride_height",
-        "stride_width",
-        "out_height",
-        "out_width",
-        "out_c",
-        "padding_height",
-        "padding_width",
+        "B",
+        "CI",
+        "CO",
+        "IH",
+        "IW",
+        "OH",
+        "OW",
+        "KH",
+        "KW",
+        "SH",
+        "SW",
+        "PH",
+        "PW",
+        "USE_CL",
     ],
 )
 @triton.jit
-def conv2d_backward_kernel_weight(
-    input_pointer,
-    out_grad_pointer,
-    weight_pointer,
-    input_n_stride,
-    input_c_stride,
-    input_height_stride,
-    input_width_stride,
-    weight_n_stride,
-    weight_c_stride,
-    weight_height_stride,
-    weight_width_stride,
-    output_n_stride,
-    output_c_stride,
-    output_height_stride,
-    output_width_stride,
-    input_height,
-    input_width,
-    weight_height,
-    weight_width,
-    input_c,
-    in_n,
-    stride_height,
-    stride_width,
-    out_height,
-    out_width,
-    out_c,
-    padding_height,
-    padding_width,
-    dilation_height,
-    dilation_width,
-    BLOCK_NO: tl.constexpr,
-    BLOCK_CI_HK_WK: tl.constexpr,
-    BLOCK_CO: tl.constexpr,
-    ACC_DTYPE: tl.constexpr = tl.float32,
+def conv2d_forward_fp32_v9_kernel(
+    x_ptr,
+    w_ptr,
+    packed_w_ptr,
+    y_ptr,
+    B: tl.constexpr,
+    CI: tl.constexpr,
+    CO: tl.constexpr,
+    IH: tl.constexpr,
+    IW: tl.constexpr,
+    OH: tl.constexpr,
+    OW: tl.constexpr,
+    KH: tl.constexpr,
+    KW: tl.constexpr,
+    SH: tl.constexpr,
+    SW: tl.constexpr,
+    PH: tl.constexpr,
+    PW: tl.constexpr,
+    USE_CL: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    K_ORDER: tl.constexpr,
 ):
-    # load out_grad n (groups out_c)  ho wo
-    # load weight (groups out_c) ci h w
-    # load input n (groups ci)  hi wi
-
-    # init pid and offset 0 for ci*hk*wk, 1 for groups, 2 for co.
-    pid_ci_hk_wk = tl.program_id(0)
-    pid_groups = tl.program_id(1)
-    pid_co = tl.program_id(2)
-
-    # calculate ci / weight_height / weight_width value in kernel
-    ci_hk_wk_offset = pid_ci_hk_wk * BLOCK_CI_HK_WK + tl.arange(0, BLOCK_CI_HK_WK)
-    ci_hk_offset = ci_hk_wk_offset // weight_width
-    ci_point_value = ci_hk_offset // weight_height
-    weight_height_point_value = ci_hk_offset % weight_height
-    weight_width_point_value = ci_hk_wk_offset % weight_width
-
-    # calculate init pointer info of tensors
-    output_c_offset = pid_co * BLOCK_CO + tl.arange(0, BLOCK_CO)
-    out_grad_pointer += (output_c_offset * output_c_stride)[None, :] + (
-        pid_groups[None] * output_c_stride * out_c
-    )[:, None]
-
-    weight_pointer += (
-        pid_groups * weight_n_stride * out_c + output_c_offset * weight_n_stride
-    )[None, :] + (
-        ci_point_value * weight_c_stride
-        + weight_height_point_value * weight_height_stride
-        + weight_width_point_value * weight_width_stride
-    )[
-        :, None
-    ]
-
-    input_pointer += (ci_point_value * input_c_stride[None])[:, None] + (
-        pid_groups[None] * input_c_stride * input_c
-    )[None, :]
-
-    # calculate the values of the input based on the width and height of the output by looping
-    accum = tl.zeros((BLOCK_CI_HK_WK, BLOCK_CO), dtype=ACC_DTYPE)
-    for h in range(0, out_height):
-        for w in range(0, out_width):
-            for n in range(0, in_n, BLOCK_NO):
-                output_n_offset = n + tl.arange(0, BLOCK_NO)
-
-                # calculate input pointer to [cin*kh*kw, *] out_grad pointer to [*, out_c], N*hout*wout as reduce dim
-                curr_out_grad_pointer = (
-                    out_grad_pointer
-                    + (
-                        output_n_offset * output_n_stride
-                        + h * output_height_stride
-                        + w * output_width_stride
-                    )[:, None]
-                )
-                out_grad_mask = (output_n_offset < in_n)[:, None] & (
-                    output_c_offset < out_c
-                )[None, :]
-
-                curr_out_grad = tl.load(curr_out_grad_pointer, mask=out_grad_mask)
-
-                input_height_offset = (
-                    weight_height_point_value * dilation_height
-                    - padding_height
-                    + stride_height * h
-                )
-
-                input_width_offset = (
-                    weight_width_point_value * dilation_width
-                    - padding_width
-                    + stride_width * w
-                )
-
-                curr_input_pointer = (
-                    input_pointer
-                    + (input_n_stride * output_n_offset)[None, :]
-                    + (input_height_stride * input_height_offset)[:, None]
-                    + (input_width_stride * input_width_offset)[:, None]
-                )
-                input_mask = (
-                    (output_n_offset < in_n)[None, :]
-                    & (ci_point_value < input_c)[:, None]
-                    & (0 <= input_height_offset)[:, None]
-                    & (input_height_offset < input_height)[:, None]
-                    & (0 <= input_width_offset)[:, None]
-                    & (input_width_offset < input_width)[:, None]
-                )
-
-                curr_input = tl.load(curr_input_pointer, mask=input_mask)
-                accum += tl.dot(curr_input, curr_out_grad, allow_tf32=False)
-
-    weight_mask = (
-        (ci_point_value < input_c)[:, None]
-        & (output_c_offset < out_c)[None, :]
-        & (weight_height_point_value < weight_height)[:, None]
-        & (weight_width_point_value < weight_width)[:, None]
-    )
-    tl.store(weight_pointer, accum, weight_mask)
-
-
-class Conv2d(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, input, weight, bias, stride, padding, dilation, groups):
-        logger.debug("GEMS CONV2D")
-        assert weight.ndim == 4, f"Weights must be 4D, received shape {weight.shape}"
-        assert (
-            bias is None or bias.ndim == 1
-        ), f"Bias must be 1D, received shape {bias.shape}"
-
-        assert (
-            input.shape[1] == groups * weight.shape[1]
-        ), f"Incompatible input ({input.shape}) and weights ({weight.shape}) shape with {groups} groups"
-        assert (
-            bias is None or weight.shape[0] == bias.shape[0]
-        ), f"Incompatible weights ({weight.shape}) and bias ({bias.shape}) shape"
-
-        if isinstance(stride, (list, tuple)):
-            stride_height, stride_width = stride
-        else:
-            stride_height = stride_width = stride
-
-        if isinstance(padding, (list, tuple)):
-            padding_height, padding_width = padding
-        else:
-            padding_height = padding_width = padding
-
-        if isinstance(dilation, (list, tuple)):
-            dilation_height, dilation_width = dilation
-        else:
-            dilation_height = dilation_width = dilation
-
-        in_n, _, input_height, input_width = input.shape
-        out_c, weight_c, weight_height, weight_width = weight.shape
-
-        # weight_c may be below the K >= 16 that tl.dot requires, but the kernel's
-        # K dimension is BLOCK_CI, not weight_c, and every conv2d_forward config in
-        # tune_configs.yaml has BLOCK_CI >= 16. Channels below 16 are handled by the
-        # input_mask / weight_mask instead. This holds only as long as nothing
-        # shrinks BLOCK_CI behind our back, which is what _disable_aabs guards.
-
-        out_height = conv2d_output_size(
-            input_height, weight_height, stride_height, padding_height, dilation_height
-        )
-        out_width = conv2d_output_size(
-            input_width, weight_width, stride_width, padding_width, dilation_width
-        )
-
-        output_dtype = input.dtype
-        output = torch.empty(
-            (in_n, out_c, out_height, out_width),
-            device=input.device,
-            dtype=output_dtype,
-        )
-
-        # BLOCK_NI_HO_WO along the in_n, out_height, and out_width dimensions,
-        # BLOCK_CO along the out_c,
-        # one group per cat
-        grid = lambda META: (
-            triton.cdiv(in_n * out_height * out_width, META["BLOCK_NI_HO_WO"]),
-            triton.cdiv(int(out_c // groups), META["BLOCK_CO"]),
-            groups,
-        )
-
-        # The original input is what backward needs (wgrad reads it with its own
-        # strides and the unpadded spatial size), so keep it apart from the
-        # tensor handed to the forward kernel.
-        orig_input = input
-        k_input = input
-        k_in_h, k_in_w = input_height, input_width
-        k_pad_h, k_pad_w = padding_height, padding_width
-        if _want_channels_last(input, weight_height, weight_width):
-            if padding_height or padding_width:
-                # Fold the zero padding into the layout conversion. The conv
-                # kernel then sees a padding-free problem on the padded input
-                # (same output size) and skips every spatial bounds check.
-                k_input = to_channels_last_padded(input, padding_height, padding_width)
-                k_in_h, k_in_w = k_input.shape[2], k_input.shape[3]
-                k_pad_h = k_pad_w = 0
-            elif not input.is_contiguous(memory_format=torch.channels_last):
-                k_input = to_channels_last(input)
-            else:
-                k_input = input
-
-        packed, w_strides, co_group, ci_tile, co_tile = _pack_weight_cached(
-            weight, groups
-        )
-        with _disable_aabs():
-            conv2d_forward_kernel[grid](
-                k_input,
-                packed,
-                output,
-                bias,
-                in_n,
-                k_in_h,
-                k_in_w,
-                out_c,
-                out_height,
-                out_width,
-                *k_input.stride(),
-                *w_strides,
-                co_group,
-                *output.stride(),
-                weight_c,
-                weight_height,
-                weight_width,
-                stride_height,
-                stride_width,
-                k_pad_h,
-                k_pad_w,
-                dilation_height,
-                dilation_width,
-                groups=groups,
-                HAS_BIAS=bias is not None,
-                LAYOUT=_LAYOUT_W,
-                PACKED_CI_TILE=ci_tile,
-                PACKED_CO_TILE=co_tile,
-                ACC_DTYPE=_conv2d_acc_dtype(k_input.dtype),
-            )
-
-        ctx.save_for_backward(weight, orig_input, bias)
-
-        ctx.stride = (stride_height, stride_width)
-        ctx.padding = (padding_height, padding_width)
-        ctx.dilation = (dilation_height, dilation_width)
-
-        ctx.weight_info = (
-            int(out_c / groups),
-            weight_c,
-            weight_height,
-            weight_width,
-        )
-        ctx.input_info = (in_n, input_height, input_width)
-        ctx.out_info = (out_height, out_width)
-
-        ctx.device = input.device
-        ctx.groups = groups
-
-        return output
-
-    @staticmethod
-    def backward(ctx, out_grad):
-        logger.debug("GEMS CONV2D VJP")
-        weight, input, bias = ctx.saved_tensors
-        # (out_c equals origin cout divide groups)
-        out_c, weight_c, weight_height, weight_width = ctx.weight_info
-        in_n, input_height, input_width = ctx.input_info
-        out_height, out_width = ctx.out_info
-
-        device = ctx.device
-        groups = ctx.groups
-
-        stride_height, stride_width = ctx.stride
-        dilation_height, dilation_width = ctx.dilation
-        padding_height, padding_width = ctx.padding
-
-        revert_padding_height = dilation_height * (weight_height - 1) - padding_height
-        revert_padding_width = dilation_width * (weight_width - 1) - padding_width
-        revert_weight = weight.flip(2, 3).contiguous()
-
-        if groups != 1:
-            revert_weight = revert_weight.reshape(
-                groups, out_c, weight_c, weight_height, weight_width
-            )
-            revert_weight = revert_weight.transpose(1, 2)
-            revert_weight = revert_weight.reshape(
-                groups * weight_c, out_c, weight_height, weight_width
-            ).contiguous()
-        else:
-            revert_weight = revert_weight.transpose(0, 1).contiguous()
-
-        new_out_height = out_grad.shape[2] + (stride_height - 1) * (
-            out_grad.shape[2] - 1
-        )
-        new_out_width = out_grad.shape[3] + (stride_width - 1) * (out_grad.shape[3] - 1)
-
-        # Zero-insert out_grad by the forward stride with a single strided copy.
-        if stride_height > 1 or stride_width > 1:
-            new_out = torch.zeros(
-                out_grad.shape[0],
-                out_grad.shape[1],
-                new_out_height,
-                new_out_width,
-                device=device,
-                dtype=out_grad.dtype,
-            )
-            new_out[:, :, ::stride_height, ::stride_width] = out_grad
-        else:
-            new_out = out_grad
-
-        input_back = torch.zeros(
-            in_n,
-            weight_c * groups,
-            input_height,
-            input_width,
-            dtype=torch.float32,
-            device=device,
-        )
-
-        grid = lambda META: (
-            triton.cdiv(
-                out_grad.shape[0] * input_height * input_width, META["BLOCK_NI_HO_WO"]
-            ),
-            triton.cdiv(int(weight_c), META["BLOCK_CO"]),
-            groups,
-        )
-
-        # Backward path: out_c is passed as kernel's weight_c (constexpr K dim), so
-        # this is the same situation the forward path documents above and the padding
-        # is equally unnecessary here. Left in place for now because, unlike forward,
-        # the out_c < 16 backward path has not been measured or verified.
-        _MIN_DOT_K = 16
-        bwd_weight_c = out_c  # This becomes the kernel's weight_c constexpr
-        if bwd_weight_c < _MIN_DOT_K:
-            pad_c = _MIN_DOT_K - bwd_weight_c
-            # Pad revert_weight on dim=1 (the out_c/group dimension)
-            # revert_weight shape: [groups*weight_c, out_c, kH, kW]
-            revert_weight = gems_pad(revert_weight, (0, 0, 0, 0, 0, pad_c))
-            # Pad new_out on channel dim (dim=1).
-            # new_out shape: [N, groups*out_c, H, W]
-            # Each group has out_c channels, need to pad each group to _MIN_DOT_K.
-            if groups == 1:
-                new_out = gems_pad(new_out, (0, 0, 0, 0, 0, pad_c))
-            else:
-                N_bwd, C_bwd, H_bwd, W_bwd = new_out.shape
-                new_out = new_out.reshape(N_bwd, groups, out_c, H_bwd, W_bwd)
-                new_out = gems_pad(new_out, (0, 0, 0, 0, 0, pad_c))
-                new_out = new_out.reshape(N_bwd, groups * (out_c + pad_c), H_bwd, W_bwd)
-            bwd_weight_c = bwd_weight_c + pad_c
-
-        with _disable_aabs():
-            conv2d_forward_kernel[grid](
-                new_out,
-                revert_weight,
-                input_back,
-                None,
-                out_grad.shape[0],
-                new_out_height,
-                new_out_width,
-                groups * weight_c,
-                input_height,
-                input_width,
-                *new_out.stride(),
-                *revert_weight.stride(),
-                # Plain NCHW: the kernel's out_c here is groups * weight_c, so the
-                # per-group step along co is weight_c rows.
-                revert_weight.stride()[0] * weight_c,
-                *input_back.stride(),
-                bwd_weight_c,
-                weight_height,
-                weight_width,
-                1,
-                1,
-                revert_padding_height,
-                revert_padding_width,
-                dilation_height,
-                dilation_width,
-                groups=groups,
-                HAS_BIAS=False,
-                # dgrad hands over plain NCHW operands and must keep the fully
-                # masked path (see SKIP_SPATIAL_MASK in the kernel).
-                LAYOUT=_LAYOUT_NCHW,
-                PACKED_CI_TILE=0,
-                PACKED_CO_TILE=0,
-                ACC_DTYPE=_conv2d_acc_dtype(new_out.dtype),
-            )
-
-        weight_back = torch.zeros(
-            out_c * groups,
-            weight_c,
-            weight_height,
-            weight_width,
-            dtype=weight.dtype,
-            device=device,
-        )
-
-        grid_weight = lambda meta: (
-            triton.cdiv(
-                weight_c * weight_height * weight_width, meta["BLOCK_CI_HK_WK"]
-            ),
-            groups,
-            triton.cdiv(out_c, meta["BLOCK_CO"]),
-        )
-        conv2d_backward_kernel_weight[grid_weight](
-            input,
-            out_grad,
-            weight_back,
-            *input.stride(),
-            *weight.stride(),
-            *out_grad.stride(),
-            input_height,
-            input_width,
-            weight_height,
-            weight_width,
-            weight_c,
-            in_n,
-            stride_height,
-            stride_width,
-            out_height,
-            out_width,
-            out_c,
-            padding_height,
-            padding_width,
-            dilation_height,
-            dilation_width,
-            ACC_DTYPE=_conv2d_acc_dtype(input.dtype),
-        )
-        if bias is not None:
-            bias_grad = out_grad.sum(dim=(0, 2, 3))
-        else:
-            bias_grad = None
-        return (
-            input_back.to(input.dtype),
-            weight_back,
-            bias_grad,
-            None,
-            None,
-            None,
-            None,
-        )
-
-
-# todo test SymInt[2] of stride or padding
-def conv2d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
-    if isinstance(padding, str):
-        if padding == "same":
-            assert stride == 1, (
-                "Doesn't support any stride values other than 1 "
-                f"in padding = 'same' mode, received stride value {stride}"
-            )
-            ih = input.shape[-2]
-            iw = input.shape[-1]
-            kernel_size_h = weight.shape[-2]
-            kernel_size_w = weight.shape[-1]
-            padding_h = int(
-                math.ceil(
-                    (stride * (ih - 1) + 1 + dilation * (kernel_size_h - 1) - ih) / 2
-                )
-            )
-            padding_w = int(
-                math.ceil(
-                    (stride * (iw - 1) + 1 + dilation * (kernel_size_w - 1) - iw) / 2
-                )
-            )
-            oh = int(
-                (ih + 2 * padding_h - dilation * (kernel_size_h - 1) - 1) / stride + 1
-            )
-            ow = int(
-                (iw + 2 * padding_w - dilation * (kernel_size_w - 1) - 1) / stride + 1
-            )
-            # Use per-dimension padding so asymmetric kernels (kh != kw) pad each
-            # spatial axis independently; the trailing slice trims the extra pad
-            # that ceil() introduces on the bottom/right, matching torch's "same".
-            padding = (padding_h, padding_w)
-            return Conv2d.apply(input, weight, bias, stride, padding, dilation, groups)[
-                ..., (oh - ih) :, (ow - iw) :
-            ]
-        elif padding == "valid":
-            return Conv2d.apply(input, weight, bias, stride, 0, dilation, groups)
-        else:
-            raise ValueError(
-                f"Unsupported padding string: {padding}, only 'valid'/'same' are allowed."
-            )
+    M: tl.constexpr = B * OH * OW
+    AREA: tl.constexpr = KH * KW
+    K: tl.constexpr = CI * AREA
+    EVEN_M: tl.constexpr = M % BM == 0
+    EVEN_N: tl.constexpr = CO % BN == 0
+    EVEN_K: tl.constexpr = K % BK == 0
+    m = tl.program_id(0) * BM + tl.arange(0, BM)
+    co = tl.program_id(1) * BN + tl.arange(0, BN)
+    n = m // (OH * OW)
+    oh = (m % (OH * OW)) // OW
+    ow = m % OW
+    h0 = oh * SH - PH
+    w0 = ow * SW - PW
+    # Precompute the spatial part outside the reduction loop.
+    if USE_CL:
+        x_base = ((n * IH + h0) * IW + w0) * CI
     else:
-        return Conv2d.apply(input, weight, bias, stride, padding, dilation, groups)
+        x_base = n * CI * IH * IW + h0 * IW + w0
+    rk = tl.arange(0, BK)
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+
+    for block in range((K + BK - 1) // BK):
+        k = block * BK + rk
+        if K_ORDER == 0:
+            ci = k // AREA
+            tap = k % AREA
+            wp = w_ptr + co[None, :] * K + k[:, None]
+        else:
+            ci = k % CI
+            tap = k // CI
+            wp = packed_w_ptr + k[:, None] * CO + co[None, :]
+        kh = tap // KW
+        kw = tap % KW
+        if USE_CL:
+            x_offset = (kh * IW + kw) * CI + ci
+        else:
+            x_offset = ci * IH * IW + kh * IW + kw
+        xp = x_ptr + x_base[:, None] + x_offset[None, :]
+
+        # Pre-padded CL and valid NCHW require no H/W comparisons.
+        if PH != 0 or PW != 0:
+            ih = h0[:, None] + kh[None, :]
+            iw = w0[:, None] + kw[None, :]
+            x_mask = (ih >= 0) & (ih < IH) & (iw >= 0) & (iw < IW)
+            if not EVEN_M:
+                x_mask = x_mask & (m < M)[:, None]
+            if not EVEN_K:
+                x_mask = x_mask & (k < K)[None, :]
+            a = tl.load(xp, mask=x_mask, other=0.0)
+        elif EVEN_M and EVEN_K:
+            a = tl.load(xp)
+        elif EVEN_M:
+            a = tl.load(xp, mask=(k < K)[None, :], other=0.0)
+        elif EVEN_K:
+            a = tl.load(xp, mask=(m < M)[:, None], other=0.0)
+        else:
+            a = tl.load(xp, mask=(m < M)[:, None] & (k < K)[None, :], other=0.0)
+
+        if EVEN_K and EVEN_N:
+            b = tl.load(wp)
+        elif EVEN_K:
+            b = tl.load(wp, mask=(co < CO)[None, :], other=0.0)
+        elif EVEN_N:
+            b = tl.load(wp, mask=(k < K)[:, None], other=0.0)
+        else:
+            b = tl.load(wp, mask=(k < K)[:, None] & (co < CO)[None, :], other=0.0)
+        # Both a and b remain FP32, even on a tensor-core capable backend.
+        acc = tl.dot(a, b, acc, allow_tf32=False)
+
+    yp = y_ptr + m[:, None] * CO + co[None, :]
+    if EVEN_M and EVEN_N:
+        tl.store(yp, acc)
+    elif EVEN_M:
+        tl.store(yp, acc, mask=(co < CO)[None, :])
+    elif EVEN_N:
+        tl.store(yp, acc, mask=(m < M)[:, None])
+    else:
+        tl.store(yp, acc, mask=(m < M)[:, None] & (co < CO)[None, :])
+
+
+def conv2d_would_use_fp32_v9(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    bias=None,
+    stride=1,
+    padding=0,
+    dilation=1,
+    groups=1,
+) -> bool:
+    """Only the measured seven slow FP32 cases; no change for other calls."""
+    if not _FP32_V9_ENABLED:
+        return False
+    if input.ndim != 4 or weight.ndim != 4:
+        return False
+    if input.dtype != torch.float32 or weight.dtype != torch.float32:
+        return False
+    if weight.device != input.device or groups != 1 or bias is not None:
+        return False
+    if input.layout != torch.strided or weight.layout != torch.strided:
+        return False
+    if not input.is_contiguous() or not weight.is_contiguous():
+        return False
+    if input.is_neg() or weight.is_neg():
+        return False
+    if torch.is_grad_enabled() and (input.requires_grad or weight.requires_grad):
+        return False
+    if _normalize_2d(dilation, "dilation") != (1, 1):
+        return False
+    shsw = _normalize_2d(stride, "stride")
+    phpw = _resolve_fast_padding(input, weight, stride, padding, dilation)
+    if phpw is None:
+        return False
+    xs, ws = tuple(input.shape), tuple(weight.shape)
+    if xs == (104, 16, 32, 32) and ws == (32, 16, 4, 4):
+        return _FP32_V9_4X4 and shsw == (1, 1) and phpw == (0, 0)
+    if xs == (32, 64, 128, 128) and ws == (32, 64, 3, 3):
+        return _FP32_V9_3X3 and shsw == (1, 1) and phpw in ((0, 0), (1, 1), (2, 2))
+    if xs == (64, 32, 210, 210) and ws == (64, 32, 5, 5):
+        return _FP32_V9_5X5 and shsw == (2, 2) and phpw == (1, 1)
+    if xs == (32, 64, 210, 210) and ws == (16, 64, 5, 5):
+        return _FP32_V9_5X5 and (shsw, phpw) in (((2, 2), (1, 1)), ((1, 1), (2, 2)))
+    return False
+
+
+def _fp32_v9_forward(input: torch.Tensor, weight: torch.Tensor, stride, padding):
+    b, ci, ih, iw = input.shape
+    co, _, kh, kw = weight.shape
+    sh, sw = _normalize_2d(stride, "stride")
+    ph, pw = _resolve_fast_padding(input, weight, stride, padding, 1)
+    oh = _conv2d_output_size(ih, kh, sh, ph, 1)
+    ow = _conv2d_output_size(iw, kw, sw, pw, 1)
+    # 4x4 is small enough to avoid copying the input. The large families
+    # use contiguous channels and explicit padding unless testing direct mode.
+    use_cl = kh != 4 and not _FP32_V9_DIRECT
+    x = input
+    if use_cl:
+        x = _nchw_to_padded_channels_last(input, ph, pw)
+        ih, iw = ih + 2 * ph, iw + 2 * pw
+        ph, pw = 0, 0
+    # Avoid reading _version from inference-mode tensors (no version counter).
+    if torch.is_inference(weight):
+        packed = weight.permute(2, 3, 1, 0).contiguous()
+    else:
+        packed = _get_prepacked_weight(weight)
+    output = torch.empty(
+        (b, co, oh, ow),
+        dtype=input.dtype,
+        device=input.device,
+        memory_format=torch.channels_last,
+    )
+    grid = lambda meta: (
+        triton.cdiv(b * oh * ow, meta["BM"]),
+        triton.cdiv(co, meta["BN"]),
+    )
+    conv2d_forward_fp32_v9_kernel[grid](
+        x,
+        weight,
+        packed,
+        output,
+        B=b,
+        CI=ci,
+        CO=co,
+        IH=ih,
+        IW=iw,
+        OH=oh,
+        OW=ow,
+        KH=kh,
+        KW=kw,
+        SH=sh,
+        SW=sw,
+        PH=ph,
+        PW=pw,
+        USE_CL=use_cl,
+    )
+    return output
+
+
+# ---------------------------------------------------------------------------
+# Public backend entry
+# ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# V11: flatten output M for the large 3x3 p2 / valid half-precision family.
+# Keep the V4 implementations as independent fallback paths.
+# ---------------------------------------------------------------------------
+
+_FLATTEN_M_3X3_V11_ENABLED = (
+    os.environ.get("FLAG_GEMS_THEAD_CONV2D_3X3_FLATTEN_M", "1") != "0"
+)
+_FLATTEN_M_3X3_V11_P2 = (
+    os.environ.get("FLAG_GEMS_THEAD_CONV2D_3X3_FLATTEN_M_P2", "1") != "0"
+)
+_FLATTEN_M_3X3_V11_VALID = (
+    os.environ.get("FLAG_GEMS_THEAD_CONV2D_3X3_FLATTEN_M_VALID", "1") != "0"
+)
+
+_FLATTEN_M_3X3_V11_CONFIGS = [
+    triton.Config(
+        {"BM": bm, "FUSED_ACC": fused_acc},
+        num_warps=warps,
+        num_stages=stages,
+    )
+    for bm, warps, stages, fused_acc in (
+        (32, 4, 1, True),
+        (64, 4, 1, True),
+        (64, 4, 2, True),
+        (128, 4, 1, True),
+        (128, 4, 2, True),
+        (128, 8, 1, True),
+        (64, 2, 1, True),
+        # Compare explicit addition against the dot accumulator operand.
+        (64, 4, 2, False),
+        (128, 4, 2, False),
+    )
+]
+
+
+@libentry()
+@triton.autotune(
+    configs=_FLATTEN_M_3X3_V11_CONFIGS,
+    key=["B", "IH", "OH", "HAS_BIAS", "IS_BF16"],
+)
+@triton.jit
+def conv2d_forward_3x3_flatten_m_v11_kernel(
+    x_ptr,
+    packed_w_ptr,
+    y_ptr,
+    bias_ptr,
+    B: tl.constexpr,
+    IH: tl.constexpr,
+    OH: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    IS_BF16: tl.constexpr,
+    BM: tl.constexpr,
+    FUSED_ACC: tl.constexpr,
+):
+    """Padded NHWC input, HWIO weight, NHWC output; CI64/CO32, s1/d1."""
+    # Flatten (batch, output row, output column) into one M dimension.
+    # Tiles may cross a row or batch boundary. Recover each lane's own
+    # coordinates before forming its input pointer.
+    m = tl.program_id(0) * BM + tl.arange(0, BM)
+    n = m // (OH * OH)
+    spatial = m % (OH * OH)
+    oh = spatial // OH
+    ow = spatial % OH
+    ci = tl.arange(0, 64)
+    co = tl.arange(0, 32)
+    x_base = ((n * IH + oh) * IH + ow) * 64
+    x_ptrs = x_ptr + x_base[:, None] + ci[None, :]
+    w_ptrs = packed_w_ptr + ci[:, None] * 32 + co[None, :]
+    acc = tl.zeros((BM, 32), dtype=tl.float32)
+
+    # Nine taps are statically unrolled, preserving the V4 reduction order.
+    # Input is already zero-padded, and CI/CO are exact powers of two.
+    for kh in tl.static_range(0, 3):
+        for kw in tl.static_range(0, 3):
+            if (B * OH * OH) % BM == 0:
+                a = tl.load(x_ptrs + (kh * IH + kw) * 64)
+            else:
+                a = tl.load(
+                    x_ptrs + (kh * IH + kw) * 64,
+                    mask=m[:, None] < B * OH * OH,
+                    other=0.0,
+                )
+            b = tl.load(w_ptrs + (kh * 3 + kw) * 64 * 32)
+            if FUSED_ACC:
+                acc = tl.dot(a, b, acc, allow_tf32=False)
+            else:
+                acc += tl.dot(a, b, allow_tf32=False)
+
+    if HAS_BIAS:
+        bias = tl.load(bias_ptr + co).to(tl.float32)
+        acc += bias[None, :]
+
+    # Physical NHWC output is already contiguous along flattened M.
+    y_ptrs = y_ptr + m[:, None] * 32 + co[None, :]
+    if (B * OH * OH) % BM == 0:
+        tl.store(y_ptrs, acc)
+    else:
+        tl.store(y_ptrs, acc, mask=m[:, None] < B * OH * OH)
+
+
+def _should_use_flatten_m_3x3_v11(input, weight, bias, pad):
+    """Called only after the existing V4 eligibility check succeeds."""
+    if not _FLATTEN_M_3X3_V11_ENABLED:
+        return False
+    if pad == 2:
+        if not _FLATTEN_M_3X3_V11_P2:
+            return False
+    elif pad == 0:
+        if not _FLATTEN_M_3X3_V11_VALID:
+            return False
+    else:
+        return False
+
+    # Restrict the experiment to the measured batch-32 family. Other batch
+    # sizes continue to use the existing V4 kernels.
+    if input.shape[0] != 32 or input.device != weight.device:
+        return False
+    if bias is not None and (
+        bias.device != input.device
+        or bias.ndim != 1
+        or bias.numel() != 32
+        or not bias.is_contiguous()
+    ):
+        return False
+    return True
+
+
+def _flatten_m_3x3_v11_forward(input, weight, bias, pad):
+    batch = input.shape[0]
+    ih = 128 + 2 * pad
+    oh = ih - 2
+    cl_input = _nchw_to_padded_channels_last(input, pad, pad)
+    packed_weight = _get_prepacked_weight(weight)
+    output = torch.empty(
+        (batch, 32, oh, oh),
+        device=input.device,
+        dtype=input.dtype,
+        memory_format=torch.channels_last,
+    )
+    grid = lambda meta: (triton.cdiv(batch * oh * oh, meta["BM"]),)
+    conv2d_forward_3x3_flatten_m_v11_kernel[grid](
+        cl_input,
+        packed_weight,
+        output,
+        bias if bias is not None else output,
+        B=batch,
+        IH=ih,
+        OH=oh,
+        HAS_BIAS=bias is not None,
+        IS_BF16=input.dtype == torch.bfloat16,
+    )
+    return output
+
+
+def conv2d(
+    input,
+    weight,
+    bias=None,
+    stride=1,
+    padding=0,
+    dilation=1,
+    groups=1,
+):
+    """
+    THead conv2d entry.
+
+    Route V18 -- large 5x5 CO64 half precision:
+        -> V16 flattened-M and V10 padded-NHWC input
+        -> pair adjacent spatial taps into K=64 dot products
+        -> 12 paired dots plus one final K=32 dot
+        -> falls back to V16 on compilation/runtime launch errors
+
+    Route V17 -- optional BM-only experiment; disabled by default in V18.
+        -> V16 flattened-M algorithm
+        -> autotune BM=32/64/128 separately for FP16 and BF16
+
+    Route V16 -- large 5x5 CO64 half precision:
+        -> V10 fused NCHW->padded-NHWC conversion
+        -> flattened-M tile, all 64 output channels per program
+        -> 25 statically unrolled packed-HWIO dot products
+
+    Route V14 -- rollback path for the same large 5x5 CO64 shape:
+        -> V10 fused NCHW->padded-NHWC conversion
+        -> 2-D output tile with direct per-tap coalesced loads
+        -> packed HWIO matrix accumulation
+
+    Route V9 -- FP32 only: 4x4 direct and large 3x3/5x5 packed implicit GEMM.
+
+    Route V7 -- direct small 5x5 s2/p1 flattened-K, FP16/BF16.
+
+    Route V6 -- direct 4x4 valid flattened-K, FP16/BF16.
+
+    Route V11 -- batch-32 half precision 3x3 p2 / valid:
+        -> fused CL(+padding) -> flattened M, statically unrolled nine taps
+
+    Route A -- V4/V3 specialized 3x3 family (including V11 fallback):
+        p1 / OW128:
+            -> fused CL+p1 -> M128/K64/N32 fixed nine-tap
+        p2 / OW130:
+            -> fused CL+p2 -> M128 main + logical tail2
+        valid / OW126:
+            -> pure NCHW->CL -> M64 + M64(masked)
+        all use packed HWIO and fixed nine-tap kernels
+
+    Route B -- V2:
+        large dense FP16/BF16 5x5
+        -> fused NCHW->channels-last(+padding)
+        -> packed HWIO implicit GEMM
+        -> no spatial bounds checks
+
+    Route C -- V1:
+        other eligible large FP16/BF16 3x3/5x5
+        -> packed HWIO implicit GEMM
+
+    Route D:
+        everything else
+        -> generic FlagGems conv2d
+    """
+    if conv2d_would_use_fp32_v9(input, weight, bias, stride, padding, dilation, groups):
+        logger.debug("GEMS_THEAD CONV2D V9_FP32_FLATTEN_K")
+        return _fp32_v9_forward(input, weight, stride, padding)
+
+    if conv2d_would_use_4x4_flatten_k(
+        input,
+        weight,
+        bias,
+        stride,
+        padding,
+        dilation,
+        groups,
+    ):
+        logger.debug("GEMS_THEAD CONV2D V6_4X4_FLATTEN_K")
+        return _flatten_k_4x4_forward(input, weight)
+
+    if conv2d_would_use_small_5x5_flatten_k(
+        input,
+        weight,
+        bias,
+        stride,
+        padding,
+        dilation,
+        groups,
+    ):
+        logger.debug("GEMS_THEAD CONV2D V7_SMALL_5X5_FLATTEN_K")
+        return _small_5x5_flatten_k_forward(input, weight)
+
+    if _should_use_special_3x3_p2(
+        input,
+        weight,
+        bias,
+        stride,
+        padding,
+        dilation,
+        groups,
+    ):
+        if _should_use_flatten_m_3x3_v11(input, weight, bias, 2):
+            logger.debug("GEMS_THEAD CONV2D V11_3X3_FLATTEN_M_P2")
+            return _flatten_m_3x3_v11_forward(input, weight, bias, 2)
+        logger.debug("GEMS_THEAD CONV2D V4_3X3_P2_M128_TAIL2")
+        return _special_3x3_p2_forward(
+            input,
+            weight,
+            bias,
+        )
+
+    if _should_use_special_3x3_valid(
+        input,
+        weight,
+        bias,
+        stride,
+        padding,
+        dilation,
+        groups,
+    ):
+        if _should_use_flatten_m_3x3_v11(input, weight, bias, 0):
+            logger.debug("GEMS_THEAD CONV2D V11_3X3_FLATTEN_M_VALID")
+            return _flatten_m_3x3_v11_forward(input, weight, bias, 0)
+        logger.debug("GEMS_THEAD CONV2D V4_3X3_VALID_M64_M64")
+        return _special_3x3_valid_forward(
+            input,
+            weight,
+            bias,
+        )
+
+    if _should_use_special_3x3(
+        input,
+        weight,
+        bias,
+        stride,
+        padding,
+        dilation,
+        groups,
+    ):
+        logger.debug("GEMS_THEAD CONV2D V3_3X3_M128_K64_N32")
+        return _special_3x3_forward(
+            input,
+            weight,
+            bias,
+        )
+
+    if _should_use_large_5x5_co64_v18(
+        input, weight, bias, stride, padding, dilation, groups
+    ):
+        logger.debug("GEMS_THEAD CONV2D V18_LARGE_5X5_CO64_PAIRED_K")
+        return _large_5x5_co64_v18_forward(input, weight)
+
+    if _should_use_large_5x5_co64_v17(
+        input, weight, bias, stride, padding, dilation, groups
+    ):
+        logger.debug("GEMS_THEAD CONV2D V17_LARGE_5X5_CO64_FLATTEN_M_BM_TUNING")
+        return _large_5x5_co64_v17_forward(input, weight)
+
+    if _should_use_large_5x5_co64_v16(
+        input, weight, bias, stride, padding, dilation, groups
+    ):
+        logger.debug("GEMS_THEAD CONV2D V16_LARGE_5X5_CO64_FLATTEN_M")
+        return _large_5x5_co64_v16_forward(input, weight)
+
+    if _should_use_large_5x5_co64_v14(
+        input, weight, bias, stride, padding, dilation, groups
+    ):
+        logger.debug("GEMS_THEAD CONV2D V14_LARGE_5X5_CO64_2D_TILED")
+        return _large_5x5_co64_v14_forward(input, weight)
+
+    if _should_use_packed_weight(
+        input,
+        weight,
+        bias,
+        stride,
+        padding,
+        dilation,
+        groups,
+    ):
+        resolved_padding = _resolve_fast_padding(
+            input,
+            weight,
+            stride,
+            padding,
+            dilation,
+        )
+        pad_h, pad_w = resolved_padding
+
+        stride_h, stride_w = _normalize_2d(stride, "stride")
+        dilation_h, dilation_w = _normalize_2d(dilation, "dilation")
+        batch, channels_per_group, in_h, in_w = input.shape
+        _, _, kernel_h, kernel_w = weight.shape
+
+        out_h = _conv2d_output_size(
+            in_h,
+            kernel_h,
+            stride_h,
+            pad_h,
+            dilation_h,
+        )
+        out_w = _conv2d_output_size(
+            in_w,
+            kernel_w,
+            stride_w,
+            pad_w,
+            dilation_w,
+        )
+
+        use_cl = _should_convert_input_to_channels_last(
+            input,
+            batch,
+            out_h,
+            out_w,
+            channels_per_group,
+            kernel_h,
+            kernel_w,
+            groups,
+        )
+
+        if use_cl:
+            logger.debug("GEMS_THEAD CONV2D V2_FUSED_NCHW_CL_PAD_PACKED")
+        else:
+            logger.debug("GEMS_THEAD CONV2D V1_PACKED_WEIGHT")
+
+        return _packed_conv2d_forward(
+            input,
+            weight,
+            bias,
+            stride,
+            padding,
+            dilation,
+        )
+
+    logger.debug("GEMS_THEAD CONV2D GENERIC_FALLBACK")
+    return _generic_conv2d(
+        input,
+        weight,
+        bias,
+        stride,
+        padding,
+        dilation,
+        groups,
+    )

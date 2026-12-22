@@ -331,7 +331,7 @@ def _soft_margin_loss_none(input, target, out=None):
 
 
 def soft_margin_loss(input: torch.Tensor, target: torch.Tensor, reduction="mean"):
-    logger.debug("GEMS_ENFLAME SOFT_MARGIN_LOSS")
+    logger.debug("GEMS_ENFLAME_GCU400 SOFT_MARGIN_LOSS")
     input, target = _check_tensors(input, target)
     red = _normalize_reduction(reduction)
     if red == 0:
@@ -345,7 +345,7 @@ def soft_margin_loss_out(
     reduction="mean",
     out: torch.Tensor = None,
 ):
-    logger.debug("GEMS_ENFLAME SOFT_MARGIN_LOSS_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SOFT_MARGIN_LOSS_OUT")
     input, target = _check_tensors(input, target)
     red = _normalize_reduction(reduction)
     if red == 0:

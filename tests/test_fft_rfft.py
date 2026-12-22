@@ -42,6 +42,9 @@ CASES = [
     ((1, 16), None, -1, "ortho", torch.float64),
     ((2, 8, 8), 8, 1, None, torch.float64),
 ]
+if flag_gems.vendor_name == "iluvatar":
+    # ixFFT (corex) rejects Half transforms.
+    CASES = [case for case in CASES if case[4] != torch.float16]
 
 
 @pytest.mark.fft_rfft

@@ -47,9 +47,10 @@ SCALES = [0.1, 0.01, 1.0]
 ZERO_POINTS = [0, 10, 64]
 
 
-def _make_input(shape, device="cuda"):
+def _make_input(shape, device=None):
     # Spread values across a wide range so that clamping to the integer range
     # is exercised alongside ordinary in-range values.
+    device = flag_gems.device if device is None else device
     return torch.randn(shape, dtype=torch.float32, device=device) * 3.0
 
 
@@ -159,7 +160,7 @@ def test_quantize_per_tensor_half_way_values(in_dtype):
     """
     scale = 0.14897697696685788
     ks = torch.arange(-400, 400, dtype=torch.float64) + 0.5
-    res_inp = (ks * scale).to(torch.float32).cuda()
+    res_inp = (ks * scale).to(torch.float32).to(flag_gems.device)
 
     ref_out = torch.quantize_per_tensor(res_inp, scale, 5, in_dtype)
     res_out = flag_gems.quantize_per_tensor(res_inp, scale, 5, in_dtype)
@@ -192,14 +193,14 @@ def test_quantize_per_tensor_non_contiguous(in_dtype, layout):
 )
 def test_quantize_per_tensor_rejects_non_float32(bad_dtype):
     # ATen raises "Quantize only works on Float Tensor" rather than upcasting.
-    inp = torch.randn(32, dtype=bad_dtype, device="cuda")
+    inp = torch.randn(32, dtype=bad_dtype, device=flag_gems.device)
     with pytest.raises(RuntimeError, match="torch.float32"):
         flag_gems.quantize_per_tensor(inp, 0.1, 0, torch.quint8)
 
 
 @pytest.mark.quantize_per_tensor
 def test_quantize_per_tensor_empty():
-    inp = torch.empty(0, dtype=torch.float32, device="cuda")
+    inp = torch.empty(0, dtype=torch.float32, device=flag_gems.device)
     ref_out = torch.quantize_per_tensor(utils.to_reference(inp), 0.1, 0, torch.quint8)
     res_out = flag_gems.quantize_per_tensor(inp, 0.1, 0, torch.quint8)
     assert res_out.numel() == 0
@@ -213,7 +214,7 @@ def test_quantize_per_tensor_out_dtype_mismatch():
     # Requesting quint8 while handing in a qint8 buffer: ATen validates the out
     # dtype against the *requested* quantized dtype and rejects the mismatch.
     out = torch._empty_affine_quantized(
-        (8, 8), scale=0.1, zero_point=0, dtype=torch.qint8, device="cuda"
+        (8, 8), scale=0.1, zero_point=0, dtype=torch.qint8, device=flag_gems.device
     )
     with pytest.raises(RuntimeError, match="dtype"):
         flag_gems.quantize_per_tensor_out(inp, 0.1, 0, torch.quint8, out=out)
@@ -223,7 +224,7 @@ def test_quantize_per_tensor_out_dtype_mismatch():
 def test_quantize_per_tensor_out_shape_mismatch():
     inp = _make_input((8, 8))
     out = torch._empty_affine_quantized(
-        (2, 2), scale=0.1, zero_point=0, dtype=torch.quint8, device="cuda"
+        (2, 2), scale=0.1, zero_point=0, dtype=torch.quint8, device=flag_gems.device
     )
     # A shape mismatch is a resize in ATen, but ``aten::resize_`` has no
     # QuantizedCUDA kernel, so the native op fails here too.
@@ -332,7 +333,7 @@ def test_quantize_per_tensor_zero_point_range(dtype, zp, word):
     'quantize_tensor_per_tensor_affine zero_point <zp> is above/below upper/
     lower bound.'; it does not silently clamp it into the valid bin.
     """
-    inp = _cuda_input((2, 3, 4, 4))
+    inp = _device_input((2, 3, 4, 4))
 
     ref_err = None
     try:
@@ -368,27 +369,31 @@ def test_quantize_per_tensor_contiguous_unchanged(shape):
     utils.gems_assert_equal(res_int_repr, utils.to_reference(ref_int_repr))
 
 
-def _cuda_input(shape, dtype=torch.float32):
-    """Deterministic CUDA input, independent of the global RNG.
+def _device_input(shape, dtype=torch.float32):
+    """Deterministic device input, independent of the global RNG.
 
-    A local generator with a fixed seed keeps the tests reproducible regardless
-    of execution order (``torch.manual_seed`` would still leave an implicit
-    dependence on how many draws happened earlier), and no value derived from
-    ``hash()`` is used, since Python randomises that per process.
+    A local CPU generator with a fixed seed keeps the tests reproducible
+    regardless of execution order (``torch.manual_seed`` would still leave an
+    implicit dependence on how many draws happened earlier), and no value
+    derived from ``hash()`` is used, since Python randomises that per process.
+    The tensor is built on CPU and moved to the active device so the helper
+    works on backends without a device-side generator.
     """
-    gen = torch.Generator(device="cuda").manual_seed(20250918)
-    return torch.randn(shape, dtype=dtype, device="cuda", generator=gen) * 3.0
+    gen = torch.Generator(device="cpu").manual_seed(20250918)
+    return (torch.randn(shape, dtype=dtype, generator=gen) * 3.0).to(flag_gems.device)
 
 
-def _qbuf(shape, scale=0.5, zero_point=100, dtype=torch.quint8, **kwargs):
+def _qbuf(shape, scale=0.5, zero_point=100, dtype=torch.quint8, device=None, **kwargs):
+    device = flag_gems.device if device is None else device
     return torch._empty_affine_quantized(
-        shape, scale=scale, zero_point=zero_point, dtype=dtype, device="cuda", **kwargs
+        shape, scale=scale, zero_point=zero_point, dtype=dtype, device=device, **kwargs
     )
 
 
-def _sentinel_buffer(shape, dtype=torch.quint8, value=100, ref=(0.5, 100)):
+def _sentinel_buffer(shape, dtype=torch.quint8, value=100, ref=(0.5, 100), device=None):
     """A quantized buffer filled with a known integer, for neighbour checks."""
-    buf = _qbuf(shape, scale=ref[0], zero_point=ref[1], dtype=dtype)
+    device = flag_gems.device if device is None else device
+    buf = _qbuf(shape, scale=ref[0], zero_point=ref[1], dtype=dtype, device=device)
     storage_dtype = {
         torch.quint8: torch.uint8,
         torch.qint8: torch.int8,
@@ -396,7 +401,7 @@ def _sentinel_buffer(shape, dtype=torch.quint8, value=100, ref=(0.5, 100)):
     }[dtype]
     buf.copy_(
         torch._make_per_tensor_quantized_tensor(
-            torch.full(shape, value, dtype=storage_dtype, device="cuda"),
+            torch.full(shape, value, dtype=storage_dtype, device=device),
             scale=ref[0],
             zero_point=ref[1],
         )
@@ -428,32 +433,39 @@ def test_quantize_per_tensor_out_matches_native_layout(in_dtype, layout):
     placed: same integers, same resulting strides, and the surrounding elements
     of the buffer left alone. The native op is the reference for all three.
     """
-    inp = _cuda_input((64, 64))
+    inp = _device_input((64, 64))
     ref_scale, ref_zp = 0.5, 100
 
-    def make_out():
+    def make_out(device):
         if layout == "contiguous":
-            return _qbuf((64, 64), ref_scale, ref_zp, in_dtype)
+            return _qbuf((64, 64), ref_scale, ref_zp, in_dtype, device=device)
         if layout == "strided":
-            return _sentinel_buffer((64, 128), in_dtype, ref=(ref_scale, ref_zp))[
-                :, ::2
-            ]
+            return _sentinel_buffer(
+                (64, 128), in_dtype, ref=(ref_scale, ref_zp), device=device
+            )[:, ::2]
         if layout == "transposed":
-            return _qbuf((64, 64), ref_scale, ref_zp, in_dtype).t()
+            return _qbuf((64, 64), ref_scale, ref_zp, in_dtype, device=device).t()
         if layout == "offset":
-            return _sentinel_buffer((2, 64, 64), in_dtype, ref=(ref_scale, ref_zp))[1]
+            return _sentinel_buffer(
+                (2, 64, 64), in_dtype, ref=(ref_scale, ref_zp), device=device
+            )[1]
         if layout == "narrowed":
-            return _sentinel_buffer((64, 128), in_dtype, ref=(ref_scale, ref_zp))[
-                :, 32:96
-            ]
+            return _sentinel_buffer(
+                (64, 128), in_dtype, ref=(ref_scale, ref_zp), device=device
+            )[:, 32:96]
         return _qbuf(
-            (2, 3, 4, 5), ref_scale, ref_zp, in_dtype, memory_format=torch.channels_last
+            (2, 3, 4, 5),
+            ref_scale,
+            ref_zp,
+            in_dtype,
+            device=device,
+            memory_format=torch.channels_last,
         )
 
-    ref_out = make_out()
-    res_out = make_out()
+    ref_out = make_out(utils.to_reference(inp).device)
+    res_out = make_out(flag_gems.device)
     if layout == "channels_last":
-        a4 = _cuda_input((2, 3, 4, 5))
+        a4 = _device_input((2, 3, 4, 5))
         ref_r = _native_out(a4, 0.1, 7, in_dtype, ref_out)
         if ref_r is None:
             pytest.skip("native op does not support this case in this build")
@@ -479,7 +491,7 @@ def test_quantize_per_tensor_out_preserves_offset_and_strides():
     are not part of ``out`` keep their sentinel, and the *base* tensor's
     quantizer stays as it was (only the view's quantizer may move).
     """
-    inp = _cuda_input((64, 64))
+    inp = _device_input((64, 64))
 
     # Strided view: every other column of a wider buffer.
     buf = _sentinel_buffer((64, 128))
@@ -514,11 +526,11 @@ def test_quantize_per_tensor_out_mismatched_qparams(in_dtype):
     zero_point) without the extra native O(n) pass over the values.
     """
     zero_point = 0 if in_dtype is not torch.quint8 else 10
-    inp = _cuda_input((16, 32))
+    inp = _device_input((16, 32))
     ref = torch.quantize_per_tensor(utils.to_reference(inp), 0.25, zero_point, in_dtype)
 
     out = _qbuf((16, 32), 9.0, 1, in_dtype)
-    ref_out = _qbuf((16, 32), 9.0, 1, in_dtype)
+    ref_out = _qbuf((16, 32), 9.0, 1, in_dtype, device=utils.to_reference(inp).device)
     ref_r = _native_out(inp, 0.25, zero_point, in_dtype, ref_out)
     if ref_r is None:
         pytest.skip("native op does not support this case in this build")
@@ -542,11 +554,11 @@ def test_quantize_per_tensor_out_rejects_per_channel_out():
     over a per-channel tensor, so the rejection that native ``copy_`` supplied
     is raised directly.
     """
-    inp = _cuda_input((8, 8))
+    inp = _device_input((8, 8))
     per_channel = torch.quantize_per_channel(
-        torch.randn(8, 8, device="cuda"),
-        torch.rand(8, device="cuda") + 0.1,
-        torch.zeros(8, dtype=torch.long, device="cuda"),
+        torch.randn(8, 8, device=flag_gems.device),
+        torch.rand(8, device=flag_gems.device) + 0.1,
+        torch.zeros(8, dtype=torch.long, device=flag_gems.device),
         0,
         torch.quint8,
     )
@@ -561,14 +573,14 @@ def test_quantize_per_tensor_out_aliasing_input():
     ``out`` is a quantized alias of the input's storage, so the kernel cannot
     read and write it at once; the integers are moved device-side afterwards.
     """
-    inp = _cuda_input((64,))
-    ref_out = _qbuf((64,))
+    inp = _device_input((64,))
+    ref_out = _qbuf((64,), device=utils.to_reference(inp).device)
     ref_r = _native_out(inp, 0.1, 7, torch.quint8, ref_out)
     if ref_r is None:
         pytest.skip("native op does not support this case in this build")
 
     res_out = torch._empty_affine_quantized(
-        0, scale=0.5, zero_point=100, dtype=torch.quint8, device="cuda"
+        0, scale=0.5, zero_point=100, dtype=torch.quint8, device=flag_gems.device
     )
     res_out.set_(inp.untyped_storage(), 0, (64,), (1,))
     res_r = flag_gems.quantize_per_tensor_out(inp, 0.1, 7, torch.quint8, out=res_out)
@@ -611,7 +623,7 @@ def test_quantize_per_tensor_out_uses_triton_not_native_copy(monkeypatch):
             dispatched.append(str(func))
             return func(*args, **(kwargs or {}))
 
-    inp = _cuda_input((32, 32))
+    inp = _device_input((32, 32))
     out = _qbuf((32, 32), 9.0, 1)
     with _Recorder():
         flag_gems.quantize_per_tensor_out(inp, 0.1, 7, torch.quint8, out=out)
@@ -639,7 +651,7 @@ def test_quantize_per_tensor_out_rejects_internally_overlapping_out():
     whichever element was written last; the native op rejects it in the copy it
     would otherwise perform.
     """
-    inp = _cuda_input((4, 8))
+    inp = _device_input((4, 8))
     out = _qbuf((4, 8))[0:1].expand(4, 8)
     with pytest.raises(RuntimeError, match="more than one element"):
         flag_gems.quantize_per_tensor_out(inp, 0.1, 7, torch.quint8, out=out)

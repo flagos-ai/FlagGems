@@ -919,7 +919,7 @@ class TestRegistrarLiveOverrideResolution:
                 dispatch_key="CUDA", vendor="test", vendor_name="test"
             ),
             "common": types.SimpleNamespace(
-                vendors=types.SimpleNamespace(CAMBRICON="cambricon")
+                vendors=types.SimpleNamespace(ASCEND="ascend", CAMBRICON="cambricon")
             ),
             "backend": types.SimpleNamespace(get_unused_ops=lambda vendor: []),
         }
@@ -940,6 +940,89 @@ class TestRegistrarLiveOverrideResolution:
             assert gems.softmax is candidate
             scope["GeneralOpRegistrar"](config, lib=library)
             assert registered["_softmax"] is candidate
+
+    def test_ascend_registration_allows_privateuse1_override(self):
+        tree = ast.parse((ROOT / "src/flag_gems/runtime/op_registrar.py").read_text())
+        cls = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.ClassDef) and node.name == "GeneralOpRegistrar"
+        )
+        scope = {
+            "DeviceDetector": object,
+            "common": types.SimpleNamespace(
+                vendors=types.SimpleNamespace(ASCEND="ascend", CAMBRICON="cambricon")
+            ),
+            "backend": types.SimpleNamespace(get_unused_ops=lambda vendor: []),
+        }
+        exec(
+            compile(
+                ast.Module(body=[cls], type_ignores=[]), "<registrar class>", "exec"
+            ),
+            scope,
+        )
+
+        calls = []
+
+        def impl(*args, **kwargs):
+            calls.append((args, kwargs))
+
+        registrar = scope["GeneralOpRegistrar"].__new__(scope["GeneralOpRegistrar"])
+        registrar.device = types.SimpleNamespace(vendor="ascend")
+        registrar.lib = types.SimpleNamespace(impl=impl)
+        registrar.reg_key = "PrivateUse1"
+        registrar.all_ops = []
+        registrar.all_keys = []
+
+        def bitwise_and_scalar(self, other):
+            return self
+
+        registrar.register_impl("__and__.Scalar", bitwise_and_scalar)
+
+        assert calls == [
+            (
+                ("__and__.Scalar", bitwise_and_scalar, "PrivateUse1"),
+                {"allow_override": True},
+            )
+        ]
+
+    def test_exclude_matches_dispatch_name_after_backend_rename(self):
+        tree = ast.parse((ROOT / "src/flag_gems/runtime/op_registrar.py").read_text())
+        cls = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.ClassDef) and node.name == "GeneralOpRegistrar"
+        )
+        scope = {
+            "DeviceDetector": lambda: types.SimpleNamespace(
+                dispatch_key="PrivateUse1", vendor="ascend", vendor_name="ascend"
+            ),
+            "common": types.SimpleNamespace(
+                vendors=types.SimpleNamespace(ASCEND="ascend", CAMBRICON="cambricon")
+            ),
+            "backend": types.SimpleNamespace(get_unused_ops=lambda vendor: []),
+        }
+        exec(
+            compile(
+                ast.Module(body=[cls], type_ignores=[]), "<registrar class>", "exec"
+            ),
+            scope,
+        )
+
+        def _index_copy__generic(inp, dim, index, src):
+            return inp
+
+        registrations = []
+        library = types.SimpleNamespace(
+            impl=lambda *args, **kwargs: registrations.append((args, kwargs))
+        )
+        scope["GeneralOpRegistrar"](
+            (("index_copy_", _index_copy__generic),),
+            user_exclude_ops=["index_copy_"],
+            lib=library,
+        )
+
+        assert registrations == []
 
     @pytest.mark.parametrize("operator", ["softmax", "sparse_csr_tensor", "softamx"])
     def test_unused_candidate_makes_pytest_fail(self, tmp_path, operator):

@@ -602,7 +602,7 @@ def gru(
     bidirectional=False,
     batch_first=False,
 ):
-    logger.debug("GEMS GRU (kunlunxin vendor)")
+    logger.debug("GEMS_KUNLUNXIN GRU (kunlunxin vendor)")
     _validate_args(input, hx, params, has_biases, num_layers, dropout, bidirectional)
 
     if batch_first:

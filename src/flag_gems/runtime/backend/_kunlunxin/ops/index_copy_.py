@@ -1,3 +1,5 @@
+import logging
+
 import torch
 import triton
 import triton.language as tl
@@ -6,6 +8,8 @@ from flag_gems.utils import libentry
 
 from ..utils.tle_copy import tle_copy
 from .copy import copy_ as _copy_into
+
+logger = logging.getLogger(__name__)
 
 _TRANS_MIN_ELEMENTS = 1 << 16  # fewer elements cannot pay for 3 extra launches
 _TRANS_MAX_INNER = 16  # above this the flat scatter already has wide runs
@@ -333,6 +337,7 @@ def _index_copy_impl(inp, dim, index, src):
 
 
 def index_copy_(inp, dim, index, src):
+    logger.debug("GEMS_KUNLUNXIN INDEX_COPY_")
     _validate(inp, dim, index, src)
     return _index_copy_impl(inp, dim, index, src)
 

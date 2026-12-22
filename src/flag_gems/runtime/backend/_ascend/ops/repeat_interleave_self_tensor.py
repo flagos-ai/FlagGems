@@ -49,11 +49,15 @@ pointer *tensor* + constexpr extent is accepted and bit-exact; a GM->UB
 payload (fp16/bf16/fp32 only) — hence the dtype gate on Path B.
 """
 
+import logging
+
 import torch
 import torch_npu  # noqa: F401  (must precede triton in this environment)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------- helpers
 
@@ -231,6 +235,7 @@ def _rep_gather_kernel(
 
 
 def repeat_interleave_self_tensor(inp, repeats, dim=None, *, output_size=None):
+    logger.debug("GEMS_ASCEND REPEAT_INTERLEAVE_SELF_TENSOR")
     ndim = inp.dim()
     if dim is None:
         src = inp.view(-1) if inp.is_contiguous() else inp.reshape(-1)

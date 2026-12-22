@@ -265,7 +265,7 @@ def try_addcmul_backward_flat(grad_output, tensor1, tensor2, value):
 
 def addcmul_backward(grad_output, tensor1, tensor2, value=1.0):
     """Return all three addcmul gradients from one fused Triton launch."""
-    logger.debug("GEMS_ENFLAME ADDCMUL_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 ADDCMUL_BACKWARD")
     flat = try_addcmul_backward_flat(grad_output, tensor1, tensor2, value)
     if flat is not None:
         return flat
