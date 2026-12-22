@@ -62,6 +62,17 @@ def _skip_unsupported_reshaped_workspace():
         )
 
 
+def _skip_unsupported_empty_shape(shape):
+    # Ascend's native aclnnThnnFusedLstmCellBackward rejects empty inputs:
+    # CANN 9.1.1 host CheckShapeValid requires batch > 0 and hidden > 0 and
+    # fails with error 161002 when either dimension is zero.
+    if flag_gems.vendor_name == "ascend" and (shape[0] == 0 or shape[1] == 0):
+        pytest.skip(
+            "reference leg unavailable: Ascend native aclnnThnnFusedLstmCellBackward "
+            "does not support empty shapes (batch == 0 or hidden == 0)"
+        )
+
+
 @pytest.mark.thnn_fused_lstm_cell_backward
 @pytest.mark.parametrize(
     "dtype",
@@ -315,6 +326,7 @@ def test_thnn_fused_lstm_cell_backward_large_bias_shape(dtype, shape):
 @pytest.mark.thnn_fused_lstm_cell_backward
 @pytest.mark.parametrize("shape", [(0, 8), (2, 0)])
 def test_thnn_fused_lstm_cell_backward_empty(shape):
+    _skip_unsupported_empty_shape(shape)
     args = _make_args(*shape, torch.float32)
     with torch.no_grad():
         reference = utils.ref_thnn_fused_lstm_cell_backward(*args)
