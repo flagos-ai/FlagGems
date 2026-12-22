@@ -159,6 +159,10 @@ def test_tan_backward_strided(dtype):
 
 @pytest.mark.tan
 @pytest.mark.tan_backward
+@pytest.mark.skipif(
+    not utils.fp64_is_supported,
+    reason="Requires native FP64; an FP32 fallback cannot validate FP64 precision",
+)
 def test_tan_float64_precision(monkeypatch):
     # Keep the 1e-12 relative tolerance so a float32 round trip fails this test.
     monkeypatch.setitem(flag_gems.testing.RESOLUTION, torch.float64, 1e-12)
