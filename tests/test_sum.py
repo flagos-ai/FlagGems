@@ -796,6 +796,11 @@ def test_sum_dim_out_preserves_strided_buffer(shape, dim):
 
 
 def _bool_reduction_reference(op, inp, *args, **kwargs):
+    if flag_gems.vendor_name == "kunlunxin" and kwargs.get("dtype") is torch.bool:
+        # Native XPU rejects an explicit bool reduction dtype. Keep the device
+        # result and use the corresponding CPU ATen operation as its reference.
+        expected = op(inp.cpu(), *args, **kwargs)
+        return expected if utils.TO_CPU else expected.to(inp.device)
     try:
         expected = op(inp, *args, **kwargs)
     except RuntimeError as exc:

@@ -24,7 +24,12 @@ from flag_gems.ops.zeros import zero_
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import dim_compress, libentry
 from flag_gems.utils.complex_reduction import complex_reduction
-from flag_gems.utils.reduction_helpers import copy_to, normalize_dims, prepare_out
+from flag_gems.utils.reduction_helpers import (
+    contiguous_cast,
+    copy_to,
+    normalize_dims,
+    prepare_out,
+)
 
 try:
     import triton.experimental.tle.language as tle
@@ -1070,10 +1075,36 @@ def _prep_flat(inp, dtype):
     return inp, out_dtype, acc_dtype
 
 
+def _reduce_bool(inp, dim=None, keepdim=False, *, product=False):
+    # ATen casts inputs before reducing to bool. Sum is OR and product AND,
+    # including signed zeros, NaN and fractions and without integer wraparound.
+    dims = normalize_dims(inp, dim)
+    shape = [
+        (1 if d in dims else size)
+        for d, size in enumerate(inp.shape)
+        if keepdim or d not in dims
+    ]
+    if inp.numel() == 0:
+        return torch.full(shape, product, dtype=torch.bool, device=inp.device)
+    if inp.dtype is not torch.bool:
+        inp = contiguous_cast(inp, torch.bool)
+    if product:
+        from .all import all as reduce_all
+        from .all import all_dims as reduce_dims
+    else:
+        from .any import any as reduce_all
+        from .any import any_dims as reduce_dims
+    if len(dims) == inp.ndim:
+        return reduce_all(inp).reshape(shape)
+    return reduce_dims(inp, dim=dims, keepdim=keepdim)
+
+
 def sum(inp, *, dtype=None):
     logger.debug("GEMS_KUNLUNXIN SUM")
     if inp.is_complex() or (dtype is not None and dtype.is_complex):
         return complex_reduction(inp, None, False, dtype=dtype, operation="sum")
+    if dtype is torch.bool:
+        return _reduce_bool(inp)
     inp, out_dtype, acc_dtype = _prep_flat(inp, dtype)
     out = torch.empty([], dtype=out_dtype, device=inp.device)
     _launch_sum_flat(inp, out, acc_dtype)
@@ -1089,6 +1120,10 @@ def sum_out(inp, *, dtype=None, out):
         )
     if out.dtype != requested_dtype or out.device != inp.device:
         raise RuntimeError("sum out must match the requested dtype and input device")
+    if requested_dtype is torch.bool:
+        result = _reduce_bool(inp)
+        prepare_out(out, result.shape, requested_dtype, inp.device)
+        return copy_to(out, result)
     if inp.numel() == 0:
         prepare_out(out, (), requested_dtype, inp.device)
         return zero_(out)
@@ -1109,6 +1144,8 @@ def sum_dim(inp, dim=None, keepdim=False, *, dtype=None, scale=1.0):
     if inp.is_complex() or (dtype is not None and dtype.is_complex):
         result = complex_reduction(inp, dim, keepdim, dtype=dtype, operation="sum")
         return result if scale == 1.0 else result * scale
+    if dtype is torch.bool and scale == 1.0:
+        return _reduce_bool(inp, dim, keepdim)
     out_dtype = _resolve_out_dtype(inp.dtype, dtype)
 
     if inp.numel() == 0:
@@ -1165,6 +1202,10 @@ def sum_dim_out(inp, dim=None, keepdim=False, *, dtype=None, out):
         )
     if out.dtype != requested_dtype or out.device != inp.device:
         raise RuntimeError("sum out must match the requested dtype and input device")
+    if requested_dtype is torch.bool:
+        result = _reduce_bool(inp, dim, keepdim)
+        prepare_out(out, result.shape, requested_dtype, inp.device)
+        return copy_to(out, result)
 
     dims = normalize_dims(inp, dim)
     kernel_shape = [1 if d in dims else size for d, size in enumerate(inp.shape)]
