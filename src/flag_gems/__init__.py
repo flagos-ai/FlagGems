@@ -2869,7 +2869,11 @@ _FULL_CONFIG = (
         "scatter.src",
         scatter,
         None,
-        (AUTOGRAD_BACKEND_DISPATCH_KEY,) if scatter is _ops.scatter else (),
+        (
+            (AUTOGRAD_BACKEND_DISPATCH_KEY,)
+            if scatter is _ops.scatter or vendor_name == "ascend"
+            else ()
+        ),
     ),
     ("scatter_.reduce", scatter_),
     ("scatter_.src", scatter_),

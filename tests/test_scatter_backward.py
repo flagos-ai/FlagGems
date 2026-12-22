@@ -374,7 +374,9 @@ def test_scalar_scatter_vjp(op, dtype, dim, registered, ranks, pair):
             utils.gems_assert_close(actual, utils.to_reference(expected), actual.dtype)
             with (
                 NoNativeCompute()
-                if not registered or flag_gems.scatter is flag_gems.ops.scatter
+                if not registered
+                or flag_gems.scatter is flag_gems.ops.scatter
+                or flag_gems.vendor_name == "ascend"
                 else nullcontext()
             ):
                 got = torch.autograd.grad(actual, [x, src], grad)
