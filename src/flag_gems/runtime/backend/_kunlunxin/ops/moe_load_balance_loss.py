@@ -34,10 +34,9 @@ Measured XPU3 constraints (see harness/solution/... for the probe logs):
   historically suspect; a value check on every benchmark/negative probe shows
   the fused small/medium path is correct as long as the *raw* selection (not
   the attention-masked stored value) feeds the next exclusion rewrite;
-* ``tl.min(..., return_indices=True, return_indices_tie_break_left=False)``
-  lowers cleanly and is ~20-25% faster than two int32 min reductions on wide
-  rows (fp32/narrow fp16 keys); packed fp16/bf16 keys use a single signed
-  int32 min whose low 15 bits hold the index (lowest-index tie order);
+* ``tl.min(..., return_indices=True, return_indices_tie_break_left=True)``
+  lowers cleanly and keeps the same lowest-index tie order as the packed
+  keys and the generic ``tl.argmax`` path;
 * exact power-of-two expert widths ``max(8, next_pow2(E))`` are numerically
   sound here (E=8/16/64/128) and avoid padded lanes; non-power-of-two counts
   still pad to next_pow2 and mask;
@@ -66,9 +65,10 @@ Pipeline (no host-side compute, no atomics, no 2-D stores):
    ``_rank_fused_i64``), eliminating the per-rank/mark launches.  Large tiles
    run ``_rank_kernel_packed`` / ``_rank_kernel`` once per rank with
    ``_mark_kernel16`` / ``_mark_kernel`` marking the selected lane in between.
-   int32 keys use ``return_indices`` with fast tie-break; packed keys use one
-   signed int32 ``tl.min``.  Constexpr full-row/unpadded fast paths skip
-   per-lane clamps and pad predicates on hot benchmark shapes.
+   int32 keys use ``return_indices`` with the lowest-index tie-break; packed
+   keys use one signed int32 ``tl.min`` (index in the low 15 bits).  Constexpr
+   full-row/unpadded fast paths skip per-lane clamps and pad predicates on hot
+   benchmark shapes.
 3. Histogram: for wide shapes (num_experts <= 128, T >= 8192) each token's
    TOP_K distinct selections are packed into a per-token bitset
    (``_sel_to_bits_kernel``) and ``_bit_hist_kernel`` counts one bit per expert
@@ -243,10 +243,9 @@ def _rank_kernel(
 ):
     # Selection on int32 order-preserving keys (fp32 and narrow fp16/bf16
     # expert counts): flip the sign bit so a signed min picks the largest
-    # logit and let the hardware reduction carry the index (the fast
-    # tie-break form measured ~25% faster than two separate int32 mins at
-    # E=128).  Padded expert lanes are neutralized by a compile-time
-    # predicate.
+    # logit and let the hardware reduction carry the index.  Ties resolve to
+    # the lowest index, matching the packed and generic paths.  Padded expert
+    # lanes are neutralized by a compile-time predicate.
     pid = tl.program_id(0)
     e = tl.arange(0, BLOCK_E)
     tok = pid * BLOCK_TOKENS + tl.arange(0, BLOCK_TOKENS)
@@ -270,7 +269,7 @@ def _rank_kernel(
         k,
         axis=1,
         return_indices=True,
-        return_indices_tie_break_left=False,
+        return_indices_tie_break_left=True,
     )
     sel = sel.to(tl.int32)
     if HAS_MASK or not FULL_ROWS:
@@ -496,6 +495,7 @@ def _sel_to_bits_kernel(
     sel_rows,
     TOP_K: tl.constexpr,
     W: tl.constexpr,
+    STRIDE: tl.constexpr,
     BLOCK: tl.constexpr,
     EVEN: tl.constexpr,
     ALL_VALID: tl.constexpr,
@@ -533,21 +533,21 @@ def _sel_to_bits_kernel(
         if W > 3:
             w3 = w3 | tl.where(wi == 3, bit, 0)
     if EVEN:
-        tl.store(words_ptr + 0 * sel_rows + t, w0)
+        tl.store(words_ptr + 0 * STRIDE + t, w0)
         if W > 1:
-            tl.store(words_ptr + 1 * sel_rows + t, w1)
+            tl.store(words_ptr + 1 * STRIDE + t, w1)
         if W > 2:
-            tl.store(words_ptr + 2 * sel_rows + t, w2)
+            tl.store(words_ptr + 2 * STRIDE + t, w2)
         if W > 3:
-            tl.store(words_ptr + 3 * sel_rows + t, w3)
+            tl.store(words_ptr + 3 * STRIDE + t, w3)
     else:
-        tl.store(words_ptr + 0 * sel_rows + t, w0, mask=mask)
+        tl.store(words_ptr + 0 * STRIDE + t, w0, mask=mask)
         if W > 1:
-            tl.store(words_ptr + 1 * sel_rows + t, w1, mask=mask)
+            tl.store(words_ptr + 1 * STRIDE + t, w1, mask=mask)
         if W > 2:
-            tl.store(words_ptr + 2 * sel_rows + t, w2, mask=mask)
+            tl.store(words_ptr + 2 * STRIDE + t, w2, mask=mask)
         if W > 3:
-            tl.store(words_ptr + 3 * sel_rows + t, w3, mask=mask)
+            tl.store(words_ptr + 3 * STRIDE + t, w3, mask=mask)
 
 
 @triton.jit
@@ -557,6 +557,7 @@ def _bit_hist_kernel(
     T_sel,
     CHUNK: tl.constexpr,
     NUM_CHUNKS: tl.constexpr,
+    STRIDE: tl.constexpr,
     NEED_GATE: tl.constexpr,
 ):
     e = tl.program_id(0)
@@ -565,7 +566,7 @@ def _bit_hist_kernel(
     acc = 0
     for chunk in tl.static_range(0, NUM_CHUNKS):
         off = chunk * CHUNK + tl.arange(0, CHUNK)
-        vals = tl.load(words_ptr + w * T_sel + off)
+        vals = tl.load(words_ptr + w * STRIDE + off)
         bits = (vals >> b) & 1
         if NEED_GATE and chunk == NUM_CHUNKS - 1:
             bits = bits & (off < T_sel)
@@ -761,15 +762,22 @@ def moe_load_balance_loss(
         device=logits.device,
     )
     use_bit_hist = num_experts <= 128 and num_tokens >= 8192
-    words = (
-        torch.empty(
-            (triton.cdiv(num_experts, 32) * sel_rows,),
+    if use_bit_hist:
+        bit_w = triton.cdiv(num_experts, 32)
+        bit_block = min(1024, _next_pow2(sel_rows))
+        bit_chunk = min(16384, _next_pow2(sel_rows))
+        bit_chunks = triton.cdiv(sel_rows, bit_chunk)
+        # Each word plane is padded to the full extent the histogram reads it
+        # at (same layout convention as the padded selection buffer below).
+        bit_stride = bit_chunks * bit_chunk
+        words = torch.empty(
+            (bit_w * bit_stride,),
             dtype=torch.int32,
             device=logits.device,
         )
-        if use_bit_hist
-        else None
-    )
+    else:
+        bit_w = bit_block = bit_chunk = bit_chunks = bit_stride = None
+        words = None
     counts = torch.empty(num_experts, dtype=torch.float32, device=logits.device)
     use_repl = rows_max * contrib_block_e >= _REPL_MIN_LANES
     replica = (
@@ -898,8 +906,6 @@ def moe_load_balance_loss(
                             BLOCK_TOKENS=mark_bt,
                         )
         if use_bit_hist:
-            bit_w = triton.cdiv(num_experts, 32)
-            bit_block = min(1024, _next_pow2(sel_rows))
             bit_even = sel_rows % bit_block == 0
             _sel_to_bits_kernel[(triton.cdiv(sel_rows, bit_block),)](
                 sel,
@@ -907,19 +913,19 @@ def moe_load_balance_loss(
                 sel_rows,
                 TOP_K=top_k,
                 W=bit_w,
+                STRIDE=bit_stride,
                 BLOCK=bit_block,
                 EVEN=bit_even,
                 ALL_VALID=(not has_mask) and (sel_rows == num_tokens),
             )
-            bit_chunk = min(16384, _next_pow2(sel_rows))
-            bit_chunks = triton.cdiv(sel_rows, bit_chunk)
             _bit_hist_kernel[(num_experts,)](
                 words,
                 counts,
                 sel_rows,
                 CHUNK=bit_chunk,
                 NUM_CHUNKS=bit_chunks,
-                NEED_GATE=bit_chunks * bit_chunk != sel_rows,
+                STRIDE=bit_stride,
+                NEED_GATE=bit_stride != sel_rows,
             )
         else:
             _hist_kernel[(num_experts,)](
