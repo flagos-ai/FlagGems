@@ -73,6 +73,9 @@ def test_fft_rfft(case):
     else:
         ref = torch.ops.aten.fft_rfft.default(ref_inp, n=n, dim=dim, norm=norm)
         res = flag_gems.fft_rfft(inp, n=n, dim=dim, norm=norm)
+        if flag_gems.vendor_name == "ascend":
+            res = res.cpu()
+            ref = ref.cpu()
         if ref.dtype == torch.complex128:
             res = utils.to_cpu(res, ref)
             torch.testing.assert_close(res, ref, rtol=1e-6, atol=1e-4)
@@ -103,11 +106,19 @@ def _ref_rfft(inp, **kwargs):
     ref_inp = utils.to_reference(inp)
     if utils.TO_CPU and inp.dtype == torch.float16:
         ref_inp = ref_inp.float()
+    if flag_gems.vendor_name == "ascend":
+        # Ascend aclnnIsClose does not implement complex64; run the reference
+        # on CPU so the comparison stays on CPU.
+        ref_inp = ref_inp.cpu()
     return torch.ops.aten.fft_rfft.default(ref_inp, **kwargs)
 
 
 def _assert_matches(res, ref):
-    res = utils.to_cpu(res, ref)
+    if flag_gems.vendor_name == "ascend":
+        res = res.cpu()
+        ref = ref.cpu()
+    else:
+        res = utils.to_cpu(res, ref)
     if ref.dtype == torch.complex128:
         torch.testing.assert_close(res, ref, rtol=1e-6, atol=1e-4)
     else:

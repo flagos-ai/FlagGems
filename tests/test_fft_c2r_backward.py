@@ -92,6 +92,10 @@ def test_fft_c2r_backward_dtype_sweep(dtype):
 def _reference(grad, dim, norm):
     """ATen manual autograd formula for fft_c2r_backward."""
     grad = utils.to_reference(grad)
+    if flag_gems.vendor_name == "ascend":
+        # Ascend aclnnIsClose does not implement complex64; computing the
+        # complex reference on CPU lets gems_assert_close compare on CPU.
+        grad = grad.cpu()
     d = int(dim) % grad.ndim
     gI = torch.ops.aten._fft_r2c(grad, [d], norm, True)
     double_length = grad.size(d) - gI.size(d)
