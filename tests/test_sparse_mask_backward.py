@@ -87,7 +87,12 @@ def test_sparse_mask_backward_needs_input_grad(dtype=torch.float32):
 def test_sparse_mask_backward_uncoalesced_sparse_self(monkeypatch):
     import importlib
 
-    module = importlib.import_module("flag_gems.ops.sparse_mask")
+    module_name = (
+        flag_gems.sparse_mask.__module__
+        if flag_gems.vendor_name == "enflame"
+        else "flag_gems.ops.sparse_mask"
+    )
+    module = importlib.import_module(module_name)
     calls = []
     original = module._SparseMaskGatherSparse.forward
 
@@ -130,7 +135,12 @@ def test_sparse_mask_backward_uncoalesced_sparse_self(monkeypatch):
 def test_sparse_mask_dispatch_gradient(monkeypatch, sparse_self, duplicate, empty):
     import importlib
 
-    module = importlib.import_module("flag_gems.ops.sparse_mask")
+    module_name = (
+        flag_gems.sparse_mask.__module__
+        if flag_gems.vendor_name == "enflame"
+        else "flag_gems.ops.sparse_mask"
+    )
+    module = importlib.import_module(module_name)
     calls = []
     cls = module._SparseMaskGatherSparse if sparse_self else module._SparseMaskGather
     original = cls.forward

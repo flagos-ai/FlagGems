@@ -3617,6 +3617,7 @@ __all__ = [
     "logaddexp2_backward",
     "logaddexp_backward",
     "maximum_backward",
+    "mean_backward",
     "minimum_backward",
     "mm_backward",
     "mode_backward",

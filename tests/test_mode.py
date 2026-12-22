@@ -334,6 +334,11 @@ QUICK_BACKWARD_SHAPES = [(1, 2), (64, 64)]
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_mode_backward_autograd(dtype, dim, keepdim):
     """Autograd through `flag_gems.mode` matches native `torch.mode`."""
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device ATen torch.mode requires int32 indices and aborts on "
+            "int64 output; run with --ref cpu for the CPU reference"
+        )
     shape = (
         _distinct_shape_for(dtype) if not cfg.QUICK_MODE else QUICK_BACKWARD_SHAPES[1]
     )
@@ -407,6 +412,11 @@ def test_mode_backward_gradient_attribution(dtype, keepdim):
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_mode_backward_repeated_values(dtype):
     """Repeated mode values scatter onto the index the forward reported."""
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device ATen torch.mode requires int32 indices and aborts on "
+            "int64 output; run with --ref cpu for the CPU reference"
+        )
     data = [[3, 3, 3, 0, 0], [0, 3, 3, 3, 0], [0, 1, 3, 3, 3], [1, 2, 3, 4, 5]]
     inp = torch.tensor(data, dtype=dtype, device=flag_gems.device)
     values, indices = flag_gems.mode(inp, dim=1)
@@ -430,6 +440,11 @@ def test_mode_backward_repeated_values(dtype):
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_mode_backward_expanded_grad(dtype):
     """A broadcast upstream gradient is expanded before the scatter."""
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device ATen torch.mode requires int32 indices and aborts on "
+            "int64 output; run with --ref cpu for the CPU reference"
+        )
     inp = _distinct_mode_input((7, 13), 1, dtype).requires_grad_(True)
     ref_inp = utils.to_reference(inp.detach(), True).requires_grad_(True)
     res_values, _ = flag_gems.mode(inp, dim=1)
@@ -447,6 +462,11 @@ def test_mode_backward_expanded_grad(dtype):
 @pytest.mark.parametrize("dtype", FLOAT_DTYPES)
 def test_mode_backward_dim0_noncontiguous(dtype):
     """`dim=0` on a transposed input writes the standard-layout gradient."""
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame device ATen torch.mode requires int32 indices and aborts on "
+            "int64 output; run with --ref cpu for the CPU reference"
+        )
     # Distinct values along the reduced axis keep the mode index unique while
     # the transposed view keeps the input non-contiguous.
     inp = _distinct_mode_input((96, 64), 1, dtype).t().requires_grad_(True)

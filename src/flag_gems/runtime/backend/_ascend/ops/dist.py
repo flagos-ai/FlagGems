@@ -1,5 +1,7 @@
 import logging
+import math
 
+import numpy as np
 import torch
 import triton
 import triton.language as tl
@@ -12,6 +14,57 @@ log2 = tl_extra_shim.log2
 pow = tl_extra_shim.pow
 logger = logging.getLogger(__name__)
 
+_P_KIND_GENERAL = 0
+_P_KIND_HALF = 1  # p == 0.5:  term |d| ** 0.5,      final total ** 2
+_P_KIND_THREE_HALVES = 2  # p == 1.5:  term |d| * sqrt(|d|)
+_P_KIND_THREE = 3  # p == 3:    term |d| ** 3
+_P_KIND_NEG_HALF = 4  # p == -0.5: term 1 / sqrt(|d|), final (1 / total) ** 2
+_P_KIND_NEG_ONE = 5  # p == -1:   term 1 / |d|,        final 1 / total
+
+_FP32_MAX = 3.4028234663852886e38
+
+
+def _classify_p(p):
+    """Return the exact algebraic form of ``p``, or ``_P_KIND_GENERAL``."""
+    if p == 0.5:
+        return _P_KIND_HALF
+    if p == 1.5:
+        return _P_KIND_THREE_HALVES
+    if p == 3.0:
+        return _P_KIND_THREE
+    if p == -0.5:
+        return _P_KIND_NEG_HALF
+    if p == -1.0:
+        return _P_KIND_NEG_ONE
+    return _P_KIND_GENERAL
+
+
+def _pow_exp_parts(p):
+    """Split ``|1 / p|`` into an integer power and an fp32 (hi, lo) fraction.
+
+    Ascend has no fp64 path. Evaluating ``pow(total, 1 / p)`` directly
+    amplifies the fp32 exponent rounding by ``ln(total)``; instead the kernel
+    applies the integer part with exact multiplications and only evaluates
+    ``pow`` on the fractional part, refining it with the ``lo`` residual.
+    Negative exponents are computed as the reciprocal of the positive
+    magnitude power, which keeps zero/infinite totals well defined.
+    """
+    inv_p = 1.0 / p
+    if not math.isfinite(inv_p) or abs(inv_p) > _FP32_MAX:
+        return float(inv_p), 0.0, 0, 0
+    mag = abs(inv_p)
+    n = math.floor(mag)
+    if n > (1 << 31) - 1:
+        return float(np.float32(inv_p)), 0.0, 0, 0
+    frac = mag - n
+    frac_hi = float(np.float32(frac))
+    return (
+        frac_hi,
+        float(np.float32(frac - frac_hi)),
+        int(n),
+        int(inv_p < 0),
+    )
+
 
 @triton.jit
 def _load_abs_diff(X, Y, idx, mask):
@@ -21,6 +74,60 @@ def _load_abs_diff(X, Y, idx, mask):
     # scalar fabs on half types (bisheng: "Cannot select: f16 = fabs").
     d = a - b
     return tl.where(d < 0, -d, d)
+
+
+@triton.jit
+def _sqrt(diff):
+    # Scale subnormal inputs into the normal range before sqrt (some backends
+    # flush denormals or lose precision in log2/exp2), then undo the 2^12
+    # factor exactly.
+    is_subnormal = diff < 1.1754943508222875e-38
+    scale = tl.where(is_subnormal, 16777216.0, 1.0)
+    inv_sqrt_scale = tl.where(is_subnormal, 0.000244140625, 1.0)
+    return tl_extra_shim.sqrt(diff * scale) * inv_sqrt_scale
+
+
+@triton.jit
+def _pow_term(diff, p, P_KIND: tl.constexpr):
+    if P_KIND == 1:
+        term = _sqrt(diff)
+    elif P_KIND == 2:
+        term = diff * _sqrt(diff)
+    elif P_KIND == 3:
+        term = diff * diff * diff
+    elif P_KIND == 4:
+        term = 1.0 / _sqrt(diff)
+    elif P_KIND == 5:
+        term = 1.0 / diff
+    else:
+        term = exp2(p * log2(diff))
+    return term
+
+
+@triton.jit
+def _pow_1_over_p(total, frac_hi, frac_lo, n_abs, n_neg, P_KIND: tl.constexpr):
+    if P_KIND == 1:
+        out = total * total
+    elif P_KIND == 4:
+        # (1 / total) ** 2: square the reciprocal to avoid overflow.
+        r = 1.0 / total
+        out = r * r
+    elif P_KIND == 5:
+        out = 1.0 / total
+    else:
+        finite = (total > 0.0) & (total < float("inf"))
+        corr = exp2(tl.where(finite, frac_lo * log2(total), 0.0))
+        frac = pow(total, frac_hi) * corr
+        ip = tl.full((), 1.0, dtype=tl.float32)
+        if n_abs != 0:
+            b = total
+            for i in range(0, 31):
+                if (n_abs >> i) & 1:
+                    ip = ip * b
+                b = b * b
+        pos = ip * frac
+        out = tl.where(n_neg != 0, 1.0 / pos, pos)
+    return out
 
 
 # UB is 192KB per core, but the compiler double-buffers loads and needs
@@ -82,7 +189,19 @@ def dist_p0_kernel(X, Y, Out, N, BLOCK_SIZE: tl.constexpr):
 
 @libentry()
 @triton.jit
-def dist_general_kernel(X, Y, Out, N, p, BLOCK_SIZE: tl.constexpr):
+def dist_general_kernel(
+    X,
+    Y,
+    Out,
+    N,
+    p,
+    frac_hi,
+    frac_lo,
+    n_abs,
+    n_neg,
+    P_KIND: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
     p = p.to(tl.float32)
     offsets = tl.arange(0, BLOCK_SIZE)
     acc = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
@@ -90,11 +209,11 @@ def dist_general_kernel(X, Y, Out, N, p, BLOCK_SIZE: tl.constexpr):
         idx = start + offsets
         mask = idx < N
         diff = _load_abs_diff(X, Y, idx, mask)
-        acc += tl.where(mask, exp2(p * log2(diff)), 0.0)
-    # libdevice pow keeps extra internal precision in the log domain,
-    # ~3x tighter than a raw exp2/log2 roundtrip (measured 1.1e-6 vs
-    # 3.0e-6 relative for p = 0.5, s ~ 5e5 in fp32).
-    tl.store(Out, pow(tl.sum(acc), 1.0 / p))
+        acc += tl.where(mask, _pow_term(diff, p, P_KIND), 0.0)
+    tl.store(
+        Out,
+        _pow_1_over_p(tl.sum(acc), frac_hi, frac_lo, n_abs, n_neg, P_KIND),
+    )
 
 
 @libentry()
@@ -169,7 +288,9 @@ def dist_p0_kernel_1(X, Y, Mid, N, GRID, BLOCK_SIZE: tl.constexpr):
 
 @libentry()
 @triton.jit
-def dist_general_kernel_1(X, Y, Mid, N, p, GRID, BLOCK_SIZE: tl.constexpr):
+def dist_general_kernel_1(
+    X, Y, Mid, N, p, GRID, P_KIND: tl.constexpr, BLOCK_SIZE: tl.constexpr
+):
     p = p.to(tl.float32)
     pid = tl.program_id(0)
     offsets = tl.arange(0, BLOCK_SIZE)
@@ -178,7 +299,7 @@ def dist_general_kernel_1(X, Y, Mid, N, p, GRID, BLOCK_SIZE: tl.constexpr):
         idx = start + offsets
         mask = idx < N
         diff = _load_abs_diff(X, Y, idx, mask)
-        acc += tl.where(mask, exp2(p * log2(diff)), 0.0)
+        acc += tl.where(mask, _pow_term(diff, p, P_KIND), 0.0)
     tl.store(Mid + pid, tl.sum(acc))
 
 
@@ -231,15 +352,24 @@ def dist_sum_kernel_2(Mid, Out, MID_SIZE, BLOCK_SIZE: tl.constexpr):
 
 @libentry()
 @triton.jit
-def dist_general_kernel_2(Mid, Out, p, MID_SIZE, BLOCK_SIZE: tl.constexpr):
-    p = p.to(tl.float32)
+def dist_general_kernel_2(
+    Mid,
+    Out,
+    frac_hi,
+    frac_lo,
+    n_abs,
+    n_neg,
+    MID_SIZE,
+    P_KIND: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
     offsets = tl.arange(0, BLOCK_SIZE)
     mask = offsets < MID_SIZE
     acc = tl.load(Mid + offsets, mask=mask, other=0.0)
-    # libdevice pow keeps extra internal precision in the log domain,
-    # ~3x tighter than a raw exp2/log2 roundtrip (measured 1.1e-6 vs
-    # 3.0e-6 relative for p = 0.5, s ~ 5e5 in fp32).
-    tl.store(Out, pow(tl.sum(acc), 1.0 / p))
+    tl.store(
+        Out,
+        _pow_1_over_p(tl.sum(acc), frac_hi, frac_lo, n_abs, n_neg, P_KIND),
+    )
 
 
 @libentry()
@@ -283,6 +413,7 @@ def dist(input, other, p=2):
 
     out = torch.empty([], dtype=input.dtype, device=input.device)
     p = float(p)
+    p_kind = _classify_p(p)
 
     with torch_device_fn.device(input.device):
         if n <= SINGLE_KERNEL_THRESHOLD:
@@ -298,7 +429,20 @@ def dist(input, other, p=2):
             elif p == float("-inf"):
                 dist_min_kernel[(1,)](input, other, out, n, BLOCK_SIZE=block)
             else:
-                dist_general_kernel[(1,)](input, other, out, n, p, BLOCK_SIZE=block)
+                frac_hi, frac_lo, n_abs, n_neg = _pow_exp_parts(p)
+                dist_general_kernel[(1,)](
+                    input,
+                    other,
+                    out,
+                    n,
+                    p,
+                    frac_hi,
+                    frac_lo,
+                    n_abs,
+                    n_neg,
+                    P_KIND=p_kind,
+                    BLOCK_SIZE=block,
+                )
             return out
 
         grid = min(MAX_GRID, triton.cdiv(n, BLOCK_SIZE))
@@ -325,9 +469,27 @@ def dist(input, other, p=2):
             )
             dist_min_kernel_2[(1,)](mid, out, grid, BLOCK_SIZE=MID_BLOCK)
         else:
+            frac_hi, frac_lo, n_abs, n_neg = _pow_exp_parts(p)
             dist_general_kernel_1[(grid,)](
-                input, other, mid, n, p, grid, BLOCK_SIZE=BLOCK_SIZE
+                input,
+                other,
+                mid,
+                n,
+                p,
+                grid,
+                P_KIND=p_kind,
+                BLOCK_SIZE=BLOCK_SIZE,
             )
-            dist_general_kernel_2[(1,)](mid, out, p, grid, BLOCK_SIZE=MID_BLOCK)
+            dist_general_kernel_2[(1,)](
+                mid,
+                out,
+                frac_hi,
+                frac_lo,
+                n_abs,
+                n_neg,
+                grid,
+                P_KIND=p_kind,
+                BLOCK_SIZE=MID_BLOCK,
+            )
 
     return out
