@@ -17,7 +17,9 @@ import logging
 import torch
 import triton
 import triton.language as tl
+from torch.autograd.graph import increment_version
 
+from flag_gems.ops.cauchy import check_inplace
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
@@ -25,6 +27,9 @@ from flag_gems.utils.random_utils import (
     philox_backend_seed_offset,
     uint_to_uniform_float,
 )
+
+from ._new_zeros_with_same_feature_meta import _zero
+from .copy import copy_
 
 logger = logging.getLogger(__name__)
 
@@ -136,6 +141,62 @@ def _launch(out: torch.Tensor, N: int, median, sigma, generator):
         )
 
 
+def _fresh_zero_gradient(shape, dtype, device):
+    out = torch.empty(shape, dtype=dtype, device=device)
+    if out.numel():
+        with torch_device_fn.device(device):
+            _zero(out)
+    return out
+
+
+def _zero_forward(ctx, x, forward, inplace):
+    ctx.shape, ctx.dtype, ctx.device = (x.shape, x.dtype, x.device)
+    result = forward(x)
+    if inplace:
+        ctx.mark_dirty(x)
+    return result
+
+
+def _zero_backward(ctx, grad):
+    if torch.is_grad_enabled():
+        raise RuntimeError("ZeroAutograd supports first-order gradients only")
+    return (_fresh_zero_gradient(ctx.shape, ctx.dtype, ctx.device), None, None)
+
+
+ZeroAutograd = type(
+    "ZeroAutograd",
+    (torch.autograd.Function,),
+    {
+        "forward": staticmethod(_zero_forward),
+        "backward": staticmethod(_zero_backward),
+    },
+)
+
+
+def zero_autograd(x, forward, inplace=False):
+    if inplace:
+        check_inplace(x)
+    if torch.is_grad_enabled() and x.requires_grad:
+        return ZeroAutograd.apply(x, forward, inplace)
+    result = forward(x)
+    if inplace:
+        increment_version(x)
+    return result
+
+
+def _cauchy__forward(self, median=0, sigma=1, *, generator=None):
+    n = self.numel()
+    if n == 0:
+        return self
+    if not self.is_contiguous():
+        # Kernel writes flat offsets; strided views sample via dense scratch.
+        temporary = torch.empty(self.shape, dtype=self.dtype, device=self.device)
+        _launch(temporary, n, median, sigma, generator)
+        return copy_(self, temporary)
+    _launch(self, n, median, sigma, generator)
+    return self
+
+
 def cauchy_(self, median=0, sigma=1, *, generator=None):
     """
     In-place Cauchy distribution sampler.
@@ -147,11 +208,11 @@ def cauchy_(self, median=0, sigma=1, *, generator=None):
     where U ~ Uniform(0, 1).
     """
     logger.debug("GEMS_ENFLAME_GCU400 CAUCHY_")
-    N = self.numel()
-    if N == 0:
-        return self
-    _launch(self, N, median, sigma, generator)
-    return self
+    return zero_autograd(
+        self,
+        lambda x: _cauchy__forward(x, median, sigma, generator=generator),
+        inplace=True,
+    )
 
 
 def cauchy(self, median=0, sigma=1, *, generator=None):

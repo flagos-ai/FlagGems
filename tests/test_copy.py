@@ -124,6 +124,40 @@ def test_copy_singleton_nonunit_stride(src_step, dst_step):
 @pytest.mark.skipif(
     flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
 )
+@pytest.mark.parametrize("extra", [0, 7])
+def test_copy_flat_grid_cap_stays_in_bounds(monkeypatch, extra):
+    # Capping grid.x makes each program walk a chunk that is not a multiple of
+    # BLOCK_SIZE; the final tile must stay masked to the program's end instead
+    # of reading/writing past the tensor (MetaX ATU fault on 2**30-element
+    # copies).
+    copy_ops = importlib.import_module("flag_gems.ops.copy")
+    monkeypatch.setattr(copy_ops, "_MAX_GRID_X", 3)
+
+    block = copy_ops._FLAT_COPY_BLOCK
+    n = 10 * block + extra
+    guard = block
+    src_payload = torch.arange(n, dtype=torch.int32).to(flag_gems.device)
+    src = torch.full(
+        (guard + n + guard,), -7, dtype=torch.int32, device=flag_gems.device
+    )
+    src[guard : guard + n] = src_payload
+    dst = torch.full(
+        (guard + n + guard,), -9, dtype=torch.int32, device=flag_gems.device
+    )
+
+    copy_ops.copy_(dst[guard : guard + n], src[guard : guard + n])
+
+    torch_device_fn = flag_gems.runtime.torch_device_fn
+    torch_device_fn.synchronize()
+    expected = torch.full((guard + n + guard,), -9, dtype=torch.int32)
+    expected[guard : guard + n] = src_payload.cpu()
+    utils.gems_assert_equal(dst, expected)
+
+
+@pytest.mark.copy_
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "tsingmicro", reason="Issue #4131: not working"
+)
 def test_copy_inplace_broadcast():
     dst_shape = (2, 3)
     src = torch.arange(0, 3, dtype=torch.float32, device=flag_gems.device)

@@ -228,7 +228,7 @@ class _TruncFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        from flag_gems.ops.trunc_backward import trunc_backward
+        from .trunc_backward import trunc_backward
 
         return trunc_backward(grad_output)
 

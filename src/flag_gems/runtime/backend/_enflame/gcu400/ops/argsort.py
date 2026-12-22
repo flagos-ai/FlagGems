@@ -13,12 +13,13 @@
 # limitations under the License.
 """GCU400 argsort dispatch.
 
-Inside the mradix envelope (up to MAX_SORT_COLS elements along the sorted axis,
-a dtype the key builder covers) this is the dedicated TLE-Struct + TLE-Raw
-arg-sort in argsort_mradix.py / argsort_mradix_l1.tops. Everything else --
-int64 and bool rows, rows longer than the VDMEM envelope -- falls back to
-``sort(...)[1]``, which is the composition torch uses and is the working generic
-radix on this backend.
+Inside the mradix envelope (up to MAX_SORT_COLS = 262144 elements along the
+sorted axis, fp32/fp16/bf16/int32/int16/int8/uint8/bool) this uses the
+TLE-Struct + TLE-Raw radix rank kernels in sort_mradix.py (level-1 in one SIP's
+L1 up to 56832 lanes, level-2 across a cluster's shared buffer up to 262144).
+int64 rows up to 16384 lanes take the two-pass legacy kernel in
+argsort_mradix_i64.py; everything larger, and int64 rows beyond that bound,
+falls back to ``sort(...)[1]``.
 
 Note that the generic ``flag_gems.ops.argsort`` cannot be the fallback here: its
 merge-sort kernels do not compile for GCU (they trip an arith.select type
@@ -31,6 +32,7 @@ import logging
 import torch
 
 from . import argsort_mradix as _argsort_mradix
+from . import argsort_mradix_i64 as _argsort_mradix_i64
 from .sort import sort
 
 logger = logging.getLogger(__name__)
@@ -64,11 +66,14 @@ def argsort(inp, dim=-1, descending=False, stable=False):
     # `stable=True` asks for; `stable=False` may return any tie order, so the
     # same kernel serves both.
     _ = stable
-    i64_path = inp.dtype == torch.int64 and n <= _argsort_mradix.MAX_SORT_COLS
-    if i64_path or (
+    # int64 is ranked by the legacy two-pass 32-bit kernel (it also has a
+    # 16384-lane envelope); the new kernels cover the 8/16/32-bit dtypes.
+    i64_path = inp.dtype == torch.int64 and n <= _argsort_mradix_i64.MAX_SORT_COLS
+    new_path = (
         _argsort_mradix.argsort_mradix_dtype_ok(inp.dtype)
         and n <= _argsort_mradix.MAX_SORT_COLS
-    ):
+    )
+    if i64_path or new_path:
         moved_axis = dim != -1 and dim != rank - 1
         if moved_axis:
             # A non-last `dim` is moved last and the result moved back, so it
@@ -87,12 +92,9 @@ def argsort(inp, dim=-1, descending=False, stable=False):
         if i64_path:
             # int64 ranks through two 32-bit region passes per row (low word,
             # then high word) instead of the generic 64-bit radix fallback.
-            idx = _argsort_mradix.argsort_mradix_i64(flat, descending)
+            idx = _argsort_mradix_i64.argsort_mradix_i64(flat, descending)
         else:
             idx = _argsort_mradix.argsort_mradix(flat, descending)
-        # The kernel returns int64 positions itself when the row fills the tile;
-        # a partial row still comes back as int32 (a masked 64-bit store loses
-        # lanes on GCU) and is widened here.
         if idx.dtype != torch.int64:
             idx = idx.to(torch.int64)
         idx = idx.reshape(out_shape)
@@ -101,5 +103,5 @@ def argsort(inp, dim=-1, descending=False, stable=False):
         return idx
 
     # Generic radix. sort() owns the dtypes the mradix envelope does not cover
-    # (int64, bool) and the rows that do not fit the VDMEM windows.
+    # (int64 rows above the legacy bound) and rows beyond the L2 window.
     return sort(inp, dim=dim, descending=descending)[1]
