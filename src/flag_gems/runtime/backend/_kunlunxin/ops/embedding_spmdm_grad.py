@@ -12,14 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Kunlunxin XCPU block-atomic-free embedding_spmdm backward.
+"""Kunlunxin XPU block-atomic-free embedding_spmdm backward.
 
 Table gradient is computed as a dense coefficient GEMM:
     C[v, b] = sum_{s: indices[b, s] == v} (w[b, s] or 1)
     grad_table = C[V, B] @ grad_output[B, D]
 C is materialised without atomics by comparing each bag's padded index vector
-with itself (one small 2D reduction per (bag-block, position) program), and the
-dense GEMM is launched with the backend-local ``mm_kernel_aligned`` directly.
+with itself (one small 2D reduction per (bag-block, position) program, with
+the first matching position owning the write for each (v, b)), and the
+dense GEMM is launched on the backend-local ``mm_kernel`` directly with
+host-padded operands.
 
 Per-sample weight gradient is obtained from the small dense matrix
     H[v, b] = <table[v, :], grad_output[b, :]> = table @ grad_output.T
@@ -33,84 +35,19 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.embedding_spmdm_grad import (
+    _validate_embedding_spmdm_grad_inputs,
+    _validate_grad_output,
+)
 from flag_gems.runtime import torch_device_fn
 
-from .mm import _launch_kernel, mm_kernel_aligned
+from .mm import _launch_kernel, mm_kernel
 
 logger = logging.getLogger(__name__)
-
-_SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
-_SUPPORTED_INDEX_DTYPES = (torch.int32, torch.int64)
 
 _COEFF_BB = 64
 _OUT_BLOCK = 256
 _COPY_BLOCK = 4096
-
-
-def _validate_embedding_spmdm_grad_inputs(
-    embedding_table: torch.Tensor,
-    indices: torch.Tensor,
-    per_sample_weights: torch.Tensor | None,
-) -> tuple[int, int, int, int]:
-    if not isinstance(embedding_table, torch.Tensor):
-        raise TypeError("embedding_table must be a torch.Tensor")
-    if not isinstance(indices, torch.Tensor):
-        raise TypeError("indices must be a torch.Tensor")
-    if embedding_table.ndim != 2:
-        raise ValueError("embedding_table must be 2-dimensional with shape [V, D]")
-    if indices.ndim != 2:
-        raise ValueError("indices must be 2-dimensional with shape [B, bag_size]")
-    if embedding_table.dtype not in _SUPPORTED_DTYPES:
-        raise TypeError(
-            "embedding_table supports only torch.float16, torch.bfloat16, "
-            f"and torch.float32, got {embedding_table.dtype}"
-        )
-    if indices.dtype not in _SUPPORTED_INDEX_DTYPES:
-        raise TypeError(
-            f"indices must have dtype torch.int32 or torch.int64, got {indices.dtype}"
-        )
-    if embedding_table.device != indices.device:
-        raise ValueError("embedding_table and indices must be on the same device")
-
-    num_embeddings, embedding_dim = embedding_table.shape
-    batch_size, bag_size = indices.shape
-    if min(num_embeddings, embedding_dim, batch_size, bag_size) <= 0:
-        raise ValueError("V, D, B, and bag_size must all be positive")
-
-    if per_sample_weights is not None:
-        if not isinstance(per_sample_weights, torch.Tensor):
-            raise TypeError("per_sample_weights must be a torch.Tensor or None")
-        if per_sample_weights.device != embedding_table.device:
-            raise ValueError("per_sample_weights must be on the same device")
-        if per_sample_weights.dtype != embedding_table.dtype:
-            raise TypeError(
-                "per_sample_weights must have the same dtype as embedding_table"
-            )
-        if tuple(per_sample_weights.shape) != tuple(indices.shape):
-            raise ValueError(
-                "per_sample_weights must have exactly the same shape as indices"
-            )
-
-    return num_embeddings, embedding_dim, batch_size, bag_size
-
-
-def _validate_grad_output(
-    grad_output: torch.Tensor,
-    embedding_table: torch.Tensor,
-    batch_size: int,
-    embedding_dim: int,
-) -> None:
-    if not isinstance(grad_output, torch.Tensor):
-        raise TypeError("grad_output must be a torch.Tensor")
-    if grad_output.ndim != 2 or tuple(grad_output.shape) != (
-        batch_size,
-        embedding_dim,
-    ):
-        raise ValueError(f"grad_output must have shape [{batch_size}, {embedding_dim}]")
-    if grad_output.device != embedding_table.device:
-        raise ValueError("grad_output must be on the same device as embedding_table")
-    if grad_output.dtype != embedding_table.dtype:
-        raise TypeError("grad_output must have the same dtype as embedding_table")
 
 
 @triton.jit
@@ -147,6 +84,7 @@ def _coeff_kernel(
     V,
     K,
     M_pad,
+    S,
     sb_i,
     sb_w,
     HAS_W: tl.constexpr,
@@ -166,6 +104,7 @@ def _coeff_kernel(
         ivp = tl.load(idx_in + ptr_base_b * sb_i + p).to(tl.int32)
         valid_idx = (idx_tile >= 0) & (idx_tile < V)
         eq = (idx_tile == ivp[:, None]) & valid_idx
+        earlier = tl.sum(tl.where(eq & (q[None, :] < p), 1.0, 0.0), axis=1)
         if HAS_W:
             w_tile = tl.load(w_in + ptr_base_b[:, None] * sb_w + q[None, :]).to(
                 tl.float32
@@ -175,28 +114,35 @@ def _coeff_kernel(
             prod = tl.where(eq, 1.0, 0.0)
         acc = tl.sum(prod, axis=1)
     else:
-        acc = tl.zeros((BB,), dtype=tl.float32)
-        for qb in tl.range(0, NQ):
-            qq = qb * SPAD + q
-            ptr_off = ptr_base_b[:, None] * sb_i + qq[None, :]
-            idx_tile = tl.load(idx_in + ptr_off).to(tl.int32)
-            ivp = tl.load(idx_in + ptr_base_b * sb_i + p).to(tl.int32)
-            valid_idx = (idx_tile >= 0) & (idx_tile < V)
-            eq = (idx_tile == ivp[:, None]) & valid_idx
-            if HAS_W:
-                w_tile = tl.load(w_in + ptr_base_b[:, None] * sb_w + qq[None, :]).to(
-                    tl.float32
-                )
-                prod = tl.where(eq, w_tile, 0.0)
-            else:
-                prod = tl.where(eq, 1.0, 0.0)
-            acc += tl.sum(prod, axis=1)
+        # XPU3 cannot carry a ``tl.sum(2-D tile, axis=1)`` result across a
+        # loop ('arith.addf' encoding mismatch), so long bags walk the bag
+        # positions with 1-D vector updates instead of chunked reductions.
         ivp = tl.load(idx_in + ptr_base_b * sb_i + p).to(tl.int32)
+        acc = tl.zeros((BB,), dtype=tl.float32)
+        earlier = tl.zeros((BB,), dtype=tl.float32)
+        for qpos in tl.range(0, S):
+            qpos = qpos.to(tl.int32)
+            iq = tl.load(idx_in + ptr_base_b * sb_i + qpos).to(tl.int32)
+            valid_q = (iq >= 0) & (iq < V)
+            eq = (iq == ivp) & valid_q
+            if HAS_W:
+                wq = tl.load(w_in + ptr_base_b * sb_w + qpos).to(tl.float32)
+                acc = tl.where(eq, acc + wq, acc)
+            else:
+                acc = tl.where(eq, acc + 1.0, acc)
+            earlier = tl.where(eq & (qpos < p), earlier + 1.0, earlier)
 
     valid = (ivp >= 0) & (ivp < V)
     trow = tl.where(valid, ivp, M_pad + p)
     val = tl.where(valid, acc, 0.0)
-    tl.store(C + trow * K + ptr_base_b, val.to(C.dtype.element_ty))
+    # Duplicate indices in a bag compute the same C[v, b] in every matching
+    # position program; only the first matching position stores it, so the
+    # write is race-free.  Invalid indices go to the per-position sink rows.
+    tl.store(
+        C + trow * K + ptr_base_b,
+        val.to(C.dtype.element_ty),
+        mask=earlier == 0.0,
+    )
 
 
 @triton.jit
@@ -320,20 +266,12 @@ def _largest_divisor_pow2(n, hi, lo=16):
     return max(p, 1)
 
 
-def _launch_aligned_mm(a, b, c, M, N, K, bm, bn, bk, device):
+def _launch_mm(a, b, c, M, N, K, bm, bn, bk, device):
+    # mm_kernel takes the (bm, bn, bk) tiles explicitly and reads/writes the
+    # host-padded buffers unmasked; every padded extent is a multiple of
+    # those tiles and all operands are row-major contiguous buffers.
     with torch_device_fn.device(device):
-        _launch_kernel(
-            mm_kernel_aligned,
-            a,
-            b,
-            c,
-            M,
-            N,
-            K,
-            tl.float32,
-            device,
-            (bm, bn, bk),
-        )
+        _launch_kernel(mm_kernel, a, b, c, M, N, K, tl.float32, device, (bm, bn, bk))
 
 
 def embedding_spmdm_grad(
@@ -342,6 +280,26 @@ def embedding_spmdm_grad(
     indices: torch.Tensor,
     per_sample_weights: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Return gradients for the embedding table and optional sample weights.
+
+    Kunlunxin (XPU) override of the generic ``embedding_spmdm_grad`` with the
+    same argument/return contract.  The table gradient is computed without
+    atomics as a dense coefficient GEMM followed by a table GEMM; the
+    per-sample-weight gradient is gathered from ``table @ grad_output.T``.
+
+    Args:
+        grad_output: upstream gradient of shape ``[B, D]`` and same dtype
+            as ``embedding_table``.
+        embedding_table: the same table passed to ``embedding_spmdm``.
+        indices: the same ``[B, S]`` index matrix passed to the forward.
+        per_sample_weights: the same weight tensor passed to the forward,
+            or ``None`` if the forward was unweighted.
+
+    Returns:
+        Tuple ``(grad_embedding_table, grad_per_sample_weights)`` where
+        ``grad_per_sample_weights`` is ``None`` when ``per_sample_weights``
+        itself was ``None``.
+    """
     logger.debug("GEMS_KUNLUNXIN EMBEDDING_SPMDM_GRAD")
     num_embeddings, embedding_dim, batch_size, bag_size = (
         _validate_embedding_spmdm_grad_inputs(
@@ -364,7 +322,7 @@ def embedding_spmdm_grad(
     PADW = SPAD if NQ == 1 else NQ * SPAD
     B_pad = ((B + _COEFF_BB - 1) // _COEFF_BB) * _COEFF_BB
 
-    # table mm blocks
+    # table mm blocks (the padded extents are exact multiples of these tiles)
     bm_t = 256
     bn_t = max(16, min(128, _next_pow2(D)))
     bk_t = _largest_divisor_pow2(B_pad, 256, 64)
@@ -382,7 +340,7 @@ def embedding_spmdm_grad(
     C = torch.zeros((M_pad_t + S, K_pad_t), dtype=c_dtype, device=device)
 
     # indices argument for coeff kernel (padded only when needed)
-    idx_direct = indices.is_contiguous() and PADW == S and B_pad == B
+    idx_direct = indices.is_contiguous() and PADW == S and K_pad_t == B
     if idx_direct:
         idx_arg = indices
         sb_i = S
@@ -391,7 +349,7 @@ def embedding_spmdm_grad(
             indices,
             B,
             S,
-            B_pad,
+            K_pad_t,
             PADW,
             indices.stride(0),
             indices.stride(1),
@@ -402,7 +360,7 @@ def embedding_spmdm_grad(
         sb_i = PADW
 
     if has_w:
-        w_direct = per_sample_weights.is_contiguous() and PADW == S and B_pad == B
+        w_direct = per_sample_weights.is_contiguous() and PADW == S and K_pad_t == B
         if w_direct:
             w_arg = per_sample_weights
             sb_w = S
@@ -411,7 +369,7 @@ def embedding_spmdm_grad(
                 per_sample_weights,
                 B,
                 S,
-                B_pad,
+                K_pad_t,
                 PADW,
                 per_sample_weights.stride(0),
                 per_sample_weights.stride(1),
@@ -425,13 +383,14 @@ def embedding_spmdm_grad(
         sb_w = sb_i
 
     with torch_device_fn.device(device):
-        _coeff_kernel[(B_pad // _COEFF_BB, S)](
+        _coeff_kernel[(K_pad_t // _COEFF_BB, S)](
             idx_arg,
             w_arg,
             C,
             V,
             K_pad_t,
             M_pad_t,
+            S,
             sb_i,
             sb_w,
             HAS_W=has_w,
@@ -443,9 +402,9 @@ def embedding_spmdm_grad(
     # ---------------- table GEMM C[V, B] @ grad_output[B, D] ----------------
     g_direct = (
         grad_output.is_contiguous()
-        and B_pad == B
+        and K_pad_t == B
         and N_pad_t == D
-        and grad_output.stride(0) == D
+        and grad_output.stride(0) == N_pad_t
         and grad_output.stride(1) == 1
     )
     if g_direct:
@@ -471,9 +430,7 @@ def embedding_spmdm_grad(
     else:
         out_c = torch.empty((M_pad_t, N_pad_t), dtype=c_dtype, device=device)
 
-    _launch_aligned_mm(
-        C, G_arg, out_c, M_pad_t, N_pad_t, K_pad_t, bm_t, bn_t, bk_t, device
-    )
+    _launch_mm(C, G_arg, out_c, M_pad_t, N_pad_t, K_pad_t, bm_t, bn_t, bk_t, device)
 
     if not exact_t:
         total = V * D
@@ -500,18 +457,15 @@ def embedding_spmdm_grad(
     N_pad_h = ((B + bn_h - 1) // bn_h) * bn_h
     K_pad_h = ((D + bk_h - 1) // bk_h) * bk_h
 
-    h_direct = (
+    a_direct = (
         embedding_table.is_contiguous()
-        and grad_output.is_contiguous()
         and M_pad_h == V
-        and N_pad_h == B
         and K_pad_h == D
         and embedding_table.stride(0) == D
         and embedding_table.stride(1) == 1
     )
-    if h_direct:
+    if a_direct:
         A_h = embedding_table
-        B_h = grad_output.t()
     else:
         A_h = _pad2d(
             embedding_table,
@@ -524,7 +478,17 @@ def embedding_spmdm_grad(
             device,
             in_dtype,
         )
-        gt = grad_output.t()
+    # grad_output.t() is column-major for a row-major grad_output.  Only reuse
+    # it when it is already a dense row-major view; otherwise materialise a
+    # contiguous (K_pad_h, N_pad_h) buffer exactly like the padded table
+    # operand above so both GEMM operands are row-major contiguous.
+    gt = grad_output.t()
+    b_direct = (
+        K_pad_h == D and N_pad_h == B and gt.stride(0) == N_pad_h and gt.stride(1) == 1
+    )
+    if b_direct:
+        B_h = gt
+    else:
         B_h = _pad2d(
             gt,
             K_pad_h,
@@ -537,7 +501,7 @@ def embedding_spmdm_grad(
             in_dtype,
         )
     H = torch.empty((M_pad_h, N_pad_h), dtype=in_dtype, device=device)
-    _launch_aligned_mm(A_h, B_h, H, M_pad_h, N_pad_h, K_pad_h, bm_h, bn_h, bk_h, device)
+    _launch_mm(A_h, B_h, H, M_pad_h, N_pad_h, K_pad_h, bm_h, bn_h, bk_h, device)
 
     M = B * S
     w_buf = torch.empty(

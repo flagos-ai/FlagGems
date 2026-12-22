@@ -53,15 +53,6 @@ _BLOCK_D = 64
 _NUM_WARPS = 4
 
 
-def _next_power_of_2(value: int) -> int:
-    return 1 << (value - 1).bit_length()
-
-
-def _block_d(embedding_dim: int) -> int:
-    """Largest safe power-of-two width for this backend (64)."""
-    return min(max(_next_power_of_2(embedding_dim), _BLOCK_D), 64)
-
-
 @libentry()
 @triton.jit
 def embedding_spmdm_fwd_kernel(
@@ -136,8 +127,9 @@ def embedding_spmdm(
         dtype=embedding_table.dtype,
         device=embedding_table.device,
     )
-    block_d = _block_d(embedding_dim)
-    grid = (batch_size, -(-embedding_dim // block_d))
+    # 64 is the widest accumulator that lowers on this backend (see module
+    # docstring); the tail mask handles embedding_dim < 64.
+    grid = (batch_size, -(-embedding_dim // _BLOCK_D))
 
     weights_arg = (
         per_sample_weights if per_sample_weights is not None else embedding_table
@@ -158,7 +150,7 @@ def embedding_spmdm(
             *indices.stride(),
             *weights_strides,
             HAS_WEIGHTS=per_sample_weights is not None,
-            BLOCK_D=block_d,
+            BLOCK_D=_BLOCK_D,
             num_warps=_NUM_WARPS,
         )
     return output
