@@ -760,6 +760,10 @@ def _scatter_reduce_with_segments(inp, dim, index, src, reduce, include_self):
 
 def scatter_reduce(inp, dim, index, src, reduce, *, include_self=True):
     logger.debug("GEMS_ASCEND SCATTER_REDUCE")
+    if torch.is_grad_enabled() and (inp.requires_grad or src.requires_grad):
+        return _generic_scatter_reduce(
+            inp, dim, index, src, reduce, include_self=include_self
+        )
     return _scatter_reduce_with_segments(inp, dim, index, src, reduce, include_self)
 
 

@@ -53,12 +53,13 @@ def restore_scalar_layout(tensor, reference):
 
 
 @triton.jit
-def _scalar_reduce_fp64_kernel(
-    X, INDEX, S, Y, REDUCE: tl.constexpr, INCLUDE: tl.constexpr
-):
+def _scalar_reduce_kernel(X, INDEX, S, Y, REDUCE: tl.constexpr, INCLUDE: tl.constexpr):
     index = tl.load(INDEX)
     tl.device_assert(index == 0, "scalar scatter index must be zero")
-    x, src = (tl.load(X).to(tl.float64), tl.load(S).to(tl.float64))
+    # One update cannot collide. Avoid the atomic product CAS and pointer
+    # bitcasts, which cannot be lowered by the Ascend compiler.
+    T: tl.constexpr = tl.float64 if X.dtype.element_ty == tl.float64 else tl.float32
+    x, src = tl.load(X).to(T), tl.load(S).to(T)
     if not INCLUDE:
         value = src
     elif REDUCE == "sum":
@@ -74,7 +75,7 @@ def _scalar_reduce_fp64_kernel(
     tl.store(Y, value)
 
 
-def scalar_reduce_fp64_forward(inp, dim, index, src, reduce, *, include_self=True):
+def scalar_reduce_forward(inp, dim, index, src, reduce, *, include_self=True):
     if reduce not in ("sum", "prod", "mean", "amax", "amin"):
         raise ValueError("unsupported scatter reducer")
     if src.dtype != inp.dtype or index.dtype not in (torch.int32, torch.int64):
@@ -85,7 +86,7 @@ def scalar_reduce_fp64_forward(inp, dim, index, src, reduce, *, include_self=Tru
         raise RuntimeError("scalar scatter tensors must be on the same device")
     with torch_device_fn.device(inp.device):
         out = torch.empty_like(inp)
-        _scalar_reduce_fp64_kernel[1,](
+        _scalar_reduce_kernel[1,](
             inp,
             index,
             src,
@@ -770,8 +771,8 @@ class ScalarScatterBackwardFunction(torch.autograd.Function):
         )
         params = dict(p)
         params["index"] = scalar_to_vector(p["index"])
-        if inputs[0].dtype == torch.float64:
-            raw = scalar_reduce_fp64_forward
+        if inputs[0].is_floating_point():
+            raw = scalar_reduce_forward
         result = IndexBackwardFunction.forward(
             ctx,
             (partial(_invoke, raw), prepare_index, _vjp, True, True),
@@ -804,8 +805,8 @@ def _scatter_autograd(raw, inputs, p):
             return ScalarScatterBackwardFunction.apply(raw, p, *inputs)
         params = dict(p)
         params["index"] = scalar_to_vector(p["index"])
-        if inputs[0].dtype == torch.float64:
-            raw = scalar_reduce_fp64_forward
+        if inputs[0].is_floating_point():
+            raw = scalar_reduce_forward
         result = _invoke(raw, tuple((scalar_to_vector(t) for t in inputs)), params)
         return vector_to_scalar(result) if inputs[0].ndim == 0 else result
     p = dict(p, need_src=inputs[1].requires_grad)
