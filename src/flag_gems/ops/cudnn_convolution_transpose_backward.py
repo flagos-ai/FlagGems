@@ -44,6 +44,7 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.utils.dot_precision import allowed_dot_input_precisions
 
 logger = logging.getLogger(__name__)
 
@@ -376,18 +377,12 @@ def cudnn_convolution_transpose_backward(
 
     m_total = n_batch * hi * wi
     block_n, block_k, block_kt = _plan_tiles(cin_g, cg_g, kw)
-    # ``allow_tf32`` reaches the dot: an fp32 input may run on the tensor cores
-    # only when the caller allows TF32. "tf32x3" is the 3-pass emulation, so it
-    # recovers fp32-level accuracy instead of the plain-FMA "ieee" lowering, but
-    # it still issues TF32 MMAs. When the caller pins ``allow_tf32=False`` the
-    # contraction has to stay in "ieee" so the result is bit-stable fp32, matching
-    # the forward kernel (which dots with ``allow_tf32=False`` unconditionally).
-    # Low-precision inputs already use their native tensor-core dot and ignore
-    # the fp32-only precision switch.
+    # Ascend supports ieee and hf32 only. Use the three-pass TF32 path
+    # only when both the caller and the active Triton backend allow it.
+    prec = "ieee"
     if input.dtype == torch.float32 and allow_tf32:
-        prec = "tf32x3"
-    else:
-        prec = "ieee"
+        if "tf32x3" in (allowed_dot_input_precisions() or ()):
+            prec = "tf32x3"
 
     # grad_input is (N, C_in, H, W) and indexed as flat int32, so its element
     # count has to fit. Reject rather than silently truncate addresses.

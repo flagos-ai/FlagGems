@@ -23,6 +23,7 @@ import triton
 
 import flag_gems
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.dot_precision import allowed_dot_input_precisions
 
 from . import accuracy_utils as utils
 
@@ -468,7 +469,10 @@ def test_cudnn_convolution_transpose_backward_honours_allow_tf32(
     )
 
     assert res.shape == inp.shape
-    expected = "tf32x3" if (dtype == torch.float32 and allow_tf32) else "ieee"
+    supported = allowed_dot_input_precisions() or ()
+    expected = "ieee"
+    if dtype == torch.float32 and allow_tf32 and "tf32x3" in supported:
+        expected = "tf32x3"
     assert seen == [expected], (
         f"dtype={dtype} allow_tf32={allow_tf32} selected PREC={seen}, "
         f"expected {expected}"
