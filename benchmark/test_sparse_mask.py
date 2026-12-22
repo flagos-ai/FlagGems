@@ -86,3 +86,24 @@ def test_sparse_mask():
         dtypes=consts.FLOAT_DTYPES,
     )
     bench.run()
+
+
+@pytest.mark.sparse_mask_backward
+@pytest.mark.parametrize("sparse_self", [False, True])
+def test_sparse_mask_backward(sparse_self):
+    def inputs(shape, dtype, device):
+        rows, cols = shape[-2:]
+        dense = torch.randn((rows, cols), dtype=dtype, device=device)
+        mask = (torch.rand((rows, cols), device=device) < 0.1).to_sparse()
+        inp = dense.to_sparse() if sparse_self else dense
+        yield inp.requires_grad_(), mask
+
+    bench = base.GenericBenchmark(
+        input_fn=inputs,
+        op_name="sparse_mask_backward",
+        torch_op=lambda inp, mask: inp.sparse_mask(mask).to_dense(),
+        gems_op=lambda inp, mask: flag_gems.sparse_mask(inp, mask).to_dense(),
+        dtypes=[torch.float32],
+        is_backward=True,
+    )
+    bench.run()

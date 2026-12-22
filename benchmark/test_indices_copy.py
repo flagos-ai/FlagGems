@@ -15,7 +15,22 @@
 import pytest
 import torch
 
+import flag_gems
+
 from . import base, consts
+
+
+def _kunlunxin_gems_op(candidate):
+    """Route the timed candidate to the Gems kernel on kunlunxin only.
+
+    ``torch_op`` is the equivalent baseline (the native aten op has no CUDA
+    sparse-COO kernel); it only calls the indices accessor and ``copy_``.
+    Timing it under ``use_gems`` would measure those auxiliary Gems kernels
+    instead of ``indices_copy_out``, so pass the Gems function explicitly on
+    kunlunxin. Other vendors keep the upstream dispatch path.
+    """
+    return candidate if flag_gems.vendor_name == "kunlunxin" else None
+
 
 # Sparse COO shapes for the indices_copy benchmark: (nnz, size). The op is a
 # flat copy of the (sparse_dim, nnz) index buffer, so nnz drives the workload;
@@ -105,6 +120,7 @@ def test_indices_copy_out():
         op_name="indices_copy_out",
         torch_op=indices_copy_out_ref,
         dtypes=consts.FLOAT_DTYPES,
+        gems_op=_kunlunxin_gems_op(flag_gems.indices_copy_out),
     )
     bench.run()
 
