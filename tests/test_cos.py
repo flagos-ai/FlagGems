@@ -113,9 +113,10 @@ def test_cos_backward_double_backward(grad_requires_grad):
 
 @pytest.mark.cos_backward
 def test_cos_backward_high_rank_mixed_dtype():
-    # More than eight non-contiguous dimensions require the contiguous fallback.
-    x = torch.randn((2,) * 9, dtype=torch.float16, device=flag_gems.device)
-    x = x.transpose(0, 8)
+    # Ascend's aclnnInplaceNormal caps rank at 8. Rank 9 exercises the fallback elsewhere.
+    rank = 8 if flag_gems.vendor_name == "ascend" else 9
+    x = torch.randn((2,) * rank, dtype=torch.float16, device=flag_gems.device)
+    x = x.transpose(0, -1)
     grad = torch.randn((2, 1), dtype=torch.float32, device=x.device).expand_as(x)
     ref_x = utils.to_reference(x).float().requires_grad_()
     (ref,) = torch.autograd.grad(torch.cos(ref_x), ref_x, utils.to_reference(grad))
