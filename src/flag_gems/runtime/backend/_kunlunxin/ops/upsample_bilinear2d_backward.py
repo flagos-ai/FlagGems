@@ -185,6 +185,8 @@ _KLX_AXIS_TABLE_CACHE_MAX_ENTRIES = 16
 _KLX_AXIS_TABLE_CACHE_MAX_ELEMS = 1 << 20
 _KLX_AXIS_TABLE_CACHE = OrderedDict()
 _KLX_AXIS_TABLE_CACHE_ELEMS = 0
+_KLX_AXIS_TAP_COUNT_CACHE_MAX_ENTRIES = 256
+_KLX_AXIS_TAP_COUNT_CACHE = OrderedDict()
 
 
 def _klx_axis_candidate_range(i, size_in, size_out, scale, shift):
@@ -236,6 +238,11 @@ def _klx_axis_output_tap(o, i, limit, s32, align_corners):
 
 
 def _klx_axis_tap_count(size_in, size_out, scale, align_corners):
+    key = (int(size_in), int(size_out), float(scale), bool(align_corners))
+    cached = _KLX_AXIS_TAP_COUNT_CACHE.get(key)
+    if cached is not None:
+        _KLX_AXIS_TAP_COUNT_CACHE.move_to_end(key)
+        return cached
     shift = 0.0 if align_corners else 0.5
     s32 = _klx_f32(float(scale))
     limit = size_in - 1
@@ -247,6 +254,9 @@ def _klx_axis_tap_count(size_in, size_out, scale, align_corners):
                 count += 1
         if count > kmax:
             kmax = count
+    _KLX_AXIS_TAP_COUNT_CACHE[key] = kmax
+    while len(_KLX_AXIS_TAP_COUNT_CACHE) > _KLX_AXIS_TAP_COUNT_CACHE_MAX_ENTRIES:
+        _KLX_AXIS_TAP_COUNT_CACHE.popitem(last=False)
     return kmax
 
 
