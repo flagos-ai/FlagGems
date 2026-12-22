@@ -425,12 +425,20 @@ def test_scalar_scatter_vjp(op, dtype, dim, registered, ranks, pair):
             reduce=reduction,
             include_self=include,
         )
-        expected = forward(refs, p)
+        if x.device.type == "npu" and len(set(ranks)) > 1:
+            # aclnnScatterAdd requires equal ranks. Keep the original shapes
+            # for FlagGems and the independent CPU forward and VJP below.
+            expected = forward(
+                [ref.reshape(1) for ref in refs], dict(p, index=index.reshape(1))
+            ).reshape(x.shape)
+        else:
+            expected = forward(refs, p)
         grad = torch.tensor([9.0, 0.7], device=x.device, dtype=dtype)[1]
         grad = grad if ranks[0] == 0 else grad.unsqueeze(0)
         want = torch.autograd.grad(expected, refs, grad)
         cpu_refs = [t.detach().cpu().requires_grad_() for t in (x, src)]
         cpu_expected = forward(cpu_refs, dict(p, index=index.cpu()))
+        utils.gems_assert_close(expected.cpu(), cpu_expected, dtype, atol=TOL[dtype][1])
         cpu_want = torch.autograd.grad(cpu_expected, cpu_refs, grad.cpu())
         extra = {}
         direct = getattr(flag_gems, "scatter_add_backward")
@@ -504,12 +512,20 @@ def test_scalar_scatter_native_unsupported_gradient_shape(
         src = torch.tensor([2.0], device=x.device, dtype=dtype, requires_grad=src_grad)
         index = torch.tensor(0, device=x.device)
         extra = {}
+        if module is torch and x.device.type == "npu":
+            # CPU supports this mixed-rank forward and rejects the invalid
+            # source gradient in backward, which is the contract under test.
+            x = x.detach().cpu().requires_grad_()
+            src = src.detach().cpu().requires_grad_(src_grad)
+            index = index.cpu()
         y = getattr(module, "scatter_add")(x, dim, index, src, **extra)
         if src_grad:
             with pytest.raises(RuntimeError):
                 torch.autograd.grad(y, [x, src], torch.ones_like(y))
         else:
-            results.append(torch.autograd.grad(y, x, torch.ones_like(y))[0])
+            results.append(
+                torch.autograd.grad(y, x, torch.ones_like(y))[0].to(flag_gems.device)
+            )
     if results:
         utils.gems_assert_close(
             results[0],
