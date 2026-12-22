@@ -41,6 +41,29 @@ def test_clamp_tensor(shape, isnone, dtype):
     ref_out = torch.clamp(ref_inp, min=ref_mini, max=ref_maxi)
     res_out = flag_gems.clamp_tensor(inp, mini=mini, maxi=maxi)
 
+    if (
+        flag_gems.vendor_name == "mthreads"
+        and not utils.TO_CPU
+        and inp.ndim == 0
+        and isnone is None
+    ):
+        # Attribute any discrepancy without assuming the MUSA reference or
+        # FlagGems is correct. Keep the same operand values and dtype.
+        inp_cpu, mini_cpu, maxi_cpu = inp.cpu(), mini.cpu(), maxi.cpu()
+        cpu_out = torch.clamp(inp_cpu, min=mini_cpu, max=maxi_cpu)
+        mismatches = []
+        for name, result in (("native MUSA", ref_out), ("FlagGems", res_out)):
+            try:
+                utils.gems_assert_equal(result.cpu(), cpu_out)
+            except AssertionError as exc:
+                mismatches.append(f"{name} disagrees with CPU ATen: {exc}")
+        if mismatches:
+            pytest.fail(
+                f"input={inp_cpu.item()!r}, min={mini_cpu.item()!r}, "
+                f"max={maxi_cpu.item()!r}, dtype={dtype}\n" + "\n".join(mismatches),
+                pytrace=False,
+            )
+
     utils.gems_assert_equal(res_out, ref_out)
 
 
