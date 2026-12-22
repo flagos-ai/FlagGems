@@ -87,9 +87,7 @@ def check_backward(inp, grad_output, *, rank9_reference=None):
         cmp_actual, utils.to_reference(expected), inp.dtype, equal_nan=True
     )
     if rank9_reference is not None:
-        torch.testing.assert_close(
-            _rank9_cpu(inp), before, equal_nan=True, rtol=0, atol=0
-        )
+        utils.gems_assert_equal(_rank9_cpu(inp), before, equal_nan=True)
     elif flag_gems.vendor_name == "enflame" and inp.dim() == 9:
         torch.testing.assert_close(
             inp.detach().cpu(), before.cpu(), equal_nan=True, rtol=0, atol=0
