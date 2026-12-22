@@ -25,6 +25,7 @@ import argparse
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -44,6 +45,9 @@ DASHBOARD_LABEL = "pr-patrol"
 DASHBOARD_ISSUE_TITLE = "PR Daily Patrol Dashboard"
 STALE_DAYS_NON_DRAFT = 90
 STALE_DAYS_DRAFT = 30
+PR_PAGE_SIZE = 10
+GRAPHQL_MAX_ATTEMPTS = 3
+GRAPHQL_RETRY_HTTP_CODES = {500, 502, 503, 504}
 
 STATUS_LABELS = {
     "status/stale": (
@@ -78,9 +82,9 @@ STATUS_LABELS = {
 }
 
 OPEN_PRS_QUERY = """
-query($owner: String!,$repo: String!, $cursor: String) {
+query($owner: String!,$repo: String!, $cursor: String, $pageSize: Int!) {
   repository(owner:$owner, name: $repo) {
-    pullRequests(first: 50, states: OPEN, after:$cursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
+    pullRequests(first: $pageSize, states: OPEN, after:$cursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
       pageInfo {
         hasNextPage
         endCursor
@@ -162,7 +166,31 @@ def graphql_query(
     token: str, owner: str, repo: str, query: str, variables: Dict[str, Any]
 ) -> Dict[str, Any]:
     url = "https://api.github.com/graphql"
-    res = github_request("POST", url, token, {"query": query, "variables": variables})
+    # Retry only read-only GraphQL queries; REST mutations must not be replayed.
+    for attempt in range(1, GRAPHQL_MAX_ATTEMPTS + 1):
+        try:
+            res = github_request(
+                "POST", url, token, {"query": query, "variables": variables}
+            )
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code not in GRAPHQL_RETRY_HTTP_CODES:
+                raise
+            error = f"HTTP {exc.code}"
+            exc.close()
+            if attempt == GRAPHQL_MAX_ATTEMPTS:
+                raise
+        except (urllib.error.URLError, TimeoutError) as exc:
+            error = type(exc).__name__
+            if attempt == GRAPHQL_MAX_ATTEMPTS:
+                raise
+        delay = 2**attempt
+        print(
+            f"::warning::GraphQL request failed ({error}); "
+            f"retrying in {delay}s (attempt {attempt + 1}/{GRAPHQL_MAX_ATTEMPTS}).",
+            file=sys.stderr,
+        )
+        time.sleep(delay)
     if "errors" in res:
         raise RuntimeError(f"GraphQL errors: {res['errors']}")
     return res["data"]
@@ -572,10 +600,18 @@ def fetch_open_prs(
             owner,
             repo,
             OPEN_PRS_QUERY,
-            {"owner": owner, "repo": repo, "cursor": cursor},
+            {
+                "owner": owner,
+                "repo": repo,
+                "cursor": cursor,
+                "pageSize": (
+                    min(PR_PAGE_SIZE, max_prs - len(prs)) if max_prs else PR_PAGE_SIZE
+                ),
+            },
         )
         conn = data["repository"]["pullRequests"]
         prs.extend(conn["nodes"])
+        print(f"Fetched {len(conn['nodes'])} PRs (total: {len(prs)}).", flush=True)
         if max_prs and len(prs) >= max_prs:
             return prs[:max_prs]
         if not conn["pageInfo"]["hasNextPage"]:
