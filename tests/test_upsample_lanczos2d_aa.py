@@ -39,7 +39,10 @@ else:
     # Kunlunxin XPU downgrades fp64 tensors to fp32 (support_fp64=False), so
     # fp64 cases would be checked against an fp32 result under fp64 tolerances.
     DTYPES = [torch.float16, torch.bfloat16, torch.float32] + (
-        [torch.float64] if flag_gems.vendor_name not in ("kunlunxin", "enflame") else []
+        [torch.float64]
+        if utils.fp64_is_supported
+        and flag_gems.vendor_name not in ("kunlunxin", "enflame")
+        else []
     )
 
 
@@ -189,9 +192,11 @@ def test_upsample_lanczos2d_aa_declines_oversized_tiles():
 
 @pytest.mark.upsample_lanczos2d_aa
 def test_upsample_lanczos2d_aa_uint8_and_layout():
-    input = torch.randint(
-        0, 256, (1, 3, 11, 13), dtype=torch.uint8, device=flag_gems.device
-    ).contiguous(memory_format=torch.channels_last)
+    input = (
+        torch.randint(0, 256, (1, 3, 11, 13), dtype=torch.uint8)
+        .contiguous(memory_format=torch.channels_last)
+        .to(flag_gems.device)
+    )
     reference = _reference(utils.to_reference(input), (7, 19))
     result = _run_functional_candidate(input, (7, 19))
     _assert_close(result, reference, torch.uint8)

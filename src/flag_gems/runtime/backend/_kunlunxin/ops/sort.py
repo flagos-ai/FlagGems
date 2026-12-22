@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.sort import index_autograd
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
@@ -350,142 +351,30 @@ def radix_sort_low_mem(arr, k_bits=4, descending=False):
     return arr_in.reshape(original_shape), idx_in.reshape(original_shape)
 
 
-# Elements per program along a copied row.
-_COPY_BLOCK = 1024
-# Cap on row programs; larger row counts are walked in a grid-stride loop.
-_MAX_COPY_ROWS = 65536
-
-
-def _copy_grid(shape):
-    n = shape[-1]
-    rows = 1
-    for size in shape[:-1]:
-        rows *= size
-    grid_rows = min(rows, _MAX_COPY_ROWS)
-    return n, rows, grid_rows, (grid_rows, triton.cdiv(n, _COPY_BLOCK))
-
-
-@libentry()
-@triton.jit
-def _strided_copy_kernel(
-    src_ptr,
-    dst_ptr,
-    N,
-    M,
-    GRID_ROWS,
-    OUTER_SHAPE: tl.constexpr,
-    OUTER_STRIDES: tl.constexpr,
-    INNER_STRIDE: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    """Copy `src` into a contiguous `dst`, reading through `OUTER_STRIDES`.
-
-    Each program processes whole logical rows: a flat offset vector decoded
-    with `%`/`//` was miscompiled on XPU at row boundaries (the lanes of the
-    chunk crossing the boundary loaded from wrong addresses), while the
-    monotonic addresses inside one row are handled correctly.
-    """
-    pid = tl.program_id(0)
-    pid_n = tl.program_id(1)
-    col = pid_n * BLOCK + tl.arange(0, BLOCK)
-    mask = col < N
-    col_safe = tl.minimum(col, N - 1)
-    for row in range(pid, M, GRID_ROWS):
-        rem = row
-        base = tl.zeros((), tl.int32)
-        for axis in tl.static_range(len(OUTER_SHAPE) - 1, -1, -1):
-            coord = rem % OUTER_SHAPE[axis]
-            rem = rem // OUTER_SHAPE[axis]
-            base += coord * OUTER_STRIDES[axis]
-        value = tl.load(src_ptr + base + col_safe * INNER_STRIDE)
-        tl.store(dst_ptr + row * N + col, value, mask=mask)
-
-
-@libentry()
-@triton.jit
-def _strided_store_kernel(
-    src_ptr,
-    dst_ptr,
-    N,
-    M,
-    GRID_ROWS,
-    OUTER_SHAPE: tl.constexpr,
-    OUTER_STRIDES: tl.constexpr,
-    INNER_STRIDE: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    """Copy a contiguous `src` into `dst`, writing through `OUTER_STRIDES`."""
-    pid = tl.program_id(0)
-    pid_n = tl.program_id(1)
-    col = pid_n * BLOCK + tl.arange(0, BLOCK)
-    mask = col < N
-    col_safe = tl.minimum(col, N - 1)
-    for row in range(pid, M, GRID_ROWS):
-        rem = row
-        base = tl.zeros((), tl.int32)
-        for axis in tl.static_range(len(OUTER_SHAPE) - 1, -1, -1):
-            coord = rem % OUTER_SHAPE[axis]
-            rem = rem // OUTER_SHAPE[axis]
-            base += coord * OUTER_STRIDES[axis]
-        value = tl.load(src_ptr + row * N + col_safe)
-        tl.store(dst_ptr + base + col_safe * INNER_STRIDE, value, mask=mask)
-
-
-def _strided_copy(src, dst, shape, strides):
-    if dst.numel() == 0:
-        return dst
-    n, m, grid_rows, grid = _copy_grid(shape)
-    with torch_device_fn.device(src.device):
-        _strided_copy_kernel[grid](
-            src,
-            dst,
-            n,
-            m,
-            grid_rows,
-            tuple(shape[:-1]),
-            tuple(strides[:-1]),
-            strides[-1],
-            BLOCK=_COPY_BLOCK,
+def _check_dim(dim, ndim):
+    """Reject out-of-range dims exactly like torch (also for 0-d inputs)."""
+    if dim < -max(ndim, 1) or dim >= max(ndim, 1):
+        raise IndexError(
+            f"Dimension out of range (expected to be in range of "
+            f"[{-max(ndim, 1)}, {max(ndim, 1) - 1}], but got {dim})"
         )
-    return dst
-
-
-def _strided_store(src, dst, shape, strides):
-    if src.numel() == 0:
-        return dst
-    n, m, grid_rows, grid = _copy_grid(shape)
-    with torch_device_fn.device(src.device):
-        _strided_store_kernel[grid](
-            src,
-            dst,
-            n,
-            m,
-            grid_rows,
-            tuple(shape[:-1]),
-            tuple(strides[:-1]),
-            strides[-1],
-            BLOCK=_COPY_BLOCK,
-        )
-    return dst
 
 
 def _permute_copy_to_last(inp, dim):
-    """Materialize a dim-last view without routing a strided copy through copy_."""
+    """Materialize a dim-last view as a contiguous tensor.
+
+    The pointwise StridedBuffer copy mis-copies multi-row transposes such as
+    (1025, 3) -> (3, 1025) (row 1+ read from the wrong offsets), so use the
+    contiguous() copy path for every dtype.
+    """
     order = [i for i in range(inp.ndim) if i != dim] + [dim]
-    shape = tuple(inp.shape[i] for i in order)
-    strides = tuple(inp.stride()[i] for i in order)
-    out = torch.empty(shape, dtype=inp.dtype, device=inp.device)
-    _strided_copy(inp, out, shape, strides)
-    return out, order
+    return inp.permute(order).contiguous(), order
 
 
 def _permute_copy_from_last(inp, out_shape, order):
     """Copy a dim-last result into the original contiguous dimension order."""
-    out = torch.empty(out_shape, dtype=inp.dtype, device=inp.device)
-    shape = tuple(out_shape[i] for i in order)
-    strides = tuple(out.stride()[i] for i in order)
-    _strided_store(inp, out, shape, strides)
-    return out
+    inv_order = [order.index(i) for i in range(len(order))]
+    return inp.permute(inv_order).contiguous()
 
 
 @libentry()
@@ -524,33 +413,23 @@ def sort_kernel(
 
 def sort(inp, dim=-1, descending=False):
     logger.debug("GEMS_KUNLUNXIN SORT")
-    if inp.ndim == 0:
-        return inp.clone(), torch.zeros_like(inp, dtype=torch.int64)
-    sort_elem_cnt = inp.shape[dim]
-    if sort_elem_cnt == 0 or inp.numel() == 0:
-        return inp, torch.empty_like(inp, dtype=torch.int64)
-    if sort_elem_cnt == 1:
-        indices = torch.empty_like(inp, dtype=torch.int64)
-        with torch_device_fn.device(inp.device):
-            init_indices_kernel[(triton.cdiv(inp.numel(), 256),)](
-                indices, inp.numel(), 1, BLOCK_SIZE=256
-            )
-        return inp, indices
-
     return sort_stable(inp, stable=True, dim=dim, descending=descending)
 
 
 def sort_stable(inp, *, stable, dim=-1, descending=False):
     logger.debug("GEMS_KUNLUNXIN SORT_STABLE")
-    # Validate the axis before any early return: a 0-dim input or an empty
-    # row still has to reject an out-of-range dim like ATen does.
-    rank = max(inp.ndim, 1)
-    if dim < -rank or dim >= rank:
-        raise IndexError(
-            f"Dimension out of range (expected to be in range of [{-rank}, {rank - 1}], but got {dim})"
-        )
+    return index_autograd(
+        "sort",
+        _sort_stable_forward,
+        [inp],
+        {"stable": bool(stable), "dim": dim, "descending": descending},
+    )
+
+
+def _sort_stable_forward(inp, *, stable, dim=-1, descending=False):
     # We only implement stable radix sort here
     _ = stable
+    _check_dim(dim, inp.ndim)
     if inp.ndim == 0:
         return inp.clone(), torch.zeros_like(inp, dtype=torch.int64)
     sort_elem_cnt = inp.shape[dim]
