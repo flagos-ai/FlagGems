@@ -22,6 +22,7 @@ import triton.language as tl
 from triton.language.extra.cann import extension as _al
 
 from flag_gems.ops.scatter_reduce import (
+    _scatter_autograd,
     _scatter_reduce_high_rank,
     _scatter_reduce_prod_scan,
 )
@@ -761,6 +762,13 @@ def _scatter_reduce_with_segments(inp, dim, index, src, reduce, include_self):
 def scatter_reduce(inp, dim, index, src, reduce, *, include_self=True):
     logger.debug("GEMS_ASCEND SCATTER_REDUCE")
     if torch.is_grad_enabled() and (inp.requires_grad or src.requires_grad):
+        if reduce == "prod":
+            # The generic product CAS uses pointer bitcasts unsupported by CANN.
+            return _scatter_autograd(
+                _scatter_reduce_with_segments,
+                [inp, src],
+                dict(dim=dim, index=index, reduce=reduce, include_self=include_self),
+            )
         return _generic_scatter_reduce(
             inp, dim, index, src, reduce, include_self=include_self
         )
