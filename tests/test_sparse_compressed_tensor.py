@@ -23,9 +23,9 @@ from . import accuracy_utils as utils
 
 
 def _make_compressed(shape, dtype, layout, blocksize=(16, 16)):
-    """Build a compressed sparse tensor of the requested layout on the device."""
-    x = torch.randn(shape, dtype=dtype, device=flag_gems.device)
-    mask = torch.rand(shape, device=flag_gems.device) < 0.3
+    """Build compressed fixtures independently of device sparse conversion."""
+    x = torch.randn(shape, dtype=dtype, device="cpu")
+    mask = torch.rand(shape, device="cpu") < 0.3
     if layout in (torch.sparse_bsr, torch.sparse_bsc):
         return (x * mask).to_sparse(layout=layout, blocksize=blocksize)
     return (x * mask).to_sparse(layout=layout)
@@ -50,15 +50,13 @@ def _sparse_compressed_tensor_ref(c_indices, p_indices, values, size, layout):
     )
 
 
-def _assert_compressed_close(res_out, ref_out, dtype):
+def _assert_compressed_equal(res_out, ref_out):
     assert res_out.layout == ref_out.layout
     assert res_out.shape == ref_out.shape
-
-    res_dense = res_out.to_dense()
-    ref_dense = ref_out.to_dense()
-    if not utils.TO_CPU:
-        ref_dense = ref_dense.to(flag_gems.device)
-    utils.gems_assert_close(res_dense, ref_dense, dtype)
+    for actual, expected in zip(
+        _compressed_components(res_out), _compressed_components(ref_out)
+    ):
+        utils.gems_assert_equal(actual, expected)
 
 
 @pytest.mark.sparse_compressed_tensor
@@ -75,10 +73,15 @@ def test_sparse_compressed_tensor_explicit_size(shape, dtype, layout):
 
     ref_out = _sparse_compressed_tensor_ref(c_indices, p_indices, values, shape, layout)
     res_out = flag_gems.sparse_compressed_tensor(
-        c_indices, p_indices, values, size=shape, dtype=dtype, layout=layout
+        c_indices.to(flag_gems.device),
+        p_indices.to(flag_gems.device),
+        values.to(flag_gems.device),
+        size=shape,
+        dtype=dtype,
+        layout=layout,
     )
 
-    _assert_compressed_close(res_out, ref_out, dtype)
+    _assert_compressed_equal(res_out, ref_out)
 
 
 @pytest.mark.sparse_compressed_tensor
@@ -101,10 +104,14 @@ def test_sparse_compressed_tensor_infer_size(shape, dtype, layout):
         layout=layout,
     )
     res_out = flag_gems.sparse_compressed_tensor(
-        c_indices, p_indices, values, dtype=dtype, layout=layout
+        c_indices.to(flag_gems.device),
+        p_indices.to(flag_gems.device),
+        values.to(flag_gems.device),
+        dtype=dtype,
+        layout=layout,
     )
 
-    _assert_compressed_close(res_out, ref_out, dtype)
+    _assert_compressed_equal(res_out, ref_out)
 
 
 @pytest.mark.sparse_compressed_tensor
@@ -116,7 +123,11 @@ def test_sparse_compressed_tensor_rejects_bad_layout(dtype):
 
     with pytest.raises(RuntimeError):
         flag_gems.sparse_compressed_tensor(
-            c_indices, p_indices, values, size=(256, 256), layout=torch.sparse_coo
+            c_indices.to(flag_gems.device),
+            p_indices.to(flag_gems.device),
+            values.to(flag_gems.device),
+            size=(256, 256),
+            layout=torch.sparse_coo,
         )
 
 
