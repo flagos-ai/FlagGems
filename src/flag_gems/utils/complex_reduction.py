@@ -94,6 +94,24 @@ def _complex_product(ar, ai, av, br, bi, bv):
     return real, imag, av | bv
 
 
+@triton.jit
+def _cast_real_component(
+    real, imag, TARGET_DTYPE: tl.constexpr, ACC_DTYPE: tl.constexpr
+):
+    if TARGET_DTYPE == tl.int1:
+        return ((real != 0) | (imag != 0)).to(ACC_DTYPE)
+    elif TARGET_DTYPE == tl.uint8:
+        # c10::convert<uint8_t> converts the real component through int64
+        # to avoid backend-dependent negative float -> unsigned casts.
+        return real.to(tl.int64).to(tl.uint8).to(ACC_DTYPE)
+    elif TARGET_DTYPE == tl.float16 or TARGET_DTYPE == tl.bfloat16:
+        # c10::Half/BFloat16 constructors take float. Preserve the
+        # intermediate rounding when the source component is FP64.
+        return real.to(tl.float32).to(TARGET_DTYPE).to(ACC_DTYPE)
+    else:
+        return real.to(TARGET_DTYPE).to(ACC_DTYPE)
+
+
 @libentry()
 @triton.jit
 def _reduce_complex_tile(
@@ -139,18 +157,7 @@ def _reduce_complex_tile(
         imag = -imag
     acc_dtype: tl.constexpr = partial.dtype.element_ty
     if FIRST_STAGE:
-        if TARGET_DTYPE == tl.int1:
-            real = ((real != 0) | (imag != 0)).to(acc_dtype)
-        elif TARGET_DTYPE == tl.uint8:
-            # c10::convert<uint8_t> converts the real component through int64
-            # to avoid backend-dependent negative float -> unsigned casts.
-            real = real.to(tl.int64).to(tl.uint8).to(acc_dtype)
-        elif TARGET_DTYPE == tl.float16 or TARGET_DTYPE == tl.bfloat16:
-            # c10::Half/BFloat16 constructors take float. Preserve the
-            # intermediate rounding when the source component is FP64.
-            real = real.to(tl.float32).to(TARGET_DTYPE).to(acc_dtype)
-        else:
-            real = real.to(TARGET_DTYPE).to(acc_dtype)
+        real = _cast_real_component(real, imag, TARGET_DTYPE, acc_dtype)
         if OUTPUT_COMPLEX:
             imag = imag.to(TARGET_DTYPE).to(acc_dtype)
     else:
@@ -204,6 +211,7 @@ def _xpu_short_complex_rows(
     NEG: tl.constexpr,
     PRODUCT: tl.constexpr,
     OUTPUT_COMPLEX: tl.constexpr,
+    TARGET_DTYPE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     # On XPU a padded tuple reduction can drop non-leading values of a
@@ -211,12 +219,13 @@ def _xpu_short_complex_rows(
     rows = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     active = rows < M
     offset = 2 * _strided_offset(rows, ROW_SHAPE, ROW_STRIDES)
-    real = tl.full((BLOCK,), 0, tl.float32)
-    imag = tl.full((BLOCK,), 0, tl.float32)
+    acc_dtype: tl.constexpr = partial.dtype.element_ty
+    real = tl.full((BLOCK,), 0, acc_dtype)
+    imag = tl.full((BLOCK,), 0, acc_dtype)
     for col in tl.static_range(WIDTH):
         address = source + offset + 2 * col * STRIDE
         a = tl.load(address, active, other=0)
-        if OUTPUT_COMPLEX:
+        if OUTPUT_COMPLEX or TARGET_DTYPE == tl.int1:
             b = tl.load(address + 1, active, other=0)
             if CONJ:
                 b = -b
@@ -224,6 +233,9 @@ def _xpu_short_complex_rows(
             b = tl.full((BLOCK,), 0, tl.float32)
         if NEG:
             a, b = -a, -b
+        if not OUTPUT_COMPLEX:
+            a = _cast_real_component(a, b, TARGET_DTYPE, acc_dtype)
+            b = tl.full((BLOCK,), 0, acc_dtype)
         if col == 0:
             real, imag = a, b
         elif PRODUCT:
@@ -403,9 +415,16 @@ def complex_reduction(inp, dim, keepdim, *, dtype, operation, out=None):
                         xpu
                         and first_stage
                         and inp.dtype == torch.complex64
-                        # Casting complex64 to FP32 projects each element
-                        # onto its real component before reducing.
-                        and dtype in (torch.complex64, torch.float32)
+                        # Cast each live element before folding, including
+                        # both components when converting to bool.
+                        and dtype
+                        in (
+                            torch.complex64,
+                            torch.float32,
+                            torch.int16,
+                            torch.uint8,
+                            torch.bool,
+                        )
                         and M > 1
                         and len(red_shape) == 1
                         and 2 <= N <= 8
@@ -422,6 +441,7 @@ def complex_reduction(inp, dim, keepdim, *, dtype, operation, out=None):
                             NEG=inp.is_neg(),
                             PRODUCT=operation == "prod",
                             OUTPUT_COMPLEX=dtype.is_complex,
+                            TARGET_DTYPE=_TRITON_DTYPE[component_dtype],
                             BLOCK=128,
                             num_warps=4,
                             enable_fp_fusion=False,
