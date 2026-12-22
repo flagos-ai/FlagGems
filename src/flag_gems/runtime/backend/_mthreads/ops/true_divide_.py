@@ -43,9 +43,7 @@ from flag_gems.ops.true_divide_ import (
 )
 from flag_gems.runtime import torch_device_fn
 
-logger = logging.getLogger(
-    f'flag_gems.runtime.backend._mthreads.ops.{__name__.split(".")[-1]}'
-)
+logger = logging.getLogger(__name__)
 
 # Moore Threads hardware does not support fp64.
 _SUPPORTED_DTYPES = {torch.float16, torch.bfloat16, torch.float32}
@@ -57,7 +55,7 @@ _INT32_MAX = 0x7FFFFFFF
 _DIV_LOG = "GEMS_MTHREADS TRUE_DIVIDE_"
 _DEBUG = logging.DEBUG
 
-_log = logging.getLogger(__name__)
+_log = logger
 # Loggers used by the vendor / canonical operator modules for the same contract.
 _log_vendor = logging.getLogger("flag_gems.runtime.backend._mthreads.ops.div")
 _log_canon = logging.getLogger("flag_gems.ops.true_divide_")
