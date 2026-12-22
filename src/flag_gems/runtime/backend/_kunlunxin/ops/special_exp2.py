@@ -148,10 +148,13 @@ def _special_exp2_func_large_fp32(x):
 # exponential keeps the whole math path vectorized (the bigcore path spends
 # ~0.035 ms per scalar op: cvt-in, mul, exp, cvt-out, plus DMA). The SDNN
 # activation table is an interpolated approximation, accurate enough for the
-# 16-bit tolerances (fp32 keeps the exact pointwise path). exp_range bounds the
-# table to the exp argument range each dtype can actually produce finite
-# outputs in: [-16, 16] for fp16 (the dtype overflows above 2^16) and
-# [-88, 88] for bf16 (covers the full finite bf16 range up to 2^127).
+# 16-bit tolerances (fp32 keeps the exact pointwise path). The kernels compute
+# tl.exp(x * ln2), so exp_range bounds the argument of tl.exp (x * ln2): fp16
+# overflows above ln(65504) ~= 11.09 and reaches the smallest subnormal near
+# ln(2**-24) ~= -16.6, so [-16, 16] covers finite fp16 arguments (clamped
+# out-of-range tails still map to inf / subnormal within dtype tolerance);
+# bf16 overflows above ln(3.39e38) ~= 88.7, so [-88, 88] covers its finite
+# range.
 #
 # The fp16 tile needs `tle.pipe`: without it the f16 UniSRAM layout is not
 # lowered to the f32 layout the elementwise ops expect and the values are
