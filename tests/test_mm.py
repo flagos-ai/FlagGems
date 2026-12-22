@@ -922,6 +922,29 @@ def test_mm_mthreads_small_m_vendor_delegation(monkeypatch, use_out, caplog):
 
 
 @pytest.mark.mm
+@pytest.mark.parametrize("use_out", [False, True])
+@pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="MThreads mm")
+def test_mm_mthreads_tiny_m_vendor_delegation_numerical(use_out):
+    """The real tiny-M vendor delegation path matches an FP32 reference."""
+    dtype = torch.bfloat16
+    M, K, N = 128, 512, 512
+    ops = flag_gems.mm.__globals__
+    assert ops["_NATIVE_MM"] is not None
+    assert ops["_NATIVE_MM_OUT"] is not None
+
+    a = torch.randn((M, K), dtype=dtype, device=flag_gems.device) * 0.1
+    b = (torch.randn((N, K), dtype=dtype, device=flag_gems.device) * 0.1).t()
+    ref = torch.mm(utils.to_reference(a, True), utils.to_reference(b, True))
+    out = torch.empty((M, N), dtype=dtype, device=flag_gems.device) if use_out else None
+
+    result = flag_gems.mm_out(a, b, out=out) if use_out else flag_gems.mm(a, b)
+
+    utils.gems_assert_close(result, ref, dtype, reduce_dim=K, atol=_mm_atol_base())
+    if use_out:
+        assert result is out
+
+
+@pytest.mark.mm
 @pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="MThreads mm")
 def test_mm_mthreads_logs_flag_gems_execution(monkeypatch, caplog):
     caplog.set_level(logging.DEBUG)
