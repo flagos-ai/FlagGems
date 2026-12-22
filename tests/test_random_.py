@@ -62,18 +62,6 @@ def _sample(size, dtype, low=None, high=None, bare=False):
     return x
 
 
-def _reference_sample(size, dtype, low=None, high=None, bare=False):
-    """Draw ``size`` samples with the native implementation."""
-    x = torch.empty(size, dtype=dtype, device=flag_gems.device)
-    if bare:
-        x.random_()
-    elif low is None:
-        x.random_(high)
-    else:
-        x.random_(low, high)
-    return x
-
-
 def _assert_integer_interval(x, low, high):
     """Every sample is an integer in ``[low, high)``."""
     values = utils.to_reference(x.detach(), upcast=True)
@@ -203,10 +191,14 @@ def test_random_matches_reference_moments(dtype):
     """The sampled moments agree with a native run over the same interval."""
     low, high = -50, 50
     res = _sample(SAMPLE_SIZE, dtype, low, high)
-    ref = _reference_sample(SAMPLE_SIZE, dtype, low, high)
+    # The native Ascend float overload has different sampling semantics.
+    ref_device = (
+        "cpu" if utils.TO_CPU or flag_gems.vendor_name == "ascend" else res.device
+    )
+    ref = torch.empty_like(res, device=ref_device).random_(low, high)
 
-    res_f = utils.to_reference(res.detach(), upcast=True)
-    ref_f = utils.to_reference(ref.detach(), upcast=True)
+    res_f = utils.to_reference(res.detach().to(ref.device), upcast=True)
+    ref_f = utils.to_reference(ref, upcast=True)
     expected_var = ((high - low) ** 2 - 1) / 12.0
     mean_stderr = math.sqrt(2 * expected_var / SAMPLE_SIZE)
 
