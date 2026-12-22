@@ -45,6 +45,14 @@ def value(shape, dtype, strided):
     return x[..., 1] if strided else x
 
 
+def _ascend_reference_inputs(grad, saved, destination):
+    # CPU SiLU backward rounds in the promoted input dtype. The accelerator
+    # grad_input overload converts both operands to the destination first.
+    if destination is None:
+        return grad.cpu(), saved.cpu()
+    return grad.cpu().to(destination), saved.cpu().to(destination)
+
+
 def check(op, x, g, **kw):
     xref = x.detach().requires_grad_()
     expected = torch.autograd.grad(native("silu", xref, **kw), xref, g)[0]
@@ -161,7 +169,7 @@ def test_backward_mixed_dtype_contract(grad_dtype, saved_dtype, destination, lay
     if flag_gems.vendor_name == "ascend":
         # torch_npu's native silu_backward lacks mixed-dtype/out support; use
         # the CPU native implementation as the reference baseline.
-        grad_ref, x_ref = grad.cpu(), x.cpu()
+        grad_ref, x_ref = _ascend_reference_inputs(grad, x, destination)
     else:
         grad_ref, x_ref = grad, x
     if destination is None:
@@ -215,7 +223,7 @@ def test_backward_integral_promotion(pair, destination, layout):
         grad = grad[:1]
     aten = torch.ops.aten.silu_backward
     if flag_gems.vendor_name == "ascend":
-        grad_ref, x_ref = grad.cpu(), x.cpu()
+        grad_ref, x_ref = _ascend_reference_inputs(grad, x, destination)
     else:
         grad_ref, x_ref = grad, x
     if destination is None and (
@@ -427,7 +435,7 @@ def test_native_out(op, dtype, target_dtype, layout):
         else torch.empty((31, 2), device=g.device, dtype=target_dtype)[:, 1]
     )
     if flag_gems.vendor_name == "ascend":
-        ref_args = [a.cpu() for a in args]
+        ref_args = _ascend_reference_inputs(g, x, target_dtype)
     else:
         ref_args = args
     expected = torch.empty(31, device=ref_args[0].device, dtype=target_dtype)
