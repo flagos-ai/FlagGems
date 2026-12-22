@@ -165,14 +165,24 @@ def _integral_destination_reference_ok(device, dtype):
 def _native_float64_reference_ok():
     """Whether the device's native softplus reference can run on float64.
 
-    The float64 cases of the tests below are only meaningful with a float64
-    reference on the device.  An accelerator without a float64 softplus kernel
-    cannot provide one, so those cases are skipped there instead of failing on
-    the reference.  This is a capability probe of the reference implementation,
-    never a vendor list.
+    A device whose native softplus / softplus_backward rejects float64 has no
+    float64 baseline for the float64 cases below: the cases that compare
+    against the on-device reference fail on the reference itself, and the
+    device's Triton compiler rejects float64 in the kernel as well (seen on
+    the Ascend runner: ``unsupported datatype for arith::ExtFOp to hfusion``).
+    Those cases are skipped on such a device.  This is a capability probe of
+    the reference implementation, never a vendor list.
     """
+    aten = torch.ops.aten.softplus_backward
+    device = flag_gems.device
     try:
-        native("softplus", torch.zeros(1, device=flag_gems.device, dtype=torch.float64))
+        native("softplus", torch.zeros(1, device=device, dtype=torch.float64))
+        aten.default(
+            torch.zeros(1, device=device, dtype=torch.float64),
+            torch.zeros(1, device=device, dtype=torch.float64),
+            1.0,
+            20.0,
+        )
     except Exception:  # noqa: BLE001 - any refusal means "not supported"
         return False
     return True
@@ -321,6 +331,10 @@ def test_backward_mixed_dtype_contract(grad_dtype, saved_dtype, destination, lay
             "non-FP64 dtype and equal shape; it rejects mixed dtype, float64, "
             "broadcast inputs and float64 destinations"
         )
+    if torch.float64 in (grad_dtype, saved_dtype, destination) and not (
+        _native_float64_reference_ok()
+    ):
+        pytest.skip("the device native softplus reference has no float64 kernel")
     shape = (3, 5)
     x = torch.linspace(
         -1.1, 1.1, 15, device=flag_gems.device, dtype=saved_dtype
@@ -374,6 +388,8 @@ def test_backward_integral_promotion(pair, destination, layout):
             "enflame GCU aten reference softplus_backward does not accept "
             "integral or integral-promoted inputs"
         )
+    if torch.float64 in (*pair, destination) and not _native_float64_reference_ok():
+        pytest.skip("the device native softplus reference has no float64 kernel")
     grad_dtype, saved_dtype = pair
     base = torch.arange(30, device=flag_gems.device).reshape(3, 10)
     grad = (base % 3).to(grad_dtype)
@@ -435,7 +451,7 @@ def test_backward_scalar_precision(dtype, parameter, layout, target_dtype):
             "enflame GCU aten reference softplus_backward rejects float64 "
             "inputs and float64 destinations (no native FP64 arithmetic)"
         )
-    if dtype == torch.float64 and not _native_float64_reference_ok():
+    if torch.float64 in (dtype, target_dtype) and not _native_float64_reference_ok():
         pytest.skip("the device native softplus reference has no float64 kernel")
     threshold = 1.23456789012345
     boundary = threshold / parameter
