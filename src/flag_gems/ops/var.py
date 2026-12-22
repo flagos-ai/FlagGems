@@ -107,20 +107,31 @@ def var_kernel_2(
     BLOCK_NUM,
     BLOCK_N: tl.constexpr,
 ):
-    offset = tl.arange(0, BLOCK_N)
-    mask = offset < BLOCK_NUM
-    Acc = Acc + offset
-    Average = Average + offset
-    Count = Count + offset
-    acc = tl.load(Acc, mask, other=0.0).to(tl.float32)
-    average = tl.load(Average, mask, other=0.0).to(tl.float32)
-    count = tl.load(Count, mask, other=0.0).to(tl.float32)
+    # Bound the live partials even when the full reduction spans many blocks.
+    # Ascend cannot fit a vector covering every block in its unified buffer.
+    TILE: tl.constexpr = 1024 if BLOCK_N > 1024 else BLOCK_N
+    cols = tl.arange(0, TILE)
+    weighted_sum = tl.zeros([TILE], dtype=tl.float32)
+    for start in range(0, BLOCK_NUM, TILE):
+        offsets = start + cols
+        mask = offsets < BLOCK_NUM
+        average = tl.load(Average + offsets, mask, other=0.0).to(tl.float32)
+        count = tl.load(Count + offsets, mask, other=0.0).to(tl.float32)
+        weighted_sum += average * count
+    mean = tl.sum(weighted_sum, axis=0) / N
 
-    # Combine block statistics with single-input reductions. Ascend cannot
-    # lower a three-input reduce, and the last block may have fewer elements.
-    mean = tl.sum(average * count, axis=0) / N
-    delta = average - mean
-    nvar = tl.sum(acc + count * delta * delta, axis=0)
+    # Merge centered block sums using single-input reductions. The final
+    # block can be shorter, so weight each squared offset by its count.
+    partials = tl.zeros([TILE], dtype=tl.float32)
+    for start in range(0, BLOCK_NUM, TILE):
+        offsets = start + cols
+        mask = offsets < BLOCK_NUM
+        acc = tl.load(Acc + offsets, mask, other=0.0).to(tl.float32)
+        average = tl.load(Average + offsets, mask, other=0.0).to(tl.float32)
+        count = tl.load(Count + offsets, mask, other=0.0).to(tl.float32)
+        delta = average - mean
+        partials += acc + count * delta * delta
+    nvar = tl.sum(partials, axis=0)
 
     var = nvar / (N - correction)
     tl.store(Var, var)
