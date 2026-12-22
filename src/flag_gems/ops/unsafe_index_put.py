@@ -154,6 +154,7 @@ def generate_index_put_kernel(
             "M,",
             "N,",
             "IS_ACCUMULATE: tl.constexpr,",
+            "SINGLE: tl.constexpr,",
             f"BLOCK_SIZE0: tl.constexpr = {256 if inp_rank == indices_len else 2},",
             "BLOCK_SIZE1: tl.constexpr = 2048,",
         ]
@@ -165,7 +166,16 @@ def generate_index_put_kernel(
         if inp_rank == indices_len:
             # Fully indexed elements have no trailing slice. A 1-D tile
             # avoids a degenerate [BLOCK_SIZE0, 1] scatter on Ascend.
-            code.writeline("offset0 = pid0 * BLOCK_SIZE0 + tl.arange(0, BLOCK_SIZE0)")
+            # A single fully indexed update has scalar pointers. Do not
+            # broadcast them into a masked vector of identical addresses.
+            code.writeline("if SINGLE:")
+            with code.indent():
+                code.writeline("offset0 = pid0")
+            code.writeline("else:")
+            with code.indent():
+                code.writeline(
+                    "offset0 = pid0 * BLOCK_SIZE0 + tl.arange(0, BLOCK_SIZE0)"
+                )
             code.writeline("offset1 = 0")
         else:
             code.writeline("pid1 = ext.program_id(axis=1)")
@@ -269,7 +279,12 @@ def generate_index_put_wrapper(
                 f"values_stride[{i}],"
                 for i in range(index_rank + inp_rank - indices_len)
             ]
-            args += ["M,", "N,", "accumulate==True,"]
+            args += [
+                "M,",
+                "N,",
+                "accumulate==True,",
+                "M == 1," if inp_rank == indices_len else "False,",
+            ]
             code.writelines(args)
         code.writeline(")")
         code.writeline("return input")
