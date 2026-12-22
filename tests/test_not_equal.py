@@ -228,6 +228,17 @@ def test_not_equal_spec_broadcast(shape_pair, dtype):
 
 
 @pytest.mark.not_equal
+def test_not_equal_strided_tensor_and_scalar():
+    inp = (
+        torch.tensor([[0, 1, 0], [1, 0, 1]], dtype=torch.int32).to(flag_gems.device).t()
+    )
+    other = torch.zeros((1, inp.shape[1]), dtype=inp.dtype, device=inp.device)
+    expected = inp.cpu() != 0
+    utils.gems_assert_equal(flag_gems.not_equal(inp, other), expected)
+    utils.gems_assert_equal(flag_gems.not_equal(inp, 0), expected)
+
+
+@pytest.mark.not_equal
 @pytest.mark.parametrize("value_range", SPEC_VALUE_RANGES)
 @pytest.mark.parametrize("dtype", SPEC_FLOAT_DTYPES + SPEC_INT_DTYPES)
 def test_not_equal_spec_identical(dtype, value_range):

@@ -182,6 +182,25 @@ def test_dist_negative_p(p, dtype):
     utils.gems_assert_close(out, ref_out, dtype)
 
 
+# Negative general p on zero differences: every term is inf, the sum is inf,
+# and inf ** (1 / p) with negative exponent must reduce to 0 (not 0 * inf NaN).
+@pytest.mark.dist
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend",
+    reason="Ascend-specific negative-p non-finite final power regression",
+)
+@pytest.mark.parametrize("p", [-0.3, -2.0])
+def test_dist_negative_p_zero_inputs(p):
+    x = torch.zeros(8, device=flag_gems.device, dtype=torch.float32)
+    y = torch.zeros_like(x)
+
+    ref_out = torch.dist(x.cpu().double(), y.cpu().double(), p)
+
+    out = flag_gems.dist(x, y, p)
+
+    utils.gems_assert_close(out, ref_out, torch.float32)
+
+
 # float64 accuracy: fp64 inputs must be accumulated in fp64, not silently
 # downcast to fp32. Covers the fast paths (p = 2 / 1 / inf / -inf) and a
 # general p, on both the single-kernel and the two-stage reduction paths.

@@ -69,6 +69,7 @@ the rows above were validated on the bool-out profile):
       CHUNK=131072 (interleaved loses 5/5 at 2^26/2^27 there).
 """
 
+import importlib
 import logging
 import time
 
@@ -77,9 +78,12 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.gt import gt_func, gt_func_scalar
+from flag_gems.utils.comparison import check_comparison_write
 from flag_gems.utils.scalar_utils import wrap_scalar_to_dtype
 
 logger = logging.getLogger(__name__)
+
+_COMMON_GT = importlib.import_module("flag_gems.ops.gt")
 
 _FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 _SMALL_N = 2**16
@@ -427,20 +431,6 @@ def gt_scalar(A, B):
     return out
 
 
-def _gt_check_inplace_leaf(A):
-    if not A.requires_grad:
-        return
-    if A.is_leaf:
-        raise RuntimeError(
-            "a leaf Variable that requires grad is being used in an in-place operation"
-        )
-    base = A._base
-    if base is not None and base.is_leaf and base.requires_grad:
-        raise RuntimeError(
-            "a view of a leaf Variable that requires grad is being used in an in-place operation"
-        )
-
-
 def _gt_write_inplace_tensor(A, B):
     # Strided receivers go through a contiguous staging buffer: the pointwise
     # block-pointer write-back can miscompute lanes of a strided out0. The
@@ -470,35 +460,25 @@ def _gt_write_inplace_scalar(A, B):
         A.data.copy_(staging)
 
 
-_ZERO_GRAD_CACHE = {}
-
-
-def _zero_grad(shape, dtype, device):
-    key = (tuple(shape), dtype, device)
-    zero = _ZERO_GRAD_CACHE.get(key)
-    if zero is None:
-        zero = torch.zeros(shape, dtype=dtype, device=device)
-        _ZERO_GRAD_CACHE[key] = zero
-    return zero
-
-
 class _GtInplaceTensor(torch.autograd.Function):
     @staticmethod
     def forward(ctx, A, B):
         ctx.mark_dirty(A)
         _gt_write_inplace_tensor(A, B)
-        ctx.save_for_backward(B)
+        ctx.other_shape = B.shape if ctx.needs_input_grad[1] else None
+        ctx.other_dtype = B.dtype if ctx.needs_input_grad[1] else None
         return A
 
     @staticmethod
     def backward(ctx, grad_out):
-        (B,) = ctx.saved_tensors
-        grad_a = (
-            _zero_grad(grad_out.shape, grad_out.dtype, grad_out.device)
-            if grad_out is not None
-            else None
+        if grad_out is None:
+            return None, None
+        return _COMMON_GT.gt_backward_(
+            grad_out,
+            ctx.other_shape,
+            other_dtype=ctx.other_dtype,
+            need_self=ctx.needs_input_grad[0],
         )
-        return grad_a, _zero_grad(B.shape, B.dtype, B.device)
 
 
 class _GtInplaceScalar(torch.autograd.Function):
@@ -510,10 +490,14 @@ class _GtInplaceScalar(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_out):
-        if grad_out is not None:
-            grad_a = _zero_grad(grad_out.shape, grad_out.dtype, grad_out.device)
-        else:
-            grad_a = None
+        if grad_out is None:
+            return None, None
+        grad_a, _ = _COMMON_GT.gt_backward_(
+            grad_out,
+            None,
+            other_dtype=None,
+            need_self=ctx.needs_input_grad[0],
+        )
         return grad_a, None
 
 
@@ -521,10 +505,8 @@ def gt_tensor_(A, B):
     logger.debug("GEMS_ENFLAME_GCU400 GT_TENSOR_")
     if A.device != B.device:
         B = B.to(A.device)
-    grad_enabled = torch.is_grad_enabled()
-    if grad_enabled:
-        _gt_check_inplace_leaf(A)
-    if grad_enabled and (A.requires_grad or B.requires_grad):
+    check_comparison_write(A, B)
+    if torch.is_grad_enabled() and (A.requires_grad or B.requires_grad):
         return _GtInplaceTensor.apply(A, B)
     _gt_write_inplace_tensor(A, B)
     torch.autograd.graph.increment_version(A)
@@ -533,11 +515,11 @@ def gt_tensor_(A, B):
 
 def gt_scalar_(A, B):
     logger.debug("GEMS_ENFLAME_GCU400 GT_SCALAR_ ")
+    if isinstance(B, torch.Tensor):
+        B = B.item()
     B = wrap_scalar_to_dtype(B, A.dtype)
-    grad_enabled = torch.is_grad_enabled()
-    if grad_enabled:
-        _gt_check_inplace_leaf(A)
-    if grad_enabled and A.requires_grad:
+    check_comparison_write(A, B)
+    if torch.is_grad_enabled() and A.requires_grad:
         return _GtInplaceScalar.apply(A, B)
     _gt_write_inplace_scalar(A, B)
     torch.autograd.graph.increment_version(A)
