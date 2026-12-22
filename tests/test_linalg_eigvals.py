@@ -33,6 +33,9 @@ def _sorted_eigvals(values):
     normalised before an element-wise comparison is meaningful.  Works on the
     flattened view so batched inputs sort the eigenvalue axis, not dim 0.
     """
+    if flag_gems.vendor_name == "ascend":
+        # torch_npu's aclnnIndex rejects DT_COMPLEX64, so sort on the host.
+        values = values.cpu()
     shape = values.shape
     flat = values.reshape(-1)
     ordered = flat[torch.argsort(flat.imag, stable=True)]
