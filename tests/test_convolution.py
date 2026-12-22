@@ -313,7 +313,9 @@ def test_convolution_ascend_large_grid(shape):
     inp = _t(shape, dtype=torch.float16)
     weight = torch.ones((groups, 1, 1, 1), device=DEVICE, dtype=inp.dtype)
     res = _conv(inp, weight, groups=groups)
-    utils.gems_assert_equal(res, utils.to_reference(inp))
+    # The NPU-side comparison reported a 507015 stream error in daily CI.
+    # Keep the convolution on Ascend and check the result on CPU.
+    utils.gems_assert_equal(res, inp.cpu())
 
 
 @pytest.mark.convolution

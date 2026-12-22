@@ -423,6 +423,7 @@ from .cast_Short import cast_Short  # noqa: F401
 from .cat import cat, cat_out
 from .cauchy import cauchy, cauchy_  # noqa: F401
 from .ccol_indices_copy import ccol_indices_copy, ccol_indices_copy_out  # noqa: F401
+from .cdist import _cdist_forward, cdist
 from .cdist_backward import _cdist_backward
 from .ceil import ceil, ceil_, ceil_out
 from .celu import celu, celu_
@@ -614,6 +615,7 @@ from .fractional_max_pool2d import fractional_max_pool2d, fractional_max_pool2d_
 from .fractional_max_pool3d import fractional_max_pool3d
 from .fractional_max_pool3d_backward import fractional_max_pool3d_backward
 from .frexp import frexp
+from .frobenius_norm import frobenius_norm
 from .full import full
 from .full_like import full_like
 from .fused_experts_impl import (
@@ -1314,6 +1316,7 @@ __all__ = [
     "_batch_norm_no_update",
     "_batch_norm_with_update_functional",
     "_cdist_backward",
+    "_cdist_forward",
     "_cholesky_solve_helper",
     "_chunk_cat",
     "_compute_linear_combination",
@@ -1416,7 +1419,9 @@ __all__ = [
     "_foreach_pow__Scalar",
     "_foreach_pow__ScalarList",
     "_foreach_pow_List",
+    "_foreach_pow_Scalar",
     "_foreach_pow_ScalarAndTensor",
+    "_foreach_pow_ScalarList",
     "_foreach_reciprocal",
     "_foreach_reciprocal_",
     "_foreach_round",
@@ -1651,6 +1656,7 @@ __all__ = [
     "cat_out",
     "cauchy",
     "cauchy_",
+    "cdist",
     "ceil",
     "ceil_",
     "ceil_out",
@@ -1817,6 +1823,7 @@ __all__ = [
     "fractional_max_pool3d",
     "fractional_max_pool3d_backward",
     "frexp",
+    "frobenius_norm",
     "full",
     "full_like",
     "fused_experts_impl",
