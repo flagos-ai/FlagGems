@@ -131,9 +131,18 @@ def test_clamp_tensor_(shape, isnone, dtype):
         and shape in ((), (1,))
         and isnone is None
     ):
-        # Both calls mutate their inputs. Preserve the one pre-mutation value
-        # on device so only an assertion failure copies it back for diagnosis.
-        diagnostic_input = ref_inp.clone()
+        cpu_oracle = False
+        if shape == () and dtype == torch.float16:
+            mini_cpu, maxi_cpu = ref_mini.cpu(), ref_maxi.cpu()
+            if mini_cpu.item() > maxi_cpu.item():
+                # Native MUSA in-place FP16 rank-0 reverses these bounds.
+                # Keep the native oracle for all other in-place cases.
+                ref_inp, ref_mini, ref_maxi = ref_inp.cpu(), mini_cpu, maxi_cpu
+                cpu_oracle = True
+        if not cpu_oracle:
+            # Both calls mutate their inputs. Preserve the pre-mutation value
+            # on device so only an assertion failure copies it for diagnosis.
+            diagnostic_input = ref_inp.clone()
 
     ref_out = torch.clamp_(ref_inp, min=ref_mini, max=ref_maxi)
     res_out = flag_gems.clamp_tensor_(inp, mini=mini, maxi=maxi)
@@ -151,6 +160,20 @@ def test_clamp_tensor_(shape, isnone, dtype):
                 f"cpu={cpu_out.item()!r}"
             )
         raise
+
+
+@pytest.mark.clamp_tensor_
+@pytest.mark.skipif(flag_gems.vendor_name != "mthreads", reason="MUSA scalar bounds")
+def test_musa_fp16_inplace_reversed_scalar_bounds_matches_cpu():
+    ref_x = torch.tensor(-1.0263671875, dtype=torch.float16)
+    ref_min = torch.tensor(0.6572265625, dtype=torch.float16)
+    ref_max = torch.tensor(-1.1787109375, dtype=torch.float16)
+    expected = torch.clamp_(ref_x.clone(), min=ref_min, max=ref_max)
+    x, mini, maxi = (t.to(flag_gems.device) for t in (ref_x, ref_min, ref_max))
+    ptr = x.data_ptr()
+    actual = flag_gems.clamp_tensor_(x, mini=mini, maxi=maxi)
+    assert actual is x and x.data_ptr() == ptr
+    utils.gems_assert_equal(x.cpu(), expected)
 
 
 @pytest.mark.clamp_tensor
