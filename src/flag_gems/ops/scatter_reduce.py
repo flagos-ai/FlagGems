@@ -263,9 +263,29 @@ def reduce_src(
     REDUCE: tl.constexpr,
     B: tl.constexpr,
 ):
+    XTYPE: tl.constexpr = tl.float64 if S.dtype.element_ty == tl.float64 else tl.float32
+    if N == 1 and NX == 1:
+        # A scalar update has no indirect address. Vectorizing it produces
+        # a masked load from a splatted pointer that CANN cannot lower.
+        index = tl.load(I)
+        dist = tl.load(A).to(XTYPE)
+        if REDUCE == "prod":
+            value = tl.load(S).to(XTYPE)
+            zeros = tl.load(A + 2)
+            exclusive = tl.load(A + 1).to(XTYPE)
+            result = tl.where(
+                (value == 0) & (zeros == 1),
+                exclusive,
+                dist / tl.where(value == 0, 1, value),
+            )
+        elif REDUCE == "amax" or REDUCE == "amin":
+            result = (tl.load(S) == tl.load(R)).to(XTYPE) * dist
+        else:
+            result = dist
+        tl.store(DS, tl.where(index == 0, result, 0))
+        return
     i = tl.program_id(0) * B + tl.arange(0, B)
     live = i < N
-    XTYPE: tl.constexpr = tl.float64 if S.dtype.element_ty == tl.float64 else tl.float32
     index = tl.load(I + offset(i, SSHAPE, IS), live, other=0).to(tl.int64)
     coords = ()
     rem = i
