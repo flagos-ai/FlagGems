@@ -122,14 +122,16 @@ def test_random_integer_default_range(dtype):
     x = _sample(1 << 18, dtype, bare=True)
 
     if dtype == torch.int64:
-        # int64 draws the whole 64-bit word; ATen reduces it modulo 2**63.
-        _assert_integer_interval(x, 0, 2**63)
+        # The dtype already bounds the upper end at 2**63 - 1.
+        # Check the lower bound directly in int64 to keep all sample bits.
+        assert bool((x >= 0).all())
         assert x.max().item() > 2**60
     else:
         _assert_integer_interval(x, 0, int(torch.iinfo(dtype).max) + 1)
 
 
 @pytest.mark.random_
+@utils._SKIP_FP64
 def test_random_float64_default_range():
     """``float64`` samples ``[0, 2**53]`` exactly."""
     x = _sample(1 << 20, torch.float64, bare=True)
@@ -247,11 +249,14 @@ def test_random_int64_wide_interval():
     """Intervals wider than ``2**32`` stay uniform and in range."""
     x = _sample(1 << 20, torch.int64, 0, 2**40)
 
-    values = utils.to_reference(x.detach(), upcast=True)
+    values = utils.to_reference(x.detach())
     assert bool((values >= 0).all())
     assert bool((values < 2**40).all())
     # The mean of U[0, 2**40) is 2**39; allow a generous relative tolerance.
-    assert abs(values.mean().item() - 2**39) < 0.02 * 2**39
+    assert (
+        abs(utils.to_reference(values, upcast=True).mean().item() - 2**39)
+        < 0.02 * 2**39
+    )
 
 
 @pytest.mark.random_
@@ -389,7 +394,13 @@ def test_random_from_(shape, dtype):
 
 @pytest.mark.random_from_
 @pytest.mark.parametrize(
-    "dtype", [torch.float32, torch.float64, torch.int32, torch.int64]
+    "dtype",
+    [
+        torch.float32,
+        pytest.param(torch.float64, marks=utils._SKIP_FP64),
+        torch.int32,
+        torch.int64,
+    ],
 )
 def test_random_from_without_to(dtype):
     """``aten::random_.from`` with ``to=None`` keeps the ``from`` lower bound."""
