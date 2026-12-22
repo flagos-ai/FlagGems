@@ -203,6 +203,7 @@ def _xpu_short_complex_rows(
     CONJ: tl.constexpr,
     NEG: tl.constexpr,
     PRODUCT: tl.constexpr,
+    OUTPUT_COMPLEX: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     # On XPU a padded tuple reduction can drop non-leading values of a
@@ -215,9 +216,12 @@ def _xpu_short_complex_rows(
     for col in tl.static_range(WIDTH):
         address = source + offset + 2 * col * STRIDE
         a = tl.load(address, active, other=0)
-        b = tl.load(address + 1, active, other=0)
-        if CONJ:
-            b = -b
+        if OUTPUT_COMPLEX:
+            b = tl.load(address + 1, active, other=0)
+            if CONJ:
+                b = -b
+        else:
+            b = tl.full((BLOCK,), 0, tl.float32)
         if NEG:
             a, b = -a, -b
         if col == 0:
@@ -395,7 +399,13 @@ def complex_reduction(inp, dim, keepdim, *, dtype, operation, out=None):
                     if (
                         xpu
                         and first_stage
-                        and inp.dtype == dtype == torch.complex64
+                        and inp.dtype == torch.complex64
+                        # FP32 casts retain the stored real component. Reuse
+                        # this short-row fold for sum/mean, not real prod.
+                        and (
+                            dtype == torch.complex64
+                            or (xpu_sum and dtype == torch.float32)
+                        )
                         and M > 1
                         and len(red_shape) == 1
                         and 2 <= N <= 8
@@ -411,6 +421,7 @@ def complex_reduction(inp, dim, keepdim, *, dtype, operation, out=None):
                             CONJ=inp.is_conj(),
                             NEG=inp.is_neg(),
                             PRODUCT=operation == "prod",
+                            OUTPUT_COMPLEX=dtype.is_complex,
                             BLOCK=128,
                             num_warps=4,
                             enable_fp_fusion=False,
