@@ -501,10 +501,13 @@ mm_backward = getattr(
     importlib.import_module(flag_gems.mm.__module__), "mm_backward", None
 )
 requires_hopper_mm_backward = pytest.mark.skipif(
-    torch.version.cuda is None
-    or not torch.cuda.is_available()
-    or torch.cuda.get_device_capability()[0] != 9
-    or mm_backward is None,
+    (
+        torch.version.cuda is None
+        or not torch.cuda.is_available()
+        or torch.cuda.get_device_capability()[0] != 9
+        or mm_backward is None
+    )
+    and not (flag_gems.vendor_name == "enflame" and mm_backward is not None),
     reason="FlagGems mm backward requires an NVIDIA Hopper GPU",
 )
 BACKWARD_DTYPES = [torch.float32] if QUICK_MODE else utils.FLOAT_DTYPES
