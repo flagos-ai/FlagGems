@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.ops.clamp_max import _convert_scalar
+from flag_gems.utils.scalar_promotion import checked_clamp_scalar
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +64,10 @@ def clamp_max_bp(in_ptr, N, max_value, BLOCK: tl.constexpr):
 
 def clamp_max_(A, max_value):
     logger.debug("GEMS_ASCEND CLAMP_MAX_")
-    max_value = _convert_scalar(max_value, A.dtype)
+    if A.dtype.is_floating_point and isinstance(max_value, (int, float)):
+        max_value = checked_clamp_scalar(max_value, A.dtype)
+    else:
+        max_value = _convert_scalar(max_value, A.dtype)
     N = A.numel()
     if N == 0:
         return A

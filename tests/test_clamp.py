@@ -278,3 +278,19 @@ def test_clamp_scalar_checks_finite_overflow(value):
         torch.clamp_max(ref, value)
     with pytest.raises(RuntimeError):
         flag_gems.clamp_max(ref.to(flag_gems.device), value)
+
+
+@pytest.mark.clamp_max_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend scalar clamp validation"
+)
+@pytest.mark.parametrize("size", [0, 1])
+@pytest.mark.parametrize("value", [65505.0, 1e5, -1e5])
+def test_ascend_clamp_max_inplace_checks_finite_overflow(size, value):
+    ref = torch.full((size,), 65504.0, dtype=torch.float16)
+    x = ref.to(flag_gems.device)
+    with pytest.raises(RuntimeError):
+        ref.clone().clamp_max_(value)
+    with pytest.raises(RuntimeError, match="overflow"):
+        flag_gems.clamp_max_(x, value)
+    utils.gems_assert_equal(x.cpu(), ref)

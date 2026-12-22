@@ -21,6 +21,7 @@ import triton.language as tl
 
 from flag_gems.ops.clamp_max import _convert_scalar
 from flag_gems.ops.clamp_max import clamp_max as generic_clamp_max
+from flag_gems.utils.scalar_promotion import checked_clamp_scalar
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +71,10 @@ def clamp_max(A, max_value):
     logger.debug("GEMS_ASCEND CLAMP_MAX")
     if A.dtype == torch.float64 and not isinstance(max_value, torch.Tensor):
         return generic_clamp_max(A, max_value)
-    max_value = _convert_scalar(max_value, A.dtype)
+    if A.dtype.is_floating_point and isinstance(max_value, (int, float)):
+        max_value = checked_clamp_scalar(max_value, A.dtype)
+    else:
+        max_value = _convert_scalar(max_value, A.dtype)
     A_c = A.contiguous()
     out = torch.empty_like(A_c)
     numel = A_c.numel()
