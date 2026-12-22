@@ -396,3 +396,19 @@ def test_cat_ascend_trace_tiles(shapes, dim, dtype):
     out = torch.empty_like(expected)
     assert flag_gems.cat_out(xs, dim, out=out) is out
     assert torch.equal(out, expected)
+
+
+@pytest.mark.cat
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend tiled cat")
+def test_cat_ascend_trace_tile_grad():
+    xs = [
+        torch.randn((129, 16), device=flag_gems.device, dtype=torch.float16)
+        for _ in range(3)
+    ]
+    xs[0].requires_grad_()
+    xs[2].requires_grad_()
+    out = flag_gems.cat(xs, -1)
+    grad = torch.randn_like(out)
+    left, right = torch.autograd.grad(out, (xs[0], xs[2]), grad)
+    assert torch.equal(left, grad[:, :16])
+    assert torch.equal(right, grad[:, 32:])

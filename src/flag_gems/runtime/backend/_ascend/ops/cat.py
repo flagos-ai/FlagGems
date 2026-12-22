@@ -300,6 +300,25 @@ def _cat_fill_triton(out, A, dim):
             cat_offset += input_cat_size
 
 
+class _CatFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, dim, *tensors):
+        from flag_gems.ops.cat import _cat_graph_setup_context
+
+        out = _cat_impl(tensors, dim)
+        _cat_graph_setup_context(ctx, (tensors, dim), out)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad):
+        from flag_gems.ops.cat import _cat_graph_backward
+
+        # The shared backward returns a list for the tensor sequence.
+        # Function.apply takes one argument per tensor so each gets a view.
+        grads, _ = _cat_graph_backward(ctx, grad)
+        return (None, *grads)
+
+
 def cat(
     A: Union[
         Tuple[torch.Tensor, ...],
@@ -313,6 +332,8 @@ def cat(
 
     if _needs_graph_op(tuple(A)):
         return _generic_cat(A, dim)
+    if torch.is_grad_enabled() and any(t.requires_grad for t in A):
+        return _CatFunction.apply(dim, *A)
     return _cat_impl(A, dim)
 
 
