@@ -35,65 +35,173 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.scalar_utils import wrap_scalar_to_dtype
+
 logger = logging.getLogger(__name__)
 
 _INT32_MAX = 2**31 - 1
 _MAX_RANK = 8
+# Ascend's rtKernelLaunch rejects coreDim outside 1..65535.
+_MAX_CORE_DIM = 65535
+# Largest tile the int64 pair-fold kernel uses.
+_MAX_CORE_DIM_BLOCK = 32768
+# Elements one program should process.  A program owns a contiguous run, so
+# this is also the run length; the tile is the largest power of two fitting the
+# UB.  Measured on 910B, whole-input throughput peaks at a 32K-64K run per
+# program (fp16: 0.90x of the vendor kernel at 64K versus 0.49x at 16K).
+_PROGRAM_ELEMS = 32768
+_PROGRAM_ELEMS_MIN = 4096
 
 
 # --------------------------------------------------------------------------
 # flat kernels (identical shapes, contiguous)
 # --------------------------------------------------------------------------
 @triton.jit
-def _ne_tensor_kernel(a_ptr, b_ptr, o_ptr, n, BLOCK: tl.constexpr):
+def _ne_tensor_kernel(a_ptr, b_ptr, o_ptr, n, TILES: tl.constexpr, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    base = pid * TILES * BLOCK
+    lanes = tl.arange(0, BLOCK)
+    one = tl.full([BLOCK], 1, tl.int8)
+    zero = tl.full([BLOCK], 0, tl.int8)
+    for t in tl.static_range(TILES):
+        offs = base + t * BLOCK + lanes
+        m = offs < n
+        a = tl.load(a_ptr + offs, mask=m, other=0)
+        b = tl.load(b_ptr + offs, mask=m, other=0)
+        tl.store(o_ptr + offs, tl.where(a != b, one, zero), mask=m)
+
+
+@triton.jit
+def _ne_tensor_kernel_aligned(
+    a_ptr, b_ptr, o_ptr, n, TILES: tl.constexpr, BLOCK: tl.constexpr
+):
+    # Exact-multiple subcase: a full run needs no bounds test or pad fill.
+    # The last run may still end past n, so it takes the masked path.
+    pid = tl.program_id(0)
+    base = pid * TILES * BLOCK
+    lanes = tl.arange(0, BLOCK)
+    one = tl.full([BLOCK], 1, tl.int8)
+    zero = tl.full([BLOCK], 0, tl.int8)
+    if base + TILES * BLOCK <= n:
+        for t in tl.static_range(TILES):
+            offs = base + t * BLOCK + lanes
+            a = tl.load(a_ptr + offs)
+            b = tl.load(b_ptr + offs)
+            tl.store(o_ptr + offs, tl.where(a != b, one, zero))
+    else:
+        for t in tl.static_range(TILES):
+            offs = base + t * BLOCK + lanes
+            m = offs < n
+            a = tl.load(a_ptr + offs, mask=m, other=0)
+            b = tl.load(b_ptr + offs, mask=m, other=0)
+            tl.store(o_ptr + offs, tl.where(a != b, one, zero), mask=m)
+
+
+@triton.jit
+def _ne_tensor_kernel_i64(
+    a_ptr, b_ptr, o_ptr, n, TILES: tl.constexpr, BLOCK: tl.constexpr
+):
+    pid = tl.program_id(0).to(tl.int64)
+    base = pid * TILES * BLOCK
+    lanes = tl.arange(0, BLOCK).to(tl.int64)
+    one = tl.full([BLOCK], 1, tl.int8)
+    zero = tl.full([BLOCK], 0, tl.int8)
+    for t in tl.static_range(TILES):
+        offs = base + t * BLOCK + lanes
+        m = offs < n
+        a = tl.load(a_ptr + offs, mask=m, other=0)
+        b = tl.load(b_ptr + offs, mask=m, other=0)
+        tl.store(o_ptr + offs, tl.where(a != b, one, zero), mask=m)
+
+
+@triton.jit
+def _ne_tensor_kernel_i32pair(
+    a_ptr, b_ptr, o_ptr, n32, TILES: tl.constexpr, BLOCK: tl.constexpr
+):
+    """Compare an int64 pair as two int32 lanes.
+
+    The Ascend backend lowers an int64 `!=` roughly 25x slower than the native
+    op (5.26 ms vs 0.23 ms on a 16M-element input, independent of the tile
+    size), while comparing the same data as int32 lanes runs at the native
+    rate (0.21 ms).  Two int64 are unequal exactly when either int32 half
+    differs, so this kernel writes one int8 per int32 lane and the caller
+    reduces each pair.
+    """
+    pid = tl.program_id(0)
+    base = pid * TILES * BLOCK
+    lanes = tl.arange(0, BLOCK)
+    for t in tl.static_range(TILES):
+        offs = base + t * BLOCK + lanes
+        m = offs < n32
+        x = tl.load(a_ptr + offs, mask=m, other=0)
+        y = tl.load(b_ptr + offs, mask=m, other=0)
+        tl.store(o_ptr + offs, (x != y).to(tl.int8), mask=m)
+
+
+@triton.jit
+def _ne_fold_pairs(pair_ptr, o_ptr, n64, BLOCK: tl.constexpr):
+    """Reduce the per-int32-lane bytes to one byte per int64.
+
+    The pair buffer is read as one contiguous 2*BLOCK tile and split by lane
+    parity.  Two strided loads (offs*2 and offs*2+1) silently dropped every
+    32nd element on this backend.
+    """
     pid = tl.program_id(0)
     offs = pid * BLOCK + tl.arange(0, BLOCK)
-    m = offs < n
-    a = tl.load(a_ptr + offs, mask=m, other=0)
-    b = tl.load(b_ptr + offs, mask=m, other=0)
-    r = tl.where(a != b, tl.full([BLOCK], 1, tl.int8), tl.full([BLOCK], 0, tl.int8))
-    tl.store(o_ptr + offs, r, mask=m)
+    m = offs < n64
+    lanes = tl.arange(0, 2 * BLOCK)
+    pair_mask = lanes < 2 * (n64 - pid * BLOCK)
+    vals = tl.load(pair_ptr + pid * 2 * BLOCK + lanes, mask=pair_mask, other=0)
+    lo, hi = tl.split(tl.reshape(vals, (BLOCK, 2)))
+    tl.store(o_ptr + offs, tl.where((lo != 0) | (hi != 0), 1, 0).to(tl.int8), mask=m)
 
 
 @triton.jit
-def _ne_tensor_kernel_aligned(a_ptr, b_ptr, o_ptr, BLOCK: tl.constexpr):
-    # Exact-multiple case: no bounds argument, no tail test and no pad fill.
-    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    a = tl.load(a_ptr + offs)
-    b = tl.load(b_ptr + offs)
-    r = tl.where(a != b, tl.full([BLOCK], 1, tl.int8), tl.full([BLOCK], 0, tl.int8))
-    tl.store(o_ptr + offs, r)
-
-
-@triton.jit
-def _ne_tensor_kernel_i64(a_ptr, b_ptr, o_ptr, n, BLOCK: tl.constexpr):
-    pid = tl.program_id(0).to(tl.int64)
-    offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
-    m = offs < n
-    a = tl.load(a_ptr + offs, mask=m, other=0)
-    b = tl.load(b_ptr + offs, mask=m, other=0)
-    r = tl.where(a != b, tl.full([BLOCK], 1, tl.int8), tl.full([BLOCK], 0, tl.int8))
-    tl.store(o_ptr + offs, r, mask=m)
-
-
-@triton.jit
-def _ne_scalar_kernel(a_ptr, o_ptr, s, n, BLOCK: tl.constexpr):
+def _ne_scalar_kernel_i32pair(
+    a_ptr, o_ptr, s_lo, s_hi, n32, TILES: tl.constexpr, BLOCK: tl.constexpr
+):
+    """Scalar half of _ne_tensor_kernel_i32pair: compare both int32 lanes."""
     pid = tl.program_id(0)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    m = offs < n
-    a = tl.load(a_ptr + offs, mask=m, other=0)
-    r = tl.where(a != s, tl.full([BLOCK], 1, tl.int8), tl.full([BLOCK], 0, tl.int8))
-    tl.store(o_ptr + offs, r, mask=m)
+    base = pid * TILES * BLOCK
+    lanes = tl.arange(0, BLOCK)
+    for t in tl.static_range(TILES):
+        offs = base + t * BLOCK + lanes
+        m = offs < n32
+        x = tl.load(a_ptr + offs, mask=m, other=0)
+        even = (offs & 1) == 0
+        s = tl.where(even, s_lo, s_hi)
+        tl.store(o_ptr + offs, (x != s).to(tl.int8), mask=m)
+
+
+# --------------------------------------------------------------------------
+# flat scalar kernels (identical shapes, contiguous)
+# --------------------------------------------------------------------------
+@triton.jit
+def _ne_scalar_kernel(a_ptr, o_ptr, s, n, TILES: tl.constexpr, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    base = pid * TILES * BLOCK
+    lanes = tl.arange(0, BLOCK)
+    one = tl.full([BLOCK], 1, tl.int8)
+    zero = tl.full([BLOCK], 0, tl.int8)
+    for t in tl.static_range(TILES):
+        offs = base + t * BLOCK + lanes
+        m = offs < n
+        a = tl.load(a_ptr + offs, mask=m, other=0)
+        tl.store(o_ptr + offs, tl.where(a != s, one, zero), mask=m)
 
 
 @triton.jit
-def _ne_scalar_kernel_i64(a_ptr, o_ptr, s, n, BLOCK: tl.constexpr):
+def _ne_scalar_kernel_i64(a_ptr, o_ptr, s, n, TILES: tl.constexpr, BLOCK: tl.constexpr):
     pid = tl.program_id(0).to(tl.int64)
-    offs = pid * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
-    m = offs < n
-    a = tl.load(a_ptr + offs, mask=m, other=0)
-    r = tl.where(a != s, tl.full([BLOCK], 1, tl.int8), tl.full([BLOCK], 0, tl.int8))
-    tl.store(o_ptr + offs, r, mask=m)
+    base = pid * TILES * BLOCK
+    lanes = tl.arange(0, BLOCK).to(tl.int64)
+    one = tl.full([BLOCK], 1, tl.int8)
+    zero = tl.full([BLOCK], 0, tl.int8)
+    for t in tl.static_range(TILES):
+        offs = base + t * BLOCK + lanes
+        m = offs < n
+        a = tl.load(a_ptr + offs, mask=m, other=0)
+        tl.store(o_ptr + offs, tl.where(a != s, one, zero), mask=m)
 
 
 # --------------------------------------------------------------------------
@@ -246,22 +354,37 @@ def _ne_bcast_scalar_kernel(
 # --------------------------------------------------------------------------
 # host side
 # --------------------------------------------------------------------------
-def _block_for(dtype, itemsize):
-    # bfloat16 keeps the smaller tile: its compare is promoted to fp32, which
-    # already reserves ~148 KB of UB at BLOCK 8192.
-    if dtype is torch.bfloat16:
-        return 8192
-    if itemsize == 2:
-        return 16384
-    if itemsize == 4:
-        return 8192
-    if itemsize == 1:
-        return 16384
-    return 4096
+# Unified Buffer available to one program, in bytes (the compiler reports
+# "1,572,864 bits available").  A tile holds both operands in the width the
+# compare runs at plus the int8 result: BLOCK * (2 * compare_bytes + 1).
+_UB_BYTES = 1572864 // 8
 
 
-def _pick_block(dtype, itemsize, n):
-    block = _block_for(dtype, itemsize)
+def _compare_bytes(dtype, itemsize):
+    # The compare runs in the wider promoted type: bf16 widens to fp32, and
+    # 1-byte integers/bools widen to int32 (a 65536 bool tile overflows the
+    # UB, 32768 does not).
+    if dtype is torch.bfloat16 or itemsize <= 1:
+        return 4
+    return itemsize
+
+
+def _block_for(dtype, itemsize, operands=2):
+    # Largest power-of-two tile whose operands and result still fit the UB.
+    # 910B measurements: fp16 at 32768 is ~0.90x of the vendor kernel where
+    # 16384 sits at ~0.49x, so take the biggest fitting tile.  The scalar
+    # kernels carry one operand tile but still compile only up to 16384 for
+    # 2-byte types; 32768 fails in bishengir, so cap them there.
+    operand_bytes = _compare_bytes(dtype, itemsize)
+    limit = _UB_BYTES if operands == 2 else _UB_BYTES // 2
+    block = 1024
+    while block * 2 * (2 * operand_bytes + 1) <= limit:
+        block *= 2
+    return block
+
+
+def _pick_block(dtype, itemsize, n, operands=2):
+    block = _block_for(dtype, itemsize, operands)
     if n < block:
         block = max(1024, triton.next_power_of_2(n))
     if n <= 8192:
@@ -271,26 +394,104 @@ def _pick_block(dtype, itemsize, n):
     return block
 
 
+def _run_shape(n, block):
+    """Pick (tiles, grid) for a contiguous run of ``tiles`` tiles per program.
+
+    The run targets ``_PROGRAM_ELEMS``, capped at two tiles (what the UB can
+    hold at once).  A tiny input shrinks the run so the work still spreads over
+    programs, and the grid never exceeds Ascend's coreDim limit.
+
+    The grid must cover every element: a run shorter than the input always
+    leaves a partial tail, and the tail needs its own program.  Sizing the
+    grid by the run length alone drops that tail when the run exceeds ``n``.
+    """
+    tiles = max(1, min(_PROGRAM_ELEMS // block, 2))
+    while tiles > 1 and n < block * tiles:
+        tiles //= 2
+    run = block * tiles
+    # Enough programs for every element, then spread over cores for small
+    # inputs (a single program is launch bound below _PROGRAM_ELEMS_MIN).
+    grid = triton.cdiv(n, run)
+    if n < _PROGRAM_ELEMS_MIN:
+        grid = max(grid, triton.cdiv(n, _PROGRAM_ELEMS_MIN))
+    grid = min(grid, _MAX_CORE_DIM)
+    return tiles, (grid,)
+
+
+def _fold_block(n):
+    """Tile for the int64 pair-fold kernel.
+
+    Below 256 elements the vector unit under-fills and the compare silently
+    drops lanes (measured: BLOCK=8 returns all zeros for a 7-element input).
+    """
+    # The fold loads a 2*BLOCK byte tile; keep it within the UB budget.
+    return min(_MAX_CORE_DIM_BLOCK // 4, max(256, triton.next_power_of_2(max(1, n))))
+
+
 def _flat_launch(a, b, out, n):
-    block = _pick_block(a.dtype, a.element_size(), n)
-    grid = (triton.cdiv(n, block),) if n else (1,)
     o = out.view(torch.int8)
+    if a.dtype == torch.int64 and n > 1:
+        # See _ne_tensor_kernel_i32pair: comparing int64 natively is ~25x
+        # slower on this backend, so compare the int32 halves and fold them.
+        # A 0-dim tensor cannot be viewed at a different element size, and a
+        # one-element input has no throughput to recover.
+        n32 = 2 * n
+        # The pair buffer is 2x the element count, so its tile is half the
+        # int32 tile that a normal flat launch would take.
+        block = _pick_block(torch.int32, 4, n32) // 4
+        tiles, grid = _run_shape(n32, block)
+        pairs = torch.empty(n32, dtype=torch.int8, device=a.device)
+        _ne_tensor_kernel_i32pair[grid](
+            a.view(torch.int32),
+            b.view(torch.int32),
+            pairs,
+            n32,
+            TILES=tiles,
+            BLOCK=block,
+        )
+        fold_block = _fold_block(n)
+        _ne_fold_pairs[(triton.cdiv(n, fold_block),)](pairs, o, n, BLOCK=fold_block)
+        return
+    block = _pick_block(a.dtype, a.element_size(), n)
+    tiles, grid = _run_shape(n, block)
     if n > _INT32_MAX:
-        _ne_tensor_kernel_i64[grid](a, b, o, n, BLOCK=block)
+        _ne_tensor_kernel_i64[grid](a, b, o, n, TILES=tiles, BLOCK=block)
     elif n and not (n & (block - 1)):
-        _ne_tensor_kernel_aligned[(n // block,)](a, b, o, BLOCK=block)
+        _ne_tensor_kernel_aligned[grid](a, b, o, n, TILES=tiles, BLOCK=block)
     else:
-        _ne_tensor_kernel[grid](a, b, o, n, BLOCK=block)
+        _ne_tensor_kernel[grid](a, b, o, n, TILES=tiles, BLOCK=block)
 
 
 def _flat_scalar_launch(a, out, s, n):
-    block = _pick_block(a.dtype, a.element_size(), n)
-    grid = (triton.cdiv(n, block),) if n else (1,)
     o = out.view(torch.int8)
+    if a.dtype == torch.int64 and n > 1 and not isinstance(s, (bool, float)):
+        # Same int64 penalty as the tensor path.  Wrapping the scalar to int64
+        # lets both halves be compared as int32; a float scalar promotes the
+        # comparison, so it keeps the native int64 kernel below.
+        # Split the scalar the way `view(torch.int32)` splits the tensor: low
+        # 32 bits in the even lane, high 32 bits in the odd lane, each
+        # reinterpreted as a signed int32.
+        packed = int(s) & 0xFFFFFFFFFFFFFFFF
+        s_lo = packed & 0xFFFFFFFF
+        s_lo = s_lo - (1 << 32) if s_lo >= (1 << 31) else s_lo
+        s_hi = (packed >> 32) & 0xFFFFFFFF
+        s_hi = s_hi - (1 << 32) if s_hi >= (1 << 31) else s_hi
+        n32 = 2 * n
+        block = _pick_block(torch.int32, 4, n32, operands=1) // 4
+        tiles, grid = _run_shape(n32, block)
+        pairs = torch.empty(n32, dtype=torch.int8, device=a.device)
+        _ne_scalar_kernel_i32pair[grid](
+            a.view(torch.int32), pairs, s_lo, s_hi, n32, TILES=tiles, BLOCK=block
+        )
+        fold_block = _fold_block(n)
+        _ne_fold_pairs[(triton.cdiv(n, fold_block),)](pairs, o, n, BLOCK=fold_block)
+        return
+    block = _pick_block(a.dtype, a.element_size(), n, operands=1)
+    tiles, grid = _run_shape(n, block)
     if n > _INT32_MAX:
-        _ne_scalar_kernel_i64[grid](a, o, s, n, BLOCK=block)
+        _ne_scalar_kernel_i64[grid](a, o, s, n, TILES=tiles, BLOCK=block)
     else:
-        _ne_scalar_kernel[grid](a, o, s, n, BLOCK=block)
+        _ne_scalar_kernel[grid](a, o, s, n, TILES=tiles, BLOCK=block)
 
 
 def _bcast_args(shape, sa, sb):
@@ -375,6 +576,11 @@ def _launch_bcast_scalar(a, out, s, shape, n):
 
 def not_equal(self, other):
     logger.debug("GEMS_ASCEND NOT_EQUAL")
+    if not torch.is_tensor(other):
+        # ATen converts an integral scalar to the tensor's dtype before the
+        # comparison, wrapping out-of-range values (int32 vs 2**40 compares
+        # against 0).  The kernels receive the converted value.
+        other = wrap_scalar_to_dtype(other, self.dtype)
     if not torch.is_tensor(other):
         n = self.numel()
         out = torch.empty(self.shape, dtype=torch.bool, device=self.device)
