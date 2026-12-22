@@ -34,6 +34,7 @@ on:
         default: true
 
 permissions:
+  actions: write
   contents: read
   pull-requests: write
   issues: write
@@ -65,7 +66,7 @@ jobs:
           FEISHU_APP_SECRET: ${{ secrets.FEISHU_APP_SECRET }}
           FEISHU_CHAT_ID: ${{ secrets.FEISHU_CHAT_ID }}
         run: |
-          ARGS="--repo ${{ github.repository }}"
+          ARGS="--repo ${{ github.repository }} --approve-ci"
           if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
             ARGS="$ARGS --dry-run"
           fi

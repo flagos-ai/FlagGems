@@ -71,9 +71,13 @@ STATUS_LABELS = {
         "Has unresolved review threads or CHANGES_REQUESTED",
     ),
     "status/ci-failed": ("e99695", "Latest commit has failed or cancelled checks"),
-    "status/needs-ci-approval": (
+    "status/first-time-contributor": (
         "fbca04",
-        "First-time contributor or no substantive CI results yet",
+        "First-time contributor; approve pending CI execution",
+    ),
+    "status/no-ci-results": (
+        "fbca04",
+        "No substantive CI results on the latest commit; investigate CI triggering",
     ),
     "status/needs-review": (
         "1d76d6",
@@ -84,6 +88,8 @@ STATUS_LABELS = {
         "Missing required PR template sections or pending required checks",
     ),
 }
+
+RETIRED_STATUS_LABELS = {"status/needs-ci-approval"}
 
 OPEN_PRS_QUERY = """
 query($owner: String!,$repo: String!, $cursor: String, $pageSize: Int!, $includeComments: Boolean!) {
@@ -109,6 +115,8 @@ query($owner: String!,$repo: String!, $cursor: String, $pageSize: Int!, $include
         mergeStateStatus
         reviewDecision
         headRefOid
+        headRefName
+        headRepository { nameWithOwner }
         comments(last: 10) @include(if: $includeComments) {
           pageInfo {
             hasPreviousPage
@@ -345,18 +353,23 @@ def classify_pr(pr: Dict[str, Any], now: datetime) -> Tuple[str, str, List[str]]
             [],
         )
 
+    if author_assoc in ("FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR") and (
+        ci_state == "none" or req_state == "MISSING"
+    ):
+        return (
+            "status/first-time-contributor",
+            "First-time contributor; patrol checks for CI execution awaiting approval",
+            [],
+        )
+
     if age_days >= STALE_DAYS_NON_DRAFT:
         reason = f"No updates for over {STALE_DAYS_NON_DRAFT} days; no more specific blocker identified"
         return "status/stale", reason, [reason]
 
-    if (
-        ci_state == "none"
-        or author_assoc == "FIRST_TIME_CONTRIBUTOR"
-        and req_state == "MISSING"
-    ):
+    if ci_state == "none":
         return (
-            "status/needs-ci-approval",
-            "No substantive CI results on the latest commit; confirm if first-time contributor CI approval is needed",
+            "status/no-ci-results",
+            "No substantive CI results on the latest commit; investigate workflow triggers or CI configuration",
             [],
         )
 
@@ -401,7 +414,12 @@ def sync_pr_labels(
     dry_run: bool,
 ) -> bool:
     current = {n["name"] for n in ((pr.get("labels") or {}).get("nodes") or [])}
-    to_remove = [lbl for lbl in current if lbl in STATUS_LABELS and lbl != target_label]
+    to_remove = [
+        lbl
+        for lbl in current
+        if (lbl in STATUS_LABELS or lbl in RETIRED_STATUS_LABELS)
+        and lbl != target_label
+    ]
     changed = False
     if target_label not in current:
         changed = True
@@ -726,6 +744,88 @@ def fetch_open_prs(
     return prs
 
 
+def api_pages(url: str, token: str, key: Optional[str] = None):
+    page = 1
+    separator = "&" if "?" in url else "?"
+    while True:
+        response = retry_safe_request(
+            "GET", f"{url}{separator}per_page=100&page={page}", token
+        )
+        items = response[key] if key else response
+        yield from items
+        if len(items) < 100:
+            return
+        page += 1
+
+
+def approve_pending_ci(
+    owner: str, repo: str, pr: Dict[str, Any], token: str, dry_run: bool
+) -> int:
+    """Approve each waiting run once during this scan for a first-time PR head."""
+    if pr.get("authorAssociation") not in ("FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR"):
+        return 0
+    sha = pr["headRefOid"]
+    number = pr["number"]
+    source_repo = (pr.get("headRepository") or {}).get("nameWithOwner")
+    if not source_repo:
+        return 0
+    base = f"https://api.github.com/repos/{owner}/{repo}"
+    query = urllib.parse.urlencode(
+        {"event": "pull_request", "status": "action_required", "head_sha": sha}
+    )
+    runs = [
+        run
+        for run in api_pages(f"{base}/actions/runs?{query}", token, "workflow_runs")
+        if run.get("event") == "pull_request"
+        and run.get("head_sha") == sha
+        and run.get("conclusion") == "action_required"
+        and (run.get("head_repository") or {}).get("full_name") == source_repo
+        and run.get("head_branch") == pr.get("headRefName")
+    ]
+    if not runs:
+        return 0
+    # ACTION_REQUIRED also describes failures after jobs have run. Only fork
+    # runs with no jobs are waiting for the initial execution approval.
+    waiting = []
+    seen = set()
+    for run in runs:
+        if run["id"] in seen:
+            continue
+        seen.add(run["id"])
+        jobs = retry_safe_request(
+            "GET", f"{base}/actions/runs/{run['id']}/jobs?per_page=1", token
+        )
+        if jobs["total_count"] == 0:
+            waiting.append(run)
+    if not waiting:
+        return 0
+    current = retry_safe_request("GET", f"{base}/pulls/{number}", token)
+    if (
+        current["state"] != "open"
+        or current.get("draft")
+        or current.get("author_association")
+        not in ("FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR")
+        or current["head"]["sha"] != sha
+        or (current["head"].get("repo") or {}).get("full_name") != source_repo
+    ):
+        print(
+            f"PR #{number}: head/state changed during patrol; approval skipped.",
+            flush=True,
+        )
+        return 0
+
+    for run in waiting:
+        print(
+            f"PR #{number} ({sha}): {'would approve' if dry_run else 'approving'} CI run {run['id']}.",
+            flush=True,
+        )
+        if not dry_run:
+            # Do not blindly retry a POST whose response may have been lost.
+            # A later scan rechecks pending runs before attempting recovery.
+            github_request("POST", f"{base}/actions/runs/{run['id']}/approve", token)
+    return len(waiting)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="FlagGems automated PR patrol.")
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
@@ -740,6 +840,11 @@ def main() -> int:
     )
     parser.add_argument(
         "--max-prs", type=int, default=0, help="Limit number of PRs to process."
+    )
+    parser.add_argument(
+        "--approve-ci",
+        action="store_true",
+        help="Approve waiting first-time contributor CI runs during this scan.",
     )
     args = parser.parse_args()
 
@@ -766,10 +871,13 @@ def main() -> int:
     ready_prs: List[Dict[str, Any]] = []
     changed_count = 0
     comment_changes = 0
+    approved_runs = 0
     processing_started = time.monotonic()
 
     for index, pr in enumerate(prs, 1):
         label, reason, _ = classify_pr(pr, now)
+        if args.approve_ci and label == "status/first-time-contributor":
+            approved_runs += approve_pending_ci(owner, repo, pr, token, args.dry_run)
         counts[label] += 1
         if label == "status/ready-to-merge":
             ready_prs.append(pr)
@@ -795,6 +903,10 @@ def main() -> int:
             )
 
     print(f"Processed {len(prs)} open PRs (label changes: {changed_count}).")
+    print(
+        f"CI runs approved{' (planned)' if args.dry_run else ''}: {approved_runs}.",
+        flush=True,
+    )
     for lbl in STATUS_LABELS:
         print(f"  {lbl}: {counts[lbl]}")
 
