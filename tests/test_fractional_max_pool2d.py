@@ -252,3 +252,35 @@ def test_fractional_max_pool2d_backward_external_indices(height, width):
         indices.to(device).transpose(-1, -2).contiguous().transpose(-1, -2),
     )
     utils.gems_assert_equal(actual, ref)
+
+
+@pytest.mark.fractional_max_pool2d
+@pytest.mark.fractional_max_pool2d_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend backend regression"
+)
+@pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.parametrize("channels,height,width", [(87, 56, 56), (3, 224, 225)])
+def test_fractional_max_pool2d_ascend_tile_boundaries(dtype, channels, height, width):
+    # Cover multiple full transfers, a partial final transfer and long rows.
+    # Rounding the random samples can shift a window into a neighboring tile.
+    shape = (1, channels, height, width)
+    size = (height // 2, width // 2)
+    x = (torch.arange(torch.Size(shape).numel()) % 251).reshape(shape).to(dtype)
+    samples = (torch.arange(channels * 2).view(1, channels, 2) % 31 / 31).to(dtype)
+    y, idx = torch.ops.aten.fractional_max_pool2d(x, [2, 2], size, samples)
+    device = flag_gems.device
+    inp = x.to(device)
+    out, saved = flag_gems.fractional_max_pool2d(
+        inp, 2, size, _random_samples=samples.to(device)
+    )
+    utils.gems_assert_equal(out, y)
+    utils.gems_assert_equal(saved, idx)
+    grad = (torch.arange(y.numel()) % 13 - 6).reshape_as(y).to(dtype)
+    expected = torch.ops.aten.fractional_max_pool2d_backward(
+        grad.float(), x.float(), [2, 2], size, idx
+    )
+    actual = flag_gems.fractional_max_pool2d_backward(
+        grad.to(device), inp, 2, size, saved
+    )
+    utils.gems_assert_equal(actual, expected.to(dtype))
