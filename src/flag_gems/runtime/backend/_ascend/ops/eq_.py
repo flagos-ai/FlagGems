@@ -157,14 +157,15 @@ def eq_(A, B):
         )
         return A
 
-    # General broadcast / strided path (in-place, grid-stride).
-    grid = (nprog,)
+    # Broadcast carries two int64 offset vectors and index temporaries in UB.
+    block = min(BLOCK, 4096)
+    grid = (_grid_size(triton.cdiv(N, block)),)
     Bexp = B.expand_as(A) if B.dim() <= A.dim() else B
     rank = A.dim()
     sizes = torch.tensor(list(A.shape), dtype=torch.int64, device=A.device)
     astr = torch.tensor(list(A.stride()), dtype=torch.int64, device=A.device)
     bstr = torch.tensor(list(Bexp.stride()), dtype=torch.int64, device=A.device)
     _eq_persist_bcast[grid](
-        A, Bexp, N, sizes, astr, bstr, rank, BLOCK, multibuffer=multibuffer
+        A, Bexp, N, sizes, astr, bstr, rank, block, multibuffer=multibuffer
     )
     return A
