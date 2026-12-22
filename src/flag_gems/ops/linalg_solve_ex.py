@@ -25,6 +25,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device as runtime_device
 from flag_gems.utils import libentry
 
 try:
@@ -34,6 +35,7 @@ except (ImportError, ModuleNotFoundError):
     _autotuning_knobs = None
 
 logger = logging.getLogger(__name__)
+_IS_ASCEND = tl.constexpr(runtime_device.vendor_name == "ascend")
 
 
 @contextlib.contextmanager
@@ -125,16 +127,28 @@ def linalg_solve_ex_kernel(
     info_val = 0
     k = 0
     while k < n:
-        # Find pivot: argmax |LU[k:n, k]|
-        max_val = tl.abs(tl.load(lu_base + k * lu_row_stride + k))
-        pivot_row = k
-        i = k + 1
-        while i < n:
-            val = tl.abs(tl.load(lu_base + i * lu_row_stride + k))
-            if val > max_val:
-                max_val = val
-                pivot_row = i
-            i += 1
+        if _IS_ASCEND:
+            # Ascend's TritonToLinalg conversion cannot legalize the scalar
+            # tl.abs inside the nested pivot loop (unresolved materialization
+            # from scalar to tensor<1xf32>); reduce the loaded column as a
+            # vector instead. Ties keep the first row, matching the scalar
+            # loop below and LAPACK.
+            in_rows = (a_cols >= k) & a_col_mask
+            piv_col = tl.load(
+                lu_base + a_cols * lu_row_stride + k, mask=in_rows, other=0.0
+            )
+            pivot_row = tl.argmax(tl.where(in_rows, tl.abs(piv_col), -1.0), axis=0)
+        else:
+            # Find pivot: argmax |LU[k:n, k]|
+            max_val = tl.abs(tl.load(lu_base + k * lu_row_stride + k))
+            pivot_row = k
+            i = k + 1
+            while i < n:
+                val = tl.abs(tl.load(lu_base + i * lu_row_stride + k))
+                if val > max_val:
+                    max_val = val
+                    pivot_row = i
+                i += 1
 
         # Swap rows k and pivot_row - vectorized
         if pivot_row != k:

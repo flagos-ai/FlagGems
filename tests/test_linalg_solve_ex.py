@@ -27,9 +27,12 @@ if flag_gems.runtime.device.support_fp64:
     SOLVE_EX_DTYPES.append(torch.float64)
 
 # Complex inputs are valid for aten::_linalg_solve_ex; they run on the vendor
-# kernels with the same factor-then-substitute structure.
-COMPLEX_DTYPES = [torch.complex64]
-if flag_gems.runtime.device.support_fp64:
+# kernels with the same factor-then-substitute structure. Only collect them on
+# backends that support complex tensors (device capability flag, matching the
+# other complex test suites): Ascend reports no complex support and torch_npu
+# rejects complex aclnnGather/aclnnEye.
+COMPLEX_DTYPES = [torch.complex64] if utils.complex_is_supported else []
+if utils.complex_is_supported and flag_gems.runtime.device.support_fp64:
     COMPLEX_DTYPES.append(torch.complex128)
 
 # Test shapes: (n, nrhs) - cover small to medium matrices for correctness
