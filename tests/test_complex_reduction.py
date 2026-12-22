@@ -212,9 +212,30 @@ def test_complex_reduction_multiple_dims(name, keepdim):
     )
 
 
+def _view_metadata(tensor):
+    return (
+        tensor.shape,
+        tensor.stride(),
+        tensor.data_ptr(),
+        tensor.is_conj(),
+        tensor.is_neg(),
+    )
+
+
+def _sum_out_cpu(out, actual_backing):
+    if flag_gems.vendor_name == "kunlunxin" and out.is_neg():
+        # The native device-to-host copy can drop the lazy negative bit.
+        # Transfer ordinary backing and apply the checked view bits on CPU.
+        physical = actual_backing[..., 1]
+        if out.is_conj():
+            physical = physical.conj()
+        return torch._neg_view(physical)
+    return out.cpu()
+
+
 @pytest.mark.parametrize("flag", ["normal", "conj", "neg", "both"])
 @pytest.mark.parametrize("dim", [None, [1]])
-def test_complex_sum_public_out_flags_and_stride(flag, dim):
+def test_complex_sum_public_out_flags_and_stride(flag, dim, monkeypatch):
     source = torch.tensor([[1 + 2j, -3 + 1j], [2 - 1j, 4 + 0j]])
     expected = torch.sum(source, dim=dim)
     shape = () if dim is None else (2,)
@@ -222,11 +243,21 @@ def test_complex_sum_public_out_flags_and_stride(flag, dim):
         (*shape, 3), -17 + 3j, dtype=torch.complex64, device=flag_gems.device
     )
     out = _flag(backing[..., 1], flag)
-    metadata = (out.shape, out.stride(), out.data_ptr(), out.is_conj(), out.is_neg())
+    metadata = _view_metadata(out)
     expected_backing = torch.full((*shape, 3), -17 + 3j, dtype=source.dtype)
     expected_backing[..., 1] = _flag(expected, flag)
     x = source.to(flag_gems.device)
     entry = "sum_out" if dim is None else "sum_dim_out"
+    seen = []
+    if flag_gems.vendor_name == "kunlunxin":
+        original = getattr(flag_gems, entry)
+
+        def observed(*args, **kwargs):
+            seen.append(_view_metadata(kwargs["out"]))
+            return original(*args, **kwargs)
+
+        observed.__name__ = original.__name__
+        monkeypatch.setattr(flag_gems, entry, observed)
     with utils.scoped_reduction_registration(entry):
         result = (
             torch.ops.aten.sum.out(x, out=out)
@@ -234,13 +265,9 @@ def test_complex_sum_public_out_flags_and_stride(flag, dim):
             else torch.ops.aten.sum.IntList_out(x, dim, False, out=out)
         )
     assert result is out
-    assert (
-        out.shape,
-        out.stride(),
-        out.data_ptr(),
-        out.is_conj(),
-        out.is_neg(),
-    ) == metadata
+    if flag_gems.vendor_name == "kunlunxin":
+        assert seen == [metadata], "registered sum saw changed out storage or flags"
+    assert _view_metadata(out) == metadata
     # Read the ordinary storage before transferring a lazy view. This
     # distinguishes a wrong reduction write from a lazy-bit transfer problem.
     actual_backing = backing.cpu()
@@ -254,7 +281,10 @@ def test_complex_sum_public_out_flags_and_stride(flag, dim):
         torch_tolerances=(None, None),
     )
     utils.gems_assert_close(
-        out.cpu(), expected, expected.dtype, torch_tolerances=(None, None)
+        _sum_out_cpu(out, actual_backing),
+        expected,
+        expected.dtype,
+        torch_tolerances=(None, None),
     )
     utils.gems_assert_close(
         backing[..., 0].cpu(),
@@ -290,6 +320,7 @@ def test_complex_sum_strided_view_input_and_out(input_flag, out_flag, dim):
     cpu_bank = physical.clone()
     physical[..., 1] = _flag(expected, out_flag)
     out = _flag(bank[..., 1], out_flag)
+    metadata = _view_metadata(out)
     cpu = _flag(cpu_bank[..., 1], out_flag)
     if dim is None:
         entry, op, args = "sum_out", torch.ops.aten.sum.out, ()
@@ -300,9 +331,11 @@ def test_complex_sum_strided_view_input_and_out(input_flag, out_flag, dim):
         assert op(x, *args, out=out) is out
         assert op(_flag(source, input_flag), *args, out=cpu) is cpu
 
-    utils.gems_assert_equal(out.cpu(), expected)
+    assert _view_metadata(out) == metadata
+    actual_backing = bank.cpu()
+    utils.gems_assert_equal(actual_backing, physical)
+    utils.gems_assert_equal(_sum_out_cpu(out, actual_backing), expected)
     utils.gems_assert_equal(cpu, expected)
-    utils.gems_assert_equal(bank.cpu(), physical)
     utils.gems_assert_equal(cpu_bank, physical)
     utils.gems_assert_equal(backing.cpu(), initial)
 
@@ -395,16 +428,25 @@ def test_complex_reduction_nonfinite_device_contract(name, values):
         native = getattr(torch, name)(x)
     except RuntimeError as exc:
         if (
-            flag_gems.device != "musa"
-            or "SetMUTensorDType Unsupported tensor dtype: ComplexFloat" not in str(exc)
+            flag_gems.vendor_name == "kunlunxin"
+            and name == "sum"
+            and "[NOT IMPLEMENTED]: error code= 4" in str(exc)
+            and "eager_customized/sum.cpp" in str(exc)
         ):
+            # This native XMLIR entry cannot produce a complex64 reference.
+            # CPU complex sum in FP64 independently checks both components.
+            expected = torch.tensor(values, dtype=torch.complex128).sum().to(x.dtype)
+        elif flag_gems.device == "musa" and (
+            "SetMUTensorDType Unsupported tensor dtype: ComplexFloat" in str(exc)
+        ):
+            # MUSA's reference rejects complex64 here. These fixtures contain
+            # one +inf and otherwise positive real units, with zero imaginary
+            # inputs. Sum and mean preserve +inf + 0j; CUDA's complex product
+            # has an imaginary NaN from inf * 0, in either input order.
+            imag = float("nan") if name == "prod" else 0.0
+            expected = torch.tensor(complex(float("inf"), imag), dtype=torch.complex64)
+        else:
             raise
-        # MUSA's reference rejects complex64 here. These fixtures contain
-        # one +inf and otherwise positive real units, with zero imaginary
-        # inputs. Sum and mean preserve +inf + 0j; CUDA's complex product
-        # has an imaginary NaN from inf * 0, in either input order.
-        imag = float("nan") if name == "prod" else 0.0
-        expected = torch.tensor(complex(float("inf"), imag), dtype=torch.complex64)
     else:
         expected = native.cpu()
     with utils.scoped_reduction_registration(name):
