@@ -302,7 +302,9 @@ def fliplr(self: torch.Tensor) -> torch.Tensor:
 
                 rows = self.shape[0]
                 BZ = min(triton.next_power_of_2(inner), 4096)
-                BR2 = min(rows, max(1, 262144 // (BZ * self.element_size())))
+                BR2 = triton.next_power_of_2(
+                    min(rows, max(1, 262144 // (BZ * self.element_size())))
+                )
                 n_row_blocks = triton.cdiv(rows, BR2)
                 if n_row_blocks <= 65535:
                     fliplr_cols_kernel[(width, n_row_blocks)](
