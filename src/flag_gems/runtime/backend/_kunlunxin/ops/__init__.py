@@ -615,6 +615,7 @@ from .fractional_max_pool2d import fractional_max_pool2d, fractional_max_pool2d_
 from .fractional_max_pool3d import fractional_max_pool3d
 from .fractional_max_pool3d_backward import fractional_max_pool3d_backward
 from .frexp import frexp
+from .frobenius_norm import frobenius_norm
 from .full import full
 from .full_like import full_like
 from .fused_experts_impl import (
@@ -1418,7 +1419,9 @@ __all__ = [
     "_foreach_pow__Scalar",
     "_foreach_pow__ScalarList",
     "_foreach_pow_List",
+    "_foreach_pow_Scalar",
     "_foreach_pow_ScalarAndTensor",
+    "_foreach_pow_ScalarList",
     "_foreach_reciprocal",
     "_foreach_reciprocal_",
     "_foreach_round",
@@ -1820,6 +1823,7 @@ __all__ = [
     "fractional_max_pool3d",
     "fractional_max_pool3d_backward",
     "frexp",
+    "frobenius_norm",
     "full",
     "full_like",
     "fused_experts_impl",
