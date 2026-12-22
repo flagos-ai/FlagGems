@@ -32,6 +32,7 @@ import triton
 import triton.language as tl
 import triton.language.extra.libdevice as libdevice
 
+from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
@@ -44,6 +45,19 @@ _NEG_M_2_SQRTPI = -2.0 / math.sqrt(math.pi)
 # 16 MiB-1 GiB workloads on H20-3e (SimpleOpt tuning, 8 configs swept).
 _BLOCK_SIZE = 1024
 _NUM_WARPS = 4
+
+# Step-2 exp spelling is vendor gated at trace time.  On NVIDIA, libdevice.exp
+# (__nv_expf) is the same code path ATen's expf uses, which is what keeps the
+# kernel bit-exact against the eager autograd chain.  On Ascend (and other
+# non-CUDA backends) ``triton.language.extra.libdevice`` resolves to an empty
+# stub whose entries return None -- the Ascend backend ships no module_map for
+# it and its vendor (cann) libdevice has no ``exp`` symbol at all -- so the
+# trace dies with ``AttributeError: 'NoneType' object has no attribute 'to'``.
+# There, ``tl.exp`` lowers to the backend's own vector exp builtin (the same
+# primitive the NPU aten fallback computes with), so it compiles and tracks
+# the on-device reference; the bit-exact guarantee is NVIDIA-only and the test
+# switches to a tolerance comparison on other vendors.
+_IS_NVIDIA = tl.constexpr(runtime_device.vendor_name == "nvidia")
 
 
 @libentry()
@@ -70,9 +84,14 @@ def _erfc_backward_kernel(
     squared = (x32 * x32).to(dt)
 
     # Step 2: exponential = exp(-squared)  (fp32 math, rounded to storage dtype)
-    # libdevice.exp is bit-exact with ATen's expf; default tl.exp (ex2.approx
-    # lowering) differs by 1 ULP on a small fraction of elements.
-    e32 = libdevice.exp(-(squared.to(tl.float32)))
+    # NVIDIA: libdevice.exp is bit-exact with ATen's expf; default tl.exp
+    # (ex2.approx lowering) differs by 1 ULP on a small fraction of elements.
+    # Other vendors: libdevice.exp is an unbound stub that returns None, so the
+    # backend builtin tl.exp is the only spelling that compiles there.
+    if _IS_NVIDIA:
+        e32 = libdevice.exp(-(squared.to(tl.float32)))
+    else:
+        e32 = tl.exp(-(squared.to(tl.float32)))
     exponential = e32.to(dt)
 
     # Step 3: tmp = -M_2_SQRTPI * exponential  (fp32 scalar mul, rounded to dtype)

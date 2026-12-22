@@ -37,6 +37,12 @@ def _erfc_backward_reference(grad_output, x):
     Under ``--ref cpu`` the reference runs on CPU instead, where ``torch.exp``
     is not bit-identical to the CUDA ``expf``; callers use ``gems_assert_close``
     in that mode and the bit-exact ``gems_assert_equal`` on device.
+
+    Bit-exactness further requires the kernel's exp to be the same primitive
+    ATen lowers to.  That holds on NVIDIA (``libdevice.exp`` == ``__nv_expf``);
+    other backends compute exp with their own vector builtin, whose rounding
+    can differ from the aten op by an ULP, so those vendors compare with a
+    tolerance instead of exactly.
     """
     if x.numel() == 0:
         return torch.empty(x.shape, dtype=x.dtype, device=x.device)
@@ -48,8 +54,8 @@ def _erfc_backward_reference(grad_output, x):
 
 
 def _assert_backward(res_grad, ref_grad):
-    """Bit-exact on device; tolerance-based when the reference is on CPU."""
-    if utils.TO_CPU:
+    """Bit-exact on NVIDIA; tolerance-based on CPU references and other vendors."""
+    if utils.TO_CPU or flag_gems.vendor_name != "nvidia":
         utils.gems_assert_close(res_grad, ref_grad, res_grad.dtype, atol=1e-4)
     else:
         utils.gems_assert_equal(res_grad, ref_grad)
@@ -79,6 +85,15 @@ def test_erfc_backward_bit_exact(shape, dtype):
 
 @pytest.mark.erfc_backward
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia",
+    reason=(
+        "The autograd bridge is wired into flag_gems.ops.special_erfc.erfc; on "
+        "backends that install their own forward override (e.g. Ascend) the "
+        "public flag_gems.erfc resolves to that override, which returns a plain "
+        "tensor without an autograd node, so the bridge is unreachable there."
+    ),
+)
 def test_erfc_backward_autograd(dtype):
     # ``aten::erfc`` keeps ATen's own autograd formula node, so the gradient has
     # to be driven through the FlagGems autograd bridge explicitly; otherwise
@@ -115,6 +130,11 @@ def test_erfc_backward_non_contiguous(dtype):
 
 
 @pytest.mark.erfc_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "nvidia",
+    reason="Dispatching a differentiable forward into the bridge requires the "
+    "special_erfc forward path, which vendor erfc overrides replace.",
+)
 def test_erfc_backward_dispatch():
     """The registered forward and the bridge share one gradient.
 
