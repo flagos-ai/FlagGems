@@ -227,6 +227,46 @@ def test_floor_divide_int_(shape, dtype):
         utils.gems_assert_equal(res_out, ref_out)
 
 
+@pytest.mark.floor_divide_tensor
+@pytest.mark.parametrize("dtype", [torch.int8, torch.uint8, torch.int16, torch.int32])
+def test_floor_divide_int_zero_divisor(dtype):
+    """Regression: integer floor_divide must not poison lanes with y == 0."""
+    if flag_gems.vendor_name != "iluvatar":
+        pytest.skip("int zero-divisor floor_divide semantics verified on Iluvatar")
+    if dtype == torch.uint8:
+        x_list = [0, 1, 2, 255]
+        y_list = [0, 0, 3, 0]
+    else:
+        x_list = [1, 0, -5, -1, 7, -7]
+        y_list = [0, 0, 0, 0, 2, -2]
+    x_cpu = torch.tensor(x_list, dtype=dtype)
+    y_cpu = torch.tensor(y_list, dtype=dtype)
+    safe_y = torch.where(y_cpu == 0, torch.ones_like(y_cpu), y_cpu)
+    expected = torch.div(x_cpu, safe_y, rounding_mode="floor")
+    if dtype == torch.uint8:
+        zero_result = torch.where(
+            x_cpu == 0, torch.zeros_like(x_cpu), torch.full_like(x_cpu, 255)
+        )
+    elif dtype == torch.int8:
+        zero_result = torch.where(
+            x_cpu == 0, torch.zeros_like(x_cpu), torch.full_like(x_cpu, -1)
+        )
+    else:
+        zero_result = torch.where(
+            x_cpu < 0, torch.full_like(x_cpu, -2), torch.full_like(x_cpu, -1)
+        )
+    expected = torch.where(y_cpu == 0, zero_result, expected)
+
+    inp1 = x_cpu.to(flag_gems.device)
+    inp2 = y_cpu.to(flag_gems.device)
+    res_out = flag_gems.floor_divide(inp1, inp2)
+    utils.gems_assert_equal(res_out, expected)
+
+    inp1_copy = inp1.clone()
+    res_out_ = flag_gems.floor_divide_(inp1_copy, inp2)
+    utils.gems_assert_equal(res_out_, expected)
+
+
 @pytest.mark.floor_divide_scalar
 @pytest.mark.parametrize("dtype", [torch.float32, torch.int64])
 def test_floor_divide_scalar_scalar(dtype):

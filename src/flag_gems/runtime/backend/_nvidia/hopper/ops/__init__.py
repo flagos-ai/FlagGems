@@ -18,6 +18,7 @@ from .cauchy import cauchy_  # noqa: F401
 from .flash_attention_backward import flash_attention_backward  # noqa: F401
 
 if triton.__version__ >= "3.4":
+    from .argmax import argmax  # noqa: F401
     from .bmm_w8a8 import bmm_w8a8  # noqa: F401
     from .fill import (  # noqa: F401
         fill_scalar,
@@ -42,6 +43,7 @@ if triton.__version__ >= "3.6.0":
         pass
 
 __all__ = [
+    "argmax",
     "bmm_w8a8",
     "cauchy_",
     "fill_scalar",
