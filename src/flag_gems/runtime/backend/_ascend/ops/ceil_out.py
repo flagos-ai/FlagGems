@@ -26,10 +26,14 @@ device's physical core count. Inputs below one 512-byte tile use a scoped
 masked tl.load/tl.store path, where no bulk DMA is expressible.
 """
 
+import logging
+
 import torch
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BYTES_PER_TILE = 32 * 1024  # per UB staging buffer (two of them)
 _MAX_GRID = 65535  # coreDim limit per launch
@@ -66,6 +70,7 @@ def _ceil_small_kernel(in_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):
 
 
 def ceil_out(A, out=None):
+    logger.debug("GEMS_ASCEND CEIL_OUT")
     if out is None:
         out = torch.empty(A.shape, dtype=A.dtype, device=A.device)
     n = A.numel()

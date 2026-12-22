@@ -40,10 +40,14 @@ kernels; the denominator is recomputed on device in the backward so the timed
 forward path stays unchanged.
 """
 
+import logging
+
 import torch
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _NVEC_CACHE = {}
 _REDUCTION_MAP = {"none": 0, "mean": 1, "elementwise_mean": 1, "sum": 2}
@@ -583,6 +587,7 @@ class _NllLoss2dFn(torch.autograd.Function):
 def nll_loss2d(
     self=None, target=None, weight=None, reduction=1, ignore_index=-100, **kwargs
 ):
+    logger.debug("GEMS_ASCEND NLL_LOSS2D")
     inp = kwargs.pop("input", None)
     if inp is None:
         inp = self

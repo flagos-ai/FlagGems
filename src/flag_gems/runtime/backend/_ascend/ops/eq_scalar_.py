@@ -37,10 +37,14 @@ Per-tile body:
     stores express directly).
 """
 
+import logging
+
 import torch
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -88,6 +92,7 @@ def _num_vectorcore(dev):
 
 
 def eq_scalar_(A, B):
+    logger.debug("GEMS_ASCEND EQ_SCALAR_")
     n = A.numel()
     if n == 0:
         return A

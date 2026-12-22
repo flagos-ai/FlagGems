@@ -64,9 +64,13 @@ and recompute a few elements idempotently.  No physical-core constant appears
 here - the grid comes from the workload alone.
 """
 
+import logging
+
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 try:  # vendor libdevice on this build
     from triton.language.extra.cann import libdevice as _libdevice
@@ -106,6 +110,7 @@ def _cosh_out_kernel(x_ptr, o_ptr, n, BLOCK: tl.constexpr):
 
 
 def cosh_out(A, out):
+    logger.debug("GEMS_ASCEND COSH_OUT")
     n = A.numel()
     if n == 0:
         return out

@@ -35,10 +35,14 @@ Codex将冷启动改为只编译后执行一次，隔离设备缓存并保留pro
 非连续输入仍按真实stride在Triton内读写；当前stream逐次查询。
 """
 
+import logging
+
 import triton
 import triton.language as tl
 
 from .. import native_runtime
+
+logger = logging.getLogger(__name__)
 
 _get_stream = native_runtime.get_raw_stream_no_wait()
 
@@ -263,4 +267,5 @@ def run(A):
 # FlagGems entry points
 # --------------------------------------------------------------------------- #
 def rad2deg_(*args, **kwargs):
+    logger.debug("GEMS_ASCEND RAD2DEG_")
     return run(*args, **kwargs)

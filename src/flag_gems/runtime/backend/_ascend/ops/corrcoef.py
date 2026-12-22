@@ -49,10 +49,14 @@ FAST drops every mask in K2 when the tile grid divides M and N; the masked
 variant is the fallback for odd shapes.
 """
 
+import logging
+
 import torch
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------- device info
 _CORE_CACHE = {}
@@ -193,6 +197,7 @@ def _corr_kernel(
 
 # -------------------------------------------------------------------- wrapper
 def corrcoef(input):
+    logger.debug("GEMS_ASCEND CORRCOEF")
     x = input
     if x.dim() > 2:
         raise RuntimeError(

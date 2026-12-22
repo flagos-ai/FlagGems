@@ -102,7 +102,7 @@ def _is_pow2(value):
 
 def cumsum_backward(grad_output, input, dim=None):
     """Reverse cumulative sum of ``grad_output`` along ``dim``."""
-    logger.debug("GEMS_ENFLAME CUMSUM_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 CUMSUM_BACKWARD")
 
     ndim = grad_output.ndim
     if ndim == 0:

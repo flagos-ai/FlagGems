@@ -42,6 +42,7 @@ int32 ring, so hoisting `arange*C1` out of the tile loop is bit-identical to
 hashing `(off + seed) * C1` per element.
 """
 
+import logging
 import random
 
 import torch
@@ -50,6 +51,8 @@ import triton.experimental.tle as tle
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+
+logger = logging.getLogger(__name__)
 
 # --- per-target launch geometry (queried, never a hardware literal) -------------
 _VC_CACHE = {}
@@ -154,6 +157,7 @@ def randint_like(
     memory_format=None,
     **kwargs,
 ):
+    logger.debug("GEMS_ASCEND RANDINT_LIKE")
     out_dtype = input.dtype if dtype is None else dtype
     opts = {"dtype": out_dtype}
     if device is not None:

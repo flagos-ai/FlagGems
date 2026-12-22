@@ -30,6 +30,8 @@ launcher directly (no Tensor argument marshalling).  Inputs whose pointer is not
 any binding failure keep the ordinary Triton entry.
 """
 
+import logging
+
 import triton
 import triton.language as tl
 
@@ -37,6 +39,8 @@ from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import tl_extra_shim
 
 from .. import native_runtime
+
+logger = logging.getLogger(__name__)
 
 _BLOCK_MAX = 32768
 _BLOCK_MIN = 1024
@@ -373,4 +377,5 @@ def run(A):
 # FlagGems entry points
 # --------------------------------------------------------------------------- #
 def selu_(*args, **kwargs):
+    logger.debug("GEMS_ASCEND SELU_")
     return run(*args, **kwargs)

@@ -62,7 +62,8 @@ def test_ascend_registry_loads_native_only_exports_on_the_native_runtime(
 
     assert "new_ones" in loaded and "new_ones" in scope["__all__"]
     native_modules = {"matmul_int8", "rrelu_with_noise"}
-    native_exports = {*native_modules, "rrelu_with_noise_"}
+    assert "matmul_int8" not in scope["__all__"]
+    native_exports = {"rrelu_with_noise", "rrelu_with_noise_"}
     assert loaded & native_modules == (native_modules if backend == "npu" else set())
     assert set(scope["__all__"]) & native_exports == (
         native_exports if backend == "npu" else set()

@@ -33,10 +33,14 @@ binding pipe for the half-dtype cases.  The scalar-weight path keeps ATen's
 exact two-branch form because its callers use |w| > 0.5.
 """
 
+import logging
+
 import torch
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _TL_DTYPE = {
     torch.float32: tl.float32,
@@ -191,6 +195,7 @@ def _is_scalar(weight):
 
 
 def lerp_tensor(input, end, weight, out=None):
+    logger.debug("GEMS_ASCEND LERP_TENSOR")
     dtype = input.dtype
     tl_dtype = _TL_DTYPE.get(dtype)
     if tl_dtype is None:

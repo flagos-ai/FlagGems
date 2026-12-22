@@ -37,10 +37,14 @@ the input's own dtype with no upcast and no allocation: the kernel writes into
 A's own storage and run() returns A.
 """
 
+import logging
+
 import torch
 import triton
 import triton.experimental.tle as tle  # noqa: F401  (TLE dialect enabled per profile)
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 # Per-tile bytes: one vectorized tile plus its negated value has to stay well
 # inside the ~192 KB UB of a vector core, with room for auto multi-buffering.
@@ -189,6 +193,7 @@ def _run_strided(A, n):
 
 
 def negative_(A=_MISSING, **kwargs):
+    logger.debug("GEMS_ASCEND NEGATIVE_")
     if A is _MISSING:
         A = kwargs.get("input", kwargs.get("self", None))
         if A is None:

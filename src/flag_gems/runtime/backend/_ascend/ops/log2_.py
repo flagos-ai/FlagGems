@@ -21,12 +21,16 @@
 保留非连续/非对齐布局、特殊值、编译缓存与当前stream，须独立完成本算子评测。
 """
 
+import logging
+
 import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 
 from .. import native_runtime
+
+logger = logging.getLogger(__name__)
 
 _RAW_STREAM = native_runtime.get_raw_stream_no_wait()
 
@@ -415,4 +419,5 @@ run = _triton_run
 # FlagGems entry points
 # --------------------------------------------------------------------------- #
 def log2_(*args, **kwargs):
+    logger.debug("GEMS_ASCEND LOG2_")
     return run(*args, **kwargs)
