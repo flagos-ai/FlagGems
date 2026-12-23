@@ -225,7 +225,10 @@ def test_mkldnn_rnn_layer_direct_wrapper(
     reason="Triton kernel is CUDA-only",
 )
 @pytest.mark.mkldnn_rnn_layer
-def test_mkldnn_rnn_layer_direct_backward():
+@pytest.mark.parametrize(
+    "params_only", [False, True] if flag_gems.vendor_name == "kunlunxin" else [False]
+)
+def test_mkldnn_rnn_layer_direct_backward(params_only):
     """Direct wrapper backward: compare gradients against a native PyTorch
     LSTM recomputation (matching the backward internals)."""
     gems_op = flag_gems.mkldnn_rnn_layer
@@ -245,9 +248,9 @@ def test_mkldnn_rnn_layer_direct_backward():
     b_hh_d = b_hh.detach().clone()
 
     # Side 1: FlagGems (through custom autograd)
-    inp_g = inp_data.detach().clone().requires_grad_(True)
-    hx_g = hx_data.detach().clone().requires_grad_(True)
-    cx_g = cx_data.detach().clone().requires_grad_(True)
+    inp_g = inp_data.detach().clone().requires_grad_(not params_only)
+    hx_g = hx_data.detach().clone().requires_grad_(not params_only)
+    cx_g = cx_data.detach().clone().requires_grad_(not params_only)
     wih_g = w_ih_d.detach().clone().requires_grad_(True)
     whh_g = w_hh_d.detach().clone().requires_grad_(True)
     bih_g = b_ih_d.detach().clone().requires_grad_(True)
@@ -297,9 +300,14 @@ def test_mkldnn_rnn_layer_direct_backward():
     out_r = torch.stack(outputs, dim=0)
     (out_r.sum() + h.sum() + c.sum()).backward()
 
-    utils.gems_assert_close(inp_g.grad, inp_r.grad, dtype)
-    utils.gems_assert_close(hx_g.grad, hx_r.grad, dtype)
-    utils.gems_assert_close(cx_g.grad, cx_r.grad, dtype)
+    if params_only:
+        assert inp_g.grad is None
+        assert hx_g.grad is None
+        assert cx_g.grad is None
+    else:
+        utils.gems_assert_close(inp_g.grad, inp_r.grad, dtype)
+        utils.gems_assert_close(hx_g.grad, hx_r.grad, dtype)
+        utils.gems_assert_close(cx_g.grad, cx_r.grad, dtype)
     utils.gems_assert_close(wih_g.grad, wih_r.grad, dtype)
     utils.gems_assert_close(whh_g.grad, whh_r.grad, dtype)
     utils.gems_assert_close(bih_g.grad, bih_r.grad, dtype)

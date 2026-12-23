@@ -222,10 +222,22 @@ class _MkldnnRnnLayerFunction(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output, grad_hy, grad_cy, grad_workspace):
-        input, w_ih, w_hh, b_ih, b_hh, hx, cx = ctx.saved_tensors
+        saved = ctx.saved_tensors
+        input, w_ih, w_hh, b_ih, b_hh, hx, cx = saved
         reverse = ctx.reverse
         has_biases = ctx.has_biases
         seq_len = input.shape[0]
+
+        # allow_unused does not admit frozen tensors. Keep the forward argument
+        # positions so frozen inputs and disabled biases receive None.
+        grad_inputs = [None] * len(ctx.needs_input_grad)
+        grad_indices = [
+            i
+            for i, needed in enumerate(ctx.needs_input_grad[: len(saved)])
+            if needed and (has_biases or i not in (3, 4))
+        ]
+        if not grad_indices:
+            return tuple(grad_inputs)
 
         # The forward kernels are opaque to autograd, so the graph the backward
         # differentiates is rebuilt here.  The Triton ops of this library are not
@@ -266,12 +278,9 @@ class _MkldnnRnnLayerFunction(torch.autograd.Function):
                 outputs = outputs[::-1]
             output_native = recompute.stack(outputs, dim=0)
 
-            inputs = [input, w_ih, w_hh, hx, cx]
-            if has_biases:
-                inputs += [b_ih, b_hh]
             grads = torch.autograd.grad(  # allow-torch-compute: differentiates the recompute graph
                 outputs=[output_native, h, c],
-                inputs=inputs,
+                inputs=[saved[i] for i in grad_indices],
                 grad_outputs=[
                     grad_output.reshape(output_native.shape),
                     grad_hy.reshape(h.shape),
@@ -281,23 +290,9 @@ class _MkldnnRnnLayerFunction(torch.autograd.Function):
                 allow_unused=True,
             )
 
-        grad_input, grad_w_ih, grad_w_hh, grad_hx, grad_cx = grads[:5]
-        if has_biases:
-            grad_b_ih, grad_b_hh = grads[5], grads[6]
-        else:
-            grad_b_ih = grad_b_hh = None
-        return (
-            grad_input,
-            grad_w_ih,
-            grad_w_hh,
-            grad_b_ih,
-            grad_b_hh,
-            grad_hx,
-            grad_cx,
-            None,  # reverse
-            None,  # hidden_size
-            None,  # has_biases
-        )
+        for i, grad in zip(grad_indices, grads):
+            grad_inputs[i] = grad
+        return tuple(grad_inputs)
 
 
 def mkldnn_rnn_layer(
