@@ -36,6 +36,8 @@ import torch
 import triton
 import triton.language as tl
 
+import flag_gems
+
 logger = logging.getLogger(__name__)
 
 # Launch parameters are chosen on the host: triton.autotune runs its own
@@ -138,7 +140,9 @@ def run(A, tau):
         return torch.empty(A.shape, dtype=A.dtype, device=A.device)
     if k == 0:
         # The empty product leaves the first n columns of the identity.
-        identity = torch.eye(m, n, dtype=A.dtype, device=A.device)
+        identity = flag_gems.eye_m(m, n, dtype=A.dtype, device=A.device)
+        if A.dim() == 2:
+            return identity
         return identity.expand(A.shape).clone()
 
     out32 = torch.empty(A.shape, dtype=torch.float32, device=A.device)

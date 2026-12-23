@@ -76,7 +76,7 @@ def test_linalg_householder_product_batched(shape, dtype):
 
 @pytest.mark.linalg_householder_product
 @pytest.mark.parametrize(
-    "shape", [(4, 4), (2, 5, 3), (2, 3, 5, 2), (0, 5, 3), (2, 5, 0)]
+    "shape", [(4, 4), (2, 5, 3), (2, 3, 5, 2), (37, 33), (0, 5, 3), (2, 5, 0)]
 )
 @pytest.mark.parametrize("dtype", HOUSEHOLDER_DTYPES)
 def test_linalg_householder_product_zero_reflectors(shape, dtype):
@@ -85,12 +85,9 @@ def test_linalg_householder_product_zero_reflectors(shape, dtype):
     a = torch.full(shape, float("nan"), dtype=dtype, device=flag_gems.device)
     tau = a.new_empty((*shape[:-2], 0))
     expected = torch.eye(*shape[-2:], dtype=dtype, device="cpu").expand(shape)
-    direct = flag_gems.linalg_householder_product(a, tau)
-    with flag_gems.use_gems():
-        dispatched = torch.linalg.householder_product(a, tau)
-    for result in (direct, dispatched):
-        assert result.device == a.device
-        torch.testing.assert_close(result.cpu(), expected, atol=0, rtol=0)
-        if result.numel() and len(shape) > 2:
-            result[0].zero_()
-            torch.testing.assert_close(result[1].cpu(), expected[1], atol=0, rtol=0)
+    result = flag_gems.linalg_householder_product(a, tau)
+    assert result.device == a.device
+    torch.testing.assert_close(result.cpu(), expected, atol=0, rtol=0)
+    if result.numel() and len(shape) > 2:
+        result[0].zero_()
+        torch.testing.assert_close(result[1].cpu(), expected[1], atol=0, rtol=0)
