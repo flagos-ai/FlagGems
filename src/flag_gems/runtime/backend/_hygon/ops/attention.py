@@ -14,6 +14,7 @@
 
 import logging
 import math
+import os
 from functools import partial
 
 import torch
@@ -842,6 +843,22 @@ def scaled_dot_product_attention_forward(
     enable_gqa=False,
 ):
     logger.debug("GEMS_HYGON SCALED_DOT_PRODUCT_ATTENTION_FORWARD")
+    if (
+        query.dtype == torch.bfloat16
+        and attn_mask is not None
+        and attn_mask.dtype == torch.bfloat16
+        and not is_causal
+        and dropout_p == 0.0
+        and os.environ.get("FLAGGEMS_HYGON_BF16_ATTN_SM90", "1") == "1"
+    ):
+        from flag_gems.ops.attention import (
+            scaled_dot_product_attention_forward as generic_forward,
+        )
+
+        out, lse = generic_forward(
+            query, key, value, attn_mask, dropout_p, is_causal, scale, enable_gqa
+        )
+        return out, lse
     # shape constraints
     HEAD_DIM_Q, HEAD_DIM_K = query.shape[-1], key.shape[-1]
     # when v is in float8_e5m2 it is transposed.
