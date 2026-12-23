@@ -75,7 +75,9 @@ def test_linalg_householder_product_batched(shape, dtype):
 
 
 @pytest.mark.linalg_householder_product
-@pytest.mark.parametrize("shape", [(4, 4), (2, 5, 3), (2, 3, 5, 2), (0, 5, 3), (2, 5, 0)])
+@pytest.mark.parametrize(
+    "shape", [(4, 4), (2, 5, 3), (2, 3, 5, 2), (0, 5, 3), (2, 5, 0)]
+)
 @pytest.mark.parametrize("dtype", HOUSEHOLDER_DTYPES)
 def test_linalg_householder_product_zero_reflectors(shape, dtype):
     if dtype == torch.float64 and not utils.fp64_is_supported:
