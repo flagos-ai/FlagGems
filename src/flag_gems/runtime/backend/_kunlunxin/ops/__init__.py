@@ -321,7 +321,7 @@ from .addmm import addmm, addmm_dtype, addmm_dtype_out, addmm_out  # noqa: F401
 from .addmm_ import addmm_
 from .addmm_activation import _addmm_activation
 from .addmm_activation_out import _addmm_activation_out
-from .addmv import addmv, addmv_, addmv_out  # noqa: F401
+from .addmv import addmv, addmv_, addmv_backward, addmv_out  # noqa: F401
 from .addr import addr
 from .addr_ import addr_
 from .affine_grid_generator import affine_grid_generator  # noqa: F401
@@ -1584,6 +1584,7 @@ __all__ = [
     "addmm_out",
     "addmv",
     "addmv_",
+    "addmv_backward",
     "addmv_out",
     "addr",
     "addr_",
