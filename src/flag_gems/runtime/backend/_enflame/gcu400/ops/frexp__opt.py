@@ -212,7 +212,7 @@ class FrexpFunction(torch.autograd.Function):
 
 
 def frexp(A):
-    logger.debug("GEMS_ENFLAME FREXP")
+    logger.debug("GEMS_ENFLAME_GCU400 FREXP")
     if not A.is_floating_point():
         raise RuntimeError(
             f"frexp(): expected a floating-point tensor, but got {A.dtype}"

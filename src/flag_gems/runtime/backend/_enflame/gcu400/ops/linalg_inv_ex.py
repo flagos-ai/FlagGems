@@ -52,6 +52,7 @@ calls aten compute ops.
 """
 
 import logging
+import sys
 
 import torch
 import triton
@@ -190,7 +191,7 @@ def _num_warps(block_n):
     return 2
 
 
-def linalg_inv_ex(A, *, check_errors=False):
+def _linalg_inv_ex_forward(A, *, check_errors=False):
     """Compute the inverse of a square matrix.
 
     Args:
@@ -203,7 +204,7 @@ def linalg_inv_ex(A, *, check_errors=False):
         `info` is an int32 tensor of shape A.shape[:-2] holding 0 on
         success or k+1 (LAPACK order) when the k-th pivot is exactly zero.
     """
-    logger.debug("GEMS_ENFLAME LINALG_INV_EX")
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_INV_EX")
     if A.dim() < 2:
         raise RuntimeError(
             "linalg_inv_ex: The input tensor A must have at least 2 dimensions."
@@ -273,3 +274,45 @@ def linalg_inv_ex(A, *, check_errors=False):
             )
 
     return LinalgInvExResult(out, info)
+
+
+class _LinalgInvExBackward(torch.autograd.Function):
+    """First-order autograd entry for the gcu400 ``linalg_inv_ex`` forward.
+
+    The shared inverse-gradient kernel is resolved through the common module
+    attribute at call time so runtime rebinding of that symbol takes effect.
+    """
+
+    @staticmethod
+    def forward(ctx, A, check_errors):
+        inverse, info = _linalg_inv_ex_forward(A, check_errors=check_errors)
+        ctx.save_for_backward(inverse)
+        return inverse, info
+
+    @staticmethod
+    def backward(ctx, grad_inverse, grad_info):
+        (inverse,) = ctx.saved_tensors
+        if grad_inverse is None:
+            return None, None
+        module = sys.modules["flag_gems.ops.linalg_inv_ex"]
+        return module.linalg_inv_ex_backward(grad_inverse, inverse), None
+
+
+def linalg_inv_ex(A, *, check_errors=False):
+    """Compute the inverse of a square matrix.
+
+    Args:
+        A: Input tensor of shape (*, n, n), n <= 128 on this backend.
+        check_errors: If True, raises torch.linalg.LinAlgError when any
+            matrix in the batch is singular.
+
+    Returns:
+        A namedtuple (inverse, info): `inverse` has the shape/dtype of A;
+        `info` is an int32 tensor of shape A.shape[:-2] holding 0 on
+        success or k+1 (LAPACK order) when the k-th pivot is exactly zero.
+    """
+    logger.debug("GEMS_ENFLAME_GCU400 LINALG_INV_EX")
+    if torch.is_grad_enabled() and A.requires_grad and A.is_floating_point():
+        inverse, info = _LinalgInvExBackward.apply(A, bool(check_errors))
+        return LinalgInvExResult(inverse, info)
+    return _linalg_inv_ex_forward(A, check_errors=check_errors)

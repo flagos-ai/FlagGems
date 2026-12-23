@@ -38,9 +38,13 @@ device-wide iteration per output row (~133 ns) no matter how many programs are
 launched, so the bulk pass must be as few, as wide and as loop-free as possible.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _FILL_ELEMS = 16384
 _SCATTER_ELEMS = 2048
@@ -189,6 +193,7 @@ def value_selecting_reduction_backward(
     Keeps the master contract for unsupported dtypes and delegates to the
     two-launch Triton implementation above.
     """
+    logger.debug("GEMS_KUNLUNXIN VALUE_SELECTING_REDUCTION_BACKWARD")
     assert grad.dtype not in (
         torch.bool,
     ), "value_selecting_reduction_backward does not support bool gradients"

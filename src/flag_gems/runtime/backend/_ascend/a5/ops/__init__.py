@@ -31,8 +31,6 @@ sorted by ``str.casefold`` (``tools/ci_checks/check_init_exports.py``).
 See ``a5/__init__.py`` for the import rules that apply to modules here.
 """
 
-from .npu_dynamic_mx_quant import npu_dynamic_mx_quant
+from .npu_dynamic_mx_quant import npu_dynamic_mx_quant  # noqa: F401
 
-__all__ = [
-    "npu_dynamic_mx_quant",
-]
+__all__ = []

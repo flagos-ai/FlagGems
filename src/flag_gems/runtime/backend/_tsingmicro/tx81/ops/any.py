@@ -100,7 +100,7 @@ def any_kernel_2(mid, out, MID_SIZE, BLOCK_MID: tl.constexpr):
 
 
 def any(inp):
-    logger.debug("GEMS_TSINGMICRO ANY")
+    logger.debug("GEMS_TSINGMICRO_TX81 ANY")
     n_elements = inp.numel()
 
     if n_elements == 0:

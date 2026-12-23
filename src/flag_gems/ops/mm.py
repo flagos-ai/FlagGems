@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
 import logging
 
 import torch
@@ -359,6 +360,12 @@ def _run_cluster_remote(
 
 
 def cluster_remote_mm_scenario(a, b, c, M, N, K):
+    # The TLE cluster/mesh path is a Hopper feature. Hygon reports capability
+    # 9.3 (so the numeric guard below would select it) and ships the TLE
+    # package, but its compiler cannot lower the mesh/cluster intrinsics
+    # ("Failed: at 25:19 ... mesh/cluster"), so keep it on the general kernel.
+    if runtime.device.vendor_name == "hygon":
+        return False
     capability = get_device_capability()
     return (
         HAS_TLE
@@ -641,3 +648,30 @@ def router_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     c = torch.empty((M, N), device=x.device, dtype=torch.float32)
     b = weight.t().contiguous()
     return general_mm(x, b, c, M, N, K)
+
+
+_HOPPER_MM_BACKWARD = None
+
+
+@functools.lru_cache(maxsize=None)
+def _is_hopper_device(device):
+    """Cache the capability probe: it is on the per-call autograd path."""
+    return torch.cuda.get_device_capability(device)[0] == 9
+
+
+def mm_backward(grad_output, a, b, needs_input_grad=(True, True)):
+    """Return first-order gradients using the NVIDIA Hopper implementation."""
+    global _HOPPER_MM_BACKWARD
+
+    if not a.is_cuda or not _is_hopper_device(a.device):
+        raise NotImplementedError("FlagGems mm_backward requires an NVIDIA Hopper GPU")
+
+    # Resolve the Hopper entry once instead of re-importing on every backward.
+    if _HOPPER_MM_BACKWARD is None:
+        from flag_gems.runtime.backend._nvidia.hopper.ops.mm import (
+            mm_backward as hopper_mm_backward,
+        )
+
+        _HOPPER_MM_BACKWARD = hopper_mm_backward
+
+    return _HOPPER_MM_BACKWARD(grad_output, a, b, needs_input_grad)

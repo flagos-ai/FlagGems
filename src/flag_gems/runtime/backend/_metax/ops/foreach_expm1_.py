@@ -24,9 +24,13 @@ travel as scalar kernel arguments, so no host-to-device metadata buffer and
 no per-element bookkeeping is needed.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 try:  # NVIDIA-style path
     from triton.language.extra import libdevice as _libdevice
@@ -717,6 +721,7 @@ def _apply_slow(t):
 
 
 def foreach_expm1_(self):
+    logger.debug("GEMS_METAX FOREACH_EXPM1_")
     if not isinstance(self, (list, tuple)):
         raise TypeError("argument 'self' must be tuple of Tensors")
     count = len(self)

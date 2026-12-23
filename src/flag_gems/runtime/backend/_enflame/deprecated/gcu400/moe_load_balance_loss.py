@@ -320,7 +320,7 @@ def moe_load_balance_loss(
         returns zero.
     """
     _validate_inputs(gate_logits, top_k, attention_mask)
-    logger.debug("GEMS_ENFLAME GCU400 MOE_LOAD_BALANCE_LOSS")
+    logger.debug("GEMS_ENFLAME_GCU400 GCU400 MOE_LOAD_BALANCE_LOSS")
 
     logits = gate_logits.contiguous()
     # The kernel never reads the mask when HAS_MASK is False; reuse the logits

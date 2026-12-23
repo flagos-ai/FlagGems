@@ -42,9 +42,13 @@ fixed BLOCK/num_warps pair is used because the profiled launch-shape sweep was a
 flat optimum and the autotuner's per-call key lookup costs ~1 us.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 BLOCK = 512
 NUM_WARPS = 4
@@ -174,6 +178,7 @@ def max_pool2d_with_indices_backward(
     indices=None,
     **kwargs,
 ):
+    logger.debug("GEMS_ILUVATAR MAX_POOL2D_WITH_INDICES_BACKWARD")
     if indices is None:
         indices = kwargs["indices"]
 

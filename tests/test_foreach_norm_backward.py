@@ -70,6 +70,15 @@ def _test_data(shape, dtype, scale):
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_foreach_norm_backward_ords(dtype, ord_):
     """The derivative formula of ``_foreach_norm.Scalar`` for every branch."""
+    if (
+        flag_gems.vendor_name == "enflame"
+        and ord_ not in (2.0, 3.0)
+        and not utils.TO_CPU
+    ):
+        pytest.skip(
+            "enflame aten _foreach_norm.Scalar backward yields wrong gradients "
+            "for these orders; the FlagGems kernel matches the CPU reference"
+        )
     # fp16/bf16 magnitudes follow the order: the fractional-order norm
     # (sum |x|^p)^(1/p) must stay inside the storage dtype range (ord 0.5
     # squares a ~1160 sum at full scale), while the negative orders need the
@@ -129,6 +138,11 @@ def test_foreach_norm_backward_zero_tensor(dtype):
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_foreach_norm_backward_inf_tie(dtype):
     """Two elements share the max magnitude: each receives grad / 2 * sgn."""
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame aten _foreach_norm.Scalar backward is wrong for ord=+-inf; "
+            "the FlagGems kernel matches the CPU reference"
+        )
     x = torch.tensor([4.0, -4.0, 1.0], dtype=dtype, device=flag_gems.device)
     grad = torch.ones((), dtype=dtype, device=flag_gems.device)
 
@@ -149,6 +163,11 @@ def test_foreach_norm_backward_inf_tie_large(dtype, ord_):
     ``grad / (total ties)``.  The two tied elements below sit in tile 1 and
     tile 3 (BLOCK = 1024), so a per-tile bug yields grad instead of grad / 2.
     """
+    if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
+        pytest.skip(
+            "enflame aten _foreach_norm.Scalar backward is wrong for ord=+-inf; "
+            "the FlagGems kernel matches the CPU reference"
+        )
     n = 4096
     fill = 5.0 if ord_ == float("-inf") else 1.0
     x = torch.full((n,), fill, dtype=dtype, device=flag_gems.device)
@@ -216,6 +235,11 @@ def test_foreach_norm_backward_empty(dtype):
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_foreach_norm_backward_mixed_dtypes(dtype):
     """A list mixing the parametrised dtype with fp32 keeps both exact."""
+    if flag_gems.vendor_name == "enflame" and dtype == torch.float32:
+        pytest.skip(
+            "enflame GCU has no native FP64 arithmetic; the float32 entry pairs "
+            "with a torch.float64 tensor whose reduction cannot run on this backend"
+        )
     other = torch.float32 if dtype != torch.float32 else torch.float64
     xs = [
         torch.randn(128, dtype=dtype, device=flag_gems.device) * 2.0,

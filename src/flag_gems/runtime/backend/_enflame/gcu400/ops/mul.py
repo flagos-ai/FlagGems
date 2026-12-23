@@ -19,6 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.ops.mul import _widen_fp8
 from flag_gems.runtime import device as runtime_device
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry, libtuner
@@ -112,6 +113,8 @@ def mul_kernel(
         mask = offsets < n_elements
         x = tl.load(x_ptr + offsets, mask=mask)
         y = tl.load(y_ptr + offsets, mask=mask)
+        x = _widen_fp8(x, x_ptr.dtype.element_ty)
+        y = _widen_fp8(y, y_ptr.dtype.element_ty)
         out = x & y if IS_BOOL else x * y
         tl.store(output_ptr + offsets, out, mask=mask)
 
@@ -145,7 +148,15 @@ def mul_scalar_kernel(
         offsets = tile_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = offsets < n_elements
         x = tl.load(x_ptr + offsets, mask=mask)
-        out = x & scalar if IS_BOOL else x * scalar
+        x = _widen_fp8(x, x_ptr.dtype.element_ty)
+        if IS_BOOL:
+            out = x & scalar
+        elif (x_ptr.dtype.element_ty == tl.float16) | (
+            x_ptr.dtype.element_ty == tl.bfloat16
+        ):
+            out = (x.to(tl.float32) * scalar).to(x.dtype)
+        else:
+            out = x * scalar
         tl.store(output_ptr + offsets, out, mask=mask)
 
 
@@ -188,6 +199,8 @@ def mul_broadcast_2d_kernel(
         col = offsets - row * n_cols
         a = tl.load(a_ptr + row * a_s0 + col * a_s1, mask=mask)
         b = tl.load(b_ptr + row * b_s0 + col * b_s1, mask=mask)
+        a = _widen_fp8(a, a_ptr.dtype.element_ty)
+        b = _widen_fp8(b, b_ptr.dtype.element_ty)
         out = a & b if IS_BOOL else a * b
         tl.store(out_ptr + row * out_s0 + col * out_s1, out, mask=mask)
 
@@ -239,6 +252,8 @@ def mul_generic_nd_kernel(
 
         a = tl.load(a_ptr + a_offsets, mask=mask)
         b = tl.load(b_ptr + b_offsets, mask=mask)
+        a = _widen_fp8(a, a_ptr.dtype.element_ty)
+        b = _widen_fp8(b, b_ptr.dtype.element_ty)
         out = a & b if IS_BOOL else a * b
         tl.store(out_ptr + out_offsets, out, mask=mask)
 
@@ -291,6 +306,8 @@ def mul_generic_nd_runtime_meta_kernel(
 
         a = tl.load(a_ptr + a_offsets, mask=mask)
         b = tl.load(b_ptr + b_offsets, mask=mask)
+        a = _widen_fp8(a, a_ptr.dtype.element_ty)
+        b = _widen_fp8(b, b_ptr.dtype.element_ty)
         out = a & b if IS_BOOL else a * b
         tl.store(out_ptr + out_offsets, out, mask=mask)
 
@@ -568,6 +585,33 @@ def _real_layout(out_shape, a_t, b_t, out):
     return a_stride, b_stride, out_stride
 
 
+def _stage_inplace_output(output, *sources):
+    """Return (launch_target, staged_output) for an aliased in-place output.
+
+    Autotuning replays the kernel on the caller's buffers, so an output that
+    aliases an input would be multiplied once per tuning trial. Routing the
+    kernel into a private buffer keeps every trial idempotent; the caller's
+    tensor is written back once after the launch.
+    """
+    out_storage = output.untyped_storage().data_ptr()
+    for source in sources:
+        if isinstance(source, torch.Tensor) and (
+            source.untyped_storage().data_ptr() == out_storage
+        ):
+            scratch = torch.empty(
+                tuple(output.shape), device=output.device, dtype=output.dtype
+            )
+            return scratch, output
+    return output, None
+
+
+def _finish_staged_output(staged, target):
+    if staged is None:
+        return target
+    staged.copy_(target)
+    return staged
+
+
 def _can_use_2d_broadcast(out_shape):
     return len(out_shape) == 2
 
@@ -588,16 +632,31 @@ def mul_contig_kernel(
     for tile_id in tl.range(tl.program_id(0), num_tile, GRID_SIZE, num_stages=NS):
         offsets = tile_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         if EVEN:
-            x = tl.load(x_ptr + offsets)
-            y = tl.load(y_ptr + offsets)
-            out = x & y if IS_BOOL else x * y
-            tl.store(output_ptr + offsets, out)
+            # Triton has no fp8 register arithmetic; widen fp8 operands to float32.
+            if (x_ptr.dtype.element_ty == tl.float8e4nv) | (
+                x_ptr.dtype.element_ty == tl.float8e5
+            ):
+                xf = tl.load(x_ptr + offsets).to(tl.float32)
+                yf = tl.load(y_ptr + offsets).to(tl.float32)
+                tl.store(output_ptr + offsets, xf * yf)
+            else:
+                x = tl.load(x_ptr + offsets)
+                y = tl.load(y_ptr + offsets)
+                out = x & y if IS_BOOL else x * y
+                tl.store(output_ptr + offsets, out)
         else:
             mask = offsets < n_elements
-            x = tl.load(x_ptr + offsets, mask=mask)
-            y = tl.load(y_ptr + offsets, mask=mask)
-            out = x & y if IS_BOOL else x * y
-            tl.store(output_ptr + offsets, out, mask=mask)
+            if (x_ptr.dtype.element_ty == tl.float8e4nv) | (
+                x_ptr.dtype.element_ty == tl.float8e5
+            ):
+                xf = tl.load(x_ptr + offsets, mask=mask).to(tl.float32)
+                yf = tl.load(y_ptr + offsets, mask=mask).to(tl.float32)
+                tl.store(output_ptr + offsets, xf * yf, mask=mask)
+            else:
+                x = tl.load(x_ptr + offsets, mask=mask)
+                y = tl.load(y_ptr + offsets, mask=mask)
+                out = x & y if IS_BOOL else x * y
+                tl.store(output_ptr + offsets, out, mask=mask)
 
 
 @triton.jit
@@ -617,12 +676,28 @@ def mul_scalar_contig_kernel(
         offsets = tile_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         if EVEN:
             x = tl.load(x_ptr + offsets)
-            out = x & scalar if IS_BOOL else x * scalar
+            x = _widen_fp8(x, x_ptr.dtype.element_ty)
+            if IS_BOOL:
+                out = x & scalar
+            elif (x_ptr.dtype.element_ty == tl.float16) | (
+                x_ptr.dtype.element_ty == tl.bfloat16
+            ):
+                out = (x.to(tl.float32) * scalar).to(x.dtype)
+            else:
+                out = x * scalar
             tl.store(output_ptr + offsets, out)
         else:
             mask = offsets < n_elements
             x = tl.load(x_ptr + offsets, mask=mask)
-            out = x & scalar if IS_BOOL else x * scalar
+            x = _widen_fp8(x, x_ptr.dtype.element_ty)
+            if IS_BOOL:
+                out = x & scalar
+            elif (x_ptr.dtype.element_ty == tl.float16) | (
+                x_ptr.dtype.element_ty == tl.bfloat16
+            ):
+                out = (x.to(tl.float32) * scalar).to(x.dtype)
+            else:
+                out = x * scalar
             tl.store(output_ptr + offsets, out, mask=mask)
 
 
@@ -721,19 +796,20 @@ def _launch_contiguous_tensor_tensor(a_t, b_t, output, dtype):
     n_elements = output.numel()
     if n_elements == 0:
         return output
+    target, staged = _stage_inplace_output(output, a_t, b_t)
     grid = (_grid_for(n_elements),)
     with torch_device_fn.device(output.device):
         mul_kernel[grid](
             a_t,
             b_t,
-            output,
+            target,
             n_elements,
             dtype=_dtype_name(dtype),
             IS_BOOL=_is_bool_dtype(dtype),
             GRID_SIZE=grid[0],
             NUM_STAGES=4,
         )
-    return output
+    return _finish_staged_output(staged, target)
 
 
 def _fast_contiguous_mul(a, b, out):
@@ -792,11 +868,12 @@ def _launch_scalar(tensor, scalar, output, dtype):
     n_elements = output.numel()
     if n_elements == 0:
         return output
+    target, staged = _stage_inplace_output(output, tensor)
     grid = (_grid_for(n_elements),)
     with torch_device_fn.device(output.device):
         mul_scalar_kernel[grid](
             tensor,
-            output,
+            target,
             scalar,
             n_elements,
             dtype=_dtype_name(dtype),
@@ -804,7 +881,7 @@ def _launch_scalar(tensor, scalar, output, dtype):
             GRID_SIZE=grid[0],
             NUM_STAGES=4,
         )
-    return output
+    return _finish_staged_output(staged, target)
 
 
 def _fast_scalar_mul(tensor, scalar, out):
@@ -907,6 +984,8 @@ def mul_broadcast_2d_tile_kernel(
             b = tl.load(b_ptr + row * b_s0)
         else:
             b = tl.load(b_ptr + row * b_s0 + cols * b_s1, mask=col_mask)
+        a = _widen_fp8(a, a_ptr.dtype.element_ty)
+        b = _widen_fp8(b, b_ptr.dtype.element_ty)
         out = a & b if IS_BOOL else a * b
         tl.store(out_ptr + row * n_cols + cols, out, mask=col_mask)
 
@@ -958,6 +1037,9 @@ def _launch_2d_broadcast(
     n_elements = output.numel()
     if n_elements == 0:
         return output
+    target, staged = _stage_inplace_output(output, a_t, b_t)
+    if staged is not None:
+        out_stride = tuple(target.stride())
     # Fixed reference block for the grid size so the kernel GRID_SIZE
     # argument (same expression below) always matches grid dim 0,
     # independent of which BLOCK_SIZE the libtuner picks.
@@ -966,7 +1048,7 @@ def _launch_2d_broadcast(
         mul_broadcast_2d_kernel[grid](
             a_t,
             b_t,
-            output,
+            target,
             n_elements,
             out_shape[1],
             a_s0=a_stride[0],
@@ -980,13 +1062,16 @@ def _launch_2d_broadcast(
             GRID_SIZE=min(_GRID_SIZE, triton.cdiv(n_elements, 1024)),
             NUM_STAGES=4,
         )
-    return output
+    return _finish_staged_output(staged, target)
 
 
 def _launch_generic(a_t, b_t, output, out_shape, a_stride, b_stride, out_stride, dtype):
     n_elements = output.numel()
     if n_elements == 0:
         return output
+    target, staged = _stage_inplace_output(output, a_t, b_t)
+    if staged is not None:
+        out_stride = tuple(target.stride())
     shape = out_shape or (1,)
     ndim = len(shape)
     a_stride = a_stride or (0,)
@@ -1006,7 +1091,7 @@ def _launch_generic(a_t, b_t, output, out_shape, a_stride, b_stride, out_stride,
             mul_generic_nd_runtime_meta_kernel[grid](
                 a_t,
                 b_t,
-                output,
+                target,
                 meta,
                 n_elements,
                 NDIM=ndim,
@@ -1015,13 +1100,13 @@ def _launch_generic(a_t, b_t, output, out_shape, a_stride, b_stride, out_stride,
                 GRID_SIZE=min(_GRID_SIZE, triton.cdiv(n_elements, 1024)),
                 NUM_STAGES=4,
             )
-        return output
+        return _finish_staged_output(staged, target)
 
     with torch_device_fn.device(output.device):
         mul_generic_nd_kernel[grid](
             a_t,
             b_t,
-            output,
+            target,
             n_elements,
             SHAPE=shape,
             A_STRIDE=a_stride,
@@ -1033,7 +1118,7 @@ def _launch_generic(a_t, b_t, output, out_shape, a_stride, b_stride, out_stride,
             GRID_SIZE=min(_GRID_SIZE, triton.cdiv(n_elements, 1024)),
             NUM_STAGES=4,
         )
-    return output
+    return _finish_staged_output(staged, target)
 
 
 def mul_broadcast_func(a, b, out=None):
@@ -1144,9 +1229,13 @@ def _launch_complex_generic(
     n_elements = volume(out_shape)
     if n_elements == 0:
         return output
-    out_view = torch.view_as_real(output)
+    target, staged = _stage_inplace_output(output, ar, ai, br, bi)
+    out_view = torch.view_as_real(target)
     out_r = out_view[..., 0]
     out_i = out_view[..., 1]
+    if staged is not None:
+        out_r_stride = tuple(out_r.stride())
+        out_i_stride = tuple(out_i.stride())
     shape = out_shape or (1,)
     ndim = len(shape)
     strides = [stride or (0,) for stride in strides]
@@ -1183,7 +1272,7 @@ def _launch_complex_generic(
                 GRID_SIZE=min(_GRID_SIZE, triton.cdiv(n_elements, 1024)),
                 NUM_STAGES=4,
             )
-        return output
+        return _finish_staged_output(staged, target)
 
     with torch_device_fn.device(output.device):
         mul_complex_generic_nd_kernel[grid](
@@ -1206,7 +1295,7 @@ def _launch_complex_generic(
             GRID_SIZE=min(_GRID_SIZE, triton.cdiv(n_elements, 1024)),
             NUM_STAGES=4,
         )
-    return output
+    return _finish_staged_output(staged, target)
 
 
 def mul_complex_broadcast_func(a, b, out=None):
@@ -1687,7 +1776,7 @@ def mul_backward(
     grad_input_mask=(True, True),
 ):
     """Compute both tensor-input gradients with one fused Triton launch."""
-    logger.debug("GEMS_ENFLAME MUL_BACKWARD")
+    logger.debug("GEMS_ENFLAME_GCU400 MUL_BACKWARD")
     if not (input.device == other.device == grad_output.device):
         raise RuntimeError("mul_backward tensors must share one device")
     if len(grad_input_mask) != 2:
@@ -1854,7 +1943,7 @@ class MulFunction(torch.autograd.Function):
 
 
 def mul(A, B, *, out=None):
-    logger.debug("GEMS_ENFLAME MUL")
+    logger.debug("GEMS_ENFLAME_GCU400 MUL")
     # Autograd-tracked calls go through MulFunction so the backward pass runs
     # the fused Triton kernel above instead of the generic decomposition.
     if (
@@ -1882,7 +1971,7 @@ def _mul_forward(A, B, *, out=None):
 
 
 def mul_(A, B):
-    logger.debug("GEMS_ENFLAME MUL_")
+    logger.debug("GEMS_ENFLAME_GCU400 MUL_")
     if not isinstance(A, torch.Tensor):
         raise TypeError("mul_ expects the first argument to be a tensor")
     dtype = _result_dtype(A, B)

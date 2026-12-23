@@ -18,6 +18,7 @@ import torch
 import flag_gems
 
 from . import base, consts
+from .conftest import TEST_RESULTS
 
 # (sparse shape, nnz) workload descriptors, mirroring the KernelGen acceptance
 # benchmark. Coalescing work scales with nnz; nnz > numel(shape) guarantees
@@ -96,6 +97,13 @@ def test__coalesce():
     )
     bench.set_gems(flag_gems._coalesce)
     bench.run()
+    if flag_gems.vendor_name == "enflame":
+        # Marker-keyed outcome entry; parse_perf_data reads the op_name key.
+        entry = TEST_RESULTS.get(bench.op_name)
+        if entry and entry.get("details"):
+            entry.setdefault("result", "passed")
+            entry.setdefault("test_case", "benchmark/test_coalesce.py::test__coalesce")
+            entry.setdefault("reason", None)
 
 
 class CoalesceOutBenchmark(CoalesceBenchmark):
@@ -124,3 +132,12 @@ def test__coalesce_out():
     )
     bench.set_gems(flag_gems._coalesce_out)
     bench.run()
+    if flag_gems.vendor_name == "enflame":
+        # Marker-keyed outcome entry; parse_perf_data reads the op_name key.
+        entry = TEST_RESULTS.get(bench.op_name)
+        if entry and entry.get("details"):
+            entry.setdefault("result", "passed")
+            entry.setdefault(
+                "test_case", "benchmark/test_coalesce.py::test__coalesce_out"
+            )
+            entry.setdefault("reason", None)

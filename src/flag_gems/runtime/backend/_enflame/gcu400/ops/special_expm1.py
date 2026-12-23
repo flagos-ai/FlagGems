@@ -90,7 +90,7 @@ def _special_expm1_kernel(
 
 
 def special_expm1(A):
-    logger.debug("GEMS_ENFLAME SPECIAL_EXPM1")
+    logger.debug("GEMS_ENFLAME_GCU400 SPECIAL_EXPM1")
     if A.is_floating_point() and A.is_contiguous() and A.numel() > 0:
         n = A.numel()
         block = _choose_block(n, A.element_size())
