@@ -128,9 +128,13 @@ def test_clamp_scalar_nonfinite_contract(dtype, layout, bounds, op):
     )
     args = (lo,) if only == "min" else ((hi,) if only == "max" else (lo, hi))
     if name.endswith("_only"):
-        # Scalar clamp with a missing bound has its own NaN semantics.
-        cpu_fn = torch.clamp_ if inplace else torch.clamp
-        expected = cpu_fn(ref, **{only: args[0]})
+        if bounds == "nan":
+            # ATen's scalar comparison keeps the input for a lone NaN,
+            # while CPU SIMD min/max can propagate it on some hosts.
+            expected = ref
+        else:
+            cpu_fn = torch.clamp_ if inplace else torch.clamp
+            expected = cpu_fn(ref, **{only: args[0]})
     else:
         cpu_name = (
             "clamp_min"
