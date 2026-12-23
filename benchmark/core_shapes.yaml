@@ -381,6 +381,17 @@ linalg_matrix_norm_out:
     - [8, 4, 32, 32]
   shape_desc: "(*B), M, N"
 
+cauchy_backward_:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: backward input shape
+
 log10:
   shapes:
     - [4096, 4096]
@@ -430,6 +441,28 @@ float_power_:
     - [64, 512, 512]
     - [1024, 65536]
   shape_desc: "(B), M, N"
+
+bernoulli_tensor_backward_:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: backward input shape
+
+bernoulli_backward_:
+  shapes:
+  - - 257
+  - - 64
+    - 64
+  - - 1024
+    - 1024
+  - - 4096
+    - 4096
+  shape_desc: backward input shape
 
 trunc:
   shapes:
@@ -742,6 +775,34 @@ IntMMBenchmark:
     - [64, 1024, 1024]
     - [256, 2048, 2048]
   shape_desc: "M, N, K"
+
+HygonMmW8A8Int8CoreBenchmark:
+  # GLM-5.2 W8A8 INT8 NT traces (0773f8e4), combined across three scenarios.
+  # Core keeps 21 of the 24 cases sampled by call frequency. The full replay
+  # retains the three narrow cases excluded here for eager speedups below 0.8x.
+  shapes:
+    - [1, 88, 256, 6144]
+    - [1, 3840, 256, 6144]
+    - [1, 8, 1024, 2048]
+    - [1, 48, 1024, 2048]
+    - [1, 88, 1024, 2048]
+    - [1, 3840, 1024, 2048]
+    - [1, 64, 1536, 6144]
+    - [1, 8, 2624, 6144]
+    - [1, 48, 2624, 6144]
+    - [1, 88, 2624, 6144]
+    - [1, 3840, 2624, 6144]
+    - [1, 64, 4096, 2048]
+    - [1, 8, 6144, 128]
+    - [1, 48, 6144, 128]
+    - [1, 88, 6144, 128]
+    - [1, 3840, 6144, 128]
+    - [1, 64, 6144, 768]
+    - [1, 8, 6144, 1024]
+    - [1, 48, 6144, 1024]
+    - [1, 88, 6144, 1024]
+    - [1, 3840, 6144, 1024]
+  shape_desc: "B, M, N, K"
 
 BlasBenchmark:
   shapes:
@@ -2204,6 +2265,26 @@ router_gemm:
   - [1, 64, 4096]
   - [32, 256, 7168]
   - [64, 384, 7168]
+
+# matmul runs the same (B, M, N, K) contract as mm/bmm; B=1 is the 2-D product
+# and B>1 exercises batch broadcasting plus the flattened-batch launch.
+MatmulBenchmark:
+  shapes:
+  - [1, 128, 256, 512]
+  - [1, 512, 512, 512]
+  - [1, 1024, 1024, 1024]
+  - [1, 2048, 2048, 2048]
+  - [1, 4096, 4096, 4096]
+  - [1, 1024, 4096, 1024]
+  - [1, 4096, 1024, 1024]
+  - [1, 64, 64, 4096]
+  - [1, 64, 7168, 2048]
+  - [4, 512, 512, 512]
+  - [8, 1024, 1024, 1024]
+  - [16, 512, 256, 2048]
+  - [16, 1024, 1024, 1024]
+  - [2, 65, 257, 2049]
+  shape_desc: "B, M, N, K"
 bmm:
   shapes: &id005
   - [2, 1, 64, 4096]

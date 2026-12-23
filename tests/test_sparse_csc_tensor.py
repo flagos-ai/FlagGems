@@ -141,11 +141,12 @@ def test_sparse_csc_tensor_rejects_dtype_mismatch(dtype):
 @pytest.mark.sparse_csc_tensor
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 @pytest.mark.skipif(
-    flag_gems.vendor_name == "enflame",
+    flag_gems.vendor_name == "kunlunxin",
     reason=(
-        "torch aten not support due to: enflame backend has no SparseCSR "
-        "kernel for aten::_to_sparse_csr, so the CSC->CSR roundtrip used as "
-        "the assertion vehicle cannot run"
+        "torch aten not support due to: kunlunxin native aten::_to_sparse_csr "
+        "has no device kernel (AcceleratorError: invalid device function) and "
+        "the vendor shim only swaps the CSC layout, so the CSC->CSR roundtrip "
+        "used as the assertion vehicle cannot validate the result"
     ),
 )
 @pytest.mark.skipif(
