@@ -396,10 +396,11 @@ def _dense_grad(grad_output):
     ATen's ``sparse_mask`` composition does.
     """
     if grad_output.layout == torch.sparse_coo:
-        # Densify by scatter-accumulate in a Triton kernel. This is equivalent
-        # to ``to_dense()`` for COO (duplicate coordinates are summed) but
-        # does not depend on a native sparse-to-dense kernel, which some
-        # backends do not provide.
+        if runtime.device.vendor_name != "kunlunxin":
+            return grad_output.to_dense()
+
+        # P800 lacks native COO to_dense. Accumulate duplicate coordinates
+        # on the device before gathering the requested gradient entries.
         dense = torch.zeros(
             tuple(int(extent) for extent in grad_output.size()),
             dtype=grad_output.dtype,
