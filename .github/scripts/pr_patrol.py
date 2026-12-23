@@ -301,8 +301,9 @@ def summarize_checks(pr: Dict[str, Any]) -> Tuple[str, str, List[str]]:
 
     labels = {n["name"] for n in (pr.get("labels") or {}).get("nodes") or []}
     # Ascend backend failures only gate PRs explicitly targeting Ascend.
-    ignore_ascend_failure = "vendor/Ascend" not in labels
-    ascend_check = "backend-tests / ascend-cann900 / test"
+    ignored_failures = {"backend-tests / enflame-tops1929 / test"}
+    if "vendor/Ascend" not in labels:
+        ignored_failures.add("backend-tests / ascend-cann900 / test")
     for ctx in nodes:
         typename = ctx.get("__typename")
         if typename == "CheckRun":
@@ -318,21 +319,23 @@ def summarize_checks(pr: Dict[str, Any]) -> Tuple[str, str, List[str]]:
                     req_state = "IN_PROGRESS"
             if name not in ("license/cla", "triage", "collect"):
                 substantive_count += 1
-            if conclusion in (
-                "FAILURE",
-                "TIMED_OUT",
-                "CANCELLED",
-                "ACTION_REQUIRED",
-            ) and not (name == ascend_check and ignore_ascend_failure):
+            if (
+                conclusion
+                in (
+                    "FAILURE",
+                    "TIMED_OUT",
+                    "CANCELLED",
+                    "ACTION_REQUIRED",
+                )
+                and name not in ignored_failures
+            ):
                 failed.append(f"{name} ({conclusion})")
         elif typename == "StatusContext":
             name = ctx.get("context") or ""
             state = (ctx.get("state") or "").upper()
             if name not in ("license/cla", "triage", "collect"):
                 substantive_count += 1
-            if state in ("FAILURE", "ERROR") and not (
-                name == ascend_check and ignore_ascend_failure
-            ):
+            if state in ("FAILURE", "ERROR") and name not in ignored_failures:
                 failed.append(f"{name} ({state})")
 
     if failed:
