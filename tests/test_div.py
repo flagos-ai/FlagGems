@@ -103,6 +103,7 @@ def test_true_divide_inplace_strided_storage(
 
 
 # div.Tensor with true_divide
+@pytest.mark.div
 @pytest.mark.div_tensor
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
@@ -119,6 +120,7 @@ def test_div_tensor_tensor(shape, dtype):
 
 
 # div_.Tensor with true_divide_
+@pytest.mark.div_
 @pytest.mark.div_tensor_
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
@@ -153,11 +155,24 @@ DIV_MODE_FLOAT_CASES = (
 )
 
 
+def _skip_ascend_float_floor(rounding_mode, dtype):
+    if (
+        flag_gems.vendor_name == "ascend"
+        and rounding_mode == "floor"
+        and dtype.is_floating_point
+    ):
+        pytest.skip(
+            "Ascend CANN 9.1.1 BiShengIR fails to lower float floor division "
+            "(linalg.map is illegal)"
+        )
+
+
 # div.Tensor_mode with rounding_mode keyword
 @pytest.mark.div_tensor_mode
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("rounding_mode,dtype", DIV_MODE_FLOAT_CASES)
 def test_div_tensor_mode_float(shape, rounding_mode, dtype):
+    _skip_ascend_float_floor(rounding_mode, dtype)
     if (
         flag_gems.vendor_name == "enflame"
         and rounding_mode is not None
@@ -184,6 +199,7 @@ def test_div_tensor_mode_float(shape, rounding_mode, dtype):
 @pytest.mark.parametrize("rounding_mode", ["trunc", "floor"])
 @pytest.mark.parametrize("dtype", utils.INT_DTYPES)
 def test_div_tensor_mode_int(shape, rounding_mode, dtype):
+    _skip_ascend_float_floor(rounding_mode, dtype)
     inp1 = torch.randint(-100, 100, shape, dtype=dtype, device="cpu").to(
         flag_gems.device
     )
@@ -202,6 +218,7 @@ def test_div_tensor_mode_int(shape, rounding_mode, dtype):
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("rounding_mode,dtype", DIV_MODE_FLOAT_CASES)
 def test_div_tensor_mode_float_(shape, rounding_mode, dtype):
+    _skip_ascend_float_floor(rounding_mode, dtype)
     if (
         flag_gems.vendor_name == "enflame"
         and rounding_mode is not None
@@ -229,6 +246,7 @@ def test_div_tensor_mode_float_(shape, rounding_mode, dtype):
 @pytest.mark.parametrize("rounding_mode", ["trunc", "floor"])
 @pytest.mark.parametrize("dtype", utils.INT_DTYPES)
 def test_div_tensor_mode_int_(shape, rounding_mode, dtype):
+    _skip_ascend_float_floor(rounding_mode, dtype)
     inp1 = torch.randint(-100, 100, shape, dtype=dtype, device="cpu").to(
         flag_gems.device
     )
@@ -248,6 +266,7 @@ def test_div_tensor_mode_int_(shape, rounding_mode, dtype):
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("rounding_mode,dtype", DIV_MODE_FLOAT_CASES)
 def test_div_scalar_mode_float(shape, rounding_mode, dtype):
+    _skip_ascend_float_floor(rounding_mode, dtype)
     if (
         flag_gems.vendor_name == "enflame"
         and rounding_mode is not None
@@ -273,6 +292,7 @@ def test_div_scalar_mode_float(shape, rounding_mode, dtype):
 @pytest.mark.parametrize("rounding_mode", ["trunc", "floor"])
 @pytest.mark.parametrize("dtype", utils.INT_DTYPES)
 def test_div_scalar_mode_int(shape, rounding_mode, dtype):
+    _skip_ascend_float_floor(rounding_mode, dtype)
     inp = torch.randint(-100, 100, shape, dtype=dtype, device="cpu").to(
         flag_gems.device
     )
@@ -290,6 +310,7 @@ def test_div_scalar_mode_int(shape, rounding_mode, dtype):
 @pytest.mark.parametrize("shape", utils.POINTWISE_SHAPES)
 @pytest.mark.parametrize("rounding_mode,dtype", DIV_MODE_FLOAT_CASES)
 def test_div_scalar_mode_float_(shape, rounding_mode, dtype):
+    _skip_ascend_float_floor(rounding_mode, dtype)
     if (
         flag_gems.vendor_name == "enflame"
         and rounding_mode is not None
@@ -316,6 +337,7 @@ def test_div_scalar_mode_float_(shape, rounding_mode, dtype):
 @pytest.mark.parametrize("rounding_mode", ["trunc", "floor"])
 @pytest.mark.parametrize("dtype", utils.INT_DTYPES)
 def test_div_scalar_mode_int_(shape, rounding_mode, dtype):
+    _skip_ascend_float_floor(rounding_mode, dtype)
     inp = torch.randint(-100, 100, shape, dtype=dtype, device="cpu").to(
         flag_gems.device
     )
@@ -657,6 +679,7 @@ ROUNDING_MODES = ["trunc", "floor"]
 @pytest.mark.parametrize("rounding_mode", ROUNDING_MODES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_div_mode_tensor(shape, rounding_mode, dtype):
+    _skip_ascend_float_floor(rounding_mode, dtype)
     # div.Tensor_mode: div_mode(Tensor, Tensor, rounding_mode=...)
     if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
         pytest.skip(
@@ -704,6 +727,7 @@ def test_div_mode_tensor(shape, rounding_mode, dtype):
 @pytest.mark.parametrize("rounding_mode", ROUNDING_MODES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_div_mode_scalar(shape, scalar, rounding_mode, dtype):
+    _skip_ascend_float_floor(rounding_mode, dtype)
     # div.Scalar_mode: div_mode(Tensor, scalar, rounding_mode=...)
     if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
         pytest.skip(
@@ -751,6 +775,7 @@ def test_div_mode_scalar(shape, scalar, rounding_mode, dtype):
 @pytest.mark.parametrize("rounding_mode", ROUNDING_MODES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_div_mode_tensor_(shape, rounding_mode, dtype):
+    _skip_ascend_float_floor(rounding_mode, dtype)
     # div_.Tensor_mode: div_mode_(Tensor, Tensor, rounding_mode=...)
     if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
         pytest.skip(
@@ -809,6 +834,7 @@ def test_div_mode_tensor_(shape, rounding_mode, dtype):
 @pytest.mark.parametrize("rounding_mode", ROUNDING_MODES)
 @pytest.mark.parametrize("dtype", utils.FLOAT_DTYPES)
 def test_div_mode_scalar_(shape, scalar, rounding_mode, dtype):
+    _skip_ascend_float_floor(rounding_mode, dtype)
     # div_.Scalar_mode: div_mode_(Tensor, scalar, rounding_mode=...)
     if flag_gems.vendor_name == "enflame" and not utils.TO_CPU:
         pytest.skip(
