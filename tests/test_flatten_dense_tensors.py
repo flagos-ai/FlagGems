@@ -46,6 +46,7 @@ else:
         [(9,), (9,), (9,), (9,), (9,)],
         [(2, 3, 4), (5, 6)],
         [(13, 3, 64, 5, 2), (13, 3, 96, 5, 2)],
+        [(2, 5), (7, 3, 4)],
     ]
 
 # Zero-element inputs still contribute their slot, so the output can be empty

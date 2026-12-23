@@ -1,0 +1,1079 @@
+#!/usr/bin/env python3
+
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Automated PR patrol bot for FlagGems.
+
+Classifies open PRs into mutually exclusive status/* labels, updates an
+idempotent status card comment per PR, and optionally sends a daily summary
+to Feishu.
+"""
+
+import argparse
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import Counter
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Tuple
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+from check_pr_body import check_pr_body  # noqa: E402
+
+BOT_MARKER = "<!-- flaggems-pr-bot:status-card -->"
+DASHBOARD_MARKER = "<!-- flaggems-pr-bot:dashboard -->"
+DASHBOARD_LABEL = "pr-patrol"
+DASHBOARD_ISSUE_TITLE = "PR Daily Patrol Dashboard"
+STALE_DAYS = 90
+PR_PAGE_SIZE = 10
+GITHUB_MAX_ATTEMPTS = 3
+GITHUB_RETRY_HTTP_CODES = {500, 502, 503, 504}
+
+STATUS_LABELS = {
+    "status/draft": ("ededed", "Draft PR; author has not requested review"),
+    "status/needs-cla": (
+        "fbca04",
+        "CLA check has not passed; contributor action required",
+    ),
+    "status/ready-to-merge": (
+        "0e8a16",
+        "Passes current checks and review gates; ready for maintainer merge",
+    ),
+    "status/needs-rebase": (
+        "d93f0b",
+        "Has merge conflicts with target branch; rebase/merge required",
+    ),
+    "status/changes-requested": (
+        "b60205",
+        "Has unresolved review threads or CHANGES_REQUESTED",
+    ),
+    "status/ci-failed": ("e99695", "Latest commit has failed or cancelled checks"),
+    "status/first-time-contributor": (
+        "fbca04",
+        "First-time contributor; approve pending CI execution",
+    ),
+    "status/no-ci-results": (
+        "fbca04",
+        "No substantive CI results on the latest commit; investigate CI triggering",
+    ),
+    "status/needs-review": (
+        "1d76d6",
+        "CI and PR template checks passed; awaiting Code Owner review",
+    ),
+    "status/needs-info": (
+        "c2e0c6",
+        "Missing required PR template sections or pending required checks",
+    ),
+}
+
+RETIRED_STATUS_LABELS = {"status/needs-ci-approval", "status/stale"}
+ACTIVITY_LABELS = {
+    "activity/stale": (
+        "d4c5f9",
+        "No human activity for at least 90 days; independent of PR status",
+    ),
+}
+
+ACTIVITY_TIMELINE_ARGS = """itemTypes: [ISSUE_COMMENT, PULL_REQUEST_REVIEW,
+PULL_REQUEST_COMMIT, HEAD_REF_FORCE_PUSHED_EVENT, REOPENED_EVENT,
+READY_FOR_REVIEW_EVENT, CONVERT_TO_DRAFT_EVENT, RENAMED_TITLE_EVENT,
+LABELED_EVENT, UNLABELED_EVENT, ASSIGNED_EVENT, UNASSIGNED_EVENT,
+REVIEW_REQUESTED_EVENT, REVIEW_REQUEST_REMOVED_EVENT]"""
+ACTIVITY_TIMELINE_FIELDS = """
+pageInfo { hasPreviousPage startCursor }
+nodes {
+  __typename
+  ... on IssueComment {
+    createdAt lastEditedAt author { login __typename } editor { login __typename }
+  }
+  ... on PullRequestReview { submittedAt author { login __typename } }
+  ... on PullRequestCommit {
+    commit {
+      committedDate
+      author { user { login __typename } }
+      committer { user { login __typename } }
+    }
+  }
+  ... on HeadRefForcePushedEvent { createdAt actor { login __typename } }
+  ... on ReopenedEvent { createdAt actor { login __typename } }
+  ... on ReadyForReviewEvent { createdAt actor { login __typename } }
+  ... on ConvertToDraftEvent { createdAt actor { login __typename } }
+  ... on RenamedTitleEvent { createdAt actor { login __typename } }
+  ... on LabeledEvent { createdAt actor { login __typename } }
+  ... on UnlabeledEvent { createdAt actor { login __typename } }
+  ... on AssignedEvent { createdAt actor { login __typename } }
+  ... on UnassignedEvent { createdAt actor { login __typename } }
+  ... on ReviewRequestedEvent { createdAt actor { login __typename } }
+  ... on ReviewRequestRemovedEvent { createdAt actor { login __typename } }
+}
+"""
+ACTIVITY_HISTORY_QUERY = (
+    "query($owner: String!, $repo: String!, $number: Int!, $before: String!) {"
+    "repository(owner:$owner, name:$repo) { pullRequest(number:$number) {"
+    "timelineItems(last:100, before:$before, "
+    + ACTIVITY_TIMELINE_ARGS
+    + ") {"
+    + ACTIVITY_TIMELINE_FIELDS
+    + "}}}}"
+)
+
+OPEN_PRS_QUERY = """
+query($owner: String!,$repo: String!, $cursor: String, $pageSize: Int!, $includeComments: Boolean!) {
+  repository(owner:$owner, name: $repo) {
+    pullRequests(first: $pageSize, states: OPEN, after:$cursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      pageInfo {
+        hasNextPage
+        endCursor
+      }
+      nodes {
+        number
+        title
+        url
+        isDraft
+        author {
+          login
+        }
+        authorAssociation
+        body
+        createdAt
+        lastEditedAt
+        editor { login __typename }
+        activity: timelineItems(last:20, ACTIVITY_ARGS) { ACTIVITY_FIELDS }
+        updatedAt
+        mergeable
+        mergeStateStatus
+        reviewDecision
+        headRefOid
+        headRefName
+        headRepository { nameWithOwner }
+        comments(last: 10) @include(if: $includeComments) {
+          pageInfo {
+            hasPreviousPage
+          }
+          nodes {
+            databaseId
+            body
+            author { login __typename }
+          }
+        }
+        labels(first: 50) {
+          nodes {
+            name
+          }
+        }
+        reviewThreads(first: 100) {
+          nodes {
+            isResolved
+          }
+        }
+        commits(last: 1) {
+          nodes {
+            commit {
+              statusCheckRollup {
+                contexts(first: 100) {
+                  nodes {
+                    __typename
+                    ... on CheckRun {
+                      name
+                      status
+                      conclusion
+                    }
+                    ... on StatusContext {
+                      context
+                      state
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+OPEN_PRS_QUERY = OPEN_PRS_QUERY.replace(
+    "ACTIVITY_ARGS", ACTIVITY_TIMELINE_ARGS
+).replace("ACTIVITY_FIELDS", ACTIVITY_TIMELINE_FIELDS)
+
+
+def github_request(
+    method: str, url: str, token: str, payload: Optional[Dict[str, Any]] = None
+) -> Any:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "flaggems-pr-patrol-bot",
+        "X-GitHub-Api-Version": "2026-03-10",
+    }
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        raw = resp.read().decode("utf-8")
+        return json.loads(raw) if raw else None
+
+
+def retry_safe_request(
+    method: str, url: str, token: str, payload: Optional[Dict[str, Any]] = None
+) -> Any:
+    """Retry only operations whose callers guarantee safe replay."""
+    for attempt in range(1, GITHUB_MAX_ATTEMPTS + 1):
+        try:
+            if payload is None:
+                return github_request(method, url, token)
+            return github_request(method, url, token, payload)
+        except urllib.error.HTTPError as exc:
+            if exc.code not in GITHUB_RETRY_HTTP_CODES:
+                raise
+            error = f"HTTP {exc.code}"
+            exc.close()
+            if attempt == GITHUB_MAX_ATTEMPTS:
+                raise
+        except (urllib.error.URLError, TimeoutError) as exc:
+            error = type(exc).__name__
+            if attempt == GITHUB_MAX_ATTEMPTS:
+                raise
+        delay = 2**attempt
+        print(
+            f"::warning::GitHub {method} request failed ({error}); "
+            f"retrying in {delay}s (attempt {attempt + 1}/{GITHUB_MAX_ATTEMPTS}).",
+            file=sys.stderr,
+        )
+        time.sleep(delay)
+
+
+def graphql_query(
+    token: str, owner: str, repo: str, query: str, variables: Dict[str, Any]
+) -> Dict[str, Any]:
+    res = retry_safe_request(
+        "POST",
+        "https://api.github.com/graphql",
+        token,
+        {"query": query, "variables": variables},
+    )
+    if "errors" in res:
+        raise RuntimeError(f"GraphQL errors: {res['errors']}")
+    return res["data"]
+
+
+def parse_iso_dt(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def summarize_checks(pr: Dict[str, Any]) -> Tuple[str, str, List[str]]:
+    """Return (ci_state, required_check_state, failed_checks)."""
+    commits = (pr.get("commits") or {}).get("nodes") or []
+    if not commits:
+        return "none", "MISSING", []
+    rollup = ((commits[0].get("commit") or {}).get("statusCheckRollup") or {}).get(
+        "contexts"
+    ) or {}
+    nodes = rollup.get("nodes") or []
+    if not nodes:
+        return "none", "MISSING", []
+
+    req_state = "MISSING"
+    failed: List[str] = []
+    substantive_count = 0
+
+    for ctx in nodes:
+        typename = ctx.get("__typename")
+        if typename == "CheckRun":
+            name = ctx.get("name") or ""
+            status = (ctx.get("status") or "").upper()
+            conclusion = (ctx.get("conclusion") or "").upper()
+            if name == "rule-check-required":
+                if conclusion == "SUCCESS":
+                    req_state = "SUCCESS"
+                elif conclusion in ("FAILURE", "CANCELLED", "TIMED_OUT"):
+                    req_state = "FAILURE"
+                elif status != "COMPLETED":
+                    req_state = "IN_PROGRESS"
+            if name not in ("license/cla", "triage", "collect"):
+                substantive_count += 1
+            if conclusion in ("FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED"):
+                failed.append(f"{name} ({conclusion})")
+        elif typename == "StatusContext":
+            name = ctx.get("context") or ""
+            state = (ctx.get("state") or "").upper()
+            if name not in ("license/cla", "triage", "collect"):
+                substantive_count += 1
+            if state in ("FAILURE", "ERROR"):
+                failed.append(f"{name} ({state})")
+
+    if failed:
+        return "failed", req_state, failed
+    if substantive_count == 0:
+        return "none", req_state, []
+    return "ok", req_state, []
+
+
+def classify_pr(pr: Dict[str, Any], now: datetime) -> Tuple[str, str, List[str]]:
+    """Classify a PR into one mutually exclusive status/* label."""
+    is_draft = bool(pr.get("isDraft"))
+    mergeable = (pr.get("mergeable") or "UNKNOWN").upper()
+    merge_state = (pr.get("mergeStateStatus") or "UNKNOWN").upper()
+    review_decision = (pr.get("reviewDecision") or "NONE").upper()
+    author_assoc = (pr.get("authorAssociation") or "").upper()
+    threads = (pr.get("reviewThreads") or {}).get("nodes") or []
+    unresolved_count = sum(1 for t in threads if not t.get("isResolved"))
+
+    ci_state, req_state, failed_checks = summarize_checks(pr)
+    body_ok, missing_body = check_pr_body(pr.get("body") or "", pr.get("createdAt"))
+
+    reasons: List[str] = []
+
+    if is_draft:
+        return "status/draft", "Draft PR; mark ready for review when complete", []
+
+    if mergeable == "CONFLICTING" or merge_state == "DIRTY":
+        return (
+            "status/needs-rebase",
+            "Merge conflicts detected; please rebase/merge the latest `master`",
+            [],
+        )
+
+    commits = (pr.get("commits") or {}).get("nodes") or []
+    if commits:
+        rollup = (commits[0].get("commit") or {}).get("statusCheckRollup") or {}
+        for ctx in (rollup.get("contexts") or {}).get("nodes") or []:
+            name = ctx.get("name") or ctx.get("context") or ""
+            if name.lower() != "license/cla":
+                continue
+            passed = (
+                ctx.get("conclusion") == "SUCCESS"
+                if ctx.get("__typename") == "CheckRun"
+                else ctx.get("state") == "SUCCESS"
+            )
+            if not passed:
+                return (
+                    "status/needs-cla",
+                    "The license/cla check has not passed; complete CLA signing and verification",
+                    [],
+                )
+
+    if review_decision == "CHANGES_REQUESTED" or unresolved_count > 0:
+        detail = (
+            f"Review decision is `CHANGES_REQUESTED` with {unresolved_count} unresolved thread(s)"
+            if review_decision == "CHANGES_REQUESTED"
+            else f"{unresolved_count} unresolved review thread(s)"
+        )
+        return "status/changes-requested", detail, []
+
+    if ci_state == "failed" or req_state == "FAILURE":
+        return (
+            "status/ci-failed",
+            f"Failed or cancelled check(s): {', '.join(failed_checks[:5])}",
+            failed_checks,
+        )
+
+    if (
+        mergeable == "MERGEABLE"
+        and merge_state == "CLEAN"
+        and req_state == "SUCCESS"
+        and review_decision == "APPROVED"
+        and unresolved_count == 0
+    ):
+        return (
+            "status/ready-to-merge",
+            "All identifiable gates passed; awaiting maintainer review and merge",
+            [],
+        )
+
+    if author_assoc in ("FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR") and (
+        ci_state == "none" or req_state == "MISSING"
+    ):
+        return (
+            "status/first-time-contributor",
+            "First-time contributor; patrol checks for CI execution awaiting approval",
+            [],
+        )
+
+    if ci_state == "none":
+        return (
+            "status/no-ci-results",
+            "No substantive CI results on the latest commit; investigate workflow triggers or CI configuration",
+            [],
+        )
+
+    if req_state == "SUCCESS" and body_ok:
+        return (
+            "status/needs-review",
+            "CI and required PR template sections passed; awaiting Code Owner review",
+            [],
+        )
+
+    if not body_ok:
+        reasons.extend(missing_body)
+    if req_state != "SUCCESS":
+        reasons.append(f"Required check status is `{req_state}`")
+    return (
+        "status/needs-info",
+        "; ".join(reasons) or "Additional verification or description needed",
+        reasons,
+    )
+
+
+def ensure_labels(owner: str, repo: str, token: str, dry_run: bool) -> None:
+    if dry_run:
+        return
+    for name, (color, desc) in {**STATUS_LABELS, **ACTIVITY_LABELS}.items():
+        url = f"https://api.github.com/repos/{owner}/{repo}/labels"
+        try:
+            github_request(
+                "POST", url, token, {"name": name, "color": color, "description": desc}
+            )
+        except urllib.error.HTTPError as exc:
+            if exc.code != 422:  # 422 = label already exists
+                raise
+
+
+def sync_pr_labels(
+    owner: str,
+    repo: str,
+    pr: Dict[str, Any],
+    target_label: Optional[str],
+    token: str,
+    dry_run: bool,
+    managed_labels: Optional[set] = None,
+) -> bool:
+    current = {n["name"] for n in ((pr.get("labels") or {}).get("nodes") or [])}
+    if managed_labels is None:
+        managed_labels = set(STATUS_LABELS) | RETIRED_STATUS_LABELS
+    to_remove = [
+        lbl for lbl in current if lbl in managed_labels and lbl != target_label
+    ]
+    changed = False
+    if target_label is not None and target_label not in current:
+        changed = True
+        if not dry_run:
+            url = f"https://api.github.com/repos/{owner}/{repo}/issues/{pr['number']}/labels"
+            retry_safe_request("POST", url, token, {"labels": [target_label]})
+    for lbl in to_remove:
+        changed = True
+        if not dry_run:
+            encoded = urllib.parse.quote(lbl, safe="")
+            url = f"https://api.github.com/repos/{owner}/{repo}/issues/{pr['number']}/labels/{encoded}"
+            try:
+                retry_safe_request("DELETE", url, token)
+            except urllib.error.HTTPError as exc:
+                if exc.code != 404:
+                    raise
+                # A successful DELETE can be followed by a lost response/5xx.
+                # Verify absence instead of masking missing PRs or lost access.
+                page = 1
+                while True:
+                    labels_url = (
+                        f"https://api.github.com/repos/{owner}/{repo}/issues/{pr['number']}"
+                        f"/labels?per_page=100&page={page}"
+                    )
+                    labels = retry_safe_request("GET", labels_url, token)
+                    if any(item["name"] == lbl for item in labels):
+                        raise
+                    if len(labels) < 100:
+                        break
+                    page += 1
+                exc.close()
+    return changed
+
+
+def upsert_status_comment(
+    owner: str,
+    repo: str,
+    pr_number: int,
+    body: str,
+    token: str,
+    dry_run: bool,
+    comments: Dict[str, Any],
+) -> bool:
+    """Return whether a card needs writing, ignoring timestamp-only changes."""
+    existing = next(
+        (
+            c
+            for c in comments["nodes"]
+            if BOT_MARKER in (c.get("body") or "")
+            and (c.get("author") or {}).get("__typename") == "Bot"
+            and (c.get("author") or {}).get("login")
+            in ("github-actions", "github-actions[bot]")
+        ),
+        None,
+    )
+    if existing is None and comments["pageInfo"]["hasPreviousPage"]:
+        # Unusual busy PR: search all older pages before creating another card.
+        page = 1
+        while True:
+            url = (
+                f"https://api.github.com/repos/{owner}/{repo}/issues/{pr_number}"
+                f"/comments?per_page=100&page={page}"
+            )
+            older = retry_safe_request("GET", url, token) or []
+            existing = next(
+                (
+                    {"databaseId": c["id"], "body": c["body"]}
+                    for c in older
+                    if BOT_MARKER in (c.get("body") or "")
+                    and (c.get("user") or {}).get("login") == "github-actions[bot]"
+                ),
+                None,
+            )
+            if existing is not None or len(older) < 100:
+                break
+            page += 1
+
+    def content(card: str) -> str:
+        return "\n".join(
+            line
+            for line in card.splitlines()
+            if not line.startswith(
+                (
+                    "- **Checked at**:",
+                    "- **Status updated at**:",
+                    "> To update this status,",
+                )
+            )
+        ).strip()
+
+    if existing and content(existing["body"]) == content(body):
+        return False
+    if dry_run:
+        return True
+    if existing:
+        patch_url = f"https://api.github.com/repos/{owner}/{repo}/issues/comments/{existing['databaseId']}"
+        retry_safe_request("PATCH", patch_url, token, {"body": body})
+    else:
+        post_url = (
+            f"https://api.github.com/repos/{owner}/{repo}/issues/{pr_number}/comments"
+        )
+        github_request("POST", post_url, token, {"body": body})
+    return True
+
+
+def build_comment(label: str, reason: str, updated_str: str) -> str:
+    return (
+        f"{BOT_MARKER}\n"
+        f"### FlagGems PR Patrol Status\n\n"
+        f"- **Status label**: `{label}`\n"
+        f"- **Reason**: {reason}\n"
+        f"- **Status updated at**: {updated_str} (UTC)\n\n"
+        "> To update this status, address the items above or edit the PR description; "
+        "this card updates when the status or reason changes."
+    )
+
+
+def build_summary_markdown(
+    repo: str,
+    total: int,
+    changed_count: int,
+    counts: Counter,
+    ready_prs: List[Dict[str, Any]],
+    now_str: str,
+    dry_run: bool = False,
+    inactive_prs: Optional[List[Dict[str, Any]]] = None,
+) -> str:
+    mode_banner = " (DRY RUN)" if dry_run else ""
+    lines = [
+        DASHBOARD_MARKER,
+        f"## FlagGems PR Daily Patrol{mode_banner}",
+        "",
+        f"- **Repository**: `{repo}`",
+        f"- **Last updated**: {now_str} (UTC)",
+        f"- **Total open PRs**: **{total}**",
+        f"- **Label changes this run**: {changed_count}",
+        "",
+        "### Status Breakdown",
+        "| Label | Count | Description | Filter |",
+        "|---|---:|---|---|",
+    ]
+    for lbl, (_color, desc) in STATUS_LABELS.items():
+        q = urllib.parse.quote(f'is:open is:pr label:"{lbl}"')
+        link = f"https://github.com/{repo}/pulls?q={q}"
+        lines.append(f"| `{lbl}` | {counts[lbl]} | {desc} | [View]({link}) |")
+
+    activity_query = urllib.parse.quote('is:open is:pr label:"activity/stale"')
+    lines.extend(
+        [
+            "",
+            "### Human Activity (Independent of Status)",
+            f"- **No human activity for at least {STALE_DAYS} days**: **{counts['activity/stale']}** "
+            f"([View](https://github.com/{repo}/pulls?q={activity_query}))",
+            "- Human comments/edits, reviews, attributed commits and PR lifecycle events count; bot activity does not.",
+            "- This count overlaps the status categories above; it is not an additional mutually exclusive category.",
+        ]
+    )
+    if inactive_prs:
+        lines.extend(["", "#### Oldest Human Activity (Top 15)", ""])
+        for pr in sorted(inactive_prs, key=lambda p: p["last_human_activity"])[:15]:
+            lines.append(
+                f"- [#{pr['number']} {pr['title']}]({pr['url']}): {pr['last_human_activity']} (UTC)"
+            )
+
+    if ready_prs:
+        lines.extend(["", "### Ready-to-Merge Review List (Top 15)", ""])
+        for p in ready_prs[:15]:
+            lines.append(f"- [#{p['number']} {p['title']}]({p['url']})")
+
+    lines.extend(
+        [
+            "",
+            "---",
+            "_Updated automatically by `.github/workflows/pr-patrol.yaml`._",
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
+def write_step_summary(markdown: str) -> None:
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
+    if not summary_path:
+        return
+    with open(summary_path, "a", encoding="utf-8") as f:
+        f.write(markdown + "\n")
+
+
+def upsert_dashboard_issue(
+    owner: str, repo: str, markdown: str, token: str, dry_run: bool
+) -> None:
+    if dry_run:
+        print("::notice::Dry run: skipping dashboard issue update.")
+        return
+    labels_url = f"https://api.github.com/repos/{owner}/{repo}/labels"
+    try:
+        github_request(
+            "POST",
+            labels_url,
+            token,
+            {
+                "name": DASHBOARD_LABEL,
+                "color": "0366d6",
+                "description": "Tracking issue for automated PR daily patrol dashboard",
+            },
+        )
+    except urllib.error.HTTPError as exc:
+        if exc.code != 422:
+            raise
+
+    issues_url = (
+        f"https://api.github.com/repos/{owner}/{repo}/issues"
+        f"?state=open&labels={urllib.parse.quote(DASHBOARD_LABEL)}&per_page=100"
+    )
+    issues = retry_safe_request("GET", issues_url, token) or []
+    existing_number = None
+    for issue in issues:
+        if issue.get("pull_request"):
+            continue
+        if (
+            DASHBOARD_MARKER in (issue.get("body") or "")
+            or issue.get("title") == DASHBOARD_ISSUE_TITLE
+        ):
+            existing_number = issue["number"]
+            break
+
+    if existing_number:
+        patch_url = (
+            f"https://api.github.com/repos/{owner}/{repo}/issues/{existing_number}"
+        )
+        retry_safe_request("PATCH", patch_url, token, {"body": markdown})
+        print(f"Updated dashboard issue #{existing_number}.")
+    else:
+        post_url = f"https://api.github.com/repos/{owner}/{repo}/issues"
+        created = github_request(
+            "POST",
+            post_url,
+            token,
+            {
+                "title": DASHBOARD_ISSUE_TITLE,
+                "body": markdown,
+                "labels": [DASHBOARD_LABEL],
+            },
+        )
+        print(f"Created dashboard issue #{created['number']}.")
+
+
+def send_feishu_summary(
+    repo: str, counts: Counter, ready_prs: List[Dict[str, Any]], now_str: str
+) -> None:
+    app_id = os.environ.get("FEISHU_APP_ID", "").strip()
+    app_secret = os.environ.get("FEISHU_APP_SECRET", "").strip()
+    chat_id = os.environ.get("FEISHU_CHAT_ID", "").strip()
+    if not (app_id and app_secret and chat_id):
+        print("::notice::Feishu summary skipped — missing credentials.")
+        return
+
+    token_req = urllib.request.Request(
+        "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
+        data=json.dumps({"app_id": app_id, "app_secret": app_secret}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(token_req, timeout=20) as resp:
+        token_data = json.loads(resp.read().decode("utf-8"))
+    tenant_token = token_data.get("tenant_access_token", "")
+    if not tenant_token:
+        print(f"::warning::Failed to obtain Feishu tenant_access_token: {token_data}")
+        return
+
+    lines = [f"**{lbl}**: {counts[lbl]}" for lbl in STATUS_LABELS]
+    lines.append(
+        f"**activity/stale** (no human activity for {STALE_DAYS}+ days): {counts['activity/stale']}"
+    )
+    ready_lines = [
+        f"- [#{p['number']} {p['title']}]({p['url']})" for p in ready_prs[:15]
+    ]
+    if ready_lines:
+        lines.append(
+            "\n**Ready-to-Merge Review List (Top 15)**:\n" + "\n".join(ready_lines)
+        )
+
+    card_content = {
+        "config": {"wide_screen_mode": True},
+        "header": {
+            "title": {
+                "tag": "plain_text",
+                "content": f"FlagGems PR Daily Patrol — {repo} ({now_str})",
+            },
+            "template": "blue",
+        },
+        "elements": [
+            {"tag": "div", "text": {"tag": "lark_md", "content": "\n".join(lines)}},
+        ],
+    }
+    body = json.dumps(
+        {
+            "receive_id": chat_id,
+            "msg_type": "interactive",
+            "content": json.dumps(card_content),
+        }
+    ).encode("utf-8")
+    msg_req = urllib.request.Request(
+        "https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id",
+        data=body,
+        headers={
+            "Authorization": f"Bearer {tenant_token}",
+            "Content-Type": "application/json",
+        },
+    )
+    with urllib.request.urlopen(msg_req, timeout=20) as resp:
+        result = json.loads(resp.read().decode("utf-8"))
+    if result.get("code", -1) != 0:
+        print(f"::warning::Feishu API returned error: {result}", file=sys.stderr)
+
+
+def fetch_open_prs(
+    token: str, owner: str, repo: str, max_prs: int, include_comments: bool = False
+) -> List[Dict[str, Any]]:
+    prs: List[Dict[str, Any]] = []
+    cursor: Optional[str] = None
+    while True:
+        data = graphql_query(
+            token,
+            owner,
+            repo,
+            OPEN_PRS_QUERY,
+            {
+                "owner": owner,
+                "repo": repo,
+                "cursor": cursor,
+                "includeComments": include_comments,
+                "pageSize": (
+                    min(PR_PAGE_SIZE, max_prs - len(prs)) if max_prs else PR_PAGE_SIZE
+                ),
+            },
+        )
+        conn = data["repository"]["pullRequests"]
+        prs.extend(conn["nodes"])
+        print(f"Fetched {len(conn['nodes'])} PRs (total: {len(prs)}).", flush=True)
+        if max_prs and len(prs) >= max_prs:
+            return prs[:max_prs]
+        if not conn["pageInfo"]["hasNextPage"]:
+            break
+        cursor = conn["pageInfo"]["endCursor"]
+    return prs
+
+
+def last_human_activity(pr: Dict[str, Any], nodes: List[Dict[str, Any]]) -> datetime:
+    """Use attributed human events; PR creation is the baseline."""
+    dates = [parse_iso_dt(pr["createdAt"])]
+
+    def add(actor, value):
+        if actor and actor.get("__typename") == "User" and value:
+            dates.append(parse_iso_dt(value))
+
+    add(pr.get("editor"), pr.get("lastEditedAt"))
+    for node in nodes:
+        if not node:
+            continue
+        kind = node.get("__typename")
+        if kind == "IssueComment":
+            add(node.get("author"), node.get("createdAt"))
+            add(node.get("editor"), node.get("lastEditedAt"))
+        elif kind == "PullRequestReview":
+            add(node.get("author"), node.get("submittedAt"))
+        elif kind == "PullRequestCommit":
+            commit = node["commit"]
+            author = (commit.get("author") or {}).get("user")
+            committer = (commit.get("committer") or {}).get("user")
+            # Exclude attributed bot commits, including those credited to a human.
+            if not any(a and a.get("__typename") == "Bot" for a in (author, committer)):
+                add(author or committer, commit.get("committedDate"))
+        else:
+            add(node.get("actor"), node.get("createdAt"))
+    return max(dates)
+
+
+def fetch_last_human_activity(
+    token: str, owner: str, repo: str, pr: Dict[str, Any]
+) -> datetime:
+    connection = pr["activity"]
+    nodes = list(connection["nodes"])
+    while connection["pageInfo"]["hasPreviousPage"]:
+        data = graphql_query(
+            token,
+            owner,
+            repo,
+            ACTIVITY_HISTORY_QUERY,
+            {
+                "owner": owner,
+                "repo": repo,
+                "number": pr["number"],
+                "before": connection["pageInfo"]["startCursor"],
+            },
+        )
+        connection = data["repository"]["pullRequest"]["timelineItems"]
+        nodes.extend(connection["nodes"])
+    return last_human_activity(pr, nodes)
+
+
+def api_pages(url: str, token: str, key: Optional[str] = None):
+    page = 1
+    separator = "&" if "?" in url else "?"
+    while True:
+        response = retry_safe_request(
+            "GET", f"{url}{separator}per_page=100&page={page}", token
+        )
+        items = response[key] if key else response
+        yield from items
+        if len(items) < 100:
+            return
+        page += 1
+
+
+def approve_pending_ci(
+    owner: str, repo: str, pr: Dict[str, Any], token: str, dry_run: bool
+) -> int:
+    """Approve each waiting run once during this scan for a first-time PR head."""
+    if pr.get("authorAssociation") not in ("FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR"):
+        return 0
+    sha = pr["headRefOid"]
+    number = pr["number"]
+    source_repo = (pr.get("headRepository") or {}).get("nameWithOwner")
+    if not source_repo:
+        return 0
+    base = f"https://api.github.com/repos/{owner}/{repo}"
+    query = urllib.parse.urlencode(
+        {"event": "pull_request", "status": "action_required", "head_sha": sha}
+    )
+    runs = [
+        run
+        for run in api_pages(f"{base}/actions/runs?{query}", token, "workflow_runs")
+        if run.get("event") == "pull_request"
+        and run.get("head_sha") == sha
+        and run.get("conclusion") == "action_required"
+        and (run.get("head_repository") or {}).get("full_name") == source_repo
+        and run.get("head_branch") == pr.get("headRefName")
+    ]
+    if not runs:
+        return 0
+    # ACTION_REQUIRED also describes failures after jobs have run. Only fork
+    # runs with no jobs are waiting for the initial execution approval.
+    waiting = []
+    seen = set()
+    for run in runs:
+        if run["id"] in seen:
+            continue
+        seen.add(run["id"])
+        jobs = retry_safe_request(
+            "GET", f"{base}/actions/runs/{run['id']}/jobs?per_page=1", token
+        )
+        if jobs["total_count"] == 0:
+            waiting.append(run)
+    if not waiting:
+        return 0
+    current = retry_safe_request("GET", f"{base}/pulls/{number}", token)
+    if (
+        current["state"] != "open"
+        or current.get("draft")
+        or current.get("author_association")
+        not in ("FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR")
+        or current["head"]["sha"] != sha
+        or (current["head"].get("repo") or {}).get("full_name") != source_repo
+    ):
+        print(
+            f"PR #{number}: head/state changed during patrol; approval skipped.",
+            flush=True,
+        )
+        return 0
+
+    for run in waiting:
+        print(
+            f"PR #{number} ({sha}): {'would approve' if dry_run else 'approving'} CI run {run['id']}.",
+            flush=True,
+        )
+        if not dry_run:
+            # Do not blindly retry a POST whose response may have been lost.
+            # A later scan rechecks pending runs before attempting recovery.
+            github_request("POST", f"{base}/actions/runs/{run['id']}/approve", token)
+    return len(waiting)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="FlagGems automated PR patrol.")
+    parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
+    parser.add_argument(
+        "--dry-run", action="store_true", help="Do not mutate GitHub state."
+    )
+    parser.add_argument(
+        "--comment", action="store_true", help="Upsert status card comments."
+    )
+    parser.add_argument(
+        "--dashboard", action="store_true", help="Upsert tracking dashboard issue."
+    )
+    parser.add_argument(
+        "--max-prs", type=int, default=0, help="Limit number of PRs to process."
+    )
+    parser.add_argument(
+        "--approve-ci",
+        action="store_true",
+        help="Approve waiting first-time contributor CI runs during this scan.",
+    )
+    args = parser.parse_args()
+
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    if not token:
+        print("ERROR: GITHUB_TOKEN is required", file=sys.stderr)
+        return 1
+    if "/" not in args.repo:
+        print("ERROR: --repo must be owner/repo", file=sys.stderr)
+        return 1
+
+    owner, repo = args.repo.split("/", 1)
+    now = datetime.now(timezone.utc)
+    now_str = now.strftime("%Y-%m-%d %H:%M")
+
+    ensure_labels(owner, repo, token, args.dry_run)
+    started = time.monotonic()
+    prs = fetch_open_prs(token, owner, repo, args.max_prs, args.comment)
+    print(
+        f"Fetched all {len(prs)} PRs in {time.monotonic() - started:.1f}s.", flush=True
+    )
+
+    counts: Counter = Counter()
+    ready_prs: List[Dict[str, Any]] = []
+    inactive_prs: List[Dict[str, Any]] = []
+    changed_count = 0
+    comment_changes = 0
+    approved_runs = 0
+    processing_started = time.monotonic()
+
+    for index, pr in enumerate(prs, 1):
+        activity = fetch_last_human_activity(token, owner, repo, pr)
+        stale = (now - activity).days >= STALE_DAYS
+        if stale:
+            counts["activity/stale"] += 1
+            inactive_prs.append(
+                {**pr, "last_human_activity": activity.strftime("%Y-%m-%d %H:%M:%S")}
+            )
+        label, reason, _ = classify_pr(pr, now)
+        if args.approve_ci and label == "status/first-time-contributor":
+            approved_runs += approve_pending_ci(owner, repo, pr, token, args.dry_run)
+        counts[label] += 1
+        if label == "status/ready-to-merge":
+            ready_prs.append(pr)
+        status_changed = sync_pr_labels(owner, repo, pr, label, token, args.dry_run)
+        activity_changed = sync_pr_labels(
+            owner,
+            repo,
+            pr,
+            "activity/stale" if stale else None,
+            token,
+            args.dry_run,
+            set(ACTIVITY_LABELS),
+        )
+        if status_changed or activity_changed:
+            changed_count += 1
+        if args.comment:
+            comment_body = build_comment(label, reason, now_str)
+            comment_changes += upsert_status_comment(
+                owner,
+                repo,
+                pr["number"],
+                comment_body,
+                token,
+                args.dry_run,
+                pr["comments"],
+            )
+        if index % 25 == 0 or index == len(prs):
+            print(
+                f"Processed {index}/{len(prs)} PRs in "
+                f"{time.monotonic() - processing_started:.1f}s "
+                f"(label changes: {changed_count}, comment changes: {comment_changes}).",
+                flush=True,
+            )
+
+    print(f"Processed {len(prs)} open PRs (label changes: {changed_count}).")
+    print(f"Independent activity/stale: {counts['activity/stale']} PRs.", flush=True)
+    print(
+        f"CI runs approved{' (planned)' if args.dry_run else ''}: {approved_runs}.",
+        flush=True,
+    )
+    for lbl in STATUS_LABELS:
+        print(f"  {lbl}: {counts[lbl]}")
+
+    summary_md = build_summary_markdown(
+        args.repo,
+        len(prs),
+        changed_count,
+        counts,
+        ready_prs,
+        now_str,
+        dry_run=args.dry_run,
+        inactive_prs=inactive_prs,
+    )
+    write_step_summary(summary_md)
+
+    if args.dashboard:
+        upsert_dashboard_issue(owner, repo, summary_md, token, args.dry_run)
+
+    if not args.dry_run:
+        try:
+            send_feishu_summary(args.repo, counts, ready_prs, now_str)
+        except Exception as exc:
+            print(
+                f"::warning::Feishu summary failed (non-fatal): {exc}", file=sys.stderr
+            )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
