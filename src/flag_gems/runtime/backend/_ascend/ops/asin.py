@@ -63,7 +63,7 @@ def _asin_kernel(
         # Restore the input sign bit, including for negative zero.
         sign = xf.to(tl.int32, bitcast=True) & (-2147483647 - 1)
         res = (res.to(tl.int32, bitcast=True) ^ sign).to(tl.float32, bitcast=True)
-        tl.store(out_ptr + offs, res.to(x.dtype), mask=mask)
+        tl.store(out_ptr + offs, res.to(out_ptr.type.element_ty), mask=mask)
 
 
 _NUM_VECTORCORE = None
@@ -83,7 +83,10 @@ def _num_vectorcore():
 
 
 def asin(x):
-    out = torch.empty_like(x)
+    # aten promotes integer inputs to float32; storing back into the input
+    # dtype would truncate the result and lose the out-of-domain NaNs.
+    out_dtype = x.dtype if x.is_floating_point() else torch.float32
+    out = torch.empty_like(x, dtype=out_dtype)
     x_flat = x.reshape(-1)
     out_flat = out.reshape(-1)
     N = x_flat.numel()

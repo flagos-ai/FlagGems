@@ -209,6 +209,10 @@ def test_as_strided_scatter_backward_noncontiguous_grad():
 
 
 @pytest.mark.as_strided_scatter_backward
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "ascend",
+    reason="CUDA profiler cannot measure NPU kernel launches",
+)
 def test_as_strided_scatter_backward_single_kernel():
     from torch.profiler import ProfilerActivity, profile
 
