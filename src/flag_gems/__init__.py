@@ -3680,6 +3680,7 @@ __all__ = [
     "linalg_svd_backward",
     "logaddexp2_backward",
     "logaddexp_backward",
+    "max_pool3d_backward",
     "maximum_backward",
     "mean_backward",
     "minimum_backward",
