@@ -340,6 +340,78 @@ def test_poisson_nll_loss_complex(dtype, log_input, reduction, case):
 
 
 @pytest.mark.poisson_nll_loss
+@pytest.mark.skipif(
+    flag_gems.vendor_name == "kunlunxin",
+    reason="Kunlunxin does not support casting int64/bool operands to complex64",
+)
+@pytest.mark.parametrize(
+    "input_dtype,target_dtype",
+    [
+        (torch.int64, torch.complex64),
+        (torch.complex64, torch.int64),
+        (torch.bool, torch.complex64),
+        (torch.complex64, torch.bool),
+    ],
+)
+@pytest.mark.parametrize("log_input", [False, True])
+@pytest.mark.parametrize("reduction", [0, 1, 2])
+def test_poisson_nll_loss_complex_mixed_dtype(
+    input_dtype, target_dtype, log_input, reduction
+):
+    if (
+        flag_gems.vendor_name == "enflame"
+        and not utils.TO_CPU
+        and not utils.complex_is_supported
+    ):
+        pytest.skip(
+            "Enflame target does not support native complex compute; "
+            "CPU reference remains covered"
+        )
+    if input_dtype == torch.int64:
+        cpu_input = torch.tensor([[1, -2, 3], [4, 5, -6]], dtype=torch.int64)
+    elif input_dtype == torch.bool:
+        cpu_input = torch.tensor([[True, False, True], [True, True, False]])
+    else:
+        cpu_input = torch.tensor(
+            [[1 + 2j, -2 - 1j, 3 + 0j], [0.5 - 0.5j, 1 + 0j, -1 + 1j]],
+            dtype=torch.complex64,
+        )
+    if target_dtype == torch.int64:
+        cpu_target = torch.tensor([[1, 2, -3]], dtype=torch.int64)
+    elif target_dtype == torch.bool:
+        cpu_target = torch.tensor([[True, False, True]])
+    else:
+        cpu_target = torch.tensor([[1 + 2j, 2 - 1j, 3 + 0j]], dtype=torch.complex64)
+    inp = cpu_input.to(flag_gems.device)
+    target = cpu_target.to(flag_gems.device)
+    if input_dtype == torch.bool and not log_input:
+        with pytest.raises(RuntimeError):
+            flag_gems.poisson_nll_loss(inp, target, log_input, False, 1e-8, reduction)
+        return
+    # Non-floating operands are promoted before the complex branch, matching
+    # the generic host path; apply the same promotion to the CPU reference.
+    reference = torch.ops.aten.poisson_nll_loss(
+        cpu_input.to(torch.complex64),
+        cpu_target.to(torch.complex64),
+        log_input,
+        False,
+        1e-8,
+        reduction,
+    )
+    result = flag_gems.poisson_nll_loss(inp, target, log_input, False, 1e-8, reduction)
+    assert result.device == inp.device
+    assert result.dtype == reference.dtype == torch.complex64
+    assert result.shape == reference.shape
+    utils.gems_assert_close(
+        result,
+        reference,
+        torch.complex64,
+        equal_nan=True,
+        reduce_dim=max(inp.numel(), 1) if reduction in (1, 2) else 1,
+    )
+
+
+@pytest.mark.poisson_nll_loss
 @pytest.mark.parametrize("reduction", [0, 1, 2])
 @pytest.mark.parametrize("imag", [0.0, -0.0], ids=["plus_zero", "minus_zero"])
 def test_poisson_nll_loss_complex_log_branch_cut(reduction, imag):

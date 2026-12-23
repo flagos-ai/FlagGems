@@ -210,6 +210,14 @@ def poisson_nll_loss(input, target, log_input, full, eps, reduction):
     if full and target.is_complex():
         raise RuntimeError("Comparisons with a complex target are not supported")
     dtype = _gen._result_dtype(input, target)
+    # Mirror the generic host path's up-front promotion of non-floating
+    # operands. Mixed int/bool operands with a complex result dtype need the
+    # backend's non-floating -> complex cast, which Kunlunxin does not support;
+    # such combinations are skipped in the accuracy tests.
+    if not input.dtype.is_floating_point:
+        input = input.to(dtype)
+    if not target.dtype.is_floating_point:
+        target = target.to(dtype)
 
     if dtype.is_complex:
         output_shape, _, _ = _gen._broadcast_metadata(input, target)
