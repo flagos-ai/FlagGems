@@ -96,6 +96,10 @@ def ge(A, B):
         return ge_scalar(A, B)
     dtype = comparison_dtype(A, B)
     out = pointwise_output((A, B), torch.bool)
+    if A.device.type == "npu" and dtype == torch.float64:
+        from flag_gems.runtime.backend._ascend.compare_fp64 import compare_tensor
+
+        return compare_tensor(A, B, out, "ge")
     return _ge_tensor_typed(A, B, kernel_dtype(dtype), out0=out)
 
 

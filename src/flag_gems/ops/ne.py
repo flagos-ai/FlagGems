@@ -88,6 +88,10 @@ def ne(A, B):
     logger.debug("GEMS NE")
     dtype = comparison_dtype(A, B)
     out = pointwise_output((A, B), torch.bool)
+    if A.device.type == "npu" and dtype == torch.float64:
+        from flag_gems.runtime.backend._ascend.compare_fp64 import compare_tensor
+
+        return compare_tensor(A, B, out, "ne")
     return _ne_promoted(A, B, kernel_dtype(dtype), out0=out)
 
 

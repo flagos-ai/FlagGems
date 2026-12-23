@@ -140,6 +140,44 @@ def test_comparisons_preserve_wide_values(dtype):
 
 
 @pytest.mark.ge
+@pytest.mark.parametrize(
+    "dtype", [torch.float64, torch.float32, torch.float16, torch.bfloat16, torch.int64]
+)
+@pytest.mark.parametrize("neg", [False, True])
+def test_ascend_fp64_tensor_comparisons_special_values(dtype, neg):
+    if flag_gems.vendor_name != "ascend":
+        pytest.skip("Ascend FP64 tensor comparison uses integer bit keys")
+    ref_a = (
+        torch.tensor(
+            [
+                float("nan"),
+                float("-inf"),
+                -0.0,
+                0.0,
+                2.0**-149,
+                -1,
+                16777217,
+                float("inf"),
+            ],
+            dtype=torch.float64,
+        )
+        .view(2, 4)
+        .t()
+    )
+    ref_b = torch.tensor(
+        [[16777216, 0]] if dtype == torch.int64 else [[2.0**-149, -0.0]], dtype=dtype
+    )
+    a, b = ref_a.to(flag_gems.device), ref_b.to(flag_gems.device)
+    if neg:
+        a = a._neg_view()
+        ref_a = ref_a.neg()
+    for name in ("ne", "gt", "ge", "lt", "le"):
+        expected = getattr(torch, name)(ref_a, ref_b)
+        actual = getattr(flag_gems, name)(a, b)
+        utils.gems_assert_close(actual, expected, torch.bool, rtol=0, atol=0)
+
+
+@pytest.mark.ge
 @pytest.mark.ne
 @pytest.mark.div_mode
 @pytest.mark.parametrize("weak_zero_dim", [False, True])

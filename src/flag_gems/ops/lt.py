@@ -54,6 +54,10 @@ def lt(A, B):
     logger.debug("GEMS LT")
     dtype = comparison_dtype(A, B)
     out = pointwise_output((A, B), torch.bool)
+    if A.device.type == "npu" and dtype == torch.float64:
+        from flag_gems.runtime.backend._ascend.compare_fp64 import compare_tensor
+
+        return compare_tensor(A, B, out, "lt")
     return lt_func(A, B, kernel_dtype(dtype), out0=out)
 
 
