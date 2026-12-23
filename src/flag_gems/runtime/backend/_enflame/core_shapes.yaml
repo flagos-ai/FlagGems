@@ -1065,3 +1065,11 @@ cauchy_: &cauchy_shapes
 
 cauchy:
   <<: *cauchy_shapes
+
+upsample_bilinear2d_aa:
+  shapes:
+    - [1, 3, 64, 64]
+    - [1, 3, 128, 128]
+    - [2, 3, 128, 128]
+    - [8, 16, 64, 64]
+  shape_desc: "N, C, H, W"
