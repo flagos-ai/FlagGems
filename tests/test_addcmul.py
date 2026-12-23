@@ -81,8 +81,7 @@ def test_addcmul_out_broadcast(inp_shape, t1_shape, t2_shape, out_shape, dtype):
 
     v = float(np.float32(random.random()))
 
-    ref_out_tensor = torch.randn(out_shape, dtype=dtype, device=ref_inp.device)
-    ref_result = torch.addcmul(ref_inp, ref_t1, ref_t2, value=v, out=ref_out_tensor)
+    ref_result = torch.addcmul(ref_inp, ref_t1, ref_t2, value=v)
 
     res_out_tensor = torch.randn(out_shape, dtype=dtype, device=flag_gems.device)
     res_result = flag_gems.addcmul_out(res_inp, t1, t2, value=v, out=res_out_tensor)
