@@ -254,64 +254,67 @@ def _product_grad_scan(
     dtype: tl.constexpr,
     B: tl.constexpr,
     SHIFT_STORES: tl.constexpr,
+    SCAN_STAGE: tl.constexpr = 0,
 ):
     index = tl.arange(0, B)
-    carry = tl.full((), 1, tl.float32)
-    for chunk in range(scan_tiles):
-        col = chunk * B + index
-        x = _product_scan_tile_load(X, xb, col, N, RSH, XRS, SHIFT_STORES)
-        if SHIFT_STORES:
-            # Scan aligned previous inputs instead of shifting stores. Each
-            # valid lane writes its own output and no scalar edge store aliases
-            # a masked vector destination.
-            previous = tl.maximum(col - 1, 0)
-            prev_x = _product_scan_tile_load(X, xb, previous, N, RSH, XRS, True)
-            prev_x = tl.where(index == 0, 1.0, prev_x)
-            exclusive = tl.associative_scan(prev_x, 0, reduce_mul)
-            tl.store(
-                PREFIX + ob + linear_offset(col, RSH, ORS),
-                carry * exclusive,
-                col < N,
-            )
-        else:
-            inclusive = tl.associative_scan(x, 0, reduce_mul)
-            exclusive = tl.gather(inclusive, tl.maximum(index - 1, 0), 0)
-            exclusive = tl.where(index == 0, 1, exclusive)
-            tl.store(
-                PREFIX + ob + linear_offset(col, RSH, ORS),
-                carry * exclusive,
-                col < N,
-            )
-        carry = carry * tl.reduce(x, 0, reduce_mul)
-    carry = tl.full((), 1, tl.float32)
-    for chunk in range(scan_tiles):
-        col = (tl.cdiv(N, B) - 1 - chunk) * B + index
-        x = _product_scan_tile_load(X, xb, col, N, RSH, XRS, SHIFT_STORES)
-        if SHIFT_STORES:
-            # Reverse lane order and read the following input directly.
-            # Every lane writes its own exclusive suffix; this works for a
-            # partial tile, including the one-element tail, without an edge store.
-            first = (tl.cdiv(N, B) - 1 - chunk) * B
-            rev_col = first + (B - 1 - index)
-            next_x = _product_scan_tile_load(X, xb, rev_col + 1, N, RSH, XRS, True)
-            next_x = tl.where(index == 0, 1.0, next_x)
-            exclusive = tl.associative_scan(next_x, 0, reduce_mul)
-            offset = linear_offset(rev_col, RSH, ORS)
-            mask = rev_col < N
-            left = tl.load(PREFIX + ob + offset, mask, other=1).to(tl.float32)
-            right = (carry * exclusive).to(dtype).to(tl.float32)
-            derivative = (left * right).to(dtype).to(tl.float32)
-            tl.store(OUT + ob + offset, g * derivative, mask)
-        else:
-            inclusive = tl.associative_scan(x, 0, reduce_mul, reverse=True)
-            exclusive = tl.gather(inclusive, tl.minimum(index + 1, B - 1), 0)
-            exclusive = tl.where(index == B - 1, 1, exclusive)
-            right = (carry * exclusive).to(dtype).to(tl.float32)
-            offset = linear_offset(col, RSH, ORS)
-            left = tl.load(PREFIX + ob + offset, col < N, other=1).to(tl.float32)
-            derivative = (left * right).to(dtype).to(tl.float32)
-            tl.store(OUT + ob + offset, g * derivative, col < N)
-        carry = carry * tl.reduce(x, 0, reduce_mul)
+    if SCAN_STAGE != 2:
+        carry = tl.full((), 1, tl.float32)
+        for chunk in range(scan_tiles):
+            col = chunk * B + index
+            x = _product_scan_tile_load(X, xb, col, N, RSH, XRS, SHIFT_STORES)
+            if SHIFT_STORES:
+                # Scan aligned previous inputs instead of shifting stores. Each
+                # valid lane writes its own output and no scalar edge store aliases
+                # a masked vector destination.
+                previous = tl.maximum(col - 1, 0)
+                prev_x = _product_scan_tile_load(X, xb, previous, N, RSH, XRS, True)
+                prev_x = tl.where(index == 0, 1.0, prev_x)
+                exclusive = tl.associative_scan(prev_x, 0, reduce_mul)
+                tl.store(
+                    PREFIX + ob + linear_offset(col, RSH, ORS),
+                    carry * exclusive,
+                    col < N,
+                )
+            else:
+                inclusive = tl.associative_scan(x, 0, reduce_mul)
+                exclusive = tl.gather(inclusive, tl.maximum(index - 1, 0), 0)
+                exclusive = tl.where(index == 0, 1, exclusive)
+                tl.store(
+                    PREFIX + ob + linear_offset(col, RSH, ORS),
+                    carry * exclusive,
+                    col < N,
+                )
+            carry = carry * tl.reduce(x, 0, reduce_mul)
+    if SCAN_STAGE != 1:
+        carry = tl.full((), 1, tl.float32)
+        for chunk in range(scan_tiles):
+            col = (tl.cdiv(N, B) - 1 - chunk) * B + index
+            x = _product_scan_tile_load(X, xb, col, N, RSH, XRS, SHIFT_STORES)
+            if SHIFT_STORES:
+                # Reverse lane order and read the following input directly.
+                # Every lane writes its own exclusive suffix; this works for a
+                # partial tile, including the one-element tail, without an edge store.
+                first = (tl.cdiv(N, B) - 1 - chunk) * B
+                rev_col = first + (B - 1 - index)
+                next_x = _product_scan_tile_load(X, xb, rev_col + 1, N, RSH, XRS, True)
+                next_x = tl.where(index == 0, 1.0, next_x)
+                exclusive = tl.associative_scan(next_x, 0, reduce_mul)
+                offset = linear_offset(rev_col, RSH, ORS)
+                mask = rev_col < N
+                left = tl.load(PREFIX + ob + offset, mask, other=1).to(tl.float32)
+                right = (carry * exclusive).to(dtype).to(tl.float32)
+                derivative = (left * right).to(dtype).to(tl.float32)
+                tl.store(OUT + ob + offset, g * derivative, mask)
+            else:
+                inclusive = tl.associative_scan(x, 0, reduce_mul, reverse=True)
+                exclusive = tl.gather(inclusive, tl.minimum(index + 1, B - 1), 0)
+                exclusive = tl.where(index == B - 1, 1, exclusive)
+                right = (carry * exclusive).to(dtype).to(tl.float32)
+                offset = linear_offset(col, RSH, ORS)
+                left = tl.load(PREFIX + ob + offset, col < N, other=1).to(tl.float32)
+                derivative = (left * right).to(dtype).to(tl.float32)
+                tl.store(OUT + ob + offset, g * derivative, col < N)
+            carry = carry * tl.reduce(x, 0, reduce_mul)
 
 
 @triton.jit
@@ -336,6 +339,7 @@ def _product_gradient(
     B: tl.constexpr,
     SPLIT: tl.constexpr,
     SHIFT_STORES: tl.constexpr,
+    SCAN_STAGE: tl.constexpr = 0,
 ):
     row = tl.program_id(0)
     xb = linear_offset(row, OSH, XOS)
@@ -353,36 +357,37 @@ def _product_gradient(
     else:
         rows = tl.arange(0, BR)
         any_zeros = tl.sum(tl.load(ZEROS + rows, rows < ROWS, other=0), 0) > 0
-    if not any_zeros:
-        for chunk in range(tl.cdiv(N, B * SPLIT)):
-            col = (chunk * SPLIT + tl.program_id(1)) * B + index
-            x = tl.load(X + xb + linear_offset(col, RSH, XRS), col < N, other=1).to(
-                tl.float32
-            )
-            ratio = (y / x).to(dtype).to(tl.float32)
-            tl.store(OUT + ob + linear_offset(col, RSH, ORS), g * ratio, col < N)
-    elif tl.program_id(1) == 0:
-        if GLOBAL and zeros > 1:
-            for chunk in range(tl.cdiv(N, B)):
-                col = chunk * B + index
-                tl.store(OUT + ob + linear_offset(col, RSH, ORS), 0, col < N)
-        elif not SHIFT_STORES:
-            _product_grad_scan(
-                X,
-                PREFIX,
-                OUT,
-                g,
-                xb,
-                ob,
-                tl.cdiv(N, B),
-                N,
-                RSH,
-                XRS,
-                ORS,
-                dtype,
-                B,
-                SHIFT_STORES,
-            )
+    if SCAN_STAGE != 1:
+        if not any_zeros:
+            for chunk in range(tl.cdiv(N, B * SPLIT)):
+                col = (chunk * SPLIT + tl.program_id(1)) * B + index
+                x = tl.load(X + xb + linear_offset(col, RSH, XRS), col < N, other=1).to(
+                    tl.float32
+                )
+                ratio = (y / x).to(dtype).to(tl.float32)
+                tl.store(OUT + ob + linear_offset(col, RSH, ORS), g * ratio, col < N)
+        elif tl.program_id(1) == 0:
+            if GLOBAL and zeros > 1:
+                for chunk in range(tl.cdiv(N, B)):
+                    col = chunk * B + index
+                    tl.store(OUT + ob + linear_offset(col, RSH, ORS), 0, col < N)
+            elif not SHIFT_STORES:
+                _product_grad_scan(
+                    X,
+                    PREFIX,
+                    OUT,
+                    g,
+                    xb,
+                    ob,
+                    tl.cdiv(N, B),
+                    N,
+                    RSH,
+                    XRS,
+                    ORS,
+                    dtype,
+                    B,
+                    SHIFT_STORES,
+                )
     if SHIFT_STORES:
         # FlagTree's XPU backend lowers scans in a top-level tile loop, not
         # inside a runtime conditional. Make rows which do not need the
@@ -406,6 +411,7 @@ def _product_gradient(
             dtype,
             B,
             SHIFT_STORES,
+            SCAN_STAGE,
         )
 
 
@@ -465,15 +471,23 @@ def make_product_plan(inp, dim, keepdim):
             zeros.data_ptr() & 15,
         )
         args = (x, grad, y, zeros, prefix, out, *constants)
+        kunlun_scan = constants[-1]
+        stages = ((1, (rows, 1, 1)), (2, grid)) if kunlun_scan else ((0, grid),)
         with torch_device_fn.device(device):
-            launch = _CODE.get(key)
-            if launch is None:
-                compiled = _product_gradient[grid](
-                    *args, num_warps=4, enable_fp_fusion=False
-                )
-                _CODE[key] = compiled[grid]
-            else:
-                launch(*args)
+            # The Kunlun reverse scan consumes a prefix produced by other
+            # lanes. Kernel launch order provides a global-memory handoff
+            # without relying on an intra-kernel scratch-memory barrier.
+            for stage, stage_grid in stages:
+                stage_key = (key, stage) if kunlun_scan else key
+                stage_args = (*args, stage) if kunlun_scan else args
+                launch = _CODE.get(stage_key)
+                if launch is None:
+                    compiled = _product_gradient[stage_grid](
+                        *stage_args, num_warps=4, enable_fp_fusion=False
+                    )
+                    _CODE[stage_key] = compiled[stage_grid]
+                else:
+                    launch(*stage_args)
         return out
 
     return backward
