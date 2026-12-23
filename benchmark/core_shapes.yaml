@@ -2265,6 +2265,26 @@ router_gemm:
   - [1, 64, 4096]
   - [32, 256, 7168]
   - [64, 384, 7168]
+
+# matmul runs the same (B, M, N, K) contract as mm/bmm; B=1 is the 2-D product
+# and B>1 exercises batch broadcasting plus the flattened-batch launch.
+MatmulBenchmark:
+  shapes:
+  - [1, 128, 256, 512]
+  - [1, 512, 512, 512]
+  - [1, 1024, 1024, 1024]
+  - [1, 2048, 2048, 2048]
+  - [1, 4096, 4096, 4096]
+  - [1, 1024, 4096, 1024]
+  - [1, 4096, 1024, 1024]
+  - [1, 64, 64, 4096]
+  - [1, 64, 7168, 2048]
+  - [4, 512, 512, 512]
+  - [8, 1024, 1024, 1024]
+  - [16, 512, 256, 2048]
+  - [16, 1024, 1024, 1024]
+  - [2, 65, 257, 2049]
+  shape_desc: "B, M, N, K"
 bmm:
   shapes: &id005
   - [2, 1, 64, 4096]
