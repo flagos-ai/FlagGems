@@ -22,7 +22,7 @@ weight: 25
 # PR 巡检
 
 `pr-patrol` 工作流（`.github/workflows/pr-patrol.yaml`）扫描所有未关闭的 PR，
-汇总各 PR 的后续处理事项。任务计划于**每天北京时间 20:13（UTC 12:13）**执行，
+汇总各 PR 的后续处理事项。任务计划于 **每天北京时间 20:13（UTC 12:13）** 执行，
 GitHub 调度可能导致实际启动时间延后。实现位于 `.github/scripts/pr_patrol.py`。
 
 ## 输出结果

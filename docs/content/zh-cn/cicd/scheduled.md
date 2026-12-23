@@ -163,7 +163,7 @@ gh workflow run review-stats.yaml \
 
 ## `pr-patrol.yaml` —— PR 分流与无活动生命周期
 
-`pr-patrol.yaml` 每天**北京时间 20:13 / UTC 12:13** 定时运行，也支持手动运行。
+`pr-patrol.yaml` 每天 **北京时间 20:13 / UTC 12:13** 定时运行，也支持手动运行。
 该工作流负责对 PR 进行分类、批准待审批的 CI 运行、更新分流看板并执行无活动生命周期管理。
 等待评审或可合并的 PR 在 60 天无人工活动后标记为 `status/stale`；六类待处理问题 PR
 在首次扫描发送提醒后，若 30 天内无人工活动也会标记为 `status/stale`。标记为 stale
