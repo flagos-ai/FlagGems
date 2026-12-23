@@ -173,16 +173,22 @@ def _upsample_bilinear2d_backward_kernel(
         else:
             offsets = block_id * BLOCK + tl.arange(0, BLOCK)
         valid = offsets < total
-        if CHANNELS_LAST:
-            c = offsets % C
-            x = offsets // C % IW
-            y = offsets // (C * IW) % IH
-            n = offsets // (C * IW * IH)
+        if INDEX64:
+            c_w = tl.cast(C, tl.int64)
+            iw_w = tl.cast(IW, tl.int64)
+            ih_w = tl.cast(IH, tl.int64)
         else:
-            x = offsets % IW
-            y = offsets // IW % IH
-            c = offsets // (IW * IH) % C
-            n = offsets // (IW * IH * C)
+            c_w, iw_w, ih_w = C, IW, IH
+        if CHANNELS_LAST:
+            c = offsets % c_w
+            x = offsets // c_w % iw_w
+            y = offsets // (c_w * iw_w) % ih_w
+            n = offsets // (c_w * iw_w * ih_w)
+        else:
+            x = offsets % iw_w
+            y = offsets // iw_w % ih_w
+            c = offsets // (iw_w * ih_w) % c_w
+            n = offsets // (iw_w * ih_w * c_w)
         destination = GradInput + n * IS0 + c * IS1 + y * IS2 + x * IS3
         source = GradOutput + n * GS0 + c * GS1
         if ZERO:
@@ -442,16 +448,22 @@ def _upsample_bilinear2d_backward_exact2x_kernel(
         else:
             offsets = block_id * BLOCK + tl.arange(0, BLOCK)
         valid = offsets < total
-        if CHANNELS_LAST:
-            c = offsets % C
-            x = offsets // C % IW
-            y = offsets // (C * IW) % IH
-            n = offsets // (C * IW * IH)
+        if INDEX64:
+            c_w = tl.cast(C, tl.int64)
+            iw_w = tl.cast(IW, tl.int64)
+            ih_w = tl.cast(IH, tl.int64)
         else:
-            x = offsets % IW
-            y = offsets // IW % IH
-            c = offsets // (IW * IH) % C
-            n = offsets // (IW * IH * C)
+            c_w, iw_w, ih_w = C, IW, IH
+        if CHANNELS_LAST:
+            c = offsets % c_w
+            x = offsets // c_w % iw_w
+            y = offsets // (c_w * iw_w) % ih_w
+            n = offsets // (c_w * iw_w * ih_w)
+        else:
+            x = offsets % iw_w
+            y = offsets // iw_w % ih_w
+            c = offsets // (iw_w * ih_w) % c_w
+            n = offsets // (iw_w * ih_w * c_w)
         source = GradOutput + n * GS0 + c * GS1
         if DOWN:
             value = tl.load(source + (y // 2) * GS2 + (x // 2) * GS3, valid, other=0)
@@ -756,16 +768,22 @@ def _upsample_bilinear2d_backward_unrolled_kernel(
         else:
             offsets = block_id * BLOCK + tl.arange(0, BLOCK)
         valid = offsets < total
-        if CHANNELS_LAST:
-            c = offsets % C
-            x = offsets // C % IW
-            y = offsets // (C * IW) % IH
-            n = offsets // (C * IW * IH)
+        if INDEX64:
+            c_w = tl.cast(C, tl.int64)
+            iw_w = tl.cast(IW, tl.int64)
+            ih_w = tl.cast(IH, tl.int64)
         else:
-            x = offsets % IW
-            y = offsets // IW % IH
-            c = offsets // (IW * IH) % C
-            n = offsets // (IW * IH * C)
+            c_w, iw_w, ih_w = C, IW, IH
+        if CHANNELS_LAST:
+            c = offsets % c_w
+            x = offsets // c_w % iw_w
+            y = offsets // (c_w * iw_w) % ih_w
+            n = offsets // (c_w * iw_w * ih_w)
+        else:
+            x = offsets % iw_w
+            y = offsets // iw_w % ih_w
+            c = offsets // (iw_w * ih_w) % c_w
+            n = offsets // (iw_w * ih_w * c_w)
         shift = tl.cast(SHIFT, ACC)
         start_y = tl.maximum(
             tl.floor((y.to(ACC) - 1.0 + shift) * tl.cast(INV_H, ACC) - shift).to(
@@ -863,10 +881,16 @@ def _upsample_bilinear2d_backward_disjoint_kernel(
         else:
             offsets = block_id * BLOCK + tl.arange(0, BLOCK)
         valid = offsets < total
-        ox = offsets % OW
-        oy = offsets // OW % OH
-        c = offsets // (OW * OH) % C
-        n = offsets // (OW * OH * C)
+        if INDEX64:
+            ow_w = tl.cast(OW, tl.int64)
+            oh_w = tl.cast(OH, tl.int64)
+            c_w = tl.cast(C, tl.int64)
+        else:
+            ow_w, oh_w, c_w = OW, OH, C
+        ox = offsets % ow_w
+        oy = offsets // ow_w % oh_w
+        c = offsets // (ow_w * oh_w) % c_w
+        n = offsets // (ow_w * oh_w * c_w)
         if FP64:
             acc_dtype: tl.constexpr = tl.float64
         else:

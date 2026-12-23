@@ -167,10 +167,16 @@ def _upsample_bicubic2d_backward_axis(
     itype: tl.constexpr = tl.int64 if INDEX64 else tl.int32
     offset = tl.program_id(0).to(itype) * BLOCK + tl.arange(0, BLOCK)
     valid = offset < numel
-    x = offset % W
-    y = offset // W % H
-    c = offset // (W * H) % C
-    n = offset // (W * H * C)
+    if INDEX64:
+        c_w = tl.cast(C, tl.int64)
+        h_w = tl.cast(H, tl.int64)
+        w_w = tl.cast(W, tl.int64)
+    else:
+        c_w, h_w, w_w = C, H, W
+    x = offset % w_w
+    y = offset // w_w % h_w
+    c = offset // (w_w * h_w) % c_w
+    n = offset // (w_w * h_w * c_w)
     destination_offset = n * D0 + c * D1 + y * D2 + x * D3
     if COPY:
         value = tl.load(
@@ -263,10 +269,16 @@ def _upsample_bicubic2d_backward_gather(
     itype: tl.constexpr = tl.int64 if INDEX64 else tl.int32
     offset = tl.program_id(0).to(itype) * BLOCK + tl.arange(0, BLOCK)
     valid = offset < numel
-    x = offset % IW
-    y = offset // IW % IH
-    c = offset // (IW * IH) % C
-    n = offset // (IW * IH * C)
+    if INDEX64:
+        c_w = tl.cast(C, tl.int64)
+        ih_w = tl.cast(IH, tl.int64)
+        iw_w = tl.cast(IW, tl.int64)
+    else:
+        c_w, ih_w, iw_w = C, IH, IW
+    x = offset % iw_w
+    y = offset // iw_w % ih_w
+    c = offset // (iw_w * ih_w) % c_w
+    n = offset // (iw_w * ih_w * c_w)
     ys, ye = _cubic_contributors(y, IH, OH, SH, FULL_Y, ALIGN, FP64)
     xs, xe = _cubic_contributors(x, IW, OW, SW, FULL_X, ALIGN, FP64)
     r = tl.arange(0, RH * RW)

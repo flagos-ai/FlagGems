@@ -1913,6 +1913,8 @@ def _fast_direct_plan(input, weight, stride, padding, output_padding):
         return None
     if input_width > _FAST_DIRECT_TILE_ELEMS:
         return None
+    if input.dtype is torch.float32 and input_width > _FAST_DIRECT_FP32_TILE_ELEMS:
+        return None
     output_height = (
         (input_height - 1) * stride - 2 * padding + weight_height + output_padding
     )

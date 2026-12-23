@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import math
-import sys
 
 import pytest
 import torch
@@ -22,9 +21,7 @@ import flag_gems
 
 from . import base, utils
 
-_ENFLAME_FLASH_ATTENTION_SELECTED = (
-    flag_gems.vendor_name == "enflame" and "flash_attention" in sys.argv
-)
+_ENFLAME_FLASH_ATTENTION_SELECTED = flag_gems.vendor_name == "enflame"
 
 
 def torch_flash_attention_forward(
