@@ -24,6 +24,19 @@ weight: 20
 除了针对每个 PR 的检查外，FlagGems 还会按计划运行更大范围的测试，
 以捕获那些只在全量算子测试或某个 PR 未涉及的厂商后端上才会暴露的回归问题。
 
+## `pr-patrol.yaml` —— 每日 PR 巡检
+
+**触发条件：** `schedule`（`13 12 * * *`，每天**北京时间 20:13 / UTC 12:13**）
+和手动 `workflow_dispatch`。GitHub 调度可能导致实际启动时间延后。
+
+扫描所有未关闭的 PR，同步状态标签和独立的 `activity/stale` 标签，更新各 PR 已有的状态卡，
+并原地刷新 [PR Daily Patrol Dashboard](https://github.com/flagos-ai/FlagGems/issues/12766)。
+每次扫描还会检查非草稿 PR 当前提交中真正等待审批的工作流，对每个待审批运行批准一次，
+不依赖 PR 分类或作者身份。
+
+手动运行支持 `dry_run`、`comment` 和 `dashboard` 输入；设置 `dry_run=true` 可进行只读预览。
+分类规则、CI 审批条件、长期无人工活动统计和输入默认值见 [PR 巡检](pr-patrol.md)。
+
 ## `daily.yaml` — NVIDIA 与 Ascend 平台全量回归测试
 
 **触发条件：** `workflow_dispatch`。当前文件没有声明原生 `schedule`
