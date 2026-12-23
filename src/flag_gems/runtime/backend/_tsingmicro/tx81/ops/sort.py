@@ -13,12 +13,17 @@
 # limitations under the License.
 # TX81 sort: use the native torch implementation.
 
+import logging
+
 import torch
+
+logger = logging.getLogger(__name__)
 
 
 def sort(inp, dim=-1, descending=False):
     # Callers (including the test suite) compare against a stable reference and
     # require deterministic tie ordering, so always sort stably.
+    logger.debug("GEMS_TSINGMICRO_TX81 SORT")
     return torch.sort(  # allow-torch-compute
         inp, dim=dim, descending=descending, stable=True
     )

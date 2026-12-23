@@ -555,7 +555,7 @@ def sum_and_scale(
 class CrossEntropyLoss(torch.autograd.Function):
     @staticmethod
     def forward(ctx, inp, target, weight, reduction, ignore_index, label_smoothing):
-        logger.debug("GEMS_ENFLAME CROSS_ENTROPY_LOSS")
+        logger.debug("GEMS_ENFLAME_GCU300 CROSS_ENTROPY_LOSS")
 
         if target.dtype == torch.int64:
             target = target.to(torch.int32)
@@ -654,7 +654,7 @@ class CrossEntropyLoss(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, out_grad):
-        logger.debug("GEMS_ENFLAME CROSS_ENTROPY_LOSS_VJP")
+        logger.debug("GEMS_ENFLAME_GCU300 CROSS_ENTROPY_LOSS_VJP")
 
         inp, tgt, weight = ctx.saved_tensors
         N = ctx.N

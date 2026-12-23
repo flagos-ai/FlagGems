@@ -71,7 +71,7 @@ def _public(A, out):
 
 
 def square_out(A, *, out=None):
-    logger.debug("GEMS_ENFLAME SQUARE_OUT")
+    logger.debug("GEMS_ENFLAME_GCU400 SQUARE_OUT")
     if out is None:
         out = torch.empty_like(A)
     n = A.numel()

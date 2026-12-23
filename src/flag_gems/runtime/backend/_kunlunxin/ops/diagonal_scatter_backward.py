@@ -42,9 +42,13 @@ element per program, that rebuilds the diagonal predicate from the per-dim
 decomposition. Slow by construction, but it only handles untested layouts.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 @triton.jit
@@ -432,4 +436,5 @@ def diagonal_scatter_backward(
     exports the same public name as the generic implementation and
     ``SpecOpRegistrar`` can rebind ``flag_gems.diagonal_scatter_backward``.
     """
+    logger.debug("GEMS_KUNLUNXIN DIAGONAL_SCATTER_BACKWARD")
     return run(grad_output, src, offset, dim1, dim2)

@@ -892,7 +892,7 @@ def _addmm_impl(bias, a, b, beta, alpha, out=None, out_dtype=None):
 
 
 def addmm(bias, mat1, mat2, *, beta=1, alpha=1):
-    logger.debug("GEMS METAX ADDMM")
+    logger.debug("GEMS_METAX ADDMM")
     return _addmm_impl(bias, mat1, mat2, beta, alpha)
 
 
