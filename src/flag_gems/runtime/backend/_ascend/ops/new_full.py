@@ -31,7 +31,6 @@ a pointer *tensor* destination for a UB->GM copy).
 import logging
 
 import torch
-import torch_npu  # noqa: F401  (must be imported before triton)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
