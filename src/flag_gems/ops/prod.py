@@ -260,19 +260,21 @@ def _product_grad_scan(
     for chunk in range(scan_tiles):
         col = chunk * B + index
         x = _product_scan_tile_load(X, xb, col, N, RSH, XRS, SHIFT_STORES)
-        inclusive = tl.associative_scan(x, 0, reduce_mul)
         if SHIFT_STORES:
-            # Use a shifted tile store and one separate scalar write.
-            # Kunlunxin cannot unroll a lane-select in this address.
-            first = chunk * B
-            target = first + ((index + 1) & (B - 1))
+            # Scan aligned previous inputs instead of shifting stores. Each
+            # valid lane writes its own output and no scalar edge store aliases
+            # a masked vector destination.
+            previous = tl.maximum(col - 1, 0)
+            prev_x = _product_scan_tile_load(X, xb, previous, N, RSH, XRS, True)
+            prev_x = tl.where(index == 0, 1.0, prev_x)
+            exclusive = tl.associative_scan(prev_x, 0, reduce_mul)
             tl.store(
-                PREFIX + ob + linear_offset(target, RSH, ORS),
-                carry * inclusive,
-                (index < B - 1) & (target < N),
+                PREFIX + ob + linear_offset(col, RSH, ORS),
+                carry * exclusive,
+                col < N,
             )
-            tl.store(PREFIX + ob + linear_offset(first, RSH, ORS), carry)
         else:
+            inclusive = tl.associative_scan(x, 0, reduce_mul)
             exclusive = tl.gather(inclusive, tl.maximum(index - 1, 0), 0)
             exclusive = tl.where(index == 0, 1, exclusive)
             tl.store(
@@ -286,28 +288,20 @@ def _product_grad_scan(
         col = (tl.cdiv(N, B) - 1 - chunk) * B + index
         x = _product_scan_tile_load(X, xb, col, N, RSH, XRS, SHIFT_STORES)
         if SHIFT_STORES:
-            # XPU only lowers forward scans. Read lanes in reverse order
-            # and write to the mirrored destination for the exclusive suffix.
-            # Keep the original-order x for the tile's cross-tile carry.
+            # Reverse lane order and read the following input directly.
+            # Every lane writes its own exclusive suffix; this works for a
+            # partial tile, including the one-element tail, without an edge store.
             first = (tl.cdiv(N, B) - 1 - chunk) * B
             rev_col = first + (B - 1 - index)
-            rev_x = _product_scan_tile_load(X, xb, rev_col, N, RSH, XRS, SHIFT_STORES)
-            inclusive = tl.associative_scan(rev_x, 0, reduce_mul)
-            target = first + ((B - 2 - index) & (B - 1))
-            mask = (index < B - 1) & (target < N)
-            target_offset = linear_offset(target, RSH, ORS)
-            left = tl.load(PREFIX + ob + target_offset, mask, other=1).to(tl.float32)
-            right = (carry * inclusive).to(dtype).to(tl.float32)
+            next_x = _product_scan_tile_load(X, xb, rev_col + 1, N, RSH, XRS, True)
+            next_x = tl.where(index == 0, 1.0, next_x)
+            exclusive = tl.associative_scan(next_x, 0, reduce_mul)
+            offset = linear_offset(rev_col, RSH, ORS)
+            mask = rev_col < N
+            left = tl.load(PREFIX + ob + offset, mask, other=1).to(tl.float32)
+            right = (carry * exclusive).to(dtype).to(tl.float32)
             derivative = (left * right).to(dtype).to(tl.float32)
-            tl.store(OUT + ob + target_offset, g * derivative, mask)
-
-            last = first + (B - 1)
-            if last < N:
-                last_offset = linear_offset(last, RSH, ORS)
-                left_edge = tl.load(PREFIX + ob + last_offset).to(tl.float32)
-                right_edge = carry.to(dtype).to(tl.float32)
-                edge = (left_edge * right_edge).to(dtype).to(tl.float32)
-                tl.store(OUT + ob + last_offset, g * edge)
+            tl.store(OUT + ob + offset, g * derivative, mask)
         else:
             inclusive = tl.associative_scan(x, 0, reduce_mul, reverse=True)
             exclusive = tl.gather(inclusive, tl.minimum(index + 1, B - 1), 0)
