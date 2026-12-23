@@ -26,6 +26,7 @@ from ._cholesky_solve_helper import _cholesky_solve_helper
 from ._compute_linear_combination import _compute_linear_combination
 from ._compute_linear_combination_out import _compute_linear_combination_out
 from ._conj import _conj  # noqa: F401
+from ._convolution_mode import _convolution_mode  # noqa: F401
 from ._ctc_loss import _ctc_loss, _ctc_loss_out
 from ._ctc_loss_backward import _ctc_loss_backward, _ctc_loss_backward_out
 from ._dirichlet_grad import _dirichlet_grad, _dirichlet_grad_into  # noqa: F401
@@ -254,6 +255,7 @@ from ._thnn_differentiable_gru_cell_backward import (  # noqa: F401
 )
 from ._thnn_fused_gru_cell import _thnn_fused_gru_cell, _thnn_fused_gru_cell_out
 from ._thnn_fused_lstm_cell import _thnn_fused_lstm_cell
+from ._thnn_fused_lstm_cell_backward import _thnn_fused_lstm_cell_backward
 from ._thnn_fused_lstm_cell_backward_impl import _thnn_fused_lstm_cell_backward_impl
 from ._transform_bias_rescale_qkv import _transform_bias_rescale_qkv
 from ._unsafe_masked_index_put_accumulate import _unsafe_masked_index_put_accumulate
@@ -1335,6 +1337,7 @@ __all__ = [
     "_conj",
     "_conv_depthwise2d",
     "_convolution_double_backward",
+    "_convolution_mode",
     "_ctc_loss",
     "_ctc_loss_backward",
     "_ctc_loss_backward_out",
@@ -1517,6 +1520,7 @@ __all__ = [
     "_thnn_fused_gru_cell_backward_out",
     "_thnn_fused_gru_cell_out",
     "_thnn_fused_lstm_cell",
+    "_thnn_fused_lstm_cell_backward",
     "_thnn_fused_lstm_cell_backward_impl",
     "_transform_bias_rescale_qkv",
     "_unique2",
