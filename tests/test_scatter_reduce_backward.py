@@ -715,6 +715,36 @@ def test_frozen_larger_source():
     )
 
 
+@pytest.mark.scatter_reduce
+@pytest.mark.scatter_reduce_backward
+@pytest.mark.parametrize("reduce, include_self", [("sum", False), ("mean", True)])
+def test_scatter_reduce_padded_columns(reduce, include_self):
+    # K=3 leaves a padded fourth lane. No source touches column zero.
+    x = torch.ones((3, 4), device=flag_gems.device, requires_grad=True)
+    src = torch.ones((3, 3), device=x.device, requires_grad=True)
+    index = torch.tensor([[1, 1, 2]] * 3, device=x.device)
+    grad = torch.full_like(x, 6.0)
+    result = flag_gems.ops.scatter_reduce(
+        x, 1, index, src, reduce, include_self=include_self
+    )
+    dx, ds = torch.autograd.grad(result, (x, src), grad)
+    expected_x = [6.0, 0.0, 0.0, 6.0] if reduce == "sum" else [6.0, 2.0, 3.0, 6.0]
+    expected_src = [6.0, 6.0, 6.0] if reduce == "sum" else [2.0, 2.0, 3.0]
+    utils.gems_assert_equal(dx, utils.to_reference(x.new_tensor([expected_x] * 3)))
+    utils.gems_assert_equal(ds, utils.to_reference(src.new_tensor([expected_src] * 3)))
+
+    # Invalid indices must only be supplied to backward. Forward would
+    # perform an out-of-bounds scatter before we could inspect the VJP.
+    invalid = torch.tensor([[1, 1, -1], [1, 1, 4], [1, 1, -1]], device=x.device)
+    dx, ds = flag_gems.scatter_reduce_backward(
+        grad, x, 1, invalid, src, reduce, include_self, result.detach()
+    )
+    expected_x[2] = 6.0
+    expected_src[2] = 0.0
+    utils.gems_assert_equal(dx, utils.to_reference(x.new_tensor([expected_x] * 3)))
+    utils.gems_assert_equal(ds, utils.to_reference(src.new_tensor([expected_src] * 3)))
+
+
 @pytest.mark.scatter_reduce_backward
 def test_backward_invalid_column():
     x = torch.ones(2, 3, device=flag_gems.device)
