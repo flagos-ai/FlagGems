@@ -47,39 +47,41 @@ SIGNED_FP64_SOURCE_DTYPES = (torch.int8, torch.int16, torch.int32, torch.int64)
 
 @triton.jit
 def _input_binary64_bits(value, NEG_IN: tl.constexpr, SOURCE_INT_BITS: tl.constexpr):
+    # Keep the two constexpr branches structurally separate. The Ascend
+    # frontend can visit statements after a constexpr early return.
     if SOURCE_INT_BITS == 0:
         return value ^ (-0x8000000000000000) if NEG_IN else value
+    else:
+        # Normalize the magnitude with integer shifts and round to binary64's
+        # 53-bit significand (nearest, ties to even). No device f64 cast.
+        value = value.to(tl.int64)
+        is_min_i64 = value == -0x8000000000000000
+        safe = tl.where(is_min_i64, 0, value)
+        magnitude = tl.where(safe < 0, -safe, safe)
+        normalized = magnitude
+        shift = tl.full(value.shape, 0, tl.int32)
+        for bit in tl.static_range(5, -1, -1):
+            take = (normalized >> (63 - (1 << bit))) == 0
+            amount = tl.where(take, 1 << bit, 0)
+            normalized = normalized << amount
+            shift += amount
 
-    # Normalize the magnitude with integer shifts and round to binary64's
-    # 53-bit significand (nearest, ties to even). No device f64 cast.
-    value = value.to(tl.int64)
-    is_min_i64 = value == -0x8000000000000000
-    safe = tl.where(is_min_i64, 0, value)
-    magnitude = tl.where(safe < 0, -safe, safe)
-    normalized = magnitude
-    shift = tl.full(value.shape, 0, tl.int32)
-    for bit in tl.static_range(5, -1, -1):
-        take = (normalized >> (63 - (1 << bit))) == 0
-        amount = tl.where(take, 1 << bit, 0)
-        normalized = normalized << amount
-        shift += amount
-
-    sig = normalized >> 10
-    tail = normalized & 1023
-    increment = (tail > 512) | ((tail == 512) & ((sig & 1) != 0))
-    sig = sig + increment.to(tl.int64)
-    carry = sig >= (1 << 53)
-    sig = tl.where(carry, sig >> 1, sig)
-    exponent = 1085 - shift.to(tl.int64) + carry.to(tl.int64)
-    bits = (exponent << 52) | (sig & 0x000FFFFFFFFFFFFF)
-    bits = tl.where(magnitude == 0, 0, bits)
-    bits = tl.where(is_min_i64, 0x43E0000000000000, bits)
-    negative = value < 0
-    if NEG_IN:
-        # An integer lazy negation wraps its own minimum value.
-        minimum: tl.constexpr = -(1 << (SOURCE_INT_BITS - 1))
-        negative = negative ^ ((value != minimum) & (value != 0))
-    return bits | tl.where(negative, -0x8000000000000000, 0)
+        sig = normalized >> 10
+        tail = normalized & 1023
+        increment = (tail > 512) | ((tail == 512) & ((sig & 1) != 0))
+        sig = sig + increment.to(tl.int64)
+        carry = sig >= (1 << 53)
+        sig = tl.where(carry, sig >> 1, sig)
+        exponent = 1085 - shift.to(tl.int64) + carry.to(tl.int64)
+        bits = (exponent << 52) | (sig & 0x000FFFFFFFFFFFFF)
+        bits = tl.where(magnitude == 0, 0, bits)
+        bits = tl.where(is_min_i64, 0x43E0000000000000, bits)
+        negative = value < 0
+        if NEG_IN:
+            # An integer lazy negation wraps its own minimum value.
+            minimum: tl.constexpr = -(1 << (SOURCE_INT_BITS - 1))
+            negative = negative ^ ((value != minimum) & (value != 0))
+        return bits | tl.where(negative, -0x8000000000000000, 0)
 
 
 @pointwise_dynamic(
