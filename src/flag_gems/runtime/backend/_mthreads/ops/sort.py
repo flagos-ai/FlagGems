@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
+from flag_gems.ops.sort import index_autograd
 from flag_gems.utils.sort_impl import (
     RADIX_DUAL_INPLACE,
     SORT_KEY_MUSA,
@@ -21,6 +24,8 @@ from flag_gems.utils.sort_impl import (
 from flag_gems.utils.sort_utils import SortTuning
 
 from .argsort import _argsort_merge_entry as _mthreads_argsort_merge_entry
+
+logger = logging.getLogger(__name__)
 
 MTHREADS_SORT_TUNING = SortTuning(
     fp32_merge_min_n=1024,
@@ -49,11 +54,7 @@ MTHREADS_SORT_OPTIONS = SortImplOptions(
 )
 
 
-def sort(inp, dim=-1, descending=False):
-    return sort_stable(inp, stable=False, dim=dim, descending=descending)
-
-
-def sort_stable(inp, *, stable=True, dim=-1, descending=False):
+def _sort_impl(inp, dim=-1, descending=False, stable=False):
     return sort_stable_impl(
         inp,
         stable=stable,
@@ -62,4 +63,21 @@ def sort_stable(inp, *, stable=True, dim=-1, descending=False):
         tuning=MTHREADS_SORT_TUNING,
         options=MTHREADS_SORT_OPTIONS,
         f32_merge_argsort_entry=_mthreads_argsort_merge_entry,
+    )
+
+
+def sort(inp, dim=-1, descending=False):
+    logger.debug("GEMS_MTHREADS SORT")
+    return index_autograd(
+        "sort", _sort_impl, [inp], {"dim": dim, "descending": descending}
+    )
+
+
+def sort_stable(inp, *, stable=True, dim=-1, descending=False):
+    logger.debug("GEMS_MTHREADS SORT_STABLE")
+    return index_autograd(
+        "sort",
+        _sort_impl,
+        [inp],
+        {"stable": stable, "dim": dim, "descending": descending},
     )

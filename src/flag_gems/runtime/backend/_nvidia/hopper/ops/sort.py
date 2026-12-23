@@ -16,6 +16,7 @@ import logging
 
 import torch
 
+from flag_gems.ops.sort import index_autograd
 from flag_gems.ops.stable_radix_sort import stable_rows
 from flag_gems.utils.sort_impl import SortImplOptions, sort_stable_impl
 from flag_gems.utils.sort_utils import SortTuning
@@ -32,9 +33,22 @@ _devices = frozenset(
 )
 
 
+def _sort_impl(inp, dim=-1, descending=False, stable=False):
+    return sort_stable_impl(
+        inp,
+        stable=stable,
+        dim=dim,
+        descending=descending,
+        tuning=HOPPER_SORT_TUNING,
+        options=HOPPER_SORT_OPTIONS,
+    )
+
+
 def sort(inp, dim=-1, descending=False):
     logger.debug("GEMS_NVIDIA_HOPPER SORT")
-    return sort_stable(inp, stable=False, dim=dim, descending=descending)
+    return index_autograd(
+        "sort", _sort_impl, [inp], {"dim": dim, "descending": descending}
+    )
 
 
 def sort_stable(inp, *, stable=True, dim=-1, descending=False):
@@ -49,11 +63,9 @@ def sort_stable(inp, *, stable=True, dim=-1, descending=False):
         width = inp.shape[dim]
         if 1 < width <= 1000000 and 0 < inp.numel() // width <= 65535:
             return stable_rows(inp, dim, descending)
-    return sort_stable_impl(
-        inp,
-        stable=stable,
-        dim=dim,
-        descending=descending,
-        tuning=HOPPER_SORT_TUNING,
-        options=HOPPER_SORT_OPTIONS,
+    return index_autograd(
+        "sort",
+        _sort_impl,
+        [inp],
+        {"stable": stable, "dim": dim, "descending": descending},
     )

@@ -12,12 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+
+from flag_gems.ops.sort import index_autograd
 from flag_gems.utils.sort_impl import (
     RADIX_DUAL_SPLIT,
     SortImplOptions,
     sort_stable_impl,
 )
 from flag_gems.utils.sort_utils import SortTuning
+
+logger = logging.getLogger(__name__)
 
 HYGON_SORT_TUNING = SortTuning(
     radix32_warps=2,
@@ -39,11 +44,7 @@ HYGON_SORT_OPTIONS = SortImplOptions(
 )
 
 
-def sort(inp, dim=-1, descending=False):
-    return sort_stable(inp, stable=False, dim=dim, descending=descending)
-
-
-def sort_stable(inp, *, stable=True, dim=-1, descending=False):
+def _sort_impl(inp, dim=-1, descending=False, stable=False):
     return sort_stable_impl(
         inp,
         stable=stable,
@@ -51,4 +52,21 @@ def sort_stable(inp, *, stable=True, dim=-1, descending=False):
         descending=descending,
         tuning=HYGON_SORT_TUNING,
         options=HYGON_SORT_OPTIONS,
+    )
+
+
+def sort(inp, dim=-1, descending=False):
+    logger.debug("GEMS_HYGON SORT")
+    return index_autograd(
+        "sort", _sort_impl, [inp], {"dim": dim, "descending": descending}
+    )
+
+
+def sort_stable(inp, *, stable=True, dim=-1, descending=False):
+    logger.debug("GEMS_HYGON SORT_STABLE")
+    return index_autograd(
+        "sort",
+        _sort_impl,
+        [inp],
+        {"stable": stable, "dim": dim, "descending": descending},
     )
