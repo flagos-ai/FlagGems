@@ -70,6 +70,12 @@ vendor_name = runtime.device.vendor_name
 backend_info = runtime.device
 aten_lib = torch.library.Library("aten", "IMPL")
 
+# The generic ``cos``, captured before ``SpecOpRegistrar`` below replaces the
+# module global with a vendor override. ``_FULL_CONFIG`` needs a stable
+# reference to it: the ``cos`` entry carries an Autograd fallthrough that is
+# only valid for this implementation (see ``_cos_config``).
+_cos_generic = cos
+
 # Keep the implementation that owns CholeskySolveFunction before backend
 # registration can replace it with a forward-only kernel.
 _generic_cholesky_solve = cholesky_solve
@@ -141,6 +147,26 @@ if vendor_name in ("nvidia", "mthreads"):
     )
 else:
     _quantile_config = (("quantile", quantile),)
+
+
+# Autograd fallthrough: the CosFunction wrapper owns the differentiable path.
+# Without it the device-key override drops ATen's autograd formula and
+# torch.cos() takes the native backward. Only an implementation that builds
+# that node marks itself ``attaches_autograd``: the generic
+# ``flag_gems.ops.cos`` does, while a backend override that publishes just a
+# forward (``_kunlunxin``, ``_cambricon``, ``_spacemit``, ...) does not. Bind
+# the generic callable here so the entry always declares the marked one; the
+# registrar drops the fallthrough when a backend override (or a later
+# DynamicOpOverride) replaced it with an unmarked forward-only function, which
+# would otherwise leave ``torch.cos`` with no ``grad_fn`` at all.
+_cos_config = (
+    (
+        "cos",
+        _cos_generic,
+        None,
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
+    ),
+)
 
 
 def _enable_cudnn_ctc_loss():
@@ -1671,7 +1697,7 @@ _FULL_CONFIG = (
     ),
     ("copysign_.Tensor", copysign_),
     ("corrcoef", corrcoef),
-    ("cos", cos),
+    *_cos_config,
     ("cos_", cos_),
     # Autograd fallthrough: the CoshFunction wrapper owns the differentiable
     # path. Without it the device-key override drops ATen's autograd formula
