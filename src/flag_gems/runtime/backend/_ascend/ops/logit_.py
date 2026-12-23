@@ -46,7 +46,11 @@ def _logit_kernel(
         if HAS_EPS:
             lo = eps
             hi = 1.0 - eps
-            xf = tl.minimum(tl.maximum(xf, lo), hi)
+            xf = tl.minimum(
+                tl.maximum(xf, lo, propagate_nan=tl.PropagateNan.ALL),
+                hi,
+                propagate_nan=tl.PropagateNan.ALL,
+            )
         res = tl.log(xf / (1.0 - xf))
         tl.store(x_ptr + offs, res.to(x.dtype), mask=mask)
 
