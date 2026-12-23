@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import math
 
 import torch
 import triton
@@ -21,6 +22,10 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as ext
+from flag_gems.utils.indexing import _expanded_strides, contiguous_strides, index_plan
+from flag_gems.utils.kernel_utils import copy_tensor
+from flag_gems.utils.kernel_utils import strided_offset as offset
+from flag_gems.utils.shape_utils import broadcast_shapes
 
 logger = logging.getLogger(__name__)
 
@@ -67,18 +72,20 @@ def _unsafe_masked_index_put_accumulate_kernel(
     # Compute each source's flat destination offset. Clamp out-of-range/negative
     # indices before use: this backend hands the address to gm2lm before the mask
     # applies, so masking illegal indices still reads OOB and hangs the card.
-    # Clamping to [0, SHAPE-1] matches torch's `index.clamp(-size, size-1)` for
-    # non-negative indices.
+    # Clamp before wrapping negative indices, as in ATen.
     i0 = tl.load(index0 + offsets, mask=active, other=0).to(tl.int32)
-    i0 = tl.minimum(tl.maximum(i0, 0), SHAPE0 - 1)
+    i0 = tl.minimum(tl.maximum(i0, -SHAPE0), SHAPE0 - 1)
+    i0 = tl.where(i0 < 0, i0 + SHAPE0, i0)
     dest = i0 * STRIDE0
     if RANK >= 2:
         i1 = tl.load(index1 + offsets, mask=active, other=0).to(tl.int32)
-        i1 = tl.minimum(tl.maximum(i1, 0), SHAPE1 - 1)
+        i1 = tl.minimum(tl.maximum(i1, -SHAPE1), SHAPE1 - 1)
+        i1 = tl.where(i1 < 0, i1 + SHAPE1, i1)
         dest += i1 * STRIDE1
     if RANK >= 3:
         i2 = tl.load(index2 + offsets, mask=active, other=0).to(tl.int32)
-        i2 = tl.minimum(tl.maximum(i2, 0), SHAPE2 - 1)
+        i2 = tl.minimum(tl.maximum(i2, -SHAPE2), SHAPE2 - 1)
+        i2 = tl.where(i2 < 0, i2 + SHAPE2, i2)
         dest += i2 * STRIDE2
 
     # Zero the update for masked-out sources and tail lanes, so the match below
@@ -159,15 +166,18 @@ def _umipa_prep_kernel(
     inb = offs < mask_numel
 
     i0 = tl.load(index0 + offs, mask=inb, other=0).to(tl.int32)
-    i0 = tl.minimum(tl.maximum(i0, 0), SHAPE0 - 1)
+    i0 = tl.minimum(tl.maximum(i0, -SHAPE0), SHAPE0 - 1)
+    i0 = tl.where(i0 < 0, i0 + SHAPE0, i0)
     dest = i0 * STRIDE0
     if RANK >= 2:
         i1 = tl.load(index1 + offs, mask=inb, other=0).to(tl.int32)
-        i1 = tl.minimum(tl.maximum(i1, 0), SHAPE1 - 1)
+        i1 = tl.minimum(tl.maximum(i1, -SHAPE1), SHAPE1 - 1)
+        i1 = tl.where(i1 < 0, i1 + SHAPE1, i1)
         dest += i1 * STRIDE1
     if RANK >= 3:
         i2 = tl.load(index2 + offs, mask=inb, other=0).to(tl.int32)
-        i2 = tl.minimum(tl.maximum(i2, 0), SHAPE2 - 1)
+        i2 = tl.minimum(tl.maximum(i2, -SHAPE2), SHAPE2 - 1)
+        i2 = tl.where(i2 < 0, i2 + SHAPE2, i2)
         dest += i2 * STRIDE2
 
     keep = tl.load(mask + offs, mask=inb, other=0) != 0
@@ -429,17 +439,15 @@ def _unsafe_masked_index_put_accumulate_multi_round(
     return out
 
 
-def _unsafe_masked_index_put_accumulate(input, mask, indices, values):
-    logger.debug("GEMS_KUNLUNXIN _UNSAFE_MASKED_INDEX_PUT_ACCUMULATE")
-    if torch.is_grad_enabled() and (input.requires_grad or values.requires_grad):
-        from flag_gems.ops._unsafe_masked_index_put_accumulate import index_autograd
-
-        return index_autograd([input, values], {"mask": mask, "indices": indices})
+def _forward(input, mask, indices, values):
     rank = input.ndim
-    if rank < 1 or rank > 3 or len(indices) != rank:
-        raise RuntimeError(
-            "Kunlunxin _unsafe_masked_index_put_accumulate supports ranks 1 to 3"
-        )
+    if not (
+        1 <= rank <= 3
+        and len(indices) == rank
+        and mask.shape == values.shape
+        and all(index is not None and index.shape == mask.shape for index in indices)
+    ):
+        return _indexed(values, input, mask, indices, True)
     # This aten op is functional (self is immutable; the reference clones then
     # index_put_), so it must return a new tensor.
     if input.numel() == 0 or mask.numel() == 0:
@@ -501,3 +509,203 @@ def _unsafe_masked_index_put_accumulate(input, mask, indices, values):
             buffer_size_limit=2048,
         )
     return out
+
+
+@triton.jit
+def _broadcast_sum(
+    V,
+    O,
+    TARGET: tl.constexpr,
+    VSTRIDES: tl.constexpr,
+    RSHAPE: tl.constexpr,
+    RSTRIDES: tl.constexpr,
+    RN: tl.constexpr,
+    B: tl.constexpr,
+):
+    out_index = tl.program_id(0)
+    base = offset(out_index, TARGET, VSTRIDES)
+    XTYPE: tl.constexpr = tl.float64 if V.dtype.element_ty == tl.float64 else tl.float32
+    total = tl.full((), 0, XTYPE)
+    r = tl.arange(0, B)
+    for tile in range((RN + B - 1) // B):
+        j = tile * B + r
+        value = tl.load(V + base + offset(j, RSHAPE, RSTRIDES), j < RN, other=0).to(
+            XTYPE
+        )
+        total += tl.sum(tl.where(j < RN, value, 0.0), 0)
+    tl.store(O + out_index, total)
+
+
+def reduce_values(value, shape):
+    shape = tuple(shape)
+    if tuple(value.shape) == shape:
+        return value
+    padded = (1,) * (value.ndim - len(shape)) + shape
+    if len(padded) != value.ndim or any(
+        (t != v and t != 1 for (t, v) in zip(padded, value.shape))
+    ):
+        raise RuntimeError("gradient cannot reduce to values shape")
+    axes = [
+        d for (d, (t, v)) in enumerate(zip(padded, value.shape)) if t == 1 and v != 1
+    ]
+    rshape = tuple((value.shape[d] for d in axes))
+    rstrides = tuple((value.stride(d) for d in axes))
+    out = torch.empty(shape, dtype=value.dtype, device=value.device)
+    if out.numel():
+        _broadcast_sum[out.numel(),](
+            value, out, padded, value.stride(), rshape, rstrides, math.prod(rshape), 256
+        )
+    return out
+
+
+@triton.jit
+def _fixed_index_kernel(
+    G,
+    O,
+    I0,
+    I1,
+    I2,
+    I3,
+    I4,
+    I5,
+    I6,
+    I7,
+    MASK,
+    N: tl.constexpr,
+    QUERY: tl.constexpr,
+    XSHAPE: tl.constexpr,
+    XSTRIDES: tl.constexpr,
+    GSTRIDES: tl.constexpr,
+    BPOS: tl.constexpr,
+    MAPPING: tl.constexpr,
+    SLOTS: tl.constexpr,
+    ISTRIDES: tl.constexpr,
+    MSTRIDES: tl.constexpr,
+    MODE: tl.constexpr,
+    B: tl.constexpr,
+):
+    i = tl.program_id(0) * B + tl.arange(0, B)
+    live = i < N
+    coords = ()
+    remain = i
+    for d in tl.static_range(len(QUERY) - 1, -1, -1):
+        coords = (remain % QUERY[d],) + coords
+        remain = remain // QUERY[d]
+    moff = tl.full((B,), 0, tl.int64)
+    for d in tl.static_range(len(QUERY)):
+        moff += coords[d] * MSTRIDES[d]
+    active = live & (tl.load(MASK + moff, live, other=0) != 0)
+    address = tl.full((B,), 0, tl.int64)
+    for d in tl.static_range(len(XSHAPE)):
+        if SLOTS[d] >= 0:
+            ioff = tl.full((B,), 0, tl.int64)
+            for k in tl.static_range(len(BPOS)):
+                ioff += coords[BPOS[k]] * ISTRIDES[SLOTS[d]][k]
+            if SLOTS[d] == 0:
+                v = tl.load(I0 + ioff, active, other=0).to(tl.int64)
+            elif SLOTS[d] == 1:
+                v = tl.load(I1 + ioff, active, other=0).to(tl.int64)
+            elif SLOTS[d] == 2:
+                v = tl.load(I2 + ioff, active, other=0).to(tl.int64)
+            elif SLOTS[d] == 3:
+                v = tl.load(I3 + ioff, active, other=0).to(tl.int64)
+            elif SLOTS[d] == 4:
+                v = tl.load(I4 + ioff, active, other=0).to(tl.int64)
+            elif SLOTS[d] == 5:
+                v = tl.load(I5 + ioff, active, other=0).to(tl.int64)
+            elif SLOTS[d] == 6:
+                v = tl.load(I6 + ioff, active, other=0).to(tl.int64)
+            else:
+                v = tl.load(I7 + ioff, active, other=0).to(tl.int64)
+            v = tl.minimum(tl.maximum(v, -XSHAPE[d]), XSHAPE[d] - 1)
+            v = tl.where(v < 0, v + XSHAPE[d], v)
+        else:
+            v = coords[MAPPING[d]]
+        address += v * XSTRIDES[d]
+    safe = tl.where(active, address, 0)
+    if MODE == 0:
+        value = tl.load(G + safe)
+        tl.store(O + i, tl.where(active, value, 0), live)
+    else:
+        gaddress = tl.full((B,), 0, tl.int64)
+        for d in tl.static_range(len(QUERY)):
+            gaddress += coords[d] * GSTRIDES[d]
+        value = tl.load(G + gaddress, active, other=0)
+        tl.atomic_add(O + safe, tl.where(active, value, 0), live, sem="relaxed")
+
+
+def _indexed(src, x, mask, indices, accumulate):
+    # Fixed slots keep device pointers as launch arguments, including in capture.
+    shape = broadcast_shapes([mask.shape, src.shape]) if accumulate else mask.shape
+    q, ptrs, bpos, mapping, slots, strides = index_plan(x, indices, shape)
+    if len(ptrs) > 8:
+        raise RuntimeError("At most eight tensor indices are supported on Kunlunxin")
+    with torch_device_fn.device(x.device):
+        n = math.prod(q)
+        if accumulate:
+            dtype = (
+                torch.float32 if x.dtype in (torch.float16, torch.bfloat16) else x.dtype
+            )
+            out = copy_tensor(x, dtype=dtype)
+            xs = contiguous_strides(x.shape)
+            gs = _expanded_strides(src, q)
+        else:
+            out = torch.empty(q, dtype=src.dtype, device=src.device)
+            xs = src.stride()
+            gs = (0,) * len(q)
+        if n and x.numel() and src.numel():
+            args = tuple(ptrs) + (src,) * (8 - len(ptrs))
+            _fixed_index_kernel[(triton.cdiv(n, 256),)](
+                src,
+                out,
+                *args,
+                mask,
+                n,
+                q,
+                tuple(x.shape),
+                xs,
+                gs,
+                bpos,
+                mapping,
+                slots,
+                strides,
+                _expanded_strides(mask, q),
+                int(accumulate),
+                256,
+            )
+        if accumulate and out.dtype != x.dtype:
+            return copy_tensor(out, dtype=x.dtype)
+        return out
+
+
+def unsafe_masked_index_put_accumulate_backward(
+    grad_output, self, mask, indices, values
+):
+    with torch_device_fn.device(self.device):
+        if not self.numel() or not grad_output.numel():
+            return grad_output, copy_tensor(values, zero=True)
+        dv = _indexed(grad_output, self, mask, indices, False)
+        return grad_output, reduce_values(dv, values.shape)
+
+
+class IndexBackwardFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, mask, values, *indices):
+        ctx.save_for_backward(x, mask, values, *indices)
+        return _forward(x, mask, indices, values)
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad):
+        x, mask, values, *indices = ctx.saved_tensors
+        dx, dv = unsafe_masked_index_put_accumulate_backward(
+            grad, x, mask, indices, values
+        )
+        return (dx, None, dv) + (None,) * len(indices)
+
+
+def _unsafe_masked_index_put_accumulate(input, mask, indices, values):
+    logger.debug("GEMS_KUNLUNXIN _UNSAFE_MASKED_INDEX_PUT_ACCUMULATE")
+    if torch.is_grad_enabled() and (input.requires_grad or values.requires_grad):
+        return IndexBackwardFunction.apply(input, mask, values, *indices)
+    return _forward(input, mask, indices, values)

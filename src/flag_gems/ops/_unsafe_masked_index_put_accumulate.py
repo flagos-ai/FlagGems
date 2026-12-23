@@ -23,8 +23,6 @@ import triton.language as tl
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.indexing import (
     _expanded_strides,
-    _index_pointer_arg,
-    _index_pointer_types,
     contiguous_strides,
     index_kernel,
     index_plan,
@@ -57,7 +55,7 @@ def _broadcast_sum(
         value = tl.load(V + base + offset(j, RSHAPE, RSTRIDES), j < RN, other=0).to(
             XTYPE
         )
-        total += tl.sum(tl.where(j < RN, value, 0.0), 0)
+        total += tl.sum(value, 0)
     tl.store(O + out_index, total)
 
 
@@ -117,7 +115,6 @@ def prepare_index(inputs, p, tensors):
         return None
     count = math.prod(q)
     index_slots, mask_slot = (tuple((slots[id(t)] for t in ptrs)), slots[id(mask)])
-    pointer_types = _index_pointer_types(ptrs)
     constants = (
         count,
         q,
@@ -134,17 +131,13 @@ def prepare_index(inputs, p, tensors):
         _INDEX_CLAMP,
         _INDEX_FILL,
         256,
-        pointer_types,
     )
     launch = Launch(index_kernel, triton.cdiv(count, 256), constants)
 
     def backward(saved, grad):
         dv = torch.empty(q, dtype=dtype, device=device)
         if count:
-            ptr_arg = _index_pointer_arg(
-                tuple(saved[i] for i in index_slots), pointer_types, grad
-            )
-            launch(grad, dv, ptr_arg, saved[mask_slot])
+            launch(grad, dv, tuple((saved[i] for i in index_slots)), saved[mask_slot])
         return (grad, dv)
 
     def guarded(saved, grad):

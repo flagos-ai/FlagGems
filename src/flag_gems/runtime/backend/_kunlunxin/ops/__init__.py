@@ -237,7 +237,10 @@ from ._thnn_fused_gru_cell import _thnn_fused_gru_cell, _thnn_fused_gru_cell_out
 from ._thnn_fused_lstm_cell import _thnn_fused_lstm_cell
 from ._thnn_fused_lstm_cell_backward_impl import _thnn_fused_lstm_cell_backward_impl
 from ._transform_bias_rescale_qkv import _transform_bias_rescale_qkv
-from ._unsafe_masked_index_put_accumulate import _unsafe_masked_index_put_accumulate
+from ._unsafe_masked_index_put_accumulate import (
+    _unsafe_masked_index_put_accumulate,
+    unsafe_masked_index_put_accumulate_backward,
+)
 from ._upsample_bilinear2d_aa import _upsample_bilinear2d_aa  # noqa: F401
 from ._upsample_lanczos2d_aa_backward import (  # noqa: F401
     upsample_lanczos2d_aa_backward,
@@ -1434,6 +1437,7 @@ __all__ = [
     "_transform_bias_rescale_qkv",
     "_unique2",
     "_unsafe_masked_index_put_accumulate",
+    "unsafe_masked_index_put_accumulate_backward",
     "_upsample_bicubic2d_aa",
     "_upsample_bicubic2d_aa_backward",
     "_upsample_lanczos2d_aa",

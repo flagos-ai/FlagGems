@@ -19,7 +19,7 @@ import torch
 import triton
 import triton.language as tl
 
-from flag_gems.runtime import device, torch_device_fn
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils.kernel_utils import _copy_kernel, copy_tensor
 from flag_gems.utils.shape_utils import broadcast_shapes
 
@@ -84,25 +84,6 @@ def index_plan(tensor, indices, query_shape=None):
     return (query, tuple((indices[d] for d in dims)), bpos, mapping, slots, istrides)
 
 
-def _index_pointer_types(ptrs):
-    # Triton-XPU's launcher cannot marshal a tuple of runtime pointers.
-    if device.vendor_name == "kunlunxin":
-        return tuple(tl.int64 if t.dtype == torch.int64 else tl.int32 for t in ptrs)
-    return None
-
-
-def _index_pointer_arg(ptrs, pointer_types, fallback):
-    if pointer_types is None:
-        return ptrs
-    if not ptrs:
-        return fallback
-    if len(ptrs) == 1:
-        return ptrs[0]
-    return torch.tensor(
-        [t.data_ptr() for t in ptrs], dtype=torch.int64, device=fallback.device
-    )
-
-
 @triton.jit
 def index_kernel(
     G,
@@ -124,7 +105,6 @@ def index_kernel(
     CLAMP: tl.constexpr,
     FILL: tl.constexpr,
     B: tl.constexpr,
-    POINTER_TYPES: tl.constexpr = None,
 ):
     i = tl.program_id(0) * B + tl.arange(0, B)
     live = i < N
@@ -145,15 +125,7 @@ def index_kernel(
             ioff = tl.full((B,), 0, tl.int64)
             for k in tl.static_range(len(BPOS)):
                 ioff += coords[BPOS[k]] * ISTRIDES[SLOTS[d]][k]
-            if POINTER_TYPES is None:
-                index_ptr = INDICES[SLOTS[d]]
-            elif len(POINTER_TYPES) == 1:
-                index_ptr = INDICES
-            else:
-                index_ptr = tl.load(INDICES + SLOTS[d]).to(
-                    tl.pointer_type(POINTER_TYPES[SLOTS[d]])
-                )
-            v = tl.load(index_ptr + ioff, active, other=0).to(tl.int64)
+            v = tl.load(INDICES[SLOTS[d]] + ioff, active, other=0).to(tl.int64)
             if CLAMP == 0:
                 v = tl.minimum(tl.maximum(v, 0), XSHAPE[d] - 1)
             elif CLAMP == 1:
@@ -163,23 +135,15 @@ def index_kernel(
             v = coords[MAPPING[d]]
         address += v * XSTRIDES[d]
     if MODE == 0:
-        value = tl.load(G + tl.where(active, address, 0), live, other=FILL)
-        tl.store(O + i, tl.where(active, value, FILL), live)
+        value = tl.load(G + address, active, other=FILL)
+        tl.store(O + i, value, live)
     elif MODE == 1 or MODE == 3:
         gaddress = tl.full((B,), 0, tl.int64)
         for d in tl.static_range(len(QUERY)):
             gaddress += coords[d] * GSTRIDES[d]
         value = tl.load(G + gaddress, active, other=0)
         if MODE == 1:
-            if MASKED and POINTER_TYPES is not None:
-                tl.atomic_add(
-                    O + tl.where(active, address, 0),
-                    tl.where(active, value, 0),
-                    live,
-                    sem="relaxed",
-                )
-            else:
-                tl.atomic_add(O + address, value, active, sem="relaxed")
+            tl.atomic_add(O + address, value, active, sem="relaxed")
         else:
             tl.store(O + address, value, active)
     else:
@@ -241,11 +205,10 @@ def indexed(
             else:
                 gstrides = (0,) * len(q)
             mstrides = _expanded_strides(mask, q) if mask is not None else (0,) * len(q)
-            pointer_types = _index_pointer_types(ptrs)
             index_kernel[triton.cdiv(n, 256),](
                 grad,
                 out,
-                _index_pointer_arg(ptrs, pointer_types, grad),
+                ptrs,
                 mask if mask is not None else grad,
                 n,
                 q,
@@ -262,7 +225,6 @@ def indexed(
                 clamp,
                 fill,
                 256,
-                pointer_types,
             )
         elif mode == 0 and n:
             _copy_kernel[(triton.cdiv(n, 256),)](
