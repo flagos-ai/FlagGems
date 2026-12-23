@@ -1223,6 +1223,40 @@ def test_ascend_fp64_fmod_scalar_exact(scalar):
         utils.gems_assert_equal(torch.signbit(result[zeros]), torch.signbit(ref[zeros]))
 
 
+@pytest.mark.div_mode
+@pytest.mark.div_mode_
+@pytest.mark.skipif(
+    flag_gems.vendor_name != "ascend", reason="Ascend FP64 scalar division lowering"
+)
+@pytest.mark.parametrize("mode", [None, "trunc", "floor"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_ascend_fp64_div_mode_scalar_contract(mode, reverse):
+    values = [-0.0, 0.0, -1e-310, 1.0000000000002, -1.0, float("inf")]
+    bound = -1.0000000000001
+    ref = torch.tensor(values, dtype=torch.float64).reshape(2, 3).t()
+    x = torch.tensor(values, dtype=torch.float64, device=flag_gems.device)
+    x = x.reshape(2, 3).t()
+    a, b = (bound, x) if reverse else (x, bound)
+    ar, br = (bound, ref) if reverse else (ref, bound)
+    expected = torch.div(ar, br, rounding_mode=mode)
+    before = (x.shape, x.stride(), x.data_ptr())
+    actual = flag_gems.div_mode(a, b, rounding_mode=mode)
+    results = [actual]
+    if not reverse:
+        inplace = flag_gems.div_mode_(x, bound, rounding_mode=mode)
+        assert inplace is x and (x.shape, x.stride(), x.data_ptr()) == before
+        results.append(inplace)
+    for result in results:
+        result = result.cpu()
+        utils.gems_assert_close(
+            result, expected, expected.dtype, rtol=1e-15, atol=0, equal_nan=True
+        )
+        zeros = expected == 0
+        utils.gems_assert_equal(
+            torch.signbit(result[zeros]), torch.signbit(expected[zeros])
+        )
+
+
 @pytest.mark.div_mode_
 @pytest.mark.fmod_scalar_
 def test_inplace_pointwise_rejects_floating_result_for_integer_destination():

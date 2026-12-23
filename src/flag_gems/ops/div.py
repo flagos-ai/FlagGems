@@ -344,6 +344,22 @@ def _real_divide(A, B, mode, out=None, *, resize=False):
     if result == torch.bool:
         raise NotImplementedError("rounded division is not implemented for Bool")
     output = pointwise_output((A, B), result, out, resize=resize)
+    if (
+        runtime_device.vendor_name == "ascend"
+        and compute == result == output.dtype == torch.float64
+    ):
+        tensor, scalar = (A, B) if isinstance(A, torch.Tensor) else (B, A)
+        if (
+            isinstance(tensor, torch.Tensor)
+            and tensor.dtype == torch.float64
+            and tensor.device.type == "npu"
+            and isinstance(scalar, numbers.Real)
+        ):
+            from flag_gems.runtime.backend._ascend.div_fp64 import scalar_divide
+
+            return scalar_divide(
+                tensor, scalar, output, mode, reverse=not isinstance(A, torch.Tensor)
+            )
     # Ascend cannot lower libdevice fmod for this FP16 floor-division path.
     if (
         runtime_device.vendor_name == "ascend"
