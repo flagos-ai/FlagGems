@@ -31,6 +31,7 @@ from flag_gems.modules import *  # noqa: F403
 from flag_gems.ops import *  # noqa: F403
 from flag_gems.ops._dirichlet_grad import _HAS_MAP_ELEMENTWISE
 from flag_gems.ops._upsample_nearest_exact2d import _upsample_nearest_exact2d_out
+from flag_gems.ops.conv_depthwise3d import conv_depthwise3d as _generic_conv_depthwise3d
 from flag_gems.ops.real import real_conjugate, real_device
 from flag_gems.ops.sparse_coo_tensor_with_dims_and_tensors import (
     HAS_NATIVE_SPARSE_COO_CONSTRUCTOR as _HAS_NATIVE_SPARSE_COO_CONSTRUCTOR,
@@ -1658,7 +1659,18 @@ _FULL_CONFIG = (
     ("conv2d.padding", conv2d),
     ("conv3d", conv3d),
     ("conv3d.padding", conv3d),
-    ("conv_depthwise3d", conv_depthwise3d),
+    # Only the generic implementation installs ConvDepthwise3DFunction.
+    # Forward-only overrides (e.g. GCU400) need ATen's autograd formula.
+    (
+        "conv_depthwise3d",
+        conv_depthwise3d,
+        None,
+        (
+            ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),)
+            if conv_depthwise3d is _generic_conv_depthwise3d
+            else ()
+        ),
+    ),
     ("conv_tbc", conv_tbc),
     ("conv_tbc.out", conv_tbc_out),
     ("conv_tbc_backward", conv_tbc_backward),
