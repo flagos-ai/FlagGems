@@ -26,19 +26,19 @@ fails to compile on XPU (``out of resource: uni_sram`` under
 Both entry points keep the host-side matrix-chain DP of the generic op and
 evaluate every node with the backend's GEMM (``_kunlunxin/ops/mm.py``):
 
-- the plain entry follows the generic minimum-FLOP schedule with the platform
-  ``mm``; bf16 nodes are evaluated in fp32 and rounded once because the
-  TritonXPU bf16 dot is biased low by up to ~1 bf16 ulp per node, which
-  compounds past the test tolerance over a chain;
+- both entries evaluate bf16 nodes in fp32 and round the node result once
+  (``_bf16_mm``): the TritonXPU bf16 dot/epilogue is biased low by up to ~1
+  bf16 ulp per node, which compounds past the test tolerance over a chain, so
+  the two entry points share the same bf16 node path;
 - the ``out`` override writes the result directly into the caller's buffer:
   exactly two matrices run as a single ``mm_out``, the last node of a longer
-  chain writes into ``out`` too, so the overload never needs the extra copy,
-- a small tile table (measured on the P800) runs the square ``out`` nodes
-  through the backend GEMM kernel directly; the vendor heuristic's 256x256
-  tile is tuned for large shapes and is slower for the fp32/bf16 512/1024
-  squares. Every other shape/goal falls back to ``mm``/``mm_out``, which
-  already handle ragged extent padding, strided inputs and strided ``out``
-  buffers.
+  chain writes into ``out`` too, so the overload never needs the extra copy;
+- a small tile table (measured on the P800) runs the square fp16/fp32
+  ``out`` nodes through the backend GEMM kernel directly; the vendor
+  heuristic's 256x256 tile is tuned for large shapes and is slower for the
+  fp16/fp32 512/1024 squares. Every other shape/goal falls back to
+  ``mm``/``mm_out``, which already handle ragged extent padding, strided
+  inputs and strided ``out`` buffers.
 """
 
 import logging
@@ -49,7 +49,14 @@ import triton.language as tl
 
 from flag_gems.ops.chain_matmul import _schedule
 from flag_gems.runtime import torch_device_fn
-from flag_gems.runtime.backend._kunlunxin.ops.mm import mm, mm_kernel, mm_out
+from flag_gems.runtime.backend._kunlunxin.ops.mm import (
+    _block_m,
+    _block_n,
+    _padded_or_direct,
+    mm,
+    mm_kernel,
+    mm_out,
+)
 
 from .copy import copy_
 
@@ -59,28 +66,53 @@ logger = logging.getLogger(__name__)
 # num_stages).  Measured on the P800 with the benchmark's do_bench settings
 # (warmup=1 ms, rep=1 ms, median) against the vendor ``mm`` heuristic; only
 # the square shapes the kernel chain actually emits are listed.  fp16 keeps
-# the vendor 128-tile at 512 and 256-tile at 1024; fp32/bf16 prefer a narrow
+# the vendor 128-tile at 512 and 256-tile at 1024; fp32 prefers a narrow
 # BLOCK_N (or a deeper pipeline) at the shapes where the heuristic leaves
-# cores idle or under-pipelines the reduction.
+# cores idle or under-pipelines the reduction.  bf16 is not listed: it goes
+# through ``_bf16_mm`` (fp32 node evaluation), so both entry points round
+# every bf16 node the same way.
 _TUNED_SQUARE = {
     (torch.float16, 512): (128, 128, 128, 4, 2),
     (torch.float16, 1024): (256, 256, 256, 8, 2),
     (torch.float32, 512): (128, 256, 128, 8, 2),
     (torch.float32, 1024): (256, 256, 256, 8, 3),
-    (torch.bfloat16, 512): (256, 128, 128, 8, 2),
-    (torch.bfloat16, 1024): (256, 128, 128, 8, 3),
 }
+
+
+def _bf16_mm(a, b, out=None):
+    """One bf16 chain node evaluated in fp32 and rounded once.
+
+    The TritonXPU bf16 epilogue does not round the fp32 accumulator correctly
+    (and its bf16 dot is up to ~1 bf16 ulp low per node), while an fp32 node
+    followed by a host-side cast matches the native GEMM.  Chained over
+    several nodes the per-node difference compounds past the test tolerance,
+    so both the plain and the ``out`` entry points use this helper for bf16.
+    Because the kernel writes an fp32 buffer, ``out`` (which may be strided)
+    is filled by a rounding cast instead of an in-kernel bf16 store.
+    """
+    m, k = a.shape
+    n = b.shape[1]
+    if not m * n:
+        return (
+            torch.empty((m, n), dtype=torch.bfloat16, device=a.device)
+            if out is None
+            else out
+        )
+    res32 = torch.empty((m, n), dtype=torch.float32, device=a.device)
+    c, needs_copy = _padded_or_direct(
+        a, b, res32, m, k, n, _block_m(m), _block_n(n), tl.float32, a.device
+    )
+    if needs_copy:
+        torch.ops.aten._copy_from(c[:m, :n], res32, False)
+    if out is None:
+        return res32.to(torch.bfloat16)
+    out.copy_(res32)
+    return out
 
 
 def _mm(a, b):
     if a.dtype == torch.bfloat16:
-        # The TritonXPU bf16 dot is not equivalent to the correctly
-        # rounded product (measured: up to ~1 bf16 ulp of error per node,
-        # biased low), while its fp32 dot matches the native GEMM exactly.
-        # Chained over several nodes the per-node difference compounds
-        # past the test tolerance, so evaluate bf16 nodes in fp32 and
-        # round the node result once. This reproduces the native path.
-        return mm(a.float(), b.float()).to(torch.bfloat16)
+        return _bf16_mm(a, b)
     return mm(a, b)
 
 
@@ -171,6 +203,8 @@ def _node(a, b, out):
         return (
             torch.empty((m, n), dtype=a.dtype, device=a.device) if out is None else out
         )
+    if a.dtype == torch.bfloat16:
+        return _bf16_mm(a, b, out)
     cfg = _TUNED_SQUARE.get((a.dtype, m)) if m == n == k else None
     if (
         cfg is not None

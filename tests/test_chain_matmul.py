@@ -334,6 +334,34 @@ def test_chain_matmul_out(shapes, value_range, dtype):
     _assert_close(out, ref_out.to(dtype), _reduce_dim(shapes))
 
 
+@pytest.mark.chain_matmul_out
+def test_chain_matmul_out_bf16_long_chain():
+    # bf16 chains of five or more matrices accumulate per-node rounding, so
+    # the .out path must evaluate each node in fp32 like the plain entry
+    # instead of rounding through the bf16 GEMM epilogue.
+    shapes = CHAIN_SHAPES[5]
+    dtype = torch.bfloat16
+    value_range = ["0", "1"]
+    inp = _make_chain_inputs(dtype, shapes, value_range)
+    dev = _ref_device(dtype, shapes)
+    ref_inp = [_to_reference(matrix, dev) for matrix in inp]
+
+    out_shape = (shapes[0][0], shapes[-1][1])
+    out = torch.full(out_shape, 7.0, dtype=dtype, device=flag_gems.device)
+    ref_out = torch.full(
+        out_shape, 7.0, dtype=ref_inp[0].dtype, device=ref_inp[0].device
+    )
+
+    torch.ops.aten.chain_matmul.out(ref_inp, out=ref_out)
+    res_ret = flag_gems.chain_matmul_out(inp, out=out)
+
+    assert res_ret is out
+    _assert_close(out, ref_out.to(dtype), _reduce_dim(shapes))
+    if flag_gems.vendor_name == "kunlunxin":
+        plain = flag_gems.chain_matmul(inp)
+        assert torch.equal(out.cpu(), plain.cpu())
+
+
 @pytest.mark.chain_matmul
 @pytest.mark.parametrize("dtype,scenario", SPECIAL_CASES)
 def test_chain_matmul_nan_inf(dtype, scenario):
