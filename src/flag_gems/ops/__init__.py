@@ -1912,6 +1912,7 @@ from flag_gems.ops.tril_backward import tril_backward
 from flag_gems.ops.trilinear import _trilinear, _trilinear_out, trilinear_backward
 from flag_gems.ops.triplet_margin_loss import triplet_margin_loss
 from flag_gems.ops.triu import triu, triu_
+from flag_gems.ops.triu_backward import triu_backward
 from flag_gems.ops.true_divide import true_divide, true_divide_tensor
 from flag_gems.ops.true_divide_ import true_divide_, true_divide_tensor_
 from flag_gems.ops.trunc_ import trunc, trunc_
@@ -3853,6 +3854,7 @@ __all__ = [
     "triplet_margin_loss",
     "triu",
     "triu_",
+    "triu_backward",
     "triu_indices",
     "true_divide",
     "true_divide_",
