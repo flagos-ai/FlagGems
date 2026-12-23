@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from .flash_attention_backward import flash_attention_backward
+from .ones import ones
 from .select_backward import select_backward
 
-__all__ = ["flash_attention_backward", "select_backward"]
+__all__ = ["flash_attention_backward", "ones", "select_backward"]
