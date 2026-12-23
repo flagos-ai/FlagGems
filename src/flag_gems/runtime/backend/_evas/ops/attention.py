@@ -1,7 +1,6 @@
 import logging
 
 import torch
-import torch.nn.functional as F
 import triton
 import triton.language as tl
 
@@ -12,6 +11,18 @@ from ..utils.entry import libentry
 from .flash_api import mha_fwd, mha_varlan_fwd, mha_varlan_fwd_opt
 
 logger = logging.getLogger(__name__)
+
+
+def _pad_head_dim(tensor: torch.Tensor, padded_head_dim: int) -> torch.Tensor:
+    """Zero-pad the last dimension using slice copy instead of slow F.pad."""
+    original_head_dim = tensor.shape[-1]
+    padded = torch.zeros(
+        (*tensor.shape[:-1], padded_head_dim),
+        dtype=tensor.dtype,
+        device=tensor.device,
+    )
+    padded[..., :original_head_dim].copy_(tensor)
+    return padded
 
 
 def flash_attention_forward(
@@ -52,10 +63,9 @@ def flash_attention_forward(
             f"Unsupported head dim {head_dim_k}, "
             f"max supported is {supported_head_dims[-1]}"
         )
-        pad = padded_head_dim - head_dim_k
-        query = F.pad(query, (0, pad))  # allow-torch-compute: head-dim padding
-        key = F.pad(key, (0, pad))  # allow-torch-compute: head-dim padding
-        value = F.pad(value, (0, pad))  # allow-torch-compute: head-dim padding
+        query = _pad_head_dim(query, padded_head_dim)
+        key = _pad_head_dim(key, padded_head_dim)
+        value = _pad_head_dim(value, padded_head_dim)
         head_dim_k = padded_head_dim
 
     softmax_scale = scale or 1.0 / (original_head_dim**0.5)
@@ -132,6 +142,22 @@ def _flash_attention_forward(
     )
 
 
+def _resolve_varlen_max_seqlen(max_seqlen, fallback: int) -> int:
+    if isinstance(max_seqlen, torch.Tensor):
+        if max_seqlen.device.type == "cpu":
+            return int(max_seqlen.item())
+        # Avoid a D2H host sync on device scalar metadata tensors; the EVAS
+        # varlen kernel derives per-sequence bounds from cu_seqlens/seqused_k
+        # and skips out-of-range query blocks via valid_m_block.
+        # A batch count cannot bound the longest sequence by the average.
+        # This safe upper bound can launch up to batch_size times more query
+        # blocks for equal lengths. Pass a host maximum when known to avoid it.
+        return int(fallback)
+    if hasattr(max_seqlen, "item"):
+        return int(max_seqlen.item())
+    return int(max_seqlen)
+
+
 def _flash_attn_varlen_evas(
     q,
     k,
@@ -171,12 +197,11 @@ def _flash_attn_varlen_evas(
         real_window_size = (window_size[0], window_size[1])
 
     q, k, v = [x.contiguous() if x.stride(-1) != 1 else x for x in (q, k, v)]
-    max_seqlen_q = (
-        max_seqlen_q.item() if hasattr(max_seqlen_q, "item") else max_seqlen_q
+    max_seqlen_q = _resolve_varlen_max_seqlen(max_seqlen_q, q.shape[0])
+    k_fallback = (
+        block_table.shape[1] * k.shape[1] if block_table is not None else k.shape[0]
     )
-    max_seqlen_k = (
-        max_seqlen_k.item() if hasattr(max_seqlen_k, "item") else max_seqlen_k
-    )
+    max_seqlen_k = _resolve_varlen_max_seqlen(max_seqlen_k, k_fallback)
     if optimized:
         result, _, _, _, softmax_lse, *_ = mha_varlan_fwd_opt(
             q,
@@ -768,10 +793,9 @@ def scaled_dot_product_attention_forward(
             None,
         )
         assert padded_head_dim is not None, f"HEAD_DIM_K {HEAD_DIM_K} is not supported."
-        pad = padded_head_dim - HEAD_DIM_K
-        query = F.pad(query, (0, pad))  # allow-torch-compute: head-dim padding
-        key = F.pad(key, (0, pad))  # allow-torch-compute: head-dim padding
-        value = F.pad(value, (0, pad))  # allow-torch-compute: head-dim padding
+        query = _pad_head_dim(query, padded_head_dim)
+        key = _pad_head_dim(key, padded_head_dim)
+        value = _pad_head_dim(value, padded_head_dim)
         HEAD_DIM_K = padded_head_dim
 
     q_seq_len = query.shape[2]
@@ -905,6 +929,20 @@ def scaled_dot_product_attention(
     enable_gqa=False,
 ):
     logger.debug("GEMS_EVAS SCALED_DOT_PRODUCT_ATTENTION")
+    if not torch.is_grad_enabled() or not (
+        query.requires_grad or key.requires_grad or value.requires_grad
+    ):
+        sm_scale = scale if scale is not None else 1.0 / (key.shape[-1] ** 0.5)
+        return scaled_dot_product_attention_forward(
+            query,
+            key,
+            value,
+            attn_mask,
+            dropout_p,
+            is_causal,
+            sm_scale,
+            enable_gqa,
+        )
     return ScaleDotProductAttention.apply(
         query,
         key,
