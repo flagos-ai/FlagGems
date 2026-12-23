@@ -89,6 +89,20 @@ def _matrix_multiply(left, right, out=None):
 
     rows, inner = left.shape
     columns = right.shape[1]
+    if columns == 1:
+        # A (rows, 1) output has stride_om == stride_on == 1, and the masked
+        # store miscompiles for that degenerate layout on this backend
+        # (fp16 returned zeros, bf16 wrote garbage).  Run the equivalent
+        # two-column product on a padded operand and slice the first column.
+        padded = torch.zeros((inner, 2), dtype=right.dtype, device=right.device)
+        padded[:, :1] = right
+        out2 = torch.empty((rows, 2), dtype=left.dtype, device=left.device)
+        result = _matrix_multiply(left, padded, out=out2)[:, :1]
+        if out is not None:
+            out.copy_(result)
+            return out
+        return result.contiguous()
+
     if out is None:
         out = torch.empty((rows, columns), dtype=left.dtype, device=left.device)
     grid = (triton.cdiv(rows, 32) * triton.cdiv(columns, 32),)

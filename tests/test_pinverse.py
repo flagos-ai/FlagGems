@@ -176,7 +176,7 @@ def test_pinverse_invalid_input(shape, dtype):
         torch.complex128,
     ):
         pytest.skip("kunlunxin does not support FP64/COMPLEX128")
-    inp = torch.randn(shape, dtype=dtype, device=flag_gems.device)
+    inp = utils.randn(shape, dtype=dtype, device=flag_gems.device)
     with pytest.raises(RuntimeError):
         flag_gems.pinverse(inp)
 
