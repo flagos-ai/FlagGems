@@ -41,9 +41,13 @@ hook is registered and falls back to the ordinary launch on any surprise, so
 the operator stays portable across Triton builds.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 _BLOCK = 1024
 _NUM_WARPS = 4
@@ -491,6 +495,7 @@ def _launch_group(group, fast):
 
 
 def foreach_trunc_(self, *others):
+    logger.debug("GEMS_METAX FOREACH_TRUNC_")
     tensors = _normalize(self, others)
 
     fast = _direct_ok()

@@ -75,7 +75,7 @@ def gelu_backward_tanh(x, dy):
 
 
 def gelu(self, *, approximate="none"):
-    logger.debug("GEMS GELU_FORWARD")
+    logger.debug("GEMS GELU")
     if approximate == "tanh":
         out = gelu_tanh(self)
     else:
@@ -93,7 +93,7 @@ def gelu_backward(grad_output, self, *, approximate="none"):
 
 
 def gelu_(A, *, approximate="none"):
-    logger.debug("GEMS GELU__FORWARD")
+    logger.debug("GEMS GELU_")
     if approximate == "tanh":
         out = gelu_tanh(A, out0=A)
     else:

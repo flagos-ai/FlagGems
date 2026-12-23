@@ -104,7 +104,7 @@ def _dot_impl(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
 
 
 def dot(x, y):
-    logger.debug("GEMS_ENFLAME DOT")
+    logger.debug("GEMS_ENFLAME_GCU400 DOT")
 
     assert x.shape == y.shape, "Input vectors must have the same shape"
     assert x.dim() == 1, "Input must be 1D tensors"

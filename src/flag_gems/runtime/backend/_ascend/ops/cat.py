@@ -1,3 +1,4 @@
+import logging
 import math
 from typing import List, Tuple, Union
 
@@ -7,6 +8,8 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
+
+logger = logging.getLogger(__name__)
 
 _ASCEND_MAX_CORE_DIM = 65535
 
@@ -153,6 +156,16 @@ def cat(
     ],
     dim: int = 0,
 ):
+    logger.debug("GEMS_ASCEND CAT")
+    from flag_gems.ops.cat import _needs_graph_op
+    from flag_gems.ops.cat import cat as _generic_cat
+
+    if _needs_graph_op(tuple(A)):
+        return _generic_cat(A, dim)
+    return _cat_impl(A, dim)
+
+
+def _cat_impl(A, dim):
     A, dim, device, dtype, out_shape = _prepare_cat_inputs(A, dim)
 
     if len(A) == 0:
@@ -182,6 +195,11 @@ def cat_out(
     *,
     out: torch.Tensor,
 ):
+    from flag_gems.ops.cat import _needs_graph_op
+    from flag_gems.ops.cat import cat_out as _generic_cat_out
+
+    if _needs_graph_op(list(A), out):
+        return _generic_cat_out(A, dim, out=out)
     A, dim, device, dtype, out_shape = _prepare_cat_inputs(A, dim)
 
     if not torch.can_cast(dtype, out.dtype):

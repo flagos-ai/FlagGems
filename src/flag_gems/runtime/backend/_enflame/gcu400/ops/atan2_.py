@@ -208,7 +208,7 @@ _FLAT_MAX_NUMEL = 2**31 - 1 - 65536
 
 
 def atan2_(input, other):
-    logger.debug("GEMS_ENFLAME ATAN2_")
+    logger.debug("GEMS_ENFLAME_GCU400 ATAN2_")
     if not isinstance(other, torch.Tensor):
         # Common pointwise_dynamic has no scalar tier (direct call raises ValueError); wrap the weakly typed
         # scalar in an fp32 0-dim factory per aten semantics and take the fast-path broadcast.

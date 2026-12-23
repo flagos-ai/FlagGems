@@ -20,6 +20,8 @@ import triton.language as tl
 
 from flag_gems.runtime import device
 
+from .index_put_impl_backward_ import _cdiv, _launch_cached
+
 device_ = device
 logger = logging.getLogger(__name__)
 
@@ -28,6 +30,7 @@ SMALL_BLOCK_SIZE = 4096
 SMALL_SIZE_THRESHOLD = 262144
 NUM_WARPS = 1
 GRID_SIZE = 24
+_ZEROS_LAUNCH_OPTS = {"num_warps": NUM_WARPS}
 
 
 @triton.jit(do_not_specialize=["n_elements"])
@@ -47,7 +50,7 @@ def zeros_kernel(
 
 
 def zeros(size, *, dtype=None, layout=None, device=None, pin_memory=None):
-    logger.debug("GEMS_ENFLAME ZEROS")
+    logger.debug("GEMS_ENFLAME_GCU400 ZEROS")
     if dtype is None:
         dtype = torch.get_default_dtype()
     if device is None:
@@ -61,6 +64,14 @@ def zeros(size, *, dtype=None, layout=None, device=None, pin_memory=None):
         block_size = BLOCK_SIZE
     else:
         block_size = SMALL_BLOCK_SIZE
-    grid = (min(triton.cdiv(n_elements, block_size), GRID_SIZE),)
-    zeros_kernel[grid](out, n_elements, BLOCK_SIZE=block_size, num_warps=NUM_WARPS)
+    grid = (min(_cdiv(n_elements, block_size), GRID_SIZE),)
+    _launch_cached(
+        zeros_kernel,
+        grid,
+        (out, n_elements),
+        ("BLOCK_SIZE",),
+        (block_size,),
+        _ZEROS_LAUNCH_OPTS,
+        key=(out.dtype, (out.data_ptr() & 15) == 0, n_elements, block_size),
+    )
     return out

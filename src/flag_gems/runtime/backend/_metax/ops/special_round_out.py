@@ -193,6 +193,7 @@ def _pick_config(n, is_f16):
 
 
 def special_round_out(self, out, *, decimals=0):
+    logger.debug("GEMS_METAX SPECIAL_ROUND_OUT")
     if isinstance(decimals, torch.Tensor):
         decimals = int(decimals.item())
     else:

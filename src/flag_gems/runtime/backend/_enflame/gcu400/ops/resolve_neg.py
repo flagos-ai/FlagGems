@@ -125,7 +125,7 @@ def _resolve_neg_pair(A):
 
 
 def resolve_neg(A: torch.Tensor):
-    logger.debug("GEMS_ENFLAME RESOLVE_NEG")
+    logger.debug("GEMS_ENFLAME_GCU400 RESOLVE_NEG")
     if not A.is_neg():
         return A
     N = A.numel()
