@@ -267,12 +267,61 @@ body:
               pass
 
 
+      def _report_hygon():
+          torch_dcu = _import_opt('torch_dcu')
+          if torch_dcu is None:
+              return
+          print('torch_dcu:', torch_dcu.__version__)
+
+          _dtk = os.environ.get('DTK_VERSION') or os.environ.get('ROCM_VERSION')
+          if not _dtk:
+              for _root in filter(None, [
+                  os.environ.get('DTK_HOME'),
+                  os.environ.get('ROCM_PATH'),
+                  '/opt/dtk',
+              ]):
+                  try:
+                      with open(os.path.join(_root, 'version')) as _f:
+                          _dtk = _f.read().strip().splitlines()[0]
+                          break
+                  except OSError:
+                      pass
+          if not _dtk:
+              for _cmd in (['dtk-version'], ['rocm-version']):
+                  _out = _sh(_cmd)
+                  if _out:
+                      _dtk = _out.strip().splitlines()[0]
+                      break
+          print('DTK:', _dtk or 'unknown')
+
+          _smi_out = _sh(['hy-smi'])
+          _drv = None
+          if _smi_out:
+              _m = re.search(r'[Dd]river\s+[Vv]ersion\s*[:\|]?\s*(\S+)', _smi_out)
+              if _m:
+                  _drv = _m.group(1)
+          print('DCU driver:', _drv or 'unknown')
+
+          try:
+              _count = torch.cuda.device_count()
+              print('DCU count:', _count)
+              for i in range(_count):
+                  _p = torch.cuda.get_device_properties(i)
+                  _mem = _p.total_memory // 1024**3
+                  print(f'DCU {i}: {_p.name}, {_mem} GiB')
+          except Exception as _exc:
+              print('DCU device query failed:', _exc)
+              if _smi_out:
+                  print('hy-smi:\n' + _smi_out.strip())
+
+
       for _report in (
           _report_host,
           _report_cuda_like,
           _report_ascend,
           _report_musa,
           _report_metax,
+          _report_hygon,
       ):
           try:
               _report()
