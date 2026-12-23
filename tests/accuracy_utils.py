@@ -26,6 +26,43 @@ import flag_gems
 from .conftest import QUICK_MODE, TO_CPU
 from .kernelgen_test_utils import fp8_is_supported as _fp8_compiles_on_device
 
+
+def _is_npu_device(device):
+    return device is not None and torch.device(device).type == "npu"
+
+
+def randn(*size, dtype=None, device=None, requires_grad=False, **kwargs):
+    """torch.randn wrapper with a CPU fallback for complex tensors on NPU.
+
+    aclnnInplaceNormal does not support complex dtypes on Ascend NPU, so
+    complex random tensors are generated on CPU and moved to the target device.
+    """
+    if dtype is not None and dtype.is_complex and _is_npu_device(device):
+        out = torch.randn(*size, dtype=dtype, device="cpu", **kwargs).to(device)
+        if requires_grad:
+            out.requires_grad_(True)
+        return out
+    return torch.randn(
+        *size,
+        dtype=dtype,
+        device=device,
+        requires_grad=requires_grad,
+        **kwargs,
+    )
+
+
+def randn_like(input, **kwargs):
+    """torch.randn_like wrapper with a CPU fallback for complex tensors on NPU."""
+    dtype = kwargs.get("dtype") or input.dtype
+    if dtype.is_complex and input.device.type == "npu":
+        requires_grad = kwargs.pop("requires_grad", False)
+        out = torch.randn_like(input.cpu(), **kwargs).to(input.device)
+        if requires_grad:
+            out.requires_grad_(True)
+        return out
+    return torch.randn_like(input, **kwargs)
+
+
 fp64_is_supported = flag_gems.runtime.device.support_fp64
 bf16_is_supported = flag_gems.runtime.device.support_bf16
 int64_is_supported = flag_gems.runtime.device.support_int64
@@ -507,6 +544,73 @@ def ref_fmod(a, b):
         # here lets the reference travel back to a device without fp64 support.
         ref = ref.to(a.dtype).to(a.device)
     return ref
+
+
+def ref_thnn_fused_lstm_cell(input_gates, hidden_gates, cx, input_bias, hidden_bias):
+    """Reference ``(hy, cy)`` for the fused LSTM-cell forward.
+
+    Kunlunxin: the native fused LSTM-cell forward is not a usable oracle on
+    this backend.  It has no CPU kernel (so the shared test is skipped under
+    ``--ref cpu``), and on device the fp16/bf16 forward with bias is
+    non-deterministic for identical inputs and deviates from the float64
+    formula by up to 0.9 (hy) / 1.4 (cy); without bias it is farther from the
+    formula than the kernel.  The kernel agrees with the float64 formula to
+    the dtype's rounding (fp32 1e-7, fp16 1.9e-4, bf16 1.9e-3), so here the
+    reference is that float64 formula, computed from float64 copies of the
+    ``to_reference(..., upcast=True)`` inputs on CPU (the promotion to float64
+    must be explicit because this backend advertises no fp64).  Other backends
+    keep the native aten forward (their eager implementation matches it).
+    """
+    if flag_gems.vendor_name != "kunlunxin":
+        hy, cy, _ = torch.ops.aten._thnn_fused_lstm_cell(
+            input_gates, hidden_gates, cx, input_bias, hidden_bias
+        )
+        return hy, cy
+
+    def _f64(x):
+        return to_reference(x, True).cpu().to(torch.float64)
+
+    gates = _f64(input_gates) + _f64(hidden_gates)
+    if input_bias is not None:
+        gates = gates + _f64(input_bias)
+    if hidden_bias is not None:
+        gates = gates + _f64(hidden_bias)
+    hidden_size = cx.shape[1]
+    in_gate = torch.sigmoid(gates[:, :hidden_size])
+    forget_gate = torch.sigmoid(gates[:, hidden_size : 2 * hidden_size])
+    cell_gate = torch.tanh(gates[:, 2 * hidden_size : 3 * hidden_size])
+    out_gate = torch.sigmoid(gates[:, 3 * hidden_size :])
+    cy = forget_gate * _f64(cx) + in_gate * cell_gate
+    hy = out_gate * torch.tanh(cy)
+    return hy.to(cx.dtype), cy.to(cx.dtype)
+
+
+def ref_thnn_fused_lstm_cell_backward(grad_hy, grad_cy, cx, cy, workspace, has_bias):
+    """Reference for ``aten::_thnn_fused_lstm_cell_backward``.
+
+    Kunlunxin: the native fp32 kernel returns a different result for the same
+    logical values when the inputs are strided (non-contiguous), so there the
+    reference is taken on contiguous copies of the same values; the kernel
+    under test still receives the inputs as given.  Ascend: the native wrapper
+    returns an unused bias tensor even when ``has_bias`` is false, while the
+    ATen contract (and the kernel under test) returns None for those outputs;
+    normalize that case.  Other backends keep the native call on the inputs
+    unchanged.
+    """
+    args = (grad_hy, grad_cy, cx, cy, workspace, has_bias)
+    if flag_gems.vendor_name == "kunlunxin":
+        args = tuple(
+            value.contiguous() if isinstance(value, torch.Tensor) else value
+            for value in args
+        )
+    args = tuple(
+        to_reference(value) if isinstance(value, torch.Tensor) else value
+        for value in args
+    )
+    result = torch.ops.aten._thnn_fused_lstm_cell_backward(*args)
+    if flag_gems.vendor_name == "ascend" and not has_bias:
+        result = result[:3] + (None, None)
+    return result
 
 
 def to_cpu(res, ref):

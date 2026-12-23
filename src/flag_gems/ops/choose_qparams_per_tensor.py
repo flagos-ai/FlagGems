@@ -74,6 +74,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import torch_device_fn
+
 logger = logging.getLogger(__name__)
 
 # Exact double value of the reference minimum-scale constant float(6.1e-5).
@@ -334,7 +336,7 @@ def choose_qparams_per_tensor(self, reduce_range=False):
 
     # One synchronise makes the fp32 partials valid; the fold itself runs in
     # Python double precision on the host (no fp64 device support required).
-    torch.cuda.synchronize()
+    torch_device_fn.synchronize()
     host_partials = scratch.cpu().tolist()
     pmin = host_partials[:_MAX_PROGS][:n_prog]
     pmax = host_partials[_MAX_PROGS : 2 * _MAX_PROGS][:n_prog]

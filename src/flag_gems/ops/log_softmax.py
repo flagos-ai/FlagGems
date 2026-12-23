@@ -142,7 +142,9 @@ def log_softmax_backward_kernel(
     N,
     K,
     BLOCK_M: tl.constexpr,
-    BLOCK_N: tl.constexpr,
+    # The tuned config list for this backend carries BLOCK_M only; BLOCK_N is
+    # the tile walked over the class axis (fixed size, no tuning dimension).
+    BLOCK_N: tl.constexpr = 256,
 ):
     pid_m = ext.program_id(0)
     pid_k = ext.program_id(1)

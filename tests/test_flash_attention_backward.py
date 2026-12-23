@@ -187,9 +187,8 @@ def _flash_bwd_cpu_oracle(
 def _flash_bwd_lse_for_backend(lse, q_lengths, device, dim):
     """Place oracle LSE in the observed backend saved-state format."""
     if flag_gems.vendor_name == "iluvatar":
-        lse = -lse
-        if dim not in (32, 96, 160, 192, 256):
-            lse = lse * math.log2(math.e)
+        # CoreX saves -log2(sumexp) for every head dim on BI-V150.
+        lse = -lse * math.log2(math.e)
     if flag_gems.vendor_name not in ("mthreads", "iluvatar"):
         return _flash_bwd_to_device(lse, device)
     if lse.ndim == 3:  # MUSA dense inputs are BHSD; LSE remains [B, H, S].
@@ -459,9 +458,11 @@ def _math_state(case, q, k, v, bias):
         _offsets(case.q_lengths, q.device) if case.packed else None,
         _offsets(case.k_lengths, q.device) if case.packed else None,
         (
-            (-1.0 if case.dim in (32, 96, 160, 192, 256) else -math.log(2))
-            if case.op == _FLASH and flag_gems.vendor_name == "iluvatar"
-            else 1.0
+            (
+                -math.log(2)
+                if case.op == _FLASH and flag_gems.vendor_name == "iluvatar"
+                else 1.0
+            )
         ),
     )
 
@@ -542,11 +543,28 @@ def _reference(case, route, q, k, v, do, bias=None, state=None):
     return actual, expected
 
 
+def _bwd_atol(dtype):
+    if flag_gems.vendor_name == "iluvatar":
+        # CoreX kernels accumulate in fp32 and cast to fp16/bf16; near-zero
+        # gradient elements from cancellation can differ from the fp64 oracle
+        # by up to one output quantization step (measured <= 0.75 * eps).
+        return 8 * torch.finfo(dtype).eps
+    # enflame: fp16/bf16 tensor-core accumulation plus fp16/bf16 output rounding
+    # can exceed the default atol=1e-4 by 1-2 output ULPs.
+    if flag_gems.vendor_name == "enflame":
+        if dtype == torch.float16:
+            return 1e-3
+        if dtype == torch.bfloat16:
+            return 1e-2
+    return 1e-4
+
+
 def _assert_flash_gradients(got, expected, sources, dtype):
+    atol = _bwd_atol(dtype)
     for name, result, ref, src in zip(("dQ", "dK", "dV"), got, expected, sources):
         assert result.shape == src.shape and result.dtype == src.dtype, name
         assert result.device == src.device and torch.isfinite(result).all(), name
-        utils.gems_assert_close(result.cpu(), ref.cpu().to(dtype), dtype)
+        utils.gems_assert_close(result.cpu(), ref.cpu().to(dtype), dtype, atol=atol)
 
 
 def _case(op, p):
@@ -728,6 +746,12 @@ def _probe(case, forward_family=None):
     forward = state is not None
     if not forward and case.dropout:
         return _Route(False, False, why_f, lse_to_ln)
+    if not forward and vendor == "iluvatar" and case.op == _SDP_EFFICIENT:
+        # The native backward is bound to the native forward's saved-LSE
+        # convention; when the native forward state is rejected, do not feed
+        # a math state to the native backward (the probe cannot validate it
+        # for masks without dV).
+        return _Route(False, False, why_f or "native forward unavailable", lse_to_ln)
     if (
         mudnn3400
         and case.causal
@@ -1065,8 +1089,11 @@ def test_flash_attention_backward(
     if flag_gems.vendor_name in ("ascend", "metax"):
         _assert_flash_gradients(got, expected, (q, k, v), dtype)
         return
+    atol = _bwd_atol(dtype)
     for result, ref in zip(got, expected):
-        utils.gems_assert_close(result, utils.to_reference(ref), dtype, equal_nan=True)
+        utils.gems_assert_close(
+            result, utils.to_reference(ref), dtype, equal_nan=True, atol=atol
+        )
 
 
 @_plan_references(_FLASH)
@@ -1206,6 +1233,10 @@ def test_flash_attention_backward_native_dropout(
 ):
 
     case, route = attention_reference
+    if flag_gems.vendor_name == "iluvatar":
+        pytest.skip(
+            "Iluvatar corex flash backward does not implement the native dropout ABI"
+        )
     if not (route.forward and route.backward):
         pytest.skip(
             "native dropout pair unavailable; no verified CPU mask: " + route.reason
@@ -1413,9 +1444,10 @@ def test_scaled_dot_product_cudnn_attention_backward(
     (dQ, dK, dV), (ref_dQ, ref_dK, ref_dV) = _reference(
         case, route, Q, K, V, dOut, attn_bias
     )
-    utils.gems_assert_close(dQ, ref_dQ, dtype, equal_nan=True)
-    utils.gems_assert_close(dK, ref_dK, dtype, equal_nan=True)
-    utils.gems_assert_close(dV, ref_dV, dtype, equal_nan=True)
+    atol = _bwd_atol(dtype)
+    utils.gems_assert_close(dQ, ref_dQ, dtype, equal_nan=True, atol=atol)
+    utils.gems_assert_close(dK, ref_dK, dtype, equal_nan=True, atol=atol)
+    utils.gems_assert_close(dV, ref_dV, dtype, equal_nan=True, atol=atol)
 
 
 @pytest.mark.scaled_dot_product_cudnn_attention_backward
@@ -1654,8 +1686,9 @@ def test_scaled_dot_product_efficient_attention_backward(
     dQ, dK, dV, dBias_gems = result
     ref_dQ, ref_dK, ref_dV = expected[:3]
     ref_dBias = expected[3] if len(expected) == 4 else None
+    grad_atol = _bwd_atol(dtype)
     if need_dq:
-        utils.gems_assert_close(dQ, ref_dQ, dtype, equal_nan=True)
+        utils.gems_assert_close(dQ, ref_dQ, dtype, equal_nan=True, atol=grad_atol)
     else:
         assert torch.all(dQ == 0), (
             f"dQ should be zero when need_dq=False, "
@@ -1663,7 +1696,7 @@ def test_scaled_dot_product_efficient_attention_backward(
         )
 
     if need_dk:
-        utils.gems_assert_close(dK, ref_dK, dtype, equal_nan=True)
+        utils.gems_assert_close(dK, ref_dK, dtype, equal_nan=True, atol=grad_atol)
     else:
         assert torch.all(dK == 0), (
             f"dK should be zero when need_dk=False, "
@@ -1671,7 +1704,7 @@ def test_scaled_dot_product_efficient_attention_backward(
         )
 
     if need_dv:
-        utils.gems_assert_close(dV, ref_dV, dtype, equal_nan=True)
+        utils.gems_assert_close(dV, ref_dV, dtype, equal_nan=True, atol=grad_atol)
     else:
         assert torch.all(dV == 0), (
             f"dV should be zero when need_dv=False, "
@@ -1681,7 +1714,9 @@ def test_scaled_dot_product_efficient_attention_backward(
     if need_dbias and has_attn_bias:
         assert dBias_gems is not None, "dBias should not be None"
         assert ref_dBias is not None, "ref dBias should not be None"
-        utils.gems_assert_close(dBias_gems, ref_dBias, dtype, equal_nan=True)
+        utils.gems_assert_close(
+            dBias_gems, ref_dBias, dtype, equal_nan=True, atol=grad_atol
+        )
     else:
         assert dBias_gems is None, (
             f"dBias should be None when need_dbias=False or no bias, "

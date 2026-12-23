@@ -244,6 +244,11 @@ def _run_histogram(self, bins, weight, density, out):
     EDGE_CHUNK = min(1024, 2**20 // BLOCK_SIZE)
     if device.vendor_name == "ascend":
         BLOCK_SIZE, EDGE_CHUNK = 32, 64
+    elif device.vendor_name == "metax":
+        # MACA compiles the (points x 1024-edge) int64 comparison tensor very
+        # slowly and a 256-edge slab exceeds the 4 KB/thread private-memory
+        # budget; 128 edges compiles in seconds and launches.
+        EDGE_CHUNK = min(128, 2**20 // BLOCK_SIZE)
     grid = (triton.cdiv(M, BLOCK_SIZE),)
 
     if M > 0:
