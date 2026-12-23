@@ -489,7 +489,8 @@ def test_put_index_out_of_range(numel, bad_offset, negative, accumulate):
             with pytest.raises(IndexError, match="out of range"):
                 op(inp, index, source, accumulate=accumulate)
         return
-    code = textwrap.dedent(f"""
+    code = textwrap.dedent(
+        f"""
         import torch
         import flag_gems
 
@@ -504,7 +505,8 @@ def test_put_index_out_of_range(numel, bad_offset, negative, accumulate):
         out = flag_gems.put(inp, index, source, accumulate=accumulate)
         flag_gems.runtime.torch_device_fn.synchronize()
         print("NO_ERROR")
-        """)
+        """
+    )
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path))
     # The GCU driver dumps a ~500 MB device coredump when the SIP assert this test
     # deliberately trips fires; disable it so the crash subprocess doesn't litter
@@ -698,7 +700,7 @@ def test_put_does_not_mutate_self(dtype, accumulate):
                 torch.view_as_real(inp).cpu(), torch.view_as_real(snapshot).cpu()
             )
         else:
-            assert torch.equal(inp, snapshot)
+            utils.gems_assert_equal(inp, utils.to_reference(snapshot))
 
 
 @pytest.mark.put
@@ -903,3 +905,18 @@ def test_put_complex32_rejected():
         flag_gems.put(inp, index, source)
 
     assert str(ref_err.value) == str(res_err.value)
+
+
+@pytest.mark.put_out
+@pytest.mark.skipif(flag_gems.vendor_name != "kunlunxin", reason="Kunlunxin regression")
+def test_put_out_empty_input_preserves_buffer():
+    dev = flag_gems.device
+    inp = torch.empty(0, device=dev)
+    index = torch.tensor([0], device=dev, dtype=torch.int64)
+    source = torch.ones(1, device=dev)
+    out = torch.full((2, 3), 99.0, device=dev)
+    before = utils.to_reference(out.clone())
+    with pytest.raises(IndexError):
+        flag_gems.put_out(inp, index, source, False, out=out)
+    assert out.shape == before.shape
+    utils.gems_assert_equal(out, before)

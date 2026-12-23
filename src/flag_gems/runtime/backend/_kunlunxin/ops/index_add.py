@@ -19,6 +19,7 @@ import triton
 import triton.language as tl
 
 from flag_gems import runtime
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 
 logger = logging.getLogger(__name__)
@@ -347,7 +348,8 @@ def _max_segment_length(lengths):
     while lengths.numel() > 1:
         blocks = triton.cdiv(lengths.numel(), 256)
         reduced = torch.empty((blocks,), device=lengths.device, dtype=lengths.dtype)
-        _segment_max_kernel[(blocks,)](lengths, reduced, lengths.numel(), 256)
+        with torch_device_fn.device(lengths.device):
+            _segment_max_kernel[(blocks,)](lengths, reduced, lengths.numel(), 256)
         lengths = reduced
     return int(lengths.item())
 

@@ -27,6 +27,7 @@ from flag_gems.ops.put import (
     _type_name,
     _validate_put_args,
 )
+from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import libentry
 from flag_gems.utils.shape_utils import MemOverlap, has_internal_overlapping
 
@@ -279,14 +280,15 @@ def _klx_accumulate(meta, data, index, source, elems_per_slot):
     numel = meta.numel()
     wrapped = torch.empty_like(index)
     BLOCK_SIZE = 1024
-    put_wrap_index_kernel[(triton.cdiv(index.numel(), BLOCK_SIZE),)](
-        wrapped,
-        index,
-        numel,
-        index.numel(),
-        BLOCK_SIZE=BLOCK_SIZE,
-        num_warps=4,
-    )
+    with torch_device_fn.device(index.device):
+        put_wrap_index_kernel[(triton.cdiv(index.numel(), BLOCK_SIZE),)](
+            wrapped,
+            index,
+            numel,
+            index.numel(),
+            BLOCK_SIZE=BLOCK_SIZE,
+            num_warps=4,
+        )
     index = wrapped
 
     if elems_per_slot == 2:
@@ -341,20 +343,21 @@ def _launch_scatter(meta, data, index, source, accumulate, elems_per_slot):
         )
         rank = meta.ndim
 
-    put_scatter_kernel[grid](
-        data,
-        index,
-        source,
-        layout_t,
-        meta.numel(),
-        N,
-        RANK=rank,
-        IS_ACCUMULATE=accumulate,
-        IS_CONTIGUOUS=contiguous,
-        ELEMS_PER_SLOT=elems_per_slot,
-        BLOCK_SIZE=BLOCK_SIZE,
-        num_warps=num_warps,
-    )
+    with torch_device_fn.device(data.device):
+        put_scatter_kernel[grid](
+            data,
+            index,
+            source,
+            layout_t,
+            meta.numel(),
+            N,
+            RANK=rank,
+            IS_ACCUMULATE=accumulate,
+            IS_CONTIGUOUS=contiguous,
+            ELEMS_PER_SLOT=elems_per_slot,
+            BLOCK_SIZE=BLOCK_SIZE,
+            num_warps=num_warps,
+        )
 
 
 def _put_scatter(out, index, source, accumulate):
@@ -403,14 +406,15 @@ def _put_scatter(out, index, source, accumulate):
         _launch_scatter(staging, staging, index, source.to(torch.int32), accumulate, 1)
         narrowed = torch.empty_like(row_major)
         BLOCK_SIZE = 1024
-        put_narrow_cast_kernel[(triton.cdiv(narrowed.numel(), BLOCK_SIZE),)](
-            narrowed,
-            staging,
-            narrowed.numel(),
-            TO_BOOL=out.dtype == torch.bool,
-            BLOCK_SIZE=BLOCK_SIZE,
-            num_warps=4,
-        )
+        with torch_device_fn.device(out.device):
+            put_narrow_cast_kernel[(triton.cdiv(narrowed.numel(), BLOCK_SIZE),)](
+                narrowed,
+                staging,
+                narrowed.numel(),
+                TO_BOOL=out.dtype == torch.bool,
+                BLOCK_SIZE=BLOCK_SIZE,
+                num_warps=4,
+            )
         _flat_copy(out, narrowed)
     else:
         _launch_scatter(out, out, index, source, accumulate, elems_per_slot=1)
@@ -434,13 +438,16 @@ def _put_bounds_kernel(INDEX, INVALID, N, NUMEL, BLOCK: tl.constexpr):
 def _check_put_bounds(tensor, index):
     # KLX native put reports a synchronous IndexError. A device-side Triton
     # assert is a no-op on this compiler. Transfer only the validation flag.
-    if not tensor.numel() or not index.numel():
+    if not index.numel():
         return
+    if not tensor.numel():
+        raise IndexError("put: index out of range")
     flat = index.contiguous().reshape(-1)
     invalid = torch.zeros((), dtype=torch.int32, device=tensor.device)
-    _put_bounds_kernel[(triton.cdiv(flat.numel(), 1024),)](
-        flat, invalid, flat.numel(), tensor.numel(), BLOCK=1024
-    )
+    with torch_device_fn.device(tensor.device):
+        _put_bounds_kernel[(triton.cdiv(flat.numel(), 1024),)](
+            flat, invalid, flat.numel(), tensor.numel(), BLOCK=1024
+        )
     if invalid.item():
         raise IndexError("put: index out of range")
 
@@ -584,22 +591,23 @@ def put_backward(grad_output, index, source_shape, accumulate, needs_input_grad)
     # The XPU unroll-control pass rejects this kernel above a 64-element tile.
     block_size = 64
     grid = (triton.cdiv(work, block_size),)
-    put_backward_kernel[grid](
-        data,
-        index,
-        self_data,
-        source_data,
-        N,
-        K,
-        write_self and N > 0,
-        need_source and K > 0,
-        elems_per_slot,
-        tuple(grad.shape),
-        grad_strides,
-        grad_contiguous,
-        block_size,
-        num_warps=4,
-    )
+    with torch_device_fn.device(grad.device):
+        put_backward_kernel[grid](
+            data,
+            index,
+            self_data,
+            source_data,
+            N,
+            K,
+            write_self and N > 0,
+            need_source and K > 0,
+            elems_per_slot,
+            tuple(grad.shape),
+            grad_strides,
+            grad_contiguous,
+            block_size,
+            num_warps=4,
+        )
     return grad_self, grad_source
 
 
