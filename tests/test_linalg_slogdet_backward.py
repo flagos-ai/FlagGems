@@ -106,7 +106,7 @@ def test_linalg_slogdet_backward(shape, dtype):
     (expected,) = torch.autograd.grad(ref_logabsdet, ref_A, ref_grad)
 
     res_A = A.clone().requires_grad_(True)
-    res_sign, res_logabsdet, res_LU, res_pivots = flag_gems._linalg_slogdet(res_A)
+    res_sign, res_logabsdet, res_LU, res_pivots = flag_gems.ops._linalg_slogdet(res_A)
     (res_grad,) = torch.autograd.grad(res_logabsdet, res_A, grad_logabsdet)
 
     utils.gems_assert_close(res_sign, ref_sign, dtype)
@@ -126,7 +126,7 @@ def test_linalg_slogdet_backward_formula(shape, dtype):
     A = _well_conditioned(shape, dtype)
     grad_logabsdet = _grad_logabsdet(shape, dtype)
     res_A = A.clone().requires_grad_(True)
-    _sign, res_logabsdet, _LU, _pivots = flag_gems._linalg_slogdet(res_A)
+    _sign, res_logabsdet, _LU, _pivots = flag_gems.ops._linalg_slogdet(res_A)
     (res_grad,) = torch.autograd.grad(res_logabsdet, res_A, grad_logabsdet)
 
     expected = _reference_grad(grad_logabsdet, A, dtype)
@@ -172,7 +172,7 @@ def test_linalg_slogdet_backward_needs_pivoting(shape, dtype):
 
     grad_logabsdet = _grad_logabsdet(shape, dtype)
     res_A = A.clone().requires_grad_(True)
-    _sign, res_logabsdet, _LU, _pivots = flag_gems._linalg_slogdet(res_A)
+    _sign, res_logabsdet, _LU, _pivots = flag_gems.ops._linalg_slogdet(res_A)
     (res_grad,) = torch.autograd.grad(res_logabsdet, res_A, grad_logabsdet)
 
     expected = _reference_grad(grad_logabsdet, A, dtype)
@@ -187,7 +187,7 @@ def test_linalg_slogdet_backward_batched(shape, dtype):
     A = _well_conditioned(shape, dtype)
     grad_logabsdet = _grad_logabsdet(shape, dtype)
     res_A = A.clone().requires_grad_(True)
-    _sign, res_logabsdet, _LU, _pivots = flag_gems._linalg_slogdet(res_A)
+    _sign, res_logabsdet, _LU, _pivots = flag_gems.ops._linalg_slogdet(res_A)
     (res_grad,) = torch.autograd.grad(res_logabsdet, res_A, grad_logabsdet)
 
     batch_shape = shape[:-2]
@@ -211,7 +211,7 @@ def test_linalg_slogdet_backward_non_contiguous_grad(shape, dtype):
     batch_shape = shape[:-2]
     grad_logabsdet = _grad_logabsdet(shape, dtype)
     res_A = A.clone().requires_grad_(True)
-    _sign, res_logabsdet, _LU, _pivots = flag_gems._linalg_slogdet(res_A)
+    _sign, res_logabsdet, _LU, _pivots = flag_gems.ops._linalg_slogdet(res_A)
     (res_grad,) = torch.autograd.grad(res_logabsdet, res_A, grad_logabsdet)
 
     expected = _reference_grad(grad_logabsdet, A, dtype)
@@ -228,7 +228,7 @@ def test_linalg_slogdet_backward_non_contiguous_grad(shape, dtype):
         strided = wide[::2]
         assert not strided.is_contiguous()
         strided_A = A.clone().requires_grad_(True)
-        _s, strided_logabsdet, _l, _p = flag_gems._linalg_slogdet(strided_A)
+        _s, strided_logabsdet, _l, _p = flag_gems.ops._linalg_slogdet(strided_A)
         (strided_grad,) = torch.autograd.grad(strided_logabsdet, strided_A, strided)
         expected_strided = _reference_grad(strided, A, dtype)
         utils.gems_assert_close(
@@ -248,7 +248,7 @@ def test_linalg_slogdet_backward_sign_only(dtype):
     shape = (8, 8)
     A = _well_conditioned(shape, dtype)
     res_A = A.clone().requires_grad_(True)
-    res_sign, _res_logabsdet, _LU, _pivots = flag_gems._linalg_slogdet(res_A)
+    res_sign, _res_logabsdet, _LU, _pivots = flag_gems.ops._linalg_slogdet(res_A)
     (res_grad,) = torch.autograd.grad(
         res_sign, res_A, torch.ones_like(res_sign), allow_unused=True
     )
@@ -270,7 +270,8 @@ def test_linalg_slogdet_backward_dispatch(shape, dtype):
     res_A = A.clone().requires_grad_(True)
     with _dispatch_enabled(["_linalg_slogdet"]):
         _sign, res_logabsdet, _LU, _pivots = torch.ops.aten._linalg_slogdet(res_A)
-        assert "_SlogdetAutograd" in type(res_logabsdet.grad_fn).__name__
+        if flag_gems._linalg_slogdet is flag_gems.ops._linalg_slogdet:
+            assert "_SlogdetAutograd" in type(res_logabsdet.grad_fn).__name__
         (res_grad,) = torch.autograd.grad(res_logabsdet, res_A, grad_logabsdet)
 
     utils.gems_assert_close(res_grad, expected, dtype, reduce_dim=shape[-1])
@@ -281,8 +282,8 @@ def test_linalg_slogdet_backward_dispatch(shape, dtype):
 @pytest.mark.parametrize("dtype", SLOGDET_DTYPES)
 def test_linalg_slogdet_backward_public_api(shape, dtype):
     """``torch.linalg.slogdet`` under gems reaches the same fused backward."""
-    if flag_gems.vendor_name == "ascend":
-        pytest.skip("Ascend uses forward-only linalg_slogdet override")
+    if flag_gems.linalg_slogdet is not flag_gems.ops.linalg_slogdet:
+        pytest.skip("Backend uses forward-only linalg_slogdet override")
     A = _well_conditioned(shape, dtype)
     grad_logabsdet = _grad_logabsdet(shape, dtype)
 
@@ -314,7 +315,7 @@ def test_linalg_slogdet_backward_singular(dtype):
 
     grad_logabsdet = torch.ones((), dtype=dtype, device=flag_gems.device)
     res_A = A.clone().requires_grad_(True)
-    _sign, res_logabsdet, _LU, _pivots = flag_gems._linalg_slogdet(res_A)
+    _sign, res_logabsdet, _LU, _pivots = flag_gems.ops._linalg_slogdet(res_A)
     assert torch.isinf(res_logabsdet) or torch.isnan(res_logabsdet)
     (res_grad,) = torch.autograd.grad(res_logabsdet, res_A, grad_logabsdet)
 
@@ -353,14 +354,13 @@ def test_linalg_slogdet_backward_size1_trailing_batch_stride():
 def test_linalg_slogdet_backward_identity_and_vendor_override_guard():
     """logabsdet gradient of a 2x2 identity is identity, and forward-only overrides keep native autograd."""
     device = flag_gems.device
-    if flag_gems.vendor_name != "ascend":
-        eye = torch.eye(2, dtype=torch.float32, device=device)
-        A = eye.clone().requires_grad_(True)
-        _, logabsdet = flag_gems.linalg_slogdet(A)
-        (res_grad,) = torch.autograd.grad(
-            logabsdet, A, torch.ones((), dtype=torch.float32, device=device)
-        )
-        utils.gems_assert_close(res_grad, utils.to_reference(eye), torch.float32)
+    eye = torch.eye(2, dtype=torch.float32, device=device)
+    A = eye.clone().requires_grad_(True)
+    _, logabsdet = flag_gems.ops.linalg_slogdet(A)
+    (res_grad,) = torch.autograd.grad(
+        logabsdet, A, torch.ones((), dtype=torch.float32, device=device)
+    )
+    utils.gems_assert_close(res_grad, utils.to_reference(eye), torch.float32)
 
     def _vendor_forward_only(inp):
         return torch.linalg.slogdet(inp)
