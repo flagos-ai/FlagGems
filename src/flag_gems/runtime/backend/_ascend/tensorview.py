@@ -123,7 +123,14 @@ def _probe_tensorview():
 
     missing = []
     for name, required in _REQUIRED_TLE.items():
-        entry = getattr(module, name, None)
+        try:
+            entry = getattr(module, name, None)
+        except Exception:  # noqa: BLE001
+            # flagtree's tle.__getattr__ forwards missing primitives to
+            # triton.backends.__getattr__, which raises RuntimeError rather
+            # than AttributeError, bypassing getattr's default.
+            missing.append(name)
+            continue
         if entry is None:
             missing.append(name)
             continue

@@ -33,6 +33,8 @@ def _chunk_cat_kernel_1d(
     input_size,
     chunk_size,
     total_output_elements,
+    CONTIGUOUS: tl.constexpr,
+    FULL: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     """Kernel for 1D input tensor."""
@@ -42,11 +44,22 @@ def _chunk_cat_kernel_1d(
     mask = block_start + offsets < total_output_elements
 
     out_idx = block_start + offsets
-    chunk_idx = out_idx // chunk_size
-    within_chunk = out_idx % chunk_size
-    orig_idx = chunk_idx * chunk_size + within_chunk
-    data = tl.load(input_ptr + orig_idx, mask=mask & (orig_idx < input_size), other=0.0)
-    tl.store(output_ptr + out_idx, data, mask=mask)
+    if CONTIGUOUS:
+        if FULL:
+            data = tl.load(input_ptr + out_idx)
+        else:
+            data = tl.load(input_ptr + out_idx, mask=mask, other=0.0)
+    else:
+        chunk_idx = out_idx // chunk_size
+        within_chunk = out_idx % chunk_size
+        orig_idx = chunk_idx * chunk_size + within_chunk
+        data = tl.load(
+            input_ptr + orig_idx, mask=mask & (orig_idx < input_size), other=0.0
+        )
+    if FULL:
+        tl.store(output_ptr + out_idx, data)
+    else:
+        tl.store(output_ptr + out_idx, data, mask=mask)
 
 
 @libentry()
@@ -58,6 +71,8 @@ def _chunk_cat_kernel_2d_dim0(
     input_size_1,
     chunk_size,
     total_output_elements,
+    CONTIGUOUS: tl.constexpr,
+    FULL: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     """Kernel for 2D input tensor with dim=0."""
@@ -67,20 +82,29 @@ def _chunk_cat_kernel_2d_dim0(
     mask = block_start + offsets < total_output_elements
 
     out_idx = block_start + offsets
-    remaining = input_size_1
+    if CONTIGUOUS:
+        if FULL:
+            data = tl.load(input_ptr + out_idx)
+        else:
+            data = tl.load(input_ptr + out_idx, mask=mask, other=0.0)
+    else:
+        remaining = input_size_1
 
-    chunk_idx = out_idx // (chunk_size * remaining)
-    remainder = out_idx % (chunk_size * remaining)
+        chunk_idx = out_idx // (chunk_size * remaining)
+        remainder = out_idx % (chunk_size * remaining)
 
-    row_offset = remainder // remaining
-    col = remainder % remaining
+        row_offset = remainder // remaining
+        col = remainder % remaining
 
-    orig_row = chunk_idx * chunk_size + row_offset
-    orig_idx = orig_row * remaining + col
-    valid = mask & (orig_row < input_size_0)
+        orig_row = chunk_idx * chunk_size + row_offset
+        orig_idx = orig_row * remaining + col
+        valid = mask & (orig_row < input_size_0)
 
-    data = tl.load(input_ptr + orig_idx, mask=valid, other=0.0)
-    tl.store(output_ptr + out_idx, data, mask=mask)
+        data = tl.load(input_ptr + orig_idx, mask=valid, other=0.0)
+    if FULL:
+        tl.store(output_ptr + out_idx, data)
+    else:
+        tl.store(output_ptr + out_idx, data, mask=mask)
 
 
 @libentry()
@@ -93,6 +117,8 @@ def _chunk_cat_kernel_2d_dim1(
     num_chunks,
     chunk_size,
     total_output_elements,
+    CONTIGUOUS: tl.constexpr,
+    FULL: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     """Kernel for 2D input tensor with dim=1."""
@@ -102,18 +128,26 @@ def _chunk_cat_kernel_2d_dim1(
     mask = block_start + offsets < total_output_elements
 
     out_idx = block_start + offsets
+    if CONTIGUOUS:
+        if FULL:
+            data = tl.load(input_ptr + out_idx)
+        else:
+            data = tl.load(input_ptr + out_idx, mask=mask, other=0.0)
+    else:
+        row = out_idx // (num_chunks * chunk_size)
+        remainder = out_idx % (num_chunks * chunk_size)
+        chunk_idx = remainder // chunk_size
+        within_chunk = remainder % chunk_size
 
-    row = out_idx // (num_chunks * chunk_size)
-    remainder = out_idx % (num_chunks * chunk_size)
-    chunk_idx = remainder // chunk_size
-    within_chunk = remainder % chunk_size
+        orig_col = chunk_idx * chunk_size + within_chunk
+        orig_idx = row * input_size_1 + orig_col
+        valid = mask & (orig_col < input_size_1)
 
-    orig_col = chunk_idx * chunk_size + within_chunk
-    orig_idx = row * input_size_1 + orig_col
-    valid = mask & (orig_col < input_size_1)
-
-    data = tl.load(input_ptr + orig_idx, mask=valid, other=0.0)
-    tl.store(output_ptr + out_idx, data, mask=mask)
+        data = tl.load(input_ptr + orig_idx, mask=valid, other=0.0)
+    if FULL:
+        tl.store(output_ptr + out_idx, data)
+    else:
+        tl.store(output_ptr + out_idx, data, mask=mask)
 
 
 @libentry()
@@ -171,9 +205,8 @@ def _chunk_cat_triton_1d(
     output_shape = [num_chunks, chunk_size]
     output = torch.empty(output_shape, dtype=tensor.dtype, device=tensor.device)
 
-    # Block size for 1D kernel: 1024 elements per thread block for good GPU occupancy
-    BLOCK = 1024
     total_output = num_chunks * chunk_size
+    BLOCK = min(max(triton.next_power_of_2(total_output), 16), 1024)
     grid = (triton.cdiv(total_output, BLOCK),)
 
     _chunk_cat_kernel_1d[grid](
@@ -182,7 +215,10 @@ def _chunk_cat_triton_1d(
         input_size,
         chunk_size,
         total_output,
+        CONTIGUOUS=input_size == num_chunks * chunk_size,
+        FULL=total_output % BLOCK == 0,
         BLOCK_SIZE=BLOCK,
+        num_warps=1,
     )
 
     return output
@@ -207,11 +243,10 @@ def _chunk_cat_triton_2d(
 
     output = torch.empty(output_shape, dtype=tensor.dtype, device=tensor.device)
 
-    # Block size for 2D kernel: 1024 elements per thread block for good GPU occupancy
-    BLOCK = 1024
     total_output = 1
     for s in output_shape:
         total_output *= s
+    BLOCK = min(max(triton.next_power_of_2(total_output), 16), 1024)
     grid = (triton.cdiv(total_output, BLOCK),)
 
     if dim == 0:
@@ -222,7 +257,10 @@ def _chunk_cat_triton_2d(
             input_size_1,
             chunk_size,
             total_output,
+            CONTIGUOUS=input_size_0 == num_chunks * chunk_size,
+            FULL=total_output % BLOCK == 0,
             BLOCK_SIZE=BLOCK,
+            num_warps=1,
         )
     else:
         _chunk_cat_kernel_2d_dim1[grid](
@@ -233,7 +271,10 @@ def _chunk_cat_triton_2d(
             num_chunks,
             chunk_size,
             total_output,
+            CONTIGUOUS=input_size_1 == num_chunks * chunk_size,
+            FULL=total_output % BLOCK == 0,
             BLOCK_SIZE=BLOCK,
+            num_warps=1,
         )
 
     return output
@@ -294,6 +335,17 @@ def _chunk_cat_triton(tensor: torch.Tensor, dim: int, num_chunks: int) -> torch.
             + list(tensor.shape[dim + 1 :])
         )
         return torch.empty(output_shape, dtype=tensor.dtype, device=tensor.device)
+
+    if tensor.is_contiguous() and tensor.shape[dim] % num_chunks == 0:
+        chunk_size = tensor.shape[dim] // num_chunks
+        stride_after = 1
+        for i in range(dim + 1, tensor.ndim):
+            stride_after *= tensor.shape[i]
+        output_shape = list(tensor.shape[:dim]) + [
+            num_chunks,
+            chunk_size * stride_after,
+        ]
+        return tensor.view(output_shape)
 
     # The kernels below index the source with contiguous strides.
     if not tensor.is_contiguous():
@@ -396,5 +448,5 @@ def _chunk_cat_impl(
 
 def chunk_cat(tensors: List[torch.Tensor], dim: int, num_chunks: int) -> torch.Tensor:
     """_chunk_cat operator."""
-    logger.debug("GEMS_ENFLAME _CHUNK_CAT")
+    logger.debug("GEMS_ENFLAME_GCU400 _CHUNK_CAT")
     return _chunk_cat_impl(tensors, dim, num_chunks)

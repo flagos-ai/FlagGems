@@ -20,6 +20,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.runtime import device
+
 logger = logging.getLogger(__name__)
 
 # aten::conv_tbc as an implicit GEMM over flattened output rows M = Tout*B and
@@ -246,6 +248,11 @@ def _conv_tbc(input, weight, bias, pad, out):
 
     block_k = min(_MAX_BK, max(16, triton.next_power_of_2(max(Cin, 1))))
     block_n = min(128, max(16, triton.next_power_of_2(Cout)))
+    if device.vendor_name == "metax" and input.dtype == torch.float32:
+        # fp32 tiles use twice the bytes of fp16: BLOCK_M=64/BLOCK_N=128 with
+        # BLOCK_K=128 needs 96 KiB of shared memory even at one stage (limit
+        # 64 KiB). BLOCK_K=64 needs 48 KiB and launches.
+        block_k = min(block_k, 64)
     block_m = 128 if M <= 128 else 64
     num_warps = 8 if block_m == 128 else 4
 
@@ -279,7 +286,12 @@ def _conv_tbc(input, weight, bias, pad, out):
             Cin % block_k != 0,
             Cout % block_n != 0,
             num_warps=num_warps,
-            num_stages=3 if num_warps == 4 else 2,
+            # MACA's 64 KiB shared-memory budget: with BLOCK_K=128 this tile
+            # needs 96 KiB at two stages (and more at three). One stage
+            # needs 48 KiB and launches.
+            num_stages=(
+                1 if device.vendor_name == "metax" else (3 if num_warps == 4 else 2)
+            ),
         )
 
     n_boundary = lo + nb_m - hi
@@ -304,7 +316,8 @@ def _conv_tbc(input, weight, bias, pad, out):
             Cin % block_k != 0,
             Cout % block_n != 0,
             num_warps=num_warps,
-            num_stages=2,
+            # Same 64 KiB budget as the interior kernel.
+            num_stages=1 if device.vendor_name == "metax" else 2,
         )
     return out
 

@@ -38,7 +38,10 @@ def arccosh_kernel(x_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     # Domain: [1, inf); returns NaN for x < 1 (x == 1 returns 0), matching PyTorch.
     x_f32 = x.to(tl.float32)
     result = tl.log(x_f32 + tl.sqrt(x_f32 * x_f32 - 1.0))
-    tl.store(out_ptr + offsets, result.to(x.dtype), mask=mask)
+    # Cast to the *output* dtype: integer inputs are promoted to float32
+    # (matching ATen's INT_TO_FLOAT promotion), so casting back to x.dtype
+    # would truncate the result to an integer before it reaches the buffer.
+    tl.store(out_ptr + offsets, result.to(out_ptr.dtype.element_ty), mask=mask)
 
 
 def _out_dtype(input):

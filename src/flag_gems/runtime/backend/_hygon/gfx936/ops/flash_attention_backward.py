@@ -2164,7 +2164,7 @@ def flash_attention_backward(
     window_size_left=None,
     window_size_right=None,
 ):
-    logger.debug("GEMS FLASH_ATTENTION_BACKWARD")
+    logger.debug("GEMS_HYGON_GFX936 FLASH_ATTENTION_BACKWARD")
     if not 0.0 <= dropout_p < 1.0:
         raise ValueError("dropout_p must be in [0, 1)")
     if dropout_p and (query.ndim != 4 or (scale is not None and scale <= 0)):

@@ -72,14 +72,14 @@ def _launch_fast(x, out):
 
 
 def erf(x):
-    logger.debug("GEMS_ENFLAME ERF")
+    logger.debug("GEMS_ENFLAME_GCU400 ERF")
     if x.dtype in _FAST_DTYPES and x.is_contiguous() and x.numel() <= _INT32_SAFE_NUMEL:
         return _launch_fast(x, torch.empty_like(x))
     return erf_func(x)
 
 
 def erf_(A):
-    logger.debug("GEMS_ENFLAME ERF_")
+    logger.debug("GEMS_ENFLAME_GCU400 ERF_")
     if A.dtype in _FAST_DTYPES and A.is_contiguous() and A.numel() <= _INT32_SAFE_NUMEL:
         return _launch_fast(A, A)
     return erf_func(A, out0=A)

@@ -113,7 +113,7 @@ def histc(inp, bins=100, min=0, max=0):
     Returns:
         Tensor: Histogram represented as a tensor of shape (bins,)
     """
-    logger.debug("GEMS HISTC")
+    logger.debug("GEMS_ASCEND HISTC")
 
     # Ensure input is contiguous
     inp = inp.contiguous()

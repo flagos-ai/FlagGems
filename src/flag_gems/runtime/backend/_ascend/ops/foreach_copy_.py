@@ -33,11 +33,15 @@ Launch strategies:
     pipelined per-pair launches hide their host cost behind device work.
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 from triton import knobs as _knobs
 from triton.runtime import driver as _driver
+
+logger = logging.getLogger(__name__)
 
 _MAXDIM = 8
 _MAXSLOTS = 8
@@ -545,6 +549,7 @@ def _copy_pair(dst, src):
 
 
 def foreach_copy_(self, src, non_blocking=False):
+    logger.debug("GEMS_ASCEND FOREACH_COPY_")
     if len(self) != len(src):
         raise RuntimeError(
             "Tensor lists must have the same number of tensors, got {} and {}".format(

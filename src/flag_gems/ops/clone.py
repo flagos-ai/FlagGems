@@ -28,12 +28,18 @@ logger = logging.getLogger(__name__)
 
 @triton.jit
 def _clone_kernel(src_ptr, dst_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+    # grid.x is capped by several backends (65535 on Enflame GCU), so a
+    # program walks a contiguous chunk of the tensor instead of one tile.
     pid = tl.program_id(axis=0)
-    block_start = pid * BLOCK_SIZE
-    offsets = block_start + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
-    vals = tl.load(src_ptr + offsets, mask=mask)
-    tl.store(dst_ptr + offsets, vals, mask=mask)
+    num_prog = tl.num_programs(axis=0)
+    chunk = (n_elements + num_prog - 1) // num_prog
+    start = pid * chunk
+    end = tl.minimum(start + chunk, n_elements)
+    for block_start in tl.range(start, end, BLOCK_SIZE):
+        offsets = block_start + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < n_elements
+        vals = tl.load(src_ptr + offsets, mask=mask)
+        tl.store(dst_ptr + offsets, vals, mask=mask)
 
 
 class _CloneFunction(torch.autograd.Function):
@@ -71,11 +77,17 @@ def _allocate_preserve_format(inp: torch.Tensor) -> torch.Tensor:
     return torch.empty_like(inp, memory_format=torch.preserve_format)
 
 
+# grid.x is capped by several backends (65535 on Enflame GCU).
+_MAX_GRID_X = 65535
+
+
 def _launch_copy(src: torch.Tensor, dst: torch.Tensor):
     n_elements = src.numel()
-    grid = lambda meta: (triton.cdiv(n_elements, meta["BLOCK_SIZE"]),)
+    block = 1024
+    n_tiles = triton.cdiv(n_elements, block)
+    grid = (min(n_tiles, _MAX_GRID_X),)
     with torch_device_fn.device(src.device):
-        _clone_kernel[grid](src, dst, n_elements, BLOCK_SIZE=1024)
+        _clone_kernel[grid](src, dst, n_elements, BLOCK_SIZE=block)
 
 
 def _is_fake_or_meta(inp: torch.Tensor) -> bool:

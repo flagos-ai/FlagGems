@@ -440,8 +440,8 @@ def test_mul_complex_complex(shape, complex_dtype):
     if flag_gems.vendor_name == "mthreads" and complex_dtype == torch.complex32:
         pytest.skip("mthreads does not support complex32 dtype")
     # inp1: complex tensor
-    inp1 = torch.randn(shape, dtype=complex_dtype, device=flag_gems.device)
-    inp2 = torch.randn(shape, dtype=complex_dtype, device=flag_gems.device)
+    inp1 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
+    inp2 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
 
     ref_inp1 = utils.to_reference(inp1, True)
     ref_inp2 = utils.to_reference(inp2, True)
@@ -474,7 +474,7 @@ def test_mul_complex_float_tensor(shape, complex_dtype):
     if flag_gems.vendor_name == "mthreads" and complex_dtype == torch.complex32:
         pytest.skip("mthreads does not support complex32 dtype")
     # inp1: complex tensor
-    inp1 = torch.randn(shape, dtype=complex_dtype, device=flag_gems.device)
+    inp1 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
 
     if complex_dtype == torch.complex64:
         float_dtype = torch.float32
@@ -517,7 +517,7 @@ def test_mul_complex_int_tensor(shape, complex_dtype):
     if flag_gems.vendor_name == "mthreads" and complex_dtype == torch.complex32:
         pytest.skip("mthreads does not support complex32 dtype")
     # inp1: complex tensor
-    inp1 = torch.randn(shape, dtype=complex_dtype, device=flag_gems.device)
+    inp1 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
     inp2 = torch.randint(10, 20, shape, device=flag_gems.device)
 
     # mthreads torch.mul unsupport complex x int.
@@ -552,7 +552,7 @@ def test_mul_complex_int_scalar(shape, complex_dtype):
     if flag_gems.vendor_name == "mthreads" and complex_dtype == torch.complex32:
         pytest.skip("mthreads does not support complex32 dtype")
     # inp1: complex tensor
-    inp1 = torch.randn(shape, dtype=complex_dtype, device=flag_gems.device)
+    inp1 = utils.randn(shape, dtype=complex_dtype, device=flag_gems.device)
     inp2 = 3
 
     ref_inp1 = utils.to_reference(inp1, True)
@@ -1111,8 +1111,8 @@ def test_mul_backward_complex(input_shape, other_shape):
             "returns a wrong gradient for every element and the autograd call "
             "aborts the process"
         )
-    input = torch.randn(input_shape, dtype=torch.complex64, device=flag_gems.device)
-    other = torch.randn(other_shape, dtype=torch.complex64, device=flag_gems.device)
+    input = utils.randn(input_shape, dtype=torch.complex64, device=flag_gems.device)
+    other = utils.randn(other_shape, dtype=torch.complex64, device=flag_gems.device)
     _, _, _, res_grads, ref_grads = _run_mul_backward_case(input, other)
     for result, reference in zip(res_grads, ref_grads):
         utils.gems_assert_close(result, reference, torch.complex64, reduce_dim=2)

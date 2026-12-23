@@ -1953,7 +1953,7 @@ def scatter_reduce(
     Returns:
         Output tensor with same shape and dtype as inp.
     """
-    logger.debug("GEMS SCATTER_REDUCE_TWO")
+    logger.debug("GEMS SCATTER_REDUCE")
 
     assert reduce in (
         "sum",
@@ -2330,7 +2330,7 @@ def scatter_reduce(
 
 def scatter_reduce_(inp, dim, index, src, reduce, *, include_self=True):
     """In-place variant of scatter_reduce. Modifies inp in-place."""
-    logger.debug("GEMS SCATTER_REDUCE_TWO_")
+    logger.debug("GEMS SCATTER_REDUCE_")
 
     rowwise_strategy = _select_rowwise_strategy(
         inp,

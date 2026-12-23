@@ -35,12 +35,18 @@ from .acos_ import acos_
 from .acosh import acosh
 from .acosh_ import acosh_
 from .adaptive_avg_pool2d import adaptive_avg_pool2d
-from .adaptive_avg_pool3d_out import adaptive_avg_pool3d_out
+from .adaptive_avg_pool3d_out import (
+    _adaptive_avg_pool3d,
+    adaptive_avg_pool3d,
+    adaptive_avg_pool3d_out,
+)
 from .adaptive_max_pool3d import adaptive_max_pool3d
+from .add import add
 from .add_relu_ import add_relu_
 from .addbmm import addbmm
 from .addcdiv_ import addcdiv_
 from .addmm import addmm, addmm_dtype, addmm_dtype_out, addmm_out
+from .addr import addr
 from .affine_grid_generator import affine_grid_generator
 from .all import all, all_dim, all_dims
 from .alpha_dropout import alpha_dropout
@@ -48,6 +54,7 @@ from .alpha_dropout_ import alpha_dropout_
 from .amax import amax
 from .amin import amin
 from .amin_ import amin_
+from .aminmax import _aminmax, _aminmax_out, aminmax
 from .angle import angle
 from .any import any, any_dim, any_dims
 from .arange import arange, arange_start
@@ -66,7 +73,8 @@ from .as_strided_scatter import as_strided_scatter
 from .asin import asin
 from .asin_ import asin_
 from .atan2_ import atan2_
-from .attention import (
+from .atanh_ import atanh_
+from .attention import (  # noqa: F401
     ScaleDotProductAttention,
     _flash_attention_forward,
     flash_attention_forward,
@@ -80,8 +88,11 @@ from .avg_pool3d_backward import avg_pool3d_backward
 from .baddbmm import baddbmm
 from .batch_norm_backward_elemt import batch_norm_backward_elemt
 from .beam_search_score_ import beam_search_score_
+from .bernoulli import bernoulli, bernoulli_
 from .bilinear import bilinear
 from .binary_cross_entropy_with_logits import binary_cross_entropy_with_logits
+from .bitwise_and_tensor import bitwise_and_tensor
+from .bitwise_and_tensor_ import bitwise_and_tensor_
 from .bitwise_or_scalar import bitwise_or_scalar
 from .bitwise_or_scalar_ import bitwise_or_scalar_
 from .bitwise_or_tensor import bitwise_or_tensor
@@ -95,24 +106,27 @@ from .bitwise_xor import (
 from .bitwise_xor_tensor_ import bitwise_xor_tensor_
 from .block_diag import block_diag
 from .bmm import bmm
-from .bmm_w8a8_int8 import bmm_w8a8_int8
+from .bmm_w8a8_int8 import bmm_w8a8_int8  # noqa: F401
 from .bmm_w8a8_int8 import bmm_w8a8_int8 as bmm_w8a8
 from .cast_Short import cast_Short  # noqa: F401
 from .cat import cat, cat_out
 from .ceil_out import ceil_out
 from .cholesky_solve import cholesky_solve, cholesky_solve_out
+from .choose_qparams_optimized import choose_qparams_optimized
 from .chunk_cat import chunk_cat
 from .clamp_max import clamp_max
 from .clamp_max_ import clamp_max_
 from .clamp_tensor import clamp_tensor
 from .clamp_tensor_ import clamp_tensor_
 from .clip_ import clip_
+from .clone import clone
 from .col2im import col2im
 from .column_stack_out import column_stack_out
 from .concat import concat
 from .concatenate import concatenate
 from .conv2d import conv2d
 from .conv_tbc import conv_tbc, conv_tbc_out
+from .convolution import convolution
 from .convolution_backward import convolution_backward, convolution_backward_out
 from .copy import copy, copy_
 from .corrcoef import corrcoef
@@ -133,6 +147,7 @@ from .deg2rad_out import deg2rad_out
 from .diag import diag
 from .diag_embed import diag_embed
 from .diagonal import diagonal_backward
+from .diagonal_copy import diagonal_copy
 from .diagonal_scatter import diagonal_scatter
 from .diff import diff
 from .dist import dist
@@ -156,6 +171,9 @@ from .expm1_ import expm1_
 from .expm1_out import expm1_out
 from .exponential import exponential
 from .exponential_ import exponential_
+from .fake_quantize_per_channel_affine_cachemask_out import (
+    fake_quantize_per_channel_affine_cachemask_out,
+)
 from .fake_quantize_per_tensor_affine_cachemask_out import (
     fake_quantize_per_tensor_affine_cachemask,
     fake_quantize_per_tensor_affine_cachemask_out,
@@ -167,9 +185,10 @@ from .fill_diagonal_ import fill_diagonal_
 from .fill_scalar_out import fill_scalar_out
 from .fill_tensor_out import fill_tensor_out
 from .fix import fix
-from .flash_api import mha_fwd, mha_varlan_fwd, mha_varlan_fwd_opt
+from .flash_api import mha_fwd, mha_varlan_fwd, mha_varlan_fwd_opt  # noqa: F401
 from .flash_attention_backward import flash_attention_backward
 from .flip import flip
+from .float_power_ import float_power_tensor_scalar_, float_power_tensor_tensor_
 from .float_power_scalar_tensor_out import float_power_scalar_tensor_out
 from .floor import floor
 from .floor_out import floor_out
@@ -235,8 +254,8 @@ from .foreach_pow_scalar import (
 from .foreach_pow_scalar_ import foreach_pow_scalar_
 from .foreach_pow_scalar_list_ import foreach_pow_scalar_list_
 from .foreach_reciprocal_ import foreach_reciprocal_
-from .foreach_round import foreach_round
-from .foreach_round_ import foreach_round_
+from .foreach_round import _foreach_round, foreach_round  # noqa: F401
+from .foreach_round_ import _foreach_round_, foreach_round_  # noqa: F401
 from .foreach_rsqrt import foreach_rsqrt
 from .foreach_rsqrt_ import foreach_rsqrt_
 from .foreach_sigmoid_ import foreach_sigmoid_
@@ -246,7 +265,12 @@ from .foreach_sin_ import foreach_sin_
 from .foreach_sinh import foreach_sinh
 from .foreach_sinh_ import foreach_sinh_
 from .foreach_sqrt_ import foreach_sqrt_
-from .foreach_sub_list import foreach_sub_list, foreach_sub_list_
+from .foreach_sub_list import (  # noqa: F401
+    _foreach_sub__List,
+    _foreach_sub_List,
+    foreach_sub_list,
+    foreach_sub_list_,
+)
 from .foreach_sub_scalar import foreach_sub_scalar
 from .foreach_sub_scalar_ import foreach_sub_scalar_
 from .foreach_sub_scalar_list import foreach_sub_scalar_list
@@ -270,6 +294,7 @@ from .greater_equal import greater_equal
 from .greater_equal_ import greater_equal_
 from .greater_out import greater_out
 from .greater_scalar import greater_scalar
+from .greater_scalar_out import greater_scalar_out
 from .grid_sampler_2d import grid_sampler_2d
 from .grouped_gemm_w8a8 import grouped_gemm_w8a8
 from .grouped_matmul import grouped_matmul
@@ -278,7 +303,7 @@ from .gru import gru, gru_data
 from .gt_scalar import gt_scalar
 from .gt_scalar_ import gt_scalar_
 from .gt_tensor_ import gt_tensor_
-from .hadamard_transform import hadamard_transform
+from .hadamard_transform import hadamard_transform  # noqa: F401
 from .hamming_window import (
     hamming_window,
     hamming_window_periodic,
@@ -295,7 +320,7 @@ from .hinge_embedding_loss import hinge_embedding_loss
 from .histc import histc
 from .hstack import hstack
 from .igammac import igammac, igammac_out
-from .im2col import im2col
+from .im2col import im2col, im2col_backward
 from .index import index
 from .index_add import index_add, index_add_
 from .index_copy_ import index_copy, index_copy_
@@ -304,6 +329,9 @@ from .index_put import index_put, index_put_
 from .index_reduce import index_reduce, index_reduce_, index_reduce_out
 from .index_select import index_select
 from .index_select_backward import index_select_backward
+from .infinitely_differentiable_gelu_backward import (
+    infinitely_differentiable_gelu_backward,
+)
 from .inner import inner
 from .int_mm import int_mm, int_mm_out
 from .inverse import inverse
@@ -323,15 +351,21 @@ from .lerp_tensor import lerp_tensor
 from .less_ import less_
 from .less_equal import less_equal
 from .less_equal_ import less_equal_
+from .less_equal_scalar import less_equal_scalar
 from .less_equal_scalar_ import less_equal_scalar_
 from .less_scalar_ import less_scalar_
+from .lgamma_ import lgamma, lgamma_, lgamma_backward
 from .linalg_cholesky import linalg_cholesky
 from .linalg_cross import linalg_cross, linalg_cross_out
 from .linalg_det import linalg_det, linalg_det_out
 from .linalg_lstsq import linalg_lstsq
 from .linalg_lu import linalg_lu, linalg_lu_out
 from .linalg_lu_factor import linalg_lu_factor, linalg_lu_factor_out
-from .linalg_lu_factor_ex import linalg_lu_factor_ex, linalg_lu_factor_ex_out
+from .linalg_lu_factor_ex import (
+    linalg_lu_factor_ex,
+    linalg_lu_factor_ex_backward,
+    linalg_lu_factor_ex_out,
+)
 from .linalg_matrix_exp import linalg_matrix_exp, linalg_matrix_exp_out
 from .linalg_matrix_norm import linalg_matrix_norm, linalg_matrix_norm_out
 from .linalg_matrix_power import linalg_matrix_power, linalg_matrix_power_out
@@ -359,12 +393,14 @@ from .log2_ import log2_
 from .log10_out import log10_out
 from .log_ import log_
 from .log_normal import log_normal
+from .log_normal_ import log_normal_
 from .log_sigmoid_backward import log_sigmoid_backward, log_sigmoid_backward_out
 from .log_softmax import log_softmax, log_softmax_backward, log_softmax_out
 from .log_softmax_backward_data import log_softmax_backward_data
 from .logaddexp2 import logaddexp2
 from .logaddexp2_out import logaddexp2_out
 from .logaddexp_out import logaddexp_out
+from .logdet import logdet
 from .logical_not import logical_not, logical_not_
 from .logical_xor_ import logical_xor_
 from .logit_ import logit_
@@ -375,9 +411,9 @@ from .masked_fill import masked_fill, masked_fill_
 from .masked_scatter import masked_scatter, masked_scatter_
 from .masked_scatter_backward import masked_scatter_backward
 from .masked_select import masked_select
-from .matmul_bf16 import matmul_bf16
+from .matmul_bf16 import matmul_bf16  # noqa: F401
 from .matmul_bias_activation import matmul_bias_activation
-from .matmul_int8 import matmul_int8
+from .matmul_int8 import matmul_int8  # noqa: F401
 from .matmuladd import matmuladd
 from .max import max, max_dim
 from .mean import mean, mean_dim
@@ -387,7 +423,7 @@ from .mish_ import mish_
 from .mish_backward import mish_backward
 from .mixed_dtypes_linear import mixed_dtypes_linear
 from .mm import mm, mm_out
-from .mm_w8a8_int8 import mm_w8a8_int8, mm_w8a8_int8_out
+from .mm_w8a8_int8 import mm_w8a8_int8, mm_w8a8_int8_out  # noqa: F401
 from .mode import mode
 from .mse_loss_backward import mse_loss_backward
 from .mul import mul, mul_
@@ -440,7 +476,8 @@ from .rad2deg_ import rad2deg_
 from .randint_like import randint_like
 from .randperm import randperm
 from .reflection_pad1d_out import reflection_pad1d_out
-from .reflection_pad3d import reflection_pad3d, reflection_pad3d_out
+from .reflection_pad2d_backward import reflection_pad2d_backward
+from .reflection_pad3d import reflection_pad3d, reflection_pad3d_out  # noqa: F401
 from .reflection_pad3d_backward import reflection_pad3d_backward
 from .relu6_ import relu6_
 from .renorm import renorm
@@ -454,11 +491,12 @@ from .replication_pad2d_backward import (
 )
 from .resize import resize
 from .resolve_neg import resolve_neg
-from .rms_norm import rms_norm, rms_norm_backward, rms_norm_forward
-from .rms_norm_w8a16_int8 import rms_norm_w8a16_int8
+from .rms_norm import rms_norm, rms_norm_backward, rms_norm_forward  # noqa: F401
+from .rms_norm_w8a16_int8 import rms_norm_w8a16_int8  # noqa: F401
 from .rnn_relu_cell import rnn_relu_cell  # noqa: F401
 from .rnn_tanh import rnn_tanh, rnn_tanh_data
 from .rnn_tanh_cell import rnn_tanh_cell  # noqa: F401
+from .round import round, round_, round_backward
 from .round_out import round_out
 from .router_gemm import router_gemm
 from .row_indices_copy_out import row_indices_copy_out
@@ -474,6 +512,7 @@ from .select_backward import select_backward
 from .select_copy import select_copy
 from .select_scatter import select_scatter
 from .selu_ import selu_
+from .sign_ import sign_
 from .signbit_out import signbit_out
 from .silu import silu, silu_
 from .silu_backward import silu_backward
@@ -485,7 +524,7 @@ from .softmax import softmax, softmax_backward, softmax_backward_out, softmax_ou
 from .softmax_backward_data import softmax_backward_data
 from .softplus_backward import softplus_backward
 from .softshrink_backward import softshrink_backward
-from .sort import sort
+from .sort import sort, sort_stable
 from .sparse_sampled_addmm import sparse_sampled_addmm, sparse_sampled_addmm_out
 from .special_erf import special_erf
 from .special_erfc import special_erfc
@@ -510,7 +549,7 @@ from .thnn_fused_lstm_cell import thnn_fused_lstm_cell
 from .threshold import threshold, threshold_backward
 from .threshold_ import threshold_
 from .topk import topk
-from .topk_w8a16_fp8 import topk_w8a16_fp8
+from .topk_w8a16_fp8 import topk_w8a16_fp8  # noqa: F401
 from .transform_bias_rescale_qkv import transform_bias_rescale_qkv
 from .triangular_solve import triangular_solve, triangular_solve_out
 from .trilinear import _trilinear, _trilinear_out
@@ -522,6 +561,9 @@ from .true_divide import (
     true_divide_tensor,
     true_divide_tensor_,
 )
+from .trunc import trunc
+from .trunc_ import trunc_
+from .trunc_backward import trunc_backward
 from .unbind_copy import unbind_copy
 from .uniform import uniform
 from .unique import _unique2
@@ -546,7 +588,12 @@ from .var_mean import var_mean
 from .vector_norm import vector_norm
 from .view_copy import view_copy
 from .vstack import vstack
-from .where import where_scalar_other, where_scalar_self, where_self, where_self_out
+from .where import (  # noqa: F401
+    where_scalar_other,
+    where_scalar_self,
+    where_self,
+    where_self_out,
+)
 from .xlogy import xlogy, xlogy_out, xlogy_tensor_scalar, xlogy_tensor_scalar_out
 from .xlogy_ import xlogy_
 from .xlogy_scalar_tensor import xlogy_scalar_tensor
@@ -556,8 +603,11 @@ from .zeros_like import zeros_like
 
 __all__ = [
     "__ilshift__",
+    "_adaptive_avg_pool3d",
     "_adaptive_avg_pool3d_backward",
     "_add_relu",
+    "_aminmax",
+    "_aminmax_out",
     "_conj_copy",
     "_conj_copy_out",
     "_dyn_quant_matmul_4bit",
@@ -565,6 +615,10 @@ __all__ = [
     "_embedding_bag_backward",
     "_embedding_bag_forward_only",
     "_flash_attention_forward",
+    "_foreach_round",
+    "_foreach_round_",
+    "_foreach_sub__List",
+    "_foreach_sub_List",
     "_functional_sym_constrain_range",
     "_functional_sym_constrain_range_for_size",
     "_nested_sum_backward",
@@ -585,9 +639,11 @@ __all__ = [
     "acosh",
     "acosh_",
     "adaptive_avg_pool2d",
+    "adaptive_avg_pool3d",
     "adaptive_avg_pool3d_backward_grad_input",
     "adaptive_avg_pool3d_out",
     "adaptive_max_pool3d",
+    "add",
     "add_relu_",
     "addbmm",
     "addcdiv_",
@@ -595,6 +651,7 @@ __all__ = [
     "addmm_dtype",
     "addmm_dtype_out",
     "addmm_out",
+    "addr",
     "affine_grid_generator",
     "all",
     "all_dim",
@@ -604,6 +661,7 @@ __all__ = [
     "amax",
     "amin",
     "amin_",
+    "aminmax",
     "angle",
     "any",
     "any_dim",
@@ -625,12 +683,17 @@ __all__ = [
     "asin",
     "asin_",
     "atan2_",
+    "atanh_",
     "avg_pool3d_backward",
     "baddbmm",
     "batch_norm_backward_elemt",
     "beam_search_score_",
+    "bernoulli",
+    "bernoulli_",
     "bilinear",
     "binary_cross_entropy_with_logits",
+    "bitwise_and_tensor",
+    "bitwise_and_tensor_",
     "bitwise_or_scalar",
     "bitwise_or_scalar_",
     "bitwise_or_tensor",
@@ -643,18 +706,19 @@ __all__ = [
     "block_diag",
     "bmm",
     "bmm_w8a8",
-    "bmm_w8a8_int8",
     "cat",
     "cat_out",
     "ceil_out",
     "cholesky_solve",
     "cholesky_solve_out",
+    "choose_qparams_optimized",
     "chunk_cat",
     "clamp_max",
     "clamp_max_",
     "clamp_tensor",
     "clamp_tensor_",
     "clip_",
+    "clone",
     "col2im",
     "column_stack_out",
     "concat",
@@ -662,6 +726,7 @@ __all__ = [
     "conv2d",
     "conv_tbc",
     "conv_tbc_out",
+    "convolution",
     "convolution_backward",
     "convolution_backward_out",
     "copy",
@@ -684,6 +749,7 @@ __all__ = [
     "diag",
     "diag_embed",
     "diagonal_backward",
+    "diagonal_copy",
     "diagonal_scatter",
     "diff",
     "dist",
@@ -705,6 +771,7 @@ __all__ = [
     "expm1_out",
     "exponential",
     "exponential_",
+    "fake_quantize_per_channel_affine_cachemask_out",
     "fake_quantize_per_tensor_affine_cachemask",
     "fake_quantize_per_tensor_affine_cachemask_out",
     "feature_dropout",
@@ -723,6 +790,8 @@ __all__ = [
     "flash_attn_varlen_opt_func",
     "flip",
     "float_power_scalar_tensor_out",
+    "float_power_tensor_scalar_",
+    "float_power_tensor_tensor_",
     "floor",
     "floor_out",
     "foreach_abs",
@@ -822,6 +891,7 @@ __all__ = [
     "greater_equal_",
     "greater_out",
     "greater_scalar",
+    "greater_scalar_out",
     "grid_sampler_2d",
     "group_norm",
     "group_norm_backward",
@@ -849,6 +919,7 @@ __all__ = [
     "igammac",
     "igammac_out",
     "im2col",
+    "im2col_backward",
     "index",
     "index_add",
     "index_add_",
@@ -863,6 +934,7 @@ __all__ = [
     "index_reduce_out",
     "index_select",
     "index_select_backward",
+    "infinitely_differentiable_gelu_backward",
     "inner",
     "int_mm",
     "int_mm_out",
@@ -883,8 +955,12 @@ __all__ = [
     "less_",
     "less_equal",
     "less_equal_",
+    "less_equal_scalar",
     "less_equal_scalar_",
     "less_scalar_",
+    "lgamma",
+    "lgamma_",
+    "lgamma_backward",
     "linalg_cholesky",
     "linalg_cross",
     "linalg_cross_out",
@@ -894,6 +970,7 @@ __all__ = [
     "linalg_lu",
     "linalg_lu_factor",
     "linalg_lu_factor_ex",
+    "linalg_lu_factor_ex_backward",
     "linalg_lu_factor_ex_out",
     "linalg_lu_factor_out",
     "linalg_lu_out",
@@ -924,6 +1001,7 @@ __all__ = [
     "log2_",
     "log_",
     "log_normal",
+    "log_normal_",
     "log_sigmoid_backward",
     "log_sigmoid_backward_out",
     "log_softmax",
@@ -933,6 +1011,7 @@ __all__ = [
     "logaddexp2",
     "logaddexp2_out",
     "logaddexp_out",
+    "logdet",
     "logical_not",
     "logical_not_",
     "logical_xor_",
@@ -946,17 +1025,12 @@ __all__ = [
     "masked_scatter_",
     "masked_scatter_backward",
     "masked_select",
-    "matmul_bf16",
     "matmul_bias_activation",
-    "matmul_int8",
     "matmuladd",
     "max",
     "max_dim",
     "mean",
     "mean_dim",
-    "mha_fwd",
-    "mha_varlan_fwd",
-    "mha_varlan_fwd_opt",
     "min",
     "min_dim",
     "mish",
@@ -1026,6 +1100,7 @@ __all__ = [
     "randint_like",
     "randperm",
     "reflection_pad1d_out",
+    "reflection_pad2d_backward",
     "reflection_pad3d",
     "reflection_pad3d_backward",
     "reflection_pad3d_out",
@@ -1040,11 +1115,12 @@ __all__ = [
     "resize",
     "resolve_neg",
     "rms_norm",
-    "rms_norm_backward",
-    "rms_norm_forward",
     "rms_norm_w8a16_int8",
     "rnn_tanh",
     "rnn_tanh_data",
+    "round",
+    "round_",
+    "round_backward",
     "round_out",
     "router_gemm",
     "row_indices_copy_out",
@@ -1056,7 +1132,6 @@ __all__ = [
     "scaled_dot_product_attention",
     "scaled_dot_product_attention_backward",
     "scaled_dot_product_attention_forward",
-    "ScaleDotProductAttention",
     "scatter",
     "scatter_",
     "scatter_add",
@@ -1068,6 +1143,7 @@ __all__ = [
     "select_copy",
     "select_scatter",
     "selu_",
+    "sign_",
     "signbit_out",
     "silu",
     "silu_",
@@ -1084,6 +1160,7 @@ __all__ = [
     "softplus_backward",
     "softshrink_backward",
     "sort",
+    "sort_stable",
     "sparse_sampled_addmm",
     "sparse_sampled_addmm_out",
     "special_erf",
@@ -1125,6 +1202,9 @@ __all__ = [
     "true_divide_out",
     "true_divide_tensor",
     "true_divide_tensor_",
+    "trunc",
+    "trunc_",
+    "trunc_backward",
     "unbind_copy",
     "uniform",
     "unique_dim",

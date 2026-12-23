@@ -29,11 +29,11 @@ def abs_func(x):
 
 
 def abs(A):
-    logger.debug("GEMS_TSINGMICRO ABS")
+    logger.debug("GEMS_TSINGMICRO_TX81 ABS")
     return abs_func(A)
 
 
 def abs_(A):
-    logger.debug("GEMS_TSINGMICRO ABS_")
+    logger.debug("GEMS_TSINGMICRO_TX81 ABS_")
     abs_func(A, out0=A)
     return A

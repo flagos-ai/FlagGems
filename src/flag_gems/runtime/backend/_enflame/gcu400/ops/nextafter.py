@@ -305,8 +305,8 @@ def _launch_1d(x, y, out):
 
 
 def nextafter(input, other, *, out=None):
-    logger.debug("GEMS_ENFLAME NEXTAFTER")
-    logger.debug("GEMS_ENFLAME NEXTAFTER_")
+    logger.debug("GEMS_ENFLAME_GCU400 NEXTAFTER")
+    logger.debug("GEMS_ENFLAME_GCU400 NEXTAFTER_")
     if out is None:
         out = torch.empty_like(input)
     if _fast_path_ok(input, other, out):
@@ -315,6 +315,7 @@ def nextafter(input, other, *, out=None):
 
 
 def nextafter_(input, other):
+    logger.debug("GEMS_ENFLAME_GCU400 NEXTAFTER_")
     if _fast_path_ok(input, other, input):
         return _launch_1d(input, other, input)
     return nextafter_func(input, other, out0=input)

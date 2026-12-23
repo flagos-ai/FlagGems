@@ -47,11 +47,15 @@ Structure
   grads and one scale/broadcast-reduce kernel for beta*grad_self.
 """
 
+import logging
+
 import torch
 import torch_npu  # noqa: F401  (must be imported before triton in this env)
 import triton
 import triton.experimental.tle as tle
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 
 # --------------------------------------------------------------------------- #
@@ -777,7 +781,7 @@ def _bmm_grad(
     return out
 
 
-class _AddbmmFn(torch.autograd.Function):
+class AddbmmFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, self_t, b1, b2, beta, alpha):
         n = int(b1.shape[-2])
@@ -850,6 +854,7 @@ class _AddbmmFn(torch.autograd.Function):
 
 
 def addbmm(self, batch1, batch2, beta=1, alpha=1):
+    logger.debug("GEMS_ASCEND ADDBMM")
     self_t = self
     b1 = batch1
     b2 = batch2
@@ -876,7 +881,7 @@ def addbmm(self, batch1, batch2, beta=1, alpha=1):
         or b2.requires_grad
     )
     if needs_grad:
-        return _AddbmmFn.apply(self_t, b1, b2, beta_f, alpha_f)
+        return AddbmmFunction.apply(self_t, b1, b2, beta_f, alpha_f)
 
     out = torch.empty((n, m), dtype=dtype, device=b1.device)
     if out.numel() == 0:
