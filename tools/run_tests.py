@@ -846,25 +846,26 @@ def _normalize_perf_key(key):
 
 
 def _perf_entries_for_op(raw_data, op):
-    """Select the benchmark result entries that belong to ``op``.
+    """Select the benchmark result entries grouped under the requested marker.
 
-    Prefer entries whose normalized key equals the normalized operator id. If
-    none exist (operators split across sub-tests such as ``histogram.bin_ct``
-    and ``histogram.bins_tensor``), fall back to entries whose normalized key
-    starts with ``<op>_``.
+    The result file is produced by a single ``-m <marker>`` run, so every entry
+    belongs to the requested marker group. Tests selected by that marker can be
+    filed under sibling keys (e.g. ``<op>`` plus ``<op>_grad_input``, or
+    ``histogram.bin_ct`` / ``histogram.bins_tensor``), so collect every entry
+    whose normalized key is ``op`` or starts with ``<op>_``: a failing sibling
+    case has to count even when the default case passes.
     """
     normalized_op = _normalize_perf_key(op)
-    exact = []
-    prefixed = []
+    entries = []
     for key, entry in raw_data.items():
         if not isinstance(entry, dict):
             continue
         normalized_key = _normalize_perf_key(key)
-        if normalized_key == normalized_op:
-            exact.append(entry)
-        elif normalized_key.startswith(normalized_op + "_"):
-            prefixed.append(entry)
-    return exact or prefixed
+        if normalized_key == normalized_op or normalized_key.startswith(
+            normalized_op + "_"
+        ):
+            entries.append(entry)
+    return entries
 
 
 def parse_perf_data(op, result_file):
@@ -918,14 +919,7 @@ def parse_perf_data(op, result_file):
         # dtype (e.g. histogram.bin_ct and histogram.bins_tensor), so merge
         # per-dtype details instead of letting the last group overwrite.
         bench_entry = bench_res.setdefault(
-            dtype,
-            {
-                "result": "Unknown",
-                "details": {},
-                "speedup": None,
-                "_total": 0.0,
-                "_count": 0,
-            },
+            dtype, {"result": "Unknown", "details": {}, "speedup": None}
         )
         details = bench_entry["details"]
         for res in item.get("result", []):
@@ -975,16 +969,18 @@ def parse_perf_data(op, result_file):
                 if miss not in seen_reasons:
                     seen_reasons.add(miss)
                     base_miss_reasons.append(miss)
-            if isinstance(speedup, (int, float)):
-                bench_entry["_count"] += 1
-                bench_entry["_total"] += speedup
 
     for bench_entry in bench_res.values():
-        total = bench_entry.pop("_total")
-        count = bench_entry.pop("_count")
-        if count:
+        # Average the final merged shape rows so a row overwritten by a later
+        # measurement of the same shape is not counted twice.
+        speedups = [
+            row["speedup"]
+            for row in bench_entry["details"].values()
+            if isinstance(row.get("speedup"), (int, float))
+        ]
+        if speedups:
             bench_entry["result"] = "OK"
-            bench_entry["speedup"] = total / count
+            bench_entry["speedup"] = sum(speedups) / len(speedups)
         elif bench_entry["details"]:
             # Only latency was measured (no valid speedup for any shape):
             # report Unknown with the latency details and no speedup.
